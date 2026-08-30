@@ -118,8 +118,8 @@ fn new_item_submenu(
 /// コンテキストメニューの「タグ」サブメニュー（#1317）を組み立てる。
 ///
 /// 登録済みタグを並べ、**選択の全部に付いているタグだけ**チェックを立てる（押した結果と
-/// 見えている状態を一致させる規則は `TagController` の doc を参照）。末尾に管理ダイアログの
-/// 入口を置くので、タグが 0 件でもサブメニューは意味を持つ。
+/// 見えている状態を一致させる規則は `TagController` の doc を参照）。末尾に管理ダイアログと
+/// 自動付与ルールの入口を置くので、タグが 0 件でもサブメニューは意味を持つ。
 ///
 /// id は [`TagController::tags`] の並び順から `TAG_CMD_FIRST + index` で振る。**実行側も同じ
 /// 関数を index で引く**ので、対応表をどこかへ控える必要はない（#884 / #867 と同じ作法）。
@@ -138,27 +138,29 @@ fn tags_submenu(
     let shown = tags.len().min(menu::TAG_CMD_CAPACITY);
     // 選択項目のキーは**ここで 1 回だけ**求める。タグごとに求め直すと選択数 × タグ数の
     // 導出になり、大きなフォルダーで全選択して右クリックすると体感で止まる。
-    let keys = TagController::selected_keys(state);
+    let targets = TagController::selected_targets(state);
     if shown == 0 {
         // 「タグがありません」を無効項目として出す。空のサブメニューは、開いても何も無い
         // 理由が分からない。
         builder = builder.add_disabled_item(0, &crate::fl!("menu-tags-empty"));
     } else {
         for (index, tag) in tags[..shown].iter().enumerate() {
-            let checked = TagController::all_have(state, &keys, &tag.id);
+            // チェックと可否はクイック付与ポップアップと同じ判定を通す（#1455）。
+            let shape = TagController::menu_state(state, &targets, &tag.id);
             builder = builder.add_check_item(
                 menu::TAG_CMD_FIRST + index,
                 &TagController::menu_label(index, &tag.name),
-                checked,
-                true,
+                shape.checked,
+                shape.enabled,
             );
         }
     }
     // 「すべてのタグを外す」の可否はクイック付与ポップアップと同じ判定を通す（#1410）。
-    let builder = TagController::add_clear_item(builder.add_separator(), state, &keys);
+    let builder = TagController::add_clear_item(builder.add_separator(), state, &targets);
     Some(
         builder
             .add_item(menu::IDM_TAGS_MANAGE, &crate::fl!("menu-tags-manage"))
+            .add_item(menu::IDM_TAGS_RULES, &crate::fl!("menu-tags-rules"))
             .add_item(menu::IDM_TAGS_SWEEP, &crate::fl!("menu-tags-sweep")),
     )
 }

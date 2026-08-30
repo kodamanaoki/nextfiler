@@ -49,7 +49,7 @@ use windows::Win32::Foundation::COLORREF;
 use crate::application::item_model::{
     ItemRoles, OverlayCorner, OverlayKind, RowDecorator, RowOverlay,
 };
-use crate::application::navigator::item_identity_key;
+use crate::application::navigator::{item_identity_key, scope_witness};
 use crate::application::tag_manager::TagManager;
 use crate::domain::config::AppConfig;
 use crate::domain::file_system::{FileItem, FileType};
@@ -177,7 +177,13 @@ impl RowDecorator for TagDecorator {
         let Some(key) = item_identity_key(&self.dir, item) else {
             return; // セクション見出しの配下など、覚えられない場所。
         };
-        let tags = store.tags_for(&key);
+        // 自動付与ルールの「場所」の限定は**祖先の証人**で判定する（#1455）。同一性キーで
+        // 代用できないのは、Google Drive / Box のそれが祖先を持たない不透明 ID だから。
+        // 階層パスの FS では所在と同じ値になるので、導出が 2 本走るのはクラウドのためだけ。
+        let scope = scope_witness(&self.dir, item);
+        // ルール由来（#1455）も含めて引く。手動付与とルールで別の口を通すと、片方だけ
+        // バッジに出て片方が「タグ」列にしか出ない、といった食い違いが生まれる。
+        let tags = store.tags_for_item(&key, scope.as_deref(), item);
         if tags.is_empty() {
             return;
         }
@@ -511,5 +517,108 @@ mod tests {
         for rgb in [0x000000, 0xFFFFFF, 0x8A4B00] {
             assert_eq!(colorref_to_rgb(to_colorref(rgb)), rgb);
         }
+    }
+
+    // ---- 自動付与ルール（#1455）----
+
+    /// ルールで付いたタグも、手で付けたものと同じくバッジと「タグ」列に出る。装飾器が
+    /// 手動付与だけを引いていると、ここが空になる。
+    #[test]
+    fn a_rule_tag_reaches_the_badge_and_the_column() {
+        let store = Arc::new(TagManager::new());
+        let red = store.create("作業中", TagColor::Red).id;
+        store.set_rules(vec![crate::application::tag_rule::TagRule::new(
+            red, "*.bak", "", true,
+        )]);
+        let state = TagState::new(store);
+        state.refresh_colors(&tokens(false), &AppConfig::default());
+
+        let roles = decorate(&state, &item("report.bak"));
+        assert_eq!(roles.tags_text, "作業中");
+        assert_eq!(roles.overlays.len(), 1);
+
+        // 条件に合わない行は無装飾のまま。
+        assert!(decorate(&state, &item("report.txt")).tags_text.is_empty());
+    }
+
+    /// 付与が 1 件も無くてもルールは効く。装飾器の早期打ち切りが付与だけを見ていると、
+    /// ここで黙って抜けてルールがまったく出ない。
+    #[test]
+    fn rules_work_even_with_an_empty_assignment_table() {
+        let store = Arc::new(TagManager::new());
+        let red = store.create("作業中", TagColor::Red).id;
+        store.set_rules(vec![crate::application::tag_rule::TagRule::new(
+            red, "*.bak", "", true,
+        )]);
+        assert!(store.assigned_keys().is_empty(), "付与表は空");
+
+        let state = TagState::new(store);
+        state.refresh_colors(&tokens(false), &AppConfig::default());
+        assert_eq!(decorate(&state, &item("a.bak")).tags_text, "作業中");
+    }
+
+    /// `[tags] enabled = false` は利用者自身のオプトアウトなので、ルール由来も止まる。
+    #[test]
+    fn the_opt_out_also_hides_rule_tags() {
+        let store = Arc::new(TagManager::new());
+        let red = store.create("作業中", TagColor::Red).id;
+        store.set_rules(vec![crate::application::tag_rule::TagRule::new(
+            red, "*.bak", "", true,
+        )]);
+        let mut config = AppConfig::default();
+        config.tags = Some(crate::domain::config::TagConfig {
+            enabled: Some(false),
+        });
+        let state = TagState::new(store);
+        state.refresh_colors(&tokens(false), &config);
+
+        let roles = decorate(&state, &item("a.bak"));
+        assert!(roles.overlays.is_empty());
+        assert!(roles.tags_text.is_empty());
+    }
+
+    /// ハイコントラストでの倒し方も手動付与と同じ——色の丸だけ落ち、タグ名は残る。
+    #[test]
+    fn high_contrast_keeps_the_name_of_a_rule_tag() {
+        let store = Arc::new(TagManager::new());
+        let red = store.create("作業中", TagColor::Red).id;
+        store.set_rules(vec![crate::application::tag_rule::TagRule::new(
+            red, "*.bak", "", true,
+        )]);
+        let state = TagState::new(store);
+        state.refresh_colors(&hc_tokens(), &AppConfig::default());
+
+        let roles = decorate(&state, &item("a.bak"));
+        assert!(roles.overlays.is_empty(), "色の丸は描かない");
+        assert_eq!(roles.tags_text, "作業中", "名前は残す");
+    }
+
+    /// `..` はルールでも装飾しない。親のパスが入っているので、条件に当たると親のタグが
+    /// 子の行に出る（手動付与で塞いだのと同じ穴）。
+    #[test]
+    fn parent_dir_never_gets_a_rule_tag() {
+        let store = Arc::new(TagManager::new());
+        let red = store.create("作業中", TagColor::Red).id;
+        // `..` の名前そのものに当たる条件を意図して置く。
+        store.set_rules(vec![crate::application::tag_rule::TagRule::new(
+            red,
+            "type:folder",
+            "",
+            true,
+        )]);
+        let state = TagState::new(store);
+        state.refresh_colors(&tokens(false), &AppConfig::default());
+
+        let parent = FileItem::new(
+            "..".to_string(),
+            PathBuf::from(r"C:\work"),
+            FileType::ParentDir,
+            0,
+            None,
+            0,
+        );
+        let roles = decorate(&state, &parent);
+        assert!(roles.overlays.is_empty());
+        assert!(roles.tags_text.is_empty());
     }
 }

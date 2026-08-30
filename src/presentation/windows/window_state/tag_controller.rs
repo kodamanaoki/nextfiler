@@ -18,11 +18,25 @@
 //! `WM_COMMAND` ディスパッチへ戻す**ので、トグルの意味論はここに 1 つしかない。
 //! [`handle_clear_tags`](TagController::handle_clear_tags) は「付いているタグを全部外す」で、
 //! 個々のトグルを繰り返す代わりの一発操作。
+//!
+//! # 自動付与ルールとの住み分け（#1455）
+//!
+//! **付け外しが動かせるのは手動付与だけ**で、ルールが配るタグ
+//! （[`tag_rule`](crate::application::tag_rule)）は付与表に無いので外しようがない。そこで
+//! メニューは「押しても見えているものが変わらない」項目を**チェック付きの無効項目**として
+//! 出す（[`menu_state`](TagController::menu_state)）。押せるのに何も起きない項目を残すと、
+//! 「外したのにバッジが消えない」という壊れて見える状態になる。
+//!
+//! 「すべてのタグを外す」も手動付与だけを落とす。ルールを止めたいならルールを直すのが筋で、
+//! 項目ごとの操作で条件を上書きできる形にすると、どちらが効いているのか追えなくなる。
 
 use super::WindowState;
 use super::popup_host::{self, PopupRequest};
-use crate::application::navigator::item_identity_key;
+use crate::application::navigator::{item_identity_key, scope_witness};
+use crate::application::tag_manager::TagManager;
+use crate::domain::file_system::FileItem;
 use crate::domain::tag::{Tag, TagId, TagStore};
+use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::components::toast_notification::ToastOptions;
 use std::path::PathBuf;
 use windows::Win32::Foundation::HWND;
@@ -47,44 +61,60 @@ impl TagController {
             .unwrap_or_default()
     }
 
-    /// アクティブペインで選択中の項目のタグキー一覧（重複なし・選択順）。
+    /// アクティブペインで選択中の項目（重複なし・選択順）。
     ///
-    /// 導出は表示側（`TagDecorator`）と共通の
+    /// キーの導出は表示側（`TagDecorator`）と共通の
     /// [`item_identity_key`](crate::application::navigator::item_identity_key)。覚えられない
     /// 場所（セクション見出しの配下など）の項目は落ちる。
     ///
     /// **1 回のメニュー構築につき 1 回だけ呼ぶこと。** 選択項目ごとにキーを組み直すので、
     /// タグの件数ぶん呼び直すと選択数 × タグ数の導出になる（大きなフォルダーで全選択して
     /// 右クリックすると体感で止まる）。
-    pub fn selected_keys(state: &WindowState) -> Vec<String> {
+    ///
+    /// キーだけでなく証人と項目そのものを持つのは、自動付与ルール（#1455）が場所の限定を
+    /// 祖先の証人で、種別・更新日時を項目で判定するため。キーだけではルールが配るタグを
+    /// 引けない。
+    pub fn selected_targets(state: &WindowState) -> Vec<TagTarget> {
         let idx = state.ui.pane_manager.active_pane_index();
         let pane = &state.ui.pane_manager.panes[idx];
         let current = pane.get_current_path().clone();
-        let mut keys: Vec<String> = Vec::new();
+        let mut targets: Vec<TagTarget> = Vec::new();
         for item in pane.get_selected_file_items() {
             if let Some(key) = item_identity_key(&current, &item)
-                && !keys.contains(&key)
+                && !targets.iter().any(|t| t.key == key)
             {
-                keys.push(key);
+                let scope = scope_witness(&current, &item);
+                targets.push(TagTarget { key, scope, item });
             }
         }
-        keys
+        targets
     }
 
-    /// `keys` の**全部**に `tag` が付いているか（メニューのチェック状態）。
+    /// メニューに並べるタグ 1 件の見え方（#1455）。
     ///
-    /// `keys` が空なら偽。空を真にすると、何も選んでいないのに全項目チェック済みに見える。
+    /// - **チェック**は「見えている状態」——選択の全部にそのタグが付いているか。手動付与か
+    ///   ルール由来かは問わない。バッジが出ているのにメニューが空欄では、見えているものと
+    ///   メニューが食い違う。
+    /// - **可否**は「押したら**見えているものが変わるか**」。
     ///
-    /// キーを引数で受けるのは、メニュー構築が [`selected_keys`](Self::selected_keys) を
-    /// 1 回だけ呼んで使い回すため（上記の理由）。
-    pub fn all_have(state: &WindowState, keys: &[String], tag: &TagId) -> bool {
+    /// 押した結果は 2 通りしかない（[`handle_toggle_tag`](Self::handle_toggle_tag)）。全部に
+    /// 付いていれば手動付与を外し、そうでなければ全部に付ける。後者は「付いていない対象が
+    /// ある」が前提なので必ず変わる。前者で変わるのは**手動で付いていて、かつルールが
+    /// 配っていない**対象があるときだけ——ルールも配っている対象は、手動付与を落としても
+    /// バッジが残る。
+    ///
+    /// だから手動付与とルールが**重なっている**対象しか無いときも押せない。そこで押せると、
+    /// 見た目が何も変わらないまま手動付与だけが消え、以後そのタグは「ルール由来のみ」に
+    /// なってメニューから戻せなくなる（横断集約ビューからも黙って外れる）。重複した手動付与を
+    /// 落としたいときは「すべてのタグを外す」を使う——あちらは手動付与だけを見て可否を決める。
+    ///
+    /// `targets` が空なら「チェックなし・押せない」。空をチェック済みにすると、何も選んで
+    /// いないのに全項目付与済みに見える。
+    pub fn menu_state(state: &WindowState, targets: &[TagTarget], tag: &TagId) -> TagMenuState {
         let Some(store) = state.ui.tags.store() else {
-            return false;
+            return TagMenuState::default();
         };
-        !keys.is_empty()
-            && keys
-                .iter()
-                .all(|key| store.tags_for(key).iter().any(|t| &t.id == tag))
+        menu_state_for(store.as_ref(), targets, tag)
     }
 
     /// タグ帯（[`TAG_CMD_FIRST`](crate::presentation::components::menu::TAG_CMD_FIRST)）の
@@ -98,15 +128,21 @@ impl TagController {
             // 別のタグへ倒すと、選んだのと違うタグが付く）。
             return;
         };
-        let keys = Self::selected_keys(state);
-        if keys.is_empty() {
+        let targets = Self::selected_targets(state);
+        if targets.is_empty() {
             return;
         }
-        let remove = keys
-            .iter()
-            .all(|key| store.tags_for(key).iter().any(|t| t.id == tag.id));
+        // 外す側へ倒すかは**メニューのチェックと同じ判定**（ルール由来を含む実効の付与）で
+        // 決める。手動付与だけで決めると、ルールで付いて見えているタグにチェックが立って
+        // いるのに、押すと「付ける側」へ倒れて何も変わらない（#1455）。
+        let remove = targets.iter().all(|t| {
+            store
+                .tags_for_item(&t.key, t.scope.as_deref(), &t.item)
+                .iter()
+                .any(|x| x.id == tag.id)
+        });
         let mut changed = false;
-        for key in &keys {
+        for TagTarget { key, .. } in &targets {
             changed |= if remove {
                 store.unassign(key, &tag.id)
             } else {
@@ -118,14 +154,19 @@ impl TagController {
         }
     }
 
-    /// `keys` の**どれか 1 つでも**タグが付いているか（「すべてのタグを外す」の可否）。
+    /// 対象の**どれか 1 つでも手動付与のタグ**が付いているか（「すべてのタグを外す」の可否）。
     ///
-    /// [`all_have`](Self::all_have) と同じく、キーは呼び出し側が 1 回だけ求めたものを渡す。
-    pub fn any_tagged(state: &WindowState, keys: &[String]) -> bool {
+    /// [`menu_state`](Self::menu_state) と同じく、対象は呼び出し側が 1 回だけ求めたものを渡す。
+    ///
+    /// **ルール由来（#1455）は数えない。** 「すべてのタグを外す」が落とせるのは手動付与だけ
+    /// なので、ルールでしかタグが付いていない選択で押せるようにすると、押しても何も消えない。
+    pub fn any_tagged(state: &WindowState, targets: &[TagTarget]) -> bool {
         let Some(store) = state.ui.tags.store() else {
             return false;
         };
-        keys.iter().any(|key| !store.assigned_ids(key).is_empty())
+        targets
+            .iter()
+            .any(|t| !store.assigned_ids(&t.key).is_empty())
     }
 
     /// ポップアップ / サブメニューに出すタグ 1 件のラベル（#1410）。
@@ -156,15 +197,15 @@ impl TagController {
             popup_host::with_state(
                 window,
                 |state| {
-                    let keys = match Self::targets(state) {
-                        Ok(keys) => keys,
+                    let targets = match Self::targets(state) {
+                        Ok(targets) => targets,
                         Err(reason) => {
                             Self::warn(state, reason);
                             return None;
                         }
                     };
                     let anchor = popup_host::active_list_anchor(state, window);
-                    let builder = Self::build_quick_menu(state, &keys)?;
+                    let builder = Self::build_quick_menu(state, &targets)?;
                     Some(PopupRequest::new(builder, window, anchor))
                 },
                 // 転送はホストが借用を閉じてから走らせる（`act` の中で送ると、同期送信が
@@ -179,11 +220,11 @@ impl TagController {
     ///
     /// 並びとチェックの規則は右クリックの「タグ」サブメニューと同じ（`tags_submenu`）。
     /// 違うのはラベルの番号と、末尾に「すべてのタグを外す」を置くことだけ。
-    /// **キーは呼び出し側が 1 回だけ求めたものを渡す**（[`selected_keys`](Self::selected_keys) の
-    /// doc）。ここで求め直すと、可否判定のぶんと合わせて 1 回開くごとに 2 度導出することになる。
+    /// **対象は呼び出し側が 1 回だけ求めたものを渡す**（[`selected_targets`](Self::selected_targets)
+    /// の doc）。ここで求め直すと、可否判定のぶんと合わせて 1 回開くごとに 2 度導出することになる。
     fn build_quick_menu(
         state: &WindowState,
-        keys: &[String],
+        targets: &[TagTarget],
     ) -> Option<crate::presentation::components::menu_builder::MenuBuilder> {
         use crate::presentation::components::menu::{TAG_CMD_CAPACITY, TAG_CMD_FIRST};
         use crate::presentation::components::menu_builder::{MenuBuilder, MenuIconStyle};
@@ -202,20 +243,27 @@ impl TagController {
             builder = builder.add_disabled_item(0, &crate::fl!("menu-tags-empty"));
         } else {
             for (index, tag) in tags[..shown].iter().enumerate() {
-                let checked = Self::all_have(state, keys, &tag.id);
+                let shape = Self::menu_state(state, targets, &tag.id);
                 builder = builder.add_check_item(
                     TAG_CMD_FIRST + index,
                     &Self::menu_label(index, &tag.name),
-                    checked,
-                    true,
+                    shape.checked,
+                    shape.enabled,
                 );
             }
         }
-        let builder = Self::add_clear_item(builder.add_separator(), state, keys);
-        Some(builder.add_item(
-            crate::presentation::components::menu::IDM_TAGS_MANAGE,
-            &crate::fl!("menu-tags-manage"),
-        ))
+        let builder = Self::add_clear_item(builder.add_separator(), state, targets);
+        Some(
+            builder
+                .add_item(
+                    crate::presentation::components::menu::IDM_TAGS_MANAGE,
+                    &crate::fl!("menu-tags-manage"),
+                )
+                .add_item(
+                    crate::presentation::components::menu::IDM_TAGS_RULES,
+                    &crate::fl!("menu-tags-rules"),
+                ),
+        )
     }
 
     /// 「すべてのタグを外す」を積む（#1410）。付いているタグが 1 つも無ければ無効項目。
@@ -225,12 +273,12 @@ impl TagController {
     pub fn add_clear_item(
         builder: crate::presentation::components::menu_builder::MenuBuilder,
         state: &WindowState,
-        keys: &[String],
+        targets: &[TagTarget],
     ) -> crate::presentation::components::menu_builder::MenuBuilder {
         use crate::presentation::components::menu::IDM_TAGS_CLEAR;
 
         let label = crate::fl!("menu-tags-clear");
-        if Self::any_tagged(state, keys) {
+        if Self::any_tagged(state, targets) {
             builder.add_item(IDM_TAGS_CLEAR, &label)
         } else {
             builder.add_disabled_item(IDM_TAGS_CLEAR, &label)
@@ -245,15 +293,15 @@ impl TagController {
         let Some(store) = state.ui.tags.store().cloned() else {
             return;
         };
-        let keys = match Self::targets(state) {
-            Ok(keys) => keys,
+        let targets = match Self::targets(state) {
+            Ok(targets) => targets,
             Err(reason) => {
                 Self::warn(state, reason);
                 return;
             }
         };
         let mut changed = false;
-        for key in keys {
+        for TagTarget { key, .. } in targets {
             let ids = store.assigned_ids(&key);
             if ids.is_empty() {
                 continue;
@@ -269,12 +317,12 @@ impl TagController {
     ///
     /// **可否とキーを 1 つの呼び出しで返す**のが肝。可否だけを返す形にすると、呼び出し側が
     /// キーをもう一度求めることになり、1 回開くごとに選択数 × 2 の導出になる
-    /// （[`selected_keys`](Self::selected_keys) の doc）。
+    /// （[`selected_targets`](Self::selected_targets) の doc）。
     ///
     /// **押せる場所（コマンドパレット・`[keybindings]`）からは黙って落とさない。** 右クリックの
     /// サブメニューは条件が揃わなければ**出ない**ので理由が要らないが、キーやパレットからは
     /// いつでも起動でき、何も起きないと「効かないキー」に見える。
-    fn targets(state: &WindowState) -> Result<Vec<String>, TagBlocked> {
+    fn targets(state: &WindowState) -> Result<Vec<TagTarget>, TagBlocked> {
         if !state.ui.tags.is_active() {
             return Err(TagBlocked::Disabled);
         }
@@ -287,11 +335,11 @@ impl TagController {
         {
             return Err(TagBlocked::RecycleBin);
         }
-        let keys = Self::selected_keys(state);
-        if keys.is_empty() {
+        let targets = Self::selected_targets(state);
+        if targets.is_empty() {
             return Err(TagBlocked::NoTarget);
         }
-        Ok(keys)
+        Ok(targets)
     }
 
     fn warn(state: &mut WindowState, reason: TagBlocked) {
@@ -353,6 +401,23 @@ impl TagController {
         }
         // 区間 3。窓が壊れていれば取り直しで止まる。
         if let Some(state) = unsafe { popup_host::state_of(window) } {
+            Self::persist_and_refresh(state);
+        }
+    }
+
+    /// 自動付与ルールの編集ダイアログを開く（#1455）。
+    ///
+    /// ルールの反映はダイアログ側が [`TagManager::set_rules`](crate::application::tag_manager::TagManager::set_rules)
+    /// で済ませているので、ここが担うのは保存と再描画だけ——付け外しと同じ
+    /// [`persist_and_refresh`](Self::persist_and_refresh) を通す。ルールは行の見え方を変える
+    /// ので、一覧の再描画まで含めて 1 か所に寄せてある。
+    pub fn handle_tag_rules(state: &mut WindowState, window: HWND) {
+        let Some(store) = state.ui.tags.store().cloned() else {
+            return;
+        };
+        let h_font = state.ui.theme_state.h_font.unwrap_or_default();
+        let changed = crate::presentation::dialogs::tag_rules_dialog::show(window, &store, h_font);
+        if changed {
             Self::persist_and_refresh(state);
         }
     }
@@ -496,15 +561,25 @@ impl TagController {
         Self::refresh_tag_views(state);
     }
 
-    /// タグを**行の集合として**見せている場所を追従させる（#1318）。
+    /// タグを**行の集合として**見せている場所を追従させる（#1318 / #1455）。
     ///
-    /// 対象は 2 つ——「タグ」見出しとその配下（`tag://` / `tag://{id}`）を開いているペインと、
-    /// ツリーの「タグ」セクションの子。どちらも合成ビューでファイル監視が効かない。
+    /// 対象は 3 つ——「タグ」見出しとその配下（`tag://` / `tag://{id}`）を開いているペイン、
+    /// **`tag:` 条件を持つ検索結果**（`search://…&tag=…`）を開いているペイン、ツリーの
+    /// 「タグ」セクションの子。いずれも合成ビューでファイル監視が効かない。
+    ///
+    /// **検索結果を落とすと行集合が古いまま残る。** `tag:` の一致判定は `SearchFileSystem` の
+    /// **列挙時**に行われるので、`invalidate_all_list_views` が描き直しても行は入れ替わらない
+    /// ——開いている `tag:要整理` に、新たに一致した項目が現れず、外れた項目が残る。自動付与
+    /// ルール（#1455）はこれを一度に多くの行へ起こすので目に見えるが、手での付け外しでも
+    /// 同じことが起きる（どちらも同じ [`persist_and_refresh`](Self::persist_and_refresh) を
+    /// 通る）。
     fn refresh_tag_views(state: &mut WindowState) {
         let targets: Vec<usize> = (0..state.ui.pane_manager.panes.len())
             .filter(|&i| {
                 let current = state.ui.pane_manager.panes[i].get_current_path();
-                current.is_tag_query() || crate::presentation::utils::is_tag_root(current)
+                current.is_tag_query()
+                    || crate::presentation::utils::is_tag_root(current)
+                    || is_tag_filtered_search(current)
             })
             .collect();
         for i in targets {
@@ -512,6 +587,78 @@ impl TagController {
         }
         super::TreeController::refresh_tag_section(state);
     }
+}
+
+/// `tag:` 条件を持つ検索結果のロケーションか（#1455）。
+///
+/// タグ条件を持たない検索（`search://…?q=報告`）は対象外。付け外しで行集合が変わらないので
+/// 再列挙は無駄な走査にしかならず、大きな配下を開いていると付け外しのたびに固まる。
+fn is_tag_filtered_search(location: &VirtualPath) -> bool {
+    matches!(location, VirtualPath::Search { query, .. } if !query.tags.is_empty())
+}
+
+/// [`TagController::menu_state`] の判定そのもの。
+///
+/// `WindowState` を要さない形に切り出してあるのは、ここが**押した結果と見えている状態を
+/// 一致させる**規則の本体だから。ウィンドウを組まずに直接検査できる。
+fn menu_state_for(store: &TagManager, targets: &[TagTarget], tag: &TagId) -> TagMenuState {
+    if targets.is_empty() {
+        return TagMenuState::default();
+    }
+    // 1 件でも付いていなければ「付ける側」で確定するので、そこで打ち切る。右クリックは
+    // タグ件数 × 選択数の走査になり、1 万件を全選択して開く経路が実在する
+    // （[`TagController::selected_targets`] の doc）。
+    let mut removable = false;
+    for target in targets {
+        let manual = store.assigned_ids(&target.key).contains(tag);
+        if manual && removable {
+            // 実効では付いており、外して表示が変わる対象はもう見つかっている。ルールを
+            // 引き直しても結論は動かない。
+            continue;
+        }
+        let by_rule = store
+            .rule_ids_for_item(target.scope.as_deref(), &target.item)
+            .contains(tag);
+        if !manual && !by_rule {
+            return TagMenuState {
+                checked: false,
+                enabled: true,
+            };
+        }
+        removable |= manual && !by_rule;
+    }
+    TagMenuState {
+        checked: true,
+        enabled: removable,
+    }
+}
+
+/// 付け外し・メニュー表示の対象 1 件。
+///
+/// キーと項目を組で持つのは、自動付与ルール（#1455）の評価に両方が要るため——場所の限定は
+/// キー（正規 URL）で、名前・種別・更新日時は項目で判定する。
+#[derive(Clone)]
+pub struct TagTarget {
+    /// 付与表と同じ同一性キー（正規 URL）。手動付与を引くのはこちら。
+    pub key: String,
+    /// ルールの「場所」の限定を判定する**祖先の証人**（`scope_witness`）。Google Drive / Box
+    /// の同一性キーは祖先を持たない不透明 ID なので、そちらで祖先を辿ると場所を限定した
+    /// ルールが全件外れる。階層パスの FS では [`key`](Self::key) と同じ値になる。
+    /// 判定材料が無い場所では `None`。
+    pub scope: Option<String>,
+    /// 行そのもの。
+    pub item: FileItem,
+}
+
+/// メニューに並べるタグ 1 件の見え方（[`TagController::menu_state`]）。
+///
+/// 既定は「チェックなし・押せない」。選択が空・タグ機能が未配線のときの倒し方である。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TagMenuState {
+    /// チェックを立てるか（選択の全部にそのタグが付いているか）。
+    pub checked: bool,
+    /// 押せるか（押したら見えているものが変わるか）。
+    pub enabled: bool,
 }
 
 /// タグを付け外しできない理由（#1410）。
@@ -546,8 +693,32 @@ fn confirm_sweep(window: HWND, count: usize) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::TagController;
+    use super::{TagController, TagTarget, menu_state_for};
+    use crate::application::tag_manager::TagManager;
+    use crate::application::tag_rule::TagRule;
+    use crate::domain::file_system::{FileItem, FileType};
+    use crate::domain::tag::{TagColor, TagId, TagStore};
+    use crate::domain::virtual_path::VirtualPath;
     use crate::presentation::components::popup_menu::layout;
+    use std::path::PathBuf;
+
+    fn target(name: &str) -> TagTarget {
+        let path = PathBuf::from(format!(r"C:\work\{name}"));
+        let key = VirtualPath::Physical(path.clone()).to_canonical_url();
+        TagTarget {
+            // 階層パスの FS では証人と同一性キーが同じ値になる。
+            scope: Some(key.clone()),
+            key,
+            item: FileItem::new(name.to_string(), path, FileType::File, 0, None, 0),
+        }
+    }
+
+    /// タグを 1 つ持つストア。
+    fn store_with_a_tag() -> (TagManager, TagId) {
+        let store = TagManager::new();
+        let red = store.create("作業中", TagColor::Red).id;
+        (store, red)
+    }
 
     /// 先頭 9 件だけが数字キーで選べること（#1410）。
     ///
@@ -591,5 +762,140 @@ mod tests {
         let plain = TagController::menu_label(9, "A&B");
         assert_eq!(plain, "A&&B");
         assert_eq!(layout::mnemonic(&plain), Some('A'));
+    }
+
+    // ---- 変更後に再列挙する場所（#1455）----
+
+    /// `tag:` 条件を持つ検索は再列挙の対象。`tag:` の一致判定は列挙時に行われるので、
+    /// ここを落とすと開いている検索の行集合が古いまま残る（新たに一致した項目が現れず、
+    /// 外れた項目が残る）。
+    #[test]
+    fn a_tag_filtered_search_is_refreshed() {
+        let query = crate::domain::virtual_path::SearchQuery {
+            tags: vec![vec!["作業中".to_string()]],
+            ..Default::default()
+        };
+        let location = VirtualPath::Search {
+            base: Box::new(VirtualPath::from_string(r"C:\work")),
+            query,
+        };
+        assert!(super::is_tag_filtered_search(&location));
+    }
+
+    /// タグ条件を持たない検索は対象外。付け外しで行集合が変わらないので、再列挙は無駄な
+    /// 走査にしかならない——大きな配下を開いていると付け外しのたびに固まる。
+    #[test]
+    fn a_plain_search_is_not_refreshed() {
+        let location = VirtualPath::Search {
+            base: Box::new(VirtualPath::from_string(r"C:\work")),
+            query: crate::domain::virtual_path::SearchQuery::new("報告"),
+        };
+        assert!(!super::is_tag_filtered_search(&location));
+    }
+
+    /// 普通のフォルダーも対象外（ファイル監視が効く場所まで再列挙しない）。
+    #[test]
+    fn a_plain_folder_is_not_refreshed() {
+        assert!(!super::is_tag_filtered_search(&VirtualPath::from_string(
+            r"C:\work"
+        )));
+    }
+
+    // ---- メニューの見え方と自動付与ルール（#1455）----
+
+    /// 選択が空なら「チェックなし・押せない」。空をチェック済みにすると、何も選んでいないのに
+    /// 全項目付与済みに見える。
+    #[test]
+    fn an_empty_selection_is_unchecked_and_disabled() {
+        let (store, red) = store_with_a_tag();
+        let shape = menu_state_for(&store, &[], &red);
+        assert!(!shape.checked);
+        assert!(!shape.enabled);
+    }
+
+    /// 手で付けたタグは、これまでどおりチェック付きで**押せる**。
+    #[test]
+    fn a_manually_assigned_tag_stays_togglable() {
+        let (store, red) = store_with_a_tag();
+        let t = target("a.txt");
+        store.assign(&t.key, &red);
+
+        let shape = menu_state_for(&store, std::slice::from_ref(&t), &red);
+        assert!(shape.checked);
+        assert!(shape.enabled);
+    }
+
+    /// ルールでしか付いていないタグは**チェック付きの無効項目**。押しても外れないものを
+    /// 押せるままにすると、「外したのにバッジが消えない」という壊れて見える状態になる。
+    #[test]
+    fn a_tag_that_only_a_rule_grants_is_checked_but_disabled() {
+        let (store, red) = store_with_a_tag();
+        store.set_rules(vec![TagRule::new(red.clone(), "*.txt", "", true)]);
+        let t = target("a.txt");
+
+        let shape = menu_state_for(&store, std::slice::from_ref(&t), &red);
+        assert!(shape.checked, "バッジが出ている状態と一致させる");
+        assert!(!shape.enabled);
+    }
+
+    /// 一部の項目だけがルール由来なら**押せるまま**。ルールの当たらない項目は手動付与を
+    /// 外せるので、押しても何も起きないことにはならない。
+    #[test]
+    fn a_partly_rule_granted_tag_is_still_togglable() {
+        let (store, red) = store_with_a_tag();
+        store.set_rules(vec![TagRule::new(red.clone(), "*.bak", "", true)]);
+        let by_rule = target("a.bak");
+        let by_hand = target("b.txt");
+        store.assign(&by_hand.key, &red);
+
+        let shape = menu_state_for(&store, &[by_rule, by_hand], &red);
+        assert!(shape.checked);
+        assert!(shape.enabled);
+    }
+
+    /// 手動付与とルールが**重なっている**項目も押せない。押せると、見た目が何も変わらない
+    /// まま手動付与だけが消え、以後そのタグは「ルール由来のみ」になってメニューから戻せない
+    /// （横断集約ビューからも黙って外れる）。
+    #[test]
+    fn a_tag_granted_both_ways_is_not_togglable() {
+        let (store, red) = store_with_a_tag();
+        store.set_rules(vec![TagRule::new(red.clone(), "*.txt", "", true)]);
+        let t = target("a.txt");
+        store.assign(&t.key, &red);
+
+        let shape = menu_state_for(&store, std::slice::from_ref(&t), &red);
+        assert!(shape.checked, "バッジが出ている状態と一致させる");
+        assert!(!shape.enabled);
+        // 手動付与そのものは残る（「すべてのタグを外す」で落とせる逃げ道）。
+        assert!(store.assigned_ids(&t.key).contains(&red));
+    }
+
+    /// ルールが配っていない項目が 1 つでも手動で付いていれば押せる（その項目の表示は変わる）。
+    #[test]
+    fn a_manual_assignment_outside_the_rule_keeps_the_item_togglable() {
+        let (store, red) = store_with_a_tag();
+        store.set_rules(vec![TagRule::new(red.clone(), "*.bak", "", true)]);
+        let overlapped = target("a.bak");
+        let manual_only = target("b.txt");
+        store.assign(&overlapped.key, &red);
+        store.assign(&manual_only.key, &red);
+
+        let shape = menu_state_for(&store, &[overlapped, manual_only], &red);
+        assert!(shape.checked);
+        assert!(shape.enabled);
+    }
+
+    /// 一部にしか付いていないタグはチェックが立たない（トグルは付ける側へ倒れる, #1317）。
+    /// ルールを足してもこの規則は変わらない。
+    #[test]
+    fn a_tag_on_only_some_of_the_selection_is_unchecked() {
+        let (store, red) = store_with_a_tag();
+        let tagged = target("a.txt");
+        let untagged = target("b.txt");
+        store.assign(&tagged.key, &red);
+
+        let shape = menu_state_for(&store, &[tagged, untagged], &red);
+        assert!(!shape.checked);
+        assert!(shape.enabled);
     }
 }

@@ -32,6 +32,7 @@ pub mod roles_updater;
 pub mod smb_connection_service;
 pub mod tag_follow;
 pub mod tag_manager;
+pub mod tag_rule;
 pub mod transfer_rate;
 pub mod tree_item_model;
 pub mod unique_name;

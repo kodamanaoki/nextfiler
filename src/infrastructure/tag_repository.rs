@@ -26,13 +26,23 @@
 //!
 //! [assignments]
 //! "file:///C:/work/a.txt" = ["t1"]
+//!
+//! [[rules]]
+//! tag = "t1"
+//! condition = "*.bak type:txt"
+//! under = "file:///C:/work"
+//! enabled = true
 //! ```
+//!
+//! `[[rules]]` は自動付与ルール（#1455）。`condition` は検索のトークン表記そのままで、
+//! 解釈は [`TagRule`](crate::application::tag_rule::TagRule) が持つ。
 //!
 //! `assignments` のキーは `VirtualPath::to_canonical_url()` の文字列。手で書き足した生パスも
 //! [`TagManager::load_state`](crate::application::tag_manager::TagManager::load_state) が
 //! 正規化して受け取る。
 
 use crate::application::tag_manager::TagSnapshot;
+use crate::application::tag_rule::TagRule;
 use crate::domain::tag::{Tag, TagColor, TagId};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -178,6 +188,8 @@ struct TagFile {
     tags: Vec<TagEntry>,
     /// アイテムの正規 URL → 付与タグ ID。
     assignments: HashMap<String, Vec<String>>,
+    /// 自動付与ルール（#1455）。定義順に評価する。
+    rules: Vec<RuleEntry>,
 }
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -186,6 +198,26 @@ struct TagEntry {
     name: String,
     /// 色の保存文字列（[`TagColor::as_str`]）。
     color: String,
+}
+
+/// 自動付与ルール 1 件（#1455）。
+///
+/// 条件は**検索のトークン表記そのまま**（`*.bak type:txt`）で持つ。解釈済みの構造を
+/// 展開して書くと、`SearchQuery` に条件が 1 つ増えるたびにこのファイル形式も変わる——
+/// トークン表記は往復変換が保証されている（`to_omnibar_text` / `parse_omnibar_text`）ので、
+/// 1 つの文字列で足りる。人が `tags.toml` を開いたときに読めるのも同じ形である。
+#[derive(Serialize, Deserialize, Debug, Default)]
+#[serde(default)]
+struct RuleEntry {
+    /// 配るタグの ID。
+    tag: String,
+    /// 条件のトークン表記。
+    condition: String,
+    /// 場所の限定（正規 URL）。空なら場所で絞らない。
+    under: String,
+    /// 有効か。**未設定（`None`）は有効**——手で書き足したルールが黙って効かないほうが
+    /// 分かりにくい。
+    enabled: Option<bool>,
 }
 
 impl TagFile {
@@ -210,6 +242,16 @@ impl TagFile {
                         key.clone(),
                         ids.iter().map(|i| i.as_str().to_string()).collect(),
                     )
+                })
+                .collect(),
+            rules: snapshot
+                .rules
+                .iter()
+                .map(|r| RuleEntry {
+                    tag: r.tag.as_str().to_string(),
+                    condition: r.condition_text(),
+                    under: r.under.clone().unwrap_or_default(),
+                    enabled: Some(r.enabled),
                 })
                 .collect(),
         }
@@ -238,6 +280,21 @@ impl TagFile {
                 .map(|(key, ids)| (key, ids.into_iter().map(TagId::new).collect()))
                 .collect(),
             next_id: self.next_id,
+            rules: self
+                .rules
+                .into_iter()
+                // タグを指していないルールは何も配れないので捨てる。手編集で `tag` を
+                // 書き忘れた行が、条件だけ持ったまま残るのを防ぐ。
+                .filter(|r| !r.tag.trim().is_empty())
+                .map(|r| {
+                    TagRule::new(
+                        TagId::new(r.tag),
+                        &r.condition,
+                        &r.under,
+                        r.enabled.unwrap_or(true),
+                    )
+                })
+                .collect(),
         }
     }
 }
@@ -439,5 +496,99 @@ color = "red"
             text.contains(&format!("version = {CURRENT_TAGS_VERSION}")),
             "{text}"
         );
+    }
+
+    // ---- 自動付与ルール（#1455）----
+
+    /// ルールは条件・場所・有効の 3 つとも往復する。どれか 1 つ落ちると、開いて保存した
+    /// だけでルールの意味が変わる。
+    #[test]
+    fn rules_round_trip() {
+        let (_dir, repo) = temp_repo();
+        let mut snapshot = sample();
+        let red = snapshot.tags[0].id.clone();
+        let blue = snapshot.tags[1].id.clone();
+        snapshot.rules = vec![
+            TagRule::new(red.clone(), "*.bak type:txt", r"C:\work", true),
+            TagRule::new(blue.clone(), "after:2026-01-01", "", false),
+        ];
+        repo.save(&snapshot).expect("保存できるはず");
+
+        let (loaded, failure) = repo.load();
+        assert_eq!(failure, None);
+        assert_eq!(loaded.rules, snapshot.rules);
+    }
+
+    /// 手で書き足したルールに `enabled` が無ければ**有効**として読む。無効側へ倒すと、
+    /// 書いたのに何も起きないルールが黙って残る。
+    #[test]
+    fn a_hand_written_rule_without_enabled_is_active() {
+        let (dir, repo) = temp_repo();
+        fs::write(
+            dir.path().join("tags.toml"),
+            concat!(
+                "version = 1
+next_id = 2
+
+",
+                "[[tags]]
+id = \"t1\"
+name = \"作業中\"
+color = \"red\"
+
+",
+                "[[rules]]
+tag = \"t1\"
+condition = \"*.bak\"
+",
+            ),
+        )
+        .expect("書けるはず");
+
+        let (loaded, failure) = repo.load();
+        assert_eq!(failure, None);
+        assert_eq!(loaded.rules.len(), 1);
+        assert!(loaded.rules[0].enabled);
+        assert_eq!(loaded.rules[0].under, None);
+    }
+
+    /// タグを指していない行は捨てる。残すと、配る先の無いルールが一覧に並ぶ。
+    #[test]
+    fn a_rule_without_a_tag_is_discarded() {
+        let (dir, repo) = temp_repo();
+        fs::write(
+            dir.path().join("tags.toml"),
+            concat!(
+                "version = 1
+next_id = 2
+
+",
+                "[[tags]]
+id = \"t1\"
+name = \"作業中\"
+color = \"red\"
+
+",
+                "[[rules]]
+condition = \"*.bak\"
+",
+            ),
+        )
+        .expect("書けるはず");
+
+        assert!(repo.load().0.rules.is_empty());
+    }
+
+    /// ルールを持たない既存の `tags.toml`（#1455 より前に書かれたもの）もそのまま読める。
+    #[test]
+    fn a_file_without_a_rules_table_still_loads() {
+        let (_dir, repo) = temp_repo();
+        let snapshot = sample();
+        repo.save(&snapshot).expect("保存できるはず");
+
+        let (loaded, failure) = repo.load();
+        assert_eq!(failure, None);
+        assert!(loaded.rules.is_empty());
+        assert_eq!(loaded.tags, snapshot.tags);
     }
 }
