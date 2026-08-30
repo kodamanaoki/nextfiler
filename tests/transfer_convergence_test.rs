@@ -199,6 +199,7 @@ fn every_job_request_is_classified() {
     let ast = syn::parse_file(&text).expect("job_manager.rs を Rust として解析できること");
     let mut declared = DeclaredRequests {
         names: BTreeSet::new(),
+        in_trait_impl: false,
     };
     declared.visit_file(&ast);
 
@@ -367,12 +368,14 @@ fn the_parser_finds_calls_regardless_of_how_they_are_written() {
     );
 }
 
-/// 制限付き公開（`pub(crate)` など）の `request_*` も分類の対象に入ること。
+/// 外から呼べる `request_*` は、**可視性の書き方と impl の種類にかかわらず**分類の対象に
+/// 入ること。落ちるのは inherent impl の private だけ。
 ///
-/// `Visibility::Public` だけを見ていると、`pub(crate) fn request_*` で足された新しい転送が
-/// 分類も呼び出し走査もすり抜ける。実ツリーに今その形が無いので、見本で固定する。
+/// `Visibility::Public` だけを見ると `pub(crate)` 系が漏れ、`Inherited` を一律 private と
+/// 見なすと trait impl のメソッドが漏れる。どちらも「その形で新しい転送を足すと検査が黙って
+/// 緩む」形。実ツリーに今その形が無いので、見本で固定する。
 #[test]
-fn restricted_visibility_requests_are_still_declared() {
+fn requests_are_declared_regardless_of_how_they_are_exposed() {
     const SAMPLE: &str = r#"
         impl JobManager {
             pub fn request_public(&self) {}
@@ -382,11 +385,18 @@ fn restricted_visibility_requests_are_still_declared() {
             fn request_private(&self) {}
             pub fn submit_something(&self) {}
         }
+
+        // trait impl のメソッドに可視性は書けない（構文として付けられず常に `Inherited`）が、
+        // trait が見えるところからは呼べる。
+        impl JobRequests for JobManager {
+            fn request_via_trait(&self) {}
+        }
     "#;
 
     let ast = syn::parse_file(SAMPLE).expect("見本を解析できること");
     let mut declared = DeclaredRequests {
         names: BTreeSet::new(),
+        in_trait_impl: false,
     };
     declared.visit_file(&ast);
 
@@ -401,8 +411,9 @@ fn restricted_visibility_requests_are_still_declared() {
             "request_in_path",
             "request_public",
             "request_super",
+            "request_via_trait",
         ],
-        "private だけを落とし、制限付き公開は分類の対象に入れること"
+        "inherent impl の private だけを落とし、制限付き公開と trait impl は分類の対象に入れること"
     );
 }
 
@@ -533,21 +544,40 @@ impl SubmissionVisitor {
 
 /// `JobManager` が外から呼べる形で持っている `request_*` の綴り。
 ///
-/// 落とすのは**private だけ**（`Visibility::Inherited`）。`pub` に限ると
-/// `pub(crate)` / `pub(super)` / `pub(in …)` が漏れ、その可視性で新しい転送 request を足すと
-/// `declared` に入らない＝分類も要求されず、`TRANSFER_REQUESTS` に無いので呼び出しの走査にも
-/// 出ない——「新しい `request_*` は分類しないと通らない」という契約をすり抜ける。
-/// presentation は同じクレートなので `pub(crate)` でも投入できる。
+/// 落とすのは**inherent impl の private だけ**。ここを狭く見ると、その可視性で新しい転送
+/// request を足したときに `declared` へ入らない＝分類も要求されず、`TRANSFER_REQUESTS` に
+/// 無いので呼び出しの走査にも出ない——「新しい `request_*` は分類しないと通らない」という
+/// 契約が**二重にすり抜ける**。過去 2 回それで狭すぎた:
+///
+/// - `Visibility::Public` だけだと `pub(crate)` / `pub(super)` / `pub(in …)` が漏れる。
+///   presentation は同じクレートなので `pub(crate)` でも投入できる。
+/// - `Visibility::Inherited` を一律 private と見なすと、**trait impl のメソッドが漏れる**。
+///   trait impl に可視性修飾は書けず（構文として付けられない）常に `Inherited` になるが、
+///   公開 trait の実装なら trait が見えるところから呼べる。
+///
+/// そこで `ItemImpl::trait_` を辿って inherent impl か trait impl かを持ち回り、**inherent
+/// impl の `Inherited` だけ**を落とす。多めに拾う側の誤りは「分類しろ」と赤くなるだけで、
+/// 少なく拾う側の誤りは黙って緩む。
 #[derive(Debug, PartialEq, Eq)]
 struct DeclaredRequests {
     names: BTreeSet<String>,
+    /// いま辿っている `impl` が trait impl か。
+    in_trait_impl: bool,
 }
 
 impl<'ast> Visit<'ast> for DeclaredRequests {
+    fn visit_item_impl(&mut self, node: &'ast syn::ItemImpl) {
+        // 入れ子の `impl`（関数本体の中など）から戻れるよう、退避して復元する。
+        let outer = self.in_trait_impl;
+        self.in_trait_impl = node.trait_.is_some();
+        syn::visit::visit_item_impl(self, node);
+        self.in_trait_impl = outer;
+    }
+
     fn visit_impl_item_fn(&mut self, node: &'ast syn::ImplItemFn) {
         syn::visit::visit_impl_item_fn(self, node);
 
-        if matches!(node.vis, syn::Visibility::Inherited) {
+        if matches!(node.vis, syn::Visibility::Inherited) && !self.in_trait_impl {
             return;
         }
         let name = node.sig.ident.to_string();
