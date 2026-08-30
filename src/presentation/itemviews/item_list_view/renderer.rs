@@ -21,8 +21,6 @@ use windows::Win32::Graphics::Gdi::{
 /// 足すのは「hover が途中まで載っている」状態で、地と hover 色の間を補間して表す。
 #[derive(Clone, Copy)]
 struct BackplateColors {
-    /// hover が 0 のときに見えている地。補間の始点。
-    ground: COLORREF,
     /// 選択行の面。
     selected: COLORREF,
     /// 選択行に hover が乗り切った面。
@@ -38,7 +36,13 @@ impl BackplateColors {
     ///
     /// `alpha` の両端は #682 以前の見た目と完全に一致する（0 = hover 前、1 = hover 中）。
     /// フェードは間を埋めるだけで、静止した状態の配色は動かさない。
-    fn fill(&self, selected: bool, alpha: f32) -> Option<COLORREF> {
+    ///
+    /// **`ground`（hover が 0 のときに見えている地）は行ごとに受け取る。** 交互行色（#1430）で
+    /// 帯を敷いた行は地が帯の色なので、ビュー共通の [`Palette::bg`] を始点にすると hover の
+    /// 入りぎわ 1 コマだけ帯が消えて地色へ飛ぶ。
+    ///
+    /// [`Palette::bg`]: super::Palette
+    fn fill(&self, selected: bool, alpha: f32, ground: COLORREF) -> Option<COLORREF> {
         if selected {
             // 選択面は hover が無くても塗る。hover ぶんはそこから濃い面へ寄せる。
             return Some(motion::lerp_color(
@@ -52,8 +56,37 @@ impl BackplateColors {
         if self.high_contrast || alpha <= 0.0 {
             return None;
         }
-        Some(motion::lerp_color(self.ground, self.hover, alpha))
+        Some(motion::lerp_color(ground, self.hover, alpha))
     }
+}
+
+/// このビューが交互行色（#1430）の帯を敷くなら、その色。`None` は敷かない。
+///
+/// **表示モードの門番はここ 1 か所。** 帯を敷くのは詳細（List）表示だけで、グリッドはセルが
+/// 格子に並ぶので「1 行おき」に対応する単位が無く、ツリーは階層をインデントで読ませる場所
+/// （1 行おきの帯は親子関係と無関係な縞を重ねるだけ）。File Pilot も list / column view に
+/// 限って grid view を外している。
+///
+/// `view_fill` が `None` になるのは設定オフとハイコントラストのときで、その判断は
+/// [`Theme::alternating_row_fill`](crate::presentation::theme::Theme::alternating_row_fill) が
+/// 持つ。ここはモードだけを見る。
+fn view_stripe_color(mode: ViewMode, view_fill: Option<COLORREF>) -> Option<COLORREF> {
+    if mode != ViewMode::List {
+        return None;
+    }
+    view_fill
+}
+
+/// 行 `index` が帯の側か（#1430）。
+///
+/// 偶奇は**モデルの可視 index** で採る。グループ表示（#880）の見出しは可視 index 空間に存在
+/// しないので、グループをまたいでも縞は途切れずに続く（グループごとに数え直すと、見出しの
+/// 上下で同じ色が 2 行並ぶ）。
+///
+/// 塗るのは**奇数行**（2 行目・4 行目…）。先頭行を地のままにしておくと、設定を切ったときと
+/// 一覧の上端が一致する。
+fn row_is_striped(index: usize) -> bool {
+    index % 2 == 1
 }
 
 /// 項目 `index` に載っている hover の濃さ（#682）。
@@ -551,7 +584,34 @@ fn item_touches(state: &ViewState, index: usize, area: &PaintArea) -> bool {
     } else {
         state.layouter.row_rect(index)
     };
-    rect.is_some_and(|r| area.touches(r, overlay_bleed(state.dpi)))
+    rect.is_some_and(|r| {
+        area.touches(
+            item_hit_rect(state.mode, r, state.client_width),
+            overlay_bleed(state.dpi),
+        )
+    })
+}
+
+/// [`item_touches`] が実際に測る矩形。**「描く範囲」と「飛ばす判定」を揃えるための 1 か所**。
+///
+/// 行は交互行色（#1430）の帯を**クライアント幅いっぱい**に敷くので、判定もその幅で行う
+/// （グループ見出しが `state.client_width` で測っているのと同じ）。[`Layouter::row_rect`] の幅は
+/// 列の合計幅でしかなく、そのまま使うと**列より右だけが更新矩形になったコマで行が飛ばされ、
+/// 帯の右側が地のまま残る**。
+///
+/// グリッドのセルは幅いっぱいに広げない。セルは隙間なく並ぶので、広げると 1 セルの無効化が
+/// その行のセル全部を巻き込む（#1660 の「余裕を足すと周囲のセルまで対象に入る」がさらに効く）。
+///
+/// [`Layouter::row_rect`]: crate::presentation::itemviews::layouter::Layouter::row_rect
+fn item_hit_rect(mode: ViewMode, rect: Rect, client_width: i32) -> Rect {
+    if mode == ViewMode::Grid {
+        return rect;
+    }
+    Rect {
+        x: 0,
+        width: client_width.max(rect.width),
+        ..rect
+    }
 }
 
 /// 既存画素をずらすスクロール（#1661）から外す状況。
@@ -977,7 +1037,6 @@ fn draw_row_backplates(
     // コントラストを担保したい配色では邪魔にしかならない。
     let hc = state.palette.high_contrast;
     let backplate = BackplateColors {
-        ground: state.palette.bg,
         selected: sel_bg,
         selected_hover: sel_hover_bg,
         hover: hover_bg,
@@ -999,6 +1058,11 @@ fn draw_row_backplates(
         let sel_stroke_brush = CreateSolidBrush(state.palette.sel_stroke);
         let focus_brush = CreateSolidBrush(state.palette.focus_stroke);
         let hover_brush = CreateSolidBrush(state.palette.hover_stroke);
+        // 交互行色（#1430）の帯は色が全行で同じなので、ブラシは 1 本を使い回す（行ごとに
+        // 作ると可視行ぶんの GDI オブジェクト生成が毎コマ乗る）。設定オフ・グリッド・ツリーでは
+        // `view_stripe_color` が `None` を返すので、そもそも作らない。
+        let stripe_color = view_stripe_color(state.mode, state.alternating_fill);
+        let stripe_brush = stripe_color.map(|c| CreateSolidBrush(c));
 
         for index in first..last {
             if !item_touches(state, index, area) {
@@ -1010,6 +1074,29 @@ fn draw_row_backplates(
             let row_y = row_rect.y;
             let row_h = row_rect.height;
             let selected = state.selection.is_selected(index);
+
+            // 交互行色（#1430）の帯。選択・hover のバックプレートより**先に**、角丸も
+            // インセットも付けずに敷く。帯は「行の位置を追う地」であって状態表示ではないので、
+            // 状態のバックプレートは常にこの上へ載る（重なりの優先順位は
+            // `docs/dev/specs/ui/listview.md` §9）。
+            //
+            // 幅はクライアント幅いっぱい。列の合計幅で止めると、列がクライアント幅に届かない
+            // ときに縞が画面の途中で切れて縦の継ぎ目が出る（グループ見出しを全幅で描くのと
+            // 同じ理由）。**幅は当たり判定と同じ `item_hit_rect` から採る**——2 つの式に分けると、
+            // 片方だけ変えたときに「判定は拾うのに塗らない／塗るのに拾わない」がすり抜ける。
+            let stripe = stripe_color.filter(|_| row_is_striped(index));
+            if stripe.is_some()
+                && let Some(brush) = stripe_brush
+            {
+                let band = item_hit_rect(state.mode, row_rect, state.client_width);
+                let band = RECT {
+                    left: band.x,
+                    top: band.y,
+                    right: band.x + band.width,
+                    bottom: band.y + band.height,
+                };
+                let _ = FillRect(hdc, &band, brush);
+            }
 
             // 選択・hover のバックプレート（#675）。行の左右へインセットを取り、角丸で
             // 「行の内側に浮かぶ」形にする。上下はインセットせず行高いっぱい（行高が 20px と
@@ -1023,7 +1110,9 @@ fn draw_row_backplates(
             };
             // hover / selected / selected+hover の 3 状態（#675）を、hover の濃さ `alpha` で
             // 連続的に繋ぐ（#682）。選択が hover に優先し、選択中の hover はさらに一段濃い面。
-            if let Some(color) = backplate.fill(selected, alpha) {
+            // 補間の始点は**この行の地**——帯を敷いた行では帯の色になる。
+            let ground = stripe.unwrap_or(state.palette.bg);
+            if let Some(color) = backplate.fill(selected, alpha, ground) {
                 fill_backplate(hdc, canvas.as_ref(), bg, radius, color);
             }
             if hc && alpha > 0.0 && !selected {
@@ -1081,6 +1170,9 @@ fn draw_row_backplates(
         let _ = DeleteObject(sel_stroke_brush.into());
         let _ = DeleteObject(focus_brush.into());
         let _ = DeleteObject(hover_brush.into());
+        if let Some(brush) = stripe_brush {
+            let _ = DeleteObject(brush.into());
+        }
         // ここで `canvas` が drop され、HDC から GDI+ の Graphics が外れる。以降 GDI で描いてよい。
     }
 }
@@ -1424,7 +1516,6 @@ fn draw_grid_backplates(
     // 行と同じ扱い: ハイコントラストは角丸なし・未選択 hover は枠のみ（#905）。
     let hc = state.palette.high_contrast;
     let backplate = BackplateColors {
-        ground: state.palette.bg,
         selected: sel_bg,
         selected_hover: sel_hover_bg,
         hover: state.palette.hover_bg,
@@ -1458,7 +1549,7 @@ fn draw_grid_backplates(
                 right: cell.x + cell.width - inset,
                 bottom: cell.y + cell.height - inset,
             };
-            if let Some(color) = backplate.fill(selected, alpha) {
+            if let Some(color) = backplate.fill(selected, alpha, state.palette.bg) {
                 fill_backplate(hdc, canvas.as_ref(), bg, radius, color);
             }
             if hc && alpha > 0.0 && !selected {
@@ -2269,9 +2360,10 @@ fn draw_text(
 mod tests {
     use super::{
         BackplateColors, CELL_PADDING, INDENT_PER_LEVEL, NAME_MIN_TEXT_WIDTH, PaintArea, Rect,
-        ScrollGuards, ScrollShift, dim_toward, dirty_rect, fit_name_for_width, grid_label_format,
-        grid_overlay_rect, name_cell_fixed_width, name_cell_indent, name_col_min_width,
-        name_text_right, overlay_badge_rect, overlay_bleed, overlay_step, scroll_shift, touches,
+        ScrollGuards, ScrollShift, ViewMode, dim_toward, dirty_rect, fit_name_for_width,
+        grid_label_format, grid_overlay_rect, item_hit_rect, name_cell_fixed_width,
+        name_cell_indent, name_col_min_width, name_text_right, overlay_badge_rect, overlay_bleed,
+        overlay_step, row_is_striped, scroll_shift, touches, view_stripe_color,
     };
     use crate::presentation::theme::TextStyle;
     use crate::presentation::theme::typography::create_font;
@@ -2287,9 +2379,11 @@ mod tests {
     const SELECTED_HOVER: COLORREF = COLORREF(0x0000_0080);
     const HOVER: COLORREF = COLORREF(0x0000_0020);
 
+    /// 交互行色（#1430）の帯を敷いた行の地。地と hover の間にある値を選ぶ。
+    const STRIPE: COLORREF = COLORREF(0x0000_0010);
+
     fn colors(high_contrast: bool) -> BackplateColors {
         BackplateColors {
-            ground: GROUND,
             selected: SELECTED,
             selected_hover: SELECTED_HOVER,
             hover: HOVER,
@@ -2302,21 +2396,56 @@ mod tests {
         // フェード（#682）は状態の**間**を埋めるだけで、静止した見た目は #675 / #731 のまま。
         // 端がずれると、アニメーションを切っている環境で配色が変わってしまう。
         let c = colors(false);
-        assert_eq!(c.fill(false, 0.0), None, "hover 無しの未選択行は塗らない");
-        assert_eq!(c.fill(false, 1.0), Some(HOVER));
-        assert_eq!(c.fill(true, 0.0), Some(SELECTED));
-        assert_eq!(c.fill(true, 1.0), Some(SELECTED_HOVER));
+        assert_eq!(
+            c.fill(false, 0.0, GROUND),
+            None,
+            "hover 無しの未選択行は塗らない"
+        );
+        assert_eq!(c.fill(false, 1.0, GROUND), Some(HOVER));
+        assert_eq!(c.fill(true, 0.0, GROUND), Some(SELECTED));
+        assert_eq!(c.fill(true, 1.0, GROUND), Some(SELECTED_HOVER));
+    }
+
+    /// #1430: hover の補間の始点は**その行の地**。帯を敷いた行では帯の色から始まる。
+    ///
+    /// 地をビュー共通の [`Palette::bg`] に決め打つと、hover が乗り始めた瞬間にその行の帯が
+    /// 消えて地色へ飛ぶ（`alpha` が小さいほど帯との差が大きい）。`ground` を引数にしたのは
+    /// そのため——フィールドに残すと、行ごとに差し替え忘れても型が教えてくれない。
+    #[test]
+    fn a_striped_row_fades_from_the_stripe_not_the_view_ground() {
+        let c = colors(false);
+        assert_eq!(
+            c.fill(false, 0.0, STRIPE),
+            None,
+            "hover 前は塗らない（帯は行の描画側が既に敷いている）"
+        );
+        let start = c.fill(false, 0.01, STRIPE).expect("入りぎわは塗る");
+        assert!(
+            start.0 >= STRIPE.0 && start.0 < HOVER.0,
+            "帯の色から hover へ向かっていない: {start:?}"
+        );
+        // 同じ濃さでも、地が違えば結果が違う（＝地を無視していない）。
+        assert_ne!(
+            c.fill(false, 0.5, STRIPE),
+            c.fill(false, 0.5, GROUND),
+            "行の地が補間に効いていない"
+        );
+        // 乗り切ったところは地に依らず hover 色（静止した見た目は #675 のまま）。
+        assert_eq!(c.fill(false, 1.0, STRIPE), Some(HOVER));
+        // 選択面は行の地を覆うので、帯があっても無くても同じ。
+        assert_eq!(c.fill(true, 0.0, STRIPE), Some(SELECTED));
+        assert_eq!(c.fill(true, 1.0, STRIPE), Some(SELECTED_HOVER));
     }
 
     #[test]
     fn a_partial_hover_lands_between_the_two_states() {
         let c = colors(false);
-        let midway = c.fill(false, 0.5).expect("途中の hover は塗る");
+        let midway = c.fill(false, 0.5, GROUND).expect("途中の hover は塗る");
         assert!(
             midway.0 > GROUND.0 && midway.0 < HOVER.0,
             "地と hover の間に無い: {midway:?}"
         );
-        let midway = c.fill(true, 0.5).expect("選択行は常に塗る");
+        let midway = c.fill(true, 0.5, GROUND).expect("選択行は常に塗る");
         assert!(
             midway.0 > SELECTED.0 && midway.0 < SELECTED_HOVER.0,
             "選択面と選択+hover 面の間に無い: {midway:?}"
@@ -2328,11 +2457,96 @@ mod tests {
         // HC の hover は面ではなく 1px 枠（#905）。濃さに関わらず塗らない。
         let c = colors(true);
         for alpha in [0.0, 0.5, 1.0] {
-            assert_eq!(c.fill(false, alpha), None, "alpha={alpha}");
+            assert_eq!(c.fill(false, alpha, GROUND), None, "alpha={alpha}");
+            assert_eq!(c.fill(false, alpha, STRIPE), None, "帯があっても同じ");
         }
         // 選択面は HC でも塗る（塗らないとどれが選択中か分からない）。
-        assert_eq!(c.fill(true, 0.0), Some(SELECTED));
-        assert_eq!(c.fill(true, 1.0), Some(SELECTED_HOVER));
+        assert_eq!(c.fill(true, 0.0, GROUND), Some(SELECTED));
+        assert_eq!(c.fill(true, 1.0, GROUND), Some(SELECTED_HOVER));
+    }
+
+    /// #1430: 帯を敷くのは詳細（List）表示だけ。
+    ///
+    /// グリッドとツリーは同じ `ItemListView` の別モードで、行の描画経路（`draw_row_backplates`）を
+    /// ツリーと共有している。モードを見ないと**ツリーにも縞が出る**——階層をインデントで読ませる
+    /// 場所に、親子関係と無関係な 1 行おきの帯が重なる。
+    #[test]
+    fn only_the_details_view_gets_a_stripe() {
+        assert_eq!(
+            view_stripe_color(ViewMode::List, Some(STRIPE)),
+            Some(STRIPE)
+        );
+        assert_eq!(view_stripe_color(ViewMode::Grid, Some(STRIPE)), None);
+        assert_eq!(view_stripe_color(ViewMode::Tree, Some(STRIPE)), None);
+        // 設定オフ・ハイコントラスト（`Theme::alternating_row_fill` が `None`）はモードに依らず
+        // 敷かない。
+        for mode in [ViewMode::List, ViewMode::Grid, ViewMode::Tree] {
+            assert_eq!(view_stripe_color(mode, None), None, "{mode:?}");
+        }
+    }
+
+    /// #1430: 行の当たり判定は帯と同じくクライアント幅いっぱい。
+    ///
+    /// 帯は列の合計幅ではなくクライアント幅まで敷く（列が幅に届かないと縞が画面の途中で切れて
+    /// 縦の継ぎ目が出るため）。塗りだけ広げて判定を `row_rect` の幅のままにすると、**列より右
+    /// だけが更新矩形になったコマでその行が飛ばされ**、帯の右側が地のまま残る。
+    ///
+    /// グリッドのセルは広げない——セルは隙間なく並ぶので、広げると 1 セルの無効化がその行の
+    /// セル全部を巻き込む。
+    #[test]
+    fn a_row_is_measured_across_the_client_width_but_a_cell_is_not() {
+        let row = Rect {
+            x: 0,
+            y: 40,
+            width: 300, // 列の合計幅
+            height: 20,
+        };
+        let widened = item_hit_rect(ViewMode::List, row, 900);
+        assert_eq!((widened.x, widened.width), (0, 900));
+        assert_eq!(
+            (widened.y, widened.height),
+            (row.y, row.height),
+            "縦は動かさない"
+        );
+        assert_eq!(
+            item_hit_rect(ViewMode::Tree, row, 900).width,
+            900,
+            "ツリーも行の経路（帯は敷かないが判定は同じ関数）"
+        );
+        assert_eq!(
+            item_hit_rect(ViewMode::Grid, row, 900),
+            row,
+            "グリッドのセルは広げない"
+        );
+        // クライアントより列が広い（横スクロールぶん）ときは狭めない。
+        assert_eq!(item_hit_rect(ViewMode::List, row, 100).width, 300);
+
+        // 列より右だけが汚れたコマ: 広げた矩形なら拾い、`row_rect` のままだと落とす。
+        let dirty = RECT {
+            left: 500,
+            top: 40,
+            right: 900,
+            bottom: 60,
+        };
+        let area = PaintArea {
+            bounds: dirty,
+            region: None,
+        };
+        assert!(area.touches(widened, 0), "帯を敷く幅で測れば拾う");
+        assert!(
+            !area.touches(row, 0),
+            "列の合計幅のままだと落ちる（この差が #1430 の穴）"
+        );
+    }
+
+    /// #1430: 縞は 2 行目から始まり、1 行おきに続く。
+    ///
+    /// 先頭行を地のままにするのは、設定を切ったときと一覧の上端が一致するため。偶数側を塗ると
+    /// 「オンにした瞬間に一番上の行の色が変わる」ので、切り替えたことに気付きにくい。
+    #[test]
+    fn the_stripe_starts_at_the_second_row() {
+        let striped: Vec<bool> = (0..6).map(row_is_striped).collect();
+        assert_eq!(striped, [false, true, false, true, false, true]);
     }
 
     #[test]

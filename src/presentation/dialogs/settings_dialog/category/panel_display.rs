@@ -25,6 +25,7 @@ pub const ID_CHECK_NEW_TAB_FIND_EXISTING: i32 = 408;
 pub const ID_CHECK_BLANK_DBLCLICK_GO_UP: i32 = 409;
 pub const ID_CHECK_TOOLBAR: i32 = 410;
 pub const ID_CHECK_STATUS_BAR: i32 = 411;
+pub const ID_CHECK_ALTERNATING_ROWS: i32 = 412;
 
 // 行の矩形（96dpi 換算・`(x, y, width, height)`）。**`create` と `reposition` はこの表だけを
 // 見る。** 座標を両方へ書いていたため、#1505 で 2 行足したときに `reposition` 側が旧座標のまま
@@ -34,24 +35,26 @@ const ROW_TREE_VIEW: (i32, i32, i32, i32) = (16, 48, 220, 24);
 const ROW_TOOLBAR: (i32, i32, i32, i32) = (16, 80, 300, 24);
 const ROW_STATUS_BAR: (i32, i32, i32, i32) = (16, 112, 300, 24);
 const ROW_DIM_INACTIVE_PANE: (i32, i32, i32, i32) = (16, 144, 300, 24);
-const ROW_NEW_TAB_LABEL: (i32, i32, i32, i32) = (16, 184, 300, 20);
-const ROW_NEW_TAB_CURRENT: (i32, i32, i32, i32) = (16, 208, 300, 24);
-const ROW_NEW_TAB_HOME: (i32, i32, i32, i32) = (16, 236, 300, 24);
-const ROW_NEW_TAB_FIND_EXISTING: (i32, i32, i32, i32) = (16, 268, 420, 24);
-const ROW_NATURAL_SORT: (i32, i32, i32, i32) = (16, 308, 360, 24);
-const ROW_FILTER_CLEAR_ON_GO_UP: (i32, i32, i32, i32) = (16, 340, 420, 24);
-const ROW_BLANK_DBLCLICK_GO_UP: (i32, i32, i32, i32) = (16, 372, 420, 24);
+const ROW_ALTERNATING_ROWS: (i32, i32, i32, i32) = (16, 176, 420, 24);
+const ROW_NEW_TAB_LABEL: (i32, i32, i32, i32) = (16, 216, 300, 20);
+const ROW_NEW_TAB_CURRENT: (i32, i32, i32, i32) = (16, 240, 300, 24);
+const ROW_NEW_TAB_HOME: (i32, i32, i32, i32) = (16, 268, 300, 24);
+const ROW_NEW_TAB_FIND_EXISTING: (i32, i32, i32, i32) = (16, 300, 420, 24);
+const ROW_NATURAL_SORT: (i32, i32, i32, i32) = (16, 340, 360, 24);
+const ROW_FILTER_CLEAR_ON_GO_UP: (i32, i32, i32, i32) = (16, 372, 420, 24);
+const ROW_BLANK_DBLCLICK_GO_UP: (i32, i32, i32, i32) = (16, 404, 420, 24);
 
 /// 生成順に並べた行の矩形。`reposition` が [`DisplayPanel::controls_in_row_order`] と
 /// **同じ長さの配列**として対にするので、片方だけ増やすとコンパイルが通らない。
 ///
 /// 件数は `DISPLAY_IDS` とも突き合わせる（`the_rows_stack_without_overlapping_inside_the_panel`）。
-const ROWS: [(i32, i32, i32, i32); 12] = [
+const ROWS: [(i32, i32, i32, i32); 13] = [
     ROW_DUAL_PANE,
     ROW_TREE_VIEW,
     ROW_TOOLBAR,
     ROW_STATUS_BAR,
     ROW_DIM_INACTIVE_PANE,
+    ROW_ALTERNATING_ROWS,
     ROW_NEW_TAB_LABEL,
     ROW_NEW_TAB_CURRENT,
     ROW_NEW_TAB_HOME,
@@ -70,12 +73,13 @@ const BST_UNCHECKED: usize = 0;
 
 /// フォント適用の対象。ラベルも含める（含めないとダイアログのフォントが当たらず、
 /// システム既定の見た目のまま残る）。
-const DISPLAY_IDS: [i32; 12] = [
+const DISPLAY_IDS: [i32; 13] = [
     ID_CHECK_DUAL_PANE,
     ID_CHECK_TREE_VIEW,
     ID_CHECK_TOOLBAR,
     ID_CHECK_STATUS_BAR,
     ID_CHECK_DIM_INACTIVE_PANE,
+    ID_CHECK_ALTERNATING_ROWS,
     ID_LABEL_NEW_TAB,
     ID_RADIO_NEW_TAB_CURRENT,
     ID_RADIO_NEW_TAB_HOME,
@@ -85,8 +89,9 @@ const DISPLAY_IDS: [i32; 12] = [
     ID_CHECK_BLANK_DBLCLICK_GO_UP,
 ];
 
-/// 表示カテゴリのパネル。デュアルペイン/ツリービュー表示・非アクティブペインの減光（#1429）の
-/// チェックボックスと、新規タブの初期表示（#1261）のラジオボタン、既存タブへの合流（#1712）・
+/// 表示カテゴリのパネル。デュアルペイン/ツリービュー表示・非アクティブペインの減光（#1429）・
+/// 交互行色（#1430）のチェックボックスと、新規タブの初期表示（#1261）のラジオボタン、
+/// 既存タブへの合流（#1712）・
 /// 自然順ソート（#1357）・即時フィルター中の「上へ」（#1442）・余白のダブルクリックで「上へ」
 /// （#1506）・ツールバー / ステータスバーの表示（#1505）のチェックボックスを保持する。
 pub struct DisplayPanel {
@@ -96,6 +101,7 @@ pub struct DisplayPanel {
     toolbar: HWND,
     status_bar: HWND,
     dim_inactive_pane: HWND,
+    alternating_rows: HWND,
     new_tab_label: HWND,
     new_tab_current: HWND,
     new_tab_home: HWND,
@@ -179,6 +185,22 @@ pub fn create(
             ROW_DIM_INACTIVE_PANE.3,
         )
         .id(ID_CHECK_DIM_INACTIVE_PANE)
+        .build()?;
+
+    // 交互行色（#1430）。減光と同じく「一覧の見せ方」の設定なので隣へ置く。帯の色は
+    // テーマの背景から導出し、`config.toml` の `[theme] alternating_row_light` / `_dark` で
+    // 上書きできる。ここは ON/OFF だけを見せる（`[panes] inactive_opacity` と同じ扱い）。
+    let alternating_rows = ControlBuilder::new(parent, dpi)
+        .class(w!("BUTTON"))
+        .text(&crate::fl!("settings-display-alternating-rows"))
+        .style(check_style)
+        .rect(
+            ROW_ALTERNATING_ROWS.0,
+            ROW_ALTERNATING_ROWS.1,
+            ROW_ALTERNATING_ROWS.2,
+            ROW_ALTERNATING_ROWS.3,
+        )
+        .id(ID_CHECK_ALTERNATING_ROWS)
         .build()?;
 
     // 新規タブの初期表示（#1261）。
@@ -371,6 +393,19 @@ pub fn create(
             Some(LPARAM(0)),
         );
 
+        // #1430: 既定はオフ。`[theme]` セクションが無い旧 config も未チェックで開く。
+        let alternating_check = if config.theme.as_ref().is_some_and(|t| t.alternating_rows) {
+            BST_CHECKED
+        } else {
+            BST_UNCHECKED
+        };
+        SendMessageW(
+            alternating_rows,
+            BM_SETCHECK,
+            Some(WPARAM(alternating_check)),
+            Some(LPARAM(0)),
+        );
+
         // 未設定・未知の値はどちらも既定（カレントパス）側を選ぶ (#1261)。
         let home = config.new_tab_opens_home();
         SendMessageW(
@@ -409,6 +444,7 @@ pub fn create(
         toolbar,
         status_bar,
         dim_inactive_pane,
+        alternating_rows,
         new_tab_label,
         new_tab_current,
         new_tab_home,
@@ -422,7 +458,7 @@ pub fn create(
 impl DisplayPanel {
     /// `ROWS` と 1:1 で対応する、生成順のコントロール。
     ///
-    /// 長さを `ROWS` と同じ 12 に固定してあるので、行を足して片方だけ直すとコンパイルが
+    /// 長さを `ROWS` と同じ 13 に固定してあるので、行を足して片方だけ直すとコンパイルが
     /// 通らない（`zip` で組むと末尾が黙って落ちる）。
     fn controls_in_row_order(&self) -> [HWND; ROWS.len()] {
         [
@@ -431,6 +467,7 @@ impl DisplayPanel {
             self.toolbar,
             self.status_bar,
             self.dim_inactive_pane,
+            self.alternating_rows,
             self.new_tab_label,
             self.new_tab_current,
             self.new_tab_home,
@@ -459,6 +496,7 @@ impl SettingsPanel for DisplayPanel {
         config.window.show_toolbar = Self::is_checked(self.toolbar);
         config.window.show_status_bar = Self::is_checked(self.status_bar);
         write_dim_inactive(config, Self::is_checked(self.dim_inactive_pane));
+        write_alternating_rows(config, Self::is_checked(self.alternating_rows));
         // 既定側も明示的に書き出す。書かないと、ホームから戻したときに旧値が残る (#1261)。
         config.window.new_tab_location = Some(
             if Self::is_checked(self.new_tab_home) {
@@ -538,6 +576,23 @@ fn write_filter_clear_on_go_up(config: &mut Config, checked: bool) {
         .clear_on_go_up = Some(checked);
 }
 
+/// 交互行色（#1430）のチェック状態を config へ書き出す。
+///
+/// [`ThemeConfig::alternating_rows`] は `Option<bool>` ではなく素の `bool` なので、`false` は
+/// **必ず書き出される**——「オフへ戻したらキーごと消えて旧 `true` が生き残る」（#1429 が
+/// `Some(false)` を明示的に書いて避けている穴）が型の側で起こり得ない。
+///
+/// 既に `[theme]` を持つ config では**そのセクションの他のキーを巻き添えにしない**（テーマ
+/// パネルが書くモード・フォント・描画効果は残る）。
+///
+/// [`ThemeConfig::alternating_rows`]: crate::domain::config::ThemeConfig::alternating_rows
+fn write_alternating_rows(config: &mut Config, checked: bool) {
+    config
+        .theme
+        .get_or_insert_with(Default::default)
+        .alternating_rows = checked;
+}
+
 /// 一覧の余白のダブルクリックで親フォルダーへ移動するか（#1506）のチェック状態を config へ
 /// 書き出す。
 ///
@@ -556,7 +611,7 @@ fn write_blank_dblclick_go_up(config: &mut Config, checked: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::config::{FilterConfig, NavigationConfig, PaneConfig};
+    use crate::domain::config::{FilterConfig, NavigationConfig, PaneConfig, ThemeConfig};
     use crate::presentation::dialogs::settings_dialog::panel::test_support::PanelHost;
 
     /// 行が重ならず、生成順どおりに上から下へ積まれ、パネルの中に収まること（#1505）。
@@ -636,7 +691,13 @@ mod tests {
         assert_eq!(
             host.next_group_item(dim),
             dim,
-            "チェックボックスの群が新規タブのラベルまで伸びている"
+            "チェックボックスの群が隣まで伸びている"
+        );
+        let alternating = host.control(ID_CHECK_ALTERNATING_ROWS);
+        assert_eq!(
+            host.next_group_item(alternating),
+            alternating,
+            "交互行色（#1430）のチェックボックスの群が新規タブのラベルまで伸びている"
         );
         assert_eq!(
             host.next_group_item(natural),
@@ -689,6 +750,57 @@ mod tests {
             config.inactive_pane_dim_alpha(),
             51,
             "不透明度は既定 80% で解決する"
+        );
+    }
+
+    /// #1430: オフへ戻しても `[theme]` の他のキーを巻き添えにしない。
+    ///
+    /// `[theme]` はテーマパネル（モード・フォント・描画効果）と表示パネル（交互行色）の
+    /// **2 つのパネルが書く**唯一のセクション。片方がセクションごと差し替えると、もう片方の
+    /// 設定が OK のたびに消える。
+    #[test]
+    fn toggling_the_stripe_leaves_the_rest_of_the_theme_section_alone() {
+        let mut config = Config {
+            theme: Some(ThemeConfig {
+                mode: "dark".into(),
+                font_family: Some("Meiryo UI".into()),
+                font_size: Some(11),
+                backdrop: "off".into(),
+                animations: "off".into(),
+                alternating_rows: true,
+                alternating_row_light: Some("#123456".into()),
+                alternating_row_dark: Some("#654321".into()),
+            }),
+            ..Default::default()
+        };
+
+        write_alternating_rows(&mut config, false);
+
+        let theme = config.theme.as_ref().expect("[theme] は残る");
+        assert!(!theme.alternating_rows, "オフが書かれていない");
+        assert_eq!(theme.mode, "dark");
+        assert_eq!(theme.font_family.as_deref(), Some("Meiryo UI"));
+        assert_eq!(theme.font_size, Some(11));
+        assert_eq!(theme.backdrop, "off");
+        assert_eq!(theme.animations, "off");
+        assert_eq!(
+            theme.alternating_row_light.as_deref(),
+            Some("#123456"),
+            "手書きの色は巻き添えで消えない（次にオンへ戻したとき効く）"
+        );
+        assert_eq!(theme.alternating_row_dark.as_deref(), Some("#654321"));
+    }
+
+    /// #1430: `[theme]` セクションが無い旧 config でも、オンにすればセクションごと作られる。
+    #[test]
+    fn turning_the_stripe_on_creates_the_theme_section() {
+        let mut config = Config::default();
+
+        write_alternating_rows(&mut config, true);
+
+        assert!(
+            config.theme.as_ref().is_some_and(|t| t.alternating_rows),
+            "[theme] が作られてオンになっていない"
         );
     }
 

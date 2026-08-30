@@ -794,6 +794,14 @@ struct ViewState {
     dpi: u32,
     /// 配色。
     palette: Palette,
+    /// 交互行色（#1430）で 1 行おきに敷く帯の色。**`None` は帯を描かない**（既定・
+    /// ハイコントラスト・詳細表示以外）。
+    ///
+    /// [`Palette`] に混ぜないのは、パレットがトークンの純粋な導出ビューであるのに対し、こちらは
+    /// **利用者の設定**（`[theme] alternating_rows` と色の上書き）が入った値だから。値は
+    /// [`Theme::alternating_row_fill`](crate::presentation::theme::Theme::alternating_row_fill)
+    /// が 1 か所で決め、ビュー生成と `apply_theme` の両方がそこから取る。
+    alternating_fill: Option<COLORREF>,
     /// 非アクティブペインの減光量（#1429）。中身を描いたあとに [`Palette::bg`] をこの不透明度で
     /// 被せる。**0 は減光しない**（既定・ハイコントラスト・アクティブペイン）。
     ///
@@ -1512,6 +1520,7 @@ impl ItemListView {
             client_width: 0,
             dpi,
             palette: Palette::from_tokens(theme.colors()),
+            alternating_fill: theme.alternating_row_fill(),
             inactive_dim: 0,
             font,
             label,
@@ -1842,6 +1851,10 @@ impl ItemListView {
         }
         state.dpi = dpi;
         state.palette = Palette::from_tokens(theme.colors());
+        // 交互行色（#1430）も同じ 1 か所で取り直す。設定変更（`Theme` ごと作り直される）と
+        // ハイコントラスト切替（`refresh_colors` が `high_contrast` を読み直す）のどちらも
+        // `apply_theme` を通るので、片方だけ古い状態が残らない。
+        state.alternating_fill = theme.alternating_row_fill();
         // 表示中のチップは旧配色・旧 DPI のまま残るため畳む（次の hover で作り直す）。
         state.tip_palette = TipPalette::from_tokens(theme.colors());
         cancel_info_tip(self.handle, state);

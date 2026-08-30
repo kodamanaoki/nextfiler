@@ -101,6 +101,11 @@ const FORBIDDEN_TYPES: &[&str] = &[
 ///
 /// 色（`#B3261E`）や見出しへのアンカー（`#設定`）と取り違えないよう、`#` に続く
 /// 英数字を 1 つのトークンとして切り出してから「全部が数字で 2 桁以上」だけを拾う。
+///
+/// **ちょうど 6 桁の 16 進は色として除く。** 「英字が混ざっていれば色」では
+/// `#353535`（交互行色 #1430 の既定色）のような**全桁が数字の色**を取りこぼし、Issue 参照
+/// として誤検出する。判定を桁数と 16 進性へ寄せると、`#B3261E` と `#353535` が同じ規則で
+/// 落ちる。6 桁の Issue 番号（#100000 以降）は、この Issue 追番では到達しない。
 fn issue_refs(line: &str) -> Vec<String> {
     let mut found = Vec::new();
     let bytes: Vec<char> = line.chars().collect();
@@ -116,12 +121,43 @@ fn issue_refs(line: &str) -> Vec<String> {
             end += 1;
         }
         let token: String = bytes[start..end].iter().collect();
-        if token.len() >= 2 && token.chars().all(|c| c.is_ascii_digit()) {
+        let is_hex_color = token.len() == 6 && token.chars().all(|c| c.is_ascii_hexdigit());
+        if token.len() >= 2 && !is_hex_color && token.chars().all(|c| c.is_ascii_digit()) {
             found.push(format!("#{token}"));
         }
         i = end.max(start);
     }
     found
+}
+
+/// `issue_refs` が Issue 参照と色を取り違えないこと。
+///
+/// 検出器そのものを測っておかないと、除外を広げすぎたとき（＝**黙って通る危険側**）に
+/// 気付けない。走査の等式（`scanned_lines == total_lines`）は「行を飛ばしていないか」しか
+/// 見ておらず、行の中身の判定がゆるむのは捕まえられない。
+#[test]
+fn issue_refs_tell_issue_numbers_from_colors() {
+    let refs = |line: &str| issue_refs(line);
+
+    assert_eq!(refs("詳細は #1430 を参照"), vec!["#1430"]);
+    assert_eq!(refs("#43 と #1512 の 2 件"), vec!["#43", "#1512"]);
+
+    // 6 桁の 16 進は色。英字が混ざっていても、全桁が数字でも同じ規則で落ちる。
+    assert!(refs(r##"executable = "#B3261E""##).is_empty());
+    assert!(
+        refs(r##"alternating_row_dark = "#353535""##).is_empty(),
+        "全桁が数字の色を Issue 参照として拾っている（#1430 で踏んだ穴）"
+    );
+    assert!(refs("#F0F0F0 と #353535").is_empty());
+
+    // 見出しへのアンカーと、1 桁は拾わない（従来どおり）。
+    assert!(refs("[設定](#設定)").is_empty());
+    assert!(refs("#1").is_empty());
+
+    // 6 桁でも 16 進で無ければ Issue 参照のまま（除外を桁数だけへ広げていない）。
+    assert_eq!(refs("#999999"), Vec::<String>::new(), "6 桁の 16 進");
+    assert_eq!(refs("#12345"), vec!["#12345"], "5 桁は色ではない");
+    assert_eq!(refs("#1234567"), vec!["#1234567"], "7 桁は色ではない");
 }
 
 fn contains_word(line: &str, word: &str) -> bool {

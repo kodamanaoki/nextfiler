@@ -31,7 +31,7 @@ use crate::application::item_model::{ItemRoles, RowDecorator};
 use crate::domain::config::AppConfig;
 use crate::domain::file_system::{FileItem, FileType};
 use crate::domain::file_type_group::FileTypeGroup;
-use crate::presentation::theme::color_tokens::ColorTokens;
+use crate::presentation::theme::color_tokens::{ColorTokens, parse_hex_rgb, to_colorref};
 
 /// グループごとの既定色（`0xRRGGBB`）。ライト/ダークの 2 面を 1 行で並べ、片方だけ足す事故を防ぐ。
 ///
@@ -189,20 +189,9 @@ impl RowDecorator for FileColorDecorator {
     }
 }
 
-/// `"#RRGGBB"` / `"RRGGBB"` を `0xRRGGBB` として読む。解釈できなければ `None`。
-fn parse_hex_rgb(text: &str) -> Option<u32> {
-    let body = text.trim().trim_start_matches('#');
-    if body.len() != 6 || !body.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
-    u32::from_str_radix(body, 16).ok()
-}
-
-/// `0xRRGGBB` を `COLORREF`（`0x00BBGGRR`）へ。
-fn to_colorref(rgb: u32) -> COLORREF {
-    let (r, g, b) = ((rgb >> 16) & 0xFF, (rgb >> 8) & 0xFF, rgb & 0xFF);
-    COLORREF((b << 16) | (g << 8) | r)
-}
+// 綴りの解釈（`parse_hex_rgb`）と `COLORREF` への変換（`to_colorref`）は
+// `presentation::theme::color_tokens` から借りる。交互行色（#1430）も設定から色を受けるので、
+// 受け付ける綴りが 2 か所で少しずつずれないよう解釈器を 1 本にしてある。
 
 /// 下地が暗いか。ダーク/ライトのどちらの既定色を採るかの判定に使う。
 ///
