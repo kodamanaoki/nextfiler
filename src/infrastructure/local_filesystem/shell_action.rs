@@ -47,6 +47,12 @@ pub(crate) fn execute(path: &Path, window: Option<isize>) -> Result<(), AppError
 /// **実績（[`RestoreOutcome`]）を `Result` と別に返す**（#1784）。この経路はジョブを起こさない
 /// 同期実行で完了通知を持たないため、履歴へ積むかどうかはここで返す実績だけが決める。実績は
 /// **突き合わせた項目だけ**を見る——見つからなかった項目はこの呼び出しが動かしたものではない。
+///
+/// # 1 件の失敗で打ち切らない（#1935）
+///
+/// [`AppError::RestoreFailed`] に載るのは「失敗した件数 ＋ 突き合わせで見つからなかった件数」
+/// ——どちらも**戻らなかった**という同じ結果なので、利用者向けの件数としては足して 1 つに
+/// する。数え方は [`apply_to_all`]。
 pub(crate) fn restore_items(
     trash_paths: &[PathBuf],
     window: Option<isize>,
@@ -62,21 +68,53 @@ pub(crate) fn restore_items(
         Ok(v) => v,
         Err(e) => return (RestoreOutcome::none(), Err(e)),
     };
-    let result = (|| {
-        for child in &matched.items {
-            invoke_undelete(child, hwnd)?;
-        }
-        if missing > 0 {
-            return Err(AppError::RestoreFailed(missing));
-        }
+    // **1 件の失敗で打ち切らない**（#1935）。ここだけ `?` で抜ける形が残っていた——元の場所が
+    // 失われている項目は Explorer でも戻せないので、そこで打ち切ると**後続の戻せる項目まで
+    // 巻き添え**になる。利用者から見れば「選んだうち先頭のいくつかだけ戻った」であり、テストの
+    // 後始末（`Recycled`）から見れば残骸がそのままごみ箱に残る。
+    let failed = apply_to_all(&matched.items, |child| {
+        invoke_undelete(child, hwnd).inspect_err(|e| {
+            log::warn!(
+                "restore_items: 復元に失敗しました（{}）: {e}",
+                display_name(child, SIGDN_NORMALDISPLAY)
+            );
+        })
+    });
+    let unrecovered = failed + missing;
+    let result = if unrecovered > 0 {
+        Err(AppError::RestoreFailed(unrecovered))
+    } else {
         Ok(())
-    })();
+    };
 
     // **実績は戻り値ではなく実体で測る**（#1765 の恒久削除と同じ理由）。`undelete` は衝突
     // ダイアログをキャンセルされても `Ok` を返すので、戻り値からは「戻した」と「見送った」を
     // 区別できない。途中で失敗して打ち切った場合も、そこまでに戻った分はここが拾う。
     let outcome = probe_restore_outcome(&matched.paths);
     (outcome, result)
+}
+
+/// 全件に `run` を適用し、**1 件の失敗で打ち切らずに**失敗した件数を返す（#1935）。
+///
+/// ごみ箱の一括操作はどれもこの規則で回る。だが規則は 3 か所に**別々に**書かれていて、
+/// [`restore_items`] だけが `?` で打ち切る形のまま残っていた——「打ち切らない」と doc に
+/// 書いてあるのは残りの 2 つだけで、そこに書いた理由（後続の戻せる項目を巻き添えにしない）は
+/// 3 つとも同じである。**同じ規則が 3 通りに書かれていれば、いずれ 1 つがずれる**ので、
+/// 数え方をこの関数へ寄せて全員が通るようにした。
+///
+/// 失敗の報告（`log::warn!`）は `run` の中で行う。項目の名指し方が呼び出しごとに違う
+/// （表示名 / 元の場所）ので、ここへ持ち上げるとどちらかが痩せる。
+///
+/// シェルを起こさない純粋部分なので、「打ち切らない」ことを単体テストで固定できる
+/// （[`match_position`] と同じ理由）。
+fn apply_to_all<T>(items: &[T], mut run: impl FnMut(&T) -> Result<(), AppError>) -> usize {
+    let mut failed = 0usize;
+    for item in items {
+        if run(item).is_err() {
+            failed += 1;
+        }
+    }
+    failed
 }
 
 /// 戻ったことを**実際に確かめて**復元の実績を組む（#1784）。
@@ -377,29 +415,28 @@ pub(crate) fn restore_all_items(window: Option<isize>) -> (RestoreOutcome, Resul
     };
 
     let mut outcome = RestoreOutcome::none();
-    let mut failed = 0usize;
-    for child in children {
+    // **1 件の失敗で打ち切らない**（数え方は [`apply_to_all`]）。
+    let failed = apply_to_all(&children, |child| {
         // 実績を測る材料は **`undelete` の前**に取る。戻った項目はごみ箱から消えるので、後から
         // 名前空間項目を解決し直しても実体パスは得られない。1 件でも戻ったと分かったら以降は
         // 取らない——`GetDisplayName` は項目数ぶん効く（実測 8170 件）。
         let probe = (!outcome.restored_any)
-            .then(|| item_real_path(&child))
+            .then(|| item_real_path(child))
             .flatten();
-        if let Err(e) = invoke_undelete(&child, hwnd) {
+        invoke_undelete(child, hwnd).inspect_err(|e| {
             log::warn!(
                 "restore_all_items: 復元に失敗しました（{}）: {}",
-                display_name(&child, SIGDN_NORMALDISPLAY),
+                display_name(child, SIGDN_NORMALDISPLAY),
                 e
             );
-            failed += 1;
-            continue;
-        }
+        })?;
         if !outcome.restored_any {
             // 実体で測る（#1765）。実体パスを取れなかった項目だけは `Ok` を代用する——測れない
             // ことを「何も起きなかった」へ畳まない（#1764 と同じ規則）。
             outcome.restored_any = probe.is_none_or(|p| vanished(&p, "復元") != Some(false));
         }
-    }
+        Ok(())
+    });
 
     if failed > 0 {
         return (outcome, Err(AppError::RestoreFailed(failed)));
@@ -458,27 +495,24 @@ pub(crate) fn restore_items_deleted_under(
     };
 
     let mut tried = 0usize;
-    let mut failed = 0usize;
-    for child in children {
+    // **1 件の失敗で打ち切らない**（数え方は [`apply_to_all`]）。打ち切ると後続の戻せる項目
+    // まで巻き添えになり、残骸が減らない。
+    let failed = apply_to_all(&children, |child| {
         // SAFETY: `child` は列挙が返した有効な IShellItem。COM は呼び出し側で初期化済み。
-        let Some(from) = (unsafe { deleted_from(&child, &key) }) else {
-            continue;
+        let Some(from) = (unsafe { deleted_from(child, &key) }) else {
+            return Ok(());
         };
         if !is_under(&from, root) {
-            continue;
+            return Ok(());
         }
         tried += 1;
         // 実績を測る材料は **`undelete` の前**に取る。戻った項目はごみ箱から消えるので、後から
         // 名前空間項目を解決し直しても実体パスは得られない（[`restore_all_items`] と同じ）。
         // 取るのは当たった項目だけなので、ごみ箱全体を舐める `GetDisplayName` にはならない。
-        let probe = item_real_path(&child);
-        // **1 件の失敗で打ち切らない**（[`restore_all_items`] と同じ理由）。打ち切ると後続の
-        // 戻せる項目まで巻き添えになり、残骸が減らない。
-        if let Err(e) = invoke_undelete(&child, hwnd) {
+        let probe = item_real_path(child);
+        invoke_undelete(child, hwnd).inspect_err(|e| {
             log::warn!("掃き出しの復元に失敗しました（{}）: {e}", from.display());
-            failed += 1;
-            continue;
-        }
+        })?;
         // **`Ok` を実績にしない**（#1765 / #1784）。シェルは復元を握り潰しても `S_OK` を返す
         // （元の場所に同名が居る等）。ここを戻り値で済ませると、残骸がごみ箱に戻ったまま
         // 掃き出しは「成功」を名乗り、**テストは緑のまま 1 件ずつ増える**——#1920 が直そうと
@@ -488,9 +522,10 @@ pub(crate) fn restore_items_deleted_under(
         // 数えると、確かめられないだけの回に毎回 `Err` が返る。
         if probe.is_some_and(|p| vanished(&p, "掃き出し") == Some(false)) {
             log::warn!("掃き出しの復元が握り潰されました（{}）", from.display());
-            failed += 1;
+            return Err(AppError::RestoreFailed(1));
         }
-    }
+        Ok(())
+    });
 
     if failed > 0 {
         return (tried, Err(AppError::RestoreFailed(failed)));
@@ -1319,6 +1354,61 @@ mod match_tests {
         let remaining = remaining_of(std::slice::from_ref(&stored));
 
         assert_eq!(match_position(&remaining, &[name_of(&other), None]), None);
+    }
+}
+
+/// 一括操作の「1 件の失敗で打ち切らない」規則（#1935）。
+#[cfg(test)]
+mod apply_to_all_tests {
+    use super::*;
+
+    fn run_over(outcomes: &[bool]) -> (usize, Vec<usize>) {
+        let mut seen = Vec::new();
+        let failed = apply_to_all(outcomes, |ok| {
+            seen.push(seen.len());
+            if *ok {
+                Ok(())
+            } else {
+                Err(AppError::RestoreFailed(1))
+            }
+        });
+        (failed, seen)
+    }
+
+    /// 全部成功すれば失敗は 0 件。
+    #[test]
+    fn nothing_fails_when_every_item_succeeds() {
+        let (failed, seen) = run_over(&[true, true, true]);
+        assert_eq!(failed, 0);
+        assert_eq!(seen.len(), 3, "全件に適用していない");
+    }
+
+    /// **途中の失敗で後続を巻き添えにしない。**
+    ///
+    /// これが本 Issue の中核。`?` で打ち切る形（[`restore_items`] が持っていた形）に戻すと、
+    /// `seen.len()` が 2 になってここが落ちる。件数だけを見ていると、打ち切っても
+    /// 「失敗 1 件」で辻褄が合ってしまうので、**適用した回数**まで見る。
+    #[test]
+    fn a_failure_in_the_middle_does_not_stop_the_rest() {
+        let (failed, seen) = run_over(&[true, false, true]);
+        assert_eq!(failed, 1, "失敗件数");
+        assert_eq!(seen.len(), 3, "失敗の後ろが適用されていない（打ち切っている）");
+    }
+
+    /// 全部失敗しても全件に適用し、件数はその総数になる。
+    #[test]
+    fn every_failure_is_counted() {
+        let (failed, seen) = run_over(&[false, false, false]);
+        assert_eq!(failed, 3);
+        assert_eq!(seen.len(), 3);
+    }
+
+    /// 空なら何も呼ばず 0 件（ごみ箱が空の回）。
+    #[test]
+    fn an_empty_batch_fails_nothing() {
+        let (failed, seen) = run_over(&[]);
+        assert_eq!(failed, 0);
+        assert!(seen.is_empty());
     }
 }
 

@@ -60,16 +60,21 @@
 //! なる。「実 FS を作るファイルの中の `tempfile::tempdir()`」で絞る形は #1682 の偽陽性へ戻るので
 //! 採らなかった。**在ることを書いておくのが今できる正直な扱い**である。
 //!
-//! # プロセスごと kill された回
+//! # プロセスごと kill された回（#1935）
 //!
-//! `Drop` はプロセスの強制終了までは救えない（タイムアウトでの kill 等）。**原理的に片付かない
-//! ので、代わりに後から自分の残骸だと判別できるようにする**——[`temp_dir`] が作る一時
-//! ディレクトリ名に [`TEMP_DIR_PREFIX`] と PID を入れる。ごみ箱は項目の「元の場所」を保持する
-//! ので、ファイル名を fixture ごとに書き換えなくても、この 1 つの目印で全サイトぶんの残骸を
-//! 見分けられる。
+//! `Drop` はプロセスの強制終了までは救えない（タイムアウトでの kill、二重 panic の abort）。
+//! だから [`temp_dir`] が作る一時ディレクトリ名に [`TEMP_DIR_PREFIX`] と PID を入れて、
+//! **後から自分の残骸だと判別できる**ようにしてある。ごみ箱は項目の「元の場所」を保持するので、
+//! ファイル名を fixture ごとに書き換えなくても、この 1 つの目印で全サイトぶんの残骸が分かる。
 //!
-//! **残骸の掃除そのものはテストからしない。** 利用者のごみ箱には、テストと無関係の項目が
-//! 入っている。
+//! #1786 の時点では判別できるところで止めていたが、**判別できるなら回収もできる**。
+//! [`temp_dir`] はプロセスにつき 1 回、`%TEMP%` から「目印が付いていて・自分ではなく・
+//! プロセスがもう存在しない PID」の一時ディレクトリを探し、ごみ箱ごと片付ける
+//! （[`reap_orphans`]）。**居ないと言い切れるときだけ掃除する**ので、他のセッションで走って
+//! いる `cargo test` の一時ディレクトリは対象にならない。
+//!
+//! **利用者の項目は依然として対象外。** 戻すのは「目印の付いた場所から送られた」ものだけで、
+//! 判定材料はごみ箱側の「元の場所」である。
 //!
 //! # 値段
 //!
@@ -105,6 +110,10 @@ use crate::domain::file_system::{
     DeleteOutcome, ShellActionFileSystem, TrashedItem, WritableFileSystem,
 };
 use crate::infrastructure::local_filesystem::{LocalFileSystem, shell_action};
+use windows::Win32::Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, STILL_ACTIVE};
+use windows::Win32::System::Threading::{
+    GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+};
 
 /// ごみ箱を使うテストの一時ディレクトリ名に入れる目印。
 ///
@@ -153,8 +162,150 @@ pub fn temp_dir() -> SweptTempDir {
     // COM を張り忘れた回を**ここで**落とす。`Drop` まで持ち越すと `eprintln!` しか出せない。
     shell_action::deleted_from_key()
         .expect("掃き出しの下準備に失敗しました（`ComScope` を張っていますか）");
+    reap_orphans_once();
     SweptTempDir {
         temp: marked_temp_dir(),
+    }
+}
+
+/// 落ちた回の残骸を回収する（#1935）。**プロセスにつき 1 回**だけ走る。
+///
+/// 一時ディレクトリを作るたびに走らせても拾えるものは増えない（対象は自分より前の回の
+/// 残骸で、この実行中に増えることはない）。費用は下の [`reap_orphans`] のとおり。
+fn reap_orphans_once() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(reap_orphans);
+}
+
+/// **もう走っていない回**が残した一時ディレクトリを、ごみ箱ごと片付ける（#1935）。
+///
+/// # なぜ 3 段目が要るのか
+///
+/// [`Recycled`] も [`SweptTempDir`] も `Drop` で走るので、**プロセスごと落ちた回には
+/// どちらも届かない**（タイムアウトでの kill、二重 panic の abort）。#1786 の時点では
+/// 「原理的に片付かないので、代わりに後から自分の残骸だと判別できるようにする」として
+/// 名前に目印と PID を入れるところで止めていた——だが**判別できるなら回収もできる**。
+///
+/// #1935 で報告された状態（一時ディレクトリが実体ごと残り、送った 3 件のうち 1 件だけが
+/// ごみ箱に居る）は、この形——[`Recycled::drop`] が「全件戻す → 戻った実体を消す」の
+/// **戻す途中**で落ちた回——にちょうど一致する。負荷を掛けた 1,136 巡でも再現しなかった
+/// ので断定はできないが、**落ちた回を拾える段が無いこと自体が穴**である。
+///
+/// # 誰の残骸かを 3 条件で決める
+///
+/// 1. 名前が `<TEMP_DIR_PREFIX><pid>_…`（[`marked_temp_dir`] が作る形）
+/// 2. `<pid>` が自分ではない
+/// 3. `<pid>` の**プロセスが存在しないと確かめられた**（[`process_exists`]）
+///
+/// 3 が要る——他のセッションの `cargo test` が**いま走っている**一時ディレクトリを消すと、
+/// 相手のテストを壊す。判定は「居ないと言い切れるときだけ掃除する」側へ倒してあるので、
+/// PID が再利用されていた場合も掃除を見送るだけで済む。
+///
+/// 利用者の項目を巻き込む余地は無い（1 の目印が付いた場所から送られたものだけを戻す）。
+///
+/// # 値段
+///
+/// 通常は `%TEMP%` の列挙 1 回だけ。**ごみ箱を列挙するのは残骸が見つかったときだけ**
+/// なので、片付いている限り追加の費用は掛からない（ごみ箱の列挙は中身に比例する。#1571）。
+fn reap_orphans() {
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(pid) = name.to_str().and_then(orphan_pid) else {
+            continue;
+        };
+        if pid == std::process::id() || process_exists(pid) {
+            continue;
+        }
+        reap_one(&entry.path());
+    }
+}
+
+/// 残骸 1 つぶんの回収——ごみ箱から戻し、ディレクトリごと消す。
+///
+/// [`SweptTempDir::drop`] と同じ 2 手だが、あちらは自分が持つ `TempDir` を相手にするのに対し
+/// こちらは他人（もう居ない回）のディレクトリを相手にする。失敗しても panic しない
+/// （呼ばれるのは `temp_dir()` の中＝テスト本体の途中）——[`FAILURE_MARKER`] を付けて出す。
+fn reap_one(dir: &Path) {
+    let (tried, result) = shell_action::restore_items_deleted_under(dir, None);
+    if let Err(e) = result {
+        eprintln!(
+            "{FAILURE_MARKER} 落ちた回の残骸をごみ箱から戻せなかった: {e:?} / {tried} 件中 / {}",
+            dir.display()
+        );
+    }
+    if let Some(complaint) = remove_dir_complaint(dir) {
+        eprintln!("{FAILURE_MARKER} 落ちた回の{complaint}");
+    }
+}
+
+/// `<TEMP_DIR_PREFIX><pid>_<乱数>` から PID を取り出す。この形でなければ `None`。
+///
+/// 末尾の `_` まで含めて要求する——[`marked_temp_dir`] が渡す接頭辞がその形なので、
+/// `_` が無いものは `tempfile` が付ける乱数と PID の境目が決まらない。**境目が決まらない
+/// ものは自分の残骸ではない**として扱う（曖昧なまま消しにいかない）。
+fn orphan_pid(name: &str) -> Option<u32> {
+    let (pid, _) = name.strip_prefix(TEMP_DIR_PREFIX)?.split_once('_')?;
+    pid.parse().ok()
+}
+
+/// その PID のプロセスがまだ走っているか。**居ないと言い切れるときだけ `false`**（#1935）。
+///
+/// # 開けたことは走っている証拠にならない
+///
+/// 終了したプロセスでも、その**プロセスオブジェクトへのハンドルが誰かに残っている**間は
+/// `OpenProcess` が成功する（実測。`cmd /c exit` を `wait` したあとでも開けた）。開けた
+/// だけで「居る」と読むと、落ちた回の残骸が永久に掃除されない。だから終了コードまで見て、
+/// `STILL_ACTIVE` のときだけ走っていると答える。
+///
+/// # 迷ったら「居る」
+///
+/// `OpenProcess` が失敗する理由は「居ない」だけではない（権限・保護プロセス）。存在しない
+/// PID だけが `ERROR_INVALID_PARAMETER` を返すので、それ以外の失敗も、終了コードを引けなかった
+/// 場合も「居る」と読む——掃除を**見送る**側へ倒しておけば、判定を外しても他人の実行中の
+/// テストを壊さない。
+fn process_exists(pid: u32) -> bool {
+    // SAFETY: `OpenProcess` は失敗を `Result` で返す。成功したハンドルはその場で閉じる。
+    match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
+        Ok(handle) => {
+            let mut code = 0u32;
+            // SAFETY: 直前に `OpenProcess` が返した有効なハンドル。`code` は有効な書き込み先。
+            //         `PROCESS_QUERY_LIMITED_INFORMATION` で `GetExitCodeProcess` は引ける。
+            let running = match unsafe { GetExitCodeProcess(handle, &mut code) } {
+                Ok(()) => code == STILL_ACTIVE.0 as u32,
+                Err(_) => true,
+            };
+            // SAFETY: 直前まで使っていた有効なハンドル。
+            unsafe {
+                let _ = CloseHandle(handle);
+            }
+            running
+        }
+        Err(e) => e.code() != windows::core::HRESULT::from_win32(ERROR_INVALID_PARAMETER.0),
+    }
+}
+
+/// 一時ディレクトリを撤去する。**残ったら苦情の文言を返す**（`None` なら片付いた）。
+///
+/// `tempfile::TempDir` の `Drop` も `remove_dir_all` を呼ぶが、**その失敗は握り潰される**ので、
+/// 戻ってきた実体が `%TEMP%` に残っても誰も気付かない（#1708 と同じ形）。撤去を自分で行って
+/// 結果を返すことで、報告するかどうかを呼び出し側が決められるようにする。
+///
+/// 文言を返して `eprintln!` は呼び出し側に任せるのは、**赤くできる場所でテストするため**——
+/// `Drop` の中から標準エラーへ出してしまうと、出たかどうかを assert できない。
+fn remove_dir_complaint(root: &Path) -> Option<String> {
+    match std::fs::remove_dir_all(root) {
+        Ok(()) => None,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => Some(format!(
+            "一時ディレクトリを撤去できなかった（残骸が %TEMP% に残る）: {} ({e})",
+            root.display()
+        )),
     }
 }
 
@@ -187,10 +338,13 @@ pub fn temp_dir() -> SweptTempDir {
 /// # 順序は構造で決める
 ///
 /// 掃き出しは**復元**なので、戻ってきた実体を誰かが消さなければ残骸が `%TEMP%` へ移るだけに
-/// なる（#1708 に戻る）。[`Recycled`] はそれを自前の削除で解いたが、こちらは
-/// **`TempDir` を自分のフィールドに持つ**ことで解く——自分の `Drop::drop` はフィールドより
-/// 先に走るので、「掃き出す → `TempDir` が中身ごと消す」の順序が言語規則で決まる。
-/// ローカル変数の宣言順（逆順に落ちる）に依存しないので、使う側が並べ方を間違えられない。
+/// なる（#1708 に戻る）。**`TempDir` を自分のフィールドに持つ**ことでその順序を言語規則に
+/// させている——自分の `Drop::drop` はフィールドより先に走るので、ローカル変数の宣言順
+/// （逆順に落ちる）に依存せず、使う側が並べ方を間違えられない。
+///
+/// ただし**撤去そのものは自分で行う**（#1935）。`TempDir` に任せると `remove_dir_all` の
+/// 失敗を `tempfile` が握り潰し、残骸が `%TEMP%` に残っても誰も気付かない。フィールドは
+/// 順序と所有（名前・kill された回の目印）のために持ち続ける。
 ///
 /// # COM 初期化が要る
 ///
@@ -212,8 +366,8 @@ impl SweptTempDir {
 
 impl Drop for SweptTempDir {
     fn drop(&mut self) {
-        let root = self.temp.path();
-        let (tried, result) = shell_action::restore_items_deleted_under(root, None);
+        let root = self.temp.path().to_path_buf();
+        let (tried, result) = shell_action::restore_items_deleted_under(&root, None);
         if let Err(e) = result {
             eprintln!(
                 "{FAILURE_MARKER} ごみ箱から掃き出せなかった（残骸がごみ箱に残る）: {e:?} / \
@@ -221,7 +375,14 @@ impl Drop for SweptTempDir {
                 root.display()
             );
         }
-        // 戻ってきた実体はここでは消さない。この直後に `temp` フィールドが落ちて丸ごと消える。
+        // 戻ってきた実体は**ここで消して、残ったら報告する**（#1935）。この直後に `temp` が
+        // 落ちて同じ `remove_dir_all` を呼ぶが、`tempfile` は**その失敗を握り潰す**ので、
+        // 任せきりにすると残骸がごみ箱から `%TEMP%` へ移っただけの状態が黙って通る
+        // （#1708 に戻る）。二重に消すことにはならない——消えていれば `NotFound` で
+        // どちらも何もしない。
+        if let Some(complaint) = remove_dir_complaint(&root) {
+            eprintln!("{FAILURE_MARKER} {complaint}");
+        }
     }
 }
 
@@ -231,6 +392,11 @@ impl Drop for SweptTempDir {
 ///
 /// 1. `restore_items`（`undelete` verb）で**元の場所へ戻す**
 /// 2. 戻ってきた実体を素の `std::fs` で消す
+/// 3. **`$R` が本当にごみ箱から消えたかを実体で確かめ**、残っていれば [`FAILURE_MARKER`] を出す
+///
+/// 3 が要る（#1935）。シェルは復元を握り潰しても `S_OK` を返すので、`Result` だけを見ていると
+/// ごみ箱に残ったまま「成功」を名乗る。掃き出しの側（`restore_items_deleted_under`）は
+/// #1920 の時点から実体で測っていたが、こちらには入っていなかった。
 ///
 /// 2 を省いて「戻したあとは `TempDir` の `Drop` に任せる」形にしてはいけない。ローカル変数の
 /// `Drop` は宣言と逆順なので、`TempDir` を後から宣言すると**先に**落ちる。そのときシェルの
@@ -297,12 +463,11 @@ impl Drop for Recycled {
         // 実行して恒久削除した回にここで復元を試すと、`restore_items` は「見つからない」で
         // `Err` を返す——毎回 [`FAILURE_MARKER`] が出て、本当の残骸と区別が付かなくなる。
         //
-        // 在否は `symlink_metadata` で見る（`exists()` はリンクを辿るので、リンク項目の `$R` が
-        // 壊れたリンクだと「無い」と答え、残骸を取りこぼす）。
+        // 在否は [`in_bin`] で見る。**測れなかった回は対象に残す**——取りこぼすと残骸になる。
         let remaining: Vec<TrashedItem> = self
             .trashed
             .iter()
-            .filter(|t| std::fs::symlink_metadata(&t.trash).is_ok())
+            .filter(|t| in_bin(&t.trash) != Some(false))
             .cloned()
             .collect();
         if remaining.is_empty() {
@@ -315,11 +480,42 @@ impl Drop for Recycled {
         for item in &remaining {
             remove_restored(&item.src);
         }
-        if let Err(e) = restored {
+        // **`Ok` を実績にしない**（#1935）。シェルは復元を握り潰しても `S_OK` を返すので、
+        // 戻り値だけを見ていると「ごみ箱に残ったまま無言で通る」——[`remove_restored`] も
+        // 実体が無ければ黙って返るので、**どこにも目印が出ない**。掃き出しの側は初めから
+        // 実体で測っていた（`restore_items_deleted_under`）が、こちらには入っていなかった。
+        //
+        // 報告するかは「確かに在る」ときだけ（`== Some(true)`）。測れなかっただけの回に
+        // 目印を出すと、本当の残骸と区別が付かなくなる——上の絞り込みとは**逆向きに畳む**。
+        let left: Vec<&PathBuf> = trash.iter().filter(|p| in_bin(p) == Some(true)).collect();
+        if !left.is_empty() {
             eprintln!(
-                "{FAILURE_MARKER} ごみ箱から復元できなかった（残骸がごみ箱に残る）: {e:?} / {trash:?}"
+                "{FAILURE_MARKER} ごみ箱から戻らなかった（残骸がごみ箱に残る）: {left:?} / \
+                 復元の戻り値={restored:?}"
             );
         }
+    }
+}
+
+/// この `$R` がまだごみ箱に在るか。確認そのものに失敗したら `None`（#1935）。
+///
+/// 在否は `symlink_metadata` で見る（`exists()` はリンクを辿るので、リンク項目の `$R` が
+/// 壊れたリンクだと「無い」と答え、残骸を取りこぼす）。
+///
+/// # 「測れなかった」を畳む向きは、問いによって逆になる
+///
+/// - **何を戻すか**を決めるときは「在る」側へ倒す（`!= Some(false)`）。余分に戻しても
+///   `restore_items` が「見つからない」と答えるだけだが、取りこぼすと残骸が残る。
+/// - **残骸を報告するか**を決めるときは「無い」側へ倒す（`== Some(true)`）。測れなかった
+///   だけの回に目印を出すと、本当の残骸と区別が付かなくなる。
+///
+/// `is_ok()` の 1 つの述語に畳むと、この 2 つの向きを同時には表せない
+/// （`shell_action::vanished` が `Option<bool>` を返すのと同じ理由）。
+fn in_bin(trash: &Path) -> Option<bool> {
+    match std::fs::symlink_metadata(trash) {
+        Ok(_) => Some(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(false),
+        Err(_) => None,
     }
 }
 
@@ -553,6 +749,178 @@ mod tests {
             trash[0].exists(),
             "自分の一時ディレクトリの外の項目を掃き出した: {:?}",
             trash[0]
+        );
+    }
+
+    /// `$R` の在否は 3 値で答える——**「無い」と「測れなかった」を同じ枠に載せない**（#1935）。
+    ///
+    /// `is_ok()` の 1 つに畳むと、`Drop` の絞り込み（測れない回も戻しにいく）と残骸の報告
+    /// （測れない回は報告しない）を**逆向きに畳めなくなる**。
+    #[test]
+    fn presence_in_the_bin_tells_absent_apart_from_unmeasurable() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let there = dir.path().join("there.txt");
+        std::fs::write(&there, b"x").expect("write");
+
+        assert_eq!(in_bin(&there), Some(true), "在るものは在る");
+        assert_eq!(
+            in_bin(&dir.path().join("missing.txt")),
+            Some(false),
+            "無いものは無い"
+        );
+        // 「無い」ではなく「問い合わせが成立しなかった」——Win32 へ渡せない綴り（NUL 入り）は
+        // `NotFound` ではない `Err` になる。ここを `Some(false)` へ畳む変異は、上の 2 つでは
+        // 捕まらない。
+        assert_eq!(
+            in_bin(Path::new("C:\\nextfiler_\0_probe")),
+            None,
+            "測れなかったのを「無い」と答えている"
+        );
+    }
+
+    /// 撤去できなければ**苦情を返す**（黙って `%TEMP%` に残さない）。
+    ///
+    /// `tempfile::TempDir` の `Drop` は `remove_dir_all` の失敗を握り潰すので、任せきりだと
+    /// 残骸が黙って残る（#1708 の形）。共有を許さないハンドルを開いたまま撤去させて、
+    /// 失敗が言葉になることを見る。
+    #[test]
+    fn a_directory_that_cannot_be_removed_comes_back_as_a_complaint() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let locked = dir.path().join("locked.txt");
+        std::fs::write(&locked, b"x").expect("write");
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&locked)
+            .expect("共有なしで開ける");
+
+        let complaint = remove_dir_complaint(dir.path());
+        assert!(
+            complaint.is_some_and(|c| c.contains(&dir.path().display().to_string())),
+            "撤去できなかったのに苦情が出ていない"
+        );
+
+        drop(held);
+        assert_eq!(
+            remove_dir_complaint(dir.path()),
+            None,
+            "撤去できたのに苦情が出ている"
+        );
+        assert_eq!(
+            remove_dir_complaint(dir.path()),
+            None,
+            "既に無いのは失敗ではない（2 回消しても苦情にならない）"
+        );
+    }
+
+    /// 一時ディレクトリ名から PID を取り出す。**境目が決まらない名前は自分の残骸と読まない。**
+    #[test]
+    fn only_a_marked_name_with_a_pid_names_an_orphan() {
+        assert_eq!(
+            orphan_pid(&format!("{TEMP_DIR_PREFIX}4242_aBcDeF")),
+            Some(4242)
+        );
+        assert_eq!(orphan_pid("nextfiler_4242_aBcDeF"), None, "目印が違う");
+        assert_eq!(
+            orphan_pid(&format!("{TEMP_DIR_PREFIX}4242")),
+            None,
+            "区切りが無いと乱数との境目が決まらない"
+        );
+        assert_eq!(
+            orphan_pid(&format!("{TEMP_DIR_PREFIX}abc_aBcDeF")),
+            None,
+            "PID が数でない"
+        );
+        assert_eq!(orphan_pid(".tmpAbCdEf"), None, "素の一時ディレクトリ");
+    }
+
+    /// 自分のプロセスは存在する。存在しない PID は存在しないと答える。
+    ///
+    /// **`0` を使わない**——`OpenProcess(0)` は `ERROR_INVALID_PARAMETER` を返すが、それは
+    /// 「PID 0 は不正」であって「居ない PID の答え」の標本にならない。終了させた実プロセスの
+    /// PID で測る。
+    #[test]
+    fn a_finished_process_is_not_reported_as_running() {
+        assert!(process_exists(std::process::id()), "自分が居ない");
+
+        let dead = finished_process_id();
+        assert!(!process_exists(dead), "終了したプロセスが居ることになっている");
+    }
+
+    /// 終了済みのプロセスの PID。
+    ///
+    /// PID は再利用されうるので、返した直後に別のプロセスが同じ番号を取ると判定が変わる。
+    /// 実測では起きないが、起きたら**掃除を見送る側**へ倒れる（[`process_exists`]）ので、
+    /// 事故ではなくテストの失敗として出る。
+    fn finished_process_id() -> u32 {
+        let mut child = std::process::Command::new("cmd")
+            .args(["/c", "exit"])
+            .spawn()
+            .expect("cmd を起動できる");
+        let pid = child.id();
+        child.wait().expect("終了を待てる");
+        pid
+    }
+
+    /// **落ちた回の残骸を、次の実行が回収する**（#1935）。
+    ///
+    /// `Drop` はプロセスごと落ちた回には届かない。ここでは「もう居ない PID の名前を持つ
+    /// 一時ディレクトリから項目がごみ箱へ入っている」状態を作り、掃除役がごみ箱と `%TEMP%`
+    /// の両方を片付けることを見る。
+    ///
+    /// 送るのに [`Recycled`] を通すのは**保険**である——掃除役が取りこぼしても、テストの
+    /// 終わりにガードが戻すので実ごみ箱に残骸を積まない。
+    #[test]
+    fn the_reaper_takes_back_what_a_run_that_died_left_behind() {
+        let _com = ComScope::new();
+        let dead = finished_process_id();
+        assert!(!process_exists(dead), "前提: PID が再利用されていない");
+
+        let orphan = std::env::temp_dir().join(format!("{TEMP_DIR_PREFIX}{dead}_reapprobe"));
+        std::fs::create_dir_all(&orphan).expect("create_dir_all");
+        let file = orphan.join("reap_probe.txt");
+        std::fs::write(&file, b"x").expect("write");
+
+        let (guard, result) = Recycled::send(&LocalFileSystem::new(), std::slice::from_ref(&file));
+        result.expect("ごみ箱へ送れる");
+        let trash = guard.trash_paths();
+        assert_eq!(trash.len(), 1, "ごみ箱内パスを捕捉できていない");
+
+        reap_orphans();
+
+        assert_eq!(
+            in_bin(&trash[0]),
+            Some(false),
+            "落ちた回の残骸がごみ箱に残っている: {:?}",
+            trash[0]
+        );
+        assert!(
+            !orphan.exists(),
+            "戻した実体が %TEMP% に残っている: {}",
+            orphan.display()
+        );
+    }
+
+    /// **走っている回には触らない。**
+    ///
+    /// 他のセッションの `cargo test` と同じごみ箱・同じ `%TEMP%` を共有するので、生死を
+    /// 見ずに目印だけで掃除すると**実行中のテストを壊す**。自分自身の一時ディレクトリで
+    /// その境界を見る（自分は必ず生きている）。
+    #[test]
+    fn the_reaper_leaves_a_running_run_alone() {
+        let _com = ComScope::new();
+        let dir = temp_dir();
+        let file = dir.path().join("alive_probe.txt");
+        std::fs::write(&file, b"x").expect("write");
+
+        reap_orphans();
+
+        assert!(
+            file.exists(),
+            "走っている回の一時ディレクトリを消した: {}",
+            file.display()
         );
     }
 
