@@ -120,8 +120,10 @@ pub fn temp_dir() -> tempfile::TempDir {
 ///
 /// 掃き出しはごみ箱の列挙とプロパティ読み出しを通るので、**`ComScope` を張ったテストで
 /// 使うこと**（プロパティキーの解決からして `CO_E_NOTINITIALIZED` で落ちる。実測）。
-/// 張り忘れても panic はせず [`FAILURE_MARKER`] が出るだけなので、`--nocapture` 無しの
-/// 実行では気付きにくい。
+///
+/// 張り忘れは [`swept_temp_dir`] が**構築の時点で panic** させる。`Drop` の中まで持ち越すと
+/// 報告できるのは [`FAILURE_MARKER`] の `eprintln!` だけで、**残骸が黙って増える**側へ倒れる
+/// ——それは #1786 / #1920 とまったく同じ結末なので、赤くできる場所で赤くする。
 ///
 /// # `Drop` で panic しないこと
 ///
@@ -158,6 +160,9 @@ impl Drop for SweptTempDir {
 /// ——掃き出しは「まだごみ箱に在るもの」しか動かさないので、先に落ちた [`Recycled`] が戻した
 /// 分は対象にならない。
 pub fn swept_temp_dir() -> SweptTempDir {
+    // COM を張り忘れた回を**ここで**落とす。`Drop` まで持ち越すと `eprintln!` しか出せない。
+    shell_action::deleted_from_key()
+        .expect("掃き出しの下準備に失敗しました（`ComScope` を張っていますか）");
     SweptTempDir { temp: temp_dir() }
 }
 
@@ -389,11 +394,17 @@ mod tests {
     ///
     /// 直下と入れ子の両方を送る。`is_under` は「同じ」と「配下」の 2 つの枝を持つので、
     /// 片方だけだともう片方を落とした実装が緑のまま通る。
+    ///
+    /// **一時ディレクトリが残っていないことも見る。** 復元は元の場所を作り直すので、掃き出しが
+    /// `TempDir` より**後**に走る形（＝順序を構造で決めていない形）だと、残骸はごみ箱から
+    /// `%TEMP%` へ移るだけになる（#1708 に戻る）。ごみ箱側しか見ないと、その付け替えが緑で通る。
     #[test]
     fn the_sweep_takes_back_what_the_code_under_test_recycled() {
         let _com = ComScope::new();
+        let root;
         let trash = {
             let swept = swept_temp_dir();
+            root = swept.path().to_path_buf();
             let nested = swept.path().join("src");
             std::fs::create_dir(&nested).expect("create_dir");
             let at_root = swept.path().join("sweep_probe.txt");
@@ -417,6 +428,11 @@ mod tests {
         assert!(
             left.is_empty(),
             "掃き出しが落ちてもごみ箱に残っている: {left:?}"
+        );
+        assert!(
+            !root.exists(),
+            "戻した実体が %TEMP% に残っている（掃き出しが TempDir より後に走った）: {}",
+            root.display()
         );
     }
 
@@ -452,9 +468,13 @@ mod tests {
     /// **範囲の外には触らない。**
     ///
     /// 掃き出しは利用者の実ごみ箱を相手にする。実測でも、テスト残骸 127 件と同じごみ箱に
-    /// 利用者自身の項目が 48 件入っていた。「元の場所」の判定を広げた実装（接頭辞を素の文字列で
-    /// 見る・`ancestors` を辿りすぎる等）は、**この歯だけが止める**——他の 2 本は掃き出しが
-    /// 効きすぎても緑になる。
+    /// 利用者自身の項目が 48 件入っていた。**フィルターが効かず全件掃く**型の変異
+    /// （`is_under` を握り潰す・`root` を無視する）は、他の 2 本では捕まらない——あちらは
+    /// 掃き出しが効きすぎても緑になる。
+    ///
+    /// 一方、接頭辞の取り違えのような**範囲の境界**の変異はここでは捕まらない
+    /// （`temp_dir` の兄弟同士は名前の長さが揃うので接頭辞関係にならない）。そちらは
+    /// `shell_action` の `sweep_tests::the_scope_is_the_directory_itself_and_below_it_only` が持つ。
     #[test]
     fn the_sweep_leaves_everything_outside_its_own_directory() {
         let _com = ComScope::new();

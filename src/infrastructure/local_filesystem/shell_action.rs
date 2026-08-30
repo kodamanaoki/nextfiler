@@ -433,6 +433,13 @@ pub(crate) fn restore_all_items(window: Option<isize>) -> (RestoreOutcome, Resul
 /// PKEY 定数は windows-rs に無いので [`PSGetPropertyKeyFromName`] で名前から引く。GUID を
 /// ソースへ書き写すと**綴りを間違えても静かに 0 件**になる（＝掃き出しが効かないまま緑）が、
 /// 名前で引けば失敗が `Err` で出る。
+///
+/// # 復元先の衝突
+///
+/// `window` は `None` でよい（呼び出し元はテストの `Drop`）。ただし**元の場所に同名が
+/// 再作成されていると、シェルの上書き確認がデスクトップ所有のモーダルとして出る**。
+/// 掃き出す材料は一時ディレクトリごと消える前提なので今は起きないが、同じ根の下で
+/// 同じ元パスを 2 度ごみ箱へ送るテストを足すと CI が止まりうる（#1922 と同じ性質）。
 pub(crate) fn restore_items_deleted_under(
     root: &Path,
     window: Option<isize>,
@@ -461,10 +468,26 @@ pub(crate) fn restore_items_deleted_under(
             continue;
         }
         tried += 1;
+        // 実績を測る材料は **`undelete` の前**に取る。戻った項目はごみ箱から消えるので、後から
+        // 名前空間項目を解決し直しても実体パスは得られない（[`restore_all_items`] と同じ）。
+        // 取るのは当たった項目だけなので、ごみ箱全体を舐める `GetDisplayName` にはならない。
+        let probe = item_real_path(&child);
         // **1 件の失敗で打ち切らない**（[`restore_all_items`] と同じ理由）。打ち切ると後続の
         // 戻せる項目まで巻き添えになり、残骸が減らない。
         if let Err(e) = invoke_undelete(&child, hwnd) {
             log::warn!("掃き出しの復元に失敗しました（{}）: {e}", from.display());
+            failed += 1;
+            continue;
+        }
+        // **`Ok` を実績にしない**（#1765 / #1784）。シェルは復元を握り潰しても `S_OK` を返す
+        // （元の場所に同名が居る等）。ここを戻り値で済ませると、残骸がごみ箱に戻ったまま
+        // 掃き出しは「成功」を名乗り、**テストは緑のまま 1 件ずつ増える**——#1920 が直そうと
+        // している欠陥そのものの再来になる。
+        //
+        // 測れなかった項目（`probe` が `None` / [`vanished`] が `None`）は失敗に数えない。
+        // 数えると、確かめられないだけの回に毎回 `Err` が返る。
+        if probe.is_some_and(|p| vanished(&p, "掃き出し") == Some(false)) {
+            log::warn!("掃き出しの復元が握り潰されました（{}）", from.display());
             failed += 1;
         }
     }
@@ -476,7 +499,12 @@ pub(crate) fn restore_items_deleted_under(
 }
 
 /// `System.Recycle.DeletedFrom` の [`PROPERTYKEY`]。
-fn deleted_from_key() -> Result<PROPERTYKEY, AppError> {
+///
+/// **COM 初期化を要求する**（未初期化だと `CO_E_NOTINITIALIZED`。実測）。掃き出しを使う側は
+/// これを**構築時に**引いて、COM を張り忘れた回をその場で赤くする
+/// （[`swept_temp_dir`](crate::tests::recycle_bin::swept_temp_dir)）——`Drop` の中で気付いても
+/// 報告できるのは `eprintln!` だけで、残骸が黙って増える側へ倒れる。
+pub(crate) fn deleted_from_key() -> Result<PROPERTYKEY, AppError> {
     let mut key = PROPERTYKEY::default();
     // SAFETY: 名前は静的な null 終端 UTF-16。`key` は有効な書き込み先。
     unsafe { PSGetPropertyKeyFromName(w!("System.Recycle.DeletedFrom"), &mut key) }.map_err(
@@ -1299,12 +1327,15 @@ mod match_tests {
 mod sweep_tests {
     use super::*;
 
-    /// 範囲は「同じ」と「配下」の 2 つ。**兄弟の名前が接頭辞になっている形を配下と読まない。**
+    /// 範囲は「同じ」と「配下」の 2 つ。**名前が接頭辞になっているだけの別物を配下と読まない。**
     ///
-    /// 一時ディレクトリ名は `nextfiler_test_<PID>_<乱数>` で、同じ PID の別のテストが
-    /// `…_7316_13wNE0` と `…_7316_13wNE0x` を同時に持ちうる。素の文字列接頭辞で見ると
-    /// **他のテストが送った項目まで掃き出す**——そちらのガードが復元しようとして失敗し、
-    /// 無関係な赤になる。
+    /// 突き合わせる相手は**ごみ箱に入っている任意のパス**——利用者自身の項目も含む——なので、
+    /// 素の文字列接頭辞で見ると `…\nextfiler_test_1_a` の掃き出しが
+    /// `…\nextfiler_test_1_abc` から送られた項目まで巻き込む。
+    ///
+    /// （[`temp_dir`](crate::tests::recycle_bin::temp_dir) が作る**兄弟同士**はこの形にならない。
+    /// `tempfile` の乱数部は固定長 6 文字なので、同じ接頭辞なら名前の長さが揃う。危ないのは
+    /// あくまで一時ディレクトリの外にある任意のパスのほう。）
     #[test]
     fn the_scope_is_the_directory_itself_and_below_it_only() {
         let root = Path::new(r"C:\Temp\nextfiler_test_1_a");
