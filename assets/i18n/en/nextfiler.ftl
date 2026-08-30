@@ -37,6 +37,7 @@ toast-join-not-a-part = Not a numbered part (.001, .002, ...): {$name}
 toast-attr-unsupported = Attribute change is not supported in this location
 toast-properties-unsupported = Showing properties is not supported in this location
 toast-timestamp-unsupported = Timestamp change is not supported in this location
+toast-timestamp-shift-skipped = {$count} item(s) were not shifted because their original timestamps could not be determined
 toast-undo-nothing = Nothing left to undo
 toast-redo-nothing = Nothing left to redo
 toast-undo-not-reversible = The last operation cannot be undone
@@ -531,6 +532,10 @@ dialog-timestamp-title = Change Timestamp
 dialog-timestamp-created = Change created
 dialog-timestamp-modified = Change modified
 dialog-timestamp-accessed = Change accessed
+dialog-timestamp-mode-absolute = Set to
+dialog-timestamp-mode-relative = Shift by
+dialog-timestamp-shift-hint = Y:M:D H:M:S, or H:M:S for time only. Prefix - to go back. Example: -0:0:1 0:0:0 = 1 day earlier
+dialog-timestamp-shift-invalid = The shift amount is not in a readable form. Write Y:M:D H:M:S, with three numbers separated by : in each group.
 dialog-attr-target-multiple = {$count} items
 
 # File tags (#641 / #1317)
