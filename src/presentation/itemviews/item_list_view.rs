@@ -3385,6 +3385,11 @@ fn resize_hit(
 }
 
 /// device px の列幅を 96dpi 論理 px（config 保存単位）へ戻す（#834）。最小幅でクランプする。
+///
+/// **ここの下限は列共通の [`COL_MIN_WIDTH`] で、実効の下限（[`col_min_width`]）とは別物**。
+/// 保存値が壊れないための床であって、名前列の下限をここで再現はしない——名前列の固定分は
+/// DPI 非スケールの `CELL_PADDING` を含むので論理 px へ戻すと 1px 落ちることがあり、それは
+/// 復元時に `apply_width_overrides` が device px で拾い直す（#1911）。
 fn logical_width(device_width: i32, dpi: u32) -> i32 {
     (device_width * 96 / dpi as i32).max(COL_MIN_WIDTH)
 }
@@ -3418,12 +3423,7 @@ fn update_column_resize(hwnd: HWND, x: i32) {
     let Some(resize) = state.columns.resize else {
         return;
     };
-    let Some(column) = state
-        .metrics
-        .columns
-        .get(resize.col_index)
-        .map(|s| s.column)
-    else {
+    let Some(column) = column_id_at(state, resize.col_index) else {
         return; // 対象列が消えた（列構成の入れ替え）。
     };
     let min_w = col_min_width(column, state.dpi);

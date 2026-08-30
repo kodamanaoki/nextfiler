@@ -1892,8 +1892,11 @@ pub(super) fn name_col_min_width(dpi: u32) -> i32 {
 ///
 /// 列幅を下限で押さえられない経路が 1 つ残る——ツリーは横スクロールを持たず
 /// [`sync_tree_column_width`](super::sync_tree_column_width) が `col_width = client_width` を
-/// 入れるため、ペインを狭めれば列幅の側からは止められない。そこは「読めないが壊れない」
-/// （幅 0 の矩形＝描画は打ち切られ `EDIT` も 0 幅）で受ける。
+/// 入れるため、列幅の側からは止められない。**そこが実際に反転まで届くかは測っていない**
+/// （窓幅とプレビュー幅の組み合わせ次第）。ここが保証するのは到達性ではなく「どう呼ばれても
+/// 反転した矩形は返さない」ことだけで、潰れた側は幅 0 の矩形になる——
+/// [`draw_name_text`] は描画を打ち切り、`inline_edit::edit_rect` の `EDIT` は
+/// **`2 * EDIT_PAD_X`**（96 DPI で 4px）になる。読めないが、`CreateWindowExW` へ負の幅は渡らない。
 fn name_text_right(col_x: i32, col_width: i32, text_left: i32) -> i32 {
     (col_x + col_width - CELL_PADDING).max(text_left)
 }

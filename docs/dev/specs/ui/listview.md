@@ -233,13 +233,13 @@
 
 ビュー側は上書き値を `ColumnState.widths` に保持し、列を作り直す全経路（可視カラム切替・表示モード切替・DPI 変更・テーマ再適用）で `apply_width_overrides()` が現在の DPI へ換算して再適用します。したがって幅はモード切替や DPI 変更をまたいで維持されます。「場所」列は合成ビュー専用の別軸のため、保存も復元もしません。
 
-##### 列ごとの下限幅（#1911）
+#### 列ごとの下限幅（#1911）
 
 下限は列で変わります（`col_min_width()`）。一般の列は `COL_MIN_WIDTH`（96 DPI 基準 40px）ですが、**名前列だけは `CELL_PADDING + fixed + NAME_MIN_TEXT_WIDTH`**（96 DPI で 4+41+40 = 85px / 144 DPI で 4+55+60 = 119px）です。名前セルの左端はチェックボックスとアイコンのぶんだけ内側から始まる（[行の座標](../../development/view_row_coordinates.md)の `fixed`）ため、テキストが左端から始まる列と同じ下限を当てるとテキスト矩形が潰れます——96 DPI・列幅 40px の実測では `text = [41, 36)` ＝**幅 −5** で、名前ラベルは 1px も描かれず、インラインリネームの `EDIT` は幅 0 で作られました。
 
 下限を引くのは **`col_min_width()` の 1 か所**で、幅が入る 3 経路（ドラッグ `update_column_resize` / 保存値の適用 `apply_width_overrides` / オートフィット）がそこから引きます。クランプは **device px** で行います（名前列の固定分は DPI に比例しない `CELL_PADDING` を含むため、論理 px で挟むと DPI ごとに 1px ずれる）。
 
-列幅の側で押さえられない経路が 1 つ残ります。**ツリーは `col_width = client_width`** なので、ペインを狭めれば名前セルは下限を割ります。そこは幾何の側（`name_text_right()`）が `right = max(right, left)` で受け、少なくとも**反転した矩形を配らない**ようにしています（反転矩形は `draw_name_text` が捨てるだけでは済まず、`inline_edit::edit_rect` 経由で `CreateWindowExW` に負の幅が渡ります）。
+列幅の側で押さえられない経路が 1 つ残ります。**ツリーは `col_width = client_width`** なので、ペインを狭めれば名前セルは下限（85px）を割ります（最小窓幅 640 × `TREE_SPLITTER_MIN` 0.1 で 60px 台）。そこからさらに反転（テキスト幅 < 0）まで届くかは窓幅とプレビュー幅の組み合わせ次第で**測っていません**。幾何の側（`name_text_right()`）が `right = max(right, left)` で受けるのは、到達性ではなく「どう呼ばれても反転した矩形は返さない」という不変条件のためです。潰れた側は幅 0 の矩形になり、名前は描かれず `EDIT` は `2 * EDIT_PAD_X`（96 DPI で 4px）まで縮みます——読めませんが、`CreateWindowExW` へ負の幅は渡りません。
 
 #### オートフィット（#1499）
 
