@@ -66,19 +66,42 @@ const fn composite(argb: u32, base_rgb: u32) -> COLORREF {
 /// アクセントを明度最大（HSV の V=100%）へ正規化し、白地へ `alpha`（0..=255）で薄めた
 /// 「アクセントの淡色」を返す。Explorer ライトテーマのリスト選択 #CCE8FF / hover #E5F3FF は、
 /// 既定アクセント #0078D4 に対しこの式（alpha 20% / 10%）で ±1/255 に一致する（#731 実測）。
+///
+/// 白地を薄く染める力は「白からどれだけ引けるか」＝正規化後の**最暗チャンネルの深さ**で決まる。
+/// 彩度の低いアクセントは正規化で白へ寄り、無彩色（灰・白）はちょうど #FFFFFF になるので、
+/// そのまま薄めても白のまま——**選択も hover も塗った痕跡が残らない**。染める色味が足りない分は
+/// [`WASH_DARKEST_CHANNEL_CAP`] で明度へ振り替える。
 const fn accent_wash(accent_rgb: u32, alpha: u32) -> u32 {
     let r = (accent_rgb >> 16) & 0xFF;
     let g = (accent_rgb >> 8) & 0xFF;
     let b = accent_rgb & 0xFF;
     let max = if r > g { r } else { g };
     let max = if max > b { max } else { b };
-    if max == 0 {
-        // 黒アクセント（実際には設定不可）は無彩色へ退避。
-        return composite_rgb((alpha << 24) | 0x808080, 0xFFFFFF);
-    }
-    let scaled = ((r * 255 / max) << 16) | ((g * 255 / max) << 8) | (b * 255 / max);
+    // 黒アクセント（実際には設定不可）は正規化の分母が無い。色味ゼロという意味では無彩色と
+    // 同じなので白へ読み替え、下限の振り替えに任せる（結果は灰アクセントと同じ淡色）。
+    let (r, g, b, max) = if max == 0 {
+        (0xFF, 0xFF, 0xFF, 0xFF)
+    } else {
+        (r, g, b, max)
+    };
+    let (r, g, b) = (r * 255 / max, g * 255 / max, b * 255 / max);
+    let min = if r < g { r } else { g };
+    let min = if min < b { min } else { b };
+    // 全チャンネルから一律に引くので、チャンネル間の差＝色味はそのまま残る。
+    let dim = min.saturating_sub(WASH_DARKEST_CHANNEL_CAP);
+    let scaled = ((r - dim) << 16) | ((g - dim) << 8) | (b - dim);
     composite_rgb((alpha << 24) | scaled, 0xFFFFFF)
 }
+
+/// [`accent_wash`] の正規化後、最暗チャンネルに許す上限（40%）。超えた分は全チャンネルから
+/// 一律に引き、白へ潰れたぶんの色味を明度で補う。
+///
+/// 有彩色のアクセントはこの下に収まるので**1 bit も動かない**（既定 #0078D4 の正規化は最暗 0、
+/// 赤 #D13438 で 63、#C30052 で 0）。値は「無彩色アクセントのライト hover が地 #F9F9F9 から
+/// 有彩色アクセントと同程度（|ΔR|+|ΔG|+|ΔB| で 30。既定 31 / 赤 33）離れ、かつ選択
+/// （#E0E0E0）が非アクティブ塗り [`LIST_SELECTION_INACTIVE_LIGHT`] と潰れない」ところから
+/// 採った。下げすぎると選択が非アクティブと一致する（0x40 でちょうど #D9D9D9）。
+const WASH_DARKEST_CHANNEL_CAP: u32 = 0x66;
 
 // ============================================================
 // アクセントカラー
@@ -799,9 +822,75 @@ mod tests {
         assert_eq!(dark.selection_stroke, to_colorref(0xFF6FB6));
     }
 
+    /// 無彩色のアクセントでも、ライトの選択・hover が地から離れる。
+    ///
+    /// `accent_wash` の正規化（V=100%）は無彩色を #FFFFFF にしてしまうので、下限が無いと
+    /// **選択も hover も白のまま**になり、両者が同色になって選択を面で示せなくなる
+    /// （実機実測: アクセント #767676 で地 #F9F9F9・選択 #FFFFFF・hover #FFFFFF。
+    /// 見えていたのはフォーカス枠だけで、複数選択の非フォーカス行には手掛かりが残らない）。
+    /// 黒は設定できないが、正規化の分母が無い側も同じ淡色へ着くことを一緒に固定する。
+    #[test]
+    fn an_achromatic_accent_still_paints_a_visible_hover_and_selection() {
+        for (name, accent) in [
+            ("灰", 0x808080),
+            ("白", 0xFFFFFF),
+            ("Win11 グレー", 0x767676),
+            ("黒", 0x000000),
+        ] {
+            let t = ColorTokens::new(
+                false,
+                AccentColors {
+                    accent,
+                    ..AccentColors::DEFAULT
+                },
+            );
+            assert_eq!(t.list_hover_fill, to_colorref(0xEFEFEF), "{name}: hover");
+            assert_eq!(t.selection_fill, to_colorref(0xE0E0E0), "{name}: 選択");
+            // 地・非アクティブ塗り・互いのいずれとも潰れない。地からの距離は有彩色の
+            // アクセント（既定 31 / 赤 33）と同程度に採ってある。
+            assert!(
+                channel_distance(t.list_hover_fill, t.layer_fill_default) >= 30,
+                "{name}: hover が地に沈んでいる"
+            );
+            assert_ne!(
+                t.selection_fill, t.list_hover_fill,
+                "{name}: 選択と hover が同色"
+            );
+            assert_ne!(
+                t.selection_fill, t.selection_fill_inactive,
+                "{name}: アクティブと非アクティブの選択が同色"
+            );
+        }
+    }
+
+    /// 下限は「白へ潰れるぶん」にだけ効く——色味のあるアクセントは 1 bit も動かさない。
+    #[test]
+    fn the_tint_floor_spares_saturated_accents_and_keeps_a_faint_hue() {
+        // Explorer 実測（#731）を固定しているアクセントは下限の前後で不変。
+        // 正規化後の最暗チャンネルは既定 #0078D4 が 0、赤 #D13438 が 63、#C30052 が 0。
+        assert_eq!(accent_wash(0x0078D4, LIST_HOVER_WASH_ALPHA), 0xE5F4FF);
+        assert_eq!(accent_wash(0x0078D4, LIST_SELECTION_WASH_ALPHA), 0xCCE9FF);
+        assert_eq!(accent_wash(0xD13438, LIST_HOVER_WASH_ALPHA), 0xFFEBEC);
+        assert_eq!(accent_wash(0xC30052, LIST_HOVER_WASH_ALPHA), 0xFFE5F0);
+
+        // 彩度が低いだけのアクセントは、白へ潰れきる手前で下限に掛かる。引くのは全
+        // チャンネル一律なので、チャンネル間の差＝色味の順序はそのまま残る。
+        let hover = accent_wash(0x69797E, LIST_HOVER_WASH_ALPHA);
+        assert_eq!(hover, 0xEFF3F4);
+        let (r, g, b) = ((hover >> 16) & 0xFF, (hover >> 8) & 0xFF, hover & 0xFF);
+        assert!(r < g && g < b, "色味の順序が失われている: {hover:#08X}");
+    }
+
     /// 0x00BBGGRR の COLORREF から輝度の目安（R+G+B）を出す。順序比較にのみ使う。
     fn brightness(c: COLORREF) -> u32 {
         (c.0 & 0xFF) + ((c.0 >> 8) & 0xFF) + ((c.0 >> 16) & 0xFF)
+    }
+
+    /// 2 色のチャンネル差の総和（|ΔR|+|ΔG|+|ΔB|）。「地から離れているか」の目安に使う。
+    fn channel_distance(a: COLORREF, b: COLORREF) -> u32 {
+        (0..3)
+            .map(|i| ((a.0 >> (i * 8)) & 0xFF).abs_diff((b.0 >> (i * 8)) & 0xFF))
+            .sum()
     }
 
     #[test]
