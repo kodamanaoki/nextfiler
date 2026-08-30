@@ -33,7 +33,7 @@
 //! ダイアログは入力欄の文字列を渡すだけ、適用側は項目ごとの旧日時を渡すだけで、どちらも
 //! 暦の計算を書かない。
 
-use chrono::{DateTime, Datelike, Days, Local, Months, TimeDelta};
+use chrono::{DateTime, Datelike, Days, Local, Months, TimeDelta, TimeZone};
 use std::time::SystemTime;
 
 /// 1 要素に書ける最大値。
@@ -110,7 +110,8 @@ impl TimestampShift {
     }
 
     /// `base` をこの量だけずらす。表現できる範囲（[`MIN_YEAR`]..=[`MAX_YEAR`]）を外れる結果と、
-    /// 暦の上に存在しない結果（夏時間の飛んだ時刻など）は `None`。
+    /// **その地域に存在しない時刻**（夏時間で飛ぶ 1 時間）は `None`。同じ時刻が 2 回来る側は
+    /// 早いほうを採って通す（[`resolve_local`]）。
     ///
     /// 適用順は 年月 → 日 → 時分秒。年月を先に動かして月末へ丸めてから日を足すので、
     /// 「1 か月と 1 日後」は「月末へ丸めた翌月の日付の翌日」になる。
@@ -160,21 +161,35 @@ fn parse_group(group: &str) -> Option<(i64, [u32; 3])> {
 /// 暦の月を足す（負なら引く）。存在しない日は月末へ丸められる（chrono の `Months` の規約）。
 fn add_months(dt: DateTime<Local>, months: i64) -> Option<DateTime<Local>> {
     let count = Months::new(u32::try_from(months.unsigned_abs()).ok()?);
-    if months < 0 {
-        dt.checked_sub_months(count)
+    let naive = if months < 0 {
+        dt.naive_local().checked_sub_months(count)
     } else {
-        dt.checked_add_months(count)
-    }
+        dt.naive_local().checked_add_months(count)
+    }?;
+    resolve_local(naive)
 }
 
 /// 暦の日を足す（負なら引く）。24 時間ではなく「翌日の同じ時刻」。
 fn add_days(dt: DateTime<Local>, days: i64) -> Option<DateTime<Local>> {
     let count = Days::new(days.unsigned_abs());
-    if days < 0 {
-        dt.checked_sub_days(count)
+    let naive = if days < 0 {
+        dt.naive_local().checked_sub_days(count)
     } else {
-        dt.checked_add_days(count)
-    }
+        dt.naive_local().checked_add_days(count)
+    }?;
+    resolve_local(naive)
+}
+
+/// 暦の上で決めた壁時計をローカル時刻へ戻す。
+///
+/// **2 回現れる時刻は早いほうを採り、`None` にするのは本当に存在しない時刻だけ。**
+/// `DateTime::<Local>::checked_add_days` などが内部で呼ぶ `.single()` は、夏時間の戻る側
+/// （同じ時刻が 2 回来る 1 時間）でも `None` を返す。そのまま使うと、その 1 時間に撮った写真
+/// だけが「ずらせない項目」として黙って除外される——**その瞬間は実在する**ので拒む理由が無い。
+///
+/// 夏時間を持たない地域（日本など）ではどちらの分岐も通らないため、この違いは現れない。
+fn resolve_local(naive: chrono::NaiveDateTime) -> Option<DateTime<Local>> {
+    Local.from_local_datetime(&naive).earliest()
 }
 
 #[cfg(test)]
