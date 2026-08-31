@@ -73,19 +73,37 @@
 //! （[`reap_orphans`]）。**居ないと言い切れるときだけ掃除する**ので、他のセッションで走って
 //! いる `cargo test` の一時ディレクトリは対象にならない。
 //!
-//! **利用者の項目は依然として対象外。** 戻すのは「目印の付いた場所から送られた」ものだけで、
+//! **利用者の項目は依然として対象外。** 消すのは「目印の付いた場所から送られた」ものだけで、
 //! 判定材料はごみ箱側の「元の場所」である。
+//!
+//! # 回収は `undelete` verb を使わない（#1922）
+//!
+//! 回収は「元の場所へ戻す」ではなく、**`$R` と対の `$I` を素の `std::fs` で消す**。
+//! シェルの verb 実行は進捗集約（class `OperationStatusWindow`）へ登録され、それを抑止する
+//! 手段が無いため——`cargo test` の最中に「N 件の実行中のアクション」が開発者の画面へ出て
+//! いた（フル `--lib` 1 回で実測 8 個）。`IFileOperation` の側は `FOF_SILENT` で抑止できるが、
+//! verb にはそれに当たるフラグが無い（実測は
+//! [`shell_action::items_deleted_under`] の doc）。
+//!
+//! **回収の観点では等価である。** 戻した実体はどのみち直後に消していたので、戻す行程は
+//! 検査に何も足していなかった。実 `undelete` が効くことは
+//! `shell_action::live_shell_tests::a_recycled_item_exposes_delete_but_not_rename` が
+//! 引き続き実 API で確かめる（進捗窓が残る 1 個はこれ）。
+//!
+//! **ごみ箱直下を直接消すので、安全弁は [`recycled_metadata_path`] 1 か所に置く。**
 //!
 //! # 値段
 //!
-//! 復元は `undelete` verb なので、対象を突き合わせるためにごみ箱を**列挙する**。つまり
-//! **1 回あたりの費用は利用者のごみ箱の中身に比例する**——実測（115 件のごみ箱）で 1 件の
-//! 復元が 72〜783ms、`cargo test --lib` 全体の壁時計で +1.4 秒ほど（8 か所ぶんが並行に走る）。
-//! ごみ箱が大きいほど伸びる（#1571 では 8170 件の列挙が数百 ms〜秒）。
+//! 対象を選ぶためにごみ箱を**列挙する**。つまり**1 回あたりの費用は利用者のごみ箱の中身に
+//! 比例する**——ごみ箱が大きいほど伸びる（#1571 では 8170 件の列挙が数百 ms〜秒）。
 //!
 //! この値段は「実ごみ箱を使う」ことの代金であって、ガードが増やしたものではない——送った
-//! 分は誰かが必ず戻さなければならない。**ごみ箱送りを増やすときは、その 1 件が毎回この費用を
+//! 分は誰かが必ず片付けなければならない。**ごみ箱送りを増やすときは、その 1 件が毎回この費用を
 //! 足すことを意識する。**
+//!
+//! ただし [`Recycled`] 側は列挙を**払わなくなった**（#1922）。握っている `$R` パスをそのまま
+//! 消せるので、突き合わせのための列挙が要らない——以前の実測（115 件のごみ箱）で 1 件の復元が
+//! 72〜783ms、`cargo test --lib` 全体の壁時計で +1.4 秒ほど掛かっていた分である。
 //!
 //! **掃き出しはそう言い切れない。** [`temp_dir`] は何も送っていない回でも列挙を 1 回払う
 //! （#1929 で opt-in をやめた代金）。同じごみ箱に 0 / 40 / 120 / 280 件を入れて測ると、
@@ -98,17 +116,14 @@
 //! 埋もれる。**目に見えるのはごみ箱が数百件を超えてから**で、そのときも直し方は
 //! 「ごみ箱を空にする」であって「ガードを opt-in へ戻す」ではない。
 //!
-//! 「数えるだけにして復元はしない」形なら安くなる、とは**ならない**。掛かっているのは列挙と
-//! 全件のプロパティ読み出しで、それは数えるだけでも同額である。復元が足す費用は**当たった
-//! 件にしか掛からない**（#1929 の実測で 85ms/件。上の 72〜783ms は 115 件のごみ箱で 1 件ずつ
-//! 測った範囲で、こちらは 280 件を続けて戻したときの平均）ので、案として比べた時点で消える。
+//! **掃き出しの側は当たり 0 件でも列挙を払う**のがこの費用の主で、当たった件に掛かる分
+//! （#1929 の実測で復元 85ms/件）は #1922 で消えた。掛かっているのは列挙と全件のプロパティ
+//! 読み出しで、そこは対象を選ぶ以上どうやっても同額である。
 
 use std::path::{Path, PathBuf};
 
 use crate::domain::error::AppError;
-use crate::domain::file_system::{
-    DeleteOutcome, ShellActionFileSystem, TrashedItem, WritableFileSystem,
-};
+use crate::domain::file_system::{DeleteOutcome, TrashedItem, WritableFileSystem};
 use crate::infrastructure::local_filesystem::{LocalFileSystem, shell_action};
 use windows::Win32::Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, STILL_ACTIVE};
 use windows::Win32::System::Threading::{
@@ -187,8 +202,8 @@ fn reap_orphans_once() {
 /// 名前に目印と PID を入れるところで止めていた——だが**判別できるなら回収もできる**。
 ///
 /// #1935 で報告された状態（一時ディレクトリが実体ごと残り、送った 3 件のうち 1 件だけが
-/// ごみ箱に居る）は、この形——[`Recycled::drop`] が「全件戻す → 戻った実体を消す」の
-/// **戻す途中**で落ちた回——にちょうど一致する。負荷を掛けた 1,136 巡でも再現しなかった
+/// ごみ箱に居る）は、この形——[`Recycled::drop`] が握っている `$R` を消していく**途中**で
+/// 落ちた回——にちょうど一致する。負荷を掛けた 1,136 巡でも再現しなかった
 /// ので断定はできないが、**落ちた回を拾える段が無いこと自体が穴**である。
 ///
 /// # 誰の残骸かを 3 条件で決める
@@ -201,7 +216,7 @@ fn reap_orphans_once() {
 /// 相手のテストを壊す。判定は「居ないと言い切れるときだけ掃除する」側へ倒してあるので、
 /// PID が再利用されていた場合も掃除を見送るだけで済む。
 ///
-/// 利用者の項目を巻き込む余地は無い（1 の目印が付いた場所から送られたものだけを戻す）。
+/// 利用者の項目を巻き込む余地は無い（1 の目印が付いた場所から送られたものだけを消す）。
 ///
 /// # 値段
 ///
@@ -228,113 +243,125 @@ fn reap_orphans() {
 
 /// 残骸 1 つぶんの回収——**中身を空にしてから**ごみ箱の分を戻し、ディレクトリごと消す。
 ///
-/// [`SweptTempDir::drop`] と同じ「戻す → 消す」だが、あちらは自分が持つ `TempDir` を相手に
-/// するのに対し、こちらは**落ちた回が残した任意の状態**を相手にする。その違いが 2 つの
-/// 手当てを要求する。
+/// [`SweptTempDir::drop`] と同じ「ごみ箱側を消す → 一時ディレクトリを撤去する」だが、あちらは
+/// 自分が持つ `TempDir` を相手にするのに対し、こちらは**落ちた回が残した任意の状態**を相手に
+/// する。
 ///
-/// # 先に空にするのは、確認ダイアログを出さないため
+/// # 元の場所の状態に依存しない（#1922）
 ///
-/// `restore_items_deleted_under` の doc が名指ししているとおり、**元の場所に同名が
-/// 再作成されていると、シェルの上書き確認がデスクトップ所有のモーダルとして出る**。
-/// あちらは「一時ディレクトリごと消える前提」で成り立っていたが、こちらにその前提は無い
-/// ——落ちた回は「送ったあと同じ名前を作り直した」状態でも止まりうる。そこで**復元より前に
-/// 中身を空にして、衝突する相手を消しておく**。誰も操作しないダイアログの前で `cargo test`
-/// が止まる（#1922 と同じ形）のを、順序だけで防げる。
+/// 以前は**復元より前に中身を空にして**いた。復元（`undelete` verb）は元の場所に同名が
+/// 再作成されているとシェルの上書き確認をモーダルで出すので、衝突する相手を先に消して
+/// おく必要があったからである。掃き出しが `$R`/`$I` の直接削除になった今、ごみ箱側の処理は
+/// 元の場所を一切見ない——空にする段も、空にできなかった回に見送る段も要らなくなった。
 ///
-/// **ディレクトリ自体は残す。** [`reap_orphans`] が `$R` を名指しする材料は「`%TEMP%` に在る
-/// 目印付きディレクトリ」なので、先に消すと次の段が突き合わせる相手を失う。
+/// **ごみ箱側を先に消す。** 撤去（[`remove_dir_complaint`]）が失敗しても、ごみ箱の残骸は
+/// もう消えている。順序を逆にすると、撤去できなかった回にごみ箱側が丸ごと残る。
 ///
-/// **空にできなかった回は復元へ進まない。** 消し残しがあるまま `undelete` すると、防ごうと
-/// していたモーダルがそのまま出る（アクセス拒否、別プロセスの非共有ハンドル）。しかも
-/// 止まるのは `temp_dir()` を呼んだテスト実行なので、後段の [`remove_dir_complaint`] にも
-/// 到達しない。**残骸を 1 回見送るほうが、誰も操作しないダイアログで CI を止めるより軽い。**
-///
-/// # 戻せなかった回はディレクトリを残す
-///
-/// 上と同じ理由で、復元が `Err` のときに撤去してしまうと、ごみ箱に残った `$R` を
-/// **次回以降どの段からも拾えなくなる**（[`FAILURE_MARKER`] の 1 行だけが残る）。シェルが
-/// 一時的に忙しかっただけの回もあるので、名指しする材料は次の実行のために置いていく。
+/// **ディレクトリは撤去できたときだけ消える。** [`reap_orphans`] が `$R` を名指しする材料は
+/// 「`%TEMP%` に在る目印付きディレクトリ」なので、消せなかった回はそのまま置いていく——
+/// 次の実行がもう一度拾う。
 ///
 /// 失敗しても panic しない（呼ばれるのは `temp_dir()` の中＝テスト本体の途中）。
 fn reap_one(dir: &Path) {
-    if let Some(complaint) = clear_dir_complaint(dir) {
-        eprintln!(
-            "{FAILURE_MARKER} 落ちた回の残骸を空にできなかったので復元を見送った\
-             （次の実行で再試行する）: {complaint}"
-        );
-        return;
-    }
-    let (tried, result) = shell_action::restore_items_deleted_under(dir, None);
-    if let Err(e) = result {
-        eprintln!(
-            "{FAILURE_MARKER} 落ちた回の残骸をごみ箱から戻せなかった（次の実行で再試行する）: \
-             {e:?} / {tried} 件中 / {}",
-            dir.display()
-        );
-        return;
-    }
+    sweep_bin_under(dir, "落ちた回の");
     if let Some(complaint) = remove_dir_complaint(dir) {
         eprintln!("{FAILURE_MARKER} 落ちた回の{complaint}");
     }
 }
 
-/// ディレクトリの**中身だけ**を消す（ディレクトリ自身は残す）。**空にできなければ苦情を返す。**
+/// `$R…` の対になる `$I…`（元のパスと削除日時のメタデータ）。**消してよい形でなければ `None`**。
 ///
-/// # 消した結果は読み直して確かめる
+/// # これが唯一の安全弁である（#1922）
 ///
-/// 各 `remove_*` の戻り値ではなく、**もう一度列挙して残りが無いこと**で測る。呼び出し側が
-/// この答えに賭けているのは「同名の実体がもう無い」という一点で、それは削除が成功したかでは
-/// なく**いま在るか**である（[`in_bin`] や `shell_action::vanished` と同じ規則）。
+/// 掃き出しは `undelete` verb をやめて `$R`/`$I` を素の `std::fs` で消す形になった
+/// （[`shell_action::items_deleted_under`] の doc）。相手は**利用者の実ごみ箱**なので、
+/// 「消してよい形か」をここ 1 か所で決め、`None` を返したら呼び出し側は**何もしない**。
+/// 要求は 2 つとも満たすこと:
 ///
-/// 「もう無い」（`NotFound`）は空と同じに扱う。列挙そのものに失敗した回は**空だと言い切れない**
-/// ので苦情にする——測れなかったことを「大丈夫」へ畳まない。
-fn clear_dir_complaint(dir: &Path) -> Option<String> {
-    match std::fs::read_dir(dir) {
-        Ok(entries) => {
-            for entry in entries.flatten() {
-                remove_entry(&entry.path());
-            }
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
-        Err(e) => return Some(format!("中身を列挙できなかった: {} ({e})", dir.display())),
+/// 1. 親の親が `$Recycle.Bin` であること（＝ `…\$Recycle.Bin\<SID>\$R…` の形）。
+/// 2. ファイル名が `$R` で始まること。
+///
+/// どちらか一方だけだと、たとえば「ごみ箱の中の `$R` フォルダーの**配下**」（復元できない
+/// 削除フォルダーの中身。`shell_filesystem` の doc）が 1 だけを満たして通る。
+///
+/// # 綴りは生の UTF-16 で扱う（#1563 / #1785）
+///
+/// `$R` 名は元の名前から**拡張子だけ**を引き継ぐので、妥当な UTF-16 でない拡張子はここへ
+/// 入ってくる。`String` へ畳むと綴りが変わり、**別のファイルを指す `$I` を組み立てうる**。
+fn recycled_metadata_path(trash: &Path) -> Option<PathBuf> {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+
+    let parent = trash.parent()?;
+    if !parent
+        .parent()?
+        .file_name()
+        .is_some_and(|n| n.eq_ignore_ascii_case("$Recycle.Bin"))
+    {
+        return None;
     }
-    match std::fs::read_dir(dir) {
-        Ok(rest) => leftover_complaint(dir, rest.map(|e| e.map(|e| e.path()))),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => Some(format!(
-            "空になったか確かめられなかった: {} ({e})",
-            dir.display()
-        )),
+    let mut name: Vec<u16> = trash.file_name()?.encode_wide().collect();
+    if name.first() != Some(&(b'$' as u16)) || name.get(1) != Some(&(b'R' as u16)) {
+        return None;
+    }
+    name[1] = b'I' as u16;
+    Some(parent.join(std::ffi::OsString::from_wide(&name)))
+}
+
+/// ごみ箱の実体（`$R…`）と対の `$I…` を**シェルを通さず**消す（#1922）。
+///
+/// 消してよい形かは [`recycled_metadata_path`] が決める——`None` なら**触らない**。
+///
+/// 失敗は握る。消えたかは呼び出し側が [`in_bin`] で読み直す（このモジュールの規則。
+/// 「消した結果は戻り値ではなく実体で測る」）。`$I` は既に無いこともある（対が壊れた残骸）
+/// ので、そちらの不在は異常ではない。
+fn purge_recycled(trash: &Path) {
+    let Some(meta) = recycled_metadata_path(trash) else {
+        eprintln!(
+            "{FAILURE_MARKER} ごみ箱の実体として扱えないパスなので消さなかった: {}",
+            trash.display()
+        );
+        return;
+    };
+    remove_entry(trash);
+    remove_entry(&meta);
+}
+
+/// 「元の場所」が `root` 配下にあるごみ箱項目を消す（#1920 / #1922）。
+///
+/// 選ぶのは [`shell_action::items_deleted_under`]、消すのは [`purge_recycled`]。`whose` は
+/// 目印の文言へ足す接頭辞（`"落ちた回の"` 等）。
+///
+/// **1 件の失敗で打ち切らない**（[`purge_recycled`] は失敗を握る）。打ち切ると後続の消せる
+/// 項目まで巻き添えになり、残骸が減らない。
+///
+/// **消えたかは戻り値ではなく実体で読み直す**（#1935 / #1920）。ここを省くと、残骸が
+/// ごみ箱に残ったまま掃き出しが「成功」を名乗り、テストは緑のまま 1 件ずつ増える。
+fn sweep_bin_under(root: &Path, whose: &str) {
+    let (trash, unresolved) = match shell_action::items_deleted_under(root) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!(
+                "{FAILURE_MARKER} {whose}残骸をごみ箱から選べなかった（残骸がごみ箱に残る）: \
+                 {e:?} / {}",
+                root.display()
+            );
+            return;
+        }
+    };
+    for path in &trash {
+        purge_recycled(path);
+    }
+    let left: Vec<&PathBuf> = trash.iter().filter(|p| in_bin(p) == Some(true)).collect();
+    if !left.is_empty() || unresolved > 0 {
+        eprintln!(
+            "{FAILURE_MARKER} {whose}残骸をごみ箱から消せなかった: 残り {left:?} / \
+             実体パスを解決できなかった {unresolved} 件 / {}",
+            root.display()
+        );
     }
 }
 
-/// 読み直した中身から苦情を決める（FS を起こさない純粋部分）。
-///
-/// **entry ごとの `Err` を捨てない。** `flatten()` で畳むと、列挙の開始には成功したが途中の
-/// entry で失敗した回が「0 件だった」＝空になったと読まれ、**同名の実体が残ったまま復元へ
-/// 進む**——[`reap_one`] が避けようとしている上書き確認モーダルがそのまま出る。ここも
-/// 「測れなかった」を「大丈夫」へ畳まない側に倒す。
-fn leftover_complaint(
-    dir: &Path,
-    entries: impl Iterator<Item = std::io::Result<PathBuf>>,
-) -> Option<String> {
-    let mut left = Vec::new();
-    for entry in entries {
-        match entry {
-            Ok(path) => left.push(path),
-            Err(e) => {
-                return Some(format!(
-                    "中身を最後まで列挙できなかった: {} ({e})",
-                    dir.display()
-                ));
-            }
-        }
-    }
-    (!left.is_empty())
-        .then(|| format!("消せなかった中身が残っている: {left:?} / {}", dir.display()))
-}
-
-/// 1 項目を種別に応じて消す。失敗は握る——空になったかは [`clear_dir_complaint`] が読み直す。
+/// 1 項目を種別に応じて消す。失敗は握る——消えたかは呼び出し側が読み直す。
 ///
 /// 種別は `symlink_metadata` で見る（リンクを辿ると実体を巻き込む。#1402）。
 fn remove_entry(path: &Path) {
@@ -443,10 +470,13 @@ fn remove_dir_complaint(root: &Path) -> Option<String> {
 ///
 /// # 順序は構造で決める
 ///
-/// 掃き出しは**復元**なので、戻ってきた実体を誰かが消さなければ残骸が `%TEMP%` へ移るだけに
-/// なる（#1708 に戻る）。**`TempDir` を自分のフィールドに持つ**ことでその順序を言語規則に
-/// させている——自分の `Drop::drop` はフィールドより先に走るので、ローカル変数の宣言順
-/// （逆順に落ちる）に依存せず、使う側が並べ方を間違えられない。
+/// **`TempDir` を自分のフィールドに持つ**ことで「ごみ箱側を消してから一時ディレクトリを
+/// 撤去する」順序を言語規則にさせている——自分の `Drop::drop` はフィールドより先に走るので、
+/// ローカル変数の宣言順（逆順に落ちる）に依存せず、使う側が並べ方を間違えられない。
+///
+/// 掃き出しが `$R`/`$I` の直接削除になった（#1922）ので、逆順でも**残骸が `%TEMP%` へ移る**
+/// ことはもう無い（復元だった頃はそれが #1708 への逆戻りだった）。それでも順序を構造で
+/// 決めたままにするのは、撤去が失敗した回にごみ箱側が丸ごと残るのを避けるためである。
 ///
 /// ただし**撤去そのものは自分で行う**（#1935）。`TempDir` に任せると `remove_dir_all` の
 /// 失敗を `tempfile` が握り潰し、残骸が `%TEMP%` に残っても誰も気付かない。フィールドは
@@ -473,19 +503,11 @@ impl SweptTempDir {
 impl Drop for SweptTempDir {
     fn drop(&mut self) {
         let root = self.temp.path().to_path_buf();
-        let (tried, result) = shell_action::restore_items_deleted_under(&root, None);
-        if let Err(e) = result {
-            eprintln!(
-                "{FAILURE_MARKER} ごみ箱から掃き出せなかった（残骸がごみ箱に残る）: {e:?} / \
-                 {tried} 件中 / {}",
-                root.display()
-            );
-        }
-        // 戻ってきた実体は**ここで消して、残ったら報告する**（#1935）。この直後に `temp` が
+        sweep_bin_under(&root, "");
+        // 一時ディレクトリは**ここで消して、残ったら報告する**（#1935）。この直後に `temp` が
         // 落ちて同じ `remove_dir_all` を呼ぶが、`tempfile` は**その失敗を握り潰す**ので、
-        // 任せきりにすると残骸がごみ箱から `%TEMP%` へ移っただけの状態が黙って通る
-        // （#1708 に戻る）。二重に消すことにはならない——消えていれば `NotFound` で
-        // どちらも何もしない。
+        // 任せきりにすると残骸が `%TEMP%` に残っても黙って通る（#1708 に戻る）。二重に消す
+        // ことにはならない——消えていれば `NotFound` でどちらも何もしない。
         if let Some(complaint) = remove_dir_complaint(&root) {
             eprintln!("{FAILURE_MARKER} {complaint}");
         }
@@ -496,18 +518,19 @@ impl Drop for SweptTempDir {
 ///
 /// # 回収の手順
 ///
-/// 1. `restore_items`（`undelete` verb）で**元の場所へ戻す**
-/// 2. 戻ってきた実体を素の `std::fs` で消す
-/// 3. **`$R` が本当にごみ箱から消えたかを実体で確かめ**、残っていれば [`FAILURE_MARKER`] を出す
+/// 1. 握っている `$R` を [`purge_recycled`] で対の `$I` ごと消す
+/// 2. **`$R` が本当にごみ箱から消えたかを実体で確かめ**、残っていれば [`FAILURE_MARKER`] を出す
 ///
-/// 3 が要る（#1935）。シェルは復元を握り潰しても `S_OK` を返すので、`Result` だけを見ていると
-/// ごみ箱に残ったまま「成功」を名乗る。掃き出しの側（`restore_items_deleted_under`）は
-/// #1920 の時点から実体で測っていたが、こちらには入っていなかった。
+/// 2 が要る（#1935）。1 は失敗を握るので、戻り値だけを見ていると**ごみ箱に残ったまま無言で
+/// 通る**。掃き出しの側（[`sweep_bin_under`]）は #1920 の時点から実体で測っていたが、
+/// こちらには入っていなかった。
 ///
-/// 2 を省いて「戻したあとは `TempDir` の `Drop` に任せる」形にしてはいけない。ローカル変数の
-/// `Drop` は宣言と逆順なので、`TempDir` を後から宣言すると**先に**落ちる。そのときシェルの
-/// 復元は消えた親フォルダーごと作り直すので、残骸がごみ箱から `%TEMP%` へ移るだけになる
-/// （#1708 に戻る）。ここで実体まで消せば、宣言順に依存しない。
+/// # `undelete` verb は通らない（#1922）
+///
+/// 以前は「`restore_items` で元の場所へ戻す → 戻ってきた実体を消す」だった。戻す行程は
+/// **どのみち直後に消すので検査に何も足しておらず**、代わりにシェルの進捗窓を毎回 1 つ
+/// 作っていた（モジュール doc「回収は `undelete` verb を使わない」）。直接消す形にしたので、
+/// `TempDir` の宣言順に依存する余地（#1708 への逆戻り）も一緒に消えている。
 ///
 /// # `Drop` で panic しないこと
 ///
@@ -566,8 +589,8 @@ impl Recycled {
 impl Drop for Recycled {
     fn drop(&mut self) {
         // **まだごみ箱に在るものだけ**を対象にする。テストが自分で復元した回・`delete` verb を
-        // 実行して恒久削除した回にここで復元を試すと、`restore_items` は「見つからない」で
-        // `Err` を返す——毎回 [`FAILURE_MARKER`] が出て、本当の残骸と区別が付かなくなる。
+        // 実行して恒久削除した回にここで消しにいくと、`$R` が無いまま [`purge_recycled`] が
+        // 走る——実害は無いが、下の報告と合わせて意味を揃えておく。
         //
         // 在否は [`in_bin`] で見る。**測れなかった回は対象に残す**——取りこぼすと残骸になる。
         let remaining: Vec<TrashedItem> = self
@@ -580,25 +603,18 @@ impl Drop for Recycled {
             return;
         }
         let trash: Vec<PathBuf> = remaining.iter().map(|t| t.trash.clone()).collect();
-        // 復元に失敗しても続ける——`restore_items` は 1 件でも見つからなければ `Err` を返すが、
-        // 見つかった分は既に戻っている。ここで打ち切ると戻った実体が残る。
-        let (_, restored) = LocalFileSystem::new().restore_items(&trash, None);
-        for item in &remaining {
-            remove_restored(&item.src);
+        // 1 件の失敗で打ち切らない。[`purge_recycled`] は失敗を握るので、残りも必ず当たる。
+        for path in &trash {
+            purge_recycled(path);
         }
-        // **`Ok` を実績にしない**（#1935）。シェルは復元を握り潰しても `S_OK` を返すので、
-        // 戻り値だけを見ていると「ごみ箱に残ったまま無言で通る」——[`remove_restored`] も
-        // 実体が無ければ黙って返るので、**どこにも目印が出ない**。掃き出しの側は初めから
-        // 実体で測っていた（`restore_items_deleted_under`）が、こちらには入っていなかった。
+        // **戻り値を実績にしない**（#1935）。消えたかは実体で読み直す——[`purge_recycled`] は
+        // 失敗を握るので、ここを省くと残骸が残ったまま無言で通る。
         //
         // 報告するかは「確かに在る」ときだけ（`== Some(true)`）。測れなかっただけの回に
         // 目印を出すと、本当の残骸と区別が付かなくなる——上の絞り込みとは**逆向きに畳む**。
         let left: Vec<&PathBuf> = trash.iter().filter(|p| in_bin(p) == Some(true)).collect();
         if !left.is_empty() {
-            eprintln!(
-                "{FAILURE_MARKER} ごみ箱から戻らなかった（残骸がごみ箱に残る）: {left:?} / \
-                 復元の戻り値={restored:?}"
-            );
+            eprintln!("{FAILURE_MARKER} ごみ箱から消せなかった（残骸がごみ箱に残る）: {left:?}");
         }
     }
 }
@@ -610,8 +626,8 @@ impl Drop for Recycled {
 ///
 /// # 「測れなかった」を畳む向きは、問いによって逆になる
 ///
-/// - **何を戻すか**を決めるときは「在る」側へ倒す（`!= Some(false)`）。余分に戻しても
-///   `restore_items` が「見つからない」と答えるだけだが、取りこぼすと残骸が残る。
+/// - **何を消すか**を決めるときは「在る」側へ倒す（`!= Some(false)`）。余分に当てても
+///   `remove_entry` が `NotFound` で黙って返るだけだが、取りこぼすと残骸が残る。
 /// - **残骸を報告するか**を決めるときは「無い」側へ倒す（`== Some(true)`）。測れなかった
 ///   だけの回に目印を出すと、本当の残骸と区別が付かなくなる。
 ///
@@ -623,55 +639,6 @@ fn in_bin(trash: &Path) -> Option<bool> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(false),
         Err(_) => None,
     }
-}
-
-/// 復元されてきた実体を消す。**リンクは辿らない**（辿るとリンク先の実体を巻き込む。#1402）。
-///
-/// 失敗しても panic しない——`Drop` から呼ばれるため。ここが失敗しても、残るのは自分が所有する
-/// 一時ディレクトリの中だけで、ごみ箱は既にきれいになっている。
-fn remove_restored(path: &Path) {
-    let Ok(meta) = std::fs::symlink_metadata(path) else {
-        // 復元されなかった（＝ごみ箱に残っている）場合はここへ来る。報告は呼び出し側が行う。
-        return;
-    };
-    let removed = if meta.file_type().is_symlink() {
-        // ジャンクション / シンボリックリンクは実体の種別で API が分かれる。両方試す。
-        std::fs::remove_file(path).or_else(|_| std::fs::remove_dir(path))
-    } else if meta.is_dir() {
-        std::fs::remove_dir_all(path)
-    } else {
-        std::fs::remove_file(path)
-    };
-    if let Err(e) = removed {
-        eprintln!(
-            "{FAILURE_MARKER} 復元した実体を消せなかった: {} ({e})",
-            path.display()
-        );
-        return;
-    }
-    remove_recreated_parent(path);
-}
-
-/// 復元が**作り直した**親フォルダーを片付ける。
-///
-/// `TempDir` が先に落ちていると、シェルの復元は消えた親ごと作り直す。中身を消したあとに空の
-/// ディレクトリだけが `%TEMP%` に残るので、空のときに限って消す。
-///
-/// 対象は**[`temp_dir`] が作った名前のものだけ**。「`%TEMP%` 配下の空ディレクトリ」まで広げると、
-/// 他人の一時ディレクトリをたまたま空のときに消しうる。`remove_dir` は中身があれば失敗するので、
-/// この 2 段で「自分が作って、いま空」だけに絞れる。
-fn remove_recreated_parent(path: &Path) {
-    let Some(parent) = path.parent() else {
-        return;
-    };
-    let is_ours = parent
-        .file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|n| n.starts_with(TEMP_DIR_PREFIX));
-    if !is_ours {
-        return;
-    }
-    let _ = std::fs::remove_dir(parent);
 }
 
 #[cfg(test)]
@@ -756,9 +723,9 @@ mod tests {
     /// 直下と入れ子の両方を送る。`is_under` は「同じ」と「配下」の 2 つの枝を持つので、
     /// 片方だけだともう片方を落とした実装が緑のまま通る。
     ///
-    /// **一時ディレクトリが残っていないことも見る。** 復元は元の場所を作り直すので、掃き出しが
-    /// `TempDir` より**後**に走る形（＝順序を構造で決めていない形）だと、残骸はごみ箱から
-    /// `%TEMP%` へ移るだけになる（#1708 に戻る）。ごみ箱側しか見ないと、その付け替えが緑で通る。
+    /// **一時ディレクトリが残っていないことも見る。** ごみ箱側だけを見ると、撤去を落とした
+    /// 形（`remove_dir_complaint` を呼ばない・`TempDir` に任せて失敗を握り潰す）が緑で通る
+    /// ——残骸が `%TEMP%` に残ったままになる（#1708 に戻る）。
     #[test]
     fn the_sweep_takes_back_what_the_code_under_test_recycled() {
         let _com = ComScope::new();
@@ -921,77 +888,74 @@ mod tests {
         );
     }
 
-    /// 中身を空にできなければ**苦情を返す**（復元へ進ませないため）。
+    /// 消してよい形の判定（#1922）。**要求は 2 つで、片方だけでは通さない。**
     ///
-    /// 消し残しがあるまま `undelete` すると、防ごうとしていた上書き確認モーダルがそのまま
-    /// 出て `cargo test` が止まる。**各 `remove_*` の戻り値ではなく読み直しで測る**ので、
-    /// 「消したつもり」で通す形にはならない。
+    /// 相手は利用者の実ごみ箱なので、ここが緩むと掃き出しが範囲外を消す。範囲の側
+    /// （`is_under`）は `shell_action` の `sweep_tests` が持っているので、ここは**形**を見る。
     #[test]
-    fn a_directory_that_cannot_be_emptied_comes_back_as_a_complaint() {
-        use std::os::windows::fs::OpenOptionsExt;
+    fn only_a_recycle_bin_entry_named_dollar_r_can_be_purged() {
+        let bin = Path::new(r"C:\$Recycle.Bin\S-1-5-21-1");
 
-        let dir = tempfile::tempdir().expect("tempdir");
-        let nested = dir.path().join("sub");
-        std::fs::create_dir(&nested).expect("create_dir");
-        std::fs::write(nested.join("deep.txt"), b"x").expect("write");
-        let locked = dir.path().join("locked.txt");
-        std::fs::write(&locked, b"x").expect("write");
-        let held = std::fs::OpenOptions::new()
-            .read(true)
-            .share_mode(0)
-            .open(&locked)
-            .expect("共有なしで開ける");
-
-        let complaint = clear_dir_complaint(dir.path()).expect("空にできないのに苦情が出ていない");
-        assert!(
-            complaint.contains("locked.txt"),
-            "残ったものを名指ししていない: {complaint}"
-        );
-        assert!(
-            !nested.exists(),
-            "消せるものまで諦めている（1 件の失敗で打ち切っている）"
-        );
-
-        drop(held);
         assert_eq!(
-            clear_dir_complaint(dir.path()),
-            None,
-            "空にできたのに苦情が出ている"
+            recycled_metadata_path(&bin.join("$RABCDEF.txt")),
+            Some(bin.join("$IABCDEF.txt")),
+            "`$R` → `$I` は名前の 2 文字目だけを差し替える"
         );
-        assert!(dir.path().exists(), "ディレクトリ自体を消している");
+
+        // 1 だけ満たす形。ごみ箱の中の `$R` フォルダーの**配下**（削除フォルダーの中身）は
+        // これに当たる——`undelete` verb を持たないのと同じ理由で、対の `$I` も持たない。
         assert_eq!(
-            clear_dir_complaint(&dir.path().join("gone")),
+            recycled_metadata_path(&bin.join("$RABCDEF").join("inner.txt")),
             None,
-            "もう無いのは失敗ではない"
+            "ごみ箱の中でも `$R` 直下でない項目を消してはならない"
+        );
+        assert_eq!(
+            recycled_metadata_path(&bin.join("desktop.ini")),
+            None,
+            "`$R` で始まらない項目を消してはならない"
+        );
+
+        // 2 だけ満たす形。名前だけで判断すると、利用者が作った `$R…` を消しにいく。
+        assert_eq!(
+            recycled_metadata_path(Path::new(r"C:\Temp\work\$RABCDEF.txt")),
+            None,
+            "ごみ箱の外の `$R…` を消してはならない"
+        );
+        assert_eq!(
+            recycled_metadata_path(Path::new(r"C:\$RABCDEF.txt")),
+            None,
+            "親の親が無い形（ドライブ直下）も通さない"
+        );
+
+        assert_eq!(
+            recycled_metadata_path(&Path::new(r"C:\$RECYCLE.BIN\S-1-5-21-1").join("$RA.txt")),
+            Some(Path::new(r"C:\$RECYCLE.BIN\S-1-5-21-1").join("$IA.txt")),
+            "ごみ箱の綴りは大文字小文字を区別しない（シェルが返す綴りは揃わない）"
         );
     }
 
-    /// **列挙の途中で失敗した回を「空だった」と読まない。**
+    /// 妥当な UTF-16 でない拡張子でも `$I` を組み立てられる（#1563 / #1785）。
     ///
-    /// `read_dir` の開始が成功しても、各 entry の取得は失敗しうる。`flatten()` で畳むと
-    /// その回は 0 件＝空と読まれ、同名の実体が残ったまま復元へ進んで上書き確認モーダルが
-    /// 出る。ロックされたファイルのテストが固定しているのは**削除の失敗**の枝なので、
-    /// この枝はここで固定する（実 FS で entry ごとの失敗を作り出せないため、判定だけを
-    /// 純粋部分に切り出してある）。
+    /// `$R` 名が元の名前から引き継ぐのは**拡張子だけ**なので、未対サロゲートはここへ入る。
+    /// `String` へ畳む実装だと綴りが変わり、**別のファイルを指す `$I`** ができる。
     #[test]
-    fn a_listing_that_breaks_midway_is_not_read_as_empty() {
-        let dir = Path::new("C:\\probe");
-        let err = || std::io::Error::other("列挙に失敗");
+    fn a_lone_surrogate_extension_keeps_its_spelling_in_the_metadata_name() {
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
 
-        assert_eq!(leftover_complaint(dir, std::iter::empty()), None, "空は空");
+        let bin = Path::new(r"C:\$Recycle.Bin\S-1-5-21-1");
+        let mut wide: Vec<u16> = "$RABCDEF.".encode_utf16().collect();
+        wide.push(0xD83D);
+        wide.extend("txt".encode_utf16());
+        let trash = bin.join(std::ffi::OsString::from_wide(&wide));
+
+        let meta = recycled_metadata_path(&trash).expect("`$R` 直下なので組み立てられる");
+        let got: Vec<u16> = meta.file_name().expect("file_name").encode_wide().collect();
+        let mut want = wide.clone();
+        want[1] = b'I' as u16;
+        assert_eq!(got, want, "綴りが変わっている（別のファイルを指す `$I`）");
         assert!(
-            leftover_complaint(dir, [Ok(dir.join("a.txt"))].into_iter())
-                .is_some_and(|c| c.contains("a.txt")),
-            "残ったものを名指ししていない"
-        );
-        // **失敗だけの回**——`flatten()` に畳む変異はここで `None` を返して落ちる。
-        assert!(
-            leftover_complaint(dir, [Err(err())].into_iter()).is_some(),
-            "列挙に失敗したのを「空」と読んでいる"
-        );
-        assert!(
-            leftover_complaint(dir, [Ok(dir.join("a.txt")), Err(err())].into_iter()).is_some(),
-            "途中で失敗したのに苦情が出ていない"
+            got.contains(&0xD83D),
+            "未対サロゲートが落ちている（`String` へ畳んだ実装）"
         );
     }
 

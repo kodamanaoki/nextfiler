@@ -1129,6 +1129,25 @@ enum Uncaptured {
     Drop,
 }
 
+/// 複製に渡すシェルのフラグ——**owner ウィンドウを持たない呼び出しだけ `FOF_SILENT`**（#1922）。
+///
+/// owner がある＝アプリの窓から出た複製では `FOF_SILENT` を付けない（#1021 の設計判断。
+/// [`duplicate_item`] の doc を見よ）。付けないままだと、owner を持たないヘッドレス呼び出し
+/// ——実シェルまで通す複製のテスト——でもシェルの進捗集約（class `OperationStatusWindow`）が
+/// 作られ、**テストプロセス自身が「N 件の実行中のアクション」を表示する**（実測: 複製の
+/// テストを 5 回回すと 5 個）。
+///
+/// 判定が `owner: Option<isize>` の `is_none()` ではなく **HWND が null か**なのは、
+/// 直下の `SetOwnerWindow` の出し分けと同じ材料を使うため。`Some(0)` で来る呼び出しも
+/// 「owner が無い」であり、2 つの判定が食い違う形にしない。
+fn duplicate_flags(owner_hwnd: HWND) -> FILEOPERATION_FLAGS {
+    if owner_hwnd.0.is_null() {
+        FOF_ALLOWUNDO | FOF_SILENT
+    } else {
+        FOF_ALLOWUNDO
+    }
+}
+
 /// 単一項目を同じ親フォルダーへ別名でコピーする（複製）。
 ///
 /// copy/move と違い `FOF_SILENT` は**付けない**（#1021）。`DuplicateJob` は `JobContext` を
@@ -1159,7 +1178,7 @@ pub fn duplicate_item(src: &Path, new_name: &str, owner: Option<isize>) -> Resul
             let _ = file_op.SetOwnerWindow(owner_hwnd);
         }
         file_op
-            .SetOperationFlags(FOF_ALLOWUNDO)
+            .SetOperationFlags(duplicate_flags(owner_hwnd))
             .map_err(|e| AppError::Io(e.into()))?;
 
         let src_wide = to_wide(src.as_os_str());
@@ -1243,6 +1262,31 @@ mod tests {
         // **エラー UI は既定では抑止しない**（#1904）。利用者が張り付いている前提の経路で、
         // 失敗したその場で「再試行 / スキップ」を選べるほうが速い。
         assert!(!has(flags, FOF_NOERRORUI));
+    }
+
+    /// 複製は **owner を持たない呼び出しのときだけ**進捗を抑止する（#1021 / #1922）。
+    ///
+    /// **両方向を見る。** owner ありで `FOF_SILENT` が付く変異は #1021 の設計判断を壊し
+    /// （大きなファイルの複製で進捗もキャンセル手段も消える）、owner 無しで付かない変異は
+    /// #1922 を戻す（テストプロセス自身がシェルの進捗窓を出す）。片方だけだと
+    /// 「常に付ける」「常に付けない」のどちらかが緑で通る。
+    ///
+    /// `FOF_ALLOWUNDO` は owner の有無と無関係に常に付く（#560）。
+    #[test]
+    fn duplicate_suppresses_the_shell_progress_only_without_an_owner() {
+        let headless = duplicate_flags(HWND(std::ptr::null_mut()));
+        assert!(
+            has(headless, FOF_SILENT),
+            "owner の無い複製がシェルの進捗窓を出す（#1922）"
+        );
+        assert!(has(headless, FOF_ALLOWUNDO));
+
+        let owned = duplicate_flags(HWND(1 as *mut _));
+        assert!(
+            !has(owned, FOF_SILENT),
+            "アプリからの複製で進捗もキャンセル手段も消える（#1021）"
+        );
+        assert!(has(owned, FOF_ALLOWUNDO));
     }
 
     /// **無人モードのときだけエラー UI を抑止する**（#1904）。
