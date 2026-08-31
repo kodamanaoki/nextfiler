@@ -2249,6 +2249,80 @@ fn search_results_carry_the_canonical_location_of_their_folder() {
     );
 }
 
+/// **サーバーサイド検索でも、基点より深い「場所」の限定が効く**（#1947）。
+///
+/// 走査（`SearchFileSystem::walk`）側は
+/// `search_filesystem.rs` の `a_location_scoped_rule_matches_below_a_shallower_search_base` が
+/// 同じことを縛っているが、**所在を載せる口が別**——あちらは `RelativeLocation::child`、
+/// こちらは [`search_relative_dir`] の `with_location`。値だけを assert する形にすると、
+/// 片方の口だけを壊す変更（消費側が `child` 由来しか信じなくなる等）が素通りする。
+/// だから producer（Box の検索応答）から `TagCondition`（`tag:` の絞り込み）まで通す。
+///
+/// 基点は `Work`、限定はその 1 段下の `2024`。`nested.txt` は `2024/Q1` にあるので一致し、
+/// 基点直下の `direct.txt` は限定の外なので落ちる——基点で代表していた頃は前者も落ちていた。
+#[test]
+fn a_location_scoped_rule_matches_below_a_shallower_server_search_base() {
+    use crate::application::tag_manager::TagManager;
+    use crate::application::tag_rule::TagRule;
+    use crate::domain::file_system::collect_directory;
+    use crate::domain::tag::{TagColor, TagStore};
+    use crate::infrastructure::search_filesystem::SearchFileSystem;
+    use std::sync::Arc;
+
+    let mut server = Server::new();
+    let _m = server
+        .mock(
+            "GET",
+            Matcher::Regex(r"fields=[^&]*path_collection".to_string()),
+        )
+        .with_status(200)
+        .with_body(
+            r#"{"entries": [
+                 {"type": "file", "id": "1", "name": "direct.txt",
+                  "path_collection": {"entries": [
+                    {"id": "0", "name": "すべてのファイル"}, {"id": "99", "name": "Work"}]}},
+                 {"type": "file", "id": "2", "name": "nested.txt",
+                  "path_collection": {"entries": [
+                    {"id": "0", "name": "すべてのファイル"}, {"id": "99", "name": "Work"},
+                    {"id": "100", "name": "2024"}, {"id": "101", "name": "Q1"}]}}
+               ], "total_count": 2, "offset": 0}"#,
+        )
+        .create();
+
+    let segments = |pairs: &[(&str, &str)]| VirtualPath::Box {
+        segments: pairs
+            .iter()
+            .map(|(id, name)| (id.to_string(), name.to_string()))
+            .collect(),
+    };
+    // 検索の基点。`to_fs_path()` は裸の id（`99`）になる。
+    let base = segments(&[("0", "Box"), ("99", "Work")]);
+    // 限定は基点より 1 段深い。利用者が「場所」欄へ貼るのと同じ正規 URL の形。
+    let under = segments(&[("0", "Box"), ("99", "Work"), ("100", "2024")]).to_canonical_url();
+
+    let store = TagManager::new();
+    let id = store.create("重要", TagColor::Red).id;
+    store.set_rules(vec![TagRule::new(id, "", &under, true)]);
+
+    let search_fs = SearchFileSystem::with_server_search(
+        Arc::new(create_test_fs(&server.url())),
+        base,
+        SearchQuery::parse_omnibar_text("tag:重要"),
+    )
+    .with_tag_store(Some(Arc::new(store) as Arc<dyn TagStore>));
+
+    let names: Vec<String> = collect_directory(&search_fs, Path::new("search://box%3A%2F%2F99?q=x"))
+        .expect("検索が成功する")
+        .iter()
+        .map(|i| i.name.clone())
+        .collect();
+    assert_eq!(
+        names,
+        vec!["nested.txt"],
+        "基点で代表していると 0 件（基点 `Work` は限定 `2024` の配下ではない）"
+    );
+}
+
 /// アカウントのルートまで揃わないチェーンからは**ロケーションを組まない**（#1947 × #1821）。
 ///
 /// ごみ箱（id `1`）を頭に持つチェーンから `box://0:Box/…` を組むと、**自己整合するのに
