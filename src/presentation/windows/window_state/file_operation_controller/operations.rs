@@ -72,6 +72,75 @@ struct CreateDirRequest {
     entered_last_time: bool,
 }
 
+/// 圧縮ダイアログを開く前（区間 0）に確定させた材料（#1942）。
+///
+/// **対象・宛先の親・FS は押した時点のもの**。ダイアログを開いている間にも列挙や監視は
+/// 配送されるので、閉じた後に選択を読み直すと別のものを固めうる。
+pub struct CompressRequest {
+    /// 固める対象（FS 境界形）。
+    paths: Vec<PathBuf>,
+    /// 対象の表示名（既定名と個別圧縮の名前解決に使う）。
+    selected_names: Vec<String>,
+    /// 書庫を置く親フォルダー（FS 境界形）。
+    current_path: PathBuf,
+    active_fs: std::sync::Arc<dyn crate::domain::FileSystem>,
+    /// 形式・圧縮レベルの初期選択（前回値）。閉じた後の「変わったか」判定にも使う。
+    initial_format: ArchiveFormat,
+    initial_level: crate::domain::archive_format::CompressionLevel,
+    /// 名前欄の既定値。
+    default_name: String,
+}
+
+/// 展開ダイアログを開く前（区間 0）に確定させた材料（#1942）。
+///
+/// 動詞は 1 つでも、対象がどこに在るかで出すダイアログと投入先が変わる
+/// （[`FileOperationController::handle_extract_paths`] のコメント）。
+pub enum ExtractRequest {
+    /// 書庫ファイルを選んでいる（通常のフォルダー）。まるごと [`ExtractJob`] へ出す。
+    ///
+    /// [`ExtractJob`]: crate::application::job_manager::jobs::ExtractJob
+    WholeArchive {
+        /// 書庫（FS 境界形）。
+        path: PathBuf,
+        active_fs: std::sync::Arc<dyn crate::domain::FileSystem>,
+        /// 宛先 FS の解決を行うペイン。
+        active_idx: usize,
+        /// 展開先の入力欄の既定値。
+        initial_dest: String,
+        /// 「単一のフォルダーなら階層を作らない」の初期値（前回値）。閉じた後の
+        /// 「変わったか」判定にも使う。
+        initially_checked: bool,
+    },
+    /// 書庫の中を開いている（`archive://`）。選んだ項目だけをコピーとして取り出す（#1364）。
+    FromOpenArchive {
+        sources: Vec<TransferSource>,
+        active_idx: usize,
+        initial_dest: String,
+    },
+}
+
+/// 分割ダイアログを開く前（区間 0）に確定させた材料（#868 / #1942）。
+pub struct SplitRequest {
+    /// 分割する 1 件。名前とサイズを既定値と進捗に使う。
+    item: crate::domain::FileItem,
+    /// パートを書き出すフォルダー（FS 境界形）。
+    dest_dir: PathBuf,
+    active_fs: std::sync::Arc<dyn crate::domain::FileSystem>,
+}
+
+/// 複製の承認の結果（#1924 / #1942）。
+///
+/// 「承認を出す場所は 1 か所」（[`FileOperationController::confirm_duplicate`]）を保ったまま、
+/// **モーダルループを回すダイアログだけを投函へ回す**ための区別。
+enum DuplicateApproval {
+    /// そのまま投入してよい（複数件で、確認が off か承認された）。
+    Approved(Vec<crate::application::job_manager::DuplicateItem>),
+    /// 1 件——名前の入力ダイアログが承認を兼ねる。投函して配送先で訊く。
+    AskName(crate::application::job_manager::DuplicateItem),
+    /// 対象が無い、または断られた。
+    Declined,
+}
+
 /// ピン留めセクション内の並べ替えドロップ（#1899）。
 ///
 /// `slot` は `PinnedFolderManager::get()` の**現在の並び**で数えた挿入位置（`slot` 番目の
@@ -2558,7 +2627,7 @@ impl FileOperationController {
             return;
         }
 
-        let target_info = if state.ui.pane_manager.panes.len() > 1 {
+        if state.ui.pane_manager.panes.len() > 1 {
             let target_index = if active_index == 0 { 1 } else { 0 };
             let vp = state.ui.pane_manager.panes[target_index]
                 .get_current_path()
@@ -2574,94 +2643,140 @@ impl FileOperationController {
                 LayoutController::restore_focus(state);
                 return;
             }
-            Some((
-                vp,
-                state.ui.pane_manager.panes[target_index].get_current_fs(),
-            ))
-        } else {
-            // 1ペインモード: ダイアログを表示
-            let ctx = OperationContext::from_state(state);
-            let title = if is_move {
-                crate::fl!("toolbar-move")
-            } else {
-                crate::fl!("toolbar-copy")
-            };
+            let dest_fs = state.ui.pane_manager.panes[target_index].get_current_fs();
+            Self::submit_resolved_transfer(state, window, is_move, sources, vp, dest_fs);
+            return;
+        }
+
+        // 1 ペインモード: 宛先をダイアログで尋ねる。**投函して開く**（#1942）——ここは
+        // `&mut WindowState` を握った文脈で、モーダルループを回すと再入した `wnd_proc` が
+        // 作る借用と重なる。門番を通した `sources` はそのまま連れていく。
+        Self::post_modal(
+            window,
+            ModalDialogKind::TransferDestination {
+                is_move,
+                active_index,
+                sources,
+            },
+        );
+    }
+
+    /// 1 ペインモードで転送先を尋ねる（[`ModalDialogKind::TransferDestination`] の配送先,
+    /// #1942）。
+    ///
+    /// 借用は 3 区間（`popup_host` と同じ形）。門番は [`Self::handle_transfer_paths`] で
+    /// 済んでいて、ここは宛先を尋ねて解決し、投入するだけ。
+    ///
+    /// # Safety
+    ///
+    /// UI スレッドから呼ぶこと。`window` はメインウィンドウであること。
+    pub(crate) unsafe fn open_transfer_destination(
+        window: HWND,
+        is_move: bool,
+        active_index: usize,
+        sources: Vec<TransferSource>,
+    ) {
+        // --- 1. 開く前 ---
+        let Some((ctx, current_path)) = (unsafe { popup_host::state_of(window) }).map(|state| {
             let current_path = state.ui.pane_manager.panes[active_index]
                 .get_current_path()
                 .to_input_default();
-
-            if let Some(dest_path_str) = ctx
-                .dialog_service
-                .show_input_dialog(
-                    window,
-                    &title,
-                    &current_path,
-                    ctx.history,
-                    ctx.font,
-                    ctx.history_manager,
-                    ctx.registered_folder_manager,
-                )
-                .unwrap_or_else(|e| {
-                    log::error!("show_input_dialog failed: {}", e);
-                    None
-                })
-            {
-                let vp = crate::domain::virtual_path::VirtualPath::from_string(&dest_path_str);
-                // 実体を持たない合成ビュー（検索 #482 / タグ集約 #1318）は宛先にできない
-                if vp.is_synthetic_view() {
-                    ctx.dialog_service.show_error_message(
-                        Some(window),
-                        &crate::fl!("error-title-default"),
-                        &crate::fl!("error-transfer-into-view"),
-                    );
-                    LayoutController::restore_focus(state);
-                    return;
-                }
-                let dest_fs_result = state.ui.pane_manager.panes[active_index]
-                    .active_tab_mut()
-                    .navigator
-                    .resolve_fs(&vp);
-
-                match dest_fs_result {
-                    Ok(dest_fs) => Some((vp, dest_fs)),
-                    Err(e) => {
-                        log::error!("Failed to resolve destination filesystem: {}", e);
-                        None
-                    }
-                }
-            } else {
-                None
-            }
+            (OperationContext::from_state(state), current_path)
+        }) else {
+            return;
         };
+        let title = if is_move {
+            crate::fl!("toolbar-move")
+        } else {
+            crate::fl!("toolbar-copy")
+        };
+        let dialog_service = ctx.dialog_service.clone();
 
-        if let Some((dest, dest_fs)) = target_info {
-            // 宛先ディレクトリは FS 境界形（SharePoint=生 URL / Archive=internal_path /
-            // ID ベース=末尾 file_id / その他=正規 URL）へ落とす（#778 で一本化）。
-            let target_dir = dest.fs_boundary_path();
-            // 全ての選択ファイルの親ディレクトリが宛先ディレクトリと一致し、ファイルシステムも同じ場合、早期終了
-            if is_redundant_transfer(&sources, &target_dir, dest_fs.as_ref()) {
-                LayoutController::restore_focus(state);
-                return;
-            }
-
-            state.ui.current_op_label = Some(if is_move {
-                crate::fl!("progress-operation-move")
-            } else {
-                crate::fl!("progress-operation-copy")
-            });
-            let undo_src_dir = Self::selection_src_parent(state);
-            let src_listing = Self::selection_listing(state);
-            Self::submit_transfer(
-                state,
-                is_move,
-                sources,
-                dest,
-                dest_fs,
+        // --- 2. モーダル中: 借用ゼロ ---
+        let dest_path_str = dialog_service
+            .show_input_dialog(
                 window,
-                undo_src_dir,
-                Some(src_listing),
+                &title,
+                &current_path,
+                ctx.history,
+                ctx.font,
+                ctx.history_manager,
+                ctx.registered_folder_manager,
+            )
+            .unwrap_or_else(|e| {
+                log::error!("show_input_dialog failed: {}", e);
+                None
+            });
+
+        // --- 3. 閉じた後 ---
+        let Some(state) = (unsafe { popup_host::state_of(window) }) else {
+            return;
+        };
+        let Some(dest_path_str) = dest_path_str else {
+            LayoutController::restore_focus(state);
+            return;
+        };
+        let vp = crate::domain::virtual_path::VirtualPath::from_string(&dest_path_str);
+        // 実体を持たない合成ビュー（検索 #482 / タグ集約 #1318）は宛先にできない
+        if vp.is_synthetic_view() {
+            dialog_service.show_error_message(
+                Some(window),
+                &crate::fl!("error-title-default"),
+                &crate::fl!("error-transfer-into-view"),
             );
+            LayoutController::restore_focus(state);
+            return;
         }
+        let dest_fs_result = state.ui.pane_manager.panes[active_index]
+            .active_tab_mut()
+            .navigator
+            .resolve_fs(&vp);
+        match dest_fs_result {
+            Ok(dest_fs) => {
+                Self::submit_resolved_transfer(state, window, is_move, sources, vp, dest_fs)
+            }
+            Err(e) => {
+                log::error!("Failed to resolve destination filesystem: {}", e);
+                LayoutController::restore_focus(state);
+            }
+        }
+    }
+
+    /// 宛先が決まった転送を投入する（2 ペインなら即、1 ペインならダイアログの後）。
+    fn submit_resolved_transfer(
+        state: &mut WindowState,
+        window: HWND,
+        is_move: bool,
+        sources: Vec<TransferSource>,
+        dest: VirtualPath,
+        dest_fs: std::sync::Arc<dyn crate::domain::FileSystem>,
+    ) {
+        // 宛先ディレクトリは FS 境界形（SharePoint=生 URL / Archive=internal_path /
+        // ID ベース=末尾 file_id / その他=正規 URL）へ落とす（#778 で一本化）。
+        let target_dir = dest.fs_boundary_path();
+        // 全ての選択ファイルの親ディレクトリが宛先ディレクトリと一致し、ファイルシステムも同じ場合、早期終了
+        if is_redundant_transfer(&sources, &target_dir, dest_fs.as_ref()) {
+            LayoutController::restore_focus(state);
+            return;
+        }
+
+        state.ui.current_op_label = Some(if is_move {
+            crate::fl!("progress-operation-move")
+        } else {
+            crate::fl!("progress-operation-copy")
+        });
+        let undo_src_dir = Self::selection_src_parent(state);
+        let src_listing = Self::selection_listing(state);
+        Self::submit_transfer(
+            state,
+            is_move,
+            sources,
+            dest,
+            dest_fs,
+            window,
+            undo_src_dir,
+            Some(src_listing),
+        );
         LayoutController::restore_focus(state);
     }
 
@@ -4546,60 +4661,28 @@ impl FileOperationController {
             return;
         }
 
-        let items = match Self::confirm_duplicate(state, window, payload.items) {
-            Some(items) => items,
-            None => {
-                LayoutController::restore_focus(state);
-                return;
-            }
-        };
-        state.ui.current_op_label = Some(crate::fl!("progress-operation-copy"));
-        // 生成物のパスはジョブが `join_child(dest_dir, new_name)` で組み、実績として完了通知に
-        // 載せる（`Duplicate` レコードはそれを見て確定する）。ここで先に合成して記録しないのは、
-        // 複数選択では 1 件ずつ独立に成否が決まり、投入時点では何が作られるか決まらないため。
-        let pending =
-            crate::presentation::windows::window_state::undo_controller::PendingDuplicate {
-                fs: payload.fs.clone(),
-                dest_dir: payload.dest_dir.clone(),
-                items: items.clone(),
-            };
-        // 複製はコピーなので、生成物にも出所のタグを付ける（#1319）。
-        //
-        // 宛先はペインの**現在地**を読んでよい。`view_id` はタブごとの id でナビゲーションでは
-        // 変わらないが、投入元ペインが移動した時点で `NavigationController` が
-        // `in_flight_duplicate_name` を捨てて解決ジョブをキャンセルするので、冒頭の `job_id`
-        // 照合を通った時点で「投入時と同じ場所」が確定している。
-        let follow = Self::duplicate_tag_follow(state, payload.pane_index, &items);
-        // 複製はコピーなので、アクセス権の調整もコピー側の設定に従う（#1583）。フォルダーの
-        // 更新日時（#1486）は複製には効かない——複製は `duplicate_item` という別経路で、
-        // Issue のスコープも「コピー / 移動」。
-        //
-        // **同じ理由でここは転送の合流点（`submit_transfer_with_policy`）も通らない**。
-        // 操作前の確認（#1484）は合流点に頼らず、直前の `confirm_duplicate` が受け持つ
-        // （#1924）——1 件は名前入力が承認を兼ね、複数件は `before_copy` を引いて訊く。門番を
-        // ここへ足すのではなく承認の関数へ入れたのは、「承認を出す場所は 1 か所」を保つため。
-        // なおタグ追従（#1319）は動詞ごとの合流点に置く決まりなので、この経路には別に手当てが
-        // ある（数行下の `register_tag_follow`）。合流点を通らない経路の一覧は
-        // `submit_transfer_with_policy` 本体先頭のコメントにあり、
-        // `tests/transfer_convergence_test.rs` が縛っている。
-        let copy_acl = super::transfer_policy(state).copy_acl;
-        let job_id = Self::with_job_manager_history(
-            state,
-            Some(JobHistoryContext::ForwardDuplicate(pending)),
-            |jm| {
-                jm.request_duplicate_items(
-                    items,
-                    payload.dest_dir,
-                    payload.fs,
-                    Some(window.into()),
-                    copy_acl,
-                )
-            },
-        );
-        if let (Some(id), Some(plan)) = (job_id, follow) {
-            UndoController::register_tag_follow(state, id, plan);
+        match Self::confirm_duplicate(state, window, payload.items) {
+            DuplicateApproval::Approved(items) => Self::submit_duplicate(
+                state,
+                window,
+                items,
+                payload.dest_dir,
+                payload.fs,
+                payload.pane_index,
+            ),
+            // 名前入力が承認を兼ねる 1 件（#1924）。そのダイアログは自前のモーダルループを
+            // 回すので、ここでは開かず投函する（#1942）。
+            DuplicateApproval::AskName(item) => Self::post_modal(
+                window,
+                ModalDialogKind::DuplicateName {
+                    item: Box::new(item),
+                    dest_dir: payload.dest_dir,
+                    fs: payload.fs,
+                    pane_index: payload.pane_index,
+                },
+            ),
+            DuplicateApproval::Declined => LayoutController::restore_focus(state),
         }
-        LayoutController::restore_focus(state);
     }
 
     /// 複製のタグ追従計画（#1319）。複製元と複製先は同じフォルダーなので、宛先も出所も
@@ -4632,7 +4715,7 @@ impl FileOperationController {
         })
     }
 
-    /// 複製の**承認を取り、名前を確定する**（#1427 / #1924）。投入するものが無ければ `None`。
+    /// 複製の**承認を取り、名前を確定する**（#1427 / #1924）。
     ///
     /// **承認を出す場所はこの 1 か所**。複製は転送の合流点
     /// （[`Self::submit_transfer_with_policy`]）を通らないので、操作前の確認（#1484）もここが
@@ -4641,12 +4724,15 @@ impl FileOperationController {
     ///
     /// - **1 件**: 入力ダイアログで名前を訊く。これが承認を兼ねるので `before_copy` の確認は
     ///   重ねない——展開 / 圧縮に専用トグルを置かないのと同じ理由で、重ねると同じ問いが 2 回に
-    ///   なる（`configuration.md` 1.19）。ダイアログを閉じた（キャンセル）・空にした・元の名前の
-    ///   まま確定した場合は `None`——最後の 1 つが「複製先のファイル名が複製元と同じ場合、
-    ///   何もしない」という既存の契約である。
+    ///   なる（`configuration.md` 1.19）。**そのダイアログは自前のモーダルループを回すので、
+    ///   ここでは開かず [`DuplicateApproval::AskName`] を返して投函させる**（#1942）。閉じた
+    ///   （キャンセル）・空にした・元の名前のまま確定した場合に投入しないという判断は、
+    ///   配送先（[`Self::open_duplicate_name`]）が同じ規則で行う——最後の 1 つが「複製先の
+    ///   ファイル名が複製元と同じ場合、何もしない」という既存の契約である。
     /// - **複数件**: 名前は訊かず解決済みの名前（`foo~1.txt`）をそのまま使うので、承認を兼ねる
     ///   ダイアログが 1 つも無い。`before_copy` が on のときだけ「N 件を複製します」と訊く
-    ///   （#1924。それまでは**件数が多い側だけ無確認**で始まっていた）。引くトグルをコピーの
+    ///   （#1924。それまでは**件数が多い側だけ無確認**で始まっていた）。こちらは `MessageBoxW`
+    ///   で自前のモーダルループを持たないため、その場で訊いてよい。引くトグルをコピーの
     ///   ものにするのは、複製が内部でもコピーとして扱われているため——進捗ラベル
     ///   （`progress-operation-copy`）・`copy_acl`・タグ追従の `is_move: false` が全部そうなって
     ///   いる。**既定は off ＝現行挙動**なので、設定を触っていない利用者の複製は変わらない。
@@ -4654,32 +4740,59 @@ impl FileOperationController {
         state: &mut WindowState,
         window: HWND,
         items: Vec<crate::application::job_manager::DuplicateItem>,
-    ) -> Option<Vec<crate::application::job_manager::DuplicateItem>> {
+    ) -> DuplicateApproval {
         let [single] = items.as_slice() else {
             if items.is_empty() {
-                return None;
+                return DuplicateApproval::Declined;
             }
             if !state.confirmation_policy().before(ConfirmableOp::Copy) {
-                return Some(items);
+                return DuplicateApproval::Approved(items);
             }
             // 文言を組むのは出すと決まってから（[`Self::confirm_transfer`] と同じ作法）。
             // 宛先は書かない——複製先は常に対象と同じフォルダーで、書いても選べる情報ではない。
             let title = crate::fl!("confirm-duplicate-title");
             let message = crate::fl!("confirm-duplicate", count = items.len().to_string());
-            return state
+            return if state
                 .services
                 .dialog_service
                 .show_confirm_dialog(Some(window), &title, &message)
-                .then_some(items);
+            {
+                DuplicateApproval::Approved(items)
+            } else {
+                DuplicateApproval::Declined
+            };
         };
-        let ctx = OperationContext::from_state(state);
-        let title = crate::fl!("op-duplicate-title");
+        DuplicateApproval::AskName(single.clone())
+    }
+
+    /// 複製名の入力ダイアログを開く（[`ModalDialogKind::DuplicateName`] の配送先, #1942）。
+    ///
+    /// 借用は 3 区間（`popup_host` と同じ形）。**投入しない条件は
+    /// [`Self::confirm_duplicate`] の規約どおり**——閉じた・空にした・元の名前のまま確定した。
+    ///
+    /// # Safety
+    ///
+    /// UI スレッドから呼ぶこと。`window` はメインウィンドウであること。
+    pub(crate) unsafe fn open_duplicate_name(
+        window: HWND,
+        item: crate::application::job_manager::DuplicateItem,
+        dest_dir: PathBuf,
+        fs: std::sync::Arc<dyn crate::domain::FileSystem>,
+        pane_index: usize,
+    ) {
+        // --- 1. 開く前 ---
+        let Some(ctx) = (unsafe { popup_host::state_of(window) })
+            .map(|state| OperationContext::from_state(state))
+        else {
+            return;
+        };
+        // --- 2. モーダル中: 借用ゼロ ---
         let new_name = ctx
             .dialog_service
             .show_input_dialog(
                 window,
-                title.as_str(),
-                &single.new_name,
+                crate::fl!("op-duplicate-title").as_str(),
+                &item.new_name,
                 ctx.history,
                 ctx.font,
                 ctx.history_manager,
@@ -4689,13 +4802,73 @@ impl FileOperationController {
                 log::error!("show_input_dialog failed: {}", e);
                 None
             })
-            .filter(|name| name != &single.display_name && !name.is_empty())?;
-        Some(vec![crate::application::job_manager::DuplicateItem {
+            .filter(|name| name != &item.display_name && !name.is_empty());
+        // --- 3. 閉じた後 ---
+        let Some(state) = (unsafe { popup_host::state_of(window) }) else {
+            return;
+        };
+        let Some(new_name) = new_name else {
+            LayoutController::restore_focus(state);
+            return;
+        };
+        let items = vec![crate::application::job_manager::DuplicateItem {
             new_name,
-            ..single.clone()
-        }])
+            ..item
+        }];
+        Self::submit_duplicate(state, window, items, dest_dir, fs, pane_index);
     }
 
+    /// 承認済みの複製を投入する（#1427）。
+    fn submit_duplicate(
+        state: &mut WindowState,
+        window: HWND,
+        items: Vec<crate::application::job_manager::DuplicateItem>,
+        dest_dir: PathBuf,
+        fs: std::sync::Arc<dyn crate::domain::FileSystem>,
+        pane_index: usize,
+    ) {
+        state.ui.current_op_label = Some(crate::fl!("progress-operation-copy"));
+        // 生成物のパスはジョブが `join_child(dest_dir, new_name)` で組み、実績として完了通知に
+        // 載せる（`Duplicate` レコードはそれを見て確定する）。ここで先に合成して記録しないのは、
+        // 複数選択では 1 件ずつ独立に成否が決まり、投入時点では何が作られるか決まらないため。
+        let pending =
+            crate::presentation::windows::window_state::undo_controller::PendingDuplicate {
+                fs: fs.clone(),
+                dest_dir: dest_dir.clone(),
+                items: items.clone(),
+            };
+        // 複製はコピーなので、生成物にも出所のタグを付ける（#1319）。
+        //
+        // 宛先はペインの**現在地**を読んでよい。`view_id` はタブごとの id でナビゲーションでは
+        // 変わらないが、投入元ペインが移動した時点で `NavigationController` が
+        // `in_flight_duplicate_name` を捨てて解決ジョブをキャンセルするので、冒頭の `job_id`
+        // 照合を通った時点で「投入時と同じ場所」が確定している。
+        let follow = Self::duplicate_tag_follow(state, pane_index, &items);
+        // 複製はコピーなので、アクセス権の調整もコピー側の設定に従う（#1583）。フォルダーの
+        // 更新日時（#1486）は複製には効かない——複製は `duplicate_item` という別経路で、
+        // Issue のスコープも「コピー / 移動」。
+        //
+        // **同じ理由でここは転送の合流点（`submit_transfer_with_policy`）も通らない**。
+        // 操作前の確認（#1484）は合流点に頼らず、[`Self::confirm_duplicate`] が受け持つ
+        // （#1924）——1 件は名前入力が承認を兼ね、複数件は `before_copy` を引いて訊く。門番を
+        // ここへ足すのではなく承認の関数へ入れたのは、「承認を出す場所は 1 か所」を保つため。
+        // なおタグ追従（#1319）は動詞ごとの合流点に置く決まりなので、この経路には別に手当てが
+        // ある（数行下の `register_tag_follow`）。合流点を通らない経路の一覧は
+        // `submit_transfer_with_policy` 本体先頭のコメントにあり、
+        // `tests/transfer_convergence_test.rs` が縛っている。
+        let copy_acl = super::transfer_policy(state).copy_acl;
+        let job_id = Self::with_job_manager_history(
+            state,
+            Some(JobHistoryContext::ForwardDuplicate(pending)),
+            |jm| jm.request_duplicate_items(items, dest_dir, fs, Some(window.into()), copy_acl),
+        );
+        if let (Some(id), Some(plan)) = (job_id, follow) {
+            UndoController::register_tag_follow(state, id, plan);
+        }
+        LayoutController::restore_focus(state);
+    }
+
+    /// 圧縮（#866 / #1454 / #1478 / #1650）の入口。門番を通したら要求を投函する（#1942）。
     pub fn handle_compress_paths(state: &mut WindowState, window: HWND) {
         let items = Self::get_selected_items(state);
         if items.is_empty() {
@@ -4714,12 +4887,12 @@ impl FileOperationController {
         let current_path = state.ui.pane_manager.panes[active_idx]
             .get_current_path()
             .fs_boundary_path();
-        let ctx = OperationContext::from_state(state);
+        let active_fs = state.ui.pane_manager.panes[active_idx].get_current_fs();
 
         // アクティブ FS が圧縮能力を持たない（クラウド等）場合は、アーカイブ名入力ダイアログを
         // 出す前にグレースフルに不可を伝える（#468）。ジョブ実行時の生 I/O エラー
         // （"File system does not support compression operations"）を回避する。
-        if ctx.active_fs.as_compressible().is_none() {
+        if active_fs.as_compressible().is_none() {
             use crate::presentation::components::toast_notification::ToastOptions;
             if let Some(toast) = &mut state.ui.toast_manager {
                 toast.show(ToastOptions::warning(crate::fl!(
@@ -4729,8 +4902,6 @@ impl FileOperationController {
             LayoutController::restore_focus(state);
             return;
         }
-
-        let title = crate::fl!("op-compress-title");
 
         // 形式の初期選択は前回選んだもの（#866）。設定は毎回読み直す——`WindowState` に写しを
         // 持つと、設定を変えた直後の 1 回が古い値のままになる（`new_tab_location` と同じ規約）。
@@ -4755,24 +4926,54 @@ impl FileOperationController {
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_else(|| items[0].1.clone());
         let selected_names: Vec<String> = items.iter().map(|(_, name)| name.clone()).collect();
-        let name_case = ctx.active_fs.name_equivalence();
         let default_name = crate::domain::archive_format::default_archive_name(
             &base_name,
             initial_format,
             &selected_names,
-            name_case,
+            active_fs.name_equivalence(),
         );
 
-        let paths: Vec<PathBuf> = items.into_iter().map(|(path, _)| path).collect();
+        Self::post_modal(
+            window,
+            ModalDialogKind::Compress {
+                request: Box::new(CompressRequest {
+                    paths: items.into_iter().map(|(path, _)| path).collect(),
+                    selected_names,
+                    current_path,
+                    active_fs,
+                    initial_format,
+                    initial_level,
+                    default_name,
+                }),
+            },
+        );
+    }
 
-        if let Some(choice) = ctx
+    /// 圧縮ダイアログを開き、確定したらジョブを投入する
+    /// （[`ModalDialogKind::Compress`] の配送先, #1942）。
+    ///
+    /// 借用は 3 区間（`popup_host` と同じ形）。対象・宛先の親・FS は押した時点で確定させて
+    /// 連れてきているので、閉じた後に選択を読み直さない。
+    ///
+    /// # Safety
+    ///
+    /// UI スレッドから呼ぶこと。`window` はメインウィンドウであること。
+    pub(crate) unsafe fn open_compress_dialog(window: HWND, request: CompressRequest) {
+        // --- 1. 開く前 ---
+        let Some(ctx) = (unsafe { popup_host::state_of(window) })
+            .map(|state| OperationContext::from_state(state))
+        else {
+            return;
+        };
+        // --- 2. モーダル中: 借用ゼロ ---
+        let choice = ctx
             .dialog_service
             .show_compress_dialog(
                 window,
-                title.as_str(),
-                &default_name,
-                initial_format,
-                initial_level,
+                crate::fl!("op-compress-title").as_str(),
+                &request.default_name,
+                request.initial_format,
+                request.initial_level,
                 ctx.history,
                 ctx.font,
                 ctx.history_manager,
@@ -4785,119 +4986,137 @@ impl FileOperationController {
             // 個別圧縮のときだけ空の名前を許す。名前欄の**名前部分は使われない**ので
             // 「使わないもの」と解して消す経路が残るが、そこを弾くと黙って何も起きない。
             // （拡張子のほうは空でも形式コンボへ倒れるだけなので困らない。）
-            .filter(|choice| choice.separate || !choice.name.is_empty())
-        {
-            let CompressChoice {
-                name: archive_name,
-                format: chosen_format,
-                level,
-                password,
-                separate,
-            } = choice;
-            // 手入力の拡張子はコンボの選択より優先する（`resolve_for_name` の規約）。
-            // **個別圧縮でも同じ**——名前欄の名前部分は使わなくなるが、そこへ打った拡張子は
-            // 形式の指定として効き続ける（規約をモードで分けると 2 つになる）。
-            let format = ArchiveFormat::resolve_for_name(&archive_name, chosen_format);
+            .filter(|choice| choice.separate || !choice.name.is_empty());
+        // --- 3. 閉じた後 ---
+        let Some(state) = (unsafe { popup_host::state_of(window) }) else {
+            return;
+        };
+        if let Some(choice) = choice {
+            Self::submit_compress(state, request, choice);
+        }
+        LayoutController::restore_focus(state);
+    }
 
-            // **投入するジョブの一覧を先に組む**。単一モードは 1 本、個別圧縮（#1478）は
-            // 項目の数だけ。この先の宛先検査も鍵の検査も投入もこの 1 本の列に対して行うので、
-            // モードごとに別の規則ができない。
-            let plans: Vec<(Vec<PathBuf>, PathBuf)> = if separate {
-                let names = crate::domain::archive_format::separate_archive_names(
-                    &selected_names,
-                    format,
-                    name_case,
-                );
-                paths
-                    .iter()
-                    .cloned()
-                    .zip(names)
-                    .map(|(src, name)| (vec![src], current_path.join(name)))
-                    .collect()
-            } else {
-                vec![(paths.clone(), current_path.join(&archive_name))]
-            };
+    /// 確定した圧縮の内容をジョブへ落とす。宛先と鍵の検査もここで行う。
+    fn submit_compress(
+        state: &mut WindowState,
+        request: CompressRequest,
+        choice: CompressChoice,
+    ) {
+        let CompressRequest {
+            paths,
+            selected_names,
+            current_path,
+            active_fs,
+            initial_format,
+            initial_level,
+            default_name: _,
+        } = request;
+        let name_case = active_fs.name_equivalence();
+        let CompressChoice {
+            name: archive_name,
+            format: chosen_format,
+            level,
+            password,
+            separate,
+        } = choice;
+        // 手入力の拡張子はコンボの選択より優先する（`resolve_for_name` の規約）。
+        // **個別圧縮でも同じ**——名前欄の名前部分は使わなくなるが、そこへ打った拡張子は
+        // 形式の指定として効き続ける（規約をモードで分けると 2 つになる）。
+        let format = ArchiveFormat::resolve_for_name(&archive_name, chosen_format);
 
-            // **宛先が入力そのものなら投入しない。** 書き出し側は走査より先に
-            // `File::create(dest)`（7z は `ArchiveWriter::create`）で宛先を truncate するため、
-            // 宛先＝入力だと空になってから読まれて中身が消える。既定値の衝突は
-            // `default_archive_name` が避けるが、手入力でその名前を打つ経路が残るのでここで塞ぐ。
-            // 比較は FS の名前規則（`NameEquivalence`）に従う——Windows ローカルで
-            // `BACKUP.ZIP` と `backup.zip` を別物と見ると、大小違いで素通りする。
-            //
-            // 個別圧縮の宛先は `separate_archive_names` が選択項目と重ならないよう選んでいるので
-            // ここで弾かれないが、**検査は両モードで同じ 1 本を通す**——名前の決め方を
-            // 後で変えたときに、ここを通らない経路ができていないことを保証するためである。
-            if plans.iter().any(|(_, dest)| {
-                paths
-                    .iter()
-                    .any(|src| name_case.key(src) == name_case.key(dest))
-            }) {
+        // **投入するジョブの一覧を先に組む**。単一モードは 1 本、個別圧縮（#1478）は
+        // 項目の数だけ。この先の宛先検査も鍵の検査も投入もこの 1 本の列に対して行うので、
+        // モードごとに別の規則ができない。
+        let plans: Vec<(Vec<PathBuf>, PathBuf)> = if separate {
+            let names = crate::domain::archive_format::separate_archive_names(
+                &selected_names,
+                format,
+                name_case,
+            );
+            paths
+                .iter()
+                .cloned()
+                .zip(names)
+                .map(|(src, name)| (vec![src], current_path.join(name)))
+                .collect()
+        } else {
+            vec![(paths.clone(), current_path.join(&archive_name))]
+        };
+
+        // **宛先が入力そのものなら投入しない。** 書き出し側は走査より先に
+        // `File::create(dest)`（7z は `ArchiveWriter::create`）で宛先を truncate するため、
+        // 宛先＝入力だと空になってから読まれて中身が消える。既定値の衝突は
+        // `default_archive_name` が避けるが、手入力でその名前を打つ経路が残るのでここで塞ぐ。
+        // 比較は FS の名前規則（`NameEquivalence`）に従う——Windows ローカルで
+        // `BACKUP.ZIP` と `backup.zip` を別物と見ると、大小違いで素通りする。
+        //
+        // 個別圧縮の宛先は `separate_archive_names` が選択項目と重ならないよう選んでいるので
+        // ここで弾かれないが、**検査は両モードで同じ 1 本を通す**——名前の決め方を
+        // 後で変えたときに、ここを通らない経路ができていないことを保証するためである。
+        if plans.iter().any(|(_, dest)| {
+            paths
+                .iter()
+                .any(|src| name_case.key(src) == name_case.key(dest))
+        }) {
+            use crate::presentation::components::toast_notification::ToastOptions;
+            if let Some(toast) = &mut state.ui.toast_manager {
+                toast.show(ToastOptions::warning(crate::fl!(
+                    "toast-compress-dest-is-source"
+                )));
+            }
+            return;
+        }
+
+        // **鍵と形式が噛み合わないなら投入しない**（#1650）。パスワード欄は形式コンボに
+        // 追随して無効化されるが、名前欄へ直接打った拡張子は形式の選択より優先されるので、
+        // 鍵を入れたまま `backup.tar` と打つ経路が残る。ここで黙って平文の書庫を書くのは、
+        // 利用者が暗号化したつもりでいる以上、実害のある失敗になる。
+        let options = match CompressOptions::new(format, Some(password), level) {
+            Ok(options) => options,
+            Err(_) => {
                 use crate::presentation::components::toast_notification::ToastOptions;
                 if let Some(toast) = &mut state.ui.toast_manager {
                     toast.show(ToastOptions::warning(crate::fl!(
-                        "toast-compress-dest-is-source"
+                        "toast-compress-password-unsupported",
+                        format = format.label()
                     )));
                 }
-                LayoutController::restore_focus(state);
                 return;
             }
+        };
 
-            // **鍵と形式が噛み合わないなら投入しない**（#1650）。パスワード欄は形式コンボに
-            // 追随して無効化されるが、名前欄へ直接打った拡張子は形式の選択より優先されるので、
-            // 鍵を入れたまま `backup.tar` と打つ経路が残る。ここで黙って平文の書庫を書くのは、
-            // 利用者が暗号化したつもりでいる以上、実害のある失敗になる。
-            let options = match CompressOptions::new(format, Some(password), level) {
-                Ok(options) => options,
-                Err(_) => {
-                    use crate::presentation::components::toast_notification::ToastOptions;
-                    if let Some(toast) = &mut state.ui.toast_manager {
-                        toast.show(ToastOptions::warning(crate::fl!(
-                            "toast-compress-password-unsupported",
-                            format = format.label()
-                        )));
-                    }
-                    LayoutController::restore_focus(state);
-                    return;
-                }
-            };
-
-            // 次回の初期選択として記憶する。config の読み書きは UI スレッドから行う規約。
-            // **記憶するのは形式と圧縮レベルだけ**——鍵を設定ファイルへ書かないのは #1397
-            // からの規約。
-            //
-            // レベルを覚えるのは**その形式が実際に選ばせたとき**に限る（#1454）。TAR は
-            // 圧縮を持たず欄が無効なので、そこで確定したレベルは利用者が選んだものではない。
-            // 覚えると、次に ZIP を開いたときの初期選択が「TAR を作る前に選んでいた値」から
-            // 勝手に動く。
-            let level_to_remember = format.offers_level(level).then_some(level);
-            let format_changed = format != initial_format;
-            let level_changed = level_to_remember.is_some_and(|l| l != initial_level);
-            if (format_changed || level_changed)
-                && let Some(repo) = state.services.config_repository.as_ref()
-            {
-                let mut config = repo.load();
-                config.last_compress_format = Some(format.config_key().to_string());
-                if let Some(level) = level_to_remember {
-                    config.last_compress_level = Some(level.config_key().to_string());
-                }
-                if let Err(e) = repo.save(&config) {
-                    log::warn!("圧縮形式・圧縮レベルの保存に失敗: {e}");
-                }
+        // 次回の初期選択として記憶する。config の読み書きは UI スレッドから行う規約。
+        // **記憶するのは形式と圧縮レベルだけ**——鍵を設定ファイルへ書かないのは #1397
+        // からの規約。
+        //
+        // レベルを覚えるのは**その形式が実際に選ばせたとき**に限る（#1454）。TAR は
+        // 圧縮を持たず欄が無効なので、そこで確定したレベルは利用者が選んだものではない。
+        // 覚えると、次に ZIP を開いたときの初期選択が「TAR を作る前に選んでいた値」から
+        // 勝手に動く。
+        let level_to_remember = format.offers_level(level).then_some(level);
+        let format_changed = format != initial_format;
+        let level_changed = level_to_remember.is_some_and(|l| l != initial_level);
+        if (format_changed || level_changed)
+            && let Some(repo) = state.services.config_repository.as_ref()
+        {
+            let mut config = repo.load();
+            config.last_compress_format = Some(format.config_key().to_string());
+            if let Some(level) = level_to_remember {
+                config.last_compress_level = Some(level.config_key().to_string());
             }
-
-            for (srcs, dest) in plans {
-                let (src_fs, dest_fs, options) = (
-                    ctx.active_fs.clone(),
-                    ctx.active_fs.clone(),
-                    options.clone(),
-                );
-                Self::with_job_manager(state, move |fs| {
-                    fs.request_compress_items(srcs, src_fs, dest, dest_fs, options)
-                });
+            if let Err(e) = repo.save(&config) {
+                log::warn!("圧縮形式・圧縮レベルの保存に失敗: {e}");
             }
         }
-        LayoutController::restore_focus(state);
+
+        for (srcs, dest) in plans {
+            let (src_fs, dest_fs, options) =
+                (active_fs.clone(), active_fs.clone(), options.clone());
+            Self::with_job_manager(state, move |fs| {
+                fs.request_compress_items(srcs, src_fs, dest, dest_fs, options)
+            });
+        }
     }
 
     /// 展開（#1275 / #1364）。**動詞の合流点はこの 1 つ**で、対象がどこに在るかで 2 つに分かれる。
@@ -4929,16 +5148,11 @@ impl FileOperationController {
             return;
         }
         let path = paths[0].clone();
-
-        let current_path = current.to_input_default();
-        let ctx = OperationContext::from_state(state);
-        // 暗号化書庫の鍵の預かり所（#1397）。閲覧側 provider へ配ったのと同じ `Arc` をジョブへ
-        // 渡すので、ここで入れた鍵はそのまま一覧・プレビューにも効く。
-        let archive_password = state.services.archive_password.clone();
+        let active_fs = state.ui.pane_manager.panes[active_idx].get_current_fs();
 
         // 展開は ExtractJob がソース（アーカイブ）側 FS の圧縮能力を要求する。アクティブ FS が
         // 非対応（クラウド等）なら、宛先入力ダイアログを出す前にグレースフルに不可を伝える（#468）。
-        if ctx.active_fs.as_compressible().is_none() {
+        if active_fs.as_compressible().is_none() {
             use crate::presentation::components::toast_notification::ToastOptions;
             if let Some(toast) = &mut state.ui.toast_manager {
                 toast.show(ToastOptions::warning(crate::fl!(
@@ -4949,7 +5163,6 @@ impl FileOperationController {
             return;
         }
 
-        let title = crate::fl!("toolbar-unpack");
         // チェックの初期値は前回の選択（#1364）。設定の読み書きは UI スレッドから行う規約。
         let initially_checked = state
             .services
@@ -4957,63 +5170,18 @@ impl FileOperationController {
             .as_ref()
             .is_some_and(|repo| repo.load().last_extract_skip_single_root());
 
-        if let Some((dest_path_str, skip_single_root)) = ctx
-            .dialog_service
-            .show_extract_dialog(
-                window,
-                title.as_str(),
-                &current_path,
-                initially_checked,
-                ctx.history,
-                ctx.font,
-                ctx.history_manager,
-                ctx.registered_folder_manager,
-            )
-            .unwrap_or_else(|e| {
-                log::error!("show_extract_dialog failed: {}", e);
-                None
-            })
-            .filter(|(p, _)| !p.is_empty())
-        {
-            // 次回の初期値として記憶する（圧縮の `last_compress_format` と同じ作法）。
-            // 変わったときだけ書くのは、押すたびに設定ファイルを書き換えないため。
-            if skip_single_root != initially_checked
-                && let Some(repo) = state.services.config_repository.as_ref()
-            {
-                let mut config = repo.load();
-                config.last_extract_skip_single_root = Some(skip_single_root);
-                if let Err(e) = repo.save(&config) {
-                    log::warn!("展開オプションの保存に失敗: {e}");
-                }
-            }
-            let options = crate::domain::archive_format::ExtractOptions { skip_single_root };
-            let vp = crate::domain::virtual_path::VirtualPath::from_string(&dest_path_str);
-            let dest_fs_result = state.ui.pane_manager.panes[active_idx]
-                .active_tab_mut()
-                .navigator
-                .resolve_fs(&vp);
-
-            match dest_fs_result {
-                Ok(dest_fs) => {
-                    // 宛先を FS 境界形へ落とす（GD/Box は末尾 file_id、SharePoint は生 URL 等）。#778 で一本化。
-                    let dest_path = vp.fs_boundary_path();
-                    Self::with_job_manager(state, |fs| {
-                        fs.request_extract_items(
-                            path,
-                            ctx.active_fs,
-                            dest_path,
-                            dest_fs,
-                            archive_password,
-                            options,
-                        )
-                    });
-                }
-                Err(e) => {
-                    log::error!("Failed to resolve destination filesystem: {}", e);
-                }
-            }
-        }
-        LayoutController::restore_focus(state);
+        Self::post_modal(
+            window,
+            ModalDialogKind::Extract {
+                request: Box::new(ExtractRequest::WholeArchive {
+                    path,
+                    active_fs,
+                    active_idx,
+                    initial_dest: current.to_input_default(),
+                    initially_checked,
+                }),
+            },
+        );
     }
 
     /// 開いている書庫の中から、選んだ項目だけを取り出す（#1364）。
@@ -5056,14 +5224,168 @@ impl FileOperationController {
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default();
 
-        let ctx = OperationContext::from_state(state);
-        let title = crate::fl!("toolbar-unpack");
-        let Some(dest_path_str) = ctx
+        Self::post_modal(
+            window,
+            ModalDialogKind::Extract {
+                request: Box::new(ExtractRequest::FromOpenArchive {
+                    sources,
+                    active_idx,
+                    initial_dest,
+                }),
+            },
+        );
+    }
+
+    /// 展開先を尋ねて実行する（[`ModalDialogKind::Extract`] の配送先, #1942）。
+    ///
+    /// 借用は 3 区間（`popup_host` と同じ形）。書庫まるごとと書庫の中からの取り出しで
+    /// 出すダイアログが違うだけで、区間の割り方は同じ。
+    ///
+    /// # Safety
+    ///
+    /// UI スレッドから呼ぶこと。`window` はメインウィンドウであること。
+    pub(crate) unsafe fn open_extract_dialog(window: HWND, request: ExtractRequest) {
+        match request {
+            ExtractRequest::WholeArchive {
+                path,
+                active_fs,
+                active_idx,
+                initial_dest,
+                initially_checked,
+            } => unsafe {
+                Self::open_whole_archive_extract(
+                    window,
+                    path,
+                    active_fs,
+                    active_idx,
+                    &initial_dest,
+                    initially_checked,
+                )
+            },
+            ExtractRequest::FromOpenArchive {
+                sources,
+                active_idx,
+                initial_dest,
+            } => unsafe {
+                Self::open_partial_extract(window, sources, active_idx, &initial_dest)
+            },
+        }
+    }
+
+    /// 書庫まるごとの展開先を尋ね、[`ExtractJob`] を投入する。
+    ///
+    /// [`ExtractJob`]: crate::application::job_manager::jobs::ExtractJob
+    ///
+    /// # Safety
+    ///
+    /// UI スレッドから呼ぶこと。`window` はメインウィンドウであること。
+    unsafe fn open_whole_archive_extract(
+        window: HWND,
+        path: PathBuf,
+        active_fs: std::sync::Arc<dyn crate::domain::FileSystem>,
+        active_idx: usize,
+        initial_dest: &str,
+        initially_checked: bool,
+    ) {
+        // --- 1. 開く前 ---
+        // 暗号化書庫の鍵の預かり所（#1397）。閲覧側 provider へ配ったのと同じ `Arc` をジョブへ
+        // 渡すので、ここで入れた鍵はそのまま一覧・プレビューにも効く。
+        let Some((ctx, archive_password)) = (unsafe { popup_host::state_of(window) }).map(|state| {
+            (
+                OperationContext::from_state(state),
+                state.services.archive_password.clone(),
+            )
+        }) else {
+            return;
+        };
+        // --- 2. モーダル中: 借用ゼロ ---
+        let chosen = ctx
             .dialog_service
+            .show_extract_dialog(
+                window,
+                crate::fl!("toolbar-unpack").as_str(),
+                initial_dest,
+                initially_checked,
+                ctx.history,
+                ctx.font,
+                ctx.history_manager,
+                ctx.registered_folder_manager,
+            )
+            .unwrap_or_else(|e| {
+                log::error!("show_extract_dialog failed: {}", e);
+                None
+            })
+            .filter(|(p, _)| !p.is_empty());
+        // --- 3. 閉じた後 ---
+        let Some(state) = (unsafe { popup_host::state_of(window) }) else {
+            return;
+        };
+        if let Some((dest_path_str, skip_single_root)) = chosen {
+            // 次回の初期値として記憶する（圧縮の `last_compress_format` と同じ作法）。
+            // 変わったときだけ書くのは、押すたびに設定ファイルを書き換えないため。
+            if skip_single_root != initially_checked
+                && let Some(repo) = state.services.config_repository.as_ref()
+            {
+                let mut config = repo.load();
+                config.last_extract_skip_single_root = Some(skip_single_root);
+                if let Err(e) = repo.save(&config) {
+                    log::warn!("展開オプションの保存に失敗: {e}");
+                }
+            }
+            let options = crate::domain::archive_format::ExtractOptions { skip_single_root };
+            let vp = crate::domain::virtual_path::VirtualPath::from_string(&dest_path_str);
+            let dest_fs_result = state.ui.pane_manager.panes[active_idx]
+                .active_tab_mut()
+                .navigator
+                .resolve_fs(&vp);
+
+            match dest_fs_result {
+                Ok(dest_fs) => {
+                    // 宛先を FS 境界形へ落とす（GD/Box は末尾 file_id、SharePoint は生 URL 等）。#778 で一本化。
+                    let dest_path = vp.fs_boundary_path();
+                    Self::with_job_manager(state, |fs| {
+                        fs.request_extract_items(
+                            path,
+                            active_fs,
+                            dest_path,
+                            dest_fs,
+                            archive_password,
+                            options,
+                        )
+                    });
+                }
+                Err(e) => {
+                    log::error!("Failed to resolve destination filesystem: {}", e);
+                }
+            }
+        }
+        LayoutController::restore_focus(state);
+    }
+
+    /// 開いている書庫から取り出す先を尋ね、コピーとして投入する（#1364）。
+    ///
+    /// # Safety
+    ///
+    /// UI スレッドから呼ぶこと。`window` はメインウィンドウであること。
+    unsafe fn open_partial_extract(
+        window: HWND,
+        sources: Vec<TransferSource>,
+        active_idx: usize,
+        initial_dest: &str,
+    ) {
+        // --- 1. 開く前 ---
+        let Some(ctx) = (unsafe { popup_host::state_of(window) })
+            .map(|state| OperationContext::from_state(state))
+        else {
+            return;
+        };
+        let dialog_service = ctx.dialog_service.clone();
+        // --- 2. モーダル中: 借用ゼロ ---
+        let dest_path_str = dialog_service
             .show_input_dialog(
                 window,
-                title.as_str(),
-                &initial_dest,
+                crate::fl!("toolbar-unpack").as_str(),
+                initial_dest,
                 ctx.history,
                 ctx.font,
                 ctx.history_manager,
@@ -5073,8 +5395,12 @@ impl FileOperationController {
                 log::error!("show_input_dialog failed: {}", e);
                 None::<String>
             })
-            .filter(|p| !p.is_empty())
-        else {
+            .filter(|p| !p.is_empty());
+        // --- 3. 閉じた後 ---
+        let Some(state) = (unsafe { popup_host::state_of(window) }) else {
+            return;
+        };
+        let Some(dest_path_str) = dest_path_str else {
             LayoutController::restore_focus(state);
             return;
         };
@@ -5083,7 +5409,7 @@ impl FileOperationController {
         // 実体を持たない合成ビュー（検索 #482 / タグ集約 #1318）は宛先にできない。判定は
         // `handle_transfer_paths` と同じ 1 か所から引く。
         if dest.is_synthetic_view() {
-            ctx.dialog_service.show_error_message(
+            dialog_service.show_error_message(
                 Some(window),
                 &crate::fl!("error-title-default"),
                 &crate::fl!("error-transfer-into-view"),
@@ -5217,10 +5543,8 @@ impl FileOperationController {
     /// 選択ファイルを指定サイズのパートへ分割する（#868）。
     ///
     /// パートは**カレントフォルダー**へ `<名前>.001`, `.002`, … として作られ、元ファイルは
-    /// そのまま残る。
+    /// そのまま残る。ダイアログは投函して開く（#1942）。
     pub fn handle_split_file(state: &mut WindowState, window: HWND) {
-        use crate::domain::split_size::{DEFAULT_PRESET_INDEX, PRESETS, parse_split_size};
-
         let Some(item) = Self::single_selected_file(state) else {
             Self::warn_and_restore(state, crate::fl!("toast-split-needs-single-file"));
             return;
@@ -5231,14 +5555,48 @@ impl FileOperationController {
         let dest_dir = state.ui.pane_manager.panes[active_idx]
             .get_current_path()
             .fs_boundary_path();
-        let ctx = OperationContext::from_state(state);
+        let active_fs = state.ui.pane_manager.panes[active_idx].get_current_fs();
 
         // 書き込めない場所（アーカイブ内・検索結果など）は、ダイアログを出す前に不可を伝える（#468）。
-        if !Self::can_write_to_current(state, &ctx.active_fs) {
+        if !Self::can_write_to_current(state, &active_fs) {
             Self::warn_and_restore(state, crate::fl!("toast-split-unsupported"));
             return;
         }
 
+        Self::post_modal(
+            window,
+            ModalDialogKind::Split {
+                request: Box::new(SplitRequest {
+                    item,
+                    dest_dir,
+                    active_fs,
+                }),
+            },
+        );
+    }
+
+    /// 分割の条件を尋ね、ジョブを投入する（[`ModalDialogKind::Split`] の配送先, #1942）。
+    ///
+    /// 借用は 3 区間（`popup_host` と同じ形）。
+    ///
+    /// # Safety
+    ///
+    /// UI スレッドから呼ぶこと。`window` はメインウィンドウであること。
+    pub(crate) unsafe fn open_split_dialog(window: HWND, request: SplitRequest) {
+        use crate::domain::split_size::{DEFAULT_PRESET_INDEX, PRESETS, parse_split_size};
+
+        let SplitRequest {
+            item,
+            dest_dir,
+            active_fs,
+        } = request;
+
+        // --- 1. 開く前 ---
+        let Some(ctx) = (unsafe { popup_host::state_of(window) })
+            .map(|state| OperationContext::from_state(state))
+        else {
+            return;
+        };
         let initial_size = PRESETS[DEFAULT_PRESET_INDEX].display_with_note(
             PRESETS[DEFAULT_PRESET_INDEX]
                 .note_key
@@ -5252,12 +5610,12 @@ impl FileOperationController {
             })
             .collect();
 
-        let title = crate::fl!("op-split-title");
-        let Some((base_name, size_text)) = ctx
+        // --- 2. モーダル中: 借用ゼロ ---
+        let chosen = ctx
             .dialog_service
             .show_split_dialog(
                 window,
-                title.as_str(),
+                crate::fl!("op-split-title").as_str(),
                 &item.name,
                 &initial_size,
                 &choices,
@@ -5270,8 +5628,13 @@ impl FileOperationController {
                 log::error!("show_split_dialog failed: {}", e);
                 None
             })
-            .filter(|(name, _)| !name.is_empty())
-        else {
+            .filter(|(name, _)| !name.is_empty());
+
+        // --- 3. 閉じた後 ---
+        let Some(state) = (unsafe { popup_host::state_of(window) }) else {
+            return;
+        };
+        let Some((base_name, size_text)) = chosen else {
             LayoutController::restore_focus(state);
             return;
         };
@@ -5289,7 +5652,7 @@ impl FileOperationController {
         Self::with_job_manager(state, |jm| {
             jm.request_split_file(
                 item.path,
-                ctx.active_fs,
+                active_fs,
                 dest_dir,
                 base_name,
                 item.size,
@@ -5304,7 +5667,7 @@ impl FileOperationController {
     ///
     /// 途中のパートを選んでも結合は `.001` から始まる。連番が欠けていればジョブ側が
     /// [`AppError::SplitPartsMissing`](crate::domain::error::AppError::SplitPartsMissing) で
-    /// 止める（半端なファイルを作らない）。
+    /// 止める（半端なファイルを作らない）。ダイアログは投函して開く（#1942）。
     pub fn handle_join_files(state: &mut WindowState, window: HWND) {
         use crate::domain::split_size::parse_part_name;
 
@@ -5327,19 +5690,48 @@ impl FileOperationController {
         let dest_dir = state.ui.pane_manager.panes[active_idx]
             .get_current_path()
             .fs_boundary_path();
-        let ctx = OperationContext::from_state(state);
+        let active_fs = state.ui.pane_manager.panes[active_idx].get_current_fs();
 
-        if !Self::can_write_to_current(state, &ctx.active_fs) {
+        if !Self::can_write_to_current(state, &active_fs) {
             Self::warn_and_restore(state, crate::fl!("toast-join-unsupported"));
             return;
         }
 
-        let title = crate::fl!("op-join-title");
-        if let Some(out_name) = ctx
+        Self::post_modal(
+            window,
+            ModalDialogKind::Join {
+                first_part: item.name,
+                default_name,
+                dest_dir,
+                active_fs,
+            },
+        );
+    }
+
+    /// 結合後の名前を尋ね、ジョブを投入する（[`ModalDialogKind::Join`] の配送先, #1942）。
+    ///
+    /// # Safety
+    ///
+    /// UI スレッドから呼ぶこと。`window` はメインウィンドウであること。
+    pub(crate) unsafe fn open_join_dialog(
+        window: HWND,
+        first_part: String,
+        default_name: String,
+        dest_dir: PathBuf,
+        active_fs: std::sync::Arc<dyn crate::domain::FileSystem>,
+    ) {
+        // --- 1. 開く前 ---
+        let Some(ctx) = (unsafe { popup_host::state_of(window) })
+            .map(|state| OperationContext::from_state(state))
+        else {
+            return;
+        };
+        // --- 2. モーダル中: 借用ゼロ ---
+        let out_name = ctx
             .dialog_service
             .show_input_dialog(
                 window,
-                title.as_str(),
+                crate::fl!("op-join-title").as_str(),
                 &default_name,
                 ctx.history,
                 ctx.font,
@@ -5350,10 +5742,14 @@ impl FileOperationController {
                 log::error!("show_input_dialog failed: {}", e);
                 None::<String>
             })
-            .filter(|name| !name.is_empty())
-        {
+            .filter(|name| !name.is_empty());
+        // --- 3. 閉じた後 ---
+        let Some(state) = (unsafe { popup_host::state_of(window) }) else {
+            return;
+        };
+        if let Some(out_name) = out_name {
             Self::with_job_manager(state, |jm| {
-                jm.request_join_files(item.name, ctx.active_fs, dest_dir, out_name)
+                jm.request_join_files(first_part, active_fs, dest_dir, out_name)
             });
         }
         LayoutController::restore_focus(state);
@@ -6797,7 +7193,6 @@ mod tests {
         use crate::presentation::windows::window_state::pane_test_support::create_test_state_observing_dialogs;
         use crate::tests::mocks::{MockFileSystem, MockListView, MockTreeView};
         use std::sync::Arc;
-        use windows::Win32::Foundation::HWND;
 
         // (選択した場所, 拒否されるか, 説明)
         let cases: &[(&str, bool, &str)] = &[
@@ -6895,12 +7290,9 @@ mod tests {
                     "{entry}: {why}（D&D 側もこの判定を共有する）"
                 );
 
-                FileOperationController::handle_transfer_paths(
-                    &mut state,
-                    HWND::default(),
-                    false,
-                    TransferPlacement::Flat,
-                );
+                with_modal_pump(&mut state, |s, w| {
+                    FileOperationController::handle_transfer_paths(s, w, false, TransferPlacement::Flat)
+                });
 
                 assert_eq!(
                     dialog_service.error_calls.lock().unwrap().len(),

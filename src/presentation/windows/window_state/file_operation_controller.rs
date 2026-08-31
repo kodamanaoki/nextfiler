@@ -3,6 +3,10 @@ mod folder_registration;
 mod operations;
 mod pin;
 
+/// ダイアログを開く前に確定させた材料（#1942）。`AppMessage::ShowModalDialog` が運ぶので、
+/// `operations` の外からも見える必要がある。
+pub use operations::{CompressRequest, ExtractRequest, SplitRequest};
+
 use super::file_operation_logic::FileOperationLogic;
 use super::undo_controller::UndoController;
 use super::{WindowState, layout_controller::LayoutController};
@@ -922,7 +926,6 @@ mod tests {
     #[test]
     fn test_handle_rename_no_selection() {
         let (mut state, dialog_service, _fs) = setup_test_state();
-        let window = HWND(std::ptr::null_mut());
 
         // 初期ペインは list_view 未設定 ＝ 選択ゼロ。
         state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
@@ -1921,7 +1924,6 @@ mod tests {
     #[test]
     fn test_handle_rename_success() {
         let (mut state, dialog_service, _fs) = setup_test_state();
-        let window = HWND(std::ptr::null_mut());
 
         // Set up selection (Exactly 1)
         let pane = &mut state.ui.pane_manager.panes[0];
@@ -2027,7 +2029,6 @@ mod tests {
     #[test]
     fn test_rename_with_multi_selection_opens_batch_dialog() {
         let (mut state, dialog_service, _fs) = setup_test_state();
-        let window = HWND(std::ptr::null_mut());
 
         let pane = &mut state.ui.pane_manager.panes[0];
         pane.active_tab_mut().list_view = Some(multi_selected_lv(&[
@@ -2063,7 +2064,6 @@ mod tests {
     #[test]
     fn test_batch_rename_submits_job_and_registers_undo() {
         let (mut state, dialog_service, _fs) = setup_test_state();
-        let window = HWND(std::ptr::null_mut());
 
         let pane = &mut state.ui.pane_manager.panes[0];
         pane.active_tab_mut().list_view = Some(multi_selected_lv(&[
@@ -2099,7 +2099,6 @@ mod tests {
     #[test]
     fn test_batch_rename_cancel_does_nothing() {
         let (mut state, dialog_service, _fs) = setup_test_state();
-        let window = HWND(std::ptr::null_mut());
 
         let pane = &mut state.ui.pane_manager.panes[0];
         pane.active_tab_mut().list_view = Some(multi_selected_lv(&[("a.txt", "C:\\a.txt")]));
@@ -2260,7 +2259,6 @@ mod tests {
         use crate::presentation::components::specs::ListViewOperation;
 
         let (mut state, dialog_service, _fs) = setup_test_state();
-        let window = HWND(std::ptr::null_mut());
 
         // `..`（path = 親ディレクトリ）だけにフォーカスがあり、チェックは 0 件。
         let items = vec![crate::domain::file_system::FileItem::new(
@@ -2298,7 +2296,6 @@ mod tests {
     #[test]
     fn test_batch_rename_without_selection_does_not_open_dialog() {
         let (mut state, dialog_service, _fs) = setup_test_state();
-        let window = HWND(std::ptr::null_mut());
 
         state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
 
@@ -2767,7 +2764,6 @@ mod tests {
     #[test]
     fn duplicate_opens_dialog_with_resolved_name_and_submits_confirmed_name() {
         let (mut state, dialog_service, fs) = setup_test_state();
-        let window = HWND(std::ptr::null_mut());
         state.services.job_manager = Some(crate::application::job_manager::JobManager::new(
             state.services.file_operation_notifier.clone(),
         ));
@@ -2776,7 +2772,9 @@ mod tests {
         state.ui.in_flight_duplicate_name = Some((0, job_id));
         let payload = duplicate_payload(&state, job_id, fs.clone());
 
-        FileOperationController::handle_duplicate_name_resolved(&mut state, window, payload);
+        with_modal_pump(&mut state, |s, w| {
+            FileOperationController::handle_duplicate_name_resolved(s, w, payload)
+        });
 
         let calls = dialog_service.input_calls.lock().unwrap().clone();
         assert_eq!(calls.len(), 1, "解決結果を受けてダイアログを開くべき");
@@ -2805,7 +2803,6 @@ mod tests {
     #[test]
     fn duplicate_of_multiple_items_skips_the_dialog_and_submits_all() {
         let (mut state, dialog_service, fs) = setup_test_state();
-        let window = HWND(std::ptr::null_mut());
         state.services.job_manager = Some(crate::application::job_manager::JobManager::new(
             state.services.file_operation_notifier.clone(),
         ));
@@ -2813,7 +2810,9 @@ mod tests {
         state.ui.in_flight_duplicate_name = Some((0, job_id));
         let payload = duplicate_payload_for(&state, job_id, fs.clone(), &["foo.txt", "bar.txt"]);
 
-        FileOperationController::handle_duplicate_name_resolved(&mut state, window, payload);
+        with_modal_pump(&mut state, |s, w| {
+            FileOperationController::handle_duplicate_name_resolved(s, w, payload)
+        });
 
         assert!(
             dialog_service.input_calls.lock().unwrap().is_empty(),
@@ -2860,7 +2859,6 @@ mod tests {
         use crate::presentation::windows::window_state::undo_controller::JobHistoryContext;
 
         let (mut state, dialog_service, fs) = setup_test_state();
-        let window = HWND(std::ptr::null_mut());
         enable_before_copy(&mut state);
         state.services.job_manager = Some(crate::application::job_manager::JobManager::new(
             state.services.file_operation_notifier.clone(),
@@ -2869,7 +2867,9 @@ mod tests {
         state.ui.in_flight_duplicate_name = Some((0, job_id));
         let payload = duplicate_payload_for(&state, job_id, fs.clone(), &["foo.txt", "bar.txt"]);
 
-        FileOperationController::handle_duplicate_name_resolved(&mut state, window, payload);
+        with_modal_pump(&mut state, |s, w| {
+            FileOperationController::handle_duplicate_name_resolved(s, w, payload)
+        });
 
         assert_eq!(
             dialog_service.confirm_calls.lock().unwrap().len(),
@@ -2891,7 +2891,6 @@ mod tests {
     #[test]
     fn duplicate_of_multiple_items_submits_all_after_the_confirmation() {
         let (mut state, dialog_service, fs) = setup_test_state();
-        let window = HWND(std::ptr::null_mut());
         enable_before_copy(&mut state);
         state.services.job_manager = Some(crate::application::job_manager::JobManager::new(
             state.services.file_operation_notifier.clone(),
@@ -2901,7 +2900,9 @@ mod tests {
         state.ui.in_flight_duplicate_name = Some((0, job_id));
         let payload = duplicate_payload_for(&state, job_id, fs.clone(), &["foo.txt", "bar.txt"]);
 
-        FileOperationController::handle_duplicate_name_resolved(&mut state, window, payload);
+        with_modal_pump(&mut state, |s, w| {
+            FileOperationController::handle_duplicate_name_resolved(s, w, payload)
+        });
 
         let items = pending_duplicate_items(&state);
         let names: Vec<&str> = items.iter().map(|i| i.new_name.as_str()).collect();
@@ -2916,7 +2917,6 @@ mod tests {
     #[test]
     fn duplicate_of_a_single_item_does_not_stack_the_confirmation() {
         let (mut state, dialog_service, fs) = setup_test_state();
-        let window = HWND(std::ptr::null_mut());
         enable_before_copy(&mut state);
         state.services.job_manager = Some(crate::application::job_manager::JobManager::new(
             state.services.file_operation_notifier.clone(),
@@ -2926,7 +2926,9 @@ mod tests {
         state.ui.in_flight_duplicate_name = Some((0, job_id));
         let payload = duplicate_payload(&state, job_id, fs.clone());
 
-        FileOperationController::handle_duplicate_name_resolved(&mut state, window, payload);
+        with_modal_pump(&mut state, |s, w| {
+            FileOperationController::handle_duplicate_name_resolved(s, w, payload)
+        });
 
         assert_eq!(
             dialog_service.input_calls.lock().unwrap().len(),
@@ -2948,7 +2950,6 @@ mod tests {
     fn duplicate_submits_nothing_when_the_name_is_unchanged() {
         use crate::presentation::windows::window_state::undo_controller::JobHistoryContext;
         let (mut state, dialog_service, fs) = setup_test_state();
-        let window = HWND(std::ptr::null_mut());
         state.services.job_manager = Some(crate::application::job_manager::JobManager::new(
             state.services.file_operation_notifier.clone(),
         ));
@@ -2957,7 +2958,9 @@ mod tests {
         state.ui.in_flight_duplicate_name = Some((0, job_id));
         let payload = duplicate_payload(&state, job_id, fs.clone());
 
-        FileOperationController::handle_duplicate_name_resolved(&mut state, window, payload);
+        with_modal_pump(&mut state, |s, w| {
+            FileOperationController::handle_duplicate_name_resolved(s, w, payload)
+        });
 
         assert!(
             !state
@@ -2975,7 +2978,6 @@ mod tests {
     #[test]
     fn stale_duplicate_resolution_is_ignored() {
         let (mut state, dialog_service, fs) = setup_test_state();
-        let window = HWND(std::ptr::null_mut());
         let newer = crate::application::job_manager::JobId::from_raw(2);
         state.ui.in_flight_duplicate_name = Some((0, newer));
         let payload = duplicate_payload(
@@ -2984,7 +2986,9 @@ mod tests {
             fs,
         );
 
-        FileOperationController::handle_duplicate_name_resolved(&mut state, window, payload);
+        with_modal_pump(&mut state, |s, w| {
+            FileOperationController::handle_duplicate_name_resolved(s, w, payload)
+        });
 
         assert!(
             dialog_service.input_calls.lock().unwrap().is_empty(),
@@ -3045,13 +3049,14 @@ mod tests {
     #[test]
     fn duplicate_resolution_from_another_tab_is_ignored() {
         let (mut state, dialog_service, fs) = setup_test_state();
-        let window = HWND(std::ptr::null_mut());
         let job_id = crate::application::job_manager::JobId::from_raw(1);
         state.ui.in_flight_duplicate_name = Some((0, job_id));
         let mut payload = duplicate_payload(&state, job_id, fs);
         payload.view_id = crate::application::roles_updater::ViewId(u64::MAX);
 
-        FileOperationController::handle_duplicate_name_resolved(&mut state, window, payload);
+        with_modal_pump(&mut state, |s, w| {
+            FileOperationController::handle_duplicate_name_resolved(s, w, payload)
+        });
 
         assert!(
             dialog_service.input_calls.lock().unwrap().is_empty(),
@@ -3111,7 +3116,9 @@ mod tests {
             String::new(),
         )));
 
-        FileOperationController::handle_compress_paths(&mut state, window);
+        with_modal_pump(&mut state, |s, w| {
+            FileOperationController::handle_compress_paths(s, w)
+        });
 
         // 既定名・初期選択は前回値から作られる。
         assert_eq!(
@@ -3204,7 +3211,9 @@ mod tests {
         // 今回はその逆で確定した。
         dialog_service.push_extract_result(Some(("C:\\out", chosen)));
 
-        FileOperationController::handle_extract_paths(&mut state, window);
+        with_modal_pump(&mut state, |s, w| {
+            FileOperationController::handle_extract_paths(s, w)
+        });
 
         assert_eq!(
             dialog_service
@@ -3278,7 +3287,9 @@ mod tests {
 
         dialog_service.push_input_result(Some("C:\\out".to_string()));
 
-        FileOperationController::handle_extract_paths(&mut state, window);
+        with_modal_pump(&mut state, |s, w| {
+            FileOperationController::handle_extract_paths(s, w)
+        });
 
         assert_eq!(
             dialog_service
@@ -3365,7 +3376,9 @@ mod tests {
             Some(multi_selected_lv(&[("a.txt", "docs\\a.txt")]));
         dialog_service.push_input_result(Some("C:\\out".to_string()));
 
-        FileOperationController::handle_extract_paths(&mut state, HWND(std::ptr::null_mut()));
+        with_modal_pump(&mut state, |s, w| {
+            FileOperationController::handle_extract_paths(s, w)
+        });
 
         notifier.wait_for_completion(file_op::COPY_ITEMS);
         match fs.get_calls().as_slice() {
@@ -3415,7 +3428,9 @@ mod tests {
                 String::new(),
             )));
 
-            FileOperationController::handle_compress_paths(&mut state, window);
+            with_modal_pump(&mut state, |s, w| {
+                FileOperationController::handle_compress_paths(s, w)
+            });
 
             assert!(
                 fs.get_calls().is_empty(),
@@ -3460,7 +3475,9 @@ mod tests {
                 "hunter2".to_string(),
             )));
 
-            FileOperationController::handle_compress_paths(&mut state, window);
+            with_modal_pump(&mut state, |s, w| {
+                FileOperationController::handle_compress_paths(s, w)
+            });
 
             assert!(
                 fs.get_calls().is_empty(),
@@ -3506,7 +3523,9 @@ mod tests {
                 "hunter2".to_string(),
             )));
 
-            FileOperationController::handle_compress_paths(&mut state, window);
+            with_modal_pump(&mut state, |s, w| {
+                FileOperationController::handle_compress_paths(s, w)
+            });
 
             notifier.wait_for_completion(file_op::COMPRESS_ITEMS);
             match fs.get_calls().as_slice() {
@@ -3552,7 +3571,9 @@ mod tests {
             String::new(),
         )));
 
-        FileOperationController::handle_compress_paths(&mut state, window);
+        with_modal_pump(&mut state, |s, w| {
+            FileOperationController::handle_compress_paths(s, w)
+        });
 
         notifier.wait_for_completion(file_op::COMPRESS_ITEMS);
         assert_eq!(fs.get_calls().len(), 1, "別名なら通常どおり投入される");
@@ -3591,7 +3612,9 @@ mod tests {
             "hunter2".to_string(),
         )));
 
-        FileOperationController::handle_compress_paths(&mut state, window);
+        with_modal_pump(&mut state, |s, w| {
+            FileOperationController::handle_compress_paths(s, w)
+        });
 
         notifier.wait_for_completion_count(2);
 
@@ -3667,7 +3690,9 @@ mod tests {
             String::new(),
         )));
 
-        FileOperationController::handle_compress_paths(&mut state, window);
+        with_modal_pump(&mut state, |s, w| {
+            FileOperationController::handle_compress_paths(s, w)
+        });
 
         notifier.wait_for_completion_count(1);
         match fs.get_calls().as_slice() {
@@ -3715,7 +3740,9 @@ mod tests {
             String::new(),
         )));
 
-        FileOperationController::handle_compress_paths(&mut state, window);
+        with_modal_pump(&mut state, |s, w| {
+            FileOperationController::handle_compress_paths(s, w)
+        });
 
         notifier.wait_for_completion_count(2);
 
@@ -3770,7 +3797,9 @@ mod tests {
             CompressionLevel::Best,
         )));
 
-        FileOperationController::handle_compress_paths(&mut state, window);
+        with_modal_pump(&mut state, |s, w| {
+            FileOperationController::handle_compress_paths(s, w)
+        });
 
         notifier.wait_for_completion(file_op::COMPRESS_ITEMS);
         match fs.get_calls().as_slice() {
@@ -3830,7 +3859,9 @@ mod tests {
             CompressionLevel::Store,
         )));
 
-        FileOperationController::handle_compress_paths(&mut state, window);
+        with_modal_pump(&mut state, |s, w| {
+            FileOperationController::handle_compress_paths(s, w)
+        });
 
         notifier.wait_for_completion(file_op::COMPRESS_ITEMS);
         assert_eq!(
@@ -3870,7 +3901,9 @@ mod tests {
 
         dialog_service.push_compress_result(None);
 
-        FileOperationController::handle_compress_paths(&mut state, window);
+        with_modal_pump(&mut state, |s, w| {
+            FileOperationController::handle_compress_paths(s, w)
+        });
 
         assert_eq!(
             *dialog_service.compress_calls.lock().unwrap(),
@@ -3898,7 +3931,9 @@ mod tests {
 
         dialog_service.push_compress_result(None);
 
-        FileOperationController::handle_compress_paths(&mut state, window);
+        with_modal_pump(&mut state, |s, w| {
+            FileOperationController::handle_compress_paths(s, w)
+        });
 
         let calls = dialog_service.compress_calls.lock().unwrap();
         assert_eq!(calls.len(), 1);
@@ -3927,7 +3962,9 @@ mod tests {
 
         dialog_service.push_compress_result(None);
 
-        FileOperationController::handle_compress_paths(&mut state, window);
+        with_modal_pump(&mut state, |s, w| {
+            FileOperationController::handle_compress_paths(s, w)
+        });
 
         let calls = dialog_service.compress_calls.lock().unwrap();
         assert_eq!(calls.len(), 1);
@@ -3958,7 +3995,9 @@ mod tests {
 
         dialog_service.push_compress_result(None);
 
-        FileOperationController::handle_compress_paths(&mut state, window);
+        with_modal_pump(&mut state, |s, w| {
+            FileOperationController::handle_compress_paths(s, w)
+        });
 
         assert_eq!(
             dialog_service.compress_calls.lock().unwrap().len(),
@@ -4046,7 +4085,9 @@ mod tests {
 
         dialog_service.push_split_result(Some(("report.pdf".to_string(), "1 KB".to_string())));
 
-        FileOperationController::handle_split_file(&mut state, window);
+        with_modal_pump(&mut state, |s, w| {
+            FileOperationController::handle_split_file(s, w)
+        });
 
         {
             let calls = dialog_service.split_calls.lock().unwrap();
@@ -4084,7 +4125,9 @@ mod tests {
 
         dialog_service.push_split_result(Some(("report.pdf".to_string(), "たくさん".to_string())));
 
-        FileOperationController::handle_split_file(&mut state, window);
+        with_modal_pump(&mut state, |s, w| {
+            FileOperationController::handle_split_file(s, w)
+        });
 
         assert_eq!(state.ui.processing_tasks_count, 0, "ジョブは投入されない");
         assert!(fs.get_calls().is_empty(), "FS も触らない");
@@ -4099,7 +4142,9 @@ mod tests {
 
         dialog_service.push_input_result(None);
 
-        FileOperationController::handle_join_files(&mut state, window);
+        with_modal_pump(&mut state, |s, w| {
+            FileOperationController::handle_join_files(s, w)
+        });
 
         let calls = dialog_service.input_calls.lock().unwrap();
         let (_, initial) = calls.first().expect("ダイアログが開く");
@@ -4145,7 +4190,9 @@ mod tests {
             setup_split_state("report.pdf", vec![0u8; 10]);
         let window = HWND(std::ptr::null_mut());
 
-        FileOperationController::handle_join_files(&mut state, window);
+        with_modal_pump(&mut state, |s, w| {
+            FileOperationController::handle_join_files(s, w)
+        });
 
         assert!(
             dialog_service.input_calls.lock().unwrap().is_empty(),

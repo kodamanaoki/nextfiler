@@ -414,6 +414,60 @@ pub enum ModalDialogKind {
         pending: Box<crate::presentation::windows::window_state::PendingTransferReport>,
         report: Box<crate::application::job_manager::TransferReport>,
     },
+    /// 圧縮（#866 / #1454 / #1478 / #1650, ダイアログの投函は #1942）。
+    ///
+    /// 対象・宛先の親・FS は押した時点で確定させる。
+    Compress {
+        request: Box<
+            crate::presentation::windows::window_state::file_operation_controller::CompressRequest,
+        >,
+    },
+    /// 分割（#868, ダイアログの投函は #1942）。
+    Split {
+        request: Box<
+            crate::presentation::windows::window_state::file_operation_controller::SplitRequest,
+        >,
+    },
+    /// 結合（#868, ダイアログの投函は #1942）。
+    Join {
+        /// 選ばれたパートの名前。ジョブはここから `.001` を辿る。
+        first_part: String,
+        /// 出力名の既定値（連番を落とした基底名）。
+        default_name: String,
+        /// 出力先（FS 境界形）。
+        dest_dir: std::path::PathBuf,
+        active_fs: std::sync::Arc<dyn crate::domain::FileSystem>,
+    },
+    /// 展開（#1275 / #1364, ダイアログの投函は #1942）。
+    ///
+    /// 対象がどこに在るか（書庫ファイル / 書庫の中）で出すダイアログが変わる。
+    Extract {
+        request: Box<
+            crate::presentation::windows::window_state::file_operation_controller::ExtractRequest,
+        >,
+    },
+    /// 複製名の入力（#1427 / #1924, ダイアログの投函は #1942）。
+    ///
+    /// 対象が 1 件のときだけ出る（複数件は解決済みの名前をそのまま使う）。この入力が
+    /// **承認を兼ねる**ので、`before_copy` の確認は重ねない。
+    DuplicateName {
+        item: Box<crate::application::job_manager::DuplicateItem>,
+        /// 複製先（＝対象と同じフォルダー）。
+        dest_dir: std::path::PathBuf,
+        fs: std::sync::Arc<dyn crate::domain::FileSystem>,
+        /// 投入元のペイン。タグ追従（#1319）の出所をここから引く。
+        pane_index: usize,
+    },
+    /// 1 ペインモードでのコピー / 移動先の入力（ダイアログの投函は #1942）。
+    ///
+    /// 2 ペインなら逆ペインが宛先なのでダイアログは出ない。**門番を通した `sources` を
+    /// そのまま載せる**——ルート・出所 FS・読み取り専用の判定は投函より前で済んでいる。
+    TransferDestination {
+        is_move: bool,
+        /// 出所のペイン。宛先 FS の解決はこのペインのナビゲーターが行う。
+        active_index: usize,
+        sources: Vec<crate::domain::file_system::TransferSource>,
+    },
     /// 単一項目の改名（ダイアログの投函は #1942）。
     ///
     /// 対象と FS は押した時点で確定させる（#1545 の「一組で決める」をそのまま連れていく）。

@@ -2155,9 +2155,9 @@ fn compress_uses_the_focused_file_when_nothing_is_checked() {
         vec![parent_dir_of_test_dir(), test_dir_file("a.txt")],
         1,
     );
-    let window = HWND(std::ptr::null_mut());
-
-    FileOpsHandler::handle(window, &mut setup.state, menu::IDM_FILE_COMPRESS as u32);
+    with_modal_pump(&mut setup.state, |s, w| {
+        FileOpsHandler::handle(w, s, menu::IDM_FILE_COMPRESS as u32)
+    });
 
     let calls = dialogs.compress_calls.lock().unwrap().clone();
     assert_eq!(calls.len(), 1, "圧縮ダイアログが 1 回開くべき");
@@ -2209,7 +2209,6 @@ fn rename_dialog_ignores_the_parent_dir_entry() {
         vec![parent_dir_of_test_dir(), test_dir_file("a.txt")],
         0,
     );
-    let window = HWND(std::ptr::null_mut());
 
     with_modal_pump(&mut setup.state, |s, w| {
         FileOpsHandler::handle(w, s, menu::IDM_EDIT_RENAME as u32)
@@ -3142,12 +3141,9 @@ fn a_copy_does_not_ask_by_default() {
     let mut setup = TestSetup::new();
     let dialogs = setup_for_transfer(&mut setup);
 
-    FileOperationController::handle_transfer_paths(
-        &mut setup.state,
-        HWND(std::ptr::null_mut()),
-        false,
-        TransferPlacement::Flat,
-    );
+    with_modal_pump(&mut setup.state, |s, w| {
+        FileOperationController::handle_transfer_paths(s, w, false, TransferPlacement::Flat)
+    });
 
     assert!(
         dialogs.confirm_calls.lock().unwrap().is_empty(),
@@ -3173,12 +3169,9 @@ fn turning_on_the_copy_confirmation_asks_and_a_refusal_submits_nothing() {
     write_confirmations(&setup, "before_copy = true\n");
     // 戻り値を積まない＝モックの既定 `false`（断る）。
 
-    FileOperationController::handle_transfer_paths(
-        &mut setup.state,
-        HWND(std::ptr::null_mut()),
-        false,
-        TransferPlacement::Flat,
-    );
+    with_modal_pump(&mut setup.state, |s, w| {
+        FileOperationController::handle_transfer_paths(s, w, false, TransferPlacement::Flat)
+    });
 
     let calls = dialogs.confirm_calls.lock().unwrap().clone();
     assert_eq!(calls.len(), 1, "確認ダイアログが出ていない");
@@ -3262,12 +3255,9 @@ fn the_copy_toggle_does_not_gate_a_move() {
     let dialogs = setup_for_transfer(&mut setup);
     write_confirmations(&setup, "before_copy = true\nbefore_move = false\n");
 
-    FileOperationController::handle_transfer_paths(
-        &mut setup.state,
-        HWND(std::ptr::null_mut()),
-        true,
-        TransferPlacement::Flat,
-    );
+    with_modal_pump(&mut setup.state, |s, w| {
+        FileOperationController::handle_transfer_paths(s, w, true, TransferPlacement::Flat)
+    });
 
     assert!(
         dialogs.confirm_calls.lock().unwrap().is_empty(),

@@ -1534,6 +1534,43 @@ pub(crate) unsafe fn open_modal_dialog(
             Kind::TransferReport { pending, report } => {
                 TransferReportController::open_report(hwnd, *pending, *report)
             }
+            Kind::Split { request } => FileOperationController::open_split_dialog(hwnd, *request),
+            Kind::Join {
+                first_part,
+                default_name,
+                dest_dir,
+                active_fs,
+            } => FileOperationController::open_join_dialog(
+                hwnd,
+                first_part,
+                default_name,
+                dest_dir,
+                active_fs,
+            ),
+            Kind::Extract { request } => {
+                FileOperationController::open_extract_dialog(hwnd, *request)
+            }
+            Kind::Compress { request } => {
+                FileOperationController::open_compress_dialog(hwnd, *request)
+            }
+            Kind::DuplicateName {
+                item,
+                dest_dir,
+                fs,
+                pane_index,
+            } => FileOperationController::open_duplicate_name(
+                hwnd, *item, dest_dir, fs, pane_index,
+            ),
+            Kind::TransferDestination {
+                is_move,
+                active_index,
+                sources,
+            } => FileOperationController::open_transfer_destination(
+                hwnd,
+                is_move,
+                active_index,
+                sources,
+            ),
             Kind::RenameItem {
                 path,
                 current_name,
