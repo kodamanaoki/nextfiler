@@ -448,8 +448,15 @@ impl SearchFileSystem {
             Some(rel) => rel.location(),
         };
         for subdir in subdirs {
-            // 降りた先のロケーションを 1 段組む。基底が導出を持たない場所（シェル＝ごみ箱）
-            // では `None` になり、そこから下は所在ロケーションを失ったまま流れる。
+            // 降りた先のロケーションを 1 段組む。`child_location_of` が `None` を返す基底では
+            // そこから下が所在ロケーションを失ったまま流れる。
+            //
+            // **いま `walk` に来る基底はすべて導出を持つ**（`RecursiveWalkSearchBackend` は
+            // 絶対 `Physical` 限定、`CloudSearchBackend` は `is_cloud` 限定。ごみ箱は
+            // `RecycleBinSearchBackend` がサーバーサイド検索だけで引き受け、走査へ落とさない）。
+            // それでも `None` を伝えるのは、導出を持たない基底が将来 `walk` へ来たときに
+            // **嘘の所在を作らない**ため——`Some(&self.base)` へ倒すと「基点直下」と言うことに
+            // なり、深い項目が限定の内側だと誤って言う（過剰付与）。
             let child_location =
                 dir_location.and_then(|dir| child_location_of(dir, &subdir.name, &subdir.path));
             let child_rel =
@@ -1247,9 +1254,15 @@ mod tests {
 
     /// 所在ロケーションを導けない基底では、**基点で代表する側へ倒れる**（#1947）。
     ///
-    /// ごみ箱（`VirtualPath::Shell`）は行から子のロケーションを組めない。ここで嘘の所在を
-    /// 作らないこと——`walk` が「基点直下」と言い張ると、限定の内側だと誤って言う（過剰付与）
-    /// ——を、走査が載せる所在に正規ロケーションが**付かない**ことで固定する。
+    /// **これは到達性ではなく契約のテスト。** いま `walk` に来る基底はすべて導出を持つ
+    /// （`RecursiveWalkSearchBackend` は絶対 `Physical` 限定、`CloudSearchBackend` は
+    /// `is_cloud` 限定。ごみ箱は `RecycleBinSearchBackend` がサーバーサイド検索だけで
+    /// 引き受け、走査へ落とさない）ので、この構成は実行時には組まれない——ここでは
+    /// `SearchFileSystem::new` を直に呼んで作っている。
+    ///
+    /// それでも縛るのは、**導出を持たない基底が将来 `walk` へ来たときに嘘の所在を作らない**
+    /// ことが `scope_witness` の 3 分岐の前提だから。`walk` が `Some(&self.base)` へ倒すと
+    /// 「基点直下」と言うことになり、深い項目が限定の内側だと誤って言う（過剰付与）。
     #[test]
     fn a_base_without_a_derivable_location_carries_no_canonical_location() {
         let mock = Arc::new(MockFileSystem::new(vec![]));
