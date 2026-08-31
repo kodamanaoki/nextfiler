@@ -353,6 +353,8 @@ pub enum ModalDialogKind {
     NotificationHistory,
     /// タグの管理（作成・改名・色変更・削除, #1317）。
     TagManage,
+    /// タグの自動付与ルールの編集（#1455）。
+    TagRules,
     /// 移動先（Goto）ダイアログ（#878）。入力後の接続確認・逆解決まで受信側が続ける。
     GoTo,
     /// SMB 接続（`\\server\share`）。`server` / `share` はアドレスバー・移動先ダイアログから
