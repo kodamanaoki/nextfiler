@@ -555,8 +555,8 @@ impl SweptTempDir {
 impl Drop for SweptTempDir {
     fn drop(&mut self) {
         let root = self.temp.path().to_path_buf();
-        // **こちらは目印を残せない。** [`reap_one`] は回収し切れなければディレクトリを残して
-        // 次の実行に託すが、ここは直後にフィールドの `TempDir` が落ちて同じ場所を
+        // **こちらは目印を残せない（#1952）。** [`reap_one`] は回収し切れなければディレクトリを
+        // 残して次の実行に託すが、ここは直後にフィールドの `TempDir` が落ちて同じ場所を
         // `remove_dir_all` する（しかも失敗を握り潰す）ので、残す選択肢が無い。回収し切れ
         // なかった回は目印だけが頼りになる——#1922 の前からある形で、直すなら `TempDir` の
         // 撤去を止められる形（`Option<TempDir>` にして `keep()`）へ変える必要がある。
