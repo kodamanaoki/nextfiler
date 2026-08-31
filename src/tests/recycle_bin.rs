@@ -339,36 +339,40 @@ fn recycled_metadata_path(trash: &Path) -> Option<PathBuf> {
 ///
 /// 消してよい形かは [`recycled_metadata_path`] が決める——`None` なら**触らない**。
 ///
-/// 戻り値は**消しにいったか**（`false` ＝ 形が違うので何もしていない）。断った項目は `$R` が
-/// ごみ箱に残るので、報告は呼び出し側の読み直し（[`in_bin`]）がそのまま拾う——このモジュールの
-/// 「消した結果は戻り値ではなく実体で測る」規則に乗せて、報告先を増やさない。
+/// 戻り値は**この対で在否を確かめるべきパス**。呼び出し側が [`in_bin`] で読み直し、
+/// **自分の畳み方**で判断する（[`in_bin`] の doc「問いによって逆になる」）——判定を
+/// ここで済ませてしまうと、`!= Some(false)` で畳みたい [`sweep_bin_complaint`] と
+/// `== Some(true)` で畳みたい [`Recycled::drop`] のどちらかに合わなくなる。
+///
+/// **`$R` と `$I` のどちらが返るかは、どこまで進めたかで決まる**:
+///
+/// - 形が違って触らなかった → `$R`（そのまま残っている）
+/// - `$R` を消し切れなかった → `$R`（`$I` は下の節のとおり残すので、報告は対で 1 つ）
+/// - `$R` は確かに消えた → `$I`（**ここが漏れると「戻せない項目」が恒久的に残る**）
 ///
 /// # `$I` を消すのは `$R` が確かに消えたときだけ
 ///
 /// **`$I` の無い `$R` はシェルの列挙に出てこない**（列挙が読むのは `$I` の側）。だから順序を
 /// 逆にすると、`$R` の削除が失敗した回（別プロセスの非共有ハンドル・アクセス拒否）に
-/// **どの段からも二度と拾えない残骸**ができる——[`sweep_bin_under`] の再試行も、次の実行の
+/// **どの段からも二度と拾えない残骸**ができる——[`sweep_bin_complaint`] の再試行も、次の実行の
 /// [`reap_orphans`] も、利用者がごみ箱を開いても届かない。復元だった頃は失敗しても対が
 /// 揃って残ったので、次の掃き出しが拾い直せた。**回収可能性を落とさない向きに倒す。**
-fn purge_recycled(trash: &Path) -> bool {
+///
+/// 逆向き（`$R` が消えて `$I` だけ残る）は拾い直せる。列挙は `$I` を読むので項目は見え続け、
+/// 次の掃き出しがこの関数へ同じ `$R` パスを渡す——`remove_entry` は不在を握って進み、
+/// `$I` の削除を再試行する。**そのためには目印のディレクトリが残っていなければならない**ので、
+/// `$I` の残存も呼び出し側へ返す（この判定を落としたのが PR#1950 のレビュー指摘）。
+fn purge_recycled(trash: &Path) -> PathBuf {
     let Some(meta) = recycled_metadata_path(trash) else {
-        return false;
+        return trash.to_path_buf();
     };
     remove_entry(trash);
     if in_bin(trash) != Some(false) {
-        // 消えたと言い切れないなら `$I` は残す（上の節）。`$R` が残ったことは呼び出し側が報告する。
-        return true;
+        // 消えたと言い切れないなら `$I` は残す（上の節）。
+        return trash.to_path_buf();
     }
     remove_entry(&meta);
-    // `$I` だけが残ると、ごみ箱には「開いても戻せない項目」として見え続ける。呼び出し側の
-    // 読み直しは `$R` しか見ないので、ここで報告する。
-    if in_bin(&meta) == Some(true) {
-        eprintln!(
-            "{FAILURE_MARKER} ごみ箱のメタデータを消せなかった（戻せない項目がごみ箱に残る）: {}",
-            meta.display()
-        );
-    }
-    true
+    meta
 }
 
 /// 「元の場所」が `root` 配下にあるごみ箱項目を消す（#1920 / #1922）。**回収し切れなければ
@@ -399,11 +403,9 @@ fn sweep_bin_complaint(root: &Path) -> Option<String> {
             ));
         }
     };
-    // 戻り値は見ない——形が違って断った項目は `$R` がごみ箱に残るので、下の読み直しが拾う。
-    for path in &trash {
-        let _ = purge_recycled(path);
-    }
-    let left: Vec<&PathBuf> = trash.iter().filter(|p| in_bin(p) != Some(false)).collect();
+    // 読み直す相手は [`purge_recycled`] が返す——`$R` が消えた対は `$I` の側が残骸になる。
+    let checks: Vec<PathBuf> = trash.iter().map(|p| purge_recycled(p)).collect();
+    let left: Vec<&PathBuf> = checks.iter().filter(|p| in_bin(p) != Some(false)).collect();
     (!left.is_empty() || unresolved > 0).then(|| {
         format!(
             "残骸をごみ箱から消せなかった: 残り {left:?} / 実体パスを解決できなかった \
@@ -663,16 +665,14 @@ impl Drop for Recycled {
         }
         let trash: Vec<PathBuf> = remaining.iter().map(|t| t.trash.clone()).collect();
         // 1 件の失敗で打ち切らない。[`purge_recycled`] は失敗を握るので、残りも必ず当たる。
-        // 戻り値は見ない——形が違って断った項目は `$R` がごみ箱に残るので、下の読み直しが拾う。
-        for path in &trash {
-            let _ = purge_recycled(path);
-        }
+        // 読み直す相手はその戻り値——`$R` が消えた対は `$I` の側が残骸になる。
+        let checks: Vec<PathBuf> = trash.iter().map(|p| purge_recycled(p)).collect();
         // **戻り値を実績にしない**（#1935）。消えたかは実体で読み直す——[`purge_recycled`] は
         // 失敗を握るので、ここを省くと残骸が残ったまま無言で通る。
         //
         // 報告するかは「確かに在る」ときだけ（`== Some(true)`）。測れなかっただけの回に
         // 目印を出すと、本当の残骸と区別が付かなくなる——上の絞り込みとは**逆向きに畳む**。
-        let left: Vec<&PathBuf> = trash.iter().filter(|p| in_bin(p) == Some(true)).collect();
+        let left: Vec<&PathBuf> = checks.iter().filter(|p| in_bin(p) == Some(true)).collect();
         if !left.is_empty() {
             eprintln!("{FAILURE_MARKER} ごみ箱から消せなかった（残骸がごみ箱に残る）: {left:?}");
         }
@@ -1026,14 +1026,16 @@ mod tests {
         let outsider = dir.path().join("$RLOOKALIKE.txt");
         std::fs::write(&outsider, b"x").expect("write");
 
-        assert!(
-            !purge_recycled(&outsider),
-            "ごみ箱の外のパスを消しにいっている（安全弁が配線から外れている）"
-        );
+        let check = purge_recycled(&outsider);
+
         assert!(
             outsider.exists(),
             "ごみ箱の外のファイルを消した: {}",
             outsider.display()
+        );
+        assert_eq!(
+            check, outsider,
+            "触らなかった項目を読み直しの対象から外している（残骸として拾えなくなる）"
         );
     }
 
@@ -1244,6 +1246,54 @@ mod tests {
 
         drop(locked);
         let _ = std::fs::remove_dir_all(&orphan);
+    }
+
+    /// **`$R` が消えたら、読み直す相手は対の `$I` へ移る**（PR#1950 のレビュー指摘）。
+    ///
+    /// 回収完了の判定が `$R` だけを見ていると、`$I` が残った回に掃き出しが成功を名乗り、
+    /// [`reap_one`] が目印のディレクトリを消す——ごみ箱には「開いても戻せない項目」が残り、
+    /// 目印が無いので次の実行のどの段からも拾えない。
+    ///
+    /// # なぜ端から端まで（`$I` の削除を失敗させて）測らないのか
+    ///
+    /// **その状態を作れない。** 2 通り試して両方とも実測で否定された:
+    ///
+    /// - `$I` を開いて削除を止めると、**シェルの列挙が項目ごと見失う**——`FILE_SHARE_READ` を
+    ///   許しても `items_deleted_under` は `Ok(([], 0))` を返す（読み取り共有だけでは足りない）。
+    ///   `$R` すら選ばれないので、この分岐へ入らない。
+    /// - `$I` に削除拒否の ACE を置いても消せる。親（`$Recycle.Bin\<SID>`）の
+    ///   `FILE_DELETE_CHILD` が効くためで、そちらを触るのは**利用者のごみ箱の ACL を変える**
+    ///   ことになる。
+    ///
+    /// そこで [`purge_recycled`] の契約——「`$R` が確かに消えたら `$I` を返す」——を直に固定
+    /// する。上位（[`sweep_bin_complaint`] / [`Recycled::drop`]）はこの戻り値をそのまま
+    /// [`in_bin`] で読み直すので、ここが守られていれば `$I` の残存は必ず苦情になる。
+    ///
+    /// なお**この経路には別の穴が残る**（実測 1 つ目の副産物）。`$I` が読めない項目は
+    /// `items_deleted_under` から丸ごと消えるので、掃き出しは「掃くものが無かった」と
+    /// 区別が付かず目印を落とす。列挙に出ない相手の不在は証明できないため、ここでは扱わない。
+    #[test]
+    fn once_the_data_file_is_gone_the_readback_moves_to_the_metadata() {
+        let _com = ComScope::new();
+        let dir = temp_dir();
+        let file = dir.path().join("meta_probe.txt");
+        std::fs::write(&file, b"x").expect("write");
+
+        let (guard, result) = Recycled::send(&LocalFileSystem::new(), std::slice::from_ref(&file));
+        result.expect("ごみ箱へ送れる");
+        let trash = guard.trash_paths();
+        assert_eq!(trash.len(), 1, "ごみ箱内パスを捕捉できていない");
+        let meta = recycled_metadata_path(&trash[0]).expect("捕捉した `$R` は消してよい形のはず");
+        assert_eq!(in_bin(&meta), Some(true), "前提: 対の `$I` がごみ箱に在る");
+
+        let check = purge_recycled(&trash[0]);
+
+        assert_eq!(
+            check, meta,
+            "`$R` が消えたのに読み直す相手が `$I` へ移っていない（`$I` の残存を拾えない）"
+        );
+        assert_eq!(in_bin(&trash[0]), Some(false), "`$R` が消えていない");
+        assert_eq!(in_bin(&meta), Some(false), "`$I` が消えていない");
     }
 
     /// **走っている回には触らない**——判定材料は PID の生死である。
