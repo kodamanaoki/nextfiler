@@ -414,6 +414,33 @@ pub enum ModalDialogKind {
         pending: Box<crate::presentation::windows::window_state::PendingTransferReport>,
         report: Box<crate::application::job_manager::TransferReport>,
     },
+    /// 単一項目の改名（ダイアログの投函は #1942）。
+    ///
+    /// 対象と FS は押した時点で確定させる（#1545 の「一組で決める」をそのまま連れていく）。
+    RenameItem {
+        /// FS 境界形のパス。
+        path: std::path::PathBuf,
+        current_name: String,
+        fs: std::sync::Arc<dyn crate::domain::FileSystem>,
+    },
+    /// 一括リネーム（#935 / 親 #43, ダイアログの投函は #1942）。
+    ///
+    /// `items` は `..` の除外まで済んだ対象、`active_fs` はその対象自身の FS（#1545）。
+    BatchRename {
+        items: Vec<(std::path::PathBuf, String)>,
+        active_fs: std::sync::Arc<dyn crate::domain::FileSystem>,
+    },
+    /// 削除の確認（#862 / #1484, ダイアログの投函は #1942）。
+    ///
+    /// **門番はすべて通したあと**の姿を載せる——`..` の除外・読み取り専用の拒否・恒久削除を
+    /// 保証できない FS での格下げ・ごみ箱へ送れない項目の除外は投函より前で済んでいて、
+    /// 配送先は尋ねて実行につなぐだけ。
+    DeleteConfirm {
+        sources: Vec<crate::domain::file_system::TransferSource>,
+        /// ダイアログに並べる表示名（`sources` と同じ並び）。
+        names: Vec<String>,
+        permanent: bool,
+    },
     /// 登録フォルダーの一覧（移動先として開く。ダイアログの投函は #1942）。
     ///
     /// 一覧の中身は開くときの最新でよいので、配送先が管理オブジェクトから引く。

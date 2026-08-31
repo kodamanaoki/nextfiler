@@ -1657,8 +1657,6 @@ impl FileOperationController {
 
         let names: Vec<String> = sources.iter().map(|s| s.name.clone()).collect();
 
-        let h_font = state.ui.theme_state.h_font.unwrap_or_default();
-        let dialog_service = state.services.dialog_service.clone();
         // 確認を出すかは設定で決まる（#1484）。**既定は通常削除・恒久削除とも出す＝現行挙動**で、
         // ここは確認を**減らす**側のトグルになる（コピー / 移動は逆で、既定 off から増やす）。
         //
@@ -1676,13 +1674,68 @@ impl FileOperationController {
             ConfirmableOp::Delete
         };
         // 恒久削除は取り消せないため、通常削除とは文言の異なる確認ダイアログを出す（#862）。
-        if state.confirmation_policy().before(op)
-            && !dialog_service.show_delete_confirm_dialog(window, &names, h_font, permanent)
-        {
+        // ダイアログは**投函して開く**（#1942）——ここは `&mut WindowState` を握った文脈で、
+        // モーダルループを回すと再入した `wnd_proc` が作る借用と重なる。確認が要らない設定
+        // （#1484）ならそのまま投入するので、投函を挟むのは実際に尋ねるときだけ。
+        if state.confirmation_policy().before(op) {
+            Self::post_modal(
+                window,
+                ModalDialogKind::DeleteConfirm {
+                    sources,
+                    names,
+                    permanent,
+                },
+            );
+            return;
+        }
+        Self::submit_confirmed_delete(state, sources, window, permanent);
+    }
+
+    /// 削除の確認を出し、承認されたら投入する（[`ModalDialogKind::DeleteConfirm`] の配送先,
+    /// #1942）。
+    ///
+    /// 借用は 3 区間（`popup_host` と同じ形）。門番はすべて
+    /// [`Self::delete_paths_inner`] で済んでいて、ここに残っているのは「尋ねて、答えを実行に
+    /// つなぐ」ことだけ。
+    ///
+    /// # Safety
+    ///
+    /// UI スレッドから呼ぶこと。`window` はメインウィンドウであること。
+    pub(crate) unsafe fn open_delete_confirm(
+        window: HWND,
+        sources: Vec<TransferSource>,
+        names: Vec<String>,
+        permanent: bool,
+    ) {
+        // --- 1. 開く前 ---
+        let Some((h_font, dialog_service)) = (unsafe { popup_host::state_of(window) }).map(|state| {
+            (
+                state.ui.theme_state.h_font.unwrap_or_default(),
+                state.services.dialog_service.clone(),
+            )
+        }) else {
+            return;
+        };
+        // --- 2. モーダル中: 借用ゼロ ---
+        let confirmed = dialog_service.show_delete_confirm_dialog(window, &names, h_font, permanent);
+        // --- 3. 閉じた後 ---
+        let Some(state) = (unsafe { popup_host::state_of(window) }) else {
+            return;
+        };
+        if !confirmed {
             LayoutController::restore_focus(state);
             return;
         }
+        Self::submit_confirmed_delete(state, sources, window, permanent);
+    }
 
+    /// 承認済みの削除を投入する（確認が要らない設定なら [`Self::delete_paths_inner`] から直接）。
+    fn submit_confirmed_delete(
+        state: &mut WindowState,
+        sources: Vec<TransferSource>,
+        window: HWND,
+        permanent: bool,
+    ) {
         state.ui.current_op_label = Some(if permanent {
             crate::fl!("progress-operation-delete-permanent")
         } else {
@@ -1924,6 +1977,11 @@ impl FileOperationController {
         );
     }
 
+    /// 選択項目を改名する（`R` / `IDM_FILE_RENAME`、`F2` がその場編集できなかったときの受け皿）。
+    ///
+    /// ダイアログは投函して開く（#1942）。**対象と FS は押した時点で確定させて連れていく**
+    /// ——ダイアログを開いている間にも列挙や監視は配送されるので、閉じた後に選択を読み直すと
+    /// 別のものを改名しうる（[`ModalDialogKind`] の規約）。
     pub fn handle_rename_path(state: &mut WindowState, window: HWND) {
         // ツリーが対象のとき、疑似ノード（セクション見出し・ドライブ・クラウドルート・ピン留め）は
         // 改名できない（#1050）。特に**ピン留め項目は実フォルダーのパスを持つ**ため、ここで弾か
@@ -1959,9 +2017,38 @@ impl FileOperationController {
         if !Self::writable_or_warn(state, &fs) {
             return;
         }
-        let ctx = OperationContext::from_state(state);
+        Self::post_modal(
+            window,
+            ModalDialogKind::RenameItem {
+                path,
+                current_name,
+                fs,
+            },
+        );
+    }
 
-        if let Some(new_name) = ctx
+    /// 単一改名のダイアログを開く（[`ModalDialogKind::RenameItem`] の配送先, #1942）。
+    ///
+    /// 借用は 3 区間（`popup_host` と同じ形）。門番は
+    /// [`Self::handle_rename_path`] で済んでいて、ここは尋ねて投入するだけ。
+    ///
+    /// # Safety
+    ///
+    /// UI スレッドから呼ぶこと。`window` はメインウィンドウであること。
+    pub(crate) unsafe fn open_rename_dialog(
+        window: HWND,
+        path: PathBuf,
+        current_name: String,
+        fs: std::sync::Arc<dyn crate::domain::FileSystem>,
+    ) {
+        // --- 1. 開く前 ---
+        let Some(ctx) =
+            (unsafe { popup_host::state_of(window) }).map(|state| OperationContext::from_state(state))
+        else {
+            return;
+        };
+        // --- 2. モーダル中: 借用ゼロ ---
+        let new_name = ctx
             .dialog_service
             .show_rename_dialog(
                 window,
@@ -1974,8 +2061,12 @@ impl FileOperationController {
             .unwrap_or_else(|e| {
                 log::error!("show_rename_dialog failed: {}", e);
                 None
-            })
-        {
+            });
+        // --- 3. 閉じた後 ---
+        let Some(state) = (unsafe { popup_host::state_of(window) }) else {
+            return;
+        };
+        if let Some(new_name) = new_name {
             let active_idx = state.ui.pane_manager.active_pane_index();
             let old_key = crate::application::navigator::identity_key_of(
                 &Self::selection_listing(state),
@@ -2076,12 +2167,12 @@ impl FileOperationController {
         Self::open_batch_rename(state, items, fs, window);
     }
 
-    /// 一括リネームダイアログを開き、実行が選ばれたらジョブを投入して Undo 履歴へ登録する。
+    /// 一括リネームダイアログの門番。通ったら要求を投函する（#1942）。
     ///
     /// ダイアログ側で衝突がある間は実行できないため、戻り値のプランは実行可能な項目のみを
     /// 含む。Undo は **1 バッチ = 1 操作**として、実行対象の逆操作リスト（#934 の
     /// [`BatchRenameUndo`]）を `ForwardBatchRename` 文脈で登録し、完了時に実際に改名できた
-    /// 分だけを `undo_stack` へ積む。
+    /// 分だけを `undo_stack` へ積む（[`Self::finish_batch_rename`]）。
     ///
     /// `active_fs` は**対象そのものの FS**。呼び出し側が対象と一組で決めて渡す（#1545）。
     fn open_batch_rename(
@@ -2105,17 +2196,38 @@ impl FileOperationController {
         if !Self::writable_or_warn(state, &active_fs) {
             return;
         }
-        let ctx = OperationContext::from_state(state);
+        Self::post_modal(window, ModalDialogKind::BatchRename { items, active_fs });
+    }
 
+    /// 一括リネームダイアログを開き、実行が選ばれたらジョブを投入する
+    /// （[`ModalDialogKind::BatchRename`] の配送先, #1942）。
+    ///
+    /// 借用は 3 区間（`popup_host` と同じ形）。
+    ///
+    /// # Safety
+    ///
+    /// UI スレッドから呼ぶこと。`window` はメインウィンドウであること。
+    pub(crate) unsafe fn open_batch_rename_dialog(
+        window: HWND,
+        items: Vec<(PathBuf, String)>,
+        active_fs: std::sync::Arc<dyn crate::domain::FileSystem>,
+    ) {
+        // --- 1. 開く前 ---
         // 名前付きプリセット（#1452）。設定は毎回読み直す——`WindowState` に写しを持つと、
         // 設定を変えた直後の 1 回が古い値のままになる（圧縮形式 #866 と同じ規約）。
-        let presets = state
-            .services
-            .config_repository
-            .as_ref()
-            .map(|repo| repo.load().batch_rename_presets.unwrap_or_default())
-            .unwrap_or_default();
+        let Some((ctx, presets)) = (unsafe { popup_host::state_of(window) }).map(|state| {
+            let presets = state
+                .services
+                .config_repository
+                .as_ref()
+                .map(|repo| repo.load().batch_rename_presets.unwrap_or_default())
+                .unwrap_or_default();
+            (OperationContext::from_state(state), presets)
+        }) else {
+            return;
+        };
 
+        // --- 2. モーダル中: 借用ゼロ ---
         let outcome = ctx.dialog_service.show_batch_rename_dialog(
             window,
             items,
@@ -2124,6 +2236,10 @@ impl FileOperationController {
             ctx.font,
         );
 
+        // --- 3. 閉じた後 ---
+        let Some(state) = (unsafe { popup_host::state_of(window) }) else {
+            return;
+        };
         // プリセットの保存はリネームの実行と独立に効く——保存してからリネーム自体を
         // やめるのは普通の流れで、そこで登録が消えては保存した意味が無い。だから
         // `plan` を見るより先に書き戻す。
@@ -5469,6 +5585,7 @@ fn volume_of(p: &std::path::Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::presentation::windows::window_state::modal_test_pump::with_modal_pump;
 
     /// ショートカット生成計画（#882, #590）の一意化。基底名は Explorer 準拠の
     /// 「`<元名> - ショートカット.lnk`」で、**既存の `.lnk`** とも **同一操作内で確定済みの分**
@@ -6010,15 +6127,13 @@ mod tests {
             dialogs.push_delete_confirm_result(true);
 
             if permanent {
-                FileOperationController::handle_delete_paths_permanently(
-                    &mut state,
-                    HWND(std::ptr::null_mut()),
-                );
+                with_modal_pump(&mut state, |s, w| {
+                    FileOperationController::handle_delete_paths_permanently(s, w)
+                });
             } else {
-                FileOperationController::handle_delete_paths(
-                    &mut state,
-                    HWND(std::ptr::null_mut()),
-                );
+                with_modal_pump(&mut state, |s, w| {
+                    FileOperationController::handle_delete_paths(s, w)
+                });
             }
 
             assert!(
@@ -6065,15 +6180,13 @@ mod tests {
             );
 
             if permanent {
-                FileOperationController::handle_delete_paths_permanently(
-                    &mut state,
-                    HWND(std::ptr::null_mut()),
-                );
+                with_modal_pump(&mut state, |s, w| {
+                    FileOperationController::handle_delete_paths_permanently(s, w)
+                });
             } else {
-                FileOperationController::handle_delete_paths(
-                    &mut state,
-                    HWND(std::ptr::null_mut()),
-                );
+                with_modal_pump(&mut state, |s, w| {
+                    FileOperationController::handle_delete_paths(s, w)
+                });
             }
 
             assert_eq!(
@@ -6111,7 +6224,9 @@ mod tests {
         );
         dialogs.push_delete_confirm_result(true);
 
-        FileOperationController::handle_delete_paths(&mut state, HWND(std::ptr::null_mut()));
+        with_modal_pump(&mut state, |s, w| {
+            FileOperationController::handle_delete_paths(s, w)
+        });
 
         assert!(
             fs.get_calls()
@@ -6144,7 +6259,9 @@ mod tests {
         );
         dialogs.push_delete_confirm_result(true);
 
-        FileOperationController::handle_delete_paths(&mut state, HWND(std::ptr::null_mut()));
+        with_modal_pump(&mut state, |s, w| {
+            FileOperationController::handle_delete_paths(s, w)
+        });
 
         assert_eq!(
             state.ui.undo.undo_stack.len(),
@@ -6286,7 +6403,9 @@ mod tests {
             query: crate::domain::virtual_path::SearchQuery::new("report"),
         });
 
-        FileOperationController::handle_delete_paths(&mut state, HWND(std::ptr::null_mut()));
+        with_modal_pump(&mut state, |s, w| {
+            FileOperationController::handle_delete_paths(s, w)
+        });
 
         assert!(
             fs.get_calls()
@@ -6334,7 +6453,9 @@ mod tests {
         state.ui.layout_state.last_focused_pane = FocusedPane::TreeView;
         dialogs.push_delete_confirm_result(false);
 
-        FileOperationController::handle_delete_paths(&mut state, HWND(std::ptr::null_mut()));
+        with_modal_pump(&mut state, |s, w| {
+            FileOperationController::handle_delete_paths(s, w)
+        });
 
         assert!(
             !fs.get_calls()
@@ -6643,7 +6764,7 @@ mod tests {
                 // ダイアログが呼ばれれば取り出される（＝キューが空になる）。
                 dialog_service.push_rename_result(None);
 
-                entry(&mut state, HWND::default());
+                with_modal_pump(&mut state, |s, w| entry(s, w));
 
                 if *entry_name == "F2" {
                     assert_eq!(
@@ -7551,7 +7672,9 @@ mod tests {
         let _rx = attach_listing_job_manager(&mut state);
         dialogs.push_delete_confirm_result(true);
 
-        FileOperationController::handle_delete_paths(&mut state, HWND::default());
+        with_modal_pump(&mut state, |s, w| {
+            FileOperationController::handle_delete_paths(s, w)
+        });
 
         assert_eq!(
             dialogs.delete_confirm_names.lock().unwrap().len(),
@@ -7604,12 +7727,13 @@ mod tests {
             dialogs.push_delete_confirm_result(true);
 
             if permanent {
-                FileOperationController::handle_delete_paths_permanently(
-                    &mut state,
-                    HWND::default(),
-                );
+                with_modal_pump(&mut state, |s, w| {
+                    FileOperationController::handle_delete_paths_permanently(s, w)
+                });
             } else {
-                FileOperationController::handle_delete_paths(&mut state, HWND::default());
+                with_modal_pump(&mut state, |s, w| {
+                    FileOperationController::handle_delete_paths(s, w)
+                });
             }
 
             assert!(
@@ -7644,7 +7768,9 @@ mod tests {
             None,
         );
 
-        FileOperationController::handle_delete_paths(&mut state, HWND::default());
+        with_modal_pump(&mut state, |s, w| {
+            FileOperationController::handle_delete_paths(s, w)
+        });
 
         assert!(
             dialogs.error_calls.lock().unwrap().is_empty(),
@@ -7676,7 +7802,9 @@ mod tests {
         let _rx = attach_listing_job_manager(&mut state);
         dialogs.push_delete_confirm_result(true);
 
-        FileOperationController::handle_delete_paths(&mut state, HWND::default());
+        with_modal_pump(&mut state, |s, w| {
+            FileOperationController::handle_delete_paths(s, w)
+        });
 
         assert!(
             dialogs.delete_confirm_names.lock().unwrap().is_empty(),
@@ -7709,7 +7837,9 @@ mod tests {
         let _rx = attach_listing_job_manager(&mut state);
         dialogs.push_delete_confirm_result(true);
 
-        FileOperationController::handle_delete_paths_permanently(&mut state, HWND::default());
+        with_modal_pump(&mut state, |s, w| {
+            FileOperationController::handle_delete_paths_permanently(s, w)
+        });
 
         assert_eq!(
             *dialogs.delete_confirm_permanent.lock().unwrap(),
@@ -7982,8 +8112,6 @@ mod tests {
     /// 末に実体を消す道へ入っている（ジョブの有無だけを見ると、確認で止まった場合と区別できない）。
     #[test]
     fn deleting_in_the_pinned_listing_unpins_instead_of_deleting_the_folders() {
-        use windows::Win32::Foundation::HWND;
-
         for permanent in [false, true] {
             let (mut state, mgr, dialogs) = pinned_listing_state(&[LOCAL_PIN, CLOUD_PIN]);
             // 確認が出たら「はい」と答える。出ないことを主張するテストだが、答えを用意して
@@ -7995,15 +8123,13 @@ mod tests {
                 .push_back(true);
 
             if permanent {
-                FileOperationController::handle_delete_paths_permanently(
-                    &mut state,
-                    HWND(std::ptr::null_mut()),
-                );
+                with_modal_pump(&mut state, |s, w| {
+                    FileOperationController::handle_delete_paths_permanently(s, w)
+                });
             } else {
-                FileOperationController::handle_delete_paths(
-                    &mut state,
-                    HWND(std::ptr::null_mut()),
-                );
+                with_modal_pump(&mut state, |s, w| {
+                    FileOperationController::handle_delete_paths(s, w)
+                });
             }
 
             assert!(

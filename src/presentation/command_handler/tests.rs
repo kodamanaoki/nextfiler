@@ -2211,7 +2211,9 @@ fn rename_dialog_ignores_the_parent_dir_entry() {
     );
     let window = HWND(std::ptr::null_mut());
 
-    FileOpsHandler::handle(window, &mut setup.state, menu::IDM_EDIT_RENAME as u32);
+    with_modal_pump(&mut setup.state, |s, w| {
+        FileOpsHandler::handle(w, s, menu::IDM_EDIT_RENAME as u32)
+    });
     assert!(
         dialogs.rename_calls.lock().unwrap().is_empty(),
         "`..` に対して改名ダイアログを開いてはならない: {:?}",
@@ -2224,7 +2226,9 @@ fn rename_dialog_ignores_the_parent_dir_entry() {
         vec![parent_dir_of_test_dir(), test_dir_file("a.txt")],
         1,
     );
-    FileOpsHandler::handle(window, &mut setup.state, menu::IDM_EDIT_RENAME as u32);
+    with_modal_pump(&mut setup.state, |s, w| {
+        FileOpsHandler::handle(w, s, menu::IDM_EDIT_RENAME as u32)
+    });
     assert_eq!(
         dialogs.rename_calls.lock().unwrap().clone(),
         vec!["a.txt".to_string()]
@@ -2912,13 +2916,9 @@ fn trashing_skips_the_untrashable_and_keeps_deleting_the_rest() {
     let fs = setup.fs.clone();
     fs.set_untrashable(std::path::PathBuf::from(r"C:\test_dir\dot."));
 
-    FileOperationController::handle_delete_paths_with_fs(
-        &mut setup.state,
-        delete_targets(&["a.txt", "dot."]),
-        fs.clone(),
-        HWND(std::ptr::null_mut()),
-        false,
-    );
+    with_modal_pump(&mut setup.state, |s, w| {
+        FileOperationController::handle_delete_paths_with_fs(s, delete_targets(&["a.txt", "dot."]), fs.clone(), w, false)
+    });
     notifier.wait_for_completion(crate::application::job_manager::file_op::DELETE_ITEMS);
 
     assert_eq!(
@@ -2965,13 +2965,9 @@ fn trashing_only_untrashable_items_never_reaches_the_confirm_dialog() {
     let fs = setup.fs.clone();
     fs.set_untrashable(std::path::PathBuf::from(r"C:\test_dir\dot."));
 
-    FileOperationController::handle_delete_paths_with_fs(
-        &mut setup.state,
-        delete_targets(&["dot."]),
-        fs.clone(),
-        HWND(std::ptr::null_mut()),
-        false,
-    );
+    with_modal_pump(&mut setup.state, |s, w| {
+        FileOperationController::handle_delete_paths_with_fs(s, delete_targets(&["dot."]), fs.clone(), w, false)
+    });
 
     assert!(
         dialogs.delete_confirm_names.lock().unwrap().is_empty(),
@@ -3006,13 +3002,9 @@ fn permanent_delete_keeps_the_untrashable_items() {
     let fs = setup.fs.clone();
     fs.set_untrashable(std::path::PathBuf::from(r"C:\test_dir\dot."));
 
-    FileOperationController::handle_delete_paths_with_fs(
-        &mut setup.state,
-        delete_targets(&["a.txt", "dot."]),
-        fs.clone(),
-        HWND(std::ptr::null_mut()),
-        true,
-    );
+    with_modal_pump(&mut setup.state, |s, w| {
+        FileOperationController::handle_delete_paths_with_fs(s, delete_targets(&["a.txt", "dot."]), fs.clone(), w, true)
+    });
     notifier.wait_for_completion(crate::application::job_manager::file_op::DELETE_ITEMS);
 
     assert_eq!(
@@ -3059,13 +3051,9 @@ fn turning_off_the_delete_confirmation_deletes_without_asking() {
     let (notifier, _rx) = setup.attach_job_manager_capturing();
     let fs = setup.fs.clone();
 
-    FileOperationController::handle_delete_paths_with_fs(
-        &mut setup.state,
-        delete_targets(&["a.txt"]),
-        fs.clone(),
-        HWND(std::ptr::null_mut()),
-        false,
-    );
+    with_modal_pump(&mut setup.state, |s, w| {
+        FileOperationController::handle_delete_paths_with_fs(s, delete_targets(&["a.txt"]), fs.clone(), w, false)
+    });
     notifier.wait_for_completion(crate::application::job_manager::file_op::DELETE_ITEMS);
 
     assert!(
@@ -3103,13 +3091,9 @@ fn the_permanent_delete_confirmation_has_its_own_toggle() {
         .push_back(true);
     let fs = setup.fs.clone();
 
-    FileOperationController::handle_delete_paths_with_fs(
-        &mut setup.state,
-        delete_targets(&["a.txt"]),
-        fs.clone(),
-        HWND(std::ptr::null_mut()),
-        true,
-    );
+    with_modal_pump(&mut setup.state, |s, w| {
+        FileOperationController::handle_delete_paths_with_fs(s, delete_targets(&["a.txt"]), fs.clone(), w, true)
+    });
     notifier.wait_for_completion(crate::application::job_manager::file_op::DELETE_ITEMS);
 
     assert_eq!(

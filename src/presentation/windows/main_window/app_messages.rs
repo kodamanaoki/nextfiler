@@ -1534,6 +1534,19 @@ pub(crate) unsafe fn open_modal_dialog(
             Kind::TransferReport { pending, report } => {
                 TransferReportController::open_report(hwnd, *pending, *report)
             }
+            Kind::RenameItem {
+                path,
+                current_name,
+                fs,
+            } => FileOperationController::open_rename_dialog(hwnd, path, current_name, fs),
+            Kind::BatchRename { items, active_fs } => {
+                FileOperationController::open_batch_rename_dialog(hwnd, items, active_fs)
+            }
+            Kind::DeleteConfirm {
+                sources,
+                names,
+                permanent,
+            } => FileOperationController::open_delete_confirm(hwnd, sources, names, permanent),
             Kind::RegisteredFolders => FileOpsHandler::open_registered_folders(hwnd),
             Kind::TransferToRegisteredFolder {
                 is_move,

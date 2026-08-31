@@ -895,13 +895,14 @@ mod tests {
     #[test]
     fn test_handle_delete_cancel() {
         let (mut state, dialog_service, _fs) = setup_test_state();
-        let window = HWND(std::ptr::null_mut());
 
         // Set up selection
         state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
 
         // Mock selection empty -> should return early
-        FileOperationController::handle_delete_paths(&mut state, window);
+        with_modal_pump(&mut state, |s, w| {
+            FileOperationController::handle_delete_paths(s, w)
+        });
 
         // No dialog should be shown if no paths selected
         assert!(
@@ -931,7 +932,9 @@ mod tests {
         // ガードが壊れていればこの結果が消費され、改名ジョブが走る。
         dialog_service.push_rename_result(Some("new.txt".to_string()));
 
-        FileOperationController::handle_rename_path(&mut state, window);
+        with_modal_pump(&mut state, |s, w| {
+            FileOperationController::handle_rename_path(s, w)
+        });
 
         // 単一リネームダイアログは開かれない ＝ 結果キューが手つかずで残る。
         assert_eq!(
@@ -949,7 +952,6 @@ mod tests {
     #[test]
     fn test_handle_delete_cancel_with_selection() {
         let (mut state, dialog_service, _fs) = setup_test_state();
-        let window = HWND(std::ptr::null_mut());
 
         // Set up selection
         let pane = &mut state.ui.pane_manager.panes[0];
@@ -960,7 +962,9 @@ mod tests {
         // Inject dialog result: false (Cancel)
         dialog_service.push_delete_confirm_result(false);
 
-        FileOperationController::handle_delete_paths(&mut state, window);
+        with_modal_pump(&mut state, |s, w| {
+            FileOperationController::handle_delete_paths(s, w)
+        });
 
         // Verify no tasks started
         assert_eq!(state.ui.processing_tasks_count, 0);
@@ -979,7 +983,6 @@ mod tests {
     #[test]
     fn test_handle_delete_uses_display_name_not_path() {
         let (mut state, dialog_service, _fs) = setup_test_state();
-        let window = HWND(std::ptr::null_mut());
 
         // Set up selection: 表示名と path が一致しない（GD 相当）アイテム
         let pane = &mut state.ui.pane_manager.panes[0];
@@ -991,7 +994,9 @@ mod tests {
         // キャンセルしてもダイアログ呼び出し時の名前は記録される
         dialog_service.push_delete_confirm_result(false);
 
-        FileOperationController::handle_delete_paths(&mut state, window);
+        with_modal_pump(&mut state, |s, w| {
+            FileOperationController::handle_delete_paths(s, w)
+        });
 
         let names = dialog_service.delete_confirm_names.lock().unwrap().clone();
         assert_eq!(names, vec!["real_name.txt".to_string()]);
@@ -1026,7 +1031,9 @@ mod tests {
         let (mut state, dialog_service) = read_only_pane_with_selection();
         dialog_service.push_delete_confirm_result(true);
 
-        FileOperationController::handle_delete_paths(&mut state, HWND(std::ptr::null_mut()));
+        with_modal_pump(&mut state, |s, w| {
+            FileOperationController::handle_delete_paths(s, w)
+        });
 
         assert!(
             dialog_service
@@ -1054,10 +1061,9 @@ mod tests {
         let (mut state, dialog_service) = read_only_pane_with_selection();
         dialog_service.push_delete_confirm_result(true);
 
-        FileOperationController::handle_delete_paths_permanently(
-            &mut state,
-            HWND(std::ptr::null_mut()),
-        );
+        with_modal_pump(&mut state, |s, w| {
+            FileOperationController::handle_delete_paths_permanently(s, w)
+        });
 
         assert!(
             dialog_service
@@ -1075,7 +1081,9 @@ mod tests {
         let (mut state, dialog_service) = read_only_pane_with_selection();
         dialog_service.push_rename_result(Some("renamed.txt".to_string()));
 
-        FileOperationController::handle_rename_path(&mut state, HWND(std::ptr::null_mut()));
+        with_modal_pump(&mut state, |s, w| {
+            FileOperationController::handle_rename_path(s, w)
+        });
 
         assert!(
             dialog_service.rename_calls.lock().unwrap().is_empty(),
@@ -1140,7 +1148,9 @@ mod tests {
         // キャンセルを積む（ダイアログまで進むことだけを見て、実際には消さない）。
         dialog_service.push_delete_confirm_result(false);
 
-        FileOperationController::handle_delete_paths(&mut state, HWND(std::ptr::null_mut()));
+        with_modal_pump(&mut state, |s, w| {
+            FileOperationController::handle_delete_paths(s, w)
+        });
 
         assert_eq!(
             dialog_service.delete_confirm_names.lock().unwrap().clone(),
@@ -1187,7 +1197,9 @@ mod tests {
 
         dialog_service.push_delete_confirm_result(true);
 
-        FileOperationController::handle_delete_paths(&mut state, HWND(std::ptr::null_mut()));
+        with_modal_pump(&mut state, |s, w| {
+            FileOperationController::handle_delete_paths(s, w)
+        });
 
         assert!(
             dialog_service
@@ -1216,13 +1228,9 @@ mod tests {
 
         dialog_service.push_delete_confirm_result(true);
 
-        FileOperationController::handle_delete_paths_with_fs(
-            &mut state,
-            vec![(PathBuf::from("C:\\dup\\a.txt"), "a.txt".to_string())],
-            scanned_fs,
-            HWND(std::ptr::null_mut()),
-            false,
-        );
+        with_modal_pump(&mut state, |s, w| {
+            FileOperationController::handle_delete_paths_with_fs(s, vec![(PathBuf::from("C:\\dup\\a.txt"), "a.txt".to_string())], scanned_fs, w, false)
+        });
 
         assert!(
             dialog_service
@@ -1242,7 +1250,9 @@ mod tests {
         make_pane_read_only(&mut state);
 
         dialog_service.push_rename_result(None); // キャンセル
-        FileOperationController::handle_rename_path(&mut state, HWND(std::ptr::null_mut()));
+        with_modal_pump(&mut state, |s, w| {
+            FileOperationController::handle_rename_path(s, w)
+        });
 
         assert_eq!(
             dialog_service.rename_calls.lock().unwrap().clone(),
@@ -1927,7 +1937,9 @@ mod tests {
         // Inject rename result: Some("new.txt")
         dialog_service.push_rename_result(Some("new.txt".to_string()));
 
-        FileOperationController::handle_rename_path(&mut state, window);
+        with_modal_pump(&mut state, |s, w| {
+            FileOperationController::handle_rename_path(s, w)
+        });
 
         // Verify task started
         assert_eq!(state.ui.processing_tasks_count, 1);
@@ -2027,7 +2039,9 @@ mod tests {
         // 一括ダイアログはキャンセル（None）。単一リネームの結果は積まない。
         dialog_service.push_batch_rename_result(None);
 
-        FileOperationController::handle_rename_path(&mut state, window);
+        with_modal_pump(&mut state, |s, w| {
+            FileOperationController::handle_rename_path(s, w)
+        });
 
         // 一括ダイアログに選択 2 件がそのまま渡る。
         let items = dialog_service.batch_rename_items.lock().unwrap().clone();
@@ -2064,7 +2078,9 @@ mod tests {
         dialog_service
             .push_batch_rename_result(Some(ok_plan(&[("a.txt", "x.txt"), ("b.txt", "y.txt")])));
 
-        FileOperationController::handle_batch_rename(&mut state, window);
+        with_modal_pump(&mut state, |s, w| {
+            FileOperationController::handle_batch_rename(s, w)
+        });
 
         assert_eq!(state.ui.processing_tasks_count, 1);
         // 2 件分の逆操作を持つ ForwardBatchRename 文脈が 1 件だけ pending 登録される
@@ -2094,7 +2110,9 @@ mod tests {
 
         dialog_service.push_batch_rename_result(None);
 
-        FileOperationController::handle_batch_rename(&mut state, window);
+        with_modal_pump(&mut state, |s, w| {
+            FileOperationController::handle_batch_rename(s, w)
+        });
 
         assert_eq!(state.ui.processing_tasks_count, 0);
         assert!(state.ui.undo.pending.is_empty());
@@ -2173,7 +2191,9 @@ mod tests {
             let (mut state, dialog_service) = state_with_selection(store.clone());
             dialog_service.push_batch_rename_result(None);
 
-            FileOperationController::handle_batch_rename(&mut state, HWND(std::ptr::null_mut()));
+            with_modal_pump(&mut state, |s, w| {
+                FileOperationController::handle_batch_rename(s, w)
+            });
 
             let names: Vec<String> = dialog_service
                 .batch_rename_presets_in
@@ -2196,7 +2216,9 @@ mod tests {
             dialog_service.push_batch_rename_result(None); // ＝キャンセル
             dialog_service.set_batch_rename_presets_out(vec![preset("新しい登録")]);
 
-            FileOperationController::handle_batch_rename(&mut state, HWND(std::ptr::null_mut()));
+            with_modal_pump(&mut state, |s, w| {
+                FileOperationController::handle_batch_rename(s, w)
+            });
 
             let saved = store
                 .load()
@@ -2217,7 +2239,9 @@ mod tests {
             dialog_service.push_batch_rename_result(None);
             // `set_batch_rename_presets_out` を呼ばない＝ダイアログは触っていないと答える。
 
-            FileOperationController::handle_batch_rename(&mut state, HWND(std::ptr::null_mut()));
+            with_modal_pump(&mut state, |s, w| {
+                FileOperationController::handle_batch_rename(s, w)
+            });
 
             assert_eq!(store.saves(), 0, "触っていないのに設定を保存した");
             let kept = store.load().batch_rename_presets.expect("消えている");
@@ -2258,7 +2282,9 @@ mod tests {
             state.services.file_operation_notifier.clone(),
         ));
 
-        FileOperationController::handle_batch_rename(&mut state, window);
+        with_modal_pump(&mut state, |s, w| {
+            FileOperationController::handle_batch_rename(s, w)
+        });
 
         // `..` は除外されて対象が空になるため、ダイアログもジョブも起きない。
         assert!(
@@ -2276,7 +2302,9 @@ mod tests {
 
         state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
 
-        FileOperationController::handle_batch_rename(&mut state, window);
+        with_modal_pump(&mut state, |s, w| {
+            FileOperationController::handle_batch_rename(s, w)
+        });
 
         assert!(dialog_service.batch_rename_items.lock().unwrap().is_empty());
         assert_eq!(state.ui.processing_tasks_count, 0);
@@ -2330,7 +2358,6 @@ mod tests {
     #[test]
     fn test_transfer_to_registered_folder_no_selection() {
         let (mut state, _dialog_service, _fs) = setup_test_state();
-        let window = HWND(std::ptr::null_mut());
 
         state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
 
@@ -2344,7 +2371,6 @@ mod tests {
     #[test]
     fn test_transfer_to_registered_folder_no_folders() {
         let (mut state, _dialog_service, _fs) = setup_test_state();
-        let window = HWND(std::ptr::null_mut());
 
         let pane = &mut state.ui.pane_manager.panes[0];
         pane.active_tab_mut().list_view = Some(single_selected_lv("file.txt", "C:\\src\\file.txt"));
@@ -2361,7 +2387,6 @@ mod tests {
     #[test]
     fn test_transfer_to_registered_folder_cancel() {
         let (mut state, dialog_service, _fs) = setup_test_state();
-        let window = HWND(std::ptr::null_mut());
 
         state
             .services
@@ -2385,7 +2410,6 @@ mod tests {
     #[test]
     fn test_transfer_to_registered_folder_copy_success() {
         let (mut state, dialog_service, _fs) = setup_test_state();
-        let window = HWND(std::ptr::null_mut());
 
         state
             .services
@@ -2412,7 +2436,6 @@ mod tests {
     #[test]
     fn test_transfer_to_registered_folder_move_success() {
         let (mut state, dialog_service, _fs) = setup_test_state();
-        let window = HWND(std::ptr::null_mut());
 
         state
             .services
