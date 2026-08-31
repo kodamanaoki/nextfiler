@@ -241,7 +241,7 @@ fn reap_orphans() {
     }
 }
 
-/// 残骸 1 つぶんの回収——**中身を空にしてから**ごみ箱の分を戻し、ディレクトリごと消す。
+/// 残骸 1 つぶんの回収——ごみ箱の分を消してから、一時ディレクトリごと撤去する。
 ///
 /// [`SweptTempDir::drop`] と同じ「ごみ箱側を消す → 一時ディレクトリを撤去する」だが、あちらは
 /// 自分が持つ `TempDir` を相手にするのに対し、こちらは**落ちた回が残した任意の状態**を相手に
@@ -276,13 +276,24 @@ fn reap_one(dir: &Path) {
 /// 掃き出しは `undelete` verb をやめて `$R`/`$I` を素の `std::fs` で消す形になった
 /// （[`shell_action::items_deleted_under`] の doc）。相手は**利用者の実ごみ箱**なので、
 /// 「消してよい形か」をここ 1 か所で決め、`None` を返したら呼び出し側は**何もしない**。
-/// 要求は 2 つとも満たすこと:
+/// 要求は 3 つとも満たすこと:
 ///
 /// 1. 親の親が `$Recycle.Bin` であること（＝ `…\$Recycle.Bin\<SID>\$R…` の形）。
-/// 2. ファイル名が `$R` で始まること。
+/// 2. その `$Recycle.Bin` が**ボリュームのルート直下**にあること。
+/// 3. ファイル名が `$R` で始まること。
 ///
-/// どちらか一方だけだと、たとえば「ごみ箱の中の `$R` フォルダーの**配下**」（復元できない
-/// 削除フォルダーの中身。`shell_filesystem` の doc）が 1 だけを満たして通る。
+/// 1 と 3 のどちらか一方だけだと素通りする形がある——「ごみ箱の中の `$R` フォルダーの**配下**」
+/// （復元できない削除フォルダーの中身。`shell_filesystem` の doc）は 1 だけを、利用者が
+/// たまたま `$R…` と名付けたファイルは 3 だけを満たす。2 が要るのは、名前だけを見ると
+/// `C:\Temp\$Recycle.Bin\work\$RA.txt` のような**偽装が通る**ため。
+///
+/// 現在の入力（[`TrashedItem::trash`] と `shell_action` の列挙）はどれも実ごみ箱由来なので
+/// 2 に届く経路は無いが、**唯一の安全弁を名乗る以上は形で閉じておく**。ここが厳しすぎて
+/// 実ごみ箱を弾くようになれば、`$R` が残って [`the_guard_takes_the_item_back_out_of_the_recycle_bin`]
+/// が即座に赤くなる（黙って掃除をやめる形にはならない）。
+///
+/// [`TrashedItem::trash`]: crate::domain::file_system::TrashedItem::trash
+/// [`the_guard_takes_the_item_back_out_of_the_recycle_bin`]: tests::the_guard_takes_the_item_back_out_of_the_recycle_bin
 ///
 /// # 綴りは生の UTF-16 で扱う（#1563 / #1785）
 ///
@@ -292,11 +303,15 @@ fn recycled_metadata_path(trash: &Path) -> Option<PathBuf> {
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
 
     let parent = trash.parent()?;
-    if !parent
-        .parent()?
+    let bin = parent.parent()?;
+    if !bin
         .file_name()
         .is_some_and(|n| n.eq_ignore_ascii_case("$Recycle.Bin"))
     {
+        return None;
+    }
+    // ボリュームのルート直下であること。`C:\` の親は `None` なので、そこまで辿れるかで見る。
+    if bin.parent()?.parent().is_some() {
         return None;
     }
     let mut name: Vec<u16> = trash.file_name()?.encode_wide().collect();
@@ -311,19 +326,36 @@ fn recycled_metadata_path(trash: &Path) -> Option<PathBuf> {
 ///
 /// 消してよい形かは [`recycled_metadata_path`] が決める——`None` なら**触らない**。
 ///
-/// 失敗は握る。消えたかは呼び出し側が [`in_bin`] で読み直す（このモジュールの規則。
-/// 「消した結果は戻り値ではなく実体で測る」）。`$I` は既に無いこともある（対が壊れた残骸）
-/// ので、そちらの不在は異常ではない。
-fn purge_recycled(trash: &Path) {
+/// 戻り値は**消しにいったか**（`false` ＝ 形が違うので何もしていない）。断った項目は `$R` が
+/// ごみ箱に残るので、報告は呼び出し側の読み直し（[`in_bin`]）がそのまま拾う——このモジュールの
+/// 「消した結果は戻り値ではなく実体で測る」規則に乗せて、報告先を増やさない。
+///
+/// # `$I` を消すのは `$R` が確かに消えたときだけ
+///
+/// **`$I` の無い `$R` はシェルの列挙に出てこない**（列挙が読むのは `$I` の側）。だから順序を
+/// 逆にすると、`$R` の削除が失敗した回（別プロセスの非共有ハンドル・アクセス拒否）に
+/// **どの段からも二度と拾えない残骸**ができる——[`sweep_bin_under`] の再試行も、次の実行の
+/// [`reap_orphans`] も、利用者がごみ箱を開いても届かない。復元だった頃は失敗しても対が
+/// 揃って残ったので、次の掃き出しが拾い直せた。**回収可能性を落とさない向きに倒す。**
+fn purge_recycled(trash: &Path) -> bool {
     let Some(meta) = recycled_metadata_path(trash) else {
-        eprintln!(
-            "{FAILURE_MARKER} ごみ箱の実体として扱えないパスなので消さなかった: {}",
-            trash.display()
-        );
-        return;
+        return false;
     };
     remove_entry(trash);
+    if in_bin(trash) != Some(false) {
+        // 消えたと言い切れないなら `$I` は残す（上の節）。`$R` が残ったことは呼び出し側が報告する。
+        return true;
+    }
     remove_entry(&meta);
+    // `$I` だけが残ると、ごみ箱には「開いても戻せない項目」として見え続ける。呼び出し側の
+    // 読み直しは `$R` しか見ないので、ここで報告する。
+    if in_bin(&meta) == Some(true) {
+        eprintln!(
+            "{FAILURE_MARKER} ごみ箱のメタデータを消せなかった（戻せない項目がごみ箱に残る）: {}",
+            meta.display()
+        );
+    }
+    true
 }
 
 /// 「元の場所」が `root` 配下にあるごみ箱項目を消す（#1920 / #1922）。
@@ -348,8 +380,9 @@ fn sweep_bin_under(root: &Path, whose: &str) {
             return;
         }
     };
+    // 戻り値は見ない——形が違って断った項目は `$R` がごみ箱に残るので、下の読み直しが拾う。
     for path in &trash {
-        purge_recycled(path);
+        let _ = purge_recycled(path);
     }
     let left: Vec<&PathBuf> = trash.iter().filter(|p| in_bin(p) == Some(true)).collect();
     if !left.is_empty() || unresolved > 0 {
@@ -604,8 +637,9 @@ impl Drop for Recycled {
         }
         let trash: Vec<PathBuf> = remaining.iter().map(|t| t.trash.clone()).collect();
         // 1 件の失敗で打ち切らない。[`purge_recycled`] は失敗を握るので、残りも必ず当たる。
+        // 戻り値は見ない——形が違って断った項目は `$R` がごみ箱に残るので、下の読み直しが拾う。
         for path in &trash {
-            purge_recycled(path);
+            let _ = purge_recycled(path);
         }
         // **戻り値を実績にしない**（#1935）。消えたかは実体で読み直す——[`purge_recycled`] は
         // 失敗を握るので、ここを省くと残骸が残ったまま無言で通る。
@@ -674,10 +708,15 @@ mod tests {
             "ガードが落ちてもごみ箱に残っている: {:?}",
             trash[0]
         );
-        assert!(
-            !file.exists(),
-            "戻した実体を消していない: {}",
-            file.display()
+        // **対の `$I` まで見る**（#1922）。`$R` しか見ないと、`$I` を消す行を落とした変異が
+        // 緑のまま通り、利用者の実ごみ箱に「開いても戻せない項目」が実行のたびに 1 件ずつ
+        // 増える——#1786 / #1920 が名指しした「テストを赤くしない欠陥」と同じ形になる。
+        let meta = recycled_metadata_path(&trash[0]).expect("捕捉した `$R` は消してよい形のはず");
+        assert_eq!(
+            in_bin(&meta),
+            Some(false),
+            "対の `$I` がごみ箱に残っている: {}",
+            meta.display()
         );
     }
 
@@ -711,7 +750,14 @@ mod tests {
             "panic で巻き戻ったのにごみ箱に残っている: {:?}",
             trash[0]
         );
-        assert!(!file.exists(), "戻した実体を消していない");
+        // 復元は通らないので元の場所へは戻らない。ここで見るのは `$R` と `$I` の側。
+        let meta = recycled_metadata_path(&trash[0]).expect("捕捉した `$R` は消してよい形のはず");
+        assert_eq!(
+            in_bin(&meta),
+            Some(false),
+            "対の `$I` が残っている: {}",
+            meta.display()
+        );
     }
 
     /// **ガードを渡さずに**送られた項目も、一時ディレクトリの側が掃き出す（#1920）。
@@ -759,7 +805,7 @@ mod tests {
         );
         assert!(
             !root.exists(),
-            "戻した実体が %TEMP% に残っている（掃き出しが TempDir より後に走った）: {}",
+            "一時ディレクトリが %TEMP% に残っている（撤去を落としている）: {}",
             root.display()
         );
     }
@@ -926,11 +972,42 @@ mod tests {
             None,
             "親の親が無い形（ドライブ直下）も通さない"
         );
+        assert_eq!(
+            recycled_metadata_path(Path::new(r"C:\Temp\$Recycle.Bin\work\$RABCDEF.txt")),
+            None,
+            "名前だけ `$Recycle.Bin` の偽装（ルート直下でない）を通してはならない"
+        );
 
         assert_eq!(
             recycled_metadata_path(&Path::new(r"C:\$RECYCLE.BIN\S-1-5-21-1").join("$RA.txt")),
             Some(Path::new(r"C:\$RECYCLE.BIN\S-1-5-21-1").join("$IA.txt")),
             "ごみ箱の綴りは大文字小文字を区別しない（シェルが返す綴りは揃わない）"
+        );
+    }
+
+    /// **安全弁が配線されていること**（#1922）。
+    ///
+    /// 上の 2 本は純粋関数 [`recycled_metadata_path`] だけを見るので、[`purge_recycled`] から
+    /// 関門を外して `remove_entry` を無条件に呼ぶ変異は**全部緑のまま通る**——`Drop` の中から
+    /// ごみ箱の外を消しにいく形で、実害は利用者のファイル削除である。走査
+    /// （`tests/recycle_bin_residue_test.rs`）も綴りが在ることしか見ない。
+    ///
+    /// だから**実際に呼んで、消えないことを見る**。`$R…` という紛らわしい名前にするのは、
+    /// 名前だけで判断する変異（要求 1 と 2 を落とす形）もここで落とすため。
+    #[test]
+    fn purging_refuses_a_path_that_is_not_a_recycle_bin_entry() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let outsider = dir.path().join("$RLOOKALIKE.txt");
+        std::fs::write(&outsider, b"x").expect("write");
+
+        assert!(
+            !purge_recycled(&outsider),
+            "ごみ箱の外のパスを消しにいっている（安全弁が配線から外れている）"
+        );
+        assert!(
+            outsider.exists(),
+            "ごみ箱の外のファイルを消した: {}",
+            outsider.display()
         );
     }
 
@@ -1079,7 +1156,7 @@ mod tests {
         );
         assert!(
             !orphan.exists(),
-            "戻した実体が %TEMP% に残っている: {}",
+            "落ちた回の一時ディレクトリが %TEMP% に残っている: {}",
             orphan.display()
         );
     }

@@ -472,7 +472,7 @@ pub(crate) fn restore_all_items(window: Option<isize>) -> (RestoreOutcome, Resul
 ///
 /// 目印は `TEMP_DIR_PREFIX` と PID が入った一時ディレクトリ名（#1786）なので、`root` を渡す側が
 /// 他人の項目を巻き込む余地は無い。**`root` に広いパスを渡してはならない**——この関数は
-/// 渡された範囲を無条件に掃き出す。
+/// 渡された範囲を無条件に選ぶ（消すのは呼び出し側）。
 ///
 /// # 列挙は 1 回
 ///

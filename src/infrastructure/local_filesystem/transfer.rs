@@ -1150,10 +1150,12 @@ fn duplicate_flags(owner_hwnd: HWND) -> FILEOPERATION_FLAGS {
 
 /// 単一項目を同じ親フォルダーへ別名でコピーする（複製）。
 ///
-/// copy/move と違い `FOF_SILENT` は**付けない**（#1021）。`DuplicateJob` は `JobContext` を
-/// 使わず、この関数も `ProgressSink` を `Advise` しないため進捗通知が一切発生せず、自前の
-/// 進捗ダイアログは生成されない（生成条件は最初の進捗通知受信。`docs/dev/specs/ui/dialogs/progress.md`）。
-/// ここでシェル進捗まで消すと、大きなファイルの複製中に進捗もキャンセル手段も無くなる。
+/// copy/move と違い、**owner を持つ呼び出しでは `FOF_SILENT` を付けない**（#1021。判定は
+/// [`duplicate_flags`]）。`DuplicateJob` は `JobContext` を使わず、この関数も `ProgressSink` を
+/// `Advise` しないため進捗通知が一切発生せず、自前の進捗ダイアログは生成されない（生成条件は
+/// 最初の進捗通知受信。`docs/dev/specs/ui/dialogs/progress.md`）。ここでシェル進捗まで消すと、
+/// 大きなファイルの複製中に進捗もキャンセル手段も無くなる。owner を持たない呼び出し
+/// （テスト）だけは抑止する——そちらに見せる相手は居ない（#1922）。
 pub fn duplicate_item(src: &Path, new_name: &str, owner: Option<isize>) -> Result<(), AppError> {
     validation::validate_new_file_name(new_name)?;
     let src = crate::domain::virtual_path::normalize_path_buf(src);
