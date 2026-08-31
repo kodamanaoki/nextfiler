@@ -27,11 +27,32 @@ pub struct ArchivePasswordRequest {
     /// 「尋ねた答えが違った」側の文言にするか。
     retry: bool,
     pane_idx: usize,
-    tab_idx: usize,
+    /// 失敗した列挙を出したタブの**安定 ID**（#1942 レビュー P2）。
+    ///
+    /// 添字（`tab_idx`）は連れていけない。投函はキューの末尾に積まれるので、先に待っていた
+    /// タブの切替・閉鎖が先に処理されうるし、モーダルループ中も `AppMessage` は配送される。
+    /// 閉じられていれば添字は**別のタブを指すか範囲外**になり、アクティブが変わっていれば
+    /// `navigate_to_path`（ペインのアクティブタブを動かす）が別のタブを書庫へ飛ばす。
+    /// 開く直前と閉じた後に、この ID で引き直す。
+    view_id: crate::application::roles_updater::ViewId,
     /// 鍵が入ったら開き直す先。
     requested_path: VirtualPath,
     /// 中断されたときに見せる失敗。
     error: AppError,
+}
+
+/// `view_id` で引き直したタブの居場所（#1942 レビュー P2）。
+///
+/// 「居るか」と「アクティブか」を分けるのは、鍵のプロンプトで扱いが違うため——アクティブ
+/// でないなら尋ねられない（`navigate_to_path` が動かすのはアクティブタブ）が、失敗の表示は
+/// そのタブへ出せる。
+enum TabLookup {
+    /// そのペインのアクティブタブとして健在。
+    Active(usize),
+    /// 健在だがアクティブではない。
+    Inactive(usize),
+    /// ペインごと、またはタブが閉じられた。
+    Gone,
 }
 
 /// 一覧モデルへ差す行装飾器（#887 の拡張点）一式。
@@ -825,7 +846,7 @@ impl DirectoryListingController {
                     archive_name,
                     retry,
                     pane_idx,
-                    tab_idx,
+                    view_id: state.ui.pane_manager.panes[pane_idx].tabs[tab_idx].view_id,
                     requested_path: requested_path.clone(),
                     error,
                 }),
@@ -862,37 +883,97 @@ impl DirectoryListingController {
             archive_name,
             retry,
             pane_idx,
-            tab_idx,
+            view_id,
             requested_path,
             error,
         } = request;
 
-        // 区間 1。
-        let Some(dialog_service) = (unsafe { popup_host::state_of(window) })
-            .map(|state| state.services.dialog_service.clone())
-        else {
+        // --- 1. 開く前 ---
+        let Some(state) = (unsafe { popup_host::state_of(window) }) else {
             return;
         };
-        // 区間 2。h_font に null を渡すとダイアログ側が既定フォント（Body 14px）を作る。
+        // 投函してから配送されるまでの間にタブが動きうる（#1942 レビュー P2）。**尋ねてよいのは
+        // 失敗した当のタブが今もそのペインのアクティブであるときだけ**——`navigate_to_path` が
+        // 動かすのはペインのアクティブタブなので、切り替わっていれば別のタブを書庫へ飛ばす。
+        // 尋ねられないなら、尋ねなかったときと同じ失敗の見せ方へ落とす。
+        match Self::active_tab_by_view_id(state, pane_idx, view_id) {
+            TabLookup::Active(_) => {}
+            TabLookup::Inactive(tab_idx) => {
+                Self::report_listing_failure(
+                    state,
+                    window,
+                    pane_idx,
+                    tab_idx,
+                    &requested_path,
+                    error,
+                );
+                return;
+            }
+            // タブごと閉じられた。見せる相手が居ないので黙って畳む（鍵も預からない
+            // ——利用者はまだ 1 文字も入力していない）。
+            TabLookup::Gone => return,
+        }
+        let dialog_service = state.services.dialog_service.clone();
+
+        // --- 2. モーダル中: `WindowState` の借用はゼロ ---
+        // h_font に null を渡すとダイアログ側が既定フォント（Body 14px）を作る。
         let password = dialog_service.show_archive_password_dialog(
             window,
             &archive_name,
             retry,
             windows::Win32::Graphics::Gdi::HFONT(std::ptr::null_mut()),
         );
-        // 区間 3。
+
+        // --- 3. 閉じた後: 取り直してから続きをやる ---
         let Some(state) = (unsafe { popup_host::state_of(window) }) else {
             return;
         };
+        // モーダルループも `AppMessage` を配送するので、ここでも引き直す。
+        let lookup = Self::active_tab_by_view_id(state, pane_idx, view_id);
         let Some(password) = password else {
-            Self::report_listing_failure(state, window, pane_idx, tab_idx, &requested_path, error);
+            if let TabLookup::Active(tab_idx) | TabLookup::Inactive(tab_idx) = lookup {
+                Self::report_listing_failure(
+                    state,
+                    window,
+                    pane_idx,
+                    tab_idx,
+                    &requested_path,
+                    error,
+                );
+            }
             return;
         };
+        // **鍵は預ける。** 開き直せなくても、そのタブへ戻ったときや他の入口（プレビュー・
+        // 内容検索）でそのまま効く（`begin_password_prompt` の「通る鍵か分かる前に預ける」）。
         state
             .services
             .archive_password
             .set(&archive, Some(password));
-        NavigationController::navigate_to_path(state, window, pane_idx, requested_path, None);
+        if matches!(lookup, TabLookup::Active(_)) {
+            NavigationController::navigate_to_path(state, window, pane_idx, requested_path, None);
+        }
+    }
+
+    /// `view_id` のタブを引き直す（#1942 レビュー P2）。
+    ///
+    /// モーダルを跨いだ後の添字は信用できない——タブが閉じられていれば**別のタブを指すか
+    /// 範囲外**になる。ID で引き直したうえで、そのペインのアクティブかどうかまで返す。
+    fn active_tab_by_view_id(
+        state: &WindowState,
+        pane_idx: usize,
+        view_id: crate::application::roles_updater::ViewId,
+    ) -> TabLookup {
+        let Some(pane) = state.ui.pane_manager.panes.get(pane_idx) else {
+            return TabLookup::Gone;
+        };
+        let Some(tab_idx) = pane.tabs.iter().position(|tab| tab.view_id == view_id) else {
+            return TabLookup::Gone;
+        };
+        if pane.active_tab_index == tab_idx {
+            TabLookup::Active(tab_idx)
+        } else {
+            TabLookup::Inactive(tab_idx)
+        }
     }
 
     /// 列挙の失敗を画面へ出す（#552 / #897 / #1310）。
@@ -923,6 +1004,19 @@ impl DirectoryListingController {
         // 実害のある取り違えなので、パス一致を条件にする。同定は config 層と同じ
         // canonical URL で行う（`VirtualPath` の直接比較はドライブ相対表記などで
         // 取りこぼす, #958）。
+        // ここは失敗分岐の合流点で、**モーダルを跨いだ後にも呼ばれる**（#1942 の鍵のプロンプト）。
+        // 呼び出し元は `view_id` で引き直した添字を渡すが、範囲外を添字して落ちる形は残さない
+        // ——見せる相手が居ないなら畳む。
+        if state
+            .ui
+            .pane_manager
+            .panes
+            .get(pane_idx)
+            .and_then(|pane| pane.tabs.get(tab_idx))
+            .is_none()
+        {
+            return;
+        }
         let displays_failed_path = state.ui.pane_manager.panes[pane_idx].tabs[tab_idx]
             .navigator
             .get_current_path()
@@ -2201,6 +2295,100 @@ mod tests {
                 .archive_password
                 .password_for(Path::new(r"C:\secret.7z"))
                 .is_none()
+        );
+    }
+
+    /// 鍵のプロンプトを開く材料を、失敗したタブの `view_id` 付きで組む。
+    fn password_request(
+        state: &WindowState,
+        pane_idx: usize,
+        tab_idx: usize,
+    ) -> ArchivePasswordRequest {
+        ArchivePasswordRequest {
+            archive: PathBuf::from(r"C:\secret.7z"),
+            archive_name: "secret.7z".to_string(),
+            retry: false,
+            pane_idx,
+            view_id: state.ui.pane_manager.panes[pane_idx].tabs[tab_idx].view_id,
+            requested_path: encrypted_archive_path(),
+            error: AppError::ArchivePasswordRequired("secret.7z".to_string()),
+        }
+    }
+
+    /// **投函してから配送されるまでにタブが閉じられていたら、尋ねずに畳む**（#1942 レビュー P2）。
+    ///
+    /// 投函はキューの末尾に積まれるので、先に待っていたタブ閉鎖が先に処理されうる。控えた
+    /// 添字をそのまま使うと**別のタブを指すか範囲外**になり、失敗表示の側で落ちる。
+    #[test]
+    fn a_closed_tab_drops_the_password_prompt() {
+        use crate::presentation::windows::window_state::pane_test_support::create_test_state_observing_dialogs;
+
+        let (mut state, dialogs) = create_test_state_observing_dialogs(Arc::new(
+            crate::tests::mocks::MockFileSystem::new(vec![]),
+        ));
+        attach_mock_list_view(&mut state);
+        dialogs.push_archive_password_result(Some("hunter2".to_string()));
+
+        // 失敗したのは 2 枚目のタブ。要求を組んでから閉じる（＝配送までに閉じられた形）。
+        let tab_idx = state.ui.pane_manager.panes[0].add_tab(encrypted_archive_path());
+        let request = password_request(&state, 0, tab_idx);
+        assert!(state.ui.pane_manager.panes[0].remove_tab(tab_idx));
+
+        with_modal_pump(&mut state, |_, window| unsafe {
+            DirectoryListingController::open_archive_password(window, request)
+        });
+
+        assert_eq!(
+            dialogs.archive_password_calls.lock().unwrap().len(),
+            0,
+            "閉じられたタブのために鍵を尋ねてはいけない"
+        );
+        assert!(
+            dialogs.error_calls.lock().unwrap().is_empty(),
+            "見せる相手が居ないのにエラーを出している"
+        );
+        assert!(
+            state
+                .services
+                .archive_password
+                .password_for(Path::new(r"C:\secret.7z"))
+                .is_none(),
+            "尋ねていないのに鍵を預かっている"
+        );
+    }
+
+    /// **アクティブでないタブには尋ねず、失敗の表示へ落とす**（#1942 レビュー P2）。
+    ///
+    /// 開き直しに使う `navigate_to_path` が動かすのは**ペインのアクティブタブ**なので、
+    /// 切り替わったあとに尋ねると、答えた鍵で別のタブが書庫へ飛ぶ。
+    #[test]
+    fn a_backgrounded_tab_gets_the_failure_instead_of_the_prompt() {
+        use crate::presentation::windows::window_state::pane_test_support::create_test_state_observing_dialogs;
+
+        let (mut state, dialogs) = create_test_state_observing_dialogs(Arc::new(
+            crate::tests::mocks::MockFileSystem::new(vec![]),
+        ));
+        attach_mock_list_view(&mut state);
+        dialogs.push_archive_password_result(Some("hunter2".to_string()));
+
+        // 失敗したのは 2 枚目。要求を組んだあとで 1 枚目へ切り替える。
+        let tab_idx = state.ui.pane_manager.panes[0].add_tab(encrypted_archive_path());
+        let request = password_request(&state, 0, tab_idx);
+        state.ui.pane_manager.panes[0].switch_tab(0);
+
+        with_modal_pump(&mut state, |_, window| unsafe {
+            DirectoryListingController::open_archive_password(window, request)
+        });
+
+        assert_eq!(
+            dialogs.archive_password_calls.lock().unwrap().len(),
+            0,
+            "アクティブでないタブのために鍵を尋ねてはいけない"
+        );
+        assert_eq!(
+            dialogs.error_calls.lock().unwrap().len(),
+            1,
+            "尋ねないなら、尋ねなかったときと同じ失敗の見せ方へ落とすこと"
         );
     }
 
