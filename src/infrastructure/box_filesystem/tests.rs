@@ -2311,11 +2311,12 @@ fn a_location_scoped_rule_matches_below_a_shallower_server_search_base() {
     )
     .with_tag_store(Some(Arc::new(store) as Arc<dyn TagStore>));
 
-    let names: Vec<String> = collect_directory(&search_fs, Path::new("search://box%3A%2F%2F99?q=x"))
-        .expect("検索が成功する")
-        .iter()
-        .map(|i| i.name.clone())
-        .collect();
+    let names: Vec<String> =
+        collect_directory(&search_fs, Path::new("search://box%3A%2F%2F99?q=x"))
+            .expect("検索が成功する")
+            .iter()
+            .map(|i| i.name.clone())
+            .collect();
     assert_eq!(
         names,
         vec!["nested.txt"],
