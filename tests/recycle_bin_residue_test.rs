@@ -654,18 +654,23 @@ fn the_sanctioned_guard_is_alive() {
         .unwrap_or_else(|| panic!("{OWNER} が無い。集約先が移動したなら OWNER を更新すること"));
     let src = std::fs::read_to_string(&owner).expect("集約先を読めない");
     let code = lex(&src).masked;
-    // 「送る入口」「drop で回収する」「復元を実際に呼ぶ」の 3 つが揃って初めて機構になる。
+    // 「送る入口」「drop で回収する」「回収を実際に呼ぶ」の 3 つが揃って初めて機構になる。
     //
     // 掃き出し（#1920）も同じ 3 つで見る。あちらは**テストが送っていない**項目を相手にする
     // ので、中身を空にしても「送った項目が残っていない」型の検査には掛からない——
     // `SweptTempDir` を持つテストが緑のまま、実ごみ箱に残骸が戻る。
+    //
+    // 3 つ目の綴りは #1922 で変わった。回収は `undelete` verb（`restore_items`）ではなく
+    // `$R`/`$I` の直接削除で、掃き出しは選ぶ側（`items_deleted_under`）と消す側
+    // （`purge_recycled`）に分かれている。**両方を名指しする**——選ぶだけで消さない実装は、
+    // 「送った項目が残っていない」型の検査を素通りしないが、掃き出しの側は緑のまま通る。
     for name in [
         "struct Recycled",
         "impl Drop for Recycled",
-        "restore_items(",
+        "purge_recycled(",
         "struct SweptTempDir",
         "impl Drop for SweptTempDir",
-        "restore_items_deleted_under(",
+        "items_deleted_under(",
     ] {
         assert!(
             code.contains(name),

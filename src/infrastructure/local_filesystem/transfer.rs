@@ -1281,7 +1281,9 @@ mod tests {
         );
         assert!(has(headless, FOF_ALLOWUNDO));
 
-        let owned = duplicate_flags(HWND(1 as *mut _));
+        // 判定材料は null かどうかだけで、この HWND は**辿られない**（`SetOwnerWindow` へは
+        // 渡らない）。だから指し先の要らない `dangling_mut` でよい。
+        let owned = duplicate_flags(HWND(std::ptr::dangling_mut()));
         assert!(
             !has(owned, FOF_SILENT),
             "アプリからの複製で進捗もキャンセル手段も消える（#1021）"
