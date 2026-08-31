@@ -464,6 +464,67 @@ fn set_text(hwnd: HWND, text: &str) {
 mod tests {
     use super::*;
 
+    /// **一覧の腕は選択変更でだけ走ること（#1946）。**
+    ///
+    /// 通知コードで絞らないと、一覧からフォーカスが出入りしただけ（`LBN_KILLFOCUS`）でも
+    /// `load_selected_into_fields` が走り、編集中の欄が選択行の値へ戻る。共通ハンドラーが
+    /// 通知コードを渡すようになっただけでは直らない——**絞るのはこの腕の側**なので、
+    /// 門の向き（拾う通知／拾わない通知）をここで縛る。
+    ///
+    /// 併せて「絞っても `true` を返す」ことも見る。`false` を返すと id が後続パネルへ流れ、
+    /// id が重なったときに別パネルを誤って起こす（[`SettingsPanel::on_command`] の規約）。
+    #[test]
+    fn the_list_arm_only_runs_on_a_selection_change() {
+        use crate::presentation::dialogs::settings_dialog::panel::test_support::PanelHost;
+        use windows::Win32::UI::WindowsAndMessaging::LBN_KILLFOCUS;
+
+        let host = PanelHost::visible();
+        let config = Config {
+            mark_pattern_presets: Some(vec![
+                MarkPatternPresetConfig {
+                    name: Some("一つめ".to_string()),
+                    pattern: Some("*.rs".to_string()),
+                },
+                MarkPatternPresetConfig {
+                    name: Some("二つめ".to_string()),
+                    pattern: Some("*.md".to_string()),
+                },
+            ]),
+            ..Default::default()
+        };
+        let panel = create(host.container(), HFONT::default(), 96, &config)
+            .expect("パターンプリセットのパネルを作れない");
+
+        let listbox = host.control(ID_MP_LISTBOX);
+        let name_edit = host.control(ID_MP_NAME_EDIT);
+
+        // 1 行目を選んで欄へ載せる。
+        unsafe {
+            let _ = SendMessageW(listbox, LB_SETCURSEL, Some(WPARAM(0)), None);
+        }
+        assert!(panel.on_command(host.container(), ID_MP_LISTBOX, LBN_SELCHANGE));
+        assert_eq!(read_edit(name_edit), "一つめ");
+
+        // 欄を手で書き換えてから、一覧のフォーカスが外れる通知だけを流す。
+        set_text(name_edit, "編集中");
+        assert!(
+            panel.on_command(host.container(), ID_MP_LISTBOX, LBN_KILLFOCUS),
+            "id が自分のものなら通知コードによらず処理済みを返すべき"
+        );
+        assert_eq!(
+            read_edit(name_edit),
+            "編集中",
+            "LBN_KILLFOCUS で欄が選択行の値へ戻っている（#1946）"
+        );
+
+        // 選択変更なら従来どおり載せ直す（絞りすぎて機能が死んでいないこと）。
+        unsafe {
+            let _ = SendMessageW(listbox, LB_SETCURSEL, Some(WPARAM(1)), None);
+        }
+        assert!(panel.on_command(host.container(), ID_MP_LISTBOX, LBN_SELCHANGE));
+        assert_eq!(read_edit(name_edit), "二つめ");
+    }
+
     /// 折り返すラベルは、**ja と en の両方**で予約した行数に収まる。
     ///
     /// 溢れた行は枠の下へ静かに切れる——エラーも警告も出ないので実機で見るまで気付けない。
