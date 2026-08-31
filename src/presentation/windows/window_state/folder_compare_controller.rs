@@ -35,7 +35,6 @@ struct CompareRequest {
     initial: CompareCriteria,
     font: HFONT,
     dialog_service: Arc<dyn DialogService>,
-    window: HWND,
 }
 
 impl FolderCompareController {
@@ -70,7 +69,7 @@ impl FolderCompareController {
     /// 条件ダイアログを開く前（区間 1）に、逆ペインの索引と表示材料を値で揃える。
     ///
     /// 2 ペイン表示でなければ toast で知らせて `None`（比較相手が無いため）。
-    fn compare_request(state: &mut WindowState, window: HWND) -> Option<CompareRequest> {
+    fn compare_request(state: &mut WindowState) -> Option<CompareRequest> {
         use crate::presentation::components::toast_notification::ToastOptions;
 
         if state.ui.pane_manager.panes.len() < 2 {
@@ -109,7 +108,6 @@ impl FolderCompareController {
             initial: state.ui.ui_components.compare_criteria.unwrap_or_default(),
             font: state.ui.theme_state.ui_font.unwrap_or_default(),
             dialog_service: state.services.dialog_service.clone(),
-            window,
         })
     }
 
@@ -128,8 +126,8 @@ impl FolderCompareController {
         use crate::presentation::components::toast_notification::ToastOptions;
 
         // --- 1. 開く前: 必要な値を取り出して借用を閉じる ---
-        let Some(request) = (unsafe { popup_host::state_of(window) })
-            .and_then(|state| Self::compare_request(state, window))
+        let Some(request) =
+            (unsafe { popup_host::state_of(window) }).and_then(Self::compare_request)
         else {
             return;
         };
@@ -140,7 +138,6 @@ impl FolderCompareController {
             initial,
             font,
             dialog_service,
-            window,
         } = request;
 
         // --- 2. モーダル中: `WindowState` の借用はゼロ ---

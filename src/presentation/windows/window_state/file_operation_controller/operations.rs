@@ -2079,7 +2079,7 @@ impl FileOperationController {
         // 単一リネーム。`F2` のインラインリネーム（#899）は `handle_inline_rename` が入口で、
         // その場編集できないときだけここへ落ちてくる。
         if items.len() > 1 {
-            Self::open_batch_rename(state, items, fs, window);
+            Self::post_batch_rename(state, items, fs, window);
             return;
         }
         if items.len() != 1 {
@@ -2130,7 +2130,7 @@ impl FileOperationController {
                 &current_name,
                 ctx.history,
                 ctx.font,
-                ctx.history_manager.clone(),
+                ctx.history_manager,
                 ctx.registered_folder_manager,
             )
             .unwrap_or_else(|e| {
@@ -2239,7 +2239,7 @@ impl FileOperationController {
             LayoutController::restore_focus(state);
             return;
         };
-        Self::open_batch_rename(state, items, fs, window);
+        Self::post_batch_rename(state, items, fs, window);
     }
 
     /// 一括リネームダイアログの門番。通ったら要求を投函する（#1942）。
@@ -2250,7 +2250,7 @@ impl FileOperationController {
     /// 分だけを `undo_stack` へ積む（[`Self::finish_batch_rename`]）。
     ///
     /// `active_fs` は**対象そのものの FS**。呼び出し側が対象と一組で決めて渡す（#1545）。
-    fn open_batch_rename(
+    fn post_batch_rename(
         state: &mut WindowState,
         items: Vec<(PathBuf, String)>,
         active_fs: std::sync::Arc<dyn crate::domain::FileSystem>,
@@ -4738,7 +4738,10 @@ impl FileOperationController {
     /// - **複数件**: 名前は訊かず解決済みの名前（`foo~1.txt`）をそのまま使うので、承認を兼ねる
     ///   ダイアログが 1 つも無い。`before_copy` が on のときだけ「N 件を複製します」と訊く
     ///   （#1924。それまでは**件数が多い側だけ無確認**で始まっていた）。こちらは `MessageBoxW`
-    ///   で自前のモーダルループを持たないため、その場で訊いてよい。引くトグルをコピーの
+    ///   なので `run_modal_loop` を回さず、この場で訊いている——**安全だからではなく、
+    ///   `MessageBoxW` の数が桁違いで検査の対象外だから**（`tests/modal_dialog_borrow_test.rs`
+    ///   の「ここが見ていないもの」）。OS 側のループも投函済みの `AppMessage` を配送するので、
+    ///   ここを起点に自前のモーダルを足すなら投函へ倒すこと。引くトグルをコピーの
     ///   ものにするのは、複製が内部でもコピーとして扱われているため——進捗ラベル
     ///   （`progress-operation-copy`）・`copy_acl`・タグ追従の `is_move: false` が全部そうなって
     ///   いる。**既定は off ＝現行挙動**なので、設定を触っていない利用者の複製は変わらない。

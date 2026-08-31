@@ -1448,7 +1448,7 @@ pub unsafe fn handle(
 /// # Safety
 ///
 /// `state_ptr` は有効な `WindowState` を指すか null であること。UI スレッドから呼ぶこと。
-/// テストは投函を捕まえてここを直に呼ぶ（`modal_test_pump`）ので `pub(crate)`。
+/// テストは投函を捕まえてここを直に呼ぶ（`crate::tests::modal_pump`）ので `pub(crate)`。
 pub(crate) unsafe fn open_modal_dialog(
     hwnd: HWND,
     state_ptr: *mut WindowState,

@@ -566,13 +566,27 @@ pub enum ModalDialogKind {
 /// 成功時はメッセージキューへ所有権が渡り、受信側 [`from_lparam`] が回収する。`PostMessageW` が
 /// 失敗した場合のみ、ここで `Box::from_raw` により所有権を回収してリークを防ぐ。戻り値は投函成功可否。
 pub fn post_app_message(hwnd: HWND, msg: AppMessage) -> bool {
+    try_post_app_message(hwnd, msg).is_ok()
+}
+
+/// [`post_app_message`] と同じ投函だが、失敗したら**載せたものを返す**。
+///
+/// 投函できなかったときに代わりの手当てが要る経路のための入口。投函した先で失敗を表示する
+/// つもりだった処理（#1942 の書庫パスワード）は、`false` を受け取っても材料が
+/// [`post_app_message`] の中で解放済みなので何も出せない——「読み込み中」のまま固まる
+/// （#897 が塞いだ形）。返してもらえば、尋ねなかったときと同じ失敗の見せ方へ落とせる。
+// `AppMessage` は大きいが、`Box` に包むと**成功する側**——ほぼ全ての投函——に余分な確保が
+// 1 つ増える。返すのは「投函できなかった元の値」で、受け取るのは失敗したときだけなので、
+// 大きさを持ち回るコストは payload の再確保より安い。
+#[allow(clippy::result_large_err)]
+pub fn try_post_app_message(hwnd: HWND, msg: AppMessage) -> Result<(), AppMessage> {
     // テストは `HWND(null)` で回るのでモーダルの投函がここで落ちる。捕まえて配送まで回す
     // （#1942、`crate::tests::modal_pump` のモジュールコメント）。捕まえるのはこの 1 バリアント
     // だけで、他のメッセージは投函の成否も含めてこれまでどおり。足場が載っていなければ
     // `capture` は受け取った値をそのまま返すので、製品では下の `PostMessageW` へ落ちる。
     let msg = match msg {
         AppMessage::ShowModalDialog(kind) => match crate::tests::modal_pump::capture(kind) {
-            Ok(()) => return true,
+            Ok(()) => return Ok(()),
             Err(kind) => AppMessage::ShowModalDialog(kind),
         },
         other => other,
@@ -582,11 +596,10 @@ pub fn post_app_message(hwnd: HWND, msg: AppMessage) -> bool {
     unsafe {
         if let Err(e) = PostMessageW(Some(hwnd), WM_APP_DISPATCH, WPARAM(0), LPARAM(ptr as isize)) {
             log::warn!("post_app_message failed for {hwnd:?}: {e:?}");
-            // 投函失敗時はキューへ渡っていないため、ここで回収して解放する。
-            drop(Box::from_raw(ptr));
-            false
+            // 投函失敗時はキューへ渡っていないため、ここで回収して呼び出し元へ返す。
+            Err(*Box::from_raw(ptr))
         } else {
-            true
+            Ok(())
         }
     }
 }

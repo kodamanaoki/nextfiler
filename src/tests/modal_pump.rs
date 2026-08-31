@@ -125,8 +125,12 @@ pub fn with_modal_pump<R>(
     STATE.with(|s| s.set(ptr));
     // 載せている間の panic でも必ず降ろす——降ろし損ねると、後続のテストが**別のテストの**
     // `WindowState` を掴む（スレッドローカルはテストスレッドごとに使い回される）。
+    // `f` へも**生ポインタから作り直して**渡す。`state` を直に渡すと、そこで作られる `&mut` が
+    // 上で取った `ptr` のタグを潰し（Stacked Borrows）、続く `drain` / `state_of` が
+    // 無効になったポインタを使う形になる。作り直せば親子関係が揃う。
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let value = f(state, window);
+        // SAFETY: `ptr` は直前に `&mut WindowState` から作ったもので、この呼び出しの間だけ使う。
+        let value = f(unsafe { &mut *ptr }, window);
         drain(window, ptr);
         value
     }));

@@ -11,7 +11,7 @@ use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::itemviews::item_list_view::ViewPlaceholder;
 use crate::presentation::panels::PanelHost;
 use crate::presentation::windows::main_window::app_message::{
-    AppMessage, ModalDialogKind, post_app_message,
+    AppMessage, ModalDialogKind, try_post_app_message,
 };
 use windows::Win32::Foundation::HWND;
 
@@ -814,7 +814,10 @@ impl DirectoryListingController {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        post_app_message(
+        // 投函できなければ尋ねられない。**そのまま戻ってはいけない**——呼び出し元は「尋ねた」
+        // と解して失敗の表示を飛ばすので、一覧が「読み込み中」のまま固まる（#897 が塞いだ形）。
+        // 載せたエラーを返してもらい、尋ねなかったときと同じ経路へ落とす。
+        let posted = try_post_app_message(
             window,
             AppMessage::ShowModalDialog(ModalDialogKind::ArchivePassword {
                 request: Box::new(ArchivePasswordRequest {
@@ -828,6 +831,11 @@ impl DirectoryListingController {
                 }),
             }),
         );
+        if let Err(AppMessage::ShowModalDialog(ModalDialogKind::ArchivePassword { request })) =
+            posted
+        {
+            return Err(request.error);
+        }
         Ok(())
     }
 
