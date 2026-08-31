@@ -444,9 +444,24 @@ pub(crate) fn restore_all_items(window: Option<isize>) -> (RestoreOutcome, Resul
     (outcome, Ok(()))
 }
 
-/// 「元の場所」が `root` 配下にあるごみ箱項目だけを復元する（#1920。**テストの掃き出し専用**）。
+/// 「元の場所」が `root` 配下にあるごみ箱項目の**実体パス（`$R…`）を集める**
+/// （#1920 / #1922。**テストの掃き出し専用**）。
 ///
-/// 戻り値は `(復元を試みた件数, 結果)`。1 件も当たらなければ `(0, Ok(()))`。
+/// 戻り値は `(実体パス, 実体パスを解決できなかった件数)`。1 件も当たらなければ `(vec![], 0)`。
+///
+/// # 集めるだけで、ここでは消さない（#1922）
+///
+/// 以前はここで [`invoke_undelete`] して元の場所へ戻していた。だが**シェルの verb 実行は
+/// 進捗集約（class `OperationStatusWindow`）へ登録される**——抑止する手段が無く
+/// （`CMIC_MASK_FLAG_NO_UI` / `CMIC_MASK_NOASYNC` / `CMINVOKECOMMANDINFOEX` + `CMIC_MASK_UNICODE`
+/// の 3 通りとも無効と実測）、`cargo test` の最中に「N 件の実行中のアクション」が開発者の
+/// 画面へ出ていた。`IFileOperation` を直に使う経路（copy/move/delete）は `FOF_SILENT` で
+/// 抑止できるが、**verb にはそれに当たるフラグが無い**。
+///
+/// 掃き出しは戻した実体を直後に消すので、**戻す行程そのものが要らない**。ここは選ぶだけに
+/// して、`$R` と対の `$I` を素の `std::fs` で消すのは呼び出し側
+/// （[`crate::tests::recycle_bin`]）が行う——ごみ箱直下を直接触る判断と、その安全弁を
+/// 掃き出しの持ち主に置くため。
 ///
 /// # なぜ `$R` パスでなく「元の場所」で選ぶのか
 ///
@@ -457,80 +472,49 @@ pub(crate) fn restore_all_items(window: Option<isize>) -> (RestoreOutcome, Resul
 ///
 /// 目印は `TEMP_DIR_PREFIX` と PID が入った一時ディレクトリ名（#1786）なので、`root` を渡す側が
 /// 他人の項目を巻き込む余地は無い。**`root` に広いパスを渡してはならない**——この関数は
-/// 渡された範囲を無条件に掃き出す。
+/// 渡された範囲を無条件に選ぶ（消すのは呼び出し側）。
 ///
 /// # 列挙は 1 回
 ///
 /// 「元の場所で選ぶ → [`restore_items`] へ `$R` パスを渡す」と書くと、選ぶときと突き合わせる
 /// ときで**ごみ箱を 2 回列挙する**。ごみ箱の列挙は中身に比例する（実測 8170 件で数百 ms〜秒。
-/// #1571）ので、ここは選んだその場で [`invoke_undelete`] する。
+/// #1571）ので、ここは選んだその場で実体パスまで取る。
 ///
 /// # 元の場所は `System.Recycle.DeletedFrom`
 ///
 /// PKEY 定数は windows-rs に無いので [`PSGetPropertyKeyFromName`] で名前から引く。GUID を
 /// ソースへ書き写すと**綴りを間違えても静かに 0 件**になる（＝掃き出しが効かないまま緑）が、
 /// 名前で引けば失敗が `Err` で出る。
-///
-/// # 復元先の衝突
-///
-/// `window` は `None` でよい（呼び出し元はテストの `Drop`）。ただし**元の場所に同名が
-/// 再作成されていると、シェルの上書き確認がデスクトップ所有のモーダルとして出る**。
-/// 掃き出す材料は一時ディレクトリごと消える前提なので今は起きないが、同じ根の下で
-/// 同じ元パスを 2 度ごみ箱へ送るテストを足すと CI が止まりうる（#1922 と同じ性質）。
-pub(crate) fn restore_items_deleted_under(
-    root: &Path,
-    window: Option<isize>,
-) -> (usize, Result<(), AppError>) {
-    let hwnd = window
-        .map(|w| HWND(w as *mut _))
-        .unwrap_or(HWND(std::ptr::null_mut()));
+pub(crate) fn items_deleted_under(root: &Path) -> Result<(Vec<PathBuf>, usize), AppError> {
+    let key = deleted_from_key()?;
+    let children = enumerate_recycle_bin()?;
 
-    let key = match deleted_from_key() {
-        Ok(k) => k,
-        Err(e) => return (0, Err(e)),
-    };
-    let children = match enumerate_recycle_bin() {
-        Ok(v) => v,
-        Err(e) => return (0, Err(e)),
-    };
-
-    let mut tried = 0usize;
-    // **1 件の失敗で打ち切らない**（数え方は [`apply_to_all`]）。打ち切ると後続の戻せる項目
-    // まで巻き添えになり、残骸が減らない。
-    let failed = apply_to_all(&children, |child| {
+    let mut trash = Vec::new();
+    let mut unresolved = 0usize;
+    for child in &children {
         // SAFETY: `child` は列挙が返した有効な IShellItem。COM は呼び出し側で初期化済み。
         let Some(from) = (unsafe { deleted_from(child, &key) }) else {
-            return Ok(());
+            continue;
         };
         if !is_under(&from, root) {
-            return Ok(());
+            continue;
         }
-        tried += 1;
-        // 実績を測る材料は **`undelete` の前**に取る。戻った項目はごみ箱から消えるので、後から
-        // 名前空間項目を解決し直しても実体パスは得られない（[`restore_all_items`] と同じ）。
-        // 取るのは当たった項目だけなので、ごみ箱全体を舐める `GetDisplayName` にはならない。
-        let probe = item_real_path(child);
-        invoke_undelete(child, hwnd).inspect_err(|e| {
-            log::warn!("掃き出しの復元に失敗しました（{}）: {e}", from.display());
-        })?;
-        // **`Ok` を実績にしない**（#1765 / #1784）。シェルは復元を握り潰しても `S_OK` を返す
-        // （元の場所に同名が居る等）。ここを戻り値で済ませると、残骸がごみ箱に戻ったまま
-        // 掃き出しは「成功」を名乗り、**テストは緑のまま 1 件ずつ増える**——#1920 が直そうと
-        // している欠陥そのものの再来になる。
-        //
-        // 測れなかった項目（`probe` が `None` / [`vanished`] が `None`）は失敗に数えない。
-        // 数えると、確かめられないだけの回に毎回 `Err` が返る。
-        if probe.is_some_and(|p| vanished(&p, "掃き出し") == Some(false)) {
-            log::warn!("掃き出しの復元が握り潰されました（{}）", from.display());
-            return Err(AppError::RestoreFailed(1));
+        // 実体パスを取るのは**当たった項目だけ**なので、ごみ箱全体を舐める `GetDisplayName`
+        // にはならない（列挙は実測 8170 件。#1571）。
+        match item_real_path(child) {
+            Some(path) => trash.push(path),
+            // **解決できなかった件数を捨てない。** 捨てると、掃き出せない残骸が 0 件の掃き出しと
+            // 同じ顔をして黙って通る——「測れなかった」を「大丈夫」へ畳まない側に倒す。
+            None => {
+                unresolved += 1;
+                log::warn!(
+                    "掃き出し: ごみ箱項目の実体パスを解決できませんでした（{}）",
+                    from.display()
+                );
+            }
         }
-        Ok(())
-    });
-
-    if failed > 0 {
-        return (tried, Err(AppError::RestoreFailed(failed)));
     }
-    (tried, Ok(()))
+    Ok((trash, unresolved))
 }
 
 /// `System.Recycle.DeletedFrom` の [`PROPERTYKEY`]。
