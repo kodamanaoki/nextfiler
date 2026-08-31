@@ -30,6 +30,7 @@
 //! そのままなる。どの基底をどの FS で走査するかはバックエンド
 //! （[`RecursiveWalkSearchBackend`] / [`CloudSearchBackend`]）が決める。
 
+use crate::application::navigator::child_location_of;
 use crate::domain::error::{AppError, ErrorDetail};
 use crate::domain::file_system::{
     CompressibleFileSystem, FileItem, FileSystem, FileType, ListingSink, RelativeLocation,
@@ -82,10 +83,11 @@ fn location_separator(base: &VirtualPath) -> char {
     }
 }
 
-// 所在へ 1 段下のフォルダー名を足すのは [`RelativeLocation::child`]（#1303 / #1645）。
+// 所在へ 1 段下のフォルダー名を足すのは [`RelativeLocation::child`]（#1303 / #1645 / #1947）。
 // かつてはここで表示用の文字列を連結していたが、**連結した文字列は区切りで割り戻せない**
 // ——名前に区切りを置ける FS（Google Drive）で階層再現の宛先を取り違えるため、所在は
-// セグメント列として持ち回り、表示用の値はそこから導く形へ移した。
+// セグメント列として持ち回り、表示用の値はそこから導く形へ移した。セグメント列でも足りない
+// （`id:name` の対が要る）フラット ID のクラウドのために、正規ロケーションも併せて運ぶ。
 
 /// 一致項目を集める手段（#1301）。委譲（書き込み・シェル・外部オープン・読み取り）は
 /// どちらでも同じなので、変わるのは検索ロケーション自身を列挙するときだけ。
@@ -341,6 +343,11 @@ impl SearchFileSystem {
     /// **名前は連結せずセグメントのまま積む**（#1645）。連結してから区切りで割り直す形は、
     /// 名前に区切りを置ける FS（Google Drive）で境界を失う。
     ///
+    /// **所在には正規ロケーションも併せて載せる**（#1947）。名前の列だけでは Google Drive /
+    /// Box の正規 URL が要求する `id:name` の対を表せず、行から祖先を復元できない——
+    /// 自動付与ルールの場所の限定（#1455）が基点でしか判定できなくなる。ロケーションは
+    /// フレームごとに 1 つ組んで `Arc` で共有するので、費用はフォルダー数に比例する。
+    ///
     /// 戻り値は「`dir` が**実質空**か」（#941）。実質空 ＝ ファイルを 1 つも含まず、含む
     /// サブフォルダーがすべて実質空。空フォルダー条件が無いときも値は返るが使われない。
     /// 中身を確認できないもの（reparse point・列挙に失敗したサブフォルダー）を含むフォルダーは
@@ -432,8 +439,21 @@ impl SearchFileSystem {
         // 実質空だったサブフォルダー。自身が非空と分かった時点で、これらが「最外殻の空フォルダー」
         // になる。自身も空なら親へ判断を委ね、ここでは列挙しない（親ごと削除されるため）。
         let mut empty_children: Vec<FileItem> = Vec::new();
+        // このフレームが表しているフォルダーの正規ロケーション（#1947）。起点のフレーム
+        // （`rel` が `None`）は基点そのもの。**`rel` があるのに `location()` が `None` の
+        // ときは基点へ落とさない**——落とすと「基点直下」と嘘をつくことになり、深い項目が
+        // 限定の内側だと誤って言う（過剰付与）。導出できなかったことは `None` のまま伝える。
+        let dir_location: Option<&VirtualPath> = match rel {
+            None => Some(&self.base),
+            Some(rel) => rel.location(),
+        };
         for subdir in subdirs {
-            let child_rel = RelativeLocation::child(rel, &subdir.name, self.separator);
+            // 降りた先のロケーションを 1 段組む。基底が導出を持たない場所（シェル＝ごみ箱）
+            // では `None` になり、そこから下は所在ロケーションを失ったまま流れる。
+            let child_location =
+                dir_location.and_then(|dir| child_location_of(dir, &subdir.name, &subdir.path));
+            let child_rel =
+                RelativeLocation::child(rel, &subdir.name, self.separator, child_location);
             if self.walk(
                 &subdir.path,
                 child_rel.as_ref(),
@@ -1094,6 +1114,165 @@ mod tests {
 
         let fs = make_tag_filtered_fs(base, "tag:要整理", Some(Arc::new(store)));
         assert!(found_names(&fs).is_empty());
+    }
+
+    /// **フラット ID のクラウドで、検索基点より深い「場所」の限定が効く**（#1947）。
+    ///
+    /// ルールの限定が `Google Drive/報告` で、検索の基点はその**上**（マイドライブ）。
+    /// 走査が降りた道を運ばない実装では、証人が基点（`gdrive://root:Google%20Drive`）に
+    /// なって限定の配下に入らず、`報告` の中にある項目まで 1 件残らず落ちる。
+    ///
+    /// 経路は **producer（`walk` の所在）→ `TagCondition`** で固定する。手組みの所在を
+    /// `TagRuleSet` へ直接渡す形では、列挙が所在を載せ忘れていても通ってしまう
+    /// （PR #1945 で実際に取りこぼした）。
+    #[test]
+    fn a_location_scoped_rule_matches_below_a_shallower_search_base() {
+        use crate::application::tag_manager::TagManager;
+        use crate::application::tag_rule::TagRule;
+        use crate::domain::tag::TagColor;
+
+        let mock = Arc::new(MockFileSystem::new(vec![]));
+        // 基点（マイドライブ）の FS 境界表記は裸の id。子は列挙が返す `gdrive://{id}`。
+        mock.set_directory_listing(
+            PathBuf::from("root"),
+            vec![
+                cloud_item("報告", "gdrive://fld123", true),
+                cloud_item("圏外.txt", "gdrive://f0", false),
+            ],
+        );
+        mock.set_directory_listing(
+            PathBuf::from("gdrive://fld123"),
+            vec![cloud_item("資料.txt", "gdrive://f1", false)],
+        );
+
+        let store = TagManager::new();
+        let id = store.create("重要", TagColor::Red).id;
+        // 限定は基点より 1 段深い。利用者が「場所」欄へ貼るのと同じ正規 URL の形。
+        let under = gdrive_root()
+            .google_drive_child("fld123", "報告")
+            .expect("Google Drive の子")
+            .to_canonical_url();
+        store.set_rules(vec![TagRule::new(id, "", &under, true)]);
+
+        let fs = SearchFileSystem::new(
+            mock,
+            gdrive_root(),
+            SearchQuery::parse_omnibar_text("tag:重要"),
+        )
+        .with_tag_store(Some(Arc::new(store)));
+
+        // 限定は「自身を含む配下」なので `報告` フォルダー自身も一致する。基点直下でも
+        // 限定の外にある `圏外.txt` は入らない。
+        assert_eq!(found_names(&fs), vec!["報告", "資料.txt"]);
+    }
+
+    /// 所在を運べても**限定の外へは広げない**（#1947）。
+    ///
+    /// 前のテストと対で、基点で代表していた頃の「基点が限定の配下なら全件一致」という
+    /// 粗い判定へ戻っていないことを見る。限定と兄弟のフォルダーは一致してはならない。
+    #[test]
+    fn a_location_scoped_rule_still_excludes_a_sibling_folder() {
+        use crate::application::tag_manager::TagManager;
+        use crate::application::tag_rule::TagRule;
+        use crate::domain::tag::TagColor;
+
+        let mock = Arc::new(MockFileSystem::new(vec![]));
+        mock.set_directory_listing(
+            PathBuf::from("root"),
+            vec![
+                cloud_item("報告", "gdrive://fld123", true),
+                cloud_item("下書き", "gdrive://fld999", true),
+            ],
+        );
+        mock.set_directory_listing(
+            PathBuf::from("gdrive://fld123"),
+            vec![cloud_item("資料.txt", "gdrive://f1", false)],
+        );
+        mock.set_directory_listing(
+            PathBuf::from("gdrive://fld999"),
+            vec![cloud_item("下書き.txt", "gdrive://f2", false)],
+        );
+
+        let store = TagManager::new();
+        let id = store.create("重要", TagColor::Red).id;
+        let under = gdrive_root()
+            .google_drive_child("fld123", "報告")
+            .expect("Google Drive の子")
+            .to_canonical_url();
+        store.set_rules(vec![TagRule::new(id, "", &under, true)]);
+
+        let fs = SearchFileSystem::new(
+            mock,
+            gdrive_root(),
+            SearchQuery::parse_omnibar_text("tag:重要"),
+        )
+        .with_tag_store(Some(Arc::new(store)));
+
+        // 兄弟（`下書き` とその中身）は 1 件も入らない。
+        assert_eq!(found_names(&fs), vec!["報告", "資料.txt"]);
+    }
+
+    /// 基点**直下**の項目にも限定が効く（所在が `None` の段, #1947）。
+    ///
+    /// `relative_dir` が `None` なのは「所在＝起点そのもの」の契約なので、そこでは基点から
+    /// 項目の正規 URL を組む。基点で代表していた頃はここも基点の URL に落ちていて、
+    /// 限定が基点と同じときにだけ偶然一致していた。
+    #[test]
+    fn a_location_scoped_rule_matches_an_item_directly_under_the_base() {
+        use crate::application::tag_manager::TagManager;
+        use crate::application::tag_rule::TagRule;
+        use crate::domain::tag::TagColor;
+
+        let mock = Arc::new(MockFileSystem::new(vec![]));
+        mock.set_directory_listing(
+            PathBuf::from("root"),
+            vec![cloud_item("直下.txt", "gdrive://f0", false)],
+        );
+
+        let store = TagManager::new();
+        let id = store.create("重要", TagColor::Red).id;
+        // 限定は基点そのもの。
+        let under = gdrive_root().to_canonical_url();
+        store.set_rules(vec![TagRule::new(id, "", &under, true)]);
+
+        let fs = SearchFileSystem::new(
+            mock,
+            gdrive_root(),
+            SearchQuery::parse_omnibar_text("tag:重要"),
+        )
+        .with_tag_store(Some(Arc::new(store)));
+
+        assert_eq!(found_names(&fs), vec!["直下.txt"]);
+    }
+
+    /// 所在ロケーションを導けない基底では、**基点で代表する側へ倒れる**（#1947）。
+    ///
+    /// ごみ箱（`VirtualPath::Shell`）は行から子のロケーションを組めない。ここで嘘の所在を
+    /// 作らないこと——`walk` が「基点直下」と言い張ると、限定の内側だと誤って言う（過剰付与）
+    /// ——を、走査が載せる所在に正規ロケーションが**付かない**ことで固定する。
+    #[test]
+    fn a_base_without_a_derivable_location_carries_no_canonical_location() {
+        let mock = Arc::new(MockFileSystem::new(vec![]));
+        let base = VirtualPath::from_string(r"shell:::{645FF040-5081-101B-9F08-00AA002F954E}");
+        assert!(base.is_shell(), "ごみ箱はシェル名前空間");
+        mock.set_directory_listing(
+            base.to_fs_path(),
+            vec![cloud_item("sub", r"C:\$Recycle.Bin\sub", true)],
+        );
+        mock.set_directory_listing(
+            PathBuf::from(r"C:\$Recycle.Bin\sub"),
+            vec![cloud_item("報告.txt", r"C:\$Recycle.Bin\sub\$R1", false)],
+        );
+
+        let fs = SearchFileSystem::new(mock, base, SearchQuery::new("報告"));
+        let hits = collect_directory(&fs, &search_url()).unwrap();
+        assert_eq!(hits.len(), 1);
+        let location = hits[0].relative_dir.as_ref().expect("所在は載る");
+        assert_eq!(location.display(), "sub", "「場所」列は今までどおり出る");
+        assert!(
+            location.location().is_none(),
+            "導けない場所ではロケーションを作らない"
+        );
     }
 
     /// **`tag:` の照合キーが、通常閲覧で付けたキーと一致する**（#1774）。

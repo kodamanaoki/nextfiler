@@ -230,6 +230,18 @@ pub struct ProgressInfo {
 ///
 /// **`root` を持つ所在は表示専用**で、階層再現コピー（#1645）の配置には使わない
 /// （[`placement_segments`] が明示的に落とす）。絶対所在を宛先の下へ再現しても意味が無い。
+///
+/// # 名前の列だけでは足りない場所がある（#1947）
+///
+/// セグメントは**名前の列**なので、Google Drive / Box の正規 URL が要求する `id:name` の対を
+/// 表せない。フラット ID のクラウドを基点にした検索では、これが「行から祖先を復元できない」
+/// という形で効いてくる——自動付与ルールの場所の限定（#1455）が基点でしか判定できず、
+/// 基点より深い限定が一致しなくなる。
+///
+/// そこで**所在フォルダーそのものの正規ロケーション**を [`location`](Self::location) として
+/// 併せて運ぶ。フォルダー単位で 1 つ作って `Arc` で共有するので、項目ごとの費用は増えない。
+/// **表示にも階層再現（#1645）にも使わない**——あちらの材料は今までどおりセグメント列で、
+/// ここは「この所在はどこか」を後段が正確に言えるようにするためだけの値である。
 #[derive(Debug, Clone)]
 pub struct RelativeLocation {
     /// 区切りで割り戻せない**表示専用の頭**（#1772）。`Some` なら絶対所在で、相対所在
@@ -239,6 +251,8 @@ pub struct RelativeLocation {
     /// [`root`](Self::root) と [`segments`](Self::segments) を区切りで連結した表示用の値。
     /// 「場所」列（#653）が 1 行ごとに組み直さずに済むよう保持する。
     display: Arc<str>,
+    /// この所在フォルダーの**正規ロケーション**（#1947）。組めない場所では `None`。
+    location: Option<Arc<VirtualPath>>,
 }
 
 impl RelativeLocation {
@@ -273,14 +287,35 @@ impl RelativeLocation {
             root,
             segments: Arc::from(segments),
             display: Arc::from(display),
+            location: None,
         })
     }
 
     /// この所在の下へ 1 段降りた所在を作る（走査が階層を降りるときに使う）。
-    pub fn child(parent: Option<&Self>, name: &str, separator: char) -> Option<Self> {
+    ///
+    /// `location` は**降りた先のフォルダー**の正規ロケーション（#1947）。引数で受け取るのは
+    /// 導出が application 層（`child_location_of`）にあって domain から呼べないからだが、
+    /// **既定値を置かずに毎回書かせる**意図もある——再帰の 1 段で黙って落ちると、そこから
+    /// 下だけが所在を失い、深い階層でだけ場所の限定が外れる（#1947 そのもの）。導出できない
+    /// 場所では `None` を渡す。親の `location` を引き継いではならない（1 段ずれる）。
+    pub fn child(
+        parent: Option<&Self>,
+        name: &str,
+        separator: char,
+        location: Option<VirtualPath>,
+    ) -> Option<Self> {
         let mut segments: Vec<Arc<str>> = parent.map(|p| p.segments.to_vec()).unwrap_or_default();
         segments.push(Arc::from(name));
-        Self::new(segments, separator)
+        Some(Self::new(segments, separator)?.with_location(location))
+    }
+
+    /// この所在フォルダーの正規ロケーション（#1947）を載せる。
+    ///
+    /// [`child`](Self::child) 以外の producer（Box のサーバーサイド検索）はこちらを使う。
+    /// 載せなければ `None` のままで、後段は今までどおり基点で代表する側へ倒れる。
+    pub fn with_location(mut self, location: Option<VirtualPath>) -> Self {
+        self.location = location.map(Arc::new);
+        self
     }
 
     /// **区切りで連結済みの文字列**から作る。空（または区切りだけ）なら `None`。
@@ -316,6 +351,16 @@ impl RelativeLocation {
     /// 「場所」列（#653）へ出す表示用の値。
     pub fn display(&self) -> &str {
         &self.display
+    }
+
+    /// この所在フォルダーの**正規ロケーション**（#1947）。列挙が運べなかったなら `None`。
+    ///
+    /// 読むのは、行だけでは祖先を復元できない場所で「その項目がどこにあるか」を正確に
+    /// 言う必要がある側——自動付与ルールの場所の限定を判定する
+    /// [`scope_witness`](crate::application::navigator::scope_witness)。表示（`display`）と
+    /// 階層再現（#1645）はこの値を見ない。
+    pub fn location(&self) -> Option<&VirtualPath> {
+        self.location.as_deref()
     }
 }
 
@@ -2382,13 +2427,56 @@ mod tests {
     /// [`RelativeLocation::child`] は 1 段だけ足す。走査が階層を降りるときの唯一の作り方。
     #[test]
     fn child_appends_one_segment() {
-        let root = RelativeLocation::child(None, "src", '\\').expect("空でない所在");
+        let root = RelativeLocation::child(None, "src", '\\', None).expect("空でない所在");
         assert_eq!(root.segments(), [Arc::from("src")]);
-        let nested = RelativeLocation::child(Some(&root), "a", '\\').expect("空でない所在");
+        let nested = RelativeLocation::child(Some(&root), "a", '\\', None).expect("空でない所在");
         assert_eq!(nested.segments(), [Arc::from("src"), Arc::from("a")]);
         assert_eq!(nested.display(), "src\\a");
         // 親は変わらない（フォルダーごとに 1 本作って共有する使い方の前提）。
         assert_eq!(root.segments().len(), 1);
+    }
+
+    /// 正規ロケーション（#1947）は**その段のもの**で、親から引き継がない。
+    ///
+    /// 引き継ぐと 1 段ずれた場所を指し、しかも実在するロケーションなので受け取り側では
+    /// 気付けない。段ごとに渡させる形（[`RelativeLocation::child`] の第 4 引数）が答え。
+    #[test]
+    fn a_child_carries_its_own_canonical_location() {
+        let root = RelativeLocation::child(
+            None,
+            "src",
+            '\\',
+            Some(VirtualPath::from_string(r"C:\work\src")),
+        )
+        .expect("空でない所在");
+        assert_eq!(
+            root.location().map(|l| l.to_canonical_url()),
+            Some("file:///C:/work/src".to_string())
+        );
+
+        // 渡さなければ載らない（従来どおりの倒し方へ落ちる）。
+        let bare = RelativeLocation::child(Some(&root), "a", '\\', None).expect("空でない所在");
+        assert!(bare.location().is_none(), "親の値を引き継いではならない");
+
+        // 所在そのもの（セグメント列）は載せ方に依らない。
+        assert_eq!(bare.segments(), [Arc::from("src"), Arc::from("a")]);
+    }
+
+    /// [`RelativeLocation::with_location`] は [`RelativeLocation::child`] を通らない producer
+    /// （Box のサーバーサイド検索）の口。セグメント列と表示は変えない。
+    #[test]
+    fn with_location_attaches_without_touching_the_segments() {
+        let base = RelativeLocation::new(vec![Arc::from("報告")], '/').expect("空でない所在");
+        let located = base
+            .clone()
+            .with_location(Some(VirtualPath::from_string("box://0:Box/1:報告")));
+        assert_eq!(located.segments(), base.segments());
+        assert_eq!(located.display(), base.display());
+        assert_eq!(
+            located.location().map(|l| l.to_canonical_url()),
+            Some(VirtualPath::from_string("box://0:Box/1:報告").to_canonical_url())
+        );
+        assert!(base.location().is_none(), "元の値は変わらない");
     }
 
     /// [`RelativeLocation::from_joined`] は連結済みの文字列を割る。**区切りを名前に含められない

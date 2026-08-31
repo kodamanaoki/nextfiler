@@ -2166,6 +2166,135 @@ fn search_results_carry_their_location_relative_to_the_base() {
     );
 }
 
+/// **サーバーサイド検索の結果が所在の正規ロケーションを運ぶ**（#1947）。
+///
+/// Box はフラット id なので、行（`box://{id}`）からは祖先を辿れない。自動付与ルールの場所の
+/// 限定（#1455）はこの値で判定するため、名前の列とは別に `id:name` の対を運ぶ必要がある。
+/// `path_collection` はルートから直接の親までなので、チェーンがそのまま所在フォルダーを指す。
+///
+/// **頭の綴りは `Box` へ揃える。** 場所の限定とは接頭辞一致で突き合わせるので、ロケール依存の
+/// `すべてのファイル` が混ざると 1 件も一致しない。起点がチェーンに無い側（#1819）でも
+/// ロケーションは組める——「場所」列が相対か絶対かとは別の軸である。
+#[test]
+fn search_results_carry_the_canonical_location_of_their_folder() {
+    let mut server = Server::new();
+    let _m = server
+        .mock(
+            "GET",
+            Matcher::Regex(r"fields=[^&]*path_collection".to_string()),
+        )
+        .with_status(200)
+        .with_body(
+            r#"{"entries": [
+                 {"type": "file", "id": "1", "name": "direct.txt",
+                  "path_collection": {"entries": [
+                    {"id": "0", "name": "すべてのファイル"}, {"id": "99", "name": "Work"}]}},
+                 {"type": "file", "id": "2", "name": "nested.txt",
+                  "path_collection": {"entries": [
+                    {"id": "0", "name": "すべてのファイル"}, {"id": "99", "name": "Work"},
+                    {"id": "100", "name": "2024"}, {"id": "101", "name": "Q1"}]}},
+                 {"type": "file", "id": "3", "name": "elsewhere.txt",
+                  "path_collection": {"entries": [
+                    {"id": "0", "name": "すべてのファイル"}, {"id": "500", "name": "Other"}]}}
+               ], "total_count": 3, "offset": 0}"#,
+        )
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    let mut sink = VecSink::default();
+    fs.search(
+        Path::new("box://99"),
+        &SearchQuery::new("txt"),
+        &mut sink,
+        None,
+    )
+    .unwrap();
+
+    let location_of = |name: &str| -> Option<String> {
+        sink.items
+            .iter()
+            .find(|i| i.name == name)
+            .unwrap_or_else(|| panic!("{name} が結果に無い"))
+            .relative_dir
+            .as_ref()
+            .and_then(|r| r.location())
+            .map(|l| l.to_canonical_url())
+    };
+    let expected = |segments: &[(&str, &str)]| -> Option<String> {
+        Some(
+            VirtualPath::Box {
+                segments: segments
+                    .iter()
+                    .map(|(id, name)| (id.to_string(), name.to_string()))
+                    .collect(),
+            }
+            .to_canonical_url(),
+        )
+    };
+
+    assert_eq!(
+        location_of("nested.txt"),
+        expected(&[("0", "Box"), ("99", "Work"), ("100", "2024"), ("101", "Q1")]),
+        "所在フォルダーそのものを指す（項目自身の id は含まない）"
+    );
+    assert_eq!(
+        location_of("elsewhere.txt"),
+        expected(&[("0", "Box"), ("500", "Other")]),
+        "起点がチェーンに無くてもロケーションは組める"
+    );
+    assert_eq!(
+        location_of("direct.txt"),
+        None,
+        "起点直下は所在そのものが `None`（証人は基点から組まれる）"
+    );
+}
+
+/// アカウントのルートまで揃わないチェーンからは**ロケーションを組まない**（#1947 × #1821）。
+///
+/// ごみ箱（id `1`）を頭に持つチェーンから `box://0:Box/…` を組むと、**自己整合するのに
+/// 実在しない場所**を指す値になり、受け取り側の照合では気付けない（#1778）。場所の限定は
+/// そこで基点で代表する側へ倒れる——確かめられないものを除外する、いつもの倒し方。
+#[test]
+fn search_location_is_not_built_from_a_chain_that_misses_the_account_root() {
+    let mut server = Server::new();
+    let _m = server
+        .mock(
+            "GET",
+            Matcher::Regex(r"fields=[^&]*path_collection".to_string()),
+        )
+        .with_status(200)
+        .with_body(
+            r#"{"entries": [
+                 {"type": "file", "id": "3", "name": "trashed.txt",
+                  "path_collection": {"total_count": 1, "entries": [
+                    {"id": "1", "name": "ごみ箱"}]}}
+               ], "total_count": 1, "offset": 0}"#,
+        )
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    let mut sink = VecSink::default();
+    fs.search(
+        Path::new("box://99"),
+        &SearchQuery::new("txt"),
+        &mut sink,
+        None,
+    )
+    .unwrap();
+
+    let rel = sink
+        .items
+        .first()
+        .expect("1 件返る")
+        .relative_dir
+        .as_ref()
+        .expect("所在は載る（#1819）");
+    assert!(
+        rel.location().is_none(),
+        "ルートまで揃わないチェーンからロケーションを組んではならない"
+    );
+}
+
 /// **フォールバックの所在は表示専用**で、階層再現コピー（#1645）の配置には使わない（#1819）。
 ///
 /// 起点がチェーンに無いときに組む所在は「ルートから始まる絶対パス」なので、これを宛先の下へ
