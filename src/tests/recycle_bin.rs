@@ -237,7 +237,9 @@ fn reap_orphans() {
         if pid == std::process::id() || process_exists(pid) {
             continue;
         }
-        reap_one(&entry.path());
+        if let Some(complaint) = reap_one(&entry.path()) {
+            eprintln!("{FAILURE_MARKER} 落ちた回の{complaint}（次の実行で再試行する）");
+        }
     }
 }
 
@@ -257,16 +259,27 @@ fn reap_orphans() {
 /// **ごみ箱側を先に消す。** 撤去（[`remove_dir_complaint`]）が失敗しても、ごみ箱の残骸は
 /// もう消えている。順序を逆にすると、撤去できなかった回にごみ箱側が丸ごと残る。
 ///
-/// **ディレクトリは撤去できたときだけ消える。** [`reap_orphans`] が `$R` を名指しする材料は
-/// 「`%TEMP%` に在る目印付きディレクトリ」なので、消せなかった回はそのまま置いていく——
-/// 次の実行がもう一度拾う。
+/// # 回収し切れなかった回はディレクトリを残す
+///
+/// ごみ箱側を消し切れなかったとき（`$R` が別プロセスに削除共有なしで開かれている・ごみ箱の
+/// 列挙が一時的に失敗した）に撤去へ進んではならない。[`reap_orphans`] が `$R` を名指しする
+/// 材料は「`%TEMP%` に在る目印付きディレクトリ」だけなので、**先に目印を消すと、ロックが
+/// 解けても次回以降どの段からも拾えなくなる**（[`FAILURE_MARKER`] の 1 行だけが残る）。
+/// シェルが一時的に忙しかっただけの回もあるので、名指しする材料は次の実行のために置いていく。
+///
+/// # 文言を返して `eprintln!` は呼び出し側に任せる
+///
+/// [`remove_dir_complaint`] と同じ理由——**赤くできる場所でテストするため**。`Drop` や
+/// `Once` の中から標準エラーへ出してしまうと、上の「残す」判断を assert できない
+/// （目印を出すこと自体が正しい回なので、テストのたびに [`FAILURE_MARKER`] が混ざる）。
 ///
 /// 失敗しても panic しない（呼ばれるのは `temp_dir()` の中＝テスト本体の途中）。
-fn reap_one(dir: &Path) {
-    sweep_bin_under(dir, "落ちた回の");
-    if let Some(complaint) = remove_dir_complaint(dir) {
-        eprintln!("{FAILURE_MARKER} 落ちた回の{complaint}");
+fn reap_one(dir: &Path) -> Option<String> {
+    if let Some(complaint) = sweep_bin_complaint(dir) {
+        // **撤去へ進まない。** 目印を残して次の実行に託す（上の節）。
+        return Some(complaint);
     }
+    remove_dir_complaint(dir)
 }
 
 /// `$R…` の対になる `$I…`（元のパスと削除日時のメタデータ）。**消してよい形でなければ `None`**。
@@ -358,40 +371,46 @@ fn purge_recycled(trash: &Path) -> bool {
     true
 }
 
-/// 「元の場所」が `root` 配下にあるごみ箱項目を消す（#1920 / #1922）。
+/// 「元の場所」が `root` 配下にあるごみ箱項目を消す（#1920 / #1922）。**回収し切れなければ
+/// 苦情を返す。**
 ///
-/// 選ぶのは [`shell_action::items_deleted_under`]、消すのは [`purge_recycled`]。`whose` は
-/// 目印の文言へ足す接頭辞（`"落ちた回の"` 等）。
+/// 選ぶのは [`shell_action::items_deleted_under`]、消すのは [`purge_recycled`]。
 ///
 /// **1 件の失敗で打ち切らない**（[`purge_recycled`] は失敗を握る）。打ち切ると後続の消せる
 /// 項目まで巻き添えになり、残骸が減らない。
 ///
 /// **消えたかは戻り値ではなく実体で読み直す**（#1935 / #1920）。ここを省くと、残骸が
 /// ごみ箱に残ったまま掃き出しが「成功」を名乗り、テストは緑のまま 1 件ずつ増える。
-fn sweep_bin_under(root: &Path, whose: &str) {
+///
+/// # 「測れなかった」を畳む向きは、問いによって逆になる
+///
+/// 苦情を返すかは **`!= Some(false)`**（＝「消えたと言い切れない」側）で決める。呼び出し側の
+/// [`reap_one`] はこの答えに「目印のディレクトリを残すか」を賭けており、**取りこぼすと
+/// 残骸が二度と拾えなくなる**。一方 [`Recycled::drop`] の報告は `== Some(true)` で畳む
+/// （測れなかっただけの回に目印を出すと本当の残骸と区別が付かない）。同じ [`in_bin`] を
+/// 逆向きに使う——この規則は [`in_bin`] の doc にある。
+fn sweep_bin_complaint(root: &Path) -> Option<String> {
     let (trash, unresolved) = match shell_action::items_deleted_under(root) {
         Ok(v) => v,
         Err(e) => {
-            eprintln!(
-                "{FAILURE_MARKER} {whose}残骸をごみ箱から選べなかった（残骸がごみ箱に残る）: \
-                 {e:?} / {}",
+            return Some(format!(
+                "残骸をごみ箱から選べなかった（残骸がごみ箱に残る）: {e:?} / {}",
                 root.display()
-            );
-            return;
+            ));
         }
     };
     // 戻り値は見ない——形が違って断った項目は `$R` がごみ箱に残るので、下の読み直しが拾う。
     for path in &trash {
         let _ = purge_recycled(path);
     }
-    let left: Vec<&PathBuf> = trash.iter().filter(|p| in_bin(p) == Some(true)).collect();
-    if !left.is_empty() || unresolved > 0 {
-        eprintln!(
-            "{FAILURE_MARKER} {whose}残骸をごみ箱から消せなかった: 残り {left:?} / \
-             実体パスを解決できなかった {unresolved} 件 / {}",
+    let left: Vec<&PathBuf> = trash.iter().filter(|p| in_bin(p) != Some(false)).collect();
+    (!left.is_empty() || unresolved > 0).then(|| {
+        format!(
+            "残骸をごみ箱から消せなかった: 残り {left:?} / 実体パスを解決できなかった \
+             {unresolved} 件 / {}",
             root.display()
-        );
-    }
+        )
+    })
 }
 
 /// 1 項目を種別に応じて消す。失敗は握る——消えたかは呼び出し側が読み直す。
@@ -536,7 +555,14 @@ impl SweptTempDir {
 impl Drop for SweptTempDir {
     fn drop(&mut self) {
         let root = self.temp.path().to_path_buf();
-        sweep_bin_under(&root, "");
+        // **こちらは目印を残せない。** [`reap_one`] は回収し切れなければディレクトリを残して
+        // 次の実行に託すが、ここは直後にフィールドの `TempDir` が落ちて同じ場所を
+        // `remove_dir_all` する（しかも失敗を握り潰す）ので、残す選択肢が無い。回収し切れ
+        // なかった回は目印だけが頼りになる——#1922 の前からある形で、直すなら `TempDir` の
+        // 撤去を止められる形（`Option<TempDir>` にして `keep()`）へ変える必要がある。
+        if let Some(complaint) = sweep_bin_complaint(&root) {
+            eprintln!("{FAILURE_MARKER} {complaint}");
+        }
         // 一時ディレクトリは**ここで消して、残ったら報告する**（#1935）。この直後に `temp` が
         // 落ちて同じ `remove_dir_all` を呼ぶが、`tempfile` は**その失敗を握り潰す**ので、
         // 任せきりにすると残骸が `%TEMP%` に残っても黙って通る（#1708 に戻る）。二重に消す
@@ -1159,6 +1185,65 @@ mod tests {
             "落ちた回の一時ディレクトリが %TEMP% に残っている: {}",
             orphan.display()
         );
+    }
+
+    /// **回収し切れなかった回は目印のディレクトリを残す**（#1922 / #1935）。
+    ///
+    /// [`reap_orphans`] が `$R` を名指しする材料は「`%TEMP%` に在る目印付きディレクトリ」だけ
+    /// なので、消し切れていないのに撤去すると、**ロックが解けても次回以降どの段からも
+    /// 拾えなくなる**——ごみ箱に恒久的な残骸が残り、しかもテストは緑のまま。
+    ///
+    /// `$R` を**削除共有なし**で開いて掃き出しを失敗させる。`std::fs` の既定は
+    /// `FILE_SHARE_DELETE` を含むので、`share_mode(0)` を明示しないと削除は普通に通る。
+    ///
+    /// [`reap_one`] を直に呼ぶ（[`reap_orphans`] 経由にしない）のは、苦情を**返り値で**
+    /// 受け取って assert するため。`eprintln!` にしてしまうと、正しい回にも
+    /// [`FAILURE_MARKER`] が出て本当の残骸と区別が付かなくなる。
+    #[test]
+    fn a_run_whose_bin_residue_survives_keeps_its_directory() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let _com = ComScope::new();
+        drop(temp_dir());
+        let _serial = reaper_lock();
+
+        let orphan =
+            std::env::temp_dir().join(format!("{TEMP_DIR_PREFIX}{}_keepprobe", std::process::id()));
+        std::fs::create_dir_all(&orphan).expect("create_dir_all");
+        let file = orphan.join("keep_probe.txt");
+        std::fs::write(&file, b"x").expect("write");
+
+        // ガードを先に宣言する——`locked` より**後**に落ちるので、ロックが外れてから回収される。
+        let (guard, result) = Recycled::send(&LocalFileSystem::new(), std::slice::from_ref(&file));
+        result.expect("ごみ箱へ送れる");
+        let trash = guard.trash_paths();
+        assert_eq!(trash.len(), 1, "ごみ箱内パスを捕捉できていない");
+
+        let locked = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&trash[0])
+            .expect("`$R` を削除共有なしで開ける");
+
+        let complaint = reap_one(&orphan);
+
+        assert!(
+            complaint.is_some(),
+            "消せていないのに掃き出しが成功を名乗っている（`$R` はごみ箱に在る）"
+        );
+        assert_eq!(
+            in_bin(&trash[0]),
+            Some(true),
+            "前提: ロックしている `$R` はまだごみ箱に在る"
+        );
+        assert!(
+            orphan.exists(),
+            "回収し切れていないのに目印のディレクトリを消した（次の実行が拾えなくなる）: {}",
+            orphan.display()
+        );
+
+        drop(locked);
+        let _ = std::fs::remove_dir_all(&orphan);
     }
 
     /// **走っている回には触らない**——判定材料は PID の生死である。
