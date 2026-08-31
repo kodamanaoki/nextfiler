@@ -211,7 +211,7 @@ impl SettingsPanel for MigemoPanel {
         true
     }
 
-    fn on_command(&self, window: HWND, id: i32) -> bool {
+    fn on_command(&self, window: HWND, id: i32, _code: u32) -> bool {
         if id != ID_MIGEMO_BTN_BROWSE {
             return false;
         }

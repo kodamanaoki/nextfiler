@@ -369,7 +369,7 @@ impl DialogHandler for DialogState {
         None
     }
 
-    fn on_command(&mut self, window: HWND, id: i32) -> LRESULT {
+    fn on_command(&mut self, window: HWND, id: i32, code: u32) -> LRESULT {
         if id == const_id::ID_OK {
             let mut config = self.config_store.load();
 
@@ -394,8 +394,10 @@ impl DialogHandler for DialogState {
             DialogHelper::restore_parent_and_close(window);
         } else {
             // 登録フォルダーパネルのボタン等、パネル固有のコマンドを委譲する。
+            // 通知コードもそのまま渡す——ここで落とすと、共通ハンドラーで塞いだ穴
+            // （#1946）がパネル 1 段下にそっくり残る。
             for p in &self.panels {
-                if p.on_command(window, id) {
+                if p.on_command(window, id, code) {
                     break;
                 }
             }

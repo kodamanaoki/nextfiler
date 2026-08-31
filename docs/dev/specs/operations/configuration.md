@@ -1900,7 +1900,7 @@ OK 押下・DPI 変更・コマンドをすべてこのトレイト越しにイ�
 | `write_to_config(&mut AppConfig)` | OK 押下時にコントロールの値を `config`（および DPAPI）へ書き出す |
 | `reposition(dpi)` | DPI 変更時にパネル内コントロールを再配置する |
 | `apply_font(font)` | DPI 変更で作り直したフォントを自パネルのコントロールへ適用する |
-| `on_command(window, id)` | パネル固有の `WM_COMMAND` を処理する（処理したら `true`） |
+| `on_command(window, id, code)` | パネル固有の `WM_COMMAND` を処理する（処理したら `true`）。`code` は通知コード（`wParam` の HIWORD）。一覧・コンボ・入力欄の id を拾う腕は必ず `code` で絞る——絞らないと `LBN_SETFOCUS` / `LBN_KILLFOCUS` のような選択変更以外の通知でも同じ腕が走る（#1946）。**絞るのは腕の中身であって腕そのものではない**: id が自分のものなら `code` によらず `true` を返す（`false` を返すと後続パネルへ id が流れる） |
 
 | カテゴリ | ファイル | コントロール | 対応する設定 |
 | --- | --- | --- | --- |

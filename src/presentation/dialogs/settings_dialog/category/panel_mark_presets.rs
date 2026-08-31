@@ -17,15 +17,18 @@ use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Gdi::HFONT;
 use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetDlgItem, GetWindowTextLengthW, GetWindowTextW, LB_ADDSTRING, LB_GETCURSEL, LB_RESETCONTENT,
-    LB_SETCURSEL, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetWindowPos, SetWindowTextW,
-    WINDOW_STYLE, WS_BORDER, WS_CHILD, WS_EX_CLIENTEDGE, WS_VISIBLE, WS_VSCROLL,
+    EN_CHANGE, GetDlgItem, GetWindowTextLengthW, GetWindowTextW, LB_ADDSTRING, LB_GETCURSEL,
+    LB_RESETCONTENT, LB_SETCURSEL, LBN_SELCHANGE, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW,
+    SetWindowPos, SetWindowTextW, WINDOW_STYLE, WS_BORDER, WS_CHILD, WS_EX_CLIENTEDGE, WS_VISIBLE,
+    WS_VSCROLL,
 };
 use windows::core::{HSTRING, w};
 
 use crate::domain::config::{AppConfig as Config, MarkPatternPresetConfig};
 use crate::domain::named_presets::{self, NamedPreset};
-use crate::presentation::dialogs::control_builder::{ControlBuilder, GroupMember};
+use crate::presentation::dialogs::control_builder::{
+    ControlBuilder, GroupMember, LIST_BOX_SELECTABLE,
+};
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 use crate::presentation::dialogs::layout_constants::LABEL_LINE_H;
 use crate::presentation::dialogs::settings_dialog::layout::scale_to_dpi as s;
@@ -43,8 +46,6 @@ pub const ID_MP_BTN_DOWN: i32 = 2308;
 pub const ID_MP_HINT: i32 = 2309;
 pub const ID_MP_SYNTAX: i32 = 2310;
 
-/// `LBS_NOTIFY`。選択が変わったことを `WM_COMMAND` で受け取るために要る。
-const LBS_NOTIFY: u32 = 0x0100;
 /// `SS_LEFT`（左寄せ・折り返しあり, #967）。
 const SS_LEFT: u32 = 0x0000;
 
@@ -137,7 +138,7 @@ pub fn create(
         .ex_style(windows::Win32::UI::WindowsAndMessaging::WINDOW_EX_STYLE(
             WS_EX_CLIENTEDGE.0,
         ))
-        .style(WS_CHILD | WS_VISIBLE | WS_VSCROLL | WINDOW_STYLE(LBS_NOTIFY))
+        .style(WS_CHILD | WS_VISIBLE | WS_VSCROLL | LIST_BOX_SELECTABLE)
         .rect(MARGIN, LIST_Y, CONTENT_W, LIST_H)
         .id(ID_MP_LISTBOX)
         .build()?;
@@ -276,18 +277,23 @@ impl SettingsPanel for MarkPresetsPanel {
         true
     }
 
-    /// 通知コードは届かない（[`SettingsPanel::on_command`] は id しか受け取らない）ので、
-    /// **どの通知でも同じ結果になる処理だけ**を id ごとに置く。一覧からの通知は選択行を欄へ
-    /// 写し、名前欄からの通知（`EN_CHANGE` ほか）はボタンの可否を計算し直す——どちらも
-    /// 何度実行しても結果が変わらない。
-    fn on_command(&self, _window: HWND, id: i32) -> bool {
+    /// 一覧と名前欄は**通知コードで絞る**（#1946）。id だけで分けると、一覧のフォーカスが
+    /// 出入りしただけで `load_selected_into_fields` が走って編集中の欄が選択行の値へ戻る。
+    ///
+    /// 絞るのは腕の中身だけで、id が自分のものなら通知コードによらず `true`（処理済み）を
+    /// 返す——`false` を返すと後続パネルへ id が流れる（[`SettingsPanel::on_command`] 参照）。
+    fn on_command(&self, _window: HWND, id: i32, code: u32) -> bool {
         match id {
             ID_MP_LISTBOX => {
-                self.load_selected_into_fields();
+                if code == LBN_SELCHANGE {
+                    self.load_selected_into_fields();
+                }
                 true
             }
             ID_MP_NAME_EDIT => {
-                self.apply_button_states();
+                if code == EN_CHANGE {
+                    self.apply_button_states();
+                }
                 true
             }
             ID_MP_BTN_SAVE => {
@@ -457,6 +463,91 @@ fn set_text(hwnd: HWND, text: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **建てた一覧が本当に `LBN_SELCHANGE` を送る形になっていること（#1946）。**
+    ///
+    /// [`the_list_arm_only_runs_on_a_selection_change`] は `on_command` を直接呼ぶので、
+    /// **一覧が通知を 1 つも出さない状態でも緑になる**。実際 #1946 の実機検証まで 7 か所全部が
+    /// `LBS_NOTIFY`(0x0001) のつもりで `0x0100`(`LBS_NOINTEGRALHEIGHT`) を立てており、選択の
+    /// 通知は一度も飛んでいなかった。腕の側だけを測ってもそこは見えないので、**建てた実物の
+    /// スタイルを読む**。
+    #[test]
+    fn the_list_is_built_to_notify_on_selection() {
+        use crate::presentation::dialogs::settings_dialog::panel::test_support::PanelHost;
+        use windows::Win32::UI::WindowsAndMessaging::{GWL_STYLE, GetWindowLongPtrW, LBS_NOTIFY};
+
+        let host = PanelHost::visible();
+        create(host.container(), HFONT::default(), 96, &Config::default())
+            .expect("パターンプリセットのパネルを作れない");
+
+        let style = unsafe { GetWindowLongPtrW(host.control(ID_MP_LISTBOX), GWL_STYLE) } as u32;
+        assert!(
+            style & LBS_NOTIFY as u32 != 0,
+            "一覧に LBS_NOTIFY が立っていない。選択が変わっても LBN_SELCHANGE が飛ばないので、\
+             `code == LBN_SELCHANGE` の腕は実入力から到達不能になる（style=0x{style:08X}）"
+        );
+    }
+
+    /// **一覧の腕は選択変更でだけ走ること（#1946）。**
+    ///
+    /// 通知コードで絞らないと、一覧からフォーカスが出入りしただけ（`LBN_KILLFOCUS`）でも
+    /// `load_selected_into_fields` が走り、編集中の欄が選択行の値へ戻る。共通ハンドラーが
+    /// 通知コードを渡すようになっただけでは直らない——**絞るのはこの腕の側**なので、
+    /// 門の向き（拾う通知／拾わない通知）をここで縛る。
+    ///
+    /// 併せて「絞っても `true` を返す」ことも見る。`false` を返すと id が後続パネルへ流れ、
+    /// id が重なったときに別パネルを誤って起こす（[`SettingsPanel::on_command`] の規約）。
+    #[test]
+    fn the_list_arm_only_runs_on_a_selection_change() {
+        use crate::presentation::dialogs::settings_dialog::panel::test_support::PanelHost;
+        use windows::Win32::UI::WindowsAndMessaging::LBN_KILLFOCUS;
+
+        let host = PanelHost::visible();
+        let config = Config {
+            mark_pattern_presets: Some(vec![
+                MarkPatternPresetConfig {
+                    name: Some("一つめ".to_string()),
+                    pattern: Some("*.rs".to_string()),
+                },
+                MarkPatternPresetConfig {
+                    name: Some("二つめ".to_string()),
+                    pattern: Some("*.md".to_string()),
+                },
+            ]),
+            ..Default::default()
+        };
+        let panel = create(host.container(), HFONT::default(), 96, &config)
+            .expect("パターンプリセットのパネルを作れない");
+
+        let listbox = host.control(ID_MP_LISTBOX);
+        let name_edit = host.control(ID_MP_NAME_EDIT);
+
+        // 1 行目を選んで欄へ載せる。
+        unsafe {
+            let _ = SendMessageW(listbox, LB_SETCURSEL, Some(WPARAM(0)), None);
+        }
+        assert!(panel.on_command(host.container(), ID_MP_LISTBOX, LBN_SELCHANGE));
+        assert_eq!(read_edit(name_edit), "一つめ");
+
+        // 欄を手で書き換えてから、一覧のフォーカスが外れる通知だけを流す。
+        set_text(name_edit, "編集中");
+        assert!(
+            panel.on_command(host.container(), ID_MP_LISTBOX, LBN_KILLFOCUS),
+            "id が自分のものなら通知コードによらず処理済みを返すべき"
+        );
+        assert_eq!(
+            read_edit(name_edit),
+            "編集中",
+            "LBN_KILLFOCUS で欄が選択行の値へ戻っている（#1946）"
+        );
+
+        // 選択変更なら従来どおり載せ直す（絞りすぎて機能が死んでいないこと）。
+        unsafe {
+            let _ = SendMessageW(listbox, LB_SETCURSEL, Some(WPARAM(1)), None);
+        }
+        assert!(panel.on_command(host.container(), ID_MP_LISTBOX, LBN_SELCHANGE));
+        assert_eq!(read_edit(name_edit), "二つめ");
+    }
 
     /// 折り返すラベルは、**ja と en の両方**で予約した行数に収まる。
     ///

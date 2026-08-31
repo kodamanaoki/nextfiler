@@ -326,7 +326,7 @@ impl SettingsPanel for EditorPanel {
         true
     }
 
-    fn on_command(&self, window: HWND, id: i32) -> bool {
+    fn on_command(&self, window: HWND, id: i32, _code: u32) -> bool {
         if id != ID_EDITOR_BTN_BROWSE {
             return false;
         }

@@ -178,7 +178,7 @@ impl DialogHandler for DialogState {
         LRESULT(0)
     }
 
-    fn on_command(&mut self, window: HWND, id: i32) -> LRESULT {
+    fn on_command(&mut self, window: HWND, id: i32, _code: u32) -> LRESULT {
         match id {
             ID_OK_BTN => {
                 if let Some(result) = self.validate_and_collect(window) {

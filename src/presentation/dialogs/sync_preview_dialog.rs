@@ -396,7 +396,7 @@ impl DialogHandler for DialogState {
         LRESULT(0)
     }
 
-    fn on_command(&mut self, window: HWND, ctrl_id: i32) -> LRESULT {
+    fn on_command(&mut self, window: HWND, ctrl_id: i32, _code: u32) -> LRESULT {
         match ctrl_id {
             ID_MODE_UPDATE | ID_MODE_MIRROR => {
                 // 実際のチェック状態から読み直す（押された ID から決め打つと、キーボードで

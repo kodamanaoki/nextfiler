@@ -20,16 +20,18 @@ use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{SetFocus, VK_ESCAPE};
 use windows::Win32::UI::WindowsAndMessaging::{
     CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, GetDlgItem, GetWindowTextLengthW, GetWindowTextW,
-    LB_ADDSTRING, LB_GETCURSEL, LB_RESETCONTENT, LB_SETCURSEL, MB_ICONWARNING, MB_YESNO,
-    MESSAGEBOX_RESULT, MessageBoxW, SendMessageW, SetWindowTextW, WINDOW_EX_STYLE, WINDOW_STYLE,
-    WM_KEYDOWN, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE, WS_POPUP, WS_SYSMENU,
-    WS_VISIBLE, WS_VSCROLL,
+    LB_ADDSTRING, LB_GETCURSEL, LB_RESETCONTENT, LB_SETCURSEL, LBN_SELCHANGE, MB_ICONWARNING,
+    MB_YESNO, MESSAGEBOX_RESULT, MessageBoxW, SendMessageW, SetWindowTextW, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WM_KEYDOWN, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE, WS_POPUP,
+    WS_SYSMENU, WS_VISIBLE, WS_VSCROLL,
 };
 use windows::core::{HSTRING, w};
 
 use crate::application::tag_manager::TagManager;
 use crate::domain::tag::{TagColor, TagId, TagStore};
-use crate::presentation::dialogs::control_builder::{ControlBuilder, GroupMember};
+use crate::presentation::dialogs::control_builder::{
+    ControlBuilder, GroupMember, LIST_BOX_SELECTABLE,
+};
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 use crate::presentation::dialogs::handler::{DialogHandler, dialog_wnd_proc};
 
@@ -154,7 +156,7 @@ impl DialogState {
         ControlBuilder::new(window, dpi)
             .class(w!("LISTBOX"))
             .ex_style(WINDOW_EX_STYLE(WS_EX_CLIENTEDGE.0))
-            .style(WS_CHILD | WS_VISIBLE | WS_VSCROLL | WINDOW_STYLE(0x0100)) // LBS_NOTIFY
+            .style(WS_CHILD | WS_VISIBLE | WS_VSCROLL | LIST_BOX_SELECTABLE)
             .rect(LIST_X, LIST_Y, LIST_W, LIST_H)
             .id(ID_LISTBOX)
             .build()?;
@@ -368,10 +370,15 @@ impl DialogHandler for DialogState {
         None
     }
 
-    fn on_command(&mut self, window: HWND, id: i32) -> LRESULT {
+    fn on_command(&mut self, window: HWND, id: i32, code: u32) -> LRESULT {
         match id {
             ID_LISTBOX => {
-                if let Some(index) = Self::selected_index(window) {
+                // 拾うのは選択変更だけ。LISTBOX は `LBN_SETFOCUS` / `LBN_KILLFOCUS` /
+                // `LBN_DBLCLK` も同じ id で送ってくるので、絞らないと一覧からフォーカスが
+                // 出入りしただけで編集中の値が選択行の値へ戻る（#1946）。
+                if code == LBN_SELCHANGE
+                    && let Some(index) = Self::selected_index(window)
+                {
                     self.load_fields(window, index);
                 }
             }

@@ -16,7 +16,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::w;
 
 use crate::application::registered_folder_manager::RegisteredFolderManager;
-use crate::presentation::dialogs::control_builder::{ControlBuilder, GroupMember};
+use crate::presentation::dialogs::control_builder::{
+    ControlBuilder, GroupMember, LIST_BOX_SELECTABLE,
+};
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 use crate::presentation::dialogs::handler::{DialogHandler, dialog_wnd_proc};
 
@@ -72,7 +74,7 @@ impl DialogState {
         let listbox = ControlBuilder::new(window, dpi)
             .class(w!("LISTBOX"))
             .ex_style(WINDOW_EX_STYLE(WS_EX_CLIENTEDGE.0))
-            .style(WS_CHILD | WS_VISIBLE | WS_VSCROLL | WINDOW_STYLE(0x0100)) // LBS_NOTIFY
+            .style(WS_CHILD | WS_VISIBLE | WS_VSCROLL | LIST_BOX_SELECTABLE)
             .rect(LISTBOX_X, LISTBOX_Y, LISTBOX_W, LISTBOX_H)
             .id(ID_LISTBOX)
             .build()?;
@@ -283,7 +285,7 @@ impl DialogHandler for DialogState {
         LRESULT(0)
     }
 
-    fn on_command(&mut self, window: HWND, id: i32) -> LRESULT {
+    fn on_command(&mut self, window: HWND, id: i32, _code: u32) -> LRESULT {
         match id {
             // 1 = IDOK (IsDialogMessageW が VK_RETURN を変換して送ってくる場合)
             ID_BTN_GO | 1 => {

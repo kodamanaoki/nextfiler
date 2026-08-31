@@ -6,11 +6,30 @@ use windows::Win32::Graphics::Gdi::SetTextColor;
 
 const WM_DPICHANGED: u32 = 0x02E0;
 
+/// `WM_COMMAND` の `wParam` を (コントロール id, 通知コード) へ割る。
+///
+/// メニュー/アクセラレーターからの `WM_COMMAND` では通知コードがそれぞれ 0 / 1 になり、
+/// ボタンの `BN_CLICKED` も 0 なので、**id だけで分岐している腕は通知コードを見なくても
+/// 従来どおり動く**。見なければならないのは、同じ id で複数の通知が飛ぶコントロール
+/// （LISTBOX・COMBOBOX・EDIT）を拾っている腕だけ。
+pub fn command_parts(wparam: WPARAM) -> (i32, u32) {
+    let id = (wparam.0 & 0xFFFF) as i32;
+    let code = ((wparam.0 >> 16) & 0xFFFF) as u32;
+    (id, code)
+}
+
 pub trait DialogHandler: Sized {
     fn on_create(&mut self, _window: HWND) -> LRESULT {
         LRESULT(0)
     }
-    fn on_command(&mut self, _window: HWND, _id: i32) -> LRESULT {
+    /// `WM_COMMAND` を処理する。
+    ///
+    /// `code` は通知コード（`wParam` の HIWORD）。**一覧・コンボ・入力欄の id を拾う腕は
+    /// 必ずこれで絞ること**——絞らないと、`LBN_SETFOCUS` / `LBN_KILLFOCUS` / `LBN_DBLCLK`
+    /// のようにコントロールが選択変更以外の理由で送ってくる通知でも同じ腕が走る。
+    /// 一覧のフォーカスが出入りしただけで編集中の値が選択行の値へ戻る、という形で壊れる
+    /// （#1946）。ボタンとメニューしか拾わない腕は `_code` で無視してよい。
+    fn on_command(&mut self, _window: HWND, _id: i32, _code: u32) -> LRESULT {
         LRESULT(0)
     }
     fn on_close(&mut self, _window: HWND) -> LRESULT {
@@ -200,8 +219,8 @@ pub unsafe extern "system" fn dialog_wnd_proc<T: DialogHandler>(
 
         match message {
             WM_COMMAND => {
-                let id = (wparam.0 & 0xFFFF) as i32;
-                return state.on_command(window, id);
+                let (id, code) = command_parts(wparam);
+                return state.on_command(window, id, code);
             }
             WM_CLOSE => {
                 return state.on_close(window);
@@ -277,4 +296,117 @@ pub unsafe extern "system" fn dialog_wnd_proc<T: DialogHandler>(
     }
 
     unsafe { DefWindowProcW(window, message, wparam, lparam) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::presentation::dialogs::dialog_helper::WindowCreateParams;
+    use std::cell::RefCell;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        BN_CLICKED, DestroyWindow, LBN_DBLCLK, LBN_KILLFOCUS, LBN_SELCHANGE, LBN_SETFOCUS,
+        SendMessageW, WINDOW_EX_STYLE, WM_COMMAND, WS_POPUP,
+    };
+    use windows::core::w;
+
+    /// 届いた `WM_COMMAND` を (id, 通知コード) のまま記録するだけのハンドラー。
+    #[derive(Default)]
+    struct RecordingHandler {
+        received: Vec<(i32, u32)>,
+    }
+
+    impl DialogHandler for RecordingHandler {
+        fn on_command(&mut self, _window: HWND, id: i32, code: u32) -> LRESULT {
+            self.received.push((id, code));
+            LRESULT(0)
+        }
+    }
+
+    /// `dialog_wnd_proc` に載せた非表示ウィンドウへ `WM_COMMAND` を送り、`on_command` が
+    /// 受け取った (id, 通知コード) を返す。
+    ///
+    /// 実物と同じ [`DialogHelper::register_and_create_window`] で建てる。テスト側で
+    /// `CreateWindowExW` を組み直すと、`WM_CREATE` での状態ポインタの受け渡しをテストが
+    /// 肩代わりしてしまい、共通経路が壊れていても緑になる（#1667 と同じ形）。
+    fn dispatch(commands: &[(i32, u32)]) -> Vec<(i32, u32)> {
+        let state = Rc::new(RefCell::new(RecordingHandler::default()));
+        let state_ptr = Rc::into_raw(state.clone());
+
+        let window = DialogHelper::register_and_create_window(WindowCreateParams {
+            parent: HWND::default(),
+            class_name: w!("NextFilerDialogHandlerTest"),
+            title: "",
+            width: 100,
+            height: 100,
+            style: WS_POPUP,
+            ex_style: WINDOW_EX_STYLE::default(),
+            wnd_proc: dialog_wnd_proc::<RecordingHandler>,
+            state_ptr: state_ptr as *mut _,
+            dpi: 96,
+        })
+        .expect("検証用ウィンドウを作れない");
+
+        for (id, code) in commands {
+            let wparam = WPARAM(((*code as usize) << 16) | (*id as u16 as usize));
+            unsafe {
+                let _ = SendMessageW(window, WM_COMMAND, Some(wparam), None);
+            }
+        }
+
+        unsafe {
+            let _ = DestroyWindow(window);
+        }
+        // `is_modal` の既定は true なので `WM_DESTROY` は `Rc` を解放しない。ここで戻す。
+        let state = unsafe { Rc::from_raw(state_ptr) };
+        let received = state.borrow().received.clone();
+        drop(state);
+        received
+    }
+
+    /// `wParam` を id と通知コードへ割れること。id は `u16` の全域を使うので、0x8000 以上でも
+    /// 上位ビットが通知コード側へ漏れない。
+    #[test]
+    fn command_parts_splits_id_and_notification_code() {
+        assert_eq!(command_parts(WPARAM(0x0001_0065)), (0x65, 1));
+        assert_eq!(command_parts(WPARAM(0)), (0, 0));
+        assert_eq!(command_parts(WPARAM(0xFFFF_8001)), (0x8001, 0xFFFF));
+    }
+
+    /// **通知コードが `on_command` まで落ちずに届くこと（#1946）。**
+    ///
+    /// ここが落ちると、id だけで分岐している一覧の腕が `LBN_SETFOCUS` / `LBN_KILLFOCUS` /
+    /// `LBN_DBLCLK` でも走り、一覧からフォーカスが出入りしただけで編集中の値が選択行の値へ
+    /// 戻る。**焦点は通知を見分けられるかどうか**なので、「選択変更以外が届かない」ではなく
+    /// 「届いた通知が区別できる」ことを測る（絞るのは各ダイアログの腕の側の責務）。
+    #[test]
+    fn on_command_receives_listbox_notification_code() {
+        const ID_LISTBOX: i32 = 101;
+        let sent = [
+            (ID_LISTBOX, LBN_SELCHANGE),
+            (ID_LISTBOX, LBN_SETFOCUS),
+            (ID_LISTBOX, LBN_KILLFOCUS),
+            (ID_LISTBOX, LBN_DBLCLK),
+        ];
+
+        let received = dispatch(&sent);
+
+        assert_eq!(
+            received,
+            sent.to_vec(),
+            "LISTBOX の通知コードが on_command へ届いていない（id だけで分岐すると、フォーカスの出入りでも選択変更と同じ腕が走る）"
+        );
+    }
+
+    /// ボタンとメニューの従来経路が変わらないこと。`BN_CLICKED` もメニューも通知コードは 0 で、
+    /// id だけを見る腕はそのまま動き続ける。
+    #[test]
+    fn on_command_keeps_button_and_menu_dispatch() {
+        const ID_OK: i32 = 1;
+        const ID_MENU_ITEM: i32 = 40001;
+        let sent = [(ID_OK, BN_CLICKED), (ID_MENU_ITEM, 0)];
+
+        let received = dispatch(&sent);
+
+        assert_eq!(received, sent.to_vec());
+    }
 }

@@ -1,11 +1,28 @@
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, HMENU, WINDOW_EX_STYLE, WINDOW_STYLE, WS_CHILD, WS_EX_CONTROLPARENT, WS_GROUP,
-    WS_TABSTOP, WS_VISIBLE,
+    CreateWindowExW, HMENU, LBS_NOINTEGRALHEIGHT, LBS_NOTIFY, WINDOW_EX_STYLE, WINDOW_STYLE,
+    WS_CHILD, WS_EX_CONTROLPARENT, WS_GROUP, WS_TABSTOP, WS_VISIBLE,
 };
 use windows::core::PCWSTR;
 
 use super::dialog_helper::scale_to_dpi;
+
+/// 選択して使う LISTBOX のスタイル（`LBS_NOSEL` の読ませるだけの一覧とは別）。
+///
+/// **値を手で書かない。** `LBS_NOTIFY` が無い LISTBOX は選択が変わっても `LBN_SELCHANGE` を
+/// 親へ送らず、`WM_COMMAND` は「フォーカスが入った／外れた」（`LBN_SETFOCUS` /
+/// `LBN_KILLFOCUS`）しか届かない。#1946 の時点では 7 か所すべてが
+/// `WINDOW_STYLE(0x0100) // LBS_NOTIFY` と書いていたが、`LBS_NOTIFY` は `0x0001` で、
+/// `0x0100` は `LBS_NOINTEGRALHEIGHT` だった——**選択の通知は 1 つも出ていなかった**。
+/// それでも「行を選ぶと編集欄に載る」が動いて見えたのは、フォーカスが一覧へ入るときの
+/// `LBN_SETFOCUS` を id だけの分岐が拾っていたからで、**それ自体が #1946 の「編集中の欄が
+/// 選択行の値へ戻る」症状の実体**だった。id だけで分岐していると、通知が 1 つも来ていない
+/// ことに気付けない。
+///
+/// `LBS_NOINTEGRALHEIGHT` は**残す**。落とすと Win32 が高さを行数の倍数へ丸めるので、
+/// `LIST_H` を前提に組んである各ダイアログのレイアウト定数とずれる。
+pub const LIST_BOX_SELECTABLE: WINDOW_STYLE =
+    WINDOW_STYLE(LBS_NOTIFY as u32 | LBS_NOINTEGRALHEIGHT as u32);
 
 /// Tab 巡回に入るべきコントロールのクラス名（小文字）。
 ///

@@ -561,7 +561,7 @@ impl DialogHandler for DialogState {
         LRESULT(0)
     }
 
-    fn on_command(&mut self, window: HWND, id: i32) -> LRESULT {
+    fn on_command(&mut self, window: HWND, id: i32, _code: u32) -> LRESULT {
         match id {
             ID_AUTH_PASSWORD => Self::select_auth_method(window, AuthMethod::Password),
             ID_AUTH_KEY => Self::select_auth_method(window, AuthMethod::PrivateKey),

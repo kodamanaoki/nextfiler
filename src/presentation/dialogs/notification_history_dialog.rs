@@ -229,7 +229,7 @@ impl DialogHandler for DialogState {
         LRESULT(0)
     }
 
-    fn on_command(&mut self, window: HWND, ctrl_id: i32) -> LRESULT {
+    fn on_command(&mut self, window: HWND, ctrl_id: i32, _code: u32) -> LRESULT {
         // `Esc` は `IDCANCEL`、`Enter` は `IDOK`（[`ID_BTN_CLOSE`] の doc を参照）。
         // 読むだけの画面なのでどちらも閉じるだけ。
         if ctrl_id == ID_BTN_CLOSE || ctrl_id == id::ID_OK {

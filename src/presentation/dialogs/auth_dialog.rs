@@ -95,7 +95,7 @@ impl DialogHandler for AuthDialogState {
         LRESULT(0)
     }
 
-    fn on_command(&mut self, _window: HWND, id: i32) -> LRESULT {
+    fn on_command(&mut self, _window: HWND, id: i32, _code: u32) -> LRESULT {
         if id == ID_CANCEL {
             self.cancelled = true;
             DialogHelper::restore_parent_and_close(self.window);
