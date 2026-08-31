@@ -144,7 +144,8 @@ impl FolderCompareController {
         } = request;
 
         // --- 2. モーダル中: `WindowState` の借用はゼロ ---
-        let criteria = dialog_service.show_folder_compare_dialog(window, &other_path, initial, font);
+        let criteria =
+            dialog_service.show_folder_compare_dialog(window, &other_path, initial, font);
 
         // --- 3. 閉じた後: 取り直してから続きをやる ---
         let Some(state) = (unsafe { popup_host::state_of(window) }) else {

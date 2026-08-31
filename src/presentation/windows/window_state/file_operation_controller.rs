@@ -1232,7 +1232,13 @@ mod tests {
         dialog_service.push_delete_confirm_result(true);
 
         with_modal_pump(&mut state, |s, w| {
-            FileOperationController::handle_delete_paths_with_fs(s, vec![(PathBuf::from("C:\\dup\\a.txt"), "a.txt".to_string())], scanned_fs, w, false)
+            FileOperationController::handle_delete_paths_with_fs(
+                s,
+                vec![(PathBuf::from("C:\\dup\\a.txt"), "a.txt".to_string())],
+                scanned_fs,
+                w,
+                false,
+            )
         });
 
         assert!(
@@ -1273,7 +1279,9 @@ mod tests {
         let (mut state, dialog_service) = read_only_pane_with_selection();
         dialog_service.push_create_dir_result(Some(("newdir", false)));
 
-        with_modal_pump(&mut state, |_, w| FileOperationController::handle_create_dir(w));
+        with_modal_pump(&mut state, |_, w| {
+            FileOperationController::handle_create_dir(w)
+        });
 
         assert!(
             dialog_service.input_calls.lock().unwrap().is_empty(),
@@ -1346,17 +1354,20 @@ mod tests {
     /// `needs_writable_and_list_target`（メニューの可否）が同じ規則であることも併せて押さえる。
     #[test]
     fn the_move_checkbox_is_offered_only_for_a_list_selection() {
-
         // 一覧に選択がある → 提示する（初期チェックは無し）。
         let (mut state, dialog_service) = pane_with_selection_for_create_dir();
         dialog_service.push_create_dir_result(None);
-        with_modal_pump(&mut state, |_, w| FileOperationController::handle_create_dir(w));
+        with_modal_pump(&mut state, |_, w| {
+            FileOperationController::handle_create_dir(w)
+        });
         assert_eq!(move_checkbox_calls(&dialog_service), [(true, false)]);
 
         // 専用コマンド（#1340 の提案）→ 最初からチェックが入る。
         let (mut state, dialog_service) = pane_with_selection_for_create_dir();
         dialog_service.push_create_dir_result(None);
-        with_modal_pump(&mut state, |_, w| FileOperationController::handle_create_dir_with_selection(w));
+        with_modal_pump(&mut state, |_, w| {
+            FileOperationController::handle_create_dir_with_selection(w)
+        });
         assert_eq!(move_checkbox_calls(&dialog_service), [(true, true)]);
 
         // ツリーにフォーカス → 提示しない（専用コマンドから開いてもチェックは入らない）。
@@ -1371,14 +1382,18 @@ mod tests {
             "ツリーの対象が空では検査にならない（`selection_operation_entries` がここを読む）"
         );
         dialog_service.push_create_dir_result(None);
-        with_modal_pump(&mut state, |_, w| FileOperationController::handle_create_dir_with_selection(w));
+        with_modal_pump(&mut state, |_, w| {
+            FileOperationController::handle_create_dir_with_selection(w)
+        });
         assert_eq!(move_checkbox_calls(&dialog_service), [(false, false)]);
 
         // 選択が空 → 提示しない。
         let (mut state, dialog_service, _fs) = setup_test_state();
         state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
         dialog_service.push_create_dir_result(None);
-        with_modal_pump(&mut state, |_, w| FileOperationController::handle_create_dir(w));
+        with_modal_pump(&mut state, |_, w| {
+            FileOperationController::handle_create_dir(w)
+        });
         assert_eq!(move_checkbox_calls(&dialog_service), [(false, false)]);
     }
 
@@ -1435,7 +1450,9 @@ mod tests {
         let (mut state, dialog_service) = pane_with_selection_for_create_dir();
         dialog_service.push_create_dir_result(Some(("newdir", true)));
 
-        with_modal_pump(&mut state, |_, w| FileOperationController::handle_create_dir(w));
+        with_modal_pump(&mut state, |_, w| {
+            FileOperationController::handle_create_dir(w)
+        });
 
         let pending = state
             .ui
@@ -1456,7 +1473,9 @@ mod tests {
         // チェックを入れなければ控えない。
         let (mut state, dialog_service) = pane_with_selection_for_create_dir();
         dialog_service.push_create_dir_result(Some(("newdir", false)));
-        with_modal_pump(&mut state, |_, w| FileOperationController::handle_create_dir(w));
+        with_modal_pump(&mut state, |_, w| {
+            FileOperationController::handle_create_dir(w)
+        });
         assert!(state.ui.pending_move_into_new_dir.is_empty());
     }
 
@@ -1471,7 +1490,9 @@ mod tests {
 
         let (mut state, dialog_service) = pane_with_selection_for_create_dir();
         dialog_service.push_create_dir_result(Some(("newdir", true)));
-        with_modal_pump(&mut state, |_, w| FileOperationController::handle_create_dir(w));
+        with_modal_pump(&mut state, |_, w| {
+            FileOperationController::handle_create_dir(w)
+        });
         let job_id = *state
             .ui
             .pending_move_into_new_dir
@@ -1524,7 +1545,9 @@ mod tests {
 
         let (mut state, dialog_service) = pane_with_selection_for_create_dir();
         dialog_service.push_create_dir_result(Some(("newdir", true)));
-        with_modal_pump(&mut state, |_, w| FileOperationController::handle_create_dir(w));
+        with_modal_pump(&mut state, |_, w| {
+            FileOperationController::handle_create_dir(w)
+        });
         let job_id = *state.ui.pending_move_into_new_dir.keys().next().unwrap();
 
         FileOperationController::handle_file_op_complete(
@@ -1560,7 +1583,9 @@ mod tests {
 
         let (mut state, dialog_service) = pane_with_selection_for_create_dir();
         dialog_service.push_create_dir_result(Some(("newdir", true)));
-        with_modal_pump(&mut state, |_, w| FileOperationController::handle_create_dir(w));
+        with_modal_pump(&mut state, |_, w| {
+            FileOperationController::handle_create_dir(w)
+        });
         let job_id = *state.ui.pending_move_into_new_dir.keys().next().unwrap();
 
         FileOperationController::handle_file_op_complete(
@@ -1603,7 +1628,9 @@ mod tests {
         // 選択中の `C:\sub` と同じ名前 → 宛先が選択項目自身になる。
         dialog_service.push_create_dir_result(Some(("sub", true)));
 
-        with_modal_pump(&mut state, |_, w| FileOperationController::handle_create_dir(w));
+        with_modal_pump(&mut state, |_, w| {
+            FileOperationController::handle_create_dir(w)
+        });
 
         assert!(
             state.ui.pending_move_into_new_dir.is_empty(),
@@ -1724,7 +1751,9 @@ mod tests {
                 enter_created,
             )));
 
-            with_modal_pump(&mut state, |_, w| FileOperationController::handle_create_dir(w));
+            with_modal_pump(&mut state, |_, w| {
+                FileOperationController::handle_create_dir(w)
+            });
             let job_id = submitted_job(&state);
             complete_create(&mut state, job_id, reported, succeeded);
 
@@ -1811,7 +1840,9 @@ mod tests {
             let (mut state, dialog_service) = pane_with_selection_for_create_dir();
             let listings = attach_capturing_job_manager(&mut state);
             dialog_service.push_create_dir_result_entering(Some((TYPED_NAME, false, true)));
-            with_modal_pump(&mut state, |_, w| FileOperationController::handle_create_dir(w));
+            with_modal_pump(&mut state, |_, w| {
+                FileOperationController::handle_create_dir(w)
+            });
             let job_id = submitted_job(&state);
             assert!(
                 !state.ui.pending_enter_created_dir.is_empty(),
@@ -1877,7 +1908,9 @@ mod tests {
                 state.services.config_repository = Some(config_store.clone());
 
                 dialog_service.push_create_dir_result_entering(Some((TYPED_NAME, false, chosen)));
-                with_modal_pump(&mut state, |_, w| FileOperationController::handle_create_dir(w));
+                with_modal_pump(&mut state, |_, w| {
+                    FileOperationController::handle_create_dir(w)
+                });
 
                 assert_eq!(
                     dialog_service
@@ -1911,7 +1944,9 @@ mod tests {
             state.services.config_repository = Some(config_store.clone());
             dialog_service.push_create_dir_result(None);
 
-            with_modal_pump(&mut state, |_, w| FileOperationController::handle_create_dir(w));
+            with_modal_pump(&mut state, |_, w| {
+                FileOperationController::handle_create_dir(w)
+            });
 
             assert!(
                 config_store.load().last_create_dir_enter_created(),
@@ -3087,7 +3122,6 @@ mod tests {
         use crate::tests::mocks::service_mock::CapturingFileOperationNotifier;
 
         let (mut state, dialog_service, fs) = setup_test_state();
-        let window = HWND(std::ptr::null_mut());
 
         // 前回は 7z を選んだ、という状態から始める。
         let config_store = Arc::new(RecordingConfigStore::new());
@@ -3187,7 +3221,6 @@ mod tests {
         use crate::tests::mocks::service_mock::CapturingFileOperationNotifier;
 
         let (mut state, dialog_service, fs) = setup_test_state();
-        let window = HWND(std::ptr::null_mut());
 
         // 前回の選択（`remembered`）から始める。
         let config_store = Arc::new(RecordingConfigStore::new());
@@ -3264,7 +3297,6 @@ mod tests {
         use crate::tests::mocks::service_mock::CapturingFileOperationNotifier;
 
         let (mut state, dialog_service, fs) = setup_test_state();
-        let window = HWND(std::ptr::null_mut());
 
         let notifier = Arc::new(CapturingFileOperationNotifier::new());
         state.services.file_operation_notifier = notifier.clone();
@@ -3411,7 +3443,6 @@ mod tests {
 
         for typed in ["BACKUP.ZIP", "backup.zip", "Backup.Zip"] {
             let (mut state, dialog_service, fs) = setup_test_state();
-            let window = HWND(std::ptr::null_mut());
 
             state.services.job_manager = Some(crate::application::job_manager::JobManager::new(
                 state.services.file_operation_notifier.clone(),
@@ -3455,7 +3486,6 @@ mod tests {
 
         for typed in ["backup.tar", "backup.tar.gz", "backup.txz"] {
             let (mut state, dialog_service, fs) = setup_test_state();
-            let window = HWND(std::ptr::null_mut());
 
             let config_store = Arc::new(RecordingConfigStore::new());
             state.services.config_repository = Some(config_store.clone());
@@ -3504,7 +3534,6 @@ mod tests {
             ("secret.7z", ArchiveFormat::SevenZ),
         ] {
             let (mut state, dialog_service, fs) = setup_test_state();
-            let window = HWND(std::ptr::null_mut());
 
             let notifier = Arc::new(CapturingFileOperationNotifier::new());
             state.services.file_operation_notifier = notifier.clone();
@@ -3553,7 +3582,6 @@ mod tests {
         use crate::tests::mocks::service_mock::CapturingFileOperationNotifier;
 
         let (mut state, dialog_service, fs) = setup_test_state();
-        let window = HWND(std::ptr::null_mut());
 
         let notifier = Arc::new(CapturingFileOperationNotifier::new());
         state.services.file_operation_notifier = notifier.clone();
@@ -3591,7 +3619,6 @@ mod tests {
         use crate::tests::mocks::service_mock::CapturingFileOperationNotifier;
 
         let (mut state, dialog_service, fs) = setup_test_state();
-        let window = HWND(std::ptr::null_mut());
 
         let notifier = Arc::new(CapturingFileOperationNotifier::new());
         state.services.file_operation_notifier = notifier.clone();
@@ -3669,7 +3696,6 @@ mod tests {
         use crate::tests::mocks::service_mock::CapturingFileOperationNotifier;
 
         let (mut state, dialog_service, fs) = setup_test_state();
-        let window = HWND(std::ptr::null_mut());
 
         let notifier = Arc::new(CapturingFileOperationNotifier::new());
         state.services.file_operation_notifier = notifier.clone();
@@ -3719,7 +3745,6 @@ mod tests {
         use crate::tests::mocks::service_mock::CapturingFileOperationNotifier;
 
         let (mut state, dialog_service, fs) = setup_test_state();
-        let window = HWND(std::ptr::null_mut());
 
         let notifier = Arc::new(CapturingFileOperationNotifier::new());
         state.services.file_operation_notifier = notifier.clone();
@@ -3776,7 +3801,6 @@ mod tests {
         use crate::tests::mocks::service_mock::CapturingFileOperationNotifier;
 
         let (mut state, dialog_service, fs) = setup_test_state();
-        let window = HWND(std::ptr::null_mut());
 
         let config_store = Arc::new(RecordingConfigStore::new());
         state.services.config_repository = Some(config_store.clone());
@@ -3832,7 +3856,6 @@ mod tests {
         use crate::tests::mocks::service_mock::CapturingFileOperationNotifier;
 
         let (mut state, dialog_service, _fs) = setup_test_state();
-        let window = HWND(std::ptr::null_mut());
 
         let config_store = Arc::new(RecordingConfigStore::new());
         {
@@ -3884,7 +3907,6 @@ mod tests {
         use crate::presentation::windows::window_state::pane_test_support::RecordingConfigStore;
 
         let (mut state, dialog_service, _fs) = setup_test_state();
-        let window = HWND(std::ptr::null_mut());
 
         let config_store = Arc::new(RecordingConfigStore::new());
         {
@@ -3923,7 +3945,6 @@ mod tests {
     #[test]
     fn compress_default_name_does_not_collide_with_the_selection() {
         let (mut state, dialog_service, _fs) = setup_test_state();
-        let window = HWND(std::ptr::null_mut());
 
         let pane = &mut state.ui.pane_manager.panes[0];
         pane.active_tab_mut().list_view = Some(single_selected_lv("backup.zip", "C:\\backup.zip"));
@@ -3951,7 +3972,6 @@ mod tests {
     #[test]
     fn compress_default_name_skips_suffixes_taken_by_other_selected_items() {
         let (mut state, dialog_service, _fs) = setup_test_state();
-        let window = HWND(std::ptr::null_mut());
 
         let pane = &mut state.ui.pane_manager.panes[0];
         pane.active_tab_mut().list_view = Some(multi_selected_lv(&[
@@ -3981,7 +4001,6 @@ mod tests {
         use crate::presentation::windows::window_state::pane_test_support::RecordingConfigStore;
 
         let (mut state, dialog_service, fs) = setup_test_state();
-        let window = HWND(std::ptr::null_mut());
 
         let config_store = Arc::new(RecordingConfigStore::new());
         state.services.config_repository = Some(config_store.clone());
@@ -4081,7 +4100,6 @@ mod tests {
         let data: Vec<u8> = (0u8..=255).cycle().take(2500).collect();
         let (mut state, dialog_service, fs, notifier) =
             setup_split_state("report.pdf", data.clone());
-        let window = HWND(std::ptr::null_mut());
 
         dialog_service.push_split_result(Some(("report.pdf".to_string(), "1 KB".to_string())));
 
@@ -4121,7 +4139,6 @@ mod tests {
     fn split_with_an_unreadable_size_does_not_submit_a_job() {
         let (mut state, dialog_service, fs, _notifier) =
             setup_split_state("report.pdf", vec![0u8; 10]);
-        let window = HWND(std::ptr::null_mut());
 
         dialog_service.push_split_result(Some(("report.pdf".to_string(), "たくさん".to_string())));
 
@@ -4138,7 +4155,6 @@ mod tests {
     fn join_defaults_the_output_name_to_the_stripped_base() {
         let (mut state, dialog_service, _fs, _notifier) =
             setup_split_state("report.pdf.001", vec![0u8; 10]);
-        let window = HWND(std::ptr::null_mut());
 
         dialog_service.push_input_result(None);
 
@@ -4188,7 +4204,6 @@ mod tests {
     fn join_on_a_non_part_name_never_opens_the_dialog() {
         let (mut state, dialog_service, fs, _notifier) =
             setup_split_state("report.pdf", vec![0u8; 10]);
-        let window = HWND(std::ptr::null_mut());
 
         with_modal_pump(&mut state, |s, w| {
             FileOperationController::handle_join_files(s, w)

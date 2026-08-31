@@ -1777,16 +1777,19 @@ impl FileOperationController {
         permanent: bool,
     ) {
         // --- 1. 開く前 ---
-        let Some((h_font, dialog_service)) = (unsafe { popup_host::state_of(window) }).map(|state| {
-            (
-                state.ui.theme_state.h_font.unwrap_or_default(),
-                state.services.dialog_service.clone(),
-            )
-        }) else {
+        let Some((h_font, dialog_service)) =
+            (unsafe { popup_host::state_of(window) }).map(|state| {
+                (
+                    state.ui.theme_state.h_font.unwrap_or_default(),
+                    state.services.dialog_service.clone(),
+                )
+            })
+        else {
             return;
         };
         // --- 2. モーダル中: 借用ゼロ ---
-        let confirmed = dialog_service.show_delete_confirm_dialog(window, &names, h_font, permanent);
+        let confirmed =
+            dialog_service.show_delete_confirm_dialog(window, &names, h_font, permanent);
         // --- 3. 閉じた後 ---
         let Some(state) = (unsafe { popup_host::state_of(window) }) else {
             return;
@@ -2111,8 +2114,8 @@ impl FileOperationController {
         fs: std::sync::Arc<dyn crate::domain::FileSystem>,
     ) {
         // --- 1. 開く前 ---
-        let Some(ctx) =
-            (unsafe { popup_host::state_of(window) }).map(|state| OperationContext::from_state(state))
+        let Some(ctx) = (unsafe { popup_host::state_of(window) })
+            .map(|state| OperationContext::from_state(state))
         else {
             return;
         };
@@ -4752,11 +4755,11 @@ impl FileOperationController {
             // 宛先は書かない——複製先は常に対象と同じフォルダーで、書いても選べる情報ではない。
             let title = crate::fl!("confirm-duplicate-title");
             let message = crate::fl!("confirm-duplicate", count = items.len().to_string());
-            return if state
-                .services
-                .dialog_service
-                .show_confirm_dialog(Some(window), &title, &message)
-            {
+            return if state.services.dialog_service.show_confirm_dialog(
+                Some(window),
+                &title,
+                &message,
+            ) {
                 DuplicateApproval::Approved(items)
             } else {
                 DuplicateApproval::Declined
@@ -4811,10 +4814,7 @@ impl FileOperationController {
             LayoutController::restore_focus(state);
             return;
         };
-        let items = vec![crate::application::job_manager::DuplicateItem {
-            new_name,
-            ..item
-        }];
+        let items = vec![crate::application::job_manager::DuplicateItem { new_name, ..item }];
         Self::submit_duplicate(state, window, items, dest_dir, fs, pane_index);
     }
 
@@ -4998,11 +4998,7 @@ impl FileOperationController {
     }
 
     /// 確定した圧縮の内容をジョブへ落とす。宛先と鍵の検査もここで行う。
-    fn submit_compress(
-        state: &mut WindowState,
-        request: CompressRequest,
-        choice: CompressChoice,
-    ) {
+    fn submit_compress(state: &mut WindowState, request: CompressRequest, choice: CompressChoice) {
         let CompressRequest {
             paths,
             selected_names,
@@ -5266,9 +5262,7 @@ impl FileOperationController {
                 sources,
                 active_idx,
                 initial_dest,
-            } => unsafe {
-                Self::open_partial_extract(window, sources, active_idx, &initial_dest)
-            },
+            } => unsafe { Self::open_partial_extract(window, sources, active_idx, &initial_dest) },
         }
     }
 
@@ -5290,12 +5284,14 @@ impl FileOperationController {
         // --- 1. 開く前 ---
         // 暗号化書庫の鍵の預かり所（#1397）。閲覧側 provider へ配ったのと同じ `Arc` をジョブへ
         // 渡すので、ここで入れた鍵はそのまま一覧・プレビューにも効く。
-        let Some((ctx, archive_password)) = (unsafe { popup_host::state_of(window) }).map(|state| {
-            (
-                OperationContext::from_state(state),
-                state.services.archive_password.clone(),
-            )
-        }) else {
+        let Some((ctx, archive_password)) =
+            (unsafe { popup_host::state_of(window) }).map(|state| {
+                (
+                    OperationContext::from_state(state),
+                    state.services.archive_password.clone(),
+                )
+            })
+        else {
             return;
         };
         // --- 2. モーダル中: 借用ゼロ ---
@@ -5651,13 +5647,7 @@ impl FileOperationController {
 
         Self::with_job_manager(state, |jm| {
             jm.request_split_file(
-                item.path,
-                active_fs,
-                dest_dir,
-                base_name,
-                item.size,
-                part_size,
-                size_text,
+                item.path, active_fs, dest_dir, base_name, item.size, part_size, size_text,
             )
         });
         LayoutController::restore_focus(state);
@@ -7160,7 +7150,7 @@ mod tests {
                 // ダイアログが呼ばれれば取り出される（＝キューが空になる）。
                 dialog_service.push_rename_result(None);
 
-                with_modal_pump(&mut state, |s, w| entry(s, w));
+                with_modal_pump(&mut state, entry);
 
                 if *entry_name == "F2" {
                     assert_eq!(
@@ -7291,7 +7281,12 @@ mod tests {
                 );
 
                 with_modal_pump(&mut state, |s, w| {
-                    FileOperationController::handle_transfer_paths(s, w, false, TransferPlacement::Flat)
+                    FileOperationController::handle_transfer_paths(
+                        s,
+                        w,
+                        false,
+                        TransferPlacement::Flat,
+                    )
                 });
 
                 assert_eq!(

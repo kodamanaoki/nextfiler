@@ -69,6 +69,10 @@ pub fn installed_state() -> Option<*mut WindowState> {
 /// 流し直せるよう、値を落とさない）。
 ///
 /// `post_app_message` がこれを先に見る。
+// `ModalDialogKind` は大きい（バリアントが対象や FS を抱える）が、`Box` に包むと
+// 捕まえない側——製品の経路——に余分な確保が 1 つ増える。返すのは「投函しなかった元の値」
+// なので、そのまま渡して呼び出し元が `PostMessageW` へ流す。
+#[allow(clippy::result_large_err)]
 pub fn capture(kind: ModalDialogKind) -> Result<(), ModalDialogKind> {
     if installed_state().is_none() {
         return Err(kind);

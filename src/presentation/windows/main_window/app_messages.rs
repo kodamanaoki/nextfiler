@@ -1558,9 +1558,9 @@ pub(crate) unsafe fn open_modal_dialog(
                 dest_dir,
                 fs,
                 pane_index,
-            } => FileOperationController::open_duplicate_name(
-                hwnd, *item, dest_dir, fs, pane_index,
-            ),
+            } => {
+                FileOperationController::open_duplicate_name(hwnd, *item, dest_dir, fs, pane_index)
+            }
             Kind::TransferDestination {
                 is_move,
                 active_index,
@@ -1616,9 +1616,7 @@ pub(crate) unsafe fn open_modal_dialog(
                 active_fs,
                 items,
                 focused,
-            } => {
-                FilePropertiesController::open_timestamp_change(hwnd, active_fs, items, focused)
-            }
+            } => FilePropertiesController::open_timestamp_change(hwnd, active_fs, items, focused),
         }
     }
 }

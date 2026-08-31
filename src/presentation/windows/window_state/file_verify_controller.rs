@@ -126,12 +126,14 @@ impl FileVerifyController {
             return;
         }
         // 区間 1。
-        let Some((h_font, dialog_service)) = (unsafe { popup_host::state_of(window) }).map(|state| {
-            (
-                state.ui.theme_state.ui_font.unwrap_or_default(),
-                state.services.dialog_service.clone(),
-            )
-        }) else {
+        let Some((h_font, dialog_service)) =
+            (unsafe { popup_host::state_of(window) }).map(|state| {
+                (
+                    state.ui.theme_state.ui_font.unwrap_or_default(),
+                    state.services.dialog_service.clone(),
+                )
+            })
+        else {
             return;
         };
         // 区間 2。

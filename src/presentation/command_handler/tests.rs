@@ -2916,7 +2916,13 @@ fn trashing_skips_the_untrashable_and_keeps_deleting_the_rest() {
     fs.set_untrashable(std::path::PathBuf::from(r"C:\test_dir\dot."));
 
     with_modal_pump(&mut setup.state, |s, w| {
-        FileOperationController::handle_delete_paths_with_fs(s, delete_targets(&["a.txt", "dot."]), fs.clone(), w, false)
+        FileOperationController::handle_delete_paths_with_fs(
+            s,
+            delete_targets(&["a.txt", "dot."]),
+            fs.clone(),
+            w,
+            false,
+        )
     });
     notifier.wait_for_completion(crate::application::job_manager::file_op::DELETE_ITEMS);
 
@@ -2965,7 +2971,13 @@ fn trashing_only_untrashable_items_never_reaches_the_confirm_dialog() {
     fs.set_untrashable(std::path::PathBuf::from(r"C:\test_dir\dot."));
 
     with_modal_pump(&mut setup.state, |s, w| {
-        FileOperationController::handle_delete_paths_with_fs(s, delete_targets(&["dot."]), fs.clone(), w, false)
+        FileOperationController::handle_delete_paths_with_fs(
+            s,
+            delete_targets(&["dot."]),
+            fs.clone(),
+            w,
+            false,
+        )
     });
 
     assert!(
@@ -3002,7 +3014,13 @@ fn permanent_delete_keeps_the_untrashable_items() {
     fs.set_untrashable(std::path::PathBuf::from(r"C:\test_dir\dot."));
 
     with_modal_pump(&mut setup.state, |s, w| {
-        FileOperationController::handle_delete_paths_with_fs(s, delete_targets(&["a.txt", "dot."]), fs.clone(), w, true)
+        FileOperationController::handle_delete_paths_with_fs(
+            s,
+            delete_targets(&["a.txt", "dot."]),
+            fs.clone(),
+            w,
+            true,
+        )
     });
     notifier.wait_for_completion(crate::application::job_manager::file_op::DELETE_ITEMS);
 
@@ -3051,7 +3069,13 @@ fn turning_off_the_delete_confirmation_deletes_without_asking() {
     let fs = setup.fs.clone();
 
     with_modal_pump(&mut setup.state, |s, w| {
-        FileOperationController::handle_delete_paths_with_fs(s, delete_targets(&["a.txt"]), fs.clone(), w, false)
+        FileOperationController::handle_delete_paths_with_fs(
+            s,
+            delete_targets(&["a.txt"]),
+            fs.clone(),
+            w,
+            false,
+        )
     });
     notifier.wait_for_completion(crate::application::job_manager::file_op::DELETE_ITEMS);
 
@@ -3091,7 +3115,13 @@ fn the_permanent_delete_confirmation_has_its_own_toggle() {
     let fs = setup.fs.clone();
 
     with_modal_pump(&mut setup.state, |s, w| {
-        FileOperationController::handle_delete_paths_with_fs(s, delete_targets(&["a.txt"]), fs.clone(), w, true)
+        FileOperationController::handle_delete_paths_with_fs(
+            s,
+            delete_targets(&["a.txt"]),
+            fs.clone(),
+            w,
+            true,
+        )
     });
     notifier.wait_for_completion(crate::application::job_manager::file_op::DELETE_ITEMS);
 

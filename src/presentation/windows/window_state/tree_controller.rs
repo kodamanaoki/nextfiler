@@ -2884,7 +2884,6 @@ mod tests {
     //! されず素通り）。
     use super::*;
     use crate::domain::archive_provider::ArchiveFileSystemFactory;
-    use crate::presentation::windows::window_state::modal_test_pump::with_modal_pump;
     use crate::domain::file_system::{FileItem, FileType};
     use crate::domain::virtual_path::VirtualPath;
     use crate::domain::watcher::FsEvent;
@@ -2892,6 +2891,7 @@ mod tests {
     use crate::presentation::theme::Theme;
     use crate::presentation::windows::window_state::UIState;
     use crate::presentation::windows::window_state::layout_state::LayoutState;
+    use crate::presentation::windows::window_state::modal_test_pump::with_modal_pump;
     use crate::presentation::windows::window_state::pane_manager::PaneManager;
     use crate::presentation::windows::window_state::pane_test_support::{
         ViewportHandle, enable_role_resolve_jobs, gd_path,
