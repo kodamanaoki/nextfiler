@@ -26,7 +26,9 @@ use windows::core::{HSTRING, w};
 
 use crate::domain::config::{AppConfig as Config, MarkPatternPresetConfig};
 use crate::domain::named_presets::{self, NamedPreset};
-use crate::presentation::dialogs::control_builder::{ControlBuilder, GroupMember};
+use crate::presentation::dialogs::control_builder::{
+    ControlBuilder, GroupMember, LIST_BOX_SELECTABLE,
+};
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 use crate::presentation::dialogs::layout_constants::LABEL_LINE_H;
 use crate::presentation::dialogs::settings_dialog::layout::scale_to_dpi as s;
@@ -44,8 +46,6 @@ pub const ID_MP_BTN_DOWN: i32 = 2308;
 pub const ID_MP_HINT: i32 = 2309;
 pub const ID_MP_SYNTAX: i32 = 2310;
 
-/// `LBS_NOTIFY`。選択が変わったことを `WM_COMMAND` で受け取るために要る。
-const LBS_NOTIFY: u32 = 0x0100;
 /// `SS_LEFT`（左寄せ・折り返しあり, #967）。
 const SS_LEFT: u32 = 0x0000;
 
@@ -138,7 +138,7 @@ pub fn create(
         .ex_style(windows::Win32::UI::WindowsAndMessaging::WINDOW_EX_STYLE(
             WS_EX_CLIENTEDGE.0,
         ))
-        .style(WS_CHILD | WS_VISIBLE | WS_VSCROLL | WINDOW_STYLE(LBS_NOTIFY))
+        .style(WS_CHILD | WS_VISIBLE | WS_VSCROLL | LIST_BOX_SELECTABLE)
         .rect(MARGIN, LIST_Y, CONTENT_W, LIST_H)
         .id(ID_MP_LISTBOX)
         .build()?;
@@ -463,6 +463,30 @@ fn set_text(hwnd: HWND, text: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **建てた一覧が本当に `LBN_SELCHANGE` を送る形になっていること（#1946）。**
+    ///
+    /// [`the_list_arm_only_runs_on_a_selection_change`] は `on_command` を直接呼ぶので、
+    /// **一覧が通知を 1 つも出さない状態でも緑になる**。実際 #1946 の実機検証まで 7 か所全部が
+    /// `LBS_NOTIFY`(0x0001) のつもりで `0x0100`(`LBS_NOINTEGRALHEIGHT`) を立てており、選択の
+    /// 通知は一度も飛んでいなかった。腕の側だけを測ってもそこは見えないので、**建てた実物の
+    /// スタイルを読む**。
+    #[test]
+    fn the_list_is_built_to_notify_on_selection() {
+        use crate::presentation::dialogs::settings_dialog::panel::test_support::PanelHost;
+        use windows::Win32::UI::WindowsAndMessaging::{GWL_STYLE, GetWindowLongPtrW, LBS_NOTIFY};
+
+        let host = PanelHost::visible();
+        create(host.container(), HFONT::default(), 96, &Config::default())
+            .expect("パターンプリセットのパネルを作れない");
+
+        let style = unsafe { GetWindowLongPtrW(host.control(ID_MP_LISTBOX), GWL_STYLE) } as u32;
+        assert!(
+            style & LBS_NOTIFY as u32 != 0,
+            "一覧に LBS_NOTIFY が立っていない。選択が変わっても LBN_SELCHANGE が飛ばないので、\
+             `code == LBN_SELCHANGE` の腕は実入力から到達不能になる（style=0x{style:08X}）"
+        );
+    }
 
     /// **一覧の腕は選択変更でだけ走ること（#1946）。**
     ///

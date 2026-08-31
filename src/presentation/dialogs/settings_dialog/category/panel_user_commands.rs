@@ -14,12 +14,13 @@ use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Gdi::HFONT;
 use windows::Win32::UI::WindowsAndMessaging::{
     GetDlgItem, LB_ADDSTRING, LB_GETCURSEL, LB_RESETCONTENT, LB_SETCURSEL, SWP_NOACTIVATE,
-    SWP_NOZORDER, SendMessageW, SetWindowPos, WINDOW_STYLE, WS_CHILD, WS_EX_CLIENTEDGE, WS_VISIBLE,
-    WS_VSCROLL,
+    SWP_NOZORDER, SendMessageW, SetWindowPos, WS_CHILD, WS_EX_CLIENTEDGE, WS_VISIBLE, WS_VSCROLL,
 };
 
 use crate::domain::config::{AppConfig as Config, UserCommandConfig};
-use crate::presentation::dialogs::control_builder::{ControlBuilder, GroupMember};
+use crate::presentation::dialogs::control_builder::{
+    ControlBuilder, GroupMember, LIST_BOX_SELECTABLE,
+};
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 use crate::presentation::dialogs::user_command_edit_dialog::UserCommandEditDialog;
 
@@ -93,7 +94,7 @@ pub fn create(
         .ex_style(windows::Win32::UI::WindowsAndMessaging::WINDOW_EX_STYLE(
             WS_EX_CLIENTEDGE.0,
         ))
-        .style(WS_CHILD | WS_VISIBLE | WS_VSCROLL | WINDOW_STYLE(0x0100)) // LBS_NOTIFY
+        .style(WS_CHILD | WS_VISIBLE | WS_VSCROLL | LIST_BOX_SELECTABLE)
         .rect(LISTBOX.0, LISTBOX.1, LISTBOX.2, LISTBOX.3)
         .id(ID_UC_LISTBOX)
         .build()?;
