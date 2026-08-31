@@ -12,12 +12,12 @@ use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::components::menu;
 use crate::presentation::components::specs::{DriveBarOperation, ListViewOperation};
 
-use crate::presentation::windows::window_state::modal_test_pump::with_modal_pump;
 use crate::presentation::windows::window_state::{FolderSyncController, PendingSync, WindowState};
 use crate::tests::mocks::{
     CallLog, CapturingListNotifier, MockDialogService, MockFactory, MockFileSystem, MockToolbar,
     PaneCapturingListNotifier,
 };
+use crate::tests::modal_pump::with_modal_pump;
 
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;

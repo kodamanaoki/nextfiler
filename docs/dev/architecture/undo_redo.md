@@ -171,7 +171,7 @@ Delete の `clean` は意味が違い、**出所 FS が 1 つか**だけを表�
 | delete | `submit_delete` → `register_forward_delete` | `ForwardDelete(PendingDelete)` | `build_delete_record` で**実際に消えた分だけ**の可逆/非可逆 `Delete` を確定（成否を問わない。出所 FS が複数なら `Opaque`。下記） |
 | 完全削除（#862） | `submit_delete(permanent = true)` | 登録しない | 文脈を持たないまま完了するので `Opaque` を積む（下記） |
 | 一括リネーム | `submit_batch_rename` → `register_forward_batch_rename` | `ForwardBatchRename(PendingBatchRename)` | `build_batch_rename_record` で**実際に改名できた分だけ**を確定（成否を問わない） |
-| 複製（#1427） | `handle_duplicate_name_resolved` → `with_job_manager_history` | `ForwardDuplicate(PendingDuplicate)` | `build_duplicate_record` で**実際に作れた分だけ**を確定（成否を問わない。1 件も無ければ積まない） |
+| 複製（#1427） | `submit_duplicate` → `with_job_manager_history` | `ForwardDuplicate(PendingDuplicate)` | `build_duplicate_record` で**実際に作れた分だけ**を確定（成否を問わない。1 件も無ければ積まない） |
 | フォルダー同期（#940） | `with_job_manager_history(None)` | 登録しない | 履歴に積まない（下記） |
 | ごみ箱の恒久削除 / ごみ箱を空にする（#1600 / #1326） | ジョブを起こさない（同期実行） | なし | 完了通知を通らないので、**呼び出し側が実績を見て**`Opaque` を積む（下記） |
 | ごみ箱からの復元（#563 / #1326） | ジョブを起こさない（同期実行） | なし | 恒久削除と同じく**呼び出し側が実績を見て**`Opaque` を積む（#1784。下記） |

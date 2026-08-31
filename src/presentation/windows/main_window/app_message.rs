@@ -567,16 +567,14 @@ pub enum ModalDialogKind {
 /// 失敗した場合のみ、ここで `Box::from_raw` により所有権を回収してリークを防ぐ。戻り値は投函成功可否。
 pub fn post_app_message(hwnd: HWND, msg: AppMessage) -> bool {
     // テストは `HWND(null)` で回るのでモーダルの投函がここで落ちる。捕まえて配送まで回す
-    // （#1942、`modal_test_pump` のモジュールコメント）。捕まえるのはこの 1 バリアントだけで、
-    // 他のメッセージは投函の成否も含めてこれまでどおり。
-    #[cfg(test)]
+    // （#1942、`crate::tests::modal_pump` のモジュールコメント）。捕まえるのはこの 1 バリアント
+    // だけで、他のメッセージは投函の成否も含めてこれまでどおり。足場が載っていなければ
+    // `capture` は受け取った値をそのまま返すので、製品では下の `PostMessageW` へ落ちる。
     let msg = match msg {
-        AppMessage::ShowModalDialog(kind) => {
-            match crate::presentation::windows::window_state::modal_test_pump::capture(kind) {
-                Ok(()) => return true,
-                Err(kind) => AppMessage::ShowModalDialog(kind),
-            }
-        }
+        AppMessage::ShowModalDialog(kind) => match crate::tests::modal_pump::capture(kind) {
+            Ok(()) => return true,
+            Err(kind) => AppMessage::ShowModalDialog(kind),
+        },
         other => other,
     };
     let ptr = Box::into_raw(Box::new(msg));

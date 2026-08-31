@@ -1586,13 +1586,13 @@ mod tests {
     use super::*;
     use crate::application::job_manager::{JobId, ListDirCompletion, ListDirPartial};
     use crate::application::navigator::{NavKind, PreparedListing};
-    use crate::presentation::windows::window_state::modal_test_pump::with_modal_pump;
     use crate::presentation::windows::window_state::pane_test_support::{
         FixedConfigStore, ViewportHandle, attach_mock_list_view, attach_mock_list_view_observed,
         attach_mock_list_view_with_viewport, attach_mock_list_view_with_viewport_and_stable_base,
         create_test_state, enable_role_resolve_jobs, icon_role_submitted, mk_item, nav_commit,
         seed_list_with_viewport, sync_status_role_submitted,
     };
+    use crate::tests::modal_pump::with_modal_pump;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
     use windows::Win32::Foundation::HWND;

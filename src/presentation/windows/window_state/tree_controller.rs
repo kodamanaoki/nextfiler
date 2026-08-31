@@ -2891,7 +2891,6 @@ mod tests {
     use crate::presentation::theme::Theme;
     use crate::presentation::windows::window_state::UIState;
     use crate::presentation::windows::window_state::layout_state::LayoutState;
-    use crate::presentation::windows::window_state::modal_test_pump::with_modal_pump;
     use crate::presentation::windows::window_state::pane_manager::PaneManager;
     use crate::presentation::windows::window_state::pane_test_support::{
         ViewportHandle, enable_role_resolve_jobs, gd_path,
@@ -2905,6 +2904,7 @@ mod tests {
         CapturingFileOperationNotifier, MockDialogService, MockFactory, MockFileSystem,
         MockTreeView, MockViewFactory,
     };
+    use crate::tests::modal_pump::with_modal_pump;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
 

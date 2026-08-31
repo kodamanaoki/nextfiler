@@ -120,16 +120,18 @@ const ALLOWED_SUBMISSIONS: [(&str, &str, &str); 8] = [
         "request_move_items",
     ),
     // 例外（複製 #1427）。宛先がカレント固定の別コマンドで、運ぶのは `(sources, dest)` では
-    // なく項目ごとの新しい名前。操作前の確認だけは投入元へ足した（#1924）。
+    // なく項目ごとの新しい名前。操作前の確認だけは投入元へ足した（#1924）。名前の入力
+    // ダイアログは投函して開くので、投入は配送先から呼ばれる `submit_duplicate` にある（#1942）。
     (
         "src/presentation/windows/window_state/file_operation_controller/operations.rs",
-        "handle_duplicate_name_resolved",
+        "submit_duplicate",
         "request_duplicate_items",
     ),
-    // 例外（フォルダーの同期 #940）。恒久的な例外と決めた（#1916）。
+    // 例外（フォルダーの同期 #940）。恒久的な例外と決めた（#1916）。プレビューは投函して
+    // 開くので、投入は配送先の `open_preview` にある（#1942）。
     (
         "src/presentation/windows/window_state/folder_sync_controller.rs",
-        "on_scan_complete",
+        "open_preview",
         "request_sync_apply",
     ),
     // 例外（Undo / Redo #560）。利用者が既に一度答えた操作の巻き戻し。

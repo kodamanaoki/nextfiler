@@ -25,8 +25,6 @@ pub mod layout_controller;
 pub mod locale_controller;
 pub mod mark_preset_menu;
 pub mod migemo_state;
-#[cfg(test)]
-pub(crate) mod modal_test_pump;
 pub mod navigation_controller;
 pub mod omnibar_controller;
 pub mod open_with_menu;

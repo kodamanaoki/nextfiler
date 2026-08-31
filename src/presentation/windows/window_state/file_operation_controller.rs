@@ -566,7 +566,6 @@ mod tests {
     use crate::domain::virtual_path::VirtualPath;
     use crate::presentation::windows::window_state::FocusedPane;
     use crate::presentation::windows::window_state::layout_state::LayoutState;
-    use crate::presentation::windows::window_state::modal_test_pump::with_modal_pump;
     use crate::presentation::windows::window_state::pane_manager::PaneManager;
     use crate::presentation::windows::window_state::search_state::SearchState;
     use crate::presentation::windows::window_state::state::{UIState, WindowServices, WindowState};
@@ -576,6 +575,7 @@ mod tests {
     use crate::tests::mocks::file_system_mock::MockFileSystem;
     use crate::tests::mocks::service_mock::MockDialogService;
     use crate::tests::mocks::ui_mock::MockViewFactory;
+    use crate::tests::modal_pump::with_modal_pump;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
 

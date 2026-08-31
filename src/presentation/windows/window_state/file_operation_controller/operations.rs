@@ -480,12 +480,15 @@ impl FileOperationController {
         // 1. **Undo / Redo の戻し転送**（`UndoController::submit_reverse` / `submit_forward`）。
         //    この設定で取り消しが止まることはない——#1448 が無人モードを戻し転送に効かせない
         //    のと同じ理由で、取り消しは利用者が既に一度答えた操作の巻き戻しにあたる。
-        // 2. **フォルダーの同期**（`FolderSyncController::on_scan_complete`）。実行内容が
+        // 2. **フォルダーの同期**（`FolderSyncController::open_preview`）。実行内容が
         //    `(sources, dest)` に落ちないので寄せられない。**恒久的な例外と決めた**（#1916）。
-        // 3. **複製**（`Self::handle_duplicate_name_resolved`）。宛先がカレント固定の別コマンド
+        // 3. **複製**（`Self::submit_duplicate`）。宛先がカレント固定の別コマンド
         //    で、`(sources, dest)` ではなく「項目ごとの新しい名前」を運ぶので寄せられない。
         //    **操作前の確認だけは投入元へ足した**（#1924）——承認は `Self::confirm_duplicate`
         //    の 1 か所で、1 件は名前入力が兼ね、複数件は `before_copy` を引く。
+        //
+        // 2 と 3 の投入がどちらも `open_*` / `submit_*` に居るのは、ダイアログを投函して開く
+        // ようにしたため（#1942）。判断（承認・門番）は投函の前に残してある。
         //
         // 2 と 3 は投入地点のコメントに理由の全文がある。
         //
@@ -5971,7 +5974,7 @@ fn volume_of(p: &std::path::Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::presentation::windows::window_state::modal_test_pump::with_modal_pump;
+    use crate::tests::modal_pump::with_modal_pump;
 
     /// ショートカット生成計画（#882, #590）の一意化。基底名は Explorer 準拠の
     /// 「`<元名> - ショートカット.lnk`」で、**既存の `.lnk`** とも **同一操作内で確定済みの分**
