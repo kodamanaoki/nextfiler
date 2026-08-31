@@ -175,7 +175,7 @@ impl SettingsPanel for SettingsTransferPanel {
         true
     }
 
-    fn on_command(&self, window: HWND, id: i32) -> bool {
+    fn on_command(&self, window: HWND, id: i32, _code: u32) -> bool {
         match id {
             ID_ST_BTN_EXPORT => {
                 settings_transfer::run_export(window);

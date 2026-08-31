@@ -172,7 +172,7 @@ impl DialogHandler for DialogState {
         LRESULT(0)
     }
 
-    fn on_command(&mut self, window: HWND, id: i32) -> LRESULT {
+    fn on_command(&mut self, window: HWND, id: i32, _code: u32) -> LRESULT {
         if id == const_id::ID_OK {
             let mut change = AttributeChange::default();
             for chk_id in CHECKBOX_IDS {

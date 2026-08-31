@@ -283,7 +283,7 @@ impl DialogHandler for DialogState {
         LRESULT(0)
     }
 
-    fn on_command(&mut self, window: HWND, id: i32) -> LRESULT {
+    fn on_command(&mut self, window: HWND, id: i32, _code: u32) -> LRESULT {
         match id {
             // 1 = IDOK (IsDialogMessageW が VK_RETURN を変換して送ってくる場合)
             ID_BTN_GO | 1 => {

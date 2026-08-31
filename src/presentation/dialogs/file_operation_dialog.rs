@@ -1211,7 +1211,7 @@ impl DialogHandler for DialogState {
         LRESULT(0)
     }
 
-    fn on_command(&mut self, window: HWND, id: i32) -> LRESULT {
+    fn on_command(&mut self, window: HWND, id: i32, _code: u32) -> LRESULT {
         use crate::presentation::constants::id as const_id;
 
         if id == const_id::ID_OK {
@@ -1280,8 +1280,10 @@ impl DialogHandler for DialogState {
 
     /// 形式コンボの選択変更を拾う（#866）。
     ///
-    /// `on_command` には通知コード（`HIWORD(wparam)`）が渡らないので、`WM_COMMAND` を
-    /// ここで先に見る。`CBN_SELCHANGE` 以外は `None` を返して通常の経路へ流す。
+    /// **通知コードは `on_command` にも届く（#1946）が、ここは `on_message` に残す**——
+    /// 名前欄には制御 id を振っておらず `LPARAM` に載る HWND でしか見分けられないため、
+    /// id と通知コードしか受け取らない `on_command` では書けない。`CBN_SELCHANGE` 以外は
+    /// `None` を返して通常の経路へ流す。
     ///
     /// **名前欄を書き換えるのは形式行だけ**。サイズ行（#868）で候補を選んでも出力名は
     /// 変わらない——サイズはパート名に現れないので、名前へ反映するものが無い。

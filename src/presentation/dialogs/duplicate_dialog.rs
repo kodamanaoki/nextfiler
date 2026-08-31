@@ -526,7 +526,7 @@ impl DialogHandler for DialogState {
         LRESULT(0)
     }
 
-    fn on_command(&mut self, window: HWND, ctrl_id: i32) -> LRESULT {
+    fn on_command(&mut self, window: HWND, ctrl_id: i32, _code: u32) -> LRESULT {
         match ctrl_id {
             ID_SELECT_EXTRAS => {
                 self.set_selection(window, &extra_row_indices(&self.rows));

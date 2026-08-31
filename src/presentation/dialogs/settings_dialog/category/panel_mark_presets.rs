@@ -17,9 +17,10 @@ use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Gdi::HFONT;
 use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetDlgItem, GetWindowTextLengthW, GetWindowTextW, LB_ADDSTRING, LB_GETCURSEL, LB_RESETCONTENT,
-    LB_SETCURSEL, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetWindowPos, SetWindowTextW,
-    WINDOW_STYLE, WS_BORDER, WS_CHILD, WS_EX_CLIENTEDGE, WS_VISIBLE, WS_VSCROLL,
+    EN_CHANGE, GetDlgItem, GetWindowTextLengthW, GetWindowTextW, LB_ADDSTRING, LB_GETCURSEL,
+    LB_RESETCONTENT, LB_SETCURSEL, LBN_SELCHANGE, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW,
+    SetWindowPos, SetWindowTextW, WINDOW_STYLE, WS_BORDER, WS_CHILD, WS_EX_CLIENTEDGE, WS_VISIBLE,
+    WS_VSCROLL,
 };
 use windows::core::{HSTRING, w};
 
@@ -276,18 +277,23 @@ impl SettingsPanel for MarkPresetsPanel {
         true
     }
 
-    /// 通知コードは届かない（[`SettingsPanel::on_command`] は id しか受け取らない）ので、
-    /// **どの通知でも同じ結果になる処理だけ**を id ごとに置く。一覧からの通知は選択行を欄へ
-    /// 写し、名前欄からの通知（`EN_CHANGE` ほか）はボタンの可否を計算し直す——どちらも
-    /// 何度実行しても結果が変わらない。
-    fn on_command(&self, _window: HWND, id: i32) -> bool {
+    /// 一覧と名前欄は**通知コードで絞る**（#1946）。id だけで分けると、一覧のフォーカスが
+    /// 出入りしただけで `load_selected_into_fields` が走って編集中の欄が選択行の値へ戻る。
+    ///
+    /// 絞るのは腕の中身だけで、id が自分のものなら通知コードによらず `true`（処理済み）を
+    /// 返す——`false` を返すと後続パネルへ id が流れる（[`SettingsPanel::on_command`] 参照）。
+    fn on_command(&self, _window: HWND, id: i32, code: u32) -> bool {
         match id {
             ID_MP_LISTBOX => {
-                self.load_selected_into_fields();
+                if code == LBN_SELCHANGE {
+                    self.load_selected_into_fields();
+                }
                 true
             }
             ID_MP_NAME_EDIT => {
-                self.apply_button_states();
+                if code == EN_CHANGE {
+                    self.apply_button_states();
+                }
                 true
             }
             ID_MP_BTN_SAVE => {

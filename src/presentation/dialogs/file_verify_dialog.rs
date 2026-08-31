@@ -37,7 +37,7 @@ use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 use windows::Win32::UI::WindowsAndMessaging::{
     EN_CHANGE, ES_AUTOHSCROLL, GetDlgItem, GetWindowTextLengthW, GetWindowTextW, SendMessageW,
-    SetWindowTextW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_COMMAND, WS_BORDER, WS_CAPTION, WS_CHILD,
+    SetWindowTextW, WINDOW_EX_STYLE, WINDOW_STYLE, WS_BORDER, WS_CAPTION, WS_CHILD,
     WS_EX_CLIENTEDGE, WS_POPUP, WS_SYSMENU, WS_VISIBLE,
 };
 use windows::core::w;
@@ -763,8 +763,15 @@ impl DialogHandler for DialogState {
         LRESULT(0)
     }
 
-    fn on_command(&mut self, window: HWND, ctrl_id: i32) -> LRESULT {
+    fn on_command(&mut self, window: HWND, ctrl_id: i32, code: u32) -> LRESULT {
         match ctrl_id {
+            // 入力のたびに照合し直す。EDIT は同じ id で `EN_SETFOCUS` 等も送ってくるので
+            // `EN_CHANGE` に絞る。
+            ID_EXPECTED_EDIT => {
+                if code == EN_CHANGE {
+                    self.refresh_verdict(window);
+                }
+            }
             // クリップボードは他プロセスに握られていると開けない。モーダル中は toast を
             // 出せないので、せめて握り潰さずログへ残す（無反応の原因を後から追える）。
             ID_COPY => {
@@ -783,26 +790,6 @@ impl DialogHandler for DialogState {
             _ => {}
         }
         LRESULT(0)
-    }
-
-    fn on_message(
-        &mut self,
-        window: HWND,
-        message: u32,
-        wparam: WPARAM,
-        _lparam: LPARAM,
-    ) -> Option<LRESULT> {
-        // 入力のたびに照合し直す。`dialog_wnd_proc` の `on_command` は通知コードを落として
-        // id だけを渡すため、`EN_CHANGE` はここで拾う（`batch_rename_dialog` と同じ）。
-        if message == WM_COMMAND {
-            let ctrl_id = (wparam.0 & 0xFFFF) as i32;
-            let notify = ((wparam.0 >> 16) & 0xFFFF) as u32;
-            if notify == EN_CHANGE && ctrl_id == ID_EXPECTED_EDIT {
-                self.refresh_verdict(window);
-                return Some(LRESULT(0));
-            }
-        }
-        None
     }
 
     fn button_area_top(&self) -> Option<i32> {

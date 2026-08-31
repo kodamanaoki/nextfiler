@@ -236,7 +236,7 @@ impl DialogHandler for SingleFileDialogState {
         LRESULT(0)
     }
 
-    fn on_command(&mut self, _window: HWND, id: i32) -> LRESULT {
+    fn on_command(&mut self, _window: HWND, id: i32, _code: u32) -> LRESULT {
         if id == CANCEL_BUTTON_ID {
             handle_cancel_click(self.item_text, self.parent, self.job_id);
         }
@@ -567,7 +567,7 @@ impl DialogHandler for MultiFileDialogState {
         LRESULT(0)
     }
 
-    fn on_command(&mut self, _window: HWND, id: i32) -> LRESULT {
+    fn on_command(&mut self, _window: HWND, id: i32, _code: u32) -> LRESULT {
         if id == CANCEL_BUTTON_ID {
             handle_cancel_click(self.item_text, self.parent, self.job_id);
         }

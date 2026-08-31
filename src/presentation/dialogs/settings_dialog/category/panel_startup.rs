@@ -260,7 +260,7 @@ impl SettingsPanel for StartupPanel {
         true
     }
 
-    fn on_command(&self, window: HWND, id: i32) -> bool {
+    fn on_command(&self, window: HWND, id: i32, _code: u32) -> bool {
         match id {
             ID_STARTUP_BTN_BROWSE => {
                 if let Some(path) = DialogHelper::browse_for_folder(window) {
@@ -320,6 +320,7 @@ mod tests {
     use crate::domain::config::WindowConfig;
     use crate::presentation::dialogs::settings_dialog::panel::test_support::PanelHost;
     use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+    use windows::Win32::UI::WindowsAndMessaging::BN_CLICKED;
 
     fn config_with(startup_location: Option<&str>, startup_folder: Option<&str>) -> Config {
         Config {
@@ -548,7 +549,7 @@ mod tests {
                 Some(LPARAM(0)),
             );
         }
-        assert!(panel.on_command(host.container(), ID_STARTUP_RADIO_FOLDER));
+        assert!(panel.on_command(host.container(), ID_STARTUP_RADIO_FOLDER, BN_CLICKED));
         assert!(
             unsafe { IsWindowEnabled(edit) }.as_bool(),
             "固定フォルダーを選んでも入力欄が無効のまま"
@@ -568,7 +569,7 @@ mod tests {
                 Some(LPARAM(0)),
             );
         }
-        assert!(panel.on_command(host.container(), ID_STARTUP_RADIO_RESTORE));
+        assert!(panel.on_command(host.container(), ID_STARTUP_RADIO_RESTORE, BN_CLICKED));
         assert!(
             !unsafe { IsWindowEnabled(edit) }.as_bool(),
             "復元へ戻しても入力欄が有効のまま"

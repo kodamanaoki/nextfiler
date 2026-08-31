@@ -453,7 +453,7 @@ impl DialogHandler for DialogState {
         LRESULT(0)
     }
 
-    fn on_command(&mut self, window: HWND, id: i32) -> LRESULT {
+    fn on_command(&mut self, window: HWND, id: i32, _code: u32) -> LRESULT {
         // `Esc` は `IsDialogMessageW` が `IDCANCEL`（= `ID_CANCEL`）として届ける。
         if id == id::ID_CANCEL {
             DialogHelper::restore_parent_and_close(window);

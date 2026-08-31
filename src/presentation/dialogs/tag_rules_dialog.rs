@@ -32,10 +32,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{SetFocus, VK_ESCAPE};
 use windows::Win32::UI::WindowsAndMessaging::{
     BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL,
     CBS_DROPDOWNLIST, ES_AUTOHSCROLL, GetDlgItem, GetWindowTextLengthW, GetWindowTextW,
-    LB_ADDSTRING, LB_GETCURSEL, LB_RESETCONTENT, LB_SETCURSEL, MB_ICONWARNING, MB_OK, MB_OKCANCEL,
-    MESSAGEBOX_RESULT, MessageBoxW, SendMessageW, SetWindowTextW, WINDOW_EX_STYLE, WINDOW_STYLE,
-    WM_KEYDOWN, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE, WS_POPUP, WS_SYSMENU,
-    WS_VISIBLE, WS_VSCROLL,
+    LB_ADDSTRING, LB_GETCURSEL, LB_RESETCONTENT, LB_SETCURSEL, LBN_SELCHANGE, MB_ICONWARNING,
+    MB_OK, MB_OKCANCEL, MESSAGEBOX_RESULT, MessageBoxW, SendMessageW, SetWindowTextW,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_KEYDOWN, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE,
+    WS_POPUP, WS_SYSMENU, WS_VISIBLE, WS_VSCROLL,
 };
 use windows::core::{HSTRING, w};
 
@@ -513,10 +513,15 @@ impl DialogHandler for DialogState {
         None
     }
 
-    fn on_command(&mut self, window: HWND, id: i32) -> LRESULT {
+    fn on_command(&mut self, window: HWND, id: i32, code: u32) -> LRESULT {
         match id {
             ID_LISTBOX => {
-                if let Some(index) = Self::selected_index(window) {
+                // 拾うのは選択変更だけ。絞らないと `LBN_KILLFOCUS` でも欄が書き戻り、
+                // 入力欄へ値を流し込んでから「追加」を押しても選択中ルールの値が
+                // 登録される（#1946）。
+                if code == LBN_SELCHANGE
+                    && let Some(index) = Self::selected_index(window)
+                {
                     self.load_fields(window, index);
                 }
             }

@@ -43,8 +43,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CB_RESETCONTENT, CB_SETCURSEL, CBN_EDITCHANGE, CBN_SELCHANGE, CBN_SELENDOK, CBS_DROPDOWN,
     EN_CHANGE, ES_AUTOHSCROLL, ES_NUMBER, GetDlgItem, GetWindowTextLengthW, GetWindowTextW,
     SW_HIDE, SW_SHOW, SendMessageW, SetWindowTextW, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE,
-    WM_COMMAND, WM_NOTIFY, WS_BORDER, WS_CAPTION, WS_CHILD, WS_POPUP, WS_SYSMENU, WS_VISIBLE,
-    WS_VSCROLL,
+    WM_NOTIFY, WS_BORDER, WS_CAPTION, WS_CHILD, WS_POPUP, WS_SYSMENU, WS_VISIBLE, WS_VSCROLL,
 };
 use windows::core::w;
 
@@ -1929,13 +1928,47 @@ impl DialogHandler for DialogState {
         LRESULT(0)
     }
 
-    fn on_command(&mut self, window: HWND, id_val: i32) -> LRESULT {
+    fn on_command(&mut self, window: HWND, id_val: i32, code: u32) -> LRESULT {
         match id_val {
             // オートラジオ/チェックは通知前に状態が反転済み。実際の状態を読んでから
             // 組み立てるので、通知が重複しても結果は変わらない。
             v if TOGGLE_IDS.contains(&v) => {
                 self.refresh_preview(window);
             }
+            // 入力のたびにプランを再計算してプレビューを更新する。EDIT は同じ id で
+            // `EN_SETFOCUS` 等も送ってくるので `EN_CHANGE` に絞る。
+            v if EDIT_IDS.contains(&v) => {
+                if code == EN_CHANGE {
+                    self.refresh_preview(window);
+                }
+            }
+            // プリセットのコンボ（#1452）。**通知コードで分ける**——分けないと候補の選択と
+            // 名前の打鍵が同じ 1 つのイベントに見える。
+            ID_PRESET_COMBO => match code {
+                // 候補を選んだ: そのプリセットを呼び出す。
+                //
+                // **`CBN_SELCHANGE` だけでは足りない。** これは選択が「変わった」ときにしか
+                // 飛ばないので、呼び出した後に欄を手でいじってから同じ項目を選び直す
+                // ——つまり「元に戻したい」という一番自然な操作——で何も起きない。
+                // 利用者からは、名前は出ているのに戻らないようにしか見えない。
+                // 選択の確定そのものを表す `CBN_SELENDOK` も同じ経路へ通す。両方届いても
+                // [`apply_preset`](DialogState::apply_preset) は同じ値を書くだけなので
+                // 二重に効いても結果は変わらない。**取り消し（Esc）で飛ぶ
+                // `CBN_SELENDCANCEL` / `CBN_CLOSEUP` は拾わない**——そちらで拾うと、
+                // 選ぶのをやめただけで編集中の値が消える。
+                CBN_SELCHANGE | CBN_SELENDOK => {
+                    if let Some(index) = preset_combo_selection(window) {
+                        self.apply_preset(window, index);
+                    } else {
+                        self.refresh_preset_buttons(window);
+                    }
+                }
+                // 名前を打った: 呼び出しはせず、ボタンの有効/無効だけ追随させる。
+                CBN_EDITCHANGE => {
+                    self.refresh_preset_buttons(window);
+                }
+                _ => {}
+            },
             ID_PRESET_SAVE => {
                 self.on_preset_save(window);
             }
@@ -1974,54 +2007,11 @@ impl DialogHandler for DialogState {
 
     fn on_message(
         &mut self,
-        window: HWND,
+        _window: HWND,
         message: u32,
-        wparam: WPARAM,
+        _wparam: WPARAM,
         lparam: LPARAM,
     ) -> Option<LRESULT> {
-        // 入力のたびにプランを再計算してプレビューを更新する。`dialog_wnd_proc` の
-        // `on_command` は通知コードを落として id だけを渡すため、EN_CHANGE はここで拾う。
-        if message == WM_COMMAND {
-            let ctrl_id = (wparam.0 & 0xFFFF) as i32;
-            let notify = ((wparam.0 >> 16) & 0xFFFF) as u32;
-            if notify == EN_CHANGE && EDIT_IDS.contains(&ctrl_id) {
-                self.refresh_preview(window);
-                return Some(LRESULT(0));
-            }
-            // プリセットのコンボ（#1452）。**通知コードで分けてここで畳む**——`on_command` は
-            // 通知コードを落として id だけを渡すので、そちらへ流すと候補の選択と名前の打鍵が
-            // 同じ 1 つのイベントに見える。
-            if ctrl_id == ID_PRESET_COMBO {
-                match notify {
-                    // 候補を選んだ: そのプリセットを呼び出す。
-                    //
-                    // **`CBN_SELCHANGE` だけでは足りない。** これは選択が「変わった」ときにしか
-                    // 飛ばないので、呼び出した後に欄を手でいじってから同じ項目を選び直す
-                    // ——つまり「元に戻したい」という一番自然な操作——で何も起きない。
-                    // 利用者からは、名前は出ているのに戻らないようにしか見えない。
-                    // 選択の確定そのものを表す `CBN_SELENDOK` も同じ経路へ通す。両方届いても
-                    // [`apply_preset`](DialogState::apply_preset) は同じ値を書くだけなので
-                    // 二重に効いても結果は変わらない。**取り消し（Esc）で飛ぶ
-                    // `CBN_SELENDCANCEL` / `CBN_CLOSEUP` は拾わない**——そちらで拾うと、
-                    // 選ぶのをやめただけで編集中の値が消える。
-                    CBN_SELCHANGE | CBN_SELENDOK => {
-                        if let Some(index) = preset_combo_selection(window) {
-                            self.apply_preset(window, index);
-                        } else {
-                            self.refresh_preset_buttons(window);
-                        }
-                        return Some(LRESULT(0));
-                    }
-                    // 名前を打った: 呼び出しはせず、ボタンの有効/無効だけ追随させる。
-                    CBN_EDITCHANGE => {
-                        self.refresh_preset_buttons(window);
-                        return Some(LRESULT(0));
-                    }
-                    _ => {}
-                }
-            }
-            return None;
-        }
         if message == WM_NOTIFY {
             let hdr = unsafe { &*(lparam.0 as *const NMHDR) };
             if hdr.idFrom == ID_LISTVIEW as usize && hdr.code == NM_CUSTOMDRAW {

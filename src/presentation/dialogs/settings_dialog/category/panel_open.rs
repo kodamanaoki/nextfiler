@@ -348,7 +348,7 @@ impl SettingsPanel for OpenPanel {
         true
     }
 
-    fn on_command(&self, window: HWND, id: i32) -> bool {
+    fn on_command(&self, window: HWND, id: i32, _code: u32) -> bool {
         match id {
             ID_OPEN_BTN_RULE_ADD => self.handle_add(window),
             ID_OPEN_BTN_RULE_EDIT => self.handle_edit(window),

@@ -480,7 +480,7 @@ impl DialogHandler for DialogState {
         LRESULT(0)
     }
 
-    fn on_command(&mut self, window: HWND, id: i32) -> LRESULT {
+    fn on_command(&mut self, window: HWND, id: i32, _code: u32) -> LRESULT {
         match id {
             ID_ANON => {
                 let anon = Self::is_checked(window, ID_ANON);

@@ -163,7 +163,7 @@ impl SettingsPanel for BookmarkPanel {
         true
     }
 
-    fn on_command(&self, window: HWND, id: i32) -> bool {
+    fn on_command(&self, window: HWND, id: i32, _code: u32) -> bool {
         match id {
             ID_BM_BTN_ADD => {
                 handle_add(window, self.listbox, &self.manager);

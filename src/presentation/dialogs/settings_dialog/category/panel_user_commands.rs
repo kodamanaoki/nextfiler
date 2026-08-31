@@ -303,7 +303,7 @@ impl SettingsPanel for UserCommandsPanel {
         true
     }
 
-    fn on_command(&self, window: HWND, id: i32) -> bool {
+    fn on_command(&self, window: HWND, id: i32, _code: u32) -> bool {
         match id {
             ID_UC_BTN_ADD => self.handle_add(window),
             ID_UC_BTN_EDIT => self.handle_edit(window),

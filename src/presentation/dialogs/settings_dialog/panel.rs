@@ -34,7 +34,18 @@ pub trait SettingsPanel {
 
     /// WM_COMMAND を処理したら `true` を返す（未処理なら `false`）。
     /// ボタン等を持つパネル（登録フォルダー・ビューアー）でのみオーバーライドする。
-    fn on_command(&self, _window: HWND, _id: i32) -> bool {
+    ///
+    /// `code` は通知コード（`wParam` の HIWORD）。パネル内の `WM_COMMAND` は
+    /// [`forwards_commands`](Self::forwards_commands) のサブクラスが `wparam` ごと本体へ
+    /// 転送するため、ここまで元の通知コードが届く。**一覧・コンボ・入力欄の id を拾う腕は
+    /// 必ずこれで絞ること**——絞らないと `LBN_SETFOCUS` / `LBN_KILLFOCUS` のような、
+    /// 選択変更以外の理由で飛ぶ通知でも同じ腕が走る（#1946）。
+    ///
+    /// **絞るのは腕の中身であって腕そのものではない。** 通知コードが合わないときに
+    /// `false`（未処理）を返すと、その id が後続パネルの `on_command` へ流れてしまい、
+    /// パネル間で id が重なったときに別パネルを誤って起こす。id が自分のものなら
+    /// `true` を返し、副作用の側を `code` で門番する。
+    fn on_command(&self, _window: HWND, _id: i32, _code: u32) -> bool {
         false
     }
 
