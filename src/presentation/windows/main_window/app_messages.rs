@@ -794,6 +794,7 @@ pub unsafe fn handle(
                 Kind::About => ViewHandler::open_about(hwnd),
                 Kind::NotificationHistory => open_notification_history(hwnd, state_ptr),
                 Kind::TagManage => TagController::open_manage(hwnd),
+                Kind::TagRules => TagController::open_rules(hwnd),
                 Kind::GoTo => KeyboardHandler::open_goto(hwnd),
                 Kind::SmbConnect {
                     server,

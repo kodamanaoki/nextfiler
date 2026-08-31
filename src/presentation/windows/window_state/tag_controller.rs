@@ -405,19 +405,57 @@ impl TagController {
         }
     }
 
-    /// 自動付与ルールの編集ダイアログを開く（#1455）。
+    /// 自動付与ルールの編集ダイアログを要求する（#1455）。
     ///
-    /// ルールの反映はダイアログ側が [`TagManager::set_rules`](crate::application::tag_manager::TagManager::set_rules)
-    /// で済ませているので、ここが担うのは保存と再描画だけ——付け外しと同じ
+    /// **ここでは開かず投函する**（#1940 / #1948）。[`Self::handle_manage_tags`] と同じ理由で、
+    /// この関数は `&mut WindowState` を握っており、ダイアログのモーダルループはその借用と
+    /// 重なる。開くのは [`Self::open_rules`]。タグが無効なら投函しない。
+    pub fn handle_tag_rules(state: &mut WindowState, window: HWND) {
+        use crate::presentation::windows::main_window::app_message::{
+            AppMessage, ModalDialogKind, post_app_message,
+        };
+
+        if state.ui.tags.store().is_none() {
+            return;
+        }
+        post_app_message(
+            window,
+            AppMessage::ShowModalDialog(ModalDialogKind::TagRules),
+        );
+    }
+
+    /// 自動付与ルールの編集ダイアログを開く（[`ModalDialogKind::TagRules`] の配送先, #1948）。
+    ///
+    /// 借用の割り方は [`Self::open_manage`] と同じ 3 区間。ルールの反映はダイアログ側が
+    /// [`TagManager::set_rules`](crate::application::tag_manager::TagManager::set_rules) で
+    /// 済ませているので、区間 3 が担うのは保存と再描画だけ——付け外しと同じ
     /// [`persist_and_refresh`](Self::persist_and_refresh) を通す。ルールは行の見え方を変える
     /// ので、一覧の再描画まで含めて 1 か所に寄せてある。
-    pub fn handle_tag_rules(state: &mut WindowState, window: HWND) {
-        let Some(store) = state.ui.tags.store().cloned() else {
+    ///
+    /// [`ModalDialogKind::TagRules`]: crate::presentation::windows::main_window::app_message::ModalDialogKind::TagRules
+    ///
+    /// # Safety
+    ///
+    /// `window` はメインウィンドウで、UI スレッドから呼ぶこと。
+    pub unsafe fn open_rules(window: HWND) {
+        use crate::presentation::windows::window_state::popup_host;
+
+        // 区間 1。
+        let Some((store, h_font)) = (unsafe { popup_host::state_of(window) }).and_then(|state| {
+            Some((
+                state.ui.tags.store().cloned()?,
+                state.ui.theme_state.h_font.unwrap_or_default(),
+            ))
+        }) else {
             return;
         };
-        let h_font = state.ui.theme_state.h_font.unwrap_or_default();
+        // 区間 2。
         let changed = crate::presentation::dialogs::tag_rules_dialog::show(window, &store, h_font);
-        if changed {
+        if !changed {
+            return;
+        }
+        // 区間 3。窓が壊れていれば取り直しで止まる。
+        if let Some(state) = unsafe { popup_host::state_of(window) } {
             Self::persist_and_refresh(state);
         }
     }
