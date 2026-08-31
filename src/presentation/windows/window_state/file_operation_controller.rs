@@ -257,7 +257,7 @@ impl FileOperationController {
         if let Some(pending) = scanned
             && result.is_ok()
         {
-            super::FolderSyncController::on_scan_complete(state, window, pending);
+            super::FolderSyncController::on_scan_complete(window, pending);
         }
 
         // ファイル検証（#643）の計算が終わっていれば結果を出す。同期プレビューと同じく
@@ -267,7 +267,7 @@ impl FileOperationController {
         if let Some(pending) = hashed
             && result.is_ok()
         {
-            super::FileVerifyController::on_hash_complete(state, window, pending);
+            super::FileVerifyController::on_hash_complete(window, pending);
         }
 
         // 転送で運ばれなかった項目があれば一覧を出す（#1904）。進捗ダイアログを閉じた**後**
@@ -294,7 +294,7 @@ impl FileOperationController {
         if let Some(pending) = duplicates
             && result.is_ok()
         {
-            super::DuplicateFinderController::on_scan_complete(state, window, pending);
+            super::DuplicateFinderController::on_scan_complete(window, pending);
         }
 
         // 作成に成功したときだけ、控えておいた選択項目をその中へ移動する（#1412）。失敗・
@@ -562,6 +562,7 @@ mod tests {
     use crate::domain::virtual_path::VirtualPath;
     use crate::presentation::windows::window_state::FocusedPane;
     use crate::presentation::windows::window_state::layout_state::LayoutState;
+    use crate::presentation::windows::window_state::modal_test_pump::with_modal_pump;
     use crate::presentation::windows::window_state::pane_manager::PaneManager;
     use crate::presentation::windows::window_state::search_state::SearchState;
     use crate::presentation::windows::window_state::state::{UIState, WindowServices, WindowState};
@@ -1259,7 +1260,7 @@ mod tests {
         let (mut state, dialog_service) = read_only_pane_with_selection();
         dialog_service.push_create_dir_result(Some(("newdir", false)));
 
-        FileOperationController::handle_create_dir(&mut state, HWND(std::ptr::null_mut()));
+        with_modal_pump(&mut state, |_, w| FileOperationController::handle_create_dir(w));
 
         assert!(
             dialog_service.input_calls.lock().unwrap().is_empty(),
@@ -1332,18 +1333,17 @@ mod tests {
     /// `needs_writable_and_list_target`（メニューの可否）が同じ規則であることも併せて押さえる。
     #[test]
     fn the_move_checkbox_is_offered_only_for_a_list_selection() {
-        let window = HWND(std::ptr::null_mut());
 
         // 一覧に選択がある → 提示する（初期チェックは無し）。
         let (mut state, dialog_service) = pane_with_selection_for_create_dir();
         dialog_service.push_create_dir_result(None);
-        FileOperationController::handle_create_dir(&mut state, window);
+        with_modal_pump(&mut state, |_, w| FileOperationController::handle_create_dir(w));
         assert_eq!(move_checkbox_calls(&dialog_service), [(true, false)]);
 
         // 専用コマンド（#1340 の提案）→ 最初からチェックが入る。
         let (mut state, dialog_service) = pane_with_selection_for_create_dir();
         dialog_service.push_create_dir_result(None);
-        FileOperationController::handle_create_dir_with_selection(&mut state, window);
+        with_modal_pump(&mut state, |_, w| FileOperationController::handle_create_dir_with_selection(w));
         assert_eq!(move_checkbox_calls(&dialog_service), [(true, true)]);
 
         // ツリーにフォーカス → 提示しない（専用コマンドから開いてもチェックは入らない）。
@@ -1358,14 +1358,14 @@ mod tests {
             "ツリーの対象が空では検査にならない（`selection_operation_entries` がここを読む）"
         );
         dialog_service.push_create_dir_result(None);
-        FileOperationController::handle_create_dir_with_selection(&mut state, window);
+        with_modal_pump(&mut state, |_, w| FileOperationController::handle_create_dir_with_selection(w));
         assert_eq!(move_checkbox_calls(&dialog_service), [(false, false)]);
 
         // 選択が空 → 提示しない。
         let (mut state, dialog_service, _fs) = setup_test_state();
         state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
         dialog_service.push_create_dir_result(None);
-        FileOperationController::handle_create_dir(&mut state, window);
+        with_modal_pump(&mut state, |_, w| FileOperationController::handle_create_dir(w));
         assert_eq!(move_checkbox_calls(&dialog_service), [(false, false)]);
     }
 
@@ -1422,7 +1422,7 @@ mod tests {
         let (mut state, dialog_service) = pane_with_selection_for_create_dir();
         dialog_service.push_create_dir_result(Some(("newdir", true)));
 
-        FileOperationController::handle_create_dir(&mut state, HWND(std::ptr::null_mut()));
+        with_modal_pump(&mut state, |_, w| FileOperationController::handle_create_dir(w));
 
         let pending = state
             .ui
@@ -1443,7 +1443,7 @@ mod tests {
         // チェックを入れなければ控えない。
         let (mut state, dialog_service) = pane_with_selection_for_create_dir();
         dialog_service.push_create_dir_result(Some(("newdir", false)));
-        FileOperationController::handle_create_dir(&mut state, HWND(std::ptr::null_mut()));
+        with_modal_pump(&mut state, |_, w| FileOperationController::handle_create_dir(w));
         assert!(state.ui.pending_move_into_new_dir.is_empty());
     }
 
@@ -1458,7 +1458,7 @@ mod tests {
 
         let (mut state, dialog_service) = pane_with_selection_for_create_dir();
         dialog_service.push_create_dir_result(Some(("newdir", true)));
-        FileOperationController::handle_create_dir(&mut state, HWND(std::ptr::null_mut()));
+        with_modal_pump(&mut state, |_, w| FileOperationController::handle_create_dir(w));
         let job_id = *state
             .ui
             .pending_move_into_new_dir
@@ -1511,7 +1511,7 @@ mod tests {
 
         let (mut state, dialog_service) = pane_with_selection_for_create_dir();
         dialog_service.push_create_dir_result(Some(("newdir", true)));
-        FileOperationController::handle_create_dir(&mut state, HWND(std::ptr::null_mut()));
+        with_modal_pump(&mut state, |_, w| FileOperationController::handle_create_dir(w));
         let job_id = *state.ui.pending_move_into_new_dir.keys().next().unwrap();
 
         FileOperationController::handle_file_op_complete(
@@ -1547,7 +1547,7 @@ mod tests {
 
         let (mut state, dialog_service) = pane_with_selection_for_create_dir();
         dialog_service.push_create_dir_result(Some(("newdir", true)));
-        FileOperationController::handle_create_dir(&mut state, HWND(std::ptr::null_mut()));
+        with_modal_pump(&mut state, |_, w| FileOperationController::handle_create_dir(w));
         let job_id = *state.ui.pending_move_into_new_dir.keys().next().unwrap();
 
         FileOperationController::handle_file_op_complete(
@@ -1590,7 +1590,7 @@ mod tests {
         // 選択中の `C:\sub` と同じ名前 → 宛先が選択項目自身になる。
         dialog_service.push_create_dir_result(Some(("sub", true)));
 
-        FileOperationController::handle_create_dir(&mut state, HWND(std::ptr::null_mut()));
+        with_modal_pump(&mut state, |_, w| FileOperationController::handle_create_dir(w));
 
         assert!(
             state.ui.pending_move_into_new_dir.is_empty(),
@@ -1711,7 +1711,7 @@ mod tests {
                 enter_created,
             )));
 
-            FileOperationController::handle_create_dir(&mut state, HWND(std::ptr::null_mut()));
+            with_modal_pump(&mut state, |_, w| FileOperationController::handle_create_dir(w));
             let job_id = submitted_job(&state);
             complete_create(&mut state, job_id, reported, succeeded);
 
@@ -1798,7 +1798,7 @@ mod tests {
             let (mut state, dialog_service) = pane_with_selection_for_create_dir();
             let listings = attach_capturing_job_manager(&mut state);
             dialog_service.push_create_dir_result_entering(Some((TYPED_NAME, false, true)));
-            FileOperationController::handle_create_dir(&mut state, HWND(std::ptr::null_mut()));
+            with_modal_pump(&mut state, |_, w| FileOperationController::handle_create_dir(w));
             let job_id = submitted_job(&state);
             assert!(
                 !state.ui.pending_enter_created_dir.is_empty(),
@@ -1864,7 +1864,7 @@ mod tests {
                 state.services.config_repository = Some(config_store.clone());
 
                 dialog_service.push_create_dir_result_entering(Some((TYPED_NAME, false, chosen)));
-                FileOperationController::handle_create_dir(&mut state, HWND(std::ptr::null_mut()));
+                with_modal_pump(&mut state, |_, w| FileOperationController::handle_create_dir(w));
 
                 assert_eq!(
                     dialog_service
@@ -1898,7 +1898,7 @@ mod tests {
             state.services.config_repository = Some(config_store.clone());
             dialog_service.push_create_dir_result(None);
 
-            FileOperationController::handle_create_dir(&mut state, HWND(std::ptr::null_mut()));
+            with_modal_pump(&mut state, |_, w| FileOperationController::handle_create_dir(w));
 
             assert!(
                 config_store.load().last_create_dir_enter_created(),
@@ -2334,7 +2334,9 @@ mod tests {
 
         state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
 
-        FileOperationController::handle_transfer_to_registered_folder(&mut state, window, false);
+        with_modal_pump(&mut state, |s, w| {
+            FileOperationController::handle_transfer_to_registered_folder(s, w, false)
+        });
 
         assert_eq!(state.ui.processing_tasks_count, 0);
     }
@@ -2349,7 +2351,9 @@ mod tests {
         state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
 
         // 登録フォルダーが空のまま呼び出す
-        FileOperationController::handle_transfer_to_registered_folder(&mut state, window, false);
+        with_modal_pump(&mut state, |s, w| {
+            FileOperationController::handle_transfer_to_registered_folder(s, w, false)
+        });
 
         assert_eq!(state.ui.processing_tasks_count, 0);
     }
@@ -2371,7 +2375,9 @@ mod tests {
         // ダイアログでキャンセル（None を返す）
         dialog_service.push_registered_folder_result((None, false));
 
-        FileOperationController::handle_transfer_to_registered_folder(&mut state, window, false);
+        with_modal_pump(&mut state, |s, w| {
+            FileOperationController::handle_transfer_to_registered_folder(s, w, false)
+        });
 
         assert_eq!(state.ui.processing_tasks_count, 0);
     }
@@ -2396,7 +2402,9 @@ mod tests {
 
         dialog_service.push_registered_folder_result((Some("D:\\dest".to_string()), false));
 
-        FileOperationController::handle_transfer_to_registered_folder(&mut state, window, false);
+        with_modal_pump(&mut state, |s, w| {
+            FileOperationController::handle_transfer_to_registered_folder(s, w, false)
+        });
 
         assert_eq!(state.ui.processing_tasks_count, 1);
     }
@@ -2421,7 +2429,9 @@ mod tests {
 
         dialog_service.push_registered_folder_result((Some("D:\\dest".to_string()), false));
 
-        FileOperationController::handle_transfer_to_registered_folder(&mut state, window, true);
+        with_modal_pump(&mut state, |s, w| {
+            FileOperationController::handle_transfer_to_registered_folder(s, w, true)
+        });
 
         assert_eq!(state.ui.processing_tasks_count, 1);
     }

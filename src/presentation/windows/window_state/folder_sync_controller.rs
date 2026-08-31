@@ -12,12 +12,15 @@
 //!
 //! [`on_scan_complete`]: FolderSyncController::on_scan_complete
 
-use super::{FileOperationController, WindowState};
+use super::{FileOperationController, WindowState, popup_host};
 use crate::application::folder_sync::{SyncScan, paths_overlap};
 use crate::domain::FileSystem;
 use crate::domain::file_system::is_same_filesystem;
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::components::toast_notification::ToastOptions;
+use crate::presentation::windows::main_window::app_message::{
+    AppMessage, ModalDialogKind, post_app_message,
+};
 use std::sync::{Arc, Mutex};
 use windows::Win32::Foundation::HWND;
 
@@ -118,16 +121,48 @@ impl FolderSyncController {
         }
     }
 
-    /// 走査ジョブ（#940）の完了で、集まった差分をプレビューし、承認されたら実行を投入する。
+    /// 走査ジョブ（#940）の完了を受け、差分のプレビューを投函する。
     ///
     /// 呼び出し側（`FileOperationController`）が進捗ダイアログを閉じたあとに呼ぶ。閉じる前に
     /// 呼ぶと、走査の進捗ダイアログの上にプレビューが重なる。
-    pub fn on_scan_complete(state: &mut WindowState, window: HWND, pending: PendingSync) {
+    ///
+    /// **ここでは開かず投函する**（#1942）。呼び出し元は `&mut WindowState` を握っており、
+    /// プレビューのモーダルループはその借用と重なる——`&mut WindowState` を引数から外した
+    /// だけでは閉じないので、開く場所ごと [`Self::open_preview`] へ移してある。走査の結果は
+    /// 完了時点で確定しているので、`pending` をそのまま連れていく。
+    pub fn on_scan_complete(window: HWND, pending: PendingSync) {
+        post_app_message(
+            window,
+            AppMessage::ShowModalDialog(ModalDialogKind::SyncPreview {
+                pending: Box::new(pending),
+            }),
+        );
+    }
+
+    /// 同期プレビューを開き、承認されたら実行を投入する
+    /// （[`ModalDialogKind::SyncPreview`] の配送先, #1942）。
+    ///
+    /// 借用は 3 区間（`popup_host` と同じ形）:
+    /// 1. **開く前**——モードの初期値とフォントを**値で**取る（差分ゼロならここで畳む）。
+    /// 2. **モーダル中**——借用ゼロ。
+    /// 3. **閉じた後**——取り直して、承認されたプランを実行へ投入する。
+    ///
+    /// [`ModalDialogKind::SyncPreview`]: crate::presentation::windows::main_window::app_message::ModalDialogKind::SyncPreview
+    ///
+    /// # Safety
+    ///
+    /// `window` はメインウィンドウで、UI スレッドから呼ぶこと。
+    pub unsafe fn open_preview(window: HWND, pending: PendingSync) {
         let scan = pending
             .collected
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
+
+        // --- 1. 開く前: 必要な値を取り出して借用を閉じる ---
+        let Some(state) = (unsafe { popup_host::state_of(window) }) else {
+            return;
+        };
         // 差分ゼロでプレビューを出すと、空の一覧を閉じるだけの操作になる。結果は toast で返す。
         //
         // ただし読めなかったフォルダーがあるなら「差分はありません」で終えてはいけない。
@@ -139,18 +174,25 @@ impl FolderSyncController {
             }
             return;
         }
-
         let initial = state.ui.ui_components.sync_mode.unwrap_or_default();
         let h_font = state.ui.theme_state.ui_font.unwrap_or_default();
         let dialog_service = state.services.dialog_service.clone();
-        let Some(plan) = dialog_service.show_sync_preview_dialog(
+
+        // --- 2. モーダル中: `WindowState` の借用はゼロ ---
+        let plan = dialog_service.show_sync_preview_dialog(
             window,
             scan,
             &pending.source_root.address_bar_path(),
             &pending.target_root.address_bar_path(),
             initial,
             h_font,
-        ) else {
+        );
+
+        // --- 3. 閉じた後: 取り直してから続きをやる ---
+        let Some(state) = (unsafe { popup_host::state_of(window) }) else {
+            return;
+        };
+        let Some(plan) = plan else {
             return;
         };
         // 選んだモードはセッション内で覚え、次回の初期値にする（同じモードで別フォルダーを

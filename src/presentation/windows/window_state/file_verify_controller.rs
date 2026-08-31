@@ -13,7 +13,7 @@
 //!
 //! [`on_hash_complete`]: FileVerifyController::on_hash_complete
 
-use super::{FileOperationController, WindowState};
+use super::{FileOperationController, WindowState, popup_host};
 use crate::application::file_hash::{FileHashEntry, HashAlgorithm, HashTarget};
 use crate::application::file_signature::SignatureVerifier;
 use crate::domain::FileSystem;
@@ -21,6 +21,9 @@ use crate::domain::file_system::FileType;
 use crate::domain::virtual_path::VirtualPath;
 use crate::infrastructure::authenticode::AuthenticodeVerifier;
 use crate::presentation::components::toast_notification::ToastOptions;
+use crate::presentation::windows::main_window::app_message::{
+    AppMessage, ModalDialogKind, post_app_message,
+};
 use crate::presentation::windows::window_state::layout_controller::LayoutController;
 use std::sync::{Arc, Mutex};
 use windows::Win32::Foundation::HWND;
@@ -82,11 +85,36 @@ impl FileVerifyController {
         }
     }
 
-    /// 計算ジョブの完了で結果ダイアログを出す。
+    /// 計算ジョブの完了を受け、結果ダイアログを投函する。
     ///
     /// 呼び出し側（`FileOperationController`）が進捗ダイアログを閉じたあとに呼ぶ。閉じる前に
     /// 呼ぶと計算の進捗ダイアログの上に結果が重なる（#940 と同じ）。
-    pub fn on_hash_complete(state: &mut WindowState, window: HWND, pending: PendingVerify) {
+    ///
+    /// **ここでは開かず投函する**（#1942）。呼び出し元は `&mut WindowState` を握っており、
+    /// ダイアログのモーダルループはその借用と重なる。結果は完了時点で確定しているので、
+    /// `pending` をそのまま連れていく。
+    pub fn on_hash_complete(window: HWND, pending: PendingVerify) {
+        post_app_message(
+            window,
+            AppMessage::ShowModalDialog(ModalDialogKind::FileVerify {
+                pending: Box::new(pending),
+            }),
+        );
+    }
+
+    /// 検証結果を出す（[`ModalDialogKind::FileVerify`] の配送先, #1942）。
+    ///
+    /// 借用は 3 区間（`popup_host` と同じ形）:
+    /// 1. **開く前**——フォントとサービスを**値で**取る。
+    /// 2. **モーダル中**——借用ゼロ。
+    /// 3. **閉じた後**——取り直してフォーカスを戻す（持ち帰る結果は無い）。
+    ///
+    /// [`ModalDialogKind::FileVerify`]: crate::presentation::windows::main_window::app_message::ModalDialogKind::FileVerify
+    ///
+    /// # Safety
+    ///
+    /// `window` はメインウィンドウで、UI スレッドから呼ぶこと。
+    pub unsafe fn open_result(window: HWND, pending: PendingVerify) {
         let entries = pending
             .collected
             .lock()
@@ -97,10 +125,21 @@ impl FileVerifyController {
         if entries.is_empty() {
             return;
         }
-        let h_font = state.ui.theme_state.ui_font.unwrap_or_default();
-        let dialog_service = state.services.dialog_service.clone();
+        // 区間 1。
+        let Some((h_font, dialog_service)) = (unsafe { popup_host::state_of(window) }).map(|state| {
+            (
+                state.ui.theme_state.ui_font.unwrap_or_default(),
+                state.services.dialog_service.clone(),
+            )
+        }) else {
+            return;
+        };
+        // 区間 2。
         dialog_service.show_file_verify_dialog(window, entries, pending.signature_checked, h_font);
-        LayoutController::restore_focus(state);
+        // 区間 3。
+        if let Some(state) = unsafe { popup_host::state_of(window) } {
+            LayoutController::restore_focus(state);
+        }
     }
 
     /// 署名検証器を作る（対象がローカルのときだけ）。

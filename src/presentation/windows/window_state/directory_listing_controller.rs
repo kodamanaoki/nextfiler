@@ -1,5 +1,6 @@
 use super::WindowState;
 use super::file_operation_controller::FileOperationController;
+use super::popup_host;
 use super::tab::SelectionRestore;
 use super::{DirWatcherController, RolesController, StatusUiController};
 use crate::application::item_model::{FileItemModel, ItemModel, SortRole};
@@ -9,7 +10,29 @@ use crate::domain::error::AppError;
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::itemviews::item_list_view::ViewPlaceholder;
 use crate::presentation::panels::PanelHost;
+use crate::presentation::windows::main_window::app_message::{
+    AppMessage, ModalDialogKind, post_app_message,
+};
 use windows::Win32::Foundation::HWND;
+
+/// 書庫の鍵を尋ねる前（区間 0）に確定させた材料（#1942）。
+///
+/// **失敗したエラーごと連れていく。** 入力を中断されたら「尋ねなかったとき」と同じ失敗の
+/// 見せ方へ落とす必要があり、そこは `AppError` を要る（[`DirectoryListingController::report_listing_failure`]）。
+pub struct ArchivePasswordRequest {
+    /// 鍵を預ける先（ネストの外側までさかのぼった実体の書庫）。
+    archive: std::path::PathBuf,
+    /// ダイアログに出す書庫のファイル名。
+    archive_name: String,
+    /// 「尋ねた答えが違った」側の文言にするか。
+    retry: bool,
+    pane_idx: usize,
+    tab_idx: usize,
+    /// 鍵が入ったら開き直す先。
+    requested_path: VirtualPath,
+    /// 中断されたときに見せる失敗。
+    error: AppError,
+}
 
 /// 一覧モデルへ差す行装飾器（#887 の拡張点）一式。
 ///
@@ -728,10 +751,17 @@ impl DirectoryListingController {
         }
     }
 
-    /// 暗号化書庫を開けなかった列挙に対し、鍵を尋ねて**同じ場所へ 1 度だけ**開き直す（#1397）。
+    /// 暗号化書庫を鍵なしで開けなかった列挙に対し、鍵を尋ねる**唯一の場所**（#1397）。
     ///
-    /// 開き直しを起こせたら `true`（呼び出し側はエラー表示へ進まない）。対象の書庫を決められ
-    /// なかった・利用者が中断した場合は `false` を返し、従来どおりのエラー表示へ落ちる。
+    /// 開き直しを起こしたなら `Ok(())`（呼び出し元はエラー表示へ進まない）。対象の書庫に
+    /// たどり着けなかったときは `Err` で受け取ったエラーをそのまま返し、従来どおりの
+    /// エラー表示へ落とす。
+    /// 鍵を尋ねるべきなら、プロンプトを**投函して** `Ok(())`。尋ねないなら `Err(e)` で
+    /// エラーをそのまま返す（呼び出し元が通常の失敗として処理する）。
+    ///
+    /// **ここでは開かない**（#1942）。呼び出し元（[`Self::handle_list_dir_complete`]）は
+    /// `&mut WindowState` を握っており、プロンプトのモーダルループはその借用と重なる。
+    /// 開くのは [`Self::open_archive_password`]。
     ///
     /// # 通る鍵か分かる前に預ける
     ///
@@ -752,26 +782,24 @@ impl DirectoryListingController {
     /// アクティブタブ**で、失敗した `tab_idx` を指定して投げ直す入口は無い（PR#1649 レビュー P2）。
     /// タブ A で暗号化書庫を開き、列挙中にタブ B へ切り替えると、A の失敗で出したプロンプトの
     /// 答えで **B が A の行き先へ飛ぶ**。鍵は預かるので、そのタブへ戻って開き直せば効く。
-    fn ask_and_retry_with_password(
+    fn begin_password_prompt(
         state: &mut WindowState,
         window: HWND,
         pane_idx: usize,
         tab_idx: usize,
         requested_path: &VirtualPath,
-        error: &AppError,
-    ) -> bool {
-        use crate::presentation::windows::window_state::{
-            ArchiveEncodingController, NavigationController,
-        };
+        error: AppError,
+    ) -> Result<(), AppError> {
+        use crate::presentation::windows::window_state::ArchiveEncodingController;
 
         let VirtualPath::Archive { archive_path, .. } = requested_path else {
-            return false;
+            return Err(error);
         };
         if state.ui.pane_manager.panes[pane_idx].active_tab_index != tab_idx {
-            return false;
+            return Err(error);
         }
         let Some(archive) = ArchiveEncodingController::root_archive(archive_path) else {
-            return false;
+            return Err(error);
         };
 
         // 「まだ尋ねていない」と「尋ねた答えが違った」で文言を変える。同じ文言のまま出し直すと、
@@ -786,28 +814,155 @@ impl DirectoryListingController {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        // h_font に null を渡すとダイアログ側が既定フォント（Body 14px）を作る。
-        let Some(password) = state.services.dialog_service.show_archive_password_dialog(
+        post_app_message(
+            window,
+            AppMessage::ShowModalDialog(ModalDialogKind::ArchivePassword {
+                request: Box::new(ArchivePasswordRequest {
+                    archive,
+                    archive_name,
+                    retry,
+                    pane_idx,
+                    tab_idx,
+                    requested_path: requested_path.clone(),
+                    error,
+                }),
+            }),
+        );
+        Ok(())
+    }
+
+    /// 書庫の鍵を尋ね、入力されたら開き直す（[`ModalDialogKind::ArchivePassword`] の配送先,
+    /// #1942）。
+    ///
+    /// 借用は 3 区間（`popup_host` と同じ形）:
+    /// 1. **開く前**——ダイアログサービスを**値で**取る。
+    /// 2. **モーダル中**——借用ゼロ。
+    /// 3. **閉じた後**——取り直して、鍵を預けて開き直す。**中断されたら、尋ねなかったときと
+    ///    同じ失敗の見せ方へ落とす**（`error` を連れてきているのはこのため。プレースホルダーを
+    ///    立てずに戻ると「読み込み中」のまま固まる, #897）。
+    ///
+    /// [`ModalDialogKind::ArchivePassword`]: crate::presentation::windows::main_window::app_message::ModalDialogKind::ArchivePassword
+    ///
+    /// # Safety
+    ///
+    /// `window` はメインウィンドウで、UI スレッドから呼ぶこと。
+    pub(crate) unsafe fn open_archive_password(window: HWND, request: ArchivePasswordRequest) {
+        use crate::presentation::windows::window_state::NavigationController;
+
+        let ArchivePasswordRequest {
+            archive,
+            archive_name,
+            retry,
+            pane_idx,
+            tab_idx,
+            requested_path,
+            error,
+        } = request;
+
+        // 区間 1。
+        let Some(dialog_service) = (unsafe { popup_host::state_of(window) })
+            .map(|state| state.services.dialog_service.clone())
+        else {
+            return;
+        };
+        // 区間 2。h_font に null を渡すとダイアログ側が既定フォント（Body 14px）を作る。
+        let password = dialog_service.show_archive_password_dialog(
             window,
             &archive_name,
             retry,
             windows::Win32::Graphics::Gdi::HFONT(std::ptr::null_mut()),
-        ) else {
-            return false;
+        );
+        // 区間 3。
+        let Some(state) = (unsafe { popup_host::state_of(window) }) else {
+            return;
         };
-
+        let Some(password) = password else {
+            Self::report_listing_failure(state, window, pane_idx, tab_idx, &requested_path, error);
+            return;
+        };
         state
             .services
             .archive_password
             .set(&archive, Some(password));
-        NavigationController::navigate_to_path(
-            state,
-            window,
-            pane_idx,
-            requested_path.clone(),
-            None,
+        NavigationController::navigate_to_path(state, window, pane_idx, requested_path, None);
+    }
+
+    /// 列挙の失敗を画面へ出す（#552 / #897 / #1310）。
+    ///
+    /// [`Self::handle_list_dir_complete`] の失敗分岐そのもの。書庫の鍵を尋ねて中断されたときも
+    /// ここへ落とす（[`Self::open_archive_password`]）ので、**尋ねた場合と尋ねなかった場合で
+    /// 見え方が変わらない**。
+    fn report_listing_failure(
+        state: &mut WindowState,
+        window: HWND,
+        pane_idx: usize,
+        tab_idx: usize,
+        requested_path: &VirtualPath,
+        e: AppError,
+    ) {
+        // 列挙失敗が「表示中ローカルフォルダー自身の消失」由来なら、エラーダイアログを
+        // 出さず最寄りの祖先へフォールバックする (#552)。BackSpace で削除済み親へ移動
+        // しようとしたケース等。それ以外（権限・ネットワーク等で表示元は健在）は従来
+        // どおりエラー表示する。
+        if DirWatcherController::handle_self_deletion(state, window, pane_idx) {
+            return;
+        }
+        // #897: 「読み込み中」のまま固まらないよう、失敗の事実と要因をビューへ渡す。
+        // ただし出すのは**失敗した列挙がそのタブの表示中パスのものだったとき**だけ
+        // （新規タブで開いた直後・表示中フォルダーの再列挙が失敗した場合）。別の場所へ
+        // 移ろうとして失敗したケースでは navigator をコミットしないので表示中の一覧は
+        // 健在で、そこへエラーを重ねると「見えているフォルダーが壊れた」と誤解させる。
+        // 実害のある取り違えなので、パス一致を条件にする。同定は config 層と同じ
+        // canonical URL で行う（`VirtualPath` の直接比較はドライブ相対表記などで
+        // 取りこぼす, #958）。
+        let displays_failed_path = state.ui.pane_manager.panes[pane_idx].tabs[tab_idx]
+            .navigator
+            .get_current_path()
+            .to_canonical_url()
+            == requested_path.to_canonical_url();
+
+        // 監視を持たない FS（クラウド・接続型）で、表示中フォルダー自身の列挙が
+        // 「確かに無い」で失敗したとき (#1310)。上のローカル経路と同じく祖先へ移るが、
+        // 祖先探索がサービスへの往復になるため判定ごと背景へ出す（その場で畳める
+        // `handle_self_deletion` には乗らない）。通信断・認証切れは `Unknown` に倒れて
+        // ここへ来ないので、従来どおりエラーになる。
+        //
+        // **エラー通知を伏せるのは確認を起こせたときだけ。** 起こせなかった（既に確認中・
+        // ルート表示など）のに黙ると、失敗が何処にも出ないまま「読み込み中」で固まる。
+        let probing_self_deletion = displays_failed_path
+            && crate::presentation::utils::presence_from_app_error(&e).is_missing()
+            && DirWatcherController::begin_existence_probe(state, window, pane_idx);
+
+        let tab = &state.ui.pane_manager.panes[pane_idx].tabs[tab_idx];
+        let placeholder = if displays_failed_path {
+            // 解決済みの文字列ではなくキーと引数を渡す（#1652）。プレースホルダーは
+            // 再描画のたびに読まれるので、ここで解決すると言語切り替えに追随しない。
+            ViewPlaceholder::Error {
+                key: e.message_key(),
+                args: e.message_args(),
+            }
+        } else {
+            // 移動失敗。表示は元のフォルダーのままなので、その確定状態へ戻す。
+            placeholder_for_displayed(tab)
+        };
+        if let Some(lv) = &tab.list_view {
+            lv.set_placeholder(placeholder);
+        }
+        // 自己削除の確認中でも**プレースホルダーは立てたまま**にする（伏せるのは通知だけ）。
+        // 「読み込み中」に差し替えると、確認が健在・判定不能に転んだとき——例えば列挙は
+        // 404 でも直後の `get_item` が通ってしまった場合——回転し続けて終わる。祖先へ移れば
+        // その列挙が畳むので、出るのは一瞬。
+        if probing_self_deletion {
+            return;
+        }
+        let title = crate::fl!("error-title-default");
+        crate::presentation::error_notification::ErrorPresenter::notify(
+            state.services.dialog_service.as_ref(),
+            state.ui.toast_manager.as_mut(),
+            Some(window),
+            &title,
+            &e,
         );
-        true
     }
 
     /// `AppMessage::ListDirComplete` を受けて、対象タブに列挙結果を反映する。
@@ -870,95 +1025,41 @@ impl DirectoryListingController {
         let prepared = match result {
             Ok(p) => p,
             Err(AppError::OperationCancelled) => return,
-            // 暗号化書庫を鍵なし（または違う鍵）で開こうとした（#1397）。**ここは利用者が
-            // 開こうとした結果が届く唯一の合流点**なので、プロンプトを出して開き直す。
-            // provider 側で尋ねないのはこの経路があるからで、あちらで尋ねるとプレビューや
-            // 内容検索の走査からもモーダルが飛び出す。
-            //
-            // 判定は [`AppError::root_cause`] 越しに行う（#1802）。前回終了時に開いていた
-            // 書庫内のタブは、FS を解決できないまま復元されうる——ネストした内側書庫は外側の
-            // 鍵が要るので `resolve` の時点で `ArchivePasswordRequired` になり、それが埋め草
-            // （`UnresolvedFileSystem`）に包まれて届く。包んだまま照合すると**鍵を尋ねずに
-            // エラーで終わる**。
-            Err(ref e)
-                if matches!(
+            Err(e) => {
+                // 暗号化書庫を鍵なし（または違う鍵）で開こうとした（#1397）。**ここは利用者が
+                // 開こうとした結果が届く唯一の合流点**なので、プロンプトを出して開き直す。
+                // provider 側で尋ねないのはこの経路があるからで、あちらで尋ねるとプレビューや
+                // 内容検索の走査からもモーダルが飛び出す。
+                //
+                // 判定は [`AppError::root_cause`] 越しに行う（#1802）。前回終了時に開いていた
+                // 書庫内のタブは、FS を解決できないまま復元されうる——ネストした内側書庫は外側の
+                // 鍵が要るので `resolve` の時点で `ArchivePasswordRequired` になり、それが埋め草
+                // （`UnresolvedFileSystem`）に包まれて届く。包んだまま照合すると**鍵を尋ねずに
+                // エラーで終わる**。
+                //
+                // プロンプトは**投函**する（#1942）。ここは `&mut WindowState` を握った文脈で、
+                // モーダルループを回すとその借用と再入が重なる。中断された場合に見えるものが
+                // 変わらないよう、`e` は投函へ載せて配送先から下の
+                // [`Self::report_listing_failure`] へ戻す。
+                let e = if matches!(
                     e.root_cause(),
                     AppError::ArchivePasswordRequired(_) | AppError::ArchivePasswordIncorrect(_)
-                ) && Self::ask_and_retry_with_password(
-                    state,
-                    window,
-                    pane_idx,
-                    tab_idx,
-                    &requested_path,
-                    e,
-                ) =>
-            {
-                return;
-            }
-            Err(e) => {
-                // 列挙失敗が「表示中ローカルフォルダー自身の消失」由来なら、エラーダイアログを
-                // 出さず最寄りの祖先へフォールバックする (#552)。BackSpace で削除済み親へ移動
-                // しようとしたケース等。それ以外（権限・ネットワーク等で表示元は健在）は従来
-                // どおりエラー表示する。
-                if DirWatcherController::handle_self_deletion(state, window, pane_idx) {
-                    return;
-                }
-                // #897: 「読み込み中」のまま固まらないよう、失敗の事実と要因をビューへ渡す。
-                // ただし出すのは**失敗した列挙がそのタブの表示中パスのものだったとき**だけ
-                // （新規タブで開いた直後・表示中フォルダーの再列挙が失敗した場合）。別の場所へ
-                // 移ろうとして失敗したケースでは navigator をコミットしないので表示中の一覧は
-                // 健在で、そこへエラーを重ねると「見えているフォルダーが壊れた」と誤解させる。
-                // 実害のある取り違えなので、パス一致を条件にする。同定は config 層と同じ
-                // canonical URL で行う（`VirtualPath` の直接比較はドライブ相対表記などで
-                // 取りこぼす, #958）。
-                let displays_failed_path = state.ui.pane_manager.panes[pane_idx].tabs[tab_idx]
-                    .navigator
-                    .get_current_path()
-                    .to_canonical_url()
-                    == requested_path.to_canonical_url();
-
-                // 監視を持たない FS（クラウド・接続型）で、表示中フォルダー自身の列挙が
-                // 「確かに無い」で失敗したとき (#1310)。上のローカル経路と同じく祖先へ移るが、
-                // 祖先探索がサービスへの往復になるため判定ごと背景へ出す（その場で畳める
-                // `handle_self_deletion` には乗らない）。通信断・認証切れは `Unknown` に倒れて
-                // ここへ来ないので、従来どおりエラーになる。
-                //
-                // **エラー通知を伏せるのは確認を起こせたときだけ。** 起こせなかった（既に確認中・
-                // ルート表示など）のに黙ると、失敗が何処にも出ないまま「読み込み中」で固まる。
-                let probing_self_deletion = displays_failed_path
-                    && crate::presentation::utils::presence_from_app_error(&e).is_missing()
-                    && DirWatcherController::begin_existence_probe(state, window, pane_idx);
-
-                let tab = &state.ui.pane_manager.panes[pane_idx].tabs[tab_idx];
-                let placeholder = if displays_failed_path {
-                    // 解決済みの文字列ではなくキーと引数を渡す（#1652）。プレースホルダーは
-                    // 再描画のたびに読まれるので、ここで解決すると言語切り替えに追随しない。
-                    ViewPlaceholder::Error {
-                        key: e.message_key(),
-                        args: e.message_args(),
+                ) {
+                    match Self::begin_password_prompt(
+                        state,
+                        window,
+                        pane_idx,
+                        tab_idx,
+                        &requested_path,
+                        e,
+                    ) {
+                        Ok(()) => return,
+                        Err(e) => e,
                     }
                 } else {
-                    // 移動失敗。表示は元のフォルダーのままなので、その確定状態へ戻す。
-                    placeholder_for_displayed(tab)
+                    e
                 };
-                if let Some(lv) = &tab.list_view {
-                    lv.set_placeholder(placeholder);
-                }
-                // 自己削除の確認中でも**プレースホルダーは立てたまま**にする（伏せるのは通知だけ）。
-                // 「読み込み中」に差し替えると、確認が健在・判定不能に転んだとき——例えば列挙は
-                // 404 でも直後の `get_item` が通ってしまった場合——回転し続けて終わる。祖先へ移れば
-                // その列挙が畳むので、出るのは一瞬。
-                if probing_self_deletion {
-                    return;
-                }
-                let title = crate::fl!("error-title-default");
-                crate::presentation::error_notification::ErrorPresenter::notify(
-                    state.services.dialog_service.as_ref(),
-                    state.ui.toast_manager.as_mut(),
-                    Some(window),
-                    &title,
-                    &e,
-                );
+                Self::report_listing_failure(state, window, pane_idx, tab_idx, &requested_path, e);
                 return;
             }
         };
@@ -1485,6 +1586,7 @@ mod tests {
     use super::*;
     use crate::application::job_manager::{JobId, ListDirCompletion, ListDirPartial};
     use crate::application::navigator::{NavKind, PreparedListing};
+    use crate::presentation::windows::window_state::modal_test_pump::with_modal_pump;
     use crate::presentation::windows::window_state::pane_test_support::{
         FixedConfigStore, ViewportHandle, attach_mock_list_view, attach_mock_list_view_observed,
         attach_mock_list_view_with_viewport, attach_mock_list_view_with_viewport_and_stable_base,
@@ -1928,16 +2030,19 @@ mod tests {
             .active_tab_mut()
             .in_flight_listing = Some(job);
 
-        DirectoryListingController::handle_list_dir_complete(
-            &mut state,
-            HWND(std::ptr::null_mut()),
-            ListDirCompletion {
-                job_id: job,
-                pane_index: 0,
-                path: encrypted_archive_path(),
-                result: Err(error),
-            },
-        );
+        // 鍵のプロンプトは投函されるので、配送まで回す（#1942）。
+        with_modal_pump(&mut state, |state, window| {
+            DirectoryListingController::handle_list_dir_complete(
+                state,
+                window,
+                ListDirCompletion {
+                    job_id: job,
+                    pane_index: 0,
+                    path: encrypted_archive_path(),
+                    result: Err(error),
+                },
+            )
+        });
 
         let asked = dialogs.archive_password_calls.lock().unwrap().clone();
         let stored = state
@@ -2107,16 +2212,18 @@ mod tests {
             .active_tab_mut()
             .in_flight_listing = Some(job);
 
-        DirectoryListingController::handle_list_dir_complete(
-            &mut state,
-            HWND(std::ptr::null_mut()),
-            ListDirCompletion {
-                job_id: job,
-                pane_index: 0,
-                path: encrypted_archive_path(),
-                result: Err(AppError::ArchivePasswordRequired("secret.7z".to_string())),
-            },
-        );
+        with_modal_pump(&mut state, |state, window| {
+            DirectoryListingController::handle_list_dir_complete(
+                state,
+                window,
+                ListDirCompletion {
+                    job_id: job,
+                    pane_index: 0,
+                    path: encrypted_archive_path(),
+                    result: Err(AppError::ArchivePasswordRequired("secret.7z".to_string())),
+                },
+            )
+        });
 
         assert_eq!(dialogs.archive_password_calls.lock().unwrap().len(), 1);
         assert!(

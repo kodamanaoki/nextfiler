@@ -414,6 +414,59 @@ pub enum ModalDialogKind {
         pending: Box<crate::presentation::windows::window_state::PendingTransferReport>,
         report: Box<crate::application::job_manager::TransferReport>,
     },
+    /// 登録フォルダーの一覧（移動先として開く。ダイアログの投函は #1942）。
+    ///
+    /// 一覧の中身は開くときの最新でよいので、配送先が管理オブジェクトから引く。
+    RegisteredFolders,
+    /// 登録フォルダーの一覧を**転送先**として開く（ダイアログの投函は #1942）。
+    ///
+    /// 転送する対象は押した時点の選択で確定させる（一覧を開いている間に選択が変わりうる）。
+    TransferToRegisteredFolder {
+        is_move: bool,
+        /// 出所のペイン。宛先 FS の解決はこのペインのナビゲーターが行う。
+        active_index: usize,
+        active_fs: std::sync::Arc<dyn crate::domain::FileSystem>,
+        /// `(FS 境界形のパス, 表示名)`。表示名は進捗ダイアログに実名を出すため（#467）。
+        items: Vec<(std::path::PathBuf, String)>,
+    },
+    /// 暗号化書庫の鍵の入力（#1397, ダイアログの投函は #1942）。
+    ///
+    /// 失敗した列挙のエラーごと連れていく——中断されたら「尋ねなかったとき」と同じ失敗の
+    /// 見せ方へ落とすため。
+    ArchivePassword {
+        request: Box<
+            crate::presentation::windows::window_state::directory_listing_controller::ArchivePasswordRequest,
+        >,
+    },
+    /// フォルダー同期の実行前プレビュー（#940, ダイアログの投函は #1942）。
+    ///
+    /// 走査の結果は完了時点で確定しているので、`pending` ごと連れていく（完了後にペインから
+    /// 読み直すと、走査したのとは別のフォルダーを同期しうる）。
+    SyncPreview {
+        pending: Box<crate::presentation::windows::window_state::folder_sync_controller::PendingSync>,
+    },
+    /// ファイル検証の結果（#643, ダイアログの投函は #1942）。閉じるだけで結果は持ち帰らない。
+    FileVerify {
+        pending:
+            Box<crate::presentation::windows::window_state::file_verify_controller::PendingVerify>,
+    },
+    /// 重複ファイル検索の結果（#879, ダイアログの投函は #1942）。
+    ///
+    /// 選ばれた対象は配送先が既存の削除経路へ渡す（確認・ごみ箱・Undo をそこで作り直さない）。
+    DuplicateResult {
+        pending: Box<
+            crate::presentation::windows::window_state::duplicate_finder_controller::PendingDuplicateScan,
+        >,
+    },
+    /// フォルダー比較マークの条件選択（#861, ダイアログの投函は #1942）。
+    ///
+    /// 比較する 2 ペインも畳む索引も配送先が取り直す。
+    FolderCompare,
+    /// 新規フォルダーの作成（#1412 / #1483, ダイアログの投函は #1942）。
+    ///
+    /// `prefer_move` は「選択項目をこのフォルダーへ移動する」の初期値（専用コマンドから
+    /// 開いたときだけ真）。作る先はアクティブペインのカレントで、配送先が取り直す。
+    CreateDir { prefer_move: bool },
     /// 属性変更（#1620）。対象は押した時点の選択で確定させる。
     AttributeChange {
         active_fs: std::sync::Arc<dyn crate::domain::FileSystem>,
@@ -432,6 +485,19 @@ pub enum ModalDialogKind {
 /// 成功時はメッセージキューへ所有権が渡り、受信側 [`from_lparam`] が回収する。`PostMessageW` が
 /// 失敗した場合のみ、ここで `Box::from_raw` により所有権を回収してリークを防ぐ。戻り値は投函成功可否。
 pub fn post_app_message(hwnd: HWND, msg: AppMessage) -> bool {
+    // テストは `HWND(null)` で回るのでモーダルの投函がここで落ちる。捕まえて配送まで回す
+    // （#1942、`modal_test_pump` のモジュールコメント）。捕まえるのはこの 1 バリアントだけで、
+    // 他のメッセージは投函の成否も含めてこれまでどおり。
+    #[cfg(test)]
+    let msg = match msg {
+        AppMessage::ShowModalDialog(kind) => {
+            match crate::presentation::windows::window_state::modal_test_pump::capture(kind) {
+                Ok(()) => return true,
+                Err(kind) => AppMessage::ShowModalDialog(kind),
+            }
+        }
+        other => other,
+    };
     let ptr = Box::into_raw(Box::new(msg));
     // SAFETY: ptr は直前の Box::into_raw で得た有効な非ヌルポインタ。
     unsafe {

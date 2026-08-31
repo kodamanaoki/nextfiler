@@ -764,151 +764,6 @@ pub unsafe fn handle(
         );
     }
 
-    /// [`AppMessage::ShowModalDialog`] の配送先（#1940）。
-    ///
-    /// **どのハンドラーへも `&mut WindowState` を渡さない。** 渡した時点でここが借用を握った
-    /// ままになり、モーダルループ中に再入した `wnd_proc` が `GWLP_USERDATA` から作る
-    /// `&mut WindowState` と重なる（`popup_host` のモジュールコメント「関数の中を直しても
-    /// 呼び出し元が握っていれば閉じない」）。借用の区間割りは各ハンドラーが自分で行う。
-    ///
-    /// # Safety
-    ///
-    /// `state_ptr` は有効な `WindowState` を指すか null であること。UI スレッドから呼ぶこと。
-    unsafe fn open_modal_dialog(
-        hwnd: HWND,
-        state_ptr: *mut WindowState,
-        kind: crate::presentation::windows::main_window::app_message::ModalDialogKind,
-    ) {
-        use crate::presentation::command_handler::network::NetworkHandler;
-        use crate::presentation::command_handler::view::ViewHandler;
-        use crate::presentation::keyboard::KeyboardHandler;
-        use crate::presentation::windows::main_window::app_message::ModalDialogKind as Kind;
-        use crate::presentation::windows::window_state::{
-            FilePropertiesController, TagController, TransferReportController, TreeController,
-        };
-
-        unsafe {
-            match kind {
-                Kind::Settings => ViewHandler::open_settings(hwnd),
-                Kind::ShortcutHelp => ViewHandler::open_shortcut_help(hwnd),
-                Kind::About => ViewHandler::open_about(hwnd),
-                Kind::NotificationHistory => open_notification_history(hwnd, state_ptr),
-                Kind::TagManage => TagController::open_manage(hwnd),
-                Kind::TagRules => TagController::open_rules(hwnd),
-                Kind::GoTo => KeyboardHandler::open_goto(hwnd),
-                Kind::SmbConnect {
-                    server,
-                    share,
-                    navigate_to,
-                } => NetworkHandler::open_smb_connect(
-                    hwnd,
-                    server.as_deref(),
-                    share.as_deref(),
-                    navigate_to.as_deref(),
-                ),
-                Kind::SmbConnections => NetworkHandler::open_smb_connections(hwnd),
-                Kind::SftpConnect { host, port, user } => {
-                    NetworkHandler::open_sftp_connect(hwnd, host.as_deref(), port, user.as_deref())
-                }
-                Kind::FtpConnect {
-                    host,
-                    port,
-                    user,
-                    secure,
-                } => NetworkHandler::open_ftp_connect(
-                    hwnd,
-                    host.as_deref(),
-                    port,
-                    user.as_deref(),
-                    secure,
-                ),
-                Kind::WebDavConnect {
-                    host,
-                    port,
-                    path,
-                    user,
-                    secure,
-                } => NetworkHandler::open_webdav_connect(
-                    hwnd,
-                    host.as_deref(),
-                    port,
-                    path.as_deref(),
-                    user.as_deref(),
-                    secure,
-                ),
-                Kind::S3Connect {
-                    host,
-                    port,
-                    path,
-                    access_key_id,
-                    secure,
-                } => NetworkHandler::open_s3_connect(
-                    hwnd,
-                    host.as_deref(),
-                    port,
-                    path.as_deref(),
-                    access_key_id.as_deref(),
-                    secure,
-                ),
-                Kind::ConnectionsManage => NetworkHandler::open_connections_manage(hwnd),
-                Kind::CloudManage => NetworkHandler::open_cloud_manage(hwnd),
-                Kind::SharepointSite => TreeController::open_sharepoint_site(hwnd),
-                Kind::TransferReport { pending, report } => {
-                    TransferReportController::open_report(hwnd, *pending, *report)
-                }
-                Kind::AttributeChange { active_fs, items } => {
-                    FilePropertiesController::open_attribute_change(hwnd, active_fs, items)
-                }
-                Kind::TimestampChange {
-                    active_fs,
-                    items,
-                    focused,
-                } => {
-                    FilePropertiesController::open_timestamp_change(hwnd, active_fs, items, focused)
-                }
-            }
-        }
-    }
-
-    /// 通知履歴の一覧を開く（#1411）。
-    ///
-    /// **`WindowState` の借用をモーダルループへ持ち込まない**（#1725 と同じ規約）。
-    /// `run_modal_loop` は自分が消費しないメッセージを配送するので、開いている間に届いた
-    /// `AppMessage` が `GWLP_USERDATA` から別の `&mut WindowState` を作る。借用を 3 つの区間へ
-    /// 割るのは `popup_host` と同じ形で、ここでは
-    ///
-    /// 1. **開く前**——行と UI フォントを**値で**取り出す（借用はこのブロックで閉じる）。
-    /// 2. **モーダル中**——借用ゼロ。再入した `AppMessage` は普通に処理されてよい。
-    /// 3. **閉じた後**——何も触らない（この画面は読むだけで、持ち帰る結果が無い）。
-    ///
-    /// ここが `hwnd` と生ポインタを受け取るのは、`&mut WindowState` を引数に取った時点で
-    /// **呼び出し元が握ったまま**になるため（#1725 の「関数の中を直しても閉じない」）。
-    ///
-    /// # Safety
-    ///
-    /// `state_ptr` は有効な `WindowState` を指すか null であること。
-    unsafe fn open_notification_history(hwnd: HWND, state_ptr: *mut WindowState) {
-        use crate::presentation::dialogs::notification_history_dialog as history_dialog;
-
-        if state_ptr.is_null() {
-            return;
-        }
-        // 区間 1。`ui_font` は `Copy`、行は `String` の写しなので、どちらも `WindowState` を
-        // 借りていない値になる。
-        let (rows, ui_font) = {
-            let state = unsafe { &*state_ptr };
-            let rows = state
-                .ui
-                .toast_manager
-                .as_ref()
-                .map(|toast| history_dialog::rows_for(toast.history()))
-                .unwrap_or_default();
-            (rows, state.ui.theme_state.ui_font.unwrap_or_default())
-        };
-        // 区間 2。借用は 1 つも生きていない。
-        history_dialog::show(hwnd, rows, ui_font);
-    }
-
     /// 設定ファイルを読めず全体が既定へ落ちたことを知らせる（#1290）。
     ///
     /// 出さないと「書いたのに効かない」が実装のバグと区別できない。既定 3 秒では気づけない
@@ -1581,4 +1436,178 @@ pub unsafe fn handle(
     }
 
     None
+}
+
+/// [`AppMessage::ShowModalDialog`] の配送先（#1940）。
+///
+/// **どのハンドラーへも `&mut WindowState` を渡さない。** 渡した時点でここが借用を握った
+/// ままになり、モーダルループ中に再入した `wnd_proc` が `GWLP_USERDATA` から作る
+/// `&mut WindowState` と重なる（`popup_host` のモジュールコメント「関数の中を直しても
+/// 呼び出し元が握っていれば閉じない」）。借用の区間割りは各ハンドラーが自分で行う。
+///
+/// # Safety
+///
+/// `state_ptr` は有効な `WindowState` を指すか null であること。UI スレッドから呼ぶこと。
+/// テストは投函を捕まえてここを直に呼ぶ（`modal_test_pump`）ので `pub(crate)`。
+pub(crate) unsafe fn open_modal_dialog(
+    hwnd: HWND,
+    state_ptr: *mut WindowState,
+    kind: crate::presentation::windows::main_window::app_message::ModalDialogKind,
+) {
+    use crate::presentation::command_handler::file_ops::FileOpsHandler;
+    use crate::presentation::command_handler::network::NetworkHandler;
+    use crate::presentation::command_handler::view::ViewHandler;
+    use crate::presentation::keyboard::KeyboardHandler;
+    use crate::presentation::windows::main_window::app_message::ModalDialogKind as Kind;
+    use crate::presentation::windows::window_state::{
+        DuplicateFinderController, FilePropertiesController, FileVerifyController,
+        FolderSyncController, TagController, TransferReportController, TreeController,
+        folder_compare_controller::FolderCompareController,
+    };
+
+    unsafe {
+        match kind {
+            Kind::Settings => ViewHandler::open_settings(hwnd),
+            Kind::ShortcutHelp => ViewHandler::open_shortcut_help(hwnd),
+            Kind::About => ViewHandler::open_about(hwnd),
+            Kind::NotificationHistory => open_notification_history(hwnd, state_ptr),
+            Kind::TagManage => TagController::open_manage(hwnd),
+            Kind::TagRules => TagController::open_rules(hwnd),
+            Kind::GoTo => KeyboardHandler::open_goto(hwnd),
+            Kind::SmbConnect {
+                server,
+                share,
+                navigate_to,
+            } => NetworkHandler::open_smb_connect(
+                hwnd,
+                server.as_deref(),
+                share.as_deref(),
+                navigate_to.as_deref(),
+            ),
+            Kind::SmbConnections => NetworkHandler::open_smb_connections(hwnd),
+            Kind::SftpConnect { host, port, user } => {
+                NetworkHandler::open_sftp_connect(hwnd, host.as_deref(), port, user.as_deref())
+            }
+            Kind::FtpConnect {
+                host,
+                port,
+                user,
+                secure,
+            } => NetworkHandler::open_ftp_connect(
+                hwnd,
+                host.as_deref(),
+                port,
+                user.as_deref(),
+                secure,
+            ),
+            Kind::WebDavConnect {
+                host,
+                port,
+                path,
+                user,
+                secure,
+            } => NetworkHandler::open_webdav_connect(
+                hwnd,
+                host.as_deref(),
+                port,
+                path.as_deref(),
+                user.as_deref(),
+                secure,
+            ),
+            Kind::S3Connect {
+                host,
+                port,
+                path,
+                access_key_id,
+                secure,
+            } => NetworkHandler::open_s3_connect(
+                hwnd,
+                host.as_deref(),
+                port,
+                path.as_deref(),
+                access_key_id.as_deref(),
+                secure,
+            ),
+            Kind::ConnectionsManage => NetworkHandler::open_connections_manage(hwnd),
+            Kind::CloudManage => NetworkHandler::open_cloud_manage(hwnd),
+            Kind::SharepointSite => TreeController::open_sharepoint_site(hwnd),
+            Kind::TransferReport { pending, report } => {
+                TransferReportController::open_report(hwnd, *pending, *report)
+            }
+            Kind::RegisteredFolders => FileOpsHandler::open_registered_folders(hwnd),
+            Kind::TransferToRegisteredFolder {
+                is_move,
+                active_index,
+                active_fs,
+                items,
+            } => FileOperationController::open_transfer_to_registered_folder(
+                hwnd,
+                is_move,
+                active_index,
+                active_fs,
+                items,
+            ),
+            Kind::ArchivePassword { request } => {
+                DirectoryListingController::open_archive_password(hwnd, *request)
+            }
+            Kind::SyncPreview { pending } => FolderSyncController::open_preview(hwnd, *pending),
+            Kind::FileVerify { pending } => FileVerifyController::open_result(hwnd, *pending),
+            Kind::DuplicateResult { pending } => {
+                DuplicateFinderController::open_result(hwnd, *pending)
+            }
+            Kind::FolderCompare => FolderCompareController::open_compare_dialog(hwnd),
+            Kind::CreateDir { prefer_move } => {
+                FileOperationController::open_create_dir(hwnd, prefer_move)
+            }
+            Kind::AttributeChange { active_fs, items } => {
+                FilePropertiesController::open_attribute_change(hwnd, active_fs, items)
+            }
+            Kind::TimestampChange {
+                active_fs,
+                items,
+                focused,
+            } => {
+                FilePropertiesController::open_timestamp_change(hwnd, active_fs, items, focused)
+            }
+        }
+    }
+}
+
+/// 通知履歴の一覧を開く（#1411）。
+///
+/// **`WindowState` の借用をモーダルループへ持ち込まない**（#1725 と同じ規約）。
+/// `run_modal_loop` は自分が消費しないメッセージを配送するので、開いている間に届いた
+/// `AppMessage` が `GWLP_USERDATA` から別の `&mut WindowState` を作る。借用を 3 つの区間へ
+/// 割るのは `popup_host` と同じ形で、ここでは
+///
+/// 1. **開く前**——行と UI フォントを**値で**取り出す（借用はこのブロックで閉じる）。
+/// 2. **モーダル中**——借用ゼロ。再入した `AppMessage` は普通に処理されてよい。
+/// 3. **閉じた後**——何も触らない（この画面は読むだけで、持ち帰る結果が無い）。
+///
+/// ここが `hwnd` と生ポインタを受け取るのは、`&mut WindowState` を引数に取った時点で
+/// **呼び出し元が握ったまま**になるため（#1725 の「関数の中を直しても閉じない」）。
+///
+/// # Safety
+///
+/// `state_ptr` は有効な `WindowState` を指すか null であること。
+unsafe fn open_notification_history(hwnd: HWND, state_ptr: *mut WindowState) {
+    use crate::presentation::dialogs::notification_history_dialog as history_dialog;
+
+    if state_ptr.is_null() {
+        return;
+    }
+    // 区間 1。`ui_font` は `Copy`、行は `String` の写しなので、どちらも `WindowState` を
+    // 借りていない値になる。
+    let (rows, ui_font) = {
+        let state = unsafe { &*state_ptr };
+        let rows = state
+            .ui
+            .toast_manager
+            .as_ref()
+            .map(|toast| history_dialog::rows_for(toast.history()))
+            .unwrap_or_default();
+        (rows, state.ui.theme_state.ui_font.unwrap_or_default())
+    };
+    // 区間 2。借用は 1 つも生きていない。
+    history_dialog::show(hwnd, rows, ui_font);
 }

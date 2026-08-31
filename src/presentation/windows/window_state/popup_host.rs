@@ -197,6 +197,12 @@ pub fn active_list_anchor(state: &WindowState, window: HWND) -> (i32, i32) {
 /// 返した参照が生きている間、同じ窓の `WindowState` へ他から可変参照を作らないこと
 /// （＝この参照を握ったままメッセージループを回さないこと）。
 pub unsafe fn state_of<'a>(window: HWND) -> Option<&'a mut WindowState> {
+    // テストは `HWND(null)` で回るので、載せてある `WindowState` を先に見る（#1942、
+    // `modal_test_pump` のモジュールコメント）。載っていなければ製品の経路そのまま。
+    #[cfg(test)]
+    if let Some(ptr) = super::modal_test_pump::installed_state() {
+        return Some(unsafe { &mut *ptr });
+    }
     let ptr = unsafe { GetWindowLongPtrW(window, GWLP_USERDATA) } as *mut WindowState;
     (!ptr.is_null()).then(|| unsafe { &mut *ptr })
 }

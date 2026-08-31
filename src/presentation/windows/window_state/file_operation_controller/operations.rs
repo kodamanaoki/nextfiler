@@ -17,9 +17,13 @@ use crate::presentation::dialogs::file_operation_dialog::CompressChoice;
 use crate::presentation::itemviews::clipboard::path_text::{
     PathFormat, PathFormatter, PathTextKind, SelectedEntry,
 };
+use crate::presentation::windows::main_window::app_message::{
+    AppMessage, ModalDialogKind, post_app_message,
+};
 use crate::presentation::windows::window_state::FocusedPane;
 use crate::presentation::windows::window_state::PendingInlineEdit;
 use crate::presentation::windows::window_state::layout_controller::LayoutController;
+use crate::presentation::windows::window_state::popup_host;
 use crate::presentation::windows::window_state::state::{
     FrozenDragSource, PendingEnterCreatedDir, PendingMoveIntoNewDir, PendingPasteMove,
     PinnedDragSource, WindowState,
@@ -48,6 +52,25 @@ type SelectionEntry = (
     String,
     Option<crate::domain::file_system::RelativeLocation>,
 );
+
+/// 新規フォルダー作成ダイアログを開く前（区間 1）に揃えた材料（#1942）。
+///
+/// `WindowState` を借りたものは 1 つも入らない——ここに入れられるのは、モーダルループを
+/// 跨いで持てる値だけ。
+struct CreateDirRequest {
+    ctx: OperationContext,
+    /// 押した時点のアクティブペイン。「作ったフォルダーへ進入する」（#1483）はこのペインで
+    /// 起きるべきなので、閉じた後に引き直さず連れていく。
+    active_idx: usize,
+    /// 作る先（＝そのペインのカレント）。
+    current: VirtualPath,
+    /// 「選択項目をこのフォルダーへ移動する」を出すか。
+    offer_move: bool,
+    /// そのチェックボックスの初期値。
+    prefer_move: bool,
+    /// 「作成後にこのフォルダーを開く」の初期値（前回の選択）。
+    entered_last_time: bool,
+}
 
 /// ピン留めセクション内の並べ替えドロップ（#1899）。
 ///
@@ -142,6 +165,17 @@ enum InlineRenameStart {
 }
 
 impl FileOperationController {
+    /// モーダルダイアログを開く要求を投函する（#1942）。
+    ///
+    /// ファイル操作の入口はどれも `&mut WindowState` を握った文脈（`dispatch_commands!` の腕・
+    /// 完了通知のハンドラー）から呼ばれる。そこで直接開くと `run_modal_loop` が配送する
+    /// メッセージで `wnd_proc` が再入し、`GWLP_USERDATA` から作られる別の `&mut WindowState`
+    /// と排他参照が重なる。入口は**要求を投函するところまで**にして、開くのは配送先に任せる
+    /// （`tests/modal_dialog_borrow_test.rs` が場所を名指しせずに縛っている）。
+    fn post_modal(window: HWND, kind: ModalDialogKind) {
+        post_app_message(window, AppMessage::ShowModalDialog(kind));
+    }
+
     pub(super) fn with_job_manager<F>(state: &mut WindowState, f: F)
     where
         F: FnOnce(
@@ -775,8 +809,11 @@ impl FileOperationController {
     }
 
     /// 新規フォルダーを作る（`K` / `IDM_DIR_NEW`）。
-    pub fn handle_create_dir(state: &mut WindowState, window: HWND) {
-        Self::create_dir(state, window, false);
+    ///
+    /// ダイアログは投函して開く（#1942）。ここで開くと `run_modal_loop` の中へ
+    /// `&mut WindowState` を持ち込むことになる。
+    pub fn handle_create_dir(window: HWND) {
+        Self::post_modal(window, ModalDialogKind::CreateDir { prefer_move: false });
     }
 
     /// 新規フォルダーを作り、選択項目をその中へまとめて移動する
@@ -785,29 +822,23 @@ impl FileOperationController {
     /// 開くダイアログは `K` と同じで、「選択項目をこのフォルダーへ移動する」に最初から
     /// チェックが入っている点だけが違う。ダイアログ側の Shift+Enter と結末は同じ——
     /// 修飾キーに隠れない入口をメニューとパレットへ出すためのもの（Dolphin #1340 の提案）。
-    pub fn handle_create_dir_with_selection(state: &mut WindowState, window: HWND) {
-        Self::create_dir(state, window, true);
+    pub fn handle_create_dir_with_selection(window: HWND) {
+        Self::post_modal(window, ModalDialogKind::CreateDir { prefer_move: true });
     }
 
-    /// 新規フォルダー作成の本体。`prefer_move` はダイアログのチェックボックスの初期値。
-    fn create_dir(state: &mut WindowState, window: HWND, prefer_move: bool) {
+    /// 新規フォルダー作成の**開く前**（区間 1）。ダイアログの材料を値で揃える。
+    ///
+    /// 読み取り専用の場所（アーカイブ等）には作れない（#1328）。メニュー・パレットは
+    /// `needs_writable` でグレーになるが、`[keybindings]` のキーはそこを通らない。
+    fn create_dir_request(state: &mut WindowState, prefer_move: bool) -> Option<CreateDirRequest> {
         let ctx = OperationContext::from_state(state);
-        // 読み取り専用の場所（アーカイブ等）には作れない（#1328）。メニュー・パレットは
-        // `needs_writable` でグレーになるが、`[keybindings]` のキーはそこを通らない。
         if !Self::writable_or_warn(state, &ctx.active_fs) {
-            return;
+            return None;
         }
         let active_idx = state.ui.pane_manager.active_pane_index();
         let current = state.ui.pane_manager.panes[active_idx]
             .get_current_path()
             .clone();
-        // FS へ渡すのは「FS 境界のパス」（#778 の `fs_boundary_path`）。`to_path_buf()` は
-        // 接続型（sftp/ftp/webdav）で**正規 URL**を返すため、そのまま渡すと
-        // `MKCOL /webdav://user@host:port/new` のような不正パスになり 409 で失敗する。
-        // URL/ID ベースのクラウドに対しては `fs_boundary_path()` が `to_path_buf()` へ
-        // 委譲するので、挙動は変わらない。
-        let current_path = current.fs_boundary_path();
-        let title = crate::fl!("toolbar-mkdir");
         // チェックボックスを出すかは**安い判定だけ**で決める（#1412）。項目ごとの FS 解決は
         // ルーターを通す（未サインインのクラウドなら確認、アーカイブなら実体を開く）ので、
         // 素の作成のたびに起こしてよいものではない。実際の解決はダイアログの後。
@@ -819,16 +850,60 @@ impl FileOperationController {
             .config_repository
             .as_ref()
             .is_some_and(|repo| repo.load().last_create_dir_enter_created());
+        Some(CreateDirRequest {
+            ctx,
+            active_idx,
+            current,
+            offer_move,
+            prefer_move,
+            entered_last_time,
+        })
+    }
 
-        let Some((new_name, move_selection, enter_created)) = ctx
-            .dialog_service
+    /// 新規フォルダー作成の本体（[`ModalDialogKind::CreateDir`] の配送先, #1942）。
+    ///
+    /// 借用を「開く前 / モーダル中 / 閉じた後」の 3 区間へ割る（`popup_host` と同じ形）。
+    /// **投函に載せるのは `prefer_move` だけ**——作る場所はアクティブペインのカレントで
+    /// `WindowState` から取り直せる。移動の材料（選択）はもともと**ダイアログの後**に
+    /// 揃える設計（[`Self::plan_move_into_new_dir`] のコメント）なので、押した時点で値に
+    /// して連れていく必要も無い。
+    ///
+    /// # Safety
+    ///
+    /// UI スレッドから呼ぶこと。`window` はメインウィンドウであること。
+    pub(crate) unsafe fn open_create_dir(window: HWND, prefer_move: bool) {
+        // --- 1. 開く前: 必要な値を取り出して借用を閉じる ---
+        let Some(request) = (unsafe { popup_host::state_of(window) })
+            .and_then(|state| Self::create_dir_request(state, prefer_move))
+        else {
+            return;
+        };
+        let CreateDirRequest {
+            ctx,
+            active_idx,
+            current,
+            offer_move,
+            prefer_move,
+            entered_last_time,
+        } = request;
+        let OperationContext {
+            active_fs,
+            history,
+            font,
+            history_manager,
+            dialog_service,
+            registered_folder_manager,
+        } = ctx;
+
+        // --- 2. モーダル中: `WindowState` の借用はゼロ ---
+        let outcome = dialog_service
             .show_create_dir_dialog(
                 window,
-                &title,
-                ctx.history,
-                ctx.font,
-                ctx.history_manager,
-                ctx.registered_folder_manager,
+                &crate::fl!("toolbar-mkdir"),
+                history,
+                font,
+                history_manager,
+                registered_folder_manager,
                 offer_move,
                 prefer_move && offer_move,
                 entered_last_time,
@@ -836,8 +911,13 @@ impl FileOperationController {
             .unwrap_or_else(|e| {
                 log::error!("show_create_dir_dialog failed: {}", e);
                 None
-            })
-        else {
+            });
+
+        // --- 3. 閉じた後: 取り直してから続きをやる ---
+        let Some(state) = (unsafe { popup_host::state_of(window) }) else {
+            return;
+        };
+        let Some((new_name, move_selection, enter_created)) = outcome else {
             LayoutController::restore_focus(state);
             return;
         };
@@ -861,11 +941,17 @@ impl FileOperationController {
             .then(|| Self::plan_move_into_new_dir(state, &current, &new_name))
             .flatten();
 
-        let record = Self::create_dir_record(ctx.active_fs.clone(), &current_path, &new_name);
+        // FS へ渡すのは「FS 境界のパス」（#778 の `fs_boundary_path`）。`to_path_buf()` は
+        // 接続型（sftp/ftp/webdav）で**正規 URL**を返すため、そのまま渡すと
+        // `MKCOL /webdav://user@host:port/new` のような不正パスになり 409 で失敗する。
+        // URL/ID ベースのクラウドに対しては `fs_boundary_path()` が `to_path_buf()` へ
+        // 委譲するので、挙動は変わらない。
+        let current_path = current.fs_boundary_path();
+        let record = Self::create_dir_record(active_fs.clone(), &current_path, &new_name);
         let (parent, name) = (current_path.clone(), new_name.clone());
         let job_id =
             Self::with_job_manager_history(state, Some(JobHistoryContext::Forward(record)), |fs| {
-                fs.request_create_dir(parent, name, ctx.active_fs, Some(window.into()))
+                fs.request_create_dir(parent, name, active_fs, Some(window.into()))
             });
         if let (Some(job_id), Some(pending)) = (job_id, pending) {
             state.ui.pending_move_into_new_dir.insert(job_id, pending);
@@ -4098,6 +4184,11 @@ impl FileOperationController {
         Some((path.clone(), tab.navigator.get_current_fs()))
     }
 
+    /// 選択項目を登録フォルダーのどれかへ転送する（`IDM_*_TO_REGISTERED_FOLDER`）。
+    ///
+    /// ダイアログは投函して開く（#1942）。**対象は押した時点の選択で確定させて連れていく**
+    /// ——一覧を開いている間にも列挙や監視は配送されるので、閉じた後に選択を読み直すと別の
+    /// ものを転送しうる（[`ModalDialogKind`] の規約）。
     pub fn handle_transfer_to_registered_folder(
         state: &mut WindowState,
         window: HWND,
@@ -4109,12 +4200,6 @@ impl FileOperationController {
             LayoutController::restore_focus(state);
             return;
         }
-        let paths: Vec<PathBuf> = items.iter().map(|(p, _)| p.clone()).collect();
-        let names: Vec<String> = items.iter().map(|(_, n)| n.clone()).collect();
-
-        let active_index = state.ui.pane_manager.active_pane_index();
-        let active_fs = state.ui.pane_manager.panes[active_index].get_current_fs();
-
         if state.services.registered_folder_manager.get().is_empty() {
             use crate::presentation::components::toast_notification::ToastOptions;
             if let Some(toast) = &mut state.ui.toast_manager {
@@ -4125,24 +4210,66 @@ impl FileOperationController {
             LayoutController::restore_focus(state);
             return;
         }
+        let active_index = state.ui.pane_manager.active_pane_index();
+        Self::post_modal(
+            window,
+            ModalDialogKind::TransferToRegisteredFolder {
+                is_move,
+                active_index,
+                active_fs: state.ui.pane_manager.panes[active_index].get_current_fs(),
+                items,
+            },
+        );
+    }
 
-        let h_font = state.ui.theme_state.h_font.unwrap_or_default();
-        let manager = state.services.registered_folder_manager.clone();
-        let dialog_service = state.services.dialog_service.clone();
-
+    /// 登録フォルダーの一覧を転送先として開く
+    /// （[`ModalDialogKind::TransferToRegisteredFolder`] の配送先, #1942）。
+    ///
+    /// 借用を「開く前 / モーダル中 / 閉じた後」の 3 区間へ割る（`popup_host` と同じ形）。
+    ///
+    /// # Safety
+    ///
+    /// UI スレッドから呼ぶこと。`window` はメインウィンドウであること。
+    pub(crate) unsafe fn open_transfer_to_registered_folder(
+        window: HWND,
+        is_move: bool,
+        active_index: usize,
+        active_fs: std::sync::Arc<dyn crate::domain::FileSystem>,
+        items: Vec<(PathBuf, String)>,
+    ) {
+        // --- 1. 開く前: 必要な値を取り出して借用を閉じる ---
+        let Some((h_font, manager, dialog_service)) = (unsafe { popup_host::state_of(window) })
+            .map(|state| {
+                (
+                    state.ui.theme_state.h_font.unwrap_or_default(),
+                    state.services.registered_folder_manager.clone(),
+                    state.services.dialog_service.clone(),
+                )
+            })
+        else {
+            return;
+        };
         let action_label = Some(if is_move {
             crate::fl!("dialog-registered-folders-btn-move")
         } else {
             crate::fl!("dialog-registered-folders-btn-copy")
         });
+
+        // --- 2. モーダル中: `WindowState` の借用はゼロ ---
         let (selected_path, _changed) =
             dialog_service.show_registered_folder_dialog(window, manager, h_font, action_label);
 
+        // --- 3. 閉じた後: 取り直してから続きをやる ---
+        let Some(state) = (unsafe { popup_host::state_of(window) }) else {
+            return;
+        };
         let Some(dest_path_str) = selected_path else {
             LayoutController::restore_focus(state);
             return;
         };
 
+        let paths: Vec<PathBuf> = items.iter().map(|(p, _)| p.clone()).collect();
+        let names: Vec<String> = items.iter().map(|(_, n)| n.clone()).collect();
         let vp = crate::domain::virtual_path::VirtualPath::from_string(&dest_path_str);
         let dest_fs_result = state.ui.pane_manager.panes[active_index]
             .active_tab_mut()
