@@ -444,10 +444,28 @@ pub(crate) fn restore_all_items(window: Option<isize>) -> (RestoreOutcome, Resul
     (outcome, Ok(()))
 }
 
+/// [`items_deleted_under`] が持ち帰るもの。
+///
+/// 掃き出しは「当たった項目」だけでは足りない——**列挙に出なかった項目が在るか**を呼び出し側が
+/// 判断するための母数（[`on_volume`](Self::on_volume)）も要る（#1953）。
+pub(crate) struct DeletedUnder {
+    /// 「元の場所」が `root` 配下だった項目の実体パス（`$R…`）。
+    pub(crate) paths: Vec<PathBuf>,
+    /// 実体パスを解決できなかった件数。
+    pub(crate) unresolved: usize,
+    /// 列挙が返した項目のうち、**`volume` のごみ箱に在る**ものの件数（#1953）。
+    ///
+    /// 呼び出し側は同じディレクトリを素の `read_dir` で数えて、この値と突き合わせる。
+    pub(crate) on_volume: usize,
+}
+
 /// 「元の場所」が `root` 配下にあるごみ箱項目の**実体パス（`$R…`）を集める**
 /// （#1920 / #1922。**テストの掃き出し専用**）。
 ///
-/// 戻り値は `(実体パス, 実体パスを解決できなかった件数)`。1 件も当たらなければ `(vec![], 0)`。
+/// `volume` は `root` が在るボリュームのルート（`C:\` 等）。当たり判定には使わず、
+/// [`DeletedUnder::on_volume`] を数えるためだけに要る——**呼び出し側が素の `read_dir` で
+/// 数える相手と同じボリュームでなければ突き合わせにならない**ので、どちらのボリュームかは
+/// 呼び出し側が決めて渡す（#1953。ここで `root` から導き直すと、導き方が 2 か所になる）。
 ///
 /// # 集めるだけで、ここでは消さない（#1922）
 ///
@@ -485,17 +503,29 @@ pub(crate) fn restore_all_items(window: Option<isize>) -> (RestoreOutcome, Resul
 /// PKEY 定数は windows-rs に無いので [`PSGetPropertyKeyFromName`] で名前から引く。GUID を
 /// ソースへ書き写すと**綴りを間違えても静かに 0 件**になる（＝掃き出しが効かないまま緑）が、
 /// 名前で引けば失敗が `Err` で出る。
-pub(crate) fn items_deleted_under(root: &Path) -> Result<(Vec<PathBuf>, usize), AppError> {
+pub(crate) fn items_deleted_under(root: &Path, volume: &Path) -> Result<DeletedUnder, AppError> {
     let key = deleted_from_key()?;
     let children = enumerate_recycle_bin()?;
 
     let mut trash = Vec::new();
     let mut unresolved = 0usize;
+    let mut on_volume = 0usize;
     for child in &children {
         // SAFETY: `child` は列挙が返した有効な IShellItem。COM は呼び出し側で初期化済み。
         let Some(from) = (unsafe { deleted_from(child, &key) }) else {
+            // 「元の場所」を読めない項目は**どのボリュームのごみ箱に在るか決められない**。
+            // ここは母数へ**足す**側へ倒す（#1953）——足りない側へ倒すと、そういう項目が
+            // 1 件でも在るマシンでは毎回「覗けなかった項目がある」と読まれ、掃き出しが
+            // 目印を落とさなくなる（＝ `%TEMP%` に残骸が単調に増える #1708 への逆戻り）。
+            // 足す向きの代償は、その項目のぶんだけ見落としうることだけである。
+            on_volume += 1;
             continue;
         };
+        // `$R` は元の場所と**同じボリューム**のごみ箱へ入るので、「元の場所」のボリュームが
+        // そのまま在り処を表す（実体パスを取ると項目数ぶん `GetDisplayName` が効く。下の節）。
+        if is_under(&from, volume) {
+            on_volume += 1;
+        }
         if !is_under(&from, root) {
             continue;
         }
@@ -514,7 +544,11 @@ pub(crate) fn items_deleted_under(root: &Path) -> Result<(Vec<PathBuf>, usize), 
             }
         }
     }
-    Ok((trash, unresolved))
+    Ok(DeletedUnder {
+        paths: trash,
+        unresolved,
+        on_volume,
+    })
 }
 
 /// `System.Recycle.DeletedFrom` の [`PROPERTYKEY`]。

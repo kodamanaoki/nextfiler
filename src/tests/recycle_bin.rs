@@ -119,16 +119,28 @@
 //! **掃き出しの側は当たり 0 件でも列挙を払う**のがこの費用の主で、当たった件に掛かる分
 //! （#1929 の実測で復元 85ms/件）は #1922 で消えた。掛かっているのは列挙と全件のプロパティ
 //! 読み出しで、そこは対象を選ぶ以上どうやっても同額である。
+//!
+//! #1953 で `$Recycle.Bin\<SID>` の `read_dir` が**列挙を挟んで 2 回**乗った。こちらも件数に
+//! 比例するが、シェルの列挙とプロパティ読み出しに比べれば桁が違う（開発機の 510 エントリで
+//! 1 回 1〜3ms）。ごみ箱が列挙の間に動いた回だけ、揃うまで最大
+//! [`STABLE_COUNT_ATTEMPTS`] 回まで測り直す（[`sweep_bin_complaint`] の doc）。
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use crate::domain::error::AppError;
 use crate::domain::file_system::{DeleteOutcome, TrashedItem, WritableFileSystem};
 use crate::infrastructure::local_filesystem::{LocalFileSystem, shell_action};
-use windows::Win32::Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, STILL_ACTIVE};
-use windows::Win32::System::Threading::{
-    GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_INVALID_PARAMETER, HANDLE, HLOCAL, LocalFree, STILL_ACTIVE,
 };
+use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
+use windows::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};
+use windows::Win32::System::Threading::{
+    GetCurrentProcess, GetExitCodeProcess, OpenProcess, OpenProcessToken,
+    PROCESS_QUERY_LIMITED_INFORMATION,
+};
+use windows::core::PWSTR;
 
 /// ごみ箱を使うテストの一時ディレクトリ名に入れる目印。
 ///
@@ -379,6 +391,163 @@ fn purge_recycled(trash: &Path) -> PathBuf {
     meta
 }
 
+/// ボリュームのルート直下に在るごみ箱ディレクトリの名前。
+///
+/// 綴りそのものは [`recycled_metadata_path`] の安全弁も見ているが、**あちらは判定・こちらは
+/// 組み立て**で向きが逆なので定数は共有しない（片方を緩めたときにもう片方が一緒に緩む形に
+/// しない）。
+const RECYCLE_BIN_DIR: &str = "$Recycle.Bin";
+
+/// `root` が在るボリュームのルート（`C:\`）。決められなければ `None`。
+///
+/// **`root` のボリュームを決めるのはここ 1 か所**（#1953）。シェル列挙の母数
+/// （[`shell_action::DeletedUnder::on_volume`]）と素の `read_dir` が別のボリュームを見ていたら
+/// 突き合わせは意味を成さないので、[`shell_action::items_deleted_under`] にも導かせず渡す。
+fn volume_root(root: &Path) -> Option<&Path> {
+    root.ancestors()
+        .last()
+        .filter(|p| !p.as_os_str().is_empty())
+}
+
+/// `volume` のごみ箱のうち**このユーザーのぶん**（`<volume>\$Recycle.Bin\<SID>`）。
+///
+/// SID で絞るのが要点である。`$Recycle.Bin` の直下には利用者ごとのディレクトリが並ぶが、
+/// シェルの列挙が返すのは自分のぶんだけなので、他人のぶんまで数えると突き合わせが常に
+/// 食い違う（＝掃き出しが毎回「覗けなかった」と読む）。
+fn user_recycle_bin(volume: &Path) -> Option<PathBuf> {
+    Some(volume.join(RECYCLE_BIN_DIR).join(current_user_sid()?))
+}
+
+/// このプロセスのユーザー SID（`S-1-5-21-…` 形式）。引けなければ `None`。
+///
+/// プロセスの間ずっと変わらないので 1 回だけ引く。
+fn current_user_sid() -> Option<&'static str> {
+    static SID: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    SID.get_or_init(query_user_sid).as_deref()
+}
+
+/// プロセストークンからユーザー SID を引く。
+fn query_user_sid() -> Option<String> {
+    let mut token = HANDLE::default();
+    // SAFETY: `GetCurrentProcess` は疑似ハンドルを返すだけで失敗しない。`token` は有効な
+    //         書き込み先で、成功したときだけ中身が入る。
+    unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }.ok()?;
+    // SAFETY: `token` は直上の `OpenProcessToken` が返した `TOKEN_QUERY` 付きの有効なハンドル。
+    let sid = unsafe { token_user_sid(token) };
+    // SAFETY: 同上。閉じるのはここだけ。
+    let _ = unsafe { CloseHandle(token) };
+    sid
+}
+
+/// `TokenUser` を読み、SID を文字列にする。
+///
+/// # Safety
+/// `token` は `TOKEN_QUERY` を持つ有効なトークンハンドルであること。
+unsafe fn token_user_sid(token: HANDLE) -> Option<String> {
+    // SAFETY: 呼び出し側の契約により `token` は有効。1 回目は長さを聞くだけ（バッファ不足で
+    //         `Err` が返るので握る）、2 回目はその長さぶん確保した領域へ書かせる。`raw` は
+    //         成功したときだけ確保され、その場で `LocalFree` する。
+    unsafe {
+        let mut len = 0u32;
+        let _ = GetTokenInformation(token, TokenUser, None, 0, &mut len);
+        // `TOKEN_USER` はポインターを含むので `Vec<u8>` では整列が足りない。`u64` で確保して
+        // 整列を型に持たせる（`len` が 0 でも 1 要素は取り、空スライスを参照しない）。
+        let mut buf = vec![0u64; (len as usize).div_ceil(std::mem::size_of::<u64>()).max(1)];
+        GetTokenInformation(
+            token,
+            TokenUser,
+            Some(buf.as_mut_ptr().cast()),
+            len,
+            &mut len,
+        )
+        .ok()?;
+        let user = &*(buf.as_ptr() as *const TOKEN_USER);
+        let mut raw = PWSTR::null();
+        ConvertSidToStringSidW(user.User.Sid, &mut raw).ok()?;
+        let text = raw.to_string().ok();
+        let _ = LocalFree(Some(HLOCAL(raw.0 as *mut std::ffi::c_void)));
+        text
+    }
+}
+
+/// `dir`（＝このユーザーのごみ箱）で、`$R…` と対になっている `$I…` の名前（#1953）。
+///
+/// # なぜ「対になっているもの」だけを数えるのか
+///
+/// シェルの列挙に出るのは `$I` と `$R` が**両方**揃った項目だけである。開発機の実測では
+/// `$I` が 506 個・`$R` が 3 個で、シェルが返したのは 3 件——`$R` を伴わない `$I` が 503 個
+/// 残っていた（`$R` を消したあとで `$I` の削除に失敗した回の残骸。[`purge_recycled`] の
+/// 順序の節）。素の `$I` を数えて突き合わせると、**平常時から 500 件ずれる**。
+///
+/// # 綴りは生の UTF-16 で持つ（#1563 / #1785）
+///
+/// `$R`/`$I` 名は元の名前から**拡張子だけ**を引き継ぐので、妥当な UTF-16 でない拡張子が
+/// ここへ入ってくる。`String` へ畳むと別々の項目が同じ名前に見え、対の数を取り違える。
+fn paired_metadata_names(dir: &Path) -> std::io::Result<HashSet<Vec<u16>>> {
+    use std::os::windows::ffi::OsStrExt;
+
+    let entries = match std::fs::read_dir(dir) {
+        Ok(it) => it,
+        // ごみ箱ディレクトリは、そのボリュームへ最初に何かを送ったときに作られる。無いなら
+        // 送られた項目も無い＝対は 0 件で、これは**測れなかったのではない**。
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(HashSet::new()),
+        Err(e) => return Err(e),
+    };
+    let names: Vec<Vec<u16>> = entries
+        .flatten()
+        .map(|e| e.file_name().encode_wide().collect())
+        .collect();
+    Ok(paired_metadata(&names))
+}
+
+/// [`paired_metadata_names`] の判定そのもの。`$I…` のうち、対の `$R…` が一覧に在るものを返す。
+///
+/// 先頭 2 コードユニットが `$I`（`I` の大文字小文字は問わない）で、2 つ目を `R` / `r` に
+/// 差し替えた名前が一覧に在れば対である。**差し替える以外は 1 コードユニットも変えない**
+/// ——対の 2 つは OS が同時に作るので残りは同じ綴りで、そこを畳むと別の項目と取り違える。
+fn paired_metadata(names: &[Vec<u16>]) -> HashSet<Vec<u16>> {
+    const DOLLAR: u16 = b'$' as u16;
+    let all: HashSet<&[u16]> = names.iter().map(Vec::as_slice).collect();
+    names
+        .iter()
+        .filter(|name| {
+            name.len() >= 2
+                && name[0] == DOLLAR
+                && (name[1] == b'I' as u16 || name[1] == b'i' as u16)
+        })
+        .filter(|name| {
+            b"Rr".iter().any(|marker| {
+                let mut mate = (*name).clone();
+                mate[1] = u16::from(*marker);
+                all.contains(mate.as_slice())
+            })
+        })
+        .cloned()
+        .collect()
+}
+
+/// [`paired_metadata_names`] を呼び、失敗した理由を `error` へ**上書きで**置く。
+///
+/// 1 回の掃き出しで最大 [`STABLE_COUNT_ATTEMPTS`] 回 × 2 回呼ばれるので、`Vec` へ積むと同じ
+/// 理由が並ぶ。理由は 1 つあれば足りる（読めない相手も原因も毎回同じ）。
+fn count_pairs(bin: Option<&Path>, error: &mut Option<String>) -> Option<HashSet<Vec<u16>>> {
+    match paired_metadata_names(bin?) {
+        Ok(names) => Some(names),
+        Err(e) => {
+            *error = Some(format!("ごみ箱を素で数えられなかった: {e}"));
+            None
+        }
+    }
+}
+
+/// 「列挙の前後で対の数が同じ」回を探す試行回数（#1953）。
+///
+/// 1 回ごとにごみ箱を列挙し直すので**空振りは高くつく**（列挙は中身に比例する。#1571）。
+/// ごみ箱が動くのは他スレッドがちょうどその窓で送った／消したときだけなので、数回で足りる。
+/// 使い切っても揃わなかった回は突き合わせを見送る——「覗けなかった」と読んで毎回目印を
+/// 残すより、次の実行に託すほうが安い。
+const STABLE_COUNT_ATTEMPTS: usize = 3;
+
 /// 「元の場所」が `root` 配下にあるごみ箱項目を消す（#1920 / #1922）。**回収し切れなければ
 /// 苦情を返す。**
 ///
@@ -398,29 +567,122 @@ fn purge_recycled(trash: &Path) -> PathBuf {
 /// （測れなかっただけの回に目印を出すと本当の残骸と区別が付かない）。同じ [`in_bin`] を
 /// 逆向きに使う——この規則は [`in_bin`] の doc にある。
 ///
-/// # 0 件は「掃くものが無かった」と読む（#1953）
+/// # 0 件を「掃くものが無かった」と読んではいけない（#1953）
 ///
-/// この畳み方は **`items_deleted_under` が全部見えている**ことに賭けている。`$I` が他プロセスに
-/// 開かれている項目は列挙から丸ごと消える（`FILE_SHARE_READ` を許しても `Ok(([], 0))`。実測）
-/// ので、そのとき掃き出しは何もせず `None` を返し、[`reap_one`] は目印を落とす。
-/// **列挙に出ない相手の不在は証明できない**のでここでは扱わない——#1953 が受け持つ。
+/// `$I` を他プロセスに開かれている項目は、シェルの列挙から**項目ごと消える**
+/// （`share_mode(0)` はもちろん `FILE_SHARE_READ` を許しても消える。実測）。当たり 0 件が
+/// 返るだけなので、そのまま読むと掃き出しは何もせず `None` を返し、[`reap_one`] が目印の
+/// 一時ディレクトリを撤去する——[`reap_orphans`] が `$R` を名指しする材料はその目印だけ
+/// なので、**ロックが解けても二度と拾えない**。
+///
+/// **列挙に出ない相手の不在は証明できない**ので、シェルに聞くのをやめて `$Recycle.Bin\<SID>`
+/// を素の `read_dir` で数え、シェルが返した件数と突き合わせる。差があれば「覗けなかった項目が
+/// ある」と分かる——**どの一時ディレクトリのものかは特定できなくても、目印を落とさない判断は
+/// できる**。保守的に倒れる（覗けない項目が在る間は目印が残るだけ）ので、利用者の項目に
+/// 誤って触ることはない。
+///
+/// 数えるのは「`$R` と対になっている `$I`」だけである（[`paired_metadata_names`]）。
+///
+/// ## 数えるのは列挙の前と後の 2 回で、**揃った回だけ**を採る
+///
+/// `cargo test --lib` は**同じプロセスの別スレッド**が並行してごみ箱へ送り・消す。片側 1 回
+/// だけ数えると、列挙している間に足された／消された項目がそのまま差になる:
+///
+/// - 先に数えて後で列挙 → その間に**消えた**項目が「覗けなかった」に化ける（偽陽性）。
+/// - 先に列挙して後で数える → その間に**足された**項目が同じく化ける。
+///
+/// **前後の交わりを採るだけでは足りない。** 交わりは「途中で現れた項目」を母数から落とすが、
+/// シェルの側（[`shell_action::DeletedUnder::on_volume`]）はその項目を数えている——差が
+/// 1 つ相殺され、**本当に覗けなかった項目を見落とす**。左右で数える集合を揃えられない以上、
+/// 動いた回は答えを出さないのが正しい。
+///
+/// だから列挙を挟んで 2 回数え、**前後が一致した回だけ**を突き合わせに使う（一致しなければ
+/// [`STABLE_COUNT_ATTEMPTS`] 回まで測り直す）。一致した回は列挙の間ごみ箱が動いていない
+/// ということなので、差はそのまま「在るのに列挙へ出てこなかった」件数になる。
+///
+/// ## 消すのは数え終えてから
+///
+/// [`purge_recycled`] はごみ箱から対を消すので、先に消すと 2 回目の数えから自分の項目が
+/// 落ち、差が生まれる。
 fn sweep_bin_complaint(root: &Path) -> Option<String> {
-    let (trash, unresolved) = match shell_action::items_deleted_under(root) {
-        Ok(v) => v,
-        Err(e) => {
-            return Some(format!(
-                "残骸をごみ箱から選べなかった（残骸がごみ箱に残る）: {e:?} / {}",
-                root.display()
-            ));
+    let Some(volume) = volume_root(root) else {
+        return Some(format!(
+            "残骸を数えるボリュームを決められなかった（残骸がごみ箱に残る）: {}",
+            root.display()
+        ));
+    };
+
+    let mut reasons: Vec<String> = Vec::new();
+    // 突き合わせる相手。SID を引けない環境では突き合わせを諦めるが、**苦情は出す**——
+    // 「測れなかった」を「大丈夫」へ畳まない（[`in_bin`] の規則と同じ向き）。項目ごとに
+    // 起こりうる「元の場所が読めない」（[`shell_action::items_deleted_under`]）とは違い、
+    // これはプロセス全体で一度きり・環境が壊れているときにしか起きない。
+    let bin = match user_recycle_bin(volume) {
+        Some(dir) => Some(dir),
+        None => {
+            reasons.push("このユーザーの SID を引けなかった".to_string());
+            None
         }
     };
+
+    // 列挙を挟んで前後で数え、**前後が一致した回**だけを突き合わせに使う（上の節）。
+    let mut count_error: Option<String> = None;
+    let mut found: Option<shell_action::DeletedUnder> = None;
+    let mut settled: Option<usize> = None;
+    for _ in 0..STABLE_COUNT_ATTEMPTS {
+        let before = count_pairs(bin.as_deref(), &mut count_error);
+        let got = match shell_action::items_deleted_under(root, volume) {
+            Ok(v) => v,
+            Err(e) => {
+                return Some(format!(
+                    "残骸をごみ箱から選べなかった（残骸がごみ箱に残る）: {e:?} / {}",
+                    root.display()
+                ));
+            }
+        };
+        let after = count_pairs(bin.as_deref(), &mut count_error);
+        // 列挙をやり直した回もあるので、**消す相手は最後に測った回**のものを使う。
+        found = Some(got);
+        match (before, after) {
+            (Some(b), Some(a)) if b == a => {
+                settled = Some(b.len());
+                break;
+            }
+            // 数えられなかった回は打ち切る——同じ理由で失敗し続ける（苦情は下で積む）。
+            (None, _) | (_, None) => break,
+            // 列挙の間にごみ箱が動いた。**その差は「覗けなかった」ではない**ので測り直す。
+            (Some(_), Some(_)) => {}
+        }
+    }
+    let found = found.expect("試行回数は 1 以上なのでループは必ず 1 回は回る");
+    if let Some(why) = count_error {
+        reasons.push(why);
+    }
+    // 揃わなかった回は突き合わせを見送る（0 件＝覗けなかった項目は無い、と読む）。
+    let blind = settled.map_or(0, |pairs| pairs.saturating_sub(found.on_volume));
+
     // 読み直す相手は [`purge_recycled`] が返す——`$R` が消えた対は `$I` の側が残骸になる。
-    let checks: Vec<PathBuf> = trash.iter().map(|p| purge_recycled(p)).collect();
+    let checks: Vec<PathBuf> = found.paths.iter().map(|p| purge_recycled(p)).collect();
     let left: Vec<&PathBuf> = checks.iter().filter(|p| in_bin(p) != Some(false)).collect();
-    (!left.is_empty() || unresolved > 0).then(|| {
+
+    if !left.is_empty() {
+        reasons.push(format!("ごみ箱から消せなかった: 残り {left:?}"));
+    }
+    if found.unresolved > 0 {
+        reasons.push(format!(
+            "実体パスを解決できなかった {} 件",
+            found.unresolved
+        ));
+    }
+    if blind > 0 {
+        reasons.push(format!(
+            "シェルの列挙が覗けなかった項目が {blind} 件在る（`$I` を掴まれている）"
+        ));
+    }
+    (!reasons.is_empty()).then(|| {
         format!(
-            "残骸をごみ箱から消せなかった: 残り {left:?} / 実体パスを解決できなかった \
-             {unresolved} 件 / {}",
+            "残骸を回収し切れなかった（{}）: {}",
+            reasons.join(" / "),
             root.display()
         )
     })
@@ -824,6 +1086,8 @@ mod tests {
     /// ——残骸が `%TEMP%` に残ったままになる（#1708 に戻る）。
     #[test]
     fn the_sweep_takes_back_what_the_code_under_test_recycled() {
+        // 撤去されることを測るので、列挙から項目を隠すテストとは並べない（[`reaper_lock`]）。
+        let _serial = reaper_lock();
         let _com = ComScope::new();
         let root;
         let trash = {
@@ -1109,12 +1373,23 @@ mod tests {
         assert_eq!(orphan_pid(".tmpAbCdEf"), None, "素の一時ディレクトリ");
     }
 
-    /// 掃除役を直接呼ぶテストを直列化する関門。
+    /// 回収の実績を測るテストを直列化する関門。
     ///
-    /// [`reap_orphans`] は `%TEMP%` **全域**を相手に「死んだ PID のディレクトリ」を消す。
-    /// 掃除役を呼ぶテストと、掃除役に見せるための残骸を組み立てるテストが並行に走ると、
-    /// **組み立ての途中で相手に消される**（`write` が `NotFound` で落ちる）。共有資源を
-    /// 握る側を数える形にはできない（`%TEMP%` は誰のものでもない）ので、呼ぶ側を並べない。
+    /// 相手は 2 つあり、**どちらも「誰のものでもない共有資源」**なので、握る側を数える形には
+    /// できない。呼ぶ側を並べないことで避ける。
+    ///
+    /// - `%TEMP%`: [`reap_orphans`] は全域を相手に「死んだ PID のディレクトリ」を消す。
+    ///   掃除役を呼ぶテストと、掃除役に見せるための残骸を組み立てるテストが並行に走ると、
+    ///   **組み立ての途中で相手に消される**（`write` が `NotFound` で落ちる）。
+    /// - **ごみ箱**（#1953）: 掃き出しの「覗けなかった項目がある」判定は**ボリューム全体**を
+    ///   見る——どの一時ディレクトリのものかは特定できないので、そう作ってある
+    ///   （[`sweep_bin_complaint`] の doc）。つまり
+    ///   [`a_sweep_that_cannot_see_every_item_keeps_its_temp_dir`] が `$I` を掴んでいる間は、
+    ///   **並行して落ちた掃き出しも一様に目印を残す**。撤去されることを assert する側と
+    ///   隠す側を並べない。
+    ///
+    /// [`a_sweep_that_cannot_see_every_item_keeps_its_temp_dir`]:
+    ///     tests::a_sweep_that_cannot_see_every_item_keeps_its_temp_dir
     fn reaper_lock() -> std::sync::MutexGuard<'static, ()> {
         static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         LOCK.lock().unwrap_or_else(|e| e.into_inner())
@@ -1340,6 +1615,187 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// **列挙から隠れた項目が在る回は、目印の一時ディレクトリを残す**（#1953）。
+    ///
+    /// `$I` を他プロセスに開かれた項目は、シェルの列挙から**項目ごと消える**。掃き出しから
+    /// 見ると当たり 0 件で、「掃くものが無かった」と区別が付かない——そのまま撤去すると
+    /// [`reap_orphans`] が `$R` を名指しする材料が消え、ロックが解けても二度と拾えない。
+    ///
+    /// 隠すのは**自分が送った項目の `$I`** である。`$R` の後始末は [`Recycled`] が持つ
+    /// （握っているパスを直接消すので列挙を通らない＝ロックの影響を受けない）。
+    ///
+    /// 後半でロックを解いて [`reap_one`] を呼び、**解放後の実行で回収されること**まで見る。
+    /// ここを省くと「常に目印を残す」実装——つまり `%TEMP%` に残骸が単調に増える #1708 への
+    /// 逆戻り——が素通りする。
+    ///
+    /// **`Drop` が [`FAILURE_MARKER`] を 1 行出すのは、この試験では正しい振る舞いである。**
+    #[test]
+    fn a_sweep_that_cannot_see_every_item_keeps_its_temp_dir() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        // `$I` を掴んでいる間は**並行して落ちた掃き出しも一様に目印を残す**ので、撤去を
+        // 測る側と並べない（[`reaper_lock`]）。
+        let _serial = reaper_lock();
+        let _com = ComScope::new();
+
+        let swept = temp_dir();
+        let root = swept.path().to_path_buf();
+        let file = root.join("enum_blind_probe.txt");
+        std::fs::write(&file, b"x").expect("write");
+
+        // `$R` の後始末はこのガードが持つ。`locked` を先に手放してから落ちるように、
+        // 宣言はここ（＝`locked` より前）に置く。
+        let (guard, result) = Recycled::send(&LocalFileSystem::new(), std::slice::from_ref(&file));
+        result.expect("ごみ箱へ送れる");
+        let trash = guard.trash_paths();
+        assert_eq!(trash.len(), 1, "ごみ箱内パスを捕捉できていない");
+        let meta = recycled_metadata_path(&trash[0]).expect("捕捉した `$R` は消してよい形のはず");
+
+        let locked = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&meta)
+            .expect("`$I` を削除共有なしで開ける");
+
+        // 前提: この状態でシェルの列挙は項目を返さない。ここが崩れると（＝列挙に出るように
+        // なると）この試験は別のものを測っていることになる。
+        let volume = volume_root(&root).expect("一時ディレクトリのボリューム");
+        let hidden = shell_action::items_deleted_under(&root, volume).expect("ごみ箱を列挙できる");
+        assert!(
+            hidden.paths.is_empty(),
+            "前提: `$I` を掴んでいる間はシェルの列挙に出ない: {:?}",
+            hidden.paths
+        );
+
+        // ロックを握ったまま落とす。宣言順に任せると `locked` が先に外れて掃き出しが成功する。
+        drop(swept);
+
+        assert!(
+            root.exists(),
+            "覗けなかった項目が在るのに一時ディレクトリを撤去した（次の実行が拾えなくなる）: {}",
+            root.display()
+        );
+        let name = root
+            .file_name()
+            .and_then(|n| n.to_str())
+            .expect("一時ディレクトリ名を読める");
+        assert_eq!(
+            orphan_pid(name),
+            Some(std::process::id()),
+            "残したディレクトリが [`reap_orphans`] の拾える形になっていない: {name}"
+        );
+
+        // 解放したら、次の実行に当たる [`reap_one`] が回収し切る。
+        drop(locked);
+        assert_eq!(
+            reap_one(&root),
+            None,
+            "ロックが解けたのに回収できていない: {}",
+            root.display()
+        );
+        assert!(
+            !root.exists(),
+            "回収し切ったのに一時ディレクトリが残っている: {}",
+            root.display()
+        );
+        assert_eq!(in_bin(&trash[0]), Some(false), "ごみ箱の `$R` が残っている");
+        assert_eq!(in_bin(&meta), Some(false), "ごみ箱の `$I` が残っている");
+    }
+
+    /// 対の判定は**綴りをそのまま**見る（#1953 / #1563）。
+    ///
+    /// 数えたいのは「シェルの列挙に出る項目」＝ `$I` と `$R` が揃ったものだけである。実機の
+    /// ごみ箱には `$R` を伴わない `$I` が数百個残っている（開発機の実測で 506 対 3）ので、
+    /// 対で絞らないと**平常時から数百件ずれる**。
+    ///
+    /// 未対サロゲートの拡張子（#1563）は `String` を経由すると `U+FFFD` へ潰れ、**別々の項目が
+    /// 同じ名前に見える**。ここは生の UTF-16 のまま突き合わせる。
+    #[test]
+    fn only_a_metadata_file_that_has_its_data_file_counts_as_a_pair() {
+        /// `$I…` / `$R…` を組み立てる。`ext` は生の UTF-16（未対サロゲートを含みうる）。
+        fn name(marker: char, stem: &str, ext: &[u16]) -> Vec<u16> {
+            let mut wide: Vec<u16> = format!("${marker}{stem}").encode_utf16().collect();
+            wide.extend_from_slice(ext);
+            wide
+        }
+        let txt: Vec<u16> = ".txt".encode_utf16().collect();
+        // 未対サロゲートを 1 つだけ含む拡張子。`String` へ畳むとこの 2 つは同じ綴りになる。
+        let lead_a = vec![u16::from(b'.'), 0xD800];
+        let lead_b = vec![u16::from(b'.'), 0xD801];
+
+        let names = vec![
+            name('I', "AAAAAA", &txt), // 対が揃っている
+            name('R', "AAAAAA", &txt),
+            name('I', "BBBBBB", &txt),    // `$R` が無い（列挙に出ない残骸）
+            name('R', "CCCCCC", &txt),    // `$I` が無い（列挙に出ない）
+            name('I', "DDDDDD", &lead_a), // 対が揃っている（未対サロゲート）
+            name('R', "DDDDDD", &lead_a),
+            name('I', "EEEEEE", &lead_a), // 対の拡張子が**別の**未対サロゲート＝対ではない
+            name('R', "EEEEEE", &lead_b),
+            name('I', "FFFFFF", &txt), // 目印の大文字小文字が食い違っても対
+            name('r', "FFFFFF", &txt),
+            "desktop.ini".encode_utf16().collect(),
+        ];
+
+        assert_eq!(
+            paired_metadata(&names),
+            HashSet::from([
+                name('I', "AAAAAA", &txt),
+                name('I', "DDDDDD", &lead_a),
+                name('I', "FFFFFF", &txt),
+            ]),
+            "対の判定が綴りをそのまま見ていない（数がずれると掃き出しの突き合わせが壊れる）"
+        );
+    }
+
+    /// **素で数える相手が、シェルが実際に項目を置く場所と一致すること**（#1953）。
+    ///
+    /// 突き合わせは `<ボリューム>\$Recycle.Bin\<SID>` を素の `read_dir` で数える。SID や
+    /// ボリュームを取り違えても**在りもしないディレクトリを数えるだけ**なので、対が 0 件に
+    /// なって差が出ず、掃き出しは黙って従来どおり（＝#1953 が直っていない状態）へ戻る。
+    /// 赤くできるのはここだけである。
+    #[test]
+    fn the_bin_we_count_by_hand_is_where_the_shell_puts_the_item() {
+        use std::os::windows::ffi::OsStrExt;
+
+        let _com = ComScope::new();
+        let dir = temp_dir();
+        let file = dir.path().join("bin_dir_probe.txt");
+        std::fs::write(&file, b"x").expect("write");
+
+        let (guard, result) = Recycled::send(&LocalFileSystem::new(), std::slice::from_ref(&file));
+        result.expect("ごみ箱へ送れる");
+        let trash = guard.trash_paths();
+        assert_eq!(trash.len(), 1, "ごみ箱内パスを捕捉できていない");
+
+        let volume = volume_root(dir.path()).expect("一時ディレクトリのボリューム");
+        let bin = user_recycle_bin(volume).expect("このユーザーの SID を引ける");
+
+        // 綴りの大文字小文字はシェルとこちらで揃う保証が無いので、同一性で見る（#958）。
+        let parent = trash[0].parent().expect("`$R` の親");
+        assert!(
+            crate::infrastructure::path_identity::same_path(parent, &bin),
+            "素で数える相手がシェルの置き場所と違う: 数える {} / 置かれた {}",
+            bin.display(),
+            parent.display()
+        );
+
+        // その相手を素で数えると、いま送った項目の `$I` が対として見える。
+        let meta = recycled_metadata_path(&trash[0]).expect("捕捉した `$R` は消してよい形のはず");
+        let meta_name: Vec<u16> = meta
+            .file_name()
+            .expect("`$I` の名前")
+            .encode_wide()
+            .collect();
+        assert!(
+            paired_metadata_names(&bin)
+                .expect("ごみ箱を素で数えられる")
+                .contains(&meta_name),
+            "送った項目の `$I` が対として数えられていない: {}",
+            meta.display()
+        );
+    }
+
     /// **`$R` が消えたら、読み直す相手は対の `$I` へ移る**（PR#1950 のレビュー指摘）。
     ///
     /// 回収完了の判定が `$R` だけを見ていると、`$I` が残った回に掃き出しが成功を名乗り、
@@ -1361,9 +1817,11 @@ mod tests {
     /// する。上位（[`sweep_bin_complaint`] / [`Recycled::drop`]）はこの戻り値をそのまま
     /// [`in_bin`] で読み直すので、ここが守られていれば `$I` の残存は必ず苦情になる。
     ///
-    /// なお**この経路には別の穴が残る**（実測 1 つ目の副産物。#1953）。`$I` が読めない項目は
-    /// `items_deleted_under` から丸ごと消えるので、掃き出しは「掃くものが無かった」と
-    /// 区別が付かず目印を落とす。列挙に出ない相手の不在は証明できないため、ここでは扱わない。
+    /// なお実測 1 つ目——`$I` が読めない項目が `items_deleted_under` から丸ごと消えること——は
+    /// それ自体が別の穴で、#1953 が受け持った。掃き出しはシェルに聞くだけでなく
+    /// `$Recycle.Bin\<SID>` を素で数えて突き合わせる（[`sweep_bin_complaint`] の doc）。
+    /// **この試験の前提は変わらない**——`$I` を掴んでも `$R` の削除は止まらないので、
+    /// 端から端まで（`$I` の削除を失敗させて）測ることは依然としてできない。
     #[test]
     fn once_the_data_file_is_gone_the_readback_moves_to_the_metadata() {
         let _com = ComScope::new();
