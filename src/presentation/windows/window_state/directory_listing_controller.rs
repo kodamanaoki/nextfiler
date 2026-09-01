@@ -526,8 +526,6 @@ impl DirectoryListingController {
         let _ = repo.save(&config);
     }
 
-    /// ナビゲーション成功時に取得済みの items を使って描画する。
-    /// `refresh_pane` と異なり `list_current()` を呼ばないため二重取得を防ぐ。
     /// 起動時（`WM_CREATE`）の初回表示を、指定ペインのアクティブタブへ同期で組み立てる（#1956）。
     ///
     /// ここだけ同期なのは、`WM_CREATE` の時点では完了通知の宛先（`notifier.set_hwnd`）がまだ
@@ -569,9 +567,31 @@ impl DirectoryListingController {
                 Vec::new()
             }
         };
+        let failed = state.ui.pane_manager.panes[pane_index]
+            .active_tab()
+            .initial_listing_failed;
         let _ = Self::apply_items_to_pane(state, pane_index, items, None, presorted);
+        if failed {
+            // 空の一覧を流したので [`apply_items_to_pane`](Self::apply_items_to_pane) が
+            // 「このフォルダーは空です」を確定させている（`placeholder_for_listing`）。**それは
+            // #1956 の症状そのもの**——開き直しが着地するまでの間、ウィンドウは失敗を空だと
+            // 言い続ける。ローカルの権限エラーなら一瞬だが、復元先が NAS なら数十秒その顔で
+            // 居座る。開き直しを投げることは確定しているので「読み込み中」へ差し替える。
+            //
+            // 開き直し（`NavKind::Replace`）自身はこれを立てない——`request_navigation` の
+            // #897 の分岐は「別の場所へ移る」ときだけ「読み込み中」にする（同じ場所の再列挙で
+            // 一覧が消えるのを避けるため）。だからここで立てるしかない。
+            if let Some(lv) = &state.ui.pane_manager.panes[pane_index]
+                .active_tab()
+                .list_view
+            {
+                lv.set_placeholder(ViewPlaceholder::Loading);
+            }
+        }
     }
 
+    /// ナビゲーション成功時に取得済みの items を使って描画する。
+    /// `refresh_pane` と異なり `list_current()` を呼ばないため二重取得を防ぐ。
     pub fn apply_items_to_active_pane(
         state: &mut WindowState,
         items: Vec<crate::domain::FileItem>,
@@ -1909,7 +1929,7 @@ mod tests {
     #[test]
     fn apply_initial_listing_marks_the_tab_when_the_listing_fails() {
         let mut state = create_test_state();
-        let _items = attach_mock_list_view(&mut state);
+        let (_items, placeholder) = attach_mock_list_view_observed(&mut state);
         state.ui.pane_manager.panes[0]
             .active_tab_mut()
             .navigator
@@ -1927,6 +1947,13 @@ mod tests {
                 .initial_listing_failed,
             "失敗した初回列挙は印を残し、空の一覧を中身として確定させてはいけない"
         );
+        // #1956 の軸は「利用者に何が見えているか」。印だけ見ていると、開き直しが着地するまで
+        // 「このフォルダーは空です」を掲げ続ける状態を誰も検査しないままになる。
+        assert_eq!(
+            *placeholder.lock().unwrap(),
+            ViewPlaceholder::Loading,
+            "開き直しを待つ間は「空です」ではなく「読み込み中」"
+        );
     }
 
     /// 列挙できた起動では印が立たない＝HWND 確定後の開き直しが走らない（#1956）。
@@ -1936,7 +1963,7 @@ mod tests {
             create_test_state_with_fs(Arc::new(crate::tests::mocks::MockFileSystem::new(vec![
                 "C:\\",
             ])));
-        let items = attach_mock_list_view(&mut state);
+        let (items, placeholder) = attach_mock_list_view_observed(&mut state);
 
         DirectoryListingController::apply_initial_listing(&mut state, 0);
 
@@ -1949,6 +1976,11 @@ mod tests {
         assert!(
             items.lock().unwrap().iter().any(|i| i.name == "dummy.txt"),
             "成功した初回列挙はそのまま描画される"
+        );
+        assert_eq!(
+            *placeholder.lock().unwrap(),
+            ViewPlaceholder::None,
+            "成功した起動に「読み込み中」を残さない"
         );
     }
 
