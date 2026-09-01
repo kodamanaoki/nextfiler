@@ -56,13 +56,13 @@ dispatch_commands! {
     }
 
     menu::IDM_DIR_NEW => {
-        FileOperationController::handle_create_dir(state, window);
+        FileOperationController::handle_create_dir(window);
     }
 
     // 新規フォルダー作成 + 選択項目の移動（#1412）。ダイアログの Shift+Enter と同じ結末で、
     // 違うのはチェックボックスが最初から入っていることだけ。
     menu::IDM_DIR_NEW_WITH_SELECTION => {
-        FileOperationController::handle_create_dir_with_selection(state, window);
+        FileOperationController::handle_create_dir_with_selection(window);
     }
 
     menu::IDM_EDIT_COPY => {
@@ -321,7 +321,7 @@ dispatch_commands! {
     // フォルダー比較マーク（#861）。逆ペインと突き合わせ、条件ダイアログで選んだ差分をマークする。
     menu::IDM_COMPARE_MARK => {
         use crate::presentation::windows::window_state::FolderCompareController;
-        FolderCompareController::mark_differences(state, window);
+        FolderCompareController::mark_differences(window);
     }
     // フォルダーの同期（#940）。走査ジョブを投げ、完了通知でプレビュー → 実行へ繋ぐ。
     menu::IDM_FOLDER_SYNC => {
@@ -436,22 +436,61 @@ dispatch_commands! {
         FileOperationController::handle_go_recycle_bin(state, window);
     }
 
+    // 一覧は投函して開く（#1942）。ここは `&mut WindowState` を握った腕なので、
+    // モーダルループを回すと再入した `wnd_proc` が作る借用と重なる。
     menu::IDM_SHOW_REGISTERED_FOLDER_DIALOG => {
-        let manager = state.services.registered_folder_manager.clone();
-        let h_font = state.ui.theme_state.h_font.unwrap_or_default();
-        let (nav_path, changed) = state
-            .services
-            .dialog_service
-            .show_registered_folder_dialog(window, manager, h_font, None);
+        crate::presentation::windows::main_window::app_message::post_app_message(
+            window,
+            crate::presentation::windows::main_window::app_message::AppMessage::ShowModalDialog(
+                crate::presentation::windows::main_window::app_message::ModalDialogKind::RegisteredFolders,
+            ),
+        );
+    }
+}
 
+impl FileOpsHandler {
+    /// 登録フォルダーの一覧を開く（[`ModalDialogKind::RegisteredFolders`] の配送先, #1942）。
+    ///
+    /// 借用は 3 区間（`popup_host` と同じ形）:
+    /// 1. **開く前**——一覧の管理オブジェクトとフォントを**値で**取る。
+    /// 2. **モーダル中**——借用ゼロ。
+    /// 3. **閉じた後**——取り直して、変更を保存し、選ばれた場所へ移動する。
+    ///
+    /// [`ModalDialogKind::RegisteredFolders`]: crate::presentation::windows::main_window::app_message::ModalDialogKind::RegisteredFolders
+    ///
+    /// # Safety
+    ///
+    /// UI スレッドから呼ぶこと。`window` はメインウィンドウであること。
+    pub(crate) unsafe fn open_registered_folders(window: HWND) {
+        use crate::presentation::windows::window_state::popup_host;
+
+        // 区間 1。
+        let Some((manager, h_font, dialog_service)) = (unsafe { popup_host::state_of(window) })
+            .map(|state| {
+                (
+                    state.services.registered_folder_manager.clone(),
+                    state.ui.theme_state.h_font.unwrap_or_default(),
+                    state.services.dialog_service.clone(),
+                )
+            })
+        else {
+            return;
+        };
+        // 区間 2。
+        let (nav_path, changed) =
+            dialog_service.show_registered_folder_dialog(window, manager, h_font, None);
+        // 区間 3。
+        let Some(state) = (unsafe { popup_host::state_of(window) }) else {
+            return;
+        };
         if changed {
             LayoutController::save_config(state, None);
         }
 
         if let Some(path_str) = nav_path {
             let path = crate::domain::virtual_path::VirtualPath::from_string(&path_str);
-            // アクティブペインはダイアログを閉じた**後**に読み直す（prelude の `active_idx` は
-            // モーダルへ入る前の値。ダイアログ中に切り替わっても取り違えない）。
+            // アクティブペインはダイアログを閉じた**後**に読み直す（開く前の値だと、
+            // モーダル中に切り替わっていたときに取り違える）。
             let active_idx = state.ui.pane_manager.active_pane_index();
             NavigationController::navigate_to_path(
                 state,

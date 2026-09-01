@@ -1,5 +1,5 @@
 //! モーダルダイアログのループを跨いで `WindowState` の排他参照を持たないことを、書き方の側で
-//! 縛る（#1940）。
+//! 縛る（#1940・#1942）。
 //!
 //! `DialogHelper::run_modal_loop` はポップアップと同じく、自分が消費しないメッセージを
 //! `DispatchMessageW` する。つまりダイアログ表示中に通常の `AppMessage` が main の `wnd_proc`
@@ -16,7 +16,7 @@
 //! 受け取らない。借用を持っているのは**その呼び出し元**なので、#1725 / #1896 と同じく
 //! **呼び出しを遡った推移閉包**を見る。走査と判定は [`common::fn_scan`] を 3 本で共有する。
 //!
-//! # 起点の作り方（3 通り要る）
+//! # 起点の作り方（4 通り要る）
 //!
 //! 1. `run_modal_loop(` を直に呼ぶ関数——各ダイアログの `show`。
 //! 2. **モーダルループを持つ型の名前**が出てくる関数（[`modal_types`]）。`let d = T::new(w);
@@ -24,6 +24,11 @@
 //!    当たってしまう。型名なら誤爆しない。#1940 の起票時に grep では挙がったのに走査が
 //!    拾わなかった `file_ops_properties.rs` の 2 か所がこれ。
 //! 3. `dispatch_commands!` の腕（[`common::fn_scan`] が疑似関数として合成する）。
+//! 4. **`DialogService` のメソッド名**（[`service_modal_methods`]）。`state.services.
+//!    dialog_service.show_xxx(…)` はトレイトオブジェクト越しなので実装まで辿れない。実装の側
+//!    （`dialogs/service.rs`）から「モーダルループへ届くメソッド」を機械的に導き、その名前で
+//!    呼び出し側を起点にする。`show_create_dir_dialog` のような固有名なので、2 と違って名前
+//!    解決でも誤爆しない（#1942）。
 //!
 //! # 直し方
 //!
@@ -37,17 +42,25 @@
 //! `&mut WindowState` を引数に取った時点で**呼び出し元が握ったまま**になるので閉じない
 //! （`src/presentation/windows/window_state/popup_host.rs` のモジュールコメント）。
 //!
-//! # ここが見ていないもの（#1942 へ）
+//! # 戻り値が操作の続きを駆動するもの（#1942）
 //!
-//! - **`DialogService` 越しの経路**（`state.services.dialog_service.show_xxx(…)`）。トレイト
-//!   オブジェクトのメソッド呼び出しなので、この走査器は実装（`dialogs/service.rs` の
-//!   `FileOperationDialog` など）まで辿れない。**戻り値が実行中の操作の続きを駆動する**もの
-//!   （削除確認・上書き確認・一括リネーム・圧縮/展開/分割・重複確認）が集まっており、投函
-//!   方式への書き換えは制御フローの作り直しになるため #1940 では扱わない。**この検査を
-//!   通すために `DialogService` へ迂回すると黙って抜けられる**点に注意。
-//! - `MessageBoxW` と `IFileDialog::Show`。OS の中で同じようにメッセージを配送するが、確認
-//!   ダイアログはほぼ全経路にあるので数が桁違いになる。この検査は自前のモーダルループ
-//!   （`run_modal_loop`）だけを対象にする。
+//! `DialogService` 越しに開いていた側は、#1940 の「開いて閉じたら続き」とは形が違った——削除
+//! 確認の `bool` がそのまま可否になり、一括リネームの outcome がリネームの内容になる。投函へ
+//! 倒すと呼び出し元は「答えを待つ」形をやめる必要があるので、**門番と承認の判断を投函の前へ
+//! 残し、ダイアログとその後始末だけを配送先へ移す**形にしてある。判断まで配送先へ動かすと、
+//! 「何を確かめてから開いたのか」が経路ごとに散る（`confirm_duplicate` の
+//! [`DuplicateApproval`] がその形の例で、承認を出す場所は 1 つのまま、モーダルを回す枝だけを
+//! 投函へ回している）。
+//!
+//! [`DuplicateApproval`]: ../src/presentation/windows/window_state/file_operation_controller/operations.rs
+//!
+//! # ここが見ていないもの
+//!
+//! `MessageBoxW` と `IFileDialog::Show`。OS の中で同じようにメッセージを配送するが、確認
+//! ダイアログはほぼ全経路にあるので数が桁違いになる。この検査は自前のモーダルループ
+//! （`run_modal_loop`）だけを対象にする——`show_error_message` / `show_confirm_dialog` を
+//! 起点から外しているのはそのためで、外していることは
+//! [`the_scanner_seeds_dialog_service_calls`] が直接見ている。
 
 use std::collections::BTreeSet;
 
@@ -66,8 +79,16 @@ const MODAL_ENTRY: &str = "run_modal_loop(";
 const MODAL_LOOP_OWNER: &str = "DialogHelper";
 
 /// 起点の下限。走査が壊れて 0 件になっても「違反なし」で緑になるので、実数
-/// （2026-08 時点で 40 件超）より下に置いて死亡を検出する。
-const MIN_MODAL_ENTRIES: usize = 30;
+/// （2026-08 時点で 90 件超）より下に置いて死亡を検出する。
+const MIN_MODAL_ENTRIES: usize = 40;
+
+/// `DialogService` の実装。ここからモーダルへ届くメソッド名を機械的に導く（#1942）。
+const SERVICE_IMPL_FILE: &str = "dialogs/service.rs";
+const SERVICE_IMPL_TY: &str = "WindowsDialogService";
+
+/// `DialogService` の実装メソッドの下限。走査がこの `impl` を見失うと**サービス越しの経路が
+/// まるごと**起点から消えるので、0 件でも緑にならないよう置く（2026-08 時点で 18 件）。
+const MIN_SERVICE_METHODS: usize = 12;
 
 /// モーダルループを持つ型の名前（`SettingsDialog` / `PropertyDialog` …）。
 fn modal_types(funcs: &[Func]) -> BTreeSet<String> {
@@ -83,6 +104,72 @@ fn modal_types(funcs: &[Func]) -> BTreeSet<String> {
 fn opens_modal_dialog(f: &Func, types: &BTreeSet<String>) -> bool {
     let body = f.ui_body();
     body.contains(MODAL_ENTRY) || types.iter().any(|t| body.contains(&format!("{t}::")))
+}
+
+/// `DialogService` のうち、実装がモーダルループへ届くメソッドの名前。
+///
+/// # なぜ名前で拾うのか
+///
+/// 呼び出し側は `state.services.dialog_service.show_xxx(…)`——**トレイトオブジェクトのメソッド
+/// 呼び出し**なので、[`common::fn_scan`] の解決（同一ファイル / 型名 / モジュール名）はどれも
+/// 当たらず、実装（`dialogs/service.rs` の `WindowsDialogService`）まで辿れない。そこで、
+/// **実装の側から名前を機械的に導いて**呼び出し側を起点にする。
+///
+/// `.show(` を名前で解決すると `toast.show(` まで当たって全経路が偽陽性になるが、ここで拾う
+/// のは `show_create_dir_dialog` のような固有名なので誤爆しない。
+///
+/// # 1 段では足りない
+///
+/// `show_rename_dialog` の実装は `self.show_input_dialog(…)` へ委譲するだけで、モーダルループを
+/// 持つ型の名前がどこにも出てこない。1 段の判定で済ませると**この 1 つだけが起点から漏れ**、
+/// `handle_rename_path` が検査を素通りする。不動点まで回すこと（[`the_scanner_follows_service_delegation`]）。
+///
+/// [`the_scanner_follows_service_delegation`]: the_scanner_follows_service_delegation
+fn service_modal_methods(funcs: &[Func], types: &BTreeSet<String>) -> BTreeSet<String> {
+    let impls: Vec<&Func> = funcs
+        .iter()
+        .filter(|f| f.file == SERVICE_IMPL_FILE)
+        .filter(|f| f.impl_ty.as_deref() == Some(SERVICE_IMPL_TY))
+        .collect();
+    assert!(
+        impls.len() >= MIN_SERVICE_METHODS,
+        "`{SERVICE_IMPL_TY}` のメソッドが {} 件しか見つからない。走査が壊れている",
+        impls.len()
+    );
+    let mut set: BTreeSet<String> = impls
+        .iter()
+        .filter(|f| opens_modal_dialog(f, types))
+        .map(|f| f.name.clone())
+        .collect();
+    // 委譲（`show_rename_dialog` → `show_input_dialog`）を辿る。
+    loop {
+        let mut added = false;
+        for f in &impls {
+            if set.contains(&f.name) {
+                continue;
+            }
+            let body = f.ui_body();
+            if set.iter().any(|m| body.contains(&format!(".{m}("))) {
+                set.insert(f.name.clone());
+                added = true;
+            }
+        }
+        if !added {
+            break;
+        }
+    }
+    set
+}
+
+/// この関数が `DialogService` 越しにモーダルダイアログを開いているか。
+fn opens_modal_via_service(f: &Func, methods: &BTreeSet<String>) -> bool {
+    let body = f.ui_body();
+    methods.iter().any(|m| body.contains(&format!(".{m}(")))
+}
+
+/// この関数が（直接またはサービス越しに）モーダルダイアログを開いているか＝推移閉包の起点か。
+fn opens_modal(f: &Func, types: &BTreeSet<String>, methods: &BTreeSet<String>) -> bool {
+    opens_modal_dialog(f, types) || opens_modal_via_service(f, methods)
 }
 
 /// 走査器が `dispatch_commands!` の腕を見ていること。
@@ -176,6 +263,99 @@ fn the_scanner_seeds_receiver_style_dialogs() {
     );
 }
 
+/// `DialogService` 越しの経路が起点になっていること（#1942）。
+///
+/// 呼び出し側はトレイトオブジェクトのメソッド呼び出しで、走査器は実装まで辿れない。ここが
+/// 死ぬと [`nothing_holds_window_state_across_a_modal_dialog`] は**緑のまま**、削除確認・
+/// 一括リネーム・圧縮 / 展開 / 分割・重複確認の経路がまるごと検査から抜ける（#1929「走査器の
+/// 穴は少なく拾う側へ倒れる」）。だから拾えていること自体を直接見る。
+///
+/// 併せて、外している側も見る。`show_error_message` / `show_confirm_dialog` は `MessageBoxW`
+/// で自前のモーダルループを回さないので、**起点にしてはいけない**——入れると確認ダイアログを
+/// 出すだけの関数が全部起点になり、この検査が「ほぼ全経路」を要求しはじめる。
+#[test]
+fn the_scanner_seeds_dialog_service_calls() {
+    let funcs = all_functions();
+    let types = modal_types(&funcs);
+    let methods = service_modal_methods(&funcs, &types);
+
+    for expected in [
+        "show_input_dialog",
+        "show_create_dir_dialog",
+        "show_delete_confirm_dialog",
+        "show_batch_rename_dialog",
+        "show_compress_dialog",
+        "show_extract_dialog",
+        "show_split_dialog",
+        "show_duplicate_dialog",
+        "show_overwrite_confirm_dialog",
+        "show_archive_password_dialog",
+    ] {
+        assert!(
+            methods.contains(expected),
+            "`{expected}` がモーダルへ届くサービスメソッドとして拾えていない: {methods:?}"
+        );
+    }
+    for excluded in [
+        // `MessageBoxW`。自前のモーダルループを回さない。
+        "show_error_message",
+        "show_confirm_dialog",
+        // modeless（`run_modal_loop` を持たない進捗ダイアログ）。
+        "create_progress_dialog",
+    ] {
+        assert!(
+            !methods.contains(excluded),
+            "`{excluded}` を起点にしている。`run_modal_loop` を回さないものまで数えている"
+        );
+    }
+
+    // 実物の呼び出し側が起点になること。`.show_delete_confirm_dialog(` はレシーバーが
+    // `Arc<dyn DialogService>` なので、名前で拾えなければここは偽になる。
+    let opener = funcs
+        .iter()
+        .find(|f| {
+            f.name == "open_delete_confirm"
+                && f.file == "windows/window_state/file_operation_controller/operations.rs"
+        })
+        .expect("`open_delete_confirm` が見つからない。走査が壊れている");
+    assert!(
+        !opener.ui_body().contains(MODAL_ENTRY),
+        "`open_delete_confirm` が `run_modal_loop` を直に呼んでいる。この検査の前提が崩れた"
+    );
+    assert!(
+        opens_modal(opener, &types, &methods),
+        "`DialogService` 越しに開く関数を起点にできていない"
+    );
+}
+
+/// サービス内の委譲を最後まで辿っていること（#1942）。
+///
+/// `show_rename_dialog` の実装は `self.show_input_dialog(…)` を呼ぶだけで、モーダルループを持つ
+/// 型の名前がどこにも出てこない。1 段の判定で止めると**この 1 つだけ**が起点から漏れ、
+/// `handle_rename_path`（改名ダイアログを開く経路）が黙って素通りする。1 か所の漏れなので
+/// [`the_scanner_seeds_dialog_service_calls`] の名前一覧を見るだけでは気づけない——不動点まで
+/// 回していることをここで直接固定する。
+#[test]
+fn the_scanner_follows_service_delegation() {
+    let funcs = all_functions();
+    let types = modal_types(&funcs);
+    let methods = service_modal_methods(&funcs, &types);
+
+    let delegating = funcs
+        .iter()
+        .find(|f| f.name == "show_rename_dialog" && f.file == SERVICE_IMPL_FILE)
+        .expect("`show_rename_dialog` の実装が見つからない。走査が壊れている");
+    assert!(
+        !opens_modal_dialog(delegating, &types),
+        "`show_rename_dialog` の本体からモーダルループを持つ型が見えている。\
+         この検査の前提（委譲だけ）が崩れた"
+    );
+    assert!(
+        methods.contains("show_rename_dialog"),
+        "委譲を辿れていない。`show_input_dialog` へ委ねるだけのメソッドが起点から漏れる"
+    );
+}
+
 /// 走査器が**別スレッドで走る部分**を閉包から外していること。
 ///
 /// `command_handler/auth_orchestrator.rs` の `run_login` は `AuthWaitDialog`（モーダルループ）を
@@ -236,10 +416,12 @@ fn nothing_holds_window_state_across_a_modal_dialog() {
     let funcs = all_functions();
     let types = modal_types(&funcs);
 
+    let methods = service_modal_methods(&funcs, &types);
+
     let seeds: BTreeSet<usize> = funcs
         .iter()
         .enumerate()
-        .filter(|(_, f)| opens_modal_dialog(f, &types))
+        .filter(|(_, f)| opens_modal(f, &types, &methods))
         .map(|(i, _)| i)
         .collect();
 

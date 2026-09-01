@@ -197,6 +197,16 @@ pub fn active_list_anchor(state: &WindowState, window: HWND) -> (i32, i32) {
 /// 返した参照が生きている間、同じ窓の `WindowState` へ他から可変参照を作らないこと
 /// （＝この参照を握ったままメッセージループを回さないこと）。
 pub unsafe fn state_of<'a>(window: HWND) -> Option<&'a mut WindowState> {
+    // テストは `HWND(null)` で回るので、載せてある `WindowState` を先に見る（#1942、
+    // `crate::tests::modal_pump` のモジュールコメント）。載っていなければ製品の経路そのまま
+    // ——既定は null なので、製品が負うのは thread-local を 1 回読むことだけ。
+    //
+    // **載っている間は `window` を見ない。** 足場が扱えるのは 1 つの `WindowState` だけで、
+    // 複数の窓を跨ぐテストを書くならこの取り直し口ごと作り直すことになる（`with_modal_pump`
+    // が入れ子を禁じているのと同じ理由）。
+    if let Some(ptr) = crate::tests::modal_pump::installed_state() {
+        return Some(unsafe { &mut *ptr });
+    }
     let ptr = unsafe { GetWindowLongPtrW(window, GWLP_USERDATA) } as *mut WindowState;
     (!ptr.is_null()).then(|| unsafe { &mut *ptr })
 }

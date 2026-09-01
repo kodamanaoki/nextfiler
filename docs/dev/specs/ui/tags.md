@@ -435,7 +435,7 @@ GDrive の正規 URL が要求する `id:name` の対には足りない）。
   投入した一覧をそのまま信じると、作られなかった宛先へタグが移る（#1079 / #935 / #1427 と同型）。
 
 計画を登録するのは**動詞の合流点**（`submit_transfer` / `submit_single_rename` /
-`open_batch_rename` / `submit_delete` / 複製の投入）で、適用は完了の合流点
+`open_batch_rename_dialog` / `submit_delete` / 複製の投入）で、適用は完了の合流点
 （`UndoController::handle_completion`）1 箇所。
 
 ### 逆向きは導出し直さない

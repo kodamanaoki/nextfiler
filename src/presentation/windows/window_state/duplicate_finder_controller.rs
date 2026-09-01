@@ -11,12 +11,15 @@
 //!
 //! [`on_scan_complete`]: DuplicateFinderController::on_scan_complete
 
-use super::{FileOperationController, WindowState};
+use super::{FileOperationController, WindowState, popup_host};
 use crate::application::duplicate_finder::DuplicateScan;
 use crate::domain::FileSystem;
 use crate::domain::file_system::FileType;
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::components::toast_notification::ToastOptions;
+use crate::presentation::windows::main_window::app_message::{
+    AppMessage, ModalDialogKind, post_app_message,
+};
 use crate::presentation::windows::window_state::layout_controller::LayoutController;
 use std::sync::{Arc, Mutex};
 use windows::Win32::Foundation::HWND;
@@ -66,7 +69,34 @@ impl DuplicateFinderController {
     ///
     /// 呼び出し側（`FileOperationController`）が進捗ダイアログを閉じたあとに呼ぶ。閉じる前に
     /// 呼ぶと走査の進捗ダイアログの上に結果が重なる（#940 / #643 と同じ）。
-    pub fn on_scan_complete(state: &mut WindowState, window: HWND, pending: PendingDuplicateScan) {
+    /// **ここでは開かず投函する**（#1942）。呼び出し元は `&mut WindowState` を握っており、
+    /// 一覧のモーダルループはその借用と重なる。走査の結果は完了時点で確定しているので、
+    /// `pending` をそのまま連れていく。
+    pub fn on_scan_complete(window: HWND, pending: PendingDuplicateScan) {
+        post_app_message(
+            window,
+            AppMessage::ShowModalDialog(ModalDialogKind::DuplicateResult {
+                pending: Box::new(pending),
+            }),
+        );
+    }
+
+    /// 重複の一覧を出す（[`ModalDialogKind::DuplicateResult`] の配送先, #1942）。
+    ///
+    /// 借用は 3 区間（`popup_host` と同じ形）:
+    /// 1. **開く前**——フォントとサービスを**値で**取る（重複ゼロならここで畳む）。
+    /// 2. **モーダル中**——借用ゼロ。
+    /// 3. **閉じた後**——取り直して、選ばれた対象を既存の削除経路へ渡す。
+    ///
+    /// [`ModalDialogKind::DuplicateResult`]: crate::presentation::windows::main_window::app_message::ModalDialogKind::DuplicateResult
+    ///
+    /// # Safety
+    ///
+    /// `window` はメインウィンドウで、UI スレッドから呼ぶこと。
+    pub unsafe fn open_result(window: HWND, pending: PendingDuplicateScan) {
+        let Some(state) = (unsafe { popup_host::state_of(window) }) else {
+            return;
+        };
         let scan = pending
             .collected
             .lock()
@@ -88,8 +118,15 @@ impl DuplicateFinderController {
         let h_font = state.ui.theme_state.ui_font.unwrap_or_default();
         let dialog_service = state.services.dialog_service.clone();
         let root_label = crate::fl!("duplicate-root", path = pending.root.address_bar_path());
-        let Some(targets) = dialog_service.show_duplicate_dialog(window, scan, &root_label, h_font)
-        else {
+
+        // --- 2. モーダル中: `WindowState` の借用はゼロ ---
+        let targets = dialog_service.show_duplicate_dialog(window, scan, &root_label, h_font);
+
+        // --- 3. 閉じた後: 取り直してから続きをやる ---
+        let Some(state) = (unsafe { popup_host::state_of(window) }) else {
+            return;
+        };
+        let Some(targets) = targets else {
             LayoutController::restore_focus(state);
             return;
         };

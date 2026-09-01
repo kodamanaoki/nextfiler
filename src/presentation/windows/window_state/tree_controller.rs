@@ -2904,6 +2904,7 @@ mod tests {
         CapturingFileOperationNotifier, MockDialogService, MockFactory, MockFileSystem,
         MockTreeView, MockViewFactory,
     };
+    use crate::tests::modal_pump::with_modal_pump;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
 
@@ -4186,8 +4187,6 @@ mod tests {
     /// `is_renamable_tree_node` で同じ取り違えを除外済みで、削除だけが取りこぼしていた。
     #[test]
     fn deleting_a_pinned_tree_node_unpins_while_the_real_folder_still_deletes() {
-        use windows::Win32::Foundation::HWND;
-
         // (選択するノードの取り方, ピンが残るか, 確認ダイアログに出る名前, 説明)
         type Pick = fn(NodeHandle, NodeHandle) -> NodeHandle;
         let cases: &[(Pick, bool, &[&str], &str)] = &[
@@ -4220,10 +4219,9 @@ mod tests {
                 .unwrap()
                 .select_node(pick(pinned, real));
 
-            crate::presentation::windows::window_state::FileOperationController::handle_delete_paths(
-                &mut state,
-                HWND(std::ptr::null_mut()),
-            );
+            with_modal_pump(&mut state, |s, w| {
+                crate::presentation::windows::window_state::FileOperationController::handle_delete_paths(s, w)
+            });
 
             // 先に確認ダイアログを見る——「削除しますか」に答えさせた時点で、実体を消す道へ
             // 入っている（修正前のピンノードはここへ来ていた）。

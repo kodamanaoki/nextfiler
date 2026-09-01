@@ -414,6 +414,140 @@ pub enum ModalDialogKind {
         pending: Box<crate::presentation::windows::window_state::PendingTransferReport>,
         report: Box<crate::application::job_manager::TransferReport>,
     },
+    /// 圧縮（#866 / #1454 / #1478 / #1650, ダイアログの投函は #1942）。
+    ///
+    /// 対象・宛先の親・FS は押した時点で確定させる。
+    Compress {
+        request: Box<
+            crate::presentation::windows::window_state::file_operation_controller::CompressRequest,
+        >,
+    },
+    /// 分割（#868, ダイアログの投函は #1942）。
+    Split {
+        request: Box<
+            crate::presentation::windows::window_state::file_operation_controller::SplitRequest,
+        >,
+    },
+    /// 結合（#868, ダイアログの投函は #1942）。
+    Join {
+        /// 選ばれたパートの名前。ジョブはここから `.001` を辿る。
+        first_part: String,
+        /// 出力名の既定値（連番を落とした基底名）。
+        default_name: String,
+        /// 出力先（FS 境界形）。
+        dest_dir: std::path::PathBuf,
+        active_fs: std::sync::Arc<dyn crate::domain::FileSystem>,
+    },
+    /// 展開（#1275 / #1364, ダイアログの投函は #1942）。
+    ///
+    /// 対象がどこに在るか（書庫ファイル / 書庫の中）で出すダイアログが変わる。
+    Extract {
+        request: Box<
+            crate::presentation::windows::window_state::file_operation_controller::ExtractRequest,
+        >,
+    },
+    /// 複製名の入力（#1427 / #1924, ダイアログの投函は #1942）。
+    ///
+    /// 対象が 1 件のときだけ出る（複数件は解決済みの名前をそのまま使う）。この入力が
+    /// **承認を兼ねる**ので、`before_copy` の確認は重ねない。
+    DuplicateName {
+        item: Box<crate::application::job_manager::DuplicateItem>,
+        /// 複製先（＝対象と同じフォルダー）。
+        dest_dir: std::path::PathBuf,
+        fs: std::sync::Arc<dyn crate::domain::FileSystem>,
+        /// 投入元のペイン。タグ追従（#1319）の出所をここから引く。
+        pane_index: usize,
+    },
+    /// 1 ペインモードでのコピー / 移動先の入力（ダイアログの投函は #1942）。
+    ///
+    /// 2 ペインなら逆ペインが宛先なのでダイアログは出ない。**門番を通した `sources` を
+    /// そのまま載せる**——ルート・出所 FS・読み取り専用の判定は投函より前で済んでいる。
+    TransferDestination {
+        is_move: bool,
+        /// 出所のペイン。宛先 FS の解決はこのペインのナビゲーターが行う。
+        active_index: usize,
+        sources: Vec<crate::domain::file_system::TransferSource>,
+    },
+    /// 単一項目の改名（ダイアログの投函は #1942）。
+    ///
+    /// 対象と FS は押した時点で確定させる（#1545 の「一組で決める」をそのまま連れていく）。
+    RenameItem {
+        /// FS 境界形のパス。
+        path: std::path::PathBuf,
+        current_name: String,
+        fs: std::sync::Arc<dyn crate::domain::FileSystem>,
+    },
+    /// 一括リネーム（#935 / 親 #43, ダイアログの投函は #1942）。
+    ///
+    /// `items` は `..` の除外まで済んだ対象、`active_fs` はその対象自身の FS（#1545）。
+    BatchRename {
+        items: Vec<(std::path::PathBuf, String)>,
+        active_fs: std::sync::Arc<dyn crate::domain::FileSystem>,
+    },
+    /// 削除の確認（#862 / #1484, ダイアログの投函は #1942）。
+    ///
+    /// **門番はすべて通したあと**の姿を載せる——`..` の除外・読み取り専用の拒否・恒久削除を
+    /// 保証できない FS での格下げ・ごみ箱へ送れない項目の除外は投函より前で済んでいて、
+    /// 配送先は尋ねて実行につなぐだけ。
+    DeleteConfirm {
+        sources: Vec<crate::domain::file_system::TransferSource>,
+        /// ダイアログに並べる表示名（`sources` と同じ並び）。
+        names: Vec<String>,
+        permanent: bool,
+    },
+    /// 登録フォルダーの一覧（移動先として開く。ダイアログの投函は #1942）。
+    ///
+    /// 一覧の中身は開くときの最新でよいので、配送先が管理オブジェクトから引く。
+    RegisteredFolders,
+    /// 登録フォルダーの一覧を**転送先**として開く（ダイアログの投函は #1942）。
+    ///
+    /// 転送する対象は押した時点の選択で確定させる（一覧を開いている間に選択が変わりうる）。
+    TransferToRegisteredFolder {
+        is_move: bool,
+        /// 出所のペイン。宛先 FS の解決はこのペインのナビゲーターが行う。
+        active_index: usize,
+        active_fs: std::sync::Arc<dyn crate::domain::FileSystem>,
+        /// `(FS 境界形のパス, 表示名)`。表示名は進捗ダイアログに実名を出すため（#467）。
+        items: Vec<(std::path::PathBuf, String)>,
+    },
+    /// 暗号化書庫の鍵の入力（#1397, ダイアログの投函は #1942）。
+    ///
+    /// 失敗した列挙のエラーごと連れていく——中断されたら「尋ねなかったとき」と同じ失敗の
+    /// 見せ方へ落とすため。
+    ArchivePassword {
+        request: Box<
+            crate::presentation::windows::window_state::directory_listing_controller::ArchivePasswordRequest,
+        >,
+    },
+    /// フォルダー同期の実行前プレビュー（#940, ダイアログの投函は #1942）。
+    ///
+    /// 走査の結果は完了時点で確定しているので、`pending` ごと連れていく（完了後にペインから
+    /// 読み直すと、走査したのとは別のフォルダーを同期しうる）。
+    SyncPreview {
+        pending: Box<crate::presentation::windows::window_state::folder_sync_controller::PendingSync>,
+    },
+    /// ファイル検証の結果（#643, ダイアログの投函は #1942）。閉じるだけで結果は持ち帰らない。
+    FileVerify {
+        pending:
+            Box<crate::presentation::windows::window_state::file_verify_controller::PendingVerify>,
+    },
+    /// 重複ファイル検索の結果（#879, ダイアログの投函は #1942）。
+    ///
+    /// 選ばれた対象は配送先が既存の削除経路へ渡す（確認・ごみ箱・Undo をそこで作り直さない）。
+    DuplicateResult {
+        pending: Box<
+            crate::presentation::windows::window_state::duplicate_finder_controller::PendingDuplicateScan,
+        >,
+    },
+    /// フォルダー比較マークの条件選択（#861, ダイアログの投函は #1942）。
+    ///
+    /// 比較する 2 ペインも畳む索引も配送先が取り直す。
+    FolderCompare,
+    /// 新規フォルダーの作成（#1412 / #1483, ダイアログの投函は #1942）。
+    ///
+    /// `prefer_move` は「選択項目をこのフォルダーへ移動する」の初期値（専用コマンドから
+    /// 開いたときだけ真）。作る先はアクティブペインのカレントで、配送先が取り直す。
+    CreateDir { prefer_move: bool },
     /// 属性変更（#1620）。対象は押した時点の選択で確定させる。
     AttributeChange {
         active_fs: std::sync::Arc<dyn crate::domain::FileSystem>,
@@ -432,16 +566,40 @@ pub enum ModalDialogKind {
 /// 成功時はメッセージキューへ所有権が渡り、受信側 [`from_lparam`] が回収する。`PostMessageW` が
 /// 失敗した場合のみ、ここで `Box::from_raw` により所有権を回収してリークを防ぐ。戻り値は投函成功可否。
 pub fn post_app_message(hwnd: HWND, msg: AppMessage) -> bool {
+    try_post_app_message(hwnd, msg).is_ok()
+}
+
+/// [`post_app_message`] と同じ投函だが、失敗したら**載せたものを返す**。
+///
+/// 投函できなかったときに代わりの手当てが要る経路のための入口。投函した先で失敗を表示する
+/// つもりだった処理（#1942 の書庫パスワード）は、`false` を受け取っても材料が
+/// [`post_app_message`] の中で解放済みなので何も出せない——「読み込み中」のまま固まる
+/// （#897 が塞いだ形）。返してもらえば、尋ねなかったときと同じ失敗の見せ方へ落とせる。
+// `AppMessage` は大きいが、`Box` に包むと**成功する側**——ほぼ全ての投函——に余分な確保が
+// 1 つ増える。返すのは「投函できなかった元の値」で、受け取るのは失敗したときだけなので、
+// 大きさを持ち回るコストは payload の再確保より安い。
+#[allow(clippy::result_large_err)]
+pub fn try_post_app_message(hwnd: HWND, msg: AppMessage) -> Result<(), AppMessage> {
+    // テストは `HWND(null)` で回るのでモーダルの投函がここで落ちる。捕まえて配送まで回す
+    // （#1942、`crate::tests::modal_pump` のモジュールコメント）。捕まえるのはこの 1 バリアント
+    // だけで、他のメッセージは投函の成否も含めてこれまでどおり。足場が載っていなければ
+    // `capture` は受け取った値をそのまま返すので、製品では下の `PostMessageW` へ落ちる。
+    let msg = match msg {
+        AppMessage::ShowModalDialog(kind) => match crate::tests::modal_pump::capture(kind) {
+            Ok(()) => return Ok(()),
+            Err(kind) => AppMessage::ShowModalDialog(kind),
+        },
+        other => other,
+    };
     let ptr = Box::into_raw(Box::new(msg));
     // SAFETY: ptr は直前の Box::into_raw で得た有効な非ヌルポインタ。
     unsafe {
         if let Err(e) = PostMessageW(Some(hwnd), WM_APP_DISPATCH, WPARAM(0), LPARAM(ptr as isize)) {
             log::warn!("post_app_message failed for {hwnd:?}: {e:?}");
-            // 投函失敗時はキューへ渡っていないため、ここで回収して解放する。
-            drop(Box::from_raw(ptr));
-            false
+            // 投函失敗時はキューへ渡っていないため、ここで回収して呼び出し元へ返す。
+            Err(*Box::from_raw(ptr))
         } else {
-            true
+            Ok(())
         }
     }
 }

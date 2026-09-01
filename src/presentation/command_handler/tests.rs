@@ -17,6 +17,7 @@ use crate::tests::mocks::{
     CallLog, CapturingListNotifier, MockDialogService, MockFactory, MockFileSystem, MockToolbar,
     PaneCapturingListNotifier,
 };
+use crate::tests::modal_pump::with_modal_pump;
 
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
@@ -1088,9 +1089,10 @@ fn is_checked(setup: &TestSetup, pane: usize, index: i32) -> bool {
 fn compare_mark_checks_items_missing_or_newer_than_the_other_pane() {
     let (mut setup, dialogs) = setup_compare_panes();
     dialogs.push_compare_result(Some(CompareCriteria::default()));
-    let window = HWND(std::ptr::null_mut());
 
-    let res = FileOpsHandler::handle(window, &mut setup.state, menu::IDM_COMPARE_MARK as u32);
+    let res = with_modal_pump(&mut setup.state, |s, w| {
+        FileOpsHandler::handle(w, s, menu::IDM_COMPARE_MARK as u32)
+    });
     assert_eq!(res, Some(LRESULT(0)));
 
     assert!(!is_checked(&setup, 0, 0), "`..` はマークしないべき");
@@ -1134,9 +1136,10 @@ fn compare_mark_sees_rows_hidden_by_the_other_panes_filter() {
         Some("*.jpg"),
     );
     dialogs.push_compare_result(Some(CompareCriteria::default()));
-    let window = HWND(std::ptr::null_mut());
 
-    FileOpsHandler::handle(window, &mut setup.state, menu::IDM_COMPARE_MARK as u32);
+    with_modal_pump(&mut setup.state, |s, w| {
+        FileOpsHandler::handle(w, s, menu::IDM_COMPARE_MARK as u32)
+    });
     assert!(
         !is_checked(&setup, 0, 1),
         "逆ペインのフィルターで隠れているだけの同名項目を欠落扱いにしてはならない"
@@ -1147,9 +1150,10 @@ fn compare_mark_sees_rows_hidden_by_the_other_panes_filter() {
 fn compare_mark_does_nothing_when_the_dialog_is_cancelled() {
     let (mut setup, dialogs) = setup_compare_panes();
     dialogs.push_compare_result(None);
-    let window = HWND(std::ptr::null_mut());
 
-    let res = FileOpsHandler::handle(window, &mut setup.state, menu::IDM_COMPARE_MARK as u32);
+    let res = with_modal_pump(&mut setup.state, |s, w| {
+        FileOpsHandler::handle(w, s, menu::IDM_COMPARE_MARK as u32)
+    });
     assert_eq!(res, Some(LRESULT(0)));
     for index in 0..4 {
         assert!(
@@ -1169,9 +1173,10 @@ fn compare_mark_remembers_the_last_criteria_for_the_next_run() {
         size_differs: true,
     };
     dialogs.push_compare_result(Some(chosen));
-    let window = HWND(std::ptr::null_mut());
 
-    FileOpsHandler::handle(window, &mut setup.state, menu::IDM_COMPARE_MARK as u32);
+    with_modal_pump(&mut setup.state, |s, w| {
+        FileOpsHandler::handle(w, s, menu::IDM_COMPARE_MARK as u32)
+    });
     assert_eq!(setup.state.ui.ui_components.compare_criteria, Some(chosen));
 }
 
@@ -1181,9 +1186,10 @@ fn compare_mark_is_inert_in_single_pane_view() {
     let mut setup = TestSetup::new();
     let dialogs = setup.attach_dialog_service();
     assert_eq!(setup.state.ui.pane_manager.panes.len(), 1);
-    let window = HWND(std::ptr::null_mut());
 
-    let res = FileOpsHandler::handle(window, &mut setup.state, menu::IDM_COMPARE_MARK as u32);
+    let res = with_modal_pump(&mut setup.state, |s, w| {
+        FileOpsHandler::handle(w, s, menu::IDM_COMPARE_MARK as u32)
+    });
     assert_eq!(res, Some(LRESULT(0)), "コマンドはここで消費されるべき");
     assert!(
         dialogs.compare_other_path.lock().unwrap().is_none(),
@@ -1309,9 +1315,10 @@ fn folder_sync_previews_unreadable_branches_even_without_differences() {
     };
     let pending = pending_sync(&setup, scan.clone());
     dialogs.push_sync_preview_result(None);
-    let window = HWND(std::ptr::null_mut());
 
-    FolderSyncController::on_scan_complete(&mut setup.state, window, pending);
+    with_modal_pump(&mut setup.state, |_, w| {
+        FolderSyncController::on_scan_complete(w, pending)
+    });
     assert_eq!(
         dialogs.sync_preview_scan.lock().unwrap().as_ref(),
         Some(&scan)
@@ -1325,9 +1332,10 @@ fn folder_sync_shows_no_preview_when_there_are_no_differences() {
     setup.make_dual_panes("C:\\test_dir");
     let dialogs = setup.attach_dialog_service();
     let pending = pending_sync(&setup, SyncScan::default());
-    let window = HWND(std::ptr::null_mut());
 
-    FolderSyncController::on_scan_complete(&mut setup.state, window, pending);
+    with_modal_pump(&mut setup.state, |_, w| {
+        FolderSyncController::on_scan_complete(w, pending)
+    });
     assert!(dialogs.sync_preview_scan.lock().unwrap().is_none());
 }
 
@@ -1339,9 +1347,10 @@ fn folder_sync_previews_the_scanned_differences_with_both_paths() {
     let scan = one_difference(&setup);
     let pending = pending_sync(&setup, scan.clone());
     dialogs.push_sync_preview_result(None);
-    let window = HWND(std::ptr::null_mut());
 
-    FolderSyncController::on_scan_complete(&mut setup.state, window, pending);
+    with_modal_pump(&mut setup.state, |_, w| {
+        FolderSyncController::on_scan_complete(w, pending)
+    });
     assert_eq!(
         dialogs.sync_preview_scan.lock().unwrap().as_ref(),
         Some(&scan)
@@ -1366,9 +1375,10 @@ fn folder_sync_remembers_the_approved_mode_for_the_next_run() {
     let pending = pending_sync(&setup, one_difference(&setup));
     let plan = SyncPlan::from_scan(&one_difference(&setup), SyncMode::Mirror);
     dialogs.push_sync_preview_result(Some(plan));
-    let window = HWND(std::ptr::null_mut());
 
-    FolderSyncController::on_scan_complete(&mut setup.state, window, pending);
+    with_modal_pump(&mut setup.state, |_, w| {
+        FolderSyncController::on_scan_complete(w, pending)
+    });
     assert_eq!(
         setup.state.ui.ui_components.sync_mode,
         Some(SyncMode::Mirror)
@@ -1384,9 +1394,10 @@ fn folder_sync_keeps_the_previous_mode_when_the_preview_is_cancelled() {
     setup.state.ui.ui_components.sync_mode = Some(SyncMode::Mirror);
     let pending = pending_sync(&setup, one_difference(&setup));
     dialogs.push_sync_preview_result(None);
-    let window = HWND(std::ptr::null_mut());
 
-    FolderSyncController::on_scan_complete(&mut setup.state, window, pending);
+    with_modal_pump(&mut setup.state, |_, w| {
+        FolderSyncController::on_scan_complete(w, pending)
+    });
     assert_eq!(
         setup.state.ui.ui_components.sync_mode,
         Some(SyncMode::Mirror)
@@ -1674,7 +1685,9 @@ fn file_verify_shows_the_collected_results() {
         signature_checked: true,
     };
 
-    FileVerifyController::on_hash_complete(&mut setup.state, HWND(std::ptr::null_mut()), pending);
+    with_modal_pump(&mut setup.state, |_, w| {
+        FileVerifyController::on_hash_complete(w, pending)
+    });
 
     let calls = dialogs.file_verify_calls.lock().unwrap().clone();
     assert_eq!(calls.len(), 1, "結果ダイアログが 1 回開くべき");
@@ -1702,7 +1715,9 @@ fn file_verify_does_not_open_an_empty_result_dialog() {
         signature_checked: true,
     };
 
-    FileVerifyController::on_hash_complete(&mut setup.state, HWND(std::ptr::null_mut()), pending);
+    with_modal_pump(&mut setup.state, |_, w| {
+        FileVerifyController::on_hash_complete(w, pending)
+    });
 
     assert!(
         dialogs.file_verify_calls.lock().unwrap().is_empty(),
@@ -1916,11 +1931,9 @@ fn duplicate_scan_shows_the_collected_groups() {
         fs: setup.fs.clone(),
     };
 
-    DuplicateFinderController::on_scan_complete(
-        &mut setup.state,
-        HWND(std::ptr::null_mut()),
-        pending,
-    );
+    with_modal_pump(&mut setup.state, |_, w| {
+        DuplicateFinderController::on_scan_complete(w, pending)
+    });
 
     let shown = dialogs.duplicate_scan.lock().unwrap().clone();
     assert_eq!(shown, Some(duplicate_scan_with_one_group()));
@@ -1937,11 +1950,9 @@ fn duplicate_scan_reports_a_clean_empty_result_without_a_dialog() {
         fs: setup.fs.clone(),
     };
 
-    DuplicateFinderController::on_scan_complete(
-        &mut setup.state,
-        HWND(std::ptr::null_mut()),
-        pending,
-    );
+    with_modal_pump(&mut setup.state, |_, w| {
+        DuplicateFinderController::on_scan_complete(w, pending)
+    });
 
     assert!(
         dialogs.duplicate_scan.lock().unwrap().is_none(),
@@ -1966,11 +1977,9 @@ fn duplicate_scan_still_opens_the_dialog_when_something_could_not_be_read() {
         fs: setup.fs.clone(),
     };
 
-    DuplicateFinderController::on_scan_complete(
-        &mut setup.state,
-        HWND(std::ptr::null_mut()),
-        pending,
-    );
+    with_modal_pump(&mut setup.state, |_, w| {
+        DuplicateFinderController::on_scan_complete(w, pending)
+    });
 
     assert_eq!(
         dialogs.duplicate_scan.lock().unwrap().clone(),
@@ -2007,11 +2016,9 @@ fn duplicate_scan_deletes_through_the_scanned_file_system() {
         root: VirtualPath::from_physical(std::path::PathBuf::from(r"C:\test_dir")),
         fs: scanned_fs.clone(),
     };
-    DuplicateFinderController::on_scan_complete(
-        &mut setup.state,
-        HWND(std::ptr::null_mut()),
-        pending,
-    );
+    with_modal_pump(&mut setup.state, |_, w| {
+        DuplicateFinderController::on_scan_complete(w, pending)
+    });
     notifier.wait_for_completion(crate::application::job_manager::file_op::DELETE_ITEMS);
 
     assert_eq!(
@@ -2051,11 +2058,9 @@ fn duplicate_scan_deletes_nothing_when_the_dialog_is_closed() {
         root: VirtualPath::from_physical(std::path::PathBuf::from(r"C:\test_dir")),
         fs: setup.fs.clone(),
     };
-    DuplicateFinderController::on_scan_complete(
-        &mut setup.state,
-        HWND(std::ptr::null_mut()),
-        pending,
-    );
+    with_modal_pump(&mut setup.state, |_, w| {
+        DuplicateFinderController::on_scan_complete(w, pending)
+    });
 
     assert!(
         dialogs.delete_confirm_names.lock().unwrap().is_empty(),
@@ -2150,9 +2155,9 @@ fn compress_uses_the_focused_file_when_nothing_is_checked() {
         vec![parent_dir_of_test_dir(), test_dir_file("a.txt")],
         1,
     );
-    let window = HWND(std::ptr::null_mut());
-
-    FileOpsHandler::handle(window, &mut setup.state, menu::IDM_FILE_COMPRESS as u32);
+    with_modal_pump(&mut setup.state, |s, w| {
+        FileOpsHandler::handle(w, s, menu::IDM_FILE_COMPRESS as u32)
+    });
 
     let calls = dialogs.compress_calls.lock().unwrap().clone();
     assert_eq!(calls.len(), 1, "圧縮ダイアログが 1 回開くべき");
@@ -2204,9 +2209,10 @@ fn rename_dialog_ignores_the_parent_dir_entry() {
         vec![parent_dir_of_test_dir(), test_dir_file("a.txt")],
         0,
     );
-    let window = HWND(std::ptr::null_mut());
 
-    FileOpsHandler::handle(window, &mut setup.state, menu::IDM_EDIT_RENAME as u32);
+    with_modal_pump(&mut setup.state, |s, w| {
+        FileOpsHandler::handle(w, s, menu::IDM_EDIT_RENAME as u32)
+    });
     assert!(
         dialogs.rename_calls.lock().unwrap().is_empty(),
         "`..` に対して改名ダイアログを開いてはならない: {:?}",
@@ -2219,7 +2225,9 @@ fn rename_dialog_ignores_the_parent_dir_entry() {
         vec![parent_dir_of_test_dir(), test_dir_file("a.txt")],
         1,
     );
-    FileOpsHandler::handle(window, &mut setup.state, menu::IDM_EDIT_RENAME as u32);
+    with_modal_pump(&mut setup.state, |s, w| {
+        FileOpsHandler::handle(w, s, menu::IDM_EDIT_RENAME as u32)
+    });
     assert_eq!(
         dialogs.rename_calls.lock().unwrap().clone(),
         vec!["a.txt".to_string()]
@@ -2907,13 +2915,15 @@ fn trashing_skips_the_untrashable_and_keeps_deleting_the_rest() {
     let fs = setup.fs.clone();
     fs.set_untrashable(std::path::PathBuf::from(r"C:\test_dir\dot."));
 
-    FileOperationController::handle_delete_paths_with_fs(
-        &mut setup.state,
-        delete_targets(&["a.txt", "dot."]),
-        fs.clone(),
-        HWND(std::ptr::null_mut()),
-        false,
-    );
+    with_modal_pump(&mut setup.state, |s, w| {
+        FileOperationController::handle_delete_paths_with_fs(
+            s,
+            delete_targets(&["a.txt", "dot."]),
+            fs.clone(),
+            w,
+            false,
+        )
+    });
     notifier.wait_for_completion(crate::application::job_manager::file_op::DELETE_ITEMS);
 
     assert_eq!(
@@ -2960,13 +2970,15 @@ fn trashing_only_untrashable_items_never_reaches_the_confirm_dialog() {
     let fs = setup.fs.clone();
     fs.set_untrashable(std::path::PathBuf::from(r"C:\test_dir\dot."));
 
-    FileOperationController::handle_delete_paths_with_fs(
-        &mut setup.state,
-        delete_targets(&["dot."]),
-        fs.clone(),
-        HWND(std::ptr::null_mut()),
-        false,
-    );
+    with_modal_pump(&mut setup.state, |s, w| {
+        FileOperationController::handle_delete_paths_with_fs(
+            s,
+            delete_targets(&["dot."]),
+            fs.clone(),
+            w,
+            false,
+        )
+    });
 
     assert!(
         dialogs.delete_confirm_names.lock().unwrap().is_empty(),
@@ -3001,13 +3013,15 @@ fn permanent_delete_keeps_the_untrashable_items() {
     let fs = setup.fs.clone();
     fs.set_untrashable(std::path::PathBuf::from(r"C:\test_dir\dot."));
 
-    FileOperationController::handle_delete_paths_with_fs(
-        &mut setup.state,
-        delete_targets(&["a.txt", "dot."]),
-        fs.clone(),
-        HWND(std::ptr::null_mut()),
-        true,
-    );
+    with_modal_pump(&mut setup.state, |s, w| {
+        FileOperationController::handle_delete_paths_with_fs(
+            s,
+            delete_targets(&["a.txt", "dot."]),
+            fs.clone(),
+            w,
+            true,
+        )
+    });
     notifier.wait_for_completion(crate::application::job_manager::file_op::DELETE_ITEMS);
 
     assert_eq!(
@@ -3054,13 +3068,15 @@ fn turning_off_the_delete_confirmation_deletes_without_asking() {
     let (notifier, _rx) = setup.attach_job_manager_capturing();
     let fs = setup.fs.clone();
 
-    FileOperationController::handle_delete_paths_with_fs(
-        &mut setup.state,
-        delete_targets(&["a.txt"]),
-        fs.clone(),
-        HWND(std::ptr::null_mut()),
-        false,
-    );
+    with_modal_pump(&mut setup.state, |s, w| {
+        FileOperationController::handle_delete_paths_with_fs(
+            s,
+            delete_targets(&["a.txt"]),
+            fs.clone(),
+            w,
+            false,
+        )
+    });
     notifier.wait_for_completion(crate::application::job_manager::file_op::DELETE_ITEMS);
 
     assert!(
@@ -3098,13 +3114,15 @@ fn the_permanent_delete_confirmation_has_its_own_toggle() {
         .push_back(true);
     let fs = setup.fs.clone();
 
-    FileOperationController::handle_delete_paths_with_fs(
-        &mut setup.state,
-        delete_targets(&["a.txt"]),
-        fs.clone(),
-        HWND(std::ptr::null_mut()),
-        true,
-    );
+    with_modal_pump(&mut setup.state, |s, w| {
+        FileOperationController::handle_delete_paths_with_fs(
+            s,
+            delete_targets(&["a.txt"]),
+            fs.clone(),
+            w,
+            true,
+        )
+    });
     notifier.wait_for_completion(crate::application::job_manager::file_op::DELETE_ITEMS);
 
     assert_eq!(
@@ -3153,12 +3171,9 @@ fn a_copy_does_not_ask_by_default() {
     let mut setup = TestSetup::new();
     let dialogs = setup_for_transfer(&mut setup);
 
-    FileOperationController::handle_transfer_paths(
-        &mut setup.state,
-        HWND(std::ptr::null_mut()),
-        false,
-        TransferPlacement::Flat,
-    );
+    with_modal_pump(&mut setup.state, |s, w| {
+        FileOperationController::handle_transfer_paths(s, w, false, TransferPlacement::Flat)
+    });
 
     assert!(
         dialogs.confirm_calls.lock().unwrap().is_empty(),
@@ -3184,12 +3199,9 @@ fn turning_on_the_copy_confirmation_asks_and_a_refusal_submits_nothing() {
     write_confirmations(&setup, "before_copy = true\n");
     // 戻り値を積まない＝モックの既定 `false`（断る）。
 
-    FileOperationController::handle_transfer_paths(
-        &mut setup.state,
-        HWND(std::ptr::null_mut()),
-        false,
-        TransferPlacement::Flat,
-    );
+    with_modal_pump(&mut setup.state, |s, w| {
+        FileOperationController::handle_transfer_paths(s, w, false, TransferPlacement::Flat)
+    });
 
     let calls = dialogs.confirm_calls.lock().unwrap().clone();
     assert_eq!(calls.len(), 1, "確認ダイアログが出ていない");
@@ -3273,12 +3285,9 @@ fn the_copy_toggle_does_not_gate_a_move() {
     let dialogs = setup_for_transfer(&mut setup);
     write_confirmations(&setup, "before_copy = true\nbefore_move = false\n");
 
-    FileOperationController::handle_transfer_paths(
-        &mut setup.state,
-        HWND(std::ptr::null_mut()),
-        true,
-        TransferPlacement::Flat,
-    );
+    with_modal_pump(&mut setup.state, |s, w| {
+        FileOperationController::handle_transfer_paths(s, w, true, TransferPlacement::Flat)
+    });
 
     assert!(
         dialogs.confirm_calls.lock().unwrap().is_empty(),

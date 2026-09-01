@@ -11,6 +11,7 @@ use nextfiler::presentation::windows::window_state::{
 use nextfiler::tests::mocks::{
     CapturingFileOperationNotifier, MockDialogService, MockFactory, MockFileSystem,
 };
+use nextfiler::tests::modal_pump::with_modal_pump;
 use nextfiler::tests::temp_files::TempConfig;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -165,13 +166,9 @@ fn test_handle_delete_paths_triggers_service() {
     // Confirm dialog should be accepted
     dialog_service.push_delete_confirm_result(true);
 
-    FileOperationController::handle_delete_paths_with_fs(
-        &mut state,
-        items.clone(),
-        fs.clone(),
-        HWND(std::ptr::null_mut()),
-        false,
-    );
+    with_modal_pump(&mut state, |s, w| {
+        FileOperationController::handle_delete_paths_with_fs(s, items.clone(), fs.clone(), w, false)
+    });
 
     assert_eq!(state.ui.processing_tasks_count, 1);
 
@@ -198,13 +195,9 @@ fn test_handle_delete_paths_permanent_uses_permanent_delete() {
 
     dialog_service.push_delete_confirm_result(true);
 
-    FileOperationController::handle_delete_paths_with_fs(
-        &mut state,
-        items.clone(),
-        fs.clone(),
-        HWND(std::ptr::null_mut()),
-        true,
-    );
+    with_modal_pump(&mut state, |s, w| {
+        FileOperationController::handle_delete_paths_with_fs(s, items.clone(), fs.clone(), w, true)
+    });
 
     // 通常削除とは別文言の確認ダイアログが出ていること
     assert_eq!(
@@ -244,13 +237,9 @@ fn test_permanent_delete_falls_back_on_unsupported_fs() {
 
     dialog_service.push_delete_confirm_result(true);
 
-    FileOperationController::handle_delete_paths_with_fs(
-        &mut state,
-        items,
-        fs.clone(),
-        HWND(std::ptr::null_mut()),
-        true,
-    );
+    with_modal_pump(&mut state, |s, w| {
+        FileOperationController::handle_delete_paths_with_fs(s, items, fs.clone(), w, true)
+    });
 
     // 確認ダイアログは通常削除の文言で出す。
     assert_eq!(
@@ -289,13 +278,9 @@ fn test_delete_skips_parent_dir_entry() {
 
     dialog_service.push_delete_confirm_result(true);
 
-    FileOperationController::handle_delete_paths_with_fs(
-        &mut state,
-        items,
-        fs.clone(),
-        HWND(std::ptr::null_mut()),
-        true,
-    );
+    with_modal_pump(&mut state, |s, w| {
+        FileOperationController::handle_delete_paths_with_fs(s, items, fs.clone(), w, true)
+    });
 
     // 確認ダイアログすら出さず、ジョブも投入しない。
     assert!(
@@ -327,23 +312,15 @@ fn test_permanent_delete_registers_no_undo_context() {
     dialog_service.push_delete_confirm_result(true);
 
     // まず通常削除では Undo 文脈が積まれることを確かめ、対比の基準とする。
-    FileOperationController::handle_delete_paths_with_fs(
-        &mut state,
-        items.clone(),
-        fs.clone(),
-        HWND(std::ptr::null_mut()),
-        false,
-    );
+    with_modal_pump(&mut state, |s, w| {
+        FileOperationController::handle_delete_paths_with_fs(s, items.clone(), fs.clone(), w, false)
+    });
     assert_eq!(state.ui.undo.pending.len(), 1);
     state.ui.undo.pending.clear();
 
-    FileOperationController::handle_delete_paths_with_fs(
-        &mut state,
-        items,
-        fs.clone(),
-        HWND(std::ptr::null_mut()),
-        true,
-    );
+    with_modal_pump(&mut state, |s, w| {
+        FileOperationController::handle_delete_paths_with_fs(s, items, fs.clone(), w, true)
+    });
 
     assert!(
         state.ui.undo.pending.is_empty(),

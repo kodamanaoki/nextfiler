@@ -1,0 +1,163 @@
+//! モーダルダイアログの「投函 → 配送」を、テストからウィンドウ無しで同期に回す（#1942）。
+//!
+//! # なぜ要るか
+//!
+//! `DialogService` 越しのモーダルを開いていた各操作は、`&mut WindowState` を握ったまま
+//! `run_modal_loop` へ入らないよう [`AppMessage::ShowModalDialog`] の投函へ倒した
+//! （`tests/modal_dialog_borrow_test.rs` の規約）。配送先は `&mut WindowState` を**引数に
+//! 取らず** [`popup_host::state_of`] で借用を取り直すので、`GWLP_USERDATA` に `WindowState`
+//! を載せた本物のウィンドウが要る。
+//!
+//! テストは `HWND(null)` で回っており、そこへ投函しても `PostMessageW` は失敗して何も起き
+//! ない——つまり、そのままでは「入口を叩いて結末を見る」テストが全部素通りになる。
+//! **ウィンドウを作って解決しない**のは、ユニットテストで Win32 ウィンドウを作る前例が無く、
+//! ヘッドレスや並列実行での挙動を新たに抱え込むため。代わりに、経路の両端——投函の口
+//! （[`post_app_message`]）と取り直しの口（[`popup_host::state_of`]）——に継ぎ目を置く。
+//! `send_key_event_via` が同じ理由で持っている継ぎ目と同じ考え方。
+//!
+//! # 何を保つか
+//!
+//! テストが通るのは**製品と同じ経路**（入口が投函 → 配送先が取り直して 3 区間へ割る）で、
+//! 「投函したこと」だけを見る薄い検査へ退化しない。差し替えるのは
+//!
+//! - `state_of` が借用を作る**出どころ**（`GWLP_USERDATA` → 載せておいた生ポインタ）
+//! - `ShowModalDialog` の**運び方**（メッセージキュー → この場のキュー）
+//!
+//! の 2 点だけで、区間の割り方も配送先の中身も製品のものがそのまま走る。
+//!
+//! # なぜ `#[cfg(test)]` でないのか
+//!
+//! `tests/` 配下の統合テスト（`window_state_test.rs` の削除経路など）も入口を直に叩く。
+//! そこから見えるのは**ライブラリとしてビルドされた** `nextfiler` なので、`#[cfg(test)]` の
+//! ものは 1 つも入っていない。この足場を `#[cfg(test)]` にすると、統合テスト側だけが投函の
+//! 先を見られず素通りする——`MockDialogService` / `MockFileSystem` がこの `crate::tests` に
+//! 置かれて**製品にも入っている**のと同じ理由で、ここへ置く。
+//!
+//! 製品の経路が負うのは、[`installed_state`] の thread-local を 1 回読むことだけ。載せるのは
+//! [`with_modal_pump`] だけで、既定は null——載っていなければ `state_of` も `post_app_message`
+//! も従来どおりに動く。
+//!
+//! # 効く範囲
+//!
+//! 捕まえるのは [`AppMessage::ShowModalDialog`] **だけ**。他のメッセージはこれまでどおり
+//! `PostMessageW` へ流す（`HWND(null)` なら失敗して落ちる）ので、投函の成否を見ている側の
+//! 挙動は変わらない。
+//!
+//! [`popup_host::state_of`]: crate::presentation::windows::window_state::popup_host::state_of
+//! [`AppMessage::ShowModalDialog`]: crate::presentation::windows::main_window::app_message::AppMessage::ShowModalDialog
+//! [`post_app_message`]: crate::presentation::windows::main_window::app_message::post_app_message
+
+use std::cell::{Cell, RefCell};
+
+use windows::Win32::Foundation::HWND;
+
+use crate::presentation::windows::main_window::app_message::ModalDialogKind;
+use crate::presentation::windows::window_state::WindowState;
+
+thread_local! {
+    /// [`with_modal_pump`] が載せた `WindowState`。載っていない間は null で、そのときは
+    /// `state_of` も `post_app_message` も製品の経路のままになる。
+    static STATE: Cell<*mut WindowState> = const { Cell::new(std::ptr::null_mut()) };
+    /// 捕まえた `ShowModalDialog` のキュー。
+    static PENDING: RefCell<Vec<ModalDialogKind>> = const { RefCell::new(Vec::new()) };
+}
+
+/// 配送を 1 回の [`with_modal_pump`] で回す上限。
+///
+/// 配送先がまた `ShowModalDialog` を投函する形（確認 → 実行のように 2 段になるもの）が
+/// あるので 1 巡では足りない。無限ループはテストが固まって原因が読めなくなるため、
+/// 越えたら panic する。
+const MAX_ROUNDS: usize = 8;
+
+/// テストが載せた `WindowState`（載っていなければ `None`）。
+///
+/// `popup_host::state_of` がこれを先に見る。
+pub fn installed_state() -> Option<*mut WindowState> {
+    let ptr = STATE.with(|s| s.get());
+    (!ptr.is_null()).then_some(ptr)
+}
+
+/// `ShowModalDialog` を捕まえる。載っていなければ**そのまま返す**（呼び出し元が製品の経路へ
+/// 流し直せるよう、値を落とさない）。
+///
+/// `post_app_message` がこれを先に見る。
+// `ModalDialogKind` は大きい（バリアントが対象や FS を抱える）が、`Box` に包むと
+// 捕まえない側——製品の経路——に余分な確保が 1 つ増える。返すのは「投函しなかった元の値」
+// なので、そのまま渡して呼び出し元が `PostMessageW` へ流す。
+#[allow(clippy::result_large_err)]
+pub fn capture(kind: ModalDialogKind) -> Result<(), ModalDialogKind> {
+    if installed_state().is_none() {
+        return Err(kind);
+    }
+    PENDING.with(|q| q.borrow_mut().push(kind));
+    Ok(())
+}
+
+/// `state` を載せて `f` を呼び、そこで投函された `ShowModalDialog` を配送先へ流す。
+///
+/// テストからはこう使う——`f` は**これまでどおりの入口の呼び出し**で、投函されたモーダルは
+/// 戻る前に配送まで済む:
+///
+/// ```ignore
+/// with_modal_pump(&mut state, |s, w| FileOperationController::handle_delete_paths(s, w));
+/// ```
+///
+/// `f` には `HWND(null)` が渡る。配送先は `state_of` からここに載せた `state` を得るので、
+/// ウィンドウは要らない。
+///
+/// 入れ子は禁止（panic）。載せた生ポインタが二重になると、どちらが生きているか分からなく
+/// なるため。
+pub fn with_modal_pump<R>(
+    state: &mut WindowState,
+    f: impl FnOnce(&mut WindowState, HWND) -> R,
+) -> R {
+    assert!(
+        installed_state().is_none(),
+        "`with_modal_pump` は入れ子にできない"
+    );
+    assert!(
+        PENDING.with(|q| q.borrow().is_empty()),
+        "前回の配送が残っている。`with_modal_pump` の外で `capture` を呼んでいる"
+    );
+
+    let window = HWND(std::ptr::null_mut());
+    let ptr: *mut WindowState = state;
+    STATE.with(|s| s.set(ptr));
+    // 載せている間の panic でも必ず降ろす——降ろし損ねると、後続のテストが**別のテストの**
+    // `WindowState` を掴む（スレッドローカルはテストスレッドごとに使い回される）。
+    // `f` へも**生ポインタから作り直して**渡す。`state` を直に渡すと、そこで作られる `&mut` が
+    // 上で取った `ptr` のタグを潰し（Stacked Borrows）、続く `drain` / `state_of` が
+    // 無効になったポインタを使う形になる。作り直せば親子関係が揃う。
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: `ptr` は直前に `&mut WindowState` から作ったもので、この呼び出しの間だけ使う。
+        let value = f(unsafe { &mut *ptr }, window);
+        drain(window, ptr);
+        value
+    }));
+    STATE.with(|s| s.set(std::ptr::null_mut()));
+    PENDING.with(|q| q.borrow_mut().clear());
+    match result {
+        Ok(value) => value,
+        Err(payload) => std::panic::resume_unwind(payload),
+    }
+}
+
+/// 溜まった `ShowModalDialog` を、新しく積まれなくなるまで配送する。
+fn drain(window: HWND, state_ptr: *mut WindowState) {
+    for _ in 0..MAX_ROUNDS {
+        let batch: Vec<ModalDialogKind> = PENDING.with(|q| std::mem::take(&mut *q.borrow_mut()));
+        if batch.is_empty() {
+            return;
+        }
+        for kind in batch {
+            // SAFETY: `state_ptr` は `with_modal_pump` が受け取った `&mut WindowState` 由来で、
+            // この呼び出しの間だけ有効。配送先は製品と同じく借用を自分で細切れに持つ。
+            unsafe {
+                crate::presentation::windows::main_window::app_messages::open_modal_dialog(
+                    window, state_ptr, kind,
+                );
+            }
+        }
+    }
+    panic!("`ShowModalDialog` の配送が {MAX_ROUNDS} 巡で終わらない。配送先が投函を繰り返している");
+}

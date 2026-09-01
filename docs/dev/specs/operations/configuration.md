@@ -1176,7 +1176,7 @@ unmarked_action = "mark"
   取る**——「N 件をコピーします」より強い確認なので、重ねると同じ問いが 2 回になります
   （展開 / 圧縮の宛先入力ダイアログを確認の代わりと見なすのと同じ扱い）。
 - **複製（#1427）は合流点を通りませんが、`before_copy` は効きます**（例外 3）。
-  `handle_duplicate_name_resolved` が `request_duplicate_items` を直に投げる——運ぶのが
+  `submit_duplicate` が `request_duplicate_items` を直に投げる——運ぶのが
   `(sources, dest)` ではなく項目ごとの新しい名前なので寄せられない——ため、**確認だけを投入元の
   承認関数 `confirm_duplicate` へ足しました**（#1924）。決めているのは件数ではなく**承認を
   兼ねるダイアログが出るかどうか**です。

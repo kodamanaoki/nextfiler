@@ -325,11 +325,14 @@ wnd_proc()
 > | --- | --- |
 > | `tests/self_send_reentrancy_test.rs` | 自窓への同期 `SendMessageW`（#1896） |
 > | `tests/popup_state_borrow_test.rs` | ポップアップのモーダルループ（#1725） |
-> | `tests/modal_dialog_borrow_test.rs` | ダイアログの `DialogHelper::run_modal_loop`（#1940） |
+> | `tests/modal_dialog_borrow_test.rs` | ダイアログの `DialogHelper::run_modal_loop`（#1940 / #1942） |
 >
 > 走査器そのものの穴は「少なく拾う側」へ倒れて**赤くならない形で緩む**ので、変異で試した結果を
 > 各検査に固定してある（完全修飾パスの解決・`dispatch_commands!` の腕・スレッド境界）。
-> `DialogService` 越しに開くダイアログはまだ 3 本目の対象外（#1942）。
+> `DialogService` 越しに開くダイアログ（`state.services.dialog_service.show_xxx(…)`）は
+> トレイトオブジェクト越しで実装まで辿れないため、**実装（`dialogs/service.rs`）の側から
+> 「モーダルループへ届くメソッド名」を機械的に導いて**起点にする（#1942）。委譲だけのメソッド
+> （`show_rename_dialog` → `show_input_dialog`）を取りこぼさないよう不動点まで回すこと。
 
 ---
 
