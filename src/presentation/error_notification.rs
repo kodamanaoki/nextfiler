@@ -505,6 +505,39 @@ mod tests {
         }
     }
 
+    /// 経路の判定（トーストか、モーダルか）を直に固定する（#1957）。
+    ///
+    /// この述語は [`ErrorPresenter::notify_parts`] と、投函の配送先
+    /// （`app_messages::notify_user` の区間 1）の**両方**が引く。配送先はここが偽を返す
+    /// ときだけ借用を閉じてからモーダルへ行くので、**反転すると借用を握ったまま
+    /// `MessageBoxW` を開く**——`tests/modal_dialog_borrow_test.rs` は関数のシグネチャしか
+    /// 見ないので、そちらでは捕まらない。
+    ///
+    /// 通し（`notify_parts` 越し）で測れないのは、テスト用の `WindowState` が
+    /// `toast_manager: None` 固定だから（載せるのは `main_window.rs` の 1 か所だけ）。
+    /// **トーストへ行く枝はどのテストも通らない**ので、述語の側を直に見る。
+    #[test]
+    fn routes_to_toast_only_for_non_blocking_with_a_toast_manager() {
+        for severity in [ErrorSeverity::Notice, ErrorSeverity::Recoverable] {
+            assert!(
+                ErrorPresenter::routes_to_toast(Some(severity), true),
+                "{severity:?} はトーストで出す"
+            );
+            assert!(
+                !ErrorPresenter::routes_to_toast(Some(severity), false),
+                "{severity:?} でも `ToastManager` が無ければダイアログへ落とす"
+            );
+        }
+        assert!(
+            !ErrorPresenter::routes_to_toast(Some(ErrorSeverity::Blocking), true),
+            "続行不能はトーストで流さない"
+        );
+        assert!(
+            !ErrorPresenter::routes_to_toast(None, true),
+            "深刻度を持たない通知（生の `show_error_message` 由来）は常にモーダル"
+        );
+    }
+
     #[test]
     fn notify_routes_blocking_to_dialog() {
         setup();

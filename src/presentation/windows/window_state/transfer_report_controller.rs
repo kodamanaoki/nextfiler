@@ -265,6 +265,7 @@ impl TransferReportController {
             None,
             None,
             policy,
+            crate::presentation::windows::window_state::file_operation_controller::PasteFollowUp::default(),
         );
     }
 }

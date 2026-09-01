@@ -5,7 +5,9 @@ mod pin;
 
 /// ダイアログを開く前に確定させた材料（#1942）。`AppMessage::ShowModalDialog` が運ぶので、
 /// `operations` の外からも見える必要がある。
-pub use operations::{CompressRequest, ExtractRequest, SplitRequest, TransferConfirmRequest};
+pub use operations::{
+    CompressRequest, ExtractRequest, PasteFollowUp, SplitRequest, TransferConfirmRequest,
+};
 
 use super::file_operation_logic::FileOperationLogic;
 use super::undo_controller::UndoController;
@@ -4298,6 +4300,89 @@ mod tests {
     /// 判定は「ダイアログが `false` を返した」ではなく**呼ばれた記録**で見る。モックの既定の
     /// 戻り値は `false` なので、投入されなかったことだけでは「出して断られた」と「そもそも
     /// 投入しなかった」を区別できない。
+    ///
+    /// 貼り付けの後始末（#873 / #874）が、操作前の確認を跨いで**答えのとおりに**解決される
+    /// こと（#1957）。
+    ///
+    /// 確認へ回した時点で `JobId` は返らないので、呼び出し元が戻り値を見て分ける形だと
+    /// **`None`＝投入できなかった**と読んでしまう。実体化した一時ディレクトリ（#874）で言えば
+    /// **利用者が答える前に消える**——承諾した転送が出所を失う。切り取りの完了申告（#873）は
+    /// 逆に、承諾したのに控えが積まれず、Explorer の切り取り表示が残る。
+    ///
+    /// **両方の答えを測る**。常に捨てる／常に控える退行は、片側だけ見ていても緑で通る。
+    #[test]
+    fn a_paste_follow_up_survives_the_confirmation_and_follows_the_answer() {
+        use crate::domain::file_system::TransferSource;
+        use crate::presentation::windows::window_state::file_operation_controller::PasteFollowUp;
+        use crate::presentation::windows::window_state::pane_test_support::RecordingConfigStore;
+
+        for (answer, kept) in [(false, false), (true, true)] {
+            let (mut state, dialog_service, fs) = setup_test_state();
+            dialog_service.push_confirm_result(answer);
+
+            let config_store = Arc::new(RecordingConfigStore::new());
+            {
+                let mut config = config_store.0.lock().unwrap();
+                config.confirmations = Some(crate::domain::config::ConfirmationsConfig {
+                    before_copy: Some(true),
+                    ..Default::default()
+                });
+            }
+            state.services.config_repository = Some(config_store.clone());
+            state.services.job_manager = Some(crate::application::job_manager::JobManager::new(
+                state.services.file_operation_notifier.clone(),
+            ));
+
+            // 実体化物に見立てた一時ディレクトリ。答えを聞く前に消えないことを見る。
+            let temp_dir = std::env::temp_dir().join(format!("nextfiler-1957-{answer}"));
+            std::fs::create_dir_all(&temp_dir).expect("一時ディレクトリを作れるべき");
+
+            let dest = crate::domain::virtual_path::VirtualPath::from_physical(
+                std::path::PathBuf::from("C:\\dest"),
+            );
+            let sources = vec![TransferSource {
+                path: std::path::PathBuf::from("C:\\src\\a.txt"),
+                name: "a.txt".to_string(),
+                fs: fs.clone(),
+                rel_dir: Vec::new(),
+            }];
+
+            crate::tests::modal_pump::with_modal_pump(&mut state, |s, w| {
+                FileOperationController::submit_transfer(
+                    s,
+                    false,
+                    sources,
+                    dest,
+                    fs.clone(),
+                    w,
+                    None,
+                    None,
+                    PasteFollowUp {
+                        declare_move: None,
+                        temp_dir: Some(temp_dir.clone()),
+                    },
+                )
+            });
+
+            assert_eq!(
+                dialog_service.confirm_calls.lock().unwrap().len(),
+                1,
+                "操作前の確認が出ていない（前提が崩れている）: answer={answer}"
+            );
+            assert_eq!(
+                temp_dir.exists(),
+                kept,
+                "承諾なら実体化物は残し、断ったら消す: answer={answer}"
+            );
+            assert_eq!(
+                !state.ui.pending_paste_temp.is_empty(),
+                kept,
+                "承諾したときだけ完了時の掃除を控える: answer={answer}"
+            );
+            let _ = std::fs::remove_dir_all(&temp_dir);
+        }
+    }
+
     #[test]
     fn a_retry_from_the_report_still_asks_for_confirmation() {
         use crate::domain::file_system::TransferSource;
@@ -4346,6 +4431,7 @@ mod tests {
                 None,
                 None,
                 policy,
+                PasteFollowUp::default(),
             )
         });
 

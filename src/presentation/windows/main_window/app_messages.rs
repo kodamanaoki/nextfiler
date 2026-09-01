@@ -747,9 +747,14 @@ pub unsafe fn handle(
                 },
             );
         }
-        // 閉じた後に取り直して続きをやる。
-        use crate::presentation::windows::window_state::LayoutController;
-        LayoutController::restore_active_pane_focus(unsafe { &mut *state_ptr });
+        // 閉じた後に**取り直して**続きをやる。引数の `state_ptr` を使い回さないのは、
+        // `Blocking` の通知はモーダルで出るため——その間に再入した `wnd_proc` が窓を壊して
+        // いれば `GWLP_USERDATA` は null になっており、そこで止まれる
+        // （`popup_host::state_of` のモジュールコメント）。
+        use crate::presentation::windows::window_state::{LayoutController, popup_host};
+        if let Some(state) = unsafe { popup_host::state_of(hwnd) } {
+            LayoutController::restore_active_pane_focus(state);
+        }
     }
 
     /// 新しいリリースが見つかったときの通知（#803）。クリックでリリースページを開く
@@ -1665,23 +1670,6 @@ pub(crate) unsafe fn open_modal_dialog(
     }
 }
 
-/// 通知履歴の一覧を開く（#1411）。
-///
-/// **`WindowState` の借用をモーダルループへ持ち込まない**（#1725 と同じ規約）。
-/// `run_modal_loop` は自分が消費しないメッセージを配送するので、開いている間に届いた
-/// `AppMessage` が `GWLP_USERDATA` から別の `&mut WindowState` を作る。借用を 3 つの区間へ
-/// 割るのは `popup_host` と同じ形で、ここでは
-///
-/// 1. **開く前**——行と UI フォントを**値で**取り出す（借用はこのブロックで閉じる）。
-/// 2. **モーダル中**——借用ゼロ。再入した `AppMessage` は普通に処理されてよい。
-/// 3. **閉じた後**——何も触らない（この画面は読むだけで、持ち帰る結果が無い）。
-///
-/// ここが `hwnd` と生ポインタを受け取るのは、`&mut WindowState` を引数に取った時点で
-/// **呼び出し元が握ったまま**になるため（#1725 の「関数の中を直しても閉じない」）。
-///
-/// # Safety
-///
-/// `state_ptr` は有効な `WindowState` を指すか null であること。
 /// [`AppMessage::NotifyUser`] の配送先（#1957）。
 ///
 /// 借用は 2 区間（`popup_host` と同じ形。持ち帰る結果が無いので「閉じた後」は無い）:
@@ -1740,6 +1728,23 @@ pub(crate) unsafe fn notify_user(
     );
 }
 
+/// 通知履歴の一覧を開く（#1411）。
+///
+/// **`WindowState` の借用をモーダルループへ持ち込まない**（#1725 と同じ規約）。
+/// `run_modal_loop` は自分が消費しないメッセージを配送するので、開いている間に届いた
+/// `AppMessage` が `GWLP_USERDATA` から別の `&mut WindowState` を作る。借用を 3 つの区間へ
+/// 割るのは `popup_host` と同じ形で、ここでは
+///
+/// 1. **開く前**——行と UI フォントを**値で**取り出す（借用はこのブロックで閉じる）。
+/// 2. **モーダル中**——借用ゼロ。再入した `AppMessage` は普通に処理されてよい。
+/// 3. **閉じた後**——何も触らない（この画面は読むだけで、持ち帰る結果が無い）。
+///
+/// ここが `hwnd` と生ポインタを受け取るのは、`&mut WindowState` を引数に取った時点で
+/// **呼び出し元が握ったまま**になるため（#1725 の「関数の中を直しても閉じない」）。
+///
+/// # Safety
+///
+/// `state_ptr` は有効な `WindowState` を指すか null であること。
 unsafe fn open_notification_history(hwnd: HWND, state_ptr: *mut WindowState) {
     use crate::presentation::dialogs::notification_history_dialog as history_dialog;
 

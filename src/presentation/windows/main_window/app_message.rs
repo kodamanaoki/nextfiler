@@ -726,8 +726,9 @@ pub fn post_app_message(hwnd: HWND, msg: AppMessage) -> bool {
 #[allow(clippy::result_large_err)]
 pub fn try_post_app_message(hwnd: HWND, msg: AppMessage) -> Result<(), AppMessage> {
     // テストは `HWND(null)` で回るのでモーダルの投函がここで落ちる。捕まえて配送まで回す
-    // （#1942、`crate::tests::modal_pump` のモジュールコメント）。捕まえるのはこの 1 バリアント
-    // だけで、他のメッセージは投函の成否も含めてこれまでどおり。足場が載っていなければ
+    // （#1942、`crate::tests::modal_pump` のモジュールコメント）。捕まえるのは `ShowModalDialog`
+    // と `NotifyUser`（#1957）の 2 つだけで、他のメッセージは投函の成否も含めてこれまでどおり。
+    // 足場が載っていなければ
     // `capture` は受け取った値をそのまま返すので、製品では下の `PostMessageW` へ落ちる。
     let msg = match crate::tests::modal_pump::capture(msg) {
         Ok(()) => return Ok(()),

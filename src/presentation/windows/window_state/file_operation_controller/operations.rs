@@ -162,6 +162,51 @@ pub struct TransferConfirmRequest {
     /// `current_op_label` を消費するのは `with_job_manager_history` の `take()` だけなので、
     /// 残したままだと次に投入されたラベルを持たないジョブが「コピー」と名乗る。
     pub(super) op_label: Option<String>,
+    /// 貼り付けの後始末（#873 / #874）。**確認を跨いで連れていく**——投函した時点で `JobId`
+    /// はまだ無く、呼び出し元は控えを積めないため（#1957）。
+    pub(super) paste_follow_up: PasteFollowUp,
+}
+
+/// 貼り付けの投入に伴う後始末（#873 / #874）。
+///
+/// どちらも **`JobId` が決まってからでないと控えられない**のに、操作前の確認（#1484）が
+/// 要るときは投函して戻る＝呼び出し元は `JobId` を得られない（#1957）。そこで控えを合流点へ
+/// 預け、投入できた側で積む／できなければ捨てる。
+///
+/// 預けずに呼び出し元で `JobId` を見て積む形に戻すと、**確認を on にした利用者の貼り付けだけ**
+/// が壊れる——切り取りの完了申告が黙って落ち（`declare_move`）、実体化した一時ディレクトリは
+/// 「投入できなかった」と誤判定されて**確認に答える前に消える**（`temp_dir`）。
+#[derive(Default)]
+pub struct PasteFollowUp {
+    /// 切り取り→貼り付けの move 完了申告（#873）。move のときだけ載る。
+    pub(super) declare_move: Option<PendingPasteMove>,
+    /// 他アプリの仮想ファイルを実体化した一時ディレクトリ（#874）。投入できたらジョブの完了時に
+    /// 削除し（`pending_paste_temp`）、できなければその場で消す。
+    pub(super) temp_dir: Option<PathBuf>,
+}
+
+impl PasteFollowUp {
+    /// 投入できたので控える。
+    fn keep(self, state: &mut WindowState, job_id: crate::application::job_manager::JobId) {
+        if let Some(pending) = self.declare_move {
+            state.ui.pending_paste_move.insert(job_id, pending);
+        }
+        if let Some(dir) = self.temp_dir {
+            state.ui.pending_paste_temp.insert(job_id, dir);
+        }
+    }
+
+    /// 投入しなかったので捨てる。
+    ///
+    /// 切り取り元アプリの状態は触らない（何も起きていないので申告することが無い）。実体化物は
+    /// そのまま残さない。
+    fn discard(self) {
+        if let Some(dir) = self.temp_dir
+            && let Err(e) = std::fs::remove_dir_all(&dir)
+        {
+            log::warn!("failed to remove paste temp dir {}: {e}", dir.display());
+        }
+    }
 }
 
 /// ピン留めセクション内の並べ替えドロップ（#1899）。
@@ -435,8 +480,14 @@ impl FileOperationController {
     /// 転送を非可逆として記録する（`TransferUndoAccumulator::note_group_count`）ので、
     /// 判定は二重だが**逆操作の材料そのものを持たせない**のがここの役目。
     ///
-    /// 採番された `JobId` を返す（投入できなければ `None`）。完了通知と紐付けたい呼び出し側
-    /// （クリップボード貼り付け #873 の move 申告）が使う。
+    /// `paste_follow_up` は貼り付けの後始末（#873 / #874）。**`JobId` を受け取って呼び出し側が
+    /// 積む形にできない**——操作前の確認（#1484）が要るときは投函して戻るので、その時点で
+    /// `JobId` はまだ無い（#1957）。だから控えを預かり、投入できた側で積む／できなければ
+    /// 捨てる。貼り付け以外は [`PasteFollowUp::default`]。
+    ///
+    /// 採番された `JobId` を返す（投入できなかった、または確認へ回した場合は `None`）。
+    /// **`None` は「投入されなかった」であって「断られた」ではない**——確認へ回した時点でも
+    /// `None` になるので、可否を見たい呼び出し側はこの戻り値では測れない。
     #[allow(clippy::too_many_arguments)]
     pub(super) fn submit_transfer(
         state: &mut WindowState,
@@ -447,6 +498,7 @@ impl FileOperationController {
         window: HWND,
         undo_src_dir: Option<PathBuf>,
         src_listing: Option<VirtualPath>,
+        paste_follow_up: PasteFollowUp,
     ) -> Option<crate::application::job_manager::JobId> {
         // 設定から解いた方針でそのまま投入する。再試行（#1904）だけが方針を差し替えるので、
         // 実体は [`submit_transfer_with_policy`] に置いてある。
@@ -461,6 +513,7 @@ impl FileOperationController {
             undo_src_dir,
             src_listing,
             policy,
+            paste_follow_up,
         )
     }
 
@@ -489,6 +542,7 @@ impl FileOperationController {
         undo_src_dir: Option<PathBuf>,
         src_listing: Option<VirtualPath>,
         policy: super::TransferPolicy,
+        paste_follow_up: PasteFollowUp,
     ) -> Option<crate::application::job_manager::JobId> {
         // 操作前の確認（#1484）。**利用者が起こすコピー / 移動の合流点はここ**——メニュー /
         // キーのコピー・移動、内部 / 外部 D&D、クリップボードの貼り付け、登録フォルダーへの
@@ -545,6 +599,7 @@ impl FileOperationController {
                         src_listing,
                         policy,
                         op_label,
+                        paste_follow_up,
                     }),
                 },
             );
@@ -560,6 +615,7 @@ impl FileOperationController {
             undo_src_dir,
             src_listing,
             policy,
+            paste_follow_up,
         )
     }
 
@@ -579,6 +635,7 @@ impl FileOperationController {
         undo_src_dir: Option<PathBuf>,
         src_listing: Option<VirtualPath>,
         policy: super::TransferPolicy,
+        paste_follow_up: PasteFollowUp,
     ) -> Option<crate::application::job_manager::JobId> {
         let target_dir = dest.fs_boundary_path();
         // 完了時の一覧（#1904）で使う素性を控える。**完了通知は「どこへ向かう転送だったか」を
@@ -634,6 +691,12 @@ impl FileOperationController {
         if let Some(id) = job_id {
             state.ui.pending_transfer_report.insert(id, report_pending);
         }
+        // 貼り付けの後始末（#873 / #874）を `JobId` と結ぶ。ここが唯一の解決点で、投入
+        // できたなら控え、できなければ捨てる（[`PasteFollowUp`] のモジュールコメント）。
+        match job_id {
+            Some(id) => paste_follow_up.keep(state, id),
+            None => paste_follow_up.discard(),
+        }
         job_id
     }
 
@@ -662,6 +725,7 @@ impl FileOperationController {
             src_listing,
             policy,
             op_label,
+            paste_follow_up,
         } = request;
         // --- 1. 開く前 ---
         let Some(dialog_service) = (unsafe { popup_host::state_of(window) })
@@ -677,6 +741,8 @@ impl FileOperationController {
             return;
         };
         if !confirmed {
+            // 断られた＝投入されない。実体化物（#874）をここで捨てる。
+            paste_follow_up.discard();
             LayoutController::restore_focus(state);
             return;
         }
@@ -692,6 +758,7 @@ impl FileOperationController {
             undo_src_dir,
             src_listing,
             policy,
+            paste_follow_up,
         );
     }
 
@@ -1307,6 +1374,7 @@ impl FileOperationController {
             window,
             pending.undo_src_dir,
             Some(pending.src_listing),
+            PasteFollowUp::default(),
         );
     }
 
@@ -2896,6 +2964,7 @@ impl FileOperationController {
             window,
             undo_src_dir,
             Some(src_listing),
+            PasteFollowUp::default(),
         );
         LayoutController::restore_focus(state);
     }
@@ -2999,6 +3068,7 @@ impl FileOperationController {
                 window,
                 undo_src_dir,
                 src_listing,
+                PasteFollowUp::default(),
             );
         }
         LayoutController::restore_focus(state);
@@ -3484,9 +3554,12 @@ impl FileOperationController {
             crate::fl!("progress-operation-copy")
         });
         // **投入できたかを返す。** 戻り値は `IDropTarget::Drop` がドラッグ元へ返す効果になる
-        // （真なら `DROPEFFECT_COPY` ＝受理成功、偽なら `DROPEFFECT_NONE`）。操作前の確認
-        // （#1484）で「いいえ」を選ぶとジョブが 1 件も投入されないので、ここを無条件に `true`
-        // にするとドラッグ元には「コピーが成立した」と伝わる。
+        // （真なら `DROPEFFECT_COPY` ＝受理成功、偽なら `DROPEFFECT_NONE`）。ジョブが 1 件も
+        // 投入されていないのに `true` を返すと、ドラッグ元には「コピーが成立した」と伝わる。
+        //
+        // **操作前の確認（#1484）が要るときは投函して戻る**ので、答えに関係なくここは偽に
+        // なる（#1957）。返しうるのは `COPY` か `NONE` だけ（`MOVE` は返さない）なので、
+        // ドラッグ元が自分で消すことはない——「成立した」と伝えない側へ倒れるだけ。
         let submitted = Self::submit_transfer(
             state,
             is_move,
@@ -3498,6 +3571,7 @@ impl FileOperationController {
             // 外部ソースは全項目がローカル物理パス（`CF_HDROP`）。一覧を経由しないので、
             // 項目パス自身をロケーションとして読ませる。
             None,
+            PasteFollowUp::default(),
         )
         .is_some();
         LayoutController::restore_focus(state);
@@ -3892,7 +3966,11 @@ impl FileOperationController {
         let top_level = paths.len();
         let src_fs = state.services.file_system.clone();
 
-        let job_id = Self::submit_clipboard_paste(
+        // 完了申告の控えは**合流点へ預ける**（#1957）。操作前の確認（#1484）が要るときは
+        // 投函して戻るので、ここで `JobId` を受け取って積む形にすると、確認を on にした
+        // 利用者の切り取り→貼り付けだけ申告が黙って落ちる。投入できた move だけが対象、
+        // という規約は預けた先（`submit_confirmed_transfer`）が守る。
+        Self::submit_clipboard_paste(
             state,
             window,
             dest,
@@ -3903,16 +3981,11 @@ impl FileOperationController {
             undo_src_dir,
             // `CF_HDROP` はローカル物理パス。一覧を経由しないので項目パス自身がロケーション。
             None,
+            PasteFollowUp {
+                declare_move: is_move.then_some(PendingPasteMove { data, top_level }),
+                temp_dir: None,
+            },
         );
-
-        // 投入できた move だけを完了通知の対象として預ける。投入自体が失敗（`None`）した場合は
-        // 何も起きていないので、切り取り元アプリの状態も触らない。
-        if is_move && let Some(id) = job_id {
-            state
-                .ui
-                .pending_paste_move
-                .insert(id, PendingPasteMove { data, top_level });
-        }
         LayoutController::restore_focus(state);
     }
 
@@ -3947,6 +4020,7 @@ impl FileOperationController {
             // コピーした時点の一覧。接続型 FS の項目パスは境界形なので、これが無いと
             // 出所の付与（`sftp://host/…`）を引けない（#1319）。
             source.listing,
+            PasteFollowUp::default(),
         );
         LayoutController::restore_focus(state);
     }
@@ -3989,7 +4063,10 @@ impl FileOperationController {
         let src_fs = state.services.file_system.clone();
         // 実体化物のコピー。元は一時ディレクトリなので move にはせず（元削除は temp 掃除が担う）、
         // Undo の戻し先（move 用）も持たない。
-        let job_id = Self::submit_clipboard_paste(
+        // 一時ディレクトリの始末は**合流点へ預ける**（#1957）。ここで `JobId` を見て分ける形だと、
+        // 操作前の確認（#1484）へ回したときも `None` が返るので「投入できなかった」と誤判定し、
+        // **利用者が答える前に実体化物を消してしまう**（承諾した転送が出所を失う）。
+        Self::submit_clipboard_paste(
             state,
             window,
             dest,
@@ -4000,22 +4077,11 @@ impl FileOperationController {
             None,
             // 実体化済みの一時ファイル＝ローカル物理パス。一覧を経由しない。
             None,
+            PasteFollowUp {
+                declare_move: None,
+                temp_dir: Some(group.temp_dir),
+            },
         );
-
-        match job_id {
-            Some(id) => {
-                state.ui.pending_paste_temp.insert(id, group.temp_dir);
-            }
-            None => {
-                // 貼り付け先が不適格などで投入できなかった。実体化物をそのまま残さない。
-                if let Err(e) = std::fs::remove_dir_all(&group.temp_dir) {
-                    log::warn!(
-                        "failed to remove paste temp dir {}: {e}",
-                        group.temp_dir.display()
-                    );
-                }
-            }
-        }
         LayoutController::restore_focus(state);
     }
 
@@ -4038,6 +4104,7 @@ impl FileOperationController {
         names: Vec<String>,
         undo_src_dir: Option<PathBuf>,
         src_listing: Option<VirtualPath>,
+        paste_follow_up: PasteFollowUp,
     ) -> Option<crate::application::job_manager::JobId> {
         use crate::presentation::components::toast_notification::ToastOptions;
 
@@ -4062,13 +4129,17 @@ impl FileOperationController {
         match eligible {
             DropEligibility::Eligible => {}
             // 同じフォルダーへの貼り付けは実質何も起きない。D&D と同じく黙って諦める。
-            DropEligibility::Redundant => return None,
+            DropEligibility::Redundant => {
+                paste_follow_up.discard();
+                return None;
+            }
             _ => {
                 if let Some(toast) = &mut state.ui.toast_manager {
                     toast.show(ToastOptions::warning(crate::fl!(
                         "toast-clipboard-paste-failed"
                     )));
                 }
+                paste_follow_up.discard();
                 return None;
             }
         }
@@ -4087,6 +4158,7 @@ impl FileOperationController {
             window,
             undo_src_dir,
             src_listing,
+            paste_follow_up,
         )
     }
 
@@ -4654,6 +4726,7 @@ impl FileOperationController {
                     window,
                     undo_src_dir,
                     Some(src_listing),
+                    PasteFollowUp::default(),
                 );
             }
             Err(e) => {
@@ -5600,6 +5673,7 @@ impl FileOperationController {
             window,
             undo_src_dir,
             Some(src_listing),
+            PasteFollowUp::default(),
         );
         LayoutController::restore_focus(state);
     }
@@ -9192,6 +9266,7 @@ mod tests {
             HWND(std::ptr::null_mut()),
             Some(PathBuf::from(r"C:\src")),
             Some(VirtualPath::from_string(r"C:\src")),
+            PasteFollowUp::default(),
         )
         .expect("ジョブが採番される");
 
@@ -9254,6 +9329,7 @@ mod tests {
             HWND(std::ptr::null_mut()),
             Some(PathBuf::from(r"C:\src")),
             Some(VirtualPath::from_string(r"C:\src")),
+            PasteFollowUp::default(),
         )
         .expect("ジョブが採番される");
 
