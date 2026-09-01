@@ -17,9 +17,6 @@ use crate::presentation::theme::Theme;
 use std::sync::Arc;
 use windows::Win32::Graphics::Gdi::DeleteObject;
 
-// Constant for the second List View ID
-// Duplicate definition removed
-
 /// アイテム状態オーバーレイ（#479）の提供元を組む。**登録順が優先順**で、同じ隅を要求した
 /// ときは先に登録した方が勝つ。
 ///
