@@ -46,17 +46,13 @@
 //! # 回してよい投函／いけない投函
 //!
 //! 配送先は**製品のものがそのまま走る**。差し替えられるのは `DialogService` を通るものだけ
-//! （`MockDialogService` が答えを返す）で、次の配送先は**本物の窓を作る**——テストから回すと
-//! CI で人が閉じるまで止まる（#1922 と同じ事故）:
+//! （`MockDialogService` が答えを返す）で、それ以外——生の `MessageBoxW`・`IFileDialog`・
+//! 自前のウィンドウを作るダイアログ——は**本物の窓が出る**。テストから回すと CI で人が
+//! 閉じるまで止まる（#1922 と同じ事故）。
 //!
-//! - `ModalDialogKind::Settings` / `TagManage` / `TagRules` など、`run_modal_loop` を持つ
-//!   ダイアログ全般
-//! - `ModalDialogKind::CloudLoginConfirm` / `TagSweepConfirm`——`DialogService` を通らない
-//!   生の `MessageBoxW`（#1957）
-//! - `ModalDialogKind::SettingsExport` / `SettingsImport`——`IFileDialog::Show`（#1957）
-//!
-//! 入口を叩くテストは、**そこから投函されるものが `DialogService` を通るか**を確かめてから
-//! 包むこと。通らないものは、投函の材料を組む純関数の側で固定する
+//! **どちらかは [`cannot_pump`] の網羅 `match` が決める**（散文の注意書きでは守れない。
+//! 回せない側を回すと [`drain`] が panic するので、ハングではなく赤で気づける）。
+//! 回せない配送先を通る入口は、投函の材料を組む純関数の側で固定すること
 //! （`treeview_notify_handler::tests::the_login_request_keeps_the_business_split` がその形）。
 //!
 //! [`popup_host::state_of`]: crate::presentation::windows::window_state::popup_host::state_of
@@ -67,7 +63,7 @@ use std::cell::{Cell, RefCell};
 
 use windows::Win32::Foundation::HWND;
 
-use crate::presentation::windows::main_window::app_message::AppMessage;
+use crate::presentation::windows::main_window::app_message::{AppMessage, ModalDialogKind};
 use crate::presentation::windows::window_state::WindowState;
 
 thread_local! {
@@ -163,6 +159,74 @@ pub fn with_modal_pump<R>(
     }
 }
 
+/// この配送先を足場から回せないなら、そのバリアント名を返す（#1957）。
+///
+/// 回せるのは**ダイアログを `DialogService` 越しに開くもの**だけ。テストでは
+/// `MockDialogService` が答えを返すので窓は出ない。生の `MessageBoxW`・`IFileDialog::Show`・
+/// 自前のウィンドウを作るダイアログは、足場から回すと**本物が出て CI が人の操作待ちで
+/// 止まる**（#1922 と同型の事故）。
+///
+/// **網羅 `match` にしてあるのは、バリアントを足した人にどちら側かを決めさせるため。**
+/// 一覧から漏らすと、次に入口を `with_modal_pump` で包んだ人が「テストが返ってこない」で
+/// 気づくことになる——散文の注意書きでは守れない。
+fn cannot_pump(kind: &ModalDialogKind) -> Option<&'static str> {
+    use ModalDialogKind as K;
+    match kind {
+        // --- `DialogService` 越し（モックが答える）。回してよい。---
+        K::ExitConfirm { .. }
+        | K::ApplyViewPropsConfirm { .. }
+        | K::BulkEditConfirm { .. }
+        | K::TransferConfirm { .. }
+        | K::DuplicateConfirm { .. }
+        | K::DeleteConfirm { .. }
+        | K::DuplicateName { .. }
+        | K::DuplicateResult { .. }
+        | K::TransferDestination { .. }
+        | K::TransferToRegisteredFolder { .. }
+        | K::RegisteredFolders
+        | K::RenameItem { .. }
+        | K::BatchRename { .. }
+        | K::CreateDir { .. }
+        | K::Compress { .. }
+        | K::Extract { .. }
+        | K::Split { .. }
+        | K::Join { .. }
+        | K::ArchivePassword { .. }
+        | K::SyncPreview { .. }
+        | K::FileVerify { .. }
+        | K::FolderCompare => None,
+
+        // --- 生の `MessageBoxW`（#1957 で投函へ倒した 2 つ）。---
+        K::CloudLoginConfirm(_) => Some("CloudLoginConfirm"),
+        K::TagSweepConfirm { .. } => Some("TagSweepConfirm"),
+
+        // --- `IFileDialog::Show`（#1957）。---
+        K::SettingsExport => Some("SettingsExport"),
+        K::SettingsImport => Some("SettingsImport"),
+
+        // --- 自前のウィンドウを作るダイアログ（`run_modal_loop` を持つ側）。---
+        K::Settings => Some("Settings"),
+        K::ShortcutHelp => Some("ShortcutHelp"),
+        K::About => Some("About"),
+        K::NotificationHistory => Some("NotificationHistory"),
+        K::TagManage => Some("TagManage"),
+        K::TagRules => Some("TagRules"),
+        K::GoTo => Some("GoTo"),
+        K::SmbConnect { .. } => Some("SmbConnect"),
+        K::SmbConnections => Some("SmbConnections"),
+        K::SftpConnect { .. } => Some("SftpConnect"),
+        K::FtpConnect { .. } => Some("FtpConnect"),
+        K::WebDavConnect { .. } => Some("WebDavConnect"),
+        K::S3Connect { .. } => Some("S3Connect"),
+        K::ConnectionsManage => Some("ConnectionsManage"),
+        K::CloudManage => Some("CloudManage"),
+        K::SharepointSite => Some("SharepointSite"),
+        K::TransferReport { .. } => Some("TransferReport"),
+        K::AttributeChange { .. } => Some("AttributeChange"),
+        K::TimestampChange { .. } => Some("TimestampChange"),
+    }
+}
+
 /// 溜まった投函を、新しく積まれなくなるまで配送する。
 fn drain(window: HWND, state_ptr: *mut WindowState) {
     for _ in 0..MAX_ROUNDS {
@@ -177,6 +241,16 @@ fn drain(window: HWND, state_ptr: *mut WindowState) {
                 use crate::presentation::windows::main_window::app_messages;
                 match msg {
                     AppMessage::ShowModalDialog(kind) => {
+                        if let Some(name) = cannot_pump(&kind) {
+                            panic!(
+                                "`ModalDialogKind::{name}` は `with_modal_pump` で回せない。\
+                                 配送先が本物の窓（生の `MessageBoxW` / `IFileDialog` / 自前の\
+                                 ダイアログ）を出すので、回すとテストが人の操作待ちで止まる。\
+                                 投函の材料を組む純関数の側で固定すること\
+                                 （`treeview_notify_handler::tests::the_login_request_keeps_the_business_split`\
+                                 がその形）"
+                            );
+                        }
                         app_messages::open_modal_dialog(window, state_ptr, kind)
                     }
                     AppMessage::NotifyUser(notification) => {

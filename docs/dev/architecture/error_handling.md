@@ -209,7 +209,7 @@ Application 層
         ↓ ? 演算子
 
 Presentation 層
-  Err(e) を catch → ErrorPresenter::notify で severity に応じ
+  Err(e) を catch → ErrorPresenter::post_notify で投函し、配送先が severity に応じ
                    トースト / ダイアログを自動選択して表示
 ```
 
@@ -220,29 +220,37 @@ Presentation 層が唯一エラーを **消費**（ユーザーへの表示）�
 
 ## UIでのエラー表示方針
 
-### 標準の入口 `ErrorPresenter::notify`
+### 標準の入口 `ErrorPresenter::post_notify`
 
 `AppError` のユーザー通知は原則
 [`src/presentation/error_notification.rs`](../../../src/presentation/error_notification.rs) の
-`ErrorPresenter::notify` に一本化する。`notify` は `AppError::severity()` を見て、トースト／
-モーダルダイアログのどちらで表示するかを**自動的に決定する**。呼び出し側が個別に使い分けを
-判断しない（判断基準は `severity()` へ集約）。
+`ErrorPresenter::post_notify` に一本化する。呼び出し側は `AppError` を渡すだけで、トースト／
+モーダルダイアログのどちらで表示するかは `AppError::severity()` から**自動的に決まる**
+（判断基準は `severity()` へ集約し、呼び出し側は使い分けを判断しない）。
 
 ```rust
-ErrorPresenter::notify(
-    state.services.dialog_service.as_ref(),
-    state.ui.toast_manager.as_mut(), // None ならダイアログにフォールバック
-    Some(window),
-    &crate::fl!("error-title-default"),
-    &e,
-);
+ErrorPresenter::post_notify(window, &crate::fl!("error-title-default"), &e);
 ```
 
-`title` はダイアログ経路でのみ使われる。`toast_manager` が未設定（起動直後など）の場合は、
-トースト対象の severity でも通知を落とさずダイアログにフォールバックする。
+**「表示」ではなく「投函」なのが要点**（#1957）。通知はモーダルダイアログになりうるし、
+`MessageBoxW` も OS の中で投函済みの `AppMessage` を同じスレッドの `wnd_proc` へ配送するので、
+`&mut WindowState` を握ったまま出すと排他参照が重なる（`tests/modal_dialog_borrow_test.rs`）。
+`post_notify` は文言と severity まで解決してから [`AppMessage::NotifyUser`] を投函し、
+`WindowState` には一切触らない——**通知が 1 メッセージ遅れて出る**代わりに、呼び出し元は
+借用のことを考えなくてよい。
 
-> 常にモーダルで出したい特殊ケース向けに、severity を無視してダイアログ表示する
-> `ErrorPresenter::show_error` も残している（通常は `notify` を使う）。
+`AppError` を持たない通知（文言だけ）は `ErrorPresenter::post_message`。こちらは severity が
+無いので常にモーダル。
+
+配送先（`app_messages::notify_user`）は借用を「出す前／モーダル中」の 2 区間へ割り、経路の
+選択そのものは `ErrorPresenter::notify_parts` の 1 か所にある。`title` はダイアログ経路でのみ
+使われ、`toast_manager` が未設定（起動直後など）の場合はトースト対象の severity でも通知を
+落とさずダイアログにフォールバックする。
+
+> ダイアログの中（`WindowState` を借りていない文脈）から出すときは、投函を挟まず
+> `notify_parts` を直に呼んでよい。そこは再入しても重なる借用が無い。
+
+[`AppMessage::NotifyUser`]: ../../../src/presentation/windows/main_window/app_message.rs
 
 ### severity と表示経路の対応（`AppError::severity()`）
 

@@ -35,7 +35,7 @@ pub(crate) fn create_test_state_with_fs(fs: Arc<MockFileSystem>) -> WindowState 
 }
 
 /// [`create_test_state_with_fs`] と同じ状態を作り、据えた `MockDialogService` も返す。
-/// エラー通知（`ErrorPresenter::notify` は `toast_manager` 未設定ならダイアログへ落ちる）を
+/// エラー通知（`ErrorPresenter::notify_parts` は `toast_manager` 未設定ならダイアログへ落ちる）を
 /// 観測したいテスト用。
 pub(crate) fn create_test_state_observing_dialogs(
     fs: Arc<MockFileSystem>,

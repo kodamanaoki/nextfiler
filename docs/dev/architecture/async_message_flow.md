@@ -230,7 +230,7 @@ sequenceDiagram
     else ダイアログ完了（失敗）
         OA->>OA: thread::join() で結果を受け取る
         OA-->>UI: post_app_message(AppMessage::LoginError(service, err))
-        UI->>UI: ErrorPresenter::notify()<br/>→ LayoutController::restore_active_pane_focus()
+        UI->>UI: notify_user()（AppMessage::NotifyUser を配送）<br/>→ LayoutController::restore_active_pane_focus()
     else キャンセル / タイムアウト
         OA-->>UI: post_app_message(AppMessage::AuthDialogClosed)
         UI->>UI: LayoutController::restore_active_pane_focus()

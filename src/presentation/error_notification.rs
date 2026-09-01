@@ -41,39 +41,20 @@ impl ErrorPresenter {
         }
     }
 
-    /// severity に基づき通知経路（トースト / モーダルダイアログ）を選択してエラーを表示する。
+    /// severity に基づき通知経路（トースト / モーダルダイアログ）を選択して知らせる。
     ///
     /// - `Notice`（キャンセル等）: 情報トースト。
     /// - `Recoverable`（別名再試行・非対応等）: エラートースト。
     /// - `Blocking`（続行不能）: モーダルダイアログ。
+    /// - `None`（`AppError` を持たない通知）: 常にモーダルダイアログ。
     ///
     /// トースト経路でも `toast_manager` が未設定なら、通知を落とさずダイアログにフォールバックする。
     /// `title` はダイアログ経路でのみ使われる。
-    pub fn notify(
-        dialog_service: &dyn DialogService,
-        toast_manager: Option<&mut ToastManager>,
-        parent: Option<HWND>,
-        title: &str,
-        error: &AppError,
-    ) {
-        Self::notify_parts(
-            dialog_service,
-            toast_manager,
-            parent,
-            title,
-            &Self::localize(error),
-            Some(error.severity()),
-        );
-    }
-
-    /// 解決済みの文言と深刻度から [`notify`](Self::notify) と同じ経路選択を行う（#1957）。
     ///
-    /// `AppError` を持ったまま投函できない——`io::Error` を含むので `Clone` でも `Send` でも
-    /// ない——ため、[`AppMessage::NotifyUser`] は文言と深刻度まで落とした形で運ぶ。その
-    /// 受信側と `notify` とで**経路の選び方が 2 本になる**のを避けるための入口で、分岐は
-    /// ここ 1 か所にある。
-    ///
-    /// `severity` が `None` なら常にモーダル（`AppError` を持たない通知）。
+    /// **`AppError` ではなく解決済みの文言と深刻度を受ける。** `AppError` は `io::Error` を
+    /// 含むので `Clone` でも `Send` でもなく、[`AppMessage::NotifyUser`] に載せて投函できない
+    /// （#1957）。投函する側もその受信側も、この形まで落としてからここへ来る——`AppError` を
+    /// 受ける版を別に置くと、**経路の選び方が 2 本**になる。
     ///
     /// [`AppMessage::NotifyUser`]: crate::presentation::windows::main_window::app_message::AppMessage::NotifyUser
     pub fn notify_parts(
@@ -538,15 +519,25 @@ mod tests {
         );
     }
 
+    /// 投函する側と同じ落とし方（`localize` + `severity`）で `notify_parts` を呼ぶ。
+    fn notify(service: &dyn DialogService, title: &str, error: &AppError) {
+        ErrorPresenter::notify_parts(
+            service,
+            None,
+            None,
+            title,
+            &ErrorPresenter::localize(error),
+            Some(error.severity()),
+        );
+    }
+
     #[test]
     fn notify_routes_blocking_to_dialog() {
         setup();
         let (service, last_error) = MockDialogService::new();
         // Blocking かつ toast_manager 未設定 → ダイアログへ。
-        ErrorPresenter::notify(
+        notify(
             &service,
-            None,
-            None,
             "Title",
             &AppError::PathNotFound("C:\\x".to_string()),
         );
@@ -560,10 +551,8 @@ mod tests {
         setup();
         let (service, last_error) = MockDialogService::new();
         // Recoverable でも toast_manager 未設定なら通知を落とさずダイアログへフォールバック。
-        ErrorPresenter::notify(
+        notify(
             &service,
-            None,
-            None,
             "Title",
             &AppError::AlreadyExists("dup".to_string()),
         );

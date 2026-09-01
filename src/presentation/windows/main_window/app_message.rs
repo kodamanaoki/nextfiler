@@ -383,7 +383,7 @@ pub enum PendingAfterLogin {
 pub struct UserNotification {
     pub title: String,
     pub message: String,
-    /// `ErrorPresenter::notify` と同じ経路選択に使う深刻度。
+    /// `ErrorPresenter::notify_parts` と同じ経路選択に使う深刻度。
     ///
     /// `None` は**常にモーダル**（`DialogHelper::show_error_message` を直に呼んでいた口）。
     /// `AppError` を持たない通知はトーストで済ませてよいかの判断材料が無いので、出し方を
