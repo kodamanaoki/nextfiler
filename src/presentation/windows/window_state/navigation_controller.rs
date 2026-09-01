@@ -774,6 +774,42 @@ impl NavigationController {
         NavigationController::navigate_refresh(state, pane_index, target_name.map(String::from));
         Ok(())
     }
+
+    /// 起動時の初回同期列挙に失敗したペインを、通常の再列挙で開き直す（#1956）。
+    ///
+    /// 呼ぶのは `notifier.set_hwnd` の**後**（`main_window.rs` の `CreateWindowExW` 復帰後）
+    /// だけ。それより前に投げても完了通知が `HWND=0` で破棄され、そもそも
+    /// [`DirectoryListingController::apply_initial_listing`] がここへ持ち越した理由が消える。
+    ///
+    /// `NavKind::Replace` なので履歴は動かない。[`Navigator::prepare_refresh`] が「掴んでいるのが
+    /// 埋め草（`UnresolvedFileSystem`）なら FS を解決し直す」を持っているため、鍵の要る書庫の
+    /// ように**現在地の FS すら解決できていない**状態からでも列挙を投入できる。結果は通常どおり
+    /// `AppMessage::ListDirComplete` →
+    /// [`handle_list_dir_complete`](DirectoryListingController::handle_list_dir_complete) へ届き、
+    /// そこでパスワードプロンプト（#1397）・エラー通知・祖先フォールバック（#552）が効く。
+    ///
+    /// 印は取り出した時点で落とす（起動時 1 回きり。開き直しがまた失敗しても、そちらは通常経路
+    /// なので自分でエラーを見せる）。
+    ///
+    /// [`Navigator::prepare_refresh`]: crate::application::navigator::Navigator::prepare_refresh
+    /// [`DirectoryListingController::apply_initial_listing`]:
+    ///     super::DirectoryListingController::apply_initial_listing
+    pub fn retry_failed_initial_listings(state: &mut WindowState) {
+        let failed: Vec<usize> = state
+            .ui
+            .pane_manager
+            .panes
+            .iter_mut()
+            .enumerate()
+            .filter_map(|(i, pane)| {
+                let tab = pane.active_tab_mut();
+                std::mem::take(&mut tab.initial_listing_failed).then_some(i)
+            })
+            .collect();
+        for pane_index in failed {
+            NavigationController::navigate_refresh(state, pane_index, None);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1184,6 +1220,111 @@ mod tests {
             target_name: None,
             show_hidden: false,
         }
+    }
+
+    /// 初回同期列挙に失敗した印の付いたペインだけを、HWND 確定後に開き直す（#1956）。
+    ///
+    /// 観測点は**要求されたパス**（`attach_listing_job_manager`）。印の無いペインまで巻き込むと
+    /// 起動のたびに全ペインで列挙が二重になる。
+    #[test]
+    fn retry_failed_initial_listings_reopens_only_the_marked_panes() {
+        use crate::presentation::windows::window_state::pane_test_support::{
+            attach_listing_job_manager, push_second_pane,
+        };
+
+        let mut state = create_test_state();
+        push_second_pane(&mut state);
+        let requested = attach_listing_job_manager(&mut state);
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .initial_listing_failed = true;
+
+        NavigationController::retry_failed_initial_listings(&mut state);
+
+        assert!(
+            state.ui.pane_manager.panes[0]
+                .active_tab()
+                .in_flight_listing
+                .is_some(),
+            "印の付いたペインは開き直される"
+        );
+        assert!(
+            state.ui.pane_manager.panes[1]
+                .active_tab()
+                .in_flight_listing
+                .is_none(),
+            "印の無いペインは触らない（起動のたびに列挙が二重になる）"
+        );
+        let path = requested
+            .recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT)
+            .expect("開き直しの列挙が投入されるべき");
+        assert_eq!(path, *state.ui.pane_manager.panes[0].get_current_path());
+        assert!(
+            requested
+                .recv_timeout(std::time::Duration::from_millis(200))
+                .is_err(),
+            "投入されるのは 1 件だけ"
+        );
+    }
+
+    /// 開き直しは `NavKind::Replace`＝履歴を積まない。印は 1 回きりで落とす（#1956）。
+    ///
+    /// **`can_go_back()` では確かめられない**——履歴が積まれるのは完了通知の確定時であって
+    /// 投入時ではないので、`NavKind::Push` へ変えても投入直後の履歴は動かない（実際その変異が
+    /// 素通りした）。要求の `kind` はワーカーが `PreparedListing` へそのまま載せるので、
+    /// **完了通知から実物を読む**。
+    #[test]
+    fn retry_failed_initial_listings_reopens_with_a_refresh_not_a_push() {
+        use crate::application::job_manager::ListDirectoryNotifier;
+        use std::sync::Mutex;
+        use std::sync::mpsc;
+
+        struct KindNotifier {
+            tx: Mutex<mpsc::Sender<NavKind>>,
+        }
+        impl ListDirectoryNotifier for KindNotifier {
+            fn notify_list_complete(&self, completion: ListDirCompletion) {
+                if let Ok(prepared) = completion.result {
+                    let _ = self.tx.lock().unwrap().send(prepared.kind);
+                }
+            }
+        }
+
+        // 列挙が成功する FS でないと `PreparedListing`（＝kind の運び手）が来ない。
+        let mut state = create_test_state_with_fs(Arc::new(MockFileSystem::new(vec!["C:\\"])));
+        let (tx, rx) = mpsc::channel();
+        state.services.job_manager = Some(JobManager::new_with_ui_delegate(
+            Arc::new(CapturingFileOperationNotifier::new()),
+            Arc::new(crate::domain::job_ui::NoopJobUiDelegate),
+            Arc::new(KindNotifier { tx: Mutex::new(tx) }),
+            Arc::new(crate::application::job_manager::NoopTreeExpansionNotifier),
+            Arc::new(crate::application::job_manager::NoopRoleResolvedNotifier),
+            Arc::new(crate::application::job_manager::NoopSortDoneNotifier),
+            Arc::new(crate::application::job_manager::NoopPreviewReadyNotifier),
+            Arc::new(crate::application::job_manager::NoopShortcutResolvedNotifier),
+            Arc::new(crate::application::job_manager::NoopDuplicateNameResolvedNotifier),
+            Arc::new(crate::application::job_manager::NoopFolderSizeNotifier),
+        ));
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .initial_listing_failed = true;
+
+        NavigationController::retry_failed_initial_listings(&mut state);
+
+        assert!(
+            !state.ui.pane_manager.panes[0]
+                .active_tab()
+                .initial_listing_failed,
+            "印は起動時 1 回きり"
+        );
+        let kind = rx
+            .recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT)
+            .expect("開き直しの列挙が完了するべき");
+        assert_eq!(
+            kind,
+            NavKind::Replace,
+            "開き直しは再列挙。Push にすると起動しただけで「戻る」が効く履歴が生える"
+        );
     }
 
     /// 別の場所へ移る列挙（Push）では「読み込み中」を出す（#897）。
