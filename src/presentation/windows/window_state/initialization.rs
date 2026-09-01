@@ -280,12 +280,6 @@ impl WindowState {
             layout_state,
             ui_components,
             theme_state,
-            // The following lines are syntactically incorrect for struct initialization.
-            // Assuming the intent was to remove `search_state` or add error handling elsewhere,
-            // but the provided snippet directly replaces `search_state` with invalid syntax.
-            // To maintain syntactic correctness, `search_state` is kept as it was.
-            // If the intent was to remove `search_state`, please provide a snippet that
-            // correctly removes it or replaces it with a valid field.
             search_state,
             migemo,
             disk_space: Default::default(),
