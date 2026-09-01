@@ -1,5 +1,5 @@
-//! モーダルダイアログのループを跨いで `WindowState` の排他参照を持たないことを、書き方の側で
-//! 縛る（#1940・#1942）。
+//! モーダルを跨いで `WindowState` の排他参照を持たないことを、書き方の側で縛る
+//! （#1940・#1942・#1957）。
 //!
 //! `DialogHelper::run_modal_loop` はポップアップと同じく、自分が消費しないメッセージを
 //! `DispatchMessageW` する。つまりダイアログ表示中に通常の `AppMessage` が main の `wnd_proc`
@@ -54,22 +54,42 @@
 //!
 //! [`DuplicateApproval`]: ../src/presentation/windows/window_state/file_operation_controller/operations.rs
 //!
-//! # ここが見ていないもの
+//! # OS のモーダルも同じ族（#1957）
 //!
-//! `MessageBoxW` と `IFileDialog::Show`。OS の中で同じようにメッセージを配送するが、確認
-//! ダイアログはほぼ全経路にあるので数が桁違いになる。この検査は自前のモーダルループ
-//! （`run_modal_loop`）だけを対象にする——`show_error_message` / `show_confirm_dialog` を
-//! 起点から外しているのはそのためで、外していることは
-//! [`the_scanner_seeds_dialog_service_calls`] が直接見ている。
+//! `MessageBoxW` と `IFileDialog::Show` は自前のループを回さないが、**OS の中で投函済みの
+//! `AppMessage` を同じスレッドの `wnd_proc` へ配送する**ので、借用の重なり方は
+//! `run_modal_loop` と変わらない。#1940 / #1942 で対象外にしていたのは危険が無いからでは
+//! なく、確認ダイアログがほぼ全経路にあって数が桁違いだったからで、この 3 本目で起点へ
+//! 入れた（[`OS_MODAL_ENTRIES`]）。
+//!
+//! 直し方は 2 通りに分かれる:
+//!
+//! - **通知**（戻り値を使わない）——`AppMessage::NotifyUser` を投函する
+//!   （`ErrorPresenter::post_notify` / `post_message`）。呼び出し元は答えを待たなくてよいので
+//!   制御フローは変わらず、代わりに通知が 1 メッセージ遅れて出る。
+//! - **確認**（`bool` などが続きを駆動する）——上の「戻り値が操作の続きを駆動するもの」と
+//!   同じ形。門番と承認の判断は投函の前に残す。
 
 use std::collections::BTreeSet;
 
 mod common;
 
-use common::fn_scan::{Func, all_functions, state_borrowers_reaching};
+use common::fn_scan::{Func, all_functions, caller_closure, state_borrowers_reaching};
 
 /// モーダルループを回す呼び出し。
 const MODAL_ENTRY: &str = "run_modal_loop(";
+
+/// OS 側でメッセージを配送するモーダル（#1957）。
+///
+/// `MessageBoxW` は名前で拾えばよい。`IFileDialog::Show` は `.Show(` だけだと他の
+/// `show` と紛れるので、**同じ本体にインターフェース名が出ていること**を併せて見る
+/// （`IFileOpenDialog` / `IFileSaveDialog` / `IFileDialog` のどれかを必ず束縛してから
+/// `Show` を呼ぶ形なので、これで漏れない）。
+const OS_MODAL_ENTRIES: [&str; 1] = ["MessageBoxW("];
+
+/// `IFileDialog::Show` の目印。`.Show(` と型名の**両方**が要る。
+const FILE_DIALOG_SHOW: &str = ".Show(";
+const FILE_DIALOG_TYPES: [&str; 3] = ["IFileOpenDialog", "IFileSaveDialog", "IFileDialog"];
 
 /// `run_modal_loop` の実装そのものを載せている型。
 ///
@@ -79,8 +99,8 @@ const MODAL_ENTRY: &str = "run_modal_loop(";
 const MODAL_LOOP_OWNER: &str = "DialogHelper";
 
 /// 起点の下限。走査が壊れて 0 件になっても「違反なし」で緑になるので、実数
-/// （2026-08 時点で 90 件超）より下に置いて死亡を検出する。
-const MIN_MODAL_ENTRIES: usize = 40;
+/// （OS のモーダルを入れた #1957 以降は 110 件超）より下に置いて死亡を検出する。
+const MIN_MODAL_ENTRIES: usize = 60;
 
 /// `DialogService` の実装。ここからモーダルへ届くメソッド名を機械的に導く（#1942）。
 const SERVICE_IMPL_FILE: &str = "dialogs/service.rs";
@@ -106,6 +126,18 @@ fn opens_modal_dialog(f: &Func, types: &BTreeSet<String>) -> bool {
     body.contains(MODAL_ENTRY) || types.iter().any(|t| body.contains(&format!("{t}::")))
 }
 
+/// この関数が OS のモーダル（`MessageBoxW` / `IFileDialog::Show`）を開いているか（#1957）。
+fn opens_os_modal(f: &Func) -> bool {
+    let body = f.ui_body();
+    OS_MODAL_ENTRIES.iter().any(|e| body.contains(e))
+        || (body.contains(FILE_DIALOG_SHOW) && FILE_DIALOG_TYPES.iter().any(|t| body.contains(t)))
+}
+
+/// この関数が**自分の本体で**モーダルを開いているか。サービス越しの経路を導く元にする。
+fn opens_modal_directly(f: &Func, types: &BTreeSet<String>) -> bool {
+    opens_modal_dialog(f, types) || opens_os_modal(f)
+}
+
 /// `DialogService` のうち、実装がモーダルループへ届くメソッドの名前。
 ///
 /// # なぜ名前で拾うのか
@@ -124,41 +156,33 @@ fn opens_modal_dialog(f: &Func, types: &BTreeSet<String>) -> bool {
 /// 持つ型の名前がどこにも出てこない。1 段の判定で済ませると**この 1 つだけが起点から漏れ**、
 /// `handle_rename_path` が検査を素通りする。不動点まで回すこと（[`the_scanner_follows_service_delegation`]）。
 ///
+/// 委譲を自前で辿らず [`common::fn_scan::caller_closure`] へ通すのは、**サービス内の委譲だけ
+/// では足りない**ため（#1957）。`show_error_message` の実装は `DialogHelper::show_error_message`
+/// を呼ぶだけで、`MessageBoxW` も他のサービスメソッドも本体に出てこない——自前の 1 段
+/// 不動点では拾えず、`ErrorPresenter::notify` 経由の経路がまるごと起点から抜けていた。
+///
 /// [`the_scanner_follows_service_delegation`]: the_scanner_follows_service_delegation
 fn service_modal_methods(funcs: &[Func], types: &BTreeSet<String>) -> BTreeSet<String> {
-    let impls: Vec<&Func> = funcs
+    let impls = funcs
         .iter()
-        .filter(|f| f.file == SERVICE_IMPL_FILE)
-        .filter(|f| f.impl_ty.as_deref() == Some(SERVICE_IMPL_TY))
-        .collect();
+        .filter(|f| f.file == SERVICE_IMPL_FILE && f.impl_ty.as_deref() == Some(SERVICE_IMPL_TY));
     assert!(
-        impls.len() >= MIN_SERVICE_METHODS,
+        impls.clone().count() >= MIN_SERVICE_METHODS,
         "`{SERVICE_IMPL_TY}` のメソッドが {} 件しか見つからない。走査が壊れている",
-        impls.len()
+        impls.clone().count()
     );
-    let mut set: BTreeSet<String> = impls
+    let direct: BTreeSet<usize> = funcs
         .iter()
-        .filter(|f| opens_modal_dialog(f, types))
-        .map(|f| f.name.clone())
+        .enumerate()
+        .filter(|(_, f)| opens_modal_directly(f, types))
+        .map(|(i, _)| i)
         .collect();
-    // 委譲（`show_rename_dialog` → `show_input_dialog`）を辿る。
-    loop {
-        let mut added = false;
-        for f in &impls {
-            if set.contains(&f.name) {
-                continue;
-            }
-            let body = f.ui_body();
-            if set.iter().any(|m| body.contains(&format!(".{m}("))) {
-                set.insert(f.name.clone());
-                added = true;
-            }
-        }
-        if !added {
-            break;
-        }
-    }
-    set
+    caller_closure(funcs, direct)
+        .into_iter()
+        .map(|i| &funcs[i])
+        .filter(|f| f.file == SERVICE_IMPL_FILE && f.impl_ty.as_deref() == Some(SERVICE_IMPL_TY))
+        .map(|f| f.name.clone())
+        .collect()
 }
 
 /// この関数が `DialogService` 越しにモーダルダイアログを開いているか。
@@ -169,7 +193,7 @@ fn opens_modal_via_service(f: &Func, methods: &BTreeSet<String>) -> bool {
 
 /// この関数が（直接またはサービス越しに）モーダルダイアログを開いているか＝推移閉包の起点か。
 fn opens_modal(f: &Func, types: &BTreeSet<String>, methods: &BTreeSet<String>) -> bool {
-    opens_modal_dialog(f, types) || opens_modal_via_service(f, methods)
+    opens_modal_directly(f, types) || opens_modal_via_service(f, methods)
 }
 
 /// 走査器が `dispatch_commands!` の腕を見ていること。
@@ -208,6 +232,35 @@ fn the_scanner_sees_dispatch_command_arms() {
     );
 }
 
+/// 走査器が**空白を含む可視性**の関数を見ていること（#1957）。
+///
+/// `pub(in crate::presentation::windows::window_state) fn` は修飾に空白が入るので、素朴に
+/// 語で切ると宣言と認められず**その関数が丸ごと消える**。消えると呼び出しの連鎖がそこで
+/// 切れ、上流も下流もこの検査から抜ける——`submit_transfer_with_policy` は転送の合流点
+/// （#1916）で、`confirm_transfer`（`MessageBoxW`）を呼びながら `&mut WindowState` を
+/// 受け取っているのに、#1957 で気づくまで 3 本の検査すべてが素通りしていた。
+#[test]
+fn the_scanner_sees_restricted_visibility_fns() {
+    let funcs = all_functions();
+    let found = funcs.iter().find(|f| {
+        f.name == "submit_transfer_with_policy"
+            && f.file == "windows/window_state/file_operation_controller/operations.rs"
+    });
+    let found = found.expect(
+        "`submit_transfer_with_policy` が見つからない。\
+         `pub(in …)` の畳み込み（`fn_scan::fold_visibility_paren`）が壊れている",
+    );
+    assert!(
+        found.borrows_state(),
+        "シグネチャを取り違えている。`&mut WindowState` を受け取る関数として見えていない: {}",
+        found.signature.trim()
+    );
+    assert!(
+        !found.body.is_empty(),
+        "本体が空。宣言は拾えても中身が取れていない"
+    );
+}
+
 /// 型名を起点にする輪が効いていること（レシーバー経由で開くダイアログ）。
 ///
 /// `let d = PropertyDialog::new(w); d.show(…)` の `.show(` はレシーバーの型が追えない。名前で
@@ -219,7 +272,10 @@ fn the_scanner_sees_dispatch_command_arms() {
 ///
 /// 同時に、外している側も見る。`run_modal_loop` を載せている `DialogHelper` は
 /// `show_error_message` / `show_login_confirm`（どちらも `MessageBoxW`）も持つので、型名で
-/// 起点にすると**エラーを出すだけの関数が全部起点**になる。
+/// 起点にすると**`DialogHelper` の名前が出るだけの関数が全部起点**になる。#1957 で
+/// `MessageBoxW` 自体は起点へ入ったが、それは[本体に書いてある関数]
+/// (`opens_os_modal`)だけを拾う輪で、型名の輪とは別——ここを緩めると、モーダルを開かない
+/// 補助（`create_font` など）を呼ぶだけの関数まで起点になる。
 #[test]
 fn the_scanner_seeds_receiver_style_dialogs() {
     let funcs = all_functions();
@@ -255,11 +311,66 @@ fn the_scanner_seeds_receiver_style_dialogs() {
         opens_modal_dialog(receiver_style, &types),
         "レシーバー経由で開くダイアログを起点にできていない"
     );
-    // `DialogHelper::show_error_message` だけを呼ぶ関数は起点でない（モーダルループを回さない）。
+    // `DialogHelper::show_error_message` を**呼ぶだけ**の関数は、型名の輪では起点にしない
+    // （`MessageBoxW` を本体に書いていないため。呼び出しの側は `calls()` が `DialogHelper` の
+    // 修飾子で解決するので、閉包にはちゃんと入る）。
     let message_box_only = find("ensure_smb_connected", "keyboard/navigation.rs");
     assert!(
         !opens_modal_dialog(message_box_only, &types),
-        "`MessageBoxW` の補助を呼ぶだけの関数を起点にしている。閉包が無関係に広がる"
+        "`MessageBoxW` の補助を呼ぶだけの関数を型名の輪で起点にしている。閉包が無関係に広がる"
+    );
+    assert!(
+        !opens_os_modal(message_box_only),
+        "`MessageBoxW` を本体に書いていない関数を OS モーダルの輪で起点にしている"
+    );
+}
+
+/// OS 側でメッセージを配送するモーダルが起点に入っていること（#1957）。
+///
+/// `MessageBoxW` と `IFileDialog::Show` は #1940 / #1942 では対象外だった。ここが死ぬと
+/// [`nothing_holds_window_state_across_a_modal_dialog`] は**緑のまま**、確認ダイアログ・
+/// エラー通知・フォルダー選択の経路がまるごと検査から抜ける（#1929「走査器の穴は少なく
+/// 拾う側へ倒れる」）。だから拾えていること自体を直接見る。
+#[test]
+fn the_scanner_seeds_os_modals() {
+    let funcs = all_functions();
+    let find = |name: &str, file: &str| {
+        funcs
+            .iter()
+            .find(|f| f.name == name && f.file == file)
+            .unwrap_or_else(|| panic!("`{name}`（{file}）が見つからない。走査が壊れている"))
+    };
+
+    // 生の `MessageBoxW`。
+    for (name, file) in [
+        ("show_error_message", "dialogs/dialog_helper.rs"),
+        ("show_login_confirm", "dialogs/dialog_helper.rs"),
+        ("confirm_yes_no", "dialogs/dialog_helper.rs"),
+        ("confirm_sweep", "windows/window_state/tag_controller.rs"),
+    ] {
+        assert!(
+            opens_os_modal(find(name, file)),
+            "`{name}`（{file}）が `MessageBoxW` の起点になっていない"
+        );
+    }
+
+    // `IFileDialog::Show`。`.Show(` だけでは他の `show` と紛れるので型名と併せて見ている
+    // ——その「型名も要る」側が効いていることまで固定する。
+    let picker = find("browse_for_folder", "dialogs/dialog_helper.rs");
+    assert!(
+        opens_os_modal(picker),
+        "`IFileOpenDialog::Show` の起点になっていない"
+    );
+    let show_only = Func {
+        file: "dummy.rs".to_string(),
+        impl_ty: None,
+        name: "toast_like".to_string(),
+        signature: " fn toast_like() {".to_string(),
+        body: "self.dialog.Show(None);\n".to_string(),
+    };
+    assert!(
+        !opens_os_modal(&show_only),
+        "型名の無い `.Show(` を起点にしている。`toast.show(` の類まで当たる"
     );
 }
 
@@ -270,9 +381,10 @@ fn the_scanner_seeds_receiver_style_dialogs() {
 /// 一括リネーム・圧縮 / 展開 / 分割・重複確認の経路がまるごと検査から抜ける（#1929「走査器の
 /// 穴は少なく拾う側へ倒れる」）。だから拾えていること自体を直接見る。
 ///
-/// 併せて、外している側も見る。`show_error_message` / `show_confirm_dialog` は `MessageBoxW`
-/// で自前のモーダルループを回さないので、**起点にしてはいけない**——入れると確認ダイアログを
-/// 出すだけの関数が全部起点になり、この検査が「ほぼ全経路」を要求しはじめる。
+/// 併せて、外している側も見る。`create_progress_dialog` は modeless（`run_modal_loop` を
+/// 持たず `MessageBoxW` も出さない）ので、**起点にしてはいけない**——入れると進捗を出す
+/// だけの関数が全部起点になる。`show_error_message` / `show_confirm_dialog` は #1957 で
+/// 起点へ**入った**（`MessageBoxW` も OS の中で `AppMessage` を配送する）。
 #[test]
 fn the_scanner_seeds_dialog_service_calls() {
     let funcs = all_functions();
@@ -290,24 +402,24 @@ fn the_scanner_seeds_dialog_service_calls() {
         "show_duplicate_dialog",
         "show_overwrite_confirm_dialog",
         "show_archive_password_dialog",
+        // `MessageBoxW` の 2 本（#1957）。`show_error_message` は実装が
+        // `DialogHelper::show_error_message` へ委ねるだけで、本体に `MessageBoxW` も他の
+        // サービスメソッドも出てこない——**サービス内の委譲だけを辿る作りでは拾えない**。
+        "show_error_message",
+        "show_confirm_dialog",
     ] {
         assert!(
             methods.contains(expected),
             "`{expected}` がモーダルへ届くサービスメソッドとして拾えていない: {methods:?}"
         );
     }
-    for excluded in [
-        // `MessageBoxW`。自前のモーダルループを回さない。
-        "show_error_message",
-        "show_confirm_dialog",
-        // modeless（`run_modal_loop` を持たない進捗ダイアログ）。
-        "create_progress_dialog",
-    ] {
-        assert!(
-            !methods.contains(excluded),
-            "`{excluded}` を起点にしている。`run_modal_loop` を回さないものまで数えている"
-        );
-    }
+    // modeless（`run_modal_loop` を持たず `MessageBoxW` も出さない進捗ダイアログ）。ここが
+    // 起点に入ると、進捗を出すだけの関数が全部起点になる。
+    assert!(
+        !methods.contains("create_progress_dialog"),
+        "`create_progress_dialog` を起点にしている。モーダルを回さないものまで数えている: \
+         {methods:?}"
+    );
 
     // 実物の呼び出し側が起点になること。`.show_delete_confirm_dialog(` はレシーバーが
     // `Arc<dyn DialogService>` なので、名前で拾えなければここは偽になる。

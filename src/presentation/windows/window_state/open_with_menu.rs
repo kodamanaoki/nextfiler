@@ -115,7 +115,7 @@ pub unsafe fn open(window: HWND, request: OpenWithRequest) {
                                 std::slice::from_ref(&request.path),
                             )
                         {
-                            FileExecuteController::notify_error(state, window, &error);
+                            FileExecuteController::notify_error(window, &error);
                         }
                     }
                     OpenWithChoice::TooLong => {

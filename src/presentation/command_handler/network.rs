@@ -554,10 +554,8 @@ impl NetworkHandler {
                 let err = crate::domain::error::AppError::CredentialsNotConfigured(
                     "Google Drive".to_string(),
                 );
-                crate::presentation::error_notification::ErrorPresenter::notify(
-                    state.services.dialog_service.as_ref(),
-                    state.ui.toast_manager.as_mut(),
-                    Some(window),
+                crate::presentation::error_notification::ErrorPresenter::post_notify(
+                    window,
                     &crate::fl!("cloud-google-drive-credentials-title"),
                     &err,
                 );
@@ -686,10 +684,8 @@ impl NetworkHandler {
             if !auth.credentials_ready() {
                 let err =
                     crate::domain::error::AppError::CredentialsNotConfigured("Box".to_string());
-                crate::presentation::error_notification::ErrorPresenter::notify(
-                    state.services.dialog_service.as_ref(),
-                    state.ui.toast_manager.as_mut(),
-                    Some(window),
+                crate::presentation::error_notification::ErrorPresenter::post_notify(
+                    window,
                     &crate::fl!("cloud-box-credentials-title"),
                     &err,
                 );

@@ -103,7 +103,7 @@ impl NavigationController {
                 req.target_name = target_name;
                 NavigationController::request_navigation(state, pane_index, req);
             }
-            Err(e) => NavigationController::show_navigation_error(state, window, &e),
+            Err(e) => NavigationController::show_navigation_error(window, &e),
         }
     }
 
@@ -638,19 +638,13 @@ impl NavigationController {
     ) {
         match result {
             Ok(req) => NavigationController::request_navigation(state, pane_index, req),
-            Err(e) => NavigationController::show_navigation_error(state, window, &e),
+            Err(e) => NavigationController::show_navigation_error(window, &e),
         }
     }
 
-    pub(crate) fn show_navigation_error(state: &mut WindowState, window: HWND, error: &AppError) {
+    pub(crate) fn show_navigation_error(window: HWND, error: &AppError) {
         let title = crate::fl!("error-title-default");
-        crate::presentation::error_notification::ErrorPresenter::notify(
-            state.services.dialog_service.as_ref(),
-            state.ui.toast_manager.as_mut(),
-            Some(window),
-            &title,
-            error,
-        );
+        crate::presentation::error_notification::ErrorPresenter::post_notify(window, &title, error);
     }
 
     /// ナビゲーション要求を Concurrent レーンに投入する（非同期）。

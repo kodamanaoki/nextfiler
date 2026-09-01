@@ -528,7 +528,7 @@ impl TagController {
     /// ファイル操作の厳密逆順に混ぜる種類の変更ではない。取り返しは効かないので、確認を
     /// 挟むのはそのため。
     pub fn finish_sweep(state: &mut WindowState, window: HWND, keys: Vec<String>) {
-        use crate::application::tag_follow::{self, TagKeyChange};
+        use crate::application::tag_follow::TagKeyChange;
 
         let Some(store) = state.ui.tags.store().cloned() else {
             return;
@@ -547,9 +547,52 @@ impl TagController {
             );
             return;
         }
+        // 確認は**投函して開く**（#1957）。ここは `&mut WindowState` を握った文脈で、
+        // `MessageBoxW` も OS の中で投函済みの `AppMessage` を同じスレッドの `wnd_proc` へ
+        // 配送する。**走査の結果は投函の時点で確定させて連れていく**——件数がそのまま文言に
+        // なるので、閉じた後に引き直すと答えた数と実際に消す数がずれる。
+        crate::presentation::windows::main_window::app_message::post_app_message(
+            window,
+            crate::presentation::windows::main_window::app_message::AppMessage::ShowModalDialog(
+                crate::presentation::windows::main_window::app_message::ModalDialogKind::TagSweepConfirm {
+                    changes,
+                },
+            ),
+        );
+    }
+
+    /// 掃除を確認し、承認されたら適用する
+    /// （[`ModalDialogKind::TagSweepConfirm`] の配送先, #1957）。
+    ///
+    /// 借用は 3 区間（`popup_host` と同じ形）。門番（走査・0 件なら知らせて終わり）は
+    /// [`Self::finish_sweep`] で済んでいて、ここに残っているのは「尋ねて、答えを実行に
+    /// つなぐ」ことだけ。**タグの器（`store`）は閉じた後に取り直す**——モーダル中もタグの
+    /// 付け外しは配送されるので、投函の時点の写しへ適用すると間の変更が消える。
+    ///
+    /// [`ModalDialogKind::TagSweepConfirm`]: crate::presentation::windows::main_window::app_message::ModalDialogKind::TagSweepConfirm
+    ///
+    /// # Safety
+    ///
+    /// UI スレッドから呼ぶこと。`window` はメインウィンドウであること。
+    pub(crate) unsafe fn confirm_sweep_and_apply(
+        window: HWND,
+        changes: Vec<crate::application::tag_follow::TagKeyChange>,
+    ) {
+        use crate::application::tag_follow;
+        use crate::presentation::windows::window_state::popup_host;
+
+        // --- 1. 開く前 --- 借用は取らない（件数は要求に載っている）。
+        // --- 2. モーダル中: 借用ゼロ ---
         if !confirm_sweep(window, changes.len()) {
             return;
         }
+        // --- 3. 閉じた後 ---
+        let Some(state) = (unsafe { popup_host::state_of(window) }) else {
+            return;
+        };
+        let Some(store) = state.ui.tags.store().cloned() else {
+            return;
+        };
         if tag_follow::apply_all(&store, &changes) {
             Self::persist_and_refresh(state);
         }

@@ -56,19 +56,97 @@ impl ErrorPresenter {
         title: &str,
         error: &AppError,
     ) {
-        let message = Self::localize(error);
-        let severity = error.severity();
-        if matches!(severity, ErrorSeverity::Notice | ErrorSeverity::Recoverable)
+        Self::notify_parts(
+            dialog_service,
+            toast_manager,
+            parent,
+            title,
+            &Self::localize(error),
+            Some(error.severity()),
+        );
+    }
+
+    /// 解決済みの文言と深刻度から [`notify`](Self::notify) と同じ経路選択を行う（#1957）。
+    ///
+    /// `AppError` を持ったまま投函できない——`io::Error` を含むので `Clone` でも `Send` でも
+    /// ない——ため、[`AppMessage::NotifyUser`] は文言と深刻度まで落とした形で運ぶ。その
+    /// 受信側と `notify` とで**経路の選び方が 2 本になる**のを避けるための入口で、分岐は
+    /// ここ 1 か所にある。
+    ///
+    /// `severity` が `None` なら常にモーダル（`AppError` を持たない通知）。
+    ///
+    /// [`AppMessage::NotifyUser`]: crate::presentation::windows::main_window::app_message::AppMessage::NotifyUser
+    pub fn notify_parts(
+        dialog_service: &dyn DialogService,
+        toast_manager: Option<&mut ToastManager>,
+        parent: Option<HWND>,
+        title: &str,
+        message: &str,
+        severity: Option<ErrorSeverity>,
+    ) {
+        if Self::routes_to_toast(severity, toast_manager.is_some())
             && let Some(toast) = toast_manager
         {
             let options = match severity {
-                ErrorSeverity::Notice => ToastOptions::info(message),
-                _ => ToastOptions::error(message),
+                Some(ErrorSeverity::Notice) => ToastOptions::info(message.to_string()),
+                _ => ToastOptions::error(message.to_string()),
             };
             toast.show(options);
             return;
         }
-        dialog_service.show_error_message(parent, title, &message);
+        dialog_service.show_error_message(parent, title, message);
+    }
+
+    /// この通知がトーストで出るか（＝モーダルループを回さないか, #1957）。
+    ///
+    /// [`notify_parts`](Self::notify_parts) の分岐と、投函の配送先が「借用を閉じる必要が
+    /// あるか」を決めるのに使う。**判定を 2 か所に書くと片方だけ直したときに配送先が
+    /// 借用を握ったままモーダルを開く**ので、述語をここへ出してある。
+    pub fn routes_to_toast(severity: Option<ErrorSeverity>, has_toast_manager: bool) -> bool {
+        has_toast_manager
+            && matches!(
+                severity,
+                Some(ErrorSeverity::Notice | ErrorSeverity::Recoverable)
+            )
+    }
+
+    /// `WindowState` を借用している最中の通知を**投函**する（#1957）。
+    ///
+    /// `MessageBoxW` も OS の中で投函済みの `AppMessage` を同じスレッドの `wnd_proc` へ配送
+    /// するので、`&mut WindowState` を握ったまま `notify` を呼ぶと、再入した `wnd_proc` が
+    /// `GWLP_USERDATA` から作る `&mut WindowState` と排他参照が重なる。ここは `state` を
+    /// **引数に取らない**——取った時点で呼び出し元が握ったままになり閉じない
+    /// （`popup_host` のモジュールコメント）。
+    ///
+    /// トーストで済む深刻度でも投函するのは、出す側が「今どちらになるか」を知らずに済ませる
+    /// ため（`toast_manager` の有無は `WindowState` を見ないと分からない）。トーストが
+    /// 1 メッセージ遅れて出ることに実害は無い。
+    pub fn post_notify(window: HWND, title: &str, error: &AppError) {
+        Self::post_notification(window, title, Self::localize(error), Some(error.severity()));
+    }
+
+    /// `AppError` を持たない通知を投函する（#1957）。常にモーダルで出る。
+    pub fn post_message(window: HWND, title: &str, message: &str) {
+        Self::post_notification(window, title, message.to_string(), None);
+    }
+
+    fn post_notification(
+        window: HWND,
+        title: &str,
+        message: String,
+        severity: Option<ErrorSeverity>,
+    ) {
+        use crate::presentation::windows::main_window::app_message::{
+            AppMessage, UserNotification, post_app_message,
+        };
+        post_app_message(
+            window,
+            AppMessage::NotifyUser(UserNotification {
+                title: title.to_string(),
+                message,
+                severity,
+            }),
+        );
     }
 
     /// エラーダイアログを表示する（severity を問わず常にモーダル）。

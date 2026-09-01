@@ -135,11 +135,10 @@ fn test_handle_file_op_complete_error() {
         transfer_report: None,
     };
 
-    FileOperationController::handle_file_op_complete(
-        &mut state,
-        HWND(std::ptr::null_mut()),
-        payload,
-    );
+    // 通知は `AppMessage::NotifyUser` の投函になった（#1957）ので、配送まで回して観測する。
+    nextfiler::tests::modal_pump::with_modal_pump(&mut state, |s, w| {
+        FileOperationController::handle_file_op_complete(s, w, payload);
+    });
 
     assert_eq!(state.ui.processing_tasks_count, 0);
 

@@ -1122,13 +1122,7 @@ impl DirectoryListingController {
             return;
         }
         let title = crate::fl!("error-title-default");
-        crate::presentation::error_notification::ErrorPresenter::notify(
-            state.services.dialog_service.as_ref(),
-            state.ui.toast_manager.as_mut(),
-            Some(window),
-            &title,
-            &e,
-        );
+        crate::presentation::error_notification::ErrorPresenter::post_notify(window, &title, &e);
     }
 
     /// `AppMessage::ListDirComplete` を受けて、対象タブに列挙結果を反映する。
@@ -2673,16 +2667,19 @@ mod tests {
             .active_tab_mut()
             .in_flight_listing = Some(job);
 
-        DirectoryListingController::handle_list_dir_complete(
-            &mut state,
-            HWND(std::ptr::null_mut()),
-            ListDirCompletion {
-                job_id: job,
-                pane_index: 0,
-                path: gd_path(FOLDER3),
-                result: Err(AppError::Unauthorized),
-            },
-        );
+        // 通知は `AppMessage::NotifyUser` の投函になった（#1957）ので、配送まで回して観測する。
+        crate::tests::modal_pump::with_modal_pump(&mut state, |s, w| {
+            DirectoryListingController::handle_list_dir_complete(
+                s,
+                w,
+                ListDirCompletion {
+                    job_id: job,
+                    pane_index: 0,
+                    path: gd_path(FOLDER3),
+                    result: Err(AppError::Unauthorized),
+                },
+            );
+        });
 
         assert!(
             !dialogs.error_calls.lock().unwrap().is_empty(),

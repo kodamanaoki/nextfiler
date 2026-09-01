@@ -39,9 +39,25 @@
 //!
 //! # 効く範囲
 //!
-//! 捕まえるのは [`AppMessage::ShowModalDialog`] **だけ**。他のメッセージはこれまでどおり
-//! `PostMessageW` へ流す（`HWND(null)` なら失敗して落ちる）ので、投函の成否を見ている側の
-//! 挙動は変わらない。
+//! 捕まえるのは [`AppMessage::ShowModalDialog`] と [`AppMessage::NotifyUser`]（#1957）の
+//! **2 つだけ**。他のメッセージはこれまでどおり `PostMessageW` へ流す（`HWND(null)` なら
+//! 失敗して落ちる）ので、投函の成否を見ている側の挙動は変わらない。
+//!
+//! # 回してよい投函／いけない投函
+//!
+//! 配送先は**製品のものがそのまま走る**。差し替えられるのは `DialogService` を通るものだけ
+//! （`MockDialogService` が答えを返す）で、次の配送先は**本物の窓を作る**——テストから回すと
+//! CI で人が閉じるまで止まる（#1922 と同じ事故）:
+//!
+//! - `ModalDialogKind::Settings` / `TagManage` / `TagRules` など、`run_modal_loop` を持つ
+//!   ダイアログ全般
+//! - `ModalDialogKind::CloudLoginConfirm` / `TagSweepConfirm`——`DialogService` を通らない
+//!   生の `MessageBoxW`（#1957）
+//! - `ModalDialogKind::SettingsExport` / `SettingsImport`——`IFileDialog::Show`（#1957）
+//!
+//! 入口を叩くテストは、**そこから投函されるものが `DialogService` を通るか**を確かめてから
+//! 包むこと。通らないものは、投函の材料を組む純関数の側で固定する
+//! （`treeview_notify_handler::tests::the_login_request_keeps_the_business_split` がその形）。
 //!
 //! [`popup_host::state_of`]: crate::presentation::windows::window_state::popup_host::state_of
 //! [`AppMessage::ShowModalDialog`]: crate::presentation::windows::main_window::app_message::AppMessage::ShowModalDialog
@@ -51,20 +67,20 @@ use std::cell::{Cell, RefCell};
 
 use windows::Win32::Foundation::HWND;
 
-use crate::presentation::windows::main_window::app_message::ModalDialogKind;
+use crate::presentation::windows::main_window::app_message::AppMessage;
 use crate::presentation::windows::window_state::WindowState;
 
 thread_local! {
     /// [`with_modal_pump`] が載せた `WindowState`。載っていない間は null で、そのときは
     /// `state_of` も `post_app_message` も製品の経路のままになる。
     static STATE: Cell<*mut WindowState> = const { Cell::new(std::ptr::null_mut()) };
-    /// 捕まえた `ShowModalDialog` のキュー。
-    static PENDING: RefCell<Vec<ModalDialogKind>> = const { RefCell::new(Vec::new()) };
+    /// 捕まえた投函のキュー。
+    static PENDING: RefCell<Vec<AppMessage>> = const { RefCell::new(Vec::new()) };
 }
 
 /// 配送を 1 回の [`with_modal_pump`] で回す上限。
 ///
-/// 配送先がまた `ShowModalDialog` を投函する形（確認 → 実行のように 2 段になるもの）が
+/// 配送先がまた投函する形（確認 → 実行のように 2 段になるもの）が
 /// あるので 1 巡では足りない。無限ループはテストが固まって原因が読めなくなるため、
 /// 越えたら panic する。
 const MAX_ROUNDS: usize = 8;
@@ -77,23 +93,28 @@ pub fn installed_state() -> Option<*mut WindowState> {
     (!ptr.is_null()).then_some(ptr)
 }
 
-/// `ShowModalDialog` を捕まえる。載っていなければ**そのまま返す**（呼び出し元が製品の経路へ
+/// 捕まえる対象の投函（`ShowModalDialog` / `NotifyUser`）を捕まえる。対象外か、足場が載って
+/// いなければ**そのまま返す**（呼び出し元が製品の経路へ
 /// 流し直せるよう、値を落とさない）。
 ///
 /// `post_app_message` がこれを先に見る。
-// `ModalDialogKind` は大きい（バリアントが対象や FS を抱える）が、`Box` に包むと
+// `AppMessage` は大きい（バリアントが対象や FS を抱える）が、`Box` に包むと
 // 捕まえない側——製品の経路——に余分な確保が 1 つ増える。返すのは「投函しなかった元の値」
 // なので、そのまま渡して呼び出し元が `PostMessageW` へ流す。
 #[allow(clippy::result_large_err)]
-pub fn capture(kind: ModalDialogKind) -> Result<(), ModalDialogKind> {
-    if installed_state().is_none() {
-        return Err(kind);
+pub fn capture(msg: AppMessage) -> Result<(), AppMessage> {
+    if !matches!(
+        msg,
+        AppMessage::ShowModalDialog(_) | AppMessage::NotifyUser(_)
+    ) || installed_state().is_none()
+    {
+        return Err(msg);
     }
-    PENDING.with(|q| q.borrow_mut().push(kind));
+    PENDING.with(|q| q.borrow_mut().push(msg));
     Ok(())
 }
 
-/// `state` を載せて `f` を呼び、そこで投函された `ShowModalDialog` を配送先へ流す。
+/// `state` を載せて `f` を呼び、そこで投函されたモーダル / 通知を配送先へ流す。
 ///
 /// テストからはこう使う——`f` は**これまでどおりの入口の呼び出し**で、投函されたモーダルは
 /// 戻る前に配送まで済む:
@@ -142,22 +163,29 @@ pub fn with_modal_pump<R>(
     }
 }
 
-/// 溜まった `ShowModalDialog` を、新しく積まれなくなるまで配送する。
+/// 溜まった投函を、新しく積まれなくなるまで配送する。
 fn drain(window: HWND, state_ptr: *mut WindowState) {
     for _ in 0..MAX_ROUNDS {
-        let batch: Vec<ModalDialogKind> = PENDING.with(|q| std::mem::take(&mut *q.borrow_mut()));
+        let batch: Vec<AppMessage> = PENDING.with(|q| std::mem::take(&mut *q.borrow_mut()));
         if batch.is_empty() {
             return;
         }
-        for kind in batch {
+        for msg in batch {
             // SAFETY: `state_ptr` は `with_modal_pump` が受け取った `&mut WindowState` 由来で、
             // この呼び出しの間だけ有効。配送先は製品と同じく借用を自分で細切れに持つ。
             unsafe {
-                crate::presentation::windows::main_window::app_messages::open_modal_dialog(
-                    window, state_ptr, kind,
-                );
+                use crate::presentation::windows::main_window::app_messages;
+                match msg {
+                    AppMessage::ShowModalDialog(kind) => {
+                        app_messages::open_modal_dialog(window, state_ptr, kind)
+                    }
+                    AppMessage::NotifyUser(notification) => {
+                        app_messages::notify_user(window, state_ptr, notification)
+                    }
+                    _ => unreachable!("`capture` が受け付けないバリアントがキューに入っている"),
+                }
             }
         }
     }
-    panic!("`ShowModalDialog` の配送が {MAX_ROUNDS} 巡で終わらない。配送先が投函を繰り返している");
+    panic!("投函の配送が {MAX_ROUNDS} 巡で終わらない。配送先が投函を繰り返している");
 }

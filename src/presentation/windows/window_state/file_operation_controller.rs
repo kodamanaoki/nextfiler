@@ -5,7 +5,7 @@ mod pin;
 
 /// ダイアログを開く前に確定させた材料（#1942）。`AppMessage::ShowModalDialog` が運ぶので、
 /// `operations` の外からも見える必要がある。
-pub use operations::{CompressRequest, ExtractRequest, SplitRequest};
+pub use operations::{CompressRequest, ExtractRequest, SplitRequest, TransferConfirmRequest};
 
 use super::file_operation_logic::FileOperationLogic;
 use super::undo_controller::UndoController;
@@ -14,6 +14,7 @@ use crate::application::job_manager::file_op::{self, CompletionRoute};
 use crate::domain::error::AppError;
 use crate::domain::file_system::ProgressInfo;
 use crate::presentation::windows::file_operation_notifier::{CompletePayload, ProgressPayload};
+use crate::presentation::windows::main_window::app_message::ModalDialogKind;
 use crate::presentation::windows::window_state::{NavigationController, StatusUiController};
 use windows::Win32::Foundation::HWND;
 
@@ -144,7 +145,7 @@ impl FileOperationController {
             // 保存失敗（権限不足・ディスク障害・シリアライズ失敗）を握り潰さず明示する。
             // 握り潰すと 1 件も永続化されていないのに成功扱いで進捗ダイアログが閉じ、ユーザーが
             // 適用できたと誤認する（#485 レビュー P2）。
-            Self::handle_error(state, window, op_type, &save_err);
+            Self::handle_error(window, op_type, &save_err);
         }
 
         // フォルダー同期（#940）の走査完了。プレビューはこの関数の末尾（進捗ダイアログを
@@ -233,7 +234,7 @@ impl FileOperationController {
             && !matches!(error, AppError::OperationCancelled)
             && !report_will_explain
         {
-            Self::handle_error(state, window, op_type, error);
+            Self::handle_error(window, op_type, error);
         }
 
         // このジョブが保持していたダイアログのみを閉じる。
@@ -331,17 +332,11 @@ impl FileOperationController {
         }
     }
 
-    fn handle_error(state: &mut WindowState, window: HWND, op_type: usize, error: &AppError) {
+    fn handle_error(window: HWND, op_type: usize, error: &AppError) {
         let op_name = FileOperationLogic::get_operation_name(op_type);
         let title = crate::fl!("error-title-with-op", opname = op_name);
 
-        crate::presentation::error_notification::ErrorPresenter::notify(
-            state.services.dialog_service.as_ref(),
-            state.ui.toast_manager.as_mut(),
-            Some(window),
-            &title,
-            error,
-        );
+        crate::presentation::error_notification::ErrorPresenter::post_notify(window, &title, error);
     }
 
     fn close_progress_dialog(state: &mut WindowState) {
@@ -388,15 +383,60 @@ impl FileOperationController {
             return;
         }
 
-        // 確認ダイアログ（警告のみ・件数は事前カウントしない）。
-        let dialog_service = state.services.dialog_service.clone();
+        // 確認ダイアログ（警告のみ・件数は事前カウントしない）は**投函して開く**（#1957）。
+        // ここは `dispatch_commands!` の腕から `&mut WindowState` を握ったまま来るので、
+        // `MessageBoxW` の中で再入した `wnd_proc` が作る借用と重なる。**対象は押した時点で
+        // 確定させて連れていく**——モーダル中もナビゲーションは配送されるので、閉じた後に
+        // カレントを引き直すと別のフォルダーへ適用される。
+        Self::post_modal(
+            window,
+            ModalDialogKind::ApplyViewPropsConfirm { current, fs },
+        );
+    }
+
+    /// 表示設定のサブツリー適用を確認し、承認されたら走査ジョブを投入する
+    /// （[`ModalDialogKind::ApplyViewPropsConfirm`] の配送先, #1957）。
+    ///
+    /// 借用は 3 区間（`popup_host` と同じ形）。門番（対象が実ディレクトリツリーか）は
+    /// [`Self::apply_view_props_to_subtree`] で済んでいる。
+    ///
+    /// # Safety
+    ///
+    /// UI スレッドから呼ぶこと。`window` はメインウィンドウであること。
+    pub(crate) unsafe fn confirm_apply_view_props(
+        window: HWND,
+        current: crate::domain::virtual_path::VirtualPath,
+        fs: std::sync::Arc<dyn crate::domain::FileSystem>,
+    ) {
+        use crate::presentation::windows::window_state::popup_host;
+
+        // --- 1. 開く前 ---
+        let Some(dialog_service) = (unsafe { popup_host::state_of(window) })
+            .map(|state| state.services.dialog_service.clone())
+        else {
+            return;
+        };
+        // --- 2. モーダル中: 借用ゼロ ---
         let title = crate::fl!("confirm-apply-viewprops-title");
         let message = crate::fl!("confirm-apply-viewprops-message");
-        if !dialog_service.show_confirm_dialog(Some(window), &title, &message) {
+        let confirmed = dialog_service.show_confirm_dialog(Some(window), &title, &message);
+        // --- 3. 閉じた後 ---
+        let Some(state) = (unsafe { popup_host::state_of(window) }) else {
+            return;
+        };
+        if !confirmed {
             LayoutController::restore_focus(state);
             return;
         }
+        Self::start_apply_view_props(state, current, fs);
+    }
 
+    /// 承認済みのサブツリー適用を投入する（#485、投函の分割は #1957）。
+    fn start_apply_view_props(
+        state: &mut WindowState,
+        current: crate::domain::virtual_path::VirtualPath,
+        fs: std::sync::Arc<dyn crate::domain::FileSystem>,
+    ) {
         // 開始フォルダーの実効ビュー設定（folder→defaults 解決）をスナップショットする。
         let Some(repo) = state.services.config_repository.clone() else {
             return;
@@ -4292,24 +4332,35 @@ mod tests {
         let mut policy = transfer_policy(&state);
         policy.unattended = None;
 
-        let job = FileOperationController::submit_transfer_with_policy(
-            &mut state,
-            false,
-            sources,
-            dest,
-            fs.clone(),
-            window,
-            None,
-            None,
-            policy,
-        );
+        // 確認は `ModalDialogKind::TransferConfirm` の投函になった（#1957）ので、配送まで回す。
+        // `window` はここでは使わない——足場が `HWND(null)` を渡す。
+        let _ = window;
+        crate::tests::modal_pump::with_modal_pump(&mut state, |s, w| {
+            FileOperationController::submit_transfer_with_policy(
+                s,
+                false,
+                sources,
+                dest,
+                fs.clone(),
+                w,
+                None,
+                None,
+                policy,
+            )
+        });
 
         assert_eq!(
             dialog_service.confirm_calls.lock().unwrap().len(),
             1,
             "再試行が操作前の確認を迂回している"
         );
-        assert!(job.is_none(), "断られたのに転送が投入された");
+        // **戻り値では見ない**（#1957）。確認を出す形になった以上、投函した時点で `None` が
+        // 返るので、`is_none()` は「断られた」の証拠にならない。投入されたときだけ埋まる
+        // 控え（#1904 の再試行用）が空であることで見る。
+        assert!(
+            state.ui.pending_transfer_report.is_empty(),
+            "断られたのに転送が投入された"
+        );
     }
 
     /// 設定の無い利用者は**全項目が現行挙動**。ここが片方でも倒れると、設定を触っていない

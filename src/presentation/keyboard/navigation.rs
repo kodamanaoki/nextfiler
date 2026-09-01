@@ -3,7 +3,6 @@ use crate::application::smb_connection_service::SmbConnectionService;
 use crate::domain::auth::ServiceType;
 use crate::domain::virtual_path::{VirtualPath, trim_url_body_trailing_slashes, url_scheme};
 use crate::infrastructure::smb_filesystem::SmbConnectionManager;
-use crate::presentation::dialogs::dialog_helper::DialogHelper;
 use crate::presentation::panels::PanelHost;
 use crate::presentation::windows::main_window::app_message::ModalDialogKind;
 use crate::presentation::windows::window_state::NavigationController;
@@ -148,7 +147,7 @@ impl KeyboardHandler {
                 match SmbConnectionManager::parse_unc(&pb) {
                     None => {
                         // \\server のみで共有名なし
-                        DialogHelper::show_error_message(
+                        crate::presentation::error_notification::ErrorPresenter::post_message(
                             window,
                             &crate::fl!("unc-path-missing-share-title"),
                             &crate::fl!("unc-path-missing-share"),
@@ -294,19 +293,20 @@ impl KeyboardHandler {
                 && state.services.cloud_fs.fs_for_service(service).is_none()
                 && state.services.auth_services.get(service).is_some()
             {
-                if DialogHelper::show_login_confirm(window, service.brand_name())
-                    && let Some(auth) = state.services.auth_services.get(service)
-                {
-                    state.ui.tree_view_state.pending_cloud_nav = Some(virtual_path);
-                    use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
-                    AuthenticationOrchestrator::run_login(
-                        window.0 as isize,
-                        state.ui.theme_state.h_font.unwrap_or_default().0 as isize,
-                        auth,
-                        service.brand_name(),
-                        service,
-                    );
-                }
+                use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
+                use crate::presentation::windows::main_window::app_message::{
+                    CloudLoginRequest, PendingAfterLogin,
+                };
+                AuthenticationOrchestrator::post_login_confirm(
+                    window,
+                    CloudLoginRequest {
+                        auth_service: service,
+                        login_service: service,
+                        label: service.brand_name().to_string(),
+                        log_name: service.brand_name(),
+                        pending: PendingAfterLogin::CloudNav(virtual_path),
+                    },
+                );
                 return Some(LRESULT(0));
             }
 
@@ -417,7 +417,7 @@ impl KeyboardHandler {
             ) {
                 Some(vp) => vp,
                 None => {
-                    DialogHelper::show_error_message(
+                    crate::presentation::error_notification::ErrorPresenter::post_message(
                         window,
                         &crate::fl!("error-invalid-path-title"),
                         &crate::fl!("error-invalid-path", message = path_str),
@@ -427,19 +427,20 @@ impl KeyboardHandler {
             }
         };
         if state.services.cloud_fs.fs_for_service(service).is_none() {
-            if DialogHelper::show_login_confirm(window, service.brand_name())
-                && let Some(auth) = state.services.auth_services.get(service)
-            {
-                state.ui.tree_view_state.pending_cloud_nav = Some(target);
-                use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
-                AuthenticationOrchestrator::run_login(
-                    window.0 as isize,
-                    state.ui.theme_state.h_font.unwrap_or_default().0 as isize,
-                    auth,
-                    service.brand_name(),
-                    service,
-                );
-            }
+            use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
+            use crate::presentation::windows::main_window::app_message::{
+                CloudLoginRequest, PendingAfterLogin,
+            };
+            AuthenticationOrchestrator::post_login_confirm(
+                window,
+                CloudLoginRequest {
+                    auth_service: service,
+                    login_service: service,
+                    label: service.brand_name().to_string(),
+                    log_name: service.brand_name(),
+                    pending: PendingAfterLogin::CloudNav(target),
+                },
+            );
             return IdCloudResolve::Handled;
         }
         IdCloudResolve::Resolved(target)
@@ -504,7 +505,7 @@ impl KeyboardHandler {
             }
             Err(e) => {
                 // ネットワーク到達不可・タイムアウト等、認証以外のエラー
-                DialogHelper::show_error_message(
+                crate::presentation::error_notification::ErrorPresenter::post_message(
                     window,
                     &crate::fl!("smb-connect-dialog-title"),
                     &crate::fl!(
@@ -738,7 +739,7 @@ impl KeyboardHandler {
                 let pb = PathBuf::from(&normalized);
                 match SmbConnectionManager::parse_unc(&pb) {
                     None => {
-                        DialogHelper::show_error_message(
+                        crate::presentation::error_notification::ErrorPresenter::post_message(
                             window,
                             &crate::fl!("unc-path-missing-share-title"),
                             &crate::fl!("unc-path-missing-share"),
@@ -905,7 +906,6 @@ impl KeyboardHandler {
                         // 直らない失敗として届く。ここで名指しして止める。
                         let Some(joined) = joined else {
                             NavigationController::show_navigation_error(
-                                state,
                                 window,
                                 &crate::domain::error::AppError::SharingLinkHasNoChildren(name),
                             );
@@ -1166,35 +1166,63 @@ impl KeyboardHandler {
             false
         };
 
-        if is_ab_focus {
-            // アドレスバーからの Escape は終了確認
-            if state.services.dialog_service.show_confirm_dialog(
-                Some(window),
-                &crate::fl!("confirmation-title"),
-                &crate::fl!("exit-confirmation-message"),
-            ) {
-                unsafe {
-                    let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(window);
-                }
-            } else {
-                // 「いいえ」の場合、アドレスバーにフォーカスを戻す
-                if let Some(ab) = &state.ui.ui_components.address_bar {
-                    ab.set_focus();
-                }
-            }
-            return Some(LRESULT(0));
-        }
+        // 終了確認は**投函して開く**（#1957）。ここは `&mut WindowState` を握った文脈で、
+        // `MessageBoxW` も OS の中で投函済みの `AppMessage` を同じスレッドの `wnd_proc` へ
+        // 配送するため、直に出すと排他参照が重なる。**どこで `Esc` を押したか**（＝「いいえ」
+        // のときフォーカスを戻す先）は投函の時点で確定させる。
+        crate::presentation::windows::main_window::app_message::post_app_message(
+            window,
+            crate::presentation::windows::main_window::app_message::AppMessage::ShowModalDialog(
+                crate::presentation::windows::main_window::app_message::ModalDialogKind::ExitConfirm {
+                    restore_focus_to_address_bar: is_ab_focus,
+                },
+            ),
+        );
+        Some(LRESULT(0))
+    }
 
-        if state.services.dialog_service.show_confirm_dialog(
+    /// 終了確認を出し、承諾なら閉じる（[`ModalDialogKind::ExitConfirm`] の配送先, #1957）。
+    ///
+    /// 借用は 3 区間（`popup_host` と同じ形）。門番（ドラッグ中でないか・どこにフォーカスが
+    /// あるか）は [`Self::handle_escape_key`] で済んでいて、ここに残っているのは「尋ねて、
+    /// 答えを実行につなぐ」ことだけ。
+    ///
+    /// [`ModalDialogKind::ExitConfirm`]: crate::presentation::windows::main_window::app_message::ModalDialogKind::ExitConfirm
+    ///
+    /// # Safety
+    ///
+    /// `window` はメインウィンドウで、UI スレッドから呼ぶこと。
+    pub unsafe fn confirm_exit(window: HWND, restore_focus_to_address_bar: bool) {
+        use crate::presentation::windows::window_state::popup_host;
+
+        // --- 1. 開く前 ---
+        let Some(dialog_service) = (unsafe { popup_host::state_of(window) })
+            .map(|state| state.services.dialog_service.clone())
+        else {
+            return;
+        };
+        // --- 2. モーダル中: 借用ゼロ ---
+        let confirmed = dialog_service.show_confirm_dialog(
             Some(window),
             &crate::fl!("confirmation-title"),
             &crate::fl!("exit-confirmation-message"),
-        ) {
+        );
+        // --- 3. 閉じた後 ---
+        if confirmed {
             unsafe {
                 let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(window);
             }
+            return;
         }
-        Some(LRESULT(0))
+        if !restore_focus_to_address_bar {
+            return;
+        }
+        // 「いいえ」の場合、アドレスバーにフォーカスを戻す。
+        if let Some(state) = (unsafe { popup_host::state_of(window) })
+            && let Some(ab) = &state.ui.ui_components.address_bar
+        {
+            ab.set_focus();
+        }
     }
 }
 

@@ -325,10 +325,21 @@ wnd_proc()
 > | --- | --- |
 > | `tests/self_send_reentrancy_test.rs` | 自窓への同期 `SendMessageW`（#1896） |
 > | `tests/popup_state_borrow_test.rs` | ポップアップのモーダルループ（#1725） |
-> | `tests/modal_dialog_borrow_test.rs` | ダイアログの `DialogHelper::run_modal_loop`（#1940 / #1942） |
+> | `tests/modal_dialog_borrow_test.rs` | ダイアログの `DialogHelper::run_modal_loop`（#1940 / #1942）と OS のモーダル `MessageBoxW` / `IFileDialog::Show`（#1957） |
+>
+> `MessageBoxW` と `IFileDialog::Show` は自前のループを回さないが、**OS の中で投函済みの
+> `AppMessage` を同じスレッドの `wnd_proc` へ配送する**ので同じ族になる（#1940 / #1942 で
+> 対象外にしていたのは危険が無いからではなく、確認ダイアログがほぼ全経路にあって数が桁違い
+> だったから）。直し方は 2 通り——**通知**（戻り値を使わない）は `AppMessage::NotifyUser` を
+> 投函するだけで済み（`ErrorPresenter::post_notify` / `post_message`）、代わりに通知が
+> 1 メッセージ遅れて出る。**確認**（`bool` が続きを駆動する）は #1942 と同じく、門番と承認の
+> 判断を投函の前に残し、ダイアログとその後始末だけを配送先へ移す。
 >
 > 走査器そのものの穴は「少なく拾う側」へ倒れて**赤くならない形で緩む**ので、変異で試した結果を
-> 各検査に固定してある（完全修飾パスの解決・`dispatch_commands!` の腕・スレッド境界）。
+> 各検査に固定してある（完全修飾パスの解決・`dispatch_commands!` の腕・スレッド境界・
+> 空白を含む可視性 `pub(in a::b)`）。**最後の 1 つは #1957 で見つかった実在の穴**で、
+> 転送の合流点 `submit_transfer_with_policy`（#1916）を含む 8 関数が 3 本すべての検査から
+> 丸ごと消えていた。
 > `DialogService` 越しに開くダイアログ（`state.services.dialog_service.show_xxx(…)`）は
 > トレイトオブジェクト越しで実装まで辿れないため、**実装（`dialogs/service.rs`）の側から
 > 「モーダルループへ届くメソッド名」を機械的に導いて**起点にする（#1942）。委譲だけのメソッド
