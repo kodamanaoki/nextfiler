@@ -179,7 +179,7 @@ pub fn temp_dir() -> SweptTempDir {
         .expect("掃き出しの下準備に失敗しました（`ComScope` を張っていますか）");
     reap_orphans_once();
     SweptTempDir {
-        temp: marked_temp_dir(),
+        temp: Some(marked_temp_dir()),
     }
 }
 
@@ -245,9 +245,11 @@ fn reap_orphans() {
 
 /// 残骸 1 つぶんの回収——ごみ箱の分を消してから、一時ディレクトリごと撤去する。
 ///
-/// [`SweptTempDir::drop`] と同じ「ごみ箱側を消す → 一時ディレクトリを撤去する」だが、あちらは
-/// 自分が持つ `TempDir` を相手にするのに対し、こちらは**落ちた回が残した任意の状態**を相手に
-/// する。
+/// 呼び出し側は 2 つ——[`reap_orphans`]（落ちた回が残した任意の状態）と
+/// [`SweptTempDir::drop`]（自分が持つ `TempDir`）。相手が違うだけで手順は同じなので、
+/// **1 か所に置く**（#1952）。以前は `SweptTempDir::drop` が同じ 2 段を自前で書いていたが、
+/// あちらは下の「残す」判断だけを落としていた——フィールドの `TempDir` が直後に撤去して
+/// しまう形だったので、書きようが無かった。
 ///
 /// # 元の場所の状態に依存しない（#1922）
 ///
@@ -273,7 +275,9 @@ fn reap_orphans() {
 /// `Once` の中から標準エラーへ出してしまうと、上の「残す」判断を assert できない
 /// （目印を出すこと自体が正しい回なので、テストのたびに [`FAILURE_MARKER`] が混ざる）。
 ///
-/// 失敗しても panic しない（呼ばれるのは `temp_dir()` の中＝テスト本体の途中）。
+/// 失敗しても panic しない。呼ばれるのは `temp_dir()` の中（＝テスト本体の途中）と
+/// [`SweptTempDir::drop`] の中で、後者で panic すると本来の失敗を覆い隠すか二重 panic で
+/// abort する。
 fn reap_one(dir: &Path) -> Option<String> {
     if let Some(complaint) = sweep_bin_complaint(dir) {
         // **撤去へ進まない。** 目印を残して次の実行に託す（上の節）。
@@ -529,19 +533,30 @@ fn remove_dir_complaint(root: &Path) -> Option<String> {
 /// （#1786）ので、**利用者の項目を巻き込む余地は無い**——実測でも、同じごみ箱に入っていた
 /// 利用者自身の 48 件は範囲の外だった。
 ///
-/// # 順序は構造で決める
+/// # なぜフィールドが `Option` なのか（#1952）
 ///
-/// **`TempDir` を自分のフィールドに持つ**ことで「ごみ箱側を消してから一時ディレクトリを
-/// 撤去する」順序を言語規則にさせている——自分の `Drop::drop` はフィールドより先に走るので、
-/// ローカル変数の宣言順（逆順に落ちる）に依存せず、使う側が並べ方を間違えられない。
+/// **回収し切れなかった回に、撤去を止められなければならない。** [`reap_orphans`] が `$R` を
+/// 名指しする材料は「`%TEMP%` に在る目印付きディレクトリ」だけなので、消し切れていないのに
+/// 撤去すると、ロックが解けても次回以降どの段からも拾えなくなる（[`reap_one`] の doc）。
 ///
-/// 掃き出しが `$R`/`$I` の直接削除になった（#1922）ので、逆順でも**残骸が `%TEMP%` へ移る**
-/// ことはもう無い（復元だった頃はそれが #1708 への逆戻りだった）。それでも順序を構造で
-/// 決めたままにするのは、撤去が失敗した回にごみ箱側が丸ごと残るのを避けるためである。
+/// 素の `TempDir` をフィールドに持つ形では、それができなかった——自分の `Drop::drop` が
+/// 終わるとフィールドが落ちて同じ場所を `remove_dir_all` し、しかも `tempfile` はその失敗を
+/// 握り潰す。`&mut self` からは止めようが無い。だから `Option` にして、`take()` した
+/// `TempDir` を苦情が出た回だけ [`tempfile::TempDir::keep`] で手放す（`keep` は `TempDir` を
+/// 消費してパスを返し、**削除しない**）。
 ///
-/// ただし**撤去そのものは自分で行う**（#1935）。`TempDir` に任せると `remove_dir_all` の
-/// 失敗を `tempfile` が握り潰し、残骸が `%TEMP%` に残っても誰も気付かない。フィールドは
-/// 順序と所有（名前・kill された回の目印）のために持ち続ける。
+/// # 順序は `drop` の手続きで決める
+///
+/// 「ごみ箱側を消してから一時ディレクトリを撤去する」順序は、`take()` したあとの手続きが
+/// 持つ——それを `Drop` の中の 1 か所（[`reap_one`]）に閉じ込めてあるので、使う側が並べ方を
+/// 間違えられないのは以前と変わらない。順序が要るのは、逆にすると撤去できなかった回に
+/// ごみ箱側が丸ごと残るからである（掃き出しが `$R`/`$I` の直接削除になった #1922 以降、
+/// 逆順でも**残骸が `%TEMP%` へ移る**ことはもう無い。復元だった頃はそれが #1708 への
+/// 逆戻りだった）。
+///
+/// **撤去そのものは自分で行う**（#1935）。`TempDir` に任せると `remove_dir_all` の失敗を
+/// `tempfile` が握り潰し、残骸が `%TEMP%` に残っても誰も気付かない。フィールドは所有
+/// （名前・kill された回の目印）と、上の「撤去を止める」ために持ち続ける。
 ///
 /// # COM 初期化が要る
 ///
@@ -551,33 +566,35 @@ fn remove_dir_complaint(root: &Path) -> Option<String> {
 ///
 /// [`Recycled`] と同じ。失敗しても [`FAILURE_MARKER`] を付けて `eprintln!` するだけにする。
 pub struct SweptTempDir {
-    temp: tempfile::TempDir,
+    /// `Drop` で `take()` するので `Option`。理由は型の doc「なぜフィールドが `Option` なのか」。
+    temp: Option<tempfile::TempDir>,
 }
 
 impl SweptTempDir {
     /// 一時ディレクトリのパス。[`tempfile::TempDir::path`] と同じもの。
     pub fn path(&self) -> &Path {
-        self.temp.path()
+        self.temp
+            .as_ref()
+            .expect("`Drop` の外で中身が抜けている（`take` するのは `drop` だけ）")
+            .path()
     }
 }
 
 impl Drop for SweptTempDir {
     fn drop(&mut self) {
-        let root = self.temp.path().to_path_buf();
-        // **こちらは目印を残せない（#1952）。** [`reap_one`] は回収し切れなければディレクトリを
-        // 残して次の実行に託すが、ここは直後にフィールドの `TempDir` が落ちて同じ場所を
-        // `remove_dir_all` する（しかも失敗を握り潰す）ので、残す選択肢が無い。回収し切れ
-        // なかった回は目印だけが頼りになる——#1922 の前からある形で、直すなら `TempDir` の
-        // 撤去を止められる形（`Option<TempDir>` にして `keep()`）へ変える必要がある。
-        if let Some(complaint) = sweep_bin_complaint(&root) {
-            eprintln!("{FAILURE_MARKER} {complaint}");
-        }
-        // 一時ディレクトリは**ここで消して、残ったら報告する**（#1935）。この直後に `temp` が
-        // 落ちて同じ `remove_dir_all` を呼ぶが、`tempfile` は**その失敗を握り潰す**ので、
-        // 任せきりにすると残骸が `%TEMP%` に残っても黙って通る（#1708 に戻る）。二重に消す
-        // ことにはならない——消えていれば `NotFound` でどちらも何もしない。
-        if let Some(complaint) = remove_dir_complaint(&root) {
-            eprintln!("{FAILURE_MARKER} {complaint}");
+        let Some(temp) = self.temp.take() else {
+            return;
+        };
+        let root = temp.path().to_path_buf();
+        // 回収の手順そのものは [`reap_one`] と同じ（ごみ箱側を消す → 一時ディレクトリを撤去
+        // する）なので、そちらを呼ぶ。違うのは相手だけ——あちらは落ちた回が残した任意の状態、
+        // こちらは自分が持つ `TempDir` である。
+        if let Some(complaint) = reap_one(&root) {
+            eprintln!("{FAILURE_MARKER} {complaint}（目印を残して次の実行に託す）");
+            // **撤去を止める**（#1952）。ここで `temp` を落とすと `remove_dir_all` が走り、
+            // [`reap_orphans`] が `$R` を名指しする唯一の材料が消える。`keep` は `TempDir` を
+            // 消費してパスを返し、削除しない。
+            let _ = temp.keep();
         }
     }
 }
@@ -1253,6 +1270,74 @@ mod tests {
 
         drop(locked);
         let _ = std::fs::remove_dir_all(&orphan);
+    }
+
+    /// **掃き出しが回収し切れなかった回は、自分の一時ディレクトリを残す**（#1952）。
+    ///
+    /// 上の [`reap_one`] 側と同じ欠陥が [`SweptTempDir::drop`] にもあった——`TempDir` を素の
+    /// フィールドで持っていた頃は、`drop` が終わった直後にそれが落ちて同じ場所を
+    /// `remove_dir_all` するので、**残す選択肢が無かった**。目印が消えると
+    /// [`reap_orphans`] は `$R` を名指しできず、ロックが解けても二度と拾えない。
+    ///
+    /// 苦情は返り値では受け取れない（`Drop` なので [`FAILURE_MARKER`] の `eprintln!` になる）。
+    /// 代わりに**実体で測る**——ディレクトリが残っていること、そしてその名前が
+    /// [`reap_orphans`] の拾える形（[`orphan_pid`]）であること。PID の生死だけは次の実行に
+    /// なるまで変わらないので、そこは [`the_reaper_takes_back_what_a_run_that_died_left_behind`]
+    /// が持つ。
+    ///
+    /// 回収し切れた回に撤去されることは
+    /// [`the_sweep_takes_back_what_the_code_under_test_recycled`] が見ている（#1708 に戻らない）。
+    ///
+    /// **`Drop` が [`FAILURE_MARKER`] を 1 行出すのは、この試験では正しい振る舞いである。**
+    #[test]
+    fn a_sweep_that_cannot_finish_keeps_its_temp_dir() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let _com = ComScope::new();
+
+        let swept = temp_dir();
+        let root = swept.path().to_path_buf();
+        let file = root.join("swept_keep_probe.txt");
+        std::fs::write(&file, b"x").expect("write");
+
+        // `$R` の後始末はこのガードが持つ。`locked` を先に手放してから落ちるように、
+        // 宣言はここ（＝`locked` より前）に置く。
+        let (guard, result) = Recycled::send(&LocalFileSystem::new(), std::slice::from_ref(&file));
+        result.expect("ごみ箱へ送れる");
+        let trash = guard.trash_paths();
+        assert_eq!(trash.len(), 1, "ごみ箱内パスを捕捉できていない");
+
+        let locked = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&trash[0])
+            .expect("`$R` を削除共有なしで開ける");
+
+        // ロックを握ったまま落とす。宣言順に任せると `locked` が先に外れて掃き出しが成功する。
+        drop(swept);
+
+        assert_eq!(
+            in_bin(&trash[0]),
+            Some(true),
+            "前提: ロックしている `$R` はまだごみ箱に在る"
+        );
+        assert!(
+            root.exists(),
+            "回収し切れていないのに一時ディレクトリを撤去した（次の実行が拾えなくなる）: {}",
+            root.display()
+        );
+        let name = root
+            .file_name()
+            .and_then(|n| n.to_str())
+            .expect("一時ディレクトリ名を読める");
+        assert_eq!(
+            orphan_pid(name),
+            Some(std::process::id()),
+            "残したディレクトリが [`reap_orphans`] の拾える形になっていない: {name}"
+        );
+
+        drop(locked);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// **`$R` が消えたら、読み直す相手は対の `$I` へ移る**（PR#1950 のレビュー指摘）。
