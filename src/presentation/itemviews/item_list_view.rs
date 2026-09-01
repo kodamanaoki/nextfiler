@@ -3027,15 +3027,17 @@ fn restore_selection_to_node(state: &mut ViewState, node: Option<usize>) {
 /// 項目 `index` の領域だけを `InvalidateRect` して部分再描画する（不可視なら Win32 がクリップ）。
 /// アイコン解決反映（List の index キー / Tree の node キー）と hover のフェード（#682）で共用する。
 ///
-/// **グリッドは行ではなくセルなので `cell_rect` を使う。** 行ベースの `row_rect` はモードを見ずに
-/// 行モデルの位置を返し続け、グリッドでは幅（＝全列幅の合計）が 0 になるため空矩形になる
-/// ——`InvalidateRect` は黙って何もせず、再描画されないまま気付けない。
+/// 幾何は `renderer` の口（[`renderer::item_rect`] → [`renderer::item_extent_rect`]）から採る。
+/// **塗る幅・判定する幅・無効化する幅を同じ式に揃えるため**で、ここだけ独自に持つと、帯の側の
+/// 見た目が 1 行単位で変わったときに列より右が静かに更新されなくなる（#1933）。
 fn invalidate_item(hwnd: HWND, state: &ViewState, index: usize) {
     let Some(invalid) = item_invalid_rect(
         state.mode,
         &state.layouter,
         state.metrics.header_height,
         index,
+        renderer::view_stripe_color(state.mode, state.alternating_fill),
+        state.client_width,
     ) else {
         return;
     };
@@ -3071,32 +3073,34 @@ fn invalidate_changes(hwnd: HWND, state: &ViewState, changes: &ItemChanges) {
 /// `InvalidateRect` から切り離してあるのは、**空矩形が黙って無視される**ため。幾何を間違えても
 /// 症状は「再描画されない」だけで、エラーにもパニックにもならない。ここを純関数にしておけば
 /// モードごとの矩形をテストで固定できる。
+///
+/// **幾何そのものは持たない。** 行かセルかは [`renderer::item_rect`]、幅は
+/// [`renderer::item_extent_rect`] が決め、ここが足すのは**列ヘッダー下へのクランプと
+/// `Rect` → `RECT` 変換だけ**。塗り（`renderer::draw_rows`）・門番（`renderer::item_touches`）と
+/// 同じ式を通るので、交互行色（#1430）の帯のように列より右へ広がるものを敷いても、無効化だけが
+/// 列の合計幅で止まることがない（#1933）。
+///
+/// クランプはモードで分けない。グリッドは列ヘッダーを出さない（`build_grid_metrics` の
+/// `header_height` は常に 0）ので `max` は素通りし、仮に出すようになればクランプが要る側になる。
 fn item_invalid_rect(
     mode: ViewMode,
     layouter: &Layouter,
     header_height: i32,
     index: usize,
+    stripe: Option<COLORREF>,
+    client_width: i32,
 ) -> Option<RECT> {
-    let invalid = match mode {
-        ViewMode::Grid => {
-            let cell = layouter.cell_rect(index)?;
-            RECT {
-                left: cell.x,
-                top: cell.y,
-                right: cell.x + cell.width,
-                bottom: cell.y + cell.height,
-            }
-        }
-        ViewMode::List | ViewMode::Tree => {
-            let rect = layouter.row_rect(index)?;
-            // 列ヘッダーの下から始める（ヘッダーの下へ潜り込んだ行は隠れている）。
-            RECT {
-                left: 0,
-                top: rect.y.max(header_height),
-                right: rect.width,
-                bottom: rect.y + rect.height,
-            }
-        }
+    let rect = renderer::item_extent_rect(
+        stripe,
+        renderer::item_rect(mode, layouter, index)?,
+        client_width,
+    );
+    // 列ヘッダーの下から始める（ヘッダーの下へ潜り込んだ行は隠れている）。
+    let invalid = RECT {
+        left: rect.x,
+        top: rect.y.max(header_height),
+        right: rect.x + rect.width,
+        bottom: rect.y + rect.height,
     };
     (invalid.bottom > invalid.top && invalid.right > invalid.left).then_some(invalid)
 }
@@ -3924,6 +3928,13 @@ mod tests {
         }
     }
 
+    /// 無効化のテストで使うクライアント幅。**列の合計幅より広い**値にしてあり、その差が
+    /// 交互行色（#1430）の帯が列より右へ露出する幅＝#1933 で揃えた差になる。
+    const CLIENT_WIDTH: i32 = 900;
+
+    /// 交互行色（#1430）の帯の色。値そのものには意味が無く、`Some` かどうかだけを見る。
+    const STRIPE: COLORREF = COLORREF(0x0000_0010);
+
     /// 詳細表示の `Layouter`（列 4 本・行高 20・ヘッダー 24）。
     fn detail_layouter() -> Layouter {
         let mut l = Layouter::new(build_metrics(96, false, None));
@@ -3961,18 +3972,83 @@ mod tests {
     #[test]
     fn the_invalid_rect_of_a_row_spans_every_column() {
         let l = detail_layouter();
-        let r = item_invalid_rect(ViewMode::List, &l, HEADER_HEIGHT, 1).expect("行 1 は可視");
+        let r = item_invalid_rect(ViewMode::List, &l, HEADER_HEIGHT, 1, None, CLIENT_WIDTH)
+            .expect("行 1 は可視");
         assert_eq!(r.left, 0);
         assert_eq!(r.right, l.total_columns_width(), "全列を覆うこと");
         assert_eq!(r.top, HEADER_HEIGHT + ROW_HEIGHT);
         assert_eq!(r.bottom, HEADER_HEIGHT + ROW_HEIGHT * 2);
     }
 
+    /// #1933: 交互行色（#1430）の帯はクライアント幅いっぱいなので、**無効化もその幅**。
+    ///
+    /// 塗る幅（`renderer::draw_rows`）・判定する幅（`renderer::item_touches`）と同じ
+    /// `renderer::item_extent_rect` を通すことでこれが揃う。ここだけ列の合計幅で止めると、
+    /// 帯の側の見た目が 1 行単位で変わるもの（行ごとのタグ色帯・罫線）を足したときに
+    /// **列より右だけが静かに更新されなくなる**——`InvalidateRect` は狭い矩形を黙って受ける。
+    #[test]
+    fn a_striped_row_is_invalidated_across_the_client_width() {
+        let l = detail_layouter();
+        assert!(
+            l.total_columns_width() < CLIENT_WIDTH,
+            "列の合計幅がクライアントより狭い前提（この差が #1933 の穴）"
+        );
+
+        let striped = item_invalid_rect(
+            ViewMode::List,
+            &l,
+            HEADER_HEIGHT,
+            1,
+            Some(STRIPE),
+            CLIENT_WIDTH,
+        )
+        .expect("行 1 は可視");
+        assert_eq!(striped.left, 0);
+        assert_eq!(striped.right, CLIENT_WIDTH, "帯と同じ幅で無効化すること");
+        assert_eq!(
+            (striped.top, striped.bottom),
+            (HEADER_HEIGHT + ROW_HEIGHT, HEADER_HEIGHT + ROW_HEIGHT * 2),
+            "縦は動かさない"
+        );
+
+        // 帯オフ（オプトインの既定）では #1430 以前の幾何のまま。
+        let plain = item_invalid_rect(ViewMode::List, &l, HEADER_HEIGHT, 1, None, CLIENT_WIDTH)
+            .expect("行 1 は可視");
+        assert_eq!(plain.right, l.total_columns_width(), "帯オフで広げている");
+
+        // 横スクロールぶんで列がクライアントより広いときは狭めない。
+        let narrow = item_invalid_rect(ViewMode::List, &l, HEADER_HEIGHT, 1, Some(STRIPE), 10)
+            .expect("行 1 は可視");
+        assert_eq!(narrow.right, l.total_columns_width(), "列より狭めている");
+    }
+
+    /// #1933: グリッドは帯を敷かない（`renderer::view_stripe_color` が `None`）ので、帯色を
+    /// 渡してもセルの幾何のまま。セルは隙間なく並ぶので、広げると 1 セルの無効化がその行の
+    /// セル全部を巻き込む。
+    #[test]
+    fn a_grid_cell_is_never_widened_to_the_client_width() {
+        let l = grid_layouter();
+        let cell = l.cell_rect(3).expect("セル 3 は可視");
+        let r = item_invalid_rect(
+            ViewMode::Grid,
+            &l,
+            0,
+            3,
+            renderer::view_stripe_color(ViewMode::Grid, Some(STRIPE)),
+            CLIENT_WIDTH,
+        )
+        .expect("セル 3 は可視");
+        assert_eq!(r.left, cell.x);
+        assert_eq!(r.right, cell.x + cell.width);
+        assert!(r.right < CLIENT_WIDTH, "セルはクライアント幅へ広げない");
+    }
+
     #[test]
     fn the_invalid_rect_of_a_row_starts_below_the_column_header() {
         // 先頭行の上端はヘッダーの下端。ヘッダーの下へ潜り込んだぶんは隠れている。
         let l = detail_layouter();
-        let r = item_invalid_rect(ViewMode::List, &l, HEADER_HEIGHT, 0).expect("行 0 は可視");
+        let r = item_invalid_rect(ViewMode::List, &l, HEADER_HEIGHT, 0, None, CLIENT_WIDTH)
+            .expect("行 0 は可視");
         assert_eq!(r.top, HEADER_HEIGHT);
     }
 
@@ -3988,7 +4064,8 @@ mod tests {
             "この 0 が空矩形の正体"
         );
 
-        let r = item_invalid_rect(ViewMode::Grid, &l, 0, 3).expect("セル 3 は可視");
+        let r =
+            item_invalid_rect(ViewMode::Grid, &l, 0, 3, None, CLIENT_WIDTH).expect("セル 3 は可視");
         let cell = l.cell_rect(3).expect("セル 3 は可視");
         assert_eq!(r.left, cell.x);
         assert_eq!(r.right, cell.x + cell.width);
@@ -4000,11 +4077,18 @@ mod tests {
     #[test]
     fn an_out_of_range_item_has_no_invalid_rect() {
         assert_eq!(
-            item_invalid_rect(ViewMode::List, &detail_layouter(), HEADER_HEIGHT, 999),
+            item_invalid_rect(
+                ViewMode::List,
+                &detail_layouter(),
+                HEADER_HEIGHT,
+                999,
+                None,
+                CLIENT_WIDTH
+            ),
             None
         );
         assert_eq!(
-            item_invalid_rect(ViewMode::Grid, &grid_layouter(), 0, 999),
+            item_invalid_rect(ViewMode::Grid, &grid_layouter(), 0, 999, None, CLIENT_WIDTH),
             None
         );
     }
