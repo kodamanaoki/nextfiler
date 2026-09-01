@@ -427,11 +427,11 @@ fn rect_of(rect: Option<Rect>) -> windows::core::Result<RECT> {
 }
 
 /// 行の矩形（クライアント座標）。List / Tree は行、Grid はセル。
+///
+/// 判断は [`renderer::item_rect`] に持たせる（#1933）。ここで同じ分岐を書き直すと、
+/// 一覧の見た目は合っているのに読み上げの bounding rect だけ別の場所を指す形で食い違う。
 fn item_rect(state: &ViewState, index: usize) -> Option<Rect> {
-    match state.mode {
-        ViewMode::Grid => state.layouter.cell_rect(index),
-        ViewMode::List | ViewMode::Tree => state.layouter.row_rect(index),
-    }
+    renderer::item_rect(state.mode, &state.layouter, index)
 }
 
 /// このビューがキーボードフォーカスを持っているか。

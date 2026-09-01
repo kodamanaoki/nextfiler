@@ -3036,7 +3036,7 @@ fn invalidate_item(hwnd: HWND, state: &ViewState, index: usize) {
         &state.layouter,
         state.metrics.header_height,
         index,
-        renderer::view_stripe_color(state.mode, state.alternating_fill),
+        state.alternating_fill,
         state.client_width,
     ) else {
         return;
@@ -3082,16 +3082,22 @@ fn invalidate_changes(hwnd: HWND, state: &ViewState, changes: &ItemChanges) {
 ///
 /// クランプはモードで分けない。グリッドは列ヘッダーを出さない（`build_grid_metrics` の
 /// `header_height` は常に 0）ので `max` は素通りし、仮に出すようになればクランプが要る側になる。
+///
+/// 受け取るのは**ビューの塗り色 `alternating_fill`**（設定オフとハイコントラストで `None`）で、
+/// 帯を敷くモードかどうかの解決は中で [`renderer::view_stripe_color`] に任せる。呼び出し側が
+/// 解決した色を受ける形にすると、`view_stripe_color` を通し忘れた呼び出し元が 1 つ増えただけで
+/// **グリッドのセルがクライアント幅へ広がる**（1 セルの無効化がそのセル行全部を巻き込む）。
+/// `renderer::item_touches` も自分の中で解決しており、判断の置き場所を揃えてある。
 fn item_invalid_rect(
     mode: ViewMode,
     layouter: &Layouter,
     header_height: i32,
     index: usize,
-    stripe: Option<COLORREF>,
+    alternating_fill: Option<COLORREF>,
     client_width: i32,
 ) -> Option<RECT> {
     let rect = renderer::item_extent_rect(
-        stripe,
+        renderer::view_stripe_color(mode, alternating_fill),
         renderer::item_rect(mode, layouter, index)?,
         client_width,
     );
@@ -4020,24 +4026,32 @@ mod tests {
         let narrow = item_invalid_rect(ViewMode::List, &l, HEADER_HEIGHT, 1, Some(STRIPE), 10)
             .expect("行 1 は可視");
         assert_eq!(narrow.right, l.total_columns_width(), "列より狭めている");
+
+        // ツリーは帯を敷かないモード（`renderer::view_stripe_color`）。塗り色が立っていても
+        // 広げない——判断は `item_invalid_rect` の中にあるので、ここで解決せずに渡して検査する。
+        let tree = item_invalid_rect(
+            ViewMode::Tree,
+            &l,
+            HEADER_HEIGHT,
+            1,
+            Some(STRIPE),
+            CLIENT_WIDTH,
+        )
+        .expect("行 1 は可視");
+        assert_eq!(tree.right, l.total_columns_width(), "ツリーで広げている");
     }
 
-    /// #1933: グリッドは帯を敷かない（`renderer::view_stripe_color` が `None`）ので、帯色を
-    /// 渡してもセルの幾何のまま。セルは隙間なく並ぶので、広げると 1 セルの無効化がその行の
-    /// セル全部を巻き込む。
+    /// #1933: グリッドは帯を敷かないので、**ビューの塗り色が立っていても**セルの幾何のまま。
+    /// セルは隙間なく並ぶので、広げると 1 セルの無効化がその行のセル全部を巻き込む。
+    ///
+    /// 帯を敷くモードかの解決は `item_invalid_rect` の中（`renderer::view_stripe_color`）に
+    /// あるので、ここは解決前の `alternating_fill` を素で渡して**この関数自身**を検査する。
     #[test]
     fn a_grid_cell_is_never_widened_to_the_client_width() {
         let l = grid_layouter();
         let cell = l.cell_rect(3).expect("セル 3 は可視");
-        let r = item_invalid_rect(
-            ViewMode::Grid,
-            &l,
-            0,
-            3,
-            renderer::view_stripe_color(ViewMode::Grid, Some(STRIPE)),
-            CLIENT_WIDTH,
-        )
-        .expect("セル 3 は可視");
+        let r = item_invalid_rect(ViewMode::Grid, &l, 0, 3, Some(STRIPE), CLIENT_WIDTH)
+            .expect("セル 3 は可視");
         assert_eq!(r.left, cell.x);
         assert_eq!(r.right, cell.x + cell.width);
         assert!(r.right < CLIENT_WIDTH, "セルはクライアント幅へ広げない");

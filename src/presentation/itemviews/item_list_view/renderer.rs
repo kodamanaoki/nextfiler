@@ -118,11 +118,7 @@ fn draw_drop_highlight(
             // 枠の左右も、行なら全幅・セルならそのセルの幅にする（全幅で描くと、同じセル行に並ぶ
             // 隣の項目までドロップ先に見える）。
             let is_grid = state.mode == ViewMode::Grid;
-            let rect = if is_grid {
-                state.layouter.cell_rect(index)
-            } else {
-                state.layouter.row_rect(index)
-            };
+            let rect = item_rect(state.mode, &state.layouter, index);
             if let Some(rect) = rect {
                 let top = rect.y.max(header_h);
                 let bottom = (rect.y + rect.height).min(height);
@@ -594,6 +590,12 @@ fn item_touches(state: &ViewState, index: usize, area: &PaintArea) -> bool {
 /// **グリッドは行ではなくセル。** 行ベースの [`Layouter::row_rect`] はモードを見ずに行モデルの
 /// 位置を返し続け、グリッドでは幅（＝全列幅の合計）が 0 になる。塗る側では 1 セルも描かれず、
 /// 無効化側では `InvalidateRect` が空矩形を黙って無視する——どちらもエラーにならない。
+///
+/// モードを跨ぐ経路はここを通す（#1933）——描く側の門番 [`item_touches`]、ドロップ先の枠
+/// [`draw_drop_highlight`]、`InvalidateRect` へ渡す `item_invalid_rect`、読み上げの
+/// `accessible::item_rect` と `uia` の `Element::Row`。同じ分岐を書き直すと、一覧の見た目は
+/// 合っているのに枠や bounding rect だけ別の場所を指す形で食い違い、CI は緑のまま通る。
+/// `draw_rows` は詳細（List）・ツリーからしか呼ばれないので [`Layouter::row_rect`] を直に読む。
 ///
 /// [`Layouter::row_rect`]: crate::presentation::itemviews::layouter::Layouter::row_rect
 pub(super) fn item_rect(mode: ViewMode, layouter: &Layouter, index: usize) -> Option<Rect> {
