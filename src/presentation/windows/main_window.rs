@@ -13,7 +13,7 @@ use crate::domain::FileSystem;
 use crate::domain::auth::ServiceType;
 use crate::domain::config::ConfigStore;
 use crate::presentation::windows::window_state::{
-    DirWatcherController, RolesController, StatusUiController,
+    DirWatcherController, NavigationController, RolesController, StatusUiController,
 };
 use crate::presentation::windows::window_state::{LayoutController, SearchController, WindowState};
 use std::sync::Arc;
@@ -291,6 +291,11 @@ impl MainWindow {
                 // 初期表示フォルダーの監視を装着する (#536)。WM_CREATE での初期列挙は
                 // `handle_list_dir_complete` を通らないため、HWND 確定後にここで全ペインへ張る。
                 DirWatcherController::reattach_all_watchers(state, handle);
+                // 初期列挙に失敗したペインを通常経路で開き直す (#1956)。同じ「HWND 確定前だから
+                // 完了通知を捨てられる」制約の裏返しで、WM_CREATE 内では失敗を見せる手段が無い。
+                // ここまで来れば `notifier.set_hwnd` 済みなので、`handle_list_dir_complete` の
+                // `Err` 腕（パスワードプロンプト・エラー通知・祖先フォールバック）が効く。
+                NavigationController::retry_failed_initial_listings(state);
             }
 
             if config.window.is_maximized {

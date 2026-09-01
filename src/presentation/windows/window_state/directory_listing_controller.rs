@@ -526,6 +526,70 @@ impl DirectoryListingController {
         let _ = repo.save(&config);
     }
 
+    /// 起動時（`WM_CREATE`）の初回表示を、指定ペインのアクティブタブへ同期で組み立てる（#1956）。
+    ///
+    /// ここだけ同期なのは、`WM_CREATE` の時点では完了通知の宛先（`notifier.set_hwnd`）がまだ
+    /// 無く、Concurrent レーンへ投げた結果が `HWND=0` で破棄されるため。
+    ///
+    /// **列挙に失敗したら、空の一覧を「そのフォルダーの中身」として確定させてはいけない。**
+    /// この経路は [`Tab::in_flight_listing`] を持たないので
+    /// [`handle_list_dir_complete`](Self::handle_list_dir_complete) の `Err` 腕——暗号化書庫の
+    /// パスワードプロンプト（#1397）・エラー通知・消失フォルダーの祖先フォールバック（#552）
+    /// ——を通らず、握り潰すと**プロンプトもエラーも出ないまま 0 項目**になる。失敗は
+    /// [`Tab::initial_listing_failed`] に持ち越し、HWND 確定後に
+    /// [`NavigationController::retry_failed_initial_listings`] が通常の再列挙で開き直す。
+    ///
+    /// [`Tab::in_flight_listing`]: crate::presentation::windows::window_state::Tab::in_flight_listing
+    /// [`Tab::initial_listing_failed`]:
+    ///     crate::presentation::windows::window_state::Tab::initial_listing_failed
+    /// [`NavigationController::retry_failed_initial_listings`]:
+    ///     crate::presentation::windows::window_state::NavigationController::retry_failed_initial_listings
+    pub fn apply_initial_listing(state: &mut WindowState, pane_index: usize) {
+        let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
+            return;
+        };
+        let tab = pane.active_tab();
+        let listed = tab.navigator.list_current();
+        // 初期同期表示は list_current（collect_directory）で未整列のため通常は presorted=false
+        // （apply_items_to_pane 側で表示順ソート）。ただし固定配置の合成リスティング
+        // （drives:// / cloud://, #656）は FS が既に意図した並びで返すため、
+        // preserves_listing_order な FS のときは再ソートを抑止する（セッション復元でこれらを
+        // 表示中だと初回フレームだけ並びが崩れるのを防ぐ）。
+        let presorted = tab.navigator.get_current_fs().preserves_listing_order();
+
+        let items = match listed {
+            Ok(items) => items,
+            Err(e) => {
+                log::warn!("起動時の初回列挙に失敗（HWND 確定後に開き直す）: {e}");
+                state.ui.pane_manager.panes[pane_index]
+                    .active_tab_mut()
+                    .initial_listing_failed = true;
+                Vec::new()
+            }
+        };
+        let failed = state.ui.pane_manager.panes[pane_index]
+            .active_tab()
+            .initial_listing_failed;
+        let _ = Self::apply_items_to_pane(state, pane_index, items, None, presorted);
+        if failed {
+            // 空の一覧を流したので [`apply_items_to_pane`](Self::apply_items_to_pane) が
+            // 「このフォルダーは空です」を確定させている（`placeholder_for_listing`）。**それは
+            // #1956 の症状そのもの**——開き直しが着地するまでの間、ウィンドウは失敗を空だと
+            // 言い続ける。ローカルの権限エラーなら一瞬だが、復元先が NAS なら数十秒その顔で
+            // 居座る。開き直しを投げることは確定しているので「読み込み中」へ差し替える。
+            //
+            // 開き直し（`NavKind::Replace`）自身はこれを立てない——`request_navigation` の
+            // #897 の分岐は「別の場所へ移る」ときだけ「読み込み中」にする（同じ場所の再列挙で
+            // 一覧が消えるのを避けるため）。だからここで立てるしかない。
+            if let Some(lv) = &state.ui.pane_manager.panes[pane_index]
+                .active_tab()
+                .list_view
+            {
+                lv.set_placeholder(ViewPlaceholder::Loading);
+            }
+        }
+    }
+
     /// ナビゲーション成功時に取得済みの items を使って描画する。
     /// `refresh_pane` と異なり `list_current()` を呼ばないため二重取得を防ぐ。
     pub fn apply_items_to_active_pane(
@@ -1691,8 +1755,9 @@ mod tests {
     use crate::presentation::windows::window_state::pane_test_support::{
         FixedConfigStore, ViewportHandle, attach_mock_list_view, attach_mock_list_view_observed,
         attach_mock_list_view_with_viewport, attach_mock_list_view_with_viewport_and_stable_base,
-        create_test_state, enable_role_resolve_jobs, icon_role_submitted, mk_item, nav_commit,
-        seed_list_with_viewport, sync_status_role_submitted,
+        create_test_state, create_test_state_with_fs, enable_role_resolve_jobs,
+        icon_role_submitted, mk_item, nav_commit, seed_list_with_viewport,
+        sync_status_role_submitted,
     };
     use crate::tests::modal_pump::with_modal_pump;
     use std::path::{Path, PathBuf};
@@ -1854,6 +1919,69 @@ mod tests {
         );
 
         assert_eq!(*placeholder.lock().unwrap(), ViewPlaceholder::None);
+    }
+
+    /// 起動時の初回同期列挙が失敗したら、印を残して HWND 確定後の開き直しへ引き継ぐ（#1956）。
+    ///
+    /// 現在地が「鍵が要って解決できなかった書庫」＝埋め草 FS の状態を作る。以前はこの経路が
+    /// `unwrap_or_default()` でエラーを空リストへ潰しており、`in_flight_listing` も立たないため
+    /// パスワードプロンプトにもエラー通知にも**一度も届かなかった**。
+    #[test]
+    fn apply_initial_listing_marks_the_tab_when_the_listing_fails() {
+        let mut state = create_test_state();
+        let (_items, placeholder) = attach_mock_list_view_observed(&mut state);
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .navigator
+            .set_current_fs_for_test(Arc::new(
+                crate::infrastructure::unresolved_filesystem::UnresolvedFileSystem::new(
+                    AppError::ArchivePasswordRequired("secret.7z".to_string()),
+                ),
+            ));
+
+        DirectoryListingController::apply_initial_listing(&mut state, 0);
+
+        assert!(
+            state.ui.pane_manager.panes[0]
+                .active_tab()
+                .initial_listing_failed,
+            "失敗した初回列挙は印を残し、空の一覧を中身として確定させてはいけない"
+        );
+        // #1956 の軸は「利用者に何が見えているか」。印だけ見ていると、開き直しが着地するまで
+        // 「このフォルダーは空です」を掲げ続ける状態を誰も検査しないままになる。
+        assert_eq!(
+            *placeholder.lock().unwrap(),
+            ViewPlaceholder::Loading,
+            "開き直しを待つ間は「空です」ではなく「読み込み中」"
+        );
+    }
+
+    /// 列挙できた起動では印が立たない＝HWND 確定後の開き直しが走らない（#1956）。
+    #[test]
+    fn apply_initial_listing_leaves_the_tab_unmarked_on_success() {
+        let mut state =
+            create_test_state_with_fs(Arc::new(crate::tests::mocks::MockFileSystem::new(vec![
+                "C:\\",
+            ])));
+        let (items, placeholder) = attach_mock_list_view_observed(&mut state);
+
+        DirectoryListingController::apply_initial_listing(&mut state, 0);
+
+        assert!(
+            !state.ui.pane_manager.panes[0]
+                .active_tab()
+                .initial_listing_failed
+        );
+        // `MockFileSystem` は列挙できたフォルダーへ `dummy.txt` を 1 件返す。
+        assert!(
+            items.lock().unwrap().iter().any(|i| i.name == "dummy.txt"),
+            "成功した初回列挙はそのまま描画される"
+        );
+        assert_eq!(
+            *placeholder.lock().unwrap(),
+            ViewPlaceholder::None,
+            "成功した起動に「読み込み中」を残さない"
+        );
     }
 
     /// 表示中フォルダー自身の再列挙が失敗したら、要因つきのエラー状態がビューへ渡ること。

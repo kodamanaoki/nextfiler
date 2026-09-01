@@ -71,6 +71,24 @@ pub struct Tab {
     ///
     /// 現れないまま別フォルダーへ遷移したら破棄する（`request_navigation` の Push/Back/Forward）。
     pub pending_inline_rename: Option<PendingInlineEdit>,
+    /// 起動時の初回同期列挙（`WM_CREATE`）が失敗したか（#1956）。
+    ///
+    /// `WM_CREATE` の時点では完了通知の宛先（`notifier.set_hwnd`）がまだ無く、非同期レーンへ
+    /// 投げた結果は `HWND=0` で捨てられる。そのため初回だけ同期で列挙するのだが、その経路には
+    /// [`in_flight_listing`](Self::in_flight_listing) が無いので、失敗しても
+    /// `DirectoryListingController::handle_list_dir_complete` の `Err` 腕——暗号化書庫の
+    /// パスワードプロンプト（#1397）・エラー通知・消失フォルダーの祖先フォールバック（#552）
+    /// ——へ**一度も届かない**。以前はここで握り潰していたため、鍵の要る書庫やアクセスできない
+    /// フォルダーを起動時の場所に指定すると、プロンプトもエラーも無いまま「空のフォルダー」に
+    /// 見えた。
+    ///
+    /// 失敗をこの印で持ち越し、HWND が確定した後に
+    /// [`NavigationController::retry_failed_initial_listings`] が同じ場所を通常の再列挙
+    /// （`NavKind::Replace`）で開き直す。取り出したら false へ戻す（起動時 1 回きり）。
+    ///
+    /// [`NavigationController::retry_failed_initial_listings`]:
+    ///     crate::presentation::windows::window_state::NavigationController::retry_failed_initial_listings
+    pub initial_listing_failed: bool,
 }
 
 /// 一覧に現れ次第その場編集（#899）を始めたい行の指し方（[`Tab::pending_inline_rename`]）。
@@ -204,6 +222,7 @@ impl Tab {
             select_after_op: None,
             pending_selection: None,
             pending_inline_rename: None,
+            initial_listing_failed: false,
         }
     }
 
