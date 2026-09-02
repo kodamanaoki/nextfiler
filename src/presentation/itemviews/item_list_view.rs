@@ -2296,6 +2296,17 @@ unsafe extern "system" fn dispatch(
                 }
                 // 編集中のインラインリネーム（#899）を新しい行位置へ追従させる。
                 inline_edit::reposition(hwnd);
+                // 全面を無効化する（#1967）。クラススタイルは `CS_DBLCLKS` のみで、親のレイアウトも
+                // `DeferWindowPos` で新たに露出した帯しか無効化しないため、**拡大前のクライアント
+                // 矩形ぶんの画素はそのまま保持される**。そしてその画素の「正しい姿」は変わっている
+                // ——`set_viewport_height` の `clamp_scroll` でスクロール位置が丸まり、
+                // `sync_tree_column_width` で名前列の幅＝ラベルの中間省略も変わる。締めなければ
+                // 次に何かが全面を無効化するまで古い描画が残る（アイコンの非同期解決などは項目単位の
+                // 無効化しかしないので、部分的に上書きされてさらに読みにくくなる）。
+                //
+                // 保持された領域だけに絞る最適化は入れない。このビューの他のミューテーターは全て
+                // 全面無効化で締めており、`paint` 側が `GetUpdateRgn` で更新領域に絞って描く。
+                let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
                 // リサイズで可視範囲が変わる。スクロールではないので scrolling は触らない。
                 notify_viewport_changed(hwnd);
                 LRESULT(0)

@@ -1124,6 +1124,28 @@ mod tests {
         assert_eq!(l.scroll_offset(), 0);
     }
 
+    /// ビューポートを**広げる**とスクロール位置が動く（#1967）。
+    ///
+    /// 拡大は「見える範囲が増えるだけ」ではない。`max_scroll_offset` が縮むので `clamp_scroll` が
+    /// 効き、**同じ行が同じ y に描かれなくなる**。ビュー側（`WM_SIZE`）が全面を無効化しなければ
+    /// ならないのはこのため——保持された画素の正しい姿が変わっている。
+    #[test]
+    fn growing_the_viewport_moves_the_scroll_offset() {
+        let mut l = layouter(); // 100 行 × 20px、行領域 200px → max_scroll 1800
+        l.set_scroll_offset(1800);
+        assert_eq!(l.scroll_offset(), 1800);
+
+        // 行領域 1000px へ拡大 → max_scroll は 2000 - 1000 = 1000 まで縮む。
+        l.set_viewport_height(24 + 1000);
+        assert_eq!(l.max_scroll_offset(), 1000);
+        assert_eq!(l.scroll_offset(), 1000);
+
+        // 全行が収まるまで広げれば 0 へ丸められる。
+        l.set_viewport_height(24 + 2000);
+        assert_eq!(l.max_scroll_offset(), 0);
+        assert_eq!(l.scroll_offset(), 0);
+    }
+
     #[test]
     fn max_scroll_zero_when_content_fits() {
         let mut l = Layouter::new(metrics());
