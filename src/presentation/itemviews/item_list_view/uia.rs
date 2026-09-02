@@ -347,10 +347,9 @@ fn client_rect_of(state: &ViewState, element: Element) -> Option<Rect> {
                 height: header_height,
             })
         }
-        Element::Row(index) => match state.mode {
-            ViewMode::Grid => state.layouter.cell_rect(index),
-            ViewMode::List | ViewMode::Tree => state.layouter.row_rect(index),
-        },
+        // 行かセルかの判断は `renderer` の口へ寄せる（#1933）。ここで書き直すと、一覧の
+        // 見た目は合っているのに UIA の bounding rect だけ別の場所を指す形で食い違う。
+        Element::Row(index) => renderer::item_rect(state.mode, &state.layouter, index),
         Element::GroupHeader(g) => state.layouter.header_rect(g),
         Element::Cell { row, column } => state.layouter.column_rect(row, column),
     }

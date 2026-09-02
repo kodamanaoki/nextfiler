@@ -118,11 +118,7 @@ fn draw_drop_highlight(
             // 枠の左右も、行なら全幅・セルならそのセルの幅にする（全幅で描くと、同じセル行に並ぶ
             // 隣の項目までドロップ先に見える）。
             let is_grid = state.mode == ViewMode::Grid;
-            let rect = if is_grid {
-                state.layouter.cell_rect(index)
-            } else {
-                state.layouter.row_rect(index)
-            };
+            let rect = item_rect(state.mode, &state.layouter, index);
             if let Some(rect) = rect {
                 let top = rect.y.max(header_h);
                 let bottom = (rect.y + rect.height).min(height);
@@ -579,26 +575,48 @@ impl PaintArea {
 /// 同じ範囲を 2 周するので、判定を 2 か所に書くと片方だけ外れたときに「面は出ているのに文字が
 /// 消える」形で壊れ、しかもどちらの検査も緑のまま通る。
 fn item_touches(state: &ViewState, index: usize, area: &PaintArea) -> bool {
-    let rect = if state.mode == ViewMode::Grid {
-        state.layouter.cell_rect(index)
-    } else {
-        state.layouter.row_rect(index)
-    };
+    let rect = item_rect(state.mode, &state.layouter, index);
     let stripe = view_stripe_color(state.mode, state.alternating_fill);
     rect.is_some_and(|r| {
         area.touches(
-            item_hit_rect(stripe, r, state.client_width),
+            item_extent_rect(stripe, r, state.client_width),
             overlay_bleed(state.dpi),
         )
     })
 }
 
-/// [`item_touches`] が実際に測る矩形。**「描く範囲」と「飛ばす判定」を揃えるための 1 か所**。
+/// 表示順 `index` の項目が占める矩形（範囲外なら `None`）。**モードで行かセルかを決める 1 か所**。
 ///
-/// 交互行色（#1430）の帯は**クライアント幅いっぱい**に敷くので、そのときは判定もその幅で行う
-/// （グループ見出しが `state.client_width` で測っているのと同じ）。[`Layouter::row_rect`] の幅は
-/// 列の合計幅でしかなく、そのまま使うと**列より右だけが更新矩形になったコマで行が飛ばされ、
+/// **グリッドは行ではなくセル。** 行ベースの [`Layouter::row_rect`] はモードを見ずに行モデルの
+/// 位置を返し続け、グリッドでは幅（＝全列幅の合計）が 0 になる。塗る側では 1 セルも描かれず、
+/// 無効化側では `InvalidateRect` が空矩形を黙って無視する——どちらもエラーにならない。
+///
+/// モードを跨ぐ経路はここを通す（#1933）——描く側の門番 [`item_touches`]、ドロップ先の枠
+/// [`draw_drop_highlight`]、`InvalidateRect` へ渡す `item_invalid_rect`、読み上げの
+/// `accessible::item_rect` と `uia` の `Element::Row`。同じ分岐を書き直すと、一覧の見た目は
+/// 合っているのに枠や bounding rect だけ別の場所を指す形で食い違い、CI は緑のまま通る。
+/// `draw_rows` は詳細（List）・ツリーからしか呼ばれないので [`Layouter::row_rect`] を直に読む。
+///
+/// [`Layouter::row_rect`]: crate::presentation::itemviews::layouter::Layouter::row_rect
+pub(super) fn item_rect(mode: ViewMode, layouter: &Layouter, index: usize) -> Option<Rect> {
+    if mode == ViewMode::Grid {
+        layouter.cell_rect(index)
+    } else {
+        layouter.row_rect(index)
+    }
+}
+
+/// [`item_rect`] を**塗る幅・判定する幅・無効化する幅**へ広げる口。**この 3 つを揃える 1 か所**。
+///
+/// 交互行色（#1430）の帯は**クライアント幅いっぱい**に敷くので、そのときは判定も無効化もその幅
+/// で行う（グループ見出しが `state.client_width` で測っているのと同じ）。[`Layouter::row_rect`]
+/// の幅は列の合計幅でしかなく、そのまま使うと**列より右だけが更新矩形になったコマで行が飛ばされ、
 /// 帯の右側が地のまま残る**。
+///
+/// **通すのは 3 つとも**——塗り（`draw_rows`）・部分再描画の門番（[`item_touches`]）・
+/// `InvalidateRect` へ渡す矩形（`item_invalid_rect`）。1 つでも外すと、そこだけ列の合計幅で
+/// 止まる。`InvalidateRect` は狭い矩形も空矩形も黙って受けるので、症状はエラーにもパニックにも
+/// ならず「列より右だけが静かに更新されない」形になる（#1933）。
 ///
 /// **広げるのは帯を敷くときだけ**（`stripe` が `Some`）。列より右に露出した帯だけが更新矩形に
 /// なるコマ（`CS_HREDRAW` を持たないので横方向のウィンドウ拡大がこれになる）で、帯を使わない
@@ -610,7 +628,7 @@ fn item_touches(state: &ViewState, index: usize, area: &PaintArea) -> bool {
 /// （#1660 の「余裕を足すと周囲のセルまで対象に入る」がさらに効く）。
 ///
 /// [`Layouter::row_rect`]: crate::presentation::itemviews::layouter::Layouter::row_rect
-fn item_hit_rect(stripe: Option<COLORREF>, rect: Rect, client_width: i32) -> Rect {
+pub(super) fn item_extent_rect(stripe: Option<COLORREF>, rect: Rect, client_width: i32) -> Rect {
     if stripe.is_none() {
         return rect;
     }
@@ -1086,8 +1104,9 @@ fn draw_row_backplates(
             //
             // 幅はクライアント幅いっぱい。列の合計幅で止めると、列がクライアント幅に届かない
             // ときに縞が画面の途中で切れて縦の継ぎ目が出る（グループ見出しを全幅で描くのと
-            // 同じ理由）。**幅は当たり判定と同じ `item_hit_rect` から採る**——2 つの式に分けると、
-            // 片方だけ変えたときに「判定は拾うのに塗らない／塗るのに拾わない」がすり抜ける。
+            // 同じ理由）。**幅は当たり判定・無効化と同じ `item_extent_rect` から採る**——式を
+            // 分けると、片方だけ変えたときに「判定は拾うのに塗らない／塗るのに拾わない」や
+            // 「塗る幅より狭い矩形しか無効化しない」がすり抜ける（#1933）。
             //
             // 塗りは角丸 0 の `fill_backplate` へ通す。**この関数の中では GDI を直に呼ばない**
             // ——`AaCanvas` が HDC を掴んでいる間に GDI 操作を混ぜてはならず（この関数の doc）、
@@ -1095,7 +1114,7 @@ fn draw_row_backplates(
             // 欠けたりし得る（環境依存で開発機には出ない）。
             let stripe = stripe_color.filter(|_| row_is_striped(index));
             if let Some(color) = stripe {
-                let band = item_hit_rect(stripe, row_rect, state.client_width);
+                let band = item_extent_rect(stripe, row_rect, state.client_width);
                 let band = RECT {
                     left: band.x,
                     top: band.y,
@@ -2365,7 +2384,7 @@ mod tests {
     use super::{
         BackplateColors, CELL_PADDING, INDENT_PER_LEVEL, NAME_MIN_TEXT_WIDTH, PaintArea, Rect,
         ScrollGuards, ScrollShift, ViewMode, dim_toward, dirty_rect, fit_name_for_width,
-        grid_label_format, grid_overlay_rect, item_hit_rect, name_cell_fixed_width,
+        grid_label_format, grid_overlay_rect, item_extent_rect, name_cell_fixed_width,
         name_cell_indent, name_col_min_width, name_text_right, overlay_badge_rect, overlay_bleed,
         overlay_step, row_is_striped, scroll_shift, touches, view_stripe_color,
     };
@@ -2505,7 +2524,7 @@ mod tests {
             width: 300, // 列の合計幅
             height: 20,
         };
-        let widened = item_hit_rect(Some(STRIPE), row, 900);
+        let widened = item_extent_rect(Some(STRIPE), row, 900);
         assert_eq!((widened.x, widened.width), (0, 900));
         assert_eq!(
             (widened.y, widened.height),
@@ -2515,19 +2534,19 @@ mod tests {
         // 帯を敷かない構成（既定オフ・グリッド・ツリー）では #1430 以前の幾何のまま。広げると、
         // 列より右だけが更新矩形になったコマで、描くものが無いのに全可視行を通すことになる。
         assert_eq!(
-            item_hit_rect(None, row, 900),
+            item_extent_rect(None, row, 900),
             row,
             "帯を敷かないのに広げている"
         );
         for mode in [ViewMode::Grid, ViewMode::Tree] {
             assert_eq!(
-                item_hit_rect(view_stripe_color(mode, Some(STRIPE)), row, 900),
+                item_extent_rect(view_stripe_color(mode, Some(STRIPE)), row, 900),
                 row,
                 "{mode:?} は帯を敷かないので広げない"
             );
         }
         // クライアントより列が広い（横スクロールぶん）ときは狭めない。
-        assert_eq!(item_hit_rect(Some(STRIPE), row, 100).width, 300);
+        assert_eq!(item_extent_rect(Some(STRIPE), row, 100).width, 300);
 
         // 列より右だけが汚れたコマ: 広げた矩形なら拾い、`row_rect` のままだと落とす。
         let dirty = RECT {
@@ -2546,7 +2565,7 @@ mod tests {
             "列の合計幅のままだと落ちる（この差が #1430 の穴）"
         );
         assert!(
-            !area.touches(item_hit_rect(None, row, 900), 0),
+            !area.touches(item_extent_rect(None, row, 900), 0),
             "帯オフでは拾わないまま（#1430 以前と同じ）"
         );
     }
