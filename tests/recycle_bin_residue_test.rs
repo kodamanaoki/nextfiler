@@ -664,6 +664,11 @@ fn the_sanctioned_guard_is_alive() {
     // `$R`/`$I` の直接削除で、掃き出しは選ぶ側（`items_deleted_under`）と消す側
     // （`purge_recycled`）に分かれている。**両方を名指しする**——選ぶだけで消さない実装は、
     // 「送った項目が残っていない」型の検査を素通りしないが、掃き出しの側は緑のまま通る。
+    //
+    // 4 つ目に「素で数える側」（`paired_metadata_names`）が要る（#1953）。シェルの列挙は
+    // `$I` を掴まれた項目を**丸ごと落とす**ので、選ぶ側だけでは「掃くものが無かった」と
+    // 区別が付かず、目印の一時ディレクトリごと撤去してしまう——そうなっても上の 3 つは
+    // 揃ったままで、ここまでの検査は全部緑で通る。
     for name in [
         "struct Recycled",
         "impl Drop for Recycled",
@@ -671,6 +676,7 @@ fn the_sanctioned_guard_is_alive() {
         "struct SweptTempDir",
         "impl Drop for SweptTempDir",
         "items_deleted_under(",
+        "paired_metadata_names(",
     ] {
         assert!(
             code.contains(name),
