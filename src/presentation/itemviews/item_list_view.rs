@@ -3848,6 +3848,92 @@ mod tests {
         }
     }
 
+    /// `WM_SIZE` はクライアント全面を無効化する（#1967）。
+    ///
+    /// **`Layouter` 側のテストではこれを守れない。** `set_viewport_height` が
+    /// `clamp_scroll` でスクロール位置を動かすことは「なぜ無効化が要るか」の前提でしか
+    /// なく、`WM_SIZE` の腕から `InvalidateRect` を落としても緑のまま通る。守るには
+    /// 実ウィンドウへメッセージを送って更新領域を読むしかないので、
+    /// `the_stripe_color_is_taken_from_the_theme_at_creation_and_on_reapply` と同じ形で
+    /// `WS_POPUP` のホストを立てる。
+    ///
+    /// 落ちたときの症状は #1967 そのもの——クラススタイルは `CS_DBLCLKS` のみ、親の
+    /// 配置は `DeferWindowPos` で露出した帯しか無効化しないので、拡大前のクライアント
+    /// 矩形ぶんの画素が「丸められる前のスクロール位置・狭かった頃の名前列」のまま残る。
+    #[test]
+    fn resizing_invalidates_the_whole_client_area() {
+        use windows::Win32::Foundation::RECT;
+        use windows::Win32::Graphics::Gdi::{GetUpdateRect, ValidateRect};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, SendMessageW, WINDOW_EX_STYLE, WS_CLIPCHILDREN,
+            WS_POPUP,
+        };
+        use windows::core::{PCWSTR, w};
+
+        let host = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                PCWSTR::null(),
+                // **可視でなければ測れない。** 非表示のウィンドウは更新領域を溜めないので
+                // （`InvalidateRect` を直に呼んでも `GetUpdateRect` は空を返す、実測）、
+                // `WS_VISIBLE` を付けたうえで全モニターの外へ置く。
+                WS_POPUP | WS_CLIPCHILDREN | WS_VISIBLE,
+                -30000,
+                -30000,
+                // ビューは 800x600 で作られる。ホストを小さくすると更新領域が親の
+                // 可視領域で切られ、「全面が汚れたか」を測れなくなる。
+                1000,
+                800,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("検証用ウィンドウを作れない");
+
+        let theme = Theme::new(&None);
+        let view = ItemListView::new(host, 1, &theme).expect("一覧ビューを作れない");
+
+        // 生成時の無効化を捨てて更新領域を空にする。ここが空でないと、`WM_SIZE` が
+        // 何もしなくても「汚れている」と読めてしまう。
+        unsafe {
+            let _ = ValidateRect(Some(view.handle), None);
+        }
+        let mut before = RECT::default();
+        let dirty_before =
+            unsafe { GetUpdateRect(view.handle, Some(&mut before), false) }.as_bool();
+        // 幅・高さは lparam から読まれる（実際の窓は広げない）。無効化されるのは
+        // `InvalidateRect(.., None, ..)` なのでクライアント全面。
+        let lparam = LPARAM(((300i32 << 16) | 500i32) as isize);
+        unsafe {
+            SendMessageW(view.handle, WM_SIZE, Some(WPARAM(0)), Some(lparam));
+        }
+
+        let mut update = RECT::default();
+        let dirty = unsafe { GetUpdateRect(view.handle, Some(&mut update), false) }.as_bool();
+        let mut client = RECT::default();
+        unsafe {
+            let _ = GetClientRect(view.handle, &mut client);
+            let _ = DestroyWindow(host);
+        }
+
+        assert!(
+            !dirty_before,
+            "前提が崩れている: 更新領域を空にできていない"
+        );
+        assert!(
+            dirty,
+            "`WM_SIZE` が再描画を要求していない（拡大前のクライアント矩形ぶんの画素が残る、#1967）"
+        );
+        assert_eq!(
+            (update.left, update.top, update.right, update.bottom),
+            (client.left, client.top, client.right, client.bottom),
+            "更新領域がクライアント全面でない（保持された画素の一部が残る、#1967）"
+        );
+    }
+
     /// ドラッグ開始の門番（#656）が拒む種類と、ピン行の例外（#1899）。
     ///
     /// ドライブルートとクラウドサービスのルートは**ピン留めできる**（`is_real_location` が
