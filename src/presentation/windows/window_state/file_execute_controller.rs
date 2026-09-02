@@ -2,6 +2,9 @@ use super::{WindowState, layout_controller::LayoutController};
 use crate::domain::error::AppError;
 use crate::domain::shortcut::ShortcutTarget;
 use crate::domain::virtual_path::VirtualPath;
+use crate::presentation::windows::main_window::app_message::{
+    AppMessage, ModalDialogKind, post_app_message,
+};
 use crate::presentation::windows::window_state::NavigationController;
 use std::path::Path;
 use windows::Win32::Foundation::HWND;
@@ -130,7 +133,7 @@ enum EditAction {
 /// 件数の関門（[`confirm_from`](Self::confirm_from)）を**計画に載せて**運ぶのは、閾値が
 /// config の値だから。副作用側で読み直すと `ConfigStore::load()` が 1 打鍵で 2 回ディスクを
 /// 読むうえ、判定と関門が別々の世代の設定を見うる。
-struct EditPlan {
+pub struct EditPlan {
     /// どう起動するか。
     method: EditLaunch,
     /// 対象がこの件数**以上**なら起動前に確認する。`None` は確認しない（閾値 `0`）。
@@ -231,11 +234,21 @@ impl FileExecuteController {
     pub fn handle_edit_file(state: &mut WindowState, active_idx: usize, window: HWND) {
         match Self::edit_action(state, active_idx) {
             EditAction::Launch(plan) => {
-                if plan.needs_confirm() && !Self::confirm_bulk_edit(state, window, &plan) {
+                // 確認が要るなら**投函してから**訊く（#1957）。ここは `&mut WindowState` を
+                // 握った文脈で、`MessageBoxW` も OS の中で投函済みの `AppMessage` を同じ
+                // スレッドの `wnd_proc` へ配送する。要らない設定ならそのまま起動するので、
+                // 投函を挟むのは実際に尋ねるときだけ（削除の確認 #1942 と同じ作法）。
+                if plan.needs_confirm() {
+                    post_app_message(
+                        window,
+                        AppMessage::ShowModalDialog(ModalDialogKind::BulkEditConfirm {
+                            plan: Box::new(plan),
+                        }),
+                    );
                     return;
                 }
                 if let Err(error) = Self::run_edit_plan(plan, window) {
-                    Self::notify_error(state, window, &error);
+                    Self::notify_error(window, &error);
                 }
             }
             // 拒否は 1 つの網羅 `match` で扱う。腕を分けて `unreachable!` で穴を塞ぐと、
@@ -256,13 +269,13 @@ impl FileExecuteController {
                 // 文言も経路も `open_file_item` と共有する。同じ項目に `X` と `E` を押して
                 // 別のことを言われる状態を作らない。
                 EditBlocked::InRecycleBin => {
-                    Self::notify_error(state, window, &AppError::RecycleBinItemNotOpenable);
+                    Self::notify_error(window, &AppError::RecycleBinItemNotOpenable);
                 }
                 // 解決できなかった行も `open_directly` と同じ文言にする。「ローカルファイル
                 // だけです」と言うと、サインアウトしたクラウドのピンに対して**原因の違う
                 // 案内**になる。
                 EditBlocked::Unresolvable => {
-                    Self::notify_error(state, window, &AppError::ExternalOpenUnavailable);
+                    Self::notify_error(window, &AppError::ExternalOpenUnavailable);
                 }
             },
             EditAction::Nothing => {}
@@ -274,11 +287,36 @@ impl FileExecuteController {
     /// #1371 が単独では「越えられない閾値」だとして見送られたのは、複数選択を外部プロセスへ
     /// 渡す経路が 1 つも無かったから。`[editor] multiple` でその経路が生まれるので、関門も
     /// 同時に入れる。
-    fn confirm_bulk_edit(state: &mut WindowState, window: HWND, plan: &EditPlan) -> bool {
-        let dialog_service = state.services.dialog_service.clone();
+    /// 複数件の編集起動を確認し、承認されたら起動する
+    /// （[`ModalDialogKind::BulkEditConfirm`] の配送先, #1957）。
+    ///
+    /// 借用は 2 区間（`popup_host` と同じ形。起動そのものは `WindowState` を要らないので
+    /// 「閉じた後」に取り直すのは失敗の通知だけ、それも投函する）。件数の関門は
+    /// [`EditPlan::needs_confirm`] が計画に載せて運んでいるので、ここに判断は残っていない。
+    ///
+    /// [`ModalDialogKind::BulkEditConfirm`]: crate::presentation::windows::main_window::app_message::ModalDialogKind::BulkEditConfirm
+    ///
+    /// # Safety
+    ///
+    /// UI スレッドから呼ぶこと。`window` はメインウィンドウであること。
+    pub(crate) unsafe fn confirm_bulk_edit_and_run(window: HWND, plan: EditPlan) {
+        use crate::presentation::windows::window_state::popup_host;
+
+        // --- 1. 開く前 ---
+        let Some(dialog_service) = (unsafe { popup_host::state_of(window) })
+            .map(|state| state.services.dialog_service.clone())
+        else {
+            return;
+        };
+        // --- 2. モーダル中: 借用ゼロ ---
         let title = crate::fl!("confirm-edit-many-title");
         let message = crate::fl!("confirm-edit-many-message", count = plan.target_count());
-        dialog_service.show_confirm_dialog(Some(window), &title, &message)
+        if !dialog_service.show_confirm_dialog(Some(window), &title, &message) {
+            return;
+        }
+        if let Err(error) = Self::run_edit_plan(plan, window) {
+            Self::notify_error(window, &error);
+        }
     }
 
     /// 計画どおりに起動する。**最初の失敗**を返す（成功なら `Ok`）。
@@ -530,7 +568,7 @@ impl FileExecuteController {
                     &command,
                     std::slice::from_ref(&path),
                 ) {
-                    Self::notify_error(state, window, &error);
+                    Self::notify_error(window, &error);
                 }
             }
             ViewerAction::Choose { candidates, path } => Self::request_open_with_menu(
@@ -677,7 +715,7 @@ impl FileExecuteController {
         // リンク解決より**前**に落とす。後ろに置くと削除済みの `.lnk` で解決ジョブが走り、
         // 解決結果の到着（`handle_shortcut_resolved`）という別の入口から実行へ抜ける。
         if crate::domain::virtual_path::is_recycle_bin_internal_path(path) {
-            Self::notify_error(state, window, &AppError::RecycleBinItemNotOpenable);
+            Self::notify_error(window, &AppError::RecycleBinItemNotOpenable);
             return;
         }
         // 解決は止まりうるので背景ジョブへ投げ、ここでは実行を保留して戻る。
@@ -704,7 +742,7 @@ impl FileExecuteController {
         window: HWND,
     ) {
         let Some((fs, target)) = Self::open_target(state, pane_index, path) else {
-            Self::notify_error(state, window, &AppError::ExternalOpenUnavailable);
+            Self::notify_error(window, &AppError::ExternalOpenUnavailable);
             return;
         };
 
@@ -718,7 +756,7 @@ impl FileExecuteController {
         }
 
         let Some(web_fs) = fs.as_web_openable() else {
-            Self::notify_error(state, window, &AppError::ExternalOpenUnavailable);
+            Self::notify_error(window, &AppError::ExternalOpenUnavailable);
             return;
         };
 
@@ -730,7 +768,7 @@ impl FileExecuteController {
             });
 
         if let Err(error) = result {
-            Self::notify_error(state, window, &error);
+            Self::notify_error(window, &error);
         }
     }
 
@@ -771,7 +809,7 @@ impl FileExecuteController {
                     &command,
                     std::slice::from_ref(&path),
                 ) {
-                    Self::notify_error(state, window, &error);
+                    Self::notify_error(window, &error);
                 }
                 true
             }
@@ -1033,7 +1071,7 @@ impl FileExecuteController {
                 if let Err(error) =
                     crate::infrastructure::external_open::open_uri(&uri, Some(window.0 as isize))
                 {
-                    Self::notify_error(state, window, &error);
+                    Self::notify_error(window, &error);
                 }
             }
             LinkOpen::ExecuteLocal(target) => {
@@ -1042,7 +1080,7 @@ impl FileExecuteController {
                 // （ごみ箱の外に置かれた `.lnk` が `$R…` を指す）はここを通る。フォルダーを
                 // 指す場合は `Navigate` 枝が `prepare_set_path` で止まるため、実行だけが残る。
                 if crate::domain::virtual_path::is_recycle_bin_internal_path(&target) {
-                    Self::notify_error(state, window, &AppError::RecycleBinItemNotOpenable);
+                    Self::notify_error(window, &AppError::RecycleBinItemNotOpenable);
                     return;
                 }
                 // 参照先は常にローカル物理パス（`.lnk` が保持できるのは `C:\…` / UNC のみ）
@@ -1072,7 +1110,7 @@ impl FileExecuteController {
                     let _ = shell_fs.execute(&target, Some(window.0 as isize));
                 }
             }
-            LinkOpen::Report(error) => Self::notify_error(state, window, &error),
+            LinkOpen::Report(error) => Self::notify_error(window, &error),
             LinkOpen::OpenDirectly => Self::open_directly(
                 state,
                 payload.pane_index,
@@ -1157,15 +1195,9 @@ impl FileExecuteController {
     /// `pub(crate)` なのは開くアプリの選択メニュー（#1919、`open_with_menu`）が同じ体裁で
     /// 返す必要があるため。あちらが自前の写しを持つと、同じ「外部アプリで開けませんでした」
     /// が経路によって別のタイトル・別の出し方になる。
-    pub(crate) fn notify_error(state: &mut WindowState, window: HWND, error: &AppError) {
+    pub(crate) fn notify_error(window: HWND, error: &AppError) {
         let title = crate::fl!("error-title-default");
-        crate::presentation::error_notification::ErrorPresenter::notify(
-            state.services.dialog_service.as_ref(),
-            state.ui.toast_manager.as_mut(),
-            Some(window),
-            &title,
-            error,
-        );
+        crate::presentation::error_notification::ErrorPresenter::post_notify(window, &title, error);
     }
 
     /// カレントフォルダーを作業ディレクトリにしてターミナルを開く（#877）。
@@ -1245,7 +1277,7 @@ impl FileExecuteController {
         // 操作できないため利用者からは止まって見えない。**「速いから」が管理者版にも
         // 当てはまるとは読まないこと**——ワーカーへ出す場合は COM の初期化ごと移す必要がある。
         if let Err(error) = open(&dir) {
-            Self::notify_error(state, window, &error);
+            Self::notify_error(window, &error);
         }
     }
 
@@ -1312,6 +1344,8 @@ mod tests {
     };
     use crate::tests::mocks::MockFileSystem;
     use crate::tests::mocks::file_system_mock::CallLog;
+    // 通知も確認も `AppMessage` の投函になった（#1957）ので、入口は配送まで回して観測する。
+    use crate::tests::modal_pump::with_modal_pump;
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex, mpsc};
     use std::time::Duration;
@@ -1422,7 +1456,9 @@ mod tests {
         state.services.file_system = global_fs.clone();
 
         let path = PathBuf::from("C:\\a.txt");
-        FileExecuteController::open_file_item(&mut state, 0, &path, "a.txt", null_window());
+        with_modal_pump(&mut state, |s, w| {
+            FileExecuteController::open_file_item(s, 0, &path, "a.txt", w)
+        });
 
         assert!(
             pane_fs
@@ -1454,7 +1490,9 @@ mod tests {
         let (mut state, dialog) = create_test_state_observing_dialogs(pane_fs.clone());
 
         let path = PathBuf::from(r"C:\$Recycle.Bin\S-1-5-21-1-1-1-1000\$R1MRPYA.txt");
-        FileExecuteController::open_file_item(&mut state, 0, &path, "report.txt", null_window());
+        with_modal_pump(&mut state, |s, w| {
+            FileExecuteController::open_file_item(s, 0, &path, "report.txt", w)
+        });
 
         assert!(
             !pane_fs
@@ -1488,9 +1526,13 @@ mod tests {
 
         // リンク項目自身はごみ箱の外（＝`open_file_item` のガードには当たらない）。
         let lnk = PathBuf::from(r"C:\work\deleted.lnk");
-        FileExecuteController::open_file_item(&mut state, 0, &lnk, "deleted.lnk", null_window());
+        with_modal_pump(&mut state, |s, w| {
+            FileExecuteController::open_file_item(s, 0, &lnk, "deleted.lnk", w)
+        });
         let payload = resolved_payload(&state, &lnk, ShortcutTarget::LocalFile(target));
-        FileExecuteController::handle_shortcut_resolved(&mut state, null_window(), payload);
+        with_modal_pump(&mut state, |s, w| {
+            FileExecuteController::handle_shortcut_resolved(s, w, payload)
+        });
 
         assert!(
             !local_fs
@@ -1518,7 +1560,9 @@ mod tests {
         let mut state = create_test_state_with_fs(pane_fs.clone());
 
         let path = PathBuf::from(r"C:\work\$Recycle.Bin\notes.txt");
-        FileExecuteController::open_file_item(&mut state, 0, &path, "notes.txt", null_window());
+        with_modal_pump(&mut state, |s, w| {
+            FileExecuteController::open_file_item(s, 0, &path, "notes.txt", w)
+        });
 
         assert!(
             pane_fs
@@ -1540,7 +1584,9 @@ mod tests {
         let (mut state, dialog) = create_test_state_observing_dialogs(pane_fs.clone());
 
         let path = PathBuf::from("https://contoso.sharepoint.com/sites/T/Docs/a.xlsx");
-        FileExecuteController::open_file_item(&mut state, 0, &path, "a.xlsx", null_window());
+        with_modal_pump(&mut state, |s, w| {
+            FileExecuteController::open_file_item(s, 0, &path, "a.xlsx", w)
+        });
 
         assert!(
             pane_fs
@@ -1573,7 +1619,9 @@ mod tests {
         let (mut state, _dialog) = create_test_state_observing_dialogs(pane_fs.clone());
 
         let path = PathBuf::from("https://contoso.sharepoint.com/sites/T/Docs/a.pdf");
-        FileExecuteController::open_file_item(&mut state, 0, &path, "a.pdf", null_window());
+        with_modal_pump(&mut state, |s, w| {
+            FileExecuteController::open_file_item(s, 0, &path, "a.pdf", w)
+        });
 
         assert!(
             !pane_fs
@@ -1600,7 +1648,9 @@ mod tests {
         let (mut state, dialog) = create_test_state_observing_dialogs(pane_fs.clone());
 
         let path = PathBuf::from("archive://a.zip/a.xlsx");
-        FileExecuteController::open_file_item(&mut state, 0, &path, "a.xlsx", null_window());
+        with_modal_pump(&mut state, |s, w| {
+            FileExecuteController::open_file_item(s, 0, &path, "a.xlsx", w)
+        });
 
         assert!(
             !pane_fs
@@ -1629,13 +1679,17 @@ mod tests {
         let (mut state, resolving_dialog) =
             create_test_state_observing_dialogs(resolving_fs.clone());
         let path = PathBuf::from("gdrive://abc123");
-        FileExecuteController::open_file_item(&mut state, 0, &path, "a.pdf", null_window());
+        with_modal_pump(&mut state, |s, w| {
+            FileExecuteController::open_file_item(s, 0, &path, "a.pdf", w)
+        });
 
         // 能力そのものが無い場合（＝確実に ExternalOpenUnavailable）の文言。
         let no_capability_fs = Arc::new(MockFileSystem::new(vec![]));
         let (mut state, no_capability_dialog) =
             create_test_state_observing_dialogs(no_capability_fs);
-        FileExecuteController::open_file_item(&mut state, 0, &path, "a.pdf", null_window());
+        with_modal_pump(&mut state, |s, w| {
+            FileExecuteController::open_file_item(s, 0, &path, "a.pdf", w)
+        });
 
         let resolving = resolving_dialog.error_calls.lock().unwrap();
         let no_capability = no_capability_dialog.error_calls.lock().unwrap();
@@ -1664,7 +1718,9 @@ mod tests {
         let asked = stub_resolver(&mut state, ShortcutTarget::Unresolved);
 
         let lnk = PathBuf::from("C:\\folder.lnk");
-        FileExecuteController::open_file_item(&mut state, 0, &lnk, "folder.lnk", null_window());
+        with_modal_pump(&mut state, |s, w| {
+            FileExecuteController::open_file_item(s, 0, &lnk, "folder.lnk", w)
+        });
 
         assert!(
             state.ui.in_flight_shortcut.is_some(),
@@ -1700,7 +1756,9 @@ mod tests {
         let asked = stub_resolver(&mut state, ShortcutTarget::Unresolved);
 
         let url = PathBuf::from("C:\\team.url");
-        FileExecuteController::open_file_item(&mut state, 0, &url, "team.url", null_window());
+        with_modal_pump(&mut state, |s, w| {
+            FileExecuteController::open_file_item(s, 0, &url, "team.url", w)
+        });
 
         assert!(
             state.ui.in_flight_shortcut.is_some(),
@@ -1735,7 +1793,9 @@ mod tests {
         let asked = stub_resolver(&mut state, ShortcutTarget::Unresolved);
 
         let path = PathBuf::from("C:\\a.txt");
-        FileExecuteController::open_file_item(&mut state, 0, &path, "a.txt", null_window());
+        with_modal_pump(&mut state, |s, w| {
+            FileExecuteController::open_file_item(s, 0, &path, "a.txt", w)
+        });
 
         assert!(
             state.ui.in_flight_shortcut.is_none(),
@@ -1762,7 +1822,9 @@ mod tests {
         let _asked = stub_resolver(&mut state, ShortcutTarget::Unresolved);
 
         let lnk = PathBuf::from("C:\\SHORTCUT.LNK");
-        FileExecuteController::open_file_item(&mut state, 0, &lnk, "SHORTCUT.LNK", null_window());
+        with_modal_pump(&mut state, |s, w| {
+            FileExecuteController::open_file_item(s, 0, &lnk, "SHORTCUT.LNK", w)
+        });
 
         assert!(
             state.ui.in_flight_shortcut.is_some(),
@@ -1779,7 +1841,9 @@ mod tests {
         assert!(state.services.job_manager.is_none());
 
         let lnk = PathBuf::from("C:\\app.lnk");
-        FileExecuteController::open_file_item(&mut state, 0, &lnk, "app.lnk", null_window());
+        with_modal_pump(&mut state, |s, w| {
+            FileExecuteController::open_file_item(s, 0, &lnk, "app.lnk", w)
+        });
 
         assert!(
             pane_fs.get_calls().contains(&CallLog::Execute(lnk)),
@@ -1800,9 +1864,13 @@ mod tests {
         let _asked = stub_resolver(&mut state, ShortcutTarget::Unresolved);
 
         let lnk = PathBuf::from("C:\\folder.lnk");
-        FileExecuteController::open_file_item(&mut state, 0, &lnk, "folder.lnk", null_window());
+        with_modal_pump(&mut state, |s, w| {
+            FileExecuteController::open_file_item(s, 0, &lnk, "folder.lnk", w)
+        });
         let payload = resolved_payload(&state, &lnk, ShortcutTarget::Directory(target.clone()));
-        FileExecuteController::handle_shortcut_resolved(&mut state, null_window(), payload);
+        with_modal_pump(&mut state, |s, w| {
+            FileExecuteController::handle_shortcut_resolved(s, w, payload)
+        });
 
         let requested = requested_paths
             .recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT)
@@ -1832,9 +1900,13 @@ mod tests {
         let _asked = stub_resolver(&mut state, ShortcutTarget::Unresolved);
 
         let lnk = PathBuf::from("C:\\app.lnk");
-        FileExecuteController::open_file_item(&mut state, 0, &lnk, "app.lnk", null_window());
+        with_modal_pump(&mut state, |s, w| {
+            FileExecuteController::open_file_item(s, 0, &lnk, "app.lnk", w)
+        });
         let payload = resolved_payload(&state, &lnk, ShortcutTarget::File);
-        FileExecuteController::handle_shortcut_resolved(&mut state, null_window(), payload);
+        with_modal_pump(&mut state, |s, w| {
+            FileExecuteController::handle_shortcut_resolved(s, w, payload)
+        });
 
         assert!(
             pane_fs.get_calls().contains(&CallLog::Execute(lnk)),
@@ -1861,7 +1933,9 @@ mod tests {
             null_window(),
         );
         let payload = resolved_payload(&state, &lnk, ShortcutTarget::Unresolved);
-        FileExecuteController::handle_shortcut_resolved(&mut state, null_window(), payload);
+        with_modal_pump(&mut state, |s, w| {
+            FileExecuteController::handle_shortcut_resolved(s, w, payload)
+        });
 
         assert!(
             pane_fs.get_calls().contains(&CallLog::Execute(lnk)),
@@ -1887,13 +1961,17 @@ mod tests {
         });
 
         let lnk = PathBuf::from("C:\\broken.lnk");
-        FileExecuteController::open_file_item(&mut state, 0, &lnk, "broken.lnk", null_window());
+        with_modal_pump(&mut state, |s, w| {
+            FileExecuteController::open_file_item(s, 0, &lnk, "broken.lnk", w)
+        });
         let payload = resolved_payload(
             &state,
             &lnk,
             ShortcutTarget::Broken("C:\\gone\\target.txt".to_string()),
         );
-        FileExecuteController::handle_shortcut_resolved(&mut state, null_window(), payload);
+        with_modal_pump(&mut state, |s, w| {
+            FileExecuteController::handle_shortcut_resolved(s, w, payload)
+        });
 
         assert!(
             !pane_fs
@@ -1924,7 +2002,9 @@ mod tests {
         let _asked = stub_resolver(&mut state, ShortcutTarget::Unresolved);
 
         let first = PathBuf::from("C:\\slow.lnk");
-        FileExecuteController::open_file_item(&mut state, 0, &first, "slow.lnk", null_window());
+        with_modal_pump(&mut state, |s, w| {
+            FileExecuteController::open_file_item(s, 0, &first, "slow.lnk", w)
+        });
         let stale = resolved_payload(
             &state,
             &first,
@@ -1933,9 +2013,13 @@ mod tests {
 
         // 2 本目の解決要求で in-flight が差し替わる（1 本目はキャンセル済み）。
         let second = PathBuf::from("C:\\other.lnk");
-        FileExecuteController::open_file_item(&mut state, 0, &second, "other.lnk", null_window());
+        with_modal_pump(&mut state, |s, w| {
+            FileExecuteController::open_file_item(s, 0, &second, "other.lnk", w)
+        });
 
-        FileExecuteController::handle_shortcut_resolved(&mut state, null_window(), stale);
+        with_modal_pump(&mut state, |s, w| {
+            FileExecuteController::handle_shortcut_resolved(s, w, stale)
+        });
 
         assert!(
             requested_paths
@@ -2089,7 +2173,9 @@ mod tests {
         let _asked = stub_resolver(&mut state, ShortcutTarget::Unresolved);
 
         let url = PathBuf::from("C:\\team.url");
-        FileExecuteController::open_file_item(&mut state, 0, &url, "team.url", null_window());
+        with_modal_pump(&mut state, |s, w| {
+            FileExecuteController::open_file_item(s, 0, &url, "team.url", w)
+        });
         let payload = resolved_payload(
             &state,
             &url,
@@ -2097,7 +2183,9 @@ mod tests {
                 "https://www.dropbox.com/home/Projects",
             )),
         );
-        FileExecuteController::handle_shortcut_resolved(&mut state, null_window(), payload);
+        with_modal_pump(&mut state, |s, w| {
+            FileExecuteController::handle_shortcut_resolved(s, w, payload)
+        });
 
         assert!(
             pane_fs.get_calls().contains(&CallLog::Execute(url)),
@@ -2119,7 +2207,9 @@ mod tests {
         let asked = stub_resolver(&mut state, ShortcutTarget::Unresolved);
 
         let lnk = PathBuf::from("https://contoso.sharepoint.com/sites/T/Docs/folder.lnk");
-        FileExecuteController::open_file_item(&mut state, 0, &lnk, "folder.lnk", null_window());
+        with_modal_pump(&mut state, |s, w| {
+            FileExecuteController::open_file_item(s, 0, &lnk, "folder.lnk", w)
+        });
 
         assert!(
             state.ui.in_flight_shortcut.is_some(),
@@ -2154,7 +2244,9 @@ mod tests {
         let _asked = stub_resolver(&mut state, ShortcutTarget::Unresolved);
 
         let path = PathBuf::from("gdrive://abc123");
-        FileExecuteController::open_file_item(&mut state, 0, &path, "folder.lnk", null_window());
+        with_modal_pump(&mut state, |s, w| {
+            FileExecuteController::open_file_item(s, 0, &path, "folder.lnk", w)
+        });
 
         assert!(
             state.ui.in_flight_shortcut.is_some(),
@@ -2172,9 +2264,13 @@ mod tests {
         let _asked = stub_resolver(&mut state, ShortcutTarget::Unresolved);
 
         let lnk = PathBuf::from("https://contoso.sharepoint.com/sites/T/Docs/x.lnk");
-        FileExecuteController::open_file_item(&mut state, 0, &lnk, "x.lnk", null_window());
+        with_modal_pump(&mut state, |s, w| {
+            FileExecuteController::open_file_item(s, 0, &lnk, "x.lnk", w)
+        });
         let payload = resolved_payload(&state, &lnk, ShortcutTarget::Unresolved);
-        FileExecuteController::handle_shortcut_resolved(&mut state, null_window(), payload);
+        with_modal_pump(&mut state, |s, w| {
+            FileExecuteController::handle_shortcut_resolved(s, w, payload)
+        });
 
         assert!(
             pane_fs.get_calls().contains(&CallLog::BrowserUrl(lnk)),
@@ -2198,9 +2294,13 @@ mod tests {
 
         let lnk = PathBuf::from("https://contoso.sharepoint.com/sites/T/Docs/app.lnk");
         let target = PathBuf::from("C:\\Program Files\\app.exe");
-        FileExecuteController::open_file_item(&mut state, 0, &lnk, "app.lnk", null_window());
+        with_modal_pump(&mut state, |s, w| {
+            FileExecuteController::open_file_item(s, 0, &lnk, "app.lnk", w)
+        });
         let payload = resolved_payload(&state, &lnk, ShortcutTarget::LocalFile(target.clone()));
-        FileExecuteController::handle_shortcut_resolved(&mut state, null_window(), payload);
+        with_modal_pump(&mut state, |s, w| {
+            FileExecuteController::handle_shortcut_resolved(s, w, payload)
+        });
 
         assert!(
             local_fs.get_calls().contains(&CallLog::Execute(target)),
@@ -2244,9 +2344,13 @@ mod tests {
 
         let lnk = PathBuf::from("https://contoso.sharepoint.com/sites/T/Docs/app.lnk");
         let target = PathBuf::from(r"C:\docs\app.md");
-        FileExecuteController::open_file_item(&mut state, 0, &lnk, "app.lnk", null_window());
+        with_modal_pump(&mut state, |s, w| {
+            FileExecuteController::open_file_item(s, 0, &lnk, "app.lnk", w)
+        });
         let payload = resolved_payload(&state, &lnk, ShortcutTarget::LocalFile(target.clone()));
-        FileExecuteController::handle_shortcut_resolved(&mut state, null_window(), payload);
+        with_modal_pump(&mut state, |s, w| {
+            FileExecuteController::handle_shortcut_resolved(s, w, payload)
+        });
 
         assert!(
             !local_fs
@@ -2277,9 +2381,13 @@ mod tests {
 
         let lnk = PathBuf::from("https://contoso.sharepoint.com/sites/T/Docs/app.lnk");
         let target = PathBuf::from(r"C:\Program Files\app.exe");
-        FileExecuteController::open_file_item(&mut state, 0, &lnk, "app.lnk", null_window());
+        with_modal_pump(&mut state, |s, w| {
+            FileExecuteController::open_file_item(s, 0, &lnk, "app.lnk", w)
+        });
         let payload = resolved_payload(&state, &lnk, ShortcutTarget::LocalFile(target.clone()));
-        FileExecuteController::handle_shortcut_resolved(&mut state, null_window(), payload);
+        with_modal_pump(&mut state, |s, w| {
+            FileExecuteController::handle_shortcut_resolved(s, w, payload)
+        });
 
         assert!(
             local_fs.get_calls().contains(&CallLog::Execute(target)),
@@ -2299,7 +2407,9 @@ mod tests {
         let _asked = stub_resolver(&mut state, ShortcutTarget::Unresolved);
 
         let first = PathBuf::from("https://contoso.sharepoint.com/sites/T/Docs/slow.lnk");
-        FileExecuteController::open_file_item(&mut state, 0, &first, "slow.lnk", null_window());
+        with_modal_pump(&mut state, |s, w| {
+            FileExecuteController::open_file_item(s, 0, &first, "slow.lnk", w)
+        });
         let stale = resolved_payload(
             &state,
             &first,
@@ -2308,9 +2418,13 @@ mod tests {
 
         // 2 本目の解決要求で in-flight が差し替わる（1 本目はキャンセル済み）。
         let second = PathBuf::from("https://contoso.sharepoint.com/sites/T/Docs/other.lnk");
-        FileExecuteController::open_file_item(&mut state, 0, &second, "other.lnk", null_window());
+        with_modal_pump(&mut state, |s, w| {
+            FileExecuteController::open_file_item(s, 0, &second, "other.lnk", w)
+        });
 
-        FileExecuteController::handle_shortcut_resolved(&mut state, null_window(), stale);
+        with_modal_pump(&mut state, |s, w| {
+            FileExecuteController::handle_shortcut_resolved(s, w, stale)
+        });
 
         assert!(
             requested_paths
@@ -2347,7 +2461,9 @@ mod tests {
         let _asked = stub_resolver(&mut state, ShortcutTarget::Unresolved);
 
         let lnk = PathBuf::from("C:\\slow.lnk");
-        FileExecuteController::open_file_item(&mut state, 0, &lnk, "slow.lnk", null_window());
+        with_modal_pump(&mut state, |s, w| {
+            FileExecuteController::open_file_item(s, 0, &lnk, "slow.lnk", w)
+        });
         let pending = state
             .ui
             .in_flight_shortcut
@@ -2377,7 +2493,9 @@ mod tests {
             link_name: "slow.lnk".to_string(),
             target: ShortcutTarget::Directory(PathBuf::from("C:\\link_target")),
         };
-        FileExecuteController::handle_shortcut_resolved(&mut state, null_window(), stale);
+        with_modal_pump(&mut state, |s, w| {
+            FileExecuteController::handle_shortcut_resolved(s, w, stale)
+        });
         assert!(
             state.ui.in_flight_shortcut.is_none(),
             "捨てた解決で状態を書き換えないべき"
@@ -2400,7 +2518,9 @@ mod tests {
         let _asked = stub_resolver(&mut state, ShortcutTarget::Unresolved);
 
         let lnk = PathBuf::from("C:\\slow.lnk");
-        FileExecuteController::open_file_item(&mut state, 0, &lnk, "slow.lnk", null_window());
+        with_modal_pump(&mut state, |s, w| {
+            FileExecuteController::open_file_item(s, 0, &lnk, "slow.lnk", w)
+        });
         let pending = state
             .ui
             .in_flight_shortcut
@@ -2457,7 +2577,9 @@ mod tests {
         let _asked = stub_resolver(&mut state, ShortcutTarget::Unresolved);
 
         let lnk = PathBuf::from("C:\\slow.lnk");
-        FileExecuteController::open_file_item(&mut state, 0, &lnk, "slow.lnk", null_window());
+        with_modal_pump(&mut state, |s, w| {
+            FileExecuteController::open_file_item(s, 0, &lnk, "slow.lnk", w)
+        });
         let payload = resolved_payload(
             &state,
             &lnk,
@@ -2474,7 +2596,9 @@ mod tests {
             "切替後は別タブを指しているべき"
         );
 
-        FileExecuteController::handle_shortcut_resolved(&mut state, null_window(), payload);
+        with_modal_pump(&mut state, |s, w| {
+            FileExecuteController::handle_shortcut_resolved(s, w, payload)
+        });
 
         assert!(
             requested_paths
@@ -3085,7 +3209,9 @@ mod tests {
         state.services.file_system = global_fs.clone();
         focus_item(&mut state, file_item("a.txt"));
 
-        FileExecuteController::handle_edit_file(&mut state, 0, null_window());
+        with_modal_pump(&mut state, |s, w| {
+            FileExecuteController::handle_edit_file(s, 0, w)
+        });
 
         assert!(
             pane_fs
@@ -3123,7 +3249,9 @@ mod tests {
         );
 
         focus_item(&mut state, file_item("a.txt"));
-        FileExecuteController::handle_edit_file(&mut state, 0, null_window());
+        with_modal_pump(&mut state, |s, w| {
+            FileExecuteController::handle_edit_file(s, 0, w)
+        });
 
         assert!(
             local
@@ -3197,7 +3325,9 @@ mod tests {
         let (mut state, dialog) = create_test_state_observing_dialogs(pane_fs.clone());
         focus_item(&mut state, recycle_bin_item());
 
-        FileExecuteController::handle_edit_file(&mut state, 0, null_window());
+        with_modal_pump(&mut state, |s, w| {
+            FileExecuteController::handle_edit_file(s, 0, w)
+        });
 
         assert!(
             !pane_fs
@@ -3225,7 +3355,9 @@ mod tests {
         pane_fs.set_error(PathBuf::from(r"C:\a.txt"), "no association".to_string());
         focus_item(&mut state, file_item("a.txt"));
 
-        FileExecuteController::handle_edit_file(&mut state, 0, null_window());
+        with_modal_pump(&mut state, |s, w| {
+            FileExecuteController::handle_edit_file(s, 0, w)
+        });
 
         assert!(
             pane_fs
@@ -3503,7 +3635,9 @@ mod tests {
             );
             dialog.confirm_results.lock().unwrap().push_back(answer);
 
-            FileExecuteController::handle_edit_file(&mut state, 0, null_window());
+            with_modal_pump(&mut state, |s, w| {
+                FileExecuteController::handle_edit_file(s, 0, w)
+            });
 
             let edits = pane_fs
                 .get_calls()
@@ -3612,7 +3746,9 @@ mod tests {
             vec![file_item("a.txt"), file_item("b.txt"), file_item("c.txt")],
         );
 
-        FileExecuteController::handle_edit_file(&mut state, 0, null_window());
+        with_modal_pump(&mut state, |s, w| {
+            FileExecuteController::handle_edit_file(s, 0, w)
+        });
 
         assert!(
             pane_fs
@@ -3752,7 +3888,9 @@ mod tests {
             )]))));
 
         let path = PathBuf::from(r"C:\readme.md");
-        FileExecuteController::open_file_item(&mut state, 0, &path, "readme.md", null_window());
+        with_modal_pump(&mut state, |s, w| {
+            FileExecuteController::open_file_item(s, 0, &path, "readme.md", w)
+        });
 
         assert!(
             !pane_fs
@@ -3775,7 +3913,9 @@ mod tests {
             )]))));
 
         let path = PathBuf::from(r"C:\photo.png");
-        FileExecuteController::open_file_item(&mut state, 0, &path, "photo.png", null_window());
+        with_modal_pump(&mut state, |s, w| {
+            FileExecuteController::open_file_item(s, 0, &path, "photo.png", w)
+        });
 
         assert!(
             pane_fs.get_calls().contains(&CallLog::Execute(path)),

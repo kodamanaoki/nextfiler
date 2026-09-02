@@ -23,6 +23,7 @@
 //! - 完全修飾パスの解決 — `self_send_reentrancy_test::the_scanner_resolves_fully_qualified_calls`
 //! - `dispatch_commands!` の腕 — `modal_dialog_borrow_test::the_scanner_sees_dispatch_command_arms`
 //! - スレッド境界 — `modal_dialog_borrow_test::the_scanner_stops_at_thread_boundaries`
+//! - 空白を含む可視性 — `modal_dialog_borrow_test::the_scanner_sees_restricted_visibility_fns`
 //!
 //! [`tests/popup_state_borrow_test.rs`]: ../popup_state_borrow_test.rs
 //! [`tests/self_send_reentrancy_test.rs`]: ../self_send_reentrancy_test.rs
@@ -245,6 +246,34 @@ fn is_ident_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '_'
 }
 
+/// 可視性の括弧（`pub(crate)` / `pub(in a::b)`）を `pub` 1 語へ畳む。
+///
+/// `pub(in crate::presentation::windows::window_state)` は**空白を含む**ので、素朴に
+/// `split_whitespace` すると `crate::…)` が知らない語として残り、
+/// [`parse_fn_decl`] がその行を関数宣言と認めない——**その関数が丸ごと走査から消える**。
+/// #1957 で `submit_transfer_with_policy`（転送の合流点 #1916）を含む 8 件が見えておらず、
+/// 借用の検査 3 本すべてがそこを素通りしていた（#1929「走査器の穴は少なく拾う側へ倒れる」）。
+fn fold_visibility_paren(prefix: &str) -> String {
+    let Some(open) = prefix.find("pub(") else {
+        return prefix.to_string();
+    };
+    let rest = &prefix[open + 3..];
+    let mut depth = 0usize;
+    for (i, c) in rest.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return format!("{}pub {}", &prefix[..open], &rest[i + 1..]);
+                }
+            }
+            _ => {}
+        }
+    }
+    prefix.to_string()
+}
+
 /// 関数宣言の行なら、インデント幅と関数名を返す。
 ///
 /// `fn` の手前に置けるのは可視性・`unsafe` などの修飾だけ。`impl FnOnce(...)` のような型注記は
@@ -254,7 +283,7 @@ fn parse_fn_decl(line: &str) -> Option<(usize, String)> {
     let indent = code.len() - code.trim_start().len();
     let t = code.trim_start();
     let at = t.find("fn ")?;
-    let prefix = &t[..at];
+    let prefix = fold_visibility_paren(&t[..at]);
     let allowed = prefix.split_whitespace().all(|w| {
         matches!(
             w,

@@ -585,28 +585,33 @@ impl TreeController {
         }
     }
 
-    /// 未認証クラウドサービスのツリー展開時に、ログイン確認ダイアログを出し、承諾なら
-    /// 認証を起動する共通経路。Google Drive / Dropbox / Box のツリー展開分岐に散在していた
-    /// ほぼ同一のコピー（確認→run_login）を 1 箇所へ集約する（#780）。ダミー子はそのまま残し、
-    /// ログイン成功後の再展開で実際の子を読み込む。ダイアログ本文は統合スキームレジストリの
+    /// 未認証クラウドサービスのツリー展開時に、ログイン確認ダイアログを**投函**する共通経路。
+    /// Google Drive / Dropbox / Box のツリー展開分岐に散在していたほぼ同一のコピー
+    /// （確認→run_login）を 1 箇所へ集約する（#780）。ダミー子はそのまま残し、ログイン成功後の
+    /// 再展開で実際の子を読み込む。ダイアログ本文は統合スキームレジストリの
     /// `service_display_label`（表示単一ソース）、認証の log_name は `ServiceType::brand_name`
     /// （`'static` 要求）を用いる。
-    pub(crate) fn confirm_and_run_login(state: &WindowState, hwnd: HWND, service: ServiceType) {
+    ///
+    /// 出さずに投函するのは、呼び出し元が `&mut WindowState` を握っているため（#1957）。
+    /// 訊く以降は [`AuthenticationOrchestrator::confirm_and_login`] が借用を割ってやる。
+    ///
+    /// [`AuthenticationOrchestrator::confirm_and_login`]: crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator::confirm_and_login
+    pub(crate) fn confirm_and_run_login(hwnd: HWND, service: ServiceType) {
+        use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
+        use crate::presentation::windows::main_window::app_message::PendingAfterLogin;
+
         let label =
             crate::application::navigator::service_display_label(service).unwrap_or_default();
-        if crate::presentation::dialogs::dialog_helper::DialogHelper::show_login_confirm(
-            hwnd, &label,
-        ) && let Some(auth) = state.services.auth_services.get(service)
-        {
-            use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
-            AuthenticationOrchestrator::run_login(
-                hwnd.0 as isize,
-                state.ui.theme_state.h_font.unwrap_or_default().0 as isize,
-                auth,
-                service.brand_name(),
-                service,
-            );
-        }
+        AuthenticationOrchestrator::post_login_confirm(
+            hwnd,
+            crate::presentation::windows::main_window::app_message::CloudLoginRequest {
+                auth_service: service,
+                login_service: service,
+                label,
+                log_name: service.brand_name(),
+                pending: PendingAfterLogin::None,
+            },
+        );
     }
 
     /// 指定されたツリー項目の子要素を Concurrent レーンのジョブとして非同期に読み込む。
@@ -670,72 +675,25 @@ impl TreeController {
             return;
         }
         // OneDrive Personal プレースホルダー: 未ログインならログイン確認、ログイン済みなら実 URL へ委譲
+        //
+        // 確認と認証の起こし方は一覧側（`treeview_notify_handler::confirm_login_if_needed`）と
+        // 同じ写しだったので、#1957 で投函へ倒すのに合わせて 1 本へ寄せた。
         if path_str == ONEDRIVE_PERSONAL_PATH {
-            let is_authed = state
-                .services
-                .auth_services
-                .get(ServiceType::OneDrivePersonal)
-                .as_ref()
-                .and_then(|a| a.is_authenticated().ok())
-                .unwrap_or(false);
-            if !is_authed {
-                let confirmed =
-                    crate::presentation::dialogs::dialog_helper::DialogHelper::show_login_confirm(
-                        hwnd,
-                        "OneDrive Personal",
-                    );
-                if confirmed
-                    && let Some(auth) = state
-                        .services
-                        .auth_services
-                        .get(ServiceType::OneDrivePersonal)
-                {
-                    state.ui.tree_view_state.pending_onedrive_nav = Some(crate::presentation::windows::window_state::tree_view_state::OneDrivePending::Personal);
-                    use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
-                    AuthenticationOrchestrator::run_login(
-                        hwnd.0 as isize,
-                        state.ui.theme_state.h_font.unwrap_or_default().0 as isize,
-                        auth,
-                        "OneDrive Personal",
-                        ServiceType::OneDrivePersonal,
-                    );
-                }
-            }
+            crate::presentation::windows::treeview_notify_handler::confirm_login_if_needed(
+                state,
+                hwnd,
+                crate::presentation::windows::treeview_notify_handler::LoginTarget::OneDrivePersonal,
+            );
             // ダミーをそのまま残す（ログイン後に再展開できるよう）
             return;
         }
         // OneDrive Business プレースホルダー: 未ログインならログイン確認
         if path_str == ONEDRIVE_BUSINESS_PATH {
-            let is_authed = state
-                .services
-                .auth_services
-                .get(ServiceType::OneDriveBusiness)
-                .as_ref()
-                .and_then(|a| a.is_authenticated().ok())
-                .unwrap_or(false);
-            if !is_authed {
-                let confirmed =
-                    crate::presentation::dialogs::dialog_helper::DialogHelper::show_login_confirm(
-                        hwnd,
-                        "OneDrive Business",
-                    );
-                if confirmed
-                    && let Some(auth) = state
-                        .services
-                        .auth_services
-                        .get(ServiceType::OneDriveBusiness)
-                {
-                    state.ui.tree_view_state.pending_onedrive_nav = Some(crate::presentation::windows::window_state::tree_view_state::OneDrivePending::Business);
-                    use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
-                    AuthenticationOrchestrator::run_login(
-                        hwnd.0 as isize,
-                        state.ui.theme_state.h_font.unwrap_or_default().0 as isize,
-                        auth,
-                        "SharePoint/OneDrive Business",
-                        ServiceType::SharePoint,
-                    );
-                }
-            }
+            crate::presentation::windows::treeview_notify_handler::confirm_login_if_needed(
+                state,
+                hwnd,
+                crate::presentation::windows::treeview_notify_handler::LoginTarget::OneDriveBusiness,
+            );
             return;
         }
         // OneDrive Personal/Business ドライブルート URL の展開。personal/business の判別は
@@ -783,7 +741,7 @@ impl TreeController {
                     Self::spawn_tree_expansion_job(state, h_item, fs, vp.to_fs_path(), load);
                 }
                 // 未ログイン: 確認ダイアログ → 承諾なら認証起動。ダミー子はそのまま残す。
-                None => Self::confirm_and_run_login(state, hwnd, service),
+                None => Self::confirm_and_run_login(hwnd, service),
             }
             return;
         }
@@ -1998,25 +1956,14 @@ impl TreeController {
             .and_then(|a| a.is_authenticated().ok())
             .unwrap_or(false);
         if !is_authed {
-            let confirmed =
-                crate::presentation::dialogs::dialog_helper::DialogHelper::show_login_confirm(
-                    hwnd,
-                    "SharePoint",
-                );
+            // 畳むのは**投函より前**（#1957）。確認の答えとは無関係に畳んでいたので、遅らせる
+            // 理由が無い——投函の後ろへ回すと、ダイアログを出している間だけ展開済みに見える。
             Self::collapse_to_unloaded(state, h_item);
-            if confirmed
-                && let Some(auth) = state.services.auth_services.get(ServiceType::SharePoint)
-            {
-                state.ui.tree_view_state.pending_sharepoint_root_expand = true;
-                use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
-                AuthenticationOrchestrator::run_login(
-                    hwnd.0 as isize,
-                    state.ui.theme_state.h_font.unwrap_or_default().0 as isize,
-                    auth,
-                    "SharePoint/OneDrive Business",
-                    ServiceType::SharePoint,
-                );
-            }
+            crate::presentation::windows::treeview_notify_handler::confirm_login_if_needed(
+                state,
+                hwnd,
+                crate::presentation::windows::treeview_notify_handler::LoginTarget::SharePointRoot,
+            );
             return;
         }
 
@@ -4338,7 +4285,6 @@ mod tests {
     fn dragging_a_pin_onto_another_pin_reorders_instead_of_transferring() {
         use crate::presentation::components::specs::DropDestination;
         use crate::presentation::windows::window_state::FileOperationController;
-        use windows::Win32::Foundation::HWND;
 
         // (掴むピンの登録順 index, ドロップ y, 期待する並び, 説明)。
         // 1 行 = 2 単位で、可視行は `0:見出し 1:c 2:a 3:b`。
@@ -4371,14 +4317,15 @@ mod tests {
                 "ピンノードを掴んだドラッグは武装する: {why}"
             );
 
-            let handled = FileOperationController::handle_external_drop(
-                &mut state,
-                HWND(std::ptr::null_mut()),
-                vec![PathBuf::from(grabbed_path)],
-                DropDestination::View { view, x: 0, y: *y },
-                false,
-                false,
-            );
+            let handled = crate::tests::modal_pump::with_modal_pump(&mut state, |_s, w| unsafe {
+                FileOperationController::handle_external_drop(
+                    w,
+                    vec![PathBuf::from(grabbed_path)],
+                    DropDestination::View { view, x: 0, y: *y },
+                    false,
+                    false,
+                )
+            });
 
             assert!(handled, "並べ替えを引き受ける: {why}");
             assert_eq!(pin_order(&mgr), *expected, "config の並び: {why}");
@@ -4413,7 +4360,6 @@ mod tests {
     fn only_an_armed_pin_drag_reorders() {
         use crate::presentation::components::specs::DropDestination;
         use crate::presentation::windows::window_state::FileOperationController;
-        use windows::Win32::Foundation::HWND;
 
         // (武装するか, 説明)
         let cases: &[(bool, &str)] = &[
@@ -4440,14 +4386,15 @@ mod tests {
                 FileOperationController::pinned_insertion_row(&state, view, 0, 5).is_none(),
                 "挿入線を出さない: {why}"
             );
-            FileOperationController::handle_external_drop(
-                &mut state,
-                HWND(std::ptr::null_mut()),
-                vec![PathBuf::from("C:\\pin\\c")],
-                DropDestination::View { view, x: 0, y: 5 },
-                false,
-                false,
-            );
+            crate::tests::modal_pump::with_modal_pump(&mut state, |_s, w| unsafe {
+                FileOperationController::handle_external_drop(
+                    w,
+                    vec![PathBuf::from(r"C:\pin\c")],
+                    DropDestination::View { view, x: 0, y: 5 },
+                    false,
+                    false,
+                )
+            });
             assert_eq!(pin_order(&mgr), ["c", "a", "b"], "config の並び: {why}");
             assert_eq!(
                 pin_row_names(&state, section),
@@ -4548,7 +4495,6 @@ mod tests {
     fn a_pin_drag_cannot_transfer_onto_the_children_of_an_expanded_pin() {
         use crate::presentation::components::specs::DropDestination;
         use crate::presentation::windows::window_state::FileOperationController;
-        use windows::Win32::Foundation::HWND;
 
         // (武装するか, ドラッグ元のパス, ドロップを引き受けるか, 説明)。
         //
@@ -4617,14 +4563,15 @@ mod tests {
                 FileOperationController::pinned_insertion_row(&state, view, 0, *y).is_none(),
                 "ピン行以外に挿入線は出ない: {why}"
             );
-            let handled = FileOperationController::handle_external_drop(
-                &mut state,
-                HWND(std::ptr::null_mut()),
-                vec![PathBuf::from(*source)],
-                target,
-                false,
-                false,
-            );
+            let handled = crate::tests::modal_pump::with_modal_pump(&mut state, |_s, w| unsafe {
+                FileOperationController::handle_external_drop(
+                    w,
+                    vec![PathBuf::from(*source)],
+                    target,
+                    false,
+                    false,
+                )
+            });
 
             assert_eq!(handled, *handled_expected, "ドロップの引き受け: {why}");
             // どちらの場合もピンの並びは動かない（並べ替えではない）。
@@ -4643,16 +4590,21 @@ mod tests {
     /// 成功 / 偽＝`NONE`）。ジョブが 1 件も投入されていないのに受理成功を返すと、ドラッグ元の
     /// アプリには「コピーが成立した」と伝わる（PR#1914 のレビュー指摘）。
     ///
-    /// **承諾側も測る**——常に偽を返す退行なら、断った側だけ見ていても緑のまま通る。
+    /// **この経路だけは確認を投函しない**（#1957。理由は `handle_external_drop` の doc）。
+    /// 投函して戻ると逆に「受理しなかった」と伝えた操作を後から実行することになり、ドラッグ元が
+    /// 拒否を見て一時データを片付けたり、利用者が引き直したりすると出所の消失や二重投入に
+    /// なる（PR#1963 のレビュー指摘）。ここが測るのは**戻り値が答えに追随すること**。
+    ///
+    /// **承諾側も測る**——常に偽を返す退行なら、断った側だけ見ていても緑のまま通る。投入の
+    /// 有無も併せて見るのは、戻り値だけでは「そもそも確認が出ていない」と区別が付かないため。
     #[test]
     fn a_refused_external_drop_confirmation_is_not_accepted() {
         use crate::presentation::components::specs::DropDestination;
         use crate::presentation::windows::window_state::FileOperationController;
-        use windows::Win32::Foundation::HWND;
 
-        for (answer, expected, why) in [
-            (false, false, "断ったらドロップは成立していない"),
-            (true, true, "承諾したら従来どおり受理する"),
+        for (answer, submitted, why) in [
+            (false, false, "断ったら転送は投入されない"),
+            (true, true, "承諾したら従来どおり投入する"),
         ] {
             let (mut state, _mgr, _section, _pins, _real) = pinned_reorder_tree();
             state.services.job_manager = Some(crate::application::job_manager::JobManager::new(
@@ -4673,21 +4625,29 @@ mod tests {
             state.services.dialog_service = dialogs.clone();
 
             let view = state.ui.tree_view_state.view.as_ref().unwrap().get_handle();
-            let handled = FileOperationController::handle_external_drop(
-                &mut state,
-                HWND(std::ptr::null_mut()),
-                vec![PathBuf::from("C:\\outside\\file.txt")],
-                DropDestination::View { view, x: 0, y: 5 },
-                false,
-                false,
-            );
+            let handled = crate::tests::modal_pump::with_modal_pump(&mut state, |_s, w| unsafe {
+                FileOperationController::handle_external_drop(
+                    w,
+                    vec![PathBuf::from(r"C:\outside\file.txt")],
+                    DropDestination::View { view, x: 0, y: 5 },
+                    false,
+                    false,
+                )
+            });
 
             assert_eq!(
                 dialogs.confirm_calls.lock().unwrap().len(),
                 1,
                 "確認ダイアログが出ていない（設定が届いていない）: {why}"
             );
-            assert_eq!(handled, expected, "{why}");
+            // **戻り値は答えに追随する**（#1957）。この経路だけ確認を投函せず同期で待つのは、
+            // 戻り値がそのままドラッグ元へ返す `DROPEFFECT` になるため。
+            assert_eq!(handled, submitted, "ドロップの引き受け: {why}");
+            assert_eq!(
+                !state.ui.pending_transfer_report.is_empty(),
+                submitted,
+                "投入の有無: {why}"
+            );
         }
     }
 

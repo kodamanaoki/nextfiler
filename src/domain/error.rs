@@ -590,7 +590,7 @@ pub enum AppError {
 }
 
 /// エラーの深刻度（回復可能性）。UI 側の通知経路（トースト vs モーダルダイアログ）を
-/// 決定する単一の基準として使う。`ErrorPresenter::notify` が本値で分岐する。
+/// 決定する単一の基準として使う。`ErrorPresenter::notify_parts` が本値で分岐する。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ErrorSeverity {
     /// ユーザー起因のキャンセル等、失敗ではない情報的通知。→ 情報トースト（非ブロッキング）。

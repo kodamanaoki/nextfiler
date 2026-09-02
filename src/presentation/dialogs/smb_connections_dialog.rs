@@ -312,7 +312,7 @@ impl DialogHandler for DialogState {
                         }
                         // このダイアログは独自 wndproc で WindowState / dialog_service / toast_manager を
                         // 持たず、かつ AppError を「接続に失敗しました: {…}」等の操作固有メッセージで包んで
-                        // modal 内表示する。汎用の ErrorPresenter::notify は適用せず、意図的に例外とする（#696）。
+                        // modal 内表示する。汎用の ErrorPresenter::post_notify は適用せず、意図的に例外とする（#696）。
                         Err(e) => {
                             DialogHelper::show_error_message(
                                 window,

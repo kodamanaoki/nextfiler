@@ -209,6 +209,18 @@ pub enum AppMessage {
     /// 再入した `wnd_proc` が `GWLP_USERDATA` から作る `&mut WindowState` と重なる。
     /// **中身を値へ写しても外側の可変参照は生きたまま**なので、写しでは閉じない。
     ShowModalDialog(ModalDialogKind),
+    /// `WindowState` を借用している最中に出したくなった通知（#1957）。
+    ///
+    /// [`ShowModalDialog`](Self::ShowModalDialog) と**同じ理由**で投函する。`MessageBoxW` は
+    /// 自前の `run_modal_loop` ではないが、OS の中で**投函済みの `AppMessage` を同じスレッドの
+    /// `wnd_proc` へ配送する**ので、借用の重なり方は変わらない。
+    ///
+    /// **戻り値を使わない側だけ**がここへ来る（確認は答えが続きを駆動するので
+    /// [`ModalDialogKind`] の各バリアントが受け持つ）。呼び出し元は答えを待たなくてよいので、
+    /// #1942 のような制御フローの作り直しにはならない——代わりに**通知が 1 メッセージ遅れて
+    /// 出る**。通知の直後に `return` するか関数末尾の口だけを移してあるので、順序が意味を
+    /// 持つ処理を跨がない。
+    NotifyUser(UserNotification),
     /// 同じ名前に複数の「開くアプリ」を割り当てた行に一致したので、どれで開くか選ばせる
     /// （#1919）。`X` / Enter / ダブルクリックと `V` の両方から届く。
     ///
@@ -316,6 +328,69 @@ pub enum AppMessage {
     IpcCommand(crate::infrastructure::single_instance::IpcCommand),
 }
 
+/// [`ModalDialogKind::CloudLoginConfirm`] が運ぶ要求（#1957）。
+///
+/// ツリー展開・アドレスバー・履歴・コマンドの 4 経路に散っていた「未認証 → 確認 → 印を
+/// 立てて `run_login`」の写しを 1 つの形へ寄せてある。**違うのは印だけ**なので、それを
+/// [`PendingAfterLogin`] で運び、確認と認証の起こし方は配送先の 1 か所に置く。
+pub struct CloudLoginRequest {
+    /// `AuthService` を引く鍵。投函前に引いた `Arc` を運ばない——モーダル中も `AppMessage` は
+    /// 配送されるので、閉じるまでに差し替わりうる。
+    pub auth_service: ServiceType,
+    /// [`AuthenticationOrchestrator::run_login`] へ渡す種別（＝結果通知の宛先）。
+    ///
+    /// [`auth_service`](Self::auth_service) と**別に持つ**。OneDrive Business は
+    /// `AuthService` を `OneDriveBusiness` の鍵で引きつつ、認証そのものは SharePoint として
+    /// 走らせる（`AppMessage::LoginSuccess(OneDriveBusiness)` は来ない、という
+    /// `app_messages.rs` 側の前提と対になっている）。
+    ///
+    /// [`AuthenticationOrchestrator::run_login`]: crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator::run_login
+    pub login_service: ServiceType,
+    /// 確認ダイアログの本文に出す名前。表示の単一ソース（`service_display_label`）か、
+    /// 経路が持っている固有名（"OneDrive Personal" など）。
+    pub label: String,
+    /// 認証ダイアログのログ名。`AuthenticationOrchestrator::run_login` が `'static` を要求する。
+    ///
+    /// [`service`](Self::service) から導けない——OneDrive Business は `ServiceType::SharePoint`
+    /// で認証しつつログ名は "SharePoint/OneDrive Business" になる、というように**経路が決める**。
+    pub log_name: &'static str,
+    /// 承諾されたときに立てる印。
+    pub pending: PendingAfterLogin,
+}
+
+/// ログインを承諾したときに立てる印（#1957）。
+///
+/// どれも「認証が通ったら続きをやる」ための予約で、立てる先は `tree_view_state`。認証は
+/// 別スレッドで走るので、続きは `AppMessage::LoginSuccess` を受けてから走る。
+pub enum PendingAfterLogin {
+    /// 何も立てない（ツリーのダミー子をそのまま残し、再展開で読み込む経路）。
+    None,
+    /// SharePoint のルートを認証後に展開し直す。
+    SharepointRootExpand,
+    /// 認証後に OneDrive の該当ルートへ移動する。
+    OneDrive(crate::presentation::windows::window_state::tree_view_state::OneDrivePending),
+    /// 認証後に指定のパスへ移動する（ID ベースのクラウドを直接開いた経路）。
+    CloudNav(crate::domain::virtual_path::VirtualPath),
+}
+
+/// [`AppMessage::NotifyUser`] が運ぶ通知（#1957）。
+///
+/// **文言は投函する側で解決済みにする。** `AppError` は `io::Error` を含むので `Clone` でも
+/// `Send` でもないが、`ErrorPresenter::localize` も `AppError::severity` も `WindowState` を
+/// 要らないので、借用を閉じる前にここまで落とせる。受信側で引き直さないのは
+/// [`ModalDialogKind::DuplicateName`] などと同じ作法——出すと決めた時点の中身をそのまま運ぶ。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserNotification {
+    pub title: String,
+    pub message: String,
+    /// `ErrorPresenter::notify_parts` と同じ経路選択に使う深刻度。
+    ///
+    /// `None` は**常にモーダル**（`DialogHelper::show_error_message` を直に呼んでいた口）。
+    /// `AppError` を持たない通知はトーストで済ませてよいかの判断材料が無いので、出し方を
+    /// 変えずに投函だけを挟む。
+    pub severity: Option<crate::domain::error::ErrorSeverity>,
+}
+
 /// [`AppMessage::ShowPopupMenu`] で開けるポップアップ（#1725）。
 ///
 /// どれも「押した時点の状態でメニューを組み、閉じた後に実行する」形で、コマンド id からは
@@ -351,6 +426,34 @@ pub enum ModalDialogKind {
     About,
     /// 通知履歴の一覧（#1411）。
     NotificationHistory,
+    /// 設定一式の書き出し / 読み込み（#1504, 投函は #1957）。
+    ///
+    /// `IFileDialog::Show` も OS の中で投函済みの `AppMessage` を配送するので、
+    /// `dispatch_commands!` の腕から直に開くと借用が重なる。**すぐ上の
+    /// [`Settings`](Self::Settings) は #1940 で投函へ倒したのに、この 2 つだけ残っていた**。
+    SettingsExport,
+    SettingsImport,
+    /// 終了確認（アドレスバー / 一覧の `Esc`, 投函は #1957）。
+    ///
+    /// `restore_focus_to_address_bar` は「いいえ」のときにアドレスバーへフォーカスを戻すか
+    /// ——`Esc` を押した場所で決まるので、投函の時点で確定させる。
+    ExitConfirm {
+        restore_focus_to_address_bar: bool,
+    },
+    /// 表示設定のサブツリー適用の確認（#485, 投函は #1957）。
+    ///
+    /// **対象は押した時点で確定させる**（`DuplicateName` と同じ作法）。モーダル中も
+    /// ナビゲーションは配送されるので、閉じた後にカレントを引き直すと別のフォルダーへ適用される。
+    ApplyViewPropsConfirm {
+        current: crate::domain::virtual_path::VirtualPath,
+        fs: std::sync::Arc<dyn crate::domain::FileSystem>,
+    },
+    /// 複数件をまとめて編集で開くときの確認（#1371 の受け皿, 投函は #1957）。
+    ///
+    /// 起動の計画は押した時点で確定済み。配送先は訊いて起動するだけで `WindowState` を要らない。
+    BulkEditConfirm {
+        plan: Box<crate::presentation::windows::window_state::file_execute_controller::EditPlan>,
+    },
     /// タグの管理（作成・改名・色変更・削除, #1317）。
     TagManage,
     /// タグの自動付与ルールの編集（#1455）。
@@ -398,6 +501,15 @@ pub enum ModalDialogKind {
         access_key_id: Option<String>,
         secure: Option<bool>,
     },
+    /// 未認証のクラウドサービスへのログイン確認（#1957）。
+    ///
+    /// `MessageBoxW` 1 枚だが、承諾されたら**印を立ててから**認証を起こすところまでが 1 組
+    /// なので、確認だけを切り出すと「はいと答えたのに続きが無い」形になる。配送先が
+    /// 借用を割って両方をやる。
+    ///
+    /// **未認証かどうかの判定は投函の前に残す**（#1942 の「門番と承認の判断は投函の前へ」）。
+    /// ここまで来たものは「訊くと決まったもの」で、配送先は訊いて続けるだけ。
+    CloudLoginConfirm(CloudLoginRequest),
     /// 接続管理（#1329）。
     ConnectionsManage,
     /// クラウドの登録先管理。
@@ -457,6 +569,42 @@ pub enum ModalDialogKind {
         fs: std::sync::Arc<dyn crate::domain::FileSystem>,
         /// 投入元のペイン。タグ追従（#1319）の出所をここから引く。
         pane_index: usize,
+    },
+    /// 複製をまとめて始めてよいかの確認（#1924, 投函は #1957）。
+    ///
+    /// 1 件は [`DuplicateName`](Self::DuplicateName) の名前入力が承認を兼ねるので、ここへ
+    /// 来るのは複数件だけ。承認を出す場所は `FileOperationController::confirm_duplicate` の
+    /// 1 か所のままで、**モーダルを回す枝だけ**が投函へ回る。
+    DuplicateConfirm {
+        items: Vec<crate::application::job_manager::DuplicateItem>,
+        dest_dir: std::path::PathBuf,
+        fs: std::sync::Arc<dyn crate::domain::FileSystem>,
+        pane_index: usize,
+    },
+    /// 実体の無いタグ付与を掃除してよいかの確認（#1319, 投函は #1957）。
+    ///
+    /// **走査の結果は投函の時点で確定させる**。件数がそのまま文言になるので、閉じた後に
+    /// 引き直すと「N 件消します」と答えた数と実際に消す数がずれる。
+    TagSweepConfirm {
+        changes: Vec<crate::application::tag_follow::TagKeyChange>,
+    },
+    /// コピー / 移動を始めてよいかの確認（#1484, 投函は #1957）。
+    ///
+    /// 転送の合流点（`submit_transfer_with_policy`, #1916）から投函する。門番——ルート・
+    /// 出所 FS・読み取り専用・宛先の妥当性——はすべて投函より前で済んでいて、ここに残って
+    /// いるのは「尋ねて、答えを投入につなぐ」ことだけ。
+    ///
+    /// **投函すると呼び出し元は `JobId` を得られない。** 貼り付けの後始末（#873 / #874）は
+    /// そのため控えを合流点へ預ける（`PasteFollowUp`）。
+    ///
+    /// **外部ドロップ（`IDropTarget::Drop`）はこのバリアントを使わない。** 戻り値がそのまま
+    /// ドラッグ元へ返す `DROPEFFECT` になるので、答えを待たずに戻ると「受理しなかった」と
+    /// 伝えた操作を後から実行することになる。あちらは `wnd_proc` の借用の内側に居ないので、
+    /// 借用を 3 区間へ割ってその場で訊く（`FileOperationController::handle_external_drop`）。
+    TransferConfirm {
+        request: Box<
+            crate::presentation::windows::window_state::file_operation_controller::TransferConfirmRequest,
+        >,
     },
     /// 1 ペインモードでのコピー / 移動先の入力（ダイアログの投函は #1942）。
     ///
@@ -581,15 +729,13 @@ pub fn post_app_message(hwnd: HWND, msg: AppMessage) -> bool {
 #[allow(clippy::result_large_err)]
 pub fn try_post_app_message(hwnd: HWND, msg: AppMessage) -> Result<(), AppMessage> {
     // テストは `HWND(null)` で回るのでモーダルの投函がここで落ちる。捕まえて配送まで回す
-    // （#1942、`crate::tests::modal_pump` のモジュールコメント）。捕まえるのはこの 1 バリアント
-    // だけで、他のメッセージは投函の成否も含めてこれまでどおり。足場が載っていなければ
+    // （#1942、`crate::tests::modal_pump` のモジュールコメント）。捕まえるのは `ShowModalDialog`
+    // と `NotifyUser`（#1957）の 2 つだけで、他のメッセージは投函の成否も含めてこれまでどおり。
+    // 足場が載っていなければ
     // `capture` は受け取った値をそのまま返すので、製品では下の `PostMessageW` へ落ちる。
-    let msg = match msg {
-        AppMessage::ShowModalDialog(kind) => match crate::tests::modal_pump::capture(kind) {
-            Ok(()) => return Ok(()),
-            Err(kind) => AppMessage::ShowModalDialog(kind),
-        },
-        other => other,
+    let msg = match crate::tests::modal_pump::capture(msg) {
+        Ok(()) => return Ok(()),
+        Err(msg) => msg,
     };
     let ptr = Box::into_raw(Box::new(msg));
     // SAFETY: ptr は直前の Box::into_raw で得た有効な非ヌルポインタ。

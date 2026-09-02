@@ -5,6 +5,12 @@
 //! 入口を足すたびに取りこぼしが再発する」（#1672）を避けるための形で、メニュー / キー・
 //! 内部 / 外部 D&D・貼り付け・登録フォルダー・#1412・#1904 の再試行は全部そこへ合流する。
 //!
+//! **合流点の「入口」と「投入」は別の関数**（#1957）。操作前の確認は `MessageBoxW` で、
+//! `&mut WindowState` を握ったまま出せなくなった（`tests/modal_dialog_borrow_test.rs`）ため
+//! 投函へ倒してある。門番は入口（`submit_transfer_with_policy`）に残り、投入は承認済みの側
+//! （`submit_confirmed_transfer`）にある——下の一覧が数えるのは**投入地点**なので、後者の
+//! 名前が載る。
+//!
 //! **同じ「合流点」でも、門番ごとに置き場所は違う。** 次の門番を足す人が探す先を間違えない
 //! よう、実装を読んで確かめた現状を書いておく:
 //!
@@ -108,15 +114,19 @@ const NON_TRANSFER_REQUESTS: [&str; 30] = [
 /// 先頭の 2 行が**合流点**で、残りが**合流点を通らない例外**。理由は各投入地点のコメントに
 /// 書いてあるので、ここには置かない（2 か所に書くと片方だけ古くなる）。
 const ALLOWED_SUBMISSIONS: [(&str, &str, &str); 8] = [
-    // 合流点（#1484）。利用者が起こすコピー / 移動はすべてここへ来る。
+    // 合流点（#1484）。利用者が起こすコピー / 移動はすべて `submit_transfer_with_policy` へ
+    // 来る。**投入だけは `submit_confirmed_transfer` にある**——操作前の確認が
+    // `MessageBoxW` で、投函して開くようになった（#1957）ので、「訊く前」と「承認済み」を
+    // 分けた。門番は `submit_transfer_with_policy` の側に残っていて、承認済みの側は 1 つも
+    // 持たない（複製 #1942 が `submit_duplicate` に投入だけを持つのと同じ形）。
     (
         "src/presentation/windows/window_state/file_operation_controller/operations.rs",
-        "submit_transfer_with_policy",
+        "submit_confirmed_transfer",
         "request_copy_items",
     ),
     (
         "src/presentation/windows/window_state/file_operation_controller/operations.rs",
-        "submit_transfer_with_policy",
+        "submit_confirmed_transfer",
         "request_move_items",
     ),
     // 例外（複製 #1427）。宛先がカレント固定の別コマンドで、運ぶのは `(sources, dest)` では
@@ -299,8 +309,9 @@ fn the_convergence_point_is_the_only_place_that_submits_a_plain_transfer() {
 
     assert_eq!(
         submitters,
-        BTreeSet::from(["submit_transfer_with_policy".to_string()]),
-        "素のコピー / 移動を投入するのは合流点 1 つだけ（Undo の戻し転送を除く）"
+        BTreeSet::from(["submit_confirmed_transfer".to_string()]),
+        "素のコピー / 移動を投入するのは合流点 1 つだけ（Undo の戻し転送を除く）。\
+         合流点の入口は `submit_transfer_with_policy` で、投入だけが承認済みの側にある（#1957）"
     );
 }
 

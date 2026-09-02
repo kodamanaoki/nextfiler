@@ -25,19 +25,17 @@ dispatch_commands! {
 
     menu::IDM_SETTINGS_EXPORT => {
         // 設定一式の書き出し（#1504）。設定ダイアログのパネルと同じ流れを共有する。
-        // `window` はメインウィンドウ＝ファイル選択ダイアログの親。
-        crate::presentation::dialogs::settings_transfer::run_export(window);
+        //
+        // **開くのは投函してから**（#1957）。`IFileSaveDialog::Show` も OS の中で投函済みの
+        // `AppMessage` を同じスレッドの `wnd_proc` へ配送するので、この腕が握っている
+        // `&mut WindowState` と重なる（すぐ上の `IDM_SETTINGS_OPEN` と同じ理由）。
+        Self::post_modal(window, ModalDialogKind::SettingsExport);
     }
 
     menu::IDM_SETTINGS_IMPORT => {
         // 設定一式の読み込み（#1504）。反映は読み込みが済んでから投函する
-        // （`settings_transfer::run_import` の doc 参照）。
-        if crate::presentation::dialogs::settings_transfer::run_import(window) {
-            crate::presentation::windows::main_window::app_message::post_app_message(
-                window,
-                crate::presentation::windows::main_window::app_message::AppMessage::SettingsImported,
-            );
-        }
+        // （`settings_transfer::run_import` の doc 参照）。開くこと自体も投函する（#1957）。
+        Self::post_modal(window, ModalDialogKind::SettingsImport);
     }
 
     menu::IDM_HELP_SHORTCUTS => {
@@ -348,6 +346,32 @@ impl ViewHandler {
         };
         // 区間 2。
         let _ = SettingsDialog::new(window, repo, folders, migemo).show(ui_font);
+    }
+
+    /// 設定一式を書き出す（[`ModalDialogKind::SettingsExport`] の配送先, #1957）。
+    ///
+    /// 借用は 1 区間も要らない——`run_export` は `HWND` しか見ない。
+    ///
+    /// # Safety
+    ///
+    /// `window` はメインウィンドウで、UI スレッドから呼ぶこと。
+    pub unsafe fn open_settings_export(window: HWND) {
+        crate::presentation::dialogs::settings_transfer::run_export(window);
+    }
+
+    /// 設定一式を読み込む（[`ModalDialogKind::SettingsImport`] の配送先, #1957）。
+    ///
+    /// 反映（[`AppMessage::SettingsImported`]）は読み込みが済んでから投函する
+    /// （`settings_transfer::run_import` の doc 参照）。**ここでの投函はモーダルを閉じた後**
+    /// なので、借用は 1 つも生きていない。
+    ///
+    /// # Safety
+    ///
+    /// `window` はメインウィンドウで、UI スレッドから呼ぶこと。
+    pub unsafe fn open_settings_import(window: HWND) {
+        if crate::presentation::dialogs::settings_transfer::run_import(window) {
+            post_app_message(window, AppMessage::SettingsImported);
+        }
     }
 
     /// ショートカット一覧を開く（[`ModalDialogKind::ShortcutHelp`] の配送先）。

@@ -255,7 +255,7 @@ impl NetworkHandler {
                 NavigationController::navigate_to_path(state, window, active_idx, vpath, None);
             }
             // SMB 接続失敗は AppError を「接続に失敗しました: {…}」という操作固有メッセージで包み、
-            // 認証失敗時は入力ダイアログを再表示して再入力を促す特殊フロー。汎用の ErrorPresenter::notify
+            // 認証失敗時は入力ダイアログを再表示して再入力を促す特殊フロー。汎用の ErrorPresenter::post_notify
             // では操作文脈と再入力導線を表現できないため、意図的に notify を経由しない例外とする（#696）。
             Err(crate::domain::error::AppError::SmbAuthError { .. }) => {
                 DialogHelper::show_error_message(
@@ -549,15 +549,13 @@ impl NetworkHandler {
             }
 
             // Bring-your-own credentials: client_id / client_secret 未登録ならログインを始めず案内する。
-            // 通知は AppError::CredentialsNotConfigured を唯一の写像源として ErrorPresenter::notify へ寄せる（#696）。
+            // 通知は AppError::CredentialsNotConfigured を唯一の写像源として ErrorPresenter::post_notify へ寄せる（#696）。
             if !auth.credentials_ready() {
                 let err = crate::domain::error::AppError::CredentialsNotConfigured(
                     "Google Drive".to_string(),
                 );
-                crate::presentation::error_notification::ErrorPresenter::notify(
-                    state.services.dialog_service.as_ref(),
-                    state.ui.toast_manager.as_mut(),
-                    Some(window),
+                crate::presentation::error_notification::ErrorPresenter::post_notify(
+                    window,
                     &crate::fl!("cloud-google-drive-credentials-title"),
                     &err,
                 );
@@ -682,14 +680,12 @@ impl NetworkHandler {
             }
 
             // Bring-your-own credentials: client_id / client_secret 未登録ならログインを始めず案内する。
-            // 通知は AppError::CredentialsNotConfigured を唯一の写像源として ErrorPresenter::notify へ寄せる（#696）。
+            // 通知は AppError::CredentialsNotConfigured を唯一の写像源として ErrorPresenter::post_notify へ寄せる（#696）。
             if !auth.credentials_ready() {
                 let err =
                     crate::domain::error::AppError::CredentialsNotConfigured("Box".to_string());
-                crate::presentation::error_notification::ErrorPresenter::notify(
-                    state.services.dialog_service.as_ref(),
-                    state.ui.toast_manager.as_mut(),
-                    Some(window),
+                crate::presentation::error_notification::ErrorPresenter::post_notify(
+                    window,
                     &crate::fl!("cloud-box-credentials-title"),
                     &err,
                 );

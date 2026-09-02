@@ -22,6 +22,9 @@ use crate::presentation::itemviews::item_list_view::{
     ILVN_RENAME_COMMIT, ILVN_TREE_EXPANSION_CHANGED, ILVN_TREE_MODIFIER_CLICK,
     ILVN_TREE_SELECTION_CHANGED, ILVN_VIEWPORT_CHANGED,
 };
+use crate::presentation::windows::main_window::app_message::{
+    CloudLoginRequest, PendingAfterLogin,
+};
 use crate::presentation::windows::window_state::tree_controller::{
     ONEDRIVE_BUSINESS_PATH, ONEDRIVE_PERSONAL_PATH,
 };
@@ -316,121 +319,78 @@ pub(crate) enum LoginTarget {
     OneDriveBusiness,
 }
 
-/// SharePoint / OneDrive の各ルートで未ログインならログイン確認ダイアログを表示し、確認時は
-/// ログインフローを起動する。
+/// SharePoint / OneDrive の各ルートで未ログインならログイン確認ダイアログを**投函**し、確認時は
+/// ログインフローを起動する（#1957）。
+///
+/// 訊くかどうかの門番（未認証か）はここに残し、訊く以降は
+/// [`AuthenticationOrchestrator::confirm_and_login`] が受け持つ。`MessageBoxW` も OS の中で
+/// 投函済みの `AppMessage` を同じスレッドの `wnd_proc` へ配送するので、`&mut WindowState` を
+/// 握ったまま出すと排他参照が重なる。
 pub(crate) fn confirm_login_if_needed(
-    state: &mut WindowState,
+    state: &WindowState,
     window: windows::Win32::Foundation::HWND,
     target: LoginTarget,
 ) {
     use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
 
-    let font = state.ui.theme_state.h_font.unwrap_or_default().0 as isize;
-    let hwnd_raw = window.0 as isize;
+    let request = login_request(target);
+    let authed = state
+        .services
+        .auth_services
+        .get(request.auth_service)
+        .as_ref()
+        .and_then(|a| a.is_authenticated().ok())
+        .unwrap_or(false);
+    if authed {
+        return;
+    }
+    AuthenticationOrchestrator::post_login_confirm(window, request);
+}
 
+/// [`LoginTarget`] からログイン確認の要求を組む（#1957）。
+///
+/// **`auth_service` と `login_service` が食い違うのは OneDrive Business だけ**——`AuthService`
+/// は `OneDriveBusiness` の鍵で引き、認証そのものは SharePoint として走らせる（`AppMessage::
+/// LoginSuccess(OneDriveBusiness)` は来ない、という `app_messages.rs` 側の前提と対）。
+/// 引数の並びで取り違えても型では落ちないので、対応は
+/// [`the_login_request_keeps_the_business_split`] が直に固定する。
+///
+/// [`the_login_request_keeps_the_business_split`]: tests::the_login_request_keeps_the_business_split
+fn login_request(target: LoginTarget) -> CloudLoginRequest {
     match target {
-        LoginTarget::SharePointRoot => {
-            let is_authed = state
-                .services
-                .auth_services
-                .get(ServiceType::SharePoint)
-                .as_ref()
-                .and_then(|a| a.is_authenticated().ok())
-                .unwrap_or(false);
-            if is_authed {
-                return;
-            }
-            let confirmed =
-                crate::presentation::dialogs::dialog_helper::DialogHelper::show_login_confirm(
-                    window,
-                    "SharePoint",
-                );
-            if confirmed
-                && let Some(auth) = state.services.auth_services.get(ServiceType::SharePoint)
-            {
-                state.ui.tree_view_state.pending_sharepoint_root_expand = true;
-                AuthenticationOrchestrator::run_login(
-                    hwnd_raw,
-                    font,
-                    auth,
-                    "SharePoint/OneDrive Business",
-                    ServiceType::SharePoint,
-                );
-            }
-        }
-        LoginTarget::OneDrivePersonal => {
-            let is_authed = state
-                .services
-                .auth_services
-                .get(ServiceType::OneDrivePersonal)
-                .as_ref()
-                .and_then(|a| a.is_authenticated().ok())
-                .unwrap_or(false);
-            if is_authed {
-                return;
-            }
-            let confirmed =
-                crate::presentation::dialogs::dialog_helper::DialogHelper::show_login_confirm(
-                    window,
-                    "OneDrive Personal",
-                );
-            if confirmed
-                && let Some(auth) = state
-                    .services
-                    .auth_services
-                    .get(ServiceType::OneDrivePersonal)
-            {
-                state.ui.tree_view_state.pending_onedrive_nav = Some(OneDrivePending::Personal);
-                AuthenticationOrchestrator::run_login(
-                    hwnd_raw,
-                    font,
-                    auth,
-                    "OneDrive Personal",
-                    ServiceType::OneDrivePersonal,
-                );
-            }
-        }
-        LoginTarget::OneDriveBusiness => {
-            let is_authed = state
-                .services
-                .auth_services
-                .get(ServiceType::OneDriveBusiness)
-                .as_ref()
-                .and_then(|a| a.is_authenticated().ok())
-                .unwrap_or(false);
-            if is_authed {
-                return;
-            }
-            let confirmed =
-                crate::presentation::dialogs::dialog_helper::DialogHelper::show_login_confirm(
-                    window,
-                    "OneDrive Business",
-                );
-            if confirmed
-                && let Some(auth) = state
-                    .services
-                    .auth_services
-                    .get(ServiceType::OneDriveBusiness)
-            {
-                state.ui.tree_view_state.pending_onedrive_nav = Some(OneDrivePending::Business);
-                AuthenticationOrchestrator::run_login(
-                    hwnd_raw,
-                    font,
-                    auth,
-                    "SharePoint/OneDrive Business",
-                    ServiceType::SharePoint,
-                );
-            }
-        }
+        LoginTarget::SharePointRoot => CloudLoginRequest {
+            auth_service: ServiceType::SharePoint,
+            login_service: ServiceType::SharePoint,
+            label: "SharePoint".to_string(),
+            log_name: "SharePoint/OneDrive Business",
+            pending: PendingAfterLogin::SharepointRootExpand,
+        },
+        LoginTarget::OneDrivePersonal => CloudLoginRequest {
+            auth_service: ServiceType::OneDrivePersonal,
+            login_service: ServiceType::OneDrivePersonal,
+            label: "OneDrive Personal".to_string(),
+            log_name: "OneDrive Personal",
+            pending: PendingAfterLogin::OneDrive(OneDrivePending::Personal),
+        },
+        LoginTarget::OneDriveBusiness => CloudLoginRequest {
+            auth_service: ServiceType::OneDriveBusiness,
+            login_service: ServiceType::SharePoint,
+            label: "OneDrive Business".to_string(),
+            log_name: "SharePoint/OneDrive Business",
+            pending: PendingAfterLogin::OneDrive(OneDrivePending::Business),
+        },
     }
 }
 
-/// Dropbox ルートで未ログインならログイン確認を表示し、確認時はログインフローを起動する。
+/// Dropbox ルートで未ログインならログイン確認を投函し、確認時はログインフローを起動する。
 /// 未ログイン（ナビゲートすべきでない）なら `true` を返す。
 pub(crate) fn confirm_dropbox_login_if_needed(
-    state: &mut WindowState,
+    state: &WindowState,
     window: windows::Win32::Foundation::HWND,
 ) -> bool {
+    use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
+    use crate::presentation::windows::main_window::app_message::PendingAfterLogin;
+
     let is_authed = state
         .services
         .auth_services
@@ -441,72 +401,68 @@ pub(crate) fn confirm_dropbox_login_if_needed(
     if is_authed {
         return false;
     }
-    let confirmed = crate::presentation::dialogs::dialog_helper::DialogHelper::show_login_confirm(
-        window, "Dropbox",
+    AuthenticationOrchestrator::post_login_confirm(
+        window,
+        CloudLoginRequest {
+            auth_service: ServiceType::Dropbox,
+            login_service: ServiceType::Dropbox,
+            label: "Dropbox".to_string(),
+            log_name: "Dropbox",
+            pending: PendingAfterLogin::None,
+        },
     );
-    if confirmed && let Some(auth) = state.services.auth_services.get(ServiceType::Dropbox) {
-        use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
-        AuthenticationOrchestrator::run_login(
-            window.0 as isize,
-            state.ui.theme_state.h_font.unwrap_or_default().0 as isize,
-            auth,
-            "Dropbox",
-            ServiceType::Dropbox,
-        );
-    }
     true
 }
 
-/// Google Drive ルートで未ログインならログイン確認を表示し、確認時はログインフローを起動する。
+/// Google Drive ルートで未ログインならログイン確認を投函し、確認時はログインフローを起動する。
 /// 未ログイン（ナビゲートすべきでない）なら `true` を返す。展開時 (`populate_tree_children`) の
 /// 挙動と揃えるため、未ログイン判定は `cloud_fs.google_drive()` の有無で行う。
 pub(crate) fn confirm_google_drive_login_if_needed(
-    state: &mut WindowState,
+    state: &WindowState,
     window: windows::Win32::Foundation::HWND,
 ) -> bool {
+    use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
+    use crate::presentation::windows::main_window::app_message::PendingAfterLogin;
+
     if state.services.cloud_fs.google_drive().is_some() {
         return false;
     }
-    let confirmed = crate::presentation::dialogs::dialog_helper::DialogHelper::show_login_confirm(
+    AuthenticationOrchestrator::post_login_confirm(
         window,
-        "Google Drive",
+        CloudLoginRequest {
+            auth_service: ServiceType::GoogleDrive,
+            login_service: ServiceType::GoogleDrive,
+            label: "Google Drive".to_string(),
+            log_name: "Google Drive",
+            pending: PendingAfterLogin::None,
+        },
     );
-    if confirmed && let Some(auth) = state.services.auth_services.get(ServiceType::GoogleDrive) {
-        use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
-        AuthenticationOrchestrator::run_login(
-            window.0 as isize,
-            state.ui.theme_state.h_font.unwrap_or_default().0 as isize,
-            auth,
-            "Google Drive",
-            ServiceType::GoogleDrive,
-        );
-    }
     true
 }
 
-/// Box ルートで未ログインならログイン確認を表示し、確認時はログインフローを起動する。
+/// Box ルートで未ログインならログイン確認を投函し、確認時はログインフローを起動する。
 /// 未ログイン（ナビゲートすべきでない）なら `true` を返す。展開時 (`populate_tree_children`) の
 /// 挙動と揃えるため、未ログイン判定は `cloud_fs.box_storage()` の有無で行う。
 pub(crate) fn confirm_box_login_if_needed(
-    state: &mut WindowState,
+    state: &WindowState,
     window: windows::Win32::Foundation::HWND,
 ) -> bool {
+    use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
+    use crate::presentation::windows::main_window::app_message::PendingAfterLogin;
+
     if state.services.cloud_fs.box_storage().is_some() {
         return false;
     }
-    let confirmed = crate::presentation::dialogs::dialog_helper::DialogHelper::show_login_confirm(
-        window, "Box",
+    AuthenticationOrchestrator::post_login_confirm(
+        window,
+        CloudLoginRequest {
+            auth_service: ServiceType::Box,
+            login_service: ServiceType::Box,
+            label: "Box".to_string(),
+            log_name: "Box",
+            pending: PendingAfterLogin::None,
+        },
     );
-    if confirmed && let Some(auth) = state.services.auth_services.get(ServiceType::Box) {
-        use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
-        AuthenticationOrchestrator::run_login(
-            window.0 as isize,
-            state.ui.theme_state.h_font.unwrap_or_default().0 as isize,
-            auth,
-            "Box",
-            ServiceType::Box,
-        );
-    }
     true
 }
 
@@ -519,6 +475,56 @@ mod tests {
     use crate::tests::mocks::MockTreeView;
     use std::path::PathBuf;
     use windows::Win32::Foundation::HWND;
+
+    /// ログイン確認の要求で、**`AuthService` を引く鍵と認証を走らせる種別が別**であることを
+    /// 固定する（#1957）。
+    ///
+    /// 食い違うのは OneDrive Business だけ——`AuthService` は `OneDriveBusiness` の鍵で引き、
+    /// 認証そのものは SharePoint として走る。どちらも `ServiceType` なので、
+    /// [`login_request`] の 2 つを取り違えても**型では落ちない**。取り違えると
+    /// `AppMessage::LoginSuccess(OneDriveBusiness)` が飛び、`app_messages.rs` の
+    /// 「SharePoint のログインが Business を兼ねる」前提が崩れて、承諾したのに何も開かない。
+    ///
+    /// ラベル（ダイアログ本文）とログ名も**別物**なので併せて見る。SharePoint ルートは
+    /// 「SharePoint」と訊きながらログ名は "SharePoint/OneDrive Business" である。
+    #[test]
+    fn the_login_request_keeps_the_business_split() {
+        let sp = login_request(LoginTarget::SharePointRoot);
+        assert_eq!(sp.auth_service, ServiceType::SharePoint);
+        assert_eq!(sp.login_service, ServiceType::SharePoint);
+        assert_eq!(sp.label, "SharePoint");
+        assert_eq!(sp.log_name, "SharePoint/OneDrive Business");
+        assert!(matches!(
+            sp.pending,
+            PendingAfterLogin::SharepointRootExpand
+        ));
+
+        let personal = login_request(LoginTarget::OneDrivePersonal);
+        assert_eq!(personal.auth_service, ServiceType::OneDrivePersonal);
+        assert_eq!(personal.login_service, ServiceType::OneDrivePersonal);
+        assert_eq!(personal.label, "OneDrive Personal");
+        assert!(matches!(
+            personal.pending,
+            PendingAfterLogin::OneDrive(OneDrivePending::Personal)
+        ));
+
+        let business = login_request(LoginTarget::OneDriveBusiness);
+        assert_eq!(
+            business.auth_service,
+            ServiceType::OneDriveBusiness,
+            "`AuthService` は Business の鍵で引く"
+        );
+        assert_eq!(
+            business.login_service,
+            ServiceType::SharePoint,
+            "認証は SharePoint として走らせる（`LoginSuccess(OneDriveBusiness)` は来ない）"
+        );
+        assert_eq!(business.label, "OneDrive Business");
+        assert!(matches!(
+            business.pending,
+            PendingAfterLogin::OneDrive(OneDrivePending::Business)
+        ));
+    }
 
     /// ノード 0 = `C:\dir` のツリーを据え、中クリックの保留値を仕込む。
     fn setup(pending: Option<usize>) -> WindowState {

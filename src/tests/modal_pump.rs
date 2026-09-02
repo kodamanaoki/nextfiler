@@ -39,9 +39,21 @@
 //!
 //! # 効く範囲
 //!
-//! 捕まえるのは [`AppMessage::ShowModalDialog`] **だけ**。他のメッセージはこれまでどおり
-//! `PostMessageW` へ流す（`HWND(null)` なら失敗して落ちる）ので、投函の成否を見ている側の
-//! 挙動は変わらない。
+//! 捕まえるのは [`AppMessage::ShowModalDialog`] と [`AppMessage::NotifyUser`]（#1957）の
+//! **2 つだけ**。他のメッセージはこれまでどおり `PostMessageW` へ流す（`HWND(null)` なら
+//! 失敗して落ちる）ので、投函の成否を見ている側の挙動は変わらない。
+//!
+//! # 回してよい投函／いけない投函
+//!
+//! 配送先は**製品のものがそのまま走る**。差し替えられるのは `DialogService` を通るものだけ
+//! （`MockDialogService` が答えを返す）で、それ以外——生の `MessageBoxW`・`IFileDialog`・
+//! 自前のウィンドウを作るダイアログ——は**本物の窓が出る**。テストから回すと CI で人が
+//! 閉じるまで止まる（#1922 と同じ事故）。
+//!
+//! **どちらかは [`cannot_pump`] の網羅 `match` が決める**（散文の注意書きでは守れない。
+//! 回せない側を回すと [`drain`] が panic するので、ハングではなく赤で気づける）。
+//! 回せない配送先を通る入口は、投函の材料を組む純関数の側で固定すること
+//! （`treeview_notify_handler::tests::the_login_request_keeps_the_business_split` がその形）。
 //!
 //! [`popup_host::state_of`]: crate::presentation::windows::window_state::popup_host::state_of
 //! [`AppMessage::ShowModalDialog`]: crate::presentation::windows::main_window::app_message::AppMessage::ShowModalDialog
@@ -51,20 +63,20 @@ use std::cell::{Cell, RefCell};
 
 use windows::Win32::Foundation::HWND;
 
-use crate::presentation::windows::main_window::app_message::ModalDialogKind;
+use crate::presentation::windows::main_window::app_message::{AppMessage, ModalDialogKind};
 use crate::presentation::windows::window_state::WindowState;
 
 thread_local! {
     /// [`with_modal_pump`] が載せた `WindowState`。載っていない間は null で、そのときは
     /// `state_of` も `post_app_message` も製品の経路のままになる。
     static STATE: Cell<*mut WindowState> = const { Cell::new(std::ptr::null_mut()) };
-    /// 捕まえた `ShowModalDialog` のキュー。
-    static PENDING: RefCell<Vec<ModalDialogKind>> = const { RefCell::new(Vec::new()) };
+    /// 捕まえた投函のキュー。
+    static PENDING: RefCell<Vec<AppMessage>> = const { RefCell::new(Vec::new()) };
 }
 
 /// 配送を 1 回の [`with_modal_pump`] で回す上限。
 ///
-/// 配送先がまた `ShowModalDialog` を投函する形（確認 → 実行のように 2 段になるもの）が
+/// 配送先がまた投函する形（確認 → 実行のように 2 段になるもの）が
 /// あるので 1 巡では足りない。無限ループはテストが固まって原因が読めなくなるため、
 /// 越えたら panic する。
 const MAX_ROUNDS: usize = 8;
@@ -77,23 +89,28 @@ pub fn installed_state() -> Option<*mut WindowState> {
     (!ptr.is_null()).then_some(ptr)
 }
 
-/// `ShowModalDialog` を捕まえる。載っていなければ**そのまま返す**（呼び出し元が製品の経路へ
+/// 捕まえる対象の投函（`ShowModalDialog` / `NotifyUser`）を捕まえる。対象外か、足場が載って
+/// いなければ**そのまま返す**（呼び出し元が製品の経路へ
 /// 流し直せるよう、値を落とさない）。
 ///
 /// `post_app_message` がこれを先に見る。
-// `ModalDialogKind` は大きい（バリアントが対象や FS を抱える）が、`Box` に包むと
+// `AppMessage` は大きい（バリアントが対象や FS を抱える）が、`Box` に包むと
 // 捕まえない側——製品の経路——に余分な確保が 1 つ増える。返すのは「投函しなかった元の値」
 // なので、そのまま渡して呼び出し元が `PostMessageW` へ流す。
 #[allow(clippy::result_large_err)]
-pub fn capture(kind: ModalDialogKind) -> Result<(), ModalDialogKind> {
-    if installed_state().is_none() {
-        return Err(kind);
+pub fn capture(msg: AppMessage) -> Result<(), AppMessage> {
+    if !matches!(
+        msg,
+        AppMessage::ShowModalDialog(_) | AppMessage::NotifyUser(_)
+    ) || installed_state().is_none()
+    {
+        return Err(msg);
     }
-    PENDING.with(|q| q.borrow_mut().push(kind));
+    PENDING.with(|q| q.borrow_mut().push(msg));
     Ok(())
 }
 
-/// `state` を載せて `f` を呼び、そこで投函された `ShowModalDialog` を配送先へ流す。
+/// `state` を載せて `f` を呼び、そこで投函されたモーダル / 通知を配送先へ流す。
 ///
 /// テストからはこう使う——`f` は**これまでどおりの入口の呼び出し**で、投函されたモーダルは
 /// 戻る前に配送まで済む:
@@ -142,22 +159,107 @@ pub fn with_modal_pump<R>(
     }
 }
 
-/// 溜まった `ShowModalDialog` を、新しく積まれなくなるまで配送する。
+/// この配送先を足場から回せないなら、そのバリアント名を返す（#1957）。
+///
+/// 回せるのは**ダイアログを `DialogService` 越しに開くもの**だけ。テストでは
+/// `MockDialogService` が答えを返すので窓は出ない。生の `MessageBoxW`・`IFileDialog::Show`・
+/// 自前のウィンドウを作るダイアログは、足場から回すと**本物が出て CI が人の操作待ちで
+/// 止まる**（#1922 と同型の事故）。
+///
+/// **網羅 `match` にしてあるのは、バリアントを足した人にどちら側かを決めさせるため。**
+/// 一覧から漏らすと、次に入口を `with_modal_pump` で包んだ人が「テストが返ってこない」で
+/// 気づくことになる——散文の注意書きでは守れない。
+fn cannot_pump(kind: &ModalDialogKind) -> Option<&'static str> {
+    use ModalDialogKind as K;
+    match kind {
+        // --- `DialogService` 越し（モックが答える）。回してよい。---
+        K::ExitConfirm { .. }
+        | K::ApplyViewPropsConfirm { .. }
+        | K::BulkEditConfirm { .. }
+        | K::TransferConfirm { .. }
+        | K::DuplicateConfirm { .. }
+        | K::DeleteConfirm { .. }
+        | K::DuplicateName { .. }
+        | K::DuplicateResult { .. }
+        | K::TransferDestination { .. }
+        | K::TransferToRegisteredFolder { .. }
+        | K::RegisteredFolders
+        | K::RenameItem { .. }
+        | K::BatchRename { .. }
+        | K::CreateDir { .. }
+        | K::Compress { .. }
+        | K::Extract { .. }
+        | K::Split { .. }
+        | K::Join { .. }
+        | K::ArchivePassword { .. }
+        | K::SyncPreview { .. }
+        | K::FileVerify { .. }
+        | K::FolderCompare => None,
+
+        // --- 生の `MessageBoxW`（#1957 で投函へ倒した 2 つ）。---
+        K::CloudLoginConfirm(_) => Some("CloudLoginConfirm"),
+        K::TagSweepConfirm { .. } => Some("TagSweepConfirm"),
+
+        // --- `IFileDialog::Show`（#1957）。---
+        K::SettingsExport => Some("SettingsExport"),
+        K::SettingsImport => Some("SettingsImport"),
+
+        // --- 自前のウィンドウを作るダイアログ（`run_modal_loop` を持つ側）。---
+        K::Settings => Some("Settings"),
+        K::ShortcutHelp => Some("ShortcutHelp"),
+        K::About => Some("About"),
+        K::NotificationHistory => Some("NotificationHistory"),
+        K::TagManage => Some("TagManage"),
+        K::TagRules => Some("TagRules"),
+        K::GoTo => Some("GoTo"),
+        K::SmbConnect { .. } => Some("SmbConnect"),
+        K::SmbConnections => Some("SmbConnections"),
+        K::SftpConnect { .. } => Some("SftpConnect"),
+        K::FtpConnect { .. } => Some("FtpConnect"),
+        K::WebDavConnect { .. } => Some("WebDavConnect"),
+        K::S3Connect { .. } => Some("S3Connect"),
+        K::ConnectionsManage => Some("ConnectionsManage"),
+        K::CloudManage => Some("CloudManage"),
+        K::SharepointSite => Some("SharepointSite"),
+        K::TransferReport { .. } => Some("TransferReport"),
+        K::AttributeChange { .. } => Some("AttributeChange"),
+        K::TimestampChange { .. } => Some("TimestampChange"),
+    }
+}
+
+/// 溜まった投函を、新しく積まれなくなるまで配送する。
 fn drain(window: HWND, state_ptr: *mut WindowState) {
     for _ in 0..MAX_ROUNDS {
-        let batch: Vec<ModalDialogKind> = PENDING.with(|q| std::mem::take(&mut *q.borrow_mut()));
+        let batch: Vec<AppMessage> = PENDING.with(|q| std::mem::take(&mut *q.borrow_mut()));
         if batch.is_empty() {
             return;
         }
-        for kind in batch {
+        for msg in batch {
             // SAFETY: `state_ptr` は `with_modal_pump` が受け取った `&mut WindowState` 由来で、
             // この呼び出しの間だけ有効。配送先は製品と同じく借用を自分で細切れに持つ。
             unsafe {
-                crate::presentation::windows::main_window::app_messages::open_modal_dialog(
-                    window, state_ptr, kind,
-                );
+                use crate::presentation::windows::main_window::app_messages;
+                match msg {
+                    AppMessage::ShowModalDialog(kind) => {
+                        if let Some(name) = cannot_pump(&kind) {
+                            panic!(
+                                "`ModalDialogKind::{name}` は `with_modal_pump` で回せない。\
+                                 配送先が本物の窓（生の `MessageBoxW` / `IFileDialog` / 自前の\
+                                 ダイアログ）を出すので、回すとテストが人の操作待ちで止まる。\
+                                 投函の材料を組む純関数の側で固定すること\
+                                 （`treeview_notify_handler::tests::the_login_request_keeps_the_business_split`\
+                                 がその形）"
+                            );
+                        }
+                        app_messages::open_modal_dialog(window, state_ptr, kind)
+                    }
+                    AppMessage::NotifyUser(notification) => {
+                        app_messages::notify_user(window, state_ptr, notification)
+                    }
+                    _ => unreachable!("`capture` が受け付けないバリアントがキューに入っている"),
+                }
             }
         }
     }
-    panic!("`ShowModalDialog` の配送が {MAX_ROUNDS} 巡で終わらない。配送先が投函を繰り返している");
+    panic!("投函の配送が {MAX_ROUNDS} 巡で終わらない。配送先が投函を繰り返している");
 }

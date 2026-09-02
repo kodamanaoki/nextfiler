@@ -125,21 +125,20 @@ impl ControlEventHandler {
                             .get(ServiceType::GoogleDrive)
                             .is_some()
                     {
-                        use crate::presentation::dialogs::dialog_helper::DialogHelper;
-                        if DialogHelper::show_login_confirm(window, "Google Drive")
-                            && let Some(auth) =
-                                state.services.auth_services.get(ServiceType::GoogleDrive)
-                        {
-                            state.ui.tree_view_state.pending_cloud_nav = Some(vpath);
-                            use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
-                            AuthenticationOrchestrator::run_login(
-                                window.0 as isize,
-                                state.ui.theme_state.h_font.unwrap_or_default().0 as isize,
-                                auth,
-                                "Google Drive",
-                                ServiceType::GoogleDrive,
-                            );
-                        }
+                        use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
+                        use crate::presentation::windows::main_window::app_message::{
+                            CloudLoginRequest, PendingAfterLogin,
+                        };
+                        AuthenticationOrchestrator::post_login_confirm(
+                            window,
+                            CloudLoginRequest {
+                                auth_service: ServiceType::GoogleDrive,
+                                login_service: ServiceType::GoogleDrive,
+                                label: "Google Drive".to_string(),
+                                log_name: "Google Drive",
+                                pending: PendingAfterLogin::CloudNav(vpath),
+                            },
+                        );
                         return Some(LRESULT(0));
                     }
 
@@ -148,20 +147,20 @@ impl ControlEventHandler {
                         && state.services.cloud_fs.box_storage().is_none()
                         && state.services.auth_services.get(ServiceType::Box).is_some()
                     {
-                        use crate::presentation::dialogs::dialog_helper::DialogHelper;
-                        if DialogHelper::show_login_confirm(window, "Box")
-                            && let Some(auth) = state.services.auth_services.get(ServiceType::Box)
-                        {
-                            state.ui.tree_view_state.pending_cloud_nav = Some(vpath);
-                            use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
-                            AuthenticationOrchestrator::run_login(
-                                window.0 as isize,
-                                state.ui.theme_state.h_font.unwrap_or_default().0 as isize,
-                                auth,
-                                "Box",
-                                ServiceType::Box,
-                            );
-                        }
+                        use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
+                        use crate::presentation::windows::main_window::app_message::{
+                            CloudLoginRequest, PendingAfterLogin,
+                        };
+                        AuthenticationOrchestrator::post_login_confirm(
+                            window,
+                            CloudLoginRequest {
+                                auth_service: ServiceType::Box,
+                                login_service: ServiceType::Box,
+                                label: "Box".to_string(),
+                                log_name: "Box",
+                                pending: PendingAfterLogin::CloudNav(vpath),
+                            },
+                        );
                         return Some(LRESULT(0));
                     }
 

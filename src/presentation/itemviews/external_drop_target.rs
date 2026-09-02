@@ -441,14 +441,22 @@ impl IDropTarget_Impl for ExternalDropTarget_Impl {
         // move でも本ジョブが copy+delete を行うため、ソースへは COPY を返してソースアプリ側の
         // 削除を抑止する（非同期転送と source 削除の競合・二重削除を防ぐ）。
         let paths = std::mem::take(&mut *self.paths.borrow_mut());
+        // **`with_state` の外で呼ぶ**（#1957）。操作前の確認（#1484）が要るとき、この経路だけは
+        // 投函せず同期で訊く——戻り値がそのままドラッグ元へ返す `DROPEFFECT` になるので、
+        // 答えを待たずに戻ると「受理しなかった」と伝えた操作を後から実行することになる。
+        // 借用の区間割りは `handle_external_drop` が自分で持つ（`show_drop_menu` を borrow の
+        // 外で呼んでいるのと同じ形）。
         let submitted = match (modifiers, target) {
-            (Some((ctrl, shift)), Some(target)) if !paths.is_empty() => self
-                .with_state(|parent, state| {
-                    FileOperationController::handle_external_drop(
-                        state, parent, paths, target, ctrl, shift,
-                    )
-                })
-                .unwrap_or(false),
+            (Some((ctrl, shift)), Some(target)) if !paths.is_empty() => {
+                match unsafe { GetParent(self.surface.hwnd()) } {
+                    Ok(parent) => unsafe {
+                        FileOperationController::handle_external_drop(
+                            parent, paths, target, ctrl, shift,
+                        )
+                    },
+                    Err(_) => false,
+                }
+            }
             _ => false,
         };
 

@@ -231,10 +231,10 @@ impl OmnibarController {
                     && state.services.cloud_fs.fs_for_service(service).is_none()
                     && state.services.auth_services.get(service).is_some()
                 {
-                    TreeController::confirm_and_run_login(state, window, service);
+                    TreeController::confirm_and_run_login(window, service);
                     return;
                 }
-                Self::notify_error(state, window, &error);
+                Self::notify_error(window, &error);
                 return;
             }
         };
@@ -337,7 +337,7 @@ impl OmnibarController {
             Ok(dirs) => dirs,
             Err(crate::domain::error::AppError::OperationCancelled) => return None,
             Err(error) => {
-                Self::notify_error(state, window, &error);
+                Self::notify_error(window, &error);
                 return None;
             }
         };
@@ -528,15 +528,9 @@ impl OmnibarController {
     }
 
     /// 失敗を severity どおりの経路（トースト / モーダル）で知らせる。
-    fn notify_error(state: &mut WindowState, window: HWND, error: &crate::domain::error::AppError) {
+    fn notify_error(window: HWND, error: &crate::domain::error::AppError) {
         let title = crate::fl!("error-title-default");
-        crate::presentation::error_notification::ErrorPresenter::notify(
-            state.services.dialog_service.as_ref(),
-            state.ui.toast_manager.as_mut(),
-            Some(window),
-            &title,
-            error,
-        );
+        crate::presentation::error_notification::ErrorPresenter::post_notify(window, &title, error);
     }
 
     /// フィルターモードが有効か。

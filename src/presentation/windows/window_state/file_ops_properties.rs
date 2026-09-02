@@ -109,7 +109,7 @@ impl FilePropertiesController {
         match resolved {
             // FS へ渡すのは境界形（アーカイブなら内部パス、SharePoint なら生 URL 等）。#963
             Ok(fs) => Self::show_path_properties(state, &fs, vpath.fs_boundary_path(), window),
-            Err(e) => Self::notify_error(state, window, &e),
+            Err(e) => Self::notify_error(window, &e),
         }
     }
 
@@ -128,7 +128,7 @@ impl FilePropertiesController {
             return;
         };
         if let Err(e) = shell_fs.show_properties(&path, Some(window.0 as isize)) {
-            Self::notify_error(state, window, &e);
+            Self::notify_error(window, &e);
         }
     }
 
@@ -179,7 +179,7 @@ impl FilePropertiesController {
         let attributes = match Self::tree_old_attributes(&fs, &path) {
             Ok(a) => a,
             Err(e) => {
-                Self::notify_error(state, window, &e);
+                Self::notify_error(window, &e);
                 return;
             }
         };
@@ -351,7 +351,7 @@ impl FilePropertiesController {
         let last_modified = match Self::tree_old_modified(&fs, &path) {
             Ok(t) => t,
             Err(e) => {
-                Self::notify_error(state, window, &e);
+                Self::notify_error(window, &e);
                 return;
             }
         };
@@ -447,7 +447,7 @@ impl FilePropertiesController {
         match resolved {
             Ok(fs) => Some((fs, vpath.fs_boundary_path())),
             Err(e) => {
-                Self::notify_error(state, window, &e);
+                Self::notify_error(window, &e);
                 None
             }
         }
@@ -704,15 +704,9 @@ impl FilePropertiesController {
 
     /// 失敗を severity どおりの経路（トースト / モーダル）で知らせる。`toast_manager` が
     /// 未設定でもダイアログへフォールバックするので通知は落ちない。
-    fn notify_error(state: &mut WindowState, window: HWND, error: &AppError) {
+    fn notify_error(window: HWND, error: &AppError) {
         let title = crate::fl!("error-title-default");
-        crate::presentation::error_notification::ErrorPresenter::notify(
-            state.services.dialog_service.as_ref(),
-            state.ui.toast_manager.as_mut(),
-            Some(window),
-            &title,
-            error,
-        );
+        crate::presentation::error_notification::ErrorPresenter::post_notify(window, &title, error);
     }
 }
 
@@ -729,6 +723,8 @@ mod tests {
     use crate::tests::mocks::file_system_mock::CallLog;
     use crate::tests::mocks::service_mock::MockDialogService;
     use crate::tests::mocks::ui_mock::{MockListView, MockTreeView};
+    // 通知も `AppMessage` の投函になった（#1957）ので、入口は配送まで回して観測する。
+    use crate::tests::modal_pump::with_modal_pump;
 
     fn null_window() -> HWND {
         HWND(std::ptr::null_mut())
@@ -809,7 +805,9 @@ mod tests {
         let mut state = create_test_state_with_fs(fs.clone());
         focus_single_item(&mut state, parent_dir_entry());
 
-        FilePropertiesController::handle_show_file_properties(&mut state, 0, null_window());
+        with_modal_pump(&mut state, |s, w| {
+            FilePropertiesController::handle_show_file_properties(s, 0, w)
+        });
 
         assert!(
             !fs.get_calls()
@@ -838,7 +836,9 @@ mod tests {
             ),
         );
 
-        FilePropertiesController::handle_show_file_properties(&mut state, 0, null_window());
+        with_modal_pump(&mut state, |s, w| {
+            FilePropertiesController::handle_show_file_properties(s, 0, w)
+        });
 
         assert!(
             fs.get_calls().contains(&CallLog::ShowProperties(path)),
@@ -859,7 +859,9 @@ mod tests {
         let path = PathBuf::from("C:\\a.txt");
         focus_single_item(&mut state, file_item("a.txt", "C:\\a.txt"));
 
-        FilePropertiesController::handle_show_file_properties(&mut state, 0, null_window());
+        with_modal_pump(&mut state, |s, w| {
+            FilePropertiesController::handle_show_file_properties(s, 0, w)
+        });
 
         assert_eq!(
             shown_properties(&pane_fs),
@@ -882,7 +884,9 @@ mod tests {
         let (mut state, local_fs, _dialogs) = state_with_distinct_local_fs(pane_fs.clone());
         focus_single_item(&mut state, file_item("a.txt", "gdrive-file-id"));
 
-        FilePropertiesController::handle_show_file_properties(&mut state, 0, null_window());
+        with_modal_pump(&mut state, |s, w| {
+            FilePropertiesController::handle_show_file_properties(s, 0, w)
+        });
 
         assert!(
             shown_properties(&pane_fs).is_empty() && shown_properties(&local_fs).is_empty(),
@@ -906,7 +910,9 @@ mod tests {
         let (mut state, _local_fs, dialogs) = state_with_distinct_local_fs(pane_fs);
         focus_single_item(&mut state, file_item("a.txt", "C:\\a.txt"));
 
-        FilePropertiesController::handle_show_file_properties(&mut state, 0, null_window());
+        with_modal_pump(&mut state, |s, w| {
+            FilePropertiesController::handle_show_file_properties(s, 0, w)
+        });
 
         assert!(
             !dialogs.error_calls.lock().unwrap().is_empty(),

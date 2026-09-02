@@ -550,6 +550,12 @@ pub unsafe fn handle(
             AppMessage::ShowModalDialog(kind) => unsafe {
                 open_modal_dialog(hwnd, state_ptr, kind);
             },
+            // 通知のアームも `&mut *state_ptr` を渡さない（#1957）。`MessageBoxW` は自前の
+            // モーダルループではないが、OS の中で投函済みの `AppMessage` を同じスレッドの
+            // `wnd_proc` へ配送するので、借用の重なり方は変わらない。
+            AppMessage::NotifyUser(notification) => unsafe {
+                notify_user(hwnd, state_ptr, notification);
+            },
             AppMessage::ShowMarkPresetMenu(request) => unsafe {
                 crate::presentation::windows::window_state::mark_preset_menu::open(hwnd, request);
             },
@@ -721,19 +727,33 @@ pub unsafe fn handle(
             ServiceType::Dropbox => crate::fl!("error-dropbox-login-title"),
             ServiceType::Box => crate::fl!("error-box-login-title"),
         };
-        if !state_ptr.is_null() {
-            let state = unsafe { &mut *state_ptr };
-            crate::presentation::error_notification::ErrorPresenter::notify(
-                state.services.dialog_service.as_ref(),
-                state.ui.toast_manager.as_mut(),
-                Some(hwnd),
-                &title,
-                err,
-            );
-            use crate::presentation::windows::window_state::LayoutController;
-            LayoutController::restore_active_pane_focus(state);
-        } else {
+        if state_ptr.is_null() {
             log::error!("{}: {}", title, err);
+            return;
+        }
+        // 通知は [`notify_user`] へ委ねる（#1957）。ここで `&mut *state_ptr` を作って
+        // `notify` を呼ぶと、モーダルで出たときに再入した `wnd_proc` が同じ `state_ptr` から
+        // 作る `&mut WindowState` と重なる。**この関数は `*mut WindowState` を受け取るので
+        // `tests/modal_dialog_borrow_test.rs` の遡りはここで止まる**——止まってよいのは
+        // 借用を自分で割っているからで、割らずに握るならその前提が崩れる。
+        unsafe {
+            notify_user(
+                hwnd,
+                state_ptr,
+                crate::presentation::windows::main_window::app_message::UserNotification {
+                    title,
+                    message: crate::presentation::error_notification::ErrorPresenter::localize(err),
+                    severity: Some(err.severity()),
+                },
+            );
+        }
+        // 閉じた後に**取り直して**続きをやる。引数の `state_ptr` を使い回さないのは、
+        // `Blocking` の通知はモーダルで出るため——その間に再入した `wnd_proc` が窓を壊して
+        // いれば `GWLP_USERDATA` は null になっており、そこで止まれる
+        // （`popup_host::state_of` のモジュールコメント）。
+        use crate::presentation::windows::window_state::{LayoutController, popup_host};
+        if let Some(state) = unsafe { popup_host::state_of(hwnd) } {
+            LayoutController::restore_active_pane_focus(state);
         }
     }
 
@@ -1471,6 +1491,31 @@ pub(crate) unsafe fn open_modal_dialog(
             Kind::ShortcutHelp => ViewHandler::open_shortcut_help(hwnd),
             Kind::About => ViewHandler::open_about(hwnd),
             Kind::NotificationHistory => open_notification_history(hwnd, state_ptr),
+            Kind::SettingsExport => ViewHandler::open_settings_export(hwnd),
+            Kind::SettingsImport => ViewHandler::open_settings_import(hwnd),
+            Kind::ExitConfirm {
+                restore_focus_to_address_bar,
+            } => KeyboardHandler::confirm_exit(hwnd, restore_focus_to_address_bar),
+            Kind::ApplyViewPropsConfirm { current, fs } => {
+                FileOperationController::confirm_apply_view_props(hwnd, current, fs)
+            }
+            Kind::BulkEditConfirm { plan } => {
+                crate::presentation::windows::window_state::FileExecuteController::confirm_bulk_edit_and_run(
+                    hwnd, *plan,
+                )
+            }
+            Kind::TransferConfirm { request } => {
+                FileOperationController::confirm_transfer_and_submit(hwnd, *request)
+            }
+            Kind::DuplicateConfirm {
+                items,
+                dest_dir,
+                fs,
+                pane_index,
+            } => FileOperationController::confirm_duplicate_and_submit(
+                hwnd, items, dest_dir, fs, pane_index,
+            ),
+            Kind::TagSweepConfirm { changes } => TagController::confirm_sweep_and_apply(hwnd, changes),
             Kind::TagManage => TagController::open_manage(hwnd),
             Kind::TagRules => TagController::open_rules(hwnd),
             Kind::GoTo => KeyboardHandler::open_goto(hwnd),
@@ -1484,6 +1529,10 @@ pub(crate) unsafe fn open_modal_dialog(
                 share.as_deref(),
                 navigate_to.as_deref(),
             ),
+            Kind::CloudLoginConfirm(request) => {
+                crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator
+                    ::confirm_and_login(hwnd, request)
+            }
             Kind::SmbConnections => NetworkHandler::open_smb_connections(hwnd),
             Kind::SftpConnect { host, port, user } => {
                 NetworkHandler::open_sftp_connect(hwnd, host.as_deref(), port, user.as_deref())
@@ -1619,6 +1668,64 @@ pub(crate) unsafe fn open_modal_dialog(
             } => FilePropertiesController::open_timestamp_change(hwnd, active_fs, items, focused),
         }
     }
+}
+
+/// [`AppMessage::NotifyUser`] の配送先（#1957）。
+///
+/// 借用は 2 区間（`popup_host` と同じ形。持ち帰る結果が無いので「閉じた後」は無い）:
+///
+/// 1. **出す前**——経路を決め、トーストならその場で出して終わる（トーストは
+///    `CreateWindowExW` するだけでメッセージを配送しない＝再入しない）。モーダルへ行くなら
+///    `Arc` を**値で**取り出して借用を閉じる。
+/// 2. **モーダル中**——借用ゼロ。再入した `AppMessage` は普通に処理されてよい。
+///
+/// 経路の判定を `ErrorPresenter::routes_to_toast` から引くのは、ここで書き写すと
+/// `notify_parts` 側と食い違ったときに**借用を握ったままモーダルを開く**ため。
+///
+/// # Safety
+///
+/// `state_ptr` は有効な `WindowState` を指すか null であること。
+pub(crate) unsafe fn notify_user(
+    hwnd: HWND,
+    state_ptr: *mut WindowState,
+    notification: crate::presentation::windows::main_window::app_message::UserNotification,
+) {
+    use crate::presentation::error_notification::ErrorPresenter;
+
+    let crate::presentation::windows::main_window::app_message::UserNotification {
+        title,
+        message,
+        severity,
+    } = notification;
+    if state_ptr.is_null() {
+        log::error!("{title}: {message}");
+        return;
+    }
+    // 区間 1。
+    let dialog_service = {
+        let state = unsafe { &mut *state_ptr };
+        if ErrorPresenter::routes_to_toast(severity, state.ui.toast_manager.is_some()) {
+            ErrorPresenter::notify_parts(
+                state.services.dialog_service.as_ref(),
+                state.ui.toast_manager.as_mut(),
+                Some(hwnd),
+                &title,
+                &message,
+                severity,
+            );
+            return;
+        }
+        state.services.dialog_service.clone()
+    };
+    // 区間 2。借用は 1 つも生きていない。
+    ErrorPresenter::notify_parts(
+        dialog_service.as_ref(),
+        None,
+        Some(hwnd),
+        &title,
+        &message,
+        severity,
+    );
 }
 
 /// 通知履歴の一覧を開く（#1411）。

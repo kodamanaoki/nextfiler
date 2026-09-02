@@ -208,14 +208,14 @@ pub struct ToastColors {
 
 | 経路 | 見せ方 | 履歴 |
 | --- | --- | --- |
-| `ErrorPresenter::notify`（`ErrorSeverity::Blocking`） | 常にモーダルダイアログ（§5 の severity 分岐） | 載らない |
+| `ErrorPresenter::notify_parts`（`ErrorSeverity::Blocking`） | 常にモーダルダイアログ（§5 の severity 分岐） | 載らない |
 | `ErrorPresenter::show_error` / `show_error_with_default_title` | 常にモーダルダイアログ | 載らない |
 
 **(b) `toast_manager` の初期化前。** 親 `HWND` の確定後に初期化されるため、それより前の通知は `show()` を通りません。
 
 | 経路 | `toast_manager` 未設定時の振る舞い | 履歴 |
 | --- | --- | --- |
-| `ErrorPresenter::notify`（`Notice` / `Recoverable`） | モーダルダイアログへフォールバック | 載らない |
+| `ErrorPresenter::notify_parts`（`Notice` / `Recoverable`） | モーダルダイアログへフォールバック | 載らない |
 | 更新通知（#803） | `log::info!` だけ残して返る | 載らない |
 | 設定フォールバック通知（#1290） | `log::warn!` だけ残して返る | 載らない |
 
