@@ -86,9 +86,16 @@
 //! [`shell_action::items_deleted_under`] の doc）。
 //!
 //! **回収の観点では等価である。** 戻した実体はどのみち直後に消していたので、戻す行程は
-//! 検査に何も足していなかった。実 `undelete` が効くことは
-//! `shell_action::live_shell_tests::a_recycled_item_exposes_delete_but_not_rename` が
-//! 引き続き実 API で確かめる（進捗窓が残る 1 個はこれ）。
+//! 検査に何も足していなかった。実 `undelete` が効くことは、自分で `restore_items` を呼ぶ
+//! テストが引き続き実 API で確かめる。**既定の `cargo test` で verb を叩く（＝進捗窓を 1 つ
+//! ずつ増やす）のはその 4 本だけ**——`shell_action::live_shell_tests` の
+//! `a_recycled_item_exposes_delete_but_not_rename` /
+//! `an_item_with_a_lone_surrogate_name_is_matched` /
+//! `a_lone_surrogate_row_from_the_recycle_bin_view_is_matched` と、復元後に対の `$I` が残る
+//! ことを固定する `tests::the_guard_removes_the_metadata_of_an_item_the_test_restored`
+//! （#1964）である。`shell_action_delete_probe` の 2 本も verb を使うが `#[ignore]` なので
+//! 既定では走らない。**verb を使うテストを足すときはこの数を更新すること**——#1922 が
+//! 減らした代金の残高がこの行だからである。
 //!
 //! **ごみ箱直下を直接消すので、安全弁は [`recycled_metadata_path`] 1 か所に置く。**
 //!
@@ -374,10 +381,24 @@ fn recycled_metadata_path(trash: &Path) -> Option<PathBuf> {
 /// [`reap_orphans`] も、利用者がごみ箱を開いても届かない。復元だった頃は失敗しても対が
 /// 揃って残ったので、次の掃き出しが拾い直せた。**回収可能性を落とさない向きに倒す。**
 ///
-/// 逆向き（`$R` が消えて `$I` だけ残る）は拾い直せる。列挙は `$I` を読むので項目は見え続け、
-/// 次の掃き出しがこの関数へ同じ `$R` パスを渡す——`remove_entry` は不在を握って進み、
-/// `$I` の削除を再試行する。**そのためには目印のディレクトリが残っていなければならない**ので、
-/// `$I` の残存も呼び出し側へ返す（この判定を落としたのが PR#1950 のレビュー指摘）。
+/// # 逆向きの残骸も拾い直せない（#1964 で反証）
+///
+/// ここにはかつて「逆向き（`$R` が消えて `$I` だけ残る）は拾い直せる。列挙は `$I` を読むので
+/// 項目は見え続け、次の掃き出しがこの関数へ同じ `$R` パスを渡す」と書いてあったが、**誤りで
+/// ある**。**シェルの列挙は `$I` と `$R` が対で揃って初めて項目にする**——上の節の裏返しで、
+/// 孤立 `$I` の側も出ない。実測（開発機・非昇格）: ごみ箱に `$I` が 40 個ある状態で
+/// `Shell.NameSpace(0xa).Items()` は **0 件**、`SHQueryRecycleBin("C:\")` は
+/// **`items=0 size=0`**。[`sweep_bin_complaint`] は二度とその `$R` パスを組み立てられない。
+///
+/// **それでも順序は上のままでよい。** 上の向き（`$R` を消せなかったので `$I` を残す）は失敗
+/// しても**対が揃って残る**ので列挙に出続け、次の掃き出しが拾い直せる——**回収可能性が残るのは
+/// こちらだけ**である。逆向きで残るのは 193 バイト程度の `$I` 1 個で、`$R`（実体そのもの）が
+/// 残るより害も小さい。
+///
+/// 逆向きの残骸は自動では消えないので、**呼び出し側へ返して人が拾える形にする**（この判定を
+/// 落としたのが PR#1950 のレビュー指摘）——[`reap_one`] は目印のディレクトリを残し、
+/// [`Recycled::drop`] は [`FAILURE_MARKER`] にそのパスを載せる。再試行の経路そのものは #1969
+/// （**失敗を注入できないので機構を検査できない**、が着手前に解く課題）。
 fn purge_recycled(trash: &Path) -> PathBuf {
     let Some(meta) = recycled_metadata_path(trash) else {
         return trash.to_path_buf();
@@ -914,12 +935,24 @@ impl Drop for SweptTempDir {
 ///
 /// # 回収の手順
 ///
-/// 1. 握っている `$R` を [`purge_recycled`] で対の `$I` ごと消す
-/// 2. **`$R` が本当にごみ箱から消えたかを実体で確かめ**、残っていれば [`FAILURE_MARKER`] を出す
+/// 1. 握っている `$R` を**在否で絞らず全部** [`purge_recycled`] で対の `$I` ごと消す
+/// 2. **本当にごみ箱から消えたかを実体で確かめ**、残っていれば [`FAILURE_MARKER`] を出す
 ///
 /// 2 が要る（#1935）。1 は失敗を握るので、戻り値だけを見ていると**ごみ箱に残ったまま無言で
 /// 通る**。掃き出しの側（[`sweep_bin_under`]）は #1920 の時点から実体で測っていたが、
 /// こちらには入っていなかった。
+///
+/// # 復元された項目を対象外にしない（#1964）
+///
+/// 1 はかつて「まだごみ箱に在るもの」だけに絞っていた。**復元が消すのは `$R` だけ**で
+/// ——Explorer の「元に戻す」でも同じ Windows の挙動——対の `$I` はごみ箱に残るので、
+/// テストが自分で `restore_items` を呼んだ回はその絞りから丸ごと落ちていた。孤立 `$I` は
+/// シェルの列挙に出ないため [`sweep_bin_complaint`] からも利用者からも見えず、
+/// `SHQueryRecycleBin` にも数えられない ⇒ **人が手で消すまで単調に増える**。`$R` パスを
+/// 握っているこのガードだけが対を求められる。
+///
+/// 絞りを落として済むのは [`purge_recycled`] が `$R` の無い入力をそのまま正しく扱うから
+/// ——**順序の不変条件はあちら 1 か所に置いたままにする**（#1952 と同型）。
 ///
 /// # `undelete` verb は通らない（#1922）
 ///
@@ -984,24 +1017,31 @@ impl Recycled {
 
 impl Drop for Recycled {
     fn drop(&mut self) {
-        // **まだごみ箱に在るものだけ**を対象にする。テストが自分で復元した回・`delete` verb を
-        // 実行して恒久削除した回にここで消しにいくと、`$R` が無いまま [`purge_recycled`] が
-        // 走る——実害は無いが、下の報告と合わせて意味を揃えておく。
+        // **握ったものは在否で絞らず全部当てる**（#1964）。以前は「まだごみ箱に在るもの」
+        // だけに絞って早期 return していたが、`$R` が消えている回——テストが自分で復元した
+        // 回・`delete` verb で恒久削除した回——にも [`purge_recycled`] は要る。**復元が消す
+        // のは `$R` だけで、対の `$I` はごみ箱に残る**（Explorer の「元に戻す」でも同じ
+        // Windows の挙動）。
         //
-        // 在否は [`in_bin`] で見る。**測れなかった回は対象に残す**——取りこぼすと残骸になる。
-        let remaining: Vec<TrashedItem> = self
-            .trashed
-            .iter()
-            .filter(|t| in_bin(&t.trash) != Some(false))
-            .cloned()
-            .collect();
-        if remaining.is_empty() {
-            return;
-        }
-        let trash: Vec<PathBuf> = remaining.iter().map(|t| t.trash.clone()).collect();
+        // **その残骸はどの段からも拾えない。** シェルの列挙は `$I` と `$R` が対で揃って初めて
+        // 項目にするので、孤立 `$I` は [`sweep_bin_complaint`] にも利用者のごみ箱にも出ず、
+        // `SHQueryRecycleBin` の件数・容量にも入らない ⇒ 容量上限による自動削除も「ごみ箱を
+        // 空にする」も効かない（実測）。[`reap_orphans`] は `$R` を名指しする形なのでこちらも
+        // 届かない。**`$R` パスを握っているこのガードだけが対を求められる。**
+        //
+        // 絞りを落とせるのは [`purge_recycled`] が `$R` の無い入力をそのまま正しく扱うから
+        // ——`remove_entry` は不在を握って進み、`in_bin($R) == Some(false)` で `$I` の削除へ
+        // 落ちる。**順序の不変条件（「`$I` を消すのは `$R` が確かに消えたときだけ」）はあちら
+        // 1 か所に置いたままにする**。ここへ手写しすると、規則を変える人が片方だけを直せる
+        // 形になる（#1952 と同型）。[`sweep_bin_complaint`] も同じく絞らずに渡している。
+        //
         // 1 件の失敗で打ち切らない。[`purge_recycled`] は失敗を握るので、残りも必ず当たる。
         // 読み直す相手はその戻り値——`$R` が消えた対は `$I` の側が残骸になる。
-        let checks: Vec<PathBuf> = trash.iter().map(|p| purge_recycled(p)).collect();
+        let checks: Vec<PathBuf> = self
+            .trashed
+            .iter()
+            .map(|t| purge_recycled(&t.trash))
+            .collect();
         // **戻り値を実績にしない**（#1935）。消えたかは実体で読み直す——[`purge_recycled`] は
         // 失敗を握るので、ここを省くと残骸が残ったまま無言で通る。
         //
@@ -1021,8 +1061,14 @@ impl Drop for Recycled {
 ///
 /// # 「測れなかった」を畳む向きは、問いによって逆になる
 ///
-/// - **何を消すか**を決めるときは「在る」側へ倒す（`!= Some(false)`）。余分に当てても
-///   `remove_entry` が `NotFound` で黙って返るだけだが、取りこぼすと残骸が残る。
+/// - **どの `$R` に当てるか**は在否で決めない。[`Recycled::drop`] も
+///   [`sweep_bin_complaint`] も握った分を絞らず [`purge_recycled`] へ渡す——余分に当てても
+///   `remove_entry` が `NotFound` で黙って返るだけだが、取りこぼすと残骸が残る。かつて
+///   `Drop` だけが `!= Some(false)` で絞っており、そこから復元済み項目（`$R` が消えて対の
+///   `$I` だけが残る）が丸ごと落ちていた（#1964）。
+/// - **`$I` を消してよいか**を決めるときは「在る」側へ倒す（[`purge_recycled`] の
+///   `!= Some(false)`）。`$R` が消えたと言い切れないうちは `$I` を残す——順序が逆になると
+///   どの段からも拾えない残骸ができる。
 /// - **残骸を報告するか**を決めるときは「無い」側へ倒す（`== Some(true)`）。測れなかった
 ///   だけの回に目印を出すと、本当の残骸と区別が付かなくなる。
 ///
@@ -1906,6 +1952,60 @@ mod tests {
         );
         assert_eq!(in_bin(&trash[0]), Some(false), "`$R` が消えていない");
         assert_eq!(in_bin(&meta), Some(false), "`$I` が消えていない");
+    }
+
+    /// テストが**自分で復元した**項目でも、対の `$I` を残さない（#1964）。
+    ///
+    /// `live_shell_tests` の 3 本は `restore_items` を自分で呼ぶ。復元は `$R` しか消さないので
+    /// ——Explorer の「元に戻す」でも同じ——対の `$I` がごみ箱に残る。以前のガードは
+    /// [`in_bin`] が `!= Some(false)` のものだけに絞っていたので、その項目は回収対象から
+    /// 丸ごと外れていた。**絞りを戻すとこのテストが赤くなる。**
+    ///
+    /// # 他のどの段でも代わりに測れない
+    ///
+    /// 孤立 `$I` は**シェルの列挙に出ない**（列挙は `$I` と `$R` が対で揃って初めて項目に
+    /// する）。だから [`sweep_bin_complaint`] は見られず、`SHQueryRecycleBin` の件数にも
+    /// 入らないので容量上限の自動削除も「ごみ箱を空にする」も効かない。**`$R` パスを握って
+    /// いるガードだけが対を求められる**——ここが唯一の測定点である。
+    ///
+    /// # 前提を先に固定する
+    ///
+    /// `drop` の前に「`$R` が消えて `$I` が残っている」ことを assert する。これが Windows の
+    /// 挙動そのもので、**そこが変われば守るべきものも変わる**（前提が崩れたまま緑になる形に
+    /// しない）。回収を止めても前提は通り、最後の 1 行だけが赤くなる。
+    #[test]
+    fn the_guard_removes_the_metadata_of_an_item_the_test_restored() {
+        let _com = ComScope::new();
+        let dir = temp_dir();
+        let file = dir.path().join("restore_probe.txt");
+        std::fs::write(&file, b"x").expect("write");
+
+        let (guard, result) = Recycled::send(&LocalFileSystem::new(), std::slice::from_ref(&file));
+        result.expect("ごみ箱へ送れる");
+        let trash = guard.trash_paths();
+        assert_eq!(trash.len(), 1, "ごみ箱内パスを捕捉できていない");
+        let meta = recycled_metadata_path(&trash[0]).expect("捕捉した `$R` は消してよい形のはず");
+
+        // 漏れる 3 本と同じ形——本番の入口へ `$R` パスを渡して復元する。
+        let (outcome, restored) = shell_action::restore_items(&trash[0..1], None);
+        restored.expect("復元できる");
+        assert!(outcome.restored_any, "前提: 戻ったと申告している");
+        assert!(file.exists(), "前提: 実体が元の場所へ戻っている");
+        assert_eq!(
+            in_bin(&trash[0]),
+            Some(false),
+            "前提: 復元で `$R` が消えている"
+        );
+        assert_eq!(in_bin(&meta), Some(true), "前提: 対の `$I` は残っている");
+
+        drop(guard);
+
+        assert_eq!(
+            in_bin(&meta),
+            Some(false),
+            "復元済み項目の対の `$I` がごみ箱に残った（列挙に出ないので誰も拾えない）: {}",
+            meta.display()
+        );
     }
 
     /// **走っている回には触らない**——判定材料は PID の生死である。
