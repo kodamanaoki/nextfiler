@@ -96,16 +96,36 @@ pub struct ArchivePromptState {
     /// 今開いているプロンプト（外側から内側の順）。同時に開くのは通常 1 つだが、別の書庫の
     /// 要求がモーダル中に配送されれば入れ子になりうるので、上書きせず積む。
     open: Vec<OpenArchivePrompt>,
-    /// **鍵を預けた瞬間に走っていた列挙**と、そのとき預けた書庫の対（PR#1971 レビュー P1）。
+    /// **プロンプトが決着した瞬間に走っていた列挙**と、その書庫・結末の組
+    /// （PR#1971 レビュー P1）。
     ///
-    /// その列挙は預けられる前の鍵で走り切っているので、失敗して戻ってきても尋ね直す必要は
-    /// ない。判定材料をここに持つのは、**預かりの値からは判断できない**ため——列挙が実際に
-    /// どの鍵で走ったかは UI から見えず、答えの後に読むと「たった今預けた鍵で失敗した」と
-    /// 誤読して、その鍵を捨ててもう一度尋ねてしまう。
+    /// その列挙は決着より前の鍵（多くは鍵なし）で走り切っているので、失敗して戻ってきても
+    /// 同じ問いを立て直してはいけない。結末ごとの扱いは [`PromptOutcome`]。
     ///
-    /// 伸び続けない: 積むのは鍵を預けたときだけで、そのたびに**走り終わったぶんを落とす**
-    /// （[`Self::mark_stale`]）。上限はタブ数程度。
-    stale: Vec<(crate::application::job_manager::JobId, std::path::PathBuf)>,
+    /// 判定材料をここに持つのは、**預かりの値からは判断できない**ため——列挙が実際にどの鍵で
+    /// 走ったかは UI から見えず、答えの後に読むと「たった今預けた鍵で失敗した」と誤読して、
+    /// その鍵を捨ててもう一度尋ねてしまう。
+    ///
+    /// 伸び続けない: 積むのはプロンプトが決着したときだけで、そのたびに**走り終わったぶんを
+    /// 落とす**（[`Self::mark_settled`]）。上限はタブ数程度。
+    settled: Vec<(
+        crate::application::job_manager::JobId,
+        std::path::PathBuf,
+        PromptOutcome,
+    )>,
+}
+
+/// 決着した鍵のプロンプトの結末（#1961 / PR#1971 レビュー P1）。
+///
+/// **どちらの結末でも、そのとき走っていた同じ書庫の列挙は決着済みとして扱う。** 決着を
+/// 引き継がせないと、遅れて届いた失敗が同じ問いをもう一度立ててしまう。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PromptOutcome {
+    /// 鍵が入力された。遅れて届いた失敗は、その鍵で開き直す。
+    Answered,
+    /// 中断された。遅れて届いた失敗は、**尋ね直さず表示だけ**にする——利用者は既に「要らない」
+    /// と答えており、知らせるのも中断したその 1 回きりでよい。
+    Declined,
 }
 
 /// 開いている鍵のプロンプト 1 つぶん（#1961）。
@@ -165,54 +185,58 @@ impl ArchivePromptState {
         self.open.remove(at).waiting
     }
 
-    /// `archive` の鍵を預けた——**そのとき走っていた列挙**（`in_flight`）を控える
-    /// （PR#1971 レビュー P1）。
+    /// `archive` のプロンプトが決着した——**そのとき走っていた列挙**（`in_flight`）へ結末を
+    /// 引き継がせる（PR#1971 レビュー P1）。
     ///
-    /// 控えるのは鍵を預ける**直前**の顔ぶれで、開き直しで投入し直したジョブは含めない
-    /// （あちらは新しい鍵で走るので、失敗したなら本当に尋ね直すしかない）。
+    /// **鍵が入力された回だけでなく、中断された回にも呼ぶ。** 中断で呼び忘れると、遅れて
+    /// 届いた失敗が同じ問いをもう一度立て、エラーの知らせも 2 回になる。
+    ///
+    /// 控えるのは決着の**直前**の顔ぶれで、開き直しで投入し直したジョブは含めない（あちらは
+    /// 新しい鍵で走るので、失敗したなら本当に尋ね直すしかない）。
     ///
     /// 呼ばれるたびに、走り終わったぶん（`in_flight` に居ないもの）を落とす。ここでしか
     /// 増えないので、これだけで伸び続けない。
-    fn mark_stale(
+    fn mark_settled(
         &mut self,
         archive: &std::path::Path,
         in_flight: &[crate::application::job_manager::JobId],
+        outcome: PromptOutcome,
     ) {
         use crate::infrastructure::path_identity;
 
-        self.stale.retain(|(job, _)| in_flight.contains(job));
+        self.settled.retain(|(job, _, _)| in_flight.contains(job));
         for job in in_flight {
-            let known = self
-                .stale
+            let at = self
+                .settled
                 .iter()
-                .any(|(j, a)| j == job && path_identity::same_path(a, archive));
-            if !known {
-                self.stale.push((*job, archive.to_path_buf()));
+                .position(|(j, a, _)| j == job && path_identity::same_path(a, archive));
+            match at {
+                // 同じジョブ・同じ書庫の控えは**後の決着で上書きする**（中断のあとに尋ね直して
+                // 答えた回など。古い結末を残すと、遅着分が既に覆った判断で動く）。
+                Some(at) => self.settled[at].2 = outcome,
+                None => self.settled.push((*job, archive.to_path_buf(), outcome)),
             }
         }
     }
 
-    /// `job` の失敗が `archive` の鍵より前から走っていたか（控えていれば取り除いて `true`）。
+    /// `job` の失敗が `archive` のプロンプトの決着より前から走っていたか（控えていれば
+    /// 取り除いてその結末を返す）。
     ///
     /// **無限に回らないのはジョブの同一性による。** 開き直しは新しいジョブを投入するので、
     /// それがまた失敗しても控えには載っていない＝今度は尋ねる側へ落ちる。ここで取り除くのは
-    /// 用済みを早く落とすため（残しても [`Self::mark_stale`] が次に掃除する）。
-    fn take_stale(
+    /// 用済みを早く落とすため（残しても [`Self::mark_settled`] が次に掃除する）。
+    fn take_settled(
         &mut self,
         job: crate::application::job_manager::JobId,
         archive: &std::path::Path,
-    ) -> bool {
+    ) -> Option<PromptOutcome> {
         use crate::infrastructure::path_identity;
 
-        let Some(at) = self
-            .stale
+        let at = self
+            .settled
             .iter()
-            .position(|(j, a)| *j == job && path_identity::same_path(a, archive))
-        else {
-            return false;
-        };
-        self.stale.remove(at);
-        true
+            .position(|(j, a, _)| *j == job && path_identity::same_path(a, archive))?;
+        Some(self.settled.remove(at).2)
     }
 }
 
@@ -1046,24 +1070,45 @@ impl DirectoryListingController {
         let VirtualPath::Archive { archive_path, .. } = requested_path else {
             return Err(error);
         };
-        if state.ui.pane_manager.panes[pane_idx].active_tab_index != tab_idx {
-            return Err(error);
-        }
         let Some(archive) = ArchiveEncodingController::root_archive(archive_path) else {
             return Err(error);
         };
+
+        // **この列挙は、同じ書庫のプロンプトが決着した時点で既に走っていたか**
+        // （PR#1971 レビュー P1）。走っていたなら決着より前の鍵で走り切っているので、同じ問いを
+        // 立て直してはいけない。判定に預かりの値を使わない理由は
+        // [`ArchivePasswordRequest::predates_answer`] に書いたとおり。
+        let predates_answer = match state.ui.archive_prompt.take_settled(job_id, &archive) {
+            // 中断された直後。**尋ね直さず表示だけ**にする——利用者は既に「要らない」と答えて
+            // おり、知らせるのも中断したその 1 回きりでよい。アクティブでないタブにも見せる
+            // ので、下の「アクティブか」の判定より前に済ませる。
+            Some(PromptOutcome::Declined) => {
+                Self::report_listing_failure_with(
+                    state,
+                    window,
+                    pane_idx,
+                    tab_idx,
+                    requested_path,
+                    error,
+                    FailureNotice::PlaceholderOnly,
+                );
+                return Ok(());
+            }
+            Some(PromptOutcome::Answered) => true,
+            None => false,
+        };
+
+        if state.ui.pane_manager.panes[pane_idx].active_tab_index != tab_idx {
+            return Err(error);
+        }
 
         // 「まだ尋ねていない」と「尋ねた答えが違った」で文言を変える。同じ文言のまま出し直すと、
         // 入力が届いていないのか間違っていたのかを区別できない。判定は呼び出し元と同じく
         // [`AppError::root_cause`] 越しに行う（#1802。片方だけ剥がすと文言が入れ替わる）。
         let retry = matches!(error.root_cause(), AppError::ArchivePasswordIncorrect(_));
-        // **この列挙は鍵が預けられた時点で既に走っていたか**（PR#1971 レビュー P1）。走って
-        // いたなら預けられる前の鍵で走り切っているので、尋ね直さず今の預かりで開き直せばよい。
-        //
         // 通らなかった鍵を捨てるのは配送側（尋ねる直前）で、ここでは捨てない——ここで捨てると、
         // **同じ書庫を先に尋ねた別ペインの正しい鍵まで消える**。左右の再列挙が前後してずれた回に
         // 起こり、消えたぶんは尋ね直しになるうえ、まだ開いていなかった側の開き直しも鍵を失う。
-        let predates_answer = state.ui.archive_prompt.take_stale(job_id, &archive);
 
         let archive_name = archive
             .file_name()
@@ -1227,6 +1272,9 @@ impl DirectoryListingController {
             for follower in waiting {
                 Self::settle_waiting(state, window, follower, false);
             }
+            // **中断も決着である**（PR#1971 レビュー P1）。まだ走っている同じ書庫の列挙へ
+            // 引き継がせないと、遅れて届いた失敗が同じ問いをもう一度立て、知らせも 2 回になる。
+            Self::mark_settled_for(state, &archive, PromptOutcome::Declined);
             return;
         };
         // **鍵は預ける。** 開き直せなくても、そのタブへ戻ったときや他の入口（プレビュー・
@@ -1238,6 +1286,25 @@ impl DirectoryListingController {
         // **預けた瞬間に走っていた列挙を控える**（PR#1971 レビュー P1）。それらは預けられる前の
         // 鍵で走り切っているので、遅れて失敗が届いても尋ね直さない。控えるのは開き直しを投入
         // する**前**——投入し直したジョブは新しい鍵で走るので、失敗したなら本当に尋ねるしかない。
+        Self::mark_settled_for(state, &archive, PromptOutcome::Answered);
+        if matches!(lookup, TabLookup::Active(_)) {
+            NavigationController::navigate_to_path(state, window, pane_idx, requested_path, None);
+        }
+        for follower in waiting {
+            Self::settle_waiting(state, window, follower, true);
+        }
+    }
+
+    /// `archive` のプロンプトの決着を、**今まだ走っている列挙**へ引き継がせる
+    /// （PR#1971 レビュー P1）。
+    ///
+    /// 呼ぶのは決着した 2 か所（鍵が入力された／中断された）だけ。**どちらも呼ぶ**——中断側で
+    /// 呼び忘れると、遅れて届いた失敗が同じ問いをもう一度立てる。
+    fn mark_settled_for(
+        state: &mut WindowState,
+        archive: &std::path::Path,
+        outcome: PromptOutcome,
+    ) {
         let in_flight: Vec<crate::application::job_manager::JobId> = state
             .ui
             .pane_manager
@@ -1246,13 +1313,10 @@ impl DirectoryListingController {
             .flat_map(|pane| pane.tabs.iter())
             .filter_map(|tab| tab.in_flight_listing)
             .collect();
-        state.ui.archive_prompt.mark_stale(&archive, &in_flight);
-        if matches!(lookup, TabLookup::Active(_)) {
-            NavigationController::navigate_to_path(state, window, pane_idx, requested_path, None);
-        }
-        for follower in waiting {
-            Self::settle_waiting(state, window, follower, true);
-        }
+        state
+            .ui
+            .archive_prompt
+            .mark_settled(archive, &in_flight, outcome);
     }
 
     /// 答えの出たプロンプトを待っていた後続 1 件を捌く（#1961）。
@@ -3072,6 +3136,89 @@ mod tests {
                 .password_for(Path::new(r"C:\secret.7z")),
             Some("hunter2".to_string()),
             "遅れて戻った失敗が、正しい鍵を巻き添えで消している"
+        );
+    }
+
+    /// **中断も決着である**（#1961 / PR#1971 レビュー P1）。
+    ///
+    /// 中断した時点でまだ走っている同じ書庫の列挙は、中断より前の鍵で走り切っている。その失敗が
+    /// 遅れて届いたときに同じ問いを立て直すと、利用者は一度「要らない」と答えたのにもう一度
+    /// 訊かれ、断ればエラーの知らせも 2 回出る（#1961 の症状そのもの）。**尋ね直さず表示だけ**へ
+    /// 落とす。
+    ///
+    /// モーダル中に届いた後続（`waiting` へ積まれる側）とは**別の経路**なので、そちらを見る
+    /// `cancelling_the_shared_prompt_shows_both_panes_but_notifies_once` では固定できない。
+    #[test]
+    fn a_listing_that_missed_the_cancellation_is_shown_without_asking_again() {
+        let (mut state, dialogs, other_placeholder) = dual_pane_password_state();
+        dialogs.push_archive_password_result(None);
+        // 逆ペインも**その書庫を表示しようとしている**形（失敗した列挙が表示中パスのもので
+        // ないと、エラーの表示へ差し替わらない, #897）。
+        show_archive_in_pane(&mut state, 1);
+
+        let left = JobId::from_raw(1);
+        let right = JobId::from_raw(2);
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .in_flight_listing = Some(left);
+        state.ui.pane_manager.panes[1]
+            .active_tab_mut()
+            .in_flight_listing = Some(right);
+
+        // 左が失敗 → プロンプト → 中断。右のジョブはまだ走っている。
+        with_modal_pump(&mut state, |state, window| {
+            DirectoryListingController::handle_list_dir_complete(
+                state,
+                window,
+                ListDirCompletion {
+                    job_id: left,
+                    pane_index: 0,
+                    path: encrypted_archive_path(),
+                    result: Err(AppError::ArchivePasswordRequired("secret.7z".to_string())),
+                },
+            )
+        });
+        assert_eq!(
+            dialogs.archive_password_calls.lock().unwrap().len(),
+            1,
+            "前提: 左で 1 回だけ尋ねて中断した"
+        );
+        assert_eq!(
+            dialogs.error_calls.lock().unwrap().len(),
+            1,
+            "前提: 中断の知らせは 1 回"
+        );
+
+        // 右の失敗が遅れて届く。
+        with_modal_pump(&mut state, |state, window| {
+            DirectoryListingController::handle_list_dir_complete(
+                state,
+                window,
+                ListDirCompletion {
+                    job_id: right,
+                    pane_index: 1,
+                    path: encrypted_archive_path(),
+                    result: Err(AppError::ArchivePasswordRequired("secret.7z".to_string())),
+                },
+            )
+        });
+
+        assert_eq!(
+            dialogs.archive_password_calls.lock().unwrap().len(),
+            1,
+            "中断した後なのに、遅れて届いた失敗が同じ書庫の鍵をもう一度尋ねている"
+        );
+        assert_eq!(
+            dialogs.error_calls.lock().unwrap().len(),
+            1,
+            "同じ書庫の同じ失敗を 2 回知らせている"
+        );
+        assert!(
+            matches!(
+                &*other_placeholder.lock().unwrap(),
+                ViewPlaceholder::Error { .. }
+            ),
+            "遅れて届いたペインが「読み込み中」のまま置き去りになっている"
         );
     }
 
