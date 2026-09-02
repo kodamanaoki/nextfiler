@@ -230,6 +230,13 @@ pub struct MockDialogService {
     /// パスワード入力ダイアログに渡された `(書庫名, 再入力か)` の記録。**`retry` まで記録する**
     /// のは、間違えた後に文言が入力し直しへ変わることをテストで確かめるため。
     pub archive_password_calls: Arc<Mutex<Vec<(String, bool)>>>,
+    /// パスワード入力ダイアログを**開いている最中**に走らせる仕掛け（#1961）。既定は `None`。
+    ///
+    /// 製品のモーダルループは開いている間も投函を配送するので、「1 枚目が開いている最中に
+    /// 2 枚目が届く」形が起こる。答えを返す前にここを走らせると、その形をテストから作れる
+    /// （`crate::tests::modal_pump::deliver_pending` を呼ぶ）。
+    #[allow(clippy::type_complexity)]
+    pub archive_password_on_show: Arc<Mutex<Option<Box<dyn Fn() + Send>>>>,
     /// 分割ダイアログ（#868）の戻り値 `(基底名, サイズ欄の文字列)`。`None` はキャンセル相当。
     pub split_results: Arc<Mutex<VecDeque<Option<SplitDialogResult>>>>,
     /// 分割ダイアログに渡された `(初期名, 初期サイズ, プリセット候補)` の記録。**候補まで
@@ -285,6 +292,7 @@ impl MockDialogService {
             compress_calls: Arc::new(Mutex::new(Vec::new())),
             archive_password_results: Arc::new(Mutex::new(VecDeque::new())),
             archive_password_calls: Arc::new(Mutex::new(Vec::new())),
+            archive_password_on_show: Arc::new(Mutex::new(None)),
             split_results: Arc::new(Mutex::new(VecDeque::new())),
             split_calls: Arc::new(Mutex::new(Vec::new())),
             create_dir_results: Arc::new(Mutex::new(VecDeque::new())),
@@ -371,6 +379,14 @@ impl MockDialogService {
             .lock()
             .unwrap()
             .push_back(result);
+    }
+
+    /// パスワード入力ダイアログを**開いている最中**に走らせる仕掛けを据える（#1961）。
+    ///
+    /// 答えを返す直前に 1 回走る。製品のモーダルループが未消費の投函をその場で配送する形を
+    /// テストから作るための口で、通常は `crate::tests::modal_pump::deliver_pending` を渡す。
+    pub fn set_archive_password_on_show(&self, hook: impl Fn() + Send + 'static) {
+        *self.archive_password_on_show.lock().unwrap() = Some(Box::new(hook));
     }
 
     /// 分割ダイアログの戻り値を積む（#868）。`(基底名, サイズ欄の文字列)`。
@@ -589,6 +605,14 @@ impl DialogService for MockDialogService {
             .lock()
             .unwrap()
             .push((archive_name.to_string(), retry));
+        // **答えを返す前に**走らせる（#1961）。ここが「モーダルが開いている最中」で、製品では
+        // モーダルループが未消費の投函を配送している区間にあたる。ロックは持ったまま入らない
+        // ——仕掛けの中から同じモックを触りうる（配送先がまたダイアログを開く）。
+        let hook = self.archive_password_on_show.lock().unwrap().take();
+        if let Some(hook) = hook {
+            hook();
+            *self.archive_password_on_show.lock().unwrap() = Some(hook);
+        }
         self.archive_password_results
             .lock()
             .unwrap()

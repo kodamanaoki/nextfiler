@@ -295,6 +295,7 @@ impl WindowState {
             pending_folder_sync: Default::default(),
             pending_file_verify: Default::default(),
             pending_transfer_report: Default::default(),
+            archive_prompt: Default::default(),
             folder_size: None,
             pending_duplicate_scan: Default::default(),
             pending_paste_move: Default::default(),

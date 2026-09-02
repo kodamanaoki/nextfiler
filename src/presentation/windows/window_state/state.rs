@@ -279,6 +279,13 @@ pub struct UIState {
     /// 再投入の材料は投入時にしか採れない（`pending_folder_sync` と同じ形）。
     pub pending_transfer_report:
         HashMap<JobId, crate::presentation::windows::window_state::PendingTransferReport>,
+    /// 暗号化書庫の鍵を尋ねるプロンプトの進行状況（#1961）。**同じ書庫について尋ねるのは
+    /// 1 回**で、開いている間に届いた同じ書庫の要求はここへ積み、答えが出てからまとめて捌く。
+    /// デュアルペインで左右とも同じ書庫を開くと失敗がペインごとに独立して届き、しかも 2 件が
+    /// 同時に積まれる（1 枚目のモーダルループが 2 件目をその場で配送する）ため、預かり所を
+    /// 見るだけでは同じ鍵を 2 回入力させてしまう。詳細は
+    /// [`ArchivePromptState`](super::directory_listing_controller::ArchivePromptState)。
+    pub archive_prompt: super::directory_listing_controller::ArchivePromptState,
     /// 進行中／直前のフォルダーサイズ計算（#39）。同時に走らせるのは 1 本だけで、押し直しと
     /// 移動が前の計算を捨てる。ステータスバーはここを読んで「計算中」と結果を出し分ける。
     pub folder_size: Option<crate::presentation::windows::window_state::FolderSizeState>,

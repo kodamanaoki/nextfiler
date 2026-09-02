@@ -227,6 +227,22 @@ fn cannot_pump(kind: &ModalDialogKind) -> Option<&'static str> {
     }
 }
 
+/// 溜まった投函を**その場で**配送する（#1961）。
+///
+/// 製品のモーダルループは `GetMessageW` / `DispatchMessageW` を回すので、**モーダルを開いて
+/// いる間に届いた投函はその場で配送される**（`DialogHelper::run_modal_loop`）。この足場の
+/// [`drain`] は `f` が戻ってからしか回らないため、そのままでは「1 件目が終わってから 2 件目が
+/// 届く」逐次の形しか再現できない。同時に積まれた 2 件（#1961 の実測はこちら）を書くテストは、
+/// `MockDialogService` の表示中フックからこれを呼ぶ。
+///
+/// 足場が載っていなければ何もしない。
+pub fn deliver_pending() {
+    let Some(state_ptr) = installed_state() else {
+        return;
+    };
+    drain(HWND(std::ptr::null_mut()), state_ptr);
+}
+
 /// 溜まった投函を、新しく積まれなくなるまで配送する。
 fn drain(window: HWND, state_ptr: *mut WindowState) {
     for _ in 0..MAX_ROUNDS {

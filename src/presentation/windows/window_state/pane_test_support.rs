@@ -91,6 +91,7 @@ pub(crate) fn create_test_state_observing_dialogs(
             pending_folder_sync: Default::default(),
             pending_file_verify: Default::default(),
             pending_transfer_report: Default::default(),
+            archive_prompt: Default::default(),
             folder_size: None,
             pending_duplicate_scan: Default::default(),
             pending_paste_move: Default::default(),
@@ -324,10 +325,27 @@ pub(crate) fn attach_mock_list_view_observed(
     Arc<std::sync::Mutex<Vec<FileItem>>>,
     Arc<std::sync::Mutex<crate::presentation::itemviews::item_list_view::ViewPlaceholder>>,
 ) {
+    attach_mock_list_view_observed_on(state, 0)
+}
+
+/// [`attach_mock_list_view_observed`] のペイン指定版（#1961）。
+///
+/// 左右のペインが**同じ失敗を同時に抱える**形（デュアルペインで同じ暗号化書庫を開く）では、
+/// 逆ペインにもビューが要る——プレースホルダーを立てる側は `list_view` を持つタブにしか
+/// 書けないので、片方だけ差し込むと「逆ペインは何も見せていない」が素通りする。
+pub(crate) fn attach_mock_list_view_observed_on(
+    state: &mut WindowState,
+    pane_idx: usize,
+) -> (
+    Arc<std::sync::Mutex<Vec<FileItem>>>,
+    Arc<std::sync::Mutex<crate::presentation::itemviews::item_list_view::ViewPlaceholder>>,
+) {
     let mock = MockListView::new();
     let model_items = mock.model_items.clone();
     let placeholder = mock.placeholder.clone();
-    state.ui.pane_manager.panes[0].active_tab_mut().list_view = Some(Box::new(mock));
+    state.ui.pane_manager.panes[pane_idx]
+        .active_tab_mut()
+        .list_view = Some(Box::new(mock));
     (model_items, placeholder)
 }
 
