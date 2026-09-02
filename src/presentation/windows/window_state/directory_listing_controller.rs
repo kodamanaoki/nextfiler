@@ -26,6 +26,16 @@ pub struct ArchivePasswordRequest {
     archive_name: String,
     /// 「尋ねた答えが違った」側の文言にするか。
     retry: bool,
+    /// **今回の失敗が使った鍵**（預かりが無ければ `None`）(#1961)。
+    ///
+    /// 配送の時点でこれと違う鍵が預かられていれば、それは**この失敗より後に預けられた**
+    /// ——同じ書庫を先に尋ねた別のペインが答えたぶん——と確定するので、尋ねずに開き直せる。
+    /// 同じなら尋ねるしかない（空の鍵で `ArchivePasswordRequired` が戻り続ける形もここで
+    /// 止まる。「預かっているから」だけで使い回すと列挙と開き直しが無限に回る）。
+    ///
+    /// **値をログへ出さない**規律のため、この型も [`std::fmt::Debug`] を実装しない
+    /// （`ModalDialogKind` にも導出は無い）。
+    failed_password: Option<String>,
     pane_idx: usize,
     /// 失敗した列挙を出したタブの**安定 ID**（#1942 レビュー P2）。
     ///
@@ -84,14 +94,6 @@ pub struct ArchivePromptState {
     /// 今開いているプロンプト（外側から内側の順）。同時に開くのは通常 1 つだが、別の書庫の
     /// 要求がモーダル中に配送されれば入れ子になりうるので、上書きせず積む。
     open: Vec<OpenArchivePrompt>,
-    /// **尋ねずに**預かりの鍵で開き直した書庫。続けて 2 回は使い回さないための目印で、その書庫を
-    /// 実際に尋ね直したら消える。
-    ///
-    /// 鍵を預かっているのに [`AppError::ArchivePasswordRequired`] で戻り続ける形がある——空の鍵は
-    /// 正当な預かり値（`ArchivePassword` の `an_empty_password_is_still_a_stored_value`）だが、
-    /// provider へ渡せば「鍵が要る」で戻ってくる。無条件に使い回すと**列挙と開き直しが無限に
-    /// 回る**ので、1 往復で止めて尋ねる側へ落とす。
-    reused: Vec<std::path::PathBuf>,
 }
 
 /// 開いている鍵のプロンプト 1 つぶん（#1961）。
@@ -130,13 +132,7 @@ impl ArchivePromptState {
     }
 
     /// `archive` を尋ね始めた印を付ける。
-    ///
-    /// 使い回しの目印も落とす——尋ね直したなら、次に預かる鍵はこの失敗より新しい。
     fn begin(&mut self, archive: &std::path::Path) {
-        use crate::infrastructure::path_identity;
-
-        self.reused
-            .retain(|stored| !path_identity::same_path(stored, archive));
         self.open.push(OpenArchivePrompt {
             archive: archive.to_path_buf(),
             waiting: Vec::new(),
@@ -155,30 +151,6 @@ impl ArchivePromptState {
             return Vec::new();
         };
         self.open.remove(at).waiting
-    }
-
-    /// 預かっている鍵を**尋ねずに**使ってよいか。使うなら目印を付ける。
-    ///
-    /// - `retry` の要求なら無条件に使ってよい。[`DirectoryListingController::begin_password_prompt`]
-    ///   は尋ねる前に預かりを捨てるので、配送時に鍵があれば**この失敗より後に預けられた**もの
-    ///   （＝先に答えた別ペインのぶん）と確定する。
-    /// - `retry` でない要求では預かりが古いことがある。同じ書庫について**続けて 2 回は使わない**
-    ///   （[`Self::reused`] のループ止め）。
-    fn take_reuse(&mut self, archive: &std::path::Path, retry: bool) -> bool {
-        use crate::infrastructure::path_identity;
-
-        if retry {
-            return true;
-        }
-        if self
-            .reused
-            .iter()
-            .any(|stored| path_identity::same_path(stored, archive))
-        {
-            return false;
-        }
-        self.reused.push(archive.to_path_buf());
-        true
     }
 }
 
@@ -980,8 +952,14 @@ impl DirectoryListingController {
     /// 展開側（`with_archive_password`）は**通った鍵しか預けない**が、こちらは預けてから
     /// 開き直すしかない——鍵を試す手段が「もう 1 度列挙する」ことそのものだからである。
     /// 打ち間違いが残らないのは、次の失敗が [`AppError::ArchivePasswordIncorrect`] で戻り、
-    /// ここが**尋ねる前に預かりを捨てる**ため。捨てないと、間違えた鍵がその書庫に貼り付いて
+    /// **尋ねる直前に預かりを捨てる**ため。捨てないと、間違えた鍵がその書庫に貼り付いて
     /// 一覧もプレビューも失敗し続ける。
+    ///
+    /// **捨てるのはここではなく [`Self::open_archive_password`]**（#1961）。ここで捨てると、
+    /// 同じ書庫を先に尋ねた別ペインの正しい鍵まで消える——左右の再列挙が前後してずれた回に、
+    /// 遅れて戻った側の失敗が「たった今預けられた鍵」を巻き添えにする。代わりに
+    /// **今回の失敗が使った鍵**（[`ArchivePasswordRequest::failed_password`]）を連れていき、
+    /// 配送側が「預かりが入れ替わっているか」で判断する。
     ///
     /// # ループしない
     ///
@@ -1018,9 +996,11 @@ impl DirectoryListingController {
         // 入力が届いていないのか間違っていたのかを区別できない。判定は呼び出し元と同じく
         // [`AppError::root_cause`] 越しに行う（#1802。片方だけ剥がすと文言が入れ替わる）。
         let retry = matches!(error.root_cause(), AppError::ArchivePasswordIncorrect(_));
-        if retry {
-            state.services.archive_password.set(&archive, None);
-        }
+        // **今回の失敗が使った鍵**を連れていく（#1961）。通らなかった鍵を捨てるのは配送側
+        // （尋ねる直前）で、ここでは捨てない——ここで捨てると、**同じ書庫を先に尋ねた別ペインの
+        // 正しい鍵まで消える**。左右の再列挙が前後してずれた回に起こり、消えたぶんは尋ね直しに
+        // なるうえ、まだ開いていなかった側の開き直しも鍵を失って失敗する。
+        let failed_password = state.services.archive_password.password_for(&archive);
 
         let archive_name = archive
             .file_name()
@@ -1036,6 +1016,7 @@ impl DirectoryListingController {
                     archive,
                     archive_name,
                     retry,
+                    failed_password,
                     pane_idx,
                     view_id: state.ui.pane_manager.panes[pane_idx].tabs[tab_idx].view_id,
                     requested_path: requested_path.clone(),
@@ -1073,6 +1054,16 @@ impl DirectoryListingController {
         let Some(state) = (unsafe { popup_host::state_of(window) }) else {
             return;
         };
+        // **同じ書庫を今尋ねている最中なら、その答えを待つ**（#1961）。デュアルペインで左右とも
+        // 同じ暗号化書庫を開くと 2 件が同時に積まれ、1 枚目のモーダルループが 2 件目をその場で
+        // 配送する——ここで待たせないと、同じ書庫の同じ鍵を 2 回入力させることになる。
+        //
+        // **どのタブへ見せるかの判断より先に**待たせる。答えが出るまでにタブは動きうるし、
+        // 動いていたときの見せ方（`settle_waiting`）は答えが出てからでないと決められない。
+        let Some(request) = state.ui.archive_prompt.enqueue(request) else {
+            return;
+        };
+
         // 投函してから配送されるまでの間にタブが動きうる（#1942 レビュー P2）。**尋ねてよいのは
         // 失敗した当のタブが今もそのペインのアクティブであるときだけ**——`navigate_to_path` が
         // 動かすのはペインのアクティブタブなので、切り替わっていれば別のタブを書庫へ飛ばす。
@@ -1095,30 +1086,19 @@ impl DirectoryListingController {
             TabLookup::Gone => return,
         }
 
-        // **同じ書庫を今尋ねている最中なら、その答えを待つ**（#1961）。デュアルペインで左右とも
-        // 同じ暗号化書庫を開くと 2 件が同時に積まれ、1 枚目のモーダルループが 2 件目をその場で
-        // 配送する——ここで待たせないと、同じ書庫の同じ鍵を 2 回入力させることになる。
-        // 待たせたぶんは 1 枚目が閉じたときに `settle_waiting` が捌く。
-        let Some(request) = state.ui.archive_prompt.enqueue(request) else {
-            return;
-        };
-
-        // **鍵を預かっているなら尋ねない**（#1961）。展開側（`JobArchivePassword::password`）が
-        // 持つ「覚えている鍵があるあいだは尋ねない」と同じ規律を、一覧の側にも通す。先に答えた
-        // 別ペインのぶんがここへ届く（列挙は既に走り出していたので、失敗は答えの後に戻る）。
+        // **今回の失敗が使った鍵と違う鍵を預かっているなら、尋ねずに開き直す**（#1961）。違えば
+        // それは同じ書庫を先に尋ねた別ペインが答えたぶんで、こちらの列挙はその前に走り出して
+        // いた——尋ね直すのは、同じ鍵を 2 回入力させることに他ならない。展開側
+        // （`JobArchivePassword::password`）の「覚えている鍵があるあいだは尋ねない」と同じ規律。
         //
-        // 使ってよいかは [`ArchivePromptState::take_reuse`] が決める——古い預かりで
-        // `ArchivePasswordRequired` が戻り続ける形があるので、無条件には使い回さない。
-        if state
+        // **同じなら尋ねる。** 「預かっているから」だけで使い回すと、鍵を預かったまま
+        // `ArchivePasswordRequired` が戻り続ける形——空の鍵は正当な預かり値だが provider へ
+        // 渡せば「鍵が要る」で戻る——で列挙と開き直しが無限に回る。
+        let stored = state
             .services
             .archive_password
-            .password_for(&request.archive)
-            .is_some()
-            && state
-                .ui
-                .archive_prompt
-                .take_reuse(&request.archive, request.retry)
-        {
+            .password_for(&request.archive);
+        if stored.is_some() && stored != request.failed_password {
             let ArchivePasswordRequest {
                 pane_idx,
                 requested_path,
@@ -1136,7 +1116,12 @@ impl DirectoryListingController {
             view_id,
             requested_path,
             error,
+            ..
         } = request;
+        // **通らなかった鍵は捨ててから尋ねる**（#1397 の規律。捨てる場所を投函時からここへ移した
+        // のは #1961）。捨てないと、間違えた鍵がその書庫に貼り付いて一覧もプレビューも失敗し
+        // 続ける。ここまで来たということは、預かりがあってもそれは今失敗した鍵そのものである。
+        state.services.archive_password.set(&archive, None);
         // ここから先は**開く**。控えるのは開く直前で、上の早期 return には印を残さない
         // （残すと、尋ねていないプロンプトを後続が待ち続ける）。
         state.ui.archive_prompt.begin(&archive);
@@ -2682,6 +2667,7 @@ mod tests {
             archive: PathBuf::from(r"C:\secret.7z"),
             archive_name: "secret.7z".to_string(),
             retry: false,
+            failed_password: None,
             pane_idx,
             view_id: state.ui.pane_manager.panes[pane_idx].tabs[tab_idx].view_id,
             requested_path: encrypted_archive_path(),
@@ -2939,53 +2925,139 @@ mod tests {
         );
     }
 
-    /// **鍵を預かっているなら尋ねない**（#1961）。
+    /// **入れ替わった鍵で尋ねずに開き直す**（#1961）。
     ///
     /// 逆ペインの列挙は既に走り出しているので、その失敗は先に答えたぶんの**後で**戻ってくる。
-    /// このとき尋ね直すと、やはり同じ鍵を 2 回入力させることになる。
+    /// このとき尋ね直すと、やはり同じ鍵を 2 回入力させることになる。**「今回の失敗が使った鍵」
+    /// と違う**ことが、先に答えたぶんが預けられた証拠になる。
     #[test]
-    fn a_stored_password_reopens_the_other_pane_without_asking() {
-        let (mut state, dialogs, _) = dual_pane_password_state();
-        state
-            .services
-            .archive_password
-            .set(Path::new(r"C:\secret.7z"), Some("hunter2".to_string()));
+    fn a_password_stored_after_the_failure_reopens_without_asking() {
+        for failed in [None, Some("wrong".to_string())] {
+            let (mut state, dialogs, _) = dual_pane_password_state();
+            state
+                .services
+                .archive_password
+                .set(Path::new(r"C:\secret.7z"), Some("hunter2".to_string()));
 
-        with_modal_pump(&mut state, |state, window| {
-            let other = password_request(state, 1, 0);
-            unsafe { DirectoryListingController::open_archive_password(window, other) };
-        });
+            with_modal_pump(&mut state, |state, window| {
+                let mut other = password_request(state, 1, 0);
+                other.failed_password = failed.clone();
+                unsafe { DirectoryListingController::open_archive_password(window, other) };
+            });
 
-        assert!(
-            dialogs.archive_password_calls.lock().unwrap().is_empty(),
-            "預かっている鍵があるのに尋ねている"
-        );
+            assert!(
+                dialogs.archive_password_calls.lock().unwrap().is_empty(),
+                "失敗より後に預けられた鍵があるのに尋ねている（failed={failed:?}）"
+            );
+        }
     }
 
-    /// **預かりの使い回しは続けて 2 回しない**（#1961）。
+    /// **今回失敗した鍵そのものは使い回さない**（#1961）。
     ///
-    /// 空の鍵は正当な預かり値だが provider へ渡せば「鍵が要る」で戻る——無条件に使い回すと
-    /// 列挙と開き直しが無限に回る。2 度目は尋ねる側へ落として止める。
+    /// 空の鍵は正当な預かり値だが provider へ渡せば「鍵が要る」で戻る。「預かっているから」
+    /// だけで使い回すと列挙と開き直しが無限に回るので、同じ鍵なら尋ねる側へ落とす。
+    /// 尋ねる直前に**その鍵を捨てる**ことまで見る（残ると、間違えた鍵がその書庫に貼り付く）。
     #[test]
-    fn a_stored_password_is_not_reused_twice_in_a_row() {
+    fn the_password_that_just_failed_is_dropped_and_asked_about_again() {
         let (mut state, dialogs, _) = dual_pane_password_state();
-        dialogs.push_archive_password_result(Some("hunter2".to_string()));
+        dialogs.push_archive_password_result(None);
         state
             .services
             .archive_password
             .set(Path::new(r"C:\secret.7z"), Some(String::new()));
 
         with_modal_pump(&mut state, |state, window| {
-            let first = password_request(state, 0, 0);
-            unsafe { DirectoryListingController::open_archive_password(window, first) };
-            let second = password_request(state, 0, 0);
-            unsafe { DirectoryListingController::open_archive_password(window, second) };
+            let mut request = password_request(state, 0, 0);
+            request.failed_password = Some(String::new());
+            unsafe { DirectoryListingController::open_archive_password(window, request) };
         });
 
         assert_eq!(
             dialogs.archive_password_calls.lock().unwrap().len(),
             1,
-            "同じ預かりを使い回し続けている（開き直しが止まらない）"
+            "同じ鍵を使い回し続けている（開き直しが止まらない）"
+        );
+        assert!(
+            state
+                .services
+                .archive_password
+                .password_for(Path::new(r"C:\secret.7z"))
+                .is_none(),
+            "通らなかった鍵が預かりに残っている"
+        );
+    }
+
+    /// **投函の時点では捨てない**（#1961）。
+    ///
+    /// 捨ててしまうと、同じ書庫を先に尋ねた別ペインの**正しい鍵**まで消える——左右の再列挙が
+    /// 前後してずれた回に、遅れて戻った側の失敗が巻き添えにする。消えれば尋ね直しになるうえ、
+    /// まだ開き直していなかった側も鍵を失って失敗する。
+    #[test]
+    fn a_late_retry_failure_keeps_the_password_another_pane_just_stored() {
+        use crate::presentation::windows::window_state::pane_test_support::create_test_state_observing_dialogs;
+
+        let (mut state, dialogs) = create_test_state_observing_dialogs(Arc::new(
+            crate::tests::mocks::MockFileSystem::new(vec![]),
+        ));
+        attach_mock_list_view(&mut state);
+        // 先に別ペインが答えた鍵が預かられている状態。
+        state
+            .services
+            .archive_password
+            .set(Path::new(r"C:\secret.7z"), Some("right".to_string()));
+
+        let job = JobId::from_raw(1);
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .in_flight_listing = Some(job);
+
+        // 遅れて戻った「鍵違い」の失敗。**投函だけ**を見るので配送は回さない。
+        DirectoryListingController::handle_list_dir_complete(
+            &mut state,
+            HWND(std::ptr::null_mut()),
+            ListDirCompletion {
+                job_id: job,
+                pane_index: 0,
+                path: encrypted_archive_path(),
+                result: Err(AppError::ArchivePasswordIncorrect("secret.7z".to_string())),
+            },
+        );
+
+        assert_eq!(
+            state
+                .services
+                .archive_password
+                .password_for(Path::new(r"C:\secret.7z")),
+            Some("right".to_string()),
+            "先に答えられた鍵が、遅れて戻った失敗に巻き添えで消されている"
+        );
+        assert!(
+            dialogs.archive_password_calls.lock().unwrap().is_empty(),
+            "前提: ここは投函だけで、まだ尋ねていない"
+        );
+    }
+
+    /// **書庫の同一性は預かり所と同じ比較器で見る**（#958 / #1961）。
+    ///
+    /// `PathBuf` の `==` に戻すと綴り違いで別物になり、同じ書庫なのに 2 回尋ねる。
+    #[test]
+    fn the_same_archive_spelled_differently_still_waits_for_the_open_prompt() {
+        let (mut state, dialogs, _) = dual_pane_password_state();
+        dialogs.push_archive_password_result(Some("hunter2".to_string()));
+        dialogs.set_archive_password_on_show(crate::tests::modal_pump::deliver_pending);
+
+        with_modal_pump(&mut state, |state, window| {
+            let mut other = password_request(state, 1, 0);
+            other.archive = PathBuf::from(r"c:\SECRET.7z");
+            post_password_prompt(window, other);
+            let mine = password_request(state, 0, 0);
+            unsafe { DirectoryListingController::open_archive_password(window, mine) };
+        });
+
+        assert_eq!(
+            dialogs.archive_password_calls.lock().unwrap().len(),
+            1,
+            "綴りが違うだけの同じ書庫を別物として扱っている"
         );
     }
 

@@ -605,6 +605,15 @@ impl DialogService for MockDialogService {
             .lock()
             .unwrap()
             .push((archive_name.to_string(), retry));
+        // **答えは先に決める。** 仕掛けの中から別のダイアログが開くと、そちらが先に
+        // `pop_front` して**積んだ順と尋ねられた順がずれる**（記録は上で済んでいるのに答えだけ
+        // 入れ替わる）。取り出してから走らせれば、どちらの順序も積んだ順のままになる。
+        let answer = self
+            .archive_password_results
+            .lock()
+            .unwrap()
+            .pop_front()
+            .flatten();
         // **答えを返す前に**走らせる（#1961）。ここが「モーダルが開いている最中」で、製品では
         // モーダルループが未消費の投函を配送している区間にあたる。ロックは持ったまま入らない
         // ——仕掛けの中から同じモックを触りうる（配送先がまたダイアログを開く）。
@@ -613,11 +622,7 @@ impl DialogService for MockDialogService {
             hook();
             *self.archive_password_on_show.lock().unwrap() = Some(hook);
         }
-        self.archive_password_results
-            .lock()
-            .unwrap()
-            .pop_front()
-            .flatten()
+        answer
     }
 
     fn show_split_dialog(
