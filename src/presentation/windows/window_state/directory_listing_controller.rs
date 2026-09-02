@@ -103,13 +103,17 @@ struct OpenArchivePrompt {
 }
 
 impl ArchivePromptState {
-    /// `archive` のプロンプトが開いていれば、`request` を後続として積む（積んだら `true`）。
+    /// `archive` のプロンプトが開いていれば、`request` を後続として積む。
+    ///
+    /// 積んだなら `None`。積む先が無ければ **`request` をそのまま返す**（呼び出し元が続きへ
+    /// 進めるよう、値を落とさない。`modal_pump::capture` と同じ形）。
     ///
     /// 照合は預かり所と**同じ比較器**で行う（[`path_identity::same_path`]。`PathBuf` の `==` は
     /// 大文字小文字の違いで取りこぼす, #958）。
     ///
     /// [`path_identity::same_path`]: crate::infrastructure::path_identity::same_path
-    fn enqueue(&mut self, request: ArchivePasswordRequest) -> Result<(), ArchivePasswordRequest> {
+    #[must_use]
+    fn enqueue(&mut self, request: ArchivePasswordRequest) -> Option<ArchivePasswordRequest> {
         use crate::infrastructure::path_identity;
 
         match self
@@ -119,9 +123,9 @@ impl ArchivePromptState {
         {
             Some(prompt) => {
                 prompt.waiting.push(request);
-                Ok(())
+                None
             }
-            None => Err(request),
+            None => Some(request),
         }
     }
 
@@ -1095,7 +1099,7 @@ impl DirectoryListingController {
         // 同じ暗号化書庫を開くと 2 件が同時に積まれ、1 枚目のモーダルループが 2 件目をその場で
         // 配送する——ここで待たせないと、同じ書庫の同じ鍵を 2 回入力させることになる。
         // 待たせたぶんは 1 枚目が閉じたときに `settle_waiting` が捌く。
-        let Err(request) = state.ui.archive_prompt.enqueue(request) else {
+        let Some(request) = state.ui.archive_prompt.enqueue(request) else {
             return;
         };
 
