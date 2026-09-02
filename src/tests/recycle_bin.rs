@@ -548,6 +548,35 @@ fn count_pairs(bin: Option<&Path>, error: &mut Option<String>) -> Option<HashSet
 /// 残すより、次の実行に託すほうが安い。
 const STABLE_COUNT_ATTEMPTS: usize = 3;
 
+/// 掃き出しと「列挙から項目を隠すテスト」を排他にする関門（#1953）。
+///
+/// 「覗けなかった項目がある」判定は**ボリューム全体**を見る（どの一時ディレクトリのものかは
+/// 特定できないので、そう作ってある。[`sweep_bin_complaint`] の doc）。つまり `$I` を掴んで
+/// いるテストが 1 本走っているだけで、**同時に落ちた無関係な掃き出しまで一様に目印を残す**
+/// ——`%TEMP%` に残骸が散り、[`FAILURE_MARKER`] が出力に混ざって「この目印が出たら残骸が
+/// 在る」という診断の意味が壊れる。`temp_dir()` の呼び出しはテストバイナリ全体で 30 か所ある
+/// ので、並行実行ではほぼ毎回どれかが当たる。
+///
+/// **掃き出し同士は並べてよい**（互いの判定を壊さない）ので `RwLock` にして、掃き出しが
+/// `read`・隠す側が `write` を取る。
+static ENUM_GATE: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+thread_local! {
+    /// このスレッドが [`ENUM_GATE`] の `write` を握っているか。
+    static ENUM_GATE_HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// 掃き出し 1 回ぶんの共有ロック。
+///
+/// **`write` を握っているスレッドでは取らない。** 隠す側のテストは `$I` を掴んだまま自分の
+/// [`SweptTempDir`] を落とす——そこで `read` を取りにいくと `RwLock` は自己デッドロックする。
+fn enum_gate_shared() -> Option<std::sync::RwLockReadGuard<'static, ()>> {
+    if ENUM_GATE_HELD.with(std::cell::Cell::get) {
+        return None;
+    }
+    Some(ENUM_GATE.read().unwrap_or_else(|e| e.into_inner()))
+}
+
 /// 「元の場所」が `root` 配下にあるごみ箱項目を消す（#1920 / #1922）。**回収し切れなければ
 /// 苦情を返す。**
 ///
@@ -578,10 +607,20 @@ const STABLE_COUNT_ATTEMPTS: usize = 3;
 /// **列挙に出ない相手の不在は証明できない**ので、シェルに聞くのをやめて `$Recycle.Bin\<SID>`
 /// を素の `read_dir` で数え、シェルが返した件数と突き合わせる。差があれば「覗けなかった項目が
 /// ある」と分かる——**どの一時ディレクトリのものかは特定できなくても、目印を落とさない判断は
-/// できる**。保守的に倒れる（覗けない項目が在る間は目印が残るだけ）ので、利用者の項目に
-/// 誤って触ることはない。
+/// できる**。利用者の項目に誤って触ることはない（消す相手は従来どおり `root` 配下だけ）。
 ///
 /// 数えるのは「`$R` と対になっている `$I`」だけである（[`paired_metadata_names`]）。
+///
+/// ## 判定はボリューム全体なので、止まるのも全部である
+///
+/// 覗けない項目が 1 件在る間、**その項目と無関係な掃き出しまで**撤去を見送る。掴んでいる
+/// 相手が去れば次の実行が全部拾い直すので通常は自己修復するが、**恒久的に掴まれた場合は
+/// `%TEMP%` の残骸が実行ごとに増え、[`reap_orphans`] もそれを拾えない**（残骸 1 個につき
+/// シェル列挙を最大 [`STABLE_COUNT_ATTEMPTS`] 回払うので、起動も重くなる）。「目印が残るだけ」
+/// で済む話ではない、というのがこの判定の代金である。
+///
+/// テストが自分で `$I` を掴む回は [`ENUM_GATE`] が他の掃き出しを止めるので、この巻き添えは
+/// `cargo test` の中では起きない。
 ///
 /// ## 数えるのは列挙の前と後の 2 回で、**揃った回だけ**を採る
 ///
@@ -605,6 +644,9 @@ const STABLE_COUNT_ATTEMPTS: usize = 3;
 /// [`purge_recycled`] はごみ箱から対を消すので、先に消すと 2 回目の数えから自分の項目が
 /// 落ち、差が生まれる。
 fn sweep_bin_complaint(root: &Path) -> Option<String> {
+    // 隠す側が走っている間は待つ（[`ENUM_GATE`]）。判定はボリューム全体を見るので、
+    // 並べると無関係な掃き出しまで目印を残す。
+    let _gate = enum_gate_shared();
     let Some(volume) = volume_root(root) else {
         return Some(format!(
             "残骸を数えるボリュームを決められなかった（残骸がごみ箱に残る）: {}",
@@ -658,7 +700,14 @@ fn sweep_bin_complaint(root: &Path) -> Option<String> {
     if let Some(why) = count_error {
         reasons.push(why);
     }
-    // 揃わなかった回は突き合わせを見送る（0 件＝覗けなかった項目は無い、と読む）。
+    // **揃わなかった回は突き合わせを見送る**（0 件＝覗けなかった項目は無い、と読む）。
+    //
+    // このモジュールは「測れなかったを大丈夫へ畳まない」を繰り返し規則にしているが、ここは
+    // **逆へ倒す**。揃わないのはごみ箱が動いているときで、それは列挙が長いほど（＝利用者の
+    // ごみ箱が大きいほど）起きやすい——苦情側へ倒すと、そういうマシンでは**毎回すべての
+    // 掃き出しが目印を残す**ことになり、`%TEMP%` の残骸が単調に増える。それは掃き出しが
+    // 防ぐために在るもの（#1708 / #1920）そのものである。見送る側の代償は「その回だけ
+    // 見落とす」で、次の実行が拾い直す。
     let blind = settled.map_or(0, |pairs| pairs.saturating_sub(found.on_volume));
 
     // 読み直す相手は [`purge_recycled`] が返す——`$R` が消えた対は `$I` の側が残骸になる。
@@ -1086,8 +1135,6 @@ mod tests {
     /// ——残骸が `%TEMP%` に残ったままになる（#1708 に戻る）。
     #[test]
     fn the_sweep_takes_back_what_the_code_under_test_recycled() {
-        // 撤去されることを測るので、列挙から項目を隠すテストとは並べない（[`reaper_lock`]）。
-        let _serial = reaper_lock();
         let _com = ComScope::new();
         let root;
         let trash = {
@@ -1373,26 +1420,41 @@ mod tests {
         assert_eq!(orphan_pid(".tmpAbCdEf"), None, "素の一時ディレクトリ");
     }
 
-    /// 回収の実績を測るテストを直列化する関門。
+    /// 掃除役を直接呼ぶテストを直列化する関門。
     ///
-    /// 相手は 2 つあり、**どちらも「誰のものでもない共有資源」**なので、握る側を数える形には
-    /// できない。呼ぶ側を並べないことで避ける。
+    /// [`reap_orphans`] は `%TEMP%` **全域**を相手に「死んだ PID のディレクトリ」を消す。
+    /// 掃除役を呼ぶテストと、掃除役に見せるための残骸を組み立てるテストが並行に走ると、
+    /// **組み立ての途中で相手に消される**（`write` が `NotFound` で落ちる）。共有資源を
+    /// 握る側を数える形にはできない（`%TEMP%` は誰のものでもない）ので、呼ぶ側を並べない。
     ///
-    /// - `%TEMP%`: [`reap_orphans`] は全域を相手に「死んだ PID のディレクトリ」を消す。
-    ///   掃除役を呼ぶテストと、掃除役に見せるための残骸を組み立てるテストが並行に走ると、
-    ///   **組み立ての途中で相手に消される**（`write` が `NotFound` で落ちる）。
-    /// - **ごみ箱**（#1953）: 掃き出しの「覗けなかった項目がある」判定は**ボリューム全体**を
-    ///   見る——どの一時ディレクトリのものかは特定できないので、そう作ってある
-    ///   （[`sweep_bin_complaint`] の doc）。つまり
-    ///   [`a_sweep_that_cannot_see_every_item_keeps_its_temp_dir`] が `$I` を掴んでいる間は、
-    ///   **並行して落ちた掃き出しも一様に目印を残す**。撤去されることを assert する側と
-    ///   隠す側を並べない。
-    ///
-    /// [`a_sweep_that_cannot_see_every_item_keeps_its_temp_dir`]:
-    ///     tests::a_sweep_that_cannot_see_every_item_keeps_its_temp_dir
+    /// ごみ箱のほうは別の関門が持つ（[`ENUM_GATE`]）——あちらは掃き出し同士を並べたまま
+    /// 隠す側とだけ排他にするので、こちらとは粒度が違う。
     fn reaper_lock() -> std::sync::MutexGuard<'static, ()> {
         static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// [`ENUM_GATE`] の排他側。握っている間、**他のスレッドの掃き出しは待つ**。
+    ///
+    /// 自スレッドの掃き出し（隠す側テスト自身の [`SweptTempDir`] の `Drop`）だけは通す
+    /// ——通さないと自己デッドロックする。その判定は [`enum_gate_shared`] が持つ。
+    struct EnumGateExclusive(Option<std::sync::RwLockWriteGuard<'static, ()>>);
+
+    impl EnumGateExclusive {
+        fn acquire() -> Self {
+            let guard = ENUM_GATE.write().unwrap_or_else(|e| e.into_inner());
+            ENUM_GATE_HELD.with(|held| held.set(true));
+            Self(Some(guard))
+        }
+    }
+
+    impl Drop for EnumGateExclusive {
+        fn drop(&mut self) {
+            // 印を先に下ろす。逆にすると、ロックを手放した直後から自スレッドの掃き出しが
+            // 関門を素通りする窓ができる。
+            ENUM_GATE_HELD.with(|held| held.set(false));
+            self.0.take();
+        }
     }
 
     /// **開けたことは走っている証拠にならない**（#1935）。
@@ -1633,9 +1695,9 @@ mod tests {
     fn a_sweep_that_cannot_see_every_item_keeps_its_temp_dir() {
         use std::os::windows::fs::OpenOptionsExt;
 
-        // `$I` を掴んでいる間は**並行して落ちた掃き出しも一様に目印を残す**ので、撤去を
-        // 測る側と並べない（[`reaper_lock`]）。
-        let _serial = reaper_lock();
+        // `$I` を掴んでいる間は**並行して落ちた掃き出しも一様に目印を残す**ので、他の
+        // 掃き出しを止めてから隠す（[`ENUM_GATE`]）。
+        let _hidden = EnumGateExclusive::acquire();
         let _com = ComScope::new();
 
         let swept = temp_dir();
@@ -1807,8 +1869,8 @@ mod tests {
     /// **その状態を作れない。** 2 通り試して両方とも実測で否定された:
     ///
     /// - `$I` を開いて削除を止めると、**シェルの列挙が項目ごと見失う**——`FILE_SHARE_READ` を
-    ///   許しても `items_deleted_under` は `Ok(([], 0))` を返す（読み取り共有だけでは足りない）。
-    ///   `$R` すら選ばれないので、この分岐へ入らない。
+    ///   許しても [`shell_action::items_deleted_under`] の `paths` は空になる（読み取り共有
+    ///   だけでは足りない）。`$R` すら選ばれないので、この分岐へ入らない。
     /// - `$I` に削除拒否の ACE を置いても消せる。親（`$Recycle.Bin\<SID>`）の
     ///   `FILE_DELETE_CHILD` が効くためで、そちらを触るのは**利用者のごみ箱の ACL を変える**
     ///   ことになる。
