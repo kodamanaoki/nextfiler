@@ -3537,6 +3537,14 @@ impl FileOperationController {
     /// 3 区間へ割れば、`MessageBoxW` の間に再入した `wnd_proc` と重ならない（`popup_host` と
     /// 同じ形。この関数が `state` ではなく `window` を取るのはそのため）。
     ///
+    /// **自インスタンス発のドラッグもここへ来る。** 選択が全部ローカル物理パスなら
+    /// `item_list_view::dnd::run_external_drag` が `CF_HDROP` でシェル製の `IDataObject` を
+    /// 起こすので、逆ペインやツリーへ落としても受けるのは `ExternalDropTarget::Drop` ——つまり
+    /// 「外部」は出所ではなく**運び方（OLE）**を指す。その場合も借用は生きていない：ドラッグを
+    /// 起こす側（一覧の `wnd_proc`）は `with_window_state` で借用を閉じてから `SHDoDragDrop` を
+    /// 呼ぶ。投函経路（`handle_internal_drop`）へ行くのは、手動フォールバックの内部 D&D と
+    /// 自前仮想ドラッグ（クラウド / アーカイブ）だけ。
+    ///
     /// 門番の述語と文言は合流点と共有する（[`Self::transfer_needs_confirm`] /
     /// [`Self::transfer_confirm_text`]）ので、設定の読み方が経路で分かれることはない。
     ///
