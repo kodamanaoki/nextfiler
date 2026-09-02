@@ -4285,7 +4285,6 @@ mod tests {
     fn dragging_a_pin_onto_another_pin_reorders_instead_of_transferring() {
         use crate::presentation::components::specs::DropDestination;
         use crate::presentation::windows::window_state::FileOperationController;
-        use windows::Win32::Foundation::HWND;
 
         // (掴むピンの登録順 index, ドロップ y, 期待する並び, 説明)。
         // 1 行 = 2 単位で、可視行は `0:見出し 1:c 2:a 3:b`。
@@ -4318,14 +4317,15 @@ mod tests {
                 "ピンノードを掴んだドラッグは武装する: {why}"
             );
 
-            let handled = FileOperationController::handle_external_drop(
-                &mut state,
-                HWND(std::ptr::null_mut()),
-                vec![PathBuf::from(grabbed_path)],
-                DropDestination::View { view, x: 0, y: *y },
-                false,
-                false,
-            );
+            let handled = crate::tests::modal_pump::with_modal_pump(&mut state, |_s, w| unsafe {
+                FileOperationController::handle_external_drop(
+                    w,
+                    vec![PathBuf::from(grabbed_path)],
+                    DropDestination::View { view, x: 0, y: *y },
+                    false,
+                    false,
+                )
+            });
 
             assert!(handled, "並べ替えを引き受ける: {why}");
             assert_eq!(pin_order(&mgr), *expected, "config の並び: {why}");
@@ -4360,7 +4360,6 @@ mod tests {
     fn only_an_armed_pin_drag_reorders() {
         use crate::presentation::components::specs::DropDestination;
         use crate::presentation::windows::window_state::FileOperationController;
-        use windows::Win32::Foundation::HWND;
 
         // (武装するか, 説明)
         let cases: &[(bool, &str)] = &[
@@ -4387,14 +4386,15 @@ mod tests {
                 FileOperationController::pinned_insertion_row(&state, view, 0, 5).is_none(),
                 "挿入線を出さない: {why}"
             );
-            FileOperationController::handle_external_drop(
-                &mut state,
-                HWND(std::ptr::null_mut()),
-                vec![PathBuf::from("C:\\pin\\c")],
-                DropDestination::View { view, x: 0, y: 5 },
-                false,
-                false,
-            );
+            crate::tests::modal_pump::with_modal_pump(&mut state, |_s, w| unsafe {
+                FileOperationController::handle_external_drop(
+                    w,
+                    vec![PathBuf::from(r"C:\pin\c")],
+                    DropDestination::View { view, x: 0, y: 5 },
+                    false,
+                    false,
+                )
+            });
             assert_eq!(pin_order(&mgr), ["c", "a", "b"], "config の並び: {why}");
             assert_eq!(
                 pin_row_names(&state, section),
@@ -4495,7 +4495,6 @@ mod tests {
     fn a_pin_drag_cannot_transfer_onto_the_children_of_an_expanded_pin() {
         use crate::presentation::components::specs::DropDestination;
         use crate::presentation::windows::window_state::FileOperationController;
-        use windows::Win32::Foundation::HWND;
 
         // (武装するか, ドラッグ元のパス, ドロップを引き受けるか, 説明)。
         //
@@ -4564,14 +4563,15 @@ mod tests {
                 FileOperationController::pinned_insertion_row(&state, view, 0, *y).is_none(),
                 "ピン行以外に挿入線は出ない: {why}"
             );
-            let handled = FileOperationController::handle_external_drop(
-                &mut state,
-                HWND(std::ptr::null_mut()),
-                vec![PathBuf::from(*source)],
-                target,
-                false,
-                false,
-            );
+            let handled = crate::tests::modal_pump::with_modal_pump(&mut state, |_s, w| unsafe {
+                FileOperationController::handle_external_drop(
+                    w,
+                    vec![PathBuf::from(*source)],
+                    target,
+                    false,
+                    false,
+                )
+            });
 
             assert_eq!(handled, *handled_expected, "ドロップの引き受け: {why}");
             // どちらの場合もピンの並びは動かない（並べ替えではない）。
@@ -4584,16 +4584,19 @@ mod tests {
         }
     }
 
-    /// 外部ドロップの確認（#1484）を出す間は、**ドロップを引き受けなかった**と返す。
+    /// 外部ドロップの確認（#1484）を断ったら、**ドロップを引き受けなかった**と返す。
     ///
     /// 戻り値は `IDropTarget::Drop` がドラッグ元へ返す `DROPEFFECT` になる（真＝`COPY`＝受理
     /// 成功 / 偽＝`NONE`）。ジョブが 1 件も投入されていないのに受理成功を返すと、ドラッグ元の
     /// アプリには「コピーが成立した」と伝わる（PR#1914 のレビュー指摘）。
     ///
-    /// **#1957 で確認が投函になった**ので、答えを待たずに戻る＝承諾しても偽になる。返しうるのは
-    /// `COPY` か `NONE` だけ（`MOVE` は返さない）なので、ドラッグ元が自分で消すことはなく、
-    /// 「成立した」と伝えない側へ倒れる。**承諾／拒否の別は投入の有無で測る**——戻り値で見ると
-    /// 「そもそも確認が出ていない」と区別が付かない。
+    /// **この経路だけは確認を投函しない**（#1957。理由は `handle_external_drop` の doc）。
+    /// 投函して戻ると逆に「受理しなかった」と伝えた操作を後から実行することになり、ドラッグ元が
+    /// 拒否を見て一時データを片付けたり、利用者が引き直したりすると出所の消失や二重投入に
+    /// なる（PR#1963 のレビュー指摘）。ここが測るのは**戻り値が答えに追随すること**。
+    ///
+    /// **承諾側も測る**——常に偽を返す退行なら、断った側だけ見ていても緑のまま通る。投入の
+    /// 有無も併せて見るのは、戻り値だけでは「そもそも確認が出ていない」と区別が付かないため。
     #[test]
     fn a_refused_external_drop_confirmation_is_not_accepted() {
         use crate::presentation::components::specs::DropDestination;
@@ -4622,12 +4625,10 @@ mod tests {
             state.services.dialog_service = dialogs.clone();
 
             let view = state.ui.tree_view_state.view.as_ref().unwrap().get_handle();
-            // 確認は投函になった（#1957）ので、配送まで回してから測る。
-            let handled = crate::tests::modal_pump::with_modal_pump(&mut state, |s, w| {
+            let handled = crate::tests::modal_pump::with_modal_pump(&mut state, |_s, w| unsafe {
                 FileOperationController::handle_external_drop(
-                    s,
                     w,
-                    vec![PathBuf::from("C:\\outside\\file.txt")],
+                    vec![PathBuf::from(r"C:\outside\file.txt")],
                     DropDestination::View { view, x: 0, y: 5 },
                     false,
                     false,
@@ -4639,14 +4640,13 @@ mod tests {
                 1,
                 "確認ダイアログが出ていない（設定が届いていない）: {why}"
             );
-            assert!(
-                !handled,
-                "確認へ回した時点で受理は成立していない（`DROPEFFECT_NONE`）: {why}"
-            );
+            // **戻り値は答えに追随する**（#1957）。この経路だけ確認を投函せず同期で待つのは、
+            // 戻り値がそのままドラッグ元へ返す `DROPEFFECT` になるため。
+            assert_eq!(handled, submitted, "ドロップの引き受け: {why}");
             assert_eq!(
                 !state.ui.pending_transfer_report.is_empty(),
                 submitted,
-                "{why}"
+                "投入の有無: {why}"
             );
         }
     }

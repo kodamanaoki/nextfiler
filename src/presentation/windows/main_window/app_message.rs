@@ -594,10 +594,13 @@ pub enum ModalDialogKind {
     /// 出所 FS・読み取り専用・宛先の妥当性——はすべて投函より前で済んでいて、ここに残って
     /// いるのは「尋ねて、答えを投入につなぐ」ことだけ。
     ///
-    /// **投函すると呼び出し元は `JobId` を得られない**。外部ドロップ（`IDropTarget::Drop`）は
-    /// その戻り値をドラッグ元へ返す効果に使うので、確認が有効な間は `DROPEFFECT_NONE`
-    /// （＝受理しなかった）になる。返しうるのは `COPY` か `NONE` だけ（`MOVE` は返さない）
-    /// なので、ドラッグ元が自分で消すことはない——「コピーが成立した」と伝えない側へ倒れる。
+    /// **投函すると呼び出し元は `JobId` を得られない。** 貼り付けの後始末（#873 / #874）は
+    /// そのため控えを合流点へ預ける（`PasteFollowUp`）。
+    ///
+    /// **外部ドロップ（`IDropTarget::Drop`）はこのバリアントを使わない。** 戻り値がそのまま
+    /// ドラッグ元へ返す `DROPEFFECT` になるので、答えを待たずに戻ると「受理しなかった」と
+    /// 伝えた操作を後から実行することになる。あちらは `wnd_proc` の借用の内側に居ないので、
+    /// 借用を 3 区間へ割ってその場で訊く（`FileOperationController::handle_external_drop`）。
     TransferConfirm {
         request: Box<
             crate::presentation::windows::window_state::file_operation_controller::TransferConfirmRequest,

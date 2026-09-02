@@ -4383,6 +4383,33 @@ mod tests {
         }
     }
 
+    /// **投入まで行かなかった控えは、明示的に捨てなくても片付く**（PR#1963 レビュー P3）。
+    ///
+    /// `keep` を通らない経路は数え上げられない——投函が `PostMessageW` の失敗で落ちる、配送先が
+    /// `state_of` を取れずに早期 return する、といった「要求ごと捨てられる」形があるため。
+    /// 各所に `discard()` を置く形だとその一覧を人が保つことになるので、`Drop` へ寄せてある。
+    ///
+    /// ここでは**要求を作って落とすだけ**（呼び出し経路を一切通さない）で片付くことを見る。
+    /// `keep` を通した側は
+    /// [`a_paste_follow_up_survives_the_confirmation_and_follows_the_answer`] が測る。
+    #[test]
+    fn a_dropped_paste_follow_up_cleans_up_its_temp_dir() {
+        use crate::presentation::windows::window_state::file_operation_controller::PasteFollowUp;
+
+        let temp_dir = std::env::temp_dir().join("nextfiler-1963-drop");
+        std::fs::create_dir_all(&temp_dir).expect("一時ディレクトリを作れるべき");
+
+        drop(PasteFollowUp {
+            declare_move: None,
+            temp_dir: Some(temp_dir.clone()),
+        });
+
+        assert!(
+            !temp_dir.exists(),
+            "投入まで行かなかった実体化物が残っている"
+        );
+    }
+
     #[test]
     fn a_retry_from_the_report_still_asks_for_confirmation() {
         use crate::domain::file_system::TransferSource;

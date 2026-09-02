@@ -167,6 +167,32 @@ pub struct TransferConfirmRequest {
     pub(super) paste_follow_up: PasteFollowUp,
 }
 
+/// 外部ドロップの門番を通した結果（#1957）。
+enum ExternalDropPlan {
+    /// 確認より手前で答えが出た（並べ替え・ショートカット作成・不適格）。値がそのまま
+    /// `IDropTarget::Drop` の返す効果になる。
+    Handled(bool),
+    /// 確認（要るなら）と投入へ進む。
+    Transfer(Box<ExternalDropTransfer>),
+}
+
+/// 外部ドロップで確定した投入の材料（#1957）。
+///
+/// 門番を通した後の値なので、**確認を跨いで引き直すものは 1 つも無い**。
+struct ExternalDropTransfer {
+    is_move: bool,
+    sources: Vec<TransferSource>,
+    dest: VirtualPath,
+    dest_fs: std::sync::Arc<dyn crate::domain::FileSystem>,
+    undo_src_dir: Option<PathBuf>,
+    policy: super::TransferPolicy,
+    /// 操作前の確認（#1484）を出すなら、その `DialogService`。`None` は訊かない設定。
+    ///
+    /// **`Arc` で連れていくのは借用を閉じてから使うため。** ここが `Some` の間だけ区間 2 が
+    /// 走り、その間 `WindowState` の借用は 1 つも生きていない。
+    confirm_with: Option<std::sync::Arc<dyn crate::presentation::dialogs::service::DialogService>>,
+}
+
 /// 貼り付けの投入に伴う後始末（#873 / #874）。
 ///
 /// どちらも **`JobId` が決まってからでないと控えられない**のに、操作前の確認（#1484）が
@@ -186,22 +212,30 @@ pub struct PasteFollowUp {
 }
 
 impl PasteFollowUp {
-    /// 投入できたので控える。
-    fn keep(self, state: &mut WindowState, job_id: crate::application::job_manager::JobId) {
-        if let Some(pending) = self.declare_move {
+    /// 投入できたので控える（＝[`Drop`] の後始末を解除する）。
+    fn keep(&mut self, state: &mut WindowState, job_id: crate::application::job_manager::JobId) {
+        if let Some(pending) = self.declare_move.take() {
             state.ui.pending_paste_move.insert(job_id, pending);
         }
-        if let Some(dir) = self.temp_dir {
+        if let Some(dir) = self.temp_dir.take() {
             state.ui.pending_paste_temp.insert(job_id, dir);
         }
     }
+}
 
-    /// 投入しなかったので捨てる。
-    ///
-    /// 切り取り元アプリの状態は触らない（何も起きていないので申告することが無い）。実体化物は
-    /// そのまま残さない。
-    fn discard(self) {
-        if let Some(dir) = self.temp_dir
+/// **投入されなかった控えは落ちるときに片付ける。**
+///
+/// [`keep`](PasteFollowUp::keep) を通らなかった経路が 1 つでもあると、実体化した一時
+/// ディレクトリ（#874。数 GB になりうる）が永久に残る。そして**その経路は数え上げられない**
+/// ——投函が `PostMessageW` の失敗で落ちる、配送先が `state_of` を取れずに早期 return する、
+/// といった「要求ごと捨てられる」形があるため（PR#1963 レビュー P3）。
+///
+/// 明示的な `discard()` を各所に置く形にすると、その一覧を保つのは人の仕事になる。所有権が
+/// 落ちる場所は必ず 1 つなので、そこへ寄せる。切り取り元アプリの状態は触らない（何も起きて
+/// いないので申告することが無い）。
+impl Drop for PasteFollowUp {
+    fn drop(&mut self) {
+        if let Some(dir) = self.temp_dir.take()
             && let Err(e) = std::fs::remove_dir_all(&dir)
         {
             log::warn!("failed to remove paste temp dir {}: {e}", dir.display());
@@ -579,7 +613,7 @@ impl FileOperationController {
         // `MessageBoxW` も OS の中で投函済みの `AppMessage` を同じスレッドの `wnd_proc` へ
         // 配送する。確認が要らない設定（既定）ならそのまま投入するので、投函を挟むのは実際に
         // 尋ねるときだけ（削除の確認 #1942 と同じ作法）。
-        if state.confirmation_policy().before_transfer(is_move) {
+        if Self::transfer_needs_confirm(state, is_move) {
             // **ラベルも降ろす。** `current_op_label` を消費するのは
             // [`with_job_manager_history`](Self::with_job_manager_history) の `take()` だけで、
             // 呼び出し側はどれもここへ来る直前に「コピー」「移動」を立てている。ここは
@@ -635,7 +669,7 @@ impl FileOperationController {
         undo_src_dir: Option<PathBuf>,
         src_listing: Option<VirtualPath>,
         policy: super::TransferPolicy,
-        paste_follow_up: PasteFollowUp,
+        mut paste_follow_up: PasteFollowUp,
     ) -> Option<crate::application::job_manager::JobId> {
         let target_dir = dest.fs_boundary_path();
         // 完了時の一覧（#1904）で使う素性を控える。**完了通知は「どこへ向かう転送だったか」を
@@ -691,11 +725,10 @@ impl FileOperationController {
         if let Some(id) = job_id {
             state.ui.pending_transfer_report.insert(id, report_pending);
         }
-        // 貼り付けの後始末（#873 / #874）を `JobId` と結ぶ。ここが唯一の解決点で、投入
-        // できたなら控え、できなければ捨てる（[`PasteFollowUp`] のモジュールコメント）。
-        match job_id {
-            Some(id) => paste_follow_up.keep(state, id),
-            None => paste_follow_up.discard(),
+        // 貼り付けの後始末（#873 / #874）を `JobId` と結ぶ。投入できなかったときに捨てるのは
+        // `PasteFollowUp` の `Drop` の仕事なので、ここは控える側だけを書く。
+        if let Some(id) = job_id {
+            paste_follow_up.keep(state, id);
         }
         job_id
     }
@@ -741,8 +774,7 @@ impl FileOperationController {
             return;
         };
         if !confirmed {
-            // 断られた＝投入されない。実体化物（#874）をここで捨てる。
-            paste_follow_up.discard();
+            // 断られた＝投入されない。実体化物（#874）は `paste_follow_up` が落ちるときに片付く。
             LayoutController::restore_focus(state);
             return;
         }
@@ -760,6 +792,17 @@ impl FileOperationController {
             policy,
             paste_follow_up,
         );
+    }
+
+    /// 転送を始める前に確認するか（#1484 の門番の述語）。
+    ///
+    /// 引くのは 2 か所——合流点（[`Self::submit_transfer_with_policy`]）と、外部ドロップ
+    /// （[`Self::handle_external_drop`]）。**述語と文言（[`Self::transfer_confirm_text`]）を
+    /// 共有しているので、設定の読み方が経路で分かれることはない**。違うのは訊き方だけで、
+    /// 合流点は投函し、外部ドロップは借用を閉じてその場で待つ（#1957。理由は
+    /// `handle_external_drop` の doc）。
+    pub(super) fn transfer_needs_confirm(state: &WindowState, is_move: bool) -> bool {
+        state.confirmation_policy().before_transfer(is_move)
     }
 
     /// 転送の確認ダイアログの文言。
@@ -3475,21 +3518,102 @@ impl FileOperationController {
 
     /// 外部（Explorer 等）→ NextFiler ドロップ（#588）を処理する。`paths` は `CF_HDROP` の
     /// ローカルパス群。宛先ビュー上の座標からターゲットディレクトリを解決し、修飾キーで
-    /// copy/move を確定して `submit_transfer` へ合流する。投入したら `true` を返す。
+    /// copy/move を確定して投入する。投入したら `true` を返す。
     ///
     /// move でも NextFiler 側のジョブが copy+delete を非同期に行うため、ドロップ元の削除は
     /// こちらが受け持つ。呼び出し側（IDropTarget::Drop）はソースに `DROPEFFECT_COPY` を返して
     /// 二重削除（ソースアプリ側の削除と本ジョブの削除の競合）を防ぐ。
-    pub fn handle_external_drop(
-        state: &mut WindowState,
+    ///
+    /// # ここだけ確認を投函しない（#1957）
+    ///
+    /// 操作前の確認（#1484）は他の経路では [`ModalDialogKind::TransferConfirm`] を投函して開く
+    /// が、**この経路だけは同期で待つ**。`IDropTarget::Drop` は戻り値がそのままドラッグ元へ返す
+    /// `DROPEFFECT` になるので、投函して戻ると「受理しなかった」と答えた操作を後から実行する
+    /// ことになる——ドラッグ元が拒否を見て一時データを片付けたり、利用者が消えたと思って
+    /// 引き直したりすると、出所の消失や二重投入になる。
+    ///
+    /// 同期で待てるのは、**この関数が `wnd_proc` の借用の内側に居ないから**。`Drop` は COM の
+    /// 呼び出しで、`&mut WindowState` は呼び出し側の `with_state` がその場で作る。だから借用を
+    /// 3 区間へ割れば、`MessageBoxW` の間に再入した `wnd_proc` と重ならない（`popup_host` と
+    /// 同じ形。この関数が `state` ではなく `window` を取るのはそのため）。
+    ///
+    /// 門番の述語と文言は合流点と共有する（[`Self::transfer_needs_confirm`] /
+    /// [`Self::transfer_confirm_text`]）ので、設定の読み方が経路で分かれることはない。
+    ///
+    /// [`ModalDialogKind::TransferConfirm`]: crate::presentation::windows::main_window::app_message::ModalDialogKind::TransferConfirm
+    ///
+    /// # Safety
+    ///
+    /// UI スレッドから呼ぶこと。`window` はメインウィンドウであること。
+    pub unsafe fn handle_external_drop(
         window: HWND,
         paths: Vec<PathBuf>,
         target: DropDestination,
         ctrl: bool,
         shift: bool,
     ) -> bool {
-        if paths.is_empty() {
+        // --- 1. 開く前: 借用ありで門番を通し、投入の材料を確定する ---
+        let plan = match unsafe { popup_host::state_of(window) } {
+            Some(state) => Self::plan_external_drop(state, window, paths, target, ctrl, shift),
+            None => return false,
+        };
+        let plan = match plan {
+            ExternalDropPlan::Handled(accepted) => return accepted,
+            ExternalDropPlan::Transfer(plan) => plan,
+        };
+        // --- 2. モーダル中: 借用ゼロ ---
+        if let Some(dialog_service) = &plan.confirm_with {
+            let (title, message) =
+                Self::transfer_confirm_text(plan.is_move, &plan.sources, &plan.dest);
+            if !dialog_service.show_confirm_dialog(Some(window), &title, &message) {
+                return false;
+            }
+        }
+        // --- 3. 閉じた後: 取り直して投入する ---
+        let Some(state) = (unsafe { popup_host::state_of(window) }) else {
             return false;
+        };
+        state.ui.current_op_label = Some(if plan.is_move {
+            crate::fl!("progress-operation-move")
+        } else {
+            crate::fl!("progress-operation-copy")
+        });
+        // **投入できたかを返す。** 戻り値は `IDropTarget::Drop` がドラッグ元へ返す効果になる
+        // （真なら `DROPEFFECT_COPY` ＝受理成功、偽なら `DROPEFFECT_NONE`）。ジョブが 1 件も
+        // 投入されていないのに `true` を返すと、ドラッグ元には「コピーが成立した」と伝わる。
+        let submitted = Self::submit_confirmed_transfer(
+            state,
+            plan.is_move,
+            plan.sources,
+            plan.dest,
+            plan.dest_fs,
+            window,
+            plan.undo_src_dir,
+            // 外部ソースは全項目がローカル物理パス（`CF_HDROP`）。一覧を経由しないので、
+            // 項目パス自身をロケーションとして読ませる。
+            None,
+            plan.policy,
+            PasteFollowUp::default(),
+        )
+        .is_some();
+        LayoutController::restore_focus(state);
+        submitted
+    }
+
+    /// 外部ドロップの門番を通し、投入の材料を確定する（[`Self::handle_external_drop`] の区間 1）。
+    ///
+    /// **確認より手前で終わるものはここで終わらせる**（並べ替え・ショートカット作成・不適格）。
+    /// 残ったものだけが確認と投入へ進む。
+    fn plan_external_drop(
+        state: &mut WindowState,
+        window: HWND,
+        paths: Vec<PathBuf>,
+        target: DropDestination,
+        ctrl: bool,
+        shift: bool,
+    ) -> ExternalDropPlan {
+        if paths.is_empty() {
+            return ExternalDropPlan::Handled(false);
         }
         // ローカルピンのドラッグ（`CF_HDROP`）がピン留めセクション内で離されたら並べ替え
         // （#1899）。`true` を返すのは「このドロップを引き受けた」の意味で、呼び出し側は
@@ -3500,10 +3624,10 @@ impl FileOperationController {
                 // 転送を投入する各分岐と同じくフォーカスを戻す。ここだけ省くと、OLE の
                 // モーダルから抜けた後のフォーカスが並べ替えのときだけ戻らない。
                 LayoutController::restore_focus(state);
-                return true;
+                return ExternalDropPlan::Handled(true);
             }
             Some(ResolvedDrop::Transfer(dest, fs)) => (dest, fs),
-            None => return false,
+            None => return ExternalDropPlan::Handled(false),
         };
         let target_dir = dest.fs_boundary_path();
         let src_fs = state.services.file_system.clone();
@@ -3511,7 +3635,7 @@ impl FileOperationController {
         // Ctrl+Shift ＝ ショートカット作成（#590）。外部ソースは CF_HDROP（ローカル）。
         if ctrl && shift {
             if !Self::link_eligible(state, src_fs.as_ref(), dest_fs.as_ref()) {
-                return false;
+                return ExternalDropPlan::Handled(false);
             }
             let names: Vec<String> = paths
                 .iter()
@@ -3523,7 +3647,7 @@ impl FileOperationController {
                 .collect();
             Self::handle_shortcut_drop(state, paths, names, target_dir, dest_fs);
             LayoutController::restore_focus(state);
-            return true;
+            return ExternalDropPlan::Handled(true);
         }
 
         let same_fs = is_same_filesystem(src_fs.as_ref(), dest_fs.as_ref());
@@ -3545,37 +3669,26 @@ impl FileOperationController {
         if evaluate_drop(is_move, &sources, &target_dir, dest_fs.as_ref())
             != DropEligibility::Eligible
         {
-            return false;
+            return ExternalDropPlan::Handled(false);
         }
 
-        state.ui.current_op_label = Some(if is_move {
-            crate::fl!("progress-operation-move")
-        } else {
-            crate::fl!("progress-operation-copy")
-        });
-        // **投入できたかを返す。** 戻り値は `IDropTarget::Drop` がドラッグ元へ返す効果になる
-        // （真なら `DROPEFFECT_COPY` ＝受理成功、偽なら `DROPEFFECT_NONE`）。ジョブが 1 件も
-        // 投入されていないのに `true` を返すと、ドラッグ元には「コピーが成立した」と伝わる。
-        //
-        // **操作前の確認（#1484）が要るときは投函して戻る**ので、答えに関係なくここは偽に
-        // なる（#1957）。返しうるのは `COPY` か `NONE` だけ（`MOVE` は返さない）なので、
-        // ドラッグ元が自分で消すことはない——「成立した」と伝えない側へ倒れるだけ。
-        let submitted = Self::submit_transfer(
-            state,
+        // 訊くと決まったときだけ `DialogService` を持ち出す。**借用を閉じてから使うため**に
+        // `Arc` で連れていく（区間 2 は借用ゼロ）。
+        let confirm_with = Self::transfer_needs_confirm(state, is_move)
+            .then(|| state.services.dialog_service.clone());
+        // 方針は投入の直前ではなくここで解く。区間 2 を跨いで設定を読み直すと、確認に
+        // 答えている間の変更が同じ操作の中で効いてしまう。
+        let policy = super::transfer_policy(state);
+        let _ = window;
+        ExternalDropPlan::Transfer(Box::new(ExternalDropTransfer {
             is_move,
             sources,
             dest,
             dest_fs,
-            window,
             undo_src_dir,
-            // 外部ソースは全項目がローカル物理パス（`CF_HDROP`）。一覧を経由しないので、
-            // 項目パス自身をロケーションとして読ませる。
-            None,
-            PasteFollowUp::default(),
-        )
-        .is_some();
-        LayoutController::restore_focus(state);
-        submitted
+            policy,
+            confirm_with,
+        }))
     }
 
     /// NextFiler → 外部ドラッグ（#589）のソース。現在の選択が **全てローカル物理パス**のときだけ
@@ -4129,17 +4242,13 @@ impl FileOperationController {
         match eligible {
             DropEligibility::Eligible => {}
             // 同じフォルダーへの貼り付けは実質何も起きない。D&D と同じく黙って諦める。
-            DropEligibility::Redundant => {
-                paste_follow_up.discard();
-                return None;
-            }
+            DropEligibility::Redundant => return None,
             _ => {
                 if let Some(toast) = &mut state.ui.toast_manager {
                     toast.show(ToastOptions::warning(crate::fl!(
                         "toast-clipboard-paste-failed"
                     )));
                 }
-                paste_follow_up.discard();
                 return None;
             }
         }
