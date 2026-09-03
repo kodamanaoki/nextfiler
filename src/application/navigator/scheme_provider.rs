@@ -516,7 +516,12 @@ impl ArchiveSchemeProvider {
                     Err(AppError::ArchiveEntryTooLarge(_)) => {
                         return Err(nested_too_large_error(internal_path, limit));
                     }
-                    Err(error) => return Err(error),
+                    // **鍵が要ると言っているのは親のほう**（#1972）。内側のバイトを取り出す
+                    // のは親の provider なので、エントリを暗号化した ZIP では「一覧は見えて
+                    // いたのに、内側の書庫へ入ろうとして初めて訊かれる」形で起こる。尋ねる側は
+                    // 開こうとしたパスしか見ていないため、ここで持ち主を添えないと**内側の
+                    // 同一性へ鍵が預けられ、誰にも引かれない**。
+                    Err(error) => return Err(password_owner(error, archive_path)),
                 };
                 // Seek を要する provider のため、内側アーカイブを実体ファイルへ展開する。
                 // 拡張子で decoder を選ぶ tar/gz 系のため、元のファイル名を保持して
@@ -1037,6 +1042,31 @@ fn spill_to_temp(
         ))
     })?;
     Ok((dir, file_path, written))
+}
+
+/// 鍵の失敗に**その鍵を要求した書庫**を添える（#1972）。鍵の失敗でなければ素通し。
+///
+/// 添えるのは同一性（[`identity_of`]）で、[`AppError::ArchivePasswordFor`] の説明にあるとおり
+/// 「開こうとした書庫」とは一致しないことがある。**二重に包まない**——内側の段で既に
+/// 添えられていれば、その段こそが持ち主である。
+///
+/// [`identity_of`]: crate::application::archive_password::identity_of
+fn password_owner(error: AppError, archive: &VirtualPath) -> AppError {
+    if matches!(error, AppError::ArchivePasswordFor { .. })
+        || !matches!(
+            error.root_cause(),
+            AppError::ArchivePasswordRequired(_) | AppError::ArchivePasswordIncorrect(_)
+        )
+    {
+        return error;
+    }
+    match crate::application::archive_password::identity_of(archive) {
+        Some(owner) => AppError::ArchivePasswordFor {
+            archive: owner,
+            cause: std::sync::Arc::new(error),
+        },
+        None => error,
+    }
 }
 
 #[cfg(test)]
@@ -1653,6 +1683,92 @@ mod tests {
                 ),
                 "最外殻の鍵で内側の書庫が開いている（キーが書庫を畳んでいる）"
             );
+        }
+
+        /// `inner.7z`（素）を **AES で暗号化したエントリとして**入れた ZIP を作る。
+        ///
+        /// エントリ暗号化 ZIP は**名前とサイズを中央ディレクトリに平文で持つ**ので、一覧は
+        /// 鍵なしで通る。鍵が要るのは中身を読むときだけ——つまり「`outer.zip` の一覧は見えて
+        /// いたのに、`inner.7z` へ入ろうとして初めて訊かれる」という形になる。
+        fn make_encrypted_zip_containing(path: &Path, inner: &Path, password: &str) {
+            use std::io::Write;
+            use zip::write::SimpleFileOptions;
+
+            let file = std::fs::File::create(path).unwrap();
+            let mut writer = zip::ZipWriter::new(file);
+            writer
+                .start_file(
+                    inner.file_name().unwrap().to_string_lossy().into_owned(),
+                    SimpleFileOptions::default()
+                        .with_aes_encryption(zip::AesMode::Aes256, password),
+                )
+                .unwrap();
+            writer.write_all(&std::fs::read(inner).unwrap()).unwrap();
+            writer.finish().unwrap();
+
+            // 前提の確認: 一覧は鍵なしで出る（出なければ、この材料で測りたい形になっていない）。
+            let mut archive = zip::ZipArchive::new(std::fs::File::open(path).unwrap()).unwrap();
+            assert!(archive.by_index_raw(0).unwrap().encrypted());
+        }
+
+        /// 素の `inner.7z` を、鍵の要る `outer.zip` の中に入れた材料。
+        fn outer_encrypted_fixture(dir: &Path) -> PathBuf {
+            let inner = dir.join("inner.7z");
+            {
+                use sevenz_rust2::ArchiveWriter;
+                let source = dir.join("plain.txt");
+                std::fs::write(&source, b"plain").unwrap();
+                let mut writer = ArchiveWriter::create(&inner).unwrap();
+                writer
+                    .push_archive_entry(
+                        sevenz_rust2::ArchiveEntry::from_path(&source, "plain.txt".to_string()),
+                        Some(std::fs::File::open(&source).unwrap()),
+                    )
+                    .unwrap();
+                writer.finish().unwrap();
+                std::fs::remove_file(&source).unwrap();
+            }
+            let outer = dir.join("outer.zip");
+            make_encrypted_zip_containing(&outer, &inner, "hunter2");
+            std::fs::remove_file(&inner).unwrap();
+            outer
+        }
+
+        /// **鍵を要求したのが外側なら、外側の同一性が失敗に添えられる**（#1972）。
+        ///
+        /// 添えないと、尋ねる側は開こうとしたパス（＝内側）しか見ていないので、鍵を内側の
+        /// 同一性へ預けてしまう。外側の provider はそれを引かないので、確定するたびに同じ
+        /// プロンプトが出続ける——直したはずの症状がそのまま別の形で残る。
+        #[test]
+        fn a_password_required_by_the_outer_archive_names_the_outer_archive() {
+            let dir = tempfile::tempdir().unwrap();
+            let outer = outer_encrypted_fixture(dir.path());
+            let store = Arc::new(ArchivePassword::new());
+
+            let Err(error) = list_inner(&provider_with(&store), &outer) else {
+                panic!("外側の鍵が無いのに開けている");
+            };
+            assert!(
+                matches!(error.root_cause(), AppError::ArchivePasswordRequired(_)),
+                "鍵が要ることが伝わっていない: {error:?}"
+            );
+            let AppError::ArchivePasswordFor { archive, .. } = &error else {
+                panic!("鍵を要求した書庫が添えられていない: {error:?}");
+            };
+            assert_eq!(archive, &outer, "内側の書庫を鍵の持ち主として添えている");
+        }
+
+        /// 外側へ預けた鍵で、その先の内側の書庫まで開ける（#1972 で壊さないこと）。
+        #[test]
+        fn a_key_stored_for_the_outer_archive_opens_the_inner_one() {
+            let dir = tempfile::tempdir().unwrap();
+            let outer = outer_encrypted_fixture(dir.path());
+            let store = Arc::new(ArchivePassword::new());
+            store.set(&outer, Some("hunter2".to_string()));
+
+            let items = list_inner(&provider_with(&store), &outer)
+                .expect("外側の鍵があれば内側まで開けるはず");
+            assert!(items.iter().any(|item| item.name == "plain.txt"));
         }
 
         /// **別名は FS と一緒に消える。** 一時パスは二度と現れないので、残しておく理由が無い。

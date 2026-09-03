@@ -1025,6 +1025,21 @@ impl DirectoryListingController {
         }
     }
 
+    /// 失敗に添えられた「鍵を要求した書庫」の同一性（#1972）。
+    ///
+    /// 添えるのはチェーンを開いている `ArchiveSchemeProvider` で、**開こうとした最内殻の書庫とは
+    /// 限らない**——エントリを暗号化した ZIP の中の書庫へ入るとき、鍵が要るのは内側を読み出す
+    /// 外側のほうである。添えられていなければ、失敗させたのは開こうとした書庫自身の列挙である。
+    ///
+    /// 包みを剥がない（[`AppError::root_cause`] を使わない）のは、添えた情報そのものを見るため。
+    fn archive_password_owner(error: &AppError) -> Option<std::path::PathBuf> {
+        match error {
+            AppError::ArchivePasswordFor { archive, .. } => Some(archive.clone()),
+            AppError::Unresolved(inner) => Self::archive_password_owner(inner),
+            _ => None,
+        }
+    }
+
     /// 暗号化書庫を鍵なしで開けなかった列挙に対し、鍵を尋ねる**唯一の場所**（#1397）。
     ///
     /// 開き直しを起こしたなら `Ok(())`（呼び出し元はエラー表示へ進まない）。対象の書庫に
@@ -1076,7 +1091,9 @@ impl DirectoryListingController {
         // 同一性（#1972）。根で預けると、内側の書庫の鍵が provider へ届かないうえ、外側の鍵と
         // 内側の鍵が同じ書庫として畳まれ（#1961 の重複排除）、プロンプトに出る名前も最外殻に
         // なる。エンコーディング（#1502）が根で正しいのとは用途が違う。
-        let Some(archive) = crate::application::archive_password::identity_of(archive_path) else {
+        let Some(archive) = Self::archive_password_owner(&error)
+            .or_else(|| crate::application::archive_password::identity_of(archive_path))
+        else {
             return Err(error);
         };
 
@@ -2873,6 +2890,74 @@ mod tests {
             "内側の書庫の鍵が最外殻の書庫の鍵として預けられている"
         );
     }
+    /// **鍵を要求したのが外側の書庫なら、外側の名前で尋ね、外側へ預ける**（#1972）。
+    ///
+    /// 開こうとしたのは `inner.7z` だが、エントリを暗号化した ZIP ではその中身を取り出す
+    /// `outer.zip` のほうが鍵を要求する。開こうとしたパスから持ち主を決めると、鍵は
+    /// `outer.zip\inner.7z` へ入り、外側の provider には永久に届かない。
+    #[test]
+    fn a_password_required_by_the_outer_archive_is_asked_and_stored_for_the_outer_one() {
+        use crate::presentation::windows::window_state::pane_test_support::create_test_state_observing_dialogs;
+
+        let (mut state, dialogs) = create_test_state_observing_dialogs(Arc::new(
+            crate::tests::mocks::MockFileSystem::new(vec![]),
+        ));
+        attach_mock_list_view(&mut state);
+        dialogs.push_archive_password_result(Some("hunter2".to_string()));
+
+        let nested = VirtualPath::Archive {
+            archive_path: Box::new(VirtualPath::from_archive(
+                PathBuf::from(r"C:\outer.zip"),
+                PathBuf::from("inner.7z"),
+            )),
+            internal_path: PathBuf::new(),
+        };
+
+        let job = JobId::from_raw(1);
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .in_flight_listing = Some(job);
+
+        with_modal_pump(&mut state, |state, window| {
+            DirectoryListingController::handle_list_dir_complete(
+                state,
+                window,
+                ListDirCompletion {
+                    job_id: job,
+                    pane_index: 0,
+                    path: nested.clone(),
+                    // ルーターが「鍵を要求したのは外側」と添えて返した形。
+                    result: Err(AppError::ArchivePasswordFor {
+                        archive: PathBuf::from(r"C:\outer.zip"),
+                        cause: Arc::new(AppError::ArchivePasswordRequired("outer.zip".to_string())),
+                    }),
+                },
+            )
+        });
+
+        assert_eq!(
+            dialogs.archive_password_calls.lock().unwrap().clone(),
+            vec![("outer.zip".to_string(), false)],
+            "鍵を要求した書庫ではないほうの名前で訊いている"
+        );
+        assert_eq!(
+            state
+                .services
+                .archive_password
+                .password_for(Path::new(r"C:\outer.zip")),
+            Some("hunter2".to_string()),
+            "外側の書庫の鍵が、外側へ預けられていない"
+        );
+        assert_eq!(
+            state
+                .services
+                .archive_password
+                .password_for(Path::new(r"C:\outer.zip\inner.7z")),
+            None,
+            "外側の書庫の鍵が内側の同一性へ預けられている（誰にも引かれない）"
+        );
+    }
+
     /// 鍵のプロンプトを開く材料を、失敗したタブの `view_id` 付きで組む。
     fn password_request(
         state: &WindowState,

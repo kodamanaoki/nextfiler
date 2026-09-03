@@ -320,6 +320,32 @@ pub enum AppError {
     #[error("Incorrect password for archive: {0}")]
     ArchivePasswordIncorrect(String),
 
+    /// 鍵を要求した書庫を添えた包み（#1972）。`archive` はその書庫の**同一性**
+    /// （`archive_password::identity_of`）。
+    ///
+    /// # 鍵が要るのは、開こうとした書庫とは限らない
+    ///
+    /// `outer.zip` の中の `inner.7z` へ入るとき、読み出しに失敗しうるのは 2 か所ある——
+    /// 内側の `inner.7z` を開くところ（内側の鍵）と、**内側のバイトを取り出すために外側を
+    /// 読むところ**（外側の鍵）である。エントリを暗号化した ZIP は一覧が鍵なしで通るので、
+    /// 後者は「`outer.zip` の一覧までは見えていたのに、`inner.7z` へ入ろうとして初めて
+    /// 鍵を訊かれる」という形で普通に起こる。
+    ///
+    /// 尋ねる側（`DirectoryListingController::begin_password_prompt`）が見ているのは
+    /// **開こうとしたパス**だけなので、そこから鍵の持ち主は決まらない。取り違えると、預けた
+    /// 鍵が誰にも引かれないキーへ入り、確定するたびに同じプロンプトが出続ける（#1972 そのもの）。
+    /// **知っているのは失敗させた当人**——チェーンを開いている `ArchiveSchemeProvider`
+    /// ——なので、そこで添えて運ぶ。
+    ///
+    /// [`Unresolved`](AppError::Unresolved) と同じ包みの形で、利用者から見た振る舞い
+    /// （`message_key` / `message_args` / `severity`）は内側へ委譲する。バリアントで振り分ける
+    /// 判定は [`root_cause`](Self::root_cause) 越しに見ること。
+    #[error("Archive password is for {archive}: {cause}")]
+    ArchivePasswordFor {
+        archive: std::path::PathBuf,
+        cause: std::sync::Arc<AppError>,
+    },
+
     /// 復号はできたのに、中身が整合性検査を通らなかった（#1397）。`0` は書庫のファイル名。
     ///
     /// [`AppError::ArchivePasswordIncorrect`] と**分けるのが要点**。鍵が既に認証されている
@@ -643,6 +669,8 @@ impl AppError {
     pub fn root_cause(&self) -> &AppError {
         match self {
             AppError::Unresolved(inner) => inner.root_cause(),
+            // 鍵の持ち主を添えただけの包み（#1972）。振り分けの判定は内側で行う。
+            AppError::ArchivePasswordFor { cause, .. } => cause.root_cause(),
             other => other,
         }
     }
@@ -653,6 +681,7 @@ impl AppError {
         match self {
             // 包みは利用者に見せない。同じ場所をアドレス欄へ直接打ったときと同じ文言にする。
             AppError::Unresolved(inner) => inner.message_key(),
+            AppError::ArchivePasswordFor { cause, .. } => cause.message_key(),
             AppError::Io(_) => "error-io",
             AppError::PermissionDenied(_) => "error-permission-denied",
             AppError::PathNotFound(_) => "error-path-not-found",
@@ -734,6 +763,7 @@ impl AppError {
         match self {
             // キーを内側から取る以上、引数も内側から取らないと差し込みが噛み合わない。
             AppError::Unresolved(inner) => inner.message_args(),
+            AppError::ArchivePasswordFor { cause, .. } => cause.message_args(),
             AppError::Io(e) => vec![("message", e.to_string().into())],
             AppError::PermissionDenied(p) => vec![("message", p.clone().into())],
             AppError::PathNotFound(p) => vec![("message", p.clone().into())],
@@ -823,6 +853,7 @@ impl AppError {
             // 出し方も内側に合わせる。包みで一律 `Blocking` にすると、キャンセル由来の理由が
             // タブ経由のときだけモーダルになる。
             AppError::Unresolved(inner) => inner.severity(),
+            AppError::ArchivePasswordFor { cause, .. } => cause.severity(),
             AppError::OperationCancelled | AppError::AuthenticationCancelled => {
                 ErrorSeverity::Notice
             }
