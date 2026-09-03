@@ -1871,6 +1871,162 @@ fn find_duplicates_ignores_the_parent_dir_entry() {
     assert_eq!(pending.root, current, "`..` を起点にしてはならない");
 }
 
+// ─── ファイルタイプサマリー（#1467） ───────────────────────────────────────────
+
+use crate::presentation::windows::main_window::app_message::ModalDialogKind;
+
+fn summary_of(kind: &ModalDialogKind) -> &crate::application::file_type_summary::FileTypeSummary {
+    match kind {
+        ModalDialogKind::FileTypeSummary { all, .. } => all,
+        _ => panic!("ファイルタイプサマリーの材料ではない"),
+    }
+}
+
+fn selected_of(
+    kind: &ModalDialogKind,
+) -> Option<&crate::application::file_type_summary::FileTypeSummary> {
+    match kind {
+        ModalDialogKind::FileTypeSummary { selected, .. } => selected.as_deref(),
+        _ => panic!("ファイルタイプサマリーの材料ではない"),
+    }
+}
+
+/// 一覧を数え、チェックがあればチェックぶんも一緒に載せる。
+///
+/// 配送先が足場から回せない（自前のウィンドウで `run_modal_loop` を回す）ので、投函の材料を
+/// 組む側で固定する（`crate::tests::modal_pump` のモジュールコメント）。
+#[test]
+fn file_type_summary_carries_both_the_listing_and_the_selection() {
+    use crate::application::file_type_summary::SummaryKey;
+
+    let mut setup = TestSetup::new();
+    attach_checked_items(
+        &mut setup,
+        vec![
+            verify_dir("sub"),
+            verify_file("a.txt", 10),
+            verify_file("b.txt", 20),
+            verify_file("c.zip", 100),
+        ],
+        // `c.zip` にチェックを付けている状態。
+        &[3],
+    );
+
+    let kind = FileOpsHandler::file_type_summary_modal(&setup.state, 0)
+        .expect("数えられる項目があるので材料が組まれるべき");
+
+    let all = summary_of(&kind);
+    assert_eq!(all.total_count, 4, "フォルダーも件数には数える");
+    assert_eq!(all.total_size, 130, "フォルダーのサイズは合計に入らない");
+    assert_eq!(
+        all.rows.first().map(|r| &r.key),
+        Some(&SummaryKey::Folder),
+        "フォルダー行が先頭に来る"
+    );
+
+    let selected = selected_of(&kind).expect("チェックがあるので載るべき");
+    assert_eq!(selected.total_count, 1);
+    assert_eq!(selected.total_size, 100, "選ばれているのは c.zip だけ");
+}
+
+/// **ハイライト（＝カーソル行）は「選択」として数えない。**
+///
+/// このモックは実ビューと同じく、一覧を差し替えた時点でハイライトを先頭行へ置く
+/// （`ItemListView::set_model` の `select_single(0)`）。矢印キーの `move_to(_, false)` も
+/// `select_single` なので、ハイライトは常に 1 件立っている。これを選択として数えると
+/// 「選択項目のみ」が既定でカーソル 1 行だけの表になり、この機能の主目的（今いる場所の内訳）が
+/// 毎回チェックを外さないと見られなくなる（PR #1974 レビュー指摘）。
+#[test]
+fn file_type_summary_ignores_the_cursor_row_highlight() {
+    let mut setup = TestSetup::new();
+    attach_checked_items(
+        &mut setup,
+        vec![verify_file("a.txt", 10), verify_file("b.zip", 20)],
+        // チェックはゼロ。ハイライトは `set_model` が先頭行へ置いたまま。
+        &[],
+    );
+
+    let kind = FileOpsHandler::file_type_summary_modal(&setup.state, 0).expect("材料は組まれる");
+
+    assert!(
+        selected_of(&kind).is_none(),
+        "チェックが 1 件も無いのに選択側が立っている（ハイライトを数えている）"
+    );
+}
+
+/// `Space` で選んだ項目（チェック）が対象になる。
+///
+/// `Space` はチェックを付けたあとカーソルだけ次行へ進めるので、**ハイライトはチェックして
+/// いない行に残る**。ハイライトを数える実装では、選んだ 2 件が 1 件も入らない。
+#[test]
+fn file_type_summary_counts_every_checked_item() {
+    let mut setup = TestSetup::new();
+    attach_checked_items(
+        &mut setup,
+        vec![
+            verify_file("a.txt", 10),
+            verify_file("b.txt", 20),
+            verify_file("c.zip", 100),
+        ],
+        &[0, 1],
+    );
+
+    let selected = FileOpsHandler::file_type_summary_modal(&setup.state, 0)
+        .as_ref()
+        .and_then(selected_of)
+        .cloned()
+        .expect("チェックがあるので載るべき");
+
+    assert_eq!(selected.total_count, 2);
+    assert_eq!(selected.total_size, 30, "チェックした 2 件だけを数える");
+}
+
+/// 数えるものが無ければ材料を組まない（＝開かずにトーストで返す）。空の表を出すと、
+/// 閉じるだけの操作になる。
+#[test]
+fn file_type_summary_opens_nothing_for_an_empty_listing() {
+    let mut setup = TestSetup::new();
+    attach_checked_items(&mut setup, vec![], &[]);
+
+    assert!(FileOpsHandler::file_type_summary_modal(&setup.state, 0).is_none());
+}
+
+/// `..` しか無い一覧も「数えるものが無い」側（`..` は件数にもサイズにも入らない）。
+#[test]
+fn file_type_summary_does_not_count_the_parent_dir_entry() {
+    let mut setup = TestSetup::new();
+    let parent = FileItem::new(
+        "..".to_string(),
+        std::path::PathBuf::from("C:\\"),
+        FileType::ParentDir,
+        0,
+        None,
+        0,
+    );
+    attach_checked_items(&mut setup, vec![parent], &[0]);
+
+    assert!(
+        FileOpsHandler::file_type_summary_modal(&setup.state, 0).is_none(),
+        "`..` だけの一覧で表を出しても数字は全部 0 になる"
+    );
+}
+
+/// メニュー / パレットの id がこの入口へ届き、消費される（#1183 の「押しても無反応」除け）。
+#[test]
+fn file_type_summary_is_reached_from_the_command_id() {
+    let mut setup = TestSetup::new();
+    attach_checked_items(&mut setup, vec![verify_file("a.txt", 10)], &[]);
+    let window = HWND(std::ptr::null_mut());
+
+    let res = FileOpsHandler::handle(
+        window,
+        &mut setup.state,
+        menu::IDM_TOOLS_FILE_TYPE_SUMMARY as u32,
+    );
+
+    assert_eq!(res, Some(LRESULT(0)), "コマンドはここで消費されるべき");
+}
+
 /// id ディスパッチからジョブが実際に走り、重複が集まる。
 #[test]
 fn find_duplicates_runs_the_scan_and_collects_groups() {

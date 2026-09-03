@@ -171,6 +171,8 @@ menu-view-refresh-context = Refresh(&E)
 menu-tools = Tools(&T)
 menu-find-empty-folders = Find Empty Folders(&E)
 menu-folder-size = Calculate Folder Size(&Z)
+# File type summary (#1467). Y is the free mnemonic in the Tools menu.
+menu-file-type-summary = File Type Summary(&Y)...
 menu-file-verify = Verify Files(&V)...
 menu-find-duplicates = Find Duplicate Files(&D)...
 menu-open-terminal = Open Terminal Here(&T)
@@ -383,6 +385,7 @@ cmd-compare-mark = Mark by folder comparison
 cmd-folder-sync = Synchronize folders
 cmd-find-empty-folders = Find empty folders
 cmd-folder-size = Calculate folder size (sum of contents)
+cmd-file-type-summary = File type summary (count and size by extension)
 cmd-file-verify = Verify files (hashes and digital signatures)
 cmd-find-duplicates = Find duplicate files (matched by content)
 cmd-open-terminal = Open terminal here
@@ -1484,6 +1487,10 @@ sync-preview-execute = &Run
 # Folder size calculation (#39)
 toast-folder-size-no-target = No items selected to measure
 
+# File type summary (#1467). Nothing to count means no dialog: an empty table would only
+# ask the user to close it again.
+toast-file-type-summary-none = There is nothing to summarize
+
 # File verification (#643; signatures in #1240)
 progress-operation-hash-files = Verifying files...
 toast-file-verify-no-files = No files selected to verify (folders are not supported)
@@ -1655,6 +1662,30 @@ transfer-report-summary = { $count } item(s) were not transferred. Check the one
 transfer-report-retry = &Retry
 # Reason for items dropped before, or rejected when, handing them to the shell.
 transfer-report-detail-not-queued = Could not start the transfer
+
+# File type summary (#1467). The breakdown of the current listing (or the checked items).
+file-type-summary-title = File Type Summary
+file-type-summary-col-kind = Type
+file-type-summary-col-group = Group
+file-type-summary-col-count = Count
+file-type-summary-col-size = Size
+file-type-summary-col-share = Share
+file-type-summary-kind-folder = Folders
+file-type-summary-kind-no-extension = No extension
+file-type-summary-selection-only = &Selected items only
+file-type-summary-total = { $count } item(s) / { $size } total
+# Always note the caveat when folders are present; otherwise the total reads as if their
+# contents were counted.
+file-type-summary-total-with-folders =
+    { $count } item(s) / { $size } total ({ $folders } folder(s) not counted below themselves)
+# File type groups (`FileTypeGroup`), shown in the Group column.
+file-type-group-executable = Executable
+file-type-group-image = Image
+file-type-group-audio = Audio
+file-type-group-video = Video
+file-type-group-document = Document
+file-type-group-archive = Archive
+file-type-group-folder = Folder
 
 # Notification history (#1411). Look back at the last 50 toasts of this session.
 notification-history-title = Notification History

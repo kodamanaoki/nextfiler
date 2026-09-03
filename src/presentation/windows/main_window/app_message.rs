@@ -426,6 +426,18 @@ pub enum ModalDialogKind {
     About,
     /// 通知履歴の一覧（#1411）。
     NotificationHistory,
+    /// ファイルタイプサマリー（#1467）。
+    ///
+    /// **集計は投函する側で済ませて値で運ぶ。** 押した時点の一覧・選択が対象という約束で、
+    /// 配送されるまでの間に列挙の完了（`ListingComplete`）が挟まってモデルが入れ替わっても、
+    /// 出す数字は押したときのものになる（`ApplyViewPropsConfirm` と同じ作法）。
+    ///
+    /// `selected` は選択項目だけの集計で、数えられる選択が無ければ `None`
+    /// （ダイアログの「選択項目のみ」が無効になる）。
+    FileTypeSummary {
+        all: Box<crate::application::file_type_summary::FileTypeSummary>,
+        selected: Option<Box<crate::application::file_type_summary::FileTypeSummary>>,
+    },
     /// 設定一式の書き出し / 読み込み（#1504, 投函は #1957）。
     ///
     /// `IFileDialog::Show` も OS の中で投函済みの `AppMessage` を配送するので、

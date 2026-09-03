@@ -492,6 +492,14 @@ define_menu_ids! {
     /// 結果はステータスバーの合計と、行ごとのサイズ列に出る。`list_directory` を持つ FS すべてが
     /// 対象。既定キーは持たない（メニューとコマンドパレットから起動）。
     IDM_TOOLS_FOLDER_SIZE;
+
+    /// ファイルタイプサマリー（#1467）。今の一覧（チェックがあればその項目）の拡張子別の件数・
+    /// サイズを集計して読むだけのダイアログに出す。**既に列挙済みの項目を畳むだけ**なので
+    /// I/O は無く、FS の別も問わない。フォルダーは 1 行にまとめ、配下は数えない
+    /// （それは [`IDM_TOOLS_FOLDER_SIZE`] の役目）。既定キーは持たない
+    /// （メニューとコマンドパレットから起動）。
+    IDM_TOOLS_FILE_TYPE_SUMMARY;
+
     /// ユーザー定義外部コマンドのランチャーを開く（#867、`Shift+X`）。設定
     /// `[[user_commands]]` に登録した外部ツールをカーソル位置のポップアップに並べ、選んだ
     /// ものを選択ファイル（マクロ展開）を引数にして起動する。個々の登録は固定 id を持てない
@@ -953,6 +961,9 @@ const MENUBAR: &[MenuSection] = &[
         items: &[
             MenuNode::Item(IDM_TOOLS_FIND_EMPTY_FOLDERS),
             MenuNode::Item(IDM_TOOLS_FOLDER_SIZE),
+            // ファイルタイプサマリー（#1467）。フォルダーサイズの隣に置く——どちらも
+            // 「今いる場所の量」に答えるもので、配下まで数えるかどうかだけが違う。
+            MenuNode::Item(IDM_TOOLS_FILE_TYPE_SUMMARY),
             MenuNode::Item(IDM_TOOLS_FIND_DUPLICATES),
             MenuNode::Item(IDM_TOOLS_FILE_VERIFY),
             MenuNode::Item(IDM_TOOLS_OPEN_TERMINAL),

@@ -1491,6 +1491,9 @@ pub(crate) unsafe fn open_modal_dialog(
             Kind::ShortcutHelp => ViewHandler::open_shortcut_help(hwnd),
             Kind::About => ViewHandler::open_about(hwnd),
             Kind::NotificationHistory => open_notification_history(hwnd, state_ptr),
+            Kind::FileTypeSummary { all, selected } => {
+                open_file_type_summary(hwnd, state_ptr, *all, selected.map(|s| *s))
+            }
             Kind::SettingsExport => ViewHandler::open_settings_export(hwnd),
             Kind::SettingsImport => ViewHandler::open_settings_import(hwnd),
             Kind::ExitConfirm {
@@ -1765,4 +1768,34 @@ unsafe fn open_notification_history(hwnd: HWND, state_ptr: *mut WindowState) {
     };
     // 区間 2。借用は 1 つも生きていない。
     history_dialog::show(hwnd, rows, ui_font);
+}
+
+/// ファイルタイプサマリーを開く（[`ModalDialogKind::FileTypeSummary`] の配送先, #1467）。
+///
+/// 集計は投函側で済んでいるので、ここで `WindowState` から取るのはフォントだけ。取り終えて
+/// から開く（[`open_notification_history`] と同じ区間割り）。
+///
+/// [`ModalDialogKind::FileTypeSummary`]: crate::presentation::windows::main_window::app_message::ModalDialogKind::FileTypeSummary
+///
+/// # Safety
+///
+/// `state_ptr` は有効な `WindowState` を指すか null であること。UI スレッドから呼ぶこと。
+unsafe fn open_file_type_summary(
+    hwnd: HWND,
+    state_ptr: *mut WindowState,
+    all: crate::application::file_type_summary::FileTypeSummary,
+    selected: Option<crate::application::file_type_summary::FileTypeSummary>,
+) {
+    use crate::presentation::dialogs::file_type_summary_dialog;
+
+    if state_ptr.is_null() {
+        return;
+    }
+    // 区間 1。`ui_font` は `Copy` なので `WindowState` を借りていない値になる。
+    let ui_font = {
+        let state = unsafe { &*state_ptr };
+        state.ui.theme_state.ui_font.unwrap_or_default()
+    };
+    // 区間 2。借用は 1 つも生きていない。
+    file_type_summary_dialog::show(hwnd, all, selected, ui_font);
 }

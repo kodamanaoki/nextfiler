@@ -352,6 +352,52 @@ impl ItemListView {
         }
     }
 
+    /// ファイルタイプサマリー（#1467）の集計を、**表示中の一覧**と**チェック集合**の 2 本
+    /// まとめて作る。チェックが無い（または `..` だけの）なら 2 本目は `None`。
+    ///
+    /// **数えるのはチェックであってハイライトではない。** 他のコマンドが「選択項目」と呼ぶのは
+    /// チェック集合（`Pane::get_selected_file_items` が見るもの）で、`Space` も
+    /// `Ctrl`/`Shift` クリックもそちらへ入る。対してハイライトは**実質カーソル行**である
+    /// ——一覧を差し替えるたび `select_single(0)` が走り、矢印キーの `move_to(_, false)` も
+    /// `select_single` なので、常に 1 件だけが立っている。ハイライトを数えると「選択項目のみ」が
+    /// 既定でカーソル 1 行だけの表になり、`Space` で選んだ 20 件は 1 件も入らない
+    /// （ステータスバーの「N 個選択」がハイライトなのは別の話で、あちらは Explorer と同じ
+    /// 「今いる行」の表示である）。
+    ///
+    /// `item_at` の複製をせずモデル上の参照だけで畳み込む
+    /// （[`selection_summary`](Self::selection_summary) と同じ作法）。**1 回の `state_mut` で
+    /// 両方を作る**のは、[`for_each_item`](Self::for_each_item) の中から
+    /// [`is_checked`](Self::is_checked) を呼ぶと `state_mut` の二重借用になるためで、
+    /// 呼び出し側で 2 回に分けられる形にはしていない。`checked_indices` の `Vec` 確保は、
+    /// ここがコマンドを押した 1 回しか通らない（選択のたびに走るステータスバーとは違う）ので
+    /// そのまま使う。
+    ///
+    /// 数えるのは**フィルター適用後の表示中の行**である（`for_each_unfiltered` ではない）。
+    /// ステータスバーの件数と食い違わないこと、そして「今見えているものの内訳」が問いだからで、
+    /// 絞り込み中に隠れている項目まで数えると画面と合わない。
+    pub fn file_type_summaries(
+        &self,
+    ) -> (
+        crate::application::file_type_summary::FileTypeSummary,
+        Option<crate::application::file_type_summary::FileTypeSummary>,
+    ) {
+        use crate::application::file_type_summary::{FileTypeSummary, summarize};
+
+        let Some(state) = (unsafe { state_mut(self.handle) }) else {
+            return (FileTypeSummary::default(), None);
+        };
+        let checked = state.selection.checked_indices();
+        let Some(model) = state.model.as_deref() else {
+            return (FileTypeSummary::default(), None);
+        };
+        let all = summarize((0..model.count()).filter_map(|i| model.item_at(i)));
+        let selected = summarize(checked.into_iter().filter_map(|i| model.item_at(i)));
+        // 数えられるものが 1 件も選ばれていないなら「選択なし」と同じ扱いにする（`..` だけを
+        // チェックした状態がここに来る）。空の表へ切り替えられるチェックは出さない。
+        let selected = (!selected.is_empty()).then_some(selected);
+        (all, selected)
+    }
+
     /// 表示順を変える共通処理（#540 Phase 2）。スクロール offset を保ち、選択・チェック・フォーカス・
     /// アンカーを **安定 ID** で再マップして「同じアイテム」へ追従させる（[`apply_diff`](Self::apply_diff)
     /// と同じ作法）。`mutate` がモデルの表示順を変える。`mutate` が `false` を返した場合

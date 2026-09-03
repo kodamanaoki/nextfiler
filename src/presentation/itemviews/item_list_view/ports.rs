@@ -121,6 +121,14 @@ impl crate::presentation::components::specs::ListViewOperation for ItemListView 
     fn selection_summary(&self) -> crate::presentation::utils::SelectionSummary {
         self.selection_summary()
     }
+    fn file_type_summaries(
+        &self,
+    ) -> (
+        crate::application::file_type_summary::FileTypeSummary,
+        Option<crate::application::file_type_summary::FileTypeSummary>,
+    ) {
+        self.file_type_summaries()
+    }
     fn ensure_visible(&self, index: i32) {
         if index >= 0 {
             self.ensure_visible(index as usize);

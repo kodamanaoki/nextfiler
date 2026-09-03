@@ -1272,6 +1272,24 @@ pub const COMMANDS: &[Command] = &[
         enabled: needs_target,
         checked: None,
     },
+    // ファイルタイプサマリー（#1467）。**選択が無くても今の一覧を数える**ので `always`
+    // （選択があればそちらを既定の対象にするだけで、選択は必須ではない）。列挙済みの項目を
+    // 畳むだけなので FS の別でも絞らない。
+    Command {
+        id: menu::IDM_TOOLS_FILE_TYPE_SUMMARY,
+        name: "file-type-summary",
+        name_key: "cmd-file-type-summary",
+        menu_key: Some("menu-file-type-summary"),
+        // コマンドバーには載せない（「ツール」系の扱いを #39 / #643 / #879 と揃える）。
+        glyph: None,
+        accel_key: None,
+        aliases: &["types", "extensions", "ext", "breakdown"],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::FileOps,
+        enabled: always,
+        checked: None,
+    },
     // 重複ファイルの検索（#879）。**選択が無くても現在フォルダー配下を探す**ので `always`
     // （選択フォルダーがあればそれを起点にするだけで、選択は必須ではない）。FS の別では
     // 絞らない——`list_directory` と `open_read` があれば通り、持たない疑似 FS では走査の
