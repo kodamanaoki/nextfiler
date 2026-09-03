@@ -1481,9 +1481,6 @@ mod tests {
         use super::*;
         use crate::application::archive_password::ArchivePassword;
         use crate::domain::file_system::collect_directory;
-        use crate::infrastructure::archive_filesystem::ArchiveFileSystemFactoryImpl;
-        use crate::infrastructure::sevenz_provider::SevenZArchiveProvider;
-        use crate::infrastructure::zip_provider::ZipArchiveProvider;
 
         /// `secret.txt` 1 件を持つ**ヘッダーごと暗号化した** 7z を作る。
         ///
@@ -1549,14 +1546,17 @@ mod tests {
             outer
         }
 
-        /// 本番と同じ配線（同じ預かり所を provider と生成器へ配る）。
+        /// **本番と同じ配線を通る**。ここで provider と生成器を自前に組み直すと、
+        /// `main` 側の配線（同じ `Arc` を両方へ配る）が壊れても 1 件も落ちない。
         fn provider_with(store: &Arc<ArchivePassword>) -> ArchiveSchemeProvider {
+            let (providers, archive_fs_factory) =
+                crate::infrastructure::archive_wiring::archive_wiring(
+                    Arc::new(crate::application::archive_encoding::ArchiveEncoding::default()),
+                    store.clone(),
+                );
             ArchiveSchemeProvider {
-                providers: vec![
-                    Arc::new(ZipArchiveProvider::default().with_password(store.clone())),
-                    Arc::new(SevenZArchiveProvider::new(store.clone())),
-                ],
-                archive_fs_factory: Box::new(ArchiveFileSystemFactoryImpl::new(store.clone())),
+                providers,
+                archive_fs_factory,
             }
         }
 

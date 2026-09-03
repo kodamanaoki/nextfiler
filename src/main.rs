@@ -2,29 +2,16 @@ use nextfiler::application::auth_service::AuthService;
 use nextfiler::application::auth_services::AuthServices;
 use nextfiler::application::history_manager::HistoryManager;
 use nextfiler::application::registered_folder_manager::RegisteredFolderManager;
-use nextfiler::domain::archive_provider::ArchiveProvider;
 use nextfiler::domain::auth::ServiceType;
 use nextfiler::domain::config::ConfigStore;
 use nextfiler::infrastructure;
-use nextfiler::infrastructure::archive_filesystem::ArchiveFileSystemFactoryImpl;
 use nextfiler::infrastructure::auth::dpapi_token_storage::{
     DpapiTokenStorage, STORAGE_KEY_BOX, STORAGE_KEY_DROPBOX, STORAGE_KEY_GOOGLE_DRIVE,
     STORAGE_KEY_MICROSOFT_BUSINESS, STORAGE_KEY_ONEDRIVE_PERSONAL,
 };
 use nextfiler::infrastructure::auth::oauth_token_provider::OAuthTokenProvider;
-use nextfiler::infrastructure::cab_provider::CabArchiveProvider;
 use nextfiler::infrastructure::config_repository::ConfigRepository;
-use nextfiler::infrastructure::gz_provider::GzArchiveProvider;
-use nextfiler::infrastructure::iso_provider::IsoArchiveProvider;
 use nextfiler::infrastructure::local_filesystem::LocalFileSystem;
-use nextfiler::infrastructure::lz4_provider::Lz4ArchiveProvider;
-use nextfiler::infrastructure::lzh_provider::LzhArchiveProvider;
-use nextfiler::infrastructure::rar_provider::RarArchiveProvider;
-use nextfiler::infrastructure::sevenz_provider::SevenZArchiveProvider;
-use nextfiler::infrastructure::tar_provider::TarArchiveProvider;
-use nextfiler::infrastructure::xz_provider::XzArchiveProvider;
-use nextfiler::infrastructure::zip_provider::ZipArchiveProvider;
-use nextfiler::infrastructure::zst_provider::ZstArchiveProvider;
 use nextfiler::presentation::windows::main_window::MainWindow;
 use std::sync::Arc;
 
@@ -204,37 +191,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let history_manager = Arc::new(HistoryManager::new());
     let registered_folder_manager = Arc::new(RegisteredFolderManager::new());
 
-    // 生成器も同じ預かり所を持つ。ネストした書庫の一時パスを同一性の別名として登録するのは
-    // 生成の 1 点だけなので（#1972）、ここへ配らないと内側の書庫へ鍵が届かない。
-    let factory = Box::new(ArchiveFileSystemFactoryImpl::new(archive_password.clone()));
-    let zip_provider = Arc::new(
-        ZipArchiveProvider::new(archive_encoding.clone()).with_password(archive_password.clone()),
+    // provider と生成器は**同じ預かり所から**組む（#1972）。別の `Arc` を渡してもコンパイルは
+    // 通るので、組み立てる場所を 1 つにしてテストも同じ関数を通す。
+    let (providers, factory) = nextfiler::infrastructure::archive_wiring::archive_wiring(
+        archive_encoding.clone(),
+        archive_password.clone(),
     );
-    let sevenz_provider = Arc::new(SevenZArchiveProvider::new(archive_password.clone()));
-    let tar_provider = Arc::new(TarArchiveProvider);
-    let rar_provider = Arc::new(RarArchiveProvider);
-    let gz_provider = Arc::new(GzArchiveProvider);
-    let xz_provider = Arc::new(XzArchiveProvider);
-    let zst_provider = Arc::new(ZstArchiveProvider);
-    let lz4_provider = Arc::new(Lz4ArchiveProvider);
-    let cab_provider = Arc::new(CabArchiveProvider);
-    let iso_provider = Arc::new(IsoArchiveProvider);
-    // LZH もエントリ名の文字コードを書庫の中に持たないので、同じ解決器を配る（#1633）。
-    // 既定は設定値ではなく provider が申告する CP932（`LZH_DEFAULT_CODE_PAGE`）。
-    let lzh_provider = Arc::new(LzhArchiveProvider::new(archive_encoding.clone()));
-    let providers: Vec<Arc<dyn ArchiveProvider>> = vec![
-        zip_provider,
-        sevenz_provider,
-        tar_provider,
-        rar_provider,
-        gz_provider,
-        xz_provider,
-        zst_provider,
-        lz4_provider,
-        cab_provider,
-        iso_provider,
-        lzh_provider,
-    ];
 
     let config_store = Arc::new(config_repo);
 

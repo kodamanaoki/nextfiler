@@ -1,0 +1,63 @@
+//! 書庫まわりの配線（#1972）。
+//!
+//! 書庫ごとの値——エンコーディング（#1502 / #1633）と鍵（#1397）——は、**閲覧側の provider と
+//! 書庫 FS の生成器へ同じ `Arc` を配る**ことで成り立っている。ネストした書庫の鍵はとくに
+//! 脆い: 生成器が一時パスを同一性の別名として登録し（[`ArchivePassword::alias`]）、provider が
+//! その一時パスで引き当てるので、**両者が別の `Arc` を持っていると鍵は届かない**。
+//!
+//! 違う `Arc` を渡してもコンパイルは通り、テストも緑のままで、症状は「ネストした書庫で鍵を
+//! 入れても開かない」＝#1972 そのものへ静かに戻る。配線を組み立てる場所をここ 1 か所にして、
+//! **本番（`main`）とテストが同じ関数を通る**ようにしてある。
+//!
+//! [`ArchivePassword::alias`]: crate::application::archive_password::ArchivePassword::alias
+
+use crate::application::archive_encoding::ArchiveEncoding;
+use crate::application::archive_password::ArchivePassword;
+use crate::domain::archive_provider::{ArchiveFileSystemFactory, ArchiveProvider};
+use std::sync::Arc;
+
+/// 対応する全形式の provider と、書庫 FS の生成器を**同じ預かり所から**組む。
+///
+/// 並びは `FileSystemRouter` が先頭一致で評価する順序で、複合拡張子（`.tar.gz`）を持つ
+/// `TarArchiveProvider` が単体圧縮（`.gz`）より前に来る必要がある。
+pub fn archive_wiring(
+    encoding: Arc<ArchiveEncoding>,
+    password: Arc<ArchivePassword>,
+) -> (
+    Vec<Arc<dyn ArchiveProvider>>,
+    Box<dyn ArchiveFileSystemFactory>,
+) {
+    use crate::infrastructure::cab_provider::CabArchiveProvider;
+    use crate::infrastructure::gz_provider::GzArchiveProvider;
+    use crate::infrastructure::iso_provider::IsoArchiveProvider;
+    use crate::infrastructure::lz4_provider::Lz4ArchiveProvider;
+    use crate::infrastructure::lzh_provider::LzhArchiveProvider;
+    use crate::infrastructure::rar_provider::RarArchiveProvider;
+    use crate::infrastructure::sevenz_provider::SevenZArchiveProvider;
+    use crate::infrastructure::tar_provider::TarArchiveProvider;
+    use crate::infrastructure::xz_provider::XzArchiveProvider;
+    use crate::infrastructure::zip_provider::ZipArchiveProvider;
+    use crate::infrastructure::zst_provider::ZstArchiveProvider;
+
+    let providers: Vec<Arc<dyn ArchiveProvider>> = vec![
+        Arc::new(ZipArchiveProvider::new(encoding.clone()).with_password(password.clone())),
+        Arc::new(SevenZArchiveProvider::new(password.clone())),
+        Arc::new(TarArchiveProvider),
+        Arc::new(RarArchiveProvider),
+        Arc::new(GzArchiveProvider),
+        Arc::new(XzArchiveProvider),
+        Arc::new(ZstArchiveProvider),
+        Arc::new(Lz4ArchiveProvider),
+        Arc::new(CabArchiveProvider),
+        Arc::new(IsoArchiveProvider),
+        // LZH もエントリ名の文字コードを書庫の中に持たないので、同じ解決器を配る（#1633）。
+        // 既定は設定値ではなく provider が申告する CP932（`LZH_DEFAULT_CODE_PAGE`）。
+        Arc::new(LzhArchiveProvider::new(encoding)),
+    ];
+    // 生成器も同じ預かり所を持つ。ネストした書庫の一時パスを同一性の別名として登録するのは
+    // 生成の 1 点だけなので（#1972）、ここへ配らないと内側の書庫へ鍵が届かない。
+    let factory: Box<dyn ArchiveFileSystemFactory> = Box::new(
+        crate::infrastructure::archive_filesystem::ArchiveFileSystemFactoryImpl::new(password),
+    );
+    (providers, factory)
+}
