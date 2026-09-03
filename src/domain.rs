@@ -24,6 +24,7 @@ pub use job_ui::{
     NoopJobUiDelegate, OverwriteChoice,
 };
 pub mod archive_format;
+pub mod archive_identity;
 pub mod archive_provider;
 pub mod internet_shortcut;
 pub mod jump_list;
@@ -47,6 +48,7 @@ pub mod virtual_path;
 pub mod watcher;
 
 pub use archive_format::ArchiveFormat;
+pub use archive_identity::ArchiveIdentity;
 pub use archive_provider::{ArchiveEntry, ArchiveFileSystemFactory, ArchiveProvider};
 pub use fs_resolver::LocationFileSystemResolver;
 pub use search_backend::SearchBackendProvider;

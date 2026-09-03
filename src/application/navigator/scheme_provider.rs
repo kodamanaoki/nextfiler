@@ -1188,7 +1188,11 @@ mod tests {
 
     /// `ArchiveFileSystemFactory::create` の 1 回分の記録（アーカイブパス・一時ディレクトリ
     /// guard・書庫の同一性）。
-    type CreatedFs = (PathBuf, Vec<tempfile::TempDir>, Option<PathBuf>);
+    type CreatedFs = (
+        PathBuf,
+        Vec<tempfile::TempDir>,
+        Option<crate::domain::archive_identity::ArchiveIdentity>,
+    );
 
     impl ArchiveFileSystemFactory for RecordingFactory {
         fn create(
@@ -1196,7 +1200,7 @@ mod tests {
             archive_path: PathBuf,
             _provider: Arc<dyn ArchiveProvider>,
             temp_guards: Vec<tempfile::TempDir>,
-            identity: Option<PathBuf>,
+            identity: Option<crate::domain::archive_identity::ArchiveIdentity>,
         ) -> Arc<dyn FileSystem> {
             self.created
                 .lock()
@@ -1315,16 +1319,15 @@ mod tests {
         assert_eq!(guards.len(), 1, "一時ディレクトリの guard を FS へ渡す");
         // 内側の書庫には物理パスが無い。書庫ごとの値（鍵 #1972）を引くキーは、開くたびに
         // 変わる `inner_path` ではなく**書庫チェーンを平坦化した同一性**である。
-        assert_eq!(
-            identity.as_deref(),
-            Some(Path::new(r"outer.zip\inner.zip")),
-            "内側の書庫の同一性が生成器へ渡っていない"
-        );
+        let identity = identity
+            .as_ref()
+            .expect("内側の書庫の同一性が生成器へ渡っていない");
+        assert_eq!(identity.root(), Path::new("outer.zip"));
+        assert_eq!(identity.inside(), [std::ffi::OsString::from("inner.zip")]);
         let (outer_path, _, outer_identity) = &created[0];
         assert_eq!(outer_path, Path::new("outer.zip"));
-        assert_eq!(
-            outer_identity.as_deref(),
-            None,
+        assert!(
+            outer_identity.is_none(),
             "物理書庫の直開きは物理パスがそのまま同一性で、別名は要らない"
         );
         assert_eq!(
@@ -1400,7 +1403,7 @@ mod tests {
                 _: PathBuf,
                 _: Arc<dyn ArchiveProvider>,
                 _: Vec<tempfile::TempDir>,
-                _: Option<PathBuf>,
+                _: Option<crate::domain::archive_identity::ArchiveIdentity>,
             ) -> Arc<dyn FileSystem> {
                 self.0.clone()
             }
@@ -1644,7 +1647,10 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let outer = nested_fixture(dir.path());
             let store = Arc::new(ArchivePassword::new());
-            store.set(&outer, Some("hunter2".to_string()));
+            store.set(
+                &crate::domain::archive_identity::ArchiveIdentity::physical(outer.clone()),
+                Some("hunter2".to_string()),
+            );
 
             assert!(
                 matches!(
@@ -1737,7 +1743,10 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let outer = outer_encrypted_fixture(dir.path());
             let store = Arc::new(ArchivePassword::new());
-            store.set(&outer, Some("hunter2".to_string()));
+            store.set(
+                &crate::domain::archive_identity::ArchiveIdentity::physical(outer.clone()),
+                Some("hunter2".to_string()),
+            );
 
             let items = list_inner(&provider_with(&store), &outer)
                 .expect("外側の鍵があれば内側まで開けるはず");

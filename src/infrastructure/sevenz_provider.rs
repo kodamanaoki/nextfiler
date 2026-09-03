@@ -646,7 +646,10 @@ mod tests {
         make_encrypted_7z(&archive_path, "hunter2", true);
 
         let store = Arc::new(ArchivePassword::new());
-        store.set(&archive_path, Some("hunter2".to_string()));
+        store.set(
+            &crate::domain::archive_identity::ArchiveIdentity::physical(archive_path.clone()),
+            Some("hunter2".to_string()),
+        );
         let provider = SevenZArchiveProvider::new(store);
 
         let entries = provider
@@ -673,7 +676,10 @@ mod tests {
         make_encrypted_7z(&archive_path, "hunter2", true);
 
         let store = Arc::new(ArchivePassword::new());
-        store.set(&archive_path, Some("wrong".to_string()));
+        store.set(
+            &crate::domain::archive_identity::ArchiveIdentity::physical(archive_path.clone()),
+            Some("wrong".to_string()),
+        );
         let provider = SevenZArchiveProvider::new(store);
 
         let err = provider

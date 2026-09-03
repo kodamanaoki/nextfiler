@@ -217,14 +217,13 @@ pub trait ArchiveFileSystemFactory: Send + Sync {
     /// `identity` は**その書庫の同一性**（`archive_password::identity_of`）。ネストのときだけ
     /// `Some` で、`archive_path`（開くたびに変わる一時パス）とは別物になる。書庫ごとの値
     /// ——鍵（#1397）——は同一性で預けられているので、実装はこれを使って
-    /// `archive_path` からの引き当てを繋ぐ（#1972）。物理アーカイブ直開きは `None`
-    /// （`archive_path` がそのまま同一性）。
+    /// `archive_path` からの引き当てを繋ぐ（#1972）。物理アーカイブ直開きは `None`。
     fn create(
         &self,
         archive_path: PathBuf,
         provider: Arc<dyn ArchiveProvider>,
         temp_guards: Vec<tempfile::TempDir>,
-        identity: Option<PathBuf>,
+        identity: Option<crate::domain::archive_identity::ArchiveIdentity>,
     ) -> Arc<dyn FileSystem>;
 
     /// トレイトオブジェクトとしてクローンするためのヘルパー。

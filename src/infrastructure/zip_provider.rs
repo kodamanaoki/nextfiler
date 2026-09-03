@@ -1047,7 +1047,10 @@ mod tests {
         make_encrypted_zip(&archive_path, "hunter2");
 
         let store = Arc::new(ArchivePassword::new());
-        store.set(&archive_path, Some("hunter2".to_string()));
+        store.set(
+            &crate::domain::archive_identity::ArchiveIdentity::physical(archive_path.clone()),
+            Some("hunter2".to_string()),
+        );
         let provider = ZipArchiveProvider::default().with_password(store.clone());
 
         assert_eq!(
@@ -1075,7 +1078,10 @@ mod tests {
         make_encrypted_zip(&archive_path, "hunter2");
 
         let store = Arc::new(ArchivePassword::new());
-        store.set(&archive_path, Some("wrong".to_string()));
+        store.set(
+            &crate::domain::archive_identity::ArchiveIdentity::physical(archive_path.clone()),
+            Some("wrong".to_string()),
+        );
         let provider = ZipArchiveProvider::default().with_password(store);
 
         let err = provider

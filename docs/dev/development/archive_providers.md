@@ -171,9 +171,13 @@ ZIP のメタデータは `by_index_raw`（復号を一切試みない入口）�
 
 **ネストした書庫も自分の鍵を持てる**（#1972）。内側は一時ファイルへ書き出してから開くため、
 provider が受け取る物理パスは実行のたびに変わる一時パスで、そこへ鍵を預けても次の開き直しには
-効かない。そこで引き当てのキーを**書庫チェーンを平坦化した論理パス**
-（`archive_password::identity_of`。`outer.zip` の中の `inner.7z` なら `…\outer.zip\inner.7z`）に
-し、一時パスはその**別名**として `ArchivePassword::alias` に登録して繋ぐ。
+効かない。そこで引き当てのキーを**書庫の同一性**（`domain::archive_identity::ArchiveIdentity`。
+物理の根と、その中を辿る成分列を**別々に**持つ）にし、一時パスはその**別名**として
+`ArchivePassword::alias` に登録して繋ぐ。
+
+**根と中で比較規則が違う。** 根は Windows のパスなので大文字小文字を畳むが、書庫の中の
+名前は**区別する**——ZIP のエントリ名は書庫の中の文字列で、provider は完全一致で列挙・
+検索するので、同じ `outer.zip` の中に `secret.zip` と `SECRET.ZIP` が両方在って別々に開ける。
 
 provider 側の契約は変わらない——**受け取った物理パスでそのまま引けばよい**。別名を登録するのは
 書き出した当人（`ArchiveFileSystemFactoryImpl::create` が `identity` 引数を受け取る）で、登録の

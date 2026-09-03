@@ -271,14 +271,12 @@ impl ArchiveFileSystemFactory for ArchiveFileSystemFactoryImpl {
         archive_path: PathBuf,
         provider: Arc<dyn ArchiveProvider>,
         temp_guards: Vec<tempfile::TempDir>,
-        identity: Option<PathBuf>,
+        identity: Option<crate::domain::archive_identity::ArchiveIdentity>,
     ) -> Arc<dyn FileSystem> {
-        // 同一性が物理パスと同じ（＝物理書庫の直開き）なら別名は要らない。引き当ては
-        // そのまま当たるので、張っても増えるのは表の項目だけである。
+        // 物理書庫の直開きなら別名は要らない。provider が受け取るパスがそのまま
+        // 同一性なので、張っても増えるのは表の項目だけである。
         let alias = identity
-            .filter(|identity| {
-                !crate::infrastructure::path_identity::same_path(identity, &archive_path)
-            })
+            .filter(|identity| !identity.is_physical())
             .map(|identity| {
                 crate::application::archive_password::ArchivePassword::alias(
                     &self.password,

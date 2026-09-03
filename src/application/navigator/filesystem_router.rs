@@ -190,7 +190,7 @@ mod tests {
             _: PathBuf,
             _: Arc<dyn ArchiveProvider>,
             _: Vec<tempfile::TempDir>,
-            _: Option<PathBuf>,
+            _: Option<crate::domain::archive_identity::ArchiveIdentity>,
         ) -> Arc<dyn FileSystem> {
             *self.create_count.lock().unwrap() += 1;
             Arc::new(MockFileSystem::new(vec![]))
@@ -213,7 +213,7 @@ mod tests {
             _: PathBuf,
             _: Arc<dyn ArchiveProvider>,
             _: Vec<tempfile::TempDir>,
-            _: Option<PathBuf>,
+            _: Option<crate::domain::archive_identity::ArchiveIdentity>,
         ) -> Arc<dyn FileSystem> {
             self.0.clone()
         }
