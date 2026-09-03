@@ -16,8 +16,14 @@ use windows::Win32::Graphics::Gdi::HFONT;
 /// **借用の規約（#1940 / #1942 / #1957）から外れているのではなく、そもそも対象外**——
 /// `GetMessageW` は呼んだスレッドのキューしか回さないので UI スレッドの `wnd_proc` は再入せず、
 /// `WindowState` は `Send` でないため借用がスレッドを越えない。`tests/common/fn_scan.rs` の
-/// `without_spawned_threads` がこの境界を構造で切っており、`modal_dialog_borrow_test` の
-/// `the_scanner_stops_at_thread_boundaries` がそれを固定している。
+/// `without_spawned_threads` がこの境界を構造で切っている（`modal_dialog_borrow_test` の
+/// `the_scanner_stops_at_thread_boundaries` が固定しているのは**切り方のほう**で、この型の経路を
+/// 名指しした検査は無い。アンカーは下記のもう 1 本＝`auth_orchestrator::run_login`）。
+///
+/// UI スレッド以外からモーダルループを回す経路は**もう 1 本ある**——
+/// `command_handler/auth_orchestrator.rs` の `run_login` が `std::thread::spawn` の中で
+/// `AuthWaitDialog` を開く（親は同じくメインウィンドウ）。同じ族だが、下の 4 点は
+/// **こちらでしか測っていない**。
 ///
 /// **別スレッドが所有する親を持つダイアログ**としての振る舞いは #1958 で実機計測した
 /// （書庫→ローカルの跨ぎコピーで `NextFilerOverwriteConfirmDialog` を出し、外部プロセスから
@@ -29,16 +35,24 @@ use windows::Win32::Graphics::Gdi::HFONT;
 ///   `GetGUIThreadInfo` は同じ `hwndActive` / `hwndFocus` を返す。z オーダーもダイアログが
 ///   親の手前で、閉じた後は `restore_parent_and_close` の `SetFocus(parent)` が効いて
 ///   フォーカスが主窓へ戻る。`AttachThreadInput` を自前で張る必要は無い
-/// - 親が先に壊れる経路はある（跨ぎ転送中の進捗ダイアログはモードレスで主窓を無効化しないので、
-///   ジョブ実行中に主窓を閉じられる）。ただし `WM_DESTROY` → `PostQuitMessage` の直後に
-///   プロセスごと終わるため、そこへ届いても `CreateWindowExW` が失敗して
-///   `OverwriteChoice::Cancel` / `None` に落ちるだけで、モーダルループには入らない
+/// - 親が先に壊れる経路はある。`WM_CLOSE` は実行中ジョブを見ずに `DestroyWindow` するので
+///   （`main_window/lifecycle.rs`）、順序は 2 通りに割れる:
+///   **(a) 閉じてから尋ねる** — 跨ぎ転送中の進捗ダイアログはモードレスで主窓を無効化しないため、
+///   ジョブ実行中に普通に閉じられる（実測: `WM_CLOSE` から 1 秒以内にプロセス終了、
+///   401 件中 115 件で打ち切り、ハングなし）。ここへ届いても `CreateWindowExW` が失敗して
+///   `OverwriteChoice::Cancel` / `None` に落ちるだけで、モーダルループには入らない。
+///   **(b) 開いてから閉じられる** — 無効化が拒むのは利用者入力だけで投函された `WM_CLOSE` は
+///   届くので、こちらも到達しうる（未計測）。結末は `run_modal_loop` の `!IsWindow(handle)` で
+///   抜けて既定の `Cancel` / `None`。この型は `Arc<dyn DialogService>` と `isize` しか持たず
+///   `WindowState` を触らないので、解放済みを掴むことは無い
 /// - **ジョブ由来のモーダルが 2 枚同時に出ることは無い。** `JobContext::ui` を叩くのは
 ///   `CopyJob` / `MoveJob` / `ExtractJob` / `SyncApplyJob` の 4 つだけで、どれも `lane()` を
 ///   実装しない＝既定の `JobLane::Exclusive`（単一ワーカーの直列実行）だから
 ///
-/// 一方 **UI スレッドが開くモーダルとは重なりうる**（モーダルループも `AppMessage` を配送するので、
-/// 主窓が無効でも `wnd_proc` は動き続ける）。重なった状態で内側が閉じると主窓が再有効化されて
+/// 一方 **UI スレッドが開くモーダルとは重なりうる**。ワーカーのモーダルが出ている間、UI スレッドは
+/// 通常のメインループを回したままで、`EnableWindow(FALSE)` が拒むのは利用者入力だけ——投函済みの
+/// `AppMessage` は変わらず `wnd_proc` へ配送され、そこからもう 1 枚が開く。
+/// 重なった状態で内側が閉じると主窓が再有効化されて
 /// しまうが、これは**ワーカースレッド固有ではない**——同じことを UI スレッド 1 本で入れ子に
 /// しても起きる（#1958 で対照を実測）。`run_modal_loop` の `EnableWindow` が入れ子を数えない
 /// のが原因で、直しは #1973 で扱う。
