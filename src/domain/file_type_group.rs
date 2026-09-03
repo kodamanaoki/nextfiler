@@ -54,6 +54,19 @@ macro_rules! file_type_groups {
                     $(Self::$variant => &[$($ext),*],)*
                 }
             }
+
+            /// 拡張子（小文字・ドットなし）が属するグループ。表に無ければ `None`。
+            ///
+            /// 拡張子はグループ間で重複しない（`extensions_are_unique_across_groups`）ので、
+            /// 一致するグループは高々 1 つである。表は数十語しかないため線形に引く——
+            /// 呼び出し側（ファイルタイプサマリー #1467）は集計後の行数ぶんしか引かない。
+            /// 行ごとに引く描画は自前の `HashMap`（`FileColorTable`）を組むこと。
+            pub fn for_extension(ext: &str) -> Option<Self> {
+                Self::ALL
+                    .iter()
+                    .find(|g| g.extensions().contains(&ext))
+                    .copied()
+            }
         }
     };
 }
@@ -130,6 +143,30 @@ mod tests {
     fn pseudo_groups_have_no_extensions() {
         assert!(FileTypeGroup::Folder.extensions().is_empty());
         assert!(FileTypeGroup::File.extensions().is_empty());
+    }
+
+    #[test]
+    fn for_extension_finds_the_owning_group() {
+        // 表に載っている全拡張子が、載っているグループへ戻ってくること（`for_extension` が
+        // 表の一部しか見ていない実装になったらここで落ちる）。
+        for group in FileTypeGroup::ALL {
+            for ext in group.extensions() {
+                assert_eq!(
+                    FileTypeGroup::for_extension(ext),
+                    Some(*group),
+                    "{ext} が {} へ戻らない",
+                    group.as_str()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn for_extension_is_none_outside_the_table() {
+        assert_eq!(FileTypeGroup::for_extension("unknownext"), None);
+        // 引く側は小文字・ドットなしに正規化してから渡す約束なので、大文字は一致しない。
+        assert_eq!(FileTypeGroup::for_extension("JPG"), None);
+        assert_eq!(FileTypeGroup::for_extension(""), None);
     }
 
     #[test]

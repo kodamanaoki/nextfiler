@@ -648,6 +648,31 @@ impl ListViewOperation for MockListView {
             .and_then(|i| items.get(i));
         crate::presentation::utils::summarize_selection(item.into_iter())
     }
+    /// ファイルタイプサマリー（#1467）。全件は**可視分**（`model_items`）、選択は
+    /// [`selection_summary`](Self::selection_summary) と同じ**ハイライト選択**から数える。
+    ///
+    /// **畳み込みは本番（[`summarize`]）へ委譲する。** `..` を落とす・フォルダーを 1 行に
+    /// まとめる・拡張子を小文字へ畳むといった規則をここへ書き写すと、本番の規則を変えたときに
+    /// モック越しのテストだけが素通りする（`selection_summary` と同じ方針）。
+    ///
+    /// [`summarize`]: crate::application::file_type_summary::summarize
+    fn file_type_summaries(
+        &self,
+    ) -> (
+        crate::application::file_type_summary::FileTypeSummary,
+        Option<crate::application::file_type_summary::FileTypeSummary>,
+    ) {
+        use crate::application::file_type_summary::summarize;
+
+        let items = self.model_items.lock().unwrap();
+        let all = summarize(items.iter());
+        let selected = (*self.selected_index.lock().unwrap())
+            .and_then(|i| usize::try_from(i).ok())
+            .and_then(|i| items.get(i));
+        let selected = summarize(selected.into_iter());
+        let selected = (!selected.is_empty()).then_some(selected);
+        (all, selected)
+    }
     fn apply_theme(&self, _: &Theme, _: HFONT) {}
     fn set_inactive_dim(&self, alpha: u8) {
         *self.inactive_dim.lock().unwrap() = alpha;

@@ -170,6 +170,8 @@ menu-view-refresh-context = 最新の情報に更新(&E)
 menu-tools = ツール(&T)
 menu-find-empty-folders = 空フォルダーを検索(&E)
 menu-folder-size = フォルダーサイズを計算(&Z)
+# ファイルタイプサマリー（#1467）。ツールメニューで空いているニーモニックは Y。
+menu-file-type-summary = ファイルタイプサマリー(&Y)...
 menu-file-verify = ファイルの検証(&V)...
 menu-find-duplicates = 重複ファイルを検索(&D)...
 menu-open-terminal = ターミナルをここで開く(&T)
@@ -380,6 +382,7 @@ cmd-compare-mark = フォルダー比較でマーク
 cmd-folder-sync = フォルダーの同期
 cmd-find-empty-folders = 空フォルダーを検索
 cmd-folder-size = フォルダーサイズを計算（配下を合計）
+cmd-file-type-summary = ファイルタイプサマリー（拡張子別の件数・サイズ）
 cmd-file-verify = ファイルの検証（ハッシュ計算・照合・デジタル署名）
 cmd-find-duplicates = 重複ファイルを検索（内容の一致で判定）
 cmd-open-terminal = ターミナルをここで開く
@@ -1474,6 +1477,10 @@ sync-preview-execute = 実行(&R)
 # フォルダーサイズ計算（#39）
 toast-folder-size-no-target = サイズを計算する項目が選択されていません
 
+# ファイルタイプサマリー（#1467）。空の表を閉じるだけの操作にしないため、
+# 数えるものが無いときはダイアログを出さずにこれで返す。
+toast-file-type-summary-none = 集計できる項目がありません
+
 # ファイル検証（#643 / 署名は #1240）
 progress-operation-hash-files = ファイルを検証しています...
 toast-file-verify-no-files = 検証できるファイルが選択されていません（フォルダーは対象外です）
@@ -1644,6 +1651,29 @@ transfer-report-summary = { $count } 件が運ばれませんでした。再試�
 transfer-report-retry = 再試行(&R)
 # シェルへ渡す前に外した／渡せなかった項目の理由。
 transfer-report-detail-not-queued = 転送を開始できませんでした
+
+# ファイルタイプサマリー（#1467）。今の一覧（または選択項目）の拡張子別の内訳。
+file-type-summary-title = ファイルタイプサマリー
+file-type-summary-col-kind = 種類
+file-type-summary-col-group = グループ
+file-type-summary-col-count = 件数
+file-type-summary-col-size = サイズ
+file-type-summary-col-share = 割合
+file-type-summary-kind-folder = フォルダー
+file-type-summary-kind-no-extension = 拡張子なし
+file-type-summary-selection-only = 選択項目のみ(&S)
+file-type-summary-total = 全 { $count } 件 / 合計 { $size }
+# フォルダーがあるときは必ず但し書きを添える。無いとフォルダーの中身ごと数えた合計に見える。
+file-type-summary-total-with-folders =
+    全 { $count } 件 / 合計 { $size }（フォルダー { $folders } 件は配下を数えていません）
+# 拡張子グループ（`FileTypeGroup`）。サマリーの「グループ」列に出る。
+file-type-group-executable = 実行
+file-type-group-image = 画像
+file-type-group-audio = 音声
+file-type-group-video = 動画
+file-type-group-document = 文書
+file-type-group-archive = 書庫
+file-type-group-folder = フォルダー
 
 # 通知履歴の一覧（#1411）。自動消去されたトーストをセッション内の直近 50 件まで見返す。
 notification-history-title = 通知履歴

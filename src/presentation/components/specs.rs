@@ -435,6 +435,22 @@ pub trait ListViewOperation {
     fn selection_summary(&self) -> crate::presentation::utils::SelectionSummary {
         crate::presentation::utils::SelectionSummary::default()
     }
+    /// ファイルタイプサマリー（#1467）の集計を、**表示中の一覧**と**ハイライト選択**の 2 本
+    /// まとめて返す。選択に数えられるものが無ければ 2 本目は `None`。既定は空。
+    ///
+    /// 1 呼び出しで両方返すのは、全件の走査中に選択を問い合わせる形にすると、実装側が
+    /// 一覧の内部状態を二重に借りることになるため。
+    fn file_type_summaries(
+        &self,
+    ) -> (
+        crate::application::file_type_summary::FileTypeSummary,
+        Option<crate::application::file_type_summary::FileTypeSummary>,
+    ) {
+        (
+            crate::application::file_type_summary::FileTypeSummary::default(),
+            None,
+        )
+    }
     /// 支援技術向けの名前（#802）を現在のロケールで載せ直す（#1667）。既定 no-op。
     ///
     /// 名前は `SetWindowTextW` で**一度置いてくる**ため、言語を変えても書き戻らない。

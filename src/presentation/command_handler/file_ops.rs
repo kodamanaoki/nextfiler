@@ -145,6 +145,14 @@ dispatch_commands! {
         FolderSizeController::start(state, active_idx);
     }
 
+    // ファイルタイプサマリー（#1467）。列挙済みの項目を畳むだけなのでジョブは要らないが、
+    // **開くのは投函してから**（#1957）。この腕は `&mut WindowState` を握っている最中で、
+    // ダイアログのモーダルループはその借用と重なる。集計はここで済ませて値だけ載せる
+    // ——押した時点の一覧・選択が対象という約束を、配送までの隙間に壊させないため。
+    menu::IDM_TOOLS_FILE_TYPE_SUMMARY => {
+        Self::open_file_type_summary(state, window, active_idx);
+    }
+
     // 重複ファイルの検索（#879）。走査ジョブを投げ、完了通知で結果ダイアログ → 削除へ繋ぐ。
     menu::IDM_TOOLS_FIND_DUPLICATES => {
         use crate::presentation::windows::window_state::DuplicateFinderController;
@@ -506,6 +514,64 @@ impl FileOpsHandler {
 }
 
 impl FileOpsHandler {
+    /// ファイルタイプサマリー（#1467）の集計を作って投函する。
+    ///
+    /// **対象はここで確定させる。** 集計は列挙済みの項目を畳むだけ（I/O 無し・走査量は
+    /// 表示件数ぶん）なので UI スレッドで同期に済み、配送を待つ理由が無い。逆に配送先で
+    /// 数え直すと、投函から配送までの間に挟まった列挙の完了で**別の一覧**を数えうる。
+    ///
+    /// 数えるものが 1 件も無いときは開かずにトーストで返す——空の表を閉じるだけの操作に
+    /// なるため（重複ファイル検索 #879 / ファイル検証 #643 と同じ判断）。
+    pub(crate) fn open_file_type_summary(state: &mut WindowState, window: HWND, pane_index: usize) {
+        use crate::presentation::components::toast_notification::ToastOptions;
+        use crate::presentation::windows::main_window::app_message::{
+            AppMessage, post_app_message,
+        };
+
+        match Self::file_type_summary_modal(state, pane_index) {
+            Some(kind) => {
+                post_app_message(window, AppMessage::ShowModalDialog(kind));
+            }
+            None => {
+                if let Some(toast) = &mut state.ui.toast_manager {
+                    toast.show(ToastOptions::info(crate::fl!(
+                        "toast-file-type-summary-none"
+                    )));
+                }
+            }
+        }
+    }
+
+    /// 投函する材料を組む（#1467・純粋）。数えるものが 1 件も無ければ `None`。
+    ///
+    /// [`open_file_type_summary`](Self::open_file_type_summary) から切り出してあるのは、
+    /// この配送先が**足場から回せない**ためである（自前のウィンドウで `run_modal_loop` を
+    /// 回すので、`crate::tests::modal_pump` の `cannot_pump` に載っている）。回せない配送先を
+    /// 通る入口は、材料を組む側をテストで固定する——そうしないと「一覧と選択を正しく数えて
+    /// 載せたか」を確かめる手段が無くなる。
+    pub(crate) fn file_type_summary_modal(
+        state: &WindowState,
+        pane_index: usize,
+    ) -> Option<crate::presentation::windows::main_window::app_message::ModalDialogKind> {
+        use crate::presentation::windows::main_window::app_message::ModalDialogKind;
+
+        let (all, selected) = state
+            .ui
+            .pane_manager
+            .panes
+            .get(pane_index)
+            .and_then(|pane| pane.active_tab().list_view.as_ref())
+            .map(|lv| lv.file_type_summaries())?;
+        // 「選択だけが数えられる」ことは無い（選択は一覧の部分集合）ので、全件が空なら何も無い。
+        if all.is_empty() {
+            return None;
+        }
+        Some(ModalDialogKind::FileTypeSummary {
+            all: Box::new(all),
+            selected: selected.map(Box::new),
+        })
+    }
+
     /// `Space`（[`menu::IDM_SELECT_TOGGLE`]）: フォーカス項目の選択をトグルし、次項目へ
     /// フォーカスを進める。親ディレクトリ（`..`）はトグルしない。
     fn toggle_selection_and_advance(state: &mut WindowState) {
