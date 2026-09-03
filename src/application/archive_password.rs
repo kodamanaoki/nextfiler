@@ -64,11 +64,23 @@ use std::sync::{Arc, RwLock};
 /// `…\outer.zip\inner.7z` で、これは**利用者がアドレス欄に打てるパスそのもの**である。
 ///
 /// 実在のファイルと衝突しない: 継ぎ足す先は必ず書庫＝ファイルなので、その配下に実体は無い。
-/// **書庫の中の名前は書庫を作った側が決める**ので、継ぎ足すのは通常成分（`Component::Normal`）
-/// だけにする。`PathBuf::join` は絶対パスを渡されると**継ぎ足さずに置き換える**ので、
-/// `C:/secret.zip` という名前のエントリ 1 つで、利用者が実在の `C:\secret.zip` へ入れた鍵が
-/// 細工された書庫の側で使われてしまう（`..` も同じ理由で落とす）。#1563 が守っている
-/// 「鍵を指していない書庫へ漏らさない」と同じ線引きである。
+///
+/// # 通常成分だけで表せない名前は鍵を持てない
+///
+/// **書庫の中の名前は書庫を作った側が決める。** 内部パスが通常成分（`Component::Normal`）
+/// だけで表せないなら、この関数は `None` を返す——その書庫は鍵の対象外になる（尋ねられず、
+/// 預けられない）。
+///
+/// **落とす（無視する）のでは足りない**（PR#1976 レビュー P1）。`C:/secret.zip` から
+/// `Prefix` と `RootDir` を捨てると `secret.zip` になり、**同じ書庫の中に並んでいる通常の
+/// `secret.zip` と同じキー**になる。ZIP は `C:` を合成ディレクトリとして列挙するのでどちらも
+/// 進入でき、通常のほうへ入れた鍵が細工されたほうの provider へ渡る——書庫の外へ出るまでも
+/// なく、`#1563` が守っている「鍵を指していない書庫へ漏らさない」境界が内側で破れる。
+/// エスケープして畳まずに含める手もあるが、**衝突しない形かどうかがエスケープの実装に
+/// 依存する**。ここは「表せないものは持てない」で線を引く。
+///
+/// 失うのは、`./x` や `..` を含む名前のエントリで鍵を使えることだけである。暗号化に対応して
+/// いる形式（ZIP / 7z）でその綴りが現れるのは異常な書庫に限られる。
 ///
 /// **[`ArchiveEncodingController::root_archive`] とは別物**（あちらは根の物理書庫まで畳む）。
 /// エンコーディング（#1502）の上書きは根の復号結果として内側の名前ごと変えるので根が正しく、
@@ -84,10 +96,13 @@ pub fn identity_of(archive: &VirtualPath) -> Option<PathBuf> {
             archive_path,
             internal_path,
         } => {
-            let inside: PathBuf = internal_path
-                .components()
-                .filter(|c| matches!(c, std::path::Component::Normal(_)))
-                .collect();
+            let mut inside = PathBuf::new();
+            for component in internal_path.components() {
+                let std::path::Component::Normal(name) = component else {
+                    return None;
+                };
+                inside.push(name);
+            }
             Some(identity_of(archive_path)?.join(inside))
         }
         _ => None,
@@ -589,27 +604,25 @@ mod tests {
     /// **書庫の中の名前で、鍵のキーを書庫の外へ持ち出せない**（#1972）。
     ///
     /// エントリ名は書庫を作った側が決める。`PathBuf::join` は絶対パスで置き換わるので、
-    /// `C:/secret.zip` という名前のエントリ 1 つで、利用者が実在の `C:\secret.zip` へ
-    /// 入れた鍵が細工された書庫の側で使われてしまう。
+    /// 継ぎ足す形のままだと `C:/secret.zip` という名前のエントリ 1 つで、利用者が実在の
+    /// `C:\secret.zip` へ入れた鍵が細工された書庫の側で使われてしまう。
     #[test]
-    fn an_absolute_entry_name_cannot_move_the_key_outside_the_archive() {
+    fn an_absolute_entry_name_has_no_identity() {
         let crafted = VirtualPath::from_archive(
             PathBuf::from(r"C:\work\evil.zip"),
             PathBuf::from(r"C:\secret.zip"),
         );
 
-        let identity = identity_of(&crafted).expect("同一性は作れる");
-        assert!(
-            identity.starts_with(r"C:\work\evil.zip"),
-            "書庫の外を指すキーになっている: {}",
-            identity.display()
+        assert_eq!(
+            identity_of(&crafted),
+            None,
+            "通常成分だけで表せない名前に鍵のキーを与えている"
         );
-        assert_ne!(identity, PathBuf::from(r"C:\secret.zip"));
     }
 
-    /// `..` も同じ理由で落とす（1 つ外の書庫の鍵を指せてしまう）。
+    /// `..` も同じ扱い（1 つ外の書庫の鍵を指せてしまう）。
     #[test]
-    fn a_parent_component_in_an_entry_name_cannot_climb_out() {
+    fn a_parent_component_in_an_entry_name_has_no_identity() {
         let crafted = VirtualPath::Archive {
             archive_path: Box::new(VirtualPath::from_archive(
                 PathBuf::from(r"C:\work\outer.zip"),
@@ -618,11 +631,50 @@ mod tests {
             internal_path: PathBuf::from(r"..\..\secret.7z"),
         };
 
-        assert_eq!(
-            identity_of(&crafted),
-            Some(PathBuf::from(r"C:\work\outer.zip\mid.zip\secret.7z"))
+        assert_eq!(identity_of(&crafted), None);
+    }
+
+    /// **親の段に異常成分があれば、その内側も鍵を持てない**。段ごとに判定して内側だけ通すと、
+    /// 細工された中間の書庫の中身が通常の経路と同じキーへ落ちる。
+    #[test]
+    fn an_abnormal_component_anywhere_in_the_chain_removes_the_identity() {
+        let crafted = VirtualPath::Archive {
+            archive_path: Box::new(VirtualPath::from_archive(
+                PathBuf::from(r"C:\work\outer.zip"),
+                PathBuf::from(r"C:/mid.zip"),
+            )),
+            internal_path: PathBuf::from("inner.7z"),
+        };
+
+        assert_eq!(identity_of(&crafted), None);
+    }
+    /// **同じ書庫の中でも、細工された名前を通常のエントリと同じキーへ畳まない**
+    /// （PR#1976 レビュー P1）。
+    ///
+    /// `outer.zip` の中に `secret.zip`（通常）と `C:/secret.zip`（細工）が並んでいると、
+    /// 後者は ZIP の列挙で `C:` という合成ディレクトリの下に現れて**進入できる**。非通常成分を
+    /// 落とすだけだと両者が同じ同一性になり、通常のほうへ入れた鍵が細工されたほうの provider
+    /// へ渡る——この関数が守っている「鍵を指していない書庫へ漏らさない」境界が、書庫の外へ
+    /// 出るまでもなく内側で破れる。
+    #[test]
+    fn a_crafted_entry_name_does_not_share_a_key_with_a_sibling() {
+        let outer = PathBuf::from(r"C:\work\outer.zip");
+        let normal = identity_of(&VirtualPath::from_archive(
+            outer.clone(),
+            PathBuf::from("secret.zip"),
+        ));
+        let crafted = identity_of(&VirtualPath::from_archive(
+            outer,
+            PathBuf::from(r"C:/secret.zip"),
+        ));
+
+        assert_eq!(normal, Some(PathBuf::from(r"C:\work\outer.zip\secret.zip")));
+        assert_ne!(
+            crafted, normal,
+            "細工されたエントリ名が通常のエントリと同じ鍵キーへ畳まれている"
         );
     }
+
     /// 書庫ではないパス（クラウド等）には同一性が無い。
     #[test]
     fn a_path_that_is_not_an_archive_has_no_identity() {
