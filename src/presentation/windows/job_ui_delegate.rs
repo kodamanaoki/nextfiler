@@ -9,6 +9,42 @@ use windows::Win32::Graphics::Gdi::HFONT;
 /// ダイアログ表示は `DialogService` に委譲し、Win32 依存（親 HWND）をここへ隔離する。
 /// 親ウィンドウは生成時に確定する（メインウィンドウのハンドルはアプリ生存中不変）ため、
 /// `isize` で保持する。
+///
+/// # ここは「ワーカースレッドでモーダルループを回す」意図的な例外（#1958）
+///
+/// [`ask_overwrite`] / [`ask_archive_password`] は `DialogHelper::run_modal_loop` へ届くが、
+/// **借用の規約（#1940 / #1942 / #1957）から外れているのではなく、そもそも対象外**——
+/// `GetMessageW` は呼んだスレッドのキューしか回さないので UI スレッドの `wnd_proc` は再入せず、
+/// `WindowState` は `Send` でないため借用がスレッドを越えない。`tests/common/fn_scan.rs` の
+/// `without_spawned_threads` がこの境界を構造で切っており、`modal_dialog_borrow_test` の
+/// `the_scanner_stops_at_thread_boundaries` がそれを固定している。
+///
+/// **別スレッドが所有する親を持つダイアログ**としての振る舞いは #1958 で実機計測した
+/// （書庫→ローカルの跨ぎコピーで `NextFilerOverwriteConfirmDialog` を出し、外部プロセスから
+/// 観測）。UI スレッドが開くモーダル（対照は `NextFilerAboutDialog`）と**差は出ない**:
+///
+/// - `EnableWindow(parent, FALSE)` はスレッドを越えて効く（表示中の `IsWindowEnabled(main)` は
+///   `FALSE`、閉じると `TRUE` に戻る）
+/// - 入力キューは結合する。親（オーナー）が別スレッドの窓でも、UI スレッドとワーカーの
+///   `GetGUIThreadInfo` は同じ `hwndActive` / `hwndFocus` を返す。z オーダーもダイアログが
+///   親の手前で、閉じた後は `restore_parent_and_close` の `SetFocus(parent)` が効いて
+///   フォーカスが主窓へ戻る。`AttachThreadInput` を自前で張る必要は無い
+/// - 親が先に壊れる経路はある（跨ぎ転送中の進捗ダイアログはモードレスで主窓を無効化しないので、
+///   ジョブ実行中に主窓を閉じられる）。ただし `WM_DESTROY` → `PostQuitMessage` の直後に
+///   プロセスごと終わるため、そこへ届いても `CreateWindowExW` が失敗して
+///   `OverwriteChoice::Cancel` / `None` に落ちるだけで、モーダルループには入らない
+/// - **ジョブ由来のモーダルが 2 枚同時に出ることは無い。** `JobContext::ui` を叩くのは
+///   `CopyJob` / `MoveJob` / `ExtractJob` / `SyncApplyJob` の 4 つだけで、どれも `lane()` を
+///   実装しない＝既定の `JobLane::Exclusive`（単一ワーカーの直列実行）だから
+///
+/// 一方 **UI スレッドが開くモーダルとは重なりうる**（モーダルループも `AppMessage` を配送するので、
+/// 主窓が無効でも `wnd_proc` は動き続ける）。重なった状態で内側が閉じると主窓が再有効化されて
+/// しまうが、これは**ワーカースレッド固有ではない**——同じことを UI スレッド 1 本で入れ子に
+/// しても起きる（#1958 で対照を実測）。`run_modal_loop` の `EnableWindow` が入れ子を数えない
+/// のが原因で、直しは #1973 で扱う。
+///
+/// [`ask_overwrite`]: JobUiDelegate::ask_overwrite
+/// [`ask_archive_password`]: JobUiDelegate::ask_archive_password
 pub struct Win32JobUiDelegate {
     dialog_service: Arc<dyn DialogService>,
     hwnd: isize,
