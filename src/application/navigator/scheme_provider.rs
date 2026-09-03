@@ -516,12 +516,7 @@ impl ArchiveSchemeProvider {
                     Err(AppError::ArchiveEntryTooLarge(_)) => {
                         return Err(nested_too_large_error(internal_path, limit));
                     }
-                    // **鍵が要ると言っているのは親のほう**（#1972）。内側のバイトを取り出す
-                    // のは親の provider なので、エントリを暗号化した ZIP では「一覧は見えて
-                    // いたのに、内側の書庫へ入ろうとして初めて訊かれる」形で起こる。尋ねる側は
-                    // 開こうとしたパスしか見ていないため、ここで持ち主を添えないと**内側の
-                    // 同一性へ鍵が預けられ、誰にも引かれない**。
-                    Err(error) => return Err(password_owner(error, archive_path)),
+                    Err(error) => return Err(error),
                 };
                 // Seek を要する provider のため、内側アーカイブを実体ファイルへ展開する。
                 // 拡張子で decoder を選ぶ tar/gz 系のため、元のファイル名を保持して
@@ -1042,31 +1037,6 @@ fn spill_to_temp(
         ))
     })?;
     Ok((dir, file_path, written))
-}
-
-/// 鍵の失敗に**その鍵を要求した書庫**を添える（#1972）。鍵の失敗でなければ素通し。
-///
-/// 添えるのは同一性（[`identity_of`]）で、[`AppError::ArchivePasswordFor`] の説明にあるとおり
-/// 「開こうとした書庫」とは一致しないことがある。**二重に包まない**——内側の段で既に
-/// 添えられていれば、その段こそが持ち主である。
-///
-/// [`identity_of`]: crate::application::archive_password::identity_of
-fn password_owner(error: AppError, archive: &VirtualPath) -> AppError {
-    if matches!(error, AppError::ArchivePasswordFor { .. })
-        || !matches!(
-            error.root_cause(),
-            AppError::ArchivePasswordRequired(_) | AppError::ArchivePasswordIncorrect(_)
-        )
-    {
-        return error;
-    }
-    match crate::application::archive_password::identity_of(archive) {
-        Some(owner) => AppError::ArchivePasswordFor {
-            archive: owner,
-            cause: std::sync::Arc::new(error),
-        },
-        None => error,
-    }
 }
 
 #[cfg(test)]
@@ -1734,11 +1704,15 @@ mod tests {
             outer
         }
 
-        /// **鍵を要求したのが外側なら、外側の同一性が失敗に添えられる**（#1972）。
+        /// **鍵を要求したのが外側なら、失敗はその外側を名指しする**（#1972 で測った境界）。
         ///
-        /// 添えないと、尋ねる側は開こうとしたパス（＝内側）しか見ていないので、鍵を内側の
-        /// 同一性へ預けてしまう。外側の provider はそれを引かないので、確定するたびに同じ
-        /// プロンプトが出続ける——直したはずの症状がそのまま別の形で残る。
+        /// 鍵を尋ねる合流点（`begin_password_prompt`）は開こうとした書庫の同一性をキーにする。
+        /// それで足りるのは、**そこへ届く失敗が必ず最内殻の書庫のもの**だから——外側が鍵を
+        /// 要求する形（エントリ暗号化 ZIP の中の書庫）では `resolve` そのものが失敗し、
+        /// ナビゲーションは `show_navigation_error` のメッセージボックスへ落ちて、プロンプトの
+        /// 経路に乗らない（2026-09-03 に実機で確認。main でも同じ挙動＝#1972 が作った差では
+        /// ない）。ここはその境界を材料ごと固定する——外側が鍵を要求する経路がプロンプトへ
+        /// 繋がれるなら、キーの決め方を一緒に見直す必要がある。
         #[test]
         fn a_password_required_by_the_outer_archive_names_the_outer_archive() {
             let dir = tempfile::tempdir().unwrap();
@@ -1749,13 +1723,12 @@ mod tests {
                 panic!("外側の鍵が無いのに開けている");
             };
             assert!(
-                matches!(error.root_cause(), AppError::ArchivePasswordRequired(_)),
-                "鍵が要ることが伝わっていない: {error:?}"
+                matches!(
+                    error.root_cause(),
+                    AppError::ArchivePasswordRequired(name) if name == "outer.zip"
+                ),
+                "鍵を要求した書庫が外側だと分からない: {error:?}"
             );
-            let AppError::ArchivePasswordFor { archive, .. } = &error else {
-                panic!("鍵を要求した書庫が添えられていない: {error:?}");
-            };
-            assert_eq!(archive, &outer, "内側の書庫を鍵の持ち主として添えている");
         }
 
         /// 外側へ預けた鍵で、その先の内側の書庫まで開ける（#1972 で壊さないこと）。
