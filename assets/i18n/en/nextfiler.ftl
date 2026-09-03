@@ -1663,7 +1663,7 @@ transfer-report-retry = &Retry
 # Reason for items dropped before, or rejected when, handing them to the shell.
 transfer-report-detail-not-queued = Could not start the transfer
 
-# Notification history (#1411). Look back at the last 50 toasts of this session.
+# File type summary (#1467). The breakdown of the current listing (or the checked items).
 file-type-summary-title = File Type Summary
 file-type-summary-col-kind = Type
 file-type-summary-col-group = Group
@@ -1672,7 +1672,7 @@ file-type-summary-col-size = Size
 file-type-summary-col-share = Share
 file-type-summary-kind-folder = Folders
 file-type-summary-kind-no-extension = No extension
-file-type-summary-selection-only = Selected items only(&S)
+file-type-summary-selection-only = &Selected items only
 file-type-summary-total = { $count } item(s) / { $size } total
 # Always note the caveat when folders are present; otherwise the total reads as if their
 # contents were counted.
@@ -1687,6 +1687,7 @@ file-type-group-document = Document
 file-type-group-archive = Archive
 file-type-group-folder = Folder
 
+# Notification history (#1411). Look back at the last 50 toasts of this session.
 notification-history-title = Notification History
 notification-history-col-time = Time
 notification-history-col-kind = Kind

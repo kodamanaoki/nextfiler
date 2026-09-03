@@ -1875,19 +1875,6 @@ fn find_duplicates_ignores_the_parent_dir_entry() {
 
 use crate::presentation::windows::main_window::app_message::ModalDialogKind;
 
-/// アクティブペインの一覧へ項目を据え、`selected` をハイライト選択にする。
-///
-/// [`attach_checked_items`] が触るのは**チェック**だが、ファイルタイプサマリーが数えるのは
-/// ステータスバーと同じ**ハイライト選択**なので、別の口を触る必要がある。
-fn attach_highlighted_items(setup: &mut TestSetup, items: Vec<FileItem>, selected: Option<i32>) {
-    let view = crate::tests::mocks::MockListView::new();
-    view.set_model(Box::new(FileItemModel::new(items)));
-    *view.selected_index.lock().unwrap() = selected;
-    setup.state.ui.pane_manager.panes[0]
-        .active_tab_mut()
-        .list_view = Some(Box::new(view));
-}
-
 fn summary_of(kind: &ModalDialogKind) -> &crate::application::file_type_summary::FileTypeSummary {
     match kind {
         ModalDialogKind::FileTypeSummary { all, .. } => all,
@@ -1895,7 +1882,16 @@ fn summary_of(kind: &ModalDialogKind) -> &crate::application::file_type_summary:
     }
 }
 
-/// 一覧を数え、選択があれば選択ぶんも一緒に載せる。
+fn selected_of(
+    kind: &ModalDialogKind,
+) -> Option<&crate::application::file_type_summary::FileTypeSummary> {
+    match kind {
+        ModalDialogKind::FileTypeSummary { selected, .. } => selected.as_deref(),
+        _ => panic!("ファイルタイプサマリーの材料ではない"),
+    }
+}
+
+/// 一覧を数え、チェックがあればチェックぶんも一緒に載せる。
 ///
 /// 配送先が足場から回せない（自前のウィンドウで `run_modal_loop` を回す）ので、投函の材料を
 /// 組む側で固定する（`crate::tests::modal_pump` のモジュールコメント）。
@@ -1904,7 +1900,7 @@ fn file_type_summary_carries_both_the_listing_and_the_selection() {
     use crate::application::file_type_summary::SummaryKey;
 
     let mut setup = TestSetup::new();
-    attach_highlighted_items(
+    attach_checked_items(
         &mut setup,
         vec![
             verify_dir("sub"),
@@ -1912,8 +1908,8 @@ fn file_type_summary_carries_both_the_listing_and_the_selection() {
             verify_file("b.txt", 20),
             verify_file("c.zip", 100),
         ],
-        // `c.zip` をハイライト選択している状態。
-        Some(3),
+        // `c.zip` にチェックを付けている状態。
+        &[3],
     );
 
     let kind = FileOpsHandler::file_type_summary_modal(&setup.state, 0)
@@ -1928,29 +1924,61 @@ fn file_type_summary_carries_both_the_listing_and_the_selection() {
         "フォルダー行が先頭に来る"
     );
 
-    let ModalDialogKind::FileTypeSummary { selected, .. } = &kind else {
-        unreachable!()
-    };
-    let selected = selected.as_ref().expect("ハイライト選択があるので載るべき");
+    let selected = selected_of(&kind).expect("チェックがあるので載るべき");
     assert_eq!(selected.total_count, 1);
     assert_eq!(selected.total_size, 100, "選ばれているのは c.zip だけ");
 }
 
-/// 選択が無ければ 2 本目は載らない（ダイアログの「選択項目のみ」が無効になる）。
+/// **ハイライト（＝カーソル行）は「選択」として数えない。**
 ///
-/// **フォーカス行へのフォールバックはしない。** `get_selected_file_items` の規則を持ち込むと、
-/// カーソルがあるだけの 1 件を「選択」として数えてしまう。
+/// このモックは実ビューと同じく、一覧を差し替えた時点でハイライトを先頭行へ置く
+/// （`ItemListView::set_model` の `select_single(0)`）。矢印キーの `move_to(_, false)` も
+/// `select_single` なので、ハイライトは常に 1 件立っている。これを選択として数えると
+/// 「選択項目のみ」が既定でカーソル 1 行だけの表になり、この機能の主目的（今いる場所の内訳）が
+/// 毎回チェックを外さないと見られなくなる（PR #1974 レビュー指摘）。
 #[test]
-fn file_type_summary_has_no_selection_side_when_nothing_is_highlighted() {
+fn file_type_summary_ignores_the_cursor_row_highlight() {
     let mut setup = TestSetup::new();
-    attach_highlighted_items(&mut setup, vec![verify_file("a.txt", 10)], None);
+    attach_checked_items(
+        &mut setup,
+        vec![verify_file("a.txt", 10), verify_file("b.zip", 20)],
+        // チェックはゼロ。ハイライトは `set_model` が先頭行へ置いたまま。
+        &[],
+    );
 
     let kind = FileOpsHandler::file_type_summary_modal(&setup.state, 0).expect("材料は組まれる");
 
-    let ModalDialogKind::FileTypeSummary { selected, .. } = &kind else {
-        unreachable!()
-    };
-    assert!(selected.is_none());
+    assert!(
+        selected_of(&kind).is_none(),
+        "チェックが 1 件も無いのに選択側が立っている（ハイライトを数えている）"
+    );
+}
+
+/// `Space` で選んだ項目（チェック）が対象になる。
+///
+/// `Space` はチェックを付けたあとカーソルだけ次行へ進めるので、**ハイライトはチェックして
+/// いない行に残る**。ハイライトを数える実装では、選んだ 2 件が 1 件も入らない。
+#[test]
+fn file_type_summary_counts_every_checked_item() {
+    let mut setup = TestSetup::new();
+    attach_checked_items(
+        &mut setup,
+        vec![
+            verify_file("a.txt", 10),
+            verify_file("b.txt", 20),
+            verify_file("c.zip", 100),
+        ],
+        &[0, 1],
+    );
+
+    let selected = FileOpsHandler::file_type_summary_modal(&setup.state, 0)
+        .as_ref()
+        .and_then(selected_of)
+        .cloned()
+        .expect("チェックがあるので載るべき");
+
+    assert_eq!(selected.total_count, 2);
+    assert_eq!(selected.total_size, 30, "チェックした 2 件だけを数える");
 }
 
 /// 数えるものが無ければ材料を組まない（＝開かずにトーストで返す）。空の表を出すと、
@@ -1958,7 +1986,7 @@ fn file_type_summary_has_no_selection_side_when_nothing_is_highlighted() {
 #[test]
 fn file_type_summary_opens_nothing_for_an_empty_listing() {
     let mut setup = TestSetup::new();
-    attach_highlighted_items(&mut setup, vec![], None);
+    attach_checked_items(&mut setup, vec![], &[]);
 
     assert!(FileOpsHandler::file_type_summary_modal(&setup.state, 0).is_none());
 }
@@ -1975,7 +2003,7 @@ fn file_type_summary_does_not_count_the_parent_dir_entry() {
         None,
         0,
     );
-    attach_highlighted_items(&mut setup, vec![parent], Some(0));
+    attach_checked_items(&mut setup, vec![parent], &[0]);
 
     assert!(
         FileOpsHandler::file_type_summary_modal(&setup.state, 0).is_none(),
@@ -1987,7 +2015,7 @@ fn file_type_summary_does_not_count_the_parent_dir_entry() {
 #[test]
 fn file_type_summary_is_reached_from_the_command_id() {
     let mut setup = TestSetup::new();
-    attach_highlighted_items(&mut setup, vec![verify_file("a.txt", 10)], None);
+    attach_checked_items(&mut setup, vec![verify_file("a.txt", 10)], &[]);
     let window = HWND(std::ptr::null_mut());
 
     let res = FileOpsHandler::handle(

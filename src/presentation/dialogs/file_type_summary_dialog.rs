@@ -13,9 +13,14 @@
 //! コメント）、閉じた後や切替時に一覧を引き直すと**別の場所を数える**ためである。開いた時点の
 //! 写しを 2 つ持って表示を差し替えるだけなら、その食い違いが構造的に起こらない。
 //!
-//! 選択が無いときはチェックを無効にする。`Pane::get_selected_file_items` の「選択が空なら
-//! フォーカス行 1 件」というフォールバックはファイル操作の規則であって、ここへ持ち込むと
-//! 「カーソルがあるだけの 1 件」の集計になってしまう。
+//! ここでの「選択項目」は**チェック集合**（`Space` / `Ctrl`・`Shift` クリックで入るもの）で、
+//! 他のコマンドが対象にするものと同じである。ハイライトは一覧を差し替えるたび先頭行へ、矢印で
+//! カーソル行へ移る**実質カーソル**なので、そちらを数えると「選択項目のみ」が既定でカーソル
+//! 1 行だけの表になり、`Space` で選んだ項目は 1 件も入らない。
+//!
+//! チェックが無いときはチェックボックスを無効にする。`Pane::get_selected_file_items` の
+//! 「チェックが空ならフォーカス行 1 件」というフォールバックも持ち込まない——操作の対象を
+//! 1 つに決めるための規則であって、集計の対象ではない。
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -201,7 +206,7 @@ fn group_label(group: Option<FileTypeGroup>) -> String {
 struct DialogState {
     /// 一覧に出ている全項目の集計（フィルター適用後＝画面に見えているもの）。
     all: FileTypeSummary,
-    /// 選択項目だけの集計。選択が無ければ `None`（チェックは無効になる）。
+    /// チェックした項目だけの集計。チェックが無ければ `None`（チェックボックスは無効になる）。
     selected: Option<FileTypeSummary>,
     /// 今どちらを出しているか。
     showing_selected: bool,
@@ -398,7 +403,7 @@ impl DialogHandler for DialogState {
                 GetDlgItem(Some(window), ID_CHK_SELECTION_ONLY)
                     .is_ok_and(|chk| SendMessageW(chk, BM_GETCHECK, None, None).0 != 0)
             };
-            // 選択が無ければ `selected` は `None` で、`current()` は全件へ落ちる。
+            // チェックが無ければ `selected` は `None` で、`current()` は全件へ落ちる。
             self.showing_selected = checked;
             self.refresh(window);
             return LRESULT(0);
@@ -418,9 +423,10 @@ impl DialogHandler for DialogState {
 
 /// ファイルタイプサマリーを開く（モーダル）。
 ///
-/// `all` は一覧に出ている全項目、`selected` は選択項目だけの集計（選択が無ければ `None`）。
-/// **どちらも開く前に確定した写し**である（モジュールドキュメント参照）。選択があるときは
-/// 選択側から出す——ユーザーが選んだものについて尋ねているとみなす。
+/// `all` は一覧に出ている全項目、`selected` はチェックした項目だけの集計（チェックが無ければ
+/// `None`）。**どちらも開く前に確定した写し**である（モジュールドキュメント参照）。
+/// チェックがあるときは選択側から出す——チェックは明示の操作なので、それについて尋ねていると
+/// みなしてよい（ハイライトを既定にできないのはモジュールドキュメントのとおり）。
 pub fn show(parent: HWND, all: FileTypeSummary, selected: Option<FileTypeSummary>, h_font: HFONT) {
     // SAFETY: `parent` は有効なウィンドウ。0 は取得失敗（既定の 96 へ倒す）。
     let dpi = unsafe { GetDpiForWindow(parent) };

@@ -1748,10 +1748,32 @@ pub(crate) unsafe fn notify_user(
 /// # Safety
 ///
 /// `state_ptr` は有効な `WindowState` を指すか null であること。
+unsafe fn open_notification_history(hwnd: HWND, state_ptr: *mut WindowState) {
+    use crate::presentation::dialogs::notification_history_dialog as history_dialog;
+
+    if state_ptr.is_null() {
+        return;
+    }
+    // 区間 1。`ui_font` は `Copy`、行は `String` の写しなので、どちらも `WindowState` を
+    // 借りていない値になる。
+    let (rows, ui_font) = {
+        let state = unsafe { &*state_ptr };
+        let rows = state
+            .ui
+            .toast_manager
+            .as_ref()
+            .map(|toast| history_dialog::rows_for(toast.history()))
+            .unwrap_or_default();
+        (rows, state.ui.theme_state.ui_font.unwrap_or_default())
+    };
+    // 区間 2。借用は 1 つも生きていない。
+    history_dialog::show(hwnd, rows, ui_font);
+}
+
 /// ファイルタイプサマリーを開く（[`ModalDialogKind::FileTypeSummary`] の配送先, #1467）。
 ///
 /// 集計は投函側で済んでいるので、ここで `WindowState` から取るのはフォントだけ。取り終えて
-/// から開く（`open_notification_history` と同じ区間割り）。
+/// から開く（[`open_notification_history`] と同じ区間割り）。
 ///
 /// [`ModalDialogKind::FileTypeSummary`]: crate::presentation::windows::main_window::app_message::ModalDialogKind::FileTypeSummary
 ///
@@ -1776,26 +1798,4 @@ unsafe fn open_file_type_summary(
     };
     // 区間 2。借用は 1 つも生きていない。
     file_type_summary_dialog::show(hwnd, all, selected, ui_font);
-}
-
-unsafe fn open_notification_history(hwnd: HWND, state_ptr: *mut WindowState) {
-    use crate::presentation::dialogs::notification_history_dialog as history_dialog;
-
-    if state_ptr.is_null() {
-        return;
-    }
-    // 区間 1。`ui_font` は `Copy`、行は `String` の写しなので、どちらも `WindowState` を
-    // 借りていない値になる。
-    let (rows, ui_font) = {
-        let state = unsafe { &*state_ptr };
-        let rows = state
-            .ui
-            .toast_manager
-            .as_ref()
-            .map(|toast| history_dialog::rows_for(toast.history()))
-            .unwrap_or_default();
-        (rows, state.ui.theme_state.ui_font.unwrap_or_default())
-    };
-    // 区間 2。借用は 1 つも生きていない。
-    history_dialog::show(hwnd, rows, ui_font);
 }

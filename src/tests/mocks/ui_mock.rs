@@ -649,12 +649,19 @@ impl ListViewOperation for MockListView {
         crate::presentation::utils::summarize_selection(item.into_iter())
     }
     /// ファイルタイプサマリー（#1467）。全件は**可視分**（`model_items`）、選択は
-    /// [`selection_summary`](Self::selection_summary) と同じ**ハイライト選択**から数える。
+    /// **チェック集合**（`checked_indices`）から数える。
+    ///
+    /// **ハイライト（`selected_index`）ではない。** 実ビューの
+    /// [`ItemListView::file_type_summaries`] がチェックを見るのと同じで、ここへ
+    /// [`selection_summary`](Self::selection_summary) と同じハイライトを書くと、モック越しの
+    /// テストだけが「カーソル 1 行を選択と数える」実装を通してしまう。
     ///
     /// **畳み込みは本番（[`summarize`]）へ委譲する。** `..` を落とす・フォルダーを 1 行に
     /// まとめる・拡張子を小文字へ畳むといった規則をここへ書き写すと、本番の規則を変えたときに
     /// モック越しのテストだけが素通りする（`selection_summary` と同じ方針）。
     ///
+    /// [`ItemListView::file_type_summaries`]:
+    ///     crate::presentation::itemviews::item_list_view::ItemListView::file_type_summaries
     /// [`summarize`]: crate::application::file_type_summary::summarize
     fn file_type_summaries(
         &self,
@@ -666,10 +673,13 @@ impl ListViewOperation for MockListView {
 
         let items = self.model_items.lock().unwrap();
         let all = summarize(items.iter());
-        let selected = (*self.selected_index.lock().unwrap())
-            .and_then(|i| usize::try_from(i).ok())
-            .and_then(|i| items.get(i));
-        let selected = summarize(selected.into_iter());
+        let checked = self.checked_indices.lock().unwrap();
+        let selected = summarize(
+            checked
+                .iter()
+                .filter_map(|i| usize::try_from(*i).ok())
+                .filter_map(|i| items.get(i)),
+        );
         let selected = (!selected.is_empty()).then_some(selected);
         (all, selected)
     }

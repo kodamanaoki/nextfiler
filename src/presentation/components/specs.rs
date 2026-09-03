@@ -435,8 +435,12 @@ pub trait ListViewOperation {
     fn selection_summary(&self) -> crate::presentation::utils::SelectionSummary {
         crate::presentation::utils::SelectionSummary::default()
     }
-    /// ファイルタイプサマリー（#1467）の集計を、**表示中の一覧**と**ハイライト選択**の 2 本
-    /// まとめて返す。選択に数えられるものが無ければ 2 本目は `None`。既定は空。
+    /// ファイルタイプサマリー（#1467）の集計を、**表示中の一覧**と**チェック集合**の 2 本
+    /// まとめて返す。チェックに数えられるものが無ければ 2 本目は `None`。既定は空。
+    ///
+    /// 2 本目がチェック（ハイライトではない）なのは、他のコマンドが「選択項目」と呼ぶものと
+    /// 揃えるためである（ハイライトは実質カーソル行。`ItemListView::file_type_summaries` の
+    /// doc を参照）。
     ///
     /// 1 呼び出しで両方返すのは、全件の走査中に選択を問い合わせる形にすると、実装側が
     /// 一覧の内部状態を二重に借りることになるため。
