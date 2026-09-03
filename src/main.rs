@@ -204,7 +204,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let history_manager = Arc::new(HistoryManager::new());
     let registered_folder_manager = Arc::new(RegisteredFolderManager::new());
 
-    let factory = Box::new(ArchiveFileSystemFactoryImpl);
+    // 生成器も同じ預かり所を持つ。ネストした書庫の一時パスを同一性の別名として登録するのは
+    // 生成の 1 点だけなので（#1972）、ここへ配らないと内側の書庫へ鍵が届かない。
+    let factory = Box::new(ArchiveFileSystemFactoryImpl::new(archive_password.clone()));
     let zip_provider = Arc::new(
         ZipArchiveProvider::new(archive_encoding.clone()).with_password(archive_password.clone()),
     );

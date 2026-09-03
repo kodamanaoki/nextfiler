@@ -20,7 +20,11 @@ use windows::Win32::Foundation::HWND;
 /// **失敗したエラーごと連れていく。** 入力を中断されたら「尋ねなかったとき」と同じ失敗の
 /// 見せ方へ落とす必要があり、そこは `AppError` を要る（[`DirectoryListingController::report_listing_failure`]）。
 pub struct ArchivePasswordRequest {
-    /// 鍵を預ける先（ネストの外側までさかのぼった実体の書庫）。
+    /// 鍵を預ける先＝開こうとしている書庫の**同一性**
+    /// （[`identity_of`](crate::application::archive_password::identity_of), #1972）。
+    ///
+    /// ネストなら `…\outer.zip\inner.7z` のように内側まで含む。根の物理書庫まで畳むと、
+    /// 内側の書庫の鍵が provider へ届かない。
     archive: std::path::PathBuf,
     /// ダイアログに出す書庫のファイル名。
     archive_name: String,
@@ -1065,12 +1069,14 @@ impl DirectoryListingController {
         requested_path: &VirtualPath,
         error: AppError,
     ) -> Result<(), AppError> {
-        use crate::presentation::windows::window_state::ArchiveEncodingController;
-
         let VirtualPath::Archive { archive_path, .. } = requested_path else {
             return Err(error);
         };
-        let Some(archive) = ArchiveEncodingController::root_archive(archive_path) else {
+        // **鍵は書庫 1 つずつ違う**ので、キーは「根の物理書庫」ではなく開こうとしている書庫の
+        // 同一性（#1972）。根で預けると、内側の書庫の鍵が provider へ届かないうえ、外側の鍵と
+        // 内側の鍵が同じ書庫として畳まれ（#1961 の重複排除）、プロンプトに出る名前も最外殻に
+        // なる。エンコーディング（#1502）が根で正しいのとは用途が違う。
+        let Some(archive) = crate::application::archive_password::identity_of(archive_path) else {
             return Err(error);
         };
 
@@ -2802,6 +2808,71 @@ mod tests {
         );
     }
 
+    /// **ネストした書庫は、根の物理書庫ではなく自分自身の名前で尋ね、自分自身へ預ける**
+    /// （#1972）。
+    ///
+    /// 根まで畳むと 3 つ同時に壊れる——(1) 預けた鍵が provider の引き当てに現れず、確定する
+    /// たびに同じプロンプトが出続ける (2) 外側の鍵と内側の鍵が同じ書庫として畳まれる
+    /// （#1961 の重複排除）(3) `inner.7z` の鍵を訊きながら `outer.zip` と表示する。
+    #[test]
+    fn a_nested_archive_asks_and_stores_for_the_inner_archive() {
+        use crate::presentation::windows::window_state::pane_test_support::create_test_state_observing_dialogs;
+
+        let (mut state, dialogs) = create_test_state_observing_dialogs(Arc::new(
+            crate::tests::mocks::MockFileSystem::new(vec![]),
+        ));
+        attach_mock_list_view(&mut state);
+        dialogs.push_archive_password_result(Some("hunter2".to_string()));
+
+        // `C:\outer.zip` の中の `inner.7z` のルート。
+        let nested = VirtualPath::Archive {
+            archive_path: Box::new(VirtualPath::from_archive(
+                PathBuf::from(r"C:\outer.zip"),
+                PathBuf::from("inner.7z"),
+            )),
+            internal_path: PathBuf::new(),
+        };
+
+        let job = JobId::from_raw(1);
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .in_flight_listing = Some(job);
+
+        with_modal_pump(&mut state, |state, window| {
+            DirectoryListingController::handle_list_dir_complete(
+                state,
+                window,
+                ListDirCompletion {
+                    job_id: job,
+                    pane_index: 0,
+                    path: nested.clone(),
+                    result: Err(AppError::ArchivePasswordRequired("inner.7z".to_string())),
+                },
+            )
+        });
+
+        assert_eq!(
+            dialogs.archive_password_calls.lock().unwrap().clone(),
+            vec![("inner.7z".to_string(), false)],
+            "訊いている書庫の名前が最外殻になっている"
+        );
+        assert_eq!(
+            state
+                .services
+                .archive_password
+                .password_for(Path::new(r"C:\outer.zip\inner.7z")),
+            Some("hunter2".to_string()),
+            "内側の書庫の鍵が、その書庫の同一性へ預けられていない"
+        );
+        assert_eq!(
+            state
+                .services
+                .archive_password
+                .password_for(Path::new(r"C:\outer.zip")),
+            None,
+            "内側の書庫の鍵が最外殻の書庫の鍵として預けられている"
+        );
+    }
     /// 鍵のプロンプトを開く材料を、失敗したタブの `view_id` 付きで組む。
     fn password_request(
         state: &WindowState,

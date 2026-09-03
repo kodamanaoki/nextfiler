@@ -31,9 +31,67 @@
 //!   `{:?}` 1 つで平文が混ざり、`log::debug!` の 1 行で流出する。
 //! - **照合キーに使わない。** 表を引くキーは書庫のパス（UTF-16 のまま）で、パスワードは
 //!   値の側にしか現れない。
+//!
+//! # キーは物理パスではなく書庫の同一性（#1972）
+//!
+//! 引き当てのキーは [`identity_of`] が作る**書庫チェーンを平坦化した論理パス**である。物理の
+//! 書庫を直に開くならその物理パスそのもので、`outer.zip` の中の `inner.7z` なら
+//! `…\outer.zip\inner.7z`。
+//!
+//! 物理パスで引けないのは、**内側の書庫に物理パスが無い**ため。ネストした書庫は
+//! `ArchiveSchemeProvider` が一時ファイルへ書き出してから provider へ渡すので、provider が
+//! 受け取るのは `tempfile::tempdir()` が開くたびに作る**別々のパス**になる。そこへ預けても
+//! 次の開き直しには効かず、鍵を入れても開けないまま同じプロンプトが出続けた（#1972）。
+//!
+//! provider の契約（「受け取った物理パスで引く」）は変えない——[`ArchiveProvider`] の
+//! 5 メソッドすべてが物理パス 1 本を受け取る形で、8 つの実装がそれに乗っている。代わりに
+//! **一時パスを同一性の別名として預かり所が知る**（[`ArchivePassword::alias`]）。別名を登録
+//! するのは書き出した当人（[`ArchiveFileSystemFactory`]）で、生存期間はその書庫を読む
+//! `FileSystem` と同じ。**鍵そのものは複製しない**ので、平文の置き場所は増えない。
+//!
+//! [`ArchiveProvider`]: crate::domain::archive_provider::ArchiveProvider
+//! [`ArchiveFileSystemFactory`]: crate::domain::archive_provider::ArchiveFileSystemFactory
 
-use std::path::Path;
-use std::sync::RwLock;
+use crate::domain::virtual_path::VirtualPath;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
+
+/// 書庫の**同一性**を表す論理パス（#1972）。鍵を預ける側と引く側が使う**唯一のキーの作り方**。
+///
+/// 書庫チェーンを平坦化する——`Physical(p)` はそのまま `p`、`Archive { archive_path, .. }` は
+/// 親の同一性に内部パスを継ぎ足す。`outer.zip` の中の `inner.7z` なら
+/// `…\outer.zip\inner.7z` で、これは**利用者がアドレス欄に打てるパスそのもの**である。
+///
+/// 実在のファイルと衝突しない: 継ぎ足す先は必ず書庫＝ファイルなので、その配下に実体は無い。
+/// **書庫の中の名前は書庫を作った側が決める**ので、継ぎ足すのは通常成分（`Component::Normal`）
+/// だけにする。`PathBuf::join` は絶対パスを渡されると**継ぎ足さずに置き換える**ので、
+/// `C:/secret.zip` という名前のエントリ 1 つで、利用者が実在の `C:\secret.zip` へ入れた鍵が
+/// 細工された書庫の側で使われてしまう（`..` も同じ理由で落とす）。#1563 が守っている
+/// 「鍵を指していない書庫へ漏らさない」と同じ線引きである。
+///
+/// **[`ArchiveEncodingController::root_archive`] とは別物**（あちらは根の物理書庫まで畳む）。
+/// エンコーディング（#1502）の上書きは根の復号結果として内側の名前ごと変えるので根が正しく、
+/// 鍵は書庫 1 つずつ違うのでここが正しい。用途が違うキーを共有すると、外側の鍵と内側の鍵が
+/// 同じ書庫として畳まれる。
+///
+/// [`ArchiveEncodingController::root_archive`]:
+///     crate::presentation::windows::window_state::ArchiveEncodingController::root_archive
+pub fn identity_of(archive: &VirtualPath) -> Option<PathBuf> {
+    match archive {
+        VirtualPath::Physical(path) => Some(path.clone()),
+        VirtualPath::Archive {
+            archive_path,
+            internal_path,
+        } => {
+            let inside: PathBuf = internal_path
+                .components()
+                .filter(|c| matches!(c, std::path::Component::Normal(_)))
+                .collect();
+            Some(identity_of(archive_path)?.join(inside))
+        }
+        _ => None,
+    }
+}
 
 /// 書庫ごとのパスワードの預かり所（#1397）。アプリ全体で **ただ 1 つ**作る。
 ///
@@ -49,6 +107,14 @@ pub struct ArchivePassword {
     ///
     /// [`path_identity::same_wide`]: crate::infrastructure::path_identity::same_wide
     entries: RwLock<Vec<(Vec<u16>, String)>>,
+    /// ネストした書庫を読むために書き出した**一時パス**と、その書庫の同一性の対（#1972）。
+    ///
+    /// [`password_for`](Self::password_for) は引く前にここで読み替える。**鍵は入っていない**
+    /// ——値の側にあるのはパスだけで、平文の置き場所は `entries` 1 つのままである。
+    ///
+    /// 伸び続けない: 登録は [`ArchivePassword::alias`] が返す guard の生存期間だけで、その
+    /// guard は書庫を読む `FileSystem` が持つ。同時に生きるのは開いている書庫の数（タブ数程度）。
+    aliases: RwLock<Vec<(Vec<u16>, Vec<u16>)>>,
 }
 
 impl ArchivePassword {
@@ -61,19 +127,74 @@ impl ArchivePassword {
     ///
     /// **尋ねない。** 呼び出し側が provider（黙って使う）か、プロンプトを持つ経路かに関わらず、
     /// ここは覚えている値を返すだけである。
+    ///
+    /// 渡すのは provider が受け取った**物理パス**でよい。ネストした書庫の一時パスは
+    /// [`alias`](Self::alias) で登録された同一性へ読み替えてから引く（#1972）。
     pub fn password_for(&self, archive_path: &Path) -> Option<String> {
         use crate::infrastructure::path_identity;
 
         let entries = self.entries.read().ok()?;
         if entries.is_empty() {
-            // 鍵を 1 つも預かっていないのが通常の状態。比較器を呼ばずに抜ける。
+            // 鍵を 1 つも預かっていないのが通常の状態。比較器を呼ばずに抜ける（別名の
+            // 読み替えより先に抜ける——読み替えた先にも預かりは無い）。
             return None;
         }
-        let wide = path_identity::wide(archive_path);
+        let wide = self.resolve_alias(path_identity::wide(archive_path));
         entries
             .iter()
             .find(|(stored, _)| path_identity::same_wide(stored, &wide))
             .map(|(_, password)| password.clone())
+    }
+
+    /// 一時パスを、登録されていれば書庫の同一性へ読み替える（#1972）。
+    ///
+    /// **1 段しか辿らない。** 同一性は [`identity_of`] が `VirtualPath` から直に組み立てるので、
+    /// 多段ネストでも「一時パス → その書庫の同一性」の 1 対で足りる。連鎖させると、別名の
+    /// 登録順という関係の無いものが答えを左右する。
+    fn resolve_alias(&self, physical: Vec<u16>) -> Vec<u16> {
+        use crate::infrastructure::path_identity;
+
+        let Ok(aliases) = self.aliases.read() else {
+            return physical;
+        };
+        aliases
+            .iter()
+            .find(|(temp, _)| path_identity::same_wide(temp, &physical))
+            .map(|(_, identity)| identity.clone())
+            .unwrap_or(physical)
+    }
+
+    /// ネストした書庫を書き出した `physical`（一時パス）を、その書庫の `identity` の別名として
+    /// 登録する（#1972）。**戻り値の guard が落ちるまで**有効。
+    ///
+    /// 呼ぶのは書き出した当人だけ（[`ArchiveFileSystemFactory::create`]）。guard はその書庫を
+    /// 読む `FileSystem` が持つので、一時ファイルが消えるのと同時に別名も消える。
+    ///
+    /// [`ArchiveFileSystemFactory::create`]:
+    ///     crate::domain::archive_provider::ArchiveFileSystemFactory::create
+    pub fn alias(store: &Arc<Self>, physical: &Path, identity: &Path) -> ArchiveAliasGuard {
+        use crate::infrastructure::path_identity;
+
+        let physical = path_identity::wide(physical);
+        if let Ok(mut aliases) = store.aliases.write() {
+            // 一時パスは開くたびに新しいので通常は重複しないが、同じ綴りが 2 つ残ると
+            // どちらが当たるかが並び順まかせになる（`set` と同じ規律）。
+            aliases.retain(|(temp, _)| !path_identity::same_wide(temp, &physical));
+            aliases.push((physical.clone(), path_identity::wide(identity)));
+        }
+        ArchiveAliasGuard {
+            store: store.clone(),
+            physical,
+        }
+    }
+
+    /// 別名を外す（[`ArchiveAliasGuard`] の `Drop` から）。
+    fn remove_alias(&self, physical: &[u16]) {
+        use crate::infrastructure::path_identity;
+
+        if let Ok(mut aliases) = self.aliases.write() {
+            aliases.retain(|(temp, _)| !path_identity::same_wide(temp, physical));
+        }
     }
 
     /// `archive_path` の鍵を預ける（`None` で忘れる）。
@@ -101,6 +222,28 @@ impl ArchivePassword {
     #[cfg(test)]
     fn is_empty(&self) -> bool {
         self.entries.read().map(|e| e.is_empty()).unwrap_or(true)
+    }
+
+    /// 登録中の別名の件数。**テストが「guard と一緒に消える」を確かめるための入口**。
+    #[cfg(test)]
+    pub(crate) fn alias_count(&self) -> usize {
+        self.aliases.read().map(|a| a.len()).unwrap_or(0)
+    }
+}
+
+/// [`ArchivePassword::alias`] の登録を生かしておく引換券（#1972）。
+///
+/// **落とすと別名も消える。** ネストした書庫の一時ファイルは、それを読む `FileSystem` と
+/// 同時に消える——別名だけが残ると、二度と現れないパスの項目が溜まっていく。
+pub struct ArchiveAliasGuard {
+    store: Arc<ArchivePassword>,
+    /// 登録した一時パス（UTF-16 のまま。[`ArchivePassword::aliases`] のキーと同じ形）。
+    physical: Vec<u16>,
+}
+
+impl Drop for ArchiveAliasGuard {
+    fn drop(&mut self) {
+        self.store.remove_alias(&self.physical);
     }
 }
 
@@ -383,5 +526,176 @@ mod tests {
 
         assert_eq!(source.password(&archive, true), None);
         assert!(store.is_empty());
+    }
+
+    // ─── 書庫の同一性と一時パスの別名（#1972） ─────────────────────────────
+
+    fn physical(path: &str) -> VirtualPath {
+        VirtualPath::Physical(PathBuf::from(path))
+    }
+
+    /// 物理書庫はパスがそのまま同一性（今までの引き当てが変わらない）。
+    #[test]
+    fn a_physical_archive_is_identified_by_its_own_path() {
+        assert_eq!(
+            identity_of(&physical(r"C:\work\a.zip")),
+            Some(PathBuf::from(r"C:\work\a.zip"))
+        );
+    }
+
+    /// ネストは**内側まで含めて**1 つの書庫を指す。根まで畳むと、外側の鍵と内側の鍵が
+    /// 同じ書庫になる。
+    #[test]
+    fn a_nested_archive_is_identified_down_to_the_inner_one() {
+        let inner = VirtualPath::from_archive(
+            PathBuf::from(r"C:\work\outer.zip"),
+            PathBuf::from("inner.7z"),
+        );
+        assert_eq!(
+            identity_of(&inner),
+            Some(PathBuf::from(r"C:\work\outer.zip\inner.7z"))
+        );
+    }
+
+    /// 多段でも段ごとに違う書庫になる（各段が自分の鍵を持てる）。
+    #[test]
+    fn each_level_of_a_deeply_nested_chain_is_a_different_archive() {
+        let mid = VirtualPath::from_archive(
+            PathBuf::from(r"C:\work\outer.zip"),
+            PathBuf::from("mid.zip"),
+        );
+        let inner = VirtualPath::Archive {
+            archive_path: Box::new(mid.clone()),
+            internal_path: PathBuf::from("inner.7z"),
+        };
+
+        assert_eq!(
+            identity_of(&mid),
+            Some(PathBuf::from(r"C:\work\outer.zip\mid.zip"))
+        );
+        assert_eq!(
+            identity_of(&inner),
+            Some(PathBuf::from(r"C:\work\outer.zip\mid.zip\inner.7z"))
+        );
+        assert_ne!(identity_of(&mid), identity_of(&inner));
+    }
+
+    /// **書庫の中の名前で、鍵のキーを書庫の外へ持ち出せない**（#1972）。
+    ///
+    /// エントリ名は書庫を作った側が決める。`PathBuf::join` は絶対パスで置き換わるので、
+    /// `C:/secret.zip` という名前のエントリ 1 つで、利用者が実在の `C:\secret.zip` へ
+    /// 入れた鍵が細工された書庫の側で使われてしまう。
+    #[test]
+    fn an_absolute_entry_name_cannot_move_the_key_outside_the_archive() {
+        let crafted = VirtualPath::from_archive(
+            PathBuf::from(r"C:\work\evil.zip"),
+            PathBuf::from(r"C:\secret.zip"),
+        );
+
+        let identity = identity_of(&crafted).expect("同一性は作れる");
+        assert!(
+            identity.starts_with(r"C:\work\evil.zip"),
+            "書庫の外を指すキーになっている: {}",
+            identity.display()
+        );
+        assert_ne!(identity, PathBuf::from(r"C:\secret.zip"));
+    }
+
+    /// `..` も同じ理由で落とす（1 つ外の書庫の鍵を指せてしまう）。
+    #[test]
+    fn a_parent_component_in_an_entry_name_cannot_climb_out() {
+        let crafted = VirtualPath::Archive {
+            archive_path: Box::new(VirtualPath::from_archive(
+                PathBuf::from(r"C:\work\outer.zip"),
+                PathBuf::from("mid.zip"),
+            )),
+            internal_path: PathBuf::from(r"..\..\secret.7z"),
+        };
+
+        assert_eq!(
+            identity_of(&crafted),
+            Some(PathBuf::from(r"C:\work\outer.zip\mid.zip\secret.7z"))
+        );
+    }
+    /// 書庫ではないパス（クラウド等）には同一性が無い。
+    #[test]
+    fn a_path_that_is_not_an_archive_has_no_identity() {
+        assert_eq!(
+            identity_of(&VirtualPath::Shell("::{GUID}".to_string())),
+            None
+        );
+    }
+
+    /// **別名を張った一時パスから、同一性へ預けた鍵が引ける**（#1972 の本題）。
+    #[test]
+    fn a_temporary_path_resolves_to_the_archive_it_was_spilled_from() {
+        let store = Arc::new(ArchivePassword::new());
+        let identity = PathBuf::from(r"C:\work\outer.zip\inner.7z");
+        let temp = PathBuf::from(r"C:\Temp\abc123\inner.7z");
+        store.set(&identity, Some("hunter2".to_string()));
+
+        assert_eq!(
+            store.password_for(&temp),
+            None,
+            "別名を張る前から引けている"
+        );
+
+        let guard = ArchivePassword::alias(&store, &temp, &identity);
+        assert_eq!(store.password_for(&temp), Some("hunter2".to_string()));
+
+        drop(guard);
+        assert_eq!(
+            store.password_for(&temp),
+            None,
+            "guard を落としても別名が残っている"
+        );
+    }
+
+    /// **別名は鍵を複製しない。** 忘れさせるのは同一性 1 か所で、別名の側に写しが残ると
+    /// 拒否された鍵が生き延びる。
+    #[test]
+    fn forgetting_the_key_reaches_the_aliased_path_too() {
+        let store = Arc::new(ArchivePassword::new());
+        let identity = PathBuf::from(r"C:\work\outer.zip\inner.7z");
+        let temp = PathBuf::from(r"C:\Temp\abc123\inner.7z");
+        store.set(&identity, Some("wrong".to_string()));
+        let _guard = ArchivePassword::alias(&store, &temp, &identity);
+
+        store.set(&identity, None);
+
+        assert_eq!(store.password_for(&temp), None);
+        assert!(store.is_empty(), "別名の側に鍵の写しが残っている");
+    }
+
+    /// 別名は張った一時パスにしか効かない（別の書庫の一時パスへ漏れない）。
+    #[test]
+    fn an_alias_applies_only_to_the_path_it_was_registered_for() {
+        let store = Arc::new(ArchivePassword::new());
+        let identity = PathBuf::from(r"C:\work\outer.zip\inner.7z");
+        store.set(&identity, Some("hunter2".to_string()));
+        let _guard =
+            ArchivePassword::alias(&store, Path::new(r"C:\Temp\abc123\inner.7z"), &identity);
+
+        assert_eq!(
+            store.password_for(Path::new(r"C:\Temp\def456\inner.7z")),
+            None,
+            "別の展開で作られた一時パスへ鍵が漏れている"
+        );
+    }
+
+    /// 同じ一時パスを張り直しても項目は 1 つ（引き当てが並び順まかせにならない）。
+    #[test]
+    fn registering_the_same_temporary_path_again_replaces_the_alias() {
+        let store = Arc::new(ArchivePassword::new());
+        let temp = PathBuf::from(r"C:\Temp\abc123\inner.7z");
+        let first = PathBuf::from(r"C:\work\a.zip\inner.7z");
+        let second = PathBuf::from(r"C:\work\b.zip\inner.7z");
+        store.set(&second, Some("hunter2".to_string()));
+
+        let _a = ArchivePassword::alias(&store, &temp, &first);
+        let _b = ArchivePassword::alias(&store, &temp, &second);
+
+        assert_eq!(store.alias_count(), 1);
+        assert_eq!(store.password_for(&temp), Some("hunter2".to_string()));
     }
 }

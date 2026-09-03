@@ -26,6 +26,11 @@ pub struct ArchiveFileSystem {
     /// ネストしたアーカイブを開くために展開した一時ディレクトリの生存管理ハンドル。
     /// Drop 時に一時ディレクトリごと削除される。物理アーカイブ直開きの場合は空。
     _temp_guards: Vec<tempfile::TempDir>,
+    /// 一時パスを書庫の同一性の別名として預かり所へ登録した引換券（#1972）。
+    ///
+    /// **一時ディレクトリと同じ生存期間で持つ**。provider は `archive_path`（＝一時パス）で
+    /// 鍵を引くので、この登録が生きているあいだだけ内側の書庫の鍵が届く。
+    _password_alias: Option<crate::application::archive_password::ArchiveAliasGuard>,
 }
 
 impl ArchiveFileSystem {
@@ -34,6 +39,7 @@ impl ArchiveFileSystem {
             archive_path,
             provider,
             _temp_guards: Vec::new(),
+            _password_alias: None,
         }
     }
 
@@ -47,6 +53,22 @@ impl ArchiveFileSystem {
             archive_path,
             provider,
             _temp_guards: temp_guards,
+            _password_alias: None,
+        }
+    }
+
+    /// 鍵の別名登録つきで生成する（ネストしたアーカイブ用、#1972）。
+    pub fn with_password_alias(
+        archive_path: PathBuf,
+        provider: Arc<dyn ArchiveProvider>,
+        temp_guards: Vec<tempfile::TempDir>,
+        alias: crate::application::archive_password::ArchiveAliasGuard,
+    ) -> Self {
+        Self {
+            archive_path,
+            provider,
+            _temp_guards: temp_guards,
+            _password_alias: Some(alias),
         }
     }
 }
@@ -212,7 +234,36 @@ impl FileSystem for ArchiveFileSystem {
 /// `ArchiveFileSystemFactory` の本番実装。
 ///
 /// `FileSystemRouter` に登録され、アーカイブを開く際に `ArchiveFileSystem` を生成する。
-pub struct ArchiveFileSystemFactoryImpl;
+///
+/// # 鍵の別名を張るのはここ（#1972）
+///
+/// ネストした書庫は一時ファイルへ書き出してから provider へ渡すので、provider が鍵を引く
+/// パスは**開くたびに変わる**。書庫の同一性を受け取れるのは生成の 1 点だけなので、ここで
+/// 一時パスを同一性の別名として登録し、引換券を生成した `FileSystem` に持たせる。
+pub struct ArchiveFileSystemFactoryImpl {
+    /// アプリで唯一の [`ArchivePassword`](crate::application::archive_password::ArchivePassword)。
+    /// 別名を張るためだけに持つ（鍵の値はここでは読まない）。
+    password: Arc<crate::application::archive_password::ArchivePassword>,
+}
+
+impl ArchiveFileSystemFactoryImpl {
+    /// アプリで唯一の預かり所を配って構築する。
+    pub fn new(password: Arc<crate::application::archive_password::ArchivePassword>) -> Self {
+        Self { password }
+    }
+
+    /// 誰も見ない預かり所を持つ生成器（**テスト専用**）。
+    ///
+    /// `Default` にしない——本番でうっかり使うと、ネストした書庫の別名が
+    /// **どこからも引かれない預かり所**へ張られ、鍵が届かないまま静かに #1972 へ戻る。
+    /// 本番の入口は [`new`](Self::new) だけである。
+    #[cfg(test)]
+    pub(crate) fn for_tests() -> Self {
+        Self::new(Arc::new(
+            crate::application::archive_password::ArchivePassword::new(),
+        ))
+    }
+}
 
 impl ArchiveFileSystemFactory for ArchiveFileSystemFactoryImpl {
     fn create(
@@ -220,16 +271,40 @@ impl ArchiveFileSystemFactory for ArchiveFileSystemFactoryImpl {
         archive_path: PathBuf,
         provider: Arc<dyn ArchiveProvider>,
         temp_guards: Vec<tempfile::TempDir>,
+        identity: Option<PathBuf>,
     ) -> Arc<dyn FileSystem> {
-        Arc::new(ArchiveFileSystem::with_temp_guards(
-            archive_path,
-            provider,
-            temp_guards,
-        ))
+        // 同一性が物理パスと同じ（＝物理書庫の直開き）なら別名は要らない。引き当ては
+        // そのまま当たるので、張っても増えるのは表の項目だけである。
+        let alias = identity
+            .filter(|identity| {
+                !crate::infrastructure::path_identity::same_path(identity, &archive_path)
+            })
+            .map(|identity| {
+                crate::application::archive_password::ArchivePassword::alias(
+                    &self.password,
+                    &archive_path,
+                    &identity,
+                )
+            });
+        match alias {
+            Some(alias) => Arc::new(ArchiveFileSystem::with_password_alias(
+                archive_path,
+                provider,
+                temp_guards,
+                alias,
+            )),
+            None => Arc::new(ArchiveFileSystem::with_temp_guards(
+                archive_path,
+                provider,
+                temp_guards,
+            )),
+        }
     }
 
     fn clone_box(&self) -> Box<dyn ArchiveFileSystemFactory> {
-        Box::new(Self)
+        Box::new(Self {
+            password: self.password.clone(),
+        })
     }
 }
 
@@ -440,9 +515,9 @@ mod tests {
 
     #[test]
     fn test_factory_creates_archive_filesystem() {
-        let factory = ArchiveFileSystemFactoryImpl;
+        let factory = ArchiveFileSystemFactoryImpl::for_tests();
         let provider = Arc::new(MockArchiveProvider);
-        let fs = factory.create(PathBuf::from("test.zip"), provider, Vec::new());
+        let fs = factory.create(PathBuf::from("test.zip"), provider, Vec::new(), None);
         assert!(fs.list_drives().is_ok());
     }
 }
