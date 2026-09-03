@@ -492,9 +492,10 @@ impl ArchiveSchemeProvider {
         match archive_file {
             VirtualPath::Physical(p) => {
                 let provider = self.find_archive_provider(p)?;
+                // 物理書庫の直開きは物理パスがそのまま同一性（#1972）。
                 Ok(self
                     .archive_fs_factory
-                    .create(p.clone(), provider, Vec::new()))
+                    .create(p.clone(), provider, Vec::new(), None))
             }
             VirtualPath::Archive {
                 archive_path,
@@ -536,9 +537,15 @@ impl ArchiveSchemeProvider {
                 }
                 // provider 選択は内側アーカイブのファイル名（拡張子）で判定する。
                 let provider = self.find_archive_provider(&file_path)?;
-                Ok(self
-                    .archive_fs_factory
-                    .create(file_path, provider, vec![temp_dir]))
+                // **書庫の同一性は一時パスではない**（#1972）。`file_path` は開くたびに変わる
+                // ので、書庫ごとの鍵をそこで引くと入れた鍵が二度と当たらない。同一性を渡せる
+                // のはここ——`archive_file` を持っているのはこの 1 点だけである。
+                Ok(self.archive_fs_factory.create(
+                    file_path,
+                    provider,
+                    vec![temp_dir],
+                    crate::application::archive_password::identity_of(archive_file),
+                ))
             }
             other => Err(AppError::ArchiveError(
                 format!("Not an archive path: {}", other.to_string_lossy()).into(),
@@ -1179,8 +1186,13 @@ mod tests {
         created: Arc<Mutex<Vec<CreatedFs>>>,
     }
 
-    /// `ArchiveFileSystemFactory::create` の 1 回分の記録（アーカイブパスと一時ディレクトリ guard）。
-    type CreatedFs = (PathBuf, Vec<tempfile::TempDir>);
+    /// `ArchiveFileSystemFactory::create` の 1 回分の記録（アーカイブパス・一時ディレクトリ
+    /// guard・書庫の同一性）。
+    type CreatedFs = (
+        PathBuf,
+        Vec<tempfile::TempDir>,
+        Option<crate::domain::archive_identity::ArchiveIdentity>,
+    );
 
     impl ArchiveFileSystemFactory for RecordingFactory {
         fn create(
@@ -1188,11 +1200,12 @@ mod tests {
             archive_path: PathBuf,
             _provider: Arc<dyn ArchiveProvider>,
             temp_guards: Vec<tempfile::TempDir>,
+            identity: Option<crate::domain::archive_identity::ArchiveIdentity>,
         ) -> Arc<dyn FileSystem> {
             self.created
                 .lock()
                 .unwrap()
-                .push((archive_path, temp_guards));
+                .push((archive_path, temp_guards, identity));
             self.fs.clone()
         }
 
@@ -1297,13 +1310,26 @@ mod tests {
 
         let created = factory.created.lock().unwrap();
         assert_eq!(created.len(), 2, "外側と内側の 2 つの FS が作られる");
-        let (inner_path, guards) = &created[1];
+        let (inner_path, guards, identity) = &created[1];
         assert_eq!(
             inner_path.file_name().unwrap(),
             std::ffi::OsStr::new("inner.zip"),
             "provider 選択のため元の拡張子を保った名前で書き出す"
         );
         assert_eq!(guards.len(), 1, "一時ディレクトリの guard を FS へ渡す");
+        // 内側の書庫には物理パスが無い。書庫ごとの値（鍵 #1972）を引くキーは、開くたびに
+        // 変わる `inner_path` ではなく**書庫チェーンを平坦化した同一性**である。
+        let identity = identity
+            .as_ref()
+            .expect("内側の書庫の同一性が生成器へ渡っていない");
+        assert_eq!(identity.root(), Path::new("outer.zip"));
+        assert_eq!(identity.inside(), [std::ffi::OsString::from("inner.zip")]);
+        let (outer_path, _, outer_identity) = &created[0];
+        assert_eq!(outer_path, Path::new("outer.zip"));
+        assert!(
+            outer_identity.is_none(),
+            "物理書庫の直開きは物理パスがそのまま同一性で、別名は要らない"
+        );
         assert_eq!(
             std::fs::read(inner_path).expect("一時ファイルを読めるはず"),
             bytes
@@ -1377,6 +1403,7 @@ mod tests {
                 _: PathBuf,
                 _: Arc<dyn ArchiveProvider>,
                 _: Vec<tempfile::TempDir>,
+                _: Option<crate::domain::archive_identity::ArchiveIdentity>,
             ) -> Arc<dyn FileSystem> {
                 self.0.clone()
             }
@@ -1446,5 +1473,301 @@ mod tests {
         assert_eq!(written, 10);
         assert_eq!(std::fs::read(&path).unwrap(), vec![b'x'; 10]);
         assert!(path.starts_with(dir.path()));
+    }
+
+    /// ネストした暗号化書庫へ鍵が届くか（#1972）。
+    ///
+    /// **本物の材料と本物の provider・本物の生成器で通す。** モックの生成器へ「同一性が渡って
+    /// いるか」だけを問うと、渡した先が実際にその値で鍵を引き当てるかは 1 つも試していない
+    /// ——別名を張る側も引く側も差し替えずに、`resolve` から一覧までを 1 本で通す。
+    mod nested_password {
+        use super::*;
+        use crate::application::archive_password::ArchivePassword;
+        use crate::domain::file_system::collect_directory;
+
+        /// `secret.txt` 1 件を持つ**ヘッダーごと暗号化した** 7z を作る。
+        ///
+        /// ヘッダー暗号化（7-Zip の `-mhe=on`）にするのは、**鍵が無いと一覧すら出せない**
+        /// ＝進入した時点で `ArchivePasswordRequired` になる形だから。中身だけの暗号化では
+        /// 一覧が通ってしまい、鍵が届いているかを一覧で測れない。
+        fn make_header_encrypted_7z(path: &Path, password: &str) {
+            use sevenz_rust2::encoder_options::AesEncoderOptions;
+            use sevenz_rust2::{ArchiveWriter, EncoderMethod, Password};
+
+            let source = path.parent().unwrap().join("secret.txt");
+            std::fs::write(&source, b"Top Secret").unwrap();
+
+            let mut writer = ArchiveWriter::create(path).unwrap();
+            writer.set_encrypt_header(true);
+            writer.set_content_methods(vec![
+                AesEncoderOptions::new(Password::new(password)).into(),
+                EncoderMethod::LZMA2.into(),
+            ]);
+            writer
+                .push_archive_entry(
+                    sevenz_rust2::ArchiveEntry::from_path(&source, "secret.txt".to_string()),
+                    Some(std::fs::File::open(&source).unwrap()),
+                )
+                .unwrap();
+            writer.finish().unwrap();
+            std::fs::remove_file(&source).unwrap();
+
+            // 前提の確認: 鍵なしでは開けない形になっているか。
+            assert!(
+                sevenz_rust2::ArchiveReader::open(path, Password::empty()).is_err(),
+                "ヘッダー暗号化になっていない（材料が試したい形ではない）"
+            );
+        }
+
+        /// `inner` を無圧縮で入れただけの ZIP を作る（外側は鍵なし）。
+        fn make_zip_containing(path: &Path, inner: &Path) {
+            use std::io::Write;
+            use zip::write::SimpleFileOptions;
+
+            let file = std::fs::File::create(path).unwrap();
+            let mut writer = zip::ZipWriter::new(file);
+            writer
+                .start_file(
+                    inner.file_name().unwrap().to_string_lossy().into_owned(),
+                    SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored),
+                )
+                .unwrap();
+            writer.write_all(&std::fs::read(inner).unwrap()).unwrap();
+            writer.finish().unwrap();
+        }
+
+        /// `outer.zip`（鍵なし）の中に `inner.7z`（ヘッダー暗号化）が 1 件だけ在る材料。
+        ///
+        /// 物理の `inner.7z` は**消す**。残しておくと、鍵が物理パスで引き当たっているのか
+        /// 同一性で引き当たっているのかが分からなくなる。
+        fn nested_fixture(dir: &Path) -> PathBuf {
+            let inner = dir.join("inner.7z");
+            make_header_encrypted_7z(&inner, "hunter2");
+            let outer = dir.join("outer.zip");
+            make_zip_containing(&outer, &inner);
+            std::fs::remove_file(&inner).unwrap();
+            outer
+        }
+
+        /// **本番と同じ配線を通る**。ここで provider と生成器を自前に組み直すと、
+        /// `main` 側の配線（同じ `Arc` を両方へ配る）が壊れても 1 件も落ちない。
+        fn provider_with(store: &Arc<ArchivePassword>) -> ArchiveSchemeProvider {
+            let (providers, archive_fs_factory) =
+                crate::infrastructure::archive_wiring::archive_wiring(
+                    Arc::new(crate::application::archive_encoding::ArchiveEncoding::default()),
+                    store.clone(),
+                );
+            ArchiveSchemeProvider {
+                providers,
+                archive_fs_factory,
+            }
+        }
+
+        /// `outer.zip` の中の `inner.7z` そのもの（＝内側の書庫を指すパス）。
+        fn inner_archive(outer: &Path) -> VirtualPath {
+            VirtualPath::from_archive(outer.to_path_buf(), PathBuf::from("inner.7z"))
+        }
+
+        /// `inner.7z` のルート（内側の書庫の中に居る状態）。
+        fn inner_root(outer: &Path) -> VirtualPath {
+            VirtualPath::Archive {
+                archive_path: Box::new(inner_archive(outer)),
+                internal_path: PathBuf::new(),
+            }
+        }
+
+        fn list_inner(
+            provider: &ArchiveSchemeProvider,
+            outer: &Path,
+        ) -> Result<Vec<crate::domain::FileItem>, AppError> {
+            let path = inner_root(outer);
+            let fs = provider.resolve(&path, &ResolveContext { current: None })?;
+            collect_directory(fs.as_ref(), Path::new(""))
+        }
+
+        /// 前提: 鍵を 1 つも預けていなければ「鍵が要る」で失敗する（材料が効いている）。
+        #[test]
+        fn without_a_key_the_inner_archive_reports_that_one_is_required() {
+            let dir = tempfile::tempdir().unwrap();
+            let outer = nested_fixture(dir.path());
+            let store = Arc::new(ArchivePassword::new());
+
+            assert!(
+                matches!(
+                    list_inner(&provider_with(&store), &outer),
+                    Err(AppError::ArchivePasswordRequired(_))
+                ),
+                "鍵が要ることすら伝わっていない（材料が試したい形ではない）"
+            );
+        }
+
+        /// **同一性へ預けた鍵は provider へ届く**（#1972 の本題）。
+        ///
+        /// 届くまでの経路は「同一性 → 一時パスの別名 → provider の引き当て」で、
+        /// どこか 1 つでも切れれば鍵は無いのと同じになる。
+        #[test]
+        fn a_key_stored_under_the_inner_archive_identity_opens_it() {
+            let dir = tempfile::tempdir().unwrap();
+            let outer = nested_fixture(dir.path());
+            let store = Arc::new(ArchivePassword::new());
+            let identity =
+                crate::application::archive_password::identity_of(&inner_archive(&outer))
+                    .expect("ネストした書庫の同一性");
+            store.set(&identity, Some("hunter2".to_string()));
+
+            let items = list_inner(&provider_with(&store), &outer).expect("預けた鍵で開けるはず");
+
+            assert!(
+                items.iter().any(|item| item.name == "secret.txt"),
+                "鍵は届いたのに中身が出ていない: {:?}",
+                items.iter().map(|i| &i.name).collect::<Vec<_>>()
+            );
+        }
+
+        /// **開き直しても効く。** 一時パスは開くたびに変わるので、1 回目にたまたま当たった
+        /// だけの実装（一時パスへ鍵を写す等）はここで落ちる。
+        #[test]
+        fn the_key_still_works_when_the_inner_archive_is_opened_again() {
+            let dir = tempfile::tempdir().unwrap();
+            let outer = nested_fixture(dir.path());
+            let store = Arc::new(ArchivePassword::new());
+            let identity =
+                crate::application::archive_password::identity_of(&inner_archive(&outer)).unwrap();
+            store.set(&identity, Some("hunter2".to_string()));
+
+            let provider = provider_with(&store);
+            list_inner(&provider, &outer).expect("1 回目");
+            list_inner(&provider, &outer).expect("2 回目（別の一時パスで開き直す）");
+        }
+
+        /// **最外殻へ預けた鍵では開かない。** 内側の書庫は外側とは別の鍵を持ちうるので、
+        /// 根の物理書庫をキーにすると外側の鍵と内側の鍵が同じ書庫として畳まれる。
+        #[test]
+        fn a_key_stored_under_the_outermost_archive_does_not_open_the_inner_one() {
+            let dir = tempfile::tempdir().unwrap();
+            let outer = nested_fixture(dir.path());
+            let store = Arc::new(ArchivePassword::new());
+            store.set(
+                &crate::domain::archive_identity::ArchiveIdentity::physical(outer.clone()),
+                Some("hunter2".to_string()),
+            );
+
+            assert!(
+                matches!(
+                    list_inner(&provider_with(&store), &outer),
+                    Err(AppError::ArchivePasswordRequired(_))
+                ),
+                "最外殻の鍵で内側の書庫が開いている（キーが書庫を畳んでいる）"
+            );
+        }
+
+        /// `inner.7z`（素）を **AES で暗号化したエントリとして**入れた ZIP を作る。
+        ///
+        /// エントリ暗号化 ZIP は**名前とサイズを中央ディレクトリに平文で持つ**ので、一覧は
+        /// 鍵なしで通る。鍵が要るのは中身を読むときだけ——つまり「`outer.zip` の一覧は見えて
+        /// いたのに、`inner.7z` へ入ろうとして初めて訊かれる」という形になる。
+        fn make_encrypted_zip_containing(path: &Path, inner: &Path, password: &str) {
+            use std::io::Write;
+            use zip::write::SimpleFileOptions;
+
+            let file = std::fs::File::create(path).unwrap();
+            let mut writer = zip::ZipWriter::new(file);
+            writer
+                .start_file(
+                    inner.file_name().unwrap().to_string_lossy().into_owned(),
+                    SimpleFileOptions::default()
+                        .with_aes_encryption(zip::AesMode::Aes256, password),
+                )
+                .unwrap();
+            writer.write_all(&std::fs::read(inner).unwrap()).unwrap();
+            writer.finish().unwrap();
+
+            // 前提の確認: 一覧は鍵なしで出る（出なければ、この材料で測りたい形になっていない）。
+            let mut archive = zip::ZipArchive::new(std::fs::File::open(path).unwrap()).unwrap();
+            assert!(archive.by_index_raw(0).unwrap().encrypted());
+        }
+
+        /// 素の `inner.7z` を、鍵の要る `outer.zip` の中に入れた材料。
+        fn outer_encrypted_fixture(dir: &Path) -> PathBuf {
+            let inner = dir.join("inner.7z");
+            {
+                use sevenz_rust2::ArchiveWriter;
+                let source = dir.join("plain.txt");
+                std::fs::write(&source, b"plain").unwrap();
+                let mut writer = ArchiveWriter::create(&inner).unwrap();
+                writer
+                    .push_archive_entry(
+                        sevenz_rust2::ArchiveEntry::from_path(&source, "plain.txt".to_string()),
+                        Some(std::fs::File::open(&source).unwrap()),
+                    )
+                    .unwrap();
+                writer.finish().unwrap();
+                std::fs::remove_file(&source).unwrap();
+            }
+            let outer = dir.join("outer.zip");
+            make_encrypted_zip_containing(&outer, &inner, "hunter2");
+            std::fs::remove_file(&inner).unwrap();
+            outer
+        }
+
+        /// **鍵を要求したのが外側なら、失敗はその外側を名指しする**（#1972 で測った境界）。
+        ///
+        /// 鍵を尋ねる合流点（`begin_password_prompt`）は開こうとした書庫の同一性をキーにする。
+        /// それで足りるのは、**そこへ届く失敗が必ず最内殻の書庫のもの**だから——外側が鍵を
+        /// 要求する形（エントリ暗号化 ZIP の中の書庫）では `resolve` そのものが失敗し、
+        /// ナビゲーションは `show_navigation_error` のメッセージボックスへ落ちて、プロンプトの
+        /// 経路に乗らない（2026-09-03 に実機で確認。main でも同じ挙動＝#1972 が作った差では
+        /// ない）。ここはその境界を材料ごと固定する——外側が鍵を要求する経路がプロンプトへ
+        /// 繋がれるなら、キーの決め方を一緒に見直す必要がある。
+        #[test]
+        fn a_password_required_by_the_outer_archive_names_the_outer_archive() {
+            let dir = tempfile::tempdir().unwrap();
+            let outer = outer_encrypted_fixture(dir.path());
+            let store = Arc::new(ArchivePassword::new());
+
+            let Err(error) = list_inner(&provider_with(&store), &outer) else {
+                panic!("外側の鍵が無いのに開けている");
+            };
+            assert!(
+                matches!(
+                    error.root_cause(),
+                    AppError::ArchivePasswordRequired(name) if name == "outer.zip"
+                ),
+                "鍵を要求した書庫が外側だと分からない: {error:?}"
+            );
+        }
+
+        /// 外側へ預けた鍵で、その先の内側の書庫まで開ける（#1972 で壊さないこと）。
+        #[test]
+        fn a_key_stored_for_the_outer_archive_opens_the_inner_one() {
+            let dir = tempfile::tempdir().unwrap();
+            let outer = outer_encrypted_fixture(dir.path());
+            let store = Arc::new(ArchivePassword::new());
+            store.set(
+                &crate::domain::archive_identity::ArchiveIdentity::physical(outer.clone()),
+                Some("hunter2".to_string()),
+            );
+
+            let items = list_inner(&provider_with(&store), &outer)
+                .expect("外側の鍵があれば内側まで開けるはず");
+            assert!(items.iter().any(|item| item.name == "plain.txt"));
+        }
+
+        /// **別名は FS と一緒に消える。** 一時パスは二度と現れないので、残しておく理由が無い。
+        #[test]
+        fn the_alias_is_gone_once_the_archive_file_system_is_dropped() {
+            let dir = tempfile::tempdir().unwrap();
+            let outer = nested_fixture(dir.path());
+            let store = Arc::new(ArchivePassword::new());
+            let provider = provider_with(&store);
+
+            let fs = provider
+                .open_archive_fs(&inner_archive(&outer))
+                .expect("鍵が無くても FS そのものは作れる");
+            assert_eq!(store.alias_count(), 1, "内側の書庫の別名が張られていない");
+
+            drop(fs);
+            assert_eq!(store.alias_count(), 0, "FS が消えても別名が残っている");
+        }
     }
 }

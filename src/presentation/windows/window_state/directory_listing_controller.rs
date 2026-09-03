@@ -20,8 +20,12 @@ use windows::Win32::Foundation::HWND;
 /// **失敗したエラーごと連れていく。** 入力を中断されたら「尋ねなかったとき」と同じ失敗の
 /// 見せ方へ落とす必要があり、そこは `AppError` を要る（[`DirectoryListingController::report_listing_failure`]）。
 pub struct ArchivePasswordRequest {
-    /// 鍵を預ける先（ネストの外側までさかのぼった実体の書庫）。
-    archive: std::path::PathBuf,
+    /// 鍵を預ける先＝開こうとしている書庫の**同一性**
+    /// （[`identity_of`](crate::application::archive_password::identity_of), #1972）。
+    ///
+    /// ネストなら内側の成分まで含む。根の物理書庫まで畳むと、内側の書庫の鍵が
+    /// provider へ届かない。
+    archive: crate::domain::archive_identity::ArchiveIdentity,
     /// ダイアログに出す書庫のファイル名。
     archive_name: String,
     /// 「尋ねた答えが違った」側の文言にするか。
@@ -110,7 +114,7 @@ pub struct ArchivePromptState {
     /// 落とす**（[`Self::mark_settled`]）。上限はタブ数程度。
     settled: Vec<(
         crate::application::job_manager::JobId,
-        std::path::PathBuf,
+        crate::domain::archive_identity::ArchiveIdentity,
         PromptOutcome,
     )>,
 }
@@ -131,7 +135,7 @@ enum PromptOutcome {
 /// 開いている鍵のプロンプト 1 つぶん（#1961）。
 struct OpenArchivePrompt {
     /// 今尋ねている書庫。
-    archive: std::path::PathBuf,
+    archive: crate::domain::archive_identity::ArchiveIdentity,
     /// 開いている間に届いた、同じ書庫の後続。
     waiting: Vec<ArchivePasswordRequest>,
 }
@@ -142,18 +146,19 @@ impl ArchivePromptState {
     /// 積んだなら `None`。積む先が無ければ **`request` をそのまま返す**（呼び出し元が続きへ
     /// 進めるよう、値を落とさない。`modal_pump::capture` と同じ形）。
     ///
-    /// 照合は預かり所と**同じ比較器**で行う（[`path_identity::same_path`]。`PathBuf` の `==` は
-    /// 大文字小文字の違いで取りこぼす, #958）。
+    /// 照合は預かり所と**同じ比較器**で行う（[`same_archive_identity`]。根は Windows の規則で
+    /// 大文字小文字を畳み、書庫の中の成分は区別する——ここだけ規則が違うと、鍵は別々に
+    /// 預かられるのに尋ねるのは 1 回に畳まる（またはその逆）。
     ///
-    /// [`path_identity::same_path`]: crate::infrastructure::path_identity::same_path
+    /// [`same_archive_identity`]: crate::application::archive_password::same_archive_identity
     #[must_use]
     fn enqueue(&mut self, request: ArchivePasswordRequest) -> Option<ArchivePasswordRequest> {
-        use crate::infrastructure::path_identity;
+        use crate::application::archive_password::same_archive_identity;
 
         match self
             .open
             .iter_mut()
-            .find(|prompt| path_identity::same_path(&prompt.archive, &request.archive))
+            .find(|prompt| same_archive_identity(&prompt.archive, &request.archive))
         {
             Some(prompt) => {
                 prompt.waiting.push(request);
@@ -164,21 +169,24 @@ impl ArchivePromptState {
     }
 
     /// `archive` を尋ね始めた印を付ける。
-    fn begin(&mut self, archive: &std::path::Path) {
+    fn begin(&mut self, archive: &crate::domain::archive_identity::ArchiveIdentity) {
         self.open.push(OpenArchivePrompt {
-            archive: archive.to_path_buf(),
+            archive: archive.clone(),
             waiting: Vec::new(),
         });
     }
 
     /// `archive` のプロンプトを閉じ、待っていた後続を返す。
-    fn finish(&mut self, archive: &std::path::Path) -> Vec<ArchivePasswordRequest> {
-        use crate::infrastructure::path_identity;
+    fn finish(
+        &mut self,
+        archive: &crate::domain::archive_identity::ArchiveIdentity,
+    ) -> Vec<ArchivePasswordRequest> {
+        use crate::application::archive_password::same_archive_identity;
 
         let Some(at) = self
             .open
             .iter()
-            .rposition(|prompt| path_identity::same_path(&prompt.archive, archive))
+            .rposition(|prompt| same_archive_identity(&prompt.archive, archive))
         else {
             return Vec::new();
         };
@@ -198,23 +206,23 @@ impl ArchivePromptState {
     /// 増えないので、これだけで伸び続けない。
     fn mark_settled(
         &mut self,
-        archive: &std::path::Path,
+        archive: &crate::domain::archive_identity::ArchiveIdentity,
         in_flight: &[crate::application::job_manager::JobId],
         outcome: PromptOutcome,
     ) {
-        use crate::infrastructure::path_identity;
+        use crate::application::archive_password::same_archive_identity;
 
         self.settled.retain(|(job, _, _)| in_flight.contains(job));
         for job in in_flight {
             let at = self
                 .settled
                 .iter()
-                .position(|(j, a, _)| j == job && path_identity::same_path(a, archive));
+                .position(|(j, a, _)| j == job && same_archive_identity(a, archive));
             match at {
                 // 同じジョブ・同じ書庫の控えは**後の決着で上書きする**（中断のあとに尋ね直して
                 // 答えた回など。古い結末を残すと、遅着分が既に覆った判断で動く）。
                 Some(at) => self.settled[at].2 = outcome,
-                None => self.settled.push((*job, archive.to_path_buf(), outcome)),
+                None => self.settled.push((*job, archive.clone(), outcome)),
             }
         }
     }
@@ -228,14 +236,14 @@ impl ArchivePromptState {
     fn take_settled(
         &mut self,
         job: crate::application::job_manager::JobId,
-        archive: &std::path::Path,
+        archive: &crate::domain::archive_identity::ArchiveIdentity,
     ) -> Option<PromptOutcome> {
-        use crate::infrastructure::path_identity;
+        use crate::application::archive_password::same_archive_identity;
 
         let at = self
             .settled
             .iter()
-            .position(|(j, a, _)| *j == job && path_identity::same_path(a, archive))?;
+            .position(|(j, a, _)| *j == job && same_archive_identity(a, archive))?;
         Some(self.settled.remove(at).2)
     }
 }
@@ -1065,12 +1073,14 @@ impl DirectoryListingController {
         requested_path: &VirtualPath,
         error: AppError,
     ) -> Result<(), AppError> {
-        use crate::presentation::windows::window_state::ArchiveEncodingController;
-
         let VirtualPath::Archive { archive_path, .. } = requested_path else {
             return Err(error);
         };
-        let Some(archive) = ArchiveEncodingController::root_archive(archive_path) else {
+        // **鍵は書庫 1 つずつ違う**ので、キーは「根の物理書庫」ではなく開こうとしている書庫の
+        // 同一性（#1972）。根で預けると、内側の書庫の鍵が provider へ届かないうえ、外側の鍵と
+        // 内側の鍵が同じ書庫として畳まれ（#1961 の重複排除）、プロンプトに出る名前も最外殻に
+        // なる。エンコーディング（#1502）が根で正しいのとは用途が違う。
+        let Some(archive) = crate::application::archive_password::identity_of(archive_path) else {
             return Err(error);
         };
 
@@ -1110,10 +1120,7 @@ impl DirectoryListingController {
         // **同じ書庫を先に尋ねた別ペインの正しい鍵まで消える**。左右の再列挙が前後してずれた回に
         // 起こり、消えたぶんは尋ね直しになるうえ、まだ開いていなかった側の開き直しも鍵を失う。
 
-        let archive_name = archive
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
+        let archive_name = archive.display_name();
         // 投函できなければ尋ねられない。**そのまま戻ってはいけない**——呼び出し元は「尋ねた」
         // と解して失敗の表示を飛ばすので、一覧が「読み込み中」のまま固まる（#897 が塞いだ形）。
         // 載せたエラーを返してもらい、尋ねなかったときと同じ経路へ落とす。
@@ -1206,7 +1213,7 @@ impl DirectoryListingController {
             && state
                 .services
                 .archive_password
-                .password_for(&request.archive)
+                .password_for_identity(&request.archive)
                 .is_some()
         {
             let ArchivePasswordRequest {
@@ -1302,7 +1309,7 @@ impl DirectoryListingController {
     /// 呼び忘れると、遅れて届いた失敗が同じ問いをもう一度立てる。
     fn mark_settled_for(
         state: &mut WindowState,
-        archive: &std::path::Path,
+        archive: &crate::domain::archive_identity::ArchiveIdentity,
         outcome: PromptOutcome,
     ) {
         let in_flight: Vec<crate::application::job_manager::JobId> = state
@@ -2625,10 +2632,12 @@ mod tests {
         attach_mock_list_view(&mut state);
         dialogs.push_archive_password_result(Some("hunter2".to_string()));
         if let Some(stored) = stored {
-            state
-                .services
-                .archive_password
-                .set(Path::new(r"C:\secret.7z"), Some(stored.to_string()));
+            state.services.archive_password.set(
+                &crate::domain::archive_identity::ArchiveIdentity::physical(PathBuf::from(
+                    r"C:\secret.7z",
+                )),
+                Some(stored.to_string()),
+            );
         }
 
         let job = JobId::from_raw(1);
@@ -2802,6 +2811,84 @@ mod tests {
         );
     }
 
+    /// **ネストした書庫は、根の物理書庫ではなく自分自身の名前で尋ね、自分自身へ預ける**
+    /// （#1972）。
+    ///
+    /// 根まで畳むと 3 つ同時に壊れる——(1) 預けた鍵が provider の引き当てに現れず、確定する
+    /// たびに同じプロンプトが出続ける (2) 外側の鍵と内側の鍵が同じ書庫として畳まれる
+    /// （#1961 の重複排除）(3) `inner.7z` の鍵を訊きながら `outer.zip` と表示する。
+    #[test]
+    fn a_nested_archive_asks_and_stores_for_the_inner_archive() {
+        use crate::presentation::windows::window_state::pane_test_support::create_test_state_observing_dialogs;
+
+        let (mut state, dialogs) = create_test_state_observing_dialogs(Arc::new(
+            crate::tests::mocks::MockFileSystem::new(vec![]),
+        ));
+        attach_mock_list_view(&mut state);
+        dialogs.push_archive_password_result(Some("hunter2".to_string()));
+
+        // `C:\outer.zip` の中の `inner.7z` のルート。
+        let nested = VirtualPath::Archive {
+            archive_path: Box::new(VirtualPath::from_archive(
+                PathBuf::from(r"C:\outer.zip"),
+                PathBuf::from("inner.7z"),
+            )),
+            internal_path: PathBuf::new(),
+        };
+
+        let job = JobId::from_raw(1);
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .in_flight_listing = Some(job);
+
+        with_modal_pump(&mut state, |state, window| {
+            DirectoryListingController::handle_list_dir_complete(
+                state,
+                window,
+                ListDirCompletion {
+                    job_id: job,
+                    pane_index: 0,
+                    path: nested.clone(),
+                    result: Err(AppError::ArchivePasswordRequired("inner.7z".to_string())),
+                },
+            )
+        });
+
+        assert_eq!(
+            dialogs.archive_password_calls.lock().unwrap().clone(),
+            vec![("inner.7z".to_string(), false)],
+            "訊いている書庫の名前が最外殻になっている"
+        );
+        let inner_identity =
+            crate::application::archive_password::identity_of(&nested).expect("内側の書庫の同一性");
+        assert_eq!(
+            state
+                .services
+                .archive_password
+                .password_for_identity(&inner_identity),
+            Some("hunter2".to_string()),
+            "内側の書庫の鍵が、その書庫の同一性へ預けられていない"
+        );
+        assert_eq!(
+            state
+                .services
+                .archive_password
+                .password_for(Path::new(r"C:\outer.zip")),
+            None,
+            "内側の書庫の鍵が最外殻の書庫の鍵として預けられている"
+        );
+        // **平坦化したパスでは引けない**（PR#1976 レビュー P1 の 2 件目）。物理の根と書庫の
+        // 中の成分では比較規則が違うので、1 本に繋いだ綴りは別物として扱う。
+        assert_eq!(
+            state
+                .services
+                .archive_password
+                .password_for(Path::new(r"C:\outer.zip\inner.7z")),
+            None,
+            "平坦化したパスが内側の書庫の鍵を引き当てている"
+        );
+    }
+
     /// 鍵のプロンプトを開く材料を、失敗したタブの `view_id` 付きで組む。
     fn password_request(
         state: &WindowState,
@@ -2809,7 +2896,9 @@ mod tests {
         tab_idx: usize,
     ) -> ArchivePasswordRequest {
         ArchivePasswordRequest {
-            archive: PathBuf::from(r"C:\secret.7z"),
+            archive: crate::domain::archive_identity::ArchiveIdentity::physical(PathBuf::from(
+                r"C:\secret.7z",
+            )),
             archive_name: "secret.7z".to_string(),
             retry: false,
             predates_answer: false,
@@ -3314,10 +3403,12 @@ mod tests {
         let (mut state, dialogs, _) = dual_pane_password_state();
         // 中断して終わる（答えると預かりが上書きされて、捨てたかどうかが見えない）。
         dialogs.push_archive_password_result(None);
-        state
-            .services
-            .archive_password
-            .set(Path::new(r"C:\secret.7z"), Some("wrong".to_string()));
+        state.services.archive_password.set(
+            &crate::domain::archive_identity::ArchiveIdentity::physical(PathBuf::from(
+                r"C:\secret.7z",
+            )),
+            Some("wrong".to_string()),
+        );
 
         with_modal_pump(&mut state, |state, window| {
             let mut request = password_request(state, 0, 0);
@@ -3354,10 +3445,12 @@ mod tests {
         ));
         attach_mock_list_view(&mut state);
         // 先に別ペインが答えた鍵が預かられている状態。
-        state
-            .services
-            .archive_password
-            .set(Path::new(r"C:\secret.7z"), Some("right".to_string()));
+        state.services.archive_password.set(
+            &crate::domain::archive_identity::ArchiveIdentity::physical(PathBuf::from(
+                r"C:\secret.7z",
+            )),
+            Some("right".to_string()),
+        );
 
         let job = JobId::from_raw(1);
         state.ui.pane_manager.panes[0]
@@ -3401,7 +3494,9 @@ mod tests {
 
         with_modal_pump(&mut state, |state, window| {
             let mut other = password_request(state, 1, 0);
-            other.archive = PathBuf::from(r"c:\SECRET.7z");
+            other.archive = crate::domain::archive_identity::ArchiveIdentity::physical(
+                PathBuf::from(r"c:\SECRET.7z"),
+            );
             post_password_prompt(window, other);
             let mine = password_request(state, 0, 0);
             unsafe { DirectoryListingController::open_archive_password(window, mine) };
@@ -3425,7 +3520,9 @@ mod tests {
 
         with_modal_pump(&mut state, |state, window| {
             let mut other = password_request(state, 1, 0);
-            other.archive = PathBuf::from(r"C:\another.7z");
+            other.archive = crate::domain::archive_identity::ArchiveIdentity::physical(
+                PathBuf::from(r"C:\another.7z"),
+            );
             other.archive_name = "another.7z".to_string();
             post_password_prompt(window, other);
             let mine = password_request(state, 0, 0);

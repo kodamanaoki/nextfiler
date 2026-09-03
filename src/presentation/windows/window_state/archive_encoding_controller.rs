@@ -157,8 +157,14 @@ impl ArchiveEncodingController {
 
     /// 書庫チェーンの根にある物理パス。多段ネストなら一番外側。
     ///
-    /// 書庫ごとの値（コードページ #1502 / パスワード #1397）を引く**唯一のキーの作り方**。
-    /// パスワード側で書き起こすと、多段ネストで別の書庫を指す実装が並んでしまう。
+    /// コードページ（#1502）の上書きを引く**唯一のキーの作り方**。書き起こすと、多段ネストで
+    /// 別の書庫を指す実装が並んでしまう。
+    ///
+    /// **鍵（#1397）はここを使わない**（#1972）。上書きは根の復号結果として内側の名前ごと
+    /// 変えるので根が正しいが、鍵は書庫 1 つずつ違うので最内殻まで含めた同一性
+    /// （[`archive_password::identity_of`]）で引く。
+    ///
+    /// [`archive_password::identity_of`]: crate::application::archive_password::identity_of
     pub(crate) fn root_archive(archive_path: &VirtualPath) -> Option<PathBuf> {
         match archive_path {
             VirtualPath::Physical(path) => Some(path.clone()),

@@ -856,7 +856,8 @@ mod tests {
                 crate::application::overlay_provider::OverlayProviderRegistry::new(),
             ),
             archive_factory: Box::new(
-                crate::infrastructure::archive_filesystem::ArchiveFileSystemFactoryImpl,
+                crate::infrastructure::archive_filesystem::ArchiveFileSystemFactoryImpl::for_tests(
+                ),
             ),
             archive_providers: vec![],
             archive_encoding: Arc::new(
@@ -880,7 +881,10 @@ mod tests {
             ftp_connections.clone(),
             webdav_connections.clone(),
             s3_connections.clone(),
-            Box::new(crate::infrastructure::archive_filesystem::ArchiveFileSystemFactoryImpl),
+            Box::new(
+                crate::infrastructure::archive_filesystem::ArchiveFileSystemFactoryImpl::for_tests(
+                ),
+            ),
             vec![],
         );
 
@@ -2401,7 +2405,10 @@ mod tests {
             state.services.ftp_connections.clone(),
             state.services.webdav_connections.clone(),
             state.services.s3_connections.clone(),
-            Box::new(crate::infrastructure::archive_filesystem::ArchiveFileSystemFactoryImpl),
+            Box::new(
+                crate::infrastructure::archive_filesystem::ArchiveFileSystemFactoryImpl::for_tests(
+                ),
+            ),
             vec![],
         );
         state.ui.pane_manager.panes.push(pane2);

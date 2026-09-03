@@ -3,6 +3,7 @@ pub mod app_paths;
 #[cfg(test)]
 pub mod archive_entry_test_support;
 pub mod archive_filesystem;
+pub mod archive_wiring;
 pub(crate) mod async_utils;
 pub mod auth;
 pub mod authenticode;
