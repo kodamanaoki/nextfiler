@@ -1,13 +1,14 @@
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::HFONT;
 use windows::Win32::UI::HiDpi::AdjustWindowRectExForDpi;
-use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, DestroyWindow, DispatchMessageW, GetMessageW, GetWindowRect,
     IsDialogMessageW, IsWindow, MSG, STM_SETICON, SendMessageW, TranslateMessage, WINDOW_EX_STYLE,
     WINDOW_STYLE, WM_SETFONT, WS_CHILD, WS_VISIBLE,
 };
 use windows::core::PCWSTR;
+
+use super::modal_parent;
 
 pub const BUTTON_WIDTH: i32 = 96;
 pub const BUTTON_HEIGHT: i32 = 30;
@@ -146,6 +147,12 @@ impl DialogHelper {
     }
 
     /// 親ウィンドウの状態を復帰させてダイアログを閉じる
+    ///
+    /// 復帰させるのは**この 1 枚が最後だったときだけ**（#1973）。外側のモーダルがまだ同じ親を
+    /// 押さえていれば親は無効のまま——判断は [`modal_parent::release`] が持つ。
+    ///
+    /// 順序は「戻してから壊す」で固定する。無効なオーナーを残したまま `DestroyWindow` すると、
+    /// 活性化が親ではなく他アプリのウィンドウへ飛ぶ。
     pub fn restore_parent_and_close(window: HWND) {
         use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
         use windows::Win32::UI::WindowsAndMessaging::GetParent;
@@ -153,8 +160,10 @@ impl DialogHelper {
         unsafe {
             let parent = GetParent(window);
             if let Ok(p) = parent {
-                let _ = EnableWindow(p, true);
-                let _ = SetFocus(Some(p));
+                // 戻り値は「親へフォーカスを移してよいか」。まだ無効なら移さない。
+                if modal_parent::release(p, window) {
+                    let _ = SetFocus(Some(p));
+                }
             }
             let _ = DestroyWindow(window);
         }
@@ -319,10 +328,13 @@ impl DialogHelper {
     }
 
     /// モーダルメッセージループを実行する
+    ///
+    /// 親の無効化は**押さえているダイアログの集合**で持つ（#1973）。重なった状態で内側が
+    /// 抜けても、外側がまだ押さえていれば親は無効のまま。
     pub fn run_modal_loop(parent: HWND, handle: HWND) {
         unsafe {
-            // 親ウィンドウを無効化
-            let _ = EnableWindow(parent, false);
+            // 親ウィンドウを無効化（最初の 1 枚のときだけ実際に無効化される）
+            modal_parent::hold(parent, handle);
 
             let mut message = MSG::default();
             while GetMessageW(&mut message, None, 0, 0).into() {
@@ -338,8 +350,10 @@ impl DialogHelper {
                 }
             }
 
-            // 親ウィンドウを再度有効化してフォーカスを戻す
-            let _ = EnableWindow(parent, true);
+            // `restore_parent_and_close` を通らずに閉じた経路（親ごと壊れる `WM_CLOSE`・
+            // 自前の `DestroyWindow`）のための後始末。通っていれば同じダイアログの 2 度目
+            // なので、集合にもう居らず何も起きない。
+            let _ = modal_parent::release(parent, handle);
         }
     }
 
@@ -630,6 +644,161 @@ mod tests {
 
         unsafe {
             let _ = DestroyWindow(host);
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // 入れ子のモーダルと親の無効化（#1973）
+    // -----------------------------------------------------------------------
+
+    thread_local! {
+        /// `run_modal_loop` を回している最中に観測した `IsWindowEnabled(parent)`。
+        ///
+        /// ループの中は外から測れないので、配送されたメッセージを受けた側で控えておく。
+        /// スレッドごとに分かれているので、テストが並行に走っても混ざらない。
+        static PARENT_ENABLED_DURING_LOOP: std::cell::Cell<Option<bool>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    /// `WM_APP` を受けたら自分を壊す検証用のダイアログ。
+    ///
+    /// `run_modal_loop` は `GetMessageW` で待つので、テストから回すには**先に投函しておいた
+    /// 1 通で必ず抜ける**形が要る。壊れた時点で `!IsWindow(handle)` が成り立ってループが
+    /// 抜けるため、ブロックしない。
+    unsafe extern "system" fn self_closing_proc(
+        window: HWND,
+        message: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> windows::Win32::Foundation::LRESULT {
+        use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+        use windows::Win32::UI::WindowsAndMessaging::{DefWindowProcW, GetParent, WM_APP};
+
+        unsafe {
+            if message == WM_APP {
+                if let Ok(parent) = GetParent(window) {
+                    PARENT_ENABLED_DURING_LOOP
+                        .with(|seen| seen.set(Some(IsWindowEnabled(parent).as_bool())));
+                }
+                let _ = DestroyWindow(window);
+                return windows::Win32::Foundation::LRESULT(0);
+            }
+            DefWindowProcW(window, message, wparam, lparam)
+        }
+    }
+
+    /// 親に owned されたモーダル相当の窓。実物と同じ `register_and_create_window` で建てる。
+    ///
+    /// 表示はしない——`EnableWindow` / `IsWindowEnabled` は可視性を見ないので測るのに要らず、
+    /// CI に窓を出さない側へ倒す（#1922）。
+    fn modal_window(parent: HWND) -> HWND {
+        DialogHelper::register_and_create_window(WindowCreateParams {
+            parent,
+            class_name: w!("NextFilerModalNestTestDialog"),
+            title: "modal-nest-test",
+            width: 200,
+            height: 100,
+            style: WS_POPUP,
+            ex_style: WINDOW_EX_STYLE(0),
+            wnd_proc: self_closing_proc,
+            state_ptr: std::ptr::null_mut(),
+            dpi: 96,
+        })
+        .expect("検証用のモーダル窓を作れない")
+    }
+
+    fn is_enabled(window: HWND) -> bool {
+        use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+        unsafe { IsWindowEnabled(window).as_bool() }
+    }
+
+    /// ループへ入る前に投函しておく。最初の `GetMessageW` がこれを受け取る。
+    fn post_self_close(window: HWND) {
+        use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
+        unsafe {
+            PostMessageW(Some(window), WM_APP, WPARAM(0), LPARAM(0))
+                .expect("検証用の投函に失敗した");
+        }
+    }
+
+    /// 閉じ口その 1。外側がまだ開いているのに内側を閉じただけで主窓が動くのが #1973 の症状。
+    #[test]
+    fn closing_the_inner_modal_keeps_the_parent_disabled() {
+        let parent = host();
+        let outer = modal_window(parent);
+        let inner = modal_window(parent);
+
+        modal_parent::hold(parent, outer);
+        modal_parent::hold(parent, inner);
+        assert!(
+            !is_enabled(parent),
+            "モーダルを開いたのに親が無効になっていない"
+        );
+
+        DialogHelper::restore_parent_and_close(inner);
+        assert!(
+            !is_enabled(parent),
+            "外側がまだ開いているのに、内側を閉じただけで親が有効へ戻った"
+        );
+
+        DialogHelper::restore_parent_and_close(outer);
+        assert!(is_enabled(parent), "最後の 1 枚を閉じても親が無効のまま");
+
+        unsafe {
+            let _ = DestroyWindow(parent);
+        }
+    }
+
+    /// 閉じ口その 2。`run_modal_loop` の出口も、外側が押さえていれば戻さない。
+    #[test]
+    fn the_inner_modal_loop_leaves_the_parent_disabled() {
+        let parent = host();
+        let outer = modal_window(parent);
+        let inner = modal_window(parent);
+
+        modal_parent::hold(parent, outer);
+
+        post_self_close(inner);
+        DialogHelper::run_modal_loop(parent, inner);
+
+        assert_eq!(
+            PARENT_ENABLED_DURING_LOOP.with(|seen| seen.get()),
+            Some(false),
+            "モーダルループが回っている最中に親が有効だった"
+        );
+        assert!(
+            !is_enabled(parent),
+            "外側がまだ開いているのに、内側のループを抜けただけで親が有効へ戻った"
+        );
+
+        let _ = modal_parent::release(parent, outer);
+        unsafe {
+            let _ = DestroyWindow(outer);
+            let _ = DestroyWindow(parent);
+        }
+    }
+
+    /// 対。1 枚しか無ければループを抜けた時点で親は有効へ戻る（過剰に無効化しない）。
+    #[test]
+    fn the_only_modal_re_enables_the_parent_when_its_loop_ends() {
+        let parent = host();
+        let dialog = modal_window(parent);
+
+        post_self_close(dialog);
+        DialogHelper::run_modal_loop(parent, dialog);
+
+        assert_eq!(
+            PARENT_ENABLED_DURING_LOOP.with(|seen| seen.get()),
+            Some(false),
+            "モーダルループが回っている最中に親が有効だった"
+        );
+        assert!(
+            is_enabled(parent),
+            "1 枚だけのモーダルを閉じても親が無効のまま"
+        );
+
+        unsafe {
+            let _ = DestroyWindow(parent);
         }
     }
 }

@@ -238,7 +238,7 @@ src/
 │   │   ├── property_dialog.rs     # ファイルプロパティ表示
 │   │   ├── timestamp_dialog.rs    # タイムスタンプ変更
 │   │   ├── control_builder.rs / dialog_helper.rs / dialog_theme.rs / handler.rs /
-│   │   │   service.rs / layout_constants.rs # 共通基盤
+│   │   │   service.rs / layout_constants.rs / modal_parent.rs # 共通基盤
 │   ├── keyboard/                  # キーボード入力処理
 │   │   ├── binding.rs             # キー束縛テーブル（BINDINGS。+ parse / merge）
 │   │   ├── constants.rs           # キーコード定数
@@ -609,7 +609,7 @@ FS はサポートする能力だけを実装し、`FileSystem` 側のアクセ�
 #### dialogs/
 | モジュール                                            | 責務                                               |
 | ----------------------------------------------------- | -------------------------------------------------- |
-| `dialog_helper.rs` / `control_builder.rs` / `dialog_theme.rs` / `handler.rs` / `service.rs` / `layout_constants.rs` | ダイアログ共通基盤（センタリング・コントロール生成・テーマ適用・共通処理） |
+| `dialog_helper.rs` / `control_builder.rs` / `dialog_theme.rs` / `handler.rs` / `service.rs` / `layout_constants.rs` / `modal_parent.rs` | ダイアログ共通基盤（センタリング・コントロール生成・テーマ適用・共通処理・入れ子のモーダルが押さえる親の無効化） |
 | `file_operation_dialog.rs`                            | コピー/移動/削除時のパス入力ダイアログ             |
 | `file_progress_dialog.rs`                             | ファイル操作の進捗ダイアログ                       |
 | `delete_confirm_dialog.rs` / `overwrite_confirm_dialog.rs` | 削除/上書きの確認ダイアログ                   |
