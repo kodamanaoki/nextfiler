@@ -932,6 +932,7 @@ blank_double_click_go_up = true
 | `preserve_dir_timestamps` | `Option<bool>` | 運んだフォルダーの**更新日時**を出所と同じ日時へ戻すか。`None`/未設定と `false` は無効（既定・現行挙動＝中身を書き込んだ時刻になる） |
 | `unattended` | `Option<String>` | 同名衝突の既定動作（無人モード）。`"off"`（既定・現行挙動＝毎回確認する）/ `"overwrite"` / `"skip"` / `"keep-both"` / `"newer"`（新しい方を残す） |
 | `timestamp_tolerance_secs` | `Option<u32>` | 更新日時の比較で「同時刻」とみなす許容差（秒）。`None`/未設定は **2 秒**、`0` は厳密比較。読み出し時に 0〜86400（1 日）へクランプする |
+| `flatten_separator` | `Option<String>` | [階層を畳んでコピー / 移動](commands.md#階層を畳んでコピー--階層を畳んで移動)で所在を名前へ連結するときの区切り文字。`None`/未設定は `"_"`。**ファイル名に使える 1 文字**でなければならず、空・2 文字以上・`\ / : * ? " < > \|`・制御文字はすべて既定へ落ちる |
 
 ```toml
 [file_operations]
@@ -940,6 +941,7 @@ move_acl = "reinherit"
 preserve_dir_timestamps = true
 unattended = "newer"
 timestamp_tolerance_secs = 2
+flatten_separator = "_"
 ```
 
 - **どちらも既定は現行挙動。** #1476 の実測が示したとおり事故は両方向にあり——コピーは継承の

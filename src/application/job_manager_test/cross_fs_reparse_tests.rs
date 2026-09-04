@@ -78,6 +78,7 @@ fn copy_from_local(
         let out = cross_fs_copy_items(
             srcs,
             None,
+            None,
             src_fs,
             PathBuf::from(DEST_ROOT),
             dest_fs,

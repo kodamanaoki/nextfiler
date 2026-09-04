@@ -533,6 +533,7 @@ fn a_failed_transfer_still_reports_what_it_transferred() {
 
     let (outcome, result) = transfer::copy_items_partial(
         &[normal.clone(), dot.clone()],
+        None,
         &dest,
         None,
         None,

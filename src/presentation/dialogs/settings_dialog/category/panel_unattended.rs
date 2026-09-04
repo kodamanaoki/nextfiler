@@ -291,6 +291,7 @@ mod tests {
     #[test]
     fn saved_values_select_their_own_entry() {
         let saved = FileOperationsConfig {
+            flatten_separator: None,
             copy_acl: None,
             move_acl: None,
             preserve_dir_timestamps: None,

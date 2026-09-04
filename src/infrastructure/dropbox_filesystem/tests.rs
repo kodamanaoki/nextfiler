@@ -779,6 +779,7 @@ fn copy_items_calls_copy_v2() {
         .copy_items(
             &[home_url("Src/a.txt")],
             None,
+            None,
             &home_url("Dest"),
             None,
             &mut conflict,
@@ -811,6 +812,7 @@ fn move_items_calls_move_v2() {
     let dests = fs
         .move_items(
             &[home_url("Src/a.txt")],
+            None,
             None,
             &home_url("Dest"),
             None,
@@ -928,6 +930,7 @@ fn copy_items_overwrite_replaces_only_after_transfer_succeeds() {
     fs.copy_items(
         &[home_url("Src/a.txt")],
         None,
+        None,
         &home_url("Dest"),
         None,
         &mut conflict,
@@ -977,6 +980,7 @@ fn copy_items_overwrite_keeps_existing_when_transfer_fails() {
     let res = fs.copy_items(
         &[home_url("Src/a.txt")],
         None,
+        None,
         &home_url("Dest"),
         None,
         &mut conflict,
@@ -1012,6 +1016,7 @@ fn copy_items_skip_leaves_destination_untouched() {
     fs.copy_items(
         &[home_url("Src/a.txt")],
         None,
+        None,
         &home_url("Dest"),
         None,
         &mut conflict,
@@ -1042,6 +1047,7 @@ fn copy_items_cancel_aborts_operation() {
     let mut conflict = ConflictResolver::new(&ui, false);
     let res = fs.copy_items(
         &[home_url("Src/a.txt")],
+        None,
         None,
         &home_url("Dest"),
         None,
@@ -1095,6 +1101,7 @@ fn copy_items_keep_both_sends_the_resolved_name() {
     fs.copy_items(
         &[home_url("Src/a.txt")],
         None,
+        None,
         &home_url("Dest"),
         None,
         &mut conflict,
@@ -1143,6 +1150,7 @@ fn move_items_keep_both_sends_the_resolved_name() {
     fs.move_items(
         &[home_url("Src/a.txt")],
         None,
+        None,
         &home_url("Dest"),
         None,
         &mut conflict,
@@ -1187,6 +1195,7 @@ fn copy_items_overwrite_folder_is_rejected_before_sending() {
     let mut conflict = ConflictResolver::new(&ui, false);
     let res = fs.copy_items(
         &[home_url("Src/sub")],
+        None,
         None,
         &home_url("Dest"),
         None,
@@ -1235,6 +1244,7 @@ fn copy_items_encodes_the_name_when_probing_for_conflicts() {
     fs.copy_items(
         &[home_url("Src/50%2520off.txt")],
         Some(&names),
+        None,
         &home_url("Dest"),
         None,
         &mut conflict,
@@ -1285,6 +1295,7 @@ fn copy_items_skips_comparison_metadata_when_not_asking() {
     fs.copy_items(
         &[home_url("Src/a.txt")],
         None,
+        None,
         &home_url("Dest"),
         None,
         &mut conflict,
@@ -1328,6 +1339,7 @@ fn copy_items_decodes_destination_name() {
     fs.copy_items(
         &[home_url("Src/My%20File.txt")],
         None,
+        None,
         &home_url("Dest"),
         None,
         &mut conflict,
@@ -1360,6 +1372,7 @@ fn copy_items_decodes_non_ascii_destination_name() {
     let mut conflict = ConflictResolver::new(&noop, false);
     fs.copy_items(
         &[home_url("Src/%E6%97%A5%E6%9C%AC%E8%AA%9E.txt")],
+        None,
         None,
         &home_url("Dest"),
         None,
@@ -1394,6 +1407,7 @@ fn move_items_decodes_destination_name() {
     fs.move_items(
         &[home_url("Src/My%20File.txt")],
         None,
+        None,
         &home_url("Dest"),
         None,
         &mut conflict,
@@ -1426,6 +1440,7 @@ fn move_items_decodes_non_ascii_destination_name() {
     let mut conflict = ConflictResolver::new(&noop, false);
     fs.move_items(
         &[home_url("Src/%E6%97%A5%E6%9C%AC%E8%AA%9E.txt")],
+        None,
         None,
         &home_url("Dest"),
         None,

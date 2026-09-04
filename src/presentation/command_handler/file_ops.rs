@@ -1,4 +1,4 @@
-use crate::domain::file_system::TransferPlacement::{Flat, KeepFolders};
+use crate::domain::file_system::TransferPlacement::{Flat, Flatten, KeepFolders};
 use crate::presentation::components::menu;
 use crate::presentation::keyboard::binding;
 use crate::presentation::windows::window_state::{
@@ -78,6 +78,14 @@ dispatch_commands! {
     }
     menu::IDM_EDIT_MOVE_KEEP_FOLDERS => {
         FileOperationController::handle_transfer_paths(state, window, true, KeepFolders);
+    }
+
+    // 集中複写 / 集中移動（#1479）。階層再現と対の向きで、所在を名前へ畳んで宛先の直下へ運ぶ。
+    menu::IDM_EDIT_COPY_FLATTEN => {
+        FileOperationController::handle_transfer_paths(state, window, false, Flatten);
+    }
+    menu::IDM_EDIT_MOVE_FLATTEN => {
+        FileOperationController::handle_transfer_paths(state, window, true, Flatten);
     }
 
     // クリップボード（OS）へのコピー / 切り取り（#872）。上のペイン間転送とは別動作で、

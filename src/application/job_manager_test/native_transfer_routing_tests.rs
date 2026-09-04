@@ -80,27 +80,31 @@ impl WritableFileSystem for NoNativeFs {
         &self,
         srcs: &[PathBuf],
         names: Option<&[String]>,
+        dest_names: Option<&[Option<String>]>,
         dest: &Path,
         owner: Option<isize>,
         conflict: &mut ConflictResolver,
         progress: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancel: Option<&AtomicBool>,
     ) -> Result<Vec<TransferDest>, AppError> {
-        self.0
-            .copy_items(srcs, names, dest, owner, conflict, progress, cancel)
+        self.0.copy_items(
+            srcs, names, dest_names, dest, owner, conflict, progress, cancel,
+        )
     }
     fn move_items(
         &self,
         srcs: &[PathBuf],
         names: Option<&[String]>,
+        dest_names: Option<&[Option<String>]>,
         dest: &Path,
         owner: Option<isize>,
         conflict: &mut ConflictResolver,
         progress: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancel: Option<&AtomicBool>,
     ) -> Result<Vec<TransferDest>, AppError> {
-        self.0
-            .move_items(srcs, names, dest, owner, conflict, progress, cancel)
+        self.0.move_items(
+            srcs, names, dest_names, dest, owner, conflict, progress, cancel,
+        )
     }
     fn duplicate_item(
         &self,

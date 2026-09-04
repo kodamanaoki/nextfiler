@@ -308,6 +308,7 @@ mod tests {
     #[test]
     fn saved_values_select_their_own_entry() {
         let saved = FileOperationsConfig {
+            flatten_separator: None,
             copy_acl: Some(CopyAclChoice::Preserve.as_config_str().to_string()),
             move_acl: Some(MoveAclChoice::Reinherit.as_config_str().to_string()),
             preserve_dir_timestamps: None,

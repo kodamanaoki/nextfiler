@@ -604,6 +604,7 @@ impl WritableFileSystem for WebDavFileSystem {
         &self,
         srcs: &[PathBuf],
         _names: Option<&[String]>,
+        dest_names: Option<&[Option<String>]>,
         dest: &Path,
         _owner: Option<isize>,
         conflict: &mut crate::domain::job_ui::ConflictResolver,
@@ -617,7 +618,10 @@ impl WritableFileSystem for WebDavFileSystem {
                 return Err(AppError::OperationCancelled);
             }
             let src_path = to_server_path(src);
-            let name = base_name(&src_path);
+            // 宛先で名乗る名前（#1479）。`transfer_resolving_conflict` は `name` から
+            // `Destination` を組み、衝突の有無もその綴りで見るので、ここだけで足りる。
+            let name =
+                crate::domain::file_system::dest_name_at(dest_names, i, &base_name(&src_path));
             let copied = self.transfer_resolving_conflict(
                 conflict,
                 &src_path,
@@ -638,6 +642,7 @@ impl WritableFileSystem for WebDavFileSystem {
         &self,
         srcs: &[PathBuf],
         _names: Option<&[String]>,
+        dest_names: Option<&[Option<String>]>,
         dest: &Path,
         _owner: Option<isize>,
         conflict: &mut crate::domain::job_ui::ConflictResolver,
@@ -651,7 +656,9 @@ impl WritableFileSystem for WebDavFileSystem {
                 return Err(AppError::OperationCancelled);
             }
             let src_path = to_server_path(src);
-            let name = base_name(&src_path);
+            // 宛先で名乗る名前（#1479）。理由は `copy_items` と同じ。
+            let name =
+                crate::domain::file_system::dest_name_at(dest_names, i, &base_name(&src_path));
             let moved = self.transfer_resolving_conflict(
                 conflict,
                 &src_path,
@@ -1278,6 +1285,7 @@ mod tests {
             fs.copy_items(
                 &[PathBuf::from("/dav/a.txt")],
                 None,
+                None,
                 Path::new("/dav/docs"),
                 None,
                 &mut conflict,
@@ -1318,6 +1326,7 @@ mod tests {
             let mut conflict = crate::domain::job_ui::ConflictResolver::new(&ui, false);
             fs.copy_items(
                 &[PathBuf::from("/dav/a.txt")],
+                None,
                 None,
                 Path::new("/dav/docs"),
                 None,
@@ -1362,6 +1371,7 @@ mod tests {
             fs.copy_items(
                 &[PathBuf::from("/dav/a.txt")],
                 None,
+                None,
                 Path::new("/dav/docs"),
                 None,
                 &mut conflict,
@@ -1396,6 +1406,7 @@ mod tests {
             let err = fs
                 .move_items(
                     &[PathBuf::from("/dav/a.txt")],
+                    None,
                     None,
                     Path::new("/dav/docs"),
                     None,

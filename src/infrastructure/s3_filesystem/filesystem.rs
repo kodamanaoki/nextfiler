@@ -380,9 +380,11 @@ impl S3FileSystem {
 
     /// copy / move の共通ボディ。
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     fn transfer_items(
         &self,
         srcs: &[PathBuf],
+        dest_names: Option<&[Option<String>]>,
         dest: &Path,
         conflict: &mut ConflictResolver,
         delete_source: bool,
@@ -409,7 +411,11 @@ impl S3FileSystem {
                 // バケット丸ごとの転送は宛先にバケット作成が要る（スコープ外）。
                 return Err(reject_bucket_level("copy or move a whole bucket"));
             }
-            let name = key_base_name(src_key);
+            // 宛先で名乗る名前（#1479）。[`Self::transfer_one`] は `name` を**宛先側の名前**
+            // として使う——衝突検出のキー・「両方残す」の別名・自己転送のガードがすべてこれで
+            // 決まる——ので、畳んだ名前はここで差し替えるだけで全部に効く。
+            let name =
+                crate::domain::file_system::dest_name_at(dest_names, i, &key_base_name(src_key));
             let transferred = self.transfer_one(
                 conflict,
                 src_bucket,
@@ -799,6 +805,7 @@ impl WritableFileSystem for S3FileSystem {
         &self,
         srcs: &[PathBuf],
         _names: Option<&[String]>,
+        dest_names: Option<&[Option<String>]>,
         dest: &Path,
         _owner: Option<isize>,
         conflict: &mut ConflictResolver,
@@ -807,6 +814,7 @@ impl WritableFileSystem for S3FileSystem {
     ) -> Result<Vec<TransferDest>, AppError> {
         self.transfer_items(
             srcs,
+            dest_names,
             dest,
             conflict,
             false,
@@ -819,6 +827,7 @@ impl WritableFileSystem for S3FileSystem {
         &self,
         srcs: &[PathBuf],
         _names: Option<&[String]>,
+        dest_names: Option<&[Option<String>]>,
         dest: &Path,
         _owner: Option<isize>,
         conflict: &mut ConflictResolver,
@@ -827,6 +836,7 @@ impl WritableFileSystem for S3FileSystem {
     ) -> Result<Vec<TransferDest>, AppError> {
         self.transfer_items(
             srcs,
+            dest_names,
             dest,
             conflict,
             true,

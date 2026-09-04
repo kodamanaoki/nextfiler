@@ -894,10 +894,16 @@ fn test_personal_overwrite_copy_is_unsupported() {
     let fs = create_test_fs(&server.url(), OneDriveType::Personal);
     let ui = crate::tests::mocks::FixedChoiceDelegate(OverwriteChoice::Overwrite);
     let mut conflict = ConflictResolver::new(&ui, false);
-    let res =
-        fs.as_writable()
-            .unwrap()
-            .copy_items(&[src], None, &dest, None, &mut conflict, None, None);
+    let res = fs.as_writable().unwrap().copy_items(
+        &[src],
+        None,
+        None,
+        &dest,
+        None,
+        &mut conflict,
+        None,
+        None,
+    );
 
     match res {
         Err(AppError::OverwriteUnsupported(name)) => assert_eq!(name, "a.txt"),
@@ -942,10 +948,16 @@ fn test_personal_overwrite_move_is_unsupported() {
     let fs = create_test_fs(&server.url(), OneDriveType::Personal);
     let ui = crate::tests::mocks::FixedChoiceDelegate(OverwriteChoice::Overwrite);
     let mut conflict = ConflictResolver::new(&ui, false);
-    let res =
-        fs.as_writable()
-            .unwrap()
-            .move_items(&[src], None, &dest, None, &mut conflict, None, None);
+    let res = fs.as_writable().unwrap().move_items(
+        &[src],
+        None,
+        None,
+        &dest,
+        None,
+        &mut conflict,
+        None,
+        None,
+    );
 
     match res {
         Err(AppError::OverwriteUnsupported(name)) => assert_eq!(name, "a.txt"),

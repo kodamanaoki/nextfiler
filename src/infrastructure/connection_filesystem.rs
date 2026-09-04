@@ -251,6 +251,7 @@ impl<P: ConnectionProvider> WritableFileSystem for ConnectionFileSystem<P> {
         &self,
         srcs: &[PathBuf],
         _names: Option<&[String]>,
+        dest_names: Option<&[Option<String>]>,
         dest: &Path,
         _owner: Option<isize>,
         _conflict: &mut crate::domain::job_ui::ConflictResolver,
@@ -262,8 +263,13 @@ impl<P: ConnectionProvider> WritableFileSystem for ConnectionFileSystem<P> {
             if is_cancelled(cancellation_token) {
                 return Err(AppError::OperationCancelled);
             }
-            self.pool
-                .with_session_write(|s| self.pool.provider().copy_one(s, src, dest, None))?;
+            // 宛先で名乗る名前（#1479）。出所の名前と同じなら `None` ＝ 従来の要求のまま。
+            let new_name = dest_names.and_then(|names| names.get(i)).cloned().flatten();
+            self.pool.with_session_write(|s| {
+                self.pool
+                    .provider()
+                    .copy_one(s, src, dest, new_name.as_deref())
+            })?;
             self.emit_progress(progress_callback, src, i, total);
         }
         // 実宛先（競合時の自動リネーム）を捕捉しない → 空 Vec（非可逆、Undo 対象外）。
@@ -274,6 +280,7 @@ impl<P: ConnectionProvider> WritableFileSystem for ConnectionFileSystem<P> {
         &self,
         srcs: &[PathBuf],
         _names: Option<&[String]>,
+        dest_names: Option<&[Option<String>]>,
         dest: &Path,
         _owner: Option<isize>,
         _conflict: &mut crate::domain::job_ui::ConflictResolver,
@@ -285,8 +292,13 @@ impl<P: ConnectionProvider> WritableFileSystem for ConnectionFileSystem<P> {
             if is_cancelled(cancellation_token) {
                 return Err(AppError::OperationCancelled);
             }
-            self.pool
-                .with_session_write(|s| self.pool.provider().move_one(s, src, dest))?;
+            // 宛先で名乗る名前（#1479）。コピーと同じ扱い。
+            let new_name = dest_names.and_then(|names| names.get(i)).cloned().flatten();
+            self.pool.with_session_write(|s| {
+                self.pool
+                    .provider()
+                    .move_one(s, src, dest, new_name.as_deref())
+            })?;
             self.emit_progress(progress_callback, src, i, total);
         }
         Ok(Vec::new())
@@ -571,6 +583,7 @@ mod tests {
         fs.move_items(
             &[PathBuf::from("/a.txt")],
             None,
+            None,
             Path::new("/dst"),
             None,
             &mut conflict,
@@ -592,6 +605,7 @@ mod tests {
         let mut conflict = ConflictResolver::new(&delegate, false);
         fs.copy_items(
             &[PathBuf::from("/a.txt")],
+            None,
             None,
             Path::new("/dst"),
             None,
@@ -618,6 +632,7 @@ mod tests {
         let mut conflict = ConflictResolver::new(&delegate, false);
         let result = fs.copy_items(
             &[PathBuf::from("/a.txt")],
+            None,
             None,
             Path::new("/dst"),
             None,

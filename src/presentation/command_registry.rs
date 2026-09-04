@@ -831,6 +831,40 @@ pub const COMMANDS: &[Command] = &[
         enabled: needs_movable_target,
         checked: None,
     },
+    // 集中複写 / 集中移動（#1479。あふw の Shift+W 小物メニュー相当）。一覧が載せた所在を
+    // 名前の頭へ畳み、宛先の直下へ運ぶ。上の階層再現と**同じ選択・同じ収集で配置だけが違う**
+    // ので、`scope` も `enabled` も揃えてある——片方だけ候補に出る状況があると、利用者は
+    // 「どちらを選べるか」で配置を推測することになる。
+    //
+    // メニューバーには載せず、既定のキー割当も持たない（#1379 の方針）。
+    Command {
+        id: menu::IDM_EDIT_COPY_FLATTEN,
+        name: "copy-flatten",
+        name_key: "cmd-edit-copy-flatten",
+        menu_key: None,
+        glyph: Some(glyph::COPY),
+        accel_key: None,
+        aliases: &["copy-flat"],
+        in_palette: true,
+        scope: Scope::List,
+        category: Category::FileOps,
+        enabled: needs_target,
+        checked: None,
+    },
+    Command {
+        id: menu::IDM_EDIT_MOVE_FLATTEN,
+        name: "move-flatten",
+        name_key: "cmd-edit-move-flatten",
+        menu_key: None,
+        glyph: Some(glyph::MOVE),
+        accel_key: None,
+        aliases: &["move-flat"],
+        in_palette: true,
+        scope: Scope::List,
+        category: Category::FileOps,
+        enabled: needs_movable_target,
+        checked: None,
+    },
     Command {
         id: menu::IDM_EDIT_DELETE,
         name: "delete",

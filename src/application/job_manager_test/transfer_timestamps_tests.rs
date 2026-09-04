@@ -269,6 +269,7 @@ fn stream_copy(
     let (_outcomes, _unfinished, result) = super::super::cross_fs_copy_items(
         srcs,
         None,
+        None,
         src_dyn,
         dest.to_path_buf(),
         dest_dyn,
@@ -464,6 +465,7 @@ mod file_gates {
         let dest_fs: Arc<dyn FileSystem> = dest_inner.clone();
         let (_outcomes, _unfinished, result) = super::super::super::cross_fs_copy_items(
             vec![file],
+            None,
             None,
             src_fs,
             PathBuf::from("C:\\dst"),
@@ -662,27 +664,31 @@ mod writer_lifetime {
             &self,
             srcs: &[PathBuf],
             names: Option<&[String]>,
+            dest_names: Option<&[Option<String>]>,
             dest: &Path,
             owner: Option<isize>,
             conflict: &mut ConflictResolver,
             progress: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
             cancel: Option<&std::sync::atomic::AtomicBool>,
         ) -> Result<Vec<TransferDest>, AppError> {
-            self.inner
-                .copy_items(srcs, names, dest, owner, conflict, progress, cancel)
+            self.inner.copy_items(
+                srcs, names, dest_names, dest, owner, conflict, progress, cancel,
+            )
         }
         fn move_items(
             &self,
             srcs: &[PathBuf],
             names: Option<&[String]>,
+            dest_names: Option<&[Option<String>]>,
             dest: &Path,
             owner: Option<isize>,
             conflict: &mut ConflictResolver,
             progress: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
             cancel: Option<&std::sync::atomic::AtomicBool>,
         ) -> Result<Vec<TransferDest>, AppError> {
-            self.inner
-                .move_items(srcs, names, dest, owner, conflict, progress, cancel)
+            self.inner.move_items(
+                srcs, names, dest_names, dest, owner, conflict, progress, cancel,
+            )
         }
         fn duplicate_item(
             &self,
@@ -717,6 +723,7 @@ mod writer_lifetime {
         let dest_fs: Arc<dyn FileSystem> = dest.clone();
         let (_outcomes, _unfinished, result) = super::super::super::cross_fs_copy_items(
             vec![file],
+            None,
             None,
             src_fs,
             PathBuf::from("C:\\dst"),
@@ -1087,6 +1094,7 @@ mod reproduced_dirs {
             &self,
             _srcs: &[PathBuf],
             _names: Option<&[String]>,
+            _dest_names: Option<&[Option<String>]>,
             _dest: &Path,
             _owner: Option<isize>,
             _conflict: &mut ConflictResolver,
@@ -1176,6 +1184,7 @@ mod reproduced_dirs {
             &self,
             _srcs: &[PathBuf],
             _names: Option<&[String]>,
+            _dest_names: Option<&[Option<String>]>,
             _dest: &Path,
             _owner: Option<isize>,
             _conflict: &mut ConflictResolver,
@@ -1188,14 +1197,16 @@ mod reproduced_dirs {
             &self,
             srcs: &[PathBuf],
             names: Option<&[String]>,
+            dest_names: Option<&[Option<String>]>,
             dest: &Path,
             owner: Option<isize>,
             conflict: &mut ConflictResolver,
             progress: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
             cancel: Option<&std::sync::atomic::AtomicBool>,
         ) -> Result<Vec<TransferDest>, AppError> {
-            self.inner
-                .move_items(srcs, names, dest, owner, conflict, progress, cancel)
+            self.inner.move_items(
+                srcs, names, dest_names, dest, owner, conflict, progress, cancel,
+            )
         }
         fn duplicate_item(
             &self,

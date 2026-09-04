@@ -1776,6 +1776,7 @@ enum PlannedWriteTarget {
 fn copy_one_item(
     ctx: &CrossFsCtx,
     top_src: &std::path::Path,
+    top_dest_name: Option<&str>,
     dest_dir: &std::path::Path,
     processed_items: &mut usize,
     conflict: &mut ConflictResolver,
@@ -1810,14 +1811,20 @@ fn copy_one_item(
         }
 
         let item = ctx.src_fs.get_item(&src_path)?;
-        let target_path = join_child(&current_dest_dir, &item.name);
+        // この項目が宛先で名乗る名前（#1479）。畳んだ名前が効くのは**トップレベルだけ**で、
+        // 降りた先の子は出所の名前のまま——器の名前が変わるので、子はその下にそのまま入る。
+        let placed_name = match (is_root, top_dest_name) {
+            (true, Some(name)) => name,
+            _ => item.name.as_str(),
+        };
+        let target_path = join_child(&current_dest_dir, placed_name);
 
         if item.is_dir() {
             // ディレクトリを作成し、子の親には作成先の「実パス/実 id」を使う。
             // ID ベース FS（GD）では合成パスが無効 id になるため、戻り値の伝播が必須。
             let created_dir = match ctx
                 .w_dest_fs
-                .create_dir(&current_dest_dir, &item.name, None)
+                .create_dir(&current_dest_dir, placed_name, None)
             {
                 Ok(p) => p,
                 // ID ベース FS は親 id が無いと先へ進めないため失敗を伝播する。
@@ -1871,13 +1878,15 @@ fn copy_one_item(
                         // 競合スキップと同じで、**利用者から見て宛先に無い**ことに変わりはない。
                         // 降りなかったリンクの置き場所は「この器のぶん ＋ この器の名前」。
                         let mut link_rel = rel_dir.clone();
-                        link_rel.push(item.name.clone());
+                        link_rel.push(placed_name.to_string());
                         ctx.note_skipped(&child.path, &child.name, top_src, &link_rel);
                         continue;
                     }
-                    // 子の置き場所は「この器のぶん ＋ この器の名前」。
+                    // 子の置き場所は「この器のぶん ＋ この器の名前」。**器が宛先で名乗って
+                    // いる名前**（#1479）——出所の名前を積むと、集中複写で畳んだ器の再試行先が
+                    // 存在しないフォルダーを指す。
                     let mut child_rel = rel_dir.clone();
-                    child_rel.push(item.name.clone());
+                    child_rel.push(placed_name.to_string());
                     copy_queue.push((child.path, created_dir.clone(), child_rel));
                 }
             }
@@ -1897,14 +1906,17 @@ fn copy_one_item(
             // **書き出す FS を計画と一緒に持ち回る。** 後で引き直す形にすると「計画は在るのに
             // 書き出せない」という到達しない腕を書くことになり、そこへ置いたエラーは決して
             // 出ないまま診断だけが増える。
+            //
+            // **変換の計画も畳んだ名前から立てる**（#1479）。`メモ` を `2024_メモ` として置く
+            // 集中複写なら、書き出す名前は `2024_メモ.docx` でなければならない。
             let export = ctx.src_fs.as_exportable().and_then(|fs| {
-                fs.export_plan(&item.name, item.subkind)
+                fs.export_plan(placed_name, item.subkind)
                     .map(|plan| (fs, plan))
             });
             converted |= export.is_some();
             let dest_name = export
                 .as_ref()
-                .map_or(item.name.as_str(), |(_, plan)| plan.file_name.as_str());
+                .map_or(placed_name, |(_, plan)| plan.file_name.as_str());
             let target_path = join_child(&current_dest_dir, dest_name);
             // 競合ダイアログへ出す出所側の材料。**変換するならサイズは「不明」**——一覧の
             // `size` は本体バイトの量ではなく（Drive のネイティブ形式では桁が違う）、変換後の
@@ -2156,6 +2168,9 @@ pub(crate) fn cross_fs_copy_items(
     // **`srcs` から導けない**——フラット id 系では `file_name()` が id を返す。
     // 名前を持たない呼び出し元（フォルダー同期）は `None`。
     src_names: Option<&[String]>,
+    // トップレベル項目が**宛先で名乗る名前**（`srcs` と同じ並び。#1479）。`None` は
+    // 出所の名前のまま＝従来の配置。集中複写 / 集中移動だけが埋める。
+    dest_names: Option<&[Option<String>]>,
     src_fs: Arc<dyn FileSystem>,
     dest_dir: PathBuf,
     dest_fs: Arc<dyn FileSystem>,
@@ -2194,7 +2209,17 @@ pub(crate) fn cross_fs_copy_items(
 
     let mut processed_items = 0;
     for (index, top_src) in srcs.into_iter().enumerate() {
-        match copy_one_item(&ctx, &top_src, &dest_dir, &mut processed_items, conflict) {
+        let top_dest_name = dest_names
+            .and_then(|names| names.get(index))
+            .and_then(|name| name.as_deref());
+        match copy_one_item(
+            &ctx,
+            &top_src,
+            top_dest_name,
+            &dest_dir,
+            &mut processed_items,
+            conflict,
+        ) {
             Ok(kind) => outcomes.push(ItemOutcome { src: top_src, kind }),
             Err(e) => {
                 // **失敗した項目も一覧へ**（#1904）。理由はこの `e` にしか無い——

@@ -88,7 +88,20 @@ struct IntendedItem {
     dest_key: Vec<u16>,
     /// 想定宛先が実行前に既存だったか（上書き判定の前提）。
     pre_existed: bool,
+    /// 宛先で名乗る名前（集中複写 / 集中移動 #1479）。`None` ＝ 出所の名前のまま。
+    /// `CopyItem` / `MoveItem` の `pszCopyName` へそのまま渡す。
+    ///
+    /// **[`expand_colliding_folders`] が降りた先の子は常に `None`**。改名するのはトップレベル
+    /// 項目だけで、開いたフォルダーの中身の名前は変わらない（[`intended_dest`](Self::intended_dest)
+    /// が既に新しい名前を指しているので、子はその下へそのままの名前で入る）。
+    copy_name: Option<String>,
 }
+
+/// 転送する 1 項目と、それが**宛先で名乗る名前**（#1479）。`None` ＝ 出所の名前のまま。
+///
+/// 対で持つのは、異常名を外す `partition` が列を割るから——index で引く形にすると、外した
+/// 瞬間に名前が 1 つずれて**別の項目の名前で置く**ことになる。
+type NamedSrc = (PathBuf, Option<String>);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TransferMode {
@@ -331,6 +344,8 @@ fn expand_colliding_folders(
                 pre_existed: child_dest.exists(),
                 src: child,
                 intended_dest: child_dest,
+                // 降りた先の子は改名しない（#1479。`IntendedItem::copy_name` 参照）。
+                copy_name: None,
             });
         }
     }
@@ -367,6 +382,10 @@ fn remove_emptied_sources(opened: Vec<PathBuf>) {
 ///
 /// `handling` は衝突をシェルへどう任せるか（#940 / #1448）。詳細は [`transfer_items`] の
 /// ドキュメントを参照。
+///
+/// **宛先で改名して置くことはできない**（#1479）。集中複写 / 集中移動が要る呼び出し元は
+/// [`copy_items_partial`] を呼ぶ。渡す口を持たせないのは、`dest_names` を受けて黙って捨てる
+/// 経路を作らないため。
 pub fn copy_items(
     srcs: &[PathBuf],
     dest: &Path,
@@ -377,6 +396,7 @@ pub fn copy_items(
 ) -> Result<Vec<TransferDest>, AppError> {
     let (outcome, result) = copy_items_partial(
         srcs,
+        None,
         dest,
         owner,
         progress_callback,
@@ -388,7 +408,8 @@ pub fn copy_items(
 
 /// move しつつトップレベル項目の実宛先と上書き有無を返す（Undo 基盤 #560）。
 ///
-/// 実績が要るときの注意は [`copy_items`] と同じ（[`move_items_partial`] を使う）。
+/// 実績が要るときの注意は [`copy_items`] と同じ（[`move_items_partial`] を使う）。改名して
+/// 置けないのも同じ（#1479）。
 pub fn move_items(
     srcs: &[PathBuf],
     dest: &Path,
@@ -399,6 +420,7 @@ pub fn move_items(
 ) -> Result<Vec<TransferDest>, AppError> {
     let (outcome, result) = move_items_partial(
         srcs,
+        None,
         dest,
         owner,
         progress_callback,
@@ -415,6 +437,7 @@ pub fn move_items(
 /// [`WritableFileSystem::copy_items_partial`](crate::domain::file_system::WritableFileSystem::copy_items_partial)。
 pub fn copy_items_partial(
     srcs: &[PathBuf],
+    dest_names: Option<&[Option<String>]>,
     dest: &Path,
     owner: Option<isize>,
     progress_callback: Option<&(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync)>,
@@ -423,6 +446,7 @@ pub fn copy_items_partial(
 ) -> (NativeCopyOutcome, Result<(), AppError>) {
     transfer_items(
         srcs,
+        dest_names,
         dest,
         owner,
         progress_callback,
@@ -435,6 +459,7 @@ pub fn copy_items_partial(
 /// move の「失敗しても転送済みの実績を返す」版（#1720）。意味は [`copy_items_partial`] と同じ。
 pub fn move_items_partial(
     srcs: &[PathBuf],
+    dest_names: Option<&[Option<String>]>,
     dest: &Path,
     owner: Option<isize>,
     progress_callback: Option<&(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync)>,
@@ -443,6 +468,7 @@ pub fn move_items_partial(
 ) -> (NativeCopyOutcome, Result<(), AppError>) {
     transfer_items(
         srcs,
+        dest_names,
         dest,
         owner,
         progress_callback,
@@ -495,8 +521,10 @@ pub fn move_items_partial(
 /// 可視化する。
 ///
 /// [`crud::run_delete`]: crate::infrastructure::local_filesystem::crud
+#[allow(clippy::too_many_arguments)]
 fn transfer_items(
     srcs: &[PathBuf],
+    dest_names: Option<&[Option<String>]>,
     dest: &Path,
     owner: Option<isize>,
     progress_callback: Option<&(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync)>,
@@ -510,11 +538,24 @@ fn transfer_items(
         .collect();
     let dest = crate::domain::virtual_path::normalize_path_buf(dest);
 
-    // シェルで指せない名前は**渡す前に**外す（渡すと隣の項目を掴む。関数のドキュメント参照）。
-    let (addressable, unaddressable): (Vec<PathBuf>, Vec<PathBuf>) = srcs
+    // 宛先で名乗る名前（#1479）を**この時点でパスと対にする**。下の `partition` が列を割るので、
+    // あとから index で引く形にすると異常名を外した瞬間に名前が 1 つずれる。
+    let named_srcs: Vec<NamedSrc> = srcs
         .iter()
-        .cloned()
-        .partition(|p| !win32_path::has_shell_unaddressable_component(p));
+        .enumerate()
+        .map(|(i, p)| {
+            (
+                p.clone(),
+                dest_names.and_then(|names| names.get(i)).cloned().flatten(),
+            )
+        })
+        .collect();
+
+    // シェルで指せない名前は**渡す前に**外す（渡すと隣の項目を掴む。関数のドキュメント参照）。
+    let (addressable, unaddressable): (Vec<NamedSrc>, Vec<NamedSrc>) = named_srcs
+        .into_iter()
+        .partition(|(p, _)| !win32_path::has_shell_unaddressable_component(p));
+    let unaddressable: Vec<PathBuf> = unaddressable.into_iter().map(|(p, _)| p).collect();
 
     // **投入時のトップレベル項目**（#1904）。`expand_colliding_folders` が降りたあとの
     // `intended` は葉に置き換わっているので、一覧の項目をどのトップレベルへ結び付けるかは
@@ -531,10 +572,15 @@ fn transfer_items(
     // src_key は move で出所が消える前に長形化しておく（捕捉側の src も長形のため一致する）。
     let intended: Vec<IntendedItem> = addressable
         .iter()
-        .map(|src| {
-            let intended_dest = match src.file_name() {
+        .map(|(src, copy_name)| {
+            // 想定宛先は**改名後の名前**で組む（#1479）。ここを出所の名前のままにすると、
+            // 上書き判定・捕捉漏れのフォールバック・突き合わせのキーが揃って別の項目を指す。
+            let intended_dest = match copy_name {
                 Some(name) => dest.join(name),
-                None => dest.clone(),
+                None => match src.file_name() {
+                    Some(name) => dest.join(name),
+                    None => dest.clone(),
+                },
             };
             let pre_existed = intended_dest.exists();
             IntendedItem {
@@ -544,6 +590,7 @@ fn transfer_items(
                 intended_dest,
                 dest_dir: dest.clone(),
                 pre_existed,
+                copy_name: copy_name.clone(),
             }
         })
         .collect();
@@ -714,12 +761,23 @@ fn transfer_items(
                     // 実体が消えた等の実行時の理由。
                     Err(e) => Some(("解決できない", e.code())),
                     Ok(src_item) => {
+                        // 宛先で名乗る名前（#1479）。`None` なら `PCWSTR::null()` ＝ 出所の
+                        // 名前のまま置く（シェルの既定）。**バッファはこの呼び出しより長生き
+                        // させる**——一時値のポインタを渡すと解放済みを読む。
+                        let copy_name_wide = item
+                            .copy_name
+                            .as_deref()
+                            .map(|name| to_wide(std::ffi::OsStr::new(name)));
+                        let copy_name = copy_name_wide
+                            .as_ref()
+                            .map(|w| PCWSTR(w.as_ptr()))
+                            .unwrap_or_else(PCWSTR::null);
                         let queue_result = match mode {
                             TransferMode::Copy => {
-                                file_op.CopyItem(&src_item, &dst_item, None, None)
+                                file_op.CopyItem(&src_item, &dst_item, copy_name, None)
                             }
                             TransferMode::Move => {
-                                file_op.MoveItem(&src_item, &dst_item, None, None)
+                                file_op.MoveItem(&src_item, &dst_item, copy_name, None)
                             }
                         };
                         match queue_result {
@@ -1241,6 +1299,7 @@ mod tests {
             src,
             intended_dest,
             pre_existed,
+            copy_name: None,
         }
     }
 

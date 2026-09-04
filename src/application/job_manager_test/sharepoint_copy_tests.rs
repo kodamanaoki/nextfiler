@@ -46,6 +46,7 @@ fn run_sp_copy(
     let (_outcomes, _unfinished, result) = cross_fs_copy_items(
         srcs,
         None,
+        None,
         src_fs,
         dest_dir,
         dest_fs,
@@ -200,6 +201,7 @@ fn test_cross_fs_copy_cancellation() {
     let (_outcomes, _unfinished, result) = cross_fs_copy_items(
         vec![src_file],
         None,
+        None,
         src_fs,
         dest_dir,
         dest_fs,
@@ -252,6 +254,7 @@ fn test_cross_fs_copy_progress_callbacks() {
     let mut conflict = ConflictResolver::new(&ui, false);
     let (_outcomes, _unfinished, result) = cross_fs_copy_items(
         vec![src_file],
+        None,
         None,
         src_fs,
         dest_dir,

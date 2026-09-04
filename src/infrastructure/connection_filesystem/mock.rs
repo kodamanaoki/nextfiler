@@ -304,10 +304,14 @@ impl ConnectionProvider for MockConnectionProvider {
         session: &Self::Session,
         src: &Path,
         dest_parent: &Path,
+        new_name: Option<&str>,
     ) -> Result<(), AppError> {
         Self::check_alive(session)?;
         let sk = key(src);
-        let dk = join_key(&key(dest_parent), &base_name(&sk));
+        let name = new_name
+            .map(str::to_string)
+            .unwrap_or_else(|| base_name(&sk));
+        let dk = join_key(&key(dest_parent), &name);
         let mut tree = self.remote.tree.lock().unwrap();
         let entry = tree.remove(&sk).ok_or(AppError::PathNotFound(sk))?;
         tree.insert(dk, entry);

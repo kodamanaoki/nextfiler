@@ -347,6 +347,7 @@ impl WritableFileSystem for LocalFileSystem {
         &self,
         srcs: &[PathBuf],
         _names: Option<&[String]>,
+        dest_names: Option<&[Option<String>]>,
         dest: &Path,
         owner: Option<isize>,
         // 上書きの選択そのものは Win32 IFileOperation が自前の競合 UI で行うため delegate は
@@ -359,6 +360,7 @@ impl WritableFileSystem for LocalFileSystem {
     ) -> Result<Vec<TransferDest>, AppError> {
         let (outcome, result) = copy_items_with_logging(
             srcs,
+            dest_names,
             dest,
             owner,
             progress_callback,
@@ -379,6 +381,7 @@ impl WritableFileSystem for LocalFileSystem {
         &self,
         srcs: &[PathBuf],
         _names: Option<&[String]>,
+        dest_names: Option<&[Option<String>]>,
         dest: &Path,
         owner: Option<isize>,
         conflict: &mut crate::domain::job_ui::ConflictResolver,
@@ -387,6 +390,7 @@ impl WritableFileSystem for LocalFileSystem {
     ) -> (NativeCopyOutcome, Result<(), AppError>) {
         copy_items_with_logging(
             srcs,
+            dest_names,
             dest,
             owner,
             progress_callback,
@@ -399,6 +403,7 @@ impl WritableFileSystem for LocalFileSystem {
         &self,
         srcs: &[PathBuf],
         _names: Option<&[String]>,
+        dest_names: Option<&[Option<String>]>,
         dest: &Path,
         owner: Option<isize>,
         conflict: &mut crate::domain::job_ui::ConflictResolver,
@@ -407,6 +412,7 @@ impl WritableFileSystem for LocalFileSystem {
     ) -> Result<Vec<TransferDest>, AppError> {
         let (outcome, result) = move_items_with_logging(
             srcs,
+            dest_names,
             dest,
             owner,
             progress_callback,
@@ -423,6 +429,7 @@ impl WritableFileSystem for LocalFileSystem {
         &self,
         srcs: &[PathBuf],
         _names: Option<&[String]>,
+        dest_names: Option<&[Option<String>]>,
         dest: &Path,
         owner: Option<isize>,
         conflict: &mut crate::domain::job_ui::ConflictResolver,
@@ -431,6 +438,7 @@ impl WritableFileSystem for LocalFileSystem {
     ) -> (NativeCopyOutcome, Result<(), AppError>) {
         move_items_with_logging(
             srcs,
+            dest_names,
             dest,
             owner,
             progress_callback,
@@ -619,6 +627,7 @@ fn delete_items_permanently_with_logging(
 
 fn copy_items_with_logging(
     srcs: &[PathBuf],
+    dest_names: Option<&[Option<String>]>,
     dest: &Path,
     owner: Option<isize>,
     progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
@@ -632,6 +641,7 @@ fn copy_items_with_logging(
     );
     let (outcome, result) = transfer::copy_items_partial(
         srcs,
+        dest_names,
         dest,
         owner,
         progress_callback,
@@ -652,6 +662,7 @@ fn copy_items_with_logging(
 
 fn move_items_with_logging(
     srcs: &[PathBuf],
+    dest_names: Option<&[Option<String>]>,
     dest: &Path,
     owner: Option<isize>,
     progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
@@ -665,6 +676,7 @@ fn move_items_with_logging(
     );
     let (outcome, result) = transfer::move_items_partial(
         srcs,
+        dest_names,
         dest,
         owner,
         progress_callback,

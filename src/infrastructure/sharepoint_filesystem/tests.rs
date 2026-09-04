@@ -410,6 +410,7 @@ fn test_move_items_progress_callback() {
     fs.move_items(
         &[src1, src2],
         None,
+        None,
         dest,
         None,
         &mut conflict,
@@ -440,6 +441,7 @@ fn test_move_items_cancellation() {
     let mut conflict = ConflictResolver::new(&noop, true);
     let result = fs.move_items(
         &[src1, src2],
+        None,
         None,
         dest,
         None,
@@ -1066,10 +1068,16 @@ fn test_copy_items_without_conflict_omits_conflict_behavior() {
     let ui =
         crate::tests::mocks::FixedChoiceDelegate(crate::domain::job_ui::OverwriteChoice::Overwrite);
     let mut conflict = ConflictResolver::new(&ui, false);
-    let res =
-        fs.as_writable()
-            .unwrap()
-            .copy_items(&[src], None, dest, None, &mut conflict, None, None);
+    let res = fs.as_writable().unwrap().copy_items(
+        &[src],
+        None,
+        None,
+        dest,
+        None,
+        &mut conflict,
+        None,
+        None,
+    );
 
     assert!(res.is_ok(), "copy failed: {:?}", res);
     mock_copy.assert();
@@ -1107,10 +1115,16 @@ fn test_copy_items_with_overwrite_sends_conflict_behavior() {
     let ui =
         crate::tests::mocks::FixedChoiceDelegate(crate::domain::job_ui::OverwriteChoice::Overwrite);
     let mut conflict = ConflictResolver::new(&ui, false);
-    let res =
-        fs.as_writable()
-            .unwrap()
-            .copy_items(&[src], None, dest, None, &mut conflict, None, None);
+    let res = fs.as_writable().unwrap().copy_items(
+        &[src],
+        None,
+        None,
+        dest,
+        None,
+        &mut conflict,
+        None,
+        None,
+    );
 
     assert!(res.is_ok(), "copy failed: {:?}", res);
     mock_copy.assert();
@@ -1170,10 +1184,16 @@ fn test_copy_items_keep_both_sends_the_resolved_name() {
     let ui =
         crate::tests::mocks::FixedChoiceDelegate(crate::domain::job_ui::OverwriteChoice::KeepBoth);
     let mut conflict = ConflictResolver::new(&ui, false);
-    let res =
-        fs.as_writable()
-            .unwrap()
-            .copy_items(&[src], None, dest, None, &mut conflict, None, None);
+    let res = fs.as_writable().unwrap().copy_items(
+        &[src],
+        None,
+        None,
+        dest,
+        None,
+        &mut conflict,
+        None,
+        None,
+    );
 
     assert!(res.is_ok(), "copy failed: {:?}", res);
     mock_copy.assert();
@@ -1230,10 +1250,16 @@ fn test_move_items_keep_both_sends_the_resolved_name() {
     let ui =
         crate::tests::mocks::FixedChoiceDelegate(crate::domain::job_ui::OverwriteChoice::KeepBoth);
     let mut conflict = ConflictResolver::new(&ui, false);
-    let res =
-        fs.as_writable()
-            .unwrap()
-            .move_items(&[src], None, dest, None, &mut conflict, None, None);
+    let res = fs.as_writable().unwrap().move_items(
+        &[src],
+        None,
+        None,
+        dest,
+        None,
+        &mut conflict,
+        None,
+        None,
+    );
 
     assert!(res.is_ok(), "move failed: {:?}", res);
     mock_move.assert();
@@ -1265,10 +1291,16 @@ fn test_copy_items_folder_conflict_is_overwrite_unsupported() {
     let ui =
         crate::tests::mocks::FixedChoiceDelegate(crate::domain::job_ui::OverwriteChoice::Overwrite);
     let mut conflict = ConflictResolver::new(&ui, false);
-    let res =
-        fs.as_writable()
-            .unwrap()
-            .copy_items(&[src], None, dest, None, &mut conflict, None, None);
+    let res = fs.as_writable().unwrap().copy_items(
+        &[src],
+        None,
+        None,
+        dest,
+        None,
+        &mut conflict,
+        None,
+        None,
+    );
 
     match res {
         Err(AppError::OverwriteUnsupported(name)) => assert_eq!(name, "sub"),
@@ -1377,10 +1409,16 @@ fn test_move_items_without_conflict_omits_conflict_behavior() {
     let ui =
         crate::tests::mocks::FixedChoiceDelegate(crate::domain::job_ui::OverwriteChoice::Overwrite);
     let mut conflict = ConflictResolver::new(&ui, false);
-    let res =
-        fs.as_writable()
-            .unwrap()
-            .move_items(&[src], None, dest, None, &mut conflict, None, None);
+    let res = fs.as_writable().unwrap().move_items(
+        &[src],
+        None,
+        None,
+        dest,
+        None,
+        &mut conflict,
+        None,
+        None,
+    );
 
     assert!(res.is_ok(), "move failed: {:?}", res);
     mock_move.assert();
@@ -1420,10 +1458,16 @@ fn test_move_items_with_overwrite_sends_conflict_behavior() {
     let ui =
         crate::tests::mocks::FixedChoiceDelegate(crate::domain::job_ui::OverwriteChoice::Overwrite);
     let mut conflict = ConflictResolver::new(&ui, false);
-    let res =
-        fs.as_writable()
-            .unwrap()
-            .move_items(&[src], None, dest, None, &mut conflict, None, None);
+    let res = fs.as_writable().unwrap().move_items(
+        &[src],
+        None,
+        None,
+        dest,
+        None,
+        &mut conflict,
+        None,
+        None,
+    );
 
     assert!(res.is_ok(), "move failed: {:?}", res);
     mock_move.assert();
@@ -1462,10 +1506,16 @@ fn test_move_items_folder_conflict_is_overwrite_unsupported() {
     let ui =
         crate::tests::mocks::FixedChoiceDelegate(crate::domain::job_ui::OverwriteChoice::Overwrite);
     let mut conflict = ConflictResolver::new(&ui, false);
-    let res =
-        fs.as_writable()
-            .unwrap()
-            .move_items(&[src], None, dest, None, &mut conflict, None, None);
+    let res = fs.as_writable().unwrap().move_items(
+        &[src],
+        None,
+        None,
+        dest,
+        None,
+        &mut conflict,
+        None,
+        None,
+    );
 
     match res {
         Err(AppError::OverwriteUnsupported(name)) => assert_eq!(name, "sub"),

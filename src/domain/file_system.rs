@@ -1229,15 +1229,26 @@ pub fn split_delete_result(
     }
 }
 
-/// 転送した項目を宛先のどこへ置くか（#1645）。
+/// 転送した項目を宛先のどこへ置くか（#1645 / #1479）。
 ///
 /// 選択を [`TransferSource`] へ組み立てるときに 1 回だけ効き、以降はジョブ層が
-/// [`TransferSource::rel_dir`] だけを見る。
+/// [`TransferSource::rel_dir`] と [`TransferSource::dest_name`] だけを見る。
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum TransferPlacement {
     /// 宛先ディレクトリの直下へ置く（従来の配置）。
     #[default]
     Flat,
+    /// 一覧が載せた所在（[`FileItem::relative_dir`]）を**名前へ畳んで**宛先の直下へ置く
+    /// （集中複写 / 集中移動。あふw 相当。#1479）。
+    ///
+    /// [`KeepFolders`](Self::KeepFolders) と対の向きで、**収集は同じ・配置だけが違う**。
+    /// あちらは所在をサブフォルダーとして切り、こちらは所在を区切り文字で連結して名前の頭に
+    /// 付ける（`2024\a.txt` → `2024_a.txt`）。散在した項目を 1 か所へ集めつつ、由来の階層を
+    /// 名前として残し、別フォルダーの同名ファイル同士が衝突しないようにする。
+    ///
+    /// 所在を載せていない一覧（通常のフォルダー・`pinned://`）では [`Flat`](Self::Flat) と
+    /// 同じ結果になる。区切り文字は設定で変えられる（`Config::flatten_separator`）。
+    Flatten,
     /// 一覧が載せた所在（[`FileItem::relative_dir`]）を宛先の下に再現する
     /// （階層再現コピー / 移動。PPx `-keepdir` 相当）。
     ///
@@ -1271,6 +1282,11 @@ pub enum TransferPlacement {
 /// （従来の平坦な配置）。階層再現コピー（PPx `-keepdir` 相当）だけがここを埋める。
 /// ジョブ側は `(出所 FS, rel_dir)` で束ね直し、グループごとに `dest/rel_dir` を作ってから
 /// 既存の一括転送へ渡す。
+///
+/// # 宛先で名乗る名前（#1479）
+///
+/// `dest_name` は宛先に置くときの名前で、`None` なら出所の名前のまま（従来）。集中複写 /
+/// 集中移動（[`TransferPlacement::Flatten`]）だけがここを埋める。
 #[derive(Clone)]
 pub struct TransferSource {
     pub path: PathBuf,
@@ -1282,6 +1298,12 @@ pub struct TransferSource {
     /// を満たす実名でなければならない。作るのは [`Self::with_rel_dir`] だけにしてあり、
     /// そこで満たさない綴りを落とす。
     pub rel_dir: Vec<String>,
+    /// 宛先で名乗る名前（#1479）。`None` ＝ 出所の名前のまま。
+    ///
+    /// [`is_plain_child_name`](crate::domain::fs_boundary_path::is_plain_child_name) を満たす
+    /// 実名でなければならない。作るのは [`Self::with_flattened_name`] だけにしてあり、そこで
+    /// 満たさない綴りを落とす（[`rel_dir`](Self::rel_dir) と同じ構え）。
+    pub dest_name: Option<String>,
 }
 
 impl TransferSource {
@@ -1311,6 +1333,7 @@ impl TransferSource {
                     name,
                     fs: fs.clone(),
                     rel_dir: Vec::new(),
+                    dest_name: None,
                 }
             })
             .collect()
@@ -1341,6 +1364,31 @@ impl TransferSource {
     /// そこへ `with_rel_dir` を通す形にはできない。
     pub fn with_rel_segments(mut self, rel_dir: Vec<String>) -> Self {
         self.rel_dir = rel_dir;
+        self
+    }
+
+    /// 一覧が載せた所在（[`FileItem::relative_dir`]）を**名前へ畳んで**載せる（#1479）。
+    /// `None`（所在なし）や畳めない所在なら出所の名前のまま。
+    ///
+    /// 名前は [`Self::name`] ではなく引数の `name` から組む——[`Self::name`] は進捗ダイアログ用の
+    /// 表示名で、フラット id の FS では実名と一致しない保証が無い。呼び出し側が一覧の項目名を
+    /// 渡す。
+    ///
+    /// 判断の実体は [`flatten_name`]。
+    pub fn with_flattened_name(
+        mut self,
+        rel: Option<&RelativeLocation>,
+        name: &str,
+        separator: char,
+    ) -> Self {
+        self.dest_name = rel.and_then(|rel| flatten_name(rel, name, separator));
+        self
+    }
+
+    /// **検証済みの**宛先名をそのまま写す（#1479）。使うのは Undo/Redo が記録から前向き転送を
+    /// 組み直す経路だけで、理由は [`Self::with_rel_segments`] と同じ。
+    pub fn with_dest_name(mut self, dest_name: Option<String>) -> Self {
+        self.dest_name = dest_name;
         self
     }
 
@@ -1380,6 +1428,81 @@ fn placement_segments(rel: &RelativeLocation) -> Vec<String> {
         return Vec::new();
     }
     rel.segments().iter().map(|s| s.to_string()).collect()
+}
+
+/// `srcs` の `index` 番目が**宛先で名乗る名前**を返す（#1479）。
+///
+/// `dest_names` を受け取る FS 実装が「この項目は改名するのか」を決める唯一の場所。列ごと
+/// `None`（改名しない呼び出し）・要素ごと `None`（この項目は出所の名前のまま）・範囲外
+/// （呼び出し元が短い列を渡した）のいずれも `fallback` へ倒す。
+///
+/// **各実装が `get` と 2 段の `Option` を書き下ろさない**ためにここへ出してある——同じ 3 分岐を
+/// 6 つの FS で書くと、1 つだけ範囲外を `panic` にする実装が混ざる。
+pub fn dest_name_at(dest_names: Option<&[Option<String>]>, index: usize, fallback: &str) -> String {
+    dest_names
+        .and_then(|names| names.get(index))
+        .and_then(|name| name.clone())
+        .unwrap_or_else(|| fallback.to_string())
+}
+
+/// [`dest_name_at`] の「**付け直す名前**」版（#1479）。出所と同じ名前なら `None`。
+///
+/// `new_name: Option<&str>`（`None` ＝ 名前を変えない要求）という形で改名を受ける provider
+/// 経路——クラウドの `copy_one` / `move_one`、WebDAV の `Destination`、S3 のキー——はこちらを
+/// 使う。「両方残す」の別名（衝突解決）と同じ引数へ合流するので、**先に衝突解決の別名を見て、
+/// 無いときだけこちらへ倒す**こと。
+pub fn dest_rename_at(
+    dest_names: Option<&[Option<String>]>,
+    index: usize,
+    source_name: &str,
+) -> Option<String> {
+    dest_names
+        .and_then(|names| names.get(index))
+        .and_then(|name| name.as_deref())
+        .filter(|name| *name != source_name)
+        .map(str::to_string)
+}
+
+/// 所在を名前の頭へ畳んだ宛先名を組む（[`TransferSource::with_flattened_name`] の実体、#1479）。
+///
+/// `2024\Q1` に在る `a.txt` は、区切りが `_` なら `2024_Q1_a.txt` になる。畳めないときは
+/// `None` ＝ 出所の名前のまま。
+///
+/// # 組むのはセグメント列から
+///
+/// [`RelativeLocation::display`] を使わない。あちらは FS ごとの区切りで連結した**表示用**の値
+/// で、名前に区切りを置ける FS（Google Drive）では `2024/Q1` という 1 つのフォルダーが 2 段に
+/// 見える（#1772 / #1645 レビュー P2）。セグメント列が正。
+///
+/// # 畳まない 3 つの場合
+///
+/// 1. **絶対所在**（[`RelativeLocation::root`] を持つ。タグ集約 `tag://{id}`, #1772）。
+///    ドライブレターやサーバー URL を名前の頭に付けても意味が無い。[`placement_segments`] が
+///    階層再現で落とすのと同じ判断で、**同じ理由なので同じ場所では書かない**——あちらは
+///    セグメント列を返す関数で、こちらは名前を組む関数。
+/// 2. **所在が空**（起点直下）。畳むものが無いので出所の名前のまま。
+/// 3. **組んだ名前が宛先で実名にならない**。区切り文字自体が `/` `\` `:` だった場合と、
+///    セグメントや名前にそれらを含む FS から来た場合がここで落ちる。半端に整形して**別の
+///    場所へ書く**より、従来どおりの名前へ倒して衝突を上書き確認へ委ねるほうが安全側
+///    （[`TransferSource::with_rel_dir`] と同じ構え）。
+fn flatten_name(rel: &RelativeLocation, name: &str, separator: char) -> Option<String> {
+    if rel.root().is_some() || rel.segments().is_empty() {
+        return None;
+    }
+    let mut flattened = String::new();
+    for segment in rel.segments() {
+        flattened.push_str(segment);
+        flattened.push(separator);
+    }
+    flattened.push_str(name);
+    if !crate::domain::fs_boundary_path::is_plain_child_name(&flattened) {
+        log::warn!(
+            "所在 {:?} と名前 {name:?} を区切り {separator:?} で畳むと宛先で実名にならないため出所の名前のまま置く",
+            rel.display()
+        );
+        return None;
+    }
+    Some(flattened)
 }
 
 impl std::fmt::Debug for TransferSource {
@@ -1867,6 +1990,14 @@ pub trait WritableFileSystem: Send + Sync {
     ///
     /// `names` は `srcs` と同順の表示名。意味は [`delete_items`](Self::delete_items) と同じ（#467）。
     ///
+    /// `dest_names` は `srcs` と同順の**宛先で名乗る名前**（#1479）。`None`（列ごと / 要素ごとの
+    /// どちらでも）なら出所の名前のまま置く＝従来の挙動。集中複写 / 集中移動
+    /// （[`TransferPlacement::Flatten`]）だけがここを埋める。各要素は
+    /// [`is_plain_child_name`](crate::domain::fs_boundary_path::is_plain_child_name) を満たす実名
+    /// であることが保証されている（[`TransferSource::with_flattened_name`] が落とす）。
+    ///
+    /// **改名して置くのはトップレベル項目だけ**。フォルダーを渡したときに中身の名前は変わらない。
+    ///
     /// コピーしたトップレベル項目ごとに実宛先と上書き有無（[`TransferDest`]）を返す。Undo 基盤が
     /// この結果から逆操作（宛先の削除）を構築する（#560）。競合（同名宛先）は OS のネイティブ確認
     /// （置換/スキップ/比較）とフォルダーマージに委ねる（Explorer 準拠, #576）。実宛先を捕捉できない
@@ -1876,6 +2007,7 @@ pub trait WritableFileSystem: Send + Sync {
         &self,
         srcs: &[PathBuf],
         names: Option<&[String]>,
+        dest_names: Option<&[Option<String>]>,
         dest: &Path,
         owner: Option<isize>,
         conflict: &mut crate::domain::job_ui::ConflictResolver,
@@ -1891,6 +2023,7 @@ pub trait WritableFileSystem: Send + Sync {
         &self,
         srcs: &[PathBuf],
         names: Option<&[String]>,
+        dest_names: Option<&[Option<String>]>,
         dest: &Path,
         owner: Option<isize>,
         conflict: &mut crate::domain::job_ui::ConflictResolver,
@@ -1918,6 +2051,7 @@ pub trait WritableFileSystem: Send + Sync {
         &self,
         srcs: &[PathBuf],
         names: Option<&[String]>,
+        dest_names: Option<&[Option<String>]>,
         dest: &Path,
         owner: Option<isize>,
         conflict: &mut crate::domain::job_ui::ConflictResolver,
@@ -1927,6 +2061,7 @@ pub trait WritableFileSystem: Send + Sync {
         let (dests, result) = split_transfer_result(self.copy_items(
             srcs,
             names,
+            dest_names,
             dest,
             owner,
             conflict,
@@ -1951,6 +2086,7 @@ pub trait WritableFileSystem: Send + Sync {
         &self,
         srcs: &[PathBuf],
         names: Option<&[String]>,
+        dest_names: Option<&[Option<String>]>,
         dest: &Path,
         owner: Option<isize>,
         conflict: &mut crate::domain::job_ui::ConflictResolver,
@@ -1960,6 +2096,7 @@ pub trait WritableFileSystem: Send + Sync {
         let (dests, result) = split_transfer_result(self.move_items(
             srcs,
             names,
+            dest_names,
             dest,
             owner,
             conflict,

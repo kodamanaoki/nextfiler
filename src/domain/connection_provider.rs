@@ -239,16 +239,20 @@ pub trait ConnectionProvider: Send + Sync + 'static {
         Err(AppError::Unsupported)
     }
 
-    /// 単一項目を `dest_parent` 配下へ移動する。
+    /// 単一項目を `dest_parent` 配下へ移動する（`new_name` があれば改名）。
     ///
     /// POSIX `rename` を持つ SFTP は別ディレクトリへの移動をサーバーサイドで行える。既定は
     /// [`AppError::Unsupported`]（[`supports_native_transfer`](Self::supports_native_transfer)
     /// を `false` にすればクロス FS の copy+delete へフォールバックする）。
+    ///
+    /// `new_name` は [`copy_one`](Self::copy_one) と同じ意味（#1479）。**片方だけに持たせない**
+    /// ——集中複写だけ名前が畳まれて集中移動は畳まれない、という割れ方をする。
     fn move_one(
         &self,
         _session: &Self::Session,
         _src: &Path,
         _dest_parent: &Path,
+        _new_name: Option<&str>,
     ) -> Result<(), AppError> {
         Err(AppError::Unsupported)
     }

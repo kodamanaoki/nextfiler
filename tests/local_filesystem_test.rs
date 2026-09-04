@@ -48,6 +48,7 @@ fn public_api_drives_local_filesystem_round_trip() {
     fs.copy_items(
         std::slice::from_ref(&file_path),
         None,
+        None,
         &dest_dir,
         None,
         &mut conflict,

@@ -103,6 +103,11 @@ define_menu_ids! {
     IDM_EDIT_COPY_KEEP_FOLDERS;
     /// 階層再現移動（#1645）。[`IDM_EDIT_COPY_KEEP_FOLDERS`] の移動版。
     IDM_EDIT_MOVE_KEEP_FOLDERS;
+    /// 集中複写（#1479）。選択項目を、一覧が載せた所在を名前へ畳んで宛先の直下へ運ぶ。
+    /// [`IDM_EDIT_COPY_KEEP_FOLDERS`] と対の向きで、収集は同じ・配置だけが違う。
+    IDM_EDIT_COPY_FLATTEN;
+    /// 集中移動（#1479）。[`IDM_EDIT_COPY_FLATTEN`] の移動版。
+    IDM_EDIT_MOVE_FLATTEN;
     IDM_EDIT_DELETE;
     /// ごみ箱を経由しない恒久削除（#862、`Shift+Delete` / `Shift+D`）。Undo 対象外。
     IDM_EDIT_DELETE_PERMANENT;

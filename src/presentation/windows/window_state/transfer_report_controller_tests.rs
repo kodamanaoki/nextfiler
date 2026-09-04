@@ -12,6 +12,7 @@ fn fs() -> Arc<dyn FileSystem> {
 fn top(path: &str) -> TransferSource {
     let path = PathBuf::from(path);
     TransferSource {
+        dest_name: None,
         name: path.file_name().unwrap().to_string_lossy().into_owned(),
         path,
         fs: fs(),

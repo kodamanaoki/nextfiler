@@ -1,0 +1,352 @@
+//! 集中複写 / 集中移動（#1479）の検証。
+//!
+//! 階層再現（#1645, [`keep_folders_tests`]）と**対の向き**——収集は同じで、所在をサブフォルダー
+//! へ切る代わりに**名前の頭へ畳む**。したがって見るところも対になる:
+//!
+//! - 名前の組み立て（[`TransferSource::with_flattened_name`]）——畳む / 畳まないの境目。
+//! - グループ分けは**割れない**（`rel_dir` を使わないので宛先は 1 つ）。
+//! - FS 境界へ**宛先名が届く**こと。ここを見ないと、名前を組む側だけが正しくて誰も使って
+//!   いない、という壊れ方に気付けない。
+//!
+//! [`keep_folders_tests`]: super::keep_folders_tests
+
+use super::super::jobs::group_transfer_items;
+use super::super::{CopyJob, FileJob, JobContext, MoveJob, TransferUndoInfo};
+use crate::domain::error::AppError;
+use crate::domain::file_system::{FileSystem, ProgressInfo, RelativeLocation, TransferSource};
+use crate::domain::job_ui::{JobUiDelegate, OverwriteChoice};
+use crate::tests::mocks::{CallLog, FixedChoiceDelegate, MockFileSystem};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+
+/// 既定の区切り（`_`）。設定を通した解釈は `domain::config` 側で見る。
+const SEP: char = crate::domain::file_name::DEFAULT_FLATTEN_SEPARATOR;
+
+fn mock_fs() -> Arc<dyn FileSystem> {
+    Arc::new(MockFileSystem::new(vec![]))
+}
+
+/// 一覧が載せた所在。ローカル検索の区切り（`\`）で書く。空文字は「所在なし」。
+fn rel(joined: &str) -> Option<RelativeLocation> {
+    RelativeLocation::from_joined(joined, '\\')
+}
+
+/// `(パス, 所在)` から、全項目が同一 FS の**集中複写用**の項目列を作る。
+fn srcs(items: &[(&str, &str)], fs: &Arc<dyn FileSystem>) -> Vec<TransferSource> {
+    items
+        .iter()
+        .map(|(path, joined)| {
+            let name = Path::new(path)
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+            TransferSource::all_from(vec![PathBuf::from(path)], vec![name.clone()], fs)
+                .remove(0)
+                .with_flattened_name(rel(joined).as_ref(), &name, SEP)
+        })
+        .collect()
+}
+
+/// ジョブを 1 件実行する（進捗 no-op・キャンセル無し・上書きは常に「上書き」）。
+fn run_job(job: impl FileJob) -> Result<(), AppError> {
+    run_job_capture(job).0
+}
+
+/// ジョブを実行し、結果と捕捉した `transfer_undo`（#560）の両方を返す。
+fn run_job_capture(job: impl FileJob) -> (Result<(), AppError>, Option<TransferUndoInfo>) {
+    let progress = |_: ProgressInfo| {};
+    let cancel = AtomicBool::new(false);
+    let ui = FixedChoiceDelegate(OverwriteChoice::Overwrite);
+    let ctx = JobContext {
+        job_id: crate::application::job_manager::JobId::from_raw(0),
+        progress: &progress,
+        cancellation_token: &cancel,
+        ui: &ui as &dyn JobUiDelegate,
+        transfer_undo: std::cell::RefCell::new(None),
+        transfer_report: std::cell::RefCell::new(None),
+    };
+    let res = job.execute(&ctx);
+    let undo = ctx.transfer_undo.borrow_mut().take();
+    (res, undo)
+}
+
+/// `fs` が転送で受け取った宛先名の列（呼び出しごとに 1 本）。
+fn dest_names(fs: &MockFileSystem) -> Vec<Vec<Option<String>>> {
+    fs.transfer_dest_names.lock().unwrap().clone()
+}
+
+/// `fs` に記録された `CopyItems` の `(元パス列, 宛先)` 列。
+fn copied(fs: &MockFileSystem) -> Vec<(Vec<PathBuf>, PathBuf)> {
+    fs.calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|c| match c {
+            CallLog::CopyItems(srcs, dest) => Some((srcs.clone(), dest.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+// ---- 名前の組み立て（TransferSource::with_flattened_name）----
+
+/// 所在のセグメントが区切りで連結され、名前の頭に付く。
+#[test]
+fn the_location_segments_are_folded_into_the_name() {
+    let fs = mock_fs();
+    assert_eq!(
+        srcs(&[("C:\\proj\\src\\a\\x.rs", "src\\a")], &fs)[0].dest_name,
+        Some("src_a_x.rs".to_string())
+    );
+}
+
+/// 所在が無い項目（通常のフォルダー・`pinned://`・ツリー）は**出所の名前のまま**。
+///
+/// 通常のフォルダー一覧で集中複写を実行しても素のコピーと同じ結果になる、という仕様が
+/// ここで決まる。
+#[test]
+fn the_name_is_untouched_without_a_location() {
+    let fs = mock_fs();
+    assert_eq!(srcs(&[("C:\\proj\\x.rs", "")], &fs)[0].dest_name, None);
+}
+
+/// 区切り文字は差し替えられる（設定 `file_operations.flatten_separator`, #1479）。
+#[test]
+fn the_separator_is_configurable() {
+    let fs = mock_fs();
+    let source = TransferSource::all_from(
+        vec![PathBuf::from("C:\\proj\\src\\a\\x.rs")],
+        vec!["x.rs".to_string()],
+        &fs,
+    )
+    .remove(0)
+    .with_flattened_name(rel("src\\a").as_ref(), "x.rs", '-');
+    assert_eq!(source.dest_name, Some("src-a-x.rs".to_string()));
+}
+
+/// **絶対所在は畳まない**（#1772）。タグ集約（`tag://{id}`）の所在は起点を持たないので、
+/// ドライブレターやサーバー URL が名前の頭に付いてしまう。
+///
+/// 判定は [`RelativeLocation::root`] の有無で、**「`C:` が実名にならないこと」に頼らない**
+/// ——`root` をセグメントの外へ移した時点で、残りは `work` / `docs` という実名として通る
+/// （#1757 の「ガードとして効いていたのが偶然なら、形を変えた時点でその偶然は消える」）。
+#[test]
+fn an_absolute_location_is_never_folded() {
+    let fs = mock_fs();
+    let cases: Vec<(&str, &str, Vec<&str>)> = vec![
+        ("ドライブルート", "C:\\", vec!["work", "docs"]),
+        (
+            "サーバールート",
+            "sftp://alice@example.com:22/",
+            vec!["home"],
+        ),
+        ("ルート直下（セグメントなし）", "C:\\", Vec::new()),
+    ];
+    for (why, root, segments) in cases {
+        let location = RelativeLocation::absolute(
+            root,
+            segments.iter().map(|s| Arc::from(*s)).collect(),
+            '\\',
+        )
+        .expect("空でない所在");
+        let source =
+            TransferSource::all_from(vec![PathBuf::from("C:\\work\\docs\\x.rs")], Vec::new(), &fs)
+                .remove(0)
+                .with_flattened_name(Some(&location), "x.rs", SEP);
+        assert_eq!(
+            source.dest_name, None,
+            "{why}: 絶対所在は宛先の名前へ畳んでも意味が無い"
+        );
+    }
+}
+
+/// 畳んだ名前が**宛先で実名にならない**なら出所の名前のまま置く。
+///
+/// **セグメントは 1 つずつ渡す**（`RelativeLocation::new` の経路）。ここを `from_joined` で
+/// 組むと、テスト側が検証対象と同じ取り違えをしてしまい、区切り入りの名前を作れない
+/// ——Google Drive はフォルダー名に `/` を置けるので、`2024/Q1` という 1 つのフォルダーが
+/// 所在に現れうる。
+#[test]
+fn a_name_that_would_not_be_a_plain_name_is_left_alone() {
+    let fs = mock_fs();
+    let cases: Vec<(&str, Vec<&str>, char)> = vec![
+        ("名前に / を含む（Google Drive）", vec!["2024/Q1"], SEP),
+        ("名前に \\ を含む", vec!["a\\b"], SEP),
+        ("代替データストリーム", vec!["a:b"], SEP),
+        ("区切り文字そのものが使えない綴り", vec!["src"], '/'),
+    ];
+    for (why, segments, separator) in cases {
+        let location = RelativeLocation::new(segments.iter().map(|s| Arc::from(*s)).collect(), '|')
+            .expect("空でない所在");
+        let source =
+            TransferSource::all_from(vec![PathBuf::from("C:\\proj\\x.rs")], Vec::new(), &fs)
+                .remove(0)
+                .with_flattened_name(Some(&location), "x.rs", separator);
+        assert_eq!(
+            source.dest_name, None,
+            "{why}: 畳むと宛先で名前にできないので出所の名前へ倒すべき"
+        );
+    }
+}
+
+// ---- グループ分け ----
+
+/// 集中複写は**グループを割らない**。所在が違っても宛先は 1 つなので、1 回の転送に束ねる。
+///
+/// 階層再現（#1645）はここが所在ごとに割れる。同じ収集から始まって配置だけが違う 2 つの
+/// コマンドの、ジョブ層での差はこれだけ。
+#[test]
+fn flattening_keeps_every_item_in_one_group() {
+    let fs = mock_fs();
+    let items = srcs(
+        &[
+            ("C:\\proj\\src\\a\\x.rs", "src\\a"),
+            ("C:\\proj\\y.rs", ""),
+            ("C:\\proj\\src\\b\\x.rs", "src\\b"),
+        ],
+        &fs,
+    );
+    let groups = group_transfer_items(&items);
+    assert_eq!(groups.len(), 1, "宛先は 1 つなので束ねる");
+    assert!(groups[0].rel_dir.is_empty(), "サブフォルダーは切らない");
+    assert_eq!(groups[0].items.len(), 3);
+}
+
+// ---- ジョブ全体（FS 境界へ届くか）----
+
+/// コピーは**宛先の直下**へ運び、畳んだ名前を FS 境界まで届ける。
+///
+/// 別フォルダーの同名ファイル 2 件（`src\a\x.rs` と `src\b\x.rs`）が 1 つの宛先へ並んでも
+/// 衝突しないことが本 Issue の目的なので、届いた名前が割れていることを見る。
+#[test]
+fn copy_places_every_item_flat_under_the_destination() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let fs_dyn: Arc<dyn FileSystem> = fs.clone();
+    let job = CopyJob {
+        acl: Default::default(),
+        preserve_dir_timestamps: false,
+        unattended: None,
+        timestamp_tolerance: Default::default(),
+        items: srcs(
+            &[
+                ("C:\\proj\\src\\a\\x.rs", "src\\a"),
+                ("C:\\proj\\src\\b\\x.rs", "src\\b"),
+            ],
+            &fs_dyn,
+        ),
+        dest: PathBuf::from("D:\\out"),
+        dest_fs: fs_dyn.clone(),
+        hwnd: None,
+    };
+    run_job(job).expect("コピーは成功するべき");
+
+    assert_eq!(
+        copied(&fs),
+        vec![(
+            vec![
+                PathBuf::from("C:\\proj\\src\\a\\x.rs"),
+                PathBuf::from("C:\\proj\\src\\b\\x.rs"),
+            ],
+            PathBuf::from("D:\\out"),
+        )],
+        "宛先はサブフォルダーを切らない 1 つ"
+    );
+    assert_eq!(
+        dest_names(&fs),
+        vec![vec![
+            Some("src_a_x.rs".to_string()),
+            Some("src_b_x.rs".to_string()),
+        ]],
+        "畳んだ名前が FS 境界まで届く"
+    );
+}
+
+/// 移動も同じ。**コピーだけ直して移動を忘れる**のが、対の動詞を持つ機能で最もありがちな
+/// 落とし方（#1479 の `move_one` に `new_name` を足した理由でもある）。
+#[test]
+fn move_carries_the_folded_name_too() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let fs_dyn: Arc<dyn FileSystem> = fs.clone();
+    let job = MoveJob {
+        acl: Default::default(),
+        preserve_dir_timestamps: false,
+        unattended: None,
+        timestamp_tolerance: Default::default(),
+        items: srcs(&[("C:\\proj\\src\\a\\x.rs", "src\\a")], &fs_dyn),
+        dest: PathBuf::from("D:\\out"),
+        dest_fs: fs_dyn.clone(),
+        hwnd: None,
+    };
+    run_job(job).expect("移動は成功するべき");
+
+    assert_eq!(
+        dest_names(&fs),
+        vec![vec![Some("src_a_x.rs".to_string())]]
+    );
+}
+
+/// 所在を持たない項目が混ざっても、その項目だけ `None`（出所の名前のまま）で並びは保つ。
+///
+/// **列がずれないこと**がここの主題。1 つずれると、利用者が選んでいない名前で置くことになる。
+#[test]
+fn items_without_a_location_keep_their_slot_in_the_name_list() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let fs_dyn: Arc<dyn FileSystem> = fs.clone();
+    let job = CopyJob {
+        acl: Default::default(),
+        preserve_dir_timestamps: false,
+        unattended: None,
+        timestamp_tolerance: Default::default(),
+        items: srcs(
+            &[
+                ("C:\\proj\\y.rs", ""),
+                ("C:\\proj\\src\\a\\x.rs", "src\\a"),
+                ("C:\\proj\\z.rs", ""),
+            ],
+            &fs_dyn,
+        ),
+        dest: PathBuf::from("D:\\out"),
+        dest_fs: fs_dyn.clone(),
+        hwnd: None,
+    };
+    run_job(job).expect("コピーは成功するべき");
+
+    assert_eq!(
+        dest_names(&fs),
+        vec![vec![None, Some("src_a_x.rs".to_string()), None]]
+    );
+}
+
+/// Undo の材料（[`TransferUndoInfo`]）が指すのは**畳んだあとの宛先**（#560 / #1479）。
+///
+/// 出所の名前で記録すると、取り消しが宛先に無いファイルを消そうとする——あるいは、たまたま
+/// 同名で在った**無関係なファイル**を消す。
+#[test]
+fn the_undo_material_points_at_the_folded_destination() {
+    let fs = Arc::new(MockFileSystem {
+        capture_transfer_dests: true,
+        ..MockFileSystem::new(vec![])
+    });
+    let fs_dyn: Arc<dyn FileSystem> = fs.clone();
+    let job = CopyJob {
+        acl: Default::default(),
+        preserve_dir_timestamps: false,
+        unattended: None,
+        timestamp_tolerance: Default::default(),
+        items: srcs(&[("C:\\proj\\src\\a\\x.rs", "src\\a")], &fs_dyn),
+        dest: PathBuf::from("D:\\out"),
+        dest_fs: fs_dyn.clone(),
+        hwnd: None,
+    };
+    let (result, undo) = run_job_capture(job);
+    result.expect("コピーは成功するべき");
+
+    assert_eq!(
+        undo.expect("実績を返すべき").items,
+        vec![(
+            PathBuf::from("C:\\proj\\src\\a\\x.rs"),
+            PathBuf::from("D:\\out\\src_a_x.rs"),
+        )]
+    );
+}

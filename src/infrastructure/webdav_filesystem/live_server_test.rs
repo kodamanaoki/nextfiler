@@ -310,6 +310,7 @@ fn live_roundtrip_create_upload_copy_move_delete() {
         .copy_items(
             std::slice::from_ref(&file_path),
             None,
+            None,
             &copy_dir,
             None,
             &mut conflict,
@@ -385,6 +386,7 @@ fn live_collection_copy_move_keeps_children() {
         .copy_items(
             std::slice::from_ref(&tree),
             None,
+            None,
             &copy_dest,
             None,
             &mut conflict,
@@ -402,6 +404,7 @@ fn live_collection_copy_move_keeps_children() {
     writable
         .move_items(
             std::slice::from_ref(&tree),
+            None,
             None,
             &move_dest,
             None,
@@ -597,6 +600,7 @@ fn live_copy_conflict_respects_skip_and_overwrite() {
             .copy_items(
                 std::slice::from_ref(&src_file),
                 None,
+                None,
                 &dst_dir,
                 None,
                 &mut conflict,
@@ -618,6 +622,7 @@ fn live_copy_conflict_respects_skip_and_overwrite() {
         writable
             .copy_items(
                 std::slice::from_ref(&src_file),
+                None,
                 None,
                 &dst_dir,
                 None,

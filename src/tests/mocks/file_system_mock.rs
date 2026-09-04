@@ -138,6 +138,13 @@ pub struct MockFileSystem {
     /// 記録しておかないと「同期が承認済みとして転送しているか」をテストで固定できず、
     /// 実機でしか気付けない（承認したはずの上書きで OS ダイアログが出て同期が止まる）。
     pub copy_preapproved: Arc<Mutex<Vec<bool>>>,
+    /// `copy_items` / `move_items` が受け取った**宛先で名乗る名前**の列（#1479）。呼び出し
+    /// 1 回につき 1 本積む（`None` で呼ばれたら空の列）。
+    ///
+    /// [`CallLog`] へ足さずに別の口にしてあるのは、`CallLog::CopyItems` を突き合わせている
+    /// 既存のテストが**改名を渡していないこと**まで主張してしまわないようにするため——
+    /// 集中複写（#1479）と関係の無い経路の期待値を書き換えると、そちらの変異が見えなくなる。
+    pub transfer_dest_names: Arc<Mutex<Vec<Vec<Option<String>>>>>,
     /// `copy_items` / `move_items` が実宛先（[`TransferDest`]）を捕捉して返すか（#1645）。
     ///
     /// 既定は `false`（クラウド相当＝捕捉非対応で空 `Vec`）。`true` にするとローカル FS 相当に
@@ -304,6 +311,7 @@ impl MockFileSystem {
             watchable: false,
             watch_log: Arc::new(Mutex::new(Vec::new())),
             copy_preapproved: Arc::new(Mutex::new(Vec::new())),
+            transfer_dest_names: Arc::new(Mutex::new(Vec::new())),
             capture_transfer_dests: false,
         }
     }
@@ -797,15 +805,39 @@ impl WebOpenableFileSystem for MockFileSystem {
 
 impl MockFileSystem {
     /// 転送の実宛先（#1645）。捕捉すると宣言していなければ空 `Vec`（クラウド相当＝Undo 対象外）。
-    fn transfer_dests(&self, srcs: &[PathBuf], dest: &Path) -> Vec<TransferDest> {
+    /// 転送が受け取った宛先名の列を控える（#1479）。`None` は空の列として積む——
+    /// 「呼ばれたが改名を渡されなかった」と「そもそも呼ばれていない」は別の主張なので、
+    /// 呼ばれた回数だけは必ず 1 本残す。
+    fn record_dest_names(&self, dest_names: Option<&[Option<String>]>) {
+        self.transfer_dest_names.lock().unwrap().push(
+            dest_names
+                .map(<[Option<String>]>::to_vec)
+                .unwrap_or_default(),
+        );
+    }
+
+    /// 実宛先を組む。**`dest_names` が指す名前で置く**（#1479）——本番の FS が改名して置く
+    /// のと同じ結果にしておかないと、Undo が記録する宛先だけがモックでは元の名前になり、
+    /// 集中複写の往復をテストで測れない。
+    fn transfer_dests(
+        &self,
+        srcs: &[PathBuf],
+        dest_names: Option<&[Option<String>]>,
+        dest: &Path,
+    ) -> Vec<TransferDest> {
         if !self.capture_transfer_dests {
             return Vec::new();
         }
         srcs.iter()
-            .map(|src| TransferDest {
+            .enumerate()
+            .map(|(i, src)| TransferDest {
                 dest: crate::domain::fs_boundary_path::join_child(
                     dest,
-                    &src.file_name().unwrap_or_default().to_string_lossy(),
+                    &crate::domain::file_system::dest_name_at(
+                        dest_names,
+                        i,
+                        &src.file_name().unwrap_or_default().to_string_lossy(),
+                    ),
                 ),
                 src: src.clone(),
                 overwrote: false,
@@ -1163,6 +1195,7 @@ impl WritableFileSystem for MockFileSystem {
         &self,
         driver_srcs: &[PathBuf],
         _names: Option<&[String]>,
+        dest_names: Option<&[Option<String>]>,
         dest: &Path,
         _: Option<isize>,
         conflict: &mut crate::domain::job_ui::ConflictResolver,
@@ -1179,6 +1212,7 @@ impl WritableFileSystem for MockFileSystem {
             .lock()
             .unwrap()
             .push(conflict.is_preapproved());
+        self.record_dest_names(dest_names);
         self.calls
             .lock()
             .unwrap()
@@ -1202,13 +1236,14 @@ impl WritableFileSystem for MockFileSystem {
             ));
         }
         report_item_progress(_progress, driver_srcs);
-        Ok(self.transfer_dests(driver_srcs, dest))
+        Ok(self.transfer_dests(driver_srcs, dest_names, dest))
     }
 
     fn move_items(
         &self,
         driver_srcs: &[PathBuf],
         _names: Option<&[String]>,
+        dest_names: Option<&[Option<String>]>,
         dest: &Path,
         _: Option<isize>,
         _conflict: &mut crate::domain::job_ui::ConflictResolver,
@@ -1219,6 +1254,7 @@ impl WritableFileSystem for MockFileSystem {
             return Err(AppError::OperationCancelled);
         }
 
+        self.record_dest_names(dest_names);
         self.calls
             .lock()
             .unwrap()
@@ -1241,7 +1277,7 @@ impl WritableFileSystem for MockFileSystem {
                 "Mock error: move_items".to_string().into(),
             ));
         }
-        Ok(self.transfer_dests(driver_srcs, dest))
+        Ok(self.transfer_dests(driver_srcs, dest_names, dest))
     }
 
     fn duplicate_item(

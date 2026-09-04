@@ -531,6 +531,7 @@ fn test_copy_without_conflict_does_not_ask() {
         .copy_items(
             &[PathBuf::from("/b/a.txt")],
             None,
+            None,
             Path::new("/b/dst"),
             None,
             &mut conflict,
@@ -572,6 +573,7 @@ fn test_copy_conflict_skip_does_not_touch_the_destination() {
         .copy_items(
             &[PathBuf::from("/b/a.txt")],
             None,
+            None,
             Path::new("/b/dst"),
             None,
             &mut conflict,
@@ -612,6 +614,7 @@ fn test_copy_conflict_overwrite_copies_over() {
         .copy_items(
             &[PathBuf::from("/b/a.txt")],
             None,
+            None,
             Path::new("/b/dst"),
             None,
             &mut conflict,
@@ -646,6 +649,7 @@ fn test_copy_conflict_cancel_stops_the_operation() {
         .unwrap()
         .copy_items(
             &[PathBuf::from("/b/a.txt")],
+            None,
             None,
             Path::new("/b/dst"),
             None,
@@ -761,6 +765,7 @@ fn test_destination_probe_failure_stops_the_transfer() {
         .copy_items(
             &[PathBuf::from("/b/a.txt")],
             None,
+            None,
             Path::new("/b/dst"),
             None,
             &mut conflict,
@@ -811,6 +816,7 @@ fn test_move_onto_itself_is_rejected_before_deleting() {
         .move_items(
             &[PathBuf::from("/b/dir/a.txt")],
             None,
+            None,
             Path::new("/b/dir"),
             None,
             &mut conflict,
@@ -854,6 +860,7 @@ fn test_move_a_folder_into_its_own_descendant_is_rejected() {
         .unwrap()
         .move_items(
             &[PathBuf::from("/b/photos")],
+            None,
             None,
             Path::new("/b/photos/2026"),
             None,
@@ -902,6 +909,7 @@ fn test_same_key_in_another_bucket_is_not_self() {
         .unwrap()
         .copy_items(
             &[PathBuf::from("/src/dir/a.txt")],
+            None,
             None,
             Path::new("/dst/dir"),
             None,
