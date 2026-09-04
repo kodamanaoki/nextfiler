@@ -47,7 +47,7 @@ type SelectionTarget = (
 
 /// 選択された 1 項目の `(FS 境界形のパス, 表示名, 一覧が載せた所在)`（#1645）。
 /// 所在は [`FileItem::relative_dir`](crate::domain::FileItem::relative_dir)（#1303）。
-type SelectionEntry = (
+pub(super) type SelectionEntry = (
     PathBuf,
     String,
     Option<crate::domain::file_system::RelativeLocation>,
@@ -2660,15 +2660,20 @@ impl FileOperationController {
     ///   そのピンのサービスが解決できない）。**1 件でも解決できなければ選択全体を拒否する**——
     ///   解決できた分だけ運ぶと、利用者が選んだうちの一部だけが黙って転送される。
     ///
-    /// # 宛先での配置（#1645）
+    /// # 宛先での配置（#1645 / #1479）
     ///
-    /// `placement` が [`TransferPlacement::KeepFolders`] のときだけ、一覧が載せた所在
-    /// （[`FileItem::relative_dir`](crate::domain::FileItem::relative_dir), #1303）を
-    /// [`TransferSource::rel_dir`] へ写す。所在を載せない一覧では空のままで、配置は従来と同じ。
+    /// [`TransferPlacement::Flat`] 以外のときだけ、一覧が載せた所在
+    /// （[`FileItem::relative_dir`](crate::domain::FileItem::relative_dir), #1303）を写す。
+    /// 写し先は配置で変わり、[`KeepFolders`] は [`TransferSource::rel_dir`]（宛先の下に切る
+    /// サブフォルダーの列）へ、[`Flatten`] は [`TransferSource::dest_name`]（区切りで連結して
+    /// 名前の頭へ畳む）へ入る。所在を載せない一覧ではどちらも空のままで、配置は従来と同じ。
     ///
-    /// **横断集約一覧（`tag://{id}`）は所在を載せるが階層再現の対象にしない**（#1318）。
+    /// **横断集約一覧（`tag://{id}`）は所在を載せるがどちらの対象にもしない**（#1318）。
     /// あちらの所在は起点相対ではなく絶対なので、再現するとドライブレターがフォルダー名に
-    /// なってしまう。判定は下の分岐 1 か所で、`placement` をそこで倒す。
+    /// なり、畳めば名前にできない綴りになる。判定は下の分岐 1 か所で、`placement` をそこで倒す。
+    ///
+    /// [`KeepFolders`]: TransferPlacement::KeepFolders
+    /// [`Flatten`]: TransferPlacement::Flatten
     ///
     /// **写すのは最後の 1 か所**（[`Self::apply_placement`]）。ソースの組み立ては 3 経路
     /// （ツリー / 通常の一覧 / 合成一覧）に分かれるので、経路ごとに写すと片方を直したときに
@@ -2697,8 +2702,9 @@ impl FileOperationController {
             if crate::application::navigator::is_cross_fs_listing(&current) {
                 // 横断集約一覧の所在は**絶対**（#1318）——起点が無いので相対にしようがない。
                 // これを階層再現（#1645）へ渡すと、宛先の下に `C:` という名前のフォルダーを
-                // 作ろうとして必ず失敗する（`:` は Windows のファイル名に使えない）。素の
-                // コピー / 移動へ倒す。
+                // 作ろうとして必ず失敗する（`:` は Windows のファイル名に使えない）。集中複写
+                // （#1479）でも同じで、畳むと `C:\work_a.txt` という名前にできない綴りになる。
+                // 素のコピー / 移動へ倒す。
                 placement = TransferPlacement::Flat;
                 Self::cross_fs_listing_sources(state, &items)?
             } else {
@@ -2706,7 +2712,13 @@ impl FileOperationController {
                 Self::same_fs_sources(&items, &fs)
             }
         };
-        Some(Self::apply_placement(sources, &items, placement))
+        // 区切り文字を設定から引くのは**畳むと決まってから**（#1479）。他の配置では 1 度も
+        // 使わない値のために `config_repository.load()` を払わない。
+        let separator = match placement {
+            TransferPlacement::Flatten => super::flatten_separator(state),
+            _ => crate::domain::file_name::DEFAULT_FLATTEN_SEPARATOR,
+        };
+        Some(Self::apply_placement(sources, &items, placement, separator))
     }
 
     /// 全項目が同一 FS の選択を項目列へ組み立てる。配置は [`Self::apply_placement`] が後から載せる。
@@ -2723,20 +2735,34 @@ impl FileOperationController {
         TransferSource::all_from(paths, names, fs)
     }
 
-    /// 一覧が載せた所在を `sources` へ写す（#1645）。`items` と `sources` は同順・同数。
-    fn apply_placement(
+    /// 一覧が載せた所在を `sources` へ写す（#1645 / #1479）。`items` と `sources` は同順・同数。
+    ///
+    /// 階層再現は所在を**サブフォルダーの列**へ、集中複写 / 集中移動は所在を**名前の頭**へ
+    /// 写す。どちらも同じ材料（[`FileItem::relative_dir`]）から決まるので、写す場所を 1 つに
+    /// 保つ。`separator` は集中複写のときだけ効く。
+    ///
+    /// [`FileItem::relative_dir`]: crate::domain::FileItem::relative_dir
+    pub(super) fn apply_placement(
         sources: Vec<TransferSource>,
         items: &[SelectionEntry],
         placement: TransferPlacement,
+        separator: char,
     ) -> Vec<TransferSource> {
-        if placement == TransferPlacement::Flat {
-            return sources;
+        match placement {
+            TransferPlacement::Flat => sources,
+            TransferPlacement::KeepFolders => sources
+                .into_iter()
+                .zip(items)
+                .map(|(source, (_, _, rel))| source.with_rel_dir(rel.as_ref()))
+                .collect(),
+            TransferPlacement::Flatten => sources
+                .into_iter()
+                .zip(items)
+                .map(|(source, (_, name, rel))| {
+                    source.with_flattened_name(rel.as_ref(), name, separator)
+                })
+                .collect(),
         }
-        sources
-            .into_iter()
-            .zip(items)
-            .map(|(source, (_, _, rel))| source.with_rel_dir(rel.as_ref()))
-            .collect()
     }
 
     /// 横断集約一覧の選択を項目ごとに解決する（#1644）。1 件でも解決できなければ `None`。
@@ -2764,6 +2790,8 @@ impl FileOperationController {
                 name: name.clone(),
                 fs,
                 rel_dir: Vec::new(),
+                // 配置は `apply_placement` が後から載せる（この経路は必ず `Flat` へ倒れる）。
+                dest_name: None,
             });
         }
         Some(sources)

@@ -128,27 +128,31 @@ impl WritableFileSystem for GdMockFs {
         &self,
         srcs: &[PathBuf],
         names: Option<&[String]>,
+        dest_names: Option<&[Option<String>]>,
         dest: &Path,
         owner: Option<isize>,
         conflict: &mut crate::domain::job_ui::ConflictResolver,
         progress: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<Vec<TransferDest>, AppError> {
-        self.inner
-            .copy_items(srcs, names, dest, owner, conflict, progress, cancel)
+        self.inner.copy_items(
+            srcs, names, dest_names, dest, owner, conflict, progress, cancel,
+        )
     }
     fn move_items(
         &self,
         srcs: &[PathBuf],
         names: Option<&[String]>,
+        dest_names: Option<&[Option<String>]>,
         dest: &Path,
         owner: Option<isize>,
         conflict: &mut crate::domain::job_ui::ConflictResolver,
         progress: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<Vec<TransferDest>, AppError> {
-        self.inner
-            .move_items(srcs, names, dest, owner, conflict, progress, cancel)
+        self.inner.move_items(
+            srcs, names, dest_names, dest, owner, conflict, progress, cancel,
+        )
     }
     fn duplicate_item(
         &self,
@@ -213,6 +217,7 @@ fn run_gd_copy_choosing(
     let (_outcomes, _unfinished, result) = cross_fs_copy_items(
         srcs,
         None,
+        None,
         src_fs,
         dest_dir,
         dest_fs,
@@ -235,6 +240,7 @@ fn run_gd_copy_with(
     let mut conflict = ConflictResolver::new(&ui, srcs.len() > 1);
     let (_outcomes, _unfinished, result) = cross_fs_copy_items(
         srcs,
+        None,
         None,
         src_fs,
         dest_dir,

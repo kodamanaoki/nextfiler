@@ -275,6 +275,7 @@ fn test_copy_items() {
     fs.copy_items(
         std::slice::from_ref(&file_path),
         None,
+        None,
         &dest_dir,
         None,
         &mut conflict,
@@ -285,6 +286,76 @@ fn test_copy_items() {
 
     assert!(file_path.exists()); // Original should still exist
     assert!(dest_dir.join("test_copy.txt").exists());
+}
+
+/// 集中複写 / 集中移動（#1479）の宛先名が**シェル転送まで効く**。
+///
+/// `IFileOperation::CopyItem` / `MoveItem` の `pszCopyName` へ渡す形なので、実 FS で確かめる
+/// しかない——モックは「渡した」ことしか見ておらず、**渡した値をシェルが使うか**は別の主張。
+///
+/// 別フォルダーの同名ファイル 2 件を 1 つの宛先へ運んでも衝突しないこと（本 Issue の目的）が
+/// ここで初めて実物として立つ。確認 UI は出ない（衝突しないので `ConflictResolver` を通らない）。
+#[test]
+fn copy_and_move_place_items_under_the_given_dest_name() {
+    let _com = ComScope::new();
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let temp_path = temp_dir.path();
+    let a = temp_path.join("a");
+    let b = temp_path.join("b");
+    std::fs::create_dir(&a).expect("create a");
+    std::fs::create_dir(&b).expect("create b");
+    let from_a = a.join("x.txt");
+    let from_b = b.join("x.txt");
+    std::fs::write(&from_a, b"a").expect("write a");
+    std::fs::write(&from_b, b"b").expect("write b");
+
+    let dest_dir = temp_path.join("out");
+    std::fs::create_dir(&dest_dir).expect("create dest");
+
+    let fs = LocalFileSystem::new();
+    let noop = NoopJobUiDelegate;
+    let mut conflict = ConflictResolver::new(&noop, true);
+    fs.copy_items(
+        &[from_a.clone(), from_b.clone()],
+        None,
+        Some(&[Some("a_x.txt".to_string()), Some("b_x.txt".to_string())]),
+        &dest_dir,
+        None,
+        &mut conflict,
+        None,
+        None,
+    )
+    .expect("Failed to copy items");
+
+    assert_eq!(
+        std::fs::read(dest_dir.join("a_x.txt")).expect("a_x.txt"),
+        b"a",
+        "畳んだ名前で置かれ、中身は出所のもの"
+    );
+    assert_eq!(
+        std::fs::read(dest_dir.join("b_x.txt")).expect("b_x.txt"),
+        b"b",
+        "別フォルダーの同名ファイルが衝突せずに並ぶ"
+    );
+    assert!(!dest_dir.join("x.txt").exists(), "出所の名前では置かれない");
+
+    // 移動も同じ。**コピーだけ直して移動を忘れる**のが対の動詞で最もありがちな落とし方。
+    let moved_dest = temp_path.join("moved");
+    std::fs::create_dir(&moved_dest).expect("create moved");
+    fs.move_items(
+        std::slice::from_ref(&from_a),
+        None,
+        Some(&[Some("a_x.txt".to_string())]),
+        &moved_dest,
+        None,
+        &mut conflict,
+        None,
+        None,
+    )
+    .expect("Failed to move items");
+
+    assert!(moved_dest.join("a_x.txt").exists(), "畳んだ名前で着地する");
+    assert!(!from_a.exists(), "出所は消えている");
 }
 
 #[test]
@@ -305,6 +376,7 @@ fn test_copy_items_to_nonexistent_dest() {
     let mut conflict = ConflictResolver::new(&noop, false);
     let result = fs.copy_items(
         std::slice::from_ref(&file_path),
+        None,
         None,
         &dest_dir,
         None,
@@ -337,6 +409,7 @@ fn test_copy_items_to_nonexistent_dest_with_trailing_slash() {
     let mut conflict = ConflictResolver::new(&noop, false);
     let result = fs.copy_items(
         std::slice::from_ref(&file_path),
+        None,
         None,
         &dest_dir,
         None,
@@ -396,6 +469,7 @@ fn test_move_items() {
     let mut conflict = ConflictResolver::new(&noop, false);
     fs.move_items(
         std::slice::from_ref(&file_path),
+        None,
         None,
         &dest_dir,
         None,
@@ -2398,6 +2472,7 @@ fn test_copy_lone_surrogate_item() {
         .copy_items(
             std::slice::from_ref(&src),
             None,
+            None,
             &dest_dir,
             None,
             &mut conflict,
@@ -2455,6 +2530,7 @@ fn test_copy_two_items_differing_only_in_lone_surrogate() {
     let outcomes = fs
         .copy_items(
             &[a.clone(), b.clone()],
+            None,
             None,
             &dest_dir,
             None,

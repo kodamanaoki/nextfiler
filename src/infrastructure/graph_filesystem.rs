@@ -1521,6 +1521,7 @@ impl<P: GraphProvider> WritableFileSystem for GraphFileSystem<P> {
         &self,
         srcs: &[PathBuf],
         _names: Option<&[String]>,
+        dest_names: Option<&[Option<String>]>,
         dest: &Path,
         _owner: Option<isize>,
         conflict: &mut crate::domain::job_ui::ConflictResolver,
@@ -1536,11 +1537,14 @@ impl<P: GraphProvider> WritableFileSystem for GraphFileSystem<P> {
             for (i, src) in srcs.iter().enumerate() {
                 check_cancellation(cancellation_token)?;
 
-                let item_name = src
+                let src_name = src
                     .file_name()
                     .unwrap_or_default()
                     .to_string_lossy()
                     .to_string();
+                // 宛先で名乗る名前（#1479）。**衝突を見に行くのはこちらの名前**——出所の名前で
+                // 探すと、集中複写で置く名前とは別の項目の有無を尋ねることになる。
+                let item_name = crate::domain::file_system::dest_name_at(dest_names, i, &src_name);
 
                 let target_path = join_child(dest, &item_name);
 
@@ -1581,6 +1585,11 @@ impl<P: GraphProvider> WritableFileSystem for GraphFileSystem<P> {
                     }
                 }
 
+                // 「両方残す」の別名が無くても、宛先名が出所と違えば付け直す（#1479）。
+                let new_name = new_name.or_else(|| {
+                    crate::domain::file_system::dest_rename_at(dest_names, i, &src_name)
+                });
+
                 self.copy_item_async(
                     src,
                     dest,
@@ -1602,6 +1611,7 @@ impl<P: GraphProvider> WritableFileSystem for GraphFileSystem<P> {
         &self,
         srcs: &[PathBuf],
         _names: Option<&[String]>,
+        dest_names: Option<&[Option<String>]>,
         dest: &Path,
         _owner: Option<isize>,
         conflict: &mut crate::domain::job_ui::ConflictResolver,
@@ -1617,11 +1627,13 @@ impl<P: GraphProvider> WritableFileSystem for GraphFileSystem<P> {
             for (i, src) in srcs.iter().enumerate() {
                 check_cancellation(cancellation_token)?;
 
-                let item_name = src
+                let src_name = src
                     .file_name()
                     .unwrap_or_default()
                     .to_string_lossy()
                     .to_string();
+                // 宛先で名乗る名前（#1479）。理由は `copy_items` と同じ。
+                let item_name = crate::domain::file_system::dest_name_at(dest_names, i, &src_name);
 
                 let target_path = join_child(dest, &item_name);
 
@@ -1659,6 +1671,12 @@ impl<P: GraphProvider> WritableFileSystem for GraphFileSystem<P> {
                         return Err(AppError::OverwriteUnsupported(item_name));
                     }
                 }
+
+                // 「両方残す」の別名が無くても、宛先名が出所と違えば付け直す（#1479）。移動は
+                // 項目の PATCH なので、コピーと同じくこの `name` へ載せれば 1 往復で済む。
+                let new_name = new_name.or_else(|| {
+                    crate::domain::file_system::dest_rename_at(dest_names, i, &src_name)
+                });
 
                 // 各ファイル移動前に 0% を通知してダイアログを早期生成させる。
                 // 0/1 は実バイトでなく「そのファイルが済んだか」の代用スケール（#904）。

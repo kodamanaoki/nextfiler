@@ -531,6 +531,7 @@ fn test_copy_without_conflict_does_not_ask() {
         .copy_items(
             &[PathBuf::from("/b/a.txt")],
             None,
+            None,
             Path::new("/b/dst"),
             None,
             &mut conflict,
@@ -538,6 +539,60 @@ fn test_copy_without_conflict_does_not_ask() {
             None,
         )
         .unwrap();
+    copy.assert();
+}
+
+/// 集中複写 / 集中移動（#1479）の宛先名は、**存在確認のキーにも `CopyObject` のキーにも
+/// 同じ綴りで載る**。
+///
+/// S3 の `CopyObject` は**無条件に上書きする**ので、確認と実際に書くキーが割れると取り返しが
+/// つかない——出所の名前で確認して畳んだ名前で書けば既存を無確認で壊し、逆なら畳んだ名前で
+/// 確認して出所の名前で書くことになり、この機能が防ぐはずの衝突がそのまま起きる。
+#[test]
+fn test_copy_probes_and_writes_the_given_dest_name() {
+    let mut server = mockito::Server::new();
+    let _src_head = server
+        .mock("HEAD", "/b/a.txt")
+        .with_status(200)
+        .with_header("Content-Length", "1")
+        .create();
+    // **畳んだ名前で確認する**。出所の名前（`a.txt`）で確認する実装ならこの mock が 0 回になる。
+    let probe = server
+        .mock("HEAD", "/b/dst/2024_a.txt")
+        .with_status(404)
+        .expect(1)
+        .create();
+    let _dest_list = server
+        .mock("GET", "/b")
+        .match_query(mockito::Matcher::Any)
+        .with_status(200)
+        .with_body("<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>")
+        .create();
+    let copy = server
+        .mock("PUT", "/b/dst/2024_a.txt")
+        .match_header("x-amz-copy-source", "/b/a.txt")
+        .with_status(200)
+        .with_body("<CopyObjectResult><ETag>\"e\"</ETag></CopyObjectResult>")
+        .expect(1)
+        .create();
+
+    let fs = fs_for(&server);
+    let ui = FixedChoice(OverwriteChoice::Cancel);
+    let mut conflict = ConflictResolver::new(&ui, false);
+    fs.as_writable()
+        .unwrap()
+        .copy_items(
+            &[PathBuf::from("/b/a.txt")],
+            None,
+            Some(&[Some("2024_a.txt".to_string())]),
+            Path::new("/b/dst"),
+            None,
+            &mut conflict,
+            None,
+            None,
+        )
+        .unwrap();
+    probe.assert();
     copy.assert();
 }
 
@@ -571,6 +626,7 @@ fn test_copy_conflict_skip_does_not_touch_the_destination() {
         .unwrap()
         .copy_items(
             &[PathBuf::from("/b/a.txt")],
+            None,
             None,
             Path::new("/b/dst"),
             None,
@@ -612,6 +668,7 @@ fn test_copy_conflict_overwrite_copies_over() {
         .copy_items(
             &[PathBuf::from("/b/a.txt")],
             None,
+            None,
             Path::new("/b/dst"),
             None,
             &mut conflict,
@@ -646,6 +703,7 @@ fn test_copy_conflict_cancel_stops_the_operation() {
         .unwrap()
         .copy_items(
             &[PathBuf::from("/b/a.txt")],
+            None,
             None,
             Path::new("/b/dst"),
             None,
@@ -761,6 +819,7 @@ fn test_destination_probe_failure_stops_the_transfer() {
         .copy_items(
             &[PathBuf::from("/b/a.txt")],
             None,
+            None,
             Path::new("/b/dst"),
             None,
             &mut conflict,
@@ -811,6 +870,7 @@ fn test_move_onto_itself_is_rejected_before_deleting() {
         .move_items(
             &[PathBuf::from("/b/dir/a.txt")],
             None,
+            None,
             Path::new("/b/dir"),
             None,
             &mut conflict,
@@ -854,6 +914,7 @@ fn test_move_a_folder_into_its_own_descendant_is_rejected() {
         .unwrap()
         .move_items(
             &[PathBuf::from("/b/photos")],
+            None,
             None,
             Path::new("/b/photos/2026"),
             None,
@@ -902,6 +963,7 @@ fn test_same_key_in_another_bucket_is_not_self() {
         .unwrap()
         .copy_items(
             &[PathBuf::from("/src/dir/a.txt")],
+            None,
             None,
             Path::new("/dst/dir"),
             None,

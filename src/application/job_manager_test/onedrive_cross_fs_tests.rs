@@ -75,27 +75,31 @@ impl WritableFileSystem for OdMockFs {
         &self,
         srcs: &[PathBuf],
         names: Option<&[String]>,
+        dest_names: Option<&[Option<String>]>,
         dest: &Path,
         owner: Option<isize>,
         conflict: &mut crate::domain::job_ui::ConflictResolver,
         progress: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<Vec<TransferDest>, AppError> {
-        self.0
-            .copy_items(srcs, names, dest, owner, conflict, progress, cancel)
+        self.0.copy_items(
+            srcs, names, dest_names, dest, owner, conflict, progress, cancel,
+        )
     }
     fn move_items(
         &self,
         srcs: &[PathBuf],
         names: Option<&[String]>,
+        dest_names: Option<&[Option<String>]>,
         dest: &Path,
         owner: Option<isize>,
         conflict: &mut crate::domain::job_ui::ConflictResolver,
         progress: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<Vec<TransferDest>, AppError> {
-        self.0
-            .move_items(srcs, names, dest, owner, conflict, progress, cancel)
+        self.0.move_items(
+            srcs, names, dest_names, dest, owner, conflict, progress, cancel,
+        )
     }
     fn duplicate_item(
         &self,
@@ -142,6 +146,7 @@ fn run_od_copy(
     let mut conflict = ConflictResolver::new(&ui, srcs.len() > 1);
     let (_outcomes, _unfinished, result) = cross_fs_copy_items(
         srcs,
+        None,
         None,
         src_fs,
         dest_dir,
@@ -292,25 +297,29 @@ fn test_onedrive_to_sharepoint_copy() {
             &self,
             srcs: &[PathBuf],
             names: Option<&[String]>,
+            dest_names: Option<&[Option<String>]>,
             dest: &Path,
             o: Option<isize>,
             conflict: &mut crate::domain::job_ui::ConflictResolver,
             p: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
             c: Option<&std::sync::atomic::AtomicBool>,
         ) -> Result<Vec<TransferDest>, AppError> {
-            self.0.copy_items(srcs, names, dest, o, conflict, p, c)
+            self.0
+                .copy_items(srcs, names, dest_names, dest, o, conflict, p, c)
         }
         fn move_items(
             &self,
             srcs: &[PathBuf],
             names: Option<&[String]>,
+            dest_names: Option<&[Option<String>]>,
             dest: &Path,
             o: Option<isize>,
             conflict: &mut crate::domain::job_ui::ConflictResolver,
             p: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
             c: Option<&std::sync::atomic::AtomicBool>,
         ) -> Result<Vec<TransferDest>, AppError> {
-            self.0.move_items(srcs, names, dest, o, conflict, p, c)
+            self.0
+                .move_items(srcs, names, dest_names, dest, o, conflict, p, c)
         }
         fn duplicate_item(
             &self,

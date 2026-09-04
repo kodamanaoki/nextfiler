@@ -54,6 +54,12 @@ pub fn all_same_filesystem(sources: &[TransferSource], dest_fs: &dyn FileSystem)
 ///
 /// `rel_dir` が空なら実効宛先は `target_dir` そのものなので、従来の判定と同値のまま。
 ///
+/// **名前を畳む項目（集中複写 / 集中移動, #1479）も no-op ではない。** 実効宛先は `target_dir`
+/// のままだが、置く名前が違う——検索結果 `C:\src\a\x.txt` を `C:\src\a` へ集中複写すると
+/// `C:\src\a\src_a_x.txt` ができる（移動なら同じ場所での改名になる）。`rel_dir` だけを見る判定は
+/// これを no-op と読んで**黙って捨てる**（早期 return はメッセージを出さない）。上の 1 つめの
+/// 誤りと同じ形が、サブフォルダーではなく名前の側で起きる。
+///
 /// 実効宛先は**パスの合成**なので、ID ベース FS（`gdrive://{id}`）では意味を持たない
 /// ——が、それは `s.path.parent()` を見る従来の判定でも同じで、[`all_same_filesystem`] を
 /// 先に要求していることと合わせて、危険側（no-op と誤判定して捨てる）へは倒れない。
@@ -63,9 +69,22 @@ pub fn is_redundant_transfer(
     dest_fs: &dyn FileSystem,
 ) -> bool {
     all_same_filesystem(sources, dest_fs)
-        && sources
-            .iter()
-            .all(|s| s.path.parent() == Some(effective_dest(target_dir, &s.rel_dir).as_path()))
+        && sources.iter().all(|s| {
+            !renames_on_arrival(s)
+                && s.path.parent() == Some(effective_dest(target_dir, &s.rel_dir).as_path())
+        })
+}
+
+/// 宛先で別の名前を名乗る項目か（#1479）。
+///
+/// 比べる相手は `path.file_name()` ではなく [`TransferSource::name`]——フラット id の FS
+/// （`gdrive://{id}`）ではパスの末尾が id で、名前と一致しない。`dest_name` を組んだのも同じ
+/// `name` からなので、こちらが唯一正しい相手になる。
+fn renames_on_arrival(source: &TransferSource) -> bool {
+    source
+        .dest_name
+        .as_deref()
+        .is_some_and(|dest_name| dest_name != source.name)
 }
 
 /// 項目が実際に入る場所 ＝ 宛先ディレクトリに相対階層を継ぎ足したもの（#1645）。
@@ -157,6 +176,7 @@ mod tests {
         items
             .iter()
             .map(|(path, fs)| TransferSource {
+                dest_name: None,
                 path: PathBuf::from(path),
                 name: String::new(),
                 fs: (*fs).clone(),
@@ -312,6 +332,27 @@ mod tests {
             .map(|s| s.with_rel_dir(Some(&rel("src\\a"))))
             .collect();
         assert_eq!(sources[0].rel_dir, vec!["src", "a"]);
+        assert!(!is_redundant_transfer(
+            &sources,
+            Path::new("C:\\foo"),
+            fs.as_ref()
+        ));
+    }
+
+    /// 名前を畳む項目は、親が宛先と一致していても no-op ではない（#1479）。
+    ///
+    /// 検索結果 `C:\foo\a.txt` を `C:\foo` へ集中複写すると `C:\foo\src_a_a.txt` ができる
+    /// ——`rel_dir` だけを見る判定はこれを no-op と読んで**黙って捨てる**（早期 return は
+    /// メッセージを出さない）。サブフォルダー側の同じ誤りと対になる。
+    #[test]
+    fn not_redundant_when_the_item_is_renamed_on_arrival() {
+        let fs = mock_fs();
+        let sources: Vec<TransferSource> =
+            TransferSource::all_from(vec![PathBuf::from("C:\\foo\\a.txt")], Vec::new(), &fs)
+                .into_iter()
+                .map(|s| s.with_flattened_name(Some(&rel("src\\a")), "a.txt", '_'))
+                .collect();
+        assert_eq!(sources[0].dest_name.as_deref(), Some("src_a_a.txt"));
         assert!(!is_redundant_transfer(
             &sources,
             Path::new("C:\\foo"),

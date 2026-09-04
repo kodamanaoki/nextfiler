@@ -798,8 +798,15 @@ pub const COMMANDS: &[Command] = &[
     // 一覧（検索結果）だけで、通常のフォルダーでは `copy` / `move` と同じ結果になる。
     //
     // **`Scope::List` にしてある。** 所在は一覧の項目が持つもので、ツリーの選択には無い
-    // （そこで実行しても素のコピーになる）。同じ結果になるコマンドが 2 つ候補に出ると
-    // 選び分けられないため、ツリーにフォーカスがある間はパレットに出さない。
+    // （そこで実行しても素のコピーになる）ため、`[keybindings]` で割り当てた chord は一覧に
+    // フォーカスがあるときだけ効かせる。
+    //
+    // **`scope` はパレットの掲載条件ではない**（#1479 の実機検証で確認）。`palette_candidates`
+    // が見るのは `in_palette` と `enabled` だけで、`scope` を読むのは
+    // [`keyboard::binding`](crate::presentation::keyboard::binding) のキー束縛表だけ。
+    // ツリーにフォーカスがあっても対象があれば候補に出る——`copy` / `move` と同じ扱いで、
+    // 選んだ結果が素のコピーになるだけ。ここに「ツリーでは出さない」と書いてあった間、
+    // それを確かめるテストは 1 本も無かった。
     //
     // **メニューバーには載せない**（`menu_key: None`）。既定のキー割当も持たない——
     // 空きがあっても配らないのが #1379 以降の方針で、必要なら `[keybindings]` で割り当てる。
@@ -825,6 +832,41 @@ pub const COMMANDS: &[Command] = &[
         glyph: Some(glyph::MOVE),
         accel_key: None,
         aliases: &["move-keepdir"],
+        in_palette: true,
+        scope: Scope::List,
+        category: Category::FileOps,
+        enabled: needs_movable_target,
+        checked: None,
+    },
+    // 集中複写 / 集中移動（#1479。あふw の Shift+W 小物メニュー相当）。一覧が載せた所在を
+    // 名前の頭へ畳み、宛先の直下へ運ぶ。上の階層再現と**同じ選択・同じ収集で配置だけが違う**
+    // ので、`scope` も `enabled` も揃えてある——片方だけ候補に出る / 片方だけ chord が効く、
+    // という状況があると、利用者は「どちらを選べるか」で配置を推測することになる。
+    // `scope` が効くのはキー束縛だけで、パレットの掲載条件ではない（上の注記を参照）。
+    //
+    // メニューバーには載せず、既定のキー割当も持たない（#1379 の方針）。
+    Command {
+        id: menu::IDM_EDIT_COPY_FLATTEN,
+        name: "copy-flatten",
+        name_key: "cmd-edit-copy-flatten",
+        menu_key: None,
+        glyph: Some(glyph::COPY),
+        accel_key: None,
+        aliases: &["copy-flat"],
+        in_palette: true,
+        scope: Scope::List,
+        category: Category::FileOps,
+        enabled: needs_target,
+        checked: None,
+    },
+    Command {
+        id: menu::IDM_EDIT_MOVE_FLATTEN,
+        name: "move-flatten",
+        name_key: "cmd-edit-move-flatten",
+        menu_key: None,
+        glyph: Some(glyph::MOVE),
+        accel_key: None,
+        aliases: &["move-flat"],
         in_palette: true,
         scope: Scope::List,
         category: Category::FileOps,
@@ -4515,6 +4557,46 @@ mod tests {
             palette("copy", &full())
                 .iter()
                 .any(|c| builtin_id(c) == Some(menu::IDM_EDIT_COPY))
+        );
+    }
+
+    /// **`scope` はパレットの掲載条件ではない**（#1479 の実機検証で判明）。
+    ///
+    /// `Scope::List` の配置系コマンドは、ツリーにフォーカスがある文脈（`list_focused: false`）
+    /// でも対象があれば候補に出る——`palette_candidates` が見るのは `in_palette` と `enabled`
+    /// だけで、`scope` を読むのはキー束縛表（`keyboard::binding`）だからである。
+    ///
+    /// コメントと仕様書には長らく「ツリーにフォーカスがある間はパレットに出さない」と書いて
+    /// あったが、**それを確かめるテストは 1 本も無かった**。実測に合わせて記述を直したので、
+    /// ここで実際の掲載条件を固定する。
+    ///
+    /// 対照として、`list_focused` を実際に見るコマンド（#1412）が同じ文脈で消えることを
+    /// 併せて見る——**掲載条件そのものが壊れて全部出ているだけ**では「`scope` は効かない」の
+    /// 証拠にならない。
+    #[test]
+    fn placement_commands_are_listed_even_when_the_tree_has_focus() {
+        let tree = CommandContext {
+            list_focused: false,
+            ..full()
+        };
+        for (query, id) in [
+            ("copy-keep-folders", menu::IDM_EDIT_COPY_KEEP_FOLDERS),
+            ("move-keep-folders", menu::IDM_EDIT_MOVE_KEEP_FOLDERS),
+            ("copy-flatten", menu::IDM_EDIT_COPY_FLATTEN),
+            ("move-flatten", menu::IDM_EDIT_MOVE_FLATTEN),
+        ] {
+            assert!(
+                palette(query, &tree)
+                    .iter()
+                    .any(|c| builtin_id(c) == Some(id)),
+                "{query} はツリーにフォーカスがあっても候補に出る（scope は掲載条件ではない）"
+            );
+        }
+        assert!(
+            !palette("new-folder-with-selection", &tree)
+                .iter()
+                .any(|c| builtin_id(c) == Some(menu::IDM_DIR_NEW_WITH_SELECTION)),
+            "対照: `list_focused` を見るコマンドはこの文脈で消える（掲載条件は生きている）"
         );
     }
 

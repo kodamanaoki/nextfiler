@@ -78,6 +78,7 @@ fn run_copy(
     let (_outcomes, _unfinished, result) = cross_fs_copy_items(
         srcs,
         None,
+        None,
         src_fs,
         dest_dir,
         dest_fs,

@@ -1409,6 +1409,7 @@ fn copy_items_overwrite_replaces_only_after_transfer_succeeds() {
     fs.copy_items(
         &[PathBuf::from("gdrive://10")],
         Some(&names),
+        None,
         Path::new("PARENT_ID"),
         None,
         &mut conflict,
@@ -1490,6 +1491,7 @@ fn copy_items_overwrite_sends_no_timestamp_when_the_source_is_unreadable() {
     fs.copy_items(
         &[PathBuf::from("gdrive://10")],
         Some(&names),
+        None,
         Path::new("PARENT_ID"),
         None,
         &mut conflict,
@@ -1539,6 +1541,7 @@ fn copy_items_keep_both_sends_the_resolved_name() {
     fs.copy_items(
         &[PathBuf::from("gdrive://10")],
         Some(&names),
+        None,
         Path::new("PARENT_ID"),
         None,
         &mut conflict,
@@ -1601,6 +1604,7 @@ fn move_items_without_conflict_spends_no_extra_round_trip() {
     fs.move_items(
         &[PathBuf::from("gdrive://10")],
         Some(&names),
+        None,
         Path::new("PARENT_ID"),
         None,
         &mut conflict,
@@ -1686,6 +1690,7 @@ fn move_items_overwrite_keeps_the_modified_time_through_the_rename() {
     fs.move_items(
         &[PathBuf::from("gdrive://10")],
         Some(&names),
+        None,
         Path::new("PARENT_ID"),
         None,
         &mut conflict,
@@ -1751,6 +1756,7 @@ fn move_items_keep_both_sends_the_resolved_name() {
     fs.move_items(
         &[PathBuf::from("gdrive://10")],
         Some(&names),
+        None,
         Path::new("PARENT_ID"),
         None,
         &mut conflict,
@@ -1802,6 +1808,7 @@ fn copy_items_without_conflict_sends_plain_copy() {
     fs.copy_items(
         &[PathBuf::from("gdrive://10")],
         Some(&names),
+        None,
         Path::new("PARENT_ID"),
         None,
         &mut conflict,
@@ -1855,6 +1862,7 @@ fn copy_items_still_copies_when_the_source_modified_time_is_unreadable() {
     fs.copy_items(
         &[PathBuf::from("gdrive://10")],
         Some(&names),
+        None,
         Path::new("PARENT_ID"),
         None,
         &mut conflict,
@@ -2005,6 +2013,7 @@ fn copy_items_reproduces_a_folder_instead_of_copying_it() {
     fs.copy_items(
         &[PathBuf::from("gdrive://10")],
         Some(&names),
+        None,
         Path::new("PARENT_ID"),
         None,
         &mut conflict,
@@ -2069,6 +2078,7 @@ fn copy_items_reproduces_a_folder_whose_name_contains_a_separator() {
     fs.copy_items(
         &[PathBuf::from("gdrive://10")],
         Some(&names),
+        None,
         Path::new("PARENT_ID"),
         None,
         &mut conflict,
@@ -2128,6 +2138,7 @@ fn copy_items_partial_reports_the_reproduced_folders_with_their_source_times() {
     let (outcome, result) = fs.copy_items_partial(
         &[PathBuf::from("gdrive://10")],
         Some(&names),
+        None,
         Path::new("PARENT_ID"),
         None,
         &mut conflict,
@@ -2190,6 +2201,7 @@ fn copy_items_partial_keeps_the_folders_it_reproduced_before_failing() {
     let (outcome, result) = fs.copy_items_partial(
         &[PathBuf::from("gdrive://10")],
         Some(&names),
+        None,
         Path::new("PARENT_ID"),
         None,
         &mut conflict,
@@ -2272,6 +2284,7 @@ fn copy_items_reports_progress_for_each_reproduced_item() {
     fs.copy_items(
         &[PathBuf::from("gdrive://10")],
         Some(&names),
+        None,
         Path::new("PARENT_ID"),
         None,
         &mut conflict,
@@ -2320,6 +2333,7 @@ fn copy_items_creates_the_folder_without_a_modified_time() {
     fs.copy_items(
         &[PathBuf::from("gdrive://10")],
         Some(&names),
+        None,
         Path::new("PARENT_ID"),
         None,
         &mut conflict,
@@ -2368,6 +2382,7 @@ fn copy_items_does_not_descend_into_a_folder_it_just_created() {
     fs.copy_items(
         &[PathBuf::from("gdrive://10")],
         Some(&names),
+        None,
         Path::new("PARENT_ID"),
         None,
         &mut conflict,
@@ -2426,6 +2441,7 @@ fn copy_items_stops_reproducing_a_folder_when_cancelled() {
     let result = fs.copy_items(
         &[PathBuf::from("gdrive://10")],
         Some(&names),
+        None,
         Path::new("PARENT_ID"),
         None,
         &mut conflict,
@@ -2549,6 +2565,7 @@ fn copy_items_overwrite_reproduces_the_folder_under_the_temporary_name() {
     fs.copy_items(
         &[PathBuf::from("gdrive://10")],
         Some(&names),
+        None,
         Path::new("PARENT_ID"),
         None,
         &mut conflict,
@@ -2769,6 +2786,7 @@ fn move_items_into_same_folder_never_deletes_the_source() {
     fs.move_items(
         &[PathBuf::from("gdrive://10")],
         Some(&names),
+        None,
         Path::new("PARENT_ID"),
         None,
         &mut conflict,
@@ -3341,6 +3359,7 @@ fn copy_items_stops_at_a_shortcut_that_points_back_to_an_ancestor() {
     fs.copy_items(
         &[PathBuf::from("gdrive://10")],
         Some(&names),
+        None,
         Path::new("PARENT_ID"),
         None,
         &mut conflict,
@@ -3525,6 +3544,7 @@ fn copy_items_reproduces_a_shortcut_target_that_was_already_copied() {
     fs.copy_items(
         &[PathBuf::from("gdrive://10")],
         Some(&names),
+        None,
         Path::new("PARENT_ID"),
         None,
         &mut conflict,

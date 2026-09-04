@@ -285,14 +285,32 @@ fn restore_reproduced_dir_times(
     super::transfer_timestamps::apply_modified(dest_fs, reproduced);
 }
 
-/// [`group_transfer_items`] のグループ: 出所 FS と宛先の相対階層が同じ `(パス, 表示名)` 群。
+/// [`group_transfer_items`] のグループ: 出所 FS と宛先の相対階層が同じ `(パス, 表示名, 宛先名)` 群。
 pub(super) struct TransferGroup {
     /// このグループの出所 FS。
     pub(super) fs: Arc<dyn FileSystem>,
     /// 宛先ディレクトリの下に切るサブフォルダーのセグメント列（#1645）。空 ＝ 宛先直下。
     pub(super) rel_dir: Vec<String>,
-    /// `(パス, 表示名)` の組。表示名は進捗ダイアログ用（#467）。
-    pub(super) items: Vec<(PathBuf, String)>,
+    /// `(パス, 表示名, 宛先名)` の組。表示名は進捗ダイアログ用（#467）、宛先名は集中複写 /
+    /// 集中移動が畳んだ名前（#1479。`None` ＝ 出所の名前のまま）。
+    pub(super) items: Vec<(PathBuf, String, Option<String>)>,
+}
+
+impl TransferGroup {
+    /// 3 本の平行な列へ割る。**FS の入口が受け取る形はこの 3 本**なので、割る場所を 1 つに
+    /// 閉じてある——呼び出し側で別々に組むと、片方だけ絞ったときに黙って並びがずれる
+    /// （`transfer_items` が `srcs` と `intended` を 1 つの列から導いているのと同じ理由）。
+    fn split(self) -> (Vec<PathBuf>, Vec<String>, Vec<Option<String>>) {
+        let mut paths = Vec::with_capacity(self.items.len());
+        let mut names = Vec::with_capacity(self.items.len());
+        let mut dest_names = Vec::with_capacity(self.items.len());
+        for (path, name, dest_name) in self.items {
+            paths.push(path);
+            names.push(name);
+            dest_names.push(dest_name);
+        }
+        (paths, names, dest_names)
+    }
 }
 
 /// ネイティブ転送（サーバーサイド / OS レベルの `copy_items` / `move_items`）を
@@ -339,12 +357,14 @@ fn group_items(items: &[TransferSource], split_by_rel_dir: bool) -> Vec<Transfer
             is_same_filesystem(g.fs.as_ref(), item.fs.as_ref())
                 && (!split_by_rel_dir || g.rel_dir == item.rel_dir)
         }) {
-            group.items.push((item.path.clone(), item.name.clone()));
+            group
+                .items
+                .push((item.path.clone(), item.name.clone(), item.dest_name.clone()));
         } else {
             groups.push(TransferGroup {
                 fs: item.fs.clone(),
                 rel_dir: item.rel_dir.clone(),
-                items: vec![(item.path.clone(), item.name.clone())],
+                items: vec![(item.path.clone(), item.name.clone(), item.dest_name.clone())],
             });
         }
     }
@@ -840,8 +860,10 @@ impl FileJob for DeleteJob {
         let clean = groups.len() == 1;
         let result = (|| -> Result<(), AppError> {
             for group in groups {
-                let (paths, names): (Vec<PathBuf>, Vec<String>) = group.items.into_iter().unzip();
-                let Some(writable) = group.fs.as_writable() else {
+                let fs = group.fs.clone();
+                // 削除に宛先は無いので宛先名も無い（#1479）。
+                let (paths, names, _) = group.split();
+                let Some(writable) = fs.as_writable() else {
                     return Err(unsupported_write_err());
                 };
                 let (outcome, group_result) = if self.permanent {
@@ -1000,11 +1022,8 @@ impl FileJob for CopyJob {
         // 失うため、可変借用を閉じたクロージャでループを実行し、結果を捕捉してから finish する。
         let result = (|| -> Result<(), AppError> {
             for group in groups {
-                let TransferGroup {
-                    fs: src_fs,
-                    rel_dir,
-                    items: pairs,
-                } = group;
+                let src_fs = group.fs.clone();
+                let rel_dir = group.rel_dir.clone();
                 // このグループの実宛先。相対階層が空なら `self.dest` そのもの（従来経路）。
                 let dest = ensure_dest_subdir(
                     self.dest_fs.as_ref(),
@@ -1012,7 +1031,7 @@ impl FileJob for CopyJob {
                     &rel_dir,
                     &mut dir_cache,
                 )?;
-                let (paths, names): (Vec<PathBuf>, Vec<String>) = pairs.into_iter().unzip();
+                let (paths, names, dest_names) = group.split();
                 if use_native_transfer(src_fs.as_ref(), self.dest_fs.as_ref()) {
                     // フォルダーの更新日時は転送**前**に採る（#1486。理由は関数のドキュメント）。
                     let dir_times = capture_native_dir_times(
@@ -1035,6 +1054,7 @@ impl FileJob for CopyJob {
                             w.copy_items_partial(
                                 &paths,
                                 Some(&names),
+                                Some(&dest_names),
                                 &dest,
                                 self.hwnd,
                                 &mut conflict,
@@ -1076,6 +1096,7 @@ impl FileJob for CopyJob {
                     let (outcomes, not_transferred, res) = cross_fs_copy_items(
                         paths,
                         Some(&names),
+                        Some(&dest_names),
                         src_fs,
                         dest,
                         self.dest_fs.clone(),
@@ -1148,19 +1169,16 @@ impl FileJob for MoveJob {
         // 最後に `undo.finish()` を通す（#544）。可変借用を閉じたクロージャでループを実行する。
         let result = (|| -> Result<(), AppError> {
             for group in groups {
-                let TransferGroup {
-                    fs: src_fs,
-                    rel_dir,
-                    items: pairs,
-                } = group;
+                let src_fs = group.fs.clone();
+                let rel_dir = group.rel_dir.clone();
                 let dest = ensure_dest_subdir(
                     self.dest_fs.as_ref(),
                     &self.dest,
                     &rel_dir,
                     &mut dir_cache,
                 )?;
+                let (paths, names, dest_names) = group.split();
                 if use_native_transfer(src_fs.as_ref(), self.dest_fs.as_ref()) {
-                    let (paths, names): (Vec<PathBuf>, Vec<String>) = pairs.into_iter().unzip();
                     // **移動では転送前に採るしかない**（#1486）。運び終えた時点で出所は消えており、
                     // シェル任せの転送は途中経過を覗けない。
                     let dir_times = capture_native_dir_times(
@@ -1182,6 +1200,7 @@ impl FileJob for MoveJob {
                             w.move_items_partial(
                                 &paths,
                                 Some(&names),
+                                Some(&dest_names),
                                 &dest,
                                 self.hwnd,
                                 &mut conflict,
@@ -1213,15 +1232,14 @@ impl FileJob for MoveJob {
                     // 異なる FS 間、またはネイティブ転送非対応の同一 FS は、コピーしてから
                     // 「コピー成功項目のみ」を出所 FS から削除する（部分失敗時に未コピー項目を消さない）。
                     // 後段削除で実名を表示するため、パス→表示名の対応を保持しておく（#467）。
+                    // 一覧（#1904）の名前欄は `names` をそのまま使う——`paths` と同じ並びで
+                    // 渡す必要があり、`name_by_path`（順序を持たない）からは組めない。
                     let name_by_path: std::collections::HashMap<PathBuf, String> =
-                        pairs.iter().cloned().collect();
-                    // 一覧（#1904）の名前欄。**`paths` と同じ並び**で渡す必要があるので、
-                    // `name_by_path`（順序を持たない）ではなく `pairs` から直に切る。
-                    let names: Vec<String> = pairs.iter().map(|(_, n)| n.clone()).collect();
-                    let paths: Vec<PathBuf> = pairs.into_iter().map(|(p, _)| p).collect();
+                        paths.iter().cloned().zip(names.iter().cloned()).collect();
                     let (outcomes, not_transferred, copy_res) = cross_fs_copy_items(
                         paths,
                         Some(&names),
+                        Some(&dest_names),
                         src_fs.clone(),
                         dest,
                         self.dest_fs.clone(),
@@ -2611,6 +2629,8 @@ impl SyncApplyJob {
                         w.copy_items(
                             &srcs,
                             Some(&names),
+                            // 同期はミラーなので改名しない（#1479）。
+                            None,
                             &dest,
                             self.hwnd,
                             conflict,
@@ -2626,6 +2646,8 @@ impl SyncApplyJob {
                 let (_, _, res) = cross_fs_copy_items(
                     srcs,
                     // 同期は一覧を組まないので表示名も要らない。
+                    None,
+                    // 同期はミラーなので改名しない（#1479）。
                     None,
                     self.source_fs.clone(),
                     dest,

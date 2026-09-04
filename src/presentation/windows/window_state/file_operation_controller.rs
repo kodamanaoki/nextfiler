@@ -94,6 +94,23 @@ pub(super) fn transfer_policy(state: &WindowState) -> TransferPolicy {
     TransferPolicy::from_config(&config)
 }
 
+/// 集中複写 / 集中移動（#1479）で所在を名前へ畳むときの区切り文字。
+///
+/// [`TransferPolicy`] へ入れていないのは、あれが**ジョブへ渡す方針**（`TransferBehavior`）に
+/// 落ちる値の束だから。区切り文字はジョブより手前——選択を [`TransferSource`] へ組む時点で
+/// 名前に畳まれて消える——ので、同じ器へ入れると「ジョブまで運ばれる値」に見えてしまう。
+///
+/// [`TransferSource`]: crate::domain::file_system::TransferSource
+pub(super) fn flatten_separator(state: &WindowState) -> char {
+    state
+        .services
+        .config_repository
+        .as_ref()
+        .map(|repo| repo.load())
+        .unwrap_or_default()
+        .flatten_separator()
+}
+
 pub struct FileOperationController;
 
 impl FileOperationController {
@@ -4280,6 +4297,7 @@ mod tests {
 
         let config = AppConfig {
             file_operations: Some(FileOperationsConfig {
+                flatten_separator: None,
                 copy_acl: Some("preserve".to_string()),
                 move_acl: Some("reinherit".to_string()),
                 preserve_dir_timestamps: Some(true),
@@ -4294,6 +4312,53 @@ mod tests {
         assert_eq!(policy.move_acl, AclAction::ReinheritAtDest);
         assert!(policy.preserve_dir_timestamps);
         assert_eq!(policy.unattended, Some(UnattendedPolicy::Skip));
+    }
+
+    /// 一覧が載せた所在を、配置ごとに**どちらの欄へ写すか**（#1645 / #1479）。
+    ///
+    /// 3 つの配置が同じ材料（`FileItem::relative_dir`）から別々の欄を埋める。写す場所は
+    /// [`FileOperationController::apply_placement`] の 1 か所なので、ここが表になる
+    /// ——**通した先（ジョブ・FS）を見るテストは、写し先を取り違えても気付けない**。
+    #[test]
+    fn each_placement_writes_the_location_into_its_own_field() {
+        use crate::domain::file_system::{RelativeLocation, TransferPlacement, TransferSource};
+
+        let fs: Arc<dyn crate::domain::FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        let items: Vec<super::operations::SelectionEntry> = vec![(
+            PathBuf::from("C:\\proj\\src\\a\\x.rs"),
+            "x.rs".to_string(),
+            RelativeLocation::from_joined("src\\a", '\\'),
+        )];
+        let placed = |placement| {
+            let sources =
+                TransferSource::all_from(vec![items[0].0.clone()], vec![items[0].1.clone()], &fs);
+            FileOperationController::apply_placement(sources, &items, placement, '_').remove(0)
+        };
+
+        let flat = placed(TransferPlacement::Flat);
+        assert!(
+            flat.rel_dir.is_empty() && flat.dest_name.is_none(),
+            "素の転送は所在を見ない"
+        );
+
+        let keep = placed(TransferPlacement::KeepFolders);
+        assert_eq!(
+            keep.rel_dir,
+            vec!["src", "a"],
+            "階層再現はサブフォルダーの列へ"
+        );
+        assert!(keep.dest_name.is_none(), "階層再現は名前を変えない");
+
+        let flatten = placed(TransferPlacement::Flatten);
+        assert_eq!(
+            flatten.dest_name.as_deref(),
+            Some("src_a_x.rs"),
+            "集中複写は名前の頭へ"
+        );
+        assert!(
+            flatten.rel_dir.is_empty(),
+            "集中複写はサブフォルダーを切らない"
+        );
     }
 
     /// **完了一覧からの再試行も操作前の確認（#1484）を通る**（PR#1915 レビューの 2 つめの P2）。
@@ -4349,6 +4414,7 @@ mod tests {
                 std::path::PathBuf::from("C:\\dest"),
             );
             let sources = vec![TransferSource {
+                dest_name: None,
                 path: std::path::PathBuf::from("C:\\src\\a.txt"),
                 name: "a.txt".to_string(),
                 fs: fs.clone(),
@@ -4443,6 +4509,7 @@ mod tests {
             std::path::PathBuf::from("C:\\dest"),
         );
         let sources = vec![TransferSource {
+            dest_name: None,
             path: std::path::PathBuf::from("C:\\src\\a.txt"),
             name: "a.txt".to_string(),
             fs: fs.clone(),
@@ -4508,6 +4575,7 @@ mod tests {
 
         let config = AppConfig {
             file_operations: Some(FileOperationsConfig {
+                flatten_separator: None,
                 copy_acl: None,
                 move_acl: None,
                 preserve_dir_timestamps: Some(true),
@@ -4537,6 +4605,7 @@ mod tests {
 
         let config = AppConfig {
             file_operations: Some(FileOperationsConfig {
+                flatten_separator: None,
                 copy_acl: None,
                 move_acl: None,
                 preserve_dir_timestamps: None,

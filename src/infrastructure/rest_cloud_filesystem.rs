@@ -671,10 +671,12 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
     /// **失敗しても採れたぶんを返す**（#1720 と同じ形）。途中で落ちても作り終えた器はもう宛先に
     /// 在るので、そこまでのぶんは日時を揃えられる——`Result` へ畳むと、部分的に運べた木の
     /// フォルダーだけが転送時刻のまま残る。
+    #[allow(clippy::too_many_arguments)]
     async fn copy_all(
         &self,
         srcs: &[PathBuf],
         names: Option<&[String]>,
+        dest_names: Option<&[Option<String>]>,
         dest: &Path,
         conflict: &mut crate::domain::job_ui::ConflictResolver<'_>,
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
@@ -707,12 +709,19 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
                     return Err(AppError::OperationCancelled);
                 }
                 let name = self.provider.item_name(src, names, i);
+                // 宛先で名乗る名前（#1479）。**衝突検出もここから始める**——出所の名前で
+                // 探すと、集中複写で `2024_a.txt` を置くのに `a.txt` の有無を尋ねることになる。
+                let dest_name = crate::domain::file_system::dest_name_at(dest_names, i, &name);
                 match self
-                    .prepare_transfer(&http, conflict, src, &name, dest)
+                    .prepare_transfer(&http, conflict, src, &dest_name, dest)
                     .await?
                 {
                     TransferPlan::Skip => continue,
                     TransferPlan::Send(new_name) => {
+                        // 「両方残す」の別名が無くても、宛先名が出所と違えば付け直す（#1479）。
+                        let new_name = new_name.or_else(|| {
+                            crate::domain::file_system::dest_rename_at(dest_names, i, &name)
+                        });
                         self.copy_item(&mut ctx, src, dest, new_name.as_deref(), &name)
                             .await?;
                     }
@@ -723,7 +732,7 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
                         let modified = self
                             .copy_item(&mut ctx, src, dest, Some(&temp), &name)
                             .await?;
-                        self.commit_replace(&http, dest, &temp, &existing, &name, modified)
+                        self.commit_replace(&http, dest, &temp, &existing, &dest_name, modified)
                             .await?;
                     }
                 }
@@ -1047,10 +1056,12 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
         self.source_modified(http, src).await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn move_all(
         &self,
         srcs: &[PathBuf],
         names: Option<&[String]>,
+        dest_names: Option<&[Option<String>]>,
         dest: &Path,
         conflict: &mut crate::domain::job_ui::ConflictResolver<'_>,
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
@@ -1064,15 +1075,21 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
                 return Err(AppError::OperationCancelled);
             }
             let name = self.provider.item_name(src, names, i);
+            // 宛先で名乗る名前（#1479）。理由は `copy_all` と同じ。
+            let dest_name = crate::domain::file_system::dest_name_at(dest_names, i, &name);
             match self
-                .prepare_transfer(&http, conflict, src, &name, dest)
+                .prepare_transfer(&http, conflict, src, &dest_name, dest)
                 .await?
             {
                 TransferPlan::Skip => continue,
                 TransferPlan::Send(new_name) => {
+                    let new_name = new_name.or_else(|| {
+                        crate::domain::file_system::dest_rename_at(dest_names, i, &name)
+                    });
                     // **名前を変える移動だけ出所を引く**（#1835）。「両方残す」で別名へ移すのは
                     // 改名でもあり、そのままだと日時が転送時刻へ進む。名前を変えない移動は
-                    // 付け替えだけなので日時は動かず、往復を払う理由が無い。
+                    // 付け替えだけなので日時は動かず、往復を払う理由が無い。集中移動（#1479）で
+                    // 名前が変わる場合も同じ理屈なので、この `new_name` の判定へ合流させてある。
                     let modified = self.renamed_move_modified(&http, src, &new_name).await;
                     self.provider
                         .move_one(&http, src, dest, new_name.as_deref(), modified)
@@ -1085,7 +1102,7 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
                     self.provider
                         .move_one(&http, src, dest, Some(&temp), modified)
                         .await?;
-                    self.commit_replace(&http, dest, &temp, &existing, &name, modified)
+                    self.commit_replace(&http, dest, &temp, &existing, &dest_name, modified)
                         .await?;
                 }
             }
@@ -1720,6 +1737,7 @@ impl<P: CloudProvider> WritableFileSystem for RestCloudFileSystem<P> {
         &self,
         srcs: &[PathBuf],
         names: Option<&[String]>,
+        dest_names: Option<&[Option<String>]>,
         dest: &Path,
         _owner: Option<isize>,
         conflict: &mut crate::domain::job_ui::ConflictResolver,
@@ -1732,6 +1750,7 @@ impl<P: CloudProvider> WritableFileSystem for RestCloudFileSystem<P> {
         block_on_async(self.copy_all(
             srcs,
             names,
+            dest_names,
             dest,
             conflict,
             progress_callback,
@@ -1749,6 +1768,7 @@ impl<P: CloudProvider> WritableFileSystem for RestCloudFileSystem<P> {
         &self,
         srcs: &[PathBuf],
         names: Option<&[String]>,
+        dest_names: Option<&[Option<String>]>,
         dest: &Path,
         _owner: Option<isize>,
         conflict: &mut crate::domain::job_ui::ConflictResolver,
@@ -1758,6 +1778,7 @@ impl<P: CloudProvider> WritableFileSystem for RestCloudFileSystem<P> {
         match block_on_async(self.copy_all(
             srcs,
             names,
+            dest_names,
             dest,
             conflict,
             progress_callback,
@@ -1784,6 +1805,7 @@ impl<P: CloudProvider> WritableFileSystem for RestCloudFileSystem<P> {
         &self,
         srcs: &[PathBuf],
         names: Option<&[String]>,
+        dest_names: Option<&[Option<String>]>,
         dest: &Path,
         _owner: Option<isize>,
         conflict: &mut crate::domain::job_ui::ConflictResolver,
@@ -1794,6 +1816,7 @@ impl<P: CloudProvider> WritableFileSystem for RestCloudFileSystem<P> {
         block_on_async(self.move_all(
             srcs,
             names,
+            dest_names,
             dest,
             conflict,
             progress_callback,

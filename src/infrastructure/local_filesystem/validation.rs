@@ -67,20 +67,11 @@ pub fn validate_new_file_name(name: &str) -> Result<(), AppError> {
     }
 
     // 5. システム予約名のチェック (CON, PRN, AUX, NUL, COM1-9, LPT1-9)
-    // 名前が予約名そのもの、または「予約名 + .拡張子」である場合に弾く
-    let reserved_names = [
-        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
-        "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
-    ];
-
-    // ファイル名（またはディレクトリ名）から、最初のドットより前を取得
-    let stem = if let Some(dot_pos) = name.find('.') {
-        name[..dot_pos].trim_end()
-    } else {
-        name.trim_end()
-    };
-
-    if reserved_names.iter().any(|&r| stem.eq_ignore_ascii_case(r)) {
+    //
+    // **判定は `domain::file_name` の 1 か所**（#1479 レビュー P2）。ここに一覧を持っていた間、
+    // NextFiler が組み立てる名前（集中複写の畳んだ名前）はこの検査を通らない別経路にあり、
+    // 生成側は通すのにここで落ちる綴り（区切りを `.` にしたときの `CON.txt`）ができていた。
+    if crate::domain::file_name::is_reserved_device_name(name) {
         return Err(AppError::InvalidFileName(format!(
             "File name is a reserved system name: {}",
             name

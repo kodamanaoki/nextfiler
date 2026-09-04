@@ -892,6 +892,7 @@ fn copy_items_overwrite_replaces_only_after_transfer_succeeds() {
     fs.copy_items(
         &[PathBuf::from("box://10")],
         Some(&names),
+        None,
         Path::new("0"),
         None,
         &mut conflict,
@@ -938,6 +939,7 @@ fn copy_items_detects_conflict_ignoring_case() {
     fs.copy_items(
         &[PathBuf::from("box://10")],
         Some(&names),
+        None,
         Path::new("0"),
         None,
         &mut conflict,
@@ -979,6 +981,7 @@ fn copy_items_detects_conflict_ignoring_accents() {
     fs.copy_items(
         &[PathBuf::from("box://10")],
         Some(&names),
+        None,
         Path::new("0"),
         None,
         &mut conflict,
@@ -1029,6 +1032,7 @@ fn copy_items_keep_both_skips_names_taken_ignoring_accents() {
     fs.copy_items(
         &[PathBuf::from("box://10")],
         Some(&names),
+        None,
         Path::new("0"),
         None,
         &mut conflict,
@@ -1065,6 +1069,7 @@ fn copy_items_keep_both_sends_the_resolved_name() {
     fs.copy_items(
         &[PathBuf::from("box://10")],
         Some(&names),
+        None,
         Path::new("0"),
         None,
         &mut conflict,
@@ -1125,6 +1130,7 @@ fn copy_items_spend_no_round_trip_on_a_timestamp_the_server_preserves() {
     fs.copy_items(
         &[PathBuf::from("box://10")],
         Some(&names),
+        None,
         Path::new("0"),
         None,
         &mut conflict,
@@ -1604,6 +1610,7 @@ fn move_items_keep_both_sends_the_resolved_name() {
     fs.move_items(
         &[PathBuf::from("box://10")],
         Some(&names),
+        None,
         Path::new("0"),
         None,
         &mut conflict,
@@ -1646,6 +1653,7 @@ fn copy_items_into_same_folder_never_deletes_the_source() {
     fs.copy_items(
         &[PathBuf::from("box://10")],
         Some(&names),
+        None,
         Path::new("0"),
         None,
         &mut conflict,
@@ -1687,6 +1695,7 @@ fn copy_items_without_conflict_sends_plain_copy() {
     fs.copy_items(
         &[PathBuf::from("box://10")],
         Some(&names),
+        None,
         Path::new("0"),
         None,
         &mut conflict,
@@ -1752,6 +1761,7 @@ fn copy_items_sends_a_folder_to_the_server_side_copy() {
     fs.copy_items(
         &[PathBuf::from("box://11")],
         Some(&names),
+        None,
         Path::new("0"),
         None,
         &mut conflict,

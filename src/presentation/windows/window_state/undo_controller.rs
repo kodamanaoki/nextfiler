@@ -146,6 +146,9 @@ pub enum OperationRecord {
         items: Vec<(PathBuf, PathBuf)>,
         /// 階層再現（#1645）の配置。規約は [`PendingTransfer::rel_dirs`] と同じ。
         rel_dirs: HashMap<PathBuf, Vec<String>>,
+        /// 集中複写 / 集中移動（#1479）で宛先が名乗った名前。規約は
+        /// [`PendingTransfer::dest_names`] と同じ。
+        dest_names: HashMap<PathBuf, String>,
     },
     /// 上書きなしの移動。`src_parent` は出所ディレクトリ（投入時に捕捉した Undo の戻し先）。
     /// Undo = `dest` 群を `src_parent` へ move（元の場所へ戻す）。Redo = `src` 群を `dest_dir` へ。
@@ -159,6 +162,9 @@ pub enum OperationRecord {
         src_parent: PathBuf,
         /// 階層再現（#1645）の配置。規約は [`PendingTransfer::rel_dirs`] と同じ。
         rel_dirs: HashMap<PathBuf, Vec<String>>,
+        /// 集中複写 / 集中移動（#1479）で宛先が名乗った名前。規約は
+        /// [`PendingTransfer::dest_names`] と同じ。
+        dest_names: HashMap<PathBuf, String>,
         /// 転送時にアクセス権を調整した項目の、**調整前**のアクセス権（#1583）。設定が既定
         /// （現行挙動）なら空。
         ///
@@ -295,6 +301,13 @@ pub struct PendingTransfer {
     /// **Redo だけが黙って平坦化する**（別フォルダーの同名ファイルが 1 つの宛先で衝突する
     /// ＝この機能が防ぐはずのもの）。
     pub rel_dirs: HashMap<PathBuf, Vec<String>>,
+    /// 集中複写 / 集中移動（#1479）で、項目ごとに**宛先で名乗った名前**（出所パス → 名前）。
+    /// 出所の名前のまま置いた項目は載せない＝**空マップが従来の転送**。
+    ///
+    /// 理由は [`rel_dirs`](Self::rel_dirs) と同じ。ここが無いと Redo だけが元の名前へ戻り、
+    /// 別フォルダーの同名ファイルが 1 つの宛先で衝突する——この機能が防ぐはずのものが
+    /// Redo でだけ起きる。
+    pub dest_names: HashMap<PathBuf, String>,
 }
 
 impl PendingTransfer {
@@ -320,6 +333,10 @@ impl PendingTransfer {
                 .iter()
                 .filter(|s| !s.rel_dir.is_empty())
                 .map(|s| (s.path.clone(), s.rel_dir.clone()))
+                .collect(),
+            dest_names: sources
+                .iter()
+                .filter_map(|s| s.dest_name.clone().map(|name| (s.path.clone(), name)))
                 .collect(),
         }
     }
@@ -918,15 +935,16 @@ pub(crate) fn source_parent_location(
     }
 }
 
-/// Redo の前向き転送の項目列を、記録した `(出所, 宛先)` 対と配置から組み直す（#1645）。
+/// Redo の前向き転送の項目列を、記録した `(出所, 宛先)` 対と配置から組み直す（#1645 / #1479）。
 ///
-/// **配置まで復元する。** `dest_dir` だけを渡すと階層再現の Redo が平坦化し、別フォルダーの
-/// 同名ファイルが 1 つの宛先で衝突する——この機能が防ぐはずのものが Redo でだけ起きる。
-/// 記録に無い出所（従来の平坦な転送）は空のまま＝宛先直下。
+/// **配置まで復元する。** `dest_dir` だけを渡すと階層再現の Redo が平坦化し、集中複写の Redo は
+/// 元の名前へ戻る。どちらも別フォルダーの同名ファイルが 1 つの宛先で衝突する——この機能が防ぐ
+/// はずのものが Redo でだけ起きる。記録に無い出所（従来の転送）は空のまま＝宛先直下・出所の名前。
 fn redo_sources(
     items: &[(PathBuf, PathBuf)],
     src_fs: &Arc<dyn FileSystem>,
     rel_dirs: &HashMap<PathBuf, Vec<String>>,
+    dest_names: &HashMap<PathBuf, String>,
 ) -> Vec<TransferSource> {
     let srcs: Vec<PathBuf> = items.iter().map(|(src, _)| src.clone()).collect();
     let names = file_names(&srcs);
@@ -934,7 +952,8 @@ fn redo_sources(
         .into_iter()
         .map(|source| {
             let rel = rel_dirs.get(&source.path).cloned().unwrap_or_default();
-            source.with_rel_segments(rel)
+            let dest_name = dest_names.get(&source.path).cloned();
+            source.with_rel_segments(rel).with_dest_name(dest_name)
         })
         .collect()
 }
@@ -994,6 +1013,7 @@ fn build_transfer_record(
             // 正しく指すため、cloud→local 方向の Undo でも元の場所へ復元できる（#542）。
             src_parent,
             rel_dirs: pt.rel_dirs,
+            dest_names: pt.dest_names,
             acl_snapshots,
         }
     } else {
@@ -1008,6 +1028,7 @@ fn build_transfer_record(
             dest_dir: pt.dest_dir,
             items,
             rel_dirs: pt.rel_dirs,
+            dest_names: pt.dest_names,
         }
     }
 }
@@ -1056,6 +1077,7 @@ fn build_partial_transfer_record(
             items,
             src_parent,
             rel_dirs: pt.rel_dirs,
+            dest_names: pt.dest_names,
             acl_snapshots,
         })
     } else {
@@ -1069,6 +1091,7 @@ fn build_partial_transfer_record(
             dest_dir: pt.dest_dir,
             items,
             rel_dirs: pt.rel_dirs,
+            dest_names: pt.dest_names,
         })
     }
 }
@@ -1778,8 +1801,9 @@ impl UndoController {
                 dest_dir,
                 items,
                 rel_dirs,
+                dest_names,
             } => jm.request_copy_items(
-                redo_sources(items, src_fs, rel_dirs),
+                redo_sources(items, src_fs, rel_dirs, dest_names),
                 dest_dir.clone(),
                 dest_fs.clone(),
                 hwnd,
@@ -1793,9 +1817,10 @@ impl UndoController {
                 dest_dir,
                 items,
                 rel_dirs,
+                dest_names,
                 ..
             } => jm.request_move_items(
-                redo_sources(items, src_fs, rel_dirs),
+                redo_sources(items, src_fs, rel_dirs, dest_names),
                 dest_dir.clone(),
                 dest_fs.clone(),
                 hwnd,
@@ -2342,6 +2367,7 @@ mod tests {
             name: name.to_string(),
             fs: fs.clone(),
             rel_dir: Vec::new(),
+            dest_name: None,
         };
 
         let single = PendingDelete::from_sources(&[
@@ -3068,6 +3094,7 @@ mod tests {
 
     fn pending_copy(fs: &Arc<dyn FileSystem>, is_move: bool) -> PendingTransfer {
         PendingTransfer {
+            dest_names: HashMap::new(),
             is_move,
             src_fs: Some(fs.clone()),
             dest_fs: fs.clone(),
@@ -3100,7 +3127,7 @@ mod tests {
             vec!["src".to_string(), "a".to_string()],
         )]);
 
-        let sources = redo_sources(&items, &fs, &rel_dirs);
+        let sources = redo_sources(&items, &fs, &rel_dirs, &HashMap::new());
         assert_eq!(
             sources[0].rel_dir,
             vec!["src", "a"],
@@ -3126,6 +3153,7 @@ mod tests {
                 name: "x.txt".to_string(),
                 fs: fs.clone(),
                 rel_dir: Vec::new(),
+                dest_name: None,
             }
             .with_rel_dir(
                 crate::domain::file_system::RelativeLocation::from_joined("src\\a", '\\').as_ref(),
@@ -3135,6 +3163,7 @@ mod tests {
                 name: "top.txt".to_string(),
                 fs: fs.clone(),
                 rel_dir: Vec::new(),
+                dest_name: None,
             },
         ];
         let pt = PendingTransfer::from_sources(
@@ -3177,6 +3206,78 @@ mod tests {
             }
             _ => panic!("Copy レコードになるべき（可逆条件は満たしている）"),
         }
+    }
+
+    /// 集中複写 / 集中移動（#1479）の**宛先名**も、投入 → 記録 → Redo の 3 段を往復する。
+    ///
+    /// 階層再現（#1645）の 3 つのテストと**同じ形で**見る。落ちる場所も同じで、どこか 1 段で
+    /// 落ちると Redo だけが出所の名前へ戻り、別フォルダーの同名ファイルが 1 つの宛先で
+    /// 衝突する——この機能が防ぐはずのものが Redo でだけ起きる。
+    #[test]
+    fn the_folded_name_round_trips_from_submission_to_redo() {
+        let fs = local_fs();
+        let folded = TransferSource::all_from(
+            vec![PathBuf::from("C:\\proj\\src\\a\\x.txt")],
+            vec!["x.txt".to_string()],
+            &fs,
+        )
+        .remove(0)
+        .with_flattened_name(
+            crate::domain::file_system::RelativeLocation::from_joined("src\\a", '\\').as_ref(),
+            "x.txt",
+            '_',
+        );
+        let plain = TransferSource::all_from(
+            vec![PathBuf::from("C:\\proj\\top.txt")],
+            vec!["top.txt".to_string()],
+            &fs,
+        )
+        .remove(0);
+
+        // 1. 投入時の文脈は、ジョブへ渡すのと同じ項目列から宛先名を導く。
+        let pt = PendingTransfer::from_sources(
+            false,
+            &[folded, plain],
+            fs.clone(),
+            PathBuf::from("C:\\dst"),
+            None,
+        );
+        assert_eq!(
+            pt.dest_names
+                .get(std::path::Path::new("C:\\proj\\src\\a\\x.txt")),
+            Some(&"src_a_x.txt".to_string())
+        );
+        assert_eq!(
+            pt.dest_names.len(),
+            1,
+            "出所の名前のままの項目は載せない（空マップ＝従来の転送）"
+        );
+
+        // 2. 記録がそれを落とさない。
+        let mut recorded = pending_copy(&fs, false);
+        recorded.dest_names = pt.dest_names.clone();
+        let dest_names = match build_transfer_record(recorded, Some(clean_info())) {
+            OperationRecord::Copy { dest_names, .. } => dest_names,
+            _ => panic!("Copy レコードになるべき（可逆条件は満たしている）"),
+        };
+
+        // 3. Redo が記録から同じ名前で組み直す。
+        let items = vec![
+            (
+                PathBuf::from("C:\\proj\\src\\a\\x.txt"),
+                PathBuf::from("C:\\dst\\src_a_x.txt"),
+            ),
+            (
+                PathBuf::from("C:\\proj\\top.txt"),
+                PathBuf::from("C:\\dst\\top.txt"),
+            ),
+        ];
+        let sources = redo_sources(&items, &fs, &HashMap::new(), &dest_names);
+        assert_eq!(sources[0].dest_name.as_deref(), Some("src_a_x.txt"));
+        assert!(
+            sources[1].dest_name.is_none(),
+            "記録に無い項目は出所の名前のまま（従来の転送）"
+        );
     }
 
     // ─── #542 戻し先ディレクトリの決定（ListView / TreeView） ────────────────
@@ -3289,6 +3390,7 @@ mod tests {
         let fs = local_fs();
         for is_move in [false, true] {
             let pending = PendingTransfer {
+                dest_names: HashMap::new(),
                 src_fs: None,
                 ..pending_copy(&fs, is_move)
             };
@@ -3301,6 +3403,7 @@ mod tests {
 
             // 部分失敗の手動 Undo（#544）でも同じ——こちらは記録そのものを作らない。
             let partial = PendingTransfer {
+                dest_names: HashMap::new(),
                 src_fs: None,
                 ..pending_copy(&fs, is_move)
             };
@@ -3453,6 +3556,7 @@ mod tests {
             dest_dir: PathBuf::from("C:\\dst"),
             src_dir: Some(PathBuf::from("C:\\src")),
             rel_dirs: HashMap::new(),
+            dest_names: HashMap::new(),
         };
         let rec = build_transfer_record(pt, Some(clean_info()));
         assert!(matches!(rec, OperationRecord::Opaque { .. }));
@@ -3469,6 +3573,7 @@ mod tests {
             dest_dir: PathBuf::from("C:\\dst"),
             src_dir: Some(PathBuf::from("C:\\src")),
             rel_dirs: HashMap::new(),
+            dest_names: HashMap::new(),
         };
         let rec = build_transfer_record(pt, Some(clean_info()));
         assert!(matches!(rec, OperationRecord::Opaque { .. }));
@@ -3489,6 +3594,7 @@ mod tests {
             dest_dir: PathBuf::from("C:\\dst"),
             src_dir: Some(PathBuf::from("C:\\src")),
             rel_dirs: HashMap::new(),
+            dest_names: HashMap::new(),
         };
         let rec = build_transfer_record(pt, Some(clean_info()));
         match &rec {
@@ -3514,6 +3620,7 @@ mod tests {
             dest_dir: PathBuf::from("gdrive://folder"),
             src_dir: Some(PathBuf::from("C:\\src")),
             rel_dirs: HashMap::new(),
+            dest_names: HashMap::new(),
         };
         let rec = build_transfer_record(pt, Some(clean_info()));
         assert!(matches!(rec, OperationRecord::Move { .. }));
@@ -3547,6 +3654,7 @@ mod tests {
             // 投入時に捕捉した出所フォルダーの実 ID。
             src_dir: Some(PathBuf::from("parent_folder_id")),
             rel_dirs: HashMap::new(),
+            dest_names: HashMap::new(),
         };
         let rec = build_transfer_record(pt, Some(info));
         match &rec {
@@ -3675,6 +3783,7 @@ mod tests {
             dest_dir: PathBuf::from("C:\\dst"),
             src_dir: Some(PathBuf::from("C:\\src")),
             rel_dirs: HashMap::new(),
+            dest_names: HashMap::new(),
         };
         assert!(build_partial_transfer_record(pt, Some(clean_info())).is_none());
     }
@@ -3691,6 +3800,7 @@ mod tests {
             dest_dir: PathBuf::from("C:\\dst"),
             src_dir: Some(PathBuf::from("C:\\src")),
             rel_dirs: HashMap::new(),
+            dest_names: HashMap::new(),
         };
         let rec = build_partial_transfer_record(pt, Some(clean_info()));
         match rec {
@@ -3743,6 +3853,7 @@ mod tests {
         s.pending.insert(
             id,
             JobHistoryContext::ForwardTransfer(PendingTransfer {
+                dest_names: HashMap::new(),
                 is_move: false,
                 src_fs: Some(src),
                 dest_fs: dest,
@@ -4120,6 +4231,7 @@ mod tests {
             dest_dir: PathBuf::from("C:\\dst"),
             items: items.clone(),
             rel_dirs: HashMap::new(),
+            dest_names: HashMap::new(),
         };
         assert!(targets_present(&undo_present, HistoryDirection::Undo));
         let undo_missing = OperationRecord::Copy {
@@ -4128,6 +4240,7 @@ mod tests {
             dest_dir: PathBuf::from("C:\\dst"),
             items: items.clone(),
             rel_dirs: HashMap::new(),
+            dest_names: HashMap::new(),
         };
         assert!(!targets_present(&undo_missing, HistoryDirection::Undo));
         // Redo は src を再コピーするため src の存在が必要。
@@ -4137,6 +4250,7 @@ mod tests {
             dest_dir: PathBuf::from("C:\\dst"),
             items,
             rel_dirs: HashMap::new(),
+            dest_names: HashMap::new(),
         };
         assert!(targets_present(&redo_present, HistoryDirection::Redo));
     }
@@ -4155,6 +4269,7 @@ mod tests {
             )],
             src_parent: PathBuf::from("C:\\src"),
             rel_dirs: HashMap::new(),
+            dest_names: HashMap::new(),
             acl_snapshots: Vec::new(),
         };
         assert!(targets_present(&rec, HistoryDirection::Undo));

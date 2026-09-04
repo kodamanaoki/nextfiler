@@ -196,6 +196,7 @@ mod tests {
         let mut state = create_test_state();
         state.services.config_repository = Some(Arc::new(FixedConfigStore(AppConfig {
             file_operations: Some(FileOperationsConfig {
+                flatten_separator: None,
                 copy_acl: None,
                 move_acl: None,
                 preserve_dir_timestamps: None,

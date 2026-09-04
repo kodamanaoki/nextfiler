@@ -589,6 +589,32 @@ impl AppConfig {
             .unwrap_or(false)
     }
 
+    /// 集中複写 / 集中移動で所在を名前へ畳むときの区切り文字（#1479）。
+    ///
+    /// **反する綴りはすべて既定へ落ちる**——空・2 文字以上・ファイル名に使えない 1 文字
+    /// （`/` `\` `:`）。ここで落とさなくても
+    /// [`flatten_name`](crate::domain::file_system::TransferSource::with_flattened_name) が
+    /// 畳んだ名前を実名として検査するので**転送が壊れることはない**が、そちらへ落ちると
+    /// 「設定したのに名前が畳まれない」という分かりにくい形になる。設定の解釈で倒しておく。
+    pub fn flatten_separator(&self) -> char {
+        self.file_operations
+            .as_ref()
+            .and_then(|c| c.flatten_separator.as_deref())
+            .and_then(|s| {
+                let mut chars = s.chars();
+                let first = chars.next()?;
+                if chars.next().is_some() || !crate::domain::file_name::is_usable_in_name(first) {
+                    log::warn!(
+                        "file_operations.flatten_separator {s:?} はファイル名に使える 1 文字でないため既定 {:?} を使う",
+                        crate::domain::file_name::DEFAULT_FLATTEN_SEPARATOR
+                    );
+                    return None;
+                }
+                Some(first)
+            })
+            .unwrap_or(crate::domain::file_name::DEFAULT_FLATTEN_SEPARATOR)
+    }
+
     /// 無人モードの既定動作（#1448）。**未設定・`"off"`・未知の綴りはすべて `None`＝確認する**。
     ///
     /// 綴りの解釈は
@@ -2017,6 +2043,15 @@ pub struct FileOperationsConfig {
     /// ときだけ書き換える。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preserve_dir_timestamps: Option<bool>,
+    /// 集中複写 / 集中移動（#1479）で、所在を名前へ畳むときの**区切り文字**。
+    /// `None`/未設定は既定の
+    /// [`DEFAULT_FLATTEN_SEPARATOR`](crate::domain::file_name::DEFAULT_FLATTEN_SEPARATOR)。
+    ///
+    /// `2024\Q1` に在る `a.txt` は `2024_Q1_a.txt` として置かれる。**1 文字で、ファイル名に
+    /// 使える綴りでなければならない**——`/` `\` `:` を置くと畳んだ名前が別の場所を指す。
+    /// 解釈は [`AppConfig::flatten_separator`] が 1 か所で持ち、反する綴りは既定へ落ちる。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flatten_separator: Option<String>,
     /// 無人モードの既定動作（#1448）。`"off"`（既定・現行挙動＝衝突のたびに確認する）/
     /// `"overwrite"` / `"skip"` / `"keep-both"` / `"newer"`。
     ///
@@ -5101,6 +5136,7 @@ nonexistent-group = "#FFFFFF"
 
         let copy_only = AppConfig {
             file_operations: Some(FileOperationsConfig {
+                flatten_separator: None,
                 copy_acl: Some(CopyAclChoice::Preserve.as_config_str().to_string()),
                 move_acl: None,
                 preserve_dir_timestamps: None,
@@ -5114,6 +5150,7 @@ nonexistent-group = "#FFFFFF"
 
         let move_only = AppConfig {
             file_operations: Some(FileOperationsConfig {
+                flatten_separator: None,
                 copy_acl: None,
                 move_acl: Some(MoveAclChoice::Reinherit.as_config_str().to_string()),
                 preserve_dir_timestamps: None,
@@ -5136,6 +5173,7 @@ nonexistent-group = "#FFFFFF"
     fn file_operations_round_trips_through_toml() {
         let config = AppConfig {
             file_operations: Some(FileOperationsConfig {
+                flatten_separator: None,
                 copy_acl: Some("preserve".to_string()),
                 move_acl: Some("reinherit".to_string()),
                 preserve_dir_timestamps: None,
@@ -5159,6 +5197,7 @@ nonexistent-group = "#FFFFFF"
 
         let config = AppConfig {
             file_operations: Some(FileOperationsConfig {
+                flatten_separator: None,
                 copy_acl: None,
                 move_acl: None,
                 preserve_dir_timestamps: None,
@@ -5192,6 +5231,7 @@ nonexistent-group = "#FFFFFF"
         for secs in [0u32, 2, 3600] {
             let config = AppConfig {
                 file_operations: Some(FileOperationsConfig {
+                    flatten_separator: None,
                     copy_acl: None,
                     move_acl: None,
                     preserve_dir_timestamps: None,
@@ -5211,6 +5251,7 @@ nonexistent-group = "#FFFFFF"
         // 上限を超える値は読み出しでクランプされる（設定ファイルは手で書ける）。
         let config = AppConfig {
             file_operations: Some(FileOperationsConfig {
+                flatten_separator: None,
                 copy_acl: None,
                 move_acl: None,
                 preserve_dir_timestamps: None,
@@ -5281,6 +5322,7 @@ nonexistent-group = "#FFFFFF"
         ] {
             let config = AppConfig {
                 file_operations: Some(FileOperationsConfig {
+                    flatten_separator: None,
                     copy_acl: None,
                     move_acl: None,
                     preserve_dir_timestamps: None,
@@ -5290,6 +5332,71 @@ nonexistent-group = "#FFFFFF"
                 ..Default::default()
             };
             assert_eq!(config.unattended_policy(), None, "{value:?}");
+        }
+    }
+
+    /// 集中複写の区切り文字（#1479）は TOML を往復し、`AppConfig` の窓口が 1 文字まで解く。
+    #[test]
+    fn the_flatten_separator_round_trips_through_toml() {
+        for spelling in ["-", "＋", "."] {
+            let config = AppConfig {
+                file_operations: Some(FileOperationsConfig {
+                    flatten_separator: Some(spelling.to_string()),
+                    copy_acl: None,
+                    move_acl: None,
+                    preserve_dir_timestamps: None,
+                    unattended: None,
+                    timestamp_tolerance_secs: None,
+                }),
+                ..Default::default()
+            };
+            assert_eq!(
+                roundtrip(config).flatten_separator(),
+                spelling.chars().next().expect("1 文字"),
+                "{spelling:?}"
+            );
+        }
+    }
+
+    /// **セクションの無い設定・空・2 文字以上・ファイル名に使えない 1 文字はすべて既定**
+    /// （#1479）。
+    ///
+    /// ここで落とさなくても畳んだ名前の実名検査が拾うが、そちらへ落ちると「設定したのに
+    /// 名前が畳まれない」という分かりにくい形になる。設定の解釈で倒しておく。
+    #[test]
+    fn an_unusable_flatten_separator_falls_back_to_the_default() {
+        use crate::domain::file_name::DEFAULT_FLATTEN_SEPARATOR;
+
+        assert_eq!(
+            AppConfig::default().flatten_separator(),
+            DEFAULT_FLATTEN_SEPARATOR
+        );
+
+        for value in [
+            Some(String::new()),
+            Some("__".to_string()),
+            Some("/".to_string()),
+            Some("\\".to_string()),
+            Some(":".to_string()),
+            Some("*".to_string()),
+            None,
+        ] {
+            let config = AppConfig {
+                file_operations: Some(FileOperationsConfig {
+                    flatten_separator: value.clone(),
+                    copy_acl: None,
+                    move_acl: None,
+                    preserve_dir_timestamps: None,
+                    unattended: None,
+                    timestamp_tolerance_secs: None,
+                }),
+                ..Default::default()
+            };
+            assert_eq!(
+                config.flatten_separator(),
+                DEFAULT_FLATTEN_SEPARATOR,
+                "{value:?}"
+            );
         }
     }
 }

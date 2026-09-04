@@ -358,6 +358,7 @@ fn live_copy_resolves_conflicts() {
         .copy_items(
             &[src_dir.join("a.txt")],
             None,
+            None,
             &dst_dir,
             None,
             &mut conflict,
@@ -375,6 +376,7 @@ fn live_copy_resolves_conflicts() {
     writable
         .copy_items(
             &[src_dir.join("a.txt")],
+            None,
             None,
             &dst_dir,
             None,
@@ -395,6 +397,7 @@ fn live_copy_resolves_conflicts() {
     writable
         .copy_items(
             &[src_dir.join("a.txt")],
+            None,
             None,
             &dst_dir,
             None,
@@ -433,6 +436,7 @@ fn live_moves_a_folder_with_its_contents() {
     writable
         .move_items(
             std::slice::from_ref(&tree),
+            None,
             None,
             &dest,
             None,

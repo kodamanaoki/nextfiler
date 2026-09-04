@@ -53,6 +53,7 @@ fn srcs(items: Vec<(PathBuf, String, Arc<dyn FileSystem>)>) -> Vec<TransferSourc
     items
         .into_iter()
         .map(|(path, name, fs)| TransferSource {
+            dest_name: None,
             path,
             name,
             fs,
@@ -172,6 +173,7 @@ impl WritableFileSystem for PartialFailureFs {
         &self,
         _srcs: &[PathBuf],
         _names: Option<&[String]>,
+        _dest_names: Option<&[Option<String>]>,
         _dest: &std::path::Path,
         _owner: Option<isize>,
         _conflict: &mut ConflictResolver,
@@ -184,6 +186,7 @@ impl WritableFileSystem for PartialFailureFs {
         &self,
         _srcs: &[PathBuf],
         _names: Option<&[String]>,
+        _dest_names: Option<&[Option<String>]>,
         _dest: &std::path::Path,
         _owner: Option<isize>,
         _conflict: &mut ConflictResolver,
@@ -196,6 +199,7 @@ impl WritableFileSystem for PartialFailureFs {
         &self,
         _srcs: &[PathBuf],
         _names: Option<&[String]>,
+        _dest_names: Option<&[Option<String>]>,
         _dest: &std::path::Path,
         _owner: Option<isize>,
         _conflict: &mut ConflictResolver,
@@ -211,6 +215,7 @@ impl WritableFileSystem for PartialFailureFs {
         &self,
         _srcs: &[PathBuf],
         _names: Option<&[String]>,
+        _dest_names: Option<&[Option<String>]>,
         _dest: &std::path::Path,
         _owner: Option<isize>,
         _conflict: &mut ConflictResolver,
@@ -651,6 +656,7 @@ fn cross_fs_records_per_item_outcomes() {
     let mut conflict = ConflictResolver::new(&ui, true);
     let (outcomes, _unfinished, result) = cross_fs_copy_items(
         vec![dup.clone(), fresh.clone()],
+        None,
         None,
         src_fs,
         PathBuf::from("C:\\dest"),

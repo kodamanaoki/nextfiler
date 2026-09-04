@@ -548,6 +548,43 @@ mod tests {
         assert!(store.assigned_ids(&url(r"D:\dst\a.txt")).is_empty());
     }
 
+    /// 集中複写 / 集中移動（#1479）で畳んだ名前にも追従する。**計画に欄を足す必要は無い**。
+    ///
+    /// 宛先キーの名前は [`transferred_identity_key`] が**実績の宛先パスから**採るので、
+    /// 畳んだ名前はそこにもう入っている。`rel_dirs` を別に持っているのは、宛先ディレクトリを
+    /// FS 境界パスでなく正規 URL の側から組み直すために**セグメント列だけ**が要るからで、
+    /// 名前はそれとは別の経路で届く。
+    ///
+    /// 記録しておかないと、追従の欄を増やす向きで直そうとして同じ材料を 2 度導く形になる。
+    ///
+    /// [`transferred_identity_key`]: crate::application::navigator::transferred_identity_key
+    #[test]
+    fn a_folded_name_is_followed_without_a_field_of_its_own() {
+        let (store, red, _) = store_with(&[&url(r"C:\src\2024\a.txt")]);
+        let plan = TagFollowPlan::Transfer {
+            is_move: true,
+            dest_dir: physical(r"D:\dst"),
+            sources: [(
+                PathBuf::from(r"C:\src\2024\a.txt"),
+                url(r"C:\src\2024\a.txt"),
+            )]
+            .into(),
+            // 集中複写はサブフォルダーを切らない＝空のまま。
+            rel_dirs: HashMap::new(),
+        };
+
+        let changes = plan.resolve(
+            &store,
+            true,
+            &outcome(&[(r"C:\src\2024\a.txt", r"D:\dst\2024_a.txt")]),
+            &[],
+        );
+        apply_all(&store, &changes);
+
+        assert_eq!(store.assigned_ids(&url(r"D:\dst\2024_a.txt")), vec![red]);
+        assert!(store.assigned_ids(&url(r"D:\dst\a.txt")).is_empty());
+    }
+
     #[test]
     fn a_rename_moves_the_key_to_the_new_name() {
         let (store, red, _) = store_with(&[&url(r"C:\work\a.txt")]);
