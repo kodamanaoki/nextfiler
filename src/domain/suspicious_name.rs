@@ -60,9 +60,37 @@ const MIN_PADDING: usize = 4;
 /// （関連付けの有無を名前からは知り得ないため、誤検出が誤実行より確実に増える）。
 const RISKY_FINAL_EXTENSIONS: &[&str] = &[
     // FileTypeGroup::Executable と同じ 12 語（包含は門番テストが守る）。
-    "exe", "com", "bat", "cmd", "ps1", "msi", "msix", "appx", "scr", "vbs", "vbe", "wsf",
+    "exe",
+    "com",
+    "bat",
+    "cmd",
+    "ps1",
+    "msi",
+    "msix",
+    "appx",
+    "scr",
+    "vbs",
+    "vbe",
+    "wsf",
     // ショートカット・スクリプト・システム設定——見た目の「実行ファイル」ではないが実行される。
-    "lnk", "pif", "scf", "url", "hta", "js", "jse", "wsh", "msc", "cpl", "reg", "msp", "jar",
+    "lnk",
+    "pif",
+    "scf",
+    "url",
+    "hta",
+    "js",
+    "jse",
+    "wsh",
+    "msc",
+    "cpl",
+    "reg",
+    "msp",
+    "jar",
+    // ClickOnce。`application` は配置マニフェスト、`appref-ms` はインストール済みアプリの
+    // 起動用ファイルで、どちらもダブルクリックで `dfshim` 経由の起動になる。拡張子に
+    // ハイフンを含む唯一の組で、`rsplit_once('.')` で切る限りは他と同じに扱える。
+    "application",
+    "appref-ms",
 ];
 
 /// 偽装の種類。1 つの名前が複数に当たり得るため、[`suspicion`] は**欺瞞の強い順**
@@ -100,7 +128,7 @@ pub fn suspicion(name: &str, is_dir: bool) -> Option<SuspicionKind> {
     if trailing_whitespace(stem) >= MIN_PADDING {
         return Some(SuspicionKind::PaddedExtension);
     }
-    // 判定は**必ず最終拡張子から**行う。外側は [`RISKY_FINAL_EXTENSIONS`] の 25 語を引くだけで
+    // 判定は**必ず最終拡張子から**行う。外側は [`RISKY_FINAL_EXTENSIONS`] の 27 語を引くだけで
     // 済み、ここで外れれば内側のグループ引き（`FileTypeGroup::for_extension` は表全体＝約 90 語の
     // 線形走査）へ進まない。逆順にすると、ごく普通の `report.2026.pdf` でも表を丸ごと舐める
     // ことになる——`decorate` は可視行ごと・再描画ごとに走るので、その差がそのまま効く。
@@ -333,6 +361,27 @@ mod tests {
             "report.docx.url",
             "backup.zip.jar",
             "notes.txt.reg",
+        ] {
+            assert_eq!(
+                file(name),
+                Some(SuspicionKind::DoubleExtension),
+                "{name} が検出されない"
+            );
+        }
+    }
+
+    #[test]
+    fn clickonce_launch_extensions_are_flagged() {
+        // ClickOnce は「ダブルクリックで実行される」のに拡張子が実行ファイルらしく見えない
+        // 典型（PR#1986 レビュー P1）。`appref-ms` はハイフンを含むので、正規化や切り出しで
+        // 落ちていないことも同時に見る。
+        for name in [
+            "invoice.pdf.application",
+            "invoice.pdf.appref-ms",
+            "photo.jpg.APPLICATION",
+            "photo.jpg.Appref-MS",
+            // 拡張子の前後に空白を挟む回避も塞がっていること。
+            "invoice.pdf .appref-ms",
         ] {
             assert_eq!(
                 file(name),
