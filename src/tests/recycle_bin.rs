@@ -2122,6 +2122,37 @@ mod tests {
         );
     }
 
+    /// **素通りした [`SharedGate`] は外側の印を下ろさない**（#1980）。
+    ///
+    /// 印を [`Drop`] で下ろすようにした結果、**取らなかった回にも `Drop` が走る**ようになった
+    /// ——`Option<RwLockReadGuard>` を返していた頃には無かった分岐である。ここを素通りさせずに
+    /// 印を下ろすと、外側（[`EnumGateExclusive`]）の印が消える:
+    ///
+    /// 1. [`EnumGateExclusive`] が `write` を握って印を立てる
+    /// 2. 同じスレッドの [`temp_dir`] が [`enum_gate_shared`] を素通りし、その `Drop` が印を下ろす
+    /// 3. 後続の [`SweptTempDir::drop`] が印を読めないまま `read` を取りにいって**自分で止まる**
+    ///
+    /// **落ちるのではなくハングする**ので、この分岐は上の
+    /// [`the_reaper_runs_behind_the_shared_gate`] では捕まらない（あちらが通るのは取った側だけ）。
+    /// 走査（`tests/recycle_bin_residue_test.rs`）も本数しか数えないので届かない。
+    ///
+    /// 待たない・締切を置かない形で測れる——**印そのものを見ればよい**。
+    #[test]
+    fn a_pass_through_gate_leaves_the_outer_mark_alone() {
+        let _hidden = EnumGateExclusive::acquire();
+        {
+            let inner = enum_gate_shared();
+            assert!(
+                inner.0.is_none(),
+                "外側が握っているのに `read` を取り直している（`RwLock` は自己デッドロックする）"
+            );
+        }
+        assert!(
+            ENUM_GATE_HELD.with(std::cell::Cell::get),
+            "素通りした関門が外側の印を下ろした（以後このスレッドの掃き出しが `read` を取りにいって止まる）"
+        );
+    }
+
     /// **開けたことは走っている証拠にならない**（#1935）。
     ///
     /// 終了したプロセスでも、プロセスオブジェクトへのハンドルが誰かに残っている間は
