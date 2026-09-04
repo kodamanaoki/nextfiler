@@ -252,6 +252,50 @@ fn a_name_windows_would_reject_is_left_alone_too() {
     assert_eq!(source.dest_name.as_deref(), Some("a b_x.rs"));
 }
 
+/// **区切りを `.` にすると予約デバイス名が生まれる**（レビュー P2 の再指摘）。
+///
+/// 「畳んだ名前は必ず『セグメント + 区切り + 名前』だから `CON.txt` は生まれない」は成立しない
+/// ——区切り文字は設定で変えられ、`.` はファイル名に使える 1 文字なので有効値である。所在 `CON`
+/// と名前 `txt` を `.` で畳むと `CON.txt` がそのまま出て、ローカルでは
+/// `validate_new_file_name` が拒否する＝元名へのフォールバックではなく**転送失敗**になる。
+///
+/// 判定は `file_name::is_reserved_device_name` の 1 か所で、ローカル FS の入力検査と共有する。
+#[test]
+fn a_reserved_device_name_is_never_generated() {
+    let fs = mock_fs();
+    for (segment, name) in [
+        ("CON", "txt"),
+        ("AUX", "log"),
+        ("com1", "dat"),
+        ("NUL", "x"),
+    ] {
+        let location = RelativeLocation::new(vec![Arc::from(segment)], '\\').expect("空でない所在");
+        let source =
+            TransferSource::all_from(vec![PathBuf::from("C:\\proj\\x.rs")], Vec::new(), &fs)
+                .remove(0)
+                .with_flattened_name(Some(&location), name, '.');
+        assert_eq!(
+            source.dest_name, None,
+            "{segment}.{name} は予約デバイス名なので作らず、出所の名前へ倒すべき"
+        );
+    }
+
+    // **対照 1**: 同じ所在でも既定の区切り（`_`）なら予約名にならない。`CON_x.txt` の
+    // 最初のドットより前は `CON_x` で、予約名ではない。
+    let location = RelativeLocation::new(vec![Arc::from("CON")], '\\').expect("空でない所在");
+    let folded = TransferSource::all_from(vec![PathBuf::from("C:\\proj\\x.rs")], Vec::new(), &fs)
+        .remove(0)
+        .with_flattened_name(Some(&location), "x.txt", SEP);
+    assert_eq!(folded.dest_name.as_deref(), Some("CON_x.txt"));
+
+    // **対照 2**: 区切りが `.` でも、綴りが予約名でなければ畳む。
+    let plain = RelativeLocation::new(vec![Arc::from("2024")], '\\').expect("空でない所在");
+    let dotted = TransferSource::all_from(vec![PathBuf::from("C:\\proj\\x.rs")], Vec::new(), &fs)
+        .remove(0)
+        .with_flattened_name(Some(&plain), "x.txt", '.');
+    assert_eq!(dotted.dest_name.as_deref(), Some("2024.x.txt"));
+}
+
 // ---- グループ分け ----
 
 /// 集中複写は**グループを割らない**。所在が違っても宛先は 1 つなので、1 回の転送に束ねる。

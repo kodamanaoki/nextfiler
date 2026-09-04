@@ -28,6 +28,31 @@ pub fn is_usable_in_name(c: char) -> bool {
     !c.is_control() && !matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
 }
 
+/// Windows のシステム予約デバイス名。この綴りは拡張子を付けてもファイル名にできない。
+const RESERVED_DEVICE_NAMES: [&str; 22] = [
+    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+];
+
+/// `name` が予約デバイス名か（`CON` そのもの、または `CON.txt` のように拡張子が付いた形）。
+///
+/// **規則はここ 1 つ**。ローカル FS の入力検査（`validate_new_file_name`）と、NextFiler が
+/// 組み立てた名前の検査（[`is_generatable_name`]）が別々に判断すると、**片方だけが通す綴りが
+/// できる**——実際 #1479 の集中複写は、区切りを `.` にすると所在 `CON` から `CON.txt` を作り、
+/// それが生成側の検査を通ってローカルの検査で落ちていた（レビュー P2 の再指摘）。
+///
+/// 見るのは最初のドットより前（末尾の空白は落とす）。`CON` も `CON.txt` も `CON .txt` も
+/// 予約名として扱う Windows の挙動に合わせてある。
+pub fn is_reserved_device_name(name: &str) -> bool {
+    let stem = match name.find('.') {
+        Some(dot) => name[..dot].trim_end(),
+        None => name.trim_end(),
+    };
+    RESERVED_DEVICE_NAMES
+        .iter()
+        .any(|reserved| stem.eq_ignore_ascii_case(reserved))
+}
+
 /// **NextFiler が組み立てた名前**を宛先へ渡してよいか（#1479 レビュー P2）。
 ///
 /// # なぜ [`is_plain_child_name`] では足りないのか
@@ -46,9 +71,10 @@ pub fn is_usable_in_name(c: char) -> bool {
 /// 「同じ操作が宛先の種類で別の名前になる」ことになり、利用者から見て予測できない。作らずに
 /// 出所の名前へ倒せば、衝突は上書き確認へ落ちるだけで失われるものが無い。
 ///
-/// 予約デバイス名（`CON` 等）は見ない。畳んだ名前は必ず「セグメント + 区切り + 名前」なので、
-/// `CON.txt` のような綴りが**新しく生まれることがない**（`validate_new_file_name` が見る
-/// 最初のドットより前の部分に、必ず区切りとセグメントが入る）。
+/// **予約デバイス名も見る**（レビュー P2 の再指摘）。「区切りとセグメントが必ず前に入るから
+/// `CON.txt` は生まれない」は成立しない——区切り文字は設定で変えられ、`.` は有効な 1 文字
+/// なので、所在 `CON` と名前 `txt` から `CON.txt` がそのまま出る。生成側で見ないと、元名への
+/// フォールバックではなく**転送失敗**が残る。
 ///
 /// [`is_plain_child_name`]: crate::domain::fs_boundary_path::is_plain_child_name
 pub fn is_generatable_name(name: &str) -> bool {
@@ -58,6 +84,7 @@ pub fn is_generatable_name(name: &str) -> bool {
         // 名前は隣の項目を指しうるので、作る側では最初から避ける。
         && !name.ends_with('.')
         && !name.ends_with(' ')
+        && !is_reserved_device_name(name)
         && name.encode_utf16().count() <= MAX_NAME_UTF16_UNITS
 }
 
