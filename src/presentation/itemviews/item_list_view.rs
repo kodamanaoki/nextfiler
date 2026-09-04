@@ -4807,8 +4807,10 @@ mod tests {
     /// [`sync_model_layout`] は引数ではなく `state.model` を読む。差し替えより前に同期すると
     /// 入るのは 1 世代前の件数で、`set_model` の中でそれを直す経路は無い——`WM_SIZE` も
     /// `update_scrollbar` も `ensure_visible` も件数を触らないので、次に誰かがモデルを触るまで
-    /// 旧件数のまま残る。実アプリで数字が合って見えるのは、同じ列挙で `set_model` が 2 回
-    /// 呼ばれ 2 回目が 1 回目のモデル（＝同じ件数）を読むという**偶然の収束**にすぎない。
+    /// 旧件数のまま残る。実アプリで数字が合って見えるのは**ストリーミング列挙（#533）に限った
+    /// 偶然の収束**——同じ列挙で `set_model` が 2 回呼ばれ、2 回目（完了時）が 1 回目（初回
+    /// バッチ）のモデル＝同じ件数を読むだけ。2 回目が無い単発の差し替え（非アクティブタブへの
+    /// 反映など）では、読むのは**遷移元フォルダー**のモデルになる。
     ///
     /// **件数が増える向きを必ず測る。** 減る向き（100 → 3 件）は「多めに描こうとする」だけで
     /// 行が消えないため見落としやすいが、増える向き（3 → 50 件）では **50 件のうち 3 行しか
@@ -4891,11 +4893,52 @@ mod tests {
         view.set_model(Box::new(FileItemModel::new(items(50))));
         let (range_50, visible_50) = probe();
 
+        // **件数が同じでもグループ行構成（#880）は 1 世代ずれる。** 見出し行は可視 index 空間を
+        // 変えるので、ここが旧モデル由来のままだと「クリックした行と選択される行が 1 つずれる」。
+        // 行数の比較だけでは、件数を先に入れてグループ構成だけ後追いになる形を素通りさせる。
+        let grouped = || {
+            let mut model = FileItemModel::new(vec![
+                FileItem::new(
+                    "alpha.txt".to_string(),
+                    PathBuf::from(r"C:lpha.txt"),
+                    FileType::File,
+                    0,
+                    None,
+                    0,
+                ),
+                FileItem::new(
+                    "bravo.txt".to_string(),
+                    PathBuf::from(r"C:ravo.txt"),
+                    FileType::File,
+                    0,
+                    None,
+                    0,
+                ),
+                FileItem::new(
+                    "charlie.txt".to_string(),
+                    PathBuf::from(r"C:\charlie.txt"),
+                    FileType::File,
+                    0,
+                    None,
+                    0,
+                ),
+            ]);
+            // 頭文字バケット（#880）なので 3 件が 3 グループへ分かれる＝見出し 3 行。
+            model.set_group_role(Some(SortRole::Name));
+            model
+        };
+        view.set_model(Box::new(FileItemModel::new(items(3))));
+        let (flat_3, _) = probe();
+        view.set_model(Box::new(grouped()));
+        let (grouped_3, _) = probe();
+        view.set_model(Box::new(FileItemModel::new(items(3))));
+        let (flat_again, _) = probe();
+
         unsafe {
             let _ = DestroyWindow(host);
         }
 
-        assert!(row_h > 0, "前提が崩れている: 1 件のスクロール範囲が 0");
+        assert!(row_h > 0, "前提が崩れている: `LayoutMetrics` の行高が 0");
         assert_eq!(
             range_100,
             100 * row_h,
@@ -4918,6 +4961,19 @@ mod tests {
         assert!(
             visible_50 > 3,
             "可視範囲が 3 件のままで、増えた行が 1 つも描かれない（#1978）: end={visible_50}"
+        );
+        assert_eq!(
+            flat_3,
+            3 * row_h,
+            "前提が崩れている: グループ無しの 3 件が 3 行ぶんになっていない"
+        );
+        assert!(
+            grouped_3 > flat_3,
+            "グループ見出し 3 行が入っていない＝旧モデルの行構成のまま（#1978）: grouped={grouped_3} flat={flat_3}"
+        );
+        assert_eq!(
+            flat_again, flat_3,
+            "グループ無しへ戻したのに見出し行が残っている（#1978）"
         );
     }
 }
