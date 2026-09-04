@@ -1300,9 +1300,11 @@ pub struct TransferSource {
     pub rel_dir: Vec<String>,
     /// 宛先で名乗る名前（#1479）。`None` ＝ 出所の名前のまま。
     ///
-    /// [`is_plain_child_name`](crate::domain::fs_boundary_path::is_plain_child_name) を満たす
-    /// 実名でなければならない。作るのは [`Self::with_flattened_name`] だけにしてあり、そこで
-    /// 満たさない綴りを落とす（[`rel_dir`](Self::rel_dir) と同じ構え）。
+    /// [`is_generatable_name`](crate::domain::file_name::is_generatable_name) を満たす名前で
+    /// なければならない。作るのは [`Self::with_flattened_name`] だけにしてあり、そこで満たさない
+    /// 綴りを落とす（[`rel_dir`](Self::rel_dir) と同じ構え）。**`rel_dir` より条件が厳しい**
+    /// ——あちらは既にある名前を宛先の 1 段として指すだけだが、こちらは**新しい名前を作る**ので、
+    /// Windows が許さない綴り（`* ? " < > |` 等）を作らない側へ倒す（レビュー P2）。
     pub dest_name: Option<String>,
 }
 
@@ -1481,9 +1483,13 @@ pub fn dest_rename_at(
 ///    階層再現で落とすのと同じ判断で、**同じ理由なので同じ場所では書かない**——あちらは
 ///    セグメント列を返す関数で、こちらは名前を組む関数。
 /// 2. **所在が空**（起点直下）。畳むものが無いので出所の名前のまま。
-/// 3. **組んだ名前が宛先で実名にならない**。区切り文字自体が `/` `\` `:` だった場合と、
-///    セグメントや名前にそれらを含む FS から来た場合がここで落ちる。半端に整形して**別の
-///    場所へ書く**より、従来どおりの名前へ倒して衝突を上書き確認へ委ねるほうが安全側
+/// 3. **組んだ名前が宛先でファイル名にならない**。判定は
+///    [`is_generatable_name`](crate::domain::file_name::is_generatable_name) の 1 か所で、
+///    `/` `\` `:` だけでなく `* ? " < > |`・制御文字・末尾のドット / スペース・255 UTF-16 単位
+///    超えまで見る（#1479 レビュー P2）。**`is_plain_child_name` では足りない**——Google Drive
+///    はフォルダー名に `*` を置けるので、`a*b` に在る `x.txt` を畳んだ `a*b_x.txt` があちらの
+///    検査を通ってしまい、ローカルへの転送が新名の時点で失敗する。半端に整形して**別の名前で
+///    書く**より、従来どおりの名前へ倒して衝突を上書き確認へ委ねるほうが安全側
 ///    （[`TransferSource::with_rel_dir`] と同じ構え）。
 fn flatten_name(rel: &RelativeLocation, name: &str, separator: char) -> Option<String> {
     if rel.root().is_some() || rel.segments().is_empty() {
@@ -1495,9 +1501,9 @@ fn flatten_name(rel: &RelativeLocation, name: &str, separator: char) -> Option<S
         flattened.push(separator);
     }
     flattened.push_str(name);
-    if !crate::domain::fs_boundary_path::is_plain_child_name(&flattened) {
+    if !crate::domain::file_name::is_generatable_name(&flattened) {
         log::warn!(
-            "所在 {:?} と名前 {name:?} を区切り {separator:?} で畳むと宛先で実名にならないため出所の名前のまま置く",
+            "所在 {:?} と名前 {name:?} を区切り {separator:?} で畳むと宛先で名前にならないため出所の名前のまま置く",
             rel.display()
         );
         return None;
@@ -1993,8 +1999,9 @@ pub trait WritableFileSystem: Send + Sync {
     /// `dest_names` は `srcs` と同順の**宛先で名乗る名前**（#1479）。`None`（列ごと / 要素ごとの
     /// どちらでも）なら出所の名前のまま置く＝従来の挙動。集中複写 / 集中移動
     /// （[`TransferPlacement::Flatten`]）だけがここを埋める。各要素は
-    /// [`is_plain_child_name`](crate::domain::fs_boundary_path::is_plain_child_name) を満たす実名
-    /// であることが保証されている（[`TransferSource::with_flattened_name`] が落とす）。
+    /// [`is_generatable_name`](crate::domain::file_name::is_generatable_name) を満たすことが
+    /// 保証されている（[`TransferSource::with_flattened_name`] が落とす）ので、**受け取った側で
+    /// 名前を検証し直す必要はない**。
     ///
     /// **改名して置くのはトップレベル項目だけ**。フォルダーを渡したときに中身の名前は変わらない。
     ///

@@ -204,6 +204,54 @@ fn a_name_that_would_not_be_a_plain_name_is_left_alone() {
     }
 }
 
+/// **`is_plain_child_name` を通るだけでは足りない**（レビュー P2）。
+///
+/// 所在のセグメントは列挙した FS の実名で、Google Drive はフォルダー名に `*` や `?` を置ける。
+/// あちらが弾くのは空・`.`・`..`・`/` `\` `:` だけなので、`a*b_x.txt` を「検証済みの宛先名」
+/// として渡してしまい、ローカルへの集中複写が新名の時点で転送失敗する——「実名にならないなら
+/// 出所の名前のまま」という規約が、弾く条件にこの綴りが入って初めて成り立つ。
+///
+/// 長さも同じ枠で見る。255 UTF-16 単位を超える名前はどの宛先でも拒否されるので、作らない。
+#[test]
+fn a_name_windows_would_reject_is_left_alone_too() {
+    let fs = mock_fs();
+    let long = "x".repeat(300);
+    let cases: Vec<(&str, String, &str)> = vec![
+        ("ワイルドカード *", "a*b".to_string(), "x.rs"),
+        ("ワイルドカード ?", "a?b".to_string(), "x.rs"),
+        ("引用符", "a\"b".to_string(), "x.rs"),
+        ("< >", "a<b>c".to_string(), "x.rs"),
+        ("パイプ", "a|b".to_string(), "x.rs"),
+        ("制御文字", "a\u{1}b".to_string(), "x.rs"),
+        (
+            "末尾がドット（通常名前空間が落とす）",
+            "src".to_string(),
+            "x.",
+        ),
+        ("末尾がスペース", "src".to_string(), "x "),
+        ("255 UTF-16 単位を超える", long.clone(), "x.rs"),
+    ];
+    for (why, segment, name) in cases {
+        let location =
+            RelativeLocation::new(vec![Arc::from(segment.as_str())], '\\').expect("空でない所在");
+        let source =
+            TransferSource::all_from(vec![PathBuf::from("C:\\proj\\x.rs")], Vec::new(), &fs)
+                .remove(0)
+                .with_flattened_name(Some(&location), name, SEP);
+        assert_eq!(
+            source.dest_name, None,
+            "{why}: 宛先で拒否される名前は作らず、出所の名前へ倒すべき"
+        );
+    }
+
+    // **対照**: 同じ形で綴りだけ正常なら畳む。上が「常に `None`」で通っていないことを見る。
+    let ok = RelativeLocation::new(vec![Arc::from("a b")], '\\').expect("空でない所在");
+    let source = TransferSource::all_from(vec![PathBuf::from("C:\\proj\\x.rs")], Vec::new(), &fs)
+        .remove(0)
+        .with_flattened_name(Some(&ok), "x.rs", SEP);
+    assert_eq!(source.dest_name.as_deref(), Some("a b_x.rs"));
+}
+
 // ---- グループ分け ----
 
 /// 集中複写は**グループを割らない**。所在が違っても宛先は 1 つなので、1 回の転送に束ねる。
