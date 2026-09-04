@@ -460,6 +460,7 @@ commands = ['"C:\tools\binviewer.exe"']
 | `working_dir` | `Option<String>` | 作業ディレクトリのテンプレート。未設定・空欄は NextFiler と同じ |
 | `patterns` | `Option<String>` | この登録を出す対象のファイル名パターン（#1358）。未設定・空欄は常に出す。書き方は `[[viewer.rules]]` の `patterns` と同一 |
 | `context_menus` | `Option<Vec<String>>` | この登録を出す右クリックメニュー（#1440 / #1735）。`"item"`（一覧の項目の上）/ `"background"`（一覧の余白）/ `"tree"`（フォルダーツリー）。未設定・空配列はランチャー専用 |
+| `per_item` | `Option<bool>` | チェック項目 1 件ごとに 1 回ずつ起動する（#1345）。未設定・`false` は従来どおり 1 回だけ |
 
 ```toml
 [[user_commands]]
@@ -515,6 +516,25 @@ context_menus = ["item"]
     先が違う）。
 - `"tree"` から起動したときだけ、**マクロの対象が一覧ではなく右クリックしたノード**になる
   （#1735）。詳細は [コマンド仕様の「ユーザーコマンド」](commands.md#ユーザーコマンド)。
+- `per_item` を書いた登録は、**チェック項目 1 件ごとに 1 回ずつ**起動する（#1345）。各回の
+  `$F` / `$N` / `$MF` はその 1 件だけを指し、`$D` / `$O` は据え置く。1 ファイル = 1 プロセスを
+  前提とする外部ツール（変換・アップロード系）へ渡すためのもので、`$MF`（1 プロセスへ全件）
+  とは渡し方が違う。
+  - **反復するのは項目に紐づくマクロ（`$F` / `$N` / `$MF`）を使っている登録だけ**である。
+    `$D` しか使わない登録を N 回起こしても、どの起動もその項目と無関係で、同じ引数の
+    プロセスが N 個並ぶだけになる（外部ツール側は成功するので、事故に見えない形で事故に
+    なる）。「実際に使っているマクロで判断する」のは起動の可否判定と同じ規則である。
+  - 起動順は**マーク順**（＝一覧の並び）。**ただし「直列」なのは起動の順序だけで、前の
+    プロセスの終了は待たない**——待つと UI スレッドが外部ツールの実行時間ぶん止まる。
+    完了を待って次を起こす形は #1536（内蔵コマンドの列挙）の領分である。
+  - 途中の 1 件が起動できなくても**残りは続ける**。利用者が求めたのは「この並びに対して
+    実行すること」で、諦める判断はこちらのものではない（`E` の複数起動と同じ）。トーストで
+    知らせるのは**最初の失敗だけ**——1 本しか出ないので、N 件ぶん積むと最初の理由が読めなく
+    なる。
+  - ツリーの右クリックから起動したときは対象がノード 1 件なので、`per_item` を書いても
+    起動は 1 回である。
+  - 大量マーク時の暴発は `[user_command] confirm_threshold`（[1.27](#127-ユーザーコマンド全体の設定user_command)）が
+    止める。
 
 実装: `src/domain/user_command.rs`（マクロの定義とテンプレートの解析・右クリックメニューの
 スコープ）・
@@ -1635,6 +1655,47 @@ auto_fit = true
 実装: `src/presentation/itemviews/item_list_view/autofit.rs`（フラグ・印・デバウンス・実行）・
 `src/presentation/windows/window_state/view_settings_controller.rs`（`apply_auto_fit_columns`）。
 
+### 1.27 ユーザーコマンド全体の設定（user_command）
+
+登録によらずユーザー定義外部コマンド全体に掛かる設定（#1345）。セクションごと無い旧 config は
+既定として扱う。
+
+**登録の配列（[1.7](#17-ユーザー定義外部コマンドuser_commands)）とは別のセクションである。**
+`[[user_commands]]` は配列なので、登録によらず全体へ掛かる値を置く場所が無い。
+
+| フィールド | 型 | 意味 |
+| --- | --- | --- |
+| `confirm_threshold` | `Option<i64>` | 起動が**この回数以上**になるなら起こす前に確認する。未設定は既定 10 回、`0` は確認しない。読み出し時に 0〜100000 へクランプする |
+
+```toml
+[user_command]
+confirm_threshold = 10
+```
+
+- 数えるのは**起動回数**であって対象の件数ではない。この関門が守るのは「N 個のプロセスが
+  一斉に立ち上がる」事故で、`$MF`（1 プロセスへ N 引数）は件数が伸びてもプロセスは 1 つ＝
+  事故の形が別である。`$MF` へ関門を掛けるかは #1371 で「趣旨が違うので別 Issue」と判断済み
+  なので、ここでは 1 回と数える。`[editor]` の `confirm_threshold`
+  （[1.21](#121-エディターeditor)）が**ファイルの件数**を数えるのとは意図的に違う。
+- 既定値と上限は `[editor]` と**同じ定数を共有する**（`DEFAULT_LAUNCH_CONFIRM_THRESHOLD` /
+  `MAX_LAUNCH_CONFIRM_THRESHOLD`）。守っているものが同じ（一度に起こす外部プロセス）なので、
+  片方だけ別の既定にすると「`E` では訊かれたのにユーザーコマンドでは訊かれない」という説明の
+  付かない差になる。
+- 型が `i64` なのは `[editor]` と同じ理由で、負値や桁違いの値を書かれても**このキーだけを**
+  クランプで吸収するため。狭い型にすると範囲外の 1 行で `AppConfig` 全体のデシリアライズが
+  失敗し、設定がまるごと既定へ戻る。
+- 閾値は**起動の判定側で読んで計画に載せる**。起動する側で読み直すと、判定と関門が別々の
+  世代の設定を見うる（`[editor]` の `EditPlan` と同じ）。
+- 確認は**投函してから**開く（#1957）。押した時点で起動の計画は確定しているので、配送先は
+  訊いて起こすだけで `WindowState` を要らない。
+
+実装: `src/domain/config.rs`（`UserCommandOptionsConfig` と読み出しのクランプ）・
+`src/presentation/windows/window_state/user_command_controller.rs`（`LaunchPlan` が閾値を
+計画へ載せて運ぶ）・
+`src/presentation/dialogs/settings_dialog/category/panel_user_commands.rs`（入力欄）。
+
+---
+
 ## 2. 永続化フォーマット
 
 ### 2.1 形式と保存場所
@@ -1962,7 +2023,7 @@ OK 押下・DPI 変更・コマンドをすべてこのトレイト越しにイ�
 | エディター (11) | `panel_editor.rs` | 説明ラベル + コマンドエディット + 「参照…」ボタン + 複数選択時の動作のコンボボックス（カーソル行 1 件 / 1 回で開く / 1 件ずつ開く） + 確認件数エディット（`ES_NUMBER`） | `editor.command` / `editor.multiple` / `editor.confirm_threshold` |
 | 開くアプリ (12) | `panel_open.rs` | 説明ラベル + 振り分けのリストボックス + 追加 / 編集 / 削除 / 上 / 下ボタン（1 件の編集は `launch_rule_edit_dialog.rs`） | `open_rules` |
 | ビューアー (13) | `panel_viewer.rs` | 振り分けのリストボックス + 追加 / 編集 / 削除 / 上 / 下ボタン（1 件の編集は `launch_rule_edit_dialog.rs`）+ フォールバックのコマンドエディット + 「参照…」ボタン | `viewer.rules` / `viewer.command` |
-| ユーザーコマンド (14) | `panel_user_commands.rs` | リストボックス + 追加 / 編集 / 削除 / 上 / 下ボタン | `user_commands` |
+| ユーザーコマンド (14) | `panel_user_commands.rs` | リストボックス + 追加 / 編集 / 削除 / 上 / 下ボタン + 確認回数エディット（`ES_NUMBER`） | `user_commands` / `user_command.confirm_threshold` |
 | 自動更新 (15) | `panel_watch.rs` | 説明ラベル + デバウンス時間エディット（`ES_NUMBER`）+ 項目数閾値エディット（`ES_NUMBER`）+ 除外パスの複数行エディット | `watch.debounce_ms` / `watch.max_items` / `watch.excludes` |
 | アイコン (16) | `panel_icons.rs` | 説明ラベル + 取得方法のコンボボックス（通常 / ネットワークのみ簡易 / 常に簡易）+ タイムアウトエディット（`ES_NUMBER`）+ 簡易にする拡張子の複数行エディット | `icons.mode` / `icons.timeout_ms` / `icons.simple_extensions` |
 | migemo (17) | `panel_migemo.rs` | 説明ラベル + チェックボックス（migemo を使う）＋ 辞書パスエディット + 「参照…」ボタン + 読み込み状態ラベル | `migemo.enabled` / `migemo.dict_path` |

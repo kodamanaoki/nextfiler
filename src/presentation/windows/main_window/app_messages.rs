@@ -1514,6 +1514,11 @@ pub(crate) unsafe fn open_modal_dialog(
                     hwnd, *plan,
                 )
             }
+            Kind::UserCommandBulkConfirm { plan } => {
+                crate::presentation::windows::window_state::UserCommandController::confirm_bulk_run(
+                    hwnd, *plan,
+                )
+            }
             Kind::TransferConfirm { request } => {
                 FileOperationController::confirm_transfer_and_submit(hwnd, *request)
             }

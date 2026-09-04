@@ -432,7 +432,12 @@ impl MainWindowActions {
                     // `WM_COMMAND` との違い）。
                     let is_user_command = !is_shell && menu::user_cmd_index(cmd).is_some();
                     if is_user_command && let Some(entry) = user_entries.entry_for_command_id(cmd) {
-                        UserCommandController::run_entry(state, entry, MacroTarget::ActivePane);
+                        UserCommandController::run_entry(
+                            state,
+                            entry,
+                            MacroTarget::ActivePane,
+                            window,
+                        );
                     }
 
                     move || match shell {
@@ -1126,6 +1131,7 @@ impl MainWindowActions {
                             state,
                             entry,
                             MacroTarget::TreeNode(vpath),
+                            window,
                         );
                     }
                     move || {

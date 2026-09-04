@@ -26,7 +26,7 @@
 /// も型検査を通ってしまう。ここに 1 行足せば、パーサー・設定ダイアログのマクロ凡例・
 /// ドキュメント検査テストがすべて追随する。
 macro_rules! command_macros {
-    ($( $variant:ident => $spelling:literal, $desc_key:literal, $multi:literal, $doc:literal );* $(;)?) => {
+    ($( $variant:ident => $spelling:literal, $desc_key:literal, $multi:literal, $per_item:literal, $doc:literal );* $(;)?) => {
         /// 引数テンプレートに書けるマクロ。
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
         pub enum CommandMacro {
@@ -56,16 +56,30 @@ macro_rules! command_macros {
             pub const fn is_multi_valued(self) -> bool {
                 match self { $( CommandMacro::$variant => $multi, )* }
             }
+
+            /// **一覧の項目**を指すマクロか（#1345）。場所（フォルダー）を指すものは偽。
+            ///
+            /// `per_item`（チェック項目ごとに 1 回ずつ起動する登録）が実際に反復するかは
+            /// これで決まる。項目を指すマクロを 1 つも使っていない登録を N 回起動しても、
+            /// どの起動もその項目と無関係で、同じプロセスが N 個並ぶだけになる。
+            ///
+            /// [`is_multi_valued`](Self::is_multi_valued) とは別の軸である。`$MF` は
+            /// 「複数値へ広がる」かつ「項目を指す」、`$F` は「単一値」かつ「項目を指す」、
+            /// `$D` はどちらでもない。片方を他方の言い換えとして使うと、`$MF` を書いた登録
+            /// だけが反復しない（あるいは `$D` だけの登録が反復する）形で静かにずれる。
+            pub const fn is_per_item(self) -> bool {
+                match self { $( CommandMacro::$variant => $per_item, )* }
+            }
         }
     };
 }
 
 command_macros! {
-    FullPath  => "$F",  "user-command-macro-full-path",  false, "カーソル項目のフルパス。";
-    Name      => "$N",  "user-command-macro-name",       false, "カーソル項目の名前（拡張子込み）。";
-    Dir       => "$D",  "user-command-macro-dir",        false, "アクティブペインのカレントフォルダー。";
-    Marked    => "$MF", "user-command-macro-marked",     true,  "チェック項目すべて（未チェックならカーソル項目）。";
-    OtherPane => "$O",  "user-command-macro-other-pane", false, "逆ペインのカレントフォルダー。";
+    FullPath  => "$F",  "user-command-macro-full-path",  false, true,  "カーソル項目のフルパス。";
+    Name      => "$N",  "user-command-macro-name",       false, true,  "カーソル項目の名前（拡張子込み）。";
+    Dir       => "$D",  "user-command-macro-dir",        false, false, "アクティブペインのカレントフォルダー。";
+    Marked    => "$MF", "user-command-macro-marked",     true,  true,  "チェック項目すべて（未チェックならカーソル項目）。";
+    OtherPane => "$O",  "user-command-macro-other-pane", false, false, "逆ペインのカレントフォルダー。";
 }
 
 /// 右クリックメニューのスコープを **1 か所** から生成する（#1440）。
@@ -468,5 +482,47 @@ mod tests {
             ]
         );
         assert!(macros_used(&parse_template("--all")).is_empty());
+    }
+
+    /// 「項目を指すマクロ」の分類を全マクロぶん名指しで押さえる（#1345）。
+    ///
+    /// この値が `per_item` の反復の有無を決めるので、間違えると症状が両方向に出る——
+    /// `$MF` を偽にすれば「`per_item` を書いたのに 1 回しか起動しない」、`$D` を真にすれば
+    /// 「フォルダーを渡すだけの登録が N 回起動する」。どちらも起動自体は成功するので、
+    /// 実機では「そういう仕様なのか」と区別が付かない。
+    ///
+    /// **`is_multi_valued` の言い換えではない**ことも同時に押さえる（`$F` は単一値だが
+    /// 項目を指し、`$MF` は両方が真）。片方をもう片方で代用すると、`$F` だけを書いた
+    /// 登録が黙って反復しなくなる。
+    #[test]
+    fn per_item_macros_are_the_ones_that_point_at_a_list_item() {
+        // (マクロ, 項目を指すか, 複数値へ広がるか)
+        let cases = [
+            (CommandMacro::FullPath, true, false),
+            (CommandMacro::Name, true, false),
+            (CommandMacro::Dir, false, false),
+            (CommandMacro::Marked, true, true),
+            (CommandMacro::OtherPane, false, false),
+        ];
+        assert_eq!(
+            cases.len(),
+            CommandMacro::ALL.len(),
+            "マクロを足したらこの表にも足すこと"
+        );
+
+        for (command_macro, per_item, multi) in cases {
+            assert_eq!(
+                command_macro.is_per_item(),
+                per_item,
+                "{} の is_per_item",
+                command_macro.spelling()
+            );
+            assert_eq!(
+                command_macro.is_multi_valued(),
+                multi,
+                "{} の is_multi_valued",
+                command_macro.spelling()
+            );
+        }
     }
 }

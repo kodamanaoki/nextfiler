@@ -25,6 +25,17 @@
 //! ツリーの右クリック（#1735）だけは対象が一覧ではなく**押したノード**になる。どちらから
 //! 起動したかは [`MacroTarget`] が運び、値の作り方は `macro_values` の 1 か所で分かれる。
 //!
+//! # 起動の回数（#1345）
+//!
+//! 既定は 1 回で、上の値をそのまま 1 つのコマンドラインへ差し込む（`$MF` は 1 プロセスへ
+//! 全件を渡す）。`per_item` を書いた登録だけが**チェック項目 1 件ごとに 1 回ずつ**起こす形へ
+//! 割れる。割るかどうかを決めるのは `run_action` の 1 か所で、材料は 2 つ——`per_item` の
+//! 設定と、**テンプレートが項目を指すマクロを使っているか**（`CommandMacro::is_per_item`）。
+//! 後者を見ないと、`$D` しか使わない登録が同じ引数のプロセスを N 個並べる。
+//!
+//! 何回起こすかは [`LaunchPlan`] が値の並びとして持ち、件数の関門（`confirm_threshold`）も
+//! 同じ計画に載る。起動側は計画を順に消化するだけで、判断を持たない。
+//!
 //! [`menu::create_menu`]: crate::presentation::components::menu::create_menu
 //! [`FileType::ParentDir`]: crate::domain::FileType::ParentDir
 //! [`Pane::get_selected_file_items`]: crate::presentation::components::pane::Pane::get_selected_file_items
@@ -157,17 +168,47 @@ impl MenuEntries {
 /// ランチャーの項目を選んだときに実際に何が起きるか。
 #[derive(Debug, PartialEq, Eq)]
 enum RunAction {
-    /// この登録を、この値で起動する（`Box` は他の枝との大きさの差を詰めるため）。
-    Launch(Box<Launch>),
+    /// この計画どおりに起動する（`Box` は他の枝との大きさの差を詰めるため）。
+    Launch(Box<LaunchPlan>),
     /// 起動できない理由をトーストで知らせる。
     Warn(UserCommandBlocked),
 }
 
-/// 起動 1 回分の材料（登録の内容と、そこへ差し込む値）。
+/// 起動の計画（登録の内容と、**起動 1 回ぶんずつ**の値, #867 / #1345）。
+///
+/// 件数の関門（[`confirm_from`](Self::confirm_from)）を計画に載せて運ぶのは `E`（#1490）と
+/// 同じ理由——閾値が config の値なので、副作用側で読み直すと 1 打鍵で 2 回ディスクを読み、
+/// 判定と関門が別々の世代の設定を見うる。
 #[derive(Debug, PartialEq, Eq)]
-struct Launch {
+pub struct LaunchPlan {
     entry: UserCommandConfig,
-    values: MacroValues,
+    /// 起動 1 回ぶんの値の並び。**外側の長さが起動の回数**で、`per_item` を書いていない
+    /// 登録では 1 要素だけになる（#1345 以前の挙動そのもの）。
+    values: Vec<MacroValues>,
+    /// 起動回数がこの数**以上**なら起こす前に確認する。`None` は確認しない（閾値 `0`）。
+    confirm_from: Option<usize>,
+}
+
+impl LaunchPlan {
+    /// 起こすプロセスの数。関門の判定と文言に使う。
+    ///
+    /// 数えるのが**起動回数**であって対象の件数でないのは、この関門が守るのが「N 個の
+    /// プロセスが一斉に立ち上がる」事故だからである。`$MF`（1 プロセスへ N 引数）は件数が
+    /// 伸びてもプロセスは 1 つで、事故の形が別——そちらへ関門を掛けるかは #1371 で
+    /// 「趣旨が違うので別 Issue」と判断済みなので、ここでは 1 と数える。
+    /// `E`（[`EditPlan::target_count`]）が件数を数えるのとは意図的に違う。
+    ///
+    /// [`EditPlan::target_count`]:
+    ///     crate::presentation::windows::window_state::file_execute_controller::EditPlan
+    fn launch_count(&self) -> usize {
+        self.values.len()
+    }
+
+    /// 起動前に確認ダイアログを出すべきか。
+    fn needs_confirm(&self) -> bool {
+        self.confirm_from
+            .is_some_and(|threshold| self.launch_count() >= threshold)
+    }
 }
 
 /// 外部コマンドを起動できない理由（#867）。
@@ -253,7 +294,7 @@ impl UserCommandController {
                 },
                 |state, cmd, entries| {
                     if let Some(entry) = entries.entry_for_command_id(cmd) {
-                        Self::run_entry(state, entry, MacroTarget::ActivePane);
+                        Self::run_entry(state, entry, MacroTarget::ActivePane, window);
                     }
                     || {}
                 },
@@ -393,9 +434,9 @@ impl UserCommandController {
     /// （内蔵と衝突・語形不正）がキーからだけ効く、という食い違いを作らないため。
     ///
     /// [`user_entries::find_by_alias`]: crate::presentation::command_registry::user_entries::find_by_alias
-    pub fn run_by_alias(state: &mut WindowState, alias: &str) {
+    pub fn run_by_alias(state: &mut WindowState, alias: &str, window: HWND) {
         match Self::entry_for_alias(state, alias) {
-            Some(entry) => Self::run_entry(state, entry, MacroTarget::ActivePane),
+            Some(entry) => Self::run_entry(state, entry, MacroTarget::ActivePane, window),
             None => Self::warn(state, UserCommandBlocked::UnknownAlias),
         }
     }
@@ -425,30 +466,130 @@ impl UserCommandController {
     /// `target` に既定値を置かないのは、**どの対象で動かすかを入口ごとに決めさせる**ため
     /// （#1735）。省略できると、次に足す右クリックメニューが黙ってアクティブペイン基準で
     /// 動き、押した場所と違う対象で外部ツールが走る。
-    pub fn run_entry(state: &mut WindowState, entry: UserCommandConfig, target: MacroTarget) {
+    pub fn run_entry(
+        state: &mut WindowState,
+        entry: UserCommandConfig,
+        target: MacroTarget,
+        window: HWND,
+    ) {
         match Self::run_action(state, entry, &target) {
-            RunAction::Launch(launch) => {
-                let Launch { entry, values } = *launch;
-                let result = crate::infrastructure::user_command_launch::run_user_command(
-                    entry.program().unwrap_or_default(),
-                    entry.args(),
-                    entry.working_dir(),
-                    &values,
-                );
-                if let Err(error) = result {
-                    Self::warn(
-                        state,
-                        match error {
-                            UserCommandError::Missing(command_macro) => {
-                                UserCommandBlocked::Missing(command_macro)
-                            }
-                            UserCommandError::LaunchFailed => UserCommandBlocked::LaunchFailed,
-                        },
+            RunAction::Launch(plan) => {
+                // 確認が要るなら**投函してから**訊く（#1957。`E` の `handle_edit_file` と
+                // 同じ作法）。ここは `&mut WindowState` を握った文脈で、`MessageBoxW` は
+                // OS の中で投函済みの `AppMessage` を同じスレッドの `wnd_proc` へ配送する。
+                // 訊かない登録（＝ほとんど全部）はそのまま起動するので、投函を挟むのは
+                // 実際に尋ねるときだけである。
+                if plan.needs_confirm() {
+                    use crate::presentation::windows::main_window::app_message::{
+                        AppMessage, ModalDialogKind, post_app_message,
+                    };
+                    post_app_message(
+                        window,
+                        AppMessage::ShowModalDialog(ModalDialogKind::UserCommandBulkConfirm {
+                            plan,
+                        }),
                     );
+                    return;
+                }
+                if let Some(reason) = Self::run_plan(&plan) {
+                    Self::warn(state, reason);
                 }
             }
             RunAction::Warn(reason) => Self::warn(state, reason),
         }
+    }
+
+    /// 件数の確認を経てから起動する（[`ModalDialogKind::UserCommandBulkConfirm`] の配送先,
+    /// #1345）。
+    ///
+    /// 借用は 2 区間（`E` の `confirm_bulk_edit_and_run` と同じ形）。起動そのものは
+    /// `WindowState` を要らないので、閉じた後に取り直すのは失敗の通知だけである。
+    /// 件数の関門は [`LaunchPlan::needs_confirm`] が計画に載せて運んでいるので、ここに
+    /// 判断は残っていない。
+    ///
+    /// [`ModalDialogKind::UserCommandBulkConfirm`]:
+    ///     crate::presentation::windows::main_window::app_message::ModalDialogKind::UserCommandBulkConfirm
+    ///
+    /// # Safety
+    ///
+    /// UI スレッドから呼ぶこと。`window` はメインウィンドウであること。
+    pub unsafe fn confirm_bulk_run(window: HWND, plan: LaunchPlan) {
+        // --- 1. 開く前 ---
+        let Some(dialog_service) = (unsafe { popup_host::state_of(window) })
+            .map(|state| state.services.dialog_service.clone())
+        else {
+            return;
+        };
+        // --- 2. モーダル中: 借用ゼロ ---
+        let title = crate::fl!("confirm-user-command-many-title");
+        let message = crate::fl!(
+            "confirm-user-command-many-message",
+            count = plan.launch_count()
+        );
+        if !dialog_service.show_confirm_dialog(Some(window), &title, &message) {
+            return;
+        }
+        let reason = Self::run_plan(&plan);
+        // --- 3. 閉じた後: 取り直して通知だけ ---
+        if let Some(reason) = reason
+            && let Some(state) = unsafe { popup_host::state_of(window) }
+        {
+            Self::warn(state, reason);
+        }
+    }
+
+    /// 計画どおりに順に起動する。**最初の失敗**だけを返す（全部成功なら `None`）。
+    ///
+    /// # 途中で失敗しても残りは続ける
+    ///
+    /// 1 件が起動できなかったからといって、残りを起こさない理由にはならない——利用者が
+    /// 求めたのは「この並びに対して実行すること」で、諦める判断はこちらのものではない
+    /// （`E` の `run_edit_plan` と同じ）。返すのを最初の 1 件に絞るのは、トーストが 1 本しか
+    /// 出ないためである（N 件ぶん積むと画面が埋まり、最初の理由が読めなくなる）。
+    ///
+    /// # 「直列」は起動の順序であって完了待ちではない
+    ///
+    /// [`run_user_command`] は起動したら戻る（終了を待たない）。待つと UI スレッドが
+    /// 外部ツールの実行時間ぶん止まるので、ここでは**マーク順に起こす**ことだけを保証する。
+    /// 前の完了を待って次を起こす形は #1536（内蔵コマンドの列挙）の領分で、ジョブ完了イベント
+    /// を列の駆動に使えるようにしてから決める。
+    ///
+    /// [`run_user_command`]: crate::infrastructure::user_command_launch::run_user_command
+    fn run_plan(plan: &LaunchPlan) -> Option<UserCommandBlocked> {
+        Self::first_failure(plan.values.iter().map(|values| {
+            crate::infrastructure::user_command_launch::run_user_command(
+                plan.entry.program().unwrap_or_default(),
+                plan.entry.args(),
+                plan.entry.working_dir(),
+                values,
+            )
+        }))
+    }
+
+    /// 起動結果の並びから、**最初の失敗**だけを取り出す（全部成功なら `None`）。
+    ///
+    /// [`run_plan`](Self::run_plan) から切り出してあるのは、この規則が**プロセスを起こさずに
+    /// 検証できる唯一の部分**だから。中に埋めたままだと「途中で止めない」も「最初のを返す」も
+    /// 実機でしか確かめられず、後から `?` を挟んでも誰も気付かない。
+    ///
+    /// **並びは最後まで消費する。** `filter_map(Result::err).next()` のように書くと、遅延
+    /// イテレーターが最初の失敗で止まり、**残りの起動が走らなくなる**——戻り値は同じなので
+    /// 型でも目視でも差が出ない。ここが `for` なのはそのためである。
+    fn first_failure(
+        results: impl Iterator<Item = Result<(), UserCommandError>>,
+    ) -> Option<UserCommandBlocked> {
+        let mut first = None;
+        for result in results {
+            if let Err(error) = result {
+                first.get_or_insert(match error {
+                    UserCommandError::Missing(command_macro) => {
+                        UserCommandBlocked::Missing(command_macro)
+                    }
+                    UserCommandError::LaunchFailed => UserCommandBlocked::LaunchFailed,
+                });
+            }
+        }
+        first
     }
 
     /// 起動の判定本体。プロセスは起動せず、何をすべきかだけを返す。
@@ -478,6 +619,9 @@ impl UserCommandController {
             })
             .collect();
 
+        // 可否は**割る前の値**で見る。割った後の要素はどれも 1 件なので結論は同じだが、
+        // チェックが空のときに「割った結果が 0 要素＝起動 0 回で成功」へ静かに落ちるのを
+        // 防ぐ（`$MF` の値が無いことは `Missing` であって、何もしない状態ではない）。
         if let Some(&missing) = used.iter().find(|&&m| !values.has_value(m)) {
             // 理由は利用者が次に取れる行動で選ぶ。ローカルの実体をまったく開いていない
             // なら「ローカルのみ」（場所を移せば解決する）、開いているのに値が無いなら
@@ -489,7 +633,32 @@ impl UserCommandController {
             });
         }
 
-        RunAction::Launch(Box::new(Launch { entry, values }))
+        // `per_item` を書いた登録は、チェック項目 1 件ごとに 1 回ずつ起こす（#1345）。
+        //
+        // **反復するのは項目に紐づくマクロを使っている登録だけ**である。`$D` しか使わない
+        // 登録を N 回起こしても、どの起動もその項目と無関係で、同じ引数のプロセスが N 個
+        // 並ぶだけになる（外部ツール側は成功するので、事故に見えない形で事故になる）。
+        // 「実際に使っているマクロで判断する」のは、すぐ上の可否判定（PR #1286 レビュー
+        // P2）と同じ規則の適用である。
+        let values = if entry.per_item() && used.iter().any(|m| m.is_per_item()) {
+            values.per_marked_item()
+        } else {
+            vec![values]
+        };
+
+        // 閾値はここで読んで計画に載せる。起動側で読み直すと、判定と関門が別々の世代の
+        // 設定を見うる（#1490 の `EditPlan::confirm_from` と同じ）。設定を読むのがこの 1 回
+        // ぶん増えるが、`run_action` は打鍵ごとではなく**実行を確定させたとき**にしか
+        // 来ないので、`config` の doc が言う「安い門を通したあと」に当たる。
+        let confirm_from = match Self::config(state).user_command_confirm_threshold() {
+            0 => None,
+            threshold => Some(threshold),
+        };
+        RunAction::Launch(Box::new(LaunchPlan {
+            entry,
+            values,
+            confirm_from,
+        }))
     }
 
     /// `target` からマクロへ差し込める値を集める。
@@ -749,6 +918,7 @@ mod tests {
             working_dir: None,
             patterns: None,
             context_menus: None,
+            per_item: None,
         }
     }
 
@@ -796,6 +966,62 @@ mod tests {
 
     fn file_item(name: &str) -> crate::domain::FileItem {
         crate::presentation::windows::window_state::pane_test_support::mk_item(name)
+    }
+
+    /// 一覧に `names` を並べ、**全部にチェックを付ける**（`$MF` の対象を作る, #1345）。
+    ///
+    /// フォーカスは先頭行に置く。`get_selected_file_items` はチェック集合が空のときだけ
+    /// フォーカス行へ落ちるので、ここではチェック集合のほうが効く。
+    fn check_items(state: &mut WindowState, names: &[&str]) {
+        let mock = crate::tests::mocks::MockListView::new();
+        for name in names {
+            mock.model_items.lock().unwrap().push(file_item(name));
+        }
+        *mock.item_count.lock().unwrap() = names.len() as i32;
+        *mock.checked_indices.lock().unwrap() = (0..names.len() as i32).collect();
+        *mock.selected_index.lock().unwrap() = Some(0);
+        state.ui.pane_manager.panes[0].active_tab_mut().list_view = Some(Box::new(mock));
+    }
+
+    /// [`file_item`] が作る項目のパス（`C:\\<name>`）。期待値をここから作る。
+    fn item_path(name: &str) -> PathBuf {
+        file_item(name).path
+    }
+
+    /// `per_item` を書いた登録 1 件。
+    fn per_item_entry(name: &str, args: &str) -> UserCommandConfig {
+        UserCommandConfig {
+            per_item: Some(true),
+            ..entry(name, "tool.exe", args)
+        }
+    }
+
+    /// 起動判定が返した計画の値の並びを、`$F` のパスの並びとして取り出す。
+    fn launch_paths(action: Option<RunAction>) -> Vec<PathBuf> {
+        match action {
+            Some(RunAction::Launch(plan)) => plan
+                .values
+                .iter()
+                .map(|values| values.focused.clone().expect("$F の値があるはず"))
+                .collect(),
+            other => panic!("起動できるはずが {other:?}"),
+        }
+    }
+
+    /// `[user_command] confirm_threshold` を仕込んだ state を作る（#1345）。
+    fn set_user_commands_with_threshold(
+        state: &mut WindowState,
+        entries: Vec<UserCommandConfig>,
+        threshold: Option<i64>,
+    ) {
+        let config = AppConfig {
+            user_commands: Some(entries),
+            user_command: Some(crate::domain::config::UserCommandOptionsConfig {
+                confirm_threshold: threshold,
+            }),
+            ..Default::default()
+        };
+        state.services.config_repository = Some(Arc::new(FixedConfigStore(config)));
     }
 
     fn parent_dir_item() -> crate::domain::FileItem {
@@ -1340,6 +1566,7 @@ mod tests {
                 working_dir: Some("$D".to_string()),
                 patterns: None,
                 context_menus: None,
+                per_item: None,
             }],
         );
 
@@ -1409,6 +1636,7 @@ mod tests {
                 working_dir: Some(r"C:\work".to_string()),
                 patterns: None,
                 context_menus: None,
+                per_item: None,
             }],
         );
 
@@ -1588,9 +1816,248 @@ mod tests {
             panic!("ローカルノードなら起動できるべき");
         };
         assert_eq!(
-            launch.values.focused,
-            Some(PathBuf::from("C:\\work")),
-            "起動に使う値もノード由来"
+            launch.values,
+            vec![UserCommandController::macro_values(
+                &state,
+                0,
+                &tree_node("C:\\work")
+            )],
+            "起動 1 回ぶんで、その値はノード由来"
+        );
+    }
+
+    // ===== チェック項目ごとの繰り返し実行（#1345、`per_item`）=====
+
+    /// `per_item` を書いた登録は、チェック項目の**件数ぶん**の起動へ割れる（#1345）。
+    ///
+    /// 並びはマーク順（＝一覧の並び）。順序を落とすと、連番を振る用途や「1 枚目から順に
+    /// 変換する」といった使い方で結果が変わる。各回の `$MF` がその 1 件だけになることまで
+    /// 見るのは、ここが割れていないと**全件を渡す起動が N 回**という最悪の形になるため。
+    #[test]
+    fn per_item_splits_the_launch_once_per_checked_item() {
+        let mut state = local_state();
+        set_user_commands(&mut state, vec![per_item_entry("変換", "$F")]);
+        check_items(&mut state, &["a.txt", "b.txt", "c.txt"]);
+
+        let Some(RunAction::Launch(plan)) = action_at(&state, 0) else {
+            panic!("チェックがあれば起動できるべき");
+        };
+        assert_eq!(plan.launch_count(), 3);
+        assert_eq!(
+            plan.values
+                .iter()
+                .map(|v| v.focused.clone().expect("$F"))
+                .collect::<Vec<_>>(),
+            ["a.txt", "b.txt", "c.txt"].map(item_path).to_vec(),
+            "マーク順に 1 件ずつ"
+        );
+        for (values, name) in plan.values.iter().zip(["a.txt", "b.txt", "c.txt"]) {
+            assert_eq!(
+                values.marked,
+                vec![item_path(name)],
+                "各回の $MF はその 1 件だけ"
+            );
+        }
+    }
+
+    /// `per_item` を書いていない登録は 1 回だけ起動する（#1345 以前の挙動）。
+    ///
+    /// **既定を変えないことの番人**。既定で反復するようにすると、`$MF` を書いた既存の登録が
+    /// 設定を触っていない環境で黙って N プロセスを起こすようになる。
+    #[test]
+    fn without_per_item_the_launch_stays_single() {
+        let mut state = local_state();
+        set_user_commands(&mut state, vec![entry("まとめて", "tool.exe", "$MF")]);
+        check_items(&mut state, &["a.txt", "b.txt", "c.txt"]);
+
+        let Some(RunAction::Launch(plan)) = action_at(&state, 0) else {
+            panic!("チェックがあれば起動できるべき");
+        };
+        assert_eq!(plan.launch_count(), 1);
+        assert_eq!(
+            plan.values[0].marked,
+            ["a.txt", "b.txt", "c.txt"].map(item_path).to_vec(),
+            "1 プロセスへ全件を渡す従来の形"
+        );
+    }
+
+    /// 項目を指すマクロを 1 つも使っていない登録は、`per_item` を書いても反復しない（#1345）。
+    ///
+    /// 反復しても**どの起動もその項目と無関係**で、同じ引数のプロセスが N 個並ぶだけになる
+    /// （外部ツール側は成功するので、事故に見えない形で事故になる）。判定の材料が
+    /// 「チェックの件数」ではなく「テンプレートが何を指しているか」であることを押さえる。
+    #[test]
+    fn per_item_does_not_repeat_a_command_that_names_no_item() {
+        let mut state = local_state();
+        // (説明, 引数テンプレート, 作業ディレクトリ, 期待する起動回数)
+        let cases = [
+            ("場所しか指していない", "$D", None, 1),
+            ("マクロを使わない", "--build", None, 1),
+            ("作業ディレクトリだけが場所", "--build", Some("$D"), 1),
+            ("引数が項目を指す", "$F", None, 3),
+            ("作業ディレクトリが項目を指す", "--build", Some("$N"), 3),
+        ];
+
+        for (desc, args, working_dir, expected) in cases {
+            set_user_commands(
+                &mut state,
+                vec![UserCommandConfig {
+                    working_dir: working_dir.map(str::to_string),
+                    ..per_item_entry("反復", args)
+                }],
+            );
+            check_items(&mut state, &["a.txt", "b.txt", "c.txt"]);
+            let Some(RunAction::Launch(plan)) = action_at(&state, 0) else {
+                panic!("{desc}: 起動できるべき");
+            };
+            assert_eq!(plan.launch_count(), expected, "{desc}");
+        }
+    }
+
+    /// チェックが無ければカーソル行 1 件へ落ちる（`get_selected_file_items` の規則そのもの）。
+    ///
+    /// **0 回起動で成功、にはしない。** 対象が取れないことは `Missing` であって、静かに
+    /// 何もしない状態ではない——そこを取り違えると「押しても無反応」になる。
+    #[test]
+    fn per_item_falls_back_to_the_cursor_row_and_never_launches_zero_times() {
+        let mut state = local_state();
+        set_user_commands(&mut state, vec![per_item_entry("変換", "$F")]);
+
+        // チェック無し・カーソルだけ → 1 件。
+        focus_item(&mut state, file_item("only.txt"));
+        assert_eq!(
+            launch_paths(action_at(&state, 0)),
+            vec![item_path("only.txt")]
+        );
+
+        // 一覧そのものが空 → 起動しない（理由つき）。
+        state.ui.pane_manager.panes[0].active_tab_mut().list_view = None;
+        assert_eq!(
+            action_at(&state, 0),
+            Some(RunAction::Warn(UserCommandBlocked::Missing(
+                CommandMacro::FullPath
+            )))
+        );
+    }
+
+    /// 件数の関門は**起動回数**を閾値と比べる（#1345 / #1371）。
+    ///
+    /// 境界（ちょうど閾値）で訊く側に倒すのは、閾値の意味が「この回数**以上**」だから。
+    /// `0` は「確認しない」で、これが効かないと閾値を消せない。
+    #[test]
+    fn the_confirmation_gate_counts_launches_not_targets() {
+        let mut state = local_state();
+
+        // (説明, 閾値, チェック件数, 反復するか, 確認するか)
+        let cases = [
+            ("閾値ちょうど", Some(3), 3, true, true),
+            ("閾値の 1 つ手前", Some(4), 3, true, false),
+            ("閾値を超える", Some(2), 3, true, true),
+            ("0 は確認しない", Some(0), 3, true, false),
+            // 反復しない登録は起動 1 回。件数が伸びても 1 プロセスなので訊かない
+            // （`$MF` へ関門を掛けるかは #1371 で別 Issue と判断済み）。
+            ("$MF は件数が伸びても 1 回", Some(2), 5, false, false),
+            ("未設定は既定の 10 回", None, 3, true, false),
+        ];
+
+        for (desc, threshold, checked, repeats, expects_confirm) in cases {
+            let entry = if repeats {
+                per_item_entry("変換", "$F")
+            } else {
+                entry("まとめて", "tool.exe", "$MF")
+            };
+            set_user_commands_with_threshold(&mut state, vec![entry], threshold);
+            let names: Vec<String> = (0..checked).map(|i| format!("f{i}.txt")).collect();
+            let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+            check_items(&mut state, &refs);
+
+            let Some(RunAction::Launch(plan)) = action_at(&state, 0) else {
+                panic!("{desc}: 起動できるべき");
+            };
+            assert_eq!(plan.needs_confirm(), expects_confirm, "{desc}");
+        }
+    }
+
+    /// 既定（設定を書いていない環境）でも、10 回以上なら訊く（#1345 / #1371）。
+    ///
+    /// 上の表の「未設定は既定の 10 回」は**訊かない側**しか見ていない。既定の値そのものを
+    /// 定数から取らずに書き写すと、既定を変えたときにこの行だけが古い値で緑のまま残る。
+    #[test]
+    fn the_default_threshold_still_asks_for_a_large_repeat() {
+        use crate::domain::config::DEFAULT_LAUNCH_CONFIRM_THRESHOLD;
+
+        let mut state = local_state();
+        set_user_commands(&mut state, vec![per_item_entry("変換", "$F")]);
+        let names: Vec<String> = (0..DEFAULT_LAUNCH_CONFIRM_THRESHOLD)
+            .map(|i| format!("f{i}.txt"))
+            .collect();
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        check_items(&mut state, &refs);
+
+        let Some(RunAction::Launch(plan)) = action_at(&state, 0) else {
+            panic!("起動できるべき");
+        };
+        assert_eq!(
+            plan.launch_count(),
+            DEFAULT_LAUNCH_CONFIRM_THRESHOLD as usize
+        );
+        assert!(plan.needs_confirm(), "既定の閾値ちょうどなら訊く");
+    }
+
+    /// 途中の失敗で止めず、返すのは**最初の失敗だけ**（#1345）。
+    ///
+    /// 数え上げまで見るのが肝。`filter_map(Result::err).next()` のような遅延の書き方は
+    /// **戻り値が同じまま残りの起動を飛ばす**ので、返り値だけを見ていると通ってしまう
+    /// （実機では「3 件マークして 2 件目で失敗すると 3 件目が起動しない」になる）。
+    #[test]
+    fn every_launch_is_attempted_and_only_the_first_failure_is_reported() {
+        use std::cell::Cell;
+
+        let attempted = Cell::new(0usize);
+        let results = [
+            Ok(()),
+            Err(UserCommandError::LaunchFailed),
+            Err(UserCommandError::Missing(CommandMacro::FullPath)),
+            Ok(()),
+        ];
+        let reason = UserCommandController::first_failure(results.into_iter().inspect(|_| {
+            attempted.set(attempted.get() + 1);
+        }));
+
+        assert_eq!(attempted.get(), 4, "失敗の後も残りを起動し続けるべき");
+        assert_eq!(
+            reason,
+            Some(UserCommandBlocked::LaunchFailed),
+            "2 番目（最初の失敗）の理由を返すべき"
+        );
+
+        // 全部成功なら通知しない。
+        assert_eq!(
+            UserCommandController::first_failure([Ok(()), Ok(())].into_iter()),
+            None
+        );
+        // 1 件も無ければ（起動 0 回の計画は作らないが）当然 `None`。
+        assert_eq!(
+            UserCommandController::first_failure(std::iter::empty()),
+            None
+        );
+    }
+
+    /// ツリーから起動した `per_item` の登録は、押したノード 1 件だけを対象にする（#1735）。
+    ///
+    /// ツリーに複数チェックは無いので、`$MF` をノード 1 件へ落とす既存の規則がそのまま
+    /// 起動回数 1 になる。ここが一覧のチェック集合を見に行くと、**押していないフォルダーの
+    /// 中身**に対して N 回起動する（#1103 / #1113 と同型）。
+    #[test]
+    fn a_tree_target_repeats_only_over_the_node_itself() {
+        let mut state = local_state();
+        set_user_commands(&mut state, vec![per_item_entry("変換", "$F")]);
+        check_items(&mut state, &["a.txt", "b.txt", "c.txt"]);
+
+        assert_eq!(
+            launch_paths(action_at_for(&state, 0, &tree_node("C:\\work"))),
+            vec![PathBuf::from("C:\\work")],
+            "一覧のチェックではなく押したノード 1 件"
         );
     }
 

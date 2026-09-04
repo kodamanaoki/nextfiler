@@ -934,6 +934,8 @@ confirm-apply-viewprops-title = 表示設定の一括適用
 confirm-apply-viewprops-message = このフォルダー以下のすべてのサブフォルダーに、現在の表示設定（表示モード・ソート・列・隠しファイル）を適用します。各サブフォルダーの個別設定は上書きされます。よろしいですか？
 confirm-edit-many-title = 複数のファイルを編集
 confirm-edit-many-message = { $count } 件のファイルをエディターで開きます。よろしいですか？
+confirm-user-command-many-title = 外部コマンドの繰り返し実行
+confirm-user-command-many-message = { $count } 個のプロセスを起動します。よろしいですか？
 
 # フォルダー個別の表示設定を捨てて既定へ戻す（#1492・一括適用の逆向き）
 menu-view-reset-props = このフォルダーの表示設定を既定に戻す(&D)
@@ -1218,6 +1220,7 @@ settings-executable-browse-filter-exe = 実行ファイル
 settings-executable-browse-filter-all = すべてのファイル
 dialog-settings-category-user-commands = ユーザーコマンド
 settings-user-commands-description = Shift+X のランチャーに並べる外部コマンドを登録します。並び順がそのままランチャーの並びになります。右クリックメニューにも出せます。
+settings-user-commands-threshold-label = この回数以上を起動するときは確認する（既定 { $default } 回。0 で確認しない）
 settings-user-commands-btn-add = 追加...
 settings-user-commands-btn-edit = 編集...
 settings-user-commands-unnamed = (名前未設定)
@@ -1239,6 +1242,7 @@ user-command-edit-label-program = 実行ファイル
 user-command-edit-label-args = 引数（マクロが使えます）
 user-command-edit-label-workdir = 作業ディレクトリ（省略可）
 user-command-edit-label-patterns = 表示する対象のファイル名（省略可。例: *.png;*.jpg）
+user-command-edit-label-per-item = チェック項目 1 件ごとに繰り返し実行する
 user-command-edit-label-context-menus = 右クリックメニューに表示（省略可）
 user-command-scope-item = 項目の上
 user-command-scope-background = 余白の上

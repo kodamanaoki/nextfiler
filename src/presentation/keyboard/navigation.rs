@@ -136,7 +136,7 @@ impl KeyboardHandler {
                 // 畳むのを後にすると失敗トーストが編集中の帯の上に出る。
                 OmnibarController::deactivate_edit(state, window);
                 LayoutController::restore_active_pane_focus(state);
-                UserCommandController::run_by_alias(state, &alias);
+                UserCommandController::run_by_alias(state, &alias, window);
                 return Some(LRESULT(0));
             }
 

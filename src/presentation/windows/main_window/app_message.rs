@@ -466,6 +466,16 @@ pub enum ModalDialogKind {
     BulkEditConfirm {
         plan: Box<crate::presentation::windows::window_state::file_execute_controller::EditPlan>,
     },
+    /// ユーザーコマンドを項目ごとに繰り返し起動するときの件数確認（#1345、投函は #1957）。
+    ///
+    /// 起動の計画は押した時点で確定済み。配送先は訊いて起動するだけで `WindowState` を要らない。
+    /// [`BulkEditConfirm`](Self::BulkEditConfirm) と別の枠にしてあるのは、数えているものが
+    /// 違うから——あちらは開くファイルの件数、こちらは**起こすプロセスの数**である。
+    UserCommandBulkConfirm {
+        plan: Box<
+            crate::presentation::windows::window_state::user_command_controller::LaunchPlan,
+        >,
+    },
     /// タグの管理（作成・改名・色変更・削除, #1317）。
     TagManage,
     /// タグの自動付与ルールの編集（#1455）。

@@ -13,11 +13,15 @@ use std::cell::RefCell;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Gdi::HFONT;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetDlgItem, LB_ADDSTRING, LB_GETCURSEL, LB_RESETCONTENT, LB_SETCURSEL, SWP_NOACTIVATE,
-    SWP_NOZORDER, SendMessageW, SetWindowPos, WS_CHILD, WS_EX_CLIENTEDGE, WS_VISIBLE, WS_VSCROLL,
+    ES_AUTOHSCROLL, ES_NUMBER, GetDlgItem, GetWindowTextLengthW, GetWindowTextW, LB_ADDSTRING,
+    LB_GETCURSEL, LB_RESETCONTENT, LB_SETCURSEL, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW,
+    SetWindowPos, WINDOW_STYLE, WS_BORDER, WS_CHILD, WS_EX_CLIENTEDGE, WS_VISIBLE, WS_VSCROLL,
 };
 
-use crate::domain::config::{AppConfig as Config, UserCommandConfig};
+use crate::domain::config::{
+    AppConfig as Config, DEFAULT_LAUNCH_CONFIRM_THRESHOLD, MAX_LAUNCH_CONFIRM_THRESHOLD,
+    UserCommandConfig,
+};
 use crate::presentation::dialogs::control_builder::{
     ControlBuilder, GroupMember, LIST_BOX_SELECTABLE,
 };
@@ -35,6 +39,8 @@ pub const ID_UC_BTN_EDIT: i32 = 1103;
 pub const ID_UC_BTN_DELETE: i32 = 1104;
 pub const ID_UC_BTN_UP: i32 = 1105;
 pub const ID_UC_BTN_DOWN: i32 = 1106;
+pub const ID_UC_THRESHOLD_LABEL: i32 = 1107;
+pub const ID_UC_THRESHOLD_EDIT: i32 = 1108;
 
 const DESC: (i32, i32, i32, i32) = (16, 12, 460, 36);
 const LISTBOX: (i32, i32, i32, i32) = (16, 56, 488, 250);
@@ -47,6 +53,9 @@ const BTN_EDIT_X: i32 = BTN_ADD_X + BTN_W + 8; // 120
 const BTN_DELETE_X: i32 = BTN_EDIT_X + BTN_W + 8; // 224
 const BTN_UP_X: i32 = BTN_DELETE_X + BTN_W + 8; // 328
 const BTN_DOWN_X: i32 = BTN_UP_X + BTN_ARROW_W + 8; // 376
+/// 件数の確認（#1345）は登録の並びとは別の話なので、ボタン帯より下へ独立して置く。
+const THRESHOLD_LABEL: (i32, i32, i32, i32) = (16, BTN_Y + BTN_H + 12, 488, 36);
+const THRESHOLD_EDIT: (i32, i32, i32, i32) = (16, THRESHOLD_LABEL.1 + 40, 120, 24);
 
 /// (id, x, 幅)。生成・再配置で共有する。
 const BUTTONS: &[(i32, i32, i32)] = &[
@@ -57,7 +66,7 @@ const BUTTONS: &[(i32, i32, i32)] = &[
     (ID_UC_BTN_DOWN, BTN_DOWN_X, BTN_ARROW_W),
 ];
 
-const ALL_IDS: [i32; 7] = [
+const ALL_IDS: [i32; 9] = [
     ID_UC_DESC_LABEL,
     ID_UC_LISTBOX,
     ID_UC_BTN_ADD,
@@ -65,12 +74,45 @@ const ALL_IDS: [i32; 7] = [
     ID_UC_BTN_DELETE,
     ID_UC_BTN_UP,
     ID_UC_BTN_DOWN,
+    ID_UC_THRESHOLD_LABEL,
+    ID_UC_THRESHOLD_EDIT,
 ];
+
+/// 確認閾値の入力欄に出す初期値。`None`（既定のまま）は空欄。
+fn threshold_text(value: Option<i64>) -> String {
+    value.map(|v| v.to_string()).unwrap_or_default()
+}
+
+/// 入力された閾値を保存値へ丸める。空欄は `None`（＝既定）。
+///
+/// `write_to_config` の中へ直接書かずに関数へ出してあるのは `panel_editor` と同じ理由で、
+/// `write_to_config` が HWND を要求してテストから呼べないため。中に置いたままだとテスト側で
+/// 丸め方を書き写すことになり、**実装のクランプを外しても書き写しのほうが緑を出し続ける**。
+fn clamp_threshold(typed: Option<i64>) -> Option<i64> {
+    typed.map(|count| count.clamp(0, MAX_LAUNCH_CONFIRM_THRESHOLD))
+}
+
+/// 数値入力欄を読む。空欄は `None`（既定のまま）、数値として読めない入力も `None` へ倒す。
+///
+/// `ES_NUMBER` が数字以外を弾くので、ここへ来る非数値は事実上「空欄」と桁あふれだけである。
+fn read_number(hwnd: HWND) -> Option<i64> {
+    let length = unsafe { GetWindowTextLengthW(hwnd) };
+    if length <= 0 {
+        return None;
+    }
+    let mut buffer = vec![0u16; length as usize + 1];
+    let written = unsafe { GetWindowTextW(hwnd, &mut buffer) };
+    String::from_utf16_lossy(&buffer[..written.max(0) as usize])
+        .trim()
+        .parse::<i64>()
+        .ok()
+}
 
 /// ユーザーコマンドカテゴリのパネル。
 pub struct UserCommandsPanel {
     container: HWND,
     listbox: HWND,
+    threshold: HWND,
     h_font: HFONT,
     /// 編集中の登録（OK 押下で config へ書き出す）。
     entries: RefCell<Vec<UserCommandConfig>>,
@@ -120,6 +162,44 @@ pub fn create(
         };
     }
 
+    ControlBuilder::new(parent, dpi)
+        .text(&crate::fl!(
+            "settings-user-commands-threshold-label",
+            default = DEFAULT_LAUNCH_CONFIRM_THRESHOLD.to_string()
+        ))
+        .rect(
+            THRESHOLD_LABEL.0,
+            THRESHOLD_LABEL.1,
+            THRESHOLD_LABEL.2,
+            THRESHOLD_LABEL.3,
+        )
+        .id(ID_UC_THRESHOLD_LABEL)
+        .build()?;
+
+    let threshold = ControlBuilder::new(parent, dpi)
+        .class(windows::core::w!("EDIT"))
+        .text(&threshold_text(
+            config
+                .user_command
+                .as_ref()
+                .and_then(|c| c.confirm_threshold),
+        ))
+        .style(
+            WS_CHILD
+                | WS_VISIBLE
+                | WS_BORDER
+                | WINDOW_STYLE(ES_NUMBER as u32)
+                | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+        )
+        .rect(
+            THRESHOLD_EDIT.0,
+            THRESHOLD_EDIT.1,
+            THRESHOLD_EDIT.2,
+            THRESHOLD_EDIT.3,
+        )
+        .id(ID_UC_THRESHOLD_EDIT)
+        .build()?;
+
     DialogHelper::apply_font_to_controls(parent, &ALL_IDS, h_font);
 
     // 編集中は**不完全な登録も保持する**（`user_commands()` の絞り込みは実行時のもので、
@@ -128,6 +208,7 @@ pub fn create(
     let panel = UserCommandsPanel {
         container: parent,
         listbox,
+        threshold,
         h_font,
         entries: RefCell::new(entries),
     };
@@ -269,6 +350,12 @@ impl SettingsPanel for UserCommandsPanel {
         // `skip_serializing_if = "Option::is_none"` でキーごと消え、**旧 config の登録が
         // 生き残る**（＝設定で消したのにランチャーへまだ出る。#855 と同型）。
         config.user_commands = Some(self.entries.borrow().clone());
+
+        // clone-modify-write（`SettingsPanel::write_to_config` の規約）。登録の配列とは
+        // 別セクションなので、片方だけを書き換える。
+        let mut options = config.user_command.clone().unwrap_or_default();
+        options.confirm_threshold = clamp_threshold(read_number(self.threshold));
+        config.user_command = Some(options);
     }
 
     fn reposition(&self, dpi: u32) {
@@ -292,8 +379,12 @@ impl SettingsPanel for UserCommandsPanel {
                     place(ctrl, (x, BTN_Y, w, BTN_H));
                 }
             }
+            if let Ok(ctrl) = GetDlgItem(Some(self.container), ID_UC_THRESHOLD_LABEL) {
+                place(ctrl, THRESHOLD_LABEL);
+            }
         }
         place(self.listbox, LISTBOX);
+        place(self.threshold, THRESHOLD_EDIT);
     }
 
     fn apply_font(&self, font: HFONT) {
@@ -330,6 +421,7 @@ mod tests {
             working_dir: None,
             patterns: None,
             context_menus: None,
+            per_item: None,
         }
     }
 
@@ -393,5 +485,58 @@ mod tests {
             last_x + last_w <= LISTBOX.0 + LISTBOX.2,
             "最後のボタンがリストの右端をはみ出している"
         );
+    }
+
+    /// 確認件数の欄はボタン帯の下に収まり、パネルの下端（ボタン領域）を越えない（#1345）。
+    ///
+    /// 越えると入力欄が OK / キャンセルの帯に隠れて**触れない設定**になる。DPI を上げると
+    /// 顕在化するので、96 DPI の目視だけでは気付けない。
+    #[test]
+    fn the_threshold_field_sits_below_the_buttons_and_inside_the_panel() {
+        use crate::presentation::dialogs::settings_dialog::layout::BUTTON_AREA_TOP;
+
+        assert!(
+            THRESHOLD_LABEL.1 >= BTN_Y + BTN_H,
+            "確認件数の見出しがボタン帯に重なっている"
+        );
+        assert!(
+            THRESHOLD_EDIT.1 >= THRESHOLD_LABEL.1 + THRESHOLD_LABEL.3,
+            "入力欄が見出しに重なっている"
+        );
+        assert!(
+            THRESHOLD_EDIT.1 + THRESHOLD_EDIT.3 <= BUTTON_AREA_TOP,
+            "入力欄がボタン領域へはみ出している: {} > {BUTTON_AREA_TOP}",
+            THRESHOLD_EDIT.1 + THRESHOLD_EDIT.3
+        );
+    }
+
+    /// 書き出し側でも閾値をクランプする（#1345。`panel_editor` と同じ表）。
+    ///
+    /// `0` を下限へ丸めないのは、それが利用者の明示的な「確認を出すな」だから。
+    #[test]
+    fn the_threshold_is_clamped_on_write() {
+        assert_eq!(clamp_threshold(None), None, "空欄は既定のまま");
+        assert_eq!(clamp_threshold(Some(0)), Some(0), "0 は確認しない");
+        assert_eq!(clamp_threshold(Some(25)), Some(25));
+        assert_eq!(
+            clamp_threshold(Some(-5)),
+            Some(0),
+            "負値は 0（確認しない）へ寄せる"
+        );
+        assert_eq!(
+            clamp_threshold(Some(MAX_LAUNCH_CONFIRM_THRESHOLD + 1)),
+            Some(MAX_LAUNCH_CONFIRM_THRESHOLD)
+        );
+    }
+
+    /// 入力欄の初期値は保存値をそのまま出し、未設定は空欄（＝既定のまま）。
+    ///
+    /// 未設定のときに既定値（10）を書き込んで見せると、**一度開いて OK を押しただけで
+    /// 明示指定へ変わる**——次に既定を変えてもその環境だけ古い値のまま残る。
+    #[test]
+    fn an_unset_threshold_shows_as_an_empty_field() {
+        assert_eq!(threshold_text(None), "");
+        assert_eq!(threshold_text(Some(0)), "0");
+        assert_eq!(threshold_text(Some(25)), "25");
     }
 }
