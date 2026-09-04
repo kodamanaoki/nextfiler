@@ -343,6 +343,19 @@ impl ListViewOperation for MockListView {
             .unwrap()
             .push(format!("set_natural_sort({natural})"));
     }
+    /// 常時オートフィット（#1829）の合わせ直し要求。実際の合わせ直しは実ウィンドウが要るので、
+    /// **呼ばれたことだけ**記録する（幅の決まり方は `autofit` 側のテストが受け持つ）。
+    fn request_auto_fit(&self) {
+        self.calls.lock().unwrap().push("request_auto_fit".into());
+    }
+    /// 保存済み列幅（#834）の適用。設定を off へ戻したときの引き直し（#1829）が
+    /// **どのタブへ、どの値で**届いたかを見るため、列名と幅まで記録する。
+    fn apply_saved_column_widths(&self, widths: &std::collections::BTreeMap<String, i32>) {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("apply_saved_column_widths({widths:?})"));
+    }
     /// 計算済みフォルダーサイズの比較キーへの反映（#1426）。並べ替えの中身は
     /// `FileItemModel::set_measured_sizes` 側のテストが受け持つので、モックは渡された値を
     /// 控え、並べ替えの有無は [`MockListView::set_measured_sizes_reorder`] の設定で答える。

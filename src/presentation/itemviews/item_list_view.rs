@@ -94,6 +94,9 @@ mod selection_ops;
 mod uia;
 mod view_ops;
 
+/// フラグはプロセス全体で 1 つなので、触るテストは RAII ガードで直列化する（#1829）。
+#[cfg(test)]
+pub(crate) use autofit::AutoFitGuard;
 /// 常時オートフィット（#1829）のプロセス全体フラグ。設定の反映は
 /// `ViewSettingsController::apply_auto_fit_columns` から行う。
 pub use autofit::{auto_fit_columns_enabled, set_auto_fit_columns_enabled};
@@ -1019,6 +1022,10 @@ struct ColumnState {
     /// [`autofit::mark_dirty`] が立て、`WM_PAINT` の [`autofit::arm_if_dirty`] がデバウンス
     /// タイマーを張り、[`autofit::run_pending`] が実際に合わせて落とす。
     autofit_dirty: bool,
+    /// デバウンスのタイマーを張り済みか（#1829）。**新しい印が来たときだけ張り直す**ための
+    /// もので、これが無いと `WM_PAINT` のたびに数え直されて「内容の静穏」ではなく「描画の
+    /// 静穏」を測ることになる（hover の再描画が続くあいだ永久に明けない）。
+    autofit_armed: bool,
 }
 
 /// 確定した列幅（列 config キー → 96dpi 論理 px）を、親が引き取る pending へ載せる（#834）。
@@ -2337,6 +2344,14 @@ unsafe extern "system" fn dispatch(
                 if let Some(state) = state_mut(hwnd) {
                     let width = (lparam.0 & 0xFFFF) as i32;
                     let height = ((lparam.0 >> 16) & 0xFFFF) as i32;
+                    // 幅が変われば常時オートフィット（#1829）の答えも変わる。**クライアント幅は
+                    // 列幅の上限**（`autofit::fitted_width` → `clamp_width`）なので、狭いペインで
+                    // 上限に張り付いた列は広げても省略されたまま、広いペインで決めた列は狭めると
+                    // 画面外へはみ出したままになる。内容も列構成も変わらないので、ここで印を
+                    // 立てないとその一覧を見ているあいだ二度と合わない。
+                    if width != state.client_width {
+                        autofit::mark_dirty(state);
+                    }
                     state.viewport_height = height;
                     state.client_width = width;
                     state.layouter.set_viewport_height(height);
@@ -3819,6 +3834,24 @@ impl ItemListView {
     fn alternating_fill_for_test(&self) -> Option<COLORREF> {
         unsafe { state_mut(self.handle) }.and_then(|s| s.alternating_fill)
     }
+
+    /// 常時オートフィット（#1829）の合わせ直しの印が立っているか。
+    ///
+    /// **印を立てる 3 か所を個別に守るための検査点。** 内容の変化は
+    /// `always_autofit_widens_the_name_column_and_never_persists_it` が入口から幅で見られるが、
+    /// ヘッダーラベルの作り直し（ロケール切替）と非同期セルの着地（#1105）は、幅が動くとは
+    /// 限らない（同じラベル・短い状態文字列）ので外から見えない。印の有無なら、公開 API を
+    /// 叩いた結果として観測できる。
+    fn autofit_dirty_for_test(&self) -> bool {
+        unsafe { state_mut(self.handle) }.is_some_and(|s| s.columns.autofit_dirty)
+    }
+
+    /// 印を落とす（試験用）。「この操作で初めて立った」ことを言うための下ごしらえ。
+    fn clear_autofit_dirty_for_test(&self) {
+        if let Some(state) = unsafe { state_mut(self.handle) } {
+            state.columns.autofit_dirty = false;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -3997,6 +4030,80 @@ mod tests {
     /// 連結して組むのは、この定数の値そのものが本体側の目印と一致してしまうのを避けるため。
     const TEST_MOD: &str = concat!("mod", " tests {");
 
+    /// このビューを構成する全ソースを、コメントを落とした行の集合として返す（#1829）。
+    ///
+    /// **`include_str!` で数え上げない。** 対象を書き並べる形だと、走査器の穴はいつも
+    /// 「少なく拾う側」へ倒れる——`ColumnState` の各フィールドは親モジュールの private なので
+    /// `item_list_view/` 配下の**どのファイルからでも**代入でき、一覧に載せ忘れたファイルへ
+    /// 1 行足すだけで下の 2 本を迂回できてしまう。ディレクトリを読めば、後から足したファイルも
+    /// 自動的に対象に入る。
+    fn view_sources() -> Vec<(String, Vec<String>)> {
+        let root =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/presentation/itemviews");
+        let mut files = vec![root.join("item_list_view.rs")];
+        let mut dirs = vec![root.join("item_list_view")];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(&dir).expect("ビューのソースを読めない") {
+                let path = entry.expect("ソースの列挙に失敗").path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    files.push(path);
+                }
+            }
+        }
+        assert!(
+            files.len() >= 16,
+            "走査対象が {} 件しか無い。ディレクトリの読み取りが壊れている",
+            files.len()
+        );
+        files
+            .into_iter()
+            .map(|path| {
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let src = std::fs::read_to_string(&path).expect("ソースを読めない");
+                // テスト自身が同じ綴りを含むので、テストモジュールより前だけを見る。
+                // コメントも落とす（文言だけで通ると、実装を写し戻しても緑のままになる）。
+                let code = src
+                    .split(TEST_MOD)
+                    .next()
+                    .unwrap_or("")
+                    .lines()
+                    .filter(|line| {
+                        let t = line.trim_start();
+                        !t.starts_with("//") && !t.starts_with("///")
+                    })
+                    .map(str::to_owned)
+                    .collect();
+                (name, code)
+            })
+            .collect()
+    }
+
+    /// `needle` を含む行が、ビューのソース全体で `expected` 行だけであること（#1829）。
+    fn assert_single_writer(needle: &str, expected_in: &str, message: &str) {
+        let mut found: Vec<String> = Vec::new();
+        for (name, code) in view_sources() {
+            for line in code.iter().filter(|line| line.contains(needle)) {
+                found.push(format!("{name}: {}", line.trim()));
+            }
+        }
+        assert_eq!(
+            found.len(),
+            1,
+            "`{needle}` を書いている場所が 1 つでない（{expected_in} の中だけのはず）。{message}
+{found:#?}"
+        );
+        assert!(
+            found[0].starts_with(expected_in),
+            "`{needle}` を書いているのが {expected_in} ではない。{message}
+{found:#?}"
+        );
+    }
+
     /// 列定義の据え付け口が 1 つであること（#1829）。
     ///
     /// 常時オートフィットは「列が変わったら合わせ直す」を **合流点 1 か所**で拾う設計にして
@@ -4006,44 +4113,16 @@ mod tests {
     /// （#1105 のゲート追随と同じ穴）。写しが復活したらここで赤くする。
     #[test]
     fn the_column_metrics_have_a_single_install_point() {
-        // 走査対象は列定義を触りうる 2 ファイル。コメントは落として見る（文言だけで通ると、
-        // 実装を写し戻しても緑のままになる）。
-        const SOURCES: [(&str, &str); 2] = [
-            ("item_list_view.rs", include_str!("item_list_view.rs")),
-            (
-                "item_list_view/view_ops.rs",
-                include_str!("item_list_view/view_ops.rs"),
-            ),
-        ];
-        for (name, src) in SOURCES {
-            // テスト自身が同じ綴りを含むので、テストモジュールより前だけを見る。
-            let src = src.split(TEST_MOD).next().expect("走査が壊れている");
-            let code: Vec<&str> = src
-                .lines()
-                .filter(|line| {
-                    let t = line.trim_start();
-                    !t.starts_with("//") && !t.starts_with("///")
-                })
-                .collect();
-            let metrics = code
-                .iter()
-                .filter(|line| line.contains("state.metrics = "))
-                .count();
-            let headers = code
-                .iter()
-                .filter(|line| line.contains("state.headers = "))
-                .count();
-            // 据え付けは `install_metrics` / `relabel_headers` の中の 1 回ずつだけ。
-            let expected = if name == "item_list_view.rs" { 1 } else { 0 };
-            assert_eq!(
-                metrics, expected,
-                "{name}: `state.metrics` への代入が `install_metrics` の外にある（#1829）。                 列を作り直す経路が合わせ直しの印を通らなくなる"
-            );
-            assert_eq!(
-                headers, expected,
-                "{name}: `state.headers` への代入が `relabel_headers` の外にある（#1829）。                 ヘッダーラベルは列幅の下限を決めるので、ロケール切替で合わせ直しが漏れる"
-            );
-        }
+        assert_single_writer(
+            "state.metrics = ",
+            "item_list_view.rs",
+            "列を作り直す経路が合わせ直しの印（`install_metrics`）を通らなくなる",
+        );
+        assert_single_writer(
+            "state.headers = ",
+            "item_list_view.rs",
+            "ヘッダーラベルは列幅の下限を決めるので、`relabel_headers` を通らないとロケール切替で合わせ直しが漏れる",
+        );
     }
 
     /// 列幅が config へ向かう口が 1 つであること（#1829）。
@@ -4054,31 +4133,97 @@ mod tests {
     /// 残る。落ちても**コンパイルは通り、off のテストは全部緑のまま**なので走査で縛る。
     #[test]
     fn column_widths_reach_the_config_through_one_gate() {
-        const SOURCES: [(&str, &str); 2] = [
-            ("item_list_view.rs", include_str!("item_list_view.rs")),
-            (
-                "item_list_view/autofit.rs",
-                include_str!("item_list_view/autofit.rs"),
-            ),
-        ];
-        for (name, src) in SOURCES {
-            // テスト自身が同じ綴りを含むので、テストモジュールより前だけを見る。
-            let src = src.split(TEST_MOD).next().expect("走査が壊れている");
-            let assignments = src
-                .lines()
-                .filter(|line| {
-                    let t = line.trim_start();
-                    !t.starts_with("//") && !t.starts_with("///")
-                })
-                .filter(|line| line.contains("columns.pending_widths = "))
-                .count();
-            // `stage_pending_widths` の中の 1 回だけ。`take()` は読み出しなので数に入らない。
-            let expected = if name == "item_list_view.rs" { 1 } else { 0 };
-            assert_eq!(
-                assignments, expected,
-                "{name}: `pending_widths` への代入が `stage_pending_widths` の外にある（#1829）"
-            );
+        // `take()` は読み出しなので数に入らない。
+        assert_single_writer(
+            "columns.pending_widths = ",
+            "item_list_view.rs",
+            "その経路の幅だけが `stage_pending_widths` の門番を素通りして config へ漏れる",
+        );
+    }
+
+    /// 合わせ直しの印を立てる 3 か所が、それぞれ生きていること（#1829）。
+    ///
+    /// 幅で見られるのは内容の変化だけ（`always_autofit_widens_...`）。残る 2 つ——ヘッダー
+    /// ラベルの作り直しと非同期セルの着地——は**幅が動くとは限らない**（ロケールを変えなければ
+    /// ラベルは同じ、「状態」列の値は短い）ので、外から見える結果では守れない。**どちらの
+    /// `mark_dirty` を消しても既存テストは全部緑のまま**になるため、印そのものを観測する。
+    ///
+    /// 実機での症状: 前者は「言語を切り替えるとヘッダーが変わったのに列幅が古いまま」、
+    /// 後者は「クラウドの状態が解決しても『状態』列の幅が合わない」。
+    #[test]
+    fn every_kind_of_change_marks_the_autofit_dirty() {
+        use crate::application::item_model::FileItemModel;
+        use crate::domain::file_system::{FileItem, FileType};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_CLIPCHILDREN, WS_POPUP,
+        };
+        use windows::core::{PCWSTR, w};
+
+        let host = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                PCWSTR::null(),
+                WS_POPUP | WS_CLIPCHILDREN,
+                0,
+                0,
+                800,
+                600,
+                None,
+                None,
+                None,
+                None,
+            )
         }
+        .expect("検証用ウィンドウを作れない");
+
+        let theme = Theme::new(&None);
+        let view = ItemListView::new(host, 1, &theme).expect("一覧ビューを作れない");
+        let item = FileItem::new(
+            "a.txt".to_string(),
+            std::path::PathBuf::from("a.txt"),
+            FileType::File,
+            1,
+            None,
+            0,
+        );
+        view.set_model(Box::new(FileItemModel::new(vec![item])));
+
+        // 1. 内容の変化（`sync_model_layout`）。
+        let after_model = view.autofit_dirty_for_test();
+
+        // 2. ヘッダーラベルの作り直し（`relabel_headers`）。ロケール切替がここを通る。
+        view.clear_autofit_dirty_for_test();
+        view.update_column_headers();
+        let after_relabel = view.autofit_dirty_for_test();
+
+        // 3. 非同期セルの着地（`apply_resolved_cell_text`、#1105）。`sync_model_layout` を
+        //    通らない唯一の内容変化。
+        view.clear_autofit_dirty_for_test();
+        let stable_id = view.stable_id(0).expect("行が無い");
+        view.apply_resolved_cell_text(
+            stable_id,
+            crate::presentation::itemviews::columns::STATUS,
+            "同期済み".to_string(),
+        );
+        let after_cell = view.autofit_dirty_for_test();
+
+        unsafe {
+            let _ = DestroyWindow(host);
+        }
+
+        assert!(
+            after_model,
+            "モデルの差し替えで印が立たない（`sync_model_layout` の `mark_dirty` が消えている）"
+        );
+        assert!(
+            after_relabel,
+            "ヘッダーラベルの作り直しで印が立たない（`relabel_headers` の `mark_dirty` が消えている）。             ラベルは列幅の下限なので、言語を切り替えても幅が古いままになる"
+        );
+        assert!(
+            after_cell,
+            "非同期セルの着地で印が立たない（`apply_resolved_cell_text` の `mark_dirty` が消えている）。             「状態」列（#1105）が解決しても幅が合わない"
+        );
     }
 
     /// 常時オートフィット（#1829）を入口から通す。

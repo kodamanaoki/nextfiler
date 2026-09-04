@@ -98,19 +98,35 @@ pub(super) const DEBOUNCE_MS: u32 = 150;
 ///
 /// **設定の on/off は見ない。** ここで off を見て捨てると、設定を on にした瞬間に印が無く、
 /// 次に内容が変わるまで合わないビューが残る。実際に走らせるかは [`arm_if_dirty`] が決める。
+///
+/// 併せて「張り済み」を落とす。デバウンスが数え直すのは**新しい変化が来たとき**で、描画が
+/// 来ただけのときではない（[`arm_if_dirty`] を参照）。
 pub(super) fn mark_dirty(state: &mut ViewState) {
     state.columns.autofit_dirty = true;
+    state.columns.autofit_armed = false;
 }
 
 /// 印が立っていれば、合わせ直すタイマーを張る（#1829）。`WM_PAINT` から呼ぶ。
 ///
-/// 同じ ID で張り直すとタイマーは先頭から数え直すので、これがそのままデバウンスになる。
-/// **印はここでは落とさない**——落とすのは実際に合わせた [`run_pending`] だけ。詳細表示で
-/// なければ張らずに印を残し、詳細へ戻ったときに合わせられるようにする。
-pub(super) fn arm_if_dirty(hwnd: HWND, state: &ViewState) {
-    if !state.columns.autofit_dirty || !auto_fit_columns_enabled() || state.mode != ViewMode::List {
+/// 同じ ID で張り直すとタイマーは先頭から数え直すので、これがそのままデバウンスになる。ただし
+/// **張り直すのは新しい印が来たときだけ**（`autofit_armed`）。毎 `WM_PAINT` で無条件に張り直すと
+/// 測っているのが「内容の静穏」ではなく「描画の静穏」になり、一覧の上でマウスを動かしている
+/// あいだ（hover の行単位無効化が 1 コマごとに `WM_PAINT` を呼ぶ）はいつまでも明けない。
+///
+/// **印はここでは落とさない**——落とすのは実際に合わせた [`run_pending`] だけ。詳細表示でない
+/// あいだ・列をドラッグしているあいだは張らずに印を残す（前者は詳細へ戻ったときに、後者は
+/// 手を離した後の変化で合わせる。ドラッグ中に全列の幅が入れ替わると、掴んでいる境界が
+/// `resize.orig_width` 基準で書き戻されて見た目だけ跳ねる）。
+pub(super) fn arm_if_dirty(hwnd: HWND, state: &mut ViewState) {
+    if !state.columns.autofit_dirty
+        || state.columns.autofit_armed
+        || !auto_fit_columns_enabled()
+        || state.mode != ViewMode::List
+        || state.columns.resize.is_some()
+    {
         return;
     }
+    state.columns.autofit_armed = true;
     unsafe {
         SetTimer(Some(hwnd), super::AUTOFIT_TIMER_ID, DEBOUNCE_MS, None);
     }
@@ -118,7 +134,9 @@ pub(super) fn arm_if_dirty(hwnd: HWND, state: &ViewState) {
 
 /// デバウンスが明けた。全列を合わせ直す（#1829）。`WM_TIMER` から呼ぶ。
 ///
-/// 幅は [`super::stage_pending_widths`] が止めるので config へは書かれない。
+/// 幅は [`super::stage_pending_widths`] が止めるので config へは書かれない。合わせられなかった
+/// 回（`client_width` が未確定・DC を取れない・詳細表示でない）は**印を残す**——落とすと、
+/// 次に内容が変わるまで合わないビューになる。
 pub(super) fn run_pending(hwnd: HWND) {
     unsafe {
         let _ = KillTimer(Some(hwnd), super::AUTOFIT_TIMER_ID);
@@ -128,12 +146,26 @@ pub(super) fn run_pending(hwnd: HWND) {
         let Some(state) = (unsafe { super::state_mut(hwnd) }) else {
             return;
         };
-        state.columns.autofit_dirty = false;
+        state.columns.autofit_armed = false;
         if !auto_fit_columns_enabled() {
+            state.columns.autofit_dirty = false;
+            return;
+        }
+        // 幅が未確定（`WM_SIZE` 前・最小化中でクライアントが 0）なら合わせない。`clamp_width` が
+        // 上限を掛けない枝へ入り、画面に入らない幅で確定してしまう。印は残して次の描画へ回す。
+        if state.client_width <= 0 {
             return;
         }
     }
-    autofit(hwnd, Target::All);
+    if autofit(hwnd, Target::All) {
+        if let Some(state) = unsafe { super::state_mut(hwnd) } {
+            state.columns.autofit_dirty = false;
+        }
+        // 幅が変わったので、開いているインラインリネーム（#899）の EDIT を新しい名前セルへ
+        // 追従させる。`WM_SIZE` と同じ扱い——「状態」列の解決やストリーミングのバッチは編集を
+        // 畳まないので、**編集中に着地する経路が実在する**。
+        super::inline_edit::reposition(hwnd);
+    }
 }
 
 /// テストの間だけ常時オートフィットの有効/無効を固定する RAII ガード（#1829）。
