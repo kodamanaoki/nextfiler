@@ -711,6 +711,26 @@ fn the_sanctioned_guard_is_alive() {
             3,
             "定義と `Recycled::drop` / `sweep_bin_complaint` の 2 か所のはず。減っていればどちらかが書き留めなくなっている",
         ),
+        // **掃除役の `Once` へ関門の外から入れないこと**（#1980）。`Once` を握ったまま
+        // `ENUM_GATE` を待つ経路が 1 本でも生えると、`write` を握って `Once` を待つ側と
+        // 噛み合って `temp_dir()` が全部止まる——落ちた回の残骸が `%TEMP%` に在るときだけ
+        // 出るので、普段は緑のまま通る。`once_behind_the_gate` が関門の内側で走らせる
+        // ことは `the_reaper_runs_behind_the_shared_gate` が見ているが、**あちらを迂回して
+        // 直に `call_once` する経路**は本数でしか縛れない。
+        //
+        // 上の `contains` の表には足さない——あちらは `mod tests` まで含めて見るので、
+        // 試験の側の呼び出し 1 本で名前が生き残る（製品側から消えても緑）。**製品側の
+        // スライスで数える**ことで「在ること」と「迂回が無いこと」を同時に固定する。
+        (
+            "once_behind_the_gate(",
+            2,
+            "定義と `reap_orphans_once` からの 1 回だけのはず。0 なら関門の内側で走らせる段が消えている",
+        ),
+        (
+            "call_once(",
+            1,
+            "`once_behind_the_gate` の 1 か所だけのはず。増えていれば関門の外から `Once` へ入る経路が生えている",
+        ),
     ] {
         assert_eq!(
             production.matches(name).count(),

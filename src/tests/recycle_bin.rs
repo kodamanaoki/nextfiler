@@ -238,7 +238,46 @@ pub fn temp_dir() -> SweptTempDir {
 /// 残骸で、この実行中に増えることはない）。費用は下の [`reap_orphans`] のとおり。
 fn reap_orphans_once() {
     static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(reap_orphans);
+    once_behind_the_gate(&ONCE, reap_orphans);
+}
+
+/// `once` を [`ENUM_GATE`] の**内側で**走らせる（#1980）。
+///
+/// # ロックの順は `ENUM_GATE` → `Once` の一方向にする
+///
+/// [`reap_orphans`] は [`sweep_bin_complaint`] を通るので [`ENUM_GATE`] が要る。素直に
+/// `ONCE.call_once(reap_orphans)` と書くと、経路によって取る順が逆になる:
+///
+/// - `Once` を握ったまま `ENUM_GATE` の `read` を待つ側（最初に [`temp_dir`] を呼んだスレッド）
+/// - `ENUM_GATE` の `write` を握ったまま `Once` を待つ側（[`EnumGateExclusive`] を取ったあとに
+///   [`temp_dir`] を呼ぶテスト）
+///
+/// この 2 本が噛み合うと**すべての [`temp_dir`] が止まる**（実測: 死んだ PID の目印 4 個で
+/// 3 回中 2 回ハング。`--test-threads=1` なら緑、目印なしでも緑——[`reap_orphans`] が
+/// [`reap_one`] を呼ぶのは残骸が見つかったときだけなので、**落ちた回の次にだけ**出る）。
+///
+/// そこで**`Once` に入るには関門を握っていること**を条件にする。こうすると
+/// 「`Once` の中に居る」ためには `read` を握っているか（＝`write` は取れない）、
+/// 自分が `write` を握っているか（＝待つ相手が居ない）のどちらかしかない——
+/// **`Once` を待つ側が関門を握ったままになる状態が構造上つくれない**。
+///
+/// `write` を握っているスレッドは [`enum_gate_shared`] が素通りするので、待つのではなく
+/// **自分で `once` を走らせる**。その中の掃き出しも同じ印で素通りする。
+///
+/// # 済んだ回は関門に触らない
+///
+/// [`std::sync::Once::is_completed`] の短絡は**費用のため**である（正しさには要らない）。
+/// これが無いと、`write` を長く握るテスト（[`a_sweep_that_cannot_see_every_item_keeps_its_temp_dir`]）
+/// の間じゅう、並行する [`temp_dir`] が構築の時点で全部待たされる。
+///
+/// [`a_sweep_that_cannot_see_every_item_keeps_its_temp_dir`]: tests::a_sweep_that_cannot_see_every_item_keeps_its_temp_dir
+/// [`EnumGateExclusive`]: tests::EnumGateExclusive
+fn once_behind_the_gate(once: &std::sync::Once, body: impl FnOnce()) {
+    if once.is_completed() {
+        return;
+    }
+    let _gate = enum_gate_shared();
+    once.call_once(body);
 }
 
 /// **もう走っていない回**が残した一時ディレクトリを、ごみ箱ごと片付ける（#1935）。
@@ -1055,19 +1094,41 @@ const STABLE_COUNT_ATTEMPTS: usize = 3;
 static ENUM_GATE: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
 thread_local! {
-    /// このスレッドが [`ENUM_GATE`] の `write` を握っているか。
+    /// このスレッドが [`ENUM_GATE`] を——**`read` / `write` のどちら側であれ**——握っているか。
+    ///
+    /// 片側だけを数えては足りない（#1980）。`read` を握ったまま [`reap_orphans`] へ入ると、
+    /// その中の [`sweep_bin_complaint`] が同じスレッドで `read` を取り直す——`std` の
+    /// `RwLock` は書き手を優先するので、待っている `write` が 1 本あるだけで**自分で止まる**。
     static ENUM_GATE_HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// 掃き出し 1 回ぶんの共有ロック。
+/// [`ENUM_GATE`] の共有側。**既に握っているスレッドでは取らない**（[`ENUM_GATE_HELD`]）。
 ///
-/// **`write` を握っているスレッドでは取らない。** 隠す側のテストは `$I` を掴んだまま自分の
-/// [`SweptTempDir`] を落とす——そこで `read` を取りにいくと `RwLock` は自己デッドロックする。
-fn enum_gate_shared() -> Option<std::sync::RwLockReadGuard<'static, ()>> {
-    if ENUM_GATE_HELD.with(std::cell::Cell::get) {
-        return None;
+/// 隠す側のテストは `$I` を掴んだまま自分の [`SweptTempDir`] を落とす——そこで `read` を
+/// 取りにいくと `RwLock` は自己デッドロックする。[`once_behind_the_gate`] から入った側も同じで、
+/// 外側で握った `read` の内側でもう一度取ってはならない。
+struct SharedGate(Option<std::sync::RwLockReadGuard<'static, ()>>);
+
+impl Drop for SharedGate {
+    fn drop(&mut self) {
+        if self.0.is_none() {
+            // 取らなかった回（外側が握っている）。印は外側のものなので触らない。
+            return;
+        }
+        // 印を先に下ろす（[`EnumGateExclusive::drop`] と同じ理由）。
+        ENUM_GATE_HELD.with(|held| held.set(false));
+        self.0 = None;
     }
-    Some(ENUM_GATE.read().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// 掃き出し 1 回ぶんの共有ロック。
+fn enum_gate_shared() -> SharedGate {
+    if ENUM_GATE_HELD.with(std::cell::Cell::get) {
+        return SharedGate(None);
+    }
+    let guard = ENUM_GATE.read().unwrap_or_else(|e| e.into_inner());
+    ENUM_GATE_HELD.with(|held| held.set(true));
+    SharedGate(Some(guard))
 }
 
 /// 「元の場所」が `root` 配下にあるごみ箱項目を消す（#1920 / #1922）。**回収し切れなければ
@@ -1992,6 +2053,12 @@ mod tests {
     ///
     /// 自スレッドの掃き出し（隠す側テスト自身の [`SweptTempDir`] の `Drop`）だけは通す
     /// ——通さないと自己デッドロックする。その判定は [`enum_gate_shared`] が持つ。
+    ///
+    /// # これを握ったまま [`temp_dir`] を呼んでよい（#1980）
+    ///
+    /// 掃除役の `Once` は [`once_behind_the_gate`] が**関門の内側でしか**走らせないので、
+    /// 「`write` を握ったまま `Once` を待つ」状態は起きない——このスレッドは待たずに
+    /// 自分で走らせる。順は関門が先で固定してあるので、取る順を気にせず書ける。
     struct EnumGateExclusive(Option<std::sync::RwLockWriteGuard<'static, ()>>);
 
     impl EnumGateExclusive {
@@ -2009,6 +2076,81 @@ mod tests {
             ENUM_GATE_HELD.with(|held| held.set(false));
             self.0.take();
         }
+    }
+
+    /// **掃除役は [`ENUM_GATE`] の内側で走る**（#1980）。
+    ///
+    /// 逆——`Once` を握ってから関門を待つ形——だと、`write` を握って `Once` を待つ側と
+    /// 噛み合って**すべての [`temp_dir`] が止まる**（[`once_behind_the_gate`] の doc）。
+    ///
+    /// # 本物の循環を組み立てず、順序そのものを測る
+    ///
+    /// 循環を再現するには「掃除役が走っている最中」を捕まえる必要があるが、`Once` は
+    /// プロセスで最初の [`temp_dir`] ——どのテストが 1 番目に走るかは決まらない——で焼かれる。
+    /// 締切つきの 2 スレッドで待ち合わせても、**外した回は緑**になるうえ、外した変異は
+    /// テストバイナリごとハングして残りの試験を巻き添えにする。
+    ///
+    /// だから自前の `Once` を渡し、**本体が走っている時点で関門を握っているか**を見る。
+    /// `call_once` を関門の外へ出す変異も、関門を取るのをやめる変異も、ここで落ちる。
+    ///
+    /// 印（[`ENUM_GATE_HELD`]）と実ロックの両方を見る——印だけだと「印は立てるが
+    /// ロックは取らない」形が素通りし、掃き出しの再入（`read` の取り直し）は止まるのに
+    /// 隠す側との排他が消える。`try_write` は自分が `read` を握っていれば必ず失敗するので、
+    /// 他のスレッドの都合で**赤くなることはない**（緑へ倒れるだけ）。
+    #[test]
+    fn the_reaper_runs_behind_the_shared_gate() {
+        let once = std::sync::Once::new();
+        let mut held_mark = false;
+        let mut locked = false;
+        once_behind_the_gate(&once, || {
+            held_mark = ENUM_GATE_HELD.with(std::cell::Cell::get);
+            locked = ENUM_GATE.try_write().is_err();
+        });
+
+        assert!(once.is_completed(), "前提: 本体が走っていない");
+        assert!(
+            held_mark,
+            "掃除役の本体が走る時点で関門の印が立っていない（掃き出しが `read` を取り直して自分で止まる）"
+        );
+        assert!(
+            locked,
+            "印は立っているのに関門を握っていない（隠す側との排他が消えている）"
+        );
+        assert!(
+            !ENUM_GATE_HELD.with(std::cell::Cell::get),
+            "関門を手放したのに印が残っている（以後このスレッドの掃き出しが関門を素通りする）"
+        );
+    }
+
+    /// **素通りした [`SharedGate`] は外側の印を下ろさない**（#1980）。
+    ///
+    /// 印を [`Drop`] で下ろすようにした結果、**取らなかった回にも `Drop` が走る**ようになった
+    /// ——`Option<RwLockReadGuard>` を返していた頃には無かった分岐である。ここを素通りさせずに
+    /// 印を下ろすと、外側（[`EnumGateExclusive`]）の印が消える:
+    ///
+    /// 1. [`EnumGateExclusive`] が `write` を握って印を立てる
+    /// 2. 同じスレッドの [`temp_dir`] が [`enum_gate_shared`] を素通りし、その `Drop` が印を下ろす
+    /// 3. 後続の [`SweptTempDir::drop`] が印を読めないまま `read` を取りにいって**自分で止まる**
+    ///
+    /// **落ちるのではなくハングする**ので、この分岐は上の
+    /// [`the_reaper_runs_behind_the_shared_gate`] では捕まらない（あちらが通るのは取った側だけ）。
+    /// 走査（`tests/recycle_bin_residue_test.rs`）も本数しか数えないので届かない。
+    ///
+    /// 待たない・締切を置かない形で測れる——**印そのものを見ればよい**。
+    #[test]
+    fn a_pass_through_gate_leaves_the_outer_mark_alone() {
+        let _hidden = EnumGateExclusive::acquire();
+        {
+            let inner = enum_gate_shared();
+            assert!(
+                inner.0.is_none(),
+                "外側が握っているのに `read` を取り直している（`RwLock` は自己デッドロックする）"
+            );
+        }
+        assert!(
+            ENUM_GATE_HELD.with(std::cell::Cell::get),
+            "素通りした関門が外側の印を下ろした（以後このスレッドの掃き出しが `read` を取りにいって止まる）"
+        );
     }
 
     /// **開けたことは走っている証拠にならない**（#1935）。
