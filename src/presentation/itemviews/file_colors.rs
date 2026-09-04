@@ -1,4 +1,4 @@
-//! 拡張子別の色分け表示と隠しファイルの淡色表示（#865）。
+//! 拡張子別の色分け表示と隠しファイルの淡色表示（#865）、偽装名の警告色（#1372）。
 //!
 //! 一覧の**名前**の文字色を拡張子グループ（実行 / 書庫 / 画像 / 動画 / 音声 / 文書）ごとに変える
 //! （色が及ぶ範囲は renderer 側の責務。サイズ・種類・更新日時の列は既定色のまま）。
@@ -17,10 +17,25 @@
 //! モデルは `Arc` を共有しているだけなので、色が変わってもモデルを組み直す必要はない
 //! （次の再描画で新しい色が出る）。
 //!
+//! # 偽装名の警告（#1372）
+//!
+//! 偽装を狙って組まれた名前（判定は [`domain::suspicious_name`]）は、拡張子グループの色を
+//! **上書きして**警告色で描く。優先度を装飾器の並び順で表さず 1 つの [`RowDecorator`] の中で
+//! 解決するのは、両者が同じ `ItemRoles::text_color` を奪い合うため——別々の装飾器にすると
+//! 「警告が拡張子色より後」という不変条件が `RowDecorators::into_vec` の並びに埋もれ、
+//! 並べ替えた瞬間に警告が静かに消える。
+//!
+//! 警告は拡張子別色分けの `enabled` から**独立**している（隠しファイルの淡色化と同じ）。
+//! 装飾の好みで切った巻き添えに、誤実行を防ぐための表示まで黙ってはいけない。
+//!
+//! [`domain::suspicious_name`]: crate::domain::suspicious_name
+//!
 //! # ハイコントラスト
 //!
 //! ハイコントラスト時は表を空にし、色分けを一切行わない（#905 と同じ理由。コントラストを
-//! 保証したい配色に、システムの想定外の色を混ぜない）。隠しファイルの淡色化も同様に止める。
+//! 保証したい配色に、システムの想定外の色を混ぜない）。隠しファイルの淡色化も、偽装名の
+//! 警告色も同様に止める（警告そのものを消すのではなく、**色で伝えるのをやめる**——
+//! ハイコントラストは色ではなく形で区別する配色なので、色を足しても伝わらない）。
 
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
@@ -31,6 +46,7 @@ use crate::application::item_model::{ItemRoles, RowDecorator};
 use crate::domain::config::AppConfig;
 use crate::domain::file_system::{FileItem, FileType};
 use crate::domain::file_type_group::FileTypeGroup;
+use crate::domain::suspicious_name::suspicion;
 use crate::presentation::theme::color_tokens::{ColorTokens, parse_hex_rgb, to_colorref};
 
 /// グループごとの既定色（`0xRRGGBB`）。ライト/ダークの 2 面を 1 行で並べ、片方だけ足す事故を防ぐ。
@@ -47,6 +63,17 @@ const DEFAULT_COLORS: &[(FileTypeGroup, u32, u32)] = &[
     (FileTypeGroup::Document, 0x1A5FB4, 0x8AB8F0),
 ];
 
+/// 偽装名の警告色（`0xRRGGBB`。ライト, ダーク）。#1372。
+///
+/// # なぜ橙ではないか
+///
+/// 元となった As/R は橙を使い、Issue も既定を橙系としていた。しかしこのアプリでは橙が
+/// 既に埋まっている——`Video` の既定色が色相 ≈32°、`Executable` が ≈3° で、その間に
+/// 警告橙を置くと**最も警告対象になりやすい実行ファイルの色**から 10° ほどしか離れない。
+/// 「最優先の警告」が既存グループと見分けられないのでは意味がないため、どのグループとも
+/// 40° 以上離れるマゼンタ系を採る。`warning_color_is_distinct_from_every_group_color` が門になる。
+const SUSPICIOUS_COLOR: (u32, u32) = (0xA3006E, 0xFF8AC8);
+
 /// 解決済みの「拡張子 → 行テキスト色」表。
 ///
 /// 空の表＝色分けなし（設定で無効・ハイコントラスト）。キーが `&'static str` なのは
@@ -56,6 +83,9 @@ pub struct FileColorTable {
     by_extension: HashMap<&'static str, COLORREF>,
     /// 隠し属性の項目を淡色にするか。
     dim_hidden: bool,
+    /// 偽装名（#1372）に塗る警告色。`None` は警告なし（設定で無効・ハイコントラスト）。
+    /// 判定そのものを走らせるかの門でもあるので、無効時は名前の走査も起きない。
+    suspicious: Option<COLORREF>,
 }
 
 impl FileColorTable {
@@ -66,14 +96,20 @@ impl FileColorTable {
         if tokens.high_contrast {
             return Self::default();
         }
+        // 下地の明暗は 3 種類の色すべてが使うので、`enabled` の早期 return より前に決める。
+        let dark = is_dark_surface(tokens.layer_fill_default);
         let mut table = Self {
             by_extension: HashMap::new(),
             dim_hidden: config.dim_hidden_files(),
+            // 警告色（#1372）は `enabled` より手前で解決する。拡張子別の色分けを切っても
+            // 警告は残る（`dim_hidden` と同じ独立性）。
+            suspicious: config
+                .warn_suspicious_names()
+                .then(|| to_colorref(resolve_suspicious_rgb(config, dark))),
         };
         if !config.file_colors_enabled() {
             return table;
         }
-        let dark = is_dark_surface(tokens.layer_fill_default);
         let overrides = config.file_color_overrides(dark);
         for (group, light_rgb, dark_rgb) in DEFAULT_COLORS {
             // 設定の上書きは項目ごとに解釈する。読めない色・未知のグループ名は
@@ -126,6 +162,22 @@ impl FileColorTable {
     }
 }
 
+/// 設定と下地の明暗から警告色（`0xRRGGBB`）を決める。読めない上書きは既定へ倒す。
+///
+/// グループ色の上書きと同じく「壊れた 1 行で機能ごと落とさない」——警告色が読めないから
+/// といって警告を出さなくなるのは、設定の書き損じが安全機能を黙らせることになる。
+fn resolve_suspicious_rgb(config: &AppConfig, dark: bool) -> u32 {
+    let (light_rgb, dark_rgb) = SUSPICIOUS_COLOR;
+    let fallback = if dark { dark_rgb } else { light_rgb };
+    match config.suspicious_name_color(dark) {
+        Some(text) => parse_hex_rgb(text).unwrap_or_else(|| {
+            log::warn!("[file_colors] 偽装名の警告色 {text:?} を解釈できないため既定を使う");
+            fallback
+        }),
+        None => fallback,
+    }
+}
+
 /// 色表の共有ハンドル。`WindowState` が 1 つ持ち、各モデルの
 /// [`FileColorDecorator`] とテーマ再適用が同じ実体を見る。
 #[derive(Clone, Default)]
@@ -155,7 +207,8 @@ impl FileColorState {
     }
 }
 
-/// 拡張子グループの色と隠しファイルの淡色表示を行う [`RowDecorator`]（#865）。
+/// 拡張子グループの色と隠しファイルの淡色表示（#865）、偽装名の警告色（#1372）を行う
+/// [`RowDecorator`]。
 #[derive(Clone)]
 pub struct FileColorDecorator {
     table: Arc<RwLock<FileColorTable>>,
@@ -171,13 +224,24 @@ impl RowDecorator for FileColorDecorator {
         let Ok(table) = self.table.read() else {
             return;
         };
+        // 偽装名の警告（#1372）が拡張子グループの色に**優先する**。`invoice.pdf.exe` は
+        // 実行ファイルでもあるが、ここで実行ファイル色を出しては「実行ファイルだと分かる形で
+        // 表示されている」ことになり、警告の意味が消える。
+        //
+        // 表が警告色を持たない（設定で無効・ハイコントラスト）ときは短絡して、名前の走査
+        // （`suspicion`）自体を起こさない——`decorate` は可視行ごと・再描画ごとに走る。
+        if let Some(color) = table.suspicious
+            && suspicion(&item.name, item.is_dir()).is_some()
+        {
+            roles.text_color = Some(color.0);
+        }
         // ディレクトリは拡張子を持ち得る（`foo.bak\`）が、グループ分けは中身の種別を表すもの
         // なので付けない。検索の `type=` フィルターが `!item.is_dir()` を課すのと同じ判断。
         //
         // 拡張子は `path` ではなく実名から取る（[`FileItem::extension_str`]）。Google Drive / Box は
         // `path` が `gdrive://{id}` / `box://{id}` の不透明 ID で拡張子を持たず、`path` を見ると
         // これらの FS のファイルが**丸ごと無色**になる。
-        if !item.is_dir()
+        else if !item.is_dir()
             && let Some(ext) = item.extension_str()
             && let Some(color) = table.color_for_extension(ext)
         {
@@ -278,15 +342,90 @@ mod tests {
     #[test]
     fn default_colors_are_readable_on_both_themes() {
         // 受け入れ基準「ライト/ダーク両テーマで可読性が保たれる」を目視でなく検査で押さえる。
-        // 色を足す・変えるときはここが門になる。
+        // 色を足す・変えるときはここが門になる。偽装名の警告色（#1372）も同じ門を通す
+        // ——最優先で目に入るべき色が、下地に沈んでいては本末転倒。
         for dark in [false, true] {
             let bg = colorref_to_rgb(tokens(dark).layer_fill_default);
-            for (group, light_rgb, dark_rgb) in DEFAULT_COLORS {
-                let fg = if dark { *dark_rgb } else { *light_rgb };
+            let warning = if dark {
+                SUSPICIOUS_COLOR.1
+            } else {
+                SUSPICIOUS_COLOR.0
+            };
+            let subjects = DEFAULT_COLORS
+                .iter()
+                .map(|(group, light_rgb, dark_rgb)| {
+                    (group.as_str(), if dark { *dark_rgb } else { *light_rgb })
+                })
+                .chain(std::iter::once(("偽装名の警告", warning)));
+            for (label, fg) in subjects {
                 let ratio = contrast_ratio(fg, bg);
                 assert!(
                     ratio >= MIN_CONTRAST_RATIO,
-                    "{} の {} 用色 #{fg:06X} は下地 #{bg:06X} に対し {ratio:.2}:1 で {MIN_CONTRAST_RATIO}:1 未満",
+                    "{label} の {} 用色 #{fg:06X} は下地 #{bg:06X} に対し {ratio:.2}:1 で {MIN_CONTRAST_RATIO}:1 未満",
+                    if dark { "ダーク" } else { "ライト" },
+                );
+            }
+        }
+    }
+
+    /// 警告色に要求する、どのグループ色からの色相差（度）。
+    ///
+    /// 「最優先の警告」は一目で他と違って見えなければ意味がない。Issue が挙げた橙は
+    /// `Video`（≈32°）と `Executable`（≈3°）に挟まれてこの距離を取れず、既定を
+    /// マゼンタ系にした理由そのものがここに書いてある。
+    const MIN_WARNING_HUE_DISTANCE: f64 = 25.0;
+
+    /// `0xRRGGBB` の色相（0..360 度）。無彩色（R=G=B）は `None`。
+    fn hue_degrees(rgb: u32) -> Option<f64> {
+        let (r, g, b) = (
+            ((rgb >> 16) & 0xFF) as f64 / 255.0,
+            ((rgb >> 8) & 0xFF) as f64 / 255.0,
+            (rgb & 0xFF) as f64 / 255.0,
+        );
+        let max = r.max(g).max(b);
+        let min = r.min(g).min(b);
+        let chroma = max - min;
+        if chroma <= f64::EPSILON {
+            return None;
+        }
+        let h = if max == r {
+            ((g - b) / chroma).rem_euclid(6.0)
+        } else if max == g {
+            (b - r) / chroma + 2.0
+        } else {
+            (r - g) / chroma + 4.0
+        };
+        Some((h * 60.0).rem_euclid(360.0))
+    }
+
+    /// 色相環上の最短距離（0..=180 度）。
+    fn hue_distance(a: f64, b: f64) -> f64 {
+        let d = (a - b).abs().rem_euclid(360.0);
+        d.min(360.0 - d)
+    }
+
+    #[test]
+    fn warning_color_is_distinct_from_every_group_color() {
+        // 警告色を拡張子グループのどれかと同系にすると、「最優先の警告」がただの
+        // 別グループに見える。既定色を変えるときはここが門になる（橙を選ぶと
+        // `executable` / `video` との距離で落ちる）。
+        for dark in [false, true] {
+            let warning = if dark {
+                SUSPICIOUS_COLOR.1
+            } else {
+                SUSPICIOUS_COLOR.0
+            };
+            let warning_hue = hue_degrees(warning)
+                .unwrap_or_else(|| panic!("警告色 #{warning:06X} が無彩色で色相を持たない"));
+            for (group, light_rgb, dark_rgb) in DEFAULT_COLORS {
+                let fg = if dark { *dark_rgb } else { *light_rgb };
+                let Some(group_hue) = hue_degrees(fg) else {
+                    continue;
+                };
+                let distance = hue_distance(warning_hue, group_hue);
+                assert!(
+                    distance >= MIN_WARNING_HUE_DISTANCE,
+                    "警告色 #{warning:06X}（色相 {warning_hue:.0}°）は {} の {} 用色 #{fg:06X}（{group_hue:.0}°）と {distance:.0}° しか離れていない",
                     group.as_str(),
                     if dark { "ダーク" } else { "ライト" },
                 );
@@ -592,5 +731,273 @@ mod tests {
 
         assert!(before.text_color.is_some() && after.text_color.is_some());
         assert_ne!(before.text_color, after.text_color);
+    }
+
+    // --- 偽装名の警告色（#1372） ---------------------------------------------
+
+    /// そのテーマでの警告色（`ItemRoles::text_color` に入る生値）。
+    fn warning(dark: bool) -> Option<u32> {
+        let (light_rgb, dark_rgb) = SUSPICIOUS_COLOR;
+        Some(to_colorref(if dark { dark_rgb } else { light_rgb }).0)
+    }
+
+    /// `[file_colors]` 直下の `# <key> = "#RRGGBB"` を `config.toml.example` から読む。
+    /// 値の後ろにコメントが続いても拾えるよう、引用符の中だけを見る。
+    fn documented_scalar_color(key: &str) -> u32 {
+        let example = include_str!("../../../config.toml.example");
+        for line in example.lines() {
+            let Some(body) = line.trim_end().strip_prefix("# ") else {
+                continue;
+            };
+            let Some((name, value)) = body.split_once('=') else {
+                continue;
+            };
+            if name.trim() != key {
+                continue;
+            }
+            let quoted = value
+                .split('"')
+                .nth(1)
+                .unwrap_or_else(|| panic!("example の {key} 行に引用符付きの色が無い: {line}"));
+            return parse_hex_rgb(quoted)
+                .unwrap_or_else(|| panic!("example の {key} 行が読めない: {line}"));
+        }
+        panic!("example に {key} の行が無い");
+    }
+
+    #[test]
+    fn config_example_documents_the_warning_color() {
+        // グループ色と同じく、既定を変えたのに example が古いまま、という drift を止める。
+        assert_eq!(
+            documented_scalar_color("suspicious_light"),
+            SUSPICIOUS_COLOR.0
+        );
+        assert_eq!(
+            documented_scalar_color("suspicious_dark"),
+            SUSPICIOUS_COLOR.1
+        );
+    }
+
+    #[test]
+    fn suspicious_names_get_the_warning_color() {
+        let state = FileColorState::new();
+        state.refresh(&tokens(false), &default_config());
+        // 3 つの規則それぞれが実際に色まで届くこと（domain の判定が通っていても、
+        // 装飾器が `suspicion` を呼んでいなければここで落ちる）。
+        for name in [
+            "photo\u{202E}gnp.exe",
+            "document.txt          .exe",
+            "invoice.pdf.exe",
+        ] {
+            assert_eq!(
+                decorate(&state, &item(name, FileType::File, 0)).text_color,
+                warning(false),
+                "{name} が警告色にならない"
+            );
+        }
+    }
+
+    #[test]
+    fn the_warning_outranks_the_extension_color() {
+        // `invoice.pdf.exe` は実行ファイルでもある。ここで実行ファイル色が出ると
+        // 「実行ファイルだと分かる形で表示されている」ことになり、警告の意味が消える。
+        let state = FileColorState::new();
+        state.refresh(&tokens(false), &default_config());
+        let executable = to_colorref(DEFAULT_COLORS[0].1).0;
+        let colored = decorate(&state, &item("invoice.pdf.exe", FileType::File, 0)).text_color;
+        assert_eq!(colored, warning(false));
+        assert_ne!(colored, Some(executable));
+    }
+
+    #[test]
+    fn the_warning_follows_the_theme() {
+        let state = FileColorState::new();
+        for dark in [false, true] {
+            state.refresh(&tokens(dark), &default_config());
+            assert_eq!(
+                decorate(&state, &item("invoice.pdf.exe", FileType::File, 0)).text_color,
+                warning(dark),
+                "dark={dark} で警告色がテーマに追随しない"
+            );
+        }
+    }
+
+    #[test]
+    fn suspicious_directories_are_warned_by_name_only() {
+        let state = FileColorState::new();
+        state.refresh(&tokens(false), &default_config());
+        // 双方向制御文字はフォルダー名でも表示順を壊すので警告する。
+        assert_eq!(
+            decorate(&state, &item("資料\u{202E}", FileType::Directory, 0)).text_color,
+            warning(false)
+        );
+        // 拡張子由来の規則はフォルダーには当てない（中身の種別を表さないため）。
+        assert_eq!(
+            decorate(&state, &item("invoice.pdf.exe", FileType::Directory, 0)).text_color,
+            None
+        );
+    }
+
+    #[test]
+    fn parent_dir_is_never_warned() {
+        // `..` は隣接フォルダーの入口で、名前も属性も親のものが入り得る。早期 return を
+        // 警告より後ろへ動かすとここで落ちる。
+        let state = FileColorState::new();
+        state.refresh(&tokens(false), &default_config());
+        assert_eq!(
+            decorate(
+                &state,
+                &item_at("photo\u{202E}gnp.exe", "C:\\dir", FileType::ParentDir, 0)
+            )
+            .text_color,
+            None
+        );
+    }
+
+    #[test]
+    fn ordinary_names_keep_their_group_color() {
+        // 逆向きの守り: 警告を足したことで普通のファイルの色が変わってはいけない。
+        let state = FileColorState::new();
+        state.refresh(&tokens(false), &default_config());
+        assert_eq!(
+            decorate(&state, &item("report.pdf", FileType::File, 0)).text_color,
+            Some(to_colorref(DEFAULT_COLORS[5].1).0) // Document
+        );
+        assert_eq!(
+            decorate(&state, &item("setup.exe", FileType::File, 0)).text_color,
+            Some(to_colorref(DEFAULT_COLORS[0].1).0) // Executable
+        );
+    }
+
+    #[test]
+    fn the_warning_survives_disabled_coloring() {
+        // 装飾（拡張子別色分け）を切っても、誤実行を防ぐための警告は残る。
+        // `dim_hidden` と同じ独立性——`enabled` の早期 return より手前で解決している。
+        let config = AppConfig {
+            file_colors: Some(FileColorConfig {
+                enabled: Some(false),
+                ..Default::default()
+            }),
+            ..AppConfig::default()
+        };
+        let state = FileColorState::new();
+        state.refresh(&tokens(false), &config);
+        assert_eq!(
+            decorate(&state, &item("invoice.pdf.exe", FileType::File, 0)).text_color,
+            warning(false)
+        );
+        // 普通の実行ファイルは無色（色分けは確かに切れている）。
+        assert_eq!(
+            decorate(&state, &item("setup.exe", FileType::File, 0)).text_color,
+            None
+        );
+    }
+
+    #[test]
+    fn the_warning_can_be_turned_off_alone() {
+        let config = AppConfig {
+            file_colors: Some(FileColorConfig {
+                warn_suspicious_names: Some(false),
+                ..Default::default()
+            }),
+            ..AppConfig::default()
+        };
+        let state = FileColorState::new();
+        state.refresh(&tokens(false), &config);
+        // 警告は消え、拡張子グループの色（実行ファイル）へ戻る。
+        assert_eq!(
+            decorate(&state, &item("invoice.pdf.exe", FileType::File, 0)).text_color,
+            Some(to_colorref(DEFAULT_COLORS[0].1).0)
+        );
+        // 拡張子を持たない偽装名は完全に無色。
+        assert_eq!(
+            decorate(&state, &item("資料\u{202E}", FileType::Directory, 0)).text_color,
+            None
+        );
+    }
+
+    #[test]
+    fn high_contrast_drops_the_warning_too() {
+        // #905 と同じ判断。ハイコントラストは色ではなく形で区別する配色なので、
+        // 警告色を混ぜてもコントラストを崩すだけで何も伝わらない。
+        let hc = ColorTokens::high_contrast(SystemColors {
+            window: COLORREF(0x00_00_00_00),
+            window_text: COLORREF(0x00_FF_FF_FF),
+            highlight: COLORREF(0x00_FF_EB_1A),
+            highlight_text: COLORREF(0x00_00_00_00),
+            gray_text: COLORREF(0x00_3F_F2_3F),
+            hotlight: COLORREF(0x00_00_FF_FF),
+        });
+        let state = FileColorState::new();
+        state.refresh(&hc, &default_config());
+        assert_eq!(
+            decorate(&state, &item("invoice.pdf.exe", FileType::File, 0)).text_color,
+            None
+        );
+    }
+
+    #[test]
+    fn warning_color_override_applies_per_theme() {
+        let config = AppConfig {
+            file_colors: Some(FileColorConfig {
+                suspicious_light: Some("#123456".to_string()),
+                suspicious_dark: Some("#654321".to_string()),
+                ..Default::default()
+            }),
+            ..AppConfig::default()
+        };
+        let state = FileColorState::new();
+        for (dark, expected) in [(false, 0x123456), (true, 0x654321)] {
+            state.refresh(&tokens(dark), &config);
+            assert_eq!(
+                decorate(&state, &item("invoice.pdf.exe", FileType::File, 0)).text_color,
+                Some(to_colorref(expected).0),
+                "dark={dark} で上書きが効かない"
+            );
+        }
+    }
+
+    #[test]
+    fn broken_warning_color_falls_back_instead_of_silencing_the_warning() {
+        // 設定の書き損じで安全機能が黙るのが最悪。読めない色は既定へ倒し、警告は出し続ける。
+        let config = AppConfig {
+            file_colors: Some(FileColorConfig {
+                suspicious_light: Some("not-a-color".to_string()),
+                ..Default::default()
+            }),
+            ..AppConfig::default()
+        };
+        let state = FileColorState::new();
+        state.refresh(&tokens(false), &config);
+        assert_eq!(
+            decorate(&state, &item("invoice.pdf.exe", FileType::File, 0)).text_color,
+            warning(false)
+        );
+    }
+
+    #[test]
+    fn hidden_suspicious_items_are_dimmed_and_still_warned() {
+        // 警告と `dimmed` は別のフィールド。早期 return で警告を返すと淡色化が落ちる。
+        let state = FileColorState::new();
+        state.refresh(&tokens(false), &default_config());
+        let roles = decorate(&state, &item("invoice.pdf.exe", FileType::File, 0x2));
+        assert_eq!(roles.text_color, warning(false));
+        assert!(roles.dimmed);
+    }
+
+    #[test]
+    fn flat_id_filesystems_are_warned_by_display_name() {
+        // 拡張子別色分けと同じ穴（PR#1285 レビュー P2）を警告側でも塞ぐ。判定材料は
+        // `path` ではなく実名——`gdrive://` の不透明 ID には偽装名が現れない。
+        let state = FileColorState::new();
+        state.refresh(&tokens(false), &default_config());
+        assert_eq!(
+            decorate(
+                &state,
+                &item_at("invoice.pdf.exe", "gdrive://1a2B3c4D5e", FileType::File, 0)
+            )
+            .text_color,
+            warning(false)
+        );
     }
 }
