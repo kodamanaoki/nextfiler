@@ -3580,6 +3580,12 @@ fn finish_column_resize(hwnd: HWND) -> bool {
     unsafe {
         let _ = ReleaseCapture();
     }
+    // 手を離した。ドラッグ中に見送っていた合わせ直し（#1829）をここで張り直す。次の描画を
+    // 待たないのは、`WM_LBUTTONUP` の後に無効化が続くとは限らないため（カーソルが動かなければ
+    // hover の再描画も来ない）。設定が off なら `arm_if_dirty` が何もしない。
+    if let Some(state) = unsafe { state_mut(hwnd) } {
+        autofit::arm_if_dirty(hwnd, state);
+    }
     true
 }
 
@@ -4223,6 +4229,98 @@ mod tests {
         assert!(
             after_cell,
             "非同期セルの着地で印が立たない（`apply_resolved_cell_text` の `mark_dirty` が消えている）。             「状態」列（#1105）が解決しても幅が合わない"
+        );
+    }
+
+    /// 予約済みのタイマーは、列ドラッグの最中には合わせ直さない（PR#1983 レビュー P2）。
+    ///
+    /// `arm_if_dirty` が抑えるのは**新しい予約**だけで、張ってから 150ms 以内に境界を掴むと
+    /// 予約済みのタイマーがドラッグの最中に起きる。そこで全列の幅が入れ替わると、次の
+    /// `WM_MOUSEMOVE` は掴んだ列だけを `resize.orig_width` 基準で書き戻すので、避けたはずの
+    /// 「見た目だけ跳ねる」がそのまま起きる。**手を離したら見送ったぶんが張り直される**ことも
+    /// 併せて見る（見送るだけだと、カーソルが動かないかぎり二度と合わない）。
+    #[test]
+    fn a_pending_autofit_waits_until_the_column_drag_ends() {
+        use crate::application::item_model::FileItemModel;
+        use crate::domain::file_system::{FileItem, FileType};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_CLIPCHILDREN, WS_POPUP,
+        };
+        use windows::core::{PCWSTR, w};
+
+        let _guard = autofit::AutoFitGuard::set(true);
+        let host = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                PCWSTR::null(),
+                WS_POPUP | WS_CLIPCHILDREN,
+                0,
+                0,
+                1400,
+                800,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("検証用ウィンドウを作れない");
+
+        let theme = Theme::new(&None);
+        let view = ItemListView::new(host, 1, &theme).expect("一覧ビューを作れない");
+        let long = "とても長いファイル名のサンプル_0123456789_0123456789.txt";
+        let items: Vec<FileItem> = [long, "a.txt"]
+            .iter()
+            .map(|name| {
+                FileItem::new(
+                    (*name).to_string(),
+                    std::path::PathBuf::from(name),
+                    FileType::File,
+                    1,
+                    None,
+                    0,
+                )
+            })
+            .collect();
+        view.set_model(Box::new(FileItemModel::new(items)));
+
+        let name_width = || -> i32 {
+            unsafe { state_mut(view.handle) }
+                .and_then(|s| s.metrics.columns.first().map(|c| c.width))
+                .expect("名前列が無い")
+        };
+        let before = name_width();
+
+        // タイマーが起きる前に境界を掴む（＝予約済みのまま `resize` が立つ）。
+        begin_column_resize(view.handle, 0, before);
+        autofit::run_pending(view.handle);
+        let during_drag = name_width();
+        let still_dirty = view.autofit_dirty_for_test();
+
+        // 手を離すと張り直され、そこで初めて合う。
+        let armed_after_drag = finish_column_resize(view.handle);
+        let rearmed = unsafe { KillTimer(Some(view.handle), AUTOFIT_TIMER_ID) }.is_ok();
+
+        unsafe {
+            let _ = DestroyWindow(host);
+        }
+
+        assert_eq!(
+            during_drag, before,
+            "ドラッグ中にタイマーが合わせ直した（掴んでいる列が次の WM_MOUSEMOVE で書き戻され、幅が跳ねる）"
+        );
+        assert!(
+            still_dirty,
+            "見送ったのに印まで落としている（手を離しても合わせ直しが来ない）"
+        );
+        assert!(
+            armed_after_drag,
+            "前提が崩れている: リサイズを確定できていない"
+        );
+        assert!(
+            rearmed,
+            "手を離しても合わせ直しのタイマーが張り直されていない（カーソルが動かないかぎり合わないまま）"
         );
     }
 

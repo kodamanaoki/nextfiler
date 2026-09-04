@@ -156,6 +156,14 @@ pub(super) fn run_pending(hwnd: HWND) {
         if state.client_width <= 0 {
             return;
         }
+        // **列ドラッグ中かはここでも見る。** [`arm_if_dirty`] が抑えるのは新しい予約だけで、
+        // 予約済みのタイマーはドラッグ開始で止めていない。張ってから 150ms 以内に境界を掴むと
+        // ここがドラッグの最中に走り、全列の幅が入れ替わったところへ次の `WM_MOUSEMOVE` が
+        // 掴んだ列だけを `resize.orig_width` 基準で書き戻す——避けたはずの跳ねがそのまま起きる
+        // （PR#1983 レビュー P2）。印は残し、手を離した後に `finish_column_resize` が張り直す。
+        if state.columns.resize.is_some() {
+            return;
+        }
     }
     if autofit(hwnd, Target::All) {
         if let Some(state) = unsafe { super::state_mut(hwnd) } {
