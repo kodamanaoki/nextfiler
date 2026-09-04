@@ -41,6 +41,66 @@ impl ViewSettingsController {
         true
     }
 
+    /// 常時オートフィット（#1829）の設定を、開いている全ペイン・全タブの一覧へ反映する。
+    /// 実際に切り替わったら `true`、既に `want` なら何もせず `false`。
+    ///
+    /// **off へ倒すときは保存済みの列幅（#834）を引き直す。** on の間の幅は内容から決まっていて
+    /// config には無いので、フラグを落とすだけだと「合わせた幅のまま固まって、次のナビゲーション
+    /// まで戻らない」形になる。引き直す値はそのタブが今いるフォルダーの解決値
+    /// （フォルダー個別 → グローバル既定 → ハードコード既定）で、`seed_roles_updater_for_pane` が
+    /// ナビゲーションのたびに当てているものと同じ。
+    ///
+    /// on へ倒すときは各ビューへ合わせ直しを要求する（`request_auto_fit`）。
+    pub fn apply_auto_fit_columns(state: &mut WindowState, want: bool) -> bool {
+        use crate::presentation::itemviews::item_list_view;
+        if want == item_list_view::auto_fit_columns_enabled() {
+            return false;
+        }
+        item_list_view::set_auto_fit_columns_enabled(want);
+        if want {
+            for pane in state.ui.pane_manager.panes.iter() {
+                for tab in &pane.tabs {
+                    if let Some(lv) = &tab.list_view {
+                        lv.request_auto_fit();
+                    }
+                }
+            }
+            return true;
+        }
+        // 保存幅の解決は `&WindowState` を要るので、先に (ペイン, タブ, 現在パス) を集めてから
+        // 1 タブずつ解決して当てる。
+        let targets: Vec<(usize, usize, crate::domain::virtual_path::VirtualPath)> = state
+            .ui
+            .pane_manager
+            .panes
+            .iter()
+            .enumerate()
+            .flat_map(|(pane_index, pane)| {
+                pane.tabs.iter().enumerate().map(move |(tab_index, tab)| {
+                    (
+                        pane_index,
+                        tab_index,
+                        tab.navigator.get_current_path().clone(),
+                    )
+                })
+            })
+            .collect();
+        for (pane_index, tab_index, path) in targets {
+            let widths = DirectoryListingController::resolve_saved_column_widths(state, &path);
+            if let Some(lv) = state.ui.pane_manager.panes[pane_index].tabs[tab_index]
+                .list_view
+                .as_ref()
+            {
+                lv.apply_saved_column_widths(
+                    widths
+                        .as_ref()
+                        .unwrap_or(&std::collections::BTreeMap::new()),
+                );
+            }
+        }
+        true
+    }
+
     /// アクティブペインのコンテンツビューを List ⇄ Grid で切り替える（#535）。切替後がグリッドなら
     /// サムネイル生成ゲートを ON、詳細に戻すと OFF にし、現在の可視範囲で再投入する（グリッドでは
     /// 可視サムネイルの生成が始まり、詳細では以後の新規サムネイル投入が止まる）。確定した表示モードは

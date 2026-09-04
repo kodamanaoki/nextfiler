@@ -25,17 +25,148 @@
 //! 合わせる相手は**そのとき一覧に載っている行**（フィルター後の可視集合）。ストリーミング列挙
 //! （#533）の途中なら、その時点までに届いた行に合う。押した瞬間の見た目に合わせるという意味で、
 //! これが素直な挙動になる。
+//!
+//! # 常時オートフィット（#1829）
+//!
+//! 設定 `[columns] auto_fit` が on のあいだは、上の 2 つの入口に加えて**内容や列構成が変わる
+//! たびに全列を合わせ直す**。追随すべき点は多い（列挙完了・ストリーミングの各バッチ・即時
+//! フィルター #642・可視カラム切替 #836・表示モード・DPI / テーマ再適用・ロケール切替・
+//! 非同期ロール解決の着地 #1105）ので、**入口を数えずに合流点で印を立てる**:
+//!
+//! - 内容の変化 → [`super::sync_model_layout`]。モデルを触る 16 経路がすべてここを通る。
+//! - 列構成・ヘッダーラベルの変化 → [`super::relabel_headers`]。列を作り直す 6 経路と
+//!   ロケール切替がここを通る（通っていることは `the_column_metrics_have_a_single_install_point`
+//!   が走査で固定する）。
+//!
+//! 実行はそこでは行わず、[`mark_dirty`] が印を立て、次の `WM_PAINT` が
+//! [`arm_if_dirty`] で [`DEBOUNCE_MS`] のタイマーを張る。**タイマーは張り直しでデバウンスされる**
+//! ので、256 件ごとに届くストリーミングのバッチ（`local_filesystem::query::LISTING_BATCH_SIZE`）
+//! では 1 度も走らず、列挙が落ち着いてから 1 回だけ合わせる。即時実行にすると初回バッチの
+//! 256 件に合わせてから完了時に合わせ直す二段跳ねになり、10 万件では「モデル 1 周」
+//! （release 実測 ≈105ms / debug ≈617ms）がバッチ数ぶん積み上がる。
+//!
+//! **on のあいだ幅は保存しない。** オートフィットの結果もドラッグで変えた幅も
+//! `ViewProperties.column_widths` へは書かない（[`super::stage_pending_widths`] が止める）。
+//! 書いてしまうと、開いたフォルダーの数だけ「最後に見たときの内容幅」が config へ溜まり、
+//! off に戻した利用者には身に覚えのない幅が残る。off の間の保存済みの幅はそのまま無傷で、
+//! off に戻せば復活する。
 
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Gdi::{
     GetCharWidth32W, GetDC, HDC, HGDIOBJ, ReleaseDC, SelectObject,
 };
+use windows::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer};
 
 use super::super::columns::{self, ColumnId};
 use super::{ViewMode, ViewState};
+
+// ============================================================
+// 常時オートフィット（#1829）
+// ============================================================
+
+/// 常時オートフィットが有効か——**プロセス全体で 1 つ**。
+///
+/// ビューごとに配らないのは、`ItemListView::new` が受け取るのが `&Theme` だけで、設定を渡す
+/// 口を新設すると「新しいタブにだけ効かない」形の穴が開くため（#1430 の doc が挙げている
+/// `set_inactive_dim` の穴と同じ）。自然順ソート（`application::name_sort::NATURAL_SORT`）と
+/// 同じ位置づけで、初期値は設定の既定と同じ定数から取る。
+static AUTO_FIT: AtomicBool = AtomicBool::new(crate::domain::config::DEFAULT_AUTO_FIT_COLUMNS);
+
+/// 常時オートフィット（#1829）が有効か。
+pub fn auto_fit_columns_enabled() -> bool {
+    AUTO_FIT.load(AtomicOrdering::Relaxed)
+}
+
+/// 常時オートフィットの有効/無効を設定する。起動時の設定反映と、設定ダイアログでの変更時に
+/// 呼ぶ。**開いているビューへの反映は呼び出し側の仕事**
+/// （`ViewSettingsController::apply_auto_fit_columns`）。
+pub fn set_auto_fit_columns_enabled(enabled: bool) {
+    AUTO_FIT.store(enabled, AtomicOrdering::Relaxed);
+}
+
+/// 印が立ってから実際に合わせるまでの待ち（ミリ秒）。
+///
+/// ストリーミング列挙のバッチ間隔より長く、操作の手応えを損なわない範囲。短くするとバッチごとに
+/// 走り、長くすると「開いてしばらく合っていない」時間が延びる。
+pub(super) const DEBOUNCE_MS: u32 = 150;
+
+/// 内容・列構成が変わったので合わせ直す必要がある、と印を立てる（#1829）。
+///
+/// **設定の on/off は見ない。** ここで off を見て捨てると、設定を on にした瞬間に印が無く、
+/// 次に内容が変わるまで合わないビューが残る。実際に走らせるかは [`arm_if_dirty`] が決める。
+pub(super) fn mark_dirty(state: &mut ViewState) {
+    state.columns.autofit_dirty = true;
+}
+
+/// 印が立っていれば、合わせ直すタイマーを張る（#1829）。`WM_PAINT` から呼ぶ。
+///
+/// 同じ ID で張り直すとタイマーは先頭から数え直すので、これがそのままデバウンスになる。
+/// **印はここでは落とさない**——落とすのは実際に合わせた [`run_pending`] だけ。詳細表示で
+/// なければ張らずに印を残し、詳細へ戻ったときに合わせられるようにする。
+pub(super) fn arm_if_dirty(hwnd: HWND, state: &ViewState) {
+    if !state.columns.autofit_dirty || !auto_fit_columns_enabled() || state.mode != ViewMode::List {
+        return;
+    }
+    unsafe {
+        SetTimer(Some(hwnd), super::AUTOFIT_TIMER_ID, DEBOUNCE_MS, None);
+    }
+}
+
+/// デバウンスが明けた。全列を合わせ直す（#1829）。`WM_TIMER` から呼ぶ。
+///
+/// 幅は [`super::stage_pending_widths`] が止めるので config へは書かれない。
+pub(super) fn run_pending(hwnd: HWND) {
+    unsafe {
+        let _ = KillTimer(Some(hwnd), super::AUTOFIT_TIMER_ID);
+    }
+    {
+        // `autofit` が自分で `state_mut` を取り直すので、可変借用はここで手放す。
+        let Some(state) = (unsafe { super::state_mut(hwnd) }) else {
+            return;
+        };
+        state.columns.autofit_dirty = false;
+        if !auto_fit_columns_enabled() {
+            return;
+        }
+    }
+    autofit(hwnd, Target::All);
+}
+
+/// テストの間だけ常時オートフィットの有効/無効を固定する RAII ガード（#1829）。
+///
+/// フラグはプロセス全体で 1 つなので、`cargo test` の並列実行では触るテスト同士が影響し合う。
+/// 専用の `Mutex` で直列化し、`Drop` で元の値へ戻す（`name_sort::NaturalSortGuard` と同じ形）。
+#[cfg(test)]
+pub(crate) struct AutoFitGuard {
+    _lock: std::sync::MutexGuard<'static, ()>,
+    previous: bool,
+}
+
+#[cfg(test)]
+impl AutoFitGuard {
+    pub(crate) fn set(enabled: bool) -> Self {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        // 別のテストが panic して毒されていても、守っているのは単なる bool なので続行できる。
+        let lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let previous = auto_fit_columns_enabled();
+        set_auto_fit_columns_enabled(enabled);
+        Self {
+            _lock: lock,
+            previous,
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for AutoFitGuard {
+    fn drop(&mut self) {
+        set_auto_fit_columns_enabled(self.previous);
+    }
+}
 
 /// 実測する候補の上限（#1499）。件数がこれ以下の一覧は全行を実測するので、結果は全件実測と
 /// 厳密に同じになる。1 件 ≈24µs（debug 実測）なので、上限に張り付いても実測は 50ms 程度。
@@ -215,6 +346,7 @@ pub(super) fn autofit(hwnd: HWND, target: Target) -> bool {
 ///
 /// **オートフィットした列だけ**を pending に載せる。未指定の列まで載せるとフォルダー個別値として
 /// 固定され、`resolved_column_widths` の列単位フォールバックが壊れる（#834 と同じ規約）。
+/// 常時オートフィット中（#1829）は [`super::stage_pending_widths`] が保存そのものを止める。
 fn apply(state: &mut ViewState, widths: &[(usize, i32)]) {
     let mut pending = std::collections::BTreeMap::new();
     for &(index, width) in widths {
@@ -229,9 +361,7 @@ fn apply(state: &mut ViewState, widths: &[(usize, i32)]) {
             pending.insert(column.as_str().to_string(), logical);
         }
     }
-    if !pending.is_empty() {
-        state.columns.pending_widths = Some(pending);
-    }
+    super::stage_pending_widths(state, pending);
     state.layouter.set_columns(state.metrics.columns.clone());
 }
 

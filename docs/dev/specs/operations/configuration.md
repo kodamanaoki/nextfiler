@@ -56,6 +56,7 @@ TOML へ直接シリアライズ／デシリアライズされる。
 | `panes` | `Option<PaneConfig>` | 非アクティブペインの減光（オプトイン）。詳細は [1.11](#111-ペインの見せ方panes) |
 | `sort` | `Option<SortConfig>` | 並べ替えの共通設定（自然順ソート）。詳細は [1.12](#112-並べ替えsort) |
 | `filter` | `Option<FilterConfig>` | 即時フィルターの共通設定（「上へ」でまず解除するか）。詳細は [1.13](#113-即時フィルターfilter) |
+| `columns` | `Option<ColumnsConfig>` | 詳細表示の列の共通設定（常時オートフィット）。詳細は [1.26](#126-詳細表示の列columns) |
 | `navigation` | `Option<NavigationConfig>` | マウス・カーソルによる移動の既定動作（余白のダブルクリックで「上へ」）。詳細は [1.17](#117-移動の既定動作navigation) |
 | `file_operations` | `Option<FileOperationsConfig>` | コピー / 移動の振る舞い（アクセス権・フォルダーの更新日時・無人モード）。詳細は [1.18](#118-コピー--移動の振る舞いfile_operations) |
 | `confirmations` | `Option<ConfirmationsConfig>` | 操作前に確認を出すか（種別ごと）と、マークが無いまま操作を起こしたときの既定動作。詳細は [1.19](#119-操作確認ポリシーconfirmations) |
@@ -1600,6 +1601,38 @@ pattern = 'm/^img\d+\.jpg$/'
 - 畳んだ結果を書き戻すのは利用者が設定ダイアログで OK を押したときだけで、`G` を押しただけでは
   原本に触らない。
 
+### 1.26 詳細表示の列（columns）
+
+詳細表示の列の共通設定（#1829）。セクションごと無い設定ファイルは既定（従来どおり保存済みの
+列幅で開く）として扱います。
+
+| フィールド | 型 | 意味 |
+| --- | --- | --- |
+| `auto_fit` | `Option<bool>` | 表示中の全列を常に内容の幅へ合わせ続けるか。未設定は**無効**（オプトイン） |
+
+```toml
+[columns]
+auto_fit = true
+```
+
+- **既定はオフ。** 現行の見え方（保存済みの列幅で開く）を変えない方向なので、減光 `panes`・
+  即時フィルター `filter` と同じオプトインにしてあります。設定ダイアログの「表示」に ON/OFF の
+  チェックボックスがあります。
+- **フォルダー個別（`folder_views`）ではなくアプリ全体**です。この設定の価値は「開いた先で毎回
+  合っている」ことなので、フォルダーごとに入れて回るなら[明示操作のオートフィット](../ui/listview.md#オートフィット1499)
+  （列境界のダブルクリック / ヘッダー右クリック、#1499）で足りてしまい、設定として分けた意味が
+  消えます。並べ替えの `sort` がアプリ全体である理由と同じ形の判断です。
+- **on のあいだ、列幅は config へ書かれません。** オートフィットの結果もヘッダードラッグで変えた
+  幅も `ViewProperties.column_widths` へは載りません（`stage_pending_widths` が止める）。書いて
+  しまうと、開いたフォルダーの数だけ「最後に見たときの内容幅」が溜まり、off へ戻した利用者に
+  身に覚えのない幅が残ります。off の間に保存した幅は無傷で、off に戻すとそのまま復活します
+  （設定ダイアログで off にした瞬間に、開いている全タブへ解決済みの保存幅を引き直します）。
+- 合わせ直す契機と負荷の測定値は[一覧ビュー仕様](../ui/listview.md#常時オートフィット1829)に
+  あります。
+
+実装: `src/presentation/itemviews/item_list_view/autofit.rs`（フラグ・印・デバウンス・実行）・
+`src/presentation/windows/window_state/view_settings_controller.rs`（`apply_auto_fit_columns`）。
+
 ## 2. 永続化フォーマット
 
 ### 2.1 形式と保存場所
@@ -1915,7 +1948,7 @@ OK 押下・DPI 変更・コマンドをすべてこのトレイト越しにイ�
 | --- | --- | --- | --- |
 | 一般 (0) | — （`EmptyPanel`） | （子カテゴリの親ノード。専用コントロールなし） | — |
 | 言語 (1) | `panel_language.rs` | コンボボックス（日本語 / 英語） | `language` |
-| 表示 (2) | `panel_display.rs` | チェックボックス 5 種（2 画面分割 / ツリービュー / ツールバー / ステータスバー / 非アクティブペインの減光）＋ ラジオボタン 2 種（新規タブで開く場所: 現在のフォルダー / ホーム）＋ チェックボックス 4 種（同じフォルダーのタブがあれば切り替える / 連番を数値として比較 / 即時フィルター中の「上へ」でまず解除 / 余白のダブルクリックで親フォルダーへ） | `window.is_dual_pane` / `window.show_tree_view` / `window.show_toolbar` / `window.show_status_bar` / `panes.dim_inactive` / `window.new_tab_location` / `window.new_tab_find_existing` / `sort.natural` / `filter.clear_on_go_up` / `navigation.blank_double_click_go_up` |
+| 表示 (2) | `panel_display.rs` | チェックボックス 6 種（2 画面分割 / ツリービュー / ツールバー / ステータスバー / 非アクティブペインの減光 / 交互行色）＋ ラジオボタン 2 種（新規タブで開く場所: 現在のフォルダー / ホーム）＋ チェックボックス 5 種（同じフォルダーのタブがあれば切り替える / 連番を数値として比較 / 即時フィルター中の「上へ」でまず解除 / 余白のダブルクリックで親フォルダーへ / 全列を常に内容の幅に合わせる） | `window.is_dual_pane` / `window.show_tree_view` / `window.show_toolbar` / `window.show_status_bar` / `panes.dim_inactive` / `theme.alternating_rows` / `window.new_tab_location` / `window.new_tab_find_existing` / `sort.natural` / `filter.clear_on_go_up` / `navigation.blank_double_click_go_up` / `columns.auto_fit` |
 | 起動 (3) | `panel_startup.rs` | ラジオボタン 3 種（起動時に開く場所: 前回のセッションを復元する / 指定したフォルダーを開く / ホームを開く）＋ フォルダーエディット + 「参照...」ボタン（固定フォルダーを選んでいる間だけ有効） | `window.startup_location` / `window.startup_folder` |
 | パターンマーク (4) | `panel_mark_presets.rs` | リストボックス + 名前エディット + パターンエディット + 保存 / 削除 / 上 / 下ボタン + 説明ラベル（「保存」「削除」は名前欄の内容で有効/無効が変わる） | `mark_pattern_presets` |
 | ファイル操作 (5) | — （`EmptyPanel`） | （子カテゴリの親ノード。専用コントロールなし） | — |

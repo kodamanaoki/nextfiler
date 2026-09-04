@@ -481,6 +481,10 @@ impl ItemListView {
         } else {
             state.cell_overrides.insert((source_id, column), text);
         }
+        // セルの中身が変わった＝常時オートフィット（#1829）の合わせ直しが要る。ここは
+        // `sync_model_layout` を通らない唯一の内容変化なので、印はこの場で立てる。**列が今の
+        // 表示に無くても立てる**——値は側テーブルに残り、その列を出した時点の幅に効く。
+        autofit::mark_dirty(state);
         // 当該列が今の表示に無ければ再描画不要（値は保持され、列を出したときに描かれる）。
         if !state.metrics.columns.iter().any(|c| c.column == column) {
             return;

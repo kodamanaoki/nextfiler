@@ -1201,6 +1201,7 @@ settings-display-new-tab-find-existing = Switch to the existing tab instead of o
 settings-display-natural-sort = Compare numbers in file names numerically (natural order)
 settings-display-filter-clear-on-go-up = Go Up clears the quick filter first
 settings-display-blank-dblclick-go-up = Double-click blank space in the list to go to the parent folder
+settings-display-auto-fit-columns = Always size all columns in Details view to fit their contents
 dialog-settings-category-editor = Editor
 settings-editor-description = Choose the editor that the E key opens files with. Leave it empty to follow the Windows file association (the edit verb). You can add arguments after the executable path (the path of the file to open is appended automatically).
 settings-editor-command-label = Editor

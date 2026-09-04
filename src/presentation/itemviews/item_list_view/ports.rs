@@ -226,6 +226,9 @@ impl crate::presentation::components::specs::ListViewOperation for ItemListView 
             None => self.autofit_all_columns(),
         }
     }
+    fn request_auto_fit(&self) {
+        self.request_auto_fit();
+    }
     fn column_at_point(
         &self,
         screen_x: i32,

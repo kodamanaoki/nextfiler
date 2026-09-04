@@ -1226,6 +1226,13 @@ pub unsafe fn handle(
             config.natural_sort_enabled(),
         );
 
+        // 常時オートフィット（#1829）の反映。差分判定・全ペイン全タブへの適用・off へ倒したときの
+        // 保存幅の引き直しは `apply_auto_fit_columns` が担う。
+        crate::presentation::windows::window_state::ViewSettingsController::apply_auto_fit_columns(
+            state,
+            config.auto_fit_columns_enabled(),
+        );
+
         // 自動更新のチューニング（#1375）の反映。デバウンス窓は監視スレッド生成時に渡し切り、
         // 除外・閾値も装着時にしか見ないため、**変わったときは張り直す**まで込みで反映になる。
         // 一時停止はセッション状態なのでここでは触らない（設定 OK で勝手に再開しない）。

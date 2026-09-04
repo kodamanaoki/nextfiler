@@ -94,6 +94,10 @@ mod selection_ops;
 mod uia;
 mod view_ops;
 
+/// 常時オートフィット（#1829）のプロセス全体フラグ。設定の反映は
+/// `ViewSettingsController::apply_auto_fit_columns` から行う。
+pub use autofit::{auto_fit_columns_enabled, set_auto_fit_columns_enabled};
+
 pub use placeholder::ViewPlaceholder;
 
 // ---- レイアウト定数（96 DPI 基準の論理ピクセル値）----
@@ -506,6 +510,11 @@ const INFOTIP_AUTOPOP_TIMER_ID: usize = 5;
 const INFOTIP_AUTOPOP_MS: u32 = 8000;
 /// hover のフェード（#682）を進める `SetTimer` の ID。フェードが進行中のときだけ張る。
 const HOVER_FADE_TIMER_ID: usize = 6;
+
+/// 常時オートフィット（#1829）のデバウンス用 `SetTimer` の ID。内容・列構成が変わってから
+/// [`autofit::DEBOUNCE_MS`] 静まるのを待って全列を合わせ直す。張り直すたびに数え直されるので、
+/// ストリーミング列挙のバッチが続く間は発火しない。
+const AUTOFIT_TIMER_ID: usize = 7;
 
 /// ビューの表示モード。
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -1004,8 +1013,29 @@ struct ColumnState {
     resize: Option<ColResize>,
     /// 列リサイズ確定時に親へ渡す、List 列の論理幅マップ。`WM_LBUTTONUP` で立て、親
     /// （`listview_notify_handler`）が `ILVN_COLUMN_RESIZED` 受信時に `take_pending_column_widths`
-    /// で引き取り config へ保存する。
+    /// で引き取り config へ保存する。**立てるのは [`stage_pending_widths`] だけ**（#1829）。
     pending_widths: Option<std::collections::BTreeMap<String, i32>>,
+    /// 内容・列構成が変わったので全列を合わせ直す必要がある（常時オートフィット, #1829）。
+    /// [`autofit::mark_dirty`] が立て、`WM_PAINT` の [`autofit::arm_if_dirty`] がデバウンス
+    /// タイマーを張り、[`autofit::run_pending`] が実際に合わせて落とす。
+    autofit_dirty: bool,
+}
+
+/// 確定した列幅（列 config キー → 96dpi 論理 px）を、親が引き取る pending へ載せる（#834）。
+///
+/// **列幅が config へ向かう唯一の口**。ヘッダードラッグの確定（[`finish_column_resize`]）と
+/// オートフィット（[`autofit`]）の両方がここを通る（通っていることは
+/// `column_widths_reach_the_config_through_one_gate` が走査で固定する）。
+///
+/// 常時オートフィット中（#1829）は**何も載せない**。幅を内容が決めている間に保存すると、開いた
+/// フォルダーの数だけ「最後に見たときの内容幅」が `ViewProperties.column_widths` へ溜まり、設定を
+/// off に戻した利用者には身に覚えのない幅が残る。off の間に保存した幅はここを通らないので無傷で、
+/// off に戻せばそのまま復活する。
+fn stage_pending_widths(state: &mut ViewState, widths: std::collections::BTreeMap<String, i32>) {
+    if widths.is_empty() || autofit::auto_fit_columns_enabled() {
+        return;
+    }
+    state.columns.pending_widths = Some(widths);
 }
 
 /// コマンドバーのボタン可否に効く、選択状態の要約（#677）。
@@ -1191,7 +1221,42 @@ fn sync_model_layout(state: &mut ViewState) -> usize {
     };
     state.layouter.set_item_count(count);
     state.layouter.set_group_layout(groups);
+    // 内容が変わった＝常時オートフィット（#1829）の合わせ直しが要る。モデルを触る経路は
+    // すべてここを通るので、入口ごとに印を撒かずに済む。
+    autofit::mark_dirty(state);
     count
+}
+
+/// 作り直した列定義をビューへ据える（#1829 で合流点として切り出し）。
+///
+/// `layouter` に `Some` を渡すと [`Layouter`] ごと差し替える（DPI 変更・表示モード切替のように
+/// 件数やビューポートを組み直す経路）。`None` なら現在の `Layouter` の列だけを差し替える
+/// （可視カラム切替・保存幅の適用のように幾何が変わらない経路）。
+///
+/// **列を作り直す全経路がここを通る**。以前は「ヘッダーラベルを作る → `layouter` へ渡す →
+/// `metrics` へ代入」の 4 行が 6 か所へ写されており、常時オートフィット（#1829）の追随を
+/// 足すには 6 か所すべてを覚えておく必要があった——`#1105` のゲート追随と同じ形の穴になる。
+fn install_metrics(state: &mut ViewState, metrics: LayoutMetrics, layouter: Option<Layouter>) {
+    match layouter {
+        Some(layouter) => state.layouter = layouter,
+        None => state.layouter.set_columns(metrics.columns.clone()),
+    }
+    state.metrics = metrics;
+    relabel_headers(state);
+}
+
+/// ヘッダーラベルを現在のロケールで作り直す（#1829 で合流点として切り出し）。
+///
+/// **ヘッダー文字列が変わる唯一の口**。ラベルはオートフィットの幅の下限を決める（`fitted_width`）
+/// ので、ロケール切替（[`ItemListView::update_column_headers`]）でも合わせ直しの印が要る。
+fn relabel_headers(state: &mut ViewState) {
+    state.headers = state
+        .metrics
+        .columns
+        .iter()
+        .map(|c| column_label(c.column))
+        .collect();
+    autofit::mark_dirty(state);
 }
 
 /// モデルのグループ境界を [`GroupLayout`] へ写す（#880）。グループ化していなければ `None`。
@@ -1311,13 +1376,7 @@ fn apply_display_geometry(
     layouter.set_group_layout(state.model.as_deref().and_then(group_layout_of));
     layouter.set_viewport_height(state.viewport_height);
 
-    state.headers = metrics
-        .columns
-        .iter()
-        .map(|c| column_label(c.column))
-        .collect();
-    state.metrics = metrics;
-    state.layouter = layouter;
+    install_metrics(state, metrics, Some(layouter));
     // グリッドなら幾何（モード・セル寸法・列数）を反映、List なら Detail へ戻す。
     sync_grid_layout(state);
     if let Some(anchor) = anchor {
@@ -1632,13 +1691,7 @@ impl ItemListView {
                 state.label.line_height(),
             );
             apply_width_overrides(&mut metrics.columns, &state.columns.widths, state.dpi);
-            state.headers = metrics
-                .columns
-                .iter()
-                .map(|c| column_label(c.column))
-                .collect();
-            state.layouter.set_columns(metrics.columns.clone());
-            state.metrics = metrics;
+            install_metrics(state, metrics, None);
         }
         let count = model.count();
         sync_model_layout(state);
@@ -1835,13 +1888,7 @@ impl ItemListView {
         layouter.set_viewport_height(state.viewport_height);
         layouter.set_scroll_offset(state.layouter.scroll_offset());
 
-        state.headers = metrics
-            .columns
-            .iter()
-            .map(|c| column_label(c.column))
-            .collect();
-        state.metrics = metrics;
-        state.layouter = layouter;
+        install_metrics(state, metrics, Some(layouter));
         // DPI が変わったら、旧 DPI の実ピクセルで生成したサムネイルは新しい枠と合わない（#883）。
         // 枠だけ大きくなって旧ビットマップが拡大表示され続けるのを避けるため破棄する。サイズ段の
         // 変更時と同じ扱いで、新しい実ピクセルでの再投入は呼び出し側（`LayoutController::
@@ -2248,6 +2295,11 @@ unsafe extern "system" fn dispatch(
             WM_ERASEBKGND => LRESULT(1), // 全面を WM_PAINT で塗るのでちらつき防止に何もしない
             WM_PAINT => {
                 if let Some(state) = state_mut(hwnd) {
+                    // 常時オートフィット（#1829）のデバウンスを張る唯一の場所。印を立てる側
+                    // （`sync_model_layout` / `relabel_headers`）は `hwnd` を持たないうえ、
+                    // 内容や列が変わった経路は必ず無効化してここへ来る。非表示の間は来ないが、
+                    // 印は残るので現れたときに合う。
+                    autofit::arm_if_dirty(hwnd, state);
                     renderer::paint(hwnd, state);
                 } else {
                     let mut ps = PAINTSTRUCT::default();
@@ -2384,6 +2436,11 @@ unsafe extern "system" fn dispatch(
                 if let Some(state) = state_mut(hwnd) {
                     cancel_info_tip(hwnd, state);
                 }
+                LRESULT(0)
+            }
+            // 常時オートフィット（#1829）。内容・列構成の変化が静まったので全列を合わせ直す。
+            WM_TIMER if wparam.0 == AUTOFIT_TIMER_ID => {
+                autofit::run_pending(hwnd);
                 LRESULT(0)
             }
             WM_MOUSEMOVE => {
@@ -2875,6 +2932,7 @@ unsafe extern "system" fn dispatch(
                 let _ = KillTimer(Some(hwnd), INFOTIP_TIMER_ID);
                 let _ = KillTimer(Some(hwnd), INFOTIP_AUTOPOP_TIMER_ID);
                 let _ = KillTimer(Some(hwnd), HOVER_FADE_TIMER_ID);
+                let _ = KillTimer(Some(hwnd), AUTOFIT_TIMER_ID);
                 // 外部ドロップ（#588）の IDropTarget 登録を解除する（new_with_mode と対称）。
                 let _ = windows::Win32::System::Ole::RevokeDragDrop(hwnd);
                 let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ViewState;
@@ -3496,10 +3554,11 @@ fn finish_column_resize(hwnd: HWND) -> bool {
             // 場所列（#653）は検索専用で幅を永続化しない。それ以外の列だけ、その 1 列だけを
             // pending に載せる（部分 upsert で未変更列のフォールバックを維持）。
             if spec.column != columns::LOCATION {
-                state.columns.pending_widths = Some(std::collections::BTreeMap::from([(
-                    spec.column.as_str().to_string(),
-                    logical,
-                )]));
+                let column = spec.column;
+                stage_pending_widths(
+                    state,
+                    std::collections::BTreeMap::from([(column.as_str().to_string(), logical)]),
+                );
             }
         }
     }
@@ -3931,6 +3990,228 @@ mod tests {
             (update.left, update.top, update.right, update.bottom),
             (client.left, client.top, client.right, client.bottom),
             "更新領域がクライアント全面でない（保持された画素の一部が残る、#1967）"
+        );
+    }
+
+    /// 走査を本体だけに絞る目印。テスト自身が探している綴りを含むので、ここから後ろは見ない。
+    /// 連結して組むのは、この定数の値そのものが本体側の目印と一致してしまうのを避けるため。
+    const TEST_MOD: &str = concat!("mod", " tests {");
+
+    /// 列定義の据え付け口が 1 つであること（#1829）。
+    ///
+    /// 常時オートフィットは「列が変わったら合わせ直す」を **合流点 1 か所**で拾う設計にして
+    /// ある。以前は「ヘッダーラベルを作る → `layouter` へ渡す → `metrics` へ代入」の 4 行が
+    /// 6 か所へ写されており、そのうち 1 か所で印を立て忘れても**コンパイルは通り他のテストも
+    /// 緑のまま**、実機では「可視カラムを切り替えたときだけ合っていない列が残る」形で出る
+    /// （#1105 のゲート追随と同じ穴）。写しが復活したらここで赤くする。
+    #[test]
+    fn the_column_metrics_have_a_single_install_point() {
+        // 走査対象は列定義を触りうる 2 ファイル。コメントは落として見る（文言だけで通ると、
+        // 実装を写し戻しても緑のままになる）。
+        const SOURCES: [(&str, &str); 2] = [
+            ("item_list_view.rs", include_str!("item_list_view.rs")),
+            (
+                "item_list_view/view_ops.rs",
+                include_str!("item_list_view/view_ops.rs"),
+            ),
+        ];
+        for (name, src) in SOURCES {
+            // テスト自身が同じ綴りを含むので、テストモジュールより前だけを見る。
+            let src = src.split(TEST_MOD).next().expect("走査が壊れている");
+            let code: Vec<&str> = src
+                .lines()
+                .filter(|line| {
+                    let t = line.trim_start();
+                    !t.starts_with("//") && !t.starts_with("///")
+                })
+                .collect();
+            let metrics = code
+                .iter()
+                .filter(|line| line.contains("state.metrics = "))
+                .count();
+            let headers = code
+                .iter()
+                .filter(|line| line.contains("state.headers = "))
+                .count();
+            // 据え付けは `install_metrics` / `relabel_headers` の中の 1 回ずつだけ。
+            let expected = if name == "item_list_view.rs" { 1 } else { 0 };
+            assert_eq!(
+                metrics, expected,
+                "{name}: `state.metrics` への代入が `install_metrics` の外にある（#1829）。                 列を作り直す経路が合わせ直しの印を通らなくなる"
+            );
+            assert_eq!(
+                headers, expected,
+                "{name}: `state.headers` への代入が `relabel_headers` の外にある（#1829）。                 ヘッダーラベルは列幅の下限を決めるので、ロケール切替で合わせ直しが漏れる"
+            );
+        }
+    }
+
+    /// 列幅が config へ向かう口が 1 つであること（#1829）。
+    ///
+    /// 常時オートフィット中は幅を保存しない、という規則は [`stage_pending_widths`] だけが
+    /// 持っている。`pending_widths` へ直に代入する経路が増えると、その経路の幅だけが
+    /// `ViewProperties.column_widths` へ漏れ、設定を off に戻した利用者に身に覚えのない幅が
+    /// 残る。落ちても**コンパイルは通り、off のテストは全部緑のまま**なので走査で縛る。
+    #[test]
+    fn column_widths_reach_the_config_through_one_gate() {
+        const SOURCES: [(&str, &str); 2] = [
+            ("item_list_view.rs", include_str!("item_list_view.rs")),
+            (
+                "item_list_view/autofit.rs",
+                include_str!("item_list_view/autofit.rs"),
+            ),
+        ];
+        for (name, src) in SOURCES {
+            // テスト自身が同じ綴りを含むので、テストモジュールより前だけを見る。
+            let src = src.split(TEST_MOD).next().expect("走査が壊れている");
+            let assignments = src
+                .lines()
+                .filter(|line| {
+                    let t = line.trim_start();
+                    !t.starts_with("//") && !t.starts_with("///")
+                })
+                .filter(|line| line.contains("columns.pending_widths = "))
+                .count();
+            // `stage_pending_widths` の中の 1 回だけ。`take()` は読み出しなので数に入らない。
+            let expected = if name == "item_list_view.rs" { 1 } else { 0 };
+            assert_eq!(
+                assignments, expected,
+                "{name}: `pending_widths` への代入が `stage_pending_widths` の外にある（#1829）"
+            );
+        }
+    }
+
+    /// 常時オートフィット（#1829）を入口から通す。
+    ///
+    /// **`WM_TIMER` を自分で送ってはいけない。** 送ると `run_pending` が無条件に走るので、
+    /// 印と実行を繋ぐ `WM_PAINT` の張り出し（`arm_if_dirty`）を消しても緑のまま通る（実測。
+    /// 最初に書いたこの形はその変異を生かした）。実ウィンドウを立てて「モデルを入れる →
+    /// 描く」まで送り、**あとは本物のタイマーが起きるのをメッセージループを回して待つ**。
+    ///
+    /// off 側は待てない（何も起きないことを待つと締切ぶん必ず眠る）ので、`KillTimer` が失敗する
+    /// ＝**タイマーがそもそも張られていない**ことを直接見る。
+    ///
+    /// 併せて **on の間は幅を保存しない**ことも見る（`take_pending_column_widths` が `None`）。
+    /// ここが落ちると、開いたフォルダーの数だけ内容幅が config へ溜まる。
+    #[test]
+    fn always_autofit_widens_the_name_column_and_never_persists_it() {
+        use crate::application::item_model::FileItemModel;
+        use crate::domain::file_system::{FileItem, FileType};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, DispatchMessageW, MSG, PM_REMOVE, PeekMessageW,
+            SendMessageW, TranslateMessage, WINDOW_EX_STYLE, WS_CLIPCHILDREN, WS_POPUP, WS_VISIBLE,
+        };
+        use windows::core::{PCWSTR, w};
+
+        // 名前列の既定幅にはとても収まらない、長い名前を 1 件だけ混ぜる。
+        let long = "とても長いファイル名のサンプル_0123456789_0123456789_0123456789.txt";
+        let items: Vec<FileItem> = ["a.txt", long, "b.txt"]
+            .iter()
+            .map(|name| {
+                FileItem::new(
+                    (*name).to_string(),
+                    std::path::PathBuf::from(name),
+                    FileType::File,
+                    1,
+                    None,
+                    0,
+                )
+            })
+            .collect();
+
+        let host = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                PCWSTR::null(),
+                // 幅の上限はクライアント幅なので、名前列が伸びられる広さを与える。
+                WS_POPUP | WS_CLIPCHILDREN | WS_VISIBLE,
+                -30000,
+                -30000,
+                1400,
+                800,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("検証用ウィンドウを作れない");
+
+        let name_width = |view: &ItemListView| -> i32 {
+            unsafe { state_mut(view.handle) }
+                .and_then(|s| s.metrics.columns.first().map(|c| c.width))
+                .expect("名前列が無い")
+        };
+        // 一覧を入れて 1 度描かせる。ここまでが「利用者の操作で起きること」で、あとは
+        // ビュー自身が張ったタイマーの仕事。
+        let drive = |view: &ItemListView| {
+            view.set_model(Box::new(FileItemModel::new(items.clone())));
+            unsafe {
+                SendMessageW(view.handle, WM_PAINT, Some(WPARAM(0)), Some(LPARAM(0)));
+            }
+        };
+        // 幅が動くまでメッセージを回して待つ。`WM_TIMER` は待ち行列が空になって初めて作られる
+        // ので、回すこと自体が待ちになる。締切は共通の `wait::until` に預ける——自前の秒数を
+        // 置くと、負荷で追い出されただけの回も「張られていない」と同じ形で落ちる（#1689）。
+        let pump_until_widened = |view: &ItemListView, from: i32| -> i32 {
+            crate::tests::wait::until(
+                || {
+                    let mut msg = MSG::default();
+                    while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+                        unsafe {
+                            let _ = TranslateMessage(&msg);
+                            DispatchMessageW(&msg);
+                        }
+                    }
+                    name_width(view) != from
+                },
+                "常時オートフィットの合わせ直し（#1829）",
+            );
+            name_width(view)
+        };
+
+        let theme = Theme::new(&None);
+
+        // off: タイマーがそもそも張られず、幅も動かない。
+        let (default_width, off_armed, off_after) = {
+            let _guard = autofit::AutoFitGuard::set(false);
+            let view = ItemListView::new(host, 1, &theme).expect("一覧ビューを作れない");
+            let before = name_width(&view);
+            drive(&view);
+            // 張られていれば消せる＝`Ok`、張られていなければ `Err`。
+            let armed = unsafe { KillTimer(Some(view.handle), AUTOFIT_TIMER_ID) }.is_ok();
+            (before, armed, name_width(&view))
+        };
+
+        // on: 本物のタイマーで名前列が内容へ広がり、かつ保存へは載らない。
+        let (on_after, pending) = {
+            let _guard = autofit::AutoFitGuard::set(true);
+            let view = ItemListView::new(host, 2, &theme).expect("一覧ビューを作れない");
+            drive(&view);
+            let after = pump_until_widened(&view, default_width);
+            (after, view.take_pending_column_widths())
+        };
+
+        unsafe {
+            let _ = DestroyWindow(host);
+        }
+
+        assert!(
+            !off_armed,
+            "設定 off なのに合わせ直しのタイマーが張られている（#1829 はオプトイン）"
+        );
+        assert_eq!(
+            off_after, default_width,
+            "設定 off なのに列幅が動いた（#1829 はオプトイン）"
+        );
+        assert!(
+            on_after > default_width,
+            "設定 on でも名前列が内容へ広がっていない（既定 {default_width} → {on_after}）。             印（`sync_model_layout`）・張り出し（`WM_PAINT` の `arm_if_dirty`）・実行             （`WM_TIMER`）のどれかが切れている"
+        );
+        assert!(
+            pending.is_none(),
+            "常時オートフィットの幅が保存へ載っている（#1829）。開いたフォルダーの数だけ             `ViewProperties.column_widths` へ内容幅が溜まる: {pending:?}"
         );
     }
 
