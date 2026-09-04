@@ -1177,13 +1177,17 @@ fn apply_width_overrides(specs: &mut [ColumnSpec], overrides: &HashMap<ColumnId,
     }
 }
 
-/// グリッドモードのとき、[`Layouter`] にグリッド幾何（モード・セル寸法・ビューポート幅）を反映する
-/// （#535）。List/Tree モードでは Detail 幾何に戻す。`WM_SIZE`・DPI 再適用・モード切替で呼ぶ。
 /// モデルの可視 index 空間（件数とグループ行構成）を `Layouter` へ同期し、件数を返す（#880）。
 ///
 /// **件数とグループ行構成は必ず同時に入れる。** 件数だけ更新してグループ行構成を入れ忘れると、
 /// 見出し行のぶんだけ行がずれ、「クリックした行と選択される行が 1 つずれる」形で表面化する。
 /// 件数が変わる経路は 10 か所以上に散っているので、入口ごとに 2 行書くのではなくここへ集約する。
+///
+/// **読むのは引数ではなく `state.model` なので、呼ぶ前にモデルを据え直しておくこと**（#1978）。
+/// モデルを差し替える経路がこれを先に呼ぶと、`Layouter` には**旧モデルの**件数とグループ構成が
+/// 入り、以降そこを直す経路が無い——`WM_SIZE`・`update_scrollbar`・`ensure_visible`・
+/// `set_visible_columns` のどれも件数を触らないので、次にモデルを触る誰かが同期し直すまで
+/// 1 世代前のままになる（描画する行・スクロール範囲・当たり判定がすべて旧件数基準になる）。
 fn sync_model_layout(state: &mut ViewState) -> usize {
     let (count, groups) = match state.model.as_deref() {
         Some(model) => (model.count(), group_layout_of(model)),
@@ -1219,6 +1223,8 @@ fn group_header_text(span: &GroupSpan) -> String {
     )
 }
 
+/// グリッドモードのとき、[`Layouter`] にグリッド幾何（モード・セル寸法・ビューポート幅）を反映する
+/// （#535）。List/Tree モードでは Detail 幾何に戻す。`WM_SIZE`・DPI 再適用・モード切替で呼ぶ。
 fn sync_grid_layout(state: &mut ViewState) {
     if state.mode == ViewMode::Grid {
         state.layouter.set_mode(LayoutMode::Grid);
@@ -1641,6 +1647,12 @@ impl ItemListView {
             state.metrics = metrics;
         }
         let count = model.count();
+        // **同期より先にモデルを据える**（#1978）。`sync_model_layout` は引数ではなく
+        // `state.model` を読むので、順番が逆だと `Layouter` に旧モデルの件数とグループ構成が
+        // 入り、`set_model` の中で件数を入れ直す経路は他に無い。実測では 100 件の一覧から
+        // 3 件へ差し替えた直後に 100 行ぶんのスクロール範囲と当たり判定が残り、逆向き
+        // （3 件 → 50 件）では 50 件のうち 3 行しか描かれない。
+        state.model = Some(model);
         sync_model_layout(state);
         state.layouter.set_scroll_offset(0);
         // 旧一覧で解決した実アイコンは新一覧では無効なので破棄する。
@@ -1679,7 +1691,6 @@ impl ItemListView {
         if count > 0 && state.mode != ViewMode::Tree {
             state.selection.select_single(0);
         }
-        state.model = Some(model);
         update_scrollbar(self.handle, state);
         self.invalidate();
     }
@@ -4787,6 +4798,125 @@ mod tests {
             modifier_click_action(true, true),
             None,
             "Ctrl と Alt の同時押しはどちらにも倒さない"
+        );
+    }
+
+    /// #1978: `set_model` は**新しいモデル**で `Layouter` を組み直す。
+    ///
+    /// `Layouter` の件数とグループ構成は「描く行・スクロール範囲・当たり判定」の単一の材料で、
+    /// [`sync_model_layout`] は引数ではなく `state.model` を読む。差し替えより前に同期すると
+    /// 入るのは 1 世代前の件数で、`set_model` の中でそれを直す経路は無い——`WM_SIZE` も
+    /// `update_scrollbar` も `ensure_visible` も件数を触らないので、次に誰かがモデルを触るまで
+    /// 旧件数のまま残る。実アプリで数字が合って見えるのは、同じ列挙で `set_model` が 2 回
+    /// 呼ばれ 2 回目が 1 回目のモデル（＝同じ件数）を読むという**偶然の収束**にすぎない。
+    ///
+    /// **件数が増える向きを必ず測る。** 減る向き（100 → 3 件）は「多めに描こうとする」だけで
+    /// 行が消えないため見落としやすいが、増える向き（3 → 50 件）では **50 件のうち 3 行しか
+    /// 到達できない**（実測: `content_height` が 3 行ぶんの 90px のまま）。
+    ///
+    /// 実ウィンドウで測るのは、スクロール範囲が `update_scrollbar` → `SetScrollInfo` という
+    /// 本番の経路を通ってはじめて外から読めるため。
+    #[test]
+    fn set_model_lays_out_the_new_model_not_the_previous_one() {
+        use crate::application::item_model::FileItemModel;
+        use crate::domain::{FileItem, FileType};
+        use std::path::PathBuf;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, GetScrollInfo, SB_VERT, SCROLLINFO, SIF_RANGE,
+            WINDOW_EX_STYLE, WS_CLIPCHILDREN, WS_POPUP, WS_VISIBLE,
+        };
+        use windows::core::{PCWSTR, w};
+
+        let items = |n: usize| -> Vec<FileItem> {
+            (0..n)
+                .map(|i| {
+                    FileItem::new(
+                        format!("item{i:04}"),
+                        PathBuf::from(format!(r"C:\item{i:04}")),
+                        FileType::File,
+                        0,
+                        None,
+                        0,
+                    )
+                })
+                .collect()
+        };
+
+        let host = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                PCWSTR::null(),
+                // ビューは 800x600 で作られる。全モニターの外へ置いて実機の表示を邪魔しない。
+                WS_POPUP | WS_CLIPCHILDREN | WS_VISIBLE,
+                -30000,
+                -30000,
+                1000,
+                800,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("検証用ウィンドウを作れない");
+        let theme = Theme::new(&None);
+        let view = ItemListView::new(host, 1, &theme).expect("一覧ビューを作れない");
+
+        // スクロール範囲（`update_scrollbar` が入れた `Layouter::content_height`）と可視範囲。
+        let probe = || {
+            let mut si = SCROLLINFO {
+                cbSize: std::mem::size_of::<SCROLLINFO>() as u32,
+                fMask: SIF_RANGE,
+                ..Default::default()
+            };
+            let _ = unsafe { GetScrollInfo(view.handle, SB_VERT, &mut si) };
+            (si.nMax, view.viewport_range().end)
+        };
+
+        // 1 行ぶんの高さ（DPI で変わる）。**`Layouter` ではなく `LayoutMetrics` から採る**——
+        // 「1 件のモデルを入れて測る」と、旧モデル基準で組む実装では 0 になり、以降の比較が
+        // すべて `0 == 0` で通ってしまう。
+        let row_h = {
+            let state = unsafe { state_mut(view.handle) }.expect("ビューの状態が無い");
+            state.metrics.row_height
+        };
+
+        view.set_model(Box::new(FileItemModel::new(items(100))));
+        let (range_100, _) = probe();
+        // 件数が減る向き。
+        view.set_model(Box::new(FileItemModel::new(items(3))));
+        let (range_3, visible_3) = probe();
+        // 件数が増える向き（旧件数のままだと 3 行しか到達できない）。
+        view.set_model(Box::new(FileItemModel::new(items(50))));
+        let (range_50, visible_50) = probe();
+
+        unsafe {
+            let _ = DestroyWindow(host);
+        }
+
+        assert!(row_h > 0, "前提が崩れている: 1 件のスクロール範囲が 0");
+        assert_eq!(
+            range_100,
+            100 * row_h,
+            "1 件目の一覧の件数が残っている（新しいモデルで組み直していない、#1978）"
+        );
+        assert_eq!(
+            range_3, 3 * row_h,
+            "100 件ぶんのスクロール範囲が残っている（#1978）"
+        );
+        assert_eq!(
+            visible_3, 3,
+            "可視範囲が旧件数基準のまま＝当たり判定が実在しない行を返す（#1978）"
+        );
+        assert_eq!(
+            range_50,
+            50 * row_h,
+            "3 件ぶんのスクロール範囲しか無い＝50 件のうち 3 行にしか到達できない（#1978）"
+        );
+        assert!(
+            visible_50 > 3,
+            "可視範囲が 3 件のままで、増えた行が 1 つも描かれない（#1978）: end={visible_50}"
         );
     }
 }
