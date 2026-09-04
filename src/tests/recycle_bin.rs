@@ -498,6 +498,10 @@ fn purge_and_note(trash: &Path) -> PathBuf {
 /// 消せなかった `$I` を書き留めるファイルの名前（[`orphan_note_dir`] の直下）。
 const ORPHAN_NOTE_FILE: &str = "orphan-metadata";
 
+/// 置き換えの下書き（[`write_notes`] の「どちらかが必ず残る」節）。**同じディレクトリに置く**
+/// ——ボリュームを跨ぐと [`std::fs::rename`] がコピーになり、原子性が消える。
+const ORPHAN_NOTE_STAGE: &str = "orphan-metadata.new";
+
 /// 書き留めの読み書きを直列化する。
 ///
 /// [`Recycled::drop`] は**同じプロセスの別スレッド**から並行に走るので、書き込みが重なると
@@ -771,6 +775,21 @@ fn metadata_is_purgeable(meta: &Path) -> bool {
 ///
 /// ディレクトリが無ければ作り直す——記録が空になった回に [`reap_one`] が
 /// [`orphan_note_dir`] ごと撤去するので、同じプロセスで次の失敗が来たときには消えている。
+///
+/// # 旧記録か新記録の**どちらかが必ず残る**形で置き換える（PR#1979 のレビュー指摘）
+///
+/// [`std::fs::write`] を宛先へ直に当ててはいけない——**truncate してから書く**ので、途中の
+/// I/O エラーやプロセス終了で「まだ消せていない `$I`」の一部または全部が落ちる。落ちた記録の
+/// 相手はどの列挙にも出ないので、**二度と拾えない**（この関数が在る理由そのものが失われる）。
+/// しかも回収は kill された回も相手にするので、その窓は現実に踏まれうる。
+///
+/// だから同じディレクトリへ [`ORPHAN_NOTE_STAGE`] として書き切ってから
+/// [`std::fs::rename`] で被せる（Windows では `MOVEFILE_REPLACE_EXISTING` になるので、
+/// 宛先は**旧いままか新しくなったかのどちらか**にしかならない）。同じディレクトリに置くのは
+/// ボリュームを跨がせないためで、跨ぐと `rename` はコピーになり原子性が消える。
+///
+/// 書き足す側（[`append_note`]）にこの手当ては要らない。追記は既存の記録を触らず、途中で
+/// 落ちた末尾は [`decode_notes`] が捨てる。
 fn write_notes(dir: &Path, notes: &[Noted]) -> Option<String> {
     let file = dir.join(ORPHAN_NOTE_FILE);
     if notes.is_empty() {
@@ -789,12 +808,18 @@ fn write_notes(dir: &Path, notes: &[Noted]) -> Option<String> {
             dir.display()
         ));
     }
-    std::fs::write(&file, encode_notes(notes)).err().map(|e| {
-        format!(
+    let staged = dir.join(ORPHAN_NOTE_STAGE);
+    let replaced =
+        std::fs::write(&staged, encode_notes(notes)).and_then(|()| std::fs::rename(&staged, &file));
+    if let Err(e) = replaced {
+        // 書き切れなかった下書きは残さない。**宛先は触っていない**ので旧記録はそのまま。
+        let _ = std::fs::remove_file(&staged);
+        return Some(format!(
             "孤立した `$I` を書き留められなかった（次の実行が再試行できない）: {} ({e})",
             file.display()
-        )
-    })
+        ));
+    }
+    None
 }
 
 /// 書き留めの綴り——**生の UTF-16LE を NUL 区切りで並べる**（#1563 / #1785）。
@@ -2815,6 +2840,51 @@ mod tests {
             dedup_notes(noted(dir.path())),
             vec![first, second],
             "重複を畳めていない（後勝ちだと同一性が上書きされ、必ず別物と判定される）"
+        );
+    }
+
+    /// 置き換えに失敗した回、**旧い記録がそのまま残る**（PR#1979 のレビュー指摘）。
+    ///
+    /// 宛先へ [`std::fs::write`] を直に当てる形だと truncate が先に走るので、書き込みが
+    /// 失敗した時点で「まだ消せていない `$I`」が落ちる——その相手はどの列挙にも出ないため
+    /// **二度と拾えない**。落ちる窓は現実に踏まれる（回収は kill された回も相手にする）。
+    ///
+    /// # 失敗の注入
+    ///
+    /// プロセスを途中で殺すことはできないが、**下書きの書き込みだけを失敗させる**ことは
+    /// できる——[`ORPHAN_NOTE_STAGE`] の名前でディレクトリを作っておけば
+    /// [`std::fs::write`] は必ず落ちる。宛先へ直に書く実装なら、この時点で旧記録が
+    /// 消えている。
+    #[test]
+    fn a_replacement_that_fails_leaves_the_previous_notes_intact() {
+        let _lock = note_lock();
+
+        let dir = marked_temp_dir();
+        let bin = Path::new(r"C:\$Recycle.Bin\S-1-5-21-1");
+        let old = Noted {
+            path: bin.join("$IOLD000.txt"),
+            created: 7,
+        };
+        assert_eq!(
+            write_notes(dir.path(), std::slice::from_ref(&old)),
+            None,
+            "旧い記録を置ける"
+        );
+
+        // 下書きの置き場をディレクトリで塞ぐ。以後 `write_notes` は必ず失敗する。
+        std::fs::create_dir(dir.path().join(ORPHAN_NOTE_STAGE)).expect("create_dir");
+        let new = Noted {
+            path: bin.join("$INEW000.txt"),
+            created: 8,
+        };
+
+        let complaint = write_notes(dir.path(), std::slice::from_ref(&new));
+
+        assert!(complaint.is_some(), "書けなかったのに成功を名乗っている");
+        assert_eq!(
+            noted(dir.path()),
+            vec![old],
+            "置き換えに失敗した回に旧い記録を失った（消せていない `$I` を二度と拾えなくなる）"
         );
     }
 
