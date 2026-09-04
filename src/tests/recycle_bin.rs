@@ -74,7 +74,8 @@
 //! いる `cargo test` の一時ディレクトリは対象にならない。
 //!
 //! **利用者の項目は依然として対象外。** 消すのは「目印の付いた場所から送られた」ものだけで、
-//! 判定材料はごみ箱側の「元の場所」である。
+//! 判定材料はごみ箱側の「元の場所」である。書き留めからの再試行（下の #1969 の節）だけは
+//! 「元の場所」を持たないので、代わりに**書き留めた当時と同じ実体か**を見る（[`Noted`]）。
 //!
 //! # 消し切れなかった `$I` は書き留める（#1969）
 //!
@@ -92,8 +93,9 @@
 //!
 //! 書き留めは**生の UTF-16LE を NUL 区切り**で持つ（[`encode_notes`]）。`$I` 名は元の名前から
 //! 拡張子だけを引き継ぐので、テキストとして書くと未対サロゲートが潰れて**別のファイル**を
-//! 指す（#1563 / #1785）。読み戻した記録は毎回 [`metadata_is_purgeable`] を通す——安全弁は
-//! [`recycled_metadata_path`] 1 か所のままである。
+//! 指す（#1563 / #1785）。読み戻した記録は毎回 [`metadata_is_purgeable`]（形）と
+//! [`noted_identity`]（同一性）の 2 段を通す——安全弁は [`recycled_metadata_path`] 1 か所の
+//! ままで、そこに「書き留めた当人か」を足した形である。
 //!
 //! # 回収は `undelete` verb を使わない（#1922）
 //!
@@ -498,9 +500,48 @@ const ORPHAN_NOTE_FILE: &str = "orphan-metadata";
 
 /// 書き留めの読み書きを直列化する。
 ///
-/// [`Recycled::drop`] は**同じプロセスの別スレッド**から並行に走る。読んで足して書き戻す
-/// 手続きなので、重なると片方の記録が消える。
+/// [`Recycled::drop`] は**同じプロセスの別スレッド**から並行に走るので、書き込みが重なると
+/// 1 件の綴りが途中で割れる。書き足す側は追記なので**足し合う分には壊れない**が、
+/// [`retry_noted_metadata`] の書き戻しとは重ねられない（あちらは置換である）。
 static NOTE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// 書き留め 1 件——`$I` のパスと、**書き留めた時点の同一性**。
+///
+/// # なぜパスだけでは足りないのか
+///
+/// 記録は次の実行まで（＝何日でも）`%TEMP%` に残る。その間に孤立 `$I` が別経路で消え
+/// （利用者の手作業・管理者権限の掃除）、**同じ綴りの `$I` が利用者の削除で作り直される**と、
+/// パスだけを頼りにした再試行は利用者の `$I` を消す——結果は #1964 で測ったそのもので、
+/// 利用者の `$R` が孤立し、シェルにも `SHQueryRecycleBin` にも出ず、「元に戻す」も
+/// 「ごみ箱を空にする」も効かない項目が恒久的に残る。`$R`/`$I` の名前は 6 文字 + 拡張子
+/// しかないので、**名前が空けば綴りは取り得る**。
+///
+/// モジュール doc の「利用者の項目は依然として対象外」を再試行の経路でも成り立たせるため、
+/// **消してよいのは「書き留めた当人と同じ実体」だけ**にする。判定材料は作成時刻で、
+/// [`noted_identity`] が採る——`$I` の中身（元パス）を解析する道は採らない（v1/v2 で
+/// レイアウトが違い、#1953 が意図して避けた側である）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Noted {
+    path: PathBuf,
+    /// UNIX epoch からのナノ秒。作成時刻を引けない相手は書き留めない（[`noted_identity`]）。
+    created: u128,
+}
+
+/// その `$I` の同一性（作成時刻）。**引けなければ `None`**。
+///
+/// 引けない回に「同一性なし」で書き留めてはいけない——再試行の側が同一性を確かめられず、
+/// 上の危険がそのまま戻る。書き留めを見送るほうへ倒す（残骸そのものは呼び出し側が別に
+/// 報告している）。
+fn noted_identity(meta: &Path) -> Option<u128> {
+    std::fs::symlink_metadata(meta)
+        .ok()
+        .filter(std::fs::Metadata::is_file)?
+        .created()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_nanos())
+}
 
 /// 書き留め先のディレクトリ。**必要になった回にだけ**作る（#1969）。
 ///
@@ -529,20 +570,62 @@ fn orphan_note_dir() -> Option<&'static Path> {
 }
 
 /// 孤立した `$I` を書き留める。**文言を返す**（`None` なら書けた）。
+///
+/// # 読まずに**書き足す**
+///
+/// 読んで足して書き戻す形にしてはいけない。「読めなければ空」を
+/// 挟むと、**読みに一度失敗しただけでそれまでの書き留めが全部消える**——相手はどの列挙にも
+/// 出ない `$I` なので、消えた記録は二度と拾えない。追記なら既存の記録を触らないので、
+/// その事故の余地が構造から消える。
+///
+/// 重複はここでは見ない（読む側の [`retry_noted_metadata`] が畳む）。同じ `$I` を 2 回
+/// 書き留めるのは、消し切れなかった回が続いたときだけである。
 fn note_orphan_metadata(meta: &Path) -> Option<String> {
+    let Some(created) = noted_identity(meta) else {
+        return Some(format!(
+            "孤立した `$I` の同一性を引けなかった（次の実行が再試行できない）: {}",
+            meta.display()
+        ));
+    };
     let Some(dir) = orphan_note_dir() else {
         return Some(format!(
             "孤立した `$I` の書き留め先を作れなかった（次の実行が再試行できない）: {}",
             meta.display()
         ));
     };
+    let note = Noted {
+        path: meta.to_path_buf(),
+        created,
+    };
     let _lock = NOTE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut noted = read_notes(dir);
-    if noted.iter().any(|p| p == meta) {
-        return None;
+    append_note(dir, &note)
+}
+
+/// 書き留めを 1 件**書き足す**。**文言を返す**（`None` なら書けた）。
+///
+/// ディレクトリが無ければ作り直す——記録が空になった回に [`reap_one`] が
+/// [`orphan_note_dir`] ごと撤去するので、同じプロセスで次の失敗が来たときには消えている。
+fn append_note(dir: &Path, note: &Noted) -> Option<String> {
+    use std::io::Write;
+
+    let file = dir.join(ORPHAN_NOTE_FILE);
+    if let Err(e) = std::fs::create_dir_all(dir) {
+        return Some(format!(
+            "書き留め先を作れなかった（次の実行が再試行できない）: {} ({e})",
+            dir.display()
+        ));
     }
-    noted.push(meta.to_path_buf());
-    write_notes(dir, &noted)
+    let write = std::fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(&file)
+        .and_then(|mut f| f.write_all(&encode_notes(std::slice::from_ref(note))));
+    write.err().map(|e| {
+        format!(
+            "孤立した `$I` を書き留められなかった（次の実行が再試行できない）: {} ({e})",
+            file.display()
+        )
+    })
 }
 
 /// 書き留めてある `$I` を消し直す（#1969）。**消し切れなければ文言を返す。**
@@ -551,17 +634,27 @@ fn note_orphan_metadata(meta: &Path) -> Option<String> {
 /// **どの列挙にも出てこない**（[`purge_recycled`] の「逆向きの残骸も拾い直せない」節）ので、
 /// 書き留めた側から名指しする以外に拾う手が無い。
 ///
-/// # 触ってよい形かは毎回見直す
+/// # 消してよい相手かは 2 段で決める
 ///
-/// 記録は前回の実行が書いたものだが、**読み戻した側でもう一度 [`metadata_is_purgeable`] を
-/// 通す**。相手は利用者の実ごみ箱で、記録は `%TEMP%` のただのファイルである——書いた側を
+/// 記録は前回の実行が書いたものだが、置き場は `%TEMP%` のただのファイルである。書いた側を
 /// 信じる形にすると、壊れた記録や細工された記録がそのまま `remove_entry` の入力になる。
 ///
-/// 形が違う記録は**触らず・落とさず・苦情に載せる**。落とすと次の実行では静かになるので、
-/// 「なぜそこに在るのか」を人が見る機会が消える（[`FAILURE_MARKER`] の 1 行は残るが、
-/// 目印のディレクトリごと消えていれば辿る先が無い）。
+/// 1. **形**——[`metadata_is_purgeable`] へ通す（安全弁は [`recycled_metadata_path`] 1 か所）
+/// 2. **同一性**——[`noted_identity`] が書き留めた当時と一致すること（[`Noted`] の doc）
 ///
-/// # 消えた分は記録から落とす
+/// 2 が要るのは、記録が残っている間に**同じ綴りの `$I` が利用者の削除で作り直されうる**
+/// からである。形だけで消すと、モジュール doc の「利用者の項目は依然として対象外」が
+/// この経路でだけ成り立たなくなる。
+///
+/// # 二度と当てない記録は落とす
+///
+/// 形が違う記録（1 で弾かれた）と、別物になっていた記録（2 で弾かれた）は**触らないうえに
+/// 記録からも落とす**。当てにいく先が無い以上、残しても次の実行がやることは同じ苦情を出す
+/// ことだけで、**書き留め先が `%TEMP%` から永久に消えなくなる**——それは #1708 / #1920 が
+/// 防ぐために在るものそのものである。人へ知らせる役は [`FAILURE_MARKER`] の 1 行が持つ
+/// （パスもそこに載る）。
+///
+/// # 消えた分も記録から落とす
 ///
 /// 落とさないと記録が単調に増え、**片付いても目印のディレクトリが残り続ける**。全部消えた
 /// 回は記録ファイルごと撤去するので、[`reap_one`] の残り 2 段が通れば書き留め先も片付く。
@@ -580,33 +673,66 @@ fn retry_noted_metadata(dir: &Path) -> Option<String> {
         }
     };
 
-    let mut left: Vec<PathBuf> = Vec::new();
+    let mut left: Vec<Noted> = Vec::new();
     let mut refused: Vec<PathBuf> = Vec::new();
-    for meta in decode_notes(&bytes) {
-        if !metadata_is_purgeable(&meta) {
-            refused.push(meta);
+    let mut stale: Vec<PathBuf> = Vec::new();
+    for note in dedup_notes(decode_notes(&bytes)) {
+        if !metadata_is_purgeable(&note.path) {
+            refused.push(note.path);
             continue;
         }
-        remove_entry(&meta);
-        if in_bin(&meta) != Some(false) {
-            left.push(meta);
+        match in_bin(&note.path) {
+            // もう無い＝片付いている。記録から落とすだけでよい。
+            Some(false) => continue,
+            // 測れなかった。当てにいかず、次の実行へ残す。
+            None => {
+                left.push(note);
+                continue;
+            }
+            Some(true) => {}
+        }
+        if noted_identity(&note.path) != Some(note.created) {
+            stale.push(note.path);
+            continue;
+        }
+        remove_entry(&note.path);
+        if in_bin(&note.path) != Some(false) {
+            left.push(note);
         }
     }
 
-    let keep: Vec<PathBuf> = left.iter().chain(refused.iter()).cloned().collect();
     let mut reasons: Vec<String> = Vec::new();
     if !left.is_empty() {
-        reasons.push(format!("書き留めた `$I` を消せなかった: 残り {left:?}"));
+        let paths: Vec<&PathBuf> = left.iter().map(|n| &n.path).collect();
+        reasons.push(format!("書き留めた `$I` を消せなかった: 残り {paths:?}"));
     }
     if !refused.is_empty() {
         reasons.push(format!(
-            "ごみ箱の `$I` でない書き留めがある（触らない）: {refused:?}"
+            "ごみ箱の `$I` でない書き留めがある（触らずに落とす）: {refused:?}"
         ));
     }
-    if let Some(why) = write_notes(dir, &keep) {
+    if !stale.is_empty() {
+        reasons.push(format!(
+            "書き留めた当時と別物になっている `$I` がある（触らずに落とす）: {stale:?}"
+        ));
+    }
+    if let Some(why) = write_notes(dir, &left) {
         reasons.push(why);
     }
     (!reasons.is_empty()).then(|| reasons.join(" / "))
+}
+
+/// 同じ `$I` の重複を畳む。**残すのは最初の 1 件**。
+///
+/// 書き足す側（[`note_orphan_metadata`]）は重複を見ない（読まずに追記するため）ので、
+/// 消し切れなかった回が続けば同じパスが並ぶ。同一性まで含めて畳むと、同じパスの新旧が
+/// 両方残って**片方が必ず `stale` になる**——先に書かれたほうが当人なので、パスで畳む。
+fn dedup_notes(notes: Vec<Noted>) -> Vec<Noted> {
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    notes
+        .into_iter()
+        .filter(|note| seen.insert(note.path.clone()))
+        .collect()
 }
 
 /// その `$I` を [`remove_entry`] に渡してよいか（#1969）。
@@ -637,18 +763,17 @@ fn metadata_is_purgeable(meta: &Path) -> bool {
     recycled_metadata_path(&data).as_deref() == Some(meta)
 }
 
-/// 書き留めを読む。読めなければ空（判断は [`retry_noted_metadata`] が持つ）。
-fn read_notes(dir: &Path) -> Vec<PathBuf> {
-    std::fs::read(dir.join(ORPHAN_NOTE_FILE)).map_or_else(|_| Vec::new(), |b| decode_notes(&b))
-}
-
-/// 書き留めを置き換える。空なら記録ファイルごと消す。**文言を返す**（`None` なら書けた）。
+/// 書き留めを**置き換える**。空なら記録ファイルごと消す。**文言を返す**（`None` なら書けた）。
+///
+/// 呼ぶのは [`retry_noted_metadata`] だけである——書き足す側は
+/// [`append_note`] を通る（読んで書き戻す形にしない理由は
+/// [`note_orphan_metadata`] の doc）。
 ///
 /// ディレクトリが無ければ作り直す——記録が空になった回に [`reap_one`] が
 /// [`orphan_note_dir`] ごと撤去するので、同じプロセスで次の失敗が来たときには消えている。
-fn write_notes(dir: &Path, paths: &[PathBuf]) -> Option<String> {
+fn write_notes(dir: &Path, notes: &[Noted]) -> Option<String> {
     let file = dir.join(ORPHAN_NOTE_FILE);
-    if paths.is_empty() {
+    if notes.is_empty() {
         return match std::fs::remove_file(&file) {
             Ok(()) => None,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -664,7 +789,7 @@ fn write_notes(dir: &Path, paths: &[PathBuf]) -> Option<String> {
             dir.display()
         ));
     }
-    std::fs::write(&file, encode_notes(paths)).err().map(|e| {
+    std::fs::write(&file, encode_notes(notes)).err().map(|e| {
         format!(
             "孤立した `$I` を書き留められなかった（次の実行が再試行できない）: {} ({e})",
             file.display()
@@ -674,17 +799,27 @@ fn write_notes(dir: &Path, paths: &[PathBuf]) -> Option<String> {
 
 /// 書き留めの綴り——**生の UTF-16LE を NUL 区切りで並べる**（#1563 / #1785）。
 ///
+/// 1 件は `パス` `NUL` `作成時刻の 10 進` `NUL` の 2 欄で、これを連ねる。
+///
 /// `$I` 名は元の名前から拡張子だけを引き継ぐので、妥当な UTF-16 でない綴りがそのまま入る。
 /// テキストとして書く（＝ `String` を経由する）と `U+FFFD` へ潰れ、読み戻した先は**別の
 /// ファイル**を指す。区切りに NUL を選ぶのは、パスに現れないと言い切れる唯一のコード
 /// ユニットだからである（改行はファイル名に入らないが、区切りに使う理由が「入らない」で
 /// 揃うなら強いほうを採る）。
-fn encode_notes(paths: &[PathBuf]) -> Vec<u8> {
+fn encode_notes(notes: &[Noted]) -> Vec<u8> {
     use std::os::windows::ffi::OsStrExt;
 
     let mut out: Vec<u8> = Vec::new();
-    for path in paths {
-        for unit in path.as_os_str().encode_wide().chain(std::iter::once(0)) {
+    for note in notes {
+        let created = note.created.to_string();
+        let fields = note
+            .path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .chain(created.encode_utf16())
+            .chain(std::iter::once(0));
+        for unit in fields {
             out.extend_from_slice(&unit.to_le_bytes());
         }
     }
@@ -694,9 +829,12 @@ fn encode_notes(paths: &[PathBuf]) -> Vec<u8> {
 /// [`encode_notes`] の逆。**書き切れなかった末尾は捨てる。**
 ///
 /// 途中で落ちた回の記録は最後の NUL が無いことがある。そのまま読むと**元のパスの前半**を
-/// 指す項目ができるので、終端が揃っているところまでで切る（形の検査は
-/// [`metadata_is_purgeable`] が別に持つが、ここで落とせるものは落とす）。
-fn decode_notes(bytes: &[u8]) -> Vec<PathBuf> {
+/// 指す項目ができるので、終端が揃っているところまでで切る。**欄が片方しか無い末尾も捨てる**
+/// ——同一性を欠いた記録を作ると、[`retry_noted_metadata`] の 2 段目が意味を失う。
+///
+/// 作成時刻として読めない欄は**その 1 件を落とす**（形の検査は [`metadata_is_purgeable`] が
+/// 別に持つが、ここで落とせるものは落とす）。
+fn decode_notes(bytes: &[u8]) -> Vec<Noted> {
     use std::os::windows::ffi::OsStringExt;
 
     let units: Vec<u16> = bytes
@@ -707,10 +845,17 @@ fn decode_notes(bytes: &[u8]) -> Vec<PathBuf> {
         .iter()
         .rposition(|unit| *unit == 0)
         .map_or(0, |i| i + 1);
-    units[..end]
-        .split(|unit| *unit == 0)
-        .filter(|name| !name.is_empty())
-        .map(|name| PathBuf::from(std::ffi::OsString::from_wide(name)))
+    let fields: Vec<&[u16]> = units[..end].split(|unit| *unit == 0).collect();
+    fields
+        .chunks_exact(2)
+        .filter_map(|pair| {
+            let path = PathBuf::from(std::ffi::OsString::from_wide(pair[0]));
+            if path.as_os_str().is_empty() {
+                return None;
+            }
+            let created = String::from_utf16(pair[1]).ok()?.parse().ok()?;
+            Some(Noted { path, created })
+        })
         .collect()
 }
 
@@ -1793,9 +1938,29 @@ mod tests {
     /// 置き場はプロセスに 1 つなので、**組み立てと回収が重なると相手の記録を消す**。
     /// [`reaper_lock`] と分けてあるのは相手が別だからで（あちらは `%TEMP%` 全域）、
     /// 兼ねると無関係なテスト同士が待ち合う。
+    ///
+    /// # [`ENUM_GATE`] より**先に**取ること
+    ///
+    /// この関門を握るテストは [`temp_dir`] を使う——その [`SweptTempDir::drop`] は
+    /// [`sweep_bin_complaint`] を通り、そこで [`ENUM_GATE`] の共有ロックを取る。だから
+    /// 「[`ENUM_GATE`] を握ってからこれを待つ」テストと「これを握ってから
+    /// [`ENUM_GATE`] を待つ」テストが並ぶと**順序が逆転して両方止まる**（実測。
+    /// `cargo test` が 20 分帰ってこなかった）。**取る順はここが先**で固定する。
     fn note_lock() -> std::sync::MutexGuard<'static, ()> {
         static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// 書き留めを読む（試験用）。**本番に「読めなければ空」を置かない**ためにここに在る
+    /// ——書き足す側がその形を通ると、読みに一度失敗しただけで記録が全部消える
+    /// （[`note_orphan_metadata`] の doc）。
+    fn noted(dir: &Path) -> Vec<Noted> {
+        std::fs::read(dir.join(ORPHAN_NOTE_FILE)).map_or_else(|_| Vec::new(), |b| decode_notes(&b))
+    }
+
+    /// 書き留めてあるパスだけ。
+    fn noted_paths(dir: &Path) -> Vec<PathBuf> {
+        noted(dir).into_iter().map(|n| n.path).collect()
     }
 
     /// [`ENUM_GATE`] の排他側。握っている間、**他のスレッドの掃き出しは待つ**。
@@ -2415,9 +2580,12 @@ mod tests {
     fn a_metadata_that_could_not_be_removed_is_retried_by_the_next_run() {
         use std::os::windows::fs::OpenOptionsExt;
 
+        // **[`note_lock`] が先**（あちらの doc「[`ENUM_GATE`] より先に取ること」）。逆にすると
+        // 「[`note_lock`] を握ってから掃き出しで [`ENUM_GATE`] を待つ」テストと順序が逆転して
+        // 両方止まる。
+        let _lock = note_lock();
         // `$I` を掴んでいる間は並行して落ちた掃き出しも一様に目印を残す（[`ENUM_GATE`]）。
         let _hidden = EnumGateExclusive::acquire();
-        let _notes = note_lock();
         let _com = ComScope::new();
 
         let dir = temp_dir();
@@ -2450,7 +2618,7 @@ mod tests {
 
         let notes = orphan_note_dir().expect("書き留め先を作れる").to_path_buf();
         assert!(
-            read_notes(&notes).contains(&meta),
+            noted_paths(&notes).contains(&meta),
             "孤立した `$I` を書き留めていない（次の実行が名指しできない）: {}",
             meta.display()
         );
@@ -2461,7 +2629,7 @@ mod tests {
             "消せていないのに再試行が成功を名乗っている"
         );
         assert!(
-            read_notes(&notes).contains(&meta),
+            noted_paths(&notes).contains(&meta),
             "再試行に失敗したのに記録を落とした（次の実行が拾えなくなる）"
         );
 
@@ -2493,13 +2661,14 @@ mod tests {
     /// 記録は前回の実行が書いたものだが、置き場は `%TEMP%` のただのファイルである。書いた側を
     /// 信じる形にすると、壊れた記録がそのまま [`remove_entry`] の入力になる——相手は利用者の
     /// 実ごみ箱なので、`$Recycle.Bin` を騙る形（#1922 の安全弁が挙げた 3 要求）を並べて、
-    /// **どれも消されないこと**と**記録から落とされないこと**を見る。
+    /// **どれも消されないこと**を見る。
     ///
-    /// 落とさないのが要点である。落とすと次の実行では静かになり、「なぜそこに在るのか」を
-    /// 人が見る機会が消える。
+    /// 当てにいく先が無い記録は**落とす**。残しても次の実行がやることは同じ苦情を出すことだけ
+    /// で、書き留め先が `%TEMP%` から永久に消えなくなる（[`retry_noted_metadata`] の doc）。
+    /// 人へ知らせる役は苦情の 1 行が持つので、**苦情が出ること**も併せて見る。
     #[test]
     fn a_noted_path_that_is_not_a_recycle_bin_metadata_is_never_removed() {
-        let _notes = note_lock();
+        let _lock = note_lock();
 
         let dir = marked_temp_dir();
         // ごみ箱の外のただのファイル。
@@ -2513,8 +2682,14 @@ mod tests {
         for path in [&outsider, &disguised, &data] {
             std::fs::write(path, b"x").expect("write");
         }
-        let noted = vec![outsider.clone(), disguised.clone(), data.clone()];
-        assert_eq!(write_notes(dir.path(), &noted), None, "書き留めを置ける");
+        let records: Vec<Noted> = [&outsider, &disguised, &data]
+            .into_iter()
+            .map(|path| Noted {
+                path: path.clone(),
+                created: noted_identity(path).expect("作った直後なので作成時刻は引ける"),
+            })
+            .collect();
+        assert_eq!(write_notes(dir.path(), &records), None, "書き留めを置ける");
 
         let complaint = retry_noted_metadata(dir.path());
 
@@ -2533,9 +2708,113 @@ mod tests {
             "形の違う書き留めを黙って通している（人が辿る手掛かりが消える）"
         );
         assert_eq!(
-            read_notes(dir.path()),
-            noted,
-            "触らないと決めた書き留めを落とした"
+            noted(dir.path()),
+            Vec::new(),
+            "二度と当てない記録を残した（書き留め先が %TEMP% から永久に消えなくなる）"
+        );
+    }
+
+    /// 書き留めた**当時と別物**になっている `$I` には触らない（#1969）。
+    ///
+    /// # なぜ形だけでは足りないのか
+    ///
+    /// 記録は次の実行まで（＝何日でも）残る。その間に孤立 `$I` が別経路で消え、**同じ綴りの
+    /// `$I` が利用者の削除で作り直される**と、形だけを見る再試行は利用者の `$I` を消す
+    /// ——孤立した利用者の `$R` はシェルにも `SHQueryRecycleBin` にも出ないので、「元に戻す」も
+    /// 「ごみ箱を空にする」も効かない（#1964 の実測）。`$R`/`$I` の名前は 6 文字 + 拡張子
+    /// しかないので、名前が空けば綴りは取り得る。
+    ///
+    /// **本物のごみ箱の項目で測る。** 形の検査（[`metadata_is_purgeable`]）を通り切った先に
+    /// 同一性の段が在ることを見たいので、`$Recycle.Bin` を騙る形では手前で弾かれてしまう。
+    /// 同一性だけを食い違わせるため、作成時刻をずらして書き留める。
+    #[test]
+    fn a_noted_metadata_that_is_no_longer_the_same_file_is_never_removed() {
+        let _lock = note_lock();
+        let _com = ComScope::new();
+
+        let dir = temp_dir();
+        let file = dir.path().join("stale_note_probe.txt");
+        std::fs::write(&file, b"x").expect("write");
+
+        let (guard, result) = Recycled::send(&LocalFileSystem::new(), std::slice::from_ref(&file));
+        result.expect("ごみ箱へ送れる");
+        let trash = guard.trash_paths();
+        assert_eq!(trash.len(), 1, "ごみ箱内パスを捕捉できていない");
+        let meta = recycled_metadata_path(&trash[0]).expect("捕捉した `$R` は消してよい形のはず");
+        let created = noted_identity(&meta).expect("送った直後なので作成時刻は引ける");
+
+        // 形は本物・同一性だけが食い違う記録。**利用者の削除が同じ綴りを取った回**の姿である。
+        let sink = marked_temp_dir();
+        let stale = Noted {
+            path: meta.clone(),
+            created: created + 1,
+        };
+        assert_eq!(
+            write_notes(sink.path(), std::slice::from_ref(&stale)),
+            None,
+            "書き留めを置ける"
+        );
+        assert!(
+            metadata_is_purgeable(&meta),
+            "前提: 形の検査は通る（同一性の段まで届く）"
+        );
+
+        let complaint = retry_noted_metadata(sink.path());
+
+        assert_eq!(
+            in_bin(&meta),
+            Some(true),
+            "書き留めた当時と別物になっている `$I` を消した（利用者の項目を消しうる）: {}",
+            meta.display()
+        );
+        assert!(complaint.is_some(), "別物を黙って通している");
+        assert_eq!(noted(sink.path()), Vec::new(), "二度と当てない記録を残した");
+    }
+
+    /// 2 件目の書き留めが 1 件目を潰さない（#1969）。
+    ///
+    /// 書き足す側は**読んで書き戻さない**（[`note_orphan_metadata`] の doc）。読んで足して
+    /// 書き戻す形にすると「読めなければ空」を一度でも通った回に**それまでの記録が全部消える**
+    /// ——相手はどの列挙にも出ない `$I` なので、消えた記録は二度と拾えない。追記に倒したこと
+    /// 自体を固定する（`truncate` へ戻す変異はここで落ちる）。
+    ///
+    /// 同じパスが 2 度書き留められた回は**先に書かれたほうが当人**である
+    /// （[`dedup_notes`]）。後勝ちにすると、書き留めた当時の同一性が上書きされて
+    /// [`retry_noted_metadata`] の 2 段目が必ず `stale` へ落ちる。
+    #[test]
+    fn a_second_note_does_not_clobber_the_first() {
+        let _lock = note_lock();
+
+        let dir = marked_temp_dir();
+        let bin = Path::new(r"C:\$Recycle.Bin\S-1-5-21-1");
+        let first = Noted {
+            path: bin.join("$IFIRST0.txt"),
+            created: 11,
+        };
+        let second = Noted {
+            path: bin.join("$ISECOND.txt"),
+            created: 22,
+        };
+
+        assert_eq!(append_note(dir.path(), &first), None, "1 件目を書ける");
+        assert_eq!(append_note(dir.path(), &second), None, "2 件目を書ける");
+
+        assert_eq!(
+            noted(dir.path()),
+            vec![first.clone(), second.clone()],
+            "2 件目が 1 件目を潰した（読んで書き戻す形に戻っている）"
+        );
+
+        // 同じパスの 2 度目。**残すのは先に書かれたほう**（書き留めた当時の同一性）。
+        let again = Noted {
+            path: first.path.clone(),
+            created: 99,
+        };
+        assert_eq!(append_note(dir.path(), &again), None, "重複を書ける");
+        assert_eq!(
+            dedup_notes(noted(dir.path())),
+            vec![first, second],
+            "重複を畳めていない（後勝ちだと同一性が上書きされ、必ず別物と判定される）"
         );
     }
 
@@ -2555,16 +2834,24 @@ mod tests {
         let mut wide: Vec<u16> = "$IABCDEF.".encode_utf16().collect();
         wide.push(0xD83D);
         wide.extend("txt".encode_utf16());
-        let meta = bin.join(std::ffi::OsString::from_wide(&wide));
-        let plain = bin.join("$IZZZZZZ.txt");
+        let surrogate = Noted {
+            path: bin.join(std::ffi::OsString::from_wide(&wide)),
+            created: 1_700_000_000_123_456_789,
+        };
+        let plain = Noted {
+            path: bin.join("$IZZZZZZ.txt"),
+            created: 42,
+        };
 
-        let bytes = encode_notes(&[meta.clone(), plain.clone()]);
+        let bytes = encode_notes(std::slice::from_ref(&surrogate));
+        let both = encode_notes(&[surrogate.clone(), plain.clone()]);
         assert_eq!(
-            decode_notes(&bytes),
-            vec![meta.clone(), plain.clone()],
-            "往復で綴りが変わっている（`String` へ畳んだ実装）"
+            decode_notes(&both),
+            vec![surrogate.clone(), plain],
+            "往復で綴りか同一性が変わっている（`String` へ畳んだ実装）"
         );
-        let got: Vec<u16> = decode_notes(&bytes)[0]
+        let got: Vec<u16> = decode_notes(&both)[0]
+            .path
             .file_name()
             .expect("file_name")
             .encode_wide()
@@ -2575,11 +2862,16 @@ mod tests {
         );
 
         // 最後の NUL（2 バイト）を欠いた記録＝書き切れなかった回。
-        let truncated = &bytes[..bytes.len() - 2];
         assert_eq!(
-            decode_notes(truncated),
-            vec![meta],
+            decode_notes(&both[..both.len() - 2]),
+            vec![surrogate],
             "終端の無い断片を項目にしている（元のパスの前半を指す）"
+        );
+        // 同一性の欄まで届かなかった回。**パスだけの記録を作らない**（2 段目が意味を失う）。
+        assert_eq!(
+            decode_notes(&bytes[..bytes.len() - 2]),
+            Vec::new(),
+            "同一性を欠いた記録を項目にしている"
         );
     }
 }
