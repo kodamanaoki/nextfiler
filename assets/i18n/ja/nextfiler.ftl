@@ -1193,6 +1193,7 @@ settings-display-new-tab-find-existing = 同じフォルダーのタブがあれ
 settings-display-natural-sort = ファイル名の連番を数値として比較する（自然順）
 settings-display-filter-clear-on-go-up = 即時フィルター中の「上へ」でまずフィルターを解除する
 settings-display-blank-dblclick-go-up = 一覧の余白をダブルクリックしたら親フォルダーへ移動する
+settings-display-auto-fit-columns = 詳細表示の全列を常に内容の幅に合わせる
 dialog-settings-category-editor = エディター
 settings-editor-description = E キーでファイルを開くエディターを指定します。空欄なら Windows の関連付け（edit 動詞）に従います。実行ファイルのパスの後ろに引数も書けます（開くファイルのパスは末尾に自動で追加されます）。
 settings-editor-command-label = エディター

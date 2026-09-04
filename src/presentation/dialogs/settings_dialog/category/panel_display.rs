@@ -26,6 +26,7 @@ pub const ID_CHECK_BLANK_DBLCLICK_GO_UP: i32 = 409;
 pub const ID_CHECK_TOOLBAR: i32 = 410;
 pub const ID_CHECK_STATUS_BAR: i32 = 411;
 pub const ID_CHECK_ALTERNATING_ROWS: i32 = 412;
+pub const ID_CHECK_AUTO_FIT_COLUMNS: i32 = 413;
 
 // 行の矩形（96dpi 換算・`(x, y, width, height)`）。**`create` と `reposition` はこの表だけを
 // 見る。** 座標を両方へ書いていたため、#1505 で 2 行足したときに `reposition` 側が旧座標のまま
@@ -36,19 +37,25 @@ const ROW_TOOLBAR: (i32, i32, i32, i32) = (16, 80, 300, 24);
 const ROW_STATUS_BAR: (i32, i32, i32, i32) = (16, 112, 300, 24);
 const ROW_DIM_INACTIVE_PANE: (i32, i32, i32, i32) = (16, 144, 300, 24);
 const ROW_ALTERNATING_ROWS: (i32, i32, i32, i32) = (16, 176, 420, 24);
-const ROW_NEW_TAB_LABEL: (i32, i32, i32, i32) = (16, 216, 300, 20);
-const ROW_NEW_TAB_CURRENT: (i32, i32, i32, i32) = (16, 240, 300, 24);
-const ROW_NEW_TAB_HOME: (i32, i32, i32, i32) = (16, 268, 300, 24);
-const ROW_NEW_TAB_FIND_EXISTING: (i32, i32, i32, i32) = (16, 300, 420, 24);
-const ROW_NATURAL_SORT: (i32, i32, i32, i32) = (16, 340, 360, 24);
-const ROW_FILTER_CLEAR_ON_GO_UP: (i32, i32, i32, i32) = (16, 372, 420, 24);
-const ROW_BLANK_DBLCLICK_GO_UP: (i32, i32, i32, i32) = (16, 404, 420, 24);
+// 群と群のあいだも 8px（行間と同じ）にしてある。#1829 の 1 行を足した時点で最下端が
+// `BUTTON_AREA_TOP`（446）を超えたため、16px 空けていた 2 か所を詰めて 16px を捻り出した。
+// 群の区切りは「新しいタブで開く場所」のラベル行が担う。**このパネルはもう 2px しか余って
+// いない**ので、次に行を足すときは既存の行を削るかカテゴリを分けること
+// （`the_rows_stack_without_overlapping_inside_the_panel` が超過を落とす）。
+const ROW_NEW_TAB_LABEL: (i32, i32, i32, i32) = (16, 208, 300, 20);
+const ROW_NEW_TAB_CURRENT: (i32, i32, i32, i32) = (16, 232, 300, 24);
+const ROW_NEW_TAB_HOME: (i32, i32, i32, i32) = (16, 260, 300, 24);
+const ROW_NEW_TAB_FIND_EXISTING: (i32, i32, i32, i32) = (16, 292, 420, 24);
+const ROW_NATURAL_SORT: (i32, i32, i32, i32) = (16, 324, 360, 24);
+const ROW_FILTER_CLEAR_ON_GO_UP: (i32, i32, i32, i32) = (16, 356, 420, 24);
+const ROW_BLANK_DBLCLICK_GO_UP: (i32, i32, i32, i32) = (16, 388, 420, 24);
+const ROW_AUTO_FIT_COLUMNS: (i32, i32, i32, i32) = (16, 420, 420, 24);
 
 /// 生成順に並べた行の矩形。`reposition` が [`DisplayPanel::controls_in_row_order`] と
 /// **同じ長さの配列**として対にするので、片方だけ増やすとコンパイルが通らない。
 ///
 /// 件数は `DISPLAY_IDS` とも突き合わせる（`the_rows_stack_without_overlapping_inside_the_panel`）。
-const ROWS: [(i32, i32, i32, i32); 13] = [
+const ROWS: [(i32, i32, i32, i32); 14] = [
     ROW_DUAL_PANE,
     ROW_TREE_VIEW,
     ROW_TOOLBAR,
@@ -62,6 +69,7 @@ const ROWS: [(i32, i32, i32, i32); 13] = [
     ROW_NATURAL_SORT,
     ROW_FILTER_CLEAR_ON_GO_UP,
     ROW_BLANK_DBLCLICK_GO_UP,
+    ROW_AUTO_FIT_COLUMNS,
 ];
 
 const BS_AUTOCHECKBOX: u32 = 0x0003;
@@ -73,7 +81,7 @@ const BST_UNCHECKED: usize = 0;
 
 /// フォント適用の対象。ラベルも含める（含めないとダイアログのフォントが当たらず、
 /// システム既定の見た目のまま残る）。
-const DISPLAY_IDS: [i32; 13] = [
+const DISPLAY_IDS: [i32; 14] = [
     ID_CHECK_DUAL_PANE,
     ID_CHECK_TREE_VIEW,
     ID_CHECK_TOOLBAR,
@@ -87,6 +95,7 @@ const DISPLAY_IDS: [i32; 13] = [
     ID_CHECK_NATURAL_SORT,
     ID_CHECK_FILTER_CLEAR_ON_GO_UP,
     ID_CHECK_BLANK_DBLCLICK_GO_UP,
+    ID_CHECK_AUTO_FIT_COLUMNS,
 ];
 
 /// 表示カテゴリのパネル。デュアルペイン/ツリービュー表示・非アクティブペインの減光（#1429）・
@@ -109,6 +118,7 @@ pub struct DisplayPanel {
     natural_sort: HWND,
     filter_clear_on_go_up: HWND,
     blank_dblclick_go_up: HWND,
+    auto_fit_columns: HWND,
 }
 
 /// 表示パネルのコントロールを生成する。
@@ -302,7 +312,35 @@ pub fn create(
         .id(ID_CHECK_BLANK_DBLCLICK_GO_UP)
         .build()?;
 
+    // 全列を常に内容へ合わせる（常時オートフィット, #1829）。列の見え方の設定なので一覧まわりの
+    // 並びの末尾へ置く。
+    let auto_fit_columns = ControlBuilder::new(parent, dpi)
+        .class(w!("BUTTON"))
+        .text(&crate::fl!("settings-display-auto-fit-columns"))
+        .style(check_style)
+        .rect(
+            ROW_AUTO_FIT_COLUMNS.0,
+            ROW_AUTO_FIT_COLUMNS.1,
+            ROW_AUTO_FIT_COLUMNS.2,
+            ROW_AUTO_FIT_COLUMNS.3,
+        )
+        .id(ID_CHECK_AUTO_FIT_COLUMNS)
+        .build()?;
+
     unsafe {
+        // #1829: 既定はオフ。`[columns]` セクションが無い旧 config も未チェックで開く。
+        let auto_fit_check = if config.auto_fit_columns_enabled() {
+            BST_CHECKED
+        } else {
+            BST_UNCHECKED
+        };
+        SendMessageW(
+            auto_fit_columns,
+            BM_SETCHECK,
+            Some(WPARAM(auto_fit_check)),
+            Some(LPARAM(0)),
+        );
+
         // #1442: 既定はオフ。`[filter]` セクションが無い旧 config も未チェックで開く。
         let filter_check = if config.filter_clear_on_go_up() {
             BST_CHECKED
@@ -452,13 +490,14 @@ pub fn create(
         natural_sort,
         filter_clear_on_go_up,
         blank_dblclick_go_up,
+        auto_fit_columns,
     }))
 }
 
 impl DisplayPanel {
     /// `ROWS` と 1:1 で対応する、生成順のコントロール。
     ///
-    /// 長さを `ROWS` と同じ 13 に固定してあるので、行を足して片方だけ直すとコンパイルが
+    /// 長さを `ROWS` と同じ 14 に固定してあるので、行を足して片方だけ直すとコンパイルが
     /// 通らない（`zip` で組むと末尾が黙って落ちる）。
     fn controls_in_row_order(&self) -> [HWND; ROWS.len()] {
         [
@@ -475,6 +514,7 @@ impl DisplayPanel {
             self.natural_sort,
             self.filter_clear_on_go_up,
             self.blank_dblclick_go_up,
+            self.auto_fit_columns,
         ]
     }
 
@@ -522,6 +562,7 @@ impl SettingsPanel for DisplayPanel {
             Some(Self::is_checked(self.natural_sort));
         write_filter_clear_on_go_up(config, Self::is_checked(self.filter_clear_on_go_up));
         write_blank_dblclick_go_up(config, Self::is_checked(self.blank_dblclick_go_up));
+        write_auto_fit_columns(config, Self::is_checked(self.auto_fit_columns));
     }
 
     fn reposition(&self, dpi: u32) {
@@ -576,6 +617,16 @@ fn write_filter_clear_on_go_up(config: &mut Config, checked: bool) {
         .clear_on_go_up = Some(checked);
 }
 
+/// 常時オートフィット（#1829）のチェック状態を config へ書き出す。
+///
+/// 減光（#1429）・即時フィルター（#1442）と同じく**既定側（オフ）も明示的に書く**。書かないと、
+/// 一度オンにしてから戻したときに `auto_fit = true` が残り、設定で切ったのに列が合わされ続ける。
+///
+/// `write_to_config` から切り出してあるのは、コントロールを作らずにこの規則を固定するため。
+fn write_auto_fit_columns(config: &mut Config, checked: bool) {
+    config.columns.get_or_insert_with(Default::default).auto_fit = Some(checked);
+}
+
 /// 交互行色（#1430）のチェック状態を config へ書き出す。
 ///
 /// [`ThemeConfig::alternating_rows`] は `Option<bool>` ではなく素の `bool` なので、`false` は
@@ -612,7 +663,9 @@ fn write_blank_dblclick_go_up(config: &mut Config, checked: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::config::{FilterConfig, NavigationConfig, PaneConfig, ThemeConfig};
+    use crate::domain::config::{
+        ColumnsConfig, FilterConfig, NavigationConfig, PaneConfig, ThemeConfig,
+    };
     use crate::presentation::dialogs::settings_dialog::panel::test_support::PanelHost;
 
     /// 行が重ならず、生成順どおりに上から下へ積まれ、パネルの中に収まること（#1505）。
@@ -871,5 +924,35 @@ mod tests {
         write_blank_dblclick_go_up(&mut config, true);
 
         assert!(config.blank_double_click_goes_up());
+    }
+
+    /// #1829: `[columns]` セクションが無い旧 config でも、オンにすればセクションごと作られる。
+    #[test]
+    fn turning_the_auto_fit_on_creates_the_section() {
+        let mut config = Config::default();
+
+        write_auto_fit_columns(&mut config, true);
+
+        assert!(config.auto_fit_columns_enabled());
+    }
+
+    /// #1829: オフへ戻した設定は `Some(false)` として書き出す。キーごと消すと旧 `true` が
+    /// 生き残り、設定で切ったのに列が合わされ続ける（#1429/#1442/#1506 と同じ形）。
+    #[test]
+    fn turning_the_auto_fit_off_writes_false_instead_of_dropping_the_key() {
+        let mut config = Config {
+            columns: Some(ColumnsConfig {
+                auto_fit: Some(true),
+            }),
+            ..Default::default()
+        };
+
+        write_auto_fit_columns(&mut config, false);
+
+        assert_eq!(
+            config.columns.as_ref().expect("[columns] は残る").auto_fit,
+            Some(false)
+        );
+        assert!(!config.auto_fit_columns_enabled());
     }
 }

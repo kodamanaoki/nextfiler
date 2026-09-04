@@ -415,6 +415,10 @@ pub struct AppConfig {
     /// 並べ替えの共通設定（#1357）。セクションごと無い旧 config は既定（自然順オン）として扱う。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sort: Option<SortConfig>,
+    /// 詳細表示の列の共通設定（#1829）。セクションごと無い旧 config は既定
+    /// （常時オートフィットしない＝従来どおり保存済みの列幅を使う）として扱う。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub columns: Option<ColumnsConfig>,
     /// 即時フィルターの共通設定（#1442）。セクションごと無い旧 config は既定
     /// （「上へ」でフィルターを解除しない＝従来どおり即座に親へ移動）として扱う。
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -524,6 +528,19 @@ impl AppConfig {
             .as_ref()
             .and_then(|c| c.natural)
             .unwrap_or(DEFAULT_NATURAL_SORT)
+    }
+
+    /// 表示中の全列を常に内容へ合わせ続けるか（常時オートフィット, #1829）。**未設定は無効**
+    /// ＝従来どおり保存済みの列幅（#834）で開く（減光 #1429 と同じオプトイン設定）。
+    ///
+    /// on のあいだ、列幅は**内容が決める**。保存済みの幅は使われず、オートフィットの結果も
+    /// ドラッグで変えた幅も `ViewProperties.column_widths` へは書かれない（off に戻せば
+    /// 保存済みの幅がそのまま復活する）。詳細は `docs/dev/specs/ui/listview.md`。
+    pub fn auto_fit_columns_enabled(&self) -> bool {
+        self.columns
+            .as_ref()
+            .and_then(|c| c.auto_fit)
+            .unwrap_or(DEFAULT_AUTO_FIT_COLUMNS)
     }
 
     /// 即時フィルター中の「上へ」を、まずフィルター解除に充てるか（#1442）。**未設定は無効**
@@ -1943,6 +1960,31 @@ pub struct SortConfig {
     /// （Explorer が `StrCmpLogicalW` による自然順を既定にしているのに合わせたオプトアウト設定）。
     #[serde(default)]
     pub natural: Option<bool>,
+}
+
+/// 常時オートフィット（#1829）の既定値。現行の見え方（保存済みの列幅で開く）を変えない
+/// **オフ**＝オプトイン。
+///
+/// 設定が無いときの既定はここ 1 か所だけが持つ。実行時の現在値を保持する
+/// [`item_list_view::autofit`] の静的フラグの初期値もこの定数から取る（起動直後、設定を
+/// 読み込む前に走るコードが別の既定で動かないようにするため。[`DEFAULT_NATURAL_SORT`] と同じ）。
+///
+/// [`item_list_view::autofit`]: crate::presentation::itemviews::item_list_view
+pub const DEFAULT_AUTO_FIT_COLUMNS: bool = false;
+
+/// 詳細表示の列の共通設定（#1829）。`[columns]` セクション。
+///
+/// フォルダー個別の [`ViewProperties`] ではなくアプリ全体の設定にしているのは、この機能の
+/// 価値が「**開いた先で毎回合っている**」ことだから。フォルダーごとに入れて回るなら明示操作の
+/// オートフィット（#1499・列境界のダブルクリック / ヘッダー右クリック）で足りてしまい、
+/// 設定として分けた意味が消える（[`SortConfig`] がアプリ全体である理由と同じ形の判断）。
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+pub struct ColumnsConfig {
+    /// 表示中の全列を常に内容へ合わせ続けるか。`None`/未設定は**無効**
+    /// （[`DEFAULT_AUTO_FIT_COLUMNS`]）。読み出しは
+    /// [`AppConfig::auto_fit_columns_enabled`] を通す。
+    #[serde(default)]
+    pub auto_fit: Option<bool>,
 }
 
 /// 即時フィルター（#642）の共通設定（#1442）。`[filter]` セクション。
@@ -3735,6 +3777,38 @@ label = "旧ラベル"
         assert!(!config.natural_sort_enabled());
         // TOML 往復で設定が保たれる（OFF が保存されずに ON へ戻らない）。
         assert!(!roundtrip(config).natural_sort_enabled());
+    }
+
+    /// 常時オートフィットはオプトイン（#1829）。セクションごと無い旧 config は従来どおり
+    /// （保存済みの列幅で開く）。
+    #[test]
+    fn test_auto_fit_columns_defaults_to_false() {
+        // 既定は accessor 越しに見る。`DEFAULT_AUTO_FIT_COLUMNS` を直に assert すると定数の
+        // 評価になるだけで（clippy の `assertions_on_constants`）、解決の経路を 1 本も通らない。
+        assert!(!AppConfig::default().auto_fit_columns_enabled());
+
+        let config = AppConfig {
+            columns: Some(ColumnsConfig {
+                auto_fit: Some(true),
+            }),
+            ..Default::default()
+        };
+        assert!(config.auto_fit_columns_enabled());
+        // TOML 往復で設定が保たれる（ON が保存されずに既定へ戻らない）。
+        assert!(roundtrip(config).auto_fit_columns_enabled());
+    }
+
+    /// `[columns]` は他のキーを 1 つも書いていない config からでも読める（#1289 の規約）。
+    /// セクション単位の `#[serde(default)]` が落ちると、このファイルは丸ごと捨てられて
+    /// 「書いた設定が全部効かない」になる。
+    #[test]
+    fn auto_fit_survives_a_config_file_with_nothing_else() {
+        let toml_str = "\
+[columns]
+auto_fit = true
+";
+        let config: AppConfig = toml::from_str(toml_str).expect("最小の config を読めない");
+        assert!(config.auto_fit_columns_enabled());
     }
 
     /// 即時フィルター中の「上へ」でまずフィルターを解除するのはオプトイン（#1442）。

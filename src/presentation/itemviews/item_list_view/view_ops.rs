@@ -26,13 +26,7 @@ impl ItemListView {
             state.label.line_height(),
         );
         apply_width_overrides(&mut metrics.columns, &state.columns.widths, state.dpi);
-        state.headers = metrics
-            .columns
-            .iter()
-            .map(|c| column_label(c.column))
-            .collect();
-        state.layouter.set_columns(metrics.columns.clone());
-        state.metrics = metrics;
+        install_metrics(state, metrics, None);
         sync_tree_column_width(state);
         update_scrollbar(self.handle, state);
         self.invalidate();
@@ -68,13 +62,7 @@ impl ItemListView {
         );
         // 可視カラムの切替で列を作り直しても、ユーザーが変更した列幅（#834）を維持する。
         apply_width_overrides(&mut metrics.columns, &state.columns.widths, state.dpi);
-        state.headers = metrics
-            .columns
-            .iter()
-            .map(|c| column_label(c.column))
-            .collect();
-        state.layouter.set_columns(metrics.columns.clone());
-        state.metrics = metrics;
+        install_metrics(state, metrics, None);
         update_scrollbar(self.handle, state);
         self.invalidate();
     }
@@ -140,12 +128,7 @@ impl ItemListView {
         let Some(state) = (unsafe { state_mut(self.handle) }) else {
             return;
         };
-        state.headers = state
-            .metrics
-            .columns
-            .iter()
-            .map(|c| column_label(c.column))
-            .collect();
+        relabel_headers(state);
         self.invalidate();
     }
 
@@ -235,13 +218,7 @@ impl ItemListView {
             state.label.line_height(),
         );
         apply_width_overrides(&mut metrics.columns, &state.columns.widths, state.dpi);
-        state.headers = metrics
-            .columns
-            .iter()
-            .map(|c| column_label(c.column))
-            .collect();
-        state.layouter.set_columns(metrics.columns.clone());
-        state.metrics = metrics;
+        install_metrics(state, metrics, None);
         sync_tree_column_width(state);
         update_scrollbar(self.handle, state);
         self.invalidate();
@@ -263,6 +240,19 @@ impl ItemListView {
     /// [`autofit_column`](Self::autofit_column) と同じ。
     pub fn autofit_all_columns(&self) -> bool {
         autofit::autofit(self.handle, autofit::Target::All)
+    }
+
+    /// 常時オートフィット（#1829）の合わせ直しを要求する。設定を on にした直後に呼ぶ。
+    ///
+    /// 印を立てて即座にデバウンスタイマーを張る（描画を待たない）ので、設定ダイアログで OK を
+    /// 押してから [`autofit::DEBOUNCE_MS`] 後には開いている全タブが合っている。設定が off なら
+    /// 印だけが残り、次に on にしたときの最初の描画で拾われる。
+    pub fn request_auto_fit(&self) {
+        let Some(state) = (unsafe { state_mut(self.handle) }) else {
+            return;
+        };
+        autofit::mark_dirty(state);
+        autofit::arm_if_dirty(self.handle, state);
     }
 
     /// スクリーン座標 `(screen_x, screen_y)` の下にある列の安定 ID（#1499）。ヘッダー帯の外・

@@ -41,6 +41,58 @@ impl ViewSettingsController {
         true
     }
 
+    /// 常時オートフィット（#1829）の設定を、開いている全ペイン・全タブの一覧へ反映する。
+    /// 実際に切り替わったら `true`、既に `want` なら何もせず `false`。
+    ///
+    /// **off へ倒すときは保存済みの列幅（#834）を引き直す。** on の間の幅は内容から決まっていて
+    /// config には無いので、フラグを落とすだけだと「合わせた幅のまま固まって、次のナビゲーション
+    /// まで戻らない」形になる。引き直す値はそのタブが今いるフォルダーの解決値
+    /// （フォルダー個別 → グローバル既定 → ハードコード既定）で、`seed_roles_updater_for_pane` が
+    /// ナビゲーションのたびに当てているものと同じ。
+    ///
+    /// on へ倒すときは各ビューへ合わせ直しを要求する（`request_auto_fit`）。
+    pub fn apply_auto_fit_columns(state: &mut WindowState, want: bool) -> bool {
+        use crate::presentation::itemviews::item_list_view;
+        if want == item_list_view::auto_fit_columns_enabled() {
+            return false;
+        }
+        item_list_view::set_auto_fit_columns_enabled(want);
+        if want {
+            for pane in state.ui.pane_manager.panes.iter() {
+                for tab in &pane.tabs {
+                    if let Some(lv) = &tab.list_view {
+                        lv.request_auto_fit();
+                    }
+                }
+            }
+            return true;
+        }
+        // 保存済みの幅を引き直す。**設定ファイルは 1 回だけ読む**——`resolve_saved_column_widths`
+        // は 1 タブごとに `repo.load()`（TOML の読み込み＋パース＋migration）を撃つので、タブが
+        // 増えるほど OK を押した瞬間のディスク読みが積み上がる。解決規則（フォルダー個別 →
+        // グローバル既定の列単位オーバーレイ／検索結果は保存対象外）は `AppConfig` 側に持たせて
+        // あるので、ここは同じ関数を同じ config へ引くだけで済む。
+        let Some(config) = state.services.config_repository.as_ref().map(|r| r.load()) else {
+            return true;
+        };
+        let empty = std::collections::BTreeMap::new();
+        for pane in state.ui.pane_manager.panes.iter() {
+            for tab in &pane.tabs {
+                let Some(lv) = &tab.list_view else { continue };
+                let path = tab.navigator.get_current_path();
+                // 検索結果（`search://`）は一時ビューで保存対象外＝ハードコード既定へ戻す
+                // （`resolve_saved_column_widths` と同じ規約）。
+                let widths = if path.search_base().is_some() {
+                    None
+                } else {
+                    config.resolved_column_widths(&path.to_canonical_url())
+                };
+                lv.apply_saved_column_widths(widths.as_ref().unwrap_or(&empty));
+            }
+        }
+        true
+    }
+
     /// アクティブペインのコンテンツビューを List ⇄ Grid で切り替える（#535）。切替後がグリッドなら
     /// サムネイル生成ゲートを ON、詳細に戻すと OFF にし、現在の可視範囲で再投入する（グリッドでは
     /// 可視サムネイルの生成が始まり、詳細では以後の新規サムネイル投入が止まる）。確定した表示モードは
@@ -534,6 +586,100 @@ mod tests {
         assert!(
             !ViewSettingsController::apply_natural_sort(&mut state, true),
             "同値なら何もせず false"
+        );
+    }
+
+    // ─── 常時オートフィット（#1829） ───────────────────────────────────────
+
+    /// on への切り替えが、**アクティブでないタブの一覧にも**届く。
+    ///
+    /// 一覧はタブごとに別のビューを持つ。アクティブタブだけ合わせ直すと、背面のタブは設定を
+    /// 入れたのに古い幅のまま残り、そのタブへ切り替えても（内容が変わらないので）合わない。
+    #[test]
+    fn turning_auto_fit_on_reaches_every_tab() {
+        use crate::presentation::itemviews::item_list_view::AutoFitGuard;
+        use crate::tests::mocks::ui_mock::MockListView;
+        use std::path::PathBuf;
+
+        let _guard = AutoFitGuard::set(false);
+        let mut state = create_test_state();
+        seed(&mut state, 5, 5);
+        let hidden = state.ui.pane_manager.panes[0]
+            .add_tab(VirtualPath::from_physical(PathBuf::from("C:\\other")));
+        let mock = MockListView::new();
+        let hidden_calls = mock.calls.clone();
+        state.ui.pane_manager.panes[0].tabs[hidden].list_view = Some(Box::new(mock));
+
+        assert!(ViewSettingsController::apply_auto_fit_columns(
+            &mut state, true
+        ));
+        assert!(
+            hidden_calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| c == "request_auto_fit"),
+            "背面のタブの一覧にも届く"
+        );
+        assert!(
+            !ViewSettingsController::apply_auto_fit_columns(&mut state, true),
+            "同値なら何もせず false"
+        );
+    }
+
+    /// off へ戻すと、**そのタブが今いるフォルダーの**保存済み列幅（#834）を引き直す。
+    ///
+    /// on の間の幅は内容から決まっていて config には無い（`stage_pending_widths` が保存を
+    /// 止めている）ので、フラグを落とすだけでは「合わせた幅のまま固まり、次のナビゲーション
+    /// まで戻らない」——doc がわざわざ書いている失敗そのものになる。**引き直しのループを丸ごと
+    /// 消してもコンパイルは通る**ので、ここで押さえる。
+    ///
+    /// タブごとに現在のフォルダーが違うことも見る（背面タブへ他のフォルダーの幅を配ると、
+    /// 切り替えた瞬間に見覚えのない幅になる）。
+    #[test]
+    fn turning_auto_fit_off_restores_each_tab_saved_widths() {
+        use crate::domain::config::ConfigStore;
+        use crate::presentation::itemviews::item_list_view::AutoFitGuard;
+        use crate::presentation::windows::window_state::pane_test_support::RecordingConfigStore;
+        use crate::tests::mocks::ui_mock::MockListView;
+        use std::path::PathBuf;
+        use std::sync::Arc;
+
+        let _guard = AutoFitGuard::set(true);
+        let mut state = create_test_state();
+        seed(&mut state, 5, 5);
+        let hidden = state.ui.pane_manager.panes[0]
+            .add_tab(VirtualPath::from_physical(PathBuf::from("C:\\other")));
+        let mock = MockListView::new();
+        let hidden_calls = mock.calls.clone();
+        state.ui.pane_manager.panes[0].tabs[hidden].list_view = Some(Box::new(mock));
+
+        // 背面タブのフォルダーにだけ幅を保存しておく。
+        let store = Arc::new(RecordingConfigStore::new());
+        let hidden_url = state.ui.pane_manager.panes[0].tabs[hidden]
+            .navigator
+            .get_current_path()
+            .to_canonical_url();
+        {
+            let mut config = store.load();
+            config.set_folder_column_widths(
+                hidden_url,
+                std::collections::BTreeMap::from([("name".to_string(), 321)]),
+            );
+            store.save(&config).expect("保存できない");
+        }
+        state.services.config_repository = Some(store.clone());
+
+        assert!(ViewSettingsController::apply_auto_fit_columns(
+            &mut state, false
+        ));
+
+        let calls = hidden_calls.lock().unwrap().clone();
+        assert!(
+            calls
+                .iter()
+                .any(|c| c.starts_with("apply_saved_column_widths") && c.contains("\"name\": 321")),
+            "off へ戻したのに、そのタブのフォルダーの保存幅が引き直されていない: {calls:?}"
         );
     }
 

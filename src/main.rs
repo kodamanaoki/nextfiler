@@ -70,6 +70,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 自然順ソート（#1357）を反映する。一覧・ツリーのモデルは構築時にこのフラグを読んで
     // 名前の照合キーを作るので、最初のモデルが作られるより前に確定させる必要がある。
     nextfiler::application::name_sort::set_natural_sort_enabled(config.natural_sort_enabled());
+    // 常時オートフィット（#1829）を反映する。一覧ビューは生成時にこのフラグを配られるのではなく
+    // 合わせ直すたびに読むので、最初のフォルダーが開くより前に確定していれば足りる。
+    nextfiler::presentation::itemviews::item_list_view::set_auto_fit_columns_enabled(
+        config.auto_fit_columns_enabled(),
+    );
     infrastructure::i18n::init(config.language.clone())?;
 
     // シングルインスタンス判定 + 外部連携 IPC (#487)。
