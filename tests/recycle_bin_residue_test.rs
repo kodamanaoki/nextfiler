@@ -669,6 +669,12 @@ fn the_sanctioned_guard_is_alive() {
     // `$I` を掴まれた項目を**丸ごと落とす**ので、選ぶ側だけでは「掃くものが無かった」と
     // 区別が付かず、目印の一時ディレクトリごと撤去してしまう——そうなっても上の 3 つは
     // 揃ったままで、ここまでの検査は全部緑で通る。
+    //
+    // 5 つ目は「消せなかった `$I` を書き留めて拾い直す側」（`purge_and_note` /
+    // `retry_noted_metadata`）である（#1969）。孤立した `$I` は**どの列挙にも出ない**ので、
+    // 書き留める側を落としても上の 4 つは揃ったまま——ごみ箱に「開いても戻せない項目」が
+    // 恒久的に残り、検査は全部緑で通る。**書く側と読む側の両方を名指しする**（片方だけだと、
+    // 書くが読まない／読むが書かない実装が素通りする）。
     for name in [
         "struct Recycled",
         "impl Drop for Recycled",
@@ -677,10 +683,39 @@ fn the_sanctioned_guard_is_alive() {
         "impl Drop for SweptTempDir",
         "items_deleted_under(",
         "paired_metadata_names(",
+        "purge_and_note(",
+        "retry_noted_metadata(",
     ] {
         assert!(
             code.contains(name),
             "{OWNER} の実装に `{name}` が見当たらない。集約先が空振りしている"
+        );
+    }
+
+    // **書き留めを迂回できないこと**（#1969）。孤立した `$I` は**どの列挙にも出ない**ので、
+    // `purge_recycled` を直に呼んで残存を書き留めそこねると二度と拾えない。しかも掃き出し側
+    // （`sweep_bin_complaint`）の呼び出しは**テストで縛れない**——`$I` を掴むとシェルが項目
+    // ごと隠すため、失敗を注入できるのは `Recycled` の経路だけである。**そこだけ本数で縛る。**
+    //
+    // 数えるのは `mod tests` より前だけ。テストは `purge_recycled` の契約（戻り値が `$I` へ
+    // 移ること）を直に測るので、あちらの呼び出しは正しい形である。
+    let production = &code[..code.find("mod tests {").unwrap_or(code.len())];
+    for (name, want, why) in [
+        (
+            "purge_recycled(",
+            2,
+            "定義と `purge_and_note` からの 1 回だけのはず。増えていれば書き留めを迂回する経路が生えている",
+        ),
+        (
+            "purge_and_note(",
+            3,
+            "定義と `Recycled::drop` / `sweep_bin_complaint` の 2 か所のはず。減っていればどちらかが書き留めなくなっている",
+        ),
+    ] {
+        assert_eq!(
+            production.matches(name).count(),
+            want,
+            "{OWNER} の `{name}` の本数が変わっている（{why}）"
         );
     }
 
