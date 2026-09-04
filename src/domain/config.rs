@@ -2049,7 +2049,7 @@ pub struct FileOperationsConfig {
     ///
     /// `2024\Q1` に在る `a.txt` は `2024_Q1_a.txt` として置かれる。**1 文字で、ファイル名に
     /// 使える綴りでなければならない**——`/` `\` `:` を置くと畳んだ名前が別の場所を指す。
-    /// 解釈は [`Config::flatten_separator`] が 1 か所で持ち、反する綴りは既定へ落ちる。
+    /// 解釈は [`AppConfig::flatten_separator`] が 1 か所で持ち、反する綴りは既定へ落ちる。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub flatten_separator: Option<String>,
     /// 無人モードの既定動作（#1448）。`"off"`（既定・現行挙動＝衝突のたびに確認する）/

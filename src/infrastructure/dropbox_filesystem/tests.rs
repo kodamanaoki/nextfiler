@@ -792,6 +792,85 @@ fn copy_items_calls_copy_v2() {
     probe.assert();
 }
 
+/// 集中複写 / 集中移動（#1479）の宛先名は、**衝突検出にも `to_path` にも同じ綴りで載る**。
+///
+/// 探す先を出所の名前のままにすると、置く名前とは別の項目の有無を尋ねることになり、宛先に
+/// 既にある同名を見落とす。逆に `to_path` へ載せ忘れると、確認だけ畳んだ名前で行って実際は
+/// 出所の名前で置くことになり、別フォルダーの同名ファイルが 1 つの宛先で衝突する——この機能が
+/// 防ぐはずのものが起きる。**2 つの綴りが揃っていること**がここの主題。
+#[test]
+fn copy_items_probes_and_places_under_the_given_dest_name() {
+    let mut server = Server::new();
+    let probe = no_conflict_probe(&mut server, "/Dest/2024_a.txt");
+    let m = server
+        .mock("POST", "/files/copy_v2")
+        .match_body(Matcher::PartialJson(serde_json::json!({
+            "from_path": "/Src/a.txt",
+            "to_path": "/Dest/2024_a.txt",
+        })))
+        .with_status(200)
+        .with_body(
+            r#"{"metadata":{".tag":"file","name":"2024_a.txt","path_display":"/Dest/2024_a.txt"}}"#,
+        )
+        .expect(1)
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    let noop = NoopJobUiDelegate;
+    let mut conflict = ConflictResolver::new(&noop, false);
+    fs.copy_items(
+        &[home_url("Src/a.txt")],
+        None,
+        Some(&[Some("2024_a.txt".to_string())]),
+        &home_url("Dest"),
+        None,
+        &mut conflict,
+        None,
+        None,
+    )
+    .expect("copy should succeed");
+
+    m.assert();
+    probe.assert();
+}
+
+/// 移動も同じ（#1479）。**コピーだけ直して移動を忘れる**のが対の動詞で最もありがちな落とし方。
+#[test]
+fn move_items_probes_and_places_under_the_given_dest_name() {
+    let mut server = Server::new();
+    let probe = no_conflict_probe(&mut server, "/Dest/2024_a.txt");
+    let m = server
+        .mock("POST", "/files/move_v2")
+        .match_body(Matcher::PartialJson(serde_json::json!({
+            "from_path": "/Src/a.txt",
+            "to_path": "/Dest/2024_a.txt",
+        })))
+        .with_status(200)
+        .with_body(
+            r#"{"metadata":{".tag":"file","name":"2024_a.txt","path_display":"/Dest/2024_a.txt"}}"#,
+        )
+        .expect(1)
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    let noop = NoopJobUiDelegate;
+    let mut conflict = ConflictResolver::new(&noop, false);
+    fs.move_items(
+        &[home_url("Src/a.txt")],
+        None,
+        Some(&[Some("2024_a.txt".to_string())]),
+        &home_url("Dest"),
+        None,
+        &mut conflict,
+        None,
+        None,
+    )
+    .expect("move should succeed");
+
+    m.assert();
+    probe.assert();
+}
+
 #[test]
 fn move_items_calls_move_v2() {
     let mut server = Server::new();

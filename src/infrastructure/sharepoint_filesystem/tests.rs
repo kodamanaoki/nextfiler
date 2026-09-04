@@ -1265,6 +1265,108 @@ fn test_move_items_keep_both_sends_the_resolved_name() {
     mock_move.assert();
 }
 
+/// 集中複写 / 集中移動（#1479）の宛先名は、**衝突を見に行く先にも `name` にも同じ綴りで載る**。
+///
+/// 探す先を出所の名前のままにすると、置く名前とは別の項目の有無を尋ねることになり、宛先に
+/// 既にある同名を見落とす。逆に `name` へ載せ忘れると、確認だけ畳んだ名前で行って実際は出所の
+/// 名前で置くことになり、別フォルダーの同名ファイルが 1 つの宛先で衝突する——この機能が防ぐ
+/// はずのものが起きる。**2 つの綴りが揃っていること**がここの主題。
+///
+/// `2024_a.txt` は宛先に無い（404）ので衝突解決は 1 度も走らない＝`name` に載る綴りは
+/// 「両方残す」の別名ではなく、渡した宛先名そのものになる。
+#[test]
+fn test_copy_items_probes_and_places_under_the_given_dest_name() {
+    let mut server = Server::new();
+    let src = PathBuf::from("testsite|testdrive|folder/a.txt");
+    let dest = Path::new("testsite|testdrive|folder2");
+
+    let (_site, _drives) = register_drive_mocks(&mut server);
+    // **畳んだ名前で探す**。出所の名前（`a.txt`）で探す実装なら、この mock が 0 回になる。
+    let probe = server
+        .mock("GET", "/drives/drive1/root:/folder2/2024_a.txt")
+        .with_status(404)
+        .expect(1)
+        .create();
+    let _mock_dest_id = server
+        .mock("GET", "/drives/drive1/root:/folder2")
+        .with_status(200)
+        .with_body(r#"{"id": "folder2_id"}"#)
+        .create();
+    let mock_copy = server
+        .mock("POST", "/drives/drive1/root:/folder/a.txt:/copy")
+        .match_body(mockito::Matcher::PartialJson(serde_json::json!({
+            "name": "2024_a.txt"
+        })))
+        .with_status(202)
+        .expect(1)
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    let noop = NoopJobUiDelegate;
+    let mut conflict = ConflictResolver::new(&noop, false);
+    let res = fs.as_writable().unwrap().copy_items(
+        &[src],
+        None,
+        Some(&[Some("2024_a.txt".to_string())]),
+        dest,
+        None,
+        &mut conflict,
+        None,
+        None,
+    );
+
+    assert!(res.is_ok(), "copy failed: {:?}", res);
+    probe.assert();
+    mock_copy.assert();
+}
+
+/// 移動も同じ（#1479）。**コピーだけ直して移動を忘れる**のが対の動詞で最もありがちな落とし方。
+#[test]
+fn test_move_items_probes_and_places_under_the_given_dest_name() {
+    let mut server = Server::new();
+    let src = PathBuf::from("testsite|testdrive|folder/a.txt");
+    let dest = Path::new("testsite|testdrive|folder2");
+
+    let (_site, _drives) = register_drive_mocks(&mut server);
+    let probe = server
+        .mock("GET", "/drives/drive1/root:/folder2/2024_a.txt")
+        .with_status(404)
+        .expect(1)
+        .create();
+    let _mock_dest_id = server
+        .mock("GET", "/drives/drive1/root:/folder2")
+        .with_status(200)
+        .with_body(r#"{"id": "folder2_id"}"#)
+        .create();
+    let mock_move = server
+        .mock("PATCH", "/drives/drive1/root:/folder/a.txt")
+        .match_body(mockito::Matcher::PartialJson(serde_json::json!({
+            "name": "2024_a.txt"
+        })))
+        .with_status(200)
+        .with_body(r#"{"id": "moved"}"#)
+        .expect(1)
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    let noop = NoopJobUiDelegate;
+    let mut conflict = ConflictResolver::new(&noop, false);
+    let res = fs.as_writable().unwrap().move_items(
+        &[src],
+        None,
+        Some(&[Some("2024_a.txt".to_string())]),
+        dest,
+        None,
+        &mut conflict,
+        None,
+        None,
+    );
+
+    assert!(res.is_ok(), "move failed: {:?}", res);
+    probe.assert();
+    mock_move.assert();
+}
+
 /// 宛先の同名項目が**フォルダー**なら、上書きを選ばれても `replace` は使えない
 /// （Graph の `replace` はファイル専用で、フォルダーの衝突は `fail` 扱いになる）。
 /// 投げれば必ず失敗するので、手前で理由の分かるエラーにする。

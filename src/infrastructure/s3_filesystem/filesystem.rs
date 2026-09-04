@@ -380,7 +380,6 @@ impl S3FileSystem {
 
     /// copy / move の共通ボディ。
     #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_arguments)]
     fn transfer_items(
         &self,
         srcs: &[PathBuf],

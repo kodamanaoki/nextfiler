@@ -2660,15 +2660,20 @@ impl FileOperationController {
     ///   そのピンのサービスが解決できない）。**1 件でも解決できなければ選択全体を拒否する**——
     ///   解決できた分だけ運ぶと、利用者が選んだうちの一部だけが黙って転送される。
     ///
-    /// # 宛先での配置（#1645）
+    /// # 宛先での配置（#1645 / #1479）
     ///
-    /// `placement` が [`TransferPlacement::KeepFolders`] のときだけ、一覧が載せた所在
-    /// （[`FileItem::relative_dir`](crate::domain::FileItem::relative_dir), #1303）を
-    /// [`TransferSource::rel_dir`] へ写す。所在を載せない一覧では空のままで、配置は従来と同じ。
+    /// [`TransferPlacement::Flat`] 以外のときだけ、一覧が載せた所在
+    /// （[`FileItem::relative_dir`](crate::domain::FileItem::relative_dir), #1303）を写す。
+    /// 写し先は配置で変わり、[`KeepFolders`] は [`TransferSource::rel_dir`]（宛先の下に切る
+    /// サブフォルダーの列）へ、[`Flatten`] は [`TransferSource::dest_name`]（区切りで連結して
+    /// 名前の頭へ畳む）へ入る。所在を載せない一覧ではどちらも空のままで、配置は従来と同じ。
     ///
-    /// **横断集約一覧（`tag://{id}`）は所在を載せるが階層再現の対象にしない**（#1318）。
+    /// **横断集約一覧（`tag://{id}`）は所在を載せるがどちらの対象にもしない**（#1318）。
     /// あちらの所在は起点相対ではなく絶対なので、再現するとドライブレターがフォルダー名に
-    /// なってしまう。判定は下の分岐 1 か所で、`placement` をそこで倒す。
+    /// なり、畳めば名前にできない綴りになる。判定は下の分岐 1 か所で、`placement` をそこで倒す。
+    ///
+    /// [`KeepFolders`]: TransferPlacement::KeepFolders
+    /// [`Flatten`]: TransferPlacement::Flatten
     ///
     /// **写すのは最後の 1 か所**（[`Self::apply_placement`]）。ソースの組み立ては 3 経路
     /// （ツリー / 通常の一覧 / 合成一覧）に分かれるので、経路ごとに写すと片方を直したときに

@@ -1247,7 +1247,7 @@ pub enum TransferPlacement {
     /// 名前として残し、別フォルダーの同名ファイル同士が衝突しないようにする。
     ///
     /// 所在を載せていない一覧（通常のフォルダー・`pinned://`）では [`Flat`](Self::Flat) と
-    /// 同じ結果になる。区切り文字は設定で変えられる（`Config::flatten_separator`）。
+    /// 同じ結果になる。区切り文字は設定で変えられる（`AppConfig::flatten_separator`）。
     Flatten,
     /// 一覧が載せた所在（[`FileItem::relative_dir`]）を宛先の下に再現する
     /// （階層再現コピー / 移動。PPx `-keepdir` 相当）。

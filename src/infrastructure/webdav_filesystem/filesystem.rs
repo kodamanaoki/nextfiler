@@ -1301,6 +1301,72 @@ mod tests {
         copied.assert_async().await;
     }
 
+    /// 集中複写 / 集中移動（#1479）の宛先名が `Destination` に載ること。
+    ///
+    /// WebDAV は「まず `Overwrite: F` で投げ、412 が返ったら尋ねる」形なので、**衝突検出も
+    /// この 1 本の綴りで決まる**。出所の名前で組むと、置く名前とは別の場所の有無をサーバーに
+    /// 判定させることになり、宛先に既にある同名を見落とす。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_copy_and_move_use_the_given_dest_name() {
+        let mut server = mockito::Server::new_async().await;
+        let base = server.url();
+        let copied = server
+            .mock("COPY", "/dav/a.txt")
+            .match_header(
+                "Destination",
+                format!("{base}/dav/docs/2024_a.txt").as_str(),
+            )
+            .with_status(201)
+            .expect(1)
+            .create_async()
+            .await;
+        let moved = server
+            .mock("MOVE", "/dav/a.txt")
+            .match_header(
+                "Destination",
+                format!("{base}/dav/docs/2024_a.txt").as_str(),
+            )
+            .with_status(201)
+            .expect(1)
+            .create_async()
+            .await;
+
+        let fs = mock_fs(&server);
+        tokio::task::spawn_blocking(move || {
+            let ui = StubUi(crate::domain::job_ui::OverwriteChoice::Cancel);
+            let mut conflict = crate::domain::job_ui::ConflictResolver::new(&ui, false);
+            let dest_names = [Some("2024_a.txt".to_string())];
+            fs.copy_items(
+                &[PathBuf::from("/dav/a.txt")],
+                None,
+                Some(&dest_names),
+                Path::new("/dav/docs"),
+                None,
+                &mut conflict,
+                None,
+                None,
+            )
+            .expect("コピーが成功する");
+            // 移動も同じ。**コピーだけ直して移動を忘れる**のが対の動詞で最もありがちな落とし方。
+            fs.move_items(
+                &[PathBuf::from("/dav/a.txt")],
+                None,
+                Some(&dest_names),
+                Path::new("/dav/docs"),
+                None,
+                &mut conflict,
+                None,
+                None,
+            )
+            .expect("移動が成功する");
+        })
+        .await
+        .expect("blocking task should not panic");
+
+        copied.assert_async().await;
+        moved.assert_async().await;
+    }
+
     /// 宛先が既存（412）なら UI に尋ね、`Overwrite` を選べば上書きで再送すること。
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_copy_items_retries_with_overwrite_after_412() {

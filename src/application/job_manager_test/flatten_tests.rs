@@ -55,9 +55,22 @@ fn run_job(job: impl FileJob) -> Result<(), AppError> {
 
 /// ジョブを実行し、結果と捕捉した `transfer_undo`（#560）の両方を返す。
 fn run_job_capture(job: impl FileJob) -> (Result<(), AppError>, Option<TransferUndoInfo>) {
+    let (res, undo, _) = run_job_with(job, OverwriteChoice::Overwrite);
+    (res, undo)
+}
+
+/// 上書きの選択を指定してジョブを実行し、実績と一覧（#1904）まで返す。
+fn run_job_with(
+    job: impl FileJob,
+    choice: OverwriteChoice,
+) -> (
+    Result<(), AppError>,
+    Option<TransferUndoInfo>,
+    Option<crate::application::job_manager::TransferReport>,
+) {
     let progress = |_: ProgressInfo| {};
     let cancel = AtomicBool::new(false);
-    let ui = FixedChoiceDelegate(OverwriteChoice::Overwrite);
+    let ui = FixedChoiceDelegate(choice);
     let ctx = JobContext {
         job_id: crate::application::job_manager::JobId::from_raw(0),
         progress: &progress,
@@ -68,7 +81,8 @@ fn run_job_capture(job: impl FileJob) -> (Result<(), AppError>, Option<TransferU
     };
     let res = job.execute(&ctx);
     let undo = ctx.transfer_undo.borrow_mut().take();
-    (res, undo)
+    let report = ctx.transfer_report.borrow_mut().take();
+    (res, undo, report)
 }
 
 /// `fs` が転送で受け取った宛先名の列（呼び出しごとに 1 本）。
@@ -312,6 +326,158 @@ fn items_without_a_location_keep_their_slot_in_the_name_list() {
     assert_eq!(
         dest_names(&fs),
         vec![vec![None, Some("src_a_x.rs".to_string()), None]]
+    );
+}
+
+// ---- FS 跨ぎ（ストリーミング経路）----
+
+/// FS 跨ぎ（`cross_fs_copy_items`）でも畳んだ名前で置く。**トップレベルだけが改名され、
+/// 降りた先の子は出所の名前のまま**（#1479）。
+///
+/// ネイティブ転送（同一インスタンス）とは別の経路で、宛先を組んでいるのは `copy_one_item` の
+/// `placed_name`。上のジョブのテストは `MockFileSystem` の同一 Arc を src / dest に渡すので
+/// 必ずネイティブ枝へ入る——**この経路はそちらでは 1 行も踏まれない**。
+///
+/// フォルダー `img`（所在 `src\a`）は `src_a_img` として作られ、その配下の `photo.jpg` は
+/// `src_a_img` の下へそのままの名前で入る。ファイル `x.txt`（所在 `src\b`）は
+/// `src_b_x.txt` として宛先の直下へ書かれる。
+#[test]
+fn a_cross_fs_copy_renames_only_the_top_level_item() {
+    use crate::domain::file_system::{FileItem, FileType};
+
+    let src = Arc::new(MockFileSystem::new(vec![]));
+    let img = PathBuf::from("C:\\proj\\src\\a\\img");
+    let photo = img.join("photo.jpg");
+    src.mark_as_dir(img.clone());
+    src.set_directory_listing(
+        img.clone(),
+        vec![FileItem::new(
+            "photo.jpg".to_string(),
+            photo.clone(),
+            FileType::File,
+            1,
+            None,
+            0,
+        )],
+    );
+    src.set_read_data(photo.clone(), b"p".to_vec());
+    let leaf = PathBuf::from("C:\\proj\\src\\b\\x.txt");
+    src.set_read_data(leaf.clone(), b"x".to_vec());
+
+    // **別インスタンス**にすることで `use_native_transfer` が偽になり、ストリーミング経路へ入る。
+    let dest = Arc::new(MockFileSystem::new(vec![]));
+    let src_fs: Arc<dyn FileSystem> = src.clone();
+    let dest_fs: Arc<dyn FileSystem> = dest.clone();
+
+    let items = vec![
+        TransferSource::all_from(vec![img], vec!["img".to_string()], &src_fs)
+            .remove(0)
+            .with_flattened_name(rel("src\\a").as_ref(), "img", SEP),
+        TransferSource::all_from(vec![leaf], vec!["x.txt".to_string()], &src_fs)
+            .remove(0)
+            .with_flattened_name(rel("src\\b").as_ref(), "x.txt", SEP),
+    ];
+    let job = CopyJob {
+        acl: Default::default(),
+        preserve_dir_timestamps: false,
+        unattended: None,
+        timestamp_tolerance: Default::default(),
+        items,
+        dest: PathBuf::from("D:\\out"),
+        dest_fs: dest_fs.clone(),
+        hwnd: None,
+    };
+    run_job(job).expect("コピーは成功するべき");
+
+    let calls = dest.calls.lock().unwrap().clone();
+    let created: Vec<PathBuf> = calls
+        .iter()
+        .filter_map(|c| match c {
+            CallLog::CreateDir(parent, name) => {
+                Some(crate::domain::fs_boundary_path::join_child(parent, name))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        created,
+        vec![PathBuf::from("D:\\out\\src_a_img")],
+        "器は畳んだ名前で作る"
+    );
+
+    let written: Vec<PathBuf> = calls
+        .iter()
+        .filter_map(|c| match c {
+            CallLog::OpenWrite(path, _) => Some(path.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        written,
+        vec![
+            PathBuf::from("D:\\out\\src_a_img\\photo.jpg"),
+            PathBuf::from("D:\\out\\src_b_x.txt"),
+        ],
+        "配下の名前は変えず、トップレベルのファイルだけ畳んだ名前で書く"
+    );
+}
+
+/// 一覧（#1904）に載る配下項目の**再試行先は畳んだ器の名前**（#1479）。
+///
+/// `copy_one_item` が子へ積むのは「器が宛先で名乗っている名前」で、ここを出所の名前
+/// （`img`）に戻しても上のテストは緑のまま——再試行が存在しないフォルダーへ着地する形は、
+/// 一覧を見ないと捕まえられない。
+#[test]
+fn a_skipped_child_records_the_folded_container_as_its_place() {
+    use crate::domain::file_system::{FileItem, FileType};
+
+    let src = Arc::new(MockFileSystem::new(vec![]));
+    let img = PathBuf::from("C:\\proj\\src\\a\\img");
+    let photo = img.join("photo.jpg");
+    src.mark_as_dir(img.clone());
+    src.set_directory_listing(
+        img.clone(),
+        vec![FileItem::new(
+            "photo.jpg".to_string(),
+            photo.clone(),
+            FileType::File,
+            1,
+            None,
+            0,
+        )],
+    );
+    src.set_read_data(photo, b"p".to_vec());
+
+    // 宛先に**畳んだ器の下の**同名がある＝子が衝突する。
+    let dest = Arc::new(MockFileSystem::new(vec!["D:\\out\\src_a_img\\photo.jpg"]));
+    let src_fs: Arc<dyn FileSystem> = src.clone();
+    let dest_fs: Arc<dyn FileSystem> = dest.clone();
+
+    let job = CopyJob {
+        acl: Default::default(),
+        preserve_dir_timestamps: false,
+        unattended: None,
+        timestamp_tolerance: Default::default(),
+        items: vec![
+            TransferSource::all_from(vec![img.clone()], vec!["img".to_string()], &src_fs)
+                .remove(0)
+                .with_flattened_name(rel("src\\a").as_ref(), "img", SEP),
+        ],
+        dest: PathBuf::from("D:\\out"),
+        dest_fs,
+        hwnd: None,
+    };
+    let (result, _, report) = run_job_with(job, OverwriteChoice::Skip);
+    result.expect("スキップは失敗ではない");
+
+    let unfinished = report.expect("一覧を書き出すべき").unfinished;
+    assert_eq!(unfinished.len(), 1);
+    assert_eq!(unfinished[0].name, "photo.jpg", "名前は変えない");
+    assert_eq!(unfinished[0].top_src, img, "投入したトップレベルへ結び付く");
+    assert_eq!(
+        unfinished[0].rel_dir,
+        vec!["src_a_img".to_string()],
+        "再試行の着地点は畳んだ器の名前"
     );
 }
 

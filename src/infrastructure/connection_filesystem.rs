@@ -264,7 +264,13 @@ impl<P: ConnectionProvider> WritableFileSystem for ConnectionFileSystem<P> {
                 return Err(AppError::OperationCancelled);
             }
             // 宛先で名乗る名前（#1479）。出所の名前と同じなら `None` ＝ 従来の要求のまま。
-            let new_name = dest_names.and_then(|names| names.get(i)).cloned().flatten();
+            // 判定は `dest_rename_at` へ寄せる——ここで 2 段の `Option` を書き下ろすと、
+            // 「出所と同じなら `None`」という比較がこの 1 か所だけ抜ける。
+            let new_name = crate::domain::file_system::dest_rename_at(
+                dest_names,
+                i,
+                &self.pool.provider().progress_name(src),
+            );
             self.pool.with_session_write(|s| {
                 self.pool
                     .provider()
@@ -293,7 +299,11 @@ impl<P: ConnectionProvider> WritableFileSystem for ConnectionFileSystem<P> {
                 return Err(AppError::OperationCancelled);
             }
             // 宛先で名乗る名前（#1479）。コピーと同じ扱い。
-            let new_name = dest_names.and_then(|names| names.get(i)).cloned().flatten();
+            let new_name = crate::domain::file_system::dest_rename_at(
+                dest_names,
+                i,
+                &self.pool.provider().progress_name(src),
+            );
             self.pool.with_session_write(|s| {
                 self.pool
                     .provider()
