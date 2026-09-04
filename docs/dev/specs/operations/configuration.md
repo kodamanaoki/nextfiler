@@ -551,7 +551,7 @@ enabled = true
 dim_hidden = true
 warn_suspicious_names = true
 suspicious_light = "#A3006E"
-suspicious_dark  = "#FF8AC8"
+suspicious_dark  = "#FF82D1"
 
 [file_colors.light]
 executable = "#B3261E"
@@ -589,19 +589,52 @@ archive = "#7A3E9D"
 | --- | --- | --- | --- |
 | 双方向制御文字 | Unicode の Bidi_Control（U+061C / U+200E / U+200F / U+202A–U+202E / U+2066–U+2069）を含む | `photo<RLO>gnp.exe` | — |
 | 拡張子直前の詰め物 | 最終拡張子の直前に空白が **4 個以上**連なる（Unicode の White_Space すべて。全角空白・NBSP を含む） | `document.txt          .exe` | `my file .txt` |
-| 二重拡張子 | 最終拡張子が `executable` グループで、その 1 つ手前が **`executable` 以外の既知拡張子** | `invoice.pdf.exe` | `setup.v1.exe` / `data.tar.gz` / `installer.msi.exe` |
+| 二重拡張子 | 最終拡張子が `RISKY_FINAL_EXTENSIONS`（後述）で、その 1 つ手前が**危険拡張子でない既知拡張子** | `invoice.pdf.exe` / `invoice.pdf.lnk` / `請求書.pdf.js` | `setup.v1.exe` / `data.tar.gz` / `installer.msi.exe` |
 
 - 拡張子由来の 2 規則は**ファイルにだけ**当てる（フォルダーの `.` 以降は中身の種別を表さない
   ——拡張子別色分けが `is_dir` を除くのと同じ判断）。双方向制御文字だけはフォルダー名でも
   判定する。`..`（`ParentDir`）はどの規則の対象にもしない。
+- **2 つの拡張子規則の間に隙間を作らない**。拡張子の前後の空白は照合前に落とすので、
+  `invoice.pdf .exe`（空白 1 個＝詰め物の閾値未満）も二重拡張子として拾う。落とさないと
+  内側が `"pdf "` になって表に当たらず、**`invoice.pdf.exe` に空白を 1 つ足すだけで
+  両方の規則をすり抜けられる**（セルフレビュー high）。同じ理由で、内側の拡張子には
+  「先頭ドットは拡張子ではない」の規約を当てない（`.pdf.exe` は正当な名前ではない）。
 - **規則を意図的に狭く保つ**。誤検出を出すと利用者が警告色を無視するようになり、本当に危険な
   ファイルが埋もれる。二重拡張子で内側の拡張子が既知のものに限られるのは、`setup.v1.exe` の
   ような版番号付きの命名を拾わないため。
+
+##### 危険拡張子の表（`RISKY_FINAL_EXTENSIONS`）
+
+二重拡張子の**外側**に来たら危険とみなす拡張子は、`suspicious_name.rs` が
+`FileTypeGroup::Executable` とは**別に持つ**。
+
+- **`Executable` に相乗りしない理由**が 2 つある。(1) あちらは色分けと `type=` 検索のための
+  見た目のグループで、`lnk` / `js` / `hta` / `url` のような「実行はされるがファイル種別として
+  実行ファイルに見せたくないもの」を持たず、**最も多い手口である `invoice.pdf.lnk` /
+  `請求書.pdf.js` を丸ごと取り逃がす**。(2) 誰かが色分けの都合で `Executable` から語を抜いた
+  瞬間に、セキュリティ規則が静かに狭まる。
+- 表を分けた代償（`Executable` に語を足したとき追随しない）は
+  `risky_extensions_cover_every_executable_group_extension` が門にしており、包含が崩れると落ちる。
+- 収録の基準は「Windows でダブルクリックすると実行され、かつ `<無害な拡張子>.<これ>` という
+  綴りに正当な用途が無い」もの。`py` / `sh` のように**関連付け次第で実行される拡張子は入れない**
+  ——関連付けの有無は名前から知り得ず、誤検出が誤実行より確実に増える。
+- `js` / `jse` は入れてある。生成物に `bundle.html.js` のような名前があるソースツリーでは
+  警告色が出るが、`invoice.pdf.js` を取り逃がす損のほうが大きいと判断した（誤検出の代償は
+  名前がマゼンタになることだけで、操作は一切妨げない。気になる場合は
+  `warn_suspicious_names = false` で切れる）。
 - **既定色は橙ではなくマゼンタ系**。出典（As/R）と Issue は橙を挙げていたが、このアプリでは
   `video`（色相 ≈32°）と `executable`（≈3°）が既に橙〜赤を占めており、その間に警告色を置くと
-  **最も警告対象になりやすい実行ファイルと見分けられない**。単体テスト
-  `warning_color_is_distinct_from_every_group_color` が全グループとの色相差 25° 以上を門として
-  守り、`default_colors_are_readable_on_both_themes` が下地とのコントラスト 4.5:1 を守る。
+  **最も警告対象になりやすい実行ファイルと見分けられない**。色相環で最も混むのは
+  `executable`（≈3°）と `archive`（≈278°）の間で、そこを二等分する位置が採り得る最大の余裕
+  （約 42°）になる。ライト `#A3006E`・ダーク `#FF82D1` はどちらもその二等分点を狙ってある。
+  単体テスト `warning_color_is_distinct_from_every_group_color` が全グループとの色相差
+  **40° 以上**を門として守り、`default_colors_are_readable_on_both_themes` が下地との
+  コントラスト 4.5:1 を守る。
+  - ダーク側を素直に「ライトを明るくした色」（`#FF8AC8`）にすると `executable` のダーク色
+    `#FF8A80` と **R・G が同値で B だけが違う**状態になり、最も弁別が要る組み合わせ
+    （偽装名 vs 素の実行ファイル）がいちばん近くなる（36.5°）。門が 25° だった当初はこれを
+    素通りさせていた（セルフレビュー medium）ので、色を離すと同時に門も実測の上限直下へ
+    締めてある。
 - **優先度は装飾器の並び順ではなく 1 つの `RowDecorator` の中で解決する**。警告と拡張子色は
   同じ `ItemRoles::text_color` を奪い合うため、別々の装飾器に分けると「警告が後」という不変条件が
   `RowDecorators::into_vec` の並びに埋もれ、並べ替えた瞬間に警告が静かに消える。

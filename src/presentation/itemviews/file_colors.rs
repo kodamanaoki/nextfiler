@@ -70,9 +70,16 @@ const DEFAULT_COLORS: &[(FileTypeGroup, u32, u32)] = &[
 /// 元となった As/R は橙を使い、Issue も既定を橙系としていた。しかしこのアプリでは橙が
 /// 既に埋まっている——`Video` の既定色が色相 ≈32°、`Executable` が ≈3° で、その間に
 /// 警告橙を置くと**最も警告対象になりやすい実行ファイルの色**から 10° ほどしか離れない。
-/// 「最優先の警告」が既存グループと見分けられないのでは意味がないため、どのグループとも
-/// 40° 以上離れるマゼンタ系を採る。`warning_color_is_distinct_from_every_group_color` が門になる。
-const SUSPICIOUS_COLOR: (u32, u32) = (0xA3006E, 0xFF8AC8);
+/// 「最優先の警告」が既存グループと見分けられないのでは意味がないため、マゼンタ系を採る。
+///
+/// 色相環で最も混みやすいのは `Executable`（≈3°）と `Archive`（≈278°）の間で、そこを
+/// 二等分する位置が採り得る最大の余裕（約 42°）になる。ライト・ダークとも**その二等分点を
+/// 狙って**あり、`warning_color_is_distinct_from_every_group_color` が
+/// `MIN_WARNING_HUE_DISTANCE`（40°）を門にして守る。
+/// ダーク側を素直に「ライトを明るくした色」にすると `Executable` のダーク色（`#FF8A80`）と
+/// R・G が同値になり、**最も弁別が要る組み合わせ**（偽装名 vs 素の実行ファイル）が
+/// いちばん近くなるので、青を足して離してある。
+const SUSPICIOUS_COLOR: (u32, u32) = (0xA3006E, 0xFF82D1);
 
 /// 解決済みの「拡張子 → 行テキスト色」表。
 ///
@@ -373,7 +380,12 @@ mod tests {
     /// 「最優先の警告」は一目で他と違って見えなければ意味がない。Issue が挙げた橙は
     /// `Video`（≈32°）と `Executable`（≈3°）に挟まれてこの距離を取れず、既定を
     /// マゼンタ系にした理由そのものがここに書いてある。
-    const MIN_WARNING_HUE_DISTANCE: f64 = 25.0;
+    ///
+    /// 値は**採り得る最大（`Executable` と `Archive` の間を二等分した約 42°）のすぐ下**に
+    /// 置いてある。緩めると「門は通るが実際には近い」色を見逃す——実際、最初のダーク既定
+    /// `#FF8AC8` は `Executable` のダーク色と 36.5° しか離れておらず、門が 25° だったために
+    /// 素通りしていた（セルフレビュー medium）。
+    const MIN_WARNING_HUE_DISTANCE: f64 = 40.0;
 
     /// `0xRRGGBB` の色相（0..360 度）。無彩色（R=G=B）は `None`。
     fn hue_degrees(rgb: u32) -> Option<f64> {
@@ -741,12 +753,32 @@ mod tests {
         Some(to_colorref(if dark { dark_rgb } else { light_rgb }).0)
     }
 
-    /// `[file_colors]` 直下の `# <key> = "#RRGGBB"` を `config.toml.example` から読む。
-    /// 値の後ろにコメントが続いても拾えるよう、引用符の中だけを見る。
+    /// `# [file_colors]` ブロック**の中**から `# <key> = "#RRGGBB"` を読む。
+    ///
+    /// `documented_colors` と同じくヘッダーからブロックを切り出す。example 全体を総なめに
+    /// すると、将来別のセクションに同名のキーが現れたとき `[file_colors]` の行が古いままでも
+    /// テストが通ってしまう＝drift 検出が危険側へ空回りする。
+    ///
+    /// ブロックの終わりは「コメントでない行」か「次の `# [...]` ヘッダー」。説明文の行や
+    /// 区切りの `#` 単独行は読み飛ばす（`documented_colors` が `=` の無い行で打ち切るのとは
+    /// 違い、こちらのブロックには散文が挟まっている）。値の後ろにコメントが続いても
+    /// 拾えるよう、引用符の中だけを見る。
     fn documented_scalar_color(key: &str) -> u32 {
         let example = include_str!("../../../config.toml.example");
+        let mut inside = false;
         for line in example.lines() {
-            let Some(body) = line.trim_end().strip_prefix("# ") else {
+            let line = line.trim_end();
+            if line == "# [file_colors]" {
+                inside = true;
+                continue;
+            }
+            if !inside {
+                continue;
+            }
+            if !line.starts_with('#') || line.starts_with("# [") {
+                break;
+            }
+            let Some(body) = line.strip_prefix("# ") else {
                 continue;
             };
             let Some((name, value)) = body.split_once('=') else {
@@ -762,7 +794,7 @@ mod tests {
             return parse_hex_rgb(quoted)
                 .unwrap_or_else(|| panic!("example の {key} 行が読めない: {line}"));
         }
-        panic!("example に {key} の行が無い");
+        panic!("example の [file_colors] ブロックに {key} の行が無い");
     }
 
     #[test]
@@ -983,6 +1015,44 @@ mod tests {
         let roles = decorate(&state, &item("invoice.pdf.exe", FileType::File, 0x2));
         assert_eq!(roles.text_color, warning(false));
         assert!(roles.dimmed);
+    }
+
+    #[test]
+    fn the_warning_defaults_to_on_through_the_decorator() {
+        // `[file_colors]` セクションはあるが警告のキーが無い旧 config。アクセサ単体の既定
+        // （`test_suspicious_name_warning_defaults_to_on`）とは別に、**装飾器まで通して**
+        // 既定 ON を固定する。
+        let config = AppConfig {
+            file_colors: Some(FileColorConfig::default()),
+            ..AppConfig::default()
+        };
+        let state = FileColorState::new();
+        state.refresh(&tokens(false), &config);
+        assert_eq!(
+            decorate(&state, &item("invoice.pdf.exe", FileType::File, 0)).text_color,
+            warning(false)
+        );
+    }
+
+    #[test]
+    fn non_directory_file_types_go_through_the_extension_rules() {
+        // `FileItem::is_dir()` は `Directory` のみ真。書庫・シンボリックリンク・シェル
+        // 名前空間の項目は「ファイル」として拡張子規則に掛かる（拡張子別色分けと同じ扱い）。
+        // `is_dir()` を `FileType::is_dir()`（`ParentDir` も含む）へ取り違えると変わる。
+        let state = FileColorState::new();
+        state.refresh(&tokens(false), &default_config());
+        for file_type in [
+            FileType::Archive,
+            FileType::Symlink,
+            FileType::ShellNamespace,
+            FileType::Unknown,
+        ] {
+            assert_eq!(
+                decorate(&state, &item("invoice.pdf.exe", file_type, 0)).text_color,
+                warning(false),
+                "{file_type:?} が拡張子規則の対象になっていない"
+            );
+        }
     }
 
     #[test]

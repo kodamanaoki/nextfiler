@@ -497,7 +497,7 @@ enabled = true                  # 種類ごとの色分け
 dim_hidden = true               # 隠しファイルを薄く表示する
 warn_suspicious_names = true    # 偽装が疑われる名前を警告色にする
 suspicious_light = "#A3006E"    # 明るい配色のときの警告色
-suspicious_dark  = "#FF8AC8"    # 暗い配色のときの警告色
+suspicious_dark  = "#FF82D1"    # 暗い配色のときの警告色
 
 [file_colors.light]           # 明るい配色のときの色
 executable = "#B3261E"
@@ -528,10 +528,17 @@ archive    = "#D9A6F2"
   （この文書に実物を載せるとこの行自体が反転してしまうため、文字そのものは省いています）。
 - **拡張子の直前に空白が 4 つ以上ある名前**。`document.txt          .exe` のように、本当の
   拡張子を一覧の右端の外へ押し出す手口です。全角空白でも同じように拾います。
-- **無害な拡張子の後ろに実行ファイルの拡張子が続く名前**。`invoice.pdf.exe` などです。
+- **無害な拡張子の後ろに、実行される拡張子が続く名前**。`invoice.pdf.exe` のほか、
+  ショートカットやスクリプトも対象です（`invoice.pdf.lnk` / `請求書.pdf.js` /
+  `photo.jpg.hta` など）。拡張子のあいだに空白を挟んだ `invoice.pdf .exe` も同じく拾います。
 
 版番号を挟んだ `setup.v1.exe` や、`data.tar.gz` のような普通の二重拡張子は警告しません。
 `my file .txt` のように空白が数個だけの名前も対象外です。
+
+ソースコードを置いたフォルダーでは、`bundle.html.js` のような生成物が警告色になることが
+あります。`.js` は偽装によく使われるので、取りこぼすより警告する側に倒しています。警告色が
+付いても操作は一切妨げられません（名前の色が変わるだけです）。気になるときは
+`warn_suspicious_names = false` で切れます。
 
 警告色を変えたいときは `suspicious_light` / `suspicious_dark` に書きます。既定の色は、種類ごとの
 6 色のどれとも見間違えないマゼンタ系です。ハイコントラスト表示中は、この設定に関わらず色を

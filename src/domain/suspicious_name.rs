@@ -16,7 +16,12 @@
 //! | --- | --- | --- |
 //! | [`BidiControl`](SuspicionKind::BidiControl) | `photo\u{202E}gnp.exe` | — |
 //! | [`PaddedExtension`](SuspicionKind::PaddedExtension) | `document.txt          .exe` | `my file .txt`（空白 1 個） |
-//! | [`DoubleExtension`](SuspicionKind::DoubleExtension) | `invoice.pdf.exe` | `setup.v1.exe` / `data.tar.gz` |
+//! | [`DoubleExtension`](SuspicionKind::DoubleExtension) | `invoice.pdf.exe` / `invoice.pdf.lnk` | `setup.v1.exe` / `data.tar.gz` |
+//!
+//! 2 つの拡張子規則は**隙間を作らないよう組んである**。拡張子の周りの空白は
+//! [`normalized`] が落とすので、`invoice.pdf .exe`（空白 1 個＝詰め物の閾値未満）も
+//! 二重拡張子として拾う。ここを繋がないと、`invoice.pdf.exe` に空白を 1 つ足すだけで
+//! 両方の規則をすり抜けられる。
 //!
 //! # 名前は「パス」ではない
 //!
@@ -35,6 +40,30 @@ use crate::domain::file_type_group::FileTypeGroup;
 /// 置く理由は、**一覧の幅から本当の拡張子を押し出す**以外に無い。値を下げると誤検出が、
 /// 上げると `document.txt   .exe` のような短い詰め物が漏れる。
 const MIN_PADDING: usize = 4;
+
+/// 二重拡張子の**外側**に来たら危険とみなす拡張子（小文字・ドットなし）。
+///
+/// # なぜ [`FileTypeGroup::Executable`] をそのまま使わないか
+///
+/// あちらは**色分けと `type=` 検索のための見た目のグループ**で、`lnk` / `js` / `hta` のような
+/// 「実行はされるがファイル種別としては実行ファイルに見せたくないもの」を持たない。
+/// そこへ相乗りすると 2 方向に壊れる——(1) 最も多い手口である `invoice.pdf.lnk` /
+/// `請求書.pdf.js` を丸ごと取り逃がす、(2) 誰かが色分けの都合で `Executable` から語を抜いた
+/// 瞬間に、**セキュリティ規則が静かに狭まる**。表を分けたうえで
+/// `risky_extensions_cover_every_executable_group_extension` が包含を門にしてある
+/// （`Executable` に語を足すとここで落ちる）。
+///
+/// # 収録の基準
+///
+/// 「Windows でダブルクリックすると実行され、かつ `<無害な拡張子>.<これ>` という綴りに
+/// 正当な用途が無い」もの。`py` / `sh` のように関連付け次第で実行される拡張子は入れない
+/// （関連付けの有無を名前からは知り得ないため、誤検出が誤実行より確実に増える）。
+const RISKY_FINAL_EXTENSIONS: &[&str] = &[
+    // FileTypeGroup::Executable と同じ 12 語（包含は門番テストが守る）。
+    "exe", "com", "bat", "cmd", "ps1", "msi", "msix", "appx", "scr", "vbs", "vbe", "wsf",
+    // ショートカット・スクリプト・システム設定——見た目の「実行ファイル」ではないが実行される。
+    "lnk", "pif", "scf", "url", "hta", "js", "jse", "wsh", "msc", "cpl", "reg", "msp", "jar",
+];
 
 /// 偽装の種類。1 つの名前が複数に当たり得るため、[`suspicion`] は**欺瞞の強い順**
 /// （この enum の定義順）に 1 つだけ返す。
@@ -71,12 +100,14 @@ pub fn suspicion(name: &str, is_dir: bool) -> Option<SuspicionKind> {
     if trailing_whitespace(stem) >= MIN_PADDING {
         return Some(SuspicionKind::PaddedExtension);
     }
-    // 判定は**必ず最終拡張子から**行う。実行系は 12 語しかなく、ここで外れれば
-    // 内側のグループ引き（`FileTypeGroup::for_extension` は表全体の線形走査）へ進まない。
-    // 逆順にすると、ごく普通の `report.2026.pdf` でも表を丸ごと舐めることになる。
-    if group_of(ext) == Some(FileTypeGroup::Executable)
-        && let Some((_, inner)) = split_extension(stem)
-        && matches!(group_of(inner), Some(g) if g != FileTypeGroup::Executable)
+    // 判定は**必ず最終拡張子から**行う。外側は [`RISKY_FINAL_EXTENSIONS`] の 25 語を引くだけで
+    // 済み、ここで外れれば内側のグループ引き（`FileTypeGroup::for_extension` は表全体＝約 90 語の
+    // 線形走査）へ進まない。逆順にすると、ごく普通の `report.2026.pdf` でも表を丸ごと舐める
+    // ことになる——`decorate` は可視行ごと・再描画ごとに走るので、その差がそのまま効く。
+    if is_risky_final(ext)
+        && let Some(inner) = inner_extension(stem)
+        && group_of(inner).is_some()
+        && !is_risky_final(inner)
     {
         return Some(SuspicionKind::DoubleExtension);
     }
@@ -95,15 +126,27 @@ fn is_bidi_control(c: char) -> bool {
 /// `name` を「最終拡張子より前」と「最終拡張子」へ割る。拡張子が無ければ `None`。
 ///
 /// `.gitignore`（先頭のドット＝拡張子ではない）と `foo.`（空の拡張子）はどちらも `None`。
-/// これは [`std::path::Path::extension`] と同じ規約で、色分けが使う
-/// [`FileItem::extension_str`](crate::domain::file_system::FileItem::extension_str) と
-/// 食い違わないようにしてある。
+/// **先頭ドット・末尾ドットの扱いだけ**は [`std::path::Path::extension`] と同じ規約に
+/// 揃えてある（色分けが使う
+/// [`FileItem::extension_str`](crate::domain::file_system::FileItem::extension_str) が
+/// `Path` 経由なので、そこだけは食い違わせない）。セパレーターの扱いは**意図的に違う**
+/// ——モジュール冒頭のとおり、ここは名前を 1 つの文字列として扱う。
 fn split_extension(name: &str) -> Option<(&str, &str)> {
     let (stem, ext) = name.rsplit_once('.')?;
     if stem.is_empty() || ext.is_empty() {
         return None;
     }
     Some((stem, ext))
+}
+
+/// 最終拡張子を落とした残り `stem` から、**内側の**拡張子を取る。無ければ `None`。
+///
+/// [`split_extension`] と違い「先頭ドットは拡張子ではない」を**当てない**。`.gitignore` を
+/// 拾わないための規約は最終拡張子にだけ意味があり、内側へ持ち込むと `.pdf.exe` が
+/// 「内側が取れない」で無警告になる——先頭ドット付きの二重拡張子は正当な名前ではない。
+fn inner_extension(stem: &str) -> Option<&str> {
+    let (_, inner) = stem.rsplit_once('.')?;
+    (!inner.is_empty()).then_some(inner)
 }
 
 /// `s` の末尾に連なる空白の文字数。
@@ -114,17 +157,32 @@ fn trailing_whitespace(s: &str) -> usize {
     s.chars().rev().take_while(|c| c.is_whitespace()).count()
 }
 
-/// 拡張子（ドットなし・大小任意）が属するグループ。表に無ければ `None`。
+/// 拡張子を照合用に正規化する（前後の空白を落とし、ASCII 大文字を畳む）。
 ///
-/// 静的表は ASCII 小文字なので、まずそのまま引き、大文字を含むときだけ小文字化する
-/// （`FileColorTable::color_for_extension` と同じ、1 行ごとの確保を避ける引き方）。
-fn group_of(ext: &str) -> Option<FileTypeGroup> {
-    let key: Cow<'_, str> = if ext.bytes().any(|b| b.is_ascii_uppercase()) {
-        Cow::Owned(ext.to_ascii_lowercase())
+/// **空白を落とすのが要**。落とさないと `invoice.pdf .exe` の内側が `"pdf "` になって表に
+/// 当たらず、`invoice.pdf.exe` に空白を 1 つ足すだけで二重拡張子の検出をすり抜ける
+/// （空白 1〜3 個は [`MIN_PADDING`] にも届かないので、2 つの規則の隙間になる）。
+/// 拡張子の周りの空白は**それ自体が偽装の一部**であって、無視してよい飾りではない。
+///
+/// 静的表は ASCII 小文字なので、大文字を含むときだけ確保する（`FileColorTable` と同じ、
+/// 1 行ごとの確保を避ける引き方）。
+fn normalized(ext: &str) -> Cow<'_, str> {
+    let trimmed = ext.trim();
+    if trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(trimmed.to_ascii_lowercase())
     } else {
-        Cow::Borrowed(ext)
-    };
-    FileTypeGroup::for_extension(&key)
+        Cow::Borrowed(trimmed)
+    }
+}
+
+/// 二重拡張子の外側に来たら危険な拡張子か（[`RISKY_FINAL_EXTENSIONS`]）。
+fn is_risky_final(ext: &str) -> bool {
+    RISKY_FINAL_EXTENSIONS.contains(&normalized(ext).as_ref())
+}
+
+/// 拡張子（ドットなし・大小任意）が属するグループ。表に無ければ `None`。
+fn group_of(ext: &str) -> Option<FileTypeGroup> {
+    FileTypeGroup::for_extension(&normalized(ext))
 }
 
 #[cfg(test)]
@@ -236,6 +294,86 @@ mod tests {
             file("INVOICE.PDF.EXE"),
             Some(SuspicionKind::DoubleExtension)
         );
+    }
+
+    #[test]
+    fn risky_extensions_cover_every_executable_group_extension() {
+        // 表を分けた代償として、`FileTypeGroup::Executable` に語を足したときに
+        // セキュリティ規則が追随しない、という食い違いが起こり得る。ここが門になる。
+        for ext in FileTypeGroup::Executable.extensions() {
+            assert!(
+                RISKY_FINAL_EXTENSIONS.contains(ext),
+                "{ext} が RISKY_FINAL_EXTENSIONS に無い（Executable から漏れている）"
+            );
+        }
+    }
+
+    #[test]
+    fn risky_extensions_are_lowercase_and_unique() {
+        // 引く側は小文字へ畳んでから照合するので、表に大文字が混じるとその行だけ
+        // 永久に一致しない（`FileTypeGroup` の同型テストと同じ狙い）。
+        let mut seen = std::collections::HashSet::new();
+        for ext in RISKY_FINAL_EXTENSIONS {
+            assert!(
+                !ext.is_empty() && !ext.starts_with('.') && ext.to_ascii_lowercase() == **ext,
+                "{ext} は小文字・ドットなしでない"
+            );
+            assert!(seen.insert(*ext), "{ext} が重複している");
+        }
+    }
+
+    #[test]
+    fn shortcut_and_script_extensions_are_flagged() {
+        // `FileTypeGroup::Executable` に無い（＝色分けでは実行ファイル扱いされない）が、
+        // ダブルクリックで実行される拡張子。実際に最も多い手口がここに集まっている。
+        for name in [
+            "invoice.pdf.lnk",
+            "invoice.pdf.js",
+            "photo.jpg.hta",
+            "report.docx.url",
+            "backup.zip.jar",
+            "notes.txt.reg",
+        ] {
+            assert_eq!(
+                file(name),
+                Some(SuspicionKind::DoubleExtension),
+                "{name} が検出されない"
+            );
+        }
+    }
+
+    #[test]
+    fn a_single_space_between_extensions_does_not_open_a_gap() {
+        // 空白 1〜3 個は詰め物の閾値（4）に届かない。拡張子の周りの空白を落とさないと、
+        // ここが 2 つの規則の隙間になり `invoice.pdf.exe` に空白を 1 つ足すだけで
+        // 完全に無警告になる。
+        for name in [
+            "invoice.pdf .exe",
+            "invoice.pdf  .exe",
+            "invoice.pdf   .exe",
+            "invoice.pdf\u{3000}.exe",
+            "invoice.pdf\u{00A0}.exe",
+            "invoice. pdf.exe",
+        ] {
+            assert_eq!(
+                file(name),
+                Some(SuspicionKind::DoubleExtension),
+                "{name} が検出されない（規則の隙間）"
+            );
+        }
+        // 空白 4 個以上は詰め物のほうが先に当たる（どちらでも警告される）。
+        assert_eq!(
+            file("invoice.pdf    .exe"),
+            Some(SuspicionKind::PaddedExtension)
+        );
+    }
+
+    #[test]
+    fn a_leading_dot_does_not_hide_a_double_extension() {
+        // 先頭ドットを「拡張子ではない」とみなす規約は最終拡張子にだけ意味がある。
+        // 内側へ持ち込むと `.pdf.exe` が無警告になる（正当な名前ではない）。
+        assert_eq!(file(".pdf.exe"), Some(SuspicionKind::DoubleExtension));
+        assert_eq!(file(".jpg.scr"), Some(SuspicionKind::DoubleExtension));
     }
 
     #[test]

@@ -294,12 +294,13 @@ mode = "system"
 # 偽装を狙って組まれたファイル名（#1372）を警告色で表示します。拾うのは
 #   ・Unicode の双方向制御文字を含む名前（拡張子の見た目を反転させる手口）
 #   ・拡張子の直前に空白が 4 つ以上連なる名前（`document.txt          .exe`）
-#   ・無害な拡張子の後ろに実行系拡張子が付く二重拡張子（`invoice.pdf.exe`）
+#   ・無害な拡張子の後ろに実行される拡張子が付く二重拡張子（`invoice.pdf.exe`・
+#     `invoice.pdf.lnk`・`請求書.pdf.js` など。拡張子の間の空白は無視して判定します）
 # の 3 つで、警告色は拡張子グループの色より優先されます。この設定は enabled とは
 # 独立に効きます（色分けを切っても警告は残ります）。
 # warn_suspicious_names = true
 # suspicious_light = "#A3006E"
-# suspicious_dark  = "#FF8AC8"
+# suspicious_dark  = "#FF82D1"
 #
 # [file_colors.light]
 # executable = "#B3261E"
