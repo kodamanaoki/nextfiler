@@ -460,8 +460,13 @@ impl UserCommandController {
             .map(|entry| (*entry).clone())
     }
 
-    /// 引き当て済みの登録 1 件を、`target` から作った値で起動する。**ここから先は設定を
-    /// 読み直さない**——どの登録を起動するかは呼び出し側が既に確定させている。
+    /// 引き当て済みの登録 1 件を、`target` から作った値で起動する。**どの登録を起動するかは
+    /// ここから先で引き直さない**——呼び出し側が既に確定させている。
+    ///
+    /// 設定そのものは `run_action` が 1 度だけ読む（件数の関門の閾値、#1345）。引き直さないと
+    /// 言えるのは**登録の同一性**についてで、そこが崩れると利用者が見てクリックした名前とは
+    /// 別の外部プロセスが起動する（PR #1733 レビュー P2）。閾値は登録の同一性と無関係な安全
+    /// 設定なので、読む世代がずれても指す先は変わらない。
     ///
     /// `target` に既定値を置かないのは、**どの対象で動かすかを入口ごとに決めさせる**ため
     /// （#1735）。省略できると、次に足す右クリックメニューが黙ってアクティブペイン基準で
@@ -529,8 +534,10 @@ impl UserCommandController {
         if !dialog_service.show_confirm_dialog(Some(window), &title, &message) {
             return;
         }
+        // --- 3. 閉じた後 ---
+        // 起動は `WindowState` を要らないので借用を取り直す前に済ませ、取り直すのは
+        // 通知だけにする。
         let reason = Self::run_plan(&plan);
-        // --- 3. 閉じた後: 取り直して通知だけ ---
         if let Some(reason) = reason
             && let Some(state) = unsafe { popup_host::state_of(window) }
         {
@@ -645,6 +652,22 @@ impl UserCommandController {
         } else {
             vec![values]
         };
+        // 割った結果が空なら**起動しない**（0 回起こして成功、にはしない）。
+        //
+        // すぐ上の可否判定は「実際に使っているマクロ」しか見ないので、`$F` / `$N` だけを
+        // 使う登録では `focused` があれば通り、`marked` が空でもここまで来られる。通すと
+        // `run_plan` が 0 回ループして**トーストも出ず完全に無反応**になる——「キーが
+        // 効かない」のか「そういう仕様」なのか利用者に区別が付かない、このモジュールが
+        // 一貫して避けている形そのものである。
+        //
+        // **実 UI からは今のところ到達しない**（`ItemListController` のチェックの入口
+        // ——`on_checkbox_click` / `on_toggle_check` / `on_toggle_check_all` / パターンマーク
+        // ——はどれも `is_protected` で `..` を外すので、「チェックが `..` だけ」を作れない）。
+        // それでも置くのは、その不変条件が `itemviews` 側にあり、ここが寄りかかってよい理由が
+        // 無いからである。壁を外すと症状は「無反応」＝原因が最も読めない形になる。
+        if values.is_empty() {
+            return RunAction::Warn(UserCommandBlocked::Missing(CommandMacro::Marked));
+        }
 
         // 閾値はここで読んで計画に載せる。起動側で読み直すと、判定と関門が別々の世代の
         // 設定を見うる（#1490 の `EditPlan::confirm_from` と同じ）。設定を読むのがこの 1 回
@@ -2002,6 +2025,103 @@ mod tests {
             DEFAULT_LAUNCH_CONFIRM_THRESHOLD as usize
         );
         assert!(plan.needs_confirm(), "既定の閾値ちょうどなら訊く");
+    }
+
+    /// 割った結果が 0 件なら、無反応ではなく理由を返す（#1345）。
+    ///
+    /// **`$F` があるのに `$MF` が空**という状態を作るのが要点。`run_action` の可否判定は
+    /// 「実際に使っているマクロ」しか見ないので、`$F` だけを使う `per_item` 登録はここを
+    /// 素通りできてしまう。素通りすると `run_plan` が 0 回ループして**トーストも出ず完全に
+    /// 無反応**になり、「キーが効かない」のか「そういう仕様」なのか区別が付かない。
+    ///
+    /// 作り方は `..` **だけ**にチェックを付け、カーソルは通常行に置く——
+    /// [`Pane::get_selected_file_items`] は `..` を中央で落とす（#1274）ので `$MF` は空、
+    /// [`NavigationController::get_focused_item`] はカーソル行を見るので `$F` は埋まる。
+    ///
+    /// **この状態は実 UI からは作れない**（チェックの入口が全部 `..` を保護している）。
+    /// ここはビューの層を飛ばして `Pane` の契約の側から組んでいるので、測っているのは
+    /// 「`itemviews` の保護が将来外れても、こちらが無反応にならないこと」である。
+    ///
+    /// [`Pane::get_selected_file_items`]: crate::presentation::components::pane::Pane::get_selected_file_items
+    #[test]
+    fn a_repeat_over_nothing_reports_a_reason_instead_of_doing_nothing() {
+        let mut state = local_state();
+        set_user_commands(&mut state, vec![per_item_entry("変換", "$F")]);
+
+        let mock = crate::tests::mocks::MockListView::new();
+        mock.model_items.lock().unwrap().push(parent_dir_item());
+        mock.model_items.lock().unwrap().push(file_item("a.txt"));
+        *mock.item_count.lock().unwrap() = 2;
+        // チェックは `..` の行だけ。カーソルは通常行。
+        *mock.checked_indices.lock().unwrap() = vec![0];
+        *mock.selected_index.lock().unwrap() = Some(1);
+        state.ui.pane_manager.panes[0].active_tab_mut().list_view = Some(Box::new(mock));
+
+        // 前提（この状態が本当に「$F あり・$MF 空」であること）を先に固定する。
+        let values = UserCommandController::macro_values(&state, 0, &MacroTarget::ActivePane);
+        assert_eq!(values.focused, Some(item_path("a.txt")), "$F は埋まる");
+        assert!(values.marked.is_empty(), "$MF は空");
+
+        assert_eq!(
+            action_at(&state, 0),
+            Some(RunAction::Warn(UserCommandBlocked::Missing(
+                CommandMacro::Marked
+            ))),
+            "0 回起動して成功、にはしない"
+        );
+    }
+
+    /// 件数の関門を**入口から**通す（#1345 / #1957）。
+    ///
+    /// 上の表は `run_action` の戻り値しか見ておらず、`run_entry` の「投函してから訊く」枝は
+    /// 1 度も走らない——あの枝を丸ごと削っても表は緑のままで、**安全装置が無言で消えて
+    /// 承認なしに N プロセスが起動する**（#1961 の「配送先を直に叩くテストは通らない＝
+    /// 入口から通す」がそのまま当てはまる）。そこで `with_modal_pump` で投函から配送まで
+    /// 製品の経路を回し、`MockDialogService` に答えさせる。
+    ///
+    /// 見るのは `confirm_calls`——**「呼ばれて拒否された」と「呼ばれなかった」を戻り値では
+    /// 区別できない**ので、開いたこと自体を呼び出し列で観測する。文言に載る件数まで見るのは、
+    /// 投函と配送のあいだで計画がすり替わっていないことの確認である。
+    ///
+    /// 起動そのものはここでは観測しない（テストの `WindowState` は `toast_manager` を持たず、
+    /// 実在しない実行ファイルの起動失敗は何も残さない）。承認後に走る中身は
+    /// [`first_failure`](UserCommandController::first_failure) の表が受け持つ。
+    #[test]
+    fn the_confirmation_gate_is_reached_from_the_entry_point() {
+        use crate::tests::modal_pump::with_modal_pump;
+
+        let dialogs = crate::tests::mocks::MockDialogService::new();
+        let confirm_calls = dialogs.confirm_calls.clone();
+        // 1 回目（閾値未満）は訊かれない想定。2 回目の答えとして「いいえ」を積む。
+        dialogs.confirm_results.lock().unwrap().push_back(false);
+
+        let mut state = local_state();
+        state.services.dialog_service = Arc::new(dialogs);
+
+        // (説明, 閾値, 期待する確認回数)
+        for (desc, threshold, expected_calls) in
+            [("閾値未満は訊かない", 4, 0), ("閾値以上は訊く", 3, 1)]
+        {
+            set_user_commands_with_threshold(
+                &mut state,
+                vec![per_item_entry("変換", "$F")],
+                Some(threshold),
+            );
+            check_items(&mut state, &["a.txt", "b.txt", "c.txt"]);
+            let entry = UserCommandController::config(&state).user_commands()[0].clone();
+            with_modal_pump(&mut state, |s, w| {
+                UserCommandController::run_entry(s, entry, MacroTarget::ActivePane, w);
+            });
+            assert_eq!(
+                confirm_calls.lock().unwrap().len(),
+                expected_calls,
+                "{desc}"
+            );
+        }
+
+        let calls = confirm_calls.lock().unwrap();
+        let (_, message) = &calls[0];
+        assert!(message.contains('3'), "文言に起動回数が載るべき: {message}");
     }
 
     /// 途中の失敗で止めず、返すのは**最初の失敗だけ**（#1345）。
