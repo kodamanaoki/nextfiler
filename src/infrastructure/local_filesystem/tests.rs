@@ -337,10 +337,7 @@ fn copy_and_move_place_items_under_the_given_dest_name() {
         b"b",
         "別フォルダーの同名ファイルが衝突せずに並ぶ"
     );
-    assert!(
-        !dest_dir.join("x.txt").exists(),
-        "出所の名前では置かれない"
-    );
+    assert!(!dest_dir.join("x.txt").exists(), "出所の名前では置かれない");
 
     // 移動も同じ。**コピーだけ直して移動を忘れる**のが対の動詞で最もありがちな落とし方。
     let moved_dest = temp_path.join("moved");

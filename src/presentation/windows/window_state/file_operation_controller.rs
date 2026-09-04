@@ -4336,10 +4336,17 @@ mod tests {
         };
 
         let flat = placed(TransferPlacement::Flat);
-        assert!(flat.rel_dir.is_empty() && flat.dest_name.is_none(), "素の転送は所在を見ない");
+        assert!(
+            flat.rel_dir.is_empty() && flat.dest_name.is_none(),
+            "素の転送は所在を見ない"
+        );
 
         let keep = placed(TransferPlacement::KeepFolders);
-        assert_eq!(keep.rel_dir, vec!["src", "a"], "階層再現はサブフォルダーの列へ");
+        assert_eq!(
+            keep.rel_dir,
+            vec!["src", "a"],
+            "階層再現はサブフォルダーの列へ"
+        );
         assert!(keep.dest_name.is_none(), "階層再現は名前を変えない");
 
         let flatten = placed(TransferPlacement::Flatten);
@@ -4348,7 +4355,10 @@ mod tests {
             Some("src_a_x.rs"),
             "集中複写は名前の頭へ"
         );
-        assert!(flatten.rel_dir.is_empty(), "集中複写はサブフォルダーを切らない");
+        assert!(
+            flatten.rel_dir.is_empty(),
+            "集中複写はサブフォルダーを切らない"
+        );
     }
 
     /// **完了一覧からの再試行も操作前の確認（#1484）を通る**（PR#1915 レビューの 2 つめの P2）。

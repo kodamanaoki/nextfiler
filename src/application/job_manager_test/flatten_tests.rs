@@ -280,10 +280,7 @@ fn move_carries_the_folded_name_too() {
     };
     run_job(job).expect("移動は成功するべき");
 
-    assert_eq!(
-        dest_names(&fs),
-        vec![vec![Some("src_a_x.rs".to_string())]]
-    );
+    assert_eq!(dest_names(&fs), vec![vec![Some("src_a_x.rs".to_string())]]);
 }
 
 /// 所在を持たない項目が混ざっても、その項目だけ `None`（出所の名前のまま）で並びは保つ。
