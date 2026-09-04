@@ -53,9 +53,12 @@ use windows::Win32::Graphics::Gdi::HFONT;
 /// 通常のメインループを回したままで、`EnableWindow(FALSE)` が拒むのは利用者入力だけ——投函済みの
 /// `AppMessage` は変わらず `wnd_proc` へ配送され、そこからもう 1 枚が開く。
 /// 重なった状態で内側が閉じると主窓が再有効化されて
-/// しまうが、これは**ワーカースレッド固有ではない**——同じことを UI スレッド 1 本で入れ子に
-/// しても起きる（#1958 で対照を実測）。`run_modal_loop` の `EnableWindow` が入れ子を数えない
-/// のが原因で、直しは #1973 で扱う。
+/// しまう欠陥があったが、これは**ワーカースレッド固有ではなかった**——同じことを UI スレッド
+/// 1 本で入れ子にしても起きた（#1958 で対照を実測）。原因は `run_modal_loop` の
+/// `EnableWindow` が入れ子を数えないことで、#1973 で
+/// [`modal_parent`](crate::presentation::dialogs::modal_parent) が親ごとに「押さえている
+/// ダイアログの集合」を持つ形へ直した。ここが数えないもの（OS のモーダル）はそちらの
+/// module doc にある。
 ///
 /// [`ask_overwrite`]: JobUiDelegate::ask_overwrite
 /// [`ask_archive_password`]: JobUiDelegate::ask_archive_password
