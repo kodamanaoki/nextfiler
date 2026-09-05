@@ -54,6 +54,8 @@ MainWindow（HWND / GWLP_USERDATA → WindowState）
         │   ├─ status_bar: StatusBar
         │   ├─ cloud_status_icons: CloudStatusIcons（status_bar のオーナードロー区画へ描画）
         │   └─ preview_host: PreviewHost（#795。プレビューペイン ON で遅延生成）
+        │       ├─ text_body: TextBody（#1362。本文を載せる読み取り専用 EDIT）
+        │       └─ find: FindBar（#1362。本文内検索の帯。入力欄 1 枚の EDIT）
         ├─ pane_manager: PaneManager
         │   └─ panes: Vec<Pane>（単一ペインなら 1 個、2 ペイン表示で 2 個）
         │       ├─ tab_control: Box<dyn TabControlOperation> → TabControl
@@ -69,6 +71,7 @@ MainWindow（HWND / GWLP_USERDATA → WindowState）
 
 - **Win32 の親子は上図と一致しません。** `DriveBar` は Rust では `Toolbar` が所有しますが、ウィンドウとしてはコマンドバーの子ではなくメインウィンドウの子（`WS_CHILD`）です（`Toolbar::new` が受け取った `parent` へ直接作るため、帯とは兄弟）。プレビューペインの `PreviewHost` も同じくメインウィンドウの子で、ペインの子ではありません。
 - **`WS_POPUP` のウィンドウは親ではなくオーナーを持ちます。** `CreateWindowExW` の同じ引数でも、`WS_CHILD` なら親、`WS_POPUP` ならオーナーとして解釈されます。トースト・InfoTip・`Tooltip`（コマンドバー用と `CloudStatusIcons` 用の 2 つ）がこれに当たり、いずれもオーナーはメインウィンドウです。**`Tooltip` は Rust では `Toolbar` の所有ですが、`DriveBar` のような子ウィンドウではありません**（ツール自体は `TTF_SUBCLASS` で対象ウィンドウの矩形へ登録します）。
+- **`PreviewHost` の子は Win32 の子ウィンドウでもあります**（#1362）。本文の `TextBody` と検索バーの `FindBar` はどちらもホストの `WS_CHILD` な EDIT で、上の 2 つ（`DriveBar` / `Tooltip`）と違ってRust の所有と Win32 の親子が一致します。地と文字色はホストが `WM_CTLCOLOREDIT` で返し、スクロールバーだけは `SetWindowTheme` を明暗で切り替えます（非クライアント側には `WM_CTLCOLOREDIT` が効かないため）。
 - **`PreviewHost` は 1 個だけ**です（`UIComponents::preview_host`）。かつては Quick Look ポップアップ（#40）が自分のクライアント全域にもう 1 個敷いており、開いている間はそちらが描画先を奪っていましたが、#1531 でポップアップごと廃止してプレビューペインへ一本化しました。
 - `Panel`（#483）はコンポーネントを所有しません。アクティブ URL を保持し、変化したときに `PanelContext` 経由でアドレスバー／ツリーを更新させる薄いアダプターです。
 - `ItemListView` はリストとツリーで**同じウィンドウクラスの同じ実装**で、モードだけが異なります。リストはタブごとに 1 個、ツリーはウィンドウ全体で 1 個です。`InfoTip` を持つ内部状態も両モード共通ですが、チップを出すのはリストだけなので、ツリー側ではポップアップが 1 つも作られません。

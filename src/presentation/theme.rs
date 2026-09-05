@@ -674,6 +674,15 @@ impl Theme {
         }
         effective_mode(self.mode, false, is_system_dark_mode())
     }
+
+    /// 実効モードが暗色か。
+    ///
+    /// `SetWindowTheme(DarkMode_*)` を配るかどうかの判定に使う。
+    /// [`get_current_mode`](Self::get_current_mode) がハイコントラスト中に `Light` を返すので、
+    /// ここも自動的に「ハイコントラストでは暗色化しない」になる（#905）。
+    pub fn is_dark(&self) -> bool {
+        self.get_current_mode() == ThemeMode::Dark
+    }
 }
 
 /// システムのメニューフォント（`lfMenuFont`）を `dpi` に合わせて作る。

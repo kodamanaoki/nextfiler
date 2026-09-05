@@ -334,6 +334,9 @@ preview-truncated = …（以下省略）
 preview-meta-unsupported = この形式はプレビューに対応していません
 preview-meta-too-large = ファイルが大きいためプレビューを省略しました
 preview-meta-failed = プレビューを生成できませんでした
+# プレビュー本文内検索（#1362）
+preview-find-placeholder = 本文内を検索
+preview-find-no-matches = 見つかりません
 # プレビュー詳細情報／複数選択／フォルダー（#796）
 preview-details-type = 種類
 preview-details-size = サイズ
@@ -489,6 +492,8 @@ shortcut-scope-list = 一覧にフォーカス時
 shortcut-scope-tree = ツリーにフォーカス時
 shortcut-scope-address-bar = アドレスバー入力中
 shortcut-scope-list-group = 一覧をグループ表示中
+shortcut-scope-preview = プレビューにフォーカス時
+shortcut-scope-preview-find = プレビューの検索入力中
 shortcut-special-group-collapse = グループを折りたたむ（見出しへフォーカス）
 shortcut-special-group-expand = グループを展開（先頭の項目へフォーカス）
 shortcut-special-open = 開く（フォルダーは移動、ファイルは実行）
@@ -497,6 +502,8 @@ shortcut-special-cycle-focus = フォーカスを循環切り替え
 shortcut-special-tree-move = 上下のノードへ移動
 shortcut-special-tree-expand = フォルダーを展開／子フォルダーへ移動
 shortcut-special-tree-collapse = フォルダーを折りたたみ／親フォルダーへ移動
+shortcut-special-preview-find = プレビューの本文内を検索
+shortcut-special-preview-find-step = 次 / 前の候補へ
 shortcut-special-filter = 即時フィルター（現在の一覧を絞り込む）
 shortcut-special-search = 検索モード（search:// の結果一覧へ）
 shortcut-special-palette = コマンドパレット

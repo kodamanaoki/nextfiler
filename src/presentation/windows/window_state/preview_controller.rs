@@ -630,7 +630,10 @@ impl PreviewController {
     /// 変更は `LayoutController::apply_theme_all` が `PreviewHost::apply_theme` で配る。
     fn ensure_host(state: &mut WindowState, window: HWND) {
         if state.ui.ui_components.preview_host.is_none() {
-            let colors = PreviewColors::from_tokens(state.ui.theme_state.theme.colors());
+            let colors = PreviewColors::from_tokens(
+                state.ui.theme_state.theme.colors(),
+                state.ui.theme_state.theme.is_dark(),
+            );
             if let Ok(host) = PreviewHost::create(window, colors) {
                 state.ui.ui_components.preview_host = Some(host);
             }

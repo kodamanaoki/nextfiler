@@ -2,12 +2,13 @@
 // メッセージループ内でキーイベントをフィルター処理し、
 // ListView のデフォルト挙動（インクリメンタルサーチ等）を抑制する
 
+use crate::presentation::components::preview_host::PreviewFocus;
 use crate::presentation::keyboard::binding;
 use crate::presentation::keyboard::handlers::{
     DefaultKeyboardStateProvider, KeyHandler, KeyboardStateProvider,
     address_bar::AddressBarKeyHandler, command_input::CommandInputKeyHandler,
     filter_input::FilterInputKeyHandler, global::GlobalKeyHandler, list_view::ListViewKeyHandler,
-    tree_view::TreeViewKeyHandler,
+    preview::PreviewKeyHandler, tree_view::TreeViewKeyHandler,
 };
 use crate::presentation::keyboard::key_mapping;
 use crate::presentation::windows::main_window::app_message::send_key_event_via;
@@ -26,6 +27,10 @@ enum ActiveControl {
     AddressBar,
     FilterInput,
     CommandInput,
+    /// プレビューペインの本文（ホスト自身か本文の EDIT）。#1362
+    Preview,
+    /// プレビューペインの検索バーの入力欄。#1362
+    PreviewFind,
     Unknown,
 }
 
@@ -39,6 +44,7 @@ pub struct KeyEventFilter {
     address_bar_handler: AddressBarKeyHandler,
     filter_input_handler: FilterInputKeyHandler,
     command_input_handler: CommandInputKeyHandler,
+    preview_handler: PreviewKeyHandler,
 }
 
 impl KeyEventFilter {
@@ -53,6 +59,7 @@ impl KeyEventFilter {
             address_bar_handler: AddressBarKeyHandler::new(main_hwnd),
             filter_input_handler: FilterInputKeyHandler::new(main_hwnd),
             command_input_handler: CommandInputKeyHandler::new(main_hwnd),
+            preview_handler: PreviewKeyHandler::new(),
         }
     }
 
@@ -67,6 +74,7 @@ impl KeyEventFilter {
             address_bar_handler: AddressBarKeyHandler::new(main_hwnd),
             filter_input_handler: FilterInputKeyHandler::new(main_hwnd),
             command_input_handler: CommandInputKeyHandler::new(main_hwnd),
+            preview_handler: PreviewKeyHandler::new(),
         }
     }
 
@@ -106,6 +114,16 @@ impl KeyEventFilter {
             && state.ui.layout_state.show_tree_view
         {
             return ActiveControl::TreeView;
+        }
+
+        // プレビューペイン（#1362）。本文と検索の入力欄を別レーンに分ける——畳むと検索語に
+        // `/` や英字を打てなくなる。当たり判定はホスト自身が持つ（`focus_kind`）。
+        if let Some(host) = state.ui.ui_components.preview_host.as_ref() {
+            match host.focus_kind(focus_hwnd) {
+                Some(PreviewFocus::Body) => return ActiveControl::Preview,
+                Some(PreviewFocus::Find) => return ActiveControl::PreviewFind,
+                None => {}
+            }
         }
 
         // Omnibar（アドレスバー行の単一 COMBOBOX, #644）判定。フォーカスが Omnibar にあるとき、
@@ -286,6 +304,21 @@ impl KeyEventFilter {
             return false;
         }
 
+        // プレビューの検索バー（#1362）も**テキストを打つ場所**なので、グローバル段より手前で
+        // 打ち切る。通すと `Shift+Q` がクラウド管理ダイアログを開き、語に `Q` を打てない
+        // （インラインリネームの EDIT を早期 return で守っているのと同じ理由）。
+        if let Some(host) = state.ui.ui_components.preview_host.as_ref()
+            && host.focus_kind(focus_hwnd) == Some(PreviewFocus::Find)
+        {
+            let shift = self.provider.get_key_state(VK_SHIFT.0 as i32) < 0;
+            return self.preview_handler.handle_find(
+                vkey,
+                shift,
+                host.hwnd(),
+                self.provider.as_ref(),
+            );
+        }
+
         // Ctrl キーの状態確認
         let ctrl_pressed = self.provider.get_key_state(VK_CONTROL.0 as i32) < 0;
 
@@ -334,6 +367,32 @@ impl KeyEventFilter {
                 message,
                 self.provider.as_ref(),
             ),
+            // プレビュー本文（#1362）。消費するのは検索の開閉だけで、選択・コピー・スクロールは
+            // 本文の EDIT の既定処理へ渡す。
+            ActiveControl::Preview => match state.ui.ui_components.preview_host.as_ref() {
+                Some(host) => self.preview_handler.handle_body(
+                    vkey,
+                    ctrl_pressed,
+                    host.hwnd(),
+                    host.is_find_open(),
+                    self.provider.as_ref(),
+                ),
+                None => false,
+            },
+            // 検索の入力欄は下のグローバル段より手前で打ち切っているので、ここへは来ない。
+            // 網羅のために同じ処理へ繋いでおく（到達したとしても挙動は変わらない）。
+            ActiveControl::PreviewFind => match state.ui.ui_components.preview_host.as_ref() {
+                Some(host) => {
+                    let shift = self.provider.get_key_state(VK_SHIFT.0 as i32) < 0;
+                    self.preview_handler.handle_find(
+                        vkey,
+                        shift,
+                        host.hwnd(),
+                        self.provider.as_ref(),
+                    )
+                }
+                None => false,
+            },
             ActiveControl::Unknown => false,
         }
     }

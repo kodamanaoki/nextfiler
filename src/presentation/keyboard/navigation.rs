@@ -1037,6 +1037,14 @@ impl KeyboardHandler {
         {
             return Some(TabStop::Tree);
         }
+        // プレビュー（#1362）。フォーカスはホスト自身とは限らず、本文の EDIT 子や検索の入力欄に
+        // ある——アドレスバーの COMBOBOX と同じで、当たり判定は子まで見ないと「どこでもない」に
+        // 落ちて巡回が先頭へ飛ぶ。判定はホストが持つ（`focus_kind`）。
+        if let Some(host) = &state.ui.ui_components.preview_host
+            && host.focus_kind(focus_hwnd).is_some()
+        {
+            return Some(TabStop::Preview);
+        }
         state
             .ui
             .pane_manager
@@ -1086,6 +1094,16 @@ impl KeyboardHandler {
             TabStop::Tree => {
                 if let Some(tv) = &state.ui.tree_view_state.view {
                     tv.set_focus();
+                }
+            }
+            TabStop::Preview => {
+                // ホストへ移すだけでよい。本文を映しているときは `WM_SETFOCUS` が EDIT へ
+                // 送り直す（`preview_host`）ので、ここで内容ごとに行き先を分けない。
+                if let Some(host) = &state.ui.ui_components.preview_host {
+                    unsafe {
+                        use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+                        let _ = SetFocus(Some(host.hwnd()));
+                    }
                 }
             }
             TabStop::Pane(index) => {
@@ -1238,6 +1256,11 @@ enum TabStop {
     Tree,
     /// `index` 番目のペインのコンテンツビュー（一覧、`home://` 表示中はホーム）。
     Pane(usize),
+    /// プレビューペイン（#1362）。表示中だけ並びに入る。
+    ///
+    /// 本文を映しているときはホストが `WM_SETFOCUS` を本文の EDIT へ送るので、着いた先で
+    /// そのままスクロール・選択・`/` 検索ができる。
+    Preview,
 }
 
 /// いま巡回に参加している立ち寄り先の並び（#827 / #1532）。
@@ -1258,6 +1281,7 @@ impl TabCycle {
             state.ui.ui_components.toolbar.is_some() && state.ui.layout_state.show_toolbar,
             state.ui.layout_state.show_tree_view && state.ui.tree_view_state.view.is_some(),
             state.ui.pane_manager.panes.len(),
+            state.ui.layout_state.preview_visible && state.ui.ui_components.preview_host.is_some(),
         )
     }
 
@@ -1266,8 +1290,9 @@ impl TabCycle {
         has_command_bar: bool,
         has_tree: bool,
         pane_count: usize,
+        has_preview: bool,
     ) -> Self {
-        let mut stops = Vec::with_capacity(pane_count + 3);
+        let mut stops = Vec::with_capacity(pane_count + 4);
         if has_address_bar {
             stops.push(TabStop::AddressBar);
         }
@@ -1278,6 +1303,11 @@ impl TabCycle {
             stops.push(TabStop::Tree);
         }
         stops.extend((0..pane_count).map(TabStop::Pane));
+        // プレビューは画面のいちばん右なので並びの末尾（#1362）。非表示なら抜けるだけで、
+        // 「プレビューが無いとき用の分岐」は要らない。
+        if has_preview {
+            stops.push(TabStop::Preview);
+        }
         Self(stops)
     }
 
@@ -1427,9 +1457,14 @@ mod tests {
     /// どちらも既存挙動の非回帰になっている。
     #[test]
     fn tab_walks_every_stop_in_reading_order_and_wraps_both_ways() {
-        use TabStop::{AddressBar, CommandBar, Pane, Tree};
+        use TabStop::{AddressBar, CommandBar, Pane, Preview, Tree};
 
         let cases: &[&[TabStop]] = &[
+            // プレビュー（#1362）は画面のいちばん右なので並びの末尾。
+            &[AddressBar, CommandBar, Tree, Pane(0), Pane(1), Preview],
+            &[AddressBar, CommandBar, Tree, Pane(0), Preview],
+            &[AddressBar, Pane(0), Preview],
+            &[Pane(0), Preview],
             &[AddressBar, CommandBar, Tree, Pane(0), Pane(1)],
             &[AddressBar, CommandBar, Tree, Pane(0)],
             &[AddressBar, CommandBar, Pane(0), Pane(1)],
@@ -1452,6 +1487,7 @@ mod tests {
                 order.contains(&CommandBar),
                 order.contains(&Tree),
                 order.iter().filter(|s| matches!(s, Pane(_))).count(),
+                order.contains(&Preview),
             );
             let n = order.len();
             for (i, stop) in order.iter().enumerate() {
@@ -1480,19 +1516,22 @@ mod tests {
     fn an_unresolved_focus_starts_at_the_first_pane() {
         for ab in [true, false] {
             for (bar, tree) in [(true, true), (true, false), (false, true), (false, false)] {
-                let cycle = TabCycle::new(ab, bar, tree, 2);
-                let why = format!("ab={ab} bar={bar} tree={tree}");
-                assert_eq!(cycle.next(None), Some(TabStop::Pane(0)), "{why}");
-                assert_eq!(cycle.prev(None), Some(TabStop::Pane(0)), "{why}");
+                for preview in [true, false] {
+                    let cycle = TabCycle::new(ab, bar, tree, 2, preview);
+                    let why = format!("ab={ab} bar={bar} tree={tree} preview={preview}");
+                    assert_eq!(cycle.next(None), Some(TabStop::Pane(0)), "{why}");
+                    assert_eq!(cycle.prev(None), Some(TabStop::Pane(0)), "{why}");
+                }
             }
         }
         // 並びに含まれない立ち寄り先（畳んだツリー・閉じたペイン・未生成の帯）も同じ扱い。
-        let cycle = TabCycle::new(false, false, false, 2);
+        let cycle = TabCycle::new(false, false, false, 2, false);
         for absent in [
             TabStop::AddressBar,
             TabStop::CommandBar,
             TabStop::Tree,
             TabStop::Pane(9),
+            TabStop::Preview,
         ] {
             assert_eq!(
                 cycle.next(Some(absent)),
@@ -1510,7 +1549,7 @@ mod tests {
     /// 立ち寄り先が 1 つも無ければ行き先も無い。`step` の剰余がゼロ除算で落ちないこと。
     #[test]
     fn an_empty_cycle_has_nowhere_to_go() {
-        let cycle = TabCycle::new(false, false, false, 0);
+        let cycle = TabCycle::new(false, false, false, 0, false);
         assert_eq!(cycle.next(None), None);
         assert_eq!(cycle.next(Some(TabStop::Tree)), None);
         assert_eq!(cycle.prev(None), None);
@@ -1520,7 +1559,7 @@ mod tests {
     /// ペインが無ければ、帯とツリーだけで巡回が閉じる。
     #[test]
     fn without_panes_the_bars_and_the_tree_still_form_a_ring() {
-        let cycle = TabCycle::new(true, true, true, 0);
+        let cycle = TabCycle::new(true, true, true, 0, false);
         assert_eq!(
             cycle.next(Some(TabStop::AddressBar)),
             Some(TabStop::CommandBar)

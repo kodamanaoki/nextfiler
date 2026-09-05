@@ -343,6 +343,9 @@ impl MainWindow {
                 // 帯の上で回しても永久に届かない。カーソル下がタブバーのときだけ宛先を
                 // 振り替える（#1257）。他コントロールの経路はそのまま。
                 crate::presentation::components::tab_control::retarget_wheel(&mut message);
+                // プレビューペインも同じ理由でフォーカスを取らないことがある（画像を見ている間は
+                // 一覧にフォーカスが残る）。カーソル下がペインならそちらへ振り替える（#1362）。
+                crate::presentation::components::preview_host::retarget_wheel(&mut message);
                 let _ = TranslateMessage(&message);
                 DispatchMessageW(&message);
             }

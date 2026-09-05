@@ -23,7 +23,7 @@ NextFiler で使用できるキーボードショートカットの一覧です�
 | **Home** | すべてマーク / すべて解除 |
 | **Shift+Home** | マークを反転（`..` を除く全項目を各々反転） |
 | **G** | パターンでマーク。Omnibar にパターンを入力し、Enter で該当項目をマークする（既定は既存のマークを保持した加算）。`-D` / `-F` で種別を限定、`-U` で解除、`-!` で反転、`m/…/` で正規表現。入力欄には直前のパターンが復元される。登録済みプリセットは「プリセットでマーク」（メニュー / コマンドパレット）から呼び出す。詳細は[コマンド仕様](commands.md#パターンでマーク) |
-| **Tab** / **Shift+Tab** | フォーカスを循環切り替え（アドレスバー → コマンドバー → ツリービュー → Pane 0 → Pane 1 → アドレスバー）。`Shift+Tab` は逆回り。ツリービュー非表示時はツリービューを飛ばす。アドレスバーへ立ち寄るとパス編集モード（現在パスが全選択）になり、離れるとパンくず表示へ戻る。フィルター / コマンドパレット / 検索 / マークの各入力モード中だけは、`Tab` が呼び出し元のビューへ戻る。詳細は [commands.md § ペイン切り替え](commands.md#ペイン切り替え) 参照 |
+| **Tab** / **Shift+Tab** | フォーカスを循環切り替え（アドレスバー → コマンドバー → ツリービュー → Pane 0 → Pane 1 → プレビュー → アドレスバー）。`Shift+Tab` は逆回り。ツリービュー非表示時はツリービューを飛ばす（プレビューも同様に、閉じているときは並びから抜ける。#1362）。アドレスバーへ立ち寄るとパス編集モード（現在パスが全選択）になり、離れるとパンくず表示へ戻る。フィルター / コマンドパレット / 検索 / マークの各入力モード中だけは、`Tab` が呼び出し元のビューへ戻る。詳細は [commands.md § ペイン切り替え](commands.md#ペイン切り替え) 参照 |
 | **L** | 指定場所へ移動 (Go to Location) |
 | **Shift+L** | 登録フォルダーダイアログを開く |
 | **Escape** | 終了確認ダイアログを表示し、「はい」で終了する。ただし各モード（パス編集 / 即時フィルター / 検索 / コマンドパレット / マーク）・ドラッグ＆ドロップ・矩形選択が進行中のときは、それを解除するだけで確認は出ない。詳細は [commands.md § アプリ終了](commands.md#アプリ終了) 参照 |
@@ -268,6 +268,18 @@ FD / あふ系のマーク操作体系を芯として残す判断（#1379）に�
 - **/** / **:** / **S**（Omnibar 起動）と **Escape** は束縛テーブルを経由しない特殊段の扱いで、
   ツリーでもリストと同じように働く。**Ctrl** 併用のタブ操作と **Shift+Q** はフォーカスに
   依らず先に処理される。
+- **プレビューペイン（#1362）は独立したレーン。** `ActiveControl::Preview`（本文）と
+  `ActiveControl::PreviewFind`（検索の入力欄）の 2 つで、どちらも `should_handle_in_list_view()` を
+  引かない。したがって**一覧のキーは 1 つも奪わない**——本文の `Ctrl+C`（EDIT の既定動作）に
+  束縛は要らず、検索の `/` も一覧のフィルター起動とは別物として成立する。
+  - 本文で消費するのは `/`（検索を開く）と、帯が開いているときの `Escape` だけ。残りは
+    読み取り専用の EDIT の既定処理（選択・コピー・スクロール・`PageUp` / `Home` / `Ctrl+A`）へ渡す。
+  - 検索の入力欄は**グローバル段より手前**で打ち切る。通すと `Shift+Q` がクラウド管理ダイアログを
+    開いて語に `Q` を打てない（インラインリネームの `EDIT` を早期 return で守っているのと同じ理由）。
+    ここで消費するのは `Enter` / `Shift+Enter`（次 / 前の候補）と `Escape` / `Tab`（閉じる）だけ。
+  - 実装は [`src/presentation/keyboard/handlers/preview.rs`](../../../../src/presentation/keyboard/handlers/preview.rs)。
+    ホストへは私有メッセージ（`NFPV_*`）で伝えるため、`WM_COMMAND` の Command ID は増やさない
+    （フォーカスがプレビューにあるときしか意味を持たない操作なので、コマンドレジストリへは載せない）。
 - 実装: 転送判定は [`src/presentation/keyboard/key_mapping.rs`](../../../../src/presentation/keyboard/key_mapping.rs) の `should_handle_in_list_view()`、
   ツリー側ハンドラーは [`src/presentation/keyboard/handlers/tree_view.rs`](../../../../src/presentation/keyboard/handlers/tree_view.rs)、
   転送先での束縛の引き当ては [`src/presentation/keyboard/binding.rs`](../../../../src/presentation/keyboard/binding.rs) の `BINDINGS` と `command_for()`。

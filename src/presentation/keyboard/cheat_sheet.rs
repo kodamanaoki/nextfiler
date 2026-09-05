@@ -126,6 +126,10 @@ const NOTE_TREE: Option<&str> = Some("shortcut-scope-tree");
 const NOTE_ADDRESS_BAR: Option<&str> = Some("shortcut-scope-address-bar");
 /// 一覧をグループ表示している（#880）ときだけの注記。
 const NOTE_LIST_GROUP: Option<&str> = Some("shortcut-scope-list-group");
+/// プレビューペイン（本文）にフォーカスがあるときだけの注記（#1362）。
+const NOTE_PREVIEW: Option<&str> = Some("shortcut-scope-preview");
+/// プレビューの検索バーで入力しているときだけの注記（#1362）。
+const NOTE_PREVIEW_FIND: Option<&str> = Some("shortcut-scope-preview-find");
 
 /// 束縛テーブルに載らないキーの正典（#906）。
 ///
@@ -195,6 +199,22 @@ const SPECIAL_KEYS: &[SpecialKey] = &[
         "shortcut-special-group-expand",
         NOTE_LIST_GROUP,
         &[g(VK_RIGHT.0, false, false)],
+    ),
+    // プレビュー本文内検索（#1362）。`/` と `Enter` は上の行と同じ chord だが、効くフォーカスが
+    // 違う（あちらは一覧、こちらはプレビュー）ので別の行として出す——グループ表示の ←/→ と同じ扱い。
+    sk(
+        Category::View,
+        "/",
+        "shortcut-special-preview-find",
+        NOTE_PREVIEW,
+        &[g(KEY_SLASH, false, false)],
+    ),
+    sk(
+        Category::View,
+        "Enter / Shift+Enter",
+        "shortcut-special-preview-find-step",
+        NOTE_PREVIEW_FIND,
+        &[g(VK_RETURN.0, false, false), g(VK_RETURN.0, false, true)],
     ),
     // ---- その他（入力モード・ヘルプ）----
     sk(
