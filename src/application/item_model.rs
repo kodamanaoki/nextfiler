@@ -191,6 +191,13 @@ pub struct ItemRoles {
     /// **効くのは更新日時列だけ**で、作成日時列（#1500）や他の列には及ばない。列を持たない
     /// グリッド表示では出ない（適用先の列そのものが無い）。
     pub modified_color: Option<u32>,
+    /// **作成日時列**（#1500）の文字色の上書き（#1438）。`None` は他の列と同じ既定色。
+    /// 色は `0x00BB_GGRR`（Win32 `COLORREF` の生値）。
+    ///
+    /// 帯の色表そのものは [`modified_color`](Self::modified_color) と共用するが、**フィールドは
+    /// 分ける**。同じ行で更新日時と作成日時の帯が違うのは普通（作ってから何度も直したファイル）で、
+    /// 1 つのフィールドを共有すると後から入れたほうが前を消す。設定でも別々に切れる。
+    pub created_color: Option<u32>,
     /// 行に重ねるオーバーレイ/バッジのリスト（#887 拡張基盤）。既定は空。状態オーバーレイ（#479）・
     /// フォルダー比較マーク（#861）等の [`RowDecorator`] が記述子を積むと renderer が隅へ描く。
     pub overlays: Vec<RowOverlay>,
@@ -214,8 +221,8 @@ pub struct ItemRoles {
 /// 安定 ID（source index 等）をキーに事前計算した結果を参照するだけに留め、`decorate` 内で
 /// 同期 I/O や重い計算を行わないこと。
 pub trait RowDecorator: Send + Sync {
-    /// `item` に対応する `roles` の `text_color` / `modified_color` / `overlays` / `dimmed` を
-    /// 必要に応じて埋める。
+    /// `item` に対応する `roles` の `text_color` / `modified_color` / `created_color` /
+    /// `overlays` / `dimmed` を必要に応じて埋める。
     /// 何もしなければ既定の描画（単色・オーバーレイ無し・非薄表示）になる。可視行ごと・再描画ごとに
     /// 呼ばれるため軽量に保つこと（詳細はトレイトのドキュメント参照）。
     fn decorate(&self, item: &FileItem, roles: &mut ItemRoles);
@@ -1177,6 +1184,7 @@ pub fn file_item_roles(
         // 上書きする（#887 / #872）。
         text_color: None,
         modified_color: None,
+        created_color: None,
         overlays: Vec::new(),
         dimmed: false,
     }

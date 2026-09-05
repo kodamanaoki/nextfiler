@@ -1299,11 +1299,15 @@ fn draw_group_headers(
 
 /// 名前列以外のセルに使う文字色の上書き（`0x00BB_GGRR`）。`None` は行の既定色。
 ///
-/// 現在の上書きは更新日時列の経過時間色（#1416）だけ。**どの列がどのロールを使うかを決める
-/// 唯一の場所**にしてあるのは、描画側の `match` を増やすと「作成日時列にも同じ色が出る」
+/// 上書きがあるのは更新日時列の経過時間色（#1416）と作成日時列の経過時間色（#1438）だけ。
+/// **どの列がどのロールを使うかを決める唯一の場所**にしてあるのは、描画側の `match` を増やすと
 /// 「隣の列へ滲む」といった漏れが、CI を緑のまま通り抜けるため。
 ///
-/// 名前列は `ItemRoles::text_color`（#865 / #1372）を使う別経路で、ここは通らない
+/// 2 つの日時列は**帯の色表を共用するがロールは別**（`modified_color` / `created_color`）。
+/// 同じ行で更新と作成の帯が違うのは普通なので、片方のロールを両列へ配ると、設定で片方だけを
+/// 有効にしたときにもう片方の列まで色が付く。
+///
+/// 名前列は `ItemRoles::text_color`（#865 / #1372 / #1438）を使う別経路で、ここは通らない
 /// （名前列だけチェックボックス・アイコン・インラインリネームと絡むため描画そのものが別）。
 pub(super) fn cell_text_color(
     column: crate::presentation::itemviews::columns::ColumnId,
@@ -1311,6 +1315,9 @@ pub(super) fn cell_text_color(
 ) -> Option<u32> {
     if column == columns::MODIFIED {
         return roles.modified_color;
+    }
+    if column == columns::CREATED {
+        return roles.created_color;
     }
     None
 }
@@ -1374,9 +1381,11 @@ fn draw_rows(
                     color
                 }
             };
-            // デコレータ（#887）の `text_color`（拡張子別色分け #865）は**名前列だけ**に効かせる。
-            // 行全体へ広げると、サイズ・種類・更新日時まで色が付いて一覧が読みにくくなる。
-            // 更新日時列は別ロール（`modified_color` #1416）を持ち、[`cell_text_color`] が引く。
+            // デコレータ（#887）の `text_color`（拡張子別色分け #865・偽装名の警告 #1372・
+            // 属性の色分け #1438）は**名前列だけ**に効かせる。
+            // 行全体へ広げると、サイズ・種類・日時まで色が付いて一覧が読みにくくなる。
+            // 日時の 2 列は別ロール（`modified_color` #1416 / `created_color` #1438）を持ち、
+            // [`cell_text_color`] が引く。
             // 薄表示（`dimmed`）は逆に行の状態そのものなので、全列とグリフに一律で効く。
             let name_text = dim(roles.text_color.map(COLORREF).unwrap_or(default_text));
             let cell_text = dim(default_text);
@@ -1474,7 +1483,7 @@ fn draw_rows(
                         right: x + spec.width - CELL_PADDING,
                         bottom: row_y + row_h,
                     };
-                    // 更新日時列だけは経過時間の色（#1416）で描く。どの列がどの色を使うかは
+                    // 日時の 2 列は経過時間の色（#1416 / #1438）で描く。どの列がどの色を使うかは
                     // [`cell_text_color`] が 1 か所で決め、ここは毎セル入れ直すだけにする
                     // （色付きの列が増えても「戻し忘れて隣の列へ滲む」形の欠陥が作れない）。
                     SetTextColor(
@@ -2475,6 +2484,48 @@ mod tests {
             cell_text_color(columns::MODIFIED, &ItemRoles::default()),
             None
         );
+    }
+
+    #[test]
+    fn the_two_date_columns_do_not_cross_their_age_colors() {
+        // #1438: 作成日時列は `created_color`、更新日時列は `modified_color`。同じ帯の色表を
+        // 共用するぶん、ロールを取り違えても**同じ設定なら同じ色が出て気付けない**——
+        // 片方だけ有効にした行（もう片方が `None`）で測る。
+        use crate::application::item_model::ItemRoles;
+        use crate::presentation::itemviews::columns;
+
+        const MODIFIED_AGE: u32 = 0x0000_00FF;
+        const CREATED_AGE: u32 = 0x0000_FF00;
+
+        let only_created = ItemRoles {
+            text_color: Some(0x00FF_0000),
+            created_color: Some(CREATED_AGE),
+            ..Default::default()
+        };
+        assert_eq!(
+            cell_text_color(columns::CREATED, &only_created),
+            Some(CREATED_AGE)
+        );
+        for id in columns::all_columns().filter(|id| *id != columns::CREATED) {
+            assert_eq!(
+                cell_text_color(id, &only_created),
+                None,
+                "{} 列にも作成日時の経過時間色が乗っている",
+                id.as_str()
+            );
+        }
+
+        // 両方持つ行では、列ごとにそれぞれのロールが出る（片方がもう片方を上書きしない）。
+        let both = ItemRoles {
+            modified_color: Some(MODIFIED_AGE),
+            created_color: Some(CREATED_AGE),
+            ..Default::default()
+        };
+        assert_eq!(
+            cell_text_color(columns::MODIFIED, &both),
+            Some(MODIFIED_AGE)
+        );
+        assert_eq!(cell_text_color(columns::CREATED, &both), Some(CREATED_AGE));
     }
 
     #[test]

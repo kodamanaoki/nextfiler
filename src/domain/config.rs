@@ -898,6 +898,40 @@ impl AppConfig {
             .unwrap_or(&EMPTY)
     }
 
+    /// 属性による名前の色分けを行うか（#1438）。**未設定は無効**（オプトイン）。
+    ///
+    /// [`file_colors_enabled`](Self::file_colors_enabled) から独立に効く。切っても拡張子別の
+    /// 色分けは残り、逆に拡張子別を切っても属性色は出る（`dim_hidden` と同じ独立性）。
+    pub fn attribute_colors_enabled(&self) -> bool {
+        self.file_colors
+            .as_ref()
+            .and_then(|c| c.attribute_colors)
+            .unwrap_or(false)
+    }
+
+    /// 属性による色分けの規則（#1438）。**並びが評価順**。未設定なら空を返す。
+    ///
+    /// `None`＝「書いていない」で内蔵既定の規則を使い、`Some(&[])`＝「空の表を書いた」で
+    /// 規則が 1 つも無い。**両者を潰さない**のは、空の表を書いた利用者に既定の規則が
+    /// 戻ってくるのが説明の付かない挙動だから。既定を混ぜるかどうかの判断は読み手
+    /// （`FileColorTable::build`）が行う。
+    pub fn attribute_color_rules(&self) -> Option<&[AttributeRuleConfig]> {
+        self.file_colors
+            .as_ref()
+            .and_then(|c| c.attribute_rules.as_deref())
+    }
+
+    /// 作成日時列にも経過時間の色分けを行うか（#1438）。**未設定は無効**（オプトイン）。
+    ///
+    /// [`modified_age_colors_enabled`](Self::modified_age_colors_enabled) とは独立に効く。
+    /// 色表（`age_light` / `age_dark`）は両者で共用する。
+    pub fn created_age_colors_enabled(&self) -> bool {
+        self.file_colors
+            .as_ref()
+            .and_then(|c| c.created_age_colors)
+            .unwrap_or(false)
+    }
+
     /// 登録済みビューアーのコマンドライン前置き（#855）。未登録なら `None`。
     ///
     /// #1384 以降は [`viewer_rules`](Self::viewer_rules) のどれにも一致しなかったときの
@@ -1506,6 +1540,53 @@ pub struct FileColorConfig {
     /// 経過時間の帯ごとの色をダークテーマで上書きする。形式は [`age_light`](Self::age_light) と同じ。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub age_dark: Option<BTreeMap<String, String>>,
+    /// 属性（読み取り専用・システム等）による名前の色分けを行うか（#1438）。`None`/未設定は
+    /// **無効**（オプトイン）。
+    ///
+    /// [`age_colors`](Self::age_colors) と同じく既定を無効にしてあるが、理由は別。こちらは
+    /// **名前列で拡張子グループの色を上書きする**ので、既定で入れると「この色は種別を表す」
+    /// という既存の読み方が黙って変わる。切り替えたのが利用者自身なら、色の意味が増えた
+    /// ことを知っている。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attribute_colors: Option<bool>,
+    /// 属性による色分けの規則（#1438）。**並びが評価順**で、最初に当たった規則の色を使う。
+    ///
+    /// **書いたら内蔵既定を丸ごと置き換える**（1 行だけ足すことはできない）。順序が意味を
+    /// 持つ表なので、内蔵既定へ継ぎ足す形にすると「足した行がどこへ入るか」を利用者が
+    /// 決められない——`[[open_rules]]` が並びをそのまま評価順にしているのと同じ判断。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attribute_rules: Option<Vec<AttributeRuleConfig>>,
+    /// **作成日時列**にも経過時間の色分け（#1416 の帯）を行うか（#1438）。`None`/未設定は
+    /// **無効**（オプトイン）。
+    ///
+    /// 色は [`age_light`](Self::age_light) / [`age_dark`](Self::age_dark) を更新日時列と
+    /// **共用する**。帯の色は「新しい＝暖色・古い＝寒色」という 1 つの意味を表すもので、
+    /// 列ごとに別の色表を持たせると同じ帯が列によって違う色になり、その意味が崩れる。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_age_colors: Option<bool>,
+}
+
+/// 属性による色分けの規則 1 行（#1438）。`[[file_colors.attribute_rules]]`。
+///
+/// **属性名も色も文字列で持つ**のは [`FileColorConfig`] と同じ理由——未知の属性名や壊れた色を
+/// 1 行書いただけで `AppConfig` 全体のデシリアライズが失敗し、設定がまるごと既定へ戻るのを
+/// 避けるため。解釈できない行は読み手（`FileColorTable::build`）が**その行だけ**捨てる。
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+pub struct AttributeRuleConfig {
+    /// 対象の属性名。`readonly` / `hidden` / `system` / `archive` / `compressed` / `encrypted`
+    /// （`FileAttrKind::as_str` の綴り）。欠けている行・未知の綴りの行は捨てる。
+    ///
+    /// **`archive` は「アーカイブ属性」**（`FILE_ATTRIBUTE_ARCHIVE`）であって、
+    /// [`FileColorConfig::light`] のキーに書く `archive`（書庫グループ）とは別物。両者は
+    /// 別のマップに属するのでキーとしては衝突しないが、同じ綴りが 2 つの意味を持つ。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attr: Option<String>,
+    /// ライトテーマで使う色（`"#RRGGBB"`）。`None` は内蔵既定の属性色。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub light: Option<String>,
+    /// ダークテーマで使う色。形式は [`light`](Self::light) と同じ。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dark: Option<String>,
 }
 
 /// アイテム状態オーバーレイ（#479）。`[overlays]` セクション。
@@ -4576,6 +4657,13 @@ auto_fit = true
                     "older".to_string(),
                     "#A8B0BE".to_string(),
                 )])),
+                attribute_colors: Some(true),
+                attribute_rules: Some(vec![AttributeRuleConfig {
+                    attr: Some("readonly".to_string()),
+                    light: Some("#467800".to_string()),
+                    dark: None,
+                }]),
+                created_age_colors: Some(true),
             }),
             ..Default::default()
         };
@@ -4583,6 +4671,10 @@ auto_fit = true
         assert!(toml_str.contains("[file_colors]"), "{toml_str}");
         assert!(toml_str.contains("[file_colors.light]"), "{toml_str}");
         assert!(toml_str.contains("[file_colors.age_light]"), "{toml_str}");
+        assert!(
+            toml_str.contains("[[file_colors.attribute_rules]]"),
+            "{toml_str}"
+        );
         let parsed: AppConfig = toml::from_str(&toml_str).expect("deserialize");
         assert_eq!(parsed.file_colors, config.file_colors);
         assert!(!parsed.file_colors_enabled());
@@ -4623,6 +4715,34 @@ auto_fit = true
                 .get("day")
                 .is_none()
         );
+        // 属性の色分けと作成日時の色分け（#1438）も同じセクションを往復する。
+        assert!(parsed.attribute_colors_enabled());
+        assert!(parsed.created_age_colors_enabled());
+        let rules = parsed
+            .attribute_color_rules()
+            .expect("規則が往復していない");
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].attr.as_deref(), Some("readonly"));
+        assert_eq!(rules[0].light.as_deref(), Some("#467800"));
+        assert_eq!(rules[0].dark, None);
+    }
+
+    #[test]
+    fn attribute_and_created_age_colors_are_opt_in() {
+        // #1438: どちらも未設定は無効。規則は「書いていない」と「空の表を書いた」を潰さない。
+        let config = AppConfig::default();
+        assert!(!config.attribute_colors_enabled());
+        assert!(!config.created_age_colors_enabled());
+        assert!(config.attribute_color_rules().is_none());
+
+        let empty = AppConfig {
+            file_colors: Some(FileColorConfig {
+                attribute_rules: Some(Vec::new()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(empty.attribute_color_rules(), Some(&[][..]));
     }
 
     /// #1416: 経過時間の色分けは**オプトイン**。キーが無い config でも、`[file_colors]` の
