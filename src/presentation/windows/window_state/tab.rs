@@ -232,14 +232,18 @@ impl Tab {
         self.sort_generation = self.sort_generation.wrapping_add(1);
     }
 
+    /// タブに出す名前。
+    ///
+    /// 双方向制御文字は `<U+202E>` の綴りへ開く（#1987）。タブ帯は名前が数個並ぶだけの狭い
+    /// 面なので、1 枚の名前が反転すると**隣のタブの文字まで巻き込んで**並びが崩れる。
+    /// 移動先の判断に使うのは `navigator` が持つパスであってこの文字列ではないため、
+    /// 開いても行き先は変わらない。
     pub fn get_name(&self) -> String {
         // ホーム/セクションノード（#656）はツリーと同じ固定ローカライズ名を使う
         // （シェルの表示名だとホームがユーザー名になり不一致になる）。
-        if let Some(name) =
+        let raw =
             crate::presentation::utils::section_display_name(self.navigator.get_current_path())
-        {
-            return name;
-        }
-        self.navigator.get_display_name()
+                .unwrap_or_else(|| self.navigator.get_display_name());
+        crate::domain::suspicious_name::display_safe(&raw).into_owned()
     }
 }

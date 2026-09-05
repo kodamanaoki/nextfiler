@@ -288,9 +288,11 @@ impl PreviewController {
         } else {
             // 対象なし → 現在フォルダー: 名前＋種類＋項目数（`..` を除く）。
             let current = pane.get_current_path().clone();
-            let title = current
-                .file_name()
-                .unwrap_or_else(|| current.to_string_lossy().to_string());
+            let title = safe_title(
+                current
+                    .file_name()
+                    .unwrap_or_else(|| current.to_string_lossy().to_string()),
+            );
             let item_count = Self::current_folder_item_count(pane);
             let current_pb = std::path::PathBuf::from(current.to_string_lossy().to_string());
             let icon_path = (!Self::path_is_virtual(&current_pb)).then_some(current_pb);
@@ -325,7 +327,7 @@ impl PreviewController {
             ),
         ];
         PreviewDetails {
-            title: item.name.clone(),
+            title: safe_title(item.name.clone()),
             rows,
         }
     }
@@ -709,16 +711,45 @@ impl PreviewController {
         let icon_path = (!m.is_virtual).then(|| m.path.clone());
         PreviewContent::Meta {
             icon_path,
-            title: m.display_name,
+            title: safe_title(m.display_name),
             lines,
         }
     }
+}
+
+/// プレビューの**見出し**に出す名前を無害化する（#1987）。
+///
+/// 効かせるのは見出しだけで、[`PreviewContent::Text`] の本文には通さない。あちらはファイルの
+/// 中身で、正当な右横書きの文書が双方向制御文字を持っている——本文まで開くと `<U+202B>` が
+/// 散らばった読めない塊になる。`text_draw::draw_text` へ一律に仕込めない理由がここにある。
+///
+/// 呼ばれるのは選択が変わったときだけなので、確保の有無は測るまでもない。
+fn safe_title(name: String) -> String {
+    crate::domain::suspicious_name::display_safe(&name).into_owned()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::presentation::windows::window_state::DirectoryListingController;
+
+    /// #1987: 詳細ストリップの見出し（ファイル名）で双方向制御文字を開く。
+    ///
+    /// 本文（[`PreviewContent::Text`]）には通さない。あちらはファイルの中身で、正当な
+    /// 右横書きの文書が双方向制御文字を持っている——見出しと本文を同じ関数で塗ると、
+    /// アラビア語やヘブライ語の文書が `<U+202B>` の散らばった塊になる。
+    #[test]
+    fn the_preview_heading_opens_bidi_controls() {
+        let details = PreviewController::build_details(&crate::domain::file_system::FileItem::new(
+            "photo\u{202E}gnp.exe".to_string(),
+            std::path::PathBuf::from("photo\u{202E}gnp.exe"),
+            crate::domain::file_system::FileType::File,
+            1,
+            None,
+            0,
+        ));
+        assert_eq!(details.title, "photo<U+202E>gnp.exe");
+    }
     use crate::presentation::windows::window_state::pane_test_support::{
         attach_mock_list_view, create_test_state, mk_item, push_second_pane,
     };

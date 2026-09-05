@@ -11,6 +11,7 @@
 use crate::application::navigator::ancestor_chain;
 use crate::application::tag_manager::TagManager;
 use crate::domain::file_system::FileItem;
+use crate::domain::suspicious_name::display_safe;
 use crate::domain::tag::TagId;
 use crate::domain::virtual_path::VirtualPath;
 use crate::infrastructure::tag_aggregate_filesystem::tag_display_name;
@@ -34,7 +35,17 @@ pub struct BreadcrumbSegment {
 /// `PathBuf::file_name()` が `None` を返し、疑似ルート（`onedrive-root://` 等）は
 /// `"onedrive-root:"` のような内部表現が漏れる。どちらも `address_bar_path()` 側が
 /// フレンドリ名を持っている。
+///
+/// 双方向制御文字は `<U+202E>` の綴りへ開く（#1987）。パンくずは末尾セグメントが今いる
+/// フォルダー名そのもので、`資料\u{202E}` のような名前は帯の中の並びまで反転させる。
+/// ローカライズ名や `address_bar_path()` を通る枝も同じ関数を通す——**どこを通って
+/// できたラベルでも画面に出る前に 1 回**、が抜けを作らない形。
 pub fn segment_label(segment: &VirtualPath) -> String {
+    display_safe(&raw_segment_label(segment)).into_owned()
+}
+
+/// [`segment_label`] の決定規則そのもの（無害化の前）。
+fn raw_segment_label(segment: &VirtualPath) -> String {
     // セクション見出し（pinned:// / drives:// / cloud://）とホームはレジストリの
     // ローカライズ名を単一ソースとする（#664）。
     if let Some(name) = section_display_name(segment) {
@@ -143,7 +154,8 @@ pub fn flyout_children(parent: &VirtualPath, dirs: &[FileItem], limit: usize) ->
             let label = if dir.name.trim().is_empty() {
                 segment_label(&target)
             } else {
-                dir.name.clone()
+                // 列挙が付けた名前はここが唯一の表示口なので、ここで無害化する（#1987）。
+                display_safe(&dir.name).into_owned()
             };
             FlyoutEntry { label, target }
         })
@@ -277,6 +289,23 @@ mod tests {
             None,
             0,
         )
+    }
+
+    /// #1987: 帯のラベルとフライアウトの項目名で双方向制御文字を開く。
+    ///
+    /// パンくずは 1 本の帯にセグメントが横並びになる面なので、1 つが反転すると隣の
+    /// セグメントまで巻き込んで並びが崩れる。移動先は `target`（`VirtualPath`）が持っていて
+    /// ラベルではないので、開いても行き先は変わらない——それも併せて見る。
+    #[test]
+    fn bidi_controls_are_opened_in_labels_but_not_in_targets() {
+        let path = VirtualPath::from_string("C:\\Users\\資料\u{202E}");
+        assert_eq!(segment_label(&path), "資料<U+202E>");
+
+        let parent = VirtualPath::from_string(r"C:\Users");
+        let dirs = [dir("資料\u{202E}", "C:\\Users\\資料\u{202E}")];
+        let children = flyout_children(&parent, &dirs, FLYOUT_ITEM_LIMIT);
+        assert_eq!(children.entries[0].label, "資料<U+202E>");
+        assert_eq!(children.entries[0].target, path, "移動先まで開いている");
     }
 
     #[test]

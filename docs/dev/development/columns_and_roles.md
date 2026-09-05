@@ -179,6 +179,14 @@ renderer は `effective_cell_text()` が引き分ける汎用実装のため**�
   既定パレット。List/Grid 双方の renderer が尊重する。
 - `overlays: Vec<RowOverlay>` — アイコン枠の隅へ重ねるバッジのリスト。既定は空。
 
+> **`ItemRoles::name` は「表示用の文字列」ではなく実名**（#1987）。この値はインラインリネームの
+> 原本（`state.inline.original`）・即時フィルターの照合対象（`MarkPatternSpec::matches`）・
+> D&D の判定材料を兼ねている。表示の都合で加工したくなったら——双方向制御文字の可視化が
+> まさにそれ——**装飾器ではなく描く直前で行う**（`item_list_view::display_name`）。ここへ
+> 引き上げると F2 で開いた名前をそのまま確定した瞬間にファイルが別名になり、フィルターは
+> 画面に無い綴りで照合する。門番は `item_model.rs` の
+> `roles_keep_the_real_name_even_when_it_carries_bidi_controls`。
+
 既定（無装飾）では現行描画と**完全に一致**する（回帰なし）。装飾は `RowDecorator` が後付けで解決する:
 
 ```rust

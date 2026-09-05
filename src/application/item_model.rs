@@ -1322,6 +1322,22 @@ mod tests {
         ))
     }
 
+    /// #1987 の門番: [`ItemRoles::name`] は**実名のまま**でなければならない。
+    ///
+    /// 双方向制御文字の無害化は表示の直前
+    /// （`presentation::itemviews::item_list_view::display_name`）でだけ効かせる。ここへ
+    /// 引き上げると 3 つ同時に壊れる——F2 が `roles.name` を `EDIT` の初期値と
+    /// `state.inline.original` にするので**確定した瞬間にファイルが別名になり**、
+    /// 即時フィルターは画面に無い綴りで照合し、D&D の判定材料も実体と食い違う。
+    ///
+    /// 「表示が直ったのだから元から直そう」は自然な一手なので、ここで赤くする。
+    #[test]
+    fn roles_keep_the_real_name_even_when_it_carries_bidi_controls() {
+        let raw = "photo\u{202E}gnp.exe";
+        let roles = file_item_roles(&item(raw, FileType::File, 1, 0), 0, false, false, false);
+        assert_eq!(roles.name, raw);
+    }
+
     /// 全ソートロール。ロールを増やしたらここへ足す——[`all_sort_roles_is_exhaustive`] の
     /// 網羅 `match` と件数比較が対で、更新し忘れをコンパイルエラーとテスト失敗の順に赤くする。
     const ALL_SORT_ROLES: &[SortRole] = &[
@@ -2433,6 +2449,27 @@ mod tests {
         // 大文字小文字無視・部分一致。
         model.set_filter(Some("ME"));
         assert_eq!(names(&model), vec!["README.md"]);
+    }
+
+    /// #1987: 即時フィルターが照合するのは**実名**で、表示用に開いた綴りではない。
+    ///
+    /// 無害化を `ItemRoles` やモデルへ引き上げると、画面に見えている `<U+202E>` は当たるのに
+    /// 実名の一部で絞れなくなる——「見えているとおりに打つと出る」の意味が入れ替わる。
+    #[test]
+    fn filter_matches_the_real_name_not_the_displayed_spelling() {
+        let mut items = vec![
+            item("photo\u{202E}gnp.exe", FileType::File, 0, 0),
+            item("notes.txt", FileType::File, 0, 0),
+        ];
+        sort_in_display_order(&mut items);
+        let mut model = FileItemModel::new(items);
+
+        // 実名の一部で当たる。
+        model.set_filter(Some("gnp"));
+        assert_eq!(model.count(), 1);
+        // 表示用の綴りでは当たらない（実名には存在しない文字列）。
+        model.set_filter(Some("U+202E"));
+        assert_eq!(model.count(), 0);
     }
 
     #[test]

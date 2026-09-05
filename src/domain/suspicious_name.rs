@@ -151,6 +151,45 @@ fn is_bidi_control(c: char) -> bool {
     matches!(c, '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
 }
 
+/// 表示専用に、双方向制御文字を `<U+202E>` のような見える綴りへ置き換える（#1987）。
+///
+/// 制御文字を含まない名前——ほぼすべて——は借用のまま返るので、可視行ごと・再描画ごとに
+/// 呼んでも確保は起きない。
+///
+/// # 「実名」へ流してはいけない
+///
+/// 戻り値は**画面へ出す文字列**であって名前ではない。インラインリネームの原本
+/// （`state.inline.original`）・即時フィルターの照合対象・D&D の判定材料へ混ぜると、
+/// F2 で開いた名前をそのまま確定した瞬間にファイルが `photo<U+202E>gnp.exe` という
+/// 別名になる。#1372 が色分けだけで止めたのはこれが理由で、無害化は**描く直前**にだけ効かせる。
+///
+/// # なぜ省略名（`<RLO>`）ではないか
+///
+/// 12 文字の標準略号のうち `U+202C` は **`PDF`**（Pop Directional Formatting）で、
+/// ファイル一覧に `photo<PDF>gnp.exe` と出す。拡張子の偽装を伝えるための表示が
+/// 別の拡張子を騙る形になるため、綴りは符号位置へ統一する。
+///
+/// # なぜ除去ではないか
+///
+/// 落とすと表示名と実名が黙って食い違い、「見えているとおりの名前」を打ち込んだ利用者が
+/// 存在しないファイルを探すことになる。埋まっているものは埋まっていると見せる。
+pub fn display_safe(name: &str) -> Cow<'_, str> {
+    if !name.chars().any(is_bidi_control) {
+        return Cow::Borrowed(name);
+    }
+    let mut out = String::with_capacity(name.len());
+    for c in name.chars() {
+        if is_bidi_control(c) {
+            // `{:04X}` は U+10000 以上でも桁を切らない（最小幅の指定）。Bidi_Control は
+            // すべて BMP だが、書式の性質としてここへ依存を作らない。
+            out.push_str(&format!("<U+{:04X}>", c as u32));
+        } else {
+            out.push(c);
+        }
+    }
+    Cow::Owned(out)
+}
+
 /// `name` を「最終拡張子より前」と「最終拡張子」へ割る。拡張子が無ければ `None`。
 ///
 /// `.gitignore`（先頭のドット＝拡張子ではない）と `foo.`（空の拡張子）はどちらも `None`。
@@ -238,6 +277,60 @@ mod tests {
                 c as u32
             );
         }
+    }
+
+    #[test]
+    fn display_safe_opens_every_bidi_control() {
+        // 検出（`suspicion`）と無害化（`display_safe`）が同じ 12 文字を見ていること。片方だけに
+        // 語を足すと「警告色は付くのに反転したまま」「開かれるのに無警告」のどちらかになる。
+        for c in [
+            '\u{061C}', '\u{200E}', '\u{200F}', '\u{202A}', '\u{202B}', '\u{202C}', '\u{202D}',
+            '\u{202E}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
+        ] {
+            let name = format!("photo{c}gnp.exe");
+            let safe = display_safe(&name);
+            assert!(
+                !safe.chars().any(is_bidi_control),
+                "U+{:04X} が残っている",
+                c as u32
+            );
+            assert!(
+                safe.contains(&format!("<U+{:04X}>", c as u32)),
+                "U+{:04X} の綴りが出ていない: {safe}",
+                c as u32
+            );
+        }
+    }
+
+    #[test]
+    fn display_safe_keeps_the_rest_of_the_name_in_place() {
+        // 開くのは制御文字だけ。前後の文字と**実際の拡張子**がそのまま並んで見えることが
+        // この機能の目的（実体 `photo\u{202E}gnp.exe` が `photoexe.png` に化けるのを止める）。
+        assert_eq!(display_safe("photo\u{202E}gnp.exe"), "photo<U+202E>gnp.exe");
+        assert_eq!(display_safe("資料\u{202E}"), "資料<U+202E>");
+        // 1 つの名前に複数入っていても全部開く。
+        assert_eq!(display_safe("\u{202B}a\u{202C}b"), "<U+202B>a<U+202C>b");
+    }
+
+    #[test]
+    fn display_safe_does_not_allocate_for_ordinary_names() {
+        // 可視行ごと・再描画ごとに呼ぶ（`item_list_view::display_name`）。ほぼすべての名前が
+        // 通る枝で確保すると、そのまま `WM_PAINT` の代償になる。
+        for name in ["報告書.pdf", "写真📷.jpg", "a\u{200B}b.txt", ""] {
+            assert!(
+                matches!(display_safe(name), Cow::Borrowed(_)),
+                "{name} で確保している"
+            );
+        }
+    }
+
+    #[test]
+    fn display_safe_does_not_spell_a_control_as_a_file_extension() {
+        // Unicode の標準略号では U+202C が `PDF`（Pop Directional Formatting）で、一覧に
+        // `photo<PDF>gnp.exe` と出る。拡張子の偽装を伝える表示が別の拡張子を騙るので、
+        // 綴りは符号位置へ統一してある。
+        let safe = display_safe("photo\u{202C}gnp.exe");
+        assert!(!safe.contains("PDF"), "{safe} が拡張子らしい語を含む");
     }
 
     #[test]
