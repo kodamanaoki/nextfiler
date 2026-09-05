@@ -395,6 +395,13 @@ pub struct AppConfig {
     /// 知らせて何もしない）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user_commands: Option<Vec<UserCommandConfig>>,
+    /// ユーザー定義外部コマンド全体に掛かる設定（#1345）。セクションごと無い旧 config は
+    /// 既定として扱う。
+    ///
+    /// **登録の配列（`user_commands`）とは別のセクションにする。** `[[user_commands]]` は
+    /// 配列なので、登録によらず全体に掛かる値を置く場所が無い。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_command: Option<UserCommandOptionsConfig>,
     /// 拡張子別の色分け表示（#865）。セクションごと無い旧 config は既定（内蔵パレットで
     /// 色分け・隠しファイルは淡色）として扱う。
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -913,15 +920,15 @@ impl AppConfig {
     /// `E` が起動する前に確認ダイアログを出す対象件数の下限（#1490 / #1371）。
     /// `0` は「確認しない」。
     ///
-    /// 上限を [`MAX_EDITOR_CONFIRM_THRESHOLD`] でクランプするのは、負値や桁違いの値を
+    /// 上限を [`MAX_LAUNCH_CONFIRM_THRESHOLD`] でクランプするのは、負値や桁違いの値を
     /// 書かれてもこのキーだけで吸収するため（`AppConfig` 全体を既定へ落とさない）。
     pub fn editor_confirm_threshold(&self) -> usize {
         let raw = self
             .editor
             .as_ref()
             .and_then(|c| c.confirm_threshold)
-            .unwrap_or(DEFAULT_EDITOR_CONFIRM_THRESHOLD);
-        raw.clamp(0, MAX_EDITOR_CONFIRM_THRESHOLD) as usize
+            .unwrap_or(DEFAULT_LAUNCH_CONFIRM_THRESHOLD);
+        raw.clamp(0, MAX_LAUNCH_CONFIRM_THRESHOLD) as usize
     }
 
     /// ランチャーに出せるユーザー定義外部コマンド（#867）。登録順のまま返す。
@@ -936,6 +943,25 @@ impl AppConfig {
             .iter()
             .filter(|entry| entry.is_runnable())
             .collect()
+    }
+
+    /// ユーザーコマンドが起動する前に確認ダイアログを出す**起動回数**の下限
+    /// （#1345 / #1371）。`0` は「確認しない」。
+    ///
+    /// 数えるのが対象の件数ではなく**起動回数**なのは、この関門が守るのが「N 個のプロセスが
+    /// 一斉に立ち上がる」事故だからである。`$MF`（1 プロセスへ N 引数）は件数が伸びても
+    /// プロセスは 1 つで、事故の形が別——そちらへ関門を掛けるかは #1371 で「趣旨が違うので
+    /// 別 Issue」と判断済みなので、ここでは掛けない。
+    ///
+    /// 上限を [`MAX_LAUNCH_CONFIRM_THRESHOLD`] でクランプするのは `[editor]` と同じ理由
+    /// （負値や桁違いの値をこのキーだけで吸収し、`AppConfig` 全体を既定へ落とさない）。
+    pub fn user_command_confirm_threshold(&self) -> usize {
+        let raw = self
+            .user_command
+            .as_ref()
+            .and_then(|c| c.confirm_threshold)
+            .unwrap_or(DEFAULT_LAUNCH_CONFIRM_THRESHOLD);
+        raw.clamp(0, MAX_LAUNCH_CONFIRM_THRESHOLD) as usize
     }
 
     /// 圧縮ダイアログの初期選択に使う形式（#866）。未設定・未知の値は既定（ZIP）へ倒す。
@@ -1467,15 +1493,19 @@ impl MigemoConfig {
     }
 }
 
-/// [`EditorConfig::confirm_threshold`] の既定値（件）。
+/// 起動前に確認を挟む件数の既定値（件）。
 ///
 /// 参考にした他ファイラーの閾値は As/R が 16 件、One Commander 3.108.0 が 10 件（#1371 の
 /// 下見）。既定を低いほうへ寄せるのは、この関門が守るのが**取り消せない外部起動**だから——
 /// 出過ぎる確認は `0` で消せるが、出なかった 30 プロセスは後から閉じるしかない。
-pub const DEFAULT_EDITOR_CONFIRM_THRESHOLD: i64 = 10;
-/// [`EditorConfig::confirm_threshold`] の上限（件）。これ以上は「実質確認しない」と同義なので、
+///
+/// **`[editor]`（#1490）と `[user_command]`（#1345）が同じ値を使う。** 守っているものが
+/// 同じ（一度に起こす外部プロセス）なので、片方だけ別の既定にすると「`E` では訊かれたのに
+/// ユーザーコマンドでは訊かれない」という説明の付かない差になる。
+pub const DEFAULT_LAUNCH_CONFIRM_THRESHOLD: i64 = 10;
+/// 起動前に確認を挟む件数の上限（件）。これ以上は「実質確認しない」と同義なので、
 /// 桁違いの値を書かれてもここで頭打ちにする。
-pub const MAX_EDITOR_CONFIRM_THRESHOLD: i64 = 100_000;
+pub const MAX_LAUNCH_CONFIRM_THRESHOLD: i64 = 100_000;
 
 /// [`PaneConfig::inactive_opacity`] の既定値（%）。
 pub const DEFAULT_INACTIVE_PANE_OPACITY: i64 = 80;
@@ -1698,13 +1728,28 @@ pub struct EditorConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub multiple: Option<String>,
     /// 対象がこの件数**以上**なら、起動する前に確認ダイアログを出す（#1371）。`None`/未設定は
-    /// 既定 [`DEFAULT_EDITOR_CONFIRM_THRESHOLD`]、`0` は「確認しない」。
+    /// 既定 [`DEFAULT_LAUNCH_CONFIRM_THRESHOLD`]、`0` は「確認しない」。
     ///
     /// 数えるのは**対象の件数**で、起こすプロセス数ではない。`"together"` の 1 プロセスでも、
     /// 500 件を渡してしまえば事故であることに変わりはない。
     ///
     /// 型が `usize` ではなく `i64`（＝TOML の整数そのもの）なのは、`-5` を書かれても
     /// このキーだけをクランプで吸収するため（[`PaneConfig::inactive_opacity`] と同じ理由）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirm_threshold: Option<i64>,
+}
+
+/// ユーザー定義外部コマンド全体に掛かる設定（#1345）。`[user_command]` セクション。
+///
+/// 登録ごとの設定は [`UserCommandConfig`]（`[[user_commands]]` の要素）が持つ。こちらは
+/// 「どの登録から起こしても同じように効く」ものだけを置く。
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+pub struct UserCommandOptionsConfig {
+    /// 起動がこの回数**以上**になるなら、起こす前に確認ダイアログを出す（#1345 / #1371）。
+    /// `None`/未設定は既定 [`DEFAULT_LAUNCH_CONFIRM_THRESHOLD`]、`0` は「確認しない」。
+    ///
+    /// 型が `usize` ではなく `i64`（＝TOML の整数そのもの）なのは `[editor]` と同じ理由で、
+    /// `-5` を書かれてもこのキーだけをクランプで吸収するため。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub confirm_threshold: Option<i64>,
 }
@@ -1929,6 +1974,15 @@ pub struct UserCommandConfig {
     /// 未知の綴りだけを落とす。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_menus: Option<Vec<String>>,
+    /// チェック項目 1 件ごとに 1 回ずつ起動する（#1345）。未設定・`false` は従来どおり
+    /// **1 回だけ**起動する（`$MF` は 1 プロセスへ全件を渡す）。
+    ///
+    /// 反復するのは**項目に紐づくマクロ**（`$F` / `$N` / `$MF`）を使っている登録だけである。
+    /// どのマクロも項目を指していない登録を N 回起動しても、どの起動もその項目と無関係で、
+    /// 同じプロセスが N 個並ぶだけになる。判定は
+    /// [`CommandMacro::is_per_item`](crate::domain::user_command::CommandMacro::is_per_item)。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub per_item: Option<bool>,
 }
 
 impl UserCommandConfig {
@@ -1965,6 +2019,15 @@ impl UserCommandConfig {
     /// パターンを打ち間違えただけで登録そのものがランチャーから消え、直す手掛かりが無くなる。
     pub fn patterns(&self) -> Option<&str> {
         Self::non_empty(self.patterns.as_deref())
+    }
+
+    /// チェック項目 1 件ごとに起動するか（#1345）。未設定は偽（＝#1345 以前の挙動）。
+    ///
+    /// **ここが真でも必ず反復するとは限らない。** 実際に割るかどうかは引数テンプレートが
+    /// 項目に紐づくマクロを使っているかで決まる（起動の判定側が見る）。ここが持つのは
+    /// 利用者が書いた値そのものである。
+    pub fn per_item(&self) -> bool {
+        self.per_item.unwrap_or(false)
     }
 
     /// ランチャーに出せる登録か（表示名と実行ファイルの両方がある）。
@@ -3698,7 +3761,7 @@ label = "旧ラベル"
         assert_eq!(config.editor_multiple(), EditorMultiple::Focused);
         assert_eq!(
             config.editor_confirm_threshold(),
-            DEFAULT_EDITOR_CONFIRM_THRESHOLD as usize
+            DEFAULT_LAUNCH_CONFIRM_THRESHOLD as usize
         );
     }
 
@@ -3786,15 +3849,15 @@ label = "旧ラベル"
             (
                 "未設定は既定",
                 None,
-                DEFAULT_EDITOR_CONFIRM_THRESHOLD as usize,
+                DEFAULT_LAUNCH_CONFIRM_THRESHOLD as usize,
             ),
             ("0 は確認しない", Some(0), 0),
             ("そのまま通る", Some(25), 25),
             ("負値は 0 へ（桁あふれさせない）", Some(-1), 0),
             (
                 "桁違いは上限で頭打ち",
-                Some(MAX_EDITOR_CONFIRM_THRESHOLD + 1),
-                MAX_EDITOR_CONFIRM_THRESHOLD as usize,
+                Some(MAX_LAUNCH_CONFIRM_THRESHOLD + 1),
+                MAX_LAUNCH_CONFIRM_THRESHOLD as usize,
             ),
         ];
 
@@ -3807,6 +3870,80 @@ label = "旧ラベル"
                 ..Default::default()
             };
             assert_eq!(config.editor_confirm_threshold(), expected, "{desc}");
+        }
+    }
+
+    /// ユーザーコマンドの確認閾値も読み出し側でクランプする（#1345）。
+    ///
+    /// `[editor]` と同じ定数を共有していても**アクセサは別**なので、片方のクランプを外しても
+    /// もう片方のテストは緑のままである。同じ表をこちらでも通す。
+    #[test]
+    fn user_command_confirm_threshold_is_clamped_on_read() {
+        // (説明, 保存されている値, 解決結果)
+        let cases: [(&str, Option<i64>, usize); 5] = [
+            (
+                "未設定は既定",
+                None,
+                DEFAULT_LAUNCH_CONFIRM_THRESHOLD as usize,
+            ),
+            ("0 は確認しない", Some(0), 0),
+            ("そのまま通る", Some(25), 25),
+            ("負値は 0 へ（桁あふれさせない）", Some(-1), 0),
+            (
+                "桁違いは上限で頭打ち",
+                Some(MAX_LAUNCH_CONFIRM_THRESHOLD + 1),
+                MAX_LAUNCH_CONFIRM_THRESHOLD as usize,
+            ),
+        ];
+
+        for (desc, stored, expected) in cases {
+            let config = AppConfig {
+                user_command: Some(UserCommandOptionsConfig {
+                    confirm_threshold: stored,
+                }),
+                ..Default::default()
+            };
+            assert_eq!(config.user_command_confirm_threshold(), expected, "{desc}");
+            assert_eq!(
+                roundtrip(config).user_command_confirm_threshold(),
+                expected,
+                "{desc}（TOML 往復後）"
+            );
+        }
+
+        // セクションごと無い旧 config も既定として読める。
+        assert_eq!(
+            AppConfig::default().user_command_confirm_threshold(),
+            DEFAULT_LAUNCH_CONFIRM_THRESHOLD as usize
+        );
+    }
+
+    /// `per_item` は未設定・`false` が「1 回だけ起動」で、TOML 往復でも変わらない（#1345）。
+    ///
+    /// 既定が**書かれていない状態と同じ**であることの番人。ここが真へ倒れると、設定を
+    /// 触っていない環境の登録が黙って N プロセスを起こすようになる。
+    #[test]
+    fn per_item_defaults_to_a_single_launch_and_survives_a_roundtrip() {
+        // (保存されている値, 解決結果)
+        let cases = [(None, false), (Some(false), false), (Some(true), true)];
+
+        for (stored, expected) in cases {
+            let config = AppConfig {
+                user_commands: Some(vec![UserCommandConfig {
+                    name: Some("ツール".to_string()),
+                    program: Some("tool.exe".to_string()),
+                    per_item: stored,
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            };
+            let read = |config: &AppConfig| config.user_commands()[0].per_item();
+            assert_eq!(read(&config), expected, "{stored:?}");
+            assert_eq!(
+                read(&roundtrip(config)),
+                expected,
+                "{stored:?}（TOML 往復後）"
+            );
         }
     }
 

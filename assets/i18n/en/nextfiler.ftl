@@ -944,6 +944,8 @@ confirm-apply-viewprops-title = Apply view settings to subtree
 confirm-apply-viewprops-message = Apply the current view settings (view mode, sorting, columns, hidden files) to every subfolder below this folder? Each subfolder's individual settings will be overwritten.
 confirm-edit-many-title = Edit multiple files
 confirm-edit-many-message = Open { $count } files in the editor?
+confirm-user-command-many-title = Run the command repeatedly
+confirm-user-command-many-message = Start { $count } processes?
 
 # Discard this folder's own view settings and fall back to the defaults (#1492, the inverse of the bulk apply)
 menu-view-reset-props = Reset view settings for this folder(&D)
@@ -1228,6 +1230,7 @@ settings-executable-browse-filter-exe = Executables
 settings-executable-browse-filter-all = All files
 dialog-settings-category-user-commands = User commands
 settings-user-commands-description = Register external commands listed by the Shift+X launcher. The order here is the order in the launcher. They can also appear on right-click menus.
+settings-user-commands-threshold-label = Ask for confirmation from this many launches (default { $default }; 0 never asks)
 settings-user-commands-btn-add = Add...
 settings-user-commands-btn-edit = Edit...
 settings-user-commands-unnamed = (unnamed)
@@ -1249,6 +1252,7 @@ user-command-edit-label-program = Executable
 user-command-edit-label-args = Arguments (macros available)
 user-command-edit-label-workdir = Working directory (optional)
 user-command-edit-label-patterns = Show only for these file names (optional, e.g. *.png;*.jpg)
+user-command-edit-label-per-item = Run once per checked item
 user-command-edit-label-context-menus = Show on right-click menus (optional)
 user-command-scope-item = On an item
 user-command-scope-background = On empty space

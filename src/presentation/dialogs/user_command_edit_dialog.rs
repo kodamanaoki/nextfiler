@@ -1,8 +1,9 @@
 //! ユーザー定義外部コマンド 1 件の追加・編集ダイアログ（#867）。
 //!
 //! 設定ダイアログの「ユーザーコマンド」パネル（[`panel_user_commands`]）から開く。編集する
-//! のは 5 つの値——表示名・エイリアス（#1344）・実行ファイル・引数テンプレート・
-//! 作業ディレクトリ。
+//! のは登録 1 件の中身すべて——表示名・エイリアス（#1344）・実行ファイル・引数テンプレート・
+//! 作業ディレクトリ・掲載を絞るファイル名パターン（#1358）・チェック項目ごとの繰り返し実行
+//! （#1345）・右クリックメニューのスコープ（#1440 / #1735）。
 //!
 //! 使えるマクロの一覧は [`CommandMacro::ALL`] から組み立てる。ここに手で書き写すと、
 //! マクロを足したときにダイアログの説明だけが古いまま残る（利用者にとっては「効かない
@@ -50,6 +51,7 @@ const ID_WORKDIR_EDIT: i32 = 109;
 const ID_MACRO_LEGEND: i32 = 110;
 const ID_PATTERNS_LABEL: i32 = 114;
 const ID_PATTERNS_EDIT: i32 = 115;
+const ID_PER_ITEM_CHECK: i32 = 116;
 const ID_SCOPE_LABEL: i32 = 113;
 /// 右クリックメニューのスコープ（#1440）のチェックボックス id の先頭。
 ///
@@ -84,7 +86,8 @@ const WORKDIR_LABEL_Y: i32 = ARGS_EDIT_Y + EDIT_H + FIELD_GAP;
 const WORKDIR_EDIT_Y: i32 = WORKDIR_LABEL_Y + LABEL_H + LABEL_EDIT_GAP;
 const PATTERNS_LABEL_Y: i32 = WORKDIR_EDIT_Y + EDIT_H + FIELD_GAP;
 const PATTERNS_EDIT_Y: i32 = PATTERNS_LABEL_Y + LABEL_H + LABEL_EDIT_GAP;
-const SCOPE_LABEL_Y: i32 = PATTERNS_EDIT_Y + EDIT_H + FIELD_GAP;
+const PER_ITEM_CHECK_Y: i32 = PATTERNS_EDIT_Y + EDIT_H + FIELD_GAP;
+const SCOPE_LABEL_Y: i32 = PER_ITEM_CHECK_Y + CHECK_H + FIELD_GAP;
 const SCOPE_FIRST_Y: i32 = SCOPE_LABEL_Y + LABEL_H + LABEL_EDIT_GAP;
 /// チェックボックス 1 行の高さ。
 const CHECK_H: i32 = 20;
@@ -172,6 +175,15 @@ const FIELD_LAYOUT: &[(i32, i32, i32, i32, i32)] = &[
         LABEL_H,
     ),
     (ID_PATTERNS_EDIT, FIELD_X, PATTERNS_EDIT_Y, FIELD_W, EDIT_H),
+    // 反復実行（#1345）は見出しを持たない単独の選択肢なので、スコープのチェックボックス
+    // （見出しの下へぶら下がる）と違って字下げしない。
+    (
+        ID_PER_ITEM_CHECK,
+        FIELD_X,
+        PER_ITEM_CHECK_Y,
+        FIELD_W,
+        CHECK_H,
+    ),
     (ID_SCOPE_LABEL, FIELD_X, SCOPE_LABEL_Y, FIELD_W, LABEL_H),
     (ID_MACRO_LEGEND, FIELD_X, LEGEND_Y, FIELD_W, LEGEND_H),
 ];
@@ -229,6 +241,7 @@ impl DialogState {
                 ID_ARGS_LABEL => crate::fl!("user-command-edit-label-args"),
                 ID_WORKDIR_LABEL => crate::fl!("user-command-edit-label-workdir"),
                 ID_PATTERNS_LABEL => crate::fl!("user-command-edit-label-patterns"),
+                ID_PER_ITEM_CHECK => crate::fl!("user-command-edit-label-per-item"),
                 ID_SCOPE_LABEL => crate::fl!("user-command-edit-label-context-menus"),
                 ID_MACRO_LEGEND => macro_legend(),
                 _ => scope_at(ctrl_id)
@@ -249,6 +262,10 @@ impl DialogState {
                 // スコープのチェックボックス（#1440）。互いに独立なので**ラジオ群にしない**
                 // ——`ControlBuilder` の既定（1 コントロール 1 群）のまま、Tab で 1 つずつ
                 // 止まり、どれでも単独で入り切りできる。
+                // 反復実行（#1345）も同じく互いに独立なチェックボックス。
+                ID_PER_ITEM_CHECK => builder
+                    .class(w!("BUTTON"))
+                    .style(WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_AUTOCHECKBOX as u32)),
                 _ if scope_at(ctrl_id).is_some() => builder
                     .class(w!("BUTTON"))
                     .style(WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_AUTOCHECKBOX as u32)),
@@ -378,6 +395,9 @@ impl DialogState {
             working_dir: (!working_dir.is_empty()).then_some(working_dir),
             patterns: (!patterns.is_empty()).then_some(patterns),
             context_menus: (!context_menus.is_empty()).then_some(context_menus),
+            // 外していれば `None`（＝未設定）にして config へ書かない。`Some(false)` を
+            // 書くと、既定と同じ意味の行が全登録へ増えるだけになる。
+            per_item: Self::is_checked(window, ID_PER_ITEM_CHECK).then_some(true),
         };
 
         if let Some(problem) =
@@ -445,6 +465,7 @@ impl DialogHandler for DialogState {
         // 初期表示は**設定を読み替えた結果**（`context_menus()`）から引く。生の文字列列を
         // 見ると、綴りを間違えた値が入ったままチェックが付かず、保存で消えたことに
         // 気付けない——読み替えを通しておけば「効いていない値は最初から外れて見える」。
+        Self::set_checked(window, ID_PER_ITEM_CHECK, initial.per_item());
         let scopes = initial.context_menus();
         for (index, scope) in ContextMenuScope::ALL.iter().enumerate() {
             Self::set_checked(
@@ -772,6 +793,56 @@ mod tests {
         // 固定欄の id とぶつからない（ぶつかると片方が作られない）。
         for &(id, ..) in FIELD_LAYOUT {
             assert_eq!(scope_at(id), None, "固定欄 {id} がスコープ帯に入っている");
+        }
+    }
+
+    /// 反復実行のチェックボックス（#1345）は、パターン欄とスコープ見出しのあいだに収まる。
+    ///
+    /// 欄を 1 つ挟むと**それより下の全部が動く**（`SCOPE_LABEL_Y` 以降は加算で導出している）。
+    /// 位置を定数で書き直したり、挟む場所を間違えたりすると、隣の欄と重なって片方が
+    /// 押せなくなる——96 DPI では 1〜2px の重なりが見えないので目視では気付けない。
+    #[test]
+    fn the_per_item_checkbox_sits_between_the_patterns_field_and_the_scopes() {
+        let row = |wanted: i32| {
+            *field_layout()
+                .iter()
+                .find(|(id, ..)| *id == wanted)
+                .unwrap_or_else(|| panic!("id {wanted} の行がレイアウトに無い"))
+        };
+
+        let (_, _, patterns_y, _, patterns_h) = row(ID_PATTERNS_EDIT);
+        let (_, _, per_item_y, _, per_item_h) = row(ID_PER_ITEM_CHECK);
+        let (_, _, scope_label_y, ..) = row(ID_SCOPE_LABEL);
+        assert!(
+            patterns_y + patterns_h <= per_item_y,
+            "パターン欄と重なっている"
+        );
+        assert!(
+            per_item_y + per_item_h <= scope_label_y,
+            "スコープ見出しと重なっている"
+        );
+        assert!(
+            scope_label_y < SCOPE_FIRST_Y,
+            "スコープのチェックが見出しより上へ来ている"
+        );
+    }
+
+    /// レイアウトの id は重複しない。
+    ///
+    /// 同じ id を 2 行が持つと、`GetDlgItem` が先に作られたほうだけを返し、**後の行は
+    /// 生成されるのに触れないコントロール**になる（フォント適用も片方だけ）。欄を足す
+    /// たびに手で確かめる代わりに、ここで数える。
+    #[test]
+    fn every_control_id_in_the_layout_is_unique() {
+        let ids: Vec<i32> = field_layout().into_iter().map(|(id, ..)| id).collect();
+        let unique: std::collections::BTreeSet<i32> = ids.iter().copied().collect();
+        assert_eq!(unique.len(), ids.len(), "レイアウトに重複した id がある");
+        // ボタン帯とも衝突しない。
+        for button in [ID_OK_BTN, ID_CANCEL_BTN] {
+            assert!(
+                !unique.contains(&button),
+                "id {button} がボタンと衝突している"
+            );
         }
     }
 

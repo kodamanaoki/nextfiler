@@ -24,6 +24,14 @@
 //! `$F` を使うのにカーソル行が無い）は起動せず [`MissingMacro`] を返す。値を空文字列で
 //! 埋めて起動すると、外部ツールは「引数が足りない」ではなく**別の対象**（多くはカレント
 //! ディレクトリ）に対して動いてしまう。
+//!
+//! # 1 件ずつ繰り返し起動する登録（#1345）
+//!
+//! [`MacroValues::per_marked_item`] が「チェック項目 1 件ぶんずつの値」の並びを作る。**何回
+//! 起こすか・そもそも割るかを決めるのはここではない**——テンプレートが項目を指しているか
+//! （`CommandMacro::is_per_item`）と `per_item` の設定を突き合わせるのは呼び出し側で、ここは
+//! 値の変換だけを受け持つ。[`run_user_command`] は 1 回ぶんを起こして戻る（終了は待たない）
+//! ので、並びを順に渡すことが「マーク順に起こす」ことそのものになる。
 
 use crate::domain::user_command::{CommandMacro, Token};
 use crate::infrastructure::process_launch::{push_quoted, spawn_detached, to_wide};
@@ -67,6 +75,36 @@ impl MacroValues {
     /// 別々に持つと「起動できると判定したのに組み立てで拒否される」がずれて出る。
     pub fn has_value(&self, command_macro: CommandMacro) -> bool {
         !self.values(command_macro).is_empty()
+    }
+
+    /// チェック項目 1 件ぶんずつの値へ割る（#1345）。並びは [`marked`](Self::marked) の順。
+    ///
+    /// 各要素では `$F` / `$N` / `$MF` がその 1 件だけを指し、`$D` / `$O` は据え置く——
+    /// 場所を指すマクロは項目ごとに変わらない。
+    ///
+    /// # `focused_name` を引き継ぐ条件
+    ///
+    /// 呼び出し側が明示した名前（#1735 のツリーノード）は、**その名前が指していた項目**の
+    /// ぶんにだけ引き継ぐ。無条件に配ると、複数件へ割ったときに全部が同じ名前になり、
+    /// `$N` が「別の項目の名前」で埋まる（外部ツールは成功するので気付けない）。
+    /// 引き継がなかった要素はパスから導く既定の経路へ落ちる。
+    ///
+    /// `marked` が空なら空を返す。呼び出し側は「割った結果が空なら反復しない」ではなく
+    /// **割る前に値の有無を判定する**こと——`$MF` の値が無いことは起動を止める理由
+    /// （[`MissingMacro`]）であって、0 回起動して成功したことにしてよい状態ではない。
+    pub fn per_marked_item(&self) -> Vec<MacroValues> {
+        self.marked
+            .iter()
+            .map(|path| MacroValues {
+                focused: Some(path.clone()),
+                focused_name: (self.focused.as_deref() == Some(path.as_path()))
+                    .then(|| self.focused_name.clone())
+                    .flatten(),
+                current_dir: self.current_dir.clone(),
+                marked: vec![path.clone()],
+                other_pane: self.other_pane.clone(),
+            })
+            .collect()
     }
 
     /// マクロ 1 つが展開する値の並び。値が無ければ空。
@@ -316,6 +354,92 @@ mod tests {
         for (desc, program, template, expected) in cases {
             assert_eq!(built(program, template), expected, "{desc}");
         }
+    }
+
+    /// チェック項目ごとに割った値は、項目系マクロだけがその 1 件を指す（#1345）。
+    ///
+    /// 場所（`$D` / `$O`）まで割ってしまうと、2 件目以降の作業ディレクトリや逆ペインが
+    /// 消えて **`$D` を併記した登録だけが 1 件目しか動かない**。順序を落とすと、外部ツールへ
+    /// 渡る並びがマーク順と食い違う（連番を振る用途で結果が変わる）。
+    #[test]
+    fn splitting_per_marked_item_moves_only_the_item_macros() {
+        let split = values().per_marked_item();
+
+        assert_eq!(split.len(), 2, "チェック件数ぶんに割れる");
+        for (index, (expected, values)) in [r"C:\work\a.txt", r"C:\work\b c.txt"]
+            .iter()
+            .zip(&split)
+            .enumerate()
+        {
+            let expected = PathBuf::from(expected);
+            assert_eq!(
+                values.focused.as_ref(),
+                Some(&expected),
+                "{index} 件目の $F"
+            );
+            assert_eq!(values.marked, vec![expected], "{index} 件目の $MF");
+            // 場所は据え置き。
+            assert_eq!(values.current_dir, Some(PathBuf::from(r"C:\work")));
+            assert_eq!(values.other_pane, Some(PathBuf::from(r"D:\backup")));
+        }
+
+        // 引数の組み立てまで通して、実際に 1 件ずつのコマンドラインになること。
+        let tokens = parse_template("$MF");
+        let built: Vec<String> = split
+            .iter()
+            .map(|values| text(&command_line_for("tool.exe", &tokens, values).expect("値がある")))
+            .collect();
+        assert_eq!(
+            built,
+            vec![
+                r#""tool.exe" "C:\work\a.txt""#,
+                r#""tool.exe" "C:\work\b c.txt""#,
+            ]
+        );
+    }
+
+    /// 明示された名前（#1735）は、その名前が指していた項目のぶんにだけ引き継ぐ（#1345）。
+    ///
+    /// 無条件に配ると全要素の `$N` が同じ名前で埋まり、**2 件目以降が別の項目の名前で
+    /// 起動する**。引き継がなかった要素はパスから導く既定の経路へ落ちる。
+    #[test]
+    fn an_explicit_name_follows_only_its_own_item() {
+        let values = MacroValues {
+            focused: Some(PathBuf::from(r"C:\")),
+            focused_name: Some(OsString::from("C:")),
+            marked: vec![PathBuf::from(r"C:\"), PathBuf::from(r"C:\work\a.txt")],
+            ..Default::default()
+        };
+        let split = values.per_marked_item();
+
+        assert_eq!(split[0].focused_name.as_deref(), Some(OsStr::new("C:")));
+        assert_eq!(split[1].focused_name, None, "別の項目へは配らない");
+        // 引き継がなかった側は `file_name()` から導かれる。
+        assert_eq!(
+            split[1].values(CommandMacro::Name),
+            vec![OsString::from("a.txt")]
+        );
+        // 引き継いだ側は、パスからは導けない名前をそのまま出す。
+        assert_eq!(
+            split[0].values(CommandMacro::Name),
+            vec![OsString::from("C:")]
+        );
+    }
+
+    /// チェックが無ければ割る先も無い（#1345）。呼び出し側が「0 回起動して成功」にしない
+    /// ための足場——`$MF` の値が無いことは [`MissingMacro`] であって、静かに何もしない
+    /// 状態ではない。
+    #[test]
+    fn splitting_an_empty_selection_yields_nothing() {
+        let values = MacroValues {
+            marked: Vec::new(),
+            ..values()
+        };
+        assert!(values.per_marked_item().is_empty());
+        assert_eq!(
+            command_line_for("tool.exe", &parse_template("$MF"), &values),
+            Err(MissingMacro(CommandMacro::Marked))
+        );
     }
 
     /// 値が取れないマクロを使っていたら起動しない（#867）。

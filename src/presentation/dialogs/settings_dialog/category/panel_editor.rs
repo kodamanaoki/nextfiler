@@ -17,8 +17,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::w;
 
 use crate::domain::config::{
-    AppConfig as Config, DEFAULT_EDITOR_CONFIRM_THRESHOLD, EditorMultiple,
-    MAX_EDITOR_CONFIRM_THRESHOLD,
+    AppConfig as Config, DEFAULT_LAUNCH_CONFIRM_THRESHOLD, EditorMultiple,
+    MAX_LAUNCH_CONFIRM_THRESHOLD,
 };
 use crate::presentation::dialogs::control_builder::ControlBuilder;
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
@@ -116,7 +116,7 @@ fn threshold_text(value: Option<i64>) -> String {
 /// **実装のクランプを外しても書き写しのほうが緑を出し続ける**（`panel_icons` が変異検証で
 /// 踏んだ形）。
 fn clamp_threshold(typed: Option<i64>) -> Option<i64> {
-    typed.map(|count| count.clamp(0, MAX_EDITOR_CONFIRM_THRESHOLD))
+    typed.map(|count| count.clamp(0, MAX_LAUNCH_CONFIRM_THRESHOLD))
 }
 
 /// エディターパネルのコントロールを生成する。
@@ -213,7 +213,7 @@ pub fn create(
     ControlBuilder::new(parent, dpi)
         .text(&crate::fl!(
             "settings-editor-threshold-label",
-            default = DEFAULT_EDITOR_CONFIRM_THRESHOLD.to_string()
+            default = DEFAULT_LAUNCH_CONFIRM_THRESHOLD.to_string()
         ))
         .rect(
             THRESHOLD_LABEL.0,
@@ -405,8 +405,8 @@ mod tests {
             "負値は 0（確認しない）へ寄せる"
         );
         assert_eq!(
-            clamp_threshold(Some(MAX_EDITOR_CONFIRM_THRESHOLD + 1)),
-            Some(MAX_EDITOR_CONFIRM_THRESHOLD)
+            clamp_threshold(Some(MAX_LAUNCH_CONFIRM_THRESHOLD + 1)),
+            Some(MAX_LAUNCH_CONFIRM_THRESHOLD)
         );
     }
 

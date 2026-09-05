@@ -176,6 +176,7 @@ fn cannot_pump(kind: &ModalDialogKind) -> Option<&'static str> {
         K::ExitConfirm { .. }
         | K::ApplyViewPropsConfirm { .. }
         | K::BulkEditConfirm { .. }
+        | K::UserCommandBulkConfirm { .. }
         | K::TransferConfirm { .. }
         | K::DuplicateConfirm { .. }
         | K::DeleteConfirm { .. }

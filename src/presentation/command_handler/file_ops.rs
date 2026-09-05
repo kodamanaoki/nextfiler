@@ -43,7 +43,7 @@ dispatch_commands! {
         // で運べるのは、**並び順 index ではなくエイリアスの slot** だからである。どの登録かは
         // ここでその時点の設定から引き直してよい（エイリアスは並べ替えても同じ登録を指す）。
         if let Some(alias) = binding::user_command_alias(id_val) {
-            UserCommandController::run_by_alias(state, alias);
+            UserCommandController::run_by_alias(state, alias, window);
             return Some(LRESULT(0));
         }
         // ファイルタグの付与/解除（#1317）。これも固定 id ではなくタグ一覧の並び順に振った

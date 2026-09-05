@@ -765,7 +765,7 @@ impl OmnibarController {
                 );
             },
             Some(PaletteTarget::UserCommand(alias)) => {
-                super::UserCommandController::run_by_alias(state, &alias);
+                super::UserCommandController::run_by_alias(state, &alias, window);
             }
             None => {}
         }
