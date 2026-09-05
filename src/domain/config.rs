@@ -809,6 +809,35 @@ impl AppConfig {
             .unwrap_or(&EMPTY)
     }
 
+    /// 偽装を狙って組まれた名前（#1372）を警告色で出すか。**未設定は有効**。
+    ///
+    /// [`file_colors_enabled`](Self::file_colors_enabled) から独立しており、拡張子別の
+    /// 色分けを切っても警告は残る（誤実行の防止が目的で、装飾の ON/OFF に従属させない）。
+    /// ハイコントラスト中に出さないのは色分けと同じ（判定は `FileColorTable::build`）。
+    pub fn warn_suspicious_names(&self) -> bool {
+        self.file_colors
+            .as_ref()
+            .and_then(|c| c.warn_suspicious_names)
+            .unwrap_or(true)
+    }
+
+    /// 指定テーマでの警告色の上書き（#1372）。未設定なら `None`（内蔵既定を使う）。
+    ///
+    /// [`file_color_overrides`](Self::file_color_overrides) と同じく、綴りの妥当性は
+    /// ここでは判定しない。読めない色は読み手が既定へ倒す。
+    pub fn suspicious_name_color(&self, dark: bool) -> Option<&str> {
+        self.file_colors
+            .as_ref()
+            .and_then(|c| {
+                if dark {
+                    c.suspicious_dark.as_ref()
+                } else {
+                    c.suspicious_light.as_ref()
+                }
+            })
+            .map(String::as_str)
+    }
+
     /// 登録済みビューアーのコマンドライン前置き（#855）。未登録なら `None`。
     ///
     /// #1384 以降は [`viewer_rules`](Self::viewer_rules) のどれにも一致しなかったときの
@@ -1359,6 +1388,25 @@ pub struct FileColorConfig {
     /// ダークテーマでの色の上書き。形式は [`light`](Self::light) と同じ。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dark: Option<BTreeMap<String, String>>,
+    /// 偽装を狙って組まれた名前（#1372）を警告色で表示するか。`None`/未設定は**有効**。
+    ///
+    /// [`enabled`](Self::enabled) とは独立に効く。色分けは見た目の好みだが、こちらは
+    /// **誤実行を防ぐための表示**で、装飾を切ったことの巻き添えで黙らせてよいものではない
+    /// （[`dim_hidden`](Self::dim_hidden) が `enabled` から独立しているのと同じ形）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warn_suspicious_names: Option<bool>,
+    /// 警告色をライトテーマで上書きする（`"#RRGGBB"`）。`None` は内蔵既定。
+    ///
+    /// [`light`](Self::light) のマップに混ぜないのは、あちらのキーが
+    /// [`FileTypeGroup::as_str`] の綴りに限られ、未知のキーを「無視して警告を出す」規約に
+    /// なっているため。拡張子グループでないものを同じ名前空間へ入れると、その規約と衝突する。
+    ///
+    /// [`FileTypeGroup::as_str`]: crate::domain::file_type_group::FileTypeGroup::as_str
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suspicious_light: Option<String>,
+    /// 警告色をダークテーマで上書きする。形式は [`suspicious_light`](Self::suspicious_light) と同じ。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suspicious_dark: Option<String>,
 }
 
 /// アイテム状態オーバーレイ（#479）。`[overlays]` セクション。
@@ -4141,6 +4189,9 @@ auto_fit = true
                     "archive".to_string(),
                     "#D9A6F2".to_string(),
                 )])),
+                warn_suspicious_names: Some(false),
+                suspicious_light: Some("#A3006E".to_string()),
+                suspicious_dark: Some("#FF8AC8".to_string()),
             }),
             ..Default::default()
         };
@@ -4160,6 +4211,25 @@ auto_fit = true
         );
         // 逆のテーマ側は空（片方だけ書いた設定がもう片方へ漏れない）。
         assert!(parsed.file_color_overrides(false).get("archive").is_none());
+        // 偽装名の警告（#1372）も同じセクションを往復する。
+        assert!(!parsed.warn_suspicious_names());
+        assert_eq!(parsed.suspicious_name_color(false), Some("#A3006E"));
+        assert_eq!(parsed.suspicious_name_color(true), Some("#FF8AC8"));
+    }
+
+    /// #1372: `[file_colors]` に警告のキーが無い旧 config は「有効・内蔵既定色」として扱う。
+    #[test]
+    fn test_suspicious_name_warning_defaults_to_on() {
+        assert!(AppConfig::default().warn_suspicious_names());
+        assert_eq!(AppConfig::default().suspicious_name_color(false), None);
+        assert_eq!(AppConfig::default().suspicious_name_color(true), None);
+        // セクションはあるがキーが無い場合も同じ。
+        let config = AppConfig {
+            file_colors: Some(FileColorConfig::default()),
+            ..Default::default()
+        };
+        assert!(config.warn_suspicious_names());
+        assert_eq!(config.suspicious_name_color(false), None);
     }
 
     /// #1429: `[panes]` セクションごと無い旧 config は減光しない（オプトイン）。

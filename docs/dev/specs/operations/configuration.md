@@ -50,7 +50,7 @@ TOML へ直接シリアライズ／デシリアライズされる。
 | `viewer` | `Option<ViewerConfig>` | `V` で開く閲覧専用アプリ（ビューアー）の登録と、拡張子パターン別の振り分け。詳細は [1.6](#16-ビューアーviewer) |
 | `open_rules` | `Option<Vec<LaunchRuleConfig>>` | `X` / Enter / ダブルクリックで開くアプリの、ファイル名パターン別の振り分け（配列＝評価順）。一致する行が無ければ Windows の関連付けで開く。1 行に 2 件以上のアプリを書くと実行時に選択メニューが出る（#1919）。詳細は [1.23](#123-開くアプリの振り分けopen_rules) |
 | `user_commands` | `Option<Vec<UserCommandConfig>>` | `Shift+X` のランチャー（と `context_menus` を書いた登録は右クリックメニュー）に並べるユーザー定義外部コマンドの登録（配列＝ランチャーの並び順）。`patterns` を書いた登録は対象のファイル名に一致したときだけ並ぶ。詳細は [1.7](#17-ユーザー定義外部コマンドuser_commands) |
-| `file_colors` | `Option<FileColorConfig>` | 拡張子別の色分けと隠しファイルの淡色表示。詳細は [1.8](#18-拡張子別の色分けfile_colors) |
+| `file_colors` | `Option<FileColorConfig>` | 拡張子別の色分け・隠しファイルの淡色表示・偽装名の警告色。詳細は [1.8](#18-拡張子別の色分けと偽装名の警告file_colors) |
 | `overlays` | `Option<OverlayConfig>` | アイテム状態オーバーレイ（Git 等の状態バッジ）。詳細は [1.9](#19-アイテム状態オーバーレイoverlays) |
 | `migemo` | `Option<MigemoConfig>` | ローマ字で日本語ファイル名を引くインクリメンタルサーチ（migemo）。詳細は [1.10](#110-migemomigemo) |
 | `panes` | `Option<PaneConfig>` | 非アクティブペインの減光（オプトイン）。詳細は [1.11](#111-ペインの見せ方panes) |
@@ -527,12 +527,13 @@ context_menus = ["item"]
 
 ---
 
-### 1.8 拡張子別の色分け（file_colors）
+### 1.8 拡張子別の色分けと偽装名の警告（file_colors）
 
 一覧の**名前**の文字色を拡張子グループごとに変え、隠し属性の項目を淡色で表示する（#865）。
+加えて、偽装を狙って組まれたファイル名を警告色で最優先表示する（#1372）。
 色が及ぶのは名前だけで、サイズ・種類・更新日時の各列は既定色のまま（詳細は
 [ListView 仕様](../ui/listview.md)の「描画」）。セクションごと無い設定ファイルは既定
-（内蔵パレットで色分け・隠しは淡色）として扱う。
+（内蔵パレットで色分け・隠しは淡色・偽装名は警告色）として扱う。
 
 | フィールド | 型 | 意味 |
 | --- | --- | --- |
@@ -540,11 +541,17 @@ context_menus = ["item"]
 | `dim_hidden` | `Option<bool>` | 隠し属性（`FILE_ATTRIBUTE_HIDDEN`）の項目を淡色にするか。未設定は**有効** |
 | `light` | `Option<BTreeMap<String, String>>` | ライトテーマでの色の上書き。「グループ名 → `"#RRGGBB"`」 |
 | `dark` | `Option<BTreeMap<String, String>>` | ダークテーマでの色の上書き。形式は `light` と同じ |
+| `warn_suspicious_names` | `Option<bool>` | 偽装名（#1372）を警告色で表示するか。未設定は**有効** |
+| `suspicious_light` | `Option<String>` | 警告色をライトテーマで上書きする（`"#RRGGBB"`）。`None` は内蔵既定 |
+| `suspicious_dark` | `Option<String>` | 警告色をダークテーマで上書きする。形式は `suspicious_light` と同じ |
 
 ```toml
 [file_colors]
 enabled = true
 dim_hidden = true
+warn_suspicious_names = true
+suspicious_light = "#A3006E"
+suspicious_dark  = "#FF82D1"
 
 [file_colors.light]
 executable = "#B3261E"
@@ -566,12 +573,84 @@ archive = "#7A3E9D"
   `config_example_documents_the_current_defaults` が検出する。
 - **ハイコントラスト表示中は、この設定に関わらず色分け・淡色表示とも行わない**（#905 と同じ
   判断。コントラストを保証したい配色に、システムの想定外の色を混ぜない）。
-- `enabled` と `dim_hidden` は独立に効く。色分けを切っても隠しファイルの淡色表示は残る。
+- `enabled` / `dim_hidden` / `warn_suspicious_names` は**それぞれ独立に効く**。色分けを切っても
+  隠しファイルの淡色表示と偽装名の警告は残る。警告を装飾の ON/OFF に従属させないのは、
+  これが見た目の好みではなく**誤実行を防ぐための表示**だから。
 - 反映はテーマ再適用（`LayoutController::apply_theme_all`）に相乗りする。テーマ変更と設定変更が
   どちらもここを通るため、色表の再計算フックは 1 か所で足りる。一覧モデルは色表を `Arc` で
   共有しているので、色が変わってもモデルの作り直しは要らない。
 
-実装: `src/domain/file_type_group.rs`（拡張子とグループの対応）・
+#### 偽装名の警告（#1372）
+
+次の 3 つのいずれかに当たる名前を「偽装を狙って組まれた名前」とみなし、**拡張子グループの色を
+上書きして**警告色で描く。判定は名前の文字列走査だけで完結し、FS への問い合わせを伴わない。
+
+| 規則 | 内容 | 例（拾う） | 例（拾わない） |
+| --- | --- | --- | --- |
+| 双方向制御文字 | Unicode の Bidi_Control（U+061C / U+200E / U+200F / U+202A–U+202E / U+2066–U+2069）を含む | `photo<RLO>gnp.exe` | — |
+| 拡張子直前の詰め物 | 最終拡張子の直前に空白が **4 個以上**連なる（Unicode の White_Space すべて。全角空白・NBSP を含む） | `document.txt          .exe` | `my file .txt` |
+| 二重拡張子 | 最終拡張子が `RISKY_FINAL_EXTENSIONS`（後述）で、その 1 つ手前が**危険拡張子でない既知拡張子** | `invoice.pdf.exe` / `invoice.pdf.lnk` / `請求書.pdf.js` | `setup.v1.exe` / `data.tar.gz` / `installer.msi.exe` |
+
+- 拡張子由来の 2 規則は**ファイルにだけ**当てる（フォルダーの `.` 以降は中身の種別を表さない
+  ——拡張子別色分けが `is_dir` を除くのと同じ判断）。双方向制御文字だけはフォルダー名でも
+  判定する。`..`（`ParentDir`）はどの規則の対象にもしない。
+- **2 つの拡張子規則の間に隙間を作らない**。拡張子の前後の空白は照合前に落とすので、
+  `invoice.pdf .exe`（空白 1 個＝詰め物の閾値未満）も二重拡張子として拾う。落とさないと
+  内側が `"pdf "` になって表に当たらず、**`invoice.pdf.exe` に空白を 1 つ足すだけで
+  両方の規則をすり抜けられる**（セルフレビュー high）。同じ理由で、内側の拡張子には
+  「先頭ドットは拡張子ではない」の規約を当てない（`.pdf.exe` は正当な名前ではない）。
+- **規則を意図的に狭く保つ**。誤検出を出すと利用者が警告色を無視するようになり、本当に危険な
+  ファイルが埋もれる。二重拡張子で内側の拡張子が既知のものに限られるのは、`setup.v1.exe` の
+  ような版番号付きの命名を拾わないため。
+
+##### 危険拡張子の表（`RISKY_FINAL_EXTENSIONS`）
+
+二重拡張子の**外側**に来たら危険とみなす拡張子は、`suspicious_name.rs` が
+`FileTypeGroup::Executable` とは**別に持つ**。
+
+- **`Executable` に相乗りしない理由**が 2 つある。(1) あちらは色分けと `type=` 検索のための
+  見た目のグループで、`lnk` / `js` / `hta` / `url` のような「実行はされるがファイル種別として
+  実行ファイルに見せたくないもの」を持たず、**最も多い手口である `invoice.pdf.lnk` /
+  `請求書.pdf.js` を丸ごと取り逃がす**。(2) 誰かが色分けの都合で `Executable` から語を抜いた
+  瞬間に、セキュリティ規則が静かに狭まる。
+- 表を分けた代償（`Executable` に語を足したとき追随しない）は
+  `risky_extensions_cover_every_executable_group_extension` が門にしており、包含が崩れると落ちる。
+- 収録の基準は「Windows でダブルクリックすると実行され、かつ `<無害な拡張子>.<これ>` という
+  綴りに正当な用途が無い」もの。`py` / `sh` のように**関連付け次第で実行される拡張子は入れない**
+  ——関連付けの有無は名前から知り得ず、誤検出が誤実行より確実に増える。
+- **「実行ファイルらしく見えない起動形式」を取りこぼしやすい**。ショートカット（`lnk` /
+  `url` / `scf`）・スクリプト（`js` / `jse` / `wsh` / `hta`）に加え、ClickOnce の
+  `application`（配置マニフェスト）と `appref-ms`（インストール済みアプリの起動用ファイル）が
+  入っている。後者 2 つは PR#1986 のレビューで漏れが見つかったもので、基準は満たすのに
+  「拡張子が実行ファイルに見えない」ため見落とされやすい類型。表へ語を足すときは、
+  `.exe` から連想する語だけでなく**この類型を先に洗う**こと。
+- `js` / `jse` は入れてある。生成物に `bundle.html.js` のような名前があるソースツリーでは
+  警告色が出るが、`invoice.pdf.js` を取り逃がす損のほうが大きいと判断した（誤検出の代償は
+  名前がマゼンタになることだけで、操作は一切妨げない。気になる場合は
+  `warn_suspicious_names = false` で切れる）。
+- **既定色は橙ではなくマゼンタ系**。出典（As/R）と Issue は橙を挙げていたが、このアプリでは
+  `video`（色相 ≈32°）と `executable`（≈3°）が既に橙〜赤を占めており、その間に警告色を置くと
+  **最も警告対象になりやすい実行ファイルと見分けられない**。色相環で最も混むのは
+  `executable`（≈3°）と `archive`（≈278°）の間で、そこを二等分する位置が採り得る最大の余裕
+  （約 42°）になる。ライト `#A3006E`・ダーク `#FF82D1` はどちらもその二等分点を狙ってある。
+  単体テスト `warning_color_is_distinct_from_every_group_color` が全グループとの色相差
+  **40° 以上**を門として守り、`default_colors_are_readable_on_both_themes` が下地との
+  コントラスト 4.5:1 を守る。
+  - ダーク側を素直に「ライトを明るくした色」（`#FF8AC8`）にすると `executable` のダーク色
+    `#FF8A80` と **R・G が同値で B だけが違う**状態になり、最も弁別が要る組み合わせ
+    （偽装名 vs 素の実行ファイル）がいちばん近くなる（36.5°）。門が 25° だった当初はこれを
+    素通りさせていた（セルフレビュー medium）ので、色を離すと同時に門も実測の上限直下へ
+    締めてある。
+- **優先度は装飾器の並び順ではなく 1 つの `RowDecorator` の中で解決する**。警告と拡張子色は
+  同じ `ItemRoles::text_color` を奪い合うため、別々の装飾器に分けると「警告が後」という不変条件が
+  `RowDecorators::into_vec` の並びに埋もれ、並べ替えた瞬間に警告が静かに消える。
+- 警告色が読めない綴りだったときは**既定色へ倒し、警告そのものは出し続ける**（設定の書き損じで
+  安全機能が黙るのを避ける）。ハイコントラスト中に出さないのは色分けと同じ。
+- 表示そのものの無害化（制御文字を除去して描く）は本 Issue の範囲外。`ItemRoles::name` は
+  インラインリネームの原本・即時フィルターの照合対象でもあるため、別途検討する。
+
+実装: `src/domain/suspicious_name.rs`（偽装名の判定）・
+`src/domain/file_type_group.rs`（拡張子とグループの対応）・
 `src/presentation/itemviews/file_colors.rs`（色の解決と `RowDecorator`）・
 `src/presentation/windows/window_state/directory_listing_controller.rs`（モデルへの配線）。
 
