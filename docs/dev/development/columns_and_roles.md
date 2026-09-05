@@ -252,6 +252,10 @@ presentation 層に置いてテーマ色を参照してよい（trait は applic
   `attr = "readonly"` を `when = "<式>"` へ置き換えるだけで伸ばせるようにするため。
   **`attributes == 0` に当たらない形で書く**——属性を持たない FS（クラウド・書庫・SFTP / FTP）は
   0 を入れるので、`&` の結果が 0 でないことで判定しないと一覧が丸ごと染まる。
+  **ビットが立っている＝その言葉の意味とは限らない**。`FILE_ATTRIBUTE_READONLY` はフォルダーでは
+  「カスタム表示あり（`desktop.ini`）」の印で、実測でユーザープロファイル直下の 62 フォルダー中
+  13（Desktop / Documents / Downloads ほか）に立っている。属性を材料にする機能を足すときは、
+  **その属性がディレクトリでも同じ意味かを先に測る**（#1571 / #1564 と同じ形の取り違え）。
 - **状態オーバーレイ（#479）／フォルダー比較マーク（#861）**: `decorate` で `roles.overlays` に
   `RowOverlay { kind: OverlayKind::Dot { color }, corner, label_key }` を積む。renderer が
   List/Grid ともアイコン枠の隅へ描く。新しい見た目が要るときは `OverlayKind` にバリアントを足し、

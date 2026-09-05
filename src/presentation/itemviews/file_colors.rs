@@ -68,8 +68,10 @@
 //! 守れない。区別したい利用者は規則ごとに色を書けば分かれる。
 //!
 //! 隠し属性を既定の規則に入れないのは、既に淡色表示（`dim_hidden`）という別の表し方が
-//! あるため（規則には書ける）。ディレクトリを除外しないのは拡張子色分けとの違いで、
-//! **属性はフォルダーにも意味がある**（システムフォルダー・読み取り専用フォルダー）。
+//! あるため（規則には書ける）。ディレクトリを丸ごと除外しないのは拡張子色分けとの違いで、
+//! **属性はフォルダーにも意味がある**（システムフォルダー・隠しフォルダー・NTFS 圧縮/暗号化）。
+//! ただし **`READONLY` だけはフォルダーで意味が違う**——詳細は
+//! [`FileAttrKind::applies_to_dir`]。
 //!
 //! # 作成日時の経過時間の色分け（#1438）
 //!
@@ -206,6 +208,22 @@ impl FileAttrKind {
             FileAttrKind::Encrypted => FILE_ATTRIBUTE_ENCRYPTED.0,
         }
     }
+
+    /// ディレクトリに対して**その属性が言葉どおりの意味を持つ**か。
+    ///
+    /// `READONLY` だけが `false`。**フォルダーに立つこのビットは「読み取り専用」ではなく
+    /// 「カスタム表示あり（`desktop.ini` を持つ）」の印**で、Microsoft のドキュメントも
+    /// ディレクトリでは honored されないと明記している。実測（開発機・2026-09-05）でも
+    /// ユーザープロファイル直下 62 フォルダー中 **13 が `READONLY`**——Desktop / Documents /
+    /// Downloads / Pictures / OneDrive が並ぶ。当ててしまうと**最もよく開くフォルダーが軒並み
+    /// 属性色**になり、色が何も伝えなくなる（#1571 が `SFGAO_READONLY` を実属性へ写さなかったのと
+    /// 同じ形の取り違え）。
+    ///
+    /// 他の属性はフォルダーでも意味が変わらない（システムフォルダー・隠しフォルダー・
+    /// NTFS 圧縮/暗号化はディレクトリ単位で付く）。
+    fn applies_to_dir(self) -> bool {
+        !matches!(self, FileAttrKind::ReadOnly)
+    }
 }
 
 /// 属性の色分けを有効にしたときに使う既定の規則（#1438）。**並びが評価順**。
@@ -323,10 +341,13 @@ pub struct FileColorTable {
     /// 作成日時列に塗る経過時間の色（#1438）。中身は [`age`](Self::age) と**同じ色表**で、
     /// 列ごとに独立した門として持つ（片方だけ有効にできる）。`None` は色分けなし（**既定**）。
     created_age: Option<[COLORREF; AgeBand::ALL.len()]>,
-    /// 属性による名前の色（#1438）。`(属性ビット, 色)` を**評価順**に並べたもので、
-    /// 最初に当たった規則の色を使う。空＝色分けなし（**既定**・設定で無効・ハイコントラスト・
-    /// 規則が 1 つも解釈できなかった）。判定の門でもあるので、空なら属性の照合すら起きない。
-    attributes: Vec<(u32, COLORREF)>,
+    /// 属性による名前の色（#1438）。`(属性, 色)` を**評価順**に並べたもので、最初に当たった
+    /// 規則の色を使う。空＝色分けなし（**既定**・設定で無効・ハイコントラスト・規則が 1 つも
+    /// 解釈できなかった）。判定の門でもあるので、空なら属性の照合すら起きない。
+    ///
+    /// ビットではなく [`FileAttrKind`] を持つのは、当たり判定がビットだけで決まらないため
+    /// （[`FileAttrKind::applies_to_dir`]）。
+    attributes: Vec<(FileAttrKind, COLORREF)>,
 }
 
 impl FileColorTable {
@@ -426,10 +447,15 @@ impl FileColorTable {
     ///
     /// 走査は規則の並び順そのもの。規則は多くて 6 本（[`FileAttrKind::ALL`] の数）で、
     /// 1 本ずつのビット判定しか無いので `decorate` が可視行ごとに呼んでも問題にならない。
-    fn attribute_color(&self, attributes: u32) -> Option<COLORREF> {
+    ///
+    /// `is_dir` を取るのは、ディレクトリでは意味が変わる属性があるため
+    /// （[`FileAttrKind::applies_to_dir`]）。当たらない規則は**飛ばして次を見る**——
+    /// そこで走査を打ち切ると、`readonly` を先頭に書いた利用者の 2 本目以降が
+    /// フォルダーに対してだけ効かなくなる。
+    fn attribute_color(&self, attributes: u32, is_dir: bool) -> Option<COLORREF> {
         self.attributes
             .iter()
-            .find(|(bit, _)| attributes & bit != 0)
+            .find(|(kind, _)| (!is_dir || kind.applies_to_dir()) && attributes & kind.bit() != 0)
             .map(|(_, color)| *color)
     }
 }
@@ -489,13 +515,13 @@ fn resolve_age_colors(config: &AppConfig, dark: bool) -> [COLORREF; AgeBand::ALL
 /// 属性名の行はその行だけ捨て、読めない色は既定色へ倒して規則自体は生かす。**全部の行が
 /// 落ちたら規則なし**で、そこで内蔵既定へ戻したりはしない（利用者が置き換えた規則が
 /// 黙って復活するほうが説明が付かない）。
-fn resolve_attribute_rules(config: &AppConfig, dark: bool) -> Vec<(u32, COLORREF)> {
+fn resolve_attribute_rules(config: &AppConfig, dark: bool) -> Vec<(FileAttrKind, COLORREF)> {
     let (light_rgb, dark_rgb) = DEFAULT_ATTRIBUTE_COLOR;
     let fallback = if dark { dark_rgb } else { light_rgb };
     let Some(configured) = config.attribute_color_rules() else {
         return DEFAULT_ATTRIBUTE_RULES
             .iter()
-            .map(|kind| (kind.bit(), to_colorref(fallback)))
+            .map(|kind| (*kind, to_colorref(fallback)))
             .collect();
     };
     let mut rules = Vec::with_capacity(configured.len());
@@ -520,7 +546,7 @@ fn resolve_attribute_rules(config: &AppConfig, dark: bool) -> Vec<(u32, COLORREF
             }),
             None => fallback,
         };
-        rules.push((kind.bit(), to_colorref(rgb)));
+        rules.push((kind, to_colorref(rgb)));
     }
     rules
 }
@@ -601,7 +627,7 @@ impl RowDecorator for FileColorDecorator {
         //
         // 表が規則を持たない（既定・設定で無効・ハイコントラスト）ときは短絡して、属性の
         // 照合すら起こさない——`decorate` は可視行ごと・再描画ごとに走る。
-        else if let Some(color) = table.attribute_color(item.attributes) {
+        else if let Some(color) = table.attribute_color(item.attributes, item.is_dir()) {
             roles.text_color = Some(color.0);
         }
         // ディレクトリは拡張子を持ち得る（`foo.bak\`）が、グループ分けは中身の種別を表すもの
@@ -2058,6 +2084,34 @@ mod tests {
         state.refresh(&tokens(false), &config);
         let roles = decorate(&state, &item("invoice.pdf.exe", FileType::File, READONLY));
         assert_eq!(roles.text_color, Some(to_colorref(SUSPICIOUS_COLOR.0).0));
+    }
+
+    #[test]
+    fn a_readonly_directory_is_not_painted() {
+        // **フォルダーの `READONLY` は「読み取り専用」ではなく「カスタム表示あり
+        // （`desktop.ini`）」の印**。実測（開発機・2026-09-05）でユーザープロファイル直下は
+        // 62 フォルダー中 13 がこのビットを持ち、Desktop / Documents / Downloads / Pictures /
+        // OneDrive が並ぶ。当てると最もよく開くフォルダーが軒並み属性色になる。
+        let state = FileColorState::new();
+        state.refresh(&tokens(false), &attr_config());
+        let dir = decorate(&state, &item("Documents", FileType::Directory, READONLY));
+        assert_eq!(dir.text_color, None);
+        // ファイルの `READONLY` は言葉どおりの意味なので当たる（除外はフォルダーだけ）。
+        let file = decorate(&state, &item("a.unknownext", FileType::File, READONLY));
+        assert_eq!(file.text_color, attr_color(false));
+    }
+
+    #[test]
+    fn a_skipped_rule_does_not_stop_the_scan() {
+        // `readonly` を先頭に書いたフォルダーで走査を打ち切ると、2 本目以降が効かなくなる。
+        let config = attr_config_with(vec![
+            rule("readonly", Some("#111111"), None),
+            rule("system", Some("#222222"), None),
+        ]);
+        let state = FileColorState::new();
+        state.refresh(&tokens(false), &config);
+        let dir = decorate(&state, &item("d", FileType::Directory, READONLY | SYSTEM));
+        assert_eq!(dir.text_color, Some(to_colorref(0x222222).0));
     }
 
     #[test]
