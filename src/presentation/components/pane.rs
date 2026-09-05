@@ -117,6 +117,28 @@ impl Pane {
         self.note_activation(view_id);
     }
 
+    /// 起動時の復元でアクティブタブを据える（#1992）。
+    /// [`set_active_tab_index`](Self::set_active_tab_index) と違い、**活性化履歴をそのタブ
+    /// 1 件へ畳む**。
+    ///
+    /// [`Pane::new`](Self::new) は先頭タブを「表示中」として履歴に積むが、復元では先頭タブが
+    /// **画面に出ないまま** `active_index` のタブへ差し替わる。そのまま残すと、起動直後に
+    /// アクティブタブを閉じた 1 回目で「直前にアクティブだったタブ」（[`CloseTabFocus::Recent`]）
+    /// が**このセッションで一度も表示していない先頭タブ**を指す——タブが多いほど、隣でも
+    /// 端でもない位置へ飛んで見える。
+    ///
+    /// 畳んだあとは履歴が 1 件になるので、そこで閉じると `Recent` は
+    /// [`CloseTabFocus::Right`] の規則へ倒れる（履歴に残るタブが無いため）。
+    ///
+    /// [`CloseTabFocus::Recent`]: crate::domain::config::CloseTabFocus::Recent
+    /// [`CloseTabFocus::Right`]: crate::domain::config::CloseTabFocus::Right
+    pub fn restore_active_tab_index(&mut self, index: usize) {
+        self.set_active_tab_index(index);
+        let active = self.tabs[self.active_tab_index].view_id;
+        self.activation_history.clear();
+        self.activation_history.push(active);
+    }
+
     /// 活性化履歴の末尾へ `view_id` を移す（重複させない）。
     fn note_activation(&mut self, view_id: ViewId) {
         self.activation_history.retain(|&id| id != view_id);
@@ -1047,6 +1069,29 @@ mod tests {
             pane.activation_history_recent_first().collect::<Vec<_>>(),
             vec![ids[3], ids[1], ids[2], ids[0]],
             "新しい順に並ばない"
+        );
+    }
+
+    /// 起動時の復元は履歴を**アクティブタブ 1 件へ畳む**（#1992）。
+    ///
+    /// `Pane::new` は先頭タブを履歴に積むので、素の `set_active_tab_index` で据えると
+    /// 履歴が 2 件（`[先頭, 復元したアクティブ]`）になり、起動直後に閉じた 1 回目で
+    /// **一度も表示していない先頭タブ**へ落ちる。畳んだあとは `Recent` が既定の規則へ倒れる。
+    #[test]
+    fn restoring_the_active_tab_collapses_the_history_to_that_tab() {
+        let mut pane = create_dummy_pane();
+        for name in [r"D:\one", r"D:\two"] {
+            pane.add_tab(VirtualPath::from_physical(PathBuf::from(name)));
+        }
+        let ids: Vec<_> = pane.tabs.iter().map(|tab| tab.view_id).collect();
+
+        pane.restore_active_tab_index(2);
+
+        assert_eq!(pane.active_tab_index(), 2);
+        assert_eq!(
+            pane.activation_history_recent_first().collect::<Vec<_>>(),
+            vec![ids[2]],
+            "先頭タブ（画面に出ていない）が履歴に残っている"
         );
     }
 

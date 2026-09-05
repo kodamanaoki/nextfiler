@@ -533,6 +533,108 @@ mod tests {
         );
     }
 
+    /// ラジオの id と [`CloseTabFocus`] の対応（表示順）。**テストは表そのものを持たず、
+    /// この 1 本の並びだけを見る**——`close_focus_controls` の対応表と同じ順で書いておくと、
+    /// 表の 2 つを入れ替えたときに初期選択と書き戻しの両方が落ちる。
+    const CLOSE_FOCUS_RADIOS: [(i32, CloseTabFocus); 5] = [
+        (ID_RADIO_CLOSE_FOCUS_RIGHT, CloseTabFocus::Right),
+        (ID_RADIO_CLOSE_FOCUS_LEFT, CloseTabFocus::Left),
+        (ID_RADIO_CLOSE_FOCUS_FIRST, CloseTabFocus::First),
+        (ID_RADIO_CLOSE_FOCUS_LAST, CloseTabFocus::Last),
+        (ID_RADIO_CLOSE_FOCUS_RECENT, CloseTabFocus::Recent),
+    ];
+
+    fn config_with_close_focus(value: Option<&str>) -> Config {
+        Config {
+            window: crate::domain::config::WindowConfig {
+                close_tab_focus: value.map(str::to_string),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    /// 保存済みの綴りで**画面のラジオの初期選択が決まる**（#1992）。
+    ///
+    /// `close_focus_controls` の対応表を入れ替えても、初期選択と書き戻しが同じ表を見るぶん
+    /// 自己整合して緑のままになる——**id で見る**ことでその取り違えを落とす。未設定・未知の
+    /// 綴りが既定（右）側を選ぶことも同じ表で見る。
+    #[test]
+    fn the_saved_value_decides_which_radio_is_checked() {
+        let cases = [
+            (None, CloseTabFocus::Right),
+            (Some(CLOSE_TAB_FOCUS_RIGHT), CloseTabFocus::Right),
+            (Some(CLOSE_TAB_FOCUS_LEFT), CloseTabFocus::Left),
+            (Some(CLOSE_TAB_FOCUS_FIRST), CloseTabFocus::First),
+            (Some(CLOSE_TAB_FOCUS_LAST), CloseTabFocus::Last),
+            (Some(CLOSE_TAB_FOCUS_RECENT), CloseTabFocus::Recent),
+            (Some("bogus"), CloseTabFocus::Right),
+        ];
+        for (value, expected) in cases {
+            let host = PanelHost::visible();
+            create(
+                host.container(),
+                HFONT::default(),
+                96,
+                &config_with_close_focus(value),
+            )
+            .expect("タブパネルを作れない");
+
+            for (id, focus) in CLOSE_FOCUS_RADIOS {
+                assert_eq!(
+                    TabPanel::is_checked(host.control(id)),
+                    focus == expected,
+                    "{value:?}: id={id} の選択状態"
+                );
+            }
+        }
+    }
+
+    /// OK 時は**選んだラジオの綴りを必ず書き出す**（#1992）。既定（右）側も書かないと、
+    /// 別の方針から戻したときに旧値が残って切り替えが効かない（#1261 / #1712 と同じ形）。
+    ///
+    /// 押すのはラジオの id 側で、期待は `AppConfig::close_tab_focus()` の解釈結果で見る
+    /// ——`write_to_config` が選択を無視して既定を固定で書いても落ちる。
+    #[test]
+    fn writing_back_records_the_selected_radio() {
+        for (id, expected) in CLOSE_FOCUS_RADIOS {
+            let host = PanelHost::visible();
+            let panel = create(
+                host.container(),
+                HFONT::default(),
+                96,
+                // 既定と違う値で開いて、書き戻しが**開いたときの値ではなく画面**を見ることまで
+                // 確かめる（`Recent` の回だけは初期値と一致するので、下で押し直しても変化なし）。
+                &config_with_close_focus(Some(CLOSE_TAB_FOCUS_RECENT)),
+            )
+            .expect("タブパネルを作れない");
+
+            unsafe {
+                for (other, _) in CLOSE_FOCUS_RADIOS {
+                    let check = if other == id {
+                        BST_CHECKED
+                    } else {
+                        BST_UNCHECKED
+                    };
+                    SendMessageW(
+                        host.control(other),
+                        BM_SETCHECK,
+                        Some(WPARAM(check)),
+                        Some(LPARAM(0)),
+                    );
+                }
+            }
+
+            let mut config = config_with_close_focus(Some(CLOSE_TAB_FOCUS_RECENT));
+            panel.write_to_config(&mut config);
+            assert_eq!(config.close_tab_focus(), expected, "id={id}");
+            assert!(
+                config.window.close_tab_focus.is_some(),
+                "id={id}: 既定側でもキーを消してはいけない"
+            );
+        }
+    }
+
     /// ラジオと綴りの対応が全網羅であること。`CloseTabFocus` に値を足して
     /// [`close_tab_focus_value`] を直し忘れると、書き戻しが別の綴りへ倒れる。
     #[test]

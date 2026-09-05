@@ -177,7 +177,10 @@ impl WindowState {
                 p.add_tab(path.clone());
             }
             // `startup_tabs` が範囲内へ丸め済み（タブ数はここで変わらない）。
-            p.set_active_tab_index(start.active_index);
+            // **`set_active_tab_index` ではなく復元用を使う**（#1992）。`Pane::new` が
+            // 先頭タブを履歴に積むが、ここでは先頭タブは画面に出ないまま差し替わるので、
+            // 残すと「直前にアクティブだったタブ」が未表示のタブを指す。
+            p.restore_active_tab_index(start.active_index);
             p
         };
 

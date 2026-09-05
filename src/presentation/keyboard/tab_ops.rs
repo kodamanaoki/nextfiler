@@ -1340,6 +1340,34 @@ mod tests {
         );
     }
 
+    /// 起動直後（セッション復元の直後）に `Recent` で閉じると、**既定（右）へ倒れる**
+    /// （#1992）。
+    ///
+    /// 履歴はセッション内の状態なので、復元直後はアクティブタブ 1 件しか無い。ここで
+    /// `Pane::new` が積んだ先頭タブが残っていると、**このセッションで一度も表示していない
+    /// タブ**へ落ちる——`state_with_tabs` は必ず `switch_tab` を踏むのでその形にならず、
+    /// 起動経路（`initialization.rs` の `make_pane`）と同じ組み立てをここで再現する。
+    #[test]
+    fn recent_falls_back_to_the_default_right_after_a_session_restore() {
+        use crate::presentation::windows::window_state::pane_test_support::create_test_state;
+
+        let mut state = create_test_state();
+        for name in [r"D:\one", r"D:\two", r"D:\three"] {
+            state.ui.pane_manager.panes[0].add_tab(vpath(name));
+        }
+        // 起動時の復元と同じ据え方（`switch_tab` は通らない）。
+        state.ui.pane_manager.panes[0].restore_active_tab_index(2);
+        set_close_tab_focus(&mut state, CLOSE_TAB_FOCUS_RECENT);
+
+        unsafe { close_active_tab(&mut state, null_hwnd()) };
+
+        assert_eq!(
+            active_path(&state),
+            vpath(r"D:\three"),
+            "履歴が復元したアクティブタブ 1 件だけなら右のタブへ倒れる"
+        );
+    }
+
     /// **左を閉じても表示中のタブは変わらない。** `Pane::remove_tab` はアクティブを番号で
     /// 据え置くため、素で呼ぶと 2 枚消えた時点でアクティブが別のタブへすり替わる。
     /// パスで確かめるのはそのため（index だけ見ると `0` になっているのは正しく見える）。
