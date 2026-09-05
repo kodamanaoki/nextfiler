@@ -503,6 +503,18 @@ pub trait TabControlOperation {
     fn apply_theme(&mut self, theme: &Theme, font: HFONT);
     fn set_dpi(&mut self, dpi: u32);
     fn hit_test(&self, pt: POINT) -> Option<usize>;
+    /// 右クリックメニューが対象にしているタブを立てる / 倒す（#1734）。
+    ///
+    /// 立っている間、そのタブは**ポインタが離れていても hover の見た目**で描かれる。
+    /// メニューは押したタブを対象に取るが選択もアクティブ化もしないので、これが唯一の
+    /// 「どれを基準に閉じようとしているか」の目印になる（ポップアップがキャプチャを取ると
+    /// hover は `WM_MOUSELEAVE` で消える）。
+    ///
+    /// 呼ぶのは
+    /// [`MainWindowActions::show_tab_context_menu`](crate::presentation::windows::main_window_actions::MainWindowActions)
+    /// だけで、開く直前に `Some` を、閉じた直後に `None` を渡す**1 往復**。選ばれずに閉じても
+    /// 倒すこと（倒し忘れると目印が居座る）。
+    fn set_menu_target(&mut self, index: Option<usize>);
     /// 支援技術向けの名前（#802）を現在のロケールで載せ直す（#1667）。既定 no-op。
     /// 詳細は [`ListViewOperation::apply_accessible_name`]。
     fn apply_accessible_name(&self) {}

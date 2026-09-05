@@ -284,21 +284,6 @@ fn context_menu_on_header(
     }
 }
 
-/// ツリーの**余白**（ノードの無い場所）を右クリックしたときに並べる項目（#1752）。
-///
-/// **場所に依らない項目だけ**を置く。余白には対象ノードが無いので、ノードを取る項目
-/// （新しいタブで開く / ピン留めを解除 / 接続先の管理）は 1 つも成り立たない——押していない
-/// 場所を対象にしてしまうのが #1742 で塞いだ穴で、同じ穴を逆向きに開けないための線引きである。
-/// 不変条件は `tree_blank_menu_items_do_not_depend_on_a_node` が見張る。
-///
-/// **どれもコマンドレジストリに登録済みにする。** 出どころがこのメニューだけだと、ツリーが行で
-/// 埋まって余白が無いときに一生開けない項目になる（#1530 と同型）。登録してあればコマンド
-/// パレットからも `[keybindings]` からも届く。
-///
-/// `[[user_commands]]` の帯はここには並べない。`context_menus` に「ツリーの背景」を足すと、
-/// マクロの対象になるノードが無いためアクティブペイン（＝押した場所とは別の場所）を指すしか
-/// なく、`$F` / `$D` が押していないフォルダーを指したまま外部プロセスが起動する。一覧の
-/// `background` スコープはカレントフォルダーという自然な対象があるので同じ扱いにはできない。
 /// タブの右クリックメニューが 1 項目にぶら下げる動き（#1734）。
 ///
 /// **`WM_COMMAND` へ流さずここで落とし先を決める。** `WM_COMMAND` は id しか運べず、
@@ -378,10 +363,10 @@ impl TabMenuEffect {
 }
 
 /// タブの右クリックメニューの 1 項目（#1734）。
-struct TabMenuItem {
+pub(crate) struct TabMenuItem {
     /// コマンド id。**ラベルはレジストリの `menu_key` から引く**ので、ここに文言は書かない
     /// （書くとパレットに出る名前とメニューの名前が割れる）。
-    command: usize,
+    pub(crate) command: usize,
     /// 押されたときの落とし先。
     effect: TabMenuEffect,
     /// 直前に区切り線を置くか。先頭に来たときは置かない。
@@ -395,7 +380,7 @@ struct TabMenuItem {
 /// [`TabMenuEffect::needs_tab`] が偽の項目だけを並べる——ツリー余白（#1752）と同じ線引きで、
 /// 押したタブが無い場所に「押したタブ」を取る項目を出さない。ユーザーコマンドの帯も余白には並べない（対象になるタブが無く、アクティブタブで
 /// 代用すると押していない場所で外部プロセスが動く）。
-const TAB_MENU_ITEMS: &[TabMenuItem] = &[
+pub(crate) const TAB_MENU_ITEMS: &[TabMenuItem] = &[
     TabMenuItem {
         command: menu::IDM_TAB_NEW,
         effect: TabMenuEffect::NewTab,
@@ -476,6 +461,21 @@ fn tab_menu_message(
         .message(pane_index, tab_index)
 }
 
+/// ツリーの**余白**（ノードの無い場所）を右クリックしたときに並べる項目（#1752）。
+///
+/// **場所に依らない項目だけ**を置く。余白には対象ノードが無いので、ノードを取る項目
+/// （新しいタブで開く / ピン留めを解除 / 接続先の管理）は 1 つも成り立たない——押していない
+/// 場所を対象にしてしまうのが #1742 で塞いだ穴で、同じ穴を逆向きに開けないための線引きである。
+/// 不変条件は `tree_blank_menu_items_do_not_depend_on_a_node` が見張る。
+///
+/// **どれもコマンドレジストリに登録済みにする。** 出どころがこのメニューだけだと、ツリーが行で
+/// 埋まって余白が無いときに一生開けない項目になる（#1530 と同型）。登録してあればコマンド
+/// パレットからも `[keybindings]` からも届く。
+///
+/// `[[user_commands]]` の帯はここには並べない。`context_menus` に「ツリーの背景」を足すと、
+/// マクロの対象になるノードが無いためアクティブペイン（＝押した場所とは別の場所）を指すしか
+/// なく、`$F` / `$D` が押していないフォルダーを指したまま外部プロセスが起動する。一覧の
+/// `background` スコープはカレントフォルダーという自然な対象があるので同じ扱いにはできない。
 pub(crate) const TREE_BLANK_MENU_COMMANDS: &[usize] = &[
     menu::IDM_TREE_REVEAL_CURRENT,
     menu::IDM_TREE_COLLAPSE_ALL,
@@ -1479,12 +1479,42 @@ impl MainWindowActions {
                         None => None,
                     };
 
+                    // 対象のタブに目印を出す（#1734）。メニューは押したタブを対象に取るが
+                    // 選択もアクティブ化もしないので、これが**唯一**の「どれを基準に閉じよう
+                    // としているか」の手がかりになる——ポインタの hover はポップアップが
+                    // キャプチャを取った時点で `WM_MOUSELEAVE` で消える。破壊的な項目
+                    // （他 / 左 / 右を閉じる）を対象不明のまま押させないための表示で、
+                    // 閉じた直後に必ず倒す（下の `act`。選ばれずに閉じても呼ばれる）。
+                    if let Some(tab_control) = state
+                        .ui
+                        .pane_manager
+                        .panes
+                        .get_mut(pane_index)
+                        .and_then(|pane| pane.tab_control.as_mut())
+                    {
+                        tab_control.set_menu_target(tab_index);
+                    }
+
                     Some(
                         PopupRequest::new(builder, hwnd_target, (screen_pt.x, screen_pt.y))
                             .with_data((tab_index, path, user_entries)),
                     )
                 },
                 |state, cmd, (tab_index, path, user_entries)| {
+                    // 目印を倒す。**選ばれなくても `act` は呼ばれる**ので、`Esc` で閉じても
+                    // 残らない。ユーザーコマンドの起動より前に倒すのは、起動が
+                    // `MessageBoxW`（件数の確認 #1345）を経由しうるためで、そこで目印が
+                    // 残ったままメニューだけ消えた画面になるのを避ける。
+                    if let Some(tab_control) = state
+                        .ui
+                        .pane_manager
+                        .panes
+                        .get_mut(pane_index)
+                        .and_then(|pane| pane.tab_control.as_mut())
+                    {
+                        tab_control.set_menu_target(None);
+                    }
+
                     // ユーザーコマンドの帯はここで起動し、`WM_COMMAND` へは流さない（一覧・
                     // ツリーと同じ理由）。マクロの対象は**押したタブ**で、アクティブタブでも
                     // アクティブペインの一覧でもない。ここで実行してよいのは `CreateProcessW`

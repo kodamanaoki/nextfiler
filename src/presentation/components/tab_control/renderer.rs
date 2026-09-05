@@ -35,6 +35,22 @@ pub(crate) struct DrawContext<'a> {
     pub(crate) spinner_phase: u32,
 }
 
+/// タブ 1 枚に載せる hover の濃さ（0..=1）。
+///
+/// 通常は hover のフェード（#682）だが、**右クリックメニューが対象にしているタブだけは
+/// ポインタが離れていても最大**にする（#1734）。ポップアップがキャプチャを取ると帯には
+/// `WM_MOUSELEAVE` が届いて hover が消えるので、これが無いと「他 / 左 / 右を閉じる」を選ぶ
+/// 瞬間に、どのタブを基準にしているかを示すものが画面上に 1 つも無くなる。
+///
+/// 選択中のタブに載せても [`draw_tab`] が選択色を優先するので見た目は変わらない——そちらは
+/// 選択の強調そのものが目印になっている。
+pub(crate) fn tab_hover_alpha(state: &TabState, index: usize) -> f32 {
+    if state.menu_target == Some(index) {
+        return 1.0;
+    }
+    state.hover.alpha(TabHoverTarget::Tab(index))
+}
+
 /// WM_PAINT ハンドラー。ダブルバッファリングで全タブを描画する。
 pub(crate) unsafe fn paint(window: HWND, state: &TabState) -> LRESULT {
     unsafe {
@@ -145,7 +161,7 @@ unsafe fn paint_tabs(hdc: HDC, state: &TabState) {
             }
             if let Some(item) = state.items.get(i) {
                 let is_selected = state.selected_index == Some(i);
-                let hover_alpha = state.hover.alpha(TabHoverTarget::Tab(i));
+                let hover_alpha = tab_hover_alpha(state, i);
                 let close_alpha = state.close_hover.alpha(i);
                 let offset = dragging.as_ref().map_or(0, |(_, _, offsets)| offsets[i]);
                 let slid = drag::offset_layout(layout, offset);

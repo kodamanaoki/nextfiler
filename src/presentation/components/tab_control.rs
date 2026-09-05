@@ -571,6 +571,20 @@ impl TabControlOperation for TabControl {
         // 窓の外で見えていないタブがコンテキストメニューの「閉じる」の対象になる。
         event_handler::tab_at(&self.state, pt)
     }
+
+    fn set_menu_target(&mut self, index: Option<usize>) {
+        if self.state.menu_target == index {
+            return;
+        }
+        self.state.menu_target = index;
+        // **同期で塗り直す。** 直後にポップアップがモーダルループへ入るので、`InvalidateRect`
+        // だけだと目印が出るのはメニューが開いたあと（＝重なった後）になりうる。ここで走る
+        // `WM_PAINT` は帯自身の `TabState` しか触らないため、`WindowState` の借用とは無関係。
+        self.invalidate();
+        unsafe {
+            let _ = windows::Win32::Graphics::Gdi::UpdateWindow(self.handle);
+        }
+    }
 }
 
 impl Drop for TabControl {
@@ -742,6 +756,45 @@ mod tests {
         // 選択中タブを削除 → 前のタブ(0)へ
         tc.delete_tab(1);
         assert_eq!(tc.state.selected_index, Some(0));
+    }
+
+    /// 右クリックメニューの対象タブは、**ポインタが載っていなくても** hover の見た目で
+    /// 描かれる（#1734）。
+    ///
+    /// ポップアップがキャプチャを取ると帯には `WM_MOUSELEAVE` が届いて hover が消えるので、
+    /// これが無いと「他 / 左 / 右を閉じる」を選ぶ瞬間に基準タブの目印が 1 つも無くなる。
+    /// **hover が 0 の状態で測る**のが要点——hover が載ったままの足場では、目印を消しても
+    /// 同じ値が返って緑になる。
+    #[test]
+    fn the_context_menu_target_is_drawn_as_hovered() {
+        use super::renderer::tab_hover_alpha;
+
+        let mut tc = make_tab_control();
+        tc.insert_tab(0, "A", None);
+        tc.insert_tab(1, "B", None);
+
+        assert_eq!(
+            tab_hover_alpha(&tc.state, 1),
+            0.0,
+            "前提: hover は載っていない"
+        );
+
+        tc.set_menu_target(Some(1));
+        assert_eq!(
+            tab_hover_alpha(&tc.state, 1),
+            1.0,
+            "対象タブは hover 相当で描く"
+        );
+        assert_eq!(
+            tab_hover_alpha(&tc.state, 0),
+            0.0,
+            "対象でないタブは変わらない"
+        );
+
+        // 閉じたら倒す。倒し忘れると目印が居座る（`show_tab_context_menu` の `act` が
+        // 選ばれなくても呼ぶ前提で、ここは状態側の受け口だけを確かめる）。
+        tc.set_menu_target(None);
+        assert_eq!(tab_hover_alpha(&tc.state, 1), 0.0);
     }
 
     #[test]
