@@ -479,6 +479,26 @@ impl PreviewHost {
         None
     }
 
+    /// 検索の帯を開く（テスト専用）。
+    ///
+    /// 実機の入口はキー（`/` → [`NFPV_OPEN_FIND`]）だけだが、`KeyEventFilter` の
+    /// 「帯に居るときの振り分け」を固定するテストは**帯が開いた状態の実 HWND**を要る。
+    #[cfg(test)]
+    pub fn open_find_for_test(&mut self) {
+        // SAFETY: focus_kind と同じ（UI スレッド上で WM_PAINT と直列）。
+        unsafe { open_find(self.hwnd) };
+    }
+
+    /// 検索の入力欄の HWND（テスト専用）。
+    #[cfg(test)]
+    pub fn find_input_hwnd_for_test(&self) -> Option<HWND> {
+        if self.state.is_null() {
+            return None;
+        }
+        // SAFETY: focus_kind と同じ。
+        unsafe { (*self.state).find.as_ref().map(|f| f.input_hwnd()) }
+    }
+
     /// 本文のキー処理が見る状態（#1362）。ホストの外へ出すのはこの 2 つだけ。
     pub fn body_key_state(
         &self,
