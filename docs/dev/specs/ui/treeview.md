@@ -314,10 +314,26 @@ Explorer から移植できたのが上の 2 つだけなのは、**NextFiler �
 ——あちらは設定変更やドライブ着脱の `rebuild_tree_roots` からも呼ばれるので、そこで積み
 直すと「前回終了時の展開」が起動中に何度も蘇ります。
 
-apply を呼ぶのは「ツリーの形が変わった」2 つの合流点です:
+apply を呼ぶのは 2 か所です:
 
-- `sync_tree_to_current` の末尾（起動直後の初回同期がそのまま最初の一押しになる）
-- `handle_tree_expansion_complete`（子が着いて次の段へ進めるようになった時）
+- `TreeController::start_pending_expansions` — 起動時の入口。**`notifier.set_hwnd` の後**に
+  `main_window.rs` から 1 回だけ呼ぶ
+- `handle_tree_expansion_complete` — 子が着いて次の段へ進めるようになった時
+
+**URL 追随（`sync_tree_to_current`）からは呼びません。** あちらは `WM_CREATE` の初回列挙
+からも走ります（`apply_initial_listing` → `apply_items_to_pane` → `PanelHost::url_changed`
+→ `TreeViewPanel::on_url_changed`）。そこから子ロードを投入すると、完了通知の宛先がまだ
+無いので **HWND=0 で破棄され**、しかも `in_flight_expansions` にエントリだけが残ります。
+すると下記の「走行中は投げ直さない」ガードが以降の再投入を永久に塞ぎ、ツリーは**展開の印
+だけ付いて子が 0 件**のまま止まります（実機で再現した不具合）。ロール解決・状態バッジ・
+ディレクトリ監視・初回列挙の開き直し（#1956）が `main_window.rs` で撒き直されているのと
+同じ制約で、同じ場所へ揃えてあります。
+
+起動時の入口は、始める前に **`in_flight_expansions` を捨てます**。そこへ来た時点の台帳には
+`WM_CREATE` 中に投入されて完了通知を失ったジョブしか入っていません（メッセージループはまだ
+回っていない）。現在地が深い場所に復元されたセッションでは祖先チェーンの投入が先に台帳を
+埋めており、残したまま始めるとその枝の復元がまるごと塞がれます。捨てても、遅れて届く
+completion は `handle_tree_expansion_complete` の JobId 照合で破棄されるだけです。
 
 プログラム的な展開は `ILVN_EXPAND_NEEDED` を飛ばさないので、**子のロードは自分で投げます**
 （祖先チェーンを開く `sync_tree_to_current` と同じ事情）。投入の前に

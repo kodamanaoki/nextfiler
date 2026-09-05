@@ -298,10 +298,6 @@ impl TreeController {
             }
         }
 
-        // 起動時に復元する展開（#1456）。起動直後の初回同期がそのまま最初の一押しになる。
-        // 後始末（監視の張り替えとロール解決の投入）は下の 2 行が兼ねるので、ここでは呼ばない。
-        Self::apply_pending_expansions(state, hwnd);
-
         // ツリーのローカルディレクトリ監視 (#537) を現在の展開状態へ追従させる。
         Self::reconcile_tree_watchers(state, hwnd);
 
@@ -419,11 +415,39 @@ impl TreeController {
         })
     }
 
+    /// 起動時に、前回の展開の復元を開始する（#1456）。**`notifier.set_hwnd` の後に 1 回だけ**
+    /// 呼ぶ（`main_window.rs` の `CreateWindowExW` 復帰後）。
+    ///
+    /// # なぜ URL 追随から起こさないのか
+    ///
+    /// `sync_tree_to_current` は **`WM_CREATE` の初回列挙からも走る**
+    /// （`apply_initial_listing` → `apply_items_to_pane` → `PanelHost::url_changed` →
+    /// `TreeViewPanel::on_url_changed`）。そこから子ロードを投入すると、完了通知の宛先が
+    /// まだ無いので **HWND=0 で破棄され**、しかも `in_flight_expansions` にエントリだけが
+    /// 残る。すると「走行中は投げ直さない」ガードが以降の再投入を永久に塞ぎ、ツリーは
+    /// **展開の印だけ付いて子が 0 件**のまま止まる（実機で再現）。ロール解決・状態バッジ・
+    /// ディレクトリ監視・初回列挙の開き直しが `main_window.rs` で撒き直されているのと
+    /// 同じ制約で、同じ場所へ揃えてある。
+    ///
+    /// # 台帳を捨ててから始める
+    ///
+    /// ここへ来た時点の `in_flight_expansions` は、**`WM_CREATE` 中に投入されて完了通知を
+    /// 失ったジョブ**しか入っていない（メッセージループはまだ回っていない）。残したまま
+    /// 始めると、現在地が深い場所に復元されたセッションでは祖先チェーンの投入が先に台帳を
+    /// 埋めており、その枝の復元がまるごと塞がれる。捨てても、遅れて届く completion は
+    /// `handle_tree_expansion_complete` の JobId 照合で破棄されるだけで害はない。
+    pub fn start_pending_expansions(state: &mut WindowState, hwnd: HWND) {
+        state.ui.tree_view_state.in_flight_expansions.clear();
+        if Self::apply_pending_expansions(state, hwnd) {
+            Self::on_tree_expansion_changed(state, hwnd);
+        }
+    }
+
     /// 起動時に復元する展開（#1456）を進める。ノードを 1 つでも開いたら `true`。
     ///
-    /// 呼ぶのは「ツリーの形が変わった」2 つの合流点——[`Self::sync_tree_to_current`] の末尾
-    /// （起動直後の初回同期がそのまま最初の一押しになる）と、
+    /// 呼ぶのは 2 か所——起動時の入口 [`Self::start_pending_expansions`] と、
     /// [`Self::handle_tree_expansion_complete`]（子が着いて次の段へ進めるようになった時）。
+    /// **URL 追随（`sync_tree_to_current`）からは呼ばない**。理由は入口側の doc を参照。
     ///
     /// プログラム的な展開は `ILVN_EXPAND_NEEDED` を飛ばさないので、**子のロードは自分で投げる**
     /// （祖先チェーンを開く [`Self::sync_tree_to_current`] と同じ事情）。
@@ -4247,6 +4271,51 @@ mod tests {
         assert_eq!(
             state.ui.tree_view_state.in_flight_expansions[&roots[0]], first,
             "走行中のジョブを差し替えている（＝キャンセルして投げ直した）"
+        );
+    }
+
+    /// **URL 追随からは復元を起こさない**（#1456 の実機不合格の回帰止め）。
+    ///
+    /// `sync_tree_to_current` は `WM_CREATE` の初回列挙からも走る（`apply_initial_listing`
+    /// → `apply_items_to_pane` → `PanelHost::url_changed`）。そこから子ロードを投入すると
+    /// 完了通知が HWND=0 で破棄され、`in_flight_expansions` に残ったエントリが以降の再投入を
+    /// 塞ぐ。実機では「`C:\` の展開の印は付くのに子が 0 件」で止まった。
+    #[test]
+    fn syncing_the_tree_does_not_start_the_restore() {
+        let (mut state, _roots) = pending_expansion_with_unloaded_parent();
+
+        TreeController::sync_tree_with_current_path(&mut state, HWND(std::ptr::null_mut()));
+
+        assert!(
+            state.ui.tree_view_state.in_flight_expansions.is_empty(),
+            "追随から子ロードを投入している（HWND 確定前だと完了通知が捨てられる）"
+        );
+        assert_eq!(
+            state.ui.tree_view_state.pending_expansions.len(),
+            1,
+            "待ち行列は起動時の入口まで手つかずで残る"
+        );
+    }
+
+    /// 起動時の入口は、**`WM_CREATE` 期の死んだ投入記録を捨ててから**始める（#1456）。
+    ///
+    /// 現在地が深い場所に復元されたセッションでは、`WM_CREATE` 中の祖先チェーンの投入が
+    /// 先に `in_flight_expansions` を埋めている。その完了通知は HWND=0 で捨てられて二度と
+    /// 来ないので、台帳を残したまま始めると「走行中は投げ直さない」ガードがその枝の復元を
+    /// 永久に塞ぐ。
+    #[test]
+    fn starting_the_restore_discards_the_pre_hwnd_submissions() {
+        let (mut state, roots) = pending_expansion_with_unloaded_parent();
+        // `WM_CREATE` 期の投入を模す。この completion は届かない。
+        TreeController::apply_pending_expansions(&mut state, HWND(std::ptr::null_mut()));
+        let stale = state.ui.tree_view_state.in_flight_expansions[&roots[0]];
+
+        TreeController::start_pending_expansions(&mut state, HWND(std::ptr::null_mut()));
+
+        let fresh = state.ui.tree_view_state.in_flight_expansions[&roots[0]];
+        assert_ne!(
+            fresh, stale,
+            "届かない投入記録が残ったままで、子ロードが投げ直されていない"
         );
     }
 
