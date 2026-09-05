@@ -1701,7 +1701,7 @@ fn draw_grid_cell(
         SetTextColor(hdc, label_color);
         // 名前列と同じ規則で拡張子を残す（#1554）。矩形はインラインリネーム（#899）の `EDIT` と
         // 共有しているので動かさず、詰めるのは文字列だけ。
-        let label = display_name(&roles);
+        let label = display_name(roles);
         let fitted = fit_name_cached(
             state,
             hdc,
