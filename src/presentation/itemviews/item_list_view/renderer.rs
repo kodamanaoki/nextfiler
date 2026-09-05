@@ -1381,9 +1381,11 @@ fn draw_rows(
                     color
                 }
             };
-            // デコレータ（#887）の `text_color`（拡張子別色分け #865）は**名前列だけ**に効かせる。
-            // 行全体へ広げると、サイズ・種類・更新日時まで色が付いて一覧が読みにくくなる。
-            // 更新日時列は別ロール（`modified_color` #1416）を持ち、[`cell_text_color`] が引く。
+            // デコレータ（#887）の `text_color`（拡張子別色分け #865・偽装名の警告 #1372・
+            // 属性の色分け #1438）は**名前列だけ**に効かせる。
+            // 行全体へ広げると、サイズ・種類・日時まで色が付いて一覧が読みにくくなる。
+            // 日時の 2 列は別ロール（`modified_color` #1416 / `created_color` #1438）を持ち、
+            // [`cell_text_color`] が引く。
             // 薄表示（`dimmed`）は逆に行の状態そのものなので、全列とグリフに一律で効く。
             let name_text = dim(roles.text_color.map(COLORREF).unwrap_or(default_text));
             let cell_text = dim(default_text);
@@ -1481,7 +1483,7 @@ fn draw_rows(
                         right: x + spec.width - CELL_PADDING,
                         bottom: row_y + row_h,
                     };
-                    // 更新日時列だけは経過時間の色（#1416）で描く。どの列がどの色を使うかは
+                    // 日時の 2 列は経過時間の色（#1416 / #1438）で描く。どの列がどの色を使うかは
                     // [`cell_text_color`] が 1 か所で決め、ここは毎セル入れ直すだけにする
                     // （色付きの列が増えても「戻し忘れて隣の列へ滲む」形の欠陥が作れない）。
                     SetTextColor(

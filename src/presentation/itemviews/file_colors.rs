@@ -221,6 +221,11 @@ impl FileAttrKind {
     ///
     /// 他の属性はフォルダーでも意味が変わらない（システムフォルダー・隠しフォルダー・
     /// NTFS 圧縮/暗号化はディレクトリ単位で付く）。
+    ///
+    /// **これは規則表の唯一の例外**——`attr = "readonly"` と書いた利用者でも、フォルダーには
+    /// 色が付かない（他は「解釈できない行だけ捨てる」で、書いた行は必ず効く）。#1474 の
+    /// 評価式基盤で `when = "<式>"` を書けるようになったら、この例外は
+    /// `readonly && !is_dir` を利用者が自分で書ける形になって消せる。
     fn applies_to_dir(self) -> bool {
         !matches!(self, FileAttrKind::ReadOnly)
     }
@@ -2342,6 +2347,64 @@ mod tests {
             expected[..],
             "config.toml.example の [[file_colors.attribute_rules]] が内蔵既定と食い違う"
         );
+    }
+
+    /// `config.toml.example` が**例として配る**規則の色に要求する色相距離（度）。
+    ///
+    /// 内蔵既定に課す [`MIN_WARNING_HUE_DISTANCE`]（40°）より緩いのは、既定色と違って
+    /// この色を採るかどうかは利用者が選ぶため。それでも門を置くのは、**例はそのまま
+    /// 写される**から——`config_repository` の検査が example を全行 uncomment して読ませている
+    /// とおり、ここが利用者の唯一の入口になる。
+    ///
+    /// 30° は「既にグループ色どうしが取っている最小距離」（`Audio` 181.1° と `Document` 213.1°
+    /// の 32.0°）のすぐ下。これ以上緩めると**同一色**を配っても門を通る——実際、最初の例は
+    /// 圧縮属性に `document` グループとビット単位で同じ色を書いており、コメントだけが
+    /// 「色相が近い」と誤って主張していた（セルフレビュー medium）。
+    const MIN_EXAMPLE_HUE_DISTANCE: f64 = 30.0;
+
+    #[test]
+    fn config_example_rule_colors_are_distinguishable() {
+        // 既定の 2 規則は同じ 1 色なので、比較対象から属性色そのものは外す（自分との距離 0°）。
+        for (dark, attribute) in [
+            (false, DEFAULT_ATTRIBUTE_COLOR.0),
+            (true, DEFAULT_ATTRIBUTE_COLOR.1),
+        ] {
+            let warning = if dark {
+                SUSPICIOUS_COLOR.1
+            } else {
+                SUSPICIOUS_COLOR.0
+            };
+            let others: Vec<(String, u32)> = DEFAULT_COLORS
+                .iter()
+                .map(|(group, light_rgb, dark_rgb)| {
+                    (
+                        group.as_str().to_string(),
+                        if dark { *dark_rgb } else { *light_rgb },
+                    )
+                })
+                .chain([("偽装名の警告".to_string(), warning)])
+                .collect();
+            for (attr, light_rgb, dark_rgb) in documented_attribute_rules() {
+                let rgb = if dark { dark_rgb } else { light_rgb };
+                if rgb == attribute {
+                    continue; // 既定の属性色をそのまま書いた規則（既定の 2 本）。
+                }
+                let Some(rule_hue) = hue_degrees(rgb) else {
+                    continue;
+                };
+                for (label, fg) in &others {
+                    let Some(other_hue) = hue_degrees(*fg) else {
+                        continue;
+                    };
+                    let distance = hue_distance(rule_hue, other_hue);
+                    assert!(
+                        distance >= MIN_EXAMPLE_HUE_DISTANCE,
+                        "example の attr = {attr:?} に書いた {} 用色 #{rgb:06X}（色相 {rule_hue:.0}°）は {label} の #{fg:06X}（{other_hue:.0}°）と {distance:.0}° しか離れていない",
+                        if dark { "ダーク" } else { "ライト" },
+                    );
+                }
+            }
+        }
     }
 
     #[test]

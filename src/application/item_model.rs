@@ -221,8 +221,8 @@ pub struct ItemRoles {
 /// 安定 ID（source index 等）をキーに事前計算した結果を参照するだけに留め、`decorate` 内で
 /// 同期 I/O や重い計算を行わないこと。
 pub trait RowDecorator: Send + Sync {
-    /// `item` に対応する `roles` の `text_color` / `modified_color` / `overlays` / `dimmed` を
-    /// 必要に応じて埋める。
+    /// `item` に対応する `roles` の `text_color` / `modified_color` / `created_color` /
+    /// `overlays` / `dimmed` を必要に応じて埋める。
     /// 何もしなければ既定の描画（単色・オーバーレイ無し・非薄表示）になる。可視行ごと・再描画ごとに
     /// 呼ばれるため軽量に保つこと（詳細はトレイトのドキュメント参照）。
     fn decorate(&self, item: &FileItem, roles: &mut ItemRoles);
