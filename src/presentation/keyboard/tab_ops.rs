@@ -451,50 +451,87 @@ pub unsafe fn close_tabs(
     true
 }
 
-/// アクティブタブ以外をすべて閉じる（[`menu::IDM_TAB_CLOSE_OTHERS`]、#1428）。
+/// 一括クローズが「どのタブを基準にどちら側を閉じるか」（#1428 / #1734）。
 ///
-/// [`menu::IDM_TAB_CLOSE_OTHERS`]: crate::presentation::components::menu::IDM_TAB_CLOSE_OTHERS
+/// **基準は引数で受け取る。** キー / パレット由来はアクティブタブを渡すが、タブの右クリック
+/// メニュー（#1734）は**押したタブ**を渡す——押したタブがアクティブとは限らず、そこで
+/// アクティブを見に行くと利用者が指していないタブの隣が閉じる。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloseRange {
+    /// 基準タブ以外すべて（[`menu::IDM_TAB_CLOSE_OTHERS`]）。
+    ///
+    /// [`menu::IDM_TAB_CLOSE_OTHERS`]: crate::presentation::components::menu::IDM_TAB_CLOSE_OTHERS
+    Others,
+    /// 基準タブより左すべて（[`menu::IDM_TAB_CLOSE_LEFT`]）。
+    ///
+    /// [`menu::IDM_TAB_CLOSE_LEFT`]: crate::presentation::components::menu::IDM_TAB_CLOSE_LEFT
+    Left,
+    /// 基準タブより右すべて（[`menu::IDM_TAB_CLOSE_RIGHT`]）。
+    ///
+    /// [`menu::IDM_TAB_CLOSE_RIGHT`]: crate::presentation::components::menu::IDM_TAB_CLOSE_RIGHT
+    Right,
+}
+
+/// `tab_count` 枚の帯で `anchor` を基準に [`CloseRange`] が閉じる index を返す（#1734）。
+///
+/// **Win32 も `WindowState` も要らない純関数にしてある。** 右クリックメニューはこの結果が
+/// 空かどうかで項目を淡色化する（[`MainWindowActions::show_tab_context_menu`]）ので、
+/// 「閉じるものが無い」の判定が**掲載側と実行側で 1 つ**になる。別々に書くと、淡色でないのに
+/// 押しても何も起きない（またはその逆）が静かに生まれる。
+///
+/// 基準が範囲外なら空を返す。閉じられる枚数の上限（最後の 1 枚は閉じない）は
+/// [`close_tabs`] が見るので、ここでは基準を除くだけでよい——`anchor` 自身は必ず残るため、
+/// どの範囲でも全枚数にはならない。
+///
+/// [`MainWindowActions::show_tab_context_menu`]:
+///     crate::presentation::windows::main_window_actions::MainWindowActions
+pub fn close_range_targets(range: CloseRange, tab_count: usize, anchor: usize) -> Vec<usize> {
+    if anchor >= tab_count {
+        return Vec::new();
+    }
+    match range {
+        CloseRange::Others => (0..tab_count).filter(|&i| i != anchor).collect(),
+        CloseRange::Left => (0..anchor).collect(),
+        CloseRange::Right => (anchor + 1..tab_count).collect(),
+    }
+}
+
+/// `pane_index` の `anchor` を基準に `range` のタブを閉じる（#1428 / #1734）。
+///
+/// 対象の計算は [`close_range_targets`]、閉じる手順は [`close_tabs`] が持つ。ここは 2 つを
+/// 繋ぐだけで判断を持たない。
 ///
 /// # Safety
 /// Win32 window operations for tab management.
-pub unsafe fn close_other_tabs(state: &mut WindowState, window: HWND) {
-    let pane_index = state.ui.pane_manager.active_pane_index();
+pub unsafe fn close_tabs_in_range(
+    state: &mut WindowState,
+    window: HWND,
+    pane_index: usize,
+    anchor: usize,
+    range: CloseRange,
+) {
     let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
         return;
     };
-    let active = pane.active_tab_index;
-    let targets: Vec<usize> = (0..pane.tabs.len()).filter(|&i| i != active).collect();
+    let targets = close_range_targets(range, pane.tabs.len(), anchor);
     unsafe { close_tabs(state, window, pane_index, &targets) };
 }
 
-/// アクティブタブより左のタブをすべて閉じる（[`menu::IDM_TAB_CLOSE_LEFT`]、#1428）。
+/// アクティブペインのアクティブタブを基準に `range` のタブを閉じる（#1428）。
 ///
-/// [`menu::IDM_TAB_CLOSE_LEFT`]: crate::presentation::components::menu::IDM_TAB_CLOSE_LEFT
+/// キー / コマンドパレット由来の入口。基準を「アクティブタブ」に決めているのは**ここだけ**で、
+/// 実際に閉じる処理は [`close_tabs_in_range`] と共有する（#1734 の右クリックメニューは同じ
+/// 関数へ押したタブを渡す）。
 ///
 /// # Safety
 /// Win32 window operations for tab management.
-pub unsafe fn close_left_tabs(state: &mut WindowState, window: HWND) {
+pub unsafe fn close_tabs_around_active(state: &mut WindowState, window: HWND, range: CloseRange) {
     let pane_index = state.ui.pane_manager.active_pane_index();
     let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
         return;
     };
-    let targets: Vec<usize> = (0..pane.active_tab_index).collect();
-    unsafe { close_tabs(state, window, pane_index, &targets) };
-}
-
-/// アクティブタブより右のタブをすべて閉じる（[`menu::IDM_TAB_CLOSE_RIGHT`]、#1428）。
-///
-/// [`menu::IDM_TAB_CLOSE_RIGHT`]: crate::presentation::components::menu::IDM_TAB_CLOSE_RIGHT
-///
-/// # Safety
-/// Win32 window operations for tab management.
-pub unsafe fn close_right_tabs(state: &mut WindowState, window: HWND) {
-    let pane_index = state.ui.pane_manager.active_pane_index();
-    let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
-        return;
-    };
-    let targets: Vec<usize> = (pane.active_tab_index + 1..pane.tabs.len()).collect();
-    unsafe { close_tabs(state, window, pane_index, &targets) };
+    let anchor = pane.active_tab_index;
+    unsafe { close_tabs_in_range(state, window, pane_index, anchor, range) };
 }
 
 /// `Ctrl+PageUp` / `Ctrl+PageDown`
@@ -542,7 +579,34 @@ pub unsafe fn duplicate_active_tab(state: &mut WindowState, window: HWND) {
     let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
         return;
     };
-    let path = pane.get_current_path().clone();
+    let tab_index = pane.active_tab_index;
+    unsafe { duplicate_tab(state, window, pane_index, tab_index) };
+}
+
+/// `pane_index` の `tab_index` のタブを複製する（#1734）。
+///
+/// 複製元を**明示で受け取る**のが [`duplicate_active_tab`] との違い。右クリックメニューは
+/// 押したタブを渡すので、`pane.get_current_path()`（＝アクティブタブの場所）を見てはならない
+/// ——非アクティブなタブを押したときに、見えている別のタブが複製される。
+///
+/// # Safety
+/// Win32 window operations for tab management.
+pub unsafe fn duplicate_tab(
+    state: &mut WindowState,
+    window: HWND,
+    pane_index: usize,
+    tab_index: usize,
+) {
+    let Some(tab) = state
+        .ui
+        .pane_manager
+        .panes
+        .get(pane_index)
+        .and_then(|pane| pane.tabs.get(tab_index))
+    else {
+        return;
+    };
+    let path = tab.navigator.get_current_path().clone();
     unsafe {
         NavigationController::open_path_in_new_tab(state, window, pane_index, path, None);
     }
@@ -1074,10 +1138,6 @@ mod tests {
         HWND(std::ptr::null_mut())
     }
 
-    /// 「左を閉じる」/「右を閉じる」を 1 つの表で回すための別名（直接書くと
-    /// `clippy::type_complexity` に当たる）。
-    type CloseFn = unsafe fn(&mut WindowState, HWND);
-
     /// **左を閉じても表示中のタブは変わらない。** `Pane::remove_tab` はアクティブを番号で
     /// 据え置くため、素で呼ぶと 2 枚消えた時点でアクティブが別のタブへすり替わる。
     /// パスで確かめるのはそのため（index だけ見ると `0` になっているのは正しく見える）。
@@ -1086,7 +1146,7 @@ mod tests {
         let (mut state, selected) = state_with_tabs(2);
         let before = active_path(&state);
 
-        unsafe { close_left_tabs(&mut state, null_hwnd()) };
+        unsafe { close_tabs_around_active(&mut state, null_hwnd(), CloseRange::Left) };
 
         assert_eq!(tab_paths(&state).len(), 2, "左の 2 枚が閉じるべき");
         assert_eq!(
@@ -1107,7 +1167,7 @@ mod tests {
         let (mut state, selected) = state_with_tabs(1);
         let before = active_path(&state);
 
-        unsafe { close_right_tabs(&mut state, null_hwnd()) };
+        unsafe { close_tabs_around_active(&mut state, null_hwnd(), CloseRange::Right) };
 
         assert_eq!(tab_paths(&state).len(), 2, "右の 2 枚が閉じるべき");
         assert_eq!(state.ui.pane_manager.panes[0].active_tab_index, 1);
@@ -1121,7 +1181,7 @@ mod tests {
         let (mut state, selected) = state_with_tabs(2);
         let before = active_path(&state);
 
-        unsafe { close_other_tabs(&mut state, null_hwnd()) };
+        unsafe { close_tabs_around_active(&mut state, null_hwnd(), CloseRange::Others) };
 
         assert_eq!(tab_paths(&state), vec![before], "残るのはアクティブだけ");
         assert_eq!(state.ui.pane_manager.panes[0].active_tab_index, 0);
@@ -1143,7 +1203,7 @@ mod tests {
         let (mut state, _) = state_with_tabs(1);
         let _rx = attach_listing_job_manager(&mut state);
 
-        unsafe { close_right_tabs(&mut state, null_hwnd()) };
+        unsafe { close_tabs_around_active(&mut state, null_hwnd(), CloseRange::Right) };
 
         assert!(
             state.ui.pane_manager.panes[0]
@@ -1198,18 +1258,17 @@ mod tests {
     /// 「最後の 1 枚は閉じない」と揃える）。
     #[test]
     fn closing_at_the_edges_does_nothing() {
-        let cases: [(usize, CloseFn); 2] = [(0, close_left_tabs), (3, close_right_tabs)];
-        for (active, close) in cases {
+        for (active, range) in [(0, CloseRange::Left), (3, CloseRange::Right)] {
             let (mut state, _) = state_with_tabs(active);
             let before = tab_paths(&state);
-            unsafe { close(&mut state, null_hwnd()) };
+            unsafe { close_tabs_around_active(&mut state, null_hwnd(), range) };
             assert_eq!(tab_paths(&state), before, "端では 1 枚も閉じない");
         }
 
         use crate::presentation::windows::window_state::pane_test_support::create_test_state;
         let mut single = create_test_state();
         let before = tab_paths(&single);
-        unsafe { close_other_tabs(&mut single, null_hwnd()) };
+        unsafe { close_tabs_around_active(&mut single, null_hwnd(), CloseRange::Others) };
         assert_eq!(tab_paths(&single), before, "1 枚しかなければ閉じない");
     }
 
@@ -1276,6 +1335,77 @@ mod tests {
         assert!(
             focus_restored_when_closing_in(0),
             "対照: アクティブペイン自身のタブを閉じたときは従来どおり復元する"
+        );
+    }
+
+    /// [`close_range_targets`] の表。基準タブは**どの範囲でも必ず残る**ので、全枚数を
+    /// 返すことは無い（[`close_tabs`] の「最後の 1 枚は閉じない」に当たらない）。
+    ///
+    /// 空を返す組み合わせは、右クリックメニューが項目を淡色化する条件そのものである
+    /// （#1734。判定を 2 か所へ割らないための共有点）。
+    #[test]
+    fn close_range_targets_are_relative_to_the_anchor() {
+        let cases: [(CloseRange, usize, usize, Vec<usize>); 9] = [
+            (CloseRange::Others, 4, 1, vec![0, 2, 3]),
+            (CloseRange::Left, 4, 1, vec![0]),
+            (CloseRange::Right, 4, 1, vec![2, 3]),
+            // 端と 1 枚だけ——ここが空になる＝メニューでは淡色。
+            (CloseRange::Left, 4, 0, vec![]),
+            (CloseRange::Right, 4, 3, vec![]),
+            (CloseRange::Others, 1, 0, vec![]),
+            (CloseRange::Left, 1, 0, vec![]),
+            (CloseRange::Right, 1, 0, vec![]),
+            // 基準が範囲外（帯とモデルが一瞬ずれた場合）は何も返さない。
+            (CloseRange::Others, 3, 5, vec![]),
+        ];
+        for (range, count, anchor, expected) in cases {
+            assert_eq!(
+                close_range_targets(range, count, anchor),
+                expected,
+                "{range:?} / {count} 枚 / 基準 {anchor}"
+            );
+        }
+    }
+
+    /// **基準はアクティブタブではなく引数で決まる**（#1734）。非アクティブなタブを基準に
+    /// 「他を閉じる」と、残るのはその**押したタブ**であってアクティブタブではない。
+    ///
+    /// アクティブタブ（`D:\\three`）を基準にした対照を並べてある——対照が無いと、たまたま
+    /// 両者が一致する足場で「基準を運べている」と読み違える。
+    #[test]
+    fn closing_around_an_explicit_anchor_spares_that_tab() {
+        let (mut state, selected) = state_with_tabs(3);
+
+        unsafe { close_tabs_in_range(&mut state, null_hwnd(), 0, 1, CloseRange::Others) };
+
+        assert_eq!(
+            tab_paths(&state),
+            vec![vpath("D:\\one")],
+            "残るのは押したタブ（アクティブだった D:\\three ではない）"
+        );
+        assert_eq!(*selected.lock().unwrap(), 0);
+
+        let (mut state, _) = state_with_tabs(3);
+        unsafe { close_tabs_around_active(&mut state, null_hwnd(), CloseRange::Others) };
+        assert_eq!(
+            tab_paths(&state),
+            vec![vpath("D:\\three")],
+            "対照: 基準を渡さない入口はアクティブタブを残す"
+        );
+    }
+
+    /// **複製は押したタブの場所を写す。** `pane.get_current_path()`（アクティブタブの場所）を
+    /// 見ていると、非アクティブなタブを押したときに見えている別のタブが複製される。
+    #[test]
+    fn duplicating_copies_the_given_tab_not_the_active_one() {
+        let (mut state, _) = state_with_tabs(3);
+
+        unsafe { duplicate_tab(&mut state, null_hwnd(), 0, 1) };
+
+        assert_eq!(
+            tab_paths(&state).last(),
+            Some(&vpath("D:\\one")),
+            "末尾に増えるのは押したタブと同じ場所"
         );
     }
 

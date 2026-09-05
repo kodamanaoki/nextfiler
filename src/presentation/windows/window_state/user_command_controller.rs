@@ -251,6 +251,18 @@ pub enum MacroTarget {
     /// 同型）。ノードは `PopupRequest` の `data` で運ぶので、メニューを開いている間に選択が
     /// 動いても押した行のままである。
     TreeNode(crate::domain::virtual_path::VirtualPath),
+    /// タブバーで右クリックしたタブ（#1734）。
+    ///
+    /// アクティブタブで埋めてはならない——押したタブがアクティブとは限らず、そうすると
+    /// 利用者が見ていない場所で外部ツールが動く（[`TreeNode`](Self::TreeNode) と同じ理由）。
+    ///
+    /// **ペイン番号も一緒に運ぶ。** タブは必ずどちらかのペインに属しており、`$O`（逆ペイン）の
+    /// 「逆」はそのペインから見た側である。アクティブペインから数えると、非アクティブ側の
+    /// タブを押したときに `$D` と `$O` が同じペインを指しうる。
+    Tab {
+        pane_index: usize,
+        path: crate::domain::virtual_path::VirtualPath,
+    },
 }
 
 pub struct UserCommandController;
@@ -688,26 +700,36 @@ impl UserCommandController {
     fn macro_values(state: &WindowState, pane_index: usize, target: &MacroTarget) -> MacroValues {
         match target {
             MacroTarget::ActivePane => Self::pane_macro_values(state, pane_index),
-            MacroTarget::TreeNode(vpath) => Self::tree_macro_values(state, pane_index, vpath),
+            MacroTarget::TreeNode(vpath) => Self::place_macro_values(state, pane_index, vpath),
+            MacroTarget::Tab { pane_index, path } => {
+                Self::place_macro_values(state, *pane_index, path)
+            }
         }
     }
 
-    /// ツリーで右クリックしたノードから作る値（#1735）。
+    /// **場所そのもの**を指す対象から作る値——ツリーで右クリックしたノード（#1735）と、
+    /// タブバーで右クリックしたタブ（#1734）。
     ///
-    /// # ノードは「項目」であると同時に「場所」である
+    /// # 対象は「項目」であると同時に「場所」である
     ///
-    /// 一覧では `$F`（カーソル項目）と `$D`（カレントフォルダー）が別物だが、ツリーのノードは
-    /// **それ自体が場所**で、中身を覗いている容れ物が別にあるわけではない。したがって `$F` も
-    /// `$D` も押したノードにする。`$D` を親フォルダーにすると、利用者が押していないフォルダーが
-    /// 対象になり、まさに #1103 / #1113 の「別の対象で動く」になる。
+    /// 一覧では `$F`（カーソル項目）と `$D`（カレントフォルダー）が別物だが、ツリーのノードも
+    /// タブも**それ自体が場所**で、中身を覗いている容れ物が別にあるわけではない。したがって
+    /// `$F` も `$D` も押した対象にする。`$D` を親フォルダーにすると、利用者が押していない
+    /// フォルダーが対象になり、まさに #1103 / #1113 の「別の対象で動く」になる。
     ///
-    /// `$MF` はノード 1 件。ツリーに複数チェックは無いので、一覧側の「未チェックならカーソル行
-    /// 1 件へ落とす」規則をそのまま当てはめる（値なしにすると `$MF` を書いた登録だけがツリーで
-    /// 黙って動かない）。
+    /// **タブが持つ一覧の選択（カーソル行・チェック）は使わない。** 非アクティブなタブの一覧は
+    /// 生きているので `$F` / `$MF` をそこから埋めることは技術的には可能だが、右クリックした
+    /// 瞬間に利用者へ見えていない選択で外部プロセスが動く——同じ穴を向きだけ変えて開けること
+    /// になる。タブは場所として扱う。
     ///
-    /// `$O` だけは一覧側と同じ導出（逆ペインのカレント）を使う。ツリーは左右どちらのペインの
-    /// ものでもないので、「逆」の意味はアクティブペインから見た側のままにする。
-    fn tree_macro_values(
+    /// `$MF` は対象 1 件。ツリーにもタブにも複数チェックは無いので、一覧側の「未チェックなら
+    /// カーソル行 1 件へ落とす」規則をそのまま当てはめる（値なしにすると `$MF` を書いた登録
+    /// だけがここで黙って動かない）。
+    ///
+    /// `$O` は一覧側と同じ導出（逆ペインのカレント）。「逆」の基準になるペインは呼び出し側が
+    /// 決める——ツリーはどちらのペインのものでもないのでアクティブペインから、タブは自分が
+    /// 属するペインから数える。
+    fn place_macro_values(
         state: &WindowState,
         pane_index: usize,
         vpath: &crate::domain::virtual_path::VirtualPath,
@@ -845,7 +867,9 @@ impl UserCommandController {
                 FileOperationController::local_physical_source_ok(state, pane_index)
                     || FileOperationController::local_physical_dest_ok(state, pane_index)
             }
-            MacroTarget::TreeNode(vpath) => Self::local_node_path(vpath).is_some(),
+            MacroTarget::TreeNode(vpath) | MacroTarget::Tab { path: vpath, .. } => {
+                Self::local_node_path(vpath).is_some()
+            }
         }
     }
 
@@ -1706,6 +1730,56 @@ mod tests {
             values.other_pane,
             Some(PathBuf::from("C:\\")),
             "$O だけは一覧側と同じ導出（逆ペインのカレント）"
+        );
+    }
+
+    /// タブから起動したときの `$F` / `$N` / `$D` / `$MF` は**押したタブ**から取る（#1734）。
+    ///
+    /// 足場は「押したタブがアクティブでない」かつ「そのペインがアクティブでない」形にして
+    /// ある——両方を外さないと、たまたま一致する経路で「運べている」と読み違える。
+    ///
+    /// `$O` の基準が**押したタブのペイン**であることも同時に測る。アクティブペイン
+    /// （0 番）から数える実装だと逆ペインは 1 番になり、`$O` はそのペインのアクティブタブ
+    /// （`C:\\`）を指してしまう。
+    #[test]
+    fn tab_macro_values_come_from_the_clicked_tab() {
+        let mut state = local_state();
+        set_user_commands(&mut state, vec![entry("ツール", "tool.exe", "$F")]);
+        focus_item(&mut state, file_item("a.txt"));
+        push_second_pane(&mut state);
+
+        // 0 番（アクティブペイン）は `C:\\left` を、1 番は `C:\\` を表に出す。押すのは
+        // 1 番の**非アクティブ**タブ `C:\\right`。
+        let left = VirtualPath::from_physical(PathBuf::from("C:\\left"));
+        state.ui.pane_manager.panes[0].add_tab(left);
+        let tabs = state.ui.pane_manager.panes[0].tabs.len();
+        state.ui.pane_manager.panes[0].switch_tab(tabs - 1);
+        let right = VirtualPath::from_physical(PathBuf::from("C:\\right"));
+        state.ui.pane_manager.panes[1].add_tab(right.clone());
+
+        let target = MacroTarget::Tab {
+            pane_index: 1,
+            path: right,
+        };
+        let values = UserCommandController::macro_values(&state, 0, &target);
+
+        let clicked = PathBuf::from("C:\\right");
+        assert_eq!(
+            values.focused,
+            Some(clicked.clone()),
+            "$F は押したタブの場所"
+        );
+        assert_eq!(
+            values.current_dir,
+            Some(clicked.clone()),
+            "$D も押したタブの場所（アクティブタブでもアクティブペインでもない）"
+        );
+        assert_eq!(values.marked, vec![clicked], "$MF は 1 件");
+        assert!(values.has_value(CommandMacro::Name), "$N も取れる");
+        assert_eq!(
+            values.other_pane,
+            Some(PathBuf::from("C:\\left")),
+            "$O の「逆」は押したタブが属するペインから数える"
         );
     }
 

@@ -423,6 +423,23 @@ OS 標準の `SysTabControl32` は使用せず、GDI で全描画します。
 
 手動内部 D&D（OLE の `IDataObject` をどちらも作れなかったときのフォールバック）はマウスキャプチャで駆動され OLE を通らないため、自動切替・直接ドロップのどちらにも乗りません。
 
+### 8.9 右クリックメニュー（#1734）
+
+タブを右クリックすると、**押したタブ**を対象にしたメニューが出ます。中身は「新しいタブ / タブを複製 / タブを閉じる / 他のタブを閉じる / 左のタブをすべて閉じる / 右のタブをすべて閉じる」で、末尾に `context_menus = ["tab"]` を書いたユーザーコマンド（#1440）が並びます。
+
+**この帯は `WM_RBUTTONDOWN` も `WM_CONTEXTMENU` も自分では扱いません。** 既定処理（`DefWindowProc`）が `WM_RBUTTONUP` から `WM_CONTEXTMENU` を生み、それを親へ転送します。帯はメインウィンドウの直接の子（`main_window_initializer`）なので、一覧・ツリー・列ヘッダーと**同じ入口**（`MainWindowActions::handle_wm_context_menu`）に `hwnd_target` = 帯で届きます。組み立ては `main_window_actions::show_tab_context_menu` です。
+
+規約は 4 つ:
+
+- **対象は押したタブで、アクティブタブでは代用しません。** 当たり判定は `TabControlOperation::hit_test`（= `tab_at`。8.0 の関門を通るので、スクロールで窓の外へ出ているタブは対象になりません）。決め方そのものは一覧・ツリーと共有の `context_menu_target` です
+- **ペインもタブもアクティブにしません。** メニューが対象（ペイン番号と表示 index）を明示で運ぶので、開くために見えている状態を動かす理由がありません。一覧の右クリックがペインを活性化するのは、あちらの項目が「アクティブペイン」を見て動くためです
+- **落とし先は `WM_COMMAND` へ流しません。** `WM_COMMAND` は id しか運べず、`tab_ops` の既存の入口はどれもアクティブタブを基準に取ります。並びも淡色化も落とし先も `main_window_actions::TAB_MENU_ITEMS` という 1 つの表から引き、押されたら `AppMessage` で押したタブごと親へ渡します
+- **淡色化と「実際に閉じる対象」は同じ関数から引きます**（`tab_ops::close_range_targets`）。このメニューは `WM_INITMENUPOPUP` を通らないので、押した後に有効・無効が直る余地がありません
+
+タブの無い余白（+ ボタンやスクロールボタンの脇を含む）では「新しいタブ」だけの別メニューになります。押したタブを取る項目は 1 つも出さず、ユーザーコマンドの帯も並べません（対象になるタブが無く、アクティブタブで代用すると押していない場所で外部プロセスが動きます）。掲載の絞り込みは `TabMenuEffect::needs_tab` そのもので行うため、「余白に出すかどうか」を別のフラグに持たせて食い違う余地がありません。ツリー余白（#1752）と同じ線引きです。
+
+キーボード（`Shift+F10`）からは**今のところ届きません**。帯は `TabControlOperation::set_focus` の実装を持ちますが呼び出し元が 1 か所も無く（ホイールを `retarget_wheel` で振り替えているのも同じ理由, 8.7）、フォーカスを持てない窓はキーボード由来 `WM_CONTEXTMENU` の宛先になりません。将来フォーカスを持たせたときに黙って壊れないよう、共有の `context_menu_target` へアクティブタブを渡す形だけ揃えてあります。
+
 ---
 
 ## 9. 親ウィンドウへの通知メッセージ
@@ -437,10 +454,13 @@ OS 標準の `SysTabControl32` は使用せず、GDI で全描画します。
 | `AppMessage::TabReordered` | `{ pane_index, from_index, to_index }` | タブがドラッグで並べ替えられた（#901） |
 | `AppMessage::NewTab` | `{ pane_index }` | + ボタンが押された（#679） |
 | `AppMessage::TabDragHoverSwitch` | `{ pane_index, tab_index }` | ファイルドラッグがタブの上に 700ms 留まった（#1498） |
+| `AppMessage::TabMenuCommand` | `{ pane_index, tab_index, action }` | 右クリックメニューで複製 / 範囲クローズが選ばれた（#1734） |
 
 - `pane_index`: ペインのインデックス（0 = 左/単独, 1 = 右）
 - `tab_index`: タブのインデックス
 - `to_index`: **`from_index` を取り除いたあとの列**に対する挿入位置（`Vec::remove` → `Vec::insert` と同じ規約）
+
+`TabMenuCommand` の送出元だけは帯ではなく `main_window_actions::show_tab_context_menu`（メニューを閉じた後）です。`tab_index` は**押したタブ**で、アクティブタブではありません。メニューの「新しいタブ」「タブを閉じる」は `NewTab` / `CloseTab` が既に同じ対象を運ぶのでそちらへ合流します（8.9）。
 
 `NewTab` は押されたバーのペインを指定します（アクティブペインではありません）。受信側は `tab_ops::open_new_tab_in_pane` へ流し、新しいタブを開きます — `Ctrl+Insert` と同じ経路です。開く場所は設定 `window.new_tab_location`（#1261）に従い、既定はそのペインのカレントパス、「ホーム」設定なら `home://` です。
 
