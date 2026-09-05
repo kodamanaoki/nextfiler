@@ -49,6 +49,7 @@ pub mod panel_migemo;
 pub mod panel_open;
 pub mod panel_settings_transfer;
 pub mod panel_startup;
+pub mod panel_tab;
 pub mod panel_theme;
 pub mod panel_timestamps;
 pub mod panel_unattended;
@@ -119,6 +120,16 @@ pub const CATEGORIES: &[CategorySpec] = &[
         make_panel: Some(|hwnd, font, dpi, deps| {
             panel_display::create(hwnd, font, dpi, deps.config)
         }),
+    },
+    // タブ（#1992）。タブを開くときと閉じたあとの既定をまとめる。「表示」の隣に置くのは、
+    // 窓の見え方の次に来るのが「その中で何枚開くか」だから。**「表示」へ足せないのが直接の
+    // 理由**でもある——あちらは 96dpi 換算の残り高さが 2px しか無く、行を 1 つも足せない
+    // （`panel_display.rs` の行表のコメント）。#1261 / #1712 の 2 件はここへ移してある。
+    CategorySpec {
+        id: "tab",
+        i18n_key: "dialog-settings-category-tab",
+        parent: Some("general"),
+        make_panel: Some(|hwnd, font, dpi, deps| panel_tab::create(hwnd, font, dpi, deps.config)),
     },
     // 起動（#1472）。起動時にどこを開くか。「表示」の隣に置くのは、窓の見え方の次に来るのが
     // 「開いた瞬間どこに居るか」だから。「表示」パネルへ足さないのは、あちらが一覧・ペインの

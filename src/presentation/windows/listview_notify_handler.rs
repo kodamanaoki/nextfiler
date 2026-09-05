@@ -893,7 +893,8 @@ mod tests {
             "増えたタブは中クリックしたフォルダーを指すべき: {urls:?}"
         );
         assert_eq!(
-            state.ui.pane_manager.panes[0].active_tab_index, 0,
+            state.ui.pane_manager.panes[0].active_tab_index(),
+            0,
             "表示中のタブは切り替わらない"
         );
     }

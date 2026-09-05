@@ -2589,7 +2589,7 @@ mod tests {
         // 別タブへ切り替える（`view_id` が変わる。`JobId` は変わらない）。
         let switched = state.ui.pane_manager.panes[0]
             .add_tab(VirtualPath::from_physical(PathBuf::from("C:\\")));
-        state.ui.pane_manager.panes[0].active_tab_index = switched;
+        state.ui.pane_manager.panes[0].set_active_tab_index(switched);
         assert_ne!(
             state.ui.pane_manager.panes[0].active_tab().view_id,
             payload.view_id,

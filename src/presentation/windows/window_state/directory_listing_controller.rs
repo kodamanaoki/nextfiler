@@ -1111,7 +1111,7 @@ impl DirectoryListingController {
             None => false,
         };
 
-        if state.ui.pane_manager.panes[pane_idx].active_tab_index != tab_idx {
+        if state.ui.pane_manager.panes[pane_idx].active_tab_index() != tab_idx {
             return Err(error);
         }
 
@@ -1398,7 +1398,7 @@ impl DirectoryListingController {
         let Some(tab_idx) = pane.tabs.iter().position(|tab| tab.view_id == view_id) else {
             return TabLookup::Gone;
         };
-        if pane.active_tab_index == tab_idx {
+        if pane.active_tab_index() == tab_idx {
             TabLookup::Active(tab_idx)
         } else {
             TabLookup::Inactive(tab_idx)
@@ -1645,7 +1645,7 @@ impl DirectoryListingController {
         }
         let items = items;
 
-        let active_tab_idx = state.ui.pane_manager.panes[pane_idx].active_tab_index;
+        let active_tab_idx = state.ui.pane_manager.panes[pane_idx].active_tab_index();
         let is_active_tab_in_pane = tab_idx == active_tab_idx;
         let is_active_pane = state.ui.pane_manager.active_pane_index() == pane_idx;
 
@@ -1834,7 +1834,7 @@ impl DirectoryListingController {
         };
 
         // アクティブ可視タブのみ逐次描画する（背景タブは完了時にモデルへ一括反映）。
-        if tab_idx != state.ui.pane_manager.panes[pane_idx].active_tab_index {
+        if tab_idx != state.ui.pane_manager.panes[pane_idx].active_tab_index() {
             return;
         }
 
@@ -2787,7 +2787,7 @@ mod tests {
         state.ui.pane_manager.panes[0].tabs[0].in_flight_listing = Some(job);
         let added = state.ui.pane_manager.panes[0]
             .add_tab(VirtualPath::from_physical(PathBuf::from(r"C:\other")));
-        state.ui.pane_manager.panes[0].active_tab_index = added;
+        state.ui.pane_manager.panes[0].set_active_tab_index(added);
         assert_ne!(added, 0, "タブが増えていない（この検査が空回りする）");
 
         DirectoryListingController::handle_list_dir_complete(
@@ -4490,7 +4490,8 @@ mod tests {
         let dest = VirtualPath::from_physical(PathBuf::from("C:\\dest"));
         let hidden = state.ui.pane_manager.panes[0].add_tab(dest.clone());
         assert_ne!(
-            hidden, state.ui.pane_manager.panes[0].active_tab_index,
+            hidden,
+            state.ui.pane_manager.panes[0].active_tab_index(),
             "2 枚目のタブは非アクティブである前提"
         );
         let mock = MockListView::new();

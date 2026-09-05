@@ -579,11 +579,11 @@ impl LayoutController {
                 let left_all = panes[0].get_tab_paths();
                 let right_all: Option<(Vec<String>, usize)> = panes
                     .get(1)
-                    .map(|p| (p.get_tab_paths(), p.active_tab_index));
+                    .map(|p| (p.get_tab_paths(), p.active_tab_index()));
 
                 let fields = compute_pane_save_fields(
                     &left_all,
-                    panes[0].active_tab_index,
+                    panes[0].active_tab_index(),
                     right_all
                         .as_ref()
                         .map(|(tabs, idx)| (tabs.as_slice(), *idx)),

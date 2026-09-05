@@ -1447,7 +1447,7 @@ impl MainWindowActions {
                                 .then(|| tab_control.hit_test(pt))
                                 .flatten()
                         },
-                        &|| Some(pane.active_tab_index),
+                        &|| Some(pane.active_tab_index()),
                     );
                     // 押したタブの同一性。閉じた後の引き直しはこれで行う（`pane` の借用は
                     // ここで用済みにして、下の `set_menu_target` が可変で借りられるようにする）。

@@ -76,7 +76,7 @@ impl FsInvalidationController {
     ///     crate::application::navigator::Navigator::relocate_without_listing
     pub fn invalidate(state: &mut WindowState, window: HWND, invalidation: &FsInvalidation) {
         for pane_index in 0..state.ui.pane_manager.panes.len() {
-            let active_index = state.ui.pane_manager.panes[pane_index].active_tab_index;
+            let active_index = state.ui.pane_manager.panes[pane_index].active_tab_index();
             let hits: Vec<usize> = state.ui.pane_manager.panes[pane_index]
                 .tabs
                 .iter()
@@ -288,12 +288,12 @@ mod tests {
         // 照合の相手が本物でなくなる）。投入はアクティブタブに対して行われるので、いったん
         // 前面にしてから背面へ戻す。完了通知は `HWND` 越しなのでテストでは自動配送されず、
         // in-flight は立ったまま残る。
-        state.ui.pane_manager.panes[0].active_tab_index = background;
+        state.ui.pane_manager.panes[0].set_active_tab_index(background);
         NavigationController::navigate_refresh(&mut state, 0, None);
         let job = state.ui.pane_manager.panes[0].tabs[background]
             .in_flight_listing
             .expect("列挙が投入されているべき");
-        state.ui.pane_manager.panes[0].active_tab_index = 0;
+        state.ui.pane_manager.panes[0].set_active_tab_index(0);
 
         FsInvalidationController::invalidate(
             &mut state,

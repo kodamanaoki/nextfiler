@@ -1113,12 +1113,12 @@ pub unsafe fn handle(
             let state = unsafe { &mut *state_ptr };
 
             if let Some(pane) = state.ui.pane_manager.panes.get_mut(pane_idx) {
-                let active_tab_index = pane.active_tab_index;
+                let active_tab_index = pane.active_tab_index();
                 if new_tab_index < pane.tabs.len() && new_tab_index != active_tab_index {
                     if let Some(lv) = &pane.active_tab().list_view {
                         lv.set_visible(false);
                     }
-                    pane.active_tab_index = new_tab_index;
+                    pane.set_active_tab_index(new_tab_index);
                     if let Some(lv) = &pane.active_tab().list_view {
                         lv.set_visible(true);
                     }

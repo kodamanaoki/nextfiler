@@ -1426,7 +1426,7 @@ mod tests {
 
         let switched = state.ui.pane_manager.panes[0]
             .add_tab(VirtualPath::from_physical(PathBuf::from("C:\\")));
-        state.ui.pane_manager.panes[0].active_tab_index = switched;
+        state.ui.pane_manager.panes[0].set_active_tab_index(switched);
         assert_ne!(
             state.ui.pane_manager.panes[0].active_tab().view_id,
             view_id,
@@ -1436,7 +1436,7 @@ mod tests {
         assert_eq!(folder_size_segment(&state), None);
 
         // 戻れば同じ場所の話に戻るので、また出る（破棄ではなく非表示であることの担保）。
-        state.ui.pane_manager.panes[0].active_tab_index = 0;
+        state.ui.pane_manager.panes[0].set_active_tab_index(0);
         assert_eq!(folder_size_segment(&state), Some((4_096, false, false)));
     }
 

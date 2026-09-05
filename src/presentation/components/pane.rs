@@ -1,5 +1,6 @@
 use crate::application::auth_services::AuthServices;
 use crate::application::navigator::CloudFileSystems;
+use crate::application::roles_updater::ViewId;
 use crate::domain::FileSystem;
 use crate::domain::archive_provider::{ArchiveFileSystemFactory, ArchiveProvider};
 use crate::domain::virtual_path::VirtualPath;
@@ -16,7 +17,21 @@ use std::sync::Arc;
 
 pub struct Pane {
     pub tabs: Vec<Tab>,
-    pub active_tab_index: usize,
+    /// 表示中のタブ。**private なのは書き込みを 1 か所へ集めるため**（#1992）。
+    /// 読みは [`active_tab_index`](Self::active_tab_index)、書きは
+    /// [`set_active_tab_index`](Self::set_active_tab_index) を通す——後者が
+    /// [`activation_history`](Self::activation_history) を更新するので、公開フィールドの
+    /// ままだと「履歴に載らない活性化」が静かに生まれる。
+    active_tab_index: usize,
+    /// このペインでタブがアクティブになった順（[`Tab::view_id`] を古い順に並べ、
+    /// **末尾が現在のアクティブタブ**）。#1992 の「直前にアクティブだったタブ」だけが使う。
+    ///
+    /// index ではなく view_id で持つのは、並べ替え（[`move_tab`](Self::move_tab)）と
+    /// 削除（[`remove_tab`](Self::remove_tab)）で番号が動くため。同じ view_id は 1 度しか
+    /// 現れない（再活性化のたびに末尾へ移す）ので、長さはタブ数を超えない。
+    ///
+    /// セッション内だけの状態で、config へは保存しない。
+    activation_history: Vec<ViewId>,
     pub tab_control: Option<Box<dyn TabControlOperation>>,
     /// ホーム画面（#681）。**ペインに 1 枚**で、一覧ビューと同じ矩形に重ねて `home://` を
     /// 表示している間だけ可視にする。タブごとに持たないのは、ホームの中身がタブではなく
@@ -62,9 +77,11 @@ impl Pane {
             factory.clone_box(),
             providers.clone(),
         );
+        let initial_view_id = initial_tab.view_id;
         Self {
             tabs: vec![initial_tab],
             active_tab_index: 0,
+            activation_history: vec![initial_view_id],
             tab_control: None,
             home_view: None,
             fs,
@@ -78,6 +95,38 @@ impl Pane {
             archive_factory: Arc::from(factory),
             archive_providers: providers,
         }
+    }
+
+    /// 表示中のタブの index。
+    pub fn active_tab_index(&self) -> usize {
+        self.active_tab_index
+    }
+
+    /// 表示中のタブを `index` にして、活性化履歴へ記録する（#1992）。
+    ///
+    /// **タブバーの選択（`TCM_SETCURSEL`）は動かさない。** 呼び出し側には帯を持たない経路
+    /// （起動時のペイン構築）や、別の理由で既に帯を合わせている経路があるため。
+    ///
+    /// 範囲外の index は無視する（履歴も動かさない）。同じ index を渡し直しても履歴の順は
+    /// 変わらない——既に末尾にあるものを末尾へ移すだけになる。
+    pub fn set_active_tab_index(&mut self, index: usize) {
+        let Some(view_id) = self.tabs.get(index).map(|tab| tab.view_id) else {
+            return;
+        };
+        self.active_tab_index = index;
+        self.note_activation(view_id);
+    }
+
+    /// 活性化履歴の末尾へ `view_id` を移す（重複させない）。
+    fn note_activation(&mut self, view_id: ViewId) {
+        self.activation_history.retain(|&id| id != view_id);
+        self.activation_history.push(view_id);
+    }
+
+    /// 活性化履歴を**新しい順**で返す（先頭が現在のアクティブタブ）。#1992 の
+    /// [`CloseTabFocus::Recent`](crate::domain::config::CloseTabFocus::Recent) だけが使う。
+    pub fn activation_history_recent_first(&self) -> impl Iterator<Item = ViewId> + '_ {
+        self.activation_history.iter().rev().copied()
     }
 
     pub fn active_tab(&self) -> &Tab {
@@ -284,6 +333,8 @@ impl Pane {
         );
         self.tabs.push(new_tab);
         let new_index = self.tabs.len() - 1;
+        // 生まれたタブはまだアクティブではない（#1418 の背景タブがある）。履歴へは
+        // `set_active_tab_index` が実際に切り替わったときだけ載せる。
 
         if let Some(tc) = self.tab_control.as_mut() {
             let icon = icon_helper::get_tab_icon(self.tabs[new_index].navigator.get_current_path());
@@ -292,12 +343,27 @@ impl Pane {
         new_index
     }
 
+    /// `index` のタブを消す。最後の 1 枚は消さない（`false` を返す）。
+    ///
+    /// # アクティブタブの扱い（#1992）
+    ///
+    /// ここが行うのは**範囲の丸め込みだけ**で、活性化履歴には何も書かない。落とし先を選ぶのは
+    /// 呼び出し側（`tab_ops::close_tabs` と `PaneLifecycleController::close_tab`）の責務で、
+    /// どちらも**削除の前に**落とし先を view_id で確定し、削除後に
+    /// [`set_active_tab_index`](Self::set_active_tab_index) で据える。
+    ///
+    /// 丸め込みで履歴を書かないのは、一括クローズが降順で 1 枚ずつ消すため——途中の丸め込みを
+    /// 履歴に載せると、**一度も表示していないタブ**が「直前にアクティブだったタブ」の先頭へ
+    /// 割り込む。
     pub fn remove_tab(&mut self, index: usize) -> bool {
         if self.tabs.len() <= 1 {
             return false;
         }
 
-        self.tabs.remove(index);
+        let removed = self.tabs.remove(index);
+        // 消えたタブは履歴からも落とす（#1992）。残しておくと、同じ view_id が二度と
+        // 現れないぶん無害には見えるが、履歴がタブ数を超えて伸び続ける。
+        self.activation_history.retain(|&id| id != removed.view_id);
         if let Some(tc) = self.tab_control.as_mut() {
             tc.delete_tab(index);
         }
@@ -327,6 +393,8 @@ impl Pane {
         }
         let tab = self.tabs.remove(from);
         self.tabs.insert(to, tab);
+        // 表示中のタブは変わらない（番号だけが動く）ので、活性化履歴は触らない——履歴は
+        // view_id で持っており、並べ替えで同一性は動かないため（#1992）。
         self.active_tab_index = follow_index(self.active_tab_index, from, to);
 
         if let Some(tc) = self.tab_control.as_mut() {
@@ -338,7 +406,7 @@ impl Pane {
 
     pub fn switch_tab(&mut self, index: usize) {
         if index < self.tabs.len() {
-            self.active_tab_index = index;
+            self.set_active_tab_index(index);
             if let Some(tc) = self.tab_control.as_mut() {
                 tc.set_current_sel(self.active_tab_index);
             }
@@ -950,5 +1018,94 @@ mod tests {
         // 非アクティブになったタブの FS は保持されたまま（作り直されない）。
         pane.switch_tab(1);
         assert!(Arc::ptr_eq(&pane.get_current_fs(), &archive_fs));
+    }
+
+    /// 活性化履歴は**切り替えたときだけ**伸び、同じタブを何度選んでも重複しない（#1992）。
+    ///
+    /// 「直前にアクティブだったタブ」はこの順だけで決まるので、順そのものを見る。
+    /// 期待は**新しい順**（`activation_history_recent_first`）で、先頭が現在のアクティブ。
+    #[test]
+    fn the_activation_history_orders_tabs_by_when_they_were_last_shown() {
+        let mut pane = create_dummy_pane();
+        for name in [r"D:\one", r"D:\two", r"D:\three"] {
+            pane.add_tab(VirtualPath::from_physical(PathBuf::from(name)));
+        }
+        let ids: Vec<_> = pane.tabs.iter().map(|tab| tab.view_id).collect();
+
+        assert_eq!(
+            pane.activation_history_recent_first().collect::<Vec<_>>(),
+            vec![ids[0]],
+            "生まれただけのタブは履歴に載らない（#1418 の背景タブ）"
+        );
+
+        pane.switch_tab(2);
+        pane.switch_tab(1);
+        pane.switch_tab(1); // 同じタブをもう一度: 重複させない
+        pane.switch_tab(3);
+
+        assert_eq!(
+            pane.activation_history_recent_first().collect::<Vec<_>>(),
+            vec![ids[3], ids[1], ids[2], ids[0]],
+            "新しい順に並ばない"
+        );
+    }
+
+    /// 範囲外の index では履歴が動かない（#1992）。`set_active_tab_index` は
+    /// 「あるタブをアクティブにする」以外の副作用を持たない。
+    #[test]
+    fn setting_an_out_of_range_active_index_changes_nothing() {
+        let mut pane = create_dummy_pane();
+        pane.add_tab(VirtualPath::from_physical(PathBuf::from(r"D:\one")));
+        pane.switch_tab(1);
+        let before: Vec<_> = pane.activation_history_recent_first().collect();
+
+        pane.set_active_tab_index(99);
+
+        assert_eq!(pane.active_tab_index(), 1, "アクティブが動いてはいけない");
+        assert_eq!(
+            pane.activation_history_recent_first().collect::<Vec<_>>(),
+            before,
+            "履歴も動いてはいけない"
+        );
+    }
+
+    /// 閉じたタブは履歴から落ちる（#1992）。残すと履歴がタブ数を超えて伸び続ける。
+    #[test]
+    fn removing_a_tab_drops_it_from_the_activation_history() {
+        let mut pane = create_dummy_pane();
+        for name in [r"D:\one", r"D:\two"] {
+            pane.add_tab(VirtualPath::from_physical(PathBuf::from(name)));
+        }
+        pane.switch_tab(1);
+        pane.switch_tab(2);
+        let ids: Vec<_> = pane.tabs.iter().map(|tab| tab.view_id).collect();
+
+        pane.remove_tab(1);
+
+        assert_eq!(
+            pane.activation_history_recent_first().collect::<Vec<_>>(),
+            vec![ids[2], ids[0]],
+            "閉じたタブが履歴に残っている"
+        );
+    }
+
+    /// 並べ替えでは履歴が動かない（#1992）。履歴は view_id で持っているので、番号が動いても
+    /// 「いつ表示したか」の順は変わらない。
+    #[test]
+    fn reordering_tabs_leaves_the_activation_history_alone() {
+        let mut pane = create_dummy_pane();
+        for name in [r"D:\one", r"D:\two"] {
+            pane.add_tab(VirtualPath::from_physical(PathBuf::from(name)));
+        }
+        pane.switch_tab(1);
+        pane.switch_tab(2);
+        let before: Vec<_> = pane.activation_history_recent_first().collect();
+
+        pane.move_tab(0, 2);
+
+        assert_eq!(
+            pane.activation_history_recent_first().collect::<Vec<_>>(),
+            before
+        );
     }
 }

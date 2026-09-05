@@ -1095,7 +1095,7 @@ mod tests {
         let url = search.to_canonical_url();
         let pane = &mut state.ui.pane_manager.panes[0];
         let idx = pane.add_tab(search);
-        pane.active_tab_index = idx;
+        pane.set_active_tab_index(idx);
 
         // 既定（config 未設定＝false）からトグル → override=(url, true) がセットされる。
         let next = ViewSettingsController::toggle_show_hidden(&mut state);
@@ -1118,7 +1118,7 @@ mod tests {
         let url = search.to_canonical_url();
         let pane = &mut state.ui.pane_manager.panes[0];
         let idx = pane.add_tab(search);
-        pane.active_tab_index = idx;
+        pane.set_active_tab_index(idx);
 
         assert!(
             !ViewSettingsController::current_show_hidden(&state),
@@ -1430,7 +1430,7 @@ mod tests {
         let url = search.to_canonical_url();
         let pane = &mut state.ui.pane_manager.panes[0];
         let idx = pane.add_tab(search);
-        pane.active_tab_index = idx;
+        pane.set_active_tab_index(idx);
         let requested = attach_listing_job_manager(&mut state);
 
         // オーバーライドが無ければ戻すものが無い（黙って再列挙しない）。

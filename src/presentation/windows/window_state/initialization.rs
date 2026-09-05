@@ -177,7 +177,7 @@ impl WindowState {
                 p.add_tab(path.clone());
             }
             // `startup_tabs` が範囲内へ丸め済み（タブ数はここで変わらない）。
-            p.active_tab_index = start.active_index;
+            p.set_active_tab_index(start.active_index);
             p
         };
 

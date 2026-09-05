@@ -348,7 +348,7 @@ impl ArchiveEncodingController {
         let mut swept = false;
 
         for pane_index in 0..state.ui.pane_manager.panes.len() {
-            let active_index = state.ui.pane_manager.panes[pane_index].active_tab_index;
+            let active_index = state.ui.pane_manager.panes[pane_index].active_tab_index();
             let hits: Vec<usize> = state.ui.pane_manager.panes[pane_index]
                 .tabs
                 .iter()

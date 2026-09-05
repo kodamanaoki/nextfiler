@@ -571,7 +571,8 @@ mod tests {
         let home = VirtualPath::from_string("home://");
         let background = state.ui.pane_manager.panes[0].add_tab(home.clone());
         assert_ne!(
-            background, state.ui.pane_manager.panes[0].active_tab_index,
+            background,
+            state.ui.pane_manager.panes[0].active_tab_index(),
             "前提: ホームのタブは背面にある"
         );
         let tab_control = MockTabControl::new();
@@ -608,7 +609,7 @@ mod tests {
         let mut state = create_test_state();
         let home = VirtualPath::from_string("home://");
         let index = state.ui.pane_manager.panes[0].add_tab(home.clone());
-        state.ui.pane_manager.panes[0].active_tab_index = index;
+        state.ui.pane_manager.panes[0].set_active_tab_index(index);
 
         // 編集中かの判定はフォーカス窓との一致で行う（`refresh_address_drive_bar`）。既定の
         // NULL ハンドルだと、ウィンドウを持たないテストスレッドの `GetFocus()`（＝ NULL）と

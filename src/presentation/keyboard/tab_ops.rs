@@ -1,4 +1,5 @@
-use crate::domain::config::AppConfig;
+use crate::application::roles_updater::ViewId;
+use crate::domain::config::{AppConfig, CloseTabFocus};
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::panels::PanelHost;
 use crate::presentation::windows::window_state::{
@@ -226,7 +227,7 @@ pub unsafe fn activate_tab(
     let Some(pane) = state.ui.pane_manager.panes.get_mut(pane_index) else {
         return;
     };
-    if tab_index >= pane.tabs.len() || tab_index == pane.active_tab_index {
+    if tab_index >= pane.tabs.len() || tab_index == pane.active_tab_index() {
         return;
     }
 
@@ -246,7 +247,7 @@ pub unsafe fn activate_tab(
     if let Some(lv) = &pane.active_tab().list_view {
         lv.set_visible(false);
     }
-    pane.active_tab_index = tab_index;
+    pane.set_active_tab_index(tab_index);
     if let Some(tc) = pane.tab_control.as_mut() {
         tc.set_current_sel(tab_index);
     }
@@ -331,19 +332,49 @@ pub unsafe fn close_active_tab(state: &mut WindowState, window: HWND) {
         .pane_manager
         .panes
         .get(pane_idx)
-        .map(|p| p.active_tab_index)
+        .map(|p| p.active_tab_index())
     else {
         return;
     };
     unsafe { close_tabs(state, window, pane_idx, &[active]) };
 }
 
-/// 一括クローズで**アクティブタブ自身が消える**とき、どのタブをアクティブにするか
-/// （表示 index、#1734）。残るタブが 1 枚も無ければ `None`。
+/// アクティブタブを閉じたあとの落とし先を設定から読む（#1992）。
 ///
-/// 規則は 1 枚だけ閉じるとき（[`close_active_tab`]）と同じ——**アクティブの次に残るタブ、
-/// 無ければ直前に残るタブ**。規則を増やしていないことがこの関数の要点で、`close_active_tab`
-/// でも「他を閉じる」でも従来と同じ結果を返す。
+/// **設定は閉じるたびに読む**（`open_new_tab_in_pane` と同じ規約）。`WindowState` 側に写しを
+/// 持つと、設定ダイアログでの変更と二重管理になる。読むのは**アクティブタブが実際に消える
+/// ときだけ**——非アクティブなタブだけを閉じる一括クローズでは落とし先が要らない。
+pub(crate) fn close_tab_focus(state: &WindowState) -> CloseTabFocus {
+    state
+        .services
+        .config_repository
+        .as_ref()
+        .map(|repo| repo.load())
+        .unwrap_or_default()
+        .close_tab_focus()
+}
+
+/// **アクティブタブ自身が消える**とき、どのタブをアクティブにするか（表示 index、#1734 /
+/// #1992）。残るタブが 1 枚も無ければ `None`。
+///
+/// **閉じる経路 2 本（[`close_tabs`] と
+/// [`PaneLifecycleController::close_tab`]）の落とし先はここだけが決める。** 片方だけ規則を
+/// 変える改変が通る形にしないため、`Win32` も `WindowState` も要らない純関数にしてある。
+///
+/// # 引数
+///
+/// - `targets`: これから閉じる表示 index（重複・範囲外があってもよい）。
+/// - `view_ids`: 閉じる**前**の並びでの各タブの同一性。長さがタブ数になる。
+/// - `active`: 閉じる前のアクティブタブの表示 index。
+/// - `recent_first`: このペインの活性化履歴を**新しい順**に並べたもの
+///   （[`Pane::activation_history_recent_first`]）。先頭は `active` のタブ自身。
+///
+/// # 規則
+///
+/// どの方針でも選ぶのは**残るタブ**だけ。一括クローズでは基準の隣が一緒に消えることが
+/// あるため、「右」は *右で最初に残るタブ* を意味する。左右は互いにフォールバックし
+/// （右端を閉じたら左へ回る＝#1992 以前からの挙動）、`Recent` は履歴に残るタブが無ければ
+/// `Right` と同じ規則へ倒す（起動直後にタブを復元した直後など、履歴が 1 件しか無い場合）。
 ///
 /// # なぜ [`Pane::remove_tab`] の既定に任せられないか（PR #1998 レビュー P2）
 ///
@@ -354,16 +385,38 @@ pub unsafe fn close_active_tab(state: &mut WindowState, window: HWND) {
 /// は番号 1 が T2 で正しいのに、続く T0 の削除で番号 1 が T3 へずれる——押した基準を飛び越えて
 /// 別フォルダーへ表示・監視・再列挙が切り替わる。
 ///
-/// **後ろに残るタブが無い場合の答えは、`remove_tab` の丸め込みと結果が一致する**（後ろが
-/// 全部消えるなら、残る最後のタブ＝アクティブより手前の最も近い生存タブ）。それでもここで
-/// 決め切るのは、落とし先の規則を 2 か所へ割らないため——片方だけ直す改変が通る形にしない。
+/// [`PaneLifecycleController::close_tab`]:
+///     crate::presentation::windows::window_state::PaneLifecycleController::close_tab
+/// [`Pane::activation_history_recent_first`]:
+///     crate::presentation::components::pane::Pane::activation_history_recent_first
 ///
 /// [`Pane::remove_tab`]: crate::presentation::components::pane::Pane::remove_tab
-fn next_active_after_close(targets: &[usize], tab_count: usize, active: usize) -> Option<usize> {
-    let survives = |index: &usize| !targets.contains(index);
-    (active + 1..tab_count)
-        .find(survives)
-        .or_else(|| (0..active).rev().find(survives))
+pub(crate) fn next_active_after_close(
+    focus: CloseTabFocus,
+    targets: &[usize],
+    view_ids: &[ViewId],
+    active: usize,
+    recent_first: &[ViewId],
+) -> Option<usize> {
+    let tab_count = view_ids.len();
+    let survives = |index: &usize| *index < tab_count && !targets.contains(index);
+    let to_right = || (active + 1..tab_count).find(survives);
+    let to_left = || (0..active.min(tab_count)).rev().find(survives);
+
+    match focus {
+        CloseTabFocus::Right => to_right().or_else(to_left),
+        CloseTabFocus::Left => to_left().or_else(to_right),
+        CloseTabFocus::First => (0..tab_count).find(survives),
+        CloseTabFocus::Last => (0..tab_count).rev().find(survives),
+        // 履歴の先頭は閉じようとしているアクティブタブ自身だが、それは `targets` に
+        // 入っているので `survives` が落とす。履歴に無い（＝一度も表示していない）タブは
+        // 候補にならないため、全滅したときは `Right` の規則へ倒す。
+        CloseTabFocus::Recent => recent_first
+            .iter()
+            .filter_map(|id| view_ids.iter().position(|view_id| view_id == id))
+            .find(survives)
+            .or_else(|| to_right().or_else(to_left)),
+    }
 }
 
 /// `pane_index` の `indices` にあるタブをまとめて閉じる（#1428）。実際に 1 枚でも閉じたら `true`。
@@ -423,14 +476,25 @@ pub unsafe fn close_tabs(
     // 問題を解いているのと対になる。アクティブ自身が対象に入るとき（`close_active_tab`、
     // および右クリックメニューから非アクティブなタブを基準に「他 / 左 / 右」を選んだとき
     // #1734）も、**落とし先を同一性で確定してから**消す（下の `next_active_view_id`）。
-    let active = pane.active_tab_index;
+    let active = pane.active_tab_index();
     let active_is_closing = targets.contains(&active);
     let closed_before_active = targets.iter().filter(|&&i| i < active).count();
 
     // **アクティブ自身が対象に入るときの落とし先も、削除前に同一性で確定する**
-    // （#1734、PR #1998 レビュー P2。決め方は [`next_active_after_close`]）。
+    // （#1734、PR #1998 レビュー P2。決め方は [`next_active_after_close`]）。方針は設定
+    // （`window.close_tab_focus`, #1992）で、既定は従来どおり「右のタブ」。
     let next_active_view_id = active_is_closing
-        .then(|| next_active_after_close(&targets, tab_count, active))
+        .then(|| {
+            let view_ids: Vec<ViewId> = pane.tabs.iter().map(|tab| tab.view_id).collect();
+            let recent_first: Vec<ViewId> = pane.activation_history_recent_first().collect();
+            next_active_after_close(
+                close_tab_focus(state),
+                &targets,
+                &view_ids,
+                active,
+                &recent_first,
+            )
+        })
         .flatten()
         .and_then(|index| pane.tabs.get(index).map(|tab| tab.view_id));
 
@@ -456,7 +520,7 @@ pub unsafe fn close_tabs(
             Some(active - closed_before_active)
         };
         if let Some(index) = followed {
-            pane.active_tab_index = index;
+            pane.set_active_tab_index(index);
             if let Some(tc) = pane.tab_control.as_mut() {
                 tc.set_current_sel(index);
             }
@@ -577,7 +641,7 @@ pub unsafe fn close_tabs_around_active(state: &mut WindowState, window: HWND, ra
     let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
         return;
     };
-    let anchor = pane.active_tab_index;
+    let anchor = pane.active_tab_index();
     unsafe { close_tabs_in_range(state, window, pane_index, anchor, range) };
 }
 
@@ -596,10 +660,10 @@ pub unsafe fn switch_tab(state: &mut WindowState, window: HWND, forward: bool) {
     if tab_count > 1 {
         let next = if forward {
             // Next (Ctrl+PageDown)
-            (pane.active_tab_index + 1) % tab_count
+            (pane.active_tab_index() + 1) % tab_count
         } else {
             // Previous (Ctrl+PageUp)
-            (pane.active_tab_index + tab_count - 1) % tab_count
+            (pane.active_tab_index() + tab_count - 1) % tab_count
         };
         // 切替そのものは [`activate_tab`] が行う。キーの切替はツリーから押しても一覧へ
         // フォーカスを寄せる（従来どおり）ので `ContentView`。
@@ -626,7 +690,7 @@ pub unsafe fn duplicate_active_tab(state: &mut WindowState, window: HWND) {
     let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
         return;
     };
-    let tab_index = pane.active_tab_index;
+    let tab_index = pane.active_tab_index();
     unsafe { duplicate_tab(state, window, pane_index, tab_index) };
 }
 
@@ -711,7 +775,7 @@ pub fn move_active_tab(state: &mut WindowState, forward: bool) -> bool {
     let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
         return false;
     };
-    let from = pane.active_tab_index;
+    let from = pane.active_tab_index();
     let to = if forward {
         if from + 1 >= pane.tabs.len() {
             return false;
@@ -743,7 +807,10 @@ fn trigger_layout(window: HWND, state: &mut WindowState) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::config::{NEW_TAB_LOCATION_CURRENT, NEW_TAB_LOCATION_HOME, WindowConfig};
+    use crate::domain::config::{
+        CLOSE_TAB_FOCUS_FIRST, CLOSE_TAB_FOCUS_LAST, CLOSE_TAB_FOCUS_LEFT, CLOSE_TAB_FOCUS_RECENT,
+        CLOSE_TAB_FOCUS_RIGHT, NEW_TAB_LOCATION_CURRENT, NEW_TAB_LOCATION_HOME, WindowConfig,
+    };
 
     fn config_with(location: Option<&str>) -> AppConfig {
         AppConfig {
@@ -811,7 +878,8 @@ mod tests {
             "増えたタブは指定パスを指すべき"
         );
         assert_eq!(
-            state.ui.pane_manager.panes[1].active_tab_index, 0,
+            state.ui.pane_manager.panes[1].active_tab_index(),
+            0,
             "アクティブタブは動かさない（開いたタブへ移らないのがこの経路の要件）"
         );
         assert_eq!(
@@ -890,7 +958,7 @@ mod tests {
     fn find_existing_switches_to_the_tab_instead_of_adding_one() {
         let mut state = state_with_find_existing(true);
         state.ui.pane_manager.panes[0].add_tab(vpath("D:\\work"));
-        assert_eq!(state.ui.pane_manager.panes[0].active_tab_index, 0);
+        assert_eq!(state.ui.pane_manager.panes[0].active_tab_index(), 0);
 
         unsafe {
             open_path_in_background_tab(
@@ -907,7 +975,8 @@ mod tests {
             "同じ場所のタブが既にあるなら増やさない"
         );
         assert_eq!(
-            state.ui.pane_manager.panes[0].active_tab_index, 1,
+            state.ui.pane_manager.panes[0].active_tab_index(),
+            1,
             "見つけたタブへ切り替える（合流の観測点）"
         );
     }
@@ -932,7 +1001,7 @@ mod tests {
             2,
             "`W:` と `W:\\` は同じ場所なので増やさない"
         );
-        assert_eq!(state.ui.pane_manager.panes[0].active_tab_index, 1);
+        assert_eq!(state.ui.pane_manager.panes[0].active_tab_index(), 1);
     }
 
     /// 合流 OFF（既定）は同じ場所でも新しいタブを作り、表示中のタブも動かさない。
@@ -957,7 +1026,8 @@ mod tests {
             "既定は従来どおり常に新規タブ"
         );
         assert_eq!(
-            state.ui.pane_manager.panes[0].active_tab_index, 0,
+            state.ui.pane_manager.panes[0].active_tab_index(),
+            0,
             "バックグラウンドで開くので表示中のタブは動かない"
         );
     }
@@ -988,7 +1058,8 @@ mod tests {
             "逆ペインのタブは合流先にならない"
         );
         assert_eq!(
-            state.ui.pane_manager.panes[1].active_tab_index, 0,
+            state.ui.pane_manager.panes[1].active_tab_index(),
+            0,
             "逆ペインの表示は動かさない"
         );
     }
@@ -1020,7 +1091,8 @@ mod tests {
             "合流したのでタブは増えない"
         );
         assert_eq!(
-            state.ui.pane_manager.panes[1].active_tab_index, 1,
+            state.ui.pane_manager.panes[1].active_tab_index(),
+            1,
             "そのペインのタブは切り替わる"
         );
         assert_eq!(
@@ -1042,7 +1114,7 @@ mod tests {
         }
 
         assert_eq!(state.ui.pane_manager.panes[0].tabs.len(), 1);
-        assert_eq!(state.ui.pane_manager.panes[0].active_tab_index, 0);
+        assert_eq!(state.ui.pane_manager.panes[0].active_tab_index(), 0);
         assert_eq!(state.ui.pane_manager.panes[0].get_current_path(), &current);
     }
 
@@ -1085,7 +1157,8 @@ mod tests {
         }
 
         assert_eq!(
-            state.ui.pane_manager.panes[0].active_tab_index, 1,
+            state.ui.pane_manager.panes[0].active_tab_index(),
+            1,
             "滞留したタブへ切り替わる"
         );
         let frozen = state
@@ -1117,7 +1190,8 @@ mod tests {
         }
 
         assert_eq!(
-            state.ui.pane_manager.panes[1].active_tab_index, 1,
+            state.ui.pane_manager.panes[1].active_tab_index(),
+            1,
             "滞留した側のタブは切り替わる"
         );
         assert_eq!(
@@ -1165,6 +1239,19 @@ mod tests {
         (state, selected)
     }
 
+    /// 落とし先の方針を `state` へ差し込む（#1992）。閉じる経路は設定を**閉じるたびに
+    /// 読む**ので、`state` へ挿すだけで方針が効く。
+    fn set_close_tab_focus(state: &mut WindowState, value: &str) {
+        let config = AppConfig {
+            window: WindowConfig {
+                close_tab_focus: Some(value.to_string()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        state.services.config_repository = Some(std::sync::Arc::new(FixedConfigStore(config)));
+    }
+
     fn tab_paths(state: &WindowState) -> Vec<VirtualPath> {
         state.ui.pane_manager.panes[0]
             .tabs
@@ -1185,6 +1272,74 @@ mod tests {
         HWND(std::ptr::null_mut())
     }
 
+    /// 設定した方針が**コマンド経路（`Ctrl+F4`）で実際に効く**こと（#1992）。
+    ///
+    /// 純関数の表（`each_close_tab_focus_picks_its_own_survivor`）だけでは、`close_tabs` が
+    /// 設定を読まずに既定を渡していても緑のままになる——**設定 → 表示中のタブ**まで通す。
+    /// 足場は `[one, two, three(active), four]`（`state_with_tabs` の初期タブ + 3 枚）で、
+    /// 方針ごとに答えが分かれる並びを選んである。
+    #[test]
+    fn the_configured_focus_decides_which_tab_shows_after_ctrl_f4() {
+        for (value, expected) in [
+            (CLOSE_TAB_FOCUS_RIGHT, r"D:\three"),
+            (CLOSE_TAB_FOCUS_LEFT, r"D:\one"),
+            (CLOSE_TAB_FOCUS_FIRST, "C:\\"),
+            (CLOSE_TAB_FOCUS_LAST, r"D:\three"),
+        ] {
+            let (mut state, selected) = state_with_tabs(2);
+            set_close_tab_focus(&mut state, value);
+
+            unsafe { close_active_tab(&mut state, null_hwnd()) };
+
+            assert_eq!(active_path(&state), vpath(expected), "{value}");
+            assert_eq!(
+                *selected.lock().unwrap(),
+                state.ui.pane_manager.panes[0].active_tab_index(),
+                "{value}: 帯の選択もモデルと同じ位置を指す"
+            );
+        }
+    }
+
+    /// 「直前にアクティブだったタブ」（#1992）。**index からは決まらない唯一の方針**なので、
+    /// 隣でも端でもないタブへ落ちる履歴を組んで測る。
+    ///
+    /// 足場は `[C:\, one, two, three]`。`three` → `one` → `two` の順に表示し、`two` を
+    /// 閉じる。index 由来の 4 方針はいずれも `one` を選ばない（右＝`three` / 左＝`one` は
+    /// 一致してしまうので **左だけは避けられない**——代わりに「右」を対照に置く）。
+    #[test]
+    fn the_recent_focus_lands_on_the_previously_shown_tab() {
+        let (mut state, _) = state_with_tabs(3);
+        {
+            let pane = &mut state.ui.pane_manager.panes[0];
+            pane.switch_tab(1); // one
+            pane.switch_tab(2); // two（これを閉じる）
+        }
+        set_close_tab_focus(&mut state, CLOSE_TAB_FOCUS_RECENT);
+
+        unsafe { close_active_tab(&mut state, null_hwnd()) };
+
+        assert_eq!(
+            active_path(&state),
+            vpath(r"D:\one"),
+            "直前に表示していたタブへ戻らない"
+        );
+
+        // 対照: 同じ足場で既定（右）なら別のタブ（`three`）へ落ちる。これが無いと、
+        // たまたま一致する並びで「履歴を見ている」と読み違える。
+        let (mut state, _) = state_with_tabs(3);
+        {
+            let pane = &mut state.ui.pane_manager.panes[0];
+            pane.switch_tab(1);
+            pane.switch_tab(2);
+        }
+        unsafe { close_active_tab(&mut state, null_hwnd()) };
+        assert_eq!(
+            active_path(&state),
+            vpath(r"D:\three"),
+            "対照: 既定は右のタブ"
+        );
+    }
+
     /// **左を閉じても表示中のタブは変わらない。** `Pane::remove_tab` はアクティブを番号で
     /// 据え置くため、素で呼ぶと 2 枚消えた時点でアクティブが別のタブへすり替わる。
     /// パスで確かめるのはそのため（index だけ見ると `0` になっているのは正しく見える）。
@@ -1197,7 +1352,8 @@ mod tests {
 
         assert_eq!(tab_paths(&state).len(), 2, "左の 2 枚が閉じるべき");
         assert_eq!(
-            state.ui.pane_manager.panes[0].active_tab_index, 0,
+            state.ui.pane_manager.panes[0].active_tab_index(),
+            0,
             "繰り上がってアクティブは先頭になる"
         );
         assert_eq!(active_path(&state), before, "表示中のタブは変わらない");
@@ -1217,7 +1373,7 @@ mod tests {
         unsafe { close_tabs_around_active(&mut state, null_hwnd(), CloseRange::Right) };
 
         assert_eq!(tab_paths(&state).len(), 2, "右の 2 枚が閉じるべき");
-        assert_eq!(state.ui.pane_manager.panes[0].active_tab_index, 1);
+        assert_eq!(state.ui.pane_manager.panes[0].active_tab_index(), 1);
         assert_eq!(active_path(&state), before, "表示中のタブは変わらない");
         assert_eq!(*selected.lock().unwrap(), 1, "帯の選択も据え置き");
     }
@@ -1231,7 +1387,7 @@ mod tests {
         unsafe { close_tabs_around_active(&mut state, null_hwnd(), CloseRange::Others) };
 
         assert_eq!(tab_paths(&state), vec![before], "残るのはアクティブだけ");
-        assert_eq!(state.ui.pane_manager.panes[0].active_tab_index, 0);
+        assert_eq!(state.ui.pane_manager.panes[0].active_tab_index(), 0);
         assert_eq!(*selected.lock().unwrap(), 0, "帯の選択も先頭へ繰り上がる");
     }
 
@@ -1273,7 +1429,7 @@ mod tests {
 
     /// `Ctrl+F4` は [`close_tabs`] へ委譲する。**アクティブ自身を閉じる枝**
     /// （`active_is_closing`）は一括クローズのテストが 1 本も踏まないので、ここで規則を
-    /// 固定する——commands.md の「閉じたインデックスの次。末尾なら直前」。
+    /// 固定する——既定（`CloseTabFocus::Right`）の「閉じた位置の次のタブ。右が無ければ左」。
     #[test]
     fn closing_the_active_tab_lands_on_the_next_one() {
         let (mut state, selected) = state_with_tabs(1);
@@ -1285,7 +1441,7 @@ mod tests {
         assert_eq!(*selected.lock().unwrap(), 1);
     }
 
-    /// 末尾を閉じたときだけは直前のタブへ落ちる（`Pane::remove_tab` の詰め）。
+    /// 末尾を閉じたときだけは直前のタブへ落ちる（既定の左へのフォールバック）。
     #[test]
     fn closing_the_last_tab_lands_on_the_previous_one() {
         let (mut state, selected) = state_with_tabs(3);
@@ -1364,7 +1520,7 @@ mod tests {
             assert_eq!(watched.len(), 2, "前提: ペイン 0 の 2 枚とも観測する");
 
             // 閉じるのは対象ペインのアクティブタブ（＝切替の後始末が走る枝）。
-            let active = state.ui.pane_manager.panes[target_pane].active_tab_index;
+            let active = state.ui.pane_manager.panes[target_pane].active_tab_index();
             assert!(
                 unsafe { close_tabs(&mut state, null_hwnd(), target_pane, &[active]) },
                 "前提: 2 枚あるので 1 枚は閉じられる"
@@ -1441,7 +1597,15 @@ mod tests {
         );
     }
 
-    /// [`next_active_after_close`] の表（#1734、PR #1998 レビュー P2）。
+    /// `tab_count` 枚ぶんのダミー view_id（`ViewId(0)` から連番）。表駆動の検査が
+    /// 「index → 同一性」だけを要求するので、中身に意味は要らない。
+    fn view_ids(tab_count: usize) -> Vec<ViewId> {
+        (0..tab_count as u64).map(ViewId).collect()
+    }
+
+    /// [`next_active_after_close`] の表（#1734、PR #1998 レビュー P2）。既定の
+    /// [`CloseTabFocus::Right`] のみを見る（他の方針は
+    /// `each_close_tab_focus_picks_its_own_survivor`）。
     ///
     /// **前へのフォールバックは結果としては `remove_tab` の丸め込みと一致する**ので、
     /// `close_tabs` 越しの検査では枝を消しても緑のままだった（実測）。規則を 1 か所に
@@ -1489,11 +1653,82 @@ mod tests {
         ];
         for (desc, targets, count, active, expected) in cases {
             assert_eq!(
-                next_active_after_close(targets, count, active),
+                next_active_after_close(
+                    CloseTabFocus::Right,
+                    targets,
+                    &view_ids(count),
+                    active,
+                    &[],
+                ),
                 expected,
                 "{desc}"
             );
         }
+    }
+
+    /// 方針ごとの落とし先（#1992）。**同じ足場に 5 つの方針を通す**ので、どれか 1 つの腕を
+    /// 消しても別の方針の期待値が落ちる——腕ごとに別の足場を組むと、取り違えが「両方とも
+    /// 同じ答え」で隠れる。
+    ///
+    /// 足場は `[T0, T1, T2(active), T3, T4]` で T2 だけを閉じる。左右が別の答えを返し、
+    /// 先頭 / 末尾もそれぞれ別の index になる並びを選んである。活性化履歴は
+    /// **T2（アクティブ・閉じる対象）→ T4 → T0** の順で新しいものとし、`Recent` が
+    /// 「閉じる対象を飛ばして次に新しい T4」を選ぶことを見る。
+    #[test]
+    fn each_close_tab_focus_picks_its_own_survivor() {
+        let ids = view_ids(5);
+        let targets = [2usize];
+        let recent_first = [ids[2], ids[4], ids[0]];
+        let cases = [
+            (CloseTabFocus::Right, Some(3)),
+            (CloseTabFocus::Left, Some(1)),
+            (CloseTabFocus::First, Some(0)),
+            (CloseTabFocus::Last, Some(4)),
+            (CloseTabFocus::Recent, Some(4)),
+        ];
+        for (focus, expected) in cases {
+            assert_eq!(
+                next_active_after_close(focus, &targets, &ids, 2, &recent_first),
+                expected,
+                "{focus:?}"
+            );
+        }
+    }
+
+    /// 端で閉じたときのフォールバック（#1992）。`Right` は右が全滅なら左へ、`Left` は
+    /// 左が全滅なら右へ回る——**「右のタブ」を選んだ利用者が末尾を閉じても落とし先が
+    /// 無くならない**ことが、既定（従来の挙動）の要。
+    #[test]
+    fn the_left_and_right_policies_fall_back_to_each_other_at_the_ends() {
+        let ids = view_ids(3);
+        assert_eq!(
+            next_active_after_close(CloseTabFocus::Right, &[2], &ids, 2, &[]),
+            Some(1),
+            "末尾を閉じたら右が無いので左へ"
+        );
+        assert_eq!(
+            next_active_after_close(CloseTabFocus::Left, &[0], &ids, 0, &[]),
+            Some(1),
+            "先頭を閉じたら左が無いので右へ"
+        );
+    }
+
+    /// `Recent` は**履歴に残るタブが無ければ既定（右）へ倒す**（#1992）。履歴は
+    /// セッション内の状態なので、起動直後にタブを復元した直後は 1 件しか無い——そこで
+    /// `None` を返すと落とし先が消えて `remove_tab` の丸め込み任せに戻ってしまう。
+    #[test]
+    fn recent_falls_back_to_the_default_rule_when_the_history_is_empty() {
+        let ids = view_ids(4);
+        assert_eq!(
+            next_active_after_close(CloseTabFocus::Recent, &[1], &ids, 1, &[]),
+            Some(2),
+            "履歴が空なら右のタブ"
+        );
+        assert_eq!(
+            next_active_after_close(CloseTabFocus::Recent, &[1], &ids, 1, &[ids[1]]),
+            Some(2),
+            "履歴が閉じる対象しか持たないときも右のタブ"
+        );
     }
 
     /// **アクティブタブ自身が一括クローズに含まれるときは、次のアクティブを同一性で追う**
@@ -1526,7 +1761,8 @@ mod tests {
             "アクティブが消えたら押したタブへ落ちる（その後ろのタブではない）"
         );
         assert_eq!(
-            state.ui.pane_manager.panes[0].active_tab_index, 0,
+            state.ui.pane_manager.panes[0].active_tab_index(),
+            0,
             "繰り上がって先頭になる"
         );
         assert_eq!(
@@ -1609,7 +1845,8 @@ mod tests {
         );
         assert_eq!(tab_paths(&state)[2], vpath("D:\\one"));
         assert_eq!(
-            state.ui.pane_manager.panes[0].active_tab_index, 2,
+            state.ui.pane_manager.panes[0].active_tab_index(),
+            2,
             "アクティブは動かしたタブを追う"
         );
         assert_eq!(active_path(&state), vpath("D:\\one"));
@@ -1657,7 +1894,8 @@ mod tests {
             "ホーム設定に引きずられない"
         );
         assert_eq!(
-            state.ui.pane_manager.panes[0].active_tab_index, count,
+            state.ui.pane_manager.panes[0].active_tab_index(),
+            count,
             "複製したタブへ切り替わる"
         );
     }
