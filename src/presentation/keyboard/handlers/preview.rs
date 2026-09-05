@@ -12,7 +12,8 @@
 //! ここで拾うのは**プレビューにフォーカスがある間だけ**で、`should_handle_in_list_view` の
 //! 各レーン（インクリメンタルサーチ・束縛テーブル）はそもそも引かれない。だから本文の
 //! `Ctrl+C`（EDIT の既定動作）にも束縛は要らず、検索の起動に `/` を使っても一覧の
-//! フィルター起動（`handler.rs` の特殊段）とは構造的に別物になる。
+//! フィルター起動（`handler.rs` の特殊段）とは構造的に別物になる。`Ctrl+A` をここで消費して
+//! いるのも同じ理由で、一覧のインクリメンタルサーチからは 1 文字も奪っていない。
 //!
 //! # ただし「本文のキーはすべて EDIT へ渡る」わけではない
 //!
@@ -31,9 +32,9 @@
 
 use super::KeyboardStateProvider;
 use crate::presentation::components::preview_host::{
-    NFPV_CLOSE_FIND, NFPV_FIND_NEXT, NFPV_FIND_PREV, NFPV_OPEN_FIND,
+    NFPV_CLOSE_FIND, NFPV_FIND_NEXT, NFPV_FIND_PREV, NFPV_OPEN_FIND, NFPV_SELECT_ALL,
 };
-use crate::presentation::keyboard::constants::KEY_SLASH;
+use crate::presentation::keyboard::constants::{KEY_A, KEY_SLASH};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_RETURN, VK_TAB};
 
@@ -82,6 +83,18 @@ impl PreviewKeyHandler {
         // のに握り潰すと「効かないキー」が 1 つ増える。
         if vkey == VK_ESCAPE.0 && state.find_open {
             provider.send_message(host_hwnd, NFPV_CLOSE_FIND, WPARAM(0), LPARAM(0));
+            return true;
+        }
+        // `Ctrl+A` で本文をすべて選ぶ。
+        //
+        // **読み取り専用（`ES_READONLY`）の EDIT は `Ctrl+A` を実装していない**（実測。同じ窓を
+        // `EM_SETREADONLY(0)` で書き込み可へ戻すと効き、書き込み可の検索入力欄でも効く）。
+        // `Ctrl+C` と違って既定処理に任せられないので、ここで拾って `EM_SETSEL` へ変える。
+        //
+        // 一覧のインクリメンタルサーチ（`Ctrl`+英字）は**このレーンでは引かれない**ので、
+        // ここで消費しても一覧のキーは 1 つも減らない。
+        if vkey == KEY_A && ctrl_pressed && state.shows_text {
+            provider.send_message(host_hwnd, NFPV_SELECT_ALL, WPARAM(0), LPARAM(0));
             return true;
         }
         false
@@ -195,8 +208,10 @@ mod tests {
         );
     }
 
-    /// **本文のキーはほとんど素通し。** 選択・コピー・スクロールは EDIT の既定処理が担うので、
-    /// ここで消費すると全部死ぬ。代表として移動系と `Ctrl+C` / `Ctrl+A` を固定する。
+    /// **本文のキーはほとんど素通し。** 移動・スクロール・コピーは EDIT の既定処理が担うので、
+    /// ここで消費すると全部死ぬ。
+    ///
+    /// `Ctrl+C` がこちら側にあるのが要点——コピーは既定処理で効く（実測）ので束縛を持たない。
     #[test]
     fn everything_else_reaches_the_read_only_edit() {
         for (vkey, ctrl) in [
@@ -204,7 +219,6 @@ mod tests {
             (VK_NEXT.0, false),
             (VK_HOME.0, false),
             (b'C' as u16, true),
-            (b'A' as u16, true),
         ] {
             assert_eq!(
                 body(vkey, ctrl, false),
@@ -212,6 +226,35 @@ mod tests {
                 "vkey={vkey:#x} ctrl={ctrl} は EDIT へ渡す"
             );
         }
+    }
+
+    /// `Ctrl+A` は**自前で処理する**。
+    ///
+    /// 読み取り専用の EDIT は `Ctrl+A` を実装していない（実測。同じ窓を書き込み可へ戻すと効く）
+    /// ので、素通しにすると「効くと書いてあるのに無反応」になる。ここを素通しへ戻す変更は
+    /// このテストが落として気づかせる。
+    #[test]
+    fn ctrl_a_selects_all_because_the_read_only_edit_will_not() {
+        assert_eq!(
+            body(KEY_A, true, false),
+            (true, vec![Sent::Other(NFPV_SELECT_ALL)])
+        );
+    }
+
+    /// テキストを映していないときは `Ctrl+A` も消費しない（選ぶ本文が無い）。
+    #[test]
+    fn ctrl_a_is_left_alone_without_text() {
+        assert_eq!(
+            body_in(
+                KEY_A,
+                true,
+                PreviewBodyState {
+                    shows_text: false,
+                    find_open: false,
+                },
+            ),
+            (false, vec![])
+        );
     }
 
     /// `Esc` は**帯が開いているときだけ**消費する。閉じるものが無いのに握り潰すと、

@@ -620,6 +620,18 @@ fn intercept_ctrl_in_view_of(table: &[Binding], vkey: u16) -> bool {
 /// ときこそ効いてほしい。逆に更新（`F5`）やその場編集（`F2`）をここへ足すと、パスを打っている
 /// 最中に一覧が動いたり編集が始まったりするため載せない。
 ///
+/// # プレビューの開閉（`F3`）もここに居る（#1362）
+///
+/// #1362 でプレビューペインが**フォーカスを持てるようになった**結果、本文（読み取り専用の
+/// EDIT）や検索の入力欄に居る間だけ `F3` が届かなくなった——束縛テーブルを引くのは
+/// リスト / ツリーのレーンだけで、プレビューのレーンは `/` と `Esc` しか消費しないため、
+/// `F3` は EDIT へ落ちて捨てられる（実測）。**自分が今いるペインを閉じられない**のは
+/// 「開けるが閉じられない」という片道の状態なので、ヘルプと同じくフォーカスに依らせる。
+/// 副産物としてアドレスバー編集中の `F3` も効くようになる（従来は同じ理由で無反応だった）。
+///
+/// 一覧を動かす `F5` と違い、プレビューの開閉は**入力中の内容に触れない**（フォーカスは
+/// 閉じるときだけ一覧へ戻り、開くときは動かない）ので、上の「載せない」基準にも抵触しない。
+///
 /// # 唯一の例外: ビュー内インラインリネーム（#899 / #1050）
 ///
 /// 名前をその場編集している最中だけは、[`KeyEventFilter`] がこの段より**さらに手前**で
@@ -631,7 +643,8 @@ fn intercept_ctrl_in_view_of(table: &[Binding], vkey: u16) -> bool {
 /// （`refocus_if_parked`＝一覧の `WM_SETFOCUS` が起点）に載らない。
 ///
 /// [`KeyEventFilter`]: crate::presentation::key_event_filter
-pub const FOCUS_INDEPENDENT_COMMANDS: &[usize] = &[menu::IDM_HELP_SHORTCUTS];
+pub const FOCUS_INDEPENDENT_COMMANDS: &[usize] =
+    &[menu::IDM_HELP_SHORTCUTS, menu::IDM_VIEW_PREVIEW];
 
 /// この `chord` が入力欄にフォーカスがあっても横取りしてよいコマンドを引くなら、その
 /// Command ID（#906）。
@@ -1039,15 +1052,22 @@ mod tests {
         assert!(!parse::is_reserved(Chord::plain(VK_F1.0)));
     }
 
-    /// テキスト入力中でも効かせるコマンド（#906）。`F1` だけが [`GlobalKeyHandler`] の
-    /// フォーカス非依存段へ抜け、他のファンクションキー束縛は抜けない。
+    /// テキスト入力中でも効かせるコマンド（#906 / #1362）。
+    ///
+    /// 抜けるのは `F1`（ヘルプ）と `F3`（プレビューの開閉）だけで、他のファンクションキー束縛は
+    /// 抜けない。`F3` が加わったのは #1362 で、プレビュー自身がフォーカスを持てるようになった
+    /// 結果「そこに居ると閉じられない」片道の状態ができたため。
     ///
     /// [`GlobalKeyHandler`]: super::handlers::global::GlobalKeyHandler
     #[test]
-    fn only_the_help_key_is_focus_independent() {
+    fn only_help_and_preview_are_focus_independent() {
         assert_eq!(
             focus_independent_command_for(Chord::plain(VK_F1.0)),
             Some(menu::IDM_HELP_SHORTCUTS)
+        );
+        assert_eq!(
+            focus_independent_command_for(Chord::plain(VK_F3.0)),
+            Some(menu::IDM_VIEW_PREVIEW)
         );
         // 修飾フォールバックで Ctrl / Shift 併用も同じコマンドへ落ちる。
         assert_eq!(
@@ -1055,8 +1075,9 @@ mod tests {
             Some(menu::IDM_HELP_SHORTCUTS)
         );
         // 他のファンクションキー束縛は許可リストに無いので抜けない（入力欄で更新やその場編集が
-        // 走らない）。
-        for key in [VK_F2.0, VK_F3.0, VK_F5.0] {
+        // 走らない）。**`F5`（更新）と `F2`（その場編集）を足さないことがこの表の主旨**で、
+        // 許可リストが増えるたびにここで意図を問い直す。
+        for key in [VK_F2.0, VK_F5.0] {
             assert_eq!(focus_independent_command_for(Chord::plain(key)), None);
         }
         // 文字を生むキーは、たとえ許可リストのコマンドを引いても抜けない（#41 の再割当対策）。

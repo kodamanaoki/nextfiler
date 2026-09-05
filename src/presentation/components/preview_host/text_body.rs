@@ -181,6 +181,20 @@ impl TextBody {
         }
     }
 
+    /// 本文をすべて選ぶ（`Ctrl+A`）。
+    ///
+    /// **`ES_READONLY` の EDIT は `Ctrl+A` を実装していない**（実測。同じ窓を
+    /// `EM_SETREADONLY(0)` で書き込み可へ戻すと効く）。既定処理へ渡しても何も起きないので、
+    /// キーの受け口（`PreviewKeyHandler`）から明示的にここを呼ぶ。
+    ///
+    /// 終端は `-1`。長さを数えて渡すと 32bit の位置として解釈が割れるが、`-1` は「末尾」の
+    /// 一義になる（アドレスバーの `select_all` と同じ流儀）。
+    pub fn select_all(&self) {
+        unsafe {
+            SendMessageW(self.hwnd, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
+        }
+    }
+
     /// 現在の選択範囲（UTF-16 オフセットの `(start, end)`）。選択が無ければ両方がキャレット位置。
     pub fn selection(&self) -> (u32, u32) {
         let mut start = 0u32;

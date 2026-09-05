@@ -77,6 +77,9 @@ pub const NFPV_FIND_PREV: u32 = windows::Win32::UI::WindowsAndMessaging::WM_USER
 /// 語が変わったので照合し直す。`EN_CHANGE` を受けたホストが**自分へ投函する**（再入を切るため。
 /// 直に処理すると `set_content` の `&mut HostState` と重なる）。
 const NFPV_FIND_REQUERY: u32 = windows::Win32::UI::WindowsAndMessaging::WM_USER + 0x124;
+/// 本文をすべて選ぶ（`Ctrl+A`）。**読み取り専用の EDIT は `Ctrl+A` を実装していない**ため、
+/// 既定処理に任せず `PreviewKeyHandler` から明示的に送る。
+pub const NFPV_SELECT_ALL: u32 = windows::Win32::UI::WindowsAndMessaging::WM_USER + 0x125;
 
 /// プレビューペイン内のフォーカス位置（#1362）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -948,6 +951,15 @@ unsafe extern "system" fn preview_wnd_proc(
             }
             NFPV_FIND_REQUERY => {
                 find_step(hwnd, FindStep::Requery);
+                LRESULT(0)
+            }
+            NFPV_SELECT_ALL => {
+                if let Some(state) = state_of_ref(hwnd)
+                    && state.shows_text()
+                    && let Some(body) = state.text_body.as_ref()
+                {
+                    body.select_all();
+                }
                 LRESULT(0)
             }
             NFPV_OPEN_FIND => {
