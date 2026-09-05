@@ -2432,6 +2432,22 @@ pub struct WindowConfig {
     /// `serde(default)` で `None`＝全展開。
     #[serde(default)]
     pub collapsed_tree_sections: Option<Vec<String>>,
+    /// ツリーで**展開中**のフォルダーノードの正規 URL 一覧（#1456）。再起動後に開き直す。
+    ///
+    /// [`collapsed_tree_sections`](Self::collapsed_tree_sections) と逆に「展開側」を持つ。
+    /// セクション見出しは向こうが持っているので**ここには載せない**——同じ状態を 2 か所で
+    /// 管理すると、片方だけ書き換わったときにどちらが勝つかが暗黙になる。
+    ///
+    /// 載るのは**ローカルの実パスだけ**。クラウド・接続型 FS・書庫を載せると、アプリを開いた
+    /// だけで OAuth のリフレッシュや SFTP の接続が走る（絞るのは収集側の
+    /// `TreeController::collect_expanded_nodes`）。
+    ///
+    /// 並びは**浅い順**。復元は祖先から順に開いて子を読み込む前提に乗っており、順序が崩れると
+    /// 上限で切ったときに祖先を失った枝が残る。
+    ///
+    /// 旧 config（フィールド無し）は `serde(default)` で `None`＝復元なし。
+    #[serde(default)]
+    pub expanded_tree_nodes: Option<Vec<String>>,
     /// 新規タブを開いたときの初期表示（#1261）。`"current"`（カレントパス・既定）か
     /// `"home"`（ホーム画面 #681）。読み取りは [`AppConfig::new_tab_opens_home`] を使う。
     ///
@@ -2525,6 +2541,7 @@ impl Default for WindowConfig {
             preview_visible: false,
             preview_width: None,
             collapsed_tree_sections: None,
+            expanded_tree_nodes: None,
             new_tab_location: None,
             new_tab_find_existing: None,
             startup_location: None,
@@ -2580,6 +2597,8 @@ mod tests {
         assert_eq!(config.right_active_tab_index, None);
         // 既定は「折りたたみ無し」＝全セクション展開 (#659)
         assert_eq!(config.collapsed_tree_sections, None);
+        // 既定は未設定＝ノードの展開状態を復元しない (#1456)
+        assert_eq!(config.expanded_tree_nodes, None);
         // 既定は未設定＝カレントパスで新規タブを開く (#1261)
         assert_eq!(config.new_tab_location, None);
         // 既定は未設定＝既存タブへ合流せず常に新規タブを作る (#1712)
@@ -3124,6 +3143,66 @@ show_tree_view = true
 
         let loaded: AppConfig = toml::from_str(&toml_str).expect("failed to deserialize AppConfig");
         assert_eq!(loaded.window.collapsed_tree_sections, None);
+    }
+
+    /// 展開中ノード一覧が TOML を往復しても**順序込みで**保たれること (#1456)。
+    ///
+    /// 順序は装飾ではない——復元は祖先から順に開く前提なので、浅い順が崩れると
+    /// 上限で切ったときに祖先を失った枝が残る。
+    #[test]
+    fn test_expanded_tree_nodes_roundtrip() {
+        let config = AppConfig {
+            window: WindowConfig {
+                expanded_tree_nodes: Some(vec![
+                    "C:\\".to_string(),
+                    r"C:\Users".to_string(),
+                    r"C:\Users\foo".to_string(),
+                ]),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let loaded = roundtrip(config);
+
+        assert_eq!(
+            loaded.window.expanded_tree_nodes,
+            Some(vec![
+                "C:\\".to_string(),
+                r"C:\Users".to_string(),
+                r"C:\Users\foo".to_string(),
+            ])
+        );
+    }
+
+    /// 「1 つも展開していない」を空 Vec として明示保存しても往復すること (#1456)。
+    #[test]
+    fn test_expanded_tree_nodes_empty_roundtrip() {
+        let config = AppConfig {
+            window: WindowConfig {
+                expanded_tree_nodes: Some(Vec::new()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let loaded = roundtrip(config);
+
+        assert_eq!(loaded.window.expanded_tree_nodes, Some(Vec::new()));
+    }
+
+    /// 当該キーを持たない旧 config は `None`（＝復元しない）へフォールバックすること (#1456)。
+    #[test]
+    fn test_expanded_tree_nodes_absent_in_old_config() {
+        let toml_str =
+            toml::to_string(&AppConfig::default()).expect("failed to serialize AppConfig");
+        assert!(
+            !toml_str.contains("expanded_tree_nodes"),
+            "None は TOML へ書き出されない前提: {toml_str}"
+        );
+
+        let loaded: AppConfig = toml::from_str(&toml_str).expect("failed to deserialize AppConfig");
+        assert_eq!(loaded.window.expanded_tree_nodes, None);
     }
 
     #[test]

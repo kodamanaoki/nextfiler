@@ -90,6 +90,7 @@ TOML へ直接シリアライズ／デシリアライズされる。
 | `preview_visible` | `bool` | `false` | プレビュー / 詳細情報ペインの表示状態（F3 でトグル） |
 | `preview_width` | `Option<i32>` | `None` | プレビューペインの幅（96 DPI 論理ピクセル）。`None` は `LayoutState` の既定幅 |
 | `collapsed_tree_sections` | `Option<Vec<String>>` | `None` | ツリーで**折りたたみ中**のセクション見出しの疑似ルートパス（`"drives://"` / `"pinned://"` / `"cloud://"` / `"wsl://"`）。ここに無いセクションは展開扱い |
+| `expanded_tree_nodes` | `Option<Vec<String>>` | `None` | ツリーで**展開中**のフォルダーノードのパス（#1456）。再起動後に開き直す。載るのは**ローカルの絶対パスだけ**で、並びは浅い順、上限 200 件。セクション見出しは `collapsed_tree_sections` が持つのでここには入らない |
 | `new_tab_location` | `Option<String>` | `None` | 新規タブの初期表示（`"current"` = 現在のフォルダー / `"home"` = ホーム画面 `home://`）。未設定・未知の値はいずれも `"current"` 扱い |
 | `new_tab_find_existing` | `Option<String>` | `None` | 「新しいタブで開く」で同じ場所のタブが既にあるとき合流するか（`"never"` = 常に新規タブ / `"pane"` = そのペインのタブへ切り替える）。未設定・未知の値はいずれも `"never"` 扱い。`Ctrl+Insert` とタブバーの + は対象外 |
 | `startup_location` | `Option<String>` | `None` | 起動時に開く場所（`"restore"` = 前回のセッションを復元 / `"folder"` = `startup_folder` / `"home"` = ホーム画面 `home://`）。未設定・未知の値はいずれも `"restore"` 扱い。詳細は [1.20](#120-起動時に開く場所startup_location--startup_folder) |

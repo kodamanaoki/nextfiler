@@ -539,16 +539,19 @@ impl LayoutController {
             // プレビューペイン（#796）の表示状態/幅（論理px）を永続化する。
             config.window.preview_visible = state.ui.layout_state.preview_visible;
             config.window.preview_width = Some(state.ui.layout_state.preview_width_px);
-            // ツリーのセクション見出しの折りたたみ状態（#659）。折りたたみ中のものだけを保存し、
-            // 一覧に無いセクションは次回起動で既定＝展開になる（全展開なら `Some([])`）。
-            //
-            // ツリービューが無いときは書き換えない。`collect_collapsed_sections` は状態を読めない
-            // 場合も空 Vec を返すため、そのまま代入すると「読めなかった」と「全部展開されている」
-            // を取り違えて、保存済みの折りたたみ状態を消してしまう。他のフィールドが常に生きて
-            // いる `layout_state` から取るのに対し、ここだけ外部コンポーネントの生存に依存する。
+            // 折りたたみ中のセクションだけを保存し、一覧に無いセクションは次回起動で既定＝展開に
+            // なる（全展開なら `Some([])`）。展開中ノードは逆に「展開側」を持つ（#1456）。
+            // ツリーのセクション見出しの折りたたみ状態（#659）と、展開中のフォルダーノード
+            // （#1456）。どちらもツリーの実状態から引き直すので、ビューが無いときは
+            // **書き換えない**。収集関数は状態を読めない場合も空 Vec を返すため、そのまま
+            // 代入すると「読めなかった」と「1 つも無い」を取り違えて保存済みの状態を消す。
+            // 他のフィールドが常に生きている `layout_state` から取るのに対し、ここだけ外部
+            // コンポーネントの生存に依存する。
             if state.ui.tree_view_state.view.is_some() {
                 config.window.collapsed_tree_sections =
                     Some(TreeController::collect_collapsed_sections(state));
+                config.window.expanded_tree_nodes =
+                    Some(TreeController::collect_expanded_nodes(state));
             }
 
             // Save navigation history from active pane
@@ -899,6 +902,82 @@ mod tests {
         );
         assert_eq!(saved.window.splitter_pos, Some(0.37));
         assert_eq!(saved.window.preview_width, Some(456));
+    }
+
+    /// 展開中のフォルダーノードが `save_config` で config へ載る（#1456）。
+    #[test]
+    fn the_expanded_tree_nodes_are_written_to_the_config() {
+        use crate::presentation::windows::window_state::pane_test_support::create_test_state;
+        use crate::tests::temp_files::TempConfig;
+
+        let config_file = TempConfig::new();
+        let mut state = create_test_state();
+        state.services.config_repository = Some(config_file.shared());
+        install_expanded_tree(&mut state, r"C:\work");
+
+        LayoutController::save_config(&state, None);
+
+        let saved = state.services.config_repository.as_ref().unwrap().load();
+        assert_eq!(
+            saved.window.expanded_tree_nodes,
+            Some(vec![r"C:\work".to_string()]),
+            "展開中のノードが保存されていない"
+        );
+    }
+
+    /// ツリービューが無いときは、保存済みのツリー状態を**消さない**（#1456 / #659）。
+    ///
+    /// 収集関数はビューを読めないときも空 Vec を返すので、素直に代入すると「読めなかった」と
+    /// 「1 つも展開していない」を取り違えて、前回の状態を空で上書きしてしまう。終了処理の
+    /// 順序でビューが先に落ちるだけで展開状態が消える、という壊れ方をここで止める。
+    #[test]
+    fn save_config_keeps_the_saved_tree_state_when_the_view_is_gone() {
+        use crate::presentation::windows::window_state::pane_test_support::create_test_state;
+        use crate::tests::temp_files::TempConfig;
+
+        let config_file = TempConfig::new();
+        let mut state = create_test_state();
+        state.services.config_repository = Some(config_file.shared());
+        install_expanded_tree(&mut state, r"C:\work");
+        LayoutController::save_config(&state, None);
+
+        // ビューを失った状態で保存し直す。
+        state.ui.tree_view_state.view = None;
+        LayoutController::save_config(&state, None);
+
+        let saved = state.services.config_repository.as_ref().unwrap().load();
+        assert_eq!(
+            saved.window.expanded_tree_nodes,
+            Some(vec![r"C:\work".to_string()]),
+            "ビューが無いだけで保存済みの展開状態が消えてはいけない"
+        );
+    }
+
+    /// `path` を単独ルートに持つ展開済みツリーを state へ据える。
+    fn install_expanded_tree(state: &mut WindowState, path: &str) {
+        use crate::domain::file_system::{FileItem, FileType};
+        use crate::domain::virtual_path::VirtualPath;
+        use crate::presentation::components::specs::TreeViewOperation;
+        use crate::tests::mocks::MockTreeView;
+        use std::path::PathBuf;
+
+        let item = FileItem::new(
+            path.to_string(),
+            PathBuf::from(path),
+            FileType::Directory,
+            0,
+            None,
+            0,
+        );
+        let view = Box::new(MockTreeView::new(vec![item]));
+        let roots = view.root_nodes();
+        view.expand_node(roots[0]);
+        state
+            .ui
+            .tree_view_state
+            .item_map
+            .insert(roots[0], VirtualPath::Physical(PathBuf::from(path)));
+        state.ui.tree_view_state.view = Some(view);
     }
 
     /// 設定を外から差し替えたあと `save_config` が走っても、読み込んだ値が生き残る（#1504）。

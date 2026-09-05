@@ -296,6 +296,12 @@ impl MainWindow {
                 // ここまで来れば `notifier.set_hwnd` 済みなので、`handle_list_dir_complete` の
                 // `Err` 腕（パスワードプロンプト・エラー通知・祖先フォールバック）が効く。
                 NavigationController::retry_failed_initial_listings(state);
+                // 前回終了時のツリー展開を開き直す (#1456)。同じ「HWND 確定前だから完了
+                // 通知を捨てられる」制約で、`WM_CREATE` 中に投入すると最初の 1 本の子ロード
+                // が必ず失われ、展開の印だけ付いて子が 0 件のまま止まる。
+                crate::presentation::windows::window_state::TreeController::start_pending_expansions(
+                    state, handle,
+                );
             }
 
             if config.window.is_maximized {

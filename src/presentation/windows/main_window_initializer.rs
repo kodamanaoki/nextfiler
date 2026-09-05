@@ -10,6 +10,7 @@ use crate::presentation::components::status_bar::StatusBar;
 use crate::presentation::components::toolbar::Toolbar;
 use crate::presentation::itemviews::item_list_view::ItemListView;
 use crate::presentation::windows::window_state::DirectoryListingController;
+use crate::presentation::windows::window_state::TreeController;
 use crate::presentation::windows::window_state::WindowState;
 use windows::Win32::Foundation::HWND;
 
@@ -546,6 +547,36 @@ impl MainWindowInitializer {
         }
     }
 
+    /// config の `window.expanded_tree_nodes`（#1456）を
+    /// [`TreeViewState::pending_expansions`](crate::presentation::windows::window_state::TreeViewState::pending_expansions)
+    /// へ積む。起動時に 1 回だけ呼ぶ。
+    ///
+    /// 門は保存側と**同じ関数**（[`TreeController::is_persistable_expansion_path`]）を通す。
+    /// config は手で書けるので、保存側だけに置いた門では塞げない——クラウドやネットワークの
+    /// パスを積むと、アプリを開いただけで OAuth のリフレッシュや SFTP の接続、WSL の起動が
+    /// 走る。2 か所へ規則を写すと片方だけ緩んでも気づけないので、判定は 1 本に寄せてある。
+    ///
+    /// 並びは config の順（保存側が浅い順で書く）をそのまま保つ。`apply_pending_expansions`
+    /// は先頭から処理するので、祖先が先に開く。
+    pub fn seed_pending_tree_expansions(state: &mut WindowState) {
+        let config = state
+            .services
+            .config_repository
+            .as_ref()
+            .map(|repo| repo.load())
+            .unwrap_or_default();
+        state.ui.tree_view_state.pending_expansions = config
+            .window
+            .expanded_tree_nodes
+            .as_deref()
+            .unwrap_or(&[])
+            .iter()
+            .map(std::path::PathBuf::from)
+            .filter(|p| TreeController::is_persistable_expansion_path(p))
+            .map(VirtualPath::Physical)
+            .collect();
+    }
+
     /// # Safety
     ///
     /// This function is unsafe because it calls Win32 API to initialize the window and its controls.
@@ -688,6 +719,16 @@ impl MainWindowInitializer {
             state.ui.tree_view_state.view = Some(Box::new(tv));
         }
 
+        // 前回終了時に展開していたフォルダーノードを開き直す（#1456）。ここでは**積むだけ**で、
+        // 実際に開くのは `TreeController::apply_pending_expansions`——祖先から順に、子のロード
+        // 完了を待って 1 段ずつ進む必要があるため。最初の一押しは下で post する
+        // `AppMessage::SyncTree` が担う。
+        //
+        // **積むのは `initialize` であって `build_tree_roots` ではない。** あちらは設定変更や
+        // ドライブ着脱の `rebuild_tree_roots` からも呼ばれるので、そこで config から積み直すと
+        // 「前回終了時の展開」が起動中に何度も蘇る。
+        Self::seed_pending_tree_expansions(state);
+
         state.services.job_manager = Some(job_manager);
 
         // 初期表示は同期で組み立てる。Concurrent レーンの完了通知は
@@ -725,5 +766,62 @@ impl MainWindowInitializer {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::config::ConfigStore;
+    use crate::presentation::windows::window_state::pane_test_support::create_test_state;
+    use crate::tests::temp_files::TempConfig;
+
+    /// 積むのは**ローカルの絶対パスだけ**（#1456）。
+    ///
+    /// UNC（`\\wsl.localhost\<名前>` を含む）を積むと、起動しただけで 9P マウントが
+    /// 起きてディストリビューションが起動する（#658）。切断中の共有なら列挙が長時間
+    /// ブロックする。
+    ///
+    /// 保存側で絞っていても config は手で書ける。復元側にも同じ門を置かないと、アプリを
+    /// 開いただけでクラウドの列挙（＝OAuth のリフレッシュ）や SFTP の接続が走る。
+    /// セクション見出しの疑似ルートも同じ門で落ちる——そちらの状態は
+    /// `collapsed_tree_sections` が別に持っている。
+    #[test]
+    fn seeding_accepts_only_local_absolute_paths() {
+        let config_file = TempConfig::new();
+        let repo = config_file.shared();
+        let mut config = repo.load();
+        config.window.expanded_tree_nodes = Some(vec![
+            r"C:\work".to_string(),
+            "gdrive://root/x".to_string(),
+            "drives://".to_string(),
+            r"\\server\share".to_string(),
+            r"\\wsl.localhost\Ubuntu\home".to_string(),
+            r"relative\path".to_string(),
+        ]);
+        repo.save(&config).expect("failed to save config");
+
+        let mut state = create_test_state();
+        state.services.config_repository = Some(repo);
+
+        MainWindowInitializer::seed_pending_tree_expansions(&mut state);
+
+        assert_eq!(
+            state.ui.tree_view_state.pending_expansions,
+            vec![VirtualPath::Physical(std::path::PathBuf::from(r"C:\work"))],
+            "クラウド・セクション疑似ルート・相対パス・UNC（WSL 含む）は積まない"
+        );
+    }
+
+    /// キーそのものが無い旧 config では何も積まない（#1456）。
+    #[test]
+    fn seeding_is_empty_without_the_config_key() {
+        let config_file = TempConfig::new();
+        let mut state = create_test_state();
+        state.services.config_repository = Some(config_file.shared());
+
+        MainWindowInitializer::seed_pending_tree_expansions(&mut state);
+
+        assert!(state.ui.tree_view_state.pending_expansions.is_empty());
     }
 }
