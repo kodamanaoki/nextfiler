@@ -466,7 +466,8 @@ impl TreeController {
     /// - ノードが見つかった → 開いて待ち行列から外す
     /// - 親がロード済みなのに子が居ない → **消えたフォルダー**として捨てる
     /// - 親が未ロード → 子を取りに行かせて待つ（完了通知でここへ戻る）
-    /// - 親がツリーにも無い → その親自身がまだ待ち行列にいるなら待つ。いないなら辿り着けないので捨てる
+    /// - 親がツリーにも無い → 持ち越したうえで、[`Self::prune_unreachable`] が「その親自身が
+    ///   まだ待ち行列に残っているか」で可否を決める（残っていなければ辿り着けないので捨てる）
     pub fn apply_pending_expansions(state: &mut WindowState, hwnd: HWND) -> bool {
         if state.ui.tree_view_state.pending_expansions.is_empty()
             || state.ui.tree_view_state.view.is_none()
@@ -474,11 +475,6 @@ impl TreeController {
             return false;
         }
         let pending = std::mem::take(&mut state.ui.tree_view_state.pending_expansions);
-        // 「その親自身がまだ待ち行列にいるか」を引く集合。走査の前に 1 度だけ作る。
-        let waiting: std::collections::HashSet<PathBuf> = pending
-            .iter()
-            .filter_map(|vp| vp.as_physical_path().cloned())
-            .collect();
         // `is_none()` は上で弾いてある。`pending` を取り出す `&mut` より後でないと借用が重なる。
         let Some(tv) = state.ui.tree_view_state.view.as_ref() else {
             return false;
@@ -486,15 +482,21 @@ impl TreeController {
 
         let mut expanded_any = false;
         let mut keep: Vec<VirtualPath> = Vec::new();
-        // ロードは投げずに溜めるだけにする。`load_tree_children` は `&mut WindowState` を取るので、
-        // `item_map` とビューを見ている最中には呼べない。
-        let mut loads: Vec<(NodeHandle, PathBuf)> = Vec::new();
+        // ロードは投げずにノードだけ溜める。`load_tree_children` は `&mut WindowState` を
+        // 取るので `item_map` とビューを見ている最中には呼べない。
+        //
+        // **パスを一緒に運ばない。** 待ち行列側の綴り（config は手で書けるので `c:\` も
+        // ありうる）で列挙を投げると、返ってきた子がその綴りのまま `item_map` に載る。
+        // 保存はそこから引くので外来の綴りが config に残り続け、完全一致で照合する
+        // [`Self::find_tree_item_by_virtual_path`]（URL 追随）からもその枝が外れる。
+        // 投入時に `item_map` から引き直せば、呼び出し側で間違えようがない。
+        let mut loads: Vec<NodeHandle> = Vec::new();
 
         for target in pending {
             let Some(path) = target.as_physical_path().cloned() else {
                 continue;
             };
-            let nodes = Self::tree_nodes_for_vpath(state, &target);
+            let nodes = Self::tree_nodes_for_path(state, &path);
             if !nodes.is_empty() {
                 for node in nodes {
                     if !tv.is_node_expanded(node) {
@@ -502,7 +504,7 @@ impl TreeController {
                         expanded_any = true;
                     }
                     if !tv.is_node_loaded(node) {
-                        loads.push((node, path.clone()));
+                        loads.push(node);
                     }
                 }
                 continue;
@@ -510,12 +512,13 @@ impl TreeController {
             let Some(parent_path) = path.parent().map(|p| p.to_path_buf()) else {
                 continue;
             };
-            let parent_nodes =
-                Self::tree_nodes_for_vpath(state, &VirtualPath::Physical(parent_path.clone()));
+            let parent_nodes = Self::tree_nodes_for_path(state, &parent_path);
             if parent_nodes.is_empty() {
-                if waiting.contains(&parent_path) {
-                    keep.push(target);
-                }
+                // 親がまだツリーに現れていない。ここでは持ち越すだけにして、辿り着けるか
+                // どうかは走査のあとの [`Self::prune_unreachable`] 1 本に決めさせる。
+                // 「親が元の待ち行列にいたか」をここで見ると、**同じラウンドで親を捨てても
+                // 子が残る**（判定材料が走査開始時のスナップショットなので）。
+                keep.push(target);
                 continue;
             }
             let unloaded: Vec<NodeHandle> = parent_nodes
@@ -527,10 +530,13 @@ impl TreeController {
                 continue;
             }
             for node in unloaded {
-                loads.push((node, parent_path.clone()));
+                loads.push(node);
             }
             keep.push(target);
         }
+
+        // 親を捨てたことで辿り着けなくなった子孫を、ここで連鎖的に落とす。
+        Self::prune_unreachable(state, &mut keep);
 
         state.ui.tree_view_state.pending_expansions = keep;
         // 同じノードへ 2 度投げない。`submit_tree_expansion` は先行ジョブを `request_cancel`
@@ -542,7 +548,7 @@ impl TreeController {
         // 同期 I/O は最後まで走ってから捨てられる）。`in_flight_expansions` は完了時に
         // `submit_tree_expansion` が取り除くので、完了後の再投入は妨げない。
         let mut submitted = std::collections::HashSet::new();
-        for (node, path) in loads {
+        for node in loads {
             if state
                 .ui
                 .tree_view_state
@@ -551,28 +557,97 @@ impl TreeController {
             {
                 continue;
             }
-            if submitted.insert(node) {
-                Self::load_tree_children(state, hwnd, node, &path, ChildLoad::IfMissing);
+            if !submitted.insert(node) {
+                continue;
             }
+            let Some(path) = Self::node_physical_path(state, node) else {
+                continue;
+            };
+            Self::load_tree_children(state, hwnd, node, &path, ChildLoad::IfMissing);
         }
         expanded_any
     }
 
-    /// `vpath` と一致するツリーノードを**すべて**返す。
+    /// `path` と同じ場所を指すツリーノードを**すべて**返す。
     ///
-    /// [`Self::find_tree_item_by_virtual_path`] が 1 件へ決定化するのに対し、こちらは全件返す。
-    /// 同じフォルダーがピン留めセクションと実階層の両方に載ることがあり（#657）、展開の復元は
-    /// どちらも開くのが正しい——片方だけ選ぶと、起動時にどちらが先にツリーへ現れたかで結果が
-    /// 変わる（ピンの子は構築時から居るが、実階層側は非同期のロードを待つ）。
-    fn tree_nodes_for_vpath(state: &WindowState, vpath: &VirtualPath) -> Vec<NodeHandle> {
+    /// [`Self::find_tree_item_by_virtual_path`] と 2 点で違う。
+    ///
+    /// **1 件へ決定化せず全件返す。** 同じフォルダーがピン留めセクションと実階層の両方に
+    /// 載ることがあり（#657）、展開の復元はどちらも開くのが正しい——片方だけ選ぶと、起動時に
+    /// どちらが先にツリーへ現れたかで結果が変わる（ピンの子は構築時から居るが、実階層側は
+    /// 非同期のロードを待つ）。
+    ///
+    /// **綴りの完全一致ではなく Windows の同一性で照合する**（`path_identity::same_path`。
+    /// 序数・大文字小文字非区別、#1502 / #1563）。`expanded_tree_nodes` は手で書ける形で
+    /// 公開しているので `c:\work` と書かれることがあり、前回終了後に大文字小文字だけの
+    /// 改名が起きることもある。完全一致だとノードも親も見つからず、待ち行列から捨てられて
+    /// **その枝の展開が黙って失われる**。
+    fn tree_nodes_for_path(state: &WindowState, path: &Path) -> Vec<NodeHandle> {
         state
             .ui
             .tree_view_state
             .item_map
             .iter()
-            .filter(|(_, p)| *p == vpath)
+            .filter(|(_, vpath)| {
+                vpath
+                    .as_physical_path()
+                    .is_some_and(|p| crate::infrastructure::path_identity::same_path(p, path))
+            })
             .map(|(node, _)| *node)
             .collect()
+    }
+
+    /// `node` が `item_map` に持っている実パス。
+    ///
+    /// 子取得を投げるときのパスは**必ずこれ**にする。待ち行列（config 由来）の綴りで投げると、
+    /// 列挙が返した子がその綴りのまま `item_map` へ入り、以後の保存にも URL 追随の照合にも
+    /// 外来の綴りが尾を引く。照合を大文字小文字非区別にした以上、待ち行列の綴りと実ノードの
+    /// 綴りは食い違いうるので、**引き当てに使った文字列を I/O へ流用してはいけない**。
+    fn node_physical_path(state: &WindowState, node: NodeHandle) -> Option<PathBuf> {
+        state
+            .ui
+            .tree_view_state
+            .item_map
+            .get(&node)
+            .and_then(|vpath| vpath.as_physical_path())
+            .cloned()
+    }
+
+    /// 辿り着けなくなった待ち行列の項目を、**落ちなくなるまで**取り除く。
+    ///
+    /// 走査の本体は「親がツリーに無い」項目を一律に持ち越すので、到達可能性の判定はここ
+    /// 1 本だけが持つ。残す条件は 2 つのどちらか:
+    ///
+    /// - 親がツリーに居る（＝未ロードで、その子取得を待っている）
+    /// - 親自身がまだ待ち行列に残っている
+    ///
+    /// **1 巡では足りない。** 親を落としても、孫は「子がまだ待ち行列にいる」と見て残る。
+    /// 落とし残すと、その項目は誰もロードを投げないまま居座る——apply を呼ぶ completion は
+    /// 来ないので永久に消えず、[`Self::collect_expanded_nodes`] が待ち行列ごと保存し直す
+    /// ぶん config にも残り続けて、上限 200 件の枠を食う。
+    fn prune_unreachable(state: &WindowState, keep: &mut Vec<VirtualPath>) {
+        loop {
+            let alive: Vec<PathBuf> = keep
+                .iter()
+                .filter_map(|vp| vp.as_physical_path().cloned())
+                .collect();
+            let before = keep.len();
+            keep.retain(|target| {
+                let Some(path) = target.as_physical_path() else {
+                    return false;
+                };
+                let Some(parent) = path.parent() else {
+                    return false;
+                };
+                !Self::tree_nodes_for_path(state, parent).is_empty()
+                    || alive
+                        .iter()
+                        .any(|p| crate::infrastructure::path_identity::same_path(p, parent))
+            });
+            if keep.len() == before {
+                return;
+            }
+        }
     }
 
     /// ツリーのノードをすべて折りたたむ（#1752。余白メニューの「すべて折りたたむ」と
@@ -4271,6 +4346,101 @@ mod tests {
         assert_eq!(
             state.ui.tree_view_state.in_flight_expansions[&roots[0]], first,
             "走行中のジョブを差し替えている（＝キャンセルして投げ直した）"
+        );
+    }
+
+    /// 親を捨てたラウンドで、**到達不能になった子孫も**落とす（PR#1995 レビュー P2）。
+    ///
+    /// 判定材料を走査開始時のスナップショットで持つと、同じラウンドで親を捨てても子は残る。
+    /// 残った子は誰もロードを投げないので apply を呼ぶ completion も来ず、待ち行列に永久に
+    /// 居座る——`collect_expanded_nodes` が待ち行列ごと保存し直すため、config にも残り続けて
+    /// 上限 200 件の枠を食う。
+    ///
+    /// **孫まで置くのが要**。1 巡だけの実装では、孫は「子がまだ待ち行列にいる」と見て残る。
+    #[test]
+    fn apply_pending_expansions_drops_the_descendants_of_an_unreachable_parent() {
+        let (mut state, _fs) = create_test_state();
+        let roots = install_view(
+            &mut state,
+            vec![(VirtualPath::from_string(r"C:\"), dir_item(r"C:\"))],
+        );
+        // `C:\` はロード済み。ただし子に `Gone` は居ない。
+        expand_and_load(&mut state, roots[0], vec![dir_item(r"C:\Users")]);
+        state.ui.tree_view_state.pending_expansions = vec![
+            VirtualPath::from_string(r"C:\Gone"),
+            VirtualPath::from_string(r"C:\Gone\Child"),
+            VirtualPath::from_string(r"C:\Gone\Child\Deep"),
+        ];
+
+        TreeController::apply_pending_expansions(&mut state, HWND(std::ptr::null_mut()));
+
+        assert!(
+            state.ui.tree_view_state.pending_expansions.is_empty(),
+            "辿り着けない枝が待ち行列に残っている: {:?}",
+            state.ui.tree_view_state.pending_expansions
+        );
+    }
+
+    /// 子取得は**ノード自身のパス**で投げる（PR#1995 実機検証で見つけた二次欠陥）。
+    ///
+    /// 引き当ては大文字小文字非区別なので、待ち行列の綴り（config 由来）と実ノードの綴りは
+    /// 食い違いうる。引き当てに使った文字列をそのまま列挙へ流すと、返ってきた子がその綴りで
+    /// `item_map` に載り、保存にも URL 追随の照合（完全一致）にも外来の綴りが尾を引く。
+    ///
+    /// 投入経路そのものは HWND を要する非同期なのでここからは覗けない（完了通知は捨てられる）。
+    /// **投入時に引き直す**という構造で呼び出し側から綴りを選ぶ余地を消してあり、ここではその
+    /// 引き直しが実ノードの綴りを返すことを固定する。実経路は実機検証で測る。
+    #[test]
+    fn the_load_path_comes_from_the_node_not_from_the_queue() {
+        let (mut state, _fs) = create_test_state();
+        let roots = install_view(
+            &mut state,
+            vec![(VirtualPath::from_string(r"C:\Work"), dir_item(r"C:\Work"))],
+        );
+
+        assert_eq!(
+            TreeController::node_physical_path(&state, roots[0]),
+            Some(std::path::PathBuf::from(r"C:\Work")),
+            "引き当てに使った綴りではなくノード自身の綴りを返すこと"
+        );
+    }
+
+    /// ローカルパスの照合は **Windows の同一性**（序数・大文字小文字非区別）で行う
+    /// （PR#1995 レビュー P2）。
+    ///
+    /// `expanded_tree_nodes` は手で書ける形で公開しているので `c:\work` と書かれうるし、
+    /// 前回終了後に大文字小文字だけの改名が起きることもある。綴りの完全一致だとノードも親も
+    /// 見つからず、待ち行列から捨てられて**その枝の展開が黙って失われる**。
+    #[test]
+    fn apply_pending_expansions_matches_local_paths_case_insensitively() {
+        let (mut state, _fs) = create_test_state();
+        let roots = install_view(
+            &mut state,
+            vec![(VirtualPath::from_string(r"C:\"), dir_item(r"C:\"))],
+        );
+        let work = expand_and_load(&mut state, roots[0], vec![dir_item(r"C:\Work")]);
+        expand_and_load(&mut state, work[0], vec![dir_item(r"C:\Work\src")]);
+        {
+            let tv = state.ui.tree_view_state.view.as_ref().unwrap();
+            tv.collapse_all_nodes();
+        }
+        // config 側の綴りだけが違う。ツリーは `C:\` / `C:\Work`。
+        state.ui.tree_view_state.pending_expansions = vec![
+            VirtualPath::from_string(r"c:\"),
+            VirtualPath::from_string(r"c:\work"),
+        ];
+
+        TreeController::apply_pending_expansions(&mut state, HWND(std::ptr::null_mut()));
+
+        let tv = state.ui.tree_view_state.view.as_ref().unwrap();
+        assert!(tv.is_node_expanded(roots[0]), "c:\\ で C:\\ を開けていない");
+        assert!(
+            tv.is_node_expanded(work[0]),
+            "c:\\work で C:\\Work を開けていない"
+        );
+        assert!(
+            state.ui.tree_view_state.pending_expansions.is_empty(),
+            "綴り違いのまま待ち行列へ残している（次の保存で config が二重になる）"
         );
     }
 
