@@ -84,6 +84,54 @@ dispatch_commands! {
         Self::open_focused_folder_in_new_tab(state, window);
     }
 
+    // ===== タブ操作の拡充（#1428）=====
+    menu::IDM_TAB_DUPLICATE => {
+        unsafe { crate::presentation::keyboard::tab_ops::duplicate_active_tab(state, window) };
+    }
+    menu::IDM_TAB_CLOSE_OTHERS => {
+        unsafe { crate::presentation::keyboard::tab_ops::close_other_tabs(state, window) };
+    }
+    menu::IDM_TAB_CLOSE_LEFT => {
+        unsafe { crate::presentation::keyboard::tab_ops::close_left_tabs(state, window) };
+    }
+    menu::IDM_TAB_CLOSE_RIGHT => {
+        unsafe { crate::presentation::keyboard::tab_ops::close_right_tabs(state, window) };
+    }
+    menu::IDM_TAB_MOVE_LEFT => {
+        crate::presentation::keyboard::tab_ops::move_active_tab(state, false);
+    }
+    menu::IDM_TAB_MOVE_RIGHT => {
+        crate::presentation::keyboard::tab_ops::move_active_tab(state, true);
+    }
+    // 番号選択は 0 起点へ直してから渡す（コマンド名の `1` は利用者から見た「1 番目」）。
+    menu::IDM_TAB_SELECT_1 => {
+        unsafe { crate::presentation::keyboard::tab_ops::select_tab_at(state, window, 0) };
+    }
+    menu::IDM_TAB_SELECT_2 => {
+        unsafe { crate::presentation::keyboard::tab_ops::select_tab_at(state, window, 1) };
+    }
+    menu::IDM_TAB_SELECT_3 => {
+        unsafe { crate::presentation::keyboard::tab_ops::select_tab_at(state, window, 2) };
+    }
+    menu::IDM_TAB_SELECT_4 => {
+        unsafe { crate::presentation::keyboard::tab_ops::select_tab_at(state, window, 3) };
+    }
+    menu::IDM_TAB_SELECT_5 => {
+        unsafe { crate::presentation::keyboard::tab_ops::select_tab_at(state, window, 4) };
+    }
+    menu::IDM_TAB_SELECT_6 => {
+        unsafe { crate::presentation::keyboard::tab_ops::select_tab_at(state, window, 5) };
+    }
+    menu::IDM_TAB_SELECT_7 => {
+        unsafe { crate::presentation::keyboard::tab_ops::select_tab_at(state, window, 6) };
+    }
+    menu::IDM_TAB_SELECT_8 => {
+        unsafe { crate::presentation::keyboard::tab_ops::select_tab_at(state, window, 7) };
+    }
+    menu::IDM_TAB_SELECT_LAST => {
+        unsafe { crate::presentation::keyboard::tab_ops::select_last_tab(state, window) };
+    }
+
     menu::IDM_FILE_OPEN => {
         Self::open_focused_item(state, window);
     }

@@ -2,7 +2,8 @@ use crate::domain::config::AppConfig;
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::panels::PanelHost;
 use crate::presentation::windows::window_state::{
-    DirWatcherController, HomeController, NavigationController, RolesController,
+    DirWatcherController, HomeController, NavigationController, PaneLifecycleController,
+    RolesController,
 };
 use crate::presentation::windows::window_state::{LayoutController, WindowState};
 use windows::Win32::Foundation::{HWND, LRESULT};
@@ -325,49 +326,155 @@ fn new_tab_path(config: &AppConfig, current_path: VirtualPath) -> VirtualPath {
 /// Win32 window operations for tab management.
 pub unsafe fn close_active_tab(state: &mut WindowState, window: HWND) {
     let pane_idx = state.ui.pane_manager.active_pane_index();
-    let mut old_lv_handle = None;
-    let success;
-    // 削除対象タブの view_id を先に拾っておき、`remove_tab` 後に
-    // RolesUpdater をクリーンアップする (#477 PR レビュー指摘 4)。
-    let removed_view_id;
+    let Some(active) = state
+        .ui
+        .pane_manager
+        .panes
+        .get(pane_idx)
+        .map(|p| p.active_tab_index)
+    else {
+        return;
+    };
+    unsafe { close_tabs(state, window, pane_idx, &[active]) };
+}
+
+/// `pane_index` の `indices` にあるタブをまとめて閉じる（#1428）。実際に 1 枚でも閉じたら `true`。
+///
+/// **タブを閉じるコマンドはすべてここへ合流する**——アクティブタブ 1 枚
+/// （[`close_active_tab`]）も、他 / 左 / 右の一括クローズも同じ手順を通る。閉じたあとの
+/// 後始末（ホームとの入れ替え・再列挙・監視の張り替え・Panel 通知・フォーカス復元・レイアウト）は
+/// 枚数に依らず 1 度でよく、別々に書くと片方だけ落とす。帯のクリック由来の
+/// [`PaneLifecycleController::close_tab`] だけは別経路のまま——あちらは閉じる前に
+/// **アクティブペインをそのペインへ移す**という追加の責務を持つ。
+///
+/// 規約が 2 つある:
+///
+/// - **`indices` は昇順・重複なしでなくてよい。** 呼び出し側は「アクティブより左」のような
+///   範囲で渡してくるので、正規化はここで行う。範囲外の index は落とす。
+/// - **最後の 1 枚は閉じない。** 全部を指定されたら何もしない（[`Pane::remove_tab`] と同じ
+///   規則）。どれを残すかをここで勝手に選ぶより、呼び出し側の指定が誤りだと分かる形にする。
+///
+/// [`PaneLifecycleController::close_tab`]:
+///     crate::presentation::windows::window_state::PaneLifecycleController::close_tab
+/// [`Pane::remove_tab`]: crate::presentation::components::pane::Pane::remove_tab
+///
+/// # Safety
+/// Win32 window operations for tab management.
+pub unsafe fn close_tabs(
+    state: &mut WindowState,
+    window: HWND,
+    pane_index: usize,
+    indices: &[usize],
+) -> bool {
+    let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
+        return false;
+    };
+    let tab_count = pane.tabs.len();
+
+    let mut targets: Vec<usize> = indices.iter().copied().filter(|&i| i < tab_count).collect();
+    targets.sort_unstable();
+    targets.dedup();
+    if targets.is_empty() || targets.len() >= tab_count {
+        return false;
+    }
+
+    // **アクティブタブは同一性で追随させる。** [`Pane::remove_tab`] はアクティブを番号で
+    // 据え置く（範囲外になったときだけ末尾へ詰める）ので、左側のタブを閉じるとそのままでは
+    // 表示中の一覧と選択中のタブがすり替わる。[`Pane::move_tab`] が `follow_index` で同じ
+    // 問題を解いているのと対になる。アクティブ自身を閉じるとき（`close_active_tab`）は
+    // 追随先が無いので `remove_tab` の既定（同じ index に残る＝閉じた次のタブ）に任せる。
+    let active = pane.active_tab_index;
+    let active_is_closing = targets.contains(&active);
+    let closed_before_active = targets.iter().filter(|&&i| i < active).count();
+
+    // 破棄するタブの view_id は**削除の前に**拾う（削除後は index がずれる）。ロール解決の
+    // 解決状態と in-flight ジョブを捨てるのはタブ / ペイン削除の全経路の責務（#477）。
+    let removed_view_ids: Vec<_> = targets
+        .iter()
+        .filter_map(|&i| pane.tabs.get(i).map(|t| t.view_id))
+        .collect();
 
     {
-        let pane = &mut state.ui.pane_manager.panes[pane_idx];
-        let close_idx = pane.active_tab_index;
-
-        if let Some(lv) = &pane.tabs[close_idx].list_view {
-            old_lv_handle = Some(lv.get_handle());
+        let pane = &mut state.ui.pane_manager.panes[pane_index];
+        // **降順で消す。** 昇順だと 1 枚消すたびに後続の index がずれる。ListView の破棄は
+        // `Tab` の drop に任せる（`ItemListView` の `Drop` が `DestroyWindow` する）——帯の
+        // クリック経路（`PaneLifecycleController::close_tab`）と同じ形。
+        for &index in targets.iter().rev() {
+            pane.remove_tab(index);
         }
-        removed_view_id = pane.tabs.get(close_idx).map(|t| t.view_id);
-
-        success = pane.remove_tab(close_idx);
-    }
-
-    if success {
-        if let Some(view_id) = removed_view_id {
-            RolesController::cleanup_roles_for_view(state, view_id);
-        }
-        if let Some(hwnd) = old_lv_handle {
-            unsafe {
-                let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd);
+        if !active_is_closing {
+            pane.active_tab_index = active - closed_before_active;
+            if let Some(tc) = pane.tab_control.as_mut() {
+                tc.set_current_sel(pane.active_tab_index);
             }
         }
-
-        // 新しいアクティブタブの可視を確定する。**フォーカス復元より前**に行うこと（#681）:
-        // 次のタブが `home://` なら見せるのはホームビューで、一覧は隠れたままにする。ここで
-        // 一覧だけを可視にすると、下の `restore_active_pane_focus` が呼ぶ
-        // `HomeView::set_focus` が「まだ非表示」で no-op になり、キーボードフォーカスが
-        // どこにも戻らない（refresh は `NavKind::Replace` なので完了時にも focus を置かない）。
-        crate::presentation::windows::window_state::HomeController::sync(state, window, pane_idx);
-        let _ = NavigationController::refresh_pane(state, pane_idx, None);
-        // タブクローズでアクティブタブが変わるため、監視を新タブのフォルダーへ即時張り替える (#536)。
-        DirWatcherController::reattach_watcher(state, window, pane_idx);
-        // タブクローズでアクティブタブの URL が変わるため、全 Panel へ通知する。
-        PanelHost::url_changed(state, window);
-        // Restore focus to the list view in the newly active tab
-        LayoutController::restore_active_pane_focus(state);
-        trigger_layout(window, state);
     }
+
+    for view_id in removed_view_ids {
+        RolesController::cleanup_roles_for_view(state, view_id);
+    }
+
+    // 新しいアクティブタブの可視を確定する。**フォーカス復元より前**に行うこと（#681）:
+    // 次のタブが `home://` なら見せるのはホームビューで、一覧は隠れたままにする。ここで
+    // 一覧だけを可視にすると、下の `restore_active_pane_focus` が呼ぶ
+    // `HomeView::set_focus` が「まだ非表示」で no-op になり、キーボードフォーカスが
+    // どこにも戻らない（refresh は `NavKind::Replace` なので完了時にも focus を置かない）。
+    crate::presentation::windows::window_state::HomeController::sync(state, window, pane_index);
+    let _ = NavigationController::refresh_pane(state, pane_index, None);
+    // タブクローズでアクティブタブが変わるため、監視を新タブのフォルダーへ即時張り替える (#536)。
+    DirWatcherController::reattach_watcher(state, window, pane_index);
+    // タブクローズでアクティブタブの URL が変わるため、全 Panel へ通知する。
+    PanelHost::url_changed(state, window);
+    // Restore focus to the list view in the newly active tab
+    LayoutController::restore_active_pane_focus(state);
+    trigger_layout(window, state);
+    true
+}
+
+/// アクティブタブ以外をすべて閉じる（[`menu::IDM_TAB_CLOSE_OTHERS`]、#1428）。
+///
+/// [`menu::IDM_TAB_CLOSE_OTHERS`]: crate::presentation::components::menu::IDM_TAB_CLOSE_OTHERS
+///
+/// # Safety
+/// Win32 window operations for tab management.
+pub unsafe fn close_other_tabs(state: &mut WindowState, window: HWND) {
+    let pane_index = state.ui.pane_manager.active_pane_index();
+    let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
+        return;
+    };
+    let active = pane.active_tab_index;
+    let targets: Vec<usize> = (0..pane.tabs.len()).filter(|&i| i != active).collect();
+    unsafe { close_tabs(state, window, pane_index, &targets) };
+}
+
+/// アクティブタブより左のタブをすべて閉じる（[`menu::IDM_TAB_CLOSE_LEFT`]、#1428）。
+///
+/// [`menu::IDM_TAB_CLOSE_LEFT`]: crate::presentation::components::menu::IDM_TAB_CLOSE_LEFT
+///
+/// # Safety
+/// Win32 window operations for tab management.
+pub unsafe fn close_left_tabs(state: &mut WindowState, window: HWND) {
+    let pane_index = state.ui.pane_manager.active_pane_index();
+    let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
+        return;
+    };
+    let targets: Vec<usize> = (0..pane.active_tab_index).collect();
+    unsafe { close_tabs(state, window, pane_index, &targets) };
+}
+
+/// アクティブタブより右のタブをすべて閉じる（[`menu::IDM_TAB_CLOSE_RIGHT`]、#1428）。
+///
+/// [`menu::IDM_TAB_CLOSE_RIGHT`]: crate::presentation::components::menu::IDM_TAB_CLOSE_RIGHT
+///
+/// # Safety
+/// Win32 window operations for tab management.
+pub unsafe fn close_right_tabs(state: &mut WindowState, window: HWND) {
+    let pane_index = state.ui.pane_manager.active_pane_index();
+    let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
+        return;
+    };
+    let targets: Vec<usize> = (pane.active_tab_index + 1..pane.tabs.len()).collect();
+    unsafe { close_tabs(state, window, pane_index, &targets) };
 }
 
 /// `Ctrl+PageUp` / `Ctrl+PageDown`
@@ -394,6 +501,99 @@ pub unsafe fn switch_tab(state: &mut WindowState, window: HWND, forward: bool) {
         // フォーカスを寄せる（従来どおり）ので `ContentView`。
         unsafe { activate_tab(state, window, pane_idx, next, TabFocus::ContentView) };
     }
+}
+
+/// アクティブタブと同じ場所を新規タブで開いて切り替える
+/// （[`menu::IDM_TAB_DUPLICATE`](crate::presentation::components::menu::IDM_TAB_DUPLICATE)、#1428）。
+///
+/// [`open_new_tab`] との違いは**設定「新規タブで開く場所」（#1261）を見ない**こと。あちらは
+/// ホーム設定だと `home://` を開くため複製にならない。開く場所が明示されている経路
+/// （IPC・「新しいタブで開く」）が [`NavigationController::open_path_in_new_tab`] を直接呼ぶのと
+/// 同じ理由でここも直接呼ぶ。
+///
+/// 増えたタブは**末尾**で、開いたらそこへ切り替える（[`open_new_tab`] と同じ）。「アクティブ
+/// タブの隣へ挿入する」は新規タブ全体の挿入位置設定として別に扱う話なので、ここだけ規則を
+/// 変えない。引き継ぐのはパスだけで、選択状態や履歴は引き継がない。
+///
+/// # Safety
+/// Win32 window operations for tab management.
+pub unsafe fn duplicate_active_tab(state: &mut WindowState, window: HWND) {
+    let pane_index = state.ui.pane_manager.active_pane_index();
+    let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
+        return;
+    };
+    let path = pane.get_current_path().clone();
+    unsafe {
+        NavigationController::open_path_in_new_tab(state, window, pane_index, path, None);
+    }
+}
+
+/// アクティブペインの `tab_index` 番目（0 起点）のタブへ切り替える（#1428）。
+///
+/// 番号選択コマンド（`IDM_TAB_SELECT_1`〜`IDM_TAB_SELECT_8`・`IDM_TAB_SELECT_LAST`）の実体。
+/// 範囲外・同じタブなら [`activate_tab`] が何もしない——タブが 3 枚のときに「5 番目へ」を
+/// 押しても無反応で、末尾へ寄せたりはしない（押し間違いで表示が飛ぶほうが害が大きい）。
+///
+/// # Safety
+/// Win32 window operations for tab management.
+pub unsafe fn select_tab_at(state: &mut WindowState, window: HWND, tab_index: usize) {
+    let pane_index = state.ui.pane_manager.active_pane_index();
+    unsafe { activate_tab(state, window, pane_index, tab_index, TabFocus::ContentView) };
+}
+
+/// アクティブペインの最後のタブへ切り替える
+/// （[`menu::IDM_TAB_SELECT_LAST`](crate::presentation::components::menu::IDM_TAB_SELECT_LAST)、
+/// #1428）。枚数に依らず末尾を指す。
+///
+/// # Safety
+/// Win32 window operations for tab management.
+pub unsafe fn select_last_tab(state: &mut WindowState, window: HWND) {
+    let pane_index = state.ui.pane_manager.active_pane_index();
+    let Some(last) = state
+        .ui
+        .pane_manager
+        .panes
+        .get(pane_index)
+        .and_then(|p| p.tabs.len().checked_sub(1))
+    else {
+        return;
+    };
+    unsafe { activate_tab(state, window, pane_index, last, TabFocus::ContentView) };
+}
+
+/// アクティブタブを 1 つ左（`forward=false`）/ 右（`forward=true`）へ動かす（#1428）。動いたら
+/// `true`。
+///
+/// ドラッグ並べ替え（#901）のキーボード版なので、反映も同じ
+/// [`PaneLifecycleController::reorder_tab`] へ合流する——並ぶ順が変わるだけで**表示中のタブは
+/// 変わらない**ため、再列挙・監視の張り替え・Panel 通知・レイアウト再計算はどれも要らない
+/// （`Pane::move_tab` がアクティブタブを同一性で追随させ、`set_current_sel` が窓の外へ出た
+/// タブを送り込む）。
+///
+/// **端では何もしない。** [`switch_tab`] は前後へ巡回するが、こちらは巡回させない——末尾の
+/// タブで右を押すたびに先頭へ飛ぶと、並べ替えの途中で列全体が回ってしまう。
+///
+/// [`PaneLifecycleController::reorder_tab`]:
+///     crate::presentation::windows::window_state::PaneLifecycleController::reorder_tab
+pub fn move_active_tab(state: &mut WindowState, forward: bool) -> bool {
+    let pane_index = state.ui.pane_manager.active_pane_index();
+    let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
+        return false;
+    };
+    let from = pane.active_tab_index;
+    let to = if forward {
+        if from + 1 >= pane.tabs.len() {
+            return false;
+        }
+        from + 1
+    } else {
+        if from == 0 {
+            return false;
+        }
+        from - 1
+    };
+    PaneLifecycleController::reorder_tab(state, pane_index, from, to);
+    true
 }
 
 fn trigger_layout(window: HWND, state: &mut WindowState) {
@@ -803,5 +1003,217 @@ mod tests {
             let path = new_tab_path(&config_with(Some(value)), current());
             assert_eq!(path, current(), "{value:?} should keep the current path");
         }
+    }
+
+    // ===== タブ操作の拡充（#1428）=====
+
+    /// 4 枚のタブを持つ 1 ペインを作り、`active` 番目をアクティブにする。
+    ///
+    /// **タブごとにパスを変えておく。** 閉じたあと・並べ替えたあとに「同じタブが選ばれた
+    /// ままか」を index で見ると、番号が繰り上がっただけの取り違えを見逃す（`remove_tab` は
+    /// アクティブを番号で据え置くので、まさにそこが壊れる）。判定はパスで行う。
+    fn state_with_tabs(active: usize) -> WindowState {
+        use crate::presentation::windows::window_state::pane_test_support::create_test_state;
+
+        let mut state = create_test_state();
+        for name in ["D:\\one", "D:\\two", "D:\\three"] {
+            state.ui.pane_manager.panes[0].add_tab(vpath(name));
+        }
+        state.ui.pane_manager.panes[0].active_tab_index = active;
+        state
+    }
+
+    fn tab_paths(state: &WindowState) -> Vec<VirtualPath> {
+        state.ui.pane_manager.panes[0]
+            .tabs
+            .iter()
+            .map(|t| t.navigator.get_current_path().clone())
+            .collect()
+    }
+
+    fn active_path(state: &WindowState) -> VirtualPath {
+        state.ui.pane_manager.panes[0]
+            .active_tab()
+            .navigator
+            .get_current_path()
+            .clone()
+    }
+
+    fn null_hwnd() -> HWND {
+        HWND(std::ptr::null_mut())
+    }
+
+    /// **左を閉じても表示中のタブは変わらない。** `Pane::remove_tab` はアクティブを番号で
+    /// 据え置くため、素で呼ぶと 2 枚消えた時点でアクティブが別のタブへすり替わる。
+    /// パスで確かめるのはそのため（index だけ見ると `0` になっているのは正しく見える）。
+    #[test]
+    fn closing_left_tabs_keeps_the_active_tab() {
+        let mut state = state_with_tabs(2);
+        let before = active_path(&state);
+
+        unsafe { close_left_tabs(&mut state, null_hwnd()) };
+
+        assert_eq!(tab_paths(&state).len(), 2, "左の 2 枚が閉じるべき");
+        assert_eq!(
+            state.ui.pane_manager.panes[0].active_tab_index, 0,
+            "繰り上がってアクティブは先頭になる"
+        );
+        assert_eq!(active_path(&state), before, "表示中のタブは変わらない");
+    }
+
+    /// 右を閉じる側。アクティブより左は動かないので index も据え置きになる。
+    #[test]
+    fn closing_right_tabs_keeps_the_active_tab() {
+        let mut state = state_with_tabs(1);
+        let before = active_path(&state);
+
+        unsafe { close_right_tabs(&mut state, null_hwnd()) };
+
+        assert_eq!(tab_paths(&state).len(), 2, "右の 2 枚が閉じるべき");
+        assert_eq!(state.ui.pane_manager.panes[0].active_tab_index, 1);
+        assert_eq!(active_path(&state), before, "表示中のタブは変わらない");
+    }
+
+    /// 「他を閉じる」はアクティブ 1 枚だけを残す。
+    #[test]
+    fn closing_other_tabs_leaves_only_the_active_one() {
+        let mut state = state_with_tabs(2);
+        let before = active_path(&state);
+
+        unsafe { close_other_tabs(&mut state, null_hwnd()) };
+
+        assert_eq!(tab_paths(&state), vec![before], "残るのはアクティブだけ");
+        assert_eq!(state.ui.pane_manager.panes[0].active_tab_index, 0);
+    }
+
+    /// 端では何も起きない。1 枚しかないペインで「他を閉じる」も同じ（`remove_tab` の
+    /// 「最後の 1 枚は閉じない」と揃える）。
+    #[test]
+    fn closing_at_the_edges_does_nothing() {
+        let cases: [(usize, unsafe fn(&mut WindowState, HWND)); 2] =
+            [(0, close_left_tabs), (3, close_right_tabs)];
+        for (active, close) in cases {
+            let mut state = state_with_tabs(active);
+            let before = tab_paths(&state);
+            unsafe { close(&mut state, null_hwnd()) };
+            assert_eq!(tab_paths(&state), before, "端では 1 枚も閉じない");
+        }
+
+        use crate::presentation::windows::window_state::pane_test_support::create_test_state;
+        let mut single = create_test_state();
+        let before = tab_paths(&single);
+        unsafe { close_other_tabs(&mut single, null_hwnd()) };
+        assert_eq!(tab_paths(&single), before, "1 枚しかなければ閉じない");
+    }
+
+    /// [`close_tabs`] の正規化。範囲外は落とし、重複は 1 回だけ数え、**全部を指定されたら
+    /// 何もしない**（どれを残すかをここで勝手に選ばない）。
+    #[test]
+    fn close_tabs_normalizes_the_given_indices() {
+        let mut state = state_with_tabs(0);
+        let all: Vec<usize> = (0..4).collect();
+        assert!(
+            !unsafe { close_tabs(&mut state, null_hwnd(), 0, &all) },
+            "全部を指定されたら 1 枚も閉じない"
+        );
+        assert_eq!(tab_paths(&state).len(), 4);
+
+        // 重複と範囲外を混ぜても、消えるのは 1 番目の 1 枚だけ。
+        assert!(unsafe { close_tabs(&mut state, null_hwnd(), 0, &[1, 1, 99]) });
+        assert_eq!(tab_paths(&state).len(), 3);
+        assert_eq!(
+            tab_paths(&state)[1],
+            vpath("D:\\two"),
+            "閉じたのは `D:\\\\one` の 1 枚だけ"
+        );
+    }
+
+    /// 番号選択は 0 起点へ直して渡す（`select-tab-3` は 3 番目＝index 2）。範囲外の番号では
+    /// **何もしない**——末尾へ寄せると押し間違いで表示が飛ぶ。
+    #[test]
+    fn selecting_a_tab_by_number_lands_on_that_tab() {
+        let mut state = state_with_tabs(0);
+
+        unsafe { select_tab_at(&mut state, null_hwnd(), 2) };
+        assert_eq!(active_path(&state), vpath("D:\\two"), "3 番目のタブへ");
+
+        unsafe { select_tab_at(&mut state, null_hwnd(), 9) };
+        assert_eq!(
+            active_path(&state),
+            vpath("D:\\two"),
+            "無い番号では動かない（末尾へ寄せない）"
+        );
+
+        unsafe { select_last_tab(&mut state, null_hwnd()) };
+        assert_eq!(active_path(&state), vpath("D:\\three"), "末尾のタブへ");
+    }
+
+    /// 並べ替えは**動かしたタブが選ばれたまま追随する**。列の順が変わったことと、表示中の
+    /// タブが変わっていないことを対で固定する（片方だけ見ると、順は変わったのに別のタブが
+    /// 選ばれている状態を見逃す）。
+    #[test]
+    fn moving_the_active_tab_carries_the_selection() {
+        let mut state = state_with_tabs(1);
+
+        assert!(move_active_tab(&mut state, true), "右へ動くべき");
+
+        assert_eq!(
+            tab_paths(&state)[1],
+            vpath("D:\\two"),
+            "1 つ右のタブが手前へ入れ替わる"
+        );
+        assert_eq!(tab_paths(&state)[2], vpath("D:\\one"));
+        assert_eq!(
+            state.ui.pane_manager.panes[0].active_tab_index, 2,
+            "アクティブは動かしたタブを追う"
+        );
+        assert_eq!(active_path(&state), vpath("D:\\one"));
+    }
+
+    /// **端では巡回しない**（前後のタブ切替と違う点）。末尾で右を押すたびに先頭へ飛ぶと、
+    /// 並べ替えの途中で列全体が回ってしまう。
+    #[test]
+    fn moving_the_active_tab_stops_at_the_edges() {
+        let mut head = state_with_tabs(0);
+        let before = tab_paths(&head);
+        assert!(!move_active_tab(&mut head, false), "先頭で左は動かない");
+        assert_eq!(tab_paths(&head), before);
+
+        let mut tail = state_with_tabs(3);
+        let before = tab_paths(&tail);
+        assert!(!move_active_tab(&mut tail, true), "末尾で右は動かない");
+        assert_eq!(tab_paths(&tail), before);
+    }
+
+    /// 複製は**設定「新規タブで開く場所」を見ない**（`new-tab` との唯一の違い）。ホーム設定でも
+    /// アクティブタブと同じ場所が増えることを固定する——ここが `open_new_tab` と同じ経路へ
+    /// 合流すると、ホーム設定の利用者は複製が一切できなくなる。
+    #[test]
+    fn duplicating_a_tab_ignores_the_new_tab_location_setting() {
+        let mut state = state_with_tabs(1);
+        state.services.config_repository = Some(std::sync::Arc::new(FixedConfigStore(
+            config_with(Some(NEW_TAB_LOCATION_HOME)),
+        )));
+        let before = active_path(&state);
+        let count = state.ui.pane_manager.panes[0].tabs.len();
+
+        unsafe { duplicate_active_tab(&mut state, null_hwnd()) };
+
+        assert_eq!(
+            state.ui.pane_manager.panes[0].tabs.len(),
+            count + 1,
+            "タブが 1 枚増える"
+        );
+        let paths = tab_paths(&state);
+        assert_eq!(paths[paths.len() - 1], before, "増えるのは末尾で、同じ場所");
+        assert!(
+            !HomeController::is_home(&paths[paths.len() - 1]),
+            "ホーム設定に引きずられない"
+        );
+        assert_eq!(
+            state.ui.pane_manager.panes[0].active_tab_index,
+            count,
+            "複製したタブへ切り替わる"
+        );
     }
 }
