@@ -1416,6 +1416,31 @@ unknown_key_kept_by_hand = 42
         );
         assert!(config.warn_suspicious_names());
         assert_eq!(config.suspicious_name_color(false), Some("#A3006E"));
+        // #1438 の 2 つも同じ落とし穴を持つ。`created_age_colors` / `attribute_colors` は
+        // スカラーなので `[file_colors.*]` のテーブルより後ろへ置くとそのテーブルの中へ入り、
+        // 設定がまるごと既定へ戻る（上と同じ経路）。既定は両方 false なので、届いていなければ
+        // ここで落ちる。
+        assert!(
+            config.created_age_colors_enabled(),
+            "example の created_age_colors が届いていない（既定は false）:\n{uncommented}"
+        );
+        assert!(
+            config.attribute_colors_enabled(),
+            "example の attribute_colors が届いていない（既定は false）:\n{uncommented}"
+        );
+        // 規則はテーブル配列（`[[file_colors.attribute_rules]]`）。example に書いた 3 本が
+        // 順序どおり届く（1 本目が既定と同じ readonly）。
+        let rules = config
+            .attribute_color_rules()
+            .expect("example の [[file_colors.attribute_rules]] が届いていない");
+        assert_eq!(
+            rules
+                .iter()
+                .filter_map(|r| r.attr.as_deref())
+                .collect::<Vec<_>>(),
+            ["readonly", "system", "compressed"],
+            "example の規則の並びが変わっている:\n{uncommented}"
+        );
     }
 
     /// registered_folders がインラインテーブルの配列としてまとめて書き出され、

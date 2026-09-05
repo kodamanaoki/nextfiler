@@ -1,5 +1,6 @@
 //! 拡張子別の色分け表示と隠しファイルの淡色表示（#865）、偽装名の警告色（#1372）、
-//! 更新日時の経過時間による色分け（#1416）。
+//! 更新日時の経過時間による色分け（#1416）、属性による色分けと作成日時の経過時間による
+//! 色分け（#1438）。
 //!
 //! 一覧の**名前**の文字色を拡張子グループ（実行 / 書庫 / 画像 / 動画 / 音声 / 文書）ごとに変える
 //! （色が及ぶ範囲は renderer 側の責務。サイズ・種類・更新日時の列は既定色のまま）。
@@ -47,18 +48,59 @@
 //! [`ItemRoles::text_color`]: crate::application::item_model::ItemRoles::text_color
 //! [`ItemRoles::modified_color`]: crate::application::item_model::ItemRoles::modified_color
 //!
+//! # 属性による色分け（#1438）
+//!
+//! 読み取り専用・システムといった属性（[`FileAttrKind`]）を持つ項目の**名前**を専用の色で描く。
+//! 乗る列は名前列なので、拡張子グループの色・偽装名の警告と同じ [`ItemRoles::text_color`] を
+//! 奪い合う。優先順位は **偽装名 > 属性 > 拡張子**で、警告と同じ理由から 1 つの
+//! [`RowDecorator`] の中で解決する。属性が拡張子より上なのは、属性が**この項目 1 つの状態**を
+//! 表すのに対し拡張子は**種別という集合**を表すからで、既定オフのこちらを入れたのは
+//! 利用者自身だから——切り替えた本人が期待するのは「属性が見える」ことのほう。
+//!
+//! 規則は**順序付きの表**で、最初に当たった規則の色を採る。属性ごとに固定の色を持つ形に
+//! しないのは、将来 #1474 の評価式基盤が入ったとき `attr = "readonly"` を `when = "<式>"` へ
+//! 置き換えるだけで伸ばせるようにするため。
+//!
+//! **既定の 2 規則（読み取り専用・システム）は同じ 1 色を使う。** 名前列には既に 6 グループ +
+//! 警告の 7 色相が乗っており、実測すると**どの既存色からも 40° 離せる色相は 1 本しか残って
+//! いない**（最大の隙間は `Video` 32.6° と `Image` 137.6° の間の 105°）。属性ごとに色相を
+//! 割ると、その 40°——`MIN_WARNING_HUE_DISTANCE` が警告色に課しているのと同じ門——を
+//! 守れない。区別したい利用者は規則ごとに色を書けば分かれる。
+//!
+//! 隠し属性を既定の規則に入れないのは、既に淡色表示（`dim_hidden`）という別の表し方が
+//! あるため（規則には書ける）。ディレクトリを除外しないのは拡張子色分けとの違いで、
+//! **属性はフォルダーにも意味がある**（システムフォルダー・読み取り専用フォルダー）。
+//!
+//! # 作成日時の経過時間の色分け（#1438）
+//!
+//! [`AgeBand`] の帯と色表を更新日時列と**そのまま共用**し、作成日時列（#1500）へ
+//! [`ItemRoles::created_color`] として乗せる。色表を分けないのは、帯の色が
+//! 「新しい＝暖色・古い＝寒色」という 1 つの意味を表すものだから——列ごとに別の色にすると、
+//! 同じ「24 時間以内」が列によって違う色になって意味が崩れる。ロールを分けるのは逆に
+//! 必須で、同じ行で更新と作成の帯が違うのは普通（作ってから何度も直したファイル）。
+//!
+//! こちらも**既定は無効**。作成日時列そのものが既定非表示（供給しない FS がある。#1748）
+//! なので、有効にしても列を出すまでは何も変わらない。
+//!
+//! [`ItemRoles::created_color`]: crate::application::item_model::ItemRoles::created_color
+//!
 //! # ハイコントラスト
 //!
 //! ハイコントラスト時は表を空にし、色分けを一切行わない（#905 と同じ理由。コントラストを
 //! 保証したい配色に、システムの想定外の色を混ぜない）。隠しファイルの淡色化も、偽装名の
-//! 警告色も、経過時間の色分けも同様に止める（警告そのものを消すのではなく、**色で伝えるのをやめる**——
-//! ハイコントラストは色ではなく形で区別する配色なので、色を足しても伝わらない）。
+//! 警告色も、経過時間の色分けも、属性の色分けも同様に止める（警告そのものを消すのではなく、
+//! **色で伝えるのをやめる**——ハイコントラストは色ではなく形で区別する配色なので、色を足しても
+//! 伝わらない）。
 
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime};
 
 use windows::Win32::Foundation::COLORREF;
+use windows::Win32::Storage::FileSystem::{
+    FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_COMPRESSED, FILE_ATTRIBUTE_ENCRYPTED,
+    FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_SYSTEM,
+};
 
 use crate::application::item_model::{ItemRoles, RowDecorator};
 use crate::domain::config::AppConfig;
@@ -98,6 +140,89 @@ const DEFAULT_COLORS: &[(FileTypeGroup, u32, u32)] = &[
 /// R・G が同値になり、**最も弁別が要る組み合わせ**（偽装名 vs 素の実行ファイル）が
 /// いちばん近くなるので、青を足して離してある。
 const SUSPICIOUS_COLOR: (u32, u32) = (0xA3006E, 0xFF82D1);
+
+/// 属性による色分け（#1438）が見る属性。config の `attr` に書く綴りと 1 対 1 に対応する。
+///
+/// `FILE_ATTRIBUTE_*` を直接書かせず enum を挟むのは、`attributes` に載り得るビットのうち
+/// **色分けの材料として意味があるものだけ**を通すため。`DIRECTORY` は `is_dir` で表せるし、
+/// `REPARSE_POINT` は再帰走査のガード（#1402）が使う内部の都合で、どちらも「この項目を
+/// 目立たせたい」という利用者の語彙ではない。
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum FileAttrKind {
+    /// 読み取り専用（`FILE_ATTRIBUTE_READONLY`）。
+    ReadOnly,
+    /// 隠し（`FILE_ATTRIBUTE_HIDDEN`）。既定の規則には入らない（淡色表示 `dim_hidden` がある）。
+    Hidden,
+    /// システム（`FILE_ATTRIBUTE_SYSTEM`）。
+    System,
+    /// アーカイブ（`FILE_ATTRIBUTE_ARCHIVE`）。**書庫グループ（`FileTypeGroup::Archive`）とは
+    /// 別物**で、ほぼ全てのファイルに立っているので既定の規則には入らない。
+    Archive,
+    /// NTFS 圧縮（`FILE_ATTRIBUTE_COMPRESSED`）。
+    Compressed,
+    /// NTFS 暗号化（`FILE_ATTRIBUTE_ENCRYPTED`）。
+    Encrypted,
+}
+
+impl FileAttrKind {
+    /// 全属性。config の綴りを検査する走査に使う。
+    pub const ALL: [FileAttrKind; 6] = [
+        FileAttrKind::ReadOnly,
+        FileAttrKind::Hidden,
+        FileAttrKind::System,
+        FileAttrKind::Archive,
+        FileAttrKind::Compressed,
+        FileAttrKind::Encrypted,
+    ];
+
+    /// config キー用の安定文字列。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FileAttrKind::ReadOnly => "readonly",
+            FileAttrKind::Hidden => "hidden",
+            FileAttrKind::System => "system",
+            FileAttrKind::Archive => "archive",
+            FileAttrKind::Compressed => "compressed",
+            FileAttrKind::Encrypted => "encrypted",
+        }
+    }
+
+    /// config 文字列から復元する（[`as_str`](Self::as_str) の逆）。未知の綴りは `None`。
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|k| k.as_str() == s)
+    }
+
+    /// 対応する `FILE_ATTRIBUTE_*` のビット。
+    ///
+    /// 値を書かず `windows` クレートの定数から取る。手で書いた `0x800` が実は別の属性だった、
+    /// という取り違えは読み直しても気付けない（#1946 と同じ形）。
+    fn bit(self) -> u32 {
+        match self {
+            FileAttrKind::ReadOnly => FILE_ATTRIBUTE_READONLY.0,
+            FileAttrKind::Hidden => FILE_ATTRIBUTE_HIDDEN.0,
+            FileAttrKind::System => FILE_ATTRIBUTE_SYSTEM.0,
+            FileAttrKind::Archive => FILE_ATTRIBUTE_ARCHIVE.0,
+            FileAttrKind::Compressed => FILE_ATTRIBUTE_COMPRESSED.0,
+            FileAttrKind::Encrypted => FILE_ATTRIBUTE_ENCRYPTED.0,
+        }
+    }
+}
+
+/// 属性の色分けを有効にしたときに使う既定の規則（#1438）。**並びが評価順**。
+///
+/// 2 規則とも同じ色になる（[`DEFAULT_ATTRIBUTE_COLOR`]）。理由はモジュール doc の
+/// 「属性による色分け」——名前列に残っている色相の隙間が 1 本しかない。
+const DEFAULT_ATTRIBUTE_RULES: &[FileAttrKind] = &[FileAttrKind::ReadOnly, FileAttrKind::System];
+
+/// 属性の色（`0xRRGGBB`。ライト, ダーク）。#1438。
+///
+/// 色相 ≈85°（黄緑）は、既存 7 色（6 グループ + 偽装名の警告）の色相を実測して**唯一
+/// 40° 以上の余裕が残っていた隙間**（`Video` 32.6° と `Image` 137.6° の間）の中央。
+/// `attribute_color_is_distinct_from_every_group_color` が門になって守る。
+///
+/// ライト/ダークとも同じ色相に置き、明度だけで下地に合わせてある——ここで色相を動かすと
+/// 「テーマを切り替えたら属性色が別の意味に見える」ことになる。
+const DEFAULT_ATTRIBUTE_COLOR: (u32, u32) = (0x467800, 0xA5D364);
 
 /// 更新日時の経過時間の帯（#1416）。並び順が新しい順で、そのまま
 /// `FileColorTable` が持つ色表の添字になる。
@@ -195,6 +320,13 @@ pub struct FileColorTable {
     /// `None` は色分けなし（**既定**・設定で無効・ハイコントラスト）。判定の門でもあるので、
     /// 無効時は現在時刻の取得すら起きない。
     age: Option<[COLORREF; AgeBand::ALL.len()]>,
+    /// 作成日時列に塗る経過時間の色（#1438）。中身は [`age`](Self::age) と**同じ色表**で、
+    /// 列ごとに独立した門として持つ（片方だけ有効にできる）。`None` は色分けなし（**既定**）。
+    created_age: Option<[COLORREF; AgeBand::ALL.len()]>,
+    /// 属性による名前の色（#1438）。`(属性ビット, 色)` を**評価順**に並べたもので、
+    /// 最初に当たった規則の色を使う。空＝色分けなし（**既定**・設定で無効・ハイコントラスト・
+    /// 規則が 1 つも解釈できなかった）。判定の門でもあるので、空なら属性の照合すら起きない。
+    attributes: Vec<(u32, COLORREF)>,
 }
 
 impl FileColorTable {
@@ -205,8 +337,15 @@ impl FileColorTable {
         if tokens.high_contrast {
             return Self::default();
         }
-        // 下地の明暗は 3 種類の色すべてが使うので、`enabled` の早期 return より前に決める。
+        // 下地の明暗はすべての色が使うので、`enabled` の早期 return より前に決める。
         let dark = is_dark_surface(tokens.layer_fill_default);
+        // 経過時間の帯の色表は更新日時列と作成日時列で共用する。**組むのは 1 回**——
+        // 列ごとに `resolve_age_colors` を呼ぶと、壊れた上書きの警告ログが 2 度出る。
+        let (age_modified, age_created) = (
+            config.modified_age_colors_enabled(),
+            config.created_age_colors_enabled(),
+        );
+        let bands = (age_modified || age_created).then(|| resolve_age_colors(config, dark));
         let mut table = Self {
             by_extension: HashMap::new(),
             dim_hidden: config.dim_hidden_files(),
@@ -215,11 +354,19 @@ impl FileColorTable {
             suspicious: config
                 .warn_suspicious_names()
                 .then(|| to_colorref(resolve_suspicious_rgb(config, dark))),
-            // 経過時間の色（#1416）も `enabled` より手前。乗る列が別（名前列 / 更新日時列）で、
-            // 片方を切ったらもう片方も切る、という関係が無い。
-            age: config
-                .modified_age_colors_enabled()
-                .then(|| resolve_age_colors(config, dark)),
+            // 経過時間の色（#1416 / #1438）も `enabled` より手前。乗る列が別
+            // （名前列 / 更新日時列 / 作成日時列）で、片方を切ったらもう片方も切る、
+            // という関係が無い。
+            age: if age_modified { bands } else { None },
+            created_age: if age_created { bands } else { None },
+            // 属性の色（#1438）も `enabled` より手前だが、こちらは**同じ名前列**に乗る。
+            // それでも独立にしてあるのは、拡張子色分けが「種別を色で表す」装飾の好みなのに対し、
+            // 属性色は「この項目の扱いに注意が要る」という状態の表示だから（`dim_hidden` と同じ）。
+            attributes: if config.attribute_colors_enabled() {
+                resolve_attribute_rules(config, dark)
+            } else {
+                Vec::new()
+            },
         };
         if !config.file_colors_enabled() {
             return table;
@@ -274,6 +421,17 @@ impl FileColorTable {
         }
         None
     }
+
+    /// 属性ビット集合に**最初に当たった**規則の色（#1438）。当たらなければ `None`。
+    ///
+    /// 走査は規則の並び順そのもの。規則は多くて 6 本（[`FileAttrKind::ALL`] の数）で、
+    /// 1 本ずつのビット判定しか無いので `decorate` が可視行ごとに呼んでも問題にならない。
+    fn attribute_color(&self, attributes: u32) -> Option<COLORREF> {
+        self.attributes
+            .iter()
+            .find(|(bit, _)| attributes & bit != 0)
+            .map(|(_, color)| *color)
+    }
 }
 
 /// 設定と下地の明暗から警告色（`0xRRGGBB`）を決める。読めない上書きは既定へ倒す。
@@ -319,6 +477,62 @@ fn resolve_age_colors(config: &AppConfig, dark: bool) -> [COLORREF; AgeBand::ALL
         }
     }
     colors
+}
+
+/// 設定と下地の明暗から属性の色分け規則（#1438）を評価順に組む。
+///
+/// 規則を**書いていない**（`None`）なら内蔵既定（[`DEFAULT_ATTRIBUTE_RULES`]）を使い、
+/// **空の表を書いた**（`Some(&[])`）なら規則なしになる。両者を潰すと、空の表を書いた利用者に
+/// 既定の規則が戻ってくる。
+///
+/// グループ色の上書きと同じく「壊れた 1 行で機能ごと落とさない」——属性名の無い行・未知の
+/// 属性名の行はその行だけ捨て、読めない色は既定色へ倒して規則自体は生かす。**全部の行が
+/// 落ちたら規則なし**で、そこで内蔵既定へ戻したりはしない（利用者が置き換えた規則が
+/// 黙って復活するほうが説明が付かない）。
+fn resolve_attribute_rules(config: &AppConfig, dark: bool) -> Vec<(u32, COLORREF)> {
+    let (light_rgb, dark_rgb) = DEFAULT_ATTRIBUTE_COLOR;
+    let fallback = if dark { dark_rgb } else { light_rgb };
+    let Some(configured) = config.attribute_color_rules() else {
+        return DEFAULT_ATTRIBUTE_RULES
+            .iter()
+            .map(|kind| (kind.bit(), to_colorref(fallback)))
+            .collect();
+    };
+    let mut rules = Vec::with_capacity(configured.len());
+    for rule in configured {
+        let Some(name) = rule.attr.as_deref() else {
+            log::warn!("[file_colors] 属性名の無い色分け規則を無視する");
+            continue;
+        };
+        let Some(kind) = FileAttrKind::parse(name) else {
+            log::warn!("[file_colors] 未知の属性名 {name:?} の色分け規則を無視する");
+            continue;
+        };
+        let text = if dark {
+            rule.dark.as_deref()
+        } else {
+            rule.light.as_deref()
+        };
+        let rgb = match text {
+            Some(text) => parse_hex_rgb(text).unwrap_or_else(|| {
+                log::warn!("[file_colors] 属性 {name} の色 {text:?} を解釈できないため既定を使う");
+                fallback
+            }),
+            None => fallback,
+        };
+        rules.push((kind.bit(), to_colorref(rgb)));
+    }
+    rules
+}
+
+/// `time` から今までの経過時間。
+///
+/// 未来の日時（クロック差・書庫やクラウドの申告値）は `duration_since` が `Err` を返す。
+/// 経過 0＝最も新しい帯へ倒す（「古い」と誤って伝えるより無難）。
+fn elapsed_since(time: SystemTime) -> Duration {
+    SystemTime::now()
+        .duration_since(time)
+        .unwrap_or(Duration::ZERO)
 }
 
 /// 色表の共有ハンドル。`WindowState` が 1 つ持ち、各モデルの
@@ -378,6 +592,18 @@ impl RowDecorator for FileColorDecorator {
         {
             roles.text_color = Some(color.0);
         }
+        // 属性の色（#1438）は拡張子グループの色に**優先する**。属性はこの項目 1 つの状態を
+        // 表すのに対し、拡張子はその種別＝集合の話で、既定オフのこちらを入れたのは利用者自身
+        // だから——切り替えた本人が期待するのは「属性が見える」ことのほう。
+        //
+        // **ディレクトリを除外しない。** 拡張子色分けは中身の種別を表すのでフォルダーに
+        // 付けないが、読み取り専用フォルダー・システムフォルダーは属性そのものに意味がある。
+        //
+        // 表が規則を持たない（既定・設定で無効・ハイコントラスト）ときは短絡して、属性の
+        // 照合すら起こさない——`decorate` は可視行ごと・再描画ごとに走る。
+        else if let Some(color) = table.attribute_color(item.attributes) {
+            roles.text_color = Some(color.0);
+        }
         // ディレクトリは拡張子を持ち得る（`foo.bak\`）が、グループ分けは中身の種別を表すもの
         // なので付けない。検索の `type=` フィルターが `!item.is_dir()` を課すのと同じ判断。
         //
@@ -403,12 +629,15 @@ impl RowDecorator for FileColorDecorator {
         if let Some(age) = table.age
             && let Some(modified) = item.last_modified
         {
-            // 未来の日時（クロック差・書庫やクラウドの申告値）は `duration_since` が `Err` を
-            // 返す。経過 0＝最も新しい帯へ倒す（「古い」と誤って伝えるより無難）。
-            let elapsed = SystemTime::now()
-                .duration_since(modified)
-                .unwrap_or(Duration::ZERO);
-            roles.modified_color = Some(age[AgeBand::of(elapsed).index()].0);
+            roles.modified_color = Some(age[AgeBand::of(elapsed_since(modified)).index()].0);
+        }
+        // 作成日時列の経過時間色（#1438）。色表は上と同じだが門は別で、更新日時列だけ・
+        // 作成日時列だけ、のどちらでも有効にできる。作成日時を持たない FS（S3・SFTP/FTP・
+        // 書庫・Dropbox。#1748）の項目は列も `----` なので、色も付けない。
+        if let Some(age) = table.created_age
+            && let Some(created) = item.created
+        {
+            roles.created_color = Some(age[AgeBand::of(elapsed_since(created)).index()].0);
         }
     }
 }
@@ -451,7 +680,7 @@ fn relative_luminance(rgb: u32) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::config::FileColorConfig;
+    use crate::domain::config::{AttributeRuleConfig, FileColorConfig};
     use crate::presentation::theme::color_tokens::{AccentColors, SystemColors};
     use std::collections::BTreeMap;
     use std::path::PathBuf;
@@ -511,12 +740,17 @@ mod tests {
             } else {
                 SUSPICIOUS_COLOR.0
             };
+            let attribute = if dark {
+                DEFAULT_ATTRIBUTE_COLOR.1
+            } else {
+                DEFAULT_ATTRIBUTE_COLOR.0
+            };
             let subjects = DEFAULT_COLORS
                 .iter()
                 .map(|(group, light_rgb, dark_rgb)| {
                     (group.as_str(), if dark { *dark_rgb } else { *light_rgb })
                 })
-                .chain(std::iter::once(("偽装名の警告", warning)));
+                .chain([("偽装名の警告", warning), ("属性", attribute)]);
             for (label, fg) in subjects {
                 let ratio = contrast_ratio(fg, bg);
                 assert!(
@@ -1632,5 +1866,614 @@ mod tests {
                 "config.toml.example の [file_colors.{section}] が既定色と食い違う"
             );
         }
+    }
+
+    // --- 属性による色分け（#1438） -----------------------------------------
+
+    /// Win32 の属性ビット。テストが読み手として値を持ち、実装（`FileAttrKind::bit`）が
+    /// `windows` クレートの定数から取る値と一致することを `attribute_bits_match_win32` で突き合わせる。
+    const READONLY: u32 = 0x0000_0001;
+    const HIDDEN_BIT: u32 = 0x0000_0002;
+    const SYSTEM: u32 = 0x0000_0004;
+    const ARCHIVE_BIT: u32 = 0x0000_0020;
+    const COMPRESSED: u32 = 0x0000_0800;
+    const ENCRYPTED: u32 = 0x0000_4000;
+
+    /// 属性の色分けだけを有効にした設定（規則は内蔵既定）。
+    fn attr_config() -> AppConfig {
+        AppConfig {
+            file_colors: Some(FileColorConfig {
+                attribute_colors: Some(true),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    /// 属性の色分けを有効にし、規則を明示した設定。
+    fn attr_config_with(rules: Vec<AttributeRuleConfig>) -> AppConfig {
+        AppConfig {
+            file_colors: Some(FileColorConfig {
+                attribute_colors: Some(true),
+                attribute_rules: Some(rules),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn rule(attr: &str, light: Option<&str>, dark: Option<&str>) -> AttributeRuleConfig {
+        AttributeRuleConfig {
+            attr: Some(attr.to_string()),
+            light: light.map(str::to_string),
+            dark: dark.map(str::to_string),
+        }
+    }
+
+    /// 属性の既定色（`ItemRoles::text_color` と同じ `COLORREF` の生値）。
+    fn attr_color(dark: bool) -> Option<u32> {
+        let (light_rgb, dark_rgb) = DEFAULT_ATTRIBUTE_COLOR;
+        Some(to_colorref(if dark { dark_rgb } else { light_rgb }).0)
+    }
+
+    #[test]
+    fn attribute_bits_match_win32() {
+        // `FileAttrKind::bit` は `windows` クレートの定数から取る。綴りを取り違えても
+        // コンパイルは通る（どれも同じ型の定数）ので、値そのものを突き合わせる。
+        let pairs = [
+            (FileAttrKind::ReadOnly, READONLY),
+            (FileAttrKind::Hidden, HIDDEN_BIT),
+            (FileAttrKind::System, SYSTEM),
+            (FileAttrKind::Archive, ARCHIVE_BIT),
+            (FileAttrKind::Compressed, COMPRESSED),
+            (FileAttrKind::Encrypted, ENCRYPTED),
+        ];
+        for (kind, expected) in pairs {
+            assert_eq!(
+                kind.bit(),
+                expected,
+                "{} のビットが Win32 の値と違う",
+                kind.as_str()
+            );
+        }
+        assert_eq!(pairs.len(), FileAttrKind::ALL.len(), "属性が増減している");
+    }
+
+    #[test]
+    fn attribute_names_round_trip() {
+        for kind in FileAttrKind::ALL {
+            assert_eq!(FileAttrKind::parse(kind.as_str()), Some(kind));
+        }
+        assert_eq!(FileAttrKind::parse("directory"), None);
+        assert_eq!(
+            FileAttrKind::parse("ReadOnly"),
+            None,
+            "綴りは大小を区別する"
+        );
+    }
+
+    #[test]
+    fn attribute_color_is_distinct_from_every_group_color() {
+        // 属性色は名前列で拡張子グループの色を置き換える。同系色にすると「緑の名前」が
+        // 画像なのか属性付きなのか読めなくなるので、警告色（#1372）と同じ門を通す。
+        // 既定色を変えるときはここが門になる。
+        for dark in [false, true] {
+            let attribute = if dark {
+                DEFAULT_ATTRIBUTE_COLOR.1
+            } else {
+                DEFAULT_ATTRIBUTE_COLOR.0
+            };
+            let attribute_hue = hue_degrees(attribute)
+                .unwrap_or_else(|| panic!("属性色 #{attribute:06X} が無彩色で色相を持たない"));
+            let warning = if dark {
+                SUSPICIOUS_COLOR.1
+            } else {
+                SUSPICIOUS_COLOR.0
+            };
+            let others = DEFAULT_COLORS
+                .iter()
+                .map(|(group, light_rgb, dark_rgb)| {
+                    (group.as_str(), if dark { *dark_rgb } else { *light_rgb })
+                })
+                .chain(std::iter::once(("偽装名の警告", warning)));
+            for (label, fg) in others {
+                let Some(other_hue) = hue_degrees(fg) else {
+                    continue;
+                };
+                let distance = hue_distance(attribute_hue, other_hue);
+                assert!(
+                    distance >= MIN_WARNING_HUE_DISTANCE,
+                    "属性色 #{attribute:06X}（色相 {attribute_hue:.0}°）は {label} の {} 用色 #{fg:06X}（{other_hue:.0}°）と {distance:.0}° しか離れていない",
+                    if dark { "ダーク" } else { "ライト" },
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn attribute_colors_are_off_unless_asked_for() {
+        // 既定オフ。名前列で拡張子色を上書きする軸なので、勝手に入ると既存の色の意味が変わる。
+        assert!(!AppConfig::default().attribute_colors_enabled());
+        let state = FileColorState::new();
+        state.refresh(&tokens(false), &default_config());
+        let roles = decorate(&state, &item("readme.unknownext", FileType::File, READONLY));
+        assert_eq!(roles.text_color, None);
+    }
+
+    #[test]
+    fn the_default_rules_paint_readonly_and_system() {
+        for dark in [false, true] {
+            let state = FileColorState::new();
+            state.refresh(&tokens(dark), &attr_config());
+            for bit in [READONLY, SYSTEM] {
+                let roles = decorate(&state, &item("notes.unknownext", FileType::File, bit));
+                assert_eq!(
+                    roles.text_color,
+                    attr_color(dark),
+                    "属性 {bit:#x} に既定色が付かない"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn attributes_outside_the_default_rules_are_not_painted() {
+        // アーカイブ属性はほぼ全ファイルに立っており、隠しは淡色表示が受け持つ。
+        // 既定の規則に入れると、一覧の大半が属性色になるか、表し方が二重になる。
+        let state = FileColorState::new();
+        state.refresh(&tokens(false), &attr_config());
+        for bit in [ARCHIVE_BIT, HIDDEN_BIT, COMPRESSED, ENCRYPTED] {
+            let roles = decorate(&state, &item("notes.unknownext", FileType::File, bit));
+            assert_eq!(
+                roles.text_color, None,
+                "属性 {bit:#x} が既定の規則で塗られている"
+            );
+        }
+    }
+
+    #[test]
+    fn the_attribute_color_outranks_the_extension_color() {
+        // 拡張子色が勝つと、属性を出すために設定を入れた利用者に何も見えない。
+        let state = FileColorState::new();
+        state.refresh(&tokens(false), &attr_config());
+        let plain = decorate(&state, &item("setup.exe", FileType::File, 0));
+        assert!(plain.text_color.is_some(), "前提: exe には拡張子色が付く");
+        let readonly = decorate(&state, &item("setup.exe", FileType::File, READONLY));
+        assert_eq!(readonly.text_color, attr_color(false));
+        assert_ne!(readonly.text_color, plain.text_color);
+    }
+
+    #[test]
+    fn the_warning_outranks_the_attribute_color() {
+        // 偽装名は誤実行を防ぐための表示で、属性より上。属性色で塗ってしまうと
+        // 「読み取り専用なだけの普通のファイル」に見える。
+        let config = AppConfig {
+            file_colors: Some(FileColorConfig {
+                attribute_colors: Some(true),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let state = FileColorState::new();
+        state.refresh(&tokens(false), &config);
+        let roles = decorate(&state, &item("invoice.pdf.exe", FileType::File, READONLY));
+        assert_eq!(roles.text_color, Some(to_colorref(SUSPICIOUS_COLOR.0).0));
+    }
+
+    #[test]
+    fn directories_get_the_attribute_color_but_the_parent_entry_does_not() {
+        // 拡張子色分けと違ってフォルダーを除外しない（システムフォルダー・読み取り専用
+        // フォルダーは属性そのものに意味がある）。`..` はどの装飾の対象にもしない。
+        let state = FileColorState::new();
+        state.refresh(&tokens(false), &attr_config());
+        let dir = decorate(
+            &state,
+            &item("System Volume Information", FileType::Directory, SYSTEM),
+        );
+        assert_eq!(dir.text_color, attr_color(false));
+        let parent = decorate(&state, &item("..", FileType::ParentDir, SYSTEM));
+        assert_eq!(parent.text_color, None);
+    }
+
+    #[test]
+    fn items_without_attributes_are_untouched() {
+        // クラウド・書庫・SFTP は属性を持たず 0 を入れる（`filesystem_requirements.md`）。
+        // ビット判定が「0 にも当たる」形だと、それらの FS で一覧が丸ごと属性色になる。
+        let state = FileColorState::new();
+        state.refresh(&tokens(false), &attr_config());
+        let roles = decorate(&state, &item_at("doc", "gdrive://xyz", FileType::File, 0));
+        assert_eq!(roles.text_color, None);
+    }
+
+    #[test]
+    fn the_first_matching_rule_wins() {
+        // 並びが評価順。後ろの規則が勝つと、利用者が書いた順序に意味が無くなる。
+        let config = attr_config_with(vec![
+            rule("system", Some("#112233"), None),
+            rule("readonly", Some("#445566"), None),
+        ]);
+        let state = FileColorState::new();
+        state.refresh(&tokens(false), &config);
+        let both = decorate(
+            &state,
+            &item("a.unknownext", FileType::File, READONLY | SYSTEM),
+        );
+        assert_eq!(both.text_color, Some(to_colorref(0x112233).0));
+        let only_readonly = decorate(&state, &item("a.unknownext", FileType::File, READONLY));
+        assert_eq!(only_readonly.text_color, Some(to_colorref(0x445566).0));
+    }
+
+    #[test]
+    fn written_rules_replace_the_built_in_ones() {
+        // 継ぎ足しにすると「書いた規則がどこへ入るか」を利用者が決められない。
+        let config = attr_config_with(vec![rule("compressed", Some("#0000FF"), None)]);
+        let state = FileColorState::new();
+        state.refresh(&tokens(false), &config);
+        let compressed = decorate(&state, &item("a.unknownext", FileType::File, COMPRESSED));
+        assert_eq!(compressed.text_color, Some(to_colorref(0x0000FF).0));
+        let readonly = decorate(&state, &item("a.unknownext", FileType::File, READONLY));
+        assert_eq!(readonly.text_color, None, "既定の規則が残っている");
+    }
+
+    #[test]
+    fn an_empty_rule_table_is_not_the_same_as_writing_nothing() {
+        // `Some(&[])`（空の表を書いた）で既定が戻ってくるのは説明が付かない。
+        let state = FileColorState::new();
+        state.refresh(&tokens(false), &attr_config_with(Vec::new()));
+        let roles = decorate(&state, &item("a.unknownext", FileType::File, READONLY));
+        assert_eq!(roles.text_color, None);
+    }
+
+    #[test]
+    fn a_rule_without_a_color_uses_the_built_in_attribute_color() {
+        let config = attr_config_with(vec![rule("encrypted", None, None)]);
+        for dark in [false, true] {
+            let state = FileColorState::new();
+            state.refresh(&tokens(dark), &config);
+            let roles = decorate(&state, &item("a.unknownext", FileType::File, ENCRYPTED));
+            assert_eq!(roles.text_color, attr_color(dark));
+        }
+    }
+
+    #[test]
+    fn attribute_rules_apply_per_theme() {
+        let config = attr_config_with(vec![rule("readonly", Some("#102030"), Some("#405060"))]);
+        for (dark, expected) in [(false, 0x102030), (true, 0x405060)] {
+            let state = FileColorState::new();
+            state.refresh(&tokens(dark), &config);
+            let roles = decorate(&state, &item("a.unknownext", FileType::File, READONLY));
+            assert_eq!(roles.text_color, Some(to_colorref(expected).0));
+        }
+    }
+
+    #[test]
+    fn broken_attribute_rules_only_drop_their_own_row() {
+        // 壊れた 1 行で機能ごと落とさない。読めない色は既定色へ倒して規則自体は生かし、
+        // 属性名の無い行・未知の属性名の行だけを捨てる。
+        let config = attr_config_with(vec![
+            AttributeRuleConfig {
+                attr: None,
+                light: Some("#FFFFFF".into()),
+                dark: None,
+            },
+            rule("nosuchattr", Some("#FFFFFF"), None),
+            rule("system", Some("これは色ではない"), None),
+            rule("readonly", Some("#123456"), None),
+        ]);
+        let state = FileColorState::new();
+        state.refresh(&tokens(false), &config);
+        let system = decorate(&state, &item("a.unknownext", FileType::File, SYSTEM));
+        assert_eq!(
+            system.text_color,
+            attr_color(false),
+            "読めない色は既定へ倒す"
+        );
+        let readonly = decorate(&state, &item("a.unknownext", FileType::File, READONLY));
+        assert_eq!(readonly.text_color, Some(to_colorref(0x123456).0));
+    }
+
+    #[test]
+    fn all_rules_broken_means_no_attribute_color() {
+        // 全部落ちたときに内蔵既定へ戻すと、利用者が置き換えた規則が黙って復活する。
+        let config = attr_config_with(vec![rule("nosuchattr", Some("#FFFFFF"), None)]);
+        let state = FileColorState::new();
+        state.refresh(&tokens(false), &config);
+        let roles = decorate(
+            &state,
+            &item("a.unknownext", FileType::File, READONLY | SYSTEM),
+        );
+        assert_eq!(roles.text_color, None);
+    }
+
+    #[test]
+    fn the_attribute_color_survives_disabled_coloring() {
+        // 拡張子別の色分けを切っても属性色は残る（`dim_hidden` と同じ独立性）。
+        let config = AppConfig {
+            file_colors: Some(FileColorConfig {
+                enabled: Some(false),
+                attribute_colors: Some(true),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let state = FileColorState::new();
+        state.refresh(&tokens(false), &config);
+        let roles = decorate(&state, &item("setup.exe", FileType::File, READONLY));
+        assert_eq!(roles.text_color, attr_color(false));
+    }
+
+    #[test]
+    fn high_contrast_drops_the_attribute_color_too() {
+        let mut hc = tokens(false);
+        hc.high_contrast = true;
+        let state = FileColorState::new();
+        state.refresh(&hc, &attr_config());
+        let roles = decorate(&state, &item("a.unknownext", FileType::File, READONLY));
+        assert_eq!(roles.text_color, None);
+    }
+
+    #[test]
+    fn hidden_attribute_items_can_be_both_dimmed_and_colored() {
+        // 淡色（行の状態）と属性色（名前の色）は別の軸なので同時に効く。
+        let config = attr_config_with(vec![rule("hidden", None, None)]);
+        let state = FileColorState::new();
+        state.refresh(&tokens(false), &config);
+        let roles = decorate(&state, &item("a.txt", FileType::File, HIDDEN_BIT));
+        assert_eq!(roles.text_color, attr_color(false));
+        assert!(roles.dimmed, "隠し属性の淡色表示まで止まっている");
+    }
+
+    /// `config.toml.example` の `[[file_colors.attribute_rules]]` ブロックを読む。
+    /// `(属性名, ライト色, ダーク色)` を書かれた順に返す。
+    fn documented_attribute_rules() -> Vec<(String, u32, u32)> {
+        let example = include_str!("../../../config.toml.example");
+        let mut out = Vec::new();
+        let mut current: Option<(Option<String>, Option<u32>, Option<u32>)> = None;
+        let flush = |slot: &mut Option<(Option<String>, Option<u32>, Option<u32>)>,
+                     out: &mut Vec<(String, u32, u32)>| {
+            if let Some((Some(attr), Some(light), Some(dark))) = slot.take() {
+                out.push((attr, light, dark));
+            }
+        };
+        for line in example.lines() {
+            let line = line.trim_end();
+            if line == "# [[file_colors.attribute_rules]]" {
+                flush(&mut current, &mut out);
+                current = Some((None, None, None));
+                continue;
+            }
+            let Some(slot) = current.as_mut() else {
+                continue;
+            };
+            let Some(body) = line.strip_prefix("# ") else {
+                flush(&mut current, &mut out);
+                continue;
+            };
+            let Some((name, value)) = body.split_once('=') else {
+                flush(&mut current, &mut out);
+                continue;
+            };
+            let quoted = value.split('"').nth(1).unwrap_or_default();
+            match name.trim() {
+                "attr" => slot.0 = Some(quoted.to_string()),
+                "light" => slot.1 = parse_hex_rgb(quoted),
+                "dark" => slot.2 = parse_hex_rgb(quoted),
+                _ => {}
+            }
+        }
+        flush(&mut current, &mut out);
+        assert!(
+            !out.is_empty(),
+            "example に [[file_colors.attribute_rules]] ブロックが無い"
+        );
+        out
+    }
+
+    #[test]
+    fn config_example_documents_the_current_attribute_defaults() {
+        // #865 / #1416 と同じ drift 検出。example の先頭 2 ブロックが内蔵既定そのもの。
+        let documented = documented_attribute_rules();
+        let expected: Vec<(String, u32, u32)> = DEFAULT_ATTRIBUTE_RULES
+            .iter()
+            .map(|kind| {
+                (
+                    kind.as_str().to_string(),
+                    DEFAULT_ATTRIBUTE_COLOR.0,
+                    DEFAULT_ATTRIBUTE_COLOR.1,
+                )
+            })
+            .collect();
+        assert_eq!(
+            documented[..expected.len()],
+            expected[..],
+            "config.toml.example の [[file_colors.attribute_rules]] が内蔵既定と食い違う"
+        );
+    }
+
+    #[test]
+    fn config_example_only_names_real_attributes() {
+        // example に書いた綴りが実装で解釈できないと、そのまま写した利用者の規則が黙って落ちる。
+        for (attr, _, _) in documented_attribute_rules() {
+            assert!(
+                FileAttrKind::parse(&attr).is_some(),
+                "config.toml.example の attr = {attr:?} を解釈できない"
+            );
+        }
+    }
+
+    // --- 作成日時の経過時間の色分け（#1438） -------------------------------
+
+    /// 作成日時だけを「今から `elapsed` 前」にした項目（更新日時は持たせない）。
+    fn created_item(name: &str, elapsed: Duration) -> FileItem {
+        let mut item = FileItem::new(
+            name.to_string(),
+            PathBuf::from(format!("C:\\dir\\{name}")),
+            FileType::File,
+            0,
+            None,
+            0,
+        );
+        item.created = Some(SystemTime::now() - elapsed);
+        item
+    }
+
+    /// 作成日時の色分けだけを有効にした設定。
+    fn created_age_config() -> AppConfig {
+        AppConfig {
+            file_colors: Some(FileColorConfig {
+                created_age_colors: Some(true),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn created_age_colors_are_off_unless_asked_for() {
+        assert!(!AppConfig::default().created_age_colors_enabled());
+        let state = FileColorState::new();
+        state.refresh(&tokens(false), &default_config());
+        let roles = decorate(&state, &created_item("a.txt", Duration::from_secs(60)));
+        assert_eq!(roles.created_color, None);
+    }
+
+    #[test]
+    fn each_band_paints_the_created_column() {
+        for dark in [false, true] {
+            let state = FileColorState::new();
+            state.refresh(&tokens(dark), &created_age_config());
+            let cases = [
+                (AgeBand::Day, Duration::from_secs(60)),
+                (AgeBand::Week, Duration::from_secs(3 * 24 * 60 * 60)),
+                (AgeBand::Month, Duration::from_secs(10 * 24 * 60 * 60)),
+                (AgeBand::Older, Duration::from_secs(365 * 24 * 60 * 60)),
+            ];
+            for (band, elapsed) in cases {
+                let roles = decorate(&state, &created_item("a.txt", elapsed));
+                assert_eq!(
+                    roles.created_color,
+                    age_color(band, dark),
+                    "{:?} の色が作成日時列へ載らない",
+                    band
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_two_date_columns_switch_independently() {
+        // 色表は共用するが門は別。片方だけ有効にしたときにもう片方の列が色付くと、
+        // 「更新はまだ新しいのに作成も暖色」といった読み違いが起きる。
+        let both = AppConfig {
+            file_colors: Some(FileColorConfig {
+                age_colors: Some(true),
+                created_age_colors: Some(true),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut item = aged_item("a.txt", Duration::from_secs(60));
+        item.created = Some(SystemTime::now() - Duration::from_secs(365 * 24 * 60 * 60));
+
+        for (config, modified, created) in [
+            (age_config(), age_color(AgeBand::Day, false), None),
+            (created_age_config(), None, age_color(AgeBand::Older, false)),
+            (
+                both,
+                age_color(AgeBand::Day, false),
+                age_color(AgeBand::Older, false),
+            ),
+        ] {
+            let state = FileColorState::new();
+            state.refresh(&tokens(false), &config);
+            let roles = decorate(&state, &item);
+            assert_eq!(roles.modified_color, modified);
+            assert_eq!(roles.created_color, created);
+        }
+    }
+
+    #[test]
+    fn the_two_date_columns_share_one_band_table() {
+        // 帯の色は「新しい＝暖色」という 1 つの意味。列ごとに別の色表を持つと、同じ
+        // 「24 時間以内」が列によって違う色になる。上書きも 1 か所で両方に効く。
+        let config = AppConfig {
+            file_colors: Some(FileColorConfig {
+                age_colors: Some(true),
+                created_age_colors: Some(true),
+                age_light: Some(BTreeMap::from([("day".to_string(), "#010203".to_string())])),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let state = FileColorState::new();
+        state.refresh(&tokens(false), &config);
+        let mut item = aged_item("a.txt", Duration::from_secs(60));
+        item.created = Some(SystemTime::now() - Duration::from_secs(60));
+        let roles = decorate(&state, &item);
+        assert_eq!(roles.modified_color, Some(to_colorref(0x010203).0));
+        assert_eq!(roles.created_color, roles.modified_color);
+    }
+
+    #[test]
+    fn an_item_without_a_created_time_gets_no_color() {
+        // 作成日時を供給しない FS（S3・SFTP/FTP・書庫・Dropbox。#1748）は列も `----`。
+        let state = FileColorState::new();
+        state.refresh(&tokens(false), &created_age_config());
+        let roles = decorate(&state, &aged_item("a.txt", Duration::from_secs(60)));
+        assert_eq!(roles.created_color, None);
+    }
+
+    #[test]
+    fn the_parent_entry_gets_no_created_color() {
+        let state = FileColorState::new();
+        state.refresh(&tokens(false), &created_age_config());
+        let mut item = item("..", FileType::ParentDir, 0);
+        item.created = Some(SystemTime::now());
+        assert_eq!(decorate(&state, &item).created_color, None);
+    }
+
+    #[test]
+    fn a_future_created_time_is_treated_as_the_newest_band() {
+        let state = FileColorState::new();
+        state.refresh(&tokens(false), &created_age_config());
+        let mut item = item("a.txt", FileType::File, 0);
+        item.created = Some(SystemTime::now() + Duration::from_secs(60 * 60));
+        assert_eq!(
+            decorate(&state, &item).created_color,
+            age_color(AgeBand::Day, false)
+        );
+    }
+
+    #[test]
+    fn high_contrast_drops_the_created_age_colors_too() {
+        let mut hc = tokens(false);
+        hc.high_contrast = true;
+        let state = FileColorState::new();
+        state.refresh(&hc, &created_age_config());
+        let roles = decorate(&state, &created_item("a.txt", Duration::from_secs(60)));
+        assert_eq!(roles.created_color, None);
+    }
+
+    #[test]
+    fn neither_date_color_lands_on_the_name() {
+        // 経過時間の色は日時列だけ。名前列（拡張子色・警告色・属性色）へ漏れると、
+        // どちらの軸の色か読めなくなる。#1416 の同名の検査は更新日時列だけを見ており、
+        // 作成日時列を足したぶんをここで測る。
+        let config = AppConfig {
+            file_colors: Some(FileColorConfig {
+                age_colors: Some(true),
+                created_age_colors: Some(true),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let state = FileColorState::new();
+        state.refresh(&tokens(false), &config);
+        let mut item = aged_item("notes.unknownext", Duration::from_secs(60));
+        item.created = Some(SystemTime::now());
+        let roles = decorate(&state, &item);
+        assert!(roles.modified_color.is_some());
+        assert!(roles.created_color.is_some());
+        assert_eq!(roles.text_color, None);
     }
 }
