@@ -80,7 +80,12 @@ fn raw_segment_label(segment: &VirtualPath) -> String {
 pub fn apply_tag_labels(segments: &mut [BreadcrumbSegment], store: Option<&TagManager>) {
     for segment in segments {
         if let VirtualPath::TagQuery { id } = &segment.target {
-            segment.label = tag_display_name(store, &TagId::new(id.clone()));
+            // [`segment_label`] が済ませた無害化（#1987）を差し替えで戻さない。タグ名は
+            // 利用者が付けて設定ファイル経由で持ち込まれる文字列なので、ここだけ素で置くと
+            // 帯の中で唯一反転しうる枝になる（`breadcrumb_bar::accessible` が支援技術名に
+            // 載せる先も同じ `label`）。
+            segment.label =
+                display_safe(&tag_display_name(store, &TagId::new(id.clone()))).into_owned();
         }
     }
 }
@@ -500,6 +505,27 @@ mod tests {
         // 見出し（`tag://`）は `Physical` の疑似ルートなので載せ直しの対象外。
         assert_eq!(segments.len(), 2, "見出し + 集約: {segments:?}");
         assert!(matches!(segments[0].target, VirtualPath::Physical(_)));
+    }
+
+    /// #1987: 載せ直したタグ名も無害化する。
+    ///
+    /// [`apply_tag_labels`] は [`segment_label`] が済ませた結果を**差し替える**唯一の経路
+    /// なので、ここが素のままだと帯の中でこのセグメントだけ反転しうる（タグ名は利用者が
+    /// 付けて設定ファイル経由で持ち込まれる文字列）。
+    #[test]
+    fn tag_segments_open_bidi_controls_too() {
+        use crate::domain::tag::TagColor;
+
+        let store = TagManager::new();
+        let tag = store.create("作業中\u{202E}", TagColor::Red).id;
+        let mut segments = build_segments(&VirtualPath::TagQuery {
+            id: tag.as_str().to_string(),
+        });
+        apply_tag_labels(&mut segments, Some(&store));
+
+        let label = &segments.last().unwrap().label;
+        assert!(label.contains("<U+202E>"), "{label}");
+        assert!(!label.contains('\u{202E}'), "制御文字が残っている: {label}");
     }
 
     /// ストアが無い（タグ機能が配線されていない）構成でも、生の URL のままにはしない。

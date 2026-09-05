@@ -206,7 +206,12 @@ impl IRawElementProviderSimple_Impl for RowProvider_Impl {
         let element = self.element();
         self.with_state(|state| {
             Ok(match propertyid {
-                UIA_NamePropertyId => variant_string(&roles_at(state, index)?.name),
+                // 支援技術へ渡すのも**画面に出ている綴り**（#1987）。名前セル
+                // （`cell::text` → `effective_cell_text`）が既に開いた綴りを返すので、
+                // ここを実名のままにすると同じ項目が行と名前セルで別の文字列を名乗る。
+                UIA_NamePropertyId => {
+                    variant_string(&super::super::display_name(&roles_at(state, index)?))
+                }
                 // セルの無いモードでは、MSAA の accDescription と同じ内容をここへ載せる
                 // （List はセルが同じ値を持つので載せない, [`model::wants_full_description`]）。
                 UIA_FullDescriptionPropertyId if model::wants_full_description(state.mode) => {

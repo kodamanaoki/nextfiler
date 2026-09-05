@@ -714,14 +714,21 @@ impl IAccessible_Impl for ItemListAccessible_Impl {
 
     /// コンテナはウィンドウテキスト（i18n のアクセシブル名）、行はファイル名、
     /// グループ見出しは画面に描いているのと同じ「ラベル (件数)」（#1292）。
+    ///
+    /// 行の名前は**画面に出ている綴り**（`display_name`。#1987）で、双方向制御文字は
+    /// `<U+202E>` へ開いてある。読み上げだけ実名にすると、見えているものと聞こえるものが
+    /// 食い違ううえ、「並びが反転している」という肝心の事実が支援技術の利用者にだけ
+    /// 伝わらない。UIA 側（`uia::row` / `uia::cell`）も同じ綴りで揃えてある。
     fn get_accName(&self, varchild: &VARIANT) -> windows::core::Result<BSTR> {
         match self.target(varchild)? {
             Target::Container => Ok(BSTR::from(
                 crate::presentation::accessibility::accessible_name(self.hwnd),
             )),
-            Target::Item(index) => {
-                self.with_state(|state| Ok(BSTR::from(roles_at(state, index)?.name)))
-            }
+            Target::Item(index) => self.with_state(|state| {
+                Ok(BSTR::from(
+                    super::display_name(&roles_at(state, index)?).as_ref(),
+                ))
+            }),
             Target::Header(g) => {
                 self.with_state(|state| Ok(BSTR::from(group_header_text(span_at(state, g)?))))
             }
