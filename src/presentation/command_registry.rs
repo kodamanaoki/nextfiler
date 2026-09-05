@@ -99,7 +99,11 @@ pub struct Command {
     pub name: &'static str,
     /// 表示名の i18n キー（`cmd-*`）。ツールバー / パレット / ツールチップ用。
     pub name_key: &'static str,
-    /// メニューバー掲載時のラベルの i18n キー（`menu-*`、ニーモニック付き）。非掲載は `None`。
+    /// メニュー掲載時のラベルの i18n キー（`menu-*`、ニーモニック付き）。非掲載は `None`。
+    ///
+    /// メニューバーだけでなく**右クリックメニュー**もここから引く（ツリー余白 #1752 /
+    /// タブ #1734）。右クリックメニューが独自に文言を持つと、同じコマンドがパレットと
+    /// メニューで別の名前になる。
     pub menu_key: Option<&'static str>,
     /// ツールバーのボタングリフ。ツールバーに載らないコマンドは `None`（メニューバーは
     /// アイコンを持たない）。
@@ -1970,7 +1974,7 @@ pub const COMMANDS: &[Command] = &[
         id: menu::IDM_TAB_NEW,
         name: "new-tab",
         name_key: "cmd-tab-new",
-        menu_key: None,
+        menu_key: Some("menu-tab-new"),
         glyph: None,
         accel_key: None,
         aliases: &[],
@@ -1984,7 +1988,7 @@ pub const COMMANDS: &[Command] = &[
         id: menu::IDM_TAB_CLOSE,
         name: "close-tab",
         name_key: "cmd-tab-close",
-        menu_key: None,
+        menu_key: Some("menu-tab-close"),
         glyph: None,
         accel_key: None,
         aliases: &[],
@@ -2057,7 +2061,7 @@ pub const COMMANDS: &[Command] = &[
         id: menu::IDM_TAB_DUPLICATE,
         name: "duplicate-tab",
         name_key: "cmd-tab-duplicate",
-        menu_key: None,
+        menu_key: Some("menu-tab-duplicate"),
         glyph: None,
         accel_key: None,
         aliases: &[],
@@ -2071,7 +2075,7 @@ pub const COMMANDS: &[Command] = &[
         id: menu::IDM_TAB_CLOSE_OTHERS,
         name: "close-other-tabs",
         name_key: "cmd-tab-close-others",
-        menu_key: None,
+        menu_key: Some("menu-tab-close-others"),
         glyph: None,
         accel_key: None,
         aliases: &[],
@@ -2085,7 +2089,7 @@ pub const COMMANDS: &[Command] = &[
         id: menu::IDM_TAB_CLOSE_LEFT,
         name: "close-left-tabs",
         name_key: "cmd-tab-close-left",
-        menu_key: None,
+        menu_key: Some("menu-tab-close-left"),
         glyph: None,
         accel_key: None,
         aliases: &[],
@@ -2099,7 +2103,7 @@ pub const COMMANDS: &[Command] = &[
         id: menu::IDM_TAB_CLOSE_RIGHT,
         name: "close-right-tabs",
         name_key: "cmd-tab-close-right",
-        menu_key: None,
+        menu_key: Some("menu-tab-close-right"),
         glyph: None,
         accel_key: None,
         aliases: &[],

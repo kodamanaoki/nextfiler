@@ -710,6 +710,8 @@ pub struct MockTabControl {
     /// タブごとの「読み込み中」（#679）。本物と同じく**項目に紐づく**ので、挿入・削除・
     /// 並べ替えでキャプションと一緒に動く。
     pub loading: Arc<Mutex<Vec<bool>>>,
+    /// 右クリックメニューが対象にしているタブ（#1734）。開く前に立ち、閉じた後に倒れる。
+    pub menu_target: Arc<Mutex<Option<usize>>>,
 }
 
 impl MockTabControl {
@@ -720,6 +722,7 @@ impl MockTabControl {
             tabs: Arc::new(Mutex::new(Vec::new())),
             current_sel: Arc::new(Mutex::new(0)),
             loading: Arc::new(Mutex::new(Vec::new())),
+            menu_target: Arc::new(Mutex::new(None)),
         }
     }
 }
@@ -753,6 +756,13 @@ impl TabControlOperation for MockTabControl {
             .push(format!("insert_tab({}, {})", index, text));
         self.tabs.lock().unwrap().insert(index, text.to_string());
         self.loading.lock().unwrap().insert(index, false);
+    }
+    fn set_menu_target(&mut self, index: Option<usize>) {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("set_menu_target({index:?})"));
+        *self.menu_target.lock().unwrap() = index;
     }
     fn set_tab_icon(&mut self, _tab_index: usize, _icon: HICON) {}
     fn set_tab_loading(&mut self, tab_index: usize, loading: bool) {

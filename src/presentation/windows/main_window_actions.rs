@@ -185,6 +185,15 @@ enum ContextMenuSite {
         pane_index: usize,
         origin: ContextMenuOrigin,
     },
+    /// タブバー（#1734）。押したタブを対象にしたメニューを出す。
+    ///
+    /// **ペインもタブもアクティブにしない。** メニューが対象（ペイン番号と表示 index）を
+    /// 明示で運ぶので、開くために状態を動かす必要がない——一覧が右クリックでペインを
+    /// 活性化するのは、あちらのメニューの項目が「アクティブペイン」を見て動くためである。
+    TabBar {
+        pane_index: usize,
+        origin: ContextMenuOrigin,
+    },
 }
 
 /// `WM_CONTEXTMENU` の出どころ（#1742）。
@@ -275,6 +284,207 @@ fn context_menu_on_header(
     }
 }
 
+/// タブの右クリックメニューが 1 項目にぶら下げる動き（#1734）。
+///
+/// **`WM_COMMAND` へ流さずここで落とし先を決める。** `WM_COMMAND` は id しか運べず、
+/// [`tab_ops`](crate::presentation::keyboard::tab_ops) の既存の入口はどれも「アクティブタブ」を
+/// 基準に取る。押したタブがアクティブとは限らないので、流した瞬間に**利用者が指していない
+/// タブの隣**が閉じる（#1440 のユーザーコマンドで塞いだのと同じ形）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TabMenuEffect {
+    /// そのペインで新しいタブを開く。**押したタブに依らない**唯一の項目。
+    NewTab,
+    /// 押したタブと同じ場所を新しいタブで開く。
+    Duplicate,
+    /// 押したタブを閉じる。帯の中クリックと同じ経路（最後の 1 枚ならペインごと畳む）。
+    Close,
+    /// 押したタブを基準に、範囲でまとめて閉じる。
+    CloseRange(crate::presentation::keyboard::tab_ops::CloseRange),
+}
+
+impl TabMenuEffect {
+    /// 押したタブが要るか。**タブの無い余白のメニューへ並べてよいのは偽のものだけ**で、
+    /// 掲載側はこの述語で絞る——`on_blank` のようなフラグを別に持つと、足した項目で 2 つが
+    /// 食い違いうる（ツリー余白 #1752 は不変条件を検査で見張っているが、ここは表を引く側が
+    /// 述語そのものを使うので違反を作れない）。
+    fn needs_tab(self) -> bool {
+        !matches!(self, TabMenuEffect::NewTab)
+    }
+
+    /// この項目を押せるか。**淡色化の判定と実際に閉じる対象を同じ関数から引く**
+    /// （[`close_range_targets`]）——別々に書くと、淡色でないのに押しても何も起きない
+    /// （またはその逆）が静かに生まれる。このメニューは `WM_INITMENUPOPUP` を通らないので
+    /// 淡色化はここで確定させるしかない。
+    ///
+    /// 「閉じる」は 1 枚しか無くても押せる（ペインごと畳む）。「複製」「新しいタブ」も常に
+    /// 押せる。
+    ///
+    /// [`close_range_targets`]: crate::presentation::keyboard::tab_ops::close_range_targets
+    fn is_enabled(self, tab_count: usize, tab_index: Option<usize>) -> bool {
+        match (self, tab_index) {
+            (TabMenuEffect::CloseRange(range), Some(index)) => {
+                !crate::presentation::keyboard::tab_ops::close_range_targets(
+                    range, tab_count, index,
+                )
+                .is_empty()
+            }
+            (TabMenuEffect::CloseRange(_), None) => false,
+            _ => true,
+        }
+    }
+
+    /// 押されたときに投げるメッセージ。押したタブが要る項目は `tab_index` が無ければ `None`
+    /// （余白のメニューには並べていないので、通常は起きない）。
+    fn message(
+        self,
+        pane_index: usize,
+        tab_index: Option<usize>,
+    ) -> Option<crate::presentation::windows::main_window::app_message::AppMessage> {
+        use crate::presentation::windows::main_window::app_message::{AppMessage, TabMenuAction};
+
+        match self {
+            TabMenuEffect::NewTab => Some(AppMessage::NewTab { pane_index }),
+            TabMenuEffect::Duplicate => Some(AppMessage::TabMenuCommand {
+                pane_index,
+                tab_index: tab_index?,
+                action: TabMenuAction::Duplicate,
+            }),
+            TabMenuEffect::Close => Some(AppMessage::CloseTab {
+                pane_index,
+                tab_index: tab_index?,
+            }),
+            TabMenuEffect::CloseRange(range) => Some(AppMessage::TabMenuCommand {
+                pane_index,
+                tab_index: tab_index?,
+                action: TabMenuAction::Close(range),
+            }),
+        }
+    }
+}
+
+/// タブの右クリックメニューの 1 項目（#1734）。
+pub(crate) struct TabMenuItem {
+    /// コマンド id。**ラベルはレジストリの `menu_key` から引く**ので、ここに文言は書かない
+    /// （書くとパレットに出る名前とメニューの名前が割れる）。
+    pub(crate) command: usize,
+    /// 押されたときの落とし先。
+    effect: TabMenuEffect,
+    /// 直前に区切り線を置くか。先頭に来たときは置かない。
+    separator_before: bool,
+}
+
+/// タブの右クリックメニューに並べる項目（#1734）。**並び順・淡色化・落とし先をこの 1 つの表から
+/// 引く。** 掲載と実行を別々に書くと、id を足したのにどこにも落ちない項目ができる（#1197）。
+///
+/// タブの無い余白（＋ボタンやスクロールボタンの脇を含む）では
+/// [`TabMenuEffect::needs_tab`] が偽の項目だけを並べる——ツリー余白（#1752）と同じ線引きで、
+/// 押したタブが無い場所に「押したタブ」を取る項目を出さない。ユーザーコマンドの帯も余白には並べない（対象になるタブが無く、アクティブタブで
+/// 代用すると押していない場所で外部プロセスが動く）。
+pub(crate) const TAB_MENU_ITEMS: &[TabMenuItem] = &[
+    TabMenuItem {
+        command: menu::IDM_TAB_NEW,
+        effect: TabMenuEffect::NewTab,
+        separator_before: false,
+    },
+    TabMenuItem {
+        command: menu::IDM_TAB_DUPLICATE,
+        effect: TabMenuEffect::Duplicate,
+        separator_before: false,
+    },
+    TabMenuItem {
+        command: menu::IDM_TAB_CLOSE,
+        effect: TabMenuEffect::Close,
+        separator_before: true,
+    },
+    TabMenuItem {
+        command: menu::IDM_TAB_CLOSE_OTHERS,
+        effect: TabMenuEffect::CloseRange(
+            crate::presentation::keyboard::tab_ops::CloseRange::Others,
+        ),
+        separator_before: false,
+    },
+    TabMenuItem {
+        command: menu::IDM_TAB_CLOSE_LEFT,
+        effect: TabMenuEffect::CloseRange(crate::presentation::keyboard::tab_ops::CloseRange::Left),
+        separator_before: false,
+    },
+    TabMenuItem {
+        command: menu::IDM_TAB_CLOSE_RIGHT,
+        effect: TabMenuEffect::CloseRange(
+            crate::presentation::keyboard::tab_ops::CloseRange::Right,
+        ),
+        separator_before: false,
+    },
+];
+
+/// メニューに実際に並ぶ項目を決める（#1734）。返すのは「項目・直前に区切り線を置くか・
+/// 押せるか」の 3 つ組。
+///
+/// **組み立てから切り出した純関数にしてある。** ポップアップは実機でしか開かない
+/// （外から `WM_CONTEXTMENU` を投げても自前描画の窓は現れない——`the_copy_path_submenu_*` の
+/// 実測）ので、並びと淡色化を足場から確かめられる形がここに要る。
+///
+/// 区切り線は**先頭には置かない**。余白のメニューでは前半が丸ごと消えるため、
+/// `separator_before` をそのまま流すと区切り線から始まるメニューになる。
+fn tab_menu_layout(
+    tab_count: usize,
+    tab_index: Option<usize>,
+) -> Vec<(&'static TabMenuItem, bool, bool)> {
+    let mut placed = false;
+    TAB_MENU_ITEMS
+        .iter()
+        .filter(|item| tab_index.is_some() || !item.effect.needs_tab())
+        .map(|item| {
+            let separator = item.separator_before && placed;
+            placed = true;
+            (
+                item,
+                separator,
+                item.effect.is_enabled(tab_count, tab_index),
+            )
+        })
+        .collect()
+}
+
+/// 押したタブの同一性（`Tab::view_id`）から、**今の**表示 index を引き直す（#1734）。
+///
+/// メニューを開いている間にそのタブが閉じていれば `None`。#1991 の自動クローズ
+/// （`DirWatcherController::apply_fallback` → `close_gone_tab`）は監視イベントと存在確認の
+/// 非同期な結果が起点で、ポップアップのモーダルループがそれを配送するため、**開いたときの
+/// 表示 index は閉じたときには別のタブを指しうる**。
+///
+/// `view_id` が `None`（タブの無い余白のメニュー）ならそのまま `None` を返す。
+fn tab_index_of(
+    state: &WindowState,
+    pane_index: usize,
+    view_id: Option<crate::application::roles_updater::ViewId>,
+) -> Option<usize> {
+    let view_id = view_id?;
+    state
+        .ui
+        .pane_manager
+        .panes
+        .get(pane_index)?
+        .tabs
+        .iter()
+        .position(|tab| tab.view_id == view_id)
+}
+
+/// タブの右クリックメニューが閉じたあと、選ばれた id を落とし先へ引き当てる（#1734）。
+///
+/// 掲載（[`TAB_MENU_ITEMS`]）と同じ表を引く。帯 id（ユーザーコマンド）はここへ来ない。
+fn tab_menu_message(
+    cmd: usize,
+    pane_index: usize,
+    tab_index: Option<usize>,
+) -> Option<crate::presentation::windows::main_window::app_message::AppMessage> {
+    TAB_MENU_ITEMS
+        .iter()
+        .find(|item| item.command == cmd)?
+        .effect
+        .message(pane_index, tab_index)
+}
+
 /// ツリーの**余白**（ノードの無い場所）を右クリックしたときに並べる項目（#1752）。
 ///
 /// **場所に依らない項目だけ**を置く。余白には対象ノードが無いので、ノードを取る項目
@@ -325,6 +535,9 @@ impl MainWindowActions {
                 Some(ContextMenuSite::List { pane_index, origin }) => {
                     Self::show_list_context_menu(window, hwnd_target, pane_index, origin);
                 }
+                Some(ContextMenuSite::TabBar { pane_index, origin }) => {
+                    Self::show_tab_context_menu(window, hwnd_target, pane_index, origin);
+                }
                 None => Self::show_tree_context_menu(window, hwnd_target, origin),
             }
             LRESULT(0)
@@ -347,6 +560,26 @@ impl MainWindowActions {
         origin: ContextMenuOrigin,
     ) -> Option<ContextMenuSite> {
         unsafe {
+            // タブバーは一覧の親でも子でもない別の子ウィンドウなので、**先に**引き当てる
+            // （#1734）。ここを一覧の探索より後ろに置くと、遡り探索が親（メインウィンドウ）
+            // まで行って空振りしたあと、ツリー側の判定へ落ちて何も出ない。
+            //
+            // タブバーは `DefWindowProc` の既定処理で `WM_RBUTTONUP` → `WM_CONTEXTMENU` を
+            // 生み、それを親へ転送する（バー自身は `WM_CONTEXTMENU` を扱わない）。バーは
+            // メインウィンドウの直接の子（`main_window_initializer`）なので、ここに
+            // `hwnd_target` = バーで届く。
+            //
+            // **ペインのアクティブ化はしない。** 一覧側（下）がしているのは、あちらの
+            // メニューの項目がアクティブペインを見て動くため。タブのメニューは対象を
+            // 明示で運ぶので、開くだけで見えている状態を動かす理由が無い。
+            if let Some(pane_index) = state.ui.pane_manager.panes.iter().position(|pane| {
+                pane.tab_control
+                    .as_ref()
+                    .is_some_and(|tc| tc.get_handle() == hwnd_target)
+            }) {
+                return Some(ContextMenuSite::TabBar { pane_index, origin });
+            }
+
             // リストビューのペインを特定 (親を遡って検索)
             let mut active_pane_idx = None;
             let mut current_hwnd = hwnd_target;
@@ -1146,6 +1379,213 @@ impl MainWindowActions {
         }
     }
 
+    /// タブバーの右クリックメニューを開く（#1734）。押したタブを対象に、複製・閉じる・
+    /// 他 / 左 / 右を閉じるを並べ、末尾に `context_menus = ["tab"]` を書いたユーザーコマンドが
+    /// 付く。並び・淡色化・落とし先はすべて [`TAB_MENU_ITEMS`] から引く。
+    ///
+    /// **対象は押したタブで、アクティブタブでは代用しない**（[`context_menu_target`] を一覧・
+    /// ツリーと共有する）。タブの無い場所では `on_blank` の項目だけの別メニューになる。
+    ///
+    /// # キーボード由来（`Shift+F10`）は今のところ届かない
+    ///
+    /// タブバーは `TabControlOperation::set_focus` の実装を持つが**呼び出し元が 1 か所も無い**
+    /// （`tab_control::retarget_wheel` がホイールを振り替えているのも同じ理由）。フォーカスを
+    /// 持てない窓は `WM_CONTEXTMENU` のキーボード由来の宛先にならないので、ここへ
+    /// [`ContextMenuOrigin::Keyboard`] で来る経路は現状存在しない。将来フォーカスを持たせた
+    /// ときに黙って壊れないよう、共有の [`context_menu_target`] へアクティブタブを渡す形だけ
+    /// 揃えてある（「打鍵したときにマウスがどこにあったか」で対象が決まるのを避ける #1753 の
+    /// 規約と同じ）。
+    ///
+    /// # Safety
+    ///
+    /// `window` はメインウィンドウで、UI スレッドから呼ぶこと。
+    unsafe fn show_tab_context_menu(
+        window: HWND,
+        hwnd_target: HWND,
+        pane_index: usize,
+        origin: ContextMenuOrigin,
+    ) {
+        use crate::infrastructure::i18n::tr;
+        use crate::presentation::command_registry;
+        use crate::presentation::components::menu_builder::MenuBuilder;
+        use crate::presentation::components::popup_menu::MenuPopupStyle;
+        use windows::Win32::Graphics::Gdi::ScreenToClient;
+
+        unsafe {
+            popup_host::with_state(
+                window,
+                |state| {
+                    let pane = state.ui.pane_manager.panes.get(pane_index)?;
+                    let tab_control = pane.tab_control.as_ref()?;
+                    let tab_count = pane.tabs.len();
+
+                    // 当たり判定は帯（`tab_at`）に任せる。素の矩形走査にすると、スクロールで
+                    // 窓の外へ出ている見えないタブが「閉じる」の対象になる（#1257）。
+                    //
+                    // # 持ち回るのは**同一性**（`Tab::view_id`）で、表示 index ではない
+                    //
+                    // 帯の押下（`forget_press`）や滞留（#1498）が index を捨てているのと同じ
+                    // 理由。ここはメニューを開いている間——つまりモーダルループが `AppMessage`
+                    // を再入させる間——対象を持ち越すので、その間に並びが動くと index は別の
+                    // タブを指す。
+                    //
+                    // **#1991 で「表示中のフォルダーが消えたらタブを閉じる」が入り、タブが
+                    // 利用者の入力なしに減るようになった**（`DirWatcherController::apply_fallback`
+                    // → `close_gone_tab`。監視イベントと存在確認の非同期な結果が起点で、どちらも
+                    // ポップアップのモーダルループが配送する）。それ以前は「消す経路も並べ替える
+                    // 経路もすべて利用者入力が起点で、入力はメニューが掴んでいる」が成り立って
+                    // いたが、今は成り立たない。
+                    //
+                    // 閉じたあとに引けなければ**何もしない**——押したタブが無くなった以上、
+                    // 別のタブを対象にするより取りやめるほうが正しい。
+                    let tab_index = context_menu_target(
+                        origin,
+                        &|x, y| {
+                            let mut pt = POINT { x, y };
+                            ScreenToClient(hwnd_target, &mut pt)
+                                .as_bool()
+                                .then(|| tab_control.hit_test(pt))
+                                .flatten()
+                        },
+                        &|| Some(pane.active_tab_index),
+                    );
+                    // 押したタブの同一性。閉じた後の引き直しはこれで行う（`pane` の借用は
+                    // ここで用済みにして、下の `set_menu_target` が可変で借りられるようにする）。
+                    let tab_view_id = tab_index
+                        .and_then(|index| pane.tabs.get(index))
+                        .map(|tab| tab.view_id);
+                    let screen_pt = origin.popup_point();
+
+                    let mut builder = MenuBuilder::new_popup()
+                        .ok()?
+                        .with_style(MenuPopupStyle::from_theme(&state.ui.theme_state.theme));
+                    for (item, separator, enabled) in tab_menu_layout(tab_count, tab_index) {
+                        if separator {
+                            builder = builder.add_separator();
+                        }
+                        let label = command_registry::by_id(item.command)
+                            .and_then(|command| command.menu_key)
+                            .map(tr)
+                            .unwrap_or_default();
+                        builder = if enabled {
+                            builder.add_item(item.command, &label)
+                        } else {
+                            builder.add_disabled_item(item.command, &label)
+                        };
+                    }
+
+                    // ユーザー定義外部コマンドの掲載（#1734）。一覧（#1440）・ツリー（#1735）と
+                    // 同じ規約——末尾へ区切り線 + フラット、出せるかどうかは掲載時に見ない
+                    // （非ローカルなタブでは実行時のトーストが理由を言う）、id は**並べた順の
+                    // 位置**を写した動的帯。設定は右クリック 1 回につき 1 度だけ読み、**並べた
+                    // 登録と押したタブの場所**を選択の確定まで持ち回る（`PopupRequest` の
+                    // `data`）。読み直すと、開いている隙に設定が並べ替わったときに別の外部
+                    // プロセスが起動する。
+                    //
+                    // 絞り込み（#1358）の対象は**押したタブのフォルダー名**。ドライブルートの
+                    // ように名前を取れない場所では `None`＝`patterns` を書いた登録は出ない。
+                    //
+                    // 余白（`tab_index` が無い）では設定を読まない——並べないメニューのために
+                    // `config.toml` の読み込みと TOML 解析を右クリックのたびに走らせない
+                    // （ツリー余白 #1752 と同じ）。
+                    let path = tab_index
+                        .and_then(|index| pane.tabs.get(index))
+                        .map(|tab| tab.navigator.get_current_path().clone());
+                    let user_entries = match &path {
+                        Some(path) => {
+                            let config = UserCommandController::config(state);
+                            let entries = UserCommandController::context_menu_entries(
+                                &config,
+                                crate::domain::user_command::ContextMenuScope::Tab,
+                                path.file_name().as_deref(),
+                            );
+                            if !entries.is_empty() {
+                                builder = builder.add_separator();
+                                for (id, name) in &entries.items() {
+                                    builder = builder.add_item(*id, name);
+                                }
+                            }
+                            Some(entries)
+                        }
+                        None => None,
+                    };
+
+                    // 対象のタブに目印を出す（#1734）。メニューは押したタブを対象に取るが
+                    // 選択もアクティブ化もしないので、これが**唯一**の「どれを基準に閉じよう
+                    // としているか」の手がかりになる——ポインタの hover はポップアップが
+                    // キャプチャを取った時点で `WM_MOUSELEAVE` で消える。破壊的な項目
+                    // （他 / 左 / 右を閉じる）を対象不明のまま押させないための表示で、
+                    // 閉じた直後に必ず倒す（下の `act`。選ばれずに閉じても呼ばれる）。
+                    if let Some(tab_control) = state
+                        .ui
+                        .pane_manager
+                        .panes
+                        .get_mut(pane_index)
+                        .and_then(|pane| pane.tab_control.as_mut())
+                    {
+                        tab_control.set_menu_target(tab_index);
+                    }
+
+                    Some(
+                        PopupRequest::new(builder, hwnd_target, (screen_pt.x, screen_pt.y))
+                            .with_data((tab_view_id, path, user_entries)),
+                    )
+                },
+                |state, cmd, (tab_view_id, path, user_entries)| {
+                    // 目印を倒す。**選ばれなくても `act` は呼ばれる**ので、`Esc` で閉じても
+                    // 残らない。ユーザーコマンドの起動より前に倒すのは、起動が
+                    // `MessageBoxW`（件数の確認 #1345）を経由しうるためで、そこで目印が
+                    // 残ったままメニューだけ消えた画面になるのを避ける。
+                    if let Some(tab_control) = state
+                        .ui
+                        .pane_manager
+                        .panes
+                        .get_mut(pane_index)
+                        .and_then(|pane| pane.tab_control.as_mut())
+                    {
+                        tab_control.set_menu_target(None);
+                    }
+
+                    // ユーザーコマンドの帯はここで起動し、`WM_COMMAND` へは流さない（一覧・
+                    // ツリーと同じ理由）。マクロの対象は**押したタブ**で、アクティブタブでも
+                    // アクティブペインの一覧でもない。ここで実行してよいのは `CreateProcessW`
+                    // が `wnd_proc` へ再入しないため。
+                    let is_user_command = menu::user_cmd_index(cmd).is_some();
+                    if is_user_command
+                        && let (Some(entries), Some(path)) = (user_entries, path)
+                        && let Some(entry) = entries.entry_for_command_id(cmd)
+                    {
+                        UserCommandController::run_entry(
+                            state,
+                            entry,
+                            MacroTarget::Tab { pane_index, path },
+                            window,
+                        );
+                    }
+
+                    // **押したタブを同一性から引き直す。** メニューを開いている間に #1991 の
+                    // 自動クローズがそのペインのタブを減らしていれば、開いたときの表示 index は
+                    // 別のタブを指す。引けなければ `None` で、下の `message` が `None` になり
+                    // 何も起きない（余白のメニューも同じ経路で、こちらは元から `None`）。
+                    let tab_index = tab_index_of(state, pane_index, tab_view_id);
+
+                    move || {
+                        // タブ操作は**借用を閉じてから**投げる（`send_app_message` は同期＝
+                        // 受信側が同じ `WindowState` を借り直す, #1725）。`WM_COMMAND` へ回さない
+                        // のは id が押したタブを運べないためで、落とし先は掲載と同じ表から引く。
+                        if !is_user_command
+                            && let Some(message) = tab_menu_message(cmd, pane_index, tab_index)
+                        {
+                            crate::presentation::windows::main_window::app_message::send_app_message(
+                                window, message,
+                            );
+                        }
+                    }
+                },
+            );
+        }
+    }
+
     /// 列ヘッダー右クリックの「表示する列」メニュー（#836）を表示し、選択された列項目を
     /// `WM_COMMAND` として親へ回す。詳細（List）モードの各基本列（Name/Size/Type/Modified）を
     /// チェック式で列挙し、Name は必須のため無効（チェック済・トグル不可）で見せる。列選択の
@@ -1550,6 +1990,182 @@ mod tests {
                 c.name
             );
         }
+    }
+
+    /// タブメニューの項目は**ラベルを持つ**（#1734）。
+    ///
+    /// ラベルはレジストリの `menu_key` から引き、無ければ `unwrap_or_default()` で
+    /// **空文字列**になる。#1428 の 5 コマンドは元々 `menu_key: None` だったので、ここを
+    /// 見張らないと「メニューに空の行が並ぶ」まで気付けない（空文字列を `DrawTextW` へ
+    /// 渡すと落ちるのが #1073）。
+    #[test]
+    fn every_tab_menu_item_has_a_label() {
+        use crate::infrastructure::i18n::tr;
+
+        for item in TAB_MENU_ITEMS {
+            let command = crate::presentation::command_registry::by_id(item.command)
+                .unwrap_or_else(|| panic!("id={} がコマンドレジストリに無い", item.command));
+            let key = command
+                .menu_key
+                .unwrap_or_else(|| panic!("'{}' に menu_key が無い", command.name));
+            assert!(
+                !tr(key).is_empty(),
+                "'{}' のラベル（{key}）が空。メニューに空行が並ぶ",
+                command.name
+            );
+        }
+    }
+
+    /// **掲載とディスパッチは同じ表から引く**（#1197 と同型）。並べた id はすべて落とし先を
+    /// 持ち、表に無い id は `None`（＝`WM_COMMAND` へも流さない）。
+    #[test]
+    fn every_listed_tab_command_has_a_destination() {
+        for item in TAB_MENU_ITEMS {
+            assert!(
+                tab_menu_message(item.command, 0, Some(0)).is_some(),
+                "id={} を並べているのに落とし先が無い",
+                item.command
+            );
+        }
+        assert!(
+            tab_menu_message(menu::IDM_TAB_PREV, 0, Some(0)).is_none(),
+            "表に無い id は引き当てない"
+        );
+    }
+
+    /// 余白（押したタブが無い）のメニューには**押したタブを取る項目を並べない**（#1734）。
+    ///
+    /// ツリー余白（#1752）と同じ線引き。並べた項目はどれも `tab_index` 無しで落とし先が
+    /// 決まる——決まらないものが混じっていると、押しても何も起きない行になる。
+    #[test]
+    fn tab_blank_menu_items_do_not_depend_on_a_tab() {
+        let layout = tab_menu_layout(3, None);
+        assert!(!layout.is_empty(), "余白でもメニューは出す");
+        for (item, separator, enabled) in &layout {
+            assert!(
+                !item.effect.needs_tab(),
+                "id={} は押したタブを取る項目。余白には置けない",
+                item.command
+            );
+            assert!(
+                tab_menu_message(item.command, 1, None).is_some(),
+                "id={} が余白で落とし先を持たない",
+                item.command
+            );
+            assert!(enabled, "余白の項目は押せる（対象に依らないものだけ）");
+            assert!(!separator, "余白のメニューは区切り線から始まらない");
+        }
+
+        // 並べない組み合わせは**安全側（押せない）へ倒す**。掲載側の絞り込みが壊れても、
+        // 対象の決まらない「他を閉じる」が押せる状態にはならない。
+        assert!(
+            !TabMenuEffect::CloseRange(crate::presentation::keyboard::tab_ops::CloseRange::Others)
+                .is_enabled(3, None)
+        );
+    }
+
+    /// **淡色化と「実際に閉じる対象」を同じ関数から引く**（#1734）。
+    ///
+    /// 別々に書くと、淡色でないのに押しても何も起きない（またはその逆）が静かに生まれる。
+    /// このメニューは `WM_INITMENUPOPUP` を通らないので、押した後に有効・無効が直る余地は
+    /// 無い。
+    #[test]
+    fn graying_matches_what_would_actually_close() {
+        use crate::presentation::keyboard::tab_ops::close_range_targets;
+
+        for tab_count in 1..=4 {
+            for tab_index in 0..tab_count {
+                for (item, _, enabled) in tab_menu_layout(tab_count, Some(tab_index)) {
+                    let TabMenuEffect::CloseRange(range) = item.effect else {
+                        assert!(enabled, "範囲を閉じる項目以外は常に押せる");
+                        continue;
+                    };
+                    assert_eq!(
+                        enabled,
+                        !close_range_targets(range, tab_count, tab_index).is_empty(),
+                        "{range:?} / {tab_count} 枚 / 押したのは {tab_index} 番目"
+                    );
+                }
+            }
+        }
+    }
+
+    /// **落とし先は押したタブを運ぶ**（#1734）。`WM_COMMAND` へ流すと id しか運べず、受信側は
+    /// アクティブタブを見るしかない——押したのが別のタブなら、そこで対象がすり替わる。
+    #[test]
+    fn tab_menu_messages_carry_the_clicked_tab() {
+        use crate::presentation::keyboard::tab_ops::CloseRange;
+        use crate::presentation::windows::main_window::app_message::{AppMessage, TabMenuAction};
+
+        assert!(matches!(
+            tab_menu_message(menu::IDM_TAB_CLOSE, 1, Some(2)),
+            Some(AppMessage::CloseTab {
+                pane_index: 1,
+                tab_index: 2
+            })
+        ));
+        assert!(matches!(
+            tab_menu_message(menu::IDM_TAB_DUPLICATE, 1, Some(2)),
+            Some(AppMessage::TabMenuCommand {
+                pane_index: 1,
+                tab_index: 2,
+                action: TabMenuAction::Duplicate
+            })
+        ));
+        assert!(matches!(
+            tab_menu_message(menu::IDM_TAB_CLOSE_LEFT, 0, Some(3)),
+            Some(AppMessage::TabMenuCommand {
+                pane_index: 0,
+                tab_index: 3,
+                action: TabMenuAction::Close(CloseRange::Left)
+            })
+        ));
+        // 「新しいタブ」だけは押したタブに依らないが、**ペインは運ぶ**——非アクティブ側の
+        // 帯を押したときに、アクティブペインへタブが増えては困る。
+        assert!(matches!(
+            tab_menu_message(menu::IDM_TAB_NEW, 1, None),
+            Some(AppMessage::NewTab { pane_index: 1 })
+        ));
+    }
+
+    /// **押したタブは同一性で引き直す**（#1734）。
+    ///
+    /// メニューを開いている間に #1991 の自動クローズ（`DirWatcherController::apply_fallback`
+    /// → `close_gone_tab`。監視イベントと存在確認の非同期な結果が起点で、ポップアップの
+    /// モーダルループがそれを配送する）がそのペインのタブを減らすと、開いたときの表示 index は
+    /// **別のタブ**を指す。表示 index を持ち回っていたときは、そこで「他のタブを閉じる」が
+    /// 押していないタブに当たった。
+    ///
+    /// 消えたタブは `None` へ落ちる——別のタブを対象にするより取りやめるほうが正しい。
+    #[test]
+    fn the_clicked_tab_is_resolved_by_identity() {
+        use crate::presentation::windows::window_state::pane_test_support::create_test_state;
+        use crate::tests::mocks::ui_mock::MockTabControl;
+
+        let mut state = create_test_state();
+        state.ui.pane_manager.panes[0].tab_control = Some(Box::new(MockTabControl::new()));
+        state.ui.pane_manager.panes[0].sync_tabs();
+        for name in ["D:\\one", "D:\\two"] {
+            state.ui.pane_manager.panes[0].add_tab(VirtualPath::from_physical(name.into()));
+        }
+        // 押したのは 2 番目。
+        let clicked = state.ui.pane_manager.panes[0].tabs[1].view_id;
+        assert_eq!(tab_index_of(&state, 0, Some(clicked)), Some(1));
+
+        // メニューを開いている間に手前のタブが自動で閉じた。
+        state.ui.pane_manager.panes[0].remove_tab(0);
+        assert_eq!(
+            tab_index_of(&state, 0, Some(clicked)),
+            Some(0),
+            "押したタブは繰り上がった位置で引ける（表示 index を持ち回ると別のタブを指す）"
+        );
+
+        // 押したタブ自身が閉じたら対象は無い。
+        state.ui.pane_manager.panes[0].remove_tab(0);
+        assert_eq!(tab_index_of(&state, 0, Some(clicked)), None);
+
+        // 余白のメニューは元から対象を持たない。
+        assert_eq!(tab_index_of(&state, 0, None), None);
     }
 
     /// 列ヘッダー帯の判定は**マウス由来だけ**（#1753）。

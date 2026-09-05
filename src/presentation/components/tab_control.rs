@@ -441,6 +441,13 @@ impl TabControlOperation for TabControl {
         {
             self.state.selected_index = Some(sel + 1);
         }
+        // 右クリックメニューの対象も同じだけずらす（#1734）。選択と同じく表示 index で
+        // 持っているので、追随させないと目印が別のタブへ移る。
+        if let Some(target) = self.state.menu_target
+            && insert_at <= target
+        {
+            self.state.menu_target = Some(target + 1);
+        }
         self.forget_press();
         self.update_layout();
     }
@@ -466,6 +473,20 @@ impl TabControlOperation for TabControl {
             Some(sel) if sel > index => Some(sel - 1),
             other => other,
         };
+        // 右クリックメニューの対象も追随させる（#1734、PR #1998 レビュー P2）。**対象自身が
+        // 消えたら目印ごと落とす**——選択のように隣へ寄せてはならない。コマンド側は押したタブを
+        // `view_id` で引き直して「消えていたら何もしない」ので、隣へ寄せると*何も起きない操作の
+        // 対象として無関係なタブが光る*。
+        //
+        // 追随が要るのは #1991 の自動クローズが**メニューを開いている間に**タブを減らすため
+        // （監視イベントと存在確認の非同期な結果が起点で、ポップアップのモーダルループが
+        // それを配送する）。目印だけ動かないと、破壊的な項目の唯一の対象表示と実際の対象が
+        // 食い違う。
+        self.state.menu_target = match self.state.menu_target {
+            Some(target) if target == index => None,
+            Some(target) if target > index => Some(target - 1),
+            other => other,
+        };
         self.forget_press();
         // 読み込み中のタブごと閉じられたら、最後の 1 枚だったときにタイマーを落とす（#679）。
         self.sync_spinner_timer();
@@ -483,6 +504,13 @@ impl TabControlOperation for TabControl {
             .state
             .selected_index
             .map(|sel| drag::follow_index(sel, from, to));
+        // 対象も同一性で追随させる（#1734）。並べ替えは利用者の入力が起点なのでメニューを
+        // 開いている間には起きないが、追随の規則を選択と揃えておく——ここだけ据え置くと、
+        // 将来「入力を伴わない並べ替え」が入ったときに目印だけが取り残される。
+        self.state.menu_target = self
+            .state
+            .menu_target
+            .map(|target| drag::follow_index(target, from, to));
         // 並べ替えでタブの位置が変わるので、押下もホバーも引き直させる。hover のキーは
         // 表示順 index なので、フェード（#682）も残すと**別のタブ**が光りながら消える。
         self.forget_press();
@@ -570,6 +598,20 @@ impl TabControlOperation for TabControl {
         // 判定はバー内部のポインタ経路と同じ関門を通す（#1257）。ここを素の矩形走査にすると、
         // 窓の外で見えていないタブがコンテキストメニューの「閉じる」の対象になる。
         event_handler::tab_at(&self.state, pt)
+    }
+
+    fn set_menu_target(&mut self, index: Option<usize>) {
+        if self.state.menu_target == index {
+            return;
+        }
+        self.state.menu_target = index;
+        // **同期で塗り直す。** 直後にポップアップがモーダルループへ入るので、`InvalidateRect`
+        // だけだと目印が出るのはメニューが開いたあと（＝重なった後）になりうる。ここで走る
+        // `WM_PAINT` は帯自身の `TabState` しか触らないため、`WindowState` の借用とは無関係。
+        self.invalidate();
+        unsafe {
+            let _ = windows::Win32::Graphics::Gdi::UpdateWindow(self.handle);
+        }
     }
 }
 
@@ -742,6 +784,94 @@ mod tests {
         // 選択中タブを削除 → 前のタブ(0)へ
         tc.delete_tab(1);
         assert_eq!(tc.state.selected_index, Some(0));
+    }
+
+    /// 右クリックメニューの対象タブは、**ポインタが載っていなくても** hover の見た目で
+    /// 描かれる（#1734）。
+    ///
+    /// ポップアップがキャプチャを取ると帯には `WM_MOUSELEAVE` が届いて hover が消えるので、
+    /// これが無いと「他 / 左 / 右を閉じる」を選ぶ瞬間に基準タブの目印が 1 つも無くなる。
+    /// **hover が 0 の状態で測る**のが要点——hover が載ったままの足場では、目印を消しても
+    /// 同じ値が返って緑になる。
+    #[test]
+    fn the_context_menu_target_is_drawn_as_hovered() {
+        use super::renderer::tab_hover_alpha;
+
+        let mut tc = make_tab_control();
+        tc.insert_tab(0, "A", None);
+        tc.insert_tab(1, "B", None);
+
+        assert_eq!(
+            tab_hover_alpha(&tc.state, 1),
+            0.0,
+            "前提: hover は載っていない"
+        );
+
+        tc.set_menu_target(Some(1));
+        assert_eq!(
+            tab_hover_alpha(&tc.state, 1),
+            1.0,
+            "対象タブは hover 相当で描く"
+        );
+        assert_eq!(
+            tab_hover_alpha(&tc.state, 0),
+            0.0,
+            "対象でないタブは変わらない"
+        );
+
+        // 閉じたら倒す。倒し忘れると目印が居座る（`show_tab_context_menu` の `act` が
+        // 選ばれなくても呼ぶ前提で、ここは状態側の受け口だけを確かめる）。
+        tc.set_menu_target(None);
+        assert_eq!(tab_hover_alpha(&tc.state, 1), 0.0);
+    }
+
+    /// **メニューの対象の目印はタブの増減へ追随する**（#1734、PR #1998 レビュー P2）。
+    ///
+    /// 目印は選択と同じく表示 index で持っている。#1991 の自動クローズは**メニューを開いて
+    /// いる間に**タブを減らす（監視イベントと存在確認の非同期な結果が起点で、ポップアップの
+    /// モーダルループがそれを配送する）ので、据え置くと目印が別のタブへ移り、破壊的な項目の
+    /// 唯一の対象表示と実際の対象が食い違う。
+    ///
+    /// **対象自身が消えたときだけは隣へ寄せずに落とす。** コマンド側は押したタブを `view_id`
+    /// で引き直して「消えていたら何もしない」ので、寄せると*何も起きない操作の対象として
+    /// 無関係なタブが光る*。
+    #[test]
+    fn the_context_menu_target_follows_tab_changes() {
+        use super::renderer::tab_hover_alpha;
+
+        let mut tc = make_tab_control();
+        for name in ["A", "B", "C", "D"] {
+            let at = tc.state.items.len();
+            tc.insert_tab(at, name, None);
+        }
+
+        // C（index 2）を押した状態で、手前の A が自動クローズされた。
+        tc.set_menu_target(Some(2));
+        tc.delete_tab(0);
+        assert_eq!(tc.state.menu_target, Some(1), "繰り上がって同じタブを指す");
+        assert_eq!(tab_hover_alpha(&tc.state, 1), 1.0, "光るのは C");
+        assert_eq!(
+            tab_hover_alpha(&tc.state, 2),
+            0.0,
+            "据え置くとここ（D）が光り、実際の対象と食い違う"
+        );
+
+        // 後ろのタブが消えても対象は動かない。
+        tc.delete_tab(2);
+        assert_eq!(tc.state.menu_target, Some(1));
+
+        // 手前に増えた分もずれる。
+        tc.insert_tab(0, "Z", None);
+        assert_eq!(tc.state.menu_target, Some(2));
+
+        // 並べ替えは選択と同じ規則で追随する。
+        tc.move_tab(2, 0);
+        assert_eq!(tc.state.menu_target, Some(0));
+
+        // **対象自身が消えたら落とす**（隣へ寄せない）。
+        tc.delete_tab(0);
+        assert_eq!(tc.state.menu_target, None);
+        assert_eq!(tab_hover_alpha(&tc.state, 0), 0.0);
     }
 
     #[test]

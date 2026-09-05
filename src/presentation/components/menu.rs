@@ -1543,10 +1543,27 @@ mod tests {
                 &tree_blank,
                 &mut violations,
             );
+            // タブの右クリックメニュー（#1734）。ツリー余白と同じ条件——`IDM_TAB_*` は
+            // メニューバーに 1 つも載らず、並びは `TAB_MENU_ITEMS` で静的に決まるので、
+            // ここで測らないと誰も測らない。
+            let tab_menu: Vec<(&str, &String)> =
+                crate::presentation::windows::main_window_actions::TAB_MENU_ITEMS
+                    .iter()
+                    .map(|item| {
+                        let key = command_registry::by_id(item.command)
+                            .and_then(|command| command.menu_key)
+                            .unwrap_or_else(|| panic!("id {} に menu_key が無い", item.command));
+                        (key, label_of(key))
+                    })
+                    .collect();
+            assert_eq!(tab_menu.len(), 6, "タブの右クリックメニューの項目数");
+            measured +=
+                collect_duplicates(locale, "タブ（コンテキスト）", &tab_menu, &mut violations);
         }
-        // 空回り防止。ロケールごとにメニューバー 8 + 項目 74 + サブメニュー 8 + ツリー余白 3 を測る。
+        // 空回り防止。ロケールごとにメニューバー 8 + 項目 74 + サブメニュー 8 + ツリー余白 3
+        // + タブ 6 を測る。
         assert!(
-            measured >= 172,
+            measured >= 184,
             "アクセスキーを {measured} 件しか測れていない（レイアウトかカタログの読み出しが壊れている）"
         );
         assert!(

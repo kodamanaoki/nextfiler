@@ -607,7 +607,7 @@ program = \"powershell.exe\"
 [[user_commands]]
 name = \"差分\"
 program = \"diff.exe\"
-context_menus = [\"background\", \"tab\", \"item\"]
+context_menus = [\"background\", \"tabs\", \"item\"]
 ",
             check: |config| {
                 use crate::domain::user_command::ContextMenuScope;
@@ -615,7 +615,10 @@ context_menus = [\"background\", \"tab\", \"item\"]
                     .user_commands
                     .as_ref()
                     .expect("user_commands が読めていない");
-                // 未知の綴り（"tab"）だけが落ち、残りは生きる。並びは宣言順。
+                // 未知の綴り（"tabs"）だけが落ち、残りは生きる。並びは宣言順。
+                // **`"tab"` は #1734 で既知になった**ので例に使えない（既知へ変わると
+                // この行は「未知を落とす」を測らなくなる）。複数形は綴りの規約が単数で
+                // ある限りキーにならず、照合が前方一致へ緩んでいないかも同時に測る。
                 assert_eq!(
                     commands[0].context_menus(),
                     vec![ContextMenuScope::Item, ContextMenuScope::Background]

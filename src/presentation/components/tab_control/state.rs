@@ -122,6 +122,18 @@ pub(crate) struct TabState {
     pub(crate) drag_hover_pt: POINT,
     /// 新規タブ(+)ボタンを押下中か（#679）。押下したボタンの上で離したときだけ発火させる。
     pub(crate) pressed_new_tab: bool,
+    /// 開いている右クリックメニューが対象にしているタブ（#1734）。
+    ///
+    /// **破壊的な項目（他 / 左 / 右を閉じる）の基準を目に見えるようにするためだけにある。**
+    /// メニューは押したタブを対象に取るが、選択もアクティブ化もしない設計なので、これが
+    /// 無いと「どのタブを基準に閉じようとしているか」を確かめる手段が画面上に 1 つも無い
+    /// ——ポインタの hover はポップアップがキャプチャを取った時点で消える。
+    ///
+    /// 立てるのはメニューを開く直前、倒すのは閉じた直後（[`MainWindowActions`] の 1 往復）。
+    /// 選択とは別の状態にしてあるのは、表に出ているタブを動かさないため。
+    ///
+    /// [`MainWindowActions`]: crate::presentation::windows::main_window_actions::MainWindowActions
+    pub(crate) menu_target: Option<usize>,
     /// スピナーのコマ番号（#679）。`WM_TIMER` ごとに 1 増える。剰余は
     /// [`spinner::arc_start_degrees`](super::spinner::arc_start_degrees) が畳む。
     pub(crate) spinner_phase: u32,
@@ -160,6 +172,7 @@ impl Default for TabState {
             drag_switch_timer: false,
             drag_hover_pt: POINT::default(),
             pressed_new_tab: false,
+            menu_target: None,
             spinner_phase: 0,
             spinner_timer: false,
             font: HFONT::default(),

@@ -160,6 +160,22 @@ pub enum AppMessage {
         pane_index: usize,
         tab_index: usize,
     },
+    /// タブの右クリックメニュー（#1734）で選ばれた、**押したタブを対象に取る**操作。
+    ///
+    /// `WM_COMMAND` へ流さないのは id しか運べないため——受信側は対象を自分で決めるしかなく、
+    /// [`tab_ops`] の既存の入口はどれも「アクティブタブ」を基準に取る。押したタブが
+    /// アクティブとは限らないので、それでは利用者が指していないタブの隣が閉じる（#1440 の
+    /// ユーザーコマンドで塞いだのと同型の穴）。基準はここで運ぶ。
+    ///
+    /// メニューの「新しいタブ」「タブを閉じる」は [`NewTab`](Self::NewTab) /
+    /// [`CloseTab`](Self::CloseTab) が既に同じ対象を運ぶのでそちらへ合流する。
+    ///
+    /// [`tab_ops`]: crate::presentation::keyboard::tab_ops
+    TabMenuCommand {
+        pane_index: usize,
+        tab_index: usize,
+        action: TabMenuAction,
+    },
     /// タブバー右端の新規タブ(+)ボタンが押された（#679）。開く場所は押されたバーのペインの
     /// カレントパスで、`Ctrl+Insert`（[`tab_ops::open_new_tab`]）と同じ経路へ合流する。
     ///
@@ -389,6 +405,19 @@ pub struct UserNotification {
     /// `AppError` を持たない通知はトーストで済ませてよいかの判断材料が無いので、出し方を
     /// 変えずに投函だけを挟む。
     pub severity: Option<crate::domain::error::ErrorSeverity>,
+}
+
+/// [`AppMessage::TabMenuCommand`] が運ぶ操作（#1734）。基準タブは同メッセージが別に運ぶ。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TabMenuAction {
+    /// そのタブと同じ場所を新しいタブで開く（[`tab_ops::duplicate_tab`]）。
+    ///
+    /// [`tab_ops::duplicate_tab`]: crate::presentation::keyboard::tab_ops::duplicate_tab
+    Duplicate,
+    /// そのタブを基準に、範囲でまとめて閉じる（[`tab_ops::close_tabs_in_range`]）。
+    ///
+    /// [`tab_ops::close_tabs_in_range`]: crate::presentation::keyboard::tab_ops::close_tabs_in_range
+    Close(crate::presentation::keyboard::tab_ops::CloseRange),
 }
 
 /// [`AppMessage::ShowPopupMenu`] で開けるポップアップ（#1725）。

@@ -89,13 +89,31 @@ dispatch_commands! {
         unsafe { crate::presentation::keyboard::tab_ops::duplicate_active_tab(state, window) };
     }
     menu::IDM_TAB_CLOSE_OTHERS => {
-        unsafe { crate::presentation::keyboard::tab_ops::close_other_tabs(state, window) };
+        unsafe {
+            crate::presentation::keyboard::tab_ops::close_tabs_around_active(
+                state,
+                window,
+                crate::presentation::keyboard::tab_ops::CloseRange::Others,
+            )
+        };
     }
     menu::IDM_TAB_CLOSE_LEFT => {
-        unsafe { crate::presentation::keyboard::tab_ops::close_left_tabs(state, window) };
+        unsafe {
+            crate::presentation::keyboard::tab_ops::close_tabs_around_active(
+                state,
+                window,
+                crate::presentation::keyboard::tab_ops::CloseRange::Left,
+            )
+        };
     }
     menu::IDM_TAB_CLOSE_RIGHT => {
-        unsafe { crate::presentation::keyboard::tab_ops::close_right_tabs(state, window) };
+        unsafe {
+            crate::presentation::keyboard::tab_ops::close_tabs_around_active(
+                state,
+                window,
+                crate::presentation::keyboard::tab_ops::CloseRange::Right,
+            )
+        };
     }
     menu::IDM_TAB_MOVE_LEFT => {
         crate::presentation::keyboard::tab_ops::move_active_tab(state, false);

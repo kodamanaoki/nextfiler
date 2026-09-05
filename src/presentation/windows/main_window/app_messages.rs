@@ -477,6 +477,25 @@ pub unsafe fn handle(
                 pane_index,
                 tab_index,
             } => on_tab_selected(hwnd, state_ptr, pane_index, tab_index),
+            AppMessage::TabMenuCommand {
+                pane_index,
+                tab_index,
+                action,
+            } => {
+                if !state_ptr.is_null() {
+                    use crate::presentation::keyboard::tab_ops;
+                    use crate::presentation::windows::main_window::app_message::TabMenuAction;
+                    let state = unsafe { &mut *state_ptr };
+                    match action {
+                        TabMenuAction::Duplicate => unsafe {
+                            tab_ops::duplicate_tab(state, hwnd, pane_index, tab_index);
+                        },
+                        TabMenuAction::Close(range) => unsafe {
+                            tab_ops::close_tabs_in_range(state, hwnd, pane_index, tab_index, range);
+                        },
+                    }
+                }
+            }
             AppMessage::NewTab { pane_index } => {
                 if !state_ptr.is_null() {
                     unsafe {
