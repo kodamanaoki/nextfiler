@@ -335,6 +335,18 @@ unsafe fn draw_icon(hdc: HDC, icon_index: i32, rect: Rect) {
 }
 
 /// 1 行テキスト。フォントが未設定（`HFONT` が無効）のときは既定フォントで描く。
+///
+/// ここを通る文字列には**ファイル名・フォルダー名が混ざる**（最近のファイルのカード見出しと
+/// その所在、ドライブのラベル）ので、双方向制御文字を `<U+202E>` の綴りへ開いてから描く
+/// （#1987）。ホーム画面のカードは 1 クリックでシェルの実行経路へ直行する面なのに一覧の
+/// 警告色（#1372）が乗らないため、開かないとここだけ対策が無い状態になる。
+///
+/// **呼び出し側ではなくこの関数で開く**のは、ここがホーム画面で文字を出す唯一の口だから。
+/// カードの種類が増えても素の名前が漏れる枝は作れない。ローカライズ済みの見出し
+/// （`home-empty` 等）も通るが、そちらは制御文字を含まないので借用のまま素通りする。
+///
+/// `HomeCard::title` そのものは書き換えない——`ActivatedCard::name` としてファイルの実行経路の
+/// 拡張子判定に使われるため（`ItemRoles::name` と同じ罠）。
 unsafe fn draw_text(
     hdc: HDC,
     font: HFONT,
@@ -349,7 +361,9 @@ unsafe fn draw_text(
     unsafe {
         let old_font = (!font.is_invalid()).then(|| SelectObject(hdc, font.into()));
         SetTextColor(hdc, color);
-        let mut wide: Vec<u16> = text.encode_utf16().collect();
+        let mut wide: Vec<u16> = crate::domain::suspicious_name::display_safe(text)
+            .encode_utf16()
+            .collect();
         let mut r = rect;
         let _ = DrawTextW(hdc, &mut wide, &mut r, format);
         if let Some(old) = old_font {

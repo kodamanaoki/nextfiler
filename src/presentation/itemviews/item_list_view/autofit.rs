@@ -432,8 +432,10 @@ fn collect_candidates(
             let stable_id = model.stable_id(row);
             for (column, list) in cols.iter().zip(lists.iter_mut()) {
                 let Some(column) = *column else { continue };
+                // 名前列はここで既に無害化済み（#1987）。描く側と同じ綴りを測らないと、
+                // 広がった `<U+202E>` のぶん列幅が足りず末尾が「…」に食われる。
                 list.offer(
-                    super::effective_cell_text(&state.cell_overrides, stable_id, column, &roles),
+                    &super::effective_cell_text(&state.cell_overrides, stable_id, column, &roles),
                     guess,
                 );
             }

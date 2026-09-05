@@ -362,6 +362,20 @@ impl DialogHandler for DialogState {
     }
 }
 
+/// ダイアログが抱える表示用の名前（#1987）。双方向制御文字は `<U+202E>` の綴りへ開く。
+///
+/// [`DialogState::items`] は見出しの `{$name}` と一覧のリストボックスの**両方**の材料なので、
+/// 抱える前に 1 回通す。ここは**消す物を確かめる最後の画面**で、`photo\u{202E}gnp.exe` が
+/// `photoexe.png` に見えたまま「はい」を押させてはいけない。
+///
+/// 削除そのものが引くのは呼び出し元が持つ実パスで、この文字列ではない。
+fn display_items(items: &[String]) -> Vec<String> {
+    items
+        .iter()
+        .map(|name| crate::domain::suspicious_name::display_safe(name).into_owned())
+        .collect()
+}
+
 impl DeleteConfirmDialog {
     pub fn new(parent: HWND) -> Self {
         Self { parent }
@@ -380,7 +394,7 @@ impl DeleteConfirmDialog {
 
         let state = Rc::new(RefCell::new(DialogState {
             result: false,
-            items: items.to_vec(),
+            items: display_items(items),
             permanent,
             h_font,
             owned_font: None,
@@ -429,5 +443,21 @@ impl DeleteConfirmDialog {
 
         let state = unsafe { Rc::from_raw(state_ptr) };
         state.borrow().result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::display_items;
+
+    /// #1987: 消す物を確かめる画面で双方向制御文字を開く。
+    ///
+    /// [`DialogState::items`] は 1 件のときの見出しの `{$name}` と、複数件のときの
+    /// リストボックスの**両方**の材料。抱える前に 1 回通してあるので、どちらの経路でも
+    /// 同じ綴りが出る。
+    #[test]
+    fn the_names_shown_before_deleting_open_bidi_controls() {
+        let shown = display_items(&["photo\u{202E}gnp.exe".to_string(), "notes.txt".to_string()]);
+        assert_eq!(shown, vec!["photo<U+202E>gnp.exe", "notes.txt"]);
     }
 }

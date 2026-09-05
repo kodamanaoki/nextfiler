@@ -1445,7 +1445,7 @@ fn draw_rows(
                         // 名前だけ拡張子別色（#865）で描き、他の列のために既定色へ戻す。
                         // 戻し忘れると以降の列も色付きになり「名前列だけ」が崩れる。
                         SetTextColor(hdc, name_text);
-                        draw_name_text(hdc, state, &roles.name, geom.text, roles.is_dir);
+                        draw_name_text(hdc, state, &display_name(&roles), geom.text, roles.is_dir);
                         SetTextColor(hdc, cell_text);
                     }
                 } else {
@@ -1459,7 +1459,7 @@ fn draw_rows(
                     // それ以外は行データから引く。キーはアイコンと同じ安定 ID（source index）。
                     draw_text(
                         hdc,
-                        effective_cell_text(
+                        &effective_cell_text(
                             &state.cell_overrides,
                             model.stable_id(index),
                             spec.column,
@@ -1701,17 +1701,18 @@ fn draw_grid_cell(
         SetTextColor(hdc, label_color);
         // 名前列と同じ規則で拡張子を残す（#1554）。矩形はインラインリネーム（#899）の `EDIT` と
         // 共有しているので動かさず、詰めるのは文字列だけ。
+        let label = display_name(roles);
         let fitted = fit_name_cached(
             state,
             hdc,
-            &roles.name,
+            &label,
             label_rect.right - label_rect.left,
             roles.is_dir,
         );
         let mut r = label_rect;
         crate::presentation::text_draw::draw_text(
             hdc,
-            fitted.as_deref().unwrap_or(&roles.name),
+            fitted.as_deref().unwrap_or(&label),
             &mut r,
             grid_label_format(),
         );

@@ -666,13 +666,80 @@ archive = "#7A3E9D"
   `RowDecorators::into_vec` の並びに埋もれ、並べ替えた瞬間に警告が静かに消える。
 - 警告色が読めない綴りだったときは**既定色へ倒し、警告そのものは出し続ける**（設定の書き損じで
   安全機能が黙るのを避ける）。ハイコントラスト中に出さないのは色分けと同じ。
-- 表示そのものの無害化（制御文字を除去して描く）は本 Issue の範囲外。`ItemRoles::name` は
-  インラインリネームの原本・即時フィルターの照合対象でもあるため、別途検討する。
+#### 双方向制御文字の可視化（#1987）
 
-実装: `src/domain/suspicious_name.rs`（偽装名の判定）・
+3 つの規則のうち**双方向制御文字だけ**は、色を付けるだけでは足りない。色は「この名前は怪しい」と
+伝えるだけで、**欺瞞そのものは画面に残る**——実体 `photo\u{202E}gnp.exe` は警告色が付いたまま
+`photoexe.png` と表示される（PR#1986 の実機検証で確認）。そこで `display_safe`
+（`suspicious_name.rs`）が制御文字を `<U+202E>` の綴りへ開き、**描く直前にだけ**効かせる。
+
+- **除去ではなく可視化**。落とすと表示名と実名が黙って食い違い、見えているとおりに打ち込んだ
+  利用者が存在しないファイルを探すことになる。埋まっているものは埋まっていると見せる。
+- **綴りは符号位置へ統一する**。Unicode の標準略号は `U+202C` が **`PDF`**（Pop Directional
+  Formatting）で、`<RLO>` 形にすると一覧に `photo<PDF>gnp.exe` と出る。拡張子の偽装を伝える
+  表示が別の拡張子を騙るので採らない（`display_safe_does_not_spell_a_control_as_a_file_extension`）。
+- **`ItemRoles::name` は書き換えない**。あれはインラインリネームの原本（`state.inline.original`）・
+  即時フィルターの照合対象・D&D の判定材料を兼ねており、無害化を引き上げると **F2 で開いた名前を
+  そのまま確定した瞬間にファイルが `photo<U+202E>gnp.exe` という別名になる**。
+  `roles_keep_the_real_name_even_when_it_carries_bidi_controls`（`item_model.rs`）と
+  `filter_matches_the_real_name_not_the_displayed_spelling` が門になる。
+- **`text_draw::draw_text` へ一律に仕込まない**。あの共有ラッパーはプレビューペインの**本文**
+  （＝ファイルの中身）も通るため、正当な右横書き文書が `<U+202B>` の散らばった塊になる。
+  加えて `DrawTextW` を直接呼ぶ箇所が別に残っており、あそこは合流点ではない。名前が画面へ出る
+  口を数えて明示的に通す。
+
+| 面 | 通す場所 |
+| --- | --- |
+| 一覧（詳細 / グリッド）・ツリー | `item_list_view::display_name`（`draw_name_text` / グリッドのラベル / `cell_text(NAME)`） |
+| 列幅のオートフィット | `effective_cell_text` 経由で同じ綴りを測る |
+| グループ見出し | `item_list_view::group_header_text`（種別グループのラベルは拡張子そのもの） |
+| 支援技術（MSAA / UIA）の名前 | `accessible::get_accName` / `uia::row` / `uia::cell`（3 つとも画面と同じ綴り） |
+| パンくず・そのフライアウト | `breadcrumb::segment_label` / `flyout_children` / `apply_tag_labels` |
+| タブ | `Tab::get_name` |
+| ホーム画面のカード（最近のファイル・ドライブ） | `home_view::renderer::draw_text`（この画面で文字を出す唯一の口） |
+| インフォチップ | `info_tip::build_content` |
+| プレビューの見出し | `preview_controller::safe_title`（本文は**通さない**） |
+| 上書き確認 / 削除確認 / 転送確認 | `heading_text` / `section_title` / `display_items` / `transfer_confirm_text` |
+
+**ホーム画面は一覧より危うい**。カードは 1 クリックで `ActivatedCard { is_file: true }` →
+シェルの実行経路へ直行するのに、#1372 の警告色は一覧の `RowDecorator` にしか乗っていない。
+`HomeCard::title` そのものを書き換えてはいけないのは `ItemRoles::name` と同型の理由で、
+`ActivatedCard::name` としてファイルの実行経路の拡張子判定に使われる。
+
+**転送確認は名前だけでなく宛先まで壊れる**。`fl!` は `set_use_isolating(false)`（`i18n.rs`）で
+挿入値を FSI/PDI で囲まないため、名前に残った `U+202E` は**続く `dest` の並びまで反転させる**。
+「`photoexe.png` を `…\pmeT\` へ移動しますか」という、名前も行き先も偽の文になる。
+
+##### まだ通していない面
+
+上表が全部ではない。名前を出すが**実行・削除の決め手にならない**補助的な表示は、今回は
+手当てしていない:
+
+- 進捗ダイアログの現在項目（`file_progress_dialog.rs`）・転送レポートの「名前」列
+  （`transfer_report_controller.rs`）
+- プロパティダイアログのキャプション（`property_dialog.rs`）
+- 書庫のパスワード入力・文字コード選択が出す書庫名（`archive_password_dialog.rs` /
+  `archive_encoding_controller.rs`）
+- ファイルタイプサマリー・フォルダー比較・同期プレビューの各一覧
+
+これらを 1 つずつ貼って回るより、**`fl!` に名前を差し込むメッセージそのものを数える**ほうが
+筋が良い。`set_use_isolating(false)` である以上、名前を差し込むどのメッセージでも同じ「文の
+続きまで反転する」が起こるため、`display_safe` を個別に貼るか `fl!` 側で名前用の引数だけ
+分離するかは設計判断になる。ここは別 Issue の範囲とする。
+
+- **描く側と測る側を必ず揃える**。名前列の幅は `effective_cell_text` が集めた文字列を測って
+  決まる（#1829 で全列常時オートフィット）。片方だけ無害化すると、開いたぶん広がった綴りに
+  列幅が足りず**末尾の本当の拡張子が `DT_END_ELLIPSIS` に食われる**。
+  `the_width_measured_matches_the_name_drawn` が門。
+- **編集する面には効かせない**。F2 のインラインリネーム・バッチリネーム・アドレスバー・Omnibar は
+  `EDIT` に実名を載せる。上書き確認のアイコン解決（`SectionSpec::name` → `SHGetFileInfoW`）も
+  実名のまま渡す。
+
+実装: `src/domain/suspicious_name.rs`（偽装名の判定と `display_safe`）・
 `src/domain/file_type_group.rs`（拡張子とグループの対応）・
 `src/presentation/itemviews/file_colors.rs`（色の解決と `RowDecorator`）・
-`src/presentation/windows/window_state/directory_listing_controller.rs`（モデルへの配線）。
+`src/presentation/windows/window_state/directory_listing_controller.rs`（モデルへの配線）・
+上表の各表示面。
 
 ---
 

@@ -182,8 +182,17 @@ fn with_marker(text: String, marker: Option<String>) -> String {
 pub(crate) fn heading_text(conflict: &ConflictInfo) -> String {
     crate::fl!(
         "confirmation-overwrite-message",
-        name = conflict.dest_name().to_string()
+        name = safe_name(conflict.dest_name())
     )
+}
+
+/// 画面に出す名前（#1987）。双方向制御文字は `<U+202E>` の綴りへ開く。
+///
+/// **アイコンを引く [`SectionSpec::name`] には通さない**。あちらは名前を
+/// `SHGetFileInfoW` へ渡して種別アイコンを解決する材料で、綴りを開くと拡張子の前に
+/// 別の文字列が挟まる。ここで開くのは、利用者が**上書きするかを決める文**だけ。
+fn safe_name(name: &str) -> String {
+    crate::domain::suspicious_name::display_safe(name).into_owned()
 }
 
 /// セクションの見出し。名前が畳まれて食い違うときだけ実名を添える（#1186）。
@@ -195,7 +204,7 @@ pub(crate) fn section_title(label: String, name: &str, differ: bool) -> String {
         crate::fl!(
             "confirmation-overwrite-section-named",
             label = label,
-            name = name.to_string()
+            name = safe_name(name)
         )
     } else {
         label
@@ -1154,6 +1163,31 @@ mod tests {
         assert!(!heading.contains("Test.txt"), "{heading}");
         // 実名を取れなかった経路では従来どおり 1 つの名前で尋ねる。
         assert!(heading_text(&ConflictInfo::named("a.txt")).contains("a.txt"));
+    }
+
+    /// #1987: 上書きするかを尋ねる文の中で、双方向制御文字を開く。
+    ///
+    /// ここは利用者が**上書きを許すかどうかを決める最後の画面**で、`photo\u{202E}gnp.exe` が
+    /// 「`photoexe.png` を上書きしますか」と読めてしまうと、色分け（#1372）が一覧で出した
+    /// 警告がここで無効になる。アイコン解決に使う [`SectionSpec::name`] は開かない
+    /// （`SHGetFileInfoW` へ渡す材料なので実名のまま）——両方を 1 つのテストで見る。
+    #[test]
+    fn the_confirmation_text_opens_bidi_controls() {
+        setup();
+        let info = ConflictInfo::named("photo\u{202E}gnp.exe");
+
+        let heading = heading_text(&info);
+        assert!(heading.contains("photo<U+202E>gnp.exe"), "{heading}");
+        assert!(!heading.contains('\u{202E}'), "制御文字が残っている");
+
+        let named = section_title("コピー先".to_string(), "photo\u{202E}gnp.exe", true);
+        assert!(named.contains("photo<U+202E>gnp.exe"), "{named}");
+
+        let specs = section_specs(&info);
+        assert_eq!(
+            specs[0].name, "photo\u{202E}gnp.exe",
+            "アイコン解決に渡す名前まで開いている"
+        );
     }
 
     #[test]

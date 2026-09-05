@@ -19,6 +19,7 @@ use crate::application::item_model::{GroupKey, GroupSpan, IconRef, ItemModel, So
 use crate::application::mark_pattern::MarkPatternSpec;
 use crate::application::roles_updater::ViewportRange;
 use crate::domain::file_system::FileItem;
+use crate::domain::suspicious_name::display_safe;
 use crate::presentation::components::info_tip::{self, InfoTip, TipPalette};
 use crate::presentation::components::specs::{
     DropDestination, DropEffectKind, ListDiff, ListDiffApplied, PendingDrop,
@@ -35,6 +36,7 @@ use crate::presentation::itemviews::selection_manager::{ItemChanges, SelectionMa
 use crate::presentation::motion::{self, FadeClock, HoverFade};
 use crate::presentation::theme::{ColorTokens, Theme, ThemeMode};
 use crate::presentation::windows::window_state::{FileOperationController, WindowState};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Once;
@@ -1290,7 +1292,10 @@ fn group_layout_of(model: &dyn ItemModel) -> Option<GroupLayout> {
 fn group_header_text(span: &GroupSpan) -> String {
     format!(
         "{} {}",
-        span.label,
+        // 見出しも名前由来の文字列（#1987）。頭文字グループは記号バケットへ落ちるので
+        // 制御文字が出ることは無いが、**種別グループのラベルは拡張子そのもの**なので
+        // `a.tx\u{202E}t` のような名前がそのまま見出しへ届く。
+        display_safe(&span.label),
         crate::fl!("group-header-count", count = span.total)
     )
 }
@@ -1482,9 +1487,25 @@ fn column_signature(state: &ViewState) -> u64 {
     })
 }
 
-/// 行データから当該列に表示するテキストを取り出す。列レジストリ（#887）へ委譲する薄いラッパー。
-fn cell_text(column: ColumnId, roles: &crate::application::item_model::ItemRoles) -> &str {
-    columns::cell_text(column, roles)
+/// 画面へ出す名前（#1987）。双方向制御文字だけ `<U+202E>` の綴りへ開く。
+///
+/// 一覧・ツリー・グリッドで名前を出す口はここへ集める。`ItemRoles::name` を**そのまま渡す
+/// のは描かない用途だけ**——インラインリネームの原本（`inline_edit`）・即時フィルターの
+/// 照合（`controller`）・D&D の判定（`dnd`）は実名でなければ動かない。
+///
+/// 列幅のオートフィット（`autofit`）も [`effective_cell_text`] 経由でこれを測る。片方だけ
+/// 無害化すると、広がった綴りに列幅が足りず `DT_END_ELLIPSIS` に食われる。
+pub(super) fn display_name(roles: &crate::application::item_model::ItemRoles) -> Cow<'_, str> {
+    display_safe(&roles.name)
+}
+
+/// 行データから当該列に表示するテキストを取り出す。列レジストリ（#887）へ委譲する薄いラッパーで、
+/// 名前列だけ [`display_name`] を通す。
+fn cell_text(column: ColumnId, roles: &crate::application::item_model::ItemRoles) -> Cow<'_, str> {
+    if column == columns::NAME {
+        return display_name(roles);
+    }
+    Cow::Borrowed(columns::cell_text(column, roles))
 }
 
 /// 1 セルに実際に描くテキスト（#1105 / #39）。**サイドテーブルに値があればそれが勝ち**、
@@ -1503,12 +1524,12 @@ fn effective_cell_text<'a>(
     stable_id: Option<usize>,
     column: ColumnId,
     roles: &'a crate::application::item_model::ItemRoles,
-) -> &'a str {
+) -> Cow<'a, str> {
     if let Some(text) = stable_id.and_then(|k| overrides.get(&(k, column))) {
-        return text.as_str();
+        return Cow::Borrowed(text.as_str());
     }
     if columns::resolved_role(column).is_some() {
-        return "";
+        return Cow::Borrowed("");
     }
     cell_text(column, roles)
 }
@@ -5266,6 +5287,82 @@ mod tests {
         assert_eq!(cell_text(columns::TYPE, &roles), "TXT");
         assert_eq!(cell_text(columns::MODIFIED, &roles), "2026/05/30 12:00");
         assert_eq!(cell_text(columns::LOCATION, &roles), "reports\\2024");
+    }
+
+    /// #1987: 名前列だけ双方向制御文字を開く。他の列は素通り。
+    ///
+    /// 他の列まで通すと「場所」列（検索結果の相対パス）や非同期解決の値まで書き換わる。
+    /// 反転の被害を受けるのは**拡張子を持つ名前**で、そこだけを狙って開く。
+    #[test]
+    fn only_the_name_column_opens_bidi_controls() {
+        let roles = crate::application::item_model::ItemRoles {
+            name: "photo\u{202E}gnp.exe".into(),
+            location_text: "reports\u{202E}\\2024".into(),
+            ..Default::default()
+        };
+        assert_eq!(cell_text(columns::NAME, &roles), "photo<U+202E>gnp.exe");
+        assert_eq!(
+            cell_text(columns::LOCATION, &roles),
+            "reports\u{202E}\\2024"
+        );
+    }
+
+    /// #1987: 描く側（`draw_name_text` / グリッドのラベル）と測る側（`autofit`）が
+    /// **同じ綴り**を見ていること。
+    ///
+    /// 両方とも [`display_name`] を通す形にしてあるが、`effective_cell_text` は列幅の
+    /// オートフィットが 1 周して集める口でもある。ここが素の名前を返すと、開いたぶん広がった
+    /// 文字列に列幅が足りず、名前の末尾——**本当の拡張子**——が `DT_END_ELLIPSIS` に食われる。
+    #[test]
+    fn the_width_measured_matches_the_name_drawn() {
+        let roles = crate::application::item_model::ItemRoles {
+            name: "photo\u{202E}gnp.exe".into(),
+            ..Default::default()
+        };
+        let no_overrides = HashMap::new();
+        let drawn = display_name(&roles);
+        let measured = effective_cell_text(&no_overrides, Some(1), columns::NAME, &roles);
+        assert_eq!(drawn, measured);
+        assert!(drawn.len() > roles.name.len(), "開いたぶん長くなっていない");
+    }
+
+    /// #1987: 無害化するのは**表示だけ**で、`ItemRoles::name` はそのまま残る。
+    ///
+    /// ここが崩れると F2（`inline_edit` は `roles.name` を `EDIT` の初期値と
+    /// `state.inline.original` にする）で開いた名前をそのまま確定した瞬間に、ファイルが
+    /// `photo<U+202E>gnp.exe` という**実在しない綴りの別名**になる。
+    #[test]
+    fn display_name_never_writes_back_into_the_roles() {
+        let roles = crate::application::item_model::ItemRoles {
+            name: "photo\u{202E}gnp.exe".into(),
+            ..Default::default()
+        };
+        let shown = display_name(&roles).into_owned();
+        assert_ne!(shown, roles.name);
+        assert_eq!(roles.name, "photo\u{202E}gnp.exe", "実名が書き換わっている");
+    }
+
+    /// #1987: グループ見出しも名前由来なので開く。
+    ///
+    /// 頭文字グループ（`SortRole::Name`）は制御文字が `is_alphanumeric` に当たらず記号
+    /// バケット（ラベル無し）へ落ちるので出てこないが、**種別グループのラベルは拡張子
+    /// そのもの**で、`a.tx\u{202E}t` のような名前がそのまま見出しへ届く。
+    #[test]
+    fn group_headers_open_bidi_controls() {
+        let span = GroupSpan {
+            key: crate::application::item_model::GroupKey {
+                order: 1,
+                text: String::new(),
+            },
+            label: "tx\u{202E}t".to_string(),
+            total: 1,
+            collapsed: false,
+        };
+        assert!(
+            group_header_text(&span).starts_with("tx<U+202E>t"),
+            "{}",
+            group_header_text(&span)
+        );
     }
 
     #[test]

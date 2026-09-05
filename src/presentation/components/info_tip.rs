@@ -138,7 +138,9 @@ pub fn build_content(roles: &ItemRoles) -> Option<InfoTipContent> {
         return None;
     }
     Some(InfoTipContent {
-        name: roles.name.clone(),
+        // チップは折り返して名前を全部見せる面なので、一覧で切れた尻尾がここで初めて読める。
+        // 一覧と同じ綴りで出す（#1987）。
+        name: crate::domain::suspicious_name::display_safe(&roles.name).into_owned(),
         details,
     })
 }
@@ -706,6 +708,24 @@ mod tests {
             values,
             vec!["テキスト ドキュメント", "1,234", "2026/07/26 10:00"]
         );
+    }
+
+    /// #1987: チップの名前も一覧と同じ綴りで出す。
+    ///
+    /// チップは名前を**折り返して全部見せる**唯一の面で、列幅で切れた尻尾がここで初めて
+    /// 読める。ここだけ素の名前を出すと、「一覧では開いているのにチップでは反転している」
+    /// という一番紛らわしい形になる。
+    #[test]
+    fn the_tip_opens_bidi_controls_in_the_name() {
+        let content = build_content(&roles(
+            "photo\u{202E}gnp.exe",
+            "1,234",
+            "アプリケーション",
+            "2026/07/26 10:00",
+            false,
+        ))
+        .expect("ファイルはチップを出す");
+        assert_eq!(content.name, "photo<U+202E>gnp.exe");
     }
 
     #[test]

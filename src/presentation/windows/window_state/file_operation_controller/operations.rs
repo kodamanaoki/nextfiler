@@ -821,13 +821,19 @@ impl FileOperationController {
         dest: &VirtualPath,
     ) -> (String, String) {
         let dest_label = dest.address_bar_path();
+        // 名前は双方向制御文字を開いてから差し込む（#1987）。`fl!` は
+        // `set_use_isolating(false)` で挿入値を FSI/PDI で囲まないため、名前に残った
+        // `U+202E` は**続く宛先パスの並びまで反転させる**——「`photoexe.png` を `…\pmeT\` へ
+        // 移動しますか」という、名前も行き先も偽の文で「はい」を押させることになる。
+        let safe_name =
+            |s: &TransferSource| crate::domain::suspicious_name::display_safe(&s.name).into_owned();
         if is_move {
             (
                 crate::fl!("confirm-transfer-move-title"),
                 match sources {
                     [only] => crate::fl!(
                         "confirm-transfer-move-one",
-                        name = only.name.as_str(),
+                        name = safe_name(only),
                         dest = dest_label.as_str()
                     ),
                     many => crate::fl!(
@@ -843,7 +849,7 @@ impl FileOperationController {
                 match sources {
                     [only] => crate::fl!(
                         "confirm-transfer-copy-one",
-                        name = only.name.as_str(),
+                        name = safe_name(only),
                         dest = dest_label.as_str()
                     ),
                     many => crate::fl!(
@@ -6339,6 +6345,37 @@ fn volume_of(p: &std::path::Path) -> Option<String> {
 mod tests {
     use super::*;
     use crate::tests::modal_pump::with_modal_pump;
+
+    /// #1987: 転送の確認文で双方向制御文字を開く。
+    ///
+    /// `fl!` は `set_use_isolating(false)`（`i18n.rs`）なので挿入値を FSI/PDI で囲まない。
+    /// 名前に `U+202E` が残ると**その先の宛先パスまで反転して**「`photoexe.png` を `…\pmeT\`
+    /// へ移動しますか」という、名前も行き先も偽の文になる。ここは転送を許すかどうかを
+    /// 決める最後の画面なので、上書き確認・削除確認と同じ扱いにする。
+    #[test]
+    fn the_transfer_confirmation_opens_bidi_controls() {
+        use crate::domain::FileSystem;
+        use crate::tests::mocks::MockFileSystem;
+        use std::sync::Arc;
+
+        // `fl!` は未初期化だとメッセージ ID をそのまま返し、`{$name}` が展開されない
+        // （＝どの綴りが載ったかを検査できない）。既に初期化済みならエラーは無視でよい。
+        let _ = crate::infrastructure::i18n::init(None);
+
+        let fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        let sources = TransferSource::all_from(
+            vec![PathBuf::from("C:\\src\\photo\u{202E}gnp.exe")],
+            vec!["photo\u{202E}gnp.exe".to_string()],
+            &fs,
+        );
+        let (_, message) = FileOperationController::transfer_confirm_text(
+            true,
+            &sources,
+            &VirtualPath::from_string("D:\\dest"),
+        );
+        assert!(message.contains("photo<U+202E>gnp.exe"), "{message}");
+        assert!(!message.contains('\u{202E}'), "制御文字が残っている");
+    }
 
     /// ショートカット生成計画（#882, #590）の一意化。基底名は Explorer 準拠の
     /// 「`<元名> - ショートカット.lnk`」で、**既存の `.lnk`** とも **同一操作内で確定済みの分**
