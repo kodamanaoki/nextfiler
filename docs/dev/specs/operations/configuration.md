@@ -930,12 +930,14 @@ clear_on_go_up = true
 | `debounce_ms` | `Option<u32>` | 変更検知後に追加の変更をまとめる窓（ミリ秒）。未設定は 150。読み出し時に 10〜10000 へクランプ |
 | `max_items` | `Option<usize>` | 表示中フォルダーの項目数がこの数**以上**なら自動更新しない。未設定と `0` は無制限 |
 | `excludes` | `Option<Vec<String>>` | 監視しないパスのワイルドカードパターン。未設定は空 |
+| `on_folder_gone` | `Option<String>` | 表示中のフォルダーが消えたときの動作（`"ancestor"` = 最寄りの既存の祖先へ移動 / `"close-tab"` = そのタブを閉じる）。未設定・未知の値はいずれも `"ancestor"` 扱い |
 
 ```toml
 [watch]
 debounce_ms = 300
 max_items = 200000
 excludes = ['\\unstable-server\share', 'Z:\*']
+on_folder_gone = "close-tab"
 ```
 
 - **一時停止はここにありません。** セッション限りの状態として持ち、保存しません（表示メニューの
@@ -958,11 +960,30 @@ excludes = ['\\unstable-server\share', 'Z:\*']
   書きます。
 - 設定を変えると**監視を張り直します**（`on_settings_changed`）。デバウンス窓は監視スレッドの
   生成時に渡し切りで、除外・閾値も装着時にしか見ないため、張り直さないと次のナビゲーションまで
-  古い方針のまま効き続けます。
+  古い方針のまま効き続けます。`on_folder_gone` だけは張り直しに関係しません（チューニングでは
+  なく動作の選択で、畳むたびに読み直します）。
+- **`on_folder_gone` が変えるのは「どう畳むか」だけで、「いつ畳むか」は変わりません（#1991）。**
+  表示中のフォルダーが消えたら祖先へ移る、という #552 からの動きはそのまま既定で、`"close-tab"`
+  はその行き先をタブのクローズに差し替えます。判定（確かに消えていると分かったときだけ・一時停止中は
+  動かない・列挙中は見送る）は共有したままなので、NAS の切断や認証切れ（`PathPresence::Unknown` ＝
+  在る側）でタブが閉じることはありません。
+- **リムーバブルの取り外しやマップ解除ではタブは閉じません（#661）。** 閉じるのは**フォールバック先の
+  祖先が求まったときだけ**です。ドライブごと消えると表示中フォルダーもその祖先も一緒に `Missing` に
+  なって行き先が求まらず、従来どおり「何もしない」に落ちます。閉じるための条件を別に設けていないので、
+  「一時的な不在」と「恒久的な削除」の線引きが 1 か所（祖先が生き残っているか）で済んでいます。
+- **最後の 1 枚は閉じません。** タブが 1 枚しかないペインでは `tab_ops::close_tabs` が閉じるのを拒む
+  （[タブ](../ui/tab_control.md)の規則）ので、既定と同じく祖先へ移ります。落とし先が枚数によって
+  変わる（ペインを畳む・ホームへ飛ばす）形にはしていません。
+- 閉じたことは**トーストで知らせます**。祖先へ移った場合はアドレスバーとツリーに移動の痕跡が残りますが、
+  タブが消えると画面に何も残らないためです。名前は `display_safe`（#1987）を通してから出します。
+- **引き金は「削除」に限りません。** 判定は `PathPresence::Missing`＝「その名前のものは無い」なので、
+  エクスプローラーでの**名前の変更や別ドライブへの移動**でも同じ扱いになります。設定と通知の文言を
+  「削除されたら」ではなく「なくなったら」にしてあるのはこのためです。
 
 実装: `src/application/watch_tuning.rs`（設定の解決）・
 `src/presentation/windows/window_state/watch_state.rs`（一時停止と解決済みチューニングの保持）・
-`src/presentation/windows/window_state/dir_watcher_controller.rs`（一覧側の装着判定）・
+`src/presentation/windows/window_state/dir_watcher_controller.rs`（一覧側の装着判定と、
+`apply_fallback` ＝消えたときの動作の選択）・
 `src/presentation/windows/window_state/tree_controller.rs`（ツリー側の装着判定）。
 
 ### 1.15 描画効果の手動制御（theme.backdrop / theme.animations）
@@ -2171,7 +2192,7 @@ OK 押下・DPI 変更・コマンドをすべてこのトレイト越しにイ�
 | 開くアプリ (12) | `panel_open.rs` | 説明ラベル + 振り分けのリストボックス + 追加 / 編集 / 削除 / 上 / 下ボタン（1 件の編集は `launch_rule_edit_dialog.rs`） | `open_rules` |
 | ビューアー (13) | `panel_viewer.rs` | 振り分けのリストボックス + 追加 / 編集 / 削除 / 上 / 下ボタン（1 件の編集は `launch_rule_edit_dialog.rs`）+ フォールバックのコマンドエディット + 「参照…」ボタン | `viewer.rules` / `viewer.command` |
 | ユーザーコマンド (14) | `panel_user_commands.rs` | リストボックス + 追加 / 編集 / 削除 / 上 / 下ボタン + 確認回数エディット（`ES_NUMBER`） | `user_commands` / `user_command.confirm_threshold` |
-| 自動更新 (15) | `panel_watch.rs` | 説明ラベル + デバウンス時間エディット（`ES_NUMBER`）+ 項目数閾値エディット（`ES_NUMBER`）+ 除外パスの複数行エディット | `watch.debounce_ms` / `watch.max_items` / `watch.excludes` |
+| 自動更新 (15) | `panel_watch.rs` | 説明ラベル + デバウンス時間エディット（`ES_NUMBER`）+ 項目数閾値エディット（`ES_NUMBER`）+ チェックボックス（フォルダーがなくなったらタブを閉じる, `BS_MULTILINE`）+ 除外パスの複数行エディット | `watch.debounce_ms` / `watch.max_items` / `watch.on_folder_gone` / `watch.excludes` |
 | アイコン (16) | `panel_icons.rs` | 説明ラベル + 取得方法のコンボボックス（通常 / ネットワークのみ簡易 / 常に簡易）+ タイムアウトエディット（`ES_NUMBER`）+ 簡易にする拡張子の複数行エディット | `icons.mode` / `icons.timeout_ms` / `icons.simple_extensions` |
 | migemo (17) | `panel_migemo.rs` | 説明ラベル + チェックボックス（migemo を使う）＋ 辞書パスエディット + 「参照…」ボタン + 読み込み状態ラベル | `migemo.enabled` / `migemo.dict_path` |
 | 外観 (18) | — （`EmptyPanel`） | （子カテゴリの親ノード。専用コントロールなし） | — |

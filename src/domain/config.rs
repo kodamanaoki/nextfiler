@@ -708,6 +708,26 @@ impl AppConfig {
         self.window.new_tab_find_existing.as_deref() == Some(NEW_TAB_FIND_EXISTING_PANE)
     }
 
+    /// 表示中のフォルダーが消えたときに、祖先へ移らずそのタブを閉じるか（#1991）。
+    /// **未設定は無効**＝最寄りの既存の祖先へ移る（#552 からの現行挙動）。`"close-tab"` 以外の値
+    /// （未知の文字列を含む）はすべて既定へ倒す。
+    ///
+    /// **これは「いつ畳むか」を変えない。** 判定（`PathPresence::Missing` だけを消滅とみなす・
+    /// 自動更新の一時停止中は動かない・祖先が全滅なら何もしない）は
+    /// [`DirWatcherController::apply_fallback`] が持ったままで、この設定が選ぶのは**動詞だけ**。
+    /// とくに「祖先が全滅なら何もしない」がそのまま効くので、リムーバブルの取り外しや
+    /// ネットワークドライブのマップ解除（#661）でタブが閉じることはない——祖先まで一緒に
+    /// 消えるとフォールバック先が求まらないためで、閉じるための条件を別に設けていない。
+    ///
+    /// [`DirWatcherController::apply_fallback`]:
+    ///     crate::presentation::windows::window_state::DirWatcherController
+    pub fn closes_tab_when_folder_gone(&self) -> bool {
+        self.watch
+            .as_ref()
+            .and_then(|w| w.on_folder_gone.as_deref())
+            == Some(WATCH_ON_FOLDER_GONE_CLOSE_TAB)
+    }
+
     /// 起動時に開く場所（#1472）。**未設定・未知の値は前回のセッションを復元**＝現行挙動。
     ///
     /// 綴りの解釈をここ 1 か所に閉じてあるので、消費側（`WindowState::new` の起動時ペイン
@@ -2229,9 +2249,14 @@ pub struct FileOperationsConfig {
 
 /// ディレクトリ監視（自動更新）のチューニング（#1375）。`[watch]` セクション。
 ///
-/// 値の解釈（既定値・クランプ・除外パターンの読み方）は
+/// **チューニング**の値の解釈（既定値・クランプ・除外パターンの読み方）は
 /// [`WatchTuning`](crate::application::watch_tuning::WatchTuning) が単独で持つ。ここは生の値を
 /// 運ぶだけで、`None` はすべて「既定＝現行挙動」を意味する。
+///
+/// [`on_folder_gone`](WatchConfig::on_folder_gone) だけはチューニングではなく**動作の選択**なので
+/// `WatchTuning` に載せない（載せると「この設定はチューニングを変える」＝監視の張り直しが要る、
+/// という `WatchState::apply_config` の意味が崩れる）。解釈は
+/// [`AppConfig::closes_tab_when_folder_gone`] が単独で持つ。
 ///
 /// 自動更新の**一時停止**はここに無い。セッション限りの状態として持ち、保存しない——
 /// 保存すると、止めたまま再起動した利用者に一覧が黙って古いまま出続ける。
@@ -2249,7 +2274,21 @@ pub struct WatchConfig {
     /// フォルダー自身と配下すべてが対象外になる。不安定な SMB サーバー等を丸ごと外す用途。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub excludes: Option<Vec<String>>,
+    /// 表示中のフォルダーが**確かに消えた**と分かったときの動作（#1991）。
+    /// `"ancestor"`（最寄りの既存の祖先へ移動・既定＝現行挙動）か `"close-tab"`（そのタブを
+    /// 閉じる）。読み取りは [`AppConfig::closes_tab_when_folder_gone`] を使う。
+    ///
+    /// `new_tab_location` と同じく enum ではなく文字列で持つ（未知の値で config 全体が既定へ
+    /// 落ちるのを避けるため）。真偽値にしないのは、これが「機能の on/off」ではなく**2 つの動作の
+    /// 二択**だからで、第 3 の落とし先を後から足す余地も残る。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_folder_gone: Option<String>,
 }
+
+/// [`WatchConfig::on_folder_gone`] の値: 最寄りの既存の祖先へ移動する（既定・現行挙動、#552）。
+pub const WATCH_ON_FOLDER_GONE_ANCESTOR: &str = "ancestor";
+/// [`WatchConfig::on_folder_gone`] の値: そのフォルダーを表示していたタブを閉じる（#1991）。
+pub const WATCH_ON_FOLDER_GONE_CLOSE_TAB: &str = "close-tab";
 
 /// アイコン取得の応答性チューニング（#1374）。`[icons]` セクション。
 ///
@@ -2697,6 +2736,76 @@ new_tab_find_existing = "{value}"
             );
             // 未知の値でも他のキーは生きている（全体フォールバックしていない）。
             assert_eq!(loaded.window.width, 1024);
+        }
+    }
+
+    /// 表示中フォルダーが消えたときの動作（#1991）。既定は祖先へ移る＝#552 からの現行挙動で、
+    /// `"close-tab"` のときだけタブを閉じる。
+    #[test]
+    fn test_closes_tab_when_folder_gone_defaults_to_false() {
+        assert!(!AppConfig::default().closes_tab_when_folder_gone());
+        // `[watch]` セクションごと無い旧 config も既定側。
+        assert!(
+            !AppConfig {
+                watch: Some(WatchConfig::default()),
+                ..Default::default()
+            }
+            .closes_tab_when_folder_gone(),
+            "セクションはあるがキーが無い config も既定側"
+        );
+
+        let config = AppConfig {
+            watch: Some(WatchConfig {
+                on_folder_gone: Some(WATCH_ON_FOLDER_GONE_CLOSE_TAB.to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(config.closes_tab_when_folder_gone());
+        // TOML 往復で設定が保たれる（再起動後も効く）。
+        assert!(roundtrip(config).closes_tab_when_folder_gone());
+    }
+
+    /// 明示された `"ancestor"` と、未知の値はどちらも既定（祖先へ移る）へ倒す（#1991）。
+    /// 未知の値で config 全体がデフォルトへ落ちないことも併せて確かめる（#1712 と同型）。
+    #[test]
+    fn test_on_folder_gone_unknown_value_falls_back_to_ancestor() {
+        for value in [
+            WATCH_ON_FOLDER_GONE_ANCESTOR,
+            "Close-Tab",
+            "close_tab",
+            "true",
+            "",
+        ] {
+            let toml_str = format!(
+                r#"
+[window]
+x = 100
+y = 100
+width = 1024
+height = 768
+is_maximized = false
+is_dual_pane = false
+show_tree_view = true
+
+[watch]
+debounce_ms = 300
+on_folder_gone = "{value}"
+"#
+            );
+            let loaded: AppConfig =
+                toml::from_str(&toml_str).unwrap_or_else(|e| panic!("{value:?} should parse: {e}"));
+            assert!(
+                !loaded.closes_tab_when_folder_gone(),
+                "{value:?} should fall back to moving to the nearest ancestor"
+            );
+            // 未知の値でも他のキーは生きている（全体フォールバックしていない）。
+            assert_eq!(loaded.window.width, 1024);
+            assert_eq!(
+                loaded.watch.as_ref().and_then(|w| w.debounce_ms),
+                Some(300),
+                "同じ `[watch]` の他のキーも生きている"
+            );
         }
     }
 

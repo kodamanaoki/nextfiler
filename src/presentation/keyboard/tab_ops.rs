@@ -356,6 +356,11 @@ pub unsafe fn close_active_tab(state: &mut WindowState, window: HWND) {
 ///   規則）。どれを残すかをここで勝手に選ぶより、呼び出し側の指定が誤りだと分かる形にする。
 /// - **切替の後始末はアクティブタブを閉じたときだけ走る。** 閉じたのが非アクティブのタブだけ
 ///   なら見えている場所は変わっていないので、再列挙も監視の張り替えも要らない。
+/// - **フォーカスの復元はアクティブ**ペイン**を触ったときだけ。** [`LayoutController`] の復元先は
+///   常に `active_pane_index()` で、`pane_index` を見ない。コマンド由来の 4 つの入口は必ず
+///   アクティブペインを渡すので違いが出ないが、#1991 の自動クローズは**背景ペインに対しても
+///   呼ばれる**——そこで無条件に復元すると、隣のペインで F2 のその場リネームやアドレスバーへ
+///   入力している最中に、他マシンの削除がフォーカスを奪う。
 ///
 /// [`PaneLifecycleController::close_tab`]:
 ///     crate::presentation::windows::window_state::PaneLifecycleController::close_tab
@@ -435,7 +440,11 @@ pub unsafe fn close_tabs(
         // タブクローズでアクティブタブの URL が変わるため、全 Panel へ通知する。
         PanelHost::url_changed(state, window);
         // Restore focus to the list view in the newly active tab
-        LayoutController::restore_active_pane_focus(state);
+        // 触ったのがアクティブペインのときだけ（上の規約 4 つ目）。背景ペインのタブが閉じても
+        // 手元のフォーカスは動かさない。
+        if pane_index == state.ui.pane_manager.active_pane_index() {
+            LayoutController::restore_active_pane_focus(state);
+        }
     }
     // レイアウトだけは枚数が変われば必ず要る（タブ帯の幅配分と + ボタンの位置が動く）。
     trigger_layout(window, state);
@@ -1202,6 +1211,72 @@ mod tests {
         let before = tab_paths(&single);
         unsafe { close_other_tabs(&mut single, null_hwnd()) };
         assert_eq!(tab_paths(&single), before, "1 枚しかなければ閉じない");
+    }
+
+    /// **背景ペインのタブを閉じてもフォーカスは動かさない** (#1991)。
+    ///
+    /// [`LayoutController::restore_active_pane_focus`] の行き先は常に `active_pane_index()` で、
+    /// [`close_tabs`] に渡した `pane_index` を見ない。コマンド由来の 4 つの入口は必ずアクティブ
+    /// ペインを渡すので違いが出ないが、#1991 の自動クローズは背景ペインに対しても呼ばれる。
+    ///
+    /// **対照を置く**——同じ手順をアクティブペインへ向ければフォーカスは復元される。片側だけ見ると
+    /// 「そもそも復元が消えた」変異でも緑になる。
+    ///
+    /// [`LayoutController::restore_active_pane_focus`]:
+    ///     crate::presentation::windows::window_state::LayoutController::restore_active_pane_focus
+    #[test]
+    fn closing_a_tab_in_a_background_pane_does_not_move_focus() {
+        use crate::presentation::windows::window_state::pane_test_support::push_second_pane;
+        use crate::tests::mocks::MockListView;
+
+        /// 両ペインに一覧を据え、`target_pane` の 2 枚目のタブを閉じたときに
+        /// **ペイン 0 の一覧が `set_focus` を受けたか**を返す。
+        fn focus_restored_when_closing_in(target_pane: usize) -> bool {
+            use crate::presentation::windows::window_state::pane_test_support::create_test_state;
+
+            let mut state = create_test_state();
+            push_second_pane(&mut state);
+            state.ui.pane_manager.set_active_pane_index(0);
+
+            // **ペイン 0 は全タブに一覧を据えて、全部を観測する。** 復元先はそのとき
+            // アクティブなタブの一覧で、それは閉じる対象によって変わる——閉じたのがペイン 0 の
+            // 2 枚目なら残った 1 枚目が、背景ペインを閉じたならペイン 0 の 2 枚目が行き先になる。
+            // 片方だけ据えると、対照側が「一覧が無いので呼ばれなかった」で緑になる。
+            let mut watched = Vec::new();
+            for pane_index in [0, 1] {
+                let pane = &mut state.ui.pane_manager.panes[pane_index];
+                pane.add_tab(vpath("D:\\one"));
+                pane.switch_tab(1);
+                for tab_index in 0..pane.tabs.len() {
+                    let lv = MockListView::new();
+                    if pane_index == 0 {
+                        watched.push(lv.calls.clone());
+                    }
+                    pane.tabs[tab_index].list_view = Some(Box::new(lv));
+                }
+            }
+            assert_eq!(watched.len(), 2, "前提: ペイン 0 の 2 枚とも観測する");
+
+            // 閉じるのは対象ペインのアクティブタブ（＝切替の後始末が走る枝）。
+            let active = state.ui.pane_manager.panes[target_pane].active_tab_index;
+            assert!(
+                unsafe { close_tabs(&mut state, null_hwnd(), target_pane, &[active]) },
+                "前提: 2 枚あるので 1 枚は閉じられる"
+            );
+
+            watched
+                .iter()
+                .any(|calls| calls.lock().unwrap().iter().any(|c| c == "set_focus"))
+        }
+
+        assert!(
+            !focus_restored_when_closing_in(1),
+            "背景ペイン（1）のタブを閉じても、アクティブペイン（0）へフォーカスを移さない"
+        );
+        assert!(
+            focus_restored_when_closing_in(0),
+            "対照: アクティブペイン自身のタブを閉じたときは従来どおり復元する"
+        );
     }
 
     /// [`close_tabs`] の正規化。範囲外は落とし、重複は 1 回だけ数え、**全部を指定されたら
