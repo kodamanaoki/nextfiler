@@ -48,6 +48,14 @@ pub struct TreeViewState {
     /// - 古い completion の破棄: 受信側は `completion.job_id == self[node]` の場合のみ
     ///   ツリーを更新し、不一致 (キャンセル済み/上書き済み) なら payload を破棄する。
     pub in_flight_expansions: HashMap<NodeHandle, JobId>,
+    /// 起動時に開き直す予定のフォルダーノード（#1456）。**浅い順**で、
+    /// [`TreeController::apply_pending_expansions`](super::TreeController::apply_pending_expansions)
+    /// が 1 件ずつ消化する。
+    ///
+    /// 保存側（config の `window.expanded_tree_nodes`）が**ローカルの実パスだけ**に絞るのと
+    /// 同じ条件で、積む側でも絞る。手で config へクラウドのパスを書かれても、アプリを開いた
+    /// だけで OAuth のリフレッシュや SFTP の接続が走らないようにするため。
+    pub pending_expansions: Vec<VirtualPath>,
     /// SharePoint ログイン後に登録するサイト (url, label)
     pub pending_sharepoint_site: Option<(String, String)>,
     /// OneDrive ログイン後にナビゲートする種別

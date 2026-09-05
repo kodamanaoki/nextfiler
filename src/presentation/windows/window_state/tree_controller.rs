@@ -298,6 +298,10 @@ impl TreeController {
             }
         }
 
+        // 起動時に復元する展開（#1456）。起動直後の初回同期がそのまま最初の一押しになる。
+        // 後始末（監視の張り替えとロール解決の投入）は下の 2 行が兼ねるので、ここでは呼ばない。
+        Self::apply_pending_expansions(state, hwnd);
+
         // ツリーのローカルディレクトリ監視 (#537) を現在の展開状態へ追従させる。
         Self::reconcile_tree_watchers(state, hwnd);
 
@@ -327,6 +331,172 @@ impl TreeController {
                     && !tv.is_node_expanded(node))
                 .then_some(root_path)
             })
+            .collect()
+    }
+
+    /// config へ保存する展開ノードの上限（#1456）。
+    ///
+    /// 深い階層を開いて回ると際限なく増える。復元では 1 件ごとにディレクトリ列挙が走るので、
+    /// 起動時の仕事量を頭打ちにする。切り落とすのは**深い側**——浅い順に並べてから truncate
+    /// するので、残った枝の祖先は必ず一緒に残る（祖先を失った枝は開き直せない）。
+    pub const MAX_PERSISTED_EXPANDED_NODES: usize = 200;
+
+    /// 現在**展開中**のフォルダーノードのパス一覧を、ツリーの実状態から収集する
+    /// （#1456。config 永続化用で `LayoutController::save_config` から呼ぶ）。
+    ///
+    /// [`Self::collect_collapsed_sections`] と同じく、展開状態の単一ソースはツリーモデル側なので
+    /// 別途フラグを持たずここで毎回引き直す。
+    ///
+    /// 述語は監視対象の収集（[`Self::watchable_tree_nodes`]）と同じ **「可視ツリー上にあり、かつ
+    /// 展開中」**。`is_node_expanded` だけだと畳んだ親の下に残っている展開フラグまで拾い、画面で
+    /// 見えていた形とずれる（親を畳んで終了したのに、次回起動でその中身が開く）。
+    ///
+    /// 対象は**ローカルの絶対パスだけ**。クラウド・接続型 FS・書庫を載せると、次回はアプリを
+    /// 開いただけで OAuth のリフレッシュや SFTP の接続が走る。セクション見出しの疑似ルート
+    /// （`drives://` 等）も `is_absolute()` が false なのでここで落ちる——そちらの状態は
+    /// [`Self::collect_collapsed_sections`] が別に持っており、同じ状態を 2 か所で管理しない。
+    pub fn collect_expanded_nodes(state: &WindowState) -> Vec<String> {
+        let Some(tv) = state.ui.tree_view_state.view.as_ref() else {
+            return Vec::new();
+        };
+        let mut rows: Vec<(usize, String)> = state
+            .ui
+            .tree_view_state
+            .item_map
+            .iter()
+            .filter(|(node, _)| tv.is_node_visible(**node) && tv.is_node_expanded(**node))
+            .filter_map(|(_, vpath)| {
+                let path = vpath.as_physical_path()?;
+                path.is_absolute().then(|| {
+                    (
+                        path.components().count(),
+                        path.to_string_lossy().into_owned(),
+                    )
+                })
+            })
+            .collect();
+        // 浅い順。同じ深さはパス順で決定化する——`item_map` は HashMap で走査順が実行ごとに
+        // 変わるため、並べないと何も操作していなくても保存のたびに config へ差分が出る。
+        rows.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        rows.truncate(Self::MAX_PERSISTED_EXPANDED_NODES);
+        rows.into_iter().map(|(_, path)| path).collect()
+    }
+
+    /// 起動時に復元する展開（#1456）を進める。ノードを 1 つでも開いたら `true`。
+    ///
+    /// 呼ぶのは「ツリーの形が変わった」2 つの合流点——[`Self::sync_tree_to_current`] の末尾
+    /// （起動直後の初回同期がそのまま最初の一押しになる）と、
+    /// [`Self::handle_tree_children_loaded`]（子が着いて次の段へ進めるようになった時）。
+    ///
+    /// プログラム的な展開は `ILVN_EXPAND_NEEDED` を飛ばさないので、**子のロードは自分で投げる**
+    /// （祖先チェーンを開く [`Self::sync_tree_to_current`] と同じ事情）。
+    ///
+    /// # 1 呼び出し 1 巡でよい理由
+    ///
+    /// `item_map` は**展開状態と無関係に**ツリー上の全ノードを持つ。だから「今ツリーに居る」
+    /// 待ち行列の項目はこの 1 巡で全部片づき、残るのは本当に子のロードを待つものだけになる。
+    /// 巡を重ねても新しく解決できるものは増えない（ロードの投入は下で後回しにしており、
+    /// 完了は非同期でこの呼び出しの中には返ってこない）。
+    ///
+    /// # 停止条件
+    ///
+    /// タイマーも回数上限も持たない。待ち行列の 1 件は毎回かならず次のどれかへ落ちる:
+    ///
+    /// - ノードが見つかった → 開いて待ち行列から外す
+    /// - 親がロード済みなのに子が居ない → **消えたフォルダー**として捨てる
+    /// - 親が未ロード → 子を取りに行かせて待つ（完了通知でここへ戻る）
+    /// - 親がツリーにも無い → その親自身がまだ待ち行列にいるなら待つ。いないなら辿り着けないので捨てる
+    pub fn apply_pending_expansions(state: &mut WindowState, hwnd: HWND) -> bool {
+        if state.ui.tree_view_state.pending_expansions.is_empty()
+            || state.ui.tree_view_state.view.is_none()
+        {
+            return false;
+        }
+        let pending = std::mem::take(&mut state.ui.tree_view_state.pending_expansions);
+        // 「その親自身がまだ待ち行列にいるか」を引く集合。走査の前に 1 度だけ作る。
+        let waiting: std::collections::HashSet<PathBuf> = pending
+            .iter()
+            .filter_map(|vp| vp.as_physical_path().cloned())
+            .collect();
+        // `is_none()` は上で弾いてある。`pending` を取り出す `&mut` より後でないと借用が重なる。
+        let Some(tv) = state.ui.tree_view_state.view.as_ref() else {
+            return false;
+        };
+
+        let mut expanded_any = false;
+        let mut keep: Vec<VirtualPath> = Vec::new();
+        // ロードは投げずに溜めるだけにする。`load_tree_children` は `&mut WindowState` を取るので、
+        // `item_map` とビューを見ている最中には呼べない。
+        let mut loads: Vec<(NodeHandle, PathBuf)> = Vec::new();
+
+        for target in pending {
+            let Some(path) = target.as_physical_path().cloned() else {
+                continue;
+            };
+            let nodes = Self::tree_nodes_for_vpath(state, &target);
+            if !nodes.is_empty() {
+                for node in nodes {
+                    if !tv.is_node_expanded(node) {
+                        tv.expand_node(node);
+                        expanded_any = true;
+                    }
+                    if !tv.is_node_loaded(node) {
+                        loads.push((node, path.clone()));
+                    }
+                }
+                continue;
+            }
+            let Some(parent_path) = path.parent().map(|p| p.to_path_buf()) else {
+                continue;
+            };
+            let parent_nodes =
+                Self::tree_nodes_for_vpath(state, &VirtualPath::Physical(parent_path.clone()));
+            if parent_nodes.is_empty() {
+                if waiting.contains(&parent_path) {
+                    keep.push(target);
+                }
+                continue;
+            }
+            let unloaded: Vec<NodeHandle> = parent_nodes
+                .into_iter()
+                .filter(|&node| !tv.is_node_loaded(node))
+                .collect();
+            if unloaded.is_empty() {
+                // 親はロード済み。それでも子が居ない＝そのフォルダーはもう無い。
+                continue;
+            }
+            for node in unloaded {
+                loads.push((node, parent_path.clone()));
+            }
+            keep.push(target);
+        }
+
+        state.ui.tree_view_state.pending_expansions = keep;
+        // 同じノードへ 2 度投げない。`load_tree_children` は投入済みのジョブを cancel して
+        // 差し替えるので、重複して投げると待っているロードを自分で潰す。
+        let mut submitted = std::collections::HashSet::new();
+        for (node, path) in loads {
+            if submitted.insert(node) {
+                Self::load_tree_children(state, hwnd, node, &path, ChildLoad::IfMissing);
+            }
+        }
+        expanded_any
+    }
+
+    /// `vpath` と一致するツリーノードを**すべて**返す。
+    ///
+    /// [`Self::find_tree_item_by_virtual_path`] が 1 件へ決定化するのに対し、こちらは全件返す。
+    /// 同じフォルダーがピン留めセクションと実階層の両方に載ることがあり（#657）、展開の復元は
+    /// どちらも開くのが正しい——片方だけ選ぶと、起動時にどちらが先にツリーへ現れたかで結果が
+    /// 変わる（ピンの子は構築時から居るが、実階層側は非同期のロードを待つ）。
+    fn tree_nodes_for_vpath(state: &WindowState, vpath: &VirtualPath) -> Vec<NodeHandle> {
+        state
+            .ui
+            .tree_view_state
+            .item_map
+            .iter()
+            .filter(|(_, p)| *p == vpath)
+            .map(|(node, _)| *node)
             .collect()
     }
 
@@ -878,6 +1048,13 @@ impl TreeController {
             .is_some()
         {
             Self::sync_tree_with_current_path(state, hwnd);
+        }
+
+        // 子が着いたので、起動時に復元する展開（#1456）を次の段へ進める。開いたときだけ
+        // 後始末する——`reconcile_tree_watchers` は上で 1 度走っており、何も開かなかったのに
+        // 2 度目を走らせる意味はない。
+        if Self::apply_pending_expansions(state, hwnd) {
+            Self::on_tree_expansion_changed(state, hwnd);
         }
     }
 
@@ -3838,6 +4015,293 @@ mod tests {
             collapsed,
             vec![DRIVES_ROOT_PATH.to_string()],
             "折りたたみ中のセクションのみ。展開済みの pinned:// と非セクションの C:\\p は入らない"
+        );
+    }
+
+    // ---- collect_expanded_nodes / apply_pending_expansions (#1456) ---------
+
+    /// 収集されるのは「可視ツリー上にあり、かつ展開中」のローカル絶対パスだけ。
+    ///
+    /// 4 つの除外を 1 本で押さえる: 折りたたみ中・**畳んだ親の下**（不可視だが expanded
+    /// フラグは残る）・セクション見出しの疑似ルート・クラウド。不可視の 1 件を落とすのが
+    /// この述語の要で、`is_node_expanded` だけで拾うと「親を畳んで終了したのに次回起動で
+    /// その中身が開く」になる。
+    #[test]
+    fn collect_expanded_nodes_reports_visible_expanded_local_dirs_only() {
+        use crate::infrastructure::drives_root_filesystem::DRIVES_ROOT_PATH;
+
+        let (mut state, _fs) = create_test_state();
+        let roots = install_view(
+            &mut state,
+            vec![
+                section_root(DRIVES_ROOT_PATH),
+                (VirtualPath::from_string(r"C:\open"), dir_item(r"C:\open")),
+                (VirtualPath::from_string(r"C:\shut"), dir_item(r"C:\shut")),
+                (VirtualPath::from_string(r"C:\outer"), dir_item(r"C:\outer")),
+                (
+                    VirtualPath::from_string("gdrive://cloud-root"),
+                    dir_item("gdrive://cloud-root"),
+                ),
+            ],
+        );
+        // セクション見出しとクラウドルートも「展開中」にしてみせる（それでも収集されない）。
+        expand_and_load(&mut state, roots[0], vec![dir_item(r"C:\")]);
+        expand_and_load(&mut state, roots[1], vec![dir_item(r"C:\open\a")]);
+        expand_and_load(
+            &mut state,
+            roots[4],
+            vec![dir_item("gdrive://cloud-root/a")],
+        );
+        // outer の子 inner を展開してから outer を畳む → inner は expanded のまま不可視になる。
+        let inner = expand_and_load(&mut state, roots[3], vec![dir_item(r"C:\outer\inner")]);
+        expand_and_load(&mut state, inner[0], vec![dir_item(r"C:\outer\inner\x")]);
+        {
+            let tv = state.ui.tree_view_state.view.as_ref().unwrap();
+            tv.collapse_node(roots[3]);
+        }
+
+        let expanded = TreeController::collect_expanded_nodes(&state);
+
+        assert_eq!(
+            expanded,
+            vec![r"C:\open".to_string()],
+            "折りたたみ中の C:\\shut・不可視の C:\\outer\\inner・セクション見出し・クラウドは入らない"
+        );
+    }
+
+    /// 並びは浅い順（同じ深さはパス順）で、上限を超えたぶんは**深い側**が落ちる。
+    ///
+    /// 順序は装飾ではない。復元は祖先から順に開く前提なので、深い枝を先に置いて truncate
+    /// すると祖先を失った枝が残り、その枝は二度と開き直せない。
+    #[test]
+    fn collect_expanded_nodes_orders_shallow_first_and_drops_the_deepest() {
+        let (mut state, _fs) = create_test_state();
+        let roots = install_view(
+            &mut state,
+            vec![
+                (VirtualPath::from_string(r"C:\b"), dir_item(r"C:\b")),
+                (VirtualPath::from_string(r"C:\a"), dir_item(r"C:\a")),
+            ],
+        );
+        let deep = expand_and_load(&mut state, roots[1], vec![dir_item(r"C:\a\deep")]);
+        expand_and_load(&mut state, deep[0], vec![dir_item(r"C:\a\deep\x")]);
+        expand_and_load(&mut state, roots[0], vec![dir_item(r"C:\b\x")]);
+
+        assert_eq!(
+            TreeController::collect_expanded_nodes(&state),
+            vec![
+                r"C:\a".to_string(),
+                r"C:\b".to_string(),
+                r"C:\a\deep".to_string(),
+            ],
+            "深さ 2 の 2 件がパス順で先、深さ 3 が後"
+        );
+    }
+
+    /// 上限 `MAX_PERSISTED_EXPANDED_NODES` で切られる。
+    #[test]
+    fn collect_expanded_nodes_truncates_at_the_cap() {
+        let over = TreeController::MAX_PERSISTED_EXPANDED_NODES + 50;
+        let (mut state, _fs) = create_test_state();
+        let specs: Vec<(VirtualPath, FileItem)> = (0..over)
+            .map(|i| {
+                let path = format!(r"C:\d{i:04}");
+                (VirtualPath::from_string(&path), dir_item(&path))
+            })
+            .collect();
+        let roots = install_view(&mut state, specs);
+        for (i, &root) in roots.iter().enumerate() {
+            expand_and_load(&mut state, root, vec![dir_item(&format!(r"C:\d{i:04}\x"))]);
+        }
+
+        let expanded = TreeController::collect_expanded_nodes(&state);
+
+        assert_eq!(expanded.len(), TreeController::MAX_PERSISTED_EXPANDED_NODES);
+        assert_eq!(expanded.first().map(String::as_str), Some(r"C:\d0000"));
+        assert_eq!(expanded.last().map(String::as_str), Some(r"C:\d0199"));
+    }
+
+    /// ツリーに既に居るノードは、1 回の呼び出しで祖先から末端まで開き切る。
+    ///
+    /// `item_map` は展開状態と無関係に全ノードを持つので、待ち行列は 1 巡で片づく。
+    #[test]
+    fn apply_pending_expansions_opens_the_whole_chain_in_one_call() {
+        let (mut state, _fs) = create_test_state();
+        let roots = install_view(
+            &mut state,
+            vec![(VirtualPath::from_string(r"C:\"), dir_item(r"C:\"))],
+        );
+        let users = expand_and_load(&mut state, roots[0], vec![dir_item(r"C:\Users")]);
+        let foo = expand_and_load(&mut state, users[0], vec![dir_item(r"C:\Users\foo")]);
+        expand_and_load(&mut state, foo[0], vec![dir_item(r"C:\Users\foo\bar")]);
+        // すべて畳んで、復元の初期状態（ノードは在るが未展開）を作る。
+        {
+            let tv = state.ui.tree_view_state.view.as_ref().unwrap();
+            tv.collapse_all_nodes();
+        }
+        state.ui.tree_view_state.pending_expansions = vec![
+            VirtualPath::from_string(r"C:\"),
+            VirtualPath::from_string(r"C:\Users"),
+            VirtualPath::from_string(r"C:\Users\foo"),
+        ];
+
+        let expanded =
+            TreeController::apply_pending_expansions(&mut state, HWND(std::ptr::null_mut()));
+
+        assert!(expanded, "1 つ以上開いたので true");
+        assert!(
+            state.ui.tree_view_state.pending_expansions.is_empty(),
+            "全部片づいたので待ち行列は空"
+        );
+        assert_eq!(
+            TreeController::collect_expanded_nodes(&state),
+            vec![
+                r"C:\".to_string(),
+                r"C:\Users".to_string(),
+                r"C:\Users\foo".to_string(),
+            ],
+        );
+    }
+
+    /// 親が未ロードのうちは待ち行列に残す（子が着いた完了通知でもう一度呼ばれる）。
+    #[test]
+    fn apply_pending_expansions_waits_while_the_parent_is_unloaded() {
+        let (mut state, _fs) = create_test_state();
+        install_view(
+            &mut state,
+            vec![(VirtualPath::from_string(r"C:\"), dir_item(r"C:\"))],
+        );
+        state.ui.tree_view_state.pending_expansions = vec![VirtualPath::from_string(r"C:\Users")];
+
+        let expanded =
+            TreeController::apply_pending_expansions(&mut state, HWND(std::ptr::null_mut()));
+
+        assert!(!expanded, "まだ何も開いていない");
+        assert_eq!(
+            state.ui.tree_view_state.pending_expansions,
+            vec![VirtualPath::from_string(r"C:\Users")],
+            "親 C:\\ が未ロードなので待つ"
+        );
+    }
+
+    /// **停止条件その 1**: 親がロード済みなのに子が居なければ、そのフォルダーはもう無い。
+    ///
+    /// ここで捨てないと、同じ親のロードを投げ直しては待つのを永久に繰り返す。
+    #[test]
+    fn apply_pending_expansions_drops_the_entry_when_the_loaded_parent_has_no_such_child() {
+        let (mut state, _fs) = create_test_state();
+        let roots = install_view(
+            &mut state,
+            vec![(VirtualPath::from_string(r"C:\"), dir_item(r"C:\"))],
+        );
+        // C:\ はロード済み。ただし子は Users だけで、待っている Gone は居ない。
+        expand_and_load(&mut state, roots[0], vec![dir_item(r"C:\Users")]);
+        state.ui.tree_view_state.pending_expansions = vec![VirtualPath::from_string(r"C:\Gone")];
+
+        TreeController::apply_pending_expansions(&mut state, HWND(std::ptr::null_mut()));
+
+        assert!(
+            state.ui.tree_view_state.pending_expansions.is_empty(),
+            "消えたフォルダーは待ち行列から落とす"
+        );
+    }
+
+    /// **停止条件その 2**: 親がツリーにも待ち行列にも無ければ、辿り着けないので捨てる。
+    #[test]
+    fn apply_pending_expansions_drops_the_entry_when_no_ancestor_can_be_reached() {
+        let (mut state, _fs) = create_test_state();
+        install_view(
+            &mut state,
+            vec![(VirtualPath::from_string(r"D:\"), dir_item(r"D:\"))],
+        );
+        state.ui.tree_view_state.pending_expansions =
+            vec![VirtualPath::from_string(r"C:\Users\foo")];
+
+        TreeController::apply_pending_expansions(&mut state, HWND(std::ptr::null_mut()));
+
+        assert!(
+            state.ui.tree_view_state.pending_expansions.is_empty(),
+            "親 C:\\Users はツリーにも待ち行列にも無い"
+        );
+    }
+
+    /// 同じパスのノードが複数あれば**全部**開く。
+    ///
+    /// ピン留めセクションと実階層に同じフォルダーが載ることがあり（#657）、片方だけ選ぶと
+    /// 「起動時にどちらが先にツリーへ現れたか」で結果が変わる（ピンの子は構築時から居るが、
+    /// 実階層側は非同期のロードを待つ）。
+    #[test]
+    fn apply_pending_expansions_opens_every_node_sharing_the_path() {
+        use crate::infrastructure::pinned_root_filesystem::PINNED_ROOT_PATH;
+
+        let (mut state, _fs) = create_test_state();
+        let roots = install_view(
+            &mut state,
+            vec![
+                section_root(PINNED_ROOT_PATH),
+                (VirtualPath::from_string(r"C:\"), dir_item(r"C:\")),
+            ],
+        );
+        // 同じ `C:\work` がピン留め直下と実階層の両方に載る。
+        let pinned = expand_and_load(&mut state, roots[0], vec![dir_item(r"C:\work")]);
+        let real = expand_and_load(&mut state, roots[1], vec![dir_item(r"C:\work")]);
+        for node in [pinned[0], real[0]] {
+            let handles = {
+                let tv = state.ui.tree_view_state.view.as_ref().unwrap();
+                tv.set_children(node, vec![dir_item(r"C:\work\x")])
+            };
+            for h in handles {
+                state
+                    .ui
+                    .tree_view_state
+                    .item_map
+                    .insert(h, VirtualPath::from_string(r"C:\work\x"));
+            }
+        }
+        state.ui.tree_view_state.pending_expansions = vec![VirtualPath::from_string(r"C:\work")];
+
+        TreeController::apply_pending_expansions(&mut state, HWND(std::ptr::null_mut()));
+
+        let tv = state.ui.tree_view_state.view.as_ref().unwrap();
+        assert!(tv.is_node_expanded(pinned[0]), "ピン留め側も開く");
+        assert!(tv.is_node_expanded(real[0]), "実階層側も開く");
+    }
+
+    /// **タブ切替では展開状態を畳まない**（#1456 の前提の回帰止め）。
+    ///
+    /// ツリーはウィンドウに 1 本の共有ビューで、タブ切替が通るツリー側の入口は
+    /// `TreeViewPanel::on_url_changed` → [`TreeController::sync_tree_with_current_path`] だけ。
+    /// ここが祖先を**開く**しかしないことが「切り替えても開いたまま」の根拠なので、別タブの
+    /// パスへ追随させても既存の展開が残ることを固定する。
+    ///
+    /// 実際のタブ切替（`activate_tab` / `on_tab_selected`）は Win32 のウィンドウを要るため
+    /// ここでは駆動しない。押さえているのは切替が呼ぶ**ツリー側の入口**の振る舞い。
+    #[test]
+    fn switching_tabs_does_not_collapse_the_tree() {
+        let (mut state, _fs) = create_test_state();
+        let roots = install_view(
+            &mut state,
+            vec![
+                (VirtualPath::from_string(r"C:\"), dir_item(r"C:\")),
+                (VirtualPath::from_string(r"D:\"), dir_item(r"D:\")),
+            ],
+        );
+        // タブ 1 で C:\work\deep まで開いた状態を作る。
+        let work = expand_and_load(&mut state, roots[0], vec![dir_item(r"C:\work")]);
+        expand_and_load(&mut state, work[0], vec![dir_item(r"C:\work\deep")]);
+        let before = TreeController::collect_expanded_nodes(&state);
+        assert_eq!(before, vec![r"C:\".to_string(), r"C:\work".to_string()]);
+
+        // タブ 2（別ドライブ）を足してアクティブにし、ツリーを追随させる。
+        let pane = &mut state.ui.pane_manager.panes[0];
+        let tab = pane.add_tab(VirtualPath::from_string(r"D:\"));
+        pane.switch_tab(tab);
+        TreeController::sync_tree_with_current_path(&mut state, HWND(std::ptr::null_mut()));
+
+        assert_eq!(
+            TreeController::collect_expanded_nodes(&state),
+            before,
+            "別タブへ切り替えても C:\\ 側の展開はそのまま残る"
         );
     }
 
