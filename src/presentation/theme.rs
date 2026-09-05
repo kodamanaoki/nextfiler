@@ -833,6 +833,29 @@ mod tests {
         }
     }
 
+    /// ハイコントラスト中は設定が `Dark` でも [`Theme::is_dark`] が偽を返すこと（#905 / #1362）。
+    ///
+    /// この 1 点で `SetWindowTheme(DarkMode_*)` の配布がすべて止まる。プレビューの子コントロール
+    /// （本文の EDIT・検索の入力欄）もこの値でスクロールバーの明暗を決めるので、ここが真に
+    /// 転ぶと OS のハイコントラストテーマの上へ暗色のつまみが乗る。
+    #[test]
+    fn high_contrast_never_reports_dark() {
+        for is_dark in [false, true] {
+            let hc = alternating_theme(ThemeConfig::default(), is_dark, true);
+            assert!(
+                !hc.is_dark(),
+                "is_dark={is_dark}: ハイコントラストでは暗色化を配らない"
+            );
+            // 対照: 同じ設定でハイコントラストでなければ、設定どおりに返る。
+            let plain = alternating_theme(ThemeConfig::default(), is_dark, false);
+            assert_eq!(
+                plain.is_dark(),
+                is_dark,
+                "is_dark={is_dark}: 通常時は設定どおり"
+            );
+        }
+    }
+
     /// #1430 のテスト用に、OS の状態へ依存しない `Theme` を組む。
     ///
     /// `Theme::new` は `refresh_colors()` でシステムのハイコントラスト設定とダークモードを

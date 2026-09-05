@@ -374,7 +374,7 @@ impl KeyEventFilter {
                     vkey,
                     ctrl_pressed,
                     host.hwnd(),
-                    host.is_find_open(),
+                    host.body_key_state(),
                     self.provider.as_ref(),
                 ),
                 None => false,

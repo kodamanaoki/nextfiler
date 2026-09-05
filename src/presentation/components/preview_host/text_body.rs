@@ -7,22 +7,29 @@
 //! **読み取り専用の EDIT を 1 枚敷く**——選択・`Ctrl+C`・スクロール・`PageUp`/`Home` などが
 //! Win32 の実装でそのまま入り、検索の候補ジャンプも `EM_SETSEL` + `EM_SCROLLCARET` で足りる。
 //!
-//! 配色は親（[`super::PreviewHost`]）が `WM_CTLCOLOREDIT` で返すブラシと文字色で与える。
-//! EDIT へ `DarkMode_CFD` を掛けると `WM_CTLCOLOREDIT` が飛ばなくなる（#833 実測）ので、
-//! ここで当てるのはスクロールバーのための `DarkMode_Explorer` だけにする。
+//! 配色は親（[`super::PreviewHost`]）が返すブラシと文字色で与える。**`ES_READONLY` の EDIT が
+//! 親へ送るのは `WM_CTLCOLOREDIT` ではなく `WM_CTLCOLORSTATIC`** なので、親は両方を受ける
+//! （`dialog_theme::on_ctl_color` も同じ規則で分岐している）。EDIT へ `DarkMode_CFD` を掛けると
+//! `WM_CTLCOLOR*` が飛ばなくなる（#833 実測）ので、ここで当てるのはスクロールバーのための
+//! `DarkMode_Explorer` だけにする。
 
-use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Foundation::RECT;
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Gdi::HFONT;
 use windows::Win32::UI::Controls::{
     EM_GETSEL, EM_SCROLLCARET, EM_SETLIMITTEXT, EM_SETSEL, SetWindowTheme,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, ES_AUTOVSCROLL, ES_MULTILINE, ES_NOHIDESEL, ES_READONLY, HMENU, MoveWindow,
-    SW_HIDE, SW_SHOW, SendMessageW, SetWindowTextW, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE,
-    WM_SETFONT, WS_CHILD, WS_VSCROLL,
+    CreateWindowExW, ES_AUTOVSCROLL, ES_MULTILINE, ES_NOHIDESEL, ES_READONLY, GetParent, HMENU,
+    MoveWindow, SW_HIDE, SW_SHOW, SendMessageW, SetWindowTextW, ShowWindow, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WM_CONTEXTMENU, WM_SETFONT, WS_CHILD, WS_VSCROLL,
 };
 use windows::core::{PCWSTR, w};
+
+/// 本文 EDIT のサブクラス ID。
+const BODY_SUBCLASS_ID: usize = 1;
 
 /// EDIT が一度に抱えられる文字数の上限。
 ///
@@ -80,6 +87,8 @@ impl TextBody {
                 Some(WPARAM(TEXT_LIMIT_CHARS)),
                 Some(LPARAM(0)),
             );
+            // 右クリックを親（ホスト）へ通す（下の `body_subclass_proc` 参照）。
+            let _ = SetWindowSubclass(hwnd, Some(body_subclass_proc), BODY_SUBCLASS_ID, 0);
         }
         Some(Self { hwnd })
     }
@@ -119,11 +128,14 @@ impl TextBody {
         }
     }
 
-    /// 本文を差し替える。渡す文字列は [`normalize_newlines`] 済みであること。
+    /// 本文を差し替える。渡す文字列は [`to_edit_text`] 済みであること。
     ///
     /// 検索の位置合わせは EDIT が持っている文字列の UTF-16 オフセットで行うので、
-    /// **ここへ渡した文字列と検索対象の文字列は同一でなければならない**。改行の正規化を
+    /// **ここへ渡した文字列と検索対象の文字列は同一でなければならない**。正規化を
     /// この中でやらないのはそのためで、呼び出し側が正規化済みの 1 本を両方へ配る。
+    ///
+    /// 渡すのは NUL 終端の文字列なので、[`to_edit_text`] を通していない本文に `U+0000` が
+    /// 混じっていると**そこから先が載らない**（そして検索だけが載っていない領域を指す）。
     pub fn set_text(&self, body: &str) {
         let wide: Vec<u16> = body.encode_utf16().chain(std::iter::once(0)).collect();
         unsafe {
@@ -185,16 +197,55 @@ impl TextBody {
     }
 }
 
-/// EDIT が行末として解釈できるよう改行を `\r\n` へ揃える。
+/// 本文 EDIT のサブクラス。右クリックだけを親へ通す。
 ///
-/// **EDIT は `\r\n` しか改行として扱わない。** 素の `\n`（LF のみ）を流し込むと改行されずに
-/// 制御文字のグリフが並び、`\r` だけのファイル（古い Mac）も同様になる。プレビューはファイルの
-/// 中身をそのまま載せる器なので、この正規化を通らない経路があってはならない。
+/// **EDIT クラスは `WM_CONTEXTMENU` を自分で処理して標準メニュー（コピー / すべて選択）を出し、
+/// 親へ転送しない。** 本文の EDIT は内容領域のほぼ全域を覆うので、素のままだと
+/// 「文字コードを指定して再表示」（#1361）へ繋がるホストの `WM_CONTEXTMENU` には
+/// **12 論理px の余白でしか当たらなくなる**。ここで親へ回して従来どおりの入口を保つ。
 ///
-/// 正規化は**検索の位置合わせにも効く**。返した文字列がそのまま EDIT の中身になるので、
-/// 検索は必ずこの戻り値に対して行う（元の本文で数えると `\n` 1 個につき 1 単位ずつずれる）。
-pub fn normalize_newlines(body: &str) -> String {
-    // 追加されるのは高々「改行の数」ぶんなので、素の長さから始めれば再確保はほぼ起きない。
+/// 選択とコピーは `Ctrl+C` / `Ctrl+A` と、右クリックメニューに載せた項目（ホスト側）で行える。
+unsafe extern "system" fn body_subclass_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _id: usize,
+    _data: usize,
+) -> LRESULT {
+    unsafe {
+        if msg == WM_CONTEXTMENU
+            && let Ok(parent) = GetParent(hwnd)
+        {
+            // `wparam` は本来メニューを要求したウィンドウ。親が自分の分岐（表示中の内容で
+            // 出し分ける）を引けるよう、送り元を親に付け替えて転送する。
+            return SendMessageW(
+                parent,
+                WM_CONTEXTMENU,
+                Some(WPARAM(parent.0 as usize)),
+                Some(lparam),
+            );
+        }
+        DefSubclassProc(hwnd, msg, wparam, lparam)
+    }
+}
+
+/// 本文を EDIT へ載せられる形へ直す。
+///
+/// 直すのは 2 点で、どちらも**そのままだと EDIT の中身が本文と別物になる**。
+///
+/// 1. **改行を `\r\n` へ揃える。** EDIT は `\r\n` しか改行として扱わない。素の `\n`（LF のみ）を
+///    流し込むと改行されずに制御文字のグリフが並び、`\r` だけのファイル（古い Mac）も同様になる。
+/// 2. **`U+0000` を `U+FFFD` へ置き換える。** 本文は `SetWindowTextW` へ NUL 終端の文字列として
+///    渡すので、**中に NUL があるとそこから先が EDIT に載らない**。NUL 詰めのログや復号の残骸で
+///    実際に起きる。置き換えは 1 文字 → 1 文字（どちらも UTF-16 で 1 単位）なので、
+///    オフセットの対応は崩れない。
+///
+/// この正規化は**検索の位置合わせの土台**でもある。返した文字列がそのまま EDIT の中身になるので、
+/// 検索は必ずこの戻り値に対して行う——元の本文で数えると、`\n` 1 個につき 1 単位ずつずれるか、
+/// NUL より後ろで「EDIT に存在しない場所」に一致を返す。
+pub fn to_edit_text(body: &str) -> String {
+    // 増えるのは高々「改行の数」ぶんなので、素の長さから始めれば再確保はほぼ起きない。
     let mut out = String::with_capacity(body.len());
     let mut chars = body.chars().peekable();
     while let Some(c) = chars.next() {
@@ -207,6 +258,7 @@ pub fn normalize_newlines(body: &str) -> String {
                 out.push_str("\r\n");
             }
             '\n' => out.push_str("\r\n"),
+            '\0' => out.push('\u{FFFD}'),
             other => out.push(other),
         }
     }
@@ -219,45 +271,66 @@ mod tests {
 
     #[test]
     fn lone_line_feeds_become_crlf() {
-        assert_eq!(normalize_newlines("a\nb"), "a\r\nb");
+        assert_eq!(to_edit_text("a\nb"), "a\r\nb");
     }
 
     /// 既に CRLF の本文を二重に変換しない（`\r\n\n` になると空行が増える）。
     #[test]
     fn existing_crlf_is_left_as_one_break() {
-        assert_eq!(normalize_newlines("a\r\nb"), "a\r\nb");
+        assert_eq!(to_edit_text("a\r\nb"), "a\r\nb");
     }
 
     /// `\r` だけの本文（古い Mac 由来）も改行として扱う。
     #[test]
     fn lone_carriage_returns_become_crlf() {
-        assert_eq!(normalize_newlines("a\rb"), "a\r\nb");
+        assert_eq!(to_edit_text("a\rb"), "a\r\nb");
     }
 
     /// 連続した改行は連続した改行のまま（空行が潰れない）。
     #[test]
     fn consecutive_breaks_are_preserved() {
-        assert_eq!(normalize_newlines("a\n\nb"), "a\r\n\r\nb");
-        assert_eq!(normalize_newlines("a\r\n\r\nb"), "a\r\n\r\nb");
+        assert_eq!(to_edit_text("a\n\nb"), "a\r\n\r\nb");
+        assert_eq!(to_edit_text("a\r\n\r\nb"), "a\r\n\r\nb");
     }
 
     /// 混在していても行数は変わらない。
     #[test]
     fn mixed_endings_yield_the_same_number_of_lines() {
-        let out = normalize_newlines("a\rb\nc\r\nd");
+        let out = to_edit_text("a\rb\nc\r\nd");
         assert_eq!(out, "a\r\nb\r\nc\r\nd");
         assert_eq!(out.matches("\r\n").count(), 3);
     }
 
     #[test]
     fn text_without_breaks_is_unchanged() {
-        assert_eq!(normalize_newlines("abc"), "abc");
-        assert_eq!(normalize_newlines(""), "");
+        assert_eq!(to_edit_text("abc"), "abc");
+        assert_eq!(to_edit_text(""), "");
     }
 
     /// 末尾の改行も落とさない。
     #[test]
     fn a_trailing_break_survives() {
-        assert_eq!(normalize_newlines("a\n"), "a\r\n");
+        assert_eq!(to_edit_text("a\n"), "a\r\n");
+    }
+
+    /// **NUL は置き換える。** 素通しすると `SetWindowTextW` がそこで切り、EDIT に載らない領域へ
+    /// 検索が一致を返す（選択が別の場所に付く／どこにも付かない）。
+    #[test]
+    fn an_embedded_nul_is_replaced_so_the_rest_still_loads() {
+        let out = to_edit_text("a\0b");
+        assert_eq!(out, "a\u{FFFD}b");
+        assert!(!out.contains('\0'), "NUL が残っていると本文が途中で切れる");
+    }
+
+    /// 置き換えは 1 文字 → 1 文字で、UTF-16 の長さも変わらない（検索のオフセットが崩れない）。
+    #[test]
+    fn the_nul_replacement_keeps_the_utf16_length() {
+        let src = "ab\0cd";
+        let out = to_edit_text(src);
+        assert_eq!(
+            out.encode_utf16().count(),
+            src.encode_utf16().count(),
+            "長さが変わるとオフセットの対応が崩れる"
+        );
     }
 }

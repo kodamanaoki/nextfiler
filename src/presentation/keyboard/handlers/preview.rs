@@ -14,6 +14,14 @@
 //! `Ctrl+C`（EDIT の既定動作）にも束縛は要らず、検索の起動に `/` を使っても一覧の
 //! フィルター起動（`handler.rs` の特殊段）とは構造的に別物になる。
 //!
+//! # ただし「本文のキーはすべて EDIT へ渡る」わけではない
+//!
+//! このレーンが引かれるのは [`GlobalKeyHandler`](super::global) の**後**なので、そちらが先に
+//! 拾う chord はプレビュー本文でも同じ動作になる——`Shift+Q`（クラウド管理）・
+//! フォーカス非依存の束縛（`F1` 等）・`Tab`・`Ctrl+{Insert, F4, PageUp, PageDown}`（タブ操作）。
+//! **`Ctrl+Insert` は EDIT の標準コピー chord の一方だが、ここでは新規タブになる**（`Ctrl+C` は
+//! グローバル段に無いので本文でそのままコピーに使える）。
+//!
 //! # 検索の入力欄はグローバル段より手前で打ち切る
 //!
 //! 入力欄は**テキストを打つ場所**なので、`KeyEventFilter` はここを
@@ -29,11 +37,19 @@ use crate::presentation::keyboard::constants::KEY_SLASH;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_RETURN, VK_TAB};
 
-/// プレビューペインにフォーカスがあるときのキー処理。
+/// 本文のキー処理が見るホストの状態（#1362）。
 ///
-/// 受け取るのは `PreviewHost` そのものではなく**ホストの `HWND` と、判断に要る状態だけ**。
-/// こうしておくと窓を作らずに表を固定できる（他のハンドラーと同じく `RecordingProvider` で
-/// 「何を送ったか」を観測する）。
+/// `PreviewHost` そのものを渡さないのは、窓を作らずに表を固定できるようにするため
+/// （他のハンドラーと同じく `RecordingProvider` で「何を送ったか」を観測する）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PreviewBodyState {
+    /// テキストを映しているか（＝検索できるか）。
+    pub shows_text: bool,
+    /// 検索バーが開いているか（＝`Esc` に閉じる先があるか）。
+    pub find_open: bool,
+}
+
+/// プレビューペインにフォーカスがあるときのキー処理。
 pub struct PreviewKeyHandler;
 
 impl PreviewKeyHandler {
@@ -50,18 +66,21 @@ impl PreviewKeyHandler {
         vkey: u16,
         ctrl_pressed: bool,
         host_hwnd: HWND,
-        find_open: bool,
+        state: PreviewBodyState,
         provider: &dyn KeyboardStateProvider,
     ) -> bool {
         // `/` で検索バーを開く。`Ctrl+/` は別物なので通す。
-        if vkey == KEY_SLASH && !ctrl_pressed {
+        //
+        // **探す本文が無いときは消費しない。** 画像や PDF を映している間に握り潰すと、
+        // 何も起きないのにキーだけ消える「無反応キー」が 1 つ増える（#1379 の原則）。
+        if vkey == KEY_SLASH && !ctrl_pressed && state.shows_text {
             provider.send_message(host_hwnd, NFPV_OPEN_FIND, WPARAM(0), LPARAM(0));
             return true;
         }
         // 帯を開いたまま本文をクリックして戻ってきた場合の `Esc`。**開いていないときは
         // 消費しない**——プレビューの `Esc` に別の意味を持たせないためで、閉じるものが無い
         // のに握り潰すと「効かないキー」が 1 つ増える。
-        if vkey == VK_ESCAPE.0 && find_open {
+        if vkey == VK_ESCAPE.0 && state.find_open {
             provider.send_message(host_hwnd, NFPV_CLOSE_FIND, WPARAM(0), LPARAM(0));
             return true;
         }
@@ -121,10 +140,22 @@ mod tests {
     }
 
     /// キー 1 打の結果。`Sent::Other` に載る私有メッセージ ID をそのまま見る。
-    fn body(vkey: u16, ctrl: bool, find_open: bool) -> (bool, Vec<Sent>) {
+    fn body_in(vkey: u16, ctrl: bool, state: PreviewBodyState) -> (bool, Vec<Sent>) {
         let p = RecordingProvider::new();
-        let consumed = PreviewKeyHandler::new().handle_body(vkey, ctrl, host(), find_open, &p);
+        let consumed = PreviewKeyHandler::new().handle_body(vkey, ctrl, host(), state, &p);
         (consumed, p.take_sent())
+    }
+
+    /// テキストを映していて検索は閉じている、という既定の状態。
+    fn body(vkey: u16, ctrl: bool, find_open: bool) -> (bool, Vec<Sent>) {
+        body_in(
+            vkey,
+            ctrl,
+            PreviewBodyState {
+                shows_text: true,
+                find_open,
+            },
+        )
     }
 
     fn find(vkey: u16, shift: bool) -> (bool, Vec<Sent>) {
@@ -145,6 +176,23 @@ mod tests {
     #[test]
     fn ctrl_slash_is_not_the_find_key() {
         assert_eq!(body(KEY_SLASH, true, false), (false, vec![]));
+    }
+
+    /// 画像や PDF を映している間の `/` は**消費しない**。探す本文が無いので開いても何も起きず、
+    /// 握り潰すと無反応キーが 1 つ増える。
+    #[test]
+    fn slash_is_left_alone_when_there_is_no_text_to_search() {
+        assert_eq!(
+            body_in(
+                KEY_SLASH,
+                false,
+                PreviewBodyState {
+                    shows_text: false,
+                    find_open: false,
+                },
+            ),
+            (false, vec![])
+        );
     }
 
     /// **本文のキーはほとんど素通し。** 選択・コピー・スクロールは EDIT の既定処理が担うので、

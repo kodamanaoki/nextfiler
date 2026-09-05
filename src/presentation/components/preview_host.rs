@@ -60,9 +60,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GA_ROOTOWNER, GWLP_USERDATA, GetAncestor, GetClientRect, GetParent, GetWindowLongPtrW,
     IDC_ARROW, LoadCursorW, MSG, MoveWindow, PostMessageW, RegisterClassW, SW_HIDE, SW_SHOW,
     SendMessageW, SetWindowLongPtrW, ShowWindow, WHEEL_DELTA, WM_CAPTURECHANGED, WM_COMMAND,
-    WM_CONTEXTMENU, WM_CTLCOLOREDIT, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_PAINT, WM_SETFOCUS, WM_SIZE, WNDCLASSW, WS_CHILD,
-    WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_VISIBLE, WindowFromPoint,
+    WM_CONTEXTMENU, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DESTROY, WM_LBUTTONDBLCLK,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_PAINT, WM_SETFOCUS,
+    WM_SIZE, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_VISIBLE, WindowFromPoint,
 };
 use windows::core::{PCWSTR, w};
 
@@ -74,6 +74,9 @@ pub const NFPV_CLOSE_FIND: u32 = windows::Win32::UI::WindowsAndMessaging::WM_USE
 pub const NFPV_FIND_NEXT: u32 = windows::Win32::UI::WindowsAndMessaging::WM_USER + 0x122;
 /// 前の候補へ（`Shift+Enter`）。
 pub const NFPV_FIND_PREV: u32 = windows::Win32::UI::WindowsAndMessaging::WM_USER + 0x123;
+/// 語が変わったので照合し直す。`EN_CHANGE` を受けたホストが**自分へ投函する**（再入を切るため。
+/// 直に処理すると `set_content` の `&mut HostState` と重なる）。
+const NFPV_FIND_REQUERY: u32 = windows::Win32::UI::WindowsAndMessaging::WM_USER + 0x124;
 
 /// プレビューペイン内のフォーカス位置（#1362）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -307,12 +310,25 @@ struct HostState {
     text_body: Option<TextBody>,
     /// 本文内検索の帯（#1362）。生成に失敗した場合のみ `None`。
     find: Option<FindBar>,
-    /// 子コントロールの背景ブラシ（`WM_CTLCOLOREDIT` が返す）。配色差し替えで作り直す。
+    /// 子コントロールの背景ブラシ（`WM_CTLCOLOR*` が返す）。配色差し替えで作り直す。
     field_brush: BgBrush,
     /// 画像の倍率とパン（#1362）。内容の差し替えごとにフィットへ戻す。
     image: ImageView,
     /// 画像のドラッグパン中の直前カーソル位置（クライアント座標）。`None` はドラッグしていない。
     pan_anchor: Option<(i32, i32)>,
+}
+
+impl HostState {
+    /// `ctl` がこのホストが作った子コントロールか（`WM_CTLCOLOR*` の振り分け）。
+    fn owns_control(&self, ctl: HWND) -> bool {
+        self.text_body.as_ref().is_some_and(|b| b.hwnd() == ctl)
+            || self.find.as_ref().is_some_and(|f| f.input_hwnd() == ctl)
+    }
+
+    /// テキストを映しているか（検索できるか）。
+    fn shows_text(&self) -> bool {
+        matches!(self.content, PreviewContent::Text(_))
+    }
 }
 
 impl Drop for HostState {
@@ -460,13 +476,23 @@ impl PreviewHost {
         None
     }
 
-    /// 検索バーが開いているか（`Esc` を消費してよいかの判断に使う）。
-    pub fn is_find_open(&self) -> bool {
+    /// 本文のキー処理が見る状態（#1362）。ホストの外へ出すのはこの 2 つだけ。
+    pub fn body_key_state(
+        &self,
+    ) -> crate::presentation::keyboard::handlers::preview::PreviewBodyState {
+        use crate::presentation::keyboard::handlers::preview::PreviewBodyState;
         if self.state.is_null() {
-            return false;
+            return PreviewBodyState {
+                shows_text: false,
+                find_open: false,
+            };
         }
-        // SAFETY: focus_kind と同じ。
-        unsafe { (*self.state).find.as_ref().is_some_and(|f| f.is_open()) }
+        // SAFETY: focus_kind と同じ（UI スレッド上で WM_PAINT と直列）。
+        let state = unsafe { &*self.state };
+        PreviewBodyState {
+            shows_text: state.shows_text(),
+            find_open: state.find.as_ref().is_some_and(|f| f.is_open()),
+        }
     }
 
     /// 配置矩形を設定する（親クライアント座標・物理ピクセル）。
@@ -568,20 +594,15 @@ impl PreviewHost {
             // 画像はフィットへ、検索は閉じて語も捨てる。
             state.image.reset();
             state.pan_anchor = None;
-            // **閉じる帯にフォーカスがあったら引き取る。** 隠したウィンドウはフォーカスを
-            // 手放すだけで誰にも渡さないので、そのままだとキーがどこへも届かなくなる
-            // （選択を動かしている最中に検索バーを開いたままだと必ず通る）。
+            // **閉じる帯にフォーカスがあったかを憶えておく。** 隠したウィンドウはフォーカスを
+            // 手放すだけで誰にも渡さないので、引き取らないとキーがどこへも届かなくなる。
+            // 引き取り自体は新しい内容が決まってから行う（後段の `restore_focus`）。
             let find_had_focus = state
                 .find
                 .as_ref()
                 .is_some_and(|f| f.is_open() && GetFocus() == f.input_hwnd());
             if let Some(find) = state.find.as_mut() {
                 find.close();
-                find.clear_query();
-            }
-            if find_had_focus {
-                // ホストへ戻す。テキストなら `WM_SETFOCUS` が本文の EDIT へ送り直す。
-                let _ = SetFocus(Some(self.hwnd));
             }
 
             match content {
@@ -608,7 +629,7 @@ impl PreviewHost {
                 // 本文は EDIT へ流し込む（#1362）。**照合対象は正規化後の 1 本**にする——
                 // EDIT が持つ文字列と検索が数える文字列がずれると、選択が別の場所に付く。
                 PreviewContent::Text(body) => {
-                    let normalized = text_body::normalize_newlines(&body);
+                    let normalized = text_body::to_edit_text(&body);
                     if let Some(edit) = state.text_body.as_ref() {
                         edit.set_text(&normalized);
                         // 前のファイルの選択位置とスクロールを持ち越さない。
@@ -624,6 +645,15 @@ impl PreviewHost {
                 }
             }
             sync_children(self.hwnd, state);
+            // **フォーカスの引き取りは子の出し入れが済んでから。** `SetFocus` は同期で
+            // `WM_SETFOCUS` を起こし、その中の判定は `state.content` を読む。内容を更新する前に
+            // 呼ぶと「旧内容がテキスト」の判断で本文の EDIT へ渡り、直後の `sync_children` が
+            // その EDIT を隠してフォーカスが消える（テキスト → 画像へ切り替わる経路）。
+            if find_had_focus {
+                // 新しい内容がテキストなら `WM_SETFOCUS` が本文の EDIT へ送り直し、
+                // そうでなければホスト自身が持つ。
+                let _ = SetFocus(Some(self.hwnd));
+            }
             let _ = InvalidateRect(Some(self.hwnd), None, true);
         }
     }
@@ -814,11 +844,16 @@ unsafe extern "system" fn preview_wnd_proc(
             // フォーカスはテキスト表示中だけ本文の EDIT へ送る。画像やメタ表示ではホスト自身が
             // 受け取り、`/` や画像操作のキー/ホイールがここへ届く。
             WM_SETFOCUS => {
-                if let Some(state) = state_of(hwnd)
-                    && matches!(state.content, PreviewContent::Text(_))
-                    && let Some(body) = state.text_body.as_ref()
-                {
-                    body.set_focus();
+                if let Some(state) = state_of(hwnd) {
+                    if state.shows_text()
+                        && let Some(body) = state.text_body.as_ref()
+                    {
+                        body.set_focus();
+                    } else if let Some(hosted) = state.active_handler.as_ref() {
+                        // PDF 等（#849）はハンドラー窓が中身を描いており、こちらが持っていても
+                        // ページ送りが効かない。ハンドラーへ渡して立ち寄り先として意味を持たせる。
+                        let _ = hosted.handler.SetFocus();
+                    }
                 }
                 LRESULT(0)
             }
@@ -876,28 +911,44 @@ unsafe extern "system" fn preview_wnd_proc(
                 LRESULT(0)
             }
             WM_MOUSEWHEEL => on_mouse_wheel(hwnd, wparam, lparam),
-            WM_CTLCOLOREDIT => {
-                // 本文の EDIT と検索の入力欄の地/文字色。ブラシは状態が持つ 1 本を返す
-                // （ここで作ると EDIT が塗り終わる前に解放できず、毎回漏れる）。
+            // 子コントロールの地/文字色。ブラシは状態が持つ 1 本を返す（ここで作ると EDIT が
+            // 塗り終わる前に解放できず、毎回漏れる）。
+            //
+            // **`WM_CTLCOLORSTATIC` も受ける。** 読み取り専用（`ES_READONLY`）の EDIT が親へ送るのは
+            // `WM_CTLCOLOREDIT` ではなく `WM_CTLCOLORSTATIC` で、本文はまさにそれに当たる
+            // （`dialog_theme::on_ctl_color` も同じ規則で分岐している）。片方だけ見ていると、
+            // 検索の入力欄には色が付くのに**本文だけ OS 既定の明色の板**になる。
+            WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC => {
+                let ctl = HWND(lparam.0 as *mut _);
                 match state_of_ref(hwnd) {
-                    Some(state) => {
+                    // 自分の子（本文・検索の入力欄）だけを塗る。将来 STATIC を足したときに
+                    // 巻き添えで同じ配色になるのを避ける。
+                    Some(state) if state.owns_control(ctl) => {
                         let hdc = HDC(wparam.0 as *mut _);
                         SetTextColor(hdc, state.colors.text);
                         SetBkColor(hdc, state.colors.bg);
                         LRESULT(state.field_brush.0.0 as isize)
                     }
-                    None => DefWindowProcW(hwnd, msg, wparam, lparam),
+                    _ => DefWindowProcW(hwnd, msg, wparam, lparam),
                 }
             }
             WM_COMMAND => {
                 // 検索語が変わるたびに照合し直して次候補へ飛ぶ（インクリメンタル検索）。
+                //
+                // **その場で処理せず自分へ投函する。** `EN_CHANGE` は `SetWindowTextW` からも飛ぶ
+                // ので、`set_content` が `&mut HostState` を握ったまま語を消すと、ここが同じ状態へ
+                // 2 本目の `&mut` を作ってしまう。投函すれば外側の借用が切れてから走る。
                 let id = (wparam.0 & 0xFFFF) as i32;
                 let code = ((wparam.0 >> 16) & 0xFFFF) as u32;
                 if id == ID_FIND_INPUT && code == EN_CHANGE {
-                    find_step(hwnd, FindStep::Requery);
+                    let _ = PostMessageW(Some(hwnd), NFPV_FIND_REQUERY, WPARAM(0), LPARAM(0));
                     return LRESULT(0);
                 }
                 DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            NFPV_FIND_REQUERY => {
+                find_step(hwnd, FindStep::Requery);
+                LRESULT(0)
             }
             NFPV_OPEN_FIND => {
                 open_find(hwnd);
@@ -924,7 +975,7 @@ unsafe extern "system" fn preview_wnd_proc(
                 // オーナー付きポップアップへ埋め込まれても着けるよう `GA_ROOTOWNER` で辿る
                 // （#1531 まで Quick Look がその形で、親だけを辿るとメインウィンドウに着かなかった）。
                 let state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const HostState;
-                if !state_ptr.is_null() && matches!((*state_ptr).content, PreviewContent::Text(_)) {
+                if !state_ptr.is_null() && (*state_ptr).shows_text() {
                     let target = GetAncestor(hwnd, GA_ROOTOWNER);
                     if !target.0.is_null() {
                         let _ = PostMessageW(
@@ -1546,7 +1597,7 @@ unsafe fn sync_children(hwnd: HWND, state: &HostState) {
     // 本文の EDIT はテキストを映しているときだけ見せる。画像・メタ・IPreviewHandler の上に
     // 残ると、内容を覆う空の入力欄になる。
     if let Some(body) = state.text_body.as_ref() {
-        body.set_visible(matches!(state.content, PreviewContent::Text(_)));
+        body.set_visible(state.shows_text());
     }
     unsafe { layout_children(hwnd, state) };
 }
@@ -1585,8 +1636,8 @@ unsafe fn open_find(hwnd: HWND) {
         return;
     };
     // 画像や PDF を映している間は探す本文が無い。ここで弾かないと、開いた帯が何にも当たらない
-    // まま残る。
-    if !matches!(state.content, PreviewContent::Text(_)) {
+    // まま残る（キー側でも同じ判定で消費を止めている）。
+    if !state.shows_text() {
         return;
     }
     let Some(find) = state.find.as_mut() else {
@@ -1691,11 +1742,29 @@ unsafe fn on_mouse_wheel(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) -> LRESULT 
     let delta = ((wparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
     let ctrl = (wparam.0 & MK_CONTROL.0 as usize) != 0;
 
+    // **ホイールの座標はスクリーン座標**（他のマウスメッセージと違う）。
+    let (sx, sy) = client_point(lparam);
+    let screen = POINT { x: sx, y: sy };
+
+    // ペインの外で回したぶんは、カーソル下のウィンドウへ回す（#1362）。
+    //
+    // ホイールはフォーカスを持つ窓へ届く。ペインがフォーカスを取れるようになったので、
+    // **本文や画像を見ている最中に一覧の上で回すと画像がズームする**という経路が新しくできた。
+    // `retarget_wheel` がペインの上で回したぶんをこちらへ寄せるのと対で、外で回したぶんは
+    // 向こうへ返す。
+    let under_cursor = unsafe { WindowFromPoint(screen) };
+    if !under_cursor.0.is_null()
+        && under_cursor != hwnd
+        && unsafe { GetParent(under_cursor) }.is_ok_and(|p| p != hwnd)
+    {
+        unsafe {
+            SendMessageW(under_cursor, WM_MOUSEWHEEL, Some(wparam), Some(lparam));
+        }
+        return LRESULT(0);
+    }
+
     if let Some(geo) = unsafe { image_geometry(hwnd, state) } {
-        // **ホイールの座標はスクリーン座標**（他のマウスメッセージと違う）。クライアントへ
-        // 直してから内容矩形ローカルへ移す。
-        let (sx, sy) = client_point(lparam);
-        let mut pt = POINT { x: sx, y: sy };
+        let mut pt = screen;
         unsafe {
             let _ = ScreenToClient(hwnd, &mut pt);
         }
@@ -1717,7 +1786,7 @@ unsafe fn on_mouse_wheel(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) -> LRESULT 
 
     // 本文はカーソル下のペインが回るよう EDIT へ転送する（`retarget_wheel` がここへ宛先を
     // 振り替えてくるのは、ホストにフォーカスが無いときも回せるようにするため）。
-    if matches!(state.content, PreviewContent::Text(_))
+    if state.shows_text()
         && let Some(body) = state.text_body.as_ref()
     {
         unsafe {
@@ -2186,15 +2255,15 @@ mod tests {
     }
 
     /// 明暗のフラグがそのまま配色へ載ること。子コントロールのスクロールバーはこの値でしか
-    /// 切り替えられない（`WM_CTLCOLOREDIT` は非クライアント側に効かない）。
+    /// 切り替えられない（`WM_CTLCOLOR*` は非クライアント側に効かない）。
+    ///
+    /// ハイコントラストで暗色化しないことは**ここでは見ない**——`from_tokens` へ `false` を
+    /// 渡して `false` が返ることを確かめても、渡した引数を検算しているだけ（`0 == 0`）になる。
+    /// その保証は導出元にあるので、`Theme::is_dark` 側のテストが持つ
+    /// （`theme::tests::high_contrast_never_reports_dark`）。
     #[test]
     fn the_dark_flag_is_carried_into_the_palette() {
         assert!(!light().dark);
         assert!(dark().dark);
-        assert!(
-            !PreviewColors::from_tokens(&ColorTokens::high_contrast(high_contrast_sys()), false)
-                .dark,
-            "ハイコントラストでは DarkMode_* を配らない（#905）"
-        );
     }
 }
