@@ -1297,6 +1297,24 @@ fn draw_group_headers(
     }
 }
 
+/// 名前列以外のセルに使う文字色の上書き（`0x00BB_GGRR`）。`None` は行の既定色。
+///
+/// 現在の上書きは更新日時列の経過時間色（#1416）だけ。**どの列がどのロールを使うかを決める
+/// 唯一の場所**にしてあるのは、描画側の `match` を増やすと「作成日時列にも同じ色が出る」
+/// 「隣の列へ滲む」といった漏れが、CI を緑のまま通り抜けるため。
+///
+/// 名前列は `ItemRoles::text_color`（#865 / #1372）を使う別経路で、ここは通らない
+/// （名前列だけチェックボックス・アイコン・インラインリネームと絡むため描画そのものが別）。
+pub(super) fn cell_text_color(
+    column: crate::presentation::itemviews::columns::ColumnId,
+    roles: &crate::application::item_model::ItemRoles,
+) -> Option<u32> {
+    if column == columns::MODIFIED {
+        return roles.modified_color;
+    }
+    None
+}
+
 fn draw_rows(
     hdc: windows::Win32::Graphics::Gdi::HDC,
     state: &ViewState,
@@ -1358,6 +1376,7 @@ fn draw_rows(
             };
             // デコレータ（#887）の `text_color`（拡張子別色分け #865）は**名前列だけ**に効かせる。
             // 行全体へ広げると、サイズ・種類・更新日時まで色が付いて一覧が読みにくくなる。
+            // 更新日時列は別ロール（`modified_color` #1416）を持ち、[`cell_text_color`] が引く。
             // 薄表示（`dimmed`）は逆に行の状態そのものなので、全列とグリフに一律で効く。
             let name_text = dim(roles.text_color.map(COLORREF).unwrap_or(default_text));
             let cell_text = dim(default_text);
@@ -1455,6 +1474,16 @@ fn draw_rows(
                         right: x + spec.width - CELL_PADDING,
                         bottom: row_y + row_h,
                     };
+                    // 更新日時列だけは経過時間の色（#1416）で描く。どの列がどの色を使うかは
+                    // [`cell_text_color`] が 1 か所で決め、ここは毎セル入れ直すだけにする
+                    // （色付きの列が増えても「戻し忘れて隣の列へ滲む」形の欠陥が作れない）。
+                    SetTextColor(
+                        hdc,
+                        match cell_text_color(spec.column, &roles) {
+                            Some(color) => dim(COLORREF(color)),
+                            None => cell_text,
+                        },
+                    );
                     // 値を非同期解決で埋める列（「状態」列, #1105）は解決済みサイドテーブルから、
                     // それ以外は行データから引く。キーはアイコンと同じ安定 ID（source index）。
                     draw_text(
@@ -2384,10 +2413,11 @@ fn draw_text(
 mod tests {
     use super::{
         BackplateColors, CELL_PADDING, INDENT_PER_LEVEL, NAME_MIN_TEXT_WIDTH, PaintArea, Rect,
-        ScrollGuards, ScrollShift, ViewMode, dim_toward, dirty_rect, fit_name_for_width,
-        grid_label_format, grid_overlay_rect, item_extent_rect, name_cell_fixed_width,
-        name_cell_indent, name_col_min_width, name_text_right, overlay_badge_rect, overlay_bleed,
-        overlay_step, row_is_striped, scroll_shift, touches, view_stripe_color,
+        ScrollGuards, ScrollShift, ViewMode, cell_text_color, dim_toward, dirty_rect,
+        fit_name_for_width, grid_label_format, grid_overlay_rect, item_extent_rect,
+        name_cell_fixed_width, name_cell_indent, name_col_min_width, name_text_right,
+        overlay_badge_rect, overlay_bleed, overlay_step, row_is_striped, scroll_shift, touches,
+        view_stripe_color,
     };
     use crate::presentation::theme::TextStyle;
     use crate::presentation::theme::typography::create_font;
@@ -2413,6 +2443,38 @@ mod tests {
             hover: HOVER,
             high_contrast,
         }
+    }
+
+    #[test]
+    fn only_the_modified_column_takes_the_age_color() {
+        // #1416 の色が乗るのは更新日時列だけ。対照は列レジストリ全体から採る——ここを
+        // 手で並べた表にすると、あとから足した列（作成日時 #1500 のような近い意味の列を
+        // 含む）が静かに検査を迂回する。
+        use crate::application::item_model::ItemRoles;
+        use crate::presentation::itemviews::columns;
+
+        const AGE: u32 = 0x0000_00FF;
+        let roles = ItemRoles {
+            // 名前列の色（#865 / #1372）も入れておく。両者が混線していれば、
+            // 更新日時列がこちらを返すか、名前以外の列が色を持つ形で出る。
+            text_color: Some(0x00FF_0000),
+            modified_color: Some(AGE),
+            ..Default::default()
+        };
+        assert_eq!(cell_text_color(columns::MODIFIED, &roles), Some(AGE));
+        for id in columns::all_columns().filter(|id| *id != columns::MODIFIED) {
+            assert_eq!(
+                cell_text_color(id, &roles),
+                None,
+                "{} 列にも経過時間の色が乗っている",
+                id.as_str()
+            );
+        }
+        // 色を持たない行は、更新日時列でも既定色（`None`）のまま。
+        assert_eq!(
+            cell_text_color(columns::MODIFIED, &ItemRoles::default()),
+            None
+        );
     }
 
     #[test]

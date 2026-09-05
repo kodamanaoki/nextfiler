@@ -1,4 +1,5 @@
-//! 拡張子別の色分け表示と隠しファイルの淡色表示（#865）、偽装名の警告色（#1372）。
+//! 拡張子別の色分け表示と隠しファイルの淡色表示（#865）、偽装名の警告色（#1372）、
+//! 更新日時の経過時間による色分け（#1416）。
 //!
 //! 一覧の**名前**の文字色を拡張子グループ（実行 / 書庫 / 画像 / 動画 / 音声 / 文書）ごとに変える
 //! （色が及ぶ範囲は renderer 側の責務。サイズ・種類・更新日時の列は既定色のまま）。
@@ -30,15 +31,32 @@
 //!
 //! [`domain::suspicious_name`]: crate::domain::suspicious_name
 //!
+//! # 経過時間の色分け（#1416）
+//!
+//! 最終更新からの経過時間を 4 つの帯（[`AgeBand`]）に分け、**更新日時列**の文字色を帯ごとに
+//! 変える。上の 2 つが名前列（[`ItemRoles::text_color`]）なのに対しこちらは
+//! [`ItemRoles::modified_color`] を使うので、同じ行で両方が同時に出る——だから上の 2 つと違って
+//! 優先度を決める必要が無く、[`RowDecorator`] の並び順にも依存しない。
+//!
+//! ここだけ**既定が無効**（オプトイン）。拡張子色は該当する種別だけ・警告は稀な名前だけに付くが、
+//! 経過時間はどの行にも必ず 1 つ当てはまるので、既定で入れると一覧の見た目が全行変わる。
+//!
+//! 帯の判定は描画のたびに現在時刻から行う（色表には帯の**色**しか持たない）。表の側に
+//! 「今」を畳み込むと、テーマも設定も変えずに開きっぱなしにしたウィンドウで時刻が凍る。
+//!
+//! [`ItemRoles::text_color`]: crate::application::item_model::ItemRoles::text_color
+//! [`ItemRoles::modified_color`]: crate::application::item_model::ItemRoles::modified_color
+//!
 //! # ハイコントラスト
 //!
 //! ハイコントラスト時は表を空にし、色分けを一切行わない（#905 と同じ理由。コントラストを
 //! 保証したい配色に、システムの想定外の色を混ぜない）。隠しファイルの淡色化も、偽装名の
-//! 警告色も同様に止める（警告そのものを消すのではなく、**色で伝えるのをやめる**——
+//! 警告色も、経過時間の色分けも同様に止める（警告そのものを消すのではなく、**色で伝えるのをやめる**——
 //! ハイコントラストは色ではなく形で区別する配色なので、色を足しても伝わらない）。
 
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
+use std::time::{Duration, SystemTime};
 
 use windows::Win32::Foundation::COLORREF;
 
@@ -81,6 +99,86 @@ const DEFAULT_COLORS: &[(FileTypeGroup, u32, u32)] = &[
 /// いちばん近くなるので、青を足して離してある。
 const SUSPICIOUS_COLOR: (u32, u32) = (0xA3006E, 0xFF82D1);
 
+/// 更新日時の経過時間の帯（#1416）。並び順が新しい順で、そのまま
+/// [`FileColorTable::age`] の添字になる。
+///
+/// 境界は固定（24 時間 / 7 日 / 30 日）で設定にしない。帯の数と境界を可変にすると、
+/// 「既定色と帯が 1 対 1 に対応する」という前提が崩れて上書きの規約が書けなくなる。
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum AgeBand {
+    /// 24 時間以内。
+    Day,
+    /// 7 日以内。
+    Week,
+    /// 30 日以内。
+    Month,
+    /// それ以前。
+    Older,
+}
+
+impl AgeBand {
+    /// 新しい順の全帯。config 上書きの走査と既定色の添字を兼ねる。
+    pub const ALL: [AgeBand; 4] = [AgeBand::Day, AgeBand::Week, AgeBand::Month, AgeBand::Older];
+
+    /// config キー用の安定文字列。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AgeBand::Day => "day",
+            AgeBand::Week => "week",
+            AgeBand::Month => "month",
+            AgeBand::Older => "older",
+        }
+    }
+
+    /// config 文字列から帯を復元する（[`as_str`](Self::as_str) の逆）。未知の綴りは `None`。
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|b| b.as_str() == s)
+    }
+
+    /// [`ALL`](Self::ALL) 内での位置（＝色表の添字）。
+    fn index(self) -> usize {
+        match self {
+            AgeBand::Day => 0,
+            AgeBand::Week => 1,
+            AgeBand::Month => 2,
+            AgeBand::Older => 3,
+        }
+    }
+
+    /// 経過時間が属する帯。境界ちょうどは**新しい側**（「24 時間以内」に 24 時間を含む）。
+    fn of(elapsed: Duration) -> Self {
+        const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+        const WEEK: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+        const MONTH: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+        if elapsed <= DAY {
+            AgeBand::Day
+        } else if elapsed <= WEEK {
+            AgeBand::Week
+        } else if elapsed <= MONTH {
+            AgeBand::Month
+        } else {
+            AgeBand::Older
+        }
+    }
+}
+
+/// 帯ごとの既定色（`0xRRGGBB`。ライト, ダーク）。[`AgeBand::ALL`] と同じ並び。
+///
+/// 新しいほど暖色・古いほど寒色という「熱」の並びにしてある（One Commander の hot/cold）。
+/// 隣り合う帯の色相が近いのはランプとして正しいので、弁別の門は色相距離ではなく
+/// **CIELAB の ΔE**（`age_bands_are_mutually_distinguishable` が検証）。色相距離を門にすると
+/// 4 帯を虹色に散らすことを強いられ、「どちらが新しいか」が読めなくなる。
+///
+/// 拡張子グループの色（[`DEFAULT_COLORS`]）と色相が近い組み合わせはあるが、両者は
+/// **別々の列**に出るので取り違えようがない（名前列＝拡張子・更新日時列＝経過時間）。
+const DEFAULT_AGE_COLORS: &[(AgeBand, u32, u32)] = &[
+    // (帯, ライト, ダーク)
+    (AgeBand::Day, 0xC43E00, 0xFF9E6B),
+    (AgeBand::Week, 0x8A6A00, 0xE0C060),
+    (AgeBand::Month, 0x1A6E5E, 0x66D6BC),
+    (AgeBand::Older, 0x5B6270, 0xA8B0BE),
+];
+
 /// 解決済みの「拡張子 → 行テキスト色」表。
 ///
 /// 空の表＝色分けなし（設定で無効・ハイコントラスト）。キーが `&'static str` なのは
@@ -93,6 +191,10 @@ pub struct FileColorTable {
     /// 偽装名（#1372）に塗る警告色。`None` は警告なし（設定で無効・ハイコントラスト）。
     /// 判定そのものを走らせるかの門でもあるので、無効時は名前の走査も起きない。
     suspicious: Option<COLORREF>,
+    /// 更新日時列に塗る経過時間の色（#1416）。[`AgeBand::ALL`] と同じ並び。
+    /// `None` は色分けなし（**既定**・設定で無効・ハイコントラスト）。判定の門でもあるので、
+    /// 無効時は現在時刻の取得すら起きない。
+    age: Option<[COLORREF; AgeBand::ALL.len()]>,
 }
 
 impl FileColorTable {
@@ -113,6 +215,11 @@ impl FileColorTable {
             suspicious: config
                 .warn_suspicious_names()
                 .then(|| to_colorref(resolve_suspicious_rgb(config, dark))),
+            // 経過時間の色（#1416）も `enabled` より手前。乗る列が別（名前列 / 更新日時列）で、
+            // 片方を切ったらもう片方も切る、という関係が無い。
+            age: config
+                .modified_age_colors_enabled()
+                .then(|| resolve_age_colors(config, dark)),
         };
         if !config.file_colors_enabled() {
             return table;
@@ -183,6 +290,35 @@ fn resolve_suspicious_rgb(config: &AppConfig, dark: bool) -> u32 {
         }),
         None => fallback,
     }
+}
+
+/// 設定と下地の明暗から経過時間の帯ごとの色（#1416）を決める。
+///
+/// グループ色の上書きと同じく「壊れた 1 行で機能ごと落とさない」——読めない色・未知の帯名は
+/// そのエントリだけ捨て、他の帯は既定のまま生かす。
+fn resolve_age_colors(config: &AppConfig, dark: bool) -> [COLORREF; AgeBand::ALL.len()] {
+    let overrides = config.modified_age_color_overrides(dark);
+    let mut colors = [COLORREF(0); AgeBand::ALL.len()];
+    for (band, light_rgb, dark_rgb) in DEFAULT_AGE_COLORS {
+        let fallback = if dark { *dark_rgb } else { *light_rgb };
+        let rgb = match overrides.get(band.as_str()) {
+            Some(text) => parse_hex_rgb(text).unwrap_or_else(|| {
+                log::warn!(
+                    "[file_colors] 経過時間の帯 {} の色 {text:?} を解釈できないため既定を使う",
+                    band.as_str()
+                );
+                fallback
+            }),
+            None => fallback,
+        };
+        colors[band.index()] = to_colorref(rgb);
+    }
+    for key in overrides.keys() {
+        if AgeBand::parse(key).is_none() {
+            log::warn!("[file_colors] 未知の経過時間の帯 {key:?} を無視する");
+        }
+    }
+    colors
 }
 
 /// 色表の共有ハンドル。`WindowState` が 1 つ持ち、各モデルの
@@ -256,6 +392,22 @@ impl RowDecorator for FileColorDecorator {
         }
         if table.dim_hidden && item.is_hidden() {
             roles.dimmed = true;
+        }
+        // 更新日時列の経過時間色（#1416）。名前列とは別のロールなので、上の拡張子色・警告色と
+        // 奪い合わない（同じ行に両方出る）。
+        //
+        // 表が色を持たない（既定・設定で無効・ハイコントラスト）ときは短絡して、現在時刻の
+        // 取得すら起こさない——`decorate` は可視行ごと・再描画ごとに走る。日時を持たない FS の
+        // 項目（`last_modified: None`）は更新日時列も `<unknown>` なので、色も付けない。
+        if let Some(age) = table.age
+            && let Some(modified) = item.last_modified
+        {
+            // 未来の日時（クロック差・書庫やクラウドの申告値）は `duration_since` が `Err` を
+            // 返す。経過 0＝最も新しい帯へ倒す（「古い」と誤って伝えるより無難）。
+            let elapsed = SystemTime::now()
+                .duration_since(modified)
+                .unwrap_or(Duration::ZERO);
+            roles.modified_color = Some(age[AgeBand::of(elapsed).index()].0);
         }
     }
 }
@@ -461,11 +613,12 @@ mod tests {
         }
     }
 
-    /// `config.toml.example` の `# [file_colors.<theme>]` ブロックから
-    /// 「グループ名 → `0xRRGGBB`」を読む。
-    fn documented_colors(theme: &str) -> BTreeMap<String, u32> {
+    /// `config.toml.example` の `# [file_colors.<section>]` ブロックから
+    /// 「キー → `0xRRGGBB`」を読む。`section` は拡張子グループの `light` / `dark`（#865）と
+    /// 経過時間の帯の `age_light` / `age_dark`（#1416）のいずれか。
+    fn documented_colors(section: &str) -> BTreeMap<String, u32> {
         let example = include_str!("../../../config.toml.example");
-        let header = format!("# [file_colors.{theme}]");
+        let header = format!("# [file_colors.{section}]");
         let mut out = BTreeMap::new();
         let mut inside = false;
         for line in example.lines() {
@@ -485,7 +638,7 @@ mod tests {
                 break;
             };
             let rgb = parse_hex_rgb(value.trim().trim_matches('"'))
-                .unwrap_or_else(|| panic!("example の {theme} 行が読めない: {line}"));
+                .unwrap_or_else(|| panic!("example の {section} 行が読めない: {line}"));
             out.insert(name.trim().to_string(), rgb);
         }
         assert!(!out.is_empty(), "example に {header} ブロックが無い");
@@ -1069,5 +1222,374 @@ mod tests {
             .text_color,
             warning(false)
         );
+    }
+
+    // ============================================================
+    // 更新日時の経過時間による色分け（#1416）
+    // ============================================================
+
+    /// 帯どうしに要求する CIELAB の色差（ΔE76）。「隣の帯と見分けが付く」の門。
+    ///
+    /// hot→cold のランプは隣接帯の**色相が近いのが正しい**ので、#1372 の警告色が使う
+    /// 色相距離の門は流用できない（流用すると 4 帯を虹色に散らすことを強いられ、
+    /// 「どちらが新しいか」が読めなくなる）。25 は「並べて置けば別の色だと分かる」の目安。
+    const MIN_BAND_DELTA_E: f64 = 25.0;
+
+    /// 経過時間の色分けだけを有効にした設定（他の軸は既定のまま）。
+    fn age_config() -> AppConfig {
+        AppConfig {
+            file_colors: Some(FileColorConfig {
+                age_colors: Some(true),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    /// 帯の既定色（`ItemRoles::modified_color` と同じ `COLORREF` の生値）。
+    fn age_color(band: AgeBand, dark: bool) -> Option<u32> {
+        let (_, light_rgb, dark_rgb) = DEFAULT_AGE_COLORS[band.index()];
+        Some(to_colorref(if dark { dark_rgb } else { light_rgb }).0)
+    }
+
+    /// 更新日時が「今から `elapsed` 前」の項目。
+    fn aged_item(name: &str, elapsed: Duration) -> FileItem {
+        FileItem::new(
+            name.to_string(),
+            PathBuf::from(format!("C:\\dir\\{name}")),
+            FileType::File,
+            0,
+            Some(SystemTime::now() - elapsed),
+            0,
+        )
+    }
+
+    /// sRGB（`0xRRGGBB`）を CIELAB（D65・2°）へ。逆ガンマは [`relative_luminance`] と同じ。
+    fn lab(rgb: u32) -> [f64; 3] {
+        let channel = |shift: u32| {
+            let c = ((rgb >> shift) & 0xFF) as f64 / 255.0;
+            if c <= 0.040_45 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        let (r, g, b) = (channel(16), channel(8), channel(0));
+        let x = (0.4124 * r + 0.3576 * g + 0.1805 * b) / 0.950_47;
+        let y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        let z = (0.0193 * r + 0.1192 * g + 0.9505 * b) / 1.088_83;
+        let f = |t: f64| {
+            if t > 0.008_856 {
+                t.cbrt()
+            } else {
+                7.787 * t + 16.0 / 116.0
+            }
+        };
+        let (fx, fy, fz) = (f(x), f(y), f(z));
+        [116.0 * fy - 16.0, 500.0 * (fx - fy), 200.0 * (fy - fz)]
+    }
+
+    /// CIELAB の色差（ΔE76）。
+    fn delta_e(a: u32, b: u32) -> f64 {
+        let (la, lb) = (lab(a), lab(b));
+        ((la[0] - lb[0]).powi(2) + (la[1] - lb[1]).powi(2) + (la[2] - lb[2]).powi(2)).sqrt()
+    }
+
+    #[test]
+    fn age_bands_split_at_the_documented_boundaries() {
+        // 境界そのものは純関数で押さえる。装飾器越しに測ると `SystemTime::now()` を 2 回
+        // （項目の組み立てと `decorate`）呼ぶことになり、境界ちょうどの経過時間は必ず
+        // 数マイクロ秒はみ出して隣の帯へ落ちる＝負荷次第で色が変わる検査になる。
+        let h = |hours: u64| Duration::from_secs(hours * 60 * 60);
+        for (elapsed, expected) in [
+            (Duration::ZERO, AgeBand::Day),
+            (h(23), AgeBand::Day),
+            // 境界ちょうどは新しい側（「24 時間以内」に 24 時間を含む）。
+            (h(24), AgeBand::Day),
+            (h(24) + Duration::from_secs(1), AgeBand::Week),
+            (h(24 * 7), AgeBand::Week),
+            (h(24 * 7) + Duration::from_secs(1), AgeBand::Month),
+            (h(24 * 30), AgeBand::Month),
+            (h(24 * 30) + Duration::from_secs(1), AgeBand::Older),
+            (h(24 * 365 * 10), AgeBand::Older),
+        ] {
+            assert_eq!(
+                AgeBand::of(elapsed),
+                expected,
+                "経過 {elapsed:?} の帯が違う"
+            );
+        }
+    }
+
+    #[test]
+    fn each_band_paints_the_modified_column() {
+        // 帯の代表値は境界から十分離しておく（上のテストが境界を持つ）。
+        let state = FileColorState::new();
+        state.refresh(&tokens(false), &age_config());
+        for (hours, band) in [
+            (1, AgeBand::Day),
+            (24 * 3, AgeBand::Week),
+            (24 * 15, AgeBand::Month),
+            (24 * 100, AgeBand::Older),
+        ] {
+            let roles = decorate(
+                &state,
+                &aged_item("a.txt", Duration::from_secs(hours * 3600)),
+            );
+            assert_eq!(
+                roles.modified_color,
+                age_color(band, false),
+                "{hours} 時間前が {band:?} で塗られていない"
+            );
+        }
+    }
+
+    #[test]
+    fn the_age_color_never_lands_on_the_name() {
+        // 名前列は拡張子色（#865）／偽装名の警告（#1372）の領分。ロールを取り違えると、
+        // 経過時間の色が名前を上書きして拡張子の区別が消える。
+        let state = FileColorState::new();
+        state.refresh(&tokens(false), &age_config());
+        let roles = decorate(&state, &aged_item("setup.exe", Duration::from_secs(3600)));
+        let executable = to_colorref(DEFAULT_COLORS[0].1).0;
+        assert_eq!(roles.text_color, Some(executable), "名前が拡張子色でない");
+        assert_eq!(roles.modified_color, age_color(AgeBand::Day, false));
+        assert_ne!(
+            roles.text_color, roles.modified_color,
+            "名前と更新日時が同じ色になっている（ロールを取り違えた）"
+        );
+    }
+
+    #[test]
+    fn a_future_timestamp_is_treated_as_the_newest_band() {
+        // クロック差や、書庫・クラウドが申告する未来の日時。`duration_since` が `Err` を返す
+        // 側へ倒れるので、扱いを決めておかないと「最も古い」と真逆に伝わる。
+        let state = FileColorState::new();
+        state.refresh(&tokens(false), &age_config());
+        let future = FileItem::new(
+            "tomorrow.txt".to_string(),
+            PathBuf::from("C:\\dir\\tomorrow.txt"),
+            FileType::File,
+            0,
+            Some(SystemTime::now() + Duration::from_secs(24 * 3600)),
+            0,
+        );
+        assert_eq!(
+            decorate(&state, &future).modified_color,
+            age_color(AgeBand::Day, false)
+        );
+    }
+
+    #[test]
+    fn an_item_without_a_timestamp_gets_no_age_color() {
+        // 更新日時を供給しない FS・個々の項目（列は `<unknown>`）。色だけ付くと、
+        // 値が無いセルが「ある帯に属している」ように見える。
+        let state = FileColorState::new();
+        state.refresh(&tokens(false), &age_config());
+        assert_eq!(
+            decorate(&state, &item("a.txt", FileType::File, 0)).modified_color,
+            None
+        );
+    }
+
+    #[test]
+    fn the_parent_entry_gets_no_age_color() {
+        // `..` は隣接フォルダーの入口で、更新日時列も空（#1274 / #1103 と同型）。
+        let state = FileColorState::new();
+        state.refresh(&tokens(false), &age_config());
+        let mut parent = aged_item("..", Duration::from_secs(3600));
+        parent.file_type = FileType::ParentDir;
+        assert_eq!(decorate(&state, &parent).modified_color, None);
+    }
+
+    #[test]
+    fn directories_are_colored_by_age_too() {
+        // 拡張子色はディレクトリに付けないが、経過時間は「いつ触ったか」でありフォルダーにも
+        // 意味がある（更新日時列にも値が出ている）。
+        let state = FileColorState::new();
+        state.refresh(&tokens(false), &age_config());
+        let mut dir = aged_item("work", Duration::from_secs(3600));
+        dir.file_type = FileType::Directory;
+        assert_eq!(
+            decorate(&state, &dir).modified_color,
+            age_color(AgeBand::Day, false)
+        );
+    }
+
+    #[test]
+    fn age_colors_are_off_unless_asked_for() {
+        // 既定はオプトイン。対象が全ファイルなので、既定で入ると一覧の見た目が全行変わる。
+        let state = FileColorState::new();
+        state.refresh(&tokens(false), &default_config());
+        assert_eq!(
+            decorate(&state, &aged_item("a.txt", Duration::from_secs(3600))).modified_color,
+            None
+        );
+    }
+
+    #[test]
+    fn the_two_color_axes_switch_independently() {
+        // 乗る列が別（名前列 / 更新日時列）なので、片方を切ってももう片方は残る。
+        let aged = aged_item("setup.exe", Duration::from_secs(3600));
+        // 拡張子色を切って経過時間だけ有効に。
+        let ext_off = AppConfig {
+            file_colors: Some(FileColorConfig {
+                enabled: Some(false),
+                warn_suspicious_names: Some(false),
+                age_colors: Some(true),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let state = FileColorState::new();
+        state.refresh(&tokens(false), &ext_off);
+        let roles = decorate(&state, &aged);
+        assert_eq!(roles.text_color, None, "拡張子色が残っている");
+        assert_eq!(roles.modified_color, age_color(AgeBand::Day, false));
+        // 逆向き: 経過時間を切っても拡張子色は残る（既定の組み合わせ）。
+        state.refresh(&tokens(false), &default_config());
+        let roles = decorate(&state, &aged);
+        assert_eq!(roles.text_color, Some(to_colorref(DEFAULT_COLORS[0].1).0));
+        assert_eq!(roles.modified_color, None, "経過時間の色が残っている");
+    }
+
+    #[test]
+    fn high_contrast_drops_the_age_colors_too() {
+        // #905 と同じ判断。ハイコントラストは色ではなく形で区別する配色。
+        let hc = ColorTokens::high_contrast(SystemColors {
+            window: COLORREF(0x00_00_00_00),
+            window_text: COLORREF(0x00_FF_FF_FF),
+            highlight: COLORREF(0x00_FF_EB_1A),
+            highlight_text: COLORREF(0x00_00_00_00),
+            gray_text: COLORREF(0x00_3F_F2_3F),
+            hotlight: COLORREF(0x00_00_FF_FF),
+        });
+        let state = FileColorState::new();
+        state.refresh(&hc, &age_config());
+        assert_eq!(
+            decorate(&state, &aged_item("a.txt", Duration::from_secs(3600))).modified_color,
+            None
+        );
+    }
+
+    #[test]
+    fn age_light_and_dark_resolve_to_different_colors() {
+        for band in AgeBand::ALL {
+            assert_ne!(
+                age_color(band, false),
+                age_color(band, true),
+                "{band:?} でテーマが切り替わっていない"
+            );
+        }
+    }
+
+    #[test]
+    fn a_broken_age_override_only_drops_its_own_band() {
+        // `[file_colors.light]` と同じ規約。1 行の書き損じで機能ごと落とさない。
+        let config = AppConfig {
+            file_colors: Some(FileColorConfig {
+                age_colors: Some(true),
+                age_light: Some(BTreeMap::from([
+                    ("day".to_string(), "not a color".to_string()),
+                    ("week".to_string(), "#123456".to_string()),
+                    ("bogus".to_string(), "#654321".to_string()),
+                ])),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let state = FileColorState::new();
+        state.refresh(&tokens(false), &config);
+        // 読めない色の帯は既定へ。
+        assert_eq!(
+            decorate(&state, &aged_item("a.txt", Duration::from_secs(3600))).modified_color,
+            age_color(AgeBand::Day, false)
+        );
+        // 読める上書きは効く。
+        assert_eq!(
+            decorate(
+                &state,
+                &aged_item("a.txt", Duration::from_secs(3 * 24 * 3600))
+            )
+            .modified_color,
+            Some(to_colorref(0x123456).0)
+        );
+        // 未知の帯名は無視され、他の帯を壊さない。
+        assert_eq!(
+            decorate(
+                &state,
+                &aged_item("a.txt", Duration::from_secs(100 * 24 * 3600))
+            )
+            .modified_color,
+            age_color(AgeBand::Older, false)
+        );
+    }
+
+    #[test]
+    fn every_band_has_a_default_color_on_both_themes() {
+        // 帯を 1 つ足して既定色の行を書き忘れると、その帯だけ黒（`COLORREF(0)`）で塗られる
+        // ——`resolve_age_colors` は配列を 0 で初期化するので、抜けは色として現れる。
+        assert_eq!(DEFAULT_AGE_COLORS.len(), AgeBand::ALL.len());
+        for (i, band) in AgeBand::ALL.into_iter().enumerate() {
+            assert_eq!(DEFAULT_AGE_COLORS[i].0, band, "既定色の並びが ALL と違う");
+            assert_eq!(band.index(), i, "index() が ALL の位置と違う");
+            assert_eq!(AgeBand::parse(band.as_str()), Some(band));
+        }
+        assert_eq!(AgeBand::parse("bogus"), None);
+    }
+
+    #[test]
+    fn default_age_colors_are_readable_on_both_themes() {
+        // #865 の既定色と同じ門（WCAG 2.1 本文基準）。更新日時列も本文なので基準は同じ。
+        for dark in [false, true] {
+            let bg = colorref_to_rgb(tokens(dark).layer_fill_default);
+            for (band, light_rgb, dark_rgb) in DEFAULT_AGE_COLORS {
+                let rgb = if dark { *dark_rgb } else { *light_rgb };
+                let ratio = contrast_ratio(rgb, bg);
+                assert!(
+                    ratio >= MIN_CONTRAST_RATIO,
+                    "{} の {} 既定色 #{rgb:06X} のコントラストが {ratio:.2}:1 しかない",
+                    band.as_str(),
+                    if dark { "ダーク" } else { "ライト" }
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn age_bands_are_mutually_distinguishable() {
+        // ランプは隣接帯の色相が近いのが正しいので、門は色相距離ではなく色差（ΔE76）。
+        // ここを緩めると「1 週間以内と 1 か月以内が同じ色に見える」が通ってしまう。
+        for dark in [false, true] {
+            for (i, a) in DEFAULT_AGE_COLORS.iter().enumerate() {
+                for b in &DEFAULT_AGE_COLORS[i + 1..] {
+                    let (x, y) = if dark { (a.2, b.2) } else { (a.1, b.1) };
+                    let d = delta_e(x, y);
+                    assert!(
+                        d >= MIN_BAND_DELTA_E,
+                        "{} と {} の {} 既定色が ΔE {d:.1} しか離れていない",
+                        a.0.as_str(),
+                        b.0.as_str(),
+                        if dark { "ダーク" } else { "ライト" }
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn config_example_documents_the_current_age_defaults() {
+        // #865 の色表と同じ drift 検出を経過時間の帯にも掛ける。
+        for (section, dark) in [("age_light", false), ("age_dark", true)] {
+            let documented = documented_colors(section);
+            let actual: BTreeMap<String, u32> = DEFAULT_AGE_COLORS
+                .iter()
+                .map(|(b, light, dk)| (b.as_str().to_string(), if dark { *dk } else { *light }))
+                .collect();
+            assert_eq!(
+                documented, actual,
+                "config.toml.example の [file_colors.{section}] が既定色と食い違う"
+            );
+        }
     }
 }

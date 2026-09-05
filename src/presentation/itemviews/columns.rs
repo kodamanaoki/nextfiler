@@ -239,6 +239,15 @@ pub fn column_count() -> usize {
     BUILTIN_COLUMNS.len()
 }
 
+/// レジストリに載っている**すべての**列の ID を定義順で返す。
+///
+/// [`toggleable_columns`] と違い、自動増減する場所列（#653）も含む。「この列だけが〜する」
+/// を検査するときの対照集合で、列を 1 つ足したら自動でその列も検査対象になる（列名を
+/// 手で並べた表だと、新しい列が静かに検査を迂回する）。
+pub fn all_columns() -> impl Iterator<Item = ColumnId> {
+    BUILTIN_COLUMNS.iter().map(|d| d.id)
+}
+
 /// トグル可能な基本列の ID を正準順で返す（#836）。Name が先頭。ヘッダーの列選択メニューに
 /// 並ぶ集合であり、**既定の可視カラム集合ではない**（既定は [`default_columns`]）。
 pub fn toggleable_columns() -> impl Iterator<Item = ColumnId> {

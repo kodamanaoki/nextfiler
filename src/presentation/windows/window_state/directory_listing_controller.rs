@@ -260,7 +260,8 @@ struct RowDecorators {
     cut: crate::presentation::itemviews::clipboard::CutDecorator,
     /// 拡張子グループごとの文字色と、隠しファイルの淡色表示（#865）。偽装ファイル名の
     /// 警告色（#1372）も同じ装飾器が持つ——警告と拡張子色は同じ `text_color` を奪い合うため、
-    /// 優先度をこの `Vec` の並び順ではなく装飾器の内側で解決している。
+    /// 優先度をこの `Vec` の並び順ではなく装飾器の内側で解決している。更新日時の経過時間色
+    /// （#1416）も同居するが、こちらは `modified_color` を触るので優先度の関係を持たない。
     file_colors: crate::presentation::itemviews::file_colors::FileColorDecorator,
     /// アイテム状態オーバーレイ（#479）。表示するフォルダーが決まらないと装飾器を作れないため、
     /// ここでは共有ハンドルだけ持ち、[`into_vec`](RowDecorators::into_vec) で組み立てる。

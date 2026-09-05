@@ -180,6 +180,17 @@ pub struct ItemRoles {
     /// 展開トグルには及ばない（行全体を染めると一覧が読みにくく、操作部品の状態も誤って伝わる）。
     /// 行そのものの状態を表したいときは [`dimmed`](Self::dimmed) を使う。
     pub text_color: Option<u32>,
+    /// **更新日時列**の文字色の上書き（#1416）。`None` は他の列と同じ既定色。
+    /// 色は `0x00BB_GGRR`（Win32 `COLORREF` の生値）。
+    ///
+    /// [`text_color`](Self::text_color) と別のフィールドにしてあるのは、経過時間の色分けが
+    /// 拡張子別色分け（#865）や偽装名の警告（#1372）と**同じ行で同時に出る**ため。1 つの
+    /// `text_color` を共有すると、どちらか一方が静かに消えるか、名前と更新日時が同じ色に
+    /// 染まって「どちらの軸の色か」が読めなくなる。
+    ///
+    /// **効くのは更新日時列だけ**で、作成日時列（#1500）や他の列には及ばない。列を持たない
+    /// グリッド表示では出ない（適用先の列そのものが無い）。
+    pub modified_color: Option<u32>,
     /// 行に重ねるオーバーレイ/バッジのリスト（#887 拡張基盤）。既定は空。状態オーバーレイ（#479）・
     /// フォルダー比較マーク（#861）等の [`RowDecorator`] が記述子を積むと renderer が隅へ描く。
     pub overlays: Vec<RowOverlay>,
@@ -203,7 +214,8 @@ pub struct ItemRoles {
 /// 安定 ID（source index 等）をキーに事前計算した結果を参照するだけに留め、`decorate` 内で
 /// 同期 I/O や重い計算を行わないこと。
 pub trait RowDecorator: Send + Sync {
-    /// `item` に対応する `roles` の `text_color` / `overlays` / `dimmed` を必要に応じて埋める。
+    /// `item` に対応する `roles` の `text_color` / `modified_color` / `overlays` / `dimmed` を
+    /// 必要に応じて埋める。
     /// 何もしなければ既定の描画（単色・オーバーレイ無し・非薄表示）になる。可視行ごと・再描画ごとに
     /// 呼ばれるため軽量に保つこと（詳細はトレイトのドキュメント参照）。
     fn decorate(&self, item: &FileItem, roles: &mut ItemRoles);
@@ -1164,6 +1176,7 @@ pub fn file_item_roles(
         // 基本ロールは無装飾。色・オーバーレイ・薄表示は（設定されていれば）`RowDecorator` が
         // 上書きする（#887 / #872）。
         text_color: None,
+        modified_color: None,
         overlays: Vec::new(),
         dimmed: false,
     }

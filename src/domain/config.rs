@@ -845,6 +845,39 @@ impl AppConfig {
             .map(String::as_str)
     }
 
+    /// 更新日時を経過時間の帯ごとに色分けするか（#1416）。**未設定は無効**（オプトイン）。
+    ///
+    /// [`file_colors_enabled`](Self::file_colors_enabled) から独立に効く。色が乗る列が
+    /// 別（拡張子色は名前列・こちらは更新日時列）で、片方を切ったからもう片方も切る、
+    /// という関係が無いため。ハイコントラスト中に出さないのは他の色分けと同じ
+    /// （判定は `FileColorTable::build`）。
+    pub fn modified_age_colors_enabled(&self) -> bool {
+        self.file_colors
+            .as_ref()
+            .and_then(|c| c.age_colors)
+            .unwrap_or(false)
+    }
+
+    /// 指定テーマでの経過時間の色の上書き（#1416）。「帯の名前 → `"#RRGGBB"`」。未設定なら空。
+    ///
+    /// [`file_color_overrides`](Self::file_color_overrides) と同じく、綴りの妥当性
+    /// （帯の名前が実在するか・色が読めるか）はここでは判定しない。壊れた 1 行で他の帯まで
+    /// 落とさないよう、解釈は読み手が項目ごとに行う。
+    pub fn modified_age_color_overrides(&self, dark: bool) -> &BTreeMap<String, String> {
+        static EMPTY: std::sync::LazyLock<BTreeMap<String, String>> =
+            std::sync::LazyLock::new(BTreeMap::new);
+        self.file_colors
+            .as_ref()
+            .and_then(|c| {
+                if dark {
+                    c.age_dark.as_ref()
+                } else {
+                    c.age_light.as_ref()
+                }
+            })
+            .unwrap_or(&EMPTY)
+    }
+
     /// 登録済みビューアーのコマンドライン前置き（#855）。未登録なら `None`。
     ///
     /// #1384 以降は [`viewer_rules`](Self::viewer_rules) のどれにも一致しなかったときの
@@ -1433,6 +1466,26 @@ pub struct FileColorConfig {
     /// 警告色をダークテーマで上書きする。形式は [`suspicious_light`](Self::suspicious_light) と同じ。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub suspicious_dark: Option<String>,
+    /// 更新日時を経過時間の帯ごとに色分けするか（#1416）。`None`/未設定は**無効**。
+    ///
+    /// この 1 つだけ既定が「無効」なのは、対象が**全ファイル**だから——拡張子色分けは
+    /// 該当する種別だけ、偽装名の警告は稀な名前だけに付くのに対し、経過時間はどの行にも
+    /// 必ず 1 つ当てはまる。既定で入れると一覧の見た目が全行変わってしまうため、
+    /// Issue の指定どおりオプトインにする。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub age_colors: Option<bool>,
+    /// 経過時間の帯ごとの色をライトテーマで上書きする。「帯の名前 → `"#RRGGBB"`」。
+    ///
+    /// 帯の名前は `day` / `week` / `month` / `older`（`AgeBand::as_str`）。
+    /// [`light`](Self::light) のマップに混ぜないのは、あちらのキーが
+    /// [`FileTypeGroup::as_str`] の綴りに限られるため（`suspicious_light` と同じ理由）。
+    ///
+    /// [`FileTypeGroup::as_str`]: crate::domain::file_type_group::FileTypeGroup::as_str
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub age_light: Option<BTreeMap<String, String>>,
+    /// 経過時間の帯ごとの色をダークテーマで上書きする。形式は [`age_light`](Self::age_light) と同じ。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub age_dark: Option<BTreeMap<String, String>>,
 }
 
 /// アイテム状態オーバーレイ（#479）。`[overlays]` セクション。
@@ -4329,12 +4382,19 @@ auto_fit = true
                 warn_suspicious_names: Some(false),
                 suspicious_light: Some("#A3006E".to_string()),
                 suspicious_dark: Some("#FF8AC8".to_string()),
+                age_colors: Some(true),
+                age_light: Some(BTreeMap::from([("day".to_string(), "#C43E00".to_string())])),
+                age_dark: Some(BTreeMap::from([(
+                    "older".to_string(),
+                    "#A8B0BE".to_string(),
+                )])),
             }),
             ..Default::default()
         };
         let toml_str = toml::to_string(&config).expect("serialize");
         assert!(toml_str.contains("[file_colors]"), "{toml_str}");
         assert!(toml_str.contains("[file_colors.light]"), "{toml_str}");
+        assert!(toml_str.contains("[file_colors.age_light]"), "{toml_str}");
         let parsed: AppConfig = toml::from_str(&toml_str).expect("deserialize");
         assert_eq!(parsed.file_colors, config.file_colors);
         assert!(!parsed.file_colors_enabled());
@@ -4352,6 +4412,53 @@ auto_fit = true
         assert!(!parsed.warn_suspicious_names());
         assert_eq!(parsed.suspicious_name_color(false), Some("#A3006E"));
         assert_eq!(parsed.suspicious_name_color(true), Some("#FF8AC8"));
+        // 経過時間の色分け（#1416）も同じセクションを往復する。
+        assert!(parsed.modified_age_colors_enabled());
+        assert_eq!(
+            parsed
+                .modified_age_color_overrides(false)
+                .get("day")
+                .map(String::as_str),
+            Some("#C43E00")
+        );
+        assert_eq!(
+            parsed
+                .modified_age_color_overrides(true)
+                .get("older")
+                .map(String::as_str),
+            Some("#A8B0BE")
+        );
+        // ここもテーマを跨がない（ライトに書いた帯がダーク側へ漏れない）。
+        assert!(
+            parsed
+                .modified_age_color_overrides(true)
+                .get("day")
+                .is_none()
+        );
+    }
+
+    /// #1416: 経過時間の色分けは**オプトイン**。キーが無い config でも、`[file_colors]` の
+    /// 他の軸（既定オン）に引きずられて有効にならない。
+    #[test]
+    fn test_modified_age_colors_default_to_off() {
+        assert!(!AppConfig::default().modified_age_colors_enabled());
+        assert!(
+            AppConfig::default()
+                .modified_age_color_overrides(false)
+                .is_empty()
+        );
+        assert!(
+            AppConfig::default()
+                .modified_age_color_overrides(true)
+                .is_empty()
+        );
+        // セクションはあるがキーが無い場合も同じ（他の軸は有効のまま）。
+        let config = AppConfig {
+            file_colors: Some(FileColorConfig::default()),
+            ..Default::default()
+        };
+        assert!(!config.modified_age_colors_enabled());
+        assert!(config.file_colors_enabled());
     }
 
     /// #1372: `[file_colors]` に警告のキーが無い旧 config は「有効・内蔵既定色」として扱う。
