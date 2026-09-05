@@ -100,7 +100,7 @@ const DEFAULT_COLORS: &[(FileTypeGroup, u32, u32)] = &[
 const SUSPICIOUS_COLOR: (u32, u32) = (0xA3006E, 0xFF82D1);
 
 /// 更新日時の経過時間の帯（#1416）。並び順が新しい順で、そのまま
-/// [`FileColorTable::age`] の添字になる。
+/// `FileColorTable` が持つ色表の添字になる。
 ///
 /// 境界は固定（24 時間 / 7 日 / 30 日）で設定にしない。帯の数と境界を可変にすると、
 /// 「既定色と帯が 1 対 1 に対応する」という前提が崩れて上書きの規約が書けなくなる。
@@ -397,8 +397,9 @@ impl RowDecorator for FileColorDecorator {
         // 奪い合わない（同じ行に両方出る）。
         //
         // 表が色を持たない（既定・設定で無効・ハイコントラスト）ときは短絡して、現在時刻の
-        // 取得すら起こさない——`decorate` は可視行ごと・再描画ごとに走る。日時を持たない FS の
-        // 項目（`last_modified: None`）は更新日時列も `<unknown>` なので、色も付けない。
+        // 取得すら起こさない——`decorate` は可視行ごと・再描画ごとに走り、さらに列幅の
+        // オートフィット（#1829）の候補集めは**モデル全周**で `data()` を引く。日時を持たない FS の
+        // 項目（`last_modified: None`）は更新日時列も `----` なので、色も付けない。
         if let Some(age) = table.age
             && let Some(modified) = item.last_modified
         {
@@ -1324,22 +1325,53 @@ mod tests {
     #[test]
     fn each_band_paints_the_modified_column() {
         // 帯の代表値は境界から十分離しておく（上のテストが境界を持つ）。
+        //
+        // **両テーマを `FileColorTable::build` に通す**。定数表どうしを比べるだけだと、
+        // `resolve_age_colors` の `if dark { .. } else { .. }` を取り違えてもコントラストの門
+        // （定数表しか見ない）ごと素通りし、ダークの下地にライト用の暗い色が乗る
+        // （セルフレビュー medium）。
+        for dark in [false, true] {
+            let state = FileColorState::new();
+            state.refresh(&tokens(dark), &age_config());
+            for (hours, band) in [
+                (1, AgeBand::Day),
+                (24 * 3, AgeBand::Week),
+                (24 * 15, AgeBand::Month),
+                (24 * 100, AgeBand::Older),
+            ] {
+                let roles = decorate(
+                    &state,
+                    &aged_item("a.txt", Duration::from_secs(hours * 3600)),
+                );
+                assert_eq!(
+                    roles.modified_color,
+                    age_color(band, dark),
+                    "{hours} 時間前が {band:?}（dark={dark}）で塗られていない"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_age_override_applies_per_theme() {
+        // 上書きの解決もテーマを跨がない。`resolve_age_colors` が引くマップを取り違えると、
+        // ライトに書いた色がダークでも出る（またはその逆）。
+        let config = AppConfig {
+            file_colors: Some(FileColorConfig {
+                age_colors: Some(true),
+                age_light: Some(BTreeMap::from([("day".to_string(), "#123456".to_string())])),
+                age_dark: Some(BTreeMap::from([("day".to_string(), "#ABCDEF".to_string())])),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
         let state = FileColorState::new();
-        state.refresh(&tokens(false), &age_config());
-        for (hours, band) in [
-            (1, AgeBand::Day),
-            (24 * 3, AgeBand::Week),
-            (24 * 15, AgeBand::Month),
-            (24 * 100, AgeBand::Older),
-        ] {
-            let roles = decorate(
-                &state,
-                &aged_item("a.txt", Duration::from_secs(hours * 3600)),
-            );
+        for (dark, expected) in [(false, 0x123456), (true, 0xABCDEF)] {
+            state.refresh(&tokens(dark), &config);
             assert_eq!(
-                roles.modified_color,
-                age_color(band, false),
-                "{hours} 時間前が {band:?} で塗られていない"
+                decorate(&state, &aged_item("a.txt", Duration::from_secs(3600))).modified_color,
+                Some(to_colorref(expected).0),
+                "dark={dark} で別テーマの上書きを引いている"
             );
         }
     }
@@ -1382,7 +1414,7 @@ mod tests {
 
     #[test]
     fn an_item_without_a_timestamp_gets_no_age_color() {
-        // 更新日時を供給しない FS・個々の項目（列は `<unknown>`）。色だけ付くと、
+        // 更新日時を供給しない FS・個々の項目（列は `----`）。色だけ付くと、
         // 値が無いセルが「ある帯に属している」ように見える。
         let state = FileColorState::new();
         state.refresh(&tokens(false), &age_config());
@@ -1560,17 +1592,26 @@ mod tests {
     fn age_bands_are_mutually_distinguishable() {
         // ランプは隣接帯の色相が近いのが正しいので、門は色相距離ではなく色差（ΔE76）。
         // ここを緩めると「1 週間以内と 1 か月以内が同じ色に見える」が通ってしまう。
+        //
+        // **通常の文字色（`text_primary`）も同じ集合に入れる**。帯どうしだけを比べると、
+        // ある帯が「色分けを切ったときの色」とほぼ同じでも門を通り、その帯だけ何も伝わらない
+        // 状態になる（セルフレビュー low）。灰色寄りの `older` がいちばん近いので、そこが門。
         for dark in [false, true] {
-            for (i, a) in DEFAULT_AGE_COLORS.iter().enumerate() {
-                for b in &DEFAULT_AGE_COLORS[i + 1..] {
-                    let (x, y) = if dark { (a.2, b.2) } else { (a.1, b.1) };
-                    let d = delta_e(x, y);
+            let theme = if dark { "ダーク" } else { "ライト" };
+            let mut colors: Vec<(&str, u32)> = DEFAULT_AGE_COLORS
+                .iter()
+                .map(|(band, light, dk)| (band.as_str(), if dark { *dk } else { *light }))
+                .collect();
+            colors.push((
+                "（通常の文字色）",
+                colorref_to_rgb(tokens(dark).text_primary),
+            ));
+            for (i, (name_a, a)) in colors.iter().enumerate() {
+                for (name_b, b) in &colors[i + 1..] {
+                    let d = delta_e(*a, *b);
                     assert!(
                         d >= MIN_BAND_DELTA_E,
-                        "{} と {} の {} 既定色が ΔE {d:.1} しか離れていない",
-                        a.0.as_str(),
-                        b.0.as_str(),
-                        if dark { "ダーク" } else { "ライト" }
+                        "{name_a} と {name_b} の{theme}既定色が ΔE {d:.1} しか離れていない"
                     );
                 }
             }

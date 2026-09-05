@@ -2478,6 +2478,44 @@ mod tests {
     }
 
     #[test]
+    fn the_cell_color_is_actually_wired_into_the_row_drawing() {
+        // 上の検査は `cell_text_color` を純関数として測るだけなので、**呼び出し口ごと消えても
+        // 緑のまま**になる（色が 1 つも出なくなっても CI は通る）。GDI の描画そのものは
+        // 単体テストから観測できないので、代わりに「セル描画の直前で色を入れている」ことを
+        // 製品側のソースで固定する（セルフレビュー medium）。
+        //
+        // 数えるのは `#[cfg(test)]` より前のスライスだけ——テストコードにも同じ綴りがあるため、
+        // ファイル全体で `contains` すると本数が合わなくなる。
+        let src = include_str!("renderer.rs");
+        let product = src
+            .split_once("#[cfg(test)]")
+            .expect("テストモジュールの目印が見つからない")
+            .0;
+        assert_eq!(
+            product
+                .matches("cell_text_color(spec.column, &roles)")
+                .count(),
+            1,
+            "セル描画から `cell_text_color` の呼び出しが消えている（経過時間の色が出なくなる）"
+        );
+        // 引いた色が `SetTextColor` へ渡っていること。整形に依存しないよう、綴りの位置ではなく
+        // 「呼び出しの直前 200 文字の中にある」で見る（前後は日本語コメントなので**文字**単位。
+        // バイトで切ると UTF-8 の境界を割って panic する）。
+        let call = product
+            .find("cell_text_color(spec.column, &roles)")
+            .expect("呼び出しが無い");
+        let before = &product[..call];
+        let window: String = before
+            .chars()
+            .skip(before.chars().count().saturating_sub(200))
+            .collect();
+        assert!(
+            window.contains("SetTextColor"),
+            "`cell_text_color` の戻り値が `SetTextColor` へ渡っていない:\n{window}"
+        );
+    }
+
+    #[test]
     fn a_settled_backplate_matches_the_pre_motion_colors() {
         // フェード（#682）は状態の**間**を埋めるだけで、静止した見た目は #675 / #731 のまま。
         // 端がずれると、アニメーションを切っている環境で配色が変わってしまう。

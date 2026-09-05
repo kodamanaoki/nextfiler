@@ -205,7 +205,8 @@ presentation 層に置いてテーマ色を参照してよい（trait は applic
 
 > **装飾器は複数差せる**（#865 で `Option<Arc<_>>` から `Vec<Arc<_>>` へ広げた）。現在は
 > 拡張子別色分けと経過時間の色分け（#865 / #1416 の `FileColorDecorator`）・切り取り薄表示（#872 の `CutDecorator`）・
-> 状態オーバーレイ（#479 の `OverlayDecorator`）の 3 つが載っている。束ねているのは
+> ファイルタグ（#1317 の `TagDecorator`）・状態オーバーレイ（#479 の `OverlayDecorator`）の
+> 4 つが載っている。束ねているのは
 > `directory_listing_controller.rs` の `RowDecorators` で、**装飾器を足すときはそこだけを直せば**
 > `build_list_model` の全呼び出しに行き渡る。
 >

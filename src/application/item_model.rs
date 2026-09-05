@@ -144,10 +144,10 @@ pub struct ItemRoles {
     pub size_text: String,
     /// 種別列のテキスト。`ParentDir` は空。
     pub type_text: String,
-    /// 更新日時列のテキスト。`ParentDir` は空、未取得は `<unknown>`。
+    /// 更新日時列のテキスト。`ParentDir` は空、未取得は `----`（`file-date-unknown`）。
     pub modified_text: String,
     /// 作成日時列のテキスト（#1500）。書式は `modified_text` と同じ。`ParentDir` は空。
-    /// **作成日時を供給しない FS（S3・SFTP/FTP・書庫・Dropbox 等）では常に `<unknown>`** になる。
+    /// **作成日時を供給しない FS（S3・SFTP/FTP・書庫・Dropbox 等）では常に `----`** になる。
     pub created_text: String,
     /// 場所列のテキスト（#653）。検索結果（`search://`）表示時のみ、各項目の所在フォルダーを
     /// 検索起点 `base` 基準の相対パスで表す。通常のディレクトリ一覧・ツリーでは常に空。
@@ -1132,7 +1132,7 @@ pub fn file_item_roles(
     };
 
     // 日時列（更新日時 / 作成日時 #1500）は同じ規則で整形する。`..`（ParentDir）は空、
-    // 値を持たない項目は `<unknown>`。作成日時を供給しない FS では後者になる。
+    // 値を持たない項目は `----`。作成日時を供給しない FS では後者になる。
     let format_date = |at: Option<std::time::SystemTime>| {
         if item.file_type == FileType::ParentDir {
             String::new()

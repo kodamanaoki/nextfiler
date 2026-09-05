@@ -1327,6 +1327,94 @@ unknown_key_kept_by_hand = 42
         assert_eq!(config.window.width, 1024);
     }
 
+    /// `config.toml.example` の `[file_colors]` 一族を**コメント解除して**読み込み、書いた
+    /// とおりに効くことを確かめる。
+    ///
+    /// 上の [`test_config_example_loads_as_written`] は example を全行コメントのまま読むので、
+    /// コメントの内側にある**書式の誤りを素通りする**。この節はほぼ全部がコメントで、しかも
+    /// 経過時間の色分け（#1416）はオプトインなので、**利用者がこの機能へ辿り着く唯一の道が
+    /// このコメント解除**になる。
+    ///
+    /// 実際に踏んだ落とし穴（セルフレビュー high）: `age_colors = true` を
+    /// `[file_colors.dark]` より後ろへ置くと、TOML の規則でその行は `file_colors.dark`
+    /// テーブルの中に入る。`dark` は `BTreeMap<String, String>` なので bool が入った時点で
+    /// **`AppConfig` 全体のデシリアライズが失敗し、設定がまるごと既定へ戻る**（#1290 / #1446 の
+    /// 経路）。色表を見るだけのテストでは、色の値は合っているので緑のままだった。
+    #[test]
+    fn test_config_example_file_colors_block_is_valid_when_uncommented() {
+        let example = include_str!("../../config.toml.example");
+        let mut uncommented = String::new();
+        let mut inside = false;
+        for line in example.lines() {
+            let line = line.trim_end();
+            if line == "# [file_colors]" {
+                inside = true;
+            }
+            if !inside {
+                continue;
+            }
+            // コメントブロックを抜けたら節の終わり（次の節との間は空行）。
+            if !line.starts_with('#') {
+                break;
+            }
+            let Some(body) = line.strip_prefix("# ") else {
+                continue; // `#` だけの区切り行。
+            };
+            // 散文は `#   ・…` のように字下げされるか `=` を持たないので、ここには当たらない。
+            let is_table = body.starts_with('[');
+            let is_key = body.split_once('=').is_some_and(|(key, _)| {
+                let key = key.trim();
+                !key.is_empty()
+                    && key
+                        .chars()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+            });
+            if is_table || is_key {
+                uncommented.push_str(body);
+                uncommented.push('\n');
+            }
+        }
+        assert!(
+            uncommented.contains("age_colors"),
+            "example から [file_colors] の節を拾えていない（見出しの綴りが変わった？）:\n{uncommented}"
+        );
+
+        let (_temp_file, repo) = setup_temp_config();
+        fs::write(_temp_file.path(), &uncommented).expect("テスト用 TOML 書き込みに失敗しました");
+        let config = repo.load();
+
+        // デシリアライズが失敗すると `load` は**まるごと既定**を返す。既定と違う値を
+        // 1 つ以上見ないと、その失敗を検出できない。
+        assert!(
+            config.modified_age_colors_enabled(),
+            "example の age_colors が届いていない（既定は false）。\
+             テーブルの外に置けているか確認すること:\n{uncommented}"
+        );
+        assert_eq!(
+            config
+                .file_color_overrides(false)
+                .get("executable")
+                .map(String::as_str),
+            Some("#B3261E")
+        );
+        assert_eq!(
+            config
+                .modified_age_color_overrides(false)
+                .get("day")
+                .map(String::as_str),
+            Some("#C43E00")
+        );
+        assert_eq!(
+            config
+                .modified_age_color_overrides(true)
+                .get("older")
+                .map(String::as_str),
+            Some("#A8B0BE")
+        );
+        assert!(config.warn_suspicious_names());
+        assert_eq!(config.suspicious_name_color(false), Some("#A3006E"));
+    }
+
     /// registered_folders がインラインテーブルの配列としてまとめて書き出され、
     /// テーブル配列（`[[registered_folders]]`）にならないことを確認する。
     #[test]
