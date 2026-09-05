@@ -3,25 +3,21 @@ use windows::Win32::Graphics::Gdi::HFONT;
 use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, WINDOW_STYLE, WS_CHILD, WS_VISIBLE};
 use windows::core::w;
 
-use crate::domain::config::{
-    AppConfig as Config, NEW_TAB_FIND_EXISTING_NEVER, NEW_TAB_FIND_EXISTING_PANE,
-    NEW_TAB_LOCATION_CURRENT, NEW_TAB_LOCATION_HOME,
-};
-use crate::presentation::dialogs::control_builder::{ControlBuilder, GroupMember};
+use crate::domain::config::AppConfig as Config;
+use crate::presentation::dialogs::control_builder::ControlBuilder;
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 
 use crate::presentation::dialogs::settings_dialog::layout::scale_to_dpi as s;
 use crate::presentation::dialogs::settings_dialog::panel::SettingsPanel;
 
+// 402〜404 と 408 は #1992 でタブの設定を `panel_tab.rs`（2400 番台）へ移したときに空いた。
+// **詰め直さない**——残った id を動かすと、この帯を参照している検査や将来の差分が id の
+// 意味ごと入れ替わる。空き番は次にこのパネルへ行を足すときに使う。
 pub const ID_CHECK_DUAL_PANE: i32 = 400;
 pub const ID_CHECK_TREE_VIEW: i32 = 401;
-pub const ID_LABEL_NEW_TAB: i32 = 402;
-pub const ID_RADIO_NEW_TAB_CURRENT: i32 = 403;
-pub const ID_RADIO_NEW_TAB_HOME: i32 = 404;
 pub const ID_CHECK_DIM_INACTIVE_PANE: i32 = 405;
 pub const ID_CHECK_NATURAL_SORT: i32 = 406;
 pub const ID_CHECK_FILTER_CLEAR_ON_GO_UP: i32 = 407;
-pub const ID_CHECK_NEW_TAB_FIND_EXISTING: i32 = 408;
 pub const ID_CHECK_BLANK_DBLCLICK_GO_UP: i32 = 409;
 pub const ID_CHECK_TOOLBAR: i32 = 410;
 pub const ID_CHECK_STATUS_BAR: i32 = 411;
@@ -38,34 +34,25 @@ const ROW_STATUS_BAR: (i32, i32, i32, i32) = (16, 112, 300, 24);
 const ROW_DIM_INACTIVE_PANE: (i32, i32, i32, i32) = (16, 144, 300, 24);
 const ROW_ALTERNATING_ROWS: (i32, i32, i32, i32) = (16, 176, 420, 24);
 // 群と群のあいだも 8px（行間と同じ）にしてある。#1829 の 1 行を足した時点で最下端が
-// `BUTTON_AREA_TOP`（446）を超えたため、16px 空けていた 2 か所を詰めて 16px を捻り出した。
-// 群の区切りは「新しいタブで開く場所」のラベル行が担う。**このパネルはもう 2px しか余って
-// いない**ので、次に行を足すときは既存の行を削るかカテゴリを分けること
-// （`the_rows_stack_without_overlapping_inside_the_panel` が超過を落とす）。
-const ROW_NEW_TAB_LABEL: (i32, i32, i32, i32) = (16, 208, 300, 20);
-const ROW_NEW_TAB_CURRENT: (i32, i32, i32, i32) = (16, 232, 300, 24);
-const ROW_NEW_TAB_HOME: (i32, i32, i32, i32) = (16, 260, 300, 24);
-const ROW_NEW_TAB_FIND_EXISTING: (i32, i32, i32, i32) = (16, 292, 420, 24);
-const ROW_NATURAL_SORT: (i32, i32, i32, i32) = (16, 324, 360, 24);
-const ROW_FILTER_CLEAR_ON_GO_UP: (i32, i32, i32, i32) = (16, 356, 420, 24);
-const ROW_BLANK_DBLCLICK_GO_UP: (i32, i32, i32, i32) = (16, 388, 420, 24);
-const ROW_AUTO_FIT_COLUMNS: (i32, i32, i32, i32) = (16, 420, 420, 24);
+// `BUTTON_AREA_TOP`（446）を超え、残り 2px まで詰まっていた——#1992 でタブの 4 行
+// （新規タブで開く場所・既存タブへの合流）を「タブ」カテゴリへ移し、116px を空けた。
+// 次に行を足すときも `the_rows_stack_without_overlapping_inside_the_panel` が超過を落とす。
+const ROW_NATURAL_SORT: (i32, i32, i32, i32) = (16, 208, 360, 24);
+const ROW_FILTER_CLEAR_ON_GO_UP: (i32, i32, i32, i32) = (16, 240, 420, 24);
+const ROW_BLANK_DBLCLICK_GO_UP: (i32, i32, i32, i32) = (16, 272, 420, 24);
+const ROW_AUTO_FIT_COLUMNS: (i32, i32, i32, i32) = (16, 304, 420, 24);
 
 /// 生成順に並べた行の矩形。`reposition` が [`DisplayPanel::controls_in_row_order`] と
 /// **同じ長さの配列**として対にするので、片方だけ増やすとコンパイルが通らない。
 ///
 /// 件数は `DISPLAY_IDS` とも突き合わせる（`the_rows_stack_without_overlapping_inside_the_panel`）。
-const ROWS: [(i32, i32, i32, i32); 14] = [
+const ROWS: [(i32, i32, i32, i32); 10] = [
     ROW_DUAL_PANE,
     ROW_TREE_VIEW,
     ROW_TOOLBAR,
     ROW_STATUS_BAR,
     ROW_DIM_INACTIVE_PANE,
     ROW_ALTERNATING_ROWS,
-    ROW_NEW_TAB_LABEL,
-    ROW_NEW_TAB_CURRENT,
-    ROW_NEW_TAB_HOME,
-    ROW_NEW_TAB_FIND_EXISTING,
     ROW_NATURAL_SORT,
     ROW_FILTER_CLEAR_ON_GO_UP,
     ROW_BLANK_DBLCLICK_GO_UP,
@@ -73,7 +60,6 @@ const ROWS: [(i32, i32, i32, i32); 14] = [
 ];
 
 const BS_AUTOCHECKBOX: u32 = 0x0003;
-const BS_AUTORADIOBUTTON: u32 = 0x0009;
 const BM_SETCHECK: u32 = 0x00F1;
 const BM_GETCHECK: u32 = 0x00F0;
 const BST_CHECKED: usize = 1;
@@ -81,17 +67,13 @@ const BST_UNCHECKED: usize = 0;
 
 /// フォント適用の対象。ラベルも含める（含めないとダイアログのフォントが当たらず、
 /// システム既定の見た目のまま残る）。
-const DISPLAY_IDS: [i32; 14] = [
+const DISPLAY_IDS: [i32; ROWS.len()] = [
     ID_CHECK_DUAL_PANE,
     ID_CHECK_TREE_VIEW,
     ID_CHECK_TOOLBAR,
     ID_CHECK_STATUS_BAR,
     ID_CHECK_DIM_INACTIVE_PANE,
     ID_CHECK_ALTERNATING_ROWS,
-    ID_LABEL_NEW_TAB,
-    ID_RADIO_NEW_TAB_CURRENT,
-    ID_RADIO_NEW_TAB_HOME,
-    ID_CHECK_NEW_TAB_FIND_EXISTING,
     ID_CHECK_NATURAL_SORT,
     ID_CHECK_FILTER_CLEAR_ON_GO_UP,
     ID_CHECK_BLANK_DBLCLICK_GO_UP,
@@ -99,10 +81,12 @@ const DISPLAY_IDS: [i32; 14] = [
 ];
 
 /// 表示カテゴリのパネル。デュアルペイン/ツリービュー表示・非アクティブペインの減光（#1429）・
-/// 交互行色（#1430）のチェックボックスと、新規タブの初期表示（#1261）のラジオボタン、
-/// 既存タブへの合流（#1712）・
-/// 自然順ソート（#1357）・即時フィルター中の「上へ」（#1442）・余白のダブルクリックで「上へ」
-/// （#1506）・ツールバー / ステータスバーの表示（#1505）のチェックボックスを保持する。
+/// 交互行色（#1430）・自然順ソート（#1357）・即時フィルター中の「上へ」（#1442）・
+/// 余白のダブルクリックで「上へ」（#1506）・ツールバー / ステータスバーの表示（#1505）・
+/// 全列の常時オートフィット（#1829）のチェックボックスを保持する。
+///
+/// タブまわりの設定（新規タブで開く場所 #1261 / 既存タブへの合流 #1712）は #1992 で
+/// 「タブ」カテゴリ（`panel_tab.rs`）へ移した。
 pub struct DisplayPanel {
     container: HWND,
     dual_pane: HWND,
@@ -111,10 +95,6 @@ pub struct DisplayPanel {
     status_bar: HWND,
     dim_inactive_pane: HWND,
     alternating_rows: HWND,
-    new_tab_label: HWND,
-    new_tab_current: HWND,
-    new_tab_home: HWND,
-    new_tab_find_existing: HWND,
     natural_sort: HWND,
     filter_clear_on_go_up: HWND,
     blank_dblclick_go_up: HWND,
@@ -211,62 +191,6 @@ pub fn create(
             ROW_ALTERNATING_ROWS.3,
         )
         .id(ID_CHECK_ALTERNATING_ROWS)
-        .build()?;
-
-    // 新規タブの初期表示（#1261）。
-    let new_tab_label = ControlBuilder::new(parent, dpi)
-        .text(&crate::fl!("settings-display-new-tab-label"))
-        .style(WS_CHILD | WS_VISIBLE)
-        .rect(
-            ROW_NEW_TAB_LABEL.0,
-            ROW_NEW_TAB_LABEL.1,
-            ROW_NEW_TAB_LABEL.2,
-            ROW_NEW_TAB_LABEL.3,
-        )
-        .id(ID_LABEL_NEW_TAB)
-        .build()?;
-
-    let new_tab_current = ControlBuilder::new(parent, dpi)
-        .class(w!("BUTTON"))
-        .text(&crate::fl!("settings-display-new-tab-current"))
-        .style(WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_AUTORADIOBUTTON))
-        .rect(
-            ROW_NEW_TAB_CURRENT.0,
-            ROW_NEW_TAB_CURRENT.1,
-            ROW_NEW_TAB_CURRENT.2,
-            ROW_NEW_TAB_CURRENT.3,
-        )
-        .id(ID_RADIO_NEW_TAB_CURRENT)
-        .build()?;
-
-    let new_tab_home = ControlBuilder::new(parent, dpi)
-        .class(w!("BUTTON"))
-        .text(&crate::fl!("settings-display-new-tab-home"))
-        .group_member(GroupMember::Radio)
-        .style(WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_AUTORADIOBUTTON))
-        .rect(
-            ROW_NEW_TAB_HOME.0,
-            ROW_NEW_TAB_HOME.1,
-            ROW_NEW_TAB_HOME.2,
-            ROW_NEW_TAB_HOME.3,
-        )
-        .id(ID_RADIO_NEW_TAB_HOME)
-        .build()?;
-
-    // 既存タブへの合流（#1712）。「新しいタブで開く」の設定なので新規タブの並びへ置く。
-    // ラジオの群はここで閉じる——`ControlBuilder` が既定で `WS_GROUP` を付けるので、
-    // 閉じるために書くことは無い（#1697）。
-    let new_tab_find_existing = ControlBuilder::new(parent, dpi)
-        .class(w!("BUTTON"))
-        .text(&crate::fl!("settings-display-new-tab-find-existing"))
-        .style(check_style)
-        .rect(
-            ROW_NEW_TAB_FIND_EXISTING.0,
-            ROW_NEW_TAB_FIND_EXISTING.1,
-            ROW_NEW_TAB_FIND_EXISTING.2,
-            ROW_NEW_TAB_FIND_EXISTING.3,
-        )
-        .id(ID_CHECK_NEW_TAB_FIND_EXISTING)
         .build()?;
 
     // 自然順ソート（#1357）。
@@ -443,34 +367,6 @@ pub fn create(
             Some(WPARAM(alternating_check)),
             Some(LPARAM(0)),
         );
-
-        // 未設定・未知の値はどちらも既定（カレントパス）側を選ぶ (#1261)。
-        let home = config.new_tab_opens_home();
-        SendMessageW(
-            new_tab_current,
-            BM_SETCHECK,
-            Some(WPARAM(if home { BST_UNCHECKED } else { BST_CHECKED })),
-            Some(LPARAM(0)),
-        );
-        SendMessageW(
-            new_tab_home,
-            BM_SETCHECK,
-            Some(WPARAM(if home { BST_CHECKED } else { BST_UNCHECKED })),
-            Some(LPARAM(0)),
-        );
-
-        // #1712: 既定はオフ。未設定・未知の値はどちらも「常に新規タブ」で開く。
-        let find_existing_check = if config.new_tab_finds_existing() {
-            BST_CHECKED
-        } else {
-            BST_UNCHECKED
-        };
-        SendMessageW(
-            new_tab_find_existing,
-            BM_SETCHECK,
-            Some(WPARAM(find_existing_check)),
-            Some(LPARAM(0)),
-        );
     }
 
     DialogHelper::apply_font_to_controls(parent, &DISPLAY_IDS, h_font);
@@ -483,10 +379,6 @@ pub fn create(
         status_bar,
         dim_inactive_pane,
         alternating_rows,
-        new_tab_label,
-        new_tab_current,
-        new_tab_home,
-        new_tab_find_existing,
         natural_sort,
         filter_clear_on_go_up,
         blank_dblclick_go_up,
@@ -497,7 +389,7 @@ pub fn create(
 impl DisplayPanel {
     /// `ROWS` と 1:1 で対応する、生成順のコントロール。
     ///
-    /// 長さを `ROWS` と同じ 14 に固定してあるので、行を足して片方だけ直すとコンパイルが
+    /// 長さを `ROWS` と同じに固定してあるので、行を足して片方だけ直すとコンパイルが
     /// 通らない（`zip` で組むと末尾が黙って落ちる）。
     fn controls_in_row_order(&self) -> [HWND; ROWS.len()] {
         [
@@ -507,10 +399,6 @@ impl DisplayPanel {
             self.status_bar,
             self.dim_inactive_pane,
             self.alternating_rows,
-            self.new_tab_label,
-            self.new_tab_current,
-            self.new_tab_home,
-            self.new_tab_find_existing,
             self.natural_sort,
             self.filter_clear_on_go_up,
             self.blank_dblclick_go_up,
@@ -537,25 +425,6 @@ impl SettingsPanel for DisplayPanel {
         config.window.show_status_bar = Self::is_checked(self.status_bar);
         write_dim_inactive(config, Self::is_checked(self.dim_inactive_pane));
         write_alternating_rows(config, Self::is_checked(self.alternating_rows));
-        // 既定側も明示的に書き出す。書かないと、ホームから戻したときに旧値が残る (#1261)。
-        config.window.new_tab_location = Some(
-            if Self::is_checked(self.new_tab_home) {
-                NEW_TAB_LOCATION_HOME
-            } else {
-                NEW_TAB_LOCATION_CURRENT
-            }
-            .to_string(),
-        );
-        // 既定側も明示的に書き出す（#1712）。書かないと、合流を切ったつもりが `None` へ
-        // 戻らず旧値のまま残る（#1261 と同じ理由）。
-        config.window.new_tab_find_existing = Some(
-            if Self::is_checked(self.new_tab_find_existing) {
-                NEW_TAB_FIND_EXISTING_PANE
-            } else {
-                NEW_TAB_FIND_EXISTING_NEVER
-            }
-            .to_string(),
-        );
         // 既定（ON）側も明示的に書き出す。`natural_sort_enabled()` は未設定を ON と読むので、
         // 書かないと OFF にしたつもりが次回起動で ON へ戻る (#1357)。
         config.sort.get_or_insert_with(Default::default).natural =
@@ -701,68 +570,40 @@ mod tests {
         );
     }
 
-    /// #1681: パネル内のコントロールが Tab 巡回に入り、ラジオは矢印キーで群内に閉じる。
+    /// #1681: パネル内のコントロールが Tab 巡回に入り、チェックボックスは 1 つずつ群を閉じる。
     ///
     /// 測るのは `IsDialogMessageW` が Tab / 矢印キーの行き先を決めるのに使うのと同じ 2 関数。
     /// パネルは入れ物（`WS_EX_CONTROLPARENT`）の中にあるので、**群の判定が入れ物越しでも
-    /// 効くこと**まで一緒に確かめている。
+    /// 効くこと**まで一緒に確かめている。ラジオ群は #1992 で「タブ」パネルへ移ったので、
+    /// そちらの同名テストが見る。
     #[test]
-    fn the_new_tab_radios_form_a_group_reachable_by_tab() {
+    fn the_checkboxes_are_reachable_by_tab_and_each_closes_its_group() {
         let host = PanelHost::visible();
         create(host.container(), HFONT::default(), 96, &Config::default())
             .expect("表示パネルを作れない");
 
-        let current = host.control(ID_RADIO_NEW_TAB_CURRENT);
-        let home = host.control(ID_RADIO_NEW_TAB_HOME);
-        let natural = host.control(ID_CHECK_NATURAL_SORT);
-        let find_existing = host.control(ID_CHECK_NEW_TAB_FIND_EXISTING);
-
+        let dual = host.control(ID_CHECK_DUAL_PANE);
         assert_eq!(
             host.next_tab_item(host.start()),
-            host.control(ID_CHECK_DUAL_PANE),
+            dual,
             "パネル先頭のチェックボックスへ Tab が届かない"
         );
         assert_eq!(
-            host.next_tab_item(current),
-            find_existing,
-            "Tab はラジオ群をまたいで次のコントロールへ進む（群の 2 番目は飛ばす）"
-        );
-
-        assert_eq!(
-            host.next_group_item(current),
-            home,
-            "矢印キーで群内の次のラジオへ移らない"
-        );
-        assert_eq!(
-            host.next_group_item(home),
-            current,
-            "群の末尾から先頭へ折り返さない（下のチェックボックスまで伸びている）"
+            host.next_tab_item(dual),
+            host.control(ID_CHECK_TREE_VIEW),
+            "Tab が次のチェックボックスへ進まない"
         );
 
         // ラジオ以外は 1 コントロール 1 群。**STATIC も群の一員になる**（`GetNextDlgGroupItem`
-        // は `WS_TABSTOP` を見ない）ので、閉じていないと矢印キーがラベルへ着地する（#1697）。
-        let dim = host.control(ID_CHECK_DIM_INACTIVE_PANE);
-        assert_eq!(
-            host.next_group_item(dim),
-            dim,
-            "チェックボックスの群が隣まで伸びている"
-        );
-        let alternating = host.control(ID_CHECK_ALTERNATING_ROWS);
-        assert_eq!(
-            host.next_group_item(alternating),
-            alternating,
-            "交互行色（#1430）のチェックボックスの群が新規タブのラベルまで伸びている"
-        );
-        assert_eq!(
-            host.next_group_item(natural),
-            natural,
-            "チェックボックスの群が隣まで伸びている"
-        );
-        assert_eq!(
-            host.next_group_item(find_existing),
-            find_existing,
-            "合流のチェックボックス（#1712）がラジオの群を閉じていない"
-        );
+        // は `WS_TABSTOP` を見ない）ので、閉じていないと矢印キーが隣へ着地する（#1697）。
+        for id in DISPLAY_IDS {
+            let hwnd = host.control(id);
+            assert_eq!(
+                host.next_group_item(hwnd),
+                hwnd,
+                "id={id} のチェックボックスの群が隣まで伸びている"
+            );
+        }
     }
 
     /// #1429: オフへ戻した設定は `Some(false)` として書き出す。キーごと消すと旧 `true` が

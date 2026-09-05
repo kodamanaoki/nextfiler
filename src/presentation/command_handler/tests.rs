@@ -2712,7 +2712,8 @@ fn open_in_new_tab_targets_the_focused_list_row() {
         VirtualPath::Physical(std::path::PathBuf::from(r"C:\list_dir"))
     );
     assert_eq!(
-        setup.state.ui.pane_manager.panes[0].active_tab_index, 0,
+        setup.state.ui.pane_manager.panes[0].active_tab_index(),
+        0,
         "バックグラウンドで開く（表示中のタブは切り替わらない）"
     );
 }

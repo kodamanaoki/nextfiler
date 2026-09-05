@@ -646,6 +646,7 @@ impl MainWindowInitializer {
             };
 
             // Create ListView (オーナードロー統一ビュー) for each tab
+            let active_tab_idx = pane.active_tab_index();
             for (tab_idx, tab) in pane.tabs.iter_mut().enumerate() {
                 if let Ok(lv) = crate::presentation::itemviews::item_list_view::ItemListView::new(
                     window,
@@ -654,7 +655,7 @@ impl MainWindowInitializer {
                 ) {
                     let boxed_lv: Box<dyn ListViewOperation> = Box::new(lv);
                     // Set visibility: only active tab is visible
-                    let is_active = tab_idx == pane.active_tab_index;
+                    let is_active = tab_idx == active_tab_idx;
                     boxed_lv.set_visible(is_active);
 
                     tab.list_view = Some(boxed_lv);

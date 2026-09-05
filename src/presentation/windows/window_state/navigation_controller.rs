@@ -396,7 +396,7 @@ impl NavigationController {
         if let Some(lv) = &pane.active_tab().list_view {
             lv.set_visible(false);
         }
-        pane.active_tab_index = new_tab_index;
+        pane.set_active_tab_index(new_tab_index);
         let listview_id = if pane_index == 0 {
             id::LIST_VIEW
         } else {

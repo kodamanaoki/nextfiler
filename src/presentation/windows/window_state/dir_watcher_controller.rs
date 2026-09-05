@@ -362,7 +362,7 @@ impl DirWatcherController {
         let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
             return false;
         };
-        let active = pane.active_tab_index;
+        let active = pane.active_tab_index();
         // 名前は閉じる前に採る（閉じたあとの `pane` は別のタブを指している）。
         let name = gone_display_name(pane.get_current_path());
 

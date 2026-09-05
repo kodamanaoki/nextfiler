@@ -143,10 +143,46 @@ impl PaneLifecycleController {
             .and_then(|p| p.tabs.get(tab_idx))
             .map(|t| t.view_id);
 
+        // **削除後に表示するタブを、削除の前に同一性で確定する**（#1992）。閉じるのが
+        // アクティブタブなら落とし先は設定（`window.close_tab_focus`）で、判断は
+        // `tab_ops::next_active_after_close` **1 本**が持つ——ここを `Pane::remove_tab` の
+        // 丸め込み任せにすると、設定が中クリック / 右クリックの「タブを閉じる」にだけ効かない。
+        //
+        // 閉じるのが**非アクティブ**なタブなら、表示中のタブは変わってはいけない。`remove_tab`
+        // はアクティブを番号で据え置くので、手前のタブを消すとそのままでは 1 つ後ろのタブへ
+        // すり替わる（`tab_ops::close_tabs` が #1734 で解いたのと同じ問題）。
+        let next_active_view_id = state
+            .ui
+            .pane_manager
+            .panes
+            .get(pane_index)
+            .filter(|pane| pane.tabs.len() > 1)
+            .and_then(|pane| {
+                let active = pane.active_tab_index();
+                if active != tab_idx {
+                    return pane.tabs.get(active).map(|tab| tab.view_id);
+                }
+                let view_ids: Vec<_> = pane.tabs.iter().map(|tab| tab.view_id).collect();
+                let recent_first: Vec<_> = pane.activation_history_recent_first().collect();
+                crate::presentation::keyboard::tab_ops::next_active_after_close(
+                    crate::presentation::keyboard::tab_ops::close_tab_focus(state),
+                    &[tab_idx],
+                    &view_ids,
+                    active,
+                    &recent_first,
+                )
+                .and_then(|index| pane.tabs.get(index).map(|tab| tab.view_id))
+            });
+
         if let Some(pane) = state.ui.pane_manager.panes.get_mut(pane_index) {
             if pane.tabs.len() > 1 {
                 // RAIIによりTabがドロップされる際にListViewも自動破棄される
                 pane.remove_tab(tab_idx);
+                if let Some(index) = next_active_view_id
+                    .and_then(|view_id| pane.tabs.iter().position(|tab| tab.view_id == view_id))
+                {
+                    pane.switch_tab(index);
+                }
                 if let Some(view_id) = removed_view_id {
                     RolesController::cleanup_roles_for_view(state, view_id);
                 }
@@ -323,5 +359,108 @@ mod tests {
 
         PaneLifecycleController::set_dual_mode(&mut state, false, dummy_hwnd);
         assert_eq!(state.ui.pane_manager.panes.len(), 1);
+    }
+
+    /// 帯のクリック経路（中クリック / 右クリックの「タブを閉じる」）で使うテスト状態。
+    /// タブは `[C:\, one, two, three]` で、`active` を表示中にする。
+    fn state_with_tabs(active: usize) -> WindowState {
+        let mut state = create_test_state();
+        for name in [r"D:\one", r"D:\two", r"D:\three"] {
+            state.ui.pane_manager.panes[0].add_tab(
+                crate::domain::virtual_path::VirtualPath::from_physical(std::path::PathBuf::from(
+                    name,
+                )),
+            );
+        }
+        state.ui.pane_manager.panes[0].switch_tab(active);
+        state
+    }
+
+    fn active_path(state: &WindowState) -> String {
+        state.ui.pane_manager.panes[0]
+            .active_tab()
+            .navigator
+            .get_current_path()
+            .to_string_lossy()
+    }
+
+    fn tab_paths(state: &WindowState) -> Vec<String> {
+        state.ui.pane_manager.panes[0]
+            .tabs
+            .iter()
+            .map(|tab| tab.navigator.get_current_path().to_string_lossy())
+            .collect()
+    }
+
+    /// 落とし先の方針を `state` へ差し込む（#1992）。
+    fn set_close_tab_focus(state: &mut WindowState, value: &str) {
+        use crate::domain::config::{AppConfig, ConfigStore, WindowConfig};
+
+        struct FixedConfigStore(AppConfig);
+        impl ConfigStore for FixedConfigStore {
+            fn load(&self) -> AppConfig {
+                self.0.clone()
+            }
+            fn save(&self, _config: &AppConfig) -> Result<(), Box<dyn std::error::Error>> {
+                Ok(())
+            }
+        }
+
+        let config = AppConfig {
+            window: WindowConfig {
+                close_tab_focus: Some(value.to_string()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        state.services.config_repository = Some(std::sync::Arc::new(FixedConfigStore(config)));
+    }
+
+    /// **帯のクリックでも設定した落とし先が効く**（#1992）。
+    ///
+    /// この経路は `tab_ops::close_tabs` を通らない別経路で、#1992 まで `Pane::remove_tab` の
+    /// 丸め込み任せだった——規則を 1 か所（`next_active_after_close`）に閉じたことを、
+    /// コマンド経路とは別に測る。既定（右）を対照に並べてある。
+    #[test]
+    fn the_band_click_path_honours_the_configured_focus() {
+        use crate::domain::config::{CLOSE_TAB_FOCUS_LEFT, CLOSE_TAB_FOCUS_RIGHT};
+
+        // 期待は index ではなく**閉じる前のパス**で書く。index で書くと、繰り上がりで
+        // たまたま合った値を「正しい」と読んでしまう。
+        for (value, expected_index) in [(CLOSE_TAB_FOCUS_RIGHT, 3), (CLOSE_TAB_FOCUS_LEFT, 1)] {
+            let mut state = state_with_tabs(2);
+            set_close_tab_focus(&mut state, value);
+            let expected = tab_paths(&state)[expected_index].clone();
+
+            PaneLifecycleController::close_tab(
+                &mut state,
+                HWND(std::ptr::null_mut()),
+                0,
+                LPARAM(2),
+            );
+
+            assert_eq!(active_path(&state), expected, "{value}");
+        }
+    }
+
+    /// **非アクティブなタブを帯から閉じても、表示中のタブは変わらない**（#1992）。
+    ///
+    /// `Pane::remove_tab` はアクティブを番号で据え置くので、手前のタブを消すと素では
+    /// 1 つ後ろのタブへすり替わる（`tab_ops::close_tabs` が #1734 で解いたのと同じ問題が、
+    /// この経路には残っていた）。**パスで見る**——index だけ見ると繰り上がった値が正しく
+    /// 見えてしまう。
+    #[test]
+    fn closing_an_earlier_tab_from_the_band_keeps_the_visible_tab() {
+        let mut state = state_with_tabs(2);
+        let before = active_path(&state);
+
+        PaneLifecycleController::close_tab(&mut state, HWND(std::ptr::null_mut()), 0, LPARAM(0));
+
+        assert_eq!(active_path(&state), before, "表示中のタブがすり替わった");
+        assert_eq!(
+            state.ui.pane_manager.panes[0].active_tab_index(),
+            1,
+            "番号は 1 つ繰り上がる"
+        );
     }
 }

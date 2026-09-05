@@ -593,7 +593,8 @@ mod tests {
             "増えたタブは `item_map` のパスを指すべき"
         );
         assert_eq!(
-            state.ui.pane_manager.panes[0].active_tab_index, 0,
+            state.ui.pane_manager.panes[0].active_tab_index(),
+            0,
             "表示中のタブは切り替わらない"
         );
     }
@@ -668,7 +669,8 @@ mod tests {
                 "増えたタブは `item_map` のパスを指すべき"
             );
             assert_eq!(
-                state.ui.pane_manager.panes[0].active_tab_index, 0,
+                state.ui.pane_manager.panes[0].active_tab_index(),
+                0,
                 "表示中のタブは切り替わらない"
             );
         }

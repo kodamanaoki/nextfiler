@@ -708,6 +708,20 @@ impl AppConfig {
         self.window.new_tab_find_existing.as_deref() == Some(NEW_TAB_FIND_EXISTING_PANE)
     }
 
+    /// アクティブタブを閉じたあとにどのタブをアクティブにするか（#1992）。
+    /// **未設定・未知の値はすべて既定**＝[`CloseTabFocus::Right`]（閉じた位置の次のタブ）へ
+    /// 倒す。綴りを解釈するのはここだけで、下流（`tab_ops::next_active_after_close`）は
+    /// 成立している値しか受け取らない。
+    pub fn close_tab_focus(&self) -> CloseTabFocus {
+        match self.window.close_tab_focus.as_deref() {
+            Some(CLOSE_TAB_FOCUS_LEFT) => CloseTabFocus::Left,
+            Some(CLOSE_TAB_FOCUS_FIRST) => CloseTabFocus::First,
+            Some(CLOSE_TAB_FOCUS_LAST) => CloseTabFocus::Last,
+            Some(CLOSE_TAB_FOCUS_RECENT) => CloseTabFocus::Recent,
+            _ => CloseTabFocus::Right,
+        }
+    }
+
     /// 表示中のフォルダーが消えたときに、祖先へ移らずそのタブを閉じるか（#1991）。
     /// **未設定は無効**＝最寄りの既存の祖先へ移る（#552 からの現行挙動）。`"close-tab"` 以外の値
     /// （未知の文字列を含む）はすべて既定へ倒す。
@@ -2656,6 +2670,15 @@ pub struct WindowConfig {
     /// 受け取らない。
     #[serde(default)]
     pub startup_folder: Option<String>,
+    /// アクティブタブを閉じたあと、どのタブをアクティブにするか（#1992）。
+    /// `"right"`（右のタブ・既定＝現行挙動）/ `"left"` / `"first"` / `"last"` /
+    /// `"recent"`（直前にアクティブだったタブ）。読み取りは
+    /// [`AppConfig::close_tab_focus`] を使う。
+    ///
+    /// `new_tab_location` と同じく enum ではなく文字列で持つ（未知の値で config 全体が
+    /// 既定へ落ちるのを避けるため）。未設定・未知の値はいずれも既定＝右のタブ。
+    #[serde(default)]
+    pub close_tab_focus: Option<String>,
 }
 
 /// [`WindowConfig::new_tab_location`] の値: カレントパス（既定）。
@@ -2674,6 +2697,39 @@ pub const STARTUP_LOCATION_RESTORE: &str = "restore";
 pub const STARTUP_LOCATION_FOLDER: &str = "folder";
 /// [`WindowConfig::startup_location`] の値: ホーム画面（`home://`, #681）を開く。
 pub const STARTUP_LOCATION_HOME: &str = "home";
+
+/// [`WindowConfig::close_tab_focus`] の値: 右のタブ（既定・現行挙動）。
+pub const CLOSE_TAB_FOCUS_RIGHT: &str = "right";
+/// [`WindowConfig::close_tab_focus`] の値: 左のタブ。
+pub const CLOSE_TAB_FOCUS_LEFT: &str = "left";
+/// [`WindowConfig::close_tab_focus`] の値: 先頭のタブ。
+pub const CLOSE_TAB_FOCUS_FIRST: &str = "first";
+/// [`WindowConfig::close_tab_focus`] の値: 末尾のタブ。
+pub const CLOSE_TAB_FOCUS_LAST: &str = "last";
+/// [`WindowConfig::close_tab_focus`] の値: 直前にアクティブだったタブ。
+pub const CLOSE_TAB_FOCUS_RECENT: &str = "recent";
+
+/// アクティブタブを閉じたあとの落とし先（#1992）。綴りの解釈は
+/// [`AppConfig::close_tab_focus`] だけが持つ。
+///
+/// **どれを選んでも「残っているタブ」の中から選ぶ**——一括クローズでは基準の隣が一緒に
+/// 消えることがあるため、規則は「その向きで最初に**生存している**タブ」になる。実際の
+/// 選択は `tab_ops::next_active_after_close` 1 か所が行う。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CloseTabFocus {
+    /// 右（後ろ）で最初に残るタブ。無ければ左へ回る（既定・現行挙動）。
+    #[default]
+    Right,
+    /// 左（手前）で最初に残るタブ。無ければ右へ回る。
+    Left,
+    /// 残っているタブのうち最も先頭に近いもの。
+    First,
+    /// 残っているタブのうち最も末尾に近いもの。
+    Last,
+    /// 直前にアクティブだったタブ（活性化履歴が新しい順で最初に残るもの）。
+    /// 履歴に残るタブが無ければ [`Right`](Self::Right) と同じ規則へ倒す。
+    Recent,
+}
 
 /// 起動時に開く場所（#1472）。綴りの解釈は [`AppConfig::startup_location`] だけが持ち、
 /// ここへ届くのは**成立している組み合わせだけ**になる。
@@ -2719,6 +2775,7 @@ impl Default for WindowConfig {
             new_tab_find_existing: None,
             startup_location: None,
             startup_folder: None,
+            close_tab_focus: None,
         }
     }
 }

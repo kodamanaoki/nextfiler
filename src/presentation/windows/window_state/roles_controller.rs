@@ -553,7 +553,7 @@ impl RolesController {
         let Some((pane_idx, tab_idx)) = target else {
             return;
         };
-        let active_tab_idx = state.ui.pane_manager.panes[pane_idx].active_tab_index;
+        let active_tab_idx = state.ui.pane_manager.panes[pane_idx].active_tab_index();
         if tab_idx != active_tab_idx {
             // 非アクティブタブ: 描画は次回 active 時に列挙→再投入されるためここでは破棄。
             return;
