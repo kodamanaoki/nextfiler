@@ -1,23 +1,29 @@
 //! 「一般 > 自動更新」パネル（#1375）。ディレクトリ監視の効き方を調整する。
 //!
-//! ここで扱うのは**保存する 3 つ**だけで、自動更新の一時停止はセッション限りの状態なので
+//! ここで扱うのは**保存する 4 つ**だけで、自動更新の一時停止はセッション限りの状態なので
 //! 出さない（表示メニューの「自動更新」から切り替える）。止めたまま再起動できてしまうと、
 //! 一覧が黙って古いまま出続けるため保存しない。
+//!
+//! 4 つ目（#1991・表示中のフォルダーが消えたときにタブを閉じるか）だけはチューニングではなく
+//! **動作の選択**。それでもここに置くのは、消えたフォルダーを畳む機構そのものが自動更新の
+//! 一部だからで、一時停止中は既定・close-tab のどちらを選んでも何も起きない。
 //!
 //! 空欄は「既定」を意味する。数値は読み書きの両方で
 //! [`watch_tuning`](crate::application::watch_tuning) の同じ定数へクランプする——保存値と
 //! 実際に効く値がずれると、設定を見ても挙動が説明できなくなる（#1420 と同じ形）。
 
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Gdi::HFONT;
 use windows::Win32::UI::WindowsAndMessaging::{
     ES_AUTOHSCROLL, ES_MULTILINE, ES_NUMBER, ES_WANTRETURN, GetWindowTextLengthW, GetWindowTextW,
-    WINDOW_STYLE, WS_BORDER, WS_CHILD, WS_VISIBLE, WS_VSCROLL,
+    SendMessageW, WINDOW_STYLE, WS_BORDER, WS_CHILD, WS_VISIBLE, WS_VSCROLL,
 };
 use windows::core::w;
 
 use crate::application::watch_tuning::{MAX_DEBOUNCE_MS, MIN_DEBOUNCE_MS};
-use crate::domain::config::AppConfig as Config;
+use crate::domain::config::{
+    AppConfig as Config, WATCH_ON_FOLDER_GONE_ANCESTOR, WATCH_ON_FOLDER_GONE_CLOSE_TAB,
+};
 use crate::presentation::dialogs::control_builder::ControlBuilder;
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 
@@ -32,6 +38,7 @@ pub const ID_WATCH_MAX_ITEMS_LABEL: i32 = 1403;
 pub const ID_WATCH_MAX_ITEMS_EDIT: i32 = 1404;
 pub const ID_WATCH_EXCLUDES_LABEL: i32 = 1405;
 pub const ID_WATCH_EXCLUDES_EDIT: i32 = 1406;
+pub const ID_WATCH_CLOSE_TAB_CHECK: i32 = 1407;
 
 // 行送りは 96dpi 換算で 20px（144dpi 実測 30px、#867）。
 //
@@ -44,25 +51,40 @@ const DEBOUNCE_LABEL: (i32, i32, i32, i32) = (16, 108, 460, 20);
 const DEBOUNCE_EDIT: (i32, i32, i32, i32) = (16, 130, 120, 24);
 const MAX_ITEMS_LABEL: (i32, i32, i32, i32) = (16, 162, 460, 20);
 const MAX_ITEMS_EDIT: (i32, i32, i32, i32) = (16, 184, 120, 24);
-const EXCLUDES_LABEL: (i32, i32, i32, i32) = (16, 216, 460, 40);
-// 1 行 1 パターンの複数行入力。OK/キャンセルの領域（446）の手前で止める。
-const EXCLUDES_EDIT: (i32, i32, i32, i32) = (16, 260, 460, 180);
+// **2 行ぶん取る**（`BS_MULTILINE` 付き）。文言はチェックボックスの箱ぶん（約 20px）狭い幅に
+// 流し込まれるので、日本語でも英語でも 460 の 1 行には収まらない。1 行ぶんで切ると 2 行目が
+// 黙って消える（#1384 で踏んだのと同じ見積もり誤り）。高さは**最も嵩む言語**で決める。
+const CLOSE_TAB_CHECK: (i32, i32, i32, i32) = (16, 216, 460, 40);
+const EXCLUDES_LABEL: (i32, i32, i32, i32) = (16, 264, 460, 40);
+// 1 行 1 パターンの複数行入力。OK/キャンセルの領域（446）の手前で止める。#1991 の 1 行を
+// 足したぶん、ここの高さを 180 → 132 へ詰めた。
+const EXCLUDES_EDIT: (i32, i32, i32, i32) = (16, 308, 460, 132);
 
-const ALL_IDS: [i32; 7] = [
+const ALL_IDS: [i32; 8] = [
     ID_WATCH_DESC_LABEL,
     ID_WATCH_DEBOUNCE_LABEL,
     ID_WATCH_DEBOUNCE_EDIT,
     ID_WATCH_MAX_ITEMS_LABEL,
     ID_WATCH_MAX_ITEMS_EDIT,
+    ID_WATCH_CLOSE_TAB_CHECK,
     ID_WATCH_EXCLUDES_LABEL,
     ID_WATCH_EXCLUDES_EDIT,
 ];
+
+/// チェックボックスの生成と読み取りに使う Win32 定数（`panel_display` と同じ値）。
+const BS_AUTOCHECKBOX: u32 = 0x0003;
+const BS_MULTILINE: u32 = 0x2000;
+const BM_SETCHECK: u32 = 0x00F1;
+const BM_GETCHECK: u32 = 0x00F0;
+const BST_CHECKED: usize = 1;
+const BST_UNCHECKED: usize = 0;
 
 /// 自動更新カテゴリのパネル。
 pub struct WatchPanel {
     container: HWND,
     debounce: HWND,
     max_items: HWND,
+    close_tab: HWND,
     excludes: HWND,
 }
 
@@ -181,6 +203,35 @@ pub fn create(
         .id(ID_WATCH_MAX_ITEMS_EDIT)
         .build()?;
 
+    // **生成順がそのまま Tab 順**（メインループに `IsDialogMessage` が無く、順序は z オーダー）
+    // なので、除外のラベルより前に作る。
+    let close_tab = ControlBuilder::new(parent, dpi)
+        .class(w!("BUTTON"))
+        .text(&crate::fl!("settings-watch-close-tab-label"))
+        .style(WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_AUTOCHECKBOX) | WINDOW_STYLE(BS_MULTILINE))
+        .rect(
+            CLOSE_TAB_CHECK.0,
+            CLOSE_TAB_CHECK.1,
+            CLOSE_TAB_CHECK.2,
+            CLOSE_TAB_CHECK.3,
+        )
+        .id(ID_WATCH_CLOSE_TAB_CHECK)
+        .build()?;
+
+    // #1991: 既定はオフ。`[watch]` セクションが無い旧 config も未チェックで開く。
+    unsafe {
+        SendMessageW(
+            close_tab,
+            BM_SETCHECK,
+            Some(WPARAM(if config.closes_tab_when_folder_gone() {
+                BST_CHECKED
+            } else {
+                BST_UNCHECKED
+            })),
+            Some(LPARAM(0)),
+        );
+    }
+
     ControlBuilder::new(parent, dpi)
         .text(&crate::fl!("settings-watch-excludes-label"))
         .rect(
@@ -219,6 +270,7 @@ pub fn create(
         container: parent,
         debounce,
         max_items,
+        close_tab,
         excludes,
     }))
 }
@@ -240,6 +292,16 @@ impl SettingsPanel for WatchPanel {
             read_number::<u32>(self.debounce).map(|ms| ms.clamp(MIN_DEBOUNCE_MS, MAX_DEBOUNCE_MS));
         watch.max_items = read_number::<usize>(self.max_items);
         watch.excludes = Some(text_to_excludes(&read_edit(self.excludes)));
+        // 既定側も明示的に書き出す（#1991）。書かないと、閉じるのを切ったつもりが `None` へ
+        // 戻らず `"close-tab"` のまま残る（#1261 / #1712 と同じ理由）。
+        watch.on_folder_gone = Some(
+            if is_checked(self.close_tab) {
+                WATCH_ON_FOLDER_GONE_CLOSE_TAB
+            } else {
+                WATCH_ON_FOLDER_GONE_ANCESTOR
+            }
+            .to_string(),
+        );
         config.watch = Some(watch);
     }
 
@@ -272,12 +334,20 @@ impl SettingsPanel for WatchPanel {
         }
         place(self.debounce, DEBOUNCE_EDIT);
         place(self.max_items, MAX_ITEMS_EDIT);
+        place(self.close_tab, CLOSE_TAB_CHECK);
         place(self.excludes, EXCLUDES_EDIT);
     }
 
     fn apply_font(&self, font: HFONT) {
         DialogHelper::apply_font_to_controls(self.container, &ALL_IDS, font);
     }
+}
+
+/// チェックボックスが入っているか。
+fn is_checked(hwnd: HWND) -> bool {
+    let checked =
+        unsafe { SendMessageW(hwnd, BM_GETCHECK, Some(WPARAM(0)), Some(LPARAM(0))).0 as usize };
+    checked == BST_CHECKED
 }
 
 /// エディットのテキストを前後の空白を落として読み取る。空欄は空文字列。
@@ -363,6 +433,7 @@ mod tests {
             ("デバウンスの入力", DEBOUNCE_EDIT),
             ("閾値のラベル", MAX_ITEMS_LABEL),
             ("閾値の入力", MAX_ITEMS_EDIT),
+            ("タブを閉じるチェック", CLOSE_TAB_CHECK),
             ("除外のラベル", EXCLUDES_LABEL),
             ("除外の入力", EXCLUDES_EDIT),
         ];

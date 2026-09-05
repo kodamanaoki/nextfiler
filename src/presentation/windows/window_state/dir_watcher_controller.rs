@@ -286,12 +286,21 @@ impl DirWatcherController {
             .map(|p| p.get_current_path().clone())
     }
 
-    /// 「消えている」と判定されたペインを祖先へ移す (#552)。同期経路
+    /// 「消えている」と判定されたペインを畳む (#552)。同期経路
     /// （[`Self::handle_self_deletion`]）と背景確認の完了（[`Self::handle_existence_probed`]）で
-    /// **判定後の振る舞いを 1 か所に揃える**ための共有点。
+    /// **判定後の振る舞いを 1 か所に揃える**ための共有点。ローカルと非ローカル、監視あり
+    /// （周期タイマー）と監視なし（列挙後の 1 回）の 4 経路がすべてここへ入る。
     ///
     /// `ancestor` を遅延で受けるのは、下の in-flight ガードに掛かるときに祖先探索の
     /// ファイルシステム問い合わせごと省くため。
+    ///
+    /// **畳み方は 2 つあり、選ぶのは設定だけ (#1991)。** 既定は従来どおり祖先へ移り、
+    /// `watch.on_folder_gone = "close-tab"` ならそのタブを閉じる。**どちらを選んでも「いつ
+    /// 畳むか」は変わらない**——判定（`Missing` だけを消滅とみなす・一時停止中は動かない・
+    /// 列挙中は見送る・祖先が全滅なら何もしない）はここより上のまま共有で、設定が差し替えるのは
+    /// 動詞だけ。とくに**祖先が求まったときにしか閉じない**ので、リムーバブルの取り外しや
+    /// マップ解除（#661）はフォールバック先ごと消えて「何もしない」に落ち、閉じるための条件を
+    /// 別に設けずに済んでいる。
     fn apply_fallback(
         state: &mut WindowState,
         window: HWND,
@@ -315,7 +324,61 @@ impl DirWatcherController {
         let Some(ancestor) = ancestor() else {
             return;
         };
+        // 設定は畳むたびに読む（`tab_ops` の新規タブ経路と同じ規約で、設定ダイアログで変えた
+        // 直後の 1 回目から効かせるため）。ここは「確かに消えている」と分かったときにしか通らない
+        // 稀な経路なので、TOML の解析を挟んでも体感に出ない。
+        let closes_tab = state
+            .services
+            .config_repository
+            .as_ref()
+            .map(|repo| repo.load())
+            .unwrap_or_default()
+            .closes_tab_when_folder_gone();
+        if closes_tab && DirWatcherController::close_gone_tab(state, window, pane_index) {
+            return;
+        }
         NavigationController::navigate_to_path(state, window, pane_index, ancestor, None);
+    }
+
+    /// 消えたフォルダーを表示していたタブを閉じる (#1991)。実際に閉じたら `true`。
+    ///
+    /// 閉じるのは [`tab_ops::close_tabs`] へ委譲する——タブを閉じる後始末（ホームとの入れ替え・
+    /// 再列挙・監視の張り替え・Panel 通知・フォーカス復元・レイアウト）は #1428 でそこへ 1 本化
+    /// してあり、ここで書き直すと片方だけ落とす。
+    ///
+    /// **最後の 1 枚は閉じない**（`close_tabs` の規則）。そのとき `false` を返して呼び出し元の
+    /// 祖先への移動へ落ちるのが「落とし先」で、枚数によってペインを畳んだり `home://` へ飛ばしたり
+    /// はしない——落とし先が枚数で変わると、同じ設定なのに起きることが説明できなくなる。
+    ///
+    /// 閉じたことはトーストで知らせる。祖先へ移った場合はアドレスバーとツリーに移動の痕跡が残るが、
+    /// タブが消えると画面に何も残らない。名前は [`display_safe`] を通す (#1987)——消えたのが
+    /// `photo\u{202E}gnp.exe` のような名前でも、綴りをそのまま出さない。
+    ///
+    /// [`tab_ops::close_tabs`]: crate::presentation::keyboard::tab_ops::close_tabs
+    /// [`display_safe`]: crate::domain::suspicious_name::display_safe
+    fn close_gone_tab(state: &mut WindowState, window: HWND, pane_index: usize) -> bool {
+        use crate::presentation::components::toast_notification::ToastOptions;
+
+        let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
+            return false;
+        };
+        let active = pane.active_tab_index;
+        // 名前は閉じる前に採る（閉じたあとの `pane` は別のタブを指している）。
+        let name = gone_display_name(pane.get_current_path());
+
+        if !unsafe {
+            crate::presentation::keyboard::tab_ops::close_tabs(state, window, pane_index, &[active])
+        } {
+            return false;
+        }
+
+        if let Some(toast) = &mut state.ui.toast_manager {
+            toast.show(ToastOptions::info(crate::fl!(
+                "toast-tab-closed-folder-gone",
+                name = name
+            )));
+        }
+        true
     }
 
     /// 全ペインの表示中**ローカル**フォルダーが健在かを**背景スレッドで**確かめ始める
@@ -1057,6 +1120,25 @@ fn nearest_existing_ancestor_vpath(
     }
 }
 
+/// 消えたフォルダーをトーストで名指すときの綴り (#1991)。
+///
+/// トーストは本物のウィンドウを作るのでテストの足場から回せず、`fl!` もロケールの読み込みが
+/// 済んでいない単体テストではキーをそのまま返す。**知らせる材料を組むところだけ**を純関数に
+/// しておけば、綴りの規則は決定的に固定できる（#1987 の `display_items` と同じ形）。
+///
+/// 名前は [`display_safe`] を通す (#1987)。消えたのが `photo\u{202E}gnp.exe` のような名前でも、
+/// 綴りをそのままトーストへ出さない——ここは「何が消えたか」を伝える唯一の場所なので、
+/// 見た目が実体と違ってはいけない。
+///
+/// 末端の名前が取れない場所（ドライブ直下・疑似ルート）はアドレスバーと同じ綴りへ落とす。
+/// `C:\` を「名前なし」と出しても何が閉じたのか分からない。
+///
+/// [`display_safe`]: crate::domain::suspicious_name::display_safe
+fn gone_display_name(gone: &VirtualPath) -> String {
+    let name = gone.file_name().unwrap_or_else(|| gone.address_bar_path());
+    crate::domain::suspicious_name::display_safe(&name).into_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1136,6 +1218,190 @@ mod tests {
                 .in_flight_listing
                 .is_none(),
             "確認中に移動していれば結果は捨てるべき"
+        );
+    }
+
+    // ---- 表示中フォルダーが消えたときの動作 (#1991) -----------------------------
+    //
+    // 判定（`Missing` だけを消滅とみなす・一時停止中は動かない・列挙中は見送る）は上の #552 /
+    // #1198 の経路が持っており、ここで見るのは **`apply_fallback` が選ぶ動詞**だけ。祖先は
+    // クロージャで渡せるので、ファイルシステムに触らず決定的に回せる。
+
+    /// `[watch] on_folder_gone` を据えたテスト状態。タブは `C:\`（`Pane::new` の初期タブ）に
+    /// `D:\one` を足した 2 枚で、アクティブは 2 枚目。
+    ///
+    /// 帯（`MockTabControl`）を挿すのは、挿すまで UI 追随の行が 1 度も実行されないため
+    /// （#1428 のレビュー指摘）。
+    fn state_with_action(action: Option<&str>) -> WindowState {
+        use crate::presentation::windows::window_state::pane_test_support::{
+            FixedConfigStore, create_test_state,
+        };
+
+        let mut state = create_test_state();
+        enable_role_resolve_jobs(&mut state);
+        state.ui.pane_manager.panes[0].tab_control =
+            Some(Box::new(crate::tests::mocks::ui_mock::MockTabControl::new()));
+        state.ui.pane_manager.panes[0].sync_tabs();
+        state.ui.pane_manager.panes[0]
+            .add_tab(VirtualPath::from_physical(PathBuf::from("D:\\one")));
+        state.ui.pane_manager.panes[0].switch_tab(1);
+
+        let config = crate::domain::config::AppConfig {
+            watch: Some(crate::domain::config::WatchConfig {
+                on_folder_gone: action.map(str::to_string),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        state.services.config_repository = Some(std::sync::Arc::new(FixedConfigStore(config)));
+        state
+    }
+
+    fn tab_paths(state: &WindowState) -> Vec<VirtualPath> {
+        state.ui.pane_manager.panes[0]
+            .tabs
+            .iter()
+            .map(|t| t.navigator.get_current_path().clone())
+            .collect()
+    }
+
+    fn ancestor() -> Option<VirtualPath> {
+        Some(VirtualPath::from_physical(PathBuf::from("C:\\")))
+    }
+
+    /// 既定（設定なし）は従来どおり**祖先へ移る**。タブは 1 枚も減らない。
+    ///
+    /// `close-tab` 側の対照。これが無いと「閉じた」ことだけを見て、既定まで閉じるように
+    /// なっていても緑になる。
+    #[test]
+    fn the_default_moves_to_the_ancestor_without_closing_the_tab() {
+        let mut state = state_with_action(None);
+        let window = HWND(std::ptr::null_mut());
+
+        DirWatcherController::apply_fallback(&mut state, window, 0, ancestor);
+
+        assert_eq!(tab_paths(&state).len(), 2, "既定ではタブを閉じない");
+        assert!(
+            state.ui.pane_manager.panes[0]
+                .active_tab()
+                .in_flight_listing
+                .is_some(),
+            "既定では祖先への列挙が投入される"
+        );
+    }
+
+    /// `"close-tab"` なら**そのタブが閉じ**、祖先への移動は起きない。
+    ///
+    /// 残った 1 枚をパスで確かめる。枚数だけ見ると、閉じたのが別のタブでも通ってしまう。
+    #[test]
+    fn close_tab_closes_the_gone_tab_instead_of_moving_to_the_ancestor() {
+        use crate::domain::config::WATCH_ON_FOLDER_GONE_CLOSE_TAB;
+
+        let mut state = state_with_action(Some(WATCH_ON_FOLDER_GONE_CLOSE_TAB));
+        let window = HWND(std::ptr::null_mut());
+
+        DirWatcherController::apply_fallback(&mut state, window, 0, ancestor);
+
+        let paths = tab_paths(&state);
+        assert_eq!(paths.len(), 1, "消えたフォルダーのタブが閉じる");
+        assert_eq!(
+            paths[0],
+            VirtualPath::from_physical(PathBuf::from("C:\\")),
+            "残るのは消えていない側のタブ（閉じたのは `D:\\one` の 1 枚）"
+        );
+    }
+
+    /// 未知の綴りは既定へ倒す。`"ancestor"` を明示した場合も同じ。
+    #[test]
+    fn unknown_and_explicit_ancestor_both_keep_the_tab() {
+        use crate::domain::config::WATCH_ON_FOLDER_GONE_ANCESTOR;
+
+        for action in [WATCH_ON_FOLDER_GONE_ANCESTOR, "close_tab", "1"] {
+            let mut state = state_with_action(Some(action));
+            DirWatcherController::apply_fallback(
+                &mut state,
+                HWND(std::ptr::null_mut()),
+                0,
+                ancestor,
+            );
+            assert_eq!(
+                tab_paths(&state).len(),
+                2,
+                "`{action}` は既定（祖先へ移る）として読むべき"
+            );
+        }
+    }
+
+    /// **最後の 1 枚は閉じられない**（`close_tabs` の規則）ので、そのときは祖先へ移る。
+    ///
+    /// 落とし先が枚数で変わる（ペインを畳む・`home://` へ飛ばす）形にしていないことの固定。
+    #[test]
+    fn close_tab_falls_back_to_the_ancestor_for_the_last_tab() {
+        use crate::domain::config::WATCH_ON_FOLDER_GONE_CLOSE_TAB;
+
+        let mut state = state_with_action(Some(WATCH_ON_FOLDER_GONE_CLOSE_TAB));
+        // 2 枚目を捨てて 1 枚だけにする。
+        state.ui.pane_manager.panes[0].remove_tab(0);
+        assert_eq!(tab_paths(&state).len(), 1, "前提: タブは 1 枚");
+
+        DirWatcherController::apply_fallback(&mut state, HWND(std::ptr::null_mut()), 0, ancestor);
+
+        assert_eq!(tab_paths(&state).len(), 1, "最後の 1 枚は閉じない");
+        assert!(
+            state.ui.pane_manager.panes[0]
+                .active_tab()
+                .in_flight_listing
+                .is_some(),
+            "閉じられないぶん、従来どおり祖先への列挙が投入される"
+        );
+    }
+
+    /// **祖先が全滅なら `"close-tab"` でも何もしない** (#661)。
+    ///
+    /// リムーバブルの取り外し・ネットワークドライブのマップ解除では、表示中フォルダーも
+    /// その祖先も一緒に `Missing` になる。閉じる条件をフォールバック先の有無に相乗りさせて
+    /// あるので、ここは「動かさない」に落ちる——閉じるための条件を別に設けると、抜いただけで
+    /// タブが消える。
+    #[test]
+    fn nothing_happens_when_no_ancestor_survives() {
+        use crate::domain::config::WATCH_ON_FOLDER_GONE_CLOSE_TAB;
+
+        let mut state = state_with_action(Some(WATCH_ON_FOLDER_GONE_CLOSE_TAB));
+        let window = HWND(std::ptr::null_mut());
+
+        DirWatcherController::apply_fallback(&mut state, window, 0, || None);
+
+        assert_eq!(tab_paths(&state).len(), 2, "祖先が無ければタブは閉じない");
+        assert!(
+            state.ui.pane_manager.panes[0]
+                .active_tab()
+                .in_flight_listing
+                .is_none(),
+            "祖先が無ければ移動もしない"
+        );
+    }
+
+    /// トーストで名指す綴りは [`display_safe`] を通す (#1987)。末端の名前が取れない場所は
+    /// アドレスバーと同じ綴りへ落とす。
+    ///
+    /// [`display_safe`]: crate::domain::suspicious_name::display_safe
+    #[test]
+    fn the_name_shown_when_closing_opens_bidi_controls() {
+        assert_eq!(
+            gone_display_name(&VirtualPath::from_physical(PathBuf::from(
+                "C:\\work\\photo\u{202E}gnp"
+            ))),
+            "photo<U+202E>gnp",
+            "双方向制御文字は綴りへ開くべき"
+        );
+        assert_eq!(
+            gone_display_name(&VirtualPath::from_physical(PathBuf::from("C:\\work\\docs"))),
+            "docs",
+            "普通の名前はそのまま"
+        );
+        assert!(
+            gone_display_name(&VirtualPath::from_physical(PathBuf::from("C:\\"))).contains("C:"),
+            "名前の取れない場所はアドレスバーの綴りへ落とすべき"
         );
     }
 

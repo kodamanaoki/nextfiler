@@ -1279,6 +1279,8 @@ settings-watch-description = 表示中のフォルダーを監視して、外部
 settings-watch-debounce-label = 変更をまとめる時間（ミリ秒。空欄で既定。{ $min }〜{ $max }）
 settings-watch-max-items-label = この項目数以上のフォルダーでは自動更新しない（空欄と 0 で制限なし）
 settings-watch-excludes-label = 監視しないフォルダー（1 行に 1 つ。* と ? が使えます。書いたフォルダーとその配下すべてが対象外になります）
+settings-watch-close-tab-label = 表示中のフォルダーが削除されたら、そのタブを閉じる（オフのときは最寄りの親フォルダーへ移動します）
+toast-tab-closed-folder-gone = { $name } が削除されたため、タブを閉じました
 
 dialog-settings-category-startup = 起動
 settings-startup-label = 起動時に開く場所
