@@ -338,6 +338,34 @@ pub unsafe fn close_active_tab(state: &mut WindowState, window: HWND) {
     unsafe { close_tabs(state, window, pane_idx, &[active]) };
 }
 
+/// 一括クローズで**アクティブタブ自身が消える**とき、どのタブをアクティブにするか
+/// （表示 index、#1734）。残るタブが 1 枚も無ければ `None`。
+///
+/// 規則は 1 枚だけ閉じるとき（[`close_active_tab`]）と同じ——**アクティブの次に残るタブ、
+/// 無ければ直前に残るタブ**。規則を増やしていないことがこの関数の要点で、`close_active_tab`
+/// でも「他を閉じる」でも従来と同じ結果を返す。
+///
+/// # なぜ [`Pane::remove_tab`] の既定に任せられないか（PR #1998 レビュー P2）
+///
+/// `remove_tab` はアクティブを**番号で据え置く**（範囲外になったときだけ末尾へ詰める）。
+/// 1 枚だけ消すならその番号がそのまま「閉じた次のタブ」を指すが、一括では**アクティブより
+/// 下の index が減るたびに、据え置いた番号が 1 枚ずつ後ろのタブを指す**。
+/// `[T0, T1(active), T2(押した), T3]` で T2 の「左をすべて閉じる」を選ぶと、T1 を消した時点で
+/// は番号 1 が T2 で正しいのに、続く T0 の削除で番号 1 が T3 へずれる——押した基準を飛び越えて
+/// 別フォルダーへ表示・監視・再列挙が切り替わる。
+///
+/// **後ろに残るタブが無い場合の答えは、`remove_tab` の丸め込みと結果が一致する**（後ろが
+/// 全部消えるなら、残る最後のタブ＝アクティブより手前の最も近い生存タブ）。それでもここで
+/// 決め切るのは、落とし先の規則を 2 か所へ割らないため——片方だけ直す改変が通る形にしない。
+///
+/// [`Pane::remove_tab`]: crate::presentation::components::pane::Pane::remove_tab
+fn next_active_after_close(targets: &[usize], tab_count: usize, active: usize) -> Option<usize> {
+    let survives = |index: &usize| !targets.contains(index);
+    (active + 1..tab_count)
+        .find(survives)
+        .or_else(|| (0..active).rev().find(survives))
+}
+
 /// `pane_index` の `indices` にあるタブをまとめて閉じる（#1428）。実際に 1 枚でも閉じたら `true`。
 ///
 /// **タブを閉じるコマンドはすべてここへ合流する**——アクティブタブ 1 枚
@@ -394,11 +422,17 @@ pub unsafe fn close_tabs(
     // 表示中の一覧と選択中のタブがすり替わる。[`Pane::move_tab`] が `follow_index` で同じ
     // 問題を解いているのと対になる。アクティブ自身が対象に入るとき（`close_active_tab`、
     // および右クリックメニューから非アクティブなタブを基準に「他 / 左 / 右」を選んだとき
-    // #1734）は追随先が無いので、`remove_tab` の既定（同じ index に残る＝閉じた次のタブ）に
-    // 任せる。
+    // #1734）も、**落とし先を同一性で確定してから**消す（下の `next_active_view_id`）。
     let active = pane.active_tab_index;
     let active_is_closing = targets.contains(&active);
     let closed_before_active = targets.iter().filter(|&&i| i < active).count();
+
+    // **アクティブ自身が対象に入るときの落とし先も、削除前に同一性で確定する**
+    // （#1734、PR #1998 レビュー P2。決め方は [`next_active_after_close`]）。
+    let next_active_view_id = active_is_closing
+        .then(|| next_active_after_close(&targets, tab_count, active))
+        .flatten()
+        .and_then(|index| pane.tabs.get(index).map(|tab| tab.view_id));
 
     // 破棄するタブの view_id は**削除の前に**拾う（削除後は index がずれる）。ロール解決の
     // 解決状態と in-flight ジョブを捨てるのはタブ / ペイン削除の全経路の責務（#477）。
@@ -415,10 +449,16 @@ pub unsafe fn close_tabs(
         for &index in targets.iter().rev() {
             pane.remove_tab(index);
         }
-        if !active_is_closing {
-            pane.active_tab_index = active - closed_before_active;
+        let followed = if active_is_closing {
+            next_active_view_id
+                .and_then(|view_id| pane.tabs.iter().position(|tab| tab.view_id == view_id))
+        } else {
+            Some(active - closed_before_active)
+        };
+        if let Some(index) = followed {
+            pane.active_tab_index = index;
             if let Some(tc) = pane.tab_control.as_mut() {
-                tc.set_current_sel(pane.active_tab_index);
+                tc.set_current_sel(index);
             }
         }
     }
@@ -1398,6 +1438,101 @@ mod tests {
             tab_paths(&state),
             vec![vpath("D:\\three")],
             "対照: 基準を渡さない入口はアクティブタブを残す"
+        );
+    }
+
+    /// [`next_active_after_close`] の表（#1734、PR #1998 レビュー P2）。
+    ///
+    /// **前へのフォールバックは結果としては `remove_tab` の丸め込みと一致する**ので、
+    /// `close_tabs` 越しの検査では枝を消しても緑のままだった（実測）。規則を 1 か所に
+    /// 閉じ込めた以上、両方の枝はここで直接測る。
+    #[test]
+    fn the_next_active_tab_is_the_nearest_survivor() {
+        // (説明, 対象, 枚数, アクティブ, 期待)
+        let cases = [
+            (
+                "次に残るタブへ（1 枚だけ閉じる）",
+                &[1usize][..],
+                4,
+                1,
+                Some(2),
+            ),
+            (
+                "アクティブより下も消える一括でも、次に残るタブ（#1998 P2 の形）",
+                &[0, 1][..],
+                4,
+                1,
+                Some(2),
+            ),
+            (
+                "他を閉じる: 残る 1 枚は押したタブ",
+                &[0, 1, 2][..],
+                4,
+                1,
+                Some(3),
+            ),
+            ("末尾を閉じたら直前へ", &[3][..], 4, 3, Some(2)),
+            (
+                "後ろが全部消えるなら手前の最も近い生存タブ",
+                &[2, 3][..],
+                4,
+                2,
+                Some(1),
+            ),
+            (
+                "残るタブが 1 枚も無ければ落とし先も無い",
+                &[0, 1][..],
+                2,
+                0,
+                None,
+            ),
+        ];
+        for (desc, targets, count, active, expected) in cases {
+            assert_eq!(
+                next_active_after_close(targets, count, active),
+                expected,
+                "{desc}"
+            );
+        }
+    }
+
+    /// **アクティブタブ自身が一括クローズに含まれるときは、次のアクティブを同一性で追う**
+    /// （#1734。PR レビュー P2）。
+    ///
+    /// [`Pane::remove_tab`] はアクティブを**番号で据え置く**ので、降順に消していく途中で
+    /// アクティブより下の index が減ると、据え置いた番号が 1 枚ずつ後ろのタブを指す。
+    /// `[T0, T1(active), T2(押した), T3]` で T2 の「左をすべて閉じる」を選ぶと、T1 を消した
+    /// 時点では番号 1 が T2 を指して正しいが、続く T0 の削除で番号 1 が T3 へずれる
+    /// ——**押した基準を飛び越えて別フォルダーへ表示・監視・再列挙が切り替わる**。
+    ///
+    /// 足場は「アクティブより下にも対象がある」形でなければならない。アクティブが対象の
+    /// 先頭になる並び（`close_active_tab` や「他を閉じる」）ではずれが起きず、直しても
+    /// 壊しても同じ結果になる。
+    #[test]
+    fn closing_across_the_active_tab_lands_on_the_anchor() {
+        let (mut state, selected) = state_with_tabs(1);
+        let anchor_path = state.ui.pane_manager.panes[0].tabs[2]
+            .navigator
+            .get_current_path()
+            .clone();
+
+        // 押したのは 2 番目。対象は 0（非アクティブ）と 1（アクティブ）の 2 枚。
+        unsafe { close_tabs_in_range(&mut state, null_hwnd(), 0, 2, CloseRange::Left) };
+
+        assert_eq!(tab_paths(&state).len(), 2, "左の 2 枚が閉じる");
+        assert_eq!(
+            active_path(&state),
+            anchor_path,
+            "アクティブが消えたら押したタブへ落ちる（その後ろのタブではない）"
+        );
+        assert_eq!(
+            state.ui.pane_manager.panes[0].active_tab_index, 0,
+            "繰り上がって先頭になる"
+        );
+        assert_eq!(
+            *selected.lock().unwrap(),
+            0,
+            "帯の選択もモデルと同じ位置を指す"
         );
     }
 
