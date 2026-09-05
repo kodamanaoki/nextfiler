@@ -10,6 +10,7 @@ use crate::presentation::components::status_bar::StatusBar;
 use crate::presentation::components::toolbar::Toolbar;
 use crate::presentation::itemviews::item_list_view::ItemListView;
 use crate::presentation::windows::window_state::DirectoryListingController;
+use crate::presentation::windows::window_state::TreeController;
 use crate::presentation::windows::window_state::WindowState;
 use windows::Win32::Foundation::HWND;
 
@@ -550,11 +551,10 @@ impl MainWindowInitializer {
     /// [`TreeViewState::pending_expansions`](crate::presentation::windows::window_state::TreeViewState::pending_expansions)
     /// へ積む。起動時に 1 回だけ呼ぶ。
     ///
-    /// **ローカルの絶対パスだけを通す。** 保存側で絞っていても、config は手で書けるので
-    /// 復元側でも同じ門を通す（クラウド・接続型 FS・書庫のパスを積むと、アプリを開いただけで
-    /// OAuth のリフレッシュや SFTP の接続が走る）。セクション見出しの疑似ルート
-    /// （`drives://` 等）は `is_absolute()` が false なのでここで落ちる——そちらの状態は
-    /// `collapsed_tree_sections` が別に持っている。
+    /// 門は保存側と**同じ関数**（[`TreeController::is_persistable_expansion_path`]）を通す。
+    /// config は手で書けるので、保存側だけに置いた門では塞げない——クラウドやネットワークの
+    /// パスを積むと、アプリを開いただけで OAuth のリフレッシュや SFTP の接続、WSL の起動が
+    /// 走る。2 か所へ規則を写すと片方だけ緩んでも気づけないので、判定は 1 本に寄せてある。
     ///
     /// 並びは config の順（保存側が浅い順で書く）をそのまま保つ。`apply_pending_expansions`
     /// は先頭から処理するので、祖先が先に開く。
@@ -572,7 +572,7 @@ impl MainWindowInitializer {
             .unwrap_or(&[])
             .iter()
             .map(std::path::PathBuf::from)
-            .filter(|p| p.is_absolute())
+            .filter(|p| TreeController::is_persistable_expansion_path(p))
             .map(VirtualPath::Physical)
             .collect();
     }
@@ -778,6 +778,10 @@ mod tests {
 
     /// 積むのは**ローカルの絶対パスだけ**（#1456）。
     ///
+    /// UNC（`\\wsl.localhost\<名前>` を含む）を積むと、起動しただけで 9P マウントが
+    /// 起きてディストリビューションが起動する（#658）。切断中の共有なら列挙が長時間
+    /// ブロックする。
+    ///
     /// 保存側で絞っていても config は手で書ける。復元側にも同じ門を置かないと、アプリを
     /// 開いただけでクラウドの列挙（＝OAuth のリフレッシュ）や SFTP の接続が走る。
     /// セクション見出しの疑似ルートも同じ門で落ちる——そちらの状態は
@@ -791,6 +795,8 @@ mod tests {
             r"C:\work".to_string(),
             "gdrive://root/x".to_string(),
             "drives://".to_string(),
+            r"\\server\share".to_string(),
+            r"\\wsl.localhost\Ubuntu\home".to_string(),
             r"relative\path".to_string(),
         ]);
         repo.save(&config).expect("failed to save config");
@@ -803,7 +809,7 @@ mod tests {
         assert_eq!(
             state.ui.tree_view_state.pending_expansions,
             vec![VirtualPath::Physical(std::path::PathBuf::from(r"C:\work"))],
-            "クラウド・セクション疑似ルート・相対パスは積まない"
+            "クラウド・セクション疑似ルート・相対パス・UNC（WSL 含む）は積まない"
         );
     }
 

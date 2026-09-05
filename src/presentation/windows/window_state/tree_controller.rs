@@ -246,7 +246,7 @@ impl TreeController {
                     }
 
                     // 非同期読み込み中のため、子はまだ挿入されていない。
-                    // 読み込み完了後に handle_tree_children_loaded 経由でリトライされる。
+                    // 読み込み完了後に handle_tree_expansion_complete 経由でリトライされる。
                     match Self::find_tree_item_by_virtual_path(state, path) {
                         Some(h) => h,
                         None => continue,
@@ -341,6 +341,26 @@ impl TreeController {
     /// するので、残った枝の祖先は必ず一緒に残る（祖先を失った枝は開き直せない）。
     pub const MAX_PERSISTED_EXPANDED_NODES: usize = 200;
 
+    /// 展開状態を永続化してよいパスか（#1456）。**保存側と復元側で共有する唯一の門**。
+    ///
+    /// 通すのはローカルの絶対パスだけ。
+    ///
+    /// - **ネットワークは落とす**（`is_network_path`。UNC とマップされたネットワークドライブ
+    ///   の両方）。`\\wsl.localhost\<名前>` へ触ると 9P マウントが起きてディストリビュー
+    ///   ションが起動し（`docker-desktop` まで巻き込む, #658）、切断中の共有は列挙が長時間
+    ///   ブロックする。どちらも「アプリを開いただけ」で起こしてよいことではない。判定は
+    ///   ドライブ種別を引くだけで実体には触らない（#1374）。
+    /// - クラウド・接続型 FS・書庫は `as_physical_path()` が `None` を返すので、呼び出し側で
+    ///   ここへ届く前に落ちる。
+    /// - セクション見出しの疑似ルート（`drives://` 等）は `is_absolute()` が false。そちらの
+    ///   状態は [`Self::collect_collapsed_sections`] が別に持つ。
+    ///
+    /// **保存側だけに置いてはいけない。** config は手で書けるので、復元側
+    /// （`MainWindowInitializer::seed_pending_tree_expansions`）も同じ門を通す。
+    pub fn is_persistable_expansion_path(path: &Path) -> bool {
+        path.is_absolute() && !crate::infrastructure::network_path::is_network_path(path)
+    }
+
     /// 現在**展開中**のフォルダーノードのパス一覧を、ツリーの実状態から収集する
     /// （#1456。config 永続化用で `LayoutController::save_config` から呼ぶ）。
     ///
@@ -351,10 +371,13 @@ impl TreeController {
     /// 展開中」**。`is_node_expanded` だけだと畳んだ親の下に残っている展開フラグまで拾い、画面で
     /// 見えていた形とずれる（親を畳んで終了したのに、次回起動でその中身が開く）。
     ///
-    /// 対象は**ローカルの絶対パスだけ**。クラウド・接続型 FS・書庫を載せると、次回はアプリを
-    /// 開いただけで OAuth のリフレッシュや SFTP の接続が走る。セクション見出しの疑似ルート
-    /// （`drives://` 等）も `is_absolute()` が false なのでここで落ちる——そちらの状態は
-    /// [`Self::collect_collapsed_sections`] が別に持っており、同じ状態を 2 か所で管理しない。
+    /// 対象の絞り込みは [`Self::is_persistable_expansion_path`]。
+    ///
+    /// **まだ開けていない前回分（`pending_expansions`）も一緒に書き出す。** ツリーの実状態
+    /// だけを見ると、復元の途中で終了したときに未復元の枝が「展開していない」として消える
+    /// ——深い枝の復元は 1 段ごとに非同期のラウンドトリップが要るので、起動してすぐ閉じる
+    /// たびに展開状態が痩せていく。生死が決まるまでは前回の記録を持ち越す（消えたフォルダー
+    /// は [`Self::apply_pending_expansions`] が待ち行列から落とすので、そこで自然に消える）。
     pub fn collect_expanded_nodes(state: &WindowState) -> Vec<String> {
         let Some(tv) = state.ui.tree_view_state.view.as_ref() else {
             return Vec::new();
@@ -365,28 +388,42 @@ impl TreeController {
             .item_map
             .iter()
             .filter(|(node, _)| tv.is_node_visible(**node) && tv.is_node_expanded(**node))
-            .filter_map(|(_, vpath)| {
-                let path = vpath.as_physical_path()?;
-                path.is_absolute().then(|| {
-                    (
-                        path.components().count(),
-                        path.to_string_lossy().into_owned(),
-                    )
-                })
-            })
+            .filter_map(|(_, vpath)| Self::expansion_row(vpath))
             .collect();
+        rows.extend(
+            state
+                .ui
+                .tree_view_state
+                .pending_expansions
+                .iter()
+                .filter_map(Self::expansion_row),
+        );
         // 浅い順。同じ深さはパス順で決定化する——`item_map` は HashMap で走査順が実行ごとに
         // 変わるため、並べないと何も操作していなくても保存のたびに config へ差分が出る。
         rows.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        // 実状態と待ち行列の両方に同じパスが居ることがある（開いた直後に保存した枝）。
+        // 並べ替え済みなので同じパスは隣り合う。
+        rows.dedup_by(|a, b| a.1 == b.1);
         rows.truncate(Self::MAX_PERSISTED_EXPANDED_NODES);
         rows.into_iter().map(|(_, path)| path).collect()
+    }
+
+    /// 永続化する 1 行 `(深さ, パス)` を作る。門を通らないパスは `None`。
+    fn expansion_row(vpath: &VirtualPath) -> Option<(usize, String)> {
+        let path = vpath.as_physical_path()?;
+        Self::is_persistable_expansion_path(path).then(|| {
+            (
+                path.components().count(),
+                path.to_string_lossy().into_owned(),
+            )
+        })
     }
 
     /// 起動時に復元する展開（#1456）を進める。ノードを 1 つでも開いたら `true`。
     ///
     /// 呼ぶのは「ツリーの形が変わった」2 つの合流点——[`Self::sync_tree_to_current`] の末尾
     /// （起動直後の初回同期がそのまま最初の一押しになる）と、
-    /// [`Self::handle_tree_children_loaded`]（子が着いて次の段へ進めるようになった時）。
+    /// [`Self::handle_tree_expansion_complete`]（子が着いて次の段へ進めるようになった時）。
     ///
     /// プログラム的な展開は `ILVN_EXPAND_NEEDED` を飛ばさないので、**子のロードは自分で投げる**
     /// （祖先チェーンを開く [`Self::sync_tree_to_current`] と同じ事情）。
@@ -472,10 +509,24 @@ impl TreeController {
         }
 
         state.ui.tree_view_state.pending_expansions = keep;
-        // 同じノードへ 2 度投げない。`load_tree_children` は投入済みのジョブを cancel して
-        // 差し替えるので、重複して投げると待っているロードを自分で潰す。
+        // 同じノードへ 2 度投げない。`submit_tree_expansion` は先行ジョブを `request_cancel`
+        // して差し替えるので、投げ直すと**走行中の列挙を自分で潰す**。
+        //
+        // この呼び出しの中の重複（`submitted`）を見るだけでは足りない。同じ深さに待ち行列が
+        // 複数あると、兄弟が 1 つ完了するたびに apply が走り、まだ走っている兄弟のジョブを
+        // 毎回キャンセルして投げ直す（兄弟 k 件で O(k^2) の再列挙。しかもキャンセルされた側の
+        // 同期 I/O は最後まで走ってから捨てられる）。`in_flight_expansions` は完了時に
+        // `submit_tree_expansion` が取り除くので、完了後の再投入は妨げない。
         let mut submitted = std::collections::HashSet::new();
         for (node, path) in loads {
+            if state
+                .ui
+                .tree_view_state
+                .in_flight_expansions
+                .contains_key(&node)
+            {
+                continue;
+            }
             if submitted.insert(node) {
                 Self::load_tree_children(state, hwnd, node, &path, ChildLoad::IfMissing);
             }
@@ -4039,17 +4090,22 @@ mod tests {
                 (VirtualPath::from_string(r"C:\shut"), dir_item(r"C:\shut")),
                 (VirtualPath::from_string(r"C:\outer"), dir_item(r"C:\outer")),
                 (
+                    VirtualPath::from_string(r"\\server\share"),
+                    dir_item(r"\\server\share"),
+                ),
+                (
                     VirtualPath::from_string("gdrive://cloud-root"),
                     dir_item("gdrive://cloud-root"),
                 ),
             ],
         );
-        // セクション見出しとクラウドルートも「展開中」にしてみせる（それでも収集されない）。
+        // セクション見出し・UNC・クラウドルートも「展開中」にしてみせる（それでも収集されない）。
         expand_and_load(&mut state, roots[0], vec![dir_item(r"C:\")]);
         expand_and_load(&mut state, roots[1], vec![dir_item(r"C:\open\a")]);
+        expand_and_load(&mut state, roots[4], vec![dir_item(r"\\server\share\a")]);
         expand_and_load(
             &mut state,
-            roots[4],
+            roots[5],
             vec![dir_item("gdrive://cloud-root/a")],
         );
         // outer の子 inner を展開してから outer を畳む → inner は expanded のまま不可視になる。
@@ -4065,7 +4121,7 @@ mod tests {
         assert_eq!(
             expanded,
             vec![r"C:\open".to_string()],
-            "折りたたみ中の C:\\shut・不可視の C:\\outer\\inner・セクション見出し・クラウドは入らない"
+            "折りたたみ中の C:\\shut・不可視の C:\\outer\\inner・セクション見出し・クラウド・UNC は入らない"
         );
     }
 
@@ -4119,6 +4175,97 @@ mod tests {
         assert_eq!(expanded.len(), TreeController::MAX_PERSISTED_EXPANDED_NODES);
         assert_eq!(expanded.first().map(String::as_str), Some(r"C:\d0000"));
         assert_eq!(expanded.last().map(String::as_str), Some(r"C:\d0199"));
+    }
+
+    /// 復元の途中で保存しても、**まだ開けていない前回分が消えない**（#1456）。
+    ///
+    /// 深い枝の復元は 1 段ごとに非同期のラウンドトリップが要る。その途中で終了すると
+    /// `WM_DESTROY` → `save_config` が走るので、ツリーの実状態だけを見ると未復元の枝が
+    /// 「展開していない」として恒久的に消える——起動してすぐ閉じるたびに展開状態が段階的に
+    /// 痩せていく壊れ方になる。実状態と待ち行列の両方に居るパスが重複しないことも併せて見る。
+    #[test]
+    fn collect_expanded_nodes_keeps_the_entries_still_waiting_to_be_restored() {
+        let (mut state, _fs) = create_test_state();
+        let roots = install_view(
+            &mut state,
+            vec![(VirtualPath::from_string(r"C:\"), dir_item(r"C:\"))],
+        );
+        {
+            let tv = state.ui.tree_view_state.view.as_ref().unwrap();
+            tv.expand_node(roots[0]);
+        }
+        // `C:\` は開けた。`C:\Users\foo` はまだツリーに現れていない（親の子ロード待ち）。
+        state.ui.tree_view_state.pending_expansions = vec![
+            VirtualPath::from_string(r"C:\"),
+            VirtualPath::from_string(r"C:\Users\foo"),
+        ];
+
+        assert_eq!(
+            TreeController::collect_expanded_nodes(&state),
+            vec![r"C:\".to_string(), r"C:\Users\foo".to_string()],
+            "未復元の枝も書き出す。両方に居る C:\\ は 1 度だけ"
+        );
+    }
+
+    /// 「親が未ロード → 子を取りに行かせて待つ」の**前半**を測る（#1456）。
+    ///
+    /// `job_manager` を据えないと投入は丸ごと no-op になり、`loads` の組み立てと投入ループを
+    /// 削っても緑のままになる。本番ではそれは「最初の未ロード親で復元が永久に止まる」
+    /// （完了通知が来ないので apply は二度と呼ばれない）という壊れ方をする。
+    #[test]
+    fn apply_pending_expansions_submits_the_load_for_an_unloaded_parent() {
+        let (mut state, roots) = pending_expansion_with_unloaded_parent();
+
+        TreeController::apply_pending_expansions(&mut state, HWND(std::ptr::null_mut()));
+
+        assert!(
+            state
+                .ui
+                .tree_view_state
+                .in_flight_expansions
+                .contains_key(&roots[0]),
+            "親の子取得を投入していない"
+        );
+    }
+
+    /// 投入済み（走行中）のロードは**投げ直さない**（#1456）。
+    ///
+    /// `submit_tree_expansion` は先行ジョブを `request_cancel` して差し替えるので、apply の
+    /// たびに投げ直すと、同じ深さに待ち行列が複数あるとき（兄弟がそれぞれ展開されていた
+    /// 復元）に走行中の列挙を互いに潰し合う。しかもキャンセルされた側の同期 I/O は最後まで
+    /// 走ってから捨てられるので、遅いパスほど復元が遅れる。
+    #[test]
+    fn apply_pending_expansions_does_not_resubmit_a_load_already_in_flight() {
+        let (mut state, roots) = pending_expansion_with_unloaded_parent();
+        TreeController::apply_pending_expansions(&mut state, HWND(std::ptr::null_mut()));
+        let first = state.ui.tree_view_state.in_flight_expansions[&roots[0]];
+
+        // 待ち行列は残ったまま（親はまだロード済みにならない）なので、次の apply で同じ
+        // 親をもう一度投げようとする。
+        TreeController::apply_pending_expansions(&mut state, HWND(std::ptr::null_mut()));
+
+        assert_eq!(
+            state.ui.tree_view_state.in_flight_expansions[&roots[0]], first,
+            "走行中のジョブを差し替えている（＝キャンセルして投げ直した）"
+        );
+    }
+
+    /// 「親はツリーに居るが未ロード」で待ち行列が 1 件残る状態を、**実ジョブマネージャー付き**で
+    /// 作る。存在しないパスを使うのは、投入そのものを見たいだけで列挙結果は要らないため。
+    fn pending_expansion_with_unloaded_parent() -> (WindowState, Vec<NodeHandle>) {
+        const PARENT: &str = r"C:\__nextfiler_1456__";
+        const CHILD: &str = r"C:\__nextfiler_1456__\child";
+
+        let (mut state, _fs) = create_test_state();
+        state.services.job_manager = Some(crate::application::job_manager::JobManager::new(
+            state.services.file_operation_notifier.clone(),
+        ));
+        let roots = install_view(
+            &mut state,
+            vec![(VirtualPath::from_string(PARENT), dir_item(PARENT))],
+        );
+        state.ui.tree_view_state.pending_expansions = vec![VirtualPath::from_string(CHILD)];
+        (state, roots)
     }
 
     /// ツリーに既に居るノードは、1 回の呼び出しで祖先から末端まで開き切る。
