@@ -1043,6 +1043,10 @@ mod tests {
         HWND(std::ptr::null_mut())
     }
 
+    /// 「左を閉じる」/「右を閉じる」を 1 つの表で回すための別名（直接書くと
+    /// `clippy::type_complexity` に当たる）。
+    type CloseFn = unsafe fn(&mut WindowState, HWND);
+
     /// **左を閉じても表示中のタブは変わらない。** `Pane::remove_tab` はアクティブを番号で
     /// 据え置くため、素で呼ぶと 2 枚消えた時点でアクティブが別のタブへすり替わる。
     /// パスで確かめるのはそのため（index だけ見ると `0` になっているのは正しく見える）。
@@ -1090,8 +1094,7 @@ mod tests {
     /// 「最後の 1 枚は閉じない」と揃える）。
     #[test]
     fn closing_at_the_edges_does_nothing() {
-        let cases: [(usize, unsafe fn(&mut WindowState, HWND)); 2] =
-            [(0, close_left_tabs), (3, close_right_tabs)];
+        let cases: [(usize, CloseFn); 2] = [(0, close_left_tabs), (3, close_right_tabs)];
         for (active, close) in cases {
             let mut state = state_with_tabs(active);
             let before = tab_paths(&state);
@@ -1211,8 +1214,7 @@ mod tests {
             "ホーム設定に引きずられない"
         );
         assert_eq!(
-            state.ui.pane_manager.panes[0].active_tab_index,
-            count,
+            state.ui.pane_manager.panes[0].active_tab_index, count,
             "複製したタブへ切り替わる"
         );
     }
