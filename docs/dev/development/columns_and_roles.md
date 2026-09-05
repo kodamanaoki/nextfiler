@@ -177,6 +177,10 @@ renderer は `effective_cell_text()` が引き分ける汎用実装のため**�
 
 - `text_color: Option<u32>` — 行テキスト色の上書き（`0x00BB_GGRR` の `COLORREF` 生値）。`None` は
   既定パレット。List/Grid 双方の renderer が尊重する。
+- `modified_color: Option<u32>` — **更新日時列だけ**の文字色の上書き（#1416）。`None` は他の列と
+  同じ既定色。列を持たないグリッド表示では使われない。`text_color` と別フィールドなのは、経過時間の
+  色分けが拡張子別色分け・偽装名の警告と**同じ行で同時に出る**ため（1 つの `text_color` を共有すると
+  どちらかが静かに消える）。どの列がどのロールを使うかは `renderer::cell_text_color` が 1 か所で決める。
 - `overlays: Vec<RowOverlay>` — アイコン枠の隅へ重ねるバッジのリスト。既定は空。
 
 > **`ItemRoles::name` は「表示用の文字列」ではなく実名**（#1987）。この値はインラインリネームの
@@ -200,8 +204,9 @@ pub trait RowDecorator: Send + Sync {
 presentation 層に置いてテーマ色を参照してよい（trait は application、実装はどの層でもよい）。
 
 > **装飾器は複数差せる**（#865 で `Option<Arc<_>>` から `Vec<Arc<_>>` へ広げた）。現在は
-> 拡張子別色分け（#865 の `FileColorDecorator`）・切り取り薄表示（#872 の `CutDecorator`）・
-> 状態オーバーレイ（#479 の `OverlayDecorator`）の 3 つが載っている。束ねているのは
+> 拡張子別色分けと経過時間の色分け（#865 / #1416 の `FileColorDecorator`）・切り取り薄表示（#872 の `CutDecorator`）・
+> ファイルタグ（#1317 の `TagDecorator`）・状態オーバーレイ（#479 の `OverlayDecorator`）の
+> 4 つが載っている。束ねているのは
 > `directory_listing_controller.rs` の `RowDecorators` で、**装飾器を足すときはそこだけを直せば**
 > `build_list_model` の全呼び出しに行き渡る。
 >
@@ -214,11 +219,19 @@ presentation 層に置いてテーマ色を参照してよい（trait は applic
 > 中で優先度を付けてある。別の装飾器に切り出すと「警告が後」という不変条件が
 > `RowDecorators::into_vec` の並び順に埋もれ、並べ替えた瞬間に警告が静かに消える。
 > 逆に、触るフィールドが重ならない装飾（`overlays` だけ・`dimmed` だけ）は分けてよい。
+> 経過時間の色分け（#1416）は同じ `FileColorDecorator` の中にあるが `modified_color` を触るので、
+> 拡張子色・警告色とは**優先度という関係を持たない**（乗る列が違い、同じ行に両方出る）。
+> 「同じ装飾器の中にある」ことと「優先度がある」ことは別。
 
 ### 下流機能をこの基盤で実装するには
 
 - **拡張子別色分け（#865）**: `decorate` で `item.path.extension()` を見て `roles.text_color` を
   設定する `RowDecorator` を 1 つ実装し、モデル構築時に差し込むだけ。
+- **経過時間の色分け（#1416）**: 上と同じ装飾器の中で `item.last_modified` から帯を決め、
+  `roles.modified_color` を設定する。**表に「今」を畳み込まない**——色表はテーマ再適用でしか
+  作り直されないので、時刻を持たせると開きっぱなしのウィンドウで凍る。判定は `decorate` の中で
+  現在時刻から行い、無効なときは `SystemTime::now()` すら呼ばない（`decorate` は可視行ごと・
+  再描画ごとに走る）。
 - **状態オーバーレイ（#479）／フォルダー比較マーク（#861）**: `decorate` で `roles.overlays` に
   `RowOverlay { kind: OverlayKind::Dot { color }, corner, label_key }` を積む。renderer が
   List/Grid ともアイコン枠の隅へ描く。新しい見た目が要るときは `OverlayKind` にバリアントを足し、

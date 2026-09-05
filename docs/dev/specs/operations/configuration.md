@@ -50,7 +50,7 @@ TOML へ直接シリアライズ／デシリアライズされる。
 | `viewer` | `Option<ViewerConfig>` | `V` で開く閲覧専用アプリ（ビューアー）の登録と、拡張子パターン別の振り分け。詳細は [1.6](#16-ビューアーviewer) |
 | `open_rules` | `Option<Vec<LaunchRuleConfig>>` | `X` / Enter / ダブルクリックで開くアプリの、ファイル名パターン別の振り分け（配列＝評価順）。一致する行が無ければ Windows の関連付けで開く。1 行に 2 件以上のアプリを書くと実行時に選択メニューが出る（#1919）。詳細は [1.23](#123-開くアプリの振り分けopen_rules) |
 | `user_commands` | `Option<Vec<UserCommandConfig>>` | `Shift+X` のランチャー（と `context_menus` を書いた登録は右クリックメニュー）に並べるユーザー定義外部コマンドの登録（配列＝ランチャーの並び順）。`patterns` を書いた登録は対象のファイル名に一致したときだけ並ぶ。詳細は [1.7](#17-ユーザー定義外部コマンドuser_commands) |
-| `file_colors` | `Option<FileColorConfig>` | 拡張子別の色分け・隠しファイルの淡色表示・偽装名の警告色。詳細は [1.8](#18-拡張子別の色分けと偽装名の警告file_colors) |
+| `file_colors` | `Option<FileColorConfig>` | 拡張子別の色分け・隠しファイルの淡色表示・偽装名の警告色・更新日時の経過時間の色分け。詳細は [1.8](#18-拡張子別の色分けと偽装名の警告経過時間の色分けfile_colors) |
 | `overlays` | `Option<OverlayConfig>` | アイテム状態オーバーレイ（Git 等の状態バッジ）。詳細は [1.9](#19-アイテム状態オーバーレイoverlays) |
 | `migemo` | `Option<MigemoConfig>` | ローマ字で日本語ファイル名を引くインクリメンタルサーチ（migemo）。詳細は [1.10](#110-migemomigemo) |
 | `panes` | `Option<PaneConfig>` | 非アクティブペインの減光（オプトイン）。詳細は [1.11](#111-ペインの見せ方panes) |
@@ -548,13 +548,14 @@ context_menus = ["item"]
 
 ---
 
-### 1.8 拡張子別の色分けと偽装名の警告（file_colors）
+### 1.8 拡張子別の色分けと偽装名の警告、経過時間の色分け（file_colors）
 
 一覧の**名前**の文字色を拡張子グループごとに変え、隠し属性の項目を淡色で表示する（#865）。
 加えて、偽装を狙って組まれたファイル名を警告色で最優先表示する（#1372）。
-色が及ぶのは名前だけで、サイズ・種類・更新日時の各列は既定色のまま（詳細は
-[ListView 仕様](../ui/listview.md)の「描画」）。セクションごと無い設定ファイルは既定
-（内蔵パレットで色分け・隠しは淡色・偽装名は警告色）として扱う。
+名前の色が及ぶのは名前だけで、サイズ・種類・作成日時の各列は既定色のまま（詳細は
+[ListView 仕様](../ui/listview.md)の「描画」）。**更新日時列だけ**は別軸で、最終更新からの
+経過時間の帯ごとに色を変えられる（#1416。既定オフ）。セクションごと無い設定ファイルは既定
+（内蔵パレットで色分け・隠しは淡色・偽装名は警告色・経過時間の色分けは無し）として扱う。
 
 | フィールド | 型 | 意味 |
 | --- | --- | --- |
@@ -565,6 +566,9 @@ context_menus = ["item"]
 | `warn_suspicious_names` | `Option<bool>` | 偽装名（#1372）を警告色で表示するか。未設定は**有効** |
 | `suspicious_light` | `Option<String>` | 警告色をライトテーマで上書きする（`"#RRGGBB"`）。`None` は内蔵既定 |
 | `suspicious_dark` | `Option<String>` | 警告色をダークテーマで上書きする。形式は `suspicious_light` と同じ |
+| `age_colors` | `Option<bool>` | 更新日時を経過時間の帯ごとに色分けするか（#1416）。未設定は**無効**（オプトイン） |
+| `age_light` | `Option<BTreeMap<String, String>>` | ライトテーマでの帯の色の上書き。「帯の名前 → `"#RRGGBB"`」 |
+| `age_dark` | `Option<BTreeMap<String, String>>` | ダークテーマでの帯の色の上書き。形式は `age_light` と同じ |
 
 ```toml
 [file_colors]
@@ -573,10 +577,15 @@ dim_hidden = true
 warn_suspicious_names = true
 suspicious_light = "#A3006E"
 suspicious_dark  = "#FF82D1"
+age_colors = true
 
 [file_colors.light]
 executable = "#B3261E"
 archive = "#7A3E9D"
+
+[file_colors.age_light]
+day = "#C43E00"
+older = "#5B6270"
 ```
 
 - グループ名は検索の `type=` フィルターと**同じ綴り**（`executable` / `archive` / `image` /
@@ -592,11 +601,12 @@ archive = "#7A3E9D"
   満たす。単体テスト `default_colors_are_readable_on_both_themes` が門になっており、
   `config.toml.example` に載せた既定値との食い違いも
   `config_example_documents_the_current_defaults` が検出する。
-- **ハイコントラスト表示中は、この設定に関わらず色分け・淡色表示とも行わない**（#905 と同じ
-  判断。コントラストを保証したい配色に、システムの想定外の色を混ぜない）。
-- `enabled` / `dim_hidden` / `warn_suspicious_names` は**それぞれ独立に効く**。色分けを切っても
-  隠しファイルの淡色表示と偽装名の警告は残る。警告を装飾の ON/OFF に従属させないのは、
-  これが見た目の好みではなく**誤実行を防ぐための表示**だから。
+- **ハイコントラスト表示中は、この設定に関わらず色分け・淡色表示・経過時間の色分けとも行わない**
+  （#905 と同じ判断。コントラストを保証したい配色に、システムの想定外の色を混ぜない）。
+- `enabled` / `dim_hidden` / `warn_suspicious_names` / `age_colors` は**それぞれ独立に効く**。
+  色分けを切っても隠しファイルの淡色表示と偽装名の警告は残る。警告を装飾の ON/OFF に従属
+  させないのは、これが見た目の好みではなく**誤実行を防ぐための表示**だから。経過時間の
+  色分けが独立なのは理由が別で、こちらは**色が乗る列が違う**（名前列 / 更新日時列）。
 - 反映はテーマ再適用（`LayoutController::apply_theme_all`）に相乗りする。テーマ変更と設定変更が
   どちらもここを通るため、色表の再計算フックは 1 か所で足りる。一覧モデルは色表を `Arc` で
   共有しているので、色が変わってもモデルの作り直しは要らない。
@@ -736,9 +746,46 @@ archive = "#7A3E9D"
   `EDIT` に実名を載せる。上書き確認のアイコン解決（`SectionSpec::name` → `SHGetFileInfoW`）も
   実名のまま渡す。
 
+#### 経過時間の色分け（#1416）
+
+最終更新からの経過時間で**更新日時列**の文字色を変える。新しいものほど暖色・古いものほど寒色
+（One Commander の hot/cold）。
+
+| 帯（config キー） | 経過時間 | ライト既定 | ダーク既定 |
+| --- | --- | --- | --- |
+| `day` | 24 時間以内 | `#C43E00` | `#FF9E6B` |
+| `week` | 7 日以内 | `#8A6A00` | `#E0C060` |
+| `month` | 30 日以内 | `#1A6E5E` | `#66D6BC` |
+| `older` | それ以前 | `#5B6270` | `#A8B0BE` |
+
+- **ここだけ既定が無効**（オプトイン）。拡張子色は該当する種別だけ・警告は稀な名前だけに付くが、
+  経過時間は**どの行にも必ず 1 つ当てはまる**ので、既定で入れると一覧の見た目が全行変わる。
+- **帯の区切り（24 時間 / 7 日 / 30 日）は設定にしない**。帯の数と境界を可変にすると、
+  「既定色と帯が 1 対 1 に対応する」という前提が崩れ、上書きの規約が書けなくなる。
+  境界ちょうどは**新しい側**に属する（「24 時間以内」に 24 時間を含む）。
+- 色が乗るのは**更新日時列だけ**。作成日時列（#1500）や他の列には及ばない。どの列がどのロールを
+  使うかは `renderer::cell_text_color` が 1 か所で決め、
+  `only_the_modified_column_takes_the_age_color` が列レジストリ全体を対照に検査する
+  （列名を手で並べた表にすると、あとから足した列が静かに検査を迂回する）。
+- 列を持たない**グリッド表示では出ない**（適用先の列そのものが無い）。
+- **更新日時を持たない項目**（列が `----`）と `..` には色を付けない。値の無いセルが
+  ある帯に属しているように見えてしまう。**未来の日時**（クロック差・書庫やクラウドの申告値）は
+  最も新しい帯へ倒す（「最も古い」と真逆に伝えるより無難）。
+- 帯の判定は**描画のたびに現在時刻から**行う。色表には帯の色しか持たない——「今」を表へ
+  畳み込むと、テーマも設定も変えずに開きっぱなしにしたウィンドウで時刻が凍る。逆に、
+  時間が経っただけでは再描画は起きないので、色が切り替わるのは次にその行が描かれたとき。
+- 既定色は 4.5:1 のコントラスト（`default_age_colors_are_readable_on_both_themes`）に加えて、
+  **帯どうしが CIELAB の色差 ΔE76 で 25 以上離れている**ことを
+  `age_bands_are_mutually_distinguishable` が門にする。#1372 の警告色が使う**色相距離の門は
+  流用しない**——hot→cold のランプは隣接帯の色相が近いのが正しく、色相距離を課すと 4 帯を
+  虹色に散らすことを強いられて「どちらが新しいか」が読めなくなる。
+- 拡張子グループの色と色相が近い組み合わせはあるが、両者は**別々の列**に出るので取り違え
+  ようがない（名前列＝拡張子・更新日時列＝経過時間）。
+
 実装: `src/domain/suspicious_name.rs`（偽装名の判定と `display_safe`）・
 `src/domain/file_type_group.rs`（拡張子とグループの対応）・
-`src/presentation/itemviews/file_colors.rs`（色の解決と `RowDecorator`）・
+`src/presentation/itemviews/file_colors.rs`（色の解決と `RowDecorator`・経過時間の帯）・
+`src/presentation/itemviews/item_list_view/renderer.rs`（列ごとの文字色）・
 `src/presentation/windows/window_state/directory_listing_controller.rs`（モデルへの配線）・
 上表の各表示面。
 
