@@ -446,6 +446,30 @@ fn tab_menu_layout(
         .collect()
 }
 
+/// 押したタブの同一性（`Tab::view_id`）から、**今の**表示 index を引き直す（#1734）。
+///
+/// メニューを開いている間にそのタブが閉じていれば `None`。#1991 の自動クローズ
+/// （`DirWatcherController::apply_fallback` → `close_gone_tab`）は監視イベントと存在確認の
+/// 非同期な結果が起点で、ポップアップのモーダルループがそれを配送するため、**開いたときの
+/// 表示 index は閉じたときには別のタブを指しうる**。
+///
+/// `view_id` が `None`（タブの無い余白のメニュー）ならそのまま `None` を返す。
+fn tab_index_of(
+    state: &WindowState,
+    pane_index: usize,
+    view_id: Option<crate::application::roles_updater::ViewId>,
+) -> Option<usize> {
+    let view_id = view_id?;
+    state
+        .ui
+        .pane_manager
+        .panes
+        .get(pane_index)?
+        .tabs
+        .iter()
+        .position(|tab| tab.view_id == view_id)
+}
+
 /// タブの右クリックメニューが閉じたあと、選ばれた id を落とし先へ引き当てる（#1734）。
 ///
 /// 掲載（[`TAB_MENU_ITEMS`]）と同じ表を引く。帯 id（ユーザーコマンド）はここへ来ない。
@@ -1398,20 +1422,22 @@ impl MainWindowActions {
                     // 当たり判定は帯（`tab_at`）に任せる。素の矩形走査にすると、スクロールで
                     // 窓の外へ出ている見えないタブが「閉じる」の対象になる（#1257）。
                     //
-                    // # 持ち回るのが**表示 index** でよい理由
+                    // # 持ち回るのは**同一性**（`Tab::view_id`）で、表示 index ではない
                     //
-                    // 帯の押下（`forget_press`）や滞留（#1498）は、並びが変わると index が
-                    // 別のタブを指すので捨てている。ここはメニューを開いている間——つまり
-                    // モーダルループが `AppMessage` を再入させる間——index を持ち越すが、
-                    // **その間にタブが減ることも並べ替わることも無い**。タブを消す経路
-                    // （`close_tabs` / `PaneLifecycleController::close_tab`）も並べ替える経路
-                    // （`TabReordered`）もすべて利用者の入力が起点で、入力はメニューが
-                    // 掴んでいるためである。非同期に来るのは新規タブの追加（IPC / argv）だけで、
-                    // 追加は**末尾**なので既存の index を動かさない。
+                    // 帯の押下（`forget_press`）や滞留（#1498）が index を捨てているのと同じ
+                    // 理由。ここはメニューを開いている間——つまりモーダルループが `AppMessage`
+                    // を再入させる間——対象を持ち越すので、その間に並びが動くと index は別の
+                    // タブを指す。
                     //
-                    // したがって、**新規タブをアクティブタブの隣へ挿す設定を足すとき**、
-                    // または背景のジョブがタブを閉じられるようにするときは、ここを同一性
-                    // （`Tab::view_id`）で持ち回る形へ変えること。
+                    // **#1991 で「表示中のフォルダーが消えたらタブを閉じる」が入り、タブが
+                    // 利用者の入力なしに減るようになった**（`DirWatcherController::apply_fallback`
+                    // → `close_gone_tab`。監視イベントと存在確認の非同期な結果が起点で、どちらも
+                    // ポップアップのモーダルループが配送する）。それ以前は「消す経路も並べ替える
+                    // 経路もすべて利用者入力が起点で、入力はメニューが掴んでいる」が成り立って
+                    // いたが、今は成り立たない。
+                    //
+                    // 閉じたあとに引けなければ**何もしない**——押したタブが無くなった以上、
+                    // 別のタブを対象にするより取りやめるほうが正しい。
                     let tab_index = context_menu_target(
                         origin,
                         &|x, y| {
@@ -1423,6 +1449,11 @@ impl MainWindowActions {
                         },
                         &|| Some(pane.active_tab_index),
                     );
+                    // 押したタブの同一性。閉じた後の引き直しはこれで行う（`pane` の借用は
+                    // ここで用済みにして、下の `set_menu_target` が可変で借りられるようにする）。
+                    let tab_view_id = tab_index
+                        .and_then(|index| pane.tabs.get(index))
+                        .map(|tab| tab.view_id);
                     let screen_pt = origin.popup_point();
 
                     let mut builder = MenuBuilder::new_popup()
@@ -1497,10 +1528,10 @@ impl MainWindowActions {
 
                     Some(
                         PopupRequest::new(builder, hwnd_target, (screen_pt.x, screen_pt.y))
-                            .with_data((tab_index, path, user_entries)),
+                            .with_data((tab_view_id, path, user_entries)),
                     )
                 },
-                |state, cmd, (tab_index, path, user_entries)| {
+                |state, cmd, (tab_view_id, path, user_entries)| {
                     // 目印を倒す。**選ばれなくても `act` は呼ばれる**ので、`Esc` で閉じても
                     // 残らない。ユーザーコマンドの起動より前に倒すのは、起動が
                     // `MessageBoxW`（件数の確認 #1345）を経由しうるためで、そこで目印が
@@ -1531,6 +1562,12 @@ impl MainWindowActions {
                             window,
                         );
                     }
+
+                    // **押したタブを同一性から引き直す。** メニューを開いている間に #1991 の
+                    // 自動クローズがそのペインのタブを減らしていれば、開いたときの表示 index は
+                    // 別のタブを指す。引けなければ `None` で、下の `message` が `None` になり
+                    // 何も起きない（余白のメニューも同じ経路で、こちらは元から `None`）。
+                    let tab_index = tab_index_of(state, pane_index, tab_view_id);
 
                     move || {
                         // タブ操作は**借用を閉じてから**投げる（`send_app_message` は同期＝
@@ -2089,6 +2126,46 @@ mod tests {
             tab_menu_message(menu::IDM_TAB_NEW, 1, None),
             Some(AppMessage::NewTab { pane_index: 1 })
         ));
+    }
+
+    /// **押したタブは同一性で引き直す**（#1734）。
+    ///
+    /// メニューを開いている間に #1991 の自動クローズ（`DirWatcherController::apply_fallback`
+    /// → `close_gone_tab`。監視イベントと存在確認の非同期な結果が起点で、ポップアップの
+    /// モーダルループがそれを配送する）がそのペインのタブを減らすと、開いたときの表示 index は
+    /// **別のタブ**を指す。表示 index を持ち回っていたときは、そこで「他のタブを閉じる」が
+    /// 押していないタブに当たった。
+    ///
+    /// 消えたタブは `None` へ落ちる——別のタブを対象にするより取りやめるほうが正しい。
+    #[test]
+    fn the_clicked_tab_is_resolved_by_identity() {
+        use crate::presentation::windows::window_state::pane_test_support::create_test_state;
+        use crate::tests::mocks::ui_mock::MockTabControl;
+
+        let mut state = create_test_state();
+        state.ui.pane_manager.panes[0].tab_control = Some(Box::new(MockTabControl::new()));
+        state.ui.pane_manager.panes[0].sync_tabs();
+        for name in ["D:\\one", "D:\\two"] {
+            state.ui.pane_manager.panes[0].add_tab(VirtualPath::from_physical(name.into()));
+        }
+        // 押したのは 2 番目。
+        let clicked = state.ui.pane_manager.panes[0].tabs[1].view_id;
+        assert_eq!(tab_index_of(&state, 0, Some(clicked)), Some(1));
+
+        // メニューを開いている間に手前のタブが自動で閉じた。
+        state.ui.pane_manager.panes[0].remove_tab(0);
+        assert_eq!(
+            tab_index_of(&state, 0, Some(clicked)),
+            Some(0),
+            "押したタブは繰り上がった位置で引ける（表示 index を持ち回ると別のタブを指す）"
+        );
+
+        // 押したタブ自身が閉じたら対象は無い。
+        state.ui.pane_manager.panes[0].remove_tab(0);
+        assert_eq!(tab_index_of(&state, 0, Some(clicked)), None);
+
+        // 余白のメニューは元から対象を持たない。
+        assert_eq!(tab_index_of(&state, 0, None), None);
     }
 
     /// 列ヘッダー帯の判定は**マウス由来だけ**（#1753）。
