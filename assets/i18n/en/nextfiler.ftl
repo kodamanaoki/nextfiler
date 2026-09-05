@@ -1289,8 +1289,8 @@ settings-watch-description = The folder you are viewing is watched, so files cre
 settings-watch-debounce-label = Batch changes for (milliseconds; blank for default, { $min }-{ $max })
 settings-watch-max-items-label = Stop auto update in folders with at least this many items (blank or 0 for no limit)
 settings-watch-excludes-label = Folders to leave unwatched (one per line; * and ? are allowed; a folder and everything under it)
-settings-watch-close-tab-label = Close the tab when the folder it shows is deleted (off: move to the nearest existing parent folder)
-toast-tab-closed-folder-gone = Closed the tab because { $name } was deleted
+settings-watch-close-tab-label = Close the tab when the folder it shows is gone (off: move to the nearest existing parent folder)
+toast-tab-closed-folder-gone = Closed the tab because { $name } is gone
 
 dialog-settings-category-startup = Startup
 settings-startup-label = Where to open on startup

@@ -1327,6 +1327,14 @@ mod tests {
             assert_eq!(
                 tab_paths(&state).len(),
                 2,
+                "`{action}` はタブを閉じないべき"
+            );
+            // 枚数だけでは「何もしなくなった」変異と区別できない。既定は**祖先へ移る**まで見る。
+            assert!(
+                state.ui.pane_manager.panes[0]
+                    .active_tab()
+                    .in_flight_listing
+                    .is_some(),
                 "`{action}` は既定（祖先へ移る）として読むべき"
             );
         }

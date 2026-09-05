@@ -975,6 +975,9 @@ on_folder_gone = "close-tab"
   変わる（ペインを畳む・ホームへ飛ばす）形にはしていません。
 - 閉じたことは**トーストで知らせます**。祖先へ移った場合はアドレスバーとツリーに移動の痕跡が残りますが、
   タブが消えると画面に何も残らないためです。名前は `display_safe`（#1987）を通してから出します。
+- **引き金は「削除」に限りません。** 判定は `PathPresence::Missing`＝「その名前のものは無い」なので、
+  エクスプローラーでの**名前の変更や別ドライブへの移動**でも同じ扱いになります。設定と通知の文言を
+  「削除されたら」ではなく「なくなったら」にしてあるのはこのためです。
 
 実装: `src/application/watch_tuning.rs`（設定の解決）・
 `src/presentation/windows/window_state/watch_state.rs`（一時停止と解決済みチューニングの保持）・
@@ -2188,7 +2191,7 @@ OK 押下・DPI 変更・コマンドをすべてこのトレイト越しにイ�
 | 開くアプリ (12) | `panel_open.rs` | 説明ラベル + 振り分けのリストボックス + 追加 / 編集 / 削除 / 上 / 下ボタン（1 件の編集は `launch_rule_edit_dialog.rs`） | `open_rules` |
 | ビューアー (13) | `panel_viewer.rs` | 振り分けのリストボックス + 追加 / 編集 / 削除 / 上 / 下ボタン（1 件の編集は `launch_rule_edit_dialog.rs`）+ フォールバックのコマンドエディット + 「参照…」ボタン | `viewer.rules` / `viewer.command` |
 | ユーザーコマンド (14) | `panel_user_commands.rs` | リストボックス + 追加 / 編集 / 削除 / 上 / 下ボタン + 確認回数エディット（`ES_NUMBER`） | `user_commands` / `user_command.confirm_threshold` |
-| 自動更新 (15) | `panel_watch.rs` | 説明ラベル + デバウンス時間エディット（`ES_NUMBER`）+ 項目数閾値エディット（`ES_NUMBER`）+ 除外パスの複数行エディット | `watch.debounce_ms` / `watch.max_items` / `watch.excludes` |
+| 自動更新 (15) | `panel_watch.rs` | 説明ラベル + デバウンス時間エディット（`ES_NUMBER`）+ 項目数閾値エディット（`ES_NUMBER`）+ チェックボックス（フォルダーがなくなったらタブを閉じる, `BS_MULTILINE`）+ 除外パスの複数行エディット | `watch.debounce_ms` / `watch.max_items` / `watch.on_folder_gone` / `watch.excludes` |
 | アイコン (16) | `panel_icons.rs` | 説明ラベル + 取得方法のコンボボックス（通常 / ネットワークのみ簡易 / 常に簡易）+ タイムアウトエディット（`ES_NUMBER`）+ 簡易にする拡張子の複数行エディット | `icons.mode` / `icons.timeout_ms` / `icons.simple_extensions` |
 | migemo (17) | `panel_migemo.rs` | 説明ラベル + チェックボックス（migemo を使う）＋ 辞書パスエディット + 「参照…」ボタン + 読み込み状態ラベル | `migemo.enabled` / `migemo.dict_path` |
 | 外観 (18) | — （`EmptyPanel`） | （子カテゴリの親ノード。専用コントロールなし） | — |
