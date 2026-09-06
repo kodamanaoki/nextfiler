@@ -30,7 +30,7 @@ use super::constants::{KEY_A, KEY_COLON, KEY_Q, KEY_S, KEY_SLASH};
 use crate::infrastructure::i18n::{tr, tr_args};
 use crate::presentation::command_registry;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    VK_BACK, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_TAB, VK_UP,
+    VK_BACK, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_OEM_4, VK_OEM_6, VK_RETURN, VK_RIGHT, VK_TAB, VK_UP,
 };
 
 /// 同じコマンドに複数のキーが割り当たっているときの区切り（`D / Delete`）。
@@ -130,6 +130,8 @@ const NOTE_LIST_GROUP: Option<&str> = Some("shortcut-scope-list-group");
 const NOTE_PREVIEW: Option<&str> = Some("shortcut-scope-preview");
 /// プレビューの検索バーで入力しているときだけの注記（#1362）。
 const NOTE_PREVIEW_FIND: Option<&str> = Some("shortcut-scope-preview-find");
+/// プレビューが画像を映しているときだけの注記（#1488）。
+const NOTE_PREVIEW_IMAGE: Option<&str> = Some("shortcut-scope-preview-image");
 
 /// 束縛テーブルに載らないキーの正典（#906）。
 ///
@@ -215,6 +217,16 @@ const SPECIAL_KEYS: &[SpecialKey] = &[
         "shortcut-special-preview-find-step",
         NOTE_PREVIEW_FIND,
         &[g(VK_RETURN.0, false, false), g(VK_RETURN.0, false, true)],
+    ),
+    // 画像の回転（#1488）。`[` / `]` は `parse::key_to_vk` が chord として受けない記号なので、
+    // `[keybindings]` へ書くことができない＝束縛テーブルと恒久に衝突しない。だからここへ
+    // 載せても、利用者が割り当てられるキーは 1 つも減らない。
+    sk(
+        Category::View,
+        "[ / ]",
+        "shortcut-special-preview-rotate",
+        NOTE_PREVIEW_IMAGE,
+        &[g(VK_OEM_4.0, false, false), g(VK_OEM_6.0, false, false)],
     ),
     // ---- その他（入力モード・ヘルプ）----
     sk(
