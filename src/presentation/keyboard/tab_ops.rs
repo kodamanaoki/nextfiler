@@ -6,7 +6,7 @@ use crate::presentation::windows::window_state::{
     DirWatcherController, HomeController, NavigationController, PaneLifecycleController,
     RolesController,
 };
-use crate::presentation::windows::window_state::{LayoutController, WindowState};
+use crate::presentation::windows::window_state::{LayoutController, TabSeed, WindowState};
 use windows::Win32::Foundation::{HWND, LRESULT};
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_F4, VK_INSERT, VK_NEXT, VK_PRIOR};
 
@@ -80,7 +80,7 @@ pub unsafe fn open_new_tab_in_pane(state: &mut WindowState, window: HWND, pane_i
         .unwrap_or_default();
     let path = new_tab_path(&config, current_path);
     unsafe {
-        NavigationController::open_path_in_new_tab(state, window, pane_index, path, None);
+        NavigationController::open_path_in_new_tab(state, window, pane_index, path, None, None);
     }
 }
 
@@ -681,7 +681,8 @@ pub unsafe fn switch_tab(state: &mut WindowState, window: HWND, forward: bool) {
 ///
 /// 増えたタブは**末尾**で、開いたらそこへ切り替える（[`open_new_tab`] と同じ）。「アクティブ
 /// タブの隣へ挿入する」は新規タブ全体の挿入位置設定として別に扱う話なので、ここだけ規則を
-/// 変えない。引き継ぐのはパスだけで、選択状態や履歴は引き継がない。
+/// 変えない。引き継ぐ状態（カーソル・マーク・スクロール・ナビゲーション履歴）は
+/// [`duplicate_tab`] を参照。
 ///
 /// # Safety
 /// Win32 window operations for tab management.
@@ -698,7 +699,18 @@ pub unsafe fn duplicate_active_tab(state: &mut WindowState, window: HWND) {
 ///
 /// 複製元を**明示で受け取る**のが [`duplicate_active_tab`] との違い。右クリックメニューは
 /// 押したタブを渡すので、`pane.get_current_path()`（＝アクティブタブの場所）を見てはならない
-/// ——非アクティブなタブを押したときに、見えている別のタブが複製される。
+/// ——非アクティブなタブを押したときに、見えている別のタブが複製される。**採るものすべてに
+/// 同じことが言える**ので、履歴も表示状態も `tab_index` のタブから採る（#1993）。
+///
+/// 引き継ぐのは次の 3 つ（#1993）:
+///
+/// - **カーソル行とマーク（チェック集合）とスクロール位置。** 複製直後の新タブはまだ列挙前
+///   なので、`SelectionRestore` を「列挙完了後に復帰させるヒント」として持ち越す（#1049 /
+///   #1407 の仕組みをそのまま使う）。復帰は実体パスが第一候補なので、複製元と複製先で並びが
+///   違っても同じ行を指す。
+/// - **ナビゲーション履歴。** 戻る／進む（#1037）が複製直後からそのまま使える。
+/// - ツリーの展開状態は**引き継ぐ対象が無い**——ツリーはウィンドウに 1 本で、タブごとに持って
+///   いない（[`TabSeed`] の解説）。
 ///
 /// # Safety
 /// Win32 window operations for tab management.
@@ -718,8 +730,22 @@ pub unsafe fn duplicate_tab(
         return;
     };
     let path = tab.navigator.get_current_path().clone();
+    let (history, history_index) = tab.navigator.get_history();
+    let history = history.to_vec();
+    let seed = TabSeed {
+        history,
+        history_index,
+        selection: NavigationController::capture_tab_selection(state, pane_index, tab_index),
+    };
     unsafe {
-        NavigationController::open_path_in_new_tab(state, window, pane_index, path, None);
+        NavigationController::open_path_in_new_tab(
+            state,
+            window,
+            pane_index,
+            path,
+            None,
+            Some(seed),
+        );
     }
 }
 
