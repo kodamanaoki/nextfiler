@@ -479,6 +479,8 @@ impl NavigationController {
     /// 読み終わるまで説明の無い空白が出る（背景タブが生成時に立てているのと同じ理由）。
     ///
     /// [`Navigator::prepare_refresh`]: crate::application::navigator::Navigator::prepare_refresh
+    ///
+    /// [`seeded_listing_request`]: Self::seeded_listing_request
     fn navigate_seeded(
         state: &mut WindowState,
         pane_index: usize,
@@ -489,9 +491,7 @@ impl NavigationController {
             let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
                 return;
             };
-            let mut req = pane.active_tab().navigator.prepare_refresh();
-            req.target_name = target_name;
-            req
+            NavigationController::seeded_listing_request(pane.active_tab(), target_name)
         };
         NavigationController::request_navigation(state, pane_index, req);
         let Some(pane) = state.ui.pane_manager.panes.get_mut(pane_index) else {
@@ -507,6 +507,21 @@ impl NavigationController {
         {
             lv.set_placeholder(ViewPlaceholder::Loading);
         }
+    }
+
+    /// 複製したタブ（#1993）の初回列挙要求を組み立てる。
+    ///
+    /// **`NavKind::Replace` であることが要**（理由は [`navigate_seeded`](Self::navigate_seeded)）。
+    /// 判断をここへ純関数で切り出してあるのは、`Push` へ戻す変更をテストが**直接**捕まえられる
+    /// ようにするため——`Push` の害は列挙**完了時**に履歴が truncate される形で出るので、投入
+    /// 直後の状態をいくら見ても分からない。
+    fn seeded_listing_request(
+        tab: &super::tab::Tab,
+        target_name: Option<String>,
+    ) -> crate::application::navigator::NavigationRequest {
+        let mut req = tab.navigator.prepare_refresh();
+        req.target_name = target_name;
+        req
     }
 
     /// 「上へ」（親フォルダーへの移動）。元フォルダー名を `target_name` として完了時に
