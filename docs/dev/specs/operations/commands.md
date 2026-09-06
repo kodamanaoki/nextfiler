@@ -294,6 +294,13 @@ args = "$D $O"
 | `toggle-preview` | `preview` `peek` | プレビューの表示切替 | ○ |
 | `preview-encoding` | `charset` `codepage` | プレビューの文字コードを指定 | ○ |
 | `preview-load-full` | `load-full-text` `preview-full` | プレビュー本文をすべて読み込む | ○ |
+| `preview-rotate-left` | `rotate-left` `preview-rotate-ccw` | プレビュー画像を左へ回転 | ○ |
+| `preview-rotate-right` | `rotate-right` `preview-rotate-cw` | プレビュー画像を右へ回転 | ○ |
+| `preview-flip-horizontal` | `flip-horizontal` `flip-h` | プレビュー画像を左右反転 | ○ |
+| `preview-flip-vertical` | `flip-vertical` `flip-v` | プレビュー画像を上下反転 | ○ |
+| `preview-actual-size` | `actual-size` `zoom-100` | プレビュー画像を等倍で表示 | ○ |
+| `preview-fit` | `fit-to-window` `zoom-fit` | プレビュー画像を全体表示 | ○ |
+| `preview-copy-image` | `copy-image` | プレビュー画像をコピー | ○ |
 | `archive-encoding` | `zip-encoding` `archive-charset` | 書庫のファイル名の文字コードを指定 | ○ |
 | `apply-view-props` | — | このフォルダー以下すべてに表示設定を適用 | — |
 | `reset-view-props` | `reset-view` `default-view` | このフォルダーの表示設定を既定に戻す | ○ |

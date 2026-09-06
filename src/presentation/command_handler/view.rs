@@ -189,6 +189,56 @@ dispatch_commands! {
         crate::presentation::windows::window_state::PreviewController::load_full_text(state);
     }
 
+    // 画像プレビューの操作（#1488）。向きを変えるのは表示だけでファイルの中身は書き換えない
+    // （選択が動けば元の向きへ戻る）。対象が無い場合はコントローラーがトーストで返すので、
+    // ここは腕から `PreviewController::image_op` / `copy_image` を呼ぶだけにする
+    // （ポップアップを開かないので投函は要らない。`IDM_PREVIEW_LOAD_FULL` と同じ理由）。
+    menu::IDM_PREVIEW_ROTATE_LEFT => {
+        crate::presentation::windows::window_state::PreviewController::image_op(
+            state,
+            crate::presentation::components::preview_host::ImageOp::RotateLeft,
+        );
+    }
+
+    menu::IDM_PREVIEW_ROTATE_RIGHT => {
+        crate::presentation::windows::window_state::PreviewController::image_op(
+            state,
+            crate::presentation::components::preview_host::ImageOp::RotateRight,
+        );
+    }
+
+    menu::IDM_PREVIEW_FLIP_HORIZONTAL => {
+        crate::presentation::windows::window_state::PreviewController::image_op(
+            state,
+            crate::presentation::components::preview_host::ImageOp::FlipHorizontal,
+        );
+    }
+
+    menu::IDM_PREVIEW_FLIP_VERTICAL => {
+        crate::presentation::windows::window_state::PreviewController::image_op(
+            state,
+            crate::presentation::components::preview_host::ImageOp::FlipVertical,
+        );
+    }
+
+    menu::IDM_PREVIEW_ZOOM_ACTUAL => {
+        crate::presentation::windows::window_state::PreviewController::image_op(
+            state,
+            crate::presentation::components::preview_host::ImageOp::ActualSize,
+        );
+    }
+
+    menu::IDM_PREVIEW_ZOOM_FIT => {
+        crate::presentation::windows::window_state::PreviewController::image_op(
+            state,
+            crate::presentation::components::preview_host::ImageOp::Fit,
+        );
+    }
+
+    menu::IDM_PREVIEW_COPY_IMAGE => {
+        crate::presentation::windows::window_state::PreviewController::copy_image(state, window);
+    }
+
     menu::IDM_ARCHIVE_ENCODING => {
         // 書庫のファイル名を別のコードページで読み直す（#1502）。押した時点の対象（選択中の
         // 書庫 / いま居る書庫）で候補のポップアップを組み、選ばれたコードページをその書庫だけに
