@@ -133,7 +133,18 @@ impl ImageOp {
         Self::ALL.get(wparam.0).copied()
     }
 
+    /// この操作が並べ替えた DIB を作り直すか（＝画像 1 枚ぶんの走査が走るか）。
+    ///
+    /// 呼び出し側（`PreviewController::image_op`）が砂時計を出すかの判断に使う。倍率だけの
+    /// 操作は状態を 1 つ書き換えるだけなので偽。
+    pub fn rebuilds_bitmap(self) -> bool {
+        self.changes_orientation()
+    }
+
     /// 向きを変える操作か（＝並べ替えた DIB を作り直す必要があるか）。
+    ///
+    /// 作り直しは画像 1 枚を 3 回走査するので、呼び出し側はこれを見て砂時計を出す
+    /// （[`Self::rebuilds_bitmap`] は同じ判定の公開名）。
     fn changes_orientation(self) -> bool {
         matches!(
             self,
@@ -658,12 +669,14 @@ impl PreviewHost {
     ///
     /// 戻り値は「適用したか」で、画像を映していなければ `false`。キー側は
     /// [`NFPV_IMAGE_OP`] を送るが、落ちる先は同じ関数。
-    pub fn apply_image_op(&self, op: ImageOp) -> bool {
+    pub fn apply_image_op(&mut self, op: ImageOp) -> bool {
         if self.state.is_null() {
             return false;
         }
-        // SAFETY: `set_content` と同じ（UI スレッド上でのみ、`WM_PAINT` と直列）。
-        unsafe { apply_image_op(self.hwnd, &mut *self.state, op) }
+        // SAFETY: `set_content` と同じ（UI スレッド上でのみ、`WM_PAINT` と直列）。状態は
+        // 自由関数側が `state_of` で取り直す——掴みの解放が `WM_CAPTURECHANGED` を同期で
+        // 起こすので、借用を跨いで持てない。
+        unsafe { apply_image_op(self.hwnd, op) }
     }
 
     /// いま映している画像を、**見えている向きのまま**複製して返す（#1488 のクリップボード用）。
@@ -772,6 +785,12 @@ impl PreviewHost {
         if self.state.is_null() {
             return;
         }
+        // 内容が差し替わればドラッグの掴みも終わる。**捕捉の解放まで行う**——ここで印だけを
+        // 消すと `WM_LBUTTONUP` の解放条件が偽になり、捕捉が残ってクリックがすべてこの窓へ
+        // 吸われる（#1362 から在った穴。#1488 で `release_pan_grab` へ寄せた）。状態を握る前に
+        // 済ませるのは、`ReleaseCapture` が同期で `WM_CAPTURECHANGED` を起こすため。
+        // SAFETY: UI スレッド上でのみ。
+        unsafe { release_pan_grab(self.hwnd) };
         // SAFETY: state はウィンドウが所有する生存中の Box を指す。UI スレッド上でのみ触れ、
         // WM_PAINT・WM_SIZE と直列するため排他は不要。
         unsafe {
@@ -787,7 +806,7 @@ impl PreviewHost {
             // 開いていなくても起きるのでここでも落とす。
             state.find_index = None;
             state.image.reset();
-            state.pan_anchor = None;
+            // ドラッグの掴みは上の `release_pan_grab` が捕捉ごと落としている。
             // 向きも持ち越さない（#1488）。**並べ替えた DIB もここで必ず落とす**——次の内容が
             // 画像でなければ作り直す機会が無く、映していない絵のぶんのメモリ（元画像と同じ大きさ）
             // を抱えたままになる。
@@ -857,19 +876,27 @@ impl PreviewHost {
         }
     }
 
-    /// 検索の照合表（#2002）を手放す。表示中の内容には触れない。
+    /// 派生キャッシュ——検索の照合表（#2002）と、回転した画像の DIB（#1488）——を手放す。
+    /// 表示中の内容には触れない。
     ///
-    /// 表は本文の最大 8 倍のメモリを持つ（1 バイト文字の本文で `char` 4B + `u32` 4B）。
-    /// 通常は帯を閉じるとき（`close_find`）と内容が変わるとき（`set_content`）に落ちるが、
-    /// **ペインを閉じる経路はそのどちらも通らない**ので、そこから明示的に呼ぶための入口。
-    /// 次に必要になれば `open_find` が組み直す。
-    pub fn release_search_index(&mut self) {
+    /// どちらも元の内容からいつでも作り直せる写しでありながら、大きい。表は本文の最大 8 倍
+    /// （1 バイト文字の本文で `char` 4B + `u32` 4B）、回転した DIB は元画像と同じ大きさ
+    /// （上限の 4000 万画素なら 160MB）。通常は内容が変わるとき（`set_content`）に落ちるが、
+    /// **ペインを閉じる経路はそこを通らない**ので、そこから明示的に呼ぶための入口。
+    /// 次に必要になれば `open_find` と `apply_image_op` がそれぞれ組み直す。
+    ///
+    /// **向きも一緒に戻す。** キャッシュだけ捨てて `orientation` を残すと、開き直したときに
+    /// 「回っているはずの向き」と「元のまま描かれる絵」が食い違い、次の 1 操作ぶんずれる。
+    pub fn release_derived_caches(&mut self) {
         if self.state.is_null() {
             return;
         }
         // SAFETY: set_content と同じ（UI スレッド上で WM_PAINT と直列）。
         unsafe {
-            (*self.state).find_index = None;
+            let state = &mut *self.state;
+            state.find_index = None;
+            state.orientation = Orientation::IDENTITY;
+            state.rotated = None;
         }
     }
 
@@ -1100,11 +1127,7 @@ unsafe extern "system" fn preview_wnd_proc(
                 LRESULT(0)
             }
             WM_LBUTTONUP => {
-                if let Some(state) = state_of(hwnd)
-                    && state.pan_anchor.take().is_some()
-                {
-                    let _ = ReleaseCapture();
-                }
+                release_pan_grab(hwnd);
                 LRESULT(0)
             }
             // 捕捉が外から取り上げられた（Alt+Tab・モーダルの起動など）。`WM_LBUTTONUP` は
@@ -1192,10 +1215,8 @@ unsafe extern "system" fn preview_wnd_proc(
             }
             // 画像の回転・反転・倍率（#1488）。キーのレーンから届く。
             NFPV_IMAGE_OP => {
-                if let Some(op) = ImageOp::from_wparam(wparam)
-                    && let Some(state) = state_of(hwnd)
-                {
-                    apply_image_op(hwnd, state, op);
+                if let Some(op) = ImageOp::from_wparam(wparam) {
+                    apply_image_op(hwnd, op);
                 }
                 LRESULT(0)
             }
@@ -1871,8 +1892,17 @@ unsafe fn image_geometry(hwnd: HWND, state: &HostState) -> Option<ImageGeometry>
 ///
 /// # Safety
 /// [`state_of`] と同じ（UI スレッド上でのみ、`WM_PAINT` と直列に呼ぶ）。
-unsafe fn apply_image_op(hwnd: HWND, state: &mut HostState, op: ImageOp) -> bool {
+unsafe fn apply_image_op(hwnd: HWND, op: ImageOp) -> bool {
     unsafe {
+        // **掴みは状態を握る前に落とす。** ドラッグの途中で `]` を打つ経路が実在する——
+        // 捕捉はキーボードを止めないので、ボタンを押したままでもこのメッセージは届く。
+        // ここで [`HostState::pan_anchor`] だけを消すと `WM_LBUTTONUP` の解放条件
+        // （「印が立っていたら」）が偽になり、**捕捉を誰も手放さない**。以後クリックは
+        // すべてこのホストへ吸われ、一覧もツリーも押せなくなる。
+        release_pan_grab(hwnd);
+        let Some(state) = state_of(hwnd) else {
+            return false;
+        };
         if !state.shows_image() {
             return false;
         }
@@ -1892,9 +1922,8 @@ unsafe fn apply_image_op(hwnd: HWND, state: &mut HostState, op: ImageOp) -> bool
                 return false;
             }
             // 向きが変われば絵の縦横が入れ替わる。前の倍率とパン位置は指す先を失うので
-            // フィットへ戻す（掴んだままの回転もここで落とす）。
+            // フィットへ戻す。
             state.image.reset();
-            state.pan_anchor = None;
         } else {
             let Some(geo) = image_geometry(hwnd, state) else {
                 return false;
@@ -1906,6 +1935,33 @@ unsafe fn apply_image_op(hwnd: HWND, state: &mut HostState, op: ImageOp) -> bool
         }
         let _ = InvalidateRect(Some(hwnd), None, false);
         true
+    }
+}
+
+/// ドラッグパンの掴みを落とし、捕捉を持っていたら解放する（#1488）。
+///
+/// **印（[`HostState::pan_anchor`]）と捕捉は必ず対で落とす。** 片方だけ消す経路があると、
+/// `WM_LBUTTONUP` の解放条件が偽になって捕捉が残り、以後クリックがすべてこのホストへ吸われる。
+/// 掴みを落とす場所は複数ある（ボタンを離す・向きを変える・内容が差し替わる）ので、
+/// ここ 1 か所へ寄せる。
+///
+/// **`ReleaseCapture` は同期で `WM_CAPTURECHANGED` を起こす**（#838 と同じ性質）。その中で
+/// [`state_of`] が 2 本目の `&mut HostState` を作るため、**印を落とす借用を閉じてから**呼ぶ。
+///
+/// # Safety
+/// [`state_of`] と同じ（UI スレッド上でのみ）。
+unsafe fn release_pan_grab(hwnd: HWND) {
+    // ブロックを閉じて借用を切ってから `ReleaseCapture` する。
+    let had_grab = {
+        match unsafe { state_of(hwnd) } {
+            Some(state) => state.pan_anchor.take().is_some(),
+            None => false,
+        }
+    };
+    if had_grab {
+        unsafe {
+            let _ = ReleaseCapture();
+        }
     }
 }
 
@@ -1948,12 +2004,25 @@ unsafe fn rebuild_rotated(state: &mut HostState) -> bool {
     }
 }
 
-/// DIB セクションのピクセルを読み出す（32bpp のみ）。
+/// DIB セクションのピクセルを読み出す（32bpp・**トップダウンと決めて**読む）。
 ///
-/// 元画像は `preview_resolver` が `CreateDIBSection` で作ったトップダウン 32bpp PBGRA だが、
-/// **行の詰め物（`bmWidthBytes`）と上下の向き（`biHeight` の符号）は宣言から読む。** 32bpp では
-/// 詰め物は入らず、この解決器はトップダウンしか作らないが、ここで前提にすると別経路の DIB を
-/// 渡されたときに 1 行ぶんずれた絵を黙って作る。
+/// ## 上下の向きは `GetObjectW` からは分からない（実測）
+///
+/// `biHeight` を負（＝トップダウン）にして `CreateDIBSection` した DIB でも、`GetObjectW` が
+/// 返す `DIBSECTION` の `dsBm.bmHeight` と `dsBmih.biHeight` は**どちらも正**になる
+/// （4×3 の DIB で `bmHeight = 3` / `biHeight = 3`）。GDI が符号を正規化してしまうため、
+/// **符号を見て向きを判別する実装は「常にボトムアップ」と読み、全行を上下逆に返す。**
+///
+/// #1488 の実装は最初その形で書いてあり、「別経路の DIB を渡されたときのため」という防御の
+/// つもりの分岐が**常時発火して、回した絵が毎回上下逆**になっていた。往復テストを足すまで
+/// 気づかず、単体テストは 1 件も落ちなかった（並べ替えの純関数側は正しかったため）。
+///
+/// 読む相手は 2 つしかなく、どちらも `biHeight` を負で作っている
+/// （`preview_resolver::decode_image_to_dib` と [`create_pbgra_dib`]）。ボトムアップの DIB を
+/// 渡されれば上下が逆に出るが、**判別できない以上「判別している」と書くほうが害が大きい。**
+///
+/// 行の詰め物（`bmWidthBytes`）のほうは宣言から読む。32bpp では入らないが、決め打ちにすると
+/// 別の bpp の DIB を掴んだときに 1 行ずつずれる。
 unsafe fn read_dib_pixels(hbmp: HBITMAP, width: i32, height: i32) -> Option<Vec<u32>> {
     unsafe {
         if width <= 0 || height <= 0 {
@@ -1969,9 +2038,7 @@ unsafe fn read_dib_pixels(hbmp: HBITMAP, width: i32, height: i32) -> Option<Vec<
             || ds.dsBm.bmBits.is_null()
             || ds.dsBmih.biBitCount != 32
             || ds.dsBm.bmWidth != width
-            // トップダウン DIB では `bmHeight` の符号が GDI の版によって割れる（`biHeight` の
-            // 負をそのまま映すことがある）。**向きは下の `biHeight` で判断する**ので、ここは
-            // 大きさだけを見る——符号まで一致を求めると、回転が黙って効かなくなる。
+            // GDI は向きの符号を落として正で返す（doc 参照）ので、ここも大きさとして比べる。
             || ds.dsBm.bmHeight.unsigned_abs() != height.unsigned_abs()
         {
             return None;
@@ -1982,13 +2049,9 @@ unsafe fn read_dib_pixels(hbmp: HBITMAP, width: i32, height: i32) -> Option<Vec<
         }
         let total = stride.checked_mul(height as usize)?;
         let bytes = std::slice::from_raw_parts(ds.dsBm.bmBits as *const u8, total);
-        let top_down = ds.dsBmih.biHeight < 0;
         let mut out = Vec::with_capacity((width as usize) * (height as usize));
         for y in 0..height as usize {
-            // ボトムアップの DIB は先頭行が画像の最下行。読む順をここで揃えて、以降は
-            // 常にトップダウンとして扱う。
-            let row = if top_down { y } else { height as usize - 1 - y };
-            let start = row * stride;
+            let start = y * stride;
             for x in 0..width as usize {
                 let p = start + x * 4;
                 out.push(u32::from_le_bytes([
@@ -2786,6 +2849,106 @@ mod tests {
     fn the_dark_flag_is_carried_into_the_palette() {
         assert!(!light().dark);
         assert!(dark().dark);
+    }
+
+    // ---- DIB の橋渡し（#1488）----
+    //
+    // `orientation.rs` の並べ替えは純関数として 8 通り固定してあるが、**寸法・stride・上下の
+    // 向きを解釈する側**は Win32 に触れるためそちらでは測れない。ここは `CreateDIBSection` を
+    // 直に叩いて往復させる（同じ `mod tests` が `GetClassInfoW` / `CreateFontW` を直に叩いて
+    // いるのと同じ資格）。
+
+    /// 幅 `w` × 高さ `h` のトップダウン DIB を作り、`read_dib_pixels` で読み戻す。
+    fn round_trip(pixels: &[u32], w: i32, h: i32) -> Option<Vec<u32>> {
+        // SAFETY: 生成した DIB は `OwnedDib` が所有し、この関数を抜けるときに解放される。
+        unsafe {
+            let dib = create_pbgra_dib(pixels, w, h)?;
+            read_dib_pixels(dib.hbitmap, w, h)
+        }
+    }
+
+    /// 書いた画素がそのまま読み戻る。**幅が 4 の倍数でない場合も含める**——32bpp では行の
+    /// 詰め物が入らないが、それを `bmWidthBytes` から読まずに `w * 4` と決め打ちしている実装は
+    /// ここで初めて差が出る。
+    #[test]
+    fn writing_and_reading_a_dib_round_trips_every_pixel() {
+        for (w, h) in [(4, 3), (3, 2), (1, 1), (5, 7)] {
+            let pixels: Vec<u32> = (0..(w * h) as u32).map(|i| i | 0xFF00_0000).collect();
+            assert_eq!(
+                round_trip(&pixels, w, h),
+                Some(pixels.clone()),
+                "{w}x{h} が往復しない"
+            );
+        }
+    }
+
+    /// **`GetObjectW` は上下の向きを教えてくれない**（実測を固定する、#1488）。
+    ///
+    /// `biHeight` を負（トップダウン）で作った DIB でも、返る `DIBSECTION` の `bmHeight` と
+    /// `biHeight` は**どちらも正**になる。[`read_dib_pixels`] が「トップダウンと決めて読む」
+    /// 根拠がこれで、最初の実装はここを符号で判別しようとして**常にボトムアップと読み、
+    /// 回した絵を毎回上下逆に**していた。
+    ///
+    /// このテストが落ちたら、それは Windows 側の挙動が変わったということなので、
+    /// [`read_dib_pixels`] の doc ごと読み直すこと（判別できるようになったなら防御を戻せる）。
+    #[test]
+    fn a_dibsection_does_not_report_whether_it_is_top_down() {
+        // SAFETY: 生成した DIB は `OwnedDib` が解放する。
+        unsafe {
+            let dib = create_pbgra_dib(&[0u32; 12], 4, 3).expect("トップダウンで作る");
+            let mut ds = DIBSECTION::default();
+            let written = GetObjectW(
+                HGDIOBJ(dib.hbitmap.0),
+                std::mem::size_of::<DIBSECTION>() as i32,
+                Some(&mut ds as *mut _ as *mut core::ffi::c_void),
+            );
+            assert_eq!(written, std::mem::size_of::<DIBSECTION>() as i32);
+            assert_eq!(ds.dsBm.bmHeight, 3, "符号が落ちて正で返る");
+            assert_eq!(ds.dsBmih.biHeight, 3, "作るときは -3 を渡している");
+            assert_eq!(ds.dsBm.bmWidthBytes, 16, "32bpp・幅 4 なので詰め物は無い");
+        }
+    }
+
+    /// 寸法が食い違うビットマップは読まない（境界外を触らずに `None`）。
+    #[test]
+    fn a_dib_whose_size_does_not_match_is_rejected() {
+        let pixels = vec![0u32; 12];
+        // SAFETY: 生成した DIB は `OwnedDib` が解放する。
+        unsafe {
+            let dib = create_pbgra_dib(&pixels, 4, 3).expect("作れる");
+            assert_eq!(read_dib_pixels(dib.hbitmap, 5, 3), None, "幅が違う");
+            assert_eq!(read_dib_pixels(dib.hbitmap, 4, 4), None, "高さが違う");
+            assert_eq!(read_dib_pixels(dib.hbitmap, 0, 3), None);
+            assert_eq!(read_dib_pixels(dib.hbitmap, 4, -3), None);
+        }
+    }
+
+    /// DIB セクションでないビットマップ（`CreateBitmap` の DDB）は読まない。
+    ///
+    /// `GetObjectW` は `BITMAP` ぶんしか書かないので戻り値が `DIBSECTION` の大きさに満たない。
+    /// ここを「書けた分だけでも使う」と読むと、`bmBits` が null のまま添字を作る。
+    #[test]
+    fn a_plain_ddb_is_rejected() {
+        use windows::Win32::Graphics::Gdi::CreateBitmap;
+        // SAFETY: 作ったビットマップはこの関数の最後で削除する。
+        unsafe {
+            let hbmp = CreateBitmap(4, 3, 1, 32, None);
+            assert!(!hbmp.0.is_null(), "DDB を作れる");
+            let read = read_dib_pixels(hbmp, 4, 3);
+            let _ = DeleteObject(HGDIOBJ(hbmp.0));
+            assert_eq!(read, None);
+        }
+    }
+
+    /// 画素が足りない入力からは DIB を作らない（確保だけして中身が未定義になるのを防ぐ）。
+    #[test]
+    fn creating_a_dib_needs_enough_pixels() {
+        // SAFETY: どの経路でもハンドルは作られないか `OwnedDib` が解放する。
+        unsafe {
+            assert!(create_pbgra_dib(&[0u32; 3], 4, 3).is_none(), "画素不足");
+            assert!(create_pbgra_dib(&[0u32; 12], 0, 3).is_none());
+            assert!(create_pbgra_dib(&[0u32; 12], 4, 0).is_none());
+        }
     }
 
     /// [`ImageOp`] は `wparam` を往復しても同じ操作になる（#1488）。

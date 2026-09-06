@@ -96,11 +96,12 @@ impl PreviewController {
             // 残すと、開き直したときに同じ対象として弾かれて投入し直されず、選択が動くまで
             // 「読み込み中」のまま固まる。
             state.ui.layout_state.preview_shown = None;
-            // 検索の照合表も手放す（#2002）。**閉じるのは `set_content` を通らない**ので、
-            // ここで落とさないと `Esc` を押さずに `F3` で閉じた場合に表が残り続ける
-            // （8MiB の本文なら 64MB。次に開いて内容が入るまで解放されない）。
+            // 派生キャッシュを手放す（検索の照合表 #2002 と、回転した画像の DIB #1488）。
+            // **閉じるのは `set_content` を通らない**ので、ここで落とさないと `Esc` を押さずに
+            // `F3` で閉じた場合に残り続ける（8MiB の本文なら表が 64MB、回転した画像は元画像と
+            // 同じ大きさ）。次に開いて内容が入るまで解放されない。
             if let Some(host) = state.ui.ui_components.preview_host.as_mut() {
-                host.release_search_index();
+                host.release_derived_caches();
             }
         }
         Self::relayout(state, window);
@@ -674,12 +675,18 @@ impl PreviewController {
     pub fn image_op(state: &mut WindowState, op: ImageOp) {
         use crate::presentation::components::toast_notification::ToastOptions;
 
+        // 向きを変える操作は UI スレッドで画像 1 枚を 3 回走査する（元 DIB の読み出し →
+        // 並べ替え → 新しい DIB への書き込み）。デコード後の上限は 4000 万画素（元 160MB）
+        // なので、大きな絵では体感できる時間になる。#2002 の全文読み込みと同じ扱いで砂時計を
+        // 出す。**倍率だけの操作（等倍・フィット）は状態を 1 つ書き換えるだけ**なので出さない
+        // ——塞がない区間で砂時計を出しても、マウスが動いた瞬間に消えるだけで意味が無い。
+        let _wait = op.rebuilds_bitmap().then(WaitCursor::show);
         let applied = Self::is_active(state)
             && state
                 .ui
                 .ui_components
                 .preview_host
-                .as_ref()
+                .as_mut()
                 .is_some_and(|host| host.apply_image_op(op));
         if !applied && let Some(toast) = &mut state.ui.toast_manager {
             toast.show(ToastOptions::warning(crate::fl!(
@@ -697,6 +704,8 @@ impl PreviewController {
         use crate::presentation::components::toast_notification::ToastOptions;
         use crate::presentation::itemviews::clipboard;
 
+        // 複製と `CF_DIB` の組み立ても画像 1 枚ぶんの走査が 2 回走る（[`image_op`] と同じ理由）。
+        let _wait = WaitCursor::show();
         let snapshot = Self::is_active(state)
             .then(|| {
                 state
