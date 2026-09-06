@@ -403,9 +403,12 @@ impl NavigationController {
         // 複製で持ち越す履歴は**列挙を投入する前**に据える（#1993）。`Tab::new` が作った 1 件
         // だけの履歴を置き換えるだけで、現在地も FS も動かさない（`adopt_history`）。
         if let Some(seed) = &seed {
-            pane.tabs[new_tab_index]
+            // 据わらないのは `seed` が別のタブから組まれているときだけ（`adopt_history` の解説）。
+            // 複製そのものは履歴 1 件のまま成立するので落とさず、開発時に気づける形で残す。
+            let adopted = pane.tabs[new_tab_index]
                 .navigator
                 .adopt_history(seed.history.clone(), seed.history_index);
+            debug_assert!(adopted, "TabSeed の履歴と場所は同じタブ 1 つから採ること");
         }
         if let Some(lv) = &pane.active_tab().list_view {
             lv.set_visible(false);
