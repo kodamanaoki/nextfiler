@@ -18,7 +18,6 @@
 use crate::application::preview::{
     self, MAX_HANDLER_SPILL_BYTES, MAX_IMAGE_BYTES, MetaReason, PreviewBitmap, PreviewCategory,
     PreviewHandler, PreviewMeta, PreviewRequest, PreviewResolver, PreviewResult, PreviewText,
-    TEXT_PREVIEW_LIMIT_BYTES,
 };
 use crate::domain::error::AppError;
 use crate::infrastructure::registry::RegKey;
@@ -95,8 +94,12 @@ impl NativePreviewResolver {
 
     /// テキストの先頭プレフィックスを読み、BOM/UTF-8 判定でデコードする。判定が付かない
     /// バイト列はシステムの ANSI コードページで読む（[`ansi_default`]、#1361）。
+    ///
+    /// 読む量は**定数ではなく要求が持つ** [`PreviewRequest::text_limit`]（#2002）。同じ
+    /// ファイルを既定の 256KiB と全文の 8MiB で読み分けるのが「本文をすべて読み込む」の実体で、
+    /// ここで定数を見てしまうと再要求が同じ長さで返る。
     fn resolve_text(&self, request: &PreviewRequest) -> Result<PreviewResult, AppError> {
-        let (bytes, more) = read_bounded(request, TEXT_PREVIEW_LIMIT_BYTES)?;
+        let (bytes, more) = read_bounded(request, request.text_limit)?;
         let options = preview::DecodeOptions::auto(ansi_default());
         let text: PreviewText = preview::decode_text_prefix(&bytes, more, options);
         Ok(PreviewResult::Text(text))
@@ -430,7 +433,9 @@ fn decode_image_to_dib(bytes: &[u8]) -> Result<WicPreviewBitmap, ImageDecodeErro
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::application::preview::{PreviewRequest, TextEncoding};
+    use crate::application::preview::{
+        PreviewRequest, TEXT_PREVIEW_FULL_LIMIT_BYTES, TEXT_PREVIEW_LIMIT_BYTES, TextEncoding,
+    };
     use crate::domain::file_system::FileType;
     use crate::tests::mocks::file_system_mock::MockFileSystem;
     use std::path::PathBuf;
@@ -447,6 +452,7 @@ mod tests {
             file_type: FileType::File,
             size,
             is_virtual: false,
+            text_limit: TEXT_PREVIEW_LIMIT_BYTES,
         }
     }
 
@@ -481,6 +487,45 @@ mod tests {
         }
     }
 
+    /// 全文の上限（#2002）を積んだ要求は、既定の上限で切られずにそこまで読める。
+    ///
+    /// **打ち切りの有無だけでなく実際の長さも見る**——`resolve_text` が定数を読んだままだと、
+    /// 「本文をすべて読み込む」が同じ 256KiB を返し、しかも `truncated` は正しく立つので
+    /// 注記の見た目だけでは気付けない。
+    #[test]
+    fn a_request_carrying_the_full_limit_reads_past_the_default_one() {
+        let resolver = NativePreviewResolver::new();
+        let len = TEXT_PREVIEW_LIMIT_BYTES * 3;
+        let mut req = request_for("/x/big.txt", "big.txt", vec![b'a'; len]);
+        req.text_limit = TEXT_PREVIEW_FULL_LIMIT_BYTES;
+        match resolver.resolve(&req).unwrap() {
+            PreviewResult::Text(t) => {
+                assert_eq!(t.text.len(), len, "全文の上限までは切らずに読むこと");
+                assert!(!t.truncated, "上限に届いていないので打ち切りではない");
+            }
+            other => panic!("expected Text, got {other:?}"),
+        }
+    }
+
+    /// 全文の上限も超えるファイルはそこで打ち切る（外部ビューアーへ委ねる, #1384）。
+    #[test]
+    fn text_over_the_full_limit_is_still_truncated() {
+        let resolver = NativePreviewResolver::new();
+        let mut req = request_for(
+            "/x/huge.log",
+            "huge.log",
+            vec![b'a'; TEXT_PREVIEW_FULL_LIMIT_BYTES + 100],
+        );
+        req.text_limit = TEXT_PREVIEW_FULL_LIMIT_BYTES;
+        match resolver.resolve(&req).unwrap() {
+            PreviewResult::Text(t) => {
+                assert!(t.truncated);
+                assert_eq!(t.text.len(), TEXT_PREVIEW_FULL_LIMIT_BYTES);
+            }
+            other => panic!("expected Text, got {other:?}"),
+        }
+    }
+
     /// 読み取りは **`open_read_bounded()` に上限を渡して**行う（#1091）。
     ///
     /// `open_read()` してから読み側で `take()` する形では、アーカイブがエントリ全体を展開して
@@ -502,6 +547,7 @@ mod tests {
             file_type: FileType::File,
             size: (TEXT_PREVIEW_LIMIT_BYTES + 100) as u64,
             is_virtual: false,
+            text_limit: TEXT_PREVIEW_LIMIT_BYTES,
         };
 
         resolver.resolve(&req).unwrap();
@@ -573,6 +619,7 @@ mod tests {
             file_type: FileType::File,
             size: 0,
             is_virtual: true,
+            text_limit: TEXT_PREVIEW_LIMIT_BYTES,
         };
         assert_eq!(logical_extension(&req).as_deref(), Some("pdf"));
 
@@ -585,6 +632,7 @@ mod tests {
             file_type: FileType::File,
             size: 0,
             is_virtual: false,
+            text_limit: TEXT_PREVIEW_LIMIT_BYTES,
         };
         assert_eq!(logical_extension(&req2).as_deref(), Some("txt"));
     }
@@ -603,6 +651,7 @@ mod tests {
             file_type: FileType::File,
             size: 10,
             is_virtual: true,
+            text_limit: TEXT_PREVIEW_LIMIT_BYTES,
         };
         match resolver.resolve(&req).unwrap() {
             PreviewResult::Text(t) => assert_eq!(t.text, "cloud text"),
@@ -623,6 +672,7 @@ mod tests {
             file_type: FileType::File,
             size: MAX_IMAGE_BYTES + 1,
             is_virtual: false,
+            text_limit: TEXT_PREVIEW_LIMIT_BYTES,
         };
         match resolver.resolve(&req).unwrap() {
             PreviewResult::Meta(m) => assert_eq!(m.reason, MetaReason::TooLarge),

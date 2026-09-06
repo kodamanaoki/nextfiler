@@ -183,6 +183,12 @@ dispatch_commands! {
         );
     }
 
+    menu::IDM_PREVIEW_LOAD_FULL => {
+        // プレビュー本文の続きを読み込む（#2002）。読み取りと復号はワーカーで走るので、
+        // ここは要求を投げ直すだけ（ポップアップを開かないので投函は要らない）。
+        crate::presentation::windows::window_state::PreviewController::load_full_text(state);
+    }
+
     menu::IDM_ARCHIVE_ENCODING => {
         // 書庫のファイル名を別のコードページで読み直す（#1502）。押した時点の対象（選択中の
         // 書庫 / いま居る書庫）で候補のポップアップを組み、選ばれたコードページをその書庫だけに

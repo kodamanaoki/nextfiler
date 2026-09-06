@@ -54,6 +54,20 @@ pub struct LayoutState {
     /// 直前にプレビューへ出した対象（#1569）。`PreviewController::update_for_selection` が
     /// 「同じものを出し直さない」判定に使う。
     pub preview_shown: Option<PreviewShown>,
+    /// いま映しているファイルの生成要求（#2002）。「本文をすべて読み込む」で**同じ要求を
+    /// 全文の上限で投げ直す**ために持つ。
+    ///
+    /// 選択から組み直さないのは、全文を読み込むまでの間に一覧の選択が動いていても
+    /// 「いま映しているファイル」を読むためである（プレビューは選択と非同期に更新される）。
+    /// テキスト以外を映しているあいだも持つ（種別で分けても使い道が無く、判定が 1 つ増える）。
+    pub preview_request: Option<crate::application::preview::PreviewRequest>,
+    /// 全文読み込み（#2002）の結果が届いたら適用し直す文字コード指定。
+    ///
+    /// `handle_preview_ready` は届いた結果で [`Self::preview_encoding_override`] を無条件に
+    /// 捨てる（新しいファイルの表示に前のファイルの指定を引きずらないため）。全文読み込みは
+    /// **同じファイルの読み直し**なので、そのまま通すと Shift_JIS を選んだ直後に全文を読んだ
+    /// だけで自動判別へ戻ってしまう。ここに預けて、届いた側で戻す。
+    pub preview_pending_encoding: Option<TextEncoding>,
 }
 
 /// プレビューへ出している対象の同一性（#1569）。
@@ -99,7 +113,9 @@ pub enum PreviewShown {
 /// 再デコード用に保持するテキストプレビューの素材（#1361）。
 #[derive(Clone)]
 pub struct PreviewTextSource {
-    /// 読み取った先頭プレフィックス（高々 `TEXT_PREVIEW_LIMIT_BYTES`）。
+    /// 読み取った先頭プレフィックス（高々 `PreviewRequest::text_limit`——通常は
+    /// `TEXT_PREVIEW_LIMIT_BYTES` の 256KiB、全文読み込み（#2002）のあとは最大 8MiB）。
+    /// 文字コードの再指定はこれを丸ごと復号し直すので、全文を読んだ後はその費用も 32 倍になる。
     pub raw: std::sync::Arc<[u8]>,
     /// 上限で切り詰めたか。復号の終端処理と「…（以下省略）」の表示に効く。
     pub truncated: bool,
@@ -134,6 +150,8 @@ impl Default for LayoutState {
             preview_text_source: None,
             preview_encoding_override: None,
             preview_shown: None,
+            preview_request: None,
+            preview_pending_encoding: None,
         }
     }
 }

@@ -19,7 +19,8 @@
 //! `ui_components.preview_host` 一択になっている。
 
 use crate::application::preview::{
-    self, DecodeOptions, MetaReason, PreviewRequest, PreviewResult, PreviewText, TextEncoding,
+    self, DecodeOptions, MetaReason, PreviewRequest, PreviewResult, PreviewText,
+    TEXT_PREVIEW_FULL_LIMIT_BYTES, TEXT_PREVIEW_LIMIT_BYTES, TextEncoding,
 };
 use crate::domain::FileType;
 use crate::domain::file_system::FileItem;
@@ -33,6 +34,47 @@ use crate::presentation::windows::window_state::WindowState;
 use crate::presentation::windows::window_state::layout_state::{PreviewShown, PreviewTextSource};
 use crate::presentation::windows::window_state::popup_host::{self, PopupRequest};
 use windows::Win32::Foundation::HWND;
+
+/// 砂時計カーソルを出し、落ちるときに元へ戻す guard（#2002）。
+///
+/// UI スレッドを数百 ms 塞ぐ区間（全文を読み込んだ本文の `SetWindowTextW`）で使う。**塞いで
+/// いる間は `WM_SETCURSOR` が処理されない**ので、その区間だけカーソルの見た目が残る——逆に
+/// 言えば、塞がない区間でこれを使ってもマウスが動いた瞬間に消える。
+///
+/// `SetCursor(None)` はカーソルを消してしまうので、取れなかったハンドルは渡さない
+/// （`menu_builder` と同じ扱い）。
+struct WaitCursor {
+    previous: Option<windows::Win32::UI::WindowsAndMessaging::HCURSOR>,
+}
+
+impl WaitCursor {
+    fn show() -> Self {
+        use windows::Win32::UI::WindowsAndMessaging::{IDC_WAIT, LoadCursorW, SetCursor};
+        // SAFETY: システムカーソルの読み込みと設定だけ。UI スレッドから呼ぶ。
+        let previous = unsafe {
+            LoadCursorW(None, IDC_WAIT)
+                .ok()
+                .map(|wait| SetCursor(Some(wait)))
+                // 直前のカーソルが無い（誰も設定していない）ときは null が返る。
+                .filter(|prev| !prev.is_invalid())
+        };
+        Self { previous }
+    }
+}
+
+impl Drop for WaitCursor {
+    fn drop(&mut self) {
+        use windows::Win32::UI::WindowsAndMessaging::{IDC_ARROW, LoadCursorW, SetCursor};
+        // SAFETY: `show` と同じ。
+        unsafe {
+            // 直前のカーソルが取れていなければ矢印へ戻す（砂時計のまま残さない）。
+            let restore = self.previous.or_else(|| LoadCursorW(None, IDC_ARROW).ok());
+            if let Some(cursor) = restore {
+                SetCursor(Some(cursor));
+            }
+        }
+    }
+}
 
 pub struct PreviewController;
 
@@ -54,6 +96,12 @@ impl PreviewController {
             // 残すと、開き直したときに同じ対象として弾かれて投入し直されず、選択が動くまで
             // 「読み込み中」のまま固まる。
             state.ui.layout_state.preview_shown = None;
+            // 検索の照合表も手放す（#2002）。**閉じるのは `set_content` を通らない**ので、
+            // ここで落とさないと `Esc` を押さずに `F3` で閉じた場合に表が残り続ける
+            // （8MiB の本文なら 64MB。次に開いて内容が入るまで解放されない）。
+            if let Some(host) = state.ui.ui_components.preview_host.as_mut() {
+                host.release_search_index();
+            }
         }
         Self::relayout(state, window);
         if now_on {
@@ -236,14 +284,38 @@ impl PreviewController {
             file_type: item.file_type,
             size: item.size,
             is_virtual,
+            // 選択が動くたびに払う経路なので既定の上限で読む（#2002）。全文は利用者が明示的に
+            // 頼んだときだけ（[`load_full_text`](Self::load_full_text)）。
+            text_limit: TEXT_PREVIEW_LIMIT_BYTES,
         };
 
-        // 世代を進め、旧ジョブをキャンセルしてから新規投入する。文字コードの手動指定（#1361）は
-        // 表示対象が変わった時点で解除する——指定は「いま化けているこのファイルを読み直す」ための
-        // 救済であって、以後のすべてのファイルへ効かせる設定ではない。
+        // 文字コードの手動指定（#1361）は表示対象が変わった時点で解除する——指定は「いま
+        // 化けているこのファイルを読み直す」ための救済であって、以後のすべてのファイルへ
+        // 効かせる設定ではない。だから初回投入は引き継ぎ無し（`None`）で投げる。
+        Self::submit_preview(state, request, None);
+    }
+
+    /// プレビュー生成ジョブを投入する（#795 の投入経路の共通部）。
+    ///
+    /// 世代を進め、旧ジョブをキャンセルし、復号元を忘れてから投げる。**全文読み込み（#2002）も
+    /// ここを通す**——選択由来の初回投入と全文の読み直しで違うのは要求が持つ上限と文字コードの
+    /// 引き継ぎだけで、世代・キャンセル・「読み込み中」表示の手順は 1 つも変わらない。
+    ///
+    /// `pending_encoding` は結果が届いたときに戻す文字コード指定（全文読み込みだけが渡す）。
+    /// **引数で受けるのは順序の事故を避けるため**——`forget_text_source` が現在の指定を捨てる
+    /// ので、呼び出し側が先に預ける形にすると預けた値ごと消える。
+    fn submit_preview(
+        state: &mut WindowState,
+        request: PreviewRequest,
+        pending_encoding: Option<TextEncoding>,
+    ) {
         let target = Self::bump_generation(state);
         Self::cancel_in_flight(state);
         Self::forget_text_source(state);
+        // 全文読み込みで同じ要求を投げ直せるよう、投入した要求そのものを憶えておく（#2002）。
+        // `forget_text_source` の**後**に置く（あちらが要求も忘れる側なので、前に置くと消える）。
+        state.ui.layout_state.preview_request = Some(request.clone());
+        state.ui.layout_state.preview_pending_encoding = pending_encoding;
         if let Some(jm) = state.services.job_manager.as_ref() {
             let job_id =
                 jm.request_preview(target, request, state.services.preview_resolver.clone());
@@ -251,6 +323,53 @@ impl PreviewController {
         }
         // 生成中は「読み込み中」を出す（画像/テキストの体感遅延を埋める）。詳細は保持される。
         Self::show_message(state, crate::fl!("preview-loading"));
+    }
+
+    /// 「本文をすべて読み込む」（`IDM_PREVIEW_LOAD_FULL`, #2002）。
+    ///
+    /// いま映しているファイルを [`TEXT_PREVIEW_FULL_LIMIT_BYTES`] で読み直す。打ち切られて
+    /// いないテキストや、テキスト以外を映しているときはトーストで返す——`Command::enabled` で
+    /// 塞がないのは #1361 と同じ理由で、`CommandContext` にプレビューの内部状態を持ち込まない
+    /// ため（右クリックのメニューでは項目そのものを無効にしてある）。
+    ///
+    /// **文字コードの手動指定は引き継ぐ。** 同じファイルの読み直しなので、Shift_JIS を選んだ
+    /// 直後に全文を読んだだけで自動判別へ戻るのは指定の取り消しに見える。
+    pub fn load_full_text(state: &mut WindowState) {
+        use crate::presentation::components::toast_notification::ToastOptions;
+
+        // 打ち切られたテキストを映しているときだけ意味がある。復号元が無い（テキスト以外 /
+        // 何も映していない）か、既に全部読めている場合は何もしない。
+        let truncated = Self::is_active(state)
+            && state
+                .ui
+                .layout_state
+                .preview_text_source
+                .as_ref()
+                .is_some_and(|s| s.truncated);
+        if !truncated {
+            if let Some(toast) = &mut state.ui.toast_manager {
+                toast.show(ToastOptions::warning(crate::fl!(
+                    "toast-preview-load-full-unavailable"
+                )));
+            }
+            return;
+        }
+        let Some(mut request) = state.ui.layout_state.preview_request.clone() else {
+            return;
+        };
+        // 既に全文で読んだうえで打ち切られている（＝全文の上限も超えるファイル）なら、読み直しても
+        // 同じところで切れる。読み直しの費用だけ払って何も変わらないので、外部ビューアーへ案内する。
+        if request.text_limit >= TEXT_PREVIEW_FULL_LIMIT_BYTES {
+            if let Some(toast) = &mut state.ui.toast_manager {
+                toast.show(ToastOptions::warning(crate::fl!(
+                    "toast-preview-load-full-limit"
+                )));
+            }
+            return;
+        }
+        request.text_limit = TEXT_PREVIEW_FULL_LIMIT_BYTES;
+        let keep_encoding = state.ui.layout_state.preview_encoding_override;
+        Self::submit_preview(state, request, keep_encoding);
     }
 
     /// 複数選択のダイジェスト（件数＋合計サイズ）を中央表示する。詳細ストリップは消す。
@@ -403,6 +522,10 @@ impl PreviewController {
         // テキストだけは別扱いにする。復号元のバイト列を憶えておき、文字コードの指定（#1361）で
         // 読み直さずに復号し直せるようにするため。
         if let PreviewResult::Text(text) = payload.result {
+            // 全文読み込み（#2002）が預けた指定。`preview_encoding_override` とは別のフィールド
+            // なので、この 2 行に順序の制約は無い（`forget_text_source` が**両方**を消すのとは
+            // 違う）。`take` するのは、一度使った引き継ぎを次の表示へ持ち越さないため。
+            let keep = state.ui.layout_state.preview_pending_encoding.take();
             state.ui.layout_state.preview_encoding_override = None;
             state.ui.layout_state.preview_text_source = Some(PreviewTextSource {
                 raw: text.raw.clone(),
@@ -411,7 +534,12 @@ impl PreviewController {
                 // 届いた時点の結論がそのまま「自動判別ならこうなる」の値になる。
                 detected: text.encoding,
             });
-            Self::show_text(state, text);
+            match keep {
+                // 同じファイルを読み直しただけなので、手で選んだ文字コードのまま出す（#2002）。
+                // 復号し直す経路は指定のとき（#1361）と同じものを使う。
+                Some(encoding) => Self::apply_encoding(state, Some(encoding)),
+                None => Self::show_text(state, text),
+            }
             return;
         }
         Self::forget_text_source(state);
@@ -468,17 +596,50 @@ impl PreviewController {
                         ))
                         .with_style(MenuPopupStyle::from_theme(theme));
                     let builder = Self::build_encoding_menu(builder, &source, current);
-                    Some(PopupRequest::new(builder, window, anchor))
+                    // 開いた時点のプレビューを持ち越す（`apply_preview_menu_choice` 参照）。
+                    let opened_at = state.ui.layout_state.preview_generation;
+                    Some(PopupRequest::new(builder, window, anchor).with_data(opened_at))
                 },
-                |state, cmd, ()| {
-                    if let Some(choice) =
-                        menu::encoding_cmd_index(cmd).and_then(Self::encoding_for_index)
-                    {
-                        Self::apply_encoding(state, choice);
-                    }
+                |state, cmd, opened_at| {
+                    Self::apply_preview_menu_choice(state, cmd, opened_at);
                     || {}
                 },
             );
+        }
+    }
+
+    /// プレビューのポップアップで選ばれた項目を、**開いた時点と同じプレビューに対してだけ**
+    /// 実行する（PR#2008 レビュー P2）。
+    ///
+    /// ポップアップはモーダルループで、開いている間 `AppMessage` は普通に再入する（#1725）。
+    /// つまりメニューを出してから閉じるまでの間に、ファイル監視由来の一覧差し替えや遅れて
+    /// 届いた列挙結果でプレビューの対象が**別のファイルへ入れ替わりうる**。`with_state` が
+    /// 閉じた後に取り直すのは「現在の」状態なので、素通しすると
+    /// **A の右クリックで選んだ操作が B に効く**——「本文をすべて読み込む」なら B を 8MiB まで
+    /// 読み直す I/O と UI 停止が、頼んでいないファイルに対して起きる。
+    ///
+    /// 同一性は [`PreviewTarget`](crate::application::preview::PreviewTarget)（プレビュー要求の
+    /// 世代）で見る。表示中のファイル名ではなく世代なのは、**同じファイルの読み直しも別物**
+    /// だからである（読み直しの最中は復号元が入れ替わっており、開いた時点の打ち切り位置や
+    /// 文字コードの判別結果はもう当たらない）。世代は `submit_preview` と `invalidate` でしか
+    /// 進まず、どちらも「いま映しているものを差し替える」意味しか持たない。
+    ///
+    /// 引数だけで完結する関数にしてあるのは、モーダルループを回さずに関門を測れるようにする
+    /// ため（ポップアップの中に書くと、経路ごと再現しないと 1 行も実行されない）。
+    fn apply_preview_menu_choice(
+        state: &mut WindowState,
+        cmd: usize,
+        opened_at: crate::application::preview::PreviewTarget,
+    ) {
+        if state.ui.layout_state.preview_generation != opened_at {
+            return;
+        }
+        if cmd == menu::IDM_PREVIEW_LOAD_FULL {
+            Self::load_full_text(state);
+        } else if let Some(choice) =
+            menu::encoding_cmd_index(cmd).and_then(Self::encoding_for_index)
+        {
+            Self::apply_encoding(state, choice);
         }
     }
 
@@ -527,6 +688,77 @@ impl PreviewController {
             );
         }
         builder
+    }
+
+    /// プレビュー本文の右クリックメニュー（#2002）。
+    ///
+    /// #1362 の時点では右クリックがそのまま文字コードの候補を開いていたが、本文に対する操作が
+    /// 2 つになったのでいったんメニューを挟む。文字コードの候補は
+    /// [`build_encoding_menu`](Self::build_encoding_menu) をサブメニューとして提げるので、
+    /// **右クリックから文字コードを選ぶまでの手数は 1 つしか増えない**。
+    ///
+    /// 「本文をすべて読み込む」は打ち切られているときだけ有効にする。ここは押した時点の状態を
+    /// 見られる唯一の場所で、コマンド（`preview-load-full`）側は `CommandContext` にプレビューの
+    /// 内部状態を持ち込まないためトーストで返す（#1361 と同じ切り分け）。
+    ///
+    /// # Safety
+    ///
+    /// [`open_encoding_menu`](Self::open_encoding_menu) と同じ（UI スレッドから、投函経由で）。
+    pub unsafe fn open_context_menu(window: HWND) {
+        use crate::presentation::components::menu_builder::{MenuBuilder, MenuIconStyle};
+        use crate::presentation::components::popup_menu::MenuPopupStyle;
+        use crate::presentation::components::toast_notification::ToastOptions;
+
+        unsafe {
+            popup_host::with_state(
+                window,
+                |state| {
+                    let source = Self::is_active(state)
+                        .then(|| state.ui.layout_state.preview_text_source.clone())
+                        .flatten();
+                    let Some(source) = source else {
+                        if let Some(toast) = &mut state.ui.toast_manager {
+                            toast.show(ToastOptions::warning(crate::fl!(
+                                "toast-preview-encoding-unavailable"
+                            )));
+                        }
+                        return None;
+                    };
+                    let can_load_more = source.truncated && Self::can_load_more(state);
+                    let current = state.ui.layout_state.preview_encoding_override;
+                    let anchor = Self::popup_anchor(state, window);
+                    let theme = &state.ui.theme_state.theme;
+                    let icon_style = MenuIconStyle::from_tokens(theme.colors(), theme.scale(16));
+                    let style = MenuPopupStyle::from_theme(theme);
+                    // サブメニューにも同じ体裁を配る（親から継がない）。
+                    let encodings = MenuBuilder::new_popup()
+                        .ok()?
+                        .with_icon_style(icon_style)
+                        .with_style(style);
+                    let encodings = Self::build_encoding_menu(encodings, &source, current);
+                    let load_full_label = crate::fl!("menu-preview-load-full");
+                    let mut builder = MenuBuilder::new_popup()
+                        .ok()?
+                        .with_icon_style(icon_style)
+                        .with_style(style);
+                    builder = if can_load_more {
+                        builder.add_item(menu::IDM_PREVIEW_LOAD_FULL, &load_full_label)
+                    } else {
+                        builder.add_disabled_item(menu::IDM_PREVIEW_LOAD_FULL, &load_full_label)
+                    };
+                    builder = builder
+                        .add_separator()
+                        .add_submenu(encodings, &crate::fl!("menu-preview-encoding"));
+                    // 開いた時点のプレビューを持ち越す（`apply_preview_menu_choice` 参照）。
+                    let opened_at = state.ui.layout_state.preview_generation;
+                    Some(PopupRequest::new(builder, window, anchor).with_data(opened_at))
+                },
+                |state, cmd, opened_at| {
+                    Self::apply_preview_menu_choice(state, cmd, opened_at);
+                    || {}
+                },
+            );
+        }
     }
 
     /// ポップアップを出す画面座標（描画先ホストの左上から少し内側）。ホストがまだ無ければ
@@ -579,7 +811,21 @@ impl PreviewController {
     /// 復号済みテキストをホストへ描き、詳細ストリップの「文字コード」行を更新する。
     fn show_text(state: &mut WindowState, text: PreviewText) {
         let encoding = text.encoding;
-        let body = Self::text_body(text);
+        let body = Self::text_body(text, Self::can_load_more(state));
+        // 本文を EDIT へ載せる費用は UI スレッドで約 93 ms/MiB（#2002 の実測）。既定の 256KiB
+        // なら 32 ms で気付かないが、全文読み込み後は 1 秒近く固まる。**全文読み込みのときだけ**
+        // 砂時計を出す（毎回出すと選択を動かすたびにカーソルが点滅する）。
+        //
+        // 判断の材料は**投入した要求の上限**で、本文の長さではない。長さで測ると、注記のぶんと
+        // 復号でバイト数が膨らむぶん（Shift_JIS は UTF-8 で 1.5 倍前後）で既定の上限を
+        // 普通に超え、避けたかった「選択のたびの点滅」がそのまま起きる。
+        let full_load = state
+            .ui
+            .layout_state
+            .preview_request
+            .as_ref()
+            .is_some_and(|r| r.text_limit > TEXT_PREVIEW_LIMIT_BYTES);
+        let _wait = full_load.then(WaitCursor::show);
         if let Some(host) = state.ui.ui_components.preview_host.as_mut() {
             host.set_content(PreviewContent::Text(body));
             host.upsert_detail_row(
@@ -594,6 +840,10 @@ impl PreviewController {
     fn forget_text_source(state: &mut WindowState) {
         state.ui.layout_state.preview_text_source = None;
         state.ui.layout_state.preview_encoding_override = None;
+        // 全文読み込み（#2002）の材料も一緒に捨てる。**要求だけ残すと、対象が変わった後の
+        // 「本文をすべて読み込む」が前のファイルを読みに行く。**
+        state.ui.layout_state.preview_request = None;
+        state.ui.layout_state.preview_pending_encoding = None;
     }
 
     /// プレビュー内容の生成が要るか。右ペインが可視のときだけ（#1531 で一本化）。
@@ -677,7 +927,9 @@ impl PreviewController {
             PreviewResult::Image(bmp) => PreviewContent::Image(bmp),
             // 通常はここへ来ない（テキストは `handle_preview_ready` が復号元ごと憶えるため
             // 手前で分岐する）。到達しても同じ本文になるよう、整形は `text_body` に一本化する。
-            PreviewResult::Text(t) => PreviewContent::Text(Self::text_body(t)),
+            // ここは `WindowState` を持たないので、注記は「まだ読める」側で出す（#2002）——
+            // 全文の上限まで読んだ結果がこの経路へ来ることは無い。
+            PreviewResult::Text(t) => PreviewContent::Text(Self::text_body(t, true)),
             // OS の IPreviewHandler でホストする（PDF 等、#849）。実ホスティングは PreviewHost が
             // UI スレッドで行い、失敗時は同梱のフォールバック（メタ表示）へ落とす。
             PreviewResult::Handler(h) => PreviewContent::Handler {
@@ -692,13 +944,35 @@ impl PreviewController {
 
     /// 表示する本文（末尾の「…（以下省略）」注記まで）。初回表示と文字コード指定後の再表示
     /// （#1361）で同じ整形を通す。
-    fn text_body(text: PreviewText) -> String {
+    ///
+    /// `can_load_more` は「本文をすべて読み込む」でまだ先が読めるか（#2002）。**注記の文言を
+    /// 分けるのは、行き止まりに「全部読めます」と書かないため**——全文の上限でも切れている
+    /// ファイルは、何度読み直しても同じところで止まる。
+    fn text_body(text: PreviewText, can_load_more: bool) -> String {
         let mut body = text.text;
         if text.truncated {
             body.push_str("\n\n");
-            body.push_str(&crate::fl!("preview-truncated"));
+            body.push_str(&if can_load_more {
+                crate::fl!("preview-truncated")
+            } else {
+                crate::fl!("preview-truncated-full")
+            });
         }
         body
+    }
+
+    /// 「本文をすべて読み込む」でまだ先が読めるか（#2002）。
+    ///
+    /// 判断の材料は**いま投入してある要求の上限**で、打ち切りの有無ではない。全文の上限で
+    /// 読んだうえで切れているなら、読み直しても同じ位置で止まる。要求を憶えていない
+    /// （テキストを映していない）ときは、注記も出ないので値は使われない。
+    fn can_load_more(state: &WindowState) -> bool {
+        state
+            .ui
+            .layout_state
+            .preview_request
+            .as_ref()
+            .is_some_and(|r| r.text_limit < TEXT_PREVIEW_FULL_LIMIT_BYTES)
     }
 
     /// メタ情報を描画内容（`PreviewContent::Meta`）へ変換する（i18n 済み）。フォールバック表示と
@@ -830,6 +1104,253 @@ mod tests {
         state
     }
 
+    // ─── 本文の全文読み込み（#2002）─────────────────────────────────────
+
+    /// 「打ち切られたテキストを映している」状態を組む。`limit` はその本文を読んだときの上限。
+    fn state_showing_truncated_text(limit: usize) -> WindowState {
+        let mut state = state_with_preview_open();
+        let fs = state.ui.pane_manager.panes[0]
+            .active_tab()
+            .navigator
+            .get_current_fs();
+        state.ui.layout_state.preview_request = Some(PreviewRequest {
+            fs,
+            path: std::path::PathBuf::from("C:\\big.log"),
+            display_name: "big.log".to_string(),
+            file_type: FileType::File,
+            size: 99_999_999,
+            is_virtual: false,
+            text_limit: limit,
+        });
+        state.ui.layout_state.preview_text_source = Some(PreviewTextSource {
+            raw: std::sync::Arc::from(&b"abc"[..]),
+            truncated: true,
+            encoding: TextEncoding::Utf8,
+            detected: TextEncoding::Utf8,
+        });
+        state
+    }
+
+    fn request_limit(state: &WindowState) -> Option<usize> {
+        state
+            .ui
+            .layout_state
+            .preview_request
+            .as_ref()
+            .map(|r| r.text_limit)
+    }
+
+    /// 全文読み込みは**同じ要求を大きい上限で投げ直す**。
+    ///
+    /// 上限を積み替えていないと、読み直しても同じ 256KiB が返る。しかも `truncated` は正しく
+    /// 立ち続けるので、注記の見た目だけでは「押しても何も起きない」に見えない。
+    #[test]
+    fn loading_the_whole_text_reissues_the_request_with_the_larger_limit() {
+        let mut state = state_showing_truncated_text(TEXT_PREVIEW_LIMIT_BYTES);
+        let before = state.ui.layout_state.preview_generation;
+
+        PreviewController::load_full_text(&mut state);
+
+        assert_eq!(request_limit(&state), Some(TEXT_PREVIEW_FULL_LIMIT_BYTES));
+        assert_ne!(
+            state.ui.layout_state.preview_generation, before,
+            "投げ直したなら世代が進んでいること（進めないと遅延到着の旧結果を採ってしまう）"
+        );
+    }
+
+    /// 打ち切られていない本文では投げ直さない（読み直しても 1 文字も増えない）。
+    #[test]
+    fn a_body_that_is_not_truncated_is_not_reissued() {
+        let mut state = state_showing_truncated_text(TEXT_PREVIEW_LIMIT_BYTES);
+        if let Some(source) = state.ui.layout_state.preview_text_source.as_mut() {
+            source.truncated = false;
+        }
+        let before = state.ui.layout_state.preview_generation;
+
+        PreviewController::load_full_text(&mut state);
+
+        assert_eq!(request_limit(&state), Some(TEXT_PREVIEW_LIMIT_BYTES));
+        assert_eq!(state.ui.layout_state.preview_generation, before);
+    }
+
+    /// **既に全文の上限で読んだうえで切れている本文も投げ直さない。**
+    ///
+    /// ここを塞がないと、押すたびに同じ 8MiB を読み直して同じ位置で切れる——押した費用
+    /// （読み取り＋復号＋UI スレッドでの流し込み）だけを払って表示は 1 文字も変わらない。
+    #[test]
+    fn a_body_already_read_at_the_full_limit_is_not_reissued() {
+        let mut state = state_showing_truncated_text(TEXT_PREVIEW_FULL_LIMIT_BYTES);
+        let before = state.ui.layout_state.preview_generation;
+
+        PreviewController::load_full_text(&mut state);
+
+        assert_eq!(state.ui.layout_state.preview_generation, before);
+    }
+
+    /// 手で選んだ文字コード（#1361）は全文読み込みを跨いで残る。
+    ///
+    /// 同じファイルの読み直しなので、Shift_JIS を選んだ直後に全文を読んだだけで自動判別へ
+    /// 戻るのは指定の取り消しに見える。**預けるのは投入時、戻すのは結果の到着時**なので
+    /// 両端を続けてなぞる。
+    #[test]
+    fn a_manual_encoding_survives_loading_the_whole_text() {
+        let mut state = state_showing_truncated_text(TEXT_PREVIEW_LIMIT_BYTES);
+        state.ui.layout_state.preview_encoding_override = Some(TextEncoding::ShiftJis);
+
+        PreviewController::load_full_text(&mut state);
+        assert_eq!(
+            state.ui.layout_state.preview_pending_encoding,
+            Some(TextEncoding::ShiftJis),
+            "投入時に預けること（`forget_text_source` が現在の指定を捨てるので、預けないと消える）"
+        );
+
+        // 全文の結果が届いた体で受ける。世代は投げ直しで進んでいるので、いまの値を使う。
+        let payload = crate::application::job_manager::PreviewReadyPayload {
+            job_id: crate::application::job_manager::JobId::from_raw(1),
+            target: state.ui.layout_state.preview_generation,
+            result: PreviewResult::Text(preview::decode_text_prefix(
+                b"abc",
+                false,
+                DecodeOptions::default(),
+            )),
+        };
+        PreviewController::handle_preview_ready(&mut state, payload);
+
+        assert_eq!(
+            state.ui.layout_state.preview_encoding_override,
+            Some(TextEncoding::ShiftJis),
+            "届いた側で戻すこと"
+        );
+        assert_eq!(
+            state.ui.layout_state.preview_pending_encoding, None,
+            "一度使った引き継ぎは持ち越さない（次の選択の表示に効いてしまう）"
+        );
+    }
+
+    // ─── ポップアップを開いてから閉じるまでの入れ替わり（PR#2008 レビュー P2）─────
+
+    /// メニューを開いた時点のプレビューに対してなら、選んだ操作が効く。
+    #[test]
+    fn a_menu_choice_applies_to_the_preview_it_was_opened_for() {
+        let mut state = state_showing_truncated_text(TEXT_PREVIEW_LIMIT_BYTES);
+        let opened_at = state.ui.layout_state.preview_generation;
+
+        PreviewController::apply_preview_menu_choice(
+            &mut state,
+            menu::IDM_PREVIEW_LOAD_FULL,
+            opened_at,
+        );
+
+        assert_eq!(request_limit(&state), Some(TEXT_PREVIEW_FULL_LIMIT_BYTES));
+    }
+
+    /// **開いている間にプレビューが入れ替わったら、選んだ操作は捨てる。**
+    ///
+    /// ポップアップはモーダルループで、開いている間 `AppMessage` は再入する（#1725）。
+    /// ファイル監視の一覧差し替えなどで対象が B へ移った後に A のメニューの選択を通すと、
+    /// 頼んでいない B を 8MiB まで読み直す I/O と UI 停止が起きる。
+    #[test]
+    fn a_menu_choice_is_dropped_when_the_preview_changed_while_it_was_open() {
+        let mut state = state_showing_truncated_text(TEXT_PREVIEW_LIMIT_BYTES);
+        let opened_at = state.ui.layout_state.preview_generation;
+        // メニューを開いている間に別のプレビューへ入れ替わった、を作る（世代が進む）。
+        PreviewController::bump_generation(&mut state);
+        let after_swap = state.ui.layout_state.preview_generation;
+
+        PreviewController::apply_preview_menu_choice(
+            &mut state,
+            menu::IDM_PREVIEW_LOAD_FULL,
+            opened_at,
+        );
+
+        assert_eq!(
+            request_limit(&state),
+            Some(TEXT_PREVIEW_LIMIT_BYTES),
+            "入れ替わった後のプレビューを全文で読み直してはならない"
+        );
+        assert_eq!(
+            state.ui.layout_state.preview_generation, after_swap,
+            "投げ直していないので世代も動かないこと"
+        );
+    }
+
+    /// 文字コードの指定（#1361）も同じ関門を通る。A で選んだ文字コードが B に効かない。
+    #[test]
+    fn an_encoding_choice_is_dropped_when_the_preview_changed_while_it_was_open() {
+        let mut state = state_showing_truncated_text(TEXT_PREVIEW_LIMIT_BYTES);
+        let opened_at = state.ui.layout_state.preview_generation;
+        PreviewController::bump_generation(&mut state);
+
+        // 並びの先頭（自動判別）ではなく具体的な文字コードを選んだことにする。
+        let cmd = menu::ENCODING_CMD_FIRST + 1;
+        assert_eq!(
+            menu::encoding_cmd_index(cmd).and_then(PreviewController::encoding_for_index),
+            Some(Some(TextEncoding::MENU_CANDIDATES[0])),
+            "テストが叩く id が文字コードの選択であること"
+        );
+
+        PreviewController::apply_preview_menu_choice(&mut state, cmd, opened_at);
+
+        assert_eq!(
+            state.ui.layout_state.preview_encoding_override, None,
+            "入れ替わった後のプレビューへ、前の対象で選んだ文字コードを効かせてはならない"
+        );
+    }
+
+    /// 対象が変わったら要求も忘れる。
+    ///
+    /// **要求だけ残すと「本文をすべて読み込む」が前のファイルを読みに行く**——復号元
+    /// （`preview_text_source`）の有無で入口は塞がるが、そこを通れる組み合わせを作らない。
+    #[test]
+    fn forgetting_the_text_source_also_forgets_the_request() {
+        let mut state = state_showing_truncated_text(TEXT_PREVIEW_LIMIT_BYTES);
+        state.ui.layout_state.preview_pending_encoding = Some(TextEncoding::ShiftJis);
+
+        PreviewController::forget_text_source(&mut state);
+
+        assert!(state.ui.layout_state.preview_request.is_none());
+        assert!(state.ui.layout_state.preview_pending_encoding.is_none());
+    }
+
+    /// 打ち切りの注記は**続きが読めるかどうかで文言が変わる**。
+    ///
+    /// 行き止まり（全文の上限でも切れている）に「すべて読み込む」と書くと、押しても何も
+    /// 変わらない操作へ誘導することになる。
+    #[test]
+    fn the_truncation_notice_tells_whether_there_is_more_to_load() {
+        let text = || preview::decode_text_prefix(b"abc", true, DecodeOptions::default());
+        let more = PreviewController::text_body(text(), true);
+        let stop = PreviewController::text_body(text(), false);
+
+        assert!(more.ends_with(&crate::fl!("preview-truncated")));
+        assert!(stop.ends_with(&crate::fl!("preview-truncated-full")));
+        assert_ne!(more, stop, "行き止まりと続きありで同じ注記を出さないこと");
+    }
+
+    /// 打ち切っていない本文には注記を足さない。
+    #[test]
+    fn a_complete_body_carries_no_notice() {
+        let text = preview::decode_text_prefix(b"abc", false, DecodeOptions::default());
+        assert_eq!(PreviewController::text_body(text, true), "abc");
+    }
+
+    /// `can_load_more` が見るのは**いま投入してある要求の上限**で、打ち切りの有無ではない。
+    #[test]
+    fn can_load_more_reads_the_limit_of_the_request_in_flight() {
+        let state = state_showing_truncated_text(TEXT_PREVIEW_LIMIT_BYTES);
+        assert!(PreviewController::can_load_more(&state));
+
+        let state = state_showing_truncated_text(TEXT_PREVIEW_FULL_LIMIT_BYTES);
+        assert!(!PreviewController::can_load_more(&state));
+
+        let mut state = state_showing_truncated_text(TEXT_PREVIEW_LIMIT_BYTES);
+        state.ui.layout_state.preview_request = None;
+        assert!(
+            !PreviewController::can_load_more(&state),
+            "要求を憶えていなければ「まだ読める」とは言えない"
+        );
+    }
+
     /// フォルダー移動 1 回ぶん: 一覧を差し替え、`target` の行へカーソルを置く。
     fn navigate(state: &mut WindowState, items: Vec<FileItem>, target: &str) {
         DirectoryListingController::apply_items_to_pane(state, 0, items, Some(target), true)
@@ -954,6 +1475,60 @@ mod tests {
         assert_eq!(
             state.ui.layout_state.preview_encoding_override, None,
             "表示対象が変わったら文字コードの手動指定は解除されること（#1361）"
+        );
+    }
+
+    /// **選択由来の投入は既定の上限で読む**（#2002）。
+    ///
+    /// ここがこの機能の存在理由そのものである。本文を EDIT へ載せる費用は UI スレッドで
+    /// 約 93 ms/MiB（実測）あり、この経路は**選択を 1 つ動かすたびに**通る——`show_file` が
+    /// 積む上限を全文側へ書き換えると、一覧を矢印で流すだけで毎回 0.7 秒止まる。定数を
+    /// 差し替えても他のテストは 1 つも赤くならないので、ここで名指しで固定する。
+    #[test]
+    fn a_selection_driven_preview_reads_only_the_default_limit() {
+        let mut state = state_with_preview_open();
+
+        navigate(&mut state, vec![mk_item("x.txt")], "x.txt");
+
+        assert_eq!(
+            request_limit(&state),
+            Some(TEXT_PREVIEW_LIMIT_BYTES),
+            "選択で投入する要求は既定の上限で読むこと"
+        );
+    }
+
+    /// 全文を読み込んだあと別のファイルへ移ると、既定の上限へ戻る（#2002）。
+    ///
+    /// 戻らないと「一度でも全文を読んだら、以後どのファイルも全文で読む」になり、上を
+    /// 固定した意味が無くなる。
+    #[test]
+    fn moving_on_after_a_full_load_goes_back_to_the_default_limit() {
+        let mut state = state_with_preview_open();
+        navigate(
+            &mut state,
+            vec![mk_item("x.txt"), mk_item("big.log")],
+            "big.log",
+        );
+        // 全文読み込みの前提（打ち切られたテキストを映している）を作る。
+        state.ui.layout_state.preview_text_source = Some(PreviewTextSource {
+            raw: std::sync::Arc::from(&b"abc"[..]),
+            truncated: true,
+            encoding: TextEncoding::Utf8,
+            detected: TextEncoding::Utf8,
+        });
+        PreviewController::load_full_text(&mut state);
+        assert_eq!(request_limit(&state), Some(TEXT_PREVIEW_FULL_LIMIT_BYTES));
+
+        navigate(
+            &mut state,
+            vec![mk_item("x.txt"), mk_item("big.log")],
+            "x.txt",
+        );
+
+        assert_eq!(
+            request_limit(&state),
+            Some(TEXT_PREVIEW_LIMIT_BYTES),
+            "次のファイルは既定の上限に戻ること"
         );
     }
 

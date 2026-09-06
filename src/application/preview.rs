@@ -17,9 +17,25 @@ use crate::domain::file_system::{FileSystem, FileType};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-/// テキストプレビューで読み取る先頭バイト数の上限。これを超えるファイルは先頭のみ読み、
-/// [`PreviewText::truncated`] を立てる。等幅表示で数百行に十分な量。
+/// テキストプレビューで読み取る先頭バイト数の上限（**選択が動くたびに払う既定値**）。
+/// これを超えるファイルは先頭のみ読み、[`PreviewText::truncated`] を立てる。
+///
+/// **この値を上げてはいけない**（#2002）。本文は読み取り専用の EDIT へ `SetWindowTextW` で
+/// 流し込むが（#1362）、その折り返しの前計算は **UI スレッドで約 93 ms/MiB の線形**である
+/// （実測。256KiB で 32 ms、1MiB で 96 ms、4MiB で 382 ms、8MiB で 742 ms。器を RichEdit へ
+/// 替えると超線形になり 16MiB で 204 秒と、桁違いに悪化する）。ここは一覧の選択を 1 つ動かす
+/// たびに払う費用なので、上げたぶんだけ移動そのものが引っかかる。
+///
+/// 全文を読みたいときは利用者が明示的に頼み、[`TEXT_PREVIEW_FULL_LIMIT_BYTES`] で読み直す。
 pub const TEXT_PREVIEW_LIMIT_BYTES: usize = 256 * 1024;
+
+/// 「本文をすべて読み込む」（#2002）で読み取る先頭バイト数の上限。
+///
+/// [`TEXT_PREVIEW_LIMIT_BYTES`] と違い、こちらは**利用者が明示的に頼んだときだけ 1 回払う**
+/// 費用なので、上の実測でいう 0.74 秒ぶんまで許す。これも超えるファイルは従来どおり打ち切り、
+/// 全文は外部ビューアー（`V`, #1384）へ委ねる——ここをさらに上げても、EDIT の折り返しが
+/// 線形に伸びて「押したら数秒固まる操作」になるだけである。
+pub const TEXT_PREVIEW_FULL_LIMIT_BYTES: usize = 8 * 1024 * 1024;
 
 /// ネイティブ画像デコードを許可する最大バイト数。これを超える画像は復号を試みず
 /// [`PreviewResult::Meta`]（[`MetaReason::TooLarge`]）へ落とす。巨大画像で UI ワーカーが
@@ -57,6 +73,13 @@ pub struct PreviewRequest {
     pub size: u64,
     /// 仮想パス（クラウド/アーカイブ等）かどうか。
     pub is_virtual: bool,
+    /// テキストとして読むときの先頭バイト数の上限（#2002）。
+    ///
+    /// 通常の投入は [`TEXT_PREVIEW_LIMIT_BYTES`]、「本文をすべて読み込む」は
+    /// [`TEXT_PREVIEW_FULL_LIMIT_BYTES`]。**定数ではなく要求ごとの値**にしてあるのは、
+    /// 同じファイルを 2 つの上限で読み分けるのがこの機能そのものだからである。
+    /// テキスト以外（画像・`IPreviewHandler`）は自分の上限を持つのでこの値を見ない。
+    pub text_limit: usize,
 }
 
 impl std::fmt::Debug for PreviewRequest {
@@ -67,6 +90,7 @@ impl std::fmt::Debug for PreviewRequest {
             .field("file_type", &self.file_type)
             .field("size", &self.size)
             .field("is_virtual", &self.is_virtual)
+            .field("text_limit", &self.text_limit)
             .finish_non_exhaustive()
     }
 }
@@ -309,7 +333,7 @@ impl Default for DecodeOptions {
 /// テキストプレビュー内容。等幅フォントで描画する。
 #[derive(Clone)]
 pub struct PreviewText {
-    /// デコード済みのテキスト（先頭 [`TEXT_PREVIEW_LIMIT_BYTES`] まで）。
+    /// デコード済みのテキスト（先頭 [`PreviewRequest::text_limit`] まで）。
     pub text: String,
     /// 上限で切り詰めたか（末尾に省略がある旨を UI が示せる）。
     pub truncated: bool,
@@ -318,14 +342,15 @@ pub struct PreviewText {
     /// 復号元の生バイト列（先頭プレフィックス）。
     ///
     /// 手動指定（#1361）で**読み直さずに**復号し直すために持つ。上限は
-    /// [`TEXT_PREVIEW_LIMIT_BYTES`] なので高々 256KiB で、復号済み `text` と同程度の大きさに
-    /// しかならない。クラウド / 書庫の仮想ファイルでは再読み取りがネットワーク往復や再展開に
-    /// なるため、「化けている → 別の文字コードを試す」を何度も繰り返す操作で効いてくる。
+    /// [`PreviewRequest::text_limit`] なので、復号済み `text` と同程度の大きさにしかならない
+    /// （通常は 256KiB、全文読み込み後は最大 8MiB）。クラウド / 書庫の仮想ファイルでは
+    /// 再読み取りがネットワーク往復や再展開になるため、「化けている → 別の文字コードを試す」を
+    /// 何度も繰り返す操作で効いてくる。
     pub raw: Arc<[u8]>,
 }
 
 impl std::fmt::Debug for PreviewText {
-    /// 本文と生バイト列は最大 256KiB あり、そのまま出すとログが埋まる。長さだけを見せる。
+    /// 本文と生バイト列は最大 8MiB あり、そのまま出すとログが埋まる。長さだけを見せる。
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PreviewText")
             .field("text_len", &self.text.len())
@@ -564,7 +589,7 @@ fn decode_with(codec: &'static encoding_rs::Encoding, bytes: &[u8], truncated: b
     let capacity = decoder
         .max_utf8_buffer_length(bytes.len())
         // 上限を見積もれない（オーバーフローする）ほど巨大な入力は来ない
-        // （[`TEXT_PREVIEW_LIMIT_BYTES`] で頭打ち）が、来ても落とさない。
+        // （[`TEXT_PREVIEW_FULL_LIMIT_BYTES`] で頭打ち）が、来ても落とさない。
         .unwrap_or(bytes.len().saturating_mul(4));
     let mut out = String::with_capacity(capacity);
     let (_result, _read, _had_errors) = decoder.decode_to_string(bytes, &mut out, !truncated);
