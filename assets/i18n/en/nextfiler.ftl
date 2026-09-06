@@ -337,6 +337,9 @@ preview-truncated = …(truncated)
 preview-meta-unsupported = This format can't be previewed
 preview-meta-too-large = File too large to preview
 preview-meta-failed = Couldn't generate a preview
+# プレビュー本文内検索（#1362）
+preview-find-placeholder = Find in text
+preview-find-no-matches = No matches
 # プレビュー詳細情報／複数選択／フォルダー（#796）
 preview-details-type = Type
 preview-details-size = Size
@@ -493,6 +496,8 @@ shortcut-scope-list = when the list has focus
 shortcut-scope-tree = when the tree has focus
 shortcut-scope-address-bar = while typing in the address bar
 shortcut-scope-list-group = while the list is grouped
+shortcut-scope-preview = when the preview has focus
+shortcut-scope-preview-find = while typing in the preview's find bar
 shortcut-special-group-collapse = Collapse the group (focus moves to its header)
 shortcut-special-group-expand = Expand the group (focus moves to its first item)
 shortcut-special-open = Open (enter folders, run files)
@@ -501,6 +506,8 @@ shortcut-special-cycle-focus = Cycle focus
 shortcut-special-tree-move = Move to the node above or below
 shortcut-special-tree-expand = Expand the folder / move to a child folder
 shortcut-special-tree-collapse = Collapse the folder / move to the parent folder
+shortcut-special-preview-find = Find in the preview text
+shortcut-special-preview-find-step = Go to the next / previous match
 shortcut-special-filter = Instant filter (narrow down the current listing)
 shortcut-special-search = Search mode (go to the search:// results)
 shortcut-special-palette = Command palette

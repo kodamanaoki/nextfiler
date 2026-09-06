@@ -2,21 +2,22 @@
 // メッセージループ内でキーイベントをフィルター処理し、
 // ListView のデフォルト挙動（インクリメンタルサーチ等）を抑制する
 
+use crate::presentation::components::preview_host::PreviewFocus;
 use crate::presentation::keyboard::binding;
 use crate::presentation::keyboard::handlers::{
     DefaultKeyboardStateProvider, KeyHandler, KeyboardStateProvider,
     address_bar::AddressBarKeyHandler, command_input::CommandInputKeyHandler,
     filter_input::FilterInputKeyHandler, global::GlobalKeyHandler, list_view::ListViewKeyHandler,
-    tree_view::TreeViewKeyHandler,
+    preview::PreviewKeyHandler, tree_view::TreeViewKeyHandler,
 };
 use crate::presentation::keyboard::key_mapping;
 use crate::presentation::windows::main_window::app_message::send_key_event_via;
 use crate::presentation::windows::window_state::WindowState;
 use std::ptr::null_mut;
-use windows::Win32::Foundation::HWND;
-use windows::Win32::UI::Input::KeyboardAndMouse::{VK_CONTROL, VK_DOWN, VK_SHIFT, VK_UP};
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::UI::Input::KeyboardAndMouse::{VK_CONTROL, VK_DOWN, VK_MENU, VK_SHIFT, VK_UP};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GWLP_USERDATA, GetDlgItem, KF_ALTDOWN, MSG, WM_KEYDOWN, WM_SYSKEYDOWN,
+    GWLP_USERDATA, GetDlgItem, KF_ALTDOWN, MSG, WM_COMMAND, WM_KEYDOWN, WM_SYSKEYDOWN,
 };
 
 /// フォーカスが当たっているコントロールの種別
@@ -26,6 +27,10 @@ enum ActiveControl {
     AddressBar,
     FilterInput,
     CommandInput,
+    /// プレビューペインの本文（ホスト自身か本文の EDIT）。#1362
+    Preview,
+    /// プレビューペインの検索バーの入力欄。#1362
+    PreviewFind,
     Unknown,
 }
 
@@ -39,6 +44,7 @@ pub struct KeyEventFilter {
     address_bar_handler: AddressBarKeyHandler,
     filter_input_handler: FilterInputKeyHandler,
     command_input_handler: CommandInputKeyHandler,
+    preview_handler: PreviewKeyHandler,
 }
 
 impl KeyEventFilter {
@@ -53,6 +59,7 @@ impl KeyEventFilter {
             address_bar_handler: AddressBarKeyHandler::new(main_hwnd),
             filter_input_handler: FilterInputKeyHandler::new(main_hwnd),
             command_input_handler: CommandInputKeyHandler::new(main_hwnd),
+            preview_handler: PreviewKeyHandler::new(),
         }
     }
 
@@ -67,6 +74,7 @@ impl KeyEventFilter {
             address_bar_handler: AddressBarKeyHandler::new(main_hwnd),
             filter_input_handler: FilterInputKeyHandler::new(main_hwnd),
             command_input_handler: CommandInputKeyHandler::new(main_hwnd),
+            preview_handler: PreviewKeyHandler::new(),
         }
     }
 
@@ -108,6 +116,16 @@ impl KeyEventFilter {
             return ActiveControl::TreeView;
         }
 
+        // プレビューペイン（#1362）。本文と検索の入力欄を別レーンに分ける——畳むと検索語に
+        // `/` や英字を打てなくなる。当たり判定はホスト自身が持つ（`focus_kind`）。
+        if let Some(host) = state.ui.ui_components.preview_host.as_ref() {
+            match host.focus_kind(focus_hwnd) {
+                Some(PreviewFocus::Body) => return ActiveControl::Preview,
+                Some(PreviewFocus::Find) => return ActiveControl::PreviewFind,
+                None => {}
+            }
+        }
+
         // Omnibar（アドレスバー行の単一 COMBOBOX, #644）判定。フォーカスが Omnibar にあるとき、
         // モードでハンドラーを振り分ける: フィルターモードは FilterInput（Esc/Enter を横取り）、
         // それ以外はパス編集の AddressBar。
@@ -139,6 +157,33 @@ impl KeyEventFilter {
         }
 
         ActiveControl::Unknown
+    }
+
+    /// フォーカス非依存コマンド（#906）を引けたら main へ送って `true`。
+    ///
+    /// [`GlobalKeyHandler`] が同じことをしているが、そちらは**専用ハンドラーで打ち切る経路
+    /// （インラインリネーム / プレビューの検索バー）より後**にある。打ち切る側が「それでも
+    /// 通したい」と判断したときのために、ここへ切り出してある。
+    ///
+    /// 許可リストは [`binding::focus_independent_command_for`] がファンクションキーに絞るので、
+    /// 入力欄で呼んでも語の打鍵は奪わない。
+    ///
+    /// [`GlobalKeyHandler`]: crate::presentation::keyboard::handlers::global::GlobalKeyHandler
+    fn take_focus_independent(&self, vkey: u16) -> bool {
+        let chord = binding::Chord {
+            key: vkey,
+            ctrl: self.provider.get_key_state(VK_CONTROL.0 as i32) < 0,
+            shift: self.provider.get_key_state(VK_SHIFT.0 as i32) < 0,
+            alt: self.provider.get_key_state(VK_MENU.0 as i32) < 0,
+        };
+        match binding::focus_independent_command_for(chord) {
+            Some(id) => {
+                self.provider
+                    .send_message(self.main_hwnd, WM_COMMAND, WPARAM(id), LPARAM(0));
+                true
+            }
+            None => false,
+        }
     }
 
     /// フォーカスがインラインリネーム（#899 リスト / #1050 ツリー）の EDIT にあるか。
@@ -286,6 +331,32 @@ impl KeyEventFilter {
             return false;
         }
 
+        // プレビューの検索バー（#1362）も**テキストを打つ場所**なので、グローバル段より手前で
+        // 打ち切る。通すと `Shift+Q` がクラウド管理ダイアログを開き、語に `Q` を打てない
+        // （インラインリネームの EDIT を早期 return で守っているのと同じ理由）。
+        if let Some(host) = state.ui.ui_components.preview_host.as_ref()
+            && host.focus_kind(focus_hwnd) == Some(PreviewFocus::Find)
+        {
+            // **ただしフォーカス非依存コマンド（#906）は先に引く。** ここを飛ばすと、
+            // 検索の帯に居る間だけ `F1`（ヘルプ）と `F3`（プレビューの開閉）が死ぬ
+            // ——特に `F3` は「自分が今いるペインを閉じられない」片道の状態になる（実測）。
+            //
+            // インラインリネームの早期 return が許可リストを**意図して**飛ばしているのとは
+            // 逆の判断で、根拠は許可リストが**ファンクションキーに限られている**こと
+            // （`focus_independent_command_for`）。文字を生まないキーなので、語の打鍵は
+            // 1 つも奪わない。
+            if self.take_focus_independent(vkey) {
+                return true;
+            }
+            let shift = self.provider.get_key_state(VK_SHIFT.0 as i32) < 0;
+            return self.preview_handler.handle_find(
+                vkey,
+                shift,
+                host.hwnd(),
+                self.provider.as_ref(),
+            );
+        }
+
         // Ctrl キーの状態確認
         let ctrl_pressed = self.provider.get_key_state(VK_CONTROL.0 as i32) < 0;
 
@@ -334,6 +405,32 @@ impl KeyEventFilter {
                 message,
                 self.provider.as_ref(),
             ),
+            // プレビュー本文（#1362）。消費するのは検索の開閉だけで、選択・コピー・スクロールは
+            // 本文の EDIT の既定処理へ渡す。
+            ActiveControl::Preview => match state.ui.ui_components.preview_host.as_ref() {
+                Some(host) => self.preview_handler.handle_body(
+                    vkey,
+                    ctrl_pressed,
+                    host.hwnd(),
+                    host.body_key_state(),
+                    self.provider.as_ref(),
+                ),
+                None => false,
+            },
+            // 検索の入力欄は下のグローバル段より手前で打ち切っているので、ここへは来ない。
+            // 網羅のために同じ処理へ繋いでおく（到達したとしても挙動は変わらない）。
+            ActiveControl::PreviewFind => match state.ui.ui_components.preview_host.as_ref() {
+                Some(host) => {
+                    let shift = self.provider.get_key_state(VK_SHIFT.0 as i32) < 0;
+                    self.preview_handler.handle_find(
+                        vkey,
+                        shift,
+                        host.hwnd(),
+                        self.provider.as_ref(),
+                    )
+                }
+                None => false,
+            },
             ActiveControl::Unknown => false,
         }
     }
@@ -729,6 +826,126 @@ mod tests {
             let (consumed, sent) = press_in_list(syskey_msg, vkey);
             assert!(!consumed, "Alt+{vkey:#x} は既定処理へ委ねるべき");
             assert!(sent.is_empty());
+        }
+    }
+
+    // ─── プレビューの検索バー（#1362） ────────────────────────────────────────
+
+    /// 実 HWND を持つプレビューホストを載せた検証用の状態。
+    ///
+    /// 検索の入力欄は本物の EDIT で、当たり判定（`focus_kind`）が HWND の一致で効くため、
+    /// モックでは経路を再現できない。message-only ウィンドウを親にして 1 つだけ立てる
+    /// （`virtual_data_object` のテストと同じ流儀）。
+    fn state_with_open_find_bar() -> (WindowState, HWND, HWND) {
+        use crate::presentation::components::preview_host::{PreviewColors, PreviewContent};
+        use crate::presentation::theme::{AccentColors, ColorTokens};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, HWND_MESSAGE, WINDOW_EX_STYLE, WINDOW_STYLE,
+        };
+        use windows::core::w;
+
+        let parent = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("STATIC"),
+                w!(""),
+                WINDOW_STYLE::default(),
+                0,
+                0,
+                0,
+                0,
+                Some(HWND_MESSAGE),
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("message-only な親ウィンドウ");
+
+        let colors =
+            PreviewColors::from_tokens(&ColorTokens::new(false, AccentColors::DEFAULT), false);
+        let mut host =
+            crate::presentation::components::preview_host::PreviewHost::create(parent, colors)
+                .expect("プレビューホスト");
+        // 帯が開くのはテキストを映しているときだけ。
+        host.set_content(PreviewContent::Text("foo bar".into()));
+        host.open_find_for_test();
+        let find_hwnd = host.find_input_hwnd_for_test().expect("検索の入力欄");
+
+        let mut state = create_test_state();
+        state.ui.ui_components.preview_host = Some(host);
+        (state, parent, find_hwnd)
+    }
+
+    /// 検索の帯に居るあいだも `F3`（プレビューの開閉）と `F1`（ヘルプ）は効く（#1362）。
+    ///
+    /// この経路は**グローバル段より手前で早期 return する**ので、許可リスト（#906）を
+    /// 自分で引かないと素通りしてしまう。実機ではペインを閉じられなくなる（`F3` の再検証で
+    /// 実際に落ちた項目）。
+    #[test]
+    fn focus_independent_keys_still_work_inside_the_find_bar() {
+        use crate::presentation::components::menu::{IDM_HELP_SHORTCUTS, IDM_VIEW_PREVIEW};
+        use windows::Win32::UI::Input::KeyboardAndMouse::{VK_F1, VK_F3};
+
+        for (vkey, expected) in [(VK_F3.0, IDM_VIEW_PREVIEW), (VK_F1.0, IDM_HELP_SHORTCUTS)] {
+            let main_hwnd = test_hwnd(1);
+            let (state, parent, find_hwnd) = state_with_open_find_bar();
+            let provider = RecordingProvider::new();
+            provider.set_focus(find_hwnd);
+            provider.set_parent(find_hwnd, main_hwnd);
+
+            let state_box = Box::new(state);
+            provider.set_window_long_ptr(
+                main_hwnd,
+                GWLP_USERDATA.0,
+                &*state_box as *const _ as isize,
+            );
+            let filter = KeyEventFilter::new_with_provider(main_hwnd, Box::new(provider.clone()));
+            let consumed = unsafe { filter.process_keydown(&key_msg(find_hwnd, vkey)) };
+
+            assert!(consumed, "vkey={vkey:#x} は帯の中でも消費されるべき");
+            assert_eq!(
+                provider.take_sent(),
+                vec![Sent::Command(expected)],
+                "vkey={vkey:#x}"
+            );
+            drop(state_box);
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(parent);
+            }
+        }
+    }
+
+    /// 語の打鍵は帯へ渡る。許可リストを引く位置を誤って文字キーまで拾うと、ここが落ちる。
+    ///
+    /// `F` は一覧では未割当の空きキー、`/` は本文側で検索を開くキーで、どちらも帯の中では
+    /// **ただの文字**でなければならない。
+    #[test]
+    fn typing_still_reaches_the_find_bar() {
+        use crate::presentation::keyboard::constants::KEY_SLASH;
+
+        for vkey in [VK_F.0, KEY_SLASH] {
+            let main_hwnd = test_hwnd(1);
+            let (state, parent, find_hwnd) = state_with_open_find_bar();
+            let provider = RecordingProvider::new();
+            provider.set_focus(find_hwnd);
+            provider.set_parent(find_hwnd, main_hwnd);
+
+            let state_box = Box::new(state);
+            provider.set_window_long_ptr(
+                main_hwnd,
+                GWLP_USERDATA.0,
+                &*state_box as *const _ as isize,
+            );
+            let filter = KeyEventFilter::new_with_provider(main_hwnd, Box::new(provider.clone()));
+            let consumed = unsafe { filter.process_keydown(&key_msg(find_hwnd, vkey)) };
+
+            assert!(!consumed, "vkey={vkey:#x} は入力欄へ渡すべき");
+            assert!(provider.take_sent().is_empty(), "vkey={vkey:#x}");
+            drop(state_box);
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(parent);
+            }
         }
     }
 }

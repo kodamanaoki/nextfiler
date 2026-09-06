@@ -337,23 +337,32 @@ mod tests {
         }
     }
 
-    /// グローバル段が束縛テーブルから拾うのは [`FOCUS_INDEPENDENT_COMMANDS`] だけ（#906）。
+    /// グローバル段が束縛テーブルから拾うのは [`FOCUS_INDEPENDENT_COMMANDS`] だけ（#906 / #1362）。
     ///
-    /// 他のファンクションキー束縛（`F2` = その場編集 / `F3` = プレビュー / `F5` = 更新）まで
-    /// ここで拾ってしまうと、アドレスバーでパスを打っている最中に一覧が動いたり編集が始まったり
-    /// する。フォーカス別ハンドラーへ落ちる（＝リスト / ツリーでだけ効く）ことを固定する。
+    /// 他のファンクションキー束縛（`F2` = その場編集 / `F5` = 更新）までここで拾ってしまうと、
+    /// アドレスバーでパスを打っている最中に一覧が動いたり編集が始まったりする。フォーカス別
+    /// ハンドラーへ落ちる（＝リスト / ツリーでだけ効く）ことを固定する。
+    ///
+    /// **`F3`（プレビューの開閉）は #1362 で許可リストへ移った**ので、ここでは拾われる側。
+    /// プレビュー自身がフォーカスを持てるようになり、そこに居ると閉じられなくなったため。
     ///
     /// [`FOCUS_INDEPENDENT_COMMANDS`]: crate::presentation::keyboard::binding::FOCUS_INDEPENDENT_COMMANDS
     #[test]
-    fn only_the_allowlisted_command_is_taken_globally() {
+    fn only_the_allowlisted_commands_are_taken_globally() {
+        use crate::presentation::components::menu::IDM_VIEW_PREVIEW;
         use windows::Win32::UI::Input::KeyboardAndMouse::{VK_F2, VK_F3, VK_F5};
-        for vkey in [VK_F2.0, VK_F3.0, VK_F5.0] {
+        for vkey in [VK_F2.0, VK_F5.0] {
             assert_eq!(
                 press(vkey, false, false, From::ListView),
                 Outcome::PassThrough,
                 "vkey={vkey:#x} はフォーカス別ハンドラーの担当"
             );
         }
+        assert_eq!(
+            press(VK_F3.0, false, false, From::ListView),
+            Outcome::Command(IDM_VIEW_PREVIEW),
+            "F3 はフォーカスに依らずグローバル段で拾う（#1362）"
+        );
     }
 
     /// 一覧を文字キーへ再割当しても、入力欄の打鍵は奪わない（#906）。

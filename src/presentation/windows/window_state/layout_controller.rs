@@ -293,6 +293,7 @@ impl LayoutController {
         let preview_colors =
             crate::presentation::components::preview_host::PreviewColors::from_tokens(
                 state.ui.theme_state.theme.colors(),
+                state.ui.theme_state.theme.is_dark(),
             );
         if let Some(host) = state.ui.ui_components.preview_host.as_mut() {
             host.apply_theme(preview_colors);

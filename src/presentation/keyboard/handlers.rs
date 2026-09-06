@@ -80,6 +80,7 @@ pub mod command_input;
 pub mod filter_input;
 pub mod global;
 pub mod list_view;
+pub mod preview;
 #[cfg(test)]
 pub(crate) mod test_support;
 pub mod tree_view;

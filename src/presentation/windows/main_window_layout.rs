@@ -292,6 +292,14 @@ impl MainWindowLayout {
         // ツリー/一覧はプレビュー分と境界の余白を差し引いた作業幅（`work_width`）に収める。幅は
         // 現在のクライアント幅に対して再クランプ済み（#796・`preview_pane_width`）。ホストの配置と
         // 表示切替はここで直接行う（DeferWindowPos バッチとは独立した子ウィンドウ）。
+        //
+        // **隠すときはフォーカスを引き取る（#1362）。** ペインは #1362 でフォーカスを持てるように
+        // なったので、本文をクリックした状態でプレビューを閉じる／スプリッターで幅 0 まで潰すと、
+        // フォーカスを持ったウィンドウが `SW_HIDE` されて**誰にも渡らない**（`GetFocus()` が NULL に
+        // なり、次にどこかをクリックするまでキーが届かない）。ここが「隠す」の合流点なので、
+        // トグルとスプリッターの両方をこの 1 か所で拾う。`set_pane_mode` が閉じるペインから
+        // 一覧へ戻すのと同じ扱い。
+        let mut hand_back_focus = false;
         if let Some(host) = state.ui.ui_components.preview_host.as_mut() {
             if split.preview_width > 0 {
                 host.set_bounds(
@@ -302,8 +310,17 @@ impl MainWindowLayout {
                 );
                 host.set_visible(true);
             } else {
+                if host.is_visible() {
+                    let focus = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetFocus() };
+                    hand_back_focus = host.focus_kind(focus).is_some();
+                }
                 host.set_visible(false);
             }
+        }
+        if hand_back_focus {
+            crate::presentation::windows::window_state::LayoutController::restore_listview_focus(
+                state,
+            );
         }
 
         if let Some(tv) = &state.ui.tree_view_state.view {
