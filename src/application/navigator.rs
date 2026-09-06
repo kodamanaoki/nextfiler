@@ -250,11 +250,32 @@ impl Navigator {
         self.history.push(path);
     }
 
-    pub fn restore_history(&mut self, history: Vec<VirtualPath>, index: usize) {
-        if self.history.restore(history, index) {
-            self.current_path = self.history.current().clone();
-            let _ = self.apply_path(self.current_path.clone());
+    /// 履歴（スタックと現在位置）だけを据え直す（#1993）。据えられたら `true`。
+    ///
+    /// **現在地も `FileSystem` も動かさず、列挙もしない。** そのため `history[index]` が現在地と
+    /// 一致しない履歴は**受け取らずに `false` を返す**——据えてしまうと、以後の「戻る」が現在地と
+    /// 無関係な場所へ飛ぶ。しかも症状は履歴の 2 手目以降にしか出ないので、投入直後を見ても
+    /// 分からない。
+    ///
+    /// **一致を呼び出し側の約束にしない**のが要点。タブ複製は複製元のタブ 1 つから場所と履歴の
+    /// 両方を採るので構造的には成立するが、その材料を運ぶ [`TabSeed`] のフィールドは `pub` で
+    /// 構造体リテラルから直に組めるため、型では防げない（#1992 の「`pub` フィールドは合流点に
+    /// ならない」と同型）。呼び出し口が増えたときに、コンパイルもテストも通ったまま壊れる形を
+    /// 残さない。
+    ///
+    /// [`TabSeed`]: crate::presentation::windows::window_state::TabSeed
+    ///
+    /// 前身の `restore_history` は現在地を `history[index]` へ移したうえで `apply_path` を
+    /// 呼んでおり、その中で**同期列挙**（`list_current`）が走っていた。本番から一度も
+    /// 呼ばれていなかったため表に出ていなかったが、UI スレッドから呼べばそのまま数十秒の
+    /// ブロックになる（NAS の実測）。複製はまさにその UI スレッドの経路なので、列挙は通常の
+    /// 非同期レーンへ任せてここでは持たない。
+    #[must_use]
+    pub fn adopt_history(&mut self, history: Vec<VirtualPath>, index: usize) -> bool {
+        if history.get(index) != Some(&self.current_path) {
+            return false;
         }
+        self.history.restore(history, index)
     }
 
     pub fn set_path(&mut self, path: VirtualPath) -> Result<Vec<FileItem>, AppError> {
@@ -1492,25 +1513,34 @@ mod tests {
         );
     }
 
+    /// 履歴だけを受け取り、**現在地は動かさない**（#1993）。前身の `restore_history` は
+    /// 現在地を `history[index]` へ移したうえで同期列挙まで走らせていた。
+    ///
+    /// 据える履歴の現在位置は現在地と同じ（`C:\b`）にしてある——複製はその不変条件が成り立つ
+    /// 側から呼ぶので、崩した形で固定すると規約のほうがテストに合わせて緩む。
     #[test]
-    fn test_navigator_restore_history() {
-        let fs = Arc::new(MockFileSystem::new(vec!["C:\\a", "C:\\b"]));
-        let mut nav = make_navigator(fs, "C:\\a", vec![]);
+    fn adopt_history_takes_the_stack_without_moving_the_current_path() {
+        let fs = Arc::new(MockFileSystem::new(vec!["C:\\a", "C:\\b", "C:\\c"]));
+        let mut nav = make_navigator(fs, "C:\\b", vec![]);
 
         let history = vec![
             VirtualPath::from_physical(PathBuf::from("C:\\a")),
             VirtualPath::from_physical(PathBuf::from("C:\\b")),
+            VirtualPath::from_physical(PathBuf::from("C:\\c")),
         ];
-        nav.restore_history(history, 1);
+        assert!(nav.adopt_history(history, 1));
 
         assert_eq!(
             nav.get_current_path(),
-            &VirtualPath::Physical(PathBuf::from("C:\\b"))
+            &VirtualPath::Physical(PathBuf::from("C:\\b")),
+            "現在地は据え置き"
         );
         let (hist, idx) = nav.get_history();
-        assert_eq!(hist.len(), 2);
+        assert_eq!(hist.len(), 3);
         assert_eq!(idx, 1);
+        // 前進先（`C:\c`）が残っていることまで見る。`push` で潰れると戻る側しか壊れない。
         assert!(nav.can_go_back());
+        assert!(nav.can_go_forward());
     }
 
     #[test]
@@ -1605,7 +1635,7 @@ mod tests {
     }
 
     #[test]
-    fn test_restore_history_out_of_bounds_index() {
+    fn adopt_history_rejects_out_of_range_index() {
         let fs = Arc::new(MockFileSystem::new(vec!["C:\\a"]));
         let mut nav = make_navigator(fs, "C:\\a", vec![]);
 
@@ -1613,7 +1643,35 @@ mod tests {
         let (initial_hist, initial_idx) = nav.get_history();
         let initial_hist = initial_hist.to_vec();
 
-        nav.restore_history(vec![VirtualPath::from_physical(PathBuf::from("C:\\b"))], 5);
+        assert!(!nav.adopt_history(vec![VirtualPath::from_physical(PathBuf::from("C:\\b"))], 5));
+
+        assert_eq!(nav.get_current_path(), &initial_path);
+        let (hist, idx) = nav.get_history();
+        assert_eq!(hist, initial_hist.as_slice());
+        assert_eq!(idx, initial_idx);
+    }
+
+    /// 現在地と食い違う履歴は受け取らない（#1993）。
+    ///
+    /// 据えてしまうと以後の「戻る」が現在地と無関係な場所へ飛ぶが、症状は履歴の 2 手目以降に
+    /// しか出ないので、複製直後の状態を見るテストでは捕まらない。ここで入口を閉じておく。
+    #[test]
+    fn adopt_history_rejects_a_stack_whose_position_is_not_the_current_path() {
+        let fs = Arc::new(MockFileSystem::new(vec!["C:\\a", "C:\\b"]));
+        let mut nav = make_navigator(fs, "C:\\a", vec![]);
+
+        let initial_path = nav.get_current_path().clone();
+        let (initial_hist, initial_idx) = nav.get_history();
+        let initial_hist = initial_hist.to_vec();
+
+        // `index` は範囲内だが、その位置が指すのは現在地（`C:\a`）ではなく `C:\b`。
+        assert!(!nav.adopt_history(
+            vec![
+                VirtualPath::from_physical(PathBuf::from("C:\\a")),
+                VirtualPath::from_physical(PathBuf::from("C:\\b")),
+            ],
+            1,
+        ));
 
         assert_eq!(nav.get_current_path(), &initial_path);
         let (hist, idx) = nav.get_history();
@@ -1622,15 +1680,20 @@ mod tests {
     }
 
     #[test]
-    fn test_restore_history_empty_history() {
+    fn adopt_history_rejects_empty_history() {
         let fs = Arc::new(MockFileSystem::new(vec!["C:\\a"]));
         let mut nav = make_navigator(fs, "C:\\a", vec![]);
 
         let initial_path = nav.get_current_path().clone();
+        let (initial_hist, initial_idx) = nav.get_history();
+        let initial_hist = initial_hist.to_vec();
 
-        nav.restore_history(vec![], 0);
+        assert!(!nav.adopt_history(vec![], 0));
 
         assert_eq!(nav.get_current_path(), &initial_path);
+        let (hist, idx) = nav.get_history();
+        assert_eq!(hist, initial_hist.as_slice());
+        assert_eq!(idx, initial_idx);
     }
 
     // ─── OneDrive ナビゲーションテスト（Issue #71）──────────────────────────

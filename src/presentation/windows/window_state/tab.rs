@@ -173,6 +173,28 @@ pub struct SelectionRestore {
     pub scroll_offset: Option<i32>,
 }
 
+/// タブを複製するときに引き継ぐ状態（#1993）。
+///
+/// 複製元のタブ **1 つ**から場所・履歴・表示状態をまとめて採る。ばらばらの引数にしないのは、
+/// 3 つが同じタブのものであることが [`Navigator::adopt_history`] の前提——`history[index]` が
+/// 現在地と同じ——そのものだから。別々に渡せる形にすると、呼び出し側が別のタブから採った履歴を
+/// 渡せてしまい、以後の「戻る」が現在地と無関係な場所へ飛ぶ。
+///
+/// **ツリーの展開状態は入らない。** ツリーはウィンドウに 1 本
+/// （[`WindowState::ui`](super::WindowState) の `tree_view_state`）でタブごとに持たないため、
+/// 複製しても同じツリーが見えている——引き継ぐ対象がそもそも無い。#1456 が展開状態を
+/// `window.expanded_tree_nodes` へ**ウィンドウ単位**で保存しているのと同じ設計軸。
+///
+/// [`Navigator::adopt_history`]: crate::application::navigator::Navigator::adopt_history
+pub struct TabSeed {
+    /// 複製元のナビゲーション履歴（スタック）。
+    pub history: Vec<VirtualPath>,
+    /// そのスタック上の現在位置。`history[history_index]` は複製元の現在地と一致する。
+    pub history_index: usize,
+    /// 列挙完了後に戻す表示状態（カーソル行・マーク・スクロール位置）。
+    pub selection: SelectionRestore,
+}
+
 /// `Tab` 生成時に発行する `ViewId` のグローバルカウンタ。LV と TV で名前空間を分けるため
 /// ListView 側の初期値は 1（TreeView 側は別カウンタ）。
 static NEXT_LV_VIEW_ID: AtomicU64 = AtomicU64::new(1);

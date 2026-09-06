@@ -1402,7 +1402,7 @@ pub unsafe fn handle(
                     let vpath = arg_to_vpath(state, pane_index, &path);
                     unsafe {
                         NavigationController::open_path_in_new_tab(
-                            state, hwnd, pane_index, vpath, None,
+                            state, hwnd, pane_index, vpath, None, None,
                         );
                     }
                 }
@@ -1431,6 +1431,7 @@ pub unsafe fn handle(
                             pane_index,
                             vpath,
                             target_name,
+                            None,
                         );
                     }
                 }

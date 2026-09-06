@@ -1,6 +1,6 @@
 use super::WindowState;
 use super::pane_controller::PaneController;
-use super::tab::{PendingSelection, SelectionRestore};
+use super::tab::{PendingSelection, SelectionRestore, TabSeed};
 use super::{DirWatcherController, DirectoryListingController};
 use crate::domain::error::AppError;
 use crate::domain::virtual_path::VirtualPath;
@@ -374,6 +374,12 @@ impl NavigationController {
     ///
     /// キーボードの新規タブ（Ctrl+Insert）と IPC 起動（#487）の共通経路。
     ///
+    /// `seed` は**タブの複製**（#1993）が引き継ぐ状態。`Some` のときは履歴を据えてから列挙を
+    /// `NavKind::Replace` で投入し、完了後に複製元の表示状態（カーソル・マーク・スクロール）へ
+    /// 戻す（[`navigate_seeded`](Self::navigate_seeded)）。**新しい入口が増えたときの手当ても
+    /// ここ 1 か所で済む**——「開いて切り替える」経路はこの関数へ集まっている
+    /// （`NavigationController::open_path_in_new_tab(` の呼び出しは本番 4 か所）。
+    ///
     /// # Safety
     /// 新 ListView 生成時に Win32 のフォーカス設定を行うため unsafe。
     pub unsafe fn open_path_in_new_tab(
@@ -382,6 +388,7 @@ impl NavigationController {
         pane_index: usize,
         path: VirtualPath,
         target_name: Option<String>,
+        seed: Option<TabSeed>,
     ) {
         use crate::presentation::components::specs::ListViewOperation;
         use crate::presentation::constants::id;
@@ -393,6 +400,16 @@ impl NavigationController {
 
         // タブ生成 + 現アクティブ ListView を隠す。
         let new_tab_index = pane.add_tab(path.clone());
+        // 複製で持ち越す履歴は**列挙を投入する前**に据える（#1993）。`Tab::new` が作った 1 件
+        // だけの履歴を置き換えるだけで、現在地も FS も動かさない（`adopt_history`）。
+        if let Some(seed) = &seed {
+            // 据わらないのは `seed` が別のタブから組まれているときだけ（`adopt_history` の解説）。
+            // 複製そのものは履歴 1 件のまま成立するので落とさず、開発時に気づける形で残す。
+            let adopted = pane.tabs[new_tab_index]
+                .navigator
+                .adopt_history(seed.history.clone(), seed.history_index);
+            debug_assert!(adopted, "TabSeed の履歴と場所は同じタブ 1 つから採ること");
+        }
         if let Some(lv) = &pane.active_tab().list_view {
             lv.set_visible(false);
         }
@@ -423,7 +440,14 @@ impl NavigationController {
         super::LayoutController::focus_content_view(state, pane_index);
 
         // 指定パスへナビゲート（target_name があれば完了後に選択）。
-        NavigationController::navigate_to_path(state, window, pane_index, path, target_name);
+        match seed {
+            Some(seed) => {
+                NavigationController::navigate_seeded(state, pane_index, seed, target_name)
+            }
+            None => {
+                NavigationController::navigate_to_path(state, window, pane_index, path, target_name)
+            }
+        }
 
         // 新タブのフォルダーへ監視を張り替え、全 Panel へ URL 変更を通知し、レイアウトを更新する。
         DirWatcherController::reattach_watcher(state, window, pane_index);
@@ -438,6 +462,69 @@ impl NavigationController {
                 rect.bottom - rect.top,
             );
         }
+    }
+
+    /// 複製したタブ（#1993）の初回列挙を投入し、複製元の表示状態を復帰ヒントとして紐づける。
+    ///
+    /// **`NavKind::Replace`（[`Navigator::prepare_refresh`]）で投入するのが要点。** 新規タブの
+    /// 通常経路（[`navigate_to_path`](Self::navigate_to_path)）は `Push` なので、列挙完了時の
+    /// `history.push()` が**据えたばかりの履歴の前進側を truncate する**——複製元が「戻る」で
+    /// 履歴の途中に居たときに、進む先が消えて同じ場所が 2 つ積まれた履歴になる。タブは
+    /// [`Tab::new`](super::tab::Tab::new) の時点で既にその場所を指しているので、`Replace` は
+    /// 「同じ場所を読む」という意味でも合っている（背景タブを活性化したときの再列挙と同じ形）。
+    ///
+    /// 復帰ヒントは**投入できたジョブにだけ**紐づける（#1049 と同じ規約）。投入できなければ
+    /// ヒントは意味を持たず、残すと別のジョブの結果へ流用されて無関係な一覧に複製元の位置が
+    /// 当たる。
+    ///
+    /// 「読み込み中」（#897）は [`request_navigation`](Self::request_navigation) が `Replace`
+    /// では立てないので、投入できたときだけここで立てる。生成直後の一覧は空なので、立てないと
+    /// 読み終わるまで説明の無い空白が出る（背景タブが生成時に立てているのと同じ理由）。
+    ///
+    /// [`Navigator::prepare_refresh`]: crate::application::navigator::Navigator::prepare_refresh
+    ///
+    /// [`seeded_listing_request`]: Self::seeded_listing_request
+    fn navigate_seeded(
+        state: &mut WindowState,
+        pane_index: usize,
+        seed: TabSeed,
+        target_name: Option<String>,
+    ) {
+        let req = {
+            let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
+                return;
+            };
+            NavigationController::seeded_listing_request(pane.active_tab(), target_name)
+        };
+        NavigationController::request_navigation(state, pane_index, req);
+        let Some(pane) = state.ui.pane_manager.panes.get_mut(pane_index) else {
+            return;
+        };
+        let tab = pane.active_tab_mut();
+        tab.pending_selection = tab.in_flight_listing.map(|job| PendingSelection {
+            job,
+            restore: seed.selection,
+        });
+        if tab.in_flight_listing.is_some()
+            && let Some(lv) = &tab.list_view
+        {
+            lv.set_placeholder(ViewPlaceholder::Loading);
+        }
+    }
+
+    /// 複製したタブ（#1993）の初回列挙要求を組み立てる。
+    ///
+    /// **`NavKind::Replace` であることが要**（理由は [`navigate_seeded`](Self::navigate_seeded)）。
+    /// 判断をここへ純関数で切り出してあるのは、`Push` へ戻す変更をテストが**直接**捕まえられる
+    /// ようにするため——`Push` の害は列挙**完了時**に履歴が truncate される形で出るので、投入
+    /// 直後の状態をいくら見ても分からない。
+    fn seeded_listing_request(
+        tab: &super::tab::Tab,
+        target_name: Option<String>,
+    ) -> crate::application::navigator::NavigationRequest {
+        let mut req = tab.navigator.prepare_refresh();
+        req.target_name = target_name;
+        req
     }
 
     /// 「上へ」（親フォルダーへの移動）。元フォルダー名を `target_name` として完了時に
@@ -601,32 +688,56 @@ impl NavigationController {
         if matches!(target_name.as_deref(), Some("")) {
             return SelectionRestore::default();
         }
-        let focused = NavigationController::get_focused_item(state, pane_index);
-        let index = state
+        let Some(tab_index) = state
             .ui
             .pane_manager
             .panes
             .get(pane_index)
-            .and_then(|pane| pane.get_focused_index());
-        let (checked_paths, scroll_offset) = state
+            .map(|pane| pane.active_tab_index())
+        else {
+            return SelectionRestore::default();
+        };
+        let mut restore = NavigationController::capture_tab_selection(state, pane_index, tab_index);
+        // 名前だけは再列挙固有の優先順（明示指定 → 改名後の名前 → いま居る行）を被せる。
+        restore.name = target_name.or(after_op).or(restore.name);
+        restore
+    }
+
+    /// `pane_index` の `tab_index` のタブが**いま見せている表示状態**を採る
+    /// （カーソル行・マーク・スクロール位置、#1049 / #1407）。
+    ///
+    /// **タブを明示で受け取るのが要点**（#1993）。再列挙
+    /// （[`capture_selection_restore`](Self::capture_selection_restore)）はアクティブタブしか
+    /// 対象にしないが、タブの複製は**押したタブ**が基準で、右クリックメニュー（#1734）から来た
+    /// ときはアクティブタブとは限らない。ここを active tab 決め打ちにすると、見えている別の
+    /// タブの選択が複製先へ移る。
+    ///
+    /// 一度も列挙していないタブ（中クリックの背景タブ #1418）はビューが空なので、何も入って
+    /// いないヒントが返る——複製先は従来どおり先頭行から始まる。
+    pub(crate) fn capture_tab_selection(
+        state: &WindowState,
+        pane_index: usize,
+        tab_index: usize,
+    ) -> SelectionRestore {
+        let Some(lv) = state
             .ui
             .pane_manager
             .panes
             .get(pane_index)
-            .and_then(|pane| pane.active_tab().list_view.as_ref())
-            .map_or_else(Default::default, |lv| {
-                // `checked_paths` はマークが無ければ走査せず空を返す（通常はこちら）。
-                (
-                    lv.checked_paths().into_iter().collect(),
-                    Some(lv.scroll_offset()),
-                )
-            });
+            .and_then(|pane| pane.tabs.get(tab_index))
+            .and_then(|tab| tab.list_view.as_ref())
+        else {
+            return SelectionRestore::default();
+        };
+        let index = lv.get_focused_item_index();
+        let focused = index.and_then(|i| lv.item_at(i as usize));
         SelectionRestore {
             path: focused.as_ref().map(|i| i.path.clone()),
-            name: target_name.or(after_op).or_else(|| focused.map(|i| i.name)),
+            name: focused.map(|i| i.name),
             index,
-            checked_paths,
-            scroll_offset,
+            // `checked_paths` はマークが無ければ走査せず空を返す（通常はこちら）。
+            checked_paths: lv.checked_paths().into_iter().collect(),
+            scroll_offset: Some(lv.scroll_offset()),
         }
     }
 
@@ -1548,6 +1659,26 @@ mod tests {
                 .restore
                 .checked_paths
                 .is_empty()
+        );
+    }
+
+    /// 複製したタブの初回列挙は `NavKind::Replace` で投入する（#1993）。
+    ///
+    /// `Push` へ戻す変更は列挙**完了時**の `history.push()` が据えたばかりの履歴の前進側を
+    /// truncate する形で害が出るため、投入直後の状態しか見ない `tab_ops` 側のテスト
+    /// （複製直後に前進先が残っているか）ではこの退行を捕まえられない。ここで要求の種別
+    /// そのものを固定しておく。
+    #[test]
+    fn the_seeded_listing_is_a_replace_so_the_copied_history_survives() {
+        let state = create_test_state();
+        let tab = state.ui.pane_manager.panes[0].active_tab();
+
+        let req = NavigationController::seeded_listing_request(tab, None);
+
+        assert_eq!(
+            req.kind,
+            NavKind::Replace,
+            "Push だと完了時に前進側が消える"
         );
     }
 

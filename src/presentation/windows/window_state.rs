@@ -85,7 +85,7 @@ pub use roles_controller::RolesController;
 pub use search_controller::SearchController;
 pub use state::{FocusedPane, UIState, WindowServices, WindowState};
 pub use status_ui_controller::StatusUiController;
-pub use tab::{PendingInlineEdit, PendingSelection, SelectionRestore};
+pub use tab::{PendingInlineEdit, PendingSelection, SelectionRestore, TabSeed};
 pub use tag_controller::TagController;
 pub use transfer_report_controller::{PendingTransferReport, TransferReportController};
 pub use tree_controller::TreeController;
