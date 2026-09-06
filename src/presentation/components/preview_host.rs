@@ -1406,10 +1406,12 @@ unsafe fn draw_line_ellipsis(hdc: HDC, area: &RECT, text: &str, color: COLORREF)
 ///   #1362 でペインがフォーカスを持てるようになって初めて到達する向きで、これが無いと
 ///   本文をクリックした後は一覧の上で回しても本文がスクロールする。
 ///
-/// 外へ返すのは**同じトップレベルの窓の中だけ**。別プロセスの窓へ宛先を差し替えても
-/// `DispatchMessage` は届けられないし、届けるべきでもない。
+/// **`same_top_level` は両向きに掛ける。** `DispatchMessage` は他スレッドの窓へ配送できないので、
+/// 別のトップレベル窓を宛先にした時点でそのホイールは黙って消える。クラス名で見分ける以上
+/// 「カーソル下がペイン」は**別プロセスの NextFiler のペイン**でも真になり得るため、寄せる側だけ
+/// 素通しにすると消失の経路が残る（PR#2001 のレビュー指摘）。
 fn should_retarget_wheel(under_is_pane: bool, current_is_pane: bool, same_top_level: bool) -> bool {
-    under_is_pane || (current_is_pane && same_top_level)
+    same_top_level && (under_is_pane || current_is_pane)
 }
 
 /// `hwnd` がプレビューペイン（ホスト自身か、その子の EDIT）か。
@@ -2163,16 +2165,19 @@ mod tests {
     fn the_wheel_is_retargeted_in_both_directions() {
         // (カーソル下がペイン, 現在の宛先がペイン, 同じトップレベル) → 振り替えるか
         let cases = [
-            // カーソルがペインの上なら常に寄せる（#1257 と同型。宛先が何であれ）。
+            // カーソルがペインの上 → こちらへ寄せる（#1257 と同型）。
             ((true, false, true), true),
-            ((true, false, false), true),
             ((true, true, true), true),
-            ((true, true, false), true),
-            // カーソルが外で宛先がペイン → 同じ窓の中でだけ返す（#1362 で新しく到達する向き）。
+            // カーソルが外で宛先がペイン → 向こうへ返す（#1362 で新しく到達する向き）。
             ((false, true, true), true),
-            ((false, true, false), false),
             // どちらもペインでないなら触らない（他コントロールの経路の意味を変えない）。
             ((false, false, true), false),
+            // **別のトップレベル窓が絡む組み合わせはすべて触らない。** 向きに依らない
+            // （寄せる側だけ素通しにすると、別プロセスの NextFiler のペインへ宛先を移して
+            // ホイールが消える）。
+            ((true, false, false), false),
+            ((true, true, false), false),
+            ((false, true, false), false),
             ((false, false, false), false),
         ];
         for ((under, current, same), expected) in cases {
@@ -2184,12 +2189,22 @@ mod tests {
         }
     }
 
-    /// 別のトップレベル窓（他プロセスを含む）へは宛先を渡さない。
+    /// 別のトップレベル窓（他プロセスを含む）へは宛先を渡さない——**向きに依らず**。
     ///
-    /// `DispatchMessage` は他スレッドの窓へ届けられないので、返した先で黙って消える。
+    /// `DispatchMessage` は他スレッドの窓へ届けられないので、宛先にした時点でそのホイールは
+    /// 黙って消える。ペインの判別はクラス名で行う以上「カーソル下がペイン」は**別プロセスの
+    /// NextFiler のペイン**でも真になり得るので、寄せる側にも同じ関門が要る。
+    ///
+    /// 以前はこの検査が `current_is_pane` の 1 通りしか見ておらず、**名前が主張している範囲より
+    /// 狭い**まま通っていた（PR#2001 のレビュー指摘）。`under_is_pane` 側の 2 通りを足す。
     #[test]
     fn the_wheel_never_leaves_this_top_level_window() {
-        assert!(!should_retarget_wheel(false, true, false));
+        for (under, current) in [(false, true), (true, false), (true, true)] {
+            assert!(
+                !should_retarget_wheel(under, current, false),
+                "under_is_pane={under} current_is_pane={current} で別窓へ渡している"
+            );
+        }
     }
 
     // ─── 割り付け（#1362） ────────────────────────────────────────────────────
