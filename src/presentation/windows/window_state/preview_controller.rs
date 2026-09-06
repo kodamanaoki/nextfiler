@@ -596,17 +596,50 @@ impl PreviewController {
                         ))
                         .with_style(MenuPopupStyle::from_theme(theme));
                     let builder = Self::build_encoding_menu(builder, &source, current);
-                    Some(PopupRequest::new(builder, window, anchor))
+                    // 開いた時点のプレビューを持ち越す（`apply_preview_menu_choice` 参照）。
+                    let opened_at = state.ui.layout_state.preview_generation;
+                    Some(PopupRequest::new(builder, window, anchor).with_data(opened_at))
                 },
-                |state, cmd, ()| {
-                    if let Some(choice) =
-                        menu::encoding_cmd_index(cmd).and_then(Self::encoding_for_index)
-                    {
-                        Self::apply_encoding(state, choice);
-                    }
+                |state, cmd, opened_at| {
+                    Self::apply_preview_menu_choice(state, cmd, opened_at);
                     || {}
                 },
             );
+        }
+    }
+
+    /// プレビューのポップアップで選ばれた項目を、**開いた時点と同じプレビューに対してだけ**
+    /// 実行する（PR#2008 レビュー P2）。
+    ///
+    /// ポップアップはモーダルループで、開いている間 `AppMessage` は普通に再入する（#1725）。
+    /// つまりメニューを出してから閉じるまでの間に、ファイル監視由来の一覧差し替えや遅れて
+    /// 届いた列挙結果でプレビューの対象が**別のファイルへ入れ替わりうる**。`with_state` が
+    /// 閉じた後に取り直すのは「現在の」状態なので、素通しすると
+    /// **A の右クリックで選んだ操作が B に効く**——「本文をすべて読み込む」なら B を 8MiB まで
+    /// 読み直す I/O と UI 停止が、頼んでいないファイルに対して起きる。
+    ///
+    /// 同一性は [`PreviewTarget`](crate::application::preview::PreviewTarget)（プレビュー要求の
+    /// 世代）で見る。表示中のファイル名ではなく世代なのは、**同じファイルの読み直しも別物**
+    /// だからである（読み直しの最中は復号元が入れ替わっており、開いた時点の打ち切り位置や
+    /// 文字コードの判別結果はもう当たらない）。世代は `submit_preview` と `invalidate` でしか
+    /// 進まず、どちらも「いま映しているものを差し替える」意味しか持たない。
+    ///
+    /// 引数だけで完結する関数にしてあるのは、モーダルループを回さずに関門を測れるようにする
+    /// ため（ポップアップの中に書くと、経路ごと再現しないと 1 行も実行されない）。
+    fn apply_preview_menu_choice(
+        state: &mut WindowState,
+        cmd: usize,
+        opened_at: crate::application::preview::PreviewTarget,
+    ) {
+        if state.ui.layout_state.preview_generation != opened_at {
+            return;
+        }
+        if cmd == menu::IDM_PREVIEW_LOAD_FULL {
+            Self::load_full_text(state);
+        } else if let Some(choice) =
+            menu::encoding_cmd_index(cmd).and_then(Self::encoding_for_index)
+        {
+            Self::apply_encoding(state, choice);
         }
     }
 
@@ -716,16 +749,12 @@ impl PreviewController {
                     builder = builder
                         .add_separator()
                         .add_submenu(encodings, &crate::fl!("menu-preview-encoding"));
-                    Some(PopupRequest::new(builder, window, anchor))
+                    // 開いた時点のプレビューを持ち越す（`apply_preview_menu_choice` 参照）。
+                    let opened_at = state.ui.layout_state.preview_generation;
+                    Some(PopupRequest::new(builder, window, anchor).with_data(opened_at))
                 },
-                |state, cmd, ()| {
-                    if cmd == menu::IDM_PREVIEW_LOAD_FULL {
-                        Self::load_full_text(state);
-                    } else if let Some(choice) =
-                        menu::encoding_cmd_index(cmd).and_then(Self::encoding_for_index)
-                    {
-                        Self::apply_encoding(state, choice);
-                    }
+                |state, cmd, opened_at| {
+                    Self::apply_preview_menu_choice(state, cmd, opened_at);
                     || {}
                 },
             );
@@ -1195,6 +1224,76 @@ mod tests {
         assert_eq!(
             state.ui.layout_state.preview_pending_encoding, None,
             "一度使った引き継ぎは持ち越さない（次の選択の表示に効いてしまう）"
+        );
+    }
+
+    // ─── ポップアップを開いてから閉じるまでの入れ替わり（PR#2008 レビュー P2）─────
+
+    /// メニューを開いた時点のプレビューに対してなら、選んだ操作が効く。
+    #[test]
+    fn a_menu_choice_applies_to_the_preview_it_was_opened_for() {
+        let mut state = state_showing_truncated_text(TEXT_PREVIEW_LIMIT_BYTES);
+        let opened_at = state.ui.layout_state.preview_generation;
+
+        PreviewController::apply_preview_menu_choice(
+            &mut state,
+            menu::IDM_PREVIEW_LOAD_FULL,
+            opened_at,
+        );
+
+        assert_eq!(request_limit(&state), Some(TEXT_PREVIEW_FULL_LIMIT_BYTES));
+    }
+
+    /// **開いている間にプレビューが入れ替わったら、選んだ操作は捨てる。**
+    ///
+    /// ポップアップはモーダルループで、開いている間 `AppMessage` は再入する（#1725）。
+    /// ファイル監視の一覧差し替えなどで対象が B へ移った後に A のメニューの選択を通すと、
+    /// 頼んでいない B を 8MiB まで読み直す I/O と UI 停止が起きる。
+    #[test]
+    fn a_menu_choice_is_dropped_when_the_preview_changed_while_it_was_open() {
+        let mut state = state_showing_truncated_text(TEXT_PREVIEW_LIMIT_BYTES);
+        let opened_at = state.ui.layout_state.preview_generation;
+        // メニューを開いている間に別のプレビューへ入れ替わった、を作る（世代が進む）。
+        PreviewController::bump_generation(&mut state);
+        let after_swap = state.ui.layout_state.preview_generation;
+
+        PreviewController::apply_preview_menu_choice(
+            &mut state,
+            menu::IDM_PREVIEW_LOAD_FULL,
+            opened_at,
+        );
+
+        assert_eq!(
+            request_limit(&state),
+            Some(TEXT_PREVIEW_LIMIT_BYTES),
+            "入れ替わった後のプレビューを全文で読み直してはならない"
+        );
+        assert_eq!(
+            state.ui.layout_state.preview_generation, after_swap,
+            "投げ直していないので世代も動かないこと"
+        );
+    }
+
+    /// 文字コードの指定（#1361）も同じ関門を通る。A で選んだ文字コードが B に効かない。
+    #[test]
+    fn an_encoding_choice_is_dropped_when_the_preview_changed_while_it_was_open() {
+        let mut state = state_showing_truncated_text(TEXT_PREVIEW_LIMIT_BYTES);
+        let opened_at = state.ui.layout_state.preview_generation;
+        PreviewController::bump_generation(&mut state);
+
+        // 並びの先頭（自動判別）ではなく具体的な文字コードを選んだことにする。
+        let cmd = menu::ENCODING_CMD_FIRST + 1;
+        assert_eq!(
+            menu::encoding_cmd_index(cmd).and_then(PreviewController::encoding_for_index),
+            Some(Some(TextEncoding::MENU_CANDIDATES[0])),
+            "テストが叩く id が文字コードの選択であること"
+        );
+
+        PreviewController::apply_preview_menu_choice(&mut state, cmd, opened_at);
+
+        assert_eq!(
+            state.ui.layout_state.preview_encoding_override, None,
+            "入れ替わった後のプレビューへ、前の対象で選んだ文字コードを効かせてはならない"
         );
     }
 
