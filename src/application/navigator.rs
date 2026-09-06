@@ -250,11 +250,20 @@ impl Navigator {
         self.history.push(path);
     }
 
-    pub fn restore_history(&mut self, history: Vec<VirtualPath>, index: usize) {
-        if self.history.restore(history, index) {
-            self.current_path = self.history.current().clone();
-            let _ = self.apply_path(self.current_path.clone());
-        }
+    /// 履歴（スタックと現在位置）だけを据え直す（#1993）。据えられたら `true`。
+    ///
+    /// **現在地も `FileSystem` も動かさず、列挙もしない。** 呼び出し側は `history[index]` が
+    /// 現在地と同じであることを保証する——タブ複製は複製元のタブ 1 つから場所と履歴の両方を
+    /// 採るので、そこは構造的に成立する（[`commit_navigation`](Self::commit_navigation) は
+    /// `current_path` と履歴の現在位置を必ず同時に進める）。
+    ///
+    /// 前身の `restore_history` は現在地を `history[index]` へ移したうえで `apply_path` を
+    /// 呼んでおり、その中で**同期列挙**（`list_current`）が走っていた。本番から一度も
+    /// 呼ばれていなかったため表に出ていなかったが、UI スレッドから呼べばそのまま数十秒の
+    /// ブロックになる（NAS の実測）。複製はまさにその UI スレッドの経路なので、列挙は通常の
+    /// 非同期レーンへ任せてここでは持たない。
+    pub fn adopt_history(&mut self, history: Vec<VirtualPath>, index: usize) -> bool {
+        self.history.restore(history, index)
     }
 
     pub fn set_path(&mut self, path: VirtualPath) -> Result<Vec<FileItem>, AppError> {
@@ -1492,25 +1501,34 @@ mod tests {
         );
     }
 
+    /// 履歴だけを受け取り、**現在地は動かさない**（#1993）。前身の `restore_history` は
+    /// 現在地を `history[index]` へ移したうえで同期列挙まで走らせていた。
+    ///
+    /// 据える履歴の現在位置は現在地と同じ（`C:\b`）にしてある——複製はその不変条件が成り立つ
+    /// 側から呼ぶので、崩した形で固定すると規約のほうがテストに合わせて緩む。
     #[test]
-    fn test_navigator_restore_history() {
-        let fs = Arc::new(MockFileSystem::new(vec!["C:\\a", "C:\\b"]));
-        let mut nav = make_navigator(fs, "C:\\a", vec![]);
+    fn adopt_history_takes_the_stack_without_moving_the_current_path() {
+        let fs = Arc::new(MockFileSystem::new(vec!["C:\\a", "C:\\b", "C:\\c"]));
+        let mut nav = make_navigator(fs, "C:\\b", vec![]);
 
         let history = vec![
             VirtualPath::from_physical(PathBuf::from("C:\\a")),
             VirtualPath::from_physical(PathBuf::from("C:\\b")),
+            VirtualPath::from_physical(PathBuf::from("C:\\c")),
         ];
-        nav.restore_history(history, 1);
+        assert!(nav.adopt_history(history, 1));
 
         assert_eq!(
             nav.get_current_path(),
-            &VirtualPath::Physical(PathBuf::from("C:\\b"))
+            &VirtualPath::Physical(PathBuf::from("C:\\b")),
+            "現在地は据え置き"
         );
         let (hist, idx) = nav.get_history();
-        assert_eq!(hist.len(), 2);
+        assert_eq!(hist.len(), 3);
         assert_eq!(idx, 1);
+        // 前進先（`C:\c`）が残っていることまで見る。`push` で潰れると戻る側しか壊れない。
         assert!(nav.can_go_back());
+        assert!(nav.can_go_forward());
     }
 
     #[test]
@@ -1605,7 +1623,7 @@ mod tests {
     }
 
     #[test]
-    fn test_restore_history_out_of_bounds_index() {
+    fn adopt_history_rejects_out_of_range_index() {
         let fs = Arc::new(MockFileSystem::new(vec!["C:\\a"]));
         let mut nav = make_navigator(fs, "C:\\a", vec![]);
 
@@ -1613,7 +1631,7 @@ mod tests {
         let (initial_hist, initial_idx) = nav.get_history();
         let initial_hist = initial_hist.to_vec();
 
-        nav.restore_history(vec![VirtualPath::from_physical(PathBuf::from("C:\\b"))], 5);
+        assert!(!nav.adopt_history(vec![VirtualPath::from_physical(PathBuf::from("C:\\b"))], 5));
 
         assert_eq!(nav.get_current_path(), &initial_path);
         let (hist, idx) = nav.get_history();
@@ -1622,15 +1640,20 @@ mod tests {
     }
 
     #[test]
-    fn test_restore_history_empty_history() {
+    fn adopt_history_rejects_empty_history() {
         let fs = Arc::new(MockFileSystem::new(vec!["C:\\a"]));
         let mut nav = make_navigator(fs, "C:\\a", vec![]);
 
         let initial_path = nav.get_current_path().clone();
+        let (initial_hist, initial_idx) = nav.get_history();
+        let initial_hist = initial_hist.to_vec();
 
-        nav.restore_history(vec![], 0);
+        assert!(!nav.adopt_history(vec![], 0));
 
         assert_eq!(nav.get_current_path(), &initial_path);
+        let (hist, idx) = nav.get_history();
+        assert_eq!(hist, initial_hist.as_slice());
+        assert_eq!(idx, initial_idx);
     }
 
     // ─── OneDrive ナビゲーションテスト（Issue #71）──────────────────────────
