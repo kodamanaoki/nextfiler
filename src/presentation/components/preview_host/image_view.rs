@@ -122,6 +122,21 @@ impl ImageView {
         self.clamp(view, image);
     }
 
+    /// 等倍（100%）にする（#1488 の「等倍」コマンド）。枠の中央にある点を動かさない。
+    ///
+    /// [`Self::toggle_actual_size`] と違って**トグルではない**——コマンドとして呼ぶ側は
+    /// 「押したら等倍」を期待するので、すでに等倍なら何も起きないのが正しい（トグルだと
+    /// 2 回続けて押しただけでフィットへ落ちる）。カーソル位置を取らないのも同じ理由で、
+    /// メニューやキーから呼ぶときにマウスは関係ない場所にある。
+    pub fn set_actual_size(&mut self, view: (i32, i32), image: (i32, i32)) {
+        let current = self.effective_scale(view, image);
+        if current <= 0.0 {
+            return;
+        }
+        let center = (view.0 / 2, view.1 / 2);
+        self.zoom_at(view, image, center, 1.0 / current);
+    }
+
     /// フィット ⇄ 等倍を切り替える（ダブルクリック）。等倍へ移るときは `cursor` の下の点を保つ。
     pub fn toggle_actual_size(&mut self, view: (i32, i32), image: (i32, i32), cursor: (i32, i32)) {
         if self.is_fit() {
@@ -268,6 +283,51 @@ mod tests {
         let before = v.dest_rect(VIEW, IMAGE);
         v.zoom_at(VIEW, IMAGE, (10, 10), ZOOM_STEP);
         assert_eq!(v.dest_rect(VIEW, IMAGE), before);
+    }
+
+    /// **`set_actual_size` はトグルではない**（#1488）。
+    ///
+    /// コマンドとして呼ぶ側は「押したら等倍」を期待するので、すでに等倍なら何も起きないのが
+    /// 正しい。ここを [`ImageView::toggle_actual_size`] へ委ねる実装に変えると、2 回続けて
+    /// 押しただけでフィットへ落ちる——このテストだけがその差を見る（id → 操作の写像を見る
+    /// 側のテストは、どちらの実装でも緑になる）。
+    #[test]
+    fn setting_the_actual_size_twice_stays_at_actual_size() {
+        let mut v = ImageView::new();
+        v.set_actual_size(VIEW, IMAGE);
+        assert_eq!(v.effective_scale(VIEW, IMAGE), 1.0);
+        v.set_actual_size(VIEW, IMAGE);
+        assert_eq!(v.effective_scale(VIEW, IMAGE), 1.0, "2 回目で落ちない");
+        assert!(!v.is_fit());
+    }
+
+    /// フィットからでも拡大中からでも等倍へ着く（どちらの入口も同じ倍率になる）。
+    #[test]
+    fn setting_the_actual_size_lands_on_one_from_either_side() {
+        // フィット（0.5 倍）から。
+        let mut from_fit = ImageView::new();
+        from_fit.set_actual_size(VIEW, IMAGE);
+        assert_eq!(from_fit.effective_scale(VIEW, IMAGE), 1.0);
+
+        // 拡大中（2 倍）から。
+        let mut from_zoom = ImageView::new();
+        from_zoom.zoom_at(VIEW, IMAGE, (0, 0), 4.0);
+        assert_eq!(from_zoom.effective_scale(VIEW, IMAGE), 2.0);
+        from_zoom.set_actual_size(VIEW, IMAGE);
+        assert_eq!(from_zoom.effective_scale(VIEW, IMAGE), 1.0);
+    }
+
+    /// 等倍へ移るとき、枠の中央にあった画像上の点は動かない。
+    ///
+    /// マウスを見ないのがダブルクリックとの違いで、代わりに中央を不動点にする。ここが
+    /// 左上や原点だと、メニューから等倍にした瞬間に絵が枠の外へ飛ぶ。
+    #[test]
+    fn setting_the_actual_size_keeps_the_center_pixel() {
+        let mut v = ImageView::new();
+        v.set_actual_size(VIEW, IMAGE);
+        // 中央 (100,50) の画像座標はフィット（0.5 倍）で (200,100)。等倍なら
+        // offset = 100 - 200 = -100 / 50 - 100 = -50。
+        assert_eq!(v.dest_rect(VIEW, IMAGE), (-100, -50, 400, 200));
     }
 
     #[test]

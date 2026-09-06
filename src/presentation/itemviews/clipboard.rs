@@ -41,6 +41,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND};
+use windows::Win32::Graphics::Gdi::{BI_RGB, BITMAPINFOHEADER};
 use windows::Win32::System::Com::{
     DVASPECT_CONTENT, FORMATETC, IDataObject, STGMEDIUM, STGMEDIUM_0, TYMED_HGLOBAL,
 };
@@ -50,8 +51,8 @@ use windows::Win32::System::DataExchange::{
 };
 use windows::Win32::System::Memory::{GHND, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock};
 use windows::Win32::System::Ole::{
-    CF_HDROP, CF_UNICODETEXT, DROPEFFECT, DROPEFFECT_MOVE, OleFlushClipboard, OleGetClipboard,
-    OleSetClipboard, ReleaseStgMedium,
+    CF_DIB, CF_HDROP, CF_UNICODETEXT, DROPEFFECT, DROPEFFECT_MOVE, OleFlushClipboard,
+    OleGetClipboard, OleSetClipboard, ReleaseStgMedium,
 };
 use windows::core::{PCWSTR, w};
 
@@ -213,6 +214,131 @@ pub fn set_clipboard_text(owner: HWND, text: &str) -> bool {
         let _ = CloseClipboard();
     }
     ok
+}
+
+/// プレビュー中の画像を `CF_DIB` でクリップボードへ載せる（#1488）。
+///
+/// `pixels` はトップダウン 32bpp PBGRA（プレビューが持っている形そのまま）、`width` /
+/// `height` はその実寸。載せるバイト列の組み立ては [`dib_bytes_from_pbgra`] が純関数で行い、
+/// ここは確保と `SetClipboardData` だけを担う。
+///
+/// # Safety 前提
+///
+/// UI スレッドから呼ぶこと。`owner` はクリップボードの所有者になるウィンドウ。
+pub fn set_clipboard_image(owner: HWND, pixels: &[u32], width: i32, height: i32) -> bool {
+    let Some(bytes) = dib_bytes_from_pbgra(pixels, width, height) else {
+        return false;
+    };
+    // 確保はクリップボードを開く前に済ませる（`set_clipboard_text` と同じ理由）。
+    let Some(hglobal) = alloc_bytes(&bytes) else {
+        return false;
+    };
+
+    if !open_clipboard_with_retry(owner) {
+        log::warn!("OpenClipboard failed; clipboard is busy");
+        unsafe {
+            let _ = GlobalFree(Some(hglobal));
+        }
+        return false;
+    }
+
+    let ok = unsafe { EmptyClipboard() }.is_ok()
+        // 成功時はクリップボードが HGLOBAL の所有者になるので解放しない。
+        && match unsafe { SetClipboardData(CF_DIB.0 as u32, Some(HANDLE(hglobal.0))) } {
+            Ok(_) => true,
+            Err(e) => {
+                log::warn!("SetClipboardData(CF_DIB) failed: {:?}", e);
+                false
+            }
+        };
+    if !ok {
+        unsafe {
+            let _ = GlobalFree(Some(hglobal));
+        }
+    }
+
+    unsafe {
+        let _ = CloseClipboard();
+    }
+    ok
+}
+
+/// トップダウン 32bpp PBGRA を `CF_DIB` のバイト列（`BITMAPINFOHEADER` ＋ 画素）へ組み立てる。
+///
+/// ## 24bpp・不透明・白合成にする理由
+///
+/// プレビューが持っているのは**乗算済みアルファ**（PBGRA）である。これをそのまま 32bpp の
+/// `CF_DIB` に載せると、受け側の大半（ペイント・Word・Excel）は `CF_DIB` にアルファが無い
+/// 前提で BGR の 3 バイトだけを読むため、**半透明の部分が黒へ沈む**（乗算済みなので、
+/// 透明なほど値が 0 に近い）。かといってアルファを持てる `CF_DIBV5` だけを載せると、
+/// V5 を読まない受け側では何も貼れない。
+///
+/// そこで**白い紙の上に置いた見た目**へ合成してから 24bpp で載せる。貼り付け先の地は
+/// 白であることが多く、透過を失う代わりにどの受け側でも同じ絵になる。
+///
+/// ## ボトムアップと 4 バイト境界
+///
+/// `CF_DIB` は `biHeight` が正（＝ボトムアップ、先頭行が画像の最下行）で読まれるのが普通で、
+/// 各行は 4 バイト境界へ詰める。24bpp では幅が 4 の倍数でないかぎり詰め物が入り、これを
+/// 忘れると**斜めに歪んだ絵**が貼られる。
+fn dib_bytes_from_pbgra(pixels: &[u32], width: i32, height: i32) -> Option<Vec<u8>> {
+    let (w, h) = (usize::try_from(width).ok()?, usize::try_from(height).ok()?);
+    if w == 0 || h == 0 || pixels.len() < w.checked_mul(h)? {
+        return None;
+    }
+    // 24bpp の行の長さ（4 バイト境界へ切り上げ）。
+    let stride = w.checked_mul(3)?.checked_add(3)? & !3usize;
+    let header = std::mem::size_of::<BITMAPINFOHEADER>();
+    let image_size = stride.checked_mul(h)?;
+    let mut out = vec![0u8; header.checked_add(image_size)?];
+
+    let bih = BITMAPINFOHEADER {
+        biSize: header as u32,
+        biWidth: width,
+        biHeight: height, // 正 = ボトムアップ
+        biPlanes: 1,
+        biBitCount: 24,
+        biCompression: BI_RGB.0,
+        biSizeImage: u32::try_from(image_size).ok()?,
+        ..Default::default()
+    };
+    // SAFETY: `BITMAPINFOHEADER` は POD（`repr(C)` の整数だけ）で、書き込み先は同じ大きさを
+    // 確保済みのバッファ先頭。
+    out[..header].copy_from_slice(unsafe {
+        std::slice::from_raw_parts(&bih as *const _ as *const u8, header)
+    });
+
+    for y in 0..h {
+        // 出力の先頭行は画像の最下行（ボトムアップ）。
+        let src_row = h - 1 - y;
+        let mut p = header + y * stride;
+        for x in 0..w {
+            let [b, g, r, a] = pixels[src_row * w + x].to_le_bytes();
+            // 乗算済みの値に「白の残り」を足すと、白地へ重ねた見た目になる
+            // （`c + 255 * (1 - a)`。a = 255 なら c のまま、a = 0 なら白）。
+            let rest = 255 - a as u32;
+            out[p] = (b as u32 + rest).min(255) as u8;
+            out[p + 1] = (g as u32 + rest).min(255) as u8;
+            out[p + 2] = (r as u32 + rest).min(255) as u8;
+            p += 3;
+        }
+    }
+    Some(out)
+}
+
+/// `bytes` をそのまま収めた移動可能 `HGLOBAL` を確保する。失敗時 `None`。
+fn alloc_bytes(bytes: &[u8]) -> Option<HGLOBAL> {
+    unsafe {
+        let h = GlobalAlloc(GHND, bytes.len()).ok()?;
+        let p = GlobalLock(h) as *mut u8;
+        if p.is_null() {
+            let _ = GlobalFree(Some(h));
+            return None;
+        }
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len());
+        let _ = GlobalUnlock(h);
+        Some(h)
+    }
 }
 
 /// `text` を UTF-16 + 終端 NUL にした移動可能 `HGLOBAL` を確保する。失敗時 `None`。
@@ -731,5 +857,92 @@ mod tests {
         state.clear_cut();
         assert!(!state.is_cut_active());
         assert!(state.owns_clipboard());
+    }
+
+    // ---- CF_DIB の組み立て（#1488）----
+
+    /// PBGRA を 1 画素ぶん組む（`u32` は little-endian で B, G, R, A の順）。
+    fn px(b: u8, g: u8, r: u8, a: u8) -> u32 {
+        u32::from_le_bytes([b, g, r, a])
+    }
+
+    /// ヘッダーを飛ばして `y` 行目（出力の並びのまま）の生バイトを取り出す。
+    fn dib_row(bytes: &[u8], stride: usize, y: usize) -> &[u8] {
+        let header = std::mem::size_of::<BITMAPINFOHEADER>();
+        &bytes[header + y * stride..header + (y + 1) * stride]
+    }
+
+    /// **出力はボトムアップ。** `CF_DIB` は `biHeight` が正なら先頭行が画像の最下行として
+    /// 読まれるので、トップダウンのまま載せると**上下逆さまに貼られる**。
+    #[test]
+    fn dib_rows_are_bottom_up() {
+        // 幅 4（＝詰め物が入らない）・高さ 2。上の行を赤、下の行を青にする。
+        let red = px(0, 0, 255, 255);
+        let blue = px(255, 0, 0, 255);
+        let pixels = vec![red, red, red, red, blue, blue, blue, blue];
+        let out = dib_bytes_from_pbgra(&pixels, 4, 2).expect("組み立てられる");
+        // 先頭行には画像の最下行（青）が来る。
+        assert_eq!(&dib_row(&out, 12, 0)[..3], &[255, 0, 0]);
+        assert_eq!(&dib_row(&out, 12, 1)[..3], &[0, 0, 255]);
+    }
+
+    /// **乗算済みアルファは白へ合成する。** そのまま載せると、受け側が BGR しか読まないため
+    /// 半透明の部分が黒へ沈む（乗算済みなので透明なほど値が 0 に近い）。
+    #[test]
+    fn premultiplied_pixels_are_composited_over_white() {
+        // 完全に透明（乗算済みなので全チャンネル 0）→ 白になる。
+        let clear = px(0, 0, 0, 0);
+        // 半透明の赤（乗算済み: R = 255 * 0.5 ≒ 128）→ 白と混ざったピンクになる。
+        let half_red = px(0, 0, 128, 128);
+        // 不透明な黒 → 黒のまま（合成で持ち上がってはいけない）。
+        let black = px(0, 0, 0, 255);
+        let out = dib_bytes_from_pbgra(&[clear, half_red, black, black], 4, 1).unwrap();
+        let row = dib_row(&out, 12, 0);
+        assert_eq!(&row[0..3], &[255, 255, 255], "透明は白");
+        assert_eq!(&row[3..6], &[127, 127, 255], "半透明の赤は白寄りの赤");
+        assert_eq!(&row[6..9], &[0, 0, 0], "不透明な黒は黒のまま");
+    }
+
+    /// **行は 4 バイト境界へ詰める。** 24bpp では幅が 4 の倍数でないと詰め物が入り、
+    /// 忘れると 1 行ずつずれて**斜めに歪んだ絵**が貼られる。
+    #[test]
+    fn rows_are_padded_to_four_bytes() {
+        // 幅 3 → 3 * 3 = 9 バイトを 12 へ切り上げる。
+        let white = px(255, 255, 255, 255);
+        let out = dib_bytes_from_pbgra(&[white; 6], 3, 2).unwrap();
+        let header = std::mem::size_of::<BITMAPINFOHEADER>();
+        assert_eq!(out.len(), header + 12 * 2, "行あたり 12 バイト × 2 行");
+        // 詰め物の 3 バイトは触らない（ゼロのまま）。
+        assert_eq!(&dib_row(&out, 12, 0)[9..12], &[0, 0, 0]);
+    }
+
+    /// ヘッダーが宣言する画素の量と、実際に載せたバイト数が一致する。
+    #[test]
+    fn the_header_declares_the_actual_payload_size() {
+        let white = px(255, 255, 255, 255);
+        let out = dib_bytes_from_pbgra(&[white; 6], 3, 2).unwrap();
+        let header = std::mem::size_of::<BITMAPINFOHEADER>();
+        // SAFETY: 直前に同じ型を書き込んだバッファの先頭を読み戻すだけ。
+        let bih: BITMAPINFOHEADER =
+            unsafe { std::ptr::read_unaligned(out.as_ptr() as *const BITMAPINFOHEADER) };
+        assert_eq!(bih.biSize, header as u32);
+        assert_eq!(bih.biWidth, 3);
+        assert_eq!(bih.biHeight, 2, "正 = ボトムアップ");
+        assert_eq!(bih.biBitCount, 24);
+        assert_eq!(bih.biPlanes, 1);
+        assert_eq!(bih.biSizeImage as usize, out.len() - header);
+    }
+
+    /// 寸法と画素数が食い違う入力では何も返さない（境界外を読まない）。
+    #[test]
+    fn a_short_or_degenerate_source_yields_nothing() {
+        let white = px(255, 255, 255, 255);
+        assert!(
+            dib_bytes_from_pbgra(&[white; 3], 4, 2).is_none(),
+            "画素不足"
+        );
+        assert!(dib_bytes_from_pbgra(&[white], 0, 1).is_none());
+        assert!(dib_bytes_from_pbgra(&[white], 1, 0).is_none());
+        assert!(dib_bytes_from_pbgra(&[white], -1, 1).is_none());
     }
 }

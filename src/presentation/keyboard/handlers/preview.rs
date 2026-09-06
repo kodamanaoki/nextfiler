@@ -32,11 +32,14 @@
 
 use super::KeyboardStateProvider;
 use crate::presentation::components::preview_host::{
-    NFPV_CLOSE_FIND, NFPV_FIND_NEXT, NFPV_FIND_PREV, NFPV_OPEN_FIND, NFPV_SELECT_ALL,
+    ImageOp, NFPV_CLOSE_FIND, NFPV_FIND_NEXT, NFPV_FIND_PREV, NFPV_IMAGE_OP, NFPV_OPEN_FIND,
+    NFPV_SELECT_ALL,
 };
 use crate::presentation::keyboard::constants::{KEY_A, KEY_SLASH};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_RETURN, VK_TAB};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    VK_ESCAPE, VK_OEM_4, VK_OEM_6, VK_RETURN, VK_TAB,
+};
 
 /// 本文のキー処理が見るホストの状態（#1362）。
 ///
@@ -46,6 +49,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_RETURN, VK_TAB};
 pub struct PreviewBodyState {
     /// テキストを映しているか（＝検索できるか）。
     pub shows_text: bool,
+    /// 画像を映しているか（＝回転・反転が効くか、#1488）。
+    pub shows_image: bool,
     /// 検索バーが開いているか（＝`Esc` に閉じる先があるか）。
     pub find_open: bool,
 }
@@ -97,7 +102,38 @@ impl PreviewKeyHandler {
             provider.send_message(host_hwnd, NFPV_SELECT_ALL, WPARAM(0), LPARAM(0));
             return true;
         }
+        // `[` / `]` で画像を左右へ 90 度回す（#1488）。
+        if let Some(op) = Self::image_op_for_key(vkey, ctrl_pressed, state) {
+            provider.send_message(host_hwnd, NFPV_IMAGE_OP, op.to_wparam(), LPARAM(0));
+            return true;
+        }
         false
+    }
+
+    /// 画像を映しているあいだのキーを操作へ写す（#1488）。
+    ///
+    /// # なぜ `[` / `]` なのか
+    ///
+    /// **この 2 つは `[keybindings]` に書けない。** `parse::key_to_vk` が chord として受ける記号は
+    /// `\` `:` `^` `/` の 4 種だけなので、ここで使っても束縛テーブルと**恒久に**衝突せず、
+    /// 利用者の割り当て先も 1 つも減らない。単押しの英字は残り 4 個（`F` / `H` / `J` / `W`）
+    /// しかなく、#1379 の原則 1（空いていても配らない）に照らすと、プレビュー限定の操作へ
+    /// そこから取るのは高くつく。
+    ///
+    /// 反転と倍率にキーを配らないのも同じ原則による。常設の入口はプレビューの右クリックと
+    /// コマンドパレットで、要る人は `[keybindings]` から任意のキーへ割り当てられる。
+    ///
+    /// **画像を映していないときは消費しない**（#1379）。本文表示中に `[` を奪うと、検索語に
+    /// `[` を打てなくなる。
+    fn image_op_for_key(vkey: u16, ctrl_pressed: bool, state: PreviewBodyState) -> Option<ImageOp> {
+        if ctrl_pressed || !state.shows_image {
+            return None;
+        }
+        match vkey {
+            v if v == VK_OEM_4.0 => Some(ImageOp::RotateLeft),
+            v if v == VK_OEM_6.0 => Some(ImageOp::RotateRight),
+            _ => None,
+        }
     }
 
     /// 検索バーの入力欄にフォーカスがあるとき。
@@ -166,7 +202,21 @@ mod tests {
             ctrl,
             PreviewBodyState {
                 shows_text: true,
+                shows_image: false,
                 find_open,
+            },
+        )
+    }
+
+    /// 画像を映している状態（#1488）。本文は無いので検索も選択も対象が無い。
+    fn image(vkey: u16, ctrl: bool) -> (bool, Vec<Sent>) {
+        body_in(
+            vkey,
+            ctrl,
+            PreviewBodyState {
+                shows_text: false,
+                shows_image: true,
+                find_open: false,
             },
         )
     }
@@ -181,7 +231,7 @@ mod tests {
     fn slash_opens_the_find_bar() {
         assert_eq!(
             body(KEY_SLASH, false, false),
-            (true, vec![Sent::Other(NFPV_OPEN_FIND)])
+            (true, vec![Sent::Other(NFPV_OPEN_FIND, 0)])
         );
     }
 
@@ -195,17 +245,7 @@ mod tests {
     /// 握り潰すと無反応キーが 1 つ増える。
     #[test]
     fn slash_is_left_alone_when_there_is_no_text_to_search() {
-        assert_eq!(
-            body_in(
-                KEY_SLASH,
-                false,
-                PreviewBodyState {
-                    shows_text: false,
-                    find_open: false,
-                },
-            ),
-            (false, vec![])
-        );
+        assert_eq!(image(KEY_SLASH, false), (false, vec![]));
     }
 
     /// **本文のキーはほとんど素通し。** 移動・スクロール・コピーは EDIT の既定処理が担うので、
@@ -237,24 +277,73 @@ mod tests {
     fn ctrl_a_selects_all_because_the_read_only_edit_will_not() {
         assert_eq!(
             body(KEY_A, true, false),
-            (true, vec![Sent::Other(NFPV_SELECT_ALL)])
+            (true, vec![Sent::Other(NFPV_SELECT_ALL, 0)])
         );
     }
 
     /// テキストを映していないときは `Ctrl+A` も消費しない（選ぶ本文が無い）。
     #[test]
     fn ctrl_a_is_left_alone_without_text() {
+        assert_eq!(image(KEY_A, true), (false, vec![]));
+    }
+
+    /// `[` / `]` で画像を左右へ回す（#1488）。
+    ///
+    /// **`WPARAM` まで見る。** 左右は同じメッセージ ID でここだけが違うので、載せる値を
+    /// 取り違えると「右のつもりが左へ回る」実装がメッセージ ID の一致だけで緑になる。
+    #[test]
+    fn bracket_keys_rotate_while_an_image_is_shown() {
         assert_eq!(
-            body_in(
-                KEY_A,
+            image(VK_OEM_4.0, false),
+            (
                 true,
-                PreviewBodyState {
-                    shows_text: false,
-                    find_open: false,
-                },
+                vec![Sent::Other(
+                    NFPV_IMAGE_OP,
+                    ImageOp::RotateLeft.to_wparam().0
+                )]
             ),
-            (false, vec![])
+            "`[` は左回転"
         );
+        assert_eq!(
+            image(VK_OEM_6.0, false),
+            (
+                true,
+                vec![Sent::Other(
+                    NFPV_IMAGE_OP,
+                    ImageOp::RotateRight.to_wparam().0
+                )]
+            ),
+            "`]` は右回転"
+        );
+        assert_ne!(
+            ImageOp::RotateLeft.to_wparam(),
+            ImageOp::RotateRight.to_wparam(),
+            "左右が同じ値なら上の 2 つは区別できていない"
+        );
+    }
+
+    /// **本文表示中の `[` `]` は消費しない。** 奪うと検索語に `[` を打てなくなる。
+    #[test]
+    fn bracket_keys_reach_the_text_body() {
+        for vkey in [VK_OEM_4.0, VK_OEM_6.0] {
+            assert_eq!(body(vkey, false, false), (false, vec![]), "vkey={vkey:#x}");
+        }
+    }
+
+    /// `Ctrl+[` / `Ctrl+]` は別の chord。握り潰すと、将来そこへ割り当てたときに死ぬ。
+    #[test]
+    fn ctrl_bracket_is_not_the_rotate_key() {
+        for vkey in [VK_OEM_4.0, VK_OEM_6.0] {
+            assert_eq!(image(vkey, true), (false, vec![]), "vkey={vkey:#x}");
+        }
+    }
+
+    /// 画像を映していても、それ以外のキーは奪わない（無反応キーを増やさない）。
+    #[test]
+    fn other_keys_are_left_alone_while_an_image_is_shown() {
+        for vkey in [VK_DOWN.0, VK_HOME.0, b'R' as u16, b'L' as u16] {
+            assert_eq!(image(vkey, false), (false, vec![]), "vkey={vkey:#x}");
+        }
     }
 
     /// `Esc` は**帯が開いているときだけ**消費する。閉じるものが無いのに握り潰すと、
@@ -264,7 +353,7 @@ mod tests {
         assert_eq!(body(VK_ESCAPE.0, false, false), (false, vec![]));
         assert_eq!(
             body(VK_ESCAPE.0, false, true),
-            (true, vec![Sent::Other(NFPV_CLOSE_FIND)])
+            (true, vec![Sent::Other(NFPV_CLOSE_FIND, 0)])
         );
     }
 
@@ -272,11 +361,11 @@ mod tests {
     fn enter_walks_the_matches_in_both_directions() {
         assert_eq!(
             find(VK_RETURN.0, false),
-            (true, vec![Sent::Other(NFPV_FIND_NEXT)])
+            (true, vec![Sent::Other(NFPV_FIND_NEXT, 0)])
         );
         assert_eq!(
             find(VK_RETURN.0, true),
-            (true, vec![Sent::Other(NFPV_FIND_PREV)])
+            (true, vec![Sent::Other(NFPV_FIND_PREV, 0)])
         );
     }
 
@@ -286,7 +375,7 @@ mod tests {
         for vkey in [VK_ESCAPE.0, VK_TAB.0] {
             assert_eq!(
                 find(vkey, false),
-                (true, vec![Sent::Other(NFPV_CLOSE_FIND)]),
+                (true, vec![Sent::Other(NFPV_CLOSE_FIND, 0)]),
                 "vkey={vkey:#x}"
             );
         }

@@ -45,8 +45,12 @@ pub(crate) enum Sent {
     KeyEvent(u16),
     /// `WM_COMMAND`。`WPARAM` の Command ID（`IDM_*`）を持つ。
     Command(usize),
-    /// 上記以外のメッセージ（メッセージ ID のみ）。
-    Other(u32),
+    /// 上記以外のメッセージ。メッセージ ID と `WPARAM` を持つ。
+    ///
+    /// **`WPARAM` まで載せる**のは、私有メッセージが「どれを」の情報をそこへ積むため
+    /// （#1488 の画像操作は左回転と右回転が同じメッセージ ID で `WPARAM` だけ違う）。
+    /// 捨てると、向きを取り違えた実装がテスト緑のまま通る。
+    Other(u32, usize),
 }
 
 /// 記録されたままの生メッセージ。`WM_APP_DISPATCH` の `LPARAM` は
@@ -86,12 +90,12 @@ impl Inner {
                     let app = unsafe { *Box::from_raw(m.lparam as *mut AppMessage) };
                     match app {
                         AppMessage::KeyEvent { vkey } => Sent::KeyEvent(vkey),
-                        _ => Sent::Other(m.msg),
+                        _ => Sent::Other(m.msg, m.wparam),
                     }
                 } else if m.msg == WM_COMMAND {
                     Sent::Command(m.wparam)
                 } else {
-                    Sent::Other(m.msg)
+                    Sent::Other(m.msg, m.wparam)
                 }
             })
             .collect()
