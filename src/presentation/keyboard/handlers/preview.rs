@@ -46,6 +46,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_RETURN, VK_TAB};
 pub struct PreviewBodyState {
     /// テキストを映しているか（＝検索できるか）。
     pub shows_text: bool,
+    /// 画像を映しているか（＝回転・反転が効くか、#1488）。
+    pub shows_image: bool,
     /// 検索バーが開いているか（＝`Esc` に閉じる先があるか）。
     pub find_open: bool,
 }
@@ -166,7 +168,21 @@ mod tests {
             ctrl,
             PreviewBodyState {
                 shows_text: true,
+                shows_image: false,
                 find_open,
+            },
+        )
+    }
+
+    /// 画像を映している状態（#1488）。本文は無いので検索も選択も対象が無い。
+    fn image(vkey: u16, ctrl: bool) -> (bool, Vec<Sent>) {
+        body_in(
+            vkey,
+            ctrl,
+            PreviewBodyState {
+                shows_text: false,
+                shows_image: true,
+                find_open: false,
             },
         )
     }
@@ -195,17 +211,7 @@ mod tests {
     /// 握り潰すと無反応キーが 1 つ増える。
     #[test]
     fn slash_is_left_alone_when_there_is_no_text_to_search() {
-        assert_eq!(
-            body_in(
-                KEY_SLASH,
-                false,
-                PreviewBodyState {
-                    shows_text: false,
-                    find_open: false,
-                },
-            ),
-            (false, vec![])
-        );
+        assert_eq!(image(KEY_SLASH, false), (false, vec![]));
     }
 
     /// **本文のキーはほとんど素通し。** 移動・スクロール・コピーは EDIT の既定処理が担うので、
@@ -244,17 +250,7 @@ mod tests {
     /// テキストを映していないときは `Ctrl+A` も消費しない（選ぶ本文が無い）。
     #[test]
     fn ctrl_a_is_left_alone_without_text() {
-        assert_eq!(
-            body_in(
-                KEY_A,
-                true,
-                PreviewBodyState {
-                    shows_text: false,
-                    find_open: false,
-                },
-            ),
-            (false, vec![])
-        );
+        assert_eq!(image(KEY_A, true), (false, vec![]));
     }
 
     /// `Esc` は**帯が開いているときだけ**消費する。閉じるものが無いのに握り潰すと、

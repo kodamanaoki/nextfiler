@@ -38,17 +38,19 @@ pub mod text_body;
 
 use find_bar::{FindBar, FindStatus};
 use image_view::ImageView;
+use orientation::Orientation;
 use text_body::TextBody;
 
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::Graphics::Gdi::{
-    AC_SRC_ALPHA, AC_SRC_OVER, AlphaBlend, BLENDFUNCTION, BeginPaint, CLEARTYPE_QUALITY,
-    CLIP_DEFAULT_PRECIS, CreateCompatibleDC, CreateFontW, CreateSolidBrush, DEFAULT_CHARSET,
-    DEFAULT_PITCH, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE,
-    DT_TOP, DT_VCENTER, DeleteDC, DeleteObject, EndPaint, FF_DONTCARE, FF_MODERN, FIXED_PITCH,
-    FW_NORMAL, FillRect, FrameRect, HALFTONE, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ,
-    IntersectClipRect, InvalidateRect, OUT_TT_PRECIS, PAINTSTRUCT, RestoreDC, SaveDC, SelectObject,
+    AC_SRC_ALPHA, AC_SRC_OVER, AlphaBlend, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
+    BeginPaint, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateCompatibleDC, CreateDIBSection,
+    CreateFontW, CreateSolidBrush, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DIBSECTION,
+    DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_TOP, DT_VCENTER,
+    DeleteDC, DeleteObject, EndPaint, FF_DONTCARE, FF_MODERN, FIXED_PITCH, FW_NORMAL, FillRect,
+    FrameRect, GetObjectW, HALFTONE, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ, IntersectClipRect,
+    InvalidateRect, OUT_TT_PRECIS, PAINTSTRUCT, RGBQUAD, RestoreDC, SaveDC, SelectObject,
     SetBkColor, SetBkMode, SetStretchBltMode, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -81,6 +83,67 @@ const NFPV_FIND_REQUERY: u32 = windows::Win32::UI::WindowsAndMessaging::WM_USER 
 /// 本文をすべて選ぶ（`Ctrl+A`）。**読み取り専用の EDIT は `Ctrl+A` を実装していない**ため、
 /// 既定処理に任せず `PreviewKeyHandler` から明示的に送る。
 pub const NFPV_SELECT_ALL: u32 = windows::Win32::UI::WindowsAndMessaging::WM_USER + 0x125;
+/// 画像の向き・倍率を変える（#1488）。`wparam` に [`ImageOp`] を載せる。
+///
+/// キーのレーン（`PreviewKeyHandler`）はホストの `HWND` しか持たないのでこれを送り、
+/// コマンドのレーンは [`PreviewHost::apply_image_op`] を直に呼ぶ。**どちらも
+/// [`apply_image_op`] の 1 関数へ落ちる**（合流点をここ 1 つに保つ）。
+pub const NFPV_IMAGE_OP: u32 = windows::Win32::UI::WindowsAndMessaging::WM_USER + 0x126;
+
+/// 画像プレビューへ掛ける操作（#1488）。
+///
+/// 向きを変える 4 つと倍率を決める 2 つを 1 つの語彙にまとめてある。入口（キー・メニュー・
+/// コマンドパレット）が増えても、増えるのはここへ値を渡す経路だけで、適用する側は
+/// [`apply_image_op`] のままになる。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImageOp {
+    /// 反時計回りへ 90 度。
+    RotateLeft,
+    /// 時計回りへ 90 度。
+    RotateRight,
+    /// 左右反転。
+    FlipHorizontal,
+    /// 上下反転。
+    FlipVertical,
+    /// 等倍（100%）で表示する。
+    ActualSize,
+    /// 枠へ収まるフィット表示へ戻す。
+    Fit,
+}
+
+impl ImageOp {
+    /// `wparam` へ載せる順（[`Self::from_wparam`] と対）。**並べ替えると私有メッセージの
+    /// 意味が変わる**ので、足すときは末尾へ足す。
+    const ALL: [ImageOp; 6] = [
+        ImageOp::RotateLeft,
+        ImageOp::RotateRight,
+        ImageOp::FlipHorizontal,
+        ImageOp::FlipVertical,
+        ImageOp::ActualSize,
+        ImageOp::Fit,
+    ];
+
+    /// [`NFPV_IMAGE_OP`] の `wparam` へ載せる。
+    pub fn to_wparam(self) -> WPARAM {
+        WPARAM(Self::ALL.iter().position(|&o| o == self).unwrap_or(0))
+    }
+
+    /// [`NFPV_IMAGE_OP`] の `wparam` から戻す。範囲外は `None`（知らない値では何もしない）。
+    pub fn from_wparam(wparam: WPARAM) -> Option<Self> {
+        Self::ALL.get(wparam.0).copied()
+    }
+
+    /// 向きを変える操作か（＝並べ替えた DIB を作り直す必要があるか）。
+    fn changes_orientation(self) -> bool {
+        matches!(
+            self,
+            ImageOp::RotateLeft
+                | ImageOp::RotateRight
+                | ImageOp::FlipHorizontal
+                | ImageOp::FlipVertical
+        )
+    }
+}
 
 /// プレビューペイン内のフォーカス位置（#1362）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -327,6 +390,33 @@ struct HostState {
     image: ImageView,
     /// 画像のドラッグパン中の直前カーソル位置（クライアント座標）。`None` はドラッグしていない。
     pan_anchor: Option<(i32, i32)>,
+    /// 画像の向き（#1488）。内容の差し替えごとに元へ戻す。
+    orientation: Orientation,
+    /// [`Self::orientation`] へ並べ替えた DIB。**向きが恒等のあいだは `None`** で、そのときは
+    /// 元の [`PreviewContent::Image`] をそのまま描く（1 枚ぶんのメモリを持たない）。
+    rotated: Option<OwnedDib>,
+}
+
+/// 自前で作った DIB の所有ハンドル（#1488）。
+///
+/// 元画像の `HBITMAP` は `PreviewBitmap` が所有していて、こちらは**向きを変えるたびに作り直す
+/// 2 枚目**なので、解放の責任がホスト側にある。`Drop` 1 か所へ寄せておけば、差し替えは
+/// `state.rotated = Some(new)` の代入だけで旧ハンドルが落ちる（#1126 のフォント束と同じ型）。
+struct OwnedDib {
+    hbitmap: HBITMAP,
+    width: i32,
+    height: i32,
+}
+
+impl Drop for OwnedDib {
+    fn drop(&mut self) {
+        if !self.hbitmap.0.is_null() {
+            // SAFETY: `CreateDIBSection` が返し、このラッパだけが持っているハンドル。
+            unsafe {
+                let _ = DeleteObject(HGDIOBJ(self.hbitmap.0));
+            }
+        }
+    }
 }
 
 impl HostState {
@@ -339,6 +429,30 @@ impl HostState {
     /// テキストを映しているか（検索できるか）。
     fn shows_text(&self) -> bool {
         matches!(self.content, PreviewContent::Text(_))
+    }
+
+    /// 画像を映しているか（回転・反転・倍率の操作が効くか、#1488）。
+    fn shows_image(&self) -> bool {
+        matches!(self.content, PreviewContent::Image(_))
+    }
+
+    /// いま描くべき画像（ハンドルと実寸）。向きを変えていれば並べ替えた DIB を返す。
+    ///
+    /// **描画（[`draw_image`]）と幾何（[`image_geometry`]）は必ずここから引く。** 別々に
+    /// 「元か回転済みか」を判断すると、絵は回っているのにズームとパンの枠だけ元の縦横で
+    /// 効く、という食い違いが出る。
+    fn displayed_image(&self) -> Option<(HBITMAP, i32, i32)> {
+        let PreviewContent::Image(bmp) = &self.content else {
+            return None;
+        };
+        match self.rotated.as_ref() {
+            Some(dib) => Some((dib.hbitmap, dib.width, dib.height)),
+            None => Some((
+                HBITMAP(bmp.hbitmap() as *mut core::ffi::c_void),
+                bmp.width(),
+                bmp.height(),
+            )),
+        }
     }
 }
 
@@ -378,6 +492,8 @@ impl PreviewHost {
             field_brush: BgBrush::new(colors.bg),
             image: ImageView::new(),
             pan_anchor: None,
+            orientation: Orientation::IDENTITY,
+            rotated: None,
         });
         let hwnd = unsafe {
             CreateWindowExW(
@@ -516,6 +632,7 @@ impl PreviewHost {
         if self.state.is_null() {
             return PreviewBodyState {
                 shows_text: false,
+                shows_image: false,
                 find_open: false,
             };
         }
@@ -523,7 +640,37 @@ impl PreviewHost {
         let state = unsafe { &*self.state };
         PreviewBodyState {
             shows_text: state.shows_text(),
+            shows_image: state.shows_image(),
             find_open: state.find.as_ref().is_some_and(|f| f.is_open()),
+        }
+    }
+
+    /// 画像の向き・倍率を変える（#1488）。コマンド側（`PreviewController`）の入口。
+    ///
+    /// 戻り値は「適用したか」で、画像を映していなければ `false`。キー側は
+    /// [`NFPV_IMAGE_OP`] を送るが、落ちる先は同じ関数。
+    pub fn apply_image_op(&self, op: ImageOp) -> bool {
+        if self.state.is_null() {
+            return false;
+        }
+        // SAFETY: `set_content` と同じ（UI スレッド上でのみ、`WM_PAINT` と直列）。
+        unsafe { apply_image_op(self.hwnd, &mut *self.state, op) }
+    }
+
+    /// いま映している画像を、**見えている向きのまま**複製して返す（#1488 のクリップボード用）。
+    ///
+    /// 返すのは `(ピクセル列, 幅, 高さ)` で、並びはトップダウン 32bpp PBGRA。
+    /// 画像を映していないときは `None`。
+    pub fn image_snapshot(&self) -> Option<(Vec<u32>, i32, i32)> {
+        if self.state.is_null() {
+            return None;
+        }
+        // SAFETY: 上と同じ。
+        unsafe {
+            let state = &*self.state;
+            let (hbmp, w, h) = state.displayed_image()?;
+            let pixels = read_dib_pixels(hbmp, w, h)?;
+            Some((pixels, w, h))
         }
     }
 
@@ -632,6 +779,11 @@ impl PreviewHost {
             state.find_index = None;
             state.image.reset();
             state.pan_anchor = None;
+            // 向きも持ち越さない（#1488）。**並べ替えた DIB もここで必ず落とす**——次の内容が
+            // 画像でなければ作り直す機会が無く、映していない絵のぶんのメモリ（元画像と同じ大きさ）
+            // を抱えたままになる。
+            state.orientation = Orientation::IDENTITY;
+            state.rotated = None;
             // **閉じる帯にフォーカスがあったかを憶えておく。** 隠したウィンドウはフォーカスを
             // 手放すだけで誰にも渡さないので、引き取らないとキーがどこへも届かなくなる。
             // 引き取り自体は新しい内容が決まってから行う（後段の `restore_focus`）。
@@ -1029,9 +1181,20 @@ unsafe extern "system" fn preview_wnd_proc(
                 find_step(hwnd, FindStep::Prev);
                 LRESULT(0)
             }
+            // 画像の回転・反転・倍率（#1488）。キーのレーンから届く。
+            NFPV_IMAGE_OP => {
+                if let Some(op) = ImageOp::from_wparam(wparam)
+                    && let Some(state) = state_of(hwnd)
+                {
+                    apply_image_op(hwnd, state, op);
+                }
+                LRESULT(0)
+            }
             WM_CONTEXTMENU => {
-                // テキストを表示しているときだけ本文のメニュー（#2002）へ繋ぐ。画像や
-                // IPreviewHandler の表示中に出しても、載る項目が 1 つも選べない。
+                // テキスト（#2002）か画像（#1488）を表示しているときだけメニューへ繋ぐ。
+                // IPreviewHandler やメタ表示で出しても、載る項目が 1 つも選べない。
+                // どちらを映しているかはコントローラー側が改めてホストへ訊いて枝を分ける
+                // （ここで種別を載せると、開くまでの間に内容が差し替わったとき食い違う）。
                 //
                 // ホストは `WindowState` を持たないので、実処理はメインウィンドウへ委ねる。
                 // **`WM_COMMAND` ではなく `AppMessage` を投函する**——これはコマンドではなく
@@ -1042,7 +1205,8 @@ unsafe extern "system" fn preview_wnd_proc(
                 // オーナー付きポップアップへ埋め込まれても着けるよう `GA_ROOTOWNER` で辿る
                 // （#1531 まで Quick Look がその形で、親だけを辿るとメインウィンドウに着かなかった）。
                 let state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const HostState;
-                if !state_ptr.is_null() && (*state_ptr).shows_text() {
+                if !state_ptr.is_null() && ((*state_ptr).shows_text() || (*state_ptr).shows_image())
+                {
                     let target = GetAncestor(hwnd, GA_ROOTOWNER);
                     if !target.0.is_null() {
                         use crate::presentation::windows::main_window::app_message::{
@@ -1116,8 +1280,12 @@ unsafe fn paint_host(hwnd: HWND, hdc: HDC, state: &HostState) {
             PreviewContent::Message(msg) => {
                 draw_centered(hdc, &content_full, msg, state.colors.muted, None);
             }
-            PreviewContent::Image(bmp) => {
-                draw_image(hdc, &content_rc, bmp.as_ref(), &state.image);
+            PreviewContent::Image(_) => {
+                // 描く絵は `displayed_image` が決める（#1488）。向きを変えていれば並べ替えた
+                // DIB が返り、その実寸で `ImageView` が働くのでフィットもクランプもそのまま合う。
+                if let Some((hbmp, iw, ih)) = state.displayed_image() {
+                    draw_image(hdc, &content_rc, hbmp, (iw, ih), &state.image);
+                }
             }
             // 本文は読み取り専用の EDIT 子が描く（#1362）。ここで重ねて描くと、選択の反転が
             // 自前描画の文字で塗り潰される。
@@ -1234,9 +1402,9 @@ unsafe fn paint_host(hwnd: HWND, hdc: HDC, state: &HostState) {
 /// **`area` でクリップしてから描く。** `AlphaBlend` が落とすのは DC の外だけなので、ズームで
 /// `area` からはみ出した絵はそのままだと余白・左端の区切り線・下の帯（検索バー / 詳細ストリップ）へ
 /// 溢れる。フィット中は矩形が枠に収まるため症状が出ず、**拡大したときだけ壊れる**。
-unsafe fn draw_image(hdc: HDC, area: &RECT, bmp: &dyn PreviewBitmap, view: &ImageView) {
+unsafe fn draw_image(hdc: HDC, area: &RECT, hbmp: HBITMAP, size: (i32, i32), view: &ImageView) {
     unsafe {
-        let (iw, ih) = (bmp.width(), bmp.height());
+        let (iw, ih) = size;
         if iw <= 0 || ih <= 0 {
             return;
         }
@@ -1254,7 +1422,6 @@ unsafe fn draw_image(hdc: HDC, area: &RECT, bmp: &dyn PreviewBitmap, view: &Imag
         // 以降 `SelectClipRgn(None)` まで、この DC への描画は `area` の内側に限られる。
         let clipped = SaveDC(hdc);
         IntersectClipRect(hdc, area.left, area.top, area.right, area.bottom);
-        let hbmp = HBITMAP(bmp.hbitmap() as *mut core::ffi::c_void);
         let old = SelectObject(mem, HGDIOBJ(hbmp.0));
         SetStretchBltMode(hdc, HALFTONE);
         let blend = BLENDFUNCTION {
@@ -1676,16 +1843,193 @@ impl ImageGeometry {
 
 /// 画像を表示しているときだけ幾何を返す。画像以外では `None`（＝ズームもパンも無い）。
 unsafe fn image_geometry(hwnd: HWND, state: &HostState) -> Option<ImageGeometry> {
-    let PreviewContent::Image(bmp) = &state.content else {
-        return None;
-    };
+    // 寸法は**いま描いている絵**から採る（#1488）。90 度回した後にここが元の縦横を返すと、
+    // 絵は回っているのにフィットとパンの限界だけ回る前のままになる。
+    let (_, iw, ih) = state.displayed_image()?;
     let layout = unsafe { layout_of(hwnd, state) };
     let c = layout.content;
     Some(ImageGeometry {
         view: (c.right - c.left, c.bottom - c.top),
-        image: (bmp.width(), bmp.height()),
+        image: (iw, ih),
         origin: (c.left, c.top),
     })
+}
+
+/// 画像の向き・倍率を変える（#1488）。**キーとコマンドの合流点はこの関数 1 つ。**
+///
+/// 戻り値は「実際に適用したか」。画像を映していないときや DIB を作れなかったときは `false` を
+/// 返し、呼び出し側（コントローラー）がトーストで理由を出す。
+///
+/// # Safety
+/// [`state_of`] と同じ（UI スレッド上でのみ、`WM_PAINT` と直列に呼ぶ）。
+unsafe fn apply_image_op(hwnd: HWND, state: &mut HostState, op: ImageOp) -> bool {
+    unsafe {
+        if !state.shows_image() {
+            return false;
+        }
+        if op.changes_orientation() {
+            let before = state.orientation;
+            state.orientation = match op {
+                ImageOp::RotateLeft => before.rotate_ccw(),
+                ImageOp::RotateRight => before.rotate_cw(),
+                ImageOp::FlipHorizontal => before.flip_horizontal(),
+                _ => before.flip_vertical(),
+            };
+            if !rebuild_rotated(state) {
+                // 作れなかったら**向きも戻す**。ここで向きだけ進めると、以降の操作が
+                // 「実際に見えている絵」と食い違った向きから合成されていく。
+                state.orientation = before;
+                let _ = rebuild_rotated(state);
+                return false;
+            }
+            // 向きが変われば絵の縦横が入れ替わる。前の倍率とパン位置は指す先を失うので
+            // フィットへ戻す（掴んだままの回転もここで落とす）。
+            state.image.reset();
+            state.pan_anchor = None;
+        } else {
+            let Some(geo) = image_geometry(hwnd, state) else {
+                return false;
+            };
+            match op {
+                ImageOp::ActualSize => state.image.set_actual_size(geo.view, geo.image),
+                _ => state.image.reset(),
+            }
+        }
+        let _ = InvalidateRect(Some(hwnd), None, false);
+        true
+    }
+}
+
+/// [`HostState::orientation`] に合わせて並べ替えた DIB を作り直す。
+///
+/// 恒等の向きでは `None` を置いて元画像をそのまま描かせる（2 枚目を持たない）。戻り値は
+/// 成否で、失敗しても状態は触らずに `false` を返す（呼び出し側が向きを巻き戻せるように）。
+unsafe fn rebuild_rotated(state: &mut HostState) -> bool {
+    unsafe {
+        if state.orientation.is_identity() {
+            state.rotated = None;
+            return true;
+        }
+        let PreviewContent::Image(bmp) = &state.content else {
+            state.rotated = None;
+            return false;
+        };
+        let (src_w, src_h) = (bmp.width(), bmp.height());
+        let src = match read_dib_pixels(
+            HBITMAP(bmp.hbitmap() as *mut core::ffi::c_void),
+            src_w,
+            src_h,
+        ) {
+            Some(p) => p,
+            None => return false,
+        };
+        let pixels = state.orientation.transform_pbgra(&src, src_w, src_h);
+        if pixels.is_empty() {
+            return false;
+        }
+        let (ow, oh) = state.orientation.output_size(src_w, src_h);
+        match create_pbgra_dib(&pixels, ow, oh) {
+            // 代入で旧ハンドルが `Drop` される（解放は `OwnedDib` の 1 か所だけ）。
+            Some(dib) => {
+                state.rotated = Some(dib);
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+/// DIB セクションのピクセルを読み出す（32bpp のみ）。
+///
+/// 元画像は `preview_resolver` が `CreateDIBSection` で作ったトップダウン 32bpp PBGRA だが、
+/// **行の詰め物（`bmWidthBytes`）と上下の向き（`biHeight` の符号）は宣言から読む。** 32bpp では
+/// 詰め物は入らず、この解決器はトップダウンしか作らないが、ここで前提にすると別経路の DIB を
+/// 渡されたときに 1 行ぶんずれた絵を黙って作る。
+unsafe fn read_dib_pixels(hbmp: HBITMAP, width: i32, height: i32) -> Option<Vec<u32>> {
+    unsafe {
+        if width <= 0 || height <= 0 {
+            return None;
+        }
+        let mut ds = DIBSECTION::default();
+        let written = GetObjectW(
+            HGDIOBJ(hbmp.0),
+            std::mem::size_of::<DIBSECTION>() as i32,
+            Some(&mut ds as *mut _ as *mut core::ffi::c_void),
+        );
+        if written != std::mem::size_of::<DIBSECTION>() as i32
+            || ds.dsBm.bmBits.is_null()
+            || ds.dsBmih.biBitCount != 32
+            || ds.dsBm.bmWidth != width
+            // トップダウン DIB では `bmHeight` の符号が GDI の版によって割れる（`biHeight` の
+            // 負をそのまま映すことがある）。**向きは下の `biHeight` で判断する**ので、ここは
+            // 大きさだけを見る——符号まで一致を求めると、回転が黙って効かなくなる。
+            || ds.dsBm.bmHeight.unsigned_abs() != height.unsigned_abs()
+        {
+            return None;
+        }
+        let stride = usize::try_from(ds.dsBm.bmWidthBytes).ok()?;
+        if stride < (width as usize).checked_mul(4)? {
+            return None;
+        }
+        let total = stride.checked_mul(height as usize)?;
+        let bytes = std::slice::from_raw_parts(ds.dsBm.bmBits as *const u8, total);
+        let top_down = ds.dsBmih.biHeight < 0;
+        let mut out = Vec::with_capacity((width as usize) * (height as usize));
+        for y in 0..height as usize {
+            // ボトムアップの DIB は先頭行が画像の最下行。読む順をここで揃えて、以降は
+            // 常にトップダウンとして扱う。
+            let row = if top_down { y } else { height as usize - 1 - y };
+            let start = row * stride;
+            for x in 0..width as usize {
+                let p = start + x * 4;
+                out.push(u32::from_le_bytes([
+                    bytes[p],
+                    bytes[p + 1],
+                    bytes[p + 2],
+                    bytes[p + 3],
+                ]));
+            }
+        }
+        Some(out)
+    }
+}
+
+/// トップダウン 32bpp PBGRA の DIB を作り、`pixels` を書き込む。
+///
+/// 元画像と同じ形式なので、描画側は今までどおり `AlphaBlend`（`AC_SRC_ALPHA`）で合成できる。
+unsafe fn create_pbgra_dib(pixels: &[u32], width: i32, height: i32) -> Option<OwnedDib> {
+    unsafe {
+        if width <= 0 || height <= 0 || pixels.len() < (width as usize) * (height as usize) {
+            return None;
+        }
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: width,
+                biHeight: -height, // 負 = トップダウン
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            bmiColors: [RGBQUAD::default(); 1],
+        };
+        let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+        let hbitmap = CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &mut bits, None, 0).ok()?;
+        // 以降の失敗も `OwnedDib` に包んでから返す（途中で早期 return してもハンドルが漏れない）。
+        let dib = OwnedDib {
+            hbitmap,
+            width,
+            height,
+        };
+        if bits.is_null() {
+            return None;
+        }
+        let count = (width as usize) * (height as usize);
+        let dst = std::slice::from_raw_parts_mut(bits as *mut u32, count);
+        dst.copy_from_slice(&pixels[..count]);
+        Some(dib)
+    }
 }
 
 /// 内容の種類に応じて子の表示/非表示を決め、配置し直す。
@@ -2433,5 +2777,45 @@ mod tests {
     fn the_dark_flag_is_carried_into_the_palette() {
         assert!(!light().dark);
         assert!(dark().dark);
+    }
+
+    /// [`ImageOp`] は `wparam` を往復しても同じ操作になる（#1488）。
+    ///
+    /// キーのレーンはホストへ私有メッセージで渡すので、ここがずれると**押したキーと違う操作が
+    /// 走る**（右回転のつもりが上下反転になる、という壊れ方をする）。`ALL` の並べ替えを
+    /// このテストが見張る。
+    #[test]
+    fn every_image_op_survives_the_wparam_round_trip() {
+        for op in ImageOp::ALL {
+            assert_eq!(ImageOp::from_wparam(op.to_wparam()), Some(op), "{op:?}");
+        }
+    }
+
+    /// 範囲外の `wparam` では何もしない。私有メッセージは誰でも送れるので、知らない値で
+    /// 既定の操作（`ALL[0]` ＝左回転）へ落ちないことを固定する。
+    #[test]
+    fn an_unknown_image_op_is_ignored() {
+        assert_eq!(ImageOp::from_wparam(WPARAM(ImageOp::ALL.len())), None);
+        assert_eq!(ImageOp::from_wparam(WPARAM(usize::MAX)), None);
+    }
+
+    /// 向きを変える操作と倍率だけの操作の切り分け。**倍率の 2 つが
+    /// `changes_orientation` に混ざると、押すたびに DIB を作り直す**（等倍にするだけで
+    /// 画像 1 枚ぶんのコピーが走る）。
+    #[test]
+    fn only_the_four_orientation_ops_rebuild_the_bitmap() {
+        let rebuilding: Vec<ImageOp> = ImageOp::ALL
+            .into_iter()
+            .filter(|op| op.changes_orientation())
+            .collect();
+        assert_eq!(
+            rebuilding,
+            vec![
+                ImageOp::RotateLeft,
+                ImageOp::RotateRight,
+                ImageOp::FlipHorizontal,
+                ImageOp::FlipVertical
+            ]
+        );
     }
 }

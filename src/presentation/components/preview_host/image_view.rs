@@ -122,6 +122,21 @@ impl ImageView {
         self.clamp(view, image);
     }
 
+    /// 等倍（100%）にする（#1488 の「等倍」コマンド）。枠の中央にある点を動かさない。
+    ///
+    /// [`Self::toggle_actual_size`] と違って**トグルではない**——コマンドとして呼ぶ側は
+    /// 「押したら等倍」を期待するので、すでに等倍なら何も起きないのが正しい（トグルだと
+    /// 2 回続けて押しただけでフィットへ落ちる）。カーソル位置を取らないのも同じ理由で、
+    /// メニューやキーから呼ぶときにマウスは関係ない場所にある。
+    pub fn set_actual_size(&mut self, view: (i32, i32), image: (i32, i32)) {
+        let current = self.effective_scale(view, image);
+        if current <= 0.0 {
+            return;
+        }
+        let center = (view.0 / 2, view.1 / 2);
+        self.zoom_at(view, image, center, 1.0 / current);
+    }
+
     /// フィット ⇄ 等倍を切り替える（ダブルクリック）。等倍へ移るときは `cursor` の下の点を保つ。
     pub fn toggle_actual_size(&mut self, view: (i32, i32), image: (i32, i32), cursor: (i32, i32)) {
         if self.is_fit() {

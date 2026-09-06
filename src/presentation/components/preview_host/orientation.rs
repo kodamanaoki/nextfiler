@@ -280,7 +280,10 @@ mod tests {
     #[test]
     fn a_short_or_degenerate_source_yields_nothing() {
         let o = Orientation::IDENTITY.rotate_cw();
-        assert!(o.transform_pbgra(&[0, 1], W, H).is_empty(), "画素が足りない");
+        assert!(
+            o.transform_pbgra(&[0, 1], W, H).is_empty(),
+            "画素が足りない"
+        );
         assert!(o.transform_pbgra(&src(), 0, 3).is_empty());
         assert!(o.transform_pbgra(&src(), 2, 0).is_empty());
         assert!(o.transform_pbgra(&src(), -1, 3).is_empty());
