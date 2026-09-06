@@ -96,6 +96,12 @@ impl PreviewController {
             // 残すと、開き直したときに同じ対象として弾かれて投入し直されず、選択が動くまで
             // 「読み込み中」のまま固まる。
             state.ui.layout_state.preview_shown = None;
+            // 検索の照合表も手放す（#2002）。**閉じるのは `set_content` を通らない**ので、
+            // ここで落とさないと `Esc` を押さずに `F3` で閉じた場合に表が残り続ける
+            // （8MiB の本文なら 64MB。次に開いて内容が入るまで解放されない）。
+            if let Some(host) = state.ui.ui_components.preview_host.as_mut() {
+                host.release_search_index();
+            }
         }
         Self::relayout(state, window);
         if now_on {
@@ -516,8 +522,9 @@ impl PreviewController {
         // テキストだけは別扱いにする。復号元のバイト列を憶えておき、文字コードの指定（#1361）で
         // 読み直さずに復号し直せるようにするため。
         if let PreviewResult::Text(text) = payload.result {
-            // 全文読み込み（#2002）が預けた指定。**取り出しは `preview_encoding_override` を
-            // 消す前に**——両方 `layout_state` にあるので、順が逆だと預けた値を自分で消す。
+            // 全文読み込み（#2002）が預けた指定。`preview_encoding_override` とは別のフィールド
+            // なので、この 2 行に順序の制約は無い（`forget_text_source` が**両方**を消すのとは
+            // 違う）。`take` するのは、一度使った引き継ぎを次の表示へ持ち越さないため。
             let keep = state.ui.layout_state.preview_pending_encoding.take();
             state.ui.layout_state.preview_encoding_override = None;
             state.ui.layout_state.preview_text_source = Some(PreviewTextSource {
@@ -777,9 +784,19 @@ impl PreviewController {
         let encoding = text.encoding;
         let body = Self::text_body(text, Self::can_load_more(state));
         // 本文を EDIT へ載せる費用は UI スレッドで約 93 ms/MiB（#2002 の実測）。既定の 256KiB
-        // なら 32 ms で気付かないが、全文読み込み後は 1 秒近く固まる。**既定の上限を超えた
-        // ときだけ**砂時計を出す（毎回出すと選択を動かすたびにカーソルが点滅する）。
-        let _wait = (body.len() > TEXT_PREVIEW_LIMIT_BYTES).then(WaitCursor::show);
+        // なら 32 ms で気付かないが、全文読み込み後は 1 秒近く固まる。**全文読み込みのときだけ**
+        // 砂時計を出す（毎回出すと選択を動かすたびにカーソルが点滅する）。
+        //
+        // 判断の材料は**投入した要求の上限**で、本文の長さではない。長さで測ると、注記のぶんと
+        // 復号でバイト数が膨らむぶん（Shift_JIS は UTF-8 で 1.5 倍前後）で既定の上限を
+        // 普通に超え、避けたかった「選択のたびの点滅」がそのまま起きる。
+        let full_load = state
+            .ui
+            .layout_state
+            .preview_request
+            .as_ref()
+            .is_some_and(|r| r.text_limit > TEXT_PREVIEW_LIMIT_BYTES);
+        let _wait = full_load.then(WaitCursor::show);
         if let Some(host) = state.ui.ui_components.preview_host.as_mut() {
             host.set_content(PreviewContent::Text(body));
             host.upsert_detail_row(
@@ -1359,6 +1376,60 @@ mod tests {
         assert_eq!(
             state.ui.layout_state.preview_encoding_override, None,
             "表示対象が変わったら文字コードの手動指定は解除されること（#1361）"
+        );
+    }
+
+    /// **選択由来の投入は既定の上限で読む**（#2002）。
+    ///
+    /// ここがこの機能の存在理由そのものである。本文を EDIT へ載せる費用は UI スレッドで
+    /// 約 93 ms/MiB（実測）あり、この経路は**選択を 1 つ動かすたびに**通る——`show_file` が
+    /// 積む上限を全文側へ書き換えると、一覧を矢印で流すだけで毎回 0.7 秒止まる。定数を
+    /// 差し替えても他のテストは 1 つも赤くならないので、ここで名指しで固定する。
+    #[test]
+    fn a_selection_driven_preview_reads_only_the_default_limit() {
+        let mut state = state_with_preview_open();
+
+        navigate(&mut state, vec![mk_item("x.txt")], "x.txt");
+
+        assert_eq!(
+            request_limit(&state),
+            Some(TEXT_PREVIEW_LIMIT_BYTES),
+            "選択で投入する要求は既定の上限で読むこと"
+        );
+    }
+
+    /// 全文を読み込んだあと別のファイルへ移ると、既定の上限へ戻る（#2002）。
+    ///
+    /// 戻らないと「一度でも全文を読んだら、以後どのファイルも全文で読む」になり、上を
+    /// 固定した意味が無くなる。
+    #[test]
+    fn moving_on_after_a_full_load_goes_back_to_the_default_limit() {
+        let mut state = state_with_preview_open();
+        navigate(
+            &mut state,
+            vec![mk_item("x.txt"), mk_item("big.log")],
+            "big.log",
+        );
+        // 全文読み込みの前提（打ち切られたテキストを映している）を作る。
+        state.ui.layout_state.preview_text_source = Some(PreviewTextSource {
+            raw: std::sync::Arc::from(&b"abc"[..]),
+            truncated: true,
+            encoding: TextEncoding::Utf8,
+            detected: TextEncoding::Utf8,
+        });
+        PreviewController::load_full_text(&mut state);
+        assert_eq!(request_limit(&state), Some(TEXT_PREVIEW_FULL_LIMIT_BYTES));
+
+        navigate(
+            &mut state,
+            vec![mk_item("x.txt"), mk_item("big.log")],
+            "x.txt",
+        );
+
+        assert_eq!(
+            request_limit(&state),
+            Some(TEXT_PREVIEW_LIMIT_BYTES),
+            "次のファイルは既定の上限に戻ること"
         );
     }
 

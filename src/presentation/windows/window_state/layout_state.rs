@@ -113,7 +113,9 @@ pub enum PreviewShown {
 /// 再デコード用に保持するテキストプレビューの素材（#1361）。
 #[derive(Clone)]
 pub struct PreviewTextSource {
-    /// 読み取った先頭プレフィックス（高々 `TEXT_PREVIEW_LIMIT_BYTES`）。
+    /// 読み取った先頭プレフィックス（高々 `PreviewRequest::text_limit`——通常は
+    /// `TEXT_PREVIEW_LIMIT_BYTES` の 256KiB、全文読み込み（#2002）のあとは最大 8MiB）。
+    /// 文字コードの再指定はこれを丸ごと復号し直すので、全文を読んだ後はその費用も 32 倍になる。
     pub raw: std::sync::Arc<[u8]>,
     /// 上限で切り詰めたか。復号の終端処理と「…（以下省略）」の表示に効く。
     pub truncated: bool,

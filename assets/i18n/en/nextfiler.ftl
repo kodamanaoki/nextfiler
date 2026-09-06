@@ -78,7 +78,7 @@ open-with-truncated = { $count } more not shown
 # Pattern mark presets (#1487)
 mark-preset-truncated = { $count } more not shown
 toast-preview-encoding-unavailable = A text encoding can only be picked while text is shown
-toast-preview-load-full-unavailable = There is nothing more to load unless the text is cut short
+toast-preview-load-full-unavailable = There is more to load only while the preview shows text that was cut short
 toast-preview-load-full-limit = This file is too large to show any further in the preview
 toast-archive-encoding-no-target = Select one archive, or run this inside an archive
 toast-archive-encoding-unsupported = This format stores the encoding of its file names

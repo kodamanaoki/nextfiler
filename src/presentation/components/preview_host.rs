@@ -315,9 +315,10 @@ struct HostState {
     find: Option<FindBar>,
     /// 検索用に開いた本文の表（#2002）。**帯を開いている間だけ持つ。**
     ///
-    /// 表は本文の約 6.5 倍のメモリを食う（`search` モジュール冒頭）ので、全文を読み込んだ
-    /// 8MiB の本文なら 50MiB を超える。検索していない間まで抱えないよう、開くときに組み、
-    /// 閉じるときと内容が変わるときに捨てる。
+    /// 表は本文 1 文字あたり 8 バイト（`char` 4B + `u32` 4B）を食うので、1 バイト文字ばかりの
+    /// 本文では素の 8 倍になる——全文を読み込んだ 8MiB のログなら 64MB。検索していない間まで
+    /// 抱えないよう、開くとき（`open_find`）に組み、閉じるとき（`close_find`）・内容が変わる
+    /// とき（`set_content`）・**ペインを閉じるとき**（`release_search_index`）に捨てる。
     find_index: Option<search::BodyIndex>,
     /// 子コントロールの背景ブラシ（`WM_CTLCOLOR*` が返す）。配色差し替えで作り直す。
     field_brush: BgBrush,
@@ -691,6 +692,22 @@ impl PreviewHost {
                 let _ = SetFocus(Some(self.hwnd));
             }
             let _ = InvalidateRect(Some(self.hwnd), None, true);
+        }
+    }
+
+    /// 検索の照合表（#2002）を手放す。表示中の内容には触れない。
+    ///
+    /// 表は本文の最大 8 倍のメモリを持つ（1 バイト文字の本文で `char` 4B + `u32` 4B）。
+    /// 通常は帯を閉じるとき（`close_find`）と内容が変わるとき（`set_content`）に落ちるが、
+    /// **ペインを閉じる経路はそのどちらも通らない**ので、そこから明示的に呼ぶための入口。
+    /// 次に必要になれば `open_find` が組み直す。
+    pub fn release_search_index(&mut self) {
+        if self.state.is_null() {
+            return;
+        }
+        // SAFETY: set_content と同じ（UI スレッド上で WM_PAINT と直列）。
+        unsafe {
+            (*self.state).find_index = None;
         }
     }
 
@@ -1798,8 +1815,10 @@ unsafe fn find_step(hwnd: HWND, step: FindStep) {
     if !state.find.as_ref().is_some_and(|f| f.is_open()) {
         return;
     }
-    // 表が無ければここで組む。`open_find` が組んでいるので通常は組み直さないが、
-    // **本文が入れ替わった直後の `Requery` はここへ来る**（`set_content` が表を捨てるため）。
+    // 表が無ければ組む——ただし**現状ここは通らない**。`open_find` が開くときに必ず組み、
+    // `set_content` は表を捨てるのと帯を閉じるのを対で行うので、「開いている ⇒ 表がある」が
+    // 保たれている。残してあるのはその不変条件が破れたときの保険で、無いと表が `None` の
+    // まま `find_step` が黙って何もしない（検索が反応しない、として現れる）。
     ensure_find_index(state);
     {
         // 本文の表（`find_index`）と検索状態（`find`）と EDIT（`text_body`）を同時に触るので、

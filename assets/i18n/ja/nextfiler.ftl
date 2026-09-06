@@ -78,7 +78,7 @@ open-with-truncated = ほか { $count } 件は表示していません
 # パターンマークのプリセット（#1487）
 mark-preset-truncated = ほか { $count } 件は表示していません
 toast-preview-encoding-unavailable = 文字コードを指定できるのはテキストを表示しているときだけです
-toast-preview-load-full-unavailable = 続きを読み込めるのは、本文が途中で省略されているときだけです
+toast-preview-load-full-unavailable = 続きを読み込めるのは、プレビューにテキストを途中まで表示しているときだけです
 toast-preview-load-full-limit = このファイルは大きすぎるため、これ以上はプレビューに表示できません
 toast-archive-encoding-no-target = 書庫を 1 つ選ぶか、書庫の中で実行してください
 toast-archive-encoding-unsupported = この形式はファイル名の文字コードを書庫の中に持っています

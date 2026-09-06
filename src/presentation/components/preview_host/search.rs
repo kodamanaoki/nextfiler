@@ -17,8 +17,9 @@
 //! 効いてくる——実測で **8MiB の本文なら組み直しに 59 ms、走査だけなら 8.4 ms**（release）。
 //! そこで表は本文が変わったときだけ組み、語の変更では走査（[`BodyIndex::find`]）だけを回す。
 //!
-//! 表は本文の約 6.5 倍のメモリを持つ（`char` と `u32` で 1 文字あたり 8 バイト）ので、
-//! **常駐させず、検索バーを開いている間だけ持つ**（呼び出し側の責任）。
+//! 表は本文 1 文字あたり 8 バイト（`char` 4B + `u32` 4B）を持つ。1 バイト文字ばかりの本文なら
+//! 素の 8 倍、日本語の UTF-8（1 文字 3 バイト）でも 2.7 倍になるので、**常駐させず、検索バーを
+//! 開いている間だけ持つ**（呼び出し側の責任）。
 //!
 //! [`TEXT_PREVIEW_FULL_LIMIT_BYTES`]: crate::application::preview::TEXT_PREVIEW_FULL_LIMIT_BYTES
 //!
@@ -107,10 +108,12 @@ impl BodyIndex {
 
 /// `haystack` の中から `needle` に一致する箇所を先頭から順に返す（大文字小文字は無視）。
 ///
-/// 表を持たずに 1 回だけ探す形。**本文が変わらないまま何度も探す経路では使わないこと**——
-/// 呼ぶたびに [`BodyIndex::build`] ぶんの費用を払う（#2002 の実測で 8MiB なら 59 ms）。
-/// 実行時の検索は [`BodyIndex`] を持ち回る。
-pub fn find_matches(haystack: &str, needle: &str) -> Vec<TextMatch> {
+/// 表を持たずに 1 回だけ探す形。**製品側からは使わない**（`#[cfg(test)]`）——呼ぶたびに
+/// [`BodyIndex::build`] ぶんの費用を払うので、実行時の検索は [`BodyIndex`] を持ち回る
+/// （#2002 の実測で 8MiB なら 59 ms 対 8.4 ms）。ここに残しているのは
+/// 「表を使い回しても結果が変わらない」を測るときの**対照**としてである。
+#[cfg(test)]
+fn find_matches(haystack: &str, needle: &str) -> Vec<TextMatch> {
     if needle.is_empty() {
         return Vec::new();
     }
