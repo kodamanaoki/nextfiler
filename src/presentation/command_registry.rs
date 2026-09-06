@@ -2662,6 +2662,23 @@ pub const COMMANDS: &[Command] = &[
         enabled: always,
         checked: None,
     },
+    // プレビュー本文の続きを読み込む（#2002）。「テキストを表示していない」「もう打ち切られて
+    // いない」はコントローラー側がトーストで返す（#1361 と同じ扱い）——有効条件へ入れると
+    // `CommandContext` がプレビューの内部状態（復号元と打ち切りフラグ）を抱えることになる。
+    Command {
+        id: menu::IDM_PREVIEW_LOAD_FULL,
+        name: "preview-load-full",
+        name_key: "cmd-preview-load-full",
+        menu_key: Some("menu-preview-load-full"),
+        glyph: None,
+        accel_key: None,
+        aliases: &["load-full-text", "preview-full"],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::View,
+        enabled: always,
+        checked: None,
+    },
     // 書庫のファイル名エンコーディング指定（#1502）。プレビュー側（#1361）と同じく、ここで開く
     // のはポップアップだけなので常に有効にし、「対象の書庫が無い」「その形式はコードページを
     // 使わない」はコントローラー側がトーストで返す。有効条件へ入れると `CommandContext` が

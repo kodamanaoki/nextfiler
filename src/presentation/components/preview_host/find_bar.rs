@@ -11,8 +11,12 @@
 //! こうすると窓を作らずに巡回と件数の表を固定できる（一致の探索そのものは [`super::search`] の
 //! 純関数）。[`FindBar`] はその上に「入力欄の EDIT から語を読んで渡す」だけを重ねた薄い層で、
 //! 判断は 1 つも持たない。
+//!
+//! 受け取る本文が `&str` ではなく [`BodyIndex`] なのは #2002 から。本文が MiB 級になりうる
+//! ようになり、打鍵のたびに本文を開き直すと打鍵そのものが引っかかるため、**開いた表を
+//! 呼び出し側（[`super::HostState`]）が持ち回る**形にしてある。
 
-use super::search::{self, TextMatch};
+use super::search::{self, BodyIndex, TextMatch};
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::HFONT;
 use windows::Win32::UI::Controls::{EM_SETCUEBANNER, EM_SETSEL, SetWindowTheme};
@@ -62,8 +66,8 @@ impl FindState {
     /// 語が変わったときの再照合。`caret` 以降で最初の候補を選ぶ（インクリメンタル検索）。
     ///
     /// 語を 1 文字足すたびに先頭へ戻るのではなく、いま見ている位置から前へ進む形にする。
-    pub fn recompute(&mut self, body: &str, query: &str, caret: u32) {
-        self.matches = search::find_matches(body, query);
+    pub fn recompute(&mut self, body: &BodyIndex, query: &str, caret: u32) {
+        self.matches = body.find(query);
         self.current = search::next_index(&self.matches, caret);
     }
 
@@ -262,13 +266,13 @@ impl FindBar {
     }
 
     /// 入力欄の語で照合し直す。
-    pub fn recompute(&mut self, body: &str, caret: u32) {
+    pub fn recompute(&mut self, body: &BodyIndex, caret: u32) {
         let query = self.query();
         self.state.recompute(body, &query, caret);
     }
 
     /// 次の候補へ。まだ照合していなければ先に照合する。
-    pub fn go_next(&mut self, body: &str, caret: u32) -> Option<TextMatch> {
+    pub fn go_next(&mut self, body: &BodyIndex, caret: u32) -> Option<TextMatch> {
         if self.state.matches.is_empty() {
             self.recompute(body, caret);
         }
@@ -276,7 +280,7 @@ impl FindBar {
     }
 
     /// 前の候補へ。
-    pub fn go_prev(&mut self, body: &str, caret: u32) -> Option<TextMatch> {
+    pub fn go_prev(&mut self, body: &BodyIndex, caret: u32) -> Option<TextMatch> {
         if self.state.matches.is_empty() {
             self.recompute(body, caret);
         }
@@ -302,7 +306,7 @@ mod tests {
 
     fn seeded(query: &str, caret: u32) -> FindState {
         let mut s = FindState::default();
-        s.recompute(BODY, query, caret);
+        s.recompute(&BodyIndex::build(BODY), query, caret);
         s
     }
 
@@ -369,13 +373,15 @@ mod tests {
     #[test]
     fn extending_the_query_keeps_looking_forward_from_the_caret() {
         let mut s = FindState::default();
-        s.recompute(BODY, "b", 0);
+        // **表は 1 つを使い回す**（#2002）。打鍵のたびに組み直さないのが実行時の形。
+        let index = BodyIndex::build(BODY);
+        s.recompute(&index, "b", 0);
         assert_eq!(s.current_match().map(|m| m.start), Some(4), "bar");
         // 4 文字目から探し直すと、同じ位置の候補に留まる。
-        s.recompute(BODY, "ba", 4);
+        s.recompute(&index, "ba", 4);
         assert_eq!(s.current_match().map(|m| m.start), Some(4));
         // さらに絞ると次の候補（baz）へ。
-        s.recompute(BODY, "baz", 5);
+        s.recompute(&index, "baz", 5);
         assert_eq!(s.current_match().map(|m| m.start), Some(12));
     }
 }

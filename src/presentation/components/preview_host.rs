@@ -313,6 +313,12 @@ struct HostState {
     text_body: Option<TextBody>,
     /// 本文内検索の帯（#1362）。生成に失敗した場合のみ `None`。
     find: Option<FindBar>,
+    /// 検索用に開いた本文の表（#2002）。**帯を開いている間だけ持つ。**
+    ///
+    /// 表は本文の約 6.5 倍のメモリを食う（`search` モジュール冒頭）ので、全文を読み込んだ
+    /// 8MiB の本文なら 50MiB を超える。検索していない間まで抱えないよう、開くときに組み、
+    /// 閉じるときと内容が変わるときに捨てる。
+    find_index: Option<search::BodyIndex>,
     /// 子コントロールの背景ブラシ（`WM_CTLCOLOR*` が返す）。配色差し替えで作り直す。
     field_brush: BgBrush,
     /// 画像の倍率とパン（#1362）。内容の差し替えごとにフィットへ戻す。
@@ -366,6 +372,7 @@ impl PreviewHost {
             // 子は `WM_NCCREATE` の後（＝ホストの HWND が確定してから）作るので、ここでは空で置く。
             text_body: None,
             find: None,
+            find_index: None,
             field_brush: BgBrush::new(colors.bg),
             image: ImageView::new(),
             pan_anchor: None,
@@ -615,6 +622,12 @@ impl PreviewHost {
             state.active_handler = None;
             // 別のファイルを映すので、前の内容に対する操作の状態は持ち越さない（#1362）。
             // 画像はフィットへ、検索は閉じて語も捨てる。
+            //
+            // **照合用の表も必ずここで捨てる**（#2002）。本文が入れ替わったのに前の本文の表が
+            // 残っていると、検索が「いま映っていない文字列」の位置を返し、選択がまるで別の
+            // 場所に付く。捨てる先は下の `find.close()` でも同じだが、内容の差し替えは帯を
+            // 開いていなくても起きるのでここでも落とす。
+            state.find_index = None;
             state.image.reset();
             state.pan_anchor = None;
             // **閉じる帯にフォーカスがあったかを憶えておく。** 隠したウィンドウはフォーカスを
@@ -999,22 +1012,27 @@ unsafe extern "system" fn preview_wnd_proc(
                 LRESULT(0)
             }
             WM_CONTEXTMENU => {
-                // テキストを表示しているときだけ「文字コードを指定して再表示」（#1361）へ繋ぐ。
-                // 画像や IPreviewHandler の表示中に文字コードのメニューが出ても選べる操作が無い。
+                // テキストを表示しているときだけ本文のメニュー（#2002）へ繋ぐ。画像や
+                // IPreviewHandler の表示中に出しても、載る項目が 1 つも選べない。
                 //
-                // ホストは `WindowState` を持たないので、実処理はメインウィンドウのコマンド経路へ
-                // 委ねる。右ペインのホストはメインウィンドウの直接の子なので `GA_ROOT` でも足りるが、
+                // ホストは `WindowState` を持たないので、実処理はメインウィンドウへ委ねる。
+                // **`WM_COMMAND` ではなく `AppMessage` を投函する**——これはコマンドではなく
+                // 「押した位置で組む右クリックメニュー」で、コマンド id を 1 つ起こすと
+                // コマンドパレットにも「プレビューの右クリックメニューを開く」が並んでしまう。
+                //
+                // 右ペインのホストはメインウィンドウの直接の子なので `GA_ROOT` でも足りるが、
                 // オーナー付きポップアップへ埋め込まれても着けるよう `GA_ROOTOWNER` で辿る
                 // （#1531 まで Quick Look がその形で、親だけを辿るとメインウィンドウに着かなかった）。
                 let state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const HostState;
                 if !state_ptr.is_null() && (*state_ptr).shows_text() {
                     let target = GetAncestor(hwnd, GA_ROOTOWNER);
                     if !target.0.is_null() {
-                        let _ = PostMessageW(
-                            Some(target),
-                            WM_COMMAND,
-                            WPARAM(crate::presentation::components::menu::IDM_PREVIEW_ENCODING),
-                            LPARAM(0),
+                        use crate::presentation::windows::main_window::app_message::{
+                            AppMessage, PopupMenuKind, post_app_message,
+                        };
+                        post_app_message(
+                            target,
+                            AppMessage::ShowPopupMenu(PopupMenuKind::PreviewContext),
                         );
                     }
                 }
@@ -1703,10 +1721,15 @@ unsafe fn open_find(hwnd: HWND) {
     if !state.shows_text() {
         return;
     }
-    let Some(find) = state.find.as_mut() else {
+    if state.find.is_none() {
         return;
-    };
-    find.open();
+    }
+    // 照合用の表をここで組む（#2002）。本文の長さに比例する費用（実測 7.4 ms/MiB）を
+    // **開くときの 1 回だけ**払い、以後の打鍵は走査だけにする。
+    ensure_find_index(state);
+    if let Some(find) = state.find.as_mut() {
+        find.open();
+    }
     unsafe {
         // 帯のぶん内容領域が縮むので、本文の EDIT も含めて配置し直してから塗り直す。
         // **フォーカスを移すのは配置の後**——開いた直後の入力欄はまだ 0×0 で、先に移すと
@@ -1718,6 +1741,20 @@ unsafe fn open_find(hwnd: HWND) {
         let _ = InvalidateRect(Some(hwnd), None, true);
         // 前回の語が残っていれば、開いた時点で候補を出しておく。
         find_step(hwnd, FindStep::Requery);
+    }
+}
+
+/// 照合用の表（[`search::BodyIndex`]）が無ければ、いま映している本文から組む（#2002）。
+///
+/// **組む元は `PreviewContent::Text` が持つ正規化済みの本文そのもの**でなければならない。
+/// `set_content` が EDIT へ流し込んだ文字列と同じ 1 本で、ここを別の文字列から組むと
+/// 選択が本文の別の場所に付く（#1362 の規約）。テキスト以外を映しているときは組まない。
+fn ensure_find_index(state: &mut HostState) {
+    if state.find_index.is_some() {
+        return;
+    }
+    if let PreviewContent::Text(body) = &state.content {
+        state.find_index = Some(search::BodyIndex::build(body));
     }
 }
 
@@ -1734,6 +1771,9 @@ unsafe fn close_find(hwnd: HWND) {
         // 開いていない `Esc` は握り潰さない（呼び出し側が一覧へ戻すなどの判断をする）。
         _ => return,
     }
+    // 表は帯を開いている間だけ持つ（#2002）。全文を読み込んだ本文だと 50MiB を超えるので、
+    // 閉じたら手放す。
+    state.find_index = None;
     // 閉じた帯に取り残されないよう本文へ戻す。
     if let Some(body) = state.text_body.as_ref() {
         body.set_focus();
@@ -1752,25 +1792,31 @@ unsafe fn find_step(hwnd: HWND, step: FindStep) {
     let Some(state) = (unsafe { state_of(hwnd) }) else {
         return;
     };
+    // **開いていなければ何もしない。ここは表を組む前**（#2002）。`EN_CHANGE` は
+    // `FindBar::close` の `SetWindowTextW`（語の消去）からも飛ぶので、順を逆にすると
+    // 「閉じた直後に本文ぶんの表を組んで、すぐ捨てる」が毎回入る（8MiB の本文で 59 ms）。
+    if !state.find.as_ref().is_some_and(|f| f.is_open()) {
+        return;
+    }
+    // 表が無ければここで組む。`open_find` が組んでいるので通常は組み直さないが、
+    // **本文が入れ替わった直後の `Requery` はここへ来る**（`set_content` が表を捨てるため）。
+    ensure_find_index(state);
     {
-        // 本文（`content`）と検索状態（`find`）と EDIT（`text_body`）を同時に触るので、
+        // 本文の表（`find_index`）と検索状態（`find`）と EDIT（`text_body`）を同時に触るので、
         // フィールドごとに分けて借りる。
         let HostState {
-            content,
+            find_index,
             find,
             text_body,
             ..
         } = &mut *state;
-        let body = match content {
-            PreviewContent::Text(body) => body.as_str(),
-            _ => return,
+        let Some(body) = find_index.as_ref() else {
+            return;
         };
+        // 開いていることは上で確かめてある。
         let Some(find) = find.as_mut() else {
             return;
         };
-        if !find.is_open() {
-            return;
-        }
         let (sel_start, sel_end) = text_body.as_ref().map(|b| b.selection()).unwrap_or((0, 0));
         let found = match step {
             // 語を伸ばしている間は同じ候補に留まりたいので、選択の**開始**から探す。

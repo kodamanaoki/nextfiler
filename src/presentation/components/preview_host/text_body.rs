@@ -33,13 +33,17 @@ const BODY_SUBCLASS_ID: usize = 1;
 
 /// EDIT が一度に抱えられる文字数の上限。
 ///
-/// 本文は [`TEXT_PREVIEW_LIMIT_BYTES`] で頭打ちだが、そこはバイト数で、UTF-16 の文字数とは
-/// 一致しない（1 バイト文字ばかりのファイルが最大長になったときが最悪）。上限まで読んだ本文に
-/// 「以下省略」の注記も付くので、素の上限より十分大きい値を明示しておく。既定のままだと
-/// OS のバージョンによって切り詰められる。
+/// 本文は [`TEXT_PREVIEW_FULL_LIMIT_BYTES`]（全文読み込み, #2002）で頭打ちだが、そこはバイト数
+/// で、UTF-16 の文字数とは一致しない（1 バイト文字ばかりのファイルが最大長になったときが最悪
+/// で、8MiB のバイト列が 8Mi 文字になる）。上限まで読んだ本文に「以下省略」の注記も付き、
+/// さらに [`to_edit_text`] が改行を `\r\n` へ揃えるぶんも増えるので、素の上限の 2 倍を
+/// 明示しておく。既定のままだと OS のバージョンによって切り詰められる。
 ///
-/// [`TEXT_PREVIEW_LIMIT_BYTES`]: crate::application::preview::TEXT_PREVIEW_LIMIT_BYTES
-const TEXT_LIMIT_CHARS: usize = 4 * 1024 * 1024;
+/// **ここが本文より小さいと、載らなかった範囲へ検索が一致を返す**（EDIT に無い場所を
+/// `EM_SETSEL` で指すことになる）。全文の上限を上げるならここも一緒に上げること。
+///
+/// [`TEXT_PREVIEW_FULL_LIMIT_BYTES`]: crate::application::preview::TEXT_PREVIEW_FULL_LIMIT_BYTES
+const TEXT_LIMIT_CHARS: usize = 16 * 1024 * 1024;
 
 /// 本文を載せる読み取り専用の EDIT。
 pub struct TextBody {

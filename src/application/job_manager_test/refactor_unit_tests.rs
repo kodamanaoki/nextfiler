@@ -698,6 +698,7 @@ fn make_preview_request() -> crate::application::preview::PreviewRequest {
         file_type: crate::domain::file_system::FileType::File,
         size: 2,
         is_virtual: false,
+        text_limit: crate::application::preview::TEXT_PREVIEW_LIMIT_BYTES,
     }
 }
 

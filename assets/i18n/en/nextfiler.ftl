@@ -78,6 +78,8 @@ open-with-truncated = { $count } more not shown
 # Pattern mark presets (#1487)
 mark-preset-truncated = { $count } more not shown
 toast-preview-encoding-unavailable = A text encoding can only be picked while text is shown
+toast-preview-load-full-unavailable = There is nothing more to load unless the text is cut short
+toast-preview-load-full-limit = This file is too large to show any further in the preview
 toast-archive-encoding-no-target = Select one archive, or run this inside an archive
 toast-archive-encoding-unsupported = This format stores the encoding of its file names
 toast-archive-encoding-applied = Archive file names now read as { $encoding }
@@ -172,6 +174,7 @@ menu-view-col-autofit = Size This Column to Fit(&F)
 menu-view-col-autofit-all = Size All Columns to Fit(&A)
 menu-view-preview = Preview Pane(&P)
 menu-preview-encoding = Reopen with Encoding(&C)…
+menu-preview-load-full = Load the Whole Text(&W)
 menu-archive-encoding = Archive File Name Encoding(&Z)…
 menu-view-refresh-context = Refresh(&E)
 menu-tools = Tools(&T)
@@ -323,6 +326,7 @@ cmd-view-group-size = Group by Size
 cmd-view-show-hidden = Toggle Hidden Files
 cmd-view-preview = Toggle Preview Pane
 cmd-preview-encoding = Pick Preview Text Encoding
+cmd-preview-load-full = Load the Whole Preview Text
 cmd-archive-encoding = Pick Archive File Name Encoding
 cmd-view-reset-props = Reset View Settings for This Folder
 # ビュー内プレースホルダー（#897）
@@ -333,7 +337,8 @@ placeholder-no-search-results = No items match your search
 placeholder-listing-error = Couldn't list this folder: { $reason }
 # プレビューペイン（#795）
 preview-loading = Loading…
-preview-truncated = …(truncated)
+preview-truncated = …(truncated — right-click and choose “Load the Whole Text” to see the rest)
+preview-truncated-full = …(truncated — this file is too large to show any further in the preview; open it in the viewer (V) for the whole text)
 preview-meta-unsupported = This format can't be previewed
 preview-meta-too-large = File too large to preview
 preview-meta-failed = Couldn't generate a preview

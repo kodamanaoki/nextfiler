@@ -429,6 +429,13 @@ pub enum TabMenuAction {
 pub enum PopupMenuKind {
     /// プレビュー中のテキストの文字コード指定（#1361）。
     PreviewEncoding,
+    /// プレビュー本文の右クリックメニュー（#2002）。「本文をすべて読み込む」と、
+    /// 従来からの [`Self::PreviewEncoding`] をサブメニューとして提げたもの。
+    ///
+    /// **`PreviewEncoding` を置き換えるのではなく別の入口にしてある。** あちらはコマンド
+    /// （`preview-encoding`）やメニューバーからも開かれ、そこから開くときに「本文をすべて
+    /// 読み込む」が同居しているのは筋が通らない。
+    PreviewContext,
     /// 書庫のファイル名エンコーディング指定（#1502）。
     ArchiveEncoding,
     /// ユーザー定義外部コマンドのランチャー（#867）。

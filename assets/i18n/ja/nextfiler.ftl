@@ -78,6 +78,8 @@ open-with-truncated = ほか { $count } 件は表示していません
 # パターンマークのプリセット（#1487）
 mark-preset-truncated = ほか { $count } 件は表示していません
 toast-preview-encoding-unavailable = 文字コードを指定できるのはテキストを表示しているときだけです
+toast-preview-load-full-unavailable = 続きを読み込めるのは、本文が途中で省略されているときだけです
+toast-preview-load-full-limit = このファイルは大きすぎるため、これ以上はプレビューに表示できません
 toast-archive-encoding-no-target = 書庫を 1 つ選ぶか、書庫の中で実行してください
 toast-archive-encoding-unsupported = この形式はファイル名の文字コードを書庫の中に持っています
 toast-archive-encoding-applied = 書庫の文字コードを { $encoding } にしました
@@ -171,6 +173,7 @@ menu-view-col-autofit = この列の幅を内容に合わせる(&F)
 menu-view-col-autofit-all = すべての列の幅を内容に合わせる(&A)
 menu-view-preview = プレビュー(&P)
 menu-preview-encoding = 文字コードを指定して再表示(&C)…
+menu-preview-load-full = 本文をすべて読み込む(&W)
 menu-archive-encoding = 書庫の文字コードを指定(&Z)…
 menu-view-refresh-context = 最新の情報に更新(&E)
 menu-tools = ツール(&T)
@@ -320,6 +323,7 @@ cmd-view-group-size = サイズでグループ化
 cmd-view-show-hidden = 隠しファイルの表示切替
 cmd-view-preview = プレビューの表示切替
 cmd-preview-encoding = プレビューの文字コードを指定
+cmd-preview-load-full = プレビュー本文をすべて読み込む
 cmd-archive-encoding = 書庫のファイル名の文字コードを指定
 cmd-view-reset-props = このフォルダーの表示設定を既定に戻す
 # ビュー内プレースホルダー（#897）
@@ -330,7 +334,8 @@ placeholder-no-search-results = 検索条件に一致する項目はありませ
 placeholder-listing-error = 一覧を取得できませんでした: { $reason }
 # プレビューペイン（#795）
 preview-loading = 読み込み中…
-preview-truncated = …（以下省略）
+preview-truncated = …（以下省略。右クリックの「本文をすべて読み込む」で続きを表示します）
+preview-truncated-full = …（以下省略。ファイルが大きすぎるため、これ以上はプレビューに表示できません。全文はビューアー（V）で開いてください）
 preview-meta-unsupported = この形式はプレビューに対応していません
 preview-meta-too-large = ファイルが大きいためプレビューを省略しました
 preview-meta-failed = プレビューを生成できませんでした

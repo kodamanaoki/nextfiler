@@ -549,6 +549,7 @@ pub unsafe fn handle(
                 use crate::presentation::windows::main_window::app_message::PopupMenuKind;
                 match kind {
                     PopupMenuKind::PreviewEncoding => PreviewController::open_encoding_menu(hwnd),
+                    PopupMenuKind::PreviewContext => PreviewController::open_context_menu(hwnd),
                     PopupMenuKind::ArchiveEncoding => {
                         crate::presentation::windows::window_state::ArchiveEncodingController::open_menu(hwnd)
                     }
