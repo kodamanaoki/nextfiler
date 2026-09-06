@@ -645,6 +645,15 @@ impl PreviewHost {
         }
     }
 
+    /// 画像を映しているか（#1488）。右クリックメニューの枝分かれに使う。
+    pub fn shows_image(&self) -> bool {
+        if self.state.is_null() {
+            return false;
+        }
+        // SAFETY: `body_key_state` と同じ（UI スレッド上でのみ）。
+        unsafe { (*self.state).shows_image() }
+    }
+
     /// 画像の向き・倍率を変える（#1488）。コマンド側（`PreviewController`）の入口。
     ///
     /// 戻り値は「適用したか」で、画像を映していなければ `false`。キー側は

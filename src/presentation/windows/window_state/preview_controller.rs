@@ -27,7 +27,7 @@ use crate::domain::file_system::FileItem;
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::components::menu;
 use crate::presentation::components::preview_host::{
-    PreviewColors, PreviewContent, PreviewDetails, PreviewHost,
+    ImageOp, PreviewColors, PreviewContent, PreviewDetails, PreviewHost,
 };
 use crate::presentation::utils::format_size;
 use crate::presentation::windows::window_state::WindowState;
@@ -601,7 +601,7 @@ impl PreviewController {
                     Some(PopupRequest::new(builder, window, anchor).with_data(opened_at))
                 },
                 |state, cmd, opened_at| {
-                    Self::apply_preview_menu_choice(state, cmd, opened_at);
+                    Self::apply_preview_menu_choice(state, window, cmd, opened_at);
                     || {}
                 },
             );
@@ -628,6 +628,7 @@ impl PreviewController {
     /// ため（ポップアップの中に書くと、経路ごと再現しないと 1 行も実行されない）。
     fn apply_preview_menu_choice(
         state: &mut WindowState,
+        window: HWND,
         cmd: usize,
         opened_at: crate::application::preview::PreviewTarget,
     ) {
@@ -636,10 +637,91 @@ impl PreviewController {
         }
         if cmd == menu::IDM_PREVIEW_LOAD_FULL {
             Self::load_full_text(state);
+        } else if cmd == menu::IDM_PREVIEW_COPY_IMAGE {
+            Self::copy_image(state, window);
+        } else if let Some(op) = Self::image_op_for_command(cmd) {
+            Self::image_op(state, op);
         } else if let Some(choice) =
             menu::encoding_cmd_index(cmd).and_then(Self::encoding_for_index)
         {
             Self::apply_encoding(state, choice);
+        }
+    }
+
+    /// コマンド id を画像操作へ写す（#1488）。知らない id は `None`。
+    ///
+    /// **純関数にしてあるのは、この表が「押した項目と違う操作が走る」ずれの発生源だから。**
+    /// 右回転のつもりが上下反転になる、という壊れ方は実機でしか気づけない（どの項目も
+    /// 「何かは起きる」ので、押して初めて違うと分かる）。
+    fn image_op_for_command(cmd: usize) -> Option<ImageOp> {
+        Some(match cmd {
+            c if c == menu::IDM_PREVIEW_ROTATE_LEFT => ImageOp::RotateLeft,
+            c if c == menu::IDM_PREVIEW_ROTATE_RIGHT => ImageOp::RotateRight,
+            c if c == menu::IDM_PREVIEW_FLIP_HORIZONTAL => ImageOp::FlipHorizontal,
+            c if c == menu::IDM_PREVIEW_FLIP_VERTICAL => ImageOp::FlipVertical,
+            c if c == menu::IDM_PREVIEW_ZOOM_ACTUAL => ImageOp::ActualSize,
+            c if c == menu::IDM_PREVIEW_ZOOM_FIT => ImageOp::Fit,
+            _ => return None,
+        })
+    }
+
+    /// プレビュー中の画像の向き・倍率を変える（#1488）。
+    ///
+    /// 変えるのは**表示だけ**で、ファイルの中身は書き換えない（選択が動けば元の向きへ戻る）。
+    /// 対象が無い（画像を映していない / ペインを閉じている）ときはトーストで返す——#1361・
+    /// #2002 と同じ切り分けで、`CommandContext` にプレビューの内部状態を持ち込まないため
+    /// コマンドの有効条件は常に真にしてある。
+    pub fn image_op(state: &mut WindowState, op: ImageOp) {
+        use crate::presentation::components::toast_notification::ToastOptions;
+
+        let applied = Self::is_active(state)
+            && state
+                .ui
+                .ui_components
+                .preview_host
+                .as_ref()
+                .is_some_and(|host| host.apply_image_op(op));
+        if !applied && let Some(toast) = &mut state.ui.toast_manager {
+            toast.show(ToastOptions::warning(crate::fl!(
+                "toast-preview-image-unavailable"
+            )));
+        }
+    }
+
+    /// プレビュー中の画像を、**見えている向きのまま**クリップボードへコピーする（#1488）。
+    ///
+    /// 回転・反転した後にコピーすると回った絵が載る（元の向きではない）。プレビューで整えて
+    /// から貼る、という流れがこの機能の主な使い道だからで、元の向きが要るなら回転を戻して
+    /// からコピーすればよい。
+    pub fn copy_image(state: &mut WindowState, window: HWND) {
+        use crate::presentation::components::toast_notification::ToastOptions;
+        use crate::presentation::itemviews::clipboard;
+
+        let snapshot = Self::is_active(state)
+            .then(|| {
+                state
+                    .ui
+                    .ui_components
+                    .preview_host
+                    .as_ref()
+                    .and_then(|host| host.image_snapshot())
+            })
+            .flatten();
+        let Some((pixels, width, height)) = snapshot else {
+            if let Some(toast) = &mut state.ui.toast_manager {
+                toast.show(ToastOptions::warning(crate::fl!(
+                    "toast-preview-image-unavailable"
+                )));
+            }
+            return;
+        };
+        let ok = clipboard::set_clipboard_image(window, &pixels, width, height);
+        if let Some(toast) = &mut state.ui.toast_manager {
+            toast.show(if ok {
+                ToastOptions::info(crate::fl!("toast-preview-image-copied"))
+            } else {
+                ToastOptions::warning(crate::fl!("toast-preview-copy-image-failed"))
+            });
         }
     }
 
@@ -655,6 +737,49 @@ impl PreviewController {
             0 => Some(None),
             n => TextEncoding::MENU_CANDIDATES.get(n - 1).copied().map(Some),
         }
+    }
+
+    /// 画像プレビューの右クリックに並べる項目を積む（#1488）。
+    ///
+    /// 並びは「向きを変える 4 つ」「倍率の 2 つ」「コピー」の 3 帯。有効/無効の判定は持たない
+    /// ——ここへ来た時点で画像を映しているので 7 つとも意味があり、実行できない状況（ペインが
+    /// 閉じた・内容が差し替わった）は [`image_op`](Self::image_op) がトーストで返す。
+    ///
+    /// `WindowState` を触らないので、ポップアップの「開く前」の区間から呼べる（#1725）。
+    fn build_image_menu(
+        builder: crate::presentation::components::menu_builder::MenuBuilder,
+    ) -> crate::presentation::components::menu_builder::MenuBuilder {
+        builder
+            .add_item(
+                menu::IDM_PREVIEW_ROTATE_LEFT,
+                &crate::fl!("menu-preview-rotate-left"),
+            )
+            .add_item(
+                menu::IDM_PREVIEW_ROTATE_RIGHT,
+                &crate::fl!("menu-preview-rotate-right"),
+            )
+            .add_item(
+                menu::IDM_PREVIEW_FLIP_HORIZONTAL,
+                &crate::fl!("menu-preview-flip-horizontal"),
+            )
+            .add_item(
+                menu::IDM_PREVIEW_FLIP_VERTICAL,
+                &crate::fl!("menu-preview-flip-vertical"),
+            )
+            .add_separator()
+            .add_item(
+                menu::IDM_PREVIEW_ZOOM_ACTUAL,
+                &crate::fl!("menu-preview-zoom-actual"),
+            )
+            .add_item(
+                menu::IDM_PREVIEW_ZOOM_FIT,
+                &crate::fl!("menu-preview-zoom-fit"),
+            )
+            .add_separator()
+            .add_item(
+                menu::IDM_PREVIEW_COPY_IMAGE,
+                &crate::fl!("menu-preview-copy-image"),
+            )
     }
 
     /// 候補の項目を積む。表示位置は**描画先ホストの左上**にする（コマンドパレットやキーからも
@@ -713,6 +838,32 @@ impl PreviewController {
             popup_host::with_state(
                 window,
                 |state| {
+                    // 画像を映しているなら画像の操作を並べる（#1488）。**開く直前にホストへ
+                    // 訊く**——`WM_CONTEXTMENU` から投函されるまでの間に内容が差し替わりうる
+                    // ので、押した時点の種別を載せて運ぶと食い違う。
+                    let shows_image = Self::is_active(state)
+                        && state
+                            .ui
+                            .ui_components
+                            .preview_host
+                            .as_ref()
+                            .is_some_and(|host| host.shows_image());
+                    if shows_image {
+                        let anchor = Self::popup_anchor(state, window);
+                        let theme = &state.ui.theme_state.theme;
+                        let builder = MenuBuilder::new_popup()
+                            .ok()?
+                            .with_icon_style(MenuIconStyle::from_tokens(
+                                theme.colors(),
+                                theme.scale(16),
+                            ))
+                            .with_style(MenuPopupStyle::from_theme(theme));
+                        let builder = Self::build_image_menu(builder);
+                        let opened_at = state.ui.layout_state.preview_generation;
+                        return Some(
+                            PopupRequest::new(builder, window, anchor).with_data(opened_at),
+                        );
+                    }
                     let source = Self::is_active(state)
                         .then(|| state.ui.layout_state.preview_text_source.clone())
                         .flatten();
@@ -754,7 +905,7 @@ impl PreviewController {
                     Some(PopupRequest::new(builder, window, anchor).with_data(opened_at))
                 },
                 |state, cmd, opened_at| {
-                    Self::apply_preview_menu_choice(state, cmd, opened_at);
+                    Self::apply_preview_menu_choice(state, window, cmd, opened_at);
                     || {}
                 },
             );
@@ -1227,6 +1378,58 @@ mod tests {
         );
     }
 
+    // ─── 画像プレビューの操作（#1488）───────────────────────────────────────
+
+    /// **6 つの id が 6 つの操作へ 1 対 1 で写る。**
+    ///
+    /// 2 つの id が同じ操作を指していても（右回転の行に左回転を書いても）コンパイルは通り、
+    /// メニューも普通に開く。押して初めて「右のつもりが左へ回る」と分かる種類の間違いなので、
+    /// ここで全単射を固定する。
+    #[test]
+    fn each_image_menu_id_maps_to_its_own_operation() {
+        let pairs = [
+            (menu::IDM_PREVIEW_ROTATE_LEFT, ImageOp::RotateLeft),
+            (menu::IDM_PREVIEW_ROTATE_RIGHT, ImageOp::RotateRight),
+            (menu::IDM_PREVIEW_FLIP_HORIZONTAL, ImageOp::FlipHorizontal),
+            (menu::IDM_PREVIEW_FLIP_VERTICAL, ImageOp::FlipVertical),
+            (menu::IDM_PREVIEW_ZOOM_ACTUAL, ImageOp::ActualSize),
+            (menu::IDM_PREVIEW_ZOOM_FIT, ImageOp::Fit),
+        ];
+        for (id, expected) in pairs {
+            assert_eq!(
+                PreviewController::image_op_for_command(id),
+                Some(expected),
+                "id={id}"
+            );
+        }
+        // 写る先が重なっていない（＝2 つの項目が同じ操作になっていない）。
+        let mut ops: Vec<ImageOp> = pairs.iter().map(|(_, op)| *op).collect();
+        let before = ops.len();
+        ops.dedup();
+        assert_eq!(ops.len(), before, "同じ操作を指す id がある");
+    }
+
+    /// **画像以外のプレビュー項目は画像操作へ落ちない。**
+    ///
+    /// とくに「画像をコピー」は別の枝（[`PreviewController::copy_image`]）が拾う。ここへ
+    /// 混ざると、コピーのつもりで押した項目が絵を回すだけになる。
+    #[test]
+    fn the_other_preview_commands_are_not_image_operations() {
+        for id in [
+            menu::IDM_PREVIEW_COPY_IMAGE,
+            menu::IDM_PREVIEW_LOAD_FULL,
+            menu::IDM_PREVIEW_ENCODING,
+            menu::ENCODING_CMD_FIRST,
+            menu::ENCODING_CMD_FIRST + 1,
+        ] {
+            assert_eq!(
+                PreviewController::image_op_for_command(id),
+                None,
+                "id={id} は画像操作ではない"
+            );
+        }
+    }
+
     // ─── ポップアップを開いてから閉じるまでの入れ替わり（PR#2008 レビュー P2）─────
 
     /// メニューを開いた時点のプレビューに対してなら、選んだ操作が効く。
@@ -1237,6 +1440,7 @@ mod tests {
 
         PreviewController::apply_preview_menu_choice(
             &mut state,
+            HWND::default(),
             menu::IDM_PREVIEW_LOAD_FULL,
             opened_at,
         );
@@ -1259,6 +1463,7 @@ mod tests {
 
         PreviewController::apply_preview_menu_choice(
             &mut state,
+            HWND::default(),
             menu::IDM_PREVIEW_LOAD_FULL,
             opened_at,
         );
@@ -1289,7 +1494,7 @@ mod tests {
             "テストが叩く id が文字コードの選択であること"
         );
 
-        PreviewController::apply_preview_menu_choice(&mut state, cmd, opened_at);
+        PreviewController::apply_preview_menu_choice(&mut state, HWND::default(), cmd, opened_at);
 
         assert_eq!(
             state.ui.layout_state.preview_encoding_override, None,
