@@ -56,7 +56,7 @@ use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, ReleaseCapture, SetCapture, SetFocus};
 use windows::Win32::UI::Shell::IPreviewHandler;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CREATESTRUCTW, CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, EN_CHANGE,
+    CREATESTRUCTW, CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, EN_CHANGE, GA_ROOT,
     GA_ROOTOWNER, GWLP_USERDATA, GetAncestor, GetClientRect, GetParent, GetWindowLongPtrW,
     IDC_ARROW, LoadCursorW, MSG, MoveWindow, PostMessageW, RegisterClassW, SW_HIDE, SW_SHOW,
     SendMessageW, SetWindowLongPtrW, ShowWindow, WHEEL_DELTA, WM_CAPTURECHANGED, WM_COMMAND,
@@ -1397,11 +1397,38 @@ unsafe fn draw_line_ellipsis(hdc: HDC, area: &RECT, text: &str, color: COLORREF)
     }
 }
 
-/// `WM_MOUSEWHEEL` の宛先を「カーソル下のプレビューペイン」へ振り替える（#1362）。
+/// `WM_MOUSEWHEEL` の宛先を「カーソル下の窓」へ振り替えるべきか（[`retarget_wheel`] の規則）。
 ///
-/// **メッセージループ（`MainWindow::run`）から毎メッセージ呼ぶ。** ホイールはフォーカスを持つ
-/// 窓へ届く仕様なので、これが無いと一覧にフォーカスがあるあいだプレビューの上で回しても一覧が
-/// スクロールする。タブバー（#1257 の [`retarget_wheel`]）と同じ理由・同じ形。
+/// ホイールはフォーカスを持つ窓へ届く仕様なので、プレビューが絡む向きは**両方**直す必要がある。
+///
+/// - `under_is_pane`: 一覧にフォーカスがあるままペインの上で回した → こちらへ寄せる（#1257 と同型）。
+/// - `current_is_pane`: **プレビューにフォーカスがあるままペインの外で回した → 向こうへ返す。**
+///   #1362 でペインがフォーカスを持てるようになって初めて到達する向きで、これが無いと
+///   本文をクリックした後は一覧の上で回しても本文がスクロールする。
+///
+/// 外へ返すのは**同じトップレベルの窓の中だけ**。別プロセスの窓へ宛先を差し替えても
+/// `DispatchMessage` は届けられないし、届けるべきでもない。
+fn should_retarget_wheel(under_is_pane: bool, current_is_pane: bool, same_top_level: bool) -> bool {
+    under_is_pane || (current_is_pane && same_top_level)
+}
+
+/// `hwnd` がプレビューペイン（ホスト自身か、その子の EDIT）か。
+fn is_preview_pane(hwnd: HWND) -> bool {
+    if hwnd.0.is_null() {
+        return false;
+    }
+    crate::presentation::accessibility::bar::is_class(hwnd, CLASS_NAME)
+        || unsafe { GetParent(hwnd) }.is_ok_and(|parent| {
+            crate::presentation::accessibility::bar::is_class(parent, CLASS_NAME)
+        })
+}
+
+/// `WM_MOUSEWHEEL` の宛先を「カーソル下の窓」へ振り替える（#1362）。
+///
+/// **メッセージループ（`MainWindow::run`）から毎メッセージ呼ぶ。** ここが宛先を決める唯一の
+/// 場所で、ホスト側の `WM_MOUSEWHEEL` ハンドラーは「自分に届いた＝カーソルは自分の上」を
+/// 前提にしてよい。タブバー（#1257 の [`retarget_wheel`]）と同じ理由・同じ形だが、
+/// **向きが 2 つある**のが違い（[`should_retarget_wheel`]）。
 ///
 /// 振り替え先は**カーソル直下の窓そのもの**にする。本文の EDIT の上なら EDIT へ渡って
 /// そのままスクロールし、余白や画像の上ならホストへ渡ってズーム/パンになる。
@@ -1417,14 +1444,16 @@ pub(crate) fn retarget_wheel(message: &mut MSG) {
         y: ((message.lParam.0 >> 16) & 0xFFFF) as i16 as i32,
     };
     let under_cursor = unsafe { WindowFromPoint(pt) };
-    if under_cursor.0.is_null() {
+    if under_cursor.0.is_null() || under_cursor == message.hwnd {
         return;
     }
-    let is_pane = crate::presentation::accessibility::bar::is_class(under_cursor, CLASS_NAME)
-        || unsafe { GetParent(under_cursor) }.is_ok_and(|parent| {
-            crate::presentation::accessibility::bar::is_class(parent, CLASS_NAME)
-        });
-    if is_pane {
+    let same_top_level =
+        unsafe { GetAncestor(under_cursor, GA_ROOT) == GetAncestor(message.hwnd, GA_ROOT) };
+    if should_retarget_wheel(
+        is_preview_pane(under_cursor),
+        is_preview_pane(message.hwnd),
+        same_top_level,
+    ) {
         message.hwnd = under_cursor;
     }
 }
@@ -1778,23 +1807,9 @@ unsafe fn on_mouse_wheel(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) -> LRESULT 
     let (sx, sy) = client_point(lparam);
     let screen = POINT { x: sx, y: sy };
 
-    // ペインの外で回したぶんは、カーソル下のウィンドウへ回す（#1362）。
-    //
-    // ホイールはフォーカスを持つ窓へ届く。ペインがフォーカスを取れるようになったので、
-    // **本文や画像を見ている最中に一覧の上で回すと画像がズームする**という経路が新しくできた。
-    // `retarget_wheel` がペインの上で回したぶんをこちらへ寄せるのと対で、外で回したぶんは
-    // 向こうへ返す。
-    let under_cursor = unsafe { WindowFromPoint(screen) };
-    if !under_cursor.0.is_null()
-        && under_cursor != hwnd
-        && unsafe { GetParent(under_cursor) }.is_ok_and(|p| p != hwnd)
-    {
-        unsafe {
-            SendMessageW(under_cursor, WM_MOUSEWHEEL, Some(wparam), Some(lparam));
-        }
-        return LRESULT(0);
-    }
-
+    // ここへ届いた＝カーソルはこのペインの上にある。宛先の決定はメッセージループの
+    // [`retarget_wheel`] が両向きとも引き受けるので、ここで「外なら転送」を持たない
+    // （2 か所で決めると、片方だけ直したときに向きが食い違う）。
     if let Some(geo) = unsafe { image_geometry(hwnd, state) } {
         let mut pt = screen;
         unsafe {
@@ -2135,6 +2150,46 @@ mod tests {
             wc.style.contains(CS_DBLCLKS),
             "CS_DBLCLKS が無いとダブルクリックは 2 回の WM_LBUTTONDOWN になる"
         );
+    }
+
+    // ─── ホイールの宛先（#1362） ──────────────────────────────────────────────
+
+    /// ホイールの振り替えは**両向き**にある。
+    ///
+    /// 片方（外→ペイン）だけだと、本文をクリックしてフォーカスを渡したあと一覧の上で回しても
+    /// 本文がスクロールする（PR#2001 のレビュー指摘）。表の全 8 通りを固定して、どちらかの向きを
+    /// 落とす変更で落ちるようにする。
+    #[test]
+    fn the_wheel_is_retargeted_in_both_directions() {
+        // (カーソル下がペイン, 現在の宛先がペイン, 同じトップレベル) → 振り替えるか
+        let cases = [
+            // カーソルがペインの上なら常に寄せる（#1257 と同型。宛先が何であれ）。
+            ((true, false, true), true),
+            ((true, false, false), true),
+            ((true, true, true), true),
+            ((true, true, false), true),
+            // カーソルが外で宛先がペイン → 同じ窓の中でだけ返す（#1362 で新しく到達する向き）。
+            ((false, true, true), true),
+            ((false, true, false), false),
+            // どちらもペインでないなら触らない（他コントロールの経路の意味を変えない）。
+            ((false, false, true), false),
+            ((false, false, false), false),
+        ];
+        for ((under, current, same), expected) in cases {
+            assert_eq!(
+                should_retarget_wheel(under, current, same),
+                expected,
+                "under_is_pane={under} current_is_pane={current} same_top_level={same}"
+            );
+        }
+    }
+
+    /// 別のトップレベル窓（他プロセスを含む）へは宛先を渡さない。
+    ///
+    /// `DispatchMessage` は他スレッドの窓へ届けられないので、返した先で黙って消える。
+    #[test]
+    fn the_wheel_never_leaves_this_top_level_window() {
+        assert!(!should_retarget_wheel(false, true, false));
     }
 
     // ─── 割り付け（#1362） ────────────────────────────────────────────────────
