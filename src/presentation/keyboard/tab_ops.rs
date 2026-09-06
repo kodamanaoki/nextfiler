@@ -1953,4 +1953,160 @@ mod tests {
             "複製したタブへ切り替わる"
         );
     }
+
+    // ===== 複製で引き継ぐ表示状態とナビゲーション履歴（#1993）=====
+
+    /// `tab_idx` のタブへ `MockListView` を差し込み、カーソル・マーク・スクロール位置を
+    /// 仕込む。`set_model` は選択・マーク・スクロールをすべて先頭/空/0 へ戻すので、モデルを
+    /// 流し込んだ**後**に狙いの状態を上書きする順で組む。
+    fn seed_view_on_tab(
+        state: &mut WindowState,
+        tab_idx: usize,
+        names: &[&str],
+        focused: i32,
+        checked: &[i32],
+        scroll_top: usize,
+    ) {
+        use crate::application::item_model::FileItemModel;
+        use crate::presentation::components::specs::ListViewOperation;
+        use crate::presentation::windows::window_state::pane_test_support::mk_item;
+        use crate::tests::mocks::ui_mock::MockListView;
+
+        let lv = MockListView::new();
+        let items: Vec<_> = names.iter().map(|n| mk_item(n)).collect();
+        lv.set_model(Box::new(FileItemModel::new(items)));
+        *lv.selected_index.lock().unwrap() = Some(focused);
+        *lv.checked_indices.lock().unwrap() = checked.to_vec();
+        lv.set_viewport(scroll_top, scroll_top + 5);
+        state.ui.pane_manager.panes[0].tabs[tab_idx].list_view = Some(Box::new(lv));
+    }
+
+    /// 複製元がナビゲーション履歴の途中に居るとき、複製先も**同じ位置**へ据わり、
+    /// 「進む」先が残っていること（#1993）。
+    ///
+    /// `push` で据えると戻る側だけが残って進む側が消える退行があり得るので、
+    /// `can_go_back()` だけでなく `can_go_forward()` まで見て見抜く。
+    #[test]
+    fn duplicating_a_tab_carries_the_navigation_history() {
+        let (mut state, _) = state_with_tabs(1);
+        let current = active_path(&state);
+        assert!(
+            state.ui.pane_manager.panes[0].tabs[1]
+                .navigator
+                .adopt_history(vec![vpath("D:\\a"), current.clone(), vpath("D:\\c")], 1,),
+            "history[1] が現在地と一致する規約を満たしているべき"
+        );
+
+        unsafe { duplicate_active_tab(&mut state, null_hwnd()) };
+
+        let duplicated = &state.ui.pane_manager.panes[0].tabs[4];
+        let (history, index) = duplicated.navigator.get_history();
+        assert_eq!(
+            history.to_vec(),
+            vec![vpath("D:\\a"), vpath("D:\\one"), vpath("D:\\c")],
+            "履歴のスタックをそのまま引き継ぐ"
+        );
+        assert_eq!(index, 1, "位置も引き継ぐ");
+        assert!(
+            duplicated.navigator.can_go_forward(),
+            "進む先が残っていること（push で据えると消える）"
+        );
+    }
+
+    /// 複製先はカーソル行・マーク・スクロール位置も引き継ぐ（#1993）。
+    ///
+    /// `capture_tab_selection` が採る値そのものを固定する——ここが崩れると、複製の
+    /// 表示状態が新タブの空のビューに置き換わっても検出できない。
+    #[test]
+    fn duplicating_a_tab_carries_the_cursor_marks_and_scroll() {
+        use crate::presentation::windows::window_state::pane_test_support::mk_item;
+
+        let (mut state, _) = state_with_tabs(1);
+        seed_view_on_tab(&mut state, 1, &["a.txt", "b.txt", "c.txt"], 1, &[0, 2], 3);
+
+        let restore = NavigationController::capture_tab_selection(&state, 0, 1);
+
+        assert_eq!(restore.path, Some(mk_item("b.txt").path));
+        assert_eq!(restore.name, Some("b.txt".to_string()));
+        assert_eq!(restore.index, Some(1));
+        assert_eq!(
+            restore.checked_paths,
+            [mk_item("a.txt").path, mk_item("c.txt").path]
+                .into_iter()
+                .collect::<std::collections::HashSet<_>>(),
+        );
+        assert_eq!(restore.scroll_offset, Some(3));
+    }
+
+    /// 複製は**押したタブ**を基準にする（#1993）。右クリックメニュー（#1734）はアクティブ
+    /// タブとは限らないタブを対象にできるので、ここをアクティブタブ決め打ちにすると、
+    /// 見えている別のタブの場所・履歴・選択が複製先へ移ってしまう。
+    #[test]
+    fn duplicating_an_inactive_tab_reads_that_tab_not_the_active_one() {
+        let (mut state, _) = state_with_tabs(2);
+        seed_view_on_tab(&mut state, 1, &["a.txt", "b.txt"], 1, &[], 0);
+        seed_view_on_tab(&mut state, 2, &["y.txt", "z.txt"], 1, &[], 0);
+        assert!(
+            state.ui.pane_manager.panes[0].tabs[1]
+                .navigator
+                .adopt_history(vec![vpath("D:\\a"), vpath("D:\\one"), vpath("D:\\c")], 1,)
+        );
+
+        unsafe { duplicate_tab(&mut state, null_hwnd(), 0, 1) };
+
+        let duplicated = &state.ui.pane_manager.panes[0].tabs[4];
+        assert_eq!(
+            duplicated.navigator.get_current_path(),
+            &vpath("D:\\one"),
+            "押したタブ（tabs[1]）の場所であるべき（アクティブは D:\\two）"
+        );
+        let (history, index) = duplicated.navigator.get_history();
+        assert_eq!(
+            (history.to_vec(), index),
+            (vec![vpath("D:\\a"), vpath("D:\\one"), vpath("D:\\c")], 1),
+            "押したタブの履歴であるべき"
+        );
+
+        // 対照: 2 つのタブの選択が別物であること。ここが同じ値になったら、採る側が
+        // アクティブタブ決め打ちに戻っている。
+        assert_eq!(
+            NavigationController::capture_tab_selection(&state, 0, 1).name,
+            Some("b.txt".to_string())
+        );
+        assert_eq!(
+            NavigationController::capture_tab_selection(&state, 0, 2).name,
+            Some("z.txt".to_string())
+        );
+    }
+
+    /// 複製先の初回列挙に紐づく復帰ヒントは、**投入できたジョブ**へ、**複製元**のカーソルで
+    /// 紐づく（#1993）。
+    ///
+    /// プレースホルダー（`ViewPlaceholder::Loading`）は検証しない——新タブの
+    /// `ItemListView::new(null_hwnd())` はテストでは失敗して `list_view` が `None` になり得る。
+    #[test]
+    fn the_duplicate_binds_the_selection_hint_to_the_submitted_listing_job() {
+        let (mut state, _) = state_with_tabs(1);
+        seed_view_on_tab(&mut state, 1, &["a.txt", "b.txt", "c.txt"], 1, &[], 0);
+        state.services.job_manager = Some(crate::application::job_manager::JobManager::new(
+            state.services.file_operation_notifier.clone(),
+        ));
+
+        unsafe { duplicate_active_tab(&mut state, null_hwnd()) };
+
+        let duplicated = &state.ui.pane_manager.panes[0].tabs[4];
+        let job = duplicated
+            .in_flight_listing
+            .expect("初回列挙が投入されているべき");
+        let pending = duplicated
+            .pending_selection
+            .as_ref()
+            .expect("復帰ヒントが紐づいているべき");
+        assert_eq!(pending.job, job, "同じジョブへ紐づくべき");
+        assert_eq!(
+            pending.restore.name,
+            Some("b.txt".to_string()),
+            "複製元のカーソルであるべき（新タブの空のビューからではない）"
+        );
+    }
 }

@@ -1659,6 +1659,26 @@ mod tests {
         );
     }
 
+    /// 複製したタブの初回列挙は `NavKind::Replace` で投入する（#1993）。
+    ///
+    /// `Push` へ戻す変更は列挙**完了時**の `history.push()` が据えたばかりの履歴の前進側を
+    /// truncate する形で害が出るため、投入直後の状態しか見ない `tab_ops` 側のテスト
+    /// （複製直後に前進先が残っているか）ではこの退行を捕まえられない。ここで要求の種別
+    /// そのものを固定しておく。
+    #[test]
+    fn the_seeded_listing_is_a_replace_so_the_copied_history_survives() {
+        let state = create_test_state();
+        let tab = state.ui.pane_manager.panes[0].active_tab();
+
+        let req = NavigationController::seeded_listing_request(tab, None);
+
+        assert_eq!(
+            req.kind,
+            NavKind::Replace,
+            "Push だと完了時に前進側が消える"
+        );
+    }
+
     /// 「もう一方のペインで開く」（#1714。#1496 と共有する合流点）。
     mod open_path_in_other_pane {
         use super::*;
