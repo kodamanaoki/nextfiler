@@ -32,6 +32,7 @@ use std::sync::Once;
 
 pub mod find_bar;
 pub mod image_view;
+pub mod orientation;
 pub mod search;
 pub mod text_body;
 
