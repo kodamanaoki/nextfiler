@@ -81,7 +81,7 @@ pub use omnibar_controller::OmnibarController;
 pub use overlay_controller::{OverlayController, OverlayScanState};
 pub use pane_controller::PaneController;
 pub use pane_lifecycle_controller::PaneLifecycleController;
-pub use preview_advance_controller::{AdvanceDirection, PreviewAdvanceController};
+pub use preview_advance_controller::{AdvanceDirection, AdvanceLanding, PreviewAdvanceController};
 pub use preview_controller::PreviewController;
 pub use roles_controller::RolesController;
 pub use search_controller::SearchController;

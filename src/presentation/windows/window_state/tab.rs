@@ -17,6 +17,15 @@ pub struct Tab {
     pub navigator: Navigator,
     pub list_view: Option<Box<dyn ListViewOperation>>,
     pub temp_focused_index: Option<i32>,
+    /// 次の列挙のあとカーソルを置く端（#1408 の「隣のフォルダーへ続ける」）。
+    ///
+    /// 越境は「親を列挙して隣を選び、そこへナビゲートする」非同期の 2 段で、**着地点は
+    /// ナビゲートを投げた時点でしか分からない**（そのフォルダーの中身はまだ無い）。ここで
+    /// 持ち越し、列挙が確定したところ（`apply_items_to_pane`）で 1 回だけ使い切る。
+    ///
+    /// `target_name` より優先する——越境の行き先は「名前で探す 1 行」ではなく「端のファイル」で、
+    /// どちらも指定されている状態は作らない。
+    pub pending_advance_landing: Option<crate::presentation::windows::window_state::AdvanceLanding>,
     /// このタブで実行中の listing ジョブ。新ナビ投入時に旧ジョブを `request_cancel` し、
     /// 完了通知時に JobId 一致で stale 結果を破棄するための識別子。
     pub in_flight_listing: Option<JobId>,
@@ -243,6 +252,7 @@ impl Tab {
             navigator,
             list_view: None,
             temp_focused_index: None,
+            pending_advance_landing: None,
             in_flight_listing: None,
             streaming_listing: None,
             view_id: next_lv_view_id(),

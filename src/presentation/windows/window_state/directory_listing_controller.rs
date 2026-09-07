@@ -1,6 +1,7 @@
 use super::WindowState;
 use super::file_operation_controller::FileOperationController;
 use super::popup_host;
+use super::preview_advance_controller::AdvanceLanding;
 use super::tab::SelectionRestore;
 use super::{DirWatcherController, RolesController, StatusUiController};
 use crate::application::item_model::{FileItemModel, ItemModel, SortRole};
@@ -896,7 +897,15 @@ impl DirectoryListingController {
                 }
 
                 // カーソルの行き先を決める（`restore` の実体パス・名前・位置はここで使い切る）。
-                let strategy = if let Some(target) = target_name {
+                //
+                // 越境の着地（#1408）が最優先。あちらは「隣のフォルダーへ送った」結果なので、
+                // 行き先は端の**ファイル**で決まっており、名前でも位置でも表せない。
+                let strategy = if let Some(landing) = tab.pending_advance_landing.take() {
+                    match landing {
+                        AdvanceLanding::FirstFile => SelectionStrategy::FirstFile,
+                        AdvanceLanding::LastFile => SelectionStrategy::LastFile,
+                    }
+                } else if let Some(target) = target_name {
                     if target.is_empty() {
                         SelectionStrategy::Index(0)
                     } else {
@@ -2060,6 +2069,10 @@ enum SelectionStrategy {
     Name(String),
     TempIndex(i32),
     Index(i32),
+    /// 越境の着地（#1408）: 表示順で**最初のファイル**行。
+    FirstFile,
+    /// 越境の着地（#1408）: 表示順で**最後のファイル**行。
+    LastFile,
     /// 再列挙前の表示から採ったヒントでカーソルを戻す（#1049）。
     Restore(SelectionRestore),
 }
@@ -2085,6 +2098,23 @@ impl SelectionStrategy {
             }
             SelectionStrategy::TempIndex(idx) | SelectionStrategy::Index(idx) => {
                 clamp_index(*idx, len)
+            }
+            // 越境の着地（#1408）。**行の端ではなくファイルの端**を探す——`Index(0)` に倒すと
+            // `..` にカーソルが乗り、隣のフォルダーへ送ったのにプレビューがフォルダー情報に
+            // なる。ファイルが 1 つも無いフォルダーへ着いたときだけ 0 へ落ちる（そこは
+            // `..` かフォルダー行で、送りをもう一度押せば次の隣へ進む）。
+            SelectionStrategy::FirstFile | SelectionStrategy::LastFile => {
+                let want_last = matches!(self, SelectionStrategy::LastFile);
+                let mut found: Option<i32> = None;
+                lv.for_each_item(&mut |index, _stable_id, item| {
+                    if item.file_type.is_dir() {
+                        return;
+                    }
+                    if found.is_none() || want_last {
+                        found = Some(index as i32);
+                    }
+                });
+                found.unwrap_or(0)
             }
             // 実体パスが第一候補、次に名前（#1049）。パスで引ければ、検索結果（`search://`）に
             // 別フォルダー由来の同名ファイルが並んでいても取り違えない。名前は**リネーム後**の
@@ -2160,6 +2190,73 @@ mod tests {
             None,
             0,
         )
+    }
+
+    fn folder_item(name: &str) -> FileItem {
+        FileItem::new(
+            name.to_string(),
+            PathBuf::from(format!("C:\\{name}")),
+            crate::domain::file_system::FileType::Directory,
+            0,
+            None,
+            0,
+        )
+    }
+
+    /// 越境の着地（#1408）で `landing` を預けた状態の一覧を作り、カーソルが落ちた行を返す。
+    fn land_with(landing: AdvanceLanding, items: Vec<FileItem>) -> Option<i32> {
+        let mut state = create_test_state();
+        attach_mock_list_view(&mut state);
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .pending_advance_landing = Some(landing);
+        DirectoryListingController::apply_items_to_pane(&mut state, 0, items, None, true)
+            .expect("apply_items_to_pane should succeed");
+        state.ui.pane_manager.panes[0]
+            .active_tab()
+            .list_view
+            .as_ref()?
+            .get_focused_item_index()
+    }
+
+    /// 隣のフォルダーへ進んだ着地は、**最初のファイル**であって最初の行ではない（#1408）。
+    ///
+    /// `SelectionStrategy::Index(0)` に倒すと `..` にカーソルが乗り、送ったのにプレビューが
+    /// フォルダー情報になる。先頭にフォルダーが並ぶ（`..` → ディレクトリ → ファイルの表示順）
+    /// のは普通なので、飛ばす対象は `..` だけではない。
+    #[test]
+    fn landing_on_the_first_file_skips_the_parent_entry_and_folders() {
+        let landed = land_with(
+            AdvanceLanding::FirstFile,
+            vec![
+                parent_dir_item(),     // 0: ..
+                folder_item("sub"),    // 1: フォルダー
+                mk_item("first.txt"),  // 2: 最初のファイル
+                mk_item("second.txt"), // 3
+            ],
+        );
+        assert_eq!(landed, Some(2));
+    }
+
+    /// 前のフォルダーへ戻った着地は**最後のファイル**。末尾に並ぶ行がファイルとは限らない。
+    #[test]
+    fn landing_on_the_last_file_takes_the_last_file_not_the_last_row() {
+        let landed = land_with(
+            AdvanceLanding::LastFile,
+            vec![parent_dir_item(), mk_item("first.txt"), mk_item("last.txt")],
+        );
+        assert_eq!(landed, Some(2));
+    }
+
+    /// ファイルが 1 つも無いフォルダーへ着いたときだけ先頭へ落ちる（そこから送りを押せば
+    /// 次の隣へ進む）。**panic せず、範囲外の index も返さない**。
+    #[test]
+    fn landing_in_a_folder_without_files_falls_back_to_the_first_row() {
+        let landed = land_with(
+            AdvanceLanding::FirstFile,
+            vec![parent_dir_item(), folder_item("only-a-folder")],
+        );
+        assert_eq!(landed, Some(0));
     }
 
     /// 空フォルダーの判定は `..` を数えない。`items.is_empty()` で判定すると、`..` を 1 件

@@ -9,7 +9,8 @@ use crate::presentation::windows::window_state::{
     PaneLifecycleController, RolesController, StatusUiController,
 };
 use crate::presentation::windows::window_state::{
-    OmnibarController, WindowState, file_operation_controller::FileOperationController,
+    OmnibarController, PreviewAdvanceController, WindowState,
+    file_operation_controller::FileOperationController,
     folder_size_controller::FolderSizeController, preview_controller::PreviewController,
     tree_controller::TreeController,
 };
@@ -341,6 +342,16 @@ pub unsafe fn handle(
                                 completion.result,
                             );
                         },
+                        // プレビューの送りが端に達して読んだ「親の一覧」（#1408）。ペインへは
+                        // 描かず、隣のフォルダーを 1 つ選んでそこへ移るためだけに使う。
+                        ExpansionTarget::PreviewSibling => {
+                            PreviewAdvanceController::on_siblings_ready(
+                                unsafe { &mut *state_ptr },
+                                hwnd,
+                                completion.job_id,
+                                completion.result,
+                            );
+                        }
                     }
                 }
             }

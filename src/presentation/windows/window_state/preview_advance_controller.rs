@@ -16,7 +16,16 @@
 //! 同じ手当てをしている）。合流点を直接呼べば実機でもテストでも決定的に追随する。
 //! 二重に呼ばれても `update_for_selection` は `preview_shown` の比較で弾くので害はない。
 
-use super::{PreviewController, RolesController, WindowState};
+use super::layout_state::PendingAdvance;
+use super::{
+    DirectoryListingController, NavigationController, PreviewController, RolesController,
+    WindowState,
+};
+use crate::application::job_manager::{ExpansionTarget, JobId};
+use crate::domain::error::AppError;
+use crate::domain::file_system::FileItem;
+use crate::domain::virtual_path::VirtualPath;
+use windows::Win32::Foundation::HWND;
 
 /// 送りの向き。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -25,14 +34,43 @@ pub enum AdvanceDirection {
     Prev,
 }
 
+/// 隣のフォルダーへ越えたあと、カーソルをどちらの端へ置くか（#1408）。
+///
+/// **「先頭/末尾の行」ではなく「先頭/末尾の**ファイル**」である。** 素直に index 0 へ置くと
+/// `..` にカーソルが乗り、送ったのにプレビューがフォルダー情報になる。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdvanceLanding {
+    /// 次のフォルダーへ進んだ（`Next`）ので、そのフォルダーの最初のファイルから読み始める。
+    FirstFile,
+    /// 前のフォルダーへ戻った（`Prev`）ので、そのフォルダーの最後のファイルから読み戻る。
+    LastFile,
+}
+
+impl AdvanceLanding {
+    /// この向きで越えたときの着地点。
+    pub fn for_direction(dir: AdvanceDirection) -> Self {
+        match dir {
+            AdvanceDirection::Next => Self::FirstFile,
+            AdvanceDirection::Prev => Self::LastFile,
+        }
+    }
+}
+
 pub struct PreviewAdvanceController;
 
 impl PreviewAdvanceController {
     /// `preview-next` / `preview-prev` の本体。
     ///
     /// プレビューが非表示のとき（[`PreviewController::is_active`] が false）はカーソルを動かさず
-    /// トースト（`toast-preview-advance-unavailable`）で返る。送り先が無い（その方向にファイル
-    /// 行が無い）ときもカーソルを動かさずトースト（`toast-preview-advance-no-more`）で返る。
+    /// トースト（`toast-preview-advance-unavailable`）で返る。
+    ///
+    /// その方向にもうファイル行が無いときは**フォルダーの端**である。設定
+    /// [`AppConfig::preview_advance_across_folders`] が on なら隣のフォルダーへ続け
+    /// （[`cross_to_sibling`](Self::cross_to_sibling)）、off（既定）ならカーソルを動かさず
+    /// トースト（`toast-preview-advance-no-more`）で返る。
+    ///
+    /// [`AppConfig::preview_advance_across_folders`]:
+    ///     crate::domain::config::AppConfig::preview_advance_across_folders
     pub fn advance(state: &mut WindowState, dir: AdvanceDirection) {
         use crate::presentation::components::toast_notification::ToastOptions;
 
@@ -58,11 +96,7 @@ impl PreviewAdvanceController {
             });
 
         let Some(index) = target else {
-            if let Some(toast) = &mut state.ui.toast_manager {
-                toast.show(ToastOptions::warning(crate::fl!(
-                    "toast-preview-advance-no-more"
-                )));
-            }
+            Self::cross_to_sibling(state, pane_index, dir);
             return;
         };
 
@@ -79,6 +113,199 @@ impl PreviewAdvanceController {
         RolesController::update_roles_viewport_for_active_tab(state, pane_index);
         // 上のモジュール doc のとおり、合流点を明示的に呼ぶ。
         PreviewController::update_for_selection(state, pane_index);
+    }
+
+    /// フォルダーの端に達した。設定が on なら隣のフォルダーへ続ける（#1408）。
+    ///
+    /// **親フォルダーを列挙するのは非同期**（ワーカーのレーンへ投げ、`AppMessage::
+    /// TreeExpandComplete` で戻る）。ここで同期に読むと、SMB / クラウドでは UI スレッドが
+    /// 数十秒止まる（#881）。列挙が返ってきたところが [`on_siblings_ready`](Self::on_siblings_ready)。
+    ///
+    /// 越えられない場所は先に弾く:
+    ///
+    /// - 設定が off（既定）——ここが「端で止まる」の実装そのもの。
+    /// - 検索結果（`search://`）・合成一覧（`tag://` などの疑似ルート）——行が「現在地の子」では
+    ///   ないので、親の一覧に「いま居るフォルダー」が現れない。隣という概念が無い。
+    /// - 親が無い（ドライブ直下・書庫のルート・疑似ルートそのもの）。
+    ///
+    /// 既に別の越境を待っているときは投げ直さない（連打で列挙が積み上がらないように）。
+    fn cross_to_sibling(state: &mut WindowState, pane_index: usize, dir: AdvanceDirection) {
+        use crate::presentation::components::toast_notification::ToastOptions;
+
+        // 端に達したときだけ読む（選択が動くたびに走る経路ではない）ので `load` でよい。
+        let allowed = state
+            .services
+            .config_repository
+            .as_ref()
+            .is_some_and(|repo| repo.load().preview_advance_across_folders());
+
+        let target = allowed
+            .then(|| Self::sibling_scan_request(state, pane_index))
+            .flatten();
+
+        let Some((fs, parent, from_folder_name, show_hidden)) = target else {
+            if let Some(toast) = &mut state.ui.toast_manager {
+                toast.show(ToastOptions::warning(crate::fl!(
+                    "toast-preview-advance-no-more"
+                )));
+            }
+            return;
+        };
+
+        // 待っている最中の連打では投げ直さない（先の要求の結果で越える）。
+        if state.ui.layout_state.preview_advance.is_some() {
+            return;
+        }
+
+        let view_id = state.ui.pane_manager.panes[pane_index].active_tab().view_id;
+        let Some(job_id) = state.services.job_manager.as_ref().and_then(|jm| {
+            jm.request_tree_expansion(
+                fs,
+                parent.to_fs_path(),
+                ExpansionTarget::PreviewSibling,
+                show_hidden,
+            )
+        }) else {
+            return;
+        };
+        state.ui.layout_state.preview_advance = Some(PendingAdvance {
+            job_id,
+            view_id,
+            dir,
+            from_folder_name,
+        });
+    }
+
+    /// 越境の投入に要る材料。越えられない場所なら `None`（判定を 1 か所へ集める）。
+    ///
+    /// 返すのは（親を列挙する FS・親のパス・いま居るフォルダーの名前・隠しファイルを含めるか）。
+    /// 隠しの解決は一覧・ツリー・パンくずと同じ 1 本（フォルダー個別 → 既定 → false, #835）を
+    /// 通す——ここだけ別の基準で読むと、一覧に出ていないフォルダーへ送りが飛ぶ。
+    fn sibling_scan_request(
+        state: &WindowState,
+        pane_index: usize,
+    ) -> Option<(
+        std::sync::Arc<dyn crate::domain::FileSystem>,
+        VirtualPath,
+        String,
+        bool,
+    )> {
+        let pane = state.ui.pane_manager.panes.get(pane_index)?;
+        let current = pane.get_current_path();
+        if current.is_search() || current.is_synthetic_view() {
+            return None;
+        }
+        let parent = current.parent()?;
+        let from_folder_name = current.file_name()?;
+        let fs = pane.active_tab().navigator.get_current_fs();
+        let show_hidden = DirectoryListingController::resolve_saved_show_hidden(state, &parent);
+        Some((fs, parent, from_folder_name, show_hidden))
+    }
+
+    /// 親フォルダーの列挙が返ってきた（`AppMessage::TreeExpandComplete` の
+    /// [`ExpansionTarget::PreviewSibling`] 宛）。隣のフォルダーを選んでそこへ移る。
+    ///
+    /// 受理の条件は 2 つ。**`job_id`** が待っているものと一致すること（より新しい要求が
+    /// 出ていれば古い結果は捨てる）と、**`view_id`** が今のアクティブタブと一致すること
+    /// （列挙を待つ間にタブやペインを切り替えられる。照合しないと、利用者が見ている別のタブが
+    /// 勝手に移動する）。
+    pub fn on_siblings_ready(
+        state: &mut WindowState,
+        window: HWND,
+        job_id: JobId,
+        result: Result<Vec<FileItem>, AppError>,
+    ) {
+        use crate::presentation::components::toast_notification::ToastOptions;
+
+        let Some(pending) = state.ui.layout_state.preview_advance.take() else {
+            return;
+        };
+        if pending.job_id != job_id {
+            // より新しい要求が待っている。取り出した控えを戻して古い結果を捨てる。
+            state.ui.layout_state.preview_advance = Some(pending);
+            return;
+        }
+
+        let pane_index = state.ui.pane_manager.active_pane_index();
+        let same_tab = state
+            .ui
+            .pane_manager
+            .panes
+            .get(pane_index)
+            .is_some_and(|pane| pane.active_tab().view_id == pending.view_id);
+        if !same_tab {
+            // 待っている間に別のタブ／ペインへ移った。**黙って捨てる**——トーストも出さない
+            // （利用者はもう別の場所を見ており、そこで何かが起きたと読めてしまう）。
+            return;
+        }
+
+        let mut items = match result {
+            Ok(items) => items,
+            Err(_) => {
+                if let Some(toast) = &mut state.ui.toast_manager {
+                    toast.show(ToastOptions::warning(crate::fl!(
+                        "toast-preview-advance-no-more"
+                    )));
+                }
+                return;
+            }
+        };
+        // 隣の順は**表示順**で決める。列挙は FS の都合の順（ローカルなら FindFirstFileW 順）で
+        // 返るので、並べ直さないと「次のフォルダー」が押すたびに変わる。
+        crate::application::item_model::sort_in_display_order(&mut items);
+
+        let Some(sibling) = Self::pick_sibling(&items, &pending.from_folder_name, pending.dir)
+        else {
+            if let Some(toast) = &mut state.ui.toast_manager {
+                toast.show(ToastOptions::warning(crate::fl!(
+                    "toast-preview-advance-no-more"
+                )));
+            }
+            return;
+        };
+
+        // 行から行き先を組むのは `child_for_listing_item` の 1 本へ通す（#1715 / #1774 の規則を
+        // 書き写さない）。基点は**親**——隣は「いま居るフォルダーの子」ではない。
+        let Some(parent) = state.ui.pane_manager.panes[pane_index]
+            .get_current_path()
+            .parent()
+        else {
+            return;
+        };
+        let destination =
+            parent.child_for_listing_item(&sibling.path.to_string_lossy(), &sibling.name);
+
+        // 着地点はナビゲートを投げる前に預ける。列挙が確定したところ（`apply_items_to_pane`）が
+        // 1 回だけ取り出して使う。
+        state.ui.pane_manager.panes[pane_index]
+            .active_tab_mut()
+            .pending_advance_landing = Some(AdvanceLanding::for_direction(pending.dir));
+        NavigationController::navigate_to_path(state, window, pane_index, destination, None);
+    }
+
+    /// 親の一覧から隣のフォルダーを選ぶ純関数（#1408）。
+    ///
+    /// `items` は**表示順**（`sort_in_display_order` 済み）。`from` は今居るフォルダーの名前で、
+    /// その行から向きの側にある**最初のディレクトリ**を返す。ファイルは隣の候補にしない
+    /// （送りが移れるのはフォルダーだけ）。`..` も候補にしない。
+    ///
+    /// 起点が見つからない（親の一覧に今居るフォルダーが無い＝消された／権限で見えない）ときは
+    /// `None`。**そこで「先頭から」に倒さない**——押した人にとっては「隣へ 1 つ」であって、
+    /// 知らない場所へ飛ぶ操作ではない。
+    pub(crate) fn pick_sibling<'a>(
+        items: &'a [FileItem],
+        from: &str,
+        dir: AdvanceDirection,
+    ) -> Option<&'a FileItem> {
+        let is_folder =
+            |item: &FileItem| item.file_type == crate::domain::file_system::FileType::Directory;
+        let at = items
+            .iter()
+            .position(|item| is_folder(item) && item.name == from)?;
+        match dir {
+            AdvanceDirection::Next => items[at + 1..].iter().find(|item| is_folder(item)),
+            AdvanceDirection::Prev => items[..at].iter().rev().find(|item| is_folder(item)),
+        }
     }
 
     /// 送り先の行を決める純関数。
@@ -362,5 +589,193 @@ mod tests {
             PreviewAdvanceController::next_file_index(3, Some(0), AdvanceDirection::Prev, &is_file),
             None
         );
+    }
+
+    // ─── 隣のフォルダーへ続ける（#1408 の越境）─────────────────────────────
+
+    /// 親フォルダーの一覧（表示順）。`..` とファイル行を混ぜてあるのは、どちらも隣の候補に
+    /// しないことを見るため。
+    fn parent_listing() -> Vec<FileItem> {
+        vec![
+            parent_dir_item(),
+            dir_item("aaa"),
+            dir_item("bbb"),
+            mk_item("readme.txt"),
+            dir_item("ccc"),
+        ]
+    }
+
+    #[test]
+    fn picking_a_sibling_takes_the_next_folder_after_the_one_we_came_from() {
+        let items = parent_listing();
+        let picked = PreviewAdvanceController::pick_sibling(&items, "bbb", AdvanceDirection::Next);
+        assert_eq!(
+            picked.map(|item| item.name.as_str()),
+            Some("ccc"),
+            "間に挟まるファイル行は隣の候補にしないこと"
+        );
+    }
+
+    #[test]
+    fn picking_a_sibling_backwards_takes_the_previous_folder() {
+        let items = parent_listing();
+        let picked = PreviewAdvanceController::pick_sibling(&items, "bbb", AdvanceDirection::Prev);
+        assert_eq!(
+            picked.map(|item| item.name.as_str()),
+            Some("aaa"),
+            "`..` を隣のフォルダーとして選ばないこと"
+        );
+    }
+
+    #[test]
+    fn picking_a_sibling_at_the_end_of_the_parent_returns_none() {
+        let items = parent_listing();
+        assert!(
+            PreviewAdvanceController::pick_sibling(&items, "ccc", AdvanceDirection::Next).is_none(),
+            "最後のフォルダーの先には進まない"
+        );
+        assert!(
+            PreviewAdvanceController::pick_sibling(&items, "aaa", AdvanceDirection::Prev).is_none(),
+            "最初のフォルダーより前には戻らない"
+        );
+    }
+
+    /// 起点が親の一覧に無い（消された／権限で見えない）ときは `None`。
+    ///
+    /// **「見つからないなら先頭から」に倒さない。** 押した人にとっては「隣へ 1 つ」であって、
+    /// 知らない場所へ飛ぶ操作ではない。
+    #[test]
+    fn picking_a_sibling_without_the_starting_folder_returns_none() {
+        let items = parent_listing();
+        assert!(
+            PreviewAdvanceController::pick_sibling(&items, "gone", AdvanceDirection::Next)
+                .is_none()
+        );
+    }
+
+    /// 越境は既定オフ。端に達しても親の列挙を投げない。
+    ///
+    /// 設定を読む前に投げる実装（あるいは既定を on と読む実装）だと、`preview_advance` に
+    /// 控えが立って落ちる。
+    #[test]
+    fn crossing_is_off_by_default_so_the_boundary_does_not_scan_the_parent() {
+        let mut state = state_with_items(vec![mk_item("only.txt")], "only.txt");
+
+        PreviewAdvanceController::advance(&mut state, AdvanceDirection::Next);
+
+        assert!(
+            state.ui.layout_state.preview_advance.is_none(),
+            "既定では親フォルダーを列挙しないこと"
+        );
+    }
+
+    /// `C:\work\sub` を開いた状態。親（`C:\work`）があるので越境の対象になる。
+    fn state_in_subfolder() -> WindowState {
+        use crate::presentation::windows::window_state::pane_test_support::create_test_state_with_fs;
+        use crate::tests::mocks::MockFileSystem;
+
+        let fs = std::sync::Arc::new(MockFileSystem::new(vec![
+            "C:\\",
+            "C:\\work",
+            "C:\\work\\sub",
+        ]));
+        let mut state = create_test_state_with_fs(fs);
+        attach_mock_list_view(&mut state);
+        state.ui.layout_state.preview_visible = true;
+        let _ = state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .navigator
+            .set_path(VirtualPath::from_physical(std::path::PathBuf::from(
+                "C:\\work\\sub",
+            )));
+        state
+    }
+
+    fn waiting_for_siblings(state: &mut WindowState, job_id: JobId) {
+        let view_id = state.ui.pane_manager.panes[0].active_tab().view_id;
+        state.ui.layout_state.preview_advance = Some(PendingAdvance {
+            job_id,
+            view_id,
+            dir: AdvanceDirection::Next,
+            from_folder_name: "sub".to_string(),
+        });
+    }
+
+    fn landing(state: &WindowState) -> Option<AdvanceLanding> {
+        state.ui.pane_manager.panes[0]
+            .active_tab()
+            .pending_advance_landing
+    }
+
+    /// 隣が決まったら、**着地点を預けてから**ナビゲートすること。
+    ///
+    /// 預けを落とすと、着いた先でカーソルが `..` に乗る（`SelectionStrategy` が
+    /// `FirstFile` ではなく既定へ落ちる）＝送ったのにプレビューがフォルダー情報になる。
+    #[test]
+    fn crossing_records_where_to_land_before_navigating() {
+        let mut state = state_in_subfolder();
+        let job_id = JobId::from_raw(7);
+        waiting_for_siblings(&mut state, job_id);
+
+        PreviewAdvanceController::on_siblings_ready(
+            &mut state,
+            HWND::default(),
+            job_id,
+            Ok(vec![dir_item("sub"), dir_item("tail")]),
+        );
+
+        assert_eq!(
+            landing(&state),
+            Some(AdvanceLanding::FirstFile),
+            "次のフォルダーの最初のファイルへ着地すると預けること"
+        );
+    }
+
+    /// より新しい要求が待っているときに届いた古い結果は捨て、**控えは残す**。
+    ///
+    /// 控えごと捨てると、あとから届く新しい結果が「待っていない」と見なされて無視され、
+    /// 越境が二度と起きなくなる。
+    #[test]
+    fn a_stale_sibling_scan_is_dropped_without_losing_the_pending_one() {
+        let mut state = state_in_subfolder();
+        waiting_for_siblings(&mut state, JobId::from_raw(7));
+
+        PreviewAdvanceController::on_siblings_ready(
+            &mut state,
+            HWND::default(),
+            JobId::from_raw(8),
+            Ok(vec![dir_item("sub"), dir_item("tail")]),
+        );
+
+        assert!(
+            state.ui.layout_state.preview_advance.is_some(),
+            "待っている要求を捨てないこと"
+        );
+        assert_eq!(landing(&state), None, "古い結果で移動しないこと");
+    }
+
+    /// 列挙を待つ間に別のタブ／ペインへ移っていたら、その結果では動かさない。
+    ///
+    /// `view_id` を見ないと、利用者がいま見ている別の場所が勝手に移動する。
+    #[test]
+    fn a_sibling_scan_that_belongs_to_another_tab_is_dropped() {
+        use crate::application::roles_updater::ViewId;
+
+        let mut state = state_in_subfolder();
+        let job_id = JobId::from_raw(7);
+        waiting_for_siblings(&mut state, job_id);
+        // 待っている間にタブが入れ替わった（別のビューが表に出た）。
+        if let Some(pending) = state.ui.layout_state.preview_advance.as_mut() {
+            pending.view_id = ViewId(u64::MAX);
+        }
+
+        PreviewAdvanceController::on_siblings_ready(
+            &mut state,
+            HWND::default(),
+            job_id,
+            Ok(vec![dir_item("sub"), dir_item("tail")]),
+        );
+
+        assert_eq!(landing(&state), None, "別のタブを動かさないこと");
     }
 }
