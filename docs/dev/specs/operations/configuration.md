@@ -58,6 +58,7 @@ TOML へ直接シリアライズ／デシリアライズされる。
 | `filter` | `Option<FilterConfig>` | 即時フィルターの共通設定（「上へ」でまず解除するか）。詳細は [1.13](#113-即時フィルターfilter) |
 | `columns` | `Option<ColumnsConfig>` | 詳細表示の列の共通設定（常時オートフィット）。詳細は [1.26](#126-詳細表示の列columns) |
 | `navigation` | `Option<NavigationConfig>` | マウス・カーソルによる移動の既定動作（余白のダブルクリックで「上へ」）。詳細は [1.17](#117-移動の既定動作navigation) |
+| `preview` | `Option<PreviewConfig>` | プレビューのファイル送りで、フォルダーの端まで送ったとき隣のフォルダーへ続けて閲覧するか（オプトイン）。詳細は [1.30](#130-プレビューのファイル送りpreview) |
 | `file_operations` | `Option<FileOperationsConfig>` | コピー / 移動の振る舞い（アクセス権・フォルダーの更新日時・無人モード）。詳細は [1.18](#118-コピー--移動の振る舞いfile_operations) |
 | `confirmations` | `Option<ConfirmationsConfig>` | 操作前に確認を出すか（種別ごと）と、マークが無いまま操作を起こしたときの既定動作。詳細は [1.19](#119-操作確認ポリシーconfirmations) |
 | `watch` | `Option<WatchConfig>` | ディレクトリ監視（自動更新）のチューニング。詳細は [1.14](#114-自動更新watch) |
@@ -2075,6 +2076,29 @@ new_tab_position = "adjacent"
 `src/presentation/components/pane.rs`（`add_tab_positioned` / `adjacent_insert_index`）・
 `src/presentation/keyboard/tab_ops.rs`・
 `src/presentation/windows/window_state/navigation_controller.rs`。
+### 1.30 プレビューのファイル送り（preview）
+
+[プレビューのファイル送り](commands.md#プレビューのファイル送り)（#1408）がフォルダーの端まで
+送ったとき、隣のフォルダーへ続けて閲覧するか。セクションごと無い設定ファイルは既定（従来どおり
+フォルダーの端で止まる）として扱います。
+
+| フィールド | 型 | 意味 |
+| --- | --- | --- |
+| `advance_across_folders` | `Option<bool>` | フォルダーの端まで送ったとき、隣のフォルダーへ続けて閲覧するか。未設定は**無効**（オプトイン） |
+
+```toml
+[preview]
+advance_across_folders = true
+```
+
+- **既定は false。** 送りがペインの現在フォルダーを変える（履歴も積む）方向の変更なので、
+  移動の既定動作 `navigation`・即時フィルター `filter` と同じオプトインにしてあります。
+- true にすると、フォルダーの端に達したとき隣のフォルダーへ続けて閲覧します。false（未設定を
+  含む）では端で止まり、トーストで知らせます。
+- 設定ダイアログの「表示」カテゴリからも切り替えられます。
+
+実装: `src/domain/config.rs`（`PreviewConfig` と `AppConfig::preview_advance_across_folders`）・
+`src/presentation/dialogs/settings_dialog/category/panel_display.rs`（チェックボックス）。
 
 ---
 

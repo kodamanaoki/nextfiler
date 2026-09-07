@@ -15,6 +15,7 @@ use crate::presentation::dialogs::settings_dialog::panel::SettingsPanel;
 // 意味ごと入れ替わる。空き番は次にこのパネルへ行を足すときに使う。
 pub const ID_CHECK_DUAL_PANE: i32 = 400;
 pub const ID_CHECK_TREE_VIEW: i32 = 401;
+pub const ID_CHECK_PREVIEW_ADVANCE_ACROSS_FOLDERS: i32 = 402;
 pub const ID_CHECK_DIM_INACTIVE_PANE: i32 = 405;
 pub const ID_CHECK_NATURAL_SORT: i32 = 406;
 pub const ID_CHECK_FILTER_CLEAR_ON_GO_UP: i32 = 407;
@@ -41,12 +42,15 @@ const ROW_NATURAL_SORT: (i32, i32, i32, i32) = (16, 208, 360, 24);
 const ROW_FILTER_CLEAR_ON_GO_UP: (i32, i32, i32, i32) = (16, 240, 420, 24);
 const ROW_BLANK_DBLCLICK_GO_UP: (i32, i32, i32, i32) = (16, 272, 420, 24);
 const ROW_AUTO_FIT_COLUMNS: (i32, i32, i32, i32) = (16, 304, 420, 24);
+// プレビューのファイル送りで隣のフォルダーへ続けて閲覧するか（#1408）。オートフィットの直後、
+// 8px 空けて 304 + 32 = 336。ラベルが長いので幅は 460。
+const ROW_PREVIEW_ADVANCE_ACROSS_FOLDERS: (i32, i32, i32, i32) = (16, 336, 460, 24);
 
 /// 生成順に並べた行の矩形。`reposition` が [`DisplayPanel::controls_in_row_order`] と
 /// **同じ長さの配列**として対にするので、片方だけ増やすとコンパイルが通らない。
 ///
 /// 件数は `DISPLAY_IDS` とも突き合わせる（`the_rows_stack_without_overlapping_inside_the_panel`）。
-const ROWS: [(i32, i32, i32, i32); 10] = [
+const ROWS: [(i32, i32, i32, i32); 11] = [
     ROW_DUAL_PANE,
     ROW_TREE_VIEW,
     ROW_TOOLBAR,
@@ -57,6 +61,7 @@ const ROWS: [(i32, i32, i32, i32); 10] = [
     ROW_FILTER_CLEAR_ON_GO_UP,
     ROW_BLANK_DBLCLICK_GO_UP,
     ROW_AUTO_FIT_COLUMNS,
+    ROW_PREVIEW_ADVANCE_ACROSS_FOLDERS,
 ];
 
 const BS_AUTOCHECKBOX: u32 = 0x0003;
@@ -78,12 +83,14 @@ const DISPLAY_IDS: [i32; ROWS.len()] = [
     ID_CHECK_FILTER_CLEAR_ON_GO_UP,
     ID_CHECK_BLANK_DBLCLICK_GO_UP,
     ID_CHECK_AUTO_FIT_COLUMNS,
+    ID_CHECK_PREVIEW_ADVANCE_ACROSS_FOLDERS,
 ];
 
 /// 表示カテゴリのパネル。デュアルペイン/ツリービュー表示・非アクティブペインの減光（#1429）・
 /// 交互行色（#1430）・自然順ソート（#1357）・即時フィルター中の「上へ」（#1442）・
 /// 余白のダブルクリックで「上へ」（#1506）・ツールバー / ステータスバーの表示（#1505）・
-/// 全列の常時オートフィット（#1829）のチェックボックスを保持する。
+/// 全列の常時オートフィット（#1829）・プレビューのファイル送りで隣のフォルダーへ続ける
+/// か（#1408）のチェックボックスを保持する。
 ///
 /// タブまわりの設定（新規タブで開く場所 #1261 / 既存タブへの合流 #1712）は #1992 で
 /// 「タブ」カテゴリ（`panel_tab.rs`）へ移した。
@@ -99,6 +106,7 @@ pub struct DisplayPanel {
     filter_clear_on_go_up: HWND,
     blank_dblclick_go_up: HWND,
     auto_fit_columns: HWND,
+    preview_advance_across_folders: HWND,
 }
 
 /// 表示パネルのコントロールを生成する。
@@ -251,6 +259,23 @@ pub fn create(
         .id(ID_CHECK_AUTO_FIT_COLUMNS)
         .build()?;
 
+    // プレビューのファイル送りで隣のフォルダーへ続けて閲覧するか（#1408）。プレビューの
+    // 挙動の設定なので一覧まわりの並びの末尾へ置く。
+    let preview_advance_across_folders = ControlBuilder::new(parent, dpi)
+        .class(w!("BUTTON"))
+        .text(&crate::fl!(
+            "settings-display-preview-advance-across-folders"
+        ))
+        .style(check_style)
+        .rect(
+            ROW_PREVIEW_ADVANCE_ACROSS_FOLDERS.0,
+            ROW_PREVIEW_ADVANCE_ACROSS_FOLDERS.1,
+            ROW_PREVIEW_ADVANCE_ACROSS_FOLDERS.2,
+            ROW_PREVIEW_ADVANCE_ACROSS_FOLDERS.3,
+        )
+        .id(ID_CHECK_PREVIEW_ADVANCE_ACROSS_FOLDERS)
+        .build()?;
+
     unsafe {
         // #1829: 既定はオフ。`[columns]` セクションが無い旧 config も未チェックで開く。
         let auto_fit_check = if config.auto_fit_columns_enabled() {
@@ -262,6 +287,19 @@ pub fn create(
             auto_fit_columns,
             BM_SETCHECK,
             Some(WPARAM(auto_fit_check)),
+            Some(LPARAM(0)),
+        );
+
+        // #1408: 既定はオフ。`[preview]` セクションが無い旧 config も未チェックで開く。
+        let preview_advance_check = if config.preview_advance_across_folders() {
+            BST_CHECKED
+        } else {
+            BST_UNCHECKED
+        };
+        SendMessageW(
+            preview_advance_across_folders,
+            BM_SETCHECK,
+            Some(WPARAM(preview_advance_check)),
             Some(LPARAM(0)),
         );
 
@@ -383,6 +421,7 @@ pub fn create(
         filter_clear_on_go_up,
         blank_dblclick_go_up,
         auto_fit_columns,
+        preview_advance_across_folders,
     }))
 }
 
@@ -403,6 +442,7 @@ impl DisplayPanel {
             self.filter_clear_on_go_up,
             self.blank_dblclick_go_up,
             self.auto_fit_columns,
+            self.preview_advance_across_folders,
         ]
     }
 
@@ -432,6 +472,10 @@ impl SettingsPanel for DisplayPanel {
         write_filter_clear_on_go_up(config, Self::is_checked(self.filter_clear_on_go_up));
         write_blank_dblclick_go_up(config, Self::is_checked(self.blank_dblclick_go_up));
         write_auto_fit_columns(config, Self::is_checked(self.auto_fit_columns));
+        write_preview_advance_across_folders(
+            config,
+            Self::is_checked(self.preview_advance_across_folders),
+        );
     }
 
     fn reposition(&self, dpi: u32) {
@@ -496,6 +540,21 @@ fn write_auto_fit_columns(config: &mut Config, checked: bool) {
     config.columns.get_or_insert_with(Default::default).auto_fit = Some(checked);
 }
 
+/// プレビューのファイル送りで隣のフォルダーへ続けて閲覧するか（#1408）のチェック状態を
+/// config へ書き出す。
+///
+/// 減光（#1429）・即時フィルター（#1442）・常時オートフィット（#1829）と同じく**既定側
+/// （オフ）も明示的に書く**。書かないと、一度オンにしてから戻したときに
+/// `advance_across_folders = true` が残り、設定で切ったのに送りがフォルダーを越え続ける。
+///
+/// `write_to_config` から切り出してあるのは、コントロールを作らずにこの規則を固定するため。
+fn write_preview_advance_across_folders(config: &mut Config, checked: bool) {
+    config
+        .preview
+        .get_or_insert_with(Default::default)
+        .advance_across_folders = Some(checked);
+}
+
 /// 交互行色（#1430）のチェック状態を config へ書き出す。
 ///
 /// [`ThemeConfig::alternating_rows`] は `Option<bool>` ではなく素の `bool` なので、`false` は
@@ -533,7 +592,7 @@ fn write_blank_dblclick_go_up(config: &mut Config, checked: bool) {
 mod tests {
     use super::*;
     use crate::domain::config::{
-        ColumnsConfig, FilterConfig, NavigationConfig, PaneConfig, ThemeConfig,
+        ColumnsConfig, FilterConfig, NavigationConfig, PaneConfig, PreviewConfig, ThemeConfig,
     };
     use crate::presentation::dialogs::settings_dialog::panel::test_support::PanelHost;
 
@@ -795,5 +854,39 @@ mod tests {
             Some(false)
         );
         assert!(!config.auto_fit_columns_enabled());
+    }
+
+    /// #1408: オフへ戻した設定は `Some(false)` として書き出す。キーごと消すと旧 `true` が
+    /// 生き残り、設定で切ったのに送りがフォルダーを越え続ける（#1429/#1442/#1506/#1829 と同じ形）。
+    #[test]
+    fn turning_the_preview_crossing_off_writes_false_instead_of_dropping_the_key() {
+        let mut config = Config {
+            preview: Some(PreviewConfig {
+                advance_across_folders: Some(true),
+            }),
+            ..Default::default()
+        };
+
+        write_preview_advance_across_folders(&mut config, false);
+
+        assert_eq!(
+            config
+                .preview
+                .as_ref()
+                .expect("[preview] は残る")
+                .advance_across_folders,
+            Some(false)
+        );
+        assert!(!config.preview_advance_across_folders());
+    }
+
+    /// #1408: `[preview]` セクションが無い旧 config でも、オンにすればセクションごと作られる。
+    #[test]
+    fn turning_the_preview_crossing_on_creates_the_section() {
+        let mut config = Config::default();
+
+        write_preview_advance_across_folders(&mut config, true);
+
+        assert!(config.preview_advance_across_folders());
     }
 }
