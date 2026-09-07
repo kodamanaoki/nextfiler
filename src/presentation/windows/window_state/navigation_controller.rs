@@ -374,6 +374,11 @@ impl NavigationController {
     ///
     /// キーボードの新規タブ（Ctrl+Insert）と IPC 起動（#487）の共通経路。
     ///
+    /// **新しいタブがタブ列のどこへ入るかは設定（`window.new_tab_position`, #1994）に従う。**
+    /// 既定は末尾＝従来どおり。開く**場所**の設定（`window.new_tab_location`, #1261）が
+    /// `open_new_tab_in_pane` の経路だけを対象にしているのと違い、**挿入位置は入口を問わず
+    /// 一律**——「増えたタブがどこに現れるか」が入口ごとに違うと結果が読めなくなる。
+    ///
     /// `seed` は**タブの複製**（#1993）が引き継ぐ状態。`Some` のときは履歴を据えてから列挙を
     /// `NavKind::Replace` で投入し、完了後に複製元の表示状態（カーソル・マーク・スクロール）へ
     /// 戻す（[`navigate_seeded`](Self::navigate_seeded)）。**新しい入口が増えたときの手当ても
@@ -394,12 +399,30 @@ impl NavigationController {
         use crate::presentation::constants::id;
         use crate::presentation::itemviews::item_list_view::ItemListView;
 
+        // 挿入位置（#1994）。**開くたびに読む**——`WindowState` 側に写しを持つと設定ダイアログの
+        // 保存と二重管理になる（`tab_ops::open_new_tab_in_pane` と同じ規約）。借用の都合で
+        // ペインを取り出す前に読む。
+        let position = state
+            .services
+            .config_repository
+            .as_ref()
+            .map(|repo| repo.load())
+            .unwrap_or_default()
+            .new_tab_position();
+
         let Some(pane) = state.ui.pane_manager.panes.get_mut(pane_index) else {
             return;
         };
 
-        // タブ生成 + 現アクティブ ListView を隠す。
-        let new_tab_index = pane.add_tab(path.clone());
+        // タブ生成 + 現アクティブ ListView を隠す。挿し先の基準は**複製元があればそのタブ**
+        // （#1993 の右クリックメニューは非アクティブなタブを押せる）、無ければアクティブタブ。
+        // **連鎖は立てない**（`chain = false`）——ここは開いたタブへ移るので、次に開くときは
+        // 新しいアクティブタブの隣が正しい（[`Pane::add_tab_positioned`] の解説）。
+        let anchor = seed
+            .as_ref()
+            .map(|s| s.source_index)
+            .unwrap_or_else(|| pane.active_tab_index());
+        let new_tab_index = pane.add_tab_positioned(path.clone(), position, anchor, false);
         // 複製で持ち越す履歴は**列挙を投入する前**に据える（#1993）。`Tab::new` が作った 1 件
         // だけの履歴を置き換えるだけで、現在地も FS も動かさない（`adopt_history`）。
         if let Some(seed) = &seed {

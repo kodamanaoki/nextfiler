@@ -94,6 +94,12 @@ pub unsafe fn open_new_tab_in_pane(state: &mut WindowState, window: HWND, pane_i
 /// 設定の対象外——あちらは「いま居る場所をもう 1 枚」＝**アクティブタブ自身と必ず一致する**
 /// ので、合流させるとタブの複製が永久にできなくなる。
 ///
+/// **新しいタブがタブ列のどこへ入るかは設定（`window.new_tab_position`, #1994）に従う。**
+/// 既定は末尾＝従来どおり。「アクティブタブの隣」を選んでいるときは、**連続して開いた分が
+/// 開いた順に右へ並ぶ**（毎回アクティブの隣へ挿すと逆順になる。[`Pane::add_tab_positioned`]）。
+///
+/// [`Pane::add_tab_positioned`]: crate::presentation::components::pane::Pane::add_tab_positioned
+///
 /// [`NavigationController::open_path_in_new_tab`] との違いは「開いたタブへ移らない」こと。
 /// アクティブタブ・アクティブペイン・キーボードフォーカス・ディレクトリ監視・Panel 通知は
 /// **どれも触らない**——見えている場所が変わらない操作なので、変えると中クリックのたびに
@@ -145,7 +151,10 @@ pub unsafe fn open_path_in_background_tab(
     let Some(pane) = state.ui.pane_manager.panes.get_mut(pane_index) else {
         return;
     };
-    let new_tab_index = pane.add_tab(path);
+    // 挿入位置（#1994）。背景タブは**連鎖を立てる**（`chain = true`）——中クリックを連打
+    // したとき、毎回アクティブタブの隣へ挿すと開いた順と並びが逆になるため。
+    let anchor = pane.active_tab_index();
+    let new_tab_index = pane.add_tab_positioned(path, config.new_tab_position(), anchor, true);
     let listview_id = if pane_index == 0 {
         id::LIST_VIEW
     } else {
@@ -733,6 +742,7 @@ pub unsafe fn duplicate_tab(
     let (history, history_index) = tab.navigator.get_history();
     let history = history.to_vec();
     let seed = TabSeed {
+        source_index: tab_index,
         history,
         history_index,
         selection: NavigationController::capture_tab_selection(state, pane_index, tab_index),
@@ -2107,6 +2117,191 @@ mod tests {
             pending.restore.name,
             Some("b.txt".to_string()),
             "複製元のカーソルであるべき（新タブの空のビューからではない）"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // 新規タブの挿入位置（#1994）
+    // -----------------------------------------------------------------------
+
+    use crate::domain::config::NEW_TAB_POSITION_ADJACENT;
+
+    /// 挿入位置の方針を `state` へ差し込む。開く経路は設定を**開くたびに読む**ので、
+    /// `state` へ挿すだけで効く。
+    fn set_new_tab_position(state: &mut WindowState, value: &str) {
+        let config = AppConfig {
+            window: WindowConfig {
+                new_tab_position: Some(value.to_string()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        state.services.config_repository = Some(std::sync::Arc::new(FixedConfigStore(config)));
+    }
+
+    /// 既定（末尾）では背景タブは末尾へ増える。**設定を読まずに常に隣へ挿す実装との差**が
+    /// ここで出る。
+    #[test]
+    fn a_background_tab_appends_at_the_end_by_default() {
+        let (mut state, selected) = state_with_tabs(1);
+
+        unsafe { open_path_in_background_tab(&mut state, null_hwnd(), 0, vpath(r"E:\new")) };
+
+        assert_eq!(
+            tab_paths(&state),
+            vec![
+                vpath(r"C:\"),
+                vpath(r"D:\one"),
+                vpath(r"D:\two"),
+                vpath(r"D:\three"),
+                vpath(r"E:\new"),
+            ]
+        );
+        assert_eq!(state.ui.pane_manager.panes[0].active_tab_index(), 1);
+        assert_eq!(*selected.lock().unwrap(), 1, "帯の選択も動かない");
+    }
+
+    /// `"adjacent"` では背景タブがアクティブタブの右隣へ入る。**手元は動かさない**
+    /// （#1418 の規則）ので、表示中のタブも帯の選択もそのまま。
+    #[test]
+    fn a_background_tab_lands_next_to_the_active_tab_when_configured() {
+        let (mut state, selected) = state_with_tabs(1);
+        set_new_tab_position(&mut state, NEW_TAB_POSITION_ADJACENT);
+
+        unsafe { open_path_in_background_tab(&mut state, null_hwnd(), 0, vpath(r"E:\new")) };
+
+        assert_eq!(
+            tab_paths(&state),
+            vec![
+                vpath(r"C:\"),
+                vpath(r"D:\one"),
+                vpath(r"E:\new"),
+                vpath(r"D:\two"),
+                vpath(r"D:\three"),
+            ]
+        );
+        assert_eq!(
+            state.ui.pane_manager.panes[0].active_tab_index(),
+            1,
+            "背景タブは表示中のタブを動かさない"
+        );
+        assert_eq!(*selected.lock().unwrap(), 1);
+    }
+
+    /// **連続して開いても開いた順に右へ並ぶ**（#1994 の本命）。毎回「アクティブの隣」へ
+    /// 挿す実装だと `[C, B, A]` と逆順になる。
+    #[test]
+    fn background_tabs_opened_in_a_row_keep_their_order() {
+        let (mut state, _) = state_with_tabs(0);
+        set_new_tab_position(&mut state, NEW_TAB_POSITION_ADJACENT);
+
+        for name in [r"E:\a", r"E:\b", r"E:\c"] {
+            unsafe { open_path_in_background_tab(&mut state, null_hwnd(), 0, vpath(name)) };
+        }
+
+        assert_eq!(
+            tab_paths(&state),
+            vec![
+                vpath(r"C:\"),
+                vpath(r"E:\a"),
+                vpath(r"E:\b"),
+                vpath(r"E:\c"),
+                vpath(r"D:\one"),
+                vpath(r"D:\two"),
+                vpath(r"D:\three"),
+            ],
+            "開いた順に右へ並ぶ"
+        );
+    }
+
+    /// タブの複製（#1993）も挿入位置の設定に従う——**入口を問わず一律**が #1994 の規約。
+    /// **基準は押したタブ**で、表示中のタブではない（右クリックメニュー #1734 は非アクティブな
+    /// タブを押せる）。足場は「押したタブ ≠ アクティブタブ、かつどちらも末尾でない」形で
+    /// なければならない——末尾を押すと隣も末尾も同じ位置になり、直しても壊しても緑になる。
+    #[test]
+    fn a_duplicated_tab_lands_next_to_its_source_when_configured() {
+        let (mut state, _) = state_with_tabs(3);
+        set_new_tab_position(&mut state, NEW_TAB_POSITION_ADJACENT);
+
+        // 押したのは 1 番目（非アクティブ）。表示中は 3 番目。
+        unsafe { duplicate_tab(&mut state, null_hwnd(), 0, 1) };
+
+        assert_eq!(
+            tab_paths(&state),
+            vec![
+                vpath(r"C:\"),
+                vpath(r"D:\one"),
+                vpath(r"D:\one"),
+                vpath(r"D:\two"),
+                vpath(r"D:\three"),
+            ],
+            "複製は押したタブの右隣（アクティブタブの隣＝末尾ではない）"
+        );
+        assert_eq!(
+            state.ui.pane_manager.panes[0].active_tab_index(),
+            2,
+            "複製先がアクティブになる"
+        );
+    }
+
+    /// 前面で開く経路（`Ctrl+Insert` / タブバーの +）も設定に従い、**開いたタブへ移る**。
+    #[test]
+    fn a_new_tab_lands_next_to_the_active_tab_when_configured() {
+        let (mut state, selected) = state_with_tabs(1);
+        set_new_tab_position(&mut state, NEW_TAB_POSITION_ADJACENT);
+
+        unsafe { open_new_tab_in_pane(&mut state, null_hwnd(), 0) };
+
+        assert_eq!(
+            tab_paths(&state),
+            vec![
+                vpath(r"C:\"),
+                vpath(r"D:\one"),
+                vpath(r"D:\one"),
+                vpath(r"D:\two"),
+                vpath(r"D:\three"),
+            ],
+            "カレントパスをもう 1 枚、アクティブタブの右隣へ"
+        );
+        assert_eq!(
+            state.ui.pane_manager.panes[0].active_tab_index(),
+            2,
+            "開いたタブへ移る"
+        );
+        // 帯の選択は**新しいタブを指さない**のが正しい。前面で開く経路では
+        // `Pane::set_active_tab_index` が帯に触らず、`update_active_tab_text`（初回列挙の
+        // 完了時）が据えるため。ここで見るのは「挿し込みで**別のタブへ滑らない**」ことで、
+        // 元のタブ（`D:\one`）を指したままなら `insert_tab` のずらし規則が効いている。
+        assert_eq!(
+            *selected.lock().unwrap(),
+            1,
+            "挿し込みが手前で起きていないので帯は元のタブを指したまま"
+        );
+    }
+
+    /// 前面で開く経路は**連鎖を立てない**。立ててしまうと、そのあと手元を戻して背景タブを
+    /// 開いたときに 1 つ余計に右へずれる。
+    #[test]
+    fn a_foreground_tab_does_not_leave_a_chain_behind() {
+        let (mut state, _) = state_with_tabs(0);
+        set_new_tab_position(&mut state, NEW_TAB_POSITION_ADJACENT);
+
+        unsafe { open_new_tab_in_pane(&mut state, null_hwnd(), 0) };
+        // 開いたタブ（index 1）がアクティブ。手元を先頭へ戻してから背景タブを開く。
+        state.ui.pane_manager.panes[0].switch_tab(0);
+        unsafe { open_path_in_background_tab(&mut state, null_hwnd(), 0, vpath(r"E:\bg")) };
+
+        assert_eq!(
+            tab_paths(&state),
+            vec![
+                vpath(r"C:\"),
+                vpath(r"E:\bg"),
+                vpath(r"C:\"),
+                vpath(r"D:\one"),
+                vpath(r"D:\two"),
+                vpath(r"D:\three"),
+            ],
+            "連鎖が残っていなければ、いま居るタブの隣へ入る"
         );
     }
 }
