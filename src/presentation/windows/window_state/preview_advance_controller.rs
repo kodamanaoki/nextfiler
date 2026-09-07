@@ -11,12 +11,19 @@
 //! を**明示的に呼ぶ**のは、`set_selected_item` がビューの外から呼ぶ操作だから。実機でも
 //! `ILVN_COMMAND_TARGET_CHANGED` はその場では飛ばず、`invalidate()` が起こす次の `WM_PAINT`
 //! の出口（`item_list_view.rs::wnd_proc` → `notify_command_target_if_changed`）でようやく
-//! 飛ぶ。モックのビューにはメッセージループが無いのでこの経路は永久に飛ばない
-//! （`SearchController::perform_search_and_jump` と `toggle_selection_and_advance` も同じ理由で
-//! 同じ手当てをしている）。合流点を直接呼べば実機でもテストでも決定的に追随する。
-//! 二重に呼ばれても `update_for_selection` は `preview_shown` の比較で弾くので害はない。
+//! 飛ぶ。モックのビューにはメッセージループが無いのでこの経路は永久に飛ばない。合流点を
+//! 直接呼べば実機でもテストでも決定的に追随する。二重に呼ばれても `update_for_selection` は
+//! `preview_shown` の比較で弾くので害はない。
+//!
+//! **プレビューを明示的に追随させるのはここが最初である。** ビューの外からカーソルを動かす
+//! 既存の経路（`SearchController::perform_search_and_jump` / `toggle_selection_and_advance`）が
+//! 明示的に呼んでいるのは `RolesController::update_roles_viewport_for_active_tab`（#1116）
+//! だけで、プレビュー側は次の `WM_PAINT` に任せている——あちらはカーソルを動かすことが目的で、
+//! プレビューは付随だからである。ここは**プレビューを動かすことが目的**なので、同じ経路に
+//! 任せると「送ったのに変わらない」がテストから見えない。
 
 use super::layout_state::PendingAdvance;
+use super::tab::PendingAdvanceLanding;
 use super::{
     DirectoryListingController, NavigationController, PreviewController, RolesController,
     WindowState,
@@ -172,6 +179,7 @@ impl PreviewAdvanceController {
             job_id,
             view_id,
             dir,
+            parent,
             from_folder_name,
         });
     }
@@ -227,15 +235,26 @@ impl PreviewAdvanceController {
         }
 
         let pane_index = state.ui.pane_manager.active_pane_index();
-        let same_tab = state
+        let still_here = state
             .ui
             .pane_manager
             .panes
             .get(pane_index)
-            .is_some_and(|pane| pane.active_tab().view_id == pending.view_id);
-        if !same_tab {
-            // 待っている間に別のタブ／ペインへ移った。**黙って捨てる**——トーストも出さない
-            // （利用者はもう別の場所を見ており、そこで何かが起きたと読めてしまう）。
+            .is_some_and(|pane| {
+                // タブが入れ替わっていないこと。
+                pane.active_tab().view_id == pending.view_id
+                // **かつ、そのタブがまだ同じ場所に居ること。** `view_id` はタブごとに 1 度
+                // 採番されるだけで移動しても変わらないので、これを欠くと「待っている間に
+                // 同じタブで別の場所へ移った」が素通りし、古い親の一覧から選んだ隣へ飛ぶ。
+                && pane
+                    .get_current_path()
+                    .parent()
+                    .is_some_and(|now| now.to_canonical_url() == pending.parent.to_canonical_url())
+            });
+        if !still_here {
+            // 待っている間に別のタブ／ペインへ移った、あるいは同じタブで別の場所へ移った。
+            // **黙って捨てる**——トーストも出さない（利用者はもう別の場所を見ており、そこで
+            // 何かが起きたと読めてしまう）。
             return;
         }
 
@@ -250,8 +269,12 @@ impl PreviewAdvanceController {
                 return;
             }
         };
-        // 隣の順は**表示順**で決める。列挙は FS の都合の順（ローカルなら FindFirstFileW 順）で
-        // 返るので、並べ直さないと「次のフォルダー」が押すたびに変わる。
+        // 隣の順は**表示順**で決める。`TreeExpansionJob::new_for_directory` はディレクトリだけを
+        // 残して `name.cmp` で並べて返すが、あれは**自然順の設定（#1357）を見ない**素の比較なので、
+        // 一覧で `file2` → `file10` に見える利用者に対して隣の順だけ `file10` → `file2` になる。
+        //
+        // ここで揃うのは自然順までで、**そのフォルダーに保存された並べ替え（#478）は見ない**
+        // ——隣の順は常に名前順である（仕様。`docs/dev/specs/operations/commands.md`）。
         crate::application::item_model::sort_in_display_order(&mut items);
 
         let Some(sibling) = Self::pick_sibling(&items, &pending.from_folder_name, pending.dir)
@@ -265,22 +288,28 @@ impl PreviewAdvanceController {
         };
 
         // 行から行き先を組むのは `child_for_listing_item` の 1 本へ通す（#1715 / #1774 の規則を
-        // 書き写さない）。基点は**親**——隣は「いま居るフォルダーの子」ではない。
-        let Some(parent) = state.ui.pane_manager.panes[pane_index]
-            .get_current_path()
-            .parent()
-        else {
-            return;
-        };
-        let destination =
-            parent.child_for_listing_item(&sibling.path.to_string_lossy(), &sibling.name);
+        // 書き写さない）。基点は**列挙を投げたときの親**——現在地から取り直すと、上の照合を
+        // すり抜けた場合に古い隣を新しい親の鎖へ継ぐことになる。
+        let destination = pending
+            .parent
+            .child_for_listing_item(&sibling.path.to_string_lossy(), &sibling.name);
 
-        // 着地点はナビゲートを投げる前に預ける。列挙が確定したところ（`apply_items_to_pane`）が
-        // 1 回だけ取り出して使う。
-        state.ui.pane_manager.panes[pane_index]
-            .active_tab_mut()
-            .pending_advance_landing = Some(AdvanceLanding::for_direction(pending.dir));
         NavigationController::navigate_to_path(state, window, pane_index, destination, None);
+
+        // 着地点は**投げたあと**に、その列挙ジョブへ結びつけて預ける（#1049 の
+        // `pending_selection` と同じ形）。投げる前に置くと、ナビゲーションが失敗して列挙が
+        // 始まらなかったときに着地点だけが残り、そのタブの次の列挙が食う。
+        let landing = AdvanceLanding::for_direction(pending.dir);
+        if let Some(tab) = state
+            .ui
+            .pane_manager
+            .panes
+            .get_mut(pane_index)
+            .map(|pane| pane.active_tab_mut())
+            && let Some(job) = tab.in_flight_listing
+        {
+            tab.pending_advance_landing = Some(PendingAdvanceLanding { job, landing });
+        }
     }
 
     /// 親の一覧から隣のフォルダーを選ぶ純関数（#1408）。
@@ -669,6 +698,53 @@ mod tests {
         );
     }
 
+    /// 設定を on にすれば端で親を列挙し、**待っている間は投げ直さない**。
+    ///
+    /// 再入の関門を落とすと、送りを連打したぶんだけ列挙が積み上がる（NAS では 1 回が数秒
+    /// 掛かる経路なので、押した回数だけ往復が残る）。
+    #[test]
+    fn crossing_scans_the_parent_once_while_it_is_waiting() {
+        use crate::domain::config::{AppConfig, PreviewConfig};
+        use crate::presentation::windows::window_state::pane_test_support::{
+            FixedConfigStore, attach_listing_job_manager,
+        };
+
+        let mut state = state_in_subfolder();
+        let _requested = attach_listing_job_manager(&mut state);
+        state.services.config_repository = Some(std::sync::Arc::new(FixedConfigStore(AppConfig {
+            preview: Some(PreviewConfig {
+                advance_across_folders: Some(true),
+            }),
+            ..Default::default()
+        })));
+        DirectoryListingController::apply_items_to_pane(
+            &mut state,
+            0,
+            vec![mk_item("only.txt")],
+            Some("only.txt"),
+            true,
+        )
+        .expect("apply_items_to_pane should succeed");
+
+        PreviewAdvanceController::advance(&mut state, AdvanceDirection::Next);
+        let first = state
+            .ui
+            .layout_state
+            .preview_advance
+            .as_ref()
+            .map(|pending| pending.job_id);
+        assert!(first.is_some(), "端で親フォルダーの列挙を投げること");
+
+        PreviewAdvanceController::advance(&mut state, AdvanceDirection::Next);
+        let second = state
+            .ui
+            .layout_state
+            .preview_advance
+            .as_ref()
+            .map(|pending| pending.job_id);
+        assert_eq!(second, first, "待っている間は投げ直さないこと");
+    }
+
     /// `C:\work\sub` を開いた状態。親（`C:\work`）があるので越境の対象になる。
     fn state_in_subfolder() -> WindowState {
         use crate::presentation::windows::window_state::pane_test_support::create_test_state_with_fs;
@@ -691,12 +767,30 @@ mod tests {
         state
     }
 
+    /// 親の一覧の行として渡すフォルダー。**パスは相対**にしてある。
+    ///
+    /// 絶対パスにすると `child_for_listing_item` が先頭の「絶対パスならそのまま」分岐で抜け、
+    /// **基点を一切見ない**——基点を取り違える実装でも同じ行き先になるので、行き先を突き合わせる
+    /// テストが何も守らなくなる。相対なら `join(display_name)` に落ち、基点が効く（ID ベースの
+    /// クラウドで `id_based_child` が効くのと同じ位置）。
+    fn sibling_row(name: &str) -> FileItem {
+        FileItem::new(
+            name.to_string(),
+            std::path::PathBuf::from(name),
+            FileType::Directory,
+            0,
+            None,
+            0,
+        )
+    }
+
     fn waiting_for_siblings(state: &mut WindowState, job_id: JobId) {
         let view_id = state.ui.pane_manager.panes[0].active_tab().view_id;
         state.ui.layout_state.preview_advance = Some(PendingAdvance {
             job_id,
             view_id,
             dir: AdvanceDirection::Next,
+            parent: VirtualPath::from_physical(std::path::PathBuf::from("C:\\work")),
             from_folder_name: "sub".to_string(),
         });
     }
@@ -705,17 +799,74 @@ mod tests {
         state.ui.pane_manager.panes[0]
             .active_tab()
             .pending_advance_landing
+            .map(|pending| pending.landing)
     }
 
-    /// 隣が決まったら、**着地点を預けてから**ナビゲートすること。
+    /// 隣が決まったら、**その隣へナビゲートし、着地点をその列挙ジョブへ結びつける**こと。
     ///
-    /// 預けを落とすと、着いた先でカーソルが `..` に乗る（`SelectionStrategy` が
-    /// `FirstFile` ではなく既定へ落ちる）＝送ったのにプレビューがフォルダー情報になる。
+    /// 見るのは 2 つ。**行き先**（控えた親を基点に組むこと。現在地から親を取り直す実装だと、
+    /// 上の照合をすり抜けた場合に古い隣を新しい親の鎖へ継ぐ）と、**着地点がジョブに結ばれて
+    /// いること**（結ばないと、ナビゲーションが失敗したときに置き去りになり、そのタブの次の
+    /// 列挙が食う）。
     #[test]
-    fn crossing_records_where_to_land_before_navigating() {
+    fn crossing_navigates_to_the_sibling_and_binds_the_landing_to_that_listing() {
+        use crate::presentation::windows::window_state::pane_test_support::attach_listing_job_manager;
+
+        let mut state = state_in_subfolder();
+        let requested = attach_listing_job_manager(&mut state);
+        let job_id = JobId::from_raw(7);
+        waiting_for_siblings(&mut state, job_id);
+
+        PreviewAdvanceController::on_siblings_ready(
+            &mut state,
+            HWND::default(),
+            job_id,
+            Ok(vec![sibling_row("sub"), sibling_row("tail")]),
+        );
+
+        let went_to = requested
+            .recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT)
+            .expect("隣のフォルダーへの列挙が投入されること");
+        assert_eq!(
+            went_to.to_canonical_url(),
+            VirtualPath::from_physical(std::path::PathBuf::from("C:\\work\\tail"))
+                .to_canonical_url(),
+            "控えた親（C:\\work）を基点に隣を組むこと"
+        );
+        assert_eq!(
+            landing(&state),
+            Some(AdvanceLanding::FirstFile),
+            "次のフォルダーの最初のファイルへ着地すると預けること"
+        );
+        let bound = state.ui.pane_manager.panes[0]
+            .active_tab()
+            .pending_advance_landing
+            .map(|pending| pending.job);
+        assert_eq!(
+            bound,
+            state.ui.pane_manager.panes[0]
+                .active_tab()
+                .in_flight_listing,
+            "着地点を、いま投げた列挙ジョブへ結びつけること"
+        );
+    }
+
+    /// 待っている間に**同じタブで別の場所へ移った**結果は捨てる。
+    ///
+    /// `view_id` はタブごとに 1 度採番されるだけで移動しても変わらないので、タブの照合だけ
+    /// では通ってしまう。通すと、古い親の一覧から選んだ隣へタブが飛ぶ。
+    #[test]
+    fn a_sibling_scan_for_a_folder_we_have_left_is_dropped() {
         let mut state = state_in_subfolder();
         let job_id = JobId::from_raw(7);
         waiting_for_siblings(&mut state, job_id);
+        // 待っている間に別の場所（親が `C:\` になる場所）へ移った。
+        let _ = state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .navigator
+            .set_path(VirtualPath::from_physical(std::path::PathBuf::from(
+                "C:\\work",
+            )));
 
         PreviewAdvanceController::on_siblings_ready(
             &mut state,
@@ -724,11 +875,7 @@ mod tests {
             Ok(vec![dir_item("sub"), dir_item("tail")]),
         );
 
-        assert_eq!(
-            landing(&state),
-            Some(AdvanceLanding::FirstFile),
-            "次のフォルダーの最初のファイルへ着地すると預けること"
-        );
+        assert_eq!(landing(&state), None, "離れた場所の結果で動かさないこと");
     }
 
     /// より新しい要求が待っているときに届いた古い結果は捨て、**控えは残す**。

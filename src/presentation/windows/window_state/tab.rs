@@ -25,7 +25,7 @@ pub struct Tab {
     ///
     /// `target_name` より優先する——越境の行き先は「名前で探す 1 行」ではなく「端のファイル」で、
     /// どちらも指定されている状態は作らない。
-    pub pending_advance_landing: Option<crate::presentation::windows::window_state::AdvanceLanding>,
+    pub pending_advance_landing: Option<PendingAdvanceLanding>,
     /// このタブで実行中の listing ジョブ。新ナビ投入時に旧ジョブを `request_cancel` し、
     /// 完了通知時に JobId 一致で stale 結果を破棄するための識別子。
     pub in_flight_listing: Option<JobId>,
@@ -142,6 +142,21 @@ pub struct PendingSelection {
     pub job: JobId,
     /// 復帰先。
     pub restore: SelectionRestore,
+}
+
+/// 列挙ジョブに紐づけた越境の着地点（#1408）。[`PendingSelection`] と同じ形で job_id に束ねる。
+///
+/// **束ねないと 2 通り壊れる。** 投げたナビゲーションが失敗したとき（パスを解決できない・列挙が
+/// エラー）着地点だけが残り、**そのタブの次の列挙**（後日の任意のナビゲーションや `F5`）がそれを
+/// 食って、戻すはずのカーソルが端のファイルへ飛ぶ。逆に、ナビゲーションの着地より先に旧
+/// フォルダーの監視由来の再列挙が確定すると、そちらが着地点を横取りして旧フォルダーのカーソルが
+/// 動き、本来の着地は既定へ落ちて `..` に乗る。
+#[derive(Debug, Clone, Copy)]
+pub struct PendingAdvanceLanding {
+    /// この着地点を載せた列挙ジョブ。完了通知の `job_id` と一致しなければ陳腐化として捨てる。
+    pub job: JobId,
+    /// 着地先の端。
+    pub landing: crate::presentation::windows::window_state::AdvanceLanding,
 }
 
 /// 再列挙のあと表示状態を戻すためのヒント（#1049 / #1407）。

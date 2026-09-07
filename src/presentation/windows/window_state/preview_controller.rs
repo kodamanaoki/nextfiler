@@ -768,7 +768,7 @@ impl PreviewController {
     fn build_image_menu(
         builder: crate::presentation::components::menu_builder::MenuBuilder,
     ) -> crate::presentation::components::menu_builder::MenuBuilder {
-        builder
+        let image_ops = builder
             .add_item(
                 menu::IDM_PREVIEW_ROTATE_LEFT,
                 &crate::fl!("menu-preview-rotate-left"),
@@ -801,7 +801,19 @@ impl PreviewController {
             )
             // プレビューの送り（#1408）。画像を映しているときも、次/前の「ファイル」へ
             // 送れてよい（対象は画像に限らない）。
-            .add_separator()
+            .add_separator();
+        Self::build_advance_items(image_ops)
+    }
+
+    /// プレビューの送り（#1408）の 2 項目を積む。
+    ///
+    /// **3 つのメニュー（画像／テキスト／それ以外）が同じ 2 項目を出す**ので、並びとラベルを
+    /// 1 か所に持つ。片方だけ順序を変えると、同じ右クリックが映しているものによって違う並びに
+    /// なる。`WindowState` を触らないので、ポップアップの「開く前」の区間から呼べる（#1725）。
+    fn build_advance_items(
+        builder: crate::presentation::components::menu_builder::MenuBuilder,
+    ) -> crate::presentation::components::menu_builder::MenuBuilder {
+        builder
             .add_item(menu::IDM_PREVIEW_PREV, &crate::fl!("menu-preview-prev"))
             .add_item(menu::IDM_PREVIEW_NEXT, &crate::fl!("menu-preview-next"))
     }
@@ -888,16 +900,37 @@ impl PreviewController {
                             PopupRequest::new(builder, window, anchor).with_data(opened_at),
                         );
                     }
-                    let source = Self::is_active(state)
-                        .then(|| state.ui.layout_state.preview_text_source.clone())
-                        .flatten();
-                    let Some(source) = source else {
+                    // プレビューを閉じているならメニューそのものが無意味（送りも効かない）。
+                    if !Self::is_active(state) {
                         if let Some(toast) = &mut state.ui.toast_manager {
                             toast.show(ToastOptions::warning(crate::fl!(
                                 "toast-preview-encoding-unavailable"
                             )));
                         }
                         return None;
+                    }
+                    let source = state.ui.layout_state.preview_text_source.clone();
+                    let Some(source) = source else {
+                        // テキストでも画像でもない（`IPreviewHandler` に委ねる PDF / Office、
+                        // フォルダー情報、複数選択ダイジェスト、「プレビューできません」）。
+                        // **文字コードと全文読み込みは出せないが、送りは出せる**——送りは映して
+                        // いる内容ではなく一覧のカーソルに対する操作だから。ここで何も出さずに
+                        // 帰ると、既定キーを配っていない以上 PDF を送り読みする入口が
+                        // コマンドパレットだけになる（#1408）。
+                        let anchor = Self::popup_anchor(state, window);
+                        let theme = &state.ui.theme_state.theme;
+                        let builder = MenuBuilder::new_popup()
+                            .ok()?
+                            .with_icon_style(MenuIconStyle::from_tokens(
+                                theme.colors(),
+                                theme.scale(16),
+                            ))
+                            .with_style(MenuPopupStyle::from_theme(theme));
+                        let builder = Self::build_advance_items(builder);
+                        let opened_at = state.ui.layout_state.preview_generation;
+                        return Some(
+                            PopupRequest::new(builder, window, anchor).with_data(opened_at),
+                        );
                     };
                     let can_load_more = source.truncated && Self::can_load_more(state);
                     let current = state.ui.layout_state.preview_encoding_override;
@@ -924,11 +957,8 @@ impl PreviewController {
                     builder = builder
                         .add_separator()
                         .add_submenu(encodings, &crate::fl!("menu-preview-encoding"));
-                    // プレビューの送り（#1408）。画像側（`build_image_menu`）と同じ2項目。
-                    builder = builder
-                        .add_separator()
-                        .add_item(menu::IDM_PREVIEW_PREV, &crate::fl!("menu-preview-prev"))
-                        .add_item(menu::IDM_PREVIEW_NEXT, &crate::fl!("menu-preview-next"));
+                    // プレビューの送り（#1408）。画像側（`build_image_menu`）と同じ 2 項目。
+                    builder = Self::build_advance_items(builder.add_separator());
                     // 開いた時点のプレビューを持ち越す（`apply_preview_menu_choice` 参照）。
                     let opened_at = state.ui.layout_state.preview_generation;
                     Some(PopupRequest::new(builder, window, anchor).with_data(opened_at))

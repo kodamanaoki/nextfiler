@@ -900,8 +900,8 @@ impl DirectoryListingController {
                 //
                 // 越境の着地（#1408）が最優先。あちらは「隣のフォルダーへ送った」結果なので、
                 // 行き先は端の**ファイル**で決まっており、名前でも位置でも表せない。
-                let strategy = if let Some(landing) = tab.pending_advance_landing.take() {
-                    match landing {
+                let strategy = if let Some(pending) = tab.pending_advance_landing.take() {
+                    match pending.landing {
                         AdvanceLanding::FirstFile => SelectionStrategy::FirstFile,
                         AdvanceLanding::LastFile => SelectionStrategy::LastFile,
                     }
@@ -1580,6 +1580,13 @@ impl DirectoryListingController {
             if !matches!(&tab.pending_selection, Some(p) if p.job == job_id) {
                 tab.pending_selection = None;
             }
+            // 越境の着地点（#1408）も同じ規則で捨てる。投げたナビゲーションが失敗すると
+            // `apply_items_to_pane` へ到達しないまま着地点だけが残り、**そのタブの次の列挙**が
+            // それを食ってカーソルが端のファイルへ飛ぶ。横取り（旧フォルダーの監視由来の
+            // 再列挙が先に確定する）も同じ照合で防げる。
+            if !matches!(&tab.pending_advance_landing, Some(p) if p.job == job_id) {
+                tab.pending_advance_landing = None;
+            }
         }
 
         let prepared = match result {
@@ -2175,6 +2182,7 @@ mod tests {
         icon_role_submitted, mk_item, nav_commit, seed_list_with_viewport,
         sync_status_role_submitted,
     };
+    use crate::presentation::windows::window_state::tab::PendingAdvanceLanding;
     use crate::tests::modal_pump::with_modal_pump;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
@@ -2204,19 +2212,38 @@ mod tests {
     }
 
     /// 越境の着地（#1408）で `landing` を預けた状態の一覧を作り、カーソルが落ちた行を返す。
-    fn land_with(landing: AdvanceLanding, items: Vec<FileItem>) -> Option<i32> {
+    ///
+    /// `target_name` も渡せる——**着地は名前指定より優先する**という順序を、片方だけ渡す
+    /// テストでは固定できないため。
+    fn land_with_target(
+        landing: AdvanceLanding,
+        items: Vec<FileItem>,
+        target_name: Option<&str>,
+    ) -> (Option<i32>, Option<AdvanceLanding>) {
         let mut state = create_test_state();
         attach_mock_list_view(&mut state);
         state.ui.pane_manager.panes[0]
             .active_tab_mut()
-            .pending_advance_landing = Some(landing);
-        DirectoryListingController::apply_items_to_pane(&mut state, 0, items, None, true)
+            .pending_advance_landing = Some(PendingAdvanceLanding {
+            job: JobId::from_raw(1),
+            landing,
+        });
+        DirectoryListingController::apply_items_to_pane(&mut state, 0, items, target_name, true)
             .expect("apply_items_to_pane should succeed");
-        state.ui.pane_manager.panes[0]
+        let focused = state.ui.pane_manager.panes[0]
             .active_tab()
             .list_view
-            .as_ref()?
-            .get_focused_item_index()
+            .as_ref()
+            .and_then(|lv| lv.get_focused_item_index());
+        let left_over = state.ui.pane_manager.panes[0]
+            .active_tab()
+            .pending_advance_landing
+            .map(|p| p.landing);
+        (focused, left_over)
+    }
+
+    fn land_with(landing: AdvanceLanding, items: Vec<FileItem>) -> Option<i32> {
+        land_with_target(landing, items, None).0
     }
 
     /// 隣のフォルダーへ進んだ着地は、**最初のファイル**であって最初の行ではない（#1408）。
@@ -2246,6 +2273,125 @@ mod tests {
             vec![parent_dir_item(), mk_item("first.txt"), mk_item("last.txt")],
         );
         assert_eq!(landed, Some(2));
+    }
+
+    /// 着地は `target_name` より**優先する**（#1408）。
+    ///
+    /// 分岐の順を入れ替える変異を、片方だけ渡すテストは捕まえない。越境のナビゲーションは
+    /// `target_name: None` で投げるので実運用で両方が立つことはないが、順序を決めているのは
+    /// この分岐なので、その決めを固定しておく。
+    #[test]
+    fn the_landing_wins_over_the_target_name() {
+        let (focused, _) = land_with_target(
+            AdvanceLanding::FirstFile,
+            vec![
+                parent_dir_item(),
+                mk_item("first.txt"),
+                mk_item("named.txt"),
+            ],
+            Some("named.txt"),
+        );
+        assert_eq!(focused, Some(1), "名前指定ではなく最初のファイルへ着くこと");
+    }
+
+    /// 着地は**1 回だけ**使い切る（#1408）。
+    ///
+    /// `take()` を `as_ref().copied()` にする変異は、消費後も残った着地を次の列挙が食う
+    /// （置き去り）ことを意味するが、着地そのものを見るテストでは緑のまま通る。
+    #[test]
+    fn the_landing_is_consumed_once() {
+        let (_, left_over) = land_with_target(
+            AdvanceLanding::FirstFile,
+            vec![parent_dir_item(), mk_item("first.txt")],
+            None,
+        );
+        assert_eq!(left_over, None, "使った着地を残さないこと");
+    }
+
+    /// 越境の着地点は**それを載せた列挙ジョブのものだけ**が有効（#1408。#1049 の
+    /// `pending_selection` と同じ規則）。
+    ///
+    /// job で結ばないと 2 通り壊れる。投げたナビゲーションが失敗して `apply_items_to_pane` へ
+    /// 届かなかった着地点がタブに残り、**そのタブの次の列挙**が食ってカーソルが端のファイルへ
+    /// 飛ぶ（置き去り）。逆に、着地より先に旧フォルダーの監視由来の再列挙が確定すると、そちらが
+    /// 着地点を横取りする。どちらも「別のジョブの完了で捨てる」で塞がる。
+    #[test]
+    fn a_landing_is_dropped_when_another_listing_completes_first() {
+        let mut state = create_test_state();
+        attach_mock_list_view(&mut state);
+        let window = HWND(std::ptr::null_mut());
+
+        // 越境が job 5 の列挙へ着地点を預けた。
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .pending_advance_landing = Some(PendingAdvanceLanding {
+            job: JobId::from_raw(5),
+            landing: AdvanceLanding::FirstFile,
+        });
+
+        // ところが別の列挙（job 6）が先に確定する。
+        let other = JobId::from_raw(6);
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .in_flight_listing = Some(other);
+        DirectoryListingController::handle_list_dir_complete(
+            &mut state,
+            window,
+            ListDirCompletion {
+                job_id: other,
+                pane_index: 0,
+                path: VirtualPath::from_physical(PathBuf::from("C:\\elsewhere")),
+                result: Err(AppError::OperationCancelled),
+            },
+        );
+
+        assert!(
+            state.ui.pane_manager.panes[0]
+                .active_tab()
+                .pending_advance_landing
+                .is_none(),
+            "別の列挙の完了で着地点を捨てること"
+        );
+    }
+
+    /// 逆に、**自分が載せたジョブの完了なら着地点は生き残る**（上の破棄が広すぎないこと）。
+    #[test]
+    fn a_landing_survives_the_completion_of_its_own_listing() {
+        let mut state = create_test_state();
+        attach_mock_list_view(&mut state);
+        let window = HWND(std::ptr::null_mut());
+
+        let mine = JobId::from_raw(5);
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .pending_advance_landing = Some(PendingAdvanceLanding {
+            job: mine,
+            landing: AdvanceLanding::FirstFile,
+        });
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .in_flight_listing = Some(mine);
+
+        // キャンセルで終わる（`apply_items_to_pane` へ進まない）ので、着地点は消費されずに残る。
+        DirectoryListingController::handle_list_dir_complete(
+            &mut state,
+            window,
+            ListDirCompletion {
+                job_id: mine,
+                pane_index: 0,
+                path: VirtualPath::from_physical(PathBuf::from("C:\\mine")),
+                result: Err(AppError::OperationCancelled),
+            },
+        );
+
+        assert_eq!(
+            state.ui.pane_manager.panes[0]
+                .active_tab()
+                .pending_advance_landing
+                .map(|pending| pending.landing),
+            Some(AdvanceLanding::FirstFile),
+            "自分の列挙の完了では着地点を捨てないこと"
+        );
     }
 
     /// ファイルが 1 つも無いフォルダーへ着いたときだけ先頭へ落ちる（そこから送りを押せば
