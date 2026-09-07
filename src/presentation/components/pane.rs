@@ -33,7 +33,8 @@ struct AdjacentAnchor {
 ///
 /// 素直に毎回 `from + 1` へ挿すと、**中クリックを連打したとき開いた順と並びが逆になる**
 /// （DOpus の「隣」設定がそうなる）。そこで直前に挿したタブ (`chain.1`) を覚えて
-/// その右へ続ける——「最初の 1 枚だけ隣、以降はその右」。
+/// その右へ続ける——「最初の 1 枚だけ隣、以降はその右」。連鎖は**入口で分けない**ので、
+/// 同じタブから開いたものは前面・背景・複製が混ざっても開いた順に並ぶ。
 ///
 /// 連鎖は次の**どれか 1 つでも外れたらやり直す**（`from + 1` へ戻る）。どれも
 /// 「利用者の手元が動いた／連鎖の足場が消えた」ことを意味するため:
@@ -456,15 +457,16 @@ impl Pane {
     /// 非アクティブなタブを押せるので、アクティブ基準にすると押した場所から離れて複製が生える。
     /// 場所も履歴も表示状態も押したタブから採る #1993 の規約に、挿し先も揃える。
     ///
-    /// `chain` は**連続して開いたときに開いた順を保つ**ための印（[`adjacent_insert_index`]）。
-    /// 背景タブだけが `true` を渡す——前面タブは開くたびにアクティブタブ自身が新しいタブへ
-    /// 移るので、毎回「その隣」を選ぶだけで自然に開いた順に並ぶ。
+    /// **連鎖（[`adjacent_insert_index`]）は入口で分けない。** `Adjacent` で挿した回は必ず
+    /// 「`anchor` から最後に開いたタブ」を更新する——読むときだけ連鎖を見て更新しない経路が
+    /// あると、その次に同じ `anchor` から開いたタブが**先に開いたタブより左**へ入り、
+    /// #1994 が消したはずの逆順がそのまま戻る（セルフレビュー high）。前面で開く経路は開いた
+    /// タブへ移るので、次回の `anchor` が連鎖の基準と一致せず自然にやり直しになる。
     pub fn add_tab_positioned(
         &mut self,
         path: VirtualPath,
         position: NewTabPosition,
         anchor: usize,
-        chain: bool,
     ) -> usize {
         let anchor = anchor.min(self.tabs.len() - 1);
         let index = match position {
@@ -480,7 +482,7 @@ impl Pane {
         };
         let anchor_view = self.tabs[anchor].view_id;
         let inserted = self.add_tab_at(path, index);
-        if chain && position == NewTabPosition::Adjacent {
+        if position == NewTabPosition::Adjacent {
             self.adjacent_anchor = Some(AdjacentAnchor {
                 anchor: anchor_view,
                 last: self.tabs[inserted].view_id,
@@ -1426,12 +1428,7 @@ mod tests {
         let (mut pane, current_sel) = pane_with_tabs(0, 0);
 
         for name in ["A", "B", "C"] {
-            pane.add_tab_positioned(
-                vpath(&format!("D:\\{name}")),
-                NewTabPosition::Adjacent,
-                0,
-                true,
-            );
+            pane.add_tab_positioned(vpath(&format!("D:\\{name}")), NewTabPosition::Adjacent, 0);
         }
 
         assert_eq!(
@@ -1448,8 +1445,8 @@ mod tests {
     fn switching_tabs_starts_a_new_adjacent_chain() {
         let (mut pane, _) = pane_with_tabs(1, 0);
 
-        pane.add_tab_positioned(vpath(r"D:\A"), NewTabPosition::Adjacent, 0, true);
-        pane.add_tab_positioned(vpath(r"D:\B"), NewTabPosition::Adjacent, 0, true);
+        pane.add_tab_positioned(vpath(r"D:\A"), NewTabPosition::Adjacent, 0);
+        pane.add_tab_positioned(vpath(r"D:\B"), NewTabPosition::Adjacent, 0);
         assert_eq!(
             tab_paths(&pane),
             paths(&[r"C:\", r"D:\A", r"D:\B", r"D:\1"])
@@ -1457,7 +1454,7 @@ mod tests {
 
         // 末尾の `D:\1` へ移ってから開く。前の連鎖（`D:\B` の右）へは続かない。
         pane.switch_tab(3);
-        pane.add_tab_positioned(vpath(r"D:\C"), NewTabPosition::Adjacent, 3, true);
+        pane.add_tab_positioned(vpath(r"D:\C"), NewTabPosition::Adjacent, 3);
 
         assert_eq!(
             tab_paths(&pane),
@@ -1465,25 +1462,59 @@ mod tests {
         );
     }
 
-    /// 前面で開く経路（`chain = false`）は連鎖を始めない——開いたタブへ移るので、次に開く
-    /// ときは新しいアクティブタブの隣が正しい。連鎖を立ててしまうと、そこから背景タブを
-    /// 開いたときに 1 つ余計に右へずれる。
+    /// **入口が混ざっても、同じタブから開いたものは開いた順に右へ並ぶ**（セルフレビュー high）。
+    ///
+    /// 連鎖を「読むが更新しない」経路があると、ここで後から開いた `C` が先に開いた `B` の左へ
+    /// 入る——#1994 が消したはずの逆順が、背景と前面をまたいだときだけ戻ってくる。
     #[test]
-    fn foreground_adjacent_insert_does_not_start_a_chain() {
+    fn a_live_chain_keeps_the_opening_order_across_entry_points() {
         let (mut pane, _) = pane_with_tabs(1, 0);
 
-        // 前面で 1 枚（呼び出し側が開いたタブへ移る）。
-        let opened = pane.add_tab_positioned(vpath(r"D:\A"), NewTabPosition::Adjacent, 0, false);
-        assert_eq!(opened, 1);
-
-        // アクティブは動かさないまま背景タブを開く＝連鎖が無いので `active + 1`。
-        pane.add_tab_positioned(vpath(r"D:\B"), NewTabPosition::Adjacent, 0, true);
+        // 先頭タブから背景で 1 枚（例: 中クリック）。
+        pane.add_tab_positioned(vpath(r"D:\A"), NewTabPosition::Adjacent, 0);
+        // 同じ先頭タブから前面で 1 枚（例: 複製・`Ctrl+Insert`）。
+        pane.add_tab_positioned(vpath(r"D:\B"), NewTabPosition::Adjacent, 0);
+        // また背景で 1 枚。
+        pane.add_tab_positioned(vpath(r"D:\C"), NewTabPosition::Adjacent, 0);
 
         assert_eq!(
             tab_paths(&pane),
-            paths(&[r"C:\", r"D:\B", r"D:\A", r"D:\1"]),
-            "連鎖が立っていないので `C:\\` の隣へ入る"
+            paths(&[r"C:\", r"D:\A", r"D:\B", r"D:\C", r"D:\1"]),
+            "前面で開いた 1 枚を挟んでも開いた順のまま"
         );
+    }
+
+    /// 挿し先が**表示中のタブと同じ位置**になる回（`new_index == active_tab_index`）。
+    ///
+    /// 本番では設定「隣」＋「アクティブの 1 つ手前のタブを右クリック複製」で踏む。
+    /// [`Pane::add_tab_at`] の追随条件が `<=` から `<` へ退化すると、`active_tab_index` が
+    /// **新しいタブ自身**を指し、呼び出し側（`open_path_in_new_tab`）が隠すつもりで
+    /// 掴む一覧が空の新タブになって旧一覧が可視のまま残る。帯だけは正しくずれるので、
+    /// モデルと帯が食い違う（セルフレビュー medium）。
+    #[test]
+    fn inserting_exactly_at_the_active_index_shifts_it() {
+        let (mut pane, current_sel) = pane_with_tabs(2, 2);
+        let active_before = pane.active_tab().view_id;
+
+        // 表示中は 2 番目。基準はその 1 つ手前なので挿し先は 2＝表示中と同じ位置。
+        let index = pane.add_tab_positioned(vpath(r"E:\new"), NewTabPosition::Adjacent, 1);
+
+        assert_eq!(index, 2);
+        assert_eq!(
+            tab_paths(&pane),
+            paths(&[r"C:\", r"D:\1", r"E:\new", r"D:\2"])
+        );
+        assert_eq!(
+            pane.active_tab_index(),
+            3,
+            "表示中のタブが 1 つ後ろへずれる"
+        );
+        assert_eq!(
+            pane.active_tab().view_id,
+            active_before,
+            "指しているタブ自体は変わらない（新しいタブを指してはいけない）"
+        );
+        assert_eq!(*current_sel.lock().unwrap(), 3, "帯の選択も同じタブを指す");
     }
 
     /// 挿し先の基準は**渡された `anchor`** であって、表示中のタブではない（#1993 の複製）。
@@ -1494,7 +1525,7 @@ mod tests {
         let (mut pane, _) = pane_with_tabs(3, 0);
 
         // 表示中は先頭（0）だが、基準は 2 番目のタブ。
-        let index = pane.add_tab_positioned(vpath(r"E:\new"), NewTabPosition::Adjacent, 2, false);
+        let index = pane.add_tab_positioned(vpath(r"E:\new"), NewTabPosition::Adjacent, 2);
 
         assert_eq!(index, 3);
         assert_eq!(
@@ -1509,7 +1540,7 @@ mod tests {
     fn an_out_of_range_anchor_clamps_to_the_last_tab() {
         let (mut pane, _) = pane_with_tabs(1, 0);
 
-        let index = pane.add_tab_positioned(vpath(r"E:\new"), NewTabPosition::Adjacent, 99, false);
+        let index = pane.add_tab_positioned(vpath(r"E:\new"), NewTabPosition::Adjacent, 99);
 
         assert_eq!(index, 2);
         assert_eq!(tab_paths(&pane), paths(&[r"C:\", r"D:\1", r"E:\new"]));
@@ -1520,9 +1551,9 @@ mod tests {
     #[test]
     fn end_placement_appends_even_when_a_chain_exists() {
         let (mut pane, _) = pane_with_tabs(2, 0);
-        pane.add_tab_positioned(vpath(r"D:\A"), NewTabPosition::Adjacent, 0, true);
+        pane.add_tab_positioned(vpath(r"D:\A"), NewTabPosition::Adjacent, 0);
 
-        let index = pane.add_tab_positioned(vpath(r"D:\B"), NewTabPosition::End, 0, true);
+        let index = pane.add_tab_positioned(vpath(r"D:\B"), NewTabPosition::End, 0);
 
         assert_eq!(index, 4);
         assert_eq!(

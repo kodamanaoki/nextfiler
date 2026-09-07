@@ -95,8 +95,8 @@ pub unsafe fn open_new_tab_in_pane(state: &mut WindowState, window: HWND, pane_i
 /// ので、合流させるとタブの複製が永久にできなくなる。
 ///
 /// **新しいタブがタブ列のどこへ入るかは設定（`window.new_tab_position`, #1994）に従う。**
-/// 既定は末尾＝従来どおり。「アクティブタブの隣」を選んでいるときは、**連続して開いた分が
-/// 開いた順に右へ並ぶ**（毎回アクティブの隣へ挿すと逆順になる。[`Pane::add_tab_positioned`]）。
+/// 既定は末尾＝従来どおり。「アクティブタブの隣」を選んでいるときは、**同じタブから連続して
+/// 開いた分が開いた順に右へ並ぶ**（毎回その隣へ挿すと逆順になる。[`Pane::add_tab_positioned`]）。
 ///
 /// [`Pane::add_tab_positioned`]: crate::presentation::components::pane::Pane::add_tab_positioned
 ///
@@ -151,10 +151,10 @@ pub unsafe fn open_path_in_background_tab(
     let Some(pane) = state.ui.pane_manager.panes.get_mut(pane_index) else {
         return;
     };
-    // 挿入位置（#1994）。背景タブは**連鎖を立てる**（`chain = true`）——中クリックを連打
-    // したとき、毎回アクティブタブの隣へ挿すと開いた順と並びが逆になるため。
+    // 挿入位置（#1994）。基準は手元のタブ——背景タブは表示中のタブを動かさないので、
+    // 連打したぶんはこのタブの右へ開いた順に積み上がる。
     let anchor = pane.active_tab_index();
-    let new_tab_index = pane.add_tab_positioned(path, config.new_tab_position(), anchor, true);
+    let new_tab_index = pane.add_tab_positioned(path, config.new_tab_position(), anchor);
     let listview_id = if pane_index == 0 {
         id::LIST_VIEW
     } else {
@@ -2280,29 +2280,61 @@ mod tests {
         );
     }
 
-    /// 前面で開く経路は**連鎖を立てない**。立ててしまうと、そのあと手元を戻して背景タブを
-    /// 開いたときに 1 つ余計に右へずれる。
+    /// 前面で開いたあと**そのタブが基準になる**（開いたタブへ移るため）。連鎖は前の基準
+    /// （先頭タブ）に紐づいたままなので、ここでは引き継がれずやり直しになる。
     #[test]
-    fn a_foreground_tab_does_not_leave_a_chain_behind() {
+    fn opening_from_the_new_tab_restarts_the_chain() {
         let (mut state, _) = state_with_tabs(0);
         set_new_tab_position(&mut state, NEW_TAB_POSITION_ADJACENT);
 
+        // 先頭タブから前面で 1 枚。開いたタブ（index 1）がアクティブになる。
         unsafe { open_new_tab_in_pane(&mut state, null_hwnd(), 0) };
-        // 開いたタブ（index 1）がアクティブ。手元を先頭へ戻してから背景タブを開く。
-        state.ui.pane_manager.panes[0].switch_tab(0);
+        assert_eq!(state.ui.pane_manager.panes[0].active_tab_index(), 1);
+
+        // 手元はそのまま＝基準が新しいタブへ移ったので、その隣へ入る。
         unsafe { open_path_in_background_tab(&mut state, null_hwnd(), 0, vpath(r"E:\bg")) };
 
         assert_eq!(
             tab_paths(&state),
             vec![
                 vpath(r"C:\"),
-                vpath(r"E:\bg"),
                 vpath(r"C:\"),
+                vpath(r"E:\bg"),
                 vpath(r"D:\one"),
                 vpath(r"D:\two"),
                 vpath(r"D:\three"),
             ],
-            "連鎖が残っていなければ、いま居るタブの隣へ入る"
+        );
+    }
+
+    /// **背景・前面・複製が混ざっても、同じタブから開いたぶんは開いた順に右へ並ぶ**
+    /// （セルフレビュー high）。連鎖を「読むが更新しない」経路があると、最後に開いた
+    /// `E:\bg2` が先に開いた複製の左へ割り込む。
+    #[test]
+    fn mixing_background_and_foreground_opens_keeps_the_order() {
+        let (mut state, _) = state_with_tabs(0);
+        set_new_tab_position(&mut state, NEW_TAB_POSITION_ADJACENT);
+
+        // 先頭タブから背景で 1 枚。
+        unsafe { open_path_in_background_tab(&mut state, null_hwnd(), 0, vpath(r"E:\bg1")) };
+        // 同じ先頭タブを右クリック複製（前面）。開いた先へ移るので手元を戻す。
+        unsafe { duplicate_tab(&mut state, null_hwnd(), 0, 0) };
+        state.ui.pane_manager.panes[0].switch_tab(0);
+        // また同じ先頭タブから背景で 1 枚。
+        unsafe { open_path_in_background_tab(&mut state, null_hwnd(), 0, vpath(r"E:\bg2")) };
+
+        assert_eq!(
+            tab_paths(&state),
+            vec![
+                vpath(r"C:\"),
+                vpath(r"E:\bg1"),
+                vpath(r"C:\"),
+                vpath(r"E:\bg2"),
+                vpath(r"D:\one"),
+                vpath(r"D:\two"),
+                vpath(r"D:\three"),
+            ],
+            "複製を挟んでも、後から開いた bg2 が複製より右に来る"
         );
     }
 }

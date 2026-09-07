@@ -416,13 +416,22 @@ impl NavigationController {
 
         // タブ生成 + 現アクティブ ListView を隠す。挿し先の基準は**複製元があればそのタブ**
         // （#1993 の右クリックメニューは非アクティブなタブを押せる）、無ければアクティブタブ。
-        // **連鎖は立てない**（`chain = false`）——ここは開いたタブへ移るので、次に開くときは
-        // 新しいアクティブタブの隣が正しい（[`Pane::add_tab_positioned`] の解説）。
-        let anchor = seed
-            .as_ref()
-            .map(|s| s.source_index)
-            .unwrap_or_else(|| pane.active_tab_index());
-        let new_tab_index = pane.add_tab_positioned(path.clone(), position, anchor, false);
+        // `TabSeed` の 3 つは同じタブ 1 つから採るのが約束で、`source_index` もその 1 つ。
+        // ここで裏を取っておかないと、取り違えた index は `add_tab_positioned` の丸め込みに
+        // 吸われて**静かに別の場所へ複製が生える**だけになる（セルフレビュー medium）。
+        let anchor = match &seed {
+            Some(seed) => {
+                debug_assert!(
+                    pane.tabs
+                        .get(seed.source_index)
+                        .is_some_and(|tab| tab.navigator.get_current_path() == &path),
+                    "TabSeed の source_index と場所は同じタブ 1 つから採ること"
+                );
+                seed.source_index
+            }
+            None => pane.active_tab_index(),
+        };
+        let new_tab_index = pane.add_tab_positioned(path.clone(), position, anchor);
         // 複製で持ち越す履歴は**列挙を投入する前**に据える（#1993）。`Tab::new` が作った 1 件
         // だけの履歴を置き換えるだけで、現在地も FS も動かさない（`adopt_history`）。
         if let Some(seed) = &seed {
