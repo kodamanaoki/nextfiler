@@ -642,6 +642,16 @@ impl PreviewController {
             Self::copy_image(state, window);
         } else if let Some(op) = Self::image_op_for_command(cmd) {
             Self::image_op(state, op);
+        } else if cmd == menu::IDM_PREVIEW_NEXT {
+            super::preview_advance_controller::PreviewAdvanceController::advance(
+                state,
+                super::preview_advance_controller::AdvanceDirection::Next,
+            );
+        } else if cmd == menu::IDM_PREVIEW_PREV {
+            super::preview_advance_controller::PreviewAdvanceController::advance(
+                state,
+                super::preview_advance_controller::AdvanceDirection::Prev,
+            );
         } else if let Some(choice) =
             menu::encoding_cmd_index(cmd).and_then(Self::encoding_for_index)
         {
@@ -758,7 +768,7 @@ impl PreviewController {
     fn build_image_menu(
         builder: crate::presentation::components::menu_builder::MenuBuilder,
     ) -> crate::presentation::components::menu_builder::MenuBuilder {
-        builder
+        let image_ops = builder
             .add_item(
                 menu::IDM_PREVIEW_ROTATE_LEFT,
                 &crate::fl!("menu-preview-rotate-left"),
@@ -789,6 +799,23 @@ impl PreviewController {
                 menu::IDM_PREVIEW_COPY_IMAGE,
                 &crate::fl!("menu-preview-copy-image"),
             )
+            // プレビューの送り（#1408）。画像を映しているときも、次/前の「ファイル」へ
+            // 送れてよい（対象は画像に限らない）。
+            .add_separator();
+        Self::build_advance_items(image_ops)
+    }
+
+    /// プレビューの送り（#1408）の 2 項目を積む。
+    ///
+    /// **3 つのメニュー（画像／テキスト／それ以外）が同じ 2 項目を出す**ので、並びとラベルを
+    /// 1 か所に持つ。片方だけ順序を変えると、同じ右クリックが映しているものによって違う並びに
+    /// なる。`WindowState` を触らないので、ポップアップの「開く前」の区間から呼べる（#1725）。
+    fn build_advance_items(
+        builder: crate::presentation::components::menu_builder::MenuBuilder,
+    ) -> crate::presentation::components::menu_builder::MenuBuilder {
+        builder
+            .add_item(menu::IDM_PREVIEW_PREV, &crate::fl!("menu-preview-prev"))
+            .add_item(menu::IDM_PREVIEW_NEXT, &crate::fl!("menu-preview-next"))
     }
 
     /// 候補の項目を積む。表示位置は**描画先ホストの左上**にする（コマンドパレットやキーからも
@@ -873,16 +900,41 @@ impl PreviewController {
                             PopupRequest::new(builder, window, anchor).with_data(opened_at),
                         );
                     }
-                    let source = Self::is_active(state)
-                        .then(|| state.ui.layout_state.preview_text_source.clone())
-                        .flatten();
-                    let Some(source) = source else {
+                    // プレビューを閉じているならメニューそのものが無意味（送りも効かない）。
+                    // **文言は「先にプレビューを表示してください」。** ここは #1408 で
+                    // 「テキストを映していない」から「ペインが閉じている」へ意味が変わった
+                    // ので、文字コードの文言（`toast-preview-encoding-unavailable`）のままだと
+                    // 閉じているのに「テキストを表示しているときだけです」と出る。
+                    if !Self::is_active(state) {
                         if let Some(toast) = &mut state.ui.toast_manager {
                             toast.show(ToastOptions::warning(crate::fl!(
-                                "toast-preview-encoding-unavailable"
+                                "toast-preview-advance-unavailable"
                             )));
                         }
                         return None;
+                    }
+                    let source = state.ui.layout_state.preview_text_source.clone();
+                    let Some(source) = source else {
+                        // テキストでも画像でもない（`IPreviewHandler` に委ねる PDF / Office、
+                        // フォルダー情報、複数選択ダイジェスト、「プレビューできません」）。
+                        // **文字コードと全文読み込みは出せないが、送りは出せる**——送りは映して
+                        // いる内容ではなく一覧のカーソルに対する操作だから。ここで何も出さずに
+                        // 帰ると、既定キーを配っていない以上 PDF を送り読みする入口が
+                        // コマンドパレットだけになる（#1408）。
+                        let anchor = Self::popup_anchor(state, window);
+                        let theme = &state.ui.theme_state.theme;
+                        let builder = MenuBuilder::new_popup()
+                            .ok()?
+                            .with_icon_style(MenuIconStyle::from_tokens(
+                                theme.colors(),
+                                theme.scale(16),
+                            ))
+                            .with_style(MenuPopupStyle::from_theme(theme));
+                        let builder = Self::build_advance_items(builder);
+                        let opened_at = state.ui.layout_state.preview_generation;
+                        return Some(
+                            PopupRequest::new(builder, window, anchor).with_data(opened_at),
+                        );
                     };
                     let can_load_more = source.truncated && Self::can_load_more(state);
                     let current = state.ui.layout_state.preview_encoding_override;
@@ -909,6 +961,8 @@ impl PreviewController {
                     builder = builder
                         .add_separator()
                         .add_submenu(encodings, &crate::fl!("menu-preview-encoding"));
+                    // プレビューの送り（#1408）。画像側（`build_image_menu`）と同じ 2 項目。
+                    builder = Self::build_advance_items(builder.add_separator());
                     // 開いた時点のプレビューを持ち越す（`apply_preview_menu_choice` 参照）。
                     let opened_at = state.ui.layout_state.preview_generation;
                     Some(PopupRequest::new(builder, window, anchor).with_data(opened_at))
@@ -1008,9 +1062,11 @@ impl PreviewController {
 
     /// プレビュー内容の生成が要るか。右ペインが可視のときだけ（#1531 で一本化）。
     ///
-    /// 外部からの呼び出し元は無いので私有（#1568）。表示の要否はこのモジュールの内側だけの
-    /// 判断で、外はプレビューの有無を知らずに `update_for_selection` を呼べばよい。
-    fn is_active(state: &WindowState) -> bool {
+    /// もとは外部からの呼び出し元が無く私有だった（#1568）が、#1408 のプレビュー送り
+    /// （[`super::preview_advance_controller::PreviewAdvanceController`]）が「プレビューが
+    /// 動いているか」の判定にこれと同じ条件を要るため `pub(crate)` へ広げた。判定の複製は
+    /// 作らない。
+    pub(crate) fn is_active(state: &WindowState) -> bool {
         state.ui.layout_state.preview_visible
     }
 
@@ -1437,6 +1493,39 @@ mod tests {
                 "id={id} は画像操作ではない"
             );
         }
+    }
+
+    // ─── プレビューの送り（#1408）─────────────────────────────────────────
+
+    /// プレビューの右クリックメニューから選んだ送りコマンドが、`apply_preview_menu_choice`
+    /// を経由して実際にカーソルを動かすところまで届くこと。
+    ///
+    /// このメニューは `popup_host` が選ばれた `cmd` を直接返す作りで `WM_COMMAND` を通らない
+    /// （`command_handler/view.rs` の腕とはディスパッチ経路が別）ため、
+    /// `apply_preview_menu_choice` 側の分岐が落ちていると、右クリックから選んでも何も起きない。
+    #[test]
+    fn the_context_menu_ids_reach_the_advance() {
+        let mut state = state_with_preview_open();
+        navigate(
+            &mut state,
+            vec![mk_item("first.txt"), mk_item("second.txt")],
+            "first.txt",
+        );
+        selection_changed(&mut state);
+        let opened_at = state.ui.layout_state.preview_generation;
+
+        PreviewController::apply_preview_menu_choice(
+            &mut state,
+            HWND::default(),
+            menu::IDM_PREVIEW_NEXT,
+            opened_at,
+        );
+
+        assert_eq!(
+            focused_index(&state),
+            Some(1),
+            "IDM_PREVIEW_NEXT がカーソルを次のファイルへ送ること"
+        );
     }
 
     // ─── ポップアップを開いてから閉じるまでの入れ替わり（PR#2008 レビュー P2）─────

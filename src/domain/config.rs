@@ -434,6 +434,10 @@ pub struct AppConfig {
     /// （余白のダブルクリックでは移動しない＝従来どおり）として扱う。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub navigation: Option<NavigationConfig>,
+    /// プレビューのファイル送り（#1408）。セクションごと無い旧 config は既定
+    /// （フォルダーの端で止まる＝**現行挙動**）として扱う。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<PreviewConfig>,
     /// コピー / 移動でのアクセス権（ACL）の扱い（#1583）。セクションごと無い旧 config は既定
     /// （Windows の既定のまま＝**現行挙動**）として扱う。
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -578,6 +582,18 @@ impl AppConfig {
         self.navigation
             .as_ref()
             .and_then(|c| c.blank_double_click_go_up)
+            .unwrap_or(false)
+    }
+
+    /// プレビューのファイル送り（#1408）でフォルダーの端まで送ったとき、隣のフォルダーへ
+    /// 続けて閲覧するか。**未設定は無効**＝フォルダーの端で止まる（従来どおり）。
+    ///
+    /// on のとき、プレビューの送り（`preview-next` / `preview-prev`）はそれ以上ファイルが
+    /// 無くなった端で隣のフォルダーへ移り、続きのファイルからカーソルとプレビューを再開する。
+    pub fn preview_advance_across_folders(&self) -> bool {
+        self.preview
+            .as_ref()
+            .and_then(|c| c.advance_across_folders)
             .unwrap_or(false)
     }
 
@@ -2307,6 +2323,18 @@ pub struct NavigationConfig {
     /// 場所が変わるのは現行の操作感を変える方向なので、オプトインにしてある。
     #[serde(default)]
     pub blank_double_click_go_up: Option<bool>,
+}
+
+/// プレビューのファイル送り（#1408）。`[preview]` セクション。
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+pub struct PreviewConfig {
+    /// フォルダーの端まで送ったとき、隣のフォルダーへ続けて閲覧するか。
+    /// `None`/未設定は**無効**（既定オフ＝端で止まる）。
+    ///
+    /// **既定はオフ**。送りがペインの現在フォルダーを変える（履歴も積む）方向の変更なので、
+    /// 現行の操作感を変えずに済むオプトインにしてある。
+    #[serde(default)]
+    pub advance_across_folders: Option<bool>,
 }
 
 /// 操作確認ポリシー（#1484）。`[confirmations]` セクション。
@@ -4474,6 +4502,41 @@ label = "旧ラベル"
         assert!(config.auto_fit_columns_enabled());
         // TOML 往復で設定が保たれる（ON が保存されずに既定へ戻らない）。
         assert!(roundtrip(config).auto_fit_columns_enabled());
+    }
+
+    /// プレビューのファイル送りが隣のフォルダーへ続けて閲覧するのはオプトイン（#1408）。
+    /// セクションごと無い旧 config は従来どおり（フォルダーの端で止まる）。
+    #[test]
+    fn test_preview_advance_across_folders_defaults_to_false() {
+        assert!(!AppConfig::default().preview_advance_across_folders());
+
+        // `[preview]` セクションを持たない旧 config でも false のまま（#1289 の規約）。
+        let legacy: AppConfig = toml::from_str("version = 1").expect("最小の config を読めない");
+        assert!(!legacy.preview_advance_across_folders());
+    }
+
+    /// TOML 往復で ON/OFF どちらも保たれる（#1408）。`false` を明示した場合にキーが落ちて
+    /// 旧 `true` が生き残る、を防ぐ（#1429 以降と同じ形）。
+    #[test]
+    fn test_preview_advance_across_folders_survives_a_roundtrip() {
+        let enabled = AppConfig {
+            preview: Some(PreviewConfig {
+                advance_across_folders: Some(true),
+            }),
+            ..Default::default()
+        };
+        assert!(roundtrip(enabled).preview_advance_across_folders());
+
+        let disabled = AppConfig {
+            preview: Some(PreviewConfig {
+                advance_across_folders: Some(false),
+            }),
+            ..Default::default()
+        };
+        let back = roundtrip(disabled)
+            .preview
+            .and_then(|c| c.advance_across_folders);
+        assert_eq!(back, Some(false), "false を明示したキーが落ちないこと");
     }
 
     /// `[columns]` は他のキーを 1 つも書いていない config からでも読める（#1289 の規約）。

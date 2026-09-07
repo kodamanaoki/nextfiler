@@ -61,6 +61,14 @@ pub struct LayoutState {
     /// 「いま映しているファイル」を読むためである（プレビューは選択と非同期に更新される）。
     /// テキスト以外を映しているあいだも持つ（種別で分けても使い道が無く、判定が 1 つ増える）。
     pub preview_request: Option<crate::application::preview::PreviewRequest>,
+    /// 「隣のフォルダーへ続ける」（#1408）で親フォルダーを列挙している最中の控え。
+    ///
+    /// 越境は 2 段の非同期になる: 親を列挙する（ここで待つ）→ 隣のフォルダーを選んでナビゲート
+    /// する（着地は [`crate::presentation::windows::window_state::AdvanceLanding`] がタブ側で
+    /// 持つ）。待っている間にタブやペインを切り替えられるので、`job_id` だけでなく**どのタブの
+    /// 送りだったか**（`view_id`）も控えて、届いた結果を受理してよいか決める（#825 の
+    /// `BreadcrumbFlyoutPending` と同じ理由）。
+    pub preview_advance: Option<PendingAdvance>,
     /// 全文読み込み（#2002）の結果が届いたら適用し直す文字コード指定。
     ///
     /// `handle_preview_ready` は届いた結果で [`Self::preview_encoding_override`] を無条件に
@@ -68,6 +76,42 @@ pub struct LayoutState {
     /// **同じファイルの読み直し**なので、そのまま通すと Shift_JIS を選んだ直後に全文を読んだ
     /// だけで自動判別へ戻ってしまう。ここに預けて、届いた側で戻す。
     pub preview_pending_encoding: Option<TextEncoding>,
+}
+
+/// 「隣のフォルダーへ続ける」（#1408）で親フォルダーの列挙を待っている要求。
+///
+/// 起点のフォルダー名を持つのは、親の一覧の**どこから**次/前を探すかがそれで決まるため。
+/// 親のパスではなく名前なのは、探すのが親の一覧の中の位置だから（同じ理由で `..` は見ない）。
+pub struct PendingAdvance {
+    /// 投入した親フォルダーの列挙ジョブ。届いた完了がこれと違えば、より新しい要求が
+    /// 待っているので捨てる。
+    pub job_id: JobId,
+    /// 送りを起こしたタブ。列挙を待つ間にタブ／ペインを切り替えられるので、着いたときに
+    /// **別のタブを動かしてしまわない**ための照合キー（#825 と同じ）。
+    pub view_id: crate::application::roles_updater::ViewId,
+    /// どちら向きの送りだったか。隣を選ぶ向きと、着いた先での着地点の両方を決める。
+    pub dir: super::AdvanceDirection,
+    /// 列挙を投げた親フォルダー。**照合キーであり、行き先を組む基点でもある。**
+    ///
+    /// `view_id` はタブごとに 1 度採番されるだけで**移動しても変わらない**ので、「同じタブか」
+    /// までしか言えない。待っている間に同じタブで別の場所へ移られると、`view_id` だけの照合は
+    /// 通ってしまい、**古い親の一覧から選んだ隣**へタブが飛ぶ。着いたときの現在地の親がこれと
+    /// 一致することまで見る。
+    ///
+    /// 行き先を組むときも現在地から親を取り直さずこれを使う。取り直すと、上と同じズレが
+    /// 「新しい親のセグメント鎖に古い隣の id を継ぐ」形（ID ベースのクラウド）で出る。
+    pub parent: crate::domain::virtual_path::VirtualPath,
+    /// 送りを起こした時点で居たフォルダーの名前。親の一覧でこの行を見つけ、その次/前の
+    /// フォルダーを選ぶ。
+    pub from_folder_name: String,
+    /// 送りを起こした時点でプレビューが映していたものの世代（[`PreviewTarget`]）。
+    ///
+    /// **場所の照合だけでは足りない。** 同じフォルダーに居たまま利用者が別のファイルを選ぶと、
+    /// タブもフォルダーも変わらないので照合が通り、遅れて返った結果が隣のフォルダーへ連れて
+    /// 行く。SMB / クラウドのように待ちが長いほど「送りをやめて別のものを見よう」と操作した
+    /// 直後に引き剥がされる。世代は `update_for_selection` が**出すものが変わったときだけ**
+    /// 進めるので、同じファイルを選び直しただけでは変わらない。
+    pub generation: PreviewTarget,
 }
 
 /// プレビューへ出している対象の同一性（#1569）。
@@ -152,6 +196,7 @@ impl Default for LayoutState {
             preview_shown: None,
             preview_request: None,
             preview_pending_encoding: None,
+            preview_advance: None,
         }
     }
 }

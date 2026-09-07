@@ -17,6 +17,15 @@ pub struct Tab {
     pub navigator: Navigator,
     pub list_view: Option<Box<dyn ListViewOperation>>,
     pub temp_focused_index: Option<i32>,
+    /// 次の列挙のあとカーソルを置く端（#1408 の「隣のフォルダーへ続ける」）。
+    ///
+    /// 越境は「親を列挙して隣を選び、そこへナビゲートする」非同期の 2 段で、**着地点は
+    /// ナビゲートを投げた時点でしか分からない**（そのフォルダーの中身はまだ無い）。ここで
+    /// 持ち越し、列挙が確定したところ（`apply_items_to_pane`）で 1 回だけ使い切る。
+    ///
+    /// `target_name` より優先する——越境の行き先は「名前で探す 1 行」ではなく「端のファイル」で、
+    /// どちらも指定されている状態は作らない。
+    pub pending_advance_landing: Option<PendingAdvanceLanding>,
     /// このタブで実行中の listing ジョブ。新ナビ投入時に旧ジョブを `request_cancel` し、
     /// 完了通知時に JobId 一致で stale 結果を破棄するための識別子。
     pub in_flight_listing: Option<JobId>,
@@ -135,6 +144,21 @@ pub struct PendingSelection {
     pub restore: SelectionRestore,
 }
 
+/// 列挙ジョブに紐づけた越境の着地点（#1408）。[`PendingSelection`] と同じ形で job_id に束ねる。
+///
+/// **束ねないと 2 通り壊れる。** 投げたナビゲーションが失敗したとき（パスを解決できない・列挙が
+/// エラー）着地点だけが残り、**そのタブの次の列挙**（後日の任意のナビゲーションや `F5`）がそれを
+/// 食って、戻すはずのカーソルが端のファイルへ飛ぶ。逆に、ナビゲーションの着地より先に旧
+/// フォルダーの監視由来の再列挙が確定すると、そちらが着地点を横取りして旧フォルダーのカーソルが
+/// 動き、本来の着地は既定へ落ちて `..` に乗る。
+#[derive(Debug, Clone, Copy)]
+pub struct PendingAdvanceLanding {
+    /// この着地点を載せた列挙ジョブ。完了通知の `job_id` と一致しなければ陳腐化として捨てる。
+    pub job: JobId,
+    /// 着地先の端。
+    pub landing: crate::presentation::windows::window_state::AdvanceLanding,
+}
+
 /// 再列挙のあと表示状態を戻すためのヒント（#1049 / #1407）。
 ///
 /// カーソルの行（実体パス → 名前 → 位置）に加えて、**マークとスクロール位置**も持ち越す
@@ -243,6 +267,7 @@ impl Tab {
             navigator,
             list_view: None,
             temp_focused_index: None,
+            pending_advance_landing: None,
             in_flight_listing: None,
             streaming_listing: None,
             view_id: next_lv_view_id(),

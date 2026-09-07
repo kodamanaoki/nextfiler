@@ -642,9 +642,44 @@ fn intercept_ctrl_in_view_of(table: &[Binding], vkey: u16) -> bool {
 /// ダイアログを閉じた後の復帰先はメインウィンドウなので、park の戻し役
 /// （`refocus_if_parked`＝一覧の `WM_SETFOCUS` が起点）に載らない。
 ///
+/// # プレビューの送り（`preview-next` / `preview-prev`）もここに居る（#1408）
+///
+/// `F3` と同じ形の片道が、送りにもある。プレビューは一覧のカーソルへ追随する設計なので、
+/// 本文を読んでいて「次のファイルへ」と思ったときが**まさに送りたい瞬間**なのに、そこでは
+/// 一覧の矢印キーもコマンドパレット（`:`）も届かない（`:` はリスト / ツリーにフォーカスが
+/// あるときしか処理されない）。残る入口はプレビューの右クリックだけになる。
+///
+/// **一覧のカーソルが動く点は `F5` に似ているが、載せる/載せないを分けるのは「動くのが押した
+/// 人の意図か、巻き添えか」である。** `F5`（更新）や `F2`（その場編集）は、パスを打っている
+/// 最中に押されると**打っている内容と関係なく**一覧が動く・編集が始まる。送りは「送る」こと
+/// 自体が目的の操作で、押したとおりのことしか起きない（プレビューが閉じていればトーストで
+/// 返るだけ）。
+///
+/// **既定の束縛は配っていない。** 空きがあってもキーを配らないのがこのリポジトリの方針
+/// （#1379 / #1574）なので、ここに載っていても利用者が `[keybindings]` でファンクションキーへ
+/// 割り当てるまでは引かれない（`focus_independent_command_for` は
+/// [`command_for`] を通すため、束縛が無ければ `None` のまま）。#1531 で `F11` が予約解除された
+/// ので、`F11 = "preview-next"` / `"Shift+F11" = "preview-prev"` と書けば「めくり読み」になる。
+///
 /// [`KeyEventFilter`]: crate::presentation::key_event_filter
-pub const FOCUS_INDEPENDENT_COMMANDS: &[usize] =
-    &[menu::IDM_HELP_SHORTCUTS, menu::IDM_VIEW_PREVIEW];
+pub const FOCUS_INDEPENDENT_COMMANDS: &[usize] = &[
+    menu::IDM_HELP_SHORTCUTS,
+    menu::IDM_VIEW_PREVIEW,
+    menu::IDM_PREVIEW_NEXT,
+    menu::IDM_PREVIEW_PREV,
+];
+
+/// [`FOCUS_INDEPENDENT_COMMANDS`] のうち、**既定の束縛を配っていない**もの（#1408）。
+///
+/// 許可リストに載っているのに既定表から引けないコマンドは、放っておくと「id を書き間違えた」
+/// のか「意図して配っていない」のかが区別できない。ここへ明示することで、
+/// `focus_independent_commands_are_bound` が前者だけを落とせる。
+///
+/// **検査のための表なので `#[cfg(test)]`。** 製品側の分岐には使わない——「既定束縛が無い」は
+/// [`command_for`] が `None` を返すことで自然に表れるため、実行時に引く理由が無い。
+#[cfg(test)]
+const FOCUS_INDEPENDENT_WITHOUT_DEFAULT_BINDING: &[usize] =
+    &[menu::IDM_PREVIEW_NEXT, menu::IDM_PREVIEW_PREV];
 
 /// この `chord` が入力欄にフォーカスがあっても横取りしてよいコマンドを引くなら、その
 /// Command ID（#906）。
@@ -655,10 +690,18 @@ pub const FOCUS_INDEPENDENT_COMMANDS: &[usize] =
 /// （`F1`〜`F24`）に絞れば、再割当しても入力欄の打鍵を奪わない——その場合ヘルプはリスト /
 /// ツリーからだけ開く（従来どおりの経路）ことになる。
 pub fn focus_independent_command_for(chord: Chord) -> Option<usize> {
+    focus_independent_command_for_in(table(), chord)
+}
+
+/// [`focus_independent_command_for`] の本体。引く束縛表を明示的に受け取る（[`command_for_in`]
+/// と同じ理由で、**利用者が割り当てた表**での結果をグローバルな [`RESOLVED`] を触らずに
+/// 確かめられるようにするため——既定束縛を配っていないコマンド（#1408 の送り）は、割り当て後の
+/// 挙動を固定しないとテストが「常に `None`」しか見ない）。
+fn focus_independent_command_for_in(table: &[Binding], chord: Chord) -> Option<usize> {
     if !is_function_key(chord.key) {
         return None;
     }
-    let command = command_for(chord, Scope::Any)?;
+    let command = command_for_in(table, chord, Scope::Any)?;
     FOCUS_INDEPENDENT_COMMANDS
         .contains(&command)
         .then_some(command)
@@ -1086,13 +1129,96 @@ mod tests {
         assert!(is_function_key(VK_F1.0));
     }
 
+    /// プレビューの送り（#1408）は許可リストに載っているが、**既定では抜けない**。
+    ///
+    /// 空きがあってもキーを配らない方針（#1379 / #1574）どおり既定束縛を持たないので、
+    /// `command_for` が引けず `None` になる。ここが `Some` になったら、意図せず既定キーを
+    /// 配ったということ。
+    #[test]
+    fn the_preview_advance_is_not_focus_independent_until_it_is_bound() {
+        // `F11` は #1531 で予約解除されて未割当のまま（送りを割り当てる想定のキー）。
+        for chord in [
+            Chord::plain(VK_F11.0),
+            Chord::shift(VK_F11.0),
+            Chord::ctrl(VK_F11.0),
+        ] {
+            assert_eq!(focus_independent_command_for(chord), None);
+        }
+    }
+
+    /// 利用者がファンクションキーへ割り当てれば、入力欄にフォーカスがあっても送りが抜ける
+    /// （#1408）。
+    ///
+    /// **これが「仕組みだけ載せる」の意味そのもの。** 許可リストへ足すだけでは何も起きず、
+    /// `[keybindings]` で `F11 = "preview-next"` と書いて初めてプレビュー本文・検索バー・
+    /// アドレスバーから送れるようになる。許可リストから外す変異を入れると落ちる。
+    #[test]
+    fn a_user_bound_function_key_reaches_the_preview_advance() {
+        let bound = [
+            b(Chord::plain(VK_F11.0), Scope::Any, menu::IDM_PREVIEW_NEXT),
+            b(Chord::shift(VK_F11.0), Scope::Any, menu::IDM_PREVIEW_PREV),
+        ];
+
+        assert_eq!(
+            focus_independent_command_for_in(&bound, Chord::plain(VK_F11.0)),
+            Some(menu::IDM_PREVIEW_NEXT)
+        );
+        assert_eq!(
+            focus_independent_command_for_in(&bound, Chord::shift(VK_F11.0)),
+            Some(menu::IDM_PREVIEW_PREV)
+        );
+    }
+
+    /// 送りを**文字キー**へ割り当てた利用者では抜けない（#41 の再割当対策は送りにも効く）。
+    ///
+    /// 抜けてしまうと、プレビューの検索欄に `K` を打てなくなる。
+    #[test]
+    fn a_user_bound_letter_key_does_not_reach_the_preview_advance() {
+        let bound = [b(Chord::plain(KEY_K), Scope::Any, menu::IDM_PREVIEW_NEXT)];
+
+        assert_eq!(
+            focus_independent_command_for_in(&bound, Chord::plain(KEY_K)),
+            None
+        );
+    }
+
     /// 許可リストのコマンドは既定表に実在する（宙に浮いた id を持たない）。
+    ///
+    /// **既定の束縛を意図して配っていないもの**（#1408 の送り）は
+    /// [`FOCUS_INDEPENDENT_WITHOUT_DEFAULT_BINDING`] へ明示してあり、そちらは除いて数える。
+    /// 除外を作らずに緩めると「id を書き間違えた」が素通りするので、除外側もコマンド表に
+    /// 実在することを別途確かめる。
     #[test]
     fn focus_independent_commands_are_bound() {
         for &command in FOCUS_INDEPENDENT_COMMANDS {
+            if FOCUS_INDEPENDENT_WITHOUT_DEFAULT_BINDING.contains(&command) {
+                continue;
+            }
             assert!(
                 BINDINGS.iter().any(|b| b.command == command),
                 "許可リストの id={command} に対応する既定束縛が無い"
+            );
+        }
+    }
+
+    /// 既定束縛を配っていない側も、**コマンドとしては実在する**（#1408）。
+    ///
+    /// 上の除外は「束縛が無い」を許すだけで、「id のタイポ」まで許してはいけない。
+    #[test]
+    fn focus_independent_commands_without_a_binding_still_exist() {
+        use crate::presentation::command_registry::COMMANDS;
+        for &command in FOCUS_INDEPENDENT_WITHOUT_DEFAULT_BINDING {
+            assert!(
+                FOCUS_INDEPENDENT_COMMANDS.contains(&command),
+                "除外表の id={command} が許可リストに無い"
+            );
+            assert!(
+                COMMANDS.iter().any(|c| c.id == command),
+                "除外表の id={command} に対応するコマンドが無い"
+            );
+            assert!(
+                !BINDINGS.iter().any(|b| b.command == command),
+                "id={command} は既定束縛を持つので、除外表から外すこと"
             );
         }
     }
