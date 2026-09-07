@@ -901,10 +901,14 @@ impl PreviewController {
                         );
                     }
                     // プレビューを閉じているならメニューそのものが無意味（送りも効かない）。
+                    // **文言は「先にプレビューを表示してください」。** ここは #1408 で
+                    // 「テキストを映していない」から「ペインが閉じている」へ意味が変わった
+                    // ので、文字コードの文言（`toast-preview-encoding-unavailable`）のままだと
+                    // 閉じているのに「テキストを表示しているときだけです」と出る。
                     if !Self::is_active(state) {
                         if let Some(toast) = &mut state.ui.toast_manager {
                             toast.show(ToastOptions::warning(crate::fl!(
-                                "toast-preview-encoding-unavailable"
+                                "toast-preview-advance-unavailable"
                             )));
                         }
                         return None;

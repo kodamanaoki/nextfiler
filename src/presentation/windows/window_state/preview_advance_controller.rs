@@ -242,14 +242,24 @@ impl PreviewAdvanceController {
             .get(pane_index)
             .is_some_and(|pane| {
                 // タブが入れ替わっていないこと。
-                pane.active_tab().view_id == pending.view_id
-                // **かつ、そのタブがまだ同じ場所に居ること。** `view_id` はタブごとに 1 度
-                // 採番されるだけで移動しても変わらないので、これを欠くと「待っている間に
-                // 同じタブで別の場所へ移った」が素通りし、古い親の一覧から選んだ隣へ飛ぶ。
-                && pane
-                    .get_current_path()
+                if pane.active_tab().view_id != pending.view_id {
+                    return false;
+                }
+                // **かつ、そのタブがまだ送りを起こしたフォルダーに居ること。** `view_id` は
+                // タブごとに 1 度採番されるだけで移動しても変わらないので、これを欠くと
+                // 「待っている間に同じタブで別の場所へ移った」が素通りし、古い親の一覧から
+                // 選んだ隣へ飛ぶ。
+                //
+                // **親だけでは足りない。** 待っている間に同じ親の下の別のフォルダーへ移ると
+                // （`work\sub` の送り中に `work\other` を開く）親は一致してしまい、利用者が
+                // 今開いたばかりの場所から引き剥がされる。起点のフォルダー名まで見る。名前は
+                // どちらも同じ `current.file_name()` から採っているので、綴りの揺れは無い。
+                let current = pane.get_current_path();
+                let same_parent = current
                     .parent()
-                    .is_some_and(|now| now.to_canonical_url() == pending.parent.to_canonical_url())
+                    .is_some_and(|now| now.to_canonical_url() == pending.parent.to_canonical_url());
+                let same_folder = current.file_name().as_deref() == Some(&pending.from_folder_name);
+                same_parent && same_folder
             });
         if !still_here {
             // 待っている間に別のタブ／ペインへ移った、あるいは同じタブで別の場所へ移った。
@@ -294,11 +304,26 @@ impl PreviewAdvanceController {
             .parent
             .child_for_listing_item(&sibling.path.to_string_lossy(), &sibling.name);
 
+        // 投げる**前**の列挙ジョブを控える。下で「変わったか」を見るために要る。
+        let before = state
+            .ui
+            .pane_manager
+            .panes
+            .get(pane_index)
+            .and_then(|pane| pane.active_tab().in_flight_listing);
+
         NavigationController::navigate_to_path(state, window, pane_index, destination, None);
 
         // 着地点は**投げたあと**に、その列挙ジョブへ結びつけて預ける（#1049 の
         // `pending_selection` と同じ形）。投げる前に置くと、ナビゲーションが失敗して列挙が
         // 始まらなかったときに着地点だけが残り、そのタブの次の列挙が食う。
+        //
+        // **`in_flight_listing` が「変わったとき」だけ結ぶ。** `navigate_to_path` は行き先を
+        // 解決できないと（クラウド未認証・接続断・書庫の鍵）エラーを出して**帰るだけ**で、
+        // `in_flight_listing` に触らない。そのときファイル監視由来の再列挙が走っていれば
+        // 値は Some のままなので、素直に読むと**旧フォルダーの再列挙**へ着地点が結ばれ、
+        // 完了時に先頭のファイルへカーソルとプレビューが飛ぶ（エラー通知と同時に、頼んで
+        // いない場所へ移る）。
         let landing = AdvanceLanding::for_direction(pending.dir);
         if let Some(tab) = state
             .ui
@@ -307,6 +332,7 @@ impl PreviewAdvanceController {
             .get_mut(pane_index)
             .map(|pane| pane.active_tab_mut())
             && let Some(job) = tab.in_flight_listing
+            && Some(job) != before
         {
             tab.pending_advance_landing = Some(PendingAdvanceLanding { job, landing });
         }
@@ -328,9 +354,20 @@ impl PreviewAdvanceController {
     ) -> Option<&'a FileItem> {
         let is_folder =
             |item: &FileItem| item.file_type == crate::domain::file_system::FileType::Directory;
+        // 起点は**まず完全一致で、無ければ大小を無視して**引く。`from` はナビゲーターが持つ
+        // パスの綴りで、正規化（`PathResolver::normalize`）は大小を畳まない——アドレスバーや
+        // コマンドラインで `C:\work\SUB` と打って入ると、親の列挙が返す実際の綴り `sub` と
+        // 一致せず、越境が黙って効かない（#1456 の「引き当てキーと I/O の実引数を同じ変数で
+        // 兼ねない」と同型）。完全一致を先に見るので、大小だけが違う 2 つが並ぶ FS
+        // （クラウド・SFTP）でも正しい方を選ぶ。
         let at = items
             .iter()
-            .position(|item| is_folder(item) && item.name == from)?;
+            .position(|item| is_folder(item) && item.name == from)
+            .or_else(|| {
+                items
+                    .iter()
+                    .position(|item| is_folder(item) && item.name.eq_ignore_ascii_case(from))
+            })?;
         match dir {
             AdvanceDirection::Next => items[at + 1..].iter().find(|item| is_folder(item)),
             AdvanceDirection::Prev => items[..at].iter().rev().find(|item| is_folder(item)),
@@ -705,12 +742,9 @@ mod tests {
     #[test]
     fn crossing_scans_the_parent_once_while_it_is_waiting() {
         use crate::domain::config::{AppConfig, PreviewConfig};
-        use crate::presentation::windows::window_state::pane_test_support::{
-            FixedConfigStore, attach_listing_job_manager,
-        };
+        use crate::presentation::windows::window_state::pane_test_support::FixedConfigStore;
 
-        let mut state = state_in_subfolder();
-        let _requested = attach_listing_job_manager(&mut state);
+        let (mut state, _requested) = state_in_subfolder();
         state.services.config_repository = Some(std::sync::Arc::new(FixedConfigStore(AppConfig {
             preview: Some(PreviewConfig {
                 advance_across_folders: Some(true),
@@ -746,25 +780,36 @@ mod tests {
     }
 
     /// `C:\work\sub` を開いた状態。親（`C:\work`）があるので越境の対象になる。
-    fn state_in_subfolder() -> WindowState {
-        use crate::presentation::windows::window_state::pane_test_support::create_test_state_with_fs;
+    ///
+    /// **列挙ジョブを回す `JobManager` を必ず据える**（返り値の 2 つ目が投入先パスの受信口）。
+    /// これが無いと `navigate_to_path` はジョブ投入の手前で return し、`in_flight_listing` が
+    /// 立たないので**着地点が常に預けられない**——つまり「捨てるべき結果を捨てたか」を見る
+    /// テストが、捨てたからではなく**そもそも何も起きないから**緑になる（実際にそうなっていて、
+    /// 照合を消す変異が 4 本とも素通りした）。
+    fn state_in_subfolder() -> (WindowState, std::sync::mpsc::Receiver<VirtualPath>) {
+        use crate::presentation::windows::window_state::pane_test_support::{
+            attach_listing_job_manager, create_test_state_with_fs,
+        };
         use crate::tests::mocks::MockFileSystem;
 
         let fs = std::sync::Arc::new(MockFileSystem::new(vec![
             "C:\\",
             "C:\\work",
             "C:\\work\\sub",
+            "C:\\work\\other",
         ]));
         let mut state = create_test_state_with_fs(fs);
         attach_mock_list_view(&mut state);
         state.ui.layout_state.preview_visible = true;
-        let _ = state.ui.pane_manager.panes[0]
+        state.ui.pane_manager.panes[0]
             .active_tab_mut()
             .navigator
             .set_path(VirtualPath::from_physical(std::path::PathBuf::from(
                 "C:\\work\\sub",
-            )));
-        state
+            )))
+            .expect("起点のフォルダーを開けること");
+        let requested = attach_listing_job_manager(&mut state);
+        (state, requested)
     }
 
     /// 親の一覧の行として渡すフォルダー。**パスは相対**にしてある。
@@ -810,10 +855,7 @@ mod tests {
     /// 列挙が食う）。
     #[test]
     fn crossing_navigates_to_the_sibling_and_binds_the_landing_to_that_listing() {
-        use crate::presentation::windows::window_state::pane_test_support::attach_listing_job_manager;
-
-        let mut state = state_in_subfolder();
-        let requested = attach_listing_job_manager(&mut state);
+        let (mut state, requested) = state_in_subfolder();
         let job_id = JobId::from_raw(7);
         waiting_for_siblings(&mut state, job_id);
 
@@ -857,7 +899,7 @@ mod tests {
     /// では通ってしまう。通すと、古い親の一覧から選んだ隣へタブが飛ぶ。
     #[test]
     fn a_sibling_scan_for_a_folder_we_have_left_is_dropped() {
-        let mut state = state_in_subfolder();
+        let (mut state, _requested) = state_in_subfolder();
         let job_id = JobId::from_raw(7);
         waiting_for_siblings(&mut state, job_id);
         // 待っている間に別の場所（親が `C:\` になる場所）へ移った。
@@ -884,7 +926,7 @@ mod tests {
     /// 越境が二度と起きなくなる。
     #[test]
     fn a_stale_sibling_scan_is_dropped_without_losing_the_pending_one() {
-        let mut state = state_in_subfolder();
+        let (mut state, _requested) = state_in_subfolder();
         waiting_for_siblings(&mut state, JobId::from_raw(7));
 
         PreviewAdvanceController::on_siblings_ready(
@@ -901,6 +943,83 @@ mod tests {
         assert_eq!(landing(&state), None, "古い結果で移動しないこと");
     }
 
+    /// 待っている間に**同じ親の下の別のフォルダー**へ移っていたら、その結果では動かさない。
+    ///
+    /// 親だけを照合する実装だと、`work\sub` の送りを待つ間に `work\other` を開いた利用者が、
+    /// 開いたばかりの場所から `sub` の隣へ引き剥がされる（親はどちらも `work` なので通る）。
+    /// 起点のフォルダー名まで見て初めて捨てられる。
+    #[test]
+    fn a_sibling_scan_for_a_folder_we_left_for_its_sibling_is_dropped() {
+        let (mut state, _requested) = state_in_subfolder();
+        let job_id = JobId::from_raw(7);
+        waiting_for_siblings(&mut state, job_id);
+        // 待っている間に、同じ親の下の別のフォルダーを開いた。
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .navigator
+            .set_path(VirtualPath::from_physical(std::path::PathBuf::from(
+                "C:\\work\\other",
+            )))
+            .expect("隣のフォルダーへ移れること");
+        // **前提を明示する。** ここが `sub` のままだと、照合から起点名を落とす変異を入れても
+        // 緑のまま通る（実際に一度そうなった）。
+        assert_eq!(
+            state.ui.pane_manager.panes[0]
+                .get_current_path()
+                .file_name()
+                .as_deref(),
+            Some("other"),
+            "前提: 別のフォルダーへ移っている"
+        );
+
+        PreviewAdvanceController::on_siblings_ready(
+            &mut state,
+            HWND::default(),
+            job_id,
+            Ok(vec![sibling_row("sub"), sibling_row("tail")]),
+        );
+
+        assert_eq!(
+            landing(&state),
+            None,
+            "開いたばかりの隣のフォルダーから引き剥がさないこと"
+        );
+    }
+
+    /// ナビゲーションが列挙を始めなかったときは、**着地点を結ばない**。
+    ///
+    /// `navigate_to_path` は行き先を解決できないとエラーを出して帰るだけで `in_flight_listing`
+    /// に触らない。そこにファイル監視由来の再列挙が走っていると、素直に読む実装は**その旧
+    /// フォルダーの列挙**へ着地点を結び、完了時に先頭のファイルへカーソルが飛ぶ。
+    ///
+    /// 「投げても列挙が始まらない」は、`JobManager` を外して作る（`state_in_subfolder` は
+    /// 既定で据えるので、ここだけ明示的に落とす）。
+    #[test]
+    fn a_landing_is_not_bound_to_a_listing_that_was_already_running() {
+        let (mut state, _requested) = state_in_subfolder();
+        state.services.job_manager = None;
+        let job_id = JobId::from_raw(7);
+        waiting_for_siblings(&mut state, job_id);
+        // 送りとは無関係の再列挙が進行中。
+        let unrelated = JobId::from_raw(42);
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .in_flight_listing = Some(unrelated);
+
+        PreviewAdvanceController::on_siblings_ready(
+            &mut state,
+            HWND::default(),
+            job_id,
+            Ok(vec![sibling_row("sub"), sibling_row("tail")]),
+        );
+
+        assert_eq!(
+            landing(&state),
+            None,
+            "自分が始めたのではない列挙へ着地点を結ばないこと"
+        );
+    }
+
     /// 列挙を待つ間に別のタブ／ペインへ移っていたら、その結果では動かさない。
     ///
     /// `view_id` を見ないと、利用者がいま見ている別の場所が勝手に移動する。
@@ -908,7 +1027,7 @@ mod tests {
     fn a_sibling_scan_that_belongs_to_another_tab_is_dropped() {
         use crate::application::roles_updater::ViewId;
 
-        let mut state = state_in_subfolder();
+        let (mut state, _requested) = state_in_subfolder();
         let job_id = JobId::from_raw(7);
         waiting_for_siblings(&mut state, job_id);
         // 待っている間にタブが入れ替わった（別のビューが表に出た）。

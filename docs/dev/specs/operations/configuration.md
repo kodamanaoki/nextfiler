@@ -2076,6 +2076,7 @@ new_tab_position = "adjacent"
 `src/presentation/components/pane.rs`（`add_tab_positioned` / `adjacent_insert_index`）・
 `src/presentation/keyboard/tab_ops.rs`・
 `src/presentation/windows/window_state/navigation_controller.rs`。
+
 ### 1.30 プレビューのファイル送り（preview）
 
 [プレビューのファイル送り](commands.md#プレビューのファイル送り)（#1408）がフォルダーの端まで
