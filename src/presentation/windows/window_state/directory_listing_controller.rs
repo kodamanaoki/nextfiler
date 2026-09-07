@@ -1669,6 +1669,18 @@ impl DirectoryListingController {
             // #1049: 復帰させる UI が無い（隠れたタブ）ので、ヒントは使わず捨てる。残すと、
             // 後でこのタブへ切り替えて再列挙したときに古い位置へカーソルが飛ぶ。
             state.ui.pane_manager.panes[pane_idx].tabs[tab_idx].pending_selection = None;
+            // **越境の着地点（#1408）は逆に、隠れたタブでも使う。** `pending_selection` を捨てる
+            // のはあれが「後で戻ったときの復帰ヒント」で、隠れている間に別の再列挙が挟まると
+            // 古い位置を指すからである。着地点は**このナビゲーション自身の行き先**なので、
+            // ここで捨てるとカーソルが既定（多くは `..`）のまま残り、タブへ戻った利用者は隣の
+            // フォルダーの先頭ファイルではなく親ディレクトリ項目を見ることになる。しかも
+            // `handle_list_dir_complete` の入口が次の列挙で job 不一致として捨てるので、
+            // **二度と着地しない**。
+            let landing = state.ui.pane_manager.panes[pane_idx].tabs[tab_idx]
+                .pending_advance_landing
+                .take()
+                .filter(|pending| pending.job == job_id)
+                .map(|pending| pending.landing);
             // 非アクティブタブ: 隠れた ListView のモデルだけ更新する（単一ソース化 #625）。
             // items はワーカー側（list_for_request）で整列済みのため再整列は不要（#540 Phase 2b）。
             // index アクセスの整合と差分挿入前提（表示順ソート済み）はそのまま保たれる (#538)。
@@ -1696,6 +1708,17 @@ impl DirectoryListingController {
                     decorators,
                 );
                 lv.set_model(model);
+                // 越境の着地点を隠れたタブのモデルへも反映する（#1408）。`set_model` が選択を
+                // 潰した**後**に置く。
+                if let Some(landing) = landing {
+                    let strategy = match landing {
+                        AdvanceLanding::FirstFile => SelectionStrategy::FirstFile,
+                        AdvanceLanding::LastFile => SelectionStrategy::LastFile,
+                    };
+                    let index = strategy.resolve_in_view(lv.as_ref());
+                    lv.set_selected_item(index);
+                    lv.ensure_visible(index);
+                }
                 // セクション見出しの一覧（クラウド #656 / タグ #1318）は SVG を行アイコンへ。
                 DirectoryListingController::apply_section_listing_icons(tab);
             }
@@ -4709,6 +4732,79 @@ mod tests {
         assert!(
             at("set_filter") < at("set_selected_item"),
             "カーソルの復帰はフィルター再適用より後: {calls:?}"
+        );
+    }
+
+    /// 越境の着地点（#1408）は**非アクティブタブでも**反映する。
+    ///
+    /// 非アクティブタブは `apply_items_to_pane` を通らないので、着地点を消費する経路がそこに
+    /// しか無いと、隣のフォルダーへ移った直後にタブを切り替えた利用者はカーソルが `..` に
+    /// 乗ったままのタブへ戻ることになる（しかも次の列挙で job 不一致として捨てられ、二度と
+    /// 着地しない）。`pending_selection` を隠れたタブで捨てるのとは**逆の扱い**である。
+    #[test]
+    fn a_hidden_tab_still_lands_on_the_first_file_after_crossing() {
+        use crate::presentation::windows::window_state::tab::PendingAdvanceLanding;
+        use crate::tests::mocks::ui_mock::MockListView;
+
+        let mut state = create_test_state();
+        let fs = state.services.file_system.clone();
+        let window = HWND(std::ptr::null_mut());
+
+        let dest = VirtualPath::from_physical(PathBuf::from("C:\\dest"));
+        let hidden = state.ui.pane_manager.panes[0].add_tab(dest.clone());
+        assert_ne!(
+            hidden,
+            state.ui.pane_manager.panes[0].active_tab_index(),
+            "2 枚目のタブは非アクティブである前提"
+        );
+        let mock = MockListView::new();
+        state.ui.pane_manager.panes[0].tabs[hidden].list_view = Some(Box::new(mock));
+
+        let job = JobId::from_raw(7);
+        state.ui.pane_manager.panes[0].tabs[hidden].in_flight_listing = Some(job);
+        state.ui.pane_manager.panes[0].tabs[hidden].pending_advance_landing =
+            Some(PendingAdvanceLanding {
+                job,
+                landing: AdvanceLanding::FirstFile,
+            });
+
+        DirectoryListingController::handle_list_dir_complete(
+            &mut state,
+            window,
+            ListDirCompletion {
+                job_id: job,
+                pane_index: 0,
+                path: dest.clone(),
+                result: Ok(PreparedListing {
+                    path: dest,
+                    fs,
+                    items: vec![
+                        parent_dir_item(),
+                        folder_item("sub"),
+                        mk_item("first.txt"),
+                        mk_item("second.txt"),
+                    ],
+                    kind: NavKind::Push,
+                    target_name: None,
+                    sorted_natural: Some(true),
+                }),
+            },
+        );
+
+        let focused = state.ui.pane_manager.panes[0].tabs[hidden]
+            .list_view
+            .as_ref()
+            .and_then(|lv| lv.get_focused_item_index());
+        assert_eq!(
+            focused,
+            Some(2),
+            "隠れたタブでも最初の**ファイル**（`..` でもフォルダーでもない行）へ着地すること"
+        );
+        assert!(
+            state.ui.pane_manager.panes[0].tabs[hidden]
+                .pending_advance_landing
+                .is_none(),
+            "使った着地点を残さないこと"
         );
     }
 

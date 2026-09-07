@@ -181,6 +181,7 @@ impl PreviewAdvanceController {
             dir,
             parent,
             from_folder_name,
+            generation: state.ui.layout_state.preview_generation,
         });
     }
 
@@ -260,7 +261,11 @@ impl PreviewAdvanceController {
                     .is_some_and(|now| now.to_canonical_url() == pending.parent.to_canonical_url());
                 let same_folder = current.file_name().as_deref() == Some(&pending.from_folder_name);
                 same_parent && same_folder
-            });
+            })
+            // **かつ、プレビューが映しているものが変わっていないこと。** 場所の照合だけだと、
+            // 同じフォルダーに居たまま別のファイルを選んだ利用者を隣のフォルダーへ連れて行く
+            // ——待ちが長い FS ほど「送りをやめて別のものを見る」操作と競合する。
+            && state.ui.layout_state.preview_generation == pending.generation;
         if !still_here {
             // 待っている間に別のタブ／ペインへ移った、あるいは同じタブで別の場所へ移った。
             // **黙って捨てる**——トーストも出さない（利用者はもう別の場所を見ており、そこで
@@ -831,12 +836,14 @@ mod tests {
 
     fn waiting_for_siblings(state: &mut WindowState, job_id: JobId) {
         let view_id = state.ui.pane_manager.panes[0].active_tab().view_id;
+        let generation = state.ui.layout_state.preview_generation;
         state.ui.layout_state.preview_advance = Some(PendingAdvance {
             job_id,
             view_id,
             dir: AdvanceDirection::Next,
             parent: VirtualPath::from_physical(std::path::PathBuf::from("C:\\work")),
             from_folder_name: "sub".to_string(),
+            generation,
         });
     }
 
@@ -1017,6 +1024,35 @@ mod tests {
             landing(&state),
             None,
             "自分が始めたのではない列挙へ着地点を結ばないこと"
+        );
+    }
+
+    /// 待っている間に**同じフォルダーの別のファイルを選んで**いたら、その結果では動かさない。
+    ///
+    /// 場所の照合しか無い実装だと、タブもフォルダーも変わっていないので通ってしまい、送りを
+    /// やめて別のものを見ようとした利用者が隣のフォルダーへ連れて行かれる。プレビューの世代は
+    /// 「出すものが変わったときだけ」進むので、これを照合に足すと検出できる。
+    #[test]
+    fn a_sibling_scan_is_dropped_when_the_preview_moved_to_another_file() {
+        let (mut state, _requested) = state_in_subfolder();
+        let job_id = JobId::from_raw(7);
+        waiting_for_siblings(&mut state, job_id);
+        // 待っている間に別のファイルを選んだ＝プレビューが差し替わった。
+        state.ui.layout_state.preview_generation = crate::application::preview::PreviewTarget(
+            state.ui.layout_state.preview_generation.0 + 1,
+        );
+
+        PreviewAdvanceController::on_siblings_ready(
+            &mut state,
+            HWND::default(),
+            job_id,
+            Ok(vec![sibling_row("sub"), sibling_row("tail")]),
+        );
+
+        assert_eq!(
+            landing(&state),
+            None,
+            "送りをやめて別のものを選んだ利用者を連れて行かないこと"
         );
     }
 
