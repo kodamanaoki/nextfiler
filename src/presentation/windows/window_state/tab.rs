@@ -187,6 +187,14 @@ pub struct SelectionRestore {
 ///
 /// [`Navigator::adopt_history`]: crate::application::navigator::Navigator::adopt_history
 pub struct TabSeed {
+    /// 複製元のタブの index。**挿入位置（#1994）の基準**で、「アクティブタブの隣」設定では
+    /// このタブの右隣へ複製が入る。
+    ///
+    /// アクティブタブでなく複製元を基準にするのは、右クリックメニュー（#1734）が
+    /// **非アクティブなタブを押せる**ため——アクティブ基準にすると、押した場所から離れた
+    /// ところに複製が生える。場所・履歴・表示状態を複製元 1 つから採るこの型の規約に、
+    /// 挿し先も揃えている。
+    pub source_index: usize,
     /// 複製元のナビゲーション履歴（スタック）。
     pub history: Vec<VirtualPath>,
     /// そのスタック上の現在位置。`history[history_index]` は複製元の現在地と一致する。

@@ -708,6 +708,23 @@ impl AppConfig {
         self.window.new_tab_find_existing.as_deref() == Some(NEW_TAB_FIND_EXISTING_PANE)
     }
 
+    /// 新規タブをタブ列のどこへ挿すか（#1994）。**未設定・未知の値はすべて既定**＝
+    /// [`NewTabPosition::End`]（末尾＝現行挙動）へ倒す。綴りを解釈するのはここだけで、
+    /// 下流（`Pane::add_tab_positioned`）は成立している値しか受け取らない。
+    ///
+    /// 効くのは**タブを新しく作る経路すべて**——`Ctrl+Insert` / タブバーの + / IPC（#487）/
+    /// タブの複製（#1993）/ 「新しいタブで開く」（#1418）。[`Self::new_tab_finds_existing`] が
+    /// 一部の入口だけを対象にしているのと違い、ここは「増えたタブがどこに現れるか」なので
+    /// 入口で挙動を変えると同じ操作の結果が読めなくなる。
+    ///
+    /// **起動時のタブ復元だけは対象外**（[`WindowConfig::new_tab_position`] の解説）。
+    pub fn new_tab_position(&self) -> NewTabPosition {
+        match self.window.new_tab_position.as_deref() {
+            Some(NEW_TAB_POSITION_ADJACENT) => NewTabPosition::Adjacent,
+            _ => NewTabPosition::End,
+        }
+    }
+
     /// アクティブタブを閉じたあとにどのタブをアクティブにするか（#1992）。
     /// **未設定・未知の値はすべて既定**＝[`CloseTabFocus::Right`]（閉じた位置の次のタブ）へ
     /// 倒す。綴りを解釈するのはここだけで、下流（`tab_ops::next_active_after_close`）は
@@ -2652,6 +2669,18 @@ pub struct WindowConfig {
     /// （全ペイン）余地を値として残しておくため。
     #[serde(default)]
     pub new_tab_find_existing: Option<String>,
+    /// 新規タブを**タブ列のどこへ挿すか**（#1994）。`"end"`（末尾・既定＝現行挙動）か
+    /// `"adjacent"`（アクティブタブの右隣）。読み取りは [`AppConfig::new_tab_position`] を使う。
+    ///
+    /// `new_tab_location` と同じく enum ではなく文字列で持つ（未知の値で config 全体が既定へ
+    /// 落ちるのを避けるため）。真偽値にしないのは、挿し先を後から増やす（先頭・開いた元の
+    /// 右端）余地を値として残しておくため。
+    ///
+    /// **起動時のタブ復元（#1472）はこの設定を見ない。** 復元は保存された並びをそのまま戻す
+    /// のが仕事で、挿入位置の好みを掛けると前回の並びが壊れる。構造として、復元経路だけが
+    /// 末尾固定の `Pane::add_tab` を使い、設定を見る `Pane::add_tab_positioned` を通らない。
+    #[serde(default)]
+    pub new_tab_position: Option<String>,
     /// 起動時にどこを開くか（#1472）。`"restore"`（前回のセッションを復元・既定）/
     /// `"folder"`（[`startup_folder`](Self::startup_folder) の固定フォルダー）/
     /// `"home"`（ホーム画面 #681）。読み取りは [`AppConfig::startup_location`] を使う。
@@ -2691,6 +2720,11 @@ pub const NEW_TAB_FIND_EXISTING_NEVER: &str = "never";
 /// [`WindowConfig::new_tab_find_existing`] の値: **そのペインの**タブから探して合流する。
 pub const NEW_TAB_FIND_EXISTING_PANE: &str = "pane";
 
+/// [`WindowConfig::new_tab_position`] の値: 末尾へ足す（既定・現行挙動）。
+pub const NEW_TAB_POSITION_END: &str = "end";
+/// [`WindowConfig::new_tab_position`] の値: アクティブタブの右隣へ挿す。
+pub const NEW_TAB_POSITION_ADJACENT: &str = "adjacent";
+
 /// [`WindowConfig::startup_location`] の値: 前回のセッションを復元する（既定・現行挙動）。
 pub const STARTUP_LOCATION_RESTORE: &str = "restore";
 /// [`WindowConfig::startup_location`] の値: 固定フォルダー（`startup_folder`）を開く。
@@ -2729,6 +2763,23 @@ pub enum CloseTabFocus {
     /// 直前にアクティブだったタブ（活性化履歴が新しい順で最初に残るもの）。
     /// 履歴に残るタブが無ければ [`Right`](Self::Right) と同じ規則へ倒す。
     Recent,
+}
+
+/// 新規タブをタブ列のどこへ挿すか（#1994）。綴りの解釈は [`AppConfig::new_tab_position`]
+/// だけが持つ。
+///
+/// **選ぶのは挿し先だけで、「どのタブがアクティブになるか」は変えない。** 前面で開く経路
+/// （`Ctrl+Insert` / タブバーの + / IPC / タブの複製）は開いたタブへ移り、背景タブ（#1418）は
+/// 手元を動かさない——どちらも挿す位置に関わらず従来どおり。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NewTabPosition {
+    /// タブ列の末尾へ足す（既定・現行挙動）。
+    #[default]
+    End,
+    /// アクティブタブの右隣へ挿す。**同じタブから連続して開いたときは開いた順に右へ並ぶ**——
+    /// 毎回その隣へ挿すと開いた順と並びが逆になるため、直前に挿したタブを覚えて
+    /// その右へ続ける（規則は `presentation::components::pane::adjacent_insert_index`）。
+    Adjacent,
 }
 
 /// 起動時に開く場所（#1472）。綴りの解釈は [`AppConfig::startup_location`] だけが持ち、
@@ -2773,6 +2824,7 @@ impl Default for WindowConfig {
             expanded_tree_nodes: None,
             new_tab_location: None,
             new_tab_find_existing: None,
+            new_tab_position: None,
             startup_location: None,
             startup_folder: None,
             close_tab_focus: None,
@@ -2924,6 +2976,68 @@ new_tab_find_existing = "{value}"
             assert!(
                 !loaded.new_tab_finds_existing(),
                 "{value:?} should fall back to always opening a new tab"
+            );
+            // 未知の値でも他のキーは生きている（全体フォールバックしていない）。
+            assert_eq!(loaded.window.width, 1024);
+        }
+    }
+
+    /// 新規タブの挿入位置（#1994）。既定は末尾＝現行挙動で、`"adjacent"` のときだけ
+    /// アクティブタブの右隣へ挿す。
+    #[test]
+    fn test_new_tab_position_defaults_to_end() {
+        assert_eq!(
+            AppConfig::default().new_tab_position(),
+            NewTabPosition::End,
+            "未設定は末尾（現行挙動）"
+        );
+
+        let config = AppConfig {
+            window: WindowConfig {
+                new_tab_position: Some(NEW_TAB_POSITION_ADJACENT.to_string()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert_eq!(config.new_tab_position(), NewTabPosition::Adjacent);
+        // TOML 往復で設定が保たれる（再起動後も効く）。
+        assert_eq!(
+            roundtrip(config).new_tab_position(),
+            NewTabPosition::Adjacent
+        );
+    }
+
+    /// 明示された `"end"` と、未知の値はどちらも既定（末尾）へ倒す（#1994）。
+    /// 未知の値で config 全体がデフォルトへ落ちないことも併せて確かめる（#1712 と同型）。
+    #[test]
+    fn test_new_tab_position_unknown_value_falls_back_to_end() {
+        for value in [
+            NEW_TAB_POSITION_END,
+            "Adjacent",
+            "next",
+            "right",
+            "true",
+            "",
+        ] {
+            let toml_str = format!(
+                r#"
+[window]
+x = 100
+y = 100
+width = 1024
+height = 768
+is_maximized = false
+is_dual_pane = false
+show_tree_view = true
+new_tab_position = "{value}"
+"#
+            );
+            let loaded: AppConfig =
+                toml::from_str(&toml_str).unwrap_or_else(|e| panic!("{value:?} should parse: {e}"));
+            assert_eq!(
+                loaded.new_tab_position(),
+                NewTabPosition::End,
+                "{value:?} should fall back to appending at the end"
             );
             // 未知の値でも他のキーは生きている（全体フォールバックしていない）。
             assert_eq!(loaded.window.width, 1024);
