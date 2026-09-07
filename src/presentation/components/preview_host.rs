@@ -1221,9 +1221,15 @@ unsafe extern "system" fn preview_wnd_proc(
                 LRESULT(0)
             }
             WM_CONTEXTMENU => {
-                // テキスト（#2002）か画像（#1488）を表示しているときだけメニューへ繋ぐ。
-                // IPreviewHandler やメタ表示で出しても、載る項目が 1 つも選べない。
-                // どちらを映しているかはコントローラー側が改めてホストへ訊いて枝を分ける
+                // **種別を問わずメニューへ繋ぐ。** かつてはテキスト（#2002）か画像（#1488）を
+                // 映しているときだけ繋いでいた——当時は `IPreviewHandler` やメタ表示で出しても
+                // 載る項目が 1 つも選べなかったからである。#1408 で送り（次/前のファイル）が
+                // 載り、あれは**映している内容ではなく一覧のカーソルに対する操作**なので、
+                // その前提が消えた。塞いだままだと、PDF を送り読みする入口が「既定キーの無い
+                // コマンドパレット」だけになる（実機で確認: 関門はコントローラー側の分岐の
+                // 手前にあり、あちらだけ直しても右クリックは届かない）。
+                //
+                // 何を載せるかはコントローラー側が改めてホストへ訊いて枝を分ける
                 // （ここで種別を載せると、開くまでの間に内容が差し替わったとき食い違う）。
                 //
                 // ホストは `WindowState` を持たないので、実処理はメインウィンドウへ委ねる。
@@ -1234,19 +1240,15 @@ unsafe extern "system" fn preview_wnd_proc(
                 // 右ペインのホストはメインウィンドウの直接の子なので `GA_ROOT` でも足りるが、
                 // オーナー付きポップアップへ埋め込まれても着けるよう `GA_ROOTOWNER` で辿る
                 // （#1531 まで Quick Look がその形で、親だけを辿るとメインウィンドウに着かなかった）。
-                let state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const HostState;
-                if !state_ptr.is_null() && ((*state_ptr).shows_text() || (*state_ptr).shows_image())
-                {
-                    let target = GetAncestor(hwnd, GA_ROOTOWNER);
-                    if !target.0.is_null() {
-                        use crate::presentation::windows::main_window::app_message::{
-                            AppMessage, PopupMenuKind, post_app_message,
-                        };
-                        post_app_message(
-                            target,
-                            AppMessage::ShowPopupMenu(PopupMenuKind::PreviewContext),
-                        );
-                    }
+                let target = GetAncestor(hwnd, GA_ROOTOWNER);
+                if !target.0.is_null() {
+                    use crate::presentation::windows::main_window::app_message::{
+                        AppMessage, PopupMenuKind, post_app_message,
+                    };
+                    post_app_message(
+                        target,
+                        AppMessage::ShowPopupMenu(PopupMenuKind::PreviewContext),
+                    );
                 }
                 LRESULT(0)
             }
