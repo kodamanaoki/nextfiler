@@ -3,6 +3,7 @@ use crate::application::navigator::CloudFileSystems;
 use crate::application::roles_updater::ViewId;
 use crate::domain::FileSystem;
 use crate::domain::archive_provider::{ArchiveFileSystemFactory, ArchiveProvider};
+use crate::domain::config::NewTabPosition;
 use crate::domain::virtual_path::VirtualPath;
 use crate::infrastructure::ftp_filesystem::FtpConnections;
 use crate::infrastructure::s3_filesystem::S3Connections;
@@ -14,6 +15,52 @@ use crate::presentation::icon_helper;
 use crate::presentation::windows::window_state::tab::Tab;
 use std::path::PathBuf;
 use std::sync::Arc;
+
+/// 「アクティブタブの隣」で連続して開いたタブの連鎖（#1994）。
+///
+/// `anchor` は連鎖を始めたときのアクティブタブ、`last` は直前に挿したタブ。
+/// **2 つ持つのが要点**——`last` だけだと、別のタブへ移ってから開いたときに前の連鎖の
+/// 続きへ挿してしまう（手元とは無関係な場所にタブが生える）。
+#[derive(Debug, Clone, Copy)]
+struct AdjacentAnchor {
+    anchor: ViewId,
+    last: ViewId,
+}
+
+/// 「アクティブタブの隣」（#1994）の挿入位置を決める。返すのは
+/// [`Pane::add_tab_at`] へ渡す index。
+///
+/// 素直に毎回 `active + 1` へ挿すと、**中クリックを連打したとき開いた順と並びが逆になる**
+/// （DOpus の「隣」設定がそうなる）。そこで直前に挿したタブ (`anchor.last`) を覚えて
+/// その右へ続ける——「最初の 1 枚だけ隣、以降はその右」。
+///
+/// 連鎖は次の**どれか 1 つでも外れたらやり直す**（`active + 1` へ戻る）。どれも
+/// 「利用者の手元が動いた／連鎖の足場が消えた」ことを意味するため:
+///
+/// - 連鎖を始めたときのアクティブタブが、今のアクティブタブでない（別の場所から開いた）。
+/// - 直前に挿したタブがもう無い（閉じられた）。
+/// - 直前に挿したタブがアクティブタブより**手前**へ動かされた（#901 のドラッグ並べ替え）。
+///   そのまま続けると、新しいタブがアクティブタブより左に生える。
+///
+/// この関数が毎回両方の `ViewId` を引き直すので、[`Pane::remove_tab`] /
+/// [`Pane::move_tab`] 側に連鎖の後始末は要らない。
+pub(crate) fn adjacent_insert_index(
+    view_ids: &[ViewId],
+    active: usize,
+    anchor: Option<(ViewId, ViewId)>,
+) -> usize {
+    let restart = (active + 1).min(view_ids.len());
+    let Some((chain_anchor, last)) = anchor else {
+        return restart;
+    };
+    if view_ids.get(active) != Some(&chain_anchor) {
+        return restart;
+    }
+    match view_ids.iter().position(|id| *id == last) {
+        Some(pos) if pos >= active => pos + 1,
+        _ => restart,
+    }
+}
 
 pub struct Pane {
     pub tabs: Vec<Tab>,
@@ -32,6 +79,15 @@ pub struct Pane {
     ///
     /// セッション内だけの状態で、config へは保存しない。
     activation_history: Vec<ViewId>,
+    /// 「アクティブタブの隣」（#1994）で**連続して背景タブを開いた**ときの連鎖。
+    /// [`add_tab_positioned`](Self::add_tab_positioned) が背景タブのときだけ更新し、
+    /// 読むのは [`adjacent_insert_index`] 1 か所。
+    ///
+    /// 削除・並べ替えの後始末を持たないのは、[`adjacent_insert_index`] が**毎回 2 つの
+    /// `ViewId` を引き直して成立を確かめる**ため（外れていれば連鎖をやり直す）。
+    ///
+    /// セッション内だけの状態で、config へは保存しない。
+    adjacent_anchor: Option<AdjacentAnchor>,
     pub tab_control: Option<Box<dyn TabControlOperation>>,
     /// ホーム画面（#681）。**ペインに 1 枚**で、一覧ビューと同じ矩形に重ねて `home://` を
     /// 表示している間だけ可視にする。タブごとに持たないのは、ホームの中身がタブではなく
@@ -82,6 +138,7 @@ impl Pane {
             tabs: vec![initial_tab],
             active_tab_index: 0,
             activation_history: vec![initial_view_id],
+            adjacent_anchor: None,
             tab_control: None,
             home_view: None,
             fs,
@@ -339,7 +396,28 @@ impl Pane {
         }
     }
 
+    /// タブを**末尾へ**足す。
+    ///
+    /// **起動時のタブ復元（#1472）が使うのはこちら。** 挿入位置の設定（#1994）を通さないので、
+    /// 保存された並びがそのまま戻る——復元に「アクティブタブの隣」を掛けると前回の並びが
+    /// 壊れる。設定に従わせたい経路は [`add_tab_positioned`](Self::add_tab_positioned) を使う。
     pub fn add_tab(&mut self, path: VirtualPath) -> usize {
+        self.add_tab_at(path, self.tabs.len())
+    }
+
+    /// タブを `index` へ挿す。範囲外の `index` は末尾へ丸める。返すのは**実際に入った位置**。
+    ///
+    /// **タブを作る経路はすべてここへ合流する**（[`add_tab`](Self::add_tab) も
+    /// [`add_tab_positioned`](Self::add_tab_positioned) もここへ委譲する）。帯への反映と
+    /// 番号の追随を 1 か所に持つためで、別々に書くと片方だけ
+    /// [`active_tab_index`](Self::active_tab_index) の繰り下がりを落とす。
+    ///
+    /// アクティブタブは **index ではなく位置関係で追随する**——挿し込みが表示中のタブより
+    /// 手前なら番号が 1 つ後ろへずれる。ここを飛ばすと、表示中の一覧はそのままなのに別の
+    /// タブが選択中として描かれる（[`move_tab`](Self::move_tab) と同じ形）。
+    /// 帯の選択（`selected_index`）は `TabControlOperation::insert_tab` が同じ規則で
+    /// ずらすので、ここから `set_current_sel` は呼ばない。
+    pub fn add_tab_at(&mut self, path: VirtualPath, index: usize) -> usize {
         let new_tab = Tab::new(
             path,
             self.fs.clone(),
@@ -353,16 +431,54 @@ impl Pane {
             self.archive_factory.clone_box(),
             self.archive_providers.clone(),
         );
-        self.tabs.push(new_tab);
-        let new_index = self.tabs.len() - 1;
+        let new_index = index.min(self.tabs.len());
+        self.tabs.insert(new_index, new_tab);
         // 生まれたタブはまだアクティブではない（#1418 の背景タブがある）。履歴へは
         // `set_active_tab_index` が実際に切り替わったときだけ載せる。
+        if new_index <= self.active_tab_index {
+            self.active_tab_index += 1;
+        }
 
         if let Some(tc) = self.tab_control.as_mut() {
             let icon = icon_helper::get_tab_icon(self.tabs[new_index].navigator.get_current_path());
             tc.insert_tab(new_index, &self.tabs[new_index].get_name(), Some(icon));
         }
         new_index
+    }
+
+    /// 設定（#1994）に従った位置へタブを挿す。**挿入位置の規則を持つ唯一の場所**で、
+    /// 前面で開く経路（`NavigationController::open_path_in_new_tab`）と背景タブ
+    /// （`tab_ops::open_path_in_background_tab`）が共有する。
+    ///
+    /// `chain` は**連続して開いたときに開いた順を保つ**ための印（[`adjacent_insert_index`]）。
+    /// 背景タブだけが `true` を渡す——前面タブは開くたびにアクティブタブ自身が新しいタブへ
+    /// 移るので、毎回「アクティブの隣」を選ぶだけで自然に開いた順に並ぶ。
+    pub fn add_tab_positioned(
+        &mut self,
+        path: VirtualPath,
+        position: NewTabPosition,
+        chain: bool,
+    ) -> usize {
+        let index = match position {
+            NewTabPosition::End => self.tabs.len(),
+            NewTabPosition::Adjacent => {
+                let view_ids: Vec<ViewId> = self.tabs.iter().map(|tab| tab.view_id).collect();
+                adjacent_insert_index(
+                    &view_ids,
+                    self.active_tab_index,
+                    self.adjacent_anchor.as_ref().map(|a| (a.anchor, a.last)),
+                )
+            }
+        };
+        let anchor = self.tabs[self.active_tab_index].view_id;
+        let inserted = self.add_tab_at(path, index);
+        if chain && position == NewTabPosition::Adjacent {
+            self.adjacent_anchor = Some(AdjacentAnchor {
+                anchor,
+                last: self.tabs[inserted].view_id,
+            });
+        }
+        inserted
     }
 
     /// `index` のタブを消す。最後の 1 枚は消さない（`false` を返す）。
@@ -1151,6 +1267,229 @@ mod tests {
         assert_eq!(
             pane.activation_history_recent_first().collect::<Vec<_>>(),
             before
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // 新規タブの挿入位置（#1994）
+    // -----------------------------------------------------------------------
+
+    /// `D:\one` のような綴りから 1 枚ぶんのパスを作る。
+    fn vpath(name: &str) -> VirtualPath {
+        VirtualPath::from_physical(PathBuf::from(name))
+    }
+
+    /// タブの並びを場所で読む（`get_tab_paths` は書庫の畳み込みが入るので素で見る）。
+    fn tab_paths(pane: &Pane) -> Vec<VirtualPath> {
+        pane.tabs
+            .iter()
+            .map(|t| t.navigator.get_current_path().clone())
+            .collect()
+    }
+
+    /// 期待する並びを綴りから組む。
+    fn paths(names: &[&str]) -> Vec<VirtualPath> {
+        names.iter().map(|n| vpath(n)).collect()
+    }
+
+    /// `n` 枚のタブ（`C:\` ＋ `D:\1`..）を持ち、`active` を表示中にしたペイン。
+    /// 帯（モック）も繋いで、モデルと帯がずれたら分かるようにする。
+    fn pane_with_tabs(extra: usize, active: usize) -> (Pane, Arc<Mutex<usize>>) {
+        let mut pane = create_dummy_pane();
+        let mock_tc = Box::new(MockTabControl::new());
+        let current_sel = mock_tc.current_sel.clone();
+        pane.tab_control = Some(mock_tc);
+        pane.sync_tabs();
+        for i in 1..=extra {
+            pane.add_tab(vpath(&format!("D:\\{i}")));
+        }
+        pane.switch_tab(active);
+        (pane, current_sel)
+    }
+
+    /// **`add_tab` は末尾へ足したまま。** 起動時のタブ復元がこれを使うので、挿入位置の設定
+    /// （#1994）が入っても意味が変わってはいけない。表示中のタブの番号も動かない。
+    #[test]
+    fn add_tab_still_appends_at_the_end() {
+        let (mut pane, current_sel) = pane_with_tabs(2, 1);
+
+        let index = pane.add_tab(vpath(r"E:\new"));
+
+        assert_eq!(index, 3, "末尾へ入る");
+        assert_eq!(
+            tab_paths(&pane),
+            paths(&[r"C:\", r"D:\1", r"D:\2", r"E:\new"]),
+            "並びは保存順のまま"
+        );
+        assert_eq!(pane.active_tab_index(), 1, "表示中のタブは動かない");
+        assert_eq!(*current_sel.lock().unwrap(), 1, "帯の選択も動かない");
+    }
+
+    /// 表示中のタブより**手前**へ挿すと、表示中のタブの番号が 1 つ後ろへずれる。
+    ///
+    /// 本番の 2 経路はどちらも `active + 1` 以降にしか挿さないので、この枝は
+    /// [`Pane::add_tab_at`] を直接呼ばないと通らない。追随を落とすと、見えている一覧は
+    /// そのままなのに別のタブが選択中として描かれる（`move_tab` と同じ形）。
+    #[test]
+    fn add_tab_at_shifts_the_active_index_when_inserted_before_it() {
+        let (mut pane, current_sel) = pane_with_tabs(3, 2);
+        let active_before = pane.active_tab().view_id;
+
+        let index = pane.add_tab_at(vpath(r"E:\new"), 0);
+
+        assert_eq!(index, 0);
+        assert_eq!(
+            tab_paths(&pane),
+            paths(&[r"E:\new", r"C:\", r"D:\1", r"D:\2", r"D:\3"])
+        );
+        assert_eq!(
+            pane.active_tab_index(),
+            3,
+            "表示中のタブが 1 つ後ろへずれる"
+        );
+        assert_eq!(
+            pane.active_tab().view_id,
+            active_before,
+            "指しているタブ自体は変わらない"
+        );
+        assert_eq!(
+            *current_sel.lock().unwrap(),
+            3,
+            "帯の選択も同じタブを指したまま（`insert_tab` が同じ規則でずらす）"
+        );
+    }
+
+    /// 範囲外の index は末尾へ丸める。
+    #[test]
+    fn add_tab_at_clamps_an_out_of_range_index_to_the_end() {
+        let (mut pane, _) = pane_with_tabs(1, 0);
+
+        assert_eq!(pane.add_tab_at(vpath(r"E:\new"), 99), 2);
+        assert_eq!(tab_paths(&pane), paths(&[r"C:\", r"D:\1", r"E:\new"]));
+    }
+
+    /// 連鎖が無ければ「アクティブタブの隣」＝ `active + 1`。
+    #[test]
+    fn adjacent_insert_index_lands_next_to_the_active_tab_without_a_chain() {
+        let ids: Vec<ViewId> = (1..=4).map(ViewId).collect();
+        assert_eq!(adjacent_insert_index(&ids, 1, None), 2);
+        assert_eq!(adjacent_insert_index(&ids, 3, None), 4, "末尾でも溢れない");
+    }
+
+    /// 連鎖の足場が生きているあいだは**直前に挿したタブの右**へ続ける（開いた順を保つ）。
+    #[test]
+    fn adjacent_insert_index_continues_the_chain_while_the_anchor_is_active() {
+        let ids: Vec<ViewId> = (1..=4).map(ViewId).collect();
+
+        // アクティブ = ids[0] から連鎖を始め、直前に挿したのが ids[2]。
+        assert_eq!(adjacent_insert_index(&ids, 0, Some((ids[0], ids[2]))), 3);
+    }
+
+    /// 別のタブへ移ってから開いたら連鎖をやり直す。続けると手元と無関係な場所にタブが生える。
+    #[test]
+    fn adjacent_insert_index_restarts_when_the_active_tab_changed() {
+        let ids: Vec<ViewId> = (1..=4).map(ViewId).collect();
+
+        assert_eq!(adjacent_insert_index(&ids, 1, Some((ids[0], ids[2]))), 2);
+    }
+
+    /// 直前に挿したタブが閉じられていたら連鎖をやり直す。
+    #[test]
+    fn adjacent_insert_index_restarts_when_the_last_tab_is_gone() {
+        let ids: Vec<ViewId> = (1..=4).map(ViewId).collect();
+        let gone = ViewId(99);
+
+        assert_eq!(adjacent_insert_index(&ids, 0, Some((ids[0], gone))), 1);
+    }
+
+    /// 直前に挿したタブがアクティブタブより手前へ動かされていたら連鎖をやり直す（#901）。
+    /// そのまま続けると、新しいタブがアクティブタブより左に生える。
+    #[test]
+    fn adjacent_insert_index_restarts_when_the_last_tab_moved_before_the_active_tab() {
+        let ids: Vec<ViewId> = (1..=4).map(ViewId).collect();
+
+        assert_eq!(adjacent_insert_index(&ids, 2, Some((ids[2], ids[0]))), 3);
+    }
+
+    /// **連続して開いても開いた順に右へ並ぶ**（#1994 の本命）。毎回「アクティブの隣」へ挿す
+    /// 実装だと `[C:\, C, B, A]` と逆順になる。
+    #[test]
+    fn consecutive_adjacent_inserts_keep_the_opening_order() {
+        let (mut pane, current_sel) = pane_with_tabs(0, 0);
+
+        for name in ["A", "B", "C"] {
+            pane.add_tab_positioned(
+                vpath(&format!("D:\\{name}")),
+                NewTabPosition::Adjacent,
+                true,
+            );
+        }
+
+        assert_eq!(
+            tab_paths(&pane),
+            paths(&[r"C:\", r"D:\A", r"D:\B", r"D:\C"]),
+            "開いた順に右へ並ぶ"
+        );
+        assert_eq!(pane.active_tab_index(), 0, "背景タブは手元を動かさない");
+        assert_eq!(*current_sel.lock().unwrap(), 0);
+    }
+
+    /// 連鎖の途中で別のタブへ移ったら、そこから新しい連鎖が始まる。
+    #[test]
+    fn switching_tabs_starts_a_new_adjacent_chain() {
+        let (mut pane, _) = pane_with_tabs(1, 0);
+
+        pane.add_tab_positioned(vpath(r"D:\A"), NewTabPosition::Adjacent, true);
+        pane.add_tab_positioned(vpath(r"D:\B"), NewTabPosition::Adjacent, true);
+        assert_eq!(
+            tab_paths(&pane),
+            paths(&[r"C:\", r"D:\A", r"D:\B", r"D:\1"])
+        );
+
+        // 末尾の `D:\1` へ移ってから開く。前の連鎖（`D:\B` の右）へは続かない。
+        pane.switch_tab(3);
+        pane.add_tab_positioned(vpath(r"D:\C"), NewTabPosition::Adjacent, true);
+
+        assert_eq!(
+            tab_paths(&pane),
+            paths(&[r"C:\", r"D:\A", r"D:\B", r"D:\1", r"D:\C"])
+        );
+    }
+
+    /// 前面で開く経路（`chain = false`）は連鎖を始めない——開いたタブへ移るので、次に開く
+    /// ときは新しいアクティブタブの隣が正しい。連鎖を立ててしまうと、そこから背景タブを
+    /// 開いたときに 1 つ余計に右へずれる。
+    #[test]
+    fn foreground_adjacent_insert_does_not_start_a_chain() {
+        let (mut pane, _) = pane_with_tabs(1, 0);
+
+        // 前面で 1 枚（呼び出し側が開いたタブへ移る）。
+        let opened = pane.add_tab_positioned(vpath(r"D:\A"), NewTabPosition::Adjacent, false);
+        assert_eq!(opened, 1);
+
+        // アクティブは動かさないまま背景タブを開く＝連鎖が無いので `active + 1`。
+        pane.add_tab_positioned(vpath(r"D:\B"), NewTabPosition::Adjacent, true);
+
+        assert_eq!(
+            tab_paths(&pane),
+            paths(&[r"C:\", r"D:\B", r"D:\A", r"D:\1"]),
+            "連鎖が立っていないので `C:\\` の隣へ入る"
+        );
+    }
+
+    /// 既定（末尾）は連鎖が立っていても末尾へ足す。**設定を読まずに常に隣へ挿す実装との差**が
+    /// ここで出る。
+    #[test]
+    fn end_placement_appends_even_when_a_chain_exists() {
+        let (mut pane, _) = pane_with_tabs(2, 0);
+        pane.add_tab_positioned(vpath(r"D:\A"), NewTabPosition::Adjacent, true);
+
+        let index = pane.add_tab_positioned(vpath(r"D:\B"), NewTabPosition::End, true);
+
+        assert_eq!(index, 4);
+        assert_eq!(
+            tab_paths(&pane),
+            paths(&[r"C:\", r"D:\A", r"D:\1", r"D:\2", r"D:\B"])
         );
     }
 }

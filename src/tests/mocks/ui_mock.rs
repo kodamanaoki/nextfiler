@@ -756,6 +756,20 @@ impl TabControlOperation for MockTabControl {
             .push(format!("insert_tab({}, {})", index, text));
         self.tabs.lock().unwrap().insert(index, text.to_string());
         self.loading.lock().unwrap().insert(index, false);
+        // 本物（`TabControl::insert_tab`）と同じく、選択と右クリックメニューの対象は
+        // **挿し込みより後ろなら 1 つずれる**。末尾へ足すだけだった頃は差が出なかったが、
+        // 任意位置への挿入（#1994）が入ってからは、ここを写さないとモックのほうが
+        // 優しくなって「帯だけ別のタブを指す」欠陥を素通りさせる。
+        let mut sel = self.current_sel.lock().unwrap();
+        if index <= *sel {
+            *sel += 1;
+        }
+        let mut target = self.menu_target.lock().unwrap();
+        if let Some(t) = *target
+            && index <= t
+        {
+            *target = Some(t + 1);
+        }
     }
     fn set_menu_target(&mut self, index: Option<usize>) {
         self.calls
