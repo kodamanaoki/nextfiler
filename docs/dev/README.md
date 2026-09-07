@@ -88,6 +88,7 @@ NextFiler の設計・実装・開発手順に関する資料の索引です。
 | ドキュメント                                             | 内容                               |
 | -------------------------------------------------------- | ---------------------------------- |
 | [ファイル操作ジョブ](architecture/file_operation_jobs.md) | `JobManager` と実行レーン          |
+| [ジョブキューの可視化](architecture/job_queue_visibility.md) | 一覧 UI とレーン分割の検討結論 |
 | [非同期メッセージフロー](architecture/async_message_flow.md) | `AppMessage` と UI への通知     |
 | [ディレクトリ監視](architecture/directory_watcher.md)    | 変更検知と自動更新                 |
 | [Undo / Redo](architecture/undo_redo.md)                 | 操作履歴と逆操作                   |
