@@ -2783,6 +2783,40 @@ pub const COMMANDS: &[Command] = &[
         enabled: always,
         checked: None,
     },
+    // プレビューの送り（#1408）。実体は一覧のカーソル移動で、プレビューはカーソルに追随して
+    // 切り替わる。`enabled: always` なのは、プレビューの表示・非表示という内部状態を
+    // `CommandContext` へ持ち込まないため（他の `IDM_PREVIEW_*` と同じ切り分け）。
+    // 非表示のとき・端に達したときはコントローラー側がトーストで返す。
+    // `accel_key: None` なのは、空きキーがあっても既定では配らないという方針のため
+    // （常設の入口はコマンドパレットとプレビューの右クリックメニュー）。
+    Command {
+        id: menu::IDM_PREVIEW_NEXT,
+        name: "preview-next",
+        name_key: "cmd-preview-next",
+        menu_key: Some("menu-preview-next"),
+        glyph: None,
+        accel_key: None,
+        aliases: &["next-file", "preview-advance"],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::View,
+        enabled: always,
+        checked: None,
+    },
+    Command {
+        id: menu::IDM_PREVIEW_PREV,
+        name: "preview-prev",
+        name_key: "cmd-preview-prev",
+        menu_key: Some("menu-preview-prev"),
+        glyph: None,
+        accel_key: None,
+        aliases: &["prev-file", "previous-file"],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::View,
+        enabled: always,
+        checked: None,
+    },
     // 書庫のファイル名エンコーディング指定（#1502）。プレビュー側（#1361）と同じく、ここで開く
     // のはポップアップだけなので常に有効にし、「対象の書庫が無い」「その形式はコードページを
     // 使わない」はコントローラー側がトーストで返す。有効条件へ入れると `CommandContext` が

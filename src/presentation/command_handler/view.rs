@@ -239,6 +239,23 @@ dispatch_commands! {
         crate::presentation::windows::window_state::PreviewController::copy_image(state, window);
     }
 
+    // プレビューの送り（#1408）。実体は一覧のカーソル移動で、プレビューはカーソルに追随して
+    // 切り替わる。対象が無い（非表示・端）はコントローラーがトーストで返すので、ここは腕から
+    // 呼ぶだけ（ポップアップを開かないので投函は要らない。`IDM_PREVIEW_LOAD_FULL` と同じ理由）。
+    menu::IDM_PREVIEW_NEXT => {
+        crate::presentation::windows::window_state::PreviewAdvanceController::advance(
+            state,
+            crate::presentation::windows::window_state::AdvanceDirection::Next,
+        );
+    }
+
+    menu::IDM_PREVIEW_PREV => {
+        crate::presentation::windows::window_state::PreviewAdvanceController::advance(
+            state,
+            crate::presentation::windows::window_state::AdvanceDirection::Prev,
+        );
+    }
+
     menu::IDM_ARCHIVE_ENCODING => {
         // 書庫のファイル名を別のコードページで読み直す（#1502）。押した時点の対象（選択中の
         // 書庫 / いま居る書庫）で候補のポップアップを組み、選ばれたコードページをその書庫だけに
