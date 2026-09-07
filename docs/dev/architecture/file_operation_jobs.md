@@ -114,6 +114,9 @@ Concurrent レーンでも `APPLY_VIEW_PROPS` / `SYNC_SCAN` / `HASH_FILES` / `FI
 変えないが、続く `SYNC_APPLY` の前提となる一覧の鮮度に関わるため現状は `Generic` のまま（切り替えは
 別途検討）。
 
+待機中のジョブを一覧で見せる UI（#1354）と、宛先デバイス単位でこのレーンを分割して無関係な操作を
+並列化する案（#1475）の検討結論は [job_queue_visibility.md](job_queue_visibility.md) にある。
+
 ## FileJob トレイト
 
 各操作は `FileJob` を実装した struct として表現される。
