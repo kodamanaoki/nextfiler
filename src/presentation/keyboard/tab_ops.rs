@@ -688,10 +688,11 @@ pub unsafe fn switch_tab(state: &mut WindowState, window: HWND, forward: bool) {
 /// （IPC・「新しいタブで開く」）が [`NavigationController::open_path_in_new_tab`] を直接呼ぶのと
 /// 同じ理由でここも直接呼ぶ。
 ///
-/// 増えたタブは**末尾**で、開いたらそこへ切り替える（[`open_new_tab`] と同じ）。「アクティブ
-/// タブの隣へ挿入する」は新規タブ全体の挿入位置設定として別に扱う話なので、ここだけ規則を
-/// 変えない。引き継ぐ状態（カーソル・マーク・スクロール・ナビゲーション履歴）は
-/// [`duplicate_tab`] を参照。
+/// 増えたタブの位置は**設定（`window.new_tab_position`, #1994）に従う**（既定は末尾）。
+/// 開いたらそこへ切り替えるのは [`open_new_tab`] と同じ。「アクティブタブの隣」を選んで
+/// いるときの基準は**複製元のタブ**で、ここから来た複製はアクティブタブ自身が基準になる
+/// （右クリックメニュー経由の [`duplicate_tab`] は押したタブ）。引き継ぐ状態（カーソル・
+/// マーク・スクロール・ナビゲーション履歴）は [`duplicate_tab`] を参照。
 ///
 /// # Safety
 /// Win32 window operations for tab management.

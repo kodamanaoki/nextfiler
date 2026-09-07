@@ -93,6 +93,7 @@ TOML へ直接シリアライズ／デシリアライズされる。
 | `expanded_tree_nodes` | `Option<Vec<String>>` | `None` | ツリーで**展開中**のフォルダーノードのパス（#1456）。再起動後に開き直す。載るのは**ローカルの絶対パスだけ**で、並びは浅い順、上限 200 件。セクション見出しは `collapsed_tree_sections` が持つのでここには入らない |
 | `new_tab_location` | `Option<String>` | `None` | 新規タブの初期表示（`"current"` = 現在のフォルダー / `"home"` = ホーム画面 `home://`）。未設定・未知の値はいずれも `"current"` 扱い |
 | `new_tab_find_existing` | `Option<String>` | `None` | 「新しいタブで開く」で同じ場所のタブが既にあるとき合流するか（`"never"` = 常に新規タブ / `"pane"` = そのペインのタブへ切り替える）。未設定・未知の値はいずれも `"never"` 扱い。`Ctrl+Insert` とタブバーの + は対象外 |
+| `new_tab_position` | `Option<String>` | `None` | 新規タブをタブ列のどこへ挿すか（`"end"` = 末尾 / `"adjacent"` = アクティブタブの右隣）。未設定・未知の値はいずれも `"end"` 扱い（従来の挙動）。**起動時のタブ復元は対象外**。詳細は [1.29](#129-新規タブの挿入位置new_tab_position) |
 | `startup_location` | `Option<String>` | `None` | 起動時に開く場所（`"restore"` = 前回のセッションを復元 / `"folder"` = `startup_folder` / `"home"` = ホーム画面 `home://`）。未設定・未知の値はいずれも `"restore"` 扱い。詳細は [1.20](#120-起動時に開く場所startup_location--startup_folder) |
 | `startup_folder` | `Option<String>` | `None` | `startup_location = "folder"` のときに開く場所。詳細は [1.20](#120-起動時に開く場所startup_location--startup_folder) |
 | `close_tab_focus` | `Option<String>` | `None` | アクティブタブを閉じたあとにアクティブにするタブ（`"right"` = 右のタブ / `"left"` = 左のタブ / `"first"` = 先頭 / `"last"` = 末尾 / `"recent"` = 直前にアクティブだったタブ）。未設定・未知の値はいずれも `"right"` 扱い（従来の挙動）。詳細は [1.28](#128-タブを閉じたあとの落とし先close_tab_focus) |
@@ -2034,6 +2035,42 @@ close_tab_focus = "recent"
 `src/presentation/windows/window_state/pane_lifecycle_controller.rs`（帯のクリック経路）・
 `src/presentation/dialogs/settings_dialog/category/panel_tab.rs`（ラジオボタン）。
 
+### 1.29 新規タブの挿入位置（new_tab_position）
+
+新規タブをタブ列のどこへ挿すか（#1994）。`[window]` セクションの `new_tab_position` に
+綴りで持つ。未設定・未知の値はいずれも `"end"`＝**従来の挙動**。綴りの解釈は
+`AppConfig::new_tab_position` 1 か所が持つ。
+
+| 値 | 挿入位置 |
+| --- | --- |
+| `"end"`（既定） | タブ列の末尾 |
+| `"adjacent"` | アクティブタブの右隣 |
+
+```toml
+[window]
+new_tab_position = "adjacent"
+```
+
+- **入口を問わず一律に効く。** `Ctrl+Insert` / タブバーの + / IPC 起動 / 「新しいタブで開く」
+  （#1418）/ タブの複製（#1993）のどれで増えたタブも同じ規則に従う。開く**場所**の設定
+  `new_tab_location` が `open_new_tab_in_pane` の経路（`Ctrl+Insert` / + / メニュー）だけを
+  対象にしているのとは違い、挿入位置は「増えたタブがどこに現れるか」の一貫性を優先している。
+- **起動時のタブ復元（#1472）は対象外。** 復元は保存された並びをそのまま戻すのが仕事で、
+  構造としても復元だけが末尾固定の `Pane::add_tab` を通り、位置設定を読む
+  `Pane::add_tab_positioned` を経由しない。
+- **`"adjacent"` で連続して背景タブを開いた分は開いた順に右へ並ぶ。** 毎回アクティブタブの
+  隣へ挿すと逆順になるため、直前に挿したタブを覚えて右へ続ける「連鎖」を持つ。連鎖は次の
+  いずれかでやり直す: 基準タブが変わった／連鎖先が閉じられた／連鎖先が基準タブより手前へ
+  動かされた。タブの複製だけは**押したタブ**が基準になる（右クリックメニュー（#1734）は
+  非アクティブなタブを押せるため）。
+- 設定は**開くたびに読む**（`window.close_tab_focus` と同じ規約）。設定ダイアログで変えた
+  直後の 1 回目から効く。
+
+実装: `src/domain/config.rs`（`NewTabPosition` と `AppConfig::new_tab_position`）・
+`src/presentation/components/pane.rs`（`add_tab_positioned` / `adjacent_insert_index`）・
+`src/presentation/keyboard/tab_ops.rs`・
+`src/presentation/windows/window_state/navigation_controller.rs`。
+
 ---
 
 ## 2. 永続化フォーマット
@@ -2079,6 +2116,7 @@ preview_width = 320
 collapsed_tree_sections = ["drives://"]
 new_tab_location = "home"
 new_tab_find_existing = "pane"
+new_tab_position = "adjacent"
 
 [theme]
 mode = "dark"
@@ -2353,7 +2391,7 @@ OK 押下・DPI 変更・コマンドをすべてこのトレイト越しにイ�
 | 一般 (0) | — （`EmptyPanel`） | （子カテゴリの親ノード。専用コントロールなし） | — |
 | 言語 (1) | `panel_language.rs` | コンボボックス（日本語 / 英語） | `language` |
 | 表示 (2) | `panel_display.rs` | チェックボックス 10 種（2 画面分割 / ツリービュー / ツールバー / ステータスバー / 非アクティブペインの減光 / 交互行色 / 連番を数値として比較 / 即時フィルター中の「上へ」でまず解除 / 余白のダブルクリックで親フォルダーへ / 全列を常に内容の幅に合わせる） | `window.is_dual_pane` / `window.show_tree_view` / `window.show_toolbar` / `window.show_status_bar` / `panes.dim_inactive` / `theme.alternating_rows` / `sort.natural` / `filter.clear_on_go_up` / `navigation.blank_double_click_go_up` / `columns.auto_fit` |
-| タブ (3) | `panel_tab.rs` | ラジオボタン 2 種（新規タブで開く場所: 現在のフォルダー / ホーム）＋ チェックボックス 1 種（同じフォルダーのタブがあれば切り替える）＋ ラジオボタン 5 種（タブを閉じたあとにアクティブにするタブ: 右 / 左 / 先頭 / 末尾 / 直前にアクティブだったタブ） | `window.new_tab_location` / `window.new_tab_find_existing` / `window.close_tab_focus` |
+| タブ (3) | `panel_tab.rs` | ラジオボタン 2 種（新規タブで開く場所: 現在のフォルダー / ホーム）＋ チェックボックス 1 種（同じフォルダーのタブがあれば切り替える）＋ ラジオボタン 2 種（新規タブを追加する位置: 末尾 / アクティブタブの右隣）＋ ラジオボタン 5 種（タブを閉じたあとにアクティブにするタブ: 右 / 左 / 先頭 / 末尾 / 直前にアクティブだったタブ） | `window.new_tab_location` / `window.new_tab_find_existing` / `window.new_tab_position` / `window.close_tab_focus` |
 | 起動 (4) | `panel_startup.rs` | ラジオボタン 3 種（起動時に開く場所: 前回のセッションを復元する / 指定したフォルダーを開く / ホームを開く）＋ フォルダーエディット + 「参照...」ボタン（固定フォルダーを選んでいる間だけ有効） | `window.startup_location` / `window.startup_folder` |
 | パターンマーク (5) | `panel_mark_presets.rs` | リストボックス + 名前エディット + パターンエディット + 保存 / 削除 / 上 / 下ボタン + 説明ラベル（「保存」「削除」は名前欄の内容で有効/無効が変わる） | `mark_pattern_presets` |
 | ファイル操作 (6) | — （`EmptyPanel`） | （子カテゴリの親ノード。専用コントロールなし） | — |
