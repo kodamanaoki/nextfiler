@@ -236,12 +236,24 @@ impl PreviewAdvanceController {
         }
 
         let pane_index = state.ui.pane_manager.active_pane_index();
-        let still_here = state
-            .ui
-            .pane_manager
-            .panes
-            .get(pane_index)
-            .is_some_and(|pane| {
+        // **プレビューを閉じていたら、もう送りの結果は要らない。**
+        //
+        // 世代（下）では捕まえられない。`PreviewController::toggle` の OFF 分岐は
+        // `preview_shown` を落としてジョブを取り消すだけで `bump_generation` を通らない
+        // （世代が進むのは `submit_preview` と `invalidate` だけ）ので、閉じても世代は
+        // 一致したままになる。ここを欠くと「`F3` で閉じたのに、遅れて届いた送りの結果だけが
+        // 現在地を隣のフォルダーへ動かす」——利用者から見れば、閉じた機能が場所を書き換える。
+        //
+        // 判定を**結果の適用側**へ置くのは、閉じる経路が増えても効かせるため。`toggle` の
+        // OFF 分岐で `preview_advance` を落とす手もあるが、それだと閉じ方が増えるたびに
+        // 落とし忘れの穴が空く。
+        let still_here = PreviewController::is_active(state)
+            && state
+                .ui
+                .pane_manager
+                .panes
+                .get(pane_index)
+                .is_some_and(|pane| {
                 // タブが入れ替わっていないこと。
                 if pane.active_tab().view_id != pending.view_id {
                     return false;
@@ -948,6 +960,38 @@ mod tests {
             "待っている要求を捨てないこと"
         );
         assert_eq!(landing(&state), None, "古い結果で移動しないこと");
+    }
+
+    /// 待っている間に**プレビューを閉じて**いたら、その結果では動かさない。
+    ///
+    /// 世代の照合では捕まえられない穴である。`PreviewController::toggle` の OFF 分岐は
+    /// `bump_generation` を通らないので、閉じても世代は一致したまま——「`F3` で閉じたのに、
+    /// 遅れて届いた送りの結果だけが現在地を隣のフォルダーへ動かす」が起きる。
+    #[test]
+    fn a_sibling_scan_is_dropped_when_the_preview_was_closed() {
+        let (mut state, _requested) = state_in_subfolder();
+        let job_id = JobId::from_raw(7);
+        waiting_for_siblings(&mut state, job_id);
+        // 待っている間に `F3` で閉じた（世代は進まない）。
+        let before = state.ui.layout_state.preview_generation;
+        state.ui.layout_state.preview_visible = false;
+        assert_eq!(
+            state.ui.layout_state.preview_generation, before,
+            "前提: 閉じても世代は進まない（進むなら世代の照合だけで足りてしまう）"
+        );
+
+        PreviewAdvanceController::on_siblings_ready(
+            &mut state,
+            HWND::default(),
+            job_id,
+            Ok(vec![sibling_row("sub"), sibling_row("tail")]),
+        );
+
+        assert_eq!(
+            landing(&state),
+            None,
+            "閉じたあとに現在地を書き換えないこと"
+        );
     }
 
     /// 待っている間に**同じ親の下の別のフォルダー**へ移っていたら、その結果では動かさない。
