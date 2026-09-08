@@ -670,13 +670,49 @@ impl JobId {
 /// `run_job` の完了時に即削除する（#450）。このため終了状態（`Succeeded`/`Failed`/`Cancelled`）は
 /// registry に残らず、`job_status()` は完了後 `None` を返す。完了の成否は `FileOperationNotifier`
 /// 経由で UI へ通知され、registry を介して問い合わせる経路は無い。
+///
+/// 未完了ジョブの一覧は [`JobManager::list_jobs`] で引く（#2018）。
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum JobStatus {
     Queued,
     Running,
 }
 
-type JobRegistry = Arc<std::sync::Mutex<HashMap<JobId, JobStatus>>>;
+/// registry が 1 ジョブについて覚えている全部（#2018）。
+///
+/// 状態だけでは一覧の 1 行を組めない——「何のジョブで、どのレーンで、いつ投入されたか」は
+/// **投入時にしか分からない**ので、`submit()` がここへ書き込む。
+///
+/// **表示文言は持たない。** application 層に i18n（`fl!`）を持ち込まないため、UI 側が
+/// `op_type` から文言を引く（`op_type` は `define_file_ops!` が単一ソースとして宣言している）。
+/// 対象の要約（「`report.txt` ほか 3 件 → `D:\backup`」）も UI 側の持ち物で、
+/// `WindowState.ui.pending_op_labels` にある。
+#[derive(Clone, Debug)]
+struct JobEntry {
+    status: JobStatus,
+    lane: JobLane,
+    op_type: usize,
+    submitted_at: std::time::SystemTime,
+}
+
+/// 未完了ジョブ 1 件の記述子（#2018）。[`JobManager::list_jobs`] が返す。
+///
+/// 完了したジョブは registry から消える（#450）ので、ここに現れるのは
+/// **待機中（`Queued`）か実行中（`Running`）のどちらか**である。
+#[derive(Clone, Debug)]
+pub struct JobDescriptor {
+    pub id: JobId,
+    /// 待機中か実行中か。**これを知っているのは `JobManager` だけ**で、UI 側の
+    /// `processing_tasks_count` はレーンも状態も区別しない。
+    pub status: JobStatus,
+    pub lane: JobLane,
+    /// 完了通知に載るのと同じ操作種別（`file_op::*`）。
+    pub op_type: usize,
+    /// 投入時刻（`submit()` が採番した瞬間）。
+    pub submitted_at: std::time::SystemTime,
+}
+
+type JobRegistry = Arc<std::sync::Mutex<HashMap<JobId, JobEntry>>>;
 
 /// ファイル操作ジョブを受け取り、`JobId` を払い出して実行・状態を追跡するバックエンド。
 ///
@@ -822,7 +858,36 @@ impl JobManager {
     /// 実行中ジョブの現在の状態を返す。未知の `JobId`、または既に完了して registry から
     /// 削除されたジョブ（#450）なら `None`。完了の成否は `FileOperationNotifier` 経由で通知される。
     pub fn job_status(&self, id: JobId) -> Option<JobStatus> {
-        self.registry.lock().ok().and_then(|r| r.get(&id).cloned())
+        self.registry
+            .lock()
+            .ok()
+            .and_then(|r| r.get(&id).map(|e| e.status.clone()))
+    }
+
+    /// 未完了ジョブ（待機中・実行中の両方）を**投入順**に返す（#2018）。
+    ///
+    /// 完了したジョブは registry から消える（#450）ので、ここには現れない。並びは `JobId`
+    /// 昇順——採番が単調なので投入順と一致し、**同じ時刻に投入された 2 件でも決定的**になる
+    /// （`submitted_at` で並べるとシステムクロックの分解能次第で順が揺れる）。
+    ///
+    /// ロックが汚染されていれば空を返す（`job_status()` と同じ作法）。一覧が一時的に空に
+    /// 見えるだけで、panic を伝播させて UI スレッドを落とさない。
+    pub fn list_jobs(&self) -> Vec<JobDescriptor> {
+        let Ok(reg) = self.registry.lock() else {
+            return Vec::new();
+        };
+        let mut jobs: Vec<JobDescriptor> = reg
+            .iter()
+            .map(|(id, entry)| JobDescriptor {
+                id: *id,
+                status: entry.status.clone(),
+                lane: entry.lane,
+                op_type: entry.op_type,
+                submitted_at: entry.submitted_at,
+            })
+            .collect();
+        jobs.sort_by_key(|d| d.id.to_raw());
+        jobs
     }
 
     /// ジョブを採番し、レーンに応じて実行へ回して `JobId` を返す。
@@ -834,14 +899,25 @@ impl JobManager {
             self.next_id
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         );
+        // 記述子の材料は**ここでしか採れない**（#2018）。ジョブ本体はこの後 channel か
+        // spawn したスレッドへ渡ってしまい、`Box<dyn FileJob>` の中を後から覗く手段は無い。
+        let lane = job.lane();
         if let Ok(mut reg) = self.registry.lock() {
-            reg.insert(id, JobStatus::Queued);
+            reg.insert(
+                id,
+                JobEntry {
+                    status: JobStatus::Queued,
+                    lane,
+                    op_type: job.op_type(),
+                    submitted_at: std::time::SystemTime::now(),
+                },
+            );
         }
         if let Ok(mut tokens) = self.cancellation_tokens.lock() {
             tokens.insert(id, Arc::new(std::sync::atomic::AtomicBool::new(false)));
         }
 
-        match job.lane() {
+        match lane {
             JobLane::Exclusive => {
                 let _ = self.sender.send((id, job));
             }
@@ -1608,9 +1684,14 @@ impl JobManager {
         // cancellation_guard の Drop でトークンを自動クリア
     }
 
+    /// 既存エントリの状態だけを差し替える（#2018）。**エントリ自体は作らない**——レーン・
+    /// 操作種別・投入時刻は `submit()` でしか採れないので、ここで作ると記述子が欠けた行が
+    /// 一覧に出る。エントリが無い＝既に完了して消えた（#450）ということなので何もしない。
     fn set_status(registry: &JobRegistry, id: JobId, status: JobStatus) {
-        if let Ok(mut reg) = registry.lock() {
-            reg.insert(id, status);
+        if let Ok(mut reg) = registry.lock()
+            && let Some(entry) = reg.get_mut(&id)
+        {
+            entry.status = status;
         }
     }
 

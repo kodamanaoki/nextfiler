@@ -744,3 +744,183 @@ fn preview_job_skips_notification_when_pre_cancelled() {
         "実行前にキャンセル済みなら通知しない（前の生成が破棄される）"
     );
 }
+
+// ---- list_jobs (#2018 ジョブ一覧の土台) ----
+
+/// [`JobManager::list_jobs`] の検証用に、gate が開くまでワーカーを占有し続けるジョブ。
+struct ListJobsGate {
+    op_type: usize,
+    lane: JobLane,
+    started: Arc<std::sync::atomic::AtomicBool>,
+    gate: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl FileJob for ListJobsGate {
+    fn op_type(&self) -> usize {
+        self.op_type
+    }
+
+    fn execute(&self, _ctx: &JobContext) -> Result<(), AppError> {
+        use std::sync::atomic::Ordering;
+        self.started.store(true, Ordering::SeqCst);
+        crate::tests::wait::until(
+            || self.gate.load(Ordering::SeqCst),
+            "テストが gate を開くの",
+        );
+        Ok(())
+    }
+
+    fn lane(&self) -> JobLane {
+        self.lane
+    }
+}
+
+/// `(ジョブ, 実行開始フラグ, gate)` を組む。
+fn list_jobs_gate(
+    op_type: usize,
+    lane: JobLane,
+) -> (
+    Box<dyn FileJob>,
+    Arc<std::sync::atomic::AtomicBool>,
+    Arc<std::sync::atomic::AtomicBool>,
+) {
+    let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let gate = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let job = Box::new(ListJobsGate {
+        op_type,
+        lane,
+        started: started.clone(),
+        gate: gate.clone(),
+    });
+    (job, started, gate)
+}
+
+/// 一覧の主目的——**待機中と実行中の両方**が、レーン・操作種別つきで投入順に出ること。
+///
+/// 実行中だけを返す実装だと、Exclusive レーンのキューで順番待ちしているジョブは今日と同じく
+/// UI から見えないままになる（それが #1354 の欠けているもの）。
+#[test]
+fn list_jobs_reports_both_the_running_and_the_queued_job() {
+    use crate::tests::mocks::CapturingFileOperationNotifier;
+    use std::sync::atomic::Ordering;
+
+    let notifier = Arc::new(CapturingFileOperationNotifier::new());
+    let completions = notifier.completions.clone();
+    let manager = JobManager::new(notifier);
+
+    // A を投入し、単一ワーカーを占有するまで待つ。
+    let (job_a, a_started, a_gate) = list_jobs_gate(
+        crate::application::job_manager::file_op::COPY_ITEMS,
+        JobLane::Exclusive,
+    );
+    let id_a = manager.submit(job_a);
+    crate::tests::wait::until(
+        || a_started.load(Ordering::SeqCst),
+        "先行ジョブ A の実行開始",
+    );
+
+    // B はキューで待つ（A がワーカーを占有中）。
+    let (job_b, _b_started, b_gate) = list_jobs_gate(
+        crate::application::job_manager::file_op::MOVE_ITEMS,
+        JobLane::Exclusive,
+    );
+    let id_b = manager.submit(job_b);
+
+    let jobs = manager.list_jobs();
+    let rendered: Vec<(u64, JobStatus, JobLane, usize)> = jobs
+        .iter()
+        .map(|d| (d.id.to_raw(), d.status.clone(), d.lane, d.op_type))
+        .collect();
+    assert_eq!(
+        rendered,
+        vec![
+            (
+                id_a.to_raw(),
+                JobStatus::Running,
+                JobLane::Exclusive,
+                crate::application::job_manager::file_op::COPY_ITEMS
+            ),
+            (
+                id_b.to_raw(),
+                JobStatus::Queued,
+                JobLane::Exclusive,
+                crate::application::job_manager::file_op::MOVE_ITEMS
+            ),
+        ],
+        "実行中の A と待機中の B が、レーン・操作種別つきで投入順に並ぶべき"
+    );
+    // 投入時刻は投入順に単調（同じ時計の刻みに収まれば等しい）。
+    assert!(
+        jobs[0].submitted_at <= jobs[1].submitted_at,
+        "投入時刻が投入順に並んでいるべき"
+    );
+
+    a_gate.store(true, Ordering::SeqCst);
+    b_gate.store(true, Ordering::SeqCst);
+    crate::tests::wait::until(|| completions.lock().unwrap().len() >= 2, "A・B の完了通知");
+}
+
+/// 完了したジョブは一覧から消える（#450 の「registry は実行中追跡専用」を崩さない）。
+///
+/// ここが残る実装にすると、長時間セッションで一覧が際限なく伸びる。完了の見返しは別の
+/// リングバッファ（#2020）の仕事。
+#[test]
+fn list_jobs_drops_completed_jobs() {
+    use crate::tests::mocks::CapturingFileOperationNotifier;
+    use std::sync::atomic::Ordering;
+
+    let notifier = Arc::new(CapturingFileOperationNotifier::new());
+    let completions = notifier.completions.clone();
+    let manager = JobManager::new(notifier);
+
+    let (job, started, gate) = list_jobs_gate(
+        crate::application::job_manager::file_op::DELETE_ITEMS,
+        JobLane::Exclusive,
+    );
+    manager.submit(job);
+    crate::tests::wait::until(|| started.load(Ordering::SeqCst), "ジョブの実行開始");
+    assert_eq!(manager.list_jobs().len(), 1, "実行中は一覧に出るべき");
+
+    gate.store(true, Ordering::SeqCst);
+    crate::tests::wait::until(|| !completions.lock().unwrap().is_empty(), "完了通知");
+
+    assert!(
+        manager.list_jobs().is_empty(),
+        "完了したジョブは registry から消えるので一覧にも出ないべき（#450）"
+    );
+}
+
+/// Concurrent レーンのジョブが `Concurrent` として出ること。
+///
+/// レーンを `Exclusive` 決め打ちで積むと、一覧は「順番を待っている」と「既に走っている」を
+/// 区別できなくなる——「残り N 件」が Concurrent まで数えている既存の欠陥（#2022）と同じ
+/// 間違いを、記述子の側で作り直すことになる。
+#[test]
+fn list_jobs_reports_the_concurrent_lane() {
+    use crate::tests::mocks::CapturingFileOperationNotifier;
+    use std::sync::atomic::Ordering;
+
+    let notifier = Arc::new(CapturingFileOperationNotifier::new());
+    let completions = notifier.completions.clone();
+    let manager = JobManager::new(notifier);
+
+    let (job, started, gate) = list_jobs_gate(
+        crate::application::job_manager::file_op::APPLY_VIEW_PROPS,
+        JobLane::Concurrent,
+    );
+    manager.submit(job);
+    crate::tests::wait::until(
+        || started.load(Ordering::SeqCst),
+        "Concurrent ジョブの実行開始",
+    );
+
+    let jobs = manager.list_jobs();
+    assert_eq!(
+        jobs.iter().map(|d| d.lane).collect::<Vec<_>>(),
+        vec![JobLane::Concurrent],
+        "Concurrent レーンのジョブは Concurrent として出るべき"
+    );
+
+    gate.store(true, Ordering::SeqCst);
+    crate::tests::wait::until(|| !completions.lock().unwrap().is_empty(), "完了通知");
+}
