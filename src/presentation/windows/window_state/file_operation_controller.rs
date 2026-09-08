@@ -4325,6 +4325,8 @@ mod tests {
             PathBuf::from("C:\\proj\\src\\a\\x.rs"),
             "x.rs".to_string(),
             RelativeLocation::from_joined("src\\a", '\\'),
+            // ファイル（#1984）。
+            false,
         )];
         let placed = |placement| {
             let sources =
@@ -4355,6 +4357,64 @@ mod tests {
         assert!(
             flatten.rel_dir.is_empty(),
             "集中複写はサブフォルダーを切らない"
+        );
+        assert!(
+            flatten.flatten_descend.is_none(),
+            "ファイルには降下の指示を載せない（#1984）"
+        );
+    }
+
+    /// 集中複写 / 集中移動の降下対象は、マークされた**フォルダーだけ**（#1984）。
+    ///
+    /// ファイルにまで降下の指示を載せると、`is_redundant_transfer` が「決して冗長でない」と
+    /// 扱ってしまい、出所の親を宛先にした素の転送が門番を素通りする。逆に、どの配置でも
+    /// 載らなければ配下全階層の集約自体が動かない。`KeepFolders`（階層再現）はフォルダーへも
+    /// 載せてはいけない——階層再現と降下集約は同時に選べない別の配置。
+    #[test]
+    fn apply_placement_marks_only_directories_for_descent() {
+        use crate::domain::file_system::{TransferPlacement, TransferSource};
+
+        let fs: Arc<dyn crate::domain::FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        let items: Vec<super::operations::SelectionEntry> = vec![
+            (
+                PathBuf::from("C:\\proj\\x.rs"),
+                "x.rs".to_string(),
+                None,
+                false,
+            ),
+            (
+                PathBuf::from("C:\\proj\\sub"),
+                "sub".to_string(),
+                None,
+                true,
+            ),
+        ];
+        let placed = |placement| {
+            let sources = TransferSource::all_from(
+                items.iter().map(|(p, ..)| p.clone()).collect(),
+                items.iter().map(|(_, n, ..)| n.clone()).collect(),
+                &fs,
+            );
+            FileOperationController::apply_placement(sources, &items, placement, '_')
+        };
+
+        for placement in [TransferPlacement::Flat, TransferPlacement::KeepFolders] {
+            let sources = placed(placement);
+            assert!(
+                sources.iter().all(|s| s.flatten_descend.is_none()),
+                "{placement:?}: フォルダーにも降下の指示を載せてはいけない"
+            );
+        }
+
+        let flatten = placed(TransferPlacement::Flatten);
+        assert_eq!(
+            flatten[0].flatten_descend, None,
+            "ファイルには降下の指示を載せない"
+        );
+        assert_eq!(
+            flatten[1].flatten_descend,
+            Some('_'),
+            "フォルダーには降下の指示を載せる"
         );
     }
 
