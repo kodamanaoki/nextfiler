@@ -903,7 +903,32 @@ pub struct MockTreeView {
     /// `apply_accessible_name` が呼ばれた回数（#1667）。ロケール切替で「フォルダーツリー」の
     /// 名前を載せ直しているかを、`Box<dyn TreeViewOperation>` へ入れた後も観測するためのハンドル。
     pub accessible_name_calls: Arc<Mutex<usize>>,
+    /// `custom_icon_from_svg` へ渡された `(res_id, tint)` の列（#1771）。
+    ///
+    /// **既定実装（`-1` を返す）のままにしてはいけない。** アイコンを当てる側はどこも
+    /// `if icon.index >= 0` で守っているので、`-1` を返すモックでは適用の分岐が常に偽になり、
+    /// 「色を焼き分けている」ことを検証する経路がテストから消える。
+    pub svg_icon_requests: SvgIconRequests,
+    /// `custom_icon_from_svg` が (res_id, tint) ごとに払い出した iIcon（#1771）。
+    /// 実ビューのビュー内キャッシュと同じく、**同じ対には同じ値・違う対には違う値**を返す。
+    svg_icon_indices: Arc<Mutex<HashMap<SvgIconKey, i32>>>,
+    /// `apply_resolved_icon_for_node` の呼び出し記録（ノード, 当てたアイコン）（#1771）。
+    ///
+    /// モデルの `icon_overrides` は `Box<dyn TreeViewOperation>` へ入れた後は覗けないので、
+    /// 「当て直したか」を外から見るための口。**当て直しの有無そのものが検証対象**なので、
+    /// 最終状態ではなく呼び出しの列で持つ（同じ値で当て直したのか、そもそも呼ばれなかったのかを
+    /// 区別する必要がある）。
+    pub applied_node_icons: AppliedNodeIcons,
 }
+
+/// `custom_icon_from_svg` のキー——SVG リソースと焼く色（`0xRRGGBB`、`None` は元色）（#1771）。
+pub type SvgIconKey = (u16, Option<u32>);
+
+/// [`MockTreeView::svg_icon_requests`] の共有ハンドル。
+pub type SvgIconRequests = Arc<Mutex<Vec<SvgIconKey>>>;
+
+/// [`MockTreeView::applied_node_icons`] の共有ハンドル。
+pub type AppliedNodeIcons = Arc<Mutex<Vec<(usize, crate::application::item_model::IconRef)>>>;
 
 impl MockTreeView {
     /// ルート群を与えてモックを生成する。各ルートはディレクトリなら展開可能・未ロード。
@@ -920,6 +945,9 @@ impl MockTreeView {
             pending_middle_click: Arc::new(Mutex::new(None)),
             pending_modifier_click: Arc::new(Mutex::new(None)),
             accessible_name_calls: Arc::new(Mutex::new(0)),
+            svg_icon_requests: Arc::new(Mutex::new(Vec::new())),
+            svg_icon_indices: Arc::new(Mutex::new(HashMap::new())),
+            applied_node_icons: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -1051,11 +1079,20 @@ impl TreeViewOperation for MockTreeView {
     fn selected_node(&self) -> Option<usize> {
         *self.selected.borrow()
     }
+    /// (res_id, tint) ごとに別の iIcon を払い出す（#1771）。実ビューのビュー内キャッシュと
+    /// 同じ意味論——同じ対は 1 回だけ「登録」し、以後は同じ値を返す。
+    fn custom_icon_from_svg(&self, res_id: u16, tint: Option<u32>) -> i32 {
+        self.svg_icon_requests.lock().unwrap().push((res_id, tint));
+        let mut indices = self.svg_icon_indices.lock().unwrap();
+        let next = indices.len() as i32;
+        *indices.entry((res_id, tint)).or_insert(next)
+    }
     fn apply_resolved_icon_for_node(
         &self,
         node: usize,
         icon: crate::application::item_model::IconRef,
     ) {
+        self.applied_node_icons.lock().unwrap().push((node, icon));
         self.model.borrow_mut().set_node_icon(node, icon)
     }
     fn add_custom_icon(&self, _: HICON) -> i32 {
