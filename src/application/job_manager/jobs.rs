@@ -996,6 +996,12 @@ impl FileJob for CopyJob {
     }
 
     fn execute(&self, ctx: &JobContext) -> Result<(), AppError> {
+        // 運ばれなかった項目の一覧（#1904）。**成否に関わらず ctx へ書き出す**——
+        // 失敗した転送でこそ「どれが残ったか」が要る。**展開より前に用意する**のは、
+        // 降下（#1984）が降りなかった reparse point と列挙に失敗したフォルダーをここへ
+        // 載せるため——載せないと、配下を集めるはずの機能が黙って一部を取りこぼす。
+        let mut unfinished: Vec<crate::domain::file_system::UnfinishedItem> = Vec::new();
+
         // マークしたフォルダーの配下を 1 ファイル 1 項目へ展開する（#1984）。**グループ分けの
         // 前**に置くのが要点で、理由は `flatten_descend` モジュールのドキュメントにある。
         // 降下の指示が無ければ項目列はそのまま返る＝従来の転送のコストは変わらない。
@@ -1003,6 +1009,7 @@ impl FileJob for CopyJob {
             &self.items,
             ctx.progress,
             ctx.cancellation_token,
+            &mut unfinished,
         )?;
 
         // ジョブ全体で 1 つの ConflictResolver を共有し、「すべて上書き/スキップ」を全グループへ及ぼす。
@@ -1021,9 +1028,6 @@ impl FileJob for CopyJob {
         // Undo 基盤（#560）向けに「実際に作られた宛先」を集約する。複数 src_fs グループに
         // またがる場合は同一 FS で完結していないため非可逆扱いにする。
         let mut undo = TransferUndoAccumulator::new();
-        // 運ばれなかった項目の一覧（#1904）。**成否に関わらず ctx へ書き出す**——
-        // 失敗した転送でこそ「どれが残ったか」が要る。
-        let mut unfinished: Vec<crate::domain::file_system::UnfinishedItem> = Vec::new();
         let groups = group_transfer_items(&items);
         undo.note_src_fs_count(distinct_src_fs_count(&groups));
         // 階層再現（#1645）で作った中間フォルダーの作成先キャッシュ。ジョブ全体で共有し、
@@ -1160,6 +1164,9 @@ impl FileJob for MoveJob {
     }
 
     fn execute(&self, ctx: &JobContext) -> Result<(), AppError> {
+        // 運ばれなかった項目の一覧（#1904）。展開より前に用意する理由は Copy と同様。
+        let mut unfinished: Vec<crate::domain::file_system::UnfinishedItem> = Vec::new();
+
         // 配下の展開（#1984）も Copy と同様。**コピーだけ直して移動を忘れる**のが、対の動詞を
         // 持つ機能で最もありがちな落とし方（#1479 の `move_one` に `new_name` を足したのと
         // 同じ理由）。
@@ -1167,6 +1174,7 @@ impl FileJob for MoveJob {
             &self.items,
             ctx.progress,
             ctx.cancellation_token,
+            &mut unfinished,
         )?;
 
         // ジョブ全体で 1 つの ConflictResolver を共有する（Copy と同様。件数は展開後）。
@@ -1179,9 +1187,6 @@ impl FileJob for MoveJob {
 
         // Undo 基盤（#560）向けに「実際に作られた宛先」を集約する（Copy と同様）。
         let mut undo = TransferUndoAccumulator::new();
-        // 運ばれなかった項目の一覧（#1904）。**成否に関わらず ctx へ書き出す**——
-        // 失敗した転送でこそ「どれが残ったか」が要る。
-        let mut unfinished: Vec<crate::domain::file_system::UnfinishedItem> = Vec::new();
         let groups = group_transfer_items(&items);
         undo.note_src_fs_count(distinct_src_fs_count(&groups));
         // 階層再現（#1645）で作った中間フォルダーの作成先キャッシュ（Copy と同様）。

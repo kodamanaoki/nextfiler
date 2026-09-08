@@ -38,8 +38,8 @@
 
 use crate::domain::error::AppError;
 use crate::domain::file_system::{
-    ByteProgressScope, FileType, ProgressInfo, TransferSource, collect_directory,
-    descended_flatten_name,
+    ByteProgressScope, FailureDetail, FileType, ProgressInfo, TransferSource, UnfinishedItem,
+    UnfinishedKind, collect_directory, descended_flatten_name,
 };
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -67,17 +67,27 @@ const PROGRESS_EVERY: usize = 64;
 ///
 /// # 降りないもの
 ///
-/// - `..`（[`FileType::ParentDir`]）… 列挙が返す親エントリ。
+/// - `..`（[`FileType::ParentDir`]）… 列挙が返す親エントリ。**一覧には載せない**——実体では
+///   ないので、利用者から見て「運ばれなかった項目」ではない。
 /// - reparse point（ジャンクション / シンボリックリンク）… #1516 と同じ規約。自分の祖先を
 ///   指すジャンクションで際限なく深くなる。**起点そのもの**（マークしたフォルダー）は
 ///   利用者が明示的に選んだので 1 回だけ降りる——`copy_one_item` の `top_src` と同じ扱い。
-///   降りなかったリンクは項目に載らないが、move でも出所は消さないので失われるものは無い。
 /// - 列挙に失敗したフォルダー … そのフォルダーの配下だけを諦めて先へ進む。1 つの失敗で
 ///   選択全体を落とすと、運べるはずだった残りまで運べなくなる。
+///
+/// **降りなかったものは `unfinished` へ載せる**（#1904）。`log::warn!` だけで済ませると、
+/// 「配下全階層を集める」と言った機能が黙って一部を取りこぼしたことに利用者が気付けない
+/// ——ログに書いても誰も読まない。`copy_one_item` が降りなかった reparse point に対して
+/// `note_skipped` するのと同じ扱いで、あちらと違って**ここで載せないと誰も載せない**
+/// （展開後の項目はファイルばかりなので、転送側は降りなかったリンクの存在を知らない）。
+///
+/// 置き場所（[`UnfinishedItem::rel_dir`]）は**空**。集中複写は宛先の下にサブフォルダーを
+/// 切らないので、一覧から再試行した項目の着地点は宛先の直下になる。
 pub(super) fn expand_descended(
     items: &[TransferSource],
     progress: &(dyn Fn(ProgressInfo) + Send + Sync),
     cancellation_token: &AtomicBool,
+    unfinished: &mut Vec<UnfinishedItem>,
 ) -> Result<Vec<TransferSource>, AppError> {
     // 降下の指示が 1 つも無ければ、従来の転送と 1 バイトも違わない道を通す
     // （`get_item` の往復も 1 回払わない）。
@@ -118,11 +128,13 @@ pub(super) fn expand_descended(
         let top_name = entry.name.clone();
         let base = item.dest_name.clone().unwrap_or(entry.name);
 
-        // 幅優先（`pop_front`）。列挙が返した順のまま、浅い側から並ぶ。
-        let mut queue: VecDeque<(PathBuf, Vec<String>)> = VecDeque::new();
-        queue.push_back((item.path.clone(), Vec::new()));
+        // 幅優先（`pop_front`）。列挙が返した順のまま、浅い側から並ぶ。3 つめは**そのフォルダー
+        // 自身の名前**——列挙に失敗したときの一覧の名前欄に使う。`dir` から導かないのは、
+        // フラット id 系では `file_name()` が id を返すから（`UnfinishedItem::name` の規約）。
+        let mut queue: VecDeque<(PathBuf, Vec<String>, String)> = VecDeque::new();
+        queue.push_back((item.path.clone(), Vec::new(), top_name.clone()));
 
-        while let Some((dir, sub_dirs)) = queue.pop_front() {
+        while let Some((dir, sub_dirs, dir_name)) = queue.pop_front() {
             if cancellation_token.load(Ordering::Relaxed) {
                 return Err(AppError::OperationCancelled);
             }
@@ -130,6 +142,15 @@ pub(super) fn expand_descended(
                 Ok(children) => children,
                 Err(e) => {
                     log::warn!("降下集約の列挙に失敗したため配下を諦める {dir:?}: {e}");
+                    unfinished.push(UnfinishedItem {
+                        src: dir,
+                        name: dir_name,
+                        top_src: item.path.clone(),
+                        rel_dir: Vec::new(),
+                        kind: UnfinishedKind::Failed {
+                            detail: FailureDetail::of(&e),
+                        },
+                    });
                     continue;
                 }
             };
@@ -145,12 +166,19 @@ pub(super) fn expand_descended(
                         "降下集約は起点より下の reparse point へ降りない（#1516）: {:?}",
                         child.path
                     );
+                    unfinished.push(UnfinishedItem {
+                        src: child.path,
+                        name: child.name,
+                        top_src: item.path.clone(),
+                        rel_dir: Vec::new(),
+                        kind: UnfinishedKind::Skipped,
+                    });
                     continue;
                 }
                 if child.is_dir() {
                     let mut deeper = sub_dirs.clone();
-                    deeper.push(child.name);
-                    queue.push_back((child.path, deeper));
+                    deeper.push(child.name.clone());
+                    queue.push_back((child.path, deeper, child.name));
                     continue;
                 }
                 expanded.push(TransferSource {

@@ -6,7 +6,9 @@
 //! - フォルダー 1 件の投入が、配下のファイル n 件の項目になること（＝ジョブ層で降りたこと）。
 //! - 降りて組んだ名前が **FS 境界まで届く**こと。名前を組む側だけ正しくて誰も使っていない、
 //!   という壊れ方はここを見ないと捕まらない。
-//! - 降りないもの（reparse point）と、降りきれないもの（畳めない綴り・中断）の扱い。
+//! - 降りないもの（reparse point・列挙に失敗した枝・実体がフォルダーでない項目）と、
+//!   降りきれないもの（畳めない綴り・中断）の扱い。**降りなかったものは一覧に載る**（#1904）
+//!   ——ここで載せないと誰も載せないので、黙って取りこぼした形になる。
 //!
 //! 展開は `group_transfer_items` の**前**で起きるので、ネイティブ転送（同一 Arc）でも
 //! ストリーミング（別 Arc）でも同じ項目列が流れる。既定はネイティブ経路で見て、分母
@@ -15,7 +17,7 @@
 use super::super::{CopyJob, FileJob, JobContext, MoveJob};
 use crate::domain::error::AppError;
 use crate::domain::file_system::{
-    FileItem, FileSystem, FileType, ProgressInfo, RelativeLocation, TransferSource,
+    FileItem, FileSystem, FileType, ProgressInfo, RelativeLocation, TransferSource, UnfinishedKind,
 };
 use crate::domain::job_ui::{JobUiDelegate, OverwriteChoice};
 use crate::tests::mocks::{CallLog, FixedChoiceDelegate, MockFileSystem};
@@ -129,6 +131,11 @@ fn move_job(items: Vec<TransferSource>, dest_fs: &Arc<dyn FileSystem>) -> MoveJo
 
 /// ジョブを 1 件実行する（進捗は捨てる・キャンセル無し・上書きは常に「上書き」）。
 fn run_job(job: impl FileJob) -> Result<(), AppError> {
+    run_job_watching(job, &|_| {}, false).0
+}
+
+/// ジョブを実行し、結果と**運ばれなかった項目の一覧**（#1904）を返す。
+fn run_job_report(job: impl FileJob) -> (Result<(), AppError>, Vec<(PathBuf, UnfinishedKind)>) {
     run_job_watching(job, &|_| {}, false)
 }
 
@@ -137,7 +144,7 @@ fn run_job_watching(
     job: impl FileJob,
     progress: &(dyn Fn(ProgressInfo) + Send + Sync),
     cancelled: bool,
-) -> Result<(), AppError> {
+) -> (Result<(), AppError>, Vec<(PathBuf, UnfinishedKind)>) {
     let cancel = AtomicBool::new(cancelled);
     let ui = FixedChoiceDelegate(OverwriteChoice::Overwrite);
     let ctx = JobContext {
@@ -148,7 +155,19 @@ fn run_job_watching(
         transfer_undo: std::cell::RefCell::new(None),
         transfer_report: std::cell::RefCell::new(None),
     };
-    job.execute(&ctx)
+    let res = job.execute(&ctx);
+    let report = ctx
+        .transfer_report
+        .borrow_mut()
+        .take()
+        .map(|r| {
+            r.unfinished
+                .into_iter()
+                .map(|item| (item.src, item.kind))
+                .collect()
+        })
+        .unwrap_or_default();
+    (res, report)
 }
 
 /// `fs` に記録された `CopyItems` の `(元パス列, 宛先)` 列。
@@ -334,14 +353,18 @@ fn a_file_beside_a_marked_folder_keeps_its_own_slot() {
 
 // ---- 降りないもの ----
 
-/// 起点より下の reparse point（ジャンクション）には降りず、項目にも載せない（#1516）。
+/// 起点より下の reparse point（ジャンクション）には降りず、**運ばれなかった項目として
+/// 一覧に載せる**（#1516 / #1904）。
 ///
-/// 自分の祖先を指すジャンクションを辿ると列挙が終わらない。**出所は消さない**ので、
-/// 載せないことで失われるものは無い。
+/// 自分の祖先を指すジャンクションを辿ると列挙が終わらない。ただし黙って落とすと、
+/// 「配下全階層を集める」と言った機能が一部を取りこぼしたことに利用者が気付けない
+/// ——`log::warn!` は誰も読まない。`copy_one_item` が降りなかったリンクに対して
+/// `note_skipped` するのと同じ扱いで、**ここで載せないと誰も載せない**（展開後の項目は
+/// ファイルばかりなので、転送側はリンクの存在を知らない）。
 ///
-/// 落ちる条件: `is_reparse_point()` を見ない（無限降下が戻る）。
+/// 落ちる条件: `is_reparse_point()` を見ない（無限降下が戻る）／見るが一覧へ載せない。
 #[test]
-fn descending_does_not_follow_a_reparse_point() {
+fn a_skipped_reparse_point_is_reported_as_not_transferred() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
     let fs_dyn: Arc<dyn FileSystem> = fs.clone();
     put_dir_with(
@@ -352,6 +375,84 @@ fn descending_does_not_follow_a_reparse_point() {
     // 降りてしまったときに「降りた」と分かるよう、リンク先にも中身を置いておく。
     put_dir(&fs, "C:\\proj\\img\\link", &[("trapped.png", false)]);
 
+    let (res, report) = run_job_report(copy_job(
+        vec![marked_dir("C:\\proj\\img", "", &fs_dyn)],
+        &fs_dyn,
+    ));
+    res.expect("コピーは成功するべき");
+
+    assert_eq!(
+        copied(&fs),
+        vec![(
+            vec![PathBuf::from("C:\\proj\\img\\y.png")],
+            PathBuf::from("D:\\out"),
+        )],
+        "リンクの中の `trapped.png` は項目にならない"
+    );
+    assert_eq!(
+        report,
+        vec![(
+            PathBuf::from("C:\\proj\\img\\link"),
+            UnfinishedKind::Skipped
+        )],
+        "降りなかったリンクは一覧に残る"
+    );
+}
+
+/// 列挙に失敗したサブフォルダーは**そこだけ諦めて一覧に載せ**、兄弟のファイルは運ぶ。
+///
+/// 1 つの失敗で選択全体を落とすと、運べるはずだった残りまで運べなくなる。かといって
+/// 黙って飛ばすと、そのサブツリーが丸ごと消えたことに気付けない。
+///
+/// 落ちる条件: 列挙失敗でジョブごと落とす／一覧へ載せずに飛ばす／兄弟まで落とす。
+#[test]
+fn a_subtree_that_cannot_be_listed_is_reported_and_its_siblings_still_move() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let fs_dyn: Arc<dyn FileSystem> = fs.clone();
+    // `broken` はディレクトリとして列挙結果に現れるが、その中身は登録しない
+    // （＝`list_directory` が `PathNotFound` で失敗する）。
+    put_dir(&fs, "C:\\proj\\img", &[("broken", true), ("y.png", false)]);
+
+    let (res, report) = run_job_report(copy_job(
+        vec![marked_dir("C:\\proj\\img", "", &fs_dyn)],
+        &fs_dyn,
+    ));
+    res.expect("列挙できない枝があってもジョブは成功するべき");
+
+    assert_eq!(
+        copied(&fs),
+        vec![(
+            vec![PathBuf::from("C:\\proj\\img\\y.png")],
+            PathBuf::from("D:\\out"),
+        )],
+        "兄弟のファイルはそのまま運ぶ"
+    );
+    let (src, kind) = report
+        .first()
+        .expect("一覧が空（列挙失敗が消えている）")
+        .clone();
+    assert_eq!(src, PathBuf::from("C:\\proj\\img\\broken"));
+    assert!(
+        matches!(kind, UnfinishedKind::Failed { .. }),
+        "列挙できなかった枝は「運ぶつもりで運べなかった」: {kind:?}"
+    );
+}
+
+/// 一覧が「フォルダー」と言っていても、**実体がフォルダーでなければ降りない**。
+///
+/// 一覧のスナップショットは投入までの間に古くなる（同名のファイルへ置き換わっている等）。
+/// そのときは降下の指示を無視してその項目をそのまま運び、後段に任せる——ここで選択から
+/// 落とすと、利用者が選んだものが黙って減る。
+///
+/// 落ちる条件: 指示を鵜呑みにして `list_directory` を呼ぶ（ファイルの列挙で失敗し、
+/// 運べたはずの 1 件が運ばれない）。
+#[test]
+fn a_stale_entry_that_is_not_a_folder_is_carried_through() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let fs_dyn: Arc<dyn FileSystem> = fs.clone();
+    // `mark_as_dir` を呼ばない＝`get_item` はファイルとして返す。
+    fs.set_read_data(PathBuf::from("C:\\proj\\img"), b"x".to_vec());
+
     run_job(copy_job(
         vec![marked_dir("C:\\proj\\img", "", &fs_dyn)],
         &fs_dyn,
@@ -361,10 +462,15 @@ fn descending_does_not_follow_a_reparse_point() {
     assert_eq!(
         copied(&fs),
         vec![(
-            vec![PathBuf::from("C:\\proj\\img\\y.png")],
+            vec![PathBuf::from("C:\\proj\\img")],
             PathBuf::from("D:\\out"),
         )],
-        "リンクの中の `trapped.png` は項目にならない"
+        "その項目自身をそのまま運ぶ"
+    );
+    assert!(
+        listed(&fs).is_empty(),
+        "ファイルを列挙しようとしない: {:?}",
+        listed(&fs)
     );
 }
 
@@ -445,7 +551,7 @@ fn the_expansion_is_cancellable() {
     let fs_dyn: Arc<dyn FileSystem> = fs.clone();
     put_dir(&fs, "C:\\proj\\img", &[("y.png", false)]);
 
-    let res = run_job_watching(
+    let (res, _) = run_job_watching(
         copy_job(vec![marked_dir("C:\\proj\\img", "", &fs_dyn)], &fs_dyn),
         &|_| {},
         true,
@@ -500,6 +606,7 @@ fn the_progress_denominator_counts_the_descended_files() {
         &watch,
         false,
     )
+    .0
     .expect("コピーは成功するべき");
 
     let totals = totals.lock().unwrap().clone();
