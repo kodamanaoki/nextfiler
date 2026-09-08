@@ -16,6 +16,7 @@ use std::thread;
 
 use crate::infrastructure::com_scope::ComScope;
 
+mod flatten_descend;
 mod jobs;
 mod transfer_timestamps;
 pub use jobs::{

@@ -996,11 +996,24 @@ impl FileJob for CopyJob {
     }
 
     fn execute(&self, ctx: &JobContext) -> Result<(), AppError> {
+        // マークしたフォルダーの配下を 1 ファイル 1 項目へ展開する（#1984）。**グループ分けの
+        // 前**に置くのが要点で、理由は `flatten_descend` モジュールのドキュメントにある。
+        // 降下の指示が無ければ項目列はそのまま返る＝従来の転送のコストは変わらない。
+        let items = super::flatten_descend::expand_descended(
+            &self.items,
+            ctx.progress,
+            ctx.cancellation_token,
+        )?;
+
         // ジョブ全体で 1 つの ConflictResolver を共有し、「すべて上書き/スキップ」を全グループへ及ぼす。
         // 無人モード（#1448）ならリゾルバが方針で即答し、delegate へは一度も尋ねない。
+        //
+        // **件数は展開後**（#1984）。フォルダー 1 件を投入した集中複写でも、実際に運ぶのが
+        // 50 ファイルなら「すべてに適用」を出さねばならない——投入時の件数で見ると、
+        // 利用者は 50 回同じ確認に答えることになる。
         let mut conflict = ConflictResolver::for_policy(
             ctx.ui,
-            self.items.len() > 1,
+            items.len() > 1,
             self.unattended,
             self.timestamp_tolerance,
         );
@@ -1011,7 +1024,7 @@ impl FileJob for CopyJob {
         // 運ばれなかった項目の一覧（#1904）。**成否に関わらず ctx へ書き出す**——
         // 失敗した転送でこそ「どれが残ったか」が要る。
         let mut unfinished: Vec<crate::domain::file_system::UnfinishedItem> = Vec::new();
-        let groups = group_transfer_items(&self.items);
+        let groups = group_transfer_items(&items);
         undo.note_src_fs_count(distinct_src_fs_count(&groups));
         // 階層再現（#1645）で作った中間フォルダーの作成先キャッシュ。ジョブ全体で共有し、
         // 共通プレフィックスを 1 回だけ作る。
@@ -1147,10 +1160,19 @@ impl FileJob for MoveJob {
     }
 
     fn execute(&self, ctx: &JobContext) -> Result<(), AppError> {
-        // ジョブ全体で 1 つの ConflictResolver を共有する（Copy と同様）。
+        // 配下の展開（#1984）も Copy と同様。**コピーだけ直して移動を忘れる**のが、対の動詞を
+        // 持つ機能で最もありがちな落とし方（#1479 の `move_one` に `new_name` を足したのと
+        // 同じ理由）。
+        let items = super::flatten_descend::expand_descended(
+            &self.items,
+            ctx.progress,
+            ctx.cancellation_token,
+        )?;
+
+        // ジョブ全体で 1 つの ConflictResolver を共有する（Copy と同様。件数は展開後）。
         let mut conflict = ConflictResolver::for_policy(
             ctx.ui,
-            self.items.len() > 1,
+            items.len() > 1,
             self.unattended,
             self.timestamp_tolerance,
         );
@@ -1160,7 +1182,7 @@ impl FileJob for MoveJob {
         // 運ばれなかった項目の一覧（#1904）。**成否に関わらず ctx へ書き出す**——
         // 失敗した転送でこそ「どれが残ったか」が要る。
         let mut unfinished: Vec<crate::domain::file_system::UnfinishedItem> = Vec::new();
-        let groups = group_transfer_items(&self.items);
+        let groups = group_transfer_items(&items);
         undo.note_src_fs_count(distinct_src_fs_count(&groups));
         // 階層再現（#1645）で作った中間フォルダーの作成先キャッシュ（Copy と同様）。
         let mut dir_cache = std::collections::HashMap::new();
