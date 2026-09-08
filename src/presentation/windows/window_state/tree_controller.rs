@@ -2579,7 +2579,9 @@ impl TreeController {
                     let (icon, resolved) = match crate::application::navigator::service_svg_id(
                         pin_path,
                     ) {
-                        Some(res_id) => (IconRef::plain(tv.custom_icon_from_svg(res_id)), true),
+                        Some(res_id) => {
+                            (IconRef::plain(tv.custom_icon_from_svg(res_id, None)), true)
+                        }
                         // WSL のディストリビューション共有は実 UNC をシェル API へ渡さず
                         // 固定フォルダーアイコンにする（`build_tree_roots` と同じ規則。
                         // 9P マウントでディストリビューションが起動するのを避ける, #658）。
@@ -2707,6 +2709,33 @@ impl TreeController {
         true
     }
 
+    /// 「タグ」節の子ノード 1 件に当てるアイコン（#1771）。焼けなければ `index < 0`。
+    ///
+    /// **どの絵をどの色で焼くかは
+    /// [`section_listing_icon`](crate::presentation::utils::section_listing_icon) が決める**
+    /// ——`tag://` の一覧の行（[`DirectoryListingController::apply_section_listing_icons`]）と
+    /// 同じ 1 か所で、ツリーと一覧で色が食い違わない。ツリー側はカレントに相当するものを
+    /// 持たないので、親（`tag://` 節）を渡して引数を一覧側と揃える。
+    ///
+    /// ツリーの入口は 2 つ（初期構築の `build_tree_roots` と作り直しの
+    /// [`refresh_tag_section`](Self::refresh_tag_section)）あり、**両方がここを通る**。
+    /// 片方だけに色を書くと、起動直後と管理ダイアログ確定後で違う絵が出る。
+    pub(crate) fn tag_node_icon(
+        tv: &dyn TreeViewOperation,
+        tags: &crate::presentation::itemviews::tag_badges::TagState,
+        item_path: &str,
+    ) -> crate::application::item_model::IconRef {
+        use crate::application::item_model::IconRef;
+        let tag_root = VirtualPath::Physical(PathBuf::from(
+            crate::infrastructure::tag_aggregate_filesystem::TAG_ROOT_PATH,
+        ));
+        match crate::presentation::utils::section_listing_icon(&tag_root, item_path, tags) {
+            Some(spec) => IconRef::plain(tv.custom_icon_from_svg(spec.res_id, spec.tint)),
+            // `build_tag_children` が返すのは `tag://{id}` だけなので通らない。
+            None => IconRef::plain(-1),
+        }
+    }
+
     /// 「タグ」セクション（`tag://`, #1318）直下の子を作り直す。
     ///
     /// ピン留めが 1 件ずつの差分更新（[`add_pin_to_tree`](Self::add_pin_to_tree) /
@@ -2718,9 +2747,14 @@ impl TreeController {
     /// `rebuild_tree_roots` は使わない。あちらはツリー全体の展開状態・選択・スクロール位置を
     /// 落とすので、タグを 1 つ足しただけで今いる場所を見失う（#657 と同じ理由）。
     ///
-    /// **並びが同じなら何もしない。** 呼び出し元はタグの付け外しでも通るが、付け外しで変わるのは
-    /// 付与であって定義ではない。無条件に作り直すと、タグを 1 つ付けるたびにタグノードが
+    /// **並びが同じならノードは作り直さない。** 呼び出し元はタグの付け外しでも通るが、付け外しで
+    /// 変わるのは付与であって定義ではない。無条件に作り直すと、タグを 1 つ付けるたびにタグノードが
     /// 破棄・再生成され、そのとき選択していたノードが消える。
+    ///
+    /// **ただしアイコンは並びが同じでも当て直す**（#1771）。上の比較が見るのは名前と行き先だけで、
+    /// タグの**色**はそこに含まれない——管理ダイアログで色だけ変えた確定と、テーマ切替
+    /// （`LayoutController::apply_theme_all` がこの関数を通す）は「並びが同じ」経路を通るので、
+    /// 素通りさせると古い色を焼いたアイコンが残る。
     ///
     /// タグ機能が無効（`[tags] enabled = false`）なら見出しノード自体が無いので何もしない。
     pub fn refresh_tag_section(state: &mut WindowState) {
@@ -2766,6 +2800,23 @@ impl TreeController {
                     })
             });
         if unchanged {
+            // **並びが同じでもアイコンだけは当て直す**（#1771）。ここを素通りさせると、
+            // 管理ダイアログで**色だけ**変えた確定と、テーマ切替（`apply_theme_all` が
+            // この関数を通す）で、古い色を焼いたアイコンがそのまま残る——上の比較は
+            // 名前と行き先しか見ておらず、色は「並びが同じ」に含まれない。
+            // 走査量はタグ件数ぶんで、焼き直しが要らない色はビュー内キャッシュが返す。
+            if let Some(tv) = &state.ui.tree_view_state.view {
+                for (node, item) in old_children.iter().zip(&items) {
+                    let icon = Self::tag_node_icon(
+                        tv.as_ref(),
+                        &state.ui.tags,
+                        &item.path.to_string_lossy(),
+                    );
+                    if icon.index >= 0 {
+                        tv.apply_resolved_icon_for_node(*node, icon);
+                    }
+                }
+            }
             return;
         }
 
@@ -2776,11 +2827,11 @@ impl TreeController {
         }
         if let Some(tv) = &state.ui.tree_view_state.view {
             // 定義順（作成順）を保つため名前ソートしない（`build_tree_roots` と同じ）。
-            let handles = tv.set_children_ordered(h_tag, items);
-            let icon = crate::application::item_model::IconRef::plain(
-                tv.custom_icon_from_svg(crate::presentation::icon_helper::TAG_SECTION_SVG_RES_ID),
-            );
-            for (node, vpath) in handles.iter().zip(vpaths) {
+            let handles = tv.set_children_ordered(h_tag, items.clone());
+            for ((node, vpath), item) in handles.iter().zip(vpaths).zip(&items) {
+                // アイコンは**タグごとに違う色**で焼く（#1771）。1 枚を使い回さない。
+                let icon =
+                    Self::tag_node_icon(tv.as_ref(), &state.ui.tags, &item.path.to_string_lossy());
                 if icon.index >= 0 {
                     tv.apply_resolved_icon_for_node(*node, icon);
                 }
@@ -3357,6 +3408,190 @@ mod tests {
             },
         };
         (state, fs)
+    }
+
+    // ===== 「タグ」節の子のアイコン色（#1771）=====
+
+    /// 「タグ」節だけを持つツリーと、赤・青の 2 タグを定義した状態を組む。
+    ///
+    /// 返すのは `(state, 見出しノード, svg 要求ログ, 適用ログ)`。ログは
+    /// `Box<dyn TreeViewOperation>` へ入れた後は覗けないので、差し込む前に複製しておく
+    /// （`MockTreeView` の他の観測点と同じ流儀）。
+    fn tag_section_state() -> (
+        WindowState,
+        NodeHandle,
+        crate::tests::mocks::SvgIconRequests,
+        crate::tests::mocks::AppliedNodeIcons,
+    ) {
+        use crate::application::tag_manager::TagManager;
+        use crate::domain::config::AppConfig;
+        use crate::domain::tag::TagColor;
+        use crate::infrastructure::tag_aggregate_filesystem::TAG_ROOT_PATH;
+        use crate::presentation::itemviews::tag_badges::TagState;
+        use crate::presentation::theme::color_tokens::{AccentColors, ColorTokens};
+
+        let (mut state, _fs) = create_test_state();
+
+        let store = Arc::new(TagManager::new());
+        store.create("作業中", TagColor::Red);
+        store.create("あとで読む", TagColor::Blue);
+        state.services.cloud_fs.set_tag_manager(store.clone());
+        state.ui.tags = TagState::new(store);
+        state.ui.tags.refresh_colors(
+            &ColorTokens::new(false, AccentColors::DEFAULT),
+            &AppConfig::default(),
+        );
+
+        let view = Box::new(MockTreeView::new(vec![dir_item(TAG_ROOT_PATH)]));
+        let svg_requests = view.svg_icon_requests.clone();
+        let applied = view.applied_node_icons.clone();
+        let handles = view.root_nodes();
+        let h_tag = handles[0];
+        state
+            .ui
+            .tree_view_state
+            .item_map
+            .insert(h_tag, VirtualPath::Physical(PathBuf::from(TAG_ROOT_PATH)));
+        state.ui.tree_view_state.view = Some(view);
+
+        (state, h_tag, svg_requests, applied)
+    }
+
+    /// 子ノードのアイコンはタグごとに**違う色**で焼かれる（#1771）。
+    ///
+    /// 1 枚を使い回していた頃はここが同じ iIcon になり、7 色すべてが同じ絵になっていた。
+    #[test]
+    fn tag_nodes_get_one_icon_per_tag_color() {
+        let (mut state, h_tag, svg_requests, applied) = tag_section_state();
+        TreeController::refresh_tag_section(&mut state);
+
+        let requests = svg_requests.lock().unwrap().clone();
+        assert_eq!(requests.len(), 2, "タグ 2 件ぶん焼く: {requests:?}");
+        assert!(
+            requests
+                .iter()
+                .all(|(res_id, _)| *res_id
+                    == crate::presentation::icon_helper::TAG_SECTION_SVG_RES_ID),
+            "値札の絵は 1 枚を共有する: {requests:?}"
+        );
+        assert_eq!(
+            requests[0].1,
+            Some(0x00B3_261E),
+            "赤タグはライトの実効色で焼く"
+        );
+        assert_eq!(
+            requests[1].1,
+            Some(0x001A_5FB4),
+            "青タグはライトの実効色で焼く"
+        );
+
+        let applied = applied.lock().unwrap().clone();
+        let children = state
+            .ui
+            .tree_view_state
+            .view
+            .as_ref()
+            .unwrap()
+            .node_children(h_tag);
+        assert_eq!(children.len(), 2);
+        assert_eq!(applied.len(), 2, "2 ノードとも当てる: {applied:?}");
+        assert_ne!(
+            applied[0].1.index, applied[1].1.index,
+            "別タグが同じ iIcon を引いている"
+        );
+    }
+
+    /// **並びが変わらなくてもアイコンは当て直す**（#1771）。
+    ///
+    /// テーマ切替（`apply_theme_all` がこの関数を通す）と、管理ダイアログで色だけ変えた確定は、
+    /// どちらも「並びが同じ」の早期 return を通る。素通りさせると古い色を焼いたアイコンが残る
+    /// ——`unchanged` の比較は名前と行き先しか見ておらず、色はそこに含まれない。
+    #[test]
+    fn tag_node_icons_are_rebaked_when_only_the_color_changed() {
+        use crate::domain::config::AppConfig;
+        use crate::presentation::theme::color_tokens::{AccentColors, ColorTokens};
+
+        let (mut state, h_tag, svg_requests, applied) = tag_section_state();
+        TreeController::refresh_tag_section(&mut state);
+        let before: Vec<_> = applied.lock().unwrap().clone();
+        let children_before = state
+            .ui
+            .tree_view_state
+            .view
+            .as_ref()
+            .unwrap()
+            .node_children(h_tag);
+        svg_requests.lock().unwrap().clear();
+        applied.lock().unwrap().clear();
+
+        // ダークへ切り替える。タグの定義（名前・行き先・件数）は 1 つも動かない。
+        state.ui.tags.refresh_colors(
+            &ColorTokens::new(true, AccentColors::DEFAULT),
+            &AppConfig::default(),
+        );
+        TreeController::refresh_tag_section(&mut state);
+
+        let children_after = state
+            .ui
+            .tree_view_state
+            .view
+            .as_ref()
+            .unwrap()
+            .node_children(h_tag);
+        assert_eq!(
+            children_before, children_after,
+            "ノードは作り直さない（選択が消える）"
+        );
+
+        let requests = svg_requests.lock().unwrap().clone();
+        assert_eq!(
+            requests.first().map(|(_, tint)| *tint),
+            Some(Some(0x00FF_8A80)),
+            "ダークの実効色で焼き直していない: {requests:?}"
+        );
+
+        let after = applied.lock().unwrap().clone();
+        assert_eq!(after.len(), before.len(), "全ノードへ当て直す: {after:?}");
+        for (b, a) in before.iter().zip(&after) {
+            assert_eq!(b.0, a.0, "同じノードへ当てる");
+            assert_ne!(
+                b.1.index, a.1.index,
+                "ノード {} に古い色のアイコンが残っている",
+                b.0
+            );
+        }
+    }
+
+    /// ハイコントラストでは色を焼かない＝素の値札アイコンへ戻す（#1771 / #1317 と同じ判断）。
+    #[test]
+    fn tag_node_icons_drop_the_color_on_high_contrast() {
+        use crate::domain::config::AppConfig;
+        use crate::presentation::theme::color_tokens::{ColorTokens, SystemColors};
+        use windows::Win32::Foundation::COLORREF;
+
+        let (mut state, _h_tag, svg_requests, _applied) = tag_section_state();
+        TreeController::refresh_tag_section(&mut state);
+        svg_requests.lock().unwrap().clear();
+
+        state.ui.tags.refresh_colors(
+            &ColorTokens::high_contrast(SystemColors {
+                window: COLORREF(0x00_00_00_00),
+                window_text: COLORREF(0x00_FF_FF_FF),
+                highlight: COLORREF(0x00_FF_EB_1A),
+                highlight_text: COLORREF(0x00_00_00_00),
+                gray_text: COLORREF(0x00_3F_F2_3F),
+                hotlight: COLORREF(0x00_00_FF_FF),
+            }),
+            &AppConfig::default(),
+        );
+        TreeController::refresh_tag_section(&mut state);
+
+        let requests = svg_requests.lock().unwrap().clone();
+        assert!(!requests.is_empty(), "焼き直し自体が走っていない");
+        assert!(
+            requests.iter().all(|(_, tint)| tint.is_none()),
+            "ハイコントラストで色を焼いている: {requests:?}"
+        );
     }
 
     /// `roots`（`(item_map に登録する VirtualPath, ツリーへ積む FileItem)` 列）でツリービューを

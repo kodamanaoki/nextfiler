@@ -410,31 +410,36 @@ impl ItemListView {
     }
 
     /// SVG リソースをカスタムアイコンとして登録し、その iIcon を返す（#656）。
-    /// 同じリソースはビューごとに 1 回だけラスタライズ・登録し、以後はキャッシュを返す
-    /// （cloud:// の再表示やツリー再構築でイメージリストが際限なく成長しないように）。
+    /// 同じリソース・同じ色はビューごとに 1 回だけラスタライズ・登録し、以後はキャッシュを
+    /// 返す（cloud:// の再表示やツリー再構築でイメージリストが際限なく成長しないように）。
+    /// `tint` は `0xRRGGBB`（`None` は SVG の元色のまま）。
+    ///
+    /// **キャッシュキーは `(res_id, tint)` の対。** res_id だけにすると、色違いを焼いた
+    /// とき 2 色目が 1 色目のキャッシュを引いて別タグが同じ絵になる（#1771）。
+    ///
     /// 失敗時は -1。
-    pub fn custom_icon_from_svg(&self, res_id: u16) -> i32 {
+    pub fn custom_icon_from_svg(&self, res_id: u16, tint: Option<u32>) -> i32 {
         if let Some(state) = (unsafe { state_mut(self.handle) })
-            && let Some(&idx) = state.svg_icon_cache.get(&res_id)
+            && let Some(&idx) = state.svg_icon_cache.get(&(res_id, tint))
         {
             return idx;
         }
-        let idx =
-            match crate::presentation::image_loader::ImageLoader::load_svg_as_hicon(res_id, 16, 16)
-            {
-                Ok(h_icon) => {
-                    let idx = self.add_custom_icon(h_icon);
-                    unsafe {
-                        let _ = DestroyIcon(h_icon);
-                    }
-                    idx
+        let idx = match crate::presentation::image_loader::ImageLoader::load_svg_as_hicon(
+            res_id, 16, 16, tint,
+        ) {
+            Ok(h_icon) => {
+                let idx = self.add_custom_icon(h_icon);
+                unsafe {
+                    let _ = DestroyIcon(h_icon);
                 }
-                Err(_) => -1,
-            };
+                idx
+            }
+            Err(_) => -1,
+        };
         // 成功(iIcon)・失敗(-1)ともキャッシュする。SVG はビルド埋め込みで結果が変わらない
         // ため、失敗リソースを毎回再ラスタライズしないよう -1 も記憶する。
         if let Some(state) = unsafe { state_mut(self.handle) } {
-            state.svg_icon_cache.insert(res_id, idx);
+            state.svg_icon_cache.insert((res_id, tint), idx);
         }
         idx
     }

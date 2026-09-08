@@ -93,9 +93,10 @@ pub fn is_tag_root(vpath: &VirtualPath) -> bool {
 /// 片方だけ足した日に「SVG を当てた直後にロール解決がフォルダーアイコンで上書きする」
 /// （あるいはその逆で、当たらないまま解決からも外れて空アイコンになる）。
 ///
-/// タグ（`tag://`）は行ごとの出し分けが無く、すべての行が同じ値札アイコンになる。**タグの色は
-/// 使わない**——色ごとの SVG を 7 枚抱えることになるうえ、色の手掛かりは行のバッジ（#1317）が
-/// 既に担っている。
+/// タグ（`tag://`）は行ごとの出し分けが無く、すべての行が同じ値札 SVG になる。**色だけが
+/// 行ごとに違う**ので、それは [`section_listing_icon`] が別の軸として足す——この関数は
+/// テーマや設定に依らない静的な対応表のままにしておく。解決層の除外判定（`build_role_item`）が
+/// 引くのはこちらで、除外するかどうかは色を出せるかとは無関係だからである。
 pub fn section_listing_svg_id(current: &VirtualPath, item_path: &str) -> Option<u16> {
     if is_cloud_root(current) {
         return crate::application::navigator::service_svg_id(item_path);
@@ -104,6 +105,41 @@ pub fn section_listing_svg_id(current: &VirtualPath, item_path: &str) -> Option<
         return Some(crate::presentation::icon_helper::TAG_SECTION_SVG_RES_ID);
     }
     None
+}
+
+/// セクション見出しの行／ノードへ当てるアイコン 1 個の指定（#656 / #1318 / #1771）。
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct SectionListingIcon {
+    /// 焼く SVG リソース。
+    pub res_id: u16,
+    /// 焼き付ける色（`0xRRGGBB`）。`None` は SVG の元色のまま。
+    pub tint: Option<u32>,
+}
+
+/// セクション見出しの行／ノードのアイコンを決める**唯一の点**（#1771）。
+///
+/// 通るのは 3 つ——ツリーの「タグ」節の初期構築（`build_tree_roots`）、その作り直し
+/// （`TreeController::refresh_tag_section`）、`tag://` / `cloud://` の一覧
+/// （`apply_section_listing_icons`）。ツリーからは親（`tag://`）を `current` に渡す。
+/// **3 つが同じ関数を通ることが要件そのもの**——Issue #1771 は「ツリーと一覧が同じ規則で
+/// 色を決めること」を範囲に含んでおり、片方だけで色を導くと、タグを 1 色足した日に
+/// ツリーと一覧で違う絵が出る。
+///
+/// [`res_id`](SectionListingIcon::res_id) は静的な対応表 [`section_listing_svg_id`] から、
+/// [`tint`](SectionListingIcon::tint) はテーマと設定を織り込んだ
+/// [`TagState::icon_tint_for_location`](crate::presentation::itemviews::tag_badges::TagState::icon_tint_for_location)
+/// から引く。**クラウドの行は `tint` が `None` になる**（`tag://` 以外のパスは色を持たない）
+/// ので、多色のブランドロゴを単色へ潰すことはない。
+pub fn section_listing_icon(
+    current: &VirtualPath,
+    item_path: &str,
+    tags: &crate::presentation::itemviews::tag_badges::TagState,
+) -> Option<SectionListingIcon> {
+    let res_id = section_listing_svg_id(current, item_path)?;
+    Some(SectionListingIcon {
+        res_id,
+        tint: tags.icon_tint_for_location(item_path),
+    })
 }
 
 /// その一覧が [`section_listing_svg_id`] の対象になりうるか（**行を見ずにカレントだけで決まる**）。
@@ -1066,5 +1102,85 @@ mod tests {
         // ごみ箱（Shell の RecycleBin GUID）は対象外。
         let recycle = VirtualPath::Shell("::{645FF040-5081-101B-9F08-00AA002F954E}".to_string());
         assert!(!supports_apply_view_props(&recycle));
+    }
+
+    // ===== セクション見出しの行アイコン（#656 / #1318 / #1771） =====
+
+    fn tag_root() -> VirtualPath {
+        VirtualPath::Physical(PathBuf::from(
+            crate::infrastructure::tag_aggregate_filesystem::TAG_ROOT_PATH,
+        ))
+    }
+
+    fn cloud_root() -> VirtualPath {
+        VirtualPath::Physical(PathBuf::from(
+            crate::infrastructure::cloud_root_filesystem::CLOUD_ROOT_PATH,
+        ))
+    }
+
+    /// 赤と青のタグを定義し、ライトテーマの色表を組んだ [`TagState`] を返す。
+    fn tag_state_with_red_and_blue() -> (
+        crate::presentation::itemviews::tag_badges::TagState,
+        crate::domain::tag::TagId,
+        crate::domain::tag::TagId,
+    ) {
+        use crate::application::tag_manager::TagManager;
+        use crate::domain::config::AppConfig;
+        use crate::domain::tag::TagColor;
+        use crate::presentation::itemviews::tag_badges::TagState;
+        use crate::presentation::theme::color_tokens::{AccentColors, ColorTokens};
+
+        let store = std::sync::Arc::new(TagManager::new());
+        let red = store.create("作業中", TagColor::Red).id;
+        let blue = store.create("あとで読む", TagColor::Blue).id;
+        let state = TagState::new(store);
+        state.refresh_colors(
+            &ColorTokens::new(false, AccentColors::DEFAULT),
+            &AppConfig::default(),
+        );
+        (state, red, blue)
+    }
+
+    /// タグの行は**同じ SVG を色違いで**焼く。res_id が同じで色が違う、という形でないと、
+    /// 7 色ぶんの SVG を抱えるか、別タグが同じ絵になるかのどちらかになる（#1771）。
+    #[test]
+    fn tag_rows_share_res_id_but_differ_in_tint() {
+        let (tags, red, blue) = tag_state_with_red_and_blue();
+        let a = section_listing_icon(&tag_root(), &format!("tag://{red}"), &tags)
+            .expect("タグの行はアイコンを持つ");
+        let b = section_listing_icon(&tag_root(), &format!("tag://{blue}"), &tags)
+            .expect("タグの行はアイコンを持つ");
+        assert_eq!(
+            a.res_id,
+            crate::presentation::icon_helper::TAG_SECTION_SVG_RES_ID
+        );
+        assert_eq!(a.res_id, b.res_id, "値札の絵は 1 枚を共有する");
+        assert!(a.tint.is_some() && b.tint.is_some());
+        assert_ne!(a.tint, b.tint, "別タグが同じ色を引いている");
+    }
+
+    /// クラウドのブランドロゴは**単色に潰さない**。`tag://` 以外のパスは色を持たないので、
+    /// 同じ決定点を通しても `tint` が付かない。
+    #[test]
+    fn cloud_rows_have_no_tint() {
+        let (tags, _red, _blue) = tag_state_with_red_and_blue();
+        let icon = section_listing_icon(&cloud_root(), "gdrive://root", &tags)
+            .expect("クラウドの行はアイコンを持つ");
+        assert_eq!(icon.tint, None);
+        assert_eq!(
+            Some(icon.res_id),
+            crate::application::navigator::service_svg_id("gdrive://root")
+        );
+    }
+
+    /// 対象外の一覧（通常のフォルダー）は行を見るまでもなく `None`。
+    #[test]
+    fn ordinary_listings_have_no_section_icon() {
+        let (tags, red, _blue) = tag_state_with_red_and_blue();
+        let current = VirtualPath::from_physical(PathBuf::from(r"C:\work"));
+        assert_eq!(
+            section_listing_icon(&current, &format!("tag://{red}"), &tags),
+            None
+        );
     }
 }

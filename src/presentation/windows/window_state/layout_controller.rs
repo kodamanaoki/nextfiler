@@ -31,6 +31,20 @@ impl LayoutController {
         }
     }
 
+    /// セクション見出しの一覧（`cloud://` / `tag://`）を開いている**全タブ**の行アイコンを
+    /// 焼き直す（#1771）。対象外の一覧を開いているタブは行を 1 つも見ずに戻る。
+    ///
+    /// アクティブタブだけにしないのは、隠れたタブへ切り替えても**再列挙が走らない**ため。
+    /// そこで当て直さないと、テーマを切り替えてからタブを戻した利用者は古い色のアイコンを見る。
+    fn refresh_section_listing_icons(state: &mut WindowState) {
+        let tags = state.ui.tags.clone();
+        for pane in state.ui.pane_manager.panes.iter() {
+            for tab in &pane.tabs {
+                super::DirectoryListingController::apply_section_listing_icons(tab, &tags);
+            }
+        }
+    }
+
     /// 全コントロールに現在のテーマとフォントを適用する
     pub fn apply_theme_all(state: &mut WindowState, window: HWND) {
         // システムのダーク/ライトとアクセントカラーを読み直してカラートークンを再構築する。
@@ -95,6 +109,21 @@ impl LayoutController {
             };
             state.ui.pane_manager.set_inactive_dim_alpha(dim_alpha);
         }
+
+        // タグ色を焼いたアイコン（#1771）は**焼き直さないと古い色のまま残る**。行の丸
+        // （バッジ）は装飾器が `Arc` 越しに新しい色表を読むので再描画だけで足りるが、ツリーと
+        // 一覧のアイコンは既にイメージリストへ登録済みの iIcon で、色表を組み直しても
+        // 差し替わらない。**焼き直しの契機はここが唯一**——列挙（`apply_section_listing_icons`）と
+        // タグ定義の変更（`TagController::persist_and_refresh`）は自前の経路を持つが、テーマ・
+        // アクセント・ハイコントラスト・設定の変更はどれもこの関数へ集まる。
+        //
+        // 起動時の最初の 1 回でもある。`build_tree_roots` は `WM_CREATE` の中で、色表が組まれる
+        // 前に走る（そこでは素の値札で焼かれている）。
+        //
+        // 色表を持たない構成（`config_repository` が無いテスト等）でも通す。そのときは色が
+        // 付かないだけで、当て直す先は同じ絵になる。
+        super::TreeController::refresh_tag_section(state);
+        Self::refresh_section_listing_icons(state);
 
         // アプリ内アニメーションの手動設定（#1421）を `motion` の写しへ流し込む。ここへ相乗り
         // するのは、起動時・設定 OK・システム設定変更・DPI 変更がすべてこの関数を通るため

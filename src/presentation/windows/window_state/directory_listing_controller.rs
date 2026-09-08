@@ -828,6 +828,9 @@ impl DirectoryListingController {
         // #887: 行装飾器（切り取り薄表示 #872 / 拡張子色 #865）も、pane を可変借用する前に
         // 取り出しておく。
         let decorators = RowDecorators::collect(state);
+        // #1771: セクション見出しの一覧の行アイコンはタグの色表を読む。装飾器と同じく
+        // pane を可変借用する前に写しを取る（`Arc` の clone で実体は 1 つ）。
+        let tag_state = state.ui.tags.clone();
         // モデルの差し替えとカーソルの復帰は**即時フィルターの再適用を挟んで**前後に分かれる
         // （#1407）。カーソルの復帰位置は「フィルター後の表示順」で決めなければならない——
         // ヒントの `index` はフィルター後の表示から採っているので、未フィルターのモデルへ当てると
@@ -918,7 +921,7 @@ impl DirectoryListingController {
                 };
 
                 // セクション見出しの一覧（クラウド #656 / タグ #1318）は SVG を行アイコンへ。
-                DirectoryListingController::apply_section_listing_icons(tab);
+                DirectoryListingController::apply_section_listing_icons(tab, &tag_state);
 
                 if let SelectionStrategy::TempIndex(_) = strategy {
                     tab.temp_focused_index = None;
@@ -1006,10 +1009,18 @@ impl DirectoryListingController {
     /// SVG を直接適用する。疑似パスはロール解決だと汎用フォルダーアイコンに落ちるため、ツリーと
     /// 同じ SVG を当てる（該当項目は `seed_roles_updater_for_pane` が解決対象から外す）。
     ///
-    /// どの行にどのリソースを当てるかは
-    /// [`section_listing_svg_id`](crate::presentation::utils::section_listing_svg_id) が唯一の
-    /// 決定点で、解決層の除外判定と同じ答えを見る。
-    fn apply_section_listing_icons(tab: &crate::presentation::windows::window_state::tab::Tab) {
+    /// どの行にどの絵をどの色で当てるかは
+    /// [`section_listing_icon`](crate::presentation::utils::section_listing_icon) が唯一の
+    /// 決定点で、**ツリーの「タグ」節の子（`TreeController::tag_node_icon`）と同じ答えを見る**
+    /// （#1771）。解決層の除外判定はその中の `section_listing_svg_id` を共有する。
+    ///
+    /// `tags` はタグの色表（#1771）。ペインを借用する前に呼び出し側が写しを取る。
+    /// **テーマが変わったら呼び直しが要る**——ここで登録した iIcon は焼き付けた色のままで、
+    /// 色表を組み直しても差し替わらない（`LayoutController::apply_theme_all` が通す）。
+    pub(super) fn apply_section_listing_icons(
+        tab: &crate::presentation::windows::window_state::tab::Tab,
+        tags: &crate::presentation::itemviews::tag_badges::TagState,
+    ) {
         let current = tab.navigator.get_current_path().clone();
         // 対象の一覧でなければ行を 1 つも見ない。ここは列挙のたびに走るので、通常のフォルダー
         // （10 万件ありうる）で全行を舐めさせない（#1266 のホットパス規律）。
@@ -1019,18 +1030,19 @@ impl DirectoryListingController {
         let Some(lv) = &tab.list_view else {
             return;
         };
-        let mut targets: Vec<(usize, u16)> = Vec::new();
+        let mut targets: Vec<(usize, crate::presentation::utils::SectionListingIcon)> = Vec::new();
         lv.for_each_item(&mut |_i, stable_id, item| {
-            if let Some(res_id) = crate::presentation::utils::section_listing_svg_id(
+            if let Some(spec) = crate::presentation::utils::section_listing_icon(
                 &current,
                 &item.path.to_string_lossy(),
+                tags,
             ) {
-                targets.push((stable_id, res_id));
+                targets.push((stable_id, spec));
             }
         });
-        for (stable_id, res_id) in targets {
-            // 同一リソースはビュー内でキャッシュされ 1 回だけ登録される（成長しない）。
-            let icon = lv.custom_icon_from_svg(res_id);
+        for (stable_id, spec) in targets {
+            // 同一リソース・同一色はビュー内でキャッシュされ 1 回だけ登録される（成長しない）。
+            let icon = lv.custom_icon_from_svg(spec.res_id, spec.tint);
             if icon >= 0 {
                 // カスタム（SVG）アイコンにシェルのオーバーレイは付かない（#898）。
                 lv.apply_resolved_icon(
@@ -1693,6 +1705,9 @@ impl DirectoryListingController {
             let saved_group =
                 DirectoryListingController::resolve_saved_group_role(state, &current_path);
             let decorators = RowDecorators::collect(state);
+            // #1771: 行アイコンの色表。隠れたタブでも当てておく——切り替えて戻るときに
+            // 再列挙は走らないので、ここで当てないと素の値札のまま残る。
+            let tag_state = state.ui.tags.clone();
             let tab = &state.ui.pane_manager.panes[pane_idx].tabs[tab_idx];
             if let Some(lv) = &tab.list_view {
                 // 検索結果（`search://`）なら「場所」列（#653）を有効化する。commit_navigation 済みで
@@ -1720,7 +1735,7 @@ impl DirectoryListingController {
                     lv.ensure_visible(index);
                 }
                 // セクション見出しの一覧（クラウド #656 / タグ #1318）は SVG を行アイコンへ。
-                DirectoryListingController::apply_section_listing_icons(tab);
+                DirectoryListingController::apply_section_listing_icons(tab, &tag_state);
             }
             return;
         }

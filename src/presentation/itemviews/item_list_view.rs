@@ -846,9 +846,11 @@ struct ViewState {
     /// アイコン index が範囲外になり空白描画になるため独立させている（#656 レビュー）。
     /// `WM_DESTROY` で破棄する。
     custom_image_list: Option<HIMAGELIST>,
-    /// SVG リソース ID → 登録済みカスタム iIcon のキャッシュ。同じ SVG を再表示のたびに
-    /// ラスタライズ・追記してイメージリストが成長しないようにする（#656 レビュー）。
-    svg_icon_cache: HashMap<u16, i32>,
+    /// (SVG リソース ID, 塗り色) → 登録済みカスタム iIcon のキャッシュ。同じ SVG を再表示の
+    /// たびにラスタライズ・追記してイメージリストが成長しないようにする（#656 レビュー）。
+    /// **キーは res_id と色の対。** res_id だけにすると、色違いを焼いたとき 2 色目が
+    /// 1 色目のキャッシュを引いて別タグが同じ絵になる（#1771）。
+    svg_icon_cache: HashMap<(u16, Option<u32>), i32>,
     /// 非同期に解決された実アイコン（**安定 ID（source index）** → iIcon ＋ シェルの
     /// オーバーレイ索引, #548 / #898）。
     /// 列挙直後はモデルの仮アイコンで描画し、[roles_updater](crate::application::roles_updater)
@@ -4062,6 +4064,60 @@ mod tests {
             (client.left, client.top, client.right, client.bottom),
             "更新領域がクライアント全面でない（保持された画素の一部が残る、#1967）"
         );
+    }
+
+    /// `svg_icon_cache` のキーが `(res_id, tint)` の対であること（#1771）。
+    ///
+    /// res_id だけをキーにすると、色違いを焼いたとき 2 色目が 1 色目のキャッシュを引いて
+    /// 別タグが同じ絵になる——これがこの Issue の核心の失敗モード。
+    #[test]
+    fn svg_icon_cache_is_keyed_by_tint() {
+        use crate::presentation::icon_helper::TAG_SECTION_SVG_RES_ID;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_CLIPCHILDREN, WS_POPUP,
+        };
+        use windows::core::{PCWSTR, w};
+
+        let host = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                PCWSTR::null(),
+                WS_POPUP | WS_CLIPCHILDREN,
+                0,
+                0,
+                600,
+                400,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("検証用ウィンドウを作れない");
+
+        let theme = Theme::new(&None);
+        let view = ItemListView::new(host, 1, &theme).expect("一覧ビューを作れない");
+
+        let plain = view.custom_icon_from_svg(TAG_SECTION_SVG_RES_ID, None);
+        let red = view.custom_icon_from_svg(TAG_SECTION_SVG_RES_ID, Some(0x00B3_261E));
+        let blue = view.custom_icon_from_svg(TAG_SECTION_SVG_RES_ID, Some(0x001A_5FB4));
+        let red2 = view.custom_icon_from_svg(TAG_SECTION_SVG_RES_ID, Some(0x00B3_261E));
+
+        assert!(
+            plain >= 0,
+            "SVG リソースを焼けていない（テストバイナリにリソースが入っていないと全部 -1 で一致し、このテストが無内容になる）"
+        );
+        assert_ne!(
+            red, blue,
+            "色違いが同じ iIcon を引いている＝キャッシュキーに色が入っていない"
+        );
+        assert_ne!(red, plain);
+        assert_eq!(red2, red, "同じ色は再ラスタライズせずキャッシュを返すこと");
+
+        unsafe {
+            let _ = DestroyWindow(host);
+        }
     }
 
     /// 走査を本体だけに絞る目印。テスト自身が探している綴りを含むので、ここから後ろは見ない。

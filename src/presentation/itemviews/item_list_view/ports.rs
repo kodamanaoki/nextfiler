@@ -61,8 +61,8 @@ impl crate::presentation::components::specs::ListViewOperation for ItemListView 
     ) {
         self.apply_resolved_cell_text(source_id, column, text);
     }
-    fn custom_icon_from_svg(&self, res_id: u16) -> i32 {
-        self.custom_icon_from_svg(res_id)
+    fn custom_icon_from_svg(&self, res_id: u16, tint: Option<u32>) -> i32 {
+        self.custom_icon_from_svg(res_id, tint)
     }
     fn apply_diff(&self, diff: ListDiff) -> Option<ListDiffApplied> {
         self.apply_diff(diff)
@@ -381,8 +381,8 @@ impl crate::presentation::components::specs::TreeViewOperation for ItemListView 
     fn add_custom_icon(&self, icon: HICON) -> i32 {
         self.add_custom_icon(icon)
     }
-    fn custom_icon_from_svg(&self, res_id: u16) -> i32 {
-        self.custom_icon_from_svg(res_id)
+    fn custom_icon_from_svg(&self, res_id: u16, tint: Option<u32>) -> i32 {
+        self.custom_icon_from_svg(res_id, tint)
     }
     fn take_pending_expand(&self) -> Option<usize> {
         self.take_pending_expand()

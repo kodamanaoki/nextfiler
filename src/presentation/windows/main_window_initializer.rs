@@ -81,14 +81,14 @@ impl MainWindowInitializer {
         // ピン留め見出し（114）・クラウド見出し/サービス（113/107-112）で共用する。
         // カスタム（SVG）アイコンにシェルのオーバーレイ（#898）は付かない。
         let load_cloud_icon =
-            |res_id: u16| -> IconRef { IconRef::plain(tv.custom_icon_from_svg(res_id)) };
+            |res_id: u16| -> IconRef { IconRef::plain(tv.custom_icon_from_svg(res_id, None)) };
         // セクション見出しのアイコン索引を section_header_icon の単一ソースから解決する
         // （タブアイコンと同じ対応表を共有 #664）。drives:// は PC シェルアイコンを流用する。
         let header_icon = |path: &str| -> IconRef {
             use crate::presentation::icon_helper::SectionHeaderIcon;
             match crate::presentation::icon_helper::section_header_icon(path) {
                 Some(SectionHeaderIcon::Svg { res_id, .. }) => {
-                    IconRef::plain(tv.custom_icon_from_svg(res_id))
+                    IconRef::plain(tv.custom_icon_from_svg(res_id, None))
                 }
                 Some(SectionHeaderIcon::ShellFolder(parsing_name)) => {
                     dir_icon(std::path::Path::new(parsing_name))
@@ -226,20 +226,32 @@ impl MainWindowInitializer {
         //    メニューも止まっている状態で、ツリーにだけタグが残るのは説明が付かない。
         //
         //    ノードは疑似パスなのでロール解決へ回さず（resolved=true）、見出しと同じ値札 SVG を
-        //    当てる。**タグの色は出さない**——色ごとのアイコンを持つには 7 色ぶんの
-        //    ラスタライズが要り、色の手掛かりは行のバッジ（#1317）が既に担っている。
+        //    **そのタグの色で焼いて**当てる（#1771）。どの絵をどの色で焼くかは
+        //    `TreeController::tag_node_icon` が決め、`tag://` の一覧の行と同じ答えを見る。
+        //
+        //    **起動時はここで色が付かないことがある。** 色表（`TagState`）を組むのは
+        //    `LayoutController::apply_theme_all` で、`WM_CREATE` の中で走るこの関数より後
+        //    ——そのときは素の値札で焼き、直後の `apply_theme_all` が焼き直す（あちらが
+        //    `refresh_tag_section` を通す）。設定変更やドライブ着脱の `rebuild_tree_roots`
+        //    から来たときは色表が既にあるので、その場で色が付く。
         let tags_enabled = config.tags_enabled();
+        // 色表は `Arc` の写しなので clone しても実体は 1 つ。`state` の可変借用と重ねない
+        // ために、子を組む前に取り出しておく。
+        let tag_state = state.ui.tags.clone();
         let tag_children: Vec<RootSpec> = if tags_enabled {
             crate::infrastructure::tag_aggregate_filesystem::build_tag_children(
                 &state.services.cloud_fs.tag_manager(),
             )
             .into_iter()
             .map(|item| {
-                let vpath = VirtualPath::from_string(&item.path.to_string_lossy());
+                let path_str = item.path.to_string_lossy().to_string();
+                let vpath = VirtualPath::from_string(&path_str);
                 RootSpec {
                     item,
                     vpath,
-                    icon: load_cloud_icon(crate::presentation::icon_helper::TAG_SECTION_SVG_RES_ID),
+                    icon: crate::presentation::windows::window_state::TreeController::tag_node_icon(
+                        tv, &tag_state, &path_str,
+                    ),
                     resolved: true,
                 }
             })
