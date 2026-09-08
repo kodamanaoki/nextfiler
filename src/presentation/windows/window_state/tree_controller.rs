@@ -2709,6 +2709,33 @@ impl TreeController {
         true
     }
 
+    /// 「タグ」節の子ノード 1 件に当てるアイコン（#1771）。焼けなければ `index < 0`。
+    ///
+    /// **どの絵をどの色で焼くかは
+    /// [`section_listing_icon`](crate::presentation::utils::section_listing_icon) が決める**
+    /// ——`tag://` の一覧の行（[`DirectoryListingController::apply_section_listing_icons`]）と
+    /// 同じ 1 か所で、ツリーと一覧で色が食い違わない。ツリー側はカレントに相当するものを
+    /// 持たないので、親（`tag://` 節）を渡して引数を一覧側と揃える。
+    ///
+    /// ツリーの入口は 2 つ（初期構築の `build_tree_roots` と作り直しの
+    /// [`refresh_tag_section`](Self::refresh_tag_section)）あり、**両方がここを通る**。
+    /// 片方だけに色を書くと、起動直後と管理ダイアログ確定後で違う絵が出る。
+    pub(crate) fn tag_node_icon(
+        tv: &dyn TreeViewOperation,
+        tags: &crate::presentation::itemviews::tag_badges::TagState,
+        item_path: &str,
+    ) -> crate::application::item_model::IconRef {
+        use crate::application::item_model::IconRef;
+        let tag_root = VirtualPath::Physical(PathBuf::from(
+            crate::infrastructure::tag_aggregate_filesystem::TAG_ROOT_PATH,
+        ));
+        match crate::presentation::utils::section_listing_icon(&tag_root, item_path, tags) {
+            Some(spec) => IconRef::plain(tv.custom_icon_from_svg(spec.res_id, spec.tint)),
+            // `build_tag_children` が返すのは `tag://{id}` だけなので通らない。
+            None => IconRef::plain(-1),
+        }
+    }
+
     /// 「タグ」セクション（`tag://`, #1318）直下の子を作り直す。
     ///
     /// ピン留めが 1 件ずつの差分更新（[`add_pin_to_tree`](Self::add_pin_to_tree) /
@@ -2720,9 +2747,14 @@ impl TreeController {
     /// `rebuild_tree_roots` は使わない。あちらはツリー全体の展開状態・選択・スクロール位置を
     /// 落とすので、タグを 1 つ足しただけで今いる場所を見失う（#657 と同じ理由）。
     ///
-    /// **並びが同じなら何もしない。** 呼び出し元はタグの付け外しでも通るが、付け外しで変わるのは
-    /// 付与であって定義ではない。無条件に作り直すと、タグを 1 つ付けるたびにタグノードが
+    /// **並びが同じならノードは作り直さない。** 呼び出し元はタグの付け外しでも通るが、付け外しで
+    /// 変わるのは付与であって定義ではない。無条件に作り直すと、タグを 1 つ付けるたびにタグノードが
     /// 破棄・再生成され、そのとき選択していたノードが消える。
+    ///
+    /// **ただしアイコンは並びが同じでも当て直す**（#1771）。上の比較が見るのは名前と行き先だけで、
+    /// タグの**色**はそこに含まれない——管理ダイアログで色だけ変えた確定と、テーマ切替
+    /// （`LayoutController::apply_theme_all` がこの関数を通す）は「並びが同じ」経路を通るので、
+    /// 素通りさせると古い色を焼いたアイコンが残る。
     ///
     /// タグ機能が無効（`[tags] enabled = false`）なら見出しノード自体が無いので何もしない。
     pub fn refresh_tag_section(state: &mut WindowState) {
@@ -2768,6 +2800,23 @@ impl TreeController {
                     })
             });
         if unchanged {
+            // **並びが同じでもアイコンだけは当て直す**（#1771）。ここを素通りさせると、
+            // 管理ダイアログで**色だけ**変えた確定と、テーマ切替（`apply_theme_all` が
+            // この関数を通す）で、古い色を焼いたアイコンがそのまま残る——上の比較は
+            // 名前と行き先しか見ておらず、色は「並びが同じ」に含まれない。
+            // 走査量はタグ件数ぶんで、焼き直しが要らない色はビュー内キャッシュが返す。
+            if let Some(tv) = &state.ui.tree_view_state.view {
+                for (node, item) in old_children.iter().zip(&items) {
+                    let icon = Self::tag_node_icon(
+                        tv.as_ref(),
+                        &state.ui.tags,
+                        &item.path.to_string_lossy(),
+                    );
+                    if icon.index >= 0 {
+                        tv.apply_resolved_icon_for_node(*node, icon);
+                    }
+                }
+            }
             return;
         }
 
@@ -2778,12 +2827,11 @@ impl TreeController {
         }
         if let Some(tv) = &state.ui.tree_view_state.view {
             // 定義順（作成順）を保つため名前ソートしない（`build_tree_roots` と同じ）。
-            let handles = tv.set_children_ordered(h_tag, items);
-            let icon = crate::application::item_model::IconRef::plain(tv.custom_icon_from_svg(
-                crate::presentation::icon_helper::TAG_SECTION_SVG_RES_ID,
-                None,
-            ));
-            for (node, vpath) in handles.iter().zip(vpaths) {
+            let handles = tv.set_children_ordered(h_tag, items.clone());
+            for ((node, vpath), item) in handles.iter().zip(vpaths).zip(&items) {
+                // アイコンは**タグごとに違う色**で焼く（#1771）。1 枚を使い回さない。
+                let icon =
+                    Self::tag_node_icon(tv.as_ref(), &state.ui.tags, &item.path.to_string_lossy());
                 if icon.index >= 0 {
                     tv.apply_resolved_icon_for_node(*node, icon);
                 }
