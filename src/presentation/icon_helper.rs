@@ -165,7 +165,7 @@ pub fn get_tab_icon(path: &VirtualPath) -> HICON {
 }
 
 fn load_svg_icon_or_stock(resource_id: u16, fallback: SHSTOCKICONID) -> HICON {
-    crate::presentation::image_loader::ImageLoader::load_svg_as_hicon(resource_id, 16, 16)
+    crate::presentation::image_loader::ImageLoader::load_svg_as_hicon(resource_id, 16, 16, None)
         .unwrap_or_else(|_| unsafe { load_stock_icon_copy(fallback) })
 }
 

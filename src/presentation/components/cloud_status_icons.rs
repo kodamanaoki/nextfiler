@@ -313,12 +313,13 @@ fn icon_size_px(dpi: u32) -> i32 {
 }
 
 fn load_icons(size: u32) -> [Option<HICON>; ICON_COUNT] {
+    // クラウドのブランドロゴは多色なので、恒久的に `None`（単色化しない, #1771）。
     [
-        ImageLoader::load_svg_as_hicon(RES_M365, size, size).ok(),
-        ImageLoader::load_svg_as_hicon(RES_ODP, size, size).ok(),
-        ImageLoader::load_svg_as_hicon(RES_GD, size, size).ok(),
-        ImageLoader::load_svg_as_hicon(RES_DROPBOX, size, size).ok(),
-        ImageLoader::load_svg_as_hicon(RES_BOX, size, size).ok(),
+        ImageLoader::load_svg_as_hicon(RES_M365, size, size, None).ok(),
+        ImageLoader::load_svg_as_hicon(RES_ODP, size, size, None).ok(),
+        ImageLoader::load_svg_as_hicon(RES_GD, size, size, None).ok(),
+        ImageLoader::load_svg_as_hicon(RES_DROPBOX, size, size, None).ok(),
+        ImageLoader::load_svg_as_hicon(RES_BOX, size, size, None).ok(),
     ]
 }
 

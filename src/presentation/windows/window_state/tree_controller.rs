@@ -2579,7 +2579,9 @@ impl TreeController {
                     let (icon, resolved) = match crate::application::navigator::service_svg_id(
                         pin_path,
                     ) {
-                        Some(res_id) => (IconRef::plain(tv.custom_icon_from_svg(res_id)), true),
+                        Some(res_id) => {
+                            (IconRef::plain(tv.custom_icon_from_svg(res_id, None)), true)
+                        }
                         // WSL のディストリビューション共有は実 UNC をシェル API へ渡さず
                         // 固定フォルダーアイコンにする（`build_tree_roots` と同じ規則。
                         // 9P マウントでディストリビューションが起動するのを避ける, #658）。
@@ -2777,9 +2779,10 @@ impl TreeController {
         if let Some(tv) = &state.ui.tree_view_state.view {
             // 定義順（作成順）を保つため名前ソートしない（`build_tree_roots` と同じ）。
             let handles = tv.set_children_ordered(h_tag, items);
-            let icon = crate::application::item_model::IconRef::plain(
-                tv.custom_icon_from_svg(crate::presentation::icon_helper::TAG_SECTION_SVG_RES_ID),
-            );
+            let icon = crate::application::item_model::IconRef::plain(tv.custom_icon_from_svg(
+                crate::presentation::icon_helper::TAG_SECTION_SVG_RES_ID,
+                None,
+            ));
             for (node, vpath) in handles.iter().zip(vpaths) {
                 if icon.index >= 0 {
                     tv.apply_resolved_icon_for_node(*node, icon);

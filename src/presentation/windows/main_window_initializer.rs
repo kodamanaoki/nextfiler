@@ -81,14 +81,14 @@ impl MainWindowInitializer {
         // ピン留め見出し（114）・クラウド見出し/サービス（113/107-112）で共用する。
         // カスタム（SVG）アイコンにシェルのオーバーレイ（#898）は付かない。
         let load_cloud_icon =
-            |res_id: u16| -> IconRef { IconRef::plain(tv.custom_icon_from_svg(res_id)) };
+            |res_id: u16| -> IconRef { IconRef::plain(tv.custom_icon_from_svg(res_id, None)) };
         // セクション見出しのアイコン索引を section_header_icon の単一ソースから解決する
         // （タブアイコンと同じ対応表を共有 #664）。drives:// は PC シェルアイコンを流用する。
         let header_icon = |path: &str| -> IconRef {
             use crate::presentation::icon_helper::SectionHeaderIcon;
             match crate::presentation::icon_helper::section_header_icon(path) {
                 Some(SectionHeaderIcon::Svg { res_id, .. }) => {
-                    IconRef::plain(tv.custom_icon_from_svg(res_id))
+                    IconRef::plain(tv.custom_icon_from_svg(res_id, None))
                 }
                 Some(SectionHeaderIcon::ShellFolder(parsing_name)) => {
                     dir_icon(std::path::Path::new(parsing_name))

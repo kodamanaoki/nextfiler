@@ -133,8 +133,8 @@ pub trait ListViewOperation {
     }
     /// SVG リソースをカスタムアイコンとして登録し iIcon を返す（#656）。同一リソースは
     /// ビュー内でキャッシュされ 1 回だけ登録される。`apply_resolved_icon` でこの iIcon を
-    /// 行へ設定して使う。既定は未対応（-1）。
-    fn custom_icon_from_svg(&self, _res_id: u16) -> i32 {
+    /// 行へ設定して使う。`tint` は `0xRRGGBB`（`None` は SVG の元色のまま）。既定は未対応（-1）。
+    fn custom_icon_from_svg(&self, _res_id: u16, _tint: Option<u32>) -> i32 {
         -1
     }
     /// 1 件のファイルシステム差分をモデル・選択・スクロール・解決アイコンへ反映する (#548)。
@@ -611,8 +611,9 @@ pub trait TreeViewOperation {
     /// `apply_resolved_icon_for_node` でこの iIcon をノードへ設定して使う。失敗時は -1。
     fn add_custom_icon(&self, icon: HICON) -> i32;
     /// SVG リソースをカスタムアイコンとして登録し iIcon を返す（#656）。同一リソースは
-    /// ビュー内でキャッシュされ 1 回だけ登録される（ツリー再構築で成長しない）。既定は -1。
-    fn custom_icon_from_svg(&self, _res_id: u16) -> i32 {
+    /// ビュー内でキャッシュされ 1 回だけ登録される（ツリー再構築で成長しない）。`tint` は
+    /// `0xRRGGBB`（`None` は SVG の元色のまま）。既定は -1。
+    fn custom_icon_from_svg(&self, _res_id: u16, _tint: Option<u32>) -> i32 {
         -1
     }
     /// 展開され子取得待ちのノードハンドルを取り出す（`ILVN_EXPAND_NEEDED` 受信時）。
