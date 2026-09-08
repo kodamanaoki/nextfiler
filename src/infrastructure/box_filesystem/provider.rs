@@ -411,8 +411,13 @@ fn search_relative_dir(entry: &BoxEntry, base_id: &str) -> Option<RelativeLocati
             .map(Arc::from)
             .collect()
     };
+    // 所在フォルダーの正規ロケーション（#1947）。名前の列とは別の材料で、`id:name` の対が
+    // 要る場所の限定（#1455）の判定に使う。組めなければ `None` のままでよい——後段は
+    // 基点で代表する側へ倒れる。
+    let location = search_parent_location(entries);
     match entries.iter().position(|p| p.id == base_id) {
-        Some(i) => RelativeLocation::new(names_from(i + 1), CLOUD_LOCATION_SEPARATOR),
+        Some(i) => RelativeLocation::new(names_from(i + 1), CLOUD_LOCATION_SEPARATOR)
+            .map(|r| r.with_location(location)),
         None => {
             let head = entries.first()?;
             let head_name = match account_root_display_name(head) {
@@ -426,8 +431,28 @@ fn search_relative_dir(entry: &BoxEntry, base_id: &str) -> Option<RelativeLocati
                 None => head.name.as_str(),
             };
             RelativeLocation::absolute(head_name, names_from(1), CLOUD_LOCATION_SEPARATOR)
+                .map(|r| r.with_location(location))
         }
     }
+}
+
+/// 検索ヒットの**所在フォルダー**の正規ロケーション（#1947）。組めないなら `None`。
+///
+/// `path_collection` はルートから直接の親までなので、チェーンの全体がそのまま所在フォルダー
+/// を指す。[`BoxProvider::resolve_virtual_path`] と同じ規則で組む——**頭がアカウントのルート
+/// であることまで確かめる**（#1821。ごみ箱は id `1` を頭に持ち、同じ形のチェーンが返る）。
+/// ルートまで揃わないチェーンは組まない: 途中から始まる絶対パスは自己整合してしまい、
+/// 受け取り側の照合では気付けないまま「そこにある」と嘘をつく（#1778）。
+///
+/// 頭の綴りを [`account_root_display_name`] で揃えるのは表示のためではない。この値は
+/// 場所の限定（#1455）と**接頭辞一致で突き合わせる**ので、ロケール依存の
+/// `すべてのファイル` が混ざると一致しなくなる。
+fn search_parent_location(entries: &[BoxParent]) -> Option<VirtualPath> {
+    let root_name = account_root_display_name(entries.first()?)?;
+    let mut chain: Vec<(String, String)> = Vec::with_capacity(entries.len());
+    chain.push((ROOT_ID.to_string(), root_name.to_string()));
+    chain.extend(entries[1..].iter().map(|p| (p.id.clone(), p.name.clone())));
+    Some(VirtualPath::Box { segments: chain })
 }
 
 /// Box 固有点を実装する provider。

@@ -94,23 +94,30 @@ pub fn child_location_of(current: &VirtualPath, name: &str, path: &Path) -> Opti
 /// （`gdrive://abc123`）＝祖先を持たないためで、そちらで祖先を辿ると場所を限定したルールが
 /// 全件外れる。
 ///
-/// # 検索結果では所在も祖先を失う
+/// # 検索結果では行だけから祖先を組めない
 ///
 /// 検索結果の行から所在を組むと [`VirtualPath::sibling_from_fs_path`] を通るが、フラット ID の
-/// クラウドはそこで `from_string("gdrive://{id}")` へ落ちる——**行の `path` に祖先が無く、
-/// 走査が降りた道は `FileItem` に残らない**（[`RelativeLocation`] が持つのは名前の連なりで、
-/// GDrive の正規 URL が要求する `id:name` の対には足りない）。
+/// クラウドはそこで `from_string("gdrive://{id}")` へ落ちる——**行の `path` に祖先が無い**。
 ///
-/// そこで**基点で代表する**。再帰列挙が返す項目はすべて基点の配下なので、基点が限定の配下に
-/// あるなら項目もすべてそうである。
+/// そこで**列挙が降りた道を読む**（#1947）。[`RelativeLocation::location`] が所在フォルダーの
+/// 正規ロケーションを運んでいるので、そこから項目の子を組めば通常閲覧と同じ値になる。
+/// 所在そのものが無い（`relative_dir` が `None`）＝**基点直下**なので、基点から組む。
 ///
-/// **この形は「基点が限定の配下にある」ときしか正確でない**（#1947）。基点が限定より上に
-/// あると、実際には限定の配下にある結果も落ちる。**確かめられないものを除外する**という
-/// 更新日時と同じ倒し方で、過剰に付けるより安全な側へ倒しているが、正しい一致を失う欠落で
-/// あることに変わりはない。直すには再帰列挙が降りた道を結果へ運ぶ必要があり、`FileItem` の
-/// メタデータ契約に触る——#1947 で扱う。
+/// 運べなかった producer では、従来どおり**基点で代表する**。再帰列挙が返す項目はすべて
+/// 基点の配下なので、基点が限定の配下にあるなら項目もすべてそうである。この形は「基点が
+/// 限定の配下にある」ときしか正確でなく、基点が限定より上にあると一致しうる項目を落とすが、
+/// **確かめられないものを除外する**という更新日時と同じ倒し方で、過剰に付けるより安全である。
 ///
-/// [`RelativeLocation`]: crate::domain::file_system::RelativeLocation
+/// ## 「所在が無い」を基点直下として扱ってよい理由
+///
+/// `relative_dir` の `None` は「所在＝起点そのもの」という既存の契約（`compute_roles` の
+/// 「場所」列が空欄になる形）だが、Box のサーバーサイド検索では `path_collection` を欠く
+/// 応答でも `None` になりうる——そこでは所在が本当は分からない。それでも基点から組んでよい
+/// のは、この値の用途が [`is_key_at_or_under`] だけで、結果が**基点で代表したときと一致する**
+/// から: 限定が基点と同じか上なら真（Box の検索は `ancestor_folder_ids` で基点配下に限られる
+/// ので正しい）、限定が基点より深ければ `{基点}/{id}:{名前}` はその配下に入らないので偽。
+///
+/// [`RelativeLocation::location`]: crate::domain::file_system::RelativeLocation::location
 ///
 /// # 証人が無い場合
 ///
@@ -124,7 +131,14 @@ pub fn scope_witness(current: &VirtualPath, item: &FileItem) -> Option<String> {
             VirtualPath::GoogleDrive { .. } | VirtualPath::Box { .. }
         )
     {
-        return Some(base.to_canonical_url());
+        let dir = match item.relative_dir.as_ref() {
+            None => Some(base.as_ref()),
+            Some(rel) => rel.location(),
+        };
+        return match dir {
+            Some(dir) => canonical_url_of(dir, &item.name, &item.path),
+            None => Some(base.to_canonical_url()),
+        };
     }
     item_canonical_url(current, item)
 }
@@ -373,22 +387,58 @@ mod tests {
     ///
     /// `sibling_from_fs_path` が `gdrive://{id}` へ落とすためで、そのまま渡すと場所を
     /// 限定したルールが検索結果でだけ一致しなくなる（通常の一覧では一致するのに）。
-    /// 再帰列挙の項目はすべて基点の配下なので、**基点で代表する**。
+    /// そこで**列挙が運んだ所在ロケーション**（#1947）から項目の子を組む。
     #[test]
-    fn a_witness_in_a_search_over_a_flat_id_cloud_falls_back_to_the_base() {
-        let base = VirtualPath::from_string("gdrive://root:Google%20Drive/fld123:報告");
-        let current = VirtualPath::Search {
-            base: Box::new(base.clone()),
-            query: crate::domain::virtual_path::SearchQuery::new("a"),
-        };
-        let row = item("a.txt", "gdrive://abc123");
+    fn a_witness_in_a_search_over_a_flat_id_cloud_uses_the_carried_location() {
+        let base = VirtualPath::from_string("gdrive://root:Google%20Drive");
+        let current = search_over(&base);
+        // 走査は `報告` まで降りている。
+        let dir = base
+            .google_drive_child("fld123", "報告")
+            .expect("Google Drive の子");
+        let row = located(item("a.txt", "gdrive://abc123"), Some(dir.clone()));
 
         // 素の所在は祖先を失っている（ここが穴だった）。
         assert_eq!(
             item_canonical_url(&current, &row).as_deref(),
             Some("gdrive://abc123")
         );
-        // 証人は基点。
+        // 証人は運んだ所在の子＝通常閲覧と同じ値。基点より深い限定にも一致する。
+        assert_eq!(
+            scope_witness(&current, &row),
+            item_canonical_url(&dir, &row),
+            "通常の一覧で組んだ所在と同じでなければならない"
+        );
+        assert!(
+            is_key_at_or_under(
+                &scope_witness(&current, &row).unwrap(),
+                &dir.to_canonical_url()
+            ),
+            "基点より深い限定の配下だと言えること"
+        );
+    }
+
+    /// 所在そのものが `None` なら**基点直下**。基点から組めば正確になる。
+    #[test]
+    fn a_witness_without_a_location_is_built_from_the_base() {
+        let base = VirtualPath::from_string("gdrive://root:Google%20Drive");
+        let current = search_over(&base);
+        let row = item("a.txt", "gdrive://abc123");
+        assert_eq!(
+            scope_witness(&current, &row),
+            item_canonical_url(&base, &row)
+        );
+    }
+
+    /// 所在はあるのにロケーションを**運べなかった** producer では、従来どおり基点で代表する。
+    ///
+    /// ここで「基点直下」へ倒してはならない——導けなかったことを嘘の所在に化けさせると、
+    /// 限定の内側だと誤って言う（過剰付与）。
+    #[test]
+    fn a_witness_falls_back_to_the_base_when_the_walk_could_not_carry_a_location() {
+        let base = VirtualPath::from_string("gdrive://root:Google%20Drive");
+        let current = search_over(&base);
+        let row = located(item("a.txt", "gdrive://abc123"), None);
         assert_eq!(scope_witness(&current, &row), Some(base.to_canonical_url()));
     }
 
@@ -419,6 +469,17 @@ mod tests {
             None,
             0,
         )
+    }
+
+    /// 走査が降りた先で見つかった行（#1947）。`location` が `None` なら「所在はあるのに
+    /// ロケーションを組めなかった」段を表す。
+    ///
+    /// セグメントの名前は証人の導出には効かない（組むのはロケーションのほう）。「場所」列に
+    /// 出る値と証人が別の材料であることが、ここで区別できる。
+    fn located(item: FileItem, location: Option<VirtualPath>) -> FileItem {
+        item.with_relative_dir(crate::domain::file_system::RelativeLocation::child(
+            None, "報告", '/', location,
+        ))
     }
 
     fn physical(p: &str) -> VirtualPath {
