@@ -6,6 +6,11 @@
 //! List / Grid 共通で行う（#887）。状態オーバーレイ（#479）の `overlay_badges` と同じ形で、
 //! 違うのは表の引き方だけ。
 //!
+//! 同じ色表からもう 1 つ出るのが、**タグそのものを表す行／ノードのアイコン色**
+//! （[`TagState::icon_tint_for_location`], #1771）。付いているタグを項目の隅へ出す上の 2 つと
+//! 違い、こちらは `tag://{id}` という**タグ自身**の見た目で、ツリーの「タグ」節の子と
+//! `tag://` の一覧が引く。表を共有するので、行の丸と一覧のアイコンで色がずれることはない。
+//!
 //! # ディレクトリ単位にしない理由
 //!
 //! #479 の状態オーバーレイは「1 フォルダーを 1 回走査した結果」なので `dir → パス → 状態` の
@@ -53,7 +58,7 @@ use crate::application::navigator::{item_identity_key, scope_witness};
 use crate::application::tag_manager::TagManager;
 use crate::domain::config::AppConfig;
 use crate::domain::file_system::{FileItem, FileType};
-use crate::domain::tag::{TagColor, TagStore};
+use crate::domain::tag::{TagColor, TagId, TagStore};
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::theme::color_tokens::ColorTokens;
 
@@ -131,6 +136,39 @@ impl TagState {
     /// 付与を読み書きするストア。タグ機能が配線されていなければ `None`。
     pub fn store(&self) -> Option<&Arc<TagManager>> {
         self.store.as_ref()
+    }
+
+    /// タグの集約ロケーション（`tag://{id}`）を表す行／ノードのアイコンへ焼く色
+    /// （`0xRRGGBB`、#1771）。色を出さないときは `None`。
+    ///
+    /// **ツリーの「タグ」節の子と `tag://` の一覧の行が同じ色を出すための 1 か所。**
+    /// 引くのは [`section_listing_icon`](crate::presentation::utils::section_listing_icon) だけで、
+    /// ツリーと一覧はそこを通る。色の決定を 2 か所に持つと、片方だけダークの実効色を
+    /// 当てた日にツリーと一覧で違う色が出る。
+    ///
+    /// 色はバッジ（#1317）とまったく同じ表（[`DEFAULT_COLORS`]）から引く。別に持つと、
+    /// 行の右上の丸と一覧のアイコンで色がずれる。
+    ///
+    /// `None` になるのは 4 通り——タグのロケーションでない・定義に無い ID（開いたまま
+    /// 削除した）・ハイコントラスト・設定で無効。呼び出し側はいずれも**素の値札アイコン**
+    /// へ落とす。ハイコントラストで止めるのが色だけなのはバッジと同じ判断で、タグ名も
+    /// ノードも消さない（モジュールドキュメント参照）。
+    ///
+    /// # 走査量
+    ///
+    /// 定義表を 1 度なめる（[`tag_display_name`](crate::infrastructure::tag_aggregate_filesystem::tag_display_name)
+    /// と同じ形）。呼ばれるのはセクション見出しの一覧——`tag://` なら行数がタグ件数そのもの
+    /// ——とツリーの「タグ」節の子だけで、10 万件ありうる通常のフォルダーはここへ来ない
+    /// （`is_section_listing` が行を見る前に落とす, #1266）。
+    pub fn icon_tint_for_location(&self, path: &str) -> Option<u32> {
+        let VirtualPath::TagQuery { id } = VirtualPath::from_string(path) else {
+            return None;
+        };
+        let store = self.store.as_ref()?;
+        let id = TagId::new(id);
+        let color = store.tags().into_iter().find(|t| t.id == id)?.color;
+        let palette = self.palette.read().ok()?;
+        palette.colors.get(&color).map(|c| colorref_to_rgb(*c))
     }
 
     /// モデル構築（`build_list_model`）時に差す装飾器を返す。`dir` はそのモデルが表示している
@@ -439,6 +477,68 @@ mod tests {
         // 抜ければ、付け直さずに丸も出る。
         state.refresh_colors(&tokens(false), &AppConfig::default());
         assert_eq!(decorate(&state, &item("a.txt")).overlays.len(), 2);
+    }
+
+    /// タグ自身のアイコン色（#1771）は**タグごとに違う**。ここが同じ値を返すようになると、
+    /// キャッシュキーを直しても別タグが同じ絵になる——決定点の段で固定しておく。
+    #[test]
+    fn icon_tint_differs_per_tag_color() {
+        let (state, _store, red, blue) = state_with_tags();
+        let r = state.icon_tint_for_location(&format!("tag://{red}"));
+        let b = state.icon_tint_for_location(&format!("tag://{blue}"));
+        assert_eq!(r, Some(0x00B3_261E), "赤タグ");
+        assert_eq!(b, Some(0x001A_5FB4), "青タグ");
+        assert_ne!(r, b);
+    }
+
+    /// 実効色はテーマで入れ替わる。バッジと同じ表を引くので、ライト固定で焼くと
+    /// ダークで丸とアイコンの色が食い違う。
+    #[test]
+    fn icon_tint_follows_theme() {
+        let (state, _store, red, _blue) = state_with_tags();
+        let loc = format!("tag://{red}");
+        assert_eq!(state.icon_tint_for_location(&loc), Some(0x00B3_261E));
+        state.refresh_colors(&tokens(true), &AppConfig::default());
+        assert_eq!(state.icon_tint_for_location(&loc), Some(0x00FF_8A80));
+    }
+
+    /// ハイコントラストでは色を出さない＝素の値札アイコンのまま（#1317 と同じ判断で、
+    /// 止めるのは独自色だけ。ノードそのものは消さない）。
+    #[test]
+    fn icon_tint_is_none_on_high_contrast() {
+        let (state, _store, red, _blue) = state_with_tags();
+        state.refresh_colors(&hc_tokens(), &AppConfig::default());
+        assert_eq!(state.icon_tint_for_location(&format!("tag://{red}")), None);
+    }
+
+    /// 設定でタグを切ったときも色を出さない。
+    #[test]
+    fn icon_tint_is_none_when_tags_disabled() {
+        let (state, _store, red, _blue) = state_with_tags();
+        let off = AppConfig {
+            tags: Some(TagConfig {
+                enabled: Some(false),
+            }),
+            ..AppConfig::default()
+        };
+        state.refresh_colors(&tokens(false), &off);
+        assert_eq!(state.icon_tint_for_location(&format!("tag://{red}")), None);
+    }
+
+    /// タグのロケーションでない行と、定義に無い ID は色を持たない。**クラウドのブランド
+    /// ロゴを単色に潰さない**ための関門でもある（同じ決定点をセクション見出しの一覧が通る）。
+    #[test]
+    fn icon_tint_is_none_for_unknown_or_non_tag_path() {
+        let (state, _store, _red, _blue) = state_with_tags();
+        for path in [
+            "tag://nosuchtag",
+            "tag://",
+            r"C:\work\a.txt",
+            "cloud://",
+            "gdrive://root",
+        ] {
+            assert_eq!(state.icon_tint_for_location(path), None, "{path}");
+        }
     }
 
     /// 設定 `[tags] enabled = false` は利用者自身のオプトアウトなので、こちらは全部止める。
