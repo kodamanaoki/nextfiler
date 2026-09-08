@@ -1,0 +1,356 @@
+//! ジョブ投入を **UI へ記帳する場所** を数え、合流点を通らない経路が生えていないことを
+//! 固定する（#2018）。
+//!
+//! `with_job_manager_history` の doc コメントは長らく「すべてのファイル操作ジョブはここを
+//! 通す」と書いていたが、実測で偽だった。ジョブ投入を UI へ記帳する 4 行
+//! （`processing_tasks_count += 1` / `pending_op_labels.insert` / `update_status_bar` /
+//! `refresh_active_dialog_label`）は本番に 3 か所あり、後ろ 2 つ（サブツリーのビュー設定
+//! 適用 / Undo・Redo の投入）は同じ後始末を自前で書き写していた。畳まないと、ジョブ一覧
+//! （#2019）から Undo 中とビュー設定適用中だけが消える。
+//!
+//! ここで数える 2 種類の記帳は次の合流点 [`FileOperationController::record_job_submission`]
+//! （`src/presentation/windows/window_state/file_operation_controller/operations.rs`）へ
+//! 集約した:
+//!
+//! - `state.ui.processing_tasks_count` への**加算**
+//! - `state.ui.pending_op_labels.insert(…)`
+//!
+//! # なぜ実際の Rust パーサーを使うか
+//!
+//! `grep` だと doc コメントの中の `processing_tasks_count += 1` まで数えてしまい、逆に
+//! 呼び出しが複数行へ折れた形は取りこぼす。囲っている関数を知る必要もある——「畳まれて
+//! いるか」は**関数の粒度**で決まるからで、`saturating_sub` による減算や
+//! `pending_op_labels.remove` のような似て非なる操作、名前が似ているだけの別フィールドは
+//! 拾ってはいけない。`syn` の AST なら書き方の揺れに依らず両方が同時に取れる
+//! （`tests/transfer_convergence_test.rs` #1916 と同じ判断）。
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use syn::visit::Visit;
+
+/// 検査対象。ジョブ投入の記帳はすべてこの下にある。
+const SRC_DIR: &str = "src";
+
+/// 記帳が集約されているべき唯一の場所。
+const CONVERGENCE_FILE: &str =
+    "src/presentation/windows/window_state/file_operation_controller/operations.rs";
+const CONVERGENCE_FUNCTION: &str = "record_job_submission";
+
+/// 記帳の合流点は 1 つだけであること。
+///
+/// **落ちる条件**: 4 本目の独自投入経路が生えた、または畳みが元へ戻った。
+#[test]
+fn the_submission_bookkeeping_lives_in_exactly_one_function() {
+    let found = collect_bookkeeping();
+    let locations: BTreeSet<(String, String)> = found
+        .into_iter()
+        .map(|entry| (entry.file, entry.function))
+        .collect();
+
+    assert_eq!(
+        locations,
+        BTreeSet::from([(
+            CONVERGENCE_FILE.to_string(),
+            CONVERGENCE_FUNCTION.to_string()
+        )]),
+        "ジョブ投入の記帳（processing_tasks_count の加算 / pending_op_labels.insert）が\n\
+         `FileOperationController::record_job_submission` 以外にある（#2018）。\n\
+         `FileOperationController::record_job_submission` へ寄せること。寄せられない理由が\n\
+         あるならこのテストの一覧へ足し、`record_job_submission` の doc コメントにも理由を\n\
+         書くこと。**畳まないとジョブ一覧（#2019）からその経路のジョブだけが消える**"
+    );
+}
+
+/// **書き方の揺れで見落とさない**ことを、書き方を並べた見本で直に測る（陽性対照）。
+///
+/// これが無いと、上のテストは全ヒットが「対象外」に倒れても緑になる。
+#[test]
+fn the_scan_finds_the_bookkeeping_regardless_of_how_it_is_written() {
+    const SAMPLE: &str = r#"
+        impl C {
+            /// doc コメントの中の `processing_tasks_count += 1` は拾わない。
+            fn one_liner(&mut self) {
+                state.ui.processing_tasks_count += 1;
+            }
+
+            fn compound_form(&mut self) {
+                state.ui.processing_tasks_count = state.ui.processing_tasks_count + 1;
+            }
+
+            fn wrapped_insert(&mut self) {
+                state.ui.pending_op_labels.insert(
+                    id,
+                    label,
+                );
+            }
+
+            fn inside_a_closure(&mut self) {
+                // クロージャの中でも、囲っている**関数**の名前で数える。
+                with_state(|state| {
+                    state.ui.processing_tasks_count += 1;
+                });
+            }
+
+            fn nested_fn(&mut self) {
+                fn inner(state: &mut WindowState) {
+                    state.ui.pending_op_labels.insert(id, label);
+                }
+            }
+
+            fn not_bookkeeping(&mut self) {
+                // 減算は拾わない。
+                state.ui.processing_tasks_count.saturating_sub(1);
+                // remove は insert ではない。
+                state.ui.pending_op_labels.remove(&job_id);
+                // 名前が似ているだけの別フィールド。
+                state.ui.processing_tasks_count_backup += 1;
+            }
+        }
+    "#;
+
+    let found: Vec<String> = parse_bookkeeping(SAMPLE, Path::new("sample.rs"))
+        .into_iter()
+        .map(|entry| format!("{}:{}", entry.function, entry.kind))
+        .collect();
+
+    assert_eq!(
+        found,
+        vec![
+            "compound_form:increment",
+            "inner:insert",
+            "inside_a_closure:increment",
+            "one_liner:increment",
+            "wrapped_insert:insert",
+        ],
+        "1 行・加算の別形・複数行へ折れた insert・クロージャの中・入れ子関数を拾い、\
+         doc コメント・減算・remove・別フィールドは拾わないこと"
+    );
+}
+
+/// 記帳が**実ツリーに実在して 2 件以上**であること（#1663 の「常に真」を作らないための対）。
+///
+/// 上のテストは集合の一致しか見ないので、収集が 1 件も拾えていない状態でも
+/// 「一覧が全部揃わない」という**経路が消えたように見える**赤になりうる。ここが受け持つのは
+/// その切り分けで、見本は通るのに実ツリーから取りこぼしている状態
+/// （`rust_sources` の除外条件やパス正規化が実コードを外した場合）を単独で赤にする。
+#[test]
+fn the_bookkeeping_exists_in_the_real_tree() {
+    let found = collect_bookkeeping();
+    assert!(
+        found.len() >= 2,
+        "記帳（加算 1 件 + insert 1 件）が実ツリーから見つからない: {} 件しか無い",
+        found.len()
+    );
+}
+
+/// 走査が**製品コードだけ**を見ていること。
+///
+/// `file_operation_controller.rs` はファイル末尾に `#[cfg(test)] mod tests` を持ち、その中に
+/// `state.ui.processing_tasks_count = 2;` がある。ファイル単位の除外だけでは足りないので、
+/// `#[cfg(test)]` の付いた `mod` を visitor で降りないようにしている。
+#[test]
+fn the_scan_covers_production_code_only() {
+    let files: BTreeSet<String> = rust_sources(Path::new(SRC_DIR))
+        .into_iter()
+        .map(|p| p.display().to_string().replace('\\', "/"))
+        .collect();
+
+    for included in [
+        "src/presentation/windows/window_state/file_operation_controller.rs",
+        "src/presentation/windows/window_state/undo_controller.rs",
+    ] {
+        assert!(
+            files.contains(included),
+            "製品コードが走査から漏れた: {included}"
+        );
+    }
+    for excluded in [
+        "src/presentation/windows/window_state/transfer_report_controller_tests.rs",
+        "src/application/job_manager_test/folder_sync_tests.rs",
+        "src/domain/virtual_path/tests.rs",
+    ] {
+        assert!(
+            !files.contains(excluded),
+            "`#[cfg(test)]` の別ファイルが走査に入っている: {excluded}"
+        );
+    }
+}
+
+/// 記帳の 1 か所。
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct Bookkeeping {
+    /// リポジトリルートからの相対パス（区切りは `/`）。
+    file: String,
+    /// 囲っている関数の名前。
+    function: String,
+    /// `increment`（`processing_tasks_count` への加算）か `insert`
+    /// （`pending_op_labels.insert`）か。
+    kind: &'static str,
+}
+
+fn collect_bookkeeping() -> Vec<Bookkeeping> {
+    let mut out = Vec::new();
+    for file in rust_sources(Path::new(SRC_DIR)) {
+        let text = fs::read_to_string(&file).expect("ソースを読めること");
+        out.extend(parse_bookkeeping(&text, &file));
+    }
+    out.sort();
+    out
+}
+
+/// `syn` の AST から、記帳の 2 種類を囲っている関数ごとに拾う。
+///
+/// **構文エラーは黙って飛ばさない。** 読めないファイルを skip すると、そのファイルに入った
+/// 新しい投入経路が検査対象から消えたまま緑になる。
+fn parse_bookkeeping(text: &str, file: &Path) -> Vec<Bookkeeping> {
+    let ast = syn::parse_file(text)
+        .unwrap_or_else(|e| panic!("{} を Rust として解析できない: {e}", file.display()));
+    let mut visitor = BookkeepingVisitor {
+        file: file.display().to_string().replace('\\', "/"),
+        stack: Vec::new(),
+        found: Vec::new(),
+    };
+    visitor.visit_file(&ast);
+    visitor.found.sort();
+    visitor.found
+}
+
+struct BookkeepingVisitor {
+    file: String,
+    /// 囲っている関数の名前（入れ子の分だけ積む）。
+    stack: Vec<String>,
+    found: Vec<Bookkeeping>,
+}
+
+impl BookkeepingVisitor {
+    fn in_function<F: FnOnce(&mut Self)>(&mut self, name: String, body: F) {
+        self.stack.push(name);
+        body(self);
+        self.stack.pop();
+    }
+
+    fn note(&mut self, kind: &'static str) {
+        let function = self
+            .stack
+            .last()
+            .cloned()
+            .unwrap_or_else(|| "<関数の外>".into());
+        self.found.push(Bookkeeping {
+            file: self.file.clone(),
+            function,
+            kind,
+        });
+    }
+}
+
+/// 式が `….processing_tasks_count` の形（末尾の field access）であること。
+fn is_processing_tasks_count_field(expr: &syn::Expr) -> bool {
+    field_member_name(expr).as_deref() == Some("processing_tasks_count")
+}
+
+/// 式が `….pending_op_labels` の形（末尾の field access）であること。
+fn is_pending_op_labels_field(expr: &syn::Expr) -> bool {
+    field_member_name(expr).as_deref() == Some("pending_op_labels")
+}
+
+fn field_member_name(expr: &syn::Expr) -> Option<String> {
+    if let syn::Expr::Field(field) = expr
+        && let syn::Member::Named(ident) = &field.member
+    {
+        return Some(ident.to_string());
+    }
+    None
+}
+
+impl<'ast> Visit<'ast> for BookkeepingVisitor {
+    fn visit_item_fn(&mut self, node: &'ast syn::ItemFn) {
+        let name = node.sig.ident.to_string();
+        self.in_function(name, |v| syn::visit::visit_item_fn(v, node));
+    }
+
+    fn visit_impl_item_fn(&mut self, node: &'ast syn::ImplItemFn) {
+        let name = node.sig.ident.to_string();
+        self.in_function(name, |v| syn::visit::visit_impl_item_fn(v, node));
+    }
+
+    /// `#[cfg(test)]` のモジュールは辿らない。テストが直に触るのは当然で、数えると一覧が
+    /// テストの都合で膨らむ。**製品コードの経路だけを縛る。**
+    fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
+        if node.attrs.iter().any(is_cfg_test) {
+            return;
+        }
+        syn::visit::visit_item_mod(self, node);
+    }
+
+    /// `processing_tasks_count += 1` の形（`ExprBinary` の複合代入演算子）。
+    fn visit_expr_binary(&mut self, node: &'ast syn::ExprBinary) {
+        syn::visit::visit_expr_binary(self, node);
+
+        if matches!(node.op, syn::BinOp::AddAssign(_))
+            && is_processing_tasks_count_field(&node.left)
+        {
+            self.note("increment");
+        }
+    }
+
+    /// `processing_tasks_count = processing_tasks_count + 1` の形（加算の別形）。
+    fn visit_expr_assign(&mut self, node: &'ast syn::ExprAssign) {
+        syn::visit::visit_expr_assign(self, node);
+
+        if is_processing_tasks_count_field(&node.left)
+            && let syn::Expr::Binary(rhs) = node.right.as_ref()
+            && matches!(rhs.op, syn::BinOp::Add(_))
+        {
+            self.note("increment");
+        }
+    }
+
+    /// `pending_op_labels.insert(…)` の形。
+    fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
+        syn::visit::visit_expr_method_call(self, node);
+
+        if node.method == "insert" && is_pending_op_labels_field(&node.receiver) {
+            self.note("insert");
+        }
+    }
+}
+
+fn is_cfg_test(attr: &syn::Attribute) -> bool {
+    if !attr.path().is_ident("cfg") {
+        return false;
+    }
+    let mut found = false;
+    let _ = attr.parse_nested_meta(|meta| {
+        found |= meta.path.is_ident("test");
+        Ok(())
+    });
+    found
+}
+
+/// `dir` 配下の**製品コードの** `.rs` を集める。`tests/transfer_convergence_test.rs` と同じ
+/// 3 通りの置き方（`<module>/tests.rs` / `*_tests.rs` / `*_test/` ディレクトリ）を外す。
+fn rust_sources(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let entries = fs::read_dir(dir).unwrap_or_else(|e| panic!("{} を読めない: {e}", dir.display()));
+    for entry in entries {
+        let path = entry.expect("ディレクトリ項目").path();
+        let name = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        if path.is_dir() {
+            if name.ends_with("_test") || name.ends_with("_tests") {
+                continue;
+            }
+            out.extend(rust_sources(&path));
+        } else if path.extension().is_some_and(|e| e == "rs") {
+            if name == "tests.rs" || name.ends_with("_tests.rs") || name.ends_with("_test.rs") {
+                continue;
+            }
+            out.push(path);
+        }
+    }
+    out
+}

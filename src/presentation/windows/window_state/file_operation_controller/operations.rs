@@ -377,10 +377,12 @@ impl FileOperationController {
     /// `with_job_manager_recorded` の一般化版。前向きレコードを `Forward` 固定ではなく任意の
     /// [`JobHistoryContext`] として pending 登録する（#939 の一括変更は「実際に適用できた
     /// subset だけを記録する」ため専用文脈 `ForwardBulkChange` が要る）。
-    /// **すべてのファイル操作ジョブはここを通す。** 投入時にしか分からない材料（操作ラベル・
-    /// 操作元, #1306）をここ 1 箇所で拾うため、同じ後始末を自前で書いた投入経路があると
-    /// 静かに取りこぼす（実際 delete / copy・move / 一括リネームが独自に書いており、#1306 の
-    /// 「ツリーから削除したノードが残る」が再発した）。
+    ///
+    /// 記帳の合流点は [`Self::record_job_submission`]（#2018）。ここが持つのは、そこには
+    /// 寄せられない 2 つの登録——ツリーの親リロード（`pending_parent_reloads`）と履歴文脈
+    /// （`UndoController::register_pending`）——で、どちらも他の投入経路（サブツリーのビュー
+    /// 設定適用・Undo/Redo の巻き戻し）では積まないのが正しい挙動のため、記帳の共通部へは
+    /// 移していない。
     pub(in crate::presentation::windows::window_state) fn with_job_manager_history<F>(
         state: &mut WindowState,
         ctx: Option<JobHistoryContext>,
@@ -408,18 +410,36 @@ impl FileOperationController {
                     .pending_parent_reloads
                     .insert(id, vpath);
             }
-            state.ui.processing_tasks_count += 1;
-            if let Some(label) = label {
-                state.ui.pending_op_labels.insert(id, label);
-            }
             if let Some(ctx) = ctx {
                 UndoController::register_pending(state, id, ctx);
             }
-            StatusUiController::update_status_bar(state);
-            // 表示中ダイアログがあれば、増えた残り件数を反映する。
-            Self::refresh_active_dialog_label(state);
+            Self::record_job_submission(state, id, label);
         }
         job_id
+    }
+
+    /// ジョブ投入を UI へ記帳する**唯一の場所**（#2018）。処理中カウント・操作ラベル・
+    /// ステータスバー・進捗ダイアログの残り件数表示という、投入経路によらず共通の後始末を
+    /// ここへ集める。ここが 1 本であることは `tests/job_bookkeeping_convergence_test.rs` が
+    /// 縛る。
+    ///
+    /// 畳んだ理由は #1306 の再来を避けるため。この 4 行は元々 3 つの投入経路
+    /// （[`Self::with_job_manager_history`] / `start_apply_view_props` /
+    /// `UndoController::finish_submit`）がそれぞれ独立に書き写しており、後ろ 2 つはジョブ
+    /// 一覧（#2019）が読む記帳から漏れていた。各経路に固有の登録（親リロード・履歴文脈・
+    /// サブツリー適用の収集先・Undo の pending）はここへは寄せず、呼び出し元にそれぞれ残す。
+    pub(in crate::presentation::windows::window_state) fn record_job_submission(
+        state: &mut WindowState,
+        id: crate::application::job_manager::JobId,
+        label: Option<String>,
+    ) {
+        state.ui.processing_tasks_count += 1;
+        if let Some(label) = label {
+            state.ui.pending_op_labels.insert(id, label);
+        }
+        StatusUiController::update_status_bar(state);
+        // 表示中ダイアログがあれば、増えた残り件数を反映する。
+        Self::refresh_active_dialog_label(state);
     }
 
     /// move の Undo の戻し先となる「コピー元ディレクトリ」を、現在の選択経路から決める（#542）。

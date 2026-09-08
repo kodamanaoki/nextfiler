@@ -20,7 +20,6 @@ use crate::domain::FileSystem;
 use crate::domain::file_system::{FileTimestamps, TransferSource, is_same_filesystem};
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::windows::window_state::FocusedPane;
-use crate::presentation::windows::window_state::StatusUiController;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -1872,11 +1871,12 @@ impl UndoController {
         label: String,
     ) {
         if let Some(id) = job_id {
-            state.ui.processing_tasks_count += 1;
-            state.ui.pending_op_labels.insert(id, label);
             state.ui.undo.pending.insert(id, ctx);
-            StatusUiController::update_status_bar(state);
-            crate::presentation::windows::window_state::FileOperationController::refresh_active_dialog_label(state);
+            crate::presentation::windows::window_state::FileOperationController::record_job_submission(
+                state,
+                id,
+                Some(label),
+            );
         }
     }
 }

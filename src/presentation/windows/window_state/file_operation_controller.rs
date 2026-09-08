@@ -475,16 +475,11 @@ impl FileOperationController {
             .as_ref()
             .and_then(|jm| jm.request_apply_view_props(fs, current, collected_for_job));
         if let Some(id) = job_id {
-            state.ui.processing_tasks_count += 1;
-            if let Some(label) = label {
-                state.ui.pending_op_labels.insert(id, label);
-            }
             state
                 .ui
                 .pending_apply_view_props
                 .insert(id, (collected, snapshot));
-            StatusUiController::update_status_bar(state);
-            Self::refresh_active_dialog_label(state);
+            Self::record_job_submission(state, id, label);
         }
     }
 
