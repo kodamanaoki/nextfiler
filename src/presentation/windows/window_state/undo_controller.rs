@@ -11,6 +11,7 @@
 //! クラウド FS は本 Issue ではスコープ外のため、可逆性をごみ箱能力
 //! (`ShellActionFileSystem`) の有無で判定し、ローカル FS のみ Undo 可能にする。
 
+use super::OpLabel;
 use super::WindowState;
 use crate::application::batch_rename::BatchRenameUndo;
 use crate::application::job_manager::file_op;
@@ -1736,7 +1737,7 @@ impl UndoController {
             state,
             job_id,
             JobHistoryContext::Undo(entry),
-            crate::fl!("progress-operation-undo"),
+            OpLabel::new(crate::fl!("progress-operation-undo")),
         );
     }
 
@@ -1851,7 +1852,7 @@ impl UndoController {
             state,
             job_id,
             JobHistoryContext::Redo(entry),
-            crate::fl!("progress-operation-redo"),
+            OpLabel::new(crate::fl!("progress-operation-redo")),
         );
     }
 
@@ -1868,7 +1869,7 @@ impl UndoController {
         state: &mut WindowState,
         job_id: Option<JobId>,
         ctx: JobHistoryContext,
-        label: String,
+        label: OpLabel,
     ) {
         if let Some(id) = job_id {
             state.ui.undo.pending.insert(id, ctx);

@@ -467,7 +467,9 @@ impl FileOperationController {
         // 収集先を走査ワーカーと共有し、投入時に採番された JobId へスナップショットとともに
         // 紐付ける（完了通知でこのエントリを引いて config へ一括適用する）。
         let collected = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
-        let label = Some(crate::fl!("progress-operation-apply-viewprops"));
+        let label = Some(super::OpLabel::new(crate::fl!(
+            "progress-operation-apply-viewprops"
+        )));
         let collected_for_job = collected.clone();
         let job_id = state
             .services
@@ -598,7 +600,7 @@ impl FileOperationController {
             .ui
             .pending_op_labels
             .get(&job_id)
-            .cloned()
+            .map(|label| label.operation.clone())
             .unwrap_or_default();
         let remaining = state.ui.processing_tasks_count.saturating_sub(1);
         if remaining > 0 {
@@ -4872,6 +4874,36 @@ mod tests {
             FileOperationController::drop_effect_at(&mut state, target, false, false),
             None,
             "凍結が無ければ遷移後の選択を読む（＝本 Issue で塞いだ穴）"
+        );
+    }
+
+    /// 進捗ダイアログの操作ラベルは動詞だけ（#2018）。対象の要約（`target`）は
+    /// 高さ 20px の単一行 STATIC に収まらないため、`build_operation_label` は
+    /// `pending_op_labels` から `operation` だけを取り出す。
+    ///
+    /// **落ちる条件**: 対象の要約を進捗ダイアログへ流してしまう実装。
+    #[test]
+    fn the_progress_dialog_label_shows_the_verb_without_the_target() {
+        let (mut state, _dialog, _fs) = setup_test_state();
+        let job_id = crate::application::job_manager::JobId::from_raw(1);
+        state.ui.pending_op_labels.insert(
+            job_id,
+            crate::presentation::windows::window_state::OpLabel::new(crate::fl!(
+                "progress-operation-copy"
+            ))
+            .with_target("report.txt ほか 3 件 → D:\\backup".to_string()),
+        );
+
+        let label = FileOperationController::build_operation_label(&state, job_id);
+
+        assert!(
+            !label.contains("D:\\backup") && !label.contains("report.txt"),
+            "進捗ダイアログの操作ラベルに対象の要約が混ざってはいけない: {label:?}"
+        );
+        assert_eq!(
+            label,
+            crate::fl!("progress-operation-copy"),
+            "残り件数が無ければ動詞そのものになる"
         );
     }
 }

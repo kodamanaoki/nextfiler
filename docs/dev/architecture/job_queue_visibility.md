@@ -14,29 +14,38 @@ Issue 本文の「Exclusive レーンのキューで順番待ちしているジ�
 
 | 論点 | 実測 |
 | --- | --- |
-| 待機ジョブの列挙 | **状態は取れるが API が無い。** `submit()` は投入時点で registry へ `Queued` を入れ、`run_job` が走り始めて初めて `Running` に変えるので、「いま待っている `JobId` の集合」は今日の registry に**ある**。無いのは列挙 API と、下記の記述メタデータ |
+| 待機ジョブの列挙 | **起票時は状態は取れるが API が無かった。** `submit()` は投入時点で registry へ `Queued` を入れ、`run_job` が走り始めて初めて `Running` に変えるので、「いま待っている `JobId` の集合」は当時の registry にも**あった**。無かったのは列挙 API と記述メタデータで、**どちらも #2018 で入れた**（`JobEntry` / `JobManager::list_jobs()`） |
 | 待機ジョブの**順序** | **取れない。** Exclusive レーンは `crossbeam_channel::unbounded()` で、待機中のジョブ本体は channel の中にある（`JobManager::sender`）。channel は覗くことも要素を抜くこともできない（件数だけは `Sender::len()` で取れる）。**並べ替えを見送る理由はここ**であって、列挙ができない理由ではない |
 | 待機ジョブのキャンセル | **既にできる。** `submit()` は投入時点でトークンを登録し、`run_job` は `execute()` の前にトークンを見て、立っていれば実行せず `Cancelled` として完了通知を出す。**欠けているのは JobId を名指しする UI だけ**である |
-| registry の中身 | `HashMap<JobId, JobStatus>` で `JobStatus` は `Queued` / `Running` の 2 値のみ。**何のジョブで何を対象にしているかを持たない。** 列挙 API も無く、`job_status()` の本番利用者は存在しない（読者はテストのみ。#450 で確定した事実） |
-| UI 側が持っている材料 | `WindowState.ui.pending_op_labels: HashMap<JobId, String>` が投入済みジョブごとの操作ラベルを持つ。ただし中身は `progress-operation-copy`（「コピー中...」）のような**汎用文言だけで対象名を含まない**——2 本のコピーが並んでも見分けられない |
-| ラベルの網羅 | `current_op_label` を立てる箇所は本番 18 か所。`CreateDir` / `CreateFile` / 単体 `Rename` / `CreateFromTemplate` / `Compress` / **書庫まるごとの `Extract`** / `Split` / `Join` / `RestoreAllItems`（#1326 のごみ箱を空にする側）には無く、`build_operation_label` の `unwrap_or_default()` で**空文字**になる。`op-extract-title` を立てているのは書庫内の項目を取り出す転送側（`open_partial_extract`）だけで、`EXTRACT_ITEMS` ジョブの投入経路には無い——**一覧で最も見たい行がいちばん長く空になる**。なお選択項目の復元（`handle_restore_items`）はジョブを起こさず UI スレッドで同期実行するので、そもそも一覧に載らない |
+| registry の中身 | 起票時は `HashMap<JobId, JobStatus>` で、状態の 2 値しか持たなかった（**何のジョブで何を対象にしているかを持たない**）。**#2018 で `JobEntry`（状態 / レーン / `op_type` / 投入時刻）へ広げ、`list_jobs()` を生やした。** `job_status()` の本番利用者が存在しない（読者はテストのみ）のは #450 のまま |
+| UI 側が持っている材料 | 起票時は `WindowState.ui.pending_op_labels: HashMap<JobId, String>` が**汎用文言だけ**を持ち、2 本のコピーが並んでも見分けられなかった。**#2018 で `OpLabel { operation, target }` へ分けた**（`presentation/windows/window_state/op_label.rs`）。`target` は「`report.txt` ほか 3 件 → `D:\backup`」の形で、動詞ごとの合流点（転送 / 削除 / 単体リネーム / 一括リネーム / 複製）が投入時に組む |
+| ラベルの網羅 | 起票時は `current_op_label` を立てる箇所が本番 18 か所で、`CreateDir` / `CreateFile` / 単体 `Rename` / `CreateFromTemplate` / `Compress` / **書庫まるごとの `Extract`** / `Split` / `Join` / `RestoreAllItems`（#1326 のごみ箱を空にする側）には無く、`build_operation_label` の `unwrap_or_default()` で**空文字**になっていた。**#2018 でこの 9 経路へ動詞を足して 27 か所にし、`tests/job_bookkeeping_convergence_test.rs` が集合として固定している**（新しい投入経路をラベル無しで足すと赤くなる）。なお選択項目の復元（`handle_restore_items`）はジョブを起こさず UI スレッドで同期実行するので、そもそも一覧に載らない |
 | 完了ジョブの履歴 | **無い。** registry は完了通知の直前にエントリを消す（#450。実行中追跡専用という設計判断）。通知履歴（#1411）は `ToastManager::show()` を通ったものだけを控える。**成功した完了はトーストを出さないので載らない。失敗は深刻度が `Notice` / `Recoverable` のときだけトーストとして載る**（`ErrorPresenter::routes_to_toast`。分割・結合の失敗や `AlreadyExists` / `Unsupported` が該当）が、`JobId` を持たず何を対象にした操作かも分からない |
 
-### 記帳の合流点は 1 つではなく 3 つ
+### 記帳の合流点は 1 つではなく 3 つだった（#2018 で畳んだ）
 
-`with_job_manager_history` の doc コメントは「**すべてのファイル操作ジョブはここを通す**」と書いているが、
-これは実測で偽である。`processing_tasks_count += 1`（＝投入を数える行）を数えると 3 か所ある。
+`with_job_manager_history` の doc コメントは「**すべてのファイル操作ジョブはここを通す**」と書いていたが、
+これは実測で偽だった。`processing_tasks_count += 1`（＝投入を数える行）を数えると 3 か所あった。
 
 | 場所 | 通る操作 | `pending_parent_reloads` |
 | --- | --- | --- |
 | `FileOperationController::with_job_manager_history` | 通常のファイル操作全般 | 積む |
-| `FileOperationController::apply_view_props_to_subtree` | ビュー設定のサブツリー適用（#485） | **積まない** |
+| `FileOperationController::start_apply_view_props` | ビュー設定のサブツリー適用（#485） | **積まない** |
 | `UndoController::finish_submit` | Undo / Redo の実行（#541） | **積まない** |
 
-後ろ 2 つは同じ後始末（カウント・ラベル・ステータスバー更新・ダイアログのラベル再構成）を自前で書き写している。
+後ろ 2 つは同じ後始末（カウント・ラベル・ステータスバー更新・ダイアログのラベル再構成）を自前で書き写していた。
 **ジョブ一覧はこの 3 か所すべてから材料を受け取れないと、Undo 中とビュー設定適用中だけ一覧から消える**ので、
-記述子を足す前にここを 1 本へ畳む必要がある。これは #1306 が一度踏んだ形（独自に書いた投入経路が
+記述子を足す前にここを 1 本へ畳んだ。これは #1306 が一度踏んだ形（独自に書いた投入経路が
 静かに取りこぼす）の再来で、doc コメントだけが「合流点は 1 つ」を守っていた。
+
+**現在の合流点は `FileOperationController::record_job_submission` の 1 つ**で、3 経路はどれもここを呼ぶ。
+経路に固有の登録（親リロード / 履歴文脈 / サブツリー適用の収集先 / Undo の pending）は呼び出し元に残して
+ある——後ろ 2 つが積まないのが正しい挙動なので、共通部へ寄せてはいけない。
+
+**唯一であることは doc ではなく検査が守る。** `tests/job_bookkeeping_convergence_test.rs` が `syn` の AST で
+`processing_tasks_count` への加算と `pending_op_labels.insert` を数え、`record_job_submission` 以外に
+現れたら赤くする。走査が全件「対象外」に倒れても緑にならないよう、書き方を並べた見本（陽性対照）と
+実ツリーからの収集件数の下限を対で置いてある。
 
 ### 「残り N 件」はレーンを跨いで数えている
 
@@ -104,16 +113,27 @@ DOpus Jobs Bar #1338 / Files #1341）で広く集まっているので、採否�
 
 一覧に出す 1 行は 2 種類の材料でできている。置き場所を分ける。
 
+**この節は #2018 で実装済み。** 置き場所の判断は次のとおりで、そのまま入っている。
+
 | 材料 | 持ち主 | 理由 |
 | --- | --- | --- |
-| `JobId` / `JobStatus` / `JobLane` / `op_type` / 投入時刻 | **`JobManager`**（registry を拡張し `list_jobs()` を生やす） | **待機中か実行中かを知っているのは JobManager だけ。** UI 側の `processing_tasks_count` はレーンも状態も区別しない |
-| 表示文言（「コピー中: `report.txt` ほか 3 件 → `D:\backup`」） | **UI 側**（`pending_op_labels` を対象の要約込みへ拡張） | application 層に i18n（`fl!`）を持ち込まない。対象の要約は投入時にしか分からない材料で、`current_op_label` と同じ性質を持つ |
+| `JobId` / `JobStatus` / `JobLane` / `op_type` / 投入時刻 | **`JobManager`**（registry の値を `JobEntry` へ広げ `list_jobs()` を生やした） | **待機中か実行中かを知っているのは JobManager だけ。** UI 側の `processing_tasks_count` はレーンも状態も区別しない |
+| 表示文言（「コピー中: `report.txt` ほか 3 件 → `D:\backup`」） | **UI 側**（`OpLabel { operation, target }`。`op_label.rs`） | application 層に i18n（`fl!`）を持ち込まない。対象の要約は投入時にしか分からない材料で、`current_op_label` と同じ性質を持つ |
 
-`JobManager` 側へ表示文字列を持たせる案は採らない。`op_type` は既に `define_file_ops!` が単一ソースとして
+`JobManager` 側へ表示文字列を持たせる案は採らなかった。`op_type` は既に `define_file_ops!` が単一ソースとして
 宣言しており（`CompletionRoute` と同じ入力）、UI は `op_type` から文言を引ける。
 逆に UI 側だけで完結させる案も採らない——待機中と実行中を区別できないので、一覧の主目的が満たせない。
 
-前提として、「記帳の合流点は 1 つではなく 3 つ」で述べた 3 か所を 1 本へ畳む必要がある。
+**対象の要約は動詞ごとの合流点で組む。** `submit_confirmed_transfer` / `submit_delete` /
+`submit_single_rename` / `submit_batch_rename` / `submit_duplicate` の 5 か所で、既に立っているラベルへ
+後から `target` を足す形にしてある（タグ追従 #1319 が使っているのと同じ合流点）。動詞を立てる 27 か所
+それぞれに配らないのは、`(sources, dest)` を持っているのが合流点の側だから。名前は必ず
+`display_safe` を通す（#1987。`fl!` は `set_use_isolating(false)` なので、名前に残った `U+202E` が
+続く宛先パスの並びまで反転させる）。
+
+**進捗ダイアログには `target` を出さない。** 操作ラベルは高さ 20px の単一行 STATIC
+（`file_progress_dialog.rs` の `OPERATION_LABEL_H`）で、長い要約を流すと切れる。`build_operation_label` は
+`operation` ＋ 残り件数だけを組む。`target` を読むのは #2019 の一覧。
 
 ## #1475 の結論: 実行モデルは今は触らず、順序とキーを決める
 
@@ -292,7 +312,7 @@ seek penalty 自体は `DeviceIoControl` の `IOCTL_STORAGE_QUERY_PROPERTY` に
 
 | Issue | 内容 | 前提 |
 | --- | --- | --- |
-| #2018 | ジョブ記述子と `list_jobs()`（`JobManager` 側の土台）＋ 記帳 3 か所を 1 本へ畳む | — |
+| #2018 | ジョブ記述子と `list_jobs()`（`JobManager` 側の土台）＋ 記帳 3 か所を 1 本へ畳む（**完了**） | — |
 | #2019 | ジョブ一覧 UI（モードレス・実行中/待機中の表示・個別キャンセル） | #2018 |
 | #2020 | 完了ジョブのセッション内履歴（結果とエラーの見返し） | #2019 |
 | #2021 | 複数同時進捗の器（進捗ダイアログ 1 枚固定の解消） | #2019 |

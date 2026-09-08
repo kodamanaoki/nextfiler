@@ -177,6 +177,202 @@ fn the_scan_covers_production_code_only() {
     }
 }
 
+/// ジョブ投入経路は動詞ラベル（`state.ui.current_op_label = Some(…)`）を立てること（#2018）。
+///
+/// 立てないと進捗ダイアログの操作ラベルが**空文字**になる（`build_operation_label` は
+/// `pending_op_labels` に無ければ空文字へ落ちる）。ここで数えるのは「新しく動詞を立てる」
+/// 代入だけで、降ろしたラベルの立て直し（`= op_label;` のような変数代入）や消費
+/// （`.take()`）は対象外——右辺が `Some(…)` の**呼び出し**である形に絞って見分ける。
+#[test]
+fn every_job_submission_path_sets_an_operation_label() {
+    const OPERATIONS: &str =
+        "src/presentation/windows/window_state/file_operation_controller/operations.rs";
+    const FILE_OPS_PROPERTIES: &str =
+        "src/presentation/windows/window_state/file_ops_properties.rs";
+    const FILE_VERIFY: &str = "src/presentation/windows/window_state/file_verify_controller.rs";
+    const FOLDER_SYNC: &str = "src/presentation/windows/window_state/folder_sync_controller.rs";
+    const DUPLICATE_FINDER: &str =
+        "src/presentation/windows/window_state/duplicate_finder_controller.rs";
+
+    let found = collect_operation_label_assignments();
+    let locations: BTreeSet<(String, String)> = found.into_iter().collect();
+
+    let expected: BTreeSet<(String, String)> = [
+        (OPERATIONS, "move_into_created_dir"),
+        (OPERATIONS, "submit_confirmed_delete"),
+        (OPERATIONS, "open_batch_rename_dialog"),
+        (OPERATIONS, "submit_resolved_transfer"),
+        (OPERATIONS, "handle_internal_drop"),
+        (OPERATIONS, "submit_shortcuts"),
+        (OPERATIONS, "handle_external_drop"),
+        (OPERATIONS, "submit_clipboard_paste"),
+        (OPERATIONS, "submit_virtual_move_delete"),
+        (OPERATIONS, "open_transfer_to_registered_folder"),
+        (OPERATIONS, "submit_duplicate"),
+        (OPERATIONS, "open_partial_extract"),
+        // #2018 で新設した 9 経路。
+        (OPERATIONS, "open_create_dir"),
+        (OPERATIONS, "handle_create_file"),
+        (OPERATIONS, "handle_create_from_template"),
+        (OPERATIONS, "submit_single_rename"),
+        (OPERATIONS, "submit_compress"),
+        (OPERATIONS, "open_whole_archive_extract"),
+        (OPERATIONS, "open_split_dialog"),
+        (OPERATIONS, "open_join_dialog"),
+        (OPERATIONS, "handle_restore_all_items"),
+        (FILE_OPS_PROPERTIES, "open_attribute_change"),
+        (FILE_OPS_PROPERTIES, "submit_timestamp_change"),
+        (FILE_VERIFY, "start"),
+        (FOLDER_SYNC, "start"),
+        (FOLDER_SYNC, "open_preview"),
+        (DUPLICATE_FINDER, "start"),
+    ]
+    .into_iter()
+    .map(|(file, function)| (file.to_string(), function.to_string()))
+    .collect();
+
+    assert_eq!(
+        locations, expected,
+        "ジョブ投入経路を足したら、進捗ダイアログと（#2019 の）ジョブ一覧に出す動詞ラベルも\n\
+         一緒に立てること。立てないと進捗ダイアログの操作ラベルが空文字になる（#2018）。"
+    );
+}
+
+/// **書き方の揺れで見落とさない**ことを、書き方を並べた見本で直に測る（陽性対照）。
+///
+/// 単純な `Some(...)` 代入と三項の `Some(if ... else ...)` は拾い、降ろしたラベルの
+/// 立て直し（変数代入）と `take()` による消費は拾わないこと。
+#[test]
+fn the_label_scan_finds_assignments_regardless_of_how_they_are_written() {
+    const SAMPLE: &str = r#"
+        impl C {
+            fn sets_a_plain_label(&mut self) {
+                state.ui.current_op_label = Some(crate::fl!("progress-operation-copy"));
+            }
+
+            fn sets_a_ternary_label(&mut self) {
+                state.ui.current_op_label = Some(if is_move {
+                    crate::fl!("progress-operation-move")
+                } else {
+                    crate::fl!("progress-operation-copy")
+                });
+            }
+
+            fn restores_a_lowered_label(&mut self) {
+                // 降ろしたラベルの立て直しは「新しく立てる」ではないので拾わない。
+                state.ui.current_op_label = op_label;
+            }
+
+            fn consumes_the_label(&mut self) {
+                // take() は消費であって設定ではない。
+                let _ = state.ui.current_op_label.take();
+            }
+        }
+    "#;
+
+    let found: Vec<String> = parse_operation_label_assignments(SAMPLE, Path::new("sample.rs"))
+        .into_iter()
+        .map(|(_, function)| function)
+        .collect();
+
+    assert_eq!(
+        found,
+        vec![
+            "sets_a_plain_label".to_string(),
+            "sets_a_ternary_label".to_string(),
+        ],
+        "単純な `Some(...)` 代入と三項の `Some(if ... )` は拾い、ラベルの立て直し（変数代入）と\
+         `take()` による消費は拾わないこと"
+    );
+}
+
+/// `state.ui.current_op_label = Some(…)` を囲っている関数ごとに集める（file, function）。
+fn collect_operation_label_assignments() -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for file in rust_sources(Path::new(SRC_DIR)) {
+        let text = fs::read_to_string(&file).expect("ソースを読めること");
+        out.extend(parse_operation_label_assignments(&text, &file));
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+fn parse_operation_label_assignments(text: &str, file: &Path) -> Vec<(String, String)> {
+    let ast = syn::parse_file(text)
+        .unwrap_or_else(|e| panic!("{} を Rust として解析できない: {e}", file.display()));
+    let mut visitor = LabelAssignmentVisitor {
+        file: file.display().to_string().replace('\\', "/"),
+        stack: Vec::new(),
+        found: Vec::new(),
+    };
+    visitor.visit_file(&ast);
+    visitor.found.sort();
+    visitor.found.dedup();
+    visitor.found
+}
+
+struct LabelAssignmentVisitor {
+    file: String,
+    /// 囲っている関数の名前（入れ子の分だけ積む）。
+    stack: Vec<String>,
+    found: Vec<(String, String)>,
+}
+
+impl LabelAssignmentVisitor {
+    fn in_function<F: FnOnce(&mut Self)>(&mut self, name: String, body: F) {
+        self.stack.push(name);
+        body(self);
+        self.stack.pop();
+    }
+}
+
+/// 式が `Some(…)` の**呼び出し**であること。`.take()`（消費）や、降ろしたラベルの立て直し
+/// `= op_label;`（単純な変数代入）と区別するための条件。
+fn is_some_call(expr: &syn::Expr) -> bool {
+    if let syn::Expr::Call(call) = expr
+        && let syn::Expr::Path(path) = call.func.as_ref()
+    {
+        return path.path.is_ident("Some");
+    }
+    false
+}
+
+impl<'ast> Visit<'ast> for LabelAssignmentVisitor {
+    fn visit_item_fn(&mut self, node: &'ast syn::ItemFn) {
+        let name = node.sig.ident.to_string();
+        self.in_function(name, |v| syn::visit::visit_item_fn(v, node));
+    }
+
+    fn visit_impl_item_fn(&mut self, node: &'ast syn::ImplItemFn) {
+        let name = node.sig.ident.to_string();
+        self.in_function(name, |v| syn::visit::visit_impl_item_fn(v, node));
+    }
+
+    /// `#[cfg(test)]` のモジュールは辿らない（`BookkeepingVisitor` と同じ理由）。
+    fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
+        if node.attrs.iter().any(is_cfg_test) {
+            return;
+        }
+        syn::visit::visit_item_mod(self, node);
+    }
+
+    fn visit_expr_assign(&mut self, node: &'ast syn::ExprAssign) {
+        syn::visit::visit_expr_assign(self, node);
+
+        if field_member_name(&node.left).as_deref() == Some("current_op_label")
+            && is_some_call(&node.right)
+        {
+            let function = self
+                .stack
+                .last()
+                .cloned()
+                .unwrap_or_else(|| "<関数の外>".into());
+            self.found.push((self.file.clone(), function));
+        }
+    }
+}
+
 /// 記帳の 1 か所。
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct Bookkeeping {

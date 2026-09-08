@@ -13,7 +13,7 @@
 //!
 //! [`on_hash_complete`]: FileVerifyController::on_hash_complete
 
-use super::{FileOperationController, WindowState, popup_host};
+use super::{FileOperationController, OpLabel, WindowState, popup_host};
 use crate::application::file_hash::{FileHashEntry, HashAlgorithm, HashTarget};
 use crate::application::file_signature::SignatureVerifier;
 use crate::domain::FileSystem;
@@ -67,7 +67,7 @@ impl FileVerifyController {
         };
         let collected = pending.collected.clone();
 
-        state.ui.current_op_label = Some(crate::fl!("progress-operation-hash-files"));
+        state.ui.current_op_label = Some(OpLabel::new(crate::fl!("progress-operation-hash-files")));
         let mut submitted = None;
         FileOperationController::with_job_manager_history(state, None, |jm| {
             let id = jm.request_file_hashes(

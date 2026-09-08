@@ -11,7 +11,7 @@
 //!
 //! [`on_scan_complete`]: DuplicateFinderController::on_scan_complete
 
-use super::{FileOperationController, WindowState, popup_host};
+use super::{FileOperationController, OpLabel, WindowState, popup_host};
 use crate::application::duplicate_finder::DuplicateScan;
 use crate::domain::FileSystem;
 use crate::domain::file_system::FileType;
@@ -50,7 +50,9 @@ impl DuplicateFinderController {
         let collected = pending.collected.clone();
         let root_path = root.to_fs_path();
 
-        state.ui.current_op_label = Some(crate::fl!("progress-operation-find-duplicates"));
+        state.ui.current_op_label = Some(OpLabel::new(crate::fl!(
+            "progress-operation-find-duplicates"
+        )));
         // 採番された JobId に `pending` を紐付ける必要があるため、投入したものをクロージャの
         // 外へ持ち出す。Undo 文脈は登録しない（走査は何も変えない。削除の Undo はこの後の
         // 削除ジョブ側が登録する）。

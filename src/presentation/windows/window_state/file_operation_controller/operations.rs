@@ -21,8 +21,10 @@ use crate::presentation::windows::main_window::app_message::{
     AppMessage, ModalDialogKind, post_app_message,
 };
 use crate::presentation::windows::window_state::FocusedPane;
+use crate::presentation::windows::window_state::OpLabel;
 use crate::presentation::windows::window_state::PendingInlineEdit;
 use crate::presentation::windows::window_state::layout_controller::LayoutController;
+use crate::presentation::windows::window_state::op_label::summarize_targets;
 use crate::presentation::windows::window_state::popup_host;
 use crate::presentation::windows::window_state::state::{
     FrozenDragSource, PendingEnterCreatedDir, PendingMoveIntoNewDir, PendingPasteMove,
@@ -161,7 +163,7 @@ pub struct TransferConfirmRequest {
     /// 投入時に立て直す進捗ラベル（「コピー」「移動」）。投函の前に降ろしておく——
     /// `current_op_label` を消費するのは `with_job_manager_history` の `take()` だけなので、
     /// 残したままだと次に投入されたラベルを持たないジョブが「コピー」と名乗る。
-    pub(super) op_label: Option<String>,
+    pub(super) op_label: Option<OpLabel>,
     /// 貼り付けの後始末（#873 / #874）。**確認を跨いで連れていく**——投函した時点で `JobId`
     /// はまだ無く、呼び出し元は控えを積めないため（#1957）。
     pub(super) paste_follow_up: PasteFollowUp,
@@ -431,7 +433,7 @@ impl FileOperationController {
     pub(in crate::presentation::windows::window_state) fn record_job_submission(
         state: &mut WindowState,
         id: crate::application::job_manager::JobId,
-        label: Option<String>,
+        label: Option<OpLabel>,
     ) {
         state.ui.processing_tasks_count += 1;
         if let Some(label) = label {
@@ -691,6 +693,15 @@ impl FileOperationController {
         policy: super::TransferPolicy,
         mut paste_follow_up: PasteFollowUp,
     ) -> Option<crate::application::job_manager::JobId> {
+        // 対象の要約（#2018）。動詞ごとの合流点はここ 1 か所——転送を投入する経路は
+        // `submit_transfer_with_policy` の先頭コメントが数える複数本あるが、確認を挟む/
+        // 挟まないに関わらずすべてここで合流する。宛先は `address_bar_path()`
+        // （[`Self::transfer_confirm_text`] と同じ規約。`fs_boundary_path()` は ID ベースの
+        // クラウドで裸の ID になり利用者には読めない）。
+        if let Some(label) = state.ui.current_op_label.as_mut() {
+            let names: Vec<String> = sources.iter().map(|s| s.name.clone()).collect();
+            label.target = Some(summarize_targets(&names, Some(&dest.address_bar_path())));
+        }
         let target_dir = dest.fs_boundary_path();
         // 完了時の一覧（#1904）で使う素性を控える。**完了通知は「どこへ向かう転送だったか」を
         // 運ばない**ので、再投入に要る材料はここでしか採れない。
@@ -934,6 +945,13 @@ impl FileOperationController {
         window: HWND,
         permanent: bool,
     ) {
+        // 対象の要約（#2018）。動詞ごとの合流点はここ 1 か所——恒久削除・ごみ箱送りの
+        // どちらも、ツリー由来の仮想 move の出所削除（`submit_virtual_move_delete`）も、
+        // ここへ合流する。
+        if let Some(label) = state.ui.current_op_label.as_mut() {
+            let names: Vec<String> = sources.iter().map(|s| s.name.clone()).collect();
+            label.target = Some(summarize_targets(&names, None));
+        }
         // 対象 FS も paths/names も、**ジョブへ渡すのと同じ項目列**から導く（#1757）。
         let pending =
             crate::presentation::windows::window_state::undo_controller::PendingDelete::from_sources(
@@ -1278,6 +1296,10 @@ impl FileOperationController {
         let current_path = current.fs_boundary_path();
         let record = Self::create_dir_record(active_fs.clone(), &current_path, &new_name);
         let (parent, name) = (current_path.clone(), new_name.clone());
+        state.ui.current_op_label = Some(
+            OpLabel::new(crate::fl!("progress-operation-create-dir"))
+                .with_target(summarize_targets(std::slice::from_ref(&new_name), None)),
+        );
         let job_id =
             Self::with_job_manager_history(state, Some(JobHistoryContext::Forward(record)), |fs| {
                 fs.request_create_dir(parent, name, active_fs, Some(window.into()))
@@ -1433,7 +1455,7 @@ impl FileOperationController {
         let dest = pending
             .parent
             .child_for_listing_item(&created.to_string_lossy(), &pending.name);
-        state.ui.current_op_label = Some(crate::fl!("progress-operation-move"));
+        state.ui.current_op_label = Some(OpLabel::new(crate::fl!("progress-operation-move")));
         Self::submit_transfer(
             state,
             true,
@@ -1507,6 +1529,10 @@ impl FileOperationController {
             parent: current_path.clone(),
             base_name: NEW_FILE_BASE_NAME.to_string(),
         };
+        // 対象名は投入後にジョブが採番する（衝突を避けて `(2)` 等へ送る）ので、ここでは
+        // 動詞だけ立てる。
+        state.ui.current_op_label =
+            Some(OpLabel::new(crate::fl!("progress-operation-create-file")));
         Self::with_job_manager_history(
             state,
             Some(JobHistoryContext::ForwardCreateFile(pending)),
@@ -1561,6 +1587,10 @@ impl FileOperationController {
             &created,
             &name,
             &template,
+        );
+        state.ui.current_op_label = Some(
+            OpLabel::new(crate::fl!("progress-operation-create-from-template"))
+                .with_target(summarize_targets(std::slice::from_ref(&name), None)),
         );
         Self::with_job_manager_recorded(state, Some(record), |jm| {
             jm.request_create_from_template(template, created)
@@ -2065,11 +2095,11 @@ impl FileOperationController {
         window: HWND,
         permanent: bool,
     ) {
-        state.ui.current_op_label = Some(if permanent {
+        state.ui.current_op_label = Some(OpLabel::new(if permanent {
             crate::fl!("progress-operation-delete-permanent")
         } else {
             crate::fl!("progress-operation-delete")
-        });
+        }));
         // Delete の Undo（#563）。完了時にごみ箱内パスの捕捉結果と突き合わせて Delete レコードを
         // 確定するため、投入時は元 paths/names を `ForwardDelete` 文脈として登録する。
         // 恒久削除（#862）は復元できないため `submit_delete` 側で文脈を登録しないが、完了時に
@@ -2441,6 +2471,10 @@ impl FileOperationController {
             return false;
         }
         let new_name = new_name_trimmed.to_string();
+        state.ui.current_op_label = Some(
+            OpLabel::new(crate::fl!("progress-operation-rename"))
+                .with_target(summarize_targets(std::slice::from_ref(&current_name), None)),
+        );
         // #1049: 完了後の再列挙でカーソルを**改名後の名前**へ合わせる。リネームは並び順も変える
         // ため index 復帰では別のファイルを指してしまう。新しい名前を知っているのはこの投入時点
         // だけ（完了時の一覧はまだ旧名を表示している）なので、対象ペインのタブへ持ち越す。
@@ -2603,7 +2637,8 @@ impl FileOperationController {
         };
         // タグ追従（#1319）の出所キーは、ダイアログへ渡した対象と同じ一覧から導く。
         let follow = Self::batch_rename_tag_follow(state, &undo);
-        state.ui.current_op_label = Some(crate::fl!("progress-operation-batch-rename"));
+        state.ui.current_op_label =
+            Some(OpLabel::new(crate::fl!("progress-operation-batch-rename")));
         Self::submit_batch_rename(state, plan, undo, active_fs, follow);
         LayoutController::restore_focus(state);
     }
@@ -2621,6 +2656,10 @@ impl FileOperationController {
         active_fs: std::sync::Arc<dyn crate::domain::FileSystem>,
         follow: Option<crate::application::tag_follow::TagFollowPlan>,
     ) {
+        if let Some(label) = state.ui.current_op_label.as_mut() {
+            let names: Vec<String> = undo.entries.iter().map(|e| e.old_name.clone()).collect();
+            label.target = Some(summarize_targets(&names, None));
+        }
         let pending =
             crate::presentation::windows::window_state::undo_controller::PendingBatchRename {
                 fs: active_fs.clone(),
@@ -3045,11 +3084,11 @@ impl FileOperationController {
             return;
         }
 
-        state.ui.current_op_label = Some(if is_move {
+        state.ui.current_op_label = Some(OpLabel::new(if is_move {
             crate::fl!("progress-operation-move")
         } else {
             crate::fl!("progress-operation-copy")
-        });
+        }));
         let undo_src_dir = Self::selection_src_parent(state);
         let src_listing = Self::selection_listing(state);
         Self::submit_transfer(
@@ -3144,11 +3183,11 @@ impl FileOperationController {
         if evaluate_drop(is_move, &sources, &target_dir, dest_fs.as_ref())
             == DropEligibility::Eligible
         {
-            state.ui.current_op_label = Some(if is_move {
+            state.ui.current_op_label = Some(OpLabel::new(if is_move {
                 crate::fl!("progress-operation-move")
             } else {
                 crate::fl!("progress-operation-copy")
-            });
+            }));
             let (undo_src_dir, src_listing) = match &frozen {
                 Some(f) => (f.src_parent.clone(), f.src_listing.clone()),
                 None => (
@@ -3195,7 +3234,7 @@ impl FileOperationController {
         if items.is_empty() {
             return;
         }
-        state.ui.current_op_label = Some(crate::fl!("progress-operation-shortcut"));
+        state.ui.current_op_label = Some(OpLabel::new(crate::fl!("progress-operation-shortcut")));
         let record = OperationRecord::Shortcut {
             fs: dest_fs,
             items: items.clone(),
@@ -3635,11 +3674,11 @@ impl FileOperationController {
         let Some(state) = (unsafe { popup_host::state_of(window) }) else {
             return false;
         };
-        state.ui.current_op_label = Some(if plan.is_move {
+        state.ui.current_op_label = Some(OpLabel::new(if plan.is_move {
             crate::fl!("progress-operation-move")
         } else {
             crate::fl!("progress-operation-copy")
-        });
+        }));
         // **投入できたかを返す。** 戻り値は `IDropTarget::Drop` がドラッグ元へ返す効果になる
         // （真なら `DROPEFFECT_COPY` ＝受理成功、偽なら `DROPEFFECT_NONE`）。ジョブが 1 件も
         // 投入されていないのに `true` を返すと、ドラッグ元には「コピーが成立した」と伝わる。
@@ -4315,11 +4354,11 @@ impl FileOperationController {
             }
         }
 
-        state.ui.current_op_label = Some(if is_move {
+        state.ui.current_op_label = Some(OpLabel::new(if is_move {
             crate::fl!("progress-operation-move")
         } else {
             crate::fl!("progress-operation-copy")
-        });
+        }));
         Self::submit_transfer(
             state,
             is_move,
@@ -4483,7 +4522,7 @@ impl FileOperationController {
             return;
         }
         let (paths, names) = unzip_items(items);
-        state.ui.current_op_label = Some(crate::fl!("progress-operation-move"));
+        state.ui.current_op_label = Some(OpLabel::new(crate::fl!("progress-operation-move")));
         Self::submit_delete(
             state,
             TransferSource::all_from(paths, names, &src_fs),
@@ -4881,11 +4920,11 @@ impl FileOperationController {
                     return;
                 }
 
-                state.ui.current_op_label = Some(if is_move {
+                state.ui.current_op_label = Some(OpLabel::new(if is_move {
                     crate::fl!("progress-operation-move")
                 } else {
                     crate::fl!("progress-operation-copy")
-                });
+                }));
                 let undo_src_dir = Self::selection_src_parent(state);
                 let src_listing = Self::selection_listing(state);
                 Self::submit_transfer(
@@ -5227,7 +5266,15 @@ impl FileOperationController {
         fs: std::sync::Arc<dyn crate::domain::FileSystem>,
         pane_index: usize,
     ) {
-        state.ui.current_op_label = Some(crate::fl!("progress-operation-copy"));
+        state.ui.current_op_label = Some(
+            OpLabel::new(crate::fl!("progress-operation-copy")).with_target(summarize_targets(
+                &items
+                    .iter()
+                    .map(|i| i.display_name.clone())
+                    .collect::<Vec<_>>(),
+                None,
+            )),
+        );
         // 生成物のパスはジョブが `join_child(dest_dir, new_name)` で組み、実績として完了通知に
         // 載せる（`Duplicate` レコードはそれを見て確定する）。ここで先に合成して記録しないのは、
         // 複数選択では 1 件ずつ独立に成否が決まり、投入時点では何が作られるか決まらないため。
@@ -5420,6 +5467,14 @@ impl FileOperationController {
         // **個別圧縮でも同じ**——名前欄の名前部分は使わなくなるが、そこへ打った拡張子は
         // 形式の指定として効き続ける（規約をモードで分けると 2 つになる）。
         let format = ArchiveFormat::resolve_for_name(&archive_name, chosen_format);
+
+        // 対象の要約（#2018）。個別圧縮（複数書庫）でも投入は 1 本の合流点なので、宛先は
+        // 打たれた名前欄（`archive_name`）を使う——個別モードの実際の書庫名はここでは
+        // まだ1つに定まらない。
+        state.ui.current_op_label = Some(
+            OpLabel::new(crate::fl!("progress-operation-compress"))
+                .with_target(summarize_targets(&selected_names, Some(&archive_name))),
+        );
 
         // **投入するジョブの一覧を先に組む**。単一モードは 1 本、個別圧縮（#1478）は
         // 項目の数だけ。この先の宛先検査も鍵の検査も投入もこの 1 本の列に対して行うので、
@@ -5739,6 +5794,15 @@ impl FileOperationController {
                 Ok(dest_fs) => {
                     // 宛先を FS 境界形へ落とす（GD/Box は末尾 file_id、SharePoint は生 URL 等）。#778 で一本化。
                     let dest_path = vp.fs_boundary_path();
+                    let archive_name = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    state.ui.current_op_label = Some(
+                        OpLabel::new(crate::fl!("progress-operation-extract")).with_target(
+                            summarize_targets(&[archive_name], Some(&vp.address_bar_path())),
+                        ),
+                    );
                     Self::with_job_manager(state, |fs| {
                         fs.request_extract_items(
                             path,
@@ -5827,7 +5891,7 @@ impl FileOperationController {
             }
         };
 
-        state.ui.current_op_label = Some(crate::fl!("op-extract-title"));
+        state.ui.current_op_label = Some(OpLabel::new(crate::fl!("op-extract-title")));
         // Undo の出所は書庫の中で、そこへは戻せない。**コピーなので戻す必要も無い**
         // （取り消しは宛先に出来たものを消す側で成立する）。
         //
@@ -6046,6 +6110,10 @@ impl FileOperationController {
             return;
         };
 
+        state.ui.current_op_label = Some(
+            OpLabel::new(crate::fl!("progress-operation-split"))
+                .with_target(summarize_targets(std::slice::from_ref(&item.name), None)),
+        );
         Self::with_job_manager(state, |jm| {
             jm.request_split_file(
                 item.path, active_fs, dest_dir, base_name, item.size, part_size, size_text,
@@ -6139,6 +6207,10 @@ impl FileOperationController {
             return;
         };
         if let Some(out_name) = out_name {
+            state.ui.current_op_label = Some(
+                OpLabel::new(crate::fl!("progress-operation-join"))
+                    .with_target(summarize_targets(std::slice::from_ref(&out_name), None)),
+            );
             Self::with_job_manager(state, |jm| {
                 jm.request_join_files(first_part, active_fs, dest_dir, out_name)
             });
@@ -6208,6 +6280,8 @@ impl FileOperationController {
     /// 実行できる**ので、成功を実変更の代理にすると 1 件も無いのに履歴へ積まれる。
     pub fn handle_restore_all_items(state: &mut WindowState, window: HWND) {
         let shell_fs = state.services.shell_fs.clone();
+        state.ui.current_op_label =
+            Some(OpLabel::new(crate::fl!("progress-operation-restore-all")));
         Self::with_job_manager(state, |jm| {
             Some(jm.request_restore_all_items(shell_fs, Some(window.into())))
         });
@@ -7993,7 +8067,7 @@ mod tests {
 
         for (path, effect, submitted, why) in drops {
             let mut state = state_with(path, "item");
-            state.ui.current_op_label = Some(SENTINEL.to_string());
+            state.ui.current_op_label = Some(OpLabel::new(SENTINEL.to_string()));
             FileOperationController::handle_internal_drop(
                 &mut state,
                 HWND::default(),
@@ -8007,7 +8081,12 @@ mod tests {
                 },
             );
             assert_eq!(
-                state.ui.current_op_label.as_deref() != Some(SENTINEL),
+                state
+                    .ui
+                    .current_op_label
+                    .as_ref()
+                    .map(|l| l.operation.as_str())
+                    != Some(SENTINEL),
                 *submitted,
                 "{why}"
             );
@@ -8246,7 +8325,7 @@ mod tests {
             );
 
             let mut state = state_with(pin);
-            state.ui.current_op_label = Some(SENTINEL.to_string());
+            state.ui.current_op_label = Some(OpLabel::new(SENTINEL.to_string()));
             FileOperationController::handle_internal_drop(
                 &mut state,
                 HWND::default(),
@@ -8260,7 +8339,12 @@ mod tests {
                 },
             );
             assert_eq!(
-                state.ui.current_op_label.as_deref() != Some(SENTINEL),
+                state
+                    .ui
+                    .current_op_label
+                    .as_ref()
+                    .map(|l| l.operation.as_str())
+                    != Some(SENTINEL),
                 *submitted,
                 "投入: {why}"
             );
@@ -8376,7 +8460,7 @@ mod tests {
             );
 
             let mut state = state_with();
-            state.ui.current_op_label = Some(SENTINEL.to_string());
+            state.ui.current_op_label = Some(OpLabel::new(SENTINEL.to_string()));
             FileOperationController::handle_internal_drop(
                 &mut state,
                 HWND::default(),
@@ -8386,7 +8470,12 @@ mod tests {
                 },
             );
             assert_eq!(
-                state.ui.current_op_label.as_deref() != Some(SENTINEL),
+                state
+                    .ui
+                    .current_op_label
+                    .as_ref()
+                    .map(|l| l.operation.as_str())
+                    != Some(SENTINEL),
                 *submitted,
                 "投入: {why}"
             );

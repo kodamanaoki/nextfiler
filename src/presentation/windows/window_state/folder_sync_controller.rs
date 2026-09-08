@@ -12,7 +12,7 @@
 //!
 //! [`on_scan_complete`]: FolderSyncController::on_scan_complete
 
-use super::{FileOperationController, WindowState, popup_host};
+use super::{FileOperationController, OpLabel, WindowState, popup_host};
 use crate::application::folder_sync::{SyncScan, paths_overlap};
 use crate::domain::FileSystem;
 use crate::domain::file_system::is_same_filesystem;
@@ -95,7 +95,7 @@ impl FolderSyncController {
             timestamp_tolerance: tolerance,
         };
 
-        state.ui.current_op_label = Some(crate::fl!("progress-operation-sync-scan"));
+        state.ui.current_op_label = Some(OpLabel::new(crate::fl!("progress-operation-sync-scan")));
         let collected = pending.collected.clone();
         let source_root = pending.source_root.clone();
         let target_root = pending.target_root.clone();
@@ -199,7 +199,7 @@ impl FolderSyncController {
         // 同期していくのが主用途。#861 の比較条件と同じ扱いで、config へは永続化しない）。
         state.ui.ui_components.sync_mode = Some(plan.mode);
 
-        state.ui.current_op_label = Some(crate::fl!("progress-operation-sync-apply"));
+        state.ui.current_op_label = Some(OpLabel::new(crate::fl!("progress-operation-sync-apply")));
         // **同期は転送の合流点（`submit_transfer_with_policy`）を通らない。恒久的な例外**（#1916）。
         //
         // 寄せられない理由は、実行内容が `(sources, dest)` に落ちないこと。プランは「宛先ごとに

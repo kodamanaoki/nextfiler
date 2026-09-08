@@ -256,9 +256,10 @@ pub struct UIState {
     /// ジョブが替わるたびに作り直す（前のジョブの累積を引き継ぐと速度が狂う）。
     pub progress_rate: TransferRateEstimator,
     /// `with_job_manager` 呼び出し直前にセットする操作ラベル（投入時に `pending_op_labels` へ移送する一時値）。
-    pub current_op_label: Option<String>,
-    /// 投入済みジョブごとの操作ラベル。ダイアログ生成時に参照する。
-    pub pending_op_labels: HashMap<JobId, String>,
+    /// 「動詞」（`progress-operation-copy` 等）と「対象の要約」（[`OpLabel`] 参照）の 2 つを持つ。
+    pub current_op_label: Option<super::op_label::OpLabel>,
+    /// 投入済みジョブごとの操作ラベル。ダイアログ生成時に参照する（動詞のみ使う）。
+    pub pending_op_labels: HashMap<JobId, super::op_label::OpLabel>,
     /// 実行中の `ApplyViewPropsJob`（#485）ごとの、収集先（走査ワーカーと共有する子孫 URL の
     /// バッファ）と適用するビュー設定スナップショット。完了通知（`op_type=APPLY_VIEW_PROPS`）で
     /// このエントリを引き、UI スレッド上で config へ一括適用・保存する（config 書き込みを

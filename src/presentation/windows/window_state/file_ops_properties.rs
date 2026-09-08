@@ -12,7 +12,7 @@ use crate::presentation::windows::window_state::undo_controller::{
     AttrChangeItem, JobHistoryContext, OperationRecord, TimestampChangeItem,
 };
 use crate::presentation::windows::window_state::{
-    FileOperationController, NavigationController, TreeController,
+    FileOperationController, NavigationController, OpLabel, TreeController,
 };
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -313,7 +313,7 @@ impl FilePropertiesController {
             fs: active_fs.clone(),
             items: undo_items,
         };
-        state.ui.current_op_label = Some(crate::fl!("op-change-attributes"));
+        state.ui.current_op_label = Some(OpLabel::new(crate::fl!("op-change-attributes")));
         FileOperationController::with_job_manager_history(
             state,
             Some(JobHistoryContext::ForwardBulkChange(record)),
@@ -594,7 +594,7 @@ impl FilePropertiesController {
             fs: active_fs.clone(),
             items: undo_items,
         };
-        state.ui.current_op_label = Some(crate::fl!("op-update-timestamps"));
+        state.ui.current_op_label = Some(OpLabel::new(crate::fl!("op-update-timestamps")));
         FileOperationController::with_job_manager_history(
             state,
             Some(JobHistoryContext::ForwardBulkChange(record)),
