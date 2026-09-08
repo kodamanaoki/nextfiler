@@ -63,6 +63,11 @@ pub fn all_same_filesystem(sources: &[TransferSource], dest_fs: &dyn FileSystem)
 /// 実効宛先は**パスの合成**なので、ID ベース FS（`gdrive://{id}`）では意味を持たない
 /// ——が、それは `s.path.parent()` を見る従来の判定でも同じで、[`all_same_filesystem`] を
 /// 先に要求していることと合わせて、危険側（no-op と誤判定して捨てる）へは倒れない。
+///
+/// **配下を降りる項目（#1984）は決して冗長でない。** マークしたフォルダーの親をそのまま
+/// 宛先にする集中複写 / 集中移動は、配下のファイルを 1 段上へ引き上げる意味のある操作なのに、
+/// 「出所の親 == 宛先」だけで見ると冗長に見えて黙って何も起きない。フォルダー自身は動かない
+/// ので `renames_on_arrival` でも捕まらない。
 pub fn is_redundant_transfer(
     sources: &[TransferSource],
     target_dir: &Path,
@@ -70,7 +75,8 @@ pub fn is_redundant_transfer(
 ) -> bool {
     all_same_filesystem(sources, dest_fs)
         && sources.iter().all(|s| {
-            !renames_on_arrival(s)
+            s.flatten_descend.is_none()
+                && !renames_on_arrival(s)
                 && s.path.parent() == Some(effective_dest(target_dir, &s.rel_dir).as_path())
         })
 }
@@ -181,6 +187,7 @@ mod tests {
                 name: String::new(),
                 fs: (*fs).clone(),
                 rel_dir: Vec::new(),
+                flatten_descend: None,
             })
             .collect()
     }
@@ -353,6 +360,26 @@ mod tests {
                 .map(|s| s.with_flattened_name(Some(&rel("src\\a")), "a.txt", '_'))
                 .collect();
         assert_eq!(sources[0].dest_name.as_deref(), Some("src_a_a.txt"));
+        assert!(!is_redundant_transfer(
+            &sources,
+            Path::new("C:\\foo"),
+            fs.as_ref()
+        ));
+    }
+
+    /// 配下を降りる項目（#1984）は、親が宛先と一致し名前も畳んでいなくても no-op ではない。
+    ///
+    /// マークしたフォルダーの親をそのまま宛先にする集中複写 / 集中移動は、配下のファイルを
+    /// 1 段上へ引き上げる意味のある操作——フォルダー自身は動かないので `dest_name` は付かず
+    /// `renames_on_arrival` では捕まらない。`flatten_descend` を見落とすと、この組み合わせが
+    /// また「出所の親 == 宛先」だけで冗長と判定されて黙って何も起きなくなる。
+    #[test]
+    fn a_descending_source_is_never_a_redundant_transfer() {
+        let fs = mock_fs();
+        let sources: Vec<TransferSource> = srcs(&["C:\\foo\\a"], &fs)
+            .into_iter()
+            .map(|s| s.with_flatten_descend(Some('_')))
+            .collect();
         assert!(!is_redundant_transfer(
             &sources,
             Path::new("C:\\foo"),

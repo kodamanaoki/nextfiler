@@ -2857,6 +2857,7 @@ impl FileOperationController {
                 rel_dir: Vec::new(),
                 // 配置は `apply_placement` が後から載せる（この経路は必ず `Flat` へ倒れる）。
                 dest_name: None,
+                flatten_descend: None,
             });
         }
         Some(sources)

@@ -167,6 +167,7 @@ pub fn retry_sources(
                 fs: owner.fs.clone(),
                 rel_dir,
                 dest_name,
+                flatten_descend: None,
             })
         })
         .collect()
