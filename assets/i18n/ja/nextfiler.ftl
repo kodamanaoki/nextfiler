@@ -1792,9 +1792,12 @@ job-list-col-operation = 種別
 job-list-col-target = 対象
 job-list-col-submitted = 投入時刻
 job-list-col-status = 状態
-# 状態は待機中と実行中の 2 つだけ。完了したジョブは registry から消えるので一覧に残らない（#450）。
+# 完了したジョブは registry から消えるので一覧に残らない（#450）。「中止しています」は状態の 2 値
+# ではなく別の軸——中止を頼んでもワーカーがそのジョブを取り出すまで待機中のままなので、これを
+# 出さないと中止ボタンが押しても何も起きないボタンになる（#2019）。
 job-list-status-queued = 待機中
 job-list-status-running = 実行中
+job-list-status-cancelling = 中止しています
 job-list-summary = 実行中・待機中のジョブが { $count } 件あります。
 # 0 件は件数ではなく専用の文言を出す（通知履歴と同じ判断）。
 job-list-empty = 実行中・待機中のジョブはありません。

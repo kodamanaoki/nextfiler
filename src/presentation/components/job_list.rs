@@ -65,6 +65,9 @@ pub struct JobRow {
 pub struct JobListLabels<'a> {
     pub queued: &'a str,
     pub running: &'a str,
+    /// 中止を頼んだが、まだ終わっていないジョブ。**`status` の 2 値とは別の軸**なので
+    /// 独立した文言を持つ（[`job_rows`] の doc を参照）。
+    pub cancelling: &'a str,
 }
 
 /// この操作種別を一覧に出すか。
@@ -81,6 +84,10 @@ pub fn is_user_visible(op_type: usize) -> bool {
 /// 並びは `jobs` の順そのまま。[`JobManager::list_jobs`] が `JobId` 昇順＝投入順で返すので、
 /// ここで並べ替えない（`submitted_at` で並べ直すと、同じ時刻に投入された 2 件の順が
 /// システムクロックの分解能次第で揺れる）。
+///
+/// 状態の列は 3 値で、**中止の要求が最優先**になる。`JobStatus` は待機中か実行中かしか
+/// 持たず、`request_cancel` はトークンを立てるだけで registry を変えないので、旗を先に見ないと
+/// 中止を頼んだ行が「待機中」のまま何時間も居座る（先頭の転送が終わるまで）。
 ///
 /// ラベルが無いジョブ（[`OpLabel`] を持たずに投入された経路）でも行は落とさない。種別は
 /// `op_type` から引ける（[`FileOperationLogic::get_operation_name`]）ので、**一覧から
@@ -107,9 +114,16 @@ pub fn job_rows(
             let submitted = DateTime::<Local>::from(job.submitted_at)
                 .format(TIME_FORMAT)
                 .to_string();
-            let status = match job.status {
-                JobStatus::Queued => status_labels.queued,
-                JobStatus::Running => status_labels.running,
+            // 中止の要求は `status` の 2 値の**外側**にある。待機中のジョブを中止しても
+            // registry は `Queued` のままなので（ワーカーが取り出すまで何も起きない）、
+            // ここで旗を先に見ないと「押しても何も起きないボタン」になる。
+            let status = if job.cancel_requested {
+                status_labels.cancelling
+            } else {
+                match job.status {
+                    JobStatus::Queued => status_labels.queued,
+                    JobStatus::Running => status_labels.running,
+                }
             }
             .to_string();
             JobRow {
@@ -133,6 +147,7 @@ mod tests {
         JobListLabels {
             queued: "待機中",
             running: "実行中",
+            cancelling: "中止しています",
         }
     }
 
@@ -143,6 +158,14 @@ mod tests {
             lane: JobLane::Exclusive,
             op_type,
             submitted_at: std::time::SystemTime::UNIX_EPOCH,
+            cancel_requested: false,
+        }
+    }
+
+    fn cancelling(raw_id: u64, op_type: usize, status: JobStatus) -> JobDescriptor {
+        JobDescriptor {
+            cancel_requested: true,
+            ..descriptor(raw_id, op_type, status)
         }
     }
 
@@ -359,6 +382,47 @@ mod tests {
 
         assert_eq!(rows[0].status, "実行中");
         assert_eq!(rows[1].status, "待機中");
+    }
+
+    /// **中止を頼んだ行は、状態が変わらなくても見た目が変わること。**
+    ///
+    /// 待機中のジョブを中止しても registry は `Queued` のまま——ワーカーがそのジョブを
+    /// 取り出すまで何も起きない。旗を見ずに `status` だけで描くと、中止ボタンが
+    /// **押しても何も起きないボタン**になる（2026-09-09 の実機検証でそう見えた）。
+    #[test]
+    fn a_cancelled_job_is_shown_as_cancelling_even_while_it_is_still_queued() {
+        let jobs = vec![cancelling(1, op::COPY_ITEMS, JobStatus::Queued)];
+        let rows = job_rows(&jobs, &HashMap::new(), &labels());
+
+        assert_eq!(
+            rows.len(),
+            1,
+            "中止を頼んだ行が消えている（まだ待ち行列に居る）"
+        );
+        assert_eq!(rows[0].status, "中止しています");
+    }
+
+    /// 実行中のジョブでも同じ（進捗ダイアログの中止ボタンを押した直後がこれ）。
+    #[test]
+    fn a_cancelled_running_job_is_shown_as_cancelling() {
+        let jobs = vec![cancelling(1, op::COPY_ITEMS, JobStatus::Running)];
+        let rows = job_rows(&jobs, &HashMap::new(), &labels());
+        assert_eq!(rows[0].status, "中止しています");
+    }
+
+    /// 旗が立っていない行まで「中止しています」にしないこと（旗を無視して全部同じにする
+    /// 実装で緑にならないよう、同じ一覧の中に立っている行と立っていない行を混ぜる）。
+    #[test]
+    fn only_the_cancelled_rows_change_their_status() {
+        let jobs = vec![
+            descriptor(1, op::COPY_ITEMS, JobStatus::Running),
+            cancelling(2, op::COPY_ITEMS, JobStatus::Queued),
+            descriptor(3, op::COPY_ITEMS, JobStatus::Queued),
+        ];
+        let rows = job_rows(&jobs, &HashMap::new(), &labels());
+
+        let statuses: Vec<&str> = rows.iter().map(|r| r.status.as_str()).collect();
+        assert_eq!(statuses, vec!["実行中", "中止しています", "待機中"]);
     }
 
     /// 内容が同じなら行も等しいこと。器はこの等値比較で貼り直しを省く（選択が飛ばない）。

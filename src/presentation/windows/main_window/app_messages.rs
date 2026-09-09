@@ -1851,6 +1851,7 @@ unsafe fn job_list_rows(
     let labels = JobListLabels {
         queued: &crate::fl!("job-list-status-queued"),
         running: &crate::fl!("job-list-status-running"),
+        cancelling: &crate::fl!("job-list-status-cancelling"),
     };
     job_rows(&jm.list_jobs(), &state.ui.pending_op_labels, &labels)
 }

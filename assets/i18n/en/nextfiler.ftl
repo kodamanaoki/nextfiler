@@ -1804,9 +1804,12 @@ job-list-col-operation = Operation
 job-list-col-target = Target
 job-list-col-submitted = Submitted
 job-list-col-status = Status
-# Only two states. Finished jobs are removed from the registry (#450) and never appear here.
+# Finished jobs are removed from the registry (#450) and never appear here. "Cancelling" is a
+# separate axis from the two states: a cancelled job stays queued until the worker picks it up,
+# so without it the cancel button would look like it did nothing (#2019).
 job-list-status-queued = Queued
 job-list-status-running = Running
+job-list-status-cancelling = Cancelling
 job-list-summary = { $count } job(s) running or waiting.
 # An empty list gets its own wording rather than a count of zero (same call as the history).
 job-list-empty = No jobs are running or waiting.

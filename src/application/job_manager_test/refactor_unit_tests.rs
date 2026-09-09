@@ -890,6 +890,62 @@ fn list_jobs_drops_completed_jobs() {
     );
 }
 
+/// **中止を頼んだことが記述子に出ること（#2019）。**
+///
+/// `request_cancel` はトークンを立てるだけで registry を変えない。待機中のジョブは
+/// **ワーカーが取り出すまで `Queued` のまま**なので、`status` だけを見る一覧では中止を
+/// 押しても行が何一つ変わらない——先頭で長い転送が走っていればその間ずっと、
+/// **押しても何も起きないボタン**に見える（2026-09-09 の実機検証で実際にそう見えた）。
+///
+/// 待機中の B にだけ中止を頼み、**実行中の A は旗が立たないまま**であることも同時に見る
+/// （全件 `true` を返す実装で緑にならないように）。
+#[test]
+fn list_jobs_reports_that_a_queued_job_was_asked_to_cancel() {
+    use crate::tests::mocks::CapturingFileOperationNotifier;
+    use std::sync::atomic::Ordering;
+
+    let notifier = Arc::new(CapturingFileOperationNotifier::new());
+    let completions = notifier.completions.clone();
+    let manager = JobManager::new(notifier);
+
+    let (job_a, a_started, a_gate) = list_jobs_gate(
+        crate::application::job_manager::file_op::COPY_ITEMS,
+        JobLane::Exclusive,
+    );
+    let id_a = manager.submit(job_a);
+    crate::tests::wait::until(
+        || a_started.load(Ordering::SeqCst),
+        "先行ジョブ A の実行開始",
+    );
+
+    let (job_b, _b_started, b_gate) = list_jobs_gate(
+        crate::application::job_manager::file_op::MOVE_ITEMS,
+        JobLane::Exclusive,
+    );
+    let id_b = manager.submit(job_b);
+
+    manager.request_cancel(id_b);
+
+    let jobs = manager.list_jobs();
+    let flags: Vec<(u64, JobStatus, bool)> = jobs
+        .iter()
+        .map(|d| (d.id.to_raw(), d.status.clone(), d.cancel_requested))
+        .collect();
+    assert_eq!(
+        flags,
+        vec![
+            (id_a.to_raw(), JobStatus::Running, false),
+            (id_b.to_raw(), JobStatus::Queued, true),
+        ],
+        "中止を頼んだ B にだけ旗が立ち、状態は `Queued` のままであるべき\
+         （状態が変わらないからこそ、旗を出さないと UI で中止が見えない）"
+    );
+
+    a_gate.store(true, Ordering::SeqCst);
+    b_gate.store(true, Ordering::SeqCst);
+    crate::tests::wait::until(|| completions.lock().unwrap().len() >= 2, "A・B の完了通知");
+}
+
 /// Concurrent レーンのジョブが `Concurrent` として出ること。
 ///
 /// レーンを `Exclusive` 決め打ちで積むと、一覧は「順番を待っている」と「既に走っている」を
