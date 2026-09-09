@@ -33,6 +33,18 @@ pub struct MockFileSystem {
     /// **件数と対応関係**だけで、実 FS の捕捉規則はローカル FS 側の検査が持つ。
     pub trash_capture: Arc<Mutex<bool>>,
     pub errors: Arc<Mutex<HashMap<PathBuf, String>>>,
+    /// `get_item(path)` を失敗させるパス（#1984）。
+    ///
+    /// [`errors`](Self::errors) と**別の枠**にしてあるのは、あちらを `get_item` にも効かせると
+    /// 既存 22 か所の `set_error` 呼び出しの意味が変わるため（多くは書き込み側を失敗させる
+    /// 意図で、出所の `get_item` は成功する前提で書かれている）。
+    pub get_item_errors: Arc<Mutex<HashMap<PathBuf, String>>>,
+    /// `list_directory` が**中断トークンを渡されたか**（呼び出しごとに 1 要素、#1984）。
+    ///
+    /// 渡されたかだけを記録して、モック側では見ない。「トークンを FS まで届けているか」は
+    /// 呼び出し側の責任で、**届いた後にどう効かせるかは各 FS の契約**だから
+    /// （`local_filesystem::query` は列挙ループの中で見ている）。
+    pub list_cancel_supplied: Arc<Mutex<Vec<bool>>>,
     /// Pre-populated byte data served by `open_read()`.
     pub read_data: Arc<Mutex<HashMap<PathBuf, Vec<u8>>>>,
     /// `open_read_bounded()` が [`AppError::ArchiveEntryTooLarge`] を返すパス（#1094）。
@@ -284,6 +296,8 @@ impl MockFileSystem {
             untrashable_paths: Arc::new(Mutex::new(Vec::new())),
             trash_capture: Arc::new(Mutex::new(false)),
             errors: Arc::new(Mutex::new(HashMap::new())),
+            get_item_errors: Arc::new(Mutex::new(HashMap::new())),
+            list_cancel_supplied: Arc::new(Mutex::new(Vec::new())),
             read_data: Arc::new(Mutex::new(HashMap::new())),
             bounded_too_large: Arc::new(Mutex::new(Vec::new())),
             open_read_unsupported: Arc::new(Mutex::new(Vec::new())),
@@ -472,6 +486,12 @@ impl MockFileSystem {
         self.errors.lock().unwrap().insert(path, error);
     }
 
+    /// `get_item(path)` だけを失敗させる（#1984）。理由は
+    /// [`get_item_errors`](Self::get_item_errors) を参照。
+    pub fn set_get_item_error(&self, path: PathBuf, error: String) {
+        self.get_item_errors.lock().unwrap().insert(path, error);
+    }
+
     /// Pre-populate a file's byte content so that `open_read()` can serve it.
     pub fn set_read_data(&self, path: PathBuf, data: Vec<u8>) {
         self.read_data.lock().unwrap().insert(path, data);
@@ -521,12 +541,16 @@ impl FileSystem for MockFileSystem {
         &self,
         path: &Path,
         sink: &mut dyn ListingSink,
-        _cancel: Option<&AtomicBool>,
+        cancel: Option<&AtomicBool>,
     ) -> Result<(), AppError> {
         self.calls
             .lock()
             .unwrap()
             .push(CallLog::ListDirectory(path.to_path_buf()));
+        self.list_cancel_supplied
+            .lock()
+            .unwrap()
+            .push(cancel.is_some());
 
         // Return custom listing if set — bypasses exists() to support pipe-format paths.
         let custom = self.directory_listings.lock().unwrap().get(path).cloned();
@@ -585,6 +609,10 @@ impl FileSystem for MockFileSystem {
     fn get_item(&self, path: &Path) -> Result<FileItem, AppError> {
         if *self.should_fail.lock().unwrap() {
             return Err(AppError::Unknown("Mock error: get_item".to_string().into()));
+        }
+
+        if let Some(err) = self.get_item_errors.lock().unwrap().get(path) {
+            return Err(AppError::Unknown(err.clone().into()));
         }
 
         let is_dir = self.dir_paths.lock().unwrap().contains(&path.to_path_buf());

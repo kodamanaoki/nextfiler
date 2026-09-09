@@ -2369,6 +2369,7 @@ mod tests {
             fs: fs.clone(),
             rel_dir: Vec::new(),
             dest_name: None,
+            flatten_descend: None,
         };
 
         let single = PendingDelete::from_sources(&[
@@ -3155,6 +3156,7 @@ mod tests {
                 fs: fs.clone(),
                 rel_dir: Vec::new(),
                 dest_name: None,
+                flatten_descend: None,
             }
             .with_rel_dir(
                 crate::domain::file_system::RelativeLocation::from_joined("src\\a", '\\').as_ref(),
@@ -3165,6 +3167,7 @@ mod tests {
                 fs: fs.clone(),
                 rel_dir: Vec::new(),
                 dest_name: None,
+                flatten_descend: None,
             },
         ];
         let pt = PendingTransfer::from_sources(

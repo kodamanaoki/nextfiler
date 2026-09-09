@@ -12,6 +12,8 @@ mod duplicate_finder_tests;
 mod duplicate_name_resolve_tests;
 #[path = "job_manager_test/file_hash_tests.rs"]
 mod file_hash_tests;
+#[path = "job_manager_test/flatten_descend_tests.rs"]
+mod flatten_descend_tests;
 #[path = "job_manager_test/flatten_tests.rs"]
 mod flatten_tests;
 #[path = "job_manager_test/folder_size_tests.rs"]

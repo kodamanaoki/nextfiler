@@ -47,12 +47,18 @@ type SelectionTarget = (
     std::sync::Arc<dyn crate::domain::FileSystem>,
 );
 
-/// 選択された 1 項目の `(FS 境界形のパス, 表示名, 一覧が載せた所在)`（#1645）。
+/// 選択された 1 項目の `(FS 境界形のパス, 表示名, 一覧が載せた所在, ディレクトリか)`（#1645）。
 /// 所在は [`FileItem::relative_dir`](crate::domain::FileItem::relative_dir)（#1303）。
+///
+/// 4 つめは**ディレクトリか**（#1984）。集中複写 / 集中移動は、マークされたのがフォルダーなら
+/// 配下全階層を降りて集めるので、降下の指示（[`TransferSource::flatten_descend`]）を載せる
+/// 相手をここで見分ける。**一覧が既に持っている値**なので、判定のために FS を引き直さない
+/// ——投入は UI スレッドで、`get_item` はクラウドで往復になる（#881）。
 pub(super) type SelectionEntry = (
     PathBuf,
     String,
     Option<crate::domain::file_system::RelativeLocation>,
+    bool,
 );
 
 /// 新規フォルダー作成ダイアログを開く前（区間 1）に揃えた材料（#1942）。
@@ -485,6 +491,28 @@ impl FileOperationController {
                 tree_selected.as_ref(),
             ),
         )
+    }
+
+    /// move の Undo の戻し先を決める（#542 / #1984）。
+    ///
+    /// **降下集約（#1984）を含む転送は戻し先を諦める**——`None` を受けた `submit_transfer` は
+    /// その move を非可逆（`Opaque`）として記録する。Move の Undo は宛先の項目を**単一の
+    /// `src_parent` へ畳んだ名前のまま**戻すので、フォルダーを降りて集めた n 件をそのまま
+    /// 戻すと、元は階層に散っていたファイルが 1 つのフォルダーへ畳んだ名前で吐き出される。
+    /// 「一部を誤った親へ復元する」ので非可逆にする、という判断は外部ドロップが複数の親を
+    /// 含むとき（`common_parent` が `None`）と同じ形。
+    ///
+    /// copy は影響を受けない（`build_transfer_record` が `src_dir` を見るのは move だけ）。
+    /// copy の Undo は生成した宛先をごみ箱送りするだけなので、展開後も正しく取り消せる。
+    fn undo_src_dir_for(
+        sources: &[TransferSource],
+        src_parent: Option<PathBuf>,
+    ) -> Option<PathBuf> {
+        if sources.iter().any(|s| s.flatten_descend.is_some()) {
+            None
+        } else {
+            src_parent
+        }
     }
 
     /// 選択項目が並んでいた**一覧のロケーション**（#1319）。タグの同一性キーの導出に使う。
@@ -1090,7 +1118,7 @@ impl FileOperationController {
     fn selection_operation_items(state: &WindowState) -> Vec<(PathBuf, String)> {
         Self::selection_operation_entries(state)
             .into_iter()
-            .map(|(path, name, _)| (path, name))
+            .map(|(path, name, _, _)| (path, name))
             .collect()
     }
 
@@ -1107,9 +1135,10 @@ impl FileOperationController {
     /// 宛先の下に切るサブフォルダーは存在しない。
     fn selection_operation_entries(state: &WindowState) -> Vec<SelectionEntry> {
         match state.ui.layout_state.last_focused_pane {
+            // ツリーのノードは常にフォルダー（#1984）。
             FocusedPane::TreeView => TreeController::get_tree_selected_boundary_item(state)
                 .into_iter()
-                .map(|(path, name)| (path, name, None))
+                .map(|(path, name)| (path, name, None, true))
                 .collect(),
             FocusedPane::ListView => Self::pane_selection_entries(state),
         }
@@ -1124,7 +1153,11 @@ impl FileOperationController {
         state.ui.pane_manager.panes[state.ui.pane_manager.active_pane_index()]
             .get_selected_file_items()
             .into_iter()
-            .map(|item| (item.path, item.name, item.relative_dir))
+            .map(|item| {
+                // `is_dir()` は `path` / `name` を move する前に評価する（#1984）。
+                let is_dir = item.is_dir();
+                (item.path, item.name, item.relative_dir, is_dir)
+            })
             .collect()
     }
 
@@ -2794,7 +2827,7 @@ impl FileOperationController {
         let (paths, names) = unzip_items(
             items
                 .iter()
-                .map(|(path, name, _)| (path.clone(), name.clone()))
+                .map(|(path, name, _, _)| (path.clone(), name.clone()))
                 .collect(),
         );
         TransferSource::all_from(paths, names, fs)
@@ -2807,6 +2840,12 @@ impl FileOperationController {
     /// 保つ。`separator` は集中複写のときだけ効く。
     ///
     /// [`FileItem::relative_dir`]: crate::domain::FileItem::relative_dir
+    ///
+    /// 集中複写 / 集中移動は、**フォルダーには降下の指示も載せる**（#1984）。マークされたのが
+    /// フォルダーなら、配下全階層のファイルを 1 件 1 項目へ展開してから運ぶ——展開はジョブ層
+    /// （`job_manager::flatten_descend`）が `group_transfer_items` の前で行う。ファイルに載せ
+    /// ないのは、`is_redundant_transfer` が降下対象を「決して冗長でない」と扱うため——ファイル
+    /// にも載せると、出所の親を宛先にした転送が門番を素通りする。
     pub(super) fn apply_placement(
         sources: Vec<TransferSource>,
         items: &[SelectionEntry],
@@ -2818,13 +2857,18 @@ impl FileOperationController {
             TransferPlacement::KeepFolders => sources
                 .into_iter()
                 .zip(items)
-                .map(|(source, (_, _, rel))| source.with_rel_dir(rel.as_ref()))
+                .map(|(source, (_, _, rel, _))| source.with_rel_dir(rel.as_ref()))
                 .collect(),
             TransferPlacement::Flatten => sources
                 .into_iter()
                 .zip(items)
-                .map(|(source, (_, name, rel))| {
-                    source.with_flattened_name(rel.as_ref(), name, separator)
+                .map(|(source, (_, name, rel, is_dir))| {
+                    let source = source.with_flattened_name(rel.as_ref(), name, separator);
+                    if *is_dir {
+                        source.with_flatten_descend(Some(separator))
+                    } else {
+                        source
+                    }
                 })
                 .collect(),
         }
@@ -2837,7 +2881,7 @@ impl FileOperationController {
     ) -> Option<Vec<TransferSource>> {
         let active_index = state.ui.pane_manager.active_pane_index();
         let mut sources = Vec::with_capacity(items.len());
-        for (path, name, _) in items {
+        for (path, name, _, _) in items {
             let vpath = VirtualPath::from_string(&path.to_string_lossy());
             let fs = match state.ui.pane_manager.panes[active_index]
                 .active_tab_mut()
@@ -2857,6 +2901,7 @@ impl FileOperationController {
                 rel_dir: Vec::new(),
                 // 配置は `apply_placement` が後から載せる（この経路は必ず `Flat` へ倒れる）。
                 dest_name: None,
+                flatten_descend: None,
             });
         }
         Some(sources)
@@ -3089,7 +3134,7 @@ impl FileOperationController {
         } else {
             crate::fl!("progress-operation-copy")
         }));
-        let undo_src_dir = Self::selection_src_parent(state);
+        let undo_src_dir = Self::undo_src_dir_for(&sources, Self::selection_src_parent(state));
         let src_listing = Self::selection_listing(state);
         Self::submit_transfer(
             state,
@@ -6484,6 +6529,60 @@ mod tests {
         );
         assert!(message.contains("photo<U+202E>gnp.exe"), "{message}");
         assert!(!message.contains('\u{202E}'), "制御文字が残っている");
+    }
+
+    /// 降下集約（#1984）を含む move は Undo の戻し先を諦める。
+    ///
+    /// 落ちる条件は 2 つ：降下した move が可逆として記録されてしまう（＝Undo が、階層に
+    /// 散っていた n 件を 1 つの親フォルダーへ畳んだ名前のまま吐き出す誤復元を起こす）ことと、
+    /// 逆に降下を含まない普通の転送まで非可逆にしてしまう（既存の move の Undo が軒並み壊れる）
+    /// こと。
+    #[test]
+    fn a_descending_move_gives_up_its_undo_destination() {
+        use crate::tests::mocks::MockFileSystem;
+        use std::sync::Arc;
+
+        let fs: Arc<dyn crate::domain::FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        let src_parent = Some(PathBuf::from("C:\\src"));
+
+        // (1) 降下の指示が付いた項目を含む列 → 戻し先を諦めて `None`。
+        let descending = TransferSource::all_from(
+            vec![PathBuf::from("C:\\src\\a")],
+            vec!["a".to_string()],
+            &fs,
+        )
+        .into_iter()
+        .map(|s| s.with_flatten_descend(Some('_')))
+        .collect::<Vec<_>>();
+        assert_eq!(
+            FileOperationController::undo_src_dir_for(&descending, src_parent.clone()),
+            None,
+            "降下集約を含む move は戻し先を諦めるべき"
+        );
+
+        // (2) 降下の指示が付いていない列 → 元の戻し先をそのまま返す。
+        let plain = TransferSource::all_from(
+            vec![PathBuf::from("C:\\src\\a")],
+            vec!["a".to_string()],
+            &fs,
+        );
+        assert_eq!(
+            FileOperationController::undo_src_dir_for(&plain, src_parent.clone()),
+            src_parent,
+            "普通の move は戻し先をそのまま通すべき"
+        );
+
+        // (3) 元が `None`（合成一覧など）なら、降下の有無に関わらず `None`。
+        assert_eq!(
+            FileOperationController::undo_src_dir_for(&descending, None),
+            None,
+            "元が None なら降下の有無に関わらず None"
+        );
+        assert_eq!(
+            FileOperationController::undo_src_dir_for(&plain, None),
+            None,
+            "元が None なら降下の有無に関わらず None"
+        );
     }
 
     /// ショートカット生成計画（#882, #590）の一意化。基底名は Explorer 準拠の

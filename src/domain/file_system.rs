@@ -1351,6 +1351,18 @@ pub struct TransferSource {
     /// ——あちらは既にある名前を宛先の 1 段として指すだけだが、こちらは**新しい名前を作る**ので、
     /// Windows が許さない綴り（`* ? " < > |` 等）を作らない側へ倒す（レビュー P2）。
     pub dest_name: Option<String>,
+    /// 配下を降りて 1 ファイル 1 項目へ展開するときの区切り（#1984）。`None` ＝ 降りない。
+    ///
+    /// `Some(sep)` は「**この項目がディレクトリなら**、配下全階層のファイルを 1 件 1 項目へ
+    /// 展開し、宛先で名乗る名前を `sep` で畳む」という指示。展開そのものはジョブ層が
+    /// `group_transfer_items` の**前**で行う——ローカル同士のネイティブ転送
+    /// （`copy_items_partial`）はトップレベル項目のままシェルへ渡るので、`copy_one_item` の
+    /// 中で降りる形ではその経路を通らない。
+    ///
+    /// 載せるのは `apply_placement`（[`TransferPlacement::Flatten`] かつディレクトリの項目）
+    /// だけ。ファイルへ載せないのは、`is_redundant_transfer` が降下対象を「決して冗長でない」
+    /// と扱うため——ファイルにも載せると、出所の親を宛先にした素の転送が門番を素通りする。
+    pub flatten_descend: Option<char>,
 }
 
 impl TransferSource {
@@ -1381,6 +1393,7 @@ impl TransferSource {
                     fs: fs.clone(),
                     rel_dir: Vec::new(),
                     dest_name: None,
+                    flatten_descend: None,
                 }
             })
             .collect()
@@ -1436,6 +1449,15 @@ impl TransferSource {
     /// 組み直す経路だけで、理由は [`Self::with_rel_segments`] と同じ。
     pub fn with_dest_name(mut self, dest_name: Option<String>) -> Self {
         self.dest_name = dest_name;
+        self
+    }
+
+    /// 配下を降りる指示を載せる（#1984）。`None` なら降りない（従来）。
+    ///
+    /// 載せるのは `apply_placement` 1 か所。指示であって材料ではないので、検証は無い
+    /// ——区切りの綴りは `AppConfig::flatten_separator` が 1 か所で解いた後の値が来る。
+    pub fn with_flatten_descend(mut self, separator: Option<char>) -> Self {
+        self.flatten_descend = separator;
         self
     }
 
@@ -1540,20 +1562,66 @@ fn flatten_name(rel: &RelativeLocation, name: &str, separator: char) -> Option<S
     if rel.root().is_some() || rel.segments().is_empty() {
         return None;
     }
-    let mut flattened = String::new();
-    for segment in rel.segments() {
-        flattened.push_str(segment);
-        flattened.push(separator);
-    }
-    flattened.push_str(name);
-    if !crate::domain::file_name::is_generatable_name(&flattened) {
+    let parts: Vec<&str> = rel.segments().iter().map(|s| s.as_ref()).collect();
+    let flattened = join_flattened(&parts, name, separator);
+    if flattened.is_none() {
         log::warn!(
             "所在 {:?} と名前 {name:?} を区切り {separator:?} で畳むと宛先で名前にならないため出所の名前のまま置く",
             rel.display()
         );
+    }
+    flattened
+}
+
+/// 頭の列と名前を区切りで連結し、**宛先で名前にできる綴りのときだけ**返す（#1479 / #1984）。
+///
+/// 畳んだ名前を作る経路は 2 つ（一覧が載せた所在から畳む #1479 と、マークしたフォルダーの
+/// 配下から畳む #1984）あるが、**綴りの検査はここ 1 か所**にしてある。2 か所に置くと、
+/// 片方だけ検査を緩めたときに Windows が許さない名前が黙って作られる。
+fn join_flattened(parts: &[&str], name: &str, separator: char) -> Option<String> {
+    let mut flattened = String::new();
+    for part in parts {
+        flattened.push_str(part);
+        flattened.push(separator);
+    }
+    flattened.push_str(name);
+    if !crate::domain::file_name::is_generatable_name(&flattened) {
         return None;
     }
     Some(flattened)
+}
+
+/// 降下集約（#1984）で、マークしたフォルダーの配下のファイルが**宛先で名乗る名前**を組む。
+///
+/// - `base` … マークしたフォルダーが宛先で名乗る名前。畳んだ名前
+///   （[`TransferSource::dest_name`]。検索結果のように一覧が所在を載せている場合）か、
+///   載せていなければ**FS が返した実名**。呼び出し側（ジョブ層）が決める。
+/// - `sub_dirs` … そのフォルダーから見た、そのファイルの所在の名前の列。直下なら空。
+/// - `name` … ファイルの実名。
+///
+/// 起点は**マークしたフォルダーの親**（＝一覧の起点）に取る。フォルダー自身の名前を
+/// 頭に残すのは、別々のフォルダーの同じ相対位置にある同名ファイルを割るため——
+/// `img/a/x.png` と `doc/a/x.png` を両方マークして 1 つの宛先へ集めても衝突しない。
+///
+/// `None` は「畳めない＝出所の名前のまま宛先直下へ置く」。半端に整形して別の名前で書くより、
+/// 従来どおりの配置へ倒して同名衝突を上書き確認へ委ねるほうが安全側になる
+/// （[`TransferSource::with_rel_dir`] と同じ構え）。
+pub fn descended_flatten_name(
+    base: &str,
+    sub_dirs: &[String],
+    name: &str,
+    separator: char,
+) -> Option<String> {
+    let mut parts: Vec<&str> = Vec::with_capacity(sub_dirs.len() + 1);
+    parts.push(base);
+    parts.extend(sub_dirs.iter().map(String::as_str));
+    let flattened = join_flattened(&parts, name, separator);
+    if flattened.is_none() {
+        log::warn!(
+            "器 {base:?} と所在 {sub_dirs:?} と名前 {name:?} を区切り {separator:?} で畳むと宛先で名前にならないため出所の名前のまま置く"
+        );
+    }
+    flattened
 }
 
 impl std::fmt::Debug for TransferSource {
@@ -1565,6 +1633,7 @@ impl std::fmt::Debug for TransferSource {
             .field("name", &self.name)
             .field("fs", &Arc::as_ptr(&self.fs).cast::<()>())
             .field("rel_dir", &self.rel_dir)
+            .field("flatten_descend", &self.flatten_descend)
             .finish()
     }
 }
@@ -2571,6 +2640,43 @@ mod tests {
         assert_eq!(
             placement_segments(&relative),
             vec!["work".to_string(), "docs".to_string()]
+        );
+    }
+
+    // ---- 降下集約が組む宛先名（descended_flatten_name, #1984）----
+
+    /// マークしたフォルダーの名前・配下の所在・ファイル名を、この順で区切って連結する。
+    ///
+    /// 落ちる条件: 連結の順を間違える（器の名前が頭に来ない）／区切りを 1 つ落とす。
+    #[test]
+    fn descended_flatten_name_joins_the_base_the_subdirs_and_the_name() {
+        assert_eq!(
+            descended_flatten_name("img", &["a".to_string()], "x.png", '_'),
+            Some("img_a_x.png".to_string())
+        );
+    }
+
+    /// 直下のファイル（`sub_dirs` が空）は、器の名前とファイル名だけを 1 つの区切りで繋ぐ。
+    ///
+    /// 落ちる条件: 空の `sub_dirs` でも区切りをもう 1 つ入れてしまい `img__x.png` になる。
+    #[test]
+    fn descended_flatten_name_with_no_subdirs_is_the_base_and_the_name() {
+        assert_eq!(
+            descended_flatten_name("img", &[], "x.png", '_'),
+            Some("img_x.png".to_string())
+        );
+    }
+
+    /// 連結した綴りが宛先で名前にできなければ `None`（畳めない＝出所の名前のまま置く）。
+    ///
+    /// `?` は `is_usable_in_name` が Windows の禁止文字として落とす綴り（`file_name.rs`）。
+    ///
+    /// 落ちる条件: `is_generatable_name` を通さずに組み、Windows が許さない名前を作ってしまう。
+    #[test]
+    fn descended_flatten_name_rejects_a_spelling_the_destination_cannot_name() {
+        assert_eq!(
+            descended_flatten_name("img", &["a?b".to_string()], "x.png", '_'),
+            None
         );
     }
 
