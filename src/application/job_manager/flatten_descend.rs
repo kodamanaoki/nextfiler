@@ -33,6 +33,11 @@
 //!   Move の Undo は宛先の項目を**単一の `src_parent` へ畳んだ名前のまま**戻すので、
 //!   そのままだと n 件が 1 階層へ吐き出される。copy は生成物をごみ箱送りするだけなので
 //!   展開後も可逆のまま。
+//! - **一覧（#1904）からの再試行も降下のまま**。展開でトップレベルが入れ替わるので、
+//!   ジョブが実際に扱った項目列を `TransferReport::sources` で持ち帰り、降りなかった行には
+//!   畳み済み接頭辞（[`folded_prefix`]）を添える。どちらも欠けると再試行が壊れる
+//!   ——前者が無いと展開後のファイルの行が owner を引き当てられずに黙って落ち、後者が
+//!   無いと再試行した枝が接頭辞を失う（PR#2027 の再レビュー）。
 //!
 //! [`WritableFileSystem`]: crate::domain::file_system::WritableFileSystem
 
@@ -84,8 +89,12 @@ const PROGRESS_EVERY: usize = 64;
 /// `note_skipped` するのと同じ扱いで、あちらと違って**ここで載せないと誰も載せない**
 /// （展開後の項目はファイルばかりなので、転送側は降りなかったリンクの存在を知らない）。
 ///
-/// 置き場所（[`UnfinishedItem::rel_dir`]）は**空**。集中複写は宛先の下にサブフォルダーを
-/// 切らないので、一覧から再試行した項目の着地点は宛先の直下になる。
+/// 置き場所（[`UnfinishedItem::rel_dir`]）には**その枝の畳み済み接頭辞**を入れる
+/// （[`folded_prefix`]）。集中複写は宛先の下にサブフォルダーを切らないので、一覧から再試行
+/// した項目の着地点は宛先の直下だが、**名前の頭に付く接頭辞は残さないと失われる**
+/// ——`img/a/broken` を再試行して `broken_x.png` になると、別フォルダーの同名ファイルとの
+/// 衝突をこの機能が防げない。読み替えは `transfer_report_controller::retry_sources` が
+/// `owner.flatten_descend` を見て行う。
 pub(super) fn expand_descended(
     items: &[TransferSource],
     progress: &(dyn Fn(ProgressInfo) + Send + Sync),
@@ -162,11 +171,16 @@ pub(super) fn expand_descended(
                 Err(e) if matches!(e, AppError::OperationCancelled) => return Err(e),
                 Err(e) => {
                     log::warn!("降下集約の列挙に失敗したため配下を諦める {dir:?}: {e}");
+                    // 置き場所は**この枝の畳み済み接頭辞**（下のコメント）。自分の名前は
+                    // `sub_dirs` の末尾なので、そこを落とした列が接頭辞になる。
                     unfinished.push(UnfinishedItem {
                         src: dir,
                         name: dir_name,
                         top_src: item.path.clone(),
-                        rel_dir: Vec::new(),
+                        rel_dir: folded_prefix(
+                            &base,
+                            &sub_dirs[..sub_dirs.len().saturating_sub(1)],
+                        ),
                         kind: UnfinishedKind::Failed {
                             detail: FailureDetail::of(&e),
                         },
@@ -190,7 +204,7 @@ pub(super) fn expand_descended(
                         src: child.path,
                         name: child.name,
                         top_src: item.path.clone(),
-                        rel_dir: Vec::new(),
+                        rel_dir: folded_prefix(&base, &sub_dirs),
                         kind: UnfinishedKind::Skipped,
                     });
                     continue;
@@ -224,6 +238,23 @@ pub(super) fn expand_descended(
     // 分母を確定させた 1 通（進捗ダイアログはここで作られ、転送が始まるまで現れない）。
     progress(collecting(expanded.len(), ""));
     Ok(expanded)
+}
+
+/// 降りなかった項目の [`UnfinishedItem::rel_dir`] に入れる**畳み済み接頭辞の列**（#1984）。
+///
+/// 枠の意味は「トップレベル項目の名前から始まる、その項目を包んでいたものの列」で、通常の
+/// 転送では**宛先の下に切るサブフォルダー**として読まれる。集中複写はサブフォルダーを切らない
+/// ので、`retry_sources` は同じ列を**名前の頭へ畳む材料**として読む（読み替えの分岐は
+/// `owner.flatten_descend` が持つ）。
+///
+/// ここを空にすると、再試行した項目が接頭辞を失って宛先の直下へ素の名前で落ちる
+/// ——`img/broken` を再試行すると `img_broken_x.png` ではなく `broken_x.png` になり、
+/// 別フォルダーの同名ファイルとの衝突をこの機能が防げなくなる（PR#2027 の再レビュー）。
+fn folded_prefix(base: &str, sub_dirs: &[String]) -> Vec<String> {
+    let mut prefix = Vec::with_capacity(sub_dirs.len() + 1);
+    prefix.push(base.to_string());
+    prefix.extend(sub_dirs.iter().cloned());
+    prefix
 }
 
 /// 1 ディレクトリを列挙する。**中断トークンを FS まで渡す**（PR#2027 レビュー P2）。

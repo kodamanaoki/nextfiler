@@ -142,6 +142,18 @@ fn location_of(src: &Path) -> String {
 ///
 /// 投入時のどのトップレベル項目にも結び付かない行は、宛先での置き場所が決まらない。
 /// **推測して宛先直下へ置かない**——利用者が選んでいない場所へ物を作ることになる。
+///
+/// # 降下集約の行は「サブフォルダー」ではなく「名前の頭」へ戻す（#1984）
+///
+/// 集中複写 / 集中移動でフォルダーをマークした転送では、[`UnfinishedItem::rel_dir`] は
+/// **畳み済み接頭辞の列**として記録されている（`flatten_descend::folded_prefix`）。同じ列を
+/// サブフォルダーとして読むと、宛先に `img/broken/` という階層を作ることになり、この機能が
+/// まさに避けている形になる。読み替えの分岐は `owner.flatten_descend` が持つ——**行ではなく
+/// 投入した項目が配置を決める**という #1645 / #1479 からの規約をそのまま延ばしたもの。
+///
+/// あわせて **`flatten_descend` を引き継ぐ**。落とすと、再試行したフォルダーが降下せずに
+/// 階層付きで運ばれる——利用者が頼んだのは平坦化なのに、再試行でだけ逆のことが起きる
+/// （PR#2027 の再レビュー）。
 pub fn retry_sources(
     submitted: &[TransferSource],
     selected: &[&UnfinishedItem],
@@ -152,6 +164,9 @@ pub fn retry_sources(
             // 突き合わせは**投入時トップレベルのパスの一致**だけ。実パス系でもフラット id 系
             // でも同じ 1 本で成立する。
             let owner = submitted.iter().find(|s| s.path == item.top_src)?;
+            if let Some(separator) = owner.flatten_descend {
+                return Some(descended_retry(item, owner, separator));
+            }
             let mut rel_dir = owner.rel_dir.clone();
             rel_dir.extend(item.rel_dir.iter().cloned());
             // 集中複写 / 集中移動（#1479）で畳んだ名前を引き継ぐのは**トップレベル項目
@@ -171,6 +186,35 @@ pub fn retry_sources(
             })
         })
         .collect()
+}
+
+/// 降下集約（#1984）の起点から出た行を再投入用の項目へ組み直す。
+///
+/// `item.rel_dir` は畳み済み接頭辞の列で、先頭が器の宛先名。空なら行は**起点そのもの**
+/// （降りる前に引けなかったフォルダー）で、そのときは器の宛先名を投入時のものから採る
+/// ——接頭辞を作れなかったのは実体を読めなかったからで、配置の指定が変わったわけではない。
+fn descended_retry(
+    item: &UnfinishedItem,
+    owner: &TransferSource,
+    separator: char,
+) -> TransferSource {
+    let dest_name = match item.rel_dir.split_first() {
+        Some((base, sub_dirs)) => crate::domain::file_system::descended_flatten_name(
+            base, sub_dirs, &item.name, separator,
+        ),
+        None => owner.dest_name.clone(),
+    };
+    TransferSource {
+        path: item.src.clone(),
+        name: item.name.clone(),
+        fs: owner.fs.clone(),
+        // 集中複写はサブフォルダーを切らない。接頭辞は `dest_name` へ畳み込んだ。
+        rel_dir: Vec::new(),
+        dest_name,
+        // フォルダーなら再び降りる。**利用者が名指しで再試行した起点**なので、それ自体が
+        // reparse point でも 1 回は降りる（`copy_one_item` の `top_src` と同じ規約）。
+        flatten_descend: Some(separator),
+    }
 }
 
 pub struct TransferReportController;
@@ -250,7 +294,21 @@ impl TransferReportController {
             .iter()
             .filter(|item| selected.contains(&item.src))
             .collect();
-        let sources = retry_sources(&pending.sources, &chosen);
+        // **突き合わせ先は 2 本ある**（#1984）。降下集約はジョブの入口でフォルダーを配下の
+        // ファイルへ展開するので、展開後のトップレベル（`report.sources`）と投入時の項目
+        // （`pending.sources`）のどちらにしか居ない行がある——衝突でスキップされた配下の
+        // ファイルは前者だけ、降りられなかったフォルダーや降りなかった reparse point は
+        // 後者だけに居る。片方だけを渡すと、その行の再試行が黙って落ちる。
+        //
+        // 並べる順は**展開後が先**。両方に居るのは展開されなかった項目（ファイルを
+        // マークした場合）だけで、そのときは同じものが入っているので順序は結果を変えない。
+        let submitted: Vec<TransferSource> = report
+            .sources
+            .iter()
+            .chain(pending.sources.iter())
+            .cloned()
+            .collect();
+        let sources = retry_sources(&submitted, &chosen);
         if sources.is_empty() {
             return;
         }

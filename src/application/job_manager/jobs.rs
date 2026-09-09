@@ -1133,7 +1133,14 @@ impl FileJob for CopyJob {
         undo.finish(&conflict, ctx);
         // 一覧は Undo の記録とは**別の枠**へ書く（#1904）。`undo.finish` は上書きが 1 件でも
         // あれば記録を落とすが、一覧はそういう転送でこそ出す必要がある。
-        *ctx.transfer_report.borrow_mut() = Some(super::TransferReport { unfinished });
+        //
+        // `sources` は**展開後**の項目列（#1984）。降下集約は入口でフォルダーを配下の
+        // ファイルへ展開するので、そこから先のトップレベルは投入時の列に居ない——一覧の
+        // 再試行が owner を引き当てられるよう、ジョブが実際に扱った列を渡す。
+        *ctx.transfer_report.borrow_mut() = Some(super::TransferReport {
+            unfinished,
+            sources: items,
+        });
         result
     }
 }
@@ -1338,7 +1345,14 @@ impl FileJob for MoveJob {
         undo.finish(&conflict, ctx);
         // 一覧は Undo の記録とは**別の枠**へ書く（#1904）。`undo.finish` は上書きが 1 件でも
         // あれば記録を落とすが、一覧はそういう転送でこそ出す必要がある。
-        *ctx.transfer_report.borrow_mut() = Some(super::TransferReport { unfinished });
+        //
+        // `sources` は**展開後**の項目列（#1984）。降下集約は入口でフォルダーを配下の
+        // ファイルへ展開するので、そこから先のトップレベルは投入時の列に居ない——一覧の
+        // 再試行が owner を引き当てられるよう、ジョブが実際に扱った列を渡す。
+        *ctx.transfer_report.borrow_mut() = Some(super::TransferReport {
+            unfinished,
+            sources: items,
+        });
         result
     }
 }

@@ -17,7 +17,8 @@
 use super::super::{CopyJob, FileJob, JobContext, MoveJob};
 use crate::domain::error::AppError;
 use crate::domain::file_system::{
-    FileItem, FileSystem, FileType, ProgressInfo, RelativeLocation, TransferSource, UnfinishedKind,
+    FileItem, FileSystem, FileType, ProgressInfo, RelativeLocation, TransferSource, UnfinishedItem,
+    UnfinishedKind,
 };
 use crate::domain::job_ui::{JobUiDelegate, OverwriteChoice};
 use crate::tests::mocks::{CallLog, FixedChoiceDelegate, MockFileSystem};
@@ -134,8 +135,20 @@ fn run_job(job: impl FileJob) -> Result<(), AppError> {
     run_job_watching(job, &|_| {}, false).0
 }
 
-/// ジョブを実行し、結果と**運ばれなかった項目の一覧**（#1904）を返す。
+/// ジョブを実行し、結果と**運ばれなかった項目の一覧**（#1904）を `(出所, 種別)` で返す。
 fn run_job_report(job: impl FileJob) -> (Result<(), AppError>, Vec<(PathBuf, UnfinishedKind)>) {
+    let (res, unfinished) = run_job_unfinished(job);
+    (
+        res,
+        unfinished
+            .into_iter()
+            .map(|item| (item.src, item.kind))
+            .collect(),
+    )
+}
+
+/// 一覧の行を**まるごと**返す（置き場所まで見たいとき）。
+fn run_job_unfinished(job: impl FileJob) -> (Result<(), AppError>, Vec<UnfinishedItem>) {
     run_job_watching(job, &|_| {}, false)
 }
 
@@ -144,7 +157,7 @@ fn run_job_watching(
     job: impl FileJob,
     progress: &(dyn Fn(ProgressInfo) + Send + Sync),
     cancelled: bool,
-) -> (Result<(), AppError>, Vec<(PathBuf, UnfinishedKind)>) {
+) -> (Result<(), AppError>, Vec<UnfinishedItem>) {
     let cancel = AtomicBool::new(cancelled);
     let ui = FixedChoiceDelegate(OverwriteChoice::Overwrite);
     let ctx = JobContext {
@@ -160,12 +173,7 @@ fn run_job_watching(
         .transfer_report
         .borrow_mut()
         .take()
-        .map(|r| {
-            r.unfinished
-                .into_iter()
-                .map(|item| (item.src, item.kind))
-                .collect()
-        })
+        .map(|r| r.unfinished)
         .unwrap_or_default();
     (res, report)
 }
@@ -473,6 +481,50 @@ fn a_source_that_cannot_be_read_is_reported_instead_of_carried_through() {
     assert!(
         matches!(kind, UnfinishedKind::Failed { .. }),
         "引けなかった項目は「運ぶつもりで運べなかった」: {kind:?}"
+    );
+}
+
+/// 降りなかった行は、**その地点までの畳み済み接頭辞**を置き場所として持ち帰る（#1984）。
+///
+/// 一覧から再試行したとき、`transfer_report_controller::retry_sources` がこの列を名前の頭へ
+/// 畳んで宛先名にする。空にすると再試行だけが接頭辞を失い（`img_a_link` ではなく `link`）、
+/// 別フォルダーの同名ファイルとの衝突をこの機能が防げなくなる。
+///
+/// 落ちる条件: `rel_dir` を空のままにする／自分の名前まで接頭辞に含める（二重に付く）。
+#[test]
+fn a_skipped_row_carries_the_folded_prefix_of_its_branch() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let fs_dyn: Arc<dyn FileSystem> = fs.clone();
+    put_dir(&fs, "C:\\proj\\img", &[("a", true)]);
+    put_dir_with(
+        &fs,
+        "C:\\proj\\img\\a",
+        &[("link", true, REPARSE), ("broken", true, 0)],
+    );
+    // `broken` は列挙結果に現れるが中身を登録しない＝`list_directory` が失敗する。
+
+    let (res, unfinished) = run_job_unfinished(copy_job(
+        vec![marked_dir("C:\\proj\\img", "", &fs_dyn)],
+        &fs_dyn,
+    ));
+    res.expect("コピーは成功するべき");
+
+    let placed: Vec<(String, Vec<String>)> = unfinished
+        .iter()
+        .map(|item| (item.name.clone(), item.rel_dir.clone()))
+        .collect();
+    assert_eq!(
+        placed,
+        vec![
+            // 降りなかったリンク: 接頭辞は「器の名前 → そこまでの所在」。自分の名前は含まない。
+            ("link".to_string(), vec!["img".to_string(), "a".to_string()]),
+            // 列挙に失敗した枝: 自分の名前（`broken`）を落とした列が接頭辞。
+            (
+                "broken".to_string(),
+                vec!["img".to_string(), "a".to_string()]
+            ),
+        ],
+        "畳み済み接頭辞を持ち帰ること"
     );
 }
 

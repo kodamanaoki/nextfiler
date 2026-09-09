@@ -310,6 +310,97 @@ fn the_submitted_relative_dir_is_carried_over() {
     assert_eq!(out[0].rel_dir, vec!["group".to_string(), "box".to_string()]);
 }
 
+// ─── 降下集約（#1984）の再試行 ──────────────────────────────────────────
+
+/// 降下の指示が付いたフォルダー 1 件（`apply_placement` が `Flatten` で組む形）。
+fn marked_folder(path: &str, dest_name: Option<&str>) -> TransferSource {
+    let mut src = top(path);
+    src.dest_name = dest_name.map(str::to_string);
+    src.flatten_descend = Some('_');
+    src
+}
+
+/// 降りられなかった**起点そのもの**を再試行すると、降下の指示ごと戻る。
+///
+/// 落ちる条件: `flatten_descend` を落とす——再試行でだけフォルダーが階層付きで運ばれる。
+/// 利用者が頼んだのは平坦化なので、これは「今回避けた不正動作が再試行に残る」形になる
+/// （PR#2027 の再レビュー）。
+#[test]
+fn a_descending_origin_retries_with_the_descent_intact() {
+    let submitted = vec![marked_folder(r"C:\src\img", None)];
+    let out = retry(&submitted, &[failed(r"C:\src\img", "boom")]);
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].flatten_descend, Some('_'), "降下の指示ごと戻ること");
+    assert!(
+        out[0].rel_dir.is_empty(),
+        "集中複写はサブフォルダーを切らない: {:?}",
+        out[0].rel_dir
+    );
+    assert_eq!(out[0].dest_name, None, "起点の宛先名は投入時のまま");
+}
+
+/// 一覧が所在を載せていた（検索結果からの）起点なら、畳んだ器の名前も戻る。
+#[test]
+fn a_descending_origin_keeps_the_folded_container_name() {
+    let submitted = vec![marked_folder(r"C:\src\img", Some("proj_img"))];
+    let out = retry(&submitted, &[failed(r"C:\src\img", "boom")]);
+    assert_eq!(out[0].dest_name.as_deref(), Some("proj_img"));
+    assert_eq!(out[0].flatten_descend, Some('_'));
+}
+
+/// **降りた先の枝は、その地点までの畳み済み接頭辞を保つ。**
+///
+/// `img/broken` を再試行して `broken_x.png` になると、別フォルダーの同名ファイルとの衝突を
+/// この機能が防げない。`rel_dir` は畳み済み接頭辞の列（`folded_prefix`）なので、
+/// サブフォルダーとしてではなく**名前の頭へ畳んで**読む。
+///
+/// 落ちる条件: `rel_dir` をサブフォルダーとして読む（宛先に `img/` を作る）／接頭辞を捨てる。
+#[test]
+fn a_descended_branch_keeps_its_folded_prefix() {
+    let submitted = vec![marked_folder(r"C:\src\img", None)];
+    let item = descendant(r"C:\src\img", &["img", "a"], r"C:\src\img\a\broken");
+    let out = retry(&submitted, &[item]);
+    assert_eq!(
+        out[0].dest_name.as_deref(),
+        Some("img_a_broken"),
+        "接頭辞（器の名前 → 途中の所在）を名前の頭へ畳むこと"
+    );
+    assert!(
+        out[0].rel_dir.is_empty(),
+        "宛先にフォルダーを作らないこと: {:?}",
+        out[0].rel_dir
+    );
+    assert_eq!(out[0].flatten_descend, Some('_'), "枝の中もさらに降りる");
+}
+
+/// 展開後のファイルの行は、**展開後の項目**を owner として引き当てる（#1984）。
+///
+/// 降下集約はジョブの入口でフォルダーを配下のファイルへ展開するので、衝突でスキップされた
+/// 配下ファイルの `top_src` は投入時の項目列に**存在しない**。展開後の列を渡さないと
+/// `retry_sources` がその行を落とし、一覧に出ているのに「再試行」が何も起きないボタンになる
+/// （PR#1915 の P2 と同じ壊れ方）。
+#[test]
+fn an_expanded_file_row_retries_through_the_post_expansion_owner() {
+    // ジョブが実際にトップレベルとして扱った項目（`expand_descended` の出力）。
+    let mut expanded = top(r"C:\src\img\a\x.png");
+    expanded.dest_name = Some("img_a_x.png".to_string());
+    // 投入時の項目はマークしたフォルダーだけ——この行はこちらには結び付かない。
+    let submitted = vec![expanded, marked_folder(r"C:\src\img", None)];
+
+    let out = retry(&submitted, &[skipped(r"C:\src\img\a\x.png")]);
+    assert_eq!(out.len(), 1, "行が落ちていないこと");
+    assert_eq!(out[0].path, PathBuf::from(r"C:\src\img\a\x.png"));
+    assert_eq!(
+        out[0].dest_name.as_deref(),
+        Some("img_a_x.png"),
+        "畳んだ名前のまま再投入すること"
+    );
+    assert_eq!(
+        out[0].flatten_descend, None,
+        "展開後の項目はファイル——二度目の降下は起きない"
+    );
+}
+
 /// **投入時のどのトップレベルにも結び付かない行は落とす。** 宛先での置き場所が決まらない
 /// ものを宛先直下へ推測で置くと、利用者が選んでいない場所に物ができる。
 #[test]

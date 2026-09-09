@@ -207,6 +207,19 @@ pub mod file_op {
 pub struct TransferReport {
     /// 届かなかった項目。トップレベルとは限らない（配下の葉も入る）。
     pub unfinished: Vec<crate::domain::file_system::UnfinishedItem>,
+    /// **ジョブが実際にトップレベルとして扱った項目列**（#1984）。
+    ///
+    /// 通常は投入されたものと同じだが、降下集約（`flatten_descend`）は入口でフォルダーを
+    /// 配下のファイルへ**展開する**ので、そこから先のトップレベルは投入時の項目列に
+    /// 存在しない。一覧の行はその展開後の項目を `top_src` として名乗るため、
+    /// **投入時の列だけでは再試行の owner を引き当てられない**——`retry_sources` は
+    /// 引き当てに失敗した行を落とすので、「再試行」が何も起きないボタンになる
+    /// （PR#1915 の P2 と同じ壊れ方）。
+    ///
+    /// 一覧の側は投入時の列と**両方**を見る。降下の起点そのもの（降りられなかった
+    /// フォルダー・降りなかった reparse point）は展開後の列に居らず、投入時の列にしか
+    /// 居ないため、どちらか片方では足りない。
+    pub sources: Vec<crate::domain::file_system::TransferSource>,
 }
 
 impl TransferReport {
