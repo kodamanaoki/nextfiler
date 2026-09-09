@@ -43,7 +43,6 @@ impl OpLabel {
         self.target = Some(target);
         self
     }
-
 }
 
 /// 対象の要約を組む。
@@ -91,7 +90,6 @@ mod tests {
         let label = OpLabel::new("動詞".to_string()).with_target("対象".to_string());
         assert_eq!(label.target.as_deref(), Some("対象"));
     }
-
 
     #[test]
     fn summarize_targets_uses_the_name_alone_for_a_single_item() {

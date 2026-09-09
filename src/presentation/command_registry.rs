@@ -2964,6 +2964,23 @@ pub const COMMANDS: &[Command] = &[
         enabled: always,
         checked: None,
     },
+    // ジョブ一覧（#2019）。Exclusive レーンの順番待ちは UI から見えないので、実行中・待機中を
+    // 並べて個別に止められるようにする。既定キーは持たない（メニューとコマンドパレットから
+    // 起動。`[keybindings]` で任意に割り当てられる）。
+    Command {
+        id: menu::IDM_TOOLS_JOB_LIST,
+        name: "jobs",
+        name_key: "cmd-job-list",
+        menu_key: Some("menu-job-list"),
+        glyph: None,
+        accel_key: None,
+        aliases: &["job-list", "queue", "tasks"],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::Misc,
+        enabled: always,
+        checked: None,
+    },
     // ウィンドウを主モニター中央へ（#1419）。モニター構成が変わってウィンドウを見失ったときの
     // 手動の復帰手段。既定キーは持たない（`[keybindings]` で割り当てられる）。
     Command {

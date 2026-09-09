@@ -449,6 +449,12 @@ let jobs: Vec<JobDescriptor> = job_manager.list_jobs(); // 未完了ジョブを
   `DuplicateNameResolved`（#1087）だけは結果を表示に使うのではなく、受け取った UI が**そこで初めて入力
   ダイアログを開く**（解決した一意名がダイアログの初期値になる）。
 - 詳細なメッセージフローは [`async_message_flow.md`](async_message_flow.md) を参照。
+- 未完了ジョブの一覧は `JobManager::list_jobs()`（#2018）が返し、**ジョブ一覧**（#2019、
+  `presentation/dialogs/job_list_dialog.rs`）が出す。待機中か実行中かを知っているのは
+  `JobManager` だけで、対象の要約を持っているのは投入時に控えた UI 側の `pending_op_labels`
+  だけなので、行はその 2 つを突き合わせて組む（`presentation/components/job_list.rs`）。
+  一覧からの中止は進捗ダイアログの中止ボタンと同じ `AppMessage::FileOpCancel` へ落ち、
+  合流点は `handle_file_op_cancel` の 1 つのまま。
 
 ## 後続子 Issue のスコープ外
 

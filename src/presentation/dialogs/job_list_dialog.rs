@@ -331,7 +331,11 @@ impl DialogState {
                 Some(LPARAM(LVNI_SELECTED)),
             )
             .0;
-            if index < 0 { None } else { Some(index as usize) }
+            if index < 0 {
+                None
+            } else {
+                Some(index as usize)
+            }
         }
     }
 
@@ -386,14 +390,10 @@ impl DialogState {
             };
             SendMessageW(lv, LVM_DELETEALLITEMS, None, None);
             for (row, item) in self.rows.iter().enumerate() {
-                for (col_index, text) in [
-                    &item.operation,
-                    &item.target,
-                    &item.submitted,
-                    &item.status,
-                ]
-                .iter()
-                .enumerate()
+                for (col_index, text) in
+                    [&item.operation, &item.target, &item.submitted, &item.status]
+                        .iter()
+                        .enumerate()
                 {
                     let mut wide: Vec<u16> =
                         text.encode_utf16().chain(std::iter::once(0)).collect();
@@ -621,7 +621,10 @@ mod tests {
             let xs = DialogHelper::calc_right_aligned_buttons(client, 2, dpi);
             assert_eq!(xs.len(), 2);
             for x in &xs {
-                assert!(*x >= 0, "{dpi} DPI: ボタンがクライアント左端より外に出ている（x={x}）");
+                assert!(
+                    *x >= 0,
+                    "{dpi} DPI: ボタンがクライアント左端より外に出ている（x={x}）"
+                );
                 assert!(
                     x + width <= client,
                     "{dpi} DPI: ボタンがクライアント右端 {client} を {} はみ出している",
@@ -708,7 +711,8 @@ mod tests {
         // 先頭が完了して消えた並び。同じ行番号 2 は今や別のジョブを指す。
         let after = [row(2, "実行中"), row(3, "待機中")];
         assert_ne!(
-            after[2 - 1].id, after[0].id,
+            after[2 - 1].id,
+            after[0].id,
             "検査の前提が壊れている（並びがずれていない）"
         );
 
