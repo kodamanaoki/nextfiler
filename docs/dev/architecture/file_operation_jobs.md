@@ -15,7 +15,8 @@ Application  JobManager (job_manager.rs)
                ├── Exclusive レーン: 単一ワーカースレッド + キュー（直列実行）
                ├── Concurrent レーン: ジョブごとに spawn（無制限・並列実行）
                ├── cancellation_tokens: HashMap<JobId, Arc<AtomicBool>>
-               └── registry: HashMap<JobId, JobStatus>
+               └── registry: HashMap<JobId, JobEntry>（状態 / レーン / op_type / 投入時刻）
+                        └── list_jobs() -> Vec<JobDescriptor>（未完了ジョブを投入順に列挙）
                         │ holds / executes
              FileJob (trait, job_manager/jobs.rs)
                ├── lane() -> JobLane { Exclusive | Concurrent }
@@ -353,12 +354,15 @@ pub trait JobUiDelegate: Send + Sync {
 let items = TransferSource::all_from(srcs, names, &src_fs); // 混在なら自前で組む（#1644）
 let id: Option<JobId> = job_manager.request_copy_items(items, dst, dest_fs, hwnd);
 let status: Option<JobStatus> = job_manager.job_status(id);
+let jobs: Vec<JobDescriptor> = job_manager.list_jobs(); // 未完了ジョブを投入順に（#2018）
 ```
 
 - `request_*` メソッドは対応するジョブを生成して `submit()` し、`Option<JobId>` を返す
   （空リスト等で未投入の場合は `None`）。
-- `submit()` は `JobId` を採番し、`registry` に `Queued`・`cancellation_tokens` にトークンを登録した上で、
+- `submit()` は `JobId` を採番し、`registry` に `JobEntry`（`Queued` ＋ レーン・`op_type`・投入時刻）と
+  `cancellation_tokens` にトークンを登録した上で、
   ジョブの `lane()` に応じて Exclusive ワーカーへ送る／Concurrent スレッドを spawn する。
+  **記述子の材料が採れるのはここだけ**で、この後ジョブ本体は channel か spawn したスレッドへ渡る。
 - 各レーンは受信したジョブを `Queued` → `Running` と状態遷移させながら `execute()` し、完了時に
   `FileOperationNotifier` で UI スレッドへ通知する。
 - `registry` は**実行中ジョブの追跡専用**で、完了（成功/失敗/キャンセル）したジョブのエントリは
@@ -366,6 +370,13 @@ let status: Option<JobStatus> = job_manager.job_status(id);
   終了状態は registry に残らないため、`job_status()` は完了後 `None` を返す（成否は通知側で伝える）。
   なお Undo/Redo は registry を参照せず、`FileOperationNotifier::notify_complete` の成否と
   `TransferUndoInfo` から独自の履歴スタックを更新する（#541）。
+- `list_jobs()` は**未完了ジョブ（待機中・実行中の両方）**を `JobDescriptor`
+  （`JobId` / `JobStatus` / `JobLane` / `op_type` / 投入時刻）として `JobId` 昇順で返す（#2018）。
+  採番が単調なので昇順＝投入順で、**同じ時刻に投入された 2 件でも並びが決定的**になる。
+  完了したジョブは registry から消えるので現れない。
+  **表示文言は載せない**——application 層へ i18n（`fl!`）を持ち込まないため、UI 側が `op_type` から
+  引く。対象の要約（「`report.txt` ほか 3 件 → `D:\backup`」）も UI 側の持ち物で、
+  `WindowState.ui.pending_op_labels` の `OpLabel` にある。
 - `request_cancel(JobId)` は対象ジョブのトークンを立てる。キュー待機中のジョブも対象で、
   実行直前にトークンが立っていれば実行せず `Cancelled` として完了する。
 
