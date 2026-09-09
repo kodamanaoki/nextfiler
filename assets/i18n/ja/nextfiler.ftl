@@ -938,7 +938,6 @@ progress-operation-restore-all = すべて復元中...
 # ジョブ一覧（#2019）が読む対象の要約（#2018）。進捗ダイアログには出さない。
 op-target-many = { $name } ほか { $count } 件
 op-target-to-dest = { $target } → { $dest }
-op-label-with-target = { $operation }: { $target }
 
 # 一括リネームダイアログ（#935・親 #43）
 batch-rename-title = 一括リネーム

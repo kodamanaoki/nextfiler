@@ -945,7 +945,6 @@ progress-operation-restore-all = Restoring all...
 # Target summary read by the job list (#2019, #2018). Not shown in the progress dialog.
 op-target-many = { $name } and { $count } more
 op-target-to-dest = { $target } → { $dest }
-op-label-with-target = { $operation }: { $target }
 
 # Batch rename dialog (#935, parent #43)
 batch-rename-title = Batch Rename
