@@ -144,14 +144,13 @@ pub enum OperationRecord {
         dest_fs: Arc<dyn FileSystem>,
         dest_dir: PathBuf,
         items: Vec<(PathBuf, PathBuf)>,
-        /// 階層再現（#1645）の配置。規約は [`PendingTransfer::rel_dirs`] と同じ。
-        rel_dirs: HashMap<PathBuf, Vec<String>>,
-        /// 集中複写 / 集中移動（#1479）で宛先が名乗った名前。規約は
-        /// [`PendingTransfer::dest_names`] と同じ。
-        dest_names: HashMap<PathBuf, String>,
+        /// 項目ごとの配置（#1645 / #1479）。規約は [`PendingTransfer::placements`] と同じ
+        /// （キーは出所パス）。
+        placements: ItemPlacements,
     },
     /// 上書きなしの移動。`src_parent` は出所ディレクトリ（投入時に捕捉した Undo の戻し先）。
     /// Undo = `dest` 群を `src_parent` へ move（元の場所へ戻す）。Redo = `src` 群を `dest_dir` へ。
+    /// 降下集約（#1984）を含む move では、戻し先の階層と名前まで `undo_placements` が持つ（#2030）。
     /// 同一 FS（ローカル, #560）と FS 跨ぎ（ローカル⇔クラウド双方向／別アカウント間, #542）の双方を
     /// 表す。`request_move_items` が `is_same_filesystem` でネイティブ／戻し転送を自動選択する。
     Move {
@@ -160,11 +159,18 @@ pub enum OperationRecord {
         dest_dir: PathBuf,
         items: Vec<(PathBuf, PathBuf)>,
         src_parent: PathBuf,
-        /// 階層再現（#1645）の配置。規約は [`PendingTransfer::rel_dirs`] と同じ。
-        rel_dirs: HashMap<PathBuf, Vec<String>>,
-        /// 集中複写 / 集中移動（#1479）で宛先が名乗った名前。規約は
-        /// [`PendingTransfer::dest_names`] と同じ。
-        dest_names: HashMap<PathBuf, String>,
+        /// 項目ごとの**前向きの**配置（#1645 / #1479）。規約は [`PendingTransfer::placements`]
+        /// と同じ（キーは出所パス）。Redo が使う。
+        placements: ItemPlacements,
+        /// 項目ごとの**戻し先**の配置（#2030）。**キーは宛先パス**で、値は「`src_parent` から
+        /// 元の親までのセグメント列」と「元の名前」。空 ＝ 従来の戻し方（`src_parent` の直下へ
+        /// 宛先で名乗っていた名前のまま）。
+        ///
+        /// [`placements`](Self::Move::placements) で兼ねられない——あちらは**前向きの**配置を
+        /// 出所パスで引く別物で、降下集約（#1984）では「宛先に着いた畳んだ名前」しか語らない。
+        /// 埋まるのは降下した move だけで、そのときは
+        /// [`build_transfer_record`] が両向きを `items` から導き、**導けなければ非可逆**へ倒す。
+        undo_placements: ItemPlacements,
         /// 転送時にアクセス権を調整した項目の、**調整前**のアクセス権（#1583）。設定が既定
         /// （現行挙動）なら空。
         ///
@@ -280,6 +286,47 @@ impl OperationRecord {
 
 /// copy/move 投入時に保持し、完了通知の `TransferUndoInfo`（実宛先）と突き合わせて
 /// Copy/Move レコードを確定するための文脈（#560）。
+/// 項目ごとの**置き場所と名前**（#1645 / #1479 / #2030）。空 ＝ 従来の転送（宛先直下・出所の
+/// 名前のまま）で、片方だけ埋まることもある（集中複写は名前だけ畳み、サブフォルダーを切らない）。
+///
+/// **どちらの向きで引くかは持ち主が決める。** 前向きの配置
+/// （[`PendingTransfer::placements`] / [`OperationRecord::Move::placements`]）は**出所パス**で、
+/// 戻し先の配置（[`OperationRecord::Move::undo_placements`]）は**宛先パス**で引く。同じ形を
+/// 2 つの向きに使うので、キーが何かは必ず持ち主の側に書く。
+///
+/// [`OperationRecord::Move::placements`]: OperationRecord::Move
+/// [`OperationRecord::Move::undo_placements`]: OperationRecord::Move
+#[derive(Clone, Default)]
+pub struct ItemPlacements {
+    /// 宛先の下に切るサブフォルダーのセグメント列（[`TransferSource::rel_dir`]）。宛先直下へ
+    /// 置く項目は載せない。
+    pub rel_dirs: HashMap<PathBuf, Vec<String>>,
+    /// 宛先で名乗る名前（[`TransferSource::dest_name`]）。出所の名前のまま置く項目は載せない。
+    pub dest_names: HashMap<PathBuf, String>,
+}
+
+impl ItemPlacements {
+    /// 転送へ渡す項目列から前向きの配置を写す（#1645 / #1479）。
+    fn of_sources(sources: &[TransferSource]) -> Self {
+        Self {
+            rel_dirs: sources
+                .iter()
+                .filter(|s| !s.rel_dir.is_empty())
+                .map(|s| (s.path.clone(), s.rel_dir.clone()))
+                .collect(),
+            dest_names: sources
+                .iter()
+                .filter_map(|s| s.dest_name.clone().map(|name| (s.path.clone(), name)))
+                .collect(),
+        }
+    }
+
+    /// 1 件も配置を持たないか（＝従来の平坦な転送）。
+    pub fn is_empty(&self) -> bool {
+        self.rel_dirs.is_empty() && self.dest_names.is_empty()
+    }
+}
+
 pub struct PendingTransfer {
     pub is_move: bool,
     /// 出所 FS。`None` は出所が**複数の FS にまたがる**（合成一覧からの転送, #1644）ことを
@@ -294,28 +341,29 @@ pub struct PendingTransfer {
     /// `None` は戻し先を一意に定められない（外部ドロップ #588 で CF_HDROP が複数の親を含む）こと
     /// を表し、その move は非可逆（`Opaque`）として記録される。
     pub src_dir: Option<PathBuf>,
-    /// 階層再現転送（#1645）で、項目ごとに宛先の下へ切ったサブフォルダー（出所パス → セグメント列）。
-    /// 宛先直下へ置いた項目は載せない＝**空マップが従来の平坦な転送**。
+    /// 項目ごとの配置（#1645 / #1479）。**キーは出所パス**。
     ///
     /// Redo は記録から前向き転送を組み直すので、ここが無いと `dest_dir` だけが渡り、
     /// **Redo だけが黙って平坦化する**（別フォルダーの同名ファイルが 1 つの宛先で衝突する
     /// ＝この機能が防ぐはずのもの）。
-    pub rel_dirs: HashMap<PathBuf, Vec<String>>,
-    /// 集中複写 / 集中移動（#1479）で、項目ごとに**宛先で名乗った名前**（出所パス → 名前）。
-    /// 出所の名前のまま置いた項目は載せない＝**空マップが従来の転送**。
+    pub placements: ItemPlacements,
+    /// 降下集約（#1984）の指示を含む転送か。
     ///
-    /// 理由は [`rel_dirs`](Self::rel_dirs) と同じ。ここが無いと Redo だけが元の名前へ戻り、
-    /// 別フォルダーの同名ファイルが 1 つの宛先で衝突する——この機能が防ぐはずのものが
-    /// Redo でだけ起きる。
-    pub dest_names: HashMap<PathBuf, String>,
+    /// move の Undo は**項目ごとの戻し先**を要する（#2030）——降下した転送の項目は
+    /// `src_dir` の直下ではなく階層の奥に居て、宛先では畳んだ名前を名乗っているため。印を
+    /// 投入時から持ち回るのは、記録側（[`build_transfer_record`]）が「戻し先を導けなければ
+    /// 非可逆」を**降下した転送にだけ**課すため。全 move に課すと、パスの包含関係を持たない
+    /// フラット id のクラウド（`gdrive://{id}`）では**普通の** move まで非可逆へ落ちる。
+    pub descended: bool,
 }
 
 impl PendingTransfer {
     /// ジョブへ渡すのと**同じ項目列**から文脈を組む。
     ///
-    /// 出所 FS（`src_fs`）と配置（`rel_dirs`）はどちらも項目列から導かれる値なので、呼び出し側に
-    /// 組み立てさせない——**同じ材料から 2 度導く形にすると、片方だけ更新し忘れる**。実際、
-    /// 配置を投入側で組む形にしていた間は、そこを空にしても全テストが緑のままだった（#1645）。
+    /// 出所 FS（`src_fs`）・配置（`placements`）・降下の印（`descended`）はいずれも項目列から
+    /// 導かれる値なので、呼び出し側に組み立てさせない——**同じ材料から 2 度導く形にすると、
+    /// 片方だけ更新し忘れる**。実際、配置を投入側で組む形にしていた間は、そこを空にしても全
+    /// テストが緑のままだった（#1645）。
     pub fn from_sources(
         is_move: bool,
         sources: &[TransferSource],
@@ -329,15 +377,8 @@ impl PendingTransfer {
             dest_fs,
             dest_dir,
             src_dir,
-            rel_dirs: sources
-                .iter()
-                .filter(|s| !s.rel_dir.is_empty())
-                .map(|s| (s.path.clone(), s.rel_dir.clone()))
-                .collect(),
-            dest_names: sources
-                .iter()
-                .filter_map(|s| s.dest_name.clone().map(|name| (s.path.clone(), name)))
-                .collect(),
+            placements: ItemPlacements::of_sources(sources),
+            descended: sources.iter().any(|s| s.flatten_descend.is_some()),
         }
     }
 }
@@ -777,6 +818,16 @@ fn rebuild_redo_record(
 
 /// `paths` の各要素の表示名（`file_name`）を返す。Copy/Move の Undo は常にローカル FS が
 /// 対象（`as_shell_actionable` 必須）のため、`file_name` が実名になる。
+/// 記録した `(出所, 宛先)` 対から**出所**だけを取り出す。Redo（前向きのやり直し）が触る側。
+fn srcs_of(items: &[(PathBuf, PathBuf)]) -> Vec<PathBuf> {
+    items.iter().map(|(src, _)| src.clone()).collect()
+}
+
+/// 記録した `(出所, 宛先)` 対から**宛先**だけを取り出す。Undo（戻し・削除）が触る側。
+fn dests_of(items: &[(PathBuf, PathBuf)]) -> Vec<PathBuf> {
+    items.iter().map(|(_, dest)| dest.clone()).collect()
+}
+
 fn file_names(paths: &[PathBuf]) -> Vec<String> {
     paths
         .iter()
@@ -817,8 +868,7 @@ fn target_paths(
     dir: HistoryDirection,
 ) -> Option<(&Arc<dyn FileSystem>, Vec<PathBuf>)> {
     use HistoryDirection::{Redo, Undo};
-    let dests = |items: &[(PathBuf, PathBuf)]| items.iter().map(|(_, d)| d.clone()).collect();
-    let srcs = |items: &[(PathBuf, PathBuf)]| items.iter().map(|(s, _)| s.clone()).collect();
+    let (dests, srcs) = (dests_of, srcs_of);
     match (record, dir) {
         (OperationRecord::Rename { fs, new_path, .. }, Undo) => Some((fs, vec![new_path.clone()])),
         (OperationRecord::Rename { fs, old_path, .. }, Redo) => Some((fs, vec![old_path.clone()])),
@@ -935,27 +985,109 @@ pub(crate) fn source_parent_location(
     }
 }
 
-/// Redo の前向き転送の項目列を、記録した `(出所, 宛先)` 対と配置から組み直す（#1645 / #1479）。
+/// 転送の項目列を、記録した配置ごと組み直す（#1645 / #1479 / #2030）。`paths` を引ける形で
+/// `placements` を渡すこと（前向きなら出所パス、戻し転送なら宛先パス）。
 ///
 /// **配置まで復元する。** `dest_dir` だけを渡すと階層再現の Redo が平坦化し、集中複写の Redo は
 /// 元の名前へ戻る。どちらも別フォルダーの同名ファイルが 1 つの宛先で衝突する——この機能が防ぐ
-/// はずのものが Redo でだけ起きる。記録に無い出所（従来の転送）は空のまま＝宛先直下・出所の名前。
-fn redo_sources(
-    items: &[(PathBuf, PathBuf)],
-    src_fs: &Arc<dyn FileSystem>,
-    rel_dirs: &HashMap<PathBuf, Vec<String>>,
-    dest_names: &HashMap<PathBuf, String>,
+/// はずのものが Redo でだけ起きる。戻し転送（#2030）でも同じで、配置を載せないと階層に散って
+/// いた n 件が 1 か所へ畳んだ名前で吐き出される。記録に無いパス（従来の転送）は空のまま
+/// ＝宛先直下・そのパスの名前。
+fn placed_sources(
+    paths: Vec<PathBuf>,
+    fs: &Arc<dyn FileSystem>,
+    placements: &ItemPlacements,
 ) -> Vec<TransferSource> {
-    let srcs: Vec<PathBuf> = items.iter().map(|(src, _)| src.clone()).collect();
-    let names = file_names(&srcs);
-    TransferSource::all_from(srcs, names, src_fs)
+    let names = file_names(&paths);
+    TransferSource::all_from(paths, names, fs)
         .into_iter()
         .map(|source| {
-            let rel = rel_dirs.get(&source.path).cloned().unwrap_or_default();
-            let dest_name = dest_names.get(&source.path).cloned();
+            let rel = placements
+                .rel_dirs
+                .get(&source.path)
+                .cloned()
+                .unwrap_or_default();
+            let dest_name = placements.dest_names.get(&source.path).cloned();
             source.with_rel_segments(rel).with_dest_name(dest_name)
         })
         .collect()
+}
+
+/// `base` から見た `path` の位置を項目ごとに割り出す（#2030）。**1 件でも割れなければ `None`**。
+///
+/// `pairs` は `(引くときのキー, 割る対象のパス)`。降下集約（#1984）を含む move の記録では、
+/// 戻し先を「宛先パス → 出所の階層と名前」で引きたいので `(dest, src)` を、Redo の前向き配置を
+/// 「出所パス → 宛先の階層と名前」で引きたいので `(src, dest)` を渡す。
+///
+/// # 導けない FS がある
+///
+/// フラット id のクラウド（`gdrive://{id}` / `box://{id}`）は親子でパスの包含関係を持たないので
+/// `strip_prefix` が必ず外れる（`UnfinishedItem::top_src` が「パスから辿ってはいけない」と書いて
+/// いるのと同じ理由）。**そこは `None` を返して呼び出し側を非可逆へ倒す**——半端に導いた場所へ
+/// 戻すのは、戻さないより悪い。
+///
+/// 綴りの検証は転送側と同じ規則で行う。セグメントは
+/// [`is_plain_child_name`](crate::domain::fs_boundary_path::is_plain_child_name)
+/// （[`TransferSource::with_rel_dir`] が課すもの）、名前は
+/// [`is_generatable_name`](crate::domain::file_name::is_generatable_name)
+/// （[`TransferSource::with_flattened_name`] が課すもの）。**`with_rel_segments` /
+/// `with_dest_name` は「検証済みの値をそのまま写す」契約**なので、検証はここでしか行われない。
+fn derive_placements<'a>(
+    pairs: impl Iterator<Item = (&'a PathBuf, &'a PathBuf)>,
+    base: &std::path::Path,
+) -> Option<ItemPlacements> {
+    let mut placements = ItemPlacements::default();
+    for (key, path) in pairs {
+        let rest = path.strip_prefix(base).ok()?;
+        let mut segments: Vec<String> = Vec::new();
+        for component in rest.components() {
+            let std::path::Component::Normal(segment) = component else {
+                return None;
+            };
+            segments.push(segment.to_str()?.to_string());
+        }
+        let name = segments.pop()?;
+        if !crate::domain::file_name::is_generatable_name(&name) {
+            return None;
+        }
+        if !segments
+            .iter()
+            .all(|s| crate::domain::fs_boundary_path::is_plain_child_name(s))
+        {
+            return None;
+        }
+        if !segments.is_empty() {
+            placements.rel_dirs.insert(key.clone(), segments);
+        }
+        placements.dest_names.insert(key.clone(), name);
+    }
+    Some(placements)
+}
+
+/// move の記録が持つ 2 つの配置（前向き / 戻し先）を決める（#2030）。**どちらか片方でも
+/// 導けなければ `None`** で、呼び出し側はそれを非可逆へ倒す。
+///
+/// 降下集約（#1984）を含まない転送は投入時の値をそのまま通し、戻し先は空＝従来の戻し方
+/// （`src_parent` の直下へ宛先で名乗っていた名前のまま）。**そこへ導出を課してはいけない**
+/// ——パスの包含関係を持たないフラット id のクラウドでは普通の move まで非可逆へ落ちる。
+///
+/// 降下した転送では**両方を `items` から導き直す**。投入時の `placements` は展開前のフォルダーを
+/// 指していて展開後のファイルでは引けず、そのままだと Redo だけが畳んだ名前を失って平坦化する
+/// （#1645 の「記録・逆操作・再適用の 3 つを数える」）。
+fn transfer_placements(
+    descended: bool,
+    forward: ItemPlacements,
+    items: &[(PathBuf, PathBuf)],
+    dest_dir: &std::path::Path,
+    src_parent: &std::path::Path,
+) -> Option<(ItemPlacements, ItemPlacements)> {
+    if !descended {
+        return Some((forward, ItemPlacements::default()));
+    }
+    Some((
+        derive_placements(items.iter().map(|(src, dest)| (src, dest)), dest_dir)?,
+        derive_placements(items.iter().map(|(src, dest)| (dest, src)), src_parent)?,
+    ))
 }
 
 /// `PendingTransfer` と完了時の `TransferUndoInfo` から Copy/Move レコードを確定する（#560）。
@@ -1004,6 +1136,15 @@ fn build_transfer_record(
         let Some(src_parent) = pt.src_dir else {
             return opaque;
         };
+        let Some((placements, undo_placements)) = transfer_placements(
+            pt.descended,
+            pt.placements,
+            &items,
+            &pt.dest_dir,
+            &src_parent,
+        ) else {
+            return opaque;
+        };
         OperationRecord::Move {
             src_fs,
             dest_fs: pt.dest_fs,
@@ -1012,8 +1153,8 @@ fn build_transfer_record(
             // 戻し先は投入時に捕捉した実ディレクトリ。ID ベース FS（GD）でも親フォルダーを
             // 正しく指すため、cloud→local 方向の Undo でも元の場所へ復元できる（#542）。
             src_parent,
-            rel_dirs: pt.rel_dirs,
-            dest_names: pt.dest_names,
+            placements,
+            undo_placements,
             acl_snapshots,
         }
     } else {
@@ -1027,8 +1168,7 @@ fn build_transfer_record(
             dest_fs: pt.dest_fs,
             dest_dir: pt.dest_dir,
             items,
-            rel_dirs: pt.rel_dirs,
-            dest_names: pt.dest_names,
+            placements: pt.placements,
         }
     }
 }
@@ -1070,14 +1210,23 @@ fn build_partial_transfer_record(
         }
         // 戻し先が一意に定まらない（複数親の外部 move, #588）ときは記録しない。
         let src_parent = pt.src_dir?;
+        // 降下集約（#1984）の扱いは `build_transfer_record` と同じ規則で（#2030）。部分実行
+        // でも項目ごとの戻し先は要り、導けなければ記録しない。
+        let (placements, undo_placements) = transfer_placements(
+            pt.descended,
+            pt.placements,
+            &items,
+            &pt.dest_dir,
+            &src_parent,
+        )?;
         Some(OperationRecord::Move {
             src_fs,
             dest_fs: pt.dest_fs,
             dest_dir: pt.dest_dir,
             items,
             src_parent,
-            rel_dirs: pt.rel_dirs,
-            dest_names: pt.dest_names,
+            placements,
+            undo_placements,
             acl_snapshots,
         })
     } else {
@@ -1090,8 +1239,7 @@ fn build_partial_transfer_record(
             dest_fs: pt.dest_fs,
             dest_dir: pt.dest_dir,
             items,
-            rel_dirs: pt.rel_dirs,
-            dest_names: pt.dest_names,
+            placements: pt.placements,
         })
     }
 }
@@ -1660,7 +1808,7 @@ impl UndoController {
             } => jm.request_restore_items(trash_paths.clone(), fs.clone(), hwnd),
             // Copy の Undo: 生成した dest 群をごみ箱送り（#560）。
             OperationRecord::Copy { dest_fs, items, .. } => {
-                let dests: Vec<PathBuf> = items.iter().map(|(_, dest)| dest.clone()).collect();
+                let dests = dests_of(items);
                 let names = file_names(&dests);
                 jm.request_delete_items(TransferSource::all_from(dests, names, dest_fs), hwnd)
             }
@@ -1670,19 +1818,25 @@ impl UndoController {
                 dest_fs,
                 items,
                 src_parent,
+                undo_placements,
                 acl_snapshots,
                 ..
             } => {
-                let dests: Vec<PathBuf> = items.iter().map(|(_, dest)| dest.clone()).collect();
-                let names = file_names(&dests);
+                let dests = dests_of(items);
                 // 戻し転送の出所は「生成物のある宛先 FS」で 1 つ（レコードが可逆＝単一 FS の
                 // 転送であることは `build_transfer_record` が保証している, #1644）。
+                //
+                // **項目ごとの戻し先を載せる**（#2030）。降下集約（#1984）で階層に散っていた
+                // ものを集めた move は、これが無いと n 件を `src_parent` の直下へ畳んだ名前の
+                // まま吐き出す。`rel_dir` は転送側の `ensure_dest_subdir` が中間フォルダーへ
+                // 起こすので、戻し転送の仕組みそのものは 1 行も変えなくてよい。降下を含まない
+                // move では空＝従来どおり。
                 //
                 // アクセス権は**設定ではなく記録に従う**（#1583）。ここで設定を読み直すと、
                 // 前向きの転送のあとに設定を変えた利用者の Undo が、戻したついでに権限を
                 // 別の状態へ書き換えることになる。
                 jm.request_move_items(
-                    TransferSource::all_from(dests, names, dest_fs),
+                    placed_sources(dests, dest_fs, undo_placements),
                     src_parent.clone(),
                     src_fs.clone(),
                     hwnd,
@@ -1800,10 +1954,9 @@ impl UndoController {
                 dest_fs,
                 dest_dir,
                 items,
-                rel_dirs,
-                dest_names,
+                placements,
             } => jm.request_copy_items(
-                redo_sources(items, src_fs, rel_dirs, dest_names),
+                placed_sources(srcs_of(items), src_fs, placements),
                 dest_dir.clone(),
                 dest_fs.clone(),
                 hwnd,
@@ -1816,11 +1969,10 @@ impl UndoController {
                 dest_fs,
                 dest_dir,
                 items,
-                rel_dirs,
-                dest_names,
+                placements,
                 ..
             } => jm.request_move_items(
-                redo_sources(items, src_fs, rel_dirs, dest_names),
+                placed_sources(srcs_of(items), src_fs, placements),
                 dest_dir.clone(),
                 dest_fs.clone(),
                 hwnd,
@@ -3096,13 +3248,13 @@ mod tests {
 
     fn pending_copy(fs: &Arc<dyn FileSystem>, is_move: bool) -> PendingTransfer {
         PendingTransfer {
-            dest_names: HashMap::new(),
             is_move,
             src_fs: Some(fs.clone()),
             dest_fs: fs.clone(),
             dest_dir: PathBuf::from("C:\\dst"),
             src_dir: Some(PathBuf::from("C:\\src")),
-            rel_dirs: HashMap::new(),
+            placements: ItemPlacements::default(),
+            descended: false,
         }
     }
 
@@ -3129,7 +3281,11 @@ mod tests {
             vec!["src".to_string(), "a".to_string()],
         )]);
 
-        let sources = redo_sources(&items, &fs, &rel_dirs, &HashMap::new());
+        let placements = ItemPlacements {
+            rel_dirs,
+            dest_names: HashMap::new(),
+        };
+        let sources = placed_sources(srcs_of(&items), &fs, &placements);
         assert_eq!(
             sources[0].rel_dir,
             vec!["src", "a"],
@@ -3179,13 +3335,14 @@ mod tests {
         );
         assert!(pt.src_fs.is_some(), "同一 FS の選択なら出所 FS は定まる");
         assert_eq!(
-            pt.rel_dirs
+            pt.placements
+                .rel_dirs
                 .get(std::path::Path::new("C:\\proj\\src\\a\\x.txt")),
             Some(&vec!["src".to_string(), "a".to_string()]),
             "所在を持つ項目の配置が記録される"
         );
         assert_eq!(
-            pt.rel_dirs.len(),
+            pt.placements.rel_dirs.len(),
             1,
             "宛先直下の項目は載せない（空マップ＝従来の平坦な転送）"
         );
@@ -3197,14 +3354,16 @@ mod tests {
     fn a_transfer_record_carries_the_placement() {
         let fs = local_fs();
         let mut pt = pending_copy(&fs, false);
-        pt.rel_dirs = HashMap::from([(
+        pt.placements.rel_dirs = HashMap::from([(
             PathBuf::from("C:\\src\\a.txt"),
             vec!["src".to_string(), "a".to_string()],
         )]);
         match build_transfer_record(pt, Some(clean_info())) {
-            OperationRecord::Copy { rel_dirs, .. } => {
+            OperationRecord::Copy { placements, .. } => {
                 assert_eq!(
-                    rel_dirs.get(std::path::Path::new("C:\\src\\a.txt")),
+                    placements
+                        .rel_dirs
+                        .get(std::path::Path::new("C:\\src\\a.txt")),
                     Some(&vec!["src".to_string(), "a".to_string()])
                 );
             }
@@ -3247,21 +3406,22 @@ mod tests {
             None,
         );
         assert_eq!(
-            pt.dest_names
+            pt.placements
+                .dest_names
                 .get(std::path::Path::new("C:\\proj\\src\\a\\x.txt")),
             Some(&"src_a_x.txt".to_string())
         );
         assert_eq!(
-            pt.dest_names.len(),
+            pt.placements.dest_names.len(),
             1,
             "出所の名前のままの項目は載せない（空マップ＝従来の転送）"
         );
 
         // 2. 記録がそれを落とさない。
         let mut recorded = pending_copy(&fs, false);
-        recorded.dest_names = pt.dest_names.clone();
-        let dest_names = match build_transfer_record(recorded, Some(clean_info())) {
-            OperationRecord::Copy { dest_names, .. } => dest_names,
+        recorded.placements.dest_names = pt.placements.dest_names.clone();
+        let placements = match build_transfer_record(recorded, Some(clean_info())) {
+            OperationRecord::Copy { placements, .. } => placements,
             _ => panic!("Copy レコードになるべき（可逆条件は満たしている）"),
         };
 
@@ -3276,11 +3436,235 @@ mod tests {
                 PathBuf::from("C:\\dst\\top.txt"),
             ),
         ];
-        let sources = redo_sources(&items, &fs, &HashMap::new(), &dest_names);
+        let sources = placed_sources(srcs_of(&items), &fs, &placements);
         assert_eq!(sources[0].dest_name.as_deref(), Some("src_a_x.txt"));
         assert!(
             sources[1].dest_name.is_none(),
             "記録に無い項目は出所の名前のまま（従来の転送）"
+        );
+    }
+
+    // ─── #2030 降下集約を含む move の戻し先 ─────────────────────────────────
+
+    /// 降下集約（#1984）を含む move の投入時の文脈。
+    ///
+    /// **配置は展開前のフォルダー 1 件しか指していない**——`expand_descended` はジョブ層で
+    /// 走るので、投入時には配下のファイルがまだ現れていない。
+    fn descending_move(fs: &Arc<dyn FileSystem>) -> PendingTransfer {
+        PendingTransfer {
+            src_dir: Some(PathBuf::from("C:\\proj")),
+            placements: ItemPlacements {
+                rel_dirs: HashMap::new(),
+                dest_names: HashMap::from([(PathBuf::from("C:\\proj\\img"), "img".to_string())]),
+            },
+            descended: true,
+            ..pending_copy(fs, true)
+        }
+    }
+
+    /// 展開後の実績。階層に散っていた 2 件が、畳んだ名前で 1 か所へ着いている。
+    fn descended_info() -> TransferUndoInfo {
+        TransferUndoInfo {
+            items: vec![
+                (
+                    PathBuf::from("C:\\proj\\img\\a\\x.png"),
+                    PathBuf::from("C:\\dst\\img_a_x.png"),
+                ),
+                (
+                    PathBuf::from("C:\\proj\\img\\b\\x.png"),
+                    PathBuf::from("C:\\dst\\img_b_x.png"),
+                ),
+            ],
+            ..clean_info()
+        }
+    }
+
+    /// パスの包含関係を持たない FS（フラット id のクラウド）の転送とその実績。
+    fn flat_id_move(
+        fs: &Arc<dyn FileSystem>,
+        descended: bool,
+    ) -> (PendingTransfer, TransferUndoInfo) {
+        let pt = PendingTransfer {
+            src_dir: Some(PathBuf::from("gdrive://parent")),
+            dest_dir: PathBuf::from("gdrive://dest"),
+            descended,
+            ..pending_copy(fs, true)
+        };
+        let info = TransferUndoInfo {
+            items: vec![(
+                PathBuf::from("gdrive://child"),
+                PathBuf::from("gdrive://landed"),
+            )],
+            ..clean_info()
+        };
+        (pt, info)
+    }
+
+    /// 降下の印は**ジョブへ渡すのと同じ項目列**から導く（#2030 / #1645）。
+    ///
+    /// 落ちる条件: 印を導き忘れる——記録側が普通の move と見分けられなくなり、階層に散って
+    /// いた n 件を `src_parent` の直下へ畳んだ名前のまま吐き出す誤復元をそのまま通す。
+    #[test]
+    fn a_pending_transfer_derives_the_descent_mark() {
+        let fs = local_fs();
+        let marked = TransferSource::all_from(
+            vec![PathBuf::from("C:\\proj\\img")],
+            vec!["img".to_string()],
+            &fs,
+        )
+        .remove(0)
+        .with_flatten_descend(Some('_'));
+        let plain = TransferSource::all_from(
+            vec![PathBuf::from("C:\\proj\\top.txt")],
+            vec!["top.txt".to_string()],
+            &fs,
+        );
+
+        let marked = PendingTransfer::from_sources(
+            true,
+            &[marked],
+            fs.clone(),
+            PathBuf::from("C:\\dst"),
+            Some(PathBuf::from("C:\\proj")),
+        );
+        assert!(marked.descended, "降下の指示を含む転送は印が立つ");
+
+        let plain = PendingTransfer::from_sources(
+            true,
+            &plain,
+            fs.clone(),
+            PathBuf::from("C:\\dst"),
+            Some(PathBuf::from("C:\\proj")),
+        );
+        assert!(!plain.descended, "普通の転送に印は立たない");
+    }
+
+    /// 降下集約の move は、**項目ごとの戻し先**を持って可逆になる（#2030）。
+    ///
+    /// 落ちる条件: 戻し先の枠を作らない／キーを宛先でなく出所にする——どちらでも
+    /// `submit_reverse` が引けず、n 件が `src_parent` の直下へ畳んだ名前のまま戻る。
+    #[test]
+    fn a_descending_move_records_where_each_item_came_from() {
+        let fs = local_fs();
+        let rec = build_transfer_record(descending_move(&fs), Some(descended_info()));
+        let OperationRecord::Move {
+            undo_placements, ..
+        } = &rec
+        else {
+            panic!("降下集約の move も可逆に記録されるべき");
+        };
+        let dest = PathBuf::from("C:\\dst\\img_a_x.png");
+        assert_eq!(
+            undo_placements.rel_dirs.get(&dest),
+            Some(&vec!["img".to_string(), "a".to_string()]),
+            "戻し先は `src_parent` から元の親までのセグメント列"
+        );
+        assert_eq!(
+            undo_placements.dest_names.get(&dest),
+            Some(&"x.png".to_string()),
+            "名前は畳む前のもの"
+        );
+    }
+
+    /// 降下集約の move は、**前向きの配置も実績から導き直す**（#2030 / #1645）。
+    ///
+    /// 投入時の配置は展開前のフォルダーを指しているので、展開後のファイルでは引けない。
+    /// 落ちる条件: 投入時の値をそのまま載せる——Redo だけが畳んだ名前を失って宛先直下へ
+    /// 元の名前で落ち、別フォルダーの同名ファイルが 1 つの宛先で衝突する。
+    #[test]
+    fn a_descending_move_rewrites_its_forward_placement_for_redo() {
+        let fs = local_fs();
+        let rec = build_transfer_record(descending_move(&fs), Some(descended_info()));
+        let OperationRecord::Move { placements, .. } = &rec else {
+            panic!("降下集約の move も可逆に記録されるべき");
+        };
+        assert_eq!(
+            placements
+                .dest_names
+                .get(std::path::Path::new("C:\\proj\\img\\a\\x.png")),
+            Some(&"img_a_x.png".to_string()),
+            "Redo は展開後のファイルを畳んだ名前で運び直す"
+        );
+        assert!(
+            !placements
+                .dest_names
+                .contains_key(std::path::Path::new("C:\\proj\\img")),
+            "展開前のフォルダーを指す投入時の値は残さない"
+        );
+    }
+
+    /// 戻し先を導けない FS では、降下集約の move は**今までどおり非可逆**（#2030）。
+    ///
+    /// フラット id のクラウド（`gdrive://{id}`）は親子でパスの包含関係を持たないので、
+    /// `src_parent` からの相対を割り出せない。落ちる条件: 割れないのに可逆として記録する
+    /// ——「導けなかった」を既定の場所へ化けさせ、一部を誤った親へ復元する。
+    #[test]
+    fn a_descending_move_without_a_derivable_origin_stays_opaque() {
+        let fs = local_fs();
+        let (pt, info) = flat_id_move(&fs, true);
+        assert!(matches!(
+            build_transfer_record(pt, Some(info)),
+            OperationRecord::Opaque { .. }
+        ));
+    }
+
+    /// 降下を含まない move には導出を課さない（#2030）。
+    ///
+    /// 落ちる条件: 全 move に「戻し先を導けなければ非可逆」を課す——パスの包含関係を持たない
+    /// フラット id のクラウドでは、**普通の** move の Undo が軒並み失われる。
+    #[test]
+    fn a_plain_move_keeps_the_previous_way_of_going_back() {
+        let fs = local_fs();
+        let (pt, info) = flat_id_move(&fs, false);
+        let OperationRecord::Move {
+            undo_placements, ..
+        } = build_transfer_record(pt, Some(info))
+        else {
+            panic!("普通の move は導出を課さずに可逆のまま");
+        };
+        assert!(undo_placements.is_empty(), "戻し先は空＝従来の戻し方");
+    }
+
+    /// 記録した戻し先は、**戻し転送の項目列に載る**（#2030）。`submit_reverse` が組むのと
+    /// 同じヘルパーで見る。
+    ///
+    /// 落ちる条件: 枠は作ったのに載せ忘れる——記録だけが正しく、実際の Undo は畳んだ名前の
+    /// まま `src_parent` の直下へ吐き出す。
+    #[test]
+    fn the_undo_transfer_carries_the_recorded_origin() {
+        let fs = local_fs();
+        let rec = build_transfer_record(descending_move(&fs), Some(descended_info()));
+        let OperationRecord::Move {
+            items,
+            dest_fs,
+            undo_placements,
+            ..
+        } = &rec
+        else {
+            panic!("降下集約の move も可逆に記録されるべき");
+        };
+        let sources = placed_sources(dests_of(items), dest_fs, undo_placements);
+        assert_eq!(sources[0].rel_dir, vec!["img", "a"]);
+        assert_eq!(sources[0].dest_name.as_deref(), Some("x.png"));
+        assert_eq!(sources[1].rel_dir, vec!["img", "b"]);
+        assert_eq!(sources[1].dest_name.as_deref(), Some("x.png"));
+    }
+
+    /// 部分実行の記録（#544）でも同じ規則で判定する（#2030）。
+    ///
+    /// 落ちる条件: 記録側 2 か所のうち一方だけ直す——途中で失敗した降下集約の move が、
+    /// 誤った戻し先を持ったまま手動 Undo の対象になる。
+    #[test]
+    fn a_partial_descending_move_needs_the_same_placement() {
+        let fs = local_fs();
+        assert!(
+            build_partial_transfer_record(descending_move(&fs), Some(descended_info())).is_some(),
+            "導ける降下集約は部分 Undo も作る"
+        );
+        let (pt, info) = flat_id_move(&fs, true);
+        assert!(
+            build_partial_transfer_record(pt, Some(info)).is_none(),
+            "導けなければ部分 Undo も作らない"
         );
     }
 
@@ -3394,7 +3778,6 @@ mod tests {
         let fs = local_fs();
         for is_move in [false, true] {
             let pending = PendingTransfer {
-                dest_names: HashMap::new(),
                 src_fs: None,
                 ..pending_copy(&fs, is_move)
             };
@@ -3407,7 +3790,6 @@ mod tests {
 
             // 部分失敗の手動 Undo（#544）でも同じ——こちらは記録そのものを作らない。
             let partial = PendingTransfer {
-                dest_names: HashMap::new(),
                 src_fs: None,
                 ..pending_copy(&fs, is_move)
             };
@@ -3559,8 +3941,8 @@ mod tests {
             dest_fs: dest,
             dest_dir: PathBuf::from("C:\\dst"),
             src_dir: Some(PathBuf::from("C:\\src")),
-            rel_dirs: HashMap::new(),
-            dest_names: HashMap::new(),
+            placements: ItemPlacements::default(),
+            descended: false,
         };
         let rec = build_transfer_record(pt, Some(clean_info()));
         assert!(matches!(rec, OperationRecord::Opaque { .. }));
@@ -3576,8 +3958,8 @@ mod tests {
             dest_fs: fs,
             dest_dir: PathBuf::from("C:\\dst"),
             src_dir: Some(PathBuf::from("C:\\src")),
-            rel_dirs: HashMap::new(),
-            dest_names: HashMap::new(),
+            placements: ItemPlacements::default(),
+            descended: false,
         };
         let rec = build_transfer_record(pt, Some(clean_info()));
         assert!(matches!(rec, OperationRecord::Opaque { .. }));
@@ -3597,8 +3979,8 @@ mod tests {
             dest_fs: dest,
             dest_dir: PathBuf::from("C:\\dst"),
             src_dir: Some(PathBuf::from("C:\\src")),
-            rel_dirs: HashMap::new(),
-            dest_names: HashMap::new(),
+            placements: ItemPlacements::default(),
+            descended: false,
         };
         let rec = build_transfer_record(pt, Some(clean_info()));
         match &rec {
@@ -3623,8 +4005,8 @@ mod tests {
             dest_fs: cloud_dest,
             dest_dir: PathBuf::from("gdrive://folder"),
             src_dir: Some(PathBuf::from("C:\\src")),
-            rel_dirs: HashMap::new(),
-            dest_names: HashMap::new(),
+            placements: ItemPlacements::default(),
+            descended: false,
         };
         let rec = build_transfer_record(pt, Some(clean_info()));
         assert!(matches!(rec, OperationRecord::Move { .. }));
@@ -3657,8 +4039,8 @@ mod tests {
             dest_dir: PathBuf::from("C:\\dst"),
             // 投入時に捕捉した出所フォルダーの実 ID。
             src_dir: Some(PathBuf::from("parent_folder_id")),
-            rel_dirs: HashMap::new(),
-            dest_names: HashMap::new(),
+            placements: ItemPlacements::default(),
+            descended: false,
         };
         let rec = build_transfer_record(pt, Some(info));
         match &rec {
@@ -3786,8 +4168,8 @@ mod tests {
             dest_fs: dest,
             dest_dir: PathBuf::from("C:\\dst"),
             src_dir: Some(PathBuf::from("C:\\src")),
-            rel_dirs: HashMap::new(),
-            dest_names: HashMap::new(),
+            placements: ItemPlacements::default(),
+            descended: false,
         };
         assert!(build_partial_transfer_record(pt, Some(clean_info())).is_none());
     }
@@ -3803,8 +4185,8 @@ mod tests {
             dest_fs: dest,
             dest_dir: PathBuf::from("C:\\dst"),
             src_dir: Some(PathBuf::from("C:\\src")),
-            rel_dirs: HashMap::new(),
-            dest_names: HashMap::new(),
+            placements: ItemPlacements::default(),
+            descended: false,
         };
         let rec = build_partial_transfer_record(pt, Some(clean_info()));
         match rec {
@@ -3857,13 +4239,13 @@ mod tests {
         s.pending.insert(
             id,
             JobHistoryContext::ForwardTransfer(PendingTransfer {
-                dest_names: HashMap::new(),
                 is_move: false,
                 src_fs: Some(src),
                 dest_fs: dest,
                 dest_dir: PathBuf::from("C:\\dst"),
                 src_dir: Some(PathBuf::from("C:\\src")),
-                rel_dirs: HashMap::new(),
+                placements: ItemPlacements::default(),
+                descended: false,
             }),
         );
 
@@ -4234,8 +4616,7 @@ mod tests {
             dest_fs: local_with(vec![dst]),
             dest_dir: PathBuf::from("C:\\dst"),
             items: items.clone(),
-            rel_dirs: HashMap::new(),
-            dest_names: HashMap::new(),
+            placements: ItemPlacements::default(),
         };
         assert!(targets_present(&undo_present, HistoryDirection::Undo));
         let undo_missing = OperationRecord::Copy {
@@ -4243,8 +4624,7 @@ mod tests {
             dest_fs: local_with(vec![]),
             dest_dir: PathBuf::from("C:\\dst"),
             items: items.clone(),
-            rel_dirs: HashMap::new(),
-            dest_names: HashMap::new(),
+            placements: ItemPlacements::default(),
         };
         assert!(!targets_present(&undo_missing, HistoryDirection::Undo));
         // Redo は src を再コピーするため src の存在が必要。
@@ -4253,8 +4633,7 @@ mod tests {
             dest_fs: local_with(vec![src]),
             dest_dir: PathBuf::from("C:\\dst"),
             items,
-            rel_dirs: HashMap::new(),
-            dest_names: HashMap::new(),
+            placements: ItemPlacements::default(),
         };
         assert!(targets_present(&redo_present, HistoryDirection::Redo));
     }
@@ -4272,8 +4651,8 @@ mod tests {
                 PathBuf::from("gdrive://file_a"),
             )],
             src_parent: PathBuf::from("C:\\src"),
-            rel_dirs: HashMap::new(),
-            dest_names: HashMap::new(),
+            placements: ItemPlacements::default(),
+            undo_placements: ItemPlacements::default(),
             acl_snapshots: Vec::new(),
         };
         assert!(targets_present(&rec, HistoryDirection::Undo));
