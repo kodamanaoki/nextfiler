@@ -48,7 +48,7 @@ Application   JobManager (job_manager.rs)
 | `Duplicate` | `fs` / `dest_dir` / `items`（`(複製元・表示名・生成名, 生成物)` の列） | 生成物を全件ごみ箱送り | `items` を同じ名前で作り直す |
 | `Delete` | `fs` / `paths` / `names` / `trash_paths` | `trash_paths`（ごみ箱内パス）へ `restore_items`（undelete）で復元 | 元 `paths` を再度ごみ箱送り |
 | `Copy` | `src_fs` / `dest_fs` / `dest_dir` / `items`（`(src, dest)` 対） | 生成した `dest` 群をごみ箱送り | `src` 群を `dest_dir` へ再コピー |
-| `Move` | 上記に加え `src_parent`（戻し先） | `dest` 群を `src_parent` へ move | `src` 群を `dest_dir` へ再 move |
+| `Move` | 上記に加え `src_parent`（戻し先）・`undo_placements`（降下集約の戻し先階層, #2030） | `dest` 群を `src_parent` へ、降下していれば `undo_placements` の相対階層へ move | `src` 群を `dest_dir` へ再 move |
 | `BatchRename` | `fs` / `undo`（`BatchRenameUndo` = 実行した全リネームの列） | 各項目を `new_path → old_name` へ**逆順**で戻す | `old_path → new_name` を前向き順で再適用 |
 | `SetAttributes` | `fs` / `items`（`(path, 旧属性, 新属性)` の列） | 各項目を旧属性へ絶対値設定 | 各項目を新属性へ絶対値設定 |
 | `UpdateTimestamps` | `fs` / `items`（`(path, 旧日時, 新日時)` の列） | 各項目を旧日時（変更した種別のみ）へ | 各項目を新日時へ |
@@ -392,6 +392,18 @@ FS 跨ぎ move の逆操作は「戻し転送 → 戻せた項目のみ削除」
 依存せず双方向（local⇔cloud）で安全に取り消せる。別アカウント間も `is_same_filesystem == false` で
 同じ経路を通る。一方 FS 跨ぎ **copy** の Undo はクラウドからの永続削除になるためスコープ外で、
 `Opaque` に倒す。
+
+**降下集約（#1984）を含む move も可逆になった（#2030）。** `src_parent` 単独では、階層に散っていた
+n 件を戻すと 1 つのフォルダーへ吐き出す誤復元になる。`OperationRecord::Move` はこれとは別に
+`undo_placements`（宛先パス → 戻し先の相対階層・元の名前）を持ち、記録側（`build_transfer_record` /
+`build_partial_transfer_record`）が `PendingTransfer::descended` と実績（`items` の `(src, dest)`
+対）から導く。**判断は投入側から記録側へ移った**——`FileOperationController` 側の
+`undo_src_dir_for` は削除され、投入側は降下の有無に関わらず `selection_src_parent` をそのまま
+渡す。導けない FS（パスの包含関係を持たないフラット id のクラウド、`gdrive://{id}` /
+`box://{id}` 等）は今までどおり `Opaque`——導出を課すのは降下した転送だけで、普通の move にまで
+課すとフラット id のクラウドの move が軒並み非可逆へ落ちる。前向きの配置（`placements`）も
+同じく実績から導き直す——投入時の値は展開前のフォルダーを指していて展開後のファイルでは
+引けず、そのままだと Redo だけが畳んだ名前を失って平坦化する（#1645 と同じ型の欠陥）。
 
 ## Undo / Redo の実行と堅牢化（#561）
 
