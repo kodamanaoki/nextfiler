@@ -44,6 +44,28 @@ fn is_https_url(s: &str) -> bool {
     s.starts_with("https://")
 }
 
+/// この境界パスを割ったセグメントが**復号済みの実名**か（#2030）。
+///
+/// 真になるのはローカル物理パスと、サーバー絶対パス（SFTP / FTP / WebDAV / S3 の
+/// `/dav/docs`）。偽になるのは https:// URL のクラウド（SharePoint / OneDrive / Dropbox）で、
+/// あちらの綴りは [`build_sharepoint_url`] / `build_graph_url` が**パーセントエンコード**した
+/// もの——`Photo Album` は `Photo%20Album`、`資料.txt` は `%E8%B3%87%E6%96%99.txt` になる
+/// （デコードした表示用の綴りは [`VirtualPath::address_bar_path`] が別に持つ）。
+///
+/// **エンコードされた綴りを実名として受け取る側へ渡すと、その名前で作られる。** Graph の
+/// `create_dir` は受け取った名前を JSON body へそのまま載せるので、`Photo%20Album` という
+/// `%` を含む別のフォルダーができ、しかも API は成功を返す。
+///
+/// **フラット id のクラウド（Google Drive / Box）はここでは偽にならない**——境界形が
+/// 末尾の id 単体（`VirtualPath::to_path_buf`）で、そもそも親子に包含関係が無いため、
+/// 綴りを割ろうとした側が先に失敗する。ここが見るのは「割れてしまうが中身が実名でない」形。
+///
+/// [`build_sharepoint_url`]: crate::domain::virtual_path::parser::UrlParser::build_sharepoint_url
+/// [`VirtualPath::address_bar_path`]: crate::domain::virtual_path::VirtualPath::address_bar_path
+pub fn has_plain_name_segments(path: &Path) -> bool {
+    !is_https_url(&path.to_string_lossy())
+}
+
 /// FS 境界のディレクトリ `dir` の直下に名前 `name` を持つパスを組み立てる。
 ///
 /// ローカル物理パス（Windows で [`Path::is_absolute`] が真＝ドライブ文字か UNC の
@@ -145,6 +167,23 @@ pub fn is_plain_child_name(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// セグメントが実名でないのは https:// URL のクラウドだけ（#2030）。
+    ///
+    /// 落ちる条件: サーバー絶対パス（SFTP / FTP / WebDAV / S3）まで巻き込む——あちらの
+    /// セグメントは復号済みの実名なので、巻き込むとそれらの FS で戻せるはずの Undo が
+    /// 失われる。逆に URL 型を通すと、`Photo%20Album` が実名として宛先へ渡る。
+    #[test]
+    fn only_https_clouds_lack_plain_name_segments() {
+        assert!(has_plain_name_segments(Path::new("C:\\proj\\img")));
+        assert!(has_plain_name_segments(Path::new("/dav/docs")));
+        assert!(has_plain_name_segments(Path::new("/bucket/key")));
+        // フラット id は「割れない」側で弾かれる（ここでは真のまま）。
+        assert!(has_plain_name_segments(Path::new("0B1a2b3c")));
+        assert!(!has_plain_name_segments(Path::new(
+            "https://tenant.sharepoint.com/sites/Team/Shared%20Documents"
+        )));
+    }
 
     /// ローカル物理パスは OS 区切り（`\`）で連結する。
     #[test]

@@ -1021,10 +1021,17 @@ fn placed_sources(
 ///
 /// # 導けない FS がある
 ///
-/// フラット id のクラウド（`gdrive://{id}` / `box://{id}`）は親子でパスの包含関係を持たないので
-/// `strip_prefix` が必ず外れる（`UnfinishedItem::top_src` が「パスから辿ってはいけない」と書いて
-/// いるのと同じ理由）。**そこは `None` を返して呼び出し側を非可逆へ倒す**——半端に導いた場所へ
-/// 戻すのは、戻さないより悪い。
+/// **そこは `None` を返して呼び出し側を非可逆へ倒す**——半端に導いた場所へ戻すのは、戻さない
+/// より悪い。倒す形は 2 つある。
+///
+/// - **フラット id のクラウド**（`gdrive://{id}` / `box://{id}`）… 境界形が末尾の id 単体なので
+///   親子に包含関係が無く、`strip_prefix` が必ず外れる（`UnfinishedItem::top_src` が「パスから
+///   辿ってはいけない」と書いているのと同じ理由）。
+/// - **https:// URL のクラウド**（SharePoint / OneDrive / Dropbox）… 割れはするが、割れた
+///   セグメントが**パーセントエンコード済みで実名ではない**。`has_plain_name_segments` で先に
+///   弾く（PR#2032 レビュー P1）。前向きの `rel_dir`（#1645）が一覧の `RelativeLocation` ＝
+///   実名のセグメント列から作られるのに対し、こちらは綴りを割って作るので**同じ枠に別物が
+///   入る**。
 ///
 /// # 綴りの検証
 ///
@@ -1044,6 +1051,13 @@ fn derive_placements<'a>(
     pairs: impl Iterator<Item = (&'a PathBuf, &'a PathBuf)>,
     base: &std::path::Path,
 ) -> Option<ItemPlacements> {
+    // 割れても中身が実名にならない綴りは導けない（PR#2032 レビュー P1）。https:// URL の
+    // クラウド（SharePoint / OneDrive / Dropbox）の境界パスはパーセントエンコード済みで、
+    // `Photo%20Album` を実名として `ensure_dest_subdir` へ渡すと Graph が**その綴りの
+    // フォルダーを作って成功を返す**——元の場所ではないどこかへ「戻せた」ことになる。
+    if !crate::domain::fs_boundary_path::has_plain_name_segments(base) {
+        return None;
+    }
     let mut placements = ItemPlacements::default();
     for (key, path) in pairs {
         let rest = path.strip_prefix(base).ok()?;
@@ -3693,6 +3707,27 @@ mod tests {
         assert_eq!(
             placements.rel_dirs.get(&dest),
             Some(&vec!["img".to_string()])
+        );
+    }
+
+    /// パーセントエンコード済みの綴り（SharePoint / OneDrive / Dropbox）からは導かない
+    /// （PR#2032 レビュー P1）。
+    ///
+    /// 割れはするが、割れたセグメントは実名ではない。落ちる条件: `strip_prefix` が通ることを
+    /// もって導けたと扱う——`Photo%20Album` を実名として `ensure_dest_subdir` へ渡すと、Graph
+    /// は**その綴りのフォルダーを作って成功を返す**ので、Undo が「元の場所ではないどこか」へ
+    /// 戻したうえで成功を名乗る。**戻せないことより悪い。**
+    #[test]
+    fn derive_placements_rejects_percent_encoded_cloud_paths() {
+        let base = PathBuf::from("https://tenant.sharepoint.com/sites/Team/Shared%20Documents");
+        // 実際の綴りは `/` 区切り（`join_child` が URL 側では `/` を使う）。
+        let src = PathBuf::from(
+            "https://tenant.sharepoint.com/sites/Team/Shared%20Documents/Photo%20Album/x.txt",
+        );
+        let dest = PathBuf::from("C:\\dst\\Photo%20Album_x.txt");
+        assert!(
+            derive_placements(std::iter::once((&dest, &src)), &base).is_none(),
+            "エンコード済みの綴りからは戻し先を導かない"
         );
     }
 
