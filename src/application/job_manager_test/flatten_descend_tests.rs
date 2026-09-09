@@ -438,6 +438,75 @@ fn a_subtree_that_cannot_be_listed_is_reported_and_its_siblings_still_move() {
     );
 }
 
+/// 実体を引けなかった項目は**運ばず、一覧に載せる**（PR#2027 レビュー P2）。
+///
+/// そのまま通すと、`get_item` が一時的に失敗しただけの場合に**フォルダー全体が階層付きで
+/// 運ばれる**——後段の `copy_items_partial` / `move_items_partial` は別の呼び出しなので成功
+/// しうる。利用者が頼んだのは平坦化なのに、逆のことをすることになる。move ではさらに悪く、
+/// 残すはずの器まで動いたうえ、投入側が降下を理由に戻し先を落としているので取り消せない。
+///
+/// 落ちる条件: 引けなかった項目をそのまま `expanded` へ積む。
+#[test]
+fn a_source_that_cannot_be_read_is_reported_instead_of_carried_through() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let fs_dyn: Arc<dyn FileSystem> = fs.clone();
+    put_dir(&fs, "C:\\proj\\img", &[("y.png", false)]);
+    // 実体はフォルダーとして在るが、`get_item` だけが失敗する（一時的な失敗の再現）。
+    fs.set_get_item_error(PathBuf::from("C:\\proj\\img"), "boom".to_string());
+
+    let (res, report) = run_job_report(move_job(
+        vec![marked_dir("C:\\proj\\img", "", &fs_dyn)],
+        &fs_dyn,
+    ));
+    res.expect("他に運ぶものが無くてもジョブは成功するべき");
+
+    assert!(
+        moved(&fs).is_empty(),
+        "フォルダーを階層付きで運んでしまっている: {:?}",
+        moved(&fs)
+    );
+    let (src, kind) = report
+        .first()
+        .expect("一覧が空（失敗が消えている）")
+        .clone();
+    assert_eq!(src, PathBuf::from("C:\\proj\\img"));
+    assert!(
+        matches!(kind, UnfinishedKind::Failed { .. }),
+        "引けなかった項目は「運ぶつもりで運べなかった」: {kind:?}"
+    );
+}
+
+/// 列挙には**中断トークンを FS まで渡す**（PR#2027 レビュー P2）。
+///
+/// `collect_directory` は `list_directory(.., None)` を呼ぶので、トークンは 1 ディレクトリの
+/// 列挙が**終わってから**しか見られない。巨大な単一ディレクトリやクラウドの列挙の最中に
+/// 止まらないと、Issue が問題にしている列挙コストへの中断にならない。
+///
+/// ここで見るのは「渡しているか」まで。**届いた後にどう効かせるかは各 FS の契約**で、
+/// `local_filesystem::query` は列挙ループの中で見ている。
+///
+/// 落ちる条件: `collect_directory`（トークンを渡さない）へ戻す。
+#[test]
+fn the_enumeration_hands_the_cancellation_token_to_the_filesystem() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let fs_dyn: Arc<dyn FileSystem> = fs.clone();
+    put_dir(&fs, "C:\\proj\\img", &[("a", true), ("y.png", false)]);
+    put_dir(&fs, "C:\\proj\\img\\a", &[("x.png", false)]);
+
+    run_job(copy_job(
+        vec![marked_dir("C:\\proj\\img", "", &fs_dyn)],
+        &fs_dyn,
+    ))
+    .expect("コピーは成功するべき");
+
+    let supplied = fs.list_cancel_supplied.lock().unwrap().clone();
+    assert_eq!(
+        supplied,
+        vec![true, true],
+        "降りた 2 段ともトークン付きで列挙する"
+    );
+}
+
 /// 一覧が「フォルダー」と言っていても、**実体がフォルダーでなければ降りない**。
 ///
 /// 一覧のスナップショットは投入までの間に古くなる（同名のファイルへ置き換わっている等）。

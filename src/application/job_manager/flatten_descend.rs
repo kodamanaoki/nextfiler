@@ -39,7 +39,7 @@
 use crate::domain::error::AppError;
 use crate::domain::file_system::{
     ByteProgressScope, FailureDetail, FileType, ProgressInfo, TransferSource, UnfinishedItem,
-    UnfinishedKind, collect_directory, descended_flatten_name,
+    UnfinishedKind, VecSink, descended_flatten_name,
 };
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -56,14 +56,17 @@ const PROGRESS_EVERY: usize = 64;
 ///
 /// [`TransferSource::flatten_descend`] が `None` の項目はそのまま通す。`Some(sep)` でも
 /// **実体がディレクトリでなければそのまま通す**——一覧のスナップショットは古くなりうるので、
-/// 降りる前に出所 FS へ引き直す。
+/// 降りる前に出所 FS へ引き直す。**引けなかった項目は運ばず** `unfinished` へ載せる
+/// （理由は本体のコメント）。
 ///
 /// # 進捗と中断
 ///
 /// 列挙は投入時ではなくジョブスレッドで走るので UI は塞がない。クラウドでは列挙自体が遅い
-/// （#445）ため、[`PROGRESS_EVERY`] 件ごとに「見つけた件数」を分母として通知し、1 項目ごとに
-/// 中断を見る。展開し終えた時点で分母は**真のファイル数**になるので、転送の進捗
-/// （`cross_fs_copy_items` の `total_items`）は今より正確になる（#904 / #1234）。
+/// （#445）ため、[`PROGRESS_EVERY`] 件ごとに「見つけた件数」を分母として通知する。中断は
+/// **項目ごとの確認と、FS へ渡したトークンの両方**で見る（[`list_children`]）——呼び出し側の
+/// 確認だけでは 1 ディレクトリの列挙が終わるまで効かない。展開し終えた時点で分母は
+/// **真のファイル数**になるので、転送の進捗（`cross_fs_copy_items` の `total_items`）は
+/// 今より正確になる（#904 / #1234）。
 ///
 /// # 降りないもの
 ///
@@ -104,16 +107,29 @@ pub(super) fn expand_descended(
             continue;
         };
         // 一覧が「フォルダー」と言っていても、投入までの間に消えている / 別物になっている
-        // ことはある。降りる前に出所 FS へ引き直し、引けなければそのまま運んで転送側に
-        // 報告させる——ここで選択を落とすと、利用者が選んだものが黙って減る。
+        // ことはある。降りる前に出所 FS へ引き直す。
+        //
+        // **引けなかったら運ばない**（PR#2027 レビュー P2）。ここでそのまま通すと、`get_item`
+        // が一時的に失敗しただけの場合に**フォルダー全体が階層付きで運ばれる**——利用者が
+        // 頼んだのは平坦化なのに、後段の `copy_items_partial` / `move_items_partial` は別の
+        // 呼び出しなので成功しうる。move ではさらに悪く、残すはずの器まで動いたうえ、投入側
+        // （`undo_src_dir_for`）が降下を理由に戻し先を落としているので**取り消せない**。
+        //
+        // 落としても黙って減りはしない——列挙に失敗した枝と同じく `unfinished` へ載せるので、
+        // 完了時の一覧に理由付きで並び、そこから再試行できる。
         let entry = match item.fs.get_item(&item.path) {
             Ok(entry) => entry,
             Err(e) => {
-                log::warn!(
-                    "降下集約の対象 {:?} を引けないためそのまま運ぶ: {e}",
-                    item.path
-                );
-                expanded.push(item.clone());
+                log::warn!("降下集約の対象 {:?} を引けないため運ばない: {e}", item.path);
+                unfinished.push(UnfinishedItem {
+                    src: item.path.clone(),
+                    name: item.name.clone(),
+                    top_src: item.path.clone(),
+                    rel_dir: Vec::new(),
+                    kind: UnfinishedKind::Failed {
+                        detail: FailureDetail::of(&e),
+                    },
+                });
                 continue;
             }
         };
@@ -138,8 +154,12 @@ pub(super) fn expand_descended(
             if cancellation_token.load(Ordering::Relaxed) {
                 return Err(AppError::OperationCancelled);
             }
-            let children = match collect_directory(item.fs.as_ref(), &dir) {
+            let children = match list_children(item.fs.as_ref(), &dir, cancellation_token) {
                 Ok(children) => children,
+                // 中断は「運べなかった項目」ではない。利用者が止めたのだから、一覧へ載せずに
+                // ジョブごと畳む（`copy_one_item` が競合ダイアログのキャンセルを一覧へ載せない
+                // のと同じ規約）。
+                Err(e) if matches!(e, AppError::OperationCancelled) => return Err(e),
                 Err(e) => {
                     log::warn!("降下集約の列挙に失敗したため配下を諦める {dir:?}: {e}");
                     unfinished.push(UnfinishedItem {
@@ -204,6 +224,24 @@ pub(super) fn expand_descended(
     // 分母を確定させた 1 通（進捗ダイアログはここで作られ、転送が始まるまで現れない）。
     progress(collecting(expanded.len(), ""));
     Ok(expanded)
+}
+
+/// 1 ディレクトリを列挙する。**中断トークンを FS まで渡す**（PR#2027 レビュー P2）。
+///
+/// [`collect_directory`](crate::domain::file_system::collect_directory) を使わないのはそのため
+/// ——あちらは `list_directory(.., None)` を呼ぶので、**トークンは 1 ディレクトリの列挙が
+/// 終わってからしか見られない**。呼び出し側のループで確認しても、巨大な単一ディレクトリや
+/// クラウドの列挙の**最中**には効かず、Issue が問題にしている列挙コストへの中断にならない。
+/// 実装側は列挙ループの中で見ている（`local_filesystem::query` / Graph の `check_cancellation`）
+/// ので、渡せば実際に効く。
+fn list_children(
+    fs: &dyn crate::domain::FileSystem,
+    dir: &std::path::Path,
+    cancellation_token: &AtomicBool,
+) -> Result<Vec<crate::domain::file_system::FileItem>, AppError> {
+    let mut sink = VecSink::default();
+    fs.list_directory(dir, &mut sink, Some(cancellation_token))?;
+    Ok(sink.items)
 }
 
 /// 列挙中の進捗通知。`processed_items` は 0 のままなので、ダイアログは作られても現れない。
