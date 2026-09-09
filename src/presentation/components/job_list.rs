@@ -214,10 +214,10 @@ mod tests {
     #[test]
     fn the_filter_is_derived_from_completion_route() {
         const UPPER: usize = 64;
-        assert!(
-            op::FIND_DUPLICATES < UPPER,
-            "宣言済みの op が走査範囲 0..{UPPER} を超えている。範囲を広げること"
-        );
+        // 宣言済みの op が走査範囲に収まっていること。`define_file_ops!` は宣言順に採番する
+        // ので、最後に宣言された op が上限より下なら全部入っている。定数どうしの比較なので
+        // コンパイル時に確かめる（範囲を広げ忘れたまま足された op は、この行で止まる）。
+        const { assert!(op::FIND_DUPLICATES < UPPER) };
 
         let mut visible = 0usize;
         let mut hidden = 0usize;

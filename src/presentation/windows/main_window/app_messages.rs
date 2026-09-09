@@ -667,6 +667,15 @@ pub unsafe fn handle(
             }
 
             // --- 単発 ---
+            // ジョブ一覧（#2019）。**モードレスの窓**なので `ShowModalDialog` の系列には
+            // 載せない。開く側も更新する側も `&mut WindowState` を渡さず、借用は各関数が
+            // 自分で区切る（`open_modal_dialog` と同じ作法）。
+            AppMessage::ShowJobList => unsafe {
+                open_job_list(hwnd, state_ptr);
+            },
+            AppMessage::RefreshJobList => unsafe {
+                refresh_job_list(state_ptr);
+            },
             AppMessage::SyncTree => {
                 if !state_ptr.is_null() {
                     unsafe {
@@ -1812,6 +1821,83 @@ unsafe fn open_notification_history(hwnd: HWND, state_ptr: *mut WindowState) {
     };
     // 区間 2。借用は 1 つも生きていない。
     history_dialog::show(hwnd, rows, ui_font);
+}
+
+/// ジョブ一覧の現在の行を組む（#2019）。
+///
+/// 材料は 2 か所から来る——待機中か実行中かを知っているのは `JobManager` だけで
+/// （[`list_jobs`]）、対象の要約を持っているのは投入時に控えた UI 側の
+/// `pending_op_labels` だけ。`WindowState` を借りるのはこの関数の中だけで、返すのは
+/// 所有値の `Vec` にする——窓へ押し込む間に借用を残さないため。
+///
+/// [`list_jobs`]: crate::application::job_manager::JobManager::list_jobs
+///
+/// # Safety
+///
+/// `state_ptr` は有効な `WindowState` を指すか null であること。UI スレッドから呼ぶこと。
+unsafe fn job_list_rows(
+    state_ptr: *mut WindowState,
+) -> Vec<crate::presentation::components::job_list::JobRow> {
+    use crate::presentation::components::job_list::{JobListLabels, job_rows};
+
+    if state_ptr.is_null() {
+        return Vec::new();
+    }
+    let state = unsafe { &*state_ptr };
+    let Some(jm) = state.services.job_manager.as_ref() else {
+        return Vec::new();
+    };
+    // 状態の文言は**呼ぶたびに**現在のロケールで解決する（#1652。`rows_for` と同じ扱い）。
+    let labels = JobListLabels {
+        queued: &crate::fl!("job-list-status-queued"),
+        running: &crate::fl!("job-list-status-running"),
+    };
+    job_rows(&jm.list_jobs(), &state.ui.pending_op_labels, &labels)
+}
+
+/// ジョブ一覧を開く（[`AppMessage::ShowJobList`] の配送先, #2019）。
+///
+/// [`open_notification_history`] と同じ区間割りで、`WindowState` の借用は**開く前**で
+/// 閉じる。行もフォントも所有値・`Copy` なので、窓を作る呼び出しへ借用は持ち込まれない。
+///
+/// [`AppMessage::ShowJobList`]: crate::presentation::windows::main_window::app_message::AppMessage::ShowJobList
+///
+/// # Safety
+///
+/// `state_ptr` は有効な `WindowState` を指すか null であること。UI スレッドから呼ぶこと。
+unsafe fn open_job_list(hwnd: HWND, state_ptr: *mut WindowState) {
+    use crate::presentation::dialogs::job_list_dialog;
+
+    if state_ptr.is_null() {
+        return;
+    }
+    // 区間 1。借用はこのブロックで閉じる。
+    let rows = unsafe { job_list_rows(state_ptr) };
+    let ui_font = {
+        let state = unsafe { &*state_ptr };
+        state.ui.theme_state.ui_font.unwrap_or_default()
+    };
+    // 区間 2。借用は 1 つも生きていない。
+    job_list_dialog::open(hwnd, rows, ui_font);
+}
+
+/// ジョブ一覧の行を組み直して押し込む（[`AppMessage::RefreshJobList`] の配送先, #2019）。
+///
+/// 開いていなければ何もしない——閉じた直後に残っていた投函が 1 通届きうる。
+///
+/// [`AppMessage::RefreshJobList`]: crate::presentation::windows::main_window::app_message::AppMessage::RefreshJobList
+///
+/// # Safety
+///
+/// `state_ptr` は有効な `WindowState` を指すか null であること。UI スレッドから呼ぶこと。
+unsafe fn refresh_job_list(state_ptr: *mut WindowState) {
+    use crate::presentation::dialogs::job_list_dialog;
+
+    let Some(window) = job_list_dialog::active() else {
+        return;
+    };
+    let rows = unsafe { job_list_rows(state_ptr) };
+    job_list_dialog::set_rows(window, rows);
 }
 
 /// ファイルタイプサマリーを開く（[`ModalDialogKind::FileTypeSummary`] の配送先, #1467）。

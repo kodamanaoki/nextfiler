@@ -1794,3 +1794,18 @@ notification-kind-info = Info
 notification-kind-success = Success
 notification-kind-warning = Warning
 notification-kind-error = Error
+
+# Job list (#2019). Lists running and queued file operation jobs in submission order and
+# cancels the selected one. It is modeless, so it keeps updating while it stays open.
+job-list-title = Job List
+job-list-col-operation = Operation
+job-list-col-target = Target
+job-list-col-submitted = Submitted
+job-list-col-status = Status
+# Only two states. Finished jobs are removed from the registry (#450) and never appear here.
+job-list-status-queued = Queued
+job-list-status-running = Running
+job-list-summary = { $count } job(s) running or waiting.
+# An empty list gets its own wording rather than a count of zero (same call as the history).
+job-list-empty = No jobs are running or waiting.
+job-list-cancel-selected = Cancel Job

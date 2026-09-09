@@ -1782,3 +1782,18 @@ notification-kind-info = 情報
 notification-kind-success = 成功
 notification-kind-warning = 警告
 notification-kind-error = エラー
+
+# ジョブ一覧（#2019）。実行中・待機中のファイル操作ジョブを投入順に出し、選んだ 1 件を止める。
+# モードレスなので、開いたまま一覧が更新され続ける。
+job-list-title = ジョブ一覧
+job-list-col-operation = 種別
+job-list-col-target = 対象
+job-list-col-submitted = 投入時刻
+job-list-col-status = 状態
+# 状態は待機中と実行中の 2 つだけ。完了したジョブは registry から消えるので一覧に残らない（#450）。
+job-list-status-queued = 待機中
+job-list-status-running = 実行中
+job-list-summary = 実行中・待機中のジョブが { $count } 件あります。
+# 0 件は件数ではなく専用の文言を出す（通知履歴と同じ判断）。
+job-list-empty = 実行中・待機中のジョブはありません。
+job-list-cancel-selected = ジョブを中止

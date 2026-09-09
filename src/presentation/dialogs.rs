@@ -21,6 +21,7 @@ pub mod handler;
 pub mod launch_rule_edit_dialog;
 pub mod layout_constants;
 pub mod modal_parent;
+pub mod job_list_dialog;
 pub mod notification_history_dialog;
 pub mod overwrite_confirm_dialog;
 pub mod property_dialog;
