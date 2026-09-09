@@ -59,26 +59,29 @@ impl OpLabel {
 
 /// 対象の要約を組む。
 ///
-/// - 名前は**必ず** [`display_safe`](crate::domain::suspicious_name::display_safe) を通す
-///   （#1987）。`fl!` は `set_use_isolating(false)` のため、名前に残った双方向制御文字
-///   （`U+202E` 等）は続く `dest` の並びまで見た目を反転させうる。
+/// - 名前も**宛先も必ず** [`display_safe`](crate::domain::suspicious_name::display_safe) を通す
+///   （#1987）。`fl!` は `set_use_isolating(false)` のため、残った双方向制御文字（`U+202E` 等）は
+///   **自分より後ろの並びまで**見た目を反転させうる。**宛先を素通しにしてはいけない**——
+///   呼び出し側が渡すのは手入力の書庫名や `VirtualPath::address_bar_path()` で、どちらも
+///   任意の綴りを含みうる。名前側だけ開いても、宛先側から同じ表示偽装が入る。
 /// - `names` が 1 件なら、開いた名前そのもの。
 /// - `names` が複数件なら、先頭の開いた名前 ＋ `op-target-many`（`count` は「ほか N 件」の
 ///   `N` なので `names.len() - 1`）。
 /// - `names` が空なら空文字。
 /// - `dest` が `Some` なら、上で組んだ文字列を `op-target-to-dest` で `dest` と連結する。
 pub fn summarize_targets(names: &[String], dest: Option<&str>) -> String {
+    let safe = |s: &str| crate::domain::suspicious_name::display_safe(s).into_owned();
     let joined = match names {
         [] => String::new(),
-        [only] => crate::domain::suspicious_name::display_safe(only).into_owned(),
+        [only] => safe(only),
         [first, rest @ ..] => crate::fl!(
             "op-target-many",
-            name = crate::domain::suspicious_name::display_safe(first).into_owned(),
+            name = safe(first),
             count = rest.len().to_string()
         ),
     };
     match dest {
-        Some(dest) => crate::fl!("op-target-to-dest", target = joined, dest = dest),
+        Some(dest) => crate::fl!("op-target-to-dest", target = joined, dest = safe(dest)),
         None => joined,
     }
 }
@@ -158,6 +161,56 @@ mod tests {
         assert!(
             !result.contains('\u{202E}'),
             "display_safe を通していないと生の U+202E が残る: {result:?}"
+        );
+    }
+
+    /// 宛先が `fl!` の引数として合成される検査には、**ローダーの初期化が要る**。
+    ///
+    /// `fl!` は未初期化ならメッセージ ID をそのまま返す（#1663）ので、引数に何を渡したかは
+    /// 出力に現れない。それを知らずに「生の `U+202E` を含まないこと」だけを書くと、
+    /// **`display_safe` を外す変異でも緑のまま**になる（PR#2031 のレビュー対応中に実測）。
+    ///
+    /// **陽性対照は「開いた綴りが載っていること」で兼ねる。** 合成が起きていなければ
+    /// `<U+202E>` を含む綴りは現れず、合成が起きていて開いていなければ生の制御文字が残る
+    /// ——どちらも 1 つの assert が捉える。
+    fn safe_spelling(s: &str) -> String {
+        crate::domain::suspicious_name::display_safe(s).into_owned()
+    }
+
+    /// 宛先の側からも表示偽装は入る（PR#2031 のレビュー指摘）。呼び出し側が渡すのは手入力の
+    /// 書庫名や `address_bar_path()` で、名前と同じく任意の綴りを含みうる。
+    #[test]
+    fn summarize_targets_opens_bidi_controls_in_the_destination() {
+        let _ = crate::infrastructure::i18n::init(None);
+        let dest = "D:\\back\u{202E}pud";
+        let names = vec!["report.txt".to_string()];
+        let result = summarize_targets(&names, Some(dest));
+        assert!(
+            result.contains(&safe_spelling(dest)),
+            "宛先が display_safe を通った綴りで載っていること（載っていなければ合成が\
+             起きていないか、開いていない）: {result:?}"
+        );
+        assert!(
+            !result.contains('\u{202E}'),
+            "宛先を display_safe に通していないと生の U+202E が残る: {result:?}"
+        );
+    }
+
+    /// 名前も宛先も**両方**開くこと。片方だけ通す実装で緑にならないよう、同時に含める。
+    #[test]
+    fn summarize_targets_opens_bidi_controls_on_both_sides() {
+        let _ = crate::infrastructure::i18n::init(None);
+        let first = "photo\u{202E}exe.png";
+        let dest = "D:\\back\u{202E}pud";
+        let names = vec![first.to_string(), "b.txt".to_string()];
+        let result = summarize_targets(&names, Some(dest));
+        assert!(
+            result.contains(&safe_spelling(first)) && result.contains(&safe_spelling(dest)),
+            "名前と宛先の双方が display_safe を通った綴りで載っていること: {result:?}"
+        );
+        assert!(
+            !result.contains('\u{202E}'),
+            "名前と宛先の双方を display_safe に通すこと: {result:?}"
         );
     }
 }

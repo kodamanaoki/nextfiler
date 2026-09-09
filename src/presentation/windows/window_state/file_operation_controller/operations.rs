@@ -5468,18 +5468,14 @@ impl FileOperationController {
         // 形式の指定として効き続ける（規約をモードで分けると 2 つになる）。
         let format = ArchiveFormat::resolve_for_name(&archive_name, chosen_format);
 
-        // 対象の要約（#2018）。個別圧縮（複数書庫）でも投入は 1 本の合流点なので、宛先は
-        // 打たれた名前欄（`archive_name`）を使う——個別モードの実際の書庫名はここでは
-        // まだ1つに定まらない。
-        state.ui.current_op_label = Some(
-            OpLabel::new(crate::fl!("progress-operation-compress"))
-                .with_target(summarize_targets(&selected_names, Some(&archive_name))),
-        );
-
         // **投入するジョブの一覧を先に組む**。単一モードは 1 本、個別圧縮（#1478）は
         // 項目の数だけ。この先の宛先検査も鍵の検査も投入もこの 1 本の列に対して行うので、
         // モードごとに別の規則ができない。
-        let plans: Vec<(Vec<PathBuf>, PathBuf)> = if separate {
+        //
+        // 各要素は `(出所, 宛先, 出所の表示名)`。表示名を持たせるのは操作ラベルの対象要約
+        // （#2018）のため——個別圧縮では**ジョブごとに対象が違う**ので、ここで対にしておかないと
+        // 後から `paths` と `selected_names` を索引で突き合わせ直すことになる。
+        let plans: Vec<(Vec<PathBuf>, PathBuf, Vec<String>)> = if separate {
             let names = crate::domain::archive_format::separate_archive_names(
                 &selected_names,
                 format,
@@ -5488,11 +5484,16 @@ impl FileOperationController {
             paths
                 .iter()
                 .cloned()
+                .zip(selected_names.iter().cloned())
                 .zip(names)
-                .map(|(src, name)| (vec![src], current_path.join(name)))
+                .map(|((src, src_name), name)| (vec![src], current_path.join(name), vec![src_name]))
                 .collect()
         } else {
-            vec![(paths.clone(), current_path.join(&archive_name))]
+            vec![(
+                paths.clone(),
+                current_path.join(&archive_name),
+                selected_names.clone(),
+            )]
         };
 
         // **宛先が入力そのものなら投入しない。** 書き出し側は走査より先に
@@ -5505,7 +5506,7 @@ impl FileOperationController {
         // 個別圧縮の宛先は `separate_archive_names` が選択項目と重ならないよう選んでいるので
         // ここで弾かれないが、**検査は両モードで同じ 1 本を通す**——名前の決め方を
         // 後で変えたときに、ここを通らない経路ができていないことを保証するためである。
-        if plans.iter().any(|(_, dest)| {
+        if plans.iter().any(|(_, dest, _)| {
             paths
                 .iter()
                 .any(|src| name_case.key(src) == name_case.key(dest))
@@ -5561,7 +5562,21 @@ impl FileOperationController {
             }
         }
 
-        for (srcs, dest) in plans {
+        for (srcs, dest, src_names) in plans {
+            // 対象の要約（#2018）は**ジョブごとにここで立てる**。ループの外で 1 度だけ立てると、
+            // `with_job_manager_history` の `take()` が最初のジョブで消費してしまい、個別圧縮
+            // （#1478）の 2 件目以降が無ラベルになる。上の 2 つの早期 return（宛先＝入力 /
+            // 鍵と形式の不一致）より後に置いてあるのも同じ理由で、検査より前に立てると
+            // 弾かれたときにラベルが残り、次に投入されたラベルを持たないジョブが「圧縮」を
+            // 名乗る（`submit_transfer_with_policy` が確認ダイアログの前で降ろすのと同じ罠）。
+            let archive_name = dest
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            state.ui.current_op_label = Some(
+                OpLabel::new(crate::fl!("progress-operation-compress"))
+                    .with_target(summarize_targets(&src_names, Some(&archive_name))),
+            );
             let (src_fs, dest_fs, options) =
                 (active_fs.clone(), active_fs.clone(), options.clone());
             Self::with_job_manager(state, move |fs| {
