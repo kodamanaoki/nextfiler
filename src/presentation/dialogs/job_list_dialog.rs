@@ -42,22 +42,23 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::Graphics::Gdi::HFONT;
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{DeleteObject, HFONT};
 use windows::Win32::UI::Controls::{
     ICC_LISTVIEW_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx, LIST_VIEW_ITEM_STATE_FLAGS,
     LVCF_TEXT, LVCF_WIDTH, LVCOLUMNW, LVIF_TEXT, LVIS_FOCUSED, LVIS_SELECTED, LVITEMW,
     LVM_DELETEALLITEMS, LVM_ENSUREVISIBLE, LVM_GETNEXTITEM, LVM_GETSELECTEDCOUNT,
-    LVM_INSERTCOLUMNW, LVM_INSERTITEMW, LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETITEMSTATE,
-    LVM_SETITEMW, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_REPORT, LVS_SHOWSELALWAYS,
-    LVS_SINGLESEL, WC_LISTVIEWW,
+    LVM_INSERTCOLUMNW, LVM_INSERTITEMW, LVM_SETCOLUMNWIDTH, LVM_SETEXTENDEDLISTVIEWSTYLE,
+    LVM_SETITEMSTATE, LVM_SETITEMW, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_REPORT,
+    LVS_SHOWSELALWAYS, LVS_SINGLESEL, WC_LISTVIEWW,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
     BS_DEFPUSHBUTTON, GetDlgItem, IsChild, IsDialogMessageW, IsWindow, KillTimer, MSG,
-    SendMessageW, SetForegroundWindow, SetTimer, SetWindowTextW, WINDOW_EX_STYLE, WINDOW_STYLE,
-    WM_APP, WM_NOTIFY, WM_TIMER, WS_BORDER, WS_CAPTION, WS_CHILD, WS_POPUP, WS_SYSMENU, WS_VISIBLE,
+    SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetForegroundWindow, SetTimer, SetWindowPos,
+    SetWindowTextW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_NOTIFY, WM_TIMER, WS_BORDER,
+    WS_CAPTION, WS_CHILD, WS_POPUP, WS_SYSMENU, WS_VISIBLE,
 };
 use windows::core::w;
 
@@ -128,6 +129,49 @@ const DIALOG_CLIENT_HEIGHT: i32 = BUTTON_Y + BUTTON_H + 14;
 /// ——「report.txt ほか 3 件 → D:\backup」がいちばん長い。合計を [`CONTENT_W`] より小さく
 /// してあるのは縦スクロールバーのぶん。
 const COL_WIDTHS: [i32; 4] = [130, 380, 90, 100];
+
+/// フォントを配る先と、DPI が変わったときに置き直す先。**同じ集合でなければならない**ので
+/// 定数 1 つに持つ（片方にだけ足すと、その部品だけ古い DPI のまま取り残される）。
+const ALL_CONTROL_IDS: [i32; 4] = [ID_LISTVIEW, ID_SUMMARY, ID_BTN_CANCEL_JOB, ID_BTN_CLOSE];
+
+/// 各コントロールの置き場所を、その DPI のピクセルで求める。
+///
+/// **作成時も DPI 変更時もここから引く。** 2 か所へ座標を書くと、DPI をまたいだときだけ
+/// 位置が食い違う——開いたまま別の DPI のモニターへ動かす窓（この一覧はモードレスなので
+/// 開きっぱなしになる）でしか出ないので、目視でも気づきにくい。
+fn control_layout(dpi: u32) -> [(i32, i32, i32, i32, i32); ALL_CONTROL_IDS.len()] {
+    let btn_xs = DialogHelper::calc_right_aligned_buttons(s(DIALOG_CLIENT_WIDTH, dpi), 2, dpi);
+    [
+        (
+            ID_LISTVIEW,
+            s(MARGIN_H, dpi),
+            s(LIST_Y, dpi),
+            s(CONTENT_W, dpi),
+            s(LIST_H, dpi),
+        ),
+        (
+            ID_SUMMARY,
+            s(MARGIN_H, dpi),
+            s(SUMMARY_Y, dpi),
+            s(CONTENT_W, dpi),
+            s(ROW_H, dpi),
+        ),
+        (
+            ID_BTN_CANCEL_JOB,
+            btn_xs[0],
+            s(BUTTON_Y, dpi),
+            s(BUTTON_W, dpi),
+            s(BUTTON_H, dpi),
+        ),
+        (
+            ID_BTN_CLOSE,
+            btn_xs[1],
+            s(BUTTON_Y, dpi),
+            s(BUTTON_W, dpi),
+            s(BUTTON_H, dpi),
+        ),
+    ]
+}
 
 thread_local! {
     /// 開いているジョブ一覧の `HWND`（無ければ null）。
@@ -207,12 +251,18 @@ struct DialogState {
     /// `AppMessage` の投函先（主ウィンドウ）。
     owner: HWND,
     h_font: HFONT,
+    /// DPI が変わったときに作り直すフォント。作成時は呼び出し側の UI フォント（[`h_font`]）を
+    /// 使い、初めて DPI が変わったところで自前のものへ差し替える（進捗ダイアログと同じ形）。
+    ///
+    /// [`h_font`]: Self::h_font
+    owned_font: Option<HFONT>,
     dpi: u32,
 }
 
 impl DialogState {
     fn create_controls(&self, window: HWND) -> anyhow::Result<()> {
         let dpi = self.dpi;
+        let layout = control_layout(dpi);
         // SAFETY: コモンコントロールの初期化。多重呼び出しは無害。
         unsafe {
             let icce = INITCOMMONCONTROLSEX {
@@ -233,7 +283,7 @@ impl DialogState {
                     | LVS_SHOWSELALWAYS
                     | LVS_SINGLESEL,
             ))
-            .rect(MARGIN_H, LIST_Y, CONTENT_W, LIST_H)
+            .rect_raw(layout[0].1, layout[0].2, layout[0].3, layout[0].4)
             .id(ID_LISTVIEW)
             .build()?;
         // SAFETY: 直前に作った ListView へ初期化のメッセージを送る。
@@ -274,23 +324,17 @@ impl DialogState {
 
         ControlBuilder::new(window, dpi)
             .style(WS_CHILD | WS_VISIBLE | WINDOW_STYLE(SS_PATHELLIPSIS))
-            .rect(MARGIN_H, SUMMARY_Y, CONTENT_W, ROW_H)
+            .rect_raw(layout[1].1, layout[1].2, layout[1].3, layout[1].4)
             .id(ID_SUMMARY)
             .build()?;
 
         // 右詰めで「中止」「閉じる」の順。既定ボタンは閉じる側に置く——`Enter` が誤って
         // ジョブを止める側へ落ちないようにするため。
-        let btn_xs = DialogHelper::calc_right_aligned_buttons(s(DIALOG_CLIENT_WIDTH, dpi), 2, dpi);
         ControlBuilder::new(window, dpi)
             .class(w!("BUTTON"))
             .text(&crate::fl!("job-list-cancel-selected"))
             .style(WS_CHILD | WS_VISIBLE)
-            .rect_raw(
-                btn_xs[0],
-                s(BUTTON_Y, dpi),
-                s(BUTTON_W, dpi),
-                s(BUTTON_H, dpi),
-            )
+            .rect_raw(layout[2].1, layout[2].2, layout[2].3, layout[2].4)
             .id(ID_BTN_CANCEL_JOB)
             .build()?;
         ControlBuilder::new(window, dpi)
@@ -299,20 +343,11 @@ impl DialogState {
             .style(WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32))
             // 同じ帯の 2 個目。矢印キーで隣のボタンへ移れるよう群を続ける（#1697）。
             .group_member(GroupMember::Button)
-            .rect_raw(
-                btn_xs[1],
-                s(BUTTON_Y, dpi),
-                s(BUTTON_W, dpi),
-                s(BUTTON_H, dpi),
-            )
+            .rect_raw(layout[3].1, layout[3].2, layout[3].3, layout[3].4)
             .id(ID_BTN_CLOSE)
             .build()?;
 
-        DialogHelper::apply_font_to_controls(
-            window,
-            &[ID_LISTVIEW, ID_SUMMARY, ID_BTN_CANCEL_JOB, ID_BTN_CLOSE],
-            self.h_font,
-        );
+        DialogHelper::apply_font_to_controls(window, &ALL_CONTROL_IDS, self.h_font);
         Ok(())
     }
 
@@ -502,10 +537,67 @@ impl DialogHandler for DialogState {
         LRESULT(0)
     }
 
+    /// DPI が変わったら、フォントと窓と子コントロールを新しい尺で置き直す。
+    ///
+    /// **モードレスの窓では必須**——開いている間に別 DPI のモニターへ動かされうる
+    /// （このアプリのマニフェストは `PerMonitorV2` なので `WM_DPICHANGED` は実際に届く）。
+    /// 置き直さないと、窓の物理サイズ・文字の大きさ・列幅・ボタン位置が開いたときの DPI の
+    /// まま固まる。踏襲元の進捗ダイアログと同じ形。
+    fn on_dpi_changed(&mut self, window: HWND, new_dpi: u32, suggested_rect: &RECT) -> LRESULT {
+        self.dpi = new_dpi;
+
+        if let Some(new_font) = DialogHelper::create_dialog_font(new_dpi) {
+            DialogHelper::apply_font_to_controls(window, &ALL_CONTROL_IDS, new_font);
+            self.h_font = new_font;
+            if let Some(old) = self.owned_font.replace(new_font) {
+                // SAFETY: 自分で作って自分だけが持っていたフォント。差し替え済みなので落とす。
+                unsafe {
+                    let _ = DeleteObject(old.into());
+                }
+            }
+        }
+
+        // SAFETY: 窓を OS の推奨矩形へ移し、子を新しい尺で置き直す。
+        unsafe {
+            let _ = SetWindowPos(
+                window,
+                None,
+                suggested_rect.left,
+                suggested_rect.top,
+                suggested_rect.right - suggested_rect.left,
+                suggested_rect.bottom - suggested_rect.top,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            for (ctrl_id, x, y, w, h) in control_layout(new_dpi) {
+                if let Ok(ctrl) = GetDlgItem(Some(window), ctrl_id) {
+                    let _ = SetWindowPos(ctrl, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+                }
+            }
+            // 列幅は子の再配置では追従しないので別に打つ。
+            if let Ok(lv) = GetDlgItem(Some(window), ID_LISTVIEW) {
+                for (index, width) in COL_WIDTHS.iter().enumerate() {
+                    SendMessageW(
+                        lv,
+                        LVM_SETCOLUMNWIDTH,
+                        Some(WPARAM(index)),
+                        Some(LPARAM(s(*width, new_dpi) as isize)),
+                    );
+                }
+            }
+        }
+        LRESULT(0)
+    }
+
     fn on_destroy(&mut self, window: HWND) -> LRESULT {
         // SAFETY: `on_create` で張ったタイマーを落とす。
         unsafe {
             let _ = KillTimer(Some(window), REFRESH_TIMER_ID);
+        }
+        if let Some(font) = self.owned_font.take() {
+            // SAFETY: `on_dpi_changed` が作った自前のフォント。窓と一緒に片付ける。
+            unsafe {
+                let _ = DeleteObject(font.into());
+            }
         }
         ACTIVE.with(|a| a.set(0));
         LRESULT(0)
@@ -568,6 +660,7 @@ pub fn open(owner: HWND, rows: Vec<JobRow>, h_font: HFONT) {
         rows,
         owner,
         h_font,
+        owned_font: None,
         dpi,
     }));
     let state_ptr = Rc::into_raw(state);
@@ -605,6 +698,66 @@ mod tests {
             target: "a.txt".to_string(),
             submitted: "12:34:56".to_string(),
             status: status.to_string(),
+        }
+    }
+
+    /// **フォントを配る先と、DPI 変更で置き直す先が同じ集合であること。**
+    ///
+    /// 片方にだけ足すと、その部品だけ開いたときの DPI のまま取り残される。症状が出るのは
+    /// **別 DPI のモニターへ動かしたときだけ**——一覧はモードレスで開きっぱなしになるので
+    /// 実際に起こるが、同じ画面で見ている限り一度も現れないので目視では気づけない。
+    #[test]
+    fn every_control_is_both_fonted_and_relaid_out() {
+        for dpi in [96u32, 144] {
+            let laid: Vec<i32> = control_layout(dpi).iter().map(|e| e.0).collect();
+            let mut unique = laid.clone();
+            unique.sort_unstable();
+            unique.dedup();
+            assert_eq!(
+                unique.len(),
+                laid.len(),
+                "{dpi} DPI: control_layout に同じ id が 2 度出ている: {laid:?}"
+            );
+            for ctrl_id in ALL_CONTROL_IDS {
+                assert!(
+                    laid.contains(&ctrl_id),
+                    "{dpi} DPI: id={ctrl_id} が control_layout に無い\
+                     （フォントは配られるのに DPI 変更で置き直されない）"
+                );
+            }
+            assert_eq!(
+                laid.len(),
+                ALL_CONTROL_IDS.len(),
+                "{dpi} DPI: control_layout に ALL_CONTROL_IDS に無い id がある: {laid:?}"
+            );
+        }
+    }
+
+    /// 置き場所がどの DPI でもクライアント領域に収まること。
+    ///
+    /// [`control_layout`] は作成時と DPI 変更時の**両方**が引く唯一の表なので、ここが崩れると
+    /// 初期表示から壊れる。段ごとの切り捨てが入るスケール後の値で見る。
+    #[test]
+    fn every_control_stays_inside_the_client_area() {
+        for dpi in [96u32, 120, 144, 150, 192] {
+            let client_w = s(DIALOG_CLIENT_WIDTH, dpi);
+            let client_h = s(DIALOG_CLIENT_HEIGHT, dpi);
+            for (ctrl_id, x, y, w, h) in control_layout(dpi) {
+                assert!(
+                    x >= 0 && y >= 0,
+                    "{dpi} DPI: id={ctrl_id} が左上の外に出ている（{x}, {y}）"
+                );
+                assert!(
+                    x + w <= client_w,
+                    "{dpi} DPI: id={ctrl_id} が右端 {client_w} を {} はみ出している",
+                    x + w - client_w
+                );
+                assert!(
+                    y + h <= client_h,
+                    "{dpi} DPI: id={ctrl_id} が下端 {client_h} を {} はみ出している",
+                    y + h - client_h
+                );
+            }
         }
     }
 
