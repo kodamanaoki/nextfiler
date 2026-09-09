@@ -1026,12 +1026,20 @@ fn placed_sources(
 /// いるのと同じ理由）。**そこは `None` を返して呼び出し側を非可逆へ倒す**——半端に導いた場所へ
 /// 戻すのは、戻さないより悪い。
 ///
-/// 綴りの検証は転送側と同じ規則で行う。セグメントは
+/// # 綴りの検証
+///
+/// セグメントも名前も
 /// [`is_plain_child_name`](crate::domain::fs_boundary_path::is_plain_child_name)
-/// （[`TransferSource::with_rel_dir`] が課すもの）、名前は
-/// [`is_generatable_name`](crate::domain::file_name::is_generatable_name)
-/// （[`TransferSource::with_flattened_name`] が課すもの）。**`with_rel_segments` /
+/// で見る（[`TransferSource::with_rel_dir`] が課すものと同じ）。**`with_rel_segments` /
 /// `with_dest_name` は「検証済みの値をそのまま写す」契約**なので、検証はここでしか行われない。
+///
+/// 名前に [`is_generatable_name`](crate::domain::file_name::is_generatable_name)
+/// （[`TransferSource::with_flattened_name`] が課すもの）を**課さない**のは、ここで決めるのが
+/// 「これから作る名前」ではなく**その FS に現にあった名前**だから。あちらが Windows の規則へ
+/// 固定するのは、宛先の種類で同じ操作が別の名前になるのを避けるためで、**宛先が出所と違う FS
+/// でもありうる前向きの転送**の話。戻し先は出所そのものなので、その綴りで置けることは実績が
+/// 示している。厳しい側へ倒すと、Windows が許さない綴り（`a*b.txt` は Google Drive や WebDAV
+/// では作れる）のファイルが 1 件混ざるだけで**バッチ全体の Undo が無言で消える**。
 fn derive_placements<'a>(
     pairs: impl Iterator<Item = (&'a PathBuf, &'a PathBuf)>,
     base: &std::path::Path,
@@ -1044,18 +1052,13 @@ fn derive_placements<'a>(
             let std::path::Component::Normal(segment) = component else {
                 return None;
             };
-            segments.push(segment.to_str()?.to_string());
+            let segment = segment.to_str()?.to_string();
+            if !crate::domain::fs_boundary_path::is_plain_child_name(&segment) {
+                return None;
+            }
+            segments.push(segment);
         }
         let name = segments.pop()?;
-        if !crate::domain::file_name::is_generatable_name(&name) {
-            return None;
-        }
-        if !segments
-            .iter()
-            .all(|s| crate::domain::fs_boundary_path::is_plain_child_name(s))
-        {
-            return None;
-        }
         if !segments.is_empty() {
             placements.rel_dirs.insert(key.clone(), segments);
         }
@@ -3665,6 +3668,97 @@ mod tests {
         assert!(
             build_partial_transfer_record(pt, Some(info)).is_none(),
             "導けなければ部分 Undo も作らない"
+        );
+    }
+
+    /// 戻し先の名前は「**その FS に現にあった名前**」なので、Windows が許さない綴りでも通す
+    /// （#2030）。
+    ///
+    /// 落ちる条件: 前向きの生成規則（`is_generatable_name`）を戻し側にも課す——`a*b.txt` の
+    /// ような名前は Google Drive / WebDAV では実在するので、1 件混ざるだけで**バッチ全体の
+    /// Undo が無言で消える**。
+    #[test]
+    fn derive_placements_keeps_a_name_only_the_source_fs_could_make() {
+        let dest = PathBuf::from("C:\\dst\\img_a-b.txt");
+        let src = PathBuf::from("C:\\proj\\img\\a*b.txt");
+        let placements = derive_placements(
+            std::iter::once((&dest, &src)),
+            std::path::Path::new("C:\\proj"),
+        )
+        .expect("出所に現にあった名前なら戻せる");
+        assert_eq!(
+            placements.dest_names.get(&dest),
+            Some(&"a*b.txt".to_string())
+        );
+        assert_eq!(
+            placements.rel_dirs.get(&dest),
+            Some(&vec!["img".to_string()])
+        );
+    }
+
+    /// 1 段の子として解釈できない綴りは通さない（#2030）。
+    ///
+    /// 落ちる条件: 検証を外す——`with_rel_segments` / `with_dest_name` は「検証済みの値を
+    /// そのまま写す」契約なので、ここを抜けた綴りは誰も見ない。`ab:c.txt` は宛先で代替データ
+    /// ストリームになる。
+    #[test]
+    fn derive_placements_rejects_a_segment_that_cannot_be_a_child_name() {
+        let dest = PathBuf::from("C:\\dst\\x.txt");
+        let src = PathBuf::from("C:\\proj\\ab:c.txt");
+        assert!(
+            derive_placements(
+                std::iter::once((&dest, &src)),
+                std::path::Path::new("C:\\proj")
+            )
+            .is_none()
+        );
+    }
+
+    /// 降下したフォルダーと**同時に選ばれた素のファイル**が同じバッチに混ざる形（#2030）。
+    ///
+    /// `apply_placement` の `Flatten` 腕は選択のうち**ディレクトリにだけ**降下の指示を載せる
+    /// ので、これが実運用の普通の構成になる。落ちる条件: 降下分だけを見て配置を組む——素の
+    /// ファイルが戻し先を持たず、宛先の名前のまま `src_parent` へ落ちる。
+    #[test]
+    fn a_descending_move_of_a_folder_and_a_loose_file_places_both() {
+        let fs = local_fs();
+        let mut info = descended_info();
+        info.items.push((
+            PathBuf::from("C:\\proj\\top.txt"),
+            PathBuf::from("C:\\dst\\top.txt"),
+        ));
+        let rec = build_transfer_record(descending_move(&fs), Some(info));
+        let OperationRecord::Move {
+            placements,
+            undo_placements,
+            ..
+        } = &rec
+        else {
+            panic!("混在バッチも可逆に記録されるべき");
+        };
+        let loose = PathBuf::from("C:\\dst\\top.txt");
+        assert!(
+            !undo_placements.rel_dirs.contains_key(&loose),
+            "出所の直下に居た項目に相対階層は載らない"
+        );
+        assert_eq!(
+            undo_placements.dest_names.get(&loose),
+            Some(&"top.txt".to_string()),
+            "素のファイルも元の名前で戻す"
+        );
+        assert_eq!(
+            undo_placements
+                .rel_dirs
+                .get(std::path::Path::new("C:\\dst\\img_a_x.png")),
+            Some(&vec!["img".to_string(), "a".to_string()]),
+            "同じバッチの降下分は階層を持ったまま"
+        );
+        assert_eq!(
+            placements
+                .dest_names
+                .get(std::path::Path::new("C:\\proj\\top.txt")),
+            Some(&"top.txt".to_string()),
+            "Redo 側も実績から導く"
         );
     }
 
