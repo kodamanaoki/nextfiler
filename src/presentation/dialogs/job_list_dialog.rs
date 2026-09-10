@@ -43,7 +43,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::{DeleteObject, HFONT};
+use windows::Win32::Graphics::Gdi::{DeleteObject, HFONT, InvalidateRect};
 use windows::Win32::UI::Controls::{
     ICC_LISTVIEW_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx, LIST_VIEW_ITEM_STATE_FLAGS,
     LVCF_TEXT, LVCF_WIDTH, LVCOLUMNW, LVIF_TEXT, LVIS_FOCUSED, LVIS_SELECTED, LVITEMW,
@@ -584,6 +584,14 @@ impl DialogHandler for DialogState {
                     );
                 }
             }
+            // **窓ぜんぶを無効化する。** ボタン帯（[`DialogHandler::button_area_top`] が塗る
+            // 地と区切り線）は自前描画で、`SetWindowPos` では塗り直されない。しかも
+            // `DialogHelper::register_and_create_window` のクラスは `style` を既定（0）で
+            // 登録していて **`CS_HREDRAW` / `CS_VREDRAW` を持たない**ので、大きさが変わっても
+            // 既に描いてある領域は無効にならない——新しく露出した部分だけが塗られ、帯が
+            // **途中で切れて残る**（2026-09-10 の目視で、96 DPI へ移した一覧の帯が左端まで
+            // 届かなかった）。進捗ダイアログが置き直しの最後にこれを打っているのと同じ理由。
+            let _ = InvalidateRect(Some(window), None, true);
         }
         LRESULT(0)
     }
@@ -731,6 +739,38 @@ mod tests {
                 "{dpi} DPI: control_layout に ALL_CONTROL_IDS に無い id がある: {laid:?}"
             );
         }
+    }
+
+    /// **DPI 変更のあと窓ぜんぶを無効化していること。**
+    ///
+    /// ボタン帯（地と区切り線）は `DialogHandler::button_area_top` 経由の自前描画で、
+    /// `SetWindowPos` では塗り直されない。しかも `register_and_create_window` のクラスは
+    /// `style` を既定（0）で登録していて **`CS_HREDRAW` / `CS_VREDRAW` を持たない**ので、
+    /// 大きさが変わっても既に描いてある領域は無効にならない——新しく露出した部分だけが
+    /// 塗られ、**帯が途中で切れて残る**（2026-09-10 の目視で実際にそう見えた）。
+    ///
+    /// 症状が出るのは**別 DPI のモニターへ移したときだけ**で、レイアウトの数値を測る
+    /// テストでは 1 つも捕まらない。だから書き方のほうを縛る。
+    #[test]
+    fn the_dpi_change_invalidates_the_whole_window() {
+        const SOURCE: &str = include_str!("job_list_dialog.rs");
+        const HEAD: &str =
+            "fn on_dpi_changed(&mut self, window: HWND, new_dpi: u32, suggested_rect: &RECT)";
+
+        let start = SOURCE
+            .find(HEAD)
+            .expect("on_dpi_changed の定義が見つからない（署名を変えたらここも直すこと）");
+        let body = &SOURCE[start + HEAD.len()..];
+        let end = body
+            .find("\n    }\n")
+            .expect("on_dpi_changed の本体の終わりが見つからない");
+        let body = &body[..end];
+
+        assert!(
+            body.contains("InvalidateRect"),
+            "on_dpi_changed が窓を無効化していない。自前描画のボタン帯が古いまま残り、\
+             別 DPI のモニターへ移したときだけ帯が途中で切れて見える: {body:?}"
+        );
     }
 
     /// 置き場所がどの DPI でもクライアント領域に収まること。
