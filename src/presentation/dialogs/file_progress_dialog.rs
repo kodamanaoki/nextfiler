@@ -195,6 +195,53 @@ fn set_item_text(item_text: HWND, text: &str) {
     }
 }
 
+/// 窓の作成に失敗したとき、窓へ渡した `Rc` の持ち分を**必要なときだけ**戻す（#2036）。
+///
+/// **無条件に回収してはいけない。** 作成の失敗は 2 通りあって、持ち分の行方が逆になる:
+///
+/// - **`WM_CREATE` へ到達する前の失敗**（クラス登録・`CreateWindowExW` 自体の失敗）——
+///   [`dialog_wnd_proc`] は 1 度も走っていないので、ここで戻さないと持ち分が漏れる。
+/// - **`on_create` が `-1` を返した失敗**——Win32 はこのとき窓を破棄してから
+///   `CreateWindowExW` を失敗として返す。その破棄で `WM_DESTROY` が走り、非モーダル経路が
+///   **既に `Rc::from_raw` している**（[`DialogHandler::is_modal`] の doc）。もう一度戻すと
+///   二重解放になる（PR#2035 で `job_list_dialog` が実際に踏んだ形）。
+///
+/// 見分けは `destroyed`——`WM_DESTROY` が走ったかどうか——だけで付ける。`job_list_dialog` の
+/// `Rc::downgrade` 見張りは**ここでは使えない**。こちらはダイアログのオブジェクト側も
+/// 強参照を持つので、`strong_count > 0` が常に真になって判別器として死ぬ。
+///
+/// 現状この 2 つ目の経路へは到達しない（どちらの `on_create` も `-1` を返さず、コントロール
+/// 生成の失敗を `unwrap_or_default()` で握り潰している）。到達可能になるのはそこへエラー処理を
+/// 足したときで、そのとき壊れないように今の形にしてある。
+fn reclaim_window_share<T>(destroyed: bool, state_ptr: *const RefCell<T>) {
+    if destroyed {
+        return;
+    }
+    // SAFETY: `WM_DESTROY` が走っていない＝窓へ渡した持ち分はまだ誰も回収していない。
+    unsafe {
+        let _ = Rc::from_raw(state_ptr);
+    }
+}
+
+/// 窓が生きている間だけ配られる、コントロールの `HWND` の写し（#2036）。
+///
+/// **借用をここで閉じるためにある。** 状態への `Ref` をそのまま返すと、`SetWindowTextW` や
+/// `SendMessageW`——どちらも子コントロールへ**同期で**届く——を借用したまま跨ぐことになる。
+/// その最中に親へ返ってくるメッセージを [`dialog_wnd_proc`] が処理しようとすると
+/// `try_borrow_mut()` に失敗し、黙って `DefWindowProcW` へ落ちる。
+///
+/// `count_bar` はファイル数バーで、1 ファイル用ダイアログには存在しない（常に null。
+/// あちらは読まない）。
+#[derive(Clone, Copy)]
+struct LiveHandles {
+    window: HWND,
+    count_bar: HWND,
+    bytes_bar: HWND,
+    item_text: HWND,
+    operation_label: HWND,
+    rate_text: HWND,
+}
+
 // ── 1ファイル用ダイアログ ────────────────────────────────────────────────────
 
 struct SingleFileDialogState {
@@ -210,6 +257,11 @@ struct SingleFileDialogState {
     owned_font: Option<HFONT>,
     operation: String,
     dpi: u32,
+    /// 窓が `WM_DESTROY` を受けたか。**「窓はもう無い」を表すのはここ 1 か所だけ**（#2036）。
+    ///
+    /// 窓の死を知っているのは窓自身しかいない。生ポインタは破棄されても null にならないので、
+    /// `is_null()` を何度数えても窓の死は分からず、ガードが素通りする。
+    destroyed: bool,
 }
 
 impl DialogHandler for SingleFileDialogState {
@@ -363,6 +415,9 @@ impl DialogHandler for SingleFileDialogState {
 
     fn on_destroy(&mut self, _window: HWND) -> LRESULT {
         use windows::Win32::Graphics::Gdi::DeleteObject;
+        // ここから先、このダイアログのハンドルはどれも無効（#2036）。窓の死をオブジェクト側へ
+        // 伝えられるのはこの 1 点だけで、以降 `live()` が何も配らなくなる。
+        self.destroyed = true;
         if let Some(font) = self.owned_font.take() {
             unsafe {
                 let _ = DeleteObject(font.into());
@@ -385,8 +440,17 @@ impl DialogHandler for SingleFileDialogState {
 pub struct SingleFileProgressDialog {
     parent: HWND,
     job_id: JobId,
-    state_ptr: *const RefCell<SingleFileDialogState>,
-    pub hwnd: HWND,
+    /// 窓と**共有**する状態（#2036）。
+    ///
+    /// 生ポインタではなく強参照で持つ。非モーダルなので窓は `WM_DESTROY` で自分の持ち分を
+    /// 手放すが、こちらの持ち分が残るので**割り当ては生き続ける**——覗きに行っても解放済みの
+    /// メモリを読むことはない。窓が死んだかどうかは [`SingleFileDialogState::destroyed`] が
+    /// 別に持つ。
+    ///
+    /// 窓のハンドルもここ（`state.window`）を唯一の出どころにする。別に控えると、窓が壊れた
+    /// 後も生き残る 2 つ目の出どころができ、再利用された `HWND` へ `ShowWindow` や
+    /// `SendMessageW` を投げうる。
+    state: Option<Rc<RefCell<SingleFileDialogState>>>,
 }
 
 impl SingleFileProgressDialog {
@@ -394,8 +458,7 @@ impl SingleFileProgressDialog {
         Self {
             parent,
             job_id,
-            state_ptr: std::ptr::null(),
-            hwnd: HWND::default(),
+            state: None,
         }
     }
 
@@ -420,11 +483,12 @@ impl SingleFileProgressDialog {
             owned_font: None,
             operation: operation.to_string(),
             dpi,
+            destroyed: false,
         }));
 
         let state_ptr = Rc::into_raw(state.clone());
 
-        let handle = DialogHelper::register_and_create_window(
+        DialogHelper::register_and_create_window(
             crate::presentation::dialogs::dialog_helper::WindowCreateParams {
                 parent: self.parent,
                 class_name,
@@ -438,63 +502,81 @@ impl SingleFileProgressDialog {
                 dpi,
             },
         )
-        .inspect_err(|_e| unsafe {
-            let _ = Rc::from_raw(state_ptr);
-        })?;
+        .inspect_err(|_e| reclaim_window_share(state.borrow().destroyed, state_ptr))?;
 
-        self.hwnd = handle;
-        self.state_ptr = state_ptr;
+        self.state = Some(state);
         Ok(())
     }
 
+    /// 窓が生きている間だけ、コントロールのハンドルを写して返す（#2036）。
+    ///
+    /// **窓へ触る 5 つのメソッドは全部ここを通る。** 「窓はもう無い」の判断をこの 1 点へ
+    /// 畳んであるので、破棄後のハンドルが Win32 へ渡る経路が残らない。借用もここで閉じる
+    /// （[`LiveHandles`] の doc）。
+    fn live(&self) -> Option<LiveHandles> {
+        let state = self.state.as_ref()?.borrow();
+        if state.destroyed {
+            return None;
+        }
+        Some(LiveHandles {
+            window: state.window,
+            // 1 ファイル用にファイル数バーは無い。
+            count_bar: HWND::default(),
+            bytes_bar: state.bytes_progress_bar,
+            item_text: state.item_text,
+            operation_label: state.operation_label,
+            rate_text: state.rate_text,
+        })
+    }
+
     pub fn set_progress(&self, info: &ProgressInfo) {
-        if self.state_ptr.is_null() {
+        let Some(h) = self.live() else {
+            return;
+        };
+        if h.item_text.0.is_null() {
             return;
         }
-        let state = unsafe { (*self.state_ptr).borrow() };
-        if state.item_text.0.is_null() {
-            return;
-        }
-        update_bytes_bar(state.bytes_progress_bar, info);
-        set_item_text(state.item_text, &info.current_item_name);
+        update_bytes_bar(h.bytes_bar, info);
+        set_item_text(h.item_text, &info.current_item_name);
     }
 
     pub fn set_operation_label(&self, text: &str) {
-        if self.state_ptr.is_null() {
+        let Some(h) = self.live() else {
+            return;
+        };
+        if h.operation_label.0.is_null() {
             return;
         }
-        let state = unsafe { (*self.state_ptr).borrow() };
-        if state.operation_label.0.is_null() {
-            return;
-        }
-        set_item_text(state.operation_label, text);
+        set_item_text(h.operation_label, text);
     }
 
     pub fn set_rate(&self, text: &str) {
-        if self.state_ptr.is_null() {
+        let Some(h) = self.live() else {
+            return;
+        };
+        if h.rate_text.0.is_null() {
             return;
         }
-        let state = unsafe { (*self.state_ptr).borrow() };
-        if state.rate_text.0.is_null() {
-            return;
-        }
-        set_item_text(state.rate_text, text);
+        set_item_text(h.rate_text, text);
     }
 
     pub fn reveal(&self) {
-        if !self.hwnd.0.is_null() {
-            unsafe {
-                let _ = ShowWindow(self.hwnd, SW_SHOW);
-            }
+        let Some(h) = self.live() else {
+            return;
+        };
+        unsafe {
+            let _ = ShowWindow(h.window, SW_SHOW);
         }
     }
 
     pub fn close(&mut self) {
-        if !self.hwnd.0.is_null() {
-            unsafe {
-                let _ = SendMessageW(self.hwnd, WM_CLOSE, None, None);
-            }
-            self.hwnd = HWND::default();
+        let Some(h) = self.live() else {
+            return;
+        };
+        // 借用は `live()` の中で閉じてある。`WM_CLOSE` はここから同期で届き、その先の
+        // `WM_DESTROY` が状態を**可変**借用するので、跨いで持っていると詰まる。
+        unsafe {
+            let _ = SendMessageW(h.window, WM_CLOSE, None, None);
         }
     }
 }
@@ -520,9 +602,6 @@ impl ProgressDialog for SingleFileProgressDialog {
     }
 }
 
-unsafe impl Send for SingleFileProgressDialog {}
-unsafe impl Sync for SingleFileProgressDialog {}
-
 // ── 複数ファイル用ダイアログ ─────────────────────────────────────────────────
 
 struct MultiFileDialogState {
@@ -539,6 +618,8 @@ struct MultiFileDialogState {
     owned_font: Option<HFONT>,
     operation: String,
     dpi: u32,
+    /// 窓が `WM_DESTROY` を受けたか。意味は [`SingleFileDialogState::destroyed`] と同じ。
+    destroyed: bool,
 }
 
 impl DialogHandler for MultiFileDialogState {
@@ -705,6 +786,9 @@ impl DialogHandler for MultiFileDialogState {
 
     fn on_destroy(&mut self, _window: HWND) -> LRESULT {
         use windows::Win32::Graphics::Gdi::DeleteObject;
+        // ここから先、このダイアログのハンドルはどれも無効（#2036）。窓の死をオブジェクト側へ
+        // 伝えられるのはこの 1 点だけで、以降 `live()` が何も配らなくなる。
+        self.destroyed = true;
         if let Some(font) = self.owned_font.take() {
             unsafe {
                 let _ = DeleteObject(font.into());
@@ -727,8 +811,8 @@ impl DialogHandler for MultiFileDialogState {
 pub struct MultiFileProgressDialog {
     parent: HWND,
     job_id: JobId,
-    state_ptr: *const RefCell<MultiFileDialogState>,
-    pub hwnd: HWND,
+    /// 窓と共有する状態。持ち方の理由は [`SingleFileProgressDialog::state`] と同じ（#2036）。
+    state: Option<Rc<RefCell<MultiFileDialogState>>>,
 }
 
 impl MultiFileProgressDialog {
@@ -736,8 +820,7 @@ impl MultiFileProgressDialog {
         Self {
             parent,
             job_id,
-            state_ptr: std::ptr::null(),
-            hwnd: HWND::default(),
+            state: None,
         }
     }
 
@@ -763,11 +846,12 @@ impl MultiFileProgressDialog {
             owned_font: None,
             operation: operation.to_string(),
             dpi,
+            destroyed: false,
         }));
 
         let state_ptr = Rc::into_raw(state.clone());
 
-        let handle = DialogHelper::register_and_create_window(
+        DialogHelper::register_and_create_window(
             crate::presentation::dialogs::dialog_helper::WindowCreateParams {
                 parent: self.parent,
                 class_name,
@@ -781,64 +865,77 @@ impl MultiFileProgressDialog {
                 dpi,
             },
         )
-        .inspect_err(|_e| unsafe {
-            let _ = Rc::from_raw(state_ptr);
-        })?;
+        .inspect_err(|_e| reclaim_window_share(state.borrow().destroyed, state_ptr))?;
 
-        self.hwnd = handle;
-        self.state_ptr = state_ptr;
+        self.state = Some(state);
         Ok(())
     }
 
+    /// 窓が生きている間だけ、コントロールのハンドルを写して返す。
+    /// 役割は [`SingleFileProgressDialog::live`] と同じ（#2036）。
+    fn live(&self) -> Option<LiveHandles> {
+        let state = self.state.as_ref()?.borrow();
+        if state.destroyed {
+            return None;
+        }
+        Some(LiveHandles {
+            window: state.window,
+            count_bar: state.count_progress_bar,
+            bytes_bar: state.bytes_progress_bar,
+            item_text: state.item_text,
+            operation_label: state.operation_label,
+            rate_text: state.rate_text,
+        })
+    }
+
     pub fn set_progress(&self, info: &ProgressInfo) {
-        if self.state_ptr.is_null() {
+        let Some(h) = self.live() else {
+            return;
+        };
+        if h.item_text.0.is_null() {
             return;
         }
-        let state = unsafe { (*self.state_ptr).borrow() };
-        if state.item_text.0.is_null() {
-            return;
-        }
-        update_count_bar(state.count_progress_bar, info);
-        update_bytes_bar(state.bytes_progress_bar, info);
-        set_item_text(state.item_text, &info.current_item_name);
+        update_count_bar(h.count_bar, info);
+        update_bytes_bar(h.bytes_bar, info);
+        set_item_text(h.item_text, &info.current_item_name);
     }
 
     pub fn set_operation_label(&self, text: &str) {
-        if self.state_ptr.is_null() {
+        let Some(h) = self.live() else {
+            return;
+        };
+        if h.operation_label.0.is_null() {
             return;
         }
-        let state = unsafe { (*self.state_ptr).borrow() };
-        if state.operation_label.0.is_null() {
-            return;
-        }
-        set_item_text(state.operation_label, text);
+        set_item_text(h.operation_label, text);
     }
 
     pub fn set_rate(&self, text: &str) {
-        if self.state_ptr.is_null() {
+        let Some(h) = self.live() else {
+            return;
+        };
+        if h.rate_text.0.is_null() {
             return;
         }
-        let state = unsafe { (*self.state_ptr).borrow() };
-        if state.rate_text.0.is_null() {
-            return;
-        }
-        set_item_text(state.rate_text, text);
+        set_item_text(h.rate_text, text);
     }
 
     pub fn reveal(&self) {
-        if !self.hwnd.0.is_null() {
-            unsafe {
-                let _ = ShowWindow(self.hwnd, SW_SHOW);
-            }
+        let Some(h) = self.live() else {
+            return;
+        };
+        unsafe {
+            let _ = ShowWindow(h.window, SW_SHOW);
         }
     }
 
     pub fn close(&mut self) {
-        if !self.hwnd.0.is_null() {
-            unsafe {
-                let _ = SendMessageW(self.hwnd, WM_CLOSE, None, None);
-            }
-            self.hwnd = HWND::default();
+        let Some(h) = self.live() else {
+            return;
+        };
+        // 借用は `live()` の中で閉じてある（[`SingleFileProgressDialog::close`] と同じ理由）。
+        unsafe {
+            let _ = SendMessageW(h.window, WM_CLOSE, None, None);
         }
     }
 }
@@ -864,5 +961,183 @@ impl ProgressDialog for MultiFileProgressDialog {
     }
 }
 
-unsafe impl Send for MultiFileProgressDialog {}
-unsafe impl Sync for MultiFileProgressDialog {}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::file_system::ByteProgressScope;
+    use windows::Win32::UI::WindowsAndMessaging::{DestroyWindow, GetWindowTextW, IsWindow};
+
+    fn progress(name: &str) -> ProgressInfo {
+        ProgressInfo {
+            total_items: 10,
+            processed_items: 3,
+            total_bytes: 1000,
+            processed_bytes: 300,
+            current_item_name: name.to_string(),
+            byte_scope: ByteProgressScope::Job,
+        }
+    }
+
+    fn window_text(control: HWND) -> String {
+        let mut buffer = [0u16; 256];
+        // SAFETY: `control` は本モジュールが作った生存中のコントロール。
+        let len = unsafe { GetWindowTextW(control, &mut buffer) };
+        String::from_utf16_lossy(&buffer[..len as usize])
+    }
+
+    fn open_multi() -> MultiFileProgressDialog {
+        let mut dialog = MultiFileProgressDialog::new(HWND::default(), JobId::from_raw(1));
+        dialog
+            .show("検証", "コピー", HFONT::default())
+            .expect("検証用の進捗ダイアログを作れない");
+        dialog
+    }
+
+    fn open_single() -> SingleFileProgressDialog {
+        let mut dialog = SingleFileProgressDialog::new(HWND::default(), JobId::from_raw(1));
+        dialog
+            .show("検証", "コピー", HFONT::default())
+            .expect("検証用の進捗ダイアログを作れない");
+        dialog
+    }
+
+    /// **どちらのダイアログも `Send` になっていないこと（#2036 のレビュー P1）。**
+    ///
+    /// 中身は `Rc<RefCell<…>>` で、参照カウントも借用状態も非アトミック。`Send` になると
+    /// **`Box<dyn ProgressDialog>` を別スレッドへ move して drop するだけの safe なコードで
+    /// 未定義動作へ到達できる**——`Drop` もクローンも `unsafe` ブロックを通らないので、
+    /// 危険が見えるところに現れない。
+    ///
+    /// 検査は**コンパイル時**に効く。`A` を推論させたとき、対象が `Send` なら下の 2 つの
+    /// impl がどちらも当てはまって曖昧になり、コンパイルが通らない。`Send` でなければ
+    /// 一意に決まる。**`unsafe impl` を書き戻したときだけでなく、フィールドが全部 `Send` な
+    /// 型へ置き換わった場合にも落ちる**ので、綴りを探す検査より広く効く。
+    const _: fn() = || {
+        trait ThisTypeMustNotBeSend<A> {
+            fn check() {}
+        }
+        impl<T: ?Sized> ThisTypeMustNotBeSend<()> for T {}
+        impl<T: ?Sized + Send> ThisTypeMustNotBeSend<u8> for T {}
+
+        let _ = <SingleFileProgressDialog as ThisTypeMustNotBeSend<_>>::check;
+        let _ = <MultiFileProgressDialog as ThisTypeMustNotBeSend<_>>::check;
+    };
+
+    /// **窓が壊れても状態の割り当ては生き続けること（#2036 の本体）。**
+    ///
+    /// 非モーダルなので `WM_DESTROY` が窓の持ち分を手放す。ダイアログのオブジェクトが自分の
+    /// 持ち分を持っていなければ、そこで割り当てごと消え、以後 `set_progress` が触るのは
+    /// **解放済みメモリ**になる——これが直そうとしている欠陥そのもの。
+    ///
+    /// 観測は `Weak` で行う。強参照が 0 になっても `Weak` は割り当てを生かしたままなので、
+    /// **解放後でも数を読める**（生ポインタを覗いて確かめることはできない）。
+    #[test]
+    fn the_dialog_keeps_the_state_alive_after_its_window_dies() {
+        let dialog = open_multi();
+
+        let ownership = Rc::downgrade(dialog.state.as_ref().expect("show() が状態を残していない"));
+        assert_eq!(
+            ownership.strong_count(),
+            2,
+            "持ち分は窓とダイアログの 2 本のはず"
+        );
+
+        let window = dialog.live().expect("窓が生きていない").window;
+        // SAFETY: 本モジュールが作った生存中の窓を、このスレッドから壊す。
+        unsafe {
+            let _ = DestroyWindow(window);
+        }
+
+        assert_eq!(
+            ownership.strong_count(),
+            1,
+            "窓が壊れたときに割り当てまで消えている。\
+             ダイアログ側が持ち分を持たない設計（生ポインタだけ）へ戻ると、以後の\
+             `set_progress` は解放済みメモリを読む"
+        );
+    }
+
+    /// **窓が壊れたら、以後ハンドルは 1 つも配られないこと（複数ファイル用）。**
+    ///
+    /// 窓の死を知っているのは窓自身だけなので、`on_destroy` がそれを状態へ書き取り、
+    /// `live()` がそれを見る。この 2 つのどちらが欠けても、破棄済みの `HWND` が Win32 へ
+    /// 渡る（`HWND` は再利用されるので、無害な no-op に落ちる保証は無い）。
+    #[test]
+    fn a_multi_file_dialog_hands_out_no_handles_once_its_window_dies() {
+        let mut dialog = open_multi();
+
+        let live = dialog
+            .live()
+            .expect("窓が生きている間はハンドルが配られるはず");
+        // SAFETY: 本モジュールが作った生存中の窓。
+        unsafe {
+            let _ = DestroyWindow(live.window);
+        }
+
+        assert!(
+            !unsafe { IsWindow(Some(live.item_text)) }.as_bool(),
+            "コントロールがまだ生きている。この後の検査の前提が崩れる"
+        );
+        assert!(
+            dialog.live().is_none(),
+            "窓が壊れた後もハンドルを配っている。\
+             `on_destroy` が窓の死を記録していないか、`live()` がそれを見ていない"
+        );
+
+        // 窓へ触る 5 つの入口が実際に `live()` を通ること。**呼んで落ちないことは根拠に
+        // ならない**（破棄済み `HWND` への Win32 呼び出しはたいてい黙って失敗する）ので、
+        // 守っているのは上の `live().is_none()` と、5 つが `live()` の 1 点しか持たない形。
+        dialog.set_progress(&progress("破棄後"));
+        dialog.set_operation_label("破棄後");
+        dialog.set_rate("破棄後");
+        dialog.reveal();
+        dialog.close();
+    }
+
+    /// 1 ファイル用も同じであること。2 つのダイアログは別々に同じ形を持っているので、
+    /// 片方だけ直す事故を検査で塞ぐ。
+    #[test]
+    fn a_single_file_dialog_hands_out_no_handles_once_its_window_dies() {
+        let mut dialog = open_single();
+
+        let live = dialog
+            .live()
+            .expect("窓が生きている間はハンドルが配られるはず");
+        // SAFETY: 本モジュールが作った生存中の窓。
+        unsafe {
+            let _ = DestroyWindow(live.window);
+        }
+
+        assert!(
+            dialog.live().is_none(),
+            "窓が壊れた後もハンドルを配っている"
+        );
+
+        dialog.set_progress(&progress("破棄後"));
+        dialog.set_operation_label("破棄後");
+        dialog.set_rate("破棄後");
+        dialog.reveal();
+        dialog.close();
+    }
+
+    /// **対照——生きている窓では、配られたハンドルが本物のコントロールを指すこと。**
+    ///
+    /// これが無いと、上の 2 本は「`live()` が常に `None` を返す」実装でも緑になる
+    /// （＝進捗が 1 度も出ないダイアログ）。書いた文字が読み戻せることで、`live()` の
+    /// 通り道が実物であることを裏取りする。
+    #[test]
+    fn a_live_dialog_actually_writes_through_the_handles_it_hands_out() {
+        let mut dialog = open_multi();
+
+        dialog.set_progress(&progress("測定用の項目名"));
+        dialog.set_operation_label("測定用の操作");
+        dialog.set_rate("測定用の速度");
+
+        let live = dialog.live().expect("窓が生きていない");
+        assert_eq!(window_text(live.item_text), "測定用の項目名");
+        assert_eq!(window_text(live.operation_label), "測定用の操作");
+        assert_eq!(window_text(live.rate_text), "測定用の速度");
+
+        dialog.close();
+    }
+}
