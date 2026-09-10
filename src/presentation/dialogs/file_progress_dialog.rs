@@ -966,3 +966,155 @@ impl ProgressDialog for MultiFileProgressDialog {
 
 unsafe impl Send for MultiFileProgressDialog {}
 unsafe impl Sync for MultiFileProgressDialog {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::file_system::ByteProgressScope;
+    use windows::Win32::UI::WindowsAndMessaging::{DestroyWindow, GetWindowTextW, IsWindow};
+
+    fn progress(name: &str) -> ProgressInfo {
+        ProgressInfo {
+            total_items: 10,
+            processed_items: 3,
+            total_bytes: 1000,
+            processed_bytes: 300,
+            current_item_name: name.to_string(),
+            byte_scope: ByteProgressScope::Job,
+        }
+    }
+
+    fn window_text(control: HWND) -> String {
+        let mut buffer = [0u16; 256];
+        // SAFETY: `control` は本モジュールが作った生存中のコントロール。
+        let len = unsafe { GetWindowTextW(control, &mut buffer) };
+        String::from_utf16_lossy(&buffer[..len as usize])
+    }
+
+    fn open_multi() -> MultiFileProgressDialog {
+        let mut dialog = MultiFileProgressDialog::new(HWND::default(), JobId::from_raw(1));
+        dialog
+            .show("検証", "コピー", HFONT::default())
+            .expect("検証用の進捗ダイアログを作れない");
+        dialog
+    }
+
+    fn open_single() -> SingleFileProgressDialog {
+        let mut dialog = SingleFileProgressDialog::new(HWND::default(), JobId::from_raw(1));
+        dialog
+            .show("検証", "コピー", HFONT::default())
+            .expect("検証用の進捗ダイアログを作れない");
+        dialog
+    }
+
+    /// **窓が壊れても状態の割り当ては生き続けること（#2036 の本体）。**
+    ///
+    /// 非モーダルなので `WM_DESTROY` が窓の持ち分を手放す。ダイアログのオブジェクトが自分の
+    /// 持ち分を持っていなければ、そこで割り当てごと消え、以後 `set_progress` が触るのは
+    /// **解放済みメモリ**になる——これが直そうとしている欠陥そのもの。
+    ///
+    /// 観測は `Weak` で行う。強参照が 0 になっても `Weak` は割り当てを生かしたままなので、
+    /// **解放後でも数を読める**（生ポインタを覗いて確かめることはできない）。
+    #[test]
+    fn the_dialog_keeps_the_state_alive_after_its_window_dies() {
+        let dialog = open_multi();
+
+        let ownership = Rc::downgrade(dialog.state.as_ref().expect("show() が状態を残していない"));
+        assert_eq!(
+            ownership.strong_count(),
+            2,
+            "持ち分は窓とダイアログの 2 本のはず"
+        );
+
+        let window = dialog.live().expect("窓が生きていない").window;
+        // SAFETY: 本モジュールが作った生存中の窓を、このスレッドから壊す。
+        unsafe {
+            let _ = DestroyWindow(window);
+        }
+
+        assert_eq!(
+            ownership.strong_count(),
+            1,
+            "窓が壊れたときに割り当てまで消えている。\
+             ダイアログ側が持ち分を持たない設計（生ポインタだけ）へ戻ると、以後の\
+             `set_progress` は解放済みメモリを読む"
+        );
+    }
+
+    /// **窓が壊れたら、以後ハンドルは 1 つも配られないこと（複数ファイル用）。**
+    ///
+    /// 窓の死を知っているのは窓自身だけなので、`on_destroy` がそれを状態へ書き取り、
+    /// `live()` がそれを見る。この 2 つのどちらが欠けても、破棄済みの `HWND` が Win32 へ
+    /// 渡る（`HWND` は再利用されるので、無害な no-op に落ちる保証は無い）。
+    #[test]
+    fn a_multi_file_dialog_hands_out_no_handles_once_its_window_dies() {
+        let mut dialog = open_multi();
+
+        let live = dialog.live().expect("窓が生きている間はハンドルが配られるはず");
+        // SAFETY: 本モジュールが作った生存中の窓。
+        unsafe {
+            let _ = DestroyWindow(live.window);
+        }
+
+        assert!(
+            !unsafe { IsWindow(Some(live.item_text)) }.as_bool(),
+            "コントロールがまだ生きている。この後の検査の前提が崩れる"
+        );
+        assert!(
+            dialog.live().is_none(),
+            "窓が壊れた後もハンドルを配っている。\
+             `on_destroy` が窓の死を記録していないか、`live()` がそれを見ていない"
+        );
+
+        // 窓へ触る 5 つの入口が実際に `live()` を通ること。**呼んで落ちないことは根拠に
+        // ならない**（破棄済み `HWND` への Win32 呼び出しはたいてい黙って失敗する）ので、
+        // 守っているのは上の `live().is_none()` と、5 つが `live()` の 1 点しか持たない形。
+        dialog.set_progress(&progress("破棄後"));
+        dialog.set_operation_label("破棄後");
+        dialog.set_rate("破棄後");
+        dialog.reveal();
+        dialog.close();
+    }
+
+    /// 1 ファイル用も同じであること。2 つのダイアログは別々に同じ形を持っているので、
+    /// 片方だけ直す事故を検査で塞ぐ。
+    #[test]
+    fn a_single_file_dialog_hands_out_no_handles_once_its_window_dies() {
+        let mut dialog = open_single();
+
+        let live = dialog.live().expect("窓が生きている間はハンドルが配られるはず");
+        // SAFETY: 本モジュールが作った生存中の窓。
+        unsafe {
+            let _ = DestroyWindow(live.window);
+        }
+
+        assert!(dialog.live().is_none(), "窓が壊れた後もハンドルを配っている");
+
+        dialog.set_progress(&progress("破棄後"));
+        dialog.set_operation_label("破棄後");
+        dialog.set_rate("破棄後");
+        dialog.reveal();
+        dialog.close();
+    }
+
+    /// **対照——生きている窓では、配られたハンドルが本物のコントロールを指すこと。**
+    ///
+    /// これが無いと、上の 2 本は「`live()` が常に `None` を返す」実装でも緑になる
+    /// （＝進捗が 1 度も出ないダイアログ）。書いた文字が読み戻せることで、`live()` の
+    /// 通り道が実物であることを裏取りする。
+    #[test]
+    fn a_live_dialog_actually_writes_through_the_handles_it_hands_out() {
+        let mut dialog = open_multi();
+
+        dialog.set_progress(&progress("測定用の項目名"));
+        dialog.set_operation_label("測定用の操作");
+        dialog.set_rate("測定用の速度");
+
+        let live = dialog.live().expect("窓が生きていない");
+        assert_eq!(window_text(live.item_text), "測定用の項目名");
+        assert_eq!(window_text(live.operation_label), "測定用の操作");
+        assert_eq!(window_text(live.rate_text), "測定用の速度");
+
+        dialog.close();
+    }
+}
