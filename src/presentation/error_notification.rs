@@ -190,8 +190,6 @@ mod tests {
         fn reveal(&self) {}
         fn close(&mut self) {}
     }
-    unsafe impl Send for MockProgressDialog {}
-    unsafe impl Sync for MockProgressDialog {}
 
     struct MockDialogService {
         last_error: Arc<Mutex<Option<ErrorCall>>>,

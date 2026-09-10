@@ -3,7 +3,18 @@ use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{IDYES, MB_ICONQUESTION, MB_YESNO, MessageBoxW};
 use windows::core::PCWSTR;
 
-pub trait ProgressDialog: Send + Sync {
+/// 進捗ダイアログ。**UI スレッド専用で、`Send` / `Sync` を要求しない**（#2036）。
+///
+/// 実装は窓と `Rc<RefCell<…>>` の持ち分を分け合う（`file_progress_dialog`）。`Rc` の参照
+/// カウントも `RefCell` の借用状態も**非アトミック**なので、別スレッドから触れば競合になる。
+/// ここに `Send + Sync` を足すと、実装側が `unsafe impl` でその嘘を裏書きすることになり、
+/// **`Box<dyn ProgressDialog>` を別スレッドへ move して drop するだけの safe なコードで
+/// 未定義動作へ到達できる**——`Drop` もクローンも `unsafe` ブロックを通らない。
+///
+/// 境界が要らないことは実測で確かめてある。`DialogService` のほうは `Arc<dyn DialogService>`
+/// で共有されるので `Send + Sync` が要るが、こちらは `WindowState.ui` に `Box<dyn>` で
+/// 置かれるだけ。**足し直したくなったら、まず誰がスレッドを跨がせたいのかを見ること。**
+pub trait ProgressDialog {
     fn show(
         &mut self,
         title: &str,

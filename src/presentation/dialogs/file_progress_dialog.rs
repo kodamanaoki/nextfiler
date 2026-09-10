@@ -602,9 +602,6 @@ impl ProgressDialog for SingleFileProgressDialog {
     }
 }
 
-unsafe impl Send for SingleFileProgressDialog {}
-unsafe impl Sync for SingleFileProgressDialog {}
-
 // ── 複数ファイル用ダイアログ ─────────────────────────────────────────────────
 
 struct MultiFileDialogState {
@@ -964,9 +961,6 @@ impl ProgressDialog for MultiFileProgressDialog {
     }
 }
 
-unsafe impl Send for MultiFileProgressDialog {}
-unsafe impl Sync for MultiFileProgressDialog {}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1006,6 +1000,28 @@ mod tests {
             .expect("検証用の進捗ダイアログを作れない");
         dialog
     }
+
+    /// **どちらのダイアログも `Send` になっていないこと（#2036 のレビュー P1）。**
+    ///
+    /// 中身は `Rc<RefCell<…>>` で、参照カウントも借用状態も非アトミック。`Send` になると
+    /// **`Box<dyn ProgressDialog>` を別スレッドへ move して drop するだけの safe なコードで
+    /// 未定義動作へ到達できる**——`Drop` もクローンも `unsafe` ブロックを通らないので、
+    /// 危険が見えるところに現れない。
+    ///
+    /// 検査は**コンパイル時**に効く。`A` を推論させたとき、対象が `Send` なら下の 2 つの
+    /// impl がどちらも当てはまって曖昧になり、コンパイルが通らない。`Send` でなければ
+    /// 一意に決まる。**`unsafe impl` を書き戻したときだけでなく、フィールドが全部 `Send` な
+    /// 型へ置き換わった場合にも落ちる**ので、綴りを探す検査より広く効く。
+    const _: fn() = || {
+        trait ThisTypeMustNotBeSend<A> {
+            fn check() {}
+        }
+        impl<T: ?Sized> ThisTypeMustNotBeSend<()> for T {}
+        impl<T: ?Sized + Send> ThisTypeMustNotBeSend<u8> for T {}
+
+        let _ = <SingleFileProgressDialog as ThisTypeMustNotBeSend<_>>::check;
+        let _ = <MultiFileProgressDialog as ThisTypeMustNotBeSend<_>>::check;
+    };
 
     /// **窓が壊れても状態の割り当ては生き続けること（#2036 の本体）。**
     ///

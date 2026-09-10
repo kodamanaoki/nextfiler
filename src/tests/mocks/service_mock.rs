@@ -138,8 +138,6 @@ impl ProgressDialog for MockProgressDialog {
     fn reveal(&self) {}
     fn close(&mut self) {}
 }
-unsafe impl Send for MockProgressDialog {}
-unsafe impl Sync for MockProgressDialog {}
 
 type RegisteredFolderDialogResult = (Option<String>, bool);
 /// 圧縮ダイアログ（#866 / #1650 / #1454 / #1478）の戻り値 ＝ (入力されたアーカイブ名,
