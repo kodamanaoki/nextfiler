@@ -1,4 +1,5 @@
 use crate::presentation::constants::layout;
+use crate::presentation::glass_buffer::GlassBuffer;
 use crate::presentation::theme::ColorTokens;
 use crate::presentation::windows::main_window_layout::MainWindowLayout;
 use crate::presentation::windows::window_state::{LayoutController, WindowState};
@@ -11,6 +12,56 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SWP_NOZORDER, SetWindowPos, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_GETMINMAXINFO, WM_PAINT,
     WM_SETTINGCHANGE, WM_SIZE, WM_THEMECHANGED,
 };
+
+/// 親ウィンドウの `WM_PAINT` が下地に対して行う 2 つの塗りの割り振り。
+///
+/// ヘッダー帯（#822）は延長フレームのグラスなので**アルファ 0**、その下はテーマトークンの
+/// **不透明**と、同じ更新矩形の中で塗り方が変わる。Win32 に触れないので単体テストできる。
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct BackdropPlan {
+    /// アルファ 0 へ戻す（Mica を透かす）矩形。
+    glass: Option<RECT>,
+    /// `solid_background_base` で塗る矩形。
+    opaque: Option<RECT>,
+}
+
+impl BackdropPlan {
+    /// Mica が実効でないとき（非対応 OS・Omnibar 編集中 #833）の割り振り。全部が不透明側。
+    fn all_opaque(rc_paint: RECT) -> Self {
+        Self {
+            glass: None,
+            opaque: non_empty(rc_paint),
+        }
+    }
+
+    /// `rc_paint`（`BeginPaint` の更新矩形）を帯とその下へ割り振る。`header_height` は
+    /// `WindowState::header_band_height()`（ツールバー非表示ぶんの縮みを含む）。
+    ///
+    /// **帯の内側だけが無効なとき（隙間 2〜3px だけの更新）も glass を返す**のが要点。ここを
+    /// 「帯なら何も塗らない」にすると、子が縮んだあとの隙間が誰にも塗り直されず残像になる（#2034）。
+    fn of(rc_paint: RECT, header_height: i32, mica_effective: bool) -> Self {
+        if !mica_effective {
+            return Self::all_opaque(rc_paint);
+        }
+        let glass = RECT {
+            bottom: rc_paint.bottom.min(header_height),
+            ..rc_paint
+        };
+        let opaque = RECT {
+            top: rc_paint.top.max(header_height),
+            ..rc_paint
+        };
+        Self {
+            glass: non_empty(glass),
+            opaque: non_empty(opaque),
+        }
+    }
+}
+
+/// 面積を持つ矩形だけを返す。空なら `None`（`FillRect` も `BitBlt` も呼ばない）。
+fn non_empty(rc: RECT) -> Option<RECT> {
+    (rc.right > rc.left && rc.bottom > rc.top).then_some(rc)
+}
 
 /// # Safety
 ///
@@ -48,24 +99,33 @@ pub unsafe fn handle(
                 unsafe { (*state_ptr).ui.theme_state.theme.colors() }.solid_background_base
             };
             let brush = unsafe { CreateSolidBrush(bg) };
-            // Mica 帯（#822）が有効なときは、上部ヘッダー帯（`header_band_height`）を塗らずに
-            // 延長フレームのグラス（Mica）を残す。子（パンくず／コマンドバー）はこの上へ
-            // アルファ付きで描く。非対応 OS では従来どおり全面を不透明で塗る。
-            let mut fill = ps.rcPaint;
-            if !state_ptr.is_null() {
+            let plan = if state_ptr.is_null() {
+                BackdropPlan::all_opaque(ps.rcPaint)
+            } else {
                 let state = unsafe { &*state_ptr };
                 // Omnibar 編集中（#833）は実効 Mica が false になり、帯を塗って不透明化する。
-                if state.header_mica_effective() {
-                    // ツールバー非表示（#1505）ぶんの縮みも同じアクセサから引く。ここだけ
-                    // 古い高さだと、消えたコマンドバー行がグラスのまま塗り残る。
-                    let header = state.header_band_height();
-                    if fill.top < header {
-                        fill.top = header;
-                    }
+                // ツールバー非表示（#1505）ぶんの縮みも同じアクセサから引く。ここだけ古い高さだと、
+                // 消えたコマンドバー行がグラスのまま塗り残る。
+                BackdropPlan::of(
+                    ps.rcPaint,
+                    state.header_band_height(),
+                    state.header_mica_effective(),
+                )
+            };
+            // 帯（#822）はアルファ 0 へ**戻す**。「塗らずに飛ばす」だけでは足りない——生成直後の
+            // ゼロ初期化に寄りかかった形なので、DPI が変わって子が縮むと、前の DPI で子が書いた
+            // アルファ 255 の画素が隙間（上下余白・行間・左右余白）に取り残されて二度と消えない
+            // （#2034。全面 `InvalidateRect` でも消えないのはここを誰も塗らないため）。
+            // GDI の `FillRect` はアルファを書かないので、透明へ戻せるのは 32bpp どうしの
+            // `BitBlt`＝ゼロ初期化バッファの転送だけ（`glass_buffer` のモジュール doc の表）。
+            if let Some(glass) = plan.glass {
+                let (w, h) = (glass.right - glass.left, glass.bottom - glass.top);
+                if let Some(buf) = unsafe { GlassBuffer::begin(hdc, w, h) } {
+                    unsafe { buf.commit_at(hdc, glass.left, glass.top) };
                 }
             }
-            if fill.bottom > fill.top {
-                let _ = unsafe { FillRect(hdc, &fill, brush) };
+            if let Some(opaque) = plan.opaque {
+                let _ = unsafe { FillRect(hdc, &opaque, brush) };
             }
             let _ = unsafe { DeleteObject(brush.into()) };
             let _ = unsafe { EndPaint(hwnd, &ps) };
@@ -226,5 +286,78 @@ pub unsafe fn handle(
             Some(LRESULT(0))
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// クライアント幅 800 の窓で、帯の高さは 96 DPI の既定（68px）とする。
+    const BAND: i32 = 68;
+
+    fn rc(top: i32, bottom: i32) -> RECT {
+        RECT {
+            left: 0,
+            top,
+            right: 800,
+            bottom,
+        }
+    }
+
+    /// **帯の隙間だけが無効になったときも、そこはグラスへ戻す（#2034）。**
+    ///
+    /// パンくず行とコマンドバー行の行間（`HEADER_ROW_GAP`）は 96 DPI で 2px しかなく、DPI を
+    /// 下げると子が縮んでここが露出する。旧実装は「更新矩形が帯の中なら塗る所が無い」として
+    /// 何もせず、前の DPI で子が書いたアルファ 255 の画素が残り続けた。全面 `InvalidateRect` でも
+    /// 消えなかったのはこれが理由なので、**帯の内側だけの更新でも glass が返ること**を固定する。
+    #[test]
+    fn the_band_is_cleared_to_glass_even_when_only_a_gap_is_invalid() {
+        let gap = rc(28, 30); // HEADER_ROW_GAP（96 DPI）
+        let plan = BackdropPlan::of(gap, BAND, true);
+
+        assert_eq!(plan.glass, Some(gap), "帯の隙間がグラスへ戻されていない");
+        assert_eq!(plan.opaque, None, "帯より下は無効になっていない");
+    }
+
+    /// 帯をまたぐ更新矩形は、帯の下端で 2 つに割れる。
+    #[test]
+    fn the_backdrop_splits_at_the_band_bottom() {
+        let plan = BackdropPlan::of(rc(0, 400), BAND, true);
+
+        assert_eq!(plan.glass, Some(rc(0, BAND)));
+        assert_eq!(plan.opaque, Some(rc(BAND, 400)));
+    }
+
+    /// 帯より下だけの更新では、帯へは触らない（毎回の全帯転送を避ける）。
+    #[test]
+    fn the_backdrop_leaves_the_band_alone_below_it() {
+        let below = rc(BAND, 400);
+        let plan = BackdropPlan::of(below, BAND, true);
+
+        assert_eq!(plan.glass, None, "帯の外なのにクリアしている");
+        assert_eq!(plan.opaque, Some(below));
+    }
+
+    /// Mica が実効でないとき（非対応 OS、および Omnibar 編集中 #833）は全部が不透明。
+    /// ここで glass が返ると、不透明にしたはずの帯へ穴が開いて COMBOBOX の背後が抜ける。
+    #[test]
+    fn the_whole_backdrop_is_opaque_without_mica() {
+        for r in [rc(0, 400), rc(28, 30), rc(BAND, 400)] {
+            let plan = BackdropPlan::of(r, BAND, false);
+            assert_eq!(plan.glass, None, "Mica 無効なのにグラスへ戻している: {r:?}");
+            assert_eq!(plan.opaque, Some(r), "{r:?}");
+        }
+    }
+
+    /// 面積の無い更新矩形では何も塗らない（`FillRect` も `BitBlt` も呼ばせない）。
+    #[test]
+    fn an_empty_update_rect_paints_nothing() {
+        let empty = rc(30, 30);
+        for mica in [true, false] {
+            let plan = BackdropPlan::of(empty, BAND, mica);
+            assert_eq!(plan.glass, None, "mica={mica}");
+            assert_eq!(plan.opaque, None, "mica={mica}");
+        }
     }
 }

@@ -145,7 +145,7 @@ impl LayoutController {
 
         // メインウィンドウのフレームへダークモードと Mica を適用（DWM）。帯（#822）へ
         // Mica を透かすため、ヘッダー帯の高さぶんフレームを延長する。延長できたか（＝Mica
-        // 有効か）を保持し、帯スキップ・グラス描画の切替に使う。
+        // 有効か）を保持し、帯クリア・グラス描画の切替に使う。
         if !window.0.is_null() {
             let header_height = state.header_band_height();
             // Omnibar 編集系モード中（#833）は帯を延長せず不透明化する（COMBOBOX の退色防止）。

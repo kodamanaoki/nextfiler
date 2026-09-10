@@ -171,11 +171,25 @@ impl GlassBuffer {
     /// # Safety
     /// `target` は有効な DC であること。
     pub unsafe fn commit(self, target: HDC) {
+        unsafe { self.commit_at(target, 0, 0) }
+    }
+
+    /// [`commit`](Self::commit) の一般形。バッファを `target` の `(x, y)` へ転送し、GDI ハンドルを
+    /// 解放する。
+    ///
+    /// **ゼロ初期化したまま何も描かずに転送すると、その矩形のアルファが 0 へ戻る**（＝グラスへ
+    /// 戻す）。`BitBlt SRCCOPY` は 32bpp どうしでアルファも転送するのに対し、GDI の `FillRect` は
+    /// アルファを書かない（モジュール doc の表）ため、**一度不透明になった延長フレーム上の画素を
+    /// 透明へ戻せるのはこの経路だけ**。親ウィンドウがヘッダー帯の隙間を塗り直すのに使う（#2034）。
+    ///
+    /// # Safety
+    /// `target` は有効な DC であること。
+    pub unsafe fn commit_at(self, target: HDC, x: i32, y: i32) {
         unsafe {
             let _ = BitBlt(
                 target,
-                0,
-                0,
+                x,
+                y,
                 self.width,
                 self.height,
                 Some(self.mem_dc),
@@ -360,5 +374,48 @@ mod tests {
         unsafe { buf.opacify_round_rect(FULL, 0) };
         assert_eq!(unsafe { pixel(&buf, 8, 8) }.3, 0xFF);
         unsafe { buf.commit(HDC::default()) };
+    }
+
+    /// **不透明になった画素は、ゼロ初期化バッファの転送でグラス（アルファ 0）へ戻る。**
+    ///
+    /// 親ウィンドウがヘッダー帯の隙間を塗り直す手段そのもの（#2034）。子が縮んだあとの隙間には
+    /// 前の DPI で書かれたアルファ 255 の画素が残るが、GDI の `FillRect` はアルファを書かないので
+    /// 塗り重ねても透明へは戻せない。戻せるのは 32bpp どうしの `BitBlt` だけ、というのがこの修正の
+    /// 土台なので、ここで固定する。
+    ///
+    /// 転送先の**外側が巻き添えにならない**ことも同時に見る。`commit_at` のオフセットを取り違える
+    /// と、帯の隙間ではなく子の描画結果を消すことになる。
+    #[test]
+    fn a_zero_buffer_commit_restores_the_alpha_to_glass() {
+        let target = unsafe { GlassBuffer::begin(HDC::default(), 16, 16) }.expect("DIB");
+        // まず全面を不透明にする（＝残像と同じ状態を作る）。
+        unsafe {
+            let brush = windows::Win32::Graphics::Gdi::CreateSolidBrush(RED);
+            let _ = windows::Win32::Graphics::Gdi::FillRect(target.hdc(), &FULL, brush);
+            let _ = DeleteObject(brush.into());
+            target.opacify_round_rect(FULL, 0);
+        }
+        assert_eq!(unsafe { pixel(&target, 5, 7) }.3, 0xFF, "前提: 不透明");
+
+        // 何も描いていないバッファを (4, 6) へ 4x4 で転送する。
+        let zero = unsafe { GlassBuffer::begin(target.hdc(), 4, 4) }.expect("DIB");
+        unsafe { zero.commit_at(target.hdc(), 4, 6) };
+
+        for (x, y) in [(4, 6), (7, 9), (5, 7)] {
+            assert_eq!(
+                unsafe { pixel(&target, x, y) },
+                (0, 0, 0, 0),
+                "({x}, {y}) がグラス（BGRA すべて 0）へ戻っていない"
+            );
+        }
+        for (x, y) in [(3, 7), (8, 7), (5, 5), (5, 10)] {
+            assert_eq!(
+                unsafe { pixel(&target, x, y) }.3,
+                0xFF,
+                "({x}, {y}) は転送先の外側なので不透明のまま残るはず"
+            );
+        }
+
+        unsafe { target.commit(HDC::default()) };
     }
 }
