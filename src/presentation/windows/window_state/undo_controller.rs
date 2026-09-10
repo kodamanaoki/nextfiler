@@ -18,7 +18,9 @@ use crate::application::job_manager::file_op;
 use crate::application::job_manager::{JobId, JobManager, TransferUndoInfo};
 use crate::application::tag_follow::{self, TagFollowPlan, TagKeyChange};
 use crate::domain::FileSystem;
-use crate::domain::file_system::{FileTimestamps, TransferSource, is_same_filesystem};
+use crate::domain::file_system::{
+    DescendedPlacement, FileTimestamps, TransferSource, is_same_filesystem,
+};
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::windows::window_state::FocusedPane;
 use std::collections::HashMap;
@@ -1013,97 +1015,94 @@ fn placed_sources(
         .collect()
 }
 
-/// `base` から見た `path` の位置を項目ごとに割り出す（#2030）。**1 件でも割れなければ `None`**。
+/// 降下集約（#1984）を含む転送の**前向きの配置**（Redo 用）を実績から写す（#2033）。
 ///
-/// `pairs` は `(引くときのキー, 割る対象のパス)`。降下集約（#1984）を含む move の記録では、
-/// 戻し先を「宛先パス → 出所の階層と名前」で引きたいので `(dest, src)` を、Redo の前向き配置を
-/// 「出所パス → 宛先の階層と名前」で引きたいので `(src, dest)` を渡す。
+/// 材料は展開時（`expand_descended`）に積まれた [`DescendedPlacement`]。投入時の
+/// [`PendingTransfer::placements`] では引けない——あちらのキーは**展開前のフォルダー**で、
+/// `items` の `src` は**展開後のファイル**なので必ず miss し、畳んだ名前を失って宛先直下へ
+/// 平坦化する（#1645 の「記録・逆操作・再適用の 3 つを数える」）。
 ///
-/// # 導けない FS がある
-///
-/// **そこは `None` を返して呼び出し側を非可逆へ倒す**——半端に導いた場所へ戻すのは、戻さない
-/// より悪い。倒す形は 2 つある。
-///
-/// - **フラット id のクラウド**（`gdrive://{id}` / `box://{id}`）… 境界形が末尾の id 単体なので
-///   親子に包含関係が無く、`strip_prefix` が必ず外れる（`UnfinishedItem::top_src` が「パスから
-///   辿ってはいけない」と書いているのと同じ理由）。
-/// - **https:// URL のクラウド**（SharePoint / OneDrive / Dropbox）… 割れはするが、割れた
-///   セグメントが**パーセントエンコード済みで実名ではない**。`has_plain_name_segments` で先に
-///   弾く（PR#2032 レビュー P1）。前向きの `rel_dir`（#1645）が一覧の `RelativeLocation` ＝
-///   実名のセグメント列から作られるのに対し、こちらは綴りを割って作るので**同じ枠に別物が
-///   入る**。
-///
-/// # 綴りの検証
-///
-/// セグメントも名前も
-/// [`is_plain_child_name`](crate::domain::fs_boundary_path::is_plain_child_name)
-/// で見る（[`TransferSource::with_rel_dir`] が課すものと同じ）。**`with_rel_segments` /
-/// `with_dest_name` は「検証済みの値をそのまま写す」契約**なので、検証はここでしか行われない。
-///
-/// 名前に [`is_generatable_name`](crate::domain::file_name::is_generatable_name)
-/// （[`TransferSource::with_flattened_name`] が課すもの）を**課さない**のは、ここで決めるのが
-/// 「これから作る名前」ではなく**その FS に現にあった名前**だから。あちらが Windows の規則へ
-/// 固定するのは、宛先の種類で同じ操作が別の名前になるのを避けるためで、**宛先が出所と違う FS
-/// でもありうる前向きの転送**の話。戻し先は出所そのものなので、その綴りで置けることは実績が
-/// 示している。厳しい側へ倒すと、Windows が許さない綴り（`a*b.txt` は Google Drive や WebDAV
-/// では作れる）のファイルが 1 件混ざるだけで**バッチ全体の Undo が無言で消える**。
-fn derive_placements<'a>(
-    pairs: impl Iterator<Item = (&'a PathBuf, &'a PathBuf)>,
-    base: &std::path::Path,
+/// **実績に無い項目が 1 件でもあれば `None`。** ジョブが運んだのに配置を持ち帰らなかった
+/// （＝この経路を通っていない）ということなので、導けたことにしない。
+fn descended_forward(
+    items: &[(PathBuf, PathBuf)],
+    placements: &HashMap<PathBuf, DescendedPlacement>,
 ) -> Option<ItemPlacements> {
-    // 割れても中身が実名にならない綴りは導けない（PR#2032 レビュー P1）。https:// URL の
-    // クラウド（SharePoint / OneDrive / Dropbox）の境界パスはパーセントエンコード済みで、
-    // `Photo%20Album` を実名として `ensure_dest_subdir` へ渡すと Graph が**その綴りの
-    // フォルダーを作って成功を返す**——元の場所ではないどこかへ「戻せた」ことになる。
-    if !crate::domain::fs_boundary_path::has_plain_name_segments(base) {
-        return None;
-    }
-    let mut placements = ItemPlacements::default();
-    for (key, path) in pairs {
-        let rest = path.strip_prefix(base).ok()?;
-        let mut segments: Vec<String> = Vec::new();
-        for component in rest.components() {
-            let std::path::Component::Normal(segment) = component else {
-                return None;
-            };
-            let segment = segment.to_str()?.to_string();
-            if !crate::domain::fs_boundary_path::is_plain_child_name(&segment) {
-                return None;
-            }
-            segments.push(segment);
+    let mut forward = ItemPlacements::default();
+    for (src, _) in items {
+        let placed = placements.get(src)?;
+        if !placed.dest_rel_dir.is_empty() {
+            forward
+                .rel_dirs
+                .insert(src.clone(), placed.dest_rel_dir.clone());
         }
-        let name = segments.pop()?;
-        if !segments.is_empty() {
-            placements.rel_dirs.insert(key.clone(), segments);
+        if let Some(name) = &placed.dest_name {
+            forward.dest_names.insert(src.clone(), name.clone());
         }
-        placements.dest_names.insert(key.clone(), name);
     }
-    Some(placements)
+    Some(forward)
 }
 
-/// move の記録が持つ 2 つの配置（前向き / 戻し先）を決める（#2030）。**どちらか片方でも
+/// 降下集約（#1984）を含む move の**戻し先の配置**を実績から写す（#2030 / #2033）。
+/// キーは宛先パスで、値は `src_parent` から元の親までのセグメント列と元の名前。
+///
+/// # 綴りを割って導かない
+///
+/// #2030 はここを実績パスの `strip_prefix` で導いていたが、それが成立するのは**境界パスの
+/// セグメントが復号済みの実名である FS だけ**だった。倒れ方が 2 通りあり、どちらも
+/// `None`（＝非可逆）へ倒すしかなかった:
+///
+/// - **フラット id のクラウド**（`gdrive://{id}` / `box://{id}`）… 境界形が末尾の id 単体なので
+///   親子に包含関係が無く、`strip_prefix` が必ず外れる。
+/// - **https:// URL のクラウド**（SharePoint / OneDrive / Dropbox）… 割れはするが、割れた
+///   セグメントが**パーセントエンコード済みで実名ではない**（`Photo Album` は `Photo%20Album`）。
+///   これを実名として `ensure_dest_subdir` へ渡すと Graph は**その綴りのフォルダーを作って
+///   成功を返す**——「戻せない」より悪い「別の場所へ戻して成功を名乗る」になる。
+///
+/// **綴りを割るのをやめ、実名を実績として運ぶ形にした**（#2033）。展開時に FS が返した名前を
+/// [`DescendedPlacement::origin`] がそのまま持っているので、境界パスの綴りを一度も読まない
+/// ——上の 2 つはどちらも同じ経路で扱える。
+///
+/// 導けない項目（[`DescendedPlacement::origin`] が `None`）が 1 件でもあれば `None`。半端に
+/// 導いた場所へ戻すのは、戻さないより悪い。判断の材料と理由は
+/// `job_manager::flatten_descend::origin_of` に 1 か所だけ置いてある。
+fn descended_backward(
+    items: &[(PathBuf, PathBuf)],
+    placements: &HashMap<PathBuf, DescendedPlacement>,
+) -> Option<ItemPlacements> {
+    let mut backward = ItemPlacements::default();
+    for (src, dest) in items {
+        let origin = placements.get(src)?.origin.as_ref()?;
+        if !origin.rel_dir.is_empty() {
+            backward
+                .rel_dirs
+                .insert(dest.clone(), origin.rel_dir.clone());
+        }
+        backward
+            .dest_names
+            .insert(dest.clone(), origin.name.clone());
+    }
+    Some(backward)
+}
+
+/// move の記録が持つ 2 つの配置（前向き / 戻し先）を決める（#2030 / #2033）。**どちらか片方でも
 /// 導けなければ `None`** で、呼び出し側はそれを非可逆へ倒す。
 ///
 /// 降下集約（#1984）を含まない転送は投入時の値をそのまま通し、戻し先は空＝従来の戻し方
 /// （`src_parent` の直下へ宛先で名乗っていた名前のまま）。**そこへ導出を課してはいけない**
 /// ——パスの包含関係を持たないフラット id のクラウドでは普通の move まで非可逆へ落ちる。
-///
-/// 降下した転送では**両方を `items` から導き直す**。投入時の `placements` は展開前のフォルダーを
-/// 指していて展開後のファイルでは引けず、そのままだと Redo だけが畳んだ名前を失って平坦化する
-/// （#1645 の「記録・逆操作・再適用の 3 つを数える」）。
 fn transfer_placements(
     descended: bool,
     forward: ItemPlacements,
     items: &[(PathBuf, PathBuf)],
-    dest_dir: &std::path::Path,
-    src_parent: &std::path::Path,
+    placements: &HashMap<PathBuf, DescendedPlacement>,
 ) -> Option<(ItemPlacements, ItemPlacements)> {
     if !descended {
         return Some((forward, ItemPlacements::default()));
     }
     Some((
-        derive_placements(items.iter().map(|(src, dest)| (src, dest)), dest_dir)?,
-        derive_placements(items.iter().map(|(src, dest)| (dest, src)), src_parent)?,
+        descended_forward(items, placements)?,
+        descended_backward(items, placements)?,
     ))
 }
 
@@ -1136,6 +1135,8 @@ fn build_transfer_record(
     let items = info.items;
     // 調整前のアクセス権（#1583）。移動でしか埋まらず、設定が既定なら空。
     let acl_snapshots = info.acl_snapshots;
+    // 降下集約（#1984）で展開された項目ごとの配置（#2033）。降下を含まない転送では空。
+    let descended_placements = info.descended_placements;
     // 出所が複数 FS にまたがる転送（合成一覧, #1644）は逆操作の出所 FS が定まらないので非可逆。
     let Some(src_fs) = pt.src_fs else {
         return opaque;
@@ -1153,13 +1154,9 @@ fn build_transfer_record(
         let Some(src_parent) = pt.src_dir else {
             return opaque;
         };
-        let Some((placements, undo_placements)) = transfer_placements(
-            pt.descended,
-            pt.placements,
-            &items,
-            &pt.dest_dir,
-            &src_parent,
-        ) else {
+        let Some((placements, undo_placements)) =
+            transfer_placements(pt.descended, pt.placements, &items, &descended_placements)
+        else {
             return opaque;
         };
         OperationRecord::Move {
@@ -1211,6 +1208,8 @@ fn build_partial_transfer_record(
     // 途中失敗した転送でも、**そこまでに書き換えたぶんの**アクセス権は持ち帰る（#1583）。
     // 落とすと、部分 Undo が「移動は戻したのに権限は調整されたまま」を残す。
     let acl_snapshots = info.acl_snapshots;
+    // 降下集約（#1984）で展開された項目ごとの配置（#2033）。規約は `build_transfer_record` と同じ。
+    let descended_placements = info.descended_placements;
     // 出所が複数 FS にまたがる転送（合成一覧, #1644）は逆操作の出所 FS が定まらないので記録しない。
     let src_fs = pt.src_fs?;
     let same_fs = is_same_filesystem(src_fs.as_ref(), pt.dest_fs.as_ref());
@@ -1227,15 +1226,10 @@ fn build_partial_transfer_record(
         }
         // 戻し先が一意に定まらない（複数親の外部 move, #588）ときは記録しない。
         let src_parent = pt.src_dir?;
-        // 降下集約（#1984）の扱いは `build_transfer_record` と同じ規則で（#2030）。部分実行
-        // でも項目ごとの戻し先は要り、導けなければ記録しない。
-        let (placements, undo_placements) = transfer_placements(
-            pt.descended,
-            pt.placements,
-            &items,
-            &pt.dest_dir,
-            &src_parent,
-        )?;
+        // 降下集約（#1984）の扱いは `build_transfer_record` と同じ規則で（#2030 / #2033）。
+        // 部分実行でも項目ごとの戻し先は要り、導けなければ記録しない。
+        let (placements, undo_placements) =
+            transfer_placements(pt.descended, pt.placements, &items, &descended_placements)?;
         Some(OperationRecord::Move {
             src_fs,
             dest_fs: pt.dest_fs,
@@ -3473,7 +3467,7 @@ mod tests {
         );
     }
 
-    // ─── #2030 降下集約を含む move の戻し先 ─────────────────────────────────
+    // ─── #2030 / #2033 降下集約を含む move の戻し先 ─────────────────────────
 
     /// 降下集約（#1984）を含む move の投入時の文脈。
     ///
@@ -3491,7 +3485,26 @@ mod tests {
         }
     }
 
+    /// 展開が積んだ配置 1 件（#2033）。`origin` は「戻し先から見た元の親の実名列」と「元の実名」。
+    fn placed(
+        dest_name: &str,
+        origin_rel: &[&str],
+        origin_name: &str,
+    ) -> crate::domain::file_system::DescendedPlacement {
+        crate::domain::file_system::DescendedPlacement {
+            dest_name: Some(dest_name.to_string()),
+            dest_rel_dir: Vec::new(),
+            origin: Some(crate::domain::file_system::DescendOrigin {
+                rel_dir: origin_rel.iter().map(|s| s.to_string()).collect(),
+                name: origin_name.to_string(),
+            }),
+        }
+    }
+
     /// 展開後の実績。階層に散っていた 2 件が、畳んだ名前で 1 か所へ着いている。
+    ///
+    /// **配置は綴りから導かない**（#2033）——ジョブ層の `expand_descended` が展開時に FS から
+    /// 受け取った実名をそのまま積んだもの。
     fn descended_info() -> TransferUndoInfo {
         TransferUndoInfo {
             items: vec![
@@ -3504,11 +3517,24 @@ mod tests {
                     PathBuf::from("C:\\dst\\img_b_x.png"),
                 ),
             ],
+            descended_placements: HashMap::from([
+                (
+                    PathBuf::from("C:\\proj\\img\\a\\x.png"),
+                    placed("img_a_x.png", &["img", "a"], "x.png"),
+                ),
+                (
+                    PathBuf::from("C:\\proj\\img\\b\\x.png"),
+                    placed("img_b_x.png", &["img", "b"], "x.png"),
+                ),
+            ]),
             ..clean_info()
         }
     }
 
     /// パスの包含関係を持たない FS（フラット id のクラウド）の転送とその実績。
+    ///
+    /// `descended` のときは実績の配置も積む（#2033）。フラット id でも展開時の実名は取れるので、
+    /// **綴りが割れないことは戻せないことを意味しない**。
     fn flat_id_move(
         fs: &Arc<dyn FileSystem>,
         descended: bool,
@@ -3519,11 +3545,20 @@ mod tests {
             descended,
             ..pending_copy(fs, true)
         };
+        let placements = if descended {
+            HashMap::from([(
+                PathBuf::from("gdrive://child"),
+                placed("img_x.png", &["img"], "x.png"),
+            )])
+        } else {
+            HashMap::new()
+        };
         let info = TransferUndoInfo {
             items: vec![(
                 PathBuf::from("gdrive://child"),
                 PathBuf::from("gdrive://landed"),
             )],
+            descended_placements: placements,
             ..clean_info()
         };
         (pt, info)
@@ -3622,17 +3657,113 @@ mod tests {
         );
     }
 
-    /// 戻し先を導けない FS では、降下集約の move は**今までどおり非可逆**（#2030）。
+    /// **パーセントエンコード済みの綴りを持つ FS でも戻せる**（#2033。本 Issue の主題）。
     ///
-    /// フラット id のクラウド（`gdrive://{id}`）は親子でパスの包含関係を持たないので、
-    /// `src_parent` からの相対を割り出せない。落ちる条件: 割れないのに可逆として記録する
-    /// ——「導けなかった」を既定の場所へ化けさせ、一部を誤った親へ復元する。
+    /// SharePoint / OneDrive / Dropbox の境界パスは `build_graph_url` がエンコードしたもので、
+    /// 割ったセグメントは実名ではない（`Photo Album` は `Photo%20Album`）。#2030 はそこを
+    /// 検出して非可逆へ倒していたが、記録が**展開時の実名**を運ぶようになったので綴りを
+    /// 一度も読まずに戻せる。
+    ///
+    /// 落ちる条件: 実績の配置を読まずに境界パスを割る形へ戻す——`%` 入りの名前が
+    /// `ensure_dest_subdir` へ渡り、**元の場所ではないどこかへ戻して成功を名乗る**。
     #[test]
-    fn a_descending_move_without_a_derivable_origin_stays_opaque() {
+    fn a_descending_move_on_a_percent_encoded_cloud_is_reversible() {
+        let fs = local_fs();
+        let base = "https://tenant.sharepoint.com/sites/Team/Shared%20Documents";
+        let src = PathBuf::from(format!("{base}/Photo%20Album/%E8%B3%87%E6%96%99.txt"));
+        let dest = PathBuf::from(
+            "https://tenant.sharepoint.com/sites/Team/Dst/Photo%20Album_%E8%B3%87%E6%96%99.txt",
+        );
+        let pt = PendingTransfer {
+            src_dir: Some(PathBuf::from(base)),
+            dest_dir: PathBuf::from("https://tenant.sharepoint.com/sites/Team/Dst"),
+            descended: true,
+            ..pending_copy(&fs, true)
+        };
+        let info = TransferUndoInfo {
+            items: vec![(src.clone(), dest.clone())],
+            descended_placements: HashMap::from([(
+                src,
+                placed("Photo Album_資料.txt", &["Photo Album"], "資料.txt"),
+            )]),
+            ..clean_info()
+        };
+        let OperationRecord::Move {
+            undo_placements, ..
+        } = build_transfer_record(pt, Some(info))
+        else {
+            panic!("実名を運んでいれば URL 型クラウドでも可逆");
+        };
+        assert_eq!(
+            undo_placements.rel_dirs.get(&dest),
+            Some(&vec!["Photo Album".to_string()]),
+            "戻し先の階層は**デコード済みの実名**（`Photo%20Album` ではない）"
+        );
+        assert_eq!(
+            undo_placements.dest_names.get(&dest),
+            Some(&"資料.txt".to_string()),
+            "名前も実名（`%E8%B3%87%E6%96%99.txt` ではない）"
+        );
+    }
+
+    /// **親子に包含関係を持たない FS（フラット id）でも戻せる**（#2033）。
+    ///
+    /// `gdrive://{id}` の境界形は末尾 id 単体なので `strip_prefix` は必ず外れる。綴りを割らなく
+    /// なったので、あちらも同じ経路に乗る。落ちる条件: 「割れないから戻せない」を残す。
+    #[test]
+    fn a_descending_move_on_a_flat_id_cloud_is_reversible() {
         let fs = local_fs();
         let (pt, info) = flat_id_move(&fs, true);
+        let OperationRecord::Move {
+            undo_placements, ..
+        } = build_transfer_record(pt, Some(info))
+        else {
+            panic!("フラット id のクラウドでも可逆");
+        };
+        let dest = PathBuf::from("gdrive://landed");
+        assert_eq!(
+            undo_placements.rel_dirs.get(&dest),
+            Some(&vec!["img".to_string()])
+        );
+        assert_eq!(
+            undo_placements.dest_names.get(&dest),
+            Some(&"x.png".to_string())
+        );
+    }
+
+    /// 実績の配置を**持たない**降下転送は非可逆（#2033）。
+    ///
+    /// 落ちる条件: 引けなかったキーを黙って飛ばす——その項目だけ戻し先を失い、畳んだ名前の
+    /// まま `src_parent` の直下へ落ちる。「導けなかった」を既定の場所へ化けさせない（#1947）。
+    #[test]
+    fn a_descending_move_without_recorded_placements_stays_opaque() {
+        let fs = local_fs();
+        let info = TransferUndoInfo {
+            descended_placements: HashMap::new(),
+            ..descended_info()
+        };
         assert!(matches!(
-            build_transfer_record(pt, Some(info)),
+            build_transfer_record(descending_move(&fs), Some(info)),
+            OperationRecord::Opaque { .. }
+        ));
+    }
+
+    /// 出所での居場所を導けない項目が**1 件でも**混ざれば非可逆（#2033）。
+    ///
+    /// `origin` が `None` になるのは、一覧が所在を載せている（＝トップレベル項目が戻し先の
+    /// 直下に居なかった）場合と、1 段の子として解釈できない綴りが混ざる場合。判断は
+    /// `flatten_descend::origin_of` の 1 か所。落ちる条件: 導けた項目だけで記録を作る——
+    /// バッチの一部だけが誤った親へ復元される。
+    #[test]
+    fn a_descending_move_with_one_underivable_origin_stays_opaque() {
+        let fs = local_fs();
+        let mut info = descended_info();
+        info.descended_placements
+            .get_mut(std::path::Path::new("C:\\proj\\img\\b\\x.png"))
+            .expect("前提: 2 件とも配置を持つ")
+            .origin = None;
+        assert!(matches!(
+            build_transfer_record(descending_move(&fs), Some(info)),
             OperationRecord::Opaque { .. }
         ));
     }
@@ -3679,7 +3810,7 @@ mod tests {
         assert_eq!(sources[1].dest_name.as_deref(), Some("x.png"));
     }
 
-    /// 部分実行の記録（#544）でも同じ規則で判定する（#2030）。
+    /// 部分実行の記録（#544）でも同じ規則で判定する（#2030 / #2033）。
     ///
     /// 落ちる条件: 記録側 2 か所のうち一方だけ直す——途中で失敗した降下集約の move が、
     /// 誤った戻し先を持ったまま手動 Undo の対象になる。
@@ -3690,9 +3821,12 @@ mod tests {
             build_partial_transfer_record(descending_move(&fs), Some(descended_info())).is_some(),
             "導ける降下集約は部分 Undo も作る"
         );
-        let (pt, info) = flat_id_move(&fs, true);
+        let info = TransferUndoInfo {
+            descended_placements: HashMap::new(),
+            ..descended_info()
+        };
         assert!(
-            build_partial_transfer_record(pt, Some(info)).is_none(),
+            build_partial_transfer_record(descending_move(&fs), Some(info)).is_none(),
             "導けなければ部分 Undo も作らない"
         );
     }
@@ -3702,62 +3836,34 @@ mod tests {
     ///
     /// 落ちる条件: 前向きの生成規則（`is_generatable_name`）を戻し側にも課す——`a*b.txt` の
     /// ような名前は Google Drive / WebDAV では実在するので、1 件混ざるだけで**バッチ全体の
-    /// Undo が無言で消える**。
+    /// Undo が無言で消える**。検査は展開側（`flatten_descend::origin_of`）にあるが、記録側が
+    /// 受け取った値を再検査して落とさないこともここで見る。
     #[test]
-    fn derive_placements_keeps_a_name_only_the_source_fs_could_make() {
-        let dest = PathBuf::from("C:\\dst\\img_a-b.txt");
+    fn the_recorded_origin_keeps_a_name_only_the_source_fs_could_make() {
+        let fs = local_fs();
         let src = PathBuf::from("C:\\proj\\img\\a*b.txt");
-        let placements = derive_placements(
-            std::iter::once((&dest, &src)),
-            std::path::Path::new("C:\\proj"),
-        )
-        .expect("出所に現にあった名前なら戻せる");
+        let dest = PathBuf::from("C:\\dst\\img_a-b.txt");
+        let info = TransferUndoInfo {
+            items: vec![(src.clone(), dest.clone())],
+            descended_placements: HashMap::from([(
+                src,
+                placed("img_a-b.txt", &["img"], "a*b.txt"),
+            )]),
+            ..clean_info()
+        };
+        let OperationRecord::Move {
+            undo_placements, ..
+        } = build_transfer_record(descending_move(&fs), Some(info))
+        else {
+            panic!("出所に現にあった名前なら戻せる");
+        };
         assert_eq!(
-            placements.dest_names.get(&dest),
+            undo_placements.dest_names.get(&dest),
             Some(&"a*b.txt".to_string())
         );
         assert_eq!(
-            placements.rel_dirs.get(&dest),
+            undo_placements.rel_dirs.get(&dest),
             Some(&vec!["img".to_string()])
-        );
-    }
-
-    /// パーセントエンコード済みの綴り（SharePoint / OneDrive / Dropbox）からは導かない
-    /// （PR#2032 レビュー P1）。
-    ///
-    /// 割れはするが、割れたセグメントは実名ではない。落ちる条件: `strip_prefix` が通ることを
-    /// もって導けたと扱う——`Photo%20Album` を実名として `ensure_dest_subdir` へ渡すと、Graph
-    /// は**その綴りのフォルダーを作って成功を返す**ので、Undo が「元の場所ではないどこか」へ
-    /// 戻したうえで成功を名乗る。**戻せないことより悪い。**
-    #[test]
-    fn derive_placements_rejects_percent_encoded_cloud_paths() {
-        let base = PathBuf::from("https://tenant.sharepoint.com/sites/Team/Shared%20Documents");
-        // 実際の綴りは `/` 区切り（`join_child` が URL 側では `/` を使う）。
-        let src = PathBuf::from(
-            "https://tenant.sharepoint.com/sites/Team/Shared%20Documents/Photo%20Album/x.txt",
-        );
-        let dest = PathBuf::from("C:\\dst\\Photo%20Album_x.txt");
-        assert!(
-            derive_placements(std::iter::once((&dest, &src)), &base).is_none(),
-            "エンコード済みの綴りからは戻し先を導かない"
-        );
-    }
-
-    /// 1 段の子として解釈できない綴りは通さない（#2030）。
-    ///
-    /// 落ちる条件: 検証を外す——`with_rel_segments` / `with_dest_name` は「検証済みの値を
-    /// そのまま写す」契約なので、ここを抜けた綴りは誰も見ない。`ab:c.txt` は宛先で代替データ
-    /// ストリームになる。
-    #[test]
-    fn derive_placements_rejects_a_segment_that_cannot_be_a_child_name() {
-        let dest = PathBuf::from("C:\\dst\\x.txt");
-        let src = PathBuf::from("C:\\proj\\ab:c.txt");
-        assert!(
-            derive_placements(
-                std::iter::once((&dest, &src)),
-                std::path::Path::new("C:\\proj")
-            )
-            .is_none()
         );
     }
 
@@ -3770,10 +3876,22 @@ mod tests {
     fn a_descending_move_of_a_folder_and_a_loose_file_places_both() {
         let fs = local_fs();
         let mut info = descended_info();
-        info.items.push((
-            PathBuf::from("C:\\proj\\top.txt"),
-            PathBuf::from("C:\\dst\\top.txt"),
-        ));
+        let loose_src = PathBuf::from("C:\\proj\\top.txt");
+        let loose = PathBuf::from("C:\\dst\\top.txt");
+        info.items.push((loose_src.clone(), loose.clone()));
+        // 素のファイルも展開が配置を積む（降りなかった項目の枝）。畳んでいないので
+        // `dest_name` は `None`、出所は戻し先の直下。
+        info.descended_placements.insert(
+            loose_src.clone(),
+            crate::domain::file_system::DescendedPlacement {
+                dest_name: None,
+                dest_rel_dir: Vec::new(),
+                origin: Some(crate::domain::file_system::DescendOrigin {
+                    rel_dir: Vec::new(),
+                    name: "top.txt".to_string(),
+                }),
+            },
+        );
         let rec = build_transfer_record(descending_move(&fs), Some(info));
         let OperationRecord::Move {
             placements,
@@ -3783,7 +3901,6 @@ mod tests {
         else {
             panic!("混在バッチも可逆に記録されるべき");
         };
-        let loose = PathBuf::from("C:\\dst\\top.txt");
         assert!(
             !undo_placements.rel_dirs.contains_key(&loose),
             "出所の直下に居た項目に相対階層は載らない"
@@ -3800,12 +3917,9 @@ mod tests {
             Some(&vec!["img".to_string(), "a".to_string()]),
             "同じバッチの降下分は階層を持ったまま"
         );
-        assert_eq!(
-            placements
-                .dest_names
-                .get(std::path::Path::new("C:\\proj\\top.txt")),
-            Some(&"top.txt".to_string()),
-            "Redo 側も実績から導く"
+        assert!(
+            !placements.dest_names.contains_key(&loose_src),
+            "畳んでいない素のファイルは前向きの改名も持たない（出所の名前のまま）"
         );
     }
 
