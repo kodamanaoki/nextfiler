@@ -188,20 +188,27 @@ pub struct JobContext<'a> {
   は `std::fs::remove_dir`（＝空でなければ必ず失敗する）に乗っているから成立している仕掛けで、
   FS 非依存の層へはそのまま持って来られない。残しても失うものは無く、消すと（列挙が返さなかった
   子・スキップされた子が居たときに）失う。
-- **降下した move も可逆**（#2030）。`OperationRecord::Move` が `undo_placements`（宛先パス →
-  戻し先の相対階層と元の名前）を持ち、Undo の戻し転送がそれを `TransferSource::rel_dir` /
+- **降下した move も可逆**（#2030 / #2033）。`OperationRecord::Move` が `undo_placements`（宛先
+  パス → 戻し先の相対階層と元の名前）を持ち、Undo の戻し転送がそれを `TransferSource::rel_dir` /
   `dest_name` に載せる。`ensure_dest_subdir` が中間フォルダーを作るので、転送の仕組みは
   1 行も変えていない。判断は投入側から記録側へ移った——投入側は降下の有無に関わらず
   `selection_src_parent` をそのまま渡し、記録側（`build_transfer_record` /
-  `build_partial_transfer_record`）が `PendingTransfer::descended` と実績（`items`）から
-  両向きの配置を導く。**導けない FS は今までどおり非可逆**（`Opaque`）で、それは 2 通りある
-  ——フラット id のクラウド（`gdrive://{id}` / `box://{id}`）は親子に包含関係が無くて綴りが
-  割れず、https:// URL のクラウド（SharePoint / OneDrive / Dropbox）は割れはするがセグメントが
-  パーセントエンコード済みで実名でない。後者を通すと、`Photo%20Album` を実名として受け取った
-  `create_dir` が**その綴りのフォルダーを作って成功を返す**——「戻せない」より悪い。判別は
-  `fs_boundary_path::has_plain_name_segments` が 1 か所で持つ。URL 型クラウドの可逆化は
-  #2033 で追う。**copy は可逆のまま**——戻し先を見るのは move だけで、
-  copy の Undo は生成した宛先をごみ箱送りするだけだから、展開後も正しく取り消せる。
+  `build_partial_transfer_record`）が `PendingTransfer::descended` を見て組む。
+- **材料は綴りではなく実名**（#2033）。展開（`expand_descended`）は降りる過程で「その枝の実名
+  セグメント列」と「ファイルの実名」を持っているので、それを `DescendedPlacement` として
+  `TransferUndoInfo::descended_placements`（キーは出所パス）へ積み、記録側は境界パスの綴りを
+  一度も読まない。#2030 は実績パスを `strip_prefix` で割っていたが、それが成立するのは境界形の
+  セグメントが復号済み実名である FS だけで、フラット id のクラウド（`gdrive://{id}` /
+  `box://{id}`。親子に包含関係が無く割れない）と https:// URL のクラウド（SharePoint /
+  OneDrive / Dropbox。割れはするがパーセントエンコード済みで実名でない）が非可逆のまま残って
+  いた。後者はとくに危うく、`Photo%20Album` を実名として受け取った `create_dir` が**その綴りの
+  フォルダーを作って成功を返す**——「戻せない」より悪い。実名を運ぶ形にしたことで両方が同じ
+  経路に乗る。**それでも導けなければ非可逆**（`Opaque`）で、判断は `origin_of` の 1 か所
+  ——一覧が所在を載せている項目（戻し先からの相対を組む材料が無い）と、1 段の子として解釈
+  できない綴りが混ざる場合。
+- **copy も同じ配置を積む**（#2033）。copy の Undo は生成した宛先をごみ箱送りするだけなので
+  戻し先は要らないが、**Redo は前向きの配置を要る**——投入時の配置のキーは展開前のフォルダーで、
+  展開後のファイルでは引けないため、無いと Redo だけが宛先直下へ元の名前で落ちる。
 
 進捗の分母は展開後に確定するので、`cross_fs_copy_items` の `total_items` は**真のファイル数**に
 なる（#904 / #1234）。列挙中は `processed_items` が 0 のままの通知を間引いて出す——進捗ダイアログ
