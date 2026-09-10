@@ -399,9 +399,21 @@ n 件を戻すと 1 つのフォルダーへ吐き出す誤復元になる。`Op
 `build_partial_transfer_record`）が `PendingTransfer::descended` と実績（`items` の `(src, dest)`
 対）から導く。**判断は投入側から記録側へ移った**——`FileOperationController` 側の
 `undo_src_dir_for` は削除され、投入側は降下の有無に関わらず `selection_src_parent` をそのまま
-渡す。導けない FS（パスの包含関係を持たないフラット id のクラウド、`gdrive://{id}` /
-`box://{id}` 等）は今までどおり `Opaque`——導出を課すのは降下した転送だけで、普通の move にまで
-課すとフラット id のクラウドの move が軒並み非可逆へ落ちる。前向きの配置（`placements`）も
+渡す。**導けない FS は今までどおり `Opaque`** で、倒れ方は 2 通りある。
+
+- **フラット id のクラウド**（`gdrive://{id}` / `box://{id}`）… 境界形が末尾の id 単体なので
+  親子に包含関係が無く、綴りが割れない。
+- **https:// URL のクラウド**（SharePoint / OneDrive / Dropbox）… 割れはするが、割れたセグメントが
+  パーセントエンコード済みで**実名ではない**（`Photo Album` は `Photo%20Album`）。これを実名として
+  `ensure_dest_subdir` へ渡すと、Graph の `create_dir` は受け取った名前を JSON body へそのまま
+  載せるので**その綴りのフォルダーができ、API は成功を返す**——「戻せない」より悪い「別の場所へ
+  戻して成功を名乗る」になる。判別は `fs_boundary_path::has_plain_name_segments` が 1 か所で持ち、
+  サーバー絶対パス（SFTP / FTP / WebDAV / S3。セグメントは復号済み実名）は巻き込まない。
+  **可逆化は #2033**——展開時（`expand_descended`）が持っている実名のセグメント列を
+  `TransferUndoInfo` まで運べば、綴りを割らずに済む。
+
+導出を課すのは降下した転送だけで、普通の move にまで課すとフラット id のクラウドの move が
+軒並み非可逆へ落ちる。前向きの配置（`placements`）も
 同じく実績から導き直す——投入時の値は展開前のフォルダーを指していて展開後のファイルでは
 引けず、そのままだと Redo だけが畳んだ名前を失って平坦化する（#1645 と同じ型の欠陥）。
 

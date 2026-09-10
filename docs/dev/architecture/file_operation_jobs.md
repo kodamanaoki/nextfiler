@@ -194,8 +194,13 @@ pub struct JobContext<'a> {
   1 行も変えていない。判断は投入側から記録側へ移った——投入側は降下の有無に関わらず
   `selection_src_parent` をそのまま渡し、記録側（`build_transfer_record` /
   `build_partial_transfer_record`）が `PendingTransfer::descended` と実績（`items`）から
-  両向きの配置を導く。導けない FS（パスの包含関係を持たないフラット id のクラウド）は
-  今までどおり非可逆（`Opaque`）。**copy は可逆のまま**——戻し先を見るのは move だけで、
+  両向きの配置を導く。**導けない FS は今までどおり非可逆**（`Opaque`）で、それは 2 通りある
+  ——フラット id のクラウド（`gdrive://{id}` / `box://{id}`）は親子に包含関係が無くて綴りが
+  割れず、https:// URL のクラウド（SharePoint / OneDrive / Dropbox）は割れはするがセグメントが
+  パーセントエンコード済みで実名でない。後者を通すと、`Photo%20Album` を実名として受け取った
+  `create_dir` が**その綴りのフォルダーを作って成功を返す**——「戻せない」より悪い。判別は
+  `fs_boundary_path::has_plain_name_segments` が 1 か所で持つ。URL 型クラウドの可逆化は
+  #2033 で追う。**copy は可逆のまま**——戻し先を見るのは move だけで、
   copy の Undo は生成した宛先をごみ箱送りするだけだから、展開後も正しく取り消せる。
 
 進捗の分母は展開後に確定するので、`cross_fs_copy_items` の `total_items` は**真のファイル数**に
