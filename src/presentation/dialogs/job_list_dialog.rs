@@ -671,6 +671,9 @@ pub fn open(owner: HWND, rows: Vec<JobRow>, h_font: HFONT) {
         owned_font: None,
         dpi,
     }));
+    // 生ポインタを手放したあと、**それを回収したのが誰なのか**を安全に知るための見張り。
+    // 強参照が 0 でも `Weak` は割り当てを生かしたままなので、解放済みでも数を読める。
+    let ownership = Rc::downgrade(&state);
     let state_ptr = Rc::into_raw(state);
 
     // 非モーダルなので、`Rc` の解放は `WM_DESTROY` が `dialog_wnd_proc` の中で行う
@@ -688,9 +691,23 @@ pub fn open(owner: HWND, rows: Vec<JobRow>, h_font: HFONT) {
         dpi,
     }) {
         log::error!("ジョブ一覧を作成できませんでした: {e}");
-        // SAFETY: 作成に失敗した場合、所有権は移っていない。
-        unsafe {
-            let _ = Rc::from_raw(state_ptr);
+        // **無条件に回収してはいけない。** 作成の失敗は 2 通りあって、所有権の行方が逆になる:
+        //
+        // - **`WM_CREATE` へ到達する前の失敗**（クラス登録・`CreateWindowExW` 自体の失敗）
+        //   ——`dialog_wnd_proc` は 1 度も走っていないので、戻さないと `RefCell` が漏れる。
+        // - **`on_create` が `-1` を返した失敗**——Win32 はこのとき窓を破棄してから
+        //   `CreateWindowExW` を失敗として返す。その破棄で `WM_DESTROY` が走り、非モーダル
+        //   経路が**既に `Rc::from_raw` している**（`DialogHandler::is_modal` の doc）。
+        //   ここでもう一度戻すと二重解放になる。この窓は `create_controls` の失敗で実際に
+        //   `-1` を返すので、これは机上の経路ではない（PR#2035 のレビュー指摘）。
+        //
+        // 見分けは**強参照が残っているか**で付ける。`Weak` からなら解放後でも安全に読める。
+        if ownership.strong_count() > 0 {
+            // SAFETY: 強参照が残っている＝この生ポインタの持ち分はまだ誰にも回収されて
+            // いない。ここで 1 度だけ戻す。
+            unsafe {
+                let _ = Rc::from_raw(state_ptr);
+            }
         }
     }
 }
