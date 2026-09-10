@@ -770,14 +770,18 @@ mod tests {
     /// テストでは 1 つも捕まらない。だから書き方のほうを縛る。
     #[test]
     fn the_dpi_change_invalidates_the_whole_window() {
-        const SOURCE: &str = include_str!("job_list_dialog.rs");
+        // `include_str!` はバイト列をそのまま渡すので、`core.autocrlf` で CRLF に展開された
+        // 作業ツリーでは `"\n    }\n"` が何にも当たらない。正規化しないと、落ちるのは検査対象では
+        // なく下の `expect` になる（`toast_notification.rs` の `source()` と同じ理由）。
+        let source: String = include_str!("job_list_dialog.rs").replace("\r\n", "\n");
+        let source: &str = &source;
         const HEAD: &str =
             "fn on_dpi_changed(&mut self, window: HWND, new_dpi: u32, suggested_rect: &RECT)";
 
-        let start = SOURCE
+        let start = source
             .find(HEAD)
             .expect("on_dpi_changed の定義が見つからない（署名を変えたらここも直すこと）");
-        let body = &SOURCE[start + HEAD.len()..];
+        let body = &source[start + HEAD.len()..];
         let end = body
             .find("\n    }\n")
             .expect("on_dpi_changed の本体の終わりが見つからない");

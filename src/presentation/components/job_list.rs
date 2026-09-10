@@ -275,13 +275,17 @@ mod tests {
     /// [`the_filter_is_derived_from_completion_route`]: Self::the_filter_is_derived_from_completion_route
     #[test]
     fn the_filter_does_not_enumerate_op_types() {
-        const SOURCE: &str = include_str!("job_list.rs");
+        // `include_str!` はバイト列をそのまま渡すので、`core.autocrlf` で CRLF に展開された
+        // 作業ツリーでは `"\n}\n"` が何にも当たらない。正規化しないと、落ちるのは検査対象では
+        // なく下の `expect` になる（`toast_notification.rs` の `source()` と同じ理由）。
+        let source: String = include_str!("job_list.rs").replace("\r\n", "\n");
+        let source: &str = &source;
         const HEAD: &str = "pub fn is_user_visible(op_type: usize) -> bool {";
 
-        let start = SOURCE
+        let start = source
             .find(HEAD)
             .expect("is_user_visible の定義が見つからない（署名を変えたらここも直すこと）");
-        let body = &SOURCE[start + HEAD.len()..];
+        let body = &source[start + HEAD.len()..];
         let end = body
             .find("\n}\n")
             .expect("is_user_visible の本体の終わりが見つからない");
