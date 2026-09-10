@@ -188,12 +188,20 @@ pub struct JobContext<'a> {
   は `std::fs::remove_dir`（＝空でなければ必ず失敗する）に乗っているから成立している仕掛けで、
   FS 非依存の層へはそのまま持って来られない。残しても失うものは無く、消すと（列挙が返さなかった
   子・スキップされた子が居たときに）失う。
-- **降下した move は非可逆**（`Opaque`）。Move の Undo は宛先の項目を**単一の `src_parent` へ
-  畳んだ名前のまま**戻すので、階層に散っていた n 件をそのまま戻すと 1 つのフォルダーへ吐き出す
-  誤復元になる。判断は投入側（`FileOperationController::undo_src_dir_for`）が `undo_src_dir` を
-  `None` にする形で持ち、外部ドロップが複数の親を含むとき（`common_parent` が `None`）と同じ
-  機構に乗る。**copy は可逆のまま**——戻し先を見るのは move だけで、copy の Undo は生成した
-  宛先をごみ箱送りするだけだから、展開後も正しく取り消せる。
+- **降下した move も可逆**（#2030）。`OperationRecord::Move` が `undo_placements`（宛先パス →
+  戻し先の相対階層と元の名前）を持ち、Undo の戻し転送がそれを `TransferSource::rel_dir` /
+  `dest_name` に載せる。`ensure_dest_subdir` が中間フォルダーを作るので、転送の仕組みは
+  1 行も変えていない。判断は投入側から記録側へ移った——投入側は降下の有無に関わらず
+  `selection_src_parent` をそのまま渡し、記録側（`build_transfer_record` /
+  `build_partial_transfer_record`）が `PendingTransfer::descended` と実績（`items`）から
+  両向きの配置を導く。**導けない FS は今までどおり非可逆**（`Opaque`）で、それは 2 通りある
+  ——フラット id のクラウド（`gdrive://{id}` / `box://{id}`）は親子に包含関係が無くて綴りが
+  割れず、https:// URL のクラウド（SharePoint / OneDrive / Dropbox）は割れはするがセグメントが
+  パーセントエンコード済みで実名でない。後者を通すと、`Photo%20Album` を実名として受け取った
+  `create_dir` が**その綴りのフォルダーを作って成功を返す**——「戻せない」より悪い。判別は
+  `fs_boundary_path::has_plain_name_segments` が 1 か所で持つ。URL 型クラウドの可逆化は
+  #2033 で追う。**copy は可逆のまま**——戻し先を見るのは move だけで、
+  copy の Undo は生成した宛先をごみ箱送りするだけだから、展開後も正しく取り消せる。
 
 進捗の分母は展開後に確定するので、`cross_fs_copy_items` の `total_items` は**真のファイル数**に
 なる（#904 / #1234）。列挙中は `processed_items` が 0 のままの通知を間引いて出す——進捗ダイアログ

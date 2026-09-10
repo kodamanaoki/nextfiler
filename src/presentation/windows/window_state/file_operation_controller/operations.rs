@@ -493,28 +493,6 @@ impl FileOperationController {
         )
     }
 
-    /// move の Undo の戻し先を決める（#542 / #1984）。
-    ///
-    /// **降下集約（#1984）を含む転送は戻し先を諦める**——`None` を受けた `submit_transfer` は
-    /// その move を非可逆（`Opaque`）として記録する。Move の Undo は宛先の項目を**単一の
-    /// `src_parent` へ畳んだ名前のまま**戻すので、フォルダーを降りて集めた n 件をそのまま
-    /// 戻すと、元は階層に散っていたファイルが 1 つのフォルダーへ畳んだ名前で吐き出される。
-    /// 「一部を誤った親へ復元する」ので非可逆にする、という判断は外部ドロップが複数の親を
-    /// 含むとき（`common_parent` が `None`）と同じ形。
-    ///
-    /// copy は影響を受けない（`build_transfer_record` が `src_dir` を見るのは move だけ）。
-    /// copy の Undo は生成した宛先をごみ箱送りするだけなので、展開後も正しく取り消せる。
-    fn undo_src_dir_for(
-        sources: &[TransferSource],
-        src_parent: Option<PathBuf>,
-    ) -> Option<PathBuf> {
-        if sources.iter().any(|s| s.flatten_descend.is_some()) {
-            None
-        } else {
-            src_parent
-        }
-    }
-
     /// 選択項目が並んでいた**一覧のロケーション**（#1319）。タグの同一性キーの導出に使う。
     ///
     /// 対象の決め方は [`selection_src_parent`](Self::selection_src_parent) と同じ規則
@@ -3134,7 +3112,10 @@ impl FileOperationController {
         } else {
             crate::fl!("progress-operation-copy")
         }));
-        let undo_src_dir = Self::undo_src_dir_for(&sources, Self::selection_src_parent(state));
+        // 降下集約（#1984）でも戻し先を落とさない（#2030）。降りた転送を可逆にできるかは
+        // 「項目ごとの戻し先を `items` から導けるか」で決まり、それが分かるのは実際に運んだ
+        // 結果を持つ記録側（`build_transfer_record`）だけ——投入時にはまだ展開されていない。
+        let undo_src_dir = Self::selection_src_parent(state);
         let src_listing = Self::selection_listing(state);
         Self::submit_transfer(
             state,
@@ -6529,60 +6510,6 @@ mod tests {
         );
         assert!(message.contains("photo<U+202E>gnp.exe"), "{message}");
         assert!(!message.contains('\u{202E}'), "制御文字が残っている");
-    }
-
-    /// 降下集約（#1984）を含む move は Undo の戻し先を諦める。
-    ///
-    /// 落ちる条件は 2 つ：降下した move が可逆として記録されてしまう（＝Undo が、階層に
-    /// 散っていた n 件を 1 つの親フォルダーへ畳んだ名前のまま吐き出す誤復元を起こす）ことと、
-    /// 逆に降下を含まない普通の転送まで非可逆にしてしまう（既存の move の Undo が軒並み壊れる）
-    /// こと。
-    #[test]
-    fn a_descending_move_gives_up_its_undo_destination() {
-        use crate::tests::mocks::MockFileSystem;
-        use std::sync::Arc;
-
-        let fs: Arc<dyn crate::domain::FileSystem> = Arc::new(MockFileSystem::new(vec![]));
-        let src_parent = Some(PathBuf::from("C:\\src"));
-
-        // (1) 降下の指示が付いた項目を含む列 → 戻し先を諦めて `None`。
-        let descending = TransferSource::all_from(
-            vec![PathBuf::from("C:\\src\\a")],
-            vec!["a".to_string()],
-            &fs,
-        )
-        .into_iter()
-        .map(|s| s.with_flatten_descend(Some('_')))
-        .collect::<Vec<_>>();
-        assert_eq!(
-            FileOperationController::undo_src_dir_for(&descending, src_parent.clone()),
-            None,
-            "降下集約を含む move は戻し先を諦めるべき"
-        );
-
-        // (2) 降下の指示が付いていない列 → 元の戻し先をそのまま返す。
-        let plain = TransferSource::all_from(
-            vec![PathBuf::from("C:\\src\\a")],
-            vec!["a".to_string()],
-            &fs,
-        );
-        assert_eq!(
-            FileOperationController::undo_src_dir_for(&plain, src_parent.clone()),
-            src_parent,
-            "普通の move は戻し先をそのまま通すべき"
-        );
-
-        // (3) 元が `None`（合成一覧など）なら、降下の有無に関わらず `None`。
-        assert_eq!(
-            FileOperationController::undo_src_dir_for(&descending, None),
-            None,
-            "元が None なら降下の有無に関わらず None"
-        );
-        assert_eq!(
-            FileOperationController::undo_src_dir_for(&plain, None),
-            None,
-            "元が None なら降下の有無に関わらず None"
-        );
     }
 
     /// ショートカット生成計画（#882, #590）の一意化。基底名は Explorer 準拠の
