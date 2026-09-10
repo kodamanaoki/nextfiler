@@ -363,6 +363,105 @@ mod tests {
         received
     }
 
+    /// **`on_create` が `-1` を返した非モーダルの窓では、`WM_DESTROY` 経路が状態を回収する。**
+    ///
+    /// Win32 は `WM_CREATE` の `-1` を受けると**窓を破棄してから** `CreateWindowExW` を失敗と
+    /// して返す。その破棄で `WM_DESTROY` が走り、[`dialog_wnd_proc`] の非モーダル分岐が
+    /// `Rc::from_raw` する——つまり**作成の失敗を見た呼び出し側は、もう所有権を持っていない**。
+    /// ここを知らずに呼び出し側が「失敗したのだから自分が戻す」と書くと二重解放になる
+    /// （PR#2035 のレビュー指摘。`job_list_dialog::open` が実際にそう書いていた）。
+    ///
+    /// 観測は `Weak` で行う。強参照が 0 になっても `Weak` は割り当てを生かしたままなので、
+    /// **解放後に数を読んでも安全**——生ポインタを覗いて確かめることはできない。
+    #[test]
+    fn a_failed_on_create_reclaims_the_state_of_a_modeless_dialog() {
+        struct FailingHandler;
+        impl DialogHandler for FailingHandler {
+            fn is_modal(&self) -> bool {
+                false
+            }
+            fn on_create(&mut self, _window: HWND) -> LRESULT {
+                LRESULT(-1)
+            }
+        }
+
+        let state = Rc::new(RefCell::new(FailingHandler));
+        let ownership = Rc::downgrade(&state);
+        let state_ptr = Rc::into_raw(state);
+
+        let result = DialogHelper::register_and_create_window(WindowCreateParams {
+            parent: HWND::default(),
+            class_name: w!("NextFilerFailingCreateTest"),
+            title: "",
+            width: 100,
+            height: 100,
+            style: WS_POPUP,
+            ex_style: WINDOW_EX_STYLE::default(),
+            wnd_proc: dialog_wnd_proc::<FailingHandler>,
+            state_ptr: state_ptr as *mut _,
+            dpi: 96,
+        });
+
+        assert!(
+            result.is_err(),
+            "`on_create` が -1 を返したのに `CreateWindowExW` が成功している。\
+             この前提が崩れると、下の回収の話もろとも変わる"
+        );
+        assert_eq!(
+            ownership.strong_count(),
+            0,
+            "非モーダルの `WM_DESTROY` 経路が状態を回収していない。\
+             呼び出し側が「作成に失敗＝所有権は自分にある」と考えて `Rc::from_raw` すると\
+             二重解放になる"
+        );
+        // 回収済みなので、ここでは戻さない（戻すと二重解放）。
+    }
+
+    /// **モーダルでは逆**——`WM_DESTROY` は回収せず、呼び出し側が持ち続ける。
+    ///
+    /// 同じ失敗でも所有権の行方が真逆なので、非モーダル側の検査だけだと
+    /// 「どちらでも回収される」という誤った読みが通ってしまう。対で置く。
+    #[test]
+    fn a_failed_on_create_leaves_the_state_to_the_caller_when_modal() {
+        struct FailingModalHandler;
+        impl DialogHandler for FailingModalHandler {
+            fn on_create(&mut self, _window: HWND) -> LRESULT {
+                LRESULT(-1)
+            }
+        }
+
+        let state = Rc::new(RefCell::new(FailingModalHandler));
+        let ownership = Rc::downgrade(&state);
+        let state_ptr = Rc::into_raw(state);
+
+        let result = DialogHelper::register_and_create_window(WindowCreateParams {
+            parent: HWND::default(),
+            class_name: w!("NextFilerFailingCreateModalTest"),
+            title: "",
+            width: 100,
+            height: 100,
+            style: WS_POPUP,
+            ex_style: WINDOW_EX_STYLE::default(),
+            wnd_proc: dialog_wnd_proc::<FailingModalHandler>,
+            state_ptr: state_ptr as *mut _,
+            dpi: 96,
+        });
+
+        assert!(result.is_err());
+        assert_eq!(
+            ownership.strong_count(),
+            1,
+            "モーダルなのに `WM_DESTROY` が状態を回収している。\
+             呼び出し側が持ち続ける前提（`is_modal` の doc）が崩れる"
+        );
+        // モーダルの規約どおり、呼び出し側であるここが戻す。
+        // SAFETY: 強参照が残っている＝この生ポインタの持ち分は誰にも回収されていない。
+        unsafe {
+            let _ = Rc::from_raw(state_ptr);
+        }
+        assert_eq!(ownership.strong_count(), 0);
+    }
+
     /// `wParam` を id と通知コードへ割れること。id は `u16` の全域を使うので、0x8000 以上でも
     /// 上位ビットが通知コード側へ漏れない。
     #[test]

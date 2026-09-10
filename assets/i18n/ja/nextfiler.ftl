@@ -206,6 +206,8 @@ menu-file-join = ファイルの結合(&J)...
 menu-user-commands = ユーザーコマンド(&U)...
 # 通知履歴の一覧（#1411）。ツールメニューで空いているニーモニックは N。
 menu-notifications = 通知履歴(&N)...
+# ジョブ一覧（#2019）。ツールメニューで空いているニーモニックは B。
+menu-job-list = ジョブ一覧(&B)...
 menu-settings = 設定(&S)
 menu-settings-open = 設定を開く(&O)...
 menu-settings-export = 設定を書き出す(&E)...
@@ -389,6 +391,7 @@ cmd-settings-export = 設定を書き出す
 cmd-settings-import = 設定を読み込む
 cmd-window-center = ウィンドウを中央へ
 cmd-notifications = 通知履歴
+cmd-job-list = ジョブ一覧
 cmd-smb-connect = SMB 接続
 cmd-smb-connections = SMB 接続の一覧
 cmd-sftp-connect = SFTP 接続
@@ -938,7 +941,6 @@ progress-operation-restore-all = すべて復元中...
 # ジョブ一覧（#2019）が読む対象の要約（#2018）。進捗ダイアログには出さない。
 op-target-many = { $name } ほか { $count } 件
 op-target-to-dest = { $target } → { $dest }
-op-label-with-target = { $operation }: { $target }
 
 # 一括リネームダイアログ（#935・親 #43）
 batch-rename-title = 一括リネーム
@@ -1782,3 +1784,21 @@ notification-kind-info = 情報
 notification-kind-success = 成功
 notification-kind-warning = 警告
 notification-kind-error = エラー
+
+# ジョブ一覧（#2019）。実行中・待機中のファイル操作ジョブを投入順に出し、選んだ 1 件を止める。
+# モードレスなので、開いたまま一覧が更新され続ける。
+job-list-title = ジョブ一覧
+job-list-col-operation = 種別
+job-list-col-target = 対象
+job-list-col-submitted = 投入時刻
+job-list-col-status = 状態
+# 完了したジョブは registry から消えるので一覧に残らない（#450）。「中止しています」は状態の 2 値
+# ではなく別の軸——中止を頼んでもワーカーがそのジョブを取り出すまで待機中のままなので、これを
+# 出さないと中止ボタンが押しても何も起きないボタンになる（#2019）。
+job-list-status-queued = 待機中
+job-list-status-running = 実行中
+job-list-status-cancelling = 中止しています
+job-list-summary = 実行中・待機中のジョブが { $count } 件あります。
+# 0 件は件数ではなく専用の文言を出す（通知履歴と同じ判断）。
+job-list-empty = 実行中・待機中のジョブはありません。
+job-list-cancel-selected = ジョブを中止

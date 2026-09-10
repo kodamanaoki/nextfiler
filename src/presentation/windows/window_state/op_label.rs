@@ -12,8 +12,9 @@
 //!
 //! **進捗ダイアログには `operation` だけを出す。** `target` は高さ 20px の単一行 STATIC
 //! （[`OPERATION_LABEL_H`](crate::presentation::dialogs::file_progress_dialog)）に収まらない
-//! 長さになりうるため、[`Self::describe`] が組む「動詞: 対象」の全文はこの PR の時点では
-//! どこからも呼ばれない——#2019 のジョブ一覧が読む先として用意してある。
+//! 長さになりうるため。`target` を読むのは #2019 のジョブ一覧で、あちらは**列を分けて**
+//! 出す（種別 / 対象）——動詞と対象を 1 つの文へ畳む API は置いていない。畳んだ形を
+//! 使う先が実際には現れなかったので、使われない組み立てを残さない。
 
 /// 投入済みジョブ 1 件の操作ラベル。
 ///
@@ -41,19 +42,6 @@ impl OpLabel {
     pub fn with_target(mut self, target: String) -> Self {
         self.target = Some(target);
         self
-    }
-
-    /// 「動詞: 対象」の全文。#2019 のジョブ一覧が読む API で、この PR の時点では本番の
-    /// 呼び出し元はまだ無い。
-    pub fn describe(&self) -> String {
-        match &self.target {
-            Some(target) => crate::fl!(
-                "op-label-with-target",
-                operation = self.operation.clone(),
-                target = target.clone()
-            ),
-            None => self.operation.clone(),
-        }
     }
 }
 
@@ -101,25 +89,6 @@ mod tests {
     fn with_target_sets_the_target() {
         let label = OpLabel::new("動詞".to_string()).with_target("対象".to_string());
         assert_eq!(label.target.as_deref(), Some("対象"));
-    }
-
-    #[test]
-    fn describe_without_a_target_is_just_the_operation() {
-        let label = OpLabel::new("動詞".to_string());
-        assert_eq!(label.describe(), "動詞");
-    }
-
-    #[test]
-    fn describe_with_a_target_uses_the_with_target_message() {
-        let label = OpLabel::new("動詞".to_string()).with_target("対象".to_string());
-        assert_eq!(
-            label.describe(),
-            crate::fl!(
-                "op-label-with-target",
-                operation = "動詞".to_string(),
-                target = "対象".to_string()
-            )
-        );
     }
 
     #[test]

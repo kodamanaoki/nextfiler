@@ -313,6 +313,7 @@ args = "$D $O"
 | `shortcuts` | `keys` `keyboard` `cheatsheet` `help` | キーボードショートカット一覧 | ○ |
 | `center-window` | `center` `recenter` | ウィンドウを中央へ | ○ |
 | `notifications` | `notification-history` `toasts` | 通知履歴（消えたトーストの一覧） | ○ |
+| `jobs` | `job-list` `queue` `tasks` | ジョブ一覧（実行中・待機中の表示と個別の中止） | ○ |
 
 #### ネットワーク / クラウド
 

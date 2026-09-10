@@ -346,6 +346,12 @@ impl MainWindow {
                 // プレビューペインも同じ理由でフォーカスを取らないことがある（画像を見ている間は
                 // 一覧にフォーカスが残る）。カーソル下がペインならそちらへ振り替える（#1362）。
                 crate::presentation::components::preview_host::retarget_wheel(&mut message);
+                // ジョブ一覧（#2019）はモードレスなので、`Tab` の巡回と `Esc` の取り消しは
+                // ここで `IsDialogMessageW` を通さないと一切効かない（進捗ダイアログで両方
+                // 効かないのはこれが無いため）。宛先が一覧とその子のときだけ通す。
+                if crate::presentation::dialogs::job_list_dialog::pretranslate(&message) {
+                    continue;
+                }
                 let _ = TranslateMessage(&message);
                 DispatchMessageW(&message);
             }

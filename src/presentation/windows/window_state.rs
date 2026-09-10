@@ -9,7 +9,7 @@ pub mod disk_space;
 pub mod duplicate_finder_controller;
 pub mod file_execute_controller;
 pub mod file_operation_controller;
-mod file_operation_logic;
+pub(crate) mod file_operation_logic;
 pub mod file_ops_properties;
 pub mod file_verify_controller;
 pub mod folder_compare_controller;

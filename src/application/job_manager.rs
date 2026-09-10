@@ -724,6 +724,21 @@ pub struct JobDescriptor {
     pub op_type: usize,
     /// 投入時刻（`submit()` が採番した瞬間）。
     pub submitted_at: std::time::SystemTime,
+    /// 中止が要求済みか（#2019）。
+    ///
+    /// **`status` だけでは中止したことが分からない。** [`request_cancel`] が立てるのは
+    /// トークンだけで、待機中のジョブの registry エントリは `Queued` のまま——**ワーカーが
+    /// そのジョブを取り出すまで何も変わらない**（`run_job` の冒頭でトークンを見て、
+    /// 立っていれば実行せず `Cancelled` として完了する）。先頭で 1 時間の転送が走っていれば、
+    /// 中止を頼んだジョブは 1 時間ぶん `Queued` のまま居座る。
+    ///
+    /// 一覧はこの旗を見て「中止しています」と出す。出さないと、待機中の行に対する中止が
+    /// **押しても何も起きないボタン**になる（#1183 と同じ壊れ方。2026-09-09 の実機検証で
+    /// 実際にそう見えた）。実行中のジョブでも同じで、進捗ダイアログの中止ボタンを押した
+    /// 直後からこの旗が立つ。
+    ///
+    /// [`request_cancel`]: JobManager::request_cancel
+    pub cancel_requested: bool,
 }
 
 type JobRegistry = Arc<std::sync::Mutex<HashMap<JobId, JobEntry>>>;
@@ -886,20 +901,34 @@ impl JobManager {
     ///
     /// ロックが汚染されていれば空を返す（`job_status()` と同じ作法）。一覧が一時的に空に
     /// 見えるだけで、panic を伝播させて UI スレッドを落とさない。
+    ///
+    /// **2 つのロックを入れ子にしない。** registry を読み終えて解放してから
+    /// `cancellation_tokens` を読む。`submit()` も `run_job` もこの 2 つを順に（入れ子に
+    /// せず）取るので、ここだけが入れ子にすると順序の規約が 1 か所だけ増える。
     pub fn list_jobs(&self) -> Vec<JobDescriptor> {
-        let Ok(reg) = self.registry.lock() else {
-            return Vec::new();
+        let mut jobs: Vec<JobDescriptor> = {
+            let Ok(reg) = self.registry.lock() else {
+                return Vec::new();
+            };
+            reg.iter()
+                .map(|(id, entry)| JobDescriptor {
+                    id: *id,
+                    status: entry.status.clone(),
+                    lane: entry.lane,
+                    op_type: entry.op_type,
+                    submitted_at: entry.submitted_at,
+                    // 下で埋める。registry のロックを持ったままトークンを取りに行かない。
+                    cancel_requested: false,
+                })
+                .collect()
         };
-        let mut jobs: Vec<JobDescriptor> = reg
-            .iter()
-            .map(|(id, entry)| JobDescriptor {
-                id: *id,
-                status: entry.status.clone(),
-                lane: entry.lane,
-                op_type: entry.op_type,
-                submitted_at: entry.submitted_at,
-            })
-            .collect();
+        if let Ok(tokens) = self.cancellation_tokens.lock() {
+            for job in &mut jobs {
+                job.cancel_requested = tokens
+                    .get(&job.id)
+                    .is_some_and(|t| t.load(std::sync::atomic::Ordering::Relaxed));
+            }
+        }
         jobs.sort_by_key(|d| d.id.to_raw());
         jobs
     }

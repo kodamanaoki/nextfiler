@@ -207,6 +207,8 @@ menu-file-join = Join Files(&J)...
 menu-user-commands = User Commands(&U)...
 # Notification history (#1411). N is the mnemonic still free in the Tools menu.
 menu-notifications = Notification History(&N)...
+# Job list (#2019). B is the mnemonic still free in the Tools menu.
+menu-job-list = Job List(&B)...
 menu-settings = Settings(&S)
 menu-settings-open = Open Settings(&O)...
 menu-settings-export = Export Settings(&E)...
@@ -392,6 +394,7 @@ cmd-settings-export = Export Settings
 cmd-settings-import = Import Settings
 cmd-window-center = Center Window
 cmd-notifications = Notification History
+cmd-job-list = Job List
 cmd-smb-connect = SMB Connect
 cmd-smb-connections = SMB Connections
 cmd-sftp-connect = SFTP Connect
@@ -945,7 +948,6 @@ progress-operation-restore-all = Restoring all...
 # Target summary read by the job list (#2019, #2018). Not shown in the progress dialog.
 op-target-many = { $name } and { $count } more
 op-target-to-dest = { $target } → { $dest }
-op-label-with-target = { $operation }: { $target }
 
 # Batch rename dialog (#935, parent #43)
 batch-rename-title = Batch Rename
@@ -1794,3 +1796,21 @@ notification-kind-info = Info
 notification-kind-success = Success
 notification-kind-warning = Warning
 notification-kind-error = Error
+
+# Job list (#2019). Lists running and queued file operation jobs in submission order and
+# cancels the selected one. It is modeless, so it keeps updating while it stays open.
+job-list-title = Job List
+job-list-col-operation = Operation
+job-list-col-target = Target
+job-list-col-submitted = Submitted
+job-list-col-status = Status
+# Finished jobs are removed from the registry (#450) and never appear here. "Cancelling" is a
+# separate axis from the two states: a cancelled job stays queued until the worker picks it up,
+# so without it the cancel button would look like it did nothing (#2019).
+job-list-status-queued = Queued
+job-list-status-running = Running
+job-list-status-cancelling = Cancelling
+job-list-summary = { $count } job(s) running or waiting.
+# An empty list gets its own wording rather than a count of zero (same call as the history).
+job-list-empty = No jobs are running or waiting.
+job-list-cancel-selected = Cancel Job

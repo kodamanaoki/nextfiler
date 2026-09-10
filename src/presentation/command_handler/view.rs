@@ -56,6 +56,16 @@ dispatch_commands! {
         Self::post_modal(window, ModalDialogKind::NotificationHistory);
     }
 
+    menu::IDM_TOOLS_JOB_LIST => {
+        // ジョブ一覧（#2019、ツールメニュー / コマンドパレット）。
+        //
+        // **ここでは開かず投函する**（すぐ上の `IDM_TOOLS_NOTIFICATIONS` と同じ理由）。
+        // 一覧はモードレスなので開くだけなら借用は重ならないが、開く経路を 1 本に揃えて
+        // おかないと、この腕が握っている `&mut WindowState` の中に「窓を作る副作用」が
+        // 残る。投函すればコマンドの処理が終わってから開く。
+        post_app_message(window, AppMessage::ShowJobList);
+    }
+
     menu::IDM_HELP_ABOUT => {
         // バージョン情報（#1183、メニュー専用）。id 定義・メニューバー掲載・コマンド
         // レジストリ登録はあったのに、ここが無かったので押しても何も起きなかった。
