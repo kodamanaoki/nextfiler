@@ -1066,7 +1066,9 @@ mod tests {
     fn a_multi_file_dialog_hands_out_no_handles_once_its_window_dies() {
         let mut dialog = open_multi();
 
-        let live = dialog.live().expect("窓が生きている間はハンドルが配られるはず");
+        let live = dialog
+            .live()
+            .expect("窓が生きている間はハンドルが配られるはず");
         // SAFETY: 本モジュールが作った生存中の窓。
         unsafe {
             let _ = DestroyWindow(live.window);
@@ -1098,13 +1100,18 @@ mod tests {
     fn a_single_file_dialog_hands_out_no_handles_once_its_window_dies() {
         let mut dialog = open_single();
 
-        let live = dialog.live().expect("窓が生きている間はハンドルが配られるはず");
+        let live = dialog
+            .live()
+            .expect("窓が生きている間はハンドルが配られるはず");
         // SAFETY: 本モジュールが作った生存中の窓。
         unsafe {
             let _ = DestroyWindow(live.window);
         }
 
-        assert!(dialog.live().is_none(), "窓が壊れた後もハンドルを配っている");
+        assert!(
+            dialog.live().is_none(),
+            "窓が壊れた後もハンドルを配っている"
+        );
 
         dialog.set_progress(&progress("破棄後"));
         dialog.set_operation_label("破棄後");
