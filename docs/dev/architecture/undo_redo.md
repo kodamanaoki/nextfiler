@@ -48,7 +48,7 @@ Application   JobManager (job_manager.rs)
 | `Duplicate` | `fs` / `dest_dir` / `items`（`(複製元・表示名・生成名, 生成物)` の列） | 生成物を全件ごみ箱送り | `items` を同じ名前で作り直す |
 | `Delete` | `fs` / `paths` / `names` / `trash_paths` | `trash_paths`（ごみ箱内パス）へ `restore_items`（undelete）で復元 | 元 `paths` を再度ごみ箱送り |
 | `Copy` | `src_fs` / `dest_fs` / `dest_dir` / `items`（`(src, dest)` 対） | 生成した `dest` 群をごみ箱送り | `src` 群を `dest_dir` へ再コピー |
-| `Move` | 上記に加え `src_parent`（戻し先）・`undo_placements`（降下集約の戻し先階層, #2030） | `dest` 群を `src_parent` へ、降下していれば `undo_placements` の相対階層へ move | `src` 群を `dest_dir` へ再 move |
+| `Move` | 上記に加え `src_parent`（戻し先）・`undo_placements`（降下集約の戻し先階層, #2030 / #2033） | `dest` 群を `src_parent` へ、降下していれば `undo_placements` の相対階層へ move | `src` 群を `dest_dir` へ再 move |
 | `BatchRename` | `fs` / `undo`（`BatchRenameUndo` = 実行した全リネームの列） | 各項目を `new_path → old_name` へ**逆順**で戻す | `old_path → new_name` を前向き順で再適用 |
 | `SetAttributes` | `fs` / `items`（`(path, 旧属性, 新属性)` の列） | 各項目を旧属性へ絶対値設定 | 各項目を新属性へ絶対値設定 |
 | `UpdateTimestamps` | `fs` / `items`（`(path, 旧日時, 新日時)` の列） | 各項目を旧日時（変更した種別のみ）へ | 各項目を新日時へ |
@@ -393,13 +393,19 @@ FS 跨ぎ move の逆操作は「戻し転送 → 戻せた項目のみ削除」
 同じ経路を通る。一方 FS 跨ぎ **copy** の Undo はクラウドからの永続削除になるためスコープ外で、
 `Opaque` に倒す。
 
-**降下集約（#1984）を含む move も可逆になった（#2030）。** `src_parent` 単独では、階層に散っていた
-n 件を戻すと 1 つのフォルダーへ吐き出す誤復元になる。`OperationRecord::Move` はこれとは別に
-`undo_placements`（宛先パス → 戻し先の相対階層・元の名前）を持ち、記録側（`build_transfer_record` /
-`build_partial_transfer_record`）が `PendingTransfer::descended` と実績（`items` の `(src, dest)`
-対）から導く。**判断は投入側から記録側へ移った**——`FileOperationController` 側の
-`undo_src_dir_for` は削除され、投入側は降下の有無に関わらず `selection_src_parent` をそのまま
-渡す。**導けない FS は今までどおり `Opaque`** で、倒れ方は 2 通りある。
+**降下集約（#1984）を含む move も可逆になった（#2030 / #2033）。** `src_parent` 単独では、階層に
+散っていた n 件を戻すと 1 つのフォルダーへ吐き出す誤復元になる。`OperationRecord::Move` はこれとは
+別に `undo_placements`（宛先パス → 戻し先の相対階層・元の名前）を持ち、記録側
+（`build_transfer_record` / `build_partial_transfer_record`）が `PendingTransfer::descended` と
+実績を見て組む。**判断は投入側から記録側へ移った**——`FileOperationController` 側の
+`undo_src_dir_for` は削除され、投入側は降下の有無に関わらず `selection_src_parent` をそのまま渡す。
+
+**材料は境界パスの綴りではなく、展開時に FS が返した実名**（#2033）。`expand_descended` は配下へ
+降りる過程で「その枝の実名セグメント列」と「ファイルの実名」を持っているので、それを
+`TransferUndoInfo::descended_placements`（出所パス → `DescendedPlacement`）としてそのまま運び、
+記録側は綴りを一度も読まない。#2030 は実績パスを `strip_prefix` で割って導いていたが、それが
+成立するのは**境界パスのセグメントが復号済みの実名である FS だけ**で、次の 2 つが非可逆のまま
+残っていた——どちらも実名を運ぶ形にしたことで同じ経路に乗る。
 
 - **フラット id のクラウド**（`gdrive://{id}` / `box://{id}`）… 境界形が末尾の id 単体なので
   親子に包含関係が無く、綴りが割れない。
@@ -407,15 +413,25 @@ n 件を戻すと 1 つのフォルダーへ吐き出す誤復元になる。`Op
   パーセントエンコード済みで**実名ではない**（`Photo Album` は `Photo%20Album`）。これを実名として
   `ensure_dest_subdir` へ渡すと、Graph の `create_dir` は受け取った名前を JSON body へそのまま
   載せるので**その綴りのフォルダーができ、API は成功を返す**——「戻せない」より悪い「別の場所へ
-  戻して成功を名乗る」になる。判別は `fs_boundary_path::has_plain_name_segments` が 1 か所で持ち、
-  サーバー絶対パス（SFTP / FTP / WebDAV / S3。セグメントは復号済み実名）は巻き込まない。
-  **可逆化は #2033**——展開時（`expand_descended`）が持っている実名のセグメント列を
-  `TransferUndoInfo` まで運べば、綴りを割らずに済む。
+  戻して成功を名乗る」になっていた。
+
+**それでも導けない場合は今までどおり `Opaque`。** 判断は `flatten_descend::origin_of` の 1 か所で、
+`DescendedPlacement::origin` が `None` になるのは 2 つ:
+
+- **一覧が所在を載せている**項目（検索 / タグ集約から降りたもの）… 戻し先は「選択項目が並んで
+  いた場所」なので、そこからの相対を組む材料が無い。判別は `dest_name` が埋まっていること。
+- **1 段の子として解釈できない綴り**（`is_plain_child_name` を満たさない）が混ざっている場合。
+  Windows の生成規則（`is_generatable_name`）は課さない——戻し先は出所そのものなので、`a*b.txt`
+  のような綴りで置けることは実績が示している。
+
+1 件でも導けなければ転送ごと非可逆へ倒す。半端に導いた場所へ戻すのは、戻さないより悪い。
 
 導出を課すのは降下した転送だけで、普通の move にまで課すとフラット id のクラウドの move が
-軒並み非可逆へ落ちる。前向きの配置（`placements`）も
-同じく実績から導き直す——投入時の値は展開前のフォルダーを指していて展開後のファイルでは
-引けず、そのままだと Redo だけが畳んだ名前を失って平坦化する（#1645 と同じ型の欠陥）。
+軒並み非可逆へ落ちる。**前向きの配置（`placements`）も同じ実績から写す**——投入時の値は展開前の
+フォルダーを指していて展開後のファイルでは引けず、そのままだと Redo だけが畳んだ名前を失って
+平坦化する（#1645 と同じ型の欠陥）。**copy も同じ**（#2033）——あちらの Undo は宛先をごみ箱送り
+するだけで戻し先を要さないが、Redo は前向きの配置を要る。ただし copy は**導けなくても記録を
+落とさない**（投入時の値へ倒す）——`Opaque` へ倒すと、取り消せるはずのコピーまで履歴から消える。
 
 ## Undo / Redo の実行と堅牢化（#561）
 

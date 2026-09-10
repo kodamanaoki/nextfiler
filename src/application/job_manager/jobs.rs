@@ -33,6 +33,9 @@ struct TransferUndoAccumulator {
     move_source_retained: bool,
     /// アクセス権を調整した項目の**調整前**のアクセス権（#1583）。移動だけが埋める。
     acl_snapshots: Vec<crate::domain::acl::AclSnapshot>,
+    /// 展開（`expand_descended`）が持ち帰った項目ごとの配置（#2033）。降下の指示が無ければ空。
+    descended_placements:
+        std::collections::HashMap<PathBuf, crate::domain::file_system::DescendedPlacement>,
 }
 
 impl TransferUndoAccumulator {
@@ -43,7 +46,20 @@ impl TransferUndoAccumulator {
             overwrote: false,
             move_source_retained: false,
             acl_snapshots: Vec::new(),
+            descended_placements: std::collections::HashMap::new(),
         }
+    }
+
+    /// 展開が持ち帰った項目ごとの配置を取り込む（#2033）。降下の指示が無ければ空で、
+    /// そのときの記録は従来どおり投入時の配置を使う。
+    fn note_descended(
+        &mut self,
+        placements: std::collections::HashMap<
+            PathBuf,
+            crate::domain::file_system::DescendedPlacement,
+        >,
+    ) {
+        self.descended_placements = placements;
     }
 
     /// アクセス権の調整結果を取り込む（#1583）。
@@ -123,6 +139,7 @@ impl TransferUndoAccumulator {
             changed_any: false,
             deleted_paths: Vec::new(),
             acl_snapshots: self.acl_snapshots,
+            descended_placements: self.descended_placements,
         });
     }
 }
@@ -537,6 +554,7 @@ fn write_applied_subset(ctx: &JobContext, applied: Vec<PathBuf>, clean: bool) {
         changed_any: false,
         deleted_paths: Vec::new(),
         acl_snapshots: Vec::new(),
+        descended_placements: std::collections::HashMap::new(),
     });
 }
 
@@ -556,6 +574,7 @@ fn write_created_item(ctx: &JobContext, parent: &std::path::Path, created: PathB
         changed_any: false,
         deleted_paths: Vec::new(),
         acl_snapshots: Vec::new(),
+        descended_placements: std::collections::HashMap::new(),
     });
 }
 
@@ -753,6 +772,7 @@ impl FileJob for BatchRenameJob {
             changed_any: false,
             deleted_paths: Vec::new(),
             acl_snapshots: Vec::new(),
+            descended_placements: std::collections::HashMap::new(),
         });
         match outcome.error {
             Some(err) => Err(err),
@@ -902,6 +922,7 @@ impl FileJob for DeleteJob {
             changed_any,
             deleted_paths,
             acl_snapshots: Vec::new(),
+            descended_placements: std::collections::HashMap::new(),
         });
         result
     }
@@ -966,6 +987,7 @@ impl FileJob for RestoreAllItemsJob {
             changed_any: outcome.restored_any,
             deleted_paths: Vec::new(),
             acl_snapshots: Vec::new(),
+            descended_placements: std::collections::HashMap::new(),
         });
         result
     }
@@ -1005,12 +1027,13 @@ impl FileJob for CopyJob {
         // マークしたフォルダーの配下を 1 ファイル 1 項目へ展開する（#1984）。**グループ分けの
         // 前**に置くのが要点で、理由は `flatten_descend` モジュールのドキュメントにある。
         // 降下の指示が無ければ項目列はそのまま返る＝従来の転送のコストは変わらない。
-        let items = super::flatten_descend::expand_descended(
+        let expansion = super::flatten_descend::expand_descended(
             &self.items,
             ctx.progress,
             ctx.cancellation_token,
             &mut unfinished,
         )?;
+        let items = expansion.items;
 
         // ジョブ全体で 1 つの ConflictResolver を共有し、「すべて上書き/スキップ」を全グループへ及ぼす。
         // 無人モード（#1448）ならリゾルバが方針で即答し、delegate へは一度も尋ねない。
@@ -1028,6 +1051,7 @@ impl FileJob for CopyJob {
         // Undo 基盤（#560）向けに「実際に作られた宛先」を集約する。複数 src_fs グループに
         // またがる場合は同一 FS で完結していないため非可逆扱いにする。
         let mut undo = TransferUndoAccumulator::new();
+        undo.note_descended(expansion.placements);
         let groups = group_transfer_items(&items);
         undo.note_src_fs_count(distinct_src_fs_count(&groups));
         // 階層再現（#1645）で作った中間フォルダーの作成先キャッシュ。ジョブ全体で共有し、
@@ -1177,12 +1201,13 @@ impl FileJob for MoveJob {
         // 配下の展開（#1984）も Copy と同様。**コピーだけ直して移動を忘れる**のが、対の動詞を
         // 持つ機能で最もありがちな落とし方（#1479 の `move_one` に `new_name` を足したのと
         // 同じ理由）。
-        let items = super::flatten_descend::expand_descended(
+        let expansion = super::flatten_descend::expand_descended(
             &self.items,
             ctx.progress,
             ctx.cancellation_token,
             &mut unfinished,
         )?;
+        let items = expansion.items;
 
         // ジョブ全体で 1 つの ConflictResolver を共有する（Copy と同様。件数は展開後）。
         let mut conflict = ConflictResolver::for_policy(
@@ -1194,6 +1219,7 @@ impl FileJob for MoveJob {
 
         // Undo 基盤（#560）向けに「実際に作られた宛先」を集約する（Copy と同様）。
         let mut undo = TransferUndoAccumulator::new();
+        undo.note_descended(expansion.placements);
         let groups = group_transfer_items(&items);
         undo.note_src_fs_count(distinct_src_fs_count(&groups));
         // 階層再現（#1645）で作った中間フォルダーの作成先キャッシュ（Copy と同様）。
@@ -1450,6 +1476,7 @@ impl FileJob for DuplicateJob {
             changed_any: false,
             deleted_paths: Vec::new(),
             acl_snapshots: Vec::new(),
+            descended_placements: std::collections::HashMap::new(),
         });
         if cancelled {
             return Err(AppError::OperationCancelled);
