@@ -737,3 +737,268 @@ fn the_progress_denominator_counts_the_descended_files() {
         "分母は展開後のファイル数 3: {totals:?}"
     );
 }
+
+// ---- 出所での居場所を実名で運ぶ（#2033） ----
+
+/// 実名と実パスを別々に指定してフォルダーを仕込む（#2033）。
+///
+/// [`put_dir`] は `Path::join` でパスを組むので、**綴りと実名が一致する FS しか作れない**。
+/// URL 型クラウド（SharePoint / OneDrive / Dropbox）の境界パスはパーセントエンコード済みで、
+/// `FileItem::name` だけが復号済みの実名——その食い違いを作れないと本 Issue の主題は測れない。
+fn put_dir_named(mock: &MockFileSystem, dir: &str, children: &[(&str, &str, bool)]) {
+    let dir = PathBuf::from(dir);
+    mock.mark_as_dir(dir.clone());
+    let items = children
+        .iter()
+        .map(|(name, path, is_dir)| {
+            let path = PathBuf::from(*path);
+            if !*is_dir {
+                mock.set_read_data(path.clone(), b"x".to_vec());
+            }
+            FileItem::new(
+                (*name).to_string(),
+                path,
+                if *is_dir {
+                    FileType::Directory
+                } else {
+                    FileType::File
+                },
+                1,
+                None,
+                0,
+            )
+        })
+        .collect();
+    mock.set_directory_listing(dir, items);
+}
+
+/// ジョブを実行し、Undo 基盤へ渡る実績（#560 / #2033）を返す。
+fn run_job_undo(job: impl FileJob) -> crate::application::job_manager::TransferUndoInfo {
+    let cancel = AtomicBool::new(false);
+    let ui = FixedChoiceDelegate(OverwriteChoice::Overwrite);
+    let ctx = JobContext {
+        job_id: crate::application::job_manager::JobId::from_raw(0),
+        progress: &|_| {},
+        cancellation_token: &cancel,
+        ui: &ui as &dyn JobUiDelegate,
+        transfer_undo: std::cell::RefCell::new(None),
+        transfer_report: std::cell::RefCell::new(None),
+    };
+    job.execute(&ctx).expect("ジョブは成功するべき");
+    ctx.transfer_undo
+        .borrow_mut()
+        .take()
+        .expect("転送ジョブは実績を書き出す")
+}
+
+/// 出所での居場所 `(相対階層, 名前)` を引く。`None` は「導けない」。
+fn origin_of_src(
+    info: &crate::application::job_manager::TransferUndoInfo,
+    src: &str,
+) -> Option<(Vec<String>, String)> {
+    let placed = info
+        .descended_placements
+        .get(Path::new(src))
+        .unwrap_or_else(|| panic!("運んだ項目 {src} の配置が積まれていない"));
+    placed
+        .origin
+        .as_ref()
+        .map(|o| (o.rel_dir.clone(), o.name.clone()))
+}
+
+/// **本 Issue の主題。** 出所での居場所は**綴りではなく実名**で積む（#2033）。
+///
+/// 境界パスがパーセントエンコード済み（`Photo Album` は `Photo%20Album`、`資料.txt` は
+/// `%E8%B3%87%E6%96%99.txt`）でも、列挙が返す `FileItem::name` は復号済みの実名なので、
+/// 展開時に拾えば綴りを一度も読まずに戻し先を組める。
+///
+/// 落ちる条件: パスの綴りを割って積む形へ戻す——`Photo%20Album` が実名として
+/// `ensure_dest_subdir` へ渡り、Graph が `%` 入りのフォルダーを作って成功を返す。
+/// **「戻せない」より悪い「別の場所へ戻して成功を名乗る」**になる。
+#[test]
+fn the_origin_is_recorded_with_decoded_real_names() {
+    const BASE: &str = "https://tenant.sharepoint.com/sites/Team/Shared%20Documents";
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let fs_dyn: Arc<dyn FileSystem> = fs.clone();
+    let album = format!("{BASE}/Photo%20Album");
+    let file = format!("{album}/%E8%B3%87%E6%96%99.txt");
+    put_dir_named(&fs, BASE, &[("Photo Album", &album, true)]);
+    put_dir_named(&fs, &album, &[("資料.txt", &file, false)]);
+    // マークしたフォルダー自身の実名は `get_item` から採る（列挙ではなく引き直し）。Graph は
+    // API の応答に復号済みの名前を載せるので、綴りからは導けないこの値がそこで取れる。
+    fs.set_item_name(PathBuf::from(BASE), "Shared Documents");
+
+    let marked = TransferSource::all_from(
+        vec![PathBuf::from(BASE)],
+        vec!["Shared Documents".to_string()],
+        &fs_dyn,
+    )
+    .remove(0)
+    .with_flatten_descend(Some(SEP));
+    let info = run_job_undo(move_job(vec![marked], &fs_dyn));
+
+    assert_eq!(
+        origin_of_src(&info, &file),
+        Some((
+            vec!["Shared Documents".to_string(), "Photo Album".to_string()],
+            "資料.txt".to_string()
+        )),
+        "階層も名前もデコード済みの実名（`%20` / `%E8%B3%87%E6%96%99` が混ざってはいけない）"
+    );
+}
+
+/// 出所での居場所の頭は**マークしたフォルダーの実名**で、畳んだ名前ではない（#2033）。
+///
+/// 落ちる条件: `folded_prefix` を流用する——あちらは `dest_name`（一覧が所在を載せていると
+/// `src_img` のような合成名）から組むので、戻し先が実在しないフォルダー名になる。
+#[test]
+fn the_origin_starts_at_the_marked_folders_real_name() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let fs_dyn: Arc<dyn FileSystem> = fs.clone();
+    put_dir(&fs, "C:\\proj\\img", &[("a", true)]);
+    put_dir(&fs, "C:\\proj\\img\\a", &[("x.png", false)]);
+
+    let info = run_job_undo(move_job(
+        vec![marked_dir("C:\\proj\\img", "", &fs_dyn)],
+        &fs_dyn,
+    ));
+
+    assert_eq!(
+        origin_of_src(&info, "C:\\proj\\img\\a\\x.png"),
+        Some((
+            vec!["img".to_string(), "a".to_string()],
+            "x.png".to_string()
+        )),
+        "起点はマークしたフォルダーの親。フォルダー自身の実名がその 1 段目に残る"
+    );
+    assert_eq!(
+        info.descended_placements
+            .get(Path::new("C:\\proj\\img\\a\\x.png"))
+            .and_then(|p| p.dest_name.clone()),
+        Some("img_a_x.png".to_string()),
+        "前向き（Redo 用）は畳んだ名前——同じ枠に両向きが載る"
+    );
+}
+
+/// **一覧が所在を載せている項目の出所は導けない**（#2033）。
+///
+/// 戻し先（`PendingTransfer::src_dir`）は「選択項目が並んでいた場所」なので、マークした
+/// フォルダーがその直下に居ないと `[実名] + sub_dirs` は戻し先からの相対にならない。所在を
+/// 載せる一覧（検索 / タグ集約）から降りた項目はそれに当たり、`dest_name` が埋まっていることで
+/// 判別できる。
+///
+/// 落ちる条件: 一覧の起点を無視して積む——`C:\proj\src\img\a\x.png` を `C:\proj\img\a\` へ
+/// 戻すことになり、**別の階層へ戻したうえで成功を名乗る**。「導けなかった」を既定の場所へ
+/// 化けさせない（#1947）。
+#[test]
+fn an_item_from_a_listing_with_a_location_has_no_derivable_origin() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let fs_dyn: Arc<dyn FileSystem> = fs.clone();
+    put_dir(&fs, "C:\\proj\\src\\img", &[("a", true)]);
+    put_dir(&fs, "C:\\proj\\src\\img\\a", &[("x.png", false)]);
+
+    let info = run_job_undo(move_job(
+        vec![marked_dir("C:\\proj\\src\\img", "src", &fs_dyn)],
+        &fs_dyn,
+    ));
+
+    assert_eq!(
+        origin_of_src(&info, "C:\\proj\\src\\img\\a\\x.png"),
+        None,
+        "所在を載せた一覧から降りた項目に戻し先は導けない"
+    );
+    assert_eq!(
+        info.descended_placements
+            .get(Path::new("C:\\proj\\src\\img\\a\\x.png"))
+            .and_then(|p| p.dest_name.clone()),
+        Some("src_img_a_x.png".to_string()),
+        "前向きは導ける——導けないのは出所側だけ"
+    );
+}
+
+/// フォルダーと並んでマークされた**素のファイル**も、自分の実名で出所を名乗る（#2033）。
+///
+/// `apply_placement` の `Flatten` 腕はディレクトリにしか降下の指示を載せないので、これが
+/// 実運用の普通の構成。落ちる条件: 展開した子だけに配置を積む——素のファイルが実績に現れず、
+/// 記録側が「1 件でも引けなければ非可逆」で**バッチ全体の Undo を落とす**。
+#[test]
+fn a_loose_file_beside_a_marked_folder_records_its_own_name() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let fs_dyn: Arc<dyn FileSystem> = fs.clone();
+    put_dir(&fs, "C:\\proj\\img", &[("x.png", false)]);
+    fs.set_read_data(PathBuf::from("C:\\proj\\top.txt"), b"x".to_vec());
+
+    let info = run_job_undo(move_job(
+        vec![
+            marked_dir("C:\\proj\\img", "", &fs_dyn),
+            marked_file("C:\\proj\\top.txt", "", &fs_dyn),
+        ],
+        &fs_dyn,
+    ));
+
+    assert_eq!(
+        origin_of_src(&info, "C:\\proj\\top.txt"),
+        Some((Vec::new(), "top.txt".to_string())),
+        "降りなかった項目は戻し先の直下に居たまま"
+    );
+    assert_eq!(
+        info.descended_placements
+            .get(Path::new("C:\\proj\\top.txt"))
+            .and_then(|p| p.dest_name.clone()),
+        None,
+        "畳んでいないので前向きの改名も無い"
+    );
+}
+
+/// 降下の指示が 1 つも無い転送は配置を積まない（#2033）。
+///
+/// 記録側は `PendingTransfer::descended` が立っているときしか読まないので、そこへ費用を
+/// 払わない。落ちる条件: 常に積む——巨大な普通の転送で、誰も読まない map が項目数ぶん膨らむ。
+#[test]
+fn a_transfer_without_any_descent_records_no_placements() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let fs_dyn: Arc<dyn FileSystem> = fs.clone();
+    fs.set_read_data(PathBuf::from("C:\\proj\\top.txt"), b"x".to_vec());
+
+    let info = run_job_undo(move_job(
+        vec![marked_file("C:\\proj\\top.txt", "", &fs_dyn)],
+        &fs_dyn,
+    ));
+
+    assert!(
+        info.descended_placements.is_empty(),
+        "従来の転送は 1 バイトも違わない道を通る"
+    );
+}
+
+/// コピーも同じ配置を積む（#2033）。
+///
+/// copy の Undo は宛先をごみ箱送りするので戻し先は要らないが、**Redo は前向きの配置を要る**
+/// ——投入時の配置は展開前のフォルダーを指していて展開後のファイルでは引けない。
+/// 落ちる条件: 移動だけ直してコピーを忘れる（この機能で最もありがちな落とし方）。
+#[test]
+fn copy_records_the_same_placements_as_move() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let fs_dyn: Arc<dyn FileSystem> = fs.clone();
+    put_dir(&fs, "C:\\proj\\img", &[("a", true)]);
+    put_dir(&fs, "C:\\proj\\img\\a", &[("x.png", false)]);
+
+    let info = run_job_undo(copy_job(
+        vec![marked_dir("C:\\proj\\img", "", &fs_dyn)],
+        &fs_dyn,
+    ));
+
+    assert_eq!(
+        origin_of_src(&info, "C:\\proj\\img\\a\\x.png"),
+        Some((
+            vec!["img".to_string(), "a".to_string()],
+            "x.png".to_string()
+        ))
+    );
+    assert_eq!(
+        info.descended_placements
+            .get(Path::new("C:\\proj\\img\\a\\x.png"))
+            .and_then(|p| p.dest_name.clone()),
+        Some("img_a_x.png".to_string())
+    );
+}
