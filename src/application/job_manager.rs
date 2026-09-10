@@ -283,6 +283,21 @@ pub struct TransferUndoInfo {
     ///
     /// コピーは埋めない——Undo が宛先ごとごみ箱へ送るので、調整もそれと一緒に消える。
     pub acl_snapshots: Vec<crate::domain::acl::AclSnapshot>,
+    /// 降下集約（#1984）の転送で、ジョブが扱った項目ごとの配置（#2033）。**キーは出所パス**
+    /// （[`items`](Self::items) の `src` と同じ値）。降下の指示を含まない転送では空。
+    ///
+    /// 記録側（`build_transfer_record`）が Undo の戻し先と Redo の前向き配置を**両方ともここから**
+    /// 写す。実績パスの綴りを割って導く形の置き換えで、割った結果が実名にならない FS
+    /// （パーセントエンコード済みの URL クラウド）や、そもそも割れない FS（フラット id）でも
+    /// 同じ経路で扱えるようにするためのもの。
+    ///
+    /// **転送ジョブだけが埋める**（copy / move の双方）。copy の Undo は宛先をごみ箱送りするので
+    /// 戻し先は要らないが、**Redo は前向きの配置を要する**——展開後のファイルは投入時の配置
+    /// （キーが展開前のフォルダー）では引けないため。
+    pub descended_placements: std::collections::HashMap<
+        std::path::PathBuf,
+        crate::domain::file_system::DescendedPlacement,
+    >,
     /// **消えたと確かに言えるトップレベル項目**（#1764）。削除ジョブだけが埋める。
     ///
     /// [`changed_any`](Self::changed_any) が「何かは失われた」までしか言わないのに対し、

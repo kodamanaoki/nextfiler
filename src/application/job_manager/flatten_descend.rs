@@ -29,14 +29,16 @@
 //!   乗っているから成立している仕掛けで、FS 非依存の層へはそのまま持って来られない。
 //!   残しても失うものは無く、消すと（列挙が返さなかった子・スキップされた子が居たときに）
 //!   失う。安全側へ倒す。
-//! - **降下した move も可逆**（#2030）。判断は投入側から記録側へ移った——投入側は降下の
+//! - **降下した move も可逆**（#2030 / #2033）。判断は投入側から記録側へ移った——投入側は降下の
 //!   有無に関わらず `selection_src_parent` をそのまま渡し、記録側（`build_transfer_record` /
-//!   `build_partial_transfer_record`）が `PendingTransfer::descended` を見て、実績（`items`）
-//!   から `OperationRecord::Move::undo_placements`（宛先パス → 戻し先の相対階層と元の名前）を
-//!   導く。**導けなければ今までどおり `Opaque`** で、そうなるのは 2 通り——フラット id の
-//!   クラウド（親子に包含関係が無く綴りが割れない）と、https:// URL のクラウド（割れはするが
-//!   セグメントがパーセントエンコード済みで実名でない）。後者の可逆化は #2033 で追う。
-//!   copy は生成物をごみ箱送りするだけなので、この変更に関わらず展開後も可逆のまま。
+//!   `build_partial_transfer_record`）が `PendingTransfer::descended` を見て、`TransferUndoInfo`
+//!   の [`DescendedPlacement`] から `OperationRecord::Move::undo_placements`（宛先パス →
+//!   戻し先の相対階層と元の名前）を導く。配置はここ（`expand_descended`）が展開時に FS から
+//!   返された**実名**で組む——実績パスの綴りを割って導く形と違い、パーセントエンコード済みの
+//!   URL（SharePoint / OneDrive / Dropbox）でもフラット id（Google Drive / Box）でも同じ経路で
+//!   扱える。**導けなければ今までどおり `Opaque`**（`origin_of` が `None` を返す場合。理由は
+//!   同関数の doc を参照）。copy は生成物をごみ箱送りするだけなので、この変更に関わらず
+//!   展開後も可逆のまま。
 //! - **一覧（#1904）からの再試行も降下のまま**。展開でトップレベルが入れ替わるので、
 //!   ジョブが実際に扱った項目列を `TransferReport::sources` で持ち帰り、降りなかった行には
 //!   畳み済み接頭辞（[`folded_prefix`]）を添える。どちらも欠けると再試行が壊れる
@@ -47,12 +49,60 @@
 
 use crate::domain::error::AppError;
 use crate::domain::file_system::{
-    ByteProgressScope, FailureDetail, FileType, ProgressInfo, TransferSource, UnfinishedItem,
-    UnfinishedKind, VecSink, descended_flatten_name,
+    ByteProgressScope, DescendOrigin, DescendedPlacement, FailureDetail, FileType, ProgressInfo,
+    TransferSource, UnfinishedItem, UnfinishedKind, VecSink, descended_flatten_name,
 };
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
+
+/// [`expand_descended`] の結果（#2033）。
+pub(super) struct DescendExpansion {
+    /// 展開後の項目列（従来の戻り値そのもの）。
+    pub items: Vec<TransferSource>,
+    /// 項目ごとの配置。**キーは出所パス**（[`TransferSource::path`] ＝ 実績
+    /// `TransferUndoInfo::items` の `src` と同じ値）。降下の指示が 1 つも無ければ空。
+    pub placements: HashMap<PathBuf, DescendedPlacement>,
+}
+
+/// 出所での居場所を組む（#2033）。**導けないときは `None`** で、記録側はそれを見て転送ごと
+/// 非可逆へ倒す。
+///
+/// 導けないのは 2 つの場合:
+///
+/// - **一覧が所在を載せている**（`folded` が真）… 集中複写 / 集中移動は所在を名前の頭へ畳むので、
+///   `dest_name` が埋まっているのは「この項目が一覧の起点の直下に居なかった」ことを意味する。
+///   戻し先（`PendingTransfer::src_dir`）は**選択項目が並んでいた場所**なので、そこからの相対を
+///   ここで組む材料が無い。**「導けなかった」を既定の場所へ化けさせない**（#1947 の教訓）。
+///   なお、いま所在を載せる一覧（検索 / タグ集約）は合成一覧なので `src_dir` 自体が `None` になり
+///   記録は非可逆へ倒れるが、それは別の場所が持つ性質なので**ここで暗黙の前提にしない**。
+/// - **1 段の子として解釈できない綴り**が混ざっている… `TransferSource::with_rel_segments` /
+///   `with_dest_name` は「検証済みの値をそのまま写す」契約なので、検査はここでしか行われない。
+///   Google Drive は名前に `/` を置けるので、そのままセグメントにすると宛先で 2 段になる。
+///
+/// 検査は [`is_plain_child_name`](crate::domain::fs_boundary_path::is_plain_child_name) で行う。
+/// [`is_generatable_name`](crate::domain::file_name::is_generatable_name)（Windows の生成規則）は
+/// **課さない**——ここで決めるのは「これから作る名前」ではなく**その FS に現にあった名前**で、
+/// 戻し先は出所そのものだから。厳しい側へ倒すと `a*b.txt`（Google Drive / WebDAV では実在する）が
+/// 1 件混ざるだけでバッチ全体の Undo が無言で消える（#2030 のセルフレビュー medium）。
+fn origin_of(rel_dir: &[String], name: &str, folded: bool) -> Option<DescendOrigin> {
+    if folded {
+        return None;
+    }
+    if !crate::domain::fs_boundary_path::is_plain_child_name(name) {
+        return None;
+    }
+    if rel_dir
+        .iter()
+        .any(|s| !crate::domain::fs_boundary_path::is_plain_child_name(s))
+    {
+        return None;
+    }
+    Some(DescendOrigin {
+        rel_dir: rel_dir.to_vec(),
+        name: name.to_string(),
+    })
+}
 
 /// 列挙中に進捗を出す間隔（見つけたファイル数）。
 ///
@@ -104,18 +154,30 @@ pub(super) fn expand_descended(
     progress: &(dyn Fn(ProgressInfo) + Send + Sync),
     cancellation_token: &AtomicBool,
     unfinished: &mut Vec<UnfinishedItem>,
-) -> Result<Vec<TransferSource>, AppError> {
+) -> Result<DescendExpansion, AppError> {
     // 降下の指示が 1 つも無ければ、従来の転送と 1 バイトも違わない道を通す
     // （`get_item` の往復も 1 回払わない）。
     if items.iter().all(|item| item.flatten_descend.is_none()) {
-        return Ok(items.to_vec());
+        return Ok(DescendExpansion {
+            items: items.to_vec(),
+            placements: HashMap::new(),
+        });
     }
 
     let mut expanded: Vec<TransferSource> = Vec::with_capacity(items.len());
+    let mut placements: HashMap<PathBuf, DescendedPlacement> = HashMap::new();
     let mut found = 0usize;
 
     for item in items {
         let Some(separator) = item.flatten_descend else {
+            placements.insert(
+                item.path.clone(),
+                DescendedPlacement {
+                    dest_name: item.dest_name.clone(),
+                    dest_rel_dir: item.rel_dir.clone(),
+                    origin: origin_of(&[], &item.name, item.dest_name.is_some()),
+                },
+            );
             expanded.push(item.clone());
             continue;
         };
@@ -146,6 +208,14 @@ pub(super) fn expand_descended(
             }
         };
         if !entry.is_dir() {
+            placements.insert(
+                item.path.clone(),
+                DescendedPlacement {
+                    dest_name: item.dest_name.clone(),
+                    dest_rel_dir: item.rel_dir.clone(),
+                    origin: origin_of(&[], &entry.name, item.dest_name.is_some()),
+                },
+            );
             expanded.push(item.clone());
             continue;
         }
@@ -218,8 +288,23 @@ pub(super) fn expand_descended(
                     queue.push_back((child.path, deeper, child.name));
                     continue;
                 }
+                let dest_name = descended_flatten_name(&base, &sub_dirs, &child.name, separator);
+                // 出所での居場所。`top_name` を先頭に置いて `sub_dirs` を続けた列——`base`
+                // （畳んだ名前。一覧が所在を載せていると `src_img` のような合成名になる）
+                // ではなく、FS が返した実名の列。
+                let mut origin_rel = Vec::with_capacity(sub_dirs.len() + 1);
+                origin_rel.push(top_name.clone());
+                origin_rel.extend(sub_dirs.iter().cloned());
+                placements.insert(
+                    child.path.clone(),
+                    DescendedPlacement {
+                        dest_name: dest_name.clone(),
+                        dest_rel_dir: item.rel_dir.clone(),
+                        origin: origin_of(&origin_rel, &child.name, item.dest_name.is_some()),
+                    },
+                );
                 expanded.push(TransferSource {
-                    dest_name: descended_flatten_name(&base, &sub_dirs, &child.name, separator),
+                    dest_name,
                     path: child.path,
                     name: child.name,
                     fs: item.fs.clone(),
@@ -240,7 +325,10 @@ pub(super) fn expand_descended(
 
     // 分母を確定させた 1 通（進捗ダイアログはここで作られ、転送が始まるまで現れない）。
     progress(collecting(expanded.len(), ""));
-    Ok(expanded)
+    Ok(DescendExpansion {
+        items: expanded,
+        placements,
+    })
 }
 
 /// 降りなかった項目の [`UnfinishedItem::rel_dir`] に入れる**畳み済み接頭辞の列**（#1984）。

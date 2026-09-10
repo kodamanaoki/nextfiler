@@ -1624,6 +1624,34 @@ pub fn descended_flatten_name(
     flattened
 }
 
+/// 降下集約（#1984）の転送で、ジョブが実際にトップレベルとして扱った項目 1 件の配置（#2033）。
+///
+/// 記録側（`build_transfer_record`）が Undo / Redo の配置をここから写す。**綴りを割って導く形の
+/// 置き換え**——#2030 は実績パスの `strip_prefix` で導いていたが、それが成立するのは境界パスの
+/// セグメントが復号済みの実名である FS だけだった。展開時（`expand_descended`）に FS が返した
+/// 実名をそのまま運べば、パーセントエンコード済みの URL（SharePoint / OneDrive / Dropbox）でも
+/// 親子に包含関係の無いフラット id（Google Drive / Box）でも同じ経路で扱える。
+#[derive(Debug, Clone)]
+pub struct DescendedPlacement {
+    /// 宛先で名乗った名前（[`TransferSource::dest_name`]）。`None` ＝ 出所の名前のまま。Redo が使う。
+    pub dest_name: Option<String>,
+    /// 宛先の下に切ったサブフォルダー（[`TransferSource::rel_dir`]）。Redo が使う。
+    pub dest_rel_dir: Vec<String>,
+    /// 出所での居場所。**`None` ＝ 導けない**で、記録側はそれを見て転送ごと非可逆へ倒す。
+    pub origin: Option<DescendOrigin>,
+}
+
+/// 降下集約で運ばれた項目が**出所でどこに居たか**（#2033）。move の Undo の戻し先になる。
+#[derive(Debug, Clone)]
+pub struct DescendOrigin {
+    /// **投入したトップレベル項目の親**（＝ move の戻し先 `src_parent`）から見た、その項目の親
+    /// までの実名セグメント列。空 ＝ 戻し先の直下。
+    pub rel_dir: Vec<String>,
+    /// 出所での実名。`TransferSource::name`（進捗ダイアログ用の表示名）ではなく、列挙 /
+    /// `get_item` が返した名前を使う。
+    pub name: String,
+}
+
 impl std::fmt::Debug for TransferSource {
     /// `fs` はトレイトオブジェクトで `Debug` を持たないため、インスタンス同一性の代わりに
     /// ポインタを出す（グループ分けの検証でどの FS だったかを追えるようにする）。

@@ -1576,6 +1576,7 @@ mod tests {
                     changed_any: false,
                     deleted_paths: Vec::new(),
                     acl_snapshots: Vec::new(),
+                    descended_placements: std::collections::HashMap::new(),
                 }),
                 transfer_report: None,
             },
@@ -1790,6 +1791,7 @@ mod tests {
                             changed_any: false,
                             deleted_paths: Vec::new(),
                             acl_snapshots: Vec::new(),
+                            descended_placements: std::collections::HashMap::new(),
                         }
                     }),
                     transfer_report: None,

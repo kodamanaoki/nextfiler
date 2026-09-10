@@ -2261,6 +2261,7 @@ mod tests {
             changed_any: false,
             deleted_paths: Vec::new(),
             acl_snapshots: Vec::new(),
+            descended_placements: std::collections::HashMap::new(),
         }
     }
 
@@ -2369,6 +2370,7 @@ mod tests {
                 .collect(),
             deleted_paths: deleted.iter().map(PathBuf::from).collect(),
             acl_snapshots: Vec::new(),
+            descended_placements: std::collections::HashMap::new(),
             // 出所 FS は 1 つ（複数 FS を可逆にしないための二重ガード。#1757）。
             clean: true,
             overwrote: false,
@@ -2384,6 +2386,7 @@ mod tests {
             items: Vec::new(),
             deleted_paths: deleted.iter().map(PathBuf::from).collect(),
             acl_snapshots: Vec::new(),
+            descended_placements: std::collections::HashMap::new(),
             clean: true,
             overwrote: false,
             move_source_retained: false,
@@ -2593,6 +2596,7 @@ mod tests {
             changed_any: true,
             deleted_paths: Vec::new(),
             acl_snapshots: Vec::new(),
+            descended_placements: std::collections::HashMap::new(),
         };
 
         assert!(s.apply_completion(id, false, Some(info), Vec::new()));
@@ -2640,6 +2644,7 @@ mod tests {
             changed_any: true,
             deleted_paths: Vec::new(),
             acl_snapshots: Vec::new(),
+            descended_placements: std::collections::HashMap::new(),
         };
 
         assert!(s.apply_completion(id, false, Some(info), Vec::new()));
@@ -2727,6 +2732,7 @@ mod tests {
             changed_any: false,
             deleted_paths: Vec::new(),
             acl_snapshots: Vec::new(),
+            descended_placements: std::collections::HashMap::new(),
         };
 
         assert!(s.apply_completion(id, false, Some(info), Vec::new()));
@@ -2785,6 +2791,7 @@ mod tests {
             changed_any: false,
             deleted_paths: Vec::new(),
             acl_snapshots: Vec::new(),
+            descended_placements: std::collections::HashMap::new(),
         };
 
         s.apply_completion(id, true, Some(fresh), Vec::new());
@@ -2828,6 +2835,7 @@ mod tests {
             changed_any: false,
             deleted_paths: Vec::new(),
             acl_snapshots: Vec::new(),
+            descended_placements: std::collections::HashMap::new(),
         };
 
         s.apply_completion(id, true, Some(info), Vec::new());
@@ -2939,6 +2947,7 @@ mod tests {
             // 恒久削除で「何かは消えたが、どれとは言えない」形（同一性を名指しできない）。
             deleted_paths: Vec::new(),
             acl_snapshots: Vec::new(),
+            descended_placements: std::collections::HashMap::new(),
         };
 
         // 1 件も消えていない失敗は積まない（実変更が無い）。
@@ -3010,6 +3019,7 @@ mod tests {
                 changed_any: false,
                 deleted_paths: Vec::new(),
                 acl_snapshots: Vec::new(),
+                descended_placements: std::collections::HashMap::new(),
             }),
         );
 
@@ -3082,6 +3092,7 @@ mod tests {
             changed_any: restored_any,
             deleted_paths: Vec::new(),
             acl_snapshots: Vec::new(),
+            descended_placements: std::collections::HashMap::new(),
         }
     }
 
@@ -3260,6 +3271,7 @@ mod tests {
             changed_any: false,
             deleted_paths: Vec::new(),
             acl_snapshots: Vec::new(),
+            descended_placements: std::collections::HashMap::new(),
         }
     }
 
@@ -4041,6 +4053,7 @@ mod tests {
             changed_any: false,
             deleted_paths: Vec::new(),
             acl_snapshots: Vec::new(),
+            descended_placements: std::collections::HashMap::new(),
         }
     }
 
@@ -4160,6 +4173,7 @@ mod tests {
             changed_any: false,
             deleted_paths: Vec::new(),
             acl_snapshots: Vec::new(),
+            descended_placements: std::collections::HashMap::new(),
         };
         let pt = PendingTransfer {
             is_move: true,
@@ -4343,6 +4357,7 @@ mod tests {
             changed_any: false,
             deleted_paths: Vec::new(),
             acl_snapshots: Vec::new(),
+            descended_placements: std::collections::HashMap::new(),
             ..clean_info()
         };
         assert!(build_partial_transfer_record(pending_copy(&fs, true), Some(info)).is_none());
@@ -4625,6 +4640,7 @@ mod tests {
             changed_any: false,
             deleted_paths: Vec::new(),
             acl_snapshots: Vec::new(),
+            descended_placements: std::collections::HashMap::new(),
         };
         let record =
             build_duplicate_record(pending, Some(undo_info)).expect("実績があれば記録する");
@@ -5170,6 +5186,7 @@ mod tests {
             changed_any: false,
             deleted_paths: Vec::new(),
             acl_snapshots: Vec::new(),
+            descended_placements: std::collections::HashMap::new(),
         }
     }
 
@@ -5317,6 +5334,7 @@ mod tests {
             changed_any: false,
             deleted_paths: Vec::new(),
             acl_snapshots: Vec::new(),
+            descended_placements: std::collections::HashMap::new(),
         }
     }
 
@@ -5365,6 +5383,7 @@ mod tests {
                 changed_any: false,
                 deleted_paths: Vec::new(),
                 acl_snapshots: Vec::new(),
+                descended_placements: std::collections::HashMap::new(),
             }),
         );
         match &rec {
