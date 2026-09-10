@@ -1085,6 +1085,28 @@ fn descended_backward(
     Some(backward)
 }
 
+/// copy の記録が持つ**前向きの配置**を決める（#2033）。
+///
+/// 降下集約（#1984）を含む copy でも Redo は配置を要る——投入時の
+/// [`PendingTransfer::placements`] のキーは**展開前のフォルダー**なので、展開後のファイルでは
+/// 引けずに Redo だけが宛先直下へ元の名前で落ちる（別フォルダーの同名ファイルが 1 つの宛先で
+/// 衝突する＝この機能が防ぐはずのもの）。move 側は #2030 が直したが、copy 側はそのままだった。
+///
+/// **導けなくても記録は落とさない**（move との違い）。copy の Undo は生成物をごみ箱送りする
+/// だけで戻し先を要さないので、失われるのは Redo の配置だけ——そこで `Opaque` へ倒すと、
+/// 取り消せるはずのコピーまで履歴から消える。
+fn copy_placements(
+    descended: bool,
+    forward: ItemPlacements,
+    items: &[(PathBuf, PathBuf)],
+    placements: &HashMap<PathBuf, DescendedPlacement>,
+) -> ItemPlacements {
+    if !descended {
+        return forward;
+    }
+    descended_forward(items, placements).unwrap_or(forward)
+}
+
 /// move の記録が持つ 2 つの配置（前向き / 戻し先）を決める（#2030 / #2033）。**どちらか片方でも
 /// 導けなければ `None`** で、呼び出し側はそれを非可逆へ倒す。
 ///
@@ -1177,12 +1199,14 @@ fn build_transfer_record(
         if !same_fs || pt.dest_fs.as_shell_actionable().is_none() {
             return opaque;
         }
+        let placements =
+            copy_placements(pt.descended, pt.placements, &items, &descended_placements);
         OperationRecord::Copy {
             src_fs,
             dest_fs: pt.dest_fs,
             dest_dir: pt.dest_dir,
             items,
-            placements: pt.placements,
+            placements,
         }
     }
 }
@@ -1245,12 +1269,14 @@ fn build_partial_transfer_record(
         if !same_fs || pt.dest_fs.as_shell_actionable().is_none() {
             return None;
         }
+        let placements =
+            copy_placements(pt.descended, pt.placements, &items, &descended_placements);
         Some(OperationRecord::Copy {
             src_fs,
             dest_fs: pt.dest_fs,
             dest_dir: pt.dest_dir,
             items,
-            placements: pt.placements,
+            placements,
         })
     }
 }
@@ -3655,6 +3681,63 @@ mod tests {
                 .contains_key(std::path::Path::new("C:\\proj\\img")),
             "展開前のフォルダーを指す投入時の値は残さない"
         );
+    }
+
+    /// 降下集約を含む **copy** も、Redo のために前向きの配置を実績から導き直す（#2033）。
+    ///
+    /// copy の Undo は生成物をごみ箱送りするので戻し先は要らないが、**Redo は要る**——投入時の
+    /// 配置は展開前のフォルダーを指しているので、展開後のファイルでは引けない。落ちる条件:
+    /// move 側だけ直して copy を忘れる——Redo だけが畳んだ名前を失って宛先直下へ元の名前で
+    /// 落ち、別フォルダーの同名ファイルが 1 つの宛先で衝突する。
+    #[test]
+    fn a_descending_copy_rewrites_its_forward_placement_for_redo() {
+        let fs = local_fs();
+        let pt = PendingTransfer {
+            is_move: false,
+            ..descending_move(&fs)
+        };
+        let OperationRecord::Copy { placements, .. } =
+            build_transfer_record(pt, Some(descended_info()))
+        else {
+            panic!("同一 FS のごみ箱能力ありなので Copy レコードになる");
+        };
+        assert_eq!(
+            placements
+                .dest_names
+                .get(std::path::Path::new("C:\\proj\\img\\a\\x.png")),
+            Some(&"img_a_x.png".to_string()),
+            "Redo は展開後のファイルを畳んだ名前で運び直す"
+        );
+        assert!(
+            !placements
+                .dest_names
+                .contains_key(std::path::Path::new("C:\\proj\\img")),
+            "展開前のフォルダーを指す投入時の値は残さない"
+        );
+    }
+
+    /// 配置を導けない降下 copy は、**記録ごと落とさずに**投入時の値へ倒す（#2033）。
+    ///
+    /// copy の Undo は宛先をごみ箱送りするだけなので戻し先を要さない。落ちる条件: move と
+    /// 同じ規則で `Opaque` にする——取り消せるはずのコピーが履歴から消え、直後の `Z` が
+    /// 一つ前の無関係な操作を取り消す。
+    #[test]
+    fn a_descending_copy_without_recorded_placements_is_still_undoable() {
+        let fs = local_fs();
+        let pt = PendingTransfer {
+            is_move: false,
+            ..descending_move(&fs)
+        };
+        let info = TransferUndoInfo {
+            descended_placements: HashMap::new(),
+            ..descended_info()
+        };
+        let rec = build_transfer_record(pt, Some(info));
+        assert!(
+            matches!(rec, OperationRecord::Copy { .. }),
+            "配置を導けなくても copy は可逆のまま"
+        );
+        assert!(rec.is_undoable());
     }
 
     /// **パーセントエンコード済みの綴りを持つ FS でも戻せる**（#2033。本 Issue の主題）。
