@@ -297,7 +297,7 @@ fn the_bars_toggle_independently() {
 
 /// ヘッダー帯の高さがツールバーの表示状態へ追随する（#1505）。
 ///
-/// `WindowState::header_band_height` は帯を読む 4 か所（レイアウト・親 `WM_PAINT` の帯スキップ・
+/// `WindowState::header_band_height` は帯を読む 4 か所（レイアウト・親 `WM_PAINT` の帯クリア・
 /// Mica の延長量・`apply_header_backdrop`）が共有する唯一の入口。ここが `show_toolbar` を
 /// 渡し忘れて `true` 決め打ちになっても、`constants` 側の単体テストは緑のまま通る。
 #[test]

@@ -25,7 +25,7 @@ pub struct LayoutState {
     pub show_status_bar: bool,
     pub last_focused_pane: FocusedPane,
     /// ヘッダー帯へ Mica を延長できているか（#822）。`apply_window_frame_attributes` が
-    /// システムバックドロップの受理可否から決め、親 WM_PAINT の帯スキップと子 renderer の
+    /// システムバックドロップの受理可否から決め、親 WM_PAINT の帯クリアと子 renderer の
     /// グラス描画切替に使う。非対応 OS では false のまま＝従来の不透明帯。
     pub header_mica_active: bool,
     /// プレビューペイン（#795）の表示状態。既定 OFF。`IDM_VIEW_PREVIEW` でトグルする。

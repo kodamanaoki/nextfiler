@@ -172,7 +172,7 @@ Windows の EDIT 既定は Ctrl+Backspace を単語削除にしないため、`d
 
 延長フレームのグラス面では、システム COMBOBOX が GDI で描く箇所がアルファ 0 のまま残り退色します。親（`WS_CLIPCHILDREN`）が子コンボ矩形をクリップするため背後に不透明バックプレートを描けません。そこで**編集系モードの間だけヘッダー帯のフレーム延長を 0 に畳んで帯を不透明化**します（編集中は Mica を諦める）。
 
-- 実効値は `WindowState::header_mica_effective()`＝`header_mica_active && !omnibar_mode.uses_edit_control()`。フレーム延長量・親 WM_PAINT の帯スキップ・子（パンくず／コマンドバー／ドライブバー）の glass 描画切替をこの 1 箇所から導きます。
+- 実効値は `WindowState::header_mica_effective()`＝`header_mica_active && !omnibar_mode.uses_edit_control()`。フレーム延長量・親 WM_PAINT の帯クリア・子（パンくず／コマンドバー／ドライブバー）の glass 描画切替をこの 1 箇所から導きます。
 - 全モード遷移が通る `OmnibarController::set_mode` から `LayoutController::apply_header_backdrop` を呼び、編集の出入りでフレーム延長（0↔帯高さ）・子の glass 切替・帯再描画を一括適用します。ダーク／バックドロップ属性は変えないため軽く、ちらつきも生じません。
 - 非対応 OS（`header_mica_active == false`）では実効値が常に false のため延長 0・不透明のまま変化せず、従来表示を保ちます。
 
