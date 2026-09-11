@@ -341,7 +341,8 @@ impl FileOperationController {
 
     /// 表示中の進捗ダイアログがあれば、現在の残り件数に合わせて操作ラベルを再構成する。
     ///
-    /// Exclusive キューへのジョブ投入時・他ジョブ完了時に呼び、残り件数の表示を最新化する。
+    /// ジョブ投入時（レーンを問わず）・他ジョブ完了時に呼び、残り件数の表示を最新化する。
+    /// 件数そのものは `JobManager` の registry から引く（[`Self::queued_exclusive_count`]）。
     pub(super) fn refresh_active_dialog_label(state: &WindowState) {
         if let Some(job_id) = state.ui.progress_dialog_job
             && let Some(dialog) = &state.ui.progress_dialog
@@ -590,8 +591,14 @@ impl FileOperationController {
 
     /// ダイアログに表示する操作ラベルを組み立てる。
     ///
-    /// 投入時に保存した操作ラベルへ、Exclusive キューに溜まっている残りジョブ数を付記する
-    /// （`進捗の集約` の最小実装）。残り件数 = 処理中ジョブ数 - 1（表示中の自ジョブ）。
+    /// 投入時に保存した操作ラベルへ、Exclusive レーンで順番待ちしているジョブ数を付記する
+    /// （`進捗の集約` の最小実装）。件数は `JobManager::list_jobs()`（#2018）から
+    /// [`Self::queued_exclusive_count`] で引く。
+    ///
+    /// **`processing_tasks_count` は使わない**（#2022）。あれはステータスバーの「処理中 N 件」の
+    /// 材料で、レーンも状態も区別せずに数える——`processing_tasks_count - 1` を「残り」に
+    /// すると、コピー中に始めた検証（`HASH_FILES`、Concurrent レーンで既に走っている）まで
+    /// 「（残り 1 件）」として出ていた。
     fn build_operation_label(
         state: &WindowState,
         job_id: crate::application::job_manager::JobId,
@@ -602,7 +609,12 @@ impl FileOperationController {
             .get(&job_id)
             .map(|label| label.operation.clone())
             .unwrap_or_default();
-        let remaining = state.ui.processing_tasks_count.saturating_sub(1);
+        let remaining = state
+            .services
+            .job_manager
+            .as_ref()
+            .map(|jm| Self::queued_exclusive_count(&jm.list_jobs()))
+            .unwrap_or(0);
         if remaining > 0 {
             format!(
                 "{}{}",
@@ -612,6 +624,27 @@ impl FileOperationController {
         } else {
             base
         }
+    }
+
+    /// 進捗ダイアログの「残り N 件」に数えるジョブ＝**Exclusive レーンで順番待ちしている**
+    /// もの（#2022）。
+    ///
+    /// `status == Queued` だけで絞ってはいけない。`submit()` は Concurrent ジョブも `Queued`
+    /// で registry に入れ、spawn したスレッドが `run_job` に入ってから `Running` にする。
+    /// 一方、投入直後の `record_job_submission` → `refresh_active_dialog_label` は `submit()` と
+    /// 同期で走るので、その瞬間の Concurrent ジョブはまず `Queued` に見える——そしてラベルは
+    /// 次の投入か完了まで更新されない。レーンを見ないと「（残り 1 件）」が検証の終わりまで
+    /// 出続け、Issue の再現手順がそのまま再発する。
+    ///
+    /// 中止を頼んだ待機ジョブ（`cancel_requested`）は数える。ワーカーが取り出すまでキューに
+    /// 居るのは変わらないので、「溜まっている」という意味では他の待機ジョブと同じ。
+    pub(super) fn queued_exclusive_count(
+        jobs: &[crate::application::job_manager::JobDescriptor],
+    ) -> usize {
+        use crate::application::job_manager::{JobLane, JobStatus};
+        jobs.iter()
+            .filter(|job| job.lane == JobLane::Exclusive && job.status == JobStatus::Queued)
+            .count()
     }
 }
 
@@ -4968,6 +5001,114 @@ mod tests {
             label,
             crate::fl!("progress-operation-copy"),
             "残り件数が無ければ動詞そのものになる"
+        );
+    }
+
+    // ================================================================
+    // 「残り N 件」は Exclusive レーンの順番待ちだけを数える（#2022）
+    // ================================================================
+
+    fn descriptor(
+        raw_id: u64,
+        lane: crate::application::job_manager::JobLane,
+        status: crate::application::job_manager::JobStatus,
+    ) -> crate::application::job_manager::JobDescriptor {
+        crate::application::job_manager::JobDescriptor {
+            id: crate::application::job_manager::JobId::from_raw(raw_id),
+            status,
+            lane,
+            op_type: crate::application::job_manager::file_op::COPY_ITEMS,
+            submitted_at: std::time::SystemTime::UNIX_EPOCH,
+            cancel_requested: false,
+        }
+    }
+
+    /// Issue の再現そのもの: コピー（Exclusive・実行中）の最中に始めた検証（Concurrent・
+    /// 実行中）は順番待ちではないので「残り」に入らない。
+    ///
+    /// **落ちる条件**: レーンを見ずに「自分以外の未完了ジョブ」を数える実装
+    /// （旧 `processing_tasks_count - 1` と同じ間違い）。
+    #[test]
+    fn queued_exclusive_count_ignores_running_concurrent_jobs() {
+        use crate::application::job_manager::{JobLane, JobStatus};
+        let jobs = vec![
+            descriptor(1, JobLane::Exclusive, JobStatus::Running),
+            descriptor(2, JobLane::Concurrent, JobStatus::Running),
+        ];
+        assert_eq!(
+            FileOperationController::queued_exclusive_count(&jobs),
+            0,
+            "並行して走っている検証は順番待ちではない"
+        );
+    }
+
+    /// 投入直後のスナップショット: `submit()` は Concurrent ジョブも `Queued` で registry に
+    /// 入れ、spawn したスレッドが走り出してから `Running` にする。ラベルの更新はその
+    /// `submit()` と同期で走るので、この瞬間の記述子で数えても Concurrent は入ってはいけない。
+    ///
+    /// **落ちる条件**: `status == Queued` だけで絞る実装。投入の瞬間に「（残り 1 件）」が付き、
+    /// 次の投入か完了まで消えない。
+    #[test]
+    fn queued_exclusive_count_ignores_a_concurrent_job_still_marked_queued() {
+        use crate::application::job_manager::{JobLane, JobStatus};
+        let jobs = vec![
+            descriptor(1, JobLane::Exclusive, JobStatus::Running),
+            descriptor(2, JobLane::Concurrent, JobStatus::Queued),
+        ];
+        assert_eq!(
+            FileOperationController::queued_exclusive_count(&jobs),
+            0,
+            "Concurrent は `Queued` に見える瞬間があっても順番待ちではない"
+        );
+    }
+
+    /// 対照: Exclusive レーンで実際に順番待ちしているジョブは全部数える（表示中の自ジョブは
+    /// `Running` なので自然に除かれる）。
+    ///
+    /// **落ちる条件**: 絞り込みが強すぎて本物の待ち行列まで落とす実装、または自ジョブを
+    /// 引き算し直して 1 少なく出す実装。
+    #[test]
+    fn queued_exclusive_count_counts_exclusive_jobs_waiting_in_line() {
+        use crate::application::job_manager::{JobLane, JobStatus};
+        let jobs = vec![
+            descriptor(1, JobLane::Exclusive, JobStatus::Running),
+            descriptor(2, JobLane::Exclusive, JobStatus::Queued),
+            descriptor(3, JobLane::Exclusive, JobStatus::Queued),
+            descriptor(4, JobLane::Concurrent, JobStatus::Running),
+        ];
+        assert_eq!(
+            FileOperationController::queued_exclusive_count(&jobs),
+            2,
+            "順番待ちの 2 件だけ。実行中の自ジョブと並行ジョブは入らない"
+        );
+    }
+
+    /// 残り件数の出所は `JobManager` の registry であって `processing_tasks_count` ではない。
+    /// registry が空（ジョブ 0 件）なら、処理中カウントが幾つでもサフィックスは付かない。
+    ///
+    /// **落ちる条件**: `processing_tasks_count - 1` を残す（または併用する）実装。
+    /// 処理中 3 件なら「（残り 2 件）」が付いて赤くなる。
+    #[test]
+    fn the_remaining_count_comes_from_the_job_manager_not_the_processing_count() {
+        let (mut state, _dialog, _fs) = setup_test_state();
+        state.services.job_manager = Some(crate::application::job_manager::JobManager::new(
+            state.services.file_operation_notifier.clone(),
+        ));
+        let job_id = crate::application::job_manager::JobId::from_raw(1);
+        state.ui.pending_op_labels.insert(
+            job_id,
+            crate::presentation::windows::window_state::OpLabel::new(crate::fl!(
+                "progress-operation-copy"
+            )),
+        );
+        state.ui.processing_tasks_count = 3;
+
+        let label = FileOperationController::build_operation_label(&state, job_id);
+
+        assert_eq!(
+            label,
+            crate::fl!("progress-operation-copy"),
+            "registry に待機ジョブが無ければ、処理中カウントが幾つでも残り件数は付かない"
         );
     }
 }
