@@ -115,6 +115,10 @@ pub struct PipeServer {
 
 // SAFETY: HANDLE はカーネルオブジェクトへの参照で、生成スレッドと受信スレッドで同時使用しない
 // （move して受信スレッドが専有する）ため、スレッド間の move は安全。
+//
+// 要求元: `main.rs` の `std::thread::spawn(move || ipc_server.serve(…))`——受信ループを
+// 背景スレッドへ move する。`HANDLE` は `*mut c_void` を包むので自動では `Send` にならない。
+// `Sync` は要らない（共有せず move するだけ）。許可リストは `tests/unsafe_send_sync_test.rs`。
 unsafe impl Send for PipeServer {}
 
 impl PipeServer {

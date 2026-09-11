@@ -89,9 +89,6 @@ impl CapturingFileOperationNotifier {
     }
 }
 
-unsafe impl Send for CapturingFileOperationNotifier {}
-unsafe impl Sync for CapturingFileOperationNotifier {}
-
 impl FileOperationNotifier for CapturingFileOperationNotifier {
     fn notify_progress(&self, _job_id: JobId, info: ProgressInfo) {
         self.progress.lock().unwrap().push(info);

@@ -103,6 +103,11 @@ fn publish_arm_result(armed: &ArmState, ok: bool) {
 }
 
 /// 1 フォルダーの非再帰監視スレッドを保持するハンドル。`Drop` で確実に停止する。
+///
+/// `Send` / `Sync` は**自動導出**に任せる（#2044）。`stop_event` を `HANDLE` でなく `isize` で
+/// 持つのはそのためで、`SetEvent` はスレッド安全、スレッドはハンドルの所有権を受け取って内部で
+/// 完結して解放する。`unsafe impl` を書かないことで、`Send` でないフィールドを足したときに
+/// `DirectoryWatch: Send` の impl 地点で診断が出る。
 pub struct DirectoryWatcher {
     /// ワーカースレッドへ停止を伝える手動リセットイベント（生ハンドルを `isize` で保持）。
     stop_event: isize,
@@ -110,11 +115,6 @@ pub struct DirectoryWatcher {
     /// ワーカーが監視要求を発行し終えたか（[`DirectoryWatch::wait_until_armed`] の観測点, #1155）。
     armed: ArmState,
 }
-
-// SAFETY: 保持する `stop_event` は OS のイベントハンドルを表す `isize` 値で、`SetEvent` は
-// スレッド安全。スレッドは生成時にハンドルの所有権を受け取り、内部で完結して解放する。
-unsafe impl Send for DirectoryWatcher {}
-unsafe impl Sync for DirectoryWatcher {}
 
 // 稼働ハンドルとしてケイパビリティ抽象へ接続する（#693）。停止処理は `Drop` が担う。
 impl DirectoryWatch for DirectoryWatcher {

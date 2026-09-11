@@ -36,6 +36,9 @@ struct GdiThumbBitmap(HBITMAP);
 // SAFETY: `HBITMAP` は GDI のプロセスグローバルなハンドルで、生成スレッドに束縛されない。
 // 所有権は本ラッパで一意化されており（Clone 不可・move のみ）、別スレッドでの `DeleteObject`
 // も安全。ワーカースレッドで生成し UI スレッドの LRU キャッシュへ move するために `Send` にする。
+//
+// 要求元: `ThumbBitmap: Send`（`src/application/roles_updater.rs`）。`HBITMAP` は `*mut c_void`
+// を包むので自動では `Send` にならない。許可リストは `tests/unsafe_send_sync_test.rs`。
 unsafe impl Send for GdiThumbBitmap {}
 
 impl ThumbBitmap for GdiThumbBitmap {

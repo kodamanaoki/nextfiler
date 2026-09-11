@@ -35,14 +35,16 @@ pub struct CompletePayload {
     pub transfer_report: Option<TransferReport>,
 }
 
+/// ジョブスレッドからの通知を `post_app_message` で UI スレッドへ転送する通知先。
+///
+/// `Send` / `Sync` は**自動導出**に任せる（#2044）。`HWND` を `AtomicIsize` で持つのはそのため。
+/// `FileOperationNotifier: Send + Sync` の impl 地点が検査するので、`Send` でないフィールドを
+/// 足せばそこで診断が出る。
 pub struct FileOperationWindowsNotifier {
     hwnd: AtomicIsize,
     /// 進捗通知のスロットリング用に、ジョブごとの最終送信時刻を保持する。
     last_update_time: std::sync::Mutex<HashMap<JobId, std::time::Instant>>,
 }
-
-unsafe impl Send for FileOperationWindowsNotifier {}
-unsafe impl Sync for FileOperationWindowsNotifier {}
 
 impl FileOperationWindowsNotifier {
     pub fn new(hwnd: HWND) -> Self {
