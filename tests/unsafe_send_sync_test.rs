@@ -210,40 +210,88 @@ impl ImplVisitor<'_> {
                     j += 1;
                 }
             }
-            // トレイトのパス（`::` 区切り）。`for` の手前の最後の識別子がトレイト名。
-            // 途中に `$` があればメタ変数（`$tr:path`）で、展開するまで何のトレイトか
-            // 分からない——**保守的に拾う**（PR#2047 レビュー再確認。定義と呼び出しは別々の
-            // トークン列で、`make_auto!(Send, Foo)` と結び付けられない）。トレイト名は
-            // トークンの綴りのまま（`$tr`）で残すので、許可リストとは一致せず必ず落ちる。
-            let mut trait_name: Option<String> = None;
-            let mut trait_tokens = String::new();
-            let mut is_metavar = false;
+            // トレイトのパス（`::` 区切り、末尾に `<…>` の引数が付きうる）。トレイトの
+            // **同一性を担うのは最後のパスセグメント**で、それだけを見る：
+            // - 識別子なら `Send` / `Sync` のときだけ拾う。
+            // - `$tr` のようなメタ変数なら、展開するまで何のトレイトか分からないので
+            //   **保守的に拾う**（PR#2047 レビュー再確認。定義と呼び出し `make_auto!(Send, Foo)`
+            //   は別々のトークン列で結び付けられない）。綴りのまま残すので許可リストと一致せず
+            //   必ず落ちる。
+            // - 途中のセグメント（`$crate::MyTrait` の `$crate`）や引数の中（`MyTrait<$arg>`）の
+            //   `$` は同一性に関わらないので見ない——ここで弾くと無関係な正当なマクロを
+            //   禁止してしまう（同レビュー再確認 ×5）。
+            #[derive(PartialEq)]
+            enum Segment {
+                Literal(String),
+                Metavar(String),
+            }
+            let mut last: Option<Segment> = None;
             while j < trees.len() {
                 match &trees[j] {
                     TokenTree::Ident(id) if id == "for" => break,
-                    TokenTree::Ident(id) => trait_name = Some(id.to_string()),
-                    TokenTree::Punct(p) if p.as_char() == '$' => is_metavar = true,
-                    // `for` 無しで本体に達した＝固有 impl。ただし `$(…)*` の繰り返しは
-                    // メタ変数の一部なので、綴りに含めて読み進める。
-                    TokenTree::Group(g)
-                        if !(is_metavar && g.delimiter() == Delimiter::Parenthesis) =>
-                    {
-                        break;
+                    TokenTree::Ident(id) => last = Some(Segment::Literal(id.to_string())),
+                    TokenTree::Punct(p) if p.as_char() == '$' => {
+                        // `$name` か `$(…)*` の繰り返し。どちらも 1 セグメントとして読む。
+                        let mut spelling = String::from("$");
+                        match trees.get(j + 1) {
+                            Some(TokenTree::Ident(id)) => {
+                                spelling.push_str(&id.to_string());
+                                j += 1;
+                            }
+                            Some(TokenTree::Group(g))
+                                if g.delimiter() == Delimiter::Parenthesis =>
+                            {
+                                spelling.push_str(&g.to_string());
+                                j += 1;
+                                if let Some(TokenTree::Punct(rep)) = trees.get(j + 1)
+                                    && matches!(rep.as_char(), '*' | '+' | '?')
+                                {
+                                    spelling.push(rep.as_char());
+                                    j += 1;
+                                }
+                            }
+                            _ => {}
+                        }
+                        last = Some(Segment::Metavar(spelling));
                     }
+                    // トレイトの引数 `<…>` は同一性に関わらないので読み飛ばす。
+                    TokenTree::Punct(p) if p.as_char() == '<' => {
+                        let mut depth = 0usize;
+                        while j < trees.len() {
+                            match punct(trees.get(j)) {
+                                Some(('<', _)) => depth += 1,
+                                Some(('>', _)) => {
+                                    let arrow = j > 0
+                                        && punct(trees.get(j - 1)).is_some_and(|(c, sp)| {
+                                            (c == '-' || c == '=') && sp == Spacing::Joint
+                                        });
+                                    if !arrow {
+                                        depth -= 1;
+                                        if depth == 0 {
+                                            break;
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                            j += 1;
+                        }
+                    }
+                    // `for` 無しで本体に達した＝固有 impl（または `for` ごとメタ変数に包まれた形）。
+                    TokenTree::Group(_) => break,
                     _ => {}
                 }
-                trait_tokens.push_str(&trees[j].to_string());
                 j += 1;
             }
             let has_for = is_ident(trees.get(j), "for");
-            // メタ変数なら `for` が見えなくても拾う（`unsafe impl $($rest)* {}` のように
-            // `for` ごとメタ変数に包まれる形も、展開しないと何か分からないのは同じ）。
-            let trait_name = if is_metavar {
-                Some(trait_tokens)
-            } else if has_for {
-                trait_name.filter(|t| t == "Send" || t == "Sync")
-            } else {
-                None
+            let trait_name = match last {
+                // メタ変数なら `for` が見えなくても拾う（`unsafe impl $($rest)* {}` のように
+                // `for` ごと包まれる形も、展開しないと何か分からないのは同じ）。
+                Some(Segment::Metavar(spelling)) => Some(spelling),
+                Some(Segment::Literal(name)) if has_for && (name == "Send" || name == "Sync") => {
+                    Some(name)
+                }
+                _ => None,
             };
             if let Some(trait_name) = trait_name {
                 // 型は `for` の後ろから本体の `{…}` グループの手前まで。型引数の中の
@@ -458,6 +506,10 @@ fn every_unsafe_send_sync_impl_carries_a_safety_comment() {
 ///   なら、何のトレイトか展開しないと分からないので**保守的に拾う**（5 回目: 定義と呼び出し
 ///   `make_auto!(Send, A)` は別々のトークン列で結び付けられない）。トレイト名は綴りのまま
 ///   残るので許可リストとは一致せず、必ず落ちる。
+/// - ただし見るのは**トレイトの同一性を担う最後のパスセグメント**だけ。`MyUnsafeTrait<$arg>`
+///   の引数や `$crate::MyUnsafeTrait` の `$crate`、境界の中の `$crate` は同一性に関わらない
+///   ので拾わない（6 回目: 任意の `$` で弾くと無関係な正当なマクロを禁止してしまう）。
+///   `$crate::$tr` は最後がメタ変数なので拾う。
 /// - 行番号は `unsafe` トークンの行（直上の `SAFETY` コメント探索の起点）。
 #[test]
 fn the_scanner_sees_indented_impls_and_ignores_comments() {
@@ -517,6 +569,18 @@ macro_rules! make_auto {
     };
 }
 make_auto!(Send, A);
+trait MyUnsafeTrait<T> {}
+macro_rules! not_send {
+    ($arg:ty, $ty:ty) => {
+        unsafe impl MyUnsafeTrait<$arg> for $ty {}
+        unsafe impl $crate::MyUnsafeTrait<u8> for $ty {}
+        unsafe impl<T: $crate::Bound<{ 1 > 0 }>> MyUnsafeTrait<T> for $ty {}
+        impl $ty { fn inherent() {} }
+    };
+    ($tr:ident, $ty:ty) => {
+        unsafe impl $crate::$tr for $ty {}
+    };
+}
 ";
     let found = find_impls("x.rs", snippet);
     let got: Vec<(String, String, usize)> = found
@@ -547,6 +611,7 @@ make_auto!(Send, A);
             ),
             ("$tr".to_string(), "$ty（マクロ内）".to_string(), 49),
             ("$($ rest)*".to_string(), "（マクロ内）".to_string(), 52),
+            ("$tr".to_string(), "$ty（マクロ内）".to_string(), 65),
         ],
         "走査器の拾い方が変わっている: {found:#?}"
     );
