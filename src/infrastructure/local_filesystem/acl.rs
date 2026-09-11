@@ -39,7 +39,7 @@
 use crate::domain::acl::{AclAction, AclSnapshot};
 use crate::domain::error::AppError;
 use crate::domain::file_system::TransferDest;
-use crate::infrastructure::local_filesystem::transfer::match_key;
+use crate::infrastructure::local_filesystem::transfer::{index_by_key, match_key};
 use crate::infrastructure::win32_path;
 use std::path::{Path, PathBuf};
 use windows::Win32::Foundation::{ERROR_SUCCESS, HLOCAL, LocalFree};
@@ -92,6 +92,17 @@ pub(crate) fn adjust_transfer_acl(
     let mut snapshots = Vec::new();
     let mut failed: Vec<PathBuf> = Vec::new();
 
+    // `Restore` のときだけ、突き合わせる材料の索引を 1 回組んでおく（#2042）。`apply_one` の
+    // 呼び出し 1 回ごとに `snapshots` を `find` すると、突き合わせのたびに `match_key`
+    // （= `GetLongPathNameW` の syscall）を呼び直すことになる。
+    let restore_index = match action {
+        AclAction::Restore(snapshots) => Some(index_by_key(
+            snapshots.iter().map(|s| (s.path.as_path(), s)),
+            match_key,
+        )),
+        _ => None,
+    };
+
     for dest in dests {
         // 上書きした項目は対象外。既存オブジェクトに元からあった権限を、利用者の指示なく
         // 書き換えることになる（宛先を「この転送が作ったもの」と言えるのは上書きでない場合だけ）。
@@ -104,7 +115,7 @@ pub(crate) fn adjust_transfer_acl(
         if !is_adjustable_pair(&dest.src, &dest.dest) {
             continue;
         }
-        match apply_one(dest, action) {
+        match apply_one(dest, action, restore_index.as_ref()) {
             Ok(Some(snapshot)) => snapshots.push(snapshot),
             Ok(None) => {}
             Err(()) => failed.push(dest.dest.clone()),
@@ -121,7 +132,14 @@ pub(crate) fn adjust_transfer_acl(
 
 /// 1 項目を調整する。書き換えたら調整前のスナップショットを返し、**調整しても何も変わらない
 /// ときは書きに行かず `None`** を返す。
-fn apply_one(dest: &TransferDest, action: &AclAction) -> Result<Option<AclSnapshot>, ()> {
+///
+/// `restore_index` は `action` が `Restore` のときに `adjust_transfer_acl` が 1 回だけ組んだ
+/// 索引（#2042）。`Restore` 以外では `None`。
+fn apply_one(
+    dest: &TransferDest,
+    action: &AclAction,
+    restore_index: Option<&std::collections::HashMap<Vec<u16>, &AclSnapshot>>,
+) -> Result<Option<AclSnapshot>, ()> {
     match action {
         AclAction::SystemDefault => Ok(None),
         AclAction::PreserveFromSource => {
@@ -151,12 +169,12 @@ fn apply_one(dest: &TransferDest, action: &AclAction) -> Result<Option<AclSnapsh
             )?;
             Ok(Some(snapshot(dest, before)))
         }
-        AclAction::Restore(snapshots) => {
+        AclAction::Restore(_) => {
             // 書き戻す先は「戻し転送で着地したパス」。前向きのときに記録した出所パスと
             // 突き合わせ、**この戻し転送が実際に動かした項目にだけ**書き戻す。他人のパスを
-            // 拾わないためのガードで、突き合わない項目は黙って飛ばす。
-            let key = match_key(&dest.dest);
-            let Some(found) = snapshots.iter().find(|s| match_key(&s.path) == key) else {
+            // 拾わないためのガードで、突き合わない項目は黙って飛ばす。索引は
+            // `adjust_transfer_acl` 側で 1 回だけ組んである（#2042）。
+            let Some(found) = restore_index.and_then(|i| i.get(&match_key(&dest.dest))) else {
                 return Ok(None);
             };
             write_dacl(

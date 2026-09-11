@@ -73,6 +73,27 @@ pub(crate) fn match_key(path: &Path) -> Vec<u16> {
     key
 }
 
+/// `entries` を `key` でキー化した索引へ組む（#2042）。
+///
+/// もとは呼び出し側が intended n 件それぞれについて captured n 件を `find` しており、
+/// 比較のたびに `match_key`（= `GetLongPathNameW` のシステムコール）を呼んでいたため
+/// n²/2 回の syscall になっていた（実測: 2000 件のコピーで転送後だけに 286 秒）。
+/// ここで各パスを**1 度だけ**キー化して索引を組み、以降は `get` で引く。
+///
+/// 同じキーが 2 度来たら**先勝ち**（`entry().or_insert()`）——`find` と同じ意味を保つ。
+/// キーが同一なのは未対サロゲートだけが異なる複数項目のときで（#1563）、そこで 2 件目の
+/// 結果が返るように変えると Undo の宛先やごみ箱内パスの取り違えが起きる。
+pub(crate) fn index_by_key<'a, T>(
+    entries: impl IntoIterator<Item = (&'a Path, &'a T)>,
+    key: impl Fn(&Path) -> Vec<u16>,
+) -> std::collections::HashMap<Vec<u16>, &'a T> {
+    let mut index = std::collections::HashMap::new();
+    for (path, value) in entries {
+        index.entry(key(path)).or_insert(value);
+    }
+    index
+}
+
 /// 実行前にスナップショットするトップレベル項目 1 件の情報（#560）。
 struct IntendedItem {
     /// 元の src パス（`TransferDest.src` にそのまま使う）。
@@ -1139,35 +1160,44 @@ fn hresult_detail(hr: u32) -> String {
 /// キー化以外は純粋ロジック。
 ///
 /// 捕捉漏れの扱いは呼び出し側が決める（[`Uncaptured`]）。
+///
+/// 索引を 1 回組んでから引く（#2042）——[`build_outcomes_keyed`] を見よ。
 fn build_outcomes(
     intended: Vec<IntendedItem>,
     captured: &[(PathBuf, PathBuf)],
     uncaptured: Uncaptured,
 ) -> Vec<TransferDest> {
+    build_outcomes_keyed(intended, captured, uncaptured, match_key)
+}
+
+/// [`build_outcomes`] の本体。`key` を引数に取るのは、索引化が効いていることを
+/// キー化の呼び出し回数で数えるテストのため（#2042）。
+fn build_outcomes_keyed(
+    intended: Vec<IntendedItem>,
+    captured: &[(PathBuf, PathBuf)],
+    uncaptured: Uncaptured,
+    key: impl Fn(&Path) -> Vec<u16>,
+) -> Vec<TransferDest> {
+    let index = index_by_key(captured.iter().map(|(s, d)| (s.as_path(), d)), &key);
     intended
         .into_iter()
-        .filter_map(|item| {
-            match captured
-                .iter()
-                .find(|(csrc, _)| match_key(csrc) == item.src_key)
-            {
-                Some((_, actual_dest)) => {
-                    let overwrote = item.pre_existed && match_key(actual_dest) == item.dest_key;
-                    Some(TransferDest {
-                        src: item.src,
-                        dest: actual_dest.clone(),
-                        overwrote,
-                    })
-                }
-                None => match uncaptured {
-                    Uncaptured::AssumeTransferred => Some(TransferDest {
-                        src: item.src,
-                        dest: item.intended_dest,
-                        overwrote: true,
-                    }),
-                    Uncaptured::Drop => None,
-                },
+        .filter_map(|item| match index.get(&item.src_key) {
+            Some(actual_dest) => {
+                let overwrote = item.pre_existed && key(actual_dest) == item.dest_key;
+                Some(TransferDest {
+                    src: item.src,
+                    dest: (*actual_dest).clone(),
+                    overwrote,
+                })
             }
+            None => match uncaptured {
+                Uncaptured::AssumeTransferred => Some(TransferDest {
+                    src: item.src,
+                    dest: item.intended_dest,
+                    overwrote: true,
+                }),
+                Uncaptured::Drop => None,
+            },
         })
         .collect()
 }
@@ -1824,5 +1854,74 @@ mod tests {
         let out = build_outcomes(items, &captured, Uncaptured::AssumeTransferred);
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].dest, PathBuf::from("C:\\d\\dir"));
+    }
+
+    /// 同じキーが 2 度来たら**先勝ち**（`find` と同じ意味）。2 件目が返ると落ちる（#2042）。
+    ///
+    /// `match_key` は小文字化するので大文字小文字違いは同キーになる。
+    #[test]
+    fn index_by_key_keeps_the_first_entry_for_a_duplicate_key() {
+        let first = PathBuf::from("C:\\s\\a.txt");
+        let second = PathBuf::from("c:\\s\\A.TXT");
+        let first_value = 1;
+        let second_value = 2;
+        let entries = vec![
+            (first.as_path(), &first_value),
+            (second.as_path(), &second_value),
+        ];
+        let index = index_by_key(entries, match_key);
+        assert_eq!(index.len(), 1, "同じキーは 1 件にまとまること");
+        assert_eq!(
+            index.get(&match_key(&first)),
+            Some(&&first_value),
+            "先勝ちで 1 件目が残ること"
+        );
+    }
+
+    /// 索引を 1 回組んでから引くので、captured の各要素は**1 回だけ**キー化される
+    /// （#2042）。旧実装（intended n 件 × captured n 件の `find`）では 64·65/2 = 2080 回
+    /// キー化されるので、そちらのままだと `calls == 64` で落ちる。
+    #[test]
+    fn build_outcomes_keys_each_capture_once() {
+        let n = 64usize;
+        let items: Vec<IntendedItem> = (0..n)
+            .map(|i| {
+                intended(
+                    &format!("C:\\s\\f{i}.txt"),
+                    &format!("C:\\d\\f{i}.txt"),
+                    false,
+                )
+            })
+            .collect();
+        let captured: Vec<(PathBuf, PathBuf)> = (0..n)
+            .map(|i| {
+                (
+                    PathBuf::from(format!("C:\\s\\f{i}.txt")),
+                    PathBuf::from(format!("C:\\d\\f{i}.txt")),
+                )
+            })
+            .collect();
+
+        let calls = std::cell::Cell::new(0usize);
+        let counting_key = |p: &Path| {
+            calls.set(calls.get() + 1);
+            match_key(p)
+        };
+        let out = build_outcomes_keyed(
+            items,
+            &captured,
+            Uncaptured::AssumeTransferred,
+            counting_key,
+        );
+
+        assert_eq!(
+            calls.get(),
+            n,
+            "captured の各要素は 1 回だけキー化されること（n² にならない）"
+        );
+        assert_eq!(out.len(), n);
+        for (i, dest) in out.iter().enumerate() {
+            assert_eq!(dest.dest, PathBuf::from(format!("C:\\d\\f{i}.txt")));
+        }
     }
 }

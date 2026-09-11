@@ -425,25 +425,42 @@ impl DeleteReport {
 ///
 /// **ここが落とすのは「材料が無いもの」であって「消えなかったもの」ではない。** 材料が無くても
 /// 消えた事実は残るので、同一性のほうには載せる。
+///
+/// 索引を 1 回組んでから引く（#2042）——[`resolve_captured_keyed`] を見よ。
 fn resolve_captured(
     src_keys: &[(PathBuf, Vec<u16>)],
     captured: &[(PathBuf, PathBuf)],
     deleted_without_shell: &[PathBuf],
 ) -> (Vec<PathBuf>, Vec<crate::domain::file_system::TrashedItem>) {
-    use crate::domain::file_system::TrashedItem;
     use crate::infrastructure::local_filesystem::transfer::match_key;
+
+    resolve_captured_keyed(src_keys, captured, deleted_without_shell, match_key)
+}
+
+/// [`resolve_captured`] の本体。`key` を引数に取るのは、索引化が効いていることを
+/// キー化の呼び出し回数で数えるテストのため（#2042）。
+fn resolve_captured_keyed(
+    src_keys: &[(PathBuf, Vec<u16>)],
+    captured: &[(PathBuf, PathBuf)],
+    deleted_without_shell: &[PathBuf],
+    key: impl Fn(&Path) -> Vec<u16>,
+) -> (Vec<PathBuf>, Vec<crate::domain::file_system::TrashedItem>) {
+    use crate::domain::file_system::TrashedItem;
+    use crate::infrastructure::local_filesystem::transfer::index_by_key;
+
+    let index = index_by_key(captured.iter().map(|(s, d)| (s.as_path(), d)), key);
 
     let mut deleted = deleted_without_shell.to_vec();
     let mut trashed = Vec::new();
     for (src, key) in src_keys {
-        let Some((_, trash)) = captured.iter().find(|(csrc, _)| match_key(csrc) == *key) else {
+        let Some(trash) = index.get(key) else {
             continue;
         };
         deleted.push(src.clone());
         if !trash.as_os_str().is_empty() {
             trashed.push(TrashedItem {
                 src: src.clone(),
-                trash: trash.clone(),
+                trash: (*trash).clone(),
             });
         }
     }
@@ -994,5 +1011,45 @@ mod tests {
         );
         assert_eq!(trashed.len(), 1);
         assert_eq!(trashed[0].trash, PathBuf::from("C:\\$Recycle.Bin\\x\\$R1"));
+    }
+
+    /// 索引を 1 回組んでから引くので、captured の各要素は**1 回だけ**キー化される
+    /// （#2042）。旧実装（src_keys n 件 × captured n 件の `find`）では n² の呼び出しに
+    /// なるので、そちらのままだと `calls == 64` で落ちる。
+    #[test]
+    fn resolve_captured_keys_each_capture_once() {
+        use crate::infrastructure::local_filesystem::transfer::match_key;
+
+        let n = 64usize;
+        let src_keys: Vec<(PathBuf, Vec<u16>)> = (0..n)
+            .map(|i| {
+                let path = PathBuf::from(format!("C:\\a{i}.txt"));
+                let key = match_key(&path);
+                (path, key)
+            })
+            .collect();
+        let captured: Vec<(PathBuf, PathBuf)> = (0..n)
+            .map(|i| {
+                (
+                    PathBuf::from(format!("C:\\a{i}.txt")),
+                    PathBuf::from(format!("C:\\$Recycle.Bin\\x\\$R{i}.txt")),
+                )
+            })
+            .collect();
+
+        let calls = std::cell::Cell::new(0usize);
+        let counting_key = |p: &Path| {
+            calls.set(calls.get() + 1);
+            match_key(p)
+        };
+        let (deleted, trashed) = resolve_captured_keyed(&src_keys, &captured, &[], counting_key);
+
+        assert_eq!(
+            calls.get(),
+            n,
+            "captured の各要素は 1 回だけキー化されること（n² にならない）"
+        );
+        assert_eq!(deleted.len(), n);
+        assert_eq!(trashed.len(), n);
     }
 }
