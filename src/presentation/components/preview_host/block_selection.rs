@@ -112,7 +112,7 @@ pub fn char_boundaries(
 ) -> Vec<i32> {
     const TAB: u16 = 0x0009;
 
-    let mut boundaries = Vec::with_capacity(chars.len() + 1);
+    let mut boundaries: Vec<i32> = Vec::with_capacity(chars.len() + 1);
     boundaries.push(0);
     let mut x = 0i32;
     let mut i = 0usize;
@@ -137,13 +137,39 @@ pub fn char_boundaries(
             x = last;
         }
     }
+    // **サロゲート対の中間の境界は、対の右端へ揃える。** GDI が対の 2 WORD へどう幅を配るか
+    // （上位に全幅・下位に 0 か、両方に同じ累積か）は保証が無く、そのままだと単調性が崩れ
+    // うる。中間の境界は [`column_at`] が候補から外すので値そのものは選ばれないが、
+    // `fill` の計算と `partition_point` の前提（単調非減少）のために揃えておく。
+    for i in 0..chars.len().saturating_sub(1) {
+        if is_surrogate_pair_at(chars, i + 1) {
+            boundaries[i + 1] = boundaries[i + 2];
+        }
+    }
     boundaries
+}
+
+/// `chars[i - 1]` と `chars[i]` がサロゲート対（上位・下位）か。境界 `i` はその対の中間。
+fn is_surrogate_pair_at(chars: &[u16], i: usize) -> bool {
+    i >= 1
+        && i < chars.len()
+        && (0xD800..=0xDBFF).contains(&chars[i - 1])
+        && (0xDC00..=0xDFFF).contains(&chars[i])
+}
+
+/// 境界 `i` が選択の候補になれるか——サロゲート対の中間でなければよい。
+///
+/// 対の中間へ吸着させると、`block_text` が対の片方だけを切り出して U+FFFD になり、反転描画も
+/// 孤立サロゲートになる。候補は必ず Unicode スカラー値の境界に限る。
+fn is_selectable_boundary(chars: &[u16], i: usize) -> bool {
+    !is_surrogate_pair_at(chars, i)
 }
 
 /// `x` に最も近い境界の index（= 桁）。同距離なら小さい側。
 ///
-/// `boundaries` は単調非減少・長さ `>= 1` を前提とする。
-pub fn column_at(boundaries: &[i32], x: i32) -> usize {
+/// `boundaries` は単調非減少・長さ `chars.len() + 1` を前提とする。サロゲート対の中間
+/// （[`is_selectable_boundary`] が偽）は候補にしない——両隣の有効な境界のうち近い方を返す。
+pub fn column_at(boundaries: &[i32], chars: &[u16], x: i32) -> usize {
     if x <= boundaries[0] {
         return 0;
     }
@@ -154,8 +180,15 @@ pub fn column_at(boundaries: &[i32], x: i32) -> usize {
     // boundaries[idx] >= x となる最初の index（`boundaries[0] < x < boundaries[last]` は
     // 上のガードで保証済みなので idx は必ず 1..=last の範囲に収まる）。
     let idx = boundaries.partition_point(|&b| b < x);
-    let left = idx - 1;
-    let right = idx;
+    // 両隣から、選択できる境界まで外側へ歩く（0 と末尾は必ず選択できる）。
+    let mut left = idx - 1;
+    while !is_selectable_boundary(chars, left) {
+        left -= 1;
+    }
+    let mut right = idx;
+    while !is_selectable_boundary(chars, right) {
+        right += 1;
+    }
     let dist_left = x - boundaries[left];
     let dist_right = boundaries[right] - x;
     if dist_right < dist_left { right } else { left }
@@ -176,14 +209,14 @@ pub struct RowSpan {
 /// 守るため、行末より外側（空白）は x そのものを塗り、行末より内側はグリフ境界へ吸着させる。
 ///
 /// `x0`/`x1` の大小は問わない（呼び出し側が渡す順が逆でも `cols`/`fill` は入れ替わらない）。
-pub fn row_span(boundaries: &[i32], x0: i32, x1: i32) -> RowSpan {
+pub fn row_span(boundaries: &[i32], chars: &[u16], x0: i32, x1: i32) -> RowSpan {
     let (x0, x1) = if x0 <= x1 { (x0, x1) } else { (x1, x0) };
     let line_end = *boundaries
         .last()
         .expect("boundaries は長さ >= 1 を前提とする");
 
-    let col0 = column_at(boundaries, x0);
-    let col1 = column_at(boundaries, x1);
+    let col0 = column_at(boundaries, chars, x0);
+    let col1 = column_at(boundaries, chars, x1);
 
     let fill_left = if line_end <= x0 { x0 } else { boundaries[col0] };
     let mut fill_right = if line_end < x1 { x1 } else { boundaries[col1] };
@@ -236,11 +269,70 @@ mod tests {
     #[test]
     fn column_at_snaps_to_the_nearest_boundary() {
         let boundaries = [0, 8, 16];
-        assert_eq!(column_at(&boundaries, 3), 0);
-        assert_eq!(column_at(&boundaries, 5), 1);
-        assert_eq!(column_at(&boundaries, 4), 0, "同距離は小さい側");
-        assert_eq!(column_at(&boundaries, 100), 2);
-        assert_eq!(column_at(&boundaries, -5), 0);
+        let chars = utf16("ab");
+        assert_eq!(column_at(&boundaries, &chars, 3), 0);
+        assert_eq!(column_at(&boundaries, &chars, 5), 1);
+        assert_eq!(column_at(&boundaries, &chars, 4), 0, "同距離は小さい側");
+        assert_eq!(column_at(&boundaries, &chars, 100), 2);
+        assert_eq!(column_at(&boundaries, &chars, -5), 0);
+    }
+
+    /// **サロゲート対の中間は選ばない。** GDI が対の 2 WORD へどう幅を配っても（上位に全幅・
+    /// 下位に 0 でも、両方に同じ累積でも）、境界は対の右端へ揃い、吸着先は両隣の有効な境界になる。
+    /// 中間へ吸着すると `block_text` が対の片方だけを切り出して U+FFFD になる。
+    #[test]
+    fn a_surrogate_pair_is_never_split() {
+        let chars = utf16("a😀b"); // a, D83D, DE00, b
+        assert_eq!(chars.len(), 4);
+        // 上位に全幅・下位に 0（累積は 8, 24, 24, 32）。
+        let high_takes_all = |run: &[u16]| -> Vec<i32> {
+            let mut acc = 0;
+            run.iter()
+                .map(|&c| {
+                    acc += if (0xDC00..=0xDFFF).contains(&c) {
+                        0
+                    } else if c == 0xD83D {
+                        16
+                    } else {
+                        8
+                    };
+                    acc
+                })
+                .collect()
+        };
+        // 上位に 0・下位に全幅（累積は 8, 8, 24, 32）。
+        let low_takes_all = |run: &[u16]| -> Vec<i32> {
+            let mut acc = 0;
+            run.iter()
+                .map(|&c| {
+                    acc += if c == 0xD83D {
+                        0
+                    } else if (0xDC00..=0xDFFF).contains(&c) {
+                        16
+                    } else {
+                        8
+                    };
+                    acc
+                })
+                .collect()
+        };
+        for measure in [high_takes_all, low_takes_all] {
+            let boundaries = char_boundaries(&chars, 32, measure);
+            assert_eq!(boundaries, vec![0, 8, 24, 24, 32], "中間は対の右端へ揃う");
+            for x in 0..=40 {
+                let col = column_at(&boundaries, &chars, x);
+                assert_ne!(col, 2, "x={x} で対の中間（境界 2）へ吸着した");
+            }
+            // 対の左寄り（x=12）は左端、右寄り（x=20）は右端へ。
+            assert_eq!(column_at(&boundaries, &chars, 12), 1);
+            assert_eq!(column_at(&boundaries, &chars, 20), 3);
+            let span = row_span(&boundaries, &chars, 9, 23);
+            assert_eq!(span.cols, (1, 3), "絵文字はまるごと入る");
+            assert_eq!(
+                String::from_utf16_lossy(&chars[span.cols.0..span.cols.1]),
+                "😀"
+            );
+        }
     }
 
     #[test]
@@ -289,17 +381,17 @@ mod tests {
     #[test]
     fn row_span_keeps_the_rectangle_solid_on_short_lines() {
         let boundaries = [0, 8, 16];
-        let span = row_span(&boundaries, 40, 80);
+        let span = row_span(&boundaries, &utf16("ab"), 40, 80);
         assert_eq!(span.cols, (2, 2));
         assert_eq!(span.fill, (40, 80));
 
         let boundaries = [0, 8, 16, 24, 32, 40, 48];
-        let span = row_span(&boundaries, 11, 30);
+        let span = row_span(&boundaries, &utf16("abcdef"), 11, 30);
         assert_eq!(span.cols, (1, 4));
         assert_eq!(span.fill, (8, 32));
 
         let boundaries = [0, 8, 16, 24];
-        let span = row_span(&boundaries, 4, 60);
+        let span = row_span(&boundaries, &utf16("abc"), 4, 60);
         assert_eq!(span.cols, (0, 3));
         assert_eq!(span.fill, (0, 60));
     }
@@ -312,8 +404,9 @@ mod tests {
             (&[0, 8, 16, 24], 4, 60),
         ];
         for (boundaries, x0, x1) in cases {
+            let chars = vec![b'x' as u16; boundaries.len() - 1];
             for (a, b) in [(x0, x1), (x1, x0)] {
-                let span = row_span(boundaries, a, b);
+                let span = row_span(boundaries, &chars, a, b);
                 assert!(
                     span.fill.0 <= span.fill.1,
                     "fill が反転: {boundaries:?} x0={a} x1={b} -> {:?}",

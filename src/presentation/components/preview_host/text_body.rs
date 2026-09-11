@@ -46,9 +46,9 @@ use windows::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT, COLOR_WINDOW, CreateCompatibleBitmap,
     CreateCompatibleDC, CreateSolidBrush, DeleteDC, DeleteObject, ETO_CLIPPED, EndPaint,
     ExtTextOutW, FillRect, GetDC, GetSysColor, GetSysColorBrush, GetTextExtentExPointW,
-    GetTextMetricsW, HBRUSH, HDC, HFONT, HGDIOBJ, IntersectClipRect, InvalidateRect, PAINTSTRUCT,
-    ReleaseDC, SRCCOPY, ScreenToClient, SelectObject, SetBkMode, SetTextColor, TEXTMETRICW,
-    TRANSPARENT,
+    GetTextMetricsW, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ, IntersectClipRect, InvalidateRect,
+    PAINTSTRUCT, ReleaseDC, SRCCOPY, ScreenToClient, SelectObject, SetBkMode, SetTextColor,
+    SetViewportOrgEx, TEXTMETRICW, TRANSPARENT,
 };
 use windows::Win32::UI::Controls::{
     EM_GETFIRSTVISIBLELINE, EM_GETLINE, EM_GETLINECOUNT, EM_GETRECT, EM_GETSEL, EM_LINEINDEX,
@@ -60,12 +60,12 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, ES_AUTOVSCROLL, ES_MULTILINE, ES_NOHIDESEL, ES_READONLY, GetClientRect,
-    GetCursorPos, GetParent, HMENU, KillTimer, MoveWindow, PRF_CLIENT, SW_HIDE, SW_SHOW,
-    SendMessageW, SetTimer, SetWindowTextW, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE,
-    WM_CAPTURECHANGED, WM_CONTEXTMENU, WM_COPY, WM_CTLCOLORSTATIC, WM_GETFONT, WM_KEYDOWN,
-    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_PRINTCLIENT,
-    WM_SETFONT, WM_SETTEXT, WM_SIZE, WM_TIMER, WS_CHILD, WS_VSCROLL,
+    CreateWindowExW, ES_AUTOVSCROLL, ES_MULTILINE, ES_NOHIDESEL, ES_READONLY, GetCursorPos,
+    GetParent, HMENU, KillTimer, MoveWindow, PRF_CLIENT, SW_HIDE, SW_SHOW, SendMessageW, SetTimer,
+    SetWindowTextW, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CAPTURECHANGED, WM_CONTEXTMENU,
+    WM_COPY, WM_CTLCOLORSTATIC, WM_GETFONT, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_PRINTCLIENT, WM_SETFONT, WM_SETTEXT, WM_SIZE,
+    WM_TIMER, WS_CHILD, WS_VSCROLL,
 };
 use windows::core::{PCWSTR, w};
 
@@ -829,47 +829,38 @@ unsafe fn clear_block(hwnd: HWND, block: &RefCell<BlockState>) {
 /// から取る（読み取り専用の EDIT が送るのはこちら。モジュール doc 参照）。
 unsafe fn paint_buffered(hwnd: HWND, hdc: HDC, rc_paint: &RECT, selection: BlockSelection) {
     unsafe {
-        let mut client = RECT::default();
-        let _ = GetClientRect(hwnd, &mut client);
-        let width = (client.right - client.left).max(1);
-        let height = (client.bottom - client.top).max(1);
-        let memdc = CreateCompatibleDC(Some(hdc));
-        if memdc.is_invalid() {
-            // 作れなければ直描き（ちらつくが欠けはしない）。
-            erase_background(hwnd, hdc, rc_paint);
-            let _ = DefSubclassProc(
-                hwnd,
-                WM_PRINTCLIENT,
-                WPARAM(hdc.0 as usize),
-                LPARAM(PRF_CLIENT as isize),
-            );
-            paint_block(hwnd, hdc, selection);
+        // **バッファは更新矩形の大きさだけ。** クライアント全体ぶんを毎回確保すると、
+        // 高 DPI の大画面ではドラッグ中の paint ごとに数十 MiB になり、確保に失敗しやすい。
+        // 原点を更新矩形の左上へずらしておけば、EDIT も矩形の塗りもクライアント座標のまま
+        // 描ける。バッファが作れなければ直描きへ落とす（ちらつくが欠けはしない。
+        // `BeginPaint` 済みなので何も描かずに帰ると更新領域だけが検証され、本文が消える）。
+        let width = rc_paint.right - rc_paint.left;
+        let height = rc_paint.bottom - rc_paint.top;
+        if width <= 0 || height <= 0 {
             return;
         }
-        let bitmap = CreateCompatibleBitmap(hdc, width, height);
+        let memdc = CreateCompatibleDC(Some(hdc));
+        let bitmap = if memdc.is_invalid() {
+            HBITMAP::default()
+        } else {
+            CreateCompatibleBitmap(hdc, width, height)
+        };
+        if memdc.is_invalid() || bitmap.is_invalid() {
+            if !memdc.is_invalid() {
+                let _ = DeleteDC(memdc);
+            }
+            paint_direct(hwnd, hdc, selection, rc_paint);
+            return;
+        }
         let old = SelectObject(memdc, HGDIOBJ(bitmap.0));
-        // 描く範囲を更新矩形へ絞る（EDIT は全行を描こうとするので、クリップで切る）。
-        let _ = IntersectClipRect(
-            memdc,
-            rc_paint.left,
-            rc_paint.top,
-            rc_paint.right,
-            rc_paint.bottom,
-        );
-        erase_background(hwnd, memdc, rc_paint);
-        let _ = DefSubclassProc(
-            hwnd,
-            WM_PRINTCLIENT,
-            WPARAM(memdc.0 as usize),
-            LPARAM(PRF_CLIENT as isize),
-        );
-        paint_block(hwnd, memdc, selection);
+        let _ = SetViewportOrgEx(memdc, -rc_paint.left, -rc_paint.top, None);
+        paint_direct(hwnd, memdc, selection, rc_paint);
         let _ = BitBlt(
             hdc,
             rc_paint.left,
             rc_paint.top,
-            rc_paint.right - rc_paint.left,
-            rc_paint.bottom - rc_paint.top,
+            width,
+            height,
             Some(memdc),
             rc_paint.left,
             rc_paint.top,
@@ -878,6 +869,22 @@ unsafe fn paint_buffered(hwnd: HWND, hdc: HDC, rc_paint: &RECT, selection: Block
         SelectObject(memdc, old);
         let _ = DeleteObject(HGDIOBJ(bitmap.0));
         let _ = DeleteDC(memdc);
+    }
+}
+
+/// `rc` の範囲を `hdc` へ描く（地 → EDIT の本文 → 矩形の塗り）。バッファにも画面にも使う。
+unsafe fn paint_direct(hwnd: HWND, hdc: HDC, selection: BlockSelection, rc: &RECT) {
+    unsafe {
+        // 描く範囲を更新矩形へ絞る（EDIT は全行を描こうとするので、クリップで切る）。
+        let _ = IntersectClipRect(hdc, rc.left, rc.top, rc.right, rc.bottom);
+        erase_background(hwnd, hdc, rc);
+        let _ = DefSubclassProc(
+            hwnd,
+            WM_PRINTCLIENT,
+            WPARAM(hdc.0 as usize),
+            LPARAM(PRF_CLIENT as isize),
+        );
+        paint_block(hwnd, hdc, selection);
     }
 }
 
@@ -927,7 +934,7 @@ unsafe fn paint_block(hwnd: HWND, hdc: HDC, selection: BlockSelection) {
         for line in first..=last {
             let chars = line_text(hwnd, line);
             let boundaries = boundaries_on(hdc, &metrics, &chars);
-            let span = row_span(&boundaries, x0, x1);
+            let span = row_span(&boundaries, &chars, x0, x1);
             let y = metrics.line_top(line);
             let rc = RECT {
                 left: span.fill.0,
@@ -1000,7 +1007,7 @@ unsafe fn block_text(hwnd: HWND, selection: BlockSelection) -> String {
         for line in top..=bottom.min(metrics.line_count - 1) {
             let chars = line_text(hwnd, line);
             let boundaries = boundaries_on(hdc, &metrics, &chars);
-            let (a, b) = row_span(&boundaries, x0, x1).cols;
+            let (a, b) = row_span(&boundaries, &chars, x0, x1).cols;
             rows.push(chars[a.min(chars.len())..b.min(chars.len())].to_vec());
         }
         SelectObject(hdc, old_font);
@@ -1448,5 +1455,42 @@ mod tests {
             !body.block.borrow().dragging,
             "矩形と一緒にドラッグ状態も畳まれていない"
         );
+    }
+
+    /// **絵文字（サロゲート対）の行でも境界は EDIT と一致し、矩形は対をまたいで切らない。**
+    /// 対の中間（境界 2）は候補にならず、対の途中まで矩形を引いても `block_text` は絵文字を
+    /// まるごと返す（片方だけなら U+FFFD になる）。
+    #[test]
+    fn a_surrogate_pair_is_copied_whole() {
+        let fx = Fixture::with("a😀b");
+        let body = fx.body();
+        let hwnd = body.hwnd();
+        let metrics = unsafe { edit_metrics(hwnd) }.expect("寸法");
+        let chars = unsafe { line_text(hwnd, 0) };
+        assert_eq!(chars.len(), 4, "a + サロゲート対 + b");
+        let hdc = unsafe { GetDC(Some(hwnd)) };
+        let old = unsafe { SelectObject(hdc, HGDIOBJ(metrics.font.0)) };
+        let boundaries = unsafe { boundaries_on(hdc, &metrics, &chars) };
+        unsafe {
+            SelectObject(hdc, old);
+            ReleaseDC(Some(hwnd), hdc);
+        }
+        // 有効な境界（0, 1, 3）は EDIT の文字位置と一致する。
+        for i in [0usize, 1, 3] {
+            assert_eq!(boundaries[i], fx.pos_x(i), "桁 {i}: {boundaries:?}");
+        }
+        assert!(
+            boundaries[3] > boundaries[1],
+            "絵文字に幅が無い: {boundaries:?}"
+        );
+
+        // 絵文字の途中（左端から 1/4 と 3/4）まで引いても、切り出しは対をまたがない。
+        let quarter = (boundaries[3] - boundaries[1]) / 4;
+        let y = metrics.line_top(0) + metrics.line_height / 2;
+        body.begin_block_at(boundaries[1] + quarter, y);
+        body.extend_block_to(boundaries[3] - quarter, y);
+        let text = body.block_text().expect("矩形");
+        assert!(!text.contains('\u{FFFD}'), "対が割れた: {text:?}");
+        assert_eq!(text, "😀");
     }
 }
