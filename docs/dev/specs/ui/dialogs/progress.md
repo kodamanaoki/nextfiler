@@ -14,7 +14,7 @@
 | 対象ファイル数 >= 2 | 複数ファイル用ダイアログ | `MultiFileProgressDialog` |
 
 切り替えは `DialogService::create_progress_dialog(parent, total_items, job_id)` が担います。
-`job_id` はキャンセルボタン押下時に対象ジョブを特定するために保持されます。
+`job_id` はキャンセル（ボタン押下・タイトルバーの X）時に対象ジョブを特定するために保持されます。
 
 ファイル操作ジョブは JobManager の Exclusive レーンで直列実行されるため、進捗ダイアログは
 常に 1 つだけ表示されます。Exclusive キューに後続ジョブが溜まっている場合は、操作ラベルに
@@ -259,11 +259,23 @@ pub struct ProgressInfo {
 3. `FileOperationController::handle_file_op_cancel(JobId)` が `JobManager::request_cancel(JobId)` を呼び出し、当該ジョブのキャンセルトークンに `true` をセット
 4. バックグラウンドスレッドがトークンを確認して処理を中断
 
+**タイトルバーの X / Alt+F4 / システムメニューの「閉じる」も同じ意味です**（#2037）。これらは
+Win32 側で `WM_CLOSE` に畳まれ、`DialogHandler::on_close` が上の 1〜2 を行います。**ここでは窓を
+破棄しません**——閉じるのは §8 の完了通知だけで、中止が効くまでは「キャンセル処理中...」の窓が
+残ります（エクスプローラーの進捗ウィンドウと同じ意味。以前は既定の `on_close` が窓を壊すだけで、
+転送は見えないまま完走していました）。
+
+中止の合流点は 1 つ（`handle_file_op_cancel`）で、ジョブ一覧（#2019）の「中止」も同じところへ
+投函します。
+
 ---
 
 ## 8. クローズ
 
-操作完了（成功・失敗いずれも）時、`FileOperationController::handle_file_op_complete()` が呼び出され、`dialog.close()` によって `WM_CLOSE` を送信してダイアログを破棄します。
+操作完了（成功・失敗・キャンセルのいずれも）時、`FileOperationController::handle_file_op_complete()`
+が呼び出され、`dialog.close()` がダイアログを破棄します。`close()` は
+`DialogHelper::restore_parent_and_close`（`DestroyWindow`）を直接呼び、**`WM_CLOSE` は通しません**——
+`WM_CLOSE` は §7 の利用者の入口で、通すと完了のたびに中止を投函する形になります。
 
 ---
 
@@ -279,7 +291,7 @@ UI スレッド                       バックグラウンドスレッド (JobM
      │ ←── AppMessage::FileOpProgress ──────── │ (進捗更新)
      │        set_progress()                   │
      │                                         │
-     │ ──── AppMessage::FileOpCancel ────────→ │ (キャンセル要求)
+     │ ──── AppMessage::FileOpCancel ────────→ │ (キャンセル要求: ボタン / X / Alt+F4)
      │        handle_file_op_cancel()          │
      │                                         │
      │ ←── AppMessage::FileOpComplete ──────── │ (完了通知)

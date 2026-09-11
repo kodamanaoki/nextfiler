@@ -17,8 +17,8 @@ use windows::Win32::Graphics::Gdi::HFONT;
 use windows::Win32::UI::Controls::{PBM_SETPOS, PBM_SETRANGE32};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
-    SW_SHOW, SendMessageW, SetWindowTextW, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE,
-    WS_BORDER, WS_CAPTION, WS_CHILD, WS_POPUP, WS_SYSMENU, WS_VISIBLE,
+    SW_SHOW, SendMessageW, SetWindowTextW, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WS_BORDER,
+    WS_CAPTION, WS_CHILD, WS_POPUP, WS_SYSMENU, WS_VISIBLE,
 };
 use windows::core::{PCWSTR, w};
 
@@ -142,6 +142,14 @@ fn create_cancel_button(window: HWND, y_base: i32, dpi: u32) -> HWND {
         .unwrap_or_default()
 }
 
+/// 転送の中止を親へ投函し、項目テキストを「キャンセル処理中...」に替える。
+///
+/// **利用者が中止へ辿り着く入口は 2 つ**——「キャンセル」ボタン（`on_command`）と、タイトル
+/// バーの X / Alt+F4（`WM_CLOSE` → `on_close`, #2037）——で、どちらもここへ落ちる。窓はここでは
+/// 閉じない。閉じるのは完了通知を受けた `close_progress_dialog` → [`close`] だけで、中止が効いた
+/// かどうかは、その通知が来るまで「キャンセル処理中...」の窓が残ることで見える。
+///
+/// [`close`]: MultiFileProgressDialog::close
 fn handle_cancel_click(item_text: HWND, parent: HWND, job_id: JobId) {
     post_app_message(parent, AppMessage::FileOpCancel { job_id });
     unsafe {
@@ -292,6 +300,19 @@ impl DialogHandler for SingleFileDialogState {
         if id == CANCEL_BUTTON_ID {
             handle_cancel_click(self.item_text, self.parent, self.job_id);
         }
+        LRESULT(0)
+    }
+
+    /// タイトルバーの X / Alt+F4 は「キャンセル」ボタンと同じ意味にする（#2037）。
+    ///
+    /// 既定の `on_close` は窓を壊すだけで転送は走り続け、**同じ形の窓でエクスプローラーと意味が
+    /// 逆**になっていた（23GB のコピーが見えないまま完走した実測が Issue にある）。ここでは
+    /// 中止を投函するだけで**窓は壊さない**——壊すのは完了通知から来る [`close`] で、そちらは
+    /// `WM_CLOSE` を通らない（通すと完了のたびに中止を投函する形になる）。
+    ///
+    /// [`close`]: SingleFileProgressDialog::close
+    fn on_close(&mut self, _window: HWND) -> LRESULT {
+        handle_cancel_click(self.item_text, self.parent, self.job_id);
         LRESULT(0)
     }
 
@@ -573,11 +594,12 @@ impl SingleFileProgressDialog {
         let Some(h) = self.live() else {
             return;
         };
-        // 借用は `live()` の中で閉じてある。`WM_CLOSE` はここから同期で届き、その先の
-        // `WM_DESTROY` が状態を**可変**借用するので、跨いで持っていると詰まる。
-        unsafe {
-            let _ = SendMessageW(h.window, WM_CLOSE, None, None);
-        }
+        // 借用は `live()` の中で閉じてある。`DestroyWindow` から `WM_DESTROY` が同期で届き、
+        // 状態を**可変**借用するので、跨いで持っていると詰まる。
+        //
+        // `WM_CLOSE` は送らない（#2037）。あれは利用者の X / Alt+F4 の入口で、`on_close` が中止を
+        // 投函する。完了で閉じるこちらは、既定の `on_close` がしていた破棄だけを直接行う。
+        DialogHelper::restore_parent_and_close(h.window);
     }
 }
 
@@ -652,6 +674,13 @@ impl DialogHandler for MultiFileDialogState {
         if id == CANCEL_BUTTON_ID {
             handle_cancel_click(self.item_text, self.parent, self.job_id);
         }
+        LRESULT(0)
+    }
+
+    /// X / Alt+F4 を「キャンセル」と同じ意味にする（[`SingleFileDialogState::on_close`] と同じ
+    /// 理由, #2037）。窓は壊さない。
+    fn on_close(&mut self, _window: HWND) -> LRESULT {
+        handle_cancel_click(self.item_text, self.parent, self.job_id);
         LRESULT(0)
     }
 
@@ -933,10 +962,9 @@ impl MultiFileProgressDialog {
         let Some(h) = self.live() else {
             return;
         };
-        // 借用は `live()` の中で閉じてある（[`SingleFileProgressDialog::close`] と同じ理由）。
-        unsafe {
-            let _ = SendMessageW(h.window, WM_CLOSE, None, None);
-        }
+        // 借用は `live()` の中で閉じてあり、`WM_CLOSE` は送らない
+        // （[`SingleFileProgressDialog::close`] と同じ理由, #2037）。
+        DialogHelper::restore_parent_and_close(h.window);
     }
 }
 
@@ -965,7 +993,10 @@ impl ProgressDialog for MultiFileProgressDialog {
 mod tests {
     use super::*;
     use crate::domain::file_system::ByteProgressScope;
-    use windows::Win32::UI::WindowsAndMessaging::{DestroyWindow, GetWindowTextW, IsWindow};
+    use crate::presentation::windows::main_window::app_message::{WM_APP_DISPATCH, from_lparam};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        DestroyWindow, GetWindowTextW, IsWindow, MSG, PM_REMOVE, PeekMessageW, WM_CLOSE,
+    };
 
     fn progress(name: &str) -> ProgressInfo {
         ProgressInfo {
@@ -983,6 +1014,28 @@ mod tests {
         // SAFETY: `control` は本モジュールが作った生存中のコントロール。
         let len = unsafe { GetWindowTextW(control, &mut buffer) };
         String::from_utf16_lossy(&buffer[..len as usize])
+    }
+
+    /// このスレッドのキューに溜まった `AppMessage` を全部回収する。
+    ///
+    /// 検証の親は `HWND(null)` なので、`post_app_message` の `PostMessageW` は**スレッド
+    /// メッセージ**として積まれる（`modal_pump` が捕まえるのは `ShowModalDialog` /
+    /// `NotifyUser` の 2 つだけで、`FileOpCancel` はそのまま流れる）。`hwnd = None` の
+    /// `PeekMessageW` がそれを拾う。回収した `Box` は `from_lparam` で戻し、漏らさない。
+    ///
+    /// **操作の前にも 1 度呼んで空にすること**——`--test-threads=1` では全テストが同じ
+    /// スレッドで走り、キューを共有する。
+    fn take_posted_app_messages() -> Vec<AppMessage> {
+        let mut taken = Vec::new();
+        let mut msg = MSG::default();
+        // SAFETY: 自スレッドのキューから、本モジュールが投函した `WM_APP_DISPATCH` だけを
+        // 取り出す。`lParam` は `post_app_message` が `Box::into_raw` した所有権。
+        while unsafe { PeekMessageW(&mut msg, None, WM_APP_DISPATCH, WM_APP_DISPATCH, PM_REMOVE) }
+            .as_bool()
+        {
+            taken.push(unsafe { from_lparam(msg.lParam) });
+        }
+        taken
     }
 
     fn open_multi() -> MultiFileProgressDialog {
@@ -1139,5 +1192,103 @@ mod tests {
         assert_eq!(window_text(live.rate_text), "測定用の速度");
 
         dialog.close();
+    }
+
+    /// **タイトルバーの X（`WM_CLOSE`）が「キャンセル」ボタンと同じ意味であること（#2037）。**
+    ///
+    /// 既定の `on_close` は窓を壊すだけで、転送は見えないまま走り続ける（23GB のコピーが
+    /// 完走した実測が Issue にある）。守るのは 3 点——中止が**投函される**こと、窓が
+    /// **残る**こと（閉じるのは完了通知）、項目テキストが「キャンセル処理中...」になること。
+    /// `on_close` の上書きを外すと 3 つとも落ちる。
+    #[test]
+    fn closing_from_the_title_bar_requests_cancel_and_keeps_the_window_open() {
+        let dialog = open_multi();
+        let _ = take_posted_app_messages();
+
+        let live = dialog.live().expect("窓が生きていない");
+        // SAFETY: 本モジュールが作った生存中の窓へ、X を押したのと同じメッセージを送る。
+        unsafe {
+            let _ = SendMessageW(live.window, WM_CLOSE, None, None);
+        }
+
+        let posted = take_posted_app_messages();
+        assert!(
+            matches!(
+                posted.as_slice(),
+                [AppMessage::FileOpCancel { job_id }] if *job_id == JobId::from_raw(1)
+            ),
+            "X で中止が投函されていない（投函 {} 件）。\
+             `on_close` が既定のままなら窓が消えるだけで転送は最後まで走る",
+            posted.len()
+        );
+        assert!(
+            dialog.live().is_some(),
+            "X で窓が壊れている。閉じるのは完了通知（`close()`）の仕事で、\
+             中止が効くまでは「キャンセル処理中...」を見せたまま残す"
+        );
+        assert_eq!(
+            window_text(live.item_text),
+            crate::fl!("progress-dialog-cancelling"),
+            "X で項目テキストが「キャンセル処理中...」になっていない"
+        );
+
+        // 窓は残る仕様なので、検証の後始末として完了の経路で壊す。
+        let mut dialog = dialog;
+        dialog.close();
+    }
+
+    /// 1 ファイル用も同じであること（`on_close` は 2 つの impl に別々にある）。
+    #[test]
+    fn a_single_file_dialog_treats_the_title_bar_close_as_cancel_too() {
+        let dialog = open_single();
+        let _ = take_posted_app_messages();
+
+        let live = dialog.live().expect("窓が生きていない");
+        // SAFETY: 本モジュールが作った生存中の窓。
+        unsafe {
+            let _ = SendMessageW(live.window, WM_CLOSE, None, None);
+        }
+
+        let posted = take_posted_app_messages();
+        assert!(
+            matches!(
+                posted.as_slice(),
+                [AppMessage::FileOpCancel { job_id }] if *job_id == JobId::from_raw(1)
+            ),
+            "1 ファイル用の X で中止が投函されていない（投函 {} 件）",
+            posted.len()
+        );
+        assert!(dialog.live().is_some(), "1 ファイル用の X で窓が壊れている");
+        assert_eq!(
+            window_text(live.item_text),
+            crate::fl!("progress-dialog-cancelling")
+        );
+
+        let mut dialog = dialog;
+        dialog.close();
+    }
+
+    /// **完了で閉じる `close()` は窓を壊すだけで、中止を投函しないこと（#2037 の裏面）。**
+    ///
+    /// `close()` が `WM_CLOSE` を送る形のままだと、上で `on_close` を中止に変えた瞬間、
+    /// **完了のたびに中止を投函し、窓は閉じなくなる**。利用者の閉じる操作と完了の閉じる処理は
+    /// 別の入口でなければならない。
+    #[test]
+    fn a_programmatic_close_destroys_the_window_without_requesting_cancel() {
+        let mut dialog = open_multi();
+        let _ = take_posted_app_messages();
+
+        dialog.close();
+
+        assert!(
+            dialog.live().is_none(),
+            "`close()` で窓が壊れていない。`WM_CLOSE` 経由のままで `on_close` に吸われている"
+        );
+        let posted = take_posted_app_messages();
+        assert!(
+            posted.is_empty(),
+            "完了で閉じるだけなのに中止が {} 件投函されている",
+            posted.len()
+        );
     }
 }
