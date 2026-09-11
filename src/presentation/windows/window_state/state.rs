@@ -199,6 +199,18 @@ pub struct WindowServices {
     pub jump_list_recent_enabled: bool,
 }
 
+/// ジョブ 1 本ぶんの進捗ダイアログとその付随状態（#2021）。
+pub struct ProgressDialogEntry {
+    pub dialog: Box<dyn ProgressDialog>,
+    /// `reveal()`（ShowWindow）済みか。最初の実進捗（processed_items > 0 または total_bytes > 0）で一度だけ立てる。
+    pub shown: bool,
+    /// 転送速度・残り時間の推定器（#904）。ダイアログと同じ寿命で、ジョブごとに独立させる
+    /// （別ジョブの累積を引き継ぐと速度が実際より高く出る）。
+    pub rate: TransferRateEstimator,
+    /// カスケード表示の段（`DialogService::create_progress_dialog` の `slot`）。
+    pub slot: usize,
+}
+
 pub struct UIState {
     pub pane_manager: PaneManager,
     pub tree_view_state: TreeViewState,
@@ -253,15 +265,13 @@ pub struct UIState {
     /// レーンで順番待ちしている件数で、`JobManager::list_jobs()` から引く。1 つのカウントを
     /// 2 つの意味で使うと、コピー中に始めた検証（Concurrent で並行実行中）まで「残り」に混ざる。
     pub processing_tasks_count: usize,
-    /// 進捗ダイアログ（同時に表示するのは常に 1 つ。Exclusive レーンは直列実行のため）。
-    pub progress_dialog: Option<Box<dyn ProgressDialog>>,
-    /// `progress_dialog` がどのジョブのものかを示す。完了通知を正しいダイアログへ振り分けるために使う。
-    pub progress_dialog_job: Option<JobId>,
-    /// progress_dialog が ShowWindow(SW_SHOW) 済みかどうか
-    pub progress_dialog_shown: bool,
-    /// 表示中のジョブの転送速度・残り時間の推定器（#904）。ダイアログと同じ寿命で、
-    /// ジョブが替わるたびに作り直す（前のジョブの累積を引き継ぐと速度が狂う）。
-    pub progress_rate: TransferRateEstimator,
+    /// 表示中の進捗ダイアログ（ジョブごとに 1 枚。#2021）。
+    ///
+    /// 以前は 1 枚固定で、表示中と違う `JobId` の進捗は捨てていた。Concurrent レーンの
+    /// ジョブ（検証・重複検索・同期の走査・ビュー設定のサブツリー適用）は Exclusive のコピーと
+    /// 同時に走り、それぞれが進捗ダイアログを出すので、後から来た側の進捗が一切見えなかった。
+    /// 完了通知は `JobId` でここから自分の 1 枚だけを取り出して閉じる。
+    pub progress_dialogs: HashMap<JobId, ProgressDialogEntry>,
     /// `with_job_manager` 呼び出し直前にセットする操作ラベル（投入時に `pending_op_labels` へ移送する一時値）。
     /// 「動詞」（`progress-operation-copy` 等）と「対象の要約」（[`OpLabel`] 参照）の 2 つを持つ。
     pub current_op_label: Option<super::op_label::OpLabel>,

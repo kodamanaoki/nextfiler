@@ -256,13 +256,10 @@ impl FileOperationController {
             Self::handle_error(window, op_type, error);
         }
 
-        // このジョブが保持していたダイアログのみを閉じる。
-        // 別ジョブのダイアログが表示中なら、残り件数が減ったのでラベルを更新する。
-        if state.ui.progress_dialog_job == Some(job_id) {
-            Self::close_progress_dialog(state);
-        } else {
-            Self::refresh_active_dialog_label(state);
-        }
+        // このジョブが保持していたダイアログのみを閉じる。開いている他のダイアログは、
+        // Exclusive レーンの残り件数が減った可能性があるので、それぞれのラベルを更新する。
+        Self::close_progress_dialog(state, job_id);
+        Self::refresh_progress_dialog_labels(state);
         // 何も変えないジョブ（`GenericNoRefresh`）では再列挙もツリー再読込もしない（#643 の
         // レビュー指摘 P2）。走らせても新しい情報は 1 つも得られないのに、両ペインの選択状態が
         // 揺れ、クラウド FS では不要な一覧 API を叩く。フォーカスだけは戻す——進捗ダイアログを
@@ -339,16 +336,18 @@ impl FileOperationController {
         }
     }
 
-    /// 表示中の進捗ダイアログがあれば、現在の残り件数に合わせて操作ラベルを再構成する。
+    /// 開いている進捗ダイアログ全部の操作ラベルを、現在の残り件数に合わせて再構成する。
     ///
-    /// ジョブ投入時（レーンを問わず）・他ジョブ完了時に呼び、残り件数の表示を最新化する。
-    /// 件数そのものは `JobManager` の registry から引く（[`Self::queued_exclusive_count`]）。
-    pub(super) fn refresh_active_dialog_label(state: &WindowState) {
-        if let Some(job_id) = state.ui.progress_dialog_job
-            && let Some(dialog) = &state.ui.progress_dialog
-        {
+    /// 投入時（レーンを問わず）・他ジョブ完了時に呼び、開いている全ダイアログの残り件数表示を
+    /// 最新化する。件数そのものは `JobManager` の registry から引く
+    /// （[`Self::queued_exclusive_count`]）。
+    pub(super) fn refresh_progress_dialog_labels(state: &WindowState) {
+        let job_ids: Vec<_> = state.ui.progress_dialogs.keys().copied().collect();
+        for job_id in job_ids {
             let label = Self::build_operation_label(state, job_id);
-            dialog.set_operation_label(&label);
+            if let Some(entry) = state.ui.progress_dialogs.get(&job_id) {
+                entry.dialog.set_operation_label(&label);
+            }
         }
     }
 
@@ -359,14 +358,13 @@ impl FileOperationController {
         crate::presentation::error_notification::ErrorPresenter::post_notify(window, &title, error);
     }
 
-    fn close_progress_dialog(state: &mut WindowState) {
-        if let Some(mut dialog) = state.ui.progress_dialog.take() {
-            dialog.close();
+    fn close_progress_dialog(
+        state: &mut WindowState,
+        job_id: crate::application::job_manager::JobId,
+    ) {
+        if let Some(mut entry) = state.ui.progress_dialogs.remove(&job_id) {
+            entry.dialog.close();
         }
-        state.ui.progress_dialog_shown = false;
-        state.ui.progress_dialog_job = None;
-        // 次のジョブへ累積を持ち越さない（持ち越すと速度が実際より高く出る）。
-        state.ui.progress_rate = Default::default();
     }
 
     pub(self) fn refresh_ui_after_op(
@@ -518,53 +516,51 @@ impl FileOperationController {
         let job_id = payload.job_id;
         let info = payload.info;
 
-        // 既存ダイアログが別ジョブのものなら無視する。
-        // Exclusive レーンは直列実行のため通常は発生しないが、ルーティングの安全策。
-        if let Some(existing) = state.ui.progress_dialog_job
-            && existing != job_id
-        {
-            return;
-        }
+        // 以前はここで「表示中ダイアログと違う JobId の進捗は捨てる」早期 return を持っていた
+        // （Exclusive レーンは直列実行という前提の安全策）。しかし Concurrent レーンのジョブ
+        // （検証・重複検索・同期の走査・ビュー設定のサブツリー適用）は Exclusive のコピーと同時に
+        // 走り得るため、この前提は既に成立していなかった（#2021）。いまはジョブごとに 1 枚持つので
+        // ルーティングは `job_id` そのもので行う。
 
         // total_items == 0 は IFileOperation の初期化通知（スキャン前）なので無視する
-        if state.ui.progress_dialog.is_none() && info.total_items > 0 {
+        if !state.ui.progress_dialogs.contains_key(&job_id) && info.total_items > 0 {
             let op = Self::build_operation_label(state, job_id);
+            let slot = Self::next_free_slot(state.ui.progress_dialogs.values().map(|e| e.slot));
             let mut dialog = state.services.dialog_service.create_progress_dialog(
                 window,
                 info.total_items,
                 job_id,
-                0,
+                slot,
             );
             let title = crate::fl!("progress-dialog-title-default");
             let _ = dialog.show(&title, &op, state.ui.theme_state.h_font.unwrap_or_default());
-            state.ui.progress_dialog = Some(dialog);
-            state.ui.progress_dialog_job = Some(job_id);
-            state.ui.progress_rate = Default::default();
+            state.ui.progress_dialogs.insert(
+                job_id,
+                super::state::ProgressDialogEntry {
+                    dialog,
+                    shown: false,
+                    rate: Default::default(),
+                    slot,
+                },
+            );
         }
+
+        let Some(entry) = state.ui.progress_dialogs.get_mut(&job_id) else {
+            return;
+        };
 
         // 実際の処理が始まったとき（processed > 0 またはファイルサイズが判明）に初めてダイアログを表示する。
         // これにより、上書き確認ダイアログが先に出ている間は進捗ダイアログを非表示にできる。
         // total_bytes > 0 はファイル転送開始時点で true になるため、バッファ経由 FS でも即座に表示できる。
-        if (info.processed_items > 0 || info.total_bytes > 0)
-            && !state.ui.progress_dialog_shown
-            && state.ui.progress_dialog.is_some()
-        {
-            if let Some(dialog) = &state.ui.progress_dialog {
-                dialog.reveal();
-            }
-            state.ui.progress_dialog_shown = true;
+        if (info.processed_items > 0 || info.total_bytes > 0) && !entry.shown {
+            entry.dialog.reveal();
+            entry.shown = true;
         }
 
         // 速度・残り時間は進捗が届いた時刻で推定する（#904）。
-        let rate_line = Self::rate_line(
-            &mut state.ui.progress_rate,
-            std::time::Instant::now(),
-            &info,
-        );
-        if let Some(dialog) = &state.ui.progress_dialog {
-            dialog.set_progress(&info);
-            dialog.set_rate(&rate_line);
-        }
+        let rate_line = Self::rate_line(&mut entry.rate, std::time::Instant::now(), &info);
+        entry.dialog.set_progress(&info);
+        entry.dialog.set_rate(&rate_line);
     }
 
     /// 進捗 1 件から「速度・残り時間」の表示行を作る（#904）。
@@ -614,7 +610,7 @@ impl FileOperationController {
             .services
             .job_manager
             .as_ref()
-            .map(|jm| Self::queued_exclusive_count(&jm.list_jobs()))
+            .map(|jm| Self::remaining_for(&jm.list_jobs(), job_id))
             .unwrap_or(0);
         if remaining > 0 {
             format!(
@@ -632,7 +628,7 @@ impl FileOperationController {
     ///
     /// `status == Queued` だけで絞ってはいけない。`submit()` は Concurrent ジョブも `Queued`
     /// で registry に入れ、spawn したスレッドが `run_job` に入ってから `Running` にする。
-    /// 一方、投入直後の `record_job_submission` → `refresh_active_dialog_label` は `submit()` と
+    /// 一方、投入直後の `record_job_submission` → `refresh_progress_dialog_labels` は `submit()` と
     /// 同期で走るので、その瞬間の Concurrent ジョブはまず `Queued` に見える——そしてラベルは
     /// 次の投入か完了まで更新されない。レーンを見ないと「（残り 1 件）」が検証の終わりまで
     /// 出続け、Issue の再現手順がそのまま再発する。
@@ -663,6 +659,29 @@ impl FileOperationController {
             queued.saturating_sub(1)
         }
     }
+
+    /// 「（残り N 件）」を **Exclusive レーンのジョブのダイアログにだけ**付ける（#2021）。
+    ///
+    /// 残り件数は Exclusive の順番待ち（[`Self::queued_exclusive_count`]）なので、Concurrent の
+    /// 検証のダイアログに付けると「検証の後ろに N 件並んでいる」と読める——#2022 が消した
+    /// 誤読の再来になる。`job_id` の記述子が見つからない（registry に無い）ときも 0。
+    pub(super) fn remaining_for(
+        jobs: &[crate::application::job_manager::JobDescriptor],
+        job_id: crate::application::job_manager::JobId,
+    ) -> usize {
+        use crate::application::job_manager::JobLane;
+        match jobs.iter().find(|j| j.id == job_id) {
+            Some(job) if job.lane == JobLane::Exclusive => Self::queued_exclusive_count(jobs),
+            _ => 0,
+        }
+    }
+
+    /// 開いている進捗ダイアログが使っていない最小のカスケード段（#2021）。
+    /// 先に開いた窓が閉じた後に開く窓は空いた段（親の中央）へ戻る。
+    pub(super) fn next_free_slot(used: impl Iterator<Item = usize>) -> usize {
+        let used: std::collections::HashSet<usize> = used.collect();
+        (0..).find(|slot| !used.contains(slot)).unwrap_or(0)
+    }
 }
 
 #[cfg(test)]
@@ -679,7 +698,7 @@ mod tests {
     use crate::presentation::windows::window_state::tree_view_state::TreeViewState;
     use crate::presentation::windows::window_state::ui_components::UIComponents;
     use crate::tests::mocks::file_system_mock::MockFileSystem;
-    use crate::tests::mocks::service_mock::MockDialogService;
+    use crate::tests::mocks::service_mock::{MockDialogService, ProgressEvent};
     use crate::tests::mocks::ui_mock::MockViewFactory;
     use crate::tests::modal_pump::with_modal_pump;
     use std::path::{Path, PathBuf};
@@ -698,6 +717,25 @@ mod tests {
             processed_bytes,
             current_item_name: "big.bin".to_string(),
             byte_scope,
+        }
+    }
+
+    /// ジョブ単位の進捗ダイアログ（#2021）向けの最小ペイロード。
+    fn progress_payload(
+        job_id: crate::application::job_manager::JobId,
+        total_items: usize,
+        processed_items: usize,
+    ) -> ProgressPayload {
+        ProgressPayload {
+            job_id,
+            info: ProgressInfo {
+                total_items,
+                processed_items,
+                total_bytes: 0,
+                processed_bytes: 0,
+                current_item_name: String::new(),
+                byte_scope: crate::domain::file_system::ByteProgressScope::Item,
+            },
         }
     }
 
@@ -966,10 +1004,7 @@ mod tests {
             fs_event_stat: Default::default(),
             main_window: None,
             processing_tasks_count: 0,
-            progress_dialog: None,
-            progress_dialog_job: None,
-            progress_dialog_shown: false,
-            progress_rate: Default::default(),
+            progress_dialogs: Default::default(),
             current_op_label: None,
             pending_op_labels: Default::default(),
             pending_apply_view_props: Default::default(),
@@ -5156,6 +5191,285 @@ mod tests {
             label,
             crate::fl!("progress-operation-copy"),
             "registry に待機ジョブが無ければ、処理中カウントが幾つでも残り件数は付かない"
+        );
+    }
+
+    // ================================================================
+    // 進捗ダイアログはジョブごとに 1 枚（#2021）
+    // ================================================================
+
+    /// Concurrent と Exclusive が同時に走ると、後から来た側の進捗は以前は早期 return で
+    /// 捨てられ、ダイアログが 1 枚のまま増えなかった。
+    ///
+    /// **落ちる条件**: 「表示中ダイアログと違う JobId の進捗は無視する」早期 return が残って
+    /// いる実装。job2 の `Created` が記録されず、`progress_dialogs.len()` が 1 のままになる。
+    #[test]
+    fn progress_for_a_second_job_opens_its_own_dialog_instead_of_being_dropped() {
+        let (mut state, dialog, _fs) = setup_test_state();
+        let job1 = crate::application::job_manager::JobId::from_raw(1);
+        let job2 = crate::application::job_manager::JobId::from_raw(2);
+        let window = HWND(std::ptr::null_mut());
+
+        FileOperationController::handle_file_op_progress(
+            &mut state,
+            window,
+            progress_payload(job1, 10, 0),
+        );
+        FileOperationController::handle_file_op_progress(
+            &mut state,
+            window,
+            progress_payload(job2, 20, 0),
+        );
+
+        assert_eq!(
+            state.ui.progress_dialogs.len(),
+            2,
+            "ジョブごとに 1 枚開くので 2 枚になっているはず"
+        );
+        let created: Vec<_> = dialog
+            .progress_events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| matches!(e, ProgressEvent::Created { .. }))
+            .cloned()
+            .collect();
+        assert_eq!(
+            created,
+            vec![
+                ProgressEvent::Created {
+                    job_id: job1,
+                    slot: 0
+                },
+                ProgressEvent::Created {
+                    job_id: job2,
+                    slot: 1
+                },
+            ],
+            "早期 return が残っていれば job2 の Created が記録されない"
+        );
+    }
+
+    /// 進捗は自分の `JobId` の窓へだけ届く。
+    ///
+    /// **落ちる条件**: 単一のダイアログ（または誤った振り分け）へ全ジョブの進捗をまとめて
+    /// 流す実装。job1 の窓にも job2 の `processed_items: 7` が記録されてしまう。
+    #[test]
+    fn progress_is_routed_to_the_dialog_of_its_own_job() {
+        let (mut state, dialog, _fs) = setup_test_state();
+        let job1 = crate::application::job_manager::JobId::from_raw(1);
+        let job2 = crate::application::job_manager::JobId::from_raw(2);
+        let window = HWND(std::ptr::null_mut());
+
+        FileOperationController::handle_file_op_progress(
+            &mut state,
+            window,
+            progress_payload(job1, 10, 0),
+        );
+        FileOperationController::handle_file_op_progress(
+            &mut state,
+            window,
+            progress_payload(job2, 20, 0),
+        );
+        FileOperationController::handle_file_op_progress(
+            &mut state,
+            window,
+            progress_payload(job2, 20, 7),
+        );
+
+        let events = dialog.progress_events.lock().unwrap();
+        assert!(
+            events.contains(&ProgressEvent::Progress {
+                job_id: job2,
+                processed_items: 7
+            }),
+            "job2 自身の窓へ進捗が届いているはず: {events:?}"
+        );
+        assert!(
+            !events.contains(&ProgressEvent::Progress {
+                job_id: job1,
+                processed_items: 7
+            }),
+            "job2 の進捗が job1 の窓に混ざってはいけない: {events:?}"
+        );
+    }
+
+    /// 1 つのジョブの完了は自分のダイアログだけを閉じ、残っているダイアログは
+    /// ラベルを更新する（残り件数が減った可能性があるため）。
+    ///
+    /// **落ちる条件**: 完了したジョブと無関係に全ダイアログを閉じる実装、または閉じた後に
+    /// 残りのダイアログのラベルを更新し忘れる実装。
+    #[test]
+    fn completing_one_job_closes_only_its_own_dialog_and_relabels_the_rest() {
+        let (mut state, dialog, _fs) = setup_test_state();
+        let job1 = crate::application::job_manager::JobId::from_raw(1);
+        let job2 = crate::application::job_manager::JobId::from_raw(2);
+        let window = HWND(std::ptr::null_mut());
+
+        FileOperationController::handle_file_op_progress(
+            &mut state,
+            window,
+            progress_payload(job1, 10, 0),
+        );
+        FileOperationController::handle_file_op_progress(
+            &mut state,
+            window,
+            progress_payload(job2, 20, 0),
+        );
+        dialog.progress_events.lock().unwrap().clear();
+
+        FileOperationController::handle_file_op_complete(
+            &mut state,
+            window,
+            CompletePayload {
+                job_id: job1,
+                op_type: crate::application::job_manager::file_op::COPY_ITEMS,
+                result: Ok(()),
+                transfer_undo: None,
+                transfer_report: None,
+            },
+        );
+
+        let events = dialog.progress_events.lock().unwrap();
+        let closed: Vec<_> = events
+            .iter()
+            .filter(|e| matches!(e, ProgressEvent::Closed { .. }))
+            .cloned()
+            .collect();
+        assert_eq!(
+            closed,
+            vec![ProgressEvent::Closed { job_id: job1 }],
+            "閉じるのは完了した job1 の 1 枚だけ: {events:?}"
+        );
+        assert!(
+            !state.ui.progress_dialogs.contains_key(&job1),
+            "完了した job1 のエントリは取り除かれているはず"
+        );
+        assert!(
+            state.ui.progress_dialogs.contains_key(&job2),
+            "job2 のダイアログは残っているはず"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, ProgressEvent::Label { job_id, .. } if *job_id == job2)),
+            "残っている job2 のラベルが更新されているはず: {events:?}"
+        );
+    }
+
+    /// カスケード表示の段は「開いているダイアログが使っていない最小値」（#2021）。
+    /// 閉じたダイアログの段は次の窓が再利用する。
+    ///
+    /// **落ちる条件**: 段を常に 0 固定にする実装、または単調増加させて再利用しない実装。
+    #[test]
+    fn new_dialogs_take_the_lowest_free_slot() {
+        let (mut state, dialog, _fs) = setup_test_state();
+        let job1 = crate::application::job_manager::JobId::from_raw(1);
+        let job2 = crate::application::job_manager::JobId::from_raw(2);
+        let job3 = crate::application::job_manager::JobId::from_raw(3);
+        let window = HWND(std::ptr::null_mut());
+
+        FileOperationController::handle_file_op_progress(
+            &mut state,
+            window,
+            progress_payload(job1, 10, 0),
+        );
+        FileOperationController::handle_file_op_progress(
+            &mut state,
+            window,
+            progress_payload(job2, 10, 0),
+        );
+        FileOperationController::handle_file_op_complete(
+            &mut state,
+            window,
+            CompletePayload {
+                job_id: job1,
+                op_type: crate::application::job_manager::file_op::COPY_ITEMS,
+                result: Ok(()),
+                transfer_undo: None,
+                transfer_report: None,
+            },
+        );
+        FileOperationController::handle_file_op_progress(
+            &mut state,
+            window,
+            progress_payload(job3, 10, 0),
+        );
+
+        let created: Vec<_> = dialog
+            .progress_events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| matches!(e, ProgressEvent::Created { .. }))
+            .cloned()
+            .collect();
+        assert_eq!(
+            created,
+            vec![
+                ProgressEvent::Created {
+                    job_id: job1,
+                    slot: 0
+                },
+                ProgressEvent::Created {
+                    job_id: job2,
+                    slot: 1
+                },
+                ProgressEvent::Created {
+                    job_id: job3,
+                    slot: 0
+                },
+            ],
+            "job1 が閉じた後の job3 は空いた段 0 へ戻るはず"
+        );
+
+        assert_eq!(
+            FileOperationController::next_free_slot([0, 1].into_iter()),
+            2
+        );
+        assert_eq!(FileOperationController::next_free_slot([1].into_iter()), 0);
+        assert_eq!(
+            FileOperationController::next_free_slot(std::iter::empty()),
+            0
+        );
+    }
+
+    /// 「（残り N 件）」は Exclusive レーンのジョブのダイアログにだけ付ける（#2021）。
+    ///
+    /// **落ちる条件**: レーンを見ずに `queued_exclusive_count` をそのまま返す実装。Concurrent
+    /// ジョブ（検証など）のダイアログにも「（残り 2 件）」が付いてしまう。
+    #[test]
+    fn the_remaining_count_is_appended_only_to_the_exclusive_jobs_label() {
+        use crate::application::job_manager::{JobLane, JobStatus};
+        let jobs = vec![
+            descriptor(1, JobLane::Exclusive, JobStatus::Running),
+            descriptor(2, JobLane::Exclusive, JobStatus::Queued),
+            descriptor(3, JobLane::Exclusive, JobStatus::Queued),
+            descriptor(4, JobLane::Concurrent, JobStatus::Running),
+        ];
+        assert_eq!(
+            FileOperationController::remaining_for(
+                &jobs,
+                crate::application::job_manager::JobId::from_raw(1)
+            ),
+            2,
+            "Exclusive のジョブには Exclusive レーンの順番待ちが付く"
+        );
+        assert_eq!(
+            FileOperationController::remaining_for(
+                &jobs,
+                crate::application::job_manager::JobId::from_raw(4)
+            ),
+            0,
+            "Concurrent のジョブには付かない"
+        );
+        assert_eq!(
+            FileOperationController::remaining_for(
+                &jobs,
+                crate::application::job_manager::JobId::from_raw(99)
+            ),
+            0,
+            "registry に記述子が無ければ 0"
         );
     }
 }

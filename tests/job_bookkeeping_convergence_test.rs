@@ -4,7 +4,7 @@
 //! `with_job_manager_history` の doc コメントは長らく「すべてのファイル操作ジョブはここを
 //! 通す」と書いていたが、実測で偽だった。ジョブ投入を UI へ記帳する 4 行
 //! （`processing_tasks_count += 1` / `pending_op_labels.insert` / `update_status_bar` /
-//! `refresh_active_dialog_label`）は本番に 3 か所あり、後ろ 2 つ（サブツリーのビュー設定
+//! `refresh_progress_dialog_labels`）は本番に 3 か所あり、後ろ 2 つ（サブツリーのビュー設定
 //! 適用 / Undo・Redo の投入）は同じ後始末を自前で書き写していた。畳まないと、ジョブ一覧
 //! （#2019）から Undo 中とビュー設定適用中だけが消える。
 //!
