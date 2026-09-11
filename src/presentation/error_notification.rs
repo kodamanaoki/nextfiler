@@ -166,13 +166,12 @@ mod tests {
         });
     }
 
-    #[derive(Clone, Copy, Debug)]
-    // Send + Sync を実装するためのラッパー型。フィールドは保持用で読み取り不要。
-    struct SendSyncHWND(#[allow(dead_code)] Option<HWND>);
-    unsafe impl Send for SendSyncHWND {}
-    unsafe impl Sync for SendSyncHWND {}
-
-    type ErrorCall = (SendSyncHWND, String, String);
+    /// モックが記録する `(title, message)`。
+    ///
+    /// 親 `HWND` は記録しない（#2044）。どのテストも読まないうえ、`HWND` は生ポインタなので
+    /// 持つと `DialogService: Send + Sync` を満たすために `unsafe impl` が要る。検査だけを
+    /// 黙らせる `unsafe` を、読まれない値のために置かない。
+    type ErrorCall = (String, String);
 
     struct MockProgressDialog;
     impl ProgressDialog for MockProgressDialog {
@@ -208,9 +207,8 @@ mod tests {
     }
 
     impl DialogService for MockDialogService {
-        fn show_error_message(&self, parent: Option<HWND>, title: &str, message: &str) {
-            *self.last_error.lock().unwrap() =
-                Some((SendSyncHWND(parent), title.to_string(), message.to_string()));
+        fn show_error_message(&self, _parent: Option<HWND>, title: &str, message: &str) {
+            *self.last_error.lock().unwrap() = Some((title.to_string(), message.to_string()));
         }
 
         fn show_confirm_dialog(&self, _parent: Option<HWND>, _title: &str, _message: &str) -> bool {
@@ -427,7 +425,7 @@ mod tests {
 
         ErrorPresenter::show_error_with_default_title(&service, None, &error);
 
-        let (_, title, message) = last_error.lock().unwrap().clone().unwrap();
+        let (title, message) = last_error.lock().unwrap().clone().unwrap();
         // Title should be the default one
         assert_eq!(title, crate::fl!("error-title-default"));
         // Message should contain the path
@@ -475,7 +473,7 @@ mod tests {
 
         for (error, expected_snippet) in test_cases {
             ErrorPresenter::show_error(&service, None, "Title", &error);
-            let (_, _, message) = last_error.lock().unwrap().clone().unwrap();
+            let (_, message) = last_error.lock().unwrap().clone().unwrap();
             assert!(
                 message.contains(expected_snippet),
                 "Failed for error: {:?}",
@@ -539,7 +537,7 @@ mod tests {
             "Title",
             &AppError::PathNotFound("C:\\x".to_string()),
         );
-        let (_, title, message) = last_error.lock().unwrap().clone().unwrap();
+        let (title, message) = last_error.lock().unwrap().clone().unwrap();
         assert_eq!(title, "Title");
         assert!(message.contains("C:\\x"));
     }
@@ -554,7 +552,7 @@ mod tests {
             "Title",
             &AppError::AlreadyExists("dup".to_string()),
         );
-        let (_, _, message) = last_error.lock().unwrap().clone().unwrap();
+        let (_, message) = last_error.lock().unwrap().clone().unwrap();
         assert!(message.contains("dup"));
     }
 }

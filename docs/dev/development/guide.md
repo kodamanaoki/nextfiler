@@ -106,6 +106,7 @@ FS 境界でのパス連結には `fs_boundary_path` の規約を用いる。
 - **ファイル操作を UI スレッドで実行しない。** `JobManager` にジョブとして投入し、専用スレッド（直列実行の `JobLane::Exclusive` ワーカーと、ジョブごとに起動する `JobLane::Concurrent` スレッド）で走らせる。
 - **UI への通知は単一のカスタムウィンドウメッセージに集約する。** 完了・進捗は `AppMessage` に包み、`WM_APP_DISPATCH` でメインウィンドウへ送る。
 - **Tokio をエグゼキュータとして使わない。** クラウド FS の非同期 HTTP を同期の `FileSystem` 契約へ橋渡しする用途（`src/infrastructure/async_utils.rs` の `block_on_async`）に限る。
+- **`unsafe impl Send` / `unsafe impl Sync` は、要求している境界が実在するときだけ書く。** フィールドが全部 `Send + Sync` なら自動導出で足りるので書かない（書くと検査だけが黙り、後で `Rc` などを足しても診断が出ない。#2036 / #2044）。**Win32 ハンドルを `isize` / `AtomicIsize` へ整数化するのは回避策ではない**——自動導出が通るようになるだけで、ハンドルのスレッド親和性や寿命が安全になるわけではなく、`unsafe impl` 無しで「検査だけを黙らせる」同じ状態を作れる。整数で持ってよいのは、そのハンドルに対して**別スレッドから行う操作がスレッド安全だと個別に確かめた**場合だけで（`DirectoryWatcher` の `SetEvent`、`FileOperationWindowsNotifier` の `PostMessage`）、何を許すかと寿命を型の doc に書く。スレッド親和性を持つハンドル（ウィンドウの所有・スレッド固有の DC・フックなど）は整数化でも `unsafe impl` でも渡さない。どうしても `unsafe impl` が要るときは、直上の `// SAFETY:` に**根拠と要求元**（`PreviewBitmap: Send` のような境界、または `thread::spawn` への move）を書き、`tests/unsafe_send_sync_test.rs` の許可リストへ 1 行足す。許可リスト外は同テストが落とす。
 
 フローの詳細は [アーキテクチャドキュメント](../architecture.md) と [非同期メッセージフロー](../architecture/async_message_flow.md) を参照。
 

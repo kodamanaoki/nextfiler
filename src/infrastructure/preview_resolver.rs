@@ -38,6 +38,9 @@ struct WicPreviewBitmap {
 
 // SAFETY: `HBITMAP` は GDI のプロセスグローバルなハンドルで生成スレッドに束縛されない。所有権は
 // 本ラッパで一意化されており（Clone 不可・move のみ）、別スレッドでの `DeleteObject` も安全。
+//
+// 要求元: `PreviewBitmap: Send`（`src/application/preview.rs`）。`HBITMAP` は `*mut c_void` を
+// 包むので自動では `Send` にならない。許可リストは `tests/unsafe_send_sync_test.rs`。
 unsafe impl Send for WicPreviewBitmap {}
 
 impl PreviewBitmap for WicPreviewBitmap {
