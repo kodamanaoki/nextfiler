@@ -1082,7 +1082,11 @@ mod tests {
     }
 
     fn open_multi() -> MultiFileProgressDialog {
-        let mut dialog = MultiFileProgressDialog::new(HWND::default(), JobId::from_raw(1), 0);
+        open_multi_at(0)
+    }
+
+    fn open_multi_at(slot: usize) -> MultiFileProgressDialog {
+        let mut dialog = MultiFileProgressDialog::new(HWND::default(), JobId::from_raw(1), slot);
         dialog
             .show("検証", "コピー", HFONT::default())
             .expect("検証用の進捗ダイアログを作れない");
@@ -1333,5 +1337,51 @@ mod tests {
             "完了で閉じるだけなのに中止が {} 件投函されている",
             posted.len()
         );
+    }
+
+    /// **`slot` 段目の窓は右下へ `CASCADE_STEP` × 段ずれること（#2021）。**
+    ///
+    /// `cascade()` の本体は `slot > 0` でしか走らない。`slot = 0` だけで作るテストは早期 return
+    /// を通るだけなので、符号や `left` / `top` の取り違え、`SetWindowPos` の引数順の崩れが
+    /// 入っても緑のまま——実際に 2 枚開いて座標差を測る。親は無い（`HWND::default()`）ので
+    /// DPI は `BASE_DPI`、段 0 の位置は `center_in_parent` が親無しで返す値になるが、比べるのは
+    /// **差**だけなので基準がどこでも成立する。
+    #[test]
+    fn a_dialog_in_a_later_slot_is_shifted_down_and_right_by_the_cascade_step() {
+        let mut base = open_multi_at(0);
+        let mut shifted = open_multi_at(2);
+        let rect_of = |dialog: &MultiFileProgressDialog| {
+            let window = dialog.live().expect("窓が生きていない").window;
+            let mut rect = windows::Win32::Foundation::RECT::default();
+            // SAFETY: `window` は本モジュールが作った生存中の窓。
+            unsafe { GetWindowRect(window, &mut rect) }.expect("GetWindowRect");
+            rect
+        };
+        let base_rect = rect_of(&base);
+        let shifted_rect = rect_of(&shifted);
+        let expected = scale_to_dpi(CASCADE_STEP, BASE_DPI) * 2;
+
+        assert_eq!(
+            (
+                shifted_rect.left - base_rect.left,
+                shifted_rect.top - base_rect.top
+            ),
+            (expected, expected),
+            "段 2 の窓は段 0 から右下へ CASCADE_STEP × 2 ずれる"
+        );
+        assert_eq!(
+            (
+                shifted_rect.right - shifted_rect.left,
+                shifted_rect.bottom - shifted_rect.top
+            ),
+            (
+                base_rect.right - base_rect.left,
+                base_rect.bottom - base_rect.top
+            ),
+            "ずらしても大きさは変わらない（SWP_NOSIZE）"
+        );
+
+        base.close();
+        shifted.close();
     }
 }
