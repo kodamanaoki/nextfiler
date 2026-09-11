@@ -481,9 +481,7 @@ impl NavigationController {
             Some(seed) => {
                 NavigationController::navigate_seeded(state, pane_index, seed, target_name)
             }
-            None => {
-                NavigationController::navigate_settle(state, window, pane_index, target_name)
-            }
+            None => NavigationController::navigate_settle(state, window, pane_index, target_name),
         }
 
         // 新タブのフォルダーへ監視を張り替え、全 Panel へ URL 変更を通知し、レイアウトを更新する。

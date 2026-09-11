@@ -1056,7 +1056,10 @@ mod tests {
         nav.begin_navigation(first_commit);
 
         assert_eq!(nav.get_current_path(), &expected);
-        assert!(!nav.can_go_back(), "開いた直後の新規タブに戻れる場所があってはいけない");
+        assert!(
+            !nav.can_go_back(),
+            "開いた直後の新規タブに戻れる場所があってはいけない"
+        );
         assert!(!nav.can_go_forward());
         let (history, index) = nav.get_history();
         assert_eq!(history, &[expected]);
@@ -1108,7 +1111,10 @@ mod tests {
 
         // 対照: Replace は正規化しない。
         let prepared = Navigator::list_for_request(&request(NavKind::Replace), None, None).unwrap();
-        assert_eq!(prepared.path, typed, "対照が成立していない（Replace が正規化した）");
+        assert_eq!(
+            prepared.path, typed,
+            "対照が成立していない（Replace が正規化した）"
+        );
 
         // Settle は完了時の PreparedListing.path も初回バッチの NavCommit.path も正規化後。
         let captured: std::cell::RefCell<Vec<Option<NavCommit>>> =
@@ -1124,7 +1130,10 @@ mod tests {
             .next()
             .flatten()
             .expect("初回バッチに NavCommit が無い");
-        assert_eq!(first_commit.path, canonical, "初回バッチの確定パスが正規化前のまま");
+        assert_eq!(
+            first_commit.path, canonical,
+            "初回バッチの確定パスが正規化前のまま"
+        );
     }
 
     /// 列挙スキャンの途中で `cancel` が立った場合、`list_for_request` は確定結果

@@ -164,7 +164,10 @@ mod tests {
         history.replace_current(vp("b"));
 
         assert_eq!(history.current(), &vp("b"));
-        assert!(!history.can_back(), "置き換えで戻れる場所が増えてはいけない");
+        assert!(
+            !history.can_back(),
+            "置き換えで戻れる場所が増えてはいけない"
+        );
         assert!(!history.can_forward());
         let (stack, index) = history.as_slice_with_index();
         assert_eq!(stack, &[vp("b")]);
