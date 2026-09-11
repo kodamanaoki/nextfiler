@@ -28,10 +28,16 @@
 //! 構文エラーは黙って飛ばさない——読めないファイルを skip すると、そこに入った impl が
 //! 検査対象から消えたまま緑になる。
 //!
+//! マクロは展開前のトークン列のまま AST に載るので、`macro_rules!` の本体と呼び出しの引数は
+//! トークン木を別に読んで同じ並びを拾う（[`ImplVisitor::scan_tokens`]）。
+//!
 //! # 何を対象にしないか
 //!
-//! `Send` / `Sync` 以外の `unsafe impl`（たとえば `GlobalAlloc`）。ここで守るのは
-//! スレッド境界の約束だけ。
+//! - `Send` / `Sync` 以外の `unsafe impl`（たとえば `GlobalAlloc`）。ここで守るのは
+//!   スレッド境界の約束だけ。
+//! - **他クレートの proc-macro が生成する impl。** 展開結果はこのリポジトリのソースに無く、
+//!   `cargo expand` 無しには見えない。依存クレートの derive が `unsafe impl Send` を出すなら、
+//!   それは依存の選定の問題として扱う。
 
 mod common;
 use common::{rel, rust_files};
@@ -139,6 +145,113 @@ impl<'ast> Visit<'ast> for ImplVisitor<'_> {
             trait_name,
             line: unsafe_token.span.start().line,
         });
+    }
+
+    /// マクロの中身は展開前の**トークン列**のまま AST に載る（`macro_rules!` の本体も、
+    /// 呼び出しの引数も）。`unsafe impl Send for $t {}` をマクロで生成されると `ItemImpl` は
+    /// 現れないので、トークン列を別に読む（PR#2047 レビュー再確認）。
+    fn visit_macro(&mut self, node: &'ast syn::Macro) {
+        syn::visit::visit_macro(self, node);
+        self.scan_tokens(node.tokens.clone());
+    }
+}
+
+impl ImplVisitor<'_> {
+    /// トークン列から `unsafe` `impl` `[<…>]` `Send|Sync` `for` `<型>` `{…}` の並びを拾う。
+    ///
+    /// トークン**木**で読むので、`{ 1 > 0 }` や `(…)` の中身はグループに畳まれていて、
+    /// ジェネリクスの `<` `>` の深さ数えに混ざらない（文字列の走査で失敗した形）。`->` / `=>`
+    /// の `>` は直前のパンクトが結合しているので除く。グループの中も再帰して読む。
+    fn scan_tokens(&mut self, tokens: proc_macro2::TokenStream) {
+        use proc_macro2::{Delimiter, Spacing, TokenTree};
+
+        let trees: Vec<TokenTree> = tokens.into_iter().collect();
+        let is_ident =
+            |t: Option<&TokenTree>, s: &str| matches!(t, Some(TokenTree::Ident(id)) if id == s);
+        let punct = |t: Option<&TokenTree>| match t {
+            Some(TokenTree::Punct(p)) => Some((p.as_char(), p.spacing())),
+            _ => None,
+        };
+
+        let mut i = 0;
+        while i < trees.len() {
+            if let TokenTree::Group(g) = &trees[i] {
+                self.scan_tokens(g.stream());
+                i += 1;
+                continue;
+            }
+            if !(is_ident(trees.get(i), "unsafe") && is_ident(trees.get(i + 1), "impl")) {
+                i += 1;
+                continue;
+            }
+            let line = trees[i].span().start().line;
+            let mut j = i + 2;
+            // ジェネリクスの頭 `<…>`。
+            if punct(trees.get(j)).is_some_and(|(c, _)| c == '<') {
+                let mut depth = 0usize;
+                while j < trees.len() {
+                    match punct(trees.get(j)) {
+                        Some(('<', _)) => depth += 1,
+                        Some(('>', _)) => {
+                            let arrow = j > 0
+                                && punct(trees.get(j - 1)).is_some_and(|(c, sp)| {
+                                    (c == '-' || c == '=') && sp == Spacing::Joint
+                                });
+                            if !arrow {
+                                depth -= 1;
+                                if depth == 0 {
+                                    j += 1;
+                                    break;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    j += 1;
+                }
+            }
+            // トレイトのパス（`::` 区切り）。`for` の手前の最後の識別子がトレイト名。
+            let mut trait_name: Option<String> = None;
+            while j < trees.len() {
+                match &trees[j] {
+                    TokenTree::Ident(id) if id == "for" => break,
+                    TokenTree::Ident(id) => trait_name = Some(id.to_string()),
+                    TokenTree::Group(_) => break, // `for` 無しで本体に達した＝固有 impl
+                    _ => {}
+                }
+                j += 1;
+            }
+            let has_for = is_ident(trees.get(j), "for");
+            let trait_name = trait_name.filter(|t| t == "Send" || t == "Sync");
+            if let (true, Some(trait_name)) = (has_for, trait_name) {
+                // 型は `for` の後ろから本体の `{…}` グループの手前まで。型引数の中の
+                // `{ N > 0 }` も波括弧グループなので、ジェネリクスの深さ 0 のものだけを本体とみなす。
+                let mut ty = String::new();
+                let mut k = j + 1;
+                let mut depth = 0usize;
+                while k < trees.len() {
+                    match &trees[k] {
+                        TokenTree::Group(g) if g.delimiter() == Delimiter::Brace && depth == 0 => {
+                            break;
+                        }
+                        TokenTree::Punct(p) if p.as_char() == '<' => depth += 1,
+                        TokenTree::Punct(p) if p.as_char() == '>' => {
+                            depth = depth.saturating_sub(1)
+                        }
+                        _ => {}
+                    }
+                    ty.push_str(&trees[k].to_string());
+                    k += 1;
+                }
+                self.found.push(Found {
+                    file: self.file.to_string(),
+                    ty: format!("{ty}（マクロ内）"),
+                    trait_name,
+                    line,
+                });
+            }
+            i += 1;
+        }
     }
 }
 
@@ -315,6 +428,9 @@ fn every_unsafe_send_sync_impl_carries_a_safety_comment() {
 ///   `>` で切るとトレイト名が `>>` になった）。型引数が複数でも `where` 節が付いても拾う。
 /// - const 式中の演算子（`impl<T: Bound<{ 1 > 0 }>>`）や `=>` があっても拾う（3 回目:
 ///   文字単位で `<` `>` を数える限り、式の中の `>` で深さがずれる）。
+/// - `macro_rules!` の本体にある `unsafe impl Send for $t {}` も拾う（4 回目: `syn` の AST は
+///   展開前で、マクロ本体はトークン列のまま。`ItemImpl` を訪ねるだけでは見えない）。境界の
+///   `Send` や `->` の `>`、const 式の `{ N > 0 }` に惑わされず、`Send` / `Sync` 以外は拾わない。
 /// - 行番号は `unsafe` トークンの行（直上の `SAFETY` コメント探索の起点）。
 #[test]
 fn the_scanner_sees_indented_impls_and_ignores_comments() {
@@ -353,6 +469,18 @@ fn body() {
     struct I;
     unsafe impl Send for I {}
 }
+macro_rules! make_send {
+    ($t:ty) => {
+        unsafe impl Send for $t {}
+    };
+}
+make_send!(A);
+macro_rules! make_sync {
+    ($t:ident) => {
+        unsafe impl<F: Fn() -> u8 + Send, const N: usize> Sync for $t<F, { N > 0 }> {}
+        unsafe impl std::alloc::GlobalAlloc for $t {}
+    };
+}
 ";
     let found = find_impls("x.rs", snippet);
     let got: Vec<(String, String, usize)> = found
@@ -375,6 +503,12 @@ fn body() {
             ("Send".to_string(), "H".to_string(), 29),
             ("Sync".to_string(), "H".to_string(), 30),
             ("Send".to_string(), "I".to_string(), 33),
+            ("Send".to_string(), "$t（マクロ内）".to_string(), 37),
+            (
+                "Sync".to_string(),
+                "$t<F,{ N > 0 }>（マクロ内）".to_string(),
+                43
+            ),
         ],
         "走査器の拾い方が変わっている: {found:#?}"
     );
