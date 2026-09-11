@@ -131,13 +131,12 @@ fn find_impls(file: &str, src: &str) -> Vec<Found> {
             continue;
         }
         let rest = rest.trim_start();
-        let rest = if let Some(stripped) = rest.strip_prefix('<') {
-            match stripped.find('>') {
-                Some(close) => &stripped[close + 1..],
-                None => continue,
-            }
-        } else {
-            rest
+        // ジェネリクスの頭 `<…>` は**深さを数えて**読み飛ばす。最初の `>` で切ると
+        // `impl<T: Trait<Option<u8>>> Send for Foo<T>` のように境界がネストした有効な Rust で
+        // トレイト名が `>>` になり、許可リスト一致が緑のまま素通りする（PR#2047 レビュー再確認）。
+        let rest = match skip_generic_header(rest) {
+            Some(after) => after,
+            None => continue,
         };
         let mut tokens = rest.split_whitespace();
         let Some(trait_name) = tokens.next() else {
@@ -149,10 +148,24 @@ fn find_impls(file: &str, src: &str) -> Vec<Found> {
         if tokens.next() != Some("for") {
             continue;
         }
-        let Some(ty) = tokens.next() else {
+        // 型は `for` の後ろから本体の `{` まで（`Foo<T, U>` のように空白を含みうる）。
+        // `where` 節が挟まる形は、そこまでを型とする。
+        let after_for = rest
+            .trim_start()
+            .strip_prefix(trait_name)
+            .and_then(|s| s.trim_start().strip_prefix("for"))
+            .unwrap_or("");
+        let Some(brace) = after_for.find('{') else {
             continue;
         };
-        let ty = ty.trim_end_matches(['{', '}']);
+        let ty = after_for[..brace].trim();
+        let ty = match ty.find(" where ") {
+            Some(w) => ty[..w].trim(),
+            None => ty,
+        };
+        if ty.is_empty() {
+            continue;
+        }
         out.push(Found {
             file: file.to_string(),
             ty: ty.to_string(),
@@ -161,6 +174,32 @@ fn find_impls(file: &str, src: &str) -> Vec<Found> {
         });
     }
     out
+}
+
+/// `impl` の直後に `<…>` があれば、`<` と `>` の対応を数えて閉じたところまで読み飛ばす。
+/// 無ければそのまま返す。閉じないなら `None`（壊れたソースは拾わない）。
+///
+/// `->`（関数ポインタ型の戻り値）の `>` は対応の `>` ではないので数えない。
+fn skip_generic_header(s: &str) -> Option<&str> {
+    let Some(inner) = s.strip_prefix('<') else {
+        return Some(s);
+    };
+    let mut depth = 1usize;
+    let mut prev = '<';
+    for (i, c) in inner.char_indices() {
+        match c {
+            '<' => depth += 1,
+            '>' if prev != '-' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(&inner[i + c.len_utf8()..]);
+                }
+            }
+            _ => {}
+        }
+        prev = c;
+    }
+    None
 }
 
 fn scan() -> Vec<Found> {
@@ -317,6 +356,9 @@ fn every_unsafe_send_sync_impl_carries_a_safety_comment() {
 /// - `unsafe` と `impl` の間が改行・タブ・複数空白でも拾う（PR#2047 レビュー P2。ここが
 ///   半角空白 1 個に固定されていると、`unsafe` の直後で改行すれば許可リストを素通りできる）。
 /// - `unsafe_impl` のような識別子は拾わない。
+/// - ジェネリクス境界がネストしていても（`impl<T: Trait<Option<u8>>>`）拾う。型引数が複数
+///   （`Foo<T, U>`）でも、`where` 節が付いても、型名を正しく切り出す（PR#2047 レビュー再確認。
+///   最初の `>` で切るとトレイト名が `>>` になって素通りしていた）。
 #[test]
 fn the_scanner_sees_indented_impls_and_ignores_comments() {
     let snippet = "\
@@ -341,6 +383,11 @@ unsafe\timpl   Sync for D {}
 struct E;
 unsafe  impl<T>Sync for E {}
 fn unsafe_impl() {}
+struct F<T, U>(T, U);
+unsafe impl<T: Iterator<Item = Option<u8>>, U> Send for F<T, U> {}
+unsafe impl<T, U> Sync for F<T, U> where T: Send {}
+struct G<T>(T);
+unsafe impl<F: Fn() -> Option<u8>> Send for G<F> {}
 ";
     let found = find_impls("x.rs", snippet);
     let got: Vec<(String, String, usize)> = found
@@ -357,6 +404,9 @@ fn unsafe_impl() {}
             ("Send".to_string(), "D".to_string(), 16),
             ("Sync".to_string(), "D".to_string(), 18),
             ("Sync".to_string(), "E".to_string(), 20),
+            ("Send".to_string(), "F<T, U>".to_string(), 23),
+            ("Sync".to_string(), "F<T, U>".to_string(), 24),
+            ("Send".to_string(), "G<F>".to_string(), 26),
         ],
         "走査器の拾い方が変わっている: {found:#?}"
     );
