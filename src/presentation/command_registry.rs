@@ -2783,6 +2783,22 @@ pub const COMMANDS: &[Command] = &[
         enabled: always,
         checked: None,
     },
+    Command {
+        id: menu::IDM_PREVIEW_COPY_TEXT,
+        name: "preview-copy-text",
+        name_key: "cmd-preview-copy-text",
+        menu_key: Some("menu-preview-copy-text"),
+        glyph: None,
+        // `accel_key: None` なのは `preview-copy-image` と同じ（既定キーは配らない）。
+        // `Ctrl+C` は束縛ではなくレーンの固定処理なので、ここに accel は書かない。
+        accel_key: None,
+        aliases: &["copy-text", "copy-selection"],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::View,
+        enabled: always,
+        checked: None,
+    },
     // プレビューの送り（#1408）。実体は一覧のカーソル移動で、プレビューはカーソルに追随して
     // 切り替わる。`enabled: always` なのは、プレビューの表示・非表示という内部状態を
     // `CommandContext` へ持ち込まないため（他の `IDM_PREVIEW_*` と同じ切り分け）。

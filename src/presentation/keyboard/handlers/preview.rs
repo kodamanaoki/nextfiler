@@ -21,7 +21,8 @@
 //! 拾う chord はプレビュー本文でも同じ動作になる——`Shift+Q`（クラウド管理）・
 //! フォーカス非依存の束縛（`F1` 等）・`Tab`・`Ctrl+{Insert, F4, PageUp, PageDown}`（タブ操作）。
 //! **`Ctrl+Insert` は EDIT の標準コピー chord の一方だが、ここでは新規タブになる**（`Ctrl+C` は
-//! グローバル段に無いので本文でそのままコピーに使える）。
+//! グローバル段に無いので本文でそのままコピーに使える）。`Ctrl+C` は**矩形選択があるときだけ
+//! ここで消費する**（#2003）——無ければ EDIT の既定コピーへ素通しする従来どおりの動作になる。
 //!
 //! # 検索の入力欄はグローバル段より手前で打ち切る
 //!
@@ -31,15 +32,17 @@
 //! 早期 return で守っているのと同じ理由）。
 
 use super::KeyboardStateProvider;
+use crate::presentation::components::menu;
 use crate::presentation::components::preview_host::{
-    ImageOp, NFPV_CLOSE_FIND, NFPV_FIND_NEXT, NFPV_FIND_PREV, NFPV_IMAGE_OP, NFPV_OPEN_FIND,
-    NFPV_SELECT_ALL,
+    ImageOp, NFPV_CLEAR_BLOCK, NFPV_CLOSE_FIND, NFPV_FIND_NEXT, NFPV_FIND_PREV, NFPV_IMAGE_OP,
+    NFPV_OPEN_FIND, NFPV_SELECT_ALL,
 };
-use crate::presentation::keyboard::constants::{KEY_A, KEY_SLASH};
+use crate::presentation::keyboard::constants::{KEY_A, KEY_C, KEY_SLASH};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_ESCAPE, VK_OEM_4, VK_OEM_6, VK_RETURN, VK_TAB,
 };
+use windows::Win32::UI::WindowsAndMessaging::WM_COMMAND;
 
 /// 本文のキー処理が見るホストの状態（#1362）。
 ///
@@ -53,14 +56,20 @@ pub struct PreviewBodyState {
     pub shows_image: bool,
     /// 検索バーが開いているか（＝`Esc` に閉じる先があるか）。
     pub find_open: bool,
+    /// 矩形選択があるか（＝`Ctrl+C`・`Esc` をこのレーンで消費するか、#2003）。
+    pub block_selected: bool,
 }
 
 /// プレビューペインにフォーカスがあるときのキー処理。
-pub struct PreviewKeyHandler;
+pub struct PreviewKeyHandler {
+    /// コマンド（`WM_COMMAND`）の宛先。矩形のコピーだけがここへ行く（他はホストへの
+    /// 私有メッセージ）。
+    main_hwnd: HWND,
+}
 
 impl PreviewKeyHandler {
-    pub fn new() -> Self {
-        Self
+    pub fn new(main_hwnd: HWND) -> Self {
+        Self { main_hwnd }
     }
 
     /// 本文（ホスト自身か本文の EDIT）にフォーカスがあるとき。
@@ -90,6 +99,13 @@ impl PreviewKeyHandler {
             provider.send_message(host_hwnd, NFPV_CLOSE_FIND, WPARAM(0), LPARAM(0));
             return true;
         }
+        // 帯が閉じている（または無い）ときの `Esc` は矩形選択（#2003）を捨てる。**帯が開いて
+        // いればそちらを先に閉じる**（上の分岐）——2 回 `Esc` を押すことになるが、1 回で両方
+        // 消すと「何を消したか」が利用者から見えなくなる。矩形が無ければ消費しない（#1379）。
+        if vkey == VK_ESCAPE.0 && state.block_selected {
+            provider.send_message(host_hwnd, NFPV_CLEAR_BLOCK, WPARAM(0), LPARAM(0));
+            return true;
+        }
         // `Ctrl+A` で本文をすべて選ぶ。
         //
         // **読み取り専用（`ES_READONLY`）の EDIT は `Ctrl+A` を実装していない**（実測。同じ窓を
@@ -100,6 +116,23 @@ impl PreviewKeyHandler {
         // ここで消費しても一覧のキーは 1 つも減らない。
         if vkey == KEY_A && ctrl_pressed && state.shows_text {
             provider.send_message(host_hwnd, NFPV_SELECT_ALL, WPARAM(0), LPARAM(0));
+            return true;
+        }
+        // `Ctrl+C` は**矩形選択があるときだけ**消費する（#2003）。EDIT 自身の（線形の）選択は
+        // 既定処理がそのままコピーするので、矩形が無ければここは何もせず素通しにする——
+        // グローバル段に `Ctrl+C` は無いので、素通しの先は EDIT の既定コピーになる。
+        //
+        // **送るのはホストへの私有メッセージではなく `IDM_PREVIEW_COPY_TEXT` のコマンド。**
+        // 右クリックの「選択範囲をコピー」と同じ `PreviewController::copy_text` へ落とし、
+        // クリップボードに載らなかったときのトーストを 1 か所から出す（ホストは
+        // `WindowState` を持たず、ログに書いても利用者には届かない）。
+        if vkey == KEY_C && ctrl_pressed && state.block_selected {
+            provider.send_message(
+                self.main_hwnd,
+                WM_COMMAND,
+                WPARAM(menu::IDM_PREVIEW_COPY_TEXT),
+                LPARAM(0),
+            );
             return true;
         }
         // `[` / `]` で画像を左右へ 90 度回す（#1488）。
@@ -168,12 +201,6 @@ impl PreviewKeyHandler {
     }
 }
 
-impl Default for PreviewKeyHandler {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -183,15 +210,20 @@ mod tests {
     use windows::Win32::UI::Input::KeyboardAndMouse::{VK_DOWN, VK_HOME, VK_NEXT};
 
     const HOST: usize = 1;
+    const MAIN: usize = 2;
 
     fn host() -> HWND {
         test_hwnd(HOST)
     }
 
+    fn main() -> HWND {
+        test_hwnd(MAIN)
+    }
+
     /// キー 1 打の結果。`Sent::Other` に載る私有メッセージ ID をそのまま見る。
     fn body_in(vkey: u16, ctrl: bool, state: PreviewBodyState) -> (bool, Vec<Sent>) {
         let p = RecordingProvider::new();
-        let consumed = PreviewKeyHandler::new().handle_body(vkey, ctrl, host(), state, &p);
+        let consumed = PreviewKeyHandler::new(main()).handle_body(vkey, ctrl, host(), state, &p);
         (consumed, p.take_sent())
     }
 
@@ -204,6 +236,7 @@ mod tests {
                 shows_text: true,
                 shows_image: false,
                 find_open,
+                block_selected: false,
             },
         )
     }
@@ -217,13 +250,28 @@ mod tests {
                 shows_text: false,
                 shows_image: true,
                 find_open: false,
+                block_selected: false,
+            },
+        )
+    }
+
+    /// テキストを映していて矩形選択がある状態（#2003）。検索は閉じている。
+    fn block(vkey: u16, ctrl: bool, find_open: bool) -> (bool, Vec<Sent>) {
+        body_in(
+            vkey,
+            ctrl,
+            PreviewBodyState {
+                shows_text: true,
+                shows_image: false,
+                find_open,
+                block_selected: true,
             },
         )
     }
 
     fn find(vkey: u16, shift: bool) -> (bool, Vec<Sent>) {
         let p = RecordingProvider::new();
-        let consumed = PreviewKeyHandler::new().handle_find(vkey, shift, host(), &p);
+        let consumed = PreviewKeyHandler::new(main()).handle_find(vkey, shift, host(), &p);
         (consumed, p.take_sent())
     }
 
@@ -355,6 +403,42 @@ mod tests {
             body(VK_ESCAPE.0, false, true),
             (true, vec![Sent::Other(NFPV_CLOSE_FIND, 0)])
         );
+    }
+
+    /// `Ctrl+C` は矩形選択があるときだけ消費する（#2003）。無ければ EDIT の既定コピーへ素通し。
+    ///
+    /// **送る先はホストへの私有メッセージではなく、メインウィンドウへの `IDM_PREVIEW_COPY_TEXT`。**
+    /// 右クリックと同じ `copy_text` へ落とすことで、載らなかったときのトーストが `Ctrl+C` でも
+    /// 出る。ここをホスト宛へ戻す変更は、このテストが落として気づかせる。
+    #[test]
+    fn ctrl_c_copies_the_block_only_while_one_exists() {
+        assert_eq!(
+            block(KEY_C, true, false),
+            (true, vec![Sent::Command(menu::IDM_PREVIEW_COPY_TEXT)])
+        );
+        assert_eq!(body(KEY_C, true, false), (false, vec![]));
+    }
+
+    /// `Esc` は帯が開いていればそちらを先に閉じ、閉じてから（または最初から帯が無ければ）
+    /// 矩形選択を捨てる。どちらも無ければ素通し（#2003）。
+    #[test]
+    fn escape_closes_the_find_bar_before_dropping_the_block() {
+        assert_eq!(
+            block(VK_ESCAPE.0, false, true),
+            (true, vec![Sent::Other(NFPV_CLOSE_FIND, 0)])
+        );
+        assert_eq!(
+            block(VK_ESCAPE.0, false, false),
+            (true, vec![Sent::Other(NFPV_CLEAR_BLOCK, 0)])
+        );
+        assert_eq!(body(VK_ESCAPE.0, false, false), (false, vec![]));
+    }
+
+    /// 矩形が無ければ、`Ctrl` の有無に関わらず `C` は EDIT へ渡る（#2003）。
+    #[test]
+    fn plain_c_and_ctrl_c_without_a_block_reach_the_edit() {
+        assert_eq!(block(KEY_C, false, false), (false, vec![]));
+        assert_eq!(image(KEY_C, true), (false, vec![]));
     }
 
     #[test]

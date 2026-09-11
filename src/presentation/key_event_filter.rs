@@ -59,7 +59,7 @@ impl KeyEventFilter {
             address_bar_handler: AddressBarKeyHandler::new(main_hwnd),
             filter_input_handler: FilterInputKeyHandler::new(main_hwnd),
             command_input_handler: CommandInputKeyHandler::new(main_hwnd),
-            preview_handler: PreviewKeyHandler::new(),
+            preview_handler: PreviewKeyHandler::new(main_hwnd),
         }
     }
 
@@ -74,7 +74,7 @@ impl KeyEventFilter {
             address_bar_handler: AddressBarKeyHandler::new(main_hwnd),
             filter_input_handler: FilterInputKeyHandler::new(main_hwnd),
             command_input_handler: CommandInputKeyHandler::new(main_hwnd),
-            preview_handler: PreviewKeyHandler::new(),
+            preview_handler: PreviewKeyHandler::new(main_hwnd),
         }
     }
 

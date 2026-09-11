@@ -249,6 +249,10 @@ dispatch_commands! {
         crate::presentation::windows::window_state::PreviewController::copy_image(state, window);
     }
 
+    menu::IDM_PREVIEW_COPY_TEXT => {
+        crate::presentation::windows::window_state::PreviewController::copy_text(state, window);
+    }
+
     // プレビューの送り（#1408）。実体は一覧のカーソル移動で、プレビューはカーソルに追随して
     // 切り替わる。対象が無い（非表示・端）はコントローラーがトーストで返すので、ここは腕から
     // 呼ぶだけ（ポップアップを開かないので投函は要らない。`IDM_PREVIEW_LOAD_FULL` と同じ理由）。
