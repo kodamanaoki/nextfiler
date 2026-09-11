@@ -166,11 +166,16 @@ pub trait DialogService: Send + Sync {
     /// プログレスダイアログを作成する（total_items == 1 のとき単ファイル用ダイアログを返す）。
     ///
     /// `job_id` はキャンセルボタン押下時に対象ジョブを特定するために使う。
+    ///
+    /// `slot` はカスケード表示の段（#2021）。進捗ダイアログはジョブごとに 1 枚出るので、
+    /// 同時に開く 2 枚目以降は親の中央から右下へ段の数だけずらす（0 が中央）。段を決めるのは
+    /// 呼び出し側——開いている窓の集合を知っているのは `FileOperationController` だけ。
     fn create_progress_dialog(
         &self,
         parent: HWND,
         total_items: usize,
         job_id: crate::application::job_manager::JobId,
+        slot: usize,
     ) -> Box<dyn ProgressDialog>;
 
     /// リネームダイアログを表示する
@@ -465,17 +470,18 @@ impl DialogService for WindowsDialogService {
         parent: HWND,
         total_items: usize,
         job_id: crate::application::job_manager::JobId,
+        slot: usize,
     ) -> Box<dyn ProgressDialog> {
         if total_items == 1 {
             Box::new(
                 crate::presentation::dialogs::file_progress_dialog::SingleFileProgressDialog::new(
-                    parent, job_id,
+                    parent, job_id, slot,
                 ),
             )
         } else {
             Box::new(
                 crate::presentation::dialogs::file_progress_dialog::MultiFileProgressDialog::new(
-                    parent, job_id,
+                    parent, job_id, slot,
                 ),
             )
         }

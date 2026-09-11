@@ -333,6 +333,7 @@ mod tests {
             _parent: HWND,
             _total_items: usize,
             _job_id: crate::application::job_manager::JobId,
+            _slot: usize,
         ) -> Box<dyn ProgressDialog> {
             Box::new(MockProgressDialog)
         }

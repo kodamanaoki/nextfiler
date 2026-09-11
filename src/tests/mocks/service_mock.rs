@@ -647,6 +647,7 @@ impl DialogService for MockDialogService {
         _parent: HWND,
         _total_items: usize,
         _job_id: JobId,
+        _slot: usize,
     ) -> Box<dyn ProgressDialog> {
         Box::new(MockProgressDialog {
             rate_texts: self.progress_rate_texts.clone(),

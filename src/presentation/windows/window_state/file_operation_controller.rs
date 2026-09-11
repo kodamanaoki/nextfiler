@@ -533,6 +533,7 @@ impl FileOperationController {
                 window,
                 info.total_items,
                 job_id,
+                0,
             );
             let title = crate::fl!("progress-dialog-title-default");
             let _ = dialog.show(&title, &op, state.ui.theme_state.h_font.unwrap_or_default());
