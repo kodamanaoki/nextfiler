@@ -48,14 +48,29 @@ Issue 本文の「Exclusive レーンのキューで順番待ちしているジ�
 現れたら赤くする。走査が全件「対象外」に倒れても緑にならないよう、書き方を並べた見本（陽性対照）と
 実ツリーからの収集件数の下限を対で置いてある。
 
-### 「残り N 件」はレーンを跨いで数えている
+### 「残り N 件」はレーンを跨いで数えていた（#2022 で修正済み）
 
-進捗ダイアログの操作ラベルに付く `progress-remaining-jobs`（「（残り N 件）」）は
-`processing_tasks_count - 1` で、doc は「Exclusive キューに溜まっている残りジョブ数」と説明している。
+進捗ダイアログの操作ラベルに付く `progress-remaining-jobs`（「（残り N 件）」）は当初
+`processing_tasks_count - 1` で、doc は「Exclusive キューに溜まっている残りジョブ数」と説明していた。
 だが `processing_tasks_count` が数えているのは `CompletionRoute` が `Generic` / `GenericNoRefresh` の
 ジョブすべてで、**Concurrent レーンの `APPLY_VIEW_PROPS` / `SYNC_SCAN` / `HASH_FILES` / `FIND_DUPLICATES`
 が混ざる**。これらは待っておらず既に走っているので、「残り」という言葉が指すものと一致しない。
-既存の小さな欠陥として派生 Issue へ分けた。
+既存の小さな欠陥として派生 Issue へ分け、#2022 で `list_jobs()` の記述子から
+**`lane == Exclusive` かつ `status == Queued`** を数える形へ直した
+（`FileOperationController::queued_exclusive_count`）。`processing_tasks_count` はステータスバー用として
+そのまま残る。
+
+`status` だけで絞ると別の形で再発する。`submit()` は Concurrent ジョブも `Queued` で registry に入れ、
+spawn したスレッドが `run_job` に入ってから `Running` にするが、ラベルの更新
+（`record_job_submission` → `refresh_active_dialog_label`）はその `submit()` と同期で走る。投入の瞬間の
+Concurrent ジョブはまず `Queued` に見え、ラベルは次の投入か完了まで更新されないので、
+「（残り 1 件）」が検証の終わりまで出続ける。
+
+同じ隙間は Exclusive の先頭にもある（PR #2048 のレビューで指摘）。レーンが空いているときに投入した
+Exclusive ジョブも、ラベルを組む瞬間はまだ `Queued` で、ワーカーが取り出して `Running` を書くのは
+その後。そのまま数えると検証（Concurrent）のダイアログへ「（残り 1 件）」が付く。`Running` 遷移で
+ラベルを更新する通知経路は足さず、**Exclusive に `Running` が無ければ先頭の 1 件を差し引く**ことで
+純関数のまま解いた——ワーカーは単一スレッドなので、何も走っていなければ先頭は待っていない。
 
 ## #1354 の結論: 一覧 UI を足す（検討クローズにはしない）
 
@@ -338,7 +353,7 @@ seek penalty 自体は `DeviceIoControl` の `IOCTL_STORAGE_QUERY_PROPERTY` に
 | #2019 | ジョブ一覧 UI（モードレス・実行中/待機中の表示・個別キャンセル）（**完了**） | #2018 |
 | #2020 | 完了ジョブのセッション内履歴（結果とエラーの見返し） | #2019 |
 | #2021 | 複数同時進捗の器（進捗ダイアログ 1 枚固定の解消） | #2019 |
-| #2022 | 「残り N 件」がレーンを跨いで数えている件（既存の小さな欠陥） | #2018 |
+| #2022 | 「残り N 件」がレーンを跨いで数えている件（既存の小さな欠陥）（**完了**） | #2018 |
 
 **宛先キーによるレーン分割（圧縮 / 展開の分離を含む）は新規に起票していない。** #1475 自身を
 検討 Issue から実装 Issue へ再スコープしてそのまま使う——この文書がキーの設計と見送る判断

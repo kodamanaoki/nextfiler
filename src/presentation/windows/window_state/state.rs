@@ -245,6 +245,13 @@ pub struct UIState {
     pub main_window: Option<windows::Win32::Foundation::HWND>,
 
     // File Operation Status
+    /// ステータスバーの「処理中 N 件」の材料。`CompletionRoute` が `Generic` /
+    /// `GenericNoRefresh` のジョブを、**レーンも状態も区別せず**数える（投入で +1、完了で -1。
+    /// 加算は `record_job_submission` の 1 か所だけ）。
+    ///
+    /// 進捗ダイアログの「（残り N 件）」は**これを使わない**（#2022）。あちらは Exclusive
+    /// レーンで順番待ちしている件数で、`JobManager::list_jobs()` から引く。1 つのカウントを
+    /// 2 つの意味で使うと、コピー中に始めた検証（Concurrent で並行実行中）まで「残り」に混ざる。
     pub processing_tasks_count: usize,
     /// 進捗ダイアログ（同時に表示するのは常に 1 つ。Exclusive レーンは直列実行のため）。
     pub progress_dialog: Option<Box<dyn ProgressDialog>>,
