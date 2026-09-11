@@ -12,24 +12,118 @@
 //! （`dialog_theme::on_ctl_color` も同じ規則で分岐している）。EDIT へ `DarkMode_CFD` を掛けると
 //! `WM_CTLCOLOR*` が飛ばなくなる（#833 実測）ので、ここで当てるのはスクロールバーのための
 //! `DarkMode_Explorer` だけにする。
+//!
+//! # 矩形（ブロック）選択は EDIT の上に重ねる（#2003）
+//!
+//! EDIT の選択は「開始〜終了」の 1 区間しか表せず、`EM_SETSEL` もその形しか受けないので、
+//! 行ごとに桁範囲を持つ矩形選択は EDIT では表現できない。かといって RichEdit へ移っても矩形
+//! 選択は無く、自前の行レイアウトへ踏み込むと #1362 が避けた費用をそのまま払う。ここでは
+//! **EDIT を残し、サブクラスで 3 つを足す**——(1) 行 index × x ピクセルの選択モデル
+//! （[`super::block_selection`]）、(2) `WM_PAINT` の後に更新領域へクリップして塗り直す
+//! 重ね描き、(3) `Alt`+ドラッグのマウス処理と行ごとの切り出し。
+//!
+//! **重ね描きが成立する不変条件は「矩形があるあいだ EDIT 自身の選択は空」である。** EDIT は
+//! 選択の変化を `WM_PAINT` を経ずに直接描く（実測: `EM_SETSEL` の直後、`UpdateWindow` の前に
+//! ハイライト色が載り、paint 回数は増えない）。EDIT の選択が動くと重ね描きの上から塗られる
+//! ので、矩形を始めるときに EDIT の選択をキャレットだけへ畳み、EDIT の選択が変わる操作
+//! （`EM_SETSEL`・キーボード移動・Alt なしクリック）では矩形のほうを捨てる。スクロールは
+//! `ScrollWindow` で画素ごと動くので、矩形は行に張り付いたまま動き、露出した帯だけが
+//! `WM_PAINT` で塗り直される。
+//!
+//! 行の同定は `EM_LINEINDEX` / `EM_GETFIRSTVISIBLELINE`（32bit）で行い、`EM_CHARFROMPOS` は
+//! 使わない——戻り値が 16bit に丸まる（#1362 の `EM_GETSEL` と同型。70,000 行で実測）。
+//! x → 桁は `GetTextExtentExPointW` の累積幅で、タブだけは GDI が展開しないので自前で
+//! `8 × tmAveCharWidth` の位置へ飛ばす。
 
-use windows::Win32::Foundation::RECT;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::Graphics::Gdi::HFONT;
-use windows::Win32::UI::Controls::{
-    EM_GETSEL, EM_SCROLLCARET, EM_SETLIMITTEXT, EM_SETSEL, SetWindowTheme,
+use super::block_selection::{
+    BlockPoint, BlockSelection, RowSpan, char_boundaries, join_rows, line_at, row_span,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
-use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
+use std::cell::RefCell;
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT, CreateRectRgn, CreateSolidBrush, DeleteObject,
+    ETO_CLIPPED, ExtTextOutW, FillRect, GetDC, GetSysColor, GetTextExtentExPointW, GetTextMetricsW,
+    GetUpdateRgn, HDC, HFONT, HGDIOBJ, InvalidateRect, ReleaseDC, ScreenToClient, SelectClipRgn,
+    SelectObject, SetBkMode, SetTextColor, TEXTMETRICW, TRANSPARENT,
+};
+use windows::Win32::UI::Controls::{
+    EM_GETFIRSTVISIBLELINE, EM_GETLINE, EM_GETLINECOUNT, EM_GETRECT, EM_GETSEL, EM_LINEINDEX,
+    EM_LINELENGTH, EM_LINESCROLL, EM_SCROLLCARET, EM_SETLIMITTEXT, EM_SETSEL, SetWindowTheme,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetCapture, GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_CONTROL, VK_LWIN, VK_MENU,
+    VK_RWIN, VK_SHIFT,
+};
+use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, ES_AUTOVSCROLL, ES_MULTILINE, ES_NOHIDESEL, ES_READONLY, GetParent, HMENU,
-    MoveWindow, SW_HIDE, SW_SHOW, SendMessageW, SetWindowTextW, ShowWindow, WINDOW_EX_STYLE,
-    WINDOW_STYLE, WM_CONTEXTMENU, WM_SETFONT, WS_CHILD, WS_VSCROLL,
+    CreateWindowExW, ES_AUTOVSCROLL, ES_MULTILINE, ES_NOHIDESEL, ES_READONLY, GetCursorPos,
+    GetParent, HMENU, KillTimer, MoveWindow, SW_HIDE, SW_SHOW, SendMessageW, SetTimer,
+    SetWindowTextW, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CAPTURECHANGED, WM_CONTEXTMENU,
+    WM_COPY, WM_GETFONT, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_PAINT, WM_SETFONT, WM_SETTEXT, WM_SIZE, WM_TIMER, WS_CHILD, WS_VSCROLL,
 };
 use windows::core::{PCWSTR, w};
 
 /// 本文 EDIT のサブクラス ID。
 const BODY_SUBCLASS_ID: usize = 1;
+
+/// 矩形選択のドラッグ中、ペインの外へ出たときの自動スクロールのタイマー ID（#2003）。
+const BLOCK_SCROLL_TIMER_ID: usize = 0x2003;
+/// 自動スクロールの間隔（ms）。EDIT 自身のドラッグ選択の自動スクロールと同程度の速さ。
+const BLOCK_SCROLL_INTERVAL_MS: u32 = 50;
+/// EDIT の既定のタブ幅は平均文字幅の 8 倍（`EM_SETTABSTOPS` を送っていない本文に対して）。
+const EDIT_DEFAULT_TAB_CHARS: i32 = 8;
+
+/// 矩形選択の状態（#2003）。サブクラスへ `dwRefData` として生ポインタで渡す。
+///
+/// `RefCell` なのは、`TextBody` のメソッド（`&self`）とサブクラス手続きの両方から触るため。
+/// UI スレッドの上でしか動かないので競合はしないが、**借用を握ったまま Win32 を呼ばない**
+/// （`SetFocus` / `EM_LINESCROLL` は同期で再入する）。
+#[derive(Default)]
+struct BlockState {
+    /// 現在の矩形。`None` は選択なし。幅 0 の矩形は作らない（`is_empty` なら捨てる）。
+    selection: Option<BlockSelection>,
+    /// `Alt`+ドラッグの最中か（マウスを捕捉している）。
+    dragging: bool,
+}
+
+/// 矩形選択の算出に要る EDIT の寸法。塗るたび・切り出すたびに EDIT から取り直す。
+#[derive(Debug, Clone, Copy)]
+struct EditMetrics {
+    /// 書式矩形（`EM_GETRECT`）。本文はこの中に描かれ、行の x 原点は `left`。
+    /// **左余白（`EM_GETMARGINS`）は既にこの矩形へ畳まれている**（実測: 余白 3 のとき
+    /// `left` = 3 で、`EM_POSFROMCHAR(0).x` も 3）。余白をもう一度足すと全桁が右へずれる。
+    fmt: RECT,
+    first_visible: i32,
+    line_count: i32,
+    /// 1 行の高さ。EDIT は `tmHeight` で行を刻む（external leading は足さない。実測）。
+    line_height: i32,
+    /// タブ幅（ピクセル）。
+    tab_width: i32,
+    font: HFONT,
+}
+
+impl EditMetrics {
+    /// 行の x 原点（桁 0 の x）。横スクロールは無い（`ES_AUTOHSCROLL` を付けていない）ので
+    /// 全行で同じ。
+    fn origin_x(&self) -> i32 {
+        self.fmt.left
+    }
+
+    /// 見た目の行 `line` の上端 y。
+    fn line_top(&self, line: i32) -> i32 {
+        self.fmt.top + (line - self.first_visible) * self.line_height
+    }
+
+    /// 書式矩形に収まる最後の行（部分的に見えている行を含む）。
+    fn last_visible(&self) -> i32 {
+        if self.line_height <= 0 {
+            return self.first_visible;
+        }
+        let rows = (self.fmt.bottom - self.fmt.top + self.line_height - 1) / self.line_height;
+        (self.first_visible + rows).min(self.line_count - 1)
+    }
+}
 
 /// EDIT が一度に抱えられる文字数の上限。
 ///
@@ -49,6 +143,20 @@ const TEXT_LIMIT_CHARS: usize = 32 * 1024 * 1024;
 /// 本文を載せる読み取り専用の EDIT。
 pub struct TextBody {
     hwnd: HWND,
+    /// 矩形選択の状態（#2003）。サブクラス手続きが `dwRefData` 経由で同じ Box を見る。
+    block: Box<RefCell<BlockState>>,
+}
+
+impl Drop for TextBody {
+    fn drop(&mut self) {
+        // サブクラスは `block` の生ポインタを持っているので、Box を落とす前に外す。
+        // ホスト（親）の `WM_DESTROY` で `HostState` ごと落ちる時点では EDIT はまだ生きている
+        // （子の破棄は親の `WM_DESTROY` の後）。外せなかった（窓が既に無い）なら以後この
+        // 手続きは呼ばれないので、そのまま落として問題ない。
+        unsafe {
+            let _ = RemoveWindowSubclass(self.hwnd, Some(body_subclass_proc), BODY_SUBCLASS_ID);
+        }
+    }
 }
 
 impl TextBody {
@@ -85,6 +193,7 @@ impl TextBody {
             )
         }
         .ok()?;
+        let block: Box<RefCell<BlockState>> = Box::default();
         unsafe {
             SendMessageW(
                 hwnd,
@@ -92,10 +201,17 @@ impl TextBody {
                 Some(WPARAM(TEXT_LIMIT_CHARS)),
                 Some(LPARAM(0)),
             );
-            // 右クリックを親（ホスト）へ通す（下の `body_subclass_proc` 参照）。
-            let _ = SetWindowSubclass(hwnd, Some(body_subclass_proc), BODY_SUBCLASS_ID, 0);
+            // 右クリックを親（ホスト）へ通し、矩形選択を載せる（下の `body_subclass_proc` 参照）。
+            // `dwRefData` は Box の中身へのポインタ。Box は `TextBody` が所有し、`Drop` で
+            // サブクラスを外してから落ちる。
+            let _ = SetWindowSubclass(
+                hwnd,
+                Some(body_subclass_proc),
+                BODY_SUBCLASS_ID,
+                &*block as *const RefCell<BlockState> as usize,
+            );
         }
-        Some(Self { hwnd })
+        Some(Self { hwnd, block })
     }
 
     pub fn hwnd(&self) -> HWND {
@@ -214,23 +330,73 @@ impl TextBody {
         }
         (start, end)
     }
+
+    /// EDIT 自身の（線形の）選択が空でないか。
+    pub fn has_linear_selection(&self) -> bool {
+        let (start, end) = self.selection();
+        start != end
+    }
+
+    /// EDIT 自身の選択をクリップボードへ（`WM_COPY`。読み取り専用でも効く）。
+    pub fn copy_linear_selection(&self) {
+        unsafe {
+            SendMessageW(self.hwnd, WM_COPY, Some(WPARAM(0)), Some(LPARAM(0)));
+        }
+    }
+
+    // --- 矩形選択（#2003）---
+
+    /// 幅のある矩形選択があるか。
+    pub fn has_block_selection(&self) -> bool {
+        self.block.borrow().selection.is_some()
+    }
+
+    /// 矩形選択を捨てる（塗りも消す）。無ければ何もしない。
+    pub fn clear_block_selection(&self) {
+        unsafe { clear_block(self.hwnd, &self.block) };
+    }
+
+    /// 矩形選択を EDIT クライアント座標 `(x, y)` から始める。
+    ///
+    /// マウスの `Alt`+クリックが通る関数で、テストからも同じ経路で矩形を作れるように公開
+    /// している。EDIT 自身の選択はキャレットだけへ畳む（モジュール doc の不変条件）。
+    pub fn begin_block_at(&self, x: i32, y: i32) {
+        unsafe { begin_block(self.hwnd, &self.block, x, y, false) };
+    }
+
+    /// 矩形選択の対角を `(x, y)` へ伸ばす。矩形が無ければ何もしない。
+    pub fn extend_block_to(&self, x: i32, y: i32) {
+        unsafe { extend_block(self.hwnd, &self.block, x, y) };
+    }
+
+    /// 矩形選択の中身。各行の該当する桁範囲を切り出し、`\r\n` で連結したもの。
+    /// 矩形が無ければ `None`。
+    pub fn block_text(&self) -> Option<String> {
+        let selection = self.block.borrow().selection?;
+        unsafe { Some(block_text(self.hwnd, selection)) }
+    }
 }
 
-/// 本文 EDIT のサブクラス。右クリックだけを親へ通す。
+/// 本文 EDIT のサブクラス。右クリックを親へ通し、矩形選択を載せる。
 ///
 /// **EDIT クラスは `WM_CONTEXTMENU` を自分で処理して標準メニュー（コピー / すべて選択）を出し、
 /// 親へ転送しない。** 本文の EDIT は内容領域のほぼ全域を覆うので、素のままだと
 /// 「文字コードを指定して再表示」（#1361）へ繋がるホストの `WM_CONTEXTMENU` には
 /// **12 論理px の余白でしか当たらなくなる**。ここで親へ回して従来どおりの入口を保つ。
+/// その結果 EDIT 標準のコピーメニューも出なくなるので、コピーの入口はキー（`Ctrl+C`）と
+/// ホストの右クリックメニュー（`IDM_PREVIEW_COPY_TEXT`）になる。
 ///
-/// 選択とコピーは `Ctrl+C` / `Ctrl+A` と、右クリックメニューに載せた項目（ホスト側）で行える。
+/// 矩形選択（#2003）のメッセージはここが**唯一の合流点**である。EDIT の状態が変わる操作
+/// （`WM_SETTEXT` / `WM_SETFONT` / `WM_SIZE` / `EM_SETSEL` / キー / Alt なしクリック）は
+/// 呼び出し元がどこであれ EDIT へのメッセージに畳まれるので、呼び出し元ごとに「矩形を捨てる」
+/// を書かず、ここで一括して捨てる。
 unsafe extern "system" fn body_subclass_proc(
     hwnd: HWND,
     msg: u32,
     wparam: WPARAM,
     lparam: LPARAM,
     _id: usize,
-    _data: usize,
+    data: usize,
 ) -> LRESULT {
     unsafe {
         if msg == WM_CONTEXTMENU
@@ -245,7 +411,475 @@ unsafe extern "system" fn body_subclass_proc(
                 Some(lparam),
             );
         }
-        DefSubclassProc(hwnd, msg, wparam, lparam)
+        // SAFETY: `dwRefData` は `TextBody::create` が渡した `Box<RefCell<BlockState>>` の中身で、
+        // `TextBody::drop` がサブクラスを外すまで生きている。
+        let Some(block) = (data as *const RefCell<BlockState>).as_ref() else {
+            return DefSubclassProc(hwnd, msg, wparam, lparam);
+        };
+        match msg {
+            WM_PAINT => {
+                if block.borrow().selection.is_none() {
+                    return DefSubclassProc(hwnd, msg, wparam, lparam);
+                }
+                // 更新領域を控えてから EDIT に描かせ、**その領域だけ**に矩形を塗り直す。
+                // 領域の外は前回の塗りが残っている（スクロールなら画素ごと動いている）ので
+                // 触らない。全面に塗ると `ScrollWindow` で動いた分と二重になる。
+                let rgn = CreateRectRgn(0, 0, 0, 0);
+                let _ = GetUpdateRgn(hwnd, rgn, false);
+                let result = DefSubclassProc(hwnd, msg, wparam, lparam);
+                // 借用を外してから塗る（塗りの中で EDIT へ送るメッセージがこの手続きを再入する）。
+                let selection = block.borrow().selection;
+                if let Some(selection) = selection {
+                    let hdc = GetDC(Some(hwnd));
+                    if !hdc.is_invalid() {
+                        SelectClipRgn(hdc, Some(rgn));
+                        paint_block(hwnd, hdc, selection);
+                        ReleaseDC(Some(hwnd), hdc);
+                    }
+                }
+                let _ = DeleteObject(HGDIOBJ(rgn.0));
+                result
+            }
+            WM_LBUTTONDOWN => {
+                let (x, y) = client_point(lparam);
+                if GetKeyState(VK_MENU.0 as i32) < 0 {
+                    // `Alt`+クリックで矩形を始める（`Shift` も押していれば既存の矩形を伸ばす）。
+                    // EDIT の既定処理へは渡さない——渡すと EDIT 自身のドラッグ選択が始まり、
+                    // 不変条件（EDIT の選択は空）が崩れる。フォーカスは EDIT が取るはずだった
+                    // ぶんを自分で取る。
+                    let _ = SetFocus(Some(hwnd));
+                    let extend = GetKeyState(VK_SHIFT.0 as i32) < 0;
+                    begin_block(hwnd, block, x, y, extend);
+                    block.borrow_mut().dragging = true;
+                    SetCapture(hwnd);
+                    return LRESULT(0);
+                }
+                // Alt なしのクリックは EDIT のキャレット移動・選択。矩形は捨てて素通し。
+                clear_block(hwnd, block);
+                DefSubclassProc(hwnd, msg, wparam, lparam)
+            }
+            WM_MOUSEMOVE if block.borrow().dragging => {
+                let (x, y) = client_point(lparam);
+                drag_block_to(hwnd, block, x, y);
+                LRESULT(0)
+            }
+            WM_TIMER if wparam.0 == BLOCK_SCROLL_TIMER_ID => {
+                // ペインの外で止まっているカーソルぶんのスクロールを続ける。捕捉が外れていたら
+                // （`WM_CAPTURECHANGED` を取りこぼした場合の保険）止める。
+                if block.borrow().dragging && GetCapture() == hwnd {
+                    let mut pt = POINT::default();
+                    if GetCursorPos(&mut pt).is_ok() {
+                        let _ = ScreenToClient(hwnd, &mut pt);
+                        drag_block_to(hwnd, block, pt.x, pt.y);
+                    }
+                } else {
+                    let _ = KillTimer(Some(hwnd), BLOCK_SCROLL_TIMER_ID);
+                }
+                LRESULT(0)
+            }
+            WM_LBUTTONUP if block.borrow().dragging => {
+                // `ReleaseCapture` は同期で `WM_CAPTURECHANGED` を起こし、そこでドラッグを
+                // 終える（外から捕捉を取り上げられた場合と同じ経路にする）。
+                let _ = ReleaseCapture();
+                LRESULT(0)
+            }
+            WM_CAPTURECHANGED => {
+                end_drag(hwnd, block);
+                DefSubclassProc(hwnd, msg, wparam, lparam)
+            }
+            WM_LBUTTONDBLCLK => {
+                clear_block(hwnd, block);
+                DefSubclassProc(hwnd, msg, wparam, lparam)
+            }
+            WM_KEYDOWN => {
+                // 修飾キー単独では捨てない（`Ctrl` を押した時点で消えると `Ctrl+C` が
+                // 空振りする）。それ以外のキーは EDIT のキャレットか選択を動かすので捨てる。
+                // `Ctrl+C` / `Esc` 自体はキーのレーン（`PreviewKeyHandler`）が先に消費して
+                // いるので、矩形があるあいだここへは届かない。
+                let vk = wparam.0 as u16;
+                let is_modifier =
+                    [VK_SHIFT.0, VK_CONTROL.0, VK_MENU.0, VK_LWIN.0, VK_RWIN.0].contains(&vk);
+                if !is_modifier {
+                    clear_block(hwnd, block);
+                }
+                DefSubclassProc(hwnd, msg, wparam, lparam)
+            }
+            // 本文・フォント・寸法が変わると行の折り返しが変わり、矩形の行 index も x も
+            // 別の場所を指す。EDIT 自身の選択が変わるときは重ね描きの上から塗られる。
+            // どれも矩形を捨てる（`EM_SETSEL` は `begin_block` 自身も送るので、そちらは
+            // 先に捨ててから送っている）。
+            WM_SETTEXT | WM_SETFONT | WM_SIZE => {
+                clear_block(hwnd, block);
+                DefSubclassProc(hwnd, msg, wparam, lparam)
+            }
+            EM_SETSEL => {
+                clear_block(hwnd, block);
+                DefSubclassProc(hwnd, msg, wparam, lparam)
+            }
+            _ => DefSubclassProc(hwnd, msg, wparam, lparam),
+        }
+    }
+}
+
+/// `WM_LBUTTONDOWN` などの `lParam` からクライアント座標を取り出す（符号付き 16bit × 2）。
+fn client_point(lparam: LPARAM) -> (i32, i32) {
+    let x = (lparam.0 & 0xFFFF) as u16 as i16 as i32;
+    let y = ((lparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
+    (x, y)
+}
+
+/// EDIT から寸法一式を取る。フォントが無い（`WM_SETFONT` 前）なら `None`。
+unsafe fn edit_metrics(hwnd: HWND) -> Option<EditMetrics> {
+    unsafe {
+        let font =
+            HFONT(SendMessageW(hwnd, WM_GETFONT, Some(WPARAM(0)), Some(LPARAM(0))).0 as *mut _);
+        let mut fmt = RECT::default();
+        SendMessageW(
+            hwnd,
+            EM_GETRECT,
+            Some(WPARAM(0)),
+            Some(LPARAM(&mut fmt as *mut RECT as isize)),
+        );
+        let first_visible = SendMessageW(
+            hwnd,
+            EM_GETFIRSTVISIBLELINE,
+            Some(WPARAM(0)),
+            Some(LPARAM(0)),
+        )
+        .0 as i32;
+        let line_count =
+            SendMessageW(hwnd, EM_GETLINECOUNT, Some(WPARAM(0)), Some(LPARAM(0))).0 as i32;
+
+        let hdc = GetDC(Some(hwnd));
+        if hdc.is_invalid() {
+            return None;
+        }
+        let old = SelectObject(hdc, HGDIOBJ(font.0));
+        let mut tm = TEXTMETRICW::default();
+        let ok = GetTextMetricsW(hdc, &mut tm).as_bool();
+        SelectObject(hdc, old);
+        ReleaseDC(Some(hwnd), hdc);
+        if !ok || tm.tmHeight <= 0 {
+            return None;
+        }
+        Some(EditMetrics {
+            fmt,
+            first_visible,
+            line_count,
+            line_height: tm.tmHeight,
+            tab_width: tm.tmAveCharWidth * EDIT_DEFAULT_TAB_CHARS,
+            font,
+        })
+    }
+}
+
+/// 見た目の行 `line` の文字列（改行を含まない。`EM_GETLINE`）。
+unsafe fn line_text(hwnd: HWND, line: i32) -> Vec<u16> {
+    unsafe {
+        let index = SendMessageW(
+            hwnd,
+            EM_LINEINDEX,
+            Some(WPARAM(line as usize)),
+            Some(LPARAM(0)),
+        )
+        .0;
+        if index < 0 {
+            return Vec::new();
+        }
+        let len = SendMessageW(
+            hwnd,
+            EM_LINELENGTH,
+            Some(WPARAM(index as usize)),
+            Some(LPARAM(0)),
+        )
+        .0
+        .max(0) as usize;
+        if len == 0 {
+            return Vec::new();
+        }
+        // `EM_GETLINE` は先頭の 1 ワードにバッファ長を入れて渡す。コピーされた長さが返る。
+        let mut buf = vec![0u16; len + 1];
+        buf[0] = (len + 1).min(u16::MAX as usize) as u16;
+        let copied = SendMessageW(
+            hwnd,
+            EM_GETLINE,
+            Some(WPARAM(line as usize)),
+            Some(LPARAM(buf.as_mut_ptr() as isize)),
+        )
+        .0
+        .clamp(0, len as isize) as usize;
+        buf.truncate(copied);
+        buf
+    }
+}
+
+/// 行の文字ごとの x 境界（クライアント座標）。`hdc` にはフォントが選択済みであること。
+unsafe fn boundaries_on(hdc: HDC, metrics: &EditMetrics, chars: &[u16]) -> Vec<i32> {
+    let origin = metrics.origin_x();
+    let mut boundaries = char_boundaries(chars, metrics.tab_width, |run| unsafe {
+        let mut dx = vec![0i32; run.len()];
+        let mut size = SIZE::default();
+        let ok = GetTextExtentExPointW(
+            hdc,
+            PCWSTR(run.as_ptr()),
+            run.len() as i32,
+            i32::MAX,
+            None,
+            Some(dx.as_mut_ptr()),
+            &mut size,
+        )
+        .as_bool();
+        if !ok {
+            // 測れなければ幅 0 で並べる（塗りが行頭に寄るだけで落ちはしない）。
+            dx.fill(0);
+        }
+        dx
+    });
+    for b in &mut boundaries {
+        *b += origin;
+    }
+    boundaries
+}
+
+/// EDIT クライアント座標の点を矩形の点へ写す。x は書式矩形の横幅へ、行は本文の範囲へ畳む。
+fn block_point(metrics: &EditMetrics, x: i32, y: i32) -> BlockPoint {
+    BlockPoint {
+        line: line_at(
+            y,
+            metrics.fmt.top,
+            metrics.first_visible,
+            metrics.line_height,
+            metrics.line_count,
+        ),
+        x: x.clamp(metrics.fmt.left, metrics.fmt.right.max(metrics.fmt.left)),
+    }
+}
+
+/// 矩形を `(x, y)` から始める（`extend` なら既存の矩形の対角をそこへ動かす）。
+unsafe fn begin_block(hwnd: HWND, block: &RefCell<BlockState>, x: i32, y: i32, extend: bool) {
+    unsafe {
+        let Some(metrics) = edit_metrics(hwnd) else {
+            return;
+        };
+        let point = block_point(&metrics, x, y);
+        let existing = block.borrow().selection;
+        let selection = match existing {
+            Some(mut sel) if extend => {
+                sel.extend_to(point);
+                sel
+            }
+            _ => BlockSelection::new(point),
+        };
+        // EDIT 自身の選択をキャレットだけへ畳む（不変条件）。`EM_SETSEL` はサブクラスで
+        // 「矩形を捨てる」に繋いであるので、**畳んでから**矩形を置く。
+        let caret = SendMessageW(
+            hwnd,
+            EM_LINEINDEX,
+            Some(WPARAM(point.line as usize)),
+            Some(LPARAM(0)),
+        )
+        .0;
+        block.borrow_mut().selection = None;
+        SendMessageW(
+            hwnd,
+            EM_SETSEL,
+            Some(WPARAM(caret.max(0) as usize)),
+            Some(LPARAM(caret.max(0))),
+        );
+        block.borrow_mut().selection = Some(selection);
+        let _ = InvalidateRect(Some(hwnd), None, false);
+    }
+}
+
+/// 矩形の対角を `(x, y)` へ動かす。矩形が無ければ何もしない。
+unsafe fn extend_block(hwnd: HWND, block: &RefCell<BlockState>, x: i32, y: i32) {
+    unsafe {
+        let Some(metrics) = edit_metrics(hwnd) else {
+            return;
+        };
+        let point = block_point(&metrics, x, y);
+        let mut state = block.borrow_mut();
+        let Some(sel) = state.selection.as_mut() else {
+            return;
+        };
+        if sel.active == point {
+            return;
+        }
+        sel.extend_to(point);
+        drop(state);
+        let _ = InvalidateRect(Some(hwnd), None, false);
+    }
+}
+
+/// ドラッグ中のカーソル位置で矩形を伸ばし、書式矩形の外なら 1 行スクロールしてタイマーで続ける。
+unsafe fn drag_block_to(hwnd: HWND, block: &RefCell<BlockState>, x: i32, y: i32) {
+    unsafe {
+        let Some(metrics) = edit_metrics(hwnd) else {
+            return;
+        };
+        let outside = if y < metrics.fmt.top {
+            Some(-1isize)
+        } else if y >= metrics.fmt.bottom {
+            Some(1)
+        } else {
+            None
+        };
+        if let Some(step) = outside {
+            // スクロールすると `first_visible` が変わるので、伸ばす先は**スクロール後**の
+            // 寸法で決める（`extend_block` が取り直す）。
+            SendMessageW(hwnd, EM_LINESCROLL, Some(WPARAM(0)), Some(LPARAM(step)));
+            SetTimer(
+                Some(hwnd),
+                BLOCK_SCROLL_TIMER_ID,
+                BLOCK_SCROLL_INTERVAL_MS,
+                None,
+            );
+        } else {
+            let _ = KillTimer(Some(hwnd), BLOCK_SCROLL_TIMER_ID);
+        }
+        // 書式矩形の外の y は端の行へ畳む（`line_at` が `first_visible` 基準でクランプする）。
+        let y = y.clamp(
+            metrics.fmt.top,
+            (metrics.fmt.bottom - 1).max(metrics.fmt.top),
+        );
+        extend_block(hwnd, block, x, y);
+    }
+}
+
+/// ドラッグを終える。幅 0 の矩形は捨てる。
+unsafe fn end_drag(hwnd: HWND, block: &RefCell<BlockState>) {
+    unsafe {
+        let mut state = block.borrow_mut();
+        if !state.dragging {
+            return;
+        }
+        state.dragging = false;
+        let empty = state.selection.is_some_and(|s| s.is_empty());
+        if empty {
+            state.selection = None;
+        }
+        drop(state);
+        let _ = KillTimer(Some(hwnd), BLOCK_SCROLL_TIMER_ID);
+        if empty {
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
+    }
+}
+
+/// 矩形を捨てる。あったときだけ塗り直す。
+unsafe fn clear_block(hwnd: HWND, block: &RefCell<BlockState>) {
+    unsafe {
+        let had = block.borrow_mut().selection.take().is_some();
+        if had {
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
+    }
+}
+
+/// 見えている範囲の矩形を塗り直す。`hdc` は更新領域へクリップ済み。
+///
+/// EDIT 自身の選択と同じ系統色（`COLOR_HIGHLIGHT` / `COLOR_HIGHLIGHTTEXT`）で塗る。テーマの
+/// トークンではなくシステム色なのは、同じ窓で線形選択をしたときと見え方を揃えるため
+/// （EDIT の選択はテーマを介さずシステム色で描かれる）。
+unsafe fn paint_block(hwnd: HWND, hdc: HDC, selection: BlockSelection) {
+    unsafe {
+        let Some(metrics) = edit_metrics(hwnd) else {
+            return;
+        };
+        let (top, bottom) = selection.rows();
+        let (x0, x1) = selection.x_range();
+        let first = top.max(metrics.first_visible);
+        let last = bottom.min(metrics.last_visible());
+        if first > last {
+            return;
+        }
+        let brush = CreateSolidBrush(COLORREF(GetSysColor(COLOR_HIGHLIGHT)));
+        let old_font = SelectObject(hdc, HGDIOBJ(metrics.font.0));
+        SetBkMode(hdc, TRANSPARENT);
+        SetTextColor(hdc, COLORREF(GetSysColor(COLOR_HIGHLIGHTTEXT)));
+        for line in first..=last {
+            let chars = line_text(hwnd, line);
+            let boundaries = boundaries_on(hdc, &metrics, &chars);
+            let span = row_span(&boundaries, x0, x1);
+            let y = metrics.line_top(line);
+            let rc = RECT {
+                left: span.fill.0,
+                top: y,
+                right: span.fill.1,
+                bottom: y + metrics.line_height,
+            };
+            if rc.right <= rc.left {
+                continue;
+            }
+            FillRect(hdc, &rc, brush);
+            draw_highlighted_runs(hdc, &chars, &boundaries, span, &rc);
+        }
+        SelectObject(hdc, old_font);
+        let _ = DeleteObject(HGDIOBJ(brush.0));
+    }
+}
+
+/// 塗った矩形の上へ、その桁範囲の文字を反転色で描き直す。タブは描かない（EDIT も描かない。
+/// 文字として渡すとフォントの代替グリフが出る）ので、タブで区切った run ごとに置く。
+unsafe fn draw_highlighted_runs(
+    hdc: HDC,
+    chars: &[u16],
+    boundaries: &[i32],
+    span: RowSpan,
+    clip: &RECT,
+) {
+    const TAB: u16 = 0x0009;
+    let (a, b) = span.cols;
+    let mut i = a;
+    while i < b.min(chars.len()) {
+        if chars[i] == TAB {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < b.min(chars.len()) && chars[i] != TAB {
+            i += 1;
+        }
+        let run = &chars[start..i];
+        unsafe {
+            let _ = ExtTextOutW(
+                hdc,
+                boundaries[start],
+                clip.top,
+                ETO_CLIPPED,
+                Some(clip),
+                PCWSTR(run.as_ptr()),
+                run.len() as u32,
+                None,
+            );
+        }
+    }
+}
+
+/// 矩形の中身を行ごとに切り出して `\r\n` で連結する。
+unsafe fn block_text(hwnd: HWND, selection: BlockSelection) -> String {
+    unsafe {
+        let Some(metrics) = edit_metrics(hwnd) else {
+            return String::new();
+        };
+        let hdc = GetDC(Some(hwnd));
+        if hdc.is_invalid() {
+            return String::new();
+        }
+        let old_font = SelectObject(hdc, HGDIOBJ(metrics.font.0));
+        let (top, bottom) = selection.rows();
+        let (x0, x1) = selection.x_range();
+        let mut rows: Vec<Vec<u16>> = Vec::with_capacity((bottom - top + 1).max(0) as usize);
+        for line in top..=bottom.min(metrics.line_count - 1) {
+            let chars = line_text(hwnd, line);
+            let boundaries = boundaries_on(hdc, &metrics, &chars);
+            let (a, b) = row_span(&boundaries, x0, x1).cols;
+            rows.push(chars[a.min(chars.len())..b.min(chars.len())].to_vec());
+        }
+        SelectObject(hdc, old_font);
+        ReleaseDC(Some(hwnd), hdc);
+        let refs: Vec<&[u16]> = rows.iter().map(|r| r.as_slice()).collect();
+        join_rows(&refs)
     }
 }
 
@@ -351,5 +985,234 @@ mod tests {
             src.encode_utf16().count(),
             "長さが変わるとオフセットの対応が崩れる"
         );
+    }
+
+    // --- 矩形選択（#2003）。本物の EDIT を message-only な親の下に立てて測る ---
+
+    use windows::Win32::UI::Controls::EM_POSFROMCHAR;
+    use windows::Win32::UI::WindowsAndMessaging::{DestroyWindow, HWND_MESSAGE};
+
+    /// 等幅フォントを当て、折り返しが起きない幅で本文を載せた EDIT。
+    struct Fixture {
+        parent: HWND,
+        body: Option<TextBody>,
+        font: HFONT,
+    }
+
+    impl Fixture {
+        fn with(text: &str) -> Self {
+            let parent = unsafe {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE::default(),
+                    w!("STATIC"),
+                    w!(""),
+                    WINDOW_STYLE::default(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    Some(HWND_MESSAGE),
+                    None,
+                    None,
+                    None,
+                )
+            }
+            .expect("message-only な親ウィンドウ");
+            let body = TextBody::create(parent, 1).expect("本文の EDIT");
+            let font = super::super::create_mono_font(96).expect("等幅フォント");
+            body.set_font(Some(font));
+            body.set_bounds(&RECT {
+                left: 0,
+                top: 0,
+                right: 600,
+                bottom: 300,
+            });
+            body.set_text(&to_edit_text(text));
+            Self {
+                parent,
+                body: Some(body),
+                font,
+            }
+        }
+
+        fn body(&self) -> &TextBody {
+            self.body.as_ref().unwrap()
+        }
+
+        /// `EM_POSFROMCHAR` の x（EDIT 自身が置いた位置）。
+        fn pos_x(&self, index: usize) -> i32 {
+            let pos = unsafe {
+                SendMessageW(
+                    self.body().hwnd(),
+                    EM_POSFROMCHAR,
+                    Some(WPARAM(index)),
+                    Some(LPARAM(0)),
+                )
+            }
+            .0;
+            (pos & 0xFFFF) as u16 as i16 as i32
+        }
+
+        fn line_index(&self, line: i32) -> usize {
+            unsafe {
+                SendMessageW(
+                    self.body().hwnd(),
+                    EM_LINEINDEX,
+                    Some(WPARAM(line as usize)),
+                    Some(LPARAM(0)),
+                )
+            }
+            .0 as usize
+        }
+
+        /// 行 `line` の桁 `col` の境界の少し右（最寄りの境界が `col` になる x）と、行の中央の y。
+        fn point(&self, line: i32, col: usize) -> (i32, i32) {
+            let metrics = unsafe { edit_metrics(self.body().hwnd()) }.expect("寸法");
+            let x = self.pos_x(self.line_index(line) + col) + 1;
+            let y = metrics.line_top(line) + metrics.line_height / 2;
+            (x, y)
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            // EDIT（子）より先に `TextBody` を落としてサブクラスを外す。
+            self.body.take();
+            unsafe {
+                let _ = DestroyWindow(self.parent);
+                let _ = DeleteObject(HGDIOBJ(self.font.0));
+            }
+        }
+    }
+
+    /// **自前で測った桁の境界が、EDIT 自身の文字位置と一致する。** タブ（GDI は展開しない）と
+    /// 全角（幅が 2 倍）を含む行で、全桁を `EM_POSFROMCHAR` と突き合わせる。ここがずれると
+    /// 重ね描きの縁がグリフの途中に来て、コピーされる桁も見た目と食い違う。
+    #[test]
+    fn boundaries_agree_with_the_edit_for_tabs_and_wide_chars() {
+        let fx = Fixture::with("ab\tc日本語\tx");
+        let hwnd = fx.body().hwnd();
+        let metrics = unsafe { edit_metrics(hwnd) }.expect("寸法");
+        let chars = unsafe { line_text(hwnd, 0) };
+        assert_eq!(String::from_utf16_lossy(&chars), "ab\tc日本語\tx");
+        let hdc = unsafe { GetDC(Some(hwnd)) };
+        let old = unsafe { SelectObject(hdc, HGDIOBJ(metrics.font.0)) };
+        let boundaries = unsafe { boundaries_on(hdc, &metrics, &chars) };
+        unsafe {
+            SelectObject(hdc, old);
+            ReleaseDC(Some(hwnd), hdc);
+        }
+        assert_eq!(boundaries.len(), chars.len() + 1);
+        for (i, &b) in boundaries.iter().enumerate().take(chars.len()) {
+            assert_eq!(
+                b,
+                fx.pos_x(i),
+                "桁 {i} の x が EDIT と食い違う: {boundaries:?}"
+            );
+        }
+        assert!(
+            boundaries[3] > boundaries[2] + metrics.tab_width / 2,
+            "タブが展開されていない: {boundaries:?}"
+        );
+    }
+
+    /// **矩形は各行の同じ桁範囲を切り出し、`\r\n` で繋ぐ。** マウスと同じ経路
+    /// （`begin_block_at` / `extend_block_to`）で行 0 桁 2 から行 2 桁 5 へ引く。
+    #[test]
+    fn block_text_takes_the_same_columns_from_every_visual_line() {
+        let fx = Fixture::with("0123456789\nabcdefghij\nKLMNOPQRST");
+        let body = fx.body();
+        assert!(!body.has_block_selection());
+        assert_eq!(body.block_text(), None);
+
+        let (x0, y0) = fx.point(0, 2);
+        let (x1, y1) = fx.point(2, 5);
+        body.begin_block_at(x0, y0);
+        body.extend_block_to(x1, y1);
+
+        assert!(body.has_block_selection());
+        assert_eq!(body.block_text().as_deref(), Some("234\r\ncde\r\nMNO"));
+        // 不変条件: 矩形があるあいだ EDIT 自身の選択は空（キャレットのみ）。
+        assert!(!body.has_linear_selection());
+
+        // 逆向き（右下から左上）でも同じ矩形。
+        body.begin_block_at(x1, y1);
+        body.extend_block_to(x0, y0);
+        assert_eq!(body.block_text().as_deref(), Some("234\r\ncde\r\nMNO"));
+    }
+
+    /// 矩形が本文より短い行にかかると、その行は空（または届く所まで）になり、行数は保つ。
+    #[test]
+    fn short_lines_inside_the_block_yield_empty_or_partial_rows() {
+        let fx = Fixture::with("0123456789\nab\n\nKLMNOPQRST");
+        let body = fx.body();
+        let (x0, y0) = fx.point(0, 4);
+        let (x1, y1) = fx.point(3, 7);
+        body.begin_block_at(x0, y0);
+        body.extend_block_to(x1, y1);
+        assert_eq!(body.block_text().as_deref(), Some("456\r\n\r\n\r\nOPQ"));
+    }
+
+    /// **EDIT の状態が変わる操作はどれも矩形を捨てる。** 呼び出し元ごとではなくサブクラス
+    /// 1 か所（`WM_SETTEXT` / `WM_SETFONT` / `WM_SIZE` / `EM_SETSEL`）で捨てていることの実証。
+    #[test]
+    fn the_block_is_dropped_when_the_text_or_layout_changes() {
+        let fx = Fixture::with("0123456789\nabcdefghij\nKLMNOPQRST");
+        let body = fx.body();
+        let make = || {
+            let (x0, y0) = fx.point(0, 2);
+            let (x1, y1) = fx.point(2, 5);
+            body.begin_block_at(x0, y0);
+            body.extend_block_to(x1, y1);
+            assert!(body.has_block_selection(), "前提: 矩形が立っている");
+        };
+
+        make();
+        body.set_text(&to_edit_text("0123456789\nabcdefghij\nKLMNOPQRST"));
+        assert!(!body.has_block_selection(), "set_text（WM_SETTEXT）");
+
+        make();
+        body.set_font(Some(fx.font));
+        assert!(!body.has_block_selection(), "set_font（WM_SETFONT）");
+
+        make();
+        body.set_bounds(&RECT {
+            left: 0,
+            top: 0,
+            right: 500,
+            bottom: 300,
+        });
+        assert!(!body.has_block_selection(), "set_bounds（WM_SIZE）");
+
+        make();
+        body.select(1, 3);
+        assert!(
+            !body.has_block_selection(),
+            "select（EM_SETSEL・検索ジャンプ）"
+        );
+        assert!(body.has_linear_selection());
+
+        make();
+        body.select_all();
+        assert!(!body.has_block_selection(), "select_all（EM_SETSEL）");
+
+        make();
+        body.clear_block_selection();
+        assert!(!body.has_block_selection(), "clear_block_selection");
+        assert_eq!(body.block_text(), None);
+    }
+
+    /// 幅 0 の矩形（Alt+クリックだけで動かさない）はドラッグを終えた時点で捨てる。
+    #[test]
+    fn a_click_without_a_drag_leaves_no_block() {
+        let fx = Fixture::with("0123456789\nabcdefghij");
+        let body = fx.body();
+        let (x0, y0) = fx.point(0, 2);
+        body.begin_block_at(x0, y0);
+        body.extend_block_to(x0, y0 + 1);
+        // ドラッグ終了の経路（`WM_CAPTURECHANGED`）を通す。
+        body.block.borrow_mut().dragging = true;
+        unsafe { end_drag(body.hwnd(), &body.block) };
+        assert!(!body.has_block_selection());
     }
 }
