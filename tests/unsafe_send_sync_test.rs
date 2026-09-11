@@ -19,9 +19,14 @@
 //! 「どの境界が要求しているか」を添えて 1 行足す。消すときは許可リストからも消す（残すと表が
 //! 嘘になる）。各 impl の直上には `SAFETY:` のコメントも要る（要求元はそこに書く）。
 //!
-//! 走査はコメントと文字列リテラルを潰してから行う（`common::lex`）。doc コメントや
-//! このファイルの文言に書かれた `unsafe impl Send for` は数えない。`mod tests` の中の
-//! インデントされた行も拾う——#2044 の起票時は行頭固定の grep で 4 本を取りこぼした。
+//! 走査は **`syn` の AST を辿る**（`tests/filesystem_delegation_identity_test.rs`（#1763）と同じ
+//! 理由）。文字列で探す形は PR#2047 のレビューで 3 回続けて抜け道を示された——`unsafe\nimpl`
+//! の改行、`impl<T: Trait<Option<u8>>>` のネスト、`impl<T: Bound<{ 1 > 0 }>>` の const 式中の
+//! 演算子——どれも有効な Rust で、綴りの規則を継ぎ足すたびに次の形が残る。パーサに載せれば
+//! コメント・文字列・`mod tests` のインデント・関数内の impl・ジェネリクスの形の全部を
+//! 同じ経路で扱える（#2044 の起票時は行頭固定の grep で `mod tests` 内の 4 本を取りこぼした）。
+//! 構文エラーは黙って飛ばさない——読めないファイルを skip すると、そこに入った impl が
+//! 検査対象から消えたまま緑になる。
 //!
 //! # 何を対象にしないか
 //!
@@ -29,10 +34,11 @@
 //! スレッド境界の約束だけ。
 
 mod common;
-use common::{lex, line_of, rel, rust_files};
+use common::{rel, rust_files};
 
 use std::collections::BTreeSet;
 use std::fs;
+use syn::visit::Visit;
 
 /// 許可された `unsafe impl` 1 本。
 #[derive(Debug)]
@@ -89,117 +95,64 @@ impl Found {
     }
 }
 
-/// コメントと文字列リテラルを潰したソースから `unsafe impl Send/Sync for <型>` を拾う。
+/// ソースを `syn` で解析し、`unsafe impl Send for <型>` / `unsafe impl Sync for <型>` を拾う。
 ///
-/// `unsafe` と `impl` の間は**任意の空白**（改行・タブ・複数空白）として読む。`unsafe\nimpl`
-/// は有効な Rust で、綴りを `"unsafe impl"` の 1 文字列で探すと素通りする（PR#2047 レビュー
-/// P2）。`cargo fmt` が均すことには頼らない——門番が整形器の実行に依存すると、整形前の
-/// ツリーで測ったときだけ緩む。
-///
-/// `unsafe impl<T> Send for Foo<T>` のようにジェネリクスが付く形も、`impl` 直後の `<…>` を
-/// 読み飛ばして拾う。型名は `for` の次のトークンから `{` を落としたもの。
+/// `mod` の入れ子・関数本体の中・ジェネリクスの形（ネストした境界・const 式・`where` 節）は
+/// すべてパーサが読むので、ここに綴りの規則は無い。負の impl（`impl !Send for …`）は対象外。
+/// 型名は末尾の識別子だけ（`Foo<T, U>` は `Foo`）——許可リストの鍵はそれで足りる。
 fn find_impls(file: &str, src: &str) -> Vec<Found> {
-    let masked = lex(src).masked;
-    let mut out = Vec::new();
-    let mut from = 0;
-    while let Some(i) = masked[from..].find("unsafe") {
-        let at = from + i;
-        from = at + "unsafe".len();
-        // 前後が識別子の一部なら `unsafe` というキーワードではない（`unsafe_fn` など）。
-        if at > 0
-            && masked[..at]
-                .chars()
-                .next_back()
-                .is_some_and(|c| c.is_alphanumeric() || c == '_')
-        {
-            continue;
-        }
-        let after_unsafe = &masked[from..];
-        let after_impl = after_unsafe.trim_start();
-        // `unsafe` の直後に空白を挟んで `impl` が来て、その後ろが識別子でないこと。
-        if after_impl.len() == after_unsafe.len() {
-            continue; // 空白が無い＝`unsafe` の続きが識別子（`unsafeimpl` など）か記号
-        }
-        let Some(rest) = after_impl.strip_prefix("impl") else {
-            continue;
-        };
-        if rest
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_alphanumeric() || c == '_')
-        {
-            continue;
-        }
-        let rest = rest.trim_start();
-        // ジェネリクスの頭 `<…>` は**深さを数えて**読み飛ばす。最初の `>` で切ると
-        // `impl<T: Trait<Option<u8>>> Send for Foo<T>` のように境界がネストした有効な Rust で
-        // トレイト名が `>>` になり、許可リスト一致が緑のまま素通りする（PR#2047 レビュー再確認）。
-        let rest = match skip_generic_header(rest) {
-            Some(after) => after,
-            None => continue,
-        };
-        let mut tokens = rest.split_whitespace();
-        let Some(trait_name) = tokens.next() else {
-            continue;
-        };
-        if trait_name != "Send" && trait_name != "Sync" {
-            continue;
-        }
-        if tokens.next() != Some("for") {
-            continue;
-        }
-        // 型は `for` の後ろから本体の `{` まで（`Foo<T, U>` のように空白を含みうる）。
-        // `where` 節が挟まる形は、そこまでを型とする。
-        let after_for = rest
-            .trim_start()
-            .strip_prefix(trait_name)
-            .and_then(|s| s.trim_start().strip_prefix("for"))
-            .unwrap_or("");
-        let Some(brace) = after_for.find('{') else {
-            continue;
-        };
-        let ty = after_for[..brace].trim();
-        let ty = match ty.find(" where ") {
-            Some(w) => ty[..w].trim(),
-            None => ty,
-        };
-        if ty.is_empty() {
-            continue;
-        }
-        out.push(Found {
-            file: file.to_string(),
-            ty: ty.to_string(),
-            trait_name: trait_name.to_string(),
-            line: line_of(&masked, at),
-        });
-    }
-    out
+    let ast =
+        syn::parse_file(src).unwrap_or_else(|e| panic!("{file} を Rust として解析できない: {e}"));
+    let mut visitor = ImplVisitor {
+        file,
+        found: Vec::new(),
+    };
+    visitor.visit_file(&ast);
+    visitor.found
 }
 
-/// `impl` の直後に `<…>` があれば、`<` と `>` の対応を数えて閉じたところまで読み飛ばす。
-/// 無ければそのまま返す。閉じないなら `None`（壊れたソースは拾わない）。
-///
-/// `->`（関数ポインタ型の戻り値）の `>` は対応の `>` ではないので数えない。
-fn skip_generic_header(s: &str) -> Option<&str> {
-    let Some(inner) = s.strip_prefix('<') else {
-        return Some(s);
-    };
-    let mut depth = 1usize;
-    let mut prev = '<';
-    for (i, c) in inner.char_indices() {
-        match c {
-            '<' => depth += 1,
-            '>' if prev != '-' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(&inner[i + c.len_utf8()..]);
-                }
-            }
-            _ => {}
+struct ImplVisitor<'a> {
+    file: &'a str,
+    found: Vec<Found>,
+}
+
+impl<'ast> Visit<'ast> for ImplVisitor<'_> {
+    fn visit_item_impl(&mut self, node: &'ast syn::ItemImpl) {
+        // ネストした `mod` / 関数内の `impl` も辿るので、先に既定の巡回を回す。
+        syn::visit::visit_item_impl(self, node);
+
+        let Some(unsafe_token) = node.unsafety else {
+            return;
+        };
+        let Some((None, path, _)) = &node.trait_ else {
+            return;
+        };
+        let Some(trait_name) = path.segments.last().map(|s| s.ident.to_string()) else {
+            return;
+        };
+        if trait_name != "Send" && trait_name != "Sync" {
+            return;
         }
-        prev = c;
+        self.found.push(Found {
+            file: self.file.to_string(),
+            ty: type_name(&node.self_ty),
+            trait_name,
+            line: unsafe_token.span.start().line,
+        });
     }
-    None
+}
+
+/// 実装対象の型名。ジェネリック引数は落として末尾の識別子だけにする。
+fn type_name(ty: &syn::Type) -> String {
+    match ty {
+        syn::Type::Path(p) => p
+            .path
+            .segments
+            .last()
+            .map(|s| s.ident.to_string())
+            .unwrap_or_else(|| "<型>".into()),
+        _ => "<型>".into(),
+    }
 }
 
 fn scan() -> Vec<Found> {
@@ -215,7 +168,7 @@ fn scan() -> Vec<Found> {
     for path in files {
         let src = fs::read_to_string(&path)
             .unwrap_or_else(|e| panic!("{} を読めない: {e}", path.display()));
-        // 前置の絞り込みも綴りに固定しない（`unsafe\nimpl` をここで落とすと走査器へ届かない）。
+        // 解析するのはキーワード `unsafe` を含むファイルだけ（必要条件なので取りこぼさない）。
         if !src.contains("unsafe") {
             continue;
         }
@@ -347,18 +300,22 @@ fn every_unsafe_send_sync_impl_carries_a_safety_comment() {
     );
 }
 
-/// 走査器の固定テスト。
+/// 走査器の固定テスト。PR#2047 のレビューで順に示された抜け道を全部並べてある——文字列で
+/// 探す走査器はこのどれかで緑のまま素通りした。
 ///
 /// - `mod tests` の中でインデントされた行を拾う（#2044 起票時に行頭固定の grep が取りこぼした形）。
-/// - ジェネリクス付きも拾う。
+/// - 関数本体の中の impl も拾う。
 /// - コメント・文字列リテラルの中は拾わない。
-/// - `Send` / `Sync` 以外の `unsafe impl` は拾わない。
-/// - `unsafe` と `impl` の間が改行・タブ・複数空白でも拾う（PR#2047 レビュー P2。ここが
-///   半角空白 1 個に固定されていると、`unsafe` の直後で改行すれば許可リストを素通りできる）。
+/// - `Send` / `Sync` 以外の `unsafe impl` は拾わない。負の impl（`impl !Send`）は unstable
+///   なので対象外（`syn` は解析できるが `trait_` の bang で弾く）。
+/// - `unsafe` と `impl` の間が改行・タブ・複数空白でも拾う（1 回目: 半角空白 1 個に固定
+///   されていると `unsafe` の直後で改行すれば素通りできた）。
 /// - `unsafe_impl` のような識別子は拾わない。
-/// - ジェネリクス境界がネストしていても（`impl<T: Trait<Option<u8>>>`）拾う。型引数が複数
-///   （`Foo<T, U>`）でも、`where` 節が付いても、型名を正しく切り出す（PR#2047 レビュー再確認。
-///   最初の `>` で切るとトレイト名が `>>` になって素通りしていた）。
+/// - ジェネリクス境界がネストしていても（`impl<T: Trait<Option<u8>>>`）拾う（2 回目: 最初の
+///   `>` で切るとトレイト名が `>>` になった）。型引数が複数でも `where` 節が付いても拾う。
+/// - const 式中の演算子（`impl<T: Bound<{ 1 > 0 }>>`）や `=>` があっても拾う（3 回目:
+///   文字単位で `<` `>` を数える限り、式の中の `>` で深さがずれる）。
+/// - 行番号は `unsafe` トークンの行（直上の `SAFETY` コメント探索の起点）。
 #[test]
 fn the_scanner_sees_indented_impls_and_ignores_comments() {
     let snippet = "\
@@ -388,6 +345,14 @@ unsafe impl<T: Iterator<Item = Option<u8>>, U> Send for F<T, U> {}
 unsafe impl<T, U> Sync for F<T, U> where T: Send {}
 struct G<T>(T);
 unsafe impl<F: Fn() -> Option<u8>> Send for G<F> {}
+trait Bound<const B: bool> {}
+struct H<T>(T);
+unsafe impl<T: Bound<{ 1 > 0 }>> Send for H<T> {}
+unsafe impl<T: Bound<{ match 1 { _ => true } }>> Sync for H<T> {}
+fn body() {
+    struct I;
+    unsafe impl Send for I {}
+}
 ";
     let found = find_impls("x.rs", snippet);
     let got: Vec<(String, String, usize)> = found
@@ -398,15 +363,18 @@ unsafe impl<F: Fn() -> Option<u8>> Send for G<F> {}
         got,
         vec![
             ("Send".to_string(), "A".to_string(), 3),
-            ("Sync".to_string(), "B<T>".to_string(), 5),
+            ("Sync".to_string(), "B".to_string(), 5),
             ("Send".to_string(), "C".to_string(), 12),
             ("Sync".to_string(), "C".to_string(), 13),
             ("Send".to_string(), "D".to_string(), 16),
             ("Sync".to_string(), "D".to_string(), 18),
             ("Sync".to_string(), "E".to_string(), 20),
-            ("Send".to_string(), "F<T, U>".to_string(), 23),
-            ("Sync".to_string(), "F<T, U>".to_string(), 24),
-            ("Send".to_string(), "G<F>".to_string(), 26),
+            ("Send".to_string(), "F".to_string(), 23),
+            ("Sync".to_string(), "F".to_string(), 24),
+            ("Send".to_string(), "G".to_string(), 26),
+            ("Send".to_string(), "H".to_string(), 29),
+            ("Sync".to_string(), "H".to_string(), 30),
+            ("Send".to_string(), "I".to_string(), 33),
         ],
         "走査器の拾い方が変わっている: {found:#?}"
     );

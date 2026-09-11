@@ -190,6 +190,11 @@ fluent-syntax = "0.12"
 # AST を辿れば書き方の揺れに依らず、構文エラーも同じ経路で失敗になる。
 # 2.0.x は proc-macro 群の依存として同じ機能セットが既に解決済み。
 syn = { version = "2", features = ["full", "parsing", "visit"] }
+# `unsafe impl Send/Sync` の許可リスト検査（#2044）が、拾った impl の**行番号**を失敗メッセージと
+# 直上の `// SAFETY:` コメント探索に使う。`Span::start()` はこの feature が無いと存在しない。
+# `syn` の依存として同じ版が target 側に解決済みで、feature が足されるのはその 1 クレートだけ
+# （proc-macro 群が使う host 側の `proc-macro2` は resolver 2 で別に解決されるため巻き込まない）。
+proc-macro2 = { version = "1", features = ["span-locations"] }
 
 [build-dependencies]
 winres = "0.1.12"

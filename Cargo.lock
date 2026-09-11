@@ -2109,6 +2109,7 @@ dependencies = [
  "lz4_flex",
  "md5",
  "mockito",
+ "proc-macro2",
  "quick-xml",
  "rand 0.10.2",
  "regex",
