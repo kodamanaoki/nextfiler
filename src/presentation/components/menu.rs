@@ -1216,7 +1216,8 @@ mod tests {
     #[test]
     fn no_menu_ids_are_defined_outside_the_macro() {
         // `define_menu_ids!` の展開テンプレート行は `pub const $name:` なのでここには掛からない。
-        let strays: Vec<&str> = include_str!("menu.rs")
+        let source = crate::source_of!("menu.rs");
+        let strays: Vec<&str> = source
             .lines()
             .filter(|l| l.trim_start().starts_with("pub const IDM_"))
             .collect();
