@@ -747,11 +747,14 @@ impl PreviewController {
     }
 
     /// プレビュー本文の選択範囲（矩形が優先、無ければ線形）をクリップボードへコピーする
-    /// （#1362/#2003）。
+    /// （#1362/#2003）。右クリック・コマンドパレット・そして矩形があるときの `Ctrl+C`
+    /// （キーのレーンが `IDM_PREVIEW_COPY_TEXT` へ変えて送る）がすべてここへ来る。
     ///
     /// `copy_image`（[`Self::copy_image`]）と違って**成功時は無言**——`Ctrl+C` で何度も
     /// 押しうる操作（EDIT の通常コピーと同じ）なので、毎回トーストが出ると手数のたびに
-    /// 邪魔になる。失敗・対象無しのときだけトーストで知らせる。
+    /// 邪魔になる。載らなかったときだけトーストで知らせ、**文言は原因ごとに分ける**
+    /// （ペインが閉じている／テキストを映していない／選択が無い／書き込みに失敗）。
+    /// コマンドは `enabled: always` なので、どの状態からでもパレットから届く。
     pub fn copy_text(state: &mut WindowState, window: HWND) {
         use crate::presentation::components::preview_host::CopyTextOutcome;
         use crate::presentation::components::toast_notification::ToastOptions;
@@ -759,33 +762,29 @@ impl PreviewController {
         // `window` は `copy_image` と型を揃えるために取るが、クリップボードへの書き込みは
         // ホスト自身が持つ hwnd で行うのでここでは使わない。
         let _ = window;
-        let outcome = Self::is_active(state)
-            .then(|| {
-                state
-                    .ui
-                    .ui_components
-                    .preview_host
-                    .as_ref()
-                    .map(|host| host.copy_text_selection())
-            })
-            .flatten()
-            .unwrap_or(CopyTextOutcome::Nothing);
-        match outcome {
-            CopyTextOutcome::Copied => {}
-            CopyTextOutcome::Nothing => {
-                if let Some(toast) = &mut state.ui.toast_manager {
-                    toast.show(ToastOptions::warning(crate::fl!(
-                        "toast-preview-copy-text-unavailable"
-                    )));
+        let message = if !Self::is_active(state) {
+            // 閉じているペインに選択は無い。文言は送り（#1408）と同じ「先に表示して」。
+            Some(crate::fl!("toast-preview-advance-unavailable"))
+        } else {
+            let outcome = state
+                .ui
+                .ui_components
+                .preview_host
+                .as_ref()
+                .map_or(CopyTextOutcome::NotText, |host| host.copy_text_selection());
+            match outcome {
+                CopyTextOutcome::Copied => None,
+                CopyTextOutcome::NotText => Some(crate::fl!("toast-preview-copy-text-unavailable")),
+                CopyTextOutcome::NoSelection => {
+                    Some(crate::fl!("toast-preview-copy-text-no-selection"))
                 }
+                CopyTextOutcome::Failed => Some(crate::fl!("toast-preview-copy-text-failed")),
             }
-            CopyTextOutcome::Failed => {
-                if let Some(toast) = &mut state.ui.toast_manager {
-                    toast.show(ToastOptions::warning(crate::fl!(
-                        "toast-preview-copy-text-failed"
-                    )));
-                }
-            }
+        };
+        if let Some(message) = message
+            && let Some(toast) = &mut state.ui.toast_manager
+        {
+            toast.show(ToastOptions::warning(message));
         }
     }
 

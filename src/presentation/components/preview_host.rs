@@ -16,8 +16,10 @@
 //!
 //! - **本文は読み取り専用の EDIT 子**（[`text_body`]）へ載せる。選択・`Ctrl+C`・スクロールは
 //!   Win32 の実装をそのまま使い、自前の行レイアウトは持たない。矩形（ブロック）選択（#2003）は
-//!   `text_body` がサブクラスで載せ、このホストは私有メッセージ（[`NFPV_COPY_BLOCK`] /
-//!   [`NFPV_CLEAR_BLOCK`]）と [`PreviewHost::copy_text_selection`] でそれへ配線するだけ。
+//!   `text_body` がサブクラスで載せ、このホストは私有メッセージ（[`NFPV_CLEAR_BLOCK`]）と
+//!   [`PreviewHost::copy_text_selection`] でそれへ配線するだけ。矩形のコピーは `Ctrl+C` も
+//!   右クリックも `IDM_PREVIEW_COPY_TEXT` のコマンド 1 本に合流する（失敗のトーストを
+//!   1 か所で出すため。ホストは `WindowState` を持たないのでここからは出せない）。
 //! - **検索の帯**（[`find_bar`]）がペイン下端に出る。照合そのものは [`search`] の純関数。
 //! - **画像の倍率とパン**（[`image_view`]）をホストの状態として持ち、`WM_PAINT` は毎回そこから
 //!   転送先矩形を引く。
@@ -92,13 +94,13 @@ pub const NFPV_SELECT_ALL: u32 = windows::Win32::UI::WindowsAndMessaging::WM_USE
 /// コマンドのレーンは [`PreviewHost::apply_image_op`] を直に呼ぶ。**どちらも
 /// [`apply_image_op`] の 1 関数へ落ちる**（合流点をここ 1 つに保つ）。
 pub const NFPV_IMAGE_OP: u32 = windows::Win32::UI::WindowsAndMessaging::WM_USER + 0x126;
-/// 矩形選択（#2003）の中身をクリップボードへ載せる（`Ctrl+C`、矩形があるときだけ）。
-///
-/// キーのレーン（`PreviewKeyHandler`）はホストの `HWND` しか持たないのでこれを送る。矩形が
-/// 無ければ何もしない（素通しにした EDIT の既定コピーが先に消費している）。
-pub const NFPV_COPY_BLOCK: u32 = windows::Win32::UI::WindowsAndMessaging::WM_USER + 0x127;
 /// 矩形選択（#2003）を捨てる（`Esc`、帯が閉じている／無いときだけ）。
-pub const NFPV_CLEAR_BLOCK: u32 = windows::Win32::UI::WindowsAndMessaging::WM_USER + 0x128;
+///
+/// 矩形の**コピー**には私有メッセージを持たない。`Ctrl+C` はキーのレーンが
+/// `IDM_PREVIEW_COPY_TEXT` の `WM_COMMAND` へ変えてメインウィンドウへ送り、右クリックと
+/// 同じ `PreviewController::copy_text` に落とす——失敗を利用者に伝えるトーストはそちらに
+/// しか出せない（ホストは `WindowState` を持たない）。
+pub const NFPV_CLEAR_BLOCK: u32 = windows::Win32::UI::WindowsAndMessaging::WM_USER + 0x127;
 
 /// 画像プレビューへ掛ける操作（#1488）。
 ///
@@ -176,12 +178,19 @@ pub enum PreviewFocus {
 }
 
 /// [`PreviewHost::copy_text_selection`] の結果（#1362/#2003）。
+///
+/// 「載らなかった」を 2 つに分けるのは、呼び出し側（`PreviewController::copy_text`）が
+/// 原因ごとに違う文言を出すため。コマンドは `enabled: always` なので、画像や PDF を映して
+/// いる間にもコマンドパレットから届く——そこで「テキストを選択してください」と言われても
+/// 選ぶテキストが無い。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CopyTextOutcome {
     /// クリップボードへ載った（矩形か線形のどちらか）。
     Copied,
-    /// テキストを映していない、または選択が無かった。
-    Nothing,
+    /// テキストを映していない（画像・PDF・メタ表示・ホスト未生成）。
+    NotText,
+    /// テキストは映しているが、矩形も線形も選択が無い。
+    NoSelection,
     /// 矩形選択の中身をクリップボードへ載せるのに失敗した。
     Failed,
 }
@@ -713,16 +722,16 @@ impl PreviewHost {
     /// 成否を区別できるが、線形は EDIT の `WM_COPY` に委ねるため常に成功扱いになる。
     pub fn copy_text_selection(&self) -> CopyTextOutcome {
         if self.state.is_null() {
-            return CopyTextOutcome::Nothing;
+            return CopyTextOutcome::NotText;
         }
         // SAFETY: `body_key_state` と同じ（UI スレッド上でのみ）。
         unsafe {
             let state = &*self.state;
             if !state.shows_text() {
-                return CopyTextOutcome::Nothing;
+                return CopyTextOutcome::NotText;
             }
             let Some(body) = state.text_body.as_ref() else {
-                return CopyTextOutcome::Nothing;
+                return CopyTextOutcome::NotText;
             };
             if let Some(text) = body.block_text() {
                 return if crate::presentation::itemviews::clipboard::set_clipboard_text(
@@ -737,7 +746,7 @@ impl PreviewHost {
                 body.copy_linear_selection();
                 return CopyTextOutcome::Copied;
             }
-            CopyTextOutcome::Nothing
+            CopyTextOutcome::NoSelection
         }
     }
 
@@ -1270,17 +1279,6 @@ unsafe extern "system" fn preview_wnd_proc(
                     && let Some(body) = state.text_body.as_ref()
                 {
                     body.select_all();
-                }
-                LRESULT(0)
-            }
-            NFPV_COPY_BLOCK => {
-                if let Some(state) = state_of_ref(hwnd)
-                    && state.shows_text()
-                    && let Some(body) = state.text_body.as_ref()
-                    && let Some(text) = body.block_text()
-                    && !crate::presentation::itemviews::clipboard::set_clipboard_text(hwnd, &text)
-                {
-                    log::warn!("NFPV_COPY_BLOCK: set_clipboard_text failed");
                 }
                 LRESULT(0)
             }

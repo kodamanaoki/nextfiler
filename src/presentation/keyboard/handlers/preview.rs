@@ -32,15 +32,17 @@
 //! 早期 return で守っているのと同じ理由）。
 
 use super::KeyboardStateProvider;
+use crate::presentation::components::menu;
 use crate::presentation::components::preview_host::{
-    ImageOp, NFPV_CLEAR_BLOCK, NFPV_CLOSE_FIND, NFPV_COPY_BLOCK, NFPV_FIND_NEXT, NFPV_FIND_PREV,
-    NFPV_IMAGE_OP, NFPV_OPEN_FIND, NFPV_SELECT_ALL,
+    ImageOp, NFPV_CLEAR_BLOCK, NFPV_CLOSE_FIND, NFPV_FIND_NEXT, NFPV_FIND_PREV, NFPV_IMAGE_OP,
+    NFPV_OPEN_FIND, NFPV_SELECT_ALL,
 };
 use crate::presentation::keyboard::constants::{KEY_A, KEY_C, KEY_SLASH};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_ESCAPE, VK_OEM_4, VK_OEM_6, VK_RETURN, VK_TAB,
 };
+use windows::Win32::UI::WindowsAndMessaging::WM_COMMAND;
 
 /// 本文のキー処理が見るホストの状態（#1362）。
 ///
@@ -59,11 +61,15 @@ pub struct PreviewBodyState {
 }
 
 /// プレビューペインにフォーカスがあるときのキー処理。
-pub struct PreviewKeyHandler;
+pub struct PreviewKeyHandler {
+    /// コマンド（`WM_COMMAND`）の宛先。矩形のコピーだけがここへ行く（他はホストへの
+    /// 私有メッセージ）。
+    main_hwnd: HWND,
+}
 
 impl PreviewKeyHandler {
-    pub fn new() -> Self {
-        Self
+    pub fn new(main_hwnd: HWND) -> Self {
+        Self { main_hwnd }
     }
 
     /// 本文（ホスト自身か本文の EDIT）にフォーカスがあるとき。
@@ -115,8 +121,18 @@ impl PreviewKeyHandler {
         // `Ctrl+C` は**矩形選択があるときだけ**消費する（#2003）。EDIT 自身の（線形の）選択は
         // 既定処理がそのままコピーするので、矩形が無ければここは何もせず素通しにする——
         // グローバル段に `Ctrl+C` は無いので、素通しの先は EDIT の既定コピーになる。
+        //
+        // **送るのはホストへの私有メッセージではなく `IDM_PREVIEW_COPY_TEXT` のコマンド。**
+        // 右クリックの「選択範囲をコピー」と同じ `PreviewController::copy_text` へ落とし、
+        // クリップボードに載らなかったときのトーストを 1 か所から出す（ホストは
+        // `WindowState` を持たず、ログに書いても利用者には届かない）。
         if vkey == KEY_C && ctrl_pressed && state.block_selected {
-            provider.send_message(host_hwnd, NFPV_COPY_BLOCK, WPARAM(0), LPARAM(0));
+            provider.send_message(
+                self.main_hwnd,
+                WM_COMMAND,
+                WPARAM(menu::IDM_PREVIEW_COPY_TEXT),
+                LPARAM(0),
+            );
             return true;
         }
         // `[` / `]` で画像を左右へ 90 度回す（#1488）。
@@ -185,12 +201,6 @@ impl PreviewKeyHandler {
     }
 }
 
-impl Default for PreviewKeyHandler {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -200,15 +210,20 @@ mod tests {
     use windows::Win32::UI::Input::KeyboardAndMouse::{VK_DOWN, VK_HOME, VK_NEXT};
 
     const HOST: usize = 1;
+    const MAIN: usize = 2;
 
     fn host() -> HWND {
         test_hwnd(HOST)
     }
 
+    fn main() -> HWND {
+        test_hwnd(MAIN)
+    }
+
     /// キー 1 打の結果。`Sent::Other` に載る私有メッセージ ID をそのまま見る。
     fn body_in(vkey: u16, ctrl: bool, state: PreviewBodyState) -> (bool, Vec<Sent>) {
         let p = RecordingProvider::new();
-        let consumed = PreviewKeyHandler::new().handle_body(vkey, ctrl, host(), state, &p);
+        let consumed = PreviewKeyHandler::new(main()).handle_body(vkey, ctrl, host(), state, &p);
         (consumed, p.take_sent())
     }
 
@@ -256,7 +271,7 @@ mod tests {
 
     fn find(vkey: u16, shift: bool) -> (bool, Vec<Sent>) {
         let p = RecordingProvider::new();
-        let consumed = PreviewKeyHandler::new().handle_find(vkey, shift, host(), &p);
+        let consumed = PreviewKeyHandler::new(main()).handle_find(vkey, shift, host(), &p);
         (consumed, p.take_sent())
     }
 
@@ -391,11 +406,15 @@ mod tests {
     }
 
     /// `Ctrl+C` は矩形選択があるときだけ消費する（#2003）。無ければ EDIT の既定コピーへ素通し。
+    ///
+    /// **送る先はホストへの私有メッセージではなく、メインウィンドウへの `IDM_PREVIEW_COPY_TEXT`。**
+    /// 右クリックと同じ `copy_text` へ落とすことで、載らなかったときのトーストが `Ctrl+C` でも
+    /// 出る。ここをホスト宛へ戻す変更は、このテストが落として気づかせる。
     #[test]
     fn ctrl_c_copies_the_block_only_while_one_exists() {
         assert_eq!(
             block(KEY_C, true, false),
-            (true, vec![Sent::Other(NFPV_COPY_BLOCK, 0)])
+            (true, vec![Sent::Command(menu::IDM_PREVIEW_COPY_TEXT)])
         );
         assert_eq!(body(KEY_C, true, false), (false, vec![]));
     }
