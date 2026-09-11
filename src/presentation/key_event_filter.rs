@@ -251,35 +251,52 @@ impl KeyEventFilter {
         let state = unsafe { &*state_ptr };
 
         // WM_SYSKEYDOWN（Alt 併用キーと、単独 / Shift 併用の F10）: Omnibar のドロップダウン
-        // 起動キーの抑止と、束縛テーブルから引ける chord（履歴移動 Alt+←/→、#1037 ほか）だけを
-        // 消費する。それ以外（Alt メニュー・Alt+F4 の通常ウィンドウ処理など）は既定へ委ねる。
+        // 起動キーの抑止、プレビュー本文の矩形選択（Alt+Shift+矢印、#2050）、束縛テーブルから
+        // 引ける chord（履歴移動 Alt+←/→、#1037 ほか）だけを消費する。それ以外（Alt メニュー・
+        // Alt+F4 の通常ウィンドウ処理など）は既定へ委ねる。
         if is_syskey {
+            let active = unsafe { self.determine_active_control(state, focus_hwnd, message) };
+
             // Alt+↓ / Alt+↑ のみ抑止。Alt+F4（ウィンドウを閉じる標準ショートカット）は含めない。
             let is_dropdown_key = vkey == VK_DOWN.0 || vkey == VK_UP.0;
-            if is_dropdown_key
-                && matches!(
-                    unsafe { self.determine_active_control(state, focus_hwnd, message) },
-                    ActiveControl::FilterInput
-                )
-            {
+            if is_dropdown_key && matches!(active, ActiveControl::FilterInput) {
                 return true;
             }
-
-            // 横取りはリスト / ツリーにフォーカスがあるときだけ（テキスト入力中の Omnibar 等では
-            // 行わない）。転送先の dispatch が chord の alt 込みで scope 別の解決を行う。
-            let Some(scope) =
-                (match unsafe { self.determine_active_control(state, focus_hwnd, message) } {
-                    ActiveControl::ListView => Some(binding::Scope::List),
-                    ActiveControl::TreeView => Some(binding::Scope::Tree),
-                    _ => None,
-                })
-            else {
-                return false;
-            };
 
             // WM_SYSKEYDOWN は Alt 併用時だけでなく **単独の F10** でも届くため、lParam の
             // KF_ALTDOWN（bit 29）で Alt 押下を確かめる。
             let alt_down = (message.lParam.0 as u32) & (KF_ALTDOWN << 16) != 0;
+
+            // プレビュー本文（#2050）: `Alt+Shift+矢印/Home/End` で矩形選択を作る・伸ばす。
+            // 束縛表は引かない（一覧 / ツリーの Alt レーンとは別物で、`[keybindings]` の割当が
+            // ここへ流れることはない）。消費しなかったキーは EDIT の既定処理へ素通し
+            // （`Alt+←` 等は EDIT が何もしない）。
+            if matches!(active, ActiveControl::Preview) {
+                let Some(host) = state.ui.ui_components.preview_host.as_ref() else {
+                    return false;
+                };
+                if !alt_down {
+                    return false;
+                }
+                return self.preview_handler.handle_body_syskey(
+                    vkey,
+                    self.provider.get_key_state(VK_CONTROL.0 as i32) < 0,
+                    self.provider.get_key_state(VK_SHIFT.0 as i32) < 0,
+                    host.hwnd(),
+                    host.body_key_state(),
+                    self.provider.as_ref(),
+                );
+            }
+
+            // 横取りはリスト / ツリーにフォーカスがあるときだけ（テキスト入力中の Omnibar 等では
+            // 行わない）。転送先の dispatch が chord の alt 込みで scope 別の解決を行う。
+            let Some(scope) = (match active {
+                ActiveControl::ListView => Some(binding::Scope::List),
+                ActiveControl::TreeView => Some(binding::Scope::Tree),
+                _ => None,
+            }) else {
+                return false;
+            };
 
             // 素通し集合のキー（矢印 / PageUp / PageDown / F10）は、Alt 押下の有無に依らず
             // 完全一致レーンで判定する（#1575）。vkey 単位の Alt レーンへ渡すと
@@ -909,6 +926,63 @@ mod tests {
                 vec![Sent::Command(expected)],
                 "vkey={vkey:#x}"
             );
+            drop(state_box);
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(parent);
+            }
+        }
+    }
+
+    /// 本文の EDIT にフォーカスがある状態（帯は閉じている）。`(状態, 親, 本文の HWND)`。
+    fn state_with_text_body() -> (WindowState, HWND, HWND) {
+        let (mut state, parent, _find) = state_with_open_find_bar();
+        let host = state
+            .ui
+            .ui_components
+            .preview_host
+            .as_mut()
+            .expect("ホスト");
+        let body_hwnd = host.body_hwnd_for_test().expect("本文の EDIT");
+        (state, parent, body_hwnd)
+    }
+
+    /// **`Alt+Shift+↓` はプレビュー本文のレーンへ届き、矩形の 1 歩として消費される**（#2050）。
+    /// `Shift` 無しの `Alt+↓`（Omnibar ならドロップダウン、一覧なら束縛表）はこのレーンでは
+    /// 素通し——`Alt+←` / `Alt+→` を `Shift` の有無で区別する約束の実証。
+    #[test]
+    fn alt_shift_arrow_reaches_the_preview_block_lane() {
+        use crate::presentation::components::preview_host::NFPV_BLOCK_STEP;
+        use crate::presentation::components::preview_host::block_selection::BlockStep;
+
+        for (shift, expected) in [
+            (
+                true,
+                (
+                    true,
+                    vec![Sent::Other(NFPV_BLOCK_STEP, BlockStep::Down.to_wparam())],
+                ),
+            ),
+            (false, (false, vec![])),
+        ] {
+            let main_hwnd = test_hwnd(1);
+            let (state, parent, body_hwnd) = state_with_text_body();
+            let provider = RecordingProvider::new();
+            provider.set_focus(body_hwnd);
+            provider.set_parent(body_hwnd, main_hwnd);
+            if shift {
+                provider.press_shift();
+            }
+
+            let state_box = Box::new(state);
+            provider.set_window_long_ptr(
+                main_hwnd,
+                GWLP_USERDATA.0,
+                &*state_box as *const _ as isize,
+            );
+            let filter = KeyEventFilter::new_with_provider(main_hwnd, Box::new(provider.clone()));
+            let consumed = unsafe { filter.process_keydown(&syskey_msg(body_hwnd, VK_DOWN.0)) };
+
+            assert_eq!((consumed, provider.take_sent()), expected, "shift={shift}");
             drop(state_box);
             unsafe {
                 let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(parent);

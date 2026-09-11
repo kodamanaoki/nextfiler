@@ -16,8 +16,8 @@
 //!
 //! - **本文は読み取り専用の EDIT 子**（[`text_body`]）へ載せる。選択・`Ctrl+C`・スクロールは
 //!   Win32 の実装をそのまま使い、自前の行レイアウトは持たない。矩形（ブロック）選択（#2003）は
-//!   `text_body` がサブクラスで載せ、このホストは私有メッセージ（[`NFPV_CLEAR_BLOCK`]）と
-//!   [`PreviewHost::copy_text_selection`] でそれへ配線するだけ。矩形のコピーは `Ctrl+C` も
+//!   `text_body` がサブクラスで載せ、このホストは私有メッセージ（[`NFPV_CLEAR_BLOCK`] /
+//!   [`NFPV_BLOCK_STEP`]）と [`PreviewHost::copy_text_selection`] でそれへ配線するだけ。矩形のコピーは `Ctrl+C` も
 //!   右クリックも `IDM_PREVIEW_COPY_TEXT` のコマンド 1 本に合流する（失敗のトーストを
 //!   1 か所で出すため。ホストは `WindowState` を持たないのでここからは出せない）。
 //! - **検索の帯**（[`find_bar`]）がペイン下端に出る。照合そのものは [`search`] の純関数。
@@ -101,6 +101,10 @@ pub const NFPV_IMAGE_OP: u32 = windows::Win32::UI::WindowsAndMessaging::WM_USER 
 /// 同じ `PreviewController::copy_text` に落とす——失敗を利用者に伝えるトーストはそちらに
 /// しか出せない（ホストは `WindowState` を持たない）。
 pub const NFPV_CLEAR_BLOCK: u32 = windows::Win32::UI::WindowsAndMessaging::WM_USER + 0x127;
+/// 矩形選択の対角をキーボードで 1 歩動かす（#2050、`Alt+Shift+矢印/Home/End`）。`wparam` に
+/// [`block_selection::BlockStep`] を載せる。矩形が無ければキャレットを anchor にして始める。
+/// テキストを映していないときは何もしない。
+pub const NFPV_BLOCK_STEP: u32 = windows::Win32::UI::WindowsAndMessaging::WM_USER + 0x128;
 
 /// 画像プレビューへ掛ける操作（#1488）。
 ///
@@ -663,6 +667,17 @@ impl PreviewHost {
         }
         // SAFETY: focus_kind と同じ。
         unsafe { (*self.state).find.as_ref().map(|f| f.input_hwnd()) }
+    }
+
+    /// 本文 EDIT の HWND（テスト専用）。`KeyEventFilter` の `ActiveControl::Preview` レーンを
+    /// 実 HWND で固定するテストが要る。
+    #[cfg(test)]
+    pub fn body_hwnd_for_test(&self) -> Option<HWND> {
+        if self.state.is_null() {
+            return None;
+        }
+        // SAFETY: focus_kind と同じ。
+        unsafe { (*self.state).text_body.as_ref().map(|b| b.hwnd()) }
     }
 
     /// 本文のキー処理が見る状態（#1362）。ホストの外へ出すのはこの 2 つだけ。
@@ -1287,6 +1302,16 @@ unsafe extern "system" fn preview_wnd_proc(
                     && let Some(body) = state.text_body.as_ref()
                 {
                     body.clear_block_selection();
+                }
+                LRESULT(0)
+            }
+            NFPV_BLOCK_STEP => {
+                if let Some(step) = block_selection::BlockStep::from_wparam(wparam.0)
+                    && let Some(state) = state_of_ref(hwnd)
+                    && state.shows_text()
+                    && let Some(body) = state.text_body.as_ref()
+                {
+                    body.extend_block_by(step);
                 }
                 LRESULT(0)
             }
