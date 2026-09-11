@@ -588,12 +588,9 @@ mod tests {
 
     /// このモジュールのソース。配線の検査（下記 2 本）が読む。
     ///
-    /// **改行を LF へ均してから使う。** リポジトリの作業ツリーは CRLF（`core.autocrlf`）で、
-    /// `include_str!` はバイト列をそのまま渡すため、`"\n    }\n"` のような LF 前提のパターンは
-    /// 何にも当たらない。そのとき落ちるのは検査対象ではなく `expect` のほうなので、
-    /// 「壊れていることには気付けるが理由が分からない」形になる。
+    /// 改行は `source_of!` が LF に均す（#2039）。
     fn source() -> String {
-        include_str!("toast_notification.rs").replace("\r\n", "\n")
+        crate::source_of!("toast_notification.rs")
     }
 
     /// `#[cfg(test)]` より前＝製品コードの部分。

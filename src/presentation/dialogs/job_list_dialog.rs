@@ -770,10 +770,8 @@ mod tests {
     /// テストでは 1 つも捕まらない。だから書き方のほうを縛る。
     #[test]
     fn the_dpi_change_invalidates_the_whole_window() {
-        // `include_str!` はバイト列をそのまま渡すので、`core.autocrlf` で CRLF に展開された
-        // 作業ツリーでは `"\n    }\n"` が何にも当たらない。正規化しないと、落ちるのは検査対象では
-        // なく下の `expect` になる（`toast_notification.rs` の `source()` と同じ理由）。
-        let source: String = include_str!("job_list_dialog.rs").replace("\r\n", "\n");
+        // 改行は `source_of!` が LF に均す（#2039）。
+        let source = crate::source_of!("job_list_dialog.rs");
         let source: &str = &source;
         const HEAD: &str =
             "fn on_dpi_changed(&mut self, window: HWND, new_dpi: u32, suggested_rect: &RECT)";

@@ -275,10 +275,8 @@ mod tests {
     /// [`the_filter_is_derived_from_completion_route`]: Self::the_filter_is_derived_from_completion_route
     #[test]
     fn the_filter_does_not_enumerate_op_types() {
-        // `include_str!` はバイト列をそのまま渡すので、`core.autocrlf` で CRLF に展開された
-        // 作業ツリーでは `"\n}\n"` が何にも当たらない。正規化しないと、落ちるのは検査対象では
-        // なく下の `expect` になる（`toast_notification.rs` の `source()` と同じ理由）。
-        let source: String = include_str!("job_list.rs").replace("\r\n", "\n");
+        // 改行は `source_of!` が LF に均す（#2039）。
+        let source = crate::source_of!("job_list.rs");
         let source: &str = &source;
         const HEAD: &str = "pub fn is_user_visible(op_type: usize) -> bool {";
 

@@ -2537,7 +2537,7 @@ mod tests {
         //
         // 数えるのは `#[cfg(test)]` より前のスライスだけ——テストコードにも同じ綴りがあるため、
         // ファイル全体で `contains` すると本数が合わなくなる。
-        let src = include_str!("renderer.rs");
+        let src = crate::source_of!("renderer.rs");
         let product = src
             .split_once("#[cfg(test)]")
             .expect("テストモジュールの目印が見つからない")

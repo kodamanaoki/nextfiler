@@ -4,6 +4,7 @@ pub mod long_paths;
 pub mod mocks;
 pub mod modal_pump;
 pub mod recycle_bin;
+pub mod source;
 pub mod temp_files;
 pub mod wait;
 pub mod zip_fixtures;

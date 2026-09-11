@@ -784,9 +784,9 @@ mod tests {
     /// [popup_menu.md]: ../../../../docs/dev/specs/ui/popup_menu.md
     #[test]
     fn keys_that_navigation_did_not_consume_are_translated_to_wm_char() {
-        const SRC: &str = include_str!("session.rs");
+        let src = crate::source_of!("session.rs");
 
-        let arm = SRC
+        let arm = src
             .split("WM_KEYDOWN | WM_SYSKEYDOWN =>")
             .nth(1)
             .expect("`WM_KEYDOWN` のアームが見つからない。走査が壊れている");
