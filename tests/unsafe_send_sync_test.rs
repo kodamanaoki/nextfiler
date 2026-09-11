@@ -91,16 +91,21 @@ impl Found {
 
 /// コメントと文字列リテラルを潰したソースから `unsafe impl Send/Sync for <型>` を拾う。
 ///
+/// `unsafe` と `impl` の間は**任意の空白**（改行・タブ・複数空白）として読む。`unsafe\nimpl`
+/// は有効な Rust で、綴りを `"unsafe impl"` の 1 文字列で探すと素通りする（PR#2047 レビュー
+/// P2）。`cargo fmt` が均すことには頼らない——門番が整形器の実行に依存すると、整形前の
+/// ツリーで測ったときだけ緩む。
+///
 /// `unsafe impl<T> Send for Foo<T>` のようにジェネリクスが付く形も、`impl` 直後の `<…>` を
 /// 読み飛ばして拾う。型名は `for` の次のトークンから `{` を落としたもの。
 fn find_impls(file: &str, src: &str) -> Vec<Found> {
     let masked = lex(src).masked;
     let mut out = Vec::new();
     let mut from = 0;
-    while let Some(i) = masked[from..].find("unsafe impl") {
+    while let Some(i) = masked[from..].find("unsafe") {
         let at = from + i;
-        from = at + "unsafe impl".len();
-        // 直前が識別子の一部なら `unsafe impl` ではない（念のため）。
+        from = at + "unsafe".len();
+        // 前後が識別子の一部なら `unsafe` というキーワードではない（`unsafe_fn` など）。
         if at > 0
             && masked[..at]
                 .chars()
@@ -109,7 +114,22 @@ fn find_impls(file: &str, src: &str) -> Vec<Found> {
         {
             continue;
         }
-        let rest = &masked[from..];
+        let after_unsafe = &masked[from..];
+        let after_impl = after_unsafe.trim_start();
+        // `unsafe` の直後に空白を挟んで `impl` が来て、その後ろが識別子でないこと。
+        if after_impl.len() == after_unsafe.len() {
+            continue; // 空白が無い＝`unsafe` の続きが識別子（`unsafeimpl` など）か記号
+        }
+        let Some(rest) = after_impl.strip_prefix("impl") else {
+            continue;
+        };
+        if rest
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_alphanumeric() || c == '_')
+        {
+            continue;
+        }
         let rest = rest.trim_start();
         let rest = if let Some(stripped) = rest.strip_prefix('<') {
             match stripped.find('>') {
@@ -156,7 +176,8 @@ fn scan() -> Vec<Found> {
     for path in files {
         let src = fs::read_to_string(&path)
             .unwrap_or_else(|e| panic!("{} を読めない: {e}", path.display()));
-        if !src.contains("unsafe impl") {
+        // 前置の絞り込みも綴りに固定しない（`unsafe\nimpl` をここで落とすと走査器へ届かない）。
+        if !src.contains("unsafe") {
             continue;
         }
         out.extend(find_impls(&rel(&path), &src));
@@ -293,6 +314,9 @@ fn every_unsafe_send_sync_impl_carries_a_safety_comment() {
 /// - ジェネリクス付きも拾う。
 /// - コメント・文字列リテラルの中は拾わない。
 /// - `Send` / `Sync` 以外の `unsafe impl` は拾わない。
+/// - `unsafe` と `impl` の間が改行・タブ・複数空白でも拾う（PR#2047 レビュー P2。ここが
+///   半角空白 1 個に固定されていると、`unsafe` の直後で改行すれば許可リストを素通りできる）。
+/// - `unsafe_impl` のような識別子は拾わない。
 #[test]
 fn the_scanner_sees_indented_impls_and_ignores_comments() {
     let snippet = "\
@@ -310,6 +334,13 @@ mod tests {
     unsafe impl Send for C {}
     unsafe impl Sync for C {}
 }
+struct D;
+unsafe
+impl Send for D {}
+unsafe\timpl   Sync for D {}
+struct E;
+unsafe  impl<T>Sync for E {}
+fn unsafe_impl() {}
 ";
     let found = find_impls("x.rs", snippet);
     let got: Vec<(String, String, usize)> = found
@@ -323,6 +354,9 @@ mod tests {
             ("Sync".to_string(), "B<T>".to_string(), 5),
             ("Send".to_string(), "C".to_string(), 12),
             ("Sync".to_string(), "C".to_string(), 13),
+            ("Send".to_string(), "D".to_string(), 16),
+            ("Sync".to_string(), "D".to_string(), 18),
+            ("Sync".to_string(), "E".to_string(), 20),
         ],
         "走査器の拾い方が変わっている: {found:#?}"
     );
