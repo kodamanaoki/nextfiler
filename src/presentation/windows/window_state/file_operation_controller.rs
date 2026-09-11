@@ -636,15 +636,31 @@ impl FileOperationController {
     /// 次の投入か完了まで更新されない。レーンを見ないと「（残り 1 件）」が検証の終わりまで
     /// 出続け、Issue の再現手順がそのまま再発する。
     ///
+    /// 同じ罠が **Exclusive の先頭**にもある。`submit()` は Exclusive ジョブも `Queued` で
+    /// registry に入れて channel へ送った直後に戻り、ワーカーが取り出して `Running` を書くのは
+    /// その後。レーンが空いているときに投入すると、ラベルを組む瞬間の先頭ジョブは `Queued` に
+    /// 見えるが、順番待ちではなく「これから走る」だけ。そのまま数えると、検証（Concurrent）の
+    /// ダイアログへ「（残り 1 件）」が付いて次のイベントまで残る。**Exclusive に `Running` が
+    /// 1 件も無ければ先頭の 1 件を差し引く**——ワーカーは単一スレッドなので、何も走って
+    /// いなければ先頭は待っていない（完了直後の「A を消した → B を `Running` にする」の隙間も
+    /// 同じ形で、B はまさに走り出すところ）。
+    ///
     /// 中止を頼んだ待機ジョブ（`cancel_requested`）は数える。ワーカーが取り出すまでキューに
     /// 居るのは変わらないので、「溜まっている」という意味では他の待機ジョブと同じ。
     pub(super) fn queued_exclusive_count(
         jobs: &[crate::application::job_manager::JobDescriptor],
     ) -> usize {
         use crate::application::job_manager::{JobLane, JobStatus};
-        jobs.iter()
-            .filter(|job| job.lane == JobLane::Exclusive && job.status == JobStatus::Queued)
-            .count()
+        let exclusive = || jobs.iter().filter(|job| job.lane == JobLane::Exclusive);
+        let queued = exclusive()
+            .filter(|job| job.status == JobStatus::Queued)
+            .count();
+        let lane_is_busy = exclusive().any(|job| job.status == JobStatus::Running);
+        if lane_is_busy {
+            queued
+        } else {
+            queued.saturating_sub(1)
+        }
     }
 }
 
@@ -5062,8 +5078,38 @@ mod tests {
         );
     }
 
+    /// レーンが空いているときに投入した Exclusive ジョブは、ラベルを組む瞬間まだ `Queued`
+    /// だが順番待ちではない（ワーカーがこれから取り出す）。検証（Concurrent）のダイアログが
+    /// 表示中にコピーを投入する、PR レビューで指摘された経路。
+    ///
+    /// **落ちる条件**: `Exclusive && Queued` をそのまま数える実装。検証ダイアログに
+    /// 「（残り 1 件）」が付き、次の投入か完了まで消えない。
+    #[test]
+    fn queued_exclusive_count_does_not_count_the_head_job_when_the_lane_is_idle() {
+        use crate::application::job_manager::{JobLane, JobStatus};
+        let jobs = vec![
+            descriptor(1, JobLane::Concurrent, JobStatus::Running),
+            descriptor(2, JobLane::Exclusive, JobStatus::Queued),
+        ];
+        assert_eq!(
+            FileOperationController::queued_exclusive_count(&jobs),
+            0,
+            "Exclusive に実行中が無ければ先頭の待機ジョブはこれから走る＝順番待ちではない"
+        );
+        let jobs = vec![
+            descriptor(1, JobLane::Concurrent, JobStatus::Running),
+            descriptor(2, JobLane::Exclusive, JobStatus::Queued),
+            descriptor(3, JobLane::Exclusive, JobStatus::Queued),
+        ];
+        assert_eq!(
+            FileOperationController::queued_exclusive_count(&jobs),
+            1,
+            "先頭がこれから走るなら、その後ろの 1 件だけが順番待ち"
+        );
+    }
+
     /// 対照: Exclusive レーンで実際に順番待ちしているジョブは全部数える（表示中の自ジョブは
-    /// `Running` なので自然に除かれる）。
+    /// `Running` なので自然に除かれ、レーンが塞がっているので先頭の差し引きも起きない）。
     ///
     /// **落ちる条件**: 絞り込みが強すぎて本物の待ち行列まで落とす実装、または自ジョブを
     /// 引き算し直して 1 少なく出す実装。
