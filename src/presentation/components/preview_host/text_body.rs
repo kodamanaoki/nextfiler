@@ -19,8 +19,9 @@
 //! 行ごとに桁範囲を持つ矩形選択は EDIT では表現できない。かといって RichEdit へ移っても矩形
 //! 選択は無く、自前の行レイアウトへ踏み込むと #1362 が避けた費用をそのまま払う。ここでは
 //! **EDIT を残し、サブクラスで 3 つを足す**——(1) 行 index × x ピクセルの選択モデル
-//! （[`super::block_selection`]）、(2) `WM_PAINT` の後に更新領域へクリップして塗り直す
-//! 重ね描き、(3) `Alt`+ドラッグのマウス処理と行ごとの切り出し。
+//! （[`super::block_selection`]）、(2) EDIT を `WM_PRINTCLIENT` でメモリ DC へ描かせて矩形を
+//! 重ね、更新矩形ぶんだけ転送するダブルバッファの重ね描き、(3) `Alt`+ドラッグのマウス処理と
+//! 行ごとの切り出し。
 //!
 //! **重ね描きが成立する不変条件は「矩形があるあいだ EDIT 自身の選択は空」である。** EDIT は
 //! 選択の変化を `WM_PAINT` を経ずに直接描く（実測: `EM_SETSEL` の直後、`UpdateWindow` の前に
@@ -28,7 +29,8 @@
 //! ので、矩形を始めるときに EDIT の選択をキャレットだけへ畳み、EDIT の選択が変わる操作
 //! （`EM_SETSEL`・キーボード移動・Alt なしクリック）では矩形のほうを捨てる。スクロールは
 //! `ScrollWindow` で画素ごと動くので、矩形は行に張り付いたまま動き、露出した帯だけが
-//! `WM_PAINT` で塗り直される。
+//! `WM_PAINT` で描き直される。EDIT に画面へ直接描かせてから矩形を重ねる 2 段階は、ドラッグの
+//! たびに「地色の文字 → 反転色」が画面に出て激しくちらつく（実機で確認）ので採らない。
 //!
 //! 行の同定は `EM_LINEINDEX` / `EM_GETFIRSTVISIBLELINE`（32bit）で行い、`EM_CHARFROMPOS` は
 //! 使わない——戻り値が 16bit に丸まる（#1362 の `EM_GETSEL` と同型。70,000 行で実測）。
@@ -41,10 +43,12 @@ use super::block_selection::{
 use std::cell::RefCell;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT, CreateRectRgn, CreateSolidBrush, DeleteObject,
-    ETO_CLIPPED, ExtTextOutW, FillRect, GetDC, GetSysColor, GetTextExtentExPointW, GetTextMetricsW,
-    GetUpdateRgn, HDC, HFONT, HGDIOBJ, InvalidateRect, ReleaseDC, ScreenToClient, SelectClipRgn,
-    SelectObject, SetBkMode, SetTextColor, TEXTMETRICW, TRANSPARENT,
+    BeginPaint, BitBlt, COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT, COLOR_WINDOW, CreateCompatibleBitmap,
+    CreateCompatibleDC, CreateSolidBrush, DeleteDC, DeleteObject, ETO_CLIPPED, EndPaint,
+    ExtTextOutW, FillRect, GetDC, GetSysColor, GetSysColorBrush, GetTextExtentExPointW,
+    GetTextMetricsW, HBRUSH, HDC, HFONT, HGDIOBJ, IntersectClipRect, InvalidateRect, PAINTSTRUCT,
+    ReleaseDC, SRCCOPY, ScreenToClient, SelectObject, SetBkMode, SetTextColor, TEXTMETRICW,
+    TRANSPARENT,
 };
 use windows::Win32::UI::Controls::{
     EM_GETFIRSTVISIBLELINE, EM_GETLINE, EM_GETLINECOUNT, EM_GETRECT, EM_GETSEL, EM_LINEINDEX,
@@ -56,11 +60,12 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, ES_AUTOVSCROLL, ES_MULTILINE, ES_NOHIDESEL, ES_READONLY, GetCursorPos,
-    GetParent, HMENU, KillTimer, MoveWindow, SW_HIDE, SW_SHOW, SendMessageW, SetTimer,
-    SetWindowTextW, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CAPTURECHANGED, WM_CONTEXTMENU,
-    WM_COPY, WM_GETFONT, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_PAINT, WM_SETFONT, WM_SETTEXT, WM_SIZE, WM_TIMER, WS_CHILD, WS_VSCROLL,
+    CreateWindowExW, ES_AUTOVSCROLL, ES_MULTILINE, ES_NOHIDESEL, ES_READONLY, GetClientRect,
+    GetCursorPos, GetParent, HMENU, KillTimer, MoveWindow, PRF_CLIENT, SW_HIDE, SW_SHOW,
+    SendMessageW, SetTimer, SetWindowTextW, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE,
+    WM_CAPTURECHANGED, WM_CONTEXTMENU, WM_COPY, WM_CTLCOLORSTATIC, WM_GETFONT, WM_KEYDOWN,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_PRINTCLIENT,
+    WM_SETFONT, WM_SETTEXT, WM_SIZE, WM_TIMER, WS_CHILD, WS_VSCROLL,
 };
 use windows::core::{PCWSTR, w};
 
@@ -81,10 +86,22 @@ const EDIT_DEFAULT_TAB_CHARS: i32 = 8;
 /// （`SetFocus` / `EM_LINESCROLL` は同期で再入する）。
 #[derive(Default)]
 struct BlockState {
-    /// 現在の矩形。`None` は選択なし。幅 0 の矩形は作らない（`is_empty` なら捨てる）。
+    /// 現在の矩形。`None` は選択なし。
+    ///
+    /// **`Alt`+クリックの直後、最初にマウスが動くまでは幅 0 の矩形がここに居る**（anchor と
+    /// active が同じ点）。それを「選択がある」と外へ見せると、その一瞬に `Ctrl+C` が来た
+    /// ときに空文字列でクリップボードを上書きする。外へ出す入口は [`Self::selected`] に
+    /// 限り、幅 0 はそこで `None` に畳む。ドラッグを終えた時点で幅 0 なら捨てる（`end_drag`）。
     selection: Option<BlockSelection>,
     /// `Alt`+ドラッグの最中か（マウスを捕捉している）。
     dragging: bool,
+}
+
+impl BlockState {
+    /// 幅のある矩形。幅 0（クリックしただけ）は選択と見なさない。
+    fn selected(&self) -> Option<BlockSelection> {
+        self.selection.filter(|s| !s.is_empty())
+    }
 }
 
 /// 矩形選択の算出に要る EDIT の寸法。塗るたび・切り出すたびに EDIT から取り直す。
@@ -348,7 +365,7 @@ impl TextBody {
 
     /// 幅のある矩形選択があるか。
     pub fn has_block_selection(&self) -> bool {
-        self.block.borrow().selection.is_some()
+        self.block.borrow().selected().is_some()
     }
 
     /// 矩形選択を捨てる（塗りも消す）。無ければ何もしない。
@@ -372,7 +389,7 @@ impl TextBody {
     /// 矩形選択の中身。各行の該当する桁範囲を切り出し、`\r\n` で連結したもの。
     /// 矩形が無ければ `None`。
     pub fn block_text(&self) -> Option<String> {
-        let selection = self.block.borrow().selection?;
+        let selection = self.block.borrow().selected()?;
         unsafe { Some(block_text(self.hwnd, selection)) }
     }
 }
@@ -418,27 +435,24 @@ unsafe extern "system" fn body_subclass_proc(
         };
         match msg {
             WM_PAINT => {
-                if block.borrow().selection.is_none() {
+                // 借用を外してから描く（描画の中で EDIT へ送るメッセージがこの手続きを再入する）。
+                let selection = block.borrow().selected();
+                let Some(selection) = selection else {
                     return DefSubclassProc(hwnd, msg, wparam, lparam);
+                };
+                // **矩形があるあいだはダブルバッファで描く。** EDIT に画面へ直接描かせてから
+                // その上に矩形を塗ると、行ごとに「地色で塗られた文字 → 反転色」の 2 段階が
+                // 画面に出て、ドラッグ中はそれが毎回走るので激しくちらつく（実機で確認）。
+                // 代わりに EDIT を `WM_PRINTCLIENT` でメモリ DC へ描かせ、矩形を重ねてから
+                // 更新矩形ぶんだけを 1 回で転送する。`DefSubclassProc` は次の手続きへ渡す
+                // だけなので、ここから `WM_PRINTCLIENT` を渡してもこの腕は再入しない。
+                let mut ps = PAINTSTRUCT::default();
+                let hdc = BeginPaint(hwnd, &mut ps);
+                if !hdc.is_invalid() {
+                    paint_buffered(hwnd, hdc, &ps.rcPaint, selection);
                 }
-                // 更新領域を控えてから EDIT に描かせ、**その領域だけ**に矩形を塗り直す。
-                // 領域の外は前回の塗りが残っている（スクロールなら画素ごと動いている）ので
-                // 触らない。全面に塗ると `ScrollWindow` で動いた分と二重になる。
-                let rgn = CreateRectRgn(0, 0, 0, 0);
-                let _ = GetUpdateRgn(hwnd, rgn, false);
-                let result = DefSubclassProc(hwnd, msg, wparam, lparam);
-                // 借用を外してから塗る（塗りの中で EDIT へ送るメッセージがこの手続きを再入する）。
-                let selection = block.borrow().selection;
-                if let Some(selection) = selection {
-                    let hdc = GetDC(Some(hwnd));
-                    if !hdc.is_invalid() {
-                        SelectClipRgn(hdc, Some(rgn));
-                        paint_block(hwnd, hdc, selection);
-                        ReleaseDC(Some(hwnd), hdc);
-                    }
-                }
-                let _ = DeleteObject(HGDIOBJ(rgn.0));
-                result
+                let _ = EndPaint(hwnd, &ps);
+                LRESULT(0)
             }
             WM_LBUTTONDOWN => {
                 let (x, y) = client_point(lparam);
@@ -705,9 +719,21 @@ unsafe fn extend_block(hwnd: HWND, block: &RefCell<BlockState>, x: i32, y: i32) 
         if sel.active == point {
             return;
         }
+        let before = *sel;
         sel.extend_to(point);
+        let after = *sel;
         drop(state);
-        let _ = InvalidateRect(Some(hwnd), None, false);
+        // 描き直すのは新旧の矩形が掛かる行だけ。x が変わればその行は全部塗り直しになるが、
+        // 行の外（矩形に無関係な行）まで描き直す理由は無い。
+        let (top0, bottom0) = before.rows();
+        let (top1, bottom1) = after.rows();
+        let dirty = RECT {
+            left: metrics.fmt.left,
+            top: metrics.line_top(top0.min(top1)),
+            right: metrics.fmt.right,
+            bottom: metrics.line_top(bottom0.max(bottom1) + 1),
+        };
+        let _ = InvalidateRect(Some(hwnd), Some(&dirty), false);
     }
 }
 
@@ -769,10 +795,111 @@ unsafe fn end_drag(hwnd: HWND, block: &RefCell<BlockState>) {
 /// 矩形を捨てる。あったときだけ塗り直す。
 unsafe fn clear_block(hwnd: HWND, block: &RefCell<BlockState>) {
     unsafe {
-        let had = block.borrow_mut().selection.take().is_some();
+        let (had, was_dragging) = {
+            let mut state = block.borrow_mut();
+            (
+                state.selection.take().is_some(),
+                std::mem::replace(&mut state.dragging, false),
+            )
+        };
+        // **ドラッグの途中で矩形が捨てられる経路がある**（ボタンを押したまま本文が差し替わる
+        // ——文字コードの指定し直しや監視由来の再読み込み）。矩形だけ捨てて捕捉と
+        // 自動スクロールのタイマーを残すと、ボタンを離すまでペインが勝手にスクロールし続ける。
+        // ここで一緒に畳む。`ReleaseCapture` の `WM_CAPTURECHANGED` は `dragging` が既に偽
+        // なので何もしない。
+        if was_dragging {
+            let _ = KillTimer(Some(hwnd), BLOCK_SCROLL_TIMER_ID);
+            if GetCapture() == hwnd {
+                let _ = ReleaseCapture();
+            }
+        }
         if had {
             let _ = InvalidateRect(Some(hwnd), None, false);
         }
+    }
+}
+
+/// 更新矩形 `rc_paint` を、EDIT の描画と矩形の塗りをメモリ DC で合成してから `hdc` へ 1 回で
+/// 転送する（`WM_PAINT` の本体。ちらつき対策）。
+///
+/// EDIT には `WM_PRINTCLIENT` で描かせる。**地はこちらで塗ってから渡す**——EDIT は
+/// `WM_PRINTCLIENT` では文字の載る所しか塗らず（`PRF_ERASEBKGND` を付けても、EDIT の地は
+/// `WM_ERASEBKGND` でなく自前の `WM_PAINT` の中で塗られている。実 EDIT で実測）、メモリ DC の
+/// 初期内容（黒）が行末より右に残る。ブラシは EDIT 自身と同じく親の `WM_CTLCOLORSTATIC`
+/// から取る（読み取り専用の EDIT が送るのはこちら。モジュール doc 参照）。
+unsafe fn paint_buffered(hwnd: HWND, hdc: HDC, rc_paint: &RECT, selection: BlockSelection) {
+    unsafe {
+        let mut client = RECT::default();
+        let _ = GetClientRect(hwnd, &mut client);
+        let width = (client.right - client.left).max(1);
+        let height = (client.bottom - client.top).max(1);
+        let memdc = CreateCompatibleDC(Some(hdc));
+        if memdc.is_invalid() {
+            // 作れなければ直描き（ちらつくが欠けはしない）。
+            erase_background(hwnd, hdc, rc_paint);
+            let _ = DefSubclassProc(
+                hwnd,
+                WM_PRINTCLIENT,
+                WPARAM(hdc.0 as usize),
+                LPARAM(PRF_CLIENT as isize),
+            );
+            paint_block(hwnd, hdc, selection);
+            return;
+        }
+        let bitmap = CreateCompatibleBitmap(hdc, width, height);
+        let old = SelectObject(memdc, HGDIOBJ(bitmap.0));
+        // 描く範囲を更新矩形へ絞る（EDIT は全行を描こうとするので、クリップで切る）。
+        let _ = IntersectClipRect(
+            memdc,
+            rc_paint.left,
+            rc_paint.top,
+            rc_paint.right,
+            rc_paint.bottom,
+        );
+        erase_background(hwnd, memdc, rc_paint);
+        let _ = DefSubclassProc(
+            hwnd,
+            WM_PRINTCLIENT,
+            WPARAM(memdc.0 as usize),
+            LPARAM(PRF_CLIENT as isize),
+        );
+        paint_block(hwnd, memdc, selection);
+        let _ = BitBlt(
+            hdc,
+            rc_paint.left,
+            rc_paint.top,
+            rc_paint.right - rc_paint.left,
+            rc_paint.bottom - rc_paint.top,
+            Some(memdc),
+            rc_paint.left,
+            rc_paint.top,
+            SRCCOPY,
+        );
+        SelectObject(memdc, old);
+        let _ = DeleteObject(HGDIOBJ(bitmap.0));
+        let _ = DeleteDC(memdc);
+    }
+}
+
+/// `rc` を EDIT の地色で塗る。ブラシは親の `WM_CTLCOLORSTATIC` が返すもの（親が無ければ
+/// システムの窓色）。
+unsafe fn erase_background(hwnd: HWND, hdc: HDC, rc: &RECT) {
+    unsafe {
+        let brush = GetParent(hwnd)
+            .ok()
+            .map(|parent| {
+                SendMessageW(
+                    parent,
+                    WM_CTLCOLORSTATIC,
+                    Some(WPARAM(hdc.0 as usize)),
+                    Some(LPARAM(hwnd.0 as isize)),
+                )
+                .0
+            })
+            .filter(|b| *b != 0)
+            .map(|b| HBRUSH(b as *mut _))
+            .unwrap_or_else(|| GetSysColorBrush(COLOR_WINDOW));
+        FillRect(hdc, rc, brush);
     }
 }
 
@@ -1214,5 +1341,112 @@ mod tests {
         body.block.borrow_mut().dragging = true;
         unsafe { end_drag(body.hwnd(), &body.block) };
         assert!(!body.has_block_selection());
+    }
+
+    /// **ダブルバッファの 1 回描きで、EDIT の本文と矩形の塗りが同じ絵に載る。** メモリ DC へ
+    /// `paint_buffered` を掛け、矩形の中で文字の無い所（短い行の続き）が `COLOR_HIGHLIGHT`、
+    /// 矩形の外が地色であることを画素で見る。`WM_PRINTCLIENT` が EDIT に効かなければ地が
+    /// 未定義のまま（多くは黒）になり、矩形の外の画素が地色にならない。
+    #[test]
+    fn buffered_paint_renders_the_edit_and_the_block_in_one_pass() {
+        use windows::Win32::Graphics::Gdi::GetPixel;
+
+        let fx = Fixture::with("0123456789\nab\nKLMNOPQRST");
+        let body = fx.body();
+        let hwnd = body.hwnd();
+        let (x0, y0) = fx.point(0, 2);
+        let (x1, y1) = fx.point(2, 5);
+        body.begin_block_at(x0, y0);
+        body.extend_block_to(x1, y1);
+        let selection = body.block.borrow().selection.expect("矩形");
+        let metrics = unsafe { edit_metrics(hwnd) }.expect("寸法");
+
+        let client = RECT {
+            left: 0,
+            top: 0,
+            right: 600,
+            bottom: 300,
+        };
+        let (highlight, inside, outside, corner) = unsafe {
+            let screen = GetDC(Some(hwnd));
+            let memdc = CreateCompatibleDC(Some(screen));
+            let bitmap = CreateCompatibleBitmap(screen, 600, 300);
+            let old = SelectObject(memdc, HGDIOBJ(bitmap.0));
+            // 転送先を番兵色で埋め、描かれなかった所を区別できるようにする。
+            let sentinel = CreateSolidBrush(COLORREF(0x00FF00FF));
+            let _ = FillRect(memdc, &client, sentinel);
+            let _ = DeleteObject(HGDIOBJ(sentinel.0));
+            paint_buffered(hwnd, memdc, &client, selection);
+            // 行 1（"ab"）の桁 3〜4 の位置は矩形の中だが文字が無い。
+            let y_row1 = metrics.line_top(1) + metrics.line_height / 2;
+            let x_in = (fx.pos_x(fx.line_index(0) + 3) + fx.pos_x(fx.line_index(0) + 4)) / 2;
+            let x_out = fx.pos_x(fx.line_index(0) + 8);
+            let inside = GetPixel(memdc, x_in, y_row1).0;
+            let outside = GetPixel(memdc, x_out, y_row1).0;
+            // 矩形の外で、本文にも掛からない別の点（行 0 の行末より右）。地色の対照。
+            let corner = GetPixel(
+                memdc,
+                fx.pos_x(fx.line_index(0) + 10) + 40,
+                metrics.line_top(0) + metrics.line_height / 2,
+            )
+            .0;
+            SelectObject(memdc, old);
+            let _ = DeleteObject(HGDIOBJ(bitmap.0));
+            let _ = DeleteDC(memdc);
+            ReleaseDC(Some(hwnd), screen);
+            (GetSysColor(COLOR_HIGHLIGHT), inside, outside, corner)
+        };
+        assert_eq!(inside, highlight, "矩形の中（文字の無い所）は選択色");
+        assert_ne!(outside, highlight, "矩形の外は選択色でない");
+        assert_ne!(
+            outside, 0x00FF00FF,
+            "矩形の外が描かれていない（番兵色のまま）"
+        );
+        assert_eq!(
+            outside, corner,
+            "矩形の外は EDIT の地色（行末より右の点と同じ色）。違えば地が塗られていない"
+        );
+    }
+
+    /// **Alt+クリックしただけ（幅 0）の矩形は「選択」として外へ見せない。** 見せると、
+    /// 最初にマウスが動くまでの一瞬に `Ctrl+C` が来たとき空文字列でクリップボードを上書きする。
+    #[test]
+    fn a_zero_width_block_is_not_reported_as_a_selection() {
+        let fx = Fixture::with("0123456789\nabcdefghij");
+        let body = fx.body();
+        let (x0, y0) = fx.point(0, 2);
+        body.begin_block_at(x0, y0);
+        assert!(
+            body.block.borrow().selection.is_some(),
+            "前提: 内部には矩形が立っている"
+        );
+        assert!(!body.has_block_selection());
+        assert_eq!(body.block_text(), None);
+        // 幅が付けば選択になる。
+        let (x1, y1) = fx.point(1, 5);
+        body.extend_block_to(x1, y1);
+        assert!(body.has_block_selection());
+    }
+
+    /// **ドラッグの途中で矩形が捨てられたら、ドラッグも終える。** 本文の差し替え（`set_text`）
+    /// はサブクラスの `WM_SETTEXT` で矩形を捨てるが、そこで `dragging` を残すと自動スクロールの
+    /// タイマーと捕捉が生き残り、ボタンを離すまでペインが勝手にスクロールし続ける。
+    #[test]
+    fn dropping_the_block_mid_drag_also_ends_the_drag() {
+        let fx = Fixture::with("0123456789\nabcdefghij\nKLMNOPQRST");
+        let body = fx.body();
+        let (x0, y0) = fx.point(0, 2);
+        let (x1, y1) = fx.point(2, 5);
+        body.begin_block_at(x0, y0);
+        body.extend_block_to(x1, y1);
+        body.block.borrow_mut().dragging = true;
+
+        body.set_text(&to_edit_text("0123456789\nabcdefghij\nKLMNOPQRST"));
+
+        assert!(!body.has_block_selection());
+        assert!(
+            !body.block.borrow().dragging,
+            "矩形と一緒にドラッグ状態も畳まれていない"
+        );
     }
 }
