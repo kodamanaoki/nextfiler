@@ -30,6 +30,7 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::Once;
 
+pub mod block_selection;
 pub mod find_bar;
 pub mod image_view;
 pub mod orientation;
