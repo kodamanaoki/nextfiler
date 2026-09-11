@@ -190,6 +190,32 @@ rx.recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT).expect("結果が届�
 
 ---
 
+## 自分のソースを読むテスト
+
+「書き方」を縛るテスト（関数本体を切り出して禁止語を探す・定義がマクロの外に無いことを見る）は
+`include_str!` で自分のソースを読む。**直に `include_str!("自分.rs")` と書かず、
+`crate::source_of!` を通す**（#2039）。
+
+```rust
+let source = crate::source_of!("job_list.rs");   // String。改行は LF に均してある
+let body = &source[start..];
+let end = body.find("\n}\n").expect("本体の終わりが見つからない");
+```
+
+`include_str!` はバイト列をそのまま渡すので、作業ツリーが CRLF の機械では `"\n}\n"` のような
+LF を含むパターンが何にも当たらない。そのとき落ちるのは検査対象ではなく `expect` のほうで、
+「壊れていることには気付けるが理由が分からない」赤になる。しかも CI のチェックアウトは LF
+なので **CI は緑のまま開発機だけが赤くなる**（#2019 の 2 本がこの形で main に入った）。
+作業ツリー自体は `.gitattributes` で LF に固定してある（→ [開発者ガイド 2. Git 運用ルール](guide.md#2-git-運用ルール)）が、
+宣言より前の checkout やエディターが CRLF で作った新規ファイルでは効かないので、読む側でも均す。
+
+直に `include_str!("….rs")` していないことは `tests/source_reading_eol_test.rs` が走査で押さえる。
+`source_of!` が実際に CRLF を均していることは、CRLF のまま保つフィクスチャ
+（`src/tests/fixtures/crlf_sample.txt`、`.gitattributes` で `-text`）を読む単体テストが測る——
+作業ツリーが LF に揃ったあとは、この 1 本が無いと正規化を消しても永久に緑のままになる。
+
+---
+
 ## Win32 API テストの CI 制約
 
 CI は `windows-latest` ランナーのみで実行される（`.github/workflows/` 参照）。

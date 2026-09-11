@@ -1,0 +1,26 @@
+# 作業ツリーの改行を LF に固定する（#2039）。
+#
+# `core.autocrlf=true` の機械では、この宣言が無いと作業ツリーが全行 CRLF に展開される。
+# `include_str!` で自分のソースを読む走査テストは LF 前提のパターン（`"\n}\n"` など）を
+# 探すため、CRLF の作業ツリーでは何にも当たらず、CI（LF）では緑のまま開発機だけが赤くなる。
+# blob は既に全件 LF なので、この宣言で変わるのは作業ツリーの側だけ。
+#
+# 既存の checkout はこの宣言を足しただけでは書き直されない。clean なツリーで
+#   git rm -r --cached -q . && git checkout HEAD -- .
+# を 1 回流すと LF で再展開される（docs/dev/development/guide.md の「Git 運用ルール」）。
+* text=auto eol=lf
+
+# 書庫のフィクスチャ。`text=auto` の自動判定でも binary になるが、明示しておく。
+*.7z binary
+*.bz2 binary
+*.gz binary
+*.iso binary
+*.lzh binary
+*.rar binary
+*.tar binary
+*.xz binary
+*.zip binary
+*.zst binary
+
+# `source_of!` が CRLF を LF へ均すことを測るフィクスチャ。CRLF のまま保つ。
+src/tests/fixtures/crlf_sample.txt -text
