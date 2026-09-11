@@ -369,8 +369,10 @@ impl NavigationController {
 
     /// 指定パスを新規タブで開く。タブ生成 → ListView 生成 → アクティブ化 → 監視張り替え →
     /// 全 Panel 通知 → レイアウト再計算までを 1 本にまとめる。`target_name` は
-    /// [`navigate_to_path`](Self::navigate_to_path) へそのまま渡され、`Some(name)` なら列挙完了後に
-    /// その項目を選択する（IPC の `ShowItems` で親を開いて対象を選択する用途）。
+    /// [`navigate_settle`](Self::navigate_settle)（`seed` が無いとき）または
+    /// [`navigate_seeded`](Self::navigate_seeded)（`seed` があるとき）へそのまま渡され、
+    /// `Some(name)` なら列挙完了後にその項目を選択する（IPC の `ShowItems` で親を開いて対象を
+    /// 選択する用途）。
     ///
     /// キーボードの新規タブ（Ctrl+Insert）と IPC 起動（#487）の共通経路。
     ///
@@ -381,9 +383,12 @@ impl NavigationController {
     ///
     /// `seed` は**タブの複製**（#1993）が引き継ぐ状態。`Some` のときは履歴を据えてから列挙を
     /// `NavKind::Replace` で投入し、完了後に複製元の表示状態（カーソル・マーク・スクロール）へ
-    /// 戻す（[`navigate_seeded`](Self::navigate_seeded)）。**新しい入口が増えたときの手当ても
-    /// ここ 1 か所で済む**——「開いて切り替える」経路はこの関数へ集まっている
-    /// （`NavigationController::open_path_in_new_tab(` の呼び出しは本番 4 か所）。
+    /// 戻す（[`navigate_seeded`](Self::navigate_seeded)）。`None`（複製ではない通常の新規タブ）
+    /// のときは、`Tab::new` が仮置きした履歴 1 件を列挙で確定したパスへ置き換えるだけの
+    /// `NavKind::Settle` で投入する（[`navigate_settle`](Self::navigate_settle)、#2013）。
+    /// **新しい入口が増えたときの手当てもここ 1 か所で済む**——「開いて切り替える」経路は
+    /// この関数へ集まっている（`NavigationController::open_path_in_new_tab(` の呼び出しは
+    /// 本番 4 か所）。
     ///
     /// # Safety
     /// 新 ListView 生成時に Win32 のフォーカス設定を行うため unsafe。
@@ -431,7 +436,7 @@ impl NavigationController {
             }
             None => pane.active_tab_index(),
         };
-        let new_tab_index = pane.add_tab_positioned(path.clone(), position, anchor);
+        let new_tab_index = pane.add_tab_positioned(path, position, anchor);
         // 複製で持ち越す履歴は**列挙を投入する前**に据える（#1993）。`Tab::new` が作った 1 件
         // だけの履歴を置き換えるだけで、現在地も FS も動かさない（`adopt_history`）。
         if let Some(seed) = &seed {
@@ -476,9 +481,7 @@ impl NavigationController {
             Some(seed) => {
                 NavigationController::navigate_seeded(state, pane_index, seed, target_name)
             }
-            None => {
-                NavigationController::navigate_to_path(state, window, pane_index, path, target_name)
-            }
+            None => NavigationController::navigate_settle(state, window, pane_index, target_name),
         }
 
         // 新タブのフォルダーへ監視を張り替え、全 Panel へ URL 変更を通知し、レイアウトを更新する。
@@ -498,12 +501,15 @@ impl NavigationController {
 
     /// 複製したタブ（#1993）の初回列挙を投入し、複製元の表示状態を復帰ヒントとして紐づける。
     ///
-    /// **`NavKind::Replace`（[`Navigator::prepare_refresh`]）で投入するのが要点。** 新規タブの
-    /// 通常経路（[`navigate_to_path`](Self::navigate_to_path)）は `Push` なので、列挙完了時の
-    /// `history.push()` が**据えたばかりの履歴の前進側を truncate する**——複製元が「戻る」で
-    /// 履歴の途中に居たときに、進む先が消えて同じ場所が 2 つ積まれた履歴になる。タブは
-    /// [`Tab::new`](super::tab::Tab::new) の時点で既にその場所を指しているので、`Replace` は
-    /// 「同じ場所を読む」という意味でも合っている（背景タブを活性化したときの再列挙と同じ形）。
+    /// **`NavKind::Replace`（[`Navigator::prepare_refresh`]）で投入するのが要点。** 複製は
+    /// `adopt_history` で履歴を据えた**後**なので、`Tab::new` が仮置きした 1 件を置き換える
+    /// 必要が無い（新規タブの通常経路 [`navigate_settle`](Self::navigate_settle) が `Settle`
+    /// で置き換えを行うのとは事情が違う、#2013）。だからといって `Push` で投入すると、列挙
+    /// 完了時の `history.push()` が**据えたばかりの履歴の前進側を truncate する**——複製元が
+    /// 「戻る」で履歴の途中に居たときに、進む先が消えて同じ場所が 2 つ積まれた履歴になる。
+    /// タブは [`Tab::new`](super::tab::Tab::new) の時点で既にその場所を指しているので、
+    /// `Replace` は「同じ場所を読む」という意味でも合っている（背景タブを活性化したときの
+    /// 再列挙と同じ形）。
     ///
     /// 復帰ヒントは**投入できたジョブにだけ**紐づける（#1049 と同じ規約）。投入できなければ
     /// ヒントは意味を持たず、残すと別のジョブの結果へ流用されて無関係な一覧に複製元の位置が
@@ -557,6 +563,50 @@ impl NavigationController {
         let mut req = tab.navigator.prepare_refresh();
         req.target_name = target_name;
         req
+    }
+
+    /// 新規タブの初回列挙要求を組み立てる（#2013）。
+    ///
+    /// **`NavKind::Settle`（[`Navigator::prepare_settle`]）であることが要**（理由は
+    /// [`navigate_settle`](Self::navigate_settle)）。判断をここへ純関数で切り出してあるのは
+    /// [`seeded_listing_request`](Self::seeded_listing_request) と同じ理由——`Push` へ戻す退行は
+    /// 列挙**完了時**にしか害が出ないので、投入直後の状態を見ても分からない。種別をここで固定して
+    /// テストが**直接**見る。
+    ///
+    /// [`Navigator::prepare_settle`]: crate::application::navigator::Navigator::prepare_settle
+    fn settle_listing_request(
+        tab: &mut super::tab::Tab,
+        target_name: Option<String>,
+    ) -> Result<crate::application::navigator::NavigationRequest, AppError> {
+        let mut req = tab.navigator.prepare_settle()?;
+        req.target_name = target_name;
+        Ok(req)
+    }
+
+    /// 新規タブの初回列挙（#2013）を投入する。
+    ///
+    /// `Tab::new` が既にその場所を指しているので、通常の
+    /// [`navigate_to_path`](Self::navigate_to_path)（`Push`）だと仮置きの 1 件に同じ場所が
+    /// 重なって、開いた直後から「戻る」が立つ。`Replace` だと `Push` だけが行う正規化
+    /// （`canonicalize_path` / `resolve_virtual_path` / 共有リンク解決 #772）を通らず、
+    /// IPC が渡した綴りがそのまま残る。だから `Settle`——`Tab::new` が仮置きした履歴 1 件を、
+    /// 列挙で確定したパスへ置き換えるだけで積まない。
+    fn navigate_settle(
+        state: &mut WindowState,
+        window: HWND,
+        pane_index: usize,
+        target_name: Option<String>,
+    ) {
+        let result = {
+            let Some(pane) = state.ui.pane_manager.panes.get_mut(pane_index) else {
+                return;
+            };
+            NavigationController::settle_listing_request(pane.active_tab_mut(), target_name)
+        };
+        match result {
+            Ok(req) => NavigationController::request_navigation(state, pane_index, req),
+            Err(e) => NavigationController::show_navigation_error(window, &e),
+        }
     }
 
     /// 「上へ」（親フォルダーへの移動）。元フォルダー名を `target_name` として完了時に
@@ -1711,6 +1761,24 @@ mod tests {
             req.kind,
             NavKind::Replace,
             "Push だと完了時に前進側が消える"
+        );
+    }
+
+    /// 新規タブの初回列挙は `NavKind::Settle` で投入する（#2013）。
+    ///
+    /// `Push` で投入すると `Tab::new` が仮置きした履歴 1 件に同じ場所がもう 1 件重なり、
+    /// 新規タブを開いた直後から「戻る」が有効になって押しても同じ場所へ戻るだけになる。
+    #[test]
+    fn the_new_tab_listing_settles_so_back_stays_disabled() {
+        let mut state = create_test_state();
+        let tab = state.ui.pane_manager.panes[0].active_tab_mut();
+
+        let req = NavigationController::settle_listing_request(tab, None).unwrap();
+
+        assert_eq!(
+            req.kind,
+            NavKind::Settle,
+            "Push だと仮置きの 1 件に同じ場所が重なって「戻る」が立つ"
         );
     }
 

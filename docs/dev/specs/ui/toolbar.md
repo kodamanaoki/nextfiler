@@ -85,7 +85,7 @@ id・表示名・グリフ・ショートカット表記・有効条件は [`com
 | ファイル操作 | `menu::IDM_EDIT_RENAME` | `glyph::RENAME` |
 | ファイル操作 | `menu::IDM_EDIT_DELETE` | `glyph::DELETE` |
 
-戻る / 進むの実体は #900 で新設した履歴移動コマンドで、マウスのサイドボタン・`Alt+←` / `Alt+→`（#1037）と同じ `IDM_*` です。グレーアウトは `CommandContext` の `can_go_back` / `can_go_forward` で決まるため、ボタン側に専用の判定はありません。
+戻る / 進むの実体は #900 で新設した履歴移動コマンドで、マウスのサイドボタン・`Alt+←` / `Alt+→`（#1037）と同じ `IDM_*` です。グレーアウトは `CommandContext` の `can_go_back` / `can_go_forward` で決まるため、ボタン側に専用の判定はありません。新規タブ（`Ctrl+Insert` / タブバーの + / IPC）を開いた直後は履歴が 1 件だけなので、戻る・進むはどちらもグレーアウトです（#2013。初回列挙は `NavKind::Settle` で、`Tab::new` が仮置きした 1 件を正規化済みのパスで置き換え、積みません）。
 
 群の境目は `commands::PRIMARY_GROUP_BREAKS`（`PRIMARY` のインデックス）が宣言し、その位置の直前に区切り線が入ります。主ボタンはレジストリに `glyph` を持つことが前提です（欠けると `rebuild_icons` が「…」グリフへ黙ってフォールバックするため、`commands.rs` のテストで宣言時点で落とします）。
 
