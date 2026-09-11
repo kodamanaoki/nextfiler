@@ -211,23 +211,46 @@ impl ImplVisitor<'_> {
                 }
             }
             // トレイトのパス（`::` 区切り）。`for` の手前の最後の識別子がトレイト名。
+            // 途中に `$` があればメタ変数（`$tr:path`）で、展開するまで何のトレイトか
+            // 分からない——**保守的に拾う**（PR#2047 レビュー再確認。定義と呼び出しは別々の
+            // トークン列で、`make_auto!(Send, Foo)` と結び付けられない）。トレイト名は
+            // トークンの綴りのまま（`$tr`）で残すので、許可リストとは一致せず必ず落ちる。
             let mut trait_name: Option<String> = None;
+            let mut trait_tokens = String::new();
+            let mut is_metavar = false;
             while j < trees.len() {
                 match &trees[j] {
                     TokenTree::Ident(id) if id == "for" => break,
                     TokenTree::Ident(id) => trait_name = Some(id.to_string()),
-                    TokenTree::Group(_) => break, // `for` 無しで本体に達した＝固有 impl
+                    TokenTree::Punct(p) if p.as_char() == '$' => is_metavar = true,
+                    // `for` 無しで本体に達した＝固有 impl。ただし `$(…)*` の繰り返しは
+                    // メタ変数の一部なので、綴りに含めて読み進める。
+                    TokenTree::Group(g)
+                        if !(is_metavar && g.delimiter() == Delimiter::Parenthesis) =>
+                    {
+                        break;
+                    }
                     _ => {}
                 }
+                trait_tokens.push_str(&trees[j].to_string());
                 j += 1;
             }
             let has_for = is_ident(trees.get(j), "for");
-            let trait_name = trait_name.filter(|t| t == "Send" || t == "Sync");
-            if let (true, Some(trait_name)) = (has_for, trait_name) {
+            // メタ変数なら `for` が見えなくても拾う（`unsafe impl $($rest)* {}` のように
+            // `for` ごとメタ変数に包まれる形も、展開しないと何か分からないのは同じ）。
+            let trait_name = if is_metavar {
+                Some(trait_tokens)
+            } else if has_for {
+                trait_name.filter(|t| t == "Send" || t == "Sync")
+            } else {
+                None
+            };
+            if let Some(trait_name) = trait_name {
                 // 型は `for` の後ろから本体の `{…}` グループの手前まで。型引数の中の
                 // `{ N > 0 }` も波括弧グループなので、ジェネリクスの深さ 0 のものだけを本体とみなす。
                 let mut ty = String::new();
-                let mut k = j + 1;
+                // `for` が無い（メタ変数に包まれた）形は型を切り出せないので空のまま。
+                let mut k = if has_for { j + 1 } else { trees.len() };
                 let mut depth = 0usize;
                 while k < trees.len() {
                     match &trees[k] {
@@ -431,6 +454,10 @@ fn every_unsafe_send_sync_impl_carries_a_safety_comment() {
 /// - `macro_rules!` の本体にある `unsafe impl Send for $t {}` も拾う（4 回目: `syn` の AST は
 ///   展開前で、マクロ本体はトークン列のまま。`ItemImpl` を訪ねるだけでは見えない）。境界の
 ///   `Send` や `->` の `>`、const 式の `{ N > 0 }` に惑わされず、`Send` / `Sync` 以外は拾わない。
+/// - マクロ本体でトレイトがメタ変数（`unsafe impl $tr for $ty {}` / `unsafe impl $($rest)* {}`）
+///   なら、何のトレイトか展開しないと分からないので**保守的に拾う**（5 回目: 定義と呼び出し
+///   `make_auto!(Send, A)` は別々のトークン列で結び付けられない）。トレイト名は綴りのまま
+///   残るので許可リストとは一致せず、必ず落ちる。
 /// - 行番号は `unsafe` トークンの行（直上の `SAFETY` コメント探索の起点）。
 #[test]
 fn the_scanner_sees_indented_impls_and_ignores_comments() {
@@ -481,6 +508,15 @@ macro_rules! make_sync {
         unsafe impl std::alloc::GlobalAlloc for $t {}
     };
 }
+macro_rules! make_auto {
+    ($tr:path, $ty:ty) => {
+        unsafe impl $tr for $ty {}
+    };
+    ($($rest:tt)*) => {
+        unsafe impl $($rest)* {}
+    };
+}
+make_auto!(Send, A);
 ";
     let found = find_impls("x.rs", snippet);
     let got: Vec<(String, String, usize)> = found
@@ -509,6 +545,8 @@ macro_rules! make_sync {
                 "$t<F,{ N > 0 }>（マクロ内）".to_string(),
                 43
             ),
+            ("$tr".to_string(), "$ty（マクロ内）".to_string(), 49),
+            ("$($ rest)*".to_string(), "（マクロ内）".to_string(), 52),
         ],
         "走査器の拾い方が変わっている: {found:#?}"
     );
