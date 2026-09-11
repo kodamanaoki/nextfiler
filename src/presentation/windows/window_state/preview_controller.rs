@@ -640,6 +640,8 @@ impl PreviewController {
             Self::load_full_text(state);
         } else if cmd == menu::IDM_PREVIEW_COPY_IMAGE {
             Self::copy_image(state, window);
+        } else if cmd == menu::IDM_PREVIEW_COPY_TEXT {
+            Self::copy_text(state, window);
         } else if let Some(op) = Self::image_op_for_command(cmd) {
             Self::image_op(state, op);
         } else if cmd == menu::IDM_PREVIEW_NEXT {
@@ -741,6 +743,49 @@ impl PreviewController {
             } else {
                 ToastOptions::warning(crate::fl!("toast-preview-copy-image-failed"))
             });
+        }
+    }
+
+    /// プレビュー本文の選択範囲（矩形が優先、無ければ線形）をクリップボードへコピーする
+    /// （#1362/#2003）。
+    ///
+    /// `copy_image`（[`Self::copy_image`]）と違って**成功時は無言**——`Ctrl+C` で何度も
+    /// 押しうる操作（EDIT の通常コピーと同じ）なので、毎回トーストが出ると手数のたびに
+    /// 邪魔になる。失敗・対象無しのときだけトーストで知らせる。
+    pub fn copy_text(state: &mut WindowState, window: HWND) {
+        use crate::presentation::components::preview_host::CopyTextOutcome;
+        use crate::presentation::components::toast_notification::ToastOptions;
+
+        // `window` は `copy_image` と型を揃えるために取るが、クリップボードへの書き込みは
+        // ホスト自身が持つ hwnd で行うのでここでは使わない。
+        let _ = window;
+        let outcome = Self::is_active(state)
+            .then(|| {
+                state
+                    .ui
+                    .ui_components
+                    .preview_host
+                    .as_ref()
+                    .map(|host| host.copy_text_selection())
+            })
+            .flatten()
+            .unwrap_or(CopyTextOutcome::Nothing);
+        match outcome {
+            CopyTextOutcome::Copied => {}
+            CopyTextOutcome::Nothing => {
+                if let Some(toast) = &mut state.ui.toast_manager {
+                    toast.show(ToastOptions::warning(crate::fl!(
+                        "toast-preview-copy-text-unavailable"
+                    )));
+                }
+            }
+            CopyTextOutcome::Failed => {
+                if let Some(toast) = &mut state.ui.toast_manager {
+                    toast.show(ToastOptions::warning(crate::fl!(
+                        "toast-preview-copy-text-failed"
+                    )));
+                }
+            }
         }
     }
 
@@ -953,6 +998,21 @@ impl PreviewController {
                         .ok()?
                         .with_icon_style(icon_style)
                         .with_style(style);
+                    // 選択範囲のコピー（#2003）。先頭項目。**開く直前にホストへ訊く**
+                    // ——`shows_image` と同じ理由（投函までの間に内容が差し替わりうる）。
+                    let has_text_selection = state
+                        .ui
+                        .ui_components
+                        .preview_host
+                        .as_ref()
+                        .is_some_and(|host| host.has_text_selection());
+                    let copy_text_label = crate::fl!("menu-preview-copy-text");
+                    builder = if has_text_selection {
+                        builder.add_item(menu::IDM_PREVIEW_COPY_TEXT, &copy_text_label)
+                    } else {
+                        builder.add_disabled_item(menu::IDM_PREVIEW_COPY_TEXT, &copy_text_label)
+                    };
+                    builder = builder.add_separator();
                     builder = if can_load_more {
                         builder.add_item(menu::IDM_PREVIEW_LOAD_FULL, &load_full_label)
                     } else {

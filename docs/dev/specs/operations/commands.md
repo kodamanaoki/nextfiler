@@ -301,6 +301,7 @@ args = "$D $O"
 | `preview-actual-size` | `actual-size` `zoom-100` | プレビュー画像を等倍で表示 | ○ |
 | `preview-fit` | `fit-to-window` `zoom-fit` | プレビュー画像を全体表示 | ○ |
 | `preview-copy-image` | `copy-image` | プレビュー画像をコピー | ○ |
+| `preview-copy-text` | `copy-text` `copy-selection` | プレビューの選択範囲をコピー | ○ |
 | `preview-next` | `next-file` `preview-advance` | プレビューを次のファイルへ送る | ○ |
 | `preview-prev` | `prev-file` `previous-file` | プレビューを前のファイルへ戻す | ○ |
 | `archive-encoding` | `zip-encoding` `archive-charset` | 書庫のファイル名の文字コードを指定 | ○ |
