@@ -20,6 +20,15 @@
 常に 1 つだけ表示されます。Exclusive キューに後続ジョブが溜まっている場合は、操作ラベルに
 残り件数（`progress-remaining-jobs`）が付記されます。
 
+残り件数は `JobManager::list_jobs()`（#2018）の記述子のうち **`lane == Exclusive` かつ
+`status == Queued`** のものを数えます（`FileOperationController::queued_exclusive_count`, #2022）。
+Concurrent レーンで並行実行中のジョブ（ファイルの検証・重複検索・フォルダー同期の走査・
+ビュー設定のサブツリー適用）は進捗ダイアログを出しますが順番待ちではないので数えません。
+ステータスバーの「処理中 N 件」（`processing_tasks_count`）はレーンを跨いで数える別のカウントで、
+残り件数の材料にはしません——1 つのカウントを 2 つの意味で使うと、コピー中に始めた検証が
+「（残り 1 件）」として出ます。`status` だけで絞らないのは、Concurrent ジョブも投入直後は
+`Queued` に見え、ラベルの更新がその瞬間に同期で走るためです。
+
 ---
 
 ## 2. レイアウト仕様
