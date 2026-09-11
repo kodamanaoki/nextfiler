@@ -51,6 +51,14 @@ pub enum NavKind {
     Forward,
     /// 現在パスの再列挙（refresh）。履歴は変更しない。
     Replace,
+    /// 新規タブの初回列挙（#2013）。パスの正規化は `Push` と同じで、履歴は
+    /// [`Tab::new`](crate::presentation::windows::window_state::tab::Tab::new) が仮置きした
+    /// 現在の 1 件を確定パスで**置き換える**（積まない）。
+    ///
+    /// `Push` だと仮置きの 1 件に同じ場所がもう 1 件重なって、開いた直後から「戻る」が立つ。
+    /// `Replace` だと `canonicalize_path` / `resolve_virtual_path` / 共有リンク解決（#772）を
+    /// 通らず、IPC（argv）から届いた綴りがそのまま現在地に残る。どちらでもないので種別を分ける。
+    Settle,
 }
 
 /// 列挙の実行前に UI スレッドで軽量に組み立てる要求。
@@ -353,6 +361,20 @@ impl Navigator {
         })
     }
 
+    /// 新規タブの初回列挙の要求を組み立てる（#2013）。`prepare_set_path` を現在地で呼び、種別だけ
+    /// [`NavKind::Settle`] にしたもの。
+    ///
+    /// **引数を取らない**のは、`Tab::new` が指した場所以外へ「着く」経路を作らないため。着く先が
+    /// 現在地と別なら `Settle` の「仮置きの 1 件を置き換える」は履歴の改竄になる。
+    ///
+    /// ごみ箱の内部表現（#1672）は `prepare_set_path` がここでも止める——`navigate_to_path` 経由
+    /// だった頃と同じ場所で同じエラーになる。
+    pub fn prepare_settle(&mut self) -> Result<NavigationRequest, AppError> {
+        let mut req = self.prepare_set_path(self.current_path.clone())?;
+        req.kind = NavKind::Settle;
+        Ok(req)
+    }
+
     /// go_up 相当の要求を組み立てる。親があれば Push (元フォルダー名にフォーカス)、
     /// なければ現在パスの再列挙。
     pub fn prepare_go_up(&mut self) -> Result<NavigationRequest, AppError> {
@@ -455,8 +477,9 @@ impl Navigator {
     ) -> Result<PreparedListing, AppError> {
         // 確定パスの正規化を列挙の前に済ませ、初回バッチへ同梱する確定情報を組み立てる
         // (#557)。列挙自体は従来どおり `req.path.to_fs_path()` を使うため挙動は不変。
-        // Push のみ set_path と同じパス正規化を行う。Back/Forward/Replace は
-        // 履歴/現在の正規化済みパスをそのまま使う（既存の apply_path / list_current 挙動）。
+        // Push と Settle（新規タブの初回列挙, #2013）のみ set_path と同じパス正規化を行う。
+        // Back/Forward/Replace は履歴/現在の正規化済みパスをそのまま使う（既存の apply_path /
+        // list_current 挙動）。
         //
         // 共有リンク（/:f:/s/ 等）の正規 URL への解決だけは列挙後に行う。解決は
         // `sharing_url_cache` 参照だが、キャッシュを埋めるのは `list_directory` のため、
@@ -464,7 +487,7 @@ impl Navigator {
         // `NavCommit.path` は `StreamingSink::push_batch` で、完了時の `PreparedListing.path`
         // は列挙後にそれぞれ解決する（canonicalize / resolve_virtual_path は Physical /
         // GoogleDrive 専用でキャッシュ非依存のため従来どおり列挙前に済ませる）。
-        let path = if req.kind == NavKind::Push {
+        let path = if matches!(req.kind, NavKind::Push | NavKind::Settle) {
             let mut path = req.path.clone();
             if let VirtualPath::Physical(p) = &path {
                 let normalized = req.fs.canonicalize_path(p);
@@ -529,6 +552,7 @@ impl Navigator {
             NavKind::Back => self.history.commit_back(),
             NavKind::Forward => self.history.commit_forward(),
             NavKind::Replace => {}
+            NavKind::Settle => self.history.replace_current(commit.path),
         }
     }
 
@@ -991,6 +1015,116 @@ mod tests {
         );
         assert!(!nav.can_go_back());
         assert!(nav.can_go_forward());
+    }
+
+    // ─── 新規タブの初回列挙 (#2013) ────────────────────────────────────────
+
+    /// 新規タブの初回列挙（`Settle`）は `Tab::new` が仮置きした 1 件を置き換え、「戻る」を
+    /// 立てない。対照として同じ流れを `Push`（`prepare_set_path`）で流すと同じ場所が 2 件重なる
+    /// ——これが #2013 の症状で、`Settle` を `Push` へ戻す退行はここで落ちる。
+    #[test]
+    fn settle_replaces_the_provisional_entry_instead_of_pushing() {
+        let fs = Arc::new(MockFileSystem::new(vec!["C:\\a"]));
+        let expected = VirtualPath::from_physical(PathBuf::from("C:\\a"));
+
+        // 対照: Push だと [C:\a, C:\a] になって戻れてしまう。
+        let mut pushed = make_navigator(fs.clone(), "C:\\a", vec![]);
+        let req = pushed.prepare_set_path(expected.clone()).unwrap();
+        let prepared = Navigator::list_for_request(&req, None, None).unwrap();
+        pushed.commit_navigation(prepared);
+        assert!(
+            pushed.can_go_back(),
+            "対照が成立していない（Push で同じ場所が重ならない）"
+        );
+
+        let mut nav = make_navigator(fs, "C:\\a", vec![]);
+        let req = nav.prepare_settle().unwrap();
+        assert_eq!(req.kind, NavKind::Settle);
+
+        // 初回バッチの NavCommit で早期確定する（ストリーミングの本番経路）。
+        let captured: std::cell::RefCell<Vec<Option<NavCommit>>> =
+            std::cell::RefCell::new(Vec::new());
+        let on_batch =
+            |_items: Vec<FileItem>, commit: Option<NavCommit>| captured.borrow_mut().push(commit);
+        let _ = Navigator::list_for_request(&req, None, Some(&on_batch)).unwrap();
+        let first_commit = captured
+            .into_inner()
+            .into_iter()
+            .next()
+            .flatten()
+            .expect("初回バッチに NavCommit が無い");
+        nav.begin_navigation(first_commit);
+
+        assert_eq!(nav.get_current_path(), &expected);
+        assert!(!nav.can_go_back(), "開いた直後の新規タブに戻れる場所があってはいけない");
+        assert!(!nav.can_go_forward());
+        let (history, index) = nav.get_history();
+        assert_eq!(history, &[expected]);
+        assert_eq!(index, 0);
+    }
+
+    /// `Settle` は `Push` と同じくパスを正規化する（`Replace` は素通し）。IPC（argv）から届いた
+    /// 綴りが現在地に残らないための条件で、`Settle` を `Replace` へ倒す退行はここで落ちる。
+    #[test]
+    fn settle_normalizes_the_path_like_push() {
+        use std::path::Path;
+
+        /// `canonicalize_path` が常に実表記（大文字）を返す FS。
+        struct UpperCaseFs;
+        impl FileSystem for UpperCaseFs {
+            fn list_directory(
+                &self,
+                _path: &Path,
+                sink: &mut dyn ListingSink,
+                _cancel: Option<&AtomicBool>,
+            ) -> Result<(), AppError> {
+                sink.push_batch(vec![]);
+                Ok(())
+            }
+            fn canonicalize_path(&self, path: &Path) -> PathBuf {
+                PathBuf::from(path.to_string_lossy().to_uppercase())
+            }
+            fn exists(&self, _: &Path) -> bool {
+                true
+            }
+            fn list_drives(&self) -> Result<Vec<String>, AppError> {
+                Ok(vec![])
+            }
+            fn get_item(&self, _: &Path) -> Result<FileItem, AppError> {
+                unimplemented!()
+            }
+        }
+
+        let fs: Arc<dyn FileSystem> = Arc::new(UpperCaseFs);
+        let typed = VirtualPath::from_physical(PathBuf::from("c:\\home"));
+        let canonical = VirtualPath::from_physical(PathBuf::from("C:\\HOME"));
+        let request = |kind: NavKind| NavigationRequest {
+            path: typed.clone(),
+            fs: fs.clone(),
+            kind,
+            target_name: None,
+            show_hidden: false,
+        };
+
+        // 対照: Replace は正規化しない。
+        let prepared = Navigator::list_for_request(&request(NavKind::Replace), None, None).unwrap();
+        assert_eq!(prepared.path, typed, "対照が成立していない（Replace が正規化した）");
+
+        // Settle は完了時の PreparedListing.path も初回バッチの NavCommit.path も正規化後。
+        let captured: std::cell::RefCell<Vec<Option<NavCommit>>> =
+            std::cell::RefCell::new(Vec::new());
+        let on_batch =
+            |_items: Vec<FileItem>, commit: Option<NavCommit>| captured.borrow_mut().push(commit);
+        let prepared =
+            Navigator::list_for_request(&request(NavKind::Settle), None, Some(&on_batch)).unwrap();
+        assert_eq!(prepared.path, canonical, "Settle が正規化を通っていない");
+        let first_commit = captured
+            .into_inner()
+            .into_iter()
+            .next()
+            .flatten()
+            .expect("初回バッチに NavCommit が無い");
+        assert_eq!(first_commit.path, canonical, "初回バッチの確定パスが正規化前のまま");
     }
 
     /// 列挙スキャンの途中で `cancel` が立った場合、`list_for_request` は確定結果

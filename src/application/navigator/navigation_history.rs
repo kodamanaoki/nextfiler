@@ -28,6 +28,14 @@ impl NavigationHistory {
         self.index = self.stack.len() - 1;
     }
 
+    /// 現在位置の項目を `path` で置き換える。スタック長も位置も変えない（#2013）。
+    ///
+    /// 新規タブの初回列挙（`NavKind::Settle`）が使う。`new` で仮置きした 1 件を、列挙で確定した
+    /// 正規化済みのパスへ差し替えるためのもので、`push` と違って「戻れる場所」は増えない。
+    pub fn replace_current(&mut self, path: VirtualPath) {
+        self.stack[self.index] = path;
+    }
+
     /// 一つ前に戻り、新しい現在パスを返す。戻れない場合は `None`。
     pub fn back(&mut self) -> Option<&VirtualPath> {
         if self.index > 0 {
@@ -145,6 +153,22 @@ mod tests {
         let (stack, index) = history.as_slice_with_index();
         assert_eq!(stack, &[vp("a"), vp("b"), vp("c")]);
         assert_eq!(index, 2);
+    }
+
+    /// `replace_current` は現在の項目を差し替えるだけで、戻れる場所を増やさない（#2013）。
+    /// `push` にすり替わると `[a, b]` / index 1 になって「戻る」が立つ。
+    #[test]
+    fn replace_current_keeps_the_stack_length_and_position() {
+        let mut history = NavigationHistory::new(vp("a"));
+
+        history.replace_current(vp("b"));
+
+        assert_eq!(history.current(), &vp("b"));
+        assert!(!history.can_back(), "置き換えで戻れる場所が増えてはいけない");
+        assert!(!history.can_forward());
+        let (stack, index) = history.as_slice_with_index();
+        assert_eq!(stack, &[vp("b")]);
+        assert_eq!(index, 0);
     }
 
     #[test]
