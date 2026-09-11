@@ -1753,9 +1753,9 @@ impl DirectoryListingController {
         use crate::application::navigator::NavKind;
         use crate::presentation::windows::window_state::tree_controller::TreeController;
 
-        // 履歴登録 + SharePoint 登録は Push (新規ナビ) 時のみ。
-        // Back/Forward は既に履歴上にあり、Replace は同パスの再列挙。
-        if kind == NavKind::Push {
+        // 履歴登録 + SharePoint 登録は Push（新規ナビ）と Settle（新規タブの初回列挙, #2013）
+        // 時のみ。Back/Forward は既に履歴上にあり、Replace は同パスの再列挙。
+        if matches!(kind, NavKind::Push | NavKind::Settle) {
             let (canonical, display, current_path) = {
                 let nav = &state.ui.pane_manager.panes[pane_idx].active_tab().navigator;
                 let p = nav.get_current_path();
@@ -4199,6 +4199,63 @@ mod tests {
         // 旧結果は破棄され、navigator は現在パスのまま・in_flight も新ジョブのまま。
         assert_eq!(tab.navigator.get_current_path(), &path_before);
         assert_eq!(tab.in_flight_listing, Some(job_new));
+    }
+
+    /// 新規タブの初回列挙（`NavKind::Settle`）もアドレス履歴へ登録すること（#2013）。
+    ///
+    /// 登録判定を `Push` だけに絞ったままだと、新規タブで開いた場所がアドレスバーの
+    /// 履歴プルダウンに一度も載らない。
+    #[test]
+    fn handle_list_dir_complete_registers_a_settled_tab_in_the_address_history() {
+        let mut state = create_test_state();
+        let fs = state.services.file_system.clone();
+        let window = HWND(std::ptr::null_mut());
+
+        let job = JobId::from_raw(1);
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .in_flight_listing = Some(job);
+
+        let settled_path = VirtualPath::from_physical(PathBuf::from("C:\\settled"));
+        let canonical = settled_path.to_canonical_url();
+
+        assert!(
+            !state
+                .services
+                .history_manager
+                .get_history()
+                .unwrap()
+                .contains(&canonical),
+            "登録前から含まれていると、この完了で登録されたと確かめられない"
+        );
+
+        DirectoryListingController::handle_list_dir_complete(
+            &mut state,
+            window,
+            ListDirCompletion {
+                job_id: job,
+                pane_index: 0,
+                path: settled_path.clone(),
+                result: Ok(PreparedListing {
+                    path: settled_path,
+                    fs,
+                    items: vec![],
+                    kind: NavKind::Settle,
+                    target_name: None,
+                    sorted_natural: Some(true),
+                }),
+            },
+        );
+
+        assert!(
+            state
+                .services
+                .history_manager
+                .get_history()
+                .unwrap()
+                .contains(&canonical),
+            "Settle（新規タブの初回列挙）もアドレス履歴へ登録されること"
+        );
     }
 
     // ─── 選択復帰（#1049） ────────────────────────────────────────────────
