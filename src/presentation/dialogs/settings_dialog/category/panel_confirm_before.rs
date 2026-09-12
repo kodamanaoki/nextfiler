@@ -17,6 +17,11 @@
 //! 型から `match` で引き、保存値は `as_config_str` が書く（無人モードのコンボと同じ規約。
 //! 並び順と綴りを別々に書き並べると、選択肢を 1 つ挟んだ瞬間にラベルと保存値が入れ違い、
 //! しかも「index ↔ config 文字列の往復」テストは両方が同じ配列由来なので緑のまま通る）。
+//!
+//! **宛先の確認（#1403）は [`ConfirmableOp`] の外にある 5 本目のチェックボックス**。
+//! `ConfirmableOp` は合流点の「はい / いいえ」確認の種別（4 つ）だが、宛先の事前入力は
+//! 別の仕組み（`confirmations.ask_transfer_destination` / [`ConfirmationPolicy::asks_transfer_destination`]）
+//! なので列挙には足さず、4 本の直下に固定で 1 本だけ足す。
 
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Gdi::HFONT;
@@ -39,6 +44,9 @@ pub const ID_CONFIRM_BEFORE_CHECKS_DESC: i32 = 2005;
 pub const ID_CONFIRM_BEFORE_UNMARKED_LABEL: i32 = 2006;
 pub const ID_CONFIRM_BEFORE_UNMARKED_COMBO: i32 = 2007;
 pub const ID_CONFIRM_BEFORE_UNMARKED_DESC: i32 = 2008;
+/// 宛先の事前確認チェックボックス（#1403）。`ConfirmableOp` の並びの外なので、id の帯も
+/// 別に割り当てる（4 本の種別チェックとは重ならないが、連番ではない）。
+pub const ID_CONFIRM_BEFORE_DEST_PROMPT_CHECK: i32 = 2009;
 
 const CBS_DROPDOWNLIST: u32 = 0x0003;
 const CB_ADDSTRING: u32 = 0x0143;
@@ -92,18 +100,18 @@ const DESC: (i32, i32, i32, i32) = (16, 12, 460, LABEL_LINE_H * 2);
 /// （折り返すと 4 つ並べた意味が消える）。
 const CHECK_HEIGHT: i32 = LABEL_LINE_H;
 const CHECK_PITCH: i32 = 22;
-const CHECK_FIRST_Y: i32 = 64;
+const CHECK_FIRST_Y: i32 = 60;
 const CHECK_X: i32 = 16;
 const CHECK_WIDTH: i32 = 460;
 /// チェック群の補足は 4 行ぶん（ja は 3 行・en は 4 行）。左端をチェックボックスの文字位置へ
-/// 寄せるぶん幅が狭い。
-const CHECKS_DESC: (i32, i32, i32, i32) = (34, 158, 442, LABEL_LINE_H * 4);
+/// 寄せるぶん幅が狭い。5 本目（宛先の事前確認）の下。
+const CHECKS_DESC: (i32, i32, i32, i32) = (34, 174, 442, LABEL_LINE_H * 4);
 /// 見出しは 2 行ぶん（ja / en とも 1 行だが、[`DESC`] と同じ理由で余裕を取る）。
-const UNMARKED_LABEL: (i32, i32, i32, i32) = (16, 246, 460, LABEL_LINE_H * 2);
+const UNMARKED_LABEL: (i32, i32, i32, i32) = (16, 260, 460, LABEL_LINE_H * 2);
 /// コンボは高さにドロップダウンぶんを含める（`CBS_DROPDOWNLIST` の慣例。閉じた高さは自動）。
-const UNMARKED_COMBO: (i32, i32, i32, i32) = (16, 290, 460, 200);
+const UNMARKED_COMBO: (i32, i32, i32, i32) = (16, 304, 460, 200);
 /// 説明はコンボの**閉じた**高さぶんを空けた下。5 行ぶん（ja は 4 行・en は 5 行）。
-const UNMARKED_DESC: (i32, i32, i32, i32) = (16, 318, 460, LABEL_LINE_H * 5);
+const UNMARKED_DESC: (i32, i32, i32, i32) = (16, 332, 460, LABEL_LINE_H * 5);
 
 /// チェックボックスの id（種別の並び順）。
 fn check_id(index: usize) -> i32 {
@@ -120,6 +128,12 @@ fn check_rect(index: usize) -> (i32, i32, i32, i32) {
     )
 }
 
+/// 宛先の事前確認チェックボックスの矩形（#1403）。`ConfirmableOp::ALL` の直下に同じ
+/// `CHECK_PITCH` で 1 本だけ並べる。
+fn dest_prompt_rect() -> (i32, i32, i32, i32) {
+    check_rect(ConfirmableOp::ALL.len())
+}
+
 /// フォント適用・再配置が触る id の全部。**チェックボックスは種別の数から導く**ので、
 /// 種別を 1 つ足したときに書き足し忘れができない。
 fn all_ids() -> Vec<i32> {
@@ -130,6 +144,7 @@ fn all_ids() -> Vec<i32> {
         ID_CONFIRM_BEFORE_UNMARKED_LABEL,
         ID_CONFIRM_BEFORE_UNMARKED_COMBO,
         ID_CONFIRM_BEFORE_UNMARKED_DESC,
+        ID_CONFIRM_BEFORE_DEST_PROMPT_CHECK,
     ]);
     ids
 }
@@ -139,6 +154,8 @@ pub struct ConfirmBeforePanel {
     container: HWND,
     /// 種別の並び順のチェックボックス。
     checks: Vec<HWND>,
+    /// 宛先の事前確認チェックボックス（#1403）。`ConfirmableOp` の外。
+    dest_prompt: HWND,
     unmarked: HWND,
 }
 
@@ -199,6 +216,34 @@ pub fn create(
             SendMessageW(check, BM_SETCHECK, Some(WPARAM(state)), Some(LPARAM(0)));
         }
         checks.push(check);
+    }
+
+    let dest_prompt_rect = dest_prompt_rect();
+    let dest_prompt = ControlBuilder::new(parent, dpi)
+        .class(w!("BUTTON"))
+        .text(&crate::fl!("settings-confirm-before-ask-destination"))
+        .style(WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_AUTOCHECKBOX))
+        .rect(
+            dest_prompt_rect.0,
+            dest_prompt_rect.1,
+            dest_prompt_rect.2,
+            dest_prompt_rect.3,
+        )
+        .id(ID_CONFIRM_BEFORE_DEST_PROMPT_CHECK)
+        .build()?;
+    // SAFETY: `dest_prompt` は直前に作った有効なチェックボックス。
+    unsafe {
+        let state = if policy.asks_transfer_destination() {
+            BST_CHECKED
+        } else {
+            BST_UNCHECKED
+        };
+        SendMessageW(
+            dest_prompt,
+            BM_SETCHECK,
+            Some(WPARAM(state)),
+            Some(LPARAM(0)),
+        );
     }
 
     ControlBuilder::new(parent, dpi)
@@ -270,6 +315,7 @@ pub fn create(
     Ok(Box::new(ConfirmBeforePanel {
         container: parent,
         checks,
+        dest_prompt,
         unmarked,
     }))
 }
@@ -293,6 +339,7 @@ impl SettingsPanel for ConfirmBeforePanel {
                 ConfirmableOp::PermanentDelete => confirmations.before_permanent_delete = value,
             }
         }
+        confirmations.ask_transfer_destination = Some(is_checked(self.dest_prompt));
         // SAFETY: `self.unmarked` はこのパネルが保持する有効なコンボボックス。
         let index = unsafe {
             SendMessageW(
@@ -343,6 +390,7 @@ impl SettingsPanel for ConfirmBeforePanel {
         for (index, ctrl) in self.checks.iter().enumerate() {
             place(*ctrl, check_rect(index));
         }
+        place(self.dest_prompt, dest_prompt_rect());
         place(self.unmarked, UNMARKED_COMBO);
     }
 
@@ -419,11 +467,32 @@ mod tests {
         );
     }
 
+    /// 宛先の事前確認チェックボックス（#1403）の初期チェックは、保存された設定に従う。
+    ///
+    /// **`create` が初期チェックを引くのと同じ 1 か所**（`ConfirmationPolicy::from_config` →
+    /// `asks_transfer_destination`）を通す。パネル側で `unwrap_or(false)` を直に書くと、
+    /// config 側の既定解決が変わったときにパネルだけ取り残される。
+    #[test]
+    fn the_destination_prompt_checkbox_follows_the_saved_setting() {
+        let on = Config {
+            confirmations: Some(ConfirmationsConfig {
+                ask_transfer_destination: Some(true),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(ConfirmationPolicy::from_config(&on).asks_transfer_destination());
+
+        let off = Config::default();
+        assert!(!ConfirmationPolicy::from_config(&off).asks_transfer_destination());
+    }
+
     /// 表示名は選択肢ごとに違う。同じ文言が 2 つ並ぶと、利用者はどちらを選んだか分からない
     /// まま設定を保存する（i18n キーの写し間違いはこの形で出る）。
     #[test]
     fn every_label_is_distinct() {
-        let checks: Vec<String> = ConfirmableOp::ALL.iter().map(|op| op_label(*op)).collect();
+        let mut checks: Vec<String> = ConfirmableOp::ALL.iter().map(|op| op_label(*op)).collect();
+        checks.push(crate::fl!("settings-confirm-before-ask-destination"));
         let unique: std::collections::BTreeSet<&String> = checks.iter().collect();
         assert_eq!(unique.len(), checks.len(), "{checks:?}");
 
@@ -455,6 +524,20 @@ mod tests {
                 "{index} 行目が前の行に重なっている"
             );
         }
+
+        // 宛先の事前確認（#1403）の id は `ConfirmableOp` の並びの外だが、`all_ids()` の
+        // 中で他のどの id とも重ならない。
+        let all = all_ids();
+        let unique_all: std::collections::BTreeSet<&i32> = all.iter().collect();
+        assert_eq!(unique_all.len(), all.len(), "{all:?}");
+
+        // 5 本目（宛先の事前確認）の行は 4 本目に重ならない。
+        let last_type_check = check_rect(ConfirmableOp::ALL.len() - 1);
+        let dest_row = dest_prompt_rect();
+        assert!(
+            last_type_check.1 + last_type_check.3 <= dest_row.1,
+            "宛先の事前確認の行が 4 本目に重なっている"
+        );
     }
 
     /// 折り返すラベルは、**ja と en の両方**で予約した行数に収まる（#1384 の測定器）。
@@ -504,6 +587,7 @@ mod tests {
             "settings-confirm-before-move",
             "settings-confirm-before-delete",
             "settings-confirm-before-delete-permanent",
+            "settings-confirm-before-ask-destination",
         ] {
             labels.push((
                 key,
@@ -556,7 +640,9 @@ mod tests {
         use crate::presentation::dialogs::settings_dialog::layout::BUTTON_AREA_TOP;
 
         let bottom = BUTTON_AREA_TOP - 12;
-        let last_check = check_rect(ConfirmableOp::ALL.len() - 1);
+        // 「最後のチェックボックス」は宛先の事前確認（#1403）——`ConfirmableOp` の 4 本の
+        // 直下に足した 5 本目で、これが実際にパネルの一番下のチェック行になる。
+        let last_check = dest_prompt_rect();
         // コンボは矩形の高さにドロップダウンぶんを含むので、閉じた高さ（≒ 24px）で見る。
         let combo_closed = (UNMARKED_COMBO.0, UNMARKED_COMBO.1, UNMARKED_COMBO.2, 24);
         for (name, r) in [
