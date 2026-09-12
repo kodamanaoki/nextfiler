@@ -3827,9 +3827,20 @@ fn copy_as_opens_the_prompt_in_dual_pane_without_the_setting() {
     });
 
     let calls = dialogs.transfer_dest_calls.lock().unwrap().clone();
-    assert_eq!(calls.len(), 1, "宛先入力ダイアログが 1 回出るべき: {calls:?}");
-    assert_eq!(calls[0].0, crate::fl!("cmd-edit-copy-as"), "表題は別名でコピー");
-    assert_eq!(calls[0].1, "C:\\other_dir", "初期値は逆ペインの現在フォルダー");
+    assert_eq!(
+        calls.len(),
+        1,
+        "宛先入力ダイアログが 1 回出るべき: {calls:?}"
+    );
+    assert_eq!(
+        calls[0].0,
+        crate::fl!("cmd-edit-copy-as"),
+        "表題は別名でコピー"
+    );
+    assert_eq!(
+        calls[0].1, "C:\\other_dir",
+        "初期値は逆ペインの現在フォルダー"
+    );
     assert_eq!(
         calls[0].3.as_deref(),
         Some("a.txt"),
@@ -3860,7 +3871,11 @@ fn a_plain_copy_prompt_carries_no_rename() {
     });
 
     let calls = dialogs.transfer_dest_calls.lock().unwrap().clone();
-    assert_eq!(calls.len(), 1, "宛先入力ダイアログが 1 回出るべき: {calls:?}");
+    assert_eq!(
+        calls.len(),
+        1,
+        "宛先入力ダイアログが 1 回出るべき: {calls:?}"
+    );
     assert_eq!(calls[0].0, crate::fl!("toolbar-copy"), "表題は素のコピー");
     assert_eq!(calls[0].3, None, "素のコピーに名前欄が漏れた");
 }
@@ -3961,7 +3976,11 @@ fn move_as_carries_the_new_name_too() {
     });
 
     let calls = dialogs.transfer_dest_calls.lock().unwrap().clone();
-    assert_eq!(calls[0].0, crate::fl!("cmd-edit-move-as"), "表題は別名で移動");
+    assert_eq!(
+        calls[0].0,
+        crate::fl!("cmd-edit-move-as"),
+        "表題は別名で移動"
+    );
     notifier.wait_for_completion(file_op::MOVE_ITEMS);
     assert_eq!(
         setup.fs.transfer_dest_names.lock().unwrap().as_slice(),

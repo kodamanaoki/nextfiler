@@ -88,6 +88,14 @@ dispatch_commands! {
         FileOperationController::handle_transfer_paths(state, window, true, Flatten);
     }
 
+    // 別名でコピー / 移動（#1473）。宛先入力ダイアログに「名前」の行を足して 1 件だけ運ぶ。
+    menu::IDM_EDIT_COPY_AS => {
+        FileOperationController::handle_transfer_as(state, window, false);
+    }
+    menu::IDM_EDIT_MOVE_AS => {
+        FileOperationController::handle_transfer_as(state, window, true);
+    }
+
     // クリップボード（OS）へのコピー / 切り取り（#872）。上のペイン間転送とは別動作で、
     // シェル製 IDataObject を OleSetClipboard に載せて Explorer 等へ渡す。
     menu::IDM_CLIPBOARD_COPY => {

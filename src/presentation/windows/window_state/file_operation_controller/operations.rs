@@ -3180,8 +3180,7 @@ impl FileOperationController {
         policy.unattended = chosen_policy;
         // 名前欄の答えを項目列へ写す（#1473）。名前にできない綴りなら投入しない。
         let typed_name = new_name.clone().unwrap_or_default();
-        let Some(sources) = Self::renamed_sources(sources, rename_from.as_deref(), new_name)
-        else {
+        let Some(sources) = Self::renamed_sources(sources, rename_from.as_deref(), new_name) else {
             crate::presentation::error_notification::ErrorPresenter::post_message(
                 window,
                 &crate::fl!("error-title-default"),

@@ -108,6 +108,11 @@ define_menu_ids! {
     IDM_EDIT_COPY_FLATTEN;
     /// 集中移動（#1479）。[`IDM_EDIT_COPY_FLATTEN`] の移動版。
     IDM_EDIT_MOVE_FLATTEN;
+    /// 別名でコピー（#1473）。選択 1 件を、宛先入力ダイアログで名前を変えて運ぶ。
+    /// メニューバーには載せず、コマンドパレットと `[keybindings]` から呼ぶ。
+    IDM_EDIT_COPY_AS;
+    /// 別名で移動（#1473）。[`IDM_EDIT_COPY_AS`] の移動版。
+    IDM_EDIT_MOVE_AS;
     IDM_EDIT_DELETE;
     /// ごみ箱を経由しない恒久削除（#862、`Shift+Delete` / `Shift+D`）。Undo 対象外。
     IDM_EDIT_DELETE_PERMANENT;

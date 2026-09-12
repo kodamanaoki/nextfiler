@@ -1644,13 +1644,7 @@ impl FileOperationDialog {
                 transfer_dest_rows(initial_policy, rename_from),
                 false,
             )?
-            .map(|(path, extra)| {
-                (
-                    path,
-                    conflict_policy_value(&extra),
-                    dest_name_value(&extra),
-                )
-            }))
+            .map(|(path, extra)| (path, conflict_policy_value(&extra), dest_name_value(&extra))))
     }
 
     fn show_inner(
@@ -1871,7 +1865,10 @@ mod tests {
         assert_eq!(level.initial_check(), None);
 
         let password = ExtraRowKind::Password("hunter2".to_string());
-        assert!(matches!(password.shape(), ExtraShape::Edit { password: true }));
+        assert!(matches!(
+            password.shape(),
+            ExtraShape::Edit { password: true }
+        ));
         assert_eq!(password.initial_text(), Some("hunter2"));
         assert_eq!(password.initial_index(), None);
         assert!(password.items().is_empty());
@@ -2147,7 +2144,10 @@ mod tests {
     /// 宛先入力ダイアログの Shift+Enter が別物へ化けてはいけない。
     #[test]
     fn the_conflict_row_does_not_claim_shift_enter() {
-        assert_eq!(move_selection_row(transfer_dest_rows(None, None).iter()), None);
+        assert_eq!(
+            move_selection_row(transfer_dest_rows(None, None).iter()),
+            None
+        );
     }
 
     /// 個別圧縮のチェックは Shift+Enter の意味づけを持たない（#1478）。
@@ -2274,13 +2274,21 @@ mod tests {
             plain[0],
             ExtraRowKind::ConflictPolicy(Some(UnattendedPolicy::Skip))
         ));
-        assert_eq!(initial_focus_row(&plain), None, "名前の行が無ければ入力欄へ");
+        assert_eq!(
+            initial_focus_row(&plain),
+            None,
+            "名前の行が無ければ入力欄へ"
+        );
 
         let renaming = transfer_dest_rows(None, Some("a.txt"));
         assert_eq!(renaming.len(), 2);
         assert!(matches!(&renaming[0], ExtraRowKind::DestName(name) if name == "a.txt"));
         assert!(matches!(renaming[1], ExtraRowKind::ConflictPolicy(None)));
-        assert_eq!(initial_focus_row(&renaming), Some(0), "初期フォーカスは名前の行");
+        assert_eq!(
+            initial_focus_row(&renaming),
+            Some(0),
+            "初期フォーカスは名前の行"
+        );
 
         let name = ExtraRowKind::DestName("a.txt".to_string());
         assert!(matches!(name.shape(), ExtraShape::Edit { password: false }));
