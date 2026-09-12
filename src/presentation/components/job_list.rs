@@ -32,6 +32,7 @@ use chrono::{DateTime, Local};
 
 use crate::application::job_manager::file_op::{CompletionRoute, completion_route};
 use crate::application::job_manager::{JobDescriptor, JobId, JobStatus};
+use crate::presentation::components::job_history::CompletedRow;
 use crate::presentation::windows::window_state::OpLabel;
 
 /// 投入時刻の書式。
@@ -58,6 +59,20 @@ pub struct JobRow {
     pub submitted: String,
     /// 待機中か実行中か。
     pub status: String,
+}
+
+/// 一覧が 1 回の更新で受け取る全部（#2020）。
+///
+/// 実行中・待機中の区画と完了の区画は**材料が違う**——前者は `JobManager::list_jobs()` と
+/// `pending_op_labels`、後者は `UIState::job_history`——が、器の側は 400ms のタイマー 1 本で
+/// 両方を取りに来るので、1 つの値にまとめて運ぶ。器は区画ごとに前回と等値比較して、変わった
+/// 側の ListView だけを貼り直す（完了が 1 件増えただけで実行中の選択が飛ばないように）。
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct JobListSnapshot {
+    /// 実行中・待機中（投入順）。
+    pub active: Vec<JobRow>,
+    /// 完了（新しい順）。
+    pub completed: Vec<CompletedRow>,
 }
 
 /// 状態列の表示名。i18n の解決は呼び出し側で済ませてここへ渡す

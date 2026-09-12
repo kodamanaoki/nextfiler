@@ -480,6 +480,11 @@ let jobs: Vec<JobDescriptor> = job_manager.list_jobs(); // 未完了ジョブを
   だけなので、行はその 2 つを突き合わせて組む（`presentation/components/job_list.rs`）。
   一覧からの中止は進捗ダイアログの中止ボタンと同じ `AppMessage::FileOpCancel` へ落ち、
   合流点は `handle_file_op_cancel` の 1 つのまま。
+- 完了したジョブは registry に残らない（上の #450）ので、完了通知の合流点
+  `handle_file_op_complete` が `UIState::job_history`（#2020、
+  `presentation/components/job_history.rs`。直近 100 件・セッション内のみ）へ種別・対象・
+  結末・エラー本文を積み、ジョブ一覧の下段「完了」の区画が新しい順に出す。判断の記録は
+  [`job_queue_visibility.md`](job_queue_visibility.md) の「完了ジョブの履歴」。
 
 ## 後続子 Issue のスコープ外
 

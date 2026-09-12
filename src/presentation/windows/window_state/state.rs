@@ -277,6 +277,10 @@ pub struct UIState {
     pub current_op_label: Option<super::op_label::OpLabel>,
     /// 投入済みジョブごとの操作ラベル。ダイアログ生成時に参照する（動詞のみ使う）。
     pub pending_op_labels: HashMap<JobId, super::op_label::OpLabel>,
+    /// このセッションで完了したジョブの履歴（#2020）。完了通知（`handle_file_op_complete`）が
+    /// 1 件ずつ積む。**registry へ完了状態を戻さない**（#450）ための別置きのリングバッファで、
+    /// 通知履歴（`ToastManager::history`）と同じ形。永続化しない。
+    pub job_history: crate::presentation::components::job_history::JobHistory,
     /// 実行中の `ApplyViewPropsJob`（#485）ごとの、収集先（走査ワーカーと共有する子孫 URL の
     /// バッファ）と適用するビュー設定スナップショット。完了通知（`op_type=APPLY_VIEW_PROPS`）で
     /// このエントリを引き、UI スレッド上で config へ一括適用・保存する（config 書き込みを

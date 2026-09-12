@@ -6,6 +6,14 @@
 //! 中止できるようにする画面である。行の組み立ては
 //! [`job_list`](crate::presentation::components::job_list) の純関数が持つ。
 //!
+//! 下段には**完了したジョブ**の区画がある（#2020）。進捗ダイアログは完了で閉じ、registry は
+//! 完了通知の前にエントリを消す（#450）ので、大量操作の途中で出た部分エラーを後から見返す
+//! 手段が無かった。完了の区画は「種別 / 対象 / 完了時刻 / 結果」を新しい順に出し、選んだ
+//! 行のエラー本文と運ばれなかった項目を、その下の読み取り専用 EDIT へ出す（選べて
+//! コピーできる）。材料は `UIState::job_history`
+//! （[`job_history`](crate::presentation::components::job_history)）で、**この窓ではなく
+//! `WindowState` が持つ**——閉じて開き直しても履歴は残る。
+//!
 //! # モードレスでなければならない
 //!
 //! **[`DialogHelper::run_modal_loop`] を通してはいけない。** 一覧は開いている間じゅう
@@ -55,15 +63,16 @@ use windows::Win32::UI::Controls::{
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
-    BS_DEFPUSHBUTTON, GetDlgItem, IsChild, IsDialogMessageW, IsWindow, KillTimer, MSG,
-    SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetForegroundWindow, SetTimer, SetWindowPos,
-    SetWindowTextW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_NOTIFY, WM_TIMER, WS_BORDER,
-    WS_CAPTION, WS_CHILD, WS_POPUP, WS_SYSMENU, WS_VISIBLE,
+    BS_DEFPUSHBUTTON, ES_AUTOVSCROLL, ES_MULTILINE, ES_READONLY, GetDlgItem, IsChild,
+    IsDialogMessageW, IsWindow, KillTimer, MSG, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW,
+    SetForegroundWindow, SetTimer, SetWindowPos, SetWindowTextW, WINDOW_EX_STYLE, WINDOW_STYLE,
+    WM_APP, WM_NOTIFY, WM_TIMER, WS_BORDER, WS_CAPTION, WS_CHILD, WS_POPUP, WS_SYSMENU, WS_VISIBLE,
+    WS_VSCROLL,
 };
 use windows::core::w;
 
 use crate::application::job_manager::JobId;
-use crate::presentation::components::job_list::JobRow;
+use crate::presentation::components::job_list::JobListSnapshot;
 use crate::presentation::constants::id;
 use crate::presentation::dialogs::control_builder::{ControlBuilder, GroupMember};
 use crate::presentation::dialogs::dialog_helper::{
@@ -92,7 +101,7 @@ const REFRESH_TIMER_ID: usize = 1;
 /// 主窓が組み直した行を押し込むための私信。
 ///
 /// **この窓（クラス `NextFilerJobListWindow`）にしか送らない。** `LPARAM` は
-/// `Box::into_raw(Box<Vec<JobRow>>)` の生ポインタで、受け取った側が所有権をちょうど 1 回
+/// `Box::into_raw(Box<JobListSnapshot>)` の生ポインタで、受け取った側が所有権をちょうど 1 回
 /// 回収する（`WM_APP_DISPATCH` と同じ搬送規約）。主窓の `WM_APP_DISPATCH` は `WM_APP + 0`
 /// だが、あちらは主窓へしか届かないので値が近くても混ざらない。
 const WM_JOB_LIST_SET_ROWS: u32 = WM_APP + 1;
@@ -100,6 +109,12 @@ const WM_JOB_LIST_SET_ROWS: u32 = WM_APP + 1;
 const ID_LISTVIEW: i32 = 100;
 const ID_SUMMARY: i32 = 101;
 const ID_BTN_CANCEL_JOB: i32 = 102;
+/// 完了の区画の見出し（件数つき）。
+const ID_COMPLETED_HEADER: i32 = 103;
+/// 完了したジョブの一覧（#2020）。
+const ID_COMPLETED_LIST: i32 = 104;
+/// 選んだ完了ジョブの詳細（エラー本文・運ばれなかった項目）。読み取り専用の複数行 EDIT。
+const ID_DETAIL: i32 = 105;
 /// 閉じるボタン。`Esc` は `IsDialogMessageW` が `IDCANCEL` として届けるので、この id で受ける
 /// （`notification_history_dialog` と同じ扱い）。
 const ID_BTN_CLOSE: i32 = id::ID_CANCEL;
@@ -111,9 +126,19 @@ const MARGIN_H: i32 = 16;
 const CONTENT_W: i32 = DIALOG_CLIENT_WIDTH - MARGIN_H * 2;
 const ROW_H: i32 = 20;
 const LIST_Y: i32 = 14;
-const LIST_H: i32 = 300;
+/// 実行中・待機中の一覧の高さ。完了の区画（#2020）を下に足したぶん 300 から縮めてある——
+/// 未完了のジョブが同時に何十件も並ぶことはなく、縦に伸ばして 150% の画面からはみ出す
+/// ほうが困る（#643 が横方向で踏んだ形の縦版）。
+const LIST_H: i32 = 200;
 const SUMMARY_Y: i32 = LIST_Y + LIST_H + 8;
-const BUTTON_AREA_TOP: i32 = SUMMARY_Y + ROW_H + 10;
+/// 完了の区画。見出し → 一覧 → 詳細の順に積む。
+const COMPLETED_HEADER_Y: i32 = SUMMARY_Y + ROW_H + 12;
+const COMPLETED_LIST_Y: i32 = COMPLETED_HEADER_Y + ROW_H + 4;
+const COMPLETED_LIST_H: i32 = 180;
+const DETAIL_Y: i32 = COMPLETED_LIST_Y + COMPLETED_LIST_H + 6;
+/// 詳細は 4 行ぶん。エラー本文は 1〜2 行で、運ばれなかった項目の一覧は縦スクロールで読む。
+const DETAIL_H: i32 = 72;
+const BUTTON_AREA_TOP: i32 = DETAIL_Y + DETAIL_H + 10;
 const BUTTON_Y: i32 = BUTTON_AREA_TOP + 8;
 /// ボタンの幅。**位置を決める [`DialogHelper::calc_right_aligned_buttons`] と同じ値でなければ
 /// ならない**ので、そちらの [`BUTTON_WIDTH`] をそのまま使う。
@@ -130,9 +155,22 @@ const DIALOG_CLIENT_HEIGHT: i32 = BUTTON_Y + BUTTON_H + 14;
 /// してあるのは縦スクロールバーのぶん。
 const COL_WIDTHS: [i32; 4] = [130, 380, 90, 100];
 
+/// 完了の一覧「種別 / 対象 / 完了時刻 / 結果」の初期幅。完了時刻は日付つき
+/// （`YYYY/MM/DD HH:MM:SS`）なので投入時刻より広く取り、そのぶん対象を詰める
+/// （140 では 144 DPI の実機で秒が `...` に切れた。2026-09-12 の実機検証）。
+const COMPLETED_COL_WIDTHS: [i32; 4] = [130, 310, 160, 100];
+
 /// フォントを配る先と、DPI が変わったときに置き直す先。**同じ集合でなければならない**ので
 /// 定数 1 つに持つ（片方にだけ足すと、その部品だけ古い DPI のまま取り残される）。
-const ALL_CONTROL_IDS: [i32; 4] = [ID_LISTVIEW, ID_SUMMARY, ID_BTN_CANCEL_JOB, ID_BTN_CLOSE];
+const ALL_CONTROL_IDS: [i32; 7] = [
+    ID_LISTVIEW,
+    ID_SUMMARY,
+    ID_COMPLETED_HEADER,
+    ID_COMPLETED_LIST,
+    ID_DETAIL,
+    ID_BTN_CANCEL_JOB,
+    ID_BTN_CLOSE,
+];
 
 /// 各コントロールの置き場所を、その DPI のピクセルで求める。
 ///
@@ -155,6 +193,27 @@ fn control_layout(dpi: u32) -> [(i32, i32, i32, i32, i32); ALL_CONTROL_IDS.len()
             s(SUMMARY_Y, dpi),
             s(CONTENT_W, dpi),
             s(ROW_H, dpi),
+        ),
+        (
+            ID_COMPLETED_HEADER,
+            s(MARGIN_H, dpi),
+            s(COMPLETED_HEADER_Y, dpi),
+            s(CONTENT_W, dpi),
+            s(ROW_H, dpi),
+        ),
+        (
+            ID_COMPLETED_LIST,
+            s(MARGIN_H, dpi),
+            s(COMPLETED_LIST_Y, dpi),
+            s(CONTENT_W, dpi),
+            s(COMPLETED_LIST_H, dpi),
+        ),
+        (
+            ID_DETAIL,
+            s(MARGIN_H, dpi),
+            s(DETAIL_Y, dpi),
+            s(CONTENT_W, dpi),
+            s(DETAIL_H, dpi),
         ),
         (
             ID_BTN_CANCEL_JOB,
@@ -224,7 +283,7 @@ pub fn pretranslate(message: &MSG) -> bool {
 /// 組み直した行を一覧へ押し込む。開いていなければ何もしない。
 ///
 /// 中身が前回と同じなら受け取り側が ListView を一切触らないので、呼ぶ側は差分を考えなくてよい。
-pub fn set_rows(window: HWND, rows: Vec<JobRow>) {
+pub fn set_rows(window: HWND, rows: JobListSnapshot) {
     let boxed = Box::into_raw(Box::new(rows));
     // SAFETY: `window` は自前の窓。`boxed` の所有権は受け取り側が回収する。
     let consumed = unsafe {
@@ -246,8 +305,12 @@ pub fn set_rows(window: HWND, rows: Vec<JobRow>) {
 }
 
 struct DialogState {
-    /// いま ListView に並んでいる行。**選択の復元はこの `id` で行う**（行番号ではない）。
-    rows: Vec<JobRow>,
+    /// いま 2 つの ListView に並んでいる行。**選択の復元はこの `id` で行う**（行番号ではない）。
+    rows: JobListSnapshot,
+    /// いま詳細の EDIT に出している本文。同じ文字列を `WM_SETTEXT` し直すと、利用者が EDIT の
+    /// 中で選んでいた範囲が毎回消える（`WM_NOTIFY` は選択変更以外でも届く）ので、変わった
+    /// ときだけ書く。
+    shown_detail: String,
     /// `AppMessage` の投函先（主ウィンドウ）。
     owner: HWND,
     h_font: HFONT,
@@ -271,8 +334,95 @@ impl DialogState {
             };
             let _ = InitCommonControlsEx(&icce);
         }
-        // 単一選択（`LVS_SINGLESEL`）にする。中止の対象はちょうど 1 件で、複数選べると
-        // 「どれが中止されるのか」が押すまで分からない。
+        // 実行中・待機中の一覧。
+        Self::create_list_view(
+            window,
+            dpi,
+            layout[0],
+            &[
+                crate::fl!("job-list-col-operation"),
+                crate::fl!("job-list-col-target"),
+                crate::fl!("job-list-col-submitted"),
+                crate::fl!("job-list-col-status"),
+            ],
+            &COL_WIDTHS,
+        )?;
+
+        ControlBuilder::new(window, dpi)
+            .style(WS_CHILD | WS_VISIBLE | WINDOW_STYLE(SS_PATHELLIPSIS))
+            .rect_raw(layout[1].1, layout[1].2, layout[1].3, layout[1].4)
+            .id(ID_SUMMARY)
+            .build()?;
+
+        // 完了の区画（#2020）: 見出し → 一覧 → 詳細。
+        ControlBuilder::new(window, dpi)
+            .style(WS_CHILD | WS_VISIBLE | WINDOW_STYLE(SS_PATHELLIPSIS))
+            .rect_raw(layout[2].1, layout[2].2, layout[2].3, layout[2].4)
+            .id(ID_COMPLETED_HEADER)
+            .build()?;
+        Self::create_list_view(
+            window,
+            dpi,
+            layout[3],
+            &[
+                crate::fl!("job-list-col-operation"),
+                crate::fl!("job-list-col-target"),
+                crate::fl!("job-list-col-finished"),
+                crate::fl!("job-list-col-outcome"),
+            ],
+            &COMPLETED_COL_WIDTHS,
+        )?;
+        // 詳細は**読み取り専用の EDIT**にする。STATIC だとエラー本文を選んでコピーできず、
+        // 運ばれなかった項目が数十行あってもスクロールできない。`ES_WANTRETURN` は付けない
+        // （書けない欄で Enter を食う理由が無く、既定ボタンへ流したい）。
+        ControlBuilder::new(window, dpi)
+            .class(w!("EDIT"))
+            .style(
+                WS_CHILD
+                    | WS_VISIBLE
+                    | WS_BORDER
+                    | WS_VSCROLL
+                    | WINDOW_STYLE((ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL) as u32),
+            )
+            .rect_raw(layout[4].1, layout[4].2, layout[4].3, layout[4].4)
+            .id(ID_DETAIL)
+            .build()?;
+
+        // 右詰めで「中止」「閉じる」の順。既定ボタンは閉じる側に置く——`Enter` が誤って
+        // ジョブを止める側へ落ちないようにするため。
+        ControlBuilder::new(window, dpi)
+            .class(w!("BUTTON"))
+            .text(&crate::fl!("job-list-cancel-selected"))
+            .style(WS_CHILD | WS_VISIBLE)
+            .rect_raw(layout[5].1, layout[5].2, layout[5].3, layout[5].4)
+            .id(ID_BTN_CANCEL_JOB)
+            .build()?;
+        ControlBuilder::new(window, dpi)
+            .class(w!("BUTTON"))
+            .text(&crate::fl!("common-close"))
+            .style(WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32))
+            // 同じ帯の 2 個目。矢印キーで隣のボタンへ移れるよう群を続ける（#1697）。
+            .group_member(GroupMember::Button)
+            .rect_raw(layout[6].1, layout[6].2, layout[6].3, layout[6].4)
+            .id(ID_BTN_CLOSE)
+            .build()?;
+
+        DialogHelper::apply_font_to_controls(window, &ALL_CONTROL_IDS, self.h_font);
+        Ok(())
+    }
+
+    /// 4 列のレポート形式 ListView を 1 つ作る。2 つの一覧（実行中・待機中 / 完了）で
+    /// 列の数と見た目を揃えるため、作り方をここ 1 か所に置く。
+    ///
+    /// 単一選択（`LVS_SINGLESEL`）にする。中止の対象はちょうど 1 件で、複数選べると
+    /// 「どれが中止されるのか」が押すまで分からない。完了側も詳細を出す行は 1 つなので同じ。
+    fn create_list_view(
+        window: HWND,
+        dpi: u32,
+        (ctrl_id, x, y, w, h): (i32, i32, i32, i32, i32),
+        columns: &[String; 4],
+        widths: &[i32; 4],
+    ) -> anyhow::Result<()> {
         ControlBuilder::new(window, dpi)
             .class(WC_LISTVIEWW)
             .style(WINDOW_STYLE(
@@ -283,12 +433,12 @@ impl DialogState {
                     | LVS_SHOWSELALWAYS
                     | LVS_SINGLESEL,
             ))
-            .rect_raw(layout[0].1, layout[0].2, layout[0].3, layout[0].4)
-            .id(ID_LISTVIEW)
+            .rect_raw(x, y, w, h)
+            .id(ctrl_id)
             .build()?;
         // SAFETY: 直前に作った ListView へ初期化のメッセージを送る。
         unsafe {
-            if let Ok(lv) = GetDlgItem(Some(window), ID_LISTVIEW) {
+            if let Ok(lv) = GetDlgItem(Some(window), ctrl_id) {
                 SendMessageW(
                     lv,
                     LVM_SETEXTENDEDLISTVIEWSTYLE,
@@ -297,18 +447,12 @@ impl DialogState {
                         (LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER) as isize,
                     )),
                 );
-                let cols = [
-                    crate::fl!("job-list-col-operation"),
-                    crate::fl!("job-list-col-target"),
-                    crate::fl!("job-list-col-submitted"),
-                    crate::fl!("job-list-col-status"),
-                ];
-                for (index, text) in cols.iter().enumerate() {
+                for (index, text) in columns.iter().enumerate() {
                     let mut wide: Vec<u16> =
                         text.encode_utf16().chain(std::iter::once(0)).collect();
                     let mut col = LVCOLUMNW {
                         mask: LVCF_TEXT | LVCF_WIDTH,
-                        cx: s(COL_WIDTHS[index], dpi),
+                        cx: s(widths[index], dpi),
                         pszText: windows::core::PWSTR(wide.as_mut_ptr()),
                         ..Default::default()
                     };
@@ -321,41 +465,14 @@ impl DialogState {
                 }
             }
         }
-
-        ControlBuilder::new(window, dpi)
-            .style(WS_CHILD | WS_VISIBLE | WINDOW_STYLE(SS_PATHELLIPSIS))
-            .rect_raw(layout[1].1, layout[1].2, layout[1].3, layout[1].4)
-            .id(ID_SUMMARY)
-            .build()?;
-
-        // 右詰めで「中止」「閉じる」の順。既定ボタンは閉じる側に置く——`Enter` が誤って
-        // ジョブを止める側へ落ちないようにするため。
-        ControlBuilder::new(window, dpi)
-            .class(w!("BUTTON"))
-            .text(&crate::fl!("job-list-cancel-selected"))
-            .style(WS_CHILD | WS_VISIBLE)
-            .rect_raw(layout[2].1, layout[2].2, layout[2].3, layout[2].4)
-            .id(ID_BTN_CANCEL_JOB)
-            .build()?;
-        ControlBuilder::new(window, dpi)
-            .class(w!("BUTTON"))
-            .text(&crate::fl!("common-close"))
-            .style(WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32))
-            // 同じ帯の 2 個目。矢印キーで隣のボタンへ移れるよう群を続ける（#1697）。
-            .group_member(GroupMember::Button)
-            .rect_raw(layout[3].1, layout[3].2, layout[3].3, layout[3].4)
-            .id(ID_BTN_CLOSE)
-            .build()?;
-
-        DialogHelper::apply_font_to_controls(window, &ALL_CONTROL_IDS, self.h_font);
         Ok(())
     }
 
-    /// いま選ばれている行の番号。選択が無ければ `None`。
-    fn selected_row(window: HWND) -> Option<usize> {
+    /// `list_id` の ListView でいま選ばれている行の番号。選択が無ければ `None`。
+    fn selected_row(window: HWND, list_id: i32) -> Option<usize> {
         // SAFETY: `window` の子として作った ListView へ問い合わせる。
         unsafe {
-            let lv = GetDlgItem(Some(window), ID_LISTVIEW).ok()?;
+            let lv = GetDlgItem(Some(window), list_id).ok()?;
             if SendMessageW(lv, LVM_GETSELECTEDCOUNT, None, None).0 == 0 {
                 return None;
             }
@@ -374,18 +491,29 @@ impl DialogState {
         }
     }
 
-    /// いま選ばれているジョブ。
+    /// いま選ばれている実行中・待機中のジョブ。
     ///
     /// **行番号ではなく `JobId` を持ち回る**（#1593 の教訓）。並びは更新のたびに変わるので、
     /// 番号のまま押すと別のジョブを止めうる。
     fn selected_job(&self, window: HWND) -> Option<JobId> {
-        self.rows.get(Self::selected_row(window)?).map(|row| row.id)
+        self.rows
+            .active
+            .get(Self::selected_row(window, ID_LISTVIEW)?)
+            .map(|row| row.id)
     }
 
-    fn select_row(window: HWND, row: usize) {
+    /// いま選ばれている完了ジョブ。復元も詳細の表示もこの `JobId` で引く。
+    fn selected_completed(&self, window: HWND) -> Option<JobId> {
+        self.rows
+            .completed
+            .get(Self::selected_row(window, ID_COMPLETED_LIST)?)
+            .map(|row| row.id)
+    }
+
+    fn select_row(window: HWND, list_id: i32, row: usize) {
         // SAFETY: `window` の子として作った ListView へ選択状態を書く。
         unsafe {
-            let Ok(lv) = GetDlgItem(Some(window), ID_LISTVIEW) else {
+            let Ok(lv) = GetDlgItem(Some(window), list_id) else {
                 return;
             };
             let flags = LIST_VIEW_ITEM_STATE_FLAGS(LVIS_SELECTED.0 | LVIS_FOCUSED.0);
@@ -408,7 +536,7 @@ impl DialogState {
     ///
     /// 常に押せる形にすると「押しても何も起きないボタン」ができる（#1183 と同じ壊れ方）。
     fn update_button_states(window: HWND) {
-        let enabled = Self::selected_row(window).is_some();
+        let enabled = Self::selected_row(window, ID_LISTVIEW).is_some();
         // SAFETY: `window` の子として作ったボタン。
         unsafe {
             if let Ok(btn) = GetDlgItem(Some(window), ID_BTN_CANCEL_JOB) {
@@ -417,19 +545,16 @@ impl DialogState {
         }
     }
 
-    fn fill_list(&self, window: HWND) {
+    /// `list_id` の ListView を `rows`（1 行 4 列）で入れ替える。
+    fn fill_list<'a>(window: HWND, list_id: i32, rows: impl Iterator<Item = [&'a str; 4]>) {
         // SAFETY: `window` の子として作った ListView へ行を挿す。
         unsafe {
-            let Ok(lv) = GetDlgItem(Some(window), ID_LISTVIEW) else {
+            let Ok(lv) = GetDlgItem(Some(window), list_id) else {
                 return;
             };
             SendMessageW(lv, LVM_DELETEALLITEMS, None, None);
-            for (row, item) in self.rows.iter().enumerate() {
-                for (col_index, text) in
-                    [&item.operation, &item.target, &item.submitted, &item.status]
-                        .iter()
-                        .enumerate()
-                {
+            for (row, cells) in rows.enumerate() {
+                for (col_index, text) in cells.iter().enumerate() {
                     let mut wide: Vec<u16> =
                         text.encode_utf16().chain(std::iter::once(0)).collect();
                     let mut lvitem = LVITEMW {
@@ -456,21 +581,76 @@ impl DialogState {
         }
     }
 
+    fn fill_active_list(&self, window: HWND) {
+        Self::fill_list(
+            window,
+            ID_LISTVIEW,
+            self.rows
+                .active
+                .iter()
+                .map(|r| [&*r.operation, &*r.target, &*r.submitted, &*r.status]),
+        );
+    }
+
+    fn fill_completed_list(&self, window: HWND) {
+        Self::fill_list(
+            window,
+            ID_COMPLETED_LIST,
+            self.rows
+                .completed
+                .iter()
+                .map(|r| [&*r.operation, &*r.target, &*r.finished, &*r.outcome]),
+        );
+    }
+
+    fn set_text(window: HWND, ctrl_id: i32, text: &str) {
+        let mut wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+        // SAFETY: `wide` は null 終端。呼び出しの間だけ渡す。
+        unsafe {
+            if let Ok(ctrl) = GetDlgItem(Some(window), ctrl_id) {
+                let _ = SetWindowTextW(ctrl, windows::core::PCWSTR(wide.as_mut_ptr()));
+            }
+        }
+    }
+
     fn update_summary(&self, window: HWND) {
         // 0 件は「まだ何も無い」と「壊れて出せていない」の区別が付かないので、件数ではなく
         // 専用の文言を出す（`notification_history_dialog` と同じ判断）。
-        let summary = if self.rows.is_empty() {
+        let summary = if self.rows.active.is_empty() {
             crate::fl!("job-list-empty")
         } else {
-            crate::fl!("job-list-summary", count = self.rows.len())
+            crate::fl!("job-list-summary", count = self.rows.active.len())
         };
-        let mut wide: Vec<u16> = summary.encode_utf16().chain(std::iter::once(0)).collect();
-        // SAFETY: `wide` は null 終端。呼び出しの間だけ渡す。
-        unsafe {
-            if let Ok(label) = GetDlgItem(Some(window), ID_SUMMARY) {
-                let _ = SetWindowTextW(label, windows::core::PCWSTR(wide.as_mut_ptr()));
-            }
+        Self::set_text(window, ID_SUMMARY, &summary);
+    }
+
+    fn update_completed_header(&self, window: HWND) {
+        let header = if self.rows.completed.is_empty() {
+            crate::fl!("job-list-completed-empty")
+        } else {
+            crate::fl!(
+                "job-list-completed-header",
+                count = self.rows.completed.len()
+            )
+        };
+        Self::set_text(window, ID_COMPLETED_HEADER, &header);
+    }
+
+    /// 選ばれている完了ジョブの詳細を EDIT へ出す。選択が無ければ空にする。
+    ///
+    /// 前回出したものと同じなら書かない——`WM_NOTIFY` は選択変更以外（フォーカス・
+    /// 描画）でも届き、そのたびに `WM_SETTEXT` すると EDIT の中で選んでいた範囲が消える。
+    fn update_detail(&mut self, window: HWND) {
+        let detail = self
+            .selected_completed(window)
+            .and_then(|id| self.rows.completed.iter().find(|row| row.id == id))
+            .map(|row| row.detail.clone())
+            .unwrap_or_default();
+        if detail == self.shown_detail {
+            return;
         }
+        Self::set_text(window, ID_DETAIL, &detail);
+        self.shown_detail = detail;
     }
 
     /// 新しい行を反映する。
@@ -481,20 +661,35 @@ impl DialogState {
     /// 変わっているときは選択を `JobId` で覚えて貼り直し、**同じジョブがまだ居れば**選び直す。
     /// 居なければ選択は空に戻る——消えたのは完了したか止まったジョブなので、その位置にある
     /// 別のジョブを黙って選ぶほうが危ない。
-    fn apply_rows(&mut self, window: HWND, rows: Vec<JobRow>) {
-        if self.rows == rows {
-            return;
+    ///
+    /// **2 つの区画は別々に比べる。** 完了が 1 件増えるのは実行中の 1 件が消えるのと同時
+    /// なので両方が変わることが多いが、投入だけ・完了だけの更新もある。まとめて比べると、
+    /// 片方しか変わっていないのにもう片方の選択まで飛ぶ。
+    fn apply_rows(&mut self, window: HWND, rows: JobListSnapshot) {
+        if self.rows.active != rows.active {
+            let keep = self.selected_job(window);
+            self.rows.active = rows.active;
+            self.fill_active_list(window);
+            if let Some(id) = keep
+                && let Some(index) = self.rows.active.iter().position(|row| row.id == id)
+            {
+                Self::select_row(window, ID_LISTVIEW, index);
+            }
+            self.update_summary(window);
+            Self::update_button_states(window);
         }
-        let keep = self.selected_job(window);
-        self.rows = rows;
-        self.fill_list(window);
-        if let Some(id) = keep
-            && let Some(index) = self.rows.iter().position(|row| row.id == id)
-        {
-            Self::select_row(window, index);
+        if self.rows.completed != rows.completed {
+            let keep = self.selected_completed(window);
+            self.rows.completed = rows.completed;
+            self.fill_completed_list(window);
+            if let Some(id) = keep
+                && let Some(index) = self.rows.completed.iter().position(|row| row.id == id)
+            {
+                Self::select_row(window, ID_COMPLETED_LIST, index);
+            }
+            self.update_completed_header(window);
+            self.update_detail(window);
         }
-        self.update_summary(window);
-        Self::update_button_states(window);
     }
 }
 
@@ -508,8 +703,10 @@ impl DialogHandler for DialogState {
             log::error!("{e}");
             return LRESULT(-1);
         }
-        self.fill_list(window);
+        self.fill_active_list(window);
+        self.fill_completed_list(window);
         self.update_summary(window);
+        self.update_completed_header(window);
         Self::update_button_states(window);
         ACTIVE.with(|a| a.set(window.0 as isize));
         // SAFETY: 自分自身へタイマーを張る。`WM_DESTROY` で必ず落とす。
@@ -573,15 +770,20 @@ impl DialogHandler for DialogState {
                     let _ = SetWindowPos(ctrl, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
                 }
             }
-            // 列幅は子の再配置では追従しないので別に打つ。
-            if let Ok(lv) = GetDlgItem(Some(window), ID_LISTVIEW) {
-                for (index, width) in COL_WIDTHS.iter().enumerate() {
-                    SendMessageW(
-                        lv,
-                        LVM_SETCOLUMNWIDTH,
-                        Some(WPARAM(index)),
-                        Some(LPARAM(s(*width, new_dpi) as isize)),
-                    );
+            // 列幅は子の再配置では追従しないので別に打つ（2 つの一覧とも）。
+            for (list_id, widths) in [
+                (ID_LISTVIEW, &COL_WIDTHS),
+                (ID_COMPLETED_LIST, &COMPLETED_COL_WIDTHS),
+            ] {
+                if let Ok(lv) = GetDlgItem(Some(window), list_id) {
+                    for (index, width) in widths.iter().enumerate() {
+                        SendMessageW(
+                            lv,
+                            LVM_SETCOLUMNWIDTH,
+                            Some(WPARAM(index)),
+                            Some(LPARAM(s(*width, new_dpi) as isize)),
+                        );
+                    }
                 }
             }
             // **窓ぜんぶを無効化する。** ボタン帯（[`DialogHandler::button_area_top`] が塗る
@@ -620,9 +822,9 @@ impl DialogHandler for DialogState {
     ) -> Option<LRESULT> {
         match message {
             WM_JOB_LIST_SET_ROWS => {
-                // SAFETY: 搬送規約どおり `LPARAM` は `Box::into_raw(Box<Vec<JobRow>>)`。
+                // SAFETY: 搬送規約どおり `LPARAM` は `Box::into_raw(Box<JobListSnapshot>)`。
                 // 所有権をここでちょうど 1 回回収し、消費したことを非 0 で返す。
-                let rows = unsafe { *Box::from_raw(lparam.0 as *mut Vec<JobRow>) };
+                let rows = unsafe { *Box::from_raw(lparam.0 as *mut JobListSnapshot) };
                 self.apply_rows(window, rows);
                 Some(LRESULT(1))
             }
@@ -633,8 +835,11 @@ impl DialogHandler for DialogState {
                 Some(LRESULT(0))
             }
             WM_NOTIFY => {
-                // 選択が変われば中止ボタンの可否も変わる。`None` を返して既定の処理も通す。
+                // 選択が変われば中止ボタンの可否も、完了側なら詳細の中身も変わる。どちらの
+                // 一覧から来たかは見分けず両方を更新する——どちらも「変わっていなければ触らない」
+                // ので、余分に呼んでも見た目は動かない。`None` を返して既定の処理も通す。
                 Self::update_button_states(window);
+                self.update_detail(window);
                 None
             }
             _ => None,
@@ -650,7 +855,7 @@ impl DialogHandler for DialogState {
 ///
 /// 既に開いていれば新しく作らず、前面へ出して行だけ更新する——2 枚出ると、どちらで中止した
 /// のか分からなくなるうえ [`ACTIVE`] の持ち主も割れる。
-pub fn open(owner: HWND, rows: Vec<JobRow>, h_font: HFONT) {
+pub fn open(owner: HWND, rows: JobListSnapshot, h_font: HFONT) {
     if let Some(existing) = active() {
         set_rows(existing, rows);
         // SAFETY: 生存を確かめた自前の窓。
@@ -666,6 +871,7 @@ pub fn open(owner: HWND, rows: Vec<JobRow>, h_font: HFONT) {
 
     let state = Rc::new(RefCell::new(DialogState {
         rows,
+        shown_detail: String::new(),
         owner,
         h_font,
         owned_font: None,
@@ -715,6 +921,7 @@ pub fn open(owner: HWND, rows: Vec<JobRow>, h_font: HFONT) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::presentation::components::job_list::JobRow;
 
     fn row(raw_id: u64, status: &str) -> JobRow {
         JobRow {
@@ -853,14 +1060,19 @@ mod tests {
     }
 
     /// 列の合計幅がリストの幅を超えないこと。超えると初期表示で横スクロールバーが出て、
-    /// いちばん読みたい「対象」の右端が隠れる。
+    /// いちばん読みたい「対象」の右端が隠れる。2 つの一覧とも。
     #[test]
     fn the_columns_fit_inside_the_list() {
-        let total: i32 = COL_WIDTHS.iter().sum();
-        assert!(
-            total <= CONTENT_W,
-            "列の合計 {total}px がリストの幅 {CONTENT_W}px を超えている"
-        );
+        for (name, widths) in [
+            ("実行中・待機中", &COL_WIDTHS),
+            ("完了", &COMPLETED_COL_WIDTHS),
+        ] {
+            let total: i32 = widths.iter().sum();
+            assert!(
+                total <= CONTENT_W,
+                "{name}: 列の合計 {total}px がリストの幅 {CONTENT_W}px を超えている"
+            );
+        }
     }
 
     /// 縦に積む要素が上から順に重ならず、ボタン帯までクライアント内に収まること。
@@ -876,8 +1088,20 @@ mod tests {
                 "{dpi} DPI: 一覧がサマリー行へ食い込んでいる"
             );
             assert!(
-                s(SUMMARY_Y, dpi) + s(ROW_H, dpi) <= s(BUTTON_AREA_TOP, dpi),
-                "{dpi} DPI: サマリー行がボタン帯へ食い込んでいる"
+                s(SUMMARY_Y, dpi) + s(ROW_H, dpi) <= s(COMPLETED_HEADER_Y, dpi),
+                "{dpi} DPI: サマリー行が完了の見出しへ食い込んでいる"
+            );
+            assert!(
+                s(COMPLETED_HEADER_Y, dpi) + s(ROW_H, dpi) <= s(COMPLETED_LIST_Y, dpi),
+                "{dpi} DPI: 完了の見出しが完了の一覧へ食い込んでいる"
+            );
+            assert!(
+                s(COMPLETED_LIST_Y, dpi) + s(COMPLETED_LIST_H, dpi) <= s(DETAIL_Y, dpi),
+                "{dpi} DPI: 完了の一覧が詳細へ食い込んでいる"
+            );
+            assert!(
+                s(DETAIL_Y, dpi) + s(DETAIL_H, dpi) <= s(BUTTON_AREA_TOP, dpi),
+                "{dpi} DPI: 詳細がボタン帯へ食い込んでいる"
             );
             assert!(
                 s(BUTTON_AREA_TOP, dpi) <= s(BUTTON_Y, dpi),
@@ -908,6 +1132,53 @@ mod tests {
 
         let finished = vec![row(2, "待機中")];
         assert_ne!(before, finished, "行が減ったのに等値と判定されている");
+    }
+
+    fn completed(
+        raw_id: u64,
+        outcome: &str,
+    ) -> crate::presentation::components::job_history::CompletedRow {
+        crate::presentation::components::job_history::CompletedRow {
+            id: JobId::from_raw(raw_id),
+            operation: "コピー".to_string(),
+            target: "a.txt".to_string(),
+            finished: "2026/09/12 12:34:56".to_string(),
+            outcome: outcome.to_string(),
+            detail: String::new(),
+        }
+    }
+
+    /// **2 つの区画は別々に比べる。**
+    ///
+    /// [`DialogState::apply_rows`] は区画ごとに前回と等値比較して、変わった側の ListView
+    /// だけを貼り直す。片方しか変わっていないのに両方を貼り直すと、完了が 1 件増えるたびに
+    /// 実行中の選択が飛んで中止ボタンが押せなくなる。ここでは区画ごとの等値比較そのものを
+    /// 測る（窓なしで「触ったか」は観測できない——上のテストと同じ理由）。
+    #[test]
+    fn the_two_sections_are_compared_separately() {
+        let before = JobListSnapshot {
+            active: vec![row(1, "実行中"), row(2, "待機中")],
+            completed: vec![completed(9, "成功")],
+        };
+        let only_completed_changed = JobListSnapshot {
+            active: vec![row(1, "実行中"), row(2, "待機中")],
+            completed: vec![completed(10, "失敗"), completed(9, "成功")],
+        };
+        assert_eq!(
+            before.active, only_completed_changed.active,
+            "実行中の区画は変わっていないのに不等と判定されている"
+        );
+        assert_ne!(
+            before.completed, only_completed_changed.completed,
+            "完了の区画が変わったのに等値と判定されている（履歴が更新されなくなる）"
+        );
+
+        let only_active_changed = JobListSnapshot {
+            active: vec![row(2, "実行中")],
+            completed: vec![completed(9, "成功")],
+        };
+        assert_ne!(before.active, only_active_changed.active);
+        assert_eq!(before.completed, only_active_changed.completed);
     }
 
     /// **選択の復元は `JobId` で行う。**

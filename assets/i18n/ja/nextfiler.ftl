@@ -594,6 +594,9 @@ group-size-large = 大 (1 GB 未満)
 group-size-huge = 巨大 (1 GB 以上)
 
 op-duplicate-title = 複製
+# 操作の名詞（エラーの題名・ジョブ履歴の種別。#2020）。進行形は progress-operation-* が持つ。
+op-apply-viewprops-title = 表示設定の適用
+op-find-duplicates-title = 重複ファイルの検索
 op-copy-title = コピー先...
 op-move-title = 移動先...
 
@@ -1822,3 +1825,14 @@ job-list-summary = 実行中・待機中のジョブが { $count } 件ありま�
 # 0 件は件数ではなく専用の文言を出す（通知履歴と同じ判断）。
 job-list-empty = 実行中・待機中のジョブはありません。
 job-list-cancel-selected = ジョブを中止
+# 完了の区画（#2020）。
+job-list-col-finished = 完了時刻
+job-list-col-outcome = 結果
+job-list-completed-header = 完了したジョブ（直近 { $count } 件）
+job-list-completed-empty = このセッションで完了したジョブはまだありません。
+job-list-outcome-succeeded = 成功
+job-list-outcome-incomplete = 一部未転送
+job-list-outcome-failed = 失敗
+job-list-outcome-cancelled = 中止
+job-list-detail-unfinished = 運ばれなかった項目（{ $count } 件）:
+job-list-detail-more = … ほか { $count } 件

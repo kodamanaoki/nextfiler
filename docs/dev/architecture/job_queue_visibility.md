@@ -21,7 +21,7 @@ Issue 本文の「Exclusive レーンのキューで順番待ちしているジ�
 | UI 側が持っている材料 | 起票時は `WindowState.ui.pending_op_labels: HashMap<JobId, String>` が**汎用文言だけ**を持ち、2 本のコピーが並んでも見分けられなかった。**#2018 で `OpLabel { operation, target }` へ分けた**（`presentation/windows/window_state/op_label.rs`）。`target` は「`report.txt` ほか 3 件 → `D:\backup`」の形で、動詞ごとの合流点（転送 / 削除 / 単体リネーム / 一括リネーム / 複製）が投入時に組む |
 | ラベルの網羅 | 起票時は `current_op_label` を立てる箇所が本番 18 か所で、`CreateDir` / `CreateFile` / 単体 `Rename` / `CreateFromTemplate` / `Compress` / **書庫まるごとの `Extract`** / `Split` / `Join` / `RestoreAllItems`（#1326 のごみ箱を空にする側）には無く、`build_operation_label` の `unwrap_or_default()` で**空文字**になっていた。**#2018 でこの 9 経路へ動詞を足して 27 か所にし、`tests/job_bookkeeping_convergence_test.rs` が集合として固定している**（新しい投入経路をラベル無しで足すと赤くなる）。なお選択項目の復元（`handle_restore_items`）はジョブを起こさず UI スレッドで同期実行するので、そもそも一覧に載らない |
 | ラベルが**進捗ダイアログには出ない**操作 | `RestoreAllItemsJob::execute` は `ctx.progress` を 1 度も呼ばない（実体は項目ごとの `IContextMenu` の `undelete` verb で、進捗はシェルが自前の窓 `OperationStatusWindow` に出す）。進捗通知が来ないと `handle_file_op_progress` は `create_progress_dialog` へ入らないので、**「すべて元に戻す」には進捗ダイアログ自体が存在しない**（2026-09-09 実測。1000 件・320MB のごみ箱で 56.6 秒かかる間、`NextFilerMultiFileProgressDialog` は可視・非可視のどちらでも 1 度も現れない）。`progress-operation-restore-all` は `pending_op_labels` には積まれるので、**この文言を実際に見せられるのは #2019 の一覧が入ってから**。同じ理屈で、新規フォルダー / 新規ファイル / テンプレート / 単体リネームは進捗が来る前に終わるため、実機でラベルを目視できない |
-| 完了ジョブの履歴 | **無い。** registry は完了通知の直前にエントリを消す（#450。実行中追跡専用という設計判断）。通知履歴（#1411）は `ToastManager::show()` を通ったものだけを控える。**成功した完了はトーストを出さないので載らない。失敗は深刻度が `Notice` / `Recoverable` のときだけトーストとして載る**（`ErrorPresenter::routes_to_toast`。分割・結合の失敗や `AlreadyExists` / `Unsupported` が該当）が、`JobId` を持たず何を対象にした操作かも分からない |
+| 完了ジョブの履歴 | 起票時は**無かった。** registry は完了通知の直前にエントリを消す（#450。実行中追跡専用という設計判断）。通知履歴（#1411）は `ToastManager::show()` を通ったものだけを控える。**成功した完了はトーストを出さないので載らない。失敗は深刻度が `Notice` / `Recoverable` のときだけトーストとして載る**（`ErrorPresenter::routes_to_toast`。分割・結合の失敗や `AlreadyExists` / `Unsupported` が該当）が、`JobId` を持たず何を対象にした操作かも分からない。**#2020 で `UIState::job_history`（`presentation/components/job_history.rs`）へ入れた**——下の「完了ジョブの履歴」の節 |
 
 ### 記帳の合流点は 1 つではなく 3 つだった（#2018 で畳んだ）
 
@@ -171,6 +171,52 @@ DOpus Jobs Bar #1338 / Files #1341）で広く集まっているので、採否�
 **進捗ダイアログには `target` を出さない。** 操作ラベルは高さ 20px の単一行 STATIC
 （`file_progress_dialog.rs` の `OPERATION_LABEL_H`）で、長い要約を流すと切れる。`build_operation_label` は
 `operation` ＋ 残り件数だけを組む。`target` を読むのは #2019 の一覧。
+
+## 完了ジョブの履歴（#2020）
+
+一覧の下段に「完了」の区画がある。材料は `UIState::job_history`
+（`presentation/components/job_history.rs` の `JobHistory`）で、**registry へ完了状態を戻していない**
+——#450 の「registry は実行中追跡専用」はそのまま。決めたことは 4 つ。
+
+| 論点 | 決めたこと | 理由 |
+| --- | --- | --- |
+| 記録点 | `FileOperationController::handle_file_op_complete` の 1 か所。`Dedicated` の早期 return の**後**で、`pending_op_labels.remove(&job_id)` が返す `OpLabel` をそのまま使う | 完了通知の本番配送先はここ 1 つ（`app_messages.rs` の `FileOpComplete` の腕）。`notify_complete` を呼ぶのも `run_job` の 2 行だけ。絞り込みが一覧（`job_list::is_user_visible`）と同じ集合になるので、一覧に出たものだけが履歴へ載る |
+| 上限と永続化 | 直近 **100 件**・セッション内のみ | 通知履歴の 50 件に対し、新規フォルダー / 単体リネームも 1 件ずつ載るので倍。1 件は数百バイトで上限を上げる費用は無い。永続ログは #1449 の担当のまま |
+| 結末の値 | **成功 / 一部未転送 / 失敗 / 中止**の 4 値（`JobOutcome`）。`Ok` かつ `transfer_report` が `Some` なら「一部未転送」 | `Ok` の中に「方針どおりスキップした項目がある転送」が混ざる（#1904）。成功と同じ顔で並べると、スキップされたことを後から知る手段がまた無くなる |
+| `TransferReport` の扱い | 詳細に**要約して残す**（`名前 [出所]: 理由 (詳細)` を 1 行ずつ、200 件で打ち切って「ほか N 件」）。再試行は既存の転送レポートダイアログの仕事のまま | レポートダイアログはモーダルで閉じたら消える。見返したいのはまさにこの一覧なので本文は残すが、再試行に要る `TransferSource` まで抱えると履歴が転送の器になる。**出所は落とさない**——同名の葉が複数並びうるので、名前だけでは `report.txt: 失敗` が 2 行並んでどちらか分からない（レポートダイアログが「出所」の列を持つのと同じ理由。セルフレビューの指摘）。フラット id 系は `location_of` の規約どおり空 |
+
+**通知履歴との関係は「両方に載せたまま」。** 失敗したジョブは深刻度次第で通知履歴にも載るが、あちらは
+「消えたトーストの控え」で `JobId` も対象も持たず、こちらは「何を対象にした操作がどう終わったか」の
+記録で成功と中止も載る。目的が違うので片方へ寄せない。
+
+**`submitted_at` は載せない。** registry は `notify_complete` の前にエントリを消すので、完了通知の
+時点では投入時刻を引けない。履歴に要るのは「いつ終わったか」なので完了時刻（`Local::now()`）を持つ。
+
+**種別は `op_type` の名詞、対象はラベルから。** 実行中の一覧は投入時のラベル（`progress-operation-copy`
+＝「コピー中...」）をそのまま種別に出すが、終わった行に進行形を付けると「コピー中... | 成功」と
+読める（実機検証で実際にそう見えた）。履歴の種別は `FileOperationLogic::get_operation_name(op_type)`
+（「コピー」「複製」「削除」）で引き、ラベルからは対象の要約だけを引き継ぐ。`get_operation_name` が
+検証・同期・重複検索・ビュー設定適用で返していた `progress-operation-*`（進行形）も名詞キー
+（`file-verify-title` / `sync-preview-title` / `op-find-duplicates-title` / `op-apply-viewprops-title`）へ
+替えた——あの関数はエラーの題名にも使われる名詞の置き場で、進行形は `OpLabel` が別に持つ。Undo / Redo は
+op 種別が元の操作と同じなので「取り消し」とは出ない——ラベルの進行形を残す案はこれを守れるが、
+毎行に付く進行形のほうが目に付くので採らなかった。
+
+**UI 側で確定した失敗はジョブの結果より優先する。** ビュー設定のサブツリー適用（#485）は走査ジョブが
+`Ok` でも UI スレッドの保存が失敗しうる。`result` だけを見ると 1 件も保存されず失敗ダイアログが出た
+操作が履歴で「成功」になるので、保存失敗を実効結果として渡す（`outcome_of` が `Result<(), &AppError>`
+を受けるのはこのため）。
+
+**運ばれなかった項目の名前と出所は `display_safe` を通す**（#1987）。`UnfinishedItem::name` は未加工の
+表示名で、`U+202E` を含むと EDIT の中で後続の理由まで逆順に見え、エラーを確かめる画面で偽装が成立する。
+
+**文言は記録時のロケールで凍る。** 種別・対象・エラー本文はすべて解決済みの文字列（エラー本文は
+モーダルが出す `ErrorPresenter::localize` と同じもの）。結末の 4 値だけは `JobOutcome` のまま持ち、
+一覧を組むたびに `fl!` で解決する（通知履歴の `ToastKind` と同じ扱い）。
+
+**詳細は読み取り専用の EDIT。** STATIC だとエラー本文を選んでコピーできず、運ばれなかった項目が
+数十行あってもスクロールできない。`WM_NOTIFY` は選択変更以外でも届くので、出している本文と同じなら
+`WM_SETTEXT` しない——書き直すたびに EDIT の中で選んでいた範囲が消える。
 
 ## #1475 の結論: 実行モデルは今は触らず、順序とキーを決める
 
