@@ -1849,6 +1849,32 @@ mod tests {
         );
     }
 
+    /// Settle 要求を組めない場所（ここではごみ箱の内部表現 #1672。`prepare_set_path` が `Err`）では
+    /// Replace へ倒し、**印は残す**（#2054）。落としてしまうと、原因が片付いた後の再列挙でも
+    /// 二度と Settle にならず、その場所がアドレス履歴に載らないまま終わる。
+    #[test]
+    fn a_deferred_settle_tab_keeps_the_mark_when_settle_cannot_be_prepared() {
+        let mut state = create_test_state();
+        let pane = &mut state.ui.pane_manager.panes[0];
+        let index = pane.add_tab(VirtualPath::from_physical(PathBuf::from(
+            "C:\\$Recycle.Bin\\S-1-5-21-1",
+        )));
+        let tab = &mut pane.tabs[index];
+        tab.deferred_settle = true;
+
+        let req = NavigationController::refresh_listing_request(tab, None);
+
+        assert_eq!(
+            req.kind,
+            NavKind::Replace,
+            "Settle を組めないときは従来どおりの再列挙へ倒す"
+        );
+        assert!(
+            tab.deferred_settle,
+            "印を落とすと、原因が片付いた後の再列挙でも Settle にならない"
+        );
+    }
+
     #[test]
     fn an_ordinary_tab_refreshes_as_replace() {
         let mut state = create_test_state();
