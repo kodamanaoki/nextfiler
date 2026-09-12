@@ -1040,6 +1040,72 @@ mod tests {
         );
     }
 
+    /// 背景タブを活性化して初回列挙（Settle）が走っている間に**元のタブへ戻っても**、届いた
+    /// 完了でその場所は履歴に載る（PR#2058 レビュー）。
+    ///
+    /// 切替は切替先タブの in-flight しか捨てないので Settle のジョブは生き残り、完了は隠れた
+    /// タブへ届く。そこで登録しないと、印は落ちているのに履歴に載らず、再活性化は `Replace` で
+    /// 二度と登録されない。
+    #[test]
+    fn a_background_tab_is_registered_even_if_the_user_switches_away_before_it_lands() {
+        use crate::presentation::windows::window_state::pane_test_support::{
+            attach_listing_job_manager, create_test_state,
+        };
+
+        let mut state = create_test_state();
+        let _rx = attach_listing_job_manager(&mut state);
+        let target = vpath("D:\\work");
+        unsafe {
+            open_path_in_background_tab(&mut state, null_hwnd(), 0, target.clone());
+            switch_tab(&mut state, null_hwnd(), true);
+        }
+        let job = state.ui.pane_manager.panes[0].tabs[1]
+            .in_flight_listing
+            .expect("前提: 活性化で初回列挙が投入されている");
+
+        // 完了を待たずに元のタブへ戻る。背景タブのジョブは捨てられない。
+        unsafe { switch_tab(&mut state, null_hwnd(), false) };
+        assert_eq!(state.ui.pane_manager.panes[0].active_tab_index(), 0);
+        assert_eq!(
+            state.ui.pane_manager.panes[0].tabs[1].in_flight_listing,
+            Some(job),
+            "前提: 切替は切替先の in-flight しか捨てないので、背景タブのジョブは生き残る"
+        );
+
+        let fs = state.services.file_system.clone();
+        crate::presentation::windows::window_state::DirectoryListingController::handle_list_dir_complete(
+            &mut state,
+            null_hwnd(),
+            crate::application::job_manager::ListDirCompletion {
+                job_id: job,
+                pane_index: 0,
+                path: target.clone(),
+                result: Ok(crate::application::navigator::PreparedListing {
+                    path: target.clone(),
+                    fs,
+                    items: vec![],
+                    kind: crate::application::navigator::NavKind::Settle,
+                    target_name: None,
+                    sorted_natural: Some(true),
+                }),
+            },
+        );
+
+        assert!(
+            state
+                .services
+                .history_manager
+                .get_history()
+                .unwrap()
+                .contains(&target.to_canonical_url()),
+            "隠れたタブへ届いた完了でも、その場所はアドレス履歴に載る"
+        );
+        assert!(
+            !state.ui.pane_manager.panes[0].tabs[1].deferred_settle,
+            "登録まで済んだので印は落ちる"
+        );
+    }
+
     /// 固定の `AppConfig` を返す `ConfigStore`。設定の値だけを差し替えるために使う。
     struct FixedConfigStore(AppConfig);
 
