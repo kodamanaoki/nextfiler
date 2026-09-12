@@ -315,11 +315,7 @@ mod tests {
                 crate::application::registered_folder_manager::RegisteredFolderManager,
             >,
         ) -> anyhow::Result<
-            Option<(
-                String,
-                Option<crate::domain::job_ui::UnattendedPolicy>,
-                Option<String>,
-            )>,
+            Option<crate::presentation::dialogs::file_operation_dialog::TransferDestChoice>,
         > {
             Ok(None)
         }

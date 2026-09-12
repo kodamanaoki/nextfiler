@@ -125,6 +125,21 @@ pub struct CompressChoice {
     pub separate: bool,
 }
 
+/// コピー / 移動の宛先入力ダイアログで確定した内容（#2017 の衝突方針 + #1473 の名前）。
+///
+/// 組で返していたのを名前付きにしたのは [`CompressChoice`] と同じ理由（3 つめが何かを
+/// 呼び出し側から読めるように）。**どれも「画面に出ていた値」**で、名前の検証や空の扱いは
+/// 呼び出し側（`renamed_sources`）が行う。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransferDestChoice {
+    /// 入力された宛先。
+    pub dest: String,
+    /// 「衝突時」コンボで選ばれていた方針（`None`＝確認する）。
+    pub policy: Option<UnattendedPolicy>,
+    /// 名前欄の文字列。行が無いダイアログ（素の `C` / `M`）では `None`。行があれば空でも `Some`。
+    pub new_name: Option<String>,
+}
+
 /// 任意行の本体コントロールの見た目。**レイアウトが知る必要のあることだけ**をここに出す。
 ///
 /// 行を足すたびにレイアウト計算へ分岐が増えないよう、位置と幅は共通のままにして、
@@ -1624,8 +1639,8 @@ impl FileOperationDialog {
     ///
     /// `rename_from` があれば「名前」の行（#1473 別名でコピー / 移動）が衝突時コンボの上に
     /// 並び、初期値はその出所名、**初期フォーカスもその行**（利用者が変えたいのは名前のほう
-    /// で、宛先は反対ペインのままが多い）。戻り値の 3 つめは確定時の名前欄の文字列で、行が
-    /// 無ければ `None`。空や出所と同じ名前をどう扱うかは呼び出し側の規則。
+    /// で、宛先は反対ペインのままが多い）。戻り値の `new_name` は確定時の名前欄の文字列で、
+    /// 行が無ければ `None`。空や出所と同じ名前をどう扱うかは呼び出し側の規則。
     pub fn show_transfer_dest(
         &self,
         title: &str,
@@ -1634,7 +1649,7 @@ impl FileOperationDialog {
         rename_from: Option<&str>,
         history: Vec<String>,
         h_font: HFONT,
-    ) -> anyhow::Result<Option<(String, Option<UnattendedPolicy>, Option<String>)>> {
+    ) -> anyhow::Result<Option<TransferDestChoice>> {
         Ok(self
             .show_inner(
                 title,
@@ -1644,7 +1659,11 @@ impl FileOperationDialog {
                 transfer_dest_rows(initial_policy, rename_from),
                 false,
             )?
-            .map(|(path, extra)| (path, conflict_policy_value(&extra), dest_name_value(&extra))))
+            .map(|(dest, extra)| TransferDestChoice {
+                dest,
+                policy: conflict_policy_value(&extra),
+                new_name: dest_name_value(&extra),
+            }))
     }
 
     fn show_inner(

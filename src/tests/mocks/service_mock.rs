@@ -677,7 +677,9 @@ impl DialogService for MockDialogService {
         _registered_folder_manager: std::sync::Arc<
             crate::application::registered_folder_manager::RegisteredFolderManager,
         >,
-    ) -> anyhow::Result<Option<(String, Option<UnattendedPolicy>, Option<String>)>> {
+    ) -> anyhow::Result<
+        Option<crate::presentation::dialogs::file_operation_dialog::TransferDestChoice>,
+    > {
         self.transfer_dest_calls.lock().unwrap().push((
             title.to_string(),
             initial_value.to_string(),
@@ -689,7 +691,14 @@ impl DialogService for MockDialogService {
             .lock()
             .unwrap()
             .pop_front()
-            .flatten())
+            .flatten()
+            .map(|(dest, policy, new_name)| {
+                crate::presentation::dialogs::file_operation_dialog::TransferDestChoice {
+                    dest,
+                    policy,
+                    new_name,
+                }
+            }))
     }
 
     fn show_archive_password_dialog(

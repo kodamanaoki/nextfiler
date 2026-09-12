@@ -3172,7 +3172,12 @@ impl FileOperationController {
         let Some(state) = (unsafe { popup_host::state_of(window) }) else {
             return;
         };
-        let Some((dest_path_str, chosen_policy, new_name)) = answer else {
+        let Some(crate::presentation::dialogs::file_operation_dialog::TransferDestChoice {
+            dest: dest_path_str,
+            policy: chosen_policy,
+            new_name,
+        }) = answer
+        else {
             LayoutController::restore_focus(state);
             return;
         };

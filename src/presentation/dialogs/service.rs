@@ -134,7 +134,7 @@ pub trait DialogService: Send + Sync {
     /// 現在値。戻り値の 2 つめは確定時に選ばれていた方針（`None`＝確認する）。
     ///
     /// `rename_from` があれば「名前」の行（#1473 別名でコピー / 移動）がコンボの上に並び、
-    /// 初期値はその出所名。戻り値の 3 つめは確定時の名前欄の文字列で、行が無ければ `None`
+    /// 初期値はその出所名。戻り値の `new_name` は確定時の名前欄の文字列で、行が無ければ `None`
     /// （空や出所と同じ名前の扱いは呼び出し側の規則）。
     #[allow(clippy::too_many_arguments)]
     fn show_transfer_dest_dialog(
@@ -151,11 +151,7 @@ pub trait DialogService: Send + Sync {
             crate::application::registered_folder_manager::RegisteredFolderManager,
         >,
     ) -> anyhow::Result<
-        Option<(
-            String,
-            Option<crate::domain::job_ui::UnattendedPolicy>,
-            Option<String>,
-        )>,
+        Option<crate::presentation::dialogs::file_operation_dialog::TransferDestChoice>,
     >;
 
     /// 暗号化書庫のパスワードを尋ねる（#1397）。`None` は中断（キャンセル・閉じる）。
@@ -471,11 +467,7 @@ impl DialogService for WindowsDialogService {
             crate::application::registered_folder_manager::RegisteredFolderManager,
         >,
     ) -> anyhow::Result<
-        Option<(
-            String,
-            Option<crate::domain::job_ui::UnattendedPolicy>,
-            Option<String>,
-        )>,
+        Option<crate::presentation::dialogs::file_operation_dialog::TransferDestChoice>,
     > {
         let dialog = crate::presentation::dialogs::file_operation_dialog::FileOperationDialog::new(
             parent,
