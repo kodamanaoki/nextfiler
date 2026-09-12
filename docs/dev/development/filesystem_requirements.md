@@ -331,6 +331,28 @@ UI スレッドを待たせないこと。
   OS のシェル任せにすると粒度が揃わないことがある（ローカルの `FOF_RENAMEONCOLLISION` は
   フォルダーをマージせず丸ごと別名にする。実測）ので、**フラグに預けきりにせず粒度を実 FS で
   測ること**。
+- **「空のときだけ消す」削除は `remove_empty_dir` で、空でなければ必ず `Err` を返すこと**
+  （#2029）。降下集約（#1984）の移動が運び終えたあとに開いた出所フォルダーを深い順に始末する
+  原語で、#1439（サブフォルダー内容の引き上げ）も同じものに乗る。**子を消す実装は禁止**
+  （`remove_dir_all` 相当）。「空か」を先に列挙して確かめてから再帰削除を呼ぶ形も禁止——確認と
+  削除の間に競争が入り、列挙が返さなかった子・方針どおりスキップした子・運べなかった子が
+  残っていても消える。成立するのは削除そのものが空でないと失敗する原語か、削除が子に一切
+  触れない構造だけで、**既定は「持たない」＝何もしない**（消せないことは失うことではない）。
+  再帰削除しか無い API の FS は override しない（`delete_one` を呼び直す実装を書かない）。
+  対応の現状:
+  - ローカル: `std::fs::remove_dir`（`crud::remove_empty_dir`。reparse point は
+    `symlink_metadata` で見て拒む——ジャンクションはリンク先が空でなくても消える）
+  - SFTP: `SSH_FXP_RMDIR`（空でないと `SSH_FX_FAILURE`）／ FTP: `RMD`（主要サーバーは
+    `rmdir(2)` 相当で空でないと 550）。`ConnectionProvider::remove_empty_dir` の既定は
+    「持たない」
+  - Box: `recursive=true` を**付けない** `DELETE /folders/{id}`（空でないと 409
+    `folder_not_empty`）。`CloudProvider::remove_empty_dir` の既定は「持たない」
+  - S3: フォルダーはマーカーキー + `CommonPrefixes` で、マーカーの `DeleteObject` は子に触れない。
+    契約の「空でなければ失敗する」は配下の列挙 1 往復で満たす（競争があっても失うものが無い
+    構造だから許される例外）
+  - **持たない**: Google Drive（`DELETE /files/{id}` は再帰）／ Dropbox（`files/delete_v2` は
+    再帰）／ Graph = OneDrive・SharePoint（`DELETE driveItem` は再帰）／ WebDAV（RFC 4918 の
+    `DELETE` はコレクションごと）
 - **リンクを持つ FS では、`delete_items` / `delete_items_permanently` / `update_timestamps` /
   `read_timestamps` はリンク自体を対象にし、リンク先を辿らないこと**（#1402）。辿るとリンク先の
   実データを壊す（削除なら中身が消え、タイムスタンプ変更ならリンク先の日時が書き換わる）。
