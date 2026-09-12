@@ -2381,6 +2381,16 @@ pub struct ConfirmationsConfig {
     /// 化けない側へ倒す。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unmarked_action: Option<String>,
+    /// コピー / 移動の宛先を、転送を始める前にダイアログで確認するか（#1403）。
+    /// `None`/未設定は**無効**（既定オフ＝現行挙動＝2 ペインなら反対ペインへ即投入）。
+    ///
+    /// 有効にすると 2 ペインでも宛先入力ダイアログが出て、初期値は反対ペインの現在フォルダー。
+    /// そのまま Enter なら現行と同じ結果で、書き換えれば任意の場所へ運べる。1 ペインは元から
+    /// 尋ねているので変わらない。効くのは `C` / `M`（と階層保持・畳みの変種）だけで、
+    /// ドラッグ＆ドロップ・貼り付け・登録フォルダーへの転送には効かない——それらは宛先が
+    /// 操作そのもので決まっている。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ask_transfer_destination: Option<bool>,
 }
 
 /// コピー / 移動の振る舞い（#1583 / #1486）。`[file_operations]` セクション。
@@ -6212,6 +6222,7 @@ nonexistent-group = "#FFFFFF"
                 before_delete: Some(false),
                 before_permanent_delete: Some(true),
                 unmarked_action: Some(UnmarkedAction::Mark.as_config_str().to_string()),
+                ask_transfer_destination: Some(true),
             }),
             ..Default::default()
         };
@@ -6221,6 +6232,7 @@ nonexistent-group = "#FFFFFF"
         assert!(!policy.before(ConfirmableOp::Delete));
         assert!(policy.before(ConfirmableOp::PermanentDelete));
         assert_eq!(policy.unmarked, UnmarkedAction::Mark);
+        assert!(policy.asks_transfer_destination());
     }
 
     /// **セクションの無い設定は現行挙動**（#1484）。削除だけ確認し、マークが無ければ
@@ -6236,6 +6248,7 @@ nonexistent-group = "#FFFFFF"
         assert!(!policy.before(ConfirmableOp::Copy));
         assert!(policy.before(ConfirmableOp::Delete));
         assert_eq!(policy.unmarked, UnmarkedAction::Operate);
+        assert!(!policy.asks_transfer_destination());
     }
 
     /// **セクションの無い設定・`"off"`・打ち間違いは「確認する」**（#1448）。
