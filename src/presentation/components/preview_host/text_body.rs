@@ -63,17 +63,17 @@ use windows::Win32::UI::Controls::{
     SetWindowTheme,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetCapture, GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_CONTROL, VK_LWIN, VK_MENU,
-    VK_RWIN, VK_SHIFT,
+    GetCapture, GetFocus, GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_CONTROL, VK_LWIN,
+    VK_MENU, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, ES_AUTOVSCROLL, ES_MULTILINE, ES_NOHIDESEL, ES_READONLY, GetCursorPos,
-    GetParent, HMENU, KillTimer, MoveWindow, PRF_CLIENT, SW_HIDE, SW_SHOW, SendMessageW, SetTimer,
-    SetWindowTextW, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CAPTURECHANGED, WM_CONTEXTMENU,
-    WM_COPY, WM_CTLCOLORSTATIC, WM_GETFONT, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_PRINTCLIENT, WM_SETFONT, WM_SETTEXT, WM_SIZE,
-    WM_TIMER, WS_CHILD, WS_VSCROLL,
+    CreateWindowExW, ES_AUTOVSCROLL, ES_MULTILINE, ES_NOHIDESEL, ES_READONLY, GetCaretPos,
+    GetCursorPos, GetParent, HMENU, KillTimer, MoveWindow, PRF_CLIENT, SW_HIDE, SW_SHOW,
+    SendMessageW, SetTimer, SetWindowTextW, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE,
+    WM_CAPTURECHANGED, WM_CONTEXTMENU, WM_COPY, WM_CTLCOLORSTATIC, WM_GETFONT, WM_KEYDOWN,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_PRINTCLIENT,
+    WM_SETFONT, WM_SETTEXT, WM_SIZE, WM_TIMER, WS_CHILD, WS_VSCROLL,
 };
 use windows::core::{PCWSTR, w};
 
@@ -757,11 +757,43 @@ unsafe fn begin_block_at_point(
     }
 }
 
-/// EDIT のキャレット（`EM_GETSEL` の始点）を矩形の点へ写す。フォントが無ければ `None`。
+/// 見た目の行 `line` の文字列と桁境界（クライアント座標）をまとめて取る。
+unsafe fn line_boundaries(
+    hwnd: HWND,
+    metrics: &EditMetrics,
+    line: i32,
+) -> Option<(Vec<u16>, Vec<i32>)> {
+    unsafe {
+        let chars = line_text(hwnd, line);
+        let hdc = GetDC(Some(hwnd));
+        if hdc.is_invalid() {
+            return None;
+        }
+        let old_font = SelectObject(hdc, HGDIOBJ(metrics.font.0));
+        let boundaries = boundaries_on(hdc, metrics, &chars);
+        SelectObject(hdc, old_font);
+        ReleaseDC(Some(hwnd), hdc);
+        Some((chars, boundaries))
+    }
+}
+
+/// EDIT のキャレットを矩形の点へ写す。フォントが無ければ `None`。
 ///
-/// 行は `EM_LINEFROMCHAR`（折り返し後の見た目の行）、x はその行の桁境界
-/// （[`boundaries_on`]。`EM_POSFROMCHAR` は末尾の 1 文字先で `-1` を返すので使わない）。
-/// 戻り値の 2 つ目はキャレットのオフセットそのもの（畳む先として `begin_block_at_point` へ渡す）。
+/// 戻り値の 2 つ目はキャレットのオフセット（`EM_GETSEL` の始点。畳む先として
+/// `begin_block_at_point` へ渡す）。
+///
+/// **行は表示上のキャレット（`GetCaretPos`）から決める。** 本文は自動折り返しなので、折り返し
+/// 境界では前の見た目行の末尾と次の見た目行の先頭が同じオフセットを共有する。そのオフセットを
+/// `EM_LINEFROMCHAR` へ渡すと必ず「文字を含む側」（次の行の先頭）に決まるが、EDIT はキャレットを
+/// 前の行の末尾に描いている（実測: 折り返し行で `End` を押すと `EM_GETSEL` = 次行の先頭、
+/// `EM_LINEFROMCHAR` = 次行、`GetCaretPos` = 前行の右端。`EM_SETSEL` で同じオフセットを
+/// 指しても同じ）。表示と違う行を anchor にすると、`Alt+Shift+↓` の対象行が 1 つずれる。
+/// キャレットの y から行を引き、桁はその行の先頭からのオフセット差で決める（境界ちょうどなら
+/// 前の行の末尾＝`chars.len()` になる）。
+///
+/// `GetCaretPos` はフォーカスを持つ窓のキャレットしか返さないので、この EDIT にフォーカスが
+/// 無いとき（ホスト自身にある等）と、読んだ座標がオフセットと整合しないときは
+/// `EM_LINEFROMCHAR` へ落とす。
 unsafe fn caret_point(hwnd: HWND, metrics: &EditMetrics) -> Option<(BlockPoint, usize)> {
     unsafe {
         let mut start = 0u32;
@@ -773,28 +805,46 @@ unsafe fn caret_point(hwnd: HWND, metrics: &EditMetrics) -> Option<(BlockPoint, 
             Some(LPARAM(&mut end as *mut u32 as isize)),
         );
         let caret = start.min(end) as usize;
-        let line = SendMessageW(hwnd, EM_LINEFROMCHAR, Some(WPARAM(caret)), Some(LPARAM(0)))
+        let last_line = (metrics.line_count - 1).max(0);
+        let line_start_of = |line: i32| -> usize {
+            SendMessageW(
+                hwnd,
+                EM_LINEINDEX,
+                Some(WPARAM(line as usize)),
+                Some(LPARAM(0)),
+            )
             .0
-            .max(0) as i32;
-        let line = line.clamp(0, (metrics.line_count - 1).max(0));
-        let line_start = SendMessageW(
-            hwnd,
-            EM_LINEINDEX,
-            Some(WPARAM(line as usize)),
-            Some(LPARAM(0)),
-        )
-        .0
-        .max(0) as usize;
-        let chars = line_text(hwnd, line);
+            .max(0) as usize
+        };
+
+        // 表示上のキャレットの行。オフセットがその行の範囲（末尾の境界を含む）に無ければ
+        // 信用しない（キャレットがまだ置かれていない・別の窓のものを読んだ）。
+        let mut pt = POINT::default();
+        let visual_line = if GetFocus() == hwnd && GetCaretPos(&mut pt).is_ok() {
+            let line = line_at(
+                pt.y,
+                metrics.fmt.top,
+                metrics.first_visible,
+                metrics.line_height,
+                metrics.line_count,
+            );
+            let line_start = line_start_of(line);
+            let len = line_text(hwnd, line).len();
+            (line_start..=line_start + len)
+                .contains(&caret)
+                .then_some(line)
+        } else {
+            None
+        };
+        let line = visual_line.unwrap_or_else(|| {
+            SendMessageW(hwnd, EM_LINEFROMCHAR, Some(WPARAM(caret)), Some(LPARAM(0)))
+                .0
+                .max(0) as i32
+        });
+        let line = line.clamp(0, last_line);
+        let line_start = line_start_of(line);
+        let (chars, boundaries) = line_boundaries(hwnd, metrics, line)?;
         let col = caret.saturating_sub(line_start).min(chars.len());
-        let hdc = GetDC(Some(hwnd));
-        if hdc.is_invalid() {
-            return None;
-        }
-        let old_font = SelectObject(hdc, HGDIOBJ(metrics.font.0));
-        let boundaries = boundaries_on(hdc, metrics, &chars);
-        SelectObject(hdc, old_font);
-        ReleaseDC(Some(hwnd), hdc);
         Some((
             BlockPoint {
                 line,
@@ -835,15 +885,9 @@ unsafe fn step_block(hwnd: HWND, block: &RefCell<BlockState>, step: BlockStep) {
         let x = match step {
             BlockStep::Up | BlockStep::Down => active.x,
             _ => {
-                let chars = line_text(hwnd, line);
-                let hdc = GetDC(Some(hwnd));
-                if hdc.is_invalid() {
+                let Some((chars, boundaries)) = line_boundaries(hwnd, &metrics, line) else {
                     return;
-                }
-                let old_font = SelectObject(hdc, HGDIOBJ(metrics.font.0));
-                let boundaries = boundaries_on(hdc, &metrics, &chars);
-                SelectObject(hdc, old_font);
-                ReleaseDC(Some(hwnd), hdc);
+                };
                 step_x(&boundaries, &chars, active.x, step, metrics.ave_char_width)
                     .clamp(metrics.fmt.left, metrics.fmt.right.max(metrics.fmt.left))
             }
@@ -1592,6 +1636,126 @@ mod tests {
         assert_eq!(body.block_text().as_deref(), Some("2345\r\n"));
         body.extend_block_by(BlockStep::Down);
         assert_eq!(body.block_text().as_deref(), Some("2345\r\n\r\nMNOP"));
+    }
+
+    /// **折り返し境界のキャレットは、表示されている行（前の見た目行の末尾）を anchor にする。**
+    ///
+    /// 折り返し行で `End` を押すと `EM_GETSEL` は次の見た目行の先頭と同じオフセットになり、
+    /// `EM_LINEFROMCHAR` はその「文字を含む側」＝次の行を返す（前提として固定）。EDIT が
+    /// 描いているキャレットは前の行の右端なので、そこから `Alt+Shift+↓` を押せば矩形は
+    /// 前の行の末尾から始まらなければならない。キャレットは可視かつフォーカスのある窓にしか
+    /// 無いので、この fixture だけ画面外の可視ポップアップを親にする。
+    #[test]
+    fn a_caret_on_a_wrap_boundary_anchors_the_visible_line() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus, VK_END};
+        use windows::Win32::UI::WindowsAndMessaging::{WM_KEYDOWN, WS_POPUP, WS_VISIBLE};
+
+        let parent = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP | WS_VISIBLE,
+                -32000,
+                -32000,
+                200,
+                400,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("画面外の可視ポップアップ");
+        let mut fx = Fixture {
+            parent,
+            body: Some(TextBody::create(parent, 1).expect("本文の EDIT")),
+            font: super::super::create_mono_font(96).expect("等幅フォント"),
+        };
+        let body = fx.body.as_ref().unwrap();
+        body.set_font(Some(fx.font));
+        // 幅 90px（書式矩形は約 58px）で "0123456789abcdefghij" が 3 つの見た目行に折り返す。
+        body.set_bounds(&RECT {
+            left: 0,
+            top: 0,
+            right: 90,
+            bottom: 300,
+        });
+        body.set_visible(true);
+        body.set_text(&to_edit_text("0123456789abcdefghij"));
+        let hwnd = body.hwnd();
+        let line0 = unsafe { line_text(hwnd, 0) };
+        let line1 = unsafe { line_text(hwnd, 1) };
+        let n0 = line0.len();
+        assert!(
+            fx.line_index(1) == n0 && !line1.is_empty() && n0 >= 2,
+            "前提: 折り返している（line0={:?} line1={:?}）",
+            String::from_utf16_lossy(&line0),
+            String::from_utf16_lossy(&line1)
+        );
+
+        unsafe {
+            let _ = SetFocus(Some(hwnd));
+            assert_eq!(GetFocus(), hwnd, "前提: EDIT にフォーカス");
+            body.select(0, 0);
+            // `End` で折り返し境界へ（EDIT が `WM_KEYDOWN` で自分で処理する）。
+            SendMessageW(
+                hwnd,
+                WM_KEYDOWN,
+                Some(WPARAM(VK_END.0 as usize)),
+                Some(LPARAM(0)),
+            );
+            let line_from_char =
+                SendMessageW(hwnd, EM_LINEFROMCHAR, Some(WPARAM(n0)), Some(LPARAM(0))).0;
+            assert_eq!(
+                body.selection(),
+                (n0 as u32, n0 as u32),
+                "前提: 境界のオフセット"
+            );
+            assert_eq!(
+                line_from_char, 1,
+                "前提: EM_LINEFROMCHAR は境界を次の行に決める"
+            );
+        }
+
+        body.extend_block_by(BlockStep::Down);
+        body.extend_block_by(BlockStep::Left);
+        body.extend_block_by(BlockStep::Left);
+        let expect = format!(
+            "{}\r\n{}",
+            String::from_utf16_lossy(&line0[n0 - 2..]),
+            String::from_utf16_lossy(&line1[n0 - 2..])
+        );
+        assert_eq!(
+            body.block_text(),
+            Some(expect),
+            "anchor が表示上の行（行 0 の末尾）でない"
+        );
+
+        // フォーカスが無い（キャレットが無い）ときは `EM_LINEFROMCHAR` へ落ち、次の行の先頭が
+        // anchor になる（表示と食い違うが、フォーカスの無い EDIT にはそもそも表示上の
+        // キャレットが無い）。
+        body.clear_block_selection();
+        unsafe {
+            let _ = SetFocus(Some(parent));
+        }
+        body.select(n0 as u32, n0 as u32);
+        body.extend_block_by(BlockStep::Down);
+        body.extend_block_by(BlockStep::Right);
+        body.extend_block_by(BlockStep::Right);
+        let line2 = unsafe { line_text(hwnd, 2) };
+        let expect = format!(
+            "{}\r\n{}",
+            String::from_utf16_lossy(&line1[..2]),
+            String::from_utf16_lossy(&line2[..2.min(line2.len())])
+        );
+        assert_eq!(
+            body.block_text(),
+            Some(expect),
+            "フォールバックは次の行の先頭"
+        );
+
+        fx.body.take();
     }
 
     /// **見えていない行へ伸ばすとスクロールで追随する。** 300px の窓に収まらない 60 行の本文で
