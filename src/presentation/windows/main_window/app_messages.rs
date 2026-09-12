@@ -1841,6 +1841,7 @@ unsafe fn job_list_rows(
     state_ptr: *mut WindowState,
 ) -> Vec<crate::presentation::components::job_list::JobRow> {
     use crate::presentation::components::job_list::{JobListLabels, job_rows};
+    use crate::presentation::windows::window_state::file_operation_logic::FileOperationLogic;
 
     if state_ptr.is_null() {
         return Vec::new();
@@ -1855,7 +1856,12 @@ unsafe fn job_list_rows(
         running: &crate::fl!("job-list-status-running"),
         cancelling: &crate::fl!("job-list-status-cancelling"),
     };
-    job_rows(&jm.list_jobs(), &state.ui.pending_op_labels, &labels)
+    job_rows(
+        &jm.list_jobs(),
+        &state.ui.pending_op_labels,
+        &labels,
+        &FileOperationLogic::get_operation_name,
+    )
 }
 
 /// ジョブ一覧を開く（[`AppMessage::ShowJobList`] の配送先, #2019）。
