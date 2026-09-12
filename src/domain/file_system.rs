@@ -2344,8 +2344,10 @@ pub trait WritableFileSystem: Send + Sync {
     ///
     /// `cancellation_token` は中止の旗（#2066）。ローカルはシェル転送の
     /// `IFileOperationProgressSink` で見るので**項目 1 件の内部**で止まる。子を 1 つずつ運ぶ
-    /// FS（REST クラウド／Graph／S3）は子の間で見る。1 往復で終わる FS（接続型・WebDAV）は
-    /// 見ない——止める手段が無い。呼び出し側（`DuplicateJob`）は項目の間でも自分で旗を見る。
+    /// FS（REST クラウド／S3）は子の間で見る。1 往復で終わる FS（接続型・WebDAV）は見ない
+    /// ——止める手段が無い。**サーバー側で運ぶ FS（Graph）も見ない**——旗で監視を打ち切っても
+    /// コピーは向こうで進み、「中止」と言った後に宛先が現れて実績にも載らない。止められない
+    /// ものを中止と言わない。呼び出し側（`DuplicateJob`）は項目の間でも自分で旗を見る。
     fn duplicate_item(
         &self,
         src: &Path,

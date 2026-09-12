@@ -1041,6 +1041,59 @@ fn test_duplicate_item_omits_conflict_behavior() {
     mock_copy.assert();
 }
 
+/// #2066: Graph の複製は中止の旗を**見ない**。旗が立っていても monitor URL を完了まで
+/// 追い、`Ok` で返ること。
+///
+/// Graph のコピーはサーバー側で運ばれ、202 の後にこちらが打ち切れるのは監視だけ。旗で
+/// `OperationCancelled` を返すと、サーバーでは進んでいるコピーが「中止」と記録され、遅れて
+/// 現れる宛先が `DuplicateJob` の実績に載らず Undo できない（PR#2067 のレビュー P2）。
+/// 旗を `copy_item_async` へ渡す実装では monitor の GET が 0 回で `Err` になり赤。
+///
+/// 同期の `#[test]`。`duplicate_item` は内部で `block_on_async` するので、`#[tokio::test]` の
+/// ランタイム上から呼ぶと入れ子で止まる（実測: 10 分経っても返らなかった）。
+#[test]
+fn duplicate_item_ignores_the_cancel_flag_and_waits_for_the_server() {
+    use std::sync::atomic::AtomicBool;
+
+    let mut server = Server::new();
+    let src = Path::new("testsite|testdrive|folder/sub");
+    let monitor_url = format!("{}/monitor", server.url());
+
+    let (_site, _drives) = register_drive_mocks(&mut server);
+    let _mock_dest_id = server
+        .mock("GET", "/drives/drive1/root:/folder")
+        .with_status(200)
+        .with_body(r#"{"id": "folder_id"}"#)
+        .create();
+    let _mock_copy = server
+        .mock("POST", "/drives/drive1/root:/folder/sub:/copy")
+        .with_status(202)
+        .with_header("Location", &monitor_url)
+        .create();
+    let mock_monitor = server
+        .mock("GET", "/monitor")
+        .with_status(200)
+        .with_body(r#"{"status": "completed", "percentageComplete": 100.0}"#)
+        .expect(1)
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    let cancel = AtomicBool::new(true);
+    let res = fs.as_writable().unwrap().duplicate_item(
+        src,
+        Path::new("testsite|testdrive|folder"),
+        "sub~1",
+        None,
+        Some(&cancel),
+    );
+
+    assert!(
+        res.is_ok(),
+        "旗が立っていても完走を待って Ok で返ること: {res:?}"
+    );
+    mock_monitor.assert();
+}
+
 /// コピーは宛先に同名が無ければ `conflictBehavior` を付けない。
 #[test]
 fn test_copy_items_without_conflict_omits_conflict_behavior() {
