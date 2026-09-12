@@ -301,6 +301,23 @@ mod tests {
             Ok(None)
         }
 
+        fn show_transfer_dest_dialog(
+            &self,
+            _parent: HWND,
+            _title: &str,
+            _initial_value: &str,
+            _initial_policy: Option<crate::domain::job_ui::UnattendedPolicy>,
+            _history: Vec<String>,
+            _h_font: windows::Win32::Graphics::Gdi::HFONT,
+            _history_manager: std::sync::Arc<crate::application::history_manager::HistoryManager>,
+            _registered_folder_manager: std::sync::Arc<
+                crate::application::registered_folder_manager::RegisteredFolderManager,
+            >,
+        ) -> anyhow::Result<Option<(String, Option<crate::domain::job_ui::UnattendedPolicy>)>>
+        {
+            Ok(None)
+        }
+
         fn show_archive_password_dialog(
             &self,
             _parent: HWND,

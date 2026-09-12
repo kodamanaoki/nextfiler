@@ -196,6 +196,24 @@ impl UnattendedPolicy {
 
     /// 「確認する」（無人モードなし）を表す綴り。
     pub const OFF: &'static str = "off";
+
+    /// 利用者へ並べて見せるときの並び（**単一ソース**）。先頭は `None`＝「確認する」＝
+    /// 現行挙動で、以降は宣言順。
+    ///
+    /// 設定ダイアログの「無人モード」コンボ（#1448）と、宛先入力ダイアログの「衝突時」コンボ
+    /// （#2017。その転送 1 回だけの方針）が同じこの並びを引く。`Option` を並べているのは、
+    /// 「確認する」がこの列挙の値ではないから（`None` がそれ）。並びを 2 か所に持つと、
+    /// 選択肢を 1 つ挟んだ瞬間に片方のラベルと保存値が入れ違う。
+    ///
+    /// **先頭が `None` であること**は、並びを入れ替えると設定を触っていない利用者のコピーが
+    /// 黙って上書きを始めるため、テストで固定してある。
+    pub const CHOICES: [Option<Self>; 5] = [
+        None,
+        Some(Self::Overwrite),
+        Some(Self::Skip),
+        Some(Self::KeepBoth),
+        Some(Self::KeepNewer),
+    ];
 }
 
 /// ジョブ（ワーカースレッド）が UI へ委譲する操作の抽象。
@@ -964,6 +982,45 @@ mod tests {
                 "{value:?} が方針として読まれている"
             );
         }
+    }
+
+    /// 並び（[`UnattendedPolicy::CHOICES`]）は**先頭が「確認する」で、方針を 1 つ残らず
+    /// 含む**（#2017）。
+    ///
+    /// 先頭を固定するのは、設定パネルも宛先ダイアログも「範囲外は先頭へ倒す」規約で、先頭が
+    /// 上書きへ変わると触っていない利用者のコピーが黙って既存を壊すため。網羅は `match` で
+    /// 縛る——バリアントを足して並びへ足し忘れると、その方針は設定でもダイアログでも選べない
+    /// のに `from_config_str` では読めるという穴になる。
+    #[test]
+    fn the_choice_list_starts_with_ask_and_covers_every_policy() {
+        assert_eq!(UnattendedPolicy::CHOICES[0], None, "先頭は「確認する」");
+        for policy in [
+            UnattendedPolicy::Overwrite,
+            UnattendedPolicy::Skip,
+            UnattendedPolicy::KeepBoth,
+            UnattendedPolicy::KeepNewer,
+        ] {
+            // バリアントを足したらここが非網羅で落ちる。
+            match policy {
+                UnattendedPolicy::Overwrite
+                | UnattendedPolicy::Skip
+                | UnattendedPolicy::KeepBoth
+                | UnattendedPolicy::KeepNewer => {}
+            }
+            assert!(
+                UnattendedPolicy::CHOICES.contains(&Some(policy)),
+                "{policy:?} が並びに無い"
+            );
+        }
+        let distinct: std::collections::HashSet<_> = UnattendedPolicy::CHOICES
+            .iter()
+            .map(|c| c.map(UnattendedPolicy::as_config_str))
+            .collect();
+        assert_eq!(
+            distinct.len(),
+            UnattendedPolicy::CHOICES.len(),
+            "並びに重複がある"
+        );
     }
 
     #[test]

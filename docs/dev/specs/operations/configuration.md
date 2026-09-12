@@ -1388,6 +1388,14 @@ flatten_separator = "_"
   [commands.md の「コピー」](commands.md#コピー)を参照してください。
 - 設定は `copy_acl` と同じく**転送を投入するたびに読みます**。設定ダイアログの
   「確認と自動化 › 無人モード」にコンボボックスがあります。
+- **転送 1 回だけの上書き**（#2017）。コピー / 移動の宛先入力ダイアログ（1 ペイン時、または
+  `[confirmations] ask_transfer_destination` が有効なとき）の「衝突時」コンボは、この設定を
+  初期値にして、**その転送だけ**別の方針（「確認する」を含む）を選べます。設定へは書き戻し
+  ません——次の転送も、やり直し（Redo）も、この設定の値から始まります。取り消し（Undo）の
+  戻し転送が常に確認するのは変わりません。効くのはそのダイアログを通る転送だけで、D&D・
+  貼り付け・登録フォルダーへの転送は設定のままです。実装は
+  `FileOperationController::open_transfer_destination`（開く前に解いた `TransferPolicy` の
+  `unattended` を確定値で上書きし `submit_transfer_with_policy` へ）。
 
 実装: `src/domain/acl.rs`（綴りの解釈と指示の型）・`src/infrastructure/local_filesystem/acl.rs`
 （DACL の読み書き）・`src/application/job_manager/transfer_timestamps.rs`（日時の採取と書き戻し。
@@ -1548,6 +1556,8 @@ unmarked_action = "mark"
   そちらで満たされている）。
 - `before_copy` / `before_move` とは独立。両方オンなら宛先を入力した後に確認も出る（1 ペインの
   現行と同じ重なり方。展開 / 圧縮のように「ダイアログが確認を兼ねる」扱いにはしていない）。
+- ダイアログには「衝突時」コンボ（#2017）が並び、その転送 1 回だけの同名衝突の方針を選べる。
+  初期値は `[file_operations] unattended`（上の `unattended` 節を参照）。
 
 #### マークが無いときの既定動作（`unmarked_action`）
 

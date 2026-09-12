@@ -694,6 +694,14 @@ op-create-dir-enter-created = 作成後にこのフォルダーを開く
 # 展開先ダイアログのチェックボックス（#1364）。書庫単位の展開でだけ現れる。
 op-extract-skip-single-root = 中身が単一のフォルダーなら、その階層を作らない
 
+# コピー / 移動の宛先入力ダイアログの「衝突時」コンボ（#2017）。その転送 1 回だけに効く。
+op-transfer-conflict-label = 衝突時
+op-transfer-conflict-ask = 確認する
+op-transfer-conflict-overwrite = 上書き
+op-transfer-conflict-skip = スキップ
+op-transfer-conflict-keep-both = 両方残す
+op-transfer-conflict-newer = 新しい方を残す
+
 # 暗号化書庫のパスワード入力（#1397）
 archive-password-title = パスワードの入力
 archive-password-prompt = 「{$name}」はパスワードで保護されています。

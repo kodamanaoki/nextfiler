@@ -19,6 +19,7 @@ use windows::core::{PCWSTR, w};
 use crate::application::history_manager::HistoryManager;
 use crate::application::registered_folder_manager::RegisteredFolderManager;
 use crate::domain::archive_format::{ArchiveFormat, CompressionLevel};
+use crate::domain::job_ui::UnattendedPolicy;
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::dialogs::control_builder::ControlBuilder;
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
@@ -220,6 +221,12 @@ enum ExtraRowKind {
     /// 意味づけは持たない。**初期値は常に偽**——記憶すると、次に「まとめて 1 つ」を作りたい
     /// 利用者が、名前欄に打った名前が使われないまま N 個の書庫を受け取ることになる。
     SeparateArchives(bool),
+    /// その転送 1 回だけの同名衝突の方針（#2017）。候補は `UnattendedPolicy::CHOICES` の並び、
+    /// 初期値は設定 `[file_operations] unattended`。`None` は「確認する」。
+    ///
+    /// この行を持たせるのはコピー / 移動の宛先入力（`show_transfer_dest`）だけ。Shift+Enter の
+    /// 意味づけは持たない。
+    ConflictPolicy(Option<UnattendedPolicy>),
 }
 
 impl ExtraRowKind {
@@ -235,13 +242,16 @@ impl ExtraRowKind {
             Self::SkipSingleRoot(_) => "op-extract-skip-single-root",
             Self::EnterCreatedDir(_) => "op-create-dir-enter-created",
             Self::SeparateArchives(_) => "op-compress-separate",
+            Self::ConflictPolicy(_) => "op-transfer-conflict-label",
         }
     }
 
     /// 本体コントロールの見た目。
     fn shape(&self) -> ExtraShape {
         match self {
-            Self::Format(_) | Self::Level { .. } => ExtraShape::Combo { editable: false },
+            Self::Format(_) | Self::Level { .. } | Self::ConflictPolicy(_) => {
+                ExtraShape::Combo { editable: false }
+            }
             Self::Size { .. } => ExtraShape::Combo { editable: true },
             Self::Password(_) => ExtraShape::PasswordEdit,
             Self::MoveSelection(_)
@@ -265,6 +275,12 @@ impl ExtraRowKind {
                 .map(|level| crate::infrastructure::i18n::tr(level.label_key()))
                 .collect(),
             Self::Size { choices, .. } => choices.clone(),
+            // 並び順は `UnattendedPolicy::CHOICES` そのまま（設定ダイアログの「無人モード」
+            // コンボと同じ単一ソース）。
+            Self::ConflictPolicy(_) => UnattendedPolicy::CHOICES
+                .iter()
+                .map(|choice| conflict_choice_label(*choice))
+                .collect(),
             Self::Password(_)
             | Self::MoveSelection(_)
             | Self::SkipSingleRoot(_)
@@ -278,6 +294,9 @@ impl ExtraRowKind {
         match self {
             Self::Format(selected) => ArchiveFormat::ALL.iter().position(|f| f == selected),
             Self::Level { selected, choices } => choices.iter().position(|l| l == selected),
+            Self::ConflictPolicy(selected) => {
+                UnattendedPolicy::CHOICES.iter().position(|c| c == selected)
+            }
             Self::Size { .. }
             | Self::Password(_)
             | Self::MoveSelection(_)
@@ -295,7 +314,8 @@ impl ExtraRowKind {
             | Self::MoveSelection(_)
             | Self::SkipSingleRoot(_)
             | Self::EnterCreatedDir(_)
-            | Self::SeparateArchives(_) => None,
+            | Self::SeparateArchives(_)
+            | Self::ConflictPolicy(_) => None,
             Self::Size { text, .. } => Some(text),
             Self::Password(text) => Some(text),
         }
@@ -308,7 +328,11 @@ impl ExtraRowKind {
             | Self::SkipSingleRoot(checked)
             | Self::EnterCreatedDir(checked)
             | Self::SeparateArchives(checked) => Some(*checked),
-            Self::Format(_) | Self::Level { .. } | Self::Size { .. } | Self::Password(_) => None,
+            Self::Format(_)
+            | Self::Level { .. }
+            | Self::Size { .. }
+            | Self::Password(_)
+            | Self::ConflictPolicy(_) => None,
         }
     }
 
@@ -329,6 +353,13 @@ impl ExtraRowKind {
                     *selected = *current;
                 }
             }
+            Self::ConflictPolicy(selected) => {
+                if let Some(current) = DialogState::selected_index(control)
+                    .and_then(|i| UnattendedPolicy::CHOICES.get(i))
+                {
+                    *selected = *current;
+                }
+            }
             // 編集欄を持つ種別は、候補を選んでも手で打っても文字列が最新の値。
             Self::Size { text, .. } => *text = DialogState::get_edit_text(control),
             Self::Password(text) => *text = DialogState::get_edit_text(control),
@@ -337,6 +368,20 @@ impl ExtraRowKind {
             | Self::EnterCreatedDir(checked)
             | Self::SeparateArchives(checked) => *checked = DialogState::is_checked(control),
         }
+    }
+}
+
+/// 衝突時コンボの選択肢 1 つの表示名（#2017）。並び順とは独立に、選択肢そのものから引く。
+///
+/// 設定パネル（`panel_unattended.rs`）の文言（「確認せずに上書きする」等）を流用しないのは、
+/// あちらが「以後ずっと」の既定動作の説明で、ここは「この転送だけ」の選択だから。
+fn conflict_choice_label(choice: Option<UnattendedPolicy>) -> String {
+    match choice {
+        None => crate::fl!("op-transfer-conflict-ask"),
+        Some(UnattendedPolicy::Overwrite) => crate::fl!("op-transfer-conflict-overwrite"),
+        Some(UnattendedPolicy::Skip) => crate::fl!("op-transfer-conflict-skip"),
+        Some(UnattendedPolicy::KeepBoth) => crate::fl!("op-transfer-conflict-keep-both"),
+        Some(UnattendedPolicy::KeepNewer) => crate::fl!("op-transfer-conflict-newer"),
     }
 }
 
@@ -433,7 +478,8 @@ fn compress_choice(name: String, extra: Vec<ExtraRowKind>) -> CompressChoice {
             ExtraRowKind::Size { .. }
             | ExtraRowKind::MoveSelection(_)
             | ExtraRowKind::SkipSingleRoot(_)
-            | ExtraRowKind::EnterCreatedDir(_) => {}
+            | ExtraRowKind::EnterCreatedDir(_)
+            | ExtraRowKind::ConflictPolicy(_) => {}
         }
     }
     // 行が消える経路は無いが、既定（ZIP / 標準）へ倒して型で穴を塞いでおく。
@@ -458,6 +504,25 @@ fn enter_created_dir_value(kinds: &[ExtraRowKind]) -> bool {
     kinds
         .iter()
         .any(|kind| matches!(kind, ExtraRowKind::EnterCreatedDir(true)))
+}
+
+/// コピー / 移動の宛先入力ダイアログが載せる任意行（#2017）。
+///
+/// 組み立てと読み取り（[`conflict_policy_value`]）を隣に置く（[`compress_rows`] と同じ理由）。
+fn transfer_dest_rows(initial: Option<UnattendedPolicy>) -> Vec<ExtraRowKind> {
+    vec![ExtraRowKind::ConflictPolicy(initial)]
+}
+
+/// 任意行の確定値から「この転送の衝突方針」を取り出す（[`transfer_dest_rows`] の対）。
+/// 行が無ければ「確認する」相当の `None`。
+fn conflict_policy_value(kinds: &[ExtraRowKind]) -> Option<UnattendedPolicy> {
+    kinds
+        .iter()
+        .find_map(|kind| match kind {
+            ExtraRowKind::ConflictPolicy(p) => Some(*p),
+            _ => None,
+        })
+        .flatten()
 }
 
 enum DialogMode {
@@ -1488,6 +1553,35 @@ impl FileOperationDialog {
             }))
     }
 
+    /// コピー / 移動の宛先入力に、その転送 1 回だけの同名衝突の方針コンボを添えて表示する
+    /// （#2017）。初期値は呼び出し側が設定 `[file_operations] unattended` から渡す。
+    ///
+    /// 戻り値の 2 つめは確定時にコンボで選ばれていた方針（`None`＝確認する）で、**ここが
+    /// 返すのは利用者の意思だけ**——設定へは書き戻さない（1 回きり）。1 ペインのコピー / 移動と、
+    /// 2 ペインで `ask_transfer_destination` をオンにしたときの両方がこの入口を使う。
+    ///
+    /// `show_input_dialog`（複製名・展開先など）と別の入口にしてあるのは `show_create_dir` と
+    /// 同じ理由で、この行を**この用途にだけ**載せるため。
+    pub fn show_transfer_dest(
+        &self,
+        title: &str,
+        initial_path: &str,
+        initial_policy: Option<UnattendedPolicy>,
+        history: Vec<String>,
+        h_font: HFONT,
+    ) -> anyhow::Result<Option<(String, Option<UnattendedPolicy>)>> {
+        Ok(self
+            .show_inner(
+                title,
+                initial_path,
+                history,
+                h_font,
+                transfer_dest_rows(initial_policy),
+                false,
+            )?
+            .map(|(path, extra)| (path, conflict_policy_value(&extra))))
+    }
+
     fn show_inner(
         &self,
         title: &str,
@@ -1748,6 +1842,24 @@ mod tests {
             ExtraRowKind::SeparateArchives(false).initial_check(),
             Some(false)
         );
+
+        // 衝突時（#2017）は形式・レベルと同じ選ぶだけのコンボだが、候補は
+        // `UnattendedPolicy::CHOICES` から作る。
+        let conflict = ExtraRowKind::ConflictPolicy(Some(UnattendedPolicy::Overwrite));
+        assert!(matches!(
+            conflict.shape(),
+            ExtraShape::Combo { editable: false }
+        ));
+        assert_eq!(conflict.initial_text(), None);
+        assert_eq!(
+            conflict.initial_index(),
+            UnattendedPolicy::CHOICES
+                .iter()
+                .position(|c| *c == Some(UnattendedPolicy::Overwrite))
+        );
+        assert_eq!(conflict.items().len(), UnattendedPolicy::CHOICES.len());
+        assert_eq!(conflict.text_key(), "op-transfer-conflict-label");
+        assert_eq!(conflict.initial_check(), None);
     }
 
     /// 新規フォルダー作成の行は、移動（選択があるときだけ）→ 進入（常に）の順（#1412 / #1483）。
@@ -1900,6 +2012,71 @@ mod tests {
         assert_eq!(fallback.level, CompressionLevel::default());
         assert!(fallback.password.is_empty());
         assert!(!fallback.separate, "行が無ければまとめて 1 つ");
+    }
+
+    /// 宛先入力ダイアログが載せる行は「衝突時」コンボの 1 本だけ（#2017）。
+    ///
+    /// 候補・並び・初期位置は `UnattendedPolicy::CHOICES` をそのまま引く——ここで別の並びを
+    /// 作ると、設定ダイアログの「無人モード」コンボと選択肢の対応がずれる。
+    #[test]
+    fn the_transfer_dest_dialog_stacks_the_conflict_row() {
+        let rows = transfer_dest_rows(Some(UnattendedPolicy::KeepNewer));
+        assert_eq!(rows.len(), 1);
+        assert!(matches!(
+            rows[0],
+            ExtraRowKind::ConflictPolicy(Some(UnattendedPolicy::KeepNewer))
+        ));
+        assert!(matches!(
+            rows[0].shape(),
+            ExtraShape::Combo { editable: false }
+        ));
+        assert_eq!(rows[0].items().len(), UnattendedPolicy::CHOICES.len());
+        assert_eq!(
+            rows[0].initial_index(),
+            UnattendedPolicy::CHOICES
+                .iter()
+                .position(|c| *c == Some(UnattendedPolicy::KeepNewer))
+        );
+        assert_eq!(
+            transfer_dest_rows(None)[0].initial_index(),
+            Some(0),
+            "「確認する」は CHOICES の先頭"
+        );
+        assert_eq!(rows[0].initial_text(), None);
+        assert_eq!(rows[0].initial_check(), None);
+    }
+
+    /// 確定した行から答えを取り出す向き（[`transfer_dest_rows`] の対、#2017）。
+    #[test]
+    fn the_transfer_answer_takes_the_policy_from_its_row() {
+        assert_eq!(
+            conflict_policy_value(&[ExtraRowKind::ConflictPolicy(Some(UnattendedPolicy::Skip))]),
+            Some(UnattendedPolicy::Skip)
+        );
+        assert_eq!(
+            conflict_policy_value(&[ExtraRowKind::ConflictPolicy(None)]),
+            None,
+            "行はあるが「確認する」が選ばれている"
+        );
+        assert_eq!(
+            conflict_policy_value(&[]),
+            None,
+            "行が無ければ「確認する」相当"
+        );
+        assert_eq!(
+            conflict_policy_value(&[ExtraRowKind::SkipSingleRoot(true)]),
+            None,
+            "無関係な行しか無いときも「確認する」相当"
+        );
+    }
+
+    /// 衝突時コンボは Shift+Enter の意味づけを持たない（#2017）。
+    ///
+    /// 修飾を引くのは [`move_selection_row`] の 1 本だけなので、コンボ行が増えても
+    /// 宛先入力ダイアログの Shift+Enter が別物へ化けてはいけない。
+    #[test]
+    fn the_conflict_row_does_not_claim_shift_enter() {
+        assert_eq!(move_selection_row(transfer_dest_rows(None).iter()), None);
     }
 
     /// 個別圧縮のチェックは Shift+Enter の意味づけを持たない（#1478）。

@@ -10,7 +10,8 @@
 //! 無人モードだけで 378px を使う）、**同じ枝の下に並べる**ことで #1448 の「増やす設定と
 //! 減らす設定が別の場所にあると、利用者はどちらか一方しか見つけられない」は保っている。
 //!
-//! 選択肢は並び順ではなく [`UnattendedPolicy`] が単一ソースで、表示名は型そのものから
+//! 選択肢の並びは [`UnattendedPolicy::CHOICES`] が単一ソース（宛先入力ダイアログの「衝突時」
+//! コンボ #2017 と共有）で、表示名は型そのものから
 //! `match` で引き、保存値は `as_config_str` が書く（「ファイル操作」パネルと同じ規約。
 //! 並び順と綴りを別々に書き並べると、選択肢を 1 つ挟んだ瞬間にラベルと保存値が入れ違い、
 //! しかも「index ↔ config 文字列の往復」テストは両方が同じ配列由来なので緑のまま通る）。
@@ -41,19 +42,6 @@ const CBS_DROPDOWNLIST: u32 = 0x0003;
 const CB_ADDSTRING: u32 = 0x0143;
 const CB_SETCURSEL: u32 = 0x014E;
 const CB_GETCURSEL: u32 = 0x0147;
-
-/// コンボの並び（**単一ソース**）。先頭は「確認する」＝無人モードなし。
-///
-/// `Option<UnattendedPolicy>` を並べているのは、「確認する」が
-/// [`UnattendedPolicy`] の値ではないから（`None` がそれ）。ここだけ別の列挙を作ると、
-/// ドメイン側と設定 UI で「確認する」の表し方が 2 通りになる。
-const CHOICES: [Option<UnattendedPolicy>; 5] = [
-    None,
-    Some(UnattendedPolicy::Overwrite),
-    Some(UnattendedPolicy::Skip),
-    Some(UnattendedPolicy::KeepBoth),
-    Some(UnattendedPolicy::KeepNewer),
-];
 
 /// 選択肢 1 つの表示名。並び順とは独立に、選択肢そのものから引く。
 fn choice_label(choice: Option<UnattendedPolicy>) -> String {
@@ -104,7 +92,10 @@ pub struct UnattendedPanel {
 /// （[`UnattendedPolicy::from_config_str`] と同じ扱い）。
 fn unattended_index(value: Option<&str>) -> usize {
     let resolved = UnattendedPolicy::from_config_str(value);
-    CHOICES.iter().position(|c| *c == resolved).unwrap_or(0)
+    UnattendedPolicy::CHOICES
+        .iter()
+        .position(|c| *c == resolved)
+        .unwrap_or(0)
 }
 
 /// 無人モードパネルのコントロールを生成する。
@@ -144,7 +135,7 @@ pub fn create(
         )
         .id(ID_CONFIRM_UNATTENDED_COMBO)
         .build()?;
-    for choice in CHOICES {
+    for choice in UnattendedPolicy::CHOICES {
         let wide: Vec<u16> = choice_label(choice)
             .encode_utf16()
             .chain(std::iter::once(0))
@@ -214,7 +205,7 @@ impl SettingsPanel for UnattendedPanel {
         // 範囲外（未選択の -1 を含む）は先頭＝確認するへ倒す。
         let choice = usize::try_from(index)
             .ok()
-            .and_then(|i| CHOICES.get(i))
+            .and_then(|i| UnattendedPolicy::CHOICES.get(i))
             .copied()
             .unwrap_or(None);
         file_operations.unattended = Some(
@@ -269,7 +260,7 @@ mod tests {
     /// 選択肢を 1 つ挟んだ瞬間に別の方針が保存される。
     #[test]
     fn choice_index_and_config_string_round_trip() {
-        for (index, choice) in CHOICES.iter().enumerate() {
+        for (index, choice) in UnattendedPolicy::CHOICES.iter().enumerate() {
             let spelling = choice
                 .map(UnattendedPolicy::as_config_str)
                 .unwrap_or(UnattendedPolicy::OFF);
@@ -284,7 +275,11 @@ mod tests {
     fn the_first_choice_is_the_current_behaviour() {
         assert_eq!(unattended_index(None), 0);
         assert_eq!(unattended_index(Some("bogus")), 0);
-        assert_eq!(CHOICES[0], None, "先頭は「確認する」でなければならない");
+        assert_eq!(
+            UnattendedPolicy::CHOICES[0],
+            None,
+            "先頭は「確認する」でなければならない"
+        );
     }
 
     /// 設定に既に入っている値がコンボの初期選択になる。
@@ -300,7 +295,7 @@ mod tests {
         };
         assert_eq!(
             unattended_index(saved.unattended.as_deref()),
-            CHOICES.len() - 1
+            UnattendedPolicy::CHOICES.len() - 1
         );
     }
 
@@ -355,7 +350,10 @@ mod tests {
     /// まま設定を保存する（i18n キーの写し間違いはこの形で出る）。
     #[test]
     fn every_choice_has_its_own_label() {
-        let labels: Vec<String> = CHOICES.iter().map(|c| choice_label(*c)).collect();
+        let labels: Vec<String> = UnattendedPolicy::CHOICES
+            .iter()
+            .map(|c| choice_label(*c))
+            .collect();
         let unique: std::collections::BTreeSet<&String> = labels.iter().collect();
         assert_eq!(unique.len(), labels.len(), "{labels:?}");
     }
