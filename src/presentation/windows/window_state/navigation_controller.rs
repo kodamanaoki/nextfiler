@@ -609,6 +609,38 @@ impl NavigationController {
         }
     }
 
+    /// 再列挙要求を組み立てる（`refresh_pane` / `navigate_refresh` の合流点）。
+    ///
+    /// 通常は `Navigator::prepare_refresh`（`NavKind::Replace`）。背景タブ（#1418）の初回列挙
+    /// ——[`Tab::deferred_settle`] が立っているとき——だけは `NavKind::Settle`
+    /// （[`Navigator::prepare_settle`]）で投入して、仮置きの履歴 1 件を正規化済みパスで置き換え、
+    /// アドレス履歴・ジャンプリストへ載せる（#2054）。切替の 4 経路（`activate_tab` /
+    /// `close_tabs` / `on_tab_selected` / `PaneLifecycleController::close_tab`）はすべて
+    /// `refresh_pane` へ合流するので、印の取り出しはここ 1 か所で済む。
+    ///
+    /// 印は Settle 要求を**組めたときだけ**落とす。組めない（FS を解決できない）ときは Replace へ
+    /// 倒して印を残す——列挙の失敗は従来どおり `handle_list_dir_complete` の `Err` 腕が見せる
+    /// （ここは HWND を持たずモーダルを出せない）。落とさないので、原因が片付いた後の再列挙で
+    /// あらためて Settle になる。
+    ///
+    /// [`Tab::deferred_settle`]: super::tab::Tab::deferred_settle
+    /// [`Navigator::prepare_settle`]: crate::application::navigator::Navigator::prepare_settle
+    fn refresh_listing_request(
+        tab: &mut super::tab::Tab,
+        target_name: Option<String>,
+    ) -> crate::application::navigator::NavigationRequest {
+        if tab.deferred_settle
+            && let Ok(mut req) = tab.navigator.prepare_settle()
+        {
+            tab.deferred_settle = false;
+            req.target_name = target_name;
+            return req;
+        }
+        let mut req = tab.navigator.prepare_refresh();
+        req.target_name = target_name;
+        req
+    }
+
     /// 「上へ」（親フォルダーへの移動）。元フォルダー名を `target_name` として完了時に
     /// フォーカスする。
     ///
@@ -699,22 +731,31 @@ impl NavigationController {
     /// キャンセルしてユーザーの移動要求を失わせてしまうため。Push/Back/Forward 完了時に
     /// 最新内容が表示されるので追加の refresh は不要。Replace 同士も既に走っている方の
     /// 完了で十分。
+    ///
+    /// 背景タブ（#1418）の初回列挙だけは `NavKind::Settle` になる
+    /// ([`refresh_listing_request`](Self::refresh_listing_request)、#2054)。
     pub fn navigate_refresh(
         state: &mut WindowState,
         pane_index: usize,
         target_name: Option<String>,
     ) {
         let req = {
-            let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
+            let Some(pane) = state.ui.pane_manager.panes.get_mut(pane_index) else {
                 return;
             };
             if pane.active_tab().in_flight_listing.is_some() {
                 return;
             }
-            let mut req = pane.active_tab().navigator.prepare_refresh();
-            req.target_name = target_name.clone();
-            req
+            NavigationController::refresh_listing_request(
+                pane.active_tab_mut(),
+                target_name.clone(),
+            )
         };
+        // 初回列挙（#2054）。戻す表示状態が無いので選択復帰ヒント（#1049）は採らない。
+        if req.kind == crate::application::navigator::NavKind::Settle {
+            NavigationController::request_navigation(state, pane_index, req);
+            return;
+        }
         // #1049: 復帰ヒントは**投入前の表示**から採る。ストリーミング列挙（#533）の初回バッチが
         // `set_model` で選択を先頭行へ潰すため、完了時に一覧を読み直すと必ず 0（`..`）になっており、
         // 「元の位置へ戻す」はずが毎回先頭へ飛んでいた。
@@ -1779,6 +1820,46 @@ mod tests {
             req.kind,
             NavKind::Settle,
             "Push だと仮置きの 1 件に同じ場所が重なって「戻る」が立つ"
+        );
+    }
+
+    #[test]
+    fn a_deferred_settle_tab_refreshes_as_settle_once() {
+        let mut state = create_test_state();
+        let tab = state.ui.pane_manager.panes[0].active_tab_mut();
+        tab.deferred_settle = true;
+
+        let req = NavigationController::refresh_listing_request(tab, None);
+
+        assert_eq!(
+            req.kind,
+            NavKind::Settle,
+            "背景タブの初回列挙は Settle で投入されるべき"
+        );
+        assert!(
+            !tab.deferred_settle,
+            "印を落とさないと F5 のたびに履歴が置き換わる"
+        );
+
+        let req = NavigationController::refresh_listing_request(tab, None);
+        assert_eq!(
+            req.kind,
+            NavKind::Replace,
+            "印を落とした後の再列挙は通常どおり Replace であるべき"
+        );
+    }
+
+    #[test]
+    fn an_ordinary_tab_refreshes_as_replace() {
+        let mut state = create_test_state();
+        let tab = state.ui.pane_manager.panes[0].active_tab_mut();
+
+        let req = NavigationController::refresh_listing_request(tab, None);
+
+        assert_eq!(
+            req.kind,
+            NavKind::Replace,
+            "既存タブの切替・F5 を Settle にするとアドレス履歴に載って履歴が置き換わる"
         );
     }
 
