@@ -1832,7 +1832,14 @@ impl DirectoryListingController {
             DirWatcherController::begin_existence_probe(state, window, pane_idx);
         }
         // パスが移動した (Push/Back/Forward) ときのみフォーカスを調整する。
-        if is_active_pane && kind != NavKind::Replace {
+        //
+        // `Settle`（新規タブ #2013・背景タブの初回列挙 #2054）は含めない。どちらもフォーカスは
+        // 開いた時点／活性化した時点で決まっている——特に背景タブの活性化には
+        // `TabFocus::KeepUnlessHidden`（#1712 の合流・#1498 のドラッグ滞留）が通り、「アドレス欄や
+        // ツリーに手を置いたまま」を守っている。ここで一覧へ寄せると列挙完了の瞬間にそれが
+        // 壊れる。`Replace` と同じく、タブ切替の各経路が「完了時にも focus を置かない」前提で
+        // 組まれている（`tab_ops::close_tabs` / `PaneLifecycleController::close_tab`）。
+        if is_active_pane && matches!(kind, NavKind::Push | NavKind::Back | NavKind::Forward) {
             // ツリー操作由来のナビゲーション（直前にツリーがフォーカスを持っていた）では、
             // フォーカスをツリーに残してカーソル上下移動を継続できるようにする。それ以外
             // （リストのダブルクリック・アドレスバー・Back/Forward 等）は従来どおりリストへ。
@@ -4255,6 +4262,63 @@ mod tests {
                 .unwrap()
                 .contains(&canonical),
             "Settle（新規タブの初回列挙）もアドレス履歴へ登録されること"
+        );
+    }
+
+    /// `Settle` の完了ではフォーカスを動かさない（#2054）。対照として `Push` は動かす。
+    ///
+    /// 背景タブの活性化は `TabFocus::KeepUnlessHidden`（#1712 の合流・#1498 のドラッグ滞留）で
+    /// 「アドレス欄やツリーに手を置いたまま」を守っている。初回列挙が `Settle` になったことで
+    /// `kind != Replace` の条件がそれを列挙完了の瞬間に一覧へ引き寄せてしまうので、
+    /// フォーカス調整は場所が動いた `Push | Back | Forward` に限る。
+    #[test]
+    fn handle_list_dir_complete_leaves_focus_alone_for_a_settled_listing() {
+        fn set_focus_calls_after(kind: NavKind) -> usize {
+            let mut state = create_test_state();
+            let fs = state.services.file_system.clone();
+            let window = HWND(std::ptr::null_mut());
+
+            let lv = crate::tests::mocks::MockListView::new();
+            let calls = lv.calls.clone();
+            state.ui.pane_manager.panes[0].active_tab_mut().list_view = Some(Box::new(lv));
+
+            let job = JobId::from_raw(1);
+            state.ui.pane_manager.panes[0]
+                .active_tab_mut()
+                .in_flight_listing = Some(job);
+            let path = VirtualPath::from_physical(PathBuf::from("C:\\landed"));
+
+            DirectoryListingController::handle_list_dir_complete(
+                &mut state,
+                window,
+                ListDirCompletion {
+                    job_id: job,
+                    pane_index: 0,
+                    path: path.clone(),
+                    result: Ok(PreparedListing {
+                        path,
+                        fs,
+                        items: vec![],
+                        kind,
+                        target_name: None,
+                        sorted_natural: Some(true),
+                    }),
+                },
+            );
+
+            let calls = calls.lock().unwrap();
+            calls.iter().filter(|c| *c == "set_focus").count()
+        }
+
+        assert_eq!(
+            set_focus_calls_after(NavKind::Push),
+            1,
+            "対照: 場所が動いた Push は完了時に一覧へフォーカスを寄せる"
+        );
+        assert_eq!(
+            set_focus_calls_after(NavKind::Settle),
+            0,
+            "Settle は開いた時点／活性化時点のフォーカス（KeepUnlessHidden）を上書きしない"
         );
     }
 
