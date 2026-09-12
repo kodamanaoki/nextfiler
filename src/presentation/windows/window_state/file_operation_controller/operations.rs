@@ -7889,7 +7889,7 @@ mod tests {
                     state.ui.pane_manager.panes[0].active_tab_mut().list_view = Some(Box::new(lv));
                 }
                 // 1 ペインなのでガードを抜けると転送先の入力ダイアログが開く（＝投入へ進んだ印）。
-                dialog_service.push_input_result(None);
+                dialog_service.push_transfer_dest_result(None);
 
                 let entry = if from_tree { "ツリー" } else { "一覧" };
                 assert_eq!(
@@ -7913,7 +7913,11 @@ mod tests {
                     "{entry}: {why}（拒否は無反応にせず通知する）"
                 );
                 assert_eq!(
-                    dialog_service.input_calls.lock().unwrap().is_empty(),
+                    dialog_service
+                        .transfer_dest_calls
+                        .lock()
+                        .unwrap()
+                        .is_empty(),
                     *rejected,
                     "{entry}: {why}（拒否したなら転送先を尋ねない）"
                 );
