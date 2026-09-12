@@ -686,9 +686,12 @@ pub enum ModalDialogKind {
     /// 済んでいる。
     TransferDestination {
         is_move: bool,
-        /// 初期値を採るペイン（1 ペインなら出所のペイン自身、2 ペインなら逆ペイン）。
-        /// 宛先 FS の解決もこのペインのナビゲーターが行う。
+        /// 宛先 FS の解決に使うペイン（1 ペインなら出所のペイン自身、2 ペインなら逆ペイン）。
+        /// 配送時に失効していれば（先に 1 ペインへ戻っていた等）配送先は何もせず戻る。
         dest_pane_index: usize,
+        /// 入力欄の初期値（押した時点の `dest_pane_index` のペインの現在フォルダー）。
+        /// 配送時に読み直さないのは、投函から配送までに別のキーが先に処理されうるため。
+        initial: String,
         sources: Vec<crate::domain::file_system::TransferSource>,
     },
     /// 単一項目の改名（ダイアログの投函は #1942）。

@@ -3588,6 +3588,42 @@ fn an_edited_destination_sends_the_transfer_where_it_was_typed() {
     );
 }
 
+/// 投函から配送までの間に宛先ペインが消えていたら、**開かずに何もしない**（PR #2059 レビュー）。
+///
+/// `ShowModalDialog` はキューの末尾へ投函されるので、`C` の直後に打った `2`（1 ペイン化）が
+/// 先に処理されうる。そのとき配送側が添字 1 のペインを直に引くと範囲外で落ち、別のペインで
+/// 代用すると押したときと違う場所へ投入する。どちらも起こさず、静かに戻ることを固定する。
+#[test]
+fn a_destination_prompt_whose_pane_vanished_before_delivery_opens_nothing() {
+    use crate::domain::file_system::TransferPlacement;
+    use crate::presentation::windows::window_state::{
+        FileOperationController, PaneLifecycleController,
+    };
+
+    let mut setup = TestSetup::new();
+    let dialogs = setup_for_transfer(&mut setup);
+    write_confirmations(&setup, "ask_transfer_destination = true\n");
+    dialogs.push_input_result(Some("C:\\other_dir".to_string()));
+
+    with_modal_pump(&mut setup.state, |s, w| {
+        // 投函（配送はクロージャを抜けてから）。
+        FileOperationController::handle_transfer_paths(s, w, false, TransferPlacement::Flat);
+        // 配送より先に 1 ペインへ戻る＝宛先ペイン（添字 1）が消える。
+        PaneLifecycleController::set_dual_mode(s, false, w);
+        assert_eq!(s.ui.pane_manager.panes.len(), 1);
+    });
+
+    assert!(
+        dialogs.input_calls.lock().unwrap().is_empty(),
+        "消えたペインを宛先にしたまま入力ダイアログを開いた: {:?}",
+        dialogs.input_calls.lock().unwrap()
+    );
+    assert_eq!(
+        setup.state.ui.processing_tasks_count, 0,
+        "押したときの文脈が無いのに転送を投入した"
+    );
+}
+
 /// 宛先入力ダイアログをキャンセルすると、**何も投入しない**（#1403）。
 ///
 /// 即投入の経路と違って、ダイアログの後には転送を組む処理が続く。キャンセルがそこへ
