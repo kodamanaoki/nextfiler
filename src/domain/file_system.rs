@@ -2341,12 +2341,18 @@ pub trait WritableFileSystem: Send + Sync {
     /// `dest_dir` は複製を配置するフォルダー。階層パスの FS は `src.parent()` から
     /// 導出できるが、Google Drive はフラットな `gdrive://{id}` パスを使い `src.parent()`
     /// が意味を持たないため、複製先フォルダーを明示的に渡す必要がある。
+    ///
+    /// `cancellation_token` は中止の旗（#2066）。ローカルはシェル転送の
+    /// `IFileOperationProgressSink` で見るので**項目 1 件の内部**で止まる。子を 1 つずつ運ぶ
+    /// FS（REST クラウド／Graph／S3）は子の間で見る。1 往復で終わる FS（接続型・WebDAV）は
+    /// 見ない——止める手段が無い。呼び出し側（`DuplicateJob`）は項目の間でも自分で旗を見る。
     fn duplicate_item(
         &self,
         src: &Path,
         dest_dir: &Path,
         new_name: &str,
         owner: Option<isize>,
+        cancellation_token: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<(), AppError>;
 
     /// Update timestamps of a file or directory

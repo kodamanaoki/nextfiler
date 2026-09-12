@@ -1561,6 +1561,7 @@ fn duplicate_item_uses_supplied_name_verbatim() {
         &home_url("Ignored"),
         "Q1%20FY24.txt",
         None,
+        None,
     )
     .expect("duplicate should succeed");
     m.assert();
@@ -1589,6 +1590,7 @@ fn duplicate_item_copies_into_src_parent() {
         &home_url("Work/a.txt"),
         &home_url("Ignored"),
         "a copy.txt",
+        None,
         None,
     )
     .expect("duplicate should succeed");

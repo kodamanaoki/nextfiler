@@ -176,6 +176,11 @@ pub struct MockFileSystem {
     /// ので、そこから判定させると全部が失敗する。ここは「このフォルダーは空でない」という
     /// 事実だけをテストが宣言する。
     pub nonempty_dirs: Arc<Mutex<Vec<PathBuf>>>,
+    /// `duplicate_item` が受け取った `cancellation_token` へ旗を立てるか（#2066）。
+    ///
+    /// 受け取った旗が本物かを測るためのレバー。`true` にすると `duplicate_item` の呼び出し
+    /// 自身が成功しつつ、渡された旗を立てて次の項目の前で止まるかを検証できる。
+    pub raise_cancel_on_duplicate: Arc<Mutex<bool>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -345,6 +350,7 @@ impl MockFileSystem {
             transfer_dest_names: Arc::new(Mutex::new(Vec::new())),
             capture_transfer_dests: false,
             nonempty_dirs: Arc::new(Mutex::new(Vec::new())),
+            raise_cancel_on_duplicate: Arc::new(Mutex::new(false)),
         }
     }
 
@@ -488,6 +494,11 @@ impl MockFileSystem {
 
     pub fn set_should_fail(&self, fail: bool) {
         *self.should_fail.lock().unwrap() = fail;
+    }
+
+    /// `duplicate_item` へ渡された `cancellation_token` を立てさせる（#2066）。
+    pub fn set_raise_cancel_on_duplicate(&self, v: bool) {
+        *self.raise_cancel_on_duplicate.lock().unwrap() = v;
     }
 
     /// 恒久削除の対応可否を切り替える（#862）。
@@ -1370,6 +1381,7 @@ impl WritableFileSystem for MockFileSystem {
         _dest_dir: &Path,
         new_name: &str,
         _: Option<isize>,
+        cancellation_token: Option<&AtomicBool>,
     ) -> Result<(), AppError> {
         self.calls.lock().unwrap().push(CallLog::DuplicateItem(
             src.to_path_buf(),
@@ -1384,6 +1396,14 @@ impl WritableFileSystem for MockFileSystem {
             return Err(AppError::Unknown(
                 "Mock error: duplicate_item".to_string().into(),
             ));
+        }
+
+        // 受け取った旗が本物か測るためのレバー（#2066）。`DuplicateJob` が `ctx.cancellation_token`
+        // を渡していれば、ここで立てた旗を次の項目の前で見て止まる。
+        if *self.raise_cancel_on_duplicate.lock().unwrap()
+            && let Some(token) = cancellation_token
+        {
+            token.store(true, std::sync::atomic::Ordering::Relaxed);
         }
         Ok(())
     }

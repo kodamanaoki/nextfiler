@@ -1251,7 +1251,13 @@ fn duplicate_flags(owner_hwnd: HWND) -> FILEOPERATION_FLAGS {
 /// 最初の進捗通知受信。`docs/dev/specs/ui/dialogs/progress.md`）。ここでシェル進捗まで消すと、
 /// 大きなファイルの複製中に進捗もキャンセル手段も無くなる。owner を持たない呼び出し
 /// （テスト）だけは抑止する——そちらに見せる相手は居ない（#1922）。
-pub fn duplicate_item(src: &Path, new_name: &str, owner: Option<isize>) -> Result<(), AppError> {
+pub fn duplicate_item(
+    src: &Path,
+    new_name: &str,
+    owner: Option<isize>,
+    cancellation_token: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<(), AppError> {
+    let _ = cancellation_token; // M2（#2066）で ProgressSink へ配線する
     validation::validate_new_file_name(new_name)?;
     let src = crate::domain::virtual_path::normalize_path_buf(src);
     // 複製も [`transfer_items`] と同じシェル解決を通るので、末尾ピリオド / スペースの名前を

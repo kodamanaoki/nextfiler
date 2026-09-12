@@ -784,6 +784,49 @@ fn duplicate_job_keeps_going_after_a_failure_and_names_the_skipped() {
     );
 }
 
+/// #2066: 中止の旗は項目の**内部**にも届く。1 件目の複製中に旗が立ったら 2 件目へ進まず、
+/// 作れた 1 件だけを実績に載せて `OperationCancelled` で終わること。
+///
+/// `DuplicateJob` が `ctx.cancellation_token` を `duplicate_item` へ渡していないと、モックは
+/// 旗を立てられず 2 件とも作られて `Ok` になる。
+#[test]
+fn duplicate_job_stops_inside_an_item_when_cancelled() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    fs.set_raise_cancel_on_duplicate(true);
+    let notifier = Arc::new(CapturingFileOperationNotifier::new());
+    let service = JobManager::new(notifier.clone());
+
+    service.request_duplicate_items(
+        vec![
+            dup_item("C:\\test\\a.txt", "a~1.txt"),
+            dup_item("C:\\test\\b.txt", "b~1.txt"),
+        ],
+        PathBuf::from("C:\\test"),
+        fs.clone(),
+        None,
+        Default::default(),
+    );
+    notifier.wait_for_completion(file_op::DUPLICATE_ITEM);
+
+    let calls = fs.get_calls();
+    assert_eq!(calls.len(), 1, "1 件目の内部で止まり 2 件目へ進まないこと");
+    assert!(matches!(&calls[0], CallLog::DuplicateItem(s, n)
+        if s == &PathBuf::from("C:\\test\\a.txt") && n == "a~1.txt"));
+
+    let completions = notifier.completions.lock().unwrap();
+    assert_eq!(
+        completions[0].1,
+        Err(crate::domain::error::AppError::OperationCancelled.to_string()),
+        "中止で終わること"
+    );
+
+    let undos = notifier.transfer_undos.lock().unwrap();
+    let info = undos[0].as_ref().expect("実績が載っていること");
+    assert!(!info.clean, "中止なので clean=false");
+    assert_eq!(info.items.len(), 1, "作れた 1 件だけが実績になること");
+    assert_eq!(info.items[0].0, PathBuf::from("C:\\test\\a.txt"));
+}
+
 /// #1427: 1 件も作れなかったときは最初のエラーをそのまま返すこと。
 ///
 /// 名前を挙げる形（`ItemsNotTransferred`）へ丸めると、単一複製の失敗が現行より粗くなる

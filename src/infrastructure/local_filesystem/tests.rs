@@ -1472,7 +1472,7 @@ fn test_duplicate_item() {
     let fs = LocalFileSystem::new();
     let new_name = "duplicate.txt";
 
-    fs.duplicate_item(&file_path, temp_path, new_name, None)
+    fs.duplicate_item(&file_path, temp_path, new_name, None, None)
         .expect("Failed to duplicate item");
 
     assert!(file_path.exists()); // Original should exist
@@ -1500,7 +1500,7 @@ fn duplicate_item_keeps_the_modified_time() {
     fs.update_timestamps(&file_path, None, Some(old), None, None)
         .expect("set the source modified time");
 
-    fs.duplicate_item(&file_path, temp_path, "duplicate.txt", None)
+    fs.duplicate_item(&file_path, temp_path, "duplicate.txt", None, None)
         .expect("Failed to duplicate item");
 
     let copied = fs

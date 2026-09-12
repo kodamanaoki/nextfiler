@@ -1436,6 +1436,10 @@ impl FileJob for DuplicateJob {
     /// 成功分の書き出しは**成否に関わらず**行う。積まないと部分実行が履歴に残らず、次の `Z`
     /// が 1 つ前の無関係な操作を取り消す（#935 / #1720 と同じ理由）。
     ///
+    /// 中止の旗は**項目の間**（このループ）と**項目の内部**（`duplicate_item` へ渡す
+    /// `ctx.cancellation_token`。#2066）の両方で見る。項目の間だけだと、利用者が選ぶのは
+    /// 大抵 1 件なので「ジョブを中止」が一度も効かない。
+    ///
     /// [`WritableFileSystem::duplicate_item`]: crate::domain::WritableFileSystem::duplicate_item
     fn execute(&self, ctx: &JobContext) -> Result<(), AppError> {
         let Some(w) = self.fs.as_writable() else {
@@ -1455,7 +1459,13 @@ impl FileJob for DuplicateJob {
                 break;
             }
             report_named_item_progress(ctx, total, i, item.display_name.clone());
-            match w.duplicate_item(&item.source, &self.dest_dir, &item.new_name, self.hwnd) {
+            match w.duplicate_item(
+                &item.source,
+                &self.dest_dir,
+                &item.new_name,
+                self.hwnd,
+                Some(ctx.cancellation_token),
+            ) {
                 // 生成物のパスは合成する——`duplicate_item` は実パスを返さない。名前は
                 // 解決済みで衝突しないので、`dest_dir` との結合で一意に定まる。`join_child`
                 // なのは FS 境界の規約（`dest_dir.join()` は URL / ID チェーンに `\` を挿す）。

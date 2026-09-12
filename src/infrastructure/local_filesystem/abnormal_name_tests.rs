@@ -863,7 +863,7 @@ fn duplicate_refuses_an_abnormal_name_instead_of_copying_the_neighbour() {
     let dot = fixture::create_file(tmp.path(), "dot.");
     std::fs::write(tmp.path().join("dot"), b"neighbour").expect("write neighbour");
 
-    let err = transfer::duplicate_item(&dot, "dup.txt", None).expect_err("複製できないこと");
+    let err = transfer::duplicate_item(&dot, "dup.txt", None, None).expect_err("複製できないこと");
     assert!(
         matches!(err, AppError::ItemsNotTransferred(_)),
         "ItemsNotTransferred であること: {err:?}"

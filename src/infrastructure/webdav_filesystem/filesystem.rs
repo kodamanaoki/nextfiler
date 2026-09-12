@@ -682,6 +682,8 @@ impl WritableFileSystem for WebDavFileSystem {
         dest_dir: &Path,
         new_name: &str,
         _owner: Option<isize>,
+        // 複製は provider の 1 呼び出し（COPY 1 本）で終わるので、途中で旗を見る場が無い（#2066）。
+        _cancellation_token: Option<&AtomicBool>,
     ) -> Result<(), AppError> {
         let src_path = to_server_path(src);
         let target = join_server_path(&to_server_path(dest_dir), new_name);
@@ -1537,6 +1539,7 @@ mod tests {
                     Path::new("/dav/a.txt"),
                     Path::new("/dav"),
                     "a - コピー.txt",
+                    None,
                     None,
                 )
                 .expect_err("既存名への複製は失敗する");

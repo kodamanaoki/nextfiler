@@ -1843,6 +1843,7 @@ impl<P: CloudProvider> WritableFileSystem for RestCloudFileSystem<P> {
         dest_dir: &Path,
         new_name: &str,
         _owner: Option<isize>,
+        cancellation_token: Option<&AtomicBool>,
     ) -> Result<(), AppError> {
         let parent = self.provider.duplicate_parent(src, dest_dir);
         block_on_async(async {
@@ -1858,6 +1859,8 @@ impl<P: CloudProvider> WritableFileSystem for RestCloudFileSystem<P> {
             //
             // 進捗の器は捨てる（`duplicate_item` にコールバックが無い）。複製は 1 件の生成で、
             // 件数の進捗は呼び出し元の `DuplicateJob` が項目ごとに出している。
+            // 中止の旗は `copy_item` の再帰へ渡す（#2066）——フォルダーの階層再現は子の間で
+            // 止まれる。
             let mut ctx = CopyCtx {
                 http: &http,
                 progress: CopyProgress {
@@ -1865,7 +1868,7 @@ impl<P: CloudProvider> WritableFileSystem for RestCloudFileSystem<P> {
                     processed: 0,
                     total: 1,
                 },
-                cancel: None,
+                cancel: cancellation_token,
                 reproduced: Vec::new(),
                 // 複製は `preserve_dir_timestamps`（#1486）の対象外——採っても渡す先が無い。
                 dir_times: Vec::new(),

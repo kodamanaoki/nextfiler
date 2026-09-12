@@ -112,8 +112,10 @@ impl WritableFileSystem for NoNativeFs {
         dest_dir: &Path,
         new_name: &str,
         owner: Option<isize>,
+        cancellation_token: Option<&AtomicBool>,
     ) -> Result<(), AppError> {
-        self.0.duplicate_item(src, dest_dir, new_name, owner)
+        self.0
+            .duplicate_item(src, dest_dir, new_name, owner, cancellation_token)
     }
     fn update_timestamps(
         &self,

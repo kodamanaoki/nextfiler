@@ -877,6 +877,7 @@ impl WritableFileSystem for S3FileSystem {
         dest_dir: &Path,
         new_name: &str,
         _owner: Option<isize>,
+        cancellation_token: Option<&AtomicBool>,
     ) -> Result<(), AppError> {
         let src_location = parse_location(src);
         let dest_location = parse_location(dest_dir);
@@ -894,9 +895,12 @@ impl WritableFileSystem for S3FileSystem {
             return Err(AppError::AlreadyExists(dest_key));
         }
 
-        let (keys, is_dir) = self.expand_source(src_bucket, src_key, None)?;
+        let (keys, is_dir) = self.expand_source(src_bucket, src_key, cancellation_token)?;
         let src_prefix = format!("{}/", src_key.trim_end_matches('/'));
         for (key, size) in &keys {
+            if is_cancelled(cancellation_token) {
+                return Err(AppError::OperationCancelled);
+            }
             let target_key = if is_dir {
                 let relative = key.strip_prefix(&src_prefix).unwrap_or(key);
                 format!("{dest_key}/{relative}")

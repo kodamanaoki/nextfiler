@@ -325,6 +325,8 @@ impl<P: ConnectionProvider> WritableFileSystem for ConnectionFileSystem<P> {
         dest_dir: &Path,
         new_name: &str,
         _owner: Option<isize>,
+        // 複製は provider の 1 呼び出し（COPY 1 本）で終わるので、途中で旗を見る場が無い（#2066）。
+        _cancellation_token: Option<&AtomicBool>,
     ) -> Result<(), AppError> {
         self.pool.with_session_write(|s| {
             self.pool

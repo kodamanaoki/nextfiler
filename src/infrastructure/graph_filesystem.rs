@@ -1718,6 +1718,7 @@ impl<P: GraphProvider> WritableFileSystem for GraphFileSystem<P> {
         _dest_dir: &Path,
         new_name: &str,
         _owner: Option<isize>,
+        cancellation_token: Option<&AtomicBool>,
     ) -> Result<(), AppError> {
         let dest_parent = src.parent().unwrap_or_else(|| Path::new(""));
         // 複製名は一意名解決済みなので衝突しない＝上書きは要らない（#1102）。
@@ -1726,7 +1727,7 @@ impl<P: GraphProvider> WritableFileSystem for GraphFileSystem<P> {
             dest_parent,
             Some(new_name),
             None,
-            None,
+            cancellation_token,
             1,
             0,
             false,

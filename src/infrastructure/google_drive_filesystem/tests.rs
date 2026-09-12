@@ -2481,6 +2481,7 @@ fn duplicate_item_reproduces_a_folder() {
         Path::new("PARENT_ID"),
         "docs~1",
         None,
+        None,
     )
     .expect("フォルダーの複製が成功すること");
 
@@ -2612,6 +2613,7 @@ fn duplicate_item_carries_the_source_modified_time() {
         &PathBuf::from("gdrive://10"),
         Path::new("PARENT_ID"),
         "a~1.txt",
+        None,
         None,
     )
     .expect("duplicate should succeed");

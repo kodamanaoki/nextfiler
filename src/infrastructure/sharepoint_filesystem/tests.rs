@@ -1034,6 +1034,7 @@ fn test_duplicate_item_omits_conflict_behavior() {
         Path::new("testsite|testdrive|folder"),
         "sub~1",
         None,
+        None,
     );
 
     assert!(res.is_ok(), "duplicate failed: {:?}", res);
@@ -1436,6 +1437,7 @@ fn test_duplicate_drive_root_is_unsupported() {
         src,
         Path::new("testsite|testdrive|"),
         "testdrive~1",
+        None,
         None,
     );
 
