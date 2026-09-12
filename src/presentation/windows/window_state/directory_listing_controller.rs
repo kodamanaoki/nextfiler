@@ -1647,6 +1647,12 @@ impl DirectoryListingController {
         // 状態コミット (current_fs / current_path / history) と成功時後処理。
         let target_name = prepared.target_name.clone();
         let kind = prepared.kind;
+        // 背景タブの初回列挙の印（`Tab::deferred_settle`, #2054）は**列挙が成功したここ**で落とす。
+        // 要求を組めた時点（`refresh_listing_request`）で落とすと、`list_directory` 自体の失敗
+        // （NAS 障害・権限エラー）で上の `Err` 腕へ抜けた後の再列挙が `Replace` になり、
+        // `Push | Settle` に限った履歴登録を永久に通らない（PR#2058 レビュー P2）。種別は問わない
+        // ——このタブが一度でも列挙を確定したなら「まだ一度も列挙していない」ではない。
+        state.ui.pane_manager.panes[pane_idx].tabs[tab_idx].deferred_settle = false;
         // ワーカーが整列してからここへ届くまでの間に、設定ダイアログで自然順（#1357）が
         // 切り替わっていることがある。`None`（固定配置の合成リスティング）は元から名前順では
         // ないので触らない。
@@ -1672,6 +1678,13 @@ impl DirectoryListingController {
             crate::application::item_model::sort_in_display_order(&mut items);
         }
         let items = items;
+
+        // 訪れた場所の登録（アドレス履歴・ジャンプリスト・SharePoint）は**タブの可視に関係なく**
+        // ここで行う（PR#2058 レビュー）。下の隠れたタブの分岐より前に置くのが要点——Settle を
+        // 投入した背景タブから完了前に別タブへ切り替えると完了は隠れたタブへ届き、その分岐で
+        // return する。印（`deferred_settle`）は上で落ちているので、そこで登録しないと二度と
+        // 登録されない。
+        Self::register_visited_location(state, pane_idx, tab_idx, kind);
 
         let active_tab_idx = state.ui.pane_manager.panes[pane_idx].active_tab_index();
         let is_active_tab_in_pane = tab_idx == active_tab_idx;
@@ -1751,55 +1764,6 @@ impl DirectoryListingController {
         );
 
         use crate::application::navigator::NavKind;
-        use crate::presentation::windows::window_state::tree_controller::TreeController;
-
-        // 履歴登録 + SharePoint 登録は Push（新規ナビ）と Settle（新規タブの初回列挙, #2013）
-        // 時のみ。Back/Forward は既に履歴上にあり、Replace は同パスの再列挙。
-        if matches!(kind, NavKind::Push | NavKind::Settle) {
-            let (canonical, display, current_path) = {
-                let nav = &state.ui.pane_manager.panes[pane_idx].active_tab().navigator;
-                let p = nav.get_current_path();
-                // 履歴表示名: ホーム/セクション（#656）は固定ローカライズ名を使う。
-                (
-                    p.to_canonical_url(),
-                    crate::presentation::utils::display_path(p),
-                    p.clone(),
-                )
-            };
-            let _ = state
-                .services
-                .history_manager
-                .add_history(canonical.clone());
-            if let Some(ab) = &state.ui.ui_components.address_bar {
-                ab.add_history_display(&display, &canonical);
-            }
-            // タスクバーのジャンプリスト「最近」へ反映する（#799）。履歴の先頭が変わらない
-            // 移動では中で差分判定に落ちるので、ここで毎回呼んでよい。
-            crate::presentation::windows::window_state::JumpListController::refresh(state);
-            // SharePoint ナビ成功時: 登録フォルダーへ追加して永続化・ツリー site 追加。
-            if let VirtualPath::SharePoint { url } = &current_path {
-                let url_str = url.clone();
-                let already = state
-                    .services
-                    .registered_folder_manager
-                    .get()
-                    .iter()
-                    .any(|f| f.path == url_str);
-                if !already {
-                    state
-                        .services
-                        .registered_folder_manager
-                        .add(url_str.clone());
-                    if let Some(repo) = &state.services.config_repository {
-                        let mut config = repo.load();
-                        config.registered_folders =
-                            Some(state.services.registered_folder_manager.to_vec());
-                        let _ = repo.save(&config);
-                    }
-                    TreeController::add_sharepoint_site_to_tree(state, &url_str);
-                }
-            }
-        }
 
         // active pane なら全 Panel へ URL 変更を通知する。差分判定により、パスが変わった
         // (Push/Back/Forward) ときのみツリー同期等が走り、同パス再列挙 (Replace) では
@@ -1832,7 +1796,14 @@ impl DirectoryListingController {
             DirWatcherController::begin_existence_probe(state, window, pane_idx);
         }
         // パスが移動した (Push/Back/Forward) ときのみフォーカスを調整する。
-        if is_active_pane && kind != NavKind::Replace {
+        //
+        // `Settle`（新規タブ #2013・背景タブの初回列挙 #2054）は含めない。どちらもフォーカスは
+        // 開いた時点／活性化した時点で決まっている——特に背景タブの活性化には
+        // `TabFocus::KeepUnlessHidden`（#1712 の合流・#1498 のドラッグ滞留）が通り、「アドレス欄や
+        // ツリーに手を置いたまま」を守っている。ここで一覧へ寄せると列挙完了の瞬間にそれが
+        // 壊れる。`Replace` と同じく、タブ切替の各経路が「完了時にも focus を置かない」前提で
+        // 組まれている（`tab_ops::close_tabs` / `PaneLifecycleController::close_tab`）。
+        if is_active_pane && matches!(kind, NavKind::Push | NavKind::Back | NavKind::Forward) {
             // ツリー操作由来のナビゲーション（直前にツリーがフォーカスを持っていた）では、
             // フォーカスをツリーに残してカーソル上下移動を継続できるようにする。それ以外
             // （リストのダブルクリック・アドレスバー・Back/Forward 等）は従来どおりリストへ。
@@ -1854,6 +1825,74 @@ impl DirectoryListingController {
         // 一覧が落ち着いた**最後**に、新規作成物（#884）のその場編集を始める。ここより前だと
         // 直後の `apply_fs_events`（作成イベントの遅延適用）が差分でモデルを触って編集を畳む。
         FileOperationController::try_begin_pending_inline_rename(state, pane_idx);
+    }
+
+    /// 列挙が確定した場所を「訪れた場所」として登録する——アドレスバーの履歴プルダウン・
+    /// タスクバーのジャンプリスト（#799）・SharePoint の登録フォルダー。
+    ///
+    /// 登録するのは `Push`（新規ナビ）と `Settle`（新規タブ・背景タブの初回列挙, #2013 / #2054）
+    /// だけ。Back/Forward は既に履歴上にあり、Replace は同パスの再列挙。
+    ///
+    /// **タブが隠れていても登録する**（PR#2058 レビュー）。登録先はどれもウィンドウ全体の状態で、
+    /// どのタブが見えているかとは無関係。列挙の完了前にタブを切り替えるとジョブは生き残って
+    /// 完了が隠れたタブへ届くので、可視のタブだけ登録すると「切り替えるのが早かった場所」が
+    /// 履歴から抜ける。**パスは `tabs[tab_idx]` から採る**——`active_tab()` だと隠れたタブの完了で
+    /// 別のタブの場所を登録する。
+    fn register_visited_location(
+        state: &mut WindowState,
+        pane_idx: usize,
+        tab_idx: usize,
+        kind: crate::application::navigator::NavKind,
+    ) {
+        use crate::application::navigator::NavKind;
+        use crate::presentation::windows::window_state::tree_controller::TreeController;
+
+        if !matches!(kind, NavKind::Push | NavKind::Settle) {
+            return;
+        }
+        let (canonical, display, current_path) = {
+            let nav = &state.ui.pane_manager.panes[pane_idx].tabs[tab_idx].navigator;
+            let p = nav.get_current_path();
+            // 履歴表示名: ホーム/セクション（#656）は固定ローカライズ名を使う。
+            (
+                p.to_canonical_url(),
+                crate::presentation::utils::display_path(p),
+                p.clone(),
+            )
+        };
+        let _ = state
+            .services
+            .history_manager
+            .add_history(canonical.clone());
+        if let Some(ab) = &state.ui.ui_components.address_bar {
+            ab.add_history_display(&display, &canonical);
+        }
+        // タスクバーのジャンプリスト「最近」へ反映する（#799）。履歴の先頭が変わらない
+        // 移動では中で差分判定に落ちるので、ここで毎回呼んでよい。
+        crate::presentation::windows::window_state::JumpListController::refresh(state);
+        // SharePoint ナビ成功時: 登録フォルダーへ追加して永続化・ツリー site 追加。
+        if let VirtualPath::SharePoint { url } = &current_path {
+            let url_str = url.clone();
+            let already = state
+                .services
+                .registered_folder_manager
+                .get()
+                .iter()
+                .any(|f| f.path == url_str);
+            if !already {
+                state
+                    .services
+                    .registered_folder_manager
+                    .add(url_str.clone());
+                if let Some(repo) = &state.services.config_repository {
+                    let mut config = repo.load();
+                    config.registered_folders =
+                        Some(state.services.registered_folder_manager.to_vec());
+                    let _ = repo.save(&config);
+                }
+                TreeController::add_sharepoint_site_to_tree(state, &url_str);
+            }
+        }
     }
 
     /// `AppMessage::ListDirPartial` を受けて、列挙スキャン途中のバッチを逐次表示する (#533)。
@@ -4255,6 +4294,173 @@ mod tests {
                 .unwrap()
                 .contains(&canonical),
             "Settle（新規タブの初回列挙）もアドレス履歴へ登録されること"
+        );
+    }
+
+    /// 隠れたタブへ届いた `Settle` の完了もアドレス履歴へ登録する（PR#2058 レビュー）。
+    ///
+    /// 背景タブを活性化して Settle を投入し、完了前に別タブへ切り替えるとジョブは生き残り、
+    /// 完了は隠れたタブへ届く。可視のタブだけ登録すると、印は落ちているのにその場所が履歴に
+    /// 載らず、再活性化しても `Replace` で二度と登録されない。登録するのは**そのタブの**場所で、
+    /// 見えているタブの場所ではない。
+    #[test]
+    fn handle_list_dir_complete_registers_a_settled_listing_that_lands_on_a_hidden_tab() {
+        let mut state = create_test_state();
+        let fs = state.services.file_system.clone();
+        let window = HWND(std::ptr::null_mut());
+
+        let hidden_path = VirtualPath::from_physical(PathBuf::from("C:\\hidden"));
+        let hidden = state.ui.pane_manager.panes[0].add_tab(hidden_path.clone());
+        assert_ne!(
+            state.ui.pane_manager.panes[0].active_tab_index(),
+            hidden,
+            "前提: 足したタブは隠れている"
+        );
+        let job = JobId::from_raw(1);
+        {
+            let tab = &mut state.ui.pane_manager.panes[0].tabs[hidden];
+            tab.in_flight_listing = Some(job);
+            tab.deferred_settle = true;
+        }
+        let visible_canonical = state.ui.pane_manager.panes[0]
+            .active_tab()
+            .navigator
+            .get_current_path()
+            .to_canonical_url();
+
+        DirectoryListingController::handle_list_dir_complete(
+            &mut state,
+            window,
+            ListDirCompletion {
+                job_id: job,
+                pane_index: 0,
+                path: hidden_path.clone(),
+                result: Ok(PreparedListing {
+                    path: hidden_path.clone(),
+                    fs,
+                    items: vec![],
+                    kind: NavKind::Settle,
+                    target_name: None,
+                    sorted_natural: Some(true),
+                }),
+            },
+        );
+
+        let history = state.services.history_manager.get_history().unwrap();
+        assert!(
+            history.contains(&hidden_path.to_canonical_url()),
+            "隠れたタブへ届いた Settle の完了も、そのタブの場所を履歴へ載せる"
+        );
+        assert!(
+            !history.contains(&visible_canonical),
+            "登録するのは完了したタブの場所であって、見えているタブの場所ではない"
+        );
+        assert!(
+            !state.ui.pane_manager.panes[0].tabs[hidden].deferred_settle,
+            "登録まで済んだので印は落ちる"
+        );
+    }
+
+    /// 背景タブの印 `deferred_settle`（#2054）は列挙が**成功したとき**に落とし、失敗では残す
+    /// （PR#2058 レビュー P2）。失敗で落とすと、NAS 障害の後の F5 が `Replace` になって
+    /// その場所が履歴に載らないまま終わる。
+    #[test]
+    fn handle_list_dir_complete_drops_the_deferred_settle_mark_only_on_success() {
+        fn mark_after(result: Result<(), AppError>) -> bool {
+            let mut state = create_test_state();
+            let fs = state.services.file_system.clone();
+            let window = HWND(std::ptr::null_mut());
+
+            let job = JobId::from_raw(1);
+            let tab = state.ui.pane_manager.panes[0].active_tab_mut();
+            tab.in_flight_listing = Some(job);
+            tab.deferred_settle = true;
+            let path = VirtualPath::from_physical(PathBuf::from("C:\\bg"));
+
+            DirectoryListingController::handle_list_dir_complete(
+                &mut state,
+                window,
+                ListDirCompletion {
+                    job_id: job,
+                    pane_index: 0,
+                    path: path.clone(),
+                    result: result.map(|()| PreparedListing {
+                        path,
+                        fs,
+                        items: vec![],
+                        kind: NavKind::Settle,
+                        target_name: None,
+                        sorted_natural: Some(true),
+                    }),
+                },
+            );
+            state.ui.pane_manager.panes[0].active_tab().deferred_settle
+        }
+
+        assert!(
+            mark_after(Err(AppError::PermissionDenied("C:\\bg".to_string()))),
+            "失敗では印を残す（次の再列挙が履歴登録の再試行になる）"
+        );
+        assert!(
+            !mark_after(Ok(())),
+            "成功したら印を落とす（以後の F5 は Replace）"
+        );
+    }
+
+    /// `Settle` の完了ではフォーカスを動かさない（#2054）。対照として `Push` は動かす。
+    ///
+    /// 背景タブの活性化は `TabFocus::KeepUnlessHidden`（#1712 の合流・#1498 のドラッグ滞留）で
+    /// 「アドレス欄やツリーに手を置いたまま」を守っている。初回列挙が `Settle` になったことで
+    /// `kind != Replace` の条件がそれを列挙完了の瞬間に一覧へ引き寄せてしまうので、
+    /// フォーカス調整は場所が動いた `Push | Back | Forward` に限る。
+    #[test]
+    fn handle_list_dir_complete_leaves_focus_alone_for_a_settled_listing() {
+        fn set_focus_calls_after(kind: NavKind) -> usize {
+            let mut state = create_test_state();
+            let fs = state.services.file_system.clone();
+            let window = HWND(std::ptr::null_mut());
+
+            let lv = crate::tests::mocks::MockListView::new();
+            let calls = lv.calls.clone();
+            state.ui.pane_manager.panes[0].active_tab_mut().list_view = Some(Box::new(lv));
+
+            let job = JobId::from_raw(1);
+            state.ui.pane_manager.panes[0]
+                .active_tab_mut()
+                .in_flight_listing = Some(job);
+            let path = VirtualPath::from_physical(PathBuf::from("C:\\landed"));
+
+            DirectoryListingController::handle_list_dir_complete(
+                &mut state,
+                window,
+                ListDirCompletion {
+                    job_id: job,
+                    pane_index: 0,
+                    path: path.clone(),
+                    result: Ok(PreparedListing {
+                        path,
+                        fs,
+                        items: vec![],
+                        kind,
+                        target_name: None,
+                        sorted_natural: Some(true),
+                    }),
+                },
+            );
+
+            let calls = calls.lock().unwrap();
+            calls.iter().filter(|c| *c == "set_focus").count()
+        }
+
+        assert_eq!(
+            set_focus_calls_after(NavKind::Push),
+            1,
+            "対照: 場所が動いた Push は完了時に一覧へフォーカスを寄せる"
+        );
+        assert_eq!(
+            set_focus_calls_after(NavKind::Settle),
+            0,
+            "Settle は開いた時点／活性化時点のフォーカス（KeepUnlessHidden）を上書きしない"
         );
     }
 

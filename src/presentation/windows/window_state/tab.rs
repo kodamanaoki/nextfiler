@@ -98,6 +98,24 @@ pub struct Tab {
     /// [`NavigationController::retry_failed_initial_listings`]:
     ///     crate::presentation::windows::window_state::NavigationController::retry_failed_initial_listings
     pub initial_listing_failed: bool,
+    /// 背景タブ（#1418、[`tab_ops::open_path_in_background_tab`]）は生成時に列挙を投入しないので、
+    /// 活性化時の再列挙（[`NavigationController::navigate_refresh`]）がそのタブの初回列挙になる。
+    /// この印が立っていれば、その初回列挙を `NavKind::Replace` ではなく `NavKind::Settle` で
+    /// 投入し、`Tab::new` の仮置き履歴 1 件を正規化済みパスで置き換えつつ、アドレス履歴・
+    /// ジャンプリスト・SharePoint 登録（`handle_list_dir_complete` の `Push | Settle` 条件）へ
+    /// 載せる（#2054）。読むのは
+    /// [`NavigationController::refresh_listing_request`] 1 か所。**落とすのは列挙が成功して確定した
+    /// とき**（`DirectoryListingController::handle_list_dir_complete` の `Ok` 側）だけで、Settle
+    /// 要求を組めなかったとき（FS 未解決）も列挙自体が失敗したとき（NAS 障害・権限エラー）も
+    /// 印を残す——次の再列挙が履歴登録の再試行になる（PR#2058 レビュー P2）。
+    ///
+    /// [`tab_ops::open_path_in_background_tab`]:
+    ///     crate::presentation::keyboard::tab_ops::open_path_in_background_tab
+    /// [`NavigationController::navigate_refresh`]:
+    ///     crate::presentation::windows::window_state::NavigationController::navigate_refresh
+    /// [`NavigationController::refresh_listing_request`]:
+    ///     crate::presentation::windows::window_state::NavigationController::refresh_listing_request
+    pub deferred_settle: bool,
 }
 
 /// 一覧に現れ次第その場編集（#899）を始めたい行の指し方（[`Tab::pending_inline_rename`]）。
@@ -278,6 +296,7 @@ impl Tab {
             pending_selection: None,
             pending_inline_rename: None,
             initial_listing_failed: false,
+            deferred_settle: false,
         }
     }
 

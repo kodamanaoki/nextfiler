@@ -609,6 +609,40 @@ impl NavigationController {
         }
     }
 
+    /// 再列挙要求を組み立てる（`refresh_pane` / `navigate_refresh` の合流点）。
+    ///
+    /// 通常は `Navigator::prepare_refresh`（`NavKind::Replace`）。背景タブ（#1418）の初回列挙
+    /// ——[`Tab::deferred_settle`] が立っているとき——だけは `NavKind::Settle`
+    /// （[`Navigator::prepare_settle`]）で投入して、仮置きの履歴 1 件を正規化済みパスで置き換え、
+    /// アドレス履歴・ジャンプリストへ載せる（#2054）。切替の 4 経路（`activate_tab` /
+    /// `close_tabs` / `on_tab_selected` / `PaneLifecycleController::close_tab`）はすべて
+    /// `refresh_pane` へ合流するので、印の取り出しはここ 1 か所で済む。
+    ///
+    /// **印はここでは落とさない。** 落とすのは列挙が成功して確定したとき
+    /// （`DirectoryListingController::handle_list_dir_complete` の `Ok` 側）。要求を組めた時点で
+    /// 落とすと、`list_directory` 自体の失敗（NAS 障害・権限エラー）の後の再列挙が `Replace` に
+    /// なり、履歴登録を永久に通らない（PR#2058 レビュー P2）。Settle 要求を組めない（FS を
+    /// 解決できない）ときも同じく Replace へ倒して印を残す——列挙の失敗は従来どおり
+    /// `handle_list_dir_complete` の `Err` 腕が見せる（ここは HWND を持たずモーダルを出せない）。
+    /// どちらも、原因が片付いた後の再列挙であらためて Settle になる。
+    ///
+    /// [`Tab::deferred_settle`]: super::tab::Tab::deferred_settle
+    /// [`Navigator::prepare_settle`]: crate::application::navigator::Navigator::prepare_settle
+    fn refresh_listing_request(
+        tab: &mut super::tab::Tab,
+        target_name: Option<String>,
+    ) -> crate::application::navigator::NavigationRequest {
+        if tab.deferred_settle
+            && let Ok(mut req) = tab.navigator.prepare_settle()
+        {
+            req.target_name = target_name;
+            return req;
+        }
+        let mut req = tab.navigator.prepare_refresh();
+        req.target_name = target_name;
+        req
+    }
+
     /// 「上へ」（親フォルダーへの移動）。元フォルダー名を `target_name` として完了時に
     /// フォーカスする。
     ///
@@ -699,22 +733,31 @@ impl NavigationController {
     /// キャンセルしてユーザーの移動要求を失わせてしまうため。Push/Back/Forward 完了時に
     /// 最新内容が表示されるので追加の refresh は不要。Replace 同士も既に走っている方の
     /// 完了で十分。
+    ///
+    /// 背景タブ（#1418）の初回列挙だけは `NavKind::Settle` になる
+    /// ([`refresh_listing_request`](Self::refresh_listing_request)、#2054)。
     pub fn navigate_refresh(
         state: &mut WindowState,
         pane_index: usize,
         target_name: Option<String>,
     ) {
         let req = {
-            let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
+            let Some(pane) = state.ui.pane_manager.panes.get_mut(pane_index) else {
                 return;
             };
             if pane.active_tab().in_flight_listing.is_some() {
                 return;
             }
-            let mut req = pane.active_tab().navigator.prepare_refresh();
-            req.target_name = target_name.clone();
-            req
+            NavigationController::refresh_listing_request(
+                pane.active_tab_mut(),
+                target_name.clone(),
+            )
         };
+        // 初回列挙（#2054）。戻す表示状態が無いので選択復帰ヒント（#1049）は採らない。
+        if req.kind == crate::application::navigator::NavKind::Settle {
+            NavigationController::request_navigation(state, pane_index, req);
+            return;
+        }
         // #1049: 復帰ヒントは**投入前の表示**から採る。ストリーミング列挙（#533）の初回バッチが
         // `set_model` で選択を先頭行へ潰すため、完了時に一覧を読み直すと必ず 0（`..`）になっており、
         // 「元の位置へ戻す」はずが毎回先頭へ飛んでいた。
@@ -1779,6 +1822,75 @@ mod tests {
             req.kind,
             NavKind::Settle,
             "Push だと仮置きの 1 件に同じ場所が重なって「戻る」が立つ"
+        );
+    }
+
+    /// 印つきのタブの再列挙は Settle で、**要求を組んだだけでは印を落とさない**（#2054、
+    /// PR#2058 レビュー P2）。落とすのは列挙が成功したとき（`handle_list_dir_complete`）で、
+    /// ここで落とすと列挙自体の失敗（NAS 障害等）の後の再列挙が Replace になり履歴に載らない。
+    #[test]
+    fn a_deferred_settle_tab_refreshes_as_settle_until_a_listing_lands() {
+        let mut state = create_test_state();
+        let tab = state.ui.pane_manager.panes[0].active_tab_mut();
+        tab.deferred_settle = true;
+
+        let req = NavigationController::refresh_listing_request(tab, None);
+
+        assert_eq!(
+            req.kind,
+            NavKind::Settle,
+            "背景タブの初回列挙は Settle で投入されるべき"
+        );
+        assert!(
+            tab.deferred_settle,
+            "要求を組んだだけで印を落とすと、列挙が失敗した後の再試行が Replace になる"
+        );
+
+        let req = NavigationController::refresh_listing_request(tab, None);
+        assert_eq!(
+            req.kind,
+            NavKind::Settle,
+            "列挙が確定するまでは何度でも Settle（失敗後の F5 が履歴登録の再試行になる）"
+        );
+    }
+
+    /// Settle 要求を組めない場所（ここではごみ箱の内部表現 #1672。`prepare_set_path` が `Err`）では
+    /// Replace へ倒し、**印は残す**（#2054）。落としてしまうと、原因が片付いた後の再列挙でも
+    /// 二度と Settle にならず、その場所がアドレス履歴に載らないまま終わる。
+    #[test]
+    fn a_deferred_settle_tab_keeps_the_mark_when_settle_cannot_be_prepared() {
+        let mut state = create_test_state();
+        let pane = &mut state.ui.pane_manager.panes[0];
+        let index = pane.add_tab(VirtualPath::from_physical(PathBuf::from(
+            "C:\\$Recycle.Bin\\S-1-5-21-1",
+        )));
+        let tab = &mut pane.tabs[index];
+        tab.deferred_settle = true;
+
+        let req = NavigationController::refresh_listing_request(tab, None);
+
+        assert_eq!(
+            req.kind,
+            NavKind::Replace,
+            "Settle を組めないときは従来どおりの再列挙へ倒す"
+        );
+        assert!(
+            tab.deferred_settle,
+            "印を落とすと、原因が片付いた後の再列挙でも Settle にならない"
+        );
+    }
+
+    #[test]
+    fn an_ordinary_tab_refreshes_as_replace() {
+        let mut state = create_test_state();
+        let tab = state.ui.pane_manager.panes[0].active_tab_mut();
+
+        let req = NavigationController::refresh_listing_request(tab, None);
+
+        assert_eq!(
+            req.kind,
+            NavKind::Replace,
+            "既存タブの切替・F5 を Settle にするとアドレス履歴に載って履歴が置き換わる"
         );
     }
 
