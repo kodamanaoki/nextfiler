@@ -550,12 +550,12 @@ List / Grid のダブルクリックは、**ヒットテストの結果で 2 つ
 
 #### 宛先の指し方（`DropDestination`, #1730）
 
-宛先は「ビュー上の点」か「ペインのタブ」のどちらかで、`FileOperationController::resolve_drop_target` が両方を `(target_dir, dest_fs)` へ落とします。これを引くのは `drop_effect_at` / `handle_internal_drop` / `external_drop_effect_at` / `handle_external_drop` の 4 か所で、**可否カーソルも投入も必ずここを通ります**（別々に宛先を導くと、禁止カーソルのまま転送が走る／許可を出した後に無反応、のどちらかになります）。
+宛先は「ビュー上の点」か「ペインのタブ」のどちらかで、`FileOperationController::resolve_drop_target` がそれを `ResolvedDrop`（転送 `Transfer(target_dir, dest_fs)` ／ ピン留めセクション内の並べ替え `PinnedReorder`、#1899 ／ ツリーのタグノードへの付与 `TagAssign`、#1770）へ解決します。これを引くのは `drop_effect_at` / `handle_internal_drop` / `external_drop_effect_at` / `handle_external_drop` の 4 か所で、**可否カーソルも投入も必ずここを通ります**（別々に宛先を導くと、禁止カーソルのまま転送が走る／許可を出した後に無反応、のどちらかになります）。
 
 - **ビュー上の点** … `folder_index_at(x, y)`（リスト）／`node_at(x, y)`（ツリー）。ファイル行と余白はどちらも「現在ディレクトリへのドロップ」＝ `None` です
 - **タブ** … そのタブが開いている場所。タブは HWND も座標も持たない（帯の中の矩形にすぎない）ので、宛先の指し方そのものを広げてあります。FS も**そのタブの** `navigator` から引きます——背面タブは別の FS を開いていることがあり、アクティブタブの FS（`Pane::get_current_fs`）で代用すると別の場所へ書きます
 
-タブ側で明示的に弾くのは**実体を持たない合成ビュー（`search://` / `tag://{id}`）だけ**です（`VirtualPath::is_synthetic_view`）。読み取り専用の宛先（アーカイブ）と疑似ルートの合成リスティング（`drives://` / `cloud://` / `pinned://` / `tag://` / `onedrive-root://` / `home://` …）はいずれも FS が `as_writable()` を持たず、`evaluate_drop` が `DestReadOnly` で弾きます。検索結果だけは `SearchFileSystem` が `as_writable()` を**基底 FS へ委譲する**ため「書き込み可」と答えてしまい、宛先パスは実体を持たない `search://…` になります（リストの余白ドロップを拒否しているのと同じ理由）。タグ集約はケイパビリティを持たないので `DestReadOnly` でも止まりますが、判定を 2 系統に分けないため同じ述語で先に弾きます。
+タブ側で明示的に弾くのは**実体を持たない合成ビュー（`search://` / `tag://{id}`）だけ**です（`VirtualPath::is_synthetic_view`）。読み取り専用の宛先（アーカイブ）と疑似ルートの合成リスティング（`drives://` / `cloud://` / `pinned://` / `tag://` / `onedrive-root://` / `home://` …）はいずれも FS が `as_writable()` を持たず、`evaluate_drop` が `DestReadOnly` で弾きます。検索結果だけは `SearchFileSystem` が `as_writable()` を**基底 FS へ委譲する**ため「書き込み可」と答えてしまい、宛先パスは実体を持たない `search://…` になります（リストの余白ドロップを拒否しているのと同じ理由）。タグ集約はケイパビリティを持たないので `DestReadOnly` でも止まりますが、判定を 2 系統に分けないため同じ述語で先に弾きます。ツリーの**タグノード**（`tag://{id}`）だけは実体を持たないにもかかわらず宛先になります——転送ではなく、そのタグの付与（`ResolvedDrop::TagAssign`, #1770）としてです。詳細は [treeview.md](treeview.md#タグノードへのドロップはタグの付与1770) と [tags.md](tags.md#サイドバーのタグノードへ-dd1770) を参照してください。
 
 可否判定（カーソル表示・`drop_effect_at`）と実際の投入（`handle_internal_drop`）は**同じソース解決**を見ます（#1252）。導出は `selection_transfer_sources` に一本化されていて、選択を**項目ごとの `(FS 境界パス, 表示名, 出所 FS)`**（`TransferSource`）へ落とします。片方だけが別の FS を見ると、禁止カーソルのまま移動が走る／許可カーソルを出した後に無反応、のどちらかになります。
 
