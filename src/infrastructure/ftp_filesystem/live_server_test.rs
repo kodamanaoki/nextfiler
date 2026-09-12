@@ -179,6 +179,72 @@ fn live_update_modified_time_over_ftp() {
     }
 }
 
+/// `remove_empty_dir`（#2029）は `RMD` に乗る——子を持つディレクトリは `Err` で子を残し、空の
+/// ディレクトリは `Ok(Removed)` で消える。
+///
+/// `RMD` が空でないディレクトリを拒むのは RFC 959 が定めているのではなく、主要サーバー
+/// （vsftpd / ProFTPD / pyftpdlib / IIS）が `rmdir(2)` 相当で実装している性質なので、**実サーバーで
+/// 測る**（プロセス内の FTP サーバーは無い）。実測 2026-09-12: pyftpdlib 2.2.0 は子ありで
+/// `550 Directory not empty.` を返し、空にしたあとの `RMD` は 250 で通った。
+#[test]
+#[ignore = "requires a writable FTP server (set NEXTFILER_FTP_* env vars)"]
+fn live_remove_empty_dir_over_ftp() {
+    let Some(env) = LiveFtpEnv::from_env() else {
+        println!("NEXTFILER_FTP_HOST is not set; skipping");
+        return;
+    };
+    let (_d, h) = temp_holder();
+    let fs = h
+        .register(
+            &env.host,
+            env.port,
+            &env.user,
+            false,
+            Credential::UsernamePassword {
+                username: env.user.clone(),
+                domain: None,
+                password: env.pass.clone(),
+            },
+            false,
+        )
+        .expect("register live ftp");
+    let writable = fs.as_writable().expect("FTP must be writable");
+
+    let dir = join(&env.dir, "nextfiler-rmd-test-dir");
+    let child = join(&dir, "child.txt");
+    writable
+        .create_dir(Path::new(&env.dir), "nextfiler-rmd-test-dir", None)
+        .expect("create test dir");
+    writable
+        .create_file(Path::new(&dir), "child.txt")
+        .expect("create child file");
+
+    // 子を持つディレクトリは拒む。子は残る。
+    let refused = writable.remove_empty_dir(Path::new(&dir));
+    println!("RMD on non-empty dir -> {refused:?}");
+    let child_survived = fs.exists(Path::new(&child));
+
+    // 空にしてから消す。
+    let _ = writable.delete_items(&[std::path::PathBuf::from(&child)], None, None, None, None);
+    let removed = writable.remove_empty_dir(Path::new(&dir));
+    println!("RMD on empty dir     -> {removed:?}");
+    let dir_gone = !fs.exists(Path::new(&dir));
+
+    // 後始末（拒まれずに残った場合）。
+    let _ = writable.delete_items(&[std::path::PathBuf::from(&dir)], None, None, None, None);
+
+    assert!(
+        refused.is_err(),
+        "a non-empty directory must not be removed"
+    );
+    assert!(child_survived, "the child must survive the refused RMD");
+    assert_eq!(
+        removed.expect("an empty directory must be removable"),
+        crate::domain::file_system::EmptyDirRemoval::Removed
+    );
+    assert!(dir_gone, "the emptied directory must be gone");
+}
+
 /// 書き込み可能サーバーの接続情報（環境変数）。
 struct LiveFtpEnv {
     host: String,
