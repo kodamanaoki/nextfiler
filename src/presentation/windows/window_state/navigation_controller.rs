@@ -618,10 +618,13 @@ impl NavigationController {
     /// `close_tabs` / `on_tab_selected` / `PaneLifecycleController::close_tab`）はすべて
     /// `refresh_pane` へ合流するので、印の取り出しはここ 1 か所で済む。
     ///
-    /// 印は Settle 要求を**組めたときだけ**落とす。組めない（FS を解決できない）ときは Replace へ
-    /// 倒して印を残す——列挙の失敗は従来どおり `handle_list_dir_complete` の `Err` 腕が見せる
-    /// （ここは HWND を持たずモーダルを出せない）。落とさないので、原因が片付いた後の再列挙で
-    /// あらためて Settle になる。
+    /// **印はここでは落とさない。** 落とすのは列挙が成功して確定したとき
+    /// （`DirectoryListingController::handle_list_dir_complete` の `Ok` 側）。要求を組めた時点で
+    /// 落とすと、`list_directory` 自体の失敗（NAS 障害・権限エラー）の後の再列挙が `Replace` に
+    /// なり、履歴登録を永久に通らない（PR#2058 レビュー P2）。Settle 要求を組めない（FS を
+    /// 解決できない）ときも同じく Replace へ倒して印を残す——列挙の失敗は従来どおり
+    /// `handle_list_dir_complete` の `Err` 腕が見せる（ここは HWND を持たずモーダルを出せない）。
+    /// どちらも、原因が片付いた後の再列挙であらためて Settle になる。
     ///
     /// [`Tab::deferred_settle`]: super::tab::Tab::deferred_settle
     /// [`Navigator::prepare_settle`]: crate::application::navigator::Navigator::prepare_settle
@@ -632,7 +635,6 @@ impl NavigationController {
         if tab.deferred_settle
             && let Ok(mut req) = tab.navigator.prepare_settle()
         {
-            tab.deferred_settle = false;
             req.target_name = target_name;
             return req;
         }
@@ -1823,8 +1825,11 @@ mod tests {
         );
     }
 
+    /// 印つきのタブの再列挙は Settle で、**要求を組んだだけでは印を落とさない**（#2054、
+    /// PR#2058 レビュー P2）。落とすのは列挙が成功したとき（`handle_list_dir_complete`）で、
+    /// ここで落とすと列挙自体の失敗（NAS 障害等）の後の再列挙が Replace になり履歴に載らない。
     #[test]
-    fn a_deferred_settle_tab_refreshes_as_settle_once() {
+    fn a_deferred_settle_tab_refreshes_as_settle_until_a_listing_lands() {
         let mut state = create_test_state();
         let tab = state.ui.pane_manager.panes[0].active_tab_mut();
         tab.deferred_settle = true;
@@ -1837,15 +1842,15 @@ mod tests {
             "背景タブの初回列挙は Settle で投入されるべき"
         );
         assert!(
-            !tab.deferred_settle,
-            "印を落とさないと F5 のたびに履歴が置き換わる"
+            tab.deferred_settle,
+            "要求を組んだだけで印を落とすと、列挙が失敗した後の再試行が Replace になる"
         );
 
         let req = NavigationController::refresh_listing_request(tab, None);
         assert_eq!(
             req.kind,
-            NavKind::Replace,
-            "印を落とした後の再列挙は通常どおり Replace であるべき"
+            NavKind::Settle,
+            "列挙が確定するまでは何度でも Settle（失敗後の F5 が履歴登録の再試行になる）"
         );
     }
 

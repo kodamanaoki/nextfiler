@@ -1647,6 +1647,12 @@ impl DirectoryListingController {
         // 状態コミット (current_fs / current_path / history) と成功時後処理。
         let target_name = prepared.target_name.clone();
         let kind = prepared.kind;
+        // 背景タブの初回列挙の印（`Tab::deferred_settle`, #2054）は**列挙が成功したここ**で落とす。
+        // 要求を組めた時点（`refresh_listing_request`）で落とすと、`list_directory` 自体の失敗
+        // （NAS 障害・権限エラー）で上の `Err` 腕へ抜けた後の再列挙が `Replace` になり、
+        // `Push | Settle` に限った履歴登録を永久に通らない（PR#2058 レビュー P2）。種別は問わない
+        // ——このタブが一度でも列挙を確定したなら「まだ一度も列挙していない」ではない。
+        state.ui.pane_manager.panes[pane_idx].tabs[tab_idx].deferred_settle = false;
         // ワーカーが整列してからここへ届くまでの間に、設定ダイアログで自然順（#1357）が
         // 切り替わっていることがある。`None`（固定配置の合成リスティング）は元から名前順では
         // ないので触らない。
@@ -4262,6 +4268,52 @@ mod tests {
                 .unwrap()
                 .contains(&canonical),
             "Settle（新規タブの初回列挙）もアドレス履歴へ登録されること"
+        );
+    }
+
+    /// 背景タブの印 `deferred_settle`（#2054）は列挙が**成功したとき**に落とし、失敗では残す
+    /// （PR#2058 レビュー P2）。失敗で落とすと、NAS 障害の後の F5 が `Replace` になって
+    /// その場所が履歴に載らないまま終わる。
+    #[test]
+    fn handle_list_dir_complete_drops_the_deferred_settle_mark_only_on_success() {
+        fn mark_after(result: Result<(), AppError>) -> bool {
+            let mut state = create_test_state();
+            let fs = state.services.file_system.clone();
+            let window = HWND(std::ptr::null_mut());
+
+            let job = JobId::from_raw(1);
+            let tab = state.ui.pane_manager.panes[0].active_tab_mut();
+            tab.in_flight_listing = Some(job);
+            tab.deferred_settle = true;
+            let path = VirtualPath::from_physical(PathBuf::from("C:\\bg"));
+
+            DirectoryListingController::handle_list_dir_complete(
+                &mut state,
+                window,
+                ListDirCompletion {
+                    job_id: job,
+                    pane_index: 0,
+                    path: path.clone(),
+                    result: result.map(|()| PreparedListing {
+                        path,
+                        fs,
+                        items: vec![],
+                        kind: NavKind::Settle,
+                        target_name: None,
+                        sorted_natural: Some(true),
+                    }),
+                },
+            );
+            state.ui.pane_manager.panes[0].active_tab().deferred_settle
+        }
+
+        assert!(
+            mark_after(Err(AppError::PermissionDenied("C:\\bg".to_string()))),
+            "失敗では印を残す（次の再列挙が履歴登録の再試行になる）"
+        );
+        assert!(
+            !mark_after(Ok(())),
+            "成功したら印を落とす（以後の F5 は Replace）"
         );
     }
 

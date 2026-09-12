@@ -995,15 +995,48 @@ mod tests {
             1,
             "活性化した先が新規タブであるべき"
         );
+        let job = state.ui.pane_manager.panes[0].tabs[1]
+            .in_flight_listing
+            .expect("活性化経路（refresh_pane）で初回列挙が投入されること");
+        assert!(
+            state.ui.pane_manager.panes[0].tabs[1].deferred_settle,
+            "投入しただけでは印を落とさない（列挙が失敗したら次の再列挙で再試行する）"
+        );
+
+        // 列挙の成功を届ける（ワーカーの完了通知は state へ届かないので手で流す）。
+        let target = vpath("D:\\work");
+        let canonical = target.to_canonical_url();
+        let fs = state.services.file_system.clone();
+        crate::presentation::windows::window_state::DirectoryListingController::handle_list_dir_complete(
+            &mut state,
+            null_hwnd(),
+            crate::application::job_manager::ListDirCompletion {
+                job_id: job,
+                pane_index: 0,
+                path: target.clone(),
+                result: Ok(crate::application::navigator::PreparedListing {
+                    path: target,
+                    fs,
+                    items: vec![],
+                    kind: crate::application::navigator::NavKind::Settle,
+                    target_name: None,
+                    sorted_natural: Some(true),
+                }),
+            },
+        );
+
         assert!(
             !state.ui.pane_manager.panes[0].tabs[1].deferred_settle,
-            "印が活性化経路（refresh_pane）で消費されて初回列挙が投入されること"
+            "列挙が確定したら印は落ちる（以後の F5 は Replace）"
         );
         assert!(
-            state.ui.pane_manager.panes[0].tabs[1]
-                .in_flight_listing
-                .is_some(),
-            "印が活性化経路（refresh_pane）で消費されて初回列挙が投入されること"
+            state
+                .services
+                .history_manager
+                .get_history()
+                .unwrap()
+                .contains(&canonical),
+            "背景タブで開いた場所がアドレス履歴に載ること（#2054 の主題）"
         );
     }
 
