@@ -3800,7 +3800,8 @@ impl FileOperationController {
         let (dest, dest_fs) = match Self::resolve_drop_target(state, target)? {
             ResolvedDrop::PinnedReorder(_) => return Some(DropEffectKind::Move),
             ResolvedDrop::TagAssign(_) => {
-                return (!Self::external_tag_keys(paths).is_empty()).then_some(DropEffectKind::Link);
+                return (!Self::external_tag_keys(paths).is_empty())
+                    .then_some(DropEffectKind::Link);
             }
             ResolvedDrop::Transfer(dest, fs) => (dest, fs),
         };

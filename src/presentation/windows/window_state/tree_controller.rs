@@ -5668,6 +5668,427 @@ mod tests {
         }
     }
 
+    // ---- タグノードへの D&D 付与 (#1770) ------------------------------------
+
+    /// [`tag_drop_state`] が組む状態一式（#1770）。
+    struct TagDropFixture {
+        state: WindowState,
+        store: Arc<crate::application::tag_manager::TagManager>,
+        /// 1 つ目のタグノード（可視行 1）のタグ。
+        red: crate::domain::tag::TagId,
+        /// 2 つ目のタグノード（可視行 2）のタグ。
+        blue: crate::domain::tag::TagId,
+        /// 一覧の選択 index（`MockListView::checked_indices`）。
+        checked: Arc<std::sync::Mutex<Vec<i32>>>,
+    }
+
+    /// 「タグ」節（赤・青の 2 タグ）と実フォルダー `C:\work` を持つツリーに、`C:\work` の
+    /// ファイル 2 件（`a.txt` / `b.txt`）を選択した一覧ペインを組み合わせた状態（#1770）。
+    ///
+    /// 可視行は `0:タグ見出し 1:作業中（赤） 2:あとで読む（青） 3:C:\work`。モックの
+    /// `node_at` は **1 行 = 2 単位**（`y / 2` が表示 index）で座標を読む。
+    ///
+    /// 一覧の選択は `Arc` を返して後から空にできるようにしてある——凍結ソース（#902）が
+    /// 読まれていることは、凍結後に選択を消しても付与が起きることでしか測れない。
+    fn tag_drop_state() -> TagDropFixture {
+        use crate::application::tag_manager::TagManager;
+        use crate::domain::tag::TagColor;
+        use crate::infrastructure::tag_aggregate_filesystem::TAG_ROOT_PATH;
+        use crate::presentation::itemviews::tag_badges::TagState;
+        use crate::tests::mocks::MockListView;
+
+        let (mut state, _fs) = create_test_state();
+
+        let store = Arc::new(TagManager::new());
+        let red = store.create("作業中", TagColor::Red).id;
+        let blue = store.create("あとで読む", TagColor::Blue).id;
+        state.services.cloud_fs.set_tag_manager(store.clone());
+        state.ui.tags = TagState::new(store.clone());
+
+        let roots = install_view(
+            &mut state,
+            vec![
+                section_root(TAG_ROOT_PATH),
+                (
+                    VirtualPath::Physical(PathBuf::from("C:\\work")),
+                    dir_item("C:\\work"),
+                ),
+            ],
+        );
+        // 子は本番と同じ `refresh_tag_section` で作る（`item_map` に `TagQuery` が載る）。
+        state
+            .ui
+            .tree_view_state
+            .view
+            .as_ref()
+            .unwrap()
+            .expand_node(roots[0]);
+        TreeController::refresh_tag_section(&mut state);
+
+        // 一覧ペイン: `C:\work` を開き、`a.txt` / `b.txt` を選択。
+        state.ui.layout_state.last_focused_pane =
+            crate::presentation::windows::window_state::FocusedPane::ListView;
+        let lv = MockListView::new();
+        for name in ["a.txt", "b.txt"] {
+            lv.model_items.lock().unwrap().push(FileItem::new(
+                name.to_string(),
+                PathBuf::from(format!("C:\\work\\{name}")),
+                FileType::File,
+                0,
+                None,
+                0,
+            ));
+        }
+        *lv.item_count.lock().unwrap() = 2;
+        lv.checked_indices.lock().unwrap().extend([0, 1]);
+        let checked = lv.checked_indices.clone();
+        let tab = state.ui.pane_manager.panes[0].active_tab_mut();
+        tab.list_view = Some(Box::new(lv));
+        tab.navigator
+            .set_current_path_for_test(VirtualPath::Physical(PathBuf::from("C:\\work")));
+
+        TagDropFixture {
+            state,
+            store,
+            red,
+            blue,
+            checked,
+        }
+    }
+
+    /// ローカル物理パスの同一性キー（`item_identity_key` の規則＝正規 URL）。
+    fn key_of(path: &str) -> String {
+        VirtualPath::Physical(PathBuf::from(path)).to_canonical_url()
+    }
+
+    /// 一覧の選択をツリーのタグノードへ落とすと、**転送ではなくそのタグの付与**になる（#1770）。
+    ///
+    /// 修飾キー（コピー / 移動 / ショートカット）はどれで来ても付与で、可否カーソルは Link。
+    /// 既に付いている項目へ落としても外れない（トグルではない）。転送が投入されていないことは
+    /// `current_op_label` の番兵が残ることで見る（投入経路は置き直して消費する）。
+    #[test]
+    fn dropping_a_selection_onto_a_tag_node_assigns_the_tag() {
+        use crate::presentation::components::specs::{
+            DropDestination, DropEffectKind, PendingDrop,
+        };
+        use crate::presentation::windows::window_state::{FileOperationController, OpLabel};
+        use windows::Win32::Foundation::HWND;
+
+        const SENTINEL: &str = "not-submitted";
+        // (ドロップ y, 落とす効果, 期待するタグ, 説明)。行 1 = 赤（y=2）/ 行 2 = 青（y=4）。
+        let cases: &[(i32, DropEffectKind, &str, &str)] = &[
+            (2, DropEffectKind::Default, "red", "修飾なし"),
+            (2, DropEffectKind::Copy, "red", "Ctrl（コピー）でも付与"),
+            (2, DropEffectKind::Move, "red", "Shift（移動）でも付与"),
+            (
+                2,
+                DropEffectKind::Link,
+                "red",
+                "Ctrl+Shift（ショートカット）でも付与",
+            ),
+            (
+                4,
+                DropEffectKind::Default,
+                "blue",
+                "2 つ目のタグノードなら 2 つ目のタグ",
+            ),
+        ];
+        for (y, effect, which, why) in cases {
+            let TagDropFixture {
+                mut state,
+                store,
+                red,
+                blue,
+                ..
+            } = tag_drop_state();
+            let expected = if *which == "red" { &red } else { &blue };
+            let view = state.ui.tree_view_state.view.as_ref().unwrap().get_handle();
+            let target = DropDestination::View { view, x: 0, y: *y };
+
+            assert_eq!(
+                FileOperationController::drop_effect_at(&mut state, target, false, false),
+                Some(DropEffectKind::Link),
+                "可否カーソルはリンク: {why}"
+            );
+            assert_eq!(
+                FileOperationController::drop_effect_at(&mut state, target, true, true),
+                Some(DropEffectKind::Link),
+                "修飾キーは可否を変えない: {why}"
+            );
+
+            state.ui.current_op_label = Some(OpLabel::new(SENTINEL.to_string()));
+            for round in 1..=2 {
+                FileOperationController::handle_internal_drop(
+                    &mut state,
+                    HWND::default(),
+                    PendingDrop {
+                        target,
+                        effect: *effect,
+                    },
+                );
+                for name in ["a.txt", "b.txt"] {
+                    assert_eq!(
+                        store.assigned_ids(&key_of(&format!("C:\\work\\{name}"))),
+                        vec![expected.clone()],
+                        "{name} への付与（{round} 回目）: {why}"
+                    );
+                }
+            }
+            assert_eq!(
+                state
+                    .ui
+                    .current_op_label
+                    .as_ref()
+                    .map(|l| l.operation.as_str()),
+                Some(SENTINEL),
+                "転送は投入されない: {why}"
+            );
+        }
+    }
+
+    /// 「タグ」セクションの**見出し**（`tag://`）は宛先にならない（#1770）。どのタグに付けるか
+    /// 決まらないので、カーソルは禁止・落としても何も起きない。
+    #[test]
+    fn the_tag_section_header_is_not_a_drop_target() {
+        use crate::presentation::components::specs::{
+            DropDestination, DropEffectKind, PendingDrop,
+        };
+        use crate::presentation::windows::window_state::FileOperationController;
+        use windows::Win32::Foundation::HWND;
+
+        let TagDropFixture {
+            mut state, store, ..
+        } = tag_drop_state();
+        let view = state.ui.tree_view_state.view.as_ref().unwrap().get_handle();
+        let target = DropDestination::View { view, x: 0, y: 0 };
+
+        assert_eq!(
+            FileOperationController::drop_effect_at(&mut state, target, false, false),
+            None,
+            "見出しは禁止カーソル"
+        );
+        FileOperationController::handle_internal_drop(
+            &mut state,
+            HWND::default(),
+            PendingDrop {
+                target,
+                effect: DropEffectKind::Default,
+            },
+        );
+        assert!(
+            store.assigned_keys().is_empty(),
+            "見出しへ落としても付与は起きない"
+        );
+        assert!(
+            !FileOperationController::drop_assigns_tag(&mut state, target),
+            "右ドラッグの判定でも見出しは付与にならない"
+        );
+    }
+
+    /// `CF_HDROP` のローカルパス（Explorer から／自インスタンス発の OLE ドラッグ）を
+    /// タグノードへ落とすと、パス自身の正規 URL をキーに付与する（#1770）。
+    ///
+    /// **ローカルファイルのドラッグは `handle_internal_drop` を通らない**（#1899 と同じ）。
+    /// 既定構成で最も多い経路はこちらなので、内部 D&D だけ直しても 1 度も通らない。
+    /// 引き受けたら `true`（＝ドラッグ元へ `DROPEFFECT_COPY`）で、出所のファイルは消えない。
+    #[test]
+    fn an_external_drop_onto_a_tag_node_tags_the_local_paths() {
+        use crate::presentation::components::specs::{DropDestination, DropEffectKind};
+        use crate::presentation::windows::window_state::FileOperationController;
+
+        let paths = vec![
+            PathBuf::from("C:\\other\\x.txt"),
+            PathBuf::from("C:\\other\\y.txt"),
+        ];
+        // (ドロップ y, Ctrl, Shift, 引き受けるか, 説明)
+        let cases: &[(i32, bool, bool, bool, &str)] = &[
+            (2, false, false, true, "修飾なしでタグノードへ"),
+            (
+                2,
+                true,
+                true,
+                true,
+                "Ctrl+Shift でも付与（修飾キーは見ない）",
+            ),
+            (0, false, false, false, "見出しは引き受けない"),
+        ];
+        for (y, ctrl, shift, accepted, why) in cases {
+            let TagDropFixture {
+                mut state,
+                store,
+                red,
+                ..
+            } = tag_drop_state();
+            let view = state.ui.tree_view_state.view.as_ref().unwrap().get_handle();
+            let target = DropDestination::View { view, x: 0, y: *y };
+
+            assert_eq!(
+                FileOperationController::external_drop_effect_at(
+                    &mut state, target, *ctrl, *shift, &paths
+                ),
+                accepted.then_some(DropEffectKind::Link),
+                "可否カーソル: {why}"
+            );
+
+            let handled = with_modal_pump(&mut state, |_s, w| unsafe {
+                FileOperationController::handle_external_drop(
+                    w,
+                    paths.clone(),
+                    target,
+                    *ctrl,
+                    *shift,
+                )
+            });
+            assert_eq!(handled, *accepted, "引き受け: {why}");
+            for p in ["C:\\other\\x.txt", "C:\\other\\y.txt"] {
+                let expected: Vec<crate::domain::tag::TagId> = if *accepted {
+                    vec![red.clone()]
+                } else {
+                    Vec::new()
+                };
+                assert_eq!(store.assigned_ids(&key_of(p)), expected, "{p}: {why}");
+            }
+            assert!(
+                state.ui.current_op_label.is_none(),
+                "転送は投入されない: {why}"
+            );
+        }
+    }
+
+    /// スプリング遷移（#902）で凍結したソースがあれば、付与もそれを読む（#1770）。
+    ///
+    /// 遷移後の一覧は作り直されて選択が無いので、生の選択を読むと「カーソルは禁止・落としても
+    /// 何も起きない」になる——転送側が凍結を読んでいるのに付与だけ読まなければ、同じドラッグ
+    /// で宛先がフォルダーかタグかによって成否が変わる。
+    #[test]
+    fn a_frozen_drag_source_is_what_gets_tagged() {
+        use crate::presentation::components::specs::{
+            DropDestination, DropEffectKind, PendingDrop,
+        };
+        use crate::presentation::windows::window_state::FileOperationController;
+        use windows::Win32::Foundation::HWND;
+
+        // (凍結するか, 期待する可否, 付与されるか, 説明)
+        let cases: &[(bool, Option<DropEffectKind>, bool, &str)] = &[
+            (
+                true,
+                Some(DropEffectKind::Link),
+                true,
+                "凍結後に選択が消えても凍結した項目へ付く",
+            ),
+            (false, None, false, "凍結が無く選択も無ければ付ける先が無い"),
+        ];
+        for (freeze, effect, assigned, why) in cases {
+            let TagDropFixture {
+                mut state,
+                store,
+                red,
+                checked,
+                ..
+            } = tag_drop_state();
+            if *freeze {
+                FileOperationController::freeze_drag_source(&mut state);
+            }
+            checked.lock().unwrap().clear();
+            let view = state.ui.tree_view_state.view.as_ref().unwrap().get_handle();
+            let target = DropDestination::View { view, x: 0, y: 2 };
+
+            assert_eq!(
+                FileOperationController::drop_effect_at(&mut state, target, false, false),
+                *effect,
+                "可否カーソル: {why}"
+            );
+            FileOperationController::handle_internal_drop(
+                &mut state,
+                HWND::default(),
+                PendingDrop {
+                    target,
+                    effect: DropEffectKind::Default,
+                },
+            );
+            let expected: Vec<crate::domain::tag::TagId> = if *assigned {
+                vec![red.clone()]
+            } else {
+                Vec::new()
+            };
+            assert_eq!(
+                store.assigned_ids(&key_of("C:\\work\\a.txt")),
+                expected,
+                "付与: {why}"
+            );
+        }
+    }
+
+    /// ごみ箱の中の項目はタグノードへ落とせない（#1770）。元の場所へ戻る前提のもので、
+    /// 今のパスに付けても復元後には残らない（右クリックの「タグ」を出さないのと同じ判定）。
+    ///
+    /// 明示のガードではなく、`Shell` の一覧からは同一性キーが 1 つも導けないことで落ちる
+    /// （`child_location_of` がシェル一覧の配下を `None` にする）。
+    #[test]
+    fn a_drop_from_the_recycle_bin_onto_a_tag_is_refused() {
+        use crate::domain::virtual_path::RECYCLE_BIN_PARSING_NAME;
+        use crate::presentation::components::specs::{
+            DropDestination, DropEffectKind, PendingDrop,
+        };
+        use crate::presentation::windows::window_state::FileOperationController;
+        use windows::Win32::Foundation::HWND;
+
+        let TagDropFixture {
+            mut state, store, ..
+        } = tag_drop_state();
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .navigator
+            .set_current_path_for_test(VirtualPath::Shell(RECYCLE_BIN_PARSING_NAME.to_string()));
+        let view = state.ui.tree_view_state.view.as_ref().unwrap().get_handle();
+        let target = DropDestination::View { view, x: 0, y: 2 };
+
+        assert_eq!(
+            FileOperationController::drop_effect_at(&mut state, target, false, false),
+            None,
+            "ごみ箱の中からは禁止カーソル"
+        );
+        FileOperationController::handle_internal_drop(
+            &mut state,
+            HWND::default(),
+            PendingDrop {
+                target,
+                effect: DropEffectKind::Default,
+            },
+        );
+        assert!(store.assigned_keys().is_empty(), "付与は起きない");
+    }
+
+    /// 右ボタンドラッグのドロップ時メニューを出すかの判定（#1770）。タグノードでは真
+    /// （メニューを出さずそのまま付与）、実フォルダーのノードと見出しでは偽（従来どおり
+    /// コピー / 移動 / ショートカットのメニュー、または禁止）。
+    #[test]
+    fn a_right_drag_onto_a_tag_node_skips_the_menu() {
+        use crate::presentation::components::specs::DropDestination;
+        use crate::presentation::windows::window_state::FileOperationController;
+
+        // (ドロップ y, 期待, 説明)。可視行は `0:見出し 1:作業中 2:あとで読む 3:C:\work`。
+        let cases: &[(i32, bool, &str)] = &[
+            (2, true, "タグノード"),
+            (4, true, "2 つ目のタグノード"),
+            (6, false, "実フォルダーのノード"),
+            (0, false, "タグの見出し"),
+            (99, false, "ノードの無い余白"),
+        ];
+        let TagDropFixture { mut state, .. } = tag_drop_state();
+        let view = state.ui.tree_view_state.view.as_ref().unwrap().get_handle();
+        for (y, expected, why) in cases {
+            assert_eq!(
+                FileOperationController::drop_assigns_tag(
+                    &mut state,
+                    DropDestination::View { view, x: 0, y: *y }
+                ),
+                *expected,
+                "{why}"
+            );
+        }
+    }
+
     /// 外部ドロップの確認（#1484）を断ったら、**ドロップを引き受けなかった**と返す。
     ///
     /// 戻り値は `IDropTarget::Drop` がドラッグ元へ返す `DROPEFFECT` になる（真＝`COPY`＝受理
