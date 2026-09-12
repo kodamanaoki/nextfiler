@@ -1668,12 +1668,12 @@ pub(crate) unsafe fn open_modal_dialog(
             }
             Kind::TransferDestination {
                 is_move,
-                active_index,
+                dest_pane_index,
                 sources,
             } => FileOperationController::open_transfer_destination(
                 hwnd,
                 is_move,
-                active_index,
+                dest_pane_index,
                 sources,
             ),
             Kind::RenameItem {

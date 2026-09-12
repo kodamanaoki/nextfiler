@@ -678,14 +678,17 @@ pub enum ModalDialogKind {
             crate::presentation::windows::window_state::file_operation_controller::TransferConfirmRequest,
         >,
     },
-    /// 1 ペインモードでのコピー / 移動先の入力（ダイアログの投函は #1942）。
+    /// コピー / 移動先の入力（ダイアログの投函は #1942）。
     ///
-    /// 2 ペインなら逆ペインが宛先なのでダイアログは出ない。**門番を通した `sources` を
-    /// そのまま載せる**——ルート・出所 FS・読み取り専用の判定は投函より前で済んでいる。
+    /// 1 ペインでは常に、2 ペインでは設定 `[confirmations] ask_transfer_destination`（#1403）が
+    /// オンのときだけ出る（オフなら逆ペインへ即投入するのでここへは来ない）。**門番を通した
+    /// `sources` をそのまま載せる**——ルート・出所 FS・読み取り専用の判定は投函より前で
+    /// 済んでいる。
     TransferDestination {
         is_move: bool,
-        /// 出所のペイン。宛先 FS の解決はこのペインのナビゲーターが行う。
-        active_index: usize,
+        /// 初期値を採るペイン（1 ペインなら出所のペイン自身、2 ペインなら逆ペイン）。
+        /// 宛先 FS の解決もこのペインのナビゲーターが行う。
+        dest_pane_index: usize,
         sources: Vec<crate::domain::file_system::TransferSource>,
     },
     /// 単一項目の改名（ダイアログの投函は #1942）。
