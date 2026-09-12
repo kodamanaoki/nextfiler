@@ -877,6 +877,37 @@ pub const COMMANDS: &[Command] = &[
         enabled: needs_movable_target,
         checked: None,
     },
+    // 別名でコピー / 移動（#1473）。対象は 1 件だけで、2 件以上は入口（`handle_transfer_as`）が
+    // 断る。`scope` は `copy` と同じ `Any`（ツリーの 1 ノードも対象になる）。メニューバー無し・
+    // 既定キー無し（#1379 以降の方針）。
+    Command {
+        id: menu::IDM_EDIT_COPY_AS,
+        name: "copy-as",
+        name_key: "cmd-edit-copy-as",
+        menu_key: None,
+        glyph: Some(glyph::COPY),
+        accel_key: None,
+        aliases: &["copy-rename"],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::FileOps,
+        enabled: needs_target,
+        checked: None,
+    },
+    Command {
+        id: menu::IDM_EDIT_MOVE_AS,
+        name: "move-as",
+        name_key: "cmd-edit-move-as",
+        menu_key: None,
+        glyph: Some(glyph::MOVE),
+        accel_key: None,
+        aliases: &["move-rename"],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::FileOps,
+        enabled: needs_movable_target,
+        checked: None,
+    },
     Command {
         id: menu::IDM_EDIT_DELETE,
         name: "delete",
@@ -4998,6 +5029,8 @@ mod tests {
             ("move-keep-folders", menu::IDM_EDIT_MOVE_KEEP_FOLDERS),
             ("copy-flatten", menu::IDM_EDIT_COPY_FLATTEN),
             ("move-flatten", menu::IDM_EDIT_MOVE_FLATTEN),
+            ("copy-as", menu::IDM_EDIT_COPY_AS),
+            ("move-as", menu::IDM_EDIT_MOVE_AS),
         ] {
             assert!(
                 palette(query, &tree)

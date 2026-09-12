@@ -1346,8 +1346,9 @@ pub struct TransferSource {
     /// 宛先で名乗る名前（#1479）。`None` ＝ 出所の名前のまま。
     ///
     /// [`is_generatable_name`](crate::domain::file_name::is_generatable_name) を満たす名前で
-    /// なければならない。作るのは [`Self::with_flattened_name`] だけにしてあり、そこで満たさない
-    /// 綴りを落とす（[`rel_dir`](Self::rel_dir) と同じ構え）。**`rel_dir` より条件が厳しい**
+    /// なければならない。作るのは [`Self::with_flattened_name`] と [`Self::with_new_name`]
+    /// （#1473 別名でコピー / 移動）の 2 つだけにしてあり、そこで満たさない綴りを落とす
+    /// （[`rel_dir`](Self::rel_dir) と同じ構え）。**`rel_dir` より条件が厳しい**
     /// ——あちらは既にある名前を宛先の 1 段として指すだけだが、こちらは**新しい名前を作る**ので、
     /// Windows が許さない綴り（`* ? " < > |` 等）を作らない側へ倒す（レビュー P2）。
     pub dest_name: Option<String>,
@@ -1450,6 +1451,18 @@ impl TransferSource {
     pub fn with_dest_name(mut self, dest_name: Option<String>) -> Self {
         self.dest_name = dest_name;
         self
+    }
+
+    /// 利用者が打った**新しい名前**を宛先名として載せる（#1473 別名でコピー / 移動）。
+    ///
+    /// [`is_generatable_name`](crate::domain::file_name::is_generatable_name) を満たさなければ
+    /// `None`——集中複写（[`Self::with_flattened_name`]）が満たさない綴りを「出所の名前のまま」
+    /// へ倒すのに対し、こちらは**利用者が名指しした名前**なので黙って元の名前で運ぶわけには
+    /// いかず、呼び出し側が断って知らせる。検査を 1 か所に置くのは `dest_name` の契約
+    /// （検証済みの名前しか載らない）を守るため。
+    pub fn with_new_name(self, name: &str) -> Option<Self> {
+        crate::domain::file_name::is_generatable_name(name)
+            .then(|| self.with_dest_name(Some(name.to_string())))
     }
 
     /// 配下を降りる指示を載せる（#1984）。`None` なら降りない（従来）。
@@ -2706,6 +2719,29 @@ mod tests {
             descended_flatten_name("img", &["a?b".to_string()], "x.png", '_'),
             None
         );
+    }
+
+    /// 別名でコピー / 移動の名前は生成規則を通ったものだけ `dest_name` に載る（#1473）。
+    ///
+    /// 落ちる条件: `is_generatable_name` を通さずに載せ、Windows が許さない綴り（`*`）・
+    /// 予約デバイス名（`CON`）・末尾ドットが「検証済みの宛先名」としてジョブへ渡る。
+    #[test]
+    fn with_new_name_refuses_ungeneratable_names() {
+        let fs: Arc<dyn FileSystem> = Arc::new(crate::tests::mocks::MockFileSystem::new(vec![]));
+        let source = || {
+            TransferSource::all_from(vec![PathBuf::from("C:\\src\\a.txt")], vec![], &fs)
+                .pop()
+                .expect("1 件")
+        };
+        let renamed = source().with_new_name("b.txt").expect("普通の名前は通る");
+        assert_eq!(renamed.dest_name.as_deref(), Some("b.txt"));
+        assert_eq!(renamed.name, "a.txt", "表示名は出所のまま");
+        for bad in ["a*b.txt", "CON", "a.", "a ", "", "..", "x/y"] {
+            assert!(
+                source().with_new_name(bad).is_none(),
+                "{bad:?} は宛先名にできない"
+            );
+        }
     }
 
     #[test]

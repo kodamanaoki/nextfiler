@@ -257,6 +257,8 @@ error-transfer-into-view = 検索結果やタグの一覧へはコピー/移動�
 error-root-not-transferable = ドライブやクラウドサービスのルートはコピーまたは移動できません
 error-root-not-deletable = ドライブやクラウドサービスのルートは削除できません
 error-source-fs-unavailable = 転送元の場所を開けませんでした。接続やサインインの状態を確認してください
+# 別名でコピー / 移動（#1473）は 1 件だけを対象にする。複数のワイルドカード変換は第 2 段階。
+error-transfer-as-single-only = 別名でコピー / 移動は 1 件だけ選んで実行してください
 
 # コピー / 移動の実行前確認（#1484）。既定では出ず、設定で有効にしたときだけ出る。
 confirm-transfer-copy-title = コピーの確認
@@ -281,6 +283,8 @@ cmd-edit-copy-keep-folders = 階層を保ってコピー
 cmd-edit-move-keep-folders = 階層を保って移動
 cmd-edit-copy-flatten = 階層を畳んでコピー
 cmd-edit-move-flatten = 階層を畳んで移動
+cmd-edit-copy-as = 別名でコピー
+cmd-edit-move-as = 別名で移動
 cmd-clipboard-copy = クリップボードにコピー
 cmd-clipboard-cut = クリップボードに切り取り
 cmd-copy-path = フルパスのコピー
@@ -701,6 +705,8 @@ op-transfer-conflict-overwrite = 上書き
 op-transfer-conflict-skip = スキップ
 op-transfer-conflict-keep-both = 両方残す
 op-transfer-conflict-newer = 新しい方を残す
+# 別名でコピー / 移動（#1473）で宛先入力ダイアログに並ぶ「名前」の行。
+op-transfer-as-name-label = 名前
 
 # 暗号化書庫のパスワード入力（#1397）
 archive-password-title = パスワードの入力

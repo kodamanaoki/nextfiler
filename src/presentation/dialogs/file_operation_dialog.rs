@@ -125,6 +125,21 @@ pub struct CompressChoice {
     pub separate: bool,
 }
 
+/// コピー / 移動の宛先入力ダイアログで確定した内容（#2017 の衝突方針 + #1473 の名前）。
+///
+/// 組で返していたのを名前付きにしたのは [`CompressChoice`] と同じ理由（3 つめが何かを
+/// 呼び出し側から読めるように）。**どれも「画面に出ていた値」**で、名前の検証や空の扱いは
+/// 呼び出し側（`renamed_sources`）が行う。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransferDestChoice {
+    /// 入力された宛先。
+    pub dest: String,
+    /// 「衝突時」コンボで選ばれていた方針（`None`＝確認する）。
+    pub policy: Option<UnattendedPolicy>,
+    /// 名前欄の文字列。行が無いダイアログ（素の `C` / `M`）では `None`。行があれば空でも `Some`。
+    pub new_name: Option<String>,
+}
+
 /// 任意行の本体コントロールの見た目。**レイアウトが知る必要のあることだけ**をここに出す。
 ///
 /// 行を足すたびにレイアウト計算へ分岐が増えないよう、位置と幅は共通のままにして、
@@ -134,8 +149,8 @@ pub struct CompressChoice {
 enum ExtraShape {
     /// COMBOBOX。`editable` が真なら `CBS_DROPDOWN`（候補以外も手で打てる）。
     Combo { editable: bool },
-    /// 伏せ字の EDIT（#1650）。
-    PasswordEdit,
+    /// 単一行の EDIT。`password` が真なら伏せ字（#1650）、偽なら素の入力欄（#1473 の名前行）。
+    Edit { password: bool },
     /// チェックボックス（#1412）。**文字は自分で描く**ので左のラベル列を使わず、行の幅を
     /// まるごと使う（`BS_AUTOCHECKBOX` は `needs_own_label` が偽＝ボタン自身がテキストを持つ、
     /// [`dialog_theme`](crate::presentation::dialogs::dialog_theme) の規約）。
@@ -147,7 +162,7 @@ impl ExtraShape {
     const fn create_h(&self) -> i32 {
         match self {
             Self::Combo { .. } => EXTRA_COMBO_DROPPED_H,
-            Self::PasswordEdit | Self::Checkbox => EXTRA_CONTROL_H,
+            Self::Edit { .. } | Self::Checkbox => EXTRA_CONTROL_H,
         }
     }
 
@@ -155,7 +170,7 @@ impl ExtraShape {
     /// ラベル列ぶんまで左へ広がる。
     const fn has_label(&self) -> bool {
         match self {
-            Self::Combo { .. } | Self::PasswordEdit => true,
+            Self::Combo { .. } | Self::Edit { .. } => true,
             Self::Checkbox => false,
         }
     }
@@ -227,6 +242,14 @@ enum ExtraRowKind {
     /// この行を持たせるのはコピー / 移動の宛先入力（`show_transfer_dest`）だけ。Shift+Enter の
     /// 意味づけは持たない。
     ConflictPolicy(Option<UnattendedPolicy>),
+    /// 宛先で名乗る名前（#1473 別名でコピー / 移動）。初期値は出所の項目名。
+    ///
+    /// この行を持たせるのは `copy-as` / `move-as` から開いた宛先入力（`show_transfer_dest` に
+    /// `rename_from` が渡ったとき）だけで、素の `C` / `M` のダイアログには出ない。空のまま・
+    /// 出所と同じ名前で確定したときの扱い（素のコピー / 移動へ倒す）と、名前の検証
+    /// （`is_generatable_name`）は呼び出し側が行う——ここが返すのは打たれた文字列そのもの。
+    /// Shift+Enter の意味づけは持たない。
+    DestName(String),
 }
 
 impl ExtraRowKind {
@@ -243,6 +266,7 @@ impl ExtraRowKind {
             Self::EnterCreatedDir(_) => "op-create-dir-enter-created",
             Self::SeparateArchives(_) => "op-compress-separate",
             Self::ConflictPolicy(_) => "op-transfer-conflict-label",
+            Self::DestName(_) => "op-transfer-as-name-label",
         }
     }
 
@@ -253,7 +277,8 @@ impl ExtraRowKind {
                 ExtraShape::Combo { editable: false }
             }
             Self::Size { .. } => ExtraShape::Combo { editable: true },
-            Self::Password(_) => ExtraShape::PasswordEdit,
+            Self::Password(_) => ExtraShape::Edit { password: true },
+            Self::DestName(_) => ExtraShape::Edit { password: false },
             Self::MoveSelection(_)
             | Self::SkipSingleRoot(_)
             | Self::EnterCreatedDir(_)
@@ -282,6 +307,7 @@ impl ExtraRowKind {
                 .map(|choice| conflict_choice_label(*choice))
                 .collect(),
             Self::Password(_)
+            | Self::DestName(_)
             | Self::MoveSelection(_)
             | Self::SkipSingleRoot(_)
             | Self::EnterCreatedDir(_)
@@ -299,6 +325,7 @@ impl ExtraRowKind {
             }
             Self::Size { .. }
             | Self::Password(_)
+            | Self::DestName(_)
             | Self::MoveSelection(_)
             | Self::SkipSingleRoot(_)
             | Self::EnterCreatedDir(_)
@@ -317,7 +344,7 @@ impl ExtraRowKind {
             | Self::SeparateArchives(_)
             | Self::ConflictPolicy(_) => None,
             Self::Size { text, .. } => Some(text),
-            Self::Password(text) => Some(text),
+            Self::Password(text) | Self::DestName(text) => Some(text),
         }
     }
 
@@ -332,6 +359,7 @@ impl ExtraRowKind {
             | Self::Level { .. }
             | Self::Size { .. }
             | Self::Password(_)
+            | Self::DestName(_)
             | Self::ConflictPolicy(_) => None,
         }
     }
@@ -362,7 +390,9 @@ impl ExtraRowKind {
             }
             // 編集欄を持つ種別は、候補を選んでも手で打っても文字列が最新の値。
             Self::Size { text, .. } => *text = DialogState::get_edit_text(control),
-            Self::Password(text) => *text = DialogState::get_edit_text(control),
+            Self::Password(text) | Self::DestName(text) => {
+                *text = DialogState::get_edit_text(control)
+            }
             Self::MoveSelection(checked)
             | Self::SkipSingleRoot(checked)
             | Self::EnterCreatedDir(checked)
@@ -405,6 +435,17 @@ fn move_selection_row<'a>(kinds: impl IntoIterator<Item = &'a ExtraRowKind>) -> 
     kinds
         .into_iter()
         .position(|kind| matches!(kind, ExtraRowKind::MoveSelection(_)))
+}
+
+/// 開いた時点でフォーカスを置く任意行の位置（#1473）。持たないダイアログでは `None`＝入力欄。
+///
+/// 名前の行だけがこれに当たる。宛先の入力欄より下に並ぶ行へ先にフォーカスを置くのは、
+/// 別名でコピー / 移動では**宛先は反対ペインのままで名前だけ変える**のが典型だから。
+/// 引き当てを述語にしてあるのは [`move_selection_row`] と同じ理由（位置を決め打ちしない）。
+fn initial_focus_row<'a>(kinds: impl IntoIterator<Item = &'a ExtraRowKind>) -> Option<usize> {
+    kinds
+        .into_iter()
+        .position(|kind| matches!(kind, ExtraRowKind::DestName(_)))
 }
 
 /// 新規フォルダー作成ダイアログが載せる任意行（#1412 の移動 / #1483 の進入）。
@@ -479,7 +520,8 @@ fn compress_choice(name: String, extra: Vec<ExtraRowKind>) -> CompressChoice {
             | ExtraRowKind::MoveSelection(_)
             | ExtraRowKind::SkipSingleRoot(_)
             | ExtraRowKind::EnterCreatedDir(_)
-            | ExtraRowKind::ConflictPolicy(_) => {}
+            | ExtraRowKind::ConflictPolicy(_)
+            | ExtraRowKind::DestName(_) => {}
         }
     }
     // 行が消える経路は無いが、既定（ZIP / 標準）へ倒して型で穴を塞いでおく。
@@ -506,11 +548,32 @@ fn enter_created_dir_value(kinds: &[ExtraRowKind]) -> bool {
         .any(|kind| matches!(kind, ExtraRowKind::EnterCreatedDir(true)))
 }
 
-/// コピー / 移動の宛先入力ダイアログが載せる任意行（#2017）。
+/// コピー / 移動の宛先入力ダイアログが載せる任意行（#2017 / #1473）。
 ///
-/// 組み立てと読み取り（[`conflict_policy_value`]）を隣に置く（[`compress_rows`] と同じ理由）。
-fn transfer_dest_rows(initial: Option<UnattendedPolicy>) -> Vec<ExtraRowKind> {
-    vec![ExtraRowKind::ConflictPolicy(initial)]
+/// 並びは「名前（別名でコピー / 移動のときだけ）→ 衝突時」。名前の行は `rename_from` が
+/// あるときだけ出す——素の `C` / `M` に名前欄が出ると、打ち間違いで意図しない改名が起きる
+/// 余地ができる。組み立てと読み取り（[`conflict_policy_value`] / [`dest_name_value`]）を
+/// 隣に置く（[`compress_rows`] と同じ理由）。
+fn transfer_dest_rows(
+    initial: Option<UnattendedPolicy>,
+    rename_from: Option<&str>,
+) -> Vec<ExtraRowKind> {
+    let mut rows = Vec::with_capacity(2);
+    if let Some(name) = rename_from {
+        rows.push(ExtraRowKind::DestName(name.to_string()));
+    }
+    rows.push(ExtraRowKind::ConflictPolicy(initial));
+    rows
+}
+
+/// 任意行の確定値から「宛先で名乗る名前」を取り出す（[`transfer_dest_rows`] の対、#1473）。
+/// 行が無ければ `None`。**行があれば空文字列でも `Some`**——空をどう扱うかは呼び出し側の規則
+/// （出所の名前のまま）で、ここで `None` へ畳むと「行が無かった」と区別できなくなる。
+fn dest_name_value(kinds: &[ExtraRowKind]) -> Option<String> {
+    kinds.iter().find_map(|kind| match kind {
+        ExtraRowKind::DestName(name) => Some(name.clone()),
+        _ => None,
+    })
 }
 
 /// 任意行の確定値から「この転送の衝突方針」を取り出す（[`transfer_dest_rows`] の対）。
@@ -843,18 +906,19 @@ impl DialogState {
                     .style(WS_CHILD | WS_VISIBLE | WS_VSCROLL | WINDOW_STYLE(combo_kind as u32))
             }
             // `ES_AUTOHSCROLL` が無いと単一行 EDIT は表示幅の右端でキー入力を捨てる（#985）。
-            // パスワードは表示幅より長くなりうるため必須。
-            ExtraShape::PasswordEdit => builder
-                .class(windows::core::w!("EDIT"))
-                .ex_style(WINDOW_EX_STYLE(WS_EX_CLIENTEDGE.0))
-                .style(
-                    WS_CHILD
-                        | WS_VISIBLE
-                        | WINDOW_STYLE(ES_PASSWORD as u32)
-                        | WINDOW_STYLE(
-                            windows::Win32::UI::WindowsAndMessaging::ES_AUTOHSCROLL as u32,
-                        ),
-                ),
+            // パスワードも名前も表示幅より長くなりうるため必須。
+            ExtraShape::Edit { password } => {
+                let mut style = WS_CHILD
+                    | WS_VISIBLE
+                    | WINDOW_STYLE(windows::Win32::UI::WindowsAndMessaging::ES_AUTOHSCROLL as u32);
+                if *password {
+                    style |= WINDOW_STYLE(ES_PASSWORD as u32);
+                }
+                builder
+                    .class(windows::core::w!("EDIT"))
+                    .ex_style(WINDOW_EX_STYLE(WS_EX_CLIENTEDGE.0))
+                    .style(style)
+            }
             // 文字はボタン自身が持つ（左のラベルは作らない）。`WS_TABSTOP` はクラス由来で
             // 付く（#1682）ので、ここでは指定しない。
             ExtraShape::Checkbox => builder
@@ -1174,7 +1238,17 @@ impl DialogHandler for DialogState {
         unsafe {
             let _ = SetWindowTextW(edit_handle, PCWSTR(text_wide.as_ptr()));
             let _ = SendMessageW(edit_handle, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
-            let _ = SetFocus(Some(edit_handle));
+        }
+        // 初期フォーカスは名前の行があればそちら（#1473。利用者が変えたいのは名前のほう）、
+        // 無ければ従来どおり入力欄。どちらも全選択にしておき、打ち始めれば置き換わる。
+        let focus_target = initial_focus_row(self.extra_rows.iter().map(|r| &r.kind))
+            .map(|index| self.extra_rows[index].control)
+            .unwrap_or(edit_handle);
+        unsafe {
+            if focus_target != edit_handle {
+                let _ = SendMessageW(focus_target, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
+            }
+            let _ = SetFocus(Some(focus_target));
         }
         // 新規フォルダー作成は初期値が空なので、開いた時点で OK は無効から始まる（#1871）。
         self.sync_ok_enabled(window);
@@ -1562,24 +1636,34 @@ impl FileOperationDialog {
     ///
     /// `show_input_dialog`（複製名・展開先など）と別の入口にしてあるのは `show_create_dir` と
     /// 同じ理由で、この行を**この用途にだけ**載せるため。
+    ///
+    /// `rename_from` があれば「名前」の行（#1473 別名でコピー / 移動）が衝突時コンボの上に
+    /// 並び、初期値はその出所名、**初期フォーカスもその行**（利用者が変えたいのは名前のほう
+    /// で、宛先は反対ペインのままが多い）。戻り値の `new_name` は確定時の名前欄の文字列で、
+    /// 行が無ければ `None`。空や出所と同じ名前をどう扱うかは呼び出し側の規則。
     pub fn show_transfer_dest(
         &self,
         title: &str,
         initial_path: &str,
         initial_policy: Option<UnattendedPolicy>,
+        rename_from: Option<&str>,
         history: Vec<String>,
         h_font: HFONT,
-    ) -> anyhow::Result<Option<(String, Option<UnattendedPolicy>)>> {
+    ) -> anyhow::Result<Option<TransferDestChoice>> {
         Ok(self
             .show_inner(
                 title,
                 initial_path,
                 history,
                 h_font,
-                transfer_dest_rows(initial_policy),
+                transfer_dest_rows(initial_policy, rename_from),
                 false,
             )?
-            .map(|(path, extra)| (path, conflict_policy_value(&extra))))
+            .map(|(dest, extra)| TransferDestChoice {
+                dest,
+                policy: conflict_policy_value(&extra),
+                new_name: dest_name_value(&extra),
+            }))
     }
 
     fn show_inner(
@@ -1800,7 +1884,10 @@ mod tests {
         assert_eq!(level.initial_check(), None);
 
         let password = ExtraRowKind::Password("hunter2".to_string());
-        assert!(matches!(password.shape(), ExtraShape::PasswordEdit));
+        assert!(matches!(
+            password.shape(),
+            ExtraShape::Edit { password: true }
+        ));
         assert_eq!(password.initial_text(), Some("hunter2"));
         assert_eq!(password.initial_index(), None);
         assert!(password.items().is_empty());
@@ -2020,7 +2107,7 @@ mod tests {
     /// 作ると、設定ダイアログの「無人モード」コンボと選択肢の対応がずれる。
     #[test]
     fn the_transfer_dest_dialog_stacks_the_conflict_row() {
-        let rows = transfer_dest_rows(Some(UnattendedPolicy::KeepNewer));
+        let rows = transfer_dest_rows(Some(UnattendedPolicy::KeepNewer), None);
         assert_eq!(rows.len(), 1);
         assert!(matches!(
             rows[0],
@@ -2038,7 +2125,7 @@ mod tests {
                 .position(|c| *c == Some(UnattendedPolicy::KeepNewer))
         );
         assert_eq!(
-            transfer_dest_rows(None)[0].initial_index(),
+            transfer_dest_rows(None, None)[0].initial_index(),
             Some(0),
             "「確認する」は CHOICES の先頭"
         );
@@ -2076,7 +2163,10 @@ mod tests {
     /// 宛先入力ダイアログの Shift+Enter が別物へ化けてはいけない。
     #[test]
     fn the_conflict_row_does_not_claim_shift_enter() {
-        assert_eq!(move_selection_row(transfer_dest_rows(None).iter()), None);
+        assert_eq!(
+            move_selection_row(transfer_dest_rows(None, None).iter()),
+            None
+        );
     }
 
     /// 個別圧縮のチェックは Shift+Enter の意味づけを持たない（#1478）。
@@ -2110,7 +2200,8 @@ mod tests {
     #[test]
     fn only_the_checkbox_row_spans_the_label_column() {
         assert!(ExtraShape::Combo { editable: false }.has_label());
-        assert!(ExtraShape::PasswordEdit.has_label());
+        assert!(ExtraShape::Edit { password: true }.has_label());
+        assert!(ExtraShape::Edit { password: false }.has_label());
         assert!(!ExtraShape::Checkbox.has_label());
 
         for dpi in [96, 144] {
@@ -2120,9 +2211,18 @@ mod tests {
             assert_eq!(cx, s(DIALOG_MARGIN_X));
             assert_eq!(cw, s(DIALOG_WIDTH) - s(DIALOG_MARGIN_X) - cx);
 
-            let (px, _, _, _) =
-                DialogState::extra_control_rect(0, &ExtraShape::PasswordEdit, dpi as u32);
+            let (px, _, _, _) = DialogState::extra_control_rect(
+                0,
+                &ExtraShape::Edit { password: true },
+                dpi as u32,
+            );
             assert!(px > cx, "ラベルを持つ行はラベル列のぶん右から始まる");
+            let (nx, _, _, _) = DialogState::extra_control_rect(
+                0,
+                &ExtraShape::Edit { password: false },
+                dpi as u32,
+            );
+            assert_eq!(nx, px, "名前の行は伏せ字かどうかに関わらず同じ矩形");
         }
     }
 
@@ -2170,6 +2270,77 @@ mod tests {
             ExtraShape::Combo { editable: true }.create_h(),
             EXTRA_COMBO_DROPPED_H
         );
-        assert_eq!(ExtraShape::PasswordEdit.create_h(), EXTRA_CONTROL_H);
+        assert_eq!(
+            ExtraShape::Edit { password: true }.create_h(),
+            EXTRA_CONTROL_H
+        );
+        assert_eq!(
+            ExtraShape::Edit { password: false }.create_h(),
+            EXTRA_CONTROL_H
+        );
+    }
+
+    /// 名前の行は `rename_from` があるときだけ、衝突時コンボの上に並ぶ（#1473）。
+    ///
+    /// 落ちる条件: `None` で名前の行が出る（素の `C` / `M` に名前欄が漏れ、打ち間違いで改名が
+    /// 起きる余地ができる）、または `Some` で並びが「名前 → 衝突時」でない（`400+index` の id を
+    /// 前提にした実機の観測と、初期フォーカスの行がずれる）。
+    #[test]
+    fn transfer_dest_rows_add_the_name_row_only_when_renaming() {
+        let plain = transfer_dest_rows(Some(UnattendedPolicy::Skip), None);
+        assert_eq!(plain.len(), 1);
+        assert!(matches!(
+            plain[0],
+            ExtraRowKind::ConflictPolicy(Some(UnattendedPolicy::Skip))
+        ));
+        assert_eq!(
+            initial_focus_row(&plain),
+            None,
+            "名前の行が無ければ入力欄へ"
+        );
+
+        let renaming = transfer_dest_rows(None, Some("a.txt"));
+        assert_eq!(renaming.len(), 2);
+        assert!(matches!(&renaming[0], ExtraRowKind::DestName(name) if name == "a.txt"));
+        assert!(matches!(renaming[1], ExtraRowKind::ConflictPolicy(None)));
+        assert_eq!(
+            initial_focus_row(&renaming),
+            Some(0),
+            "初期フォーカスは名前の行"
+        );
+
+        let name = ExtraRowKind::DestName("a.txt".to_string());
+        assert!(matches!(name.shape(), ExtraShape::Edit { password: false }));
+        assert_eq!(name.initial_text(), Some("a.txt"));
+        assert_eq!(name.initial_index(), None);
+        assert_eq!(name.initial_check(), None);
+        assert!(name.items().is_empty());
+        assert_eq!(name.text_key(), "op-transfer-as-name-label");
+    }
+
+    /// 名前欄の確定値は、行が無ければ `None`、行があれば空でも `Some`（#1473）。
+    ///
+    /// 落ちる条件: 行が無いのに `Some` を返す、または空文字列を `None` へ畳む（呼び出し側が
+    /// 「行が無かった」と「空にされた」を区別できなくなる）。
+    #[test]
+    fn dest_name_value_is_none_without_the_row() {
+        assert_eq!(dest_name_value(&transfer_dest_rows(None, None)), None);
+        assert_eq!(dest_name_value(&[]), None);
+        assert_eq!(
+            dest_name_value(&transfer_dest_rows(None, Some("a.txt"))),
+            Some("a.txt".to_string())
+        );
+        assert_eq!(
+            dest_name_value(&[ExtraRowKind::DestName(String::new())]),
+            Some(String::new())
+        );
+        assert_eq!(
+            conflict_policy_value(&transfer_dest_rows(
+                Some(UnattendedPolicy::KeepBoth),
+                Some("a")
+            )),
+            Some(UnattendedPolicy::KeepBoth),
+            "名前の行が前に並んでも衝突時の値は引ける"
+        );
     }
 }

@@ -259,6 +259,8 @@ error-transfer-into-view = Cannot copy or move items into search results or tag 
 error-root-not-transferable = Drives and cloud service roots cannot be copied or moved
 error-root-not-deletable = Drives and cloud service roots cannot be deleted
 error-source-fs-unavailable = Could not open the source location. Check the connection or sign-in state
+# Copy As / Move As (#1473) take exactly one item. Wildcard renaming of several items is a later stage.
+error-transfer-as-single-only = Copy As / Move As work on exactly one selected item
 
 # Confirmation shown before a copy / move runs (#1484). Off by default; only appears when turned on.
 confirm-transfer-copy-title = Confirm copy
@@ -284,6 +286,8 @@ cmd-edit-copy-keep-folders = Copy Keeping Folders
 cmd-edit-move-keep-folders = Move Keeping Folders
 cmd-edit-copy-flatten = Copy Flattening Folders
 cmd-edit-move-flatten = Move Flattening Folders
+cmd-edit-copy-as = Copy As
+cmd-edit-move-as = Move As
 cmd-clipboard-copy = Copy to Clipboard
 cmd-clipboard-cut = Cut to Clipboard
 cmd-copy-path = Copy Full Path
@@ -704,6 +708,8 @@ op-transfer-conflict-overwrite = Overwrite
 op-transfer-conflict-skip = Skip
 op-transfer-conflict-keep-both = Keep both
 op-transfer-conflict-newer = Keep the newer one
+# "Name" row in the destination dialog opened by Copy As / Move As (#1473).
+op-transfer-as-name-label = Name
 
 # Password prompt for encrypted archives (#1397)
 archive-password-title = Enter Password
