@@ -23,12 +23,13 @@
 //!   頭に残るので、`img/a/x.png` と `doc/a/x.png` を同時にマークしても衝突しない。
 //! - **サブフォルダー自身は項目にしない。** 集めるのはファイルなので、空のフォルダーは
 //!   宛先に現れない。
-//! - **空になった出所フォルダーは消さない。** [`WritableFileSystem`] に「空のときだけ消す」
-//!   原語が無く、`delete_items` は空でなくても消す。ローカルのシェル経路にある
-//!   `remove_emptied_sources` は `std::fs::remove_dir`（＝空でなければ必ず失敗する）に
-//!   乗っているから成立している仕掛けで、FS 非依存の層へはそのまま持って来られない。
-//!   残しても失うものは無く、消すと（列挙が返さなかった子・スキップされた子が居たときに）
-//!   失う。安全側へ倒す。
+//! - **空になった出所フォルダーは、移動では消す（#2029）。** 原語は
+//!   [`WritableFileSystem::remove_empty_dir`]（空でなければ失敗する。持たない FS は既定で
+//!   何もしない）。開いたフォルダーを [`OpenedSource`] として持ち帰り、`MoveJob` が運び終えた
+//!   あとに深い順で試す。空でない（列挙が返さなかった子・スキップした子・運べなかった子が
+//!   残っている）フォルダーは原語が失敗するので残る。列挙に失敗したフォルダーと reparse point
+//!   の起点は対象にしない。copy では出所が残るのが正しいので呼ばない。Undo は
+//!   `ensure_dest_subdir` が中間フォルダーを作り直すので影響を受けない。
 //! - **降下した move も可逆**（#2030 / #2033）。判断は投入側から記録側へ移った——投入側は降下の
 //!   有無に関わらず `selection_src_parent` をそのまま渡し、記録側（`build_transfer_record` /
 //!   `build_partial_transfer_record`）が `PendingTransfer::descended` を見て、`TransferUndoInfo`
@@ -49,20 +50,37 @@
 
 use crate::domain::error::AppError;
 use crate::domain::file_system::{
-    ByteProgressScope, DescendOrigin, DescendedPlacement, FailureDetail, FileType, ProgressInfo,
-    TransferSource, UnfinishedItem, UnfinishedKind, VecSink, descended_flatten_name,
+    ByteProgressScope, DescendOrigin, DescendedPlacement, EmptyDirRemoval, FailureDetail, FileType,
+    ProgressInfo, TransferSource, UnfinishedItem, UnfinishedKind, VecSink, descended_flatten_name,
 };
+use std::cmp::Reverse;
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// [`expand_descended`] の結果（#2033）。
+/// [`expand_descended`] の結果（#2033 / #2029）。
 pub(super) struct DescendExpansion {
     /// 展開後の項目列（従来の戻り値そのもの）。
     pub items: Vec<TransferSource>,
     /// 項目ごとの配置。**キーは出所パス**（[`TransferSource::path`] ＝ 実績
     /// `TransferUndoInfo::items` の `src` と同じ値）。降下の指示が 1 つも無ければ空。
     pub placements: HashMap<PathBuf, DescendedPlacement>,
+    /// 降下で開いた出所フォルダー（#2029）。移動が運び終えたあとに深い順で消しに行く材料。
+    /// 降下の指示が無ければ空。
+    pub opened: Vec<OpenedSource>,
+}
+
+/// 降下で開いた出所フォルダー（#2029）。
+///
+/// `depth` は起点＝0、サブフォルダーは `sub_dirs.len()`（そのフォルダーへ辿り着くまでに
+/// 通過したサブフォルダーの数）。深さを持つのは
+/// [`remove_emptied_sources`] が深い順に消すため——`path.components().count()` で比べられるのは
+/// パス型 FS だけで、フラット id の FS（Google Drive / Box）では 1 セグメントしか無い。
+pub(super) struct OpenedSource {
+    pub fs: Arc<dyn crate::domain::FileSystem>,
+    pub path: PathBuf,
+    pub depth: usize,
 }
 
 /// 出所での居場所を組む（#2033）。**導けないときは `None`** で、記録側はそれを見て転送ごと
@@ -161,11 +179,13 @@ pub(super) fn expand_descended(
         return Ok(DescendExpansion {
             items: items.to_vec(),
             placements: HashMap::new(),
+            opened: Vec::new(),
         });
     }
 
     let mut expanded: Vec<TransferSource> = Vec::with_capacity(items.len());
     let mut placements: HashMap<PathBuf, DescendedPlacement> = HashMap::new();
+    let mut opened: Vec<OpenedSource> = Vec::new();
     let mut found = 0usize;
 
     for item in items {
@@ -220,6 +240,11 @@ pub(super) fn expand_descended(
             continue;
         }
 
+        // 起点が reparse point なら、配下のファイルは降りて運ぶが（`copy_one_item` の
+        // `top_src` と同じ規約）、後始末（#2029）の対象にはしない——`remove_dir` はジャンクションを
+        // リンク先が空でなくても消してしまう。
+        let origin_is_reparse = entry.is_reparse_point();
+
         // 畳んだ名前の頭。一覧が所在を載せていれば #1479 が畳んだ名前（`src_img`）、
         // 載せていなければ**FS が返した実名**——`TransferSource::name` は進捗ダイアログ用の
         // 表示名で、フラット id の FS では実名と一致する保証が無い（#467）。
@@ -261,6 +286,16 @@ pub(super) fn expand_descended(
                     continue;
                 }
             };
+            // 開いたフォルダー（#2029）。起点（`sub_dirs` が空）が reparse point のときだけ除く
+            // ——列挙に失敗したフォルダーはこの match で既に `continue` しているので、ここに
+            // 来る時点で「列挙に成功したフォルダー」に絞れている。
+            if !(sub_dirs.is_empty() && origin_is_reparse) {
+                opened.push(OpenedSource {
+                    fs: item.fs.clone(),
+                    path: dir,
+                    depth: sub_dirs.len(),
+                });
+            }
             for child in children {
                 if cancellation_token.load(Ordering::Relaxed) {
                     return Err(AppError::OperationCancelled);
@@ -328,7 +363,47 @@ pub(super) fn expand_descended(
     Ok(DescendExpansion {
         items: expanded,
         placements,
+        opened,
     })
+}
+
+/// 開いた出所フォルダーの後始末（#2029）。
+///
+/// `remove_dir_all` 相当は使わない——1 件ずつ [`WritableFileSystem::remove_empty_dir`]（空でなければ
+/// 失敗する）を呼ぶ。**深い順に試す**のは、親を先に試すとまだ子フォルダーが残っていて必ず
+/// 失敗するため。ローカルのシェル経路にある前例
+/// `local_filesystem::transfer::remove_emptied_sources` と同じ規約——空でないフォルダーは削除
+/// そのものが失敗する原語に乗る。
+///
+/// **`Err` で止めない**。空でないための失敗は正しい振る舞いで、警告にはしない（`log::debug!`）。
+pub(super) fn remove_emptied_sources(
+    mut opened: Vec<OpenedSource>,
+    cancellation_token: &AtomicBool,
+) {
+    opened.sort_by_key(|o| Reverse(o.depth));
+    for o in opened {
+        if cancellation_token.load(Ordering::Relaxed) {
+            return;
+        }
+        let Some(w) = o.fs.as_writable() else {
+            log::debug!(
+                "出所 FS は書き込み能力を持たないため空フォルダーの後始末をしない: {:?}",
+                o.path
+            );
+            continue;
+        };
+        match w.remove_empty_dir(&o.path) {
+            Ok(EmptyDirRemoval::Removed) => {
+                log::info!("空になった出所フォルダーを削除: {:?}", o.path);
+            }
+            Ok(EmptyDirRemoval::Unsupported) => {
+                log::debug!("この FS は空フォルダー削除の原語を持たない: {:?}", o.path);
+            }
+            Err(e) => {
+                log::debug!("出所フォルダーは空でないため残す: {:?} ({e})", o.path);
+            }
+        }
+    }
 }
 
 /// 降りなかった項目の [`UnfinishedItem::rel_dir`] に入れる**畳み済み接頭辞の列**（#1984）。

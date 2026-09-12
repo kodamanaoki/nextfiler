@@ -1481,6 +1481,9 @@ impl<P: GraphProvider> WritableFileSystem for GraphFileSystem<P> {
     // `supports_permanent_delete` は既定の false のまま。OneDrive / SharePoint の
     // `DELETE driveItem` は recycle bin 行きで復元可能なため、恒久削除としては使えない
     // （恒久削除には `POST .../permanentDelete` が別途要る）。UI 側は通常削除へ倒す（#862）。
+    //
+    // `remove_empty_dir`（#2029）も実装しない。`DELETE driveItem` は配下ごと消すので
+    // 「空でなければ失敗する」を満たせない。
     fn delete_items(
         &self,
         paths: &[PathBuf],

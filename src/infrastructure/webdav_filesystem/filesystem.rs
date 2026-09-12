@@ -531,6 +531,8 @@ impl WritableFileSystem for WebDavFileSystem {
         true
     }
 
+    // `remove_empty_dir`（#2029）は実装しない。RFC 4918 の `DELETE` はコレクションごと消すので
+    // 「空でなければ失敗する」を満たせない。
     fn delete_items(
         &self,
         paths: &[PathBuf],

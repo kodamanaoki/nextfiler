@@ -19,7 +19,7 @@ use crate::domain::connection_profile::ConnectionProfile;
 use crate::domain::connection_provider::{ConnectionProvider, SessionLease};
 use crate::domain::credential::Credential;
 use crate::domain::error::AppError;
-use crate::domain::file_system::{FileItem, FileType, TimestampSupport};
+use crate::domain::file_system::{EmptyDirRemoval, FileItem, FileType, TimestampSupport};
 use crate::infrastructure::cert_tofu::{CapturedCert, CertMode, TrustedCertsStore};
 use crate::infrastructure::fs_boundary::debug_assert_server_path;
 use crate::infrastructure::ftp_filesystem::session::{
@@ -241,6 +241,20 @@ impl ConnectionProvider for FtpProvider {
     fn delete_one(&self, session: &Self::Session, path: &Path) -> Result<(), AppError> {
         let remote = to_remote_path(path);
         delete_recursive(session, &remote)
+    }
+
+    /// `RMD` は主要サーバー（vsftpd / ProFTPD / pyftpdlib / IIS）が `rmdir(2)` 相当で、空でないと
+    /// 550 を返す（#2029）。
+    fn remove_empty_dir(
+        &self,
+        session: &Self::Session,
+        path: &Path,
+    ) -> Result<EmptyDirRemoval, AppError> {
+        let remote = to_remote_path(path);
+        session
+            .with(|ftp| ftp.rmdir(&remote))
+            .map_err(map_ftp_error)
+            .map(|_| EmptyDirRemoval::Removed)
     }
 
     fn update_modified_time(

@@ -1895,6 +1895,18 @@ pub trait SearchableFileSystem: Send + Sync {
     ) -> Result<(), AppError>;
 }
 
+/// [`WritableFileSystem::remove_empty_dir`] の結果（#2029）。
+///
+/// `Removed` = 消した。`Unsupported` = この FS はこの原語を持たない（何もしていない）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EmptyDirRemoval {
+    /// 空のディレクトリを実際に消した。
+    Removed,
+    /// この FS はこの原語を持たない。呼び出し側は「消せなかった」ではなく「対応していない」
+    /// として扱う（何もしていないので状態は変わっていない）。
+    Unsupported,
+}
+
 /// Operations that modify the file system
 pub trait WritableFileSystem: Send + Sync {
     /// Create a directory named `name` directly under `parent_path`.
@@ -2298,6 +2310,30 @@ pub trait WritableFileSystem: Send + Sync {
     ) -> (Vec<crate::domain::acl::AclSnapshot>, Result<(), AppError>) {
         let _ = (dests, action);
         (Vec::new(), Ok(()))
+    }
+
+    /// 空のディレクトリを 1 つ消す（#2029）。**空でなければ必ず `Err`**。
+    ///
+    /// 子を消す実装は禁止（`remove_dir_all` 相当を書いてはならない）。「空か」を先に列挙して
+    /// 確かめてから再帰削除を呼ぶ形も禁止——確認と削除の間に競争が入り、列挙が返さなかった子・
+    /// 方針どおりスキップした子・運べなかった子が残っていても消えてしまう。成立するのは
+    /// 削除そのものが空でないと失敗する原語（ローカルの `remove_dir`、SFTP の `RMDIR`、FTP の
+    /// `RMD`、Box の非再帰 `DELETE /folders/{id}`）か、削除が子に一切触れない構造（S3 の
+    /// マーカーキー）だけ。
+    ///
+    /// **既定は「持たない」＝何もしない。** 消せないことは失うことではない（#2029）。再帰削除
+    /// しか持たない FS は override しない。対応 FS の一覧はここには書かない
+    /// （`docs/dev/development/filesystem_requirements.md` が持つ。#1862 と同じ理由）。
+    ///
+    /// 用途: 降下集約（#1984）の移動が運び終えたあとに開いた出所フォルダーを深い順に消す
+    /// （`job_manager::flatten_descend::remove_emptied_sources`）。#1439（サブフォルダー内容の
+    /// 引き上げ）も同じ原語に乗る。
+    ///
+    /// reparse point（ジャンクション / シンボリックリンク）はリンク先が空でなくても消えてしまう
+    /// ので、**リンクを持つ FS はリンクに対して `Err` を返すこと**。
+    fn remove_empty_dir(&self, path: &Path) -> Result<EmptyDirRemoval, AppError> {
+        let _ = path;
+        Ok(EmptyDirRemoval::Unsupported)
     }
 
     /// duplicate item

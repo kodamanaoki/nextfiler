@@ -1002,3 +1002,196 @@ fn copy_records_the_same_placements_as_move() {
         Some("img_a_x.png".to_string())
     );
 }
+
+// ---- 空になった出所フォルダーの始末（#2029） ----
+
+/// `fs` に記録された `RemoveEmptyDir` の呼び出し順（＝試した順）。
+fn removed(fs: &MockFileSystem) -> Vec<PathBuf> {
+    fs.calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|c| match c {
+            CallLog::RemoveEmptyDir(path) => Some(path.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// **本 Issue の中核。** 移動が運び終えたあと、降下で開いた出所フォルダーを深い順に消す。
+///
+/// 親を先に試すと、まだ子フォルダーが残っている（`remove_empty_dir` の原語は空でなければ
+/// 必ず失敗する）ので必ず失敗する。
+///
+/// 落ちる条件: 始末をまったく呼ばない／浅い順（列挙順）のまま試す。
+#[test]
+fn move_removes_the_opened_source_folders_deepest_first() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let fs_dyn: Arc<dyn FileSystem> = fs.clone();
+    put_dir(&fs, "C:\\proj\\img", &[("a", true)]);
+    put_dir(&fs, "C:\\proj\\img\\a", &[("x.png", false), ("b", true)]);
+    put_dir(&fs, "C:\\proj\\img\\a\\b", &[("y.png", false)]);
+
+    run_job(move_job(
+        vec![marked_dir("C:\\proj\\img", "", &fs_dyn)],
+        &fs_dyn,
+    ))
+    .expect("移動は成功するべき");
+
+    assert_eq!(
+        removed(&fs),
+        vec![
+            PathBuf::from("C:\\proj\\img\\a\\b"),
+            PathBuf::from("C:\\proj\\img\\a"),
+            PathBuf::from("C:\\proj\\img"),
+        ],
+        "深い順に後始末を試すこと"
+    );
+}
+
+/// copy では出所が残るのが正しいので、開いた出所フォルダーの始末を一切呼ばない。
+///
+/// 落ちる条件: `CopyJob::execute` からも `remove_emptied_sources` を呼んでしまう。
+#[test]
+fn copy_leaves_the_opened_source_folders() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let fs_dyn: Arc<dyn FileSystem> = fs.clone();
+    put_dir(&fs, "C:\\proj\\img", &[("a", true)]);
+    put_dir(&fs, "C:\\proj\\img\\a", &[("x.png", false), ("b", true)]);
+    put_dir(&fs, "C:\\proj\\img\\a\\b", &[("y.png", false)]);
+
+    run_job(copy_job(
+        vec![marked_dir("C:\\proj\\img", "", &fs_dyn)],
+        &fs_dyn,
+    ))
+    .expect("コピーは成功するべき");
+
+    assert!(
+        removed(&fs).is_empty(),
+        "copy は出所フォルダーを消しに行かない: {:?}",
+        removed(&fs)
+    );
+}
+
+/// 空でないフォルダーで `remove_empty_dir` が `Err` を返しても、他のフォルダーの後始末は
+/// 続ける（ジョブ自体も失敗にしない）。
+///
+/// 落ちる条件: 最初の `Err` で打ち切る（残りのフォルダーが試されない）／ジョブの結果が
+/// `Err` になる（空でないための失敗は正しい振る舞いで、警告にもしない）。
+#[test]
+fn a_folder_that_refuses_removal_does_not_stop_the_rest() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let fs_dyn: Arc<dyn FileSystem> = fs.clone();
+    put_dir(&fs, "C:\\proj\\img", &[("a", true)]);
+    put_dir(&fs, "C:\\proj\\img\\a", &[("x.png", false), ("b", true)]);
+    put_dir(&fs, "C:\\proj\\img\\a\\b", &[("y.png", false)]);
+    fs.set_nonempty_dir(PathBuf::from("C:\\proj\\img\\a"));
+
+    let res = run_job(move_job(
+        vec![marked_dir("C:\\proj\\img", "", &fs_dyn)],
+        &fs_dyn,
+    ));
+    res.expect("空でないフォルダーが混ざっていても移動自体は成功するべき");
+
+    assert_eq!(
+        removed(&fs),
+        vec![
+            PathBuf::from("C:\\proj\\img\\a\\b"),
+            PathBuf::from("C:\\proj\\img\\a"),
+            PathBuf::from("C:\\proj\\img"),
+        ],
+        "拒まれたフォルダーの前後とも試すこと"
+    );
+}
+
+/// 列挙に失敗したフォルダーは、開いたフォルダーの一覧に載らない＝後始末の対象にしない。
+///
+/// 列挙が返さなかった子が残っている可能性があるので、削除を試みると失うものが増える側に
+/// 倒れる。
+///
+/// 落ちる条件: 列挙に失敗したフォルダーも後始末の対象にする。
+#[test]
+fn a_subtree_that_could_not_be_listed_is_not_removed() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let fs_dyn: Arc<dyn FileSystem> = fs.clone();
+    put_dir(&fs, "C:\\proj\\img", &[("a", true), ("ok", true)]);
+    // `img\a` は列挙に失敗させる（`put_dir` しない＝`list_directory` が `PathNotFound` を返す。
+    // 既存テスト `a_subtree_that_cannot_be_listed_is_reported_and_its_siblings_still_move` と
+    // 同じ仕込み方）。
+    fs.set_error(PathBuf::from("C:\\proj\\img\\a"), "boom".to_string());
+    put_dir(&fs, "C:\\proj\\img\\ok", &[("z.png", false)]);
+
+    run_job(move_job(
+        vec![marked_dir("C:\\proj\\img", "", &fs_dyn)],
+        &fs_dyn,
+    ))
+    .expect("列挙できない枝があっても移動は成功するべき");
+
+    let removed = removed(&fs);
+    assert!(
+        !removed.contains(&PathBuf::from("C:\\proj\\img\\a")),
+        "列挙に失敗したフォルダーは後始末の対象にしない: {removed:?}"
+    );
+    assert!(removed.contains(&PathBuf::from("C:\\proj\\img\\ok")));
+    assert!(removed.contains(&PathBuf::from("C:\\proj\\img")));
+}
+
+/// マークしたフォルダー自身（起点）が reparse point なら、配下のファイルは運ぶが後始末は
+/// しない——`remove_dir` はジャンクションをリンク先が空でなくても消してしまう。
+///
+/// 落ちる条件: 起点の reparse point 判定を見ずに後始末の対象へ入れる。
+#[test]
+fn a_reparse_point_marked_folder_is_not_removed() {
+    let fs = Arc::new(MockFileSystem::new(vec![]).item_attributes(REPARSE));
+    let fs_dyn: Arc<dyn FileSystem> = fs.clone();
+    put_dir(&fs, "C:\\proj\\link", &[("x.png", false)]);
+
+    run_job(move_job(
+        vec![marked_dir("C:\\proj\\link", "", &fs_dyn)],
+        &fs_dyn,
+    ))
+    .expect("移動は成功するべき");
+
+    assert_eq!(
+        moved(&fs),
+        vec![(
+            vec![PathBuf::from("C:\\proj\\link\\x.png")],
+            PathBuf::from("D:\\out"),
+        )],
+        "配下のファイルは運ぶ"
+    );
+    assert!(
+        removed(&fs).is_empty(),
+        "起点が reparse point なら後始末しない: {:?}",
+        removed(&fs)
+    );
+}
+
+/// 利用者が中断した move は、開いた出所フォルダーの後始末をしない——クラウドへ余計な
+/// 往復を足さない。
+///
+/// 落ちる条件: 中断結果でも後始末を呼んでしまう。
+#[test]
+fn a_cancelled_move_leaves_the_folders() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let fs_dyn: Arc<dyn FileSystem> = fs.clone();
+    put_dir(&fs, "C:\\proj\\img", &[("a", true)]);
+    put_dir(&fs, "C:\\proj\\img\\a", &[("x.png", false), ("b", true)]);
+    put_dir(&fs, "C:\\proj\\img\\a\\b", &[("y.png", false)]);
+
+    let (res, _) = run_job_watching(
+        move_job(vec![marked_dir("C:\\proj\\img", "", &fs_dyn)], &fs_dyn),
+        &|_| {},
+        true,
+    );
+
+    assert!(
+        matches!(res, Err(AppError::OperationCancelled)),
+        "中断として返る: {res:?}"
+    );
+    assert!(
+        removed(&fs).is_empty(),
+        "中断した move は後始末をしない: {:?}",
+        removed(&fs)
+    );
+}

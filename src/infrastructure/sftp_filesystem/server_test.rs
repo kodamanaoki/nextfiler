@@ -11,7 +11,7 @@ use crate::domain::connection_profile::ConnectionProfile;
 use crate::domain::credential::{Credential, CredentialKind};
 use crate::domain::error::AppError;
 use crate::domain::file_system::{
-    FileSystem, TimestampSupport, WritableFileSystem, collect_directory,
+    EmptyDirRemoval, FileSystem, TimestampSupport, WritableFileSystem, collect_directory,
 };
 use crate::infrastructure::connection_filesystem::{ConnectionFileSystem, ConnectionPool};
 use crate::infrastructure::sftp_filesystem::agent::DynAgentClient;
@@ -768,6 +768,60 @@ fn test_end_to_end_write_over_real_sftp() {
     )
     .unwrap();
     assert!(!fs.exists(Path::new("/upload/renamed.bin")));
+}
+
+/// `remove_empty_dir`（#2029）用のツリー。空でないフォルダー（`/sub`）と空のフォルダー
+/// （`/empty`）を両方持つ。
+fn remove_empty_dir_tree() -> SharedTree {
+    let mut t = Tree::new();
+    t.insert("/".to_string(), Node::Dir);
+    t.insert("/sub".to_string(), Node::Dir);
+    t.insert(
+        "/sub/nested.bin".to_string(),
+        Node::File((0u8..200).collect()),
+    );
+    t.insert("/empty".to_string(), Node::Dir);
+    Arc::new(Mutex::new(t))
+}
+
+/// `SSH_FXP_RMDIR` は実サーバー（テストサーバーも同じ規約）で空のときだけ通る（#2029）。
+/// 子を持つフォルダーは `Err` で子を残し、空のフォルダーは `Ok(Removed)` で消える。
+#[test]
+fn remove_empty_dir_over_real_sftp_only_removes_an_empty_directory() {
+    let (port, _server_rt) = start_server(remove_empty_dir_tree());
+    let runtime = client_runtime();
+    let known_hosts_dir = tempfile::tempdir().unwrap();
+    let known_hosts = Arc::new(KnownHostsStore::with_path(
+        known_hosts_dir.path().join("known_hosts.json"),
+    ));
+    let provider = SftpProvider::new(runtime.clone(), known_hosts.clone());
+    let captured = provider
+        .probe_host_key("127.0.0.1", port, Duration::from_secs(10))
+        .expect("host key probe should succeed");
+    known_hosts
+        .insert("127.0.0.1", port, &captured.fingerprint)
+        .unwrap();
+    let pool = ConnectionPool::new(provider, profile(port), Some(password_credential()));
+    let fs = ConnectionFileSystem::new(pool);
+
+    // 子を持つフォルダーは拒む。子は残る。
+    let result = fs.remove_empty_dir(Path::new("/sub"));
+    assert!(result.is_err(), "空でないフォルダーを消せてはならない");
+    assert!(
+        fs.exists(Path::new("/sub/nested.bin")),
+        "拒否された削除で子が消えてしまった"
+    );
+
+    // 空のフォルダーは消える。
+    let outcome = fs
+        .remove_empty_dir(Path::new("/empty"))
+        .expect("空のフォルダーは消せること");
+    assert_eq!(outcome, EmptyDirRemoval::Removed);
+    let root = collect_directory(&fs, Path::new("/")).unwrap();
+    assert!(
+        !root.iter().any(|i| i.name == "empty"),
+        "一覧から消えていない"
+    );
 }
 
 /// 更新日時の書き換え（#1828）を実プロトコルで通す。

@@ -479,6 +479,9 @@ impl CloudProvider for DropboxProvider {
 
     // `deletes_permanently` は既定の false のまま。`files/delete_v2` は trash 行きで一定期間
     // 復元でき、恒久削除の `files/permanently_delete` はチーム系スコープを要するため（#862）。
+    //
+    // `remove_empty_dir`（#2029）も実装しない。`files/delete_v2` は配下ごと消すので
+    // 「空でなければ失敗する」を満たせない。
     async fn delete_one<'a>(
         &'a self,
         http: &'a CloudHttp<'a>,

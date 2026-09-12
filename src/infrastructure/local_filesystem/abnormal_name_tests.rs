@@ -459,6 +459,50 @@ fn permanent_delete_does_not_hit_the_normalized_neighbour() {
     );
 }
 
+/// 空フォルダーの後始末（`remove_empty_dir`、#2029）が**隣の項目**を巻き添えにしないこと
+/// （PR#2064 レビュー P1）。
+///
+/// 通常名前空間のまま `remove_dir` へ渡すと `dot.` は `dot` に解決される。隣の `dot` が空なら
+/// **利用者が選んでいない側が消えて `Ok` が返り**、`dot.` はそのまま残る。対で見る:
+///
+/// - `dot.`（空）と `dot`（子あり）… `dot.` だけが消え、`dot` の子は残る。
+/// - `dot.`（子あり）と `dot`（空）… `dot.` は空でないので `Err`。**`dot` も残る**——ここが
+///   消えると「空でなければ失敗する」契約を隣で満たしたことになる。
+#[test]
+fn remove_empty_dir_does_not_hit_the_normalized_neighbour() {
+    let tmp = TempDir::new().expect("temp dir");
+    let fs = LocalFileSystem::new();
+
+    // 空の `dot.` と子を持つ `dot`。
+    let dot = fixture::create_dir(tmp.path(), "dot");
+    fixture::create_file(&dot, "child.txt");
+    let dot_dot = fixture::create_dir(tmp.path(), "dot.");
+    fs.remove_empty_dir(&dot_dot)
+        .expect("空の `dot.` は消せること");
+    assert_eq!(
+        fixture::real_names(tmp.path()),
+        vec!["dot".to_string()],
+        "末尾ピリオドの側だけが消えていること"
+    );
+    assert!(dot.join("child.txt").exists(), "隣の子が消えている");
+
+    // 子を持つ `dot.` と空の `dot`。
+    let tmp = TempDir::new().expect("temp dir");
+    let dot = fixture::create_dir(tmp.path(), "dot");
+    let dot_dot = fixture::create_dir(tmp.path(), "dot.");
+    fixture::create_file(&dot_dot, "child.txt");
+    assert!(
+        fs.remove_empty_dir(&dot_dot).is_err(),
+        "空でない `dot.` を消せてはならない"
+    );
+    assert_eq!(
+        fixture::real_names(tmp.path()),
+        vec!["dot".to_string(), "dot.".to_string()],
+        "隣の `dot` が巻き添えで消えていないこと"
+    );
+    assert!(dot.exists());
+}
+
 // ---- コピー / 移動 / 複製（#1720） ----
 //
 // 転送はシェルで指せない名前を**渡す前に**外し、取りこぼしを名指しで返す。ここで見るのは

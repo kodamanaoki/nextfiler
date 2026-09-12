@@ -25,8 +25,8 @@ pub use pool::ConnectionPool;
 use crate::domain::connection_provider::ConnectionProvider;
 use crate::domain::error::AppError;
 use crate::domain::file_system::{
-    ByteProgressScope, DeleteOutcome, FileItem, FileSystem, ListingSink, NameEquivalence,
-    ProgressInfo, TransferDest, TrashedItem, WritableFileSystem,
+    ByteProgressScope, DeleteOutcome, EmptyDirRemoval, FileItem, FileSystem, ListingSink,
+    NameEquivalence, ProgressInfo, TransferDest, TrashedItem, WritableFileSystem,
 };
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -173,6 +173,11 @@ impl<P: ConnectionProvider> WritableFileSystem for ConnectionFileSystem<P> {
     fn rename(&self, target: &Path, new_name: &str, _owner: Option<isize>) -> Result<(), AppError> {
         self.pool
             .with_session_write(|s| self.pool.provider().rename(s, target, new_name))
+    }
+
+    fn remove_empty_dir(&self, path: &Path) -> Result<EmptyDirRemoval, AppError> {
+        self.pool
+            .with_session_write(|s| self.pool.provider().remove_empty_dir(s, path))
     }
 
     /// 接続型 FS（SFTP / FTP）はごみ箱を持たず、削除は常に恒久（#862）。
@@ -687,5 +692,33 @@ mod tests {
         let items = collect_directory(&fs, Path::new("/")).unwrap();
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].name, "x");
+    }
+
+    /// `remove_empty_dir`（#2029）は provider へ委譲される。空のディレクトリは消え、ツリーから
+    /// 消えたことは一覧で確認する。
+    #[test]
+    fn test_remove_empty_dir_removes_an_empty_directory() {
+        let remote = MockRemote::with_dirs(&["/", "/empty"]);
+        let fs = fs_with(remote);
+
+        let outcome = fs
+            .remove_empty_dir(Path::new("/empty"))
+            .expect("空のディレクトリは消せること");
+        assert_eq!(outcome, EmptyDirRemoval::Removed);
+
+        let items = collect_directory(&fs, Path::new("/")).unwrap();
+        assert!(!items.iter().any(|i| i.name == "empty"));
+    }
+
+    /// 子を持つディレクトリは `remove_empty_dir` が拒み、子は残る（#2029）。
+    #[test]
+    fn test_remove_empty_dir_refuses_a_directory_with_children() {
+        let remote = MockRemote::with_dirs(&["/", "/sub"]);
+        remote.put_file("/sub/a.txt", b"x");
+        let fs = fs_with(remote);
+
+        let result = fs.remove_empty_dir(Path::new("/sub"));
+        assert!(result.is_err(), "空でないディレクトリを消せてはならない");
+        assert!(fs.exists(Path::new("/sub/a.txt")), "子が消えてしまった");
     }
 }

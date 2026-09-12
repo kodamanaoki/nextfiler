@@ -127,6 +127,25 @@ fn permanent_delete_of_a_junction_keeps_the_link_target() {
     fx.assert_target_dir_intact("ジャンクションの完全削除");
 }
 
+/// `remove_empty_dir`（#2029）はジャンクション自体を拒み、リンク先の中身を巻き込まない。
+///
+/// ターゲット（`target_dir`）は空でない（`payload.txt` を持つ）——reparse point はリンク先が
+/// 空でなくても消えてしまうので、`FILE_ATTRIBUTE_REPARSE_POINT` を先に見て拒む契約を確かめる。
+#[test]
+fn remove_empty_dir_refuses_a_junction_and_keeps_the_target() {
+    let _com = ComScope::new();
+    let fx = Fixture::new();
+    let link = fx.root.join("J");
+    make_junction(&link, &fx.target_dir);
+
+    let fs = LocalFileSystem::new();
+    let result = fs.remove_empty_dir(&link);
+
+    assert!(result.is_err(), "ジャンクションは消せてはならない");
+    assert!(!link_is_gone(&link), "ジャンクション自体が消えてしまった");
+    fx.assert_target_dir_intact("remove_empty_dir のジャンクション拒否");
+}
+
 /// **配下にジャンクションを含むフォルダー**を削除しても、リンク先の実体は巻き込まれない。
 ///
 /// 本命の事故シナリオ。トップレベルのリンクを消すときと違い、こちらは再帰削除の途中で

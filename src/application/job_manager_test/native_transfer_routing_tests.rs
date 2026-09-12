@@ -269,6 +269,22 @@ fn a_search_over_another_base_still_streams() {
     );
 }
 
+/// `WritableFileSystem::remove_empty_dir` の既定実装（#2029）は override しない限り
+/// 「持たない」＝`Ok(Unsupported)` を返す。`NoNativeFs` はこのメソッドを override しない
+/// FS の一例として使う。
+///
+/// 落ちる条件: 既定が `Err` を返す（対応していないだけなのに失敗として扱われる）／
+/// `Ok(Removed)` を返す（何もしていないのに「消した」と名乗る）。
+#[test]
+fn the_default_remove_empty_dir_does_nothing() {
+    let fs = NoNativeFs(MockFileSystem::new(vec![]));
+    let result = fs.remove_empty_dir(Path::new("C:\\proj\\img"));
+    assert_eq!(
+        result.expect("既定実装は Err を返さない"),
+        crate::domain::file_system::EmptyDirRemoval::Unsupported
+    );
+}
+
 #[test]
 fn same_instance_with_native_transfer_uses_native() {
     // 既定（supports_native_transfer() == true）の同一インスタンスはネイティブ転送を維持する（回帰防止）。

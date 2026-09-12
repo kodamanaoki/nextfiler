@@ -1033,7 +1033,13 @@ impl FileJob for CopyJob {
             ctx.cancellation_token,
             &mut unfinished,
         )?;
-        let items = expansion.items;
+        // copy では出所が残るのが正しいので、開いた出所フォルダー（#2029）は使わず捨てる
+        // ——後始末（`remove_emptied_sources`）を呼ぶのは `MoveJob` だけ。
+        let super::flatten_descend::DescendExpansion {
+            items,
+            placements,
+            opened: _,
+        } = expansion;
 
         // ジョブ全体で 1 つの ConflictResolver を共有し、「すべて上書き/スキップ」を全グループへ及ぼす。
         // 無人モード（#1448）ならリゾルバが方針で即答し、delegate へは一度も尋ねない。
@@ -1051,7 +1057,7 @@ impl FileJob for CopyJob {
         // Undo 基盤（#560）向けに「実際に作られた宛先」を集約する。複数 src_fs グループに
         // またがる場合は同一 FS で完結していないため非可逆扱いにする。
         let mut undo = TransferUndoAccumulator::new();
-        undo.note_descended(expansion.placements);
+        undo.note_descended(placements);
         let groups = group_transfer_items(&items);
         undo.note_src_fs_count(distinct_src_fs_count(&groups));
         // 階層再現（#1645）で作った中間フォルダーの作成先キャッシュ。ジョブ全体で共有し、
@@ -1207,7 +1213,13 @@ impl FileJob for MoveJob {
             ctx.cancellation_token,
             &mut unfinished,
         )?;
-        let items = expansion.items;
+        // `opened`（#2029）は運び終えたあとの後始末（`remove_emptied_sources`）へ渡すため
+        // 取っておく——**move だけ**の後始末で、copy は呼ばない。
+        let super::flatten_descend::DescendExpansion {
+            items,
+            placements,
+            opened,
+        } = expansion;
 
         // ジョブ全体で 1 つの ConflictResolver を共有する（Copy と同様。件数は展開後）。
         let mut conflict = ConflictResolver::for_policy(
@@ -1219,7 +1231,7 @@ impl FileJob for MoveJob {
 
         // Undo 基盤（#560）向けに「実際に作られた宛先」を集約する（Copy と同様）。
         let mut undo = TransferUndoAccumulator::new();
-        undo.note_descended(expansion.placements);
+        undo.note_descended(placements);
         let groups = group_transfer_items(&items);
         undo.note_src_fs_count(distinct_src_fs_count(&groups));
         // 階層再現（#1645）で作った中間フォルダーの作成先キャッシュ（Copy と同様）。
@@ -1367,6 +1379,14 @@ impl FileJob for MoveJob {
             }
             Ok(())
         })();
+
+        // 開いた出所フォルダーの後始末（#2029）。**move だけ**——copy では出所が残るのが正しい。
+        // **失敗した転送でも通す**（運べた子のぶんだけ空になっていることがあり、そこを残すと
+        // 「移動したのにコピーされただけ」の殻が積み上がる）。中断だけは別——利用者が止めたのだから
+        // クラウドへ往復を足さない。
+        if !matches!(result, Err(AppError::OperationCancelled)) {
+            super::flatten_descend::remove_emptied_sources(opened, ctx.cancellation_token);
+        }
 
         undo.finish(&conflict, ctx);
         // 一覧は Undo の記録とは**別の枠**へ書く（#1904）。`undo.finish` は上書きが 1 件でも

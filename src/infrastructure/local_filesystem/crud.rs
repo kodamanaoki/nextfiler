@@ -861,6 +861,33 @@ pub fn read_timestamps(
     })
 }
 
+/// 空のディレクトリを 1 つ消す（#2029）。`std::fs::remove_dir` は空でないと必ず失敗するので、
+/// その原語にそのまま乗る——`remove_dir_all` は使わない（子を消してしまう）。
+///
+/// reparse point（ジャンクション / シンボリックリンク）はリンク先が空でなくても消えるため対象外
+/// とする（判定は `symlink_metadata` ＝ リンクを辿らない照会を使う。`delete_without_shell` と
+/// 同じ理由）。
+///
+/// 相手は**列挙で手にしている実在の項目**なので [`resolved_item_path`] を通す（#1727）。通常
+/// 名前空間のまま渡すと `C:\dir\dot.` が `C:\dir\dot` に解決され、末尾ピリオドの器の後始末で
+/// **利用者が選んでいない隣**を消しうる（空なら消えて `Ok` が返る）。判定と削除の**両方**へ同じ
+/// 変換済みパスを渡す——片方だけだと、判定した相手と消す相手が別物になる（PR#2064 レビュー P1）。
+pub fn remove_empty_dir(path: &Path) -> Result<(), AppError> {
+    use std::os::windows::fs::MetadataExt;
+    use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+
+    let path = resolved_item_path(path);
+    let meta = std::fs::symlink_metadata(&path).map_err(AppError::Io)?;
+    if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+        return Err(AppError::InvalidPath(
+            "Reparse point: not removed here because the link target may not be empty"
+                .to_string()
+                .into(),
+        ));
+    }
+    std::fs::remove_dir(&path).map_err(AppError::Io)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -2677,3 +2677,42 @@ fn enumerated_attributes_are_never_zero() {
         zero
     );
 }
+
+/// 空のフォルダーは `remove_empty_dir` で消せる（#2029）。
+#[test]
+fn remove_empty_dir_removes_an_empty_folder() {
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let target = temp_dir.path().join("empty");
+    std::fs::create_dir(&target).expect("フォルダー作成");
+
+    let fs = LocalFileSystem::new();
+    let outcome = fs
+        .remove_empty_dir(&target)
+        .expect("空のフォルダーは消せること");
+
+    assert_eq!(
+        outcome,
+        crate::domain::file_system::EmptyDirRemoval::Removed
+    );
+    assert!(!target.exists(), "フォルダーが残っている");
+}
+
+/// 子を持つフォルダーは `remove_empty_dir` が拒み、フォルダーも子も残る（#2029）。
+///
+/// `std::fs::remove_dir` を `remove_dir_all` 相当へ変えると子ごと消えてしまう変異を
+/// この一致が検出する。
+#[test]
+fn remove_empty_dir_refuses_a_folder_with_a_child_and_keeps_it() {
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let target = temp_dir.path().join("not_empty");
+    std::fs::create_dir(&target).expect("フォルダー作成");
+    let child = target.join("child.txt");
+    File::create(&child).expect("子ファイル作成");
+
+    let fs = LocalFileSystem::new();
+    let result = fs.remove_empty_dir(&target);
+
+    assert!(result.is_err(), "空でないフォルダーは消せてはならない");
+    assert!(target.exists(), "フォルダー自体が消えてしまった");
+    assert!(child.exists(), "子ファイルが消えてしまった");
+}

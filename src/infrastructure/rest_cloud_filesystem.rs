@@ -24,9 +24,10 @@
 use crate::application::auth_service::AuthService;
 use crate::domain::error::AppError;
 use crate::domain::file_system::{
-    ByteProgressScope, DeleteOutcome, ExportPlan, ExportableFileSystem, FileItem, FileSystem,
-    FileType, ItemSubkind, ListingSink, NameEquivalence, NativeCopyOutcome, ProgressInfo,
-    SearchableFileSystem, TimestampSupport, TransferDest, TrashedItem, WritableFileSystem,
+    ByteProgressScope, DeleteOutcome, EmptyDirRemoval, ExportPlan, ExportableFileSystem, FileItem,
+    FileSystem, FileType, ItemSubkind, ListingSink, NameEquivalence, NativeCopyOutcome,
+    ProgressInfo, SearchableFileSystem, TimestampSupport, TransferDest, TrashedItem,
+    WritableFileSystem,
 };
 use crate::domain::virtual_path::{SearchQuery, VirtualPath};
 use crate::infrastructure::async_utils::block_on_async;
@@ -180,6 +181,17 @@ pub trait CloudProvider: Send + Sync + Sized + 'static {
         http: &'a CloudHttp<'a>,
         path: &'a Path,
     ) -> impl Future<Output = Result<(), AppError>> + Send + 'a;
+
+    /// 空のディレクトリを 1 つ消す（#2029）。契約は `WritableFileSystem::remove_empty_dir` と同じ
+    /// ——**空でなければ必ず `Err`**。既定は「持たない」。再帰削除しか無い API の provider は
+    /// override しない（[`delete_one`](Self::delete_one) を呼び直す実装を書いてはならない）。
+    fn remove_empty_dir<'a>(
+        &'a self,
+        _http: &'a CloudHttp<'a>,
+        _path: &'a Path,
+    ) -> impl Future<Output = Result<EmptyDirRemoval, AppError>> + Send + 'a {
+        std::future::ready(Ok(EmptyDirRemoval::Unsupported))
+    }
 
     /// 単一アイテムを `dest_parent` 配下へコピーする（`new_name` があれば改名）。
     ///
@@ -1892,6 +1904,14 @@ impl<P: CloudProvider> WritableFileSystem for RestCloudFileSystem<P> {
 
     fn set_attributes(&self, path: &Path, attributes: u32) -> Result<(), AppError> {
         self.provider.set_attributes(path, attributes)
+    }
+
+    fn remove_empty_dir(&self, path: &Path) -> Result<EmptyDirRemoval, AppError> {
+        block_on_async(async {
+            let token = self.get_token()?;
+            let http = self.http(&token);
+            self.provider.remove_empty_dir(&http, path).await
+        })?
     }
 
     fn timestamp_change_support(&self) -> crate::domain::file_system::TimestampSupport {
