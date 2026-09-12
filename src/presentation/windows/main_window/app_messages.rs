@@ -1671,12 +1671,14 @@ pub(crate) unsafe fn open_modal_dialog(
                 dest_pane_index,
                 initial,
                 sources,
+                rename_from,
             } => FileOperationController::open_transfer_destination(
                 hwnd,
                 is_move,
                 dest_pane_index,
                 initial,
                 sources,
+                rename_from,
             ),
             Kind::RenameItem {
                 path,

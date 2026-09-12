@@ -132,6 +132,10 @@ pub trait DialogService: Send + Sync {
     /// `show_input_dialog` と別の入口にしてあるのは `show_extract_dialog` と同じ理由で、コンボを
     /// **この用途にだけ**載せるため。`initial_policy` は設定 `[file_operations] unattended` の
     /// 現在値。戻り値の 2 つめは確定時に選ばれていた方針（`None`＝確認する）。
+    ///
+    /// `rename_from` があれば「名前」の行（#1473 別名でコピー / 移動）がコンボの上に並び、
+    /// 初期値はその出所名。戻り値の 3 つめは確定時の名前欄の文字列で、行が無ければ `None`
+    /// （空や出所と同じ名前の扱いは呼び出し側の規則）。
     #[allow(clippy::too_many_arguments)]
     fn show_transfer_dest_dialog(
         &self,
@@ -139,13 +143,20 @@ pub trait DialogService: Send + Sync {
         title: &str,
         initial_value: &str,
         initial_policy: Option<crate::domain::job_ui::UnattendedPolicy>,
+        rename_from: Option<&str>,
         history: Vec<String>,
         h_font: windows::Win32::Graphics::Gdi::HFONT,
         history_manager: std::sync::Arc<crate::application::history_manager::HistoryManager>,
         registered_folder_manager: std::sync::Arc<
             crate::application::registered_folder_manager::RegisteredFolderManager,
         >,
-    ) -> anyhow::Result<Option<(String, Option<crate::domain::job_ui::UnattendedPolicy>)>>;
+    ) -> anyhow::Result<
+        Option<(
+            String,
+            Option<crate::domain::job_ui::UnattendedPolicy>,
+            Option<String>,
+        )>,
+    >;
 
     /// 暗号化書庫のパスワードを尋ねる（#1397）。`None` は中断（キャンセル・閉じる）。
     ///
@@ -452,19 +463,33 @@ impl DialogService for WindowsDialogService {
         title: &str,
         initial_value: &str,
         initial_policy: Option<crate::domain::job_ui::UnattendedPolicy>,
+        rename_from: Option<&str>,
         history: Vec<String>,
         h_font: windows::Win32::Graphics::Gdi::HFONT,
         history_manager: std::sync::Arc<crate::application::history_manager::HistoryManager>,
         registered_folder_manager: std::sync::Arc<
             crate::application::registered_folder_manager::RegisteredFolderManager,
         >,
-    ) -> anyhow::Result<Option<(String, Option<crate::domain::job_ui::UnattendedPolicy>)>> {
+    ) -> anyhow::Result<
+        Option<(
+            String,
+            Option<crate::domain::job_ui::UnattendedPolicy>,
+            Option<String>,
+        )>,
+    > {
         let dialog = crate::presentation::dialogs::file_operation_dialog::FileOperationDialog::new(
             parent,
             history_manager,
             registered_folder_manager,
         );
-        dialog.show_transfer_dest(title, initial_value, initial_policy, history, h_font)
+        dialog.show_transfer_dest(
+            title,
+            initial_value,
+            initial_policy,
+            rename_from,
+            history,
+            h_font,
+        )
     }
 
     fn show_archive_password_dialog(

@@ -307,14 +307,20 @@ mod tests {
             _title: &str,
             _initial_value: &str,
             _initial_policy: Option<crate::domain::job_ui::UnattendedPolicy>,
+            _rename_from: Option<&str>,
             _history: Vec<String>,
             _h_font: windows::Win32::Graphics::Gdi::HFONT,
             _history_manager: std::sync::Arc<crate::application::history_manager::HistoryManager>,
             _registered_folder_manager: std::sync::Arc<
                 crate::application::registered_folder_manager::RegisteredFolderManager,
             >,
-        ) -> anyhow::Result<Option<(String, Option<crate::domain::job_ui::UnattendedPolicy>)>>
-        {
+        ) -> anyhow::Result<
+            Option<(
+                String,
+                Option<crate::domain::job_ui::UnattendedPolicy>,
+                Option<String>,
+            )>,
+        > {
             Ok(None)
         }
 

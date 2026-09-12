@@ -3806,6 +3806,245 @@ fn an_immediate_two_pane_copy_still_follows_the_unattended_setting() {
     );
 }
 
+// ─── 別名でコピー / 移動（#1473） ─────────────────────────────────────────────
+
+/// `copy-as` は **2 ペインで宛先の確認がオフでも**宛先入力ダイアログを開き、名前欄の初期値に
+/// 出所の項目名を据える（#1473 の本題）。
+///
+/// 落ちる条件: 即投入の分岐を通って `transfer_dest_calls` が空（名前を訊く場が無い）、
+/// `calls[0].3` が `Some("a.txt")` でない（出所名が初期値に座らない）、表題が素のコピーのまま。
+#[test]
+fn copy_as_opens_the_prompt_in_dual_pane_without_the_setting() {
+    use crate::presentation::windows::window_state::FileOperationController;
+
+    let mut setup = TestSetup::new();
+    let dialogs = setup_for_transfer(&mut setup);
+    write_confirmations_and_unattended(&setup, "ask_transfer_destination = false", "off");
+    dialogs.push_transfer_dest_result(None);
+
+    with_modal_pump(&mut setup.state, |s, w| {
+        FileOperationController::handle_transfer_as(s, w, false)
+    });
+
+    let calls = dialogs.transfer_dest_calls.lock().unwrap().clone();
+    assert_eq!(calls.len(), 1, "宛先入力ダイアログが 1 回出るべき: {calls:?}");
+    assert_eq!(calls[0].0, crate::fl!("cmd-edit-copy-as"), "表題は別名でコピー");
+    assert_eq!(calls[0].1, "C:\\other_dir", "初期値は逆ペインの現在フォルダー");
+    assert_eq!(
+        calls[0].3.as_deref(),
+        Some("a.txt"),
+        "名前欄の初期値は出所の項目名"
+    );
+    assert_eq!(
+        setup.state.ui.processing_tasks_count, 0,
+        "キャンセルしたのに投入した"
+    );
+}
+
+/// 素の `C` の宛先入力ダイアログには名前欄が**出ない**（#1473 が素のコピーへ漏れない）。
+///
+/// 落ちる条件: `handle_transfer_paths` 経由で `calls[0].3` が `Some`（打ち間違いで意図しない
+/// 改名が起きる余地ができる）。
+#[test]
+fn a_plain_copy_prompt_carries_no_rename() {
+    use crate::domain::file_system::TransferPlacement;
+    use crate::presentation::windows::window_state::FileOperationController;
+
+    let mut setup = TestSetup::new();
+    let dialogs = setup_for_transfer(&mut setup);
+    write_confirmations_and_unattended(&setup, "ask_transfer_destination = true", "off");
+    dialogs.push_transfer_dest_result(None);
+
+    with_modal_pump(&mut setup.state, |s, w| {
+        FileOperationController::handle_transfer_paths(s, w, false, TransferPlacement::Flat)
+    });
+
+    let calls = dialogs.transfer_dest_calls.lock().unwrap().clone();
+    assert_eq!(calls.len(), 1, "宛先入力ダイアログが 1 回出るべき: {calls:?}");
+    assert_eq!(calls[0].0, crate::fl!("toolbar-copy"), "表題は素のコピー");
+    assert_eq!(calls[0].3, None, "素のコピーに名前欄が漏れた");
+}
+
+/// 2 件以上の選択で `copy-as` を押すと**断って知らせ**、ダイアログは開かない（#1473）。
+///
+/// 落ちる条件: `error_calls` が 0（黙って何もしない、または黙って 1 件目だけ運ぶ）、または
+/// 宛先入力ダイアログが開く（名前を 2 件に配る手段が無いまま訊く）。
+#[test]
+fn copy_as_with_two_items_is_refused_with_a_message() {
+    use crate::presentation::windows::window_state::FileOperationController;
+
+    let mut setup = TestSetup::new();
+    let dialogs = setup_for_transfer(&mut setup);
+    let mk = |name: &str| {
+        FileItem::new(
+            name.to_string(),
+            std::path::PathBuf::from(format!("C:\\test_dir\\{name}")),
+            FileType::File,
+            0,
+            None,
+            0,
+        )
+    };
+    attach_checked_items(&mut setup, vec![mk("a.txt"), mk("b.txt")], &[0, 1]);
+
+    with_modal_pump(&mut setup.state, |s, w| {
+        FileOperationController::handle_transfer_as(s, w, false)
+    });
+
+    let errors = dialogs.error_calls.lock().unwrap().clone();
+    assert_eq!(errors.len(), 1, "1 件だけと知らせるべき: {errors:?}");
+    assert_eq!(errors[0].1, crate::fl!("error-transfer-as-single-only"));
+    assert!(
+        dialogs.transfer_dest_calls.lock().unwrap().is_empty(),
+        "断ったのに宛先入力ダイアログを開いた"
+    );
+    assert_eq!(
+        setup.state.ui.processing_tasks_count, 0,
+        "断ったのに投入した"
+    );
+}
+
+/// ダイアログで打った新しい名前が、**そのまま FS の `dest_names` へ届く**（#1473 の本題）。
+///
+/// 観測点は mock FS が `copy_items_partial` で受け取る `dest_names`——設定でもダイアログでも
+/// ジョブへ届く形はこれ 1 つで、#1479 の集中複写と同じ口を通る。
+///
+/// 落ちる条件: `dest_name` に載せずに投入（元の名前で運ばれる）、または `is_redundant_transfer`
+/// が同名扱いで止める。
+#[test]
+fn a_new_name_entered_in_the_prompt_reaches_the_job() {
+    use crate::application::job_manager::file_op;
+    use crate::presentation::windows::window_state::FileOperationController;
+
+    let mut setup = TestSetup::new();
+    let (dialogs, notifier) = setup_for_transfer_capturing(&mut setup);
+    write_confirmations_and_unattended(&setup, "ask_transfer_destination = false", "off");
+    dialogs.push_transfer_dest_result_named(Some((
+        "C:\\other_dir".to_string(),
+        None,
+        Some("b.txt".to_string()),
+    )));
+
+    with_modal_pump(&mut setup.state, |s, w| {
+        FileOperationController::handle_transfer_as(s, w, false)
+    });
+
+    assert!(
+        setup.state.ui.processing_tasks_count > 0,
+        "転送を投入していない"
+    );
+    notifier.wait_for_completion(file_op::COPY_ITEMS);
+    assert_eq!(
+        setup.fs.transfer_dest_names.lock().unwrap().as_slice(),
+        &[vec![Some("b.txt".to_string())]],
+        "ダイアログで打った名前が FS へ届いていない"
+    );
+}
+
+/// 移動でも同じ経路（`is_move` の違いだけ）で新しい名前が届く（#1473）。
+#[test]
+fn move_as_carries_the_new_name_too() {
+    use crate::application::job_manager::file_op;
+    use crate::presentation::windows::window_state::FileOperationController;
+
+    let mut setup = TestSetup::new();
+    let (dialogs, notifier) = setup_for_transfer_capturing(&mut setup);
+    write_confirmations_and_unattended(&setup, "ask_transfer_destination = false", "off");
+    dialogs.push_transfer_dest_result_named(Some((
+        "C:\\other_dir".to_string(),
+        None,
+        Some("moved.txt".to_string()),
+    )));
+
+    with_modal_pump(&mut setup.state, |s, w| {
+        FileOperationController::handle_transfer_as(s, w, true)
+    });
+
+    let calls = dialogs.transfer_dest_calls.lock().unwrap().clone();
+    assert_eq!(calls[0].0, crate::fl!("cmd-edit-move-as"), "表題は別名で移動");
+    notifier.wait_for_completion(file_op::MOVE_ITEMS);
+    assert_eq!(
+        setup.fs.transfer_dest_names.lock().unwrap().as_slice(),
+        &[vec![Some("moved.txt".to_string())]],
+        "移動で新しい名前が FS へ届いていない"
+    );
+}
+
+/// 名前欄を出所と同じ・または空のまま確定したら、**素のコピーとして**投入する（#1473）。
+///
+/// 落ちる条件: `dest_name` に出所と同じ名前や空文字列が載る（空は FS で「名前のない項目」
+/// を作りに行く）、または投入せずに止まる（宛先だけ変えて名前はそのまま、は正当な使い方）。
+#[test]
+fn an_unchanged_or_empty_name_keeps_the_source_name() {
+    use crate::application::job_manager::file_op;
+    use crate::presentation::windows::window_state::FileOperationController;
+
+    for typed in ["a.txt", ""] {
+        let mut setup = TestSetup::new();
+        let (dialogs, notifier) = setup_for_transfer_capturing(&mut setup);
+        write_confirmations_and_unattended(&setup, "ask_transfer_destination = false", "off");
+        dialogs.push_transfer_dest_result_named(Some((
+            "C:\\other_dir".to_string(),
+            None,
+            Some(typed.to_string()),
+        )));
+
+        with_modal_pump(&mut setup.state, |s, w| {
+            FileOperationController::handle_transfer_as(s, w, false)
+        });
+
+        assert!(
+            setup.state.ui.processing_tasks_count > 0,
+            "{typed:?}: 転送を投入していない"
+        );
+        notifier.wait_for_completion(file_op::COPY_ITEMS);
+        assert_eq!(
+            setup.fs.transfer_dest_names.lock().unwrap().as_slice(),
+            &[vec![None]],
+            "{typed:?}: 出所の名前のまま運ぶべき"
+        );
+    }
+}
+
+/// 宛先で名前にできない綴りを打ったら、**投入せずに断る**（#1473）。
+///
+/// 落ちる条件: `is_generatable_name` を通さず `dest_name` に載せて投入する（ローカルへの
+/// 転送が `IFileOperation::CopyItem` の新名で失敗する）、または黙って元の名前で運ぶ
+/// （利用者が名指しした名前を捨てる）。
+#[test]
+fn an_ungeneratable_new_name_is_refused_before_submission() {
+    use crate::presentation::windows::window_state::FileOperationController;
+
+    let mut setup = TestSetup::new();
+    let dialogs = setup_for_transfer(&mut setup);
+    write_confirmations_and_unattended(&setup, "ask_transfer_destination = false", "off");
+    dialogs.push_transfer_dest_result_named(Some((
+        "C:\\other_dir".to_string(),
+        None,
+        Some("a*b.txt".to_string()),
+    )));
+
+    with_modal_pump(&mut setup.state, |s, w| {
+        FileOperationController::handle_transfer_as(s, w, false)
+    });
+
+    let errors = dialogs.error_calls.lock().unwrap().clone();
+    assert_eq!(errors.len(), 1, "無効な名前と知らせるべき: {errors:?}");
+    assert_eq!(
+        errors[0].1,
+        crate::fl!("error-invalid-file-name", name = "a*b.txt"),
+        "断る文言は無効なファイル名（打った名前つき）: {errors:?}"
+    );
+    assert_eq!(
+        setup.state.ui.processing_tasks_count, 0,
+        "断ったのに投入した"
+    );
+    assert!(
+        setup.fs.transfer_dest_names.lock().unwrap().is_empty(),
+        "断ったのに FS へ転送が届いた"
+    );
+}
+
 // ─── マーク無しで操作コマンドが来たときの門番（#1484） ──────────────────────
 
 /// 表に載せた id が全部**実在し、実際にディスパッチされる**こと（#1484）。

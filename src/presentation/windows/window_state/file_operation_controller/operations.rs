@@ -2943,10 +2943,45 @@ impl FileOperationController {
         is_move: bool,
         placement: TransferPlacement,
     ) {
+        Self::transfer_paths_inner(state, window, is_move, placement, false);
+    }
+
+    /// 別名でコピー / 移動（#1473 第 1 段階）。`copy-as` / `move-as` の入口。
+    ///
+    /// 対象は**1 件だけ**。2 件以上なら断って知らせる（複数件のワイルドカード変換は第 2 段階で、
+    /// この入口は受け付けない）。宛先入力ダイアログを**ペイン数や `ask_transfer_destination` に
+    /// 依らず**開き、宛先の下に「名前」の行（初期値＝出所の項目名）を出す。それ以外の門番
+    /// （ルート・出所 FS・読み取り専用）と投入の経路は [`Self::handle_transfer_paths`] と同じ。
+    pub fn handle_transfer_as(state: &mut WindowState, window: HWND, is_move: bool) {
+        Self::transfer_paths_inner(state, window, is_move, TransferPlacement::Flat, true);
+    }
+
+    /// コピー / 移動の入口の本体。`rename` が真なら別名でコピー / 移動（#1473）。
+    fn transfer_paths_inner(
+        state: &mut WindowState,
+        window: HWND,
+        is_move: bool,
+        placement: TransferPlacement,
+        rename: bool,
+    ) {
         let active_index = state.ui.pane_manager.active_pane_index();
         // 選択が空なら黙って戻る。**ルート判定より前**に置くこと——空の選択に対して
         // 「ルートは転送できません」を出さないため。
-        if Self::selection_operation_items(state).is_empty() {
+        let item_count = Self::selection_operation_items(state).len();
+        if item_count == 0 {
+            LayoutController::restore_focus(state);
+            return;
+        }
+        // 別名でコピー / 移動は 1 件だけ（#1473）。名前は 1 つしか訊けないので、複数件に
+        // 配る手段が無い——複製が複数件で名前を訊かない（#1427）のと同じ形。空の選択より後・
+        // ルート判定より前に置くのは、空なら黙って戻る規則を保ちつつ、断る理由を 1 つに
+        // するため（2 件のうち 1 件がルートでも、先に言うべきは「1 件だけ」）。
+        if rename && item_count > 1 {
+            crate::presentation::error_notification::ErrorPresenter::post_message(
+                window,
+                &crate::fl!("error-title-default"),
+                &crate::fl!("error-transfer-as-single-only"),
+            );
             LayoutController::restore_focus(state);
             return;
         }
@@ -2999,7 +3034,8 @@ impl FileOperationController {
 
         // 2 ペインで宛先の確認を求められていなければ、反対ペインへ即投入する（現行挙動）。
         // 設定を解くのは 2 ペインのときだけ——1 ペインは元から尋ねるので読む必要が無い。
-        if dual && !state.confirmation_policy().asks_transfer_destination() {
+        // 別名でコピー / 移動（#1473）は名前を訊くのが目的なので、この分岐を通らず常に尋ねる。
+        if dual && !rename && !state.confirmation_policy().asks_transfer_destination() {
             let vp = state.ui.pane_manager.panes[target_index]
                 .get_current_path()
                 .clone();
@@ -3034,6 +3070,10 @@ impl FileOperationController {
         let initial = state.ui.pane_manager.panes[target_index]
             .get_current_path()
             .to_input_default();
+        // 名前欄の初期値は出所の項目名（#1473）。`sources` は 1 件と上で確かめてある。
+        // `TransferSource::name` は一覧の項目名そのもの（`same_fs_sources` が `SelectionEntry`
+        // から写す）で、フラット ID の FS でも実名と一致する。
+        let rename_from = rename.then(|| sources[0].name.clone());
         // **投函して開く**（#1942）——ここは `&mut WindowState` を握った文脈で、モーダルループを
         // 回すと再入した `wnd_proc` が作る借用と重なる。門番を通した `sources` はそのまま
         // 連れていく。
@@ -3044,6 +3084,7 @@ impl FileOperationController {
                 dest_pane_index: target_index,
                 initial,
                 sources,
+                rename_from,
             },
         );
     }
@@ -3068,6 +3109,11 @@ impl FileOperationController {
     /// `unattended` だけを上書きして投入する——設定を読むのは即投入の経路と同じ 1 回で、
     /// 初期値と投入される方針が同じ世代から来る。選択は設定へ書き戻さない（1 回きり）。
     ///
+    /// 別名でコピー / 移動（#1473）なら `rename_from` に出所の項目名が載り、ダイアログに
+    /// 「名前」の行が加わる。確定した名前の扱いは [`Self::renamed_sources`] の規則で、
+    /// 名前にできない綴りなら**投入せずに断る**——利用者が名指しした名前を黙って元の名前へ
+    /// 倒すと、頼んでいない名前で運ばれる。
+    ///
     /// # Safety
     ///
     /// UI スレッドから呼ぶこと。`window` はメインウィンドウであること。
@@ -3077,6 +3123,7 @@ impl FileOperationController {
         dest_pane_index: usize,
         initial: String,
         sources: Vec<TransferSource>,
+        rename_from: Option<String>,
     ) {
         // --- 1. 開く前 ---
         let Some(state) = (unsafe { popup_host::state_of(window) }) else {
@@ -3092,10 +3139,11 @@ impl FileOperationController {
         }
         let ctx = OperationContext::from_state(state);
         let current_path = initial;
-        let title = if is_move {
-            crate::fl!("toolbar-move")
-        } else {
-            crate::fl!("toolbar-copy")
+        let title = match (is_move, rename_from.is_some()) {
+            (true, true) => crate::fl!("cmd-edit-move-as"),
+            (false, true) => crate::fl!("cmd-edit-copy-as"),
+            (true, false) => crate::fl!("toolbar-move"),
+            (false, false) => crate::fl!("toolbar-copy"),
         };
         let dialog_service = ctx.dialog_service.clone();
         // 転送の振る舞いは設定から 1 回だけ解く。値だけの構造体なので、モーダル越しに
@@ -3109,6 +3157,7 @@ impl FileOperationController {
                 &title,
                 &current_path,
                 policy.unattended,
+                rename_from.as_deref(),
                 ctx.history,
                 ctx.font,
                 ctx.history_manager,
@@ -3123,12 +3172,24 @@ impl FileOperationController {
         let Some(state) = (unsafe { popup_host::state_of(window) }) else {
             return;
         };
-        let Some((dest_path_str, chosen_policy)) = answer else {
+        let Some((dest_path_str, chosen_policy, new_name)) = answer else {
             LayoutController::restore_focus(state);
             return;
         };
         // ダイアログで選ばれた方針をこの転送にだけ効かせる（#2017）。
         policy.unattended = chosen_policy;
+        // 名前欄の答えを項目列へ写す（#1473）。名前にできない綴りなら投入しない。
+        let typed_name = new_name.clone().unwrap_or_default();
+        let Some(sources) = Self::renamed_sources(sources, rename_from.as_deref(), new_name)
+        else {
+            crate::presentation::error_notification::ErrorPresenter::post_message(
+                window,
+                &crate::fl!("error-title-default"),
+                &crate::fl!("error-invalid-file-name", name = typed_name),
+            );
+            LayoutController::restore_focus(state);
+            return;
+        };
         let vp = crate::domain::virtual_path::VirtualPath::from_string(&dest_path_str);
         // 実体を持たない合成ビュー（検索 #482 / タグ集約 #1318）は宛先にできない
         if vp.is_synthetic_view() {
@@ -3158,6 +3219,38 @@ impl FileOperationController {
                 LayoutController::restore_focus(state);
             }
         }
+    }
+
+    /// 名前欄の答えを項目列へ写す（#1473 別名でコピー / 移動）。
+    ///
+    /// 規則は 3 つ:
+    ///
+    /// - 名前の行が無かった（`rename_from` が `None`＝素の `C` / `M`）か、空のまま・出所と同じ
+    ///   名前で確定した → **素のコピー / 移動**（`dest_name` は載せない）。複製（#1427）が
+    ///   「同じ名前なら何もしない」のとは違い、宛先を変えて名前はそのままという使い方は
+    ///   別名でコピーとして正当なので、投入はする。
+    /// - 名前にできる綴り（[`TransferSource::with_new_name`]）→ 1 件目に載せる。
+    /// - 名前にできない綴り → `None`。呼び出し側が断って知らせる。
+    ///
+    /// 空を「出所の名前のまま」に倒すのは、名前欄を消してしまった打鍵を「名前なし」として
+    /// 断るより、頼んだとおりの場所へ元の名前で運ぶほうが利用者の意図に近いため（宛先の
+    /// 入力欄が空のときと同じ向き）。
+    fn renamed_sources(
+        mut sources: Vec<TransferSource>,
+        rename_from: Option<&str>,
+        new_name: Option<String>,
+    ) -> Option<Vec<TransferSource>> {
+        let Some(rename_from) = rename_from else {
+            return Some(sources);
+        };
+        let Some(new_name) = new_name.filter(|n| !n.is_empty() && n != rename_from) else {
+            return Some(sources);
+        };
+        // `rename_from` が載るのは 1 件のときだけ（投函側の門番）。空なら写す先が無い。
+        let first = sources.pop()?;
+        let renamed = first.with_new_name(&new_name)?;
+        sources.push(renamed);
+        Some(sources)
     }
 
     /// 宛先が決まった転送を投入する（2 ペインなら即、1 ペインならダイアログの後）。

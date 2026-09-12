@@ -190,10 +190,12 @@ type SplitDialogCall = (String, String, Vec<String>);
 type CreateDirDialogResult = (String, bool, bool);
 /// 展開先ダイアログ（#1364）の戻り値 ＝ (入力された展開先, 単一ルートを剥がすか)。
 type ExtractDialogResult = (String, bool);
-/// 宛先入力ダイアログ（#2017）の戻り値 ＝ (入力された宛先, 選ばれた衝突方針)。
-type TransferDestDialogResult = (String, Option<UnattendedPolicy>);
-/// 宛先入力ダイアログへ渡された引数 ＝ (タイトル, 初期値, 初期方針)。
-type TransferDestDialogCall = (String, String, Option<UnattendedPolicy>);
+/// 宛先入力ダイアログ（#2017 / #1473）の戻り値
+/// ＝ (入力された宛先, 選ばれた衝突方針, 名前欄の文字列〔行が無ければ `None`〕)。
+type TransferDestDialogResult = (String, Option<UnattendedPolicy>, Option<String>);
+/// 宛先入力ダイアログへ渡された引数 ＝ (タイトル, 初期値, 初期方針, 名前行の初期値)。
+/// 4 つめは `copy-as` / `move-as`（#1473）から開いたときだけ `Some`。
+type TransferDestDialogCall = (String, String, Option<UnattendedPolicy>, Option<String>);
 
 pub struct MockDialogService {
     pub error_calls: Arc<Mutex<Vec<(String, String)>>>,
@@ -300,8 +302,10 @@ pub struct MockDialogService {
     /// 宛先入力ダイアログ（`show_transfer_dest_dialog`）の戻り値（#2017）。`None` を積むと
     /// キャンセル相当。
     pub transfer_dest_results: Arc<Mutex<VecDeque<Option<TransferDestDialogResult>>>>,
-    /// 宛先入力ダイアログに渡された `(タイトル, 初期値, 初期方針)` の記録。**初期方針まで
-    /// 記録する**のは、設定の値がコンボの初期値へ届いていることをテストで確かめるため。
+    /// 宛先入力ダイアログに渡された `(タイトル, 初期値, 初期方針, 名前行の初期値)` の記録。
+    /// **初期方針まで記録する**のは、設定の値がコンボの初期値へ届いていることをテストで
+    /// 確かめるため。名前行の初期値（#1473）は、素の `C` / `M` に名前欄が漏れていないことと、
+    /// 出所名が初期値に座っていることを見るため。
     pub transfer_dest_calls: Arc<Mutex<Vec<TransferDestDialogCall>>>,
 }
 
@@ -356,8 +360,19 @@ impl MockDialogService {
         self.input_results.lock().unwrap().push_back(result);
     }
 
-    /// 宛先入力ダイアログ（#2017）の戻り値を積む。`None` はキャンセル相当。
+    /// 宛先入力ダイアログ（#2017）の戻り値を**名前欄なし**で積む。`None` はキャンセル相当。
+    ///
+    /// 名前欄まで指定したいテスト（#1473）は
+    /// [`push_transfer_dest_result_named`](Self::push_transfer_dest_result_named) を使う。
     pub fn push_transfer_dest_result(&self, result: Option<(String, Option<UnattendedPolicy>)>) {
+        self.transfer_dest_results
+            .lock()
+            .unwrap()
+            .push_back(result.map(|(path, policy)| (path, policy, None)));
+    }
+
+    /// 宛先入力ダイアログの戻り値を名前欄の文字列つきで積む（#1473）。`None` はキャンセル相当。
+    pub fn push_transfer_dest_result_named(&self, result: Option<TransferDestDialogResult>) {
         self.transfer_dest_results.lock().unwrap().push_back(result);
     }
 
@@ -655,17 +670,19 @@ impl DialogService for MockDialogService {
         title: &str,
         initial_value: &str,
         initial_policy: Option<UnattendedPolicy>,
+        rename_from: Option<&str>,
         _history: Vec<String>,
         _h_font: windows::Win32::Graphics::Gdi::HFONT,
         _history_manager: std::sync::Arc<crate::application::history_manager::HistoryManager>,
         _registered_folder_manager: std::sync::Arc<
             crate::application::registered_folder_manager::RegisteredFolderManager,
         >,
-    ) -> anyhow::Result<Option<(String, Option<UnattendedPolicy>)>> {
+    ) -> anyhow::Result<Option<(String, Option<UnattendedPolicy>, Option<String>)>> {
         self.transfer_dest_calls.lock().unwrap().push((
             title.to_string(),
             initial_value.to_string(),
             initial_policy,
+            rename_from.map(str::to_string),
         ));
         Ok(self
             .transfer_dest_results
