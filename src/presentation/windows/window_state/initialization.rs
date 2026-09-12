@@ -291,6 +291,7 @@ impl WindowState {
             progress_dialogs: Default::default(),
             current_op_label: None,
             pending_op_labels: Default::default(),
+            job_history: Default::default(),
             pending_apply_view_props: Default::default(),
             pending_folder_sync: Default::default(),
             pending_file_verify: Default::default(),

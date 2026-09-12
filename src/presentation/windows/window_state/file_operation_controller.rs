@@ -242,7 +242,16 @@ impl FileOperationController {
         UndoController::handle_completion(state, job_id, op_type, result.is_ok(), transfer_undo);
 
         state.ui.processing_tasks_count = state.ui.processing_tasks_count.saturating_sub(1);
-        state.ui.pending_op_labels.remove(&job_id);
+        let label = state.ui.pending_op_labels.remove(&job_id);
+        // 完了したジョブをセッション内履歴へ（#2020）。registry は notify_complete の前に消えて
+        // いるので、ここで受けた材料（ラベル・結果・報告）が履歴の全てになる。
+        state.ui.job_history.push(Self::completed_job_record(
+            job_id,
+            op_type,
+            label,
+            &result,
+            transfer_report.as_ref(),
+        ));
         StatusUiController::update_status_bar(state);
 
         // 運ばれなかった項目の一覧（#1904）をこの後に出すなら、**同じことを言うモーダルを
@@ -360,6 +369,77 @@ impl FileOperationController {
         let title = crate::fl!("error-title-with-op", opname = op_name);
 
         crate::presentation::error_notification::ErrorPresenter::post_notify(window, &title, error);
+    }
+
+    /// 完了したジョブをセッション内履歴（#2020）の 1 件へ組む。
+    ///
+    /// - `operation`: ラベルの動詞が非空ならそれ、無ければ `op_type` から引いた既定名
+    ///   （`job_list::job_rows` の「ラベルが無いジョブでも行は落とさない」フォールバックと
+    ///   同じ形）。
+    /// - `detail`: キャンセルでなければエラー本文（ロケール解決済み）を 1 行目に、報告が
+    ///   あれば運ばれなかった項目の一覧を続ける。
+    fn completed_job_record(
+        job_id: crate::application::job_manager::JobId,
+        op_type: usize,
+        label: Option<super::op_label::OpLabel>,
+        result: &Result<(), AppError>,
+        report: Option<&crate::application::job_manager::TransferReport>,
+    ) -> crate::presentation::components::job_history::CompletedJob {
+        use crate::presentation::components::job_history::{detail_text, outcome_of};
+        use crate::presentation::windows::window_state::transfer_report_controller::{
+            ReportLabels, report_rows,
+        };
+
+        let operation = label
+            .as_ref()
+            .map(|l| l.operation.clone())
+            .filter(|op| !op.is_empty())
+            .unwrap_or_else(|| FileOperationLogic::get_operation_name(op_type));
+        let target = label.and_then(|l| l.target).unwrap_or_default();
+
+        let error = match result {
+            Err(e) if !matches!(e, AppError::OperationCancelled) => {
+                Some(crate::presentation::error_notification::ErrorPresenter::localize(e))
+            }
+            _ => None,
+        };
+
+        let rows = report
+            .map(|report| {
+                report_rows(
+                    &report.unfinished,
+                    &ReportLabels {
+                        skipped: &crate::fl!("transfer-report-reason-skipped"),
+                        failed: &crate::fl!("transfer-report-reason-failed"),
+                        unknown: &crate::fl!("transfer-report-reason-unknown"),
+                    },
+                    &|detail| match detail {
+                        crate::domain::file_system::FailureDetail::Raw(text) => text.clone(),
+                        crate::domain::file_system::FailureDetail::Localized { key, args } => {
+                            crate::presentation::error_notification::ErrorPresenter::localize_parts(
+                                key, args,
+                            )
+                        }
+                    },
+                )
+            })
+            .unwrap_or_default();
+
+        let detail = detail_text(
+            error.as_deref(),
+            &rows,
+            &crate::fl!("job-list-detail-unfinished", count = rows.len()),
+            &|n| crate::fl!("job-list-detail-more", count = n),
+        );
+
+        crate::presentation::components::job_history::CompletedJob {
+            id: job_id,
+            operation,
+            target,
+            outcome: outcome_of(result, report.is_some()),
+            detail,
+            at: chrono::Local::now(),
+        }
     }
 
     fn close_progress_dialog(
@@ -1011,6 +1091,7 @@ mod tests {
             progress_dialogs: Default::default(),
             current_op_label: None,
             pending_op_labels: Default::default(),
+            job_history: Default::default(),
             pending_apply_view_props: Default::default(),
             pending_folder_sync: Default::default(),
             pending_file_verify: Default::default(),

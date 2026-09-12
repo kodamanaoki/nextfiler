@@ -1828,3 +1828,5 @@ job-list-summary = { $count } job(s) running or waiting.
 # An empty list gets its own wording rather than a count of zero (same call as the history).
 job-list-empty = No jobs are running or waiting.
 job-list-cancel-selected = Cancel Job
+job-list-detail-unfinished = Items not transferred ({ $count }):
+job-list-detail-more = … and { $count } more

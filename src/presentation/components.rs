@@ -5,6 +5,7 @@ pub mod date_time_field;
 pub mod drive_bar;
 pub mod home_view;
 pub mod info_tip;
+pub mod job_history;
 pub mod job_list;
 pub mod menu;
 pub mod menu_builder;

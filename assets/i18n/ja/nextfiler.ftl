@@ -1816,3 +1816,5 @@ job-list-summary = 実行中・待機中のジョブが { $count } 件ありま�
 # 0 件は件数ではなく専用の文言を出す（通知履歴と同じ判断）。
 job-list-empty = 実行中・待機中のジョブはありません。
 job-list-cancel-selected = ジョブを中止
+job-list-detail-unfinished = 運ばれなかった項目（{ $count } 件）:
+job-list-detail-more = … ほか { $count } 件
