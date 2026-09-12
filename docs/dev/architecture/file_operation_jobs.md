@@ -480,6 +480,12 @@ let jobs: Vec<JobDescriptor> = job_manager.list_jobs(); // 未完了ジョブを
   だけなので、行はその 2 つを突き合わせて組む（`presentation/components/job_list.rs`）。
   一覧からの中止は進捗ダイアログの中止ボタンと同じ `AppMessage::FileOpCancel` へ落ち、
   合流点は `handle_file_op_cancel` の 1 つのまま。
+  - 旗が**項目の内部**まで届くかは FS 側の配線で決まる。複製（`DuplicateJob` →
+    `WritableFileSystem::duplicate_item`）は #2066 まで旗の引数を持たず、項目の間でしか止まれなかった
+    ——利用者が選ぶのは大抵 1 件なので「ジョブを中止」が一度も効かない形。いまはローカルが
+    中止専用の `ProgressSink`（進捗コールバック無し）を `Advise` してシェル転送の内部で止まり、
+    子を 1 つずつ運ぶ FS（REST クラウド／Graph／S3）は子の間で見る。進捗通知を足していないので
+    自前の進捗ダイアログの生成条件には触れず、シェルの進行状況窓（#1021）と二重にはならない。
 - 完了したジョブは registry に残らない（上の #450）ので、完了通知の合流点
   `handle_file_op_complete` が `UIState::job_history`（#2020、
   `presentation/components/job_history.rs`。直近 100 件・セッション内のみ）へ種別・対象・

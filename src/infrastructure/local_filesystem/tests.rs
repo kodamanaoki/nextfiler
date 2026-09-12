@@ -1479,6 +1479,46 @@ fn test_duplicate_item() {
     assert!(temp_path.join(new_name).exists()); // Duplicate should exist
 }
 
+/// #2066: 中止の旗は複製の**内部**（シェル転送）にも届き、`OperationCancelled` で終わって
+/// 宛先を作らないこと。
+///
+/// 旗を先に立てて渡す——sink の最初のコールバックで中断されるので、複製の中身の大きさに
+/// 依らず決定的。`ProgressSink` を `Advise` していなかった以前の実装では旗を見る場が無く、
+/// `Ok` で宛先ができる（ジョブ一覧の「ジョブを中止」が 2 GB でも 20000 件でも効かなかった形）。
+///
+/// 結末が `Err(cancelled)` で来るか `Ok` + `GetAnyOperationsAborted` で来るかはシェルの都合で、
+/// どちらでも `OperationCancelled` に畳む（本体の doc）。ここではその外側だけを固定する。
+#[test]
+fn duplicate_item_stops_when_the_cancel_flag_is_raised() {
+    use std::sync::atomic::AtomicBool;
+
+    let _com = ComScope::new();
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let temp_path = temp_dir.path();
+    let file_path = temp_path.join("original.txt");
+    std::fs::write(&file_path, b"payload").expect("Failed to create file");
+
+    let fs = LocalFileSystem::new();
+    let cancel = AtomicBool::new(true);
+    let res = fs.duplicate_item(&file_path, temp_path, "duplicate.txt", None, Some(&cancel));
+
+    assert!(
+        matches!(res, Err(AppError::OperationCancelled)),
+        "旗が立っていれば中止で終わること: {res:?}"
+    );
+    assert!(file_path.exists(), "出所は無傷");
+    assert!(
+        !temp_path.join("duplicate.txt").exists(),
+        "中止した複製は宛先を作らない"
+    );
+
+    // 対照: 旗が伏せてあれば同じ呼び出しが複製を作る（旗の有無だけが差）。
+    cancel.store(false, std::sync::atomic::Ordering::Relaxed);
+    fs.duplicate_item(&file_path, temp_path, "duplicate.txt", None, Some(&cancel))
+        .expect("旗が伏せてあれば複製できること");
+    assert!(temp_path.join("duplicate.txt").exists());
+}
+
 /// **ローカルの複製は更新日時を保つ**（#1835）。
 ///
 /// クラウド側の複製（`RestCloudFileSystem::duplicate_item`）を出所の日時に揃えたのは、

@@ -1246,18 +1246,35 @@ fn duplicate_flags(owner_hwnd: HWND) -> FILEOPERATION_FLAGS {
 /// 単一項目を同じ親フォルダーへ別名でコピーする（複製）。
 ///
 /// copy/move と違い、**owner を持つ呼び出しでは `FOF_SILENT` を付けない**（#1021。判定は
-/// [`duplicate_flags`]）。`DuplicateJob` は `JobContext` を使わず、この関数も `ProgressSink` を
-/// `Advise` しないため進捗通知が一切発生せず、自前の進捗ダイアログは生成されない（生成条件は
-/// 最初の進捗通知受信。`docs/dev/specs/ui/dialogs/progress.md`）。ここでシェル進捗まで消すと、
-/// 大きなファイルの複製中に進捗もキャンセル手段も無くなる。owner を持たない呼び出し
-/// （テスト）だけは抑止する——そちらに見せる相手は居ない（#1922）。
+/// [`duplicate_flags`]）。この関数が `Advise` する [`ProgressSink`] は**中止の旗だけを見る**
+/// （進捗コールバック無し）ので、シェルからの通知はここで止まり、上の `DuplicateJob` へ
+/// バイト進捗が届くことはない。自前の進捗ダイアログを出す材料は `DuplicateJob` が項目ごとに
+/// 出す件数の進捗だけで、1 件の複製では表示条件（`processed_items > 0`）に届かず生成されない
+/// （`docs/dev/specs/ui/dialogs/progress.md`）。だからここでシェル進捗まで消すと、大きな
+/// ファイルの複製中に進捗表示が無くなる。owner を持たない呼び出し（テスト）だけは抑止する
+/// ——そちらに見せる相手は居ない（#1922）。
+///
+/// # 中止はシェルの窓とアプリの「中止」の 2 口、合流点は `PerformOperations` の中断（#2066）
+///
+/// `cancellation_token` は `DuplicateJob` が `JobContext` の旗をそのまま渡す。旗が立つと sink の
+/// 各コールバック（[`ProgressSink::check_cancel`]）が `ERROR_CANCELLED` を返し、シェルが操作を
+/// 中断する。以前は sink を `Advise` していなかったので、ジョブ一覧の「ジョブを中止」は
+/// **項目の間でしか効かず**、利用者が選ぶのは大抵 1 件なので 2 GB のファイルも 20000 件の
+/// フォルダーも完走した（#2020 の実機検証）。シェルの窓の「キャンセル」はそれ以前から
+/// 効いていて、どちらも `PerformOperations` の結末に集まる。
+///
+/// 結末の読み方は [`transfer_items`] と同じ 2 段。`Err` はコードで
+/// [`win32_error_codes::is_cancelled`]、`Ok` でも `GetAnyOperationsAborted()` が真なら
+/// **成功とは言わない**（#578）。1 件の操作なので、#1904 が転送で分けた「スキップで説明の付く
+/// 中断」は起きない——中断されたなら作られていない。
+///
+/// [`ProgressSink::check_cancel`]: crate::infrastructure::local_filesystem::progress_sink::ProgressSink
 pub fn duplicate_item(
     src: &Path,
     new_name: &str,
     owner: Option<isize>,
     cancellation_token: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<(), AppError> {
-    let _ = cancellation_token; // M2（#2066）で ProgressSink へ配線する
     validation::validate_new_file_name(new_name)?;
     let src = crate::domain::virtual_path::normalize_path_buf(src);
     // 複製も [`transfer_items`] と同じシェル解決を通るので、末尾ピリオド / スペースの名前を
@@ -1284,40 +1301,61 @@ pub fn duplicate_item(
             .SetOperationFlags(duplicate_flags(owner_hwnd))
             .map_err(|e| AppError::Io(e.into()))?;
 
+        // 中止の旗だけを見る sink（#2066）。進捗コールバックを渡さないので、シェルの通知は
+        // ここで止まり、自前の進捗ダイアログの生成条件（進捗通知）には触れない。
+        // `Advise` の失敗（cookie 0）は無視する——旗が届かないだけで複製そのものは成立する。
+        let cancel_ptr = cancellation_token.map(|t| t as *const _);
+        let sink: IFileOperationProgressSink = ProgressSink::new(cancel_ptr, None).into();
+        let cookie = file_op.Advise(&sink).unwrap_or(0);
+
         let src_wide = to_wide(src.as_os_str());
         let src_item: IShellItem = SHCreateItemFromParsingName(PCWSTR(src_wide.as_ptr()), None)
             .map_err(|e| AppError::Io(e.into()))?;
 
         let new_name_wide: Vec<u16> = new_name.encode_utf16().chain(std::iter::once(0)).collect();
 
-        if let Some(parent_path) = src.parent() {
-            let parent_wide = to_wide(parent_path.as_os_str());
-            let parent_item: IShellItem =
-                SHCreateItemFromParsingName(PCWSTR(parent_wide.as_ptr()), None)
-                    .map_err(|e| AppError::Io(e.into()))?;
-
-            // queue の失敗を捨てない（#1720）。捨てると空の `PerformOperations()` が返す
-            // `E_UNEXPECTED`＝「致命的なエラーです。」だけが出て、理由が利用者に伝わらない。
-            file_op
-                .CopyItem(
-                    &src_item,
-                    &parent_item,
-                    PCWSTR(new_name_wide.as_ptr()),
-                    None,
-                )
+        let Some(parent_path) = src.parent() else {
+            return Err(AppError::InvalidPath(
+                "Source has no parent".to_string().into(),
+            ));
+        };
+        let parent_wide = to_wide(parent_path.as_os_str());
+        let parent_item: IShellItem =
+            SHCreateItemFromParsingName(PCWSTR(parent_wide.as_ptr()), None)
                 .map_err(|e| AppError::Io(e.into()))?;
-            let op_res = file_op.PerformOperations();
-            if let Err(e) = op_res {
+
+        // queue の失敗を捨てない（#1720）。捨てると空の `PerformOperations()` が返す
+        // `E_UNEXPECTED`＝「致命的なエラーです。」だけが出て、理由が利用者に伝わらない。
+        file_op
+            .CopyItem(
+                &src_item,
+                &parent_item,
+                PCWSTR(new_name_wide.as_ptr()),
+                None,
+            )
+            .map_err(|e| AppError::Io(e.into()))?;
+        let op_res = file_op.PerformOperations();
+        if cookie != 0 {
+            let _ = file_op.Unadvise(cookie);
+        }
+        match op_res {
+            Err(e) => {
                 let code = e.code().0 as u32;
-                if code == 0x80270000 || code == 0x800704C7 {
+                if win32_error_codes::is_cancelled(code) {
                     return Err(AppError::OperationCancelled);
                 }
                 return Err(AppError::Io(e.into()));
             }
-        } else {
-            return Err(AppError::InvalidPath(
-                "Source has no parent".to_string().into(),
-            ));
+            // `S_OK` でも中断の印が立っていれば成功と言わない（#578。読み方は doc）。
+            Ok(()) => {
+                let aborted = file_op
+                    .GetAnyOperationsAborted()
+                    .map(|b| b.as_bool())
+                    .unwrap_or(false);
+                if aborted {
+                    return Err(AppError::OperationCancelled);
+                }
+            }
         }
     }
     Ok(())
