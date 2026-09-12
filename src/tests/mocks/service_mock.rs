@@ -2,6 +2,7 @@ use crate::application::job_manager::{FileOperationNotifier, JobId};
 use crate::domain::ProgressInfo;
 use crate::domain::archive_format::{ArchiveFormat, CompressionLevel};
 use crate::domain::error::AppError;
+use crate::domain::job_ui::UnattendedPolicy;
 use crate::presentation::dialogs::duplicate_dialog::DeleteTarget;
 use crate::presentation::dialogs::file_operation_dialog::CompressChoice;
 use crate::presentation::dialogs::service::{DialogService, ProgressDialog};
@@ -189,6 +190,10 @@ type SplitDialogCall = (String, String, Vec<String>);
 type CreateDirDialogResult = (String, bool, bool);
 /// 展開先ダイアログ（#1364）の戻り値 ＝ (入力された展開先, 単一ルートを剥がすか)。
 type ExtractDialogResult = (String, bool);
+/// 宛先入力ダイアログ（#2017）の戻り値 ＝ (入力された宛先, 選ばれた衝突方針)。
+type TransferDestDialogResult = (String, Option<UnattendedPolicy>);
+/// 宛先入力ダイアログへ渡された引数 ＝ (タイトル, 初期値, 初期方針)。
+type TransferDestDialogCall = (String, String, Option<UnattendedPolicy>);
 
 pub struct MockDialogService {
     pub error_calls: Arc<Mutex<Vec<(String, String)>>>,
@@ -292,6 +297,12 @@ pub struct MockDialogService {
     /// 展開先ダイアログに渡された `(初期値, 初期チェック状態)` の記録。**初期チェックまで
     /// 記録する**のは、前回の選択が設定から復元されることをテストで確かめるため。
     pub extract_calls: Arc<Mutex<Vec<(String, bool)>>>,
+    /// 宛先入力ダイアログ（`show_transfer_dest_dialog`）の戻り値（#2017）。`None` を積むと
+    /// キャンセル相当。
+    pub transfer_dest_results: Arc<Mutex<VecDeque<Option<TransferDestDialogResult>>>>,
+    /// 宛先入力ダイアログに渡された `(タイトル, 初期値, 初期方針)` の記録。**初期方針まで
+    /// 記録する**のは、設定の値がコンボの初期値へ届いていることをテストで確かめるため。
+    pub transfer_dest_calls: Arc<Mutex<Vec<TransferDestDialogCall>>>,
 }
 
 impl MockDialogService {
@@ -336,11 +347,18 @@ impl MockDialogService {
             create_dir_calls: Arc::new(Mutex::new(Vec::new())),
             extract_results: Arc::new(Mutex::new(VecDeque::new())),
             extract_calls: Arc::new(Mutex::new(Vec::new())),
+            transfer_dest_results: Arc::new(Mutex::new(VecDeque::new())),
+            transfer_dest_calls: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
     pub fn push_input_result(&self, result: Option<String>) {
         self.input_results.lock().unwrap().push_back(result);
+    }
+
+    /// 宛先入力ダイアログ（#2017）の戻り値を積む。`None` はキャンセル相当。
+    pub fn push_transfer_dest_result(&self, result: Option<(String, Option<UnattendedPolicy>)>) {
+        self.transfer_dest_results.lock().unwrap().push_back(result);
     }
 
     /// 新規フォルダー作成ダイアログの戻り値を**「作成後に開かない」で**積む（#1412）。
@@ -629,6 +647,32 @@ impl DialogService for MockDialogService {
             .unwrap()
             .push((initial_value.to_string(), initially_checked));
         Ok(self.extract_results.lock().unwrap().pop_front().flatten())
+    }
+
+    fn show_transfer_dest_dialog(
+        &self,
+        _parent: HWND,
+        title: &str,
+        initial_value: &str,
+        initial_policy: Option<UnattendedPolicy>,
+        _history: Vec<String>,
+        _h_font: windows::Win32::Graphics::Gdi::HFONT,
+        _history_manager: std::sync::Arc<crate::application::history_manager::HistoryManager>,
+        _registered_folder_manager: std::sync::Arc<
+            crate::application::registered_folder_manager::RegisteredFolderManager,
+        >,
+    ) -> anyhow::Result<Option<(String, Option<UnattendedPolicy>)>> {
+        self.transfer_dest_calls.lock().unwrap().push((
+            title.to_string(),
+            initial_value.to_string(),
+            initial_policy,
+        ));
+        Ok(self
+            .transfer_dest_results
+            .lock()
+            .unwrap()
+            .pop_front()
+            .flatten())
     }
 
     fn show_archive_password_dialog(

@@ -697,6 +697,14 @@ op-create-dir-enter-created = Open the new folder after creating it
 # Checkbox in the extract destination dialog (#1364). Shown for whole-archive extraction only.
 op-extract-skip-single-root = Skip the top folder if the archive contains only one
 
+# Conflict-policy row in the copy / move destination dialog (#2017). Applies to that one transfer only.
+op-transfer-conflict-label = Conflict
+op-transfer-conflict-ask = Ask
+op-transfer-conflict-overwrite = Overwrite
+op-transfer-conflict-skip = Skip
+op-transfer-conflict-keep-both = Keep both
+op-transfer-conflict-newer = Keep the newer one
+
 # Password prompt for encrypted archives (#1397)
 archive-password-title = Enter Password
 archive-password-prompt = "{$name}" is password protected.
