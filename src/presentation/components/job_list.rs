@@ -93,15 +93,21 @@ pub fn is_user_visible(op_type: usize) -> bool {
 /// `op_type` から引ける（[`FileOperationLogic::get_operation_name`]）ので、**一覧から
 /// 消えるより名前だけでも出る**ほうがよい——キャンセルの入口はこの一覧しか無い。
 ///
+/// **文言の解決は引数で受ける**（`report_rows` と同じ形）。この関数の中で `fl!` を引くと、
+/// 同じテストバイナリの中で `i18n::init` を呼ぶテストが並行して走ったとき、2 回の
+/// 呼び出しの合間にローダーが差し替わって同じ入力から別の行ができる（#1663 と同じ型。
+/// `rows_compare_equal_when_nothing_changed` がフル `cargo test` で稀に落ちていた）。
+/// `operation_name_of` には本番なら [`FileOperationLogic::get_operation_name`] を渡し、
+/// テストでは純粋な閉包を渡す。
+///
 /// [`JobManager::list_jobs`]: crate::application::job_manager::JobManager::list_jobs
 /// [`FileOperationLogic::get_operation_name`]: crate::presentation::windows::window_state::file_operation_logic::FileOperationLogic::get_operation_name
 pub fn job_rows(
     jobs: &[JobDescriptor],
     labels: &HashMap<JobId, OpLabel>,
     status_labels: &JobListLabels,
+    operation_name_of: &dyn Fn(usize) -> String,
 ) -> Vec<JobRow> {
-    use crate::presentation::windows::window_state::file_operation_logic::FileOperationLogic;
-
     jobs.iter()
         .filter(|job| is_user_visible(job.op_type))
         .map(|job| {
@@ -109,7 +115,7 @@ pub fn job_rows(
             let operation = label
                 .map(|l| l.operation.clone())
                 .filter(|op| !op.is_empty())
-                .unwrap_or_else(|| FileOperationLogic::get_operation_name(job.op_type));
+                .unwrap_or_else(|| operation_name_of(job.op_type));
             let target = label.and_then(|l| l.target.clone()).unwrap_or_default();
             let submitted = DateTime::<Local>::from(job.submitted_at)
                 .format(TIME_FORMAT)
@@ -149,6 +155,17 @@ mod tests {
             running: "実行中",
             cancelling: "中止しています",
         }
+    }
+
+    /// ラベルが無いジョブの種別名。**i18n を引かない**純粋な写像にしておく——`fl!` で
+    /// 引くと、同じバイナリ内で `i18n::init` を呼ぶテストの進み具合で期待値が揺れる。
+    /// `op_type` を綴りに含めるので、どの種別から引かれたかも読める。
+    fn op_name(op_type: usize) -> String {
+        format!("op#{op_type}")
+    }
+
+    fn build_rows(jobs: &[JobDescriptor], op_labels: &HashMap<JobId, OpLabel>) -> Vec<JobRow> {
+        job_rows(jobs, op_labels, &labels(), &op_name)
     }
 
     fn descriptor(raw_id: u64, op_type: usize, status: JobStatus) -> JobDescriptor {
@@ -195,7 +212,7 @@ mod tests {
             descriptor(1, op::LIST_DIR, JobStatus::Running),
             descriptor(2, op::COPY_ITEMS, JobStatus::Queued),
         ];
-        let rows = job_rows(&jobs, &HashMap::new(), &labels());
+        let rows = build_rows(&jobs, &HashMap::new());
         assert_eq!(rows.len(), 1, "内部ジョブが行として残っている: {rows:?}");
         assert_eq!(rows[0].id, JobId::from_raw(2));
     }
@@ -308,13 +325,12 @@ mod tests {
     #[test]
     fn rows_fall_back_to_the_op_name_without_a_label() {
         let jobs = vec![descriptor(1, op::DELETE_ITEMS, JobStatus::Running)];
-        let rows = job_rows(&jobs, &HashMap::new(), &labels());
+        let rows = build_rows(&jobs, &HashMap::new());
 
         assert_eq!(rows.len(), 1, "ラベルが無い行が落とされている");
         assert_eq!(
             rows[0].operation,
-            crate::presentation::windows::window_state::file_operation_logic::FileOperationLogic
-                ::get_operation_name(op::DELETE_ITEMS),
+            op_name(op::DELETE_ITEMS),
             "種別が op_type から引かれていない"
         );
         assert!(rows[0].target.is_empty(), "対象が空になっていない");
@@ -330,12 +346,11 @@ mod tests {
         map.insert(JobId::from_raw(1), OpLabel::new(String::new()));
         let jobs = vec![descriptor(1, op::COPY_ITEMS, JobStatus::Running)];
 
-        let rows = job_rows(&jobs, &map, &labels());
+        let rows = build_rows(&jobs, &map);
 
         assert_eq!(
             rows[0].operation,
-            crate::presentation::windows::window_state::file_operation_logic::FileOperationLogic
-                ::get_operation_name(op::COPY_ITEMS),
+            op_name(op::COPY_ITEMS),
             "空文字のラベルがそのまま種別の列に出ている"
         );
     }
@@ -350,7 +365,7 @@ mod tests {
         );
         let jobs = vec![descriptor(7, op::COPY_ITEMS, JobStatus::Running)];
 
-        let rows = job_rows(&jobs, &map, &labels());
+        let rows = build_rows(&jobs, &map);
 
         assert_eq!(rows[0].operation, "コピー");
         assert_eq!(rows[0].target, "report.txt → D:\\backup");
@@ -367,7 +382,7 @@ mod tests {
             descriptor(5, op::MOVE_ITEMS, JobStatus::Queued),
             descriptor(9, op::DELETE_ITEMS, JobStatus::Queued),
         ];
-        let rows = job_rows(&jobs, &HashMap::new(), &labels());
+        let rows = build_rows(&jobs, &HashMap::new());
 
         let ids: Vec<u64> = rows.iter().map(|r| r.id.to_raw()).collect();
         assert_eq!(ids, vec![3, 5, 9]);
@@ -380,7 +395,7 @@ mod tests {
             descriptor(1, op::COPY_ITEMS, JobStatus::Running),
             descriptor(2, op::COPY_ITEMS, JobStatus::Queued),
         ];
-        let rows = job_rows(&jobs, &HashMap::new(), &labels());
+        let rows = build_rows(&jobs, &HashMap::new());
 
         assert_eq!(rows[0].status, "実行中");
         assert_eq!(rows[1].status, "待機中");
@@ -394,7 +409,7 @@ mod tests {
     #[test]
     fn a_cancelled_job_is_shown_as_cancelling_even_while_it_is_still_queued() {
         let jobs = vec![cancelling(1, op::COPY_ITEMS, JobStatus::Queued)];
-        let rows = job_rows(&jobs, &HashMap::new(), &labels());
+        let rows = build_rows(&jobs, &HashMap::new());
 
         assert_eq!(
             rows.len(),
@@ -408,7 +423,7 @@ mod tests {
     #[test]
     fn a_cancelled_running_job_is_shown_as_cancelling() {
         let jobs = vec![cancelling(1, op::COPY_ITEMS, JobStatus::Running)];
-        let rows = job_rows(&jobs, &HashMap::new(), &labels());
+        let rows = build_rows(&jobs, &HashMap::new());
         assert_eq!(rows[0].status, "中止しています");
     }
 
@@ -421,7 +436,7 @@ mod tests {
             cancelling(2, op::COPY_ITEMS, JobStatus::Queued),
             descriptor(3, op::COPY_ITEMS, JobStatus::Queued),
         ];
-        let rows = job_rows(&jobs, &HashMap::new(), &labels());
+        let rows = build_rows(&jobs, &HashMap::new());
 
         let statuses: Vec<&str> = rows.iter().map(|r| r.status.as_str()).collect();
         assert_eq!(statuses, vec!["実行中", "中止しています", "待機中"]);
@@ -431,14 +446,14 @@ mod tests {
     #[test]
     fn rows_compare_equal_when_nothing_changed() {
         let jobs = vec![descriptor(1, op::COPY_ITEMS, JobStatus::Running)];
-        let first = job_rows(&jobs, &HashMap::new(), &labels());
-        let second = job_rows(&jobs, &HashMap::new(), &labels());
+        let first = build_rows(&jobs, &HashMap::new());
+        let second = build_rows(&jobs, &HashMap::new());
         assert_eq!(first, second);
 
         let moved = vec![descriptor(1, op::COPY_ITEMS, JobStatus::Queued)];
         assert_ne!(
             first,
-            job_rows(&moved, &HashMap::new(), &labels()),
+            build_rows(&moved, &HashMap::new()),
             "状態が変わったのに等値と判定されている（一覧が更新されなくなる）"
         );
     }
