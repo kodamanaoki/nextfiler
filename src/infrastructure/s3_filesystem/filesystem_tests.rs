@@ -776,6 +776,49 @@ fn test_copy_conflict_cancel_stops_the_operation() {
     assert!(matches!(err, AppError::OperationCancelled), "got {err:?}");
 }
 
+/// #2066: 複製も中止の旗を見る。旗が立っていれば `OperationCancelled` で終わり、
+/// **キーを 1 つも複製しない**（`CopyObject` の PUT が 0 回）。
+///
+/// 旗を先に立てて渡すので、展開（HEAD / 一覧）は済んでもコピーのループの先頭で止まる。
+/// `duplicate_item` に旗を配線していない実装は PUT を 1 回打って `Ok` を返す。
+#[test]
+fn test_duplicate_stops_when_the_cancel_flag_is_raised() {
+    use std::sync::atomic::AtomicBool;
+
+    let mut server = mockito::Server::new();
+    let _src_head = server
+        .mock("HEAD", "/b/a.txt")
+        .with_status(200)
+        .with_header("Content-Length", "1")
+        .create();
+    // 宛先は存在しない（HEAD 404 → 一覧も空）。
+    let _dest_head = server.mock("HEAD", "/b/a~1.txt").with_status(404).create();
+    let _empty = mock_empty_listing(&mut server, "b");
+    let copy = server
+        .mock("PUT", "/b/a~1.txt")
+        .match_header("x-amz-copy-source", "/b/a.txt")
+        .with_status(200)
+        .with_body("<CopyObjectResult><ETag>\"e\"</ETag></CopyObjectResult>")
+        .expect(0)
+        .create();
+
+    let fs = fs_for(&server);
+    let cancel = AtomicBool::new(true);
+    let err = fs
+        .as_writable()
+        .unwrap()
+        .duplicate_item(
+            Path::new("/b/a.txt"),
+            Path::new("/b"),
+            "a~1.txt",
+            None,
+            Some(&cancel),
+        )
+        .unwrap_err();
+    assert!(matches!(err, AppError::OperationCancelled), "got {err:?}");
+    copy.assert();
+}
+
 // ─── object と同名 prefix の共存 ─────────────────────────────────────
 
 /// **S3 では `foo` オブジェクトと `foo/bar.txt` が共存できる。**
