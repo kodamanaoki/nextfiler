@@ -201,6 +201,10 @@ impl ExternalDropTarget {
         ctrl: bool,
         shift: bool,
     ) -> bool {
+        // 右ドラッグでもタグノード（#1770）ではメニューを出さない。コピー / 移動 /
+        // ショートカットのどれを選んでも付与になるメニューを見せるより、左ドラッグと同じ
+        // 判定へそのまま倒す。
+        let right = right && !self.drop_assigns_tag(target);
         let effect: Option<DropEffectKind> = if right {
             let (allow_link, style) = self
                 .with_state(|_p, state| {
@@ -231,6 +235,13 @@ impl ExternalDropTarget {
             FileOperationController::handle_internal_drop(state, parent, drop);
         })
         .is_some()
+    }
+
+    /// その宛先へのドロップがタグの付与か（#1770）。`WindowState` が既に無ければ偽
+    /// （破棄途中のドロップ。従来どおりメニューへ流れ、下の門番が拒否する）。
+    fn drop_assigns_tag(&self, target: DropDestination) -> bool {
+        self.with_state(|_p, state| FileOperationController::drop_assigns_tag(state, target))
+            .unwrap_or(false)
     }
 
     /// スクリーン座標の `POINTL` を、登録先の窓のクライアント座標へ変換する。
@@ -412,7 +423,9 @@ impl IDropTarget_Impl for ExternalDropTarget_Impl {
         // 禁止カーソルの場所で離してもメニューが開き、選んでも下の門番が転送を拒否する＝
         // 押せるのに何も起きない項目を見せることになる（PR#1739 レビュー P2）。
         let modifiers: Option<(bool, bool)> = target.and_then(|target| {
-            if !right {
+            // タグノード（#1770）では右ドラッグでもメニューを出さない（理由は
+            // `submit_virtual_internal_drop` と同じ）。修飾キーはどのみち付与では見ない。
+            if !right || self.drop_assigns_tag(target) {
                 return Some((
                     grfkeystate.0 & MK_CONTROL.0 != 0,
                     grfkeystate.0 & MK_SHIFT.0 != 0,

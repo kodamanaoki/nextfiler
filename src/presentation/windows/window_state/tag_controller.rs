@@ -154,6 +154,30 @@ impl TagController {
         }
     }
 
+    /// ツリーのタグノードへ D&D された項目へ、そのタグを付与する（#1770）。
+    ///
+    /// トグルではなく**付ける一方**。Files の「サイドバーのタグへドロップ」と同じで、
+    /// 既に付いている項目へ落としても外れない（落とす操作に「外す」の意図は無い）。外すのは
+    /// 右クリックの「タグ」サブメニュー / クイック付与の役目。
+    ///
+    /// `keys` は呼び出し側（`FileOperationController`）が転送と同じ材料から
+    /// `item_identity_key` の規則で導いたもの。定義の無いタグ（ツリーを作り直す前に消えた
+    /// ノード）は `assign` が `false` を返すので何も起きない。1 件でも変われば保存して、
+    /// バッジと横断集約ビューを追従させる（右クリック付与と同じ後始末）。変わったら `true`。
+    pub fn assign_dropped(state: &mut WindowState, tag: &TagId, keys: &[String]) -> bool {
+        let Some(store) = state.ui.tags.store().cloned() else {
+            return false;
+        };
+        let mut changed = false;
+        for key in keys {
+            changed |= store.assign(key, tag);
+        }
+        if changed {
+            Self::persist_and_refresh(state);
+        }
+        changed
+    }
+
     /// 対象の**どれか 1 つでも手動付与のタグ**が付いているか（「すべてのタグを外す」の可否）。
     ///
     /// [`menu_state`](Self::menu_state) と同じく、対象は呼び出し側が 1 回だけ求めたものを渡す。

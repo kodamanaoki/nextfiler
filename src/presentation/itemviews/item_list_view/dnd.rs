@@ -790,9 +790,11 @@ fn set_default_cursor() {
 }
 
 // Windows 標準のドラッグカーソル（`ole32.dll` リソース）。Explorer と同一の見た目。
-// 2=Drag(移動: 矢印＋点線枠) / 3=Drag Copy(コピー: 矢印＋枠＋「＋」)。不可はストック IDC_NO を使う。
+// 2=Drag(移動: 矢印＋点線枠) / 3=Drag Copy(コピー: 矢印＋枠＋「＋」) /
+// 4=Drag Link(リンク: 矢印＋枠＋曲がり矢印)。不可はストック IDC_NO を使う。
 const OLE_CURSOR_MOVE: u16 = 2;
 const OLE_CURSOR_COPY: u16 = 3;
+const OLE_CURSOR_LINK: u16 = 4;
 
 /// ドロップ効果に対応する D&D カーソル。Windows 標準（`ole32.dll`）の本物のドラッグカーソルを
 /// 使い、Explorer と同じ見た目にする。読み込めない場合のみ自作合成カーソル／ストックへフォールバック。
@@ -806,6 +808,12 @@ fn drag_cursor_for(effect: Option<DropEffectKind>, size: i32) -> Option<HCURSOR>
         None => unsafe { LoadCursorW(None, IDC_NO) }.ok(),
         Some(DropEffectKind::Copy) => load_ole_cursor(OLE_CURSOR_COPY, size)
             .or_else(|| badge_cursor(true))
+            .or_else(|| unsafe { LoadCursorW(None, IDC_ARROW) }.ok()),
+        // ショートカット作成（#590）とタグの付与（#1770）はどちらもコピー / 移動ではないので
+        // リンクの絵（OLE 経路で OS が出すものと同じ）。合成のフォールバックはリンク用を
+        // 持たないので移動と同じ枠だけのバッジへ落ちる。
+        Some(DropEffectKind::Link) => load_ole_cursor(OLE_CURSOR_LINK, size)
+            .or_else(|| badge_cursor(false))
             .or_else(|| unsafe { LoadCursorW(None, IDC_ARROW) }.ok()),
         Some(_) => load_ole_cursor(OLE_CURSOR_MOVE, size)
             .or_else(|| badge_cursor(false))
