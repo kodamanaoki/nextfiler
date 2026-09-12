@@ -283,6 +283,42 @@ fn a_transfer_with_unfinished_items_is_recorded_as_incomplete() {
     );
 }
 
+/// 中止された転送が運ばれなかった項目を報せてきても、結末は「中止」のまま（「一部未転送」に
+/// 化けない）。止めたのは利用者で、報告はその副産物にすぎない。詳細には項目を残す。
+#[test]
+fn a_cancelled_transfer_with_a_report_is_still_recorded_as_cancelled() {
+    let (mut state, _, _, _config) = setup_window_state();
+    let payload = CompletePayload {
+        job_id: JobId::from_raw(1),
+        op_type: file_op::COPY_ITEMS,
+        result: Err(nextfiler::domain::error::AppError::OperationCancelled),
+        transfer_undo: None,
+        transfer_report: Some(nextfiler::application::job_manager::TransferReport {
+            unfinished: vec![nextfiler::domain::file_system::UnfinishedItem::from_path(
+                std::path::PathBuf::from("C:\\test\\a.txt"),
+                nextfiler::domain::file_system::UnfinishedKind::Skipped,
+            )],
+            sources: vec![],
+        }),
+    };
+    FileOperationController::handle_file_op_complete(
+        &mut state,
+        HWND(std::ptr::null_mut()),
+        payload,
+    );
+
+    let record = state.ui.job_history.newest_first().next().unwrap();
+    assert_eq!(
+        record.outcome,
+        nextfiler::presentation::components::job_history::JobOutcome::Cancelled
+    );
+    assert!(
+        record.detail.contains("a.txt"),
+        "中止でも報告された項目は詳細に残す: {:?}",
+        record.detail
+    );
+}
+
 /// `Dedicated` 完了経路（内部の読み取りジョブ）は履歴に載らない。
 #[test]
 fn dedicated_jobs_are_not_recorded() {

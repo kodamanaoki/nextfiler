@@ -186,7 +186,11 @@ pub fn outcome_of(result: &Result<(), AppError>, has_report: bool) -> JobOutcome
 /// - `error` があれば 1 行目に本文をそのまま置く。
 /// - `items` があれば（`error` があれば間に空行を挟んで）`heading` の行を置き、続けて
 ///   1 項目 1 行 `"{name}: {reason}"` を並べる。`detail`（[`ReportRow::detail`]）が非空なら
-///   `" ({detail})"` を行末に足す。
+///   `" ({detail})"` を行末に足す。**出所（[`ReportRow::location`]）が非空なら名前の直後に
+///   `" [{location}]"` を挟む**——同名の葉が複数並びうるので、名前だけではどれのことか
+///   決まらない（転送レポートダイアログが「出所」の列を持つのと同じ理由。ここは一覧を閉じた
+///   後に見返す場所なので、落とすとその区別が二度と付かない）。フラット id 系の FS では
+///   `location` が空（`location_of` の規約）なので、そのときは名前だけになる。
 /// - `items` が [`MAX_DETAIL_ITEMS`] を超える場合、超えた分は個別に並べず、最後に
 ///   `more_label(残り件数)` を 1 行足す。
 /// - 行区切りは `"\r\n"`（Win32 の EDIT コントロールへそのまま流すため）。
@@ -213,7 +217,11 @@ pub fn detail_text(
         lines.push(heading.to_string());
         let shown = items.len().min(MAX_DETAIL_ITEMS);
         for item in &items[..shown] {
-            let mut line = format!("{}: {}", item.name, item.reason);
+            let mut line = item.name.clone();
+            if !item.location.is_empty() {
+                line.push_str(&format!(" [{}]", item.location));
+            }
+            line.push_str(&format!(": {}", item.reason));
             if !item.detail.is_empty() {
                 line.push_str(&format!(" ({})", item.detail));
             }
@@ -334,6 +342,13 @@ mod tests {
         }
     }
 
+    fn row_at(location: &str, name: &str, reason: &str) -> ReportRow {
+        ReportRow {
+            location: location.to_string(),
+            ..row(name, reason, "")
+        }
+    }
+
     /// エラー本文が 1 行目、続けて見出しと項目行。`detail` が非空の項目だけ `(...)` を足す。
     #[test]
     fn detail_text_keeps_the_error_body_and_lists_the_unfinished_items() {
@@ -354,6 +369,27 @@ mod tests {
         assert_eq!(lines[3], "a.txt: スキップ");
         assert_eq!(lines[4], "b.txt: 失敗 (アクセス拒否)");
         assert_eq!(lines.len(), 5);
+    }
+
+    /// **同名の葉は出所で見分けられること。**
+    ///
+    /// `D:\A\report.txt` と `D:\B\report.txt` が両方失敗したとき、名前だけを並べると
+    /// `report.txt: 失敗` が 2 行並ぶだけで、どちらがどのフォルダーの項目か分からない。
+    /// 転送レポートダイアログは「出所」の列で区別できるが、あちらはモーダルで閉じたら消える
+    /// ——見返す場所であるここで落とすと、その区別は二度と付かない。出所が空（フラット id
+    /// 系）の項目は名前だけになる。
+    #[test]
+    fn detail_text_tells_same_named_items_apart_by_their_location() {
+        let items = vec![
+            row_at("D:\\A", "report.txt", "失敗"),
+            row_at("D:\\B", "report.txt", "失敗"),
+            row_at("", "report.txt", "スキップ"),
+        ];
+        let text = detail_text(None, &items, "見出し", &|n| format!("ほか {n} 件"));
+        let lines: Vec<&str> = text.split("\r\n").collect();
+        assert_eq!(lines[1], "report.txt [D:\\A]: 失敗");
+        assert_eq!(lines[2], "report.txt [D:\\B]: 失敗");
+        assert_eq!(lines[3], "report.txt: スキップ");
     }
 
     /// 項目数が上限を超えたら、超えた分は並べず件数だけの行にする。
