@@ -23,6 +23,11 @@ impl FileOperationLogic {
             op::SYNC_SCAN => crate::fl!("progress-operation-sync-scan"),
             op::SYNC_APPLY => crate::fl!("progress-operation-sync-apply"),
             op::HASH_FILES => crate::fl!("progress-operation-hash-files"),
+            op::FIND_DUPLICATES => crate::fl!("progress-operation-find-duplicates"),
+            // 利用者が起こす操作なのに未知へ落ちていた 3 つ（#2020）。ジョブ履歴の種別は
+            // ここから引くので、落ちると「操作(12)」のような行になる。
+            op::UPDATE_TIMESTAMPS => crate::fl!("dialog-timestamp-title"),
+            op::CREATE_SHORTCUTS => crate::fl!("cmd-create-shortcut"),
             _ => crate::fl!("op-unknown", op_type = (op_type as i32)),
         }
     }
@@ -62,6 +67,9 @@ mod tests {
             (op::SYNC_SCAN, "progress-operation-sync-scan"),
             (op::SYNC_APPLY, "progress-operation-sync-apply"),
             (op::HASH_FILES, "progress-operation-hash-files"),
+            (op::FIND_DUPLICATES, "progress-operation-find-duplicates"),
+            (op::UPDATE_TIMESTAMPS, "dialog-timestamp-title"),
+            (op::CREATE_SHORTCUTS, "cmd-create-shortcut"),
         ];
 
         for (op_type, expected_key) in test_cases {

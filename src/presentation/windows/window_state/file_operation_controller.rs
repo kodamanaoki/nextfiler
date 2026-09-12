@@ -373,9 +373,10 @@ impl FileOperationController {
 
     /// 完了したジョブをセッション内履歴（#2020）の 1 件へ組む。
     ///
-    /// - `operation`: ラベルの動詞が非空ならそれ、無ければ `op_type` から引いた既定名
-    ///   （`job_list::job_rows` の「ラベルが無いジョブでも行は落とさない」フォールバックと
-    ///   同じ形）。
+    /// - `operation`: **`op_type` から引いた操作の名詞**（「コピー」「複製」「削除」）。
+    ///   ラベルの動詞（`progress-operation-copy` ＝「コピー中...」）は進捗ダイアログと
+    ///   実行中の一覧のための**進行形**で、終わった行に付けると「コピー中... | 成功」と読める
+    ///   （2026-09-12 の実機検証で実際にそう見えた）。ラベルから取るのは対象の要約だけ。
     /// - `detail`: キャンセルでなければエラー本文（ロケール解決済み）を 1 行目に、報告が
     ///   あれば運ばれなかった項目の一覧を続ける。
     fn completed_job_record(
@@ -390,11 +391,7 @@ impl FileOperationController {
             ReportLabels, report_rows,
         };
 
-        let operation = label
-            .as_ref()
-            .map(|l| l.operation.clone())
-            .filter(|op| !op.is_empty())
-            .unwrap_or_else(|| FileOperationLogic::get_operation_name(op_type));
+        let operation = FileOperationLogic::get_operation_name(op_type);
         let target = label.and_then(|l| l.target).unwrap_or_default();
 
         let error = match result {

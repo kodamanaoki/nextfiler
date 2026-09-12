@@ -154,7 +154,7 @@ fn test_handle_file_op_complete_error() {
     assert_eq!(calls[0].1, expected_msg);
 }
 
-/// 完了したジョブがラベルつきでセッション内履歴（#2020）へ積まれる。
+/// 完了したジョブがセッション内履歴（#2020）へ積まれ、対象の要約はラベルから引き継がれる。
 #[test]
 fn a_completed_job_is_recorded_into_the_history() {
     let (mut state, _, _, _config) = setup_window_state();
@@ -179,7 +179,8 @@ fn a_completed_job_is_recorded_into_the_history() {
 
     assert_eq!(state.ui.job_history.len(), 1);
     let record = state.ui.job_history.newest_first().next().unwrap();
-    assert_eq!(record.operation, "コピー");
+    // 種別はラベルの進行形（「コピー中...」）ではなく `op_type` の名詞。ラベルからは対象だけ。
+    assert_eq!(record.operation, nextfiler::fl!("toolbar-delete"));
     assert_eq!(record.target, "a.txt → D:\\x");
     assert_eq!(
         record.outcome,
