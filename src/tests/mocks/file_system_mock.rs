@@ -170,6 +170,12 @@ pub struct MockFileSystem {
     /// なり、src と同数の `TransferDest` を返す。**Undo の可逆判定（`clean`）は件数の一致で
     /// 決まる**ので、捕捉しないままではその判定を検証できない。
     pub capture_transfer_dests: bool,
+    /// `remove_empty_dir` を `Err` で拒むパス（#2029）。
+    ///
+    /// 実 FS では「空でない」が失敗理由だが、モックは `directory_listings` を転送で更新しない
+    /// ので、そこから判定させると全部が失敗する。ここは「このフォルダーは空でない」という
+    /// 事実だけをテストが宣言する。
+    pub nonempty_dirs: Arc<Mutex<Vec<PathBuf>>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -185,6 +191,9 @@ pub enum CallLog {
     DeleteItems(Vec<PathBuf>),
     /// ごみ箱を経由しない恒久削除（#862）。
     DeleteItemsPermanently(Vec<PathBuf>),
+    /// `WritableFileSystem::remove_empty_dir`（#2029）。呼ばれた順が深い順であることを
+    /// テストで見る。
+    RemoveEmptyDir(PathBuf),
     CopyItems(Vec<PathBuf>, PathBuf),
     MoveItems(Vec<PathBuf>, PathBuf),
     DuplicateItem(PathBuf, String),
@@ -335,7 +344,13 @@ impl MockFileSystem {
             transfer_unattended: Arc::new(Mutex::new(Vec::new())),
             transfer_dest_names: Arc::new(Mutex::new(Vec::new())),
             capture_transfer_dests: false,
+            nonempty_dirs: Arc::new(Mutex::new(Vec::new())),
         }
+    }
+
+    /// このフォルダーは空でない、と `remove_empty_dir` に宣言させる（#2029）。
+    pub fn set_nonempty_dir(&self, path: PathBuf) {
+        self.nonempty_dirs.lock().unwrap().push(path);
     }
 
     /// `copy_items` / `move_items` に実宛先を捕捉させる（ローカル FS 相当, #1645）。
@@ -995,6 +1010,31 @@ impl WritableFileSystem for MockFileSystem {
 
     fn supports_attribute_change(&self) -> bool {
         self.attribute_change
+    }
+
+    /// `nonempty_dirs` に登録されたパスだけ `Err` を返す（#2029）。それ以外は常に
+    /// `Ok(EmptyDirRemoval::Removed)`——`should_fail` は見ない（#2029 のテストは
+    /// `should_fail` を使う既存の失敗系テストと独立させたい）。
+    fn remove_empty_dir(
+        &self,
+        path: &Path,
+    ) -> Result<crate::domain::file_system::EmptyDirRemoval, AppError> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(CallLog::RemoveEmptyDir(path.to_path_buf()));
+
+        if self
+            .nonempty_dirs
+            .lock()
+            .unwrap()
+            .contains(&path.to_path_buf())
+        {
+            return Err(AppError::Unknown(
+                "Mock error: remove_empty_dir: not empty".to_string().into(),
+            ));
+        }
+        Ok(crate::domain::file_system::EmptyDirRemoval::Removed)
     }
 
     /// フラットID系クラウド(Box/GD)模擬（#774）: `flat_id_children` に登録した名前一致を実 id
