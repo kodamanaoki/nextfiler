@@ -116,7 +116,7 @@ fn test_handle_file_op_complete_success() {
     );
 
     assert_eq!(state.ui.processing_tasks_count, 0);
-    assert!(state.ui.progress_dialog.is_none());
+    assert!(state.ui.progress_dialogs.is_empty());
 }
 
 #[test]
@@ -331,7 +331,7 @@ fn test_permanent_delete_registers_no_undo_context() {
 #[test]
 fn test_handle_file_op_progress_creates_dialog() {
     let (mut state, _, _, _config) = setup_window_state();
-    assert!(state.ui.progress_dialog.is_none());
+    assert!(state.ui.progress_dialogs.is_empty());
 
     let payload = ProgressPayload {
         job_id: JobId::from_raw(1),
@@ -351,7 +351,7 @@ fn test_handle_file_op_progress_creates_dialog() {
         payload,
     );
 
-    assert!(state.ui.progress_dialog.is_some());
+    assert!(state.ui.progress_dialogs.contains_key(&JobId::from_raw(1)));
 }
 
 /// 進捗が届くたびに速度・残り時間の行へ配線されていること（#904）。

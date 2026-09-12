@@ -17,8 +17,9 @@ use windows::Win32::Graphics::Gdi::HFONT;
 use windows::Win32::UI::Controls::{PBM_SETPOS, PBM_SETRANGE32};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
-    SW_SHOW, SendMessageW, SetWindowTextW, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WS_BORDER,
-    WS_CAPTION, WS_CHILD, WS_POPUP, WS_SYSMENU, WS_VISIBLE,
+    GetWindowRect, SW_SHOW, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetWindowPos,
+    SetWindowTextW, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WS_BORDER, WS_CAPTION, WS_CHILD,
+    WS_POPUP, WS_SYSMENU, WS_VISIBLE,
 };
 use windows::core::{PCWSTR, w};
 
@@ -34,6 +35,15 @@ const PROGRESS_BAR_H: i32 = 20;
 /// 転送速度・残り時間を出す行（#904）。値が無い間は空文字で高さだけ確保する。
 const RATE_TEXT_H: i32 = 20;
 const CANCEL_BUTTON_ID: i32 = 2; // IDCANCEL
+/// カスケード表示の 1 段ぶんのずれ（96 DPI 基準、#2021）。
+///
+/// 進捗ダイアログはジョブごとに 1 枚出る（Concurrent レーンの検証・重複検索などは
+/// Exclusive のコピーと同時に走る）。`DialogHelper::register_and_create_window` は窓を
+/// **必ず親の中央**へ置くので、そのままだと 2 枚目が 1 枚目にぴったり重なって下が見えない。
+/// `slot` 段目の窓は右下へこの値 × `slot` だけずらす。段は呼び出し側（`FileOperationController`）
+/// が「開いている窓が使っていない最小の段」で決めるので、先に開いた窓が閉じた後に開く
+/// 3 枚目は空いた段へ戻る。
+const CASCADE_STEP: i32 = 24;
 /// 速度・残り時間の行のコントロール id（100/101/102/103 は既存のラベル・バー）。
 const RATE_TEXT_ID: i32 = 104;
 
@@ -140,6 +150,31 @@ fn create_cancel_button(window: HWND, y_base: i32, dpi: u32) -> HWND {
         .id(CANCEL_BUTTON_ID)
         .build()
         .unwrap_or_default()
+}
+
+/// 窓を `slot` 段ぶん右下へずらす（[`CASCADE_STEP`]）。`slot == 0` は親の中央のままで触らない。
+///
+/// `show()` の直後、まだ非表示（`reveal()` 前）のうちに呼ぶので、動かしてもちらつかない。
+fn cascade(window: HWND, slot: usize, dpi: u32) {
+    if slot == 0 {
+        return;
+    }
+    let offset = scale_to_dpi(CASCADE_STEP, dpi) * slot as i32;
+    let mut rect = windows::Win32::Foundation::RECT::default();
+    unsafe {
+        if GetWindowRect(window, &mut rect).is_err() {
+            return;
+        }
+        let _ = SetWindowPos(
+            window,
+            None,
+            rect.left + offset,
+            rect.top + offset,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
 }
 
 /// 転送の中止を親へ投函し、項目テキストを「キャンセル処理中...」に替える。
@@ -461,6 +496,8 @@ impl DialogHandler for SingleFileDialogState {
 pub struct SingleFileProgressDialog {
     parent: HWND,
     job_id: JobId,
+    /// カスケード表示の段（[`CASCADE_STEP`]）。
+    slot: usize,
     /// 窓と**共有**する状態（#2036）。
     ///
     /// 生ポインタではなく強参照で持つ。非モーダルなので窓は `WM_DESTROY` で自分の持ち分を
@@ -475,10 +512,11 @@ pub struct SingleFileProgressDialog {
 }
 
 impl SingleFileProgressDialog {
-    pub fn new(parent: HWND, job_id: JobId) -> Self {
+    pub fn new(parent: HWND, job_id: JobId, slot: usize) -> Self {
         Self {
             parent,
             job_id,
+            slot,
             state: None,
         }
     }
@@ -523,7 +561,8 @@ impl SingleFileProgressDialog {
                 dpi,
             },
         )
-        .inspect_err(|_e| reclaim_window_share(state.borrow().destroyed, state_ptr))?;
+        .inspect_err(|_e| reclaim_window_share(state.borrow().destroyed, state_ptr))
+        .map(|window| cascade(window, self.slot, dpi))?;
 
         self.state = Some(state);
         Ok(())
@@ -840,15 +879,18 @@ impl DialogHandler for MultiFileDialogState {
 pub struct MultiFileProgressDialog {
     parent: HWND,
     job_id: JobId,
+    /// カスケード表示の段（[`CASCADE_STEP`]）。
+    slot: usize,
     /// 窓と共有する状態。持ち方の理由は [`SingleFileProgressDialog::state`] と同じ（#2036）。
     state: Option<Rc<RefCell<MultiFileDialogState>>>,
 }
 
 impl MultiFileProgressDialog {
-    pub fn new(parent: HWND, job_id: JobId) -> Self {
+    pub fn new(parent: HWND, job_id: JobId, slot: usize) -> Self {
         Self {
             parent,
             job_id,
+            slot,
             state: None,
         }
     }
@@ -894,7 +936,8 @@ impl MultiFileProgressDialog {
                 dpi,
             },
         )
-        .inspect_err(|_e| reclaim_window_share(state.borrow().destroyed, state_ptr))?;
+        .inspect_err(|_e| reclaim_window_share(state.borrow().destroyed, state_ptr))
+        .map(|window| cascade(window, self.slot, dpi))?;
 
         self.state = Some(state);
         Ok(())
@@ -1039,7 +1082,11 @@ mod tests {
     }
 
     fn open_multi() -> MultiFileProgressDialog {
-        let mut dialog = MultiFileProgressDialog::new(HWND::default(), JobId::from_raw(1));
+        open_multi_at(0)
+    }
+
+    fn open_multi_at(slot: usize) -> MultiFileProgressDialog {
+        let mut dialog = MultiFileProgressDialog::new(HWND::default(), JobId::from_raw(1), slot);
         dialog
             .show("検証", "コピー", HFONT::default())
             .expect("検証用の進捗ダイアログを作れない");
@@ -1047,7 +1094,7 @@ mod tests {
     }
 
     fn open_single() -> SingleFileProgressDialog {
-        let mut dialog = SingleFileProgressDialog::new(HWND::default(), JobId::from_raw(1));
+        let mut dialog = SingleFileProgressDialog::new(HWND::default(), JobId::from_raw(1), 0);
         dialog
             .show("検証", "コピー", HFONT::default())
             .expect("検証用の進捗ダイアログを作れない");
@@ -1290,5 +1337,51 @@ mod tests {
             "完了で閉じるだけなのに中止が {} 件投函されている",
             posted.len()
         );
+    }
+
+    /// **`slot` 段目の窓は右下へ `CASCADE_STEP` × 段ずれること（#2021）。**
+    ///
+    /// `cascade()` の本体は `slot > 0` でしか走らない。`slot = 0` だけで作るテストは早期 return
+    /// を通るだけなので、符号や `left` / `top` の取り違え、`SetWindowPos` の引数順の崩れが
+    /// 入っても緑のまま——実際に 2 枚開いて座標差を測る。親は無い（`HWND::default()`）ので
+    /// DPI は `BASE_DPI`、段 0 の位置は `center_in_parent` が親無しで返す値になるが、比べるのは
+    /// **差**だけなので基準がどこでも成立する。
+    #[test]
+    fn a_dialog_in_a_later_slot_is_shifted_down_and_right_by_the_cascade_step() {
+        let mut base = open_multi_at(0);
+        let mut shifted = open_multi_at(2);
+        let rect_of = |dialog: &MultiFileProgressDialog| {
+            let window = dialog.live().expect("窓が生きていない").window;
+            let mut rect = windows::Win32::Foundation::RECT::default();
+            // SAFETY: `window` は本モジュールが作った生存中の窓。
+            unsafe { GetWindowRect(window, &mut rect) }.expect("GetWindowRect");
+            rect
+        };
+        let base_rect = rect_of(&base);
+        let shifted_rect = rect_of(&shifted);
+        let expected = scale_to_dpi(CASCADE_STEP, BASE_DPI) * 2;
+
+        assert_eq!(
+            (
+                shifted_rect.left - base_rect.left,
+                shifted_rect.top - base_rect.top
+            ),
+            (expected, expected),
+            "段 2 の窓は段 0 から右下へ CASCADE_STEP × 2 ずれる"
+        );
+        assert_eq!(
+            (
+                shifted_rect.right - shifted_rect.left,
+                shifted_rect.bottom - shifted_rect.top
+            ),
+            (
+                base_rect.right - base_rect.left,
+                base_rect.bottom - base_rect.top
+            ),
+            "ずらしても大きさは変わらない（SWP_NOSIZE）"
+        );
+
+        base.close();
+        shifted.close();
     }
 }

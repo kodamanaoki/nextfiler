@@ -447,7 +447,7 @@ impl FileOperationController {
         }
         StatusUiController::update_status_bar(state);
         // 表示中ダイアログがあれば、増えた残り件数を反映する。
-        Self::refresh_active_dialog_label(state);
+        Self::refresh_progress_dialog_labels(state);
     }
 
     /// move の Undo の戻し先となる「コピー元ディレクトリ」を、現在の選択経路から決める（#542）。

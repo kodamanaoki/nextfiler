@@ -113,9 +113,33 @@ impl FileOperationNotifier for CapturingFileOperationNotifier {
     }
 }
 
-/// 進捗ダイアログのモック。`set_rate` に渡された文字列だけ記録し、速度・残り時間の
-/// 配線（#904）をテストから確かめられるようにする。
+/// 進捗ダイアログのモックが記録する出来事（#2021）。どのジョブの窓に何が届いたかを、
+/// ジョブごとに独立した窓であることを含めてテストから確かめる。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProgressEvent {
+    Created {
+        job_id: JobId,
+        slot: usize,
+    },
+    Progress {
+        job_id: JobId,
+        processed_items: usize,
+    },
+    Label {
+        job_id: JobId,
+        text: String,
+    },
+    Closed {
+        job_id: JobId,
+    },
+}
+
+/// 進捗ダイアログのモック。`set_rate` に渡された文字列に加え、どのジョブの窓へ何が
+/// 届いたかを [`ProgressEvent`] として記録し、速度・残り時間の配線（#904）と
+/// ジョブごとの窓の独立性（#2021）の両方をテストから確かめられるようにする。
 pub struct MockProgressDialog {
+    pub job_id: JobId,
+    pub events: Arc<Mutex<Vec<ProgressEvent>>>,
     pub rate_texts: Arc<Mutex<Vec<String>>>,
 }
 impl ProgressDialog for MockProgressDialog {
@@ -127,13 +151,27 @@ impl ProgressDialog for MockProgressDialog {
     ) -> anyhow::Result<()> {
         Ok(())
     }
-    fn set_progress(&self, _info: &crate::domain::file_system::ProgressInfo) {}
-    fn set_operation_label(&self, _text: &str) {}
+    fn set_progress(&self, info: &crate::domain::file_system::ProgressInfo) {
+        self.events.lock().unwrap().push(ProgressEvent::Progress {
+            job_id: self.job_id,
+            processed_items: info.processed_items,
+        });
+    }
+    fn set_operation_label(&self, text: &str) {
+        self.events.lock().unwrap().push(ProgressEvent::Label {
+            job_id: self.job_id,
+            text: text.to_string(),
+        });
+    }
     fn set_rate(&self, text: &str) {
         self.rate_texts.lock().unwrap().push(text.to_string());
     }
     fn reveal(&self) {}
-    fn close(&mut self) {}
+    fn close(&mut self) {
+        self.events.lock().unwrap().push(ProgressEvent::Closed {
+            job_id: self.job_id,
+        });
+    }
 }
 
 type RegisteredFolderDialogResult = (Option<String>, bool);
@@ -211,6 +249,9 @@ pub struct MockDialogService {
     /// 入力ダイアログ（`show_input_dialog`）の戻り値。`None` を積むとキャンセル相当。
     /// 進捗ダイアログの速度・残り時間の行に渡された文字列（#904）。
     pub progress_rate_texts: Arc<Mutex<Vec<String>>>,
+    /// 進捗ダイアログへ届いた出来事（生成・進捗・ラベル・close）の記録（#2021）。
+    /// ジョブごとに独立した窓であることをテストから確かめるために使う。
+    pub progress_events: Arc<Mutex<Vec<ProgressEvent>>>,
     pub input_results: Arc<Mutex<VecDeque<Option<String>>>>,
     /// 入力ダイアログに渡された `(タイトル, 初期値)` の記録（#1087 の複製名の検証用）。
     /// ダイアログを開いたかどうかの判定にも使う。
@@ -283,6 +324,7 @@ impl MockDialogService {
             input_results: Arc::new(Mutex::new(VecDeque::new())),
             input_calls: Arc::new(Mutex::new(Vec::new())),
             progress_rate_texts: Arc::new(Mutex::new(Vec::new())),
+            progress_events: Arc::new(Mutex::new(Vec::new())),
             compress_results: Arc::new(Mutex::new(VecDeque::new())),
             compress_calls: Arc::new(Mutex::new(Vec::new())),
             archive_password_results: Arc::new(Mutex::new(VecDeque::new())),
@@ -646,9 +688,16 @@ impl DialogService for MockDialogService {
         &self,
         _parent: HWND,
         _total_items: usize,
-        _job_id: JobId,
+        job_id: JobId,
+        slot: usize,
     ) -> Box<dyn ProgressDialog> {
+        self.progress_events
+            .lock()
+            .unwrap()
+            .push(ProgressEvent::Created { job_id, slot });
         Box::new(MockProgressDialog {
+            job_id,
+            events: self.progress_events.clone(),
             rate_texts: self.progress_rate_texts.clone(),
         })
     }

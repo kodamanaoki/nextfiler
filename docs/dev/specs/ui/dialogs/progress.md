@@ -13,12 +13,36 @@
 | 対象ファイル数 == 1 | 1ファイル用ダイアログ | `SingleFileProgressDialog` |
 | 対象ファイル数 >= 2 | 複数ファイル用ダイアログ | `MultiFileProgressDialog` |
 
-切り替えは `DialogService::create_progress_dialog(parent, total_items, job_id)` が担います。
+切り替えは `DialogService::create_progress_dialog(parent, total_items, job_id, slot)` が担います。
 `job_id` はキャンセル（ボタン押下・タイトルバーの X）時に対象ジョブを特定するために保持されます。
 
-ファイル操作ジョブは JobManager の Exclusive レーンで直列実行されるため、進捗ダイアログは
-常に 1 つだけ表示されます。Exclusive キューに後続ジョブが溜まっている場合は、操作ラベルに
-残り件数（`progress-remaining-jobs`）が付記されます。
+### ジョブごとに 1 枚（#2021）
+
+進捗ダイアログは**ジョブごとに 1 枚**開きます。`FileOperationController` は
+`UIState.progress_dialogs: HashMap<JobId, ProgressDialogEntry>` に「ダイアログ・表示済みフラグ・
+転送速度の推定器・カスケードの段」をジョブ単位で持ち、進捗通知は `JobId` で自分の 1 枚へ
+振り分けます。完了通知も自分の 1 枚だけを閉じます。
+
+以前は 1 枚固定で、表示中と違う `JobId` の進捗は「Exclusive レーンは直列だから」と捨てていました。
+しかし Concurrent レーンで進捗ダイアログを出すジョブ（ファイルの検証 `HASH_FILES` / 重複検索
+`FIND_DUPLICATES` / フォルダー同期の走査 `SYNC_SCAN` / ビュー設定のサブツリー適用
+`APPLY_VIEW_PROPS`）はコピーと同時に走るので、後から来た側は進捗もキャンセルボタンも一切出ませんでした。
+Exclusive レーンが直列である間、同時に開くのは「Exclusive 1 枚 ＋ Concurrent の枚数」です
+（レーン分割 #1475 の前提でもあります）。
+
+**カスケード配置。** `DialogHelper::register_and_create_window` は窓を必ず親の中央へ置くので、
+2 枚目以降はそのままだと 1 枚目に重なって下が見えません。`slot` 段目の窓は右下へ
+`CASCADE_STEP`（24px × DPI 倍率）× `slot` だけずらします（`file_progress_dialog.rs` の `cascade`）。
+段は「開いている窓が使っていない最小の段」（`FileOperationController::next_free_slot`）で、先に開いた窓が
+閉じた後に開く窓は空いた段（親の中央）へ戻ります。ずらすのは `show()` 直後・`reveal()` 前なので
+ちらつきません。
+
+### 残り件数
+
+Exclusive キューに後続ジョブが溜まっている場合は、操作ラベルに残り件数
+（`progress-remaining-jobs`）が付記されます。**付くのは Exclusive レーンのジョブの窓だけ**です
+（`FileOperationController::remaining_for`, #2021）——残り件数は Exclusive の順番待ち数なので、
+Concurrent の検証の窓に付けると「検証の後ろに N 件並んでいる」と読めてしまいます。
 
 残り件数は `JobManager::list_jobs()`（#2018）の記述子のうち **`lane == Exclusive` かつ
 `status == Queued`** のものを数えます（`FileOperationController::queued_exclusive_count`, #2022）。
@@ -140,11 +164,13 @@ handle_file_op_progress()
 FileOperationController::handle_file_op_progress()
   └─ ProgressPayload{JobId, info} を回収し、JobId でダイアログを振り分け
   └─ 最初の進捗通知受信時のみダイアログを生成
-       └─ DialogService::create_progress_dialog(window, info.total_items, job_id)
+       └─ slot = next_free_slot(開いている窓の段)
+       └─ DialogService::create_progress_dialog(window, info.total_items, job_id, slot)
             ├─ total_items == 1 → SingleFileProgressDialog
             └─ total_items >= 2 → MultiFileProgressDialog
-       └─ dialog.show(title, operation, h_font)
-       └─ dialog.set_progress(&info)
+       └─ dialog.show(title, operation, h_font)（slot > 0 なら右下へずらす）
+       └─ progress_dialogs.insert(job_id, ProgressDialogEntry { dialog, shown: false, rate, slot })
+  └─ 以降の進捗は progress_dialogs[job_id] の 1 枚だけを更新
 ```
 
 ---
@@ -273,9 +299,11 @@ Win32 側で `WM_CLOSE` に畳まれ、`DialogHandler::on_close` が上の 1〜2
 ## 8. クローズ
 
 操作完了（成功・失敗・キャンセルのいずれも）時、`FileOperationController::handle_file_op_complete()`
-が呼び出され、`dialog.close()` がダイアログを破棄します。`close()` は
-`DialogHelper::restore_parent_and_close`（`DestroyWindow`）を直接呼び、**`WM_CLOSE` は通しません**——
-`WM_CLOSE` は §7 の利用者の入口で、通すと完了のたびに中止を投函する形になります。
+が呼び出され、`progress_dialogs` から**そのジョブの 1 枚だけ**を取り出して `dialog.close()` で破棄します。
+`close()` は `DialogHelper::restore_parent_and_close`（`DestroyWindow`）を直接呼び、**`WM_CLOSE` は通しません**
+——`WM_CLOSE` は §7 の利用者の入口で、通すと完了のたびに中止を投函する形になります。
+残っている他のジョブの窓は、Exclusive の順番待ちが減った可能性があるので操作ラベルを更新します
+（`refresh_progress_dialog_labels`。投入時にも同じ関数で全窓を更新します）。
 
 ---
 
