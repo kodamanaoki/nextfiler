@@ -1214,6 +1214,10 @@ enum Uncaptured {
     /// 転送されたものとして扱う（実宛先は想定宛先・上書き扱い）。成功時。
     AssumeTransferred,
     /// 実績から落とす。失敗時。
+    ///
+    /// キャンセルはここへ来る**最悪の形**（#2038）——未転送の (n−k) 件は索引に無く、旧実装の
+    /// `find` では 1 件ごとに captured k 件を**全部**走査した。6000 件中 329 件で止めた転送で、
+    /// 転送は即止まったのに完了通知が 552 秒後（`match_key` の syscall 約 190 万回）。
     Drop,
 }
 
@@ -1920,6 +1924,59 @@ mod tests {
             "captured の各要素は 1 回だけキー化されること（n² にならない）"
         );
         assert_eq!(out.len(), n);
+        for (i, dest) in out.iter().enumerate() {
+            assert_eq!(dest.dest, PathBuf::from(format!("C:\\d\\f{i}.txt")));
+        }
+    }
+
+    /// **途中で止めた転送（大半が未一致・`Drop`）でも、キー化は captured の件数で済むこと（#2038）。**
+    ///
+    /// 上の `build_outcomes_keys_each_capture_once` は全件一致の形しか固定していない。実際に
+    /// 痛かったのはキャンセル——intended n 件のうち一致が無い (n−k) 件が、旧実装の `find` では
+    /// captured k 件を**毎回最後まで**走査する。6000 件中 329 件で止めた転送で完了通知が
+    /// 552 秒遅れた（転送自体は即止まっていたので、利用者には「止まったのに窓が閉じない」）。
+    ///
+    /// 旧実装なら (64−8)×8 + 8·9/2 = 484 回キー化されるので `calls == 8` で落ちる。
+    #[test]
+    fn a_cancelled_transfer_keys_each_capture_once_even_when_most_items_are_uncaptured() {
+        let n = 64usize;
+        let k = 8usize;
+        let items: Vec<IntendedItem> = (0..n)
+            .map(|i| {
+                intended(
+                    &format!("C:\\s\\f{i}.txt"),
+                    &format!("C:\\d\\f{i}.txt"),
+                    false,
+                )
+            })
+            .collect();
+        // 先頭 k 件だけが運ばれたところで止まった形。
+        let captured: Vec<(PathBuf, PathBuf)> = (0..k)
+            .map(|i| {
+                (
+                    PathBuf::from(format!("C:\\s\\f{i}.txt")),
+                    PathBuf::from(format!("C:\\d\\f{i}.txt")),
+                )
+            })
+            .collect();
+
+        let calls = std::cell::Cell::new(0usize);
+        let counting_key = |p: &Path| {
+            calls.set(calls.get() + 1);
+            match_key(p)
+        };
+        let out = build_outcomes_keyed(items, &captured, Uncaptured::Drop, counting_key);
+
+        assert_eq!(
+            calls.get(),
+            k,
+            "未一致の intended が captured を走査し直している（キャンセルで n·k になる形）"
+        );
+        assert_eq!(
+            out.len(),
+            k,
+            "運ばれた分だけが実績に残ること（未一致は落とす）"
+        );
         for (i, dest) in out.iter().enumerate() {
             assert_eq!(dest.dest, PathBuf::from(format!("C:\\d\\f{i}.txt")));
         }
