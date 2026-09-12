@@ -1,13 +1,16 @@
 //! 操作確認ポリシー（#1484）。**どこで手を止めるか**を設定から解いた形。
 //!
-//! 2 つの独立した話を 1 つの型に載せている。
+//! 3 つの独立した話を 1 つの型に載せている。
 //!
 //! 1. **操作前の確認**（[`ConfirmationPolicy::before`]）——コピー / 移動 / 削除 / 恒久削除の
 //!    それぞれについて、実行する前に確認を出すか。
 //! 2. **マークが無いときの既定動作**（[`UnmarkedAction`]）——チェックを 1 つも付けずに操作を
 //!    起こしたときに、カーソル行をそのまま対象にするか・マークするだけにするか・何もしないか。
+//! 3. **宛先の確認**（[`ConfirmationPolicy::asks_transfer_destination`], #1403）——2 ペインの
+//!    コピー / 移動でも、反対ペインを初期値にした宛先入力ダイアログを挟むか。1 と違って
+//!    「はい / いいえ」ではなく宛先そのものを書き換えられる。
 //!
-//! **既定はどちらも現行挙動**。#1448（無人モード＝確認を減らす）と対になる設定なので、
+//! **既定はどれも現行挙動**。#1448（無人モード＝確認を減らす）と対になる設定なので、
 //! 既定が現行からずれると「設定を触っていない利用者の操作が黙って変わる」が両方向で起きる。
 //! 削除の 2 つだけ既定が `true` なのは、削除の確認が**もともと常に出ている**から——ここを
 //! `false` にすると、設定を触っていない利用者の削除が無確認になる。
@@ -98,6 +101,8 @@ pub struct ConfirmationPolicy {
     before_permanent_delete: bool,
     /// マークが無いまま操作を起こしたときの既定動作。
     pub unmarked: UnmarkedAction,
+    /// 2 ペインのコピー / 移動でも宛先入力ダイアログを挟むか（#1403）。
+    ask_transfer_destination: bool,
 }
 
 impl Default for ConfirmationPolicy {
@@ -109,6 +114,7 @@ impl Default for ConfirmationPolicy {
             before_delete: ConfirmableOp::Delete.default_enabled(),
             before_permanent_delete: ConfirmableOp::PermanentDelete.default_enabled(),
             unmarked: UnmarkedAction::default(),
+            ask_transfer_destination: false,
         }
     }
 }
@@ -134,7 +140,22 @@ impl ConfirmationPolicy {
             unmarked: UnmarkedAction::from_config_str(
                 section.and_then(|c| c.unmarked_action.as_deref()),
             ),
+            // 既定オフ＝現行挙動（2 ペインなら反対ペインへ即投入）。
+            ask_transfer_destination: section
+                .and_then(|c| c.ask_transfer_destination)
+                .unwrap_or(false),
         }
+    }
+
+    /// 2 ペインのコピー / 移動でも、宛先入力ダイアログを挟むか（#1403）。
+    ///
+    /// 引くのは転送の入口（`FileOperationController::handle_transfer_paths`）1 か所。
+    /// 合流点（`submit_transfer`）ではない——宛先が決まる前の話で、ドラッグ＆ドロップや
+    /// 貼り付けのように宛先が操作そのもので決まる経路には意味が無い。
+    /// [`before_transfer`](Self::before_transfer) とは独立で、両方オンなら宛先を入力した後に
+    /// 「N 件を『宛先』へコピーします」も出る（1 ペインの現行挙動と同じ重なり方）。
+    pub fn asks_transfer_destination(&self) -> bool {
+        self.ask_transfer_destination
     }
 
     /// `op` の実行前に確認を出すか。
@@ -178,6 +199,7 @@ mod tests {
         assert!(policy.before(ConfirmableOp::Delete));
         assert!(policy.before(ConfirmableOp::PermanentDelete));
         assert_eq!(policy.unmarked, UnmarkedAction::Operate);
+        assert!(!policy.asks_transfer_destination());
         assert_eq!(policy, ConfirmationPolicy::default());
     }
 
@@ -193,6 +215,7 @@ mod tests {
                 before_delete: (*op == ConfirmableOp::Delete).then_some(flipped),
                 before_permanent_delete: (*op == ConfirmableOp::PermanentDelete).then_some(flipped),
                 unmarked_action: None,
+                ask_transfer_destination: None,
             };
             let config = AppConfig {
                 confirmations: Some(section),
@@ -224,12 +247,40 @@ mod tests {
                 before_delete: None,
                 before_permanent_delete: None,
                 unmarked_action: None,
+                ask_transfer_destination: None,
             }),
             ..Default::default()
         };
         let policy = ConfirmationPolicy::from_config(&config);
         assert!(policy.before_transfer(false), "コピー");
         assert!(!policy.before_transfer(true), "移動");
+    }
+
+    /// 宛先の確認（#1403）は**訊かれない限りオフ**で、`before_*` とは独立に読む。
+    ///
+    /// 未設定で真になると、設定を触っていない利用者の `C` が毎回ダイアログで止まる。
+    /// `before_copy` と同じフィールドを読んでいると、「コピー前に確認する」を入れただけで
+    /// 宛先入力まで出る。
+    #[test]
+    fn the_destination_prompt_is_off_unless_asked() {
+        let with = |value: Option<bool>| {
+            ConfirmationPolicy::from_config(&AppConfig {
+                confirmations: Some(ConfirmationsConfig {
+                    before_copy: Some(true),
+                    before_move: Some(true),
+                    ask_transfer_destination: value,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+        };
+        assert!(!with(None).asks_transfer_destination(), "未設定");
+        assert!(!with(Some(false)).asks_transfer_destination(), "明示オフ");
+        assert!(with(Some(true)).asks_transfer_destination(), "明示オン");
+        assert!(
+            with(None).before_transfer(false),
+            "対照: before_copy は入っている"
+        );
     }
 
     /// 綴りの往復。保存した値がそのまま読み戻る。

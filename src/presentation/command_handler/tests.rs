@@ -3298,6 +3298,17 @@ fn the_permanent_delete_confirmation_has_its_own_toggle() {
 /// アクティブペイン（0）は `C:\test_dir` に `a.txt` が 1 件あり、カーソルはその行。
 /// 逆ペイン（1）は `C:\other_dir`＝転送の宛先。
 fn setup_for_transfer(setup: &mut TestSetup) -> Arc<MockDialogService> {
+    setup_for_transfer_capturing(setup).0
+}
+
+/// [`setup_for_transfer`] に加えて完了通知の記録先も返す。ジョブが FS まで届いたこと
+/// （`CallLog::CopyItems` の宛先）を `wait_for_completion` で待ってから見るのに要る。
+fn setup_for_transfer_capturing(
+    setup: &mut TestSetup,
+) -> (
+    Arc<MockDialogService>,
+    Arc<crate::tests::mocks::CapturingFileOperationNotifier>,
+) {
     use crate::presentation::windows::window_state::FocusedPane;
 
     setup.make_dual_panes("C:\\other_dir");
@@ -3313,10 +3324,10 @@ fn setup_for_transfer(setup: &mut TestSetup) -> Arc<MockDialogService> {
         )],
         vec![],
     );
-    setup.attach_job_manager();
+    let (notifier, _rx) = setup.attach_job_manager_capturing();
     setup.state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
     setup.state.ui.pane_manager.set_active_pane_index(0);
-    dialogs
+    (dialogs, notifier)
 }
 
 /// 既定ではコピーの前に確認しない＝**現行挙動**（#1484）。
@@ -3451,6 +3462,204 @@ fn the_copy_toggle_does_not_gate_a_move() {
         "移動なのにコピーのトグルで止まった"
     );
     assert!(setup.state.ui.processing_tasks_count > 0);
+}
+
+// ─── 宛先の確認ダイアログ（#1403） ────────────────────────────────────────
+
+/// 2 ペインの `C` は、既定では宛先を尋ねずに逆ペインへ即投入する＝**現行挙動**（#1403）。
+///
+/// `a_copy_does_not_ask_by_default` が見るのは「はい / いいえ」の確認で、こちらは入力
+/// ダイアログ。設定を触っていない利用者の `C` が毎回ダイアログで止まらないことを固定する。
+#[test]
+fn a_two_pane_copy_does_not_ask_for_the_destination_by_default() {
+    use crate::domain::file_system::TransferPlacement;
+    use crate::presentation::windows::window_state::FileOperationController;
+
+    let mut setup = TestSetup::new();
+    let dialogs = setup_for_transfer(&mut setup);
+
+    with_modal_pump(&mut setup.state, |s, w| {
+        FileOperationController::handle_transfer_paths(s, w, false, TransferPlacement::Flat)
+    });
+
+    assert!(
+        dialogs.input_calls.lock().unwrap().is_empty(),
+        "既定で宛先入力ダイアログを出した: {:?}",
+        dialogs.input_calls.lock().unwrap()
+    );
+    assert!(
+        setup.state.ui.processing_tasks_count > 0,
+        "既定では逆ペインへそのまま投入するべき"
+    );
+}
+
+/// 宛先の確認をオンにすると 2 ペインでも入力ダイアログが出て、**初期値は逆ペインの現在
+/// フォルダー**（#1403）。そのまま Enter（＝初期値をそのまま返す）なら即投入と同じ宛先へ
+/// 運ばれる。
+///
+/// 初期値を見るのは、ここが「Enter 一発で現行と同じ」の根拠だから——1 ペインと同じ
+/// 「自分の現在フォルダー」を初期値にしてしまうと、Enter で自分自身へのコピー（冗長転送）に
+/// 化けて何も起きない。
+#[test]
+fn a_two_pane_copy_asks_for_the_destination_when_opted_in() {
+    use crate::application::job_manager::file_op;
+    use crate::domain::file_system::TransferPlacement;
+    use crate::presentation::windows::window_state::FileOperationController;
+
+    let mut setup = TestSetup::new();
+    let (dialogs, notifier) = setup_for_transfer_capturing(&mut setup);
+    write_confirmations(&setup, "ask_transfer_destination = true\n");
+    // 利用者は書き換えずに Enter を押す。
+    dialogs.push_input_result(Some("C:\\other_dir".to_string()));
+
+    with_modal_pump(&mut setup.state, |s, w| {
+        FileOperationController::handle_transfer_paths(s, w, false, TransferPlacement::Flat)
+    });
+
+    let calls = dialogs.input_calls.lock().unwrap().clone();
+    assert_eq!(
+        calls.len(),
+        1,
+        "宛先入力ダイアログが 1 回出るべき: {calls:?}"
+    );
+    assert_eq!(calls[0].0, crate::fl!("toolbar-copy"), "表題はコピー");
+    assert_eq!(
+        calls[0].1, "C:\\other_dir",
+        "初期値は逆ペインの現在フォルダーであるべき"
+    );
+    assert!(
+        setup.state.ui.processing_tasks_count > 0,
+        "Enter で確定したのに転送を投入していない"
+    );
+    notifier.wait_for_completion(file_op::COPY_ITEMS);
+    let dest = setup
+        .fs
+        .get_calls()
+        .into_iter()
+        .find_map(|c| match c {
+            CallLog::CopyItems(_, dest) => Some(dest),
+            _ => None,
+        })
+        .expect("コピーが FS へ届くべき");
+    assert_eq!(dest, std::path::PathBuf::from("C:\\other_dir"));
+}
+
+/// 宛先を書き換えて確定すると、**書いた場所へ**運ばれる（#1403 の本題）。
+///
+/// 逆ペインの現在フォルダー（`C:\other_dir`）ではなく、入力した `C:\elsewhere` が FS へ
+/// 届く宛先になること。初期値を採ったペインの現在フォルダーへ倒れていると、書き換えが
+/// 黙って無視される。移動でも同じ経路なので、こちらは `is_move` で測る。
+#[test]
+fn an_edited_destination_sends_the_transfer_where_it_was_typed() {
+    use crate::application::job_manager::file_op;
+    use crate::domain::file_system::TransferPlacement;
+    use crate::presentation::windows::window_state::FileOperationController;
+
+    let mut setup = TestSetup::new();
+    let (dialogs, notifier) = setup_for_transfer_capturing(&mut setup);
+    write_confirmations(&setup, "ask_transfer_destination = true\n");
+    dialogs.push_input_result(Some("C:\\elsewhere".to_string()));
+
+    with_modal_pump(&mut setup.state, |s, w| {
+        FileOperationController::handle_transfer_paths(s, w, true, TransferPlacement::Flat)
+    });
+
+    assert_eq!(
+        dialogs.input_calls.lock().unwrap().len(),
+        1,
+        "宛先入力ダイアログが出ていない"
+    );
+    assert!(setup.state.ui.processing_tasks_count > 0);
+    notifier.wait_for_completion(file_op::MOVE_ITEMS);
+    let (srcs, dest) = setup
+        .fs
+        .get_calls()
+        .into_iter()
+        .find_map(|c| match c {
+            CallLog::MoveItems(srcs, dest) => Some((srcs, dest)),
+            _ => None,
+        })
+        .expect("移動が FS へ届くべき");
+    assert_eq!(srcs, vec![std::path::PathBuf::from("C:\\test_dir\\a.txt")]);
+    assert_eq!(
+        dest,
+        std::path::PathBuf::from("C:\\elsewhere"),
+        "入力した宛先ではなく逆ペインへ運んだ"
+    );
+}
+
+/// 投函から配送までの間に宛先ペインが消えていたら、**開かずに何もしない**（PR #2059 レビュー）。
+///
+/// `ShowModalDialog` はキューの末尾へ投函されるので、`C` の直後に打った `2`（1 ペイン化）が
+/// 先に処理されうる。そのとき配送側が添字 1 のペインを直に引くと範囲外で落ち、別のペインで
+/// 代用すると押したときと違う場所へ投入する。どちらも起こさず、静かに戻ることを固定する。
+#[test]
+fn a_destination_prompt_whose_pane_vanished_before_delivery_opens_nothing() {
+    use crate::domain::file_system::TransferPlacement;
+    use crate::presentation::windows::window_state::{
+        FileOperationController, PaneLifecycleController,
+    };
+
+    let mut setup = TestSetup::new();
+    let dialogs = setup_for_transfer(&mut setup);
+    write_confirmations(&setup, "ask_transfer_destination = true\n");
+    dialogs.push_input_result(Some("C:\\other_dir".to_string()));
+
+    with_modal_pump(&mut setup.state, |s, w| {
+        // 投函（配送はクロージャを抜けてから）。
+        FileOperationController::handle_transfer_paths(s, w, false, TransferPlacement::Flat);
+        // 配送より先に 1 ペインへ戻る＝宛先ペイン（添字 1）が消える。
+        PaneLifecycleController::set_dual_mode(s, false, w);
+        assert_eq!(s.ui.pane_manager.panes.len(), 1);
+    });
+
+    assert!(
+        dialogs.input_calls.lock().unwrap().is_empty(),
+        "消えたペインを宛先にしたまま入力ダイアログを開いた: {:?}",
+        dialogs.input_calls.lock().unwrap()
+    );
+    assert_eq!(
+        setup.state.ui.processing_tasks_count, 0,
+        "押したときの文脈が無いのに転送を投入した"
+    );
+}
+
+/// 宛先入力ダイアログをキャンセルすると、**何も投入しない**（#1403）。
+///
+/// 即投入の経路と違って、ダイアログの後には転送を組む処理が続く。キャンセルがそこへ
+/// 流れ込むと、逆ペインへの転送が「断ったのに」起きる。
+#[test]
+fn cancelling_the_destination_prompt_submits_nothing() {
+    use crate::domain::file_system::TransferPlacement;
+    use crate::presentation::windows::window_state::FileOperationController;
+
+    let mut setup = TestSetup::new();
+    let dialogs = setup_for_transfer(&mut setup);
+    write_confirmations(&setup, "ask_transfer_destination = true\n");
+    dialogs.push_input_result(None);
+
+    with_modal_pump(&mut setup.state, |s, w| {
+        FileOperationController::handle_transfer_paths(s, w, false, TransferPlacement::Flat)
+    });
+
+    assert_eq!(
+        dialogs.input_calls.lock().unwrap().len(),
+        1,
+        "宛先入力ダイアログが出ていない"
+    );
+    assert_eq!(
+        setup.state.ui.processing_tasks_count, 0,
+        "キャンセルしたのに転送を投入した"
+    );
+    assert!(
+        setup
+            .fs
+            .get_calls()
+            .iter()
+            .all(|c| !matches!(c, CallLog::CopyItems(..) | CallLog::MoveItems(..))),
+        "キャンセルしたのに FS へ転送が届いた: {:?}",
+        setup.fs.get_calls()
+    );
 }
 
 // ─── マーク無しで操作コマンドが来たときの門番（#1484） ──────────────────────

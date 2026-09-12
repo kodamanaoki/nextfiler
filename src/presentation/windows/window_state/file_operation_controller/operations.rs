@@ -2923,6 +2923,17 @@ impl FileOperationController {
     /// `placement` は宛先での配置（#1645）。[`TransferPlacement::KeepFolders`] のときだけ、
     /// 一覧が載せた所在を宛先の下に再現する（階層再現コピー / 移動）。それ以外の入口
     /// （D&D・貼り付け・登録フォルダーへの転送）は従来どおり [`TransferPlacement::Flat`]。
+    ///
+    /// 宛先の決め方は 3 通りで、分岐は**ここ 1 か所**（#1403）:
+    ///
+    /// - 2 ペインで設定 `[confirmations] ask_transfer_destination` が**オフ（既定）**なら、
+    ///   反対ペインの現在フォルダーへ即投入する（現行挙動）。
+    /// - 2 ペインで**オン**なら、反対ペインの現在フォルダーを初期値にした宛先入力ダイアログを
+    ///   挟む。そのまま Enter なら上と同じ結果、書き換えれば任意の場所へ運べる。
+    /// - 1 ペインなら設定にかかわらず、現在フォルダーを初期値にして尋ねる（元からの挙動）。
+    ///
+    /// 設定が効くのはこの入口だけ。D&D・貼り付け・登録フォルダーへの転送は宛先が操作そのもので
+    /// 決まっているので、尋ねる意味が無い。
     pub fn handle_transfer_paths(
         state: &mut WindowState,
         window: HWND,
@@ -2974,13 +2985,23 @@ impl FileOperationController {
             return;
         }
 
-        if state.ui.pane_manager.panes.len() > 1 {
-            let target_index = if active_index == 0 { 1 } else { 0 };
+        let dual = state.ui.pane_manager.panes.len() > 1;
+        let target_index = if !dual {
+            active_index
+        } else if active_index == 0 {
+            1
+        } else {
+            0
+        };
+
+        // 2 ペインで宛先の確認を求められていなければ、反対ペインへ即投入する（現行挙動）。
+        // 設定を解くのは 2 ペインのときだけ——1 ペインは元から尋ねるので読む必要が無い。
+        if dual && !state.confirmation_policy().asks_transfer_destination() {
             let vp = state.ui.pane_manager.panes[target_index]
                 .get_current_path()
                 .clone();
             // 実体を持たない合成ビュー（検索 #482 / タグ集約 #1318）は宛先にできない。
-            // 事前に拒否する
+            // 事前に拒否する（尋ねる側は入力を受けてから同じ判定をする）。
             if vp.is_synthetic_view() {
                 crate::presentation::error_notification::ErrorPresenter::post_message(
                     window,
@@ -2995,21 +3016,42 @@ impl FileOperationController {
             return;
         }
 
-        // 1 ペインモード: 宛先をダイアログで尋ねる。**投函して開く**（#1942）——ここは
-        // `&mut WindowState` を握った文脈で、モーダルループを回すと再入した `wnd_proc` が
-        // 作る借用と重なる。門番を通した `sources` はそのまま連れていく。
+        // 宛先をダイアログで尋ねる（1 ペイン、または 2 ペインで宛先の確認がオン #1403）。
+        // 宛先 FS の解決は `dest_pane_index` のペインのナビゲーターで行う——2 ペインなら
+        // 反対ペインで、未編集のまま Enter を押したときに即投入と同じ FS（書庫なら同じ書庫 FS
+        // の再利用）へ落ちるようにするため。
+        //
+        // **初期値は押した時点で確定させる**（PR #2059 レビュー）。投函から配送までの間に
+        // 別のキー（`2` の 1 ペイン化やタブ切替）が先に処理されうるので、配送時にペインを読み
+        // 直すと「押したときに見ていた反対ペイン」と別の場所が初期値に座る。添字も同じ理由で
+        // 失効しうるため、配送側は `get` で引き直して無ければ中止する。
+        let initial = state.ui.pane_manager.panes[target_index]
+            .get_current_path()
+            .to_input_default();
+        // **投函して開く**（#1942）——ここは `&mut WindowState` を握った文脈で、モーダルループを
+        // 回すと再入した `wnd_proc` が作る借用と重なる。門番を通した `sources` はそのまま
+        // 連れていく。
         Self::post_modal(
             window,
             ModalDialogKind::TransferDestination {
                 is_move,
-                active_index,
+                dest_pane_index: target_index,
+                initial,
                 sources,
             },
         );
     }
 
-    /// 1 ペインモードで転送先を尋ねる（[`ModalDialogKind::TransferDestination`] の配送先,
-    /// #1942）。
+    /// 転送先を尋ねる（[`ModalDialogKind::TransferDestination`] の配送先, #1942）。
+    ///
+    /// 1 ペインのコピー / 移動と、2 ペインで宛先の確認（#1403）をオンにしたときの両方が
+    /// ここへ来る。違いは `dest_pane_index` だけ——入力の解決に使うナビゲーターをそのペインから
+    /// 引く。初期値 `initial` は投函側が押した時点で確定させたもの（理由は
+    /// [`Self::handle_transfer_paths`] の投函箇所）。
+    ///
+    /// `dest_pane_index` は投函から配送までの間に失効しうる（先に処理された `2` で 1 ペインへ
+    /// 戻っていれば添字 1 のペインは無い）。**開く前と閉じた後の両方で `get` で引き直し、無ければ
+    /// 何もせず戻る**——押したときの文脈がもう無いので、別のペインで代用して投入しない。
     ///
     /// 借用は 3 区間（`popup_host` と同じ形）。門番は [`Self::handle_transfer_paths`] で
     /// 済んでいて、ここは宛先を尋ねて解決し、投入するだけ。
@@ -3020,18 +3062,24 @@ impl FileOperationController {
     pub(crate) unsafe fn open_transfer_destination(
         window: HWND,
         is_move: bool,
-        active_index: usize,
+        dest_pane_index: usize,
+        initial: String,
         sources: Vec<TransferSource>,
     ) {
         // --- 1. 開く前 ---
-        let Some((ctx, current_path)) = (unsafe { popup_host::state_of(window) }).map(|state| {
-            let current_path = state.ui.pane_manager.panes[active_index]
-                .get_current_path()
-                .to_input_default();
-            (OperationContext::from_state(state), current_path)
-        }) else {
+        let Some(state) = (unsafe { popup_host::state_of(window) }) else {
             return;
         };
+        if state.ui.pane_manager.panes.get(dest_pane_index).is_none() {
+            log::warn!(
+                "宛先ペイン {} は投函後に無くなったので宛先入力を開かない",
+                dest_pane_index
+            );
+            LayoutController::restore_focus(state);
+            return;
+        }
+        let ctx = OperationContext::from_state(state);
+        let current_path = initial;
         let title = if is_move {
             crate::fl!("toolbar-move")
         } else {
@@ -3074,10 +3122,15 @@ impl FileOperationController {
             LayoutController::restore_focus(state);
             return;
         }
-        let dest_fs_result = state.ui.pane_manager.panes[active_index]
-            .active_tab_mut()
-            .navigator
-            .resolve_fs(&vp);
+        let Some(dest_pane) = state.ui.pane_manager.panes.get_mut(dest_pane_index) else {
+            log::warn!(
+                "宛先ペイン {} は宛先入力の間に無くなったので転送を投入しない",
+                dest_pane_index
+            );
+            LayoutController::restore_focus(state);
+            return;
+        };
+        let dest_fs_result = dest_pane.active_tab_mut().navigator.resolve_fs(&vp);
         match dest_fs_result {
             Ok(dest_fs) => {
                 Self::submit_resolved_transfer(state, window, is_move, sources, vp, dest_fs)

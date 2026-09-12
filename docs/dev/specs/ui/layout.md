@@ -269,8 +269,9 @@ NextFiler のウィンドウ構成・レイアウト・デザインに関する�
 
 `L`（パス直接入力）で開くダイアログです（`dialogs/file_operation_dialog.rs`、ウィンドウクラス
 `NextFilerFileOperationDialog`）。実体は 1 行のテキスト入力を伴う操作の共通ダイアログで、
-`DialogService::show_input_dialog` 経由で複製・展開の名前入力や、**1 ペイン時のみ**表示される
-コピー / 移動の宛先入力にも同じものが使われます。表題だけが用途ごとに差し替わります。新規
+`DialogService::show_input_dialog` 経由で複製・展開の名前入力や、コピー / 移動の宛先入力
+（1 ペイン時と、2 ペインで設定 `[confirmations] ask_transfer_destination` を有効にしたとき。
+#1403）にも同じものが使われます。表題だけが用途ごとに差し替わります。新規
 フォルダー作成だけは別の入口（`show_create_dir_dialog`）から開きます——「選択項目をこの
 フォルダーへ移動する」チェックボックスと `Shift+Enter`（#1412）を**そこにだけ**載せるためで、
 共通の入力ダイアログへ足すとリネームや展開先の `Enter` が修飾キーで別物へ化ける余地ができます。

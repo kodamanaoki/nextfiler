@@ -1397,6 +1397,7 @@ settings-confirm-before-copy = Ask before a copy starts
 settings-confirm-before-move = Ask before a move starts
 settings-confirm-before-delete = Ask before deleting to the Recycle Bin
 settings-confirm-before-delete-permanent = Ask before deleting permanently (no Recycle Bin)
+settings-confirm-before-ask-destination = Ask where to copy or move to (opposite pane preset)
 settings-confirm-before-checks-description = The two delete options are on by default; turning one off makes that delete run without asking. Copy and move also ask for drag and drop and for paste, never for undo's restore transfer. Duplicating several items asks only when copy is on.
 settings-confirm-before-unmarked-label = When an operation key is pressed with nothing marked
 settings-confirm-before-unmarked-operate = Act on the item under the cursor (default)
