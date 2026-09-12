@@ -34,6 +34,7 @@ use chrono::{DateTime, Local};
 
 use crate::application::job_manager::JobId;
 use crate::domain::error::AppError;
+use crate::domain::suspicious_name::display_safe;
 use crate::presentation::windows::window_state::transfer_report_controller::ReportRow;
 
 /// 保持する完了ジョブの上限件数。
@@ -172,7 +173,11 @@ pub fn history_rows(history: &JobHistory, labels: &OutcomeLabels<'_>) -> Vec<Com
 /// - `Ok` かつ報告あり（運ばれなかった項目がある） → [`JobOutcome::Incomplete`]
 /// - `Err(AppError::OperationCancelled)` → [`JobOutcome::Cancelled`]
 /// - それ以外の `Err` → [`JobOutcome::Failed`]
-pub fn outcome_of(result: &Result<(), AppError>, has_report: bool) -> JobOutcome {
+///
+/// 引数が `Result<(), &AppError>` なのは、呼び出し側が**ジョブの結果とは別の失敗**
+/// （`APPLY_VIEW_PROPS` の保存失敗）を差し替えて渡せるようにするため。`AppError` は
+/// `Clone` でない（`Io` を含む）ので所有値では組めない。
+pub fn outcome_of(result: Result<(), &AppError>, has_report: bool) -> JobOutcome {
     match result {
         Ok(()) if has_report => JobOutcome::Incomplete,
         Ok(()) => JobOutcome::Succeeded,
@@ -195,6 +200,10 @@ pub fn outcome_of(result: &Result<(), AppError>, has_report: bool) -> JobOutcome
 ///   `more_label(残り件数)` を 1 行足す。
 /// - 行区切りは `"\r\n"`（Win32 の EDIT コントロールへそのまま流すため）。
 /// - `error` も `items` も無ければ空文字。
+/// - **名前と出所は [`display_safe`] を通す**（#1987）。`UnfinishedItem::name` はクラウド由来を
+///   含む未加工の表示名で、`U+202E` などの双方向制御文字を含みうる。そのまま EDIT へ流すと
+///   `photo<U+202E>gnp.exe` が拡張子と後続の理由まで逆順に見え、**エラーを確かめる画面で
+///   項目を偽装できる**。理由と詳細は自前の文言なので通さない。
 ///
 /// **i18n はこの関数の中で `fl!` を引かない**（呼び出し側が解決済みの文字列・閉包で渡す。
 /// `report_rows` / `job_rows` と同じ理由。#1663）。
@@ -217,9 +226,9 @@ pub fn detail_text(
         lines.push(heading.to_string());
         let shown = items.len().min(MAX_DETAIL_ITEMS);
         for item in &items[..shown] {
-            let mut line = item.name.clone();
+            let mut line = display_safe(&item.name).into_owned();
             if !item.location.is_empty() {
-                line.push_str(&format!(" [{}]", item.location));
+                line.push_str(&format!(" [{}]", display_safe(&item.location)));
             }
             line.push_str(&format!(": {}", item.reason));
             if !item.detail.is_empty() {
@@ -320,14 +329,14 @@ mod tests {
     /// 結果と報告の有無から 4 通りの結末が導ける。
     #[test]
     fn outcome_is_derived_from_the_result_and_the_report() {
-        assert_eq!(outcome_of(&Ok(()), false), JobOutcome::Succeeded);
-        assert_eq!(outcome_of(&Ok(()), true), JobOutcome::Incomplete);
+        assert_eq!(outcome_of(Ok(()), false), JobOutcome::Succeeded);
+        assert_eq!(outcome_of(Ok(()), true), JobOutcome::Incomplete);
         assert_eq!(
-            outcome_of(&Err(AppError::OperationCancelled), false),
+            outcome_of(Err(&AppError::OperationCancelled), false),
             JobOutcome::Cancelled
         );
         assert_eq!(
-            outcome_of(&Err(AppError::Io(std::io::Error::other("x"))), false),
+            outcome_of(Err(&AppError::Io(std::io::Error::other("x"))), false),
             JobOutcome::Failed
         );
     }
@@ -390,6 +399,32 @@ mod tests {
         assert_eq!(lines[1], "report.txt [D:\\A]: 失敗");
         assert_eq!(lines[2], "report.txt [D:\\B]: 失敗");
         assert_eq!(lines[3], "report.txt: スキップ");
+    }
+
+    /// **名前と出所の双方向制御文字は開いて出す。**
+    ///
+    /// `photo<U+202E>gnp.exe` をそのまま EDIT へ流すと、後続の理由まで逆順に見えて
+    /// 「exe を png に見せる」偽装が、エラーを確かめる画面で成立する（#1987 と同じ型）。
+    /// `display_safe` は制御文字を可視の置き換えにするので、出力に `U+202E` が残らず、
+    /// 元の名前の綴りは残ることを見る。
+    #[test]
+    fn detail_text_neutralises_bidi_controls_in_names_and_locations() {
+        let items = vec![row_at("D:\\in\u{202E}box", "photo\u{202E}gnp.exe", "失敗")];
+        let text = detail_text(None, &items, "見出し", &|n| format!("ほか {n} 件"));
+        assert!(
+            !text.contains('\u{202E}'),
+            "双方向制御文字がそのまま残っている: {text:?}"
+        );
+        assert!(
+            text.contains("photo") && text.contains("gnp.exe"),
+            "名前の綴りが失われた: {text:?}"
+        );
+        assert!(text.contains("box"), "出所の綴りが失われた: {text:?}");
+        let expected_name = display_safe("photo\u{202E}gnp.exe");
+        assert!(
+            text.contains(expected_name.as_ref()),
+            "名前が display_safe の形になっていない: {text:?}"
+        );
     }
 
     /// 項目数が上限を超えたら、超えた分は並べず件数だけの行にする。

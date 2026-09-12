@@ -19,11 +19,14 @@ impl FileOperationLogic {
             op::SPLIT_FILE => crate::fl!("op-split-title"),
             op::JOIN_FILES => crate::fl!("op-join-title"),
             op::RESTORE_ITEMS => crate::fl!("op-restore-title"),
-            op::APPLY_VIEW_PROPS => crate::fl!("progress-operation-apply-viewprops"),
-            op::SYNC_SCAN => crate::fl!("progress-operation-sync-scan"),
-            op::SYNC_APPLY => crate::fl!("progress-operation-sync-apply"),
-            op::HASH_FILES => crate::fl!("progress-operation-hash-files"),
-            op::FIND_DUPLICATES => crate::fl!("progress-operation-find-duplicates"),
+            // 以下 5 つは `progress-operation-*`（「…を適用中...」）を返していたが、ここは
+            // **名詞**を返す場所——エラーの題名（`error-title-with-op`）とジョブ履歴（#2020）の
+            // 種別に使われ、終わった行に進行形を付けると「適用中... | 成功」と読める
+            // （PR#2065 レビュー P2）。進行形は `OpLabel` が進捗ダイアログのために別に持つ。
+            op::APPLY_VIEW_PROPS => crate::fl!("op-apply-viewprops-title"),
+            op::SYNC_SCAN | op::SYNC_APPLY => crate::fl!("sync-preview-title"),
+            op::HASH_FILES => crate::fl!("file-verify-title"),
+            op::FIND_DUPLICATES => crate::fl!("op-find-duplicates-title"),
             // 利用者が起こす操作なのに未知へ落ちていた 3 つ（#2020）。ジョブ履歴の種別は
             // ここから引くので、落ちると「操作(12)」のような行になる。
             op::UPDATE_TIMESTAMPS => crate::fl!("dialog-timestamp-title"),
@@ -63,11 +66,11 @@ mod tests {
             (op::SPLIT_FILE, "op-split-title"),
             (op::JOIN_FILES, "op-join-title"),
             (op::RESTORE_ITEMS, "op-restore-title"),
-            (op::APPLY_VIEW_PROPS, "progress-operation-apply-viewprops"),
-            (op::SYNC_SCAN, "progress-operation-sync-scan"),
-            (op::SYNC_APPLY, "progress-operation-sync-apply"),
-            (op::HASH_FILES, "progress-operation-hash-files"),
-            (op::FIND_DUPLICATES, "progress-operation-find-duplicates"),
+            (op::APPLY_VIEW_PROPS, "op-apply-viewprops-title"),
+            (op::SYNC_SCAN, "sync-preview-title"),
+            (op::SYNC_APPLY, "sync-preview-title"),
+            (op::HASH_FILES, "file-verify-title"),
+            (op::FIND_DUPLICATES, "op-find-duplicates-title"),
             (op::UPDATE_TIMESTAMPS, "dialog-timestamp-title"),
             (op::CREATE_SHORTCUTS, "cmd-create-shortcut"),
         ];

@@ -320,6 +320,63 @@ fn a_cancelled_transfer_with_a_report_is_still_recorded_as_cancelled() {
     );
 }
 
+/// ビュー設定のサブツリー適用（#485）は、走査ジョブが `Ok` でも UI 側の保存が失敗しうる。
+/// その失敗は履歴でも「失敗」として、失敗ダイアログと同じ本文つきで残る（PR#2065 レビュー P2）。
+#[test]
+fn a_view_props_save_failure_is_recorded_as_failed_not_succeeded() {
+    use nextfiler::domain::config::{AppConfig, ConfigStore};
+
+    struct FailingConfigStore;
+    impl ConfigStore for FailingConfigStore {
+        fn load(&self) -> AppConfig {
+            AppConfig::default()
+        }
+        fn save(&self, _config: &AppConfig) -> Result<(), Box<dyn std::error::Error>> {
+            Err("disk full".into())
+        }
+    }
+
+    let (mut state, _, dialog_service, _config) = setup_window_state();
+    state.services.config_repository = Some(Arc::new(FailingConfigStore));
+    state.ui.pending_apply_view_props.insert(
+        JobId::from_raw(1),
+        (
+            Arc::new(std::sync::Mutex::new(vec![
+                "file:///C:/test/sub".to_string(),
+            ])),
+            nextfiler::domain::config::ViewProperties::default(),
+        ),
+    );
+
+    let payload = CompletePayload {
+        job_id: JobId::from_raw(1),
+        op_type: file_op::APPLY_VIEW_PROPS,
+        result: Ok(()),
+        transfer_undo: None,
+        transfer_report: None,
+    };
+    nextfiler::tests::modal_pump::with_modal_pump(&mut state, |s, w| {
+        FileOperationController::handle_file_op_complete(s, w, payload);
+    });
+
+    // 失敗ダイアログは出ている（既存の挙動）。
+    let calls = dialog_service.error_calls.lock().unwrap();
+    assert_eq!(calls.len(), 1, "保存失敗のダイアログが出ていない");
+    let shown = calls[0].1.clone();
+    drop(calls);
+
+    let record = state.ui.job_history.newest_first().next().unwrap();
+    assert_eq!(
+        record.outcome,
+        nextfiler::presentation::components::job_history::JobOutcome::Failed,
+        "1 件も保存されていないのに履歴が「成功」になっている"
+    );
+    assert_eq!(
+        record.detail, shown,
+        "履歴の本文が失敗ダイアログの本文と違う"
+    );
+}
+
 /// `Dedicated` 完了経路（内部の読み取りジョブ）は履歴に載らない。
 #[test]
 fn dedicated_jobs_are_not_recorded() {

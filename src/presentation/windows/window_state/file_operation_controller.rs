@@ -160,6 +160,11 @@ impl FileOperationController {
         // この UI スレッドで適用・保存する（config 書き込みを UI スレッド単独に保つ）。成功時のみ
         // 適用し、キャンセル・エラー時は部分適用を避ける。ダイアログ close・processing カウント
         // デクリメント・refresh は以降の汎用完了経路に委ねる（早期 return しない）。
+        //
+        // 保存失敗は `result` とは別の失敗なので、履歴（#2020）へは**こちらを実効結果として**
+        // 渡す。走査ジョブ自体は `Ok` で返っているため、`result` だけを見ると 1 件も保存されず
+        // 失敗ダイアログが出た操作が履歴で「成功」になる（PR#2065 レビュー P2）。
+        let mut save_failure: Option<AppError> = None;
         if op_type == file_op::APPLY_VIEW_PROPS
             && let Some((collected, snapshot)) = state.ui.pending_apply_view_props.remove(&job_id)
             && result.is_ok()
@@ -169,6 +174,7 @@ impl FileOperationController {
             // 握り潰すと 1 件も永続化されていないのに成功扱いで進捗ダイアログが閉じ、ユーザーが
             // 適用できたと誤認する（#485 レビュー P2）。
             Self::handle_error(window, op_type, &save_err);
+            save_failure = Some(save_err);
         }
 
         // フォルダー同期（#940）の走査完了。プレビューはこの関数の末尾（進捗ダイアログを
@@ -244,12 +250,17 @@ impl FileOperationController {
         state.ui.processing_tasks_count = state.ui.processing_tasks_count.saturating_sub(1);
         let label = state.ui.pending_op_labels.remove(&job_id);
         // 完了したジョブをセッション内履歴へ（#2020）。registry は notify_complete の前に消えて
-        // いるので、ここで受けた材料（ラベル・結果・報告）が履歴の全てになる。
+        // いるので、ここで受けた材料（ラベル・結果・報告）が履歴の全てになる。UI 側で確定した
+        // 失敗（ビュー設定の保存失敗）はジョブの結果より優先する。
+        let effective: Result<(), &AppError> = match &save_failure {
+            Some(e) => Err(e),
+            None => result.as_ref().map(|_| ()),
+        };
         state.ui.job_history.push(Self::completed_job_record(
             job_id,
             op_type,
             label,
-            &result,
+            effective,
             transfer_report.as_ref(),
         ));
         StatusUiController::update_status_bar(state);
@@ -383,7 +394,7 @@ impl FileOperationController {
         job_id: crate::application::job_manager::JobId,
         op_type: usize,
         label: Option<super::op_label::OpLabel>,
-        result: &Result<(), AppError>,
+        result: Result<(), &AppError>,
         report: Option<&crate::application::job_manager::TransferReport>,
     ) -> crate::presentation::components::job_history::CompletedJob {
         use crate::presentation::components::job_history::{detail_text, outcome_of};

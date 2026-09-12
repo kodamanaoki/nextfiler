@@ -590,6 +590,9 @@ group-size-large = 大 (1 GB 未満)
 group-size-huge = 巨大 (1 GB 以上)
 
 op-duplicate-title = 複製
+# 操作の名詞（エラーの題名・ジョブ履歴の種別。#2020）。進行形は progress-operation-* が持つ。
+op-apply-viewprops-title = 表示設定の適用
+op-find-duplicates-title = 重複ファイルの検索
 op-copy-title = コピー先...
 op-move-title = 移動先...
 
