@@ -1828,5 +1828,14 @@ job-list-summary = { $count } job(s) running or waiting.
 # An empty list gets its own wording rather than a count of zero (same call as the history).
 job-list-empty = No jobs are running or waiting.
 job-list-cancel-selected = Cancel Job
+# The completed section (#2020).
+job-list-col-finished = Finished
+job-list-col-outcome = Outcome
+job-list-completed-header = Completed jobs (last { $count })
+job-list-completed-empty = No jobs have completed in this session yet.
+job-list-outcome-succeeded = Succeeded
+job-list-outcome-incomplete = Incomplete
+job-list-outcome-failed = Failed
+job-list-outcome-cancelled = Cancelled
 job-list-detail-unfinished = Items not transferred ({ $count }):
 job-list-detail-more = … and { $count } more

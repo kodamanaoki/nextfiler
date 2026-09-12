@@ -1825,43 +1825,58 @@ unsafe fn open_notification_history(hwnd: HWND, state_ptr: *mut WindowState) {
     history_dialog::show(hwnd, rows, ui_font);
 }
 
-/// ジョブ一覧の現在の行を組む（#2019）。
+/// ジョブ一覧の現在の行を組む（#2019 / #2020）。
 ///
-/// 材料は 2 か所から来る——待機中か実行中かを知っているのは `JobManager` だけで
+/// 材料は 3 か所から来る——待機中か実行中かを知っているのは `JobManager` だけで
 /// （[`list_jobs`]）、対象の要約を持っているのは投入時に控えた UI 側の
-/// `pending_op_labels` だけ。`WindowState` を借りるのはこの関数の中だけで、返すのは
-/// 所有値の `Vec` にする——窓へ押し込む間に借用を残さないため。
+/// `pending_op_labels` だけ、完了したジョブは `job_history`（#2020）だけが持つ。
+/// `WindowState` を借りるのはこの関数の中だけで、返すのは所有値にする——窓へ押し込む
+/// 間に借用を残さないため。
 ///
 /// [`list_jobs`]: crate::application::job_manager::JobManager::list_jobs
 ///
 /// # Safety
 ///
 /// `state_ptr` は有効な `WindowState` を指すか null であること。UI スレッドから呼ぶこと。
-unsafe fn job_list_rows(
+unsafe fn job_list_snapshot(
     state_ptr: *mut WindowState,
-) -> Vec<crate::presentation::components::job_list::JobRow> {
-    use crate::presentation::components::job_list::{JobListLabels, job_rows};
+) -> crate::presentation::components::job_list::JobListSnapshot {
+    use crate::presentation::components::job_history::{OutcomeLabels, history_rows};
+    use crate::presentation::components::job_list::{JobListLabels, JobListSnapshot, job_rows};
     use crate::presentation::windows::window_state::file_operation_logic::FileOperationLogic;
 
     if state_ptr.is_null() {
-        return Vec::new();
+        return JobListSnapshot::default();
     }
     let state = unsafe { &*state_ptr };
-    let Some(jm) = state.services.job_manager.as_ref() else {
-        return Vec::new();
+    // 文言は**呼ぶたびに**現在のロケールで解決する（#1652。`rows_for` と同じ扱い）。
+    let outcome_labels = OutcomeLabels {
+        succeeded: &crate::fl!("job-list-outcome-succeeded"),
+        incomplete: &crate::fl!("job-list-outcome-incomplete"),
+        failed: &crate::fl!("job-list-outcome-failed"),
+        cancelled: &crate::fl!("job-list-outcome-cancelled"),
     };
-    // 状態の文言は**呼ぶたびに**現在のロケールで解決する（#1652。`rows_for` と同じ扱い）。
+    let completed = history_rows(&state.ui.job_history, &outcome_labels);
+    let Some(jm) = state.services.job_manager.as_ref() else {
+        return JobListSnapshot {
+            active: Vec::new(),
+            completed,
+        };
+    };
     let labels = JobListLabels {
         queued: &crate::fl!("job-list-status-queued"),
         running: &crate::fl!("job-list-status-running"),
         cancelling: &crate::fl!("job-list-status-cancelling"),
     };
-    job_rows(
-        &jm.list_jobs(),
-        &state.ui.pending_op_labels,
-        &labels,
-        &FileOperationLogic::get_operation_name,
-    )
+    JobListSnapshot {
+        active: job_rows(
+            &jm.list_jobs(),
+            &state.ui.pending_op_labels,
+            &labels,
+            &FileOperationLogic::get_operation_name,
+        ),
+        completed,
+    }
 }
 
 /// ジョブ一覧を開く（[`AppMessage::ShowJobList`] の配送先, #2019）。
@@ -1881,7 +1896,7 @@ unsafe fn open_job_list(hwnd: HWND, state_ptr: *mut WindowState) {
         return;
     }
     // 区間 1。借用はこのブロックで閉じる。
-    let rows = unsafe { job_list_rows(state_ptr) };
+    let rows = unsafe { job_list_snapshot(state_ptr) };
     let ui_font = {
         let state = unsafe { &*state_ptr };
         state.ui.theme_state.ui_font.unwrap_or_default()
@@ -1905,7 +1920,7 @@ unsafe fn refresh_job_list(state_ptr: *mut WindowState) {
     let Some(window) = job_list_dialog::active() else {
         return;
     };
-    let rows = unsafe { job_list_rows(state_ptr) };
+    let rows = unsafe { job_list_snapshot(state_ptr) };
     job_list_dialog::set_rows(window, rows);
 }
 
