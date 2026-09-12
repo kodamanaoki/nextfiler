@@ -150,6 +150,13 @@ pub struct MockFileSystem {
     /// 記録しておかないと「同期が承認済みとして転送しているか」をテストで固定できず、
     /// 実機でしか気付けない（承認したはずの上書きで OS ダイアログが出て同期が止まる）。
     pub copy_preapproved: Arc<Mutex<Vec<bool>>>,
+    /// `copy_items` / `move_items` が受け取ったリゾルバの**無人モードの方針**
+    /// （`ConflictResolver::unattended()`）の列（#2017）。呼び出し 1 回につき 1 つ積む。
+    ///
+    /// 設定の値でもダイアログの選択でも、ジョブへ届く形はこの 1 つなので、「どちらが勝った
+    /// か」はここで測る。`copy_preapproved` と同じく [`CallLog`] へ足さない（既存の突き合わせ
+    /// に方針まで主張させない）。
+    pub transfer_unattended: Arc<Mutex<Vec<Option<crate::domain::job_ui::UnattendedPolicy>>>>,
     /// `copy_items` / `move_items` が受け取った**宛先で名乗る名前**の列（#1479）。呼び出し
     /// 1 回につき 1 本積む（`None` で呼ばれたら空の列）。
     ///
@@ -325,6 +332,7 @@ impl MockFileSystem {
             watchable: false,
             watch_log: Arc::new(Mutex::new(Vec::new())),
             copy_preapproved: Arc::new(Mutex::new(Vec::new())),
+            transfer_unattended: Arc::new(Mutex::new(Vec::new())),
             transfer_dest_names: Arc::new(Mutex::new(Vec::new())),
             capture_transfer_dests: false,
         }
@@ -1240,6 +1248,10 @@ impl WritableFileSystem for MockFileSystem {
             .lock()
             .unwrap()
             .push(conflict.is_preapproved());
+        self.transfer_unattended
+            .lock()
+            .unwrap()
+            .push(conflict.unattended());
         self.record_dest_names(dest_names);
         self.calls
             .lock()
@@ -1274,7 +1286,7 @@ impl WritableFileSystem for MockFileSystem {
         dest_names: Option<&[Option<String>]>,
         dest: &Path,
         _: Option<isize>,
-        _conflict: &mut crate::domain::job_ui::ConflictResolver,
+        conflict: &mut crate::domain::job_ui::ConflictResolver,
         _progress: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         _cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<Vec<TransferDest>, AppError> {
@@ -1282,6 +1294,10 @@ impl WritableFileSystem for MockFileSystem {
             return Err(AppError::OperationCancelled);
         }
 
+        self.transfer_unattended
+            .lock()
+            .unwrap()
+            .push(conflict.unattended());
         self.record_dest_names(dest_names);
         self.calls
             .lock()

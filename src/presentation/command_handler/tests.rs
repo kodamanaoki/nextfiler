@@ -3483,9 +3483,9 @@ fn a_two_pane_copy_does_not_ask_for_the_destination_by_default() {
     });
 
     assert!(
-        dialogs.input_calls.lock().unwrap().is_empty(),
+        dialogs.transfer_dest_calls.lock().unwrap().is_empty(),
         "既定で宛先入力ダイアログを出した: {:?}",
-        dialogs.input_calls.lock().unwrap()
+        dialogs.transfer_dest_calls.lock().unwrap()
     );
     assert!(
         setup.state.ui.processing_tasks_count > 0,
@@ -3509,14 +3509,14 @@ fn a_two_pane_copy_asks_for_the_destination_when_opted_in() {
     let mut setup = TestSetup::new();
     let (dialogs, notifier) = setup_for_transfer_capturing(&mut setup);
     write_confirmations(&setup, "ask_transfer_destination = true\n");
-    // 利用者は書き換えずに Enter を押す。
-    dialogs.push_input_result(Some("C:\\other_dir".to_string()));
+    // 利用者は書き換えずに Enter を押す（衝突時コンボも初期値のまま）。
+    dialogs.push_transfer_dest_result(Some(("C:\\other_dir".to_string(), None)));
 
     with_modal_pump(&mut setup.state, |s, w| {
         FileOperationController::handle_transfer_paths(s, w, false, TransferPlacement::Flat)
     });
 
-    let calls = dialogs.input_calls.lock().unwrap().clone();
+    let calls = dialogs.transfer_dest_calls.lock().unwrap().clone();
     assert_eq!(
         calls.len(),
         1,
@@ -3558,14 +3558,14 @@ fn an_edited_destination_sends_the_transfer_where_it_was_typed() {
     let mut setup = TestSetup::new();
     let (dialogs, notifier) = setup_for_transfer_capturing(&mut setup);
     write_confirmations(&setup, "ask_transfer_destination = true\n");
-    dialogs.push_input_result(Some("C:\\elsewhere".to_string()));
+    dialogs.push_transfer_dest_result(Some(("C:\\elsewhere".to_string(), None)));
 
     with_modal_pump(&mut setup.state, |s, w| {
         FileOperationController::handle_transfer_paths(s, w, true, TransferPlacement::Flat)
     });
 
     assert_eq!(
-        dialogs.input_calls.lock().unwrap().len(),
+        dialogs.transfer_dest_calls.lock().unwrap().len(),
         1,
         "宛先入力ダイアログが出ていない"
     );
@@ -3603,7 +3603,7 @@ fn a_destination_prompt_whose_pane_vanished_before_delivery_opens_nothing() {
     let mut setup = TestSetup::new();
     let dialogs = setup_for_transfer(&mut setup);
     write_confirmations(&setup, "ask_transfer_destination = true\n");
-    dialogs.push_input_result(Some("C:\\other_dir".to_string()));
+    dialogs.push_transfer_dest_result(Some(("C:\\other_dir".to_string(), None)));
 
     with_modal_pump(&mut setup.state, |s, w| {
         // 投函（配送はクロージャを抜けてから）。
@@ -3614,9 +3614,9 @@ fn a_destination_prompt_whose_pane_vanished_before_delivery_opens_nothing() {
     });
 
     assert!(
-        dialogs.input_calls.lock().unwrap().is_empty(),
+        dialogs.transfer_dest_calls.lock().unwrap().is_empty(),
         "消えたペインを宛先にしたまま入力ダイアログを開いた: {:?}",
-        dialogs.input_calls.lock().unwrap()
+        dialogs.transfer_dest_calls.lock().unwrap()
     );
     assert_eq!(
         setup.state.ui.processing_tasks_count, 0,
@@ -3636,14 +3636,14 @@ fn cancelling_the_destination_prompt_submits_nothing() {
     let mut setup = TestSetup::new();
     let dialogs = setup_for_transfer(&mut setup);
     write_confirmations(&setup, "ask_transfer_destination = true\n");
-    dialogs.push_input_result(None);
+    dialogs.push_transfer_dest_result(None);
 
     with_modal_pump(&mut setup.state, |s, w| {
         FileOperationController::handle_transfer_paths(s, w, false, TransferPlacement::Flat)
     });
 
     assert_eq!(
-        dialogs.input_calls.lock().unwrap().len(),
+        dialogs.transfer_dest_calls.lock().unwrap().len(),
         1,
         "宛先入力ダイアログが出ていない"
     );
@@ -3659,6 +3659,150 @@ fn cancelling_the_destination_prompt_submits_nothing() {
             .all(|c| !matches!(c, CallLog::CopyItems(..) | CallLog::MoveItems(..))),
         "キャンセルしたのに FS へ転送が届いた: {:?}",
         setup.fs.get_calls()
+    );
+}
+
+// ─── 転送ごとの衝突方針（#2017） ────────────────────────────────────────────
+
+/// `[confirmations]` と `[file_operations]` を同時に書く（[`write_confirmations`] の 2 節版）。
+///
+/// 無人モードは `WindowState::new` の `AppConfig` ではなく、投入直前に `ConfigRepository`
+/// から解かれる（`transfer_policy`）ので、こちらもファイルへ書く。
+fn write_confirmations_and_unattended(setup: &TestSetup, confirmations: &str, unattended: &str) {
+    std::fs::write(
+        setup._config_file.path(),
+        format!(
+            "[confirmations]\n{confirmations}\n[file_operations]\nunattended = \"{unattended}\"\n"
+        ),
+    )
+    .expect("設定ファイルを書けるべき");
+}
+
+/// 宛先入力ダイアログで選んだ衝突方針が、**そのままジョブのリゾルバへ届く**（#2017 の本題）。
+///
+/// 設定は「確認する」のまま、ダイアログだけで「新しい方を残す」を選ぶ。届く先は FS が
+/// 受け取る `ConflictResolver::unattended()`——設定の値でもダイアログの選択でもジョブへ届く
+/// 形はこの 1 つなので、どちらが勝ったかはここで測る。
+#[test]
+fn a_policy_chosen_in_the_destination_prompt_reaches_the_job() {
+    use crate::application::job_manager::file_op;
+    use crate::domain::file_system::TransferPlacement;
+    use crate::domain::job_ui::UnattendedPolicy;
+    use crate::presentation::windows::window_state::FileOperationController;
+
+    let mut setup = TestSetup::new();
+    let (dialogs, notifier) = setup_for_transfer_capturing(&mut setup);
+    write_confirmations_and_unattended(&setup, "ask_transfer_destination = true", "off");
+    dialogs.push_transfer_dest_result(Some((
+        "C:\\other_dir".to_string(),
+        Some(UnattendedPolicy::KeepNewer),
+    )));
+
+    with_modal_pump(&mut setup.state, |s, w| {
+        FileOperationController::handle_transfer_paths(s, w, false, TransferPlacement::Flat)
+    });
+
+    assert!(
+        setup.state.ui.processing_tasks_count > 0,
+        "転送を投入していない"
+    );
+    notifier.wait_for_completion(file_op::COPY_ITEMS);
+    assert_eq!(
+        setup.fs.transfer_unattended.lock().unwrap().as_slice(),
+        &[Some(UnattendedPolicy::KeepNewer)],
+        "ダイアログで選んだ方針が FS へ届いていない"
+    );
+}
+
+/// ダイアログで「確認する」を選べば、**設定の無人モードをその転送だけ外せる**（#2017）。
+///
+/// 上書きの向きが片方しか効いていない——`Some` だけ上書きして `None` は設定へ倒す——形を
+/// 作れてしまうので、逆向きも測る。移動でも同じ経路なので `is_move` で。
+#[test]
+fn choosing_ask_in_the_prompt_overrides_the_unattended_setting() {
+    use crate::application::job_manager::file_op;
+    use crate::domain::file_system::TransferPlacement;
+    use crate::presentation::windows::window_state::FileOperationController;
+
+    let mut setup = TestSetup::new();
+    let (dialogs, notifier) = setup_for_transfer_capturing(&mut setup);
+    write_confirmations_and_unattended(&setup, "ask_transfer_destination = true", "skip");
+    dialogs.push_transfer_dest_result(Some(("C:\\other_dir".to_string(), None)));
+
+    with_modal_pump(&mut setup.state, |s, w| {
+        FileOperationController::handle_transfer_paths(s, w, true, TransferPlacement::Flat)
+    });
+
+    assert!(
+        setup.state.ui.processing_tasks_count > 0,
+        "転送を投入していない"
+    );
+    notifier.wait_for_completion(file_op::MOVE_ITEMS);
+    assert_eq!(
+        setup.fs.transfer_unattended.lock().unwrap().as_slice(),
+        &[None],
+        "「確認する」を選んだのに設定の無人モードが届いた"
+    );
+}
+
+/// コンボの初期値は設定 `[file_operations] unattended` の現在値（#2017）。
+///
+/// 初期値が設定から来ていないと、無人モードを使う利用者は Enter 一発で現行と違う結果
+/// （常に「確認する」）を受け取る。
+#[test]
+fn the_destination_prompt_starts_from_the_unattended_setting() {
+    use crate::domain::file_system::TransferPlacement;
+    use crate::domain::job_ui::UnattendedPolicy;
+    use crate::presentation::windows::window_state::FileOperationController;
+
+    let mut setup = TestSetup::new();
+    let dialogs = setup_for_transfer(&mut setup);
+    write_confirmations_and_unattended(&setup, "ask_transfer_destination = true", "keep-both");
+    dialogs.push_transfer_dest_result(None);
+
+    with_modal_pump(&mut setup.state, |s, w| {
+        FileOperationController::handle_transfer_paths(s, w, false, TransferPlacement::Flat)
+    });
+
+    let calls = dialogs.transfer_dest_calls.lock().unwrap().clone();
+    assert_eq!(
+        calls.len(),
+        1,
+        "宛先入力ダイアログが 1 回出るべき: {calls:?}"
+    );
+    assert_eq!(
+        calls[0].2,
+        Some(UnattendedPolicy::KeepBoth),
+        "コンボの初期値が設定の無人モードでない"
+    );
+}
+
+/// ダイアログを出さない既定の 2 ペイン `C` は、**従来どおり設定の無人モードで**投入する
+/// （#2017 で即投入の経路を壊していない）。
+#[test]
+fn an_immediate_two_pane_copy_still_follows_the_unattended_setting() {
+    use crate::application::job_manager::file_op;
+    use crate::domain::file_system::TransferPlacement;
+    use crate::domain::job_ui::UnattendedPolicy;
+    use crate::presentation::windows::window_state::FileOperationController;
+
+    let mut setup = TestSetup::new();
+    let (dialogs, notifier) = setup_for_transfer_capturing(&mut setup);
+    write_confirmations_and_unattended(&setup, "ask_transfer_destination = false", "skip");
+
+    with_modal_pump(&mut setup.state, |s, w| {
+        FileOperationController::handle_transfer_paths(s, w, false, TransferPlacement::Flat)
+    });
+
+    assert!(
+        dialogs.transfer_dest_calls.lock().unwrap().is_empty(),
+        "既定で宛先入力ダイアログを出した"
+    );
+    notifier.wait_for_completion(file_op::COPY_ITEMS);
+    assert_eq!(
+        setup.fs.transfer_unattended.lock().unwrap().as_slice(),
+        &[Some(UnattendedPolicy::Skip)],
+        "即投入の経路で設定の無人モードが届いていない"
     );
 }
 

@@ -562,7 +562,8 @@ impl FileOperationController {
         src_listing: Option<VirtualPath>,
         paste_follow_up: PasteFollowUp,
     ) -> Option<crate::application::job_manager::JobId> {
-        // 設定から解いた方針でそのまま投入する。再試行（#1904）だけが方針を差し替えるので、
+        // 設定から解いた方針でそのまま投入する。方針を差し替えるのは再試行（#1904。無人モードを
+        // 外す）と宛先入力ダイアログ（#2017。その転送 1 回だけの衝突方針）だけなので、
         // 実体は [`submit_transfer_with_policy`] に置いてある。
         let policy = super::transfer_policy(state);
         Self::submit_transfer_with_policy(
@@ -582,8 +583,10 @@ impl FileOperationController {
     /// [`submit_transfer`] の本体。**方針を引数で受ける**のが違い（#1904）。
     ///
     /// 一覧からの再試行は無人モードを外して投入する——方針どおりスキップされた項目を同じ
-    /// 方針で投入しても、同じ理由でまたスキップされるだけだから。設定を読む場所を増やさない
-    /// ために、読むのは [`submit_transfer`] 側 1 か所のままにしてある。
+    /// 方針で投入しても、同じ理由でまたスキップされるだけだから。宛先入力ダイアログを通る
+    /// 転送（#2017）は、そこで選ばれた衝突方針で `unattended` を上書きしてから来る。設定を
+    /// 読む場所を増やさないために、読むのは [`submit_transfer`] と
+    /// [`super::transfer_policy`] を直に引く上記 2 経路だけにしてある。
     ///
     /// **操作前の確認（#1484）はこの関数が持つ。** 薄い包みの側に置くと、一覧から再試行した
     /// ときだけ確認を迂回する——`before_copy = true` を明示した利用者に、確認なしで転送が
@@ -3012,7 +3015,10 @@ impl FileOperationController {
                 return;
             }
             let dest_fs = state.ui.pane_manager.panes[target_index].get_current_fs();
-            Self::submit_resolved_transfer(state, window, is_move, sources, vp, dest_fs);
+            // 方針は設定のまま（#2017 の「この転送だけ」を選ぶ場は宛先入力ダイアログなので、
+            // 尋ねない経路には選ぶ場が無い）。
+            let policy = super::transfer_policy(state);
+            Self::submit_resolved_transfer(state, window, is_move, sources, vp, dest_fs, policy);
             return;
         }
 
@@ -3056,6 +3062,12 @@ impl FileOperationController {
     /// 借用は 3 区間（`popup_host` と同じ形）。門番は [`Self::handle_transfer_paths`] で
     /// 済んでいて、ここは宛先を尋ねて解決し、投入するだけ。
     ///
+    /// ダイアログには**その転送 1 回だけの同名衝突の方針**（「衝突時」コンボ, #2017）が並ぶ。
+    /// 初期値は設定 `[file_operations] unattended` で、開く前（区間 1）に解いた
+    /// [`TransferPolicy`](super::TransferPolicy) をモーダル越しに持ち越し、確定値で
+    /// `unattended` だけを上書きして投入する——設定を読むのは即投入の経路と同じ 1 回で、
+    /// 初期値と投入される方針が同じ世代から来る。選択は設定へ書き戻さない（1 回きり）。
+    ///
     /// # Safety
     ///
     /// UI スレッドから呼ぶこと。`window` はメインウィンドウであること。
@@ -3086,20 +3098,24 @@ impl FileOperationController {
             crate::fl!("toolbar-copy")
         };
         let dialog_service = ctx.dialog_service.clone();
+        // 転送の振る舞いは設定から 1 回だけ解く。値だけの構造体なので、モーダル越しに
+        // 持っていても借用は残らない。
+        let mut policy = super::transfer_policy(state);
 
         // --- 2. モーダル中: 借用ゼロ ---
-        let dest_path_str = dialog_service
-            .show_input_dialog(
+        let answer = dialog_service
+            .show_transfer_dest_dialog(
                 window,
                 &title,
                 &current_path,
+                policy.unattended,
                 ctx.history,
                 ctx.font,
                 ctx.history_manager,
                 ctx.registered_folder_manager,
             )
             .unwrap_or_else(|e| {
-                log::error!("show_input_dialog failed: {}", e);
+                log::error!("show_transfer_dest_dialog failed: {}", e);
                 None
             });
 
@@ -3107,10 +3123,12 @@ impl FileOperationController {
         let Some(state) = (unsafe { popup_host::state_of(window) }) else {
             return;
         };
-        let Some(dest_path_str) = dest_path_str else {
+        let Some((dest_path_str, chosen_policy)) = answer else {
             LayoutController::restore_focus(state);
             return;
         };
+        // ダイアログで選ばれた方針をこの転送にだけ効かせる（#2017）。
+        policy.unattended = chosen_policy;
         let vp = crate::domain::virtual_path::VirtualPath::from_string(&dest_path_str);
         // 実体を持たない合成ビュー（検索 #482 / タグ集約 #1318）は宛先にできない
         if vp.is_synthetic_view() {
@@ -3133,7 +3151,7 @@ impl FileOperationController {
         let dest_fs_result = dest_pane.active_tab_mut().navigator.resolve_fs(&vp);
         match dest_fs_result {
             Ok(dest_fs) => {
-                Self::submit_resolved_transfer(state, window, is_move, sources, vp, dest_fs)
+                Self::submit_resolved_transfer(state, window, is_move, sources, vp, dest_fs, policy)
             }
             Err(e) => {
                 log::error!("Failed to resolve destination filesystem: {}", e);
@@ -3143,6 +3161,12 @@ impl FileOperationController {
     }
 
     /// 宛先が決まった転送を投入する（2 ペインなら即、1 ペインならダイアログの後）。
+    ///
+    /// `policy` は呼び出し側が設定から解いた転送の振る舞い。宛先入力ダイアログを通った
+    /// 経路は `unattended` をその場の選択で上書きしてから渡す（#2017）ので、ここは
+    /// [`submit_transfer`](Self::submit_transfer)（設定を読み直す薄い包み）ではなく
+    /// [`submit_transfer_with_policy`](Self::submit_transfer_with_policy) へ渡す。
+    #[allow(clippy::too_many_arguments)]
     fn submit_resolved_transfer(
         state: &mut WindowState,
         window: HWND,
@@ -3150,6 +3174,7 @@ impl FileOperationController {
         sources: Vec<TransferSource>,
         dest: VirtualPath,
         dest_fs: std::sync::Arc<dyn crate::domain::FileSystem>,
+        policy: super::TransferPolicy,
     ) {
         // 宛先ディレクトリは FS 境界形（SharePoint=生 URL / Archive=internal_path /
         // ID ベース=末尾 file_id / その他=正規 URL）へ落とす（#778 で一本化）。
@@ -3170,7 +3195,7 @@ impl FileOperationController {
         // 結果を持つ記録側（`build_transfer_record`）だけ——投入時にはまだ展開されていない。
         let undo_src_dir = Self::selection_src_parent(state);
         let src_listing = Self::selection_listing(state);
-        Self::submit_transfer(
+        Self::submit_transfer_with_policy(
             state,
             is_move,
             sources,
@@ -3179,6 +3204,7 @@ impl FileOperationController {
             window,
             undo_src_dir,
             Some(src_listing),
+            policy,
             PasteFollowUp::default(),
         );
         LayoutController::restore_focus(state);
