@@ -10,7 +10,7 @@ use crate::domain::connection_profile::ConnectionProfile;
 use crate::domain::connection_provider::{ConnectionProvider, SessionLease};
 use crate::domain::credential::Credential;
 use crate::domain::error::AppError;
-use crate::domain::file_system::{FileItem, FileType};
+use crate::domain::file_system::{EmptyDirRemoval, FileItem, FileType};
 use std::collections::BTreeMap;
 use std::io::{self, Cursor, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
@@ -275,6 +275,25 @@ impl ConnectionProvider for MockConnectionProvider {
         let prefix = format!("{k}/");
         tree.retain(|entry_key, _| entry_key != &k && !entry_key.starts_with(&prefix));
         Ok(())
+    }
+
+    fn remove_empty_dir(
+        &self,
+        session: &Self::Session,
+        path: &Path,
+    ) -> Result<EmptyDirRemoval, AppError> {
+        Self::check_alive(session)?;
+        let k = key(path);
+        let mut tree = self.remote.tree.lock().unwrap();
+        if !matches!(tree.get(&k), Some(Entry::Dir)) {
+            return Err(AppError::PathNotFound(k));
+        }
+        let prefix = format!("{k}/");
+        if tree.keys().any(|entry_key| entry_key.starts_with(&prefix)) {
+            return Err(AppError::Unknown(format!("not empty: {k}").into()));
+        }
+        tree.remove(&k);
+        Ok(EmptyDirRemoval::Removed)
     }
 
     fn copy_one(

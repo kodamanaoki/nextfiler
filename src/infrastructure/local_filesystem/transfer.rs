@@ -383,12 +383,15 @@ fn expand_colliding_folders(
 /// フォルダー（スキップした子・運べなかった子が残っている）は `remove_dir` が失敗するので、
 /// 「空のときだけ」は追加の判定を書かずに成立する。**`remove_dir_all` は使わない**
 /// （残っている子ごと消してしまう）。
+///
+/// 削除そのものは crud::remove_empty_dir の規約（#2029）へ寄せる——reparse point を対象外に
+/// する判定もそちら 1 か所にある。
 fn remove_emptied_sources(opened: Vec<PathBuf>) {
     let mut opened = opened;
     // 深い順。`components()` の数で比べる（文字列長では `ab` と `aa` を取り違える）。
     opened.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
     for dir in opened {
-        match std::fs::remove_dir(&dir) {
+        match super::crud::remove_empty_dir(&dir) {
             Ok(()) => log::info!("空になった出所フォルダーを削除: {dir:?}"),
             // 空でなければ失敗する。それが正しい振る舞いなので警告にしない。
             Err(e) => log::debug!("出所フォルダーは空でないため残す: {dir:?} ({e})"),

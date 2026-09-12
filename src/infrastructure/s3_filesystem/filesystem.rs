@@ -800,6 +800,33 @@ impl WritableFileSystem for S3FileSystem {
         self.delete_items_partial(paths, names, owner, progress_callback, cancellation_token)
     }
 
+    /// 空のディレクトリを 1 つ消す（#2029）。
+    ///
+    /// S3 にディレクトリは無く、フォルダーはマーカーキー（`key/` の 0 バイト）+
+    /// `CommonPrefixes` で表現される。マーカーの `DeleteObject` は子に一切触れないので、
+    /// 確認と削除の間に競争が入っても失うものは無い——契約の「空でなければ失敗する」は
+    /// 確認の 1 往復（配下の列挙）で満たす。
+    fn remove_empty_dir(
+        &self,
+        path: &Path,
+    ) -> Result<crate::domain::file_system::EmptyDirRemoval, AppError> {
+        let location = parse_location(path);
+        let (Some(bucket), key) = (location.bucket(), location.key()) else {
+            return Err(reject_bucket_level("remove the bucket list"));
+        };
+        if key.is_empty() {
+            return Err(reject_bucket_level("remove a bucket"));
+        }
+        let prefix = format!("{}/", key.trim_end_matches('/'));
+        let page = block_on_async(self.client.list_objects_v2(bucket, &prefix, None, None))??;
+        let has_other_children = page.objects.iter().any(|o| o.key != prefix);
+        if has_other_children || page.next_continuation_token.is_some() {
+            return Err(AppError::InvalidPath(format!("not empty: {prefix}").into()));
+        }
+        block_on_async(self.client.delete_object(bucket, &prefix))??;
+        Ok(crate::domain::file_system::EmptyDirRemoval::Removed)
+    }
+
     fn copy_items(
         &self,
         srcs: &[PathBuf],

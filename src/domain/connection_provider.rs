@@ -26,7 +26,7 @@
 use crate::domain::connection_profile::ConnectionProfile;
 use crate::domain::credential::Credential;
 use crate::domain::error::AppError;
-use crate::domain::file_system::{FileItem, NameEquivalence};
+use crate::domain::file_system::{EmptyDirRemoval, FileItem, NameEquivalence};
 use std::io::{ErrorKind, Read, Write};
 use std::path::Path;
 use std::sync::Arc;
@@ -222,6 +222,17 @@ pub trait ConnectionProvider: Send + Sync + 'static {
 
     /// 単一項目を削除する（ディレクトリ／ファイルの別は provider が判定する）。
     fn delete_one(&self, session: &Self::Session, path: &Path) -> Result<(), AppError>;
+
+    /// 空のディレクトリを 1 つ消す（#2029）。契約は
+    /// [`WritableFileSystem::remove_empty_dir`](crate::domain::file_system::WritableFileSystem::remove_empty_dir)
+    /// と同じ——**空でなければ必ず `Err`**。既定は「持たない」（何もしない）。
+    fn remove_empty_dir(
+        &self,
+        _session: &Self::Session,
+        _path: &Path,
+    ) -> Result<EmptyDirRemoval, AppError> {
+        Ok(EmptyDirRemoval::Unsupported)
+    }
 
     /// 単一項目を `dest_parent` 配下へコピーする（`new_name` があれば改名）。
     ///

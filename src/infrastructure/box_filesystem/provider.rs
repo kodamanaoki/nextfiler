@@ -3,7 +3,7 @@ use super::models::{
     ROOT_ID,
 };
 use crate::domain::error::{AppError, ErrorDetail};
-use crate::domain::file_system::{FileItem, NameEquivalence, RelativeLocation};
+use crate::domain::file_system::{EmptyDirRemoval, FileItem, NameEquivalence, RelativeLocation};
 use crate::domain::virtual_path::{SearchQuery, VirtualPath};
 use crate::infrastructure::async_utils::block_on_async;
 use crate::infrastructure::cloud_primitives::{check_rest_response, display_name_at};
@@ -716,6 +716,26 @@ impl CloudProvider for BoxProvider {
         })
         .await
         .map(|_| ())
+    }
+
+    /// `recursive=true` を付けない `DELETE /folders/{id}` は空でないと 409 `folder_not_empty`
+    /// を返す（#2029）ので、そのまま原語に乗る。ファイル id を渡された場合は `folders` の
+    /// URL では見つからず 404 になり、フォルダー以外を消さない。
+    async fn remove_empty_dir<'a>(
+        &'a self,
+        http: &'a CloudHttp<'a>,
+        path: &'a Path,
+    ) -> Result<EmptyDirRemoval, AppError> {
+        let id = extract_file_id(path);
+        let resp = http
+            .client
+            .delete(format!("{}/folders/{}", http.base_url, id))
+            .bearer_auth(http.token)
+            .send()
+            .await
+            .map_err(|e: reqwest::Error| AppError::BoxError(e.to_string()))?;
+        check_box_response(resp, "remove_empty_dir").await?;
+        Ok(EmptyDirRemoval::Removed)
     }
 
     async fn copy_one<'a>(

@@ -609,6 +609,8 @@ impl CloudProvider for GoogleDriveProvider {
         true
     }
 
+    // `remove_empty_dir`（#2029）は実装しない。この API の削除は配下ごと消すので
+    // 「空でなければ失敗する」を満たせない。
     async fn delete_one<'a>(
         &'a self,
         http: &'a CloudHttp<'a>,

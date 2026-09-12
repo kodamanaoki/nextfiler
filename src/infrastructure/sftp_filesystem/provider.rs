@@ -24,7 +24,7 @@ use crate::domain::connection_profile::ConnectionProfile;
 use crate::domain::connection_provider::{ConnectionProvider, SessionLease};
 use crate::domain::credential::Credential;
 use crate::domain::error::AppError;
-use crate::domain::file_system::{FileItem, FileType, TimestampSupport};
+use crate::domain::file_system::{EmptyDirRemoval, FileItem, FileType, TimestampSupport};
 use crate::infrastructure::fs_boundary::debug_assert_server_path;
 use crate::infrastructure::sftp_filesystem::blocking;
 use crate::infrastructure::sftp_filesystem::host_key::{CapturedHostKey, KnownHostsStore};
@@ -274,6 +274,19 @@ impl ConnectionProvider for SftpProvider {
         // 親を消す。シンボリックリンクは辿らず（`symlink_metadata`）リンク自体を `remove_file` する。
         let remote = to_remote_path(path);
         self.block_on(delete_recursive(&session.sftp, remote))
+    }
+
+    /// `SSH_FXP_RMDIR` は空でないと `SSH_FX_FAILURE`（OpenSSH）を返すので、そのまま原語に乗る
+    /// （#2029）。
+    fn remove_empty_dir(
+        &self,
+        session: &Self::Session,
+        path: &Path,
+    ) -> Result<EmptyDirRemoval, AppError> {
+        let remote = to_remote_path(path);
+        self.block_on(session.sftp.remove_dir(remote))
+            .map_err(map_sftp_error)
+            .map(|()| EmptyDirRemoval::Removed)
     }
 
     /// **更新日時以外を動かせないときは送らない。** `SSH_FXP_SETSTAT` は立てたフラグの項目を

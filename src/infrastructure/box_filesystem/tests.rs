@@ -2,7 +2,8 @@ use super::*;
 use crate::domain::auth::ServiceType;
 use crate::domain::error::AppError;
 use crate::domain::file_system::{
-    FileSystem, FileType, SearchableFileSystem, VecSink, WebOpenableFileSystem, WritableFileSystem,
+    EmptyDirRemoval, FileSystem, FileType, SearchableFileSystem, VecSink, WebOpenableFileSystem,
+    WritableFileSystem,
 };
 use crate::domain::virtual_path::{SearchQuery, VirtualPath};
 use crate::infrastructure::rest_cloud_filesystem::CloudHttp;
@@ -651,6 +652,53 @@ async fn test_delete_one_folder_recursive() {
         .delete_one(&http!(client, url), Path::new("box://44"))
         .await
         .expect("delete_one should fall back to recursive folder delete");
+}
+
+/// `remove_empty_dir`（#2029）は `recursive=true` を付けない `DELETE /folders/{id}` を送る。
+/// 配下ごと消してしまう `?recursive=true` の DELETE は一度も送らないこと。
+#[tokio::test]
+async fn remove_empty_dir_sends_a_non_recursive_folder_delete() {
+    let mut server = Server::new_async().await;
+    let never_recursive = server
+        .mock("DELETE", Matcher::Regex("recursive".to_string()))
+        .expect(0)
+        .create_async()
+        .await;
+    let _m = server
+        .mock("DELETE", "/folders/55")
+        .with_status(204)
+        .create_async()
+        .await;
+
+    let url = server.url();
+    let client = client();
+    let provider = BoxProvider::create();
+    let outcome = provider
+        .remove_empty_dir(&http!(client, url), Path::new("box://55"))
+        .await
+        .expect("空のフォルダーは消せること");
+    assert_eq!(outcome, EmptyDirRemoval::Removed);
+    never_recursive.assert_async().await;
+}
+
+/// Box が 409 `folder_not_empty` を返したら `Err`（空でないフォルダーを消せてはならない）。
+#[tokio::test]
+async fn remove_empty_dir_fails_when_box_reports_folder_not_empty() {
+    let mut server = Server::new_async().await;
+    let _m = server
+        .mock("DELETE", "/folders/56")
+        .with_status(409)
+        .with_body(r#"{"code":"folder_not_empty","message":"Folder not empty"}"#)
+        .create_async()
+        .await;
+
+    let url = server.url();
+    let client = client();
+    let provider = BoxProvider::create();
+    let result = provider
+        .remove_empty_dir(&http!(client, url), Path::new("box://56"))
+        .await;
+    assert!(result.is_err(), "空でないフォルダーを消せてはならない");
 }
 
 /// `move_one` は親 id を付け替える（`PUT /files/{id}` に `parent.id`）。

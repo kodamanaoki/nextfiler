@@ -459,6 +459,13 @@ impl WritableFileSystem for LocalFileSystem {
         acl::adjust_transfer_acl(dests, action)
     }
 
+    fn remove_empty_dir(
+        &self,
+        path: &Path,
+    ) -> Result<crate::domain::file_system::EmptyDirRemoval, AppError> {
+        crud::remove_empty_dir(path).map(|()| crate::domain::file_system::EmptyDirRemoval::Removed)
+    }
+
     fn duplicate_item(
         &self,
         src: &Path,

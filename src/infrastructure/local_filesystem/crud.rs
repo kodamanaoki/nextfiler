@@ -861,6 +861,27 @@ pub fn read_timestamps(
     })
 }
 
+/// 空のディレクトリを 1 つ消す（#2029）。`std::fs::remove_dir` は空でないと必ず失敗するので、
+/// その原語にそのまま乗る——`remove_dir_all` は使わない（子を消してしまう）。
+///
+/// reparse point（ジャンクション / シンボリックリンク）はリンク先が空でなくても消えるため対象外
+/// とする（判定は `symlink_metadata` ＝ リンクを辿らない照会を使う。`delete_without_shell` と
+/// 同じ理由）。
+pub fn remove_empty_dir(path: &Path) -> Result<(), AppError> {
+    use std::os::windows::fs::MetadataExt;
+    use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+
+    let meta = std::fs::symlink_metadata(path).map_err(AppError::Io)?;
+    if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+        return Err(AppError::InvalidPath(
+            "Reparse point: not removed here because the link target may not be empty"
+                .to_string()
+                .into(),
+        ));
+    }
+    std::fs::remove_dir(path).map_err(AppError::Io)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

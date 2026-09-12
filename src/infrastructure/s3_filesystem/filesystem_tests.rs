@@ -493,6 +493,67 @@ fn test_delete_reports_no_trashed_items() {
     assert!(fs.as_writable().unwrap().supports_permanent_delete());
 }
 
+// ─── remove_empty_dir（#2029）────────────────────────────────────────
+
+/// 配下がマーカー自身だけ（＝空フォルダー）なら、マーカーだけを `DELETE` して `Removed`。
+#[test]
+fn test_remove_empty_dir_deletes_only_the_marker() {
+    let mut server = mockito::Server::new();
+    let _list = server
+        .mock("GET", "/b")
+        .match_query(mockito::Matcher::Any)
+        .with_status(200)
+        .with_body(
+            "<ListBucketResult><IsTruncated>false</IsTruncated>\
+             <Contents><Key>photos/</Key><Size>0</Size></Contents>\
+             </ListBucketResult>",
+        )
+        .create();
+    let delete = server
+        .mock("DELETE", "/b/photos/")
+        .with_status(204)
+        .expect(1)
+        .create();
+
+    let fs = fs_for(&server);
+    let outcome = fs
+        .as_writable()
+        .unwrap()
+        .remove_empty_dir(Path::new("/b/photos"))
+        .expect("空のフォルダーは消せること");
+    assert_eq!(
+        outcome,
+        crate::domain::file_system::EmptyDirRemoval::Removed
+    );
+    delete.assert();
+}
+
+/// 配下にマーカー以外のキーがあれば `Err` を返し、`DELETE` は送らない。
+#[test]
+fn test_remove_empty_dir_refuses_a_prefix_with_children() {
+    let mut server = mockito::Server::new();
+    let _list = server
+        .mock("GET", "/b")
+        .match_query(mockito::Matcher::Any)
+        .with_status(200)
+        .with_body(
+            "<ListBucketResult><IsTruncated>false</IsTruncated>\
+             <Contents><Key>photos/</Key><Size>0</Size></Contents>\
+             <Contents><Key>photos/a.jpg</Key><Size>1</Size></Contents>\
+             </ListBucketResult>",
+        )
+        .create();
+    let delete = server.mock("DELETE", "/b/photos/").expect(0).create();
+
+    let fs = fs_for(&server);
+    let result = fs
+        .as_writable()
+        .unwrap()
+        .remove_empty_dir(Path::new("/b/photos"));
+    assert!(result.is_err(), "空でないフォルダーを消せてはならない");
+    delete.assert();
+}
+
 // ─── 衝突解決 ────────────────────────────────────────────────────────
 
 /// 宛先に同名が無ければ確認せずコピーする。
