@@ -60,7 +60,7 @@ TOML へ直接シリアライズ／デシリアライズされる。
 | `navigation` | `Option<NavigationConfig>` | マウス・カーソルによる移動の既定動作（余白のダブルクリックで「上へ」）。詳細は [1.17](#117-移動の既定動作navigation) |
 | `preview` | `Option<PreviewConfig>` | プレビューのファイル送りで、フォルダーの端まで送ったとき隣のフォルダーへ続けて閲覧するか（オプトイン）。詳細は [1.30](#130-プレビューのファイル送りpreview) |
 | `file_operations` | `Option<FileOperationsConfig>` | コピー / 移動の振る舞い（アクセス権・フォルダーの更新日時・無人モード）。詳細は [1.18](#118-コピー--移動の振る舞いfile_operations) |
-| `confirmations` | `Option<ConfirmationsConfig>` | 操作前に確認を出すか（種別ごと）と、マークが無いまま操作を起こしたときの既定動作。詳細は [1.19](#119-操作確認ポリシーconfirmations) |
+| `confirmations` | `Option<ConfirmationsConfig>` | 操作前に確認を出すか（種別ごと）と、コピー / 移動の宛先を確認するか、マークが無いまま操作を起こしたときの既定動作。詳細は [1.19](#119-操作確認ポリシーconfirmations) |
 | `watch` | `Option<WatchConfig>` | ディレクトリ監視（自動更新）のチューニング。詳細は [1.14](#114-自動更新watch) |
 | `icons` | `Option<IconConfig>` | アイコン取得の応答性チューニング（簡易モード・拡張子指定・タイムアウト）。詳細は [1.16](#116-アイコンicons) |
 
@@ -1442,8 +1442,9 @@ flatten_separator = "_"
 
 ### 1.19 操作確認ポリシー（confirmations）
 
-操作を始める前に確認を出すか（種別ごと）と、マークが 1 件も無いまま操作を起こしたときの既定
-動作（#1484）。セクションごと無い設定ファイルは**どれも既定＝現行挙動**として扱います。
+操作を始める前に確認を出すか（種別ごと）と、コピー / 移動の宛先を確認するか、マークが 1 件も
+無いまま操作を起こしたときの既定動作（#1484）。セクションごと無い設定ファイルは**どれも既定＝
+現行挙動**として扱います。
 
 | フィールド | 型 | 既定 | 意味 |
 | --- | --- | :---: | --- |
@@ -1451,6 +1452,7 @@ flatten_separator = "_"
 | `before_move` | `Option<bool>` | `false` | 移動を始める前に確認する |
 | `before_delete` | `Option<bool>` | **`true`** | ごみ箱へ送る削除の前に確認する |
 | `before_permanent_delete` | `Option<bool>` | **`true`** | 恒久削除（#862）の前に確認する |
+| `ask_transfer_destination` | `Option<bool>` | `false` | 2 ペインのコピー / 移動でも宛先入力ダイアログを挟む（初期値は反対ペイン。#1403） |
 | `unmarked_action` | `Option<String>` | `"operate"` | マークが無いまま操作キーを押したとき。`"operate"` / `"mark"` / `"nothing"` |
 
 ```toml
@@ -1459,6 +1461,7 @@ before_copy = true
 before_move = true
 before_delete = false
 before_permanent_delete = true
+ask_transfer_destination = true
 unmarked_action = "mark"
 ```
 
@@ -1531,6 +1534,17 @@ unmarked_action = "mark"
   効きます。
 - 判定は `permanent` を**倒したあと**に引きます。恒久削除を保証できない FS が混ざれば通常削除
   へ倒れる（#862 / #1757）ので、実際に行う削除の種別でトグルを選びます。
+
+#### 宛先の確認（`ask_transfer_destination`）
+
+- 既定オフ＝現行挙動（2 ペインなら反対ペインへ即投入）。オンで 2 ペインでも宛先入力ダイアログが
+  出る。初期値は反対ペインの現在フォルダー。そのまま Enter なら現行と同じ結果。1 ペインは元から
+  尋ねるので変わらない。
+- 読むのは転送の**入口**（`FileOperationController::handle_transfer_paths`）1 か所で、合流点
+  （`submit_transfer`）ではない。宛先が決まる前の話で、D&D・貼り付け・登録フォルダーへの転送・
+  「選択項目を新しいフォルダーへ移動」のように宛先が操作そのもので決まる経路には効かない。
+- `before_copy` / `before_move` とは独立。両方オンなら宛先を入力した後に確認も出る（1 ペインの
+  現行と同じ重なり方。展開 / 圧縮のように「ダイアログが確認を兼ねる」扱いにはしていない）。
 
 #### マークが無いときの既定動作（`unmarked_action`）
 
@@ -2428,7 +2442,7 @@ OK 押下・DPI 変更・コマンドをすべてこのトレイト越しにイ�
 | アクセス権 (7) | `panel_file_operations.rs` | 説明ラベル + コピー / 複製先のアクセス権のコンボボックス（運び先フォルダーから継承する / コピー元のアクセス権を保持する）+ 移動先のアクセス権のコンボボックス（移動元のアクセス権を保持する / 移動先フォルダーから継承し直す） | `file_operations.copy_acl` / `file_operations.move_acl` |
 | タイムスタンプ (8) | `panel_timestamps.rs` | 「コピー・移動でフォルダーの更新日時を保持する」チェックボックス + 説明ラベル + 更新日時の許容誤差エディット（`ES_NUMBER`）+ 説明ラベル | `file_operations.preserve_dir_timestamps` / `file_operations.timestamp_tolerance_secs` |
 | 確認と自動化 (9) | — （`EmptyPanel`） | （子カテゴリの親ノード。専用コントロールなし） | — |
-| 操作前の確認 (10) | `panel_confirm_before.rs` | 説明ラベル + 操作種別ごとのチェックボックス 4 種（コピー / 移動 / 削除 / 恒久削除）+ 説明ラベル + マークが無いときのコンボボックス（カーソル位置を対象 / マークする / 何もしない）+ 説明ラベル | `confirmations.before_*` / `confirmations.unmarked_action` |
+| 操作前の確認 (10) | `panel_confirm_before.rs` | 説明ラベル + 操作種別ごとのチェックボックス 4 種（コピー / 移動 / 削除 / 恒久削除）+ 宛先の確認チェックボックス + 説明ラベル + マークが無いときのコンボボックス（カーソル位置を対象 / マークする / 何もしない）+ 説明ラベル | `confirmations.before_*` / `confirmations.ask_transfer_destination` / `confirmations.unmarked_action` |
 | 無人モード (11) | `panel_unattended.rs` | 説明ラベル + 無人モードのコンボボックス（確認する / 上書き / スキップ / 両方残す / 新しい方を残す）+ 説明ラベル | `file_operations.unattended` |
 | エディター (12) | `panel_editor.rs` | 説明ラベル + コマンドエディット + 「参照…」ボタン + 複数選択時の動作のコンボボックス（カーソル行 1 件 / 1 回で開く / 1 件ずつ開く） + 確認件数エディット（`ES_NUMBER`） | `editor.command` / `editor.multiple` / `editor.confirm_threshold` |
 | 開くアプリ (13) | `panel_open.rs` | 説明ラベル + 振り分けのリストボックス + 追加 / 編集 / 削除 / 上 / 下ボタン（1 件の編集は `launch_rule_edit_dialog.rs`） | `open_rules` |
