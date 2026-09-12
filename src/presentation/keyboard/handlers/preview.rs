@@ -24,6 +24,14 @@
 //! グローバル段に無いので本文でそのままコピーに使える）。`Ctrl+C` は**矩形選択があるときだけ
 //! ここで消費する**（#2003）——無ければ EDIT の既定コピーへ素通しする従来どおりの動作になる。
 //!
+//! # `Alt` 併用キーは別の経路（`WM_SYSKEYDOWN`）で届く
+//!
+//! `Alt+Shift+矢印/Home/End`（矩形選択のキーボード伸長、#2050）は `WM_KEYDOWN` ではなく
+//! `WM_SYSKEYDOWN` で届く。`KeyEventFilter` の syskey 分岐は束縛表を引く一覧 / ツリーのレーン
+//! とは別に、プレビュー本文へフォーカスがあるときだけ [`PreviewKeyHandler::handle_body_syskey`]
+//! を呼ぶ。消費するのは `Shift` 併用のその 6 キーだけで、`Alt+←` / `Alt+→`（履歴移動）は
+//! `Shift` の有無で区別される——プレビューのレーンでは従来どおり素通し（EDIT は何もしない）。
+//!
 //! # 検索の入力欄はグローバル段より手前で打ち切る
 //!
 //! 入力欄は**テキストを打つ場所**なので、`KeyEventFilter` はここを
@@ -33,14 +41,16 @@
 
 use super::KeyboardStateProvider;
 use crate::presentation::components::menu;
+use crate::presentation::components::preview_host::block_selection::BlockStep;
 use crate::presentation::components::preview_host::{
-    ImageOp, NFPV_CLEAR_BLOCK, NFPV_CLOSE_FIND, NFPV_FIND_NEXT, NFPV_FIND_PREV, NFPV_IMAGE_OP,
-    NFPV_OPEN_FIND, NFPV_SELECT_ALL,
+    ImageOp, NFPV_BLOCK_STEP, NFPV_CLEAR_BLOCK, NFPV_CLOSE_FIND, NFPV_FIND_NEXT, NFPV_FIND_PREV,
+    NFPV_IMAGE_OP, NFPV_OPEN_FIND, NFPV_SELECT_ALL,
 };
 use crate::presentation::keyboard::constants::{KEY_A, KEY_C, KEY_SLASH};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    VK_ESCAPE, VK_OEM_4, VK_OEM_6, VK_RETURN, VK_TAB,
+    VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_OEM_4, VK_OEM_6, VK_RETURN, VK_RIGHT, VK_TAB,
+    VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::WM_COMMAND;
 
@@ -141,6 +151,52 @@ impl PreviewKeyHandler {
             return true;
         }
         false
+    }
+
+    /// 本文にフォーカスがあるときの `WM_SYSKEYDOWN`（`Alt` 併用、#2050）。
+    ///
+    /// 消費するのは **`Alt+Shift+{↑, ↓, ←, →, Home, End}`** だけ。矩形選択（#2003）の対角を
+    /// 1 歩動かす [`NFPV_BLOCK_STEP`] をホストへ送る（矩形が無ければホスト側がキャレットを
+    /// anchor にして始める）。それ以外は `false` で既定処理へ渡す——`Alt+←` / `Alt+→` は
+    /// `Shift` の有無で区別され、`Ctrl` 併用は別の chord なので握り潰さない。
+    ///
+    /// **テキストを映していないときは消費しない**（#1379 の原則。画像や PDF で奪うと無反応キーが
+    /// 6 つ増える）。矩形の有無は見ない——無いときが「作る」操作だから。
+    pub fn handle_body_syskey(
+        &self,
+        vkey: u16,
+        ctrl_pressed: bool,
+        shift_pressed: bool,
+        host_hwnd: HWND,
+        state: PreviewBodyState,
+        provider: &dyn KeyboardStateProvider,
+    ) -> bool {
+        if ctrl_pressed || !shift_pressed || !state.shows_text {
+            return false;
+        }
+        let Some(step) = Self::block_step_for_key(vkey) else {
+            return false;
+        };
+        provider.send_message(
+            host_hwnd,
+            NFPV_BLOCK_STEP,
+            WPARAM(step.to_wparam()),
+            LPARAM(0),
+        );
+        true
+    }
+
+    /// `Alt+Shift+` の 6 キーを矩形の 1 歩へ写す（#2050）。
+    fn block_step_for_key(vkey: u16) -> Option<BlockStep> {
+        match vkey {
+            v if v == VK_UP.0 => Some(BlockStep::Up),
+            v if v == VK_DOWN.0 => Some(BlockStep::Down),
+            v if v == VK_LEFT.0 => Some(BlockStep::Left),
+            v if v == VK_RIGHT.0 => Some(BlockStep::Right),
+            v if v == VK_HOME.0 => Some(BlockStep::LineStart),
+            v if v == VK_END.0 => Some(BlockStep::LineEnd),
+            _ => None,
+        }
     }
 
     /// 画像を映しているあいだのキーを操作へ写す（#1488）。
@@ -269,6 +325,23 @@ mod tests {
         )
     }
 
+    /// `WM_SYSKEYDOWN`（`Alt` 併用）1 打の結果（#2050）。
+    fn syskey_in(vkey: u16, ctrl: bool, shift: bool, state: PreviewBodyState) -> (bool, Vec<Sent>) {
+        let p = RecordingProvider::new();
+        let consumed =
+            PreviewKeyHandler::new(main()).handle_body_syskey(vkey, ctrl, shift, host(), state, &p);
+        (consumed, p.take_sent())
+    }
+
+    fn text_state() -> PreviewBodyState {
+        PreviewBodyState {
+            shows_text: true,
+            shows_image: false,
+            find_open: false,
+            block_selected: false,
+        }
+    }
+
     fn find(vkey: u16, shift: bool) -> (bool, Vec<Sent>) {
         let p = RecordingProvider::new();
         let consumed = PreviewKeyHandler::new(main()).handle_find(vkey, shift, host(), &p);
@@ -391,6 +464,68 @@ mod tests {
     fn other_keys_are_left_alone_while_an_image_is_shown() {
         for vkey in [VK_DOWN.0, VK_HOME.0, b'R' as u16, b'L' as u16] {
             assert_eq!(image(vkey, false), (false, vec![]), "vkey={vkey:#x}");
+        }
+    }
+
+    /// `Alt+Shift+{↑,↓,←,→,Home,End}` は矩形の 1 歩（#2050）。**`WPARAM` まで見る**——6 つは
+    /// 同じメッセージ ID でここだけが違うので、写し間違えても ID の一致だけで緑になる。
+    /// 矩形が無い状態でも消費する（無いときが「作る」操作）。
+    #[test]
+    fn alt_shift_arrows_step_the_block() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::VK_END;
+        for (vkey, step) in [
+            (VK_UP.0, BlockStep::Up),
+            (VK_DOWN.0, BlockStep::Down),
+            (VK_LEFT.0, BlockStep::Left),
+            (VK_RIGHT.0, BlockStep::Right),
+            (VK_HOME.0, BlockStep::LineStart),
+            (VK_END.0, BlockStep::LineEnd),
+        ] {
+            assert_eq!(
+                syskey_in(vkey, false, true, text_state()),
+                (true, vec![Sent::Other(NFPV_BLOCK_STEP, step.to_wparam())]),
+                "vkey={vkey:#x}"
+            );
+        }
+    }
+
+    /// **`Shift` 無し・`Ctrl` 併用・本文なし・6 キー以外は消費しない。** `Alt+←`（履歴移動の
+    /// chord）を奪うと将来プレビューでも効かせたいときに死ぬし、画像表示中に奪うと無反応キーが
+    /// 6 つ増える。
+    #[test]
+    fn syskeys_without_shift_or_without_text_are_left_alone() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::VK_END;
+        let image = PreviewBodyState {
+            shows_text: false,
+            shows_image: true,
+            find_open: false,
+            block_selected: false,
+        };
+        for vkey in [
+            VK_UP.0, VK_DOWN.0, VK_LEFT.0, VK_RIGHT.0, VK_HOME.0, VK_END.0,
+        ] {
+            assert_eq!(
+                syskey_in(vkey, false, false, text_state()),
+                (false, vec![]),
+                "Shift 無し vkey={vkey:#x}"
+            );
+            assert_eq!(
+                syskey_in(vkey, true, true, text_state()),
+                (false, vec![]),
+                "Ctrl 併用 vkey={vkey:#x}"
+            );
+            assert_eq!(
+                syskey_in(vkey, false, true, image),
+                (false, vec![]),
+                "画像表示中 vkey={vkey:#x}"
+            );
+        }
+        for vkey in [VK_NEXT.0, KEY_C, KEY_A, VK_ESCAPE.0] {
+            assert_eq!(
+                syskey_in(vkey, false, true, text_state()),
+                (false, vec![]),
+                "6 キー以外 vkey={vkey:#x}"
+            );
         }
     }
 

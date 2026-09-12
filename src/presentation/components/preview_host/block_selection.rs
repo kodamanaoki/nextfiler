@@ -14,6 +14,10 @@
 //!
 //! 描画側（M2）は行ごとに [`row_span`] を呼び、`fill` を塗って `cols` の範囲だけ反転色で
 //! 文字を描き直す。コピーは [`join_rows`] で各行の部分文字列を `\r\n` で連結する。
+//!
+//! キーボードでの伸長（#2050、`Alt+Shift+矢印/Home/End`）は [`BlockStep`] で方向を表し、横方向の
+//! 1 歩ぶんの x は [`step_x`] が決める。縦方向（行 ±1）とスクロールの追随は Win32 の寸法が要る
+//! ので `text_body` 側にある。
 
 /// 見た目の行 index と EDIT クライアント座標の x ピクセルで表した 1 点。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,6 +67,99 @@ impl BlockSelection {
     pub fn is_empty(&self) -> bool {
         let (left, right) = self.x_range();
         left == right
+    }
+}
+
+/// キーボードで矩形の対角（active）を動かす 1 歩（#2050）。`Alt+Shift+矢印/Home/End` に対応する。
+///
+/// anchor は動かさない。矩形が無いときはキャレットを anchor にして始め、そこから 1 歩動かす
+/// （`text_body::step_block`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlockStep {
+    /// 1 行上へ（x はそのまま）。
+    Up,
+    /// 1 行下へ（x はそのまま）。
+    Down,
+    /// 1 桁左へ（[`step_x`]）。
+    Left,
+    /// 1 桁右へ（[`step_x`]）。
+    Right,
+    /// 行頭へ（`Home`）。
+    LineStart,
+    /// active の行の行末へ（`End`）。
+    LineEnd,
+}
+
+impl BlockStep {
+    /// `wparam` へ載せる順（[`Self::from_wparam`] と対）。**並べ替えると私有メッセージの
+    /// 意味が変わる**ので、足すときは末尾へ足す（`ImageOp` と同じ流儀）。
+    const ALL: [BlockStep; 6] = [
+        BlockStep::Up,
+        BlockStep::Down,
+        BlockStep::Left,
+        BlockStep::Right,
+        BlockStep::LineStart,
+        BlockStep::LineEnd,
+    ];
+
+    /// 私有メッセージの `wparam` へ載せる値。
+    pub fn to_wparam(self) -> usize {
+        Self::ALL.iter().position(|&s| s == self).unwrap_or(0)
+    }
+
+    /// `wparam` から戻す。範囲外は `None`（知らない値では何もしない）。
+    pub fn from_wparam(wparam: usize) -> Option<Self> {
+        Self::ALL.get(wparam).copied()
+    }
+}
+
+/// 横方向の 1 歩（`Left` / `Right` / `LineStart` / `LineEnd`）を x に掛けた結果。
+///
+/// `boundaries` / `chars` は active の行のもの（[`char_boundaries`] の戻り値。長さ `chars.len() + 1`）。
+/// 行の中では**隣の選択できる境界**（サロゲート対の中間を飛ばす。[`column_at`] と同じ規則）へ動く。
+/// **行末より右では `ave_char_width` 刻み**で動く——矩形は行を跨いで同じ x を共有するので、
+/// active の行が短い（空行など）ときにそこで止まると、長い行を含む矩形を右へ伸ばせなくなる。
+/// 本文は等幅フォントなので、平均文字幅が「1 桁」に一致する。`Left` で行末より右から戻るときは
+/// 行末を飛び越えない（行末で 1 度止まってから境界を辿る）。
+///
+/// `Up` / `Down` は x を変えない（そのまま返す）。行頭より左には行かない。右の上限（書式矩形の
+/// 右端）は呼び出し側がクランプする。
+pub fn step_x(
+    boundaries: &[i32],
+    chars: &[u16],
+    x: i32,
+    step: BlockStep,
+    ave_char_width: i32,
+) -> i32 {
+    let line_start = boundaries[0];
+    let line_end = *boundaries
+        .last()
+        .expect("boundaries は長さ >= 1 を前提とする");
+    match step {
+        BlockStep::Up | BlockStep::Down => x,
+        BlockStep::LineStart => line_start,
+        BlockStep::LineEnd => line_end,
+        BlockStep::Right => {
+            if x >= line_end {
+                return x + ave_char_width.max(1);
+            }
+            // x より右で最初の選択できる境界。
+            (0..boundaries.len())
+                .find(|&i| boundaries[i] > x && is_selectable_boundary(chars, i))
+                .map(|i| boundaries[i])
+                .unwrap_or(line_end)
+        }
+        BlockStep::Left => {
+            if x > line_end {
+                return (x - ave_char_width.max(1)).max(line_end);
+            }
+            // x より左で最後の選択できる境界。
+            (0..boundaries.len())
+                .rev()
+                .find(|&i| boundaries[i] < x && is_selectable_boundary(chars, i))
+                .map(|i| boundaries[i])
+                .unwrap_or(line_start)
+        }
     }
 }
 
@@ -452,6 +549,96 @@ mod tests {
         };
         assert_eq!(sel2.rows(), swapped.rows());
         assert_eq!(sel2.x_range(), swapped.x_range());
+    }
+
+    /// **横の 1 歩は隣の Unicode スカラー値の境界へ動き、サロゲート対を割らない**（#2050）。
+    /// 対の中間（境界 2）で止まると、`block_text` が対の片方だけを切り出して U+FFFD になる。
+    #[test]
+    fn step_x_moves_one_scalar_boundary_and_never_splits_a_pair() {
+        let chars = utf16("a😀b"); // a, D83D, DE00, b
+        // 上位に全幅・下位に 0（累積は 8, 24, 24, 32）→ 境界は [0, 8, 24, 24, 32]。
+        let boundaries = char_boundaries(&chars, 32, |run: &[u16]| {
+            let mut acc = 0;
+            run.iter()
+                .map(|&c| {
+                    acc += if (0xDC00..=0xDFFF).contains(&c) {
+                        0
+                    } else if c == 0xD83D {
+                        16
+                    } else {
+                        8
+                    };
+                    acc
+                })
+                .collect()
+        });
+        assert_eq!(boundaries, vec![0, 8, 24, 24, 32]);
+
+        // 右へ: 0 → 8 → 24（対をまるごと飛ぶ）→ 32。
+        let mut x = 0;
+        let mut trail = Vec::new();
+        for _ in 0..3 {
+            x = step_x(&boundaries, &chars, x, BlockStep::Right, 8);
+            trail.push(x);
+        }
+        assert_eq!(trail, vec![8, 24, 32]);
+        // 左へ: 32 → 24 → 8 → 0 → 0（行頭より左には行かない）。
+        let mut trail = Vec::new();
+        for _ in 0..4 {
+            x = step_x(&boundaries, &chars, x, BlockStep::Left, 8);
+            trail.push(x);
+        }
+        assert_eq!(trail, vec![24, 8, 0, 0]);
+
+        // 境界の途中（マウスで置いた x）からでも、隣の境界へ吸着する。
+        assert_eq!(step_x(&boundaries, &chars, 10, BlockStep::Right, 8), 24);
+        assert_eq!(step_x(&boundaries, &chars, 10, BlockStep::Left, 8), 8);
+
+        // Home / End。
+        assert_eq!(step_x(&boundaries, &chars, 24, BlockStep::LineStart, 8), 0);
+        assert_eq!(step_x(&boundaries, &chars, 8, BlockStep::LineEnd, 8), 32);
+        // 上下は x を変えない。
+        assert_eq!(step_x(&boundaries, &chars, 24, BlockStep::Up, 8), 24);
+        assert_eq!(step_x(&boundaries, &chars, 24, BlockStep::Down, 8), 24);
+    }
+
+    /// **行末より右では平均文字幅で 1 桁ずつ動く。** active の行が短くても矩形を右へ伸ばせる
+    /// ことが要点で、ここが行末で止まると空行を跨いだ矩形を広げられない。左へ戻るときは
+    /// 行末を飛び越えず、そこで一度止まる。
+    #[test]
+    fn step_x_beyond_the_line_end_advances_by_one_average_column() {
+        let chars = utf16("ab");
+        let boundaries = char_boundaries(&chars, 32, width8);
+        assert_eq!(boundaries, vec![0, 8, 16]);
+
+        assert_eq!(step_x(&boundaries, &chars, 16, BlockStep::Right, 8), 24);
+        assert_eq!(step_x(&boundaries, &chars, 24, BlockStep::Right, 8), 32);
+        // 空行でも同じ（境界は [0] だけ）。
+        let empty: Vec<u16> = Vec::new();
+        assert_eq!(step_x(&[0], &empty, 0, BlockStep::Right, 8), 8);
+        assert_eq!(step_x(&[0], &empty, 8, BlockStep::Right, 8), 16);
+
+        // 戻り: 30 → 22 → 16（行末で止まる）→ 8（境界を辿る）。
+        assert_eq!(step_x(&boundaries, &chars, 30, BlockStep::Left, 8), 22);
+        assert_eq!(step_x(&boundaries, &chars, 22, BlockStep::Left, 8), 16);
+        assert_eq!(step_x(&boundaries, &chars, 16, BlockStep::Left, 8), 8);
+        // 行末より右からの End は行末へ縮む。
+        assert_eq!(step_x(&boundaries, &chars, 40, BlockStep::LineEnd, 8), 16);
+        // 平均幅 0 は 1 に切り上げる（止まらない）。
+        assert_eq!(step_x(&boundaries, &chars, 16, BlockStep::Right, 0), 17);
+    }
+
+    /// `wparam` の往復。並べ替えると私有メッセージの意味が変わる。
+    #[test]
+    fn block_step_round_trips_through_wparam() {
+        for step in BlockStep::ALL {
+            assert_eq!(BlockStep::from_wparam(step.to_wparam()), Some(step));
+        }
+        assert_eq!(BlockStep::from_wparam(BlockStep::ALL.len()), None);
+        let values: Vec<usize> = BlockStep::ALL.iter().map(|s| s.to_wparam()).collect();
+        let mut sorted = values.clone();
+        sorted.dedup();
+        assert_eq!(values, sorted, "値が重複している");
     }
 
     #[test]

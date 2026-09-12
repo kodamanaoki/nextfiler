@@ -32,13 +32,20 @@
 //! `WM_PAINT` で描き直される。EDIT に画面へ直接描かせてから矩形を重ねる 2 段階は、ドラッグの
 //! たびに「地色の文字 → 反転色」が画面に出て激しくちらつく（実機で確認）ので採らない。
 //!
+//! キーボードでの伸長（#2050、`Alt+Shift+矢印/Home/End`）も同じ矩形モデルに載る。矩形が無ければ
+//! EDIT のキャレットを anchor にして始め（[`caret_point`]）、以後は active だけを 1 行 / 1 桁
+//! ずつ動かす（[`step_block`]）。作る・伸ばすの合流点は [`begin_block_at_point`] /
+//! [`extend_block_to_point`] の 2 つで、マウスもキーボードもそこへ落ちる。`Alt` 併用キーは
+//! `WM_SYSKEYDOWN` で届くので、下の「キーで捨てる」（`WM_KEYDOWN`）には掛からない。
+//!
 //! 行の同定は `EM_LINEINDEX` / `EM_GETFIRSTVISIBLELINE`（32bit）で行い、`EM_CHARFROMPOS` は
 //! 使わない——戻り値が 16bit に丸まる（#1362 の `EM_GETSEL` と同型。70,000 行で実測）。
 //! x → 桁は `GetTextExtentExPointW` の累積幅で、タブだけは GDI が展開しないので自前で
 //! `8 × tmAveCharWidth` の位置へ飛ばす。
 
 use super::block_selection::{
-    BlockPoint, BlockSelection, RowSpan, char_boundaries, join_rows, line_at, row_span,
+    BlockPoint, BlockSelection, BlockStep, RowSpan, char_boundaries, join_rows, line_at, row_span,
+    step_x,
 };
 use std::cell::RefCell;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
@@ -51,21 +58,22 @@ use windows::Win32::Graphics::Gdi::{
     SetViewportOrgEx, TEXTMETRICW, TRANSPARENT,
 };
 use windows::Win32::UI::Controls::{
-    EM_GETFIRSTVISIBLELINE, EM_GETLINE, EM_GETLINECOUNT, EM_GETRECT, EM_GETSEL, EM_LINEINDEX,
-    EM_LINELENGTH, EM_LINESCROLL, EM_SCROLLCARET, EM_SETLIMITTEXT, EM_SETSEL, SetWindowTheme,
+    EM_GETFIRSTVISIBLELINE, EM_GETLINE, EM_GETLINECOUNT, EM_GETRECT, EM_GETSEL, EM_LINEFROMCHAR,
+    EM_LINEINDEX, EM_LINELENGTH, EM_LINESCROLL, EM_SCROLLCARET, EM_SETLIMITTEXT, EM_SETSEL,
+    SetWindowTheme,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetCapture, GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_CONTROL, VK_LWIN, VK_MENU,
-    VK_RWIN, VK_SHIFT,
+    GetCapture, GetFocus, GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_CONTROL, VK_LWIN,
+    VK_MENU, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, ES_AUTOVSCROLL, ES_MULTILINE, ES_NOHIDESEL, ES_READONLY, GetCursorPos,
-    GetParent, HMENU, KillTimer, MoveWindow, PRF_CLIENT, SW_HIDE, SW_SHOW, SendMessageW, SetTimer,
-    SetWindowTextW, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CAPTURECHANGED, WM_CONTEXTMENU,
-    WM_COPY, WM_CTLCOLORSTATIC, WM_GETFONT, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_PRINTCLIENT, WM_SETFONT, WM_SETTEXT, WM_SIZE,
-    WM_TIMER, WS_CHILD, WS_VSCROLL,
+    CreateWindowExW, ES_AUTOVSCROLL, ES_MULTILINE, ES_NOHIDESEL, ES_READONLY, GetCaretPos,
+    GetCursorPos, GetParent, HMENU, KillTimer, MoveWindow, PRF_CLIENT, SW_HIDE, SW_SHOW,
+    SendMessageW, SetTimer, SetWindowTextW, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE,
+    WM_CAPTURECHANGED, WM_CONTEXTMENU, WM_COPY, WM_CTLCOLORSTATIC, WM_GETFONT, WM_KEYDOWN,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_PRINTCLIENT,
+    WM_SETFONT, WM_SETTEXT, WM_SIZE, WM_TIMER, WS_CHILD, WS_VSCROLL,
 };
 use windows::core::{PCWSTR, w};
 
@@ -117,6 +125,9 @@ struct EditMetrics {
     line_height: i32,
     /// タブ幅（ピクセル）。
     tab_width: i32,
+    /// 平均文字幅（`tmAveCharWidth`）。等幅フォントなので「1 桁」の幅に一致する。キーボードで
+    /// 行末より右へ矩形を伸ばすときの 1 歩（#2050）。
+    ave_char_width: i32,
     font: HFONT,
 }
 
@@ -139,6 +150,17 @@ impl EditMetrics {
         }
         let rows = (self.fmt.bottom - self.fmt.top + self.line_height - 1) / self.line_height;
         (self.first_visible + rows).min(self.line_count - 1)
+    }
+
+    /// 書式矩形に**まるごと**収まる最後の行。キーボードで矩形を下へ伸ばしたとき、ここより下の行へ
+    /// 行くならスクロールで追随する（#2050）。半分だけ見えている行で止めると、伸ばした先の
+    /// 文字が読めない。
+    fn last_fully_visible(&self) -> i32 {
+        if self.line_height <= 0 {
+            return self.first_visible;
+        }
+        let rows = ((self.fmt.bottom - self.fmt.top) / self.line_height).max(1);
+        self.first_visible + rows - 1
     }
 }
 
@@ -386,6 +408,15 @@ impl TextBody {
         unsafe { extend_block(self.hwnd, &self.block, x, y) };
     }
 
+    /// 矩形選択の対角をキーボードで 1 歩動かす（#2050、`Alt+Shift+矢印/Home/End`）。
+    ///
+    /// 矩形が無ければ EDIT のキャレット位置を anchor にして始め、そこから 1 歩動かす。
+    /// 動かした先の行が見えていなければ `EM_LINESCROLL` で追随する（マウスの自動スクロールと
+    /// 同じ見え方）。本文が無い（フォント未設定）なら何もしない。
+    pub fn extend_block_by(&self, step: BlockStep) {
+        unsafe { step_block(self.hwnd, &self.block, step) };
+    }
+
     /// 矩形選択の中身。各行の該当する桁範囲を切り出し、`\r\n` で連結したもの。
     /// 矩形が無ければ `None`。
     pub fn block_text(&self) -> Option<String> {
@@ -582,6 +613,7 @@ unsafe fn edit_metrics(hwnd: HWND) -> Option<EditMetrics> {
             line_count,
             line_height: tm.tmHeight,
             tab_width: tm.tmAveCharWidth * EDIT_DEFAULT_TAB_CHARS,
+            ave_char_width: tm.tmAveCharWidth,
             font,
         })
     }
@@ -670,12 +702,39 @@ fn block_point(metrics: &EditMetrics, x: i32, y: i32) -> BlockPoint {
 }
 
 /// 矩形を `(x, y)` から始める（`extend` なら既存の矩形の対角をそこへ動かす）。
+///
+/// マウスの入口。EDIT のキャレットはクリックした行の行頭へ畳む。
 unsafe fn begin_block(hwnd: HWND, block: &RefCell<BlockState>, x: i32, y: i32, extend: bool) {
     unsafe {
         let Some(metrics) = edit_metrics(hwnd) else {
             return;
         };
         let point = block_point(&metrics, x, y);
+        let caret = SendMessageW(
+            hwnd,
+            EM_LINEINDEX,
+            Some(WPARAM(point.line as usize)),
+            Some(LPARAM(0)),
+        )
+        .0;
+        begin_block_at_point(hwnd, block, point, caret.max(0) as usize, extend);
+    }
+}
+
+/// 矩形を `point` から始める（`extend` なら既存の矩形の対角をそこへ動かす）。マウス
+/// （[`begin_block`]）とキーボード（[`step_block`]）の合流点。
+///
+/// `caret` は EDIT 自身の選択を畳む先（UTF-16 オフセット）。矩形があるあいだ EDIT の選択は
+/// 空でなければならない（モジュール doc の不変条件）が、**キャレットの位置そのものは
+/// 入口ごとに違う**——マウスは行頭、キーボードは anchor にしたキャレットをそのまま残す。
+unsafe fn begin_block_at_point(
+    hwnd: HWND,
+    block: &RefCell<BlockState>,
+    point: BlockPoint,
+    caret: usize,
+    extend: bool,
+) {
+    unsafe {
         let existing = block.borrow().selection;
         let selection = match existing {
             Some(mut sel) if extend => {
@@ -686,22 +745,170 @@ unsafe fn begin_block(hwnd: HWND, block: &RefCell<BlockState>, x: i32, y: i32, e
         };
         // EDIT 自身の選択をキャレットだけへ畳む（不変条件）。`EM_SETSEL` はサブクラスで
         // 「矩形を捨てる」に繋いであるので、**畳んでから**矩形を置く。
-        let caret = SendMessageW(
-            hwnd,
-            EM_LINEINDEX,
-            Some(WPARAM(point.line as usize)),
-            Some(LPARAM(0)),
-        )
-        .0;
         block.borrow_mut().selection = None;
         SendMessageW(
             hwnd,
             EM_SETSEL,
-            Some(WPARAM(caret.max(0) as usize)),
-            Some(LPARAM(caret.max(0))),
+            Some(WPARAM(caret)),
+            Some(LPARAM(caret as isize)),
         );
         block.borrow_mut().selection = Some(selection);
         let _ = InvalidateRect(Some(hwnd), None, false);
+    }
+}
+
+/// 見た目の行 `line` の文字列と桁境界（クライアント座標）をまとめて取る。
+unsafe fn line_boundaries(
+    hwnd: HWND,
+    metrics: &EditMetrics,
+    line: i32,
+) -> Option<(Vec<u16>, Vec<i32>)> {
+    unsafe {
+        let chars = line_text(hwnd, line);
+        let hdc = GetDC(Some(hwnd));
+        if hdc.is_invalid() {
+            return None;
+        }
+        let old_font = SelectObject(hdc, HGDIOBJ(metrics.font.0));
+        let boundaries = boundaries_on(hdc, metrics, &chars);
+        SelectObject(hdc, old_font);
+        ReleaseDC(Some(hwnd), hdc);
+        Some((chars, boundaries))
+    }
+}
+
+/// EDIT のキャレットを矩形の点へ写す。フォントが無ければ `None`。
+///
+/// 戻り値の 2 つ目はキャレットのオフセット（`EM_GETSEL` の始点。畳む先として
+/// `begin_block_at_point` へ渡す）。
+///
+/// **行は表示上のキャレット（`GetCaretPos`）から決める。** 本文は自動折り返しなので、折り返し
+/// 境界では前の見た目行の末尾と次の見た目行の先頭が同じオフセットを共有する。そのオフセットを
+/// `EM_LINEFROMCHAR` へ渡すと必ず「文字を含む側」（次の行の先頭）に決まるが、EDIT はキャレットを
+/// 前の行の末尾に描いている（実測: 折り返し行で `End` を押すと `EM_GETSEL` = 次行の先頭、
+/// `EM_LINEFROMCHAR` = 次行、`GetCaretPos` = 前行の右端。`EM_SETSEL` で同じオフセットを
+/// 指しても同じ）。表示と違う行を anchor にすると、`Alt+Shift+↓` の対象行が 1 つずれる。
+/// キャレットの y から行を引き、桁はその行の先頭からのオフセット差で決める（境界ちょうどなら
+/// 前の行の末尾＝`chars.len()` になる）。
+///
+/// `GetCaretPos` はフォーカスを持つ窓のキャレットしか返さないので、この EDIT にフォーカスが
+/// 無いとき（ホスト自身にある等）と、読んだ座標がオフセットと整合しないときは
+/// `EM_LINEFROMCHAR` へ落とす。
+unsafe fn caret_point(hwnd: HWND, metrics: &EditMetrics) -> Option<(BlockPoint, usize)> {
+    unsafe {
+        let mut start = 0u32;
+        let mut end = 0u32;
+        SendMessageW(
+            hwnd,
+            EM_GETSEL,
+            Some(WPARAM(&mut start as *mut u32 as usize)),
+            Some(LPARAM(&mut end as *mut u32 as isize)),
+        );
+        let caret = start.min(end) as usize;
+        let last_line = (metrics.line_count - 1).max(0);
+        let line_start_of = |line: i32| -> usize {
+            SendMessageW(
+                hwnd,
+                EM_LINEINDEX,
+                Some(WPARAM(line as usize)),
+                Some(LPARAM(0)),
+            )
+            .0
+            .max(0) as usize
+        };
+
+        // 表示上のキャレットの行。オフセットがその行の範囲（末尾の境界を含む）に無ければ
+        // 信用しない（キャレットがまだ置かれていない・別の窓のものを読んだ）。
+        let mut pt = POINT::default();
+        let visual_line = if GetFocus() == hwnd && GetCaretPos(&mut pt).is_ok() {
+            let line = line_at(
+                pt.y,
+                metrics.fmt.top,
+                metrics.first_visible,
+                metrics.line_height,
+                metrics.line_count,
+            );
+            let line_start = line_start_of(line);
+            let len = line_text(hwnd, line).len();
+            (line_start..=line_start + len)
+                .contains(&caret)
+                .then_some(line)
+        } else {
+            None
+        };
+        let line = visual_line.unwrap_or_else(|| {
+            SendMessageW(hwnd, EM_LINEFROMCHAR, Some(WPARAM(caret)), Some(LPARAM(0)))
+                .0
+                .max(0) as i32
+        });
+        let line = line.clamp(0, last_line);
+        let line_start = line_start_of(line);
+        let (chars, boundaries) = line_boundaries(hwnd, metrics, line)?;
+        let col = caret.saturating_sub(line_start).min(chars.len());
+        Some((
+            BlockPoint {
+                line,
+                x: boundaries[col],
+            },
+            caret,
+        ))
+    }
+}
+
+/// キーボードで矩形の対角を 1 歩動かす（#2050）。矩形が無ければキャレットを anchor にして始める。
+///
+/// 縦（`Up` / `Down`）は行 ±1 を本文の範囲へ畳み、横（`Left` / `Right` / `Home` / `End`）は
+/// active の行の桁境界で [`step_x`] が決める。動かした先の行が書式矩形の外なら、その行が
+/// まるごと見えるところまで `EM_LINESCROLL` で追随する。**スクロールしてから対角を置く**
+/// （`drag_block_to` と同じ順。`extend_block_to_point` の描き直し矩形はスクロール後の寸法で
+/// 計算しなければ、動いた分だけずれた帯を無効化する）。
+unsafe fn step_block(hwnd: HWND, block: &RefCell<BlockState>, step: BlockStep) {
+    unsafe {
+        let Some(metrics) = edit_metrics(hwnd) else {
+            return;
+        };
+        if block.borrow().selection.is_none() {
+            let Some((point, caret)) = caret_point(hwnd, &metrics) else {
+                return;
+            };
+            begin_block_at_point(hwnd, block, point, caret, false);
+        }
+        let Some(active) = block.borrow().selection.map(|s| s.active) else {
+            return;
+        };
+        let last_line = (metrics.line_count - 1).max(0);
+        let line = match step {
+            BlockStep::Up => (active.line - 1).max(0),
+            BlockStep::Down => (active.line + 1).min(last_line),
+            _ => active.line.clamp(0, last_line),
+        };
+        let x = match step {
+            BlockStep::Up | BlockStep::Down => active.x,
+            _ => {
+                let Some((chars, boundaries)) = line_boundaries(hwnd, &metrics, line) else {
+                    return;
+                };
+                step_x(&boundaries, &chars, active.x, step, metrics.ave_char_width)
+                    .clamp(metrics.fmt.left, metrics.fmt.right.max(metrics.fmt.left))
+            }
+        };
+        // 見えていない行へ動くならスクロールで追随する。
+        let scroll = if line < metrics.first_visible {
+            line - metrics.first_visible
+        } else if line > metrics.last_fully_visible() {
+            line - metrics.last_fully_visible()
+        } else {
+            0
+        };
+        if scroll != 0 {
+            SendMessageW(
+                hwnd,
+                EM_LINESCROLL,
+                Some(WPARAM(0)),
+                Some(LPARAM(scroll as isize)),
+            );
+        }
+        extend_block_to_point(hwnd, block, BlockPoint { line, x });
     }
 }
 
@@ -712,6 +919,18 @@ unsafe fn extend_block(hwnd: HWND, block: &RefCell<BlockState>, x: i32, y: i32) 
             return;
         };
         let point = block_point(&metrics, x, y);
+        extend_block_to_point(hwnd, block, point);
+    }
+}
+
+/// 矩形の対角を `point` へ動かす。矩形が無ければ何もしない。マウス（[`extend_block`]）と
+/// キーボード（[`step_block`]）の合流点。寸法は取り直す（呼び出し側がスクロールした後の
+/// `first_visible` で描き直し矩形を計算するため）。
+unsafe fn extend_block_to_point(hwnd: HWND, block: &RefCell<BlockState>, point: BlockPoint) {
+    unsafe {
+        let Some(metrics) = edit_metrics(hwnd) else {
+            return;
+        };
         let mut state = block.borrow_mut();
         let Some(sel) = state.selection.as_mut() else {
             return;
@@ -1334,6 +1553,258 @@ mod tests {
         body.clear_block_selection();
         assert!(!body.has_block_selection(), "clear_block_selection");
         assert_eq!(body.block_text(), None);
+    }
+
+    // --- キーボードでの伸長（#2050）---
+
+    /// **キャレットを anchor に、キーボードだけで矩形を作れる。** 行 1 桁 2 にキャレットを置き、
+    /// `Down`×2・`Right`×3 で「各行の桁 2〜5」になる。EDIT の線形選択は空のまま（不変条件）で、
+    /// キャレットは anchor の位置から動かない（マウスの行頭畳みとは違う）。
+    #[test]
+    fn a_block_can_be_built_from_the_keyboard_alone() {
+        let fx = Fixture::with("0123456789\nabcdefghij\nKLMNOPQRST\nuvwxyz");
+        let body = fx.body();
+        let caret = fx.line_index(1) + 2;
+        body.select(caret as u32, caret as u32);
+        assert!(!body.has_block_selection());
+
+        body.extend_block_by(BlockStep::Down);
+        // 幅 0 の矩形はまだ「選択」ではない（`Ctrl+C` が空文字列を載せないため）。
+        assert!(!body.has_block_selection(), "Down だけでは幅 0");
+        body.extend_block_by(BlockStep::Down);
+        for _ in 0..3 {
+            body.extend_block_by(BlockStep::Right);
+        }
+        assert!(body.has_block_selection());
+        assert_eq!(body.block_text().as_deref(), Some("cde\r\nMNO\r\nwxy"));
+        assert!(!body.has_linear_selection(), "不変条件: EDIT の選択は空");
+        assert_eq!(
+            body.selection(),
+            (caret as u32, caret as u32),
+            "キャレットは anchor の位置のまま"
+        );
+
+        // anchor は固定で active だけが動く: Up で 2 行に戻り、Left で 1 桁縮む。
+        body.extend_block_by(BlockStep::Up);
+        body.extend_block_by(BlockStep::Left);
+        assert_eq!(body.block_text().as_deref(), Some("cd\r\nMN"));
+
+        // 上下の端で止まる（行 0 より上・最終行より下には行かない）。
+        for _ in 0..10 {
+            body.extend_block_by(BlockStep::Up);
+        }
+        assert_eq!(body.block_text().as_deref(), Some("23\r\ncd"));
+        for _ in 0..10 {
+            body.extend_block_by(BlockStep::Down);
+        }
+        assert_eq!(body.block_text().as_deref(), Some("cd\r\nMN\r\nwx"));
+    }
+
+    /// `Home` / `End` は active の行の行頭 / 行末へ。行末は active の行のもので、anchor の行が
+    /// 長くてもそちらには合わせない。
+    #[test]
+    fn home_and_end_stretch_the_active_edge_to_the_line_bounds() {
+        let fx = Fixture::with("0123456789\nabcde");
+        let body = fx.body();
+        let caret = fx.line_index(0) + 3;
+        body.select(caret as u32, caret as u32);
+        body.extend_block_by(BlockStep::Down);
+        body.extend_block_by(BlockStep::LineEnd);
+        assert_eq!(body.block_text().as_deref(), Some("34\r\nde"));
+        body.extend_block_by(BlockStep::LineStart);
+        assert_eq!(body.block_text().as_deref(), Some("012\r\nabc"));
+    }
+
+    /// **短い行（空行）へ降りても、右へ伸ばせる。** 行末で止まると、空行を跨いだ矩形を
+    /// 広げられない。等幅なので平均文字幅の 1 歩が隣の行の 1 桁に一致する。
+    #[test]
+    fn stepping_past_a_short_line_keeps_the_rectangle_width() {
+        let fx = Fixture::with("0123456789\n\nKLMNOPQRST");
+        let body = fx.body();
+        let caret = fx.line_index(0) + 2;
+        body.select(caret as u32, caret as u32);
+        body.extend_block_by(BlockStep::Down);
+        body.extend_block_by(BlockStep::Down);
+        for _ in 0..3 {
+            body.extend_block_by(BlockStep::Right);
+        }
+        assert_eq!(body.block_text().as_deref(), Some("234\r\n\r\nMNO"));
+
+        // 空行が active のときも 1 歩ずつ広がる（行末で止まらない）。
+        body.extend_block_by(BlockStep::Up);
+        body.extend_block_by(BlockStep::Right);
+        assert_eq!(body.block_text().as_deref(), Some("2345\r\n"));
+        body.extend_block_by(BlockStep::Down);
+        assert_eq!(body.block_text().as_deref(), Some("2345\r\n\r\nMNOP"));
+    }
+
+    /// **折り返し境界のキャレットは、表示されている行（前の見た目行の末尾）を anchor にする。**
+    ///
+    /// 折り返し行で `End` を押すと `EM_GETSEL` は次の見た目行の先頭と同じオフセットになり、
+    /// `EM_LINEFROMCHAR` はその「文字を含む側」＝次の行を返す（前提として固定）。EDIT が
+    /// 描いているキャレットは前の行の右端なので、そこから `Alt+Shift+↓` を押せば矩形は
+    /// 前の行の末尾から始まらなければならない。キャレットは可視かつフォーカスのある窓にしか
+    /// 無いので、この fixture だけ画面外の可視ポップアップを親にする。
+    #[test]
+    fn a_caret_on_a_wrap_boundary_anchors_the_visible_line() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus, VK_END};
+        use windows::Win32::UI::WindowsAndMessaging::{WM_KEYDOWN, WS_POPUP, WS_VISIBLE};
+
+        let parent = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP | WS_VISIBLE,
+                -32000,
+                -32000,
+                200,
+                400,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("画面外の可視ポップアップ");
+        let mut fx = Fixture {
+            parent,
+            body: Some(TextBody::create(parent, 1).expect("本文の EDIT")),
+            font: super::super::create_mono_font(96).expect("等幅フォント"),
+        };
+        let body = fx.body.as_ref().unwrap();
+        body.set_font(Some(fx.font));
+        // 幅 90px（書式矩形は約 58px）で "0123456789abcdefghij" が 3 つの見た目行に折り返す。
+        body.set_bounds(&RECT {
+            left: 0,
+            top: 0,
+            right: 90,
+            bottom: 300,
+        });
+        body.set_visible(true);
+        body.set_text(&to_edit_text("0123456789abcdefghij"));
+        let hwnd = body.hwnd();
+        let line0 = unsafe { line_text(hwnd, 0) };
+        let line1 = unsafe { line_text(hwnd, 1) };
+        let n0 = line0.len();
+        assert!(
+            fx.line_index(1) == n0 && !line1.is_empty() && n0 >= 2,
+            "前提: 折り返している（line0={:?} line1={:?}）",
+            String::from_utf16_lossy(&line0),
+            String::from_utf16_lossy(&line1)
+        );
+
+        unsafe {
+            let _ = SetFocus(Some(hwnd));
+            assert_eq!(GetFocus(), hwnd, "前提: EDIT にフォーカス");
+            body.select(0, 0);
+            // `End` で折り返し境界へ（EDIT が `WM_KEYDOWN` で自分で処理する）。
+            SendMessageW(
+                hwnd,
+                WM_KEYDOWN,
+                Some(WPARAM(VK_END.0 as usize)),
+                Some(LPARAM(0)),
+            );
+            let line_from_char =
+                SendMessageW(hwnd, EM_LINEFROMCHAR, Some(WPARAM(n0)), Some(LPARAM(0))).0;
+            assert_eq!(
+                body.selection(),
+                (n0 as u32, n0 as u32),
+                "前提: 境界のオフセット"
+            );
+            assert_eq!(
+                line_from_char, 1,
+                "前提: EM_LINEFROMCHAR は境界を次の行に決める"
+            );
+        }
+
+        body.extend_block_by(BlockStep::Down);
+        body.extend_block_by(BlockStep::Left);
+        body.extend_block_by(BlockStep::Left);
+        let expect = format!(
+            "{}\r\n{}",
+            String::from_utf16_lossy(&line0[n0 - 2..]),
+            String::from_utf16_lossy(&line1[n0 - 2..])
+        );
+        assert_eq!(
+            body.block_text(),
+            Some(expect),
+            "anchor が表示上の行（行 0 の末尾）でない"
+        );
+
+        // フォーカスが無い（キャレットが無い）ときは `EM_LINEFROMCHAR` へ落ち、次の行の先頭が
+        // anchor になる（表示と食い違うが、フォーカスの無い EDIT にはそもそも表示上の
+        // キャレットが無い）。
+        body.clear_block_selection();
+        unsafe {
+            let _ = SetFocus(Some(parent));
+        }
+        body.select(n0 as u32, n0 as u32);
+        body.extend_block_by(BlockStep::Down);
+        body.extend_block_by(BlockStep::Right);
+        body.extend_block_by(BlockStep::Right);
+        let line2 = unsafe { line_text(hwnd, 2) };
+        let expect = format!(
+            "{}\r\n{}",
+            String::from_utf16_lossy(&line1[..2]),
+            String::from_utf16_lossy(&line2[..2.min(line2.len())])
+        );
+        assert_eq!(
+            body.block_text(),
+            Some(expect),
+            "フォールバックは次の行の先頭"
+        );
+
+        fx.body.take();
+    }
+
+    /// **見えていない行へ伸ばすとスクロールで追随する。** 300px の窓に収まらない 60 行の本文で
+    /// `Down` を繰り返すと `EM_GETFIRSTVISIBLELINE` が進み、active の行がまるごと見える。
+    /// 戻るときも同じ（`Up` で先頭へ戻れば 0 に戻る）。
+    #[test]
+    fn stepping_outside_the_viewport_scrolls_the_edit() {
+        let text: Vec<String> = (0..60).map(|i| format!("line{i:02}")).collect();
+        let fx = Fixture::with(&text.join("\n"));
+        let body = fx.body();
+        let hwnd = body.hwnd();
+        let first_visible = || unsafe {
+            SendMessageW(
+                hwnd,
+                EM_GETFIRSTVISIBLELINE,
+                Some(WPARAM(0)),
+                Some(LPARAM(0)),
+            )
+            .0 as i32
+        };
+        assert_eq!(first_visible(), 0);
+        let metrics = unsafe { edit_metrics(hwnd) }.expect("寸法");
+        let rows = (metrics.fmt.bottom - metrics.fmt.top) / metrics.line_height;
+        assert!(rows < 60, "本文が窓に収まってしまう（rows={rows}）");
+
+        body.select(0, 0);
+        body.extend_block_by(BlockStep::Right);
+        for _ in 0..40 {
+            body.extend_block_by(BlockStep::Down);
+        }
+        let after = unsafe { edit_metrics(hwnd) }.expect("寸法");
+        assert!(first_visible() > 0, "追随スクロールしていない");
+        assert!(
+            after.last_fully_visible() >= 40 && after.first_visible <= 40,
+            "行 40 がまるごと見えていない: first={} last_full={}",
+            after.first_visible,
+            after.last_fully_visible()
+        );
+        assert_eq!(
+            body.block_text().map(|t| t.lines().count()),
+            Some(41),
+            "矩形は 41 行"
+        );
+
+        for _ in 0..40 {
+            body.extend_block_by(BlockStep::Up);
+        }
+        assert_eq!(first_visible(), 0, "先頭へ戻れば 0 へ戻る");
+        assert_eq!(body.block_text().as_deref(), Some("l"));
     }
 
     /// 幅 0 の矩形（Alt+クリックだけで動かさない）はドラッグを終えた時点で捨てる。
