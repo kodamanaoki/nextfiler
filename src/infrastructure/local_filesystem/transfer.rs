@@ -1416,24 +1416,45 @@ pub fn duplicate_item(
 /// 本来の名前を先頭に置くのは、進行状況窓や途中で残った項目を見た利用者が何の複製か分かる
 /// ように。プロセス id と時刻で修飾し、同じ名前の複製が並行しても衝突しない。末尾が英数字なので
 /// [`validation::validate_new_file_name`] を通った `new_name` に足しても異常名にはならない。
+///
+/// **成分の上限（[`MAX_NAME_UTF16_UNITS`] = 255）に収める**（PR#2067 レビュー P2）。
+/// `validate_new_file_name` は長さを見ないので、255 単位ぎりぎりの有効な名前に接尾辞を足すと
+/// 一時名だけが上限を超えて `CopyItem` が拒み、**従来は複製できた名前が複製できなくなる**。
+/// 元名の側を UTF-16 単位で切り詰め、識別用の接尾辞は必ず残す。切る位置がサロゲート対の間なら
+/// 上位サロゲートも落とす——未対のサロゲートを作ると `String` に戻せない。
+///
+/// [`MAX_NAME_UTF16_UNITS`]: crate::domain::file_name::MAX_NAME_UTF16_UNITS
 fn duplicate_temp_name(new_name: &str) -> String {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    format!("{new_name}.nfdup-{:x}-{nanos:x}", std::process::id())
+    let suffix = format!(".nfdup-{:x}-{nanos:x}", std::process::id());
+    let budget = crate::domain::file_name::MAX_NAME_UTF16_UNITS - suffix.encode_utf16().count();
+    let mut stem: Vec<u16> = new_name.encode_utf16().take(budget).collect();
+    if matches!(stem.last(), Some(u) if (0xD800..=0xDBFF).contains(u)) {
+        stem.pop();
+    }
+    let mut name = String::from_utf16(&stem).expect("UTF-16 境界で切っている");
+    name.push_str(&suffix);
+    name
 }
 
 /// 置換なしの改名（`MoveFileExW`、フラグ 0）。宛先が在れば [`AppError::AlreadyExists`]。
 ///
 /// `std::fs::rename` は Windows で `MOVEFILE_REPLACE_EXISTING` を付けるので使わない——同名の
 /// 既存項目をごみ箱にも残さず消す（`crud::rename_without_shell` と同じ判断）。
+///
+/// パスは [`win32_path`] の入口を通す（PR#2067 レビュー P2）。`to_wide` を直に渡すと
+/// `MAX_PATH` 超で黙って失敗し、**シェルのコピーは成功したのに最後の改名だけが落ちて**、利用者
+/// には複製失敗と一時名の生成物が残る。`from` はアプリが作らせた実在の項目
+/// （[`win32_path::existing_item_wide`]）、`to` はこれから作る名前（[`win32_path::file_api_wide`]）。
 fn rename_no_replace(from: &Path, to: &Path) -> Result<(), AppError> {
     use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS};
     use windows::Win32::Storage::FileSystem::{MOVE_FILE_FLAGS, MoveFileExW};
 
-    let from_wide = to_wide(from.as_os_str());
-    let to_wide_ = to_wide(to.as_os_str());
+    let from_wide = win32_path::existing_item_wide(from);
+    let to_wide_ = win32_path::file_api_wide(to);
     unsafe {
         MoveFileExW(
             PCWSTR(from_wide.as_ptr()),
@@ -1481,6 +1502,45 @@ mod tests {
         assert!(a.starts_with("docs~1.nfdup-"), "{a}");
         assert_ne!(a, b, "同じ名前の複製が並行しても衝突しない");
         validation::validate_new_file_name(&a).expect("一時名が異常名にならないこと");
+    }
+
+    /// 上限ぎりぎりの名前でも一時名は 255 UTF-16 単位に収まり、接尾辞は必ず残る
+    /// （PR#2067 レビュー P2）。元名側を切り詰めない実装では 255 を超えて赤。
+    #[test]
+    fn duplicate_temp_name_stays_within_the_component_limit() {
+        use crate::domain::file_name::MAX_NAME_UTF16_UNITS;
+        for len in [240usize, 254, 255] {
+            let name: String = std::iter::repeat_n('あ', len).collect();
+            let temp = duplicate_temp_name(&name);
+            let units = temp.encode_utf16().count();
+            assert!(
+                units <= MAX_NAME_UTF16_UNITS,
+                "{len} 単位の名前 → {units} 単位"
+            );
+            assert!(temp.contains(".nfdup-"), "識別用の接尾辞が残ること");
+            assert!(temp.starts_with('あ'), "元名の先頭は残ること");
+        }
+    }
+
+    /// 切る位置がサロゲート対の間に当たっても未対のサロゲートを作らない（PR#2067 レビュー P2）。
+    /// 対の上位半分を落とさない実装は `String::from_utf16` で panic して赤。
+    #[test]
+    fn duplicate_temp_name_does_not_split_a_surrogate_pair() {
+        use crate::domain::file_name::MAX_NAME_UTF16_UNITS;
+        // 接尾辞の長さを実測して、ちょうど budget の直前に対の上位半分が来る名前を組む。
+        let suffix_units = duplicate_temp_name("").encode_utf16().count();
+        let budget = MAX_NAME_UTF16_UNITS - suffix_units;
+        // budget-1 単位の 'a' の後ろに U+1F600（サロゲート対 = 2 単位）。切り位置は対の間。
+        let mut name: String = std::iter::repeat_n('a', budget - 1).collect();
+        name.push('\u{1F600}');
+        name.push('z');
+        let temp = duplicate_temp_name(&name);
+        assert!(temp.encode_utf16().count() <= MAX_NAME_UTF16_UNITS);
+        assert!(
+            !temp.contains('\u{1F600}'),
+            "対が入りきらないなら対ごと落とす: {temp}"
+        );
+        assert!(temp.starts_with(&"a".repeat(budget - 1)));
     }
 
     /// 中止・失敗後の部分生成物の始末（#2066 PR#2067 レビュー P1）。実シェルで「途中まで作って

@@ -114,6 +114,38 @@ fn create_dir_makes_a_directory_under_a_path_longer_than_max_path() {
     );
 }
 
+/// 長いフォルダーの下でも複製が**本来の名前**で着地し、一時名の残骸を残さない
+/// （#2066 PR#2067 レビュー P2）。複製はシェルに一時名で作らせてから `MoveFileExW` で改名する
+/// ので、改名側のパス変換が `to_wide` 直渡しだと**コピーは成功したのに改名だけが落ちて**一時名
+/// の生成物が残る。
+#[test]
+fn duplicate_lands_on_the_intended_name_under_a_path_longer_than_max_path() {
+    let _com = crate::infrastructure::com_scope::ComScope::new();
+    let tmp = TempDir::new().expect("temp dir");
+    let deep = deep_dir(tmp.path());
+    let src = deep.join("original.txt");
+    std::fs::write(&src, b"payload").expect("source");
+    let fs = LocalFileSystem::new();
+
+    let (made, res) = fs.duplicate_item(&src, &deep, "copy.txt", None, None);
+    res.expect("長いフォルダーの下でも複製できること");
+    assert_eq!(
+        made,
+        Some(deep.join("copy.txt")),
+        "本来の名前で着地すること"
+    );
+    let mut names: Vec<String> = std::fs::read_dir(&deep)
+        .expect("read_dir")
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        vec!["copy.txt", "original.txt"],
+        "一時名が残らないこと"
+    );
+}
+
 /// 長いパスに対する属性の読み書き。読み側は `list_directory` の `dwFileAttributes`。
 #[test]
 fn set_attributes_works_on_paths_longer_than_max_path() {
