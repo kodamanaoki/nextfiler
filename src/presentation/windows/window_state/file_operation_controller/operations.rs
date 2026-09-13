@@ -10120,6 +10120,366 @@ mod tests {
             );
         }
     }
+
+    // ===== 出所キーは境界形へ落とす前のロケーションから組む（#2069） =====
+
+    /// タグストアを「使っている」状態にする。[`state_with_tagged`] と同じ手順
+    /// （`TagManager::new()` → `create` → `assign` → `TagState::new`）を、
+    /// 別の仕立てで既に組んだ `state` へ後付けする。
+    ///
+    /// `transfer_tag_keys` / `selection_transfer_sources_with_tag_keys` はストアが空だと
+    /// 導出コストを掛けずに空の表を返す契約なので、鍵の値に関係なく 1 件は付与しておく。
+    fn stand_up_tag_store(
+        state: &mut WindowState,
+        assigned_key: &str,
+    ) -> std::sync::Arc<crate::application::tag_manager::TagManager> {
+        use crate::application::tag_manager::TagManager;
+        use crate::domain::tag::{TagColor, TagStore};
+        use crate::presentation::itemviews::tag_badges::TagState;
+
+        let store = std::sync::Arc::new(TagManager::new());
+        let tag = store.create("作業中", TagColor::Red).id;
+        store.assign(assigned_key, &tag);
+        state.ui.tags = TagState::new(store.clone());
+        store
+    }
+
+    /// 転送 / 削除の出所キー（`selection_transfer_sources_with_tag_keys` の 2 つめ）は、
+    /// **FS 境界形へ落とす前のロケーション**から組む（#2069）。
+    ///
+    /// 境界パス（`abc123`）から `identity_key_of` を引く旧実装は、ツリーの Google Drive
+    /// ノードでも横断集約一覧の行でも `file:///abc123` という誰も指さないキーへ潰れる
+    /// ——ローカルの通常一覧では境界形＝正規形なので、この食い違いは検出できない
+    /// （PR#2068 レビュー P2 / `tree_controller.rs::drop_keys_come_from_the_location_not_the_boundary_path`
+    /// と同じ構図）。
+    #[test]
+    fn transfer_keys_come_from_the_location_not_the_boundary_path() {
+        use crate::domain::file_system::{FileItem, FileType};
+        use crate::presentation::components::specs::TreeViewOperation;
+        use crate::presentation::windows::window_state::pane_test_support::gd_path;
+        use crate::tests::mocks::{MockFileSystem, MockTreeView};
+        use std::sync::Arc;
+
+        let expected_key = VirtualPath::from_string("gdrive://abc123").to_canonical_url();
+        assert!(
+            !expected_key.starts_with("file://"),
+            "前提: 境界パス abc123 から identity_key_of を引く旧実装は file:///abc123 になる"
+        );
+
+        // (説明, 状態の組み立て)
+        type Build = fn() -> WindowState;
+        let cases: &[(&str, Build)] = &[
+            ("ツリーの Google Drive ノード", || {
+                let local = Arc::new(MockFileSystem::new(vec![]));
+                let mut state = cross_fs_source_state_with(
+                    local,
+                    VirtualPath::from_string("tag://t1"),
+                    &[],
+                    None,
+                );
+                let gd: Arc<dyn crate::domain::FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+                state.services.cloud_fs.set_google_drive(Some(gd));
+                stand_up_tag_store(&mut state, "unused");
+
+                let tv = MockTreeView::new(vec![FileItem::new(
+                    "node".to_string(),
+                    PathBuf::from("abc123"),
+                    FileType::Directory,
+                    0,
+                    None,
+                    0,
+                )]);
+                TreeViewOperation::select_node(&tv, 0);
+                state.ui.tree_view_state.view = Some(Box::new(tv));
+                state.ui.tree_view_state.item_map.insert(
+                    0,
+                    gd_path(&[("root", "Google Drive"), ("abc123", "報告書")]),
+                );
+                state.ui.layout_state.last_focused_pane = FocusedPane::TreeView;
+                state
+            }),
+            ("tag://t1 一覧の Google Drive の行", || {
+                let local = Arc::new(MockFileSystem::new(vec![]));
+                let mut state = cross_fs_source_state_with(
+                    local,
+                    VirtualPath::from_string("tag://t1"),
+                    &["gdrive://abc123"],
+                    None,
+                );
+                let gd: Arc<dyn crate::domain::FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+                state.services.cloud_fs.set_google_drive(Some(gd));
+                stand_up_tag_store(&mut state, "unused");
+                state
+            }),
+        ];
+
+        for (why, build) in cases {
+            let mut state = build();
+            let (sources, tag_keys) =
+                FileOperationController::selection_transfer_sources_with_tag_keys(
+                    &mut state,
+                    TransferPlacement::Flat,
+                )
+                .unwrap_or_else(|| panic!("{why}: 転送元にできる"));
+            assert_eq!(sources.len(), 1, "{why}");
+            assert_eq!(sources[0].path, PathBuf::from("abc123"), "{why}");
+            assert_eq!(
+                tag_keys.get(Path::new("abc123")),
+                Some(&expected_key),
+                "{why}"
+            );
+        }
+    }
+
+    /// 横断集約一覧（`tag://{id}`）の Google Drive の行を移動すると、フラット ID の
+    /// 正規形キーで出所から外れ、宛先の正規形キーへ付く（#2069）。
+    #[test]
+    fn a_move_from_a_cross_fs_listing_carries_the_flat_id_key() {
+        use crate::domain::tag::TagStore;
+        use crate::presentation::windows::window_state::pane_test_support::attach_listing_job_manager;
+        use crate::tests::mocks::MockFileSystem;
+        use std::sync::Arc;
+
+        let local = Arc::new(MockFileSystem::new(vec![]));
+        let (mut state, dialogs) = cross_fs_source_state_observing_dialogs(
+            local,
+            VirtualPath::from_string("tag://t1"),
+            &["gdrive://abc123"],
+            None,
+        );
+        let gd: Arc<dyn crate::domain::FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        state.services.cloud_fs.set_google_drive(Some(gd));
+        let gd_key = VirtualPath::from_string("gdrive://abc123").to_canonical_url();
+        let store = stand_up_tag_store(&mut state, &gd_key);
+        let _rx = attach_listing_job_manager(&mut state);
+
+        FileOperationController::handle_transfer_paths(
+            &mut state,
+            HWND::default(),
+            true,
+            TransferPlacement::Flat,
+        );
+        assert!(
+            dialogs.error_calls.lock().unwrap().is_empty(),
+            "門番に弾かれず投入されること"
+        );
+
+        let job = *state
+            .ui
+            .undo
+            .tag_follow
+            .keys()
+            .next()
+            .expect("キー表が空でなければ計画が登録される");
+        UndoController::handle_completion(
+            &mut state,
+            job,
+            crate::application::job_manager::file_op::MOVE_ITEMS,
+            true,
+            Some(crate::application::job_manager::TransferUndoInfo {
+                items: vec![(PathBuf::from("abc123"), PathBuf::from(r"C:\報告書"))],
+                ..transfer_outcome("abc123", r"C:\報告書")
+            }),
+        );
+
+        assert!(
+            store.tags_for(&gd_key).is_empty(),
+            "出所（フラット ID の正規形）からは外れる"
+        );
+        assert_eq!(
+            store
+                .tags_for(&VirtualPath::from_string(r"C:\報告書").to_canonical_url())
+                .len(),
+            1,
+            "宛先へ付く"
+        );
+    }
+
+    /// 横断集約一覧（`tag://{id}`）の Google Drive の行を恒久削除すると、フラット ID の
+    /// 正規形キーで付与を忘れる（#2069）。
+    #[test]
+    fn a_permanent_delete_from_a_cross_fs_listing_forgets_the_flat_id_key() {
+        use crate::domain::tag::TagStore;
+        use crate::presentation::windows::window_state::pane_test_support::attach_listing_job_manager;
+        use crate::tests::mocks::MockFileSystem;
+        use std::sync::Arc;
+
+        let local = Arc::new(MockFileSystem::new(vec![]));
+        let (mut state, dialogs) = cross_fs_source_state_observing_dialogs(
+            local,
+            VirtualPath::from_string("tag://t1"),
+            &["gdrive://abc123"],
+            None,
+        );
+        let gd: Arc<dyn crate::domain::FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        state.services.cloud_fs.set_google_drive(Some(gd));
+        let gd_key = VirtualPath::from_string("gdrive://abc123").to_canonical_url();
+        let store = stand_up_tag_store(&mut state, &gd_key);
+        let _rx = attach_listing_job_manager(&mut state);
+        dialogs.push_delete_confirm_result(true);
+
+        with_modal_pump(&mut state, |s, w| {
+            FileOperationController::handle_delete_paths_permanently(s, w)
+        });
+
+        let job = *state
+            .ui
+            .undo
+            .tag_follow
+            .keys()
+            .next()
+            .expect("キー表が空でなければ Forget 計画が登録される");
+        UndoController::handle_completion(
+            &mut state,
+            job,
+            crate::application::job_manager::file_op::DELETE_ITEMS,
+            true,
+            Some(crate::application::job_manager::TransferUndoInfo {
+                deleted_paths: vec![PathBuf::from("abc123")],
+                ..transfer_outcome("abc123", "abc123")
+            }),
+        );
+
+        assert!(
+            store.tags_for(&gd_key).is_empty(),
+            "フラット ID の正規形から忘れる"
+        );
+    }
+
+    /// [`TagController::transfer_tag_keys`] は横断集約一覧の行・ツリーのノードのどちらでも
+    /// 出所の**スキームを保ったまま**キーを組む（#2069）。境界形（`/home/alice/a.txt`）から
+    /// 導き直すと、ローカルとして解釈され `file:///…` へ流れる。
+    #[test]
+    fn transfer_tag_keys_keep_the_scheme_of_a_cross_fs_row() {
+        use crate::domain::file_system::{FileItem, FileType};
+        use crate::presentation::components::specs::TreeViewOperation;
+        use crate::tests::mocks::{MockFileSystem, MockTreeView};
+        use std::sync::Arc;
+
+        // 横断集約一覧の SFTP の行。境界パス（`/home/alice/a.txt`）は無視し、行の値
+        // （境界形へ落とす前）から正規 URL を組む。
+        {
+            let sftp_row = "sftp://host/home/alice/a.txt";
+            let local = Arc::new(MockFileSystem::new(vec![]));
+            let mut state = cross_fs_source_state_with(
+                local,
+                VirtualPath::from_string("tag://t1"),
+                &[sftp_row],
+                None,
+            );
+            stand_up_tag_store(&mut state, "unused");
+            let expected_key = VirtualPath::from_string(sftp_row).to_canonical_url();
+            assert!(!expected_key.starts_with("file://"));
+
+            let entries = [(
+                Path::new(sftp_row),
+                "pin0",
+                PathBuf::from("/home/alice/a.txt"),
+            )];
+            let table = TagController::transfer_tag_keys(&state, entries);
+            assert_eq!(
+                table.get(Path::new("/home/alice/a.txt")),
+                Some(&expected_key),
+                "一覧の SFTP 行"
+            );
+        }
+
+        // ツリーの SFTP ノード。渡した境界パス（`/home/alice`）は無視され、選択ノードの
+        // `VirtualPath` から導く。
+        {
+            let sftp_node = "sftp://host/home/alice";
+            let local = Arc::new(MockFileSystem::new(vec![]));
+            let mut state =
+                cross_fs_source_state_with(local, VirtualPath::from_string("tag://t1"), &[], None);
+            stand_up_tag_store(&mut state, "unused");
+
+            let tv = MockTreeView::new(vec![FileItem::new(
+                "alice".to_string(),
+                PathBuf::from("/home/alice"),
+                FileType::Directory,
+                0,
+                None,
+                0,
+            )]);
+            TreeViewOperation::select_node(&tv, 0);
+            state.ui.tree_view_state.view = Some(Box::new(tv));
+            state
+                .ui
+                .tree_view_state
+                .item_map
+                .insert(0, VirtualPath::from_string(sftp_node));
+            state.ui.layout_state.last_focused_pane = FocusedPane::TreeView;
+
+            let expected_key = crate::application::navigator::location_identity_key(
+                &VirtualPath::from_string(sftp_node),
+            )
+            .expect("SFTP のロケーションはキーを導ける");
+            assert!(!expected_key.starts_with("file://"));
+
+            let entries = [(
+                Path::new("/home/alice"),
+                "alice",
+                PathBuf::from("/home/alice"),
+            )];
+            let table = TagController::transfer_tag_keys(&state, entries);
+            assert_eq!(
+                table.get(Path::new("/home/alice")),
+                Some(&expected_key),
+                "ツリーの SFTP ノード"
+            );
+        }
+    }
+
+    /// タグを使っていない（ストアが無い／定義はあっても付与が無い）ときは、導出コストを
+    /// 掛けずに空の表を返す（#2069）。
+    #[test]
+    fn transfer_tag_keys_are_empty_without_tags() {
+        use crate::application::tag_manager::TagManager;
+        use crate::presentation::itemviews::tag_badges::TagState;
+        use crate::tests::mocks::MockFileSystem;
+        use std::sync::Arc;
+
+        let sftp_row = "sftp://host/home/alice/a.txt";
+        let entries = || {
+            [(
+                Path::new(sftp_row),
+                "pin0",
+                PathBuf::from("/home/alice/a.txt"),
+            )]
+        };
+
+        // ストアが配線されていない（既定）。
+        {
+            let local = Arc::new(MockFileSystem::new(vec![]));
+            let state = cross_fs_source_state_with(
+                local,
+                VirtualPath::from_string("tag://t1"),
+                &[sftp_row],
+                None,
+            );
+            assert!(state.ui.tags.store().is_none(), "前提: 既定はストア無し");
+            assert!(
+                TagController::transfer_tag_keys(&state, entries()).is_empty(),
+                "ストア無し"
+            );
+        }
+
+        // ストアはあるがタグの定義も付与も無い。
+        {
+            let local = Arc::new(MockFileSystem::new(vec![]));
+            let mut state = cross_fs_source_state_with(
+                local,
+                VirtualPath::from_string("tag://t1"),
+                &[sftp_row],
+                None,
+            );
+            state.ui.tags = TagState::new(Arc::new(TagManager::new()));
+            assert!(
+                TagController::transfer_tag_keys(&state, entries()).is_empty(),
+                "タグ定義 0"
+            );
+        }
+    }
 }
 
 /// 選択サブフォルダーへの貼り付けの**宛先解決**（#1501）。
