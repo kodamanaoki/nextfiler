@@ -1266,7 +1266,21 @@ fn duplicate_flags(owner_hwnd: HWND) -> FILEOPERATION_FLAGS {
 /// 結末の読み方は [`transfer_items`] と同じ 2 段。`Err` はコードで
 /// [`win32_error_codes::is_cancelled`]、`Ok` でも `GetAnyOperationsAborted()` が真なら
 /// **成功とは言わない**（#578）。1 件の操作なので、#1904 が転送で分けた「スキップで説明の付く
-/// 中断」は起きない——中断されたなら作られていない。
+/// 中断」は起きない。
+///
+/// # 戻り値の `.0`——中止・失敗で残った**部分生成物**の帰属（PR#2067 レビュー P1）
+///
+/// フォルダーの複製を途中で止めると、シェルは運び終えた子を消さない（実測: 20000 件中 89 件が
+/// 残った）。ファイル 1 件なら部分ファイルは消される。残った宛先を実績に載せないと、履歴が
+/// 積まれず次の `Z` が 1 つ前の無関係な操作を取り消す。
+///
+/// シェルは中止したトップレベルの `PostCopyItem` を成功として通知しない（`hr` が中止コードで
+/// 来る）ので、sink の捕捉では宛先を引けない。代わりに **`PerformOperations` の前後で宛先の
+/// 存在を見る**（[`attribute_after_failure`]）——**前に無く、後に在る**ものだけをこの操作の
+/// 生成物とする。前から在った宛先は返さない: 名前入力ダイアログは既存名を弾かないので、利用者が
+/// 既存名を打つとシェルの上書き確認が出て、そこで「キャンセル」した宛先は前から在る利用者の物。
+/// それを返すと Undo がごみ箱へ送る。他プロセスが同じ名前を同時に作る窓は残る（ID を返せる
+/// クラウド FS と違い、シェルは部分生成物の実体を教えてくれない）。
 ///
 /// [`ProgressSink::check_cancel`]: crate::infrastructure::local_filesystem::progress_sink::ProgressSink
 pub fn duplicate_item(
@@ -1338,6 +1352,9 @@ pub fn duplicate_item(
                 Ok(item) => item,
                 Err(e) => return (None, Err(AppError::Io(e.into()))),
             };
+        // 部分生成物の帰属に使う「呼ぶ前は無かった」の控え（doc の節）。
+        let dest = parent_path.join(new_name);
+        let pre_existed = dest.exists();
 
         // queue の失敗を捨てない（#1720）。捨てると空の `PerformOperations()` が返す
         // `E_UNEXPECTED`＝「致命的なエラーです。」だけが出て、理由が利用者に伝わらない。
@@ -1353,32 +1370,68 @@ pub fn duplicate_item(
         if cookie != 0 {
             let _ = file_op.Unadvise(cookie);
         }
-        match op_res {
+        let failure = match op_res {
             Err(e) => {
                 let code = e.code().0 as u32;
                 if win32_error_codes::is_cancelled(code) {
-                    return (None, Err(AppError::OperationCancelled));
+                    Some(AppError::OperationCancelled)
+                } else {
+                    Some(AppError::Io(e.into()))
                 }
-                return (None, Err(AppError::Io(e.into())));
             }
             // `S_OK` でも中断の印が立っていれば成功と言わない（#578。読み方は doc）。
-            Ok(()) => {
-                let aborted = file_op
-                    .GetAnyOperationsAborted()
-                    .map(|b| b.as_bool())
-                    .unwrap_or(false);
-                if aborted {
-                    return (None, Err(AppError::OperationCancelled));
-                }
-            }
+            Ok(()) => file_op
+                .GetAnyOperationsAborted()
+                .map(|b| b.as_bool())
+                .unwrap_or(false)
+                .then_some(AppError::OperationCancelled),
+        };
+        match failure {
+            Some(e) => (
+                attribute_after_failure(pre_existed, dest.exists()).then_some(dest),
+                Err(e),
+            ),
+            None => (Some(dest), Ok(())),
         }
-        (Some(parent_path.join(new_name)), Ok(()))
     }
+}
+
+/// 中止・失敗のあとに宛先が在るとき、それを**この操作の部分生成物**と見るか
+/// （[`duplicate_item`] の doc「戻り値の `.0`」）。
+///
+/// 前に無く、後に在るときだけ真。前から在ったものは利用者の物（上書き確認をキャンセルした形）
+/// なので、後に在っても帰属させない。関数に出してあるのは、シェルを回さずに 4 通りを固定する
+/// ため——実シェルで「途中まで作って止める」を決定的に起こす手が無い（旗は sink の先頭で
+/// 見られ、器を作った後に立てる口が無い）。
+fn attribute_after_failure(pre_existed: bool, exists_after: bool) -> bool {
+    !pre_existed && exists_after
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 中止・失敗後の部分生成物の帰属（#2066 PR#2067 レビュー P1）。4 通りを固定する。
+    ///
+    /// 「後に在る」だけで帰属させる変異は `(true, true)` で赤——上書き確認をキャンセルした
+    /// 利用者の既存項目を Undo がごみ箱へ送る形。「前に無かった」だけで帰属させる変異は
+    /// `(false, false)` で赤——シェルが部分ファイルを消したのに在ることにする形。
+    #[test]
+    fn partial_product_is_attributed_only_when_it_appeared_during_the_operation() {
+        assert!(
+            attribute_after_failure(false, true),
+            "前に無く後に在る＝この操作が作った"
+        );
+        assert!(
+            !attribute_after_failure(true, true),
+            "前から在った＝利用者の物"
+        );
+        assert!(!attribute_after_failure(false, false), "何も残っていない");
+        assert!(
+            !attribute_after_failure(true, false),
+            "前に在って後に無い（この関数の範囲外）"
+        );
+    }
 
     // 合成パス（非存在）の照合キーは `match_key` のフォールバック（小文字化）になる。
     // 捕捉側も同じ `match_key` を通すため一致する。

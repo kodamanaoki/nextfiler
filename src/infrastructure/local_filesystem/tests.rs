@@ -1517,10 +1517,53 @@ fn duplicate_item_stops_when_the_cancel_flag_is_raised() {
 
     // 対照: 旗が伏せてあれば同じ呼び出しが複製を作る（旗の有無だけが差）。
     cancel.store(false, std::sync::atomic::Ordering::Relaxed);
-    fs.duplicate_item(&file_path, temp_path, "duplicate.txt", None, Some(&cancel))
-        .1
-        .expect("旗が伏せてあれば複製できること");
+    let (made, res) =
+        fs.duplicate_item(&file_path, temp_path, "duplicate.txt", None, Some(&cancel));
+    res.expect("旗が伏せてあれば複製できること");
     assert!(temp_path.join("duplicate.txt").exists());
+    assert_eq!(
+        made,
+        Some(temp_path.join("duplicate.txt")),
+        "成功なら生成物のパスを返すこと"
+    );
+}
+
+/// #2066（PR#2067 レビュー P1）: **前から在った宛先**は、中止で止まっても部分生成物として
+/// 返さないこと。
+///
+/// 名前入力ダイアログは既存名を弾かないので、利用者が既存名を打つとシェルの上書き確認が出る。
+/// そこで「キャンセル」した宛先は前から在る利用者の物で、返すと Undo がごみ箱へ送る。ここでは
+/// 旗を先に立てて同じ結末（中止・宛先は在る）を作り、`.0` が `None` であることを見る。
+/// 「後に在る」だけで帰属させる実装（`pre_existed` を見ない）では `Some` で赤。
+#[test]
+fn duplicate_item_does_not_claim_a_dest_that_existed_before_the_call() {
+    use std::sync::atomic::AtomicBool;
+
+    let _com = ComScope::new();
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let temp_path = temp_dir.path();
+    let file_path = temp_path.join("original.txt");
+    std::fs::write(&file_path, b"payload").expect("Failed to create file");
+    let existing = temp_path.join("taken.txt");
+    std::fs::write(&existing, b"theirs").expect("pre-existing dest");
+
+    let fs = LocalFileSystem::new();
+    let cancel = AtomicBool::new(true);
+    let (made, res) = fs.duplicate_item(&file_path, temp_path, "taken.txt", None, Some(&cancel));
+
+    assert!(
+        matches!(res, Err(AppError::OperationCancelled)),
+        "旗が立っていれば中止で終わること: {res:?}"
+    );
+    assert_eq!(
+        made, None,
+        "前から在った宛先をこの操作の生成物として返さないこと"
+    );
+    assert_eq!(
+        std::fs::read(&existing).expect("read"),
+        b"theirs",
+        "前から在った宛先は無傷"
+    );
 }
 
 /// **ローカルの複製は更新日時を保つ**（#1835）。

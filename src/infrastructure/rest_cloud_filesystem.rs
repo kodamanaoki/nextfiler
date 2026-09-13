@@ -1883,9 +1883,10 @@ impl<P: CloudProvider> WritableFileSystem for RestCloudFileSystem<P> {
                 .map(|_| ());
             // 器（フォルダー）は `copy_tree` が実 id を `reproduced` の先頭へ積む（親は必ず
             // 子より先に並ぶ）ので、それを合流点にする。`copy_one`（ファイル）は id を返さない
-            // ので、成功したときだけ合成パスで代える——合成パスは `exists` で解決できない
-            // （`resolve_existing` の doc）が、Undo は成否の判定にしか使わない。中止・失敗で
-            // 器も無ければ何も作っていない（#2066 PR#2067 レビュー P1）。
+            // ので、成功したときだけ合成パスで代える（従来と同じ。合成パスはフラット ID の FS
+            // では `exists` で解決できない——`resolve_existing` の doc——が、複製の Undo は
+            // ごみ箱送りなのでローカル限定で、クラウドの記録は履歴の順序を守る印にしかならない）。
+            // 中止・失敗で器も無ければ何も作っていない（#2066 PR#2067 レビュー P1）。
             let made = ctx.reproduced.first().cloned().or_else(|| {
                 res.is_ok()
                     .then(|| crate::domain::fs_boundary_path::join_child(parent, new_name))
