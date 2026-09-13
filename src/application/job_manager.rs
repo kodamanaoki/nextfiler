@@ -230,6 +230,19 @@ impl TransferReport {
     }
 }
 
+/// 実績 1 件の出所 FS（#2073）。`Arc<dyn FileSystem>` は `Debug` を持たないので、
+/// `TransferSource` と同じくポインタで表す（グループ分けの検証でどの FS だったかを追えるようにする）。
+#[derive(Clone)]
+pub struct SourceFs(pub Arc<dyn FileSystem>);
+
+impl std::fmt::Debug for SourceFs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("SourceFs")
+            .field(&Arc::as_ptr(&self.0).cast::<()>())
+            .finish()
+    }
+}
+
 /// copy/move 完了時に UI（Undo 基盤 #560）へ運ぶ「実際に作られた宛先」情報。
 ///
 /// `items` はトップレベル項目の `(src, dest)` 対。`clean` は全項目が完全コピーされ、かつ
@@ -299,6 +312,20 @@ pub struct TransferUndoInfo {
         std::path::PathBuf,
         crate::domain::file_system::DescendedPlacement,
     >,
+    /// [`items`](Self::items) の各項目の**出所 FS**（#2073）。`items` と**同順・同数**。
+    ///
+    /// 出所の境界パスは FS を持たないので、横断集約一覧（`tag://{id}` / `pinned://`）で
+    /// **別の接続先の同じパス**（`sftp://host-a/home/a.txt` と `sftp://host-b/home/a.txt` は
+    /// どちらも `/home/a.txt`）を同時に扱うと、パスだけでは項目を区別できない。ジョブは出所 FS
+    /// ごとに束ねて処理している（`group_transfer_items`）ので、そのグループの FS をここへ写す。
+    ///
+    /// **読むのはタグ追従（`TagFollowPlan::resolve`）だけ。** Undo 基盤は複数 FS の転送を
+    /// `Opaque` に倒す（`PendingTransfer::src_fs == None`）ので、`items` の突き合わせは単一 FS
+    /// ＝境界パスが一意のときしか走らない。転送（copy / move）と複製だけが埋め、他の操作は空。
+    pub item_src_fs: Vec<SourceFs>,
+    /// [`deleted_paths`](Self::deleted_paths) の各項目の出所 FS（#2073）。`deleted_paths` と
+    /// **同順・同数**。理由と読み手は [`item_src_fs`](Self::item_src_fs) と同じ。削除ジョブだけが埋める。
+    pub deleted_src_fs: Vec<SourceFs>,
     /// **消えたと確かに言えるトップレベル項目**（#1764）。削除ジョブだけが埋める。
     ///
     /// [`changed_any`](Self::changed_any) が「何かは失われた」までしか言わないのに対し、

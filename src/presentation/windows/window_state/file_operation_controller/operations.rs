@@ -2860,7 +2860,12 @@ impl FileOperationController {
                     .iter()
                     .zip(&sources)
                     .map(|((item_path, name, _, _), src)| {
-                        (item_path.as_path(), name.as_str(), src.path.clone())
+                        (
+                            item_path.as_path(),
+                            name.as_str(),
+                            &src.fs,
+                            src.path.clone(),
+                        )
                     }),
             )
         } else {
@@ -3110,10 +3115,13 @@ impl FileOperationController {
         // パスで落ちていない）。この表に直接載るのは選択フォルダー（親）だけだが、引き上げで
         // 展開された子は `DescendedPlacement::top_src` から親のキーへ結び付けて追従する
         // （`tag_follow::descended_source_key`）。ここで親のキーを落とすと子も追従しなくなる。
+        // 表の鍵は `(出所 FS, 境界パス)`（#2073）なので、ジョブへ渡す項目列の FS をそのまま添える。
         let src_listing = Self::selection_listing_for(state, FocusedPane::ListView);
-        let tag_keys = crate::application::tag_follow::source_keys(
+        let tag_keys = crate::application::tag_follow::source_keys_of(
             Some(&src_listing),
-            sources.iter().map(|s| (s.path.as_path(), s.name.as_str())),
+            sources
+                .iter()
+                .map(|s| (&s.fs, s.path.as_path(), s.name.as_str())),
         );
         let policy = super::transfer_policy(state);
         Self::submit_transfer_with_policy(
@@ -4106,11 +4114,11 @@ impl FileOperationController {
         // 投入されていないのに `true` を返すと、ドラッグ元には「コピーが成立した」と伝わる。
         // 外部ソースは全項目がローカル物理パス（`CF_HDROP`）。一覧を経由しないので、
         // 項目パス自身をロケーションとして読ませる。**`plan.sources` を move する前に組む。**
-        let tag_keys = crate::application::tag_follow::source_keys(
+        let tag_keys = crate::application::tag_follow::source_keys_of(
             None,
             plan.sources
                 .iter()
-                .map(|s| (s.path.as_path(), s.name.as_str())),
+                .map(|s| (&s.fs, s.path.as_path(), s.name.as_str())),
         );
         let submitted = Self::submit_confirmed_transfer(
             state,
@@ -4347,7 +4355,7 @@ impl FileOperationController {
             state,
             items
                 .iter()
-                .map(|(p, n)| (p.as_path(), n.as_str(), p.clone())),
+                .map(|(p, n)| (p.as_path(), n.as_str(), &src_fs, p.clone())),
         );
         state
             .ui
@@ -4626,13 +4634,16 @@ impl FileOperationController {
         let top_level = paths.len();
         let src_fs = state.services.file_system.clone();
         // `CF_HDROP` はローカル物理パス。一覧を経由しないので項目パス自身がロケーション。
-        // **`paths` / `names` を move する前に組む。**
-        let tag_keys = crate::application::tag_follow::source_keys(
-            None,
-            paths
-                .iter()
-                .map(|p| p.as_path())
-                .zip(names.iter().map(|n| n.as_str())),
+        // 出所は単一 FS（#2073）。**`paths` / `names` を move する前に組む。**
+        let tag_keys = crate::application::tag_follow::TagSourceKeys::single_fs(
+            src_fs.clone(),
+            crate::application::tag_follow::source_keys(
+                None,
+                paths
+                    .iter()
+                    .map(|p| p.as_path())
+                    .zip(names.iter().map(|n| n.as_str())),
+            ),
         );
 
         // 完了申告の控えは**合流点へ預ける**（#1957）。操作前の確認（#1484）が要るときは
@@ -4729,15 +4740,18 @@ impl FileOperationController {
             })
             .collect();
         let src_fs = state.services.file_system.clone();
-        // 実体化済みの一時ファイル＝ローカル物理パス。一覧を経由しない。
+        // 実体化済みの一時ファイル＝ローカル物理パス。一覧を経由しない。出所は単一 FS（#2073）。
         // **`group.paths` / `names` を move する前に組む。**
-        let tag_keys = crate::application::tag_follow::source_keys(
-            None,
-            group
-                .paths
-                .iter()
-                .map(|p| p.as_path())
-                .zip(names.iter().map(|n| n.as_str())),
+        let tag_keys = crate::application::tag_follow::TagSourceKeys::single_fs(
+            src_fs.clone(),
+            crate::application::tag_follow::source_keys(
+                None,
+                group
+                    .paths
+                    .iter()
+                    .map(|p| p.as_path())
+                    .zip(names.iter().map(|n| n.as_str())),
+            ),
         );
         // 実体化物のコピー。元は一時ディレクトリなので move にはせず（元削除は temp 掃除が担う）、
         // Undo の戻し先（move 用）も持たない。
@@ -5368,18 +5382,19 @@ impl FileOperationController {
             return;
         }
         let active_index = state.ui.pane_manager.active_pane_index();
+        let active_fs = state.ui.pane_manager.panes[active_index].get_current_fs();
         let tag_keys = TagController::transfer_tag_keys(
             state,
             items
                 .iter()
-                .map(|(p, n)| (p.as_path(), n.as_str(), p.clone())),
+                .map(|(p, n)| (p.as_path(), n.as_str(), &active_fs, p.clone())),
         );
         Self::post_modal(
             window,
             ModalDialogKind::TransferToRegisteredFolder {
                 is_move,
                 active_index,
-                active_fs: state.ui.pane_manager.panes[active_index].get_current_fs(),
+                active_fs,
                 items,
                 tag_keys,
             },
@@ -5632,9 +5647,14 @@ impl FileOperationController {
 
     /// 複製のタグ追従計画（#1319）。複製元と複製先は同じフォルダーなので、宛先も出所も
     /// 投入元ペインの現在地。
+    ///
+    /// `fs` は**ジョブへ渡すのと同じ** FS（#2073）。実績（`TransferUndoInfo::item_src_fs`）は
+    /// `DuplicateJob::fs` で返るので、表の鍵もそれと同じ値から組む——ペインから引き直すと、
+    /// 同じ材料から 2 度導く形になる。
     fn duplicate_tag_follow(
         state: &WindowState,
         pane_index: usize,
+        fs: &std::sync::Arc<dyn crate::domain::FileSystem>,
         items: &[crate::application::job_manager::DuplicateItem],
     ) -> Option<crate::application::tag_follow::TagFollowPlan> {
         let store = state.ui.tags.store()?;
@@ -5650,11 +5670,14 @@ impl FileOperationController {
         Some(crate::application::tag_follow::TagFollowPlan::Transfer {
             is_move: false,
             dest_dir: listing.clone(),
-            sources: crate::application::tag_follow::source_keys(
-                Some(listing),
-                items
-                    .iter()
-                    .map(|i| (i.source.as_path(), i.display_name.as_str())),
+            sources: crate::application::tag_follow::TagSourceKeys::single_fs(
+                fs.clone(),
+                crate::application::tag_follow::source_keys(
+                    Some(listing),
+                    items
+                        .iter()
+                        .map(|i| (i.source.as_path(), i.display_name.as_str())),
+                ),
             ),
             rel_dirs: std::collections::HashMap::new(),
         })
@@ -5821,7 +5844,7 @@ impl FileOperationController {
         // 変わらないが、投入元ペインが移動した時点で `NavigationController` が
         // `in_flight_duplicate_name` を捨てて解決ジョブをキャンセルするので、冒頭の `job_id`
         // 照合を通った時点で「投入時と同じ場所」が確定している。
-        let follow = Self::duplicate_tag_follow(state, pane_index, &items);
+        let follow = Self::duplicate_tag_follow(state, pane_index, &fs, &items);
         // 複製はコピーなので、アクセス権の調整もコピー側の設定に従う（#1583）。フォルダーの
         // 更新日時（#1486）は複製には効かない——複製は `duplicate_item` という別経路で、
         // Issue のスコープも「コピー / 移動」。
@@ -6446,9 +6469,11 @@ impl FileOperationController {
         let undo_src_dir = Self::selection_src_parent_for(state, FocusedPane::ListView);
         // 一覧の行は書庫内部パスで落ちていないので listing から組める。
         let src_listing = Self::selection_listing_for(state, FocusedPane::ListView);
-        let tag_keys = crate::application::tag_follow::source_keys(
+        let tag_keys = crate::application::tag_follow::source_keys_of(
             Some(&src_listing),
-            sources.iter().map(|s| (s.path.as_path(), s.name.as_str())),
+            sources
+                .iter()
+                .map(|s| (&s.fs, s.path.as_path(), s.name.as_str())),
         );
         Self::submit_transfer(
             state,
@@ -9807,8 +9832,10 @@ mod tests {
             // 転送は「戻せない形で失う」操作ではない（#1757）。
             changed_any: false,
             deleted_paths: Vec::new(),
+            deleted_src_fs: Vec::new(),
             acl_snapshots: Vec::new(),
             descended_placements: std::collections::HashMap::new(),
+            item_src_fs: Vec::new(),
         }
     }
 
@@ -10188,8 +10215,10 @@ mod tests {
             move_source_retained: false,
             changed_any: false,
             deleted_paths: Vec::new(),
+            deleted_src_fs: Vec::new(),
             acl_snapshots: Vec::new(),
             descended_placements: std::collections::HashMap::new(),
+            item_src_fs: Vec::new(),
         }
     }
 
@@ -10220,6 +10249,13 @@ mod tests {
             vec!["a.txt".to_string()],
             &src_fs,
         );
+        let tag_keys = crate::application::tag_follow::TagSourceKeys::single_fs(
+            src_fs.clone(),
+            crate::application::tag_follow::source_keys(
+                Some(&VirtualPath::from_string(r"C:\src")),
+                [(Path::new(r"C:\src\a.txt"), "a.txt")],
+            ),
+        );
         let job = FileOperationController::submit_transfer(
             &mut state,
             true,
@@ -10228,10 +10264,7 @@ mod tests {
             dest_fs,
             HWND(std::ptr::null_mut()),
             Some(PathBuf::from(r"C:\src")),
-            crate::application::tag_follow::source_keys(
-                Some(&VirtualPath::from_string(r"C:\src")),
-                [(Path::new(r"C:\src\a.txt"), "a.txt")],
-            ),
+            tag_keys,
             PasteFollowUp::default(),
         )
         .expect("ジョブが採番される");
@@ -10241,7 +10274,11 @@ mod tests {
             job,
             crate::application::job_manager::file_op::MOVE_ITEMS,
             true,
-            Some(transfer_outcome(r"C:\src\a.txt", r"D:\dst\a.txt")),
+            Some(crate::application::job_manager::TransferUndoInfo {
+                // 出所 FS（#2073）。`tag_keys` の表を組んだのと同じ FS でなければ突き合わない。
+                item_src_fs: vec![crate::application::job_manager::SourceFs(src_fs.clone())],
+                ..transfer_outcome(r"C:\src\a.txt", r"D:\dst\a.txt")
+            }),
         );
         assert!(store.tags_for(&src_key).is_empty(), "出所からは外れる");
         assert_eq!(store.tags_for(&dest_key).len(), 1, "宛先へ付く");
@@ -10286,6 +10323,13 @@ mod tests {
             vec!["a.txt".to_string()],
             &fs,
         );
+        let tag_keys = crate::application::tag_follow::TagSourceKeys::single_fs(
+            fs.clone(),
+            crate::application::tag_follow::source_keys(
+                Some(&VirtualPath::from_string(r"C:\src")),
+                [(Path::new(r"C:\src\a.txt"), "a.txt")],
+            ),
+        );
         let job = FileOperationController::submit_transfer(
             &mut state,
             true,
@@ -10294,10 +10338,7 @@ mod tests {
             fs,
             HWND(std::ptr::null_mut()),
             Some(PathBuf::from(r"C:\src")),
-            crate::application::tag_follow::source_keys(
-                Some(&VirtualPath::from_string(r"C:\src")),
-                [(Path::new(r"C:\src\a.txt"), "a.txt")],
-            ),
+            tag_keys,
             PasteFollowUp::default(),
         )
         .expect("ジョブが採番される");
@@ -10337,9 +10378,12 @@ mod tests {
                     vec!["a.txt".to_string()],
                     &fs,
                 ),
-                crate::application::tag_follow::source_keys(
-                    Some(&VirtualPath::from_string(r"C:\")),
-                    [(Path::new(r"C:\a.txt"), "a.txt")],
+                crate::application::tag_follow::TagSourceKeys::single_fs(
+                    fs.clone(),
+                    crate::application::tag_follow::source_keys(
+                        Some(&VirtualPath::from_string(r"C:\")),
+                        [(Path::new(r"C:\a.txt"), "a.txt")],
+                    ),
                 ),
                 HWND(std::ptr::null_mut()),
                 permanent,
@@ -10471,7 +10515,7 @@ mod tests {
             assert_eq!(sources.len(), 1, "{why}");
             assert_eq!(sources[0].path, PathBuf::from("abc123"), "{why}");
             assert_eq!(
-                tag_keys.get(Path::new("abc123")),
+                tag_keys.get(sources[0].fs.as_ref(), Path::new("abc123")),
                 Some(&expected_key),
                 "{why}"
             );
@@ -10495,7 +10539,7 @@ mod tests {
             None,
         );
         let gd: Arc<dyn crate::domain::FileSystem> = Arc::new(MockFileSystem::new(vec![]));
-        state.services.cloud_fs.set_google_drive(Some(gd));
+        state.services.cloud_fs.set_google_drive(Some(gd.clone()));
         let gd_key = VirtualPath::from_string("gdrive://abc123").to_canonical_url();
         let store = stand_up_tag_store(&mut state, &gd_key);
         let _rx = attach_listing_job_manager(&mut state);
@@ -10525,6 +10569,8 @@ mod tests {
             true,
             Some(crate::application::job_manager::TransferUndoInfo {
                 items: vec![(PathBuf::from("abc123"), PathBuf::from(r"C:\報告書"))],
+                // 出所 FS（#2073）。`transfer_tag_keys` が組んだ表も同じ `gd` を鍵にしている。
+                item_src_fs: vec![crate::application::job_manager::SourceFs(gd.clone())],
                 ..transfer_outcome("abc123", r"C:\報告書")
             }),
         );
@@ -10593,6 +10639,233 @@ mod tests {
         );
     }
 
+    /// 横断集約一覧で**別の接続先の同じ境界パス**（`sftp://host-a/home/a.txt` と
+    /// `sftp://host-b/home/a.txt` はどちらも `/home/a.txt`）を同時に移動しても、それぞれの
+    /// タグがそれぞれの宛先へ付く（#2073）。片方だけを残す・両方落とす・パスだけで引く実装
+    /// では、宛先の一方にタグが付かない・両方に付く・逆に付くのいずれかで崩れる。
+    #[test]
+    fn a_move_of_two_hosts_with_the_same_boundary_path_follows_each_tag() {
+        use crate::application::tag_manager::TagManager;
+        use crate::domain::tag::{TagColor, TagStore};
+        use crate::presentation::itemviews::tag_badges::TagState;
+        use crate::presentation::windows::window_state::pane_test_support::attach_listing_job_manager;
+        use crate::tests::mocks::MockFileSystem;
+        use std::sync::Arc;
+
+        let local = Arc::new(MockFileSystem::new(vec![]));
+        let (mut state, dialogs) = cross_fs_source_state_observing_dialogs(
+            local,
+            VirtualPath::from_string("tag://t1"),
+            &["sftp://host-a/home/a.txt", "sftp://host-b/home/a.txt"],
+            None,
+        );
+
+        // 別インスタンスの SFTP FS を別ホストへ据える（同じ境界パスでも区別できることの前提）。
+        let fs_a: Arc<dyn crate::domain::FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        let fs_b: Arc<dyn crate::domain::FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        state.ui.pane_manager.panes[1]
+            .sftp_connections
+            .inject_for_test("host-a", 22, fs_a.clone());
+        state.ui.pane_manager.panes[1]
+            .sftp_connections
+            .inject_for_test("host-b", 22, fs_b.clone());
+
+        let key_a = VirtualPath::from_string("sftp://host-a/home/a.txt").to_canonical_url();
+        let key_b = VirtualPath::from_string("sftp://host-b/home/a.txt").to_canonical_url();
+        let store = Arc::new(TagManager::new());
+        let tag_a = store.create("tag-a", TagColor::Red).id;
+        let tag_b = store.create("tag-b", TagColor::Blue).id;
+        store.assign(&key_a, &tag_a);
+        store.assign(&key_b, &tag_b);
+        state.ui.tags = TagState::new(store.clone());
+        let _rx = attach_listing_job_manager(&mut state);
+
+        FileOperationController::handle_transfer_paths(
+            &mut state,
+            HWND::default(),
+            true,
+            TransferPlacement::Flat,
+        );
+        assert!(
+            dialogs.error_calls.lock().unwrap().is_empty(),
+            "門番に弾かれず投入されること"
+        );
+
+        let job = *state
+            .ui
+            .undo
+            .tag_follow
+            .keys()
+            .next()
+            .expect("キー表が空でなければ計画が登録される");
+        // 順を入れ替えた検証のために、消費される前に計画を控えておく。
+        let plan = state
+            .ui
+            .undo
+            .tag_follow
+            .get(&job)
+            .cloned()
+            .expect("直前に確認した計画");
+
+        UndoController::handle_completion(
+            &mut state,
+            job,
+            crate::application::job_manager::file_op::MOVE_ITEMS,
+            true,
+            Some(crate::application::job_manager::TransferUndoInfo {
+                items: vec![
+                    (PathBuf::from("/home/a.txt"), PathBuf::from(r"C:\a.txt")),
+                    (PathBuf::from("/home/a.txt"), PathBuf::from(r"C:\a (2).txt")),
+                ],
+                item_src_fs: vec![
+                    crate::application::job_manager::SourceFs(fs_a.clone()),
+                    crate::application::job_manager::SourceFs(fs_b.clone()),
+                ],
+                ..transfer_outcome("/home/a.txt", r"C:\a.txt")
+            }),
+        );
+
+        assert_eq!(
+            store
+                .tags_for(&VirtualPath::from_string(r"C:\a.txt").to_canonical_url())
+                .into_iter()
+                .map(|t| t.id)
+                .collect::<Vec<_>>(),
+            vec![tag_a.clone()],
+            "host-a の宛先には host-a のタグだけ付く"
+        );
+        assert_eq!(
+            store
+                .tags_for(&VirtualPath::from_string(r"C:\a (2).txt").to_canonical_url())
+                .into_iter()
+                .map(|t| t.id)
+                .collect::<Vec<_>>(),
+            vec![tag_b.clone()],
+            "host-b の宛先には host-b のタグだけ付く"
+        );
+        assert!(store.tags_for(&key_a).is_empty(), "host-a の出所は空になる");
+        assert!(store.tags_for(&key_b).is_empty(), "host-b の出所は空になる");
+
+        // 出所 FS の順を入れ替えても、表が FS で引けていれば A/B が入れ替わって付く
+        // （表がパスだけで引いていれば、この入れ替えでは何も変わらないはず）。
+        let store2 = Arc::new(TagManager::new());
+        let tag_a2 = store2.create("tag-a", TagColor::Red).id;
+        let tag_b2 = store2.create("tag-b", TagColor::Blue).id;
+        store2.assign(&key_a, &tag_a2);
+        store2.assign(&key_b, &tag_b2);
+        let changes = plan.resolve(
+            &store2,
+            true,
+            Some(&crate::application::job_manager::TransferUndoInfo {
+                items: vec![
+                    (PathBuf::from("/home/a.txt"), PathBuf::from(r"C:\a.txt")),
+                    (PathBuf::from("/home/a.txt"), PathBuf::from(r"C:\a (2).txt")),
+                ],
+                item_src_fs: vec![
+                    crate::application::job_manager::SourceFs(fs_b.clone()),
+                    crate::application::job_manager::SourceFs(fs_a.clone()),
+                ],
+                ..transfer_outcome("/home/a.txt", r"C:\a.txt")
+            }),
+        );
+        crate::application::tag_follow::apply_all(&store2, &changes);
+        assert_eq!(
+            store2
+                .tags_for(&VirtualPath::from_string(r"C:\a.txt").to_canonical_url())
+                .into_iter()
+                .map(|t| t.id)
+                .collect::<Vec<_>>(),
+            vec![tag_b2.clone()],
+            "FS の順を入れ替えると宛先の付き方も入れ替わる（表が FS で引けている証拠）"
+        );
+        assert_eq!(
+            store2
+                .tags_for(&VirtualPath::from_string(r"C:\a (2).txt").to_canonical_url())
+                .into_iter()
+                .map(|t| t.id)
+                .collect::<Vec<_>>(),
+            vec![tag_a2.clone()],
+            "入れ替え後は逆側の宛先へ付く"
+        );
+    }
+
+    /// 横断集約一覧で**別の接続先の同じ境界パス**を同時に恒久削除し、部分失敗（host-b だけ
+    /// 消えた）なら host-b の付与だけを忘れる（#2073）。パスだけで引く実装では、host-a の
+    /// 付与まで巻き添えで消えるか、host-b が残ってしまう。
+    #[test]
+    fn a_permanent_delete_of_two_hosts_with_the_same_boundary_path_forgets_only_what_was_deleted() {
+        use crate::application::tag_manager::TagManager;
+        use crate::domain::tag::{TagColor, TagStore};
+        use crate::presentation::itemviews::tag_badges::TagState;
+        use crate::presentation::windows::window_state::pane_test_support::attach_listing_job_manager;
+        use crate::tests::mocks::MockFileSystem;
+        use std::sync::Arc;
+
+        let local = Arc::new(MockFileSystem::new(vec![]));
+        let (mut state, dialogs) = cross_fs_source_state_observing_dialogs(
+            local,
+            VirtualPath::from_string("tag://t1"),
+            &["sftp://host-a/home/a.txt", "sftp://host-b/home/a.txt"],
+            None,
+        );
+
+        let fs_a: Arc<dyn crate::domain::FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        let fs_b: Arc<dyn crate::domain::FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        state.ui.pane_manager.panes[1]
+            .sftp_connections
+            .inject_for_test("host-a", 22, fs_a.clone());
+        state.ui.pane_manager.panes[1]
+            .sftp_connections
+            .inject_for_test("host-b", 22, fs_b.clone());
+
+        let key_a = VirtualPath::from_string("sftp://host-a/home/a.txt").to_canonical_url();
+        let key_b = VirtualPath::from_string("sftp://host-b/home/a.txt").to_canonical_url();
+        let store = Arc::new(TagManager::new());
+        let tag_a = store.create("tag-a", TagColor::Red).id;
+        let tag_b = store.create("tag-b", TagColor::Blue).id;
+        store.assign(&key_a, &tag_a);
+        store.assign(&key_b, &tag_b);
+        state.ui.tags = TagState::new(store.clone());
+        let _rx = attach_listing_job_manager(&mut state);
+        dialogs.push_delete_confirm_result(true);
+
+        with_modal_pump(&mut state, |s, w| {
+            FileOperationController::handle_delete_paths_permanently(s, w)
+        });
+
+        let job = *state
+            .ui
+            .undo
+            .tag_follow
+            .keys()
+            .next()
+            .expect("キー表が空でなければ Forget 計画が登録される");
+
+        // host-b だけ消え、host-a は失敗した（部分失敗）。
+        UndoController::handle_completion(
+            &mut state,
+            job,
+            crate::application::job_manager::file_op::DELETE_ITEMS,
+            false,
+            Some(crate::application::job_manager::TransferUndoInfo {
+                deleted_paths: vec![PathBuf::from("/home/a.txt")],
+                deleted_src_fs: vec![crate::application::job_manager::SourceFs(fs_b.clone())],
+                ..transfer_outcome("/home/a.txt", "/home/a.txt")
+            }),
+        );
+
+        assert!(store.tags_for(&key_b).is_empty(), "host-b だけ忘れる");
+        assert_eq!(
+            store
+                .tags_for(&key_a)
+                .into_iter()
+                .map(|t| t.id)
+                .collect::<Vec<_>>(),
+            vec![tag_a.clone()],
+            "host-a の付与は残る"
+        );
+    }
+
     /// [`TagController::transfer_tag_keys`] は横断集約一覧の行・ツリーのノードのどちらでも
     /// 出所の**スキームを保ったまま**キーを組む（#2069）。境界形（`/home/alice/a.txt`）から
     /// 導き直すと、ローカルとして解釈され `file:///…` へ流れる。
@@ -10618,14 +10891,16 @@ mod tests {
             let expected_key = VirtualPath::from_string(sftp_row).to_canonical_url();
             assert!(!expected_key.starts_with("file://"));
 
+            let fs: Arc<dyn crate::domain::FileSystem> = Arc::new(MockFileSystem::new(vec![]));
             let entries = [(
                 Path::new(sftp_row),
                 "pin0",
+                &fs,
                 PathBuf::from("/home/alice/a.txt"),
             )];
             let table = TagController::transfer_tag_keys(&state, entries);
             assert_eq!(
-                table.get(Path::new("/home/alice/a.txt")),
+                table.get(fs.as_ref(), Path::new("/home/alice/a.txt")),
                 Some(&expected_key),
                 "一覧の SFTP 行"
             );
@@ -10663,26 +10938,26 @@ mod tests {
             .expect("SFTP のロケーションはキーを導ける");
             assert!(!expected_key.starts_with("file://"));
 
+            let fs: Arc<dyn crate::domain::FileSystem> = Arc::new(MockFileSystem::new(vec![]));
             let entries = [(
                 Path::new("/home/alice"),
                 "alice",
+                &fs,
                 PathBuf::from("/home/alice"),
             )];
             let table = TagController::transfer_tag_keys(&state, entries);
             assert_eq!(
-                table.get(Path::new("/home/alice")),
+                table.get(fs.as_ref(), Path::new("/home/alice")),
                 Some(&expected_key),
                 "ツリーの SFTP ノード"
             );
         }
     }
 
-    /// 横断集約一覧で**別の接続先の同じ境界パス**を同時に選ぶと、表の鍵（境界パス）でも完了実績
-    /// （FS を持たない境界パス）でも区別できないので、**衝突した項目はどちらも追従しない**
-    /// （PR#2071 レビュー）。片方を残すと移動ではその項目のタグが両方の宛先へ付き、恒久削除では
-    /// もう片方の付与が残る。衝突しない項目と、同じ項目が 2 度並んだだけの重複は従来どおり載る。
+    /// 横断集約一覧で**別の接続先の同じ境界パス**を同時に選んでも、鍵が `(出所 FS, 境界パス)`
+    /// の対になったので、どちらも表に残り、それぞれ自分の FS で引ける（#2073）。
     #[test]
-    fn transfer_tag_keys_drop_items_whose_boundary_path_collides_across_filesystems() {
+    fn transfer_tag_keys_keep_both_keys_when_boundary_paths_collide_across_filesystems() {
         use crate::tests::mocks::MockFileSystem;
         use std::sync::Arc;
 
@@ -10698,24 +10973,54 @@ mod tests {
         );
         stand_up_tag_store(&mut state, "unused");
 
+        // 別インスタンスの FS（同じ境界パスでも区別できることの前提）。
+        let fs_a: Arc<dyn crate::domain::FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        let fs_b: Arc<dyn crate::domain::FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+
         let entries = [
-            (Path::new(host_a), "pin0", PathBuf::from("/home/a.txt")),
-            (Path::new(host_b), "pin1", PathBuf::from("/home/a.txt")),
-            (Path::new(other), "pin2", PathBuf::from("/home/b.txt")),
-            // 同じ項目が 2 度並んでも衝突ではない（キーが一致する）。
-            (Path::new(other), "pin2", PathBuf::from("/home/b.txt")),
+            (
+                Path::new(host_a),
+                "pin0",
+                &fs_a,
+                PathBuf::from("/home/a.txt"),
+            ),
+            (
+                Path::new(host_b),
+                "pin1",
+                &fs_b,
+                PathBuf::from("/home/a.txt"),
+            ),
+            (
+                Path::new(other),
+                "pin2",
+                &fs_a,
+                PathBuf::from("/home/b.txt"),
+            ),
+            // 同じ項目が 2 度並んでも問題ない（同じ FS・同じキーへ上書きするだけ）。
+            (
+                Path::new(other),
+                "pin2",
+                &fs_a,
+                PathBuf::from("/home/b.txt"),
+            ),
         ];
         let table = TagController::transfer_tag_keys(&state, entries);
-        assert!(
-            !table.contains_key(Path::new("/home/a.txt")),
-            "別ホストの同じ境界パスはどちらのキーも載せない（片方を残すと取り違える）: {table:?}"
+        assert_eq!(
+            table.get(fs_a.as_ref(), Path::new("/home/a.txt")),
+            Some(&VirtualPath::from_string(host_a).to_canonical_url()),
+            "host-a の境界パスは host-a の FS で引ける"
         );
         assert_eq!(
-            table.get(Path::new("/home/b.txt")),
-            Some(&VirtualPath::from_string(other).to_canonical_url()),
-            "衝突しない項目は載る"
+            table.get(fs_b.as_ref(), Path::new("/home/a.txt")),
+            Some(&VirtualPath::from_string(host_b).to_canonical_url()),
+            "host-b の同じ境界パスは host-b の FS で引ける"
         );
-        assert_eq!(table.len(), 1);
+        assert_eq!(
+            table.get(fs_a.as_ref(), Path::new("/home/b.txt")),
+            Some(&VirtualPath::from_string(other).to_canonical_url()),
+            "衝突しない項目も引ける"
+        );
+        assert_eq!(table.len(), 3);
     }
 
     /// タグを使っていない（ストアが無い／定義はあっても付与が無い）ときは、導出コストを
@@ -10728,10 +11033,12 @@ mod tests {
         use std::sync::Arc;
 
         let sftp_row = "sftp://host/home/alice/a.txt";
+        let fs: Arc<dyn crate::domain::FileSystem> = Arc::new(MockFileSystem::new(vec![]));
         let entries = || {
             [(
                 Path::new(sftp_row),
                 "pin0",
+                &fs,
                 PathBuf::from("/home/alice/a.txt"),
             )]
         };

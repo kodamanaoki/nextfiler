@@ -1362,3 +1362,141 @@ fn a_single_fs_delete_stays_reversible() {
     let undo = undo.expect("transfer_undo は載る");
     assert!(undo.clean, "単一 FS で全件捕捉できたなら可逆");
 }
+
+// -------------------------------------------------------------------------
+// #2073: 実績の出所 FS（`item_src_fs` / `deleted_src_fs`）
+// -------------------------------------------------------------------------
+
+/// **同じ境界パスを持つ別インスタンスの出所 FS**から転送した 2 件が、`TransferUndoInfo` の
+/// `item_src_fs` にどちらの FS から来たかを `items` と同順・同数で運ぶこと（#2073）。
+///
+/// 横断集約一覧（`tag://{id}`）では `sftp://host-a/home/a.txt` と `sftp://host-b/home/a.txt`
+/// の境界パスがどちらも `/home/a.txt` になり、パスだけでは項目を区別できない——ここでは同じ
+/// 状況を 2 つの別インスタンスの `MockFileSystem` で再現する。1 件目はネイティブ転送
+/// （`add_native`）、2 件目はストリーミング転送（`add_streaming`）を通すことで、
+/// `TransferUndoAccumulator` の 2 つの合流点のどちらかで FS の列を push し忘れる、または
+/// `items` との対応順を取り違える変異を検出する。
+#[test]
+fn transfer_outcome_carries_the_source_fs_of_each_item() {
+    use crate::application::job_manager::SourceFs;
+    use crate::domain::file_system::is_same_filesystem;
+
+    let p = PathBuf::from("/home/a.txt");
+
+    // fs_a は宛先と同一インスタンス（→ ネイティブ copy_items_partial）。
+    let fs_a_inner = MockFileSystem::new(vec![]).capture_transfer_dests();
+    let fs_a: Arc<dyn FileSystem> = Arc::new(fs_a_inner);
+
+    // fs_b は別インスタンス（→ ストリーミング）。境界パスは fs_a と全く同じ。
+    let fs_b_inner = MockFileSystem::new(vec![]);
+    fs_b_inner.set_read_data(p.clone(), b"from fs_b".to_vec());
+    let fs_b: Arc<dyn FileSystem> = Arc::new(fs_b_inner);
+
+    let items = srcs(vec![
+        (p.clone(), "a.txt".into(), fs_a.clone()),
+        (p.clone(), "a.txt".into(), fs_b.clone()),
+    ]);
+    let job = CopyJob {
+        acl: Default::default(),
+        preserve_dir_timestamps: false,
+        unattended: None,
+        timestamp_tolerance: Default::default(),
+        items,
+        dest: PathBuf::from("C:\\dest"),
+        dest_fs: fs_a.clone(),
+        hwnd: None,
+    };
+
+    let ui = FixedChoiceDelegate(OverwriteChoice::Overwrite);
+    let (res, undo) = run_job_capture(job, &ui);
+    assert!(res.is_ok(), "copy job failed: {:?}", res);
+    let undo = undo.expect("transfer_undo は載る");
+
+    assert_eq!(
+        undo.items.len(),
+        2,
+        "同じ境界パスの 2 件がどちらも実績に載ること"
+    );
+    assert_eq!(
+        undo.item_src_fs.len(),
+        undo.items.len(),
+        "item_src_fs は items と同順・同数であること"
+    );
+    let SourceFs(first) = &undo.item_src_fs[0];
+    let SourceFs(second) = &undo.item_src_fs[1];
+    assert!(
+        is_same_filesystem(first.as_ref(), fs_a.as_ref()),
+        "1 件目（ネイティブ転送グループ）は fs_a から来たこと"
+    );
+    assert!(
+        !is_same_filesystem(first.as_ref(), fs_b.as_ref()),
+        "1 件目を fs_b と取り違えていないこと"
+    );
+    assert!(
+        is_same_filesystem(second.as_ref(), fs_b.as_ref()),
+        "2 件目（ストリーミング転送グループ）は fs_b から来たこと"
+    );
+    assert!(
+        !is_same_filesystem(second.as_ref(), fs_a.as_ref()),
+        "2 件目を fs_a と取り違えていないこと"
+    );
+}
+
+/// **同じ境界パスを持つ別インスタンスの出所 FS**から恒久削除した 2 件が、
+/// `TransferUndoInfo::deleted_src_fs` にどちらの FS から来たかを `deleted_paths` と
+/// 同順・同数で運ぶこと（#2073）。
+///
+/// `DeleteJob::execute` はグループ単位で `deleted_paths.extend(outcome.deleted)` する直前に
+/// `deleted_src_fs` を伸ばす——ここを忘れる、またはグループの順序を取り違えると本テストが落ちる。
+#[test]
+fn delete_outcome_carries_the_source_fs_of_each_deleted_path() {
+    use crate::application::job_manager::SourceFs;
+    use crate::domain::file_system::is_same_filesystem;
+
+    let p = PathBuf::from("/home/a.txt");
+
+    let fs_a: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+    let fs_b: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+
+    let job = DeleteJob {
+        items: srcs(vec![
+            (p.clone(), "a.txt".into(), fs_a.clone()),
+            (p.clone(), "a.txt".into(), fs_b.clone()),
+        ]),
+        hwnd: None,
+        permanent: true,
+    };
+    let ui = FixedChoiceDelegate(OverwriteChoice::Overwrite);
+    let (res, undo) = run_job_capture(job, &ui);
+    assert!(res.is_ok(), "delete job failed: {:?}", res);
+    let undo = undo.expect("transfer_undo は載る");
+
+    assert_eq!(
+        undo.deleted_paths.len(),
+        2,
+        "同じ境界パスの 2 件がどちらも消えた実績に載ること"
+    );
+    assert_eq!(
+        undo.deleted_src_fs.len(),
+        undo.deleted_paths.len(),
+        "deleted_src_fs は deleted_paths と同順・同数であること"
+    );
+    let SourceFs(first) = &undo.deleted_src_fs[0];
+    let SourceFs(second) = &undo.deleted_src_fs[1];
+    assert!(
+        is_same_filesystem(first.as_ref(), fs_a.as_ref()),
+        "1 件目は fs_a から消えたこと"
+    );
+    assert!(
+        !is_same_filesystem(first.as_ref(), fs_b.as_ref()),
+        "1 件目を fs_b と取り違えていないこと"
+    );
+    assert!(
+        is_same_filesystem(second.as_ref(), fs_b.as_ref()),
+        "2 件目は fs_b から消えたこと"
+    );
+    assert!(
+        !is_same_filesystem(second.as_ref(), fs_a.as_ref()),
+        "2 件目を fs_a と取り違えていないこと"
+    );
+}
