@@ -69,6 +69,10 @@ pub struct LayoutState {
     /// 送りだったか**（`view_id`）も控えて、届いた結果を受理してよいか決める（#825 の
     /// `BreadcrumbFlyoutPending` と同じ理由）。
     pub preview_advance: Option<PendingAdvance>,
+    /// 走行中のスライドショー（#2015）。`None` が停止。
+    pub slideshow: Option<super::SlideshowRun>,
+    /// これまでに始めたスライドショーの数。次の走行の識別子（`SlideshowRunId`）の元。
+    pub slideshow_runs: u64,
     /// 全文読み込み（#2002）の結果が届いたら適用し直す文字コード指定。
     ///
     /// `handle_preview_ready` は届いた結果で [`Self::preview_encoding_override`] を無条件に
@@ -91,6 +95,13 @@ pub struct PendingAdvance {
     pub view_id: crate::application::roles_updater::ViewId,
     /// どちら向きの送りだったか。隣を選ぶ向きと、着いた先での着地点の両方を決める。
     pub dir: super::AdvanceDirection,
+    /// 誰が起こした送りか（#2015）。スライドショーの tick が起こした越境は、スライドショーを
+    /// 止めた時点で**まだ待っている列挙ごと**捨てる（[`SlideshowController::stop`]）。捨てないと、
+    /// 親の列挙中に利用者が止めたのに、届いた結果が「停止しました」の後で隣のフォルダーへ連れて
+    /// 行く。利用者が手で起こした越境はスライドショーの停止と無関係なので残す。
+    ///
+    /// [`SlideshowController::stop`]: super::SlideshowController::stop
+    pub origin: super::AdvanceOrigin,
     /// 列挙を投げた親フォルダー。**照合キーであり、行き先を組む基点でもある。**
     ///
     /// `view_id` はタブごとに 1 度採番されるだけで**移動しても変わらない**ので、「同じタブか」
@@ -197,6 +208,8 @@ impl Default for LayoutState {
             preview_request: None,
             preview_pending_encoding: None,
             preview_advance: None,
+            slideshow: None,
+            slideshow_runs: 0,
         }
     }
 }

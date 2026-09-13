@@ -41,6 +41,21 @@ pub enum AdvanceDirection {
     Prev,
 }
 
+/// 誰が送りを起こしたか（#2015）。
+///
+/// 送りの規則はどちらでも同じで、違うのは**越境の待ちの寿命**だけ——スライドショーが起こした
+/// 越境は、スライドショーを止めた時点で待っている列挙ごと捨てる（[`PendingAdvance::origin`]）。
+///
+/// [`PendingAdvance::origin`]: super::layout_state::PendingAdvance::origin
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdvanceOrigin {
+    /// 利用者の操作（コマンド・右クリック・束縛）。
+    User,
+    /// スライドショーの tick。どの走行かを一緒に運ぶ（非同期の完了が届いたとき、その走行が
+    /// まだ走っているかを突き合わせる。前の走行の失敗で今の走行を止めないため）。
+    Slideshow(super::SlideshowRunId),
+}
+
 /// 隣のフォルダーへ越えたあと、カーソルをどちらの端へ置くか（#1408）。
 ///
 /// **「先頭/末尾の行」ではなく「先頭/末尾の**ファイル**」である。** 素直に index 0 へ置くと
@@ -66,6 +81,28 @@ impl AdvanceLanding {
 pub struct PreviewAdvanceController;
 
 impl PreviewAdvanceController {
+    /// 端に達したことを知らせる唯一の出口（#2015）。
+    ///
+    /// スライドショー中は tick のたびに `advance` を叩き続けるので、端で送りを続けられない
+    /// ことをここで止めておかないと、次の tick でまた同じ端へぶつかってトーストが積み上がる
+    /// （3 つの出口それぞれで個別に止めると、非同期の越境失敗（`on_siblings_ready` の 2 か所）
+    /// だけ止め忘れて毎 tick トーストが出続ける、という穴が再発しやすい）。停止できたときは
+    /// スライドショー側のトースト（`toast-preview-slideshow-ended`）だけを出し、通常の
+    /// 「端に達した」トーストは出さない——**1 枚だけ**にするため。
+    fn report_no_more(state: &mut WindowState) {
+        use super::{SlideshowController, StopReason};
+        use crate::presentation::components::toast_notification::ToastOptions;
+
+        if SlideshowController::stop(state, StopReason::Ended) {
+            return;
+        }
+        if let Some(toast) = &mut state.ui.toast_manager {
+            toast.show(ToastOptions::warning(crate::fl!(
+                "toast-preview-advance-no-more"
+            )));
+        }
+    }
+
     /// `preview-next` / `preview-prev` の本体。
     ///
     /// プレビューが非表示のとき（[`PreviewController::is_active`] が false）はカーソルを動かさず
@@ -74,11 +111,17 @@ impl PreviewAdvanceController {
     /// その方向にもうファイル行が無いときは**フォルダーの端**である。設定
     /// [`AppConfig::preview_advance_across_folders`] が on なら隣のフォルダーへ続け
     /// （[`cross_to_sibling`](Self::cross_to_sibling)）、off（既定）ならカーソルを動かさず
-    /// トースト（`toast-preview-advance-no-more`）で返る。
+    /// [`report_no_more`](Self::report_no_more) で返る。
     ///
     /// [`AppConfig::preview_advance_across_folders`]:
     ///     crate::domain::config::AppConfig::preview_advance_across_folders
     pub fn advance(state: &mut WindowState, dir: AdvanceDirection) {
+        Self::advance_from(state, dir, AdvanceOrigin::User);
+    }
+
+    /// [`advance`](Self::advance) の本体。`origin` は越境の待ち（[`PendingAdvance`]）に控える
+    /// だけで、送りの規則そのものは変えない（#2015）。
+    pub fn advance_from(state: &mut WindowState, dir: AdvanceDirection, origin: AdvanceOrigin) {
         use crate::presentation::components::toast_notification::ToastOptions;
 
         if !PreviewController::is_active(state) {
@@ -103,7 +146,7 @@ impl PreviewAdvanceController {
             });
 
         let Some(index) = target else {
-            Self::cross_to_sibling(state, pane_index, dir);
+            Self::cross_to_sibling(state, pane_index, dir, origin);
             return;
         };
 
@@ -136,9 +179,12 @@ impl PreviewAdvanceController {
     /// - 親が無い（ドライブ直下・書庫のルート・疑似ルートそのもの）。
     ///
     /// 既に別の越境を待っているときは投げ直さない（連打で列挙が積み上がらないように）。
-    fn cross_to_sibling(state: &mut WindowState, pane_index: usize, dir: AdvanceDirection) {
-        use crate::presentation::components::toast_notification::ToastOptions;
-
+    fn cross_to_sibling(
+        state: &mut WindowState,
+        pane_index: usize,
+        dir: AdvanceDirection,
+        origin: AdvanceOrigin,
+    ) {
         // 端に達したときだけ読む（選択が動くたびに走る経路ではない）ので `load` でよい。
         let allowed = state
             .services
@@ -151,11 +197,7 @@ impl PreviewAdvanceController {
             .flatten();
 
         let Some((fs, parent, from_folder_name, show_hidden)) = target else {
-            if let Some(toast) = &mut state.ui.toast_manager {
-                toast.show(ToastOptions::warning(crate::fl!(
-                    "toast-preview-advance-no-more"
-                )));
-            }
+            Self::report_no_more(state);
             return;
         };
 
@@ -179,6 +221,7 @@ impl PreviewAdvanceController {
             job_id,
             view_id,
             dir,
+            origin,
             parent,
             from_folder_name,
             generation: state.ui.layout_state.preview_generation,
@@ -224,8 +267,6 @@ impl PreviewAdvanceController {
         job_id: JobId,
         result: Result<Vec<FileItem>, AppError>,
     ) {
-        use crate::presentation::components::toast_notification::ToastOptions;
-
         let Some(pending) = state.ui.layout_state.preview_advance.take() else {
             return;
         };
@@ -288,11 +329,7 @@ impl PreviewAdvanceController {
         let mut items = match result {
             Ok(items) => items,
             Err(_) => {
-                if let Some(toast) = &mut state.ui.toast_manager {
-                    toast.show(ToastOptions::warning(crate::fl!(
-                        "toast-preview-advance-no-more"
-                    )));
-                }
+                Self::report_no_more(state);
                 return;
             }
         };
@@ -306,11 +343,7 @@ impl PreviewAdvanceController {
 
         let Some(sibling) = Self::pick_sibling(&items, &pending.from_folder_name, pending.dir)
         else {
-            if let Some(toast) = &mut state.ui.toast_manager {
-                toast.show(ToastOptions::warning(crate::fl!(
-                    "toast-preview-advance-no-more"
-                )));
-            }
+            Self::report_no_more(state);
             return;
         };
 
@@ -342,6 +375,7 @@ impl PreviewAdvanceController {
         // 完了時に先頭のファイルへカーソルとプレビューが飛ぶ（エラー通知と同時に、頼んで
         // いない場所へ移る）。
         let landing = AdvanceLanding::for_direction(pending.dir);
+        let mut bound = false;
         if let Some(tab) = state
             .ui
             .pane_manager
@@ -351,7 +385,18 @@ impl PreviewAdvanceController {
             && let Some(job) = tab.in_flight_listing
             && Some(job) != before
         {
-            tab.pending_advance_landing = Some(PendingAdvanceLanding { job, landing });
+            tab.pending_advance_landing = Some(PendingAdvanceLanding {
+                job,
+                landing,
+                origin: pending.origin,
+            });
+            bound = true;
+        }
+        // 隣へ**移れなかった**（`navigate_to_path` がエラーを出して帰った）のがスライドショーの
+        // 越境なら、ここで止める（#2015）。続けると次の tick がまた同じ隣へ向かい、間隔ごとに
+        // 同じエラーを出し続ける。エラーはナビゲーション側が既に出しているので無言でよい。
+        if !bound && let AdvanceOrigin::Slideshow(run) = pending.origin {
+            super::SlideshowController::stop_run(state, run, super::StopReason::Silent);
         }
     }
 
@@ -765,6 +810,7 @@ mod tests {
         state.services.config_repository = Some(std::sync::Arc::new(FixedConfigStore(AppConfig {
             preview: Some(PreviewConfig {
                 advance_across_folders: Some(true),
+                ..Default::default()
             }),
             ..Default::default()
         })));
@@ -853,10 +899,77 @@ mod tests {
             job_id,
             view_id,
             dir: AdvanceDirection::Next,
+            origin: AdvanceOrigin::User,
             parent: VirtualPath::from_physical(std::path::PathBuf::from("C:\\work")),
             from_folder_name: "sub".to_string(),
             generation,
         });
+    }
+
+    /// スライドショーの越境で、隣へのナビゲーションが**始まらなかった**ら走行を止めること。
+    ///
+    /// `JobManager` を据えない `state` では `navigate_to_path` がジョブ投入の手前で帰るので、
+    /// `in_flight_listing` が変わらない＝「移れなかった」の形が作れる。**`on_siblings_ready` の
+    /// 末尾の `!bound` の分岐を外すと落ちる**——次の tick がまた同じ隣へ向かい、間隔ごとに同じ
+    /// エラーを出し続ける（PR#2077 レビュー P2）。利用者の越境（`User`）では止めるものが無い。
+    #[test]
+    fn a_crossing_that_cannot_navigate_ends_the_slideshow() {
+        use crate::presentation::windows::window_state::SlideshowRun;
+        use crate::presentation::windows::window_state::pane_test_support::create_test_state_with_fs;
+        use crate::tests::mocks::MockFileSystem;
+
+        let fs = std::sync::Arc::new(MockFileSystem::new(vec![
+            "C:\\",
+            "C:\\work",
+            "C:\\work\\sub",
+            "C:\\work\\tail",
+        ]));
+        let mut state = create_test_state_with_fs(fs);
+        attach_mock_list_view(&mut state);
+        state.ui.layout_state.preview_visible = true;
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .navigator
+            .set_path(VirtualPath::from_physical(std::path::PathBuf::from(
+                "C:\\work\\sub",
+            )))
+            .expect("起点のフォルダーを開けること");
+        let view_id = state.ui.pane_manager.panes[0].active_tab().view_id;
+        let run = crate::presentation::windows::window_state::SlideshowRunId(1);
+        state.ui.layout_state.slideshow = Some(SlideshowRun {
+            id: run,
+            view_id,
+            interval_ms: 1000,
+        });
+        let job_id = JobId::from_raw(8);
+        waiting_for_siblings(&mut state, job_id);
+        state
+            .ui
+            .layout_state
+            .preview_advance
+            .as_mut()
+            .expect("待ちを置いた")
+            .origin = AdvanceOrigin::Slideshow(run);
+        assert!(
+            state.ui.pane_manager.panes[0]
+                .active_tab()
+                .in_flight_listing
+                .is_none(),
+            "前提: 列挙ジョブは投入されない（JobManager が無い）"
+        );
+
+        PreviewAdvanceController::on_siblings_ready(
+            &mut state,
+            HWND::default(),
+            job_id,
+            Ok(vec![sibling_row("sub"), sibling_row("tail")]),
+        );
+
+        assert!(
+            state.ui.layout_state.slideshow.is_none(),
+            "隣へ移れなかったスライドショーは止まること"
+        );
+        assert!(landing(&state).is_none(), "着地点は預けられていないこと");
     }
 
     fn landing(state: &WindowState) -> Option<AdvanceLanding> {

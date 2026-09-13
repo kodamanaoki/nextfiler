@@ -90,6 +90,10 @@ impl PreviewController {
         if now_on {
             Self::ensure_host(state, window);
         } else {
+            // スライドショー（#2015）は**閉じたその場で**止める。次の tick に任せると、間隔が
+            // 長いときに閉じて開き直しただけで元のタイマーが生きたまま勝手に再開する（右クリックの
+            // チェックも走行中のまま）。閉じたのは利用者自身なので無言。
+            super::SlideshowController::stop(state, super::StopReason::Silent);
             Self::cancel_in_flight(state);
             // 生成中に閉じるとジョブは捨てられ、ホストには「読み込み中」が残ったままになる。
             // 閉じているあいだ「何を出しているか」は主張できないので同一性も落とす（#1569）。
@@ -166,6 +170,9 @@ impl PreviewController {
             return;
         }
         state.ui.layout_state.preview_shown = Some(shown);
+        // 出すものが変わった＝スライドショーの間隔をここから数え直す（#2015）。手動送り・矢印・
+        // 越境の着地のどれもここを通る。
+        super::SlideshowController::on_preview_changed(state);
 
         // 複数選択 → ダイジェスト。旧要求は無効化して遅延結果の混入を防ぐ。
         if selected.len() >= 2 {
@@ -541,6 +548,7 @@ impl PreviewController {
                 Some(encoding) => Self::apply_encoding(state, Some(encoding)),
                 None => Self::show_text(state, text),
             }
+            Self::content_shown(state);
             return;
         }
         Self::forget_text_source(state);
@@ -548,6 +556,20 @@ impl PreviewController {
         if let Some(host) = state.ui.ui_components.preview_host.as_mut() {
             host.set_content(content);
         }
+        Self::content_shown(state);
+    }
+
+    /// 届いた内容をホストへ**載せ終えた**あとに呼ぶ（#2015）。スライドショーの間隔をここから
+    /// 数え直す。
+    ///
+    /// `update_for_selection` の合流点で張り直した時点ではまだ「読み込み中」で、クラウドや
+    /// 大きい画像では生成に間隔以上かかる。**受理した時点でもまだ早い**——全文テキストは EDIT へ
+    /// 載せるだけで UI スレッドを数百 ms 使う（#2002: 約 93 ms/MiB）ので、載せる前に張ると
+    /// その時間が間隔から差し引かれる。`show_text` / `set_content` の**後**に置き、載せ終えて
+    /// から数え始める（描画の `WM_PAINT` は `WM_TIMER` より先に配送されるので、次の tick は
+    /// 必ず映った後になる）。
+    fn content_shown(state: &mut WindowState) {
+        super::SlideshowController::on_preview_changed(state);
     }
 
     // ─── 文字コードの手動指定（#1361）─────────────────────────────────────
@@ -633,6 +655,13 @@ impl PreviewController {
         cmd: usize,
         opened_at: crate::application::preview::PreviewTarget,
     ) {
+        // スライドショーの開始 / 停止（#2015）は世代の関門より前。走行中は tick のたびに世代が
+        // 進むので、関門の後ろに置くと右クリックから止められない。開始 / 停止は「いま映している
+        // もの」に依らない。
+        if cmd == menu::IDM_PREVIEW_SLIDESHOW {
+            super::SlideshowController::toggle(state);
+            return;
+        }
         if state.ui.layout_state.preview_generation != opened_at {
             return;
         }
@@ -811,6 +840,7 @@ impl PreviewController {
     /// `WindowState` を触らないので、ポップアップの「開く前」の区間から呼べる（#1725）。
     fn build_image_menu(
         builder: crate::presentation::components::menu_builder::MenuBuilder,
+        slideshow_running: bool,
     ) -> crate::presentation::components::menu_builder::MenuBuilder {
         let image_ops = builder
             .add_item(
@@ -846,20 +876,30 @@ impl PreviewController {
             // プレビューの送り（#1408）。画像を映しているときも、次/前の「ファイル」へ
             // 送れてよい（対象は画像に限らない）。
             .add_separator();
-        Self::build_advance_items(image_ops)
+        Self::build_advance_items(image_ops, slideshow_running)
     }
 
-    /// プレビューの送り（#1408）の 2 項目を積む。
+    /// プレビューの送り（#1408）の 2 項目と、スライドショーの開始/停止（#2015）を積む。
     ///
-    /// **3 つのメニュー（画像／テキスト／それ以外）が同じ 2 項目を出す**ので、並びとラベルを
+    /// **3 つのメニュー（画像／テキスト／それ以外）が同じ項目を出す**ので、並びとラベルを
     /// 1 か所に持つ。片方だけ順序を変えると、同じ右クリックが映しているものによって違う並びに
     /// なる。`WindowState` を触らないので、ポップアップの「開く前」の区間から呼べる（#1725）。
+    ///
+    /// `slideshow_running` はチェック状態の表示専用（値そのものは開く前に `WindowState` から
+    /// 読んで渡す）。
     fn build_advance_items(
         builder: crate::presentation::components::menu_builder::MenuBuilder,
+        slideshow_running: bool,
     ) -> crate::presentation::components::menu_builder::MenuBuilder {
         builder
             .add_item(menu::IDM_PREVIEW_PREV, &crate::fl!("menu-preview-prev"))
             .add_item(menu::IDM_PREVIEW_NEXT, &crate::fl!("menu-preview-next"))
+            .add_check_item(
+                menu::IDM_PREVIEW_SLIDESHOW,
+                &crate::fl!("menu-preview-slideshow"),
+                slideshow_running,
+                true,
+            )
     }
 
     /// 候補の項目を積む。表示位置は**描画先ホストの左上**にする（コマンドパレットやキーからも
@@ -918,6 +958,9 @@ impl PreviewController {
             popup_host::with_state(
                 window,
                 |state| {
+                    // スライドショーのチェック状態（#2015）。ポップアップを開く前の区間で
+                    // 読む（`WindowState` を渡せるのはここまで）。
+                    let slideshow_running = super::SlideshowController::is_running(state);
                     // 画像を映しているなら画像の操作を並べる（#1488）。**開く直前にホストへ
                     // 訊く**——`WM_CONTEXTMENU` から投函されるまでの間に内容が差し替わりうる
                     // ので、押した時点の種別を載せて運ぶと食い違う。
@@ -938,7 +981,7 @@ impl PreviewController {
                                 theme.scale(16),
                             ))
                             .with_style(MenuPopupStyle::from_theme(theme));
-                        let builder = Self::build_image_menu(builder);
+                        let builder = Self::build_image_menu(builder, slideshow_running);
                         let opened_at = state.ui.layout_state.preview_generation;
                         return Some(
                             PopupRequest::new(builder, window, anchor).with_data(opened_at),
@@ -974,7 +1017,7 @@ impl PreviewController {
                                 theme.scale(16),
                             ))
                             .with_style(MenuPopupStyle::from_theme(theme));
-                        let builder = Self::build_advance_items(builder);
+                        let builder = Self::build_advance_items(builder, slideshow_running);
                         let opened_at = state.ui.layout_state.preview_generation;
                         return Some(
                             PopupRequest::new(builder, window, anchor).with_data(opened_at),
@@ -1021,7 +1064,7 @@ impl PreviewController {
                         .add_separator()
                         .add_submenu(encodings, &crate::fl!("menu-preview-encoding"));
                     // プレビューの送り（#1408）。画像側（`build_image_menu`）と同じ 2 項目。
-                    builder = Self::build_advance_items(builder.add_separator());
+                    builder = Self::build_advance_items(builder.add_separator(), slideshow_running);
                     // 開いた時点のプレビューを持ち越す（`apply_preview_menu_choice` 参照）。
                     let opened_at = state.ui.layout_state.preview_generation;
                     Some(PopupRequest::new(builder, window, anchor).with_data(opened_at))
@@ -1545,6 +1588,7 @@ mod tests {
             menu::IDM_PREVIEW_ENCODING,
             menu::ENCODING_CMD_FIRST,
             menu::ENCODING_CMD_FIRST + 1,
+            menu::IDM_PREVIEW_SLIDESHOW,
         ] {
             assert_eq!(
                 PreviewController::image_op_for_command(id),
@@ -1584,6 +1628,39 @@ mod tests {
             focused_index(&state),
             Some(1),
             "IDM_PREVIEW_NEXT がカーソルを次のファイルへ送ること"
+        );
+    }
+
+    // ─── スライドショーの開始/停止（#2015）─────────────────────────────────
+
+    /// スライドショーの開始/停止は世代の関門より前にあるので、開いている間に世代が
+    /// 進んでいても選択が効くこと。
+    ///
+    /// **`apply_preview_menu_choice` の世代チェックの後ろへ置くと落ちる**——走行中は tick の
+    /// たびに世代が進むので、後ろに置くと右クリックから二度と止められなくなる。
+    #[test]
+    fn the_slideshow_menu_choice_survives_a_generation_change() {
+        let mut state = state_with_preview_open();
+        navigate(&mut state, vec![mk_item("first.txt")], "first.txt");
+        selection_changed(&mut state);
+        let opened_at = state.ui.layout_state.preview_generation;
+        // 開いている間に世代が進んだ、を作る。
+        PreviewController::bump_generation(&mut state);
+        assert_ne!(
+            state.ui.layout_state.preview_generation, opened_at,
+            "前提: 世代が進んでいる"
+        );
+
+        PreviewController::apply_preview_menu_choice(
+            &mut state,
+            HWND::default(),
+            menu::IDM_PREVIEW_SLIDESHOW,
+            opened_at,
+        );
+
+        assert!(
+            state.ui.layout_state.slideshow.is_some(),
+            "世代が変わっていても開始/停止は効くこと"
         );
     }
 

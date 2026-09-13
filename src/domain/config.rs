@@ -597,6 +597,22 @@ impl AppConfig {
             .unwrap_or(false)
     }
 
+    /// スライドショー（#2015）の自動送りの間隔（秒）。**未設定は
+    /// [`DEFAULT_SLIDESHOW_INTERVAL_SECS`]**。[`MIN_SLIDESHOW_INTERVAL_SECS`]〜
+    /// [`MAX_SLIDESHOW_INTERVAL_SECS`] へクランプする。
+    ///
+    /// スライドショーの開始のたびに読む（実行中に config を書き換えても、次に開始するまでは
+    /// 反映しない）。
+    pub fn preview_slideshow_interval_secs(&self) -> u32 {
+        let secs = self
+            .preview
+            .as_ref()
+            .and_then(|c| c.slideshow_interval_secs)
+            .unwrap_or(DEFAULT_SLIDESHOW_INTERVAL_SECS)
+            .clamp(MIN_SLIDESHOW_INTERVAL_SECS, MAX_SLIDESHOW_INTERVAL_SECS);
+        secs as u32
+    }
+
     /// コピー / 複製後に宛先のアクセス権へ加える調整（#1583）。**未設定は既定＝現行挙動**。
     ///
     /// 綴りの解釈は [`crate::domain::acl::copy_acl_action`] が 1 か所で持つ。ここも
@@ -2334,7 +2350,14 @@ pub struct NavigationConfig {
     pub blank_double_click_go_up: Option<bool>,
 }
 
-/// プレビューのファイル送り（#1408）。`[preview]` セクション。
+/// [`PreviewConfig::slideshow_interval_secs`] の既定値（秒）。
+pub const DEFAULT_SLIDESHOW_INTERVAL_SECS: i64 = 5;
+/// [`PreviewConfig::slideshow_interval_secs`] の下限（秒）。
+pub const MIN_SLIDESHOW_INTERVAL_SECS: i64 = 1;
+/// [`PreviewConfig::slideshow_interval_secs`] の上限（秒）。
+pub const MAX_SLIDESHOW_INTERVAL_SECS: i64 = 3600;
+
+/// プレビューのファイル送り（#1408）とスライドショー（#2015）。`[preview]` セクション。
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
 pub struct PreviewConfig {
     /// フォルダーの端まで送ったとき、隣のフォルダーへ続けて閲覧するか。
@@ -2344,6 +2367,14 @@ pub struct PreviewConfig {
     /// 現行の操作感を変えずに済むオプトインにしてある。
     #[serde(default)]
     pub advance_across_folders: Option<bool>,
+    /// スライドショーの自動送りの間隔（秒）。`None`/未設定は既定 5 秒。
+    /// [`MIN_SLIDESHOW_INTERVAL_SECS`]〜[`MAX_SLIDESHOW_INTERVAL_SECS`] へクランプする。
+    ///
+    /// 型が `u32` ではなく `i64` なのは [`PaneConfig::inactive_opacity`] と同じ理由——
+    /// 範囲外の値を狭い型にすると、その 1 行で `AppConfig` 全体のデシリアライズが失敗し、
+    /// 設定がまるごと既定へ戻ってしまう。
+    #[serde(default)]
+    pub slideshow_interval_secs: Option<i64>,
 }
 
 /// 操作確認ポリシー（#1484）。`[confirmations]` セクション。
@@ -4548,6 +4579,7 @@ label = "旧ラベル"
         let enabled = AppConfig {
             preview: Some(PreviewConfig {
                 advance_across_folders: Some(true),
+                ..Default::default()
             }),
             ..Default::default()
         };
@@ -4556,6 +4588,7 @@ label = "旧ラベル"
         let disabled = AppConfig {
             preview: Some(PreviewConfig {
                 advance_across_folders: Some(false),
+                ..Default::default()
             }),
             ..Default::default()
         };
@@ -4563,6 +4596,67 @@ label = "旧ラベル"
             .preview
             .and_then(|c| c.advance_across_folders);
         assert_eq!(back, Some(false), "false を明示したキーが落ちないこと");
+    }
+
+    /// スライドショーの間隔（#2015）は未設定なら既定 5 秒。`[preview]` セクション自体が
+    /// 無い旧 config でも同じ（#1289 の規約）。
+    #[test]
+    fn preview_slideshow_interval_defaults_to_five_seconds() {
+        assert_eq!(
+            AppConfig::default().preview_slideshow_interval_secs(),
+            DEFAULT_SLIDESHOW_INTERVAL_SECS as u32
+        );
+
+        let legacy: AppConfig = toml::from_str("version = 1").expect("最小の config を読めない");
+        assert_eq!(
+            legacy.preview_slideshow_interval_secs(),
+            DEFAULT_SLIDESHOW_INTERVAL_SECS as u32
+        );
+    }
+
+    /// 範囲外の値は読み出し時に [`MIN_SLIDESHOW_INTERVAL_SECS`]〜[`MAX_SLIDESHOW_INTERVAL_SECS`]
+    /// へクランプする（`inactive_opacity` と同じ形）。
+    #[test]
+    fn preview_slideshow_interval_is_clamped_into_range() {
+        let zero = AppConfig {
+            preview: Some(PreviewConfig {
+                slideshow_interval_secs: Some(0),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(zero.preview_slideshow_interval_secs(), 1);
+
+        let negative = AppConfig {
+            preview: Some(PreviewConfig {
+                slideshow_interval_secs: Some(-3),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(negative.preview_slideshow_interval_secs(), 1);
+
+        let too_large = AppConfig {
+            preview: Some(PreviewConfig {
+                slideshow_interval_secs: Some(100_000),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(too_large.preview_slideshow_interval_secs(), 3600);
+    }
+
+    /// TOML 往復で明示的な値が保たれる（#2015）。
+    #[test]
+    fn preview_slideshow_interval_survives_a_roundtrip() {
+        let config = AppConfig {
+            preview: Some(PreviewConfig {
+                slideshow_interval_secs: Some(12),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(roundtrip(config).preview_slideshow_interval_secs(), 12);
     }
 
     /// `[columns]` は他のキーを 1 つも書いていない config からでも読める（#1289 の規約）。

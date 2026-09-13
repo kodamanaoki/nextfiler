@@ -13,7 +13,8 @@ use crate::domain::FileSystem;
 use crate::domain::auth::ServiceType;
 use crate::domain::config::ConfigStore;
 use crate::presentation::windows::window_state::{
-    DirWatcherController, NavigationController, RolesController, StatusUiController,
+    DirWatcherController, NavigationController, RolesController, SlideshowController,
+    StatusUiController,
 };
 use crate::presentation::windows::window_state::{LayoutController, SearchController, WindowState};
 use std::sync::Arc;
@@ -475,6 +476,10 @@ impl MainWindow {
                                     &mut *state_ptr,
                                     hwnd,
                                 );
+                            } else if timer_id
+                                == crate::presentation::constants::timer::SLIDESHOW_TIMER_ID
+                            {
+                                SlideshowController::on_tick(&mut *state_ptr);
                             }
                         }
                         LRESULT(0)

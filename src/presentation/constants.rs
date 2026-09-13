@@ -309,6 +309,9 @@ pub mod timer {
     /// できないため、定期的に存在を確認し、消えていれば最寄りの祖先へフォールバックする。
     pub const FOLDER_EXISTENCE_TIMER_ID: usize = 7;
     pub const BOX_TOKEN_REFRESH_TIMER_ID: usize = 8;
+    /// プレビューのスライドショー（#2015）の自動送り。主窓へ張り、
+    /// `SlideshowController::on_tick` が受ける。
+    pub const SLIDESHOW_TIMER_ID: usize = 9;
 }
 
 pub mod shell {
