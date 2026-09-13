@@ -43,6 +43,13 @@ pub struct SftpConnections {
     /// 値を `Arc<dyn FileSystem>` ではなく具象型で持つのは、切断（#1329）でプールの
     /// [`ConnectionFileSystem::disconnect`] を呼ぶため。型消去は取り出すときに行う。
     cache: RwLock<HashMap<String, Arc<ConnectionFileSystem<SftpProvider>>>>,
+    /// テスト専用: エンドポイント（`credential_key`）→ 差し替える [`FileSystem`]（#2073）。
+    ///
+    /// `cache` は切断（#1329）のために具象型で持っているのでモックを挿せない。横断集約一覧の
+    /// SFTP 行を `resolve_fs` で解決するテストが、別ホストに別インスタンスのモック FS を
+    /// 割り当てるための口。`resolve` はこちらを先に見る。
+    #[cfg(test)]
+    test_overrides: RwLock<HashMap<String, Arc<dyn FileSystem>>>,
 }
 
 impl Default for SftpConnections {
@@ -78,6 +85,8 @@ impl SftpConnections {
             known_hosts: Arc::new(KnownHostsStore::new()),
             repository: SftpConnectionRepository::new(),
             cache: RwLock::new(HashMap::new()),
+            #[cfg(test)]
+            test_overrides: RwLock::new(HashMap::new()),
         }
     }
 
@@ -89,6 +98,7 @@ impl SftpConnections {
             known_hosts,
             repository,
             cache: RwLock::new(HashMap::new()),
+            test_overrides: RwLock::new(HashMap::new()),
         }
     }
 
@@ -96,6 +106,14 @@ impl SftpConnections {
     #[cfg(test)]
     pub(crate) fn for_test() -> Arc<Self> {
         Arc::new(Self::new())
+    }
+
+    /// テスト用: エンドポイント `(host, port)` の FS を差し替える（実接続を作らない）。理由は
+    /// [`test_overrides`](Self::test_overrides) の doc。
+    #[cfg(test)]
+    pub(crate) fn inject_for_test(&self, host: &str, port: u16, fs: Arc<dyn FileSystem>) {
+        let key = endpoint_profile(host, port, "").credential_key();
+        self.test_overrides.write().unwrap().insert(key, fs);
     }
 
     /// 専用ランタイムを遅延生成して返す（初回のみ multi-thread ランタイムを立てる）。
@@ -211,6 +229,10 @@ impl SftpConnections {
     /// [`SchemeProvider`]: crate::application::navigator scheme dispatch
     pub fn resolve(&self, host: &str, port: u16) -> Result<Arc<dyn FileSystem>, AppError> {
         let key = endpoint_profile(host, port, "").credential_key();
+        #[cfg(test)]
+        if let Some(fs) = self.test_overrides.read().unwrap().get(&key) {
+            return Ok(fs.clone());
+        }
         if let Some(fs) = self.cache.read().unwrap().get(&key) {
             return Ok(fs.clone());
         }

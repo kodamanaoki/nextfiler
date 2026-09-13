@@ -1025,9 +1025,10 @@ impl FileJob for DeleteJob {
                     )
                 };
                 changed_any |= outcome.deleted_any;
-                deleted_src_fs.extend(
-                    std::iter::repeat(super::SourceFs(fs.clone())).take(outcome.deleted.len()),
-                );
+                deleted_src_fs.extend(std::iter::repeat_n(
+                    super::SourceFs(fs.clone()),
+                    outcome.deleted.len(),
+                ));
                 deleted_paths.extend(outcome.deleted);
                 trashed.extend(outcome.trashed.into_iter().map(|t| (t.src, t.trash)));
                 group_result?;

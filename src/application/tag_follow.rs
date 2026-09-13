@@ -33,16 +33,26 @@
 //! [`DescendedPlacement::top_src`]）から子の出所キーを組み、投入時の表と結び付ける
 //! （[`descended_source_key`]）。`origin` が `None`（一覧が所在を載せていた場合など、
 //! #2033 の「導けない」）の項目はここでも対象外のまま。
+//!
+//! # 出所キーの鍵は `(出所 FS, 境界パス)`（#2073）
+//!
+//! 境界パスだけを鍵にすると、横断集約一覧（`tag://{id}` / `pinned://`）で**別の接続先の同じ
+//! パス**（`sftp://host-a/home/a.txt` と `sftp://host-b/home/a.txt` はどちらも `/home/a.txt`）を
+//! 同時に扱ったときに項目を区別できない。[`TagSourceKeys`] は FS ごとに表を分けて持ち、
+//! 完了実績（`TransferUndoInfo::item_src_fs` / `deleted_src_fs`）が運ぶ出所 FS で引き当てる。
+//! FS の同一性はジョブのグループ分けと同じ [`is_same_filesystem`]（`Arc` の番地。委譲ラッパーは
+//! 剥がす）。
 
 use crate::application::navigator::{
     is_key_at_or_under, rebase_identity_key, renamed_identity_key, transferred_identity_key,
 };
 use crate::application::tag_manager::TagManager;
-use crate::domain::file_system::DescendedPlacement;
+use crate::domain::file_system::{DescendedPlacement, FileSystem, is_same_filesystem};
 use crate::domain::tag::TagId;
 use crate::domain::virtual_path::VirtualPath;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// 1 つの操作がタグの付与へ加えた変更 1 件（#1319）。
 ///
@@ -115,8 +125,93 @@ pub fn revert_all(store: &TagManager, changes: &[TagKeyChange]) -> bool {
         .fold(false, |acc, c| c.revert().apply(store) | acc)
 }
 
-/// 出所の FS 境界パス → その項目の同一性キー（#2069）。境界形へ落とす**前**の値から組む。
-pub type TagSourceKeys = HashMap<PathBuf, String>;
+/// 出所の項目 → その項目の同一性キーの表（#2069 / #2073）。鍵は **(出所 FS, FS 境界パス)** の対。
+///
+/// 境界パスだけを鍵にすると、横断集約一覧で別の接続先の同じパス（`sftp://host-a/home/a.txt` と
+/// `sftp://host-b/home/a.txt` はどちらも `/home/a.txt`）を区別できない。FS の同一性はジョブの
+/// グループ分けと同じ [`is_same_filesystem`]（`Arc` の番地）。完了実績は
+/// `TransferUndoInfo::item_src_fs` / `deleted_src_fs` で同じ FS を運んでくる。
+#[derive(Clone, Default)]
+pub struct TagSourceKeys {
+    /// FS ごとの表。FS の数は選択に現れた接続先の数（通常 1〜数個）なので線形に探す。
+    by_fs: Vec<(Arc<dyn FileSystem>, HashMap<PathBuf, String>)>,
+}
+
+impl TagSourceKeys {
+    /// `fs` の表へ `path → key` を記録する。既存の FS（`is_same_filesystem`）が見つかればそこへ、
+    /// 無ければ新しい FS の表を追加する。
+    pub fn insert(&mut self, fs: &Arc<dyn FileSystem>, path: PathBuf, key: String) {
+        match self
+            .by_fs
+            .iter_mut()
+            .find(|(f, _)| is_same_filesystem(f.as_ref(), fs.as_ref()))
+        {
+            Some((_, map)) => {
+                map.insert(path, key);
+            }
+            None => {
+                self.by_fs.push((fs.clone(), HashMap::from([(path, key)])));
+            }
+        }
+    }
+
+    /// `fs` の表から `path` のキーを引く。
+    pub fn get(&self, fs: &dyn FileSystem, path: &Path) -> Option<&String> {
+        self.by_fs
+            .iter()
+            .find(|(f, _)| is_same_filesystem(f.as_ref(), fs))
+            .and_then(|(_, map)| map.get(path))
+    }
+
+    /// 単一 FS の表（クリップボードの `CF_HDROP` / 実体化貼り付け / 複製など、出所が 1 つの FS
+    /// と分かっている経路）。
+    pub fn single_fs(fs: Arc<dyn FileSystem>, keys: HashMap<PathBuf, String>) -> Self {
+        Self {
+            by_fs: vec![(fs, keys)],
+        }
+    }
+
+    /// 全 FS の表を合わせて 1 件も無いか。
+    pub fn is_empty(&self) -> bool {
+        self.by_fs.iter().all(|(_, map)| map.is_empty())
+    }
+
+    /// 全 FS の表の合計件数。
+    pub fn len(&self) -> usize {
+        self.by_fs.iter().map(|(_, map)| map.len()).sum()
+    }
+
+    /// 全 FS の表の値（同一性キー）を FS を問わず並べる。
+    pub fn values(&self) -> impl Iterator<Item = &String> {
+        self.by_fs.iter().flat_map(|(_, map)| map.values())
+    }
+}
+
+/// `Arc<dyn FileSystem>` は `Debug` を持たないので、`SourceFs`（#2073）と同じくポインタで表す。
+impl std::fmt::Debug for TagSourceKeys {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_map()
+            .entries(
+                self.by_fs
+                    .iter()
+                    .map(|(fs, map)| (Arc::as_ptr(fs).cast::<()>(), map)),
+            )
+            .finish()
+    }
+}
+
+/// 同じ数の FS があり、各 FS が相手側のどれかと [`is_same_filesystem`] で一致し、その表が
+/// `==` であること。
+impl PartialEq for TagSourceKeys {
+    fn eq(&self, other: &Self) -> bool {
+        self.by_fs.len() == other.by_fs.len()
+            && self.by_fs.iter().all(|(fs, map)| {
+                other.by_fs.iter().any(|(other_fs, other_map)| {
+                    is_same_filesystem(fs.as_ref(), other_fs.as_ref()) && map == other_map
+                })
+            })
+    }
+}
 
 /// 投入時に組み、完了時に実績と突き合わせて適用する追従計画（#1319）。
 ///
@@ -131,11 +226,15 @@ pub enum TagFollowPlan {
         is_move: bool,
         /// 宛先ロケーション。FS 境界パスではなく**正規 URL を組める側**を持つ。
         dest_dir: VirtualPath,
-        /// 出所の FS 境界パス → その項目の同一性キー。実績は出所の境界パスで返るので、
-        /// 突き合わせのキーはこちら。
-        sources: HashMap<PathBuf, String>,
+        /// 出所の `(FS, 境界パス)` → その項目の同一性キー。実績は出所の出所 FS と境界パスで
+        /// 返るので、突き合わせのキーはこちら（#2073）。
+        sources: TagSourceKeys,
         /// 階層再現（#1645）の配置。出所の境界パス → 宛先の下へ切ったセグメント列。
         /// 通さないと**追従だけが黙って平坦化する**。
+        ///
+        /// **FS を持たない**——階層再現（#1645）は基底 FS 1 つの一覧（`search://` の委譲）から
+        /// しか起きず、横断集約一覧は必ず `Flat` へ倒す（`selection_sources_inner`）ので、境界
+        /// パスが FS を跨いで重なることが無い。
         rel_dirs: HashMap<PathBuf, Vec<String>>,
     },
     /// 単一リネーム。実績を持たない操作なので、成功をもってこの 1 件が確定する。
@@ -153,10 +252,10 @@ pub enum TagFollowPlan {
     /// 成功だけを条件にすると、部分失敗で**消えた側のタグが残る**。逆に部分失敗でも全件
     /// 落とすと、**実体は在るのにタグだけ黙って消える**。成功は「投入した全件を消した」と
     /// いう契約なのでそのまま全件、失敗のときだけ実績で絞る。突き合わせのキーは実績と同じ
-    /// FS 境界パス（`BatchRename` と同型）。
+    /// `(出所 FS, FS 境界パス)`（#2073）。
     Forget {
-        /// 消えた項目の FS 境界パス → その項目の同一性キー。
-        sources: HashMap<PathBuf, String>,
+        /// 消えた項目の `(FS, FS 境界パス)` → その項目の同一性キー。
+        sources: TagSourceKeys,
     },
 }
 
@@ -189,9 +288,8 @@ impl TagFollowPlan {
     /// 計画が 1 件も対象を持たないか。空なら登録しない（完了時の突き合わせが無駄になる）。
     pub fn is_empty(&self) -> bool {
         match self {
-            Self::Transfer { sources, .. }
-            | Self::BatchRename { sources }
-            | Self::Forget { sources } => sources.is_empty(),
+            Self::Transfer { sources, .. } | Self::Forget { sources } => sources.is_empty(),
+            Self::BatchRename { sources } => sources.is_empty(),
             Self::Rename { key, .. } => key.is_empty(),
         }
     }
@@ -210,18 +308,20 @@ impl TagFollowPlan {
 
     /// 完了した操作の実績と突き合わせ、実際に適用すべき変更列を組む。
     ///
-    /// `outcome` はジョブが報告した `(出所, 宛先)` の対（`TransferUndoInfo::items`）、`deleted`
-    /// は**実際に消えたトップレベル項目**（`TransferUndoInfo::deleted_paths`、#1764）。実績を
-    /// 持つ操作でそこに現れなかった項目には触らない——投入した一覧で代用すると、作られな
-    /// かった宛先へタグが移り、実在するほうからは消える。削除も同じで、消えていない項目の
-    /// 付与を落とすと**実体は在るのにタグだけ黙って消える**。
+    /// `info` は完了通知が運ぶ実績（`TransferUndoInfo`）。実績を持つ操作でそこに現れなかった
+    /// 項目には触らない——投入した一覧で代用すると、作られなかった宛先へタグが移り、実在する
+    /// ほうからは消える。削除も同じで、消えていない項目の付与を落とすと**実体は在るのに
+    /// タグだけ黙って消える**。
+    ///
+    /// `Transfer` / `Forget` の失敗時の突き合わせは `info.item_src_fs` / `deleted_src_fs` が
+    /// `items` / `deleted_paths` と**同数**であることを前提にする（#2073）。ジョブが埋め損なって
+    /// 長さが合わない実績は、黙って `zip` で切り詰めず**丸ごと対象外**にする——既定へ倒すと
+    /// そこから下だけ壊れる（#1947 と同じ型）。
     pub fn resolve(
         &self,
         store: &TagManager,
         success: bool,
-        outcome: &[(PathBuf, PathBuf)],
-        deleted: &[PathBuf],
-        descended: &HashMap<PathBuf, DescendedPlacement>,
+        info: Option<&crate::application::job_manager::TransferUndoInfo>,
     ) -> Vec<TagKeyChange> {
         if self.needs_success() && !success {
             return Vec::new();
@@ -235,12 +335,28 @@ impl TagFollowPlan {
                 sources,
                 rel_dirs,
             } => {
+                let Some(info) = info else {
+                    return Vec::new();
+                };
+                if info.item_src_fs.len() != info.items.len() {
+                    log::error!(
+                        "タグ追従: 実績の出所 FS の列（{}）が項目数（{}）と合わないため追従しない",
+                        info.item_src_fs.len(),
+                        info.items.len()
+                    );
+                    return Vec::new();
+                }
                 let mut changes = Vec::new();
-                for (src, dest) in outcome {
-                    let from = match sources.get(src) {
+                for ((src, dest), fs) in info.items.iter().zip(&info.item_src_fs) {
+                    let from = match sources.get(fs.0.as_ref(), src) {
                         Some(from) => from.clone(),
                         // 展開（#1984 / #1439）で子へ分かれた項目。配置から出所キーを組み直す。
-                        None => match descended_source_key(sources, descended, src) {
+                        None => match descended_source_key(
+                            sources,
+                            fs.0.as_ref(),
+                            &info.descended_placements,
+                            src,
+                        ) {
                             Some(key) => key,
                             None => continue, // 導けない（一覧が所在を載せていた等）は対象外。
                         },
@@ -260,6 +376,7 @@ impl TagFollowPlan {
                 subtree_changes(store, &keys, key, &to, true)
             }
             Self::BatchRename { sources } => {
+                let outcome = info.map(|i| i.items.as_slice()).unwrap_or(&[]);
                 let mut changes = Vec::new();
                 for (old, new) in outcome {
                     let Some(from) = sources.get(old) else {
@@ -283,9 +400,21 @@ impl TagFollowPlan {
                 let targets: Vec<&String> = if success {
                     sources.values().collect()
                 } else {
-                    deleted
+                    let Some(info) = info else {
+                        return Vec::new();
+                    };
+                    if info.deleted_src_fs.len() != info.deleted_paths.len() {
+                        log::error!(
+                            "タグ追従: 実績の削除出所 FS の列（{}）が削除項目数（{}）と合わないため追従しない",
+                            info.deleted_src_fs.len(),
+                            info.deleted_paths.len()
+                        );
+                        return Vec::new();
+                    }
+                    info.deleted_paths
                         .iter()
-                        .filter_map(|path| sources.get(path))
+                        .zip(&info.deleted_src_fs)
+                        .filter_map(|(path, fs)| sources.get(fs.0.as_ref(), path))
                         .collect()
                 };
                 targets
@@ -302,13 +431,20 @@ impl TagFollowPlan {
 ///
 /// `src` は実績（`outcome`）の出所——投入した項目そのものではなく、展開後の子の FS 境界パス。
 /// `descended` からその配置を引き、[`DescendedPlacement::top_src`] で投入時のキーへ結び付ける。
+///
+/// `descended` の鍵は子の境界パスで、別の接続先の同じパスの子は 1 件に上書きされる。それでも
+/// 導く鍵は正しい——`DescendedPlacement` の内容（`origin` の実名列・`dest_name` / `dest_rel_dir`・
+/// `top_src`）は境界パスの構造と展開前の器（横断集約は必ず `Flat`）だけから決まるので、同じ
+/// パスなら同じ内容になり、出所 FS で `top_src` を表から引き分ければホストごとの子キーになる
+/// （#2073）。
 fn descended_source_key(
-    sources: &HashMap<PathBuf, String>,
+    sources: &TagSourceKeys,
+    fs: &dyn FileSystem,
     descended: &HashMap<PathBuf, DescendedPlacement>,
     src: &Path,
 ) -> Option<String> {
     let placement = descended.get(src)?;
-    let top_key = sources.get(&placement.top_src)?;
+    let top_key = sources.get(fs, &placement.top_src)?;
     if matches!(
         VirtualPath::from_string(top_key),
         VirtualPath::GoogleDrive { .. } | VirtualPath::Box { .. }
@@ -400,21 +536,44 @@ pub fn source_keys<'a>(
 ) -> HashMap<PathBuf, String> {
     entries
         .into_iter()
-        .filter_map(|(path, name)| {
-            let key = match current {
-                Some(listing) => {
-                    crate::application::navigator::identity_key_of(listing, name, path)?
-                }
-                None => VirtualPath::from_string(&path.to_string_lossy()).to_canonical_url(),
-            };
-            Some((path.to_path_buf(), key))
-        })
+        .filter_map(|(path, name)| Some((path.to_path_buf(), source_key(current, name, path)?)))
         .collect()
+}
+
+/// 出所の項目列から `(出所 FS, 境界パス) → 同一性キー` の表を組む（#2073）。[`source_keys`] と
+/// 同じ導出で、FS を鍵に添える版。
+///
+/// 使いどころは [`source_keys`] と同じく、行の値が境界形へ落ちていない一覧（外部ドロップ・
+/// 書庫からの取り出し等）。境界形へ落とす経路は `TagController::transfer_tag_keys` を使う。
+pub fn source_keys_of<'a>(
+    current: Option<&VirtualPath>,
+    entries: impl IntoIterator<Item = (&'a Arc<dyn FileSystem>, &'a Path, &'a str)>,
+) -> TagSourceKeys {
+    let mut table = TagSourceKeys::default();
+    for (fs, path, name) in entries {
+        if let Some(key) = source_key(current, name, path) {
+            table.insert(fs, path.to_path_buf(), key);
+        }
+    }
+    table
+}
+
+/// 出所の項目 1 件の同一性キー。[`source_keys`] / [`source_keys_of`] が共有する導出（#2073）。
+///
+/// `current` が `None` なのは、アプリの一覧を経由しない出所（外部ドロップ・クリップボードの
+/// `CF_HDROP`）。項目パス自身をロケーションとして解釈する——これらはローカル物理パスなので、
+/// 一覧を通した場合と同じキーになる。
+fn source_key(current: Option<&VirtualPath>, name: &str, path: &Path) -> Option<String> {
+    match current {
+        Some(listing) => crate::application::navigator::identity_key_of(listing, name, path),
+        None => Some(VirtualPath::from_string(&path.to_string_lossy()).to_canonical_url()),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::application::job_manager::{SourceFs, TransferUndoInfo};
     use crate::domain::tag::TagColor;
 
     fn physical(p: &str) -> VirtualPath {
@@ -423,6 +582,12 @@ mod tests {
 
     fn url(p: &str) -> String {
         physical(p).to_canonical_url()
+    }
+
+    /// 出所 1 つぶんのモック FS。`Arc` の番地で識別されるので、テストごと・FS ごとに
+    /// 新しく作る（同じ変数を使い回した箇所だけが「同じ FS」になる）。
+    fn mock_fs() -> Arc<dyn FileSystem> {
+        Arc::new(crate::tests::mocks::MockFileSystem::new(vec![]))
     }
 
     /// 2 タグを定義し、`assignments` の各キーへ最初のタグを付けたストア。
@@ -436,29 +601,80 @@ mod tests {
         (store, red, blue)
     }
 
-    fn transfer(is_move: bool, dest: &str, srcs: &[(&str, &str)]) -> TagFollowPlan {
+    /// 単一 FS の転送計画（テストの大半はこれで足りる。別 FS を跨ぐケースは直接組む）。
+    fn transfer(
+        fs: &Arc<dyn FileSystem>,
+        is_move: bool,
+        dest: &str,
+        srcs: &[(&str, &str)],
+    ) -> TagFollowPlan {
         TagFollowPlan::Transfer {
             is_move,
             dest_dir: physical(dest),
-            sources: srcs
-                .iter()
-                .map(|(path, key)| (PathBuf::from(path), (*key).to_string()))
-                .collect(),
+            sources: TagSourceKeys::single_fs(
+                fs.clone(),
+                srcs.iter()
+                    .map(|(path, key)| (PathBuf::from(*path), (*key).to_string()))
+                    .collect(),
+            ),
             rel_dirs: HashMap::new(),
         }
     }
 
-    fn outcome(pairs: &[(&str, &str)]) -> Vec<(PathBuf, PathBuf)> {
-        pairs
-            .iter()
-            .map(|(a, b)| (PathBuf::from(a), PathBuf::from(b)))
-            .collect()
+    /// 恒久削除の計画を組む。`entries` は `(FS 境界パス, 同一性キー)`、単一 FS。
+    fn forget(fs: &Arc<dyn FileSystem>, entries: &[(&str, &str)]) -> TagFollowPlan {
+        TagFollowPlan::Forget {
+            sources: TagSourceKeys::single_fs(
+                fs.clone(),
+                entries
+                    .iter()
+                    .map(|(path, key)| (PathBuf::from(*path), (*key).to_string()))
+                    .collect(),
+            ),
+        }
+    }
+
+    /// `TransferUndoInfo` の骨組み。テストが気にする欄（`items` / `item_src_fs` /
+    /// `deleted_paths` / `deleted_src_fs` / `descended_placements`）だけを渡し、他は既定値
+    /// （`clean: true`・成否に関わらないその他は `false` / 空）にする。
+    fn info(
+        items: Vec<(PathBuf, PathBuf)>,
+        item_src_fs: Vec<SourceFs>,
+        deleted: Vec<PathBuf>,
+        deleted_src_fs: Vec<SourceFs>,
+        descended: HashMap<PathBuf, DescendedPlacement>,
+    ) -> TransferUndoInfo {
+        TransferUndoInfo {
+            items,
+            clean: true,
+            overwrote: false,
+            move_source_retained: false,
+            changed_any: false,
+            acl_snapshots: Vec::new(),
+            descended_placements: descended,
+            item_src_fs,
+            deleted_src_fs,
+            deleted_paths: deleted,
+        }
+    }
+
+    /// 単一 FS・単一項目の転送実績。多くのテストがこの形。
+    fn transfer_info(fs: &Arc<dyn FileSystem>, src: &str, dest: &str) -> TransferUndoInfo {
+        info(
+            vec![(PathBuf::from(src), PathBuf::from(dest))],
+            vec![SourceFs(fs.clone())],
+            Vec::new(),
+            Vec::new(),
+            HashMap::new(),
+        )
     }
 
     #[test]
     fn a_move_carries_the_tag_to_the_new_key() {
         let (store, red, _) = store_with(&[&url(r"C:\work\a.txt")]);
+        let fs = mock_fs();
         let plan = transfer(
+            &fs,
             true,
             r"D:\dst",
             &[(r"C:\work\a.txt", &url(r"C:\work\a.txt"))],
@@ -467,9 +683,7 @@ mod tests {
         let changes = plan.resolve(
             &store,
             true,
-            &outcome(&[(r"C:\work\a.txt", r"D:\dst\a.txt")]),
-            &[],
-            &HashMap::new(),
+            Some(&transfer_info(&fs, r"C:\work\a.txt", r"D:\dst\a.txt")),
         );
         assert!(apply_all(&store, &changes));
 
@@ -481,7 +695,9 @@ mod tests {
     #[test]
     fn a_copy_tags_the_new_item_without_losing_the_source() {
         let (store, red, _) = store_with(&[&url(r"C:\work\a.txt")]);
+        let fs = mock_fs();
         let plan = transfer(
+            &fs,
             false,
             r"D:\dst",
             &[(r"C:\work\a.txt", &url(r"C:\work\a.txt"))],
@@ -490,9 +706,7 @@ mod tests {
         let changes = plan.resolve(
             &store,
             true,
-            &outcome(&[(r"C:\work\a.txt", r"D:\dst\a.txt")]),
-            &[],
-            &HashMap::new(),
+            Some(&transfer_info(&fs, r"C:\work\a.txt", r"D:\dst\a.txt")),
         );
         apply_all(&store, &changes);
 
@@ -508,7 +722,9 @@ mod tests {
     #[test]
     fn the_destination_name_comes_from_the_outcome_not_from_the_source() {
         let (store, red, _) = store_with(&[&url(r"C:\work\a.txt")]);
+        let fs = mock_fs();
         let plan = transfer(
+            &fs,
             true,
             r"D:\dst",
             &[(r"C:\work\a.txt", &url(r"C:\work\a.txt"))],
@@ -517,9 +733,7 @@ mod tests {
         let changes = plan.resolve(
             &store,
             true,
-            &outcome(&[(r"C:\work\a.txt", r"D:\dst\a (2).txt")]),
-            &[],
-            &HashMap::new(),
+            Some(&transfer_info(&fs, r"C:\work\a.txt", r"D:\dst\a (2).txt")),
         );
         apply_all(&store, &changes);
 
@@ -532,7 +746,9 @@ mod tests {
     #[test]
     fn items_missing_from_the_outcome_keep_their_tags() {
         let (store, red, _) = store_with(&[&url(r"C:\work\a.txt"), &url(r"C:\work\b.txt")]);
+        let fs = mock_fs();
         let plan = transfer(
+            &fs,
             true,
             r"D:\dst",
             &[
@@ -545,9 +761,7 @@ mod tests {
         let changes = plan.resolve(
             &store,
             true,
-            &outcome(&[(r"C:\work\a.txt", r"D:\dst\a.txt")]),
-            &[],
-            &HashMap::new(),
+            Some(&transfer_info(&fs, r"C:\work\a.txt", r"D:\dst\a.txt")),
         );
         apply_all(&store, &changes);
 
@@ -565,14 +779,13 @@ mod tests {
             &url(r"C:\work\docs\a.txt"),
             &url(r"C:\work2\other.txt"),
         ]);
-        let plan = transfer(true, r"D:\dst", &[(r"C:\work", &url(r"C:\work"))]);
+        let fs = mock_fs();
+        let plan = transfer(&fs, true, r"D:\dst", &[(r"C:\work", &url(r"C:\work"))]);
 
         let changes = plan.resolve(
             &store,
             true,
-            &outcome(&[(r"C:\work", r"D:\dst\work")]),
-            &[],
-            &HashMap::new(),
+            Some(&transfer_info(&fs, r"C:\work", r"D:\dst\work")),
         );
         apply_all(&store, &changes);
 
@@ -590,14 +803,18 @@ mod tests {
     #[test]
     fn the_recreated_hierarchy_is_carried_into_the_new_key() {
         let (store, red, _) = store_with(&[&url(r"C:\src\2024\a.txt")]);
+        let fs = mock_fs();
         let plan = TagFollowPlan::Transfer {
             is_move: true,
             dest_dir: physical(r"D:\dst"),
-            sources: [(
-                PathBuf::from(r"C:\src\2024\a.txt"),
-                url(r"C:\src\2024\a.txt"),
-            )]
-            .into(),
+            sources: TagSourceKeys::single_fs(
+                fs.clone(),
+                [(
+                    PathBuf::from(r"C:\src\2024\a.txt"),
+                    url(r"C:\src\2024\a.txt"),
+                )]
+                .into(),
+            ),
             rel_dirs: [(
                 PathBuf::from(r"C:\src\2024\a.txt"),
                 vec!["2024".to_string()],
@@ -608,9 +825,11 @@ mod tests {
         let changes = plan.resolve(
             &store,
             true,
-            &outcome(&[(r"C:\src\2024\a.txt", r"D:\dst\2024\a.txt")]),
-            &[],
-            &HashMap::new(),
+            Some(&transfer_info(
+                &fs,
+                r"C:\src\2024\a.txt",
+                r"D:\dst\2024\a.txt",
+            )),
         );
         apply_all(&store, &changes);
 
@@ -631,24 +850,23 @@ mod tests {
     #[test]
     fn a_folded_name_is_followed_without_a_field_of_its_own() {
         let (store, red, _) = store_with(&[&url(r"C:\src\2024\a.txt")]);
-        let plan = TagFollowPlan::Transfer {
-            is_move: true,
-            dest_dir: physical(r"D:\dst"),
-            sources: [(
-                PathBuf::from(r"C:\src\2024\a.txt"),
-                url(r"C:\src\2024\a.txt"),
-            )]
-            .into(),
-            // 集中複写はサブフォルダーを切らない＝空のまま。
-            rel_dirs: HashMap::new(),
-        };
+        let fs = mock_fs();
+        // 集中複写はサブフォルダーを切らない＝ `rel_dirs` は空のまま（`transfer` 既定と同じ）。
+        let plan = transfer(
+            &fs,
+            true,
+            r"D:\dst",
+            &[(r"C:\src\2024\a.txt", &url(r"C:\src\2024\a.txt"))],
+        );
 
         let changes = plan.resolve(
             &store,
             true,
-            &outcome(&[(r"C:\src\2024\a.txt", r"D:\dst\2024_a.txt")]),
-            &[],
-            &HashMap::new(),
+            Some(&transfer_info(
+                &fs,
+                r"C:\src\2024\a.txt",
+                r"D:\dst\2024_a.txt",
+            )),
         );
         apply_all(&store, &changes);
 
@@ -664,7 +882,7 @@ mod tests {
             new_name: "b.txt".to_string(),
         };
 
-        let changes = plan.resolve(&store, true, &[], &[], &HashMap::new());
+        let changes = plan.resolve(&store, true, None);
         apply_all(&store, &changes);
 
         assert_eq!(store.assigned_ids(&url(r"C:\work\b.txt")), vec![red]);
@@ -687,9 +905,16 @@ mod tests {
         let changes = plan.resolve(
             &store,
             true,
-            &outcome(&[(r"C:\work\a.txt", r"C:\work\001.txt")]),
-            &[],
-            &HashMap::new(),
+            Some(&info(
+                vec![(
+                    PathBuf::from(r"C:\work\a.txt"),
+                    PathBuf::from(r"C:\work\001.txt"),
+                )],
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                HashMap::new(),
+            )),
         );
         apply_all(&store, &changes);
 
@@ -700,29 +925,15 @@ mod tests {
         assert_eq!(store.assigned_ids(&url(r"C:\work\b.txt")), vec![red]);
     }
 
-    /// 恒久削除の計画を組む。`entries` は `(FS 境界パス, 同一性キー)`。
-    fn forget(entries: &[(&str, &str)]) -> TagFollowPlan {
-        TagFollowPlan::Forget {
-            sources: entries
-                .iter()
-                .map(|(path, key)| (PathBuf::from(path), (*key).to_string()))
-                .collect(),
-        }
-    }
-
     /// 恒久削除は配下ごと落とす。
     #[test]
     fn a_permanent_delete_forgets_the_subtree() {
         let (store, _, _) = store_with(&[&url(r"C:\work"), &url(r"C:\work\docs\a.txt")]);
-        let plan = forget(&[(r"C:\work", &url(r"C:\work"))]);
+        let fs = mock_fs();
+        let plan = forget(&fs, &[(r"C:\work", &url(r"C:\work"))]);
 
-        let changes = plan.resolve(
-            &store,
-            true,
-            &[],
-            &[PathBuf::from(r"C:\work")],
-            &HashMap::new(),
-        );
+        // 成功時は実績を見ない（投入した全件を消したという契約）。
+        let changes = plan.resolve(&store, true, None);
         apply_all(&store, &changes);
         assert!(store.snapshot().assignments.is_empty());
     }
@@ -736,18 +947,26 @@ mod tests {
     #[test]
     fn a_partially_failed_permanent_delete_forgets_only_what_it_destroyed() {
         let (store, red, _) = store_with(&[&url(r"C:\work\gone.txt"), &url(r"C:\work\left.txt")]);
-        let plan = forget(&[
-            (r"C:\work\gone.txt", &url(r"C:\work\gone.txt")),
-            (r"C:\work\left.txt", &url(r"C:\work\left.txt")),
-        ]);
+        let fs = mock_fs();
+        let plan = forget(
+            &fs,
+            &[
+                (r"C:\work\gone.txt", &url(r"C:\work\gone.txt")),
+                (r"C:\work\left.txt", &url(r"C:\work\left.txt")),
+            ],
+        );
 
         // 1 件目は消えて 2 件目が失敗＝ジョブは Err。
         let changes = plan.resolve(
             &store,
             false,
-            &[],
-            &[PathBuf::from(r"C:\work\gone.txt")],
-            &HashMap::new(),
+            Some(&info(
+                Vec::new(),
+                Vec::new(),
+                vec![PathBuf::from(r"C:\work\gone.txt")],
+                vec![SourceFs(fs.clone())],
+                HashMap::new(),
+            )),
         );
         apply_all(&store, &changes);
 
@@ -766,9 +985,20 @@ mod tests {
     #[test]
     fn a_permanent_delete_that_destroyed_nothing_forgets_nothing() {
         let (store, red, _) = store_with(&[&url(r"C:\work\a.txt")]);
-        let plan = forget(&[(r"C:\work\a.txt", &url(r"C:\work\a.txt"))]);
+        let fs = mock_fs();
+        let plan = forget(&fs, &[(r"C:\work\a.txt", &url(r"C:\work\a.txt"))]);
 
-        let changes = plan.resolve(&store, false, &[], &[], &HashMap::new());
+        let changes = plan.resolve(
+            &store,
+            false,
+            Some(&info(
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                HashMap::new(),
+            )),
+        );
         apply_all(&store, &changes);
         assert_eq!(store.assigned_ids(&url(r"C:\work\a.txt")), vec![red]);
     }
@@ -778,7 +1008,9 @@ mod tests {
     #[test]
     fn reverting_a_move_puts_the_tag_back() {
         let (store, red, _) = store_with(&[&url(r"C:\work\a.txt")]);
+        let fs = mock_fs();
         let plan = transfer(
+            &fs,
             true,
             r"D:\dst",
             &[(r"C:\work\a.txt", &url(r"C:\work\a.txt"))],
@@ -786,9 +1018,7 @@ mod tests {
         let changes = plan.resolve(
             &store,
             true,
-            &outcome(&[(r"C:\work\a.txt", r"D:\dst\a.txt")]),
-            &[],
-            &HashMap::new(),
+            Some(&transfer_info(&fs, r"C:\work\a.txt", r"D:\dst\a.txt")),
         );
         apply_all(&store, &changes);
 
@@ -805,7 +1035,9 @@ mod tests {
     #[test]
     fn reverting_a_copy_only_drops_the_new_items_tags() {
         let (store, red, _) = store_with(&[&url(r"C:\work\a.txt")]);
+        let fs = mock_fs();
         let plan = transfer(
+            &fs,
             false,
             r"D:\dst",
             &[(r"C:\work\a.txt", &url(r"C:\work\a.txt"))],
@@ -813,9 +1045,7 @@ mod tests {
         let changes = plan.resolve(
             &store,
             true,
-            &outcome(&[(r"C:\work\a.txt", r"D:\dst\a.txt")]),
-            &[],
-            &HashMap::new(),
+            Some(&transfer_info(&fs, r"C:\work\a.txt", r"D:\dst\a.txt")),
         );
         apply_all(&store, &changes);
 
@@ -829,7 +1059,9 @@ mod tests {
     fn the_destinations_own_tags_survive_the_follow() {
         let (store, red, blue) = store_with(&[&url(r"C:\work\a.txt")]);
         store.assign_all(&url(r"D:\dst\a.txt"), std::slice::from_ref(&blue));
+        let fs = mock_fs();
         let plan = transfer(
+            &fs,
             false,
             r"D:\dst",
             &[(r"C:\work\a.txt", &url(r"C:\work\a.txt"))],
@@ -838,9 +1070,7 @@ mod tests {
         let changes = plan.resolve(
             &store,
             true,
-            &outcome(&[(r"C:\work\a.txt", r"D:\dst\a.txt")]),
-            &[],
-            &HashMap::new(),
+            Some(&transfer_info(&fs, r"C:\work\a.txt", r"D:\dst\a.txt")),
         );
         apply_all(&store, &changes);
 
@@ -851,7 +1081,9 @@ mod tests {
     #[test]
     fn a_transfer_of_untagged_items_changes_nothing() {
         let (store, _, _) = store_with(&[]);
+        let fs = mock_fs();
         let plan = transfer(
+            &fs,
             true,
             r"D:\dst",
             &[(r"C:\work\a.txt", &url(r"C:\work\a.txt"))],
@@ -859,9 +1091,7 @@ mod tests {
         let changes = plan.resolve(
             &store,
             true,
-            &outcome(&[(r"C:\work\a.txt", r"D:\dst\a.txt")]),
-            &[],
-            &HashMap::new(),
+            Some(&transfer_info(&fs, r"C:\work\a.txt", r"D:\dst\a.txt")),
         );
         assert!(changes.is_empty());
         assert!(!apply_all(&store, &changes));
@@ -916,6 +1146,23 @@ mod tests {
         assert!(canonical.starts_with("sftp://"), "{canonical}");
     }
 
+    /// [`source_keys_of`] は [`source_keys`] と同じ導出に FS を添える（#2073）。
+    #[test]
+    fn source_keys_of_attaches_the_fs_to_the_same_derivation() {
+        let fs = mock_fs();
+        let local = physical(r"C:\work");
+        let table = source_keys_of(Some(&local), [(&fs, Path::new(r"C:\work\a.txt"), "a.txt")]);
+        assert_eq!(
+            table.get(fs.as_ref(), Path::new(r"C:\work\a.txt")),
+            Some(&url(r"C:\work\a.txt"))
+        );
+        // 別の FS からは引けない（鍵は `(FS, パス)` の対）。
+        assert_eq!(
+            table.get(mock_fs().as_ref(), Path::new(r"C:\work\a.txt")),
+            None
+        );
+    }
+
     // ─── 展開する転送（#1984 / #1439）の出所キー（PR#2070 レビュー） ────────────
 
     /// 展開時の配置 1 件。`origin` は「戻し先から見た元の親の実名列」と「元の実名」、
@@ -939,12 +1186,13 @@ mod tests {
     /// 引き上げ（#1439）で親へ運ばれた子は、投入時の表に無くても配置から出所キーを組んで
     /// 追従する。
     ///
-    /// 落ちる条件: 子を対象外にする（従来の `sources.get(src)` が無ければ `continue` する
+    /// 落ちる条件: 子を対象外にする（従来の `sources.get(fs, src)` が無ければ `continue` する
     /// だけの実装）——引き上げた子に付いていたタグが旧ロケーションに残る。
     #[test]
     fn a_lifted_child_carries_its_tag_to_the_new_key() {
         let (store, red, _) = store_with(&[&url(r"C:\p\sub\a.txt")]);
-        let plan = transfer(true, r"C:\p", &[(r"C:\p\sub", &url(r"C:\p\sub"))]);
+        let fs = mock_fs();
+        let plan = transfer(&fs, true, r"C:\p", &[(r"C:\p\sub", &url(r"C:\p\sub"))]);
         let descended = HashMap::from([(
             PathBuf::from(r"C:\p\sub\a.txt"),
             descended_placement(r"C:\p\sub", &["sub"], "a.txt"),
@@ -953,9 +1201,16 @@ mod tests {
         let changes = plan.resolve(
             &store,
             true,
-            &outcome(&[(r"C:\p\sub\a.txt", r"C:\p\a.txt")]),
-            &[],
-            &descended,
+            Some(&info(
+                vec![(
+                    PathBuf::from(r"C:\p\sub\a.txt"),
+                    PathBuf::from(r"C:\p\a.txt"),
+                )],
+                vec![SourceFs(fs.clone())],
+                Vec::new(),
+                Vec::new(),
+                descended,
+            )),
         );
         assert!(apply_all(&store, &changes));
 
@@ -968,7 +1223,8 @@ mod tests {
     #[test]
     fn a_lifted_subfolder_carries_its_subtree() {
         let (store, red, _) = store_with(&[&url(r"C:\p\sub\inner\c.txt")]);
-        let plan = transfer(true, r"C:\p", &[(r"C:\p\sub", &url(r"C:\p\sub"))]);
+        let fs = mock_fs();
+        let plan = transfer(&fs, true, r"C:\p", &[(r"C:\p\sub", &url(r"C:\p\sub"))]);
         let descended = HashMap::from([(
             PathBuf::from(r"C:\p\sub\inner"),
             descended_placement(r"C:\p\sub", &["sub"], "inner"),
@@ -977,9 +1233,16 @@ mod tests {
         let changes = plan.resolve(
             &store,
             true,
-            &outcome(&[(r"C:\p\sub\inner", r"C:\p\inner")]),
-            &[],
-            &descended,
+            Some(&info(
+                vec![(
+                    PathBuf::from(r"C:\p\sub\inner"),
+                    PathBuf::from(r"C:\p\inner"),
+                )],
+                vec![SourceFs(fs.clone())],
+                Vec::new(),
+                Vec::new(),
+                descended,
+            )),
         );
         assert!(apply_all(&store, &changes));
 
@@ -991,7 +1254,13 @@ mod tests {
     #[test]
     fn a_flattened_descendant_carries_its_tag_with_the_folded_name() {
         let (store, red, _) = store_with(&[&url(r"C:\proj\img\a\x.png")]);
-        let plan = transfer(true, r"D:\out", &[(r"C:\proj\img", &url(r"C:\proj\img"))]);
+        let fs = mock_fs();
+        let plan = transfer(
+            &fs,
+            true,
+            r"D:\out",
+            &[(r"C:\proj\img", &url(r"C:\proj\img"))],
+        );
         let descended = HashMap::from([(
             PathBuf::from(r"C:\proj\img\a\x.png"),
             descended_placement(r"C:\proj\img", &["img", "a"], "x.png"),
@@ -1000,9 +1269,16 @@ mod tests {
         let changes = plan.resolve(
             &store,
             true,
-            &outcome(&[(r"C:\proj\img\a\x.png", r"D:\out\img_a_x.png")]),
-            &[],
-            &descended,
+            Some(&info(
+                vec![(
+                    PathBuf::from(r"C:\proj\img\a\x.png"),
+                    PathBuf::from(r"D:\out\img_a_x.png"),
+                )],
+                vec![SourceFs(fs.clone())],
+                Vec::new(),
+                Vec::new(),
+                descended,
+            )),
         );
         assert!(apply_all(&store, &changes));
 
@@ -1015,7 +1291,8 @@ mod tests {
     #[test]
     fn a_descendant_without_an_origin_is_left_alone() {
         let (store, _, _) = store_with(&[&url(r"C:\p\sub\x.txt")]);
-        let plan = transfer(true, r"C:\p", &[(r"C:\p\sub", &url(r"C:\p\sub"))]);
+        let fs = mock_fs();
+        let plan = transfer(&fs, true, r"C:\p", &[(r"C:\p\sub", &url(r"C:\p\sub"))]);
         let descended = HashMap::from([(
             PathBuf::from(r"C:\p\sub\x.txt"),
             DescendedPlacement {
@@ -1029,9 +1306,16 @@ mod tests {
         let changes = plan.resolve(
             &store,
             true,
-            &outcome(&[(r"C:\p\sub\x.txt", r"C:\p\x.txt")]),
-            &[],
-            &descended,
+            Some(&info(
+                vec![(
+                    PathBuf::from(r"C:\p\sub\x.txt"),
+                    PathBuf::from(r"C:\p\x.txt"),
+                )],
+                vec![SourceFs(fs.clone())],
+                Vec::new(),
+                Vec::new(),
+                descended,
+            )),
         );
         assert!(changes.is_empty());
     }
@@ -1046,8 +1330,9 @@ mod tests {
     fn a_flat_id_descendant_follows_even_without_an_origin() {
         let child_key = VirtualPath::from_string("gdrive://child1").to_canonical_url();
         let (store, red, _) = store_with(&[&child_key]);
+        let fs = mock_fs();
         let top_key = VirtualPath::from_string("gdrive://top1").to_canonical_url();
-        let plan = transfer(true, r"D:\out", &[("gdrive://top1", &top_key)]);
+        let plan = transfer(&fs, true, r"D:\out", &[("gdrive://top1", &top_key)]);
         let descended = HashMap::from([(
             PathBuf::from("gdrive://child1"),
             DescendedPlacement {
@@ -1062,13 +1347,233 @@ mod tests {
         let changes = plan.resolve(
             &store,
             true,
-            &outcome(&[("gdrive://child1", r"D:\out\img_a_b.png")]),
-            &[],
-            &descended,
+            Some(&info(
+                vec![(
+                    PathBuf::from("gdrive://child1"),
+                    PathBuf::from(r"D:\out\img_a_b.png"),
+                )],
+                vec![SourceFs(fs.clone())],
+                Vec::new(),
+                Vec::new(),
+                descended,
+            )),
         );
         assert!(apply_all(&store, &changes));
 
         assert!(store.assigned_ids(&child_key).is_empty());
         assert_eq!(store.assigned_ids(&url(r"D:\out\img_a_b.png")), vec![red]);
+    }
+
+    // ─── #2073: 出所 FS を分ける横断集約一覧（別の接続先の同じ境界パス） ────────────
+
+    /// 別の接続先の同じ境界パス（`/home/a.txt`）に付いた別々のタグが、それぞれ自分の宛先へ
+    /// 追従する。片方だけを残す・両方とも落とす・パスだけで引く実装では落ちる。
+    #[test]
+    fn two_sources_with_the_same_boundary_path_move_their_own_tags() {
+        let fs_a = mock_fs();
+        let fs_b = mock_fs();
+        let key_a = VirtualPath::from_string("sftp://host-a/home/a.txt").to_canonical_url();
+        let key_b = VirtualPath::from_string("sftp://host-b/home/a.txt").to_canonical_url();
+
+        let store = TagManager::new();
+        let tag1 = store.create("tag1", TagColor::Red).id;
+        let tag2 = store.create("tag2", TagColor::Blue).id;
+        store.assign_all(&key_a, std::slice::from_ref(&tag1));
+        store.assign_all(&key_b, std::slice::from_ref(&tag2));
+
+        let mut sources = TagSourceKeys::default();
+        sources.insert(&fs_a, PathBuf::from("/home/a.txt"), key_a.clone());
+        sources.insert(&fs_b, PathBuf::from("/home/a.txt"), key_b.clone());
+        let plan = TagFollowPlan::Transfer {
+            is_move: true,
+            dest_dir: physical(r"C:\d"),
+            sources,
+            rel_dirs: HashMap::new(),
+        };
+
+        let changes = plan.resolve(
+            &store,
+            true,
+            Some(&info(
+                vec![
+                    (PathBuf::from("/home/a.txt"), PathBuf::from(r"C:\d\a.txt")),
+                    (
+                        PathBuf::from("/home/a.txt"),
+                        PathBuf::from(r"C:\d\a (2).txt"),
+                    ),
+                ],
+                vec![SourceFs(fs_a.clone()), SourceFs(fs_b.clone())],
+                Vec::new(),
+                Vec::new(),
+                HashMap::new(),
+            )),
+        );
+        assert_eq!(changes.len(), 2, "両方の宛先へ 1 件ずつ: {changes:?}");
+        apply_all(&store, &changes);
+
+        assert_eq!(store.assigned_ids(&url(r"C:\d\a.txt")), vec![tag1]);
+        assert_eq!(store.assigned_ids(&url(r"C:\d\a (2).txt")), vec![tag2]);
+        assert!(store.assigned_ids(&key_a).is_empty());
+        assert!(store.assigned_ids(&key_b).is_empty());
+    }
+
+    /// 部分失敗した恒久削除は、消えたと言える出所 FS の分だけ忘れる。境界パスが同じ別の
+    /// 接続先の付与を巻き添えにしない。
+    #[test]
+    fn forget_narrows_by_source_fs_on_partial_failure() {
+        let fs_a = mock_fs();
+        let fs_b = mock_fs();
+        let key_a = VirtualPath::from_string("sftp://host-a/home/a.txt").to_canonical_url();
+        let key_b = VirtualPath::from_string("sftp://host-b/home/a.txt").to_canonical_url();
+
+        let store = TagManager::new();
+        let tag = store.create("tag", TagColor::Red).id;
+        store.assign_all(&key_a, std::slice::from_ref(&tag));
+        store.assign_all(&key_b, std::slice::from_ref(&tag));
+
+        let mut sources = TagSourceKeys::default();
+        sources.insert(&fs_a, PathBuf::from("/home/a.txt"), key_a.clone());
+        sources.insert(&fs_b, PathBuf::from("/home/a.txt"), key_b.clone());
+        let plan = TagFollowPlan::Forget { sources };
+
+        // host-b だけ消えた（失敗）。
+        let changes = plan.resolve(
+            &store,
+            false,
+            Some(&info(
+                Vec::new(),
+                Vec::new(),
+                vec![PathBuf::from("/home/a.txt")],
+                vec![SourceFs(fs_b.clone())],
+                HashMap::new(),
+            )),
+        );
+        apply_all(&store, &changes);
+
+        assert!(store.assigned_ids(&key_b).is_empty(), "host-b だけ忘れる");
+        assert_eq!(store.assigned_ids(&key_a), vec![tag], "host-a は残る");
+    }
+
+    /// 実績の出所 FS の列が項目数と合わないときは、`zip` で黙って切り詰めず丸ごと対象外に
+    /// する（#1947 と同じ「既定へ倒さない」規則）。
+    #[test]
+    fn resolve_refuses_an_outcome_whose_fs_column_is_misaligned() {
+        let fs = mock_fs();
+        let (store, _, _) = store_with(&[&url(r"C:\work\a.txt"), &url(r"C:\work\b.txt")]);
+        let plan = transfer(
+            &fs,
+            true,
+            r"D:\dst",
+            &[
+                (r"C:\work\a.txt", &url(r"C:\work\a.txt")),
+                (r"C:\work\b.txt", &url(r"C:\work\b.txt")),
+            ],
+        );
+
+        let changes = plan.resolve(
+            &store,
+            true,
+            Some(&info(
+                vec![
+                    (
+                        PathBuf::from(r"C:\work\a.txt"),
+                        PathBuf::from(r"D:\dst\a.txt"),
+                    ),
+                    (
+                        PathBuf::from(r"C:\work\b.txt"),
+                        PathBuf::from(r"D:\dst\b.txt"),
+                    ),
+                ],
+                vec![SourceFs(fs.clone())], // 項目は 2 件なのに FS は 1 件しかない。
+                Vec::new(),
+                Vec::new(),
+                HashMap::new(),
+            )),
+        );
+        assert!(
+            changes.is_empty(),
+            "出所 FS の列がずれた実績は転送側も対象外"
+        );
+
+        let forget_plan = forget(
+            &fs,
+            &[
+                (r"C:\work\a.txt", &url(r"C:\work\a.txt")),
+                (r"C:\work\b.txt", &url(r"C:\work\b.txt")),
+            ],
+        );
+        let changes = forget_plan.resolve(
+            &store,
+            false,
+            Some(&info(
+                Vec::new(),
+                Vec::new(),
+                vec![
+                    PathBuf::from(r"C:\work\a.txt"),
+                    PathBuf::from(r"C:\work\b.txt"),
+                ],
+                vec![SourceFs(fs.clone())], // 削除項目は 2 件なのに FS は 1 件しかない。
+                HashMap::new(),
+            )),
+        );
+        assert!(
+            changes.is_empty(),
+            "出所 FS の列がずれた実績は削除側も対象外"
+        );
+    }
+
+    /// 展開（引き上げ・降下集約）で子へ分かれた項目も、出所 FS ごとに正しい親のキーへ
+    /// 結び付く。境界パスが同じ別の接続先の子でも取り違えない。
+    #[test]
+    fn descended_children_of_two_hosts_follow_their_own_top_key() {
+        let fs_a = mock_fs();
+        let fs_b = mock_fs();
+        let top_a = VirtualPath::from_string("sftp://host-a/A").to_canonical_url();
+        let top_b = VirtualPath::from_string("sftp://host-b/A").to_canonical_url();
+        let child_a = VirtualPath::from_string("sftp://host-a/A/x").to_canonical_url();
+        let child_b = VirtualPath::from_string("sftp://host-b/A/x").to_canonical_url();
+
+        let store = TagManager::new();
+        let tag1 = store.create("tag1", TagColor::Red).id;
+        let tag2 = store.create("tag2", TagColor::Blue).id;
+        store.assign_all(&child_a, std::slice::from_ref(&tag1));
+        store.assign_all(&child_b, std::slice::from_ref(&tag2));
+
+        let mut sources = TagSourceKeys::default();
+        sources.insert(&fs_a, PathBuf::from("/A"), top_a);
+        sources.insert(&fs_b, PathBuf::from("/A"), top_b);
+        let plan = TagFollowPlan::Transfer {
+            is_move: true,
+            dest_dir: physical(r"D:\d"),
+            sources,
+            rel_dirs: HashMap::new(),
+        };
+        // 子の境界パスはどちらのホストでも `/A/x` で重なるが、`DescendedPlacement` の内容は
+        // 構造だけから決まるので同じ内容で構わない（出所 FS で `top_src` を引き分ける）。
+        let descended = HashMap::from([(
+            PathBuf::from("/A/x"),
+            descended_placement("/A", &["A"], "x"),
+        )]);
+
+        let changes = plan.resolve(
+            &store,
+            true,
+            Some(&info(
+                vec![
+                    (PathBuf::from("/A/x"), PathBuf::from(r"D:\d\x")),
+                    (PathBuf::from("/A/x"), PathBuf::from(r"D:\d\x (2)")),
+                ],
+                vec![SourceFs(fs_a.clone()), SourceFs(fs_b.clone())],
+                Vec::new(),
+                Vec::new(),
+                descended,
+            )),
+        );
+        apply_all(&store, &changes);
+
+        assert_eq!(store.assigned_ids(&url(r"D:\d\x")), vec![tag1]);
+        assert_eq!(store.assigned_ids(&url(r"D:\d\x (2)")), vec![tag2]);
+        assert!(store.assigned_ids(&child_a).is_empty());
+        assert!(store.assigned_ids(&child_b).is_empty());
     }
 }

@@ -185,11 +185,12 @@ impl TagController {
             .collect()
     }
 
-    /// 転送 / 削除の項目列に添える「転送へ渡すパス → 同一性キー」の表（#2069）。
+    /// 転送 / 削除の項目列に添える「転送へ渡すパス → 同一性キー」の表（#2069 / #2073）。
     ///
-    /// `entries` は `(一覧の行の値＝境界形へ落とす前のパス, 表示名, 転送へ渡すパス)`。キーは
-    /// 1 つめと 2 つめから、表の鍵は 3 つめから作る。規則は [`drag_source_keys`](Self::drag_source_keys)
-    /// と同じ 2 分岐——ツリーは選択ノードの `VirtualPath` から `location_identity_key`、一覧は
+    /// `entries` は `(一覧の行の値＝境界形へ落とす前のパス, 表示名, 転送へ渡す FS, 転送へ渡す
+    /// パス)`。キーは 1 つめと 2 つめから、表の鍵は 3 つめ（FS）と 4 つめ（パス）から作る。
+    /// キーの導出規則は [`drag_source_keys`](Self::drag_source_keys) と同じ 2 分岐——ツリーは
+    /// 選択ノードの `VirtualPath` から `location_identity_key`、一覧は
     /// `identity_key_of(current, name, 行の値)`（`item_identity_key` と同じ）。**転送の項目列
     /// （`TransferSource::path`）から導き直してはいけない**——あちらは FS 境界形で、横断集約一覧の
     /// 接続型 FS の行は `/home/alice/a.txt`、ツリーの Google Drive / Box ノードは末尾 ID だけになり、
@@ -198,45 +199,32 @@ impl TagController {
     /// タグを使っていない利用者（ストアが無い / 空）には導出コストを掛けず空の表を返す。導けない
     /// 項目（セクション見出しの配下など）は落ちる。
     ///
-    /// # 同じ境界パスで別のキーになる項目は追従しない
+    /// # 鍵は `(出所 FS, 境界パス)`
     ///
-    /// 表の鍵は境界パスで、完了実績（`TransferUndoInfo::items` / `deleted_paths`）も FS を
-    /// 持たない境界パスで返るため、横断集約一覧で**別の接続先の同じパス**（`sftp://host-a/home/a.txt`
-    /// と `sftp://host-b/home/a.txt` はどちらも `/home/a.txt`）を同時に選ぶと、実績からどちらの
-    /// 項目かを区別できない。片方の表を残すと、移動ではその項目のタグが**両方の宛先へ**付き、
-    /// 恒久削除ではもう片方の付与が残る。取り違えるくらいなら追従しない——衝突した境界パスは
-    /// **両方とも表から落とし**、付与は旧キーに残る（実体が動いた後は「見つからない付与の掃除」で
-    /// 落ちる）。実績が項目を区別できる識別子を運ぶようになるまでの倒し方（PR#2071 レビュー）。
+    /// 完了実績（`TransferUndoInfo::item_src_fs` / `deleted_src_fs`）が `items` / `deleted_paths`
+    /// と同順・同数で出所 FS を運ぶので、横断集約一覧で**別の接続先の同じ境界パス**
+    /// （`sftp://host-a/home/a.txt` と `sftp://host-b/home/a.txt` はどちらも `/home/a.txt`）を
+    /// 同時に選んでも、実績の FS で引き分けて区別できる（#2073）。
     pub fn transfer_tag_keys<'a>(
         state: &WindowState,
-        entries: impl IntoIterator<Item = (&'a Path, &'a str, PathBuf)>,
+        entries: impl IntoIterator<
+            Item = (
+                &'a Path,
+                &'a str,
+                &'a std::sync::Arc<dyn crate::domain::FileSystem>,
+                PathBuf,
+            ),
+        >,
     ) -> crate::application::tag_follow::TagSourceKeys {
         if !state.ui.tags.store().is_some_and(|s| !s.is_empty()) {
             return Default::default();
         }
         let mut table = crate::application::tag_follow::TagSourceKeys::default();
-        let mut ambiguous: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
-        for (item_path, name, transfer_path) in entries {
+        for (item_path, name, fs, transfer_path) in entries {
             let Some(key) = Self::selection_item_key(state, name, item_path) else {
                 continue;
             };
-            match table.get(&transfer_path) {
-                Some(existing) if *existing != key => {
-                    log::warn!(
-                        "タグ追従: 境界パス {} に別のキー（{} / {}）が重なるので追従しない",
-                        transfer_path.display(),
-                        existing,
-                        key
-                    );
-                    ambiguous.insert(transfer_path);
-                }
-                _ => {
-                    table.insert(transfer_path, key);
-                }
-            }
-        }
-        for path in &ambiguous {
-            table.remove(path);
+            table.insert(fs, transfer_path, key);
         }
         table
     }

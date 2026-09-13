@@ -1646,16 +1646,8 @@ impl UndoController {
                 (Vec::new(), changed)
             }
             None => {
-                let outcome = undo_info.map(|i| i.items.as_slice()).unwrap_or(&[]);
-                // 削除の実績（どれが消えたか）。転送は空のまま（あちらは `outcome` で足りる）。
-                let deleted = undo_info.map(|i| i.deleted_paths.as_slice()).unwrap_or(&[]);
-                // 展開（#1984 / #1439）で子へ分かれた項目の出所キーを組むための配置。
-                let empty_descended = HashMap::new();
-                let descended = undo_info
-                    .map(|i| &i.descended_placements)
-                    .unwrap_or(&empty_descended);
                 let changes = plan
-                    .map(|p| p.resolve(&store, success, outcome, deleted, descended))
+                    .map(|p| p.resolve(&store, success, undo_info))
                     .unwrap_or_default();
                 let changed = tag_follow::apply_all(&store, &changes);
                 (changes, changed)

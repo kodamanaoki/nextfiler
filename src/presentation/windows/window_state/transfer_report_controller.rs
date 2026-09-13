@@ -347,9 +347,11 @@ impl TransferReportController {
         // 行のパス自身から組む——降下展開後の葉は元の表に無く、ローカルならパス自身が正規形
         // になる。接続型 FS / フラット ID の出所では境界パスから戻せないので、再試行の追従は
         // 効かない（#2069 の残件として認識済み・未起票）。
-        let tag_keys = crate::application::tag_follow::source_keys(
+        let tag_keys = crate::application::tag_follow::source_keys_of(
             None,
-            sources.iter().map(|s| (s.path.as_path(), s.name.as_str())),
+            sources
+                .iter()
+                .map(|s| (&s.fs, s.path.as_path(), s.name.as_str())),
         );
         crate::presentation::windows::window_state::FileOperationController::submit_transfer_with_policy(
             state,

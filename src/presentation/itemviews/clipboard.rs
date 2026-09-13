@@ -513,7 +513,8 @@ pub struct VirtualClipboardSource {
     /// top-level の（パス, 表示名）。フラット ID の FS（Google Drive）では名前をパスから
     /// 復元できないため、選択時点の表示名を併せて持つ（#467 と同じ理由）。
     pub items: Vec<(PathBuf, String)>,
-    /// コピー時に確定した転送追従（#1319）の出所キー表（`(項目パス → 同一性キー)`, #2069）。
+    /// コピー時に確定した転送追従（#1319）の出所キー表（`(出所 FS, 項目パス) → 同一性キー`,
+    /// #2069 / #2073）。
     ///
     /// `items` のパスは境界形（接続型は `/remote/a.txt`、ツリーの GD/Box ノードは末尾 ID）なので
     /// そこからは復元できない。貼り付けは選択やペインが変わった後にも起きるため、**コピーした
@@ -815,13 +816,19 @@ mod tests {
     /// 確定させた表をそのまま写す。
     #[test]
     fn virtual_copy_remembers_the_tag_keys_confirmed_at_copy_time() {
-        let tag_keys = crate::application::tag_follow::TagSourceKeys::from([(
-            PathBuf::from("/remote/a.txt"),
-            "sftp://host/remote/a.txt".to_string(),
-        )]);
+        use std::collections::HashMap;
+
+        let fs = mock_fs();
+        let tag_keys = crate::application::tag_follow::TagSourceKeys::single_fs(
+            fs.clone(),
+            HashMap::from([(
+                PathBuf::from("/remote/a.txt"),
+                "sftp://host/remote/a.txt".to_string(),
+            )]),
+        );
         let mut state = ClipboardState::new();
         state.mark_virtual_copy(
-            mock_fs(),
+            fs,
             vec![(PathBuf::from("/remote/a.txt"), "a.txt".to_string())],
             tag_keys.clone(),
         );
