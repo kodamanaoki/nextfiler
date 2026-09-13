@@ -1,16 +1,25 @@
-//! ジョブ由来モーダルの排他が拠って立つ前提を固定する（#1475）。
+//! ジョブ由来モーダルを開く型の集合を固定する（#1475）。
 //!
 //! # 何を守るか
 //!
 //! `Win32JobUiDelegate`（`src/presentation/windows/job_ui_delegate.rs`）は**ワーカースレッドで
 //! モーダルループを回す**意図的な例外（#1958）で、その module doc は安全である根拠を列挙して
-//! いる。そのうちの 1 点「ジョブ由来のモーダルが 2 枚同時に出ることは無い」は、起票時点では
-//! **`JobContext::ui` を叩く 4 つのジョブ型がどれも `lane()` を実装しない＝既定の
-//! `JobLane::Exclusive`（単一ワーカーの直列実行）である**ことに拠っていた。
+//! いる。そのうちの 1 点「ジョブ由来のモーダルが 2 枚同時に出ることは無い」は、この型の門
+//! （`modal_gate`）が `JobUiDelegate` の 2 メソッドを直列にすることで成り立つ。門が全経路を
+//! 覆うのは、`JobContext::ui` を叩く型がどれも `Arc<dyn JobUiDelegate>` 越しに同じ
+//! 1 インスタンスへ届くからで、doc はその型を名指しで 4 つ挙げている。ここではその集合を
+//! 固定し、5 つ目が生えたら doc の一覧を揃えさせる。
 //!
-//! この前提はソースのどこにも検査されておらず、doc コメントだけが守っていた。Exclusive レーンを
-//! 並列化する（#1475）とこの根拠は消えるので、**並列化より前に**現状の前提を機械で固定し、
-//! 分割がそれを壊した瞬間に赤くする。
+//! # 経緯（#1475 より前の前提）
+//!
+//! 起票時点の根拠は別だった——**この 4 型がどれも `lane()` を実装しない＝既定の
+//! `JobLane::Exclusive`（当時は単一ワーカーの直列実行）である**こと。この検査はまずその前提を
+//! 固定する形で入り（`documented_ctx_ui_users_do_not_implement_lane`）、Exclusive レーンが
+//! キーの交わらないジョブを並走させるようになった時点で、排他の根拠が門へ移ったので
+//! その 1 本を退役させた。**`lane()` の有無はもう安全性と無関係**で、縛り続けると
+//! 「なぜこの 4 型だけレーンを変えてはいけないのか」という嘘の規則が残る。
+//! 門そのものの振る舞いは `job_ui_delegate.rs` の
+//! `a_second_job_modal_waits_for_the_first_to_close` が関門つきモックで固定している。
 //!
 //! # 縛りの形
 //!
@@ -18,8 +27,7 @@
 //! 拾って、それを囲む `impl` の Self 型を集める。
 //!
 //! 1. 集合が [`DOCUMENTED_USERS`] と**一致する**（増えても減っても赤）
-//! 2. その各型の `impl FileJob for <型>` に `fn lane` が**無い**
-//! 3. 拾えた件数の下限（陽性対照, #1411）——全ファイルが「対象外」に倒れても
+//! 2. 拾えた件数の下限（陽性対照, #1411）——全ファイルが「対象外」に倒れても
 //!    `assert!(offenders.is_empty())` は緑になるので、件数そのものも固定する
 //!
 //! # 走査器が見なければならないもの
@@ -44,7 +52,7 @@ use syn::visit::Visit;
 /// `docs/dev/architecture/job_queue_visibility.md`（前提 3）が同じ 4 つを挙げている。
 const DOCUMENTED_USERS: [&str; 4] = ["CopyJob", "MoveJob", "ExtractJob", "SyncApplyJob"];
 
-/// 走査対象のトレイト。`lane()` の有無はこの impl の中だけを見る。
+/// ジョブのトレイト。陽性対照で「4 型の impl が見えている」ことを数えるのに使う。
 const JOB_TRAIT: &str = "FileJob";
 
 /// `ctx.ui` の参照 1 件。
@@ -58,12 +66,11 @@ struct UiUse {
     inherent: bool,
 }
 
-/// `impl FileJob for <型>` 1 件と、その中に `fn lane` があるか。
+/// `impl FileJob for <型>` 1 件。
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct JobImpl {
     file: String,
     ty: String,
-    has_lane: bool,
 }
 
 #[derive(Default)]
@@ -153,14 +160,9 @@ impl<'ast> Visit<'ast> for Visitor<'_> {
             .and_then(|(_, path, _)| path.segments.last().map(|s| s.ident.to_string()));
         let self_ty = type_name(&node.self_ty);
         if trait_name.as_deref() == Some(JOB_TRAIT) {
-            let has_lane = node
-                .items
-                .iter()
-                .any(|item| matches!(item, syn::ImplItem::Fn(f) if f.sig.ident == "lane"));
             self.out.job_impls.push(JobImpl {
                 file: self.file.to_string(),
                 ty: self_ty.clone(),
-                has_lane,
             });
         }
         self.impls.push(ImplFrame {
@@ -303,26 +305,6 @@ fn ctx_ui_users_are_exactly_the_documented_four() {
     );
 }
 
-#[test]
-fn documented_ctx_ui_users_do_not_implement_lane() {
-    let scan = scan_repo();
-    for ty in DOCUMENTED_USERS {
-        let impls: Vec<&JobImpl> = scan.job_impls.iter().filter(|i| i.ty == ty).collect();
-        assert_eq!(
-            impls.len(),
-            1,
-            "`impl {JOB_TRAIT} for {ty}` が 1 つでない: {impls:?}"
-        );
-        assert!(
-            !impls[0].has_lane,
-            "{ty} が `lane()` を実装している（{}）。ジョブ由来モーダルの排他は「この 4 型が \
-             既定の Exclusive レーン（単一ワーカー）で走る」ことに拠っているので、レーンを \
-             変えるなら排他をレーンから切り離してからにする（#1475 前提 3）",
-            impls[0].file
-        );
-    }
-}
-
 /// 陽性対照。走査が空振りしていれば上の 2 本は「対象外」で緑になりうる。
 #[test]
 fn the_scan_finds_the_known_uses() {
@@ -351,13 +333,15 @@ fn the_scan_finds_the_known_uses() {
         sync.inherent,
         "SyncApplyJob の `ctx.ui` は inherent impl の中にある"
     );
-    // `lane()` を実装する型が実在することも見る（`has_lane` の判定が常に false なら
-    // `documented_ctx_ui_users_do_not_implement_lane` は永久に緑になる）。
-    assert!(
-        scan.job_impls.iter().any(|i| i.has_lane),
-        "`lane()` を実装する `impl {JOB_TRAIT}` が 1 つも見つからない: {:?}",
-        scan.job_impls
-    );
+    // 4 型の `impl FileJob` が見えていることも固定する（集合の一致は `ctx.ui` の側だけで
+    // 決まるので、impl の走査が空振りしても気付けない）。
+    for ty in DOCUMENTED_USERS {
+        assert!(
+            scan.job_impls.iter().any(|i| i.ty == ty),
+            "`impl {JOB_TRAIT} for {ty}` が見つからない: {:?}",
+            scan.job_impls
+        );
+    }
 }
 
 /// 走査器の固定: inherent impl・trait impl・自由関数・クロージャ越し・`mod tests` の落とし・
@@ -400,17 +384,9 @@ fn the_scanner_sees_inherent_impls() {
             ("<free fn free>".to_string(), false),
         ]
     );
-    let lanes: Vec<(String, bool)> = scan
-        .job_impls
-        .iter()
-        .map(|i| (i.ty.clone(), i.has_lane))
-        .collect();
+    let impls: Vec<String> = scan.job_impls.iter().map(|i| i.ty.clone()).collect();
     assert_eq!(
-        lanes,
-        vec![
-            ("A".to_string(), true),
-            ("B".to_string(), false),
-            ("C".to_string(), false),
-        ]
+        impls,
+        vec!["A".to_string(), "B".to_string(), "C".to_string()]
     );
 }

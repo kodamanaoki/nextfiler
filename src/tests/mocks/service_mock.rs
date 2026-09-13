@@ -219,6 +219,19 @@ pub struct MockDialogService {
     >,
     /// 上書き確認ダイアログに渡された競合情報の記録（#801 の比較材料の検証用）。
     pub overwrite_conflicts: Arc<Mutex<Vec<crate::domain::job_ui::ConflictInfo>>>,
+    /// 上書き確認ダイアログの**関門**（#1475）。`true` の間、`show_overwrite_confirm_dialog` は
+    /// 入口で `overwrite_events` に `"enter"` を積んだまま戻らず、利用者がダイアログを閉じるまで
+    /// モーダルループが回り続ける状態を模す。[`release_overwrite_dialogs`] で開ける。
+    ///
+    /// 「2 枚目が 1 枚目の閉じる前に開かない」は、**1 枚目を開いたまま**にしないと測れない
+    /// ——即座に戻るモックでは、門があってもなくても呼び出し列は同じになる（#1689 の
+    /// 「関門つきモックで未完了を作る」と同じ形）。
+    ///
+    /// [`release_overwrite_dialogs`]: Self::release_overwrite_dialogs
+    pub overwrite_hold: Arc<(Mutex<bool>, std::sync::Condvar)>,
+    /// 上書き確認ダイアログの入口（`"enter"`）と出口（`"exit"`）の列。門の有無は
+    /// この並び（`enter, exit, enter, exit` か `enter, enter, …` か）で見る。
+    pub overwrite_events: Arc<Mutex<Vec<&'static str>>>,
     pub registered_folder_results: Arc<Mutex<VecDeque<RegisteredFolderDialogResult>>>,
     /// 一括リネームダイアログ（#935）の戻り値。`None` を積むとキャンセル相当。
     pub batch_rename_results:
@@ -322,6 +335,8 @@ impl MockDialogService {
             delete_confirm_permanent: Arc::new(Mutex::new(None)),
             overwrite_results: Arc::new(Mutex::new(VecDeque::new())),
             overwrite_conflicts: Arc::new(Mutex::new(Vec::new())),
+            overwrite_hold: Arc::new((Mutex::new(false), std::sync::Condvar::new())),
+            overwrite_events: Arc::new(Mutex::new(Vec::new())),
             registered_folder_results: Arc::new(Mutex::new(VecDeque::new())),
             batch_rename_results: Arc::new(Mutex::new(VecDeque::new())),
             batch_rename_items: Arc::new(Mutex::new(Vec::new())),
@@ -510,6 +525,17 @@ impl MockDialogService {
         result: crate::presentation::dialogs::overwrite_confirm_dialog::OverwriteChoice,
     ) {
         self.overwrite_results.lock().unwrap().push_back(result);
+    }
+
+    /// 以後の上書き確認ダイアログを開いたままにする（[`overwrite_hold`](Self::overwrite_hold)）。
+    pub fn hold_overwrite_dialogs(&self) {
+        *self.overwrite_hold.0.lock().unwrap() = true;
+    }
+
+    /// 開いたままの上書き確認ダイアログを全部閉じる（以後は即座に戻る）。
+    pub fn release_overwrite_dialogs(&self) {
+        *self.overwrite_hold.0.lock().unwrap() = false;
+        self.overwrite_hold.1.notify_all();
     }
 
     pub fn push_confirm_result(&self, result: bool) {
@@ -893,6 +919,15 @@ impl DialogService for MockDialogService {
             .lock()
             .unwrap()
             .push(conflict.clone());
+        self.overwrite_events.lock().unwrap().push("enter");
+        {
+            let (held, opened) = &*self.overwrite_hold;
+            let mut guard = held.lock().unwrap();
+            while *guard {
+                guard = opened.wait(guard).unwrap();
+            }
+        }
+        self.overwrite_events.lock().unwrap().push("exit");
         self.overwrite_results
             .lock()
             .unwrap()
