@@ -1833,6 +1833,7 @@ impl Dispatcher {
                 recv(self.done_rx) -> message => {
                     // `done_tx` は自分が持っているので切断は無い。
                     if let Ok(id) = message {
+                        log::debug!("dispatcher: finished job {}", id.to_raw());
                         self.running.retain(|(running_id, _)| *running_id != id);
                     }
                 }
@@ -1857,6 +1858,11 @@ impl Dispatcher {
         } else {
             vec![ResourceKey::All]
         };
+        log::debug!(
+            "dispatcher: queued job {} keys={keys:?} queue={}",
+            id.to_raw(),
+            self.queue.len() + 1
+        );
         self.queue.push_back(Pending { id, job, keys });
     }
 
@@ -1870,6 +1876,13 @@ impl Dispatcher {
             let Some(pending) = self.queue.remove(index) else {
                 continue;
             };
+            // 実機検証の観測点（`RUST_LOG=debug`）。何がどのキーで並走したかはここでしか分からない。
+            log::debug!(
+                "dispatcher: start job {} keys={:?} running={}",
+                pending.id.to_raw(),
+                pending.keys,
+                self.running.len() + 1
+            );
             self.running.push((pending.id, pending.keys));
             let notifier = self.notifier.clone();
             let tokens = self.cancellation_tokens.clone();

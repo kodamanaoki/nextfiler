@@ -660,7 +660,7 @@ fn identity_base(fs: &dyn FileSystem) -> &dyn FileSystem {
 /// 比較器（ordinal な大小無視比較）は `JobManager` 側（application 層）が
 /// `infrastructure::path_identity::same_wide` で持つ。素の `Vec<u16>` の等値で比べる形にすると、
 /// 綴りの大小だけが違う別名を誤って別キーと判定し、同一デバイスへの同時書き込みが起きる。
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum ResourceKey {
     /// ローカルボリューム。`\\?\Volume{GUID}\` 形式の UTF-16 列（NUL 終端なし）。
     Volume(Vec<u16>),
@@ -676,6 +676,19 @@ pub enum ResourceKey {
     /// 競合する**——空のキーやパス文字列の代用より安全側（常に直列）に倒す。同じ実体を別キーと
     /// 誤認して同時実行させるより、無関係なジョブを直列化してしまう方がまだ安全である。
     All,
+}
+
+/// 文字列のキーは綴りで出す（UTF-16 のコードユニット列のままでは、ログでもテストの失敗
+/// メッセージでも読めない）。表示用なので lossy でよい——同一性の判定には使わない。
+impl std::fmt::Debug for ResourceKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Volume(text) => write!(f, "Volume({:?})", String::from_utf16_lossy(text)),
+            Self::Share(text) => write!(f, "Share({:?})", String::from_utf16_lossy(text)),
+            Self::Instance(addr) => write!(f, "Instance({addr:#x})"),
+            Self::All => write!(f, "All"),
+        }
+    }
 }
 
 /// Returns true if `a` and `b` are the **same filesystem instance**.
