@@ -349,7 +349,7 @@ pub struct PendingTransfer {
     /// **Redo だけが黙って平坦化する**（別フォルダーの同名ファイルが 1 つの宛先で衝突する
     /// ＝この機能が防ぐはずのもの）。
     pub placements: ItemPlacements,
-    /// 降下集約（#1984）の指示を含む転送か。
+    /// 降下集約（#1984）の指示を含む転送か。引き上げ（#1439）も含む。
     ///
     /// move の Undo は**項目ごとの戻し先**を要する（#2030）——降下した転送の項目は
     /// `src_dir` の直下ではなく階層の奥に居て、宛先では畳んだ名前を名乗っているため。印を
@@ -380,7 +380,7 @@ impl PendingTransfer {
             dest_dir,
             src_dir,
             placements: ItemPlacements::of_sources(sources),
-            descended: sources.iter().any(|s| s.flatten_descend.is_some()),
+            descended: sources.iter().any(|s| s.descend.is_some()),
         }
     }
 }
@@ -1649,8 +1649,13 @@ impl UndoController {
                 let outcome = undo_info.map(|i| i.items.as_slice()).unwrap_or(&[]);
                 // 削除の実績（どれが消えたか）。転送は空のまま（あちらは `outcome` で足りる）。
                 let deleted = undo_info.map(|i| i.deleted_paths.as_slice()).unwrap_or(&[]);
+                // 展開（#1984 / #1439）で子へ分かれた項目の出所キーを組むための配置。
+                let empty_descended = HashMap::new();
+                let descended = undo_info
+                    .map(|i| &i.descended_placements)
+                    .unwrap_or(&empty_descended);
                 let changes = plan
-                    .map(|p| p.resolve(&store, success, outcome, deleted))
+                    .map(|p| p.resolve(&store, success, outcome, deleted, descended))
                     .unwrap_or_default();
                 let changed = tag_follow::apply_all(&store, &changes);
                 (changes, changed)
@@ -2074,6 +2079,7 @@ impl UndoController {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::file_system::Descend;
     use crate::tests::mocks::file_system_mock::MockFileSystem;
     use crate::tests::temp_files::TempConfig;
 
@@ -2561,7 +2567,7 @@ mod tests {
             fs: fs.clone(),
             rel_dir: Vec::new(),
             dest_name: None,
-            flatten_descend: None,
+            descend: None,
         };
 
         let single = PendingDelete::from_sources(&[
@@ -3361,7 +3367,7 @@ mod tests {
                 fs: fs.clone(),
                 rel_dir: Vec::new(),
                 dest_name: None,
-                flatten_descend: None,
+                descend: None,
             }
             .with_rel_dir(
                 crate::domain::file_system::RelativeLocation::from_joined("src\\a", '\\').as_ref(),
@@ -3372,7 +3378,7 @@ mod tests {
                 fs: fs.clone(),
                 rel_dir: Vec::new(),
                 dest_name: None,
-                flatten_descend: None,
+                descend: None,
             },
         ];
         let pt = PendingTransfer::from_sources(
@@ -3512,10 +3518,12 @@ mod tests {
     }
 
     /// 展開が積んだ配置 1 件（#2033）。`origin` は「戻し先から見た元の親の実名列」と「元の実名」。
+    /// `top_src` は投入したトップレベル項目の FS 境界パス（#1319）。
     fn placed(
         dest_name: &str,
         origin_rel: &[&str],
         origin_name: &str,
+        top_src: &str,
     ) -> crate::domain::file_system::DescendedPlacement {
         crate::domain::file_system::DescendedPlacement {
             dest_name: Some(dest_name.to_string()),
@@ -3524,6 +3532,7 @@ mod tests {
                 rel_dir: origin_rel.iter().map(|s| s.to_string()).collect(),
                 name: origin_name.to_string(),
             }),
+            top_src: PathBuf::from(top_src),
         }
     }
 
@@ -3546,11 +3555,11 @@ mod tests {
             descended_placements: HashMap::from([
                 (
                     PathBuf::from("C:\\proj\\img\\a\\x.png"),
-                    placed("img_a_x.png", &["img", "a"], "x.png"),
+                    placed("img_a_x.png", &["img", "a"], "x.png", r"C:\proj\img"),
                 ),
                 (
                     PathBuf::from("C:\\proj\\img\\b\\x.png"),
-                    placed("img_b_x.png", &["img", "b"], "x.png"),
+                    placed("img_b_x.png", &["img", "b"], "x.png", r"C:\proj\img"),
                 ),
             ]),
             ..clean_info()
@@ -3574,7 +3583,7 @@ mod tests {
         let placements = if descended {
             HashMap::from([(
                 PathBuf::from("gdrive://child"),
-                placed("img_x.png", &["img"], "x.png"),
+                placed("img_x.png", &["img"], "x.png", "gdrive://img"),
             )])
         } else {
             HashMap::new()
@@ -3603,7 +3612,7 @@ mod tests {
             &fs,
         )
         .remove(0)
-        .with_flatten_descend(Some('_'));
+        .with_descend(Some(Descend::Flatten { separator: '_' }));
         let plain = TransferSource::all_from(
             vec![PathBuf::from("C:\\proj\\top.txt")],
             vec!["top.txt".to_string()],
@@ -3767,7 +3776,12 @@ mod tests {
             items: vec![(src.clone(), dest.clone())],
             descended_placements: HashMap::from([(
                 src,
-                placed("Photo Album_資料.txt", &["Photo Album"], "資料.txt"),
+                placed(
+                    "Photo Album_資料.txt",
+                    &["Photo Album"],
+                    "資料.txt",
+                    "https://tenant.sharepoint.com/sites/Team/Shared%20Documents/Photo%20Album",
+                ),
             )]),
             ..clean_info()
         };
@@ -3930,7 +3944,7 @@ mod tests {
             items: vec![(src.clone(), dest.clone())],
             descended_placements: HashMap::from([(
                 src,
-                placed("img_a-b.txt", &["img"], "a*b.txt"),
+                placed("img_a-b.txt", &["img"], "a*b.txt", r"C:\proj\img"),
             )]),
             ..clean_info()
         };
@@ -3973,6 +3987,7 @@ mod tests {
                     rel_dir: Vec::new(),
                     name: "top.txt".to_string(),
                 }),
+                top_src: loose_src.clone(),
             },
         );
         let rec = build_transfer_record(descending_move(&fs), Some(info));

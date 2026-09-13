@@ -210,6 +210,8 @@ fn every_job_submission_path_sets_an_operation_label() {
         (OPERATIONS, "open_transfer_to_registered_folder"),
         (OPERATIONS, "submit_duplicate"),
         (OPERATIONS, "open_partial_extract"),
+        // フォルダーの中身を引き上げ（#1439）。宛先がカレント固定の移動で、入口が別。
+        (OPERATIONS, "handle_lift_contents"),
         // #2018 で新設した 9 経路。
         (OPERATIONS, "open_create_dir"),
         (OPERATIONS, "handle_create_file"),

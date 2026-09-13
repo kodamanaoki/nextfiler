@@ -113,6 +113,10 @@ define_menu_ids! {
     IDM_EDIT_COPY_AS;
     /// 別名で移動（#1473）。[`IDM_EDIT_COPY_AS`] の移動版。
     IDM_EDIT_MOVE_AS;
+    /// フォルダーの中身を引き上げ（#1439）。選択フォルダーの直下の子をカレントへ移動し、
+    /// 空になったフォルダーを消す。メニューバーには載せず、コマンドパレット・
+    /// コンテキストメニュー・`[keybindings]` から呼ぶ。
+    IDM_EDIT_LIFT_CONTENTS;
     IDM_EDIT_DELETE;
     /// ごみ箱を経由しない恒久削除（#862、`Shift+Delete` / `Shift+D`）。Undo 対象外。
     IDM_EDIT_DELETE_PERMANENT;

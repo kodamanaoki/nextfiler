@@ -19,7 +19,7 @@ fn srcs(items: Vec<(PathBuf, String, Arc<dyn FileSystem>)>) -> Vec<TransferSourc
         .into_iter()
         .map(|(path, name, fs)| TransferSource {
             dest_name: None,
-            flatten_descend: None,
+            descend: None,
             path,
             name,
             fs,

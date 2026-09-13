@@ -134,6 +134,7 @@ menu-copy-path-extended = Copy Long Path Form(&L)
 menu-copy-path-short = Copy 8.3 Short Form(&8)
 menu-clipboard-paste = Paste from Clipboard(&V)
 menu-paste-into-folder = Paste into Selected Folder(&J)
+menu-lift-contents = Lift Folder Contents(&L)
 menu-edit-restore = Restore(&U)
 menu-edit-restore-all = Restore All(&L)
 menu-edit-empty-recycle-bin = Empty Recycle Bin(&S)
@@ -261,6 +262,8 @@ error-root-not-deletable = Drives and cloud service roots cannot be deleted
 error-source-fs-unavailable = Could not open the source location. Check the connection or sign-in state
 # Copy As / Move As (#1473) take exactly one item. Wildcard renaming of several items is a later stage.
 error-transfer-as-single-only = Copy As / Move As work on exactly one selected item
+# Lift Folder Contents (#1439) only accepts folders.
+error-lift-folders-only = Lift Folder Contents works only on folders
 
 # Confirmation shown before a copy / move runs (#1484). Off by default; only appears when turned on.
 confirm-transfer-copy-title = Confirm copy
@@ -269,6 +272,12 @@ confirm-transfer-copy-one = Copy "{ $name }" to "{ $dest }"?
 confirm-transfer-move-one = Move "{ $name }" to "{ $dest }"?
 confirm-transfer-copy = Copy { $count } item(s) to "{ $dest }"?
 confirm-transfer-move = Move { $count } item(s) to "{ $dest }"?
+
+# Confirmation shown before lifting folder contents (#1439). Always shown regardless of settings
+# (destructive operation).
+confirm-lift-title = Confirm Lift
+confirm-lift-one = Move the contents of "{ $name }" into "{ $dest }" and delete the emptied folder?
+confirm-lift = Move the contents of { $count } folders into "{ $dest }" and delete the emptied folders?
 
 # Confirmation shown before a duplicate runs (#1924). Gated by the copy toggle (before_copy).
 # No destination is shown - it is always the same folder. Not shown for a single item, where
@@ -288,6 +297,7 @@ cmd-edit-copy-flatten = Copy Flattening Folders
 cmd-edit-move-flatten = Move Flattening Folders
 cmd-edit-copy-as = Copy As
 cmd-edit-move-as = Move As
+cmd-edit-lift-contents = Lift Folder Contents
 cmd-clipboard-copy = Copy to Clipboard
 cmd-clipboard-cut = Cut to Clipboard
 cmd-copy-path = Copy Full Path
@@ -945,6 +955,7 @@ duration-seconds = about {$seconds} sec
 progress-calculating-size = Calculating size...
 progress-operation-copy = Copying...
 progress-operation-move = Moving...
+progress-operation-lift = Lifting...
 progress-operation-delete = Deleting...
 progress-operation-delete-permanent = Deleting permanently...
 progress-operation-shortcut = Creating shortcut...

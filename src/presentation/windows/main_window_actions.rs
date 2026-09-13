@@ -890,6 +890,22 @@ impl MainWindowActions {
                         } else {
                             builder
                         };
+                        // フォルダーの中身を引き上げ（#1439）。押した行がフォルダーで、レジストリの
+                        // 可否（カレントが書き込み可能・一覧の対象あり）が立つときだけ項目ごと出す
+                        // （#1501 と同じ非掲載方式）。
+                        let builder = if selected_is_dir
+                            && crate::presentation::command_registry::enabled(
+                                menu::IDM_EDIT_LIFT_CONTENTS,
+                                &write_ctx,
+                            ) {
+                            builder.add_icon_item(
+                                menu::IDM_EDIT_LIFT_CONTENTS,
+                                &crate::fl!("menu-lift-contents"),
+                                glyph::MOVE,
+                            )
+                        } else {
+                            builder
+                        };
                         // パス文字列のコピー（#863）。3 種あるのでサブメニューにまとめ、
                         // コンテキストメニューの縦を伸ばさない。HMENU の確保に失敗したら
                         // 黙って省く（他の項目は通常どおり使える）。

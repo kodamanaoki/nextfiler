@@ -96,6 +96,11 @@ dispatch_commands! {
         FileOperationController::handle_transfer_as(state, window, true);
     }
 
+    // フォルダーの中身を引き上げ（#1439）。
+    menu::IDM_EDIT_LIFT_CONTENTS => {
+        FileOperationController::handle_lift_contents(state, window);
+    }
+
     // クリップボード（OS）へのコピー / 切り取り（#872）。上のペイン間転送とは別動作で、
     // シェル製 IDataObject を OleSetClipboard に載せて Explorer 等へ渡す。
     menu::IDM_CLIPBOARD_COPY => {

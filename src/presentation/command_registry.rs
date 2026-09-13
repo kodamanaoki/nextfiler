@@ -908,6 +908,22 @@ pub const COMMANDS: &[Command] = &[
         enabled: needs_movable_target,
         checked: None,
     },
+    // フォルダーの中身を引き上げ（#1439）。対象は**一覧の選択だけ**（ツリーのノードは対象に
+    // しない）で、宛先はカレントなので `needs_writable_and_list_target`（#1412 と同じ）。
+    Command {
+        id: menu::IDM_EDIT_LIFT_CONTENTS,
+        name: "lift-contents",
+        name_key: "cmd-edit-lift-contents",
+        menu_key: None,
+        glyph: Some(glyph::MOVE),
+        accel_key: None,
+        aliases: &["lift", "move-content-up", "unnest"],
+        in_palette: true,
+        scope: Scope::List,
+        category: Category::FileOps,
+        enabled: needs_writable_and_list_target,
+        checked: None,
+    },
     Command {
         id: menu::IDM_EDIT_DELETE,
         name: "delete",
@@ -5045,6 +5061,49 @@ mod tests {
                 .any(|c| builtin_id(c) == Some(menu::IDM_DIR_NEW_WITH_SELECTION)),
             "対照: `list_focused` を見るコマンドはこの文脈で消える（掲載条件は生きている）"
         );
+        assert!(
+            !palette("lift-contents", &tree)
+                .iter()
+                .any(|c| builtin_id(c) == Some(menu::IDM_EDIT_LIFT_CONTENTS)),
+            "引き上げ（#1439）も `list_focused` を見るのでこの文脈で消える"
+        );
+    }
+
+    /// 「フォルダーの中身を引き上げ」（#1439）は、**一覧に選択があり書き込み可能な場所**
+    /// でだけ有効。宛先はカレント固定なので、選択項目を新しいフォルダーへ移動（#1412）と
+    /// 同じ規則（`needs_writable_and_list_target`）。
+    #[test]
+    fn lift_contents_needs_a_list_selection() {
+        assert!(enabled(menu::IDM_EDIT_LIFT_CONTENTS, &full()));
+
+        for (why, ctx) in [
+            (
+                "選択が無い",
+                CommandContext {
+                    has_target: false,
+                    ..full()
+                },
+            ),
+            (
+                "ツリーにフォーカスがある",
+                CommandContext {
+                    list_focused: false,
+                    ..full()
+                },
+            ),
+            (
+                "カレントが読み取り専用",
+                CommandContext {
+                    writable: false,
+                    ..full()
+                },
+            ),
+        ] {
+            assert!(
+                !enabled(menu::IDM_EDIT_LIFT_CONTENTS, &ctx),
+                "{why} のとき無効であるべき"
+            );
+        }
     }
 
     /// #1326 の回帰。ごみ箱を開いていない文脈では復元がパレットに載らない。

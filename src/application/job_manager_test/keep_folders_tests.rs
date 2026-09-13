@@ -38,7 +38,7 @@ fn srcs(items: &[(&str, &str)], fs: &Arc<dyn FileSystem>) -> Vec<TransferSource>
                 .unwrap_or_default();
             TransferSource {
                 dest_name: None,
-                flatten_descend: None,
+                descend: None,
                 path: PathBuf::from(path),
                 name,
                 fs: fs.clone(),

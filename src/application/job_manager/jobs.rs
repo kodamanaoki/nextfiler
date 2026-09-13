@@ -1206,7 +1206,7 @@ impl FileJob for MoveJob {
 
         // 配下の展開（#1984）も Copy と同様。**コピーだけ直して移動を忘れる**のが、対の動詞を
         // 持つ機能で最もありがちな落とし方（#1479 の `move_one` に `new_name` を足したのと
-        // 同じ理由）。
+        // 同じ理由）。引き上げ（#1439）も同じ入口で展開する。
         let expansion = super::flatten_descend::expand_descended(
             &self.items,
             ctx.progress,

@@ -17,8 +17,8 @@
 use super::super::{CopyJob, FileJob, JobContext, MoveJob};
 use crate::domain::error::AppError;
 use crate::domain::file_system::{
-    FileItem, FileSystem, FileType, ProgressInfo, RelativeLocation, TransferSource, UnfinishedItem,
-    UnfinishedKind,
+    Descend, FileItem, FileSystem, FileType, ProgressInfo, RelativeLocation, TransferSource,
+    UnfinishedItem, UnfinishedKind,
 };
 use crate::domain::job_ui::{JobUiDelegate, OverwriteChoice};
 use crate::tests::mocks::{CallLog, FixedChoiceDelegate, MockFileSystem};
@@ -52,7 +52,7 @@ fn marked_dir(path: &str, joined: &str, fs: &Arc<dyn FileSystem>) -> TransferSou
     TransferSource::all_from(vec![PathBuf::from(path)], vec![name.clone()], fs)
         .remove(0)
         .with_flattened_name(rel(joined).as_ref(), &name, SEP)
-        .with_flatten_descend(Some(SEP))
+        .with_descend(Some(Descend::Flatten { separator: SEP }))
 }
 
 /// マークした**ファイル** 1 件。降下の指示は付かない（`apply_placement` はディレクトリに
@@ -62,6 +62,14 @@ fn marked_file(path: &str, joined: &str, fs: &Arc<dyn FileSystem>) -> TransferSo
     TransferSource::all_from(vec![PathBuf::from(path)], vec![name.clone()], fs)
         .remove(0)
         .with_flattened_name(rel(joined).as_ref(), &name, SEP)
+}
+
+/// 引き上げ（#1439）を指示したフォルダー 1 件。名前は畳まない。
+fn lifted_dir(path: &str, fs: &Arc<dyn FileSystem>) -> TransferSource {
+    let name = leaf(path);
+    TransferSource::all_from(vec![PathBuf::from(path)], vec![name], fs)
+        .remove(0)
+        .with_descend(Some(Descend::Lift))
 }
 
 /// `dir` を `children`（`(名前, ディレクトリか)`）を持つフォルダーとして仕込む。
@@ -834,7 +842,7 @@ fn the_origin_is_recorded_with_decoded_real_names() {
         &fs_dyn,
     )
     .remove(0)
-    .with_flatten_descend(Some(SEP));
+    .with_descend(Some(Descend::Flatten { separator: SEP }));
     let info = run_job_undo(move_job(vec![marked], &fs_dyn));
 
     assert_eq!(
@@ -877,6 +885,13 @@ fn the_origin_starts_at_the_marked_folders_real_name() {
             .and_then(|p| p.dest_name.clone()),
         Some("img_a_x.png".to_string()),
         "前向き（Redo 用）は畳んだ名前——同じ枠に両向きが載る"
+    );
+    assert_eq!(
+        info.descended_placements
+            .get(Path::new("C:\\proj\\img\\a\\x.png"))
+            .map(|p| p.top_src.clone()),
+        Some(PathBuf::from("C:\\proj\\img")),
+        "タグ追従（#1319）が投入時の表と結び付けるための、投入したトップレベル項目の境界パス"
     );
 }
 
@@ -1193,5 +1208,204 @@ fn a_cancelled_move_leaves_the_folders() {
         removed(&fs).is_empty(),
         "中断した move は後始末をしない: {:?}",
         removed(&fs)
+    );
+}
+
+// ---- 引き上げ（#1439）: 直下の子をそのまま 1 段上へ ----
+
+/// **本 Issue の中核。** 引き上げは直下の子（ファイルもフォルダーも）をそのまま 1 件 1 項目
+/// にして親へ運ぶ。配下全階層を降りる集中複写と違い、サブフォルダー `inner` はそれ自身が
+/// 1 項目で、中の `c.txt` は展開されない。名前も畳まない（`dest_name` は全て `None`）。
+///
+/// 落ちる条件: `inner` の配下まで降りて `c.txt` を単独の項目にする／名前を畳む。
+#[test]
+fn lift_moves_the_direct_children_as_whole_items() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let fs_dyn: Arc<dyn FileSystem> = fs.clone();
+    put_dir(&fs, "C:\\p\\sub", &[("a.txt", false), ("inner", true)]);
+    put_dir(&fs, "C:\\p\\sub\\inner", &[("c.txt", false)]);
+
+    run_job(move_job(vec![lifted_dir("C:\\p\\sub", &fs_dyn)], &fs_dyn))
+        .expect("移動は成功するべき");
+
+    assert_eq!(
+        moved(&fs),
+        vec![(
+            vec![
+                PathBuf::from("C:\\p\\sub\\a.txt"),
+                PathBuf::from("C:\\p\\sub\\inner"),
+            ],
+            PathBuf::from("D:\\out"),
+        )],
+        "直下の子がそのまま 1 件ずつ渡ること（inner の配下へは降りない）"
+    );
+    assert_eq!(
+        dest_names(&fs),
+        vec![vec![None, None]],
+        "引き上げは名前を畳まない"
+    );
+}
+
+/// 引き上げた項目の出所での居場所は**器の実名**（#2030 / #2033 と同じ導出）。move の Undo が
+/// これを戻し先として使う。
+///
+/// 落ちる条件: 配置を積まない／`dest_name` を付けてしまう。
+#[test]
+fn lift_records_the_container_as_the_origin() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let fs_dyn: Arc<dyn FileSystem> = fs.clone();
+    put_dir(&fs, "C:\\p\\sub", &[("a.txt", false)]);
+
+    let info = run_job_undo(move_job(vec![lifted_dir("C:\\p\\sub", &fs_dyn)], &fs_dyn));
+
+    assert_eq!(
+        origin_of_src(&info, "C:\\p\\sub\\a.txt"),
+        Some((vec!["sub".to_string()], "a.txt".to_string()))
+    );
+    assert_eq!(
+        info.descended_placements
+            .get(Path::new("C:\\p\\sub\\a.txt"))
+            .and_then(|p| p.dest_name.clone()),
+        None,
+        "引き上げは名前を畳まない"
+    );
+    assert_eq!(
+        info.descended_placements
+            .get(Path::new("C:\\p\\sub\\a.txt"))
+            .map(|p| p.top_src.clone()),
+        Some(PathBuf::from("C:\\p\\sub")),
+        "タグ追従（#1319）が投入時の表と結び付けるための、投入したトップレベル項目の境界パス"
+    );
+}
+
+/// move が運び終えたあと、引き上げで開いた器（深さ 0 の [`OpenedSource`]）を消す（#2029）。
+///
+/// 落ちる条件: 器を後始末の対象にしない／子（フォルダーも含む）まで消しに行く。
+#[test]
+fn lift_removes_the_emptied_container_after_the_move() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let fs_dyn: Arc<dyn FileSystem> = fs.clone();
+    put_dir(&fs, "C:\\p\\sub", &[("a.txt", false)]);
+
+    run_job(move_job(vec![lifted_dir("C:\\p\\sub", &fs_dyn)], &fs_dyn))
+        .expect("移動は成功するべき");
+
+    assert_eq!(
+        removed(&fs),
+        vec![PathBuf::from("C:\\p\\sub")],
+        "器だけを 1 回消しに行くこと"
+    );
+}
+
+/// copy では出所が残るのが正しいので、引き上げで開いた器の始末を一切呼ばない。
+///
+/// 落ちる条件: `CopyJob::execute` からも `remove_emptied_sources` を呼んでしまう。
+#[test]
+fn lift_copy_leaves_the_container() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let fs_dyn: Arc<dyn FileSystem> = fs.clone();
+    put_dir(&fs, "C:\\p\\sub", &[("a.txt", false)]);
+
+    run_job(copy_job(vec![lifted_dir("C:\\p\\sub", &fs_dyn)], &fs_dyn))
+        .expect("コピーは成功するべき");
+
+    assert!(
+        removed(&fs).is_empty(),
+        "copy は器を消しに行かない: {:?}",
+        removed(&fs)
+    );
+}
+
+/// 器と同名（大小違いも含む、既定の [`NameEquivalence::IgnoreCase`]）の子は、引き上げた先
+/// （親）で器自身と衝突するので運ばない——一覧に「スキップ」として残す。
+///
+/// 落ちる条件: 同名の子をそのまま運んでしまう（親で器自身と衝突する）／一覧に載せない。
+#[test]
+fn lift_skips_a_child_that_shares_the_containers_name() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let fs_dyn: Arc<dyn FileSystem> = fs.clone();
+    put_dir(&fs, "C:\\p\\sub", &[("SUB", true), ("x.txt", false)]);
+
+    let (res, unfinished) =
+        run_job_unfinished(move_job(vec![lifted_dir("C:\\p\\sub", &fs_dyn)], &fs_dyn));
+    res.expect("移動は成功するべき");
+
+    assert_eq!(
+        moved(&fs),
+        vec![(
+            vec![PathBuf::from("C:\\p\\sub\\x.txt")],
+            PathBuf::from("D:\\out"),
+        )],
+        "器と同名の子は運ばれない"
+    );
+    let skipped = unfinished
+        .iter()
+        .find(|u| u.src == Path::new("C:\\p\\sub\\SUB"))
+        .expect("同名の子が一覧に残っているべき");
+    assert_eq!(skipped.kind, UnfinishedKind::Skipped);
+    assert_eq!(
+        skipped.top_src,
+        PathBuf::from("C:\\p\\sub"),
+        "投入時トップレベル（器）を指すこと"
+    );
+}
+
+/// 一覧のスナップショットは古くなりうる。実体を引き直した結果**フォルダーでなければ**、
+/// 自分自身を親（＝自分の所在）へ move しようとする自己転送にせず、運ばずに一覧へ残す。
+///
+/// 落ちる条件: そのまま通して自己転送を試みる（[`Descend::Flatten`] の「非ディレクトリは
+/// 素通し」を流用してしまう）。
+#[test]
+fn lift_reports_a_stale_non_folder_instead_of_moving_it_onto_itself() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let fs_dyn: Arc<dyn FileSystem> = fs.clone();
+    // ディレクトリとしてマークしない = get_item はファイルを返す。
+    fs.set_read_data(PathBuf::from("C:\\p\\notdir"), b"x".to_vec());
+
+    let (res, report) = run_job_report(move_job(
+        vec![lifted_dir("C:\\p\\notdir", &fs_dyn)],
+        &fs_dyn,
+    ));
+    res.expect("他に運ぶものが無くてもジョブは成功するべき");
+
+    assert!(
+        moved(&fs).is_empty(),
+        "フォルダーでない項目を運んでしまっている: {:?}",
+        moved(&fs)
+    );
+    assert_eq!(
+        report,
+        vec![(PathBuf::from("C:\\p\\notdir"), UnfinishedKind::Skipped)]
+    );
+}
+
+/// 器そのものの列挙に失敗したら、何も運ばず、後始末（器の削除）も試さない。
+///
+/// 落ちる条件: 列挙失敗をジョブごと落とす／後始末を試みてしまう。
+#[test]
+fn lift_leaves_a_container_whose_listing_failed() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let fs_dyn: Arc<dyn FileSystem> = fs.clone();
+    // ディレクトリとして在ることは `get_item` から分かるが、列挙先を登録しないので
+    // `list_directory` は `PathNotFound` で失敗する。
+    fs.mark_as_dir(PathBuf::from("C:\\p\\sub"));
+
+    let (res, report) = run_job_report(move_job(vec![lifted_dir("C:\\p\\sub", &fs_dyn)], &fs_dyn));
+    res.expect("列挙に失敗しても他に運ぶものが無ければジョブは成功するべき");
+
+    assert!(moved(&fs).is_empty());
+    assert!(
+        removed(&fs).is_empty(),
+        "列挙に失敗した器は後始末の対象にしない: {:?}",
+        removed(&fs)
+    );
+    let (src, kind) = report
+        .first()
+        .expect("一覧が空（列挙失敗が消えている）")
+        .clone();
+    assert_eq!(src, PathBuf::from("C:\\p\\sub"));
+    assert!(
+        matches!(kind, UnfinishedKind::Failed { .. }),
+        "列挙できなかった器は「運ぶつもりで運べなかった」: {kind:?}"
     );
 }
