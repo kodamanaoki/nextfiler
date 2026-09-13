@@ -872,11 +872,14 @@ impl FileOperationController {
         sources: &[TransferSource],
         dest: &VirtualPath,
     ) -> (String, String) {
-        let dest_label = dest.address_bar_path();
-        // 名前は双方向制御文字を開いてから差し込む（#1987）。`fl!` は
+        // 名前も宛先も双方向制御文字を開いてから差し込む（#1987）。`fl!` は
         // `set_use_isolating(false)` で挿入値を FSI/PDI で囲まないため、名前に残った
         // `U+202E` は**続く宛先パスの並びまで反転させる**——「`photoexe.png` を `…\pmeT\` へ
         // 移動しますか」という、名前も行き先も偽の文で「はい」を押させることになる。
+        // 宛先も同じ扱い（PR#2070 レビュー）——Windows のフォルダー名には Bidi 制御文字を
+        // 置けるので、カレントの綴りで「削除します」以降の見え方を偽装できる。
+        let dest_label =
+            crate::domain::suspicious_name::display_safe(&dest.address_bar_path()).into_owned();
         let safe_name =
             |s: &TransferSource| crate::domain::suspicious_name::display_safe(&s.name).into_owned();
         if Self::lifts_contents(sources) {
@@ -6906,6 +6909,36 @@ mod tests {
         );
         assert!(message.contains("photo<U+202E>gnp.exe"), "{message}");
         assert!(!message.contains('\u{202E}'), "制御文字が残っている");
+    }
+
+    /// 宛先の綴りも開く（PR#2070 レビュー）。Windows のフォルダー名には `U+202E` を置ける
+    /// ので、悪意あるカレント名で確認文の宛先以降（引き上げなら「空になったフォルダーを削除
+    /// します」）の見え方を反転できる。素の転送と引き上げ、1 件と複数件の 4 通りで見る。
+    #[test]
+    fn the_transfer_confirmation_opens_bidi_controls_in_the_destination() {
+        use crate::domain::FileSystem;
+        use crate::tests::mocks::MockFileSystem;
+        use std::sync::Arc;
+
+        let _ = crate::infrastructure::i18n::init(None);
+
+        let fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        let dest = VirtualPath::from_string("D:\\dest\u{202E}pmet");
+        let plain = TransferSource::all_from(
+            vec![PathBuf::from("C:\\src\\a"), PathBuf::from("C:\\src\\b")],
+            vec!["a".to_string(), "b".to_string()],
+            &fs,
+        );
+        let lifted: Vec<TransferSource> = plain
+            .iter()
+            .cloned()
+            .map(|s| s.with_descend(Some(Descend::Lift)))
+            .collect();
+        for sources in [&plain[..1], &plain[..], &lifted[..1], &lifted[..]] {
+            let (_, message) = FileOperationController::transfer_confirm_text(true, sources, &dest);
+            assert!(message.contains("dest<U+202E>pmet"), "{message}");
+            assert!(!message.contains('\u{202E}'), "宛先に制御文字が残っている: {message}");
+        }
     }
 
     /// [`FileOperationController::lifts_contents`] は [`Descend::Lift`] を載せた列だけを見る
