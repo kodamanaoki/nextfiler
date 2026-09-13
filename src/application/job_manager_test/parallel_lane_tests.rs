@@ -272,10 +272,10 @@ fn a_queued_job_cancelled_while_waiting_completes_as_cancelled() {
     );
 }
 
-/// `resource_key` の呼び出し回数を数え、決まったキーを返す FS。
+/// `resource_key` の呼び出し回数を数え、パスから決めたキーを返す FS。
 struct CountingFs {
     calls: AtomicUsize,
-    key: &'static str,
+    key_of: fn(&std::path::Path) -> ResourceKey,
 }
 
 impl crate::domain::FileSystem for CountingFs {
@@ -296,53 +296,93 @@ impl crate::domain::FileSystem for CountingFs {
     fn get_item(&self, _: &std::path::Path) -> Result<crate::domain::FileItem, AppError> {
         unimplemented!()
     }
-    fn resource_key(&self, _: &std::path::Path) -> Option<ResourceKey> {
+    fn resource_key(&self, path: &std::path::Path) -> Option<ResourceKey> {
         self.calls.fetch_add(1, Ordering::SeqCst);
-        Some(volume(self.key))
+        Some((self.key_of)(path))
     }
 }
 
-/// 転送ジョブのキー解決は**親フォルダーごとに 1 回**で、同じ資源のキーは 1 つに畳む。
-/// 数千件の選択を項目ごとに解くと、ネットワークドライブの UNC 化（`WNetGetUniversalNameW`）が
-/// その回数だけディスパッチャを塞ぐ。
-#[test]
-fn transfer_keys_are_resolved_once_per_parent_and_deduplicated() {
+fn copy_job_of(fs: &Arc<dyn crate::domain::FileSystem>, items: &[&str], dest: &str) -> CopyJob {
     use crate::domain::file_system::TransferSource;
     use std::path::PathBuf;
-
-    let counting = Arc::new(CountingFs {
-        calls: AtomicUsize::new(0),
-        key: "C",
-    });
-    let fs: Arc<dyn crate::domain::FileSystem> = counting.clone();
-    let items = TransferSource::all_from(
-        vec![
-            PathBuf::from(r"C:\same\a.txt"),
-            PathBuf::from(r"C:\same\b.txt"),
-            PathBuf::from(r"C:\same\c.txt"),
-            PathBuf::from(r"C:\other\d.txt"),
-        ],
-        vec![],
-        &fs,
-    );
-    let job = CopyJob {
-        items,
-        dest: PathBuf::from(r"C:\dest"),
+    CopyJob {
+        items: TransferSource::all_from(items.iter().map(PathBuf::from).collect(), vec![], fs),
+        dest: PathBuf::from(dest),
         dest_fs: fs.clone(),
         hwnd: None,
         acl: Default::default(),
         preserve_dir_timestamps: false,
         unattended: None,
         timestamp_tolerance: Default::default(),
-    };
+    }
+}
+
+/// ローカルボリュームのキーは**項目ごとに解く**。同じ親の兄弟でも、マウントされた
+/// フォルダー / ジャンクションは別のボリュームに解決される（PR#2072 レビュー P2）。
+/// 親単位で使い回すと `mount` 側の `D:` が予約集合から抜け、`D:` を使う別の転送が並走する。
+#[test]
+fn transfer_keys_resolve_every_item_so_a_mounted_folder_keeps_its_own_volume() {
+    let counting = Arc::new(CountingFs {
+        calls: AtomicUsize::new(0),
+        key_of: |path| {
+            if path.to_string_lossy().contains(r"\root\mount") {
+                volume("D")
+            } else {
+                volume("C")
+            }
+        },
+    });
+    let fs: Arc<dyn crate::domain::FileSystem> = counting.clone();
+    let job = copy_job_of(
+        &fs,
+        &[r"C:\root\ordinary", r"C:\root\mount", r"C:\root\also.txt"],
+        r"C:\dest",
+    );
 
     let keys = job.resource_keys();
 
-    // 親フォルダー 2 つ（same / other）＋ 宛先で 3 回。項目ごとなら 5 回になる。
-    assert_eq!(counting.calls.load(Ordering::SeqCst), 3);
-    // 4 項目と宛先は全部同じボリュームなので、キーは 1 つに畳まれる。
-    assert_eq!(keys.len(), 1, "{keys:?}");
-    assert!(matches!(&keys[0], ResourceKey::Volume(_)));
+    // 3 項目＋宛先の 4 回。親で畳むと 2 回になり、`mount` の D: が消える。
+    assert_eq!(counting.calls.load(Ordering::SeqCst), 4);
+    assert_eq!(keys.len(), 2, "{keys:?}");
+    let texts: Vec<String> = keys.iter().map(|k| format!("{k:?}")).collect();
+    assert!(
+        texts.iter().any(|t| t.contains("Volume(\"C\")")),
+        "{texts:?}"
+    );
+    assert!(
+        texts.iter().any(|t| t.contains("Volume(\"D\")")),
+        "{texts:?}"
+    );
+}
+
+/// 共有（`Share`）だけは同じドライブレターで使い回す——1 レター ＝ 1 共有なので推定ではない。
+/// 数千件の選択を項目ごとに `WNetGetUniversalNameW` へ回すとディスパッチャが塞がる。
+#[test]
+fn transfer_keys_reuse_a_share_per_drive_letter() {
+    let counting = Arc::new(CountingFs {
+        calls: AtomicUsize::new(0),
+        key_of: |path| {
+            let text = path.to_string_lossy().to_ascii_uppercase();
+            if text.starts_with("L:") {
+                ResourceKey::Share(r"\\nas\share".encode_utf16().collect())
+            } else {
+                volume("C")
+            }
+        },
+    });
+    let fs: Arc<dyn crate::domain::FileSystem> = counting.clone();
+    let job = copy_job_of(
+        &fs,
+        &[r"L:\a\1.txt", r"l:\b\2.txt", r"L:\c\3.txt", r"C:\x\4.txt"],
+        r"L:\dest",
+    );
+
+    let keys = job.resource_keys();
+
+    // L: は最初の 1 回だけ解き（大小の違う `l:` も同じレター）、C: と宛先 L: は… 宛先も L: なので
+    // 使い回す。解決は L: 1 回 ＋ C: 1 回 ＝ 2 回。
+    assert_eq!(counting.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(keys.len(), 2, "{keys:?}");
 }
 
 /// 1 か所でも解決できなければジョブ全体が `All`（他の全てと競合）になる。
@@ -380,7 +420,7 @@ fn an_unresolved_location_makes_the_whole_transfer_conflict_with_everything() {
 
     let src_fs: Arc<dyn crate::domain::FileSystem> = Arc::new(CountingFs {
         calls: AtomicUsize::new(0),
-        key: "C",
+        key_of: |_| volume("C"),
     });
     let dest_fs: Arc<dyn crate::domain::FileSystem> = Arc::new(UnresolvedFs);
     let job = CopyJob {

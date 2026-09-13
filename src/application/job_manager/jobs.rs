@@ -522,12 +522,18 @@ pub trait FileJob: Send {
 
 /// 転送系ジョブの `resource_keys`（#1475）: 各項目の `(FS, パス)` と宛先の `(FS, パス)`。
 ///
-/// **解決は親フォルダーごとに 1 回**。ローカルパスのキー解決は Win32 を叩き、割り当て済み
-/// ネットワークドライブでは `WNetGetUniversalNameW` が I/O を伴いうる（この開発機の NAS で
-/// 1 回 0.3〜3ms）。数千件の選択を項目ごとに解くと、その間ディスパッチャは完了通知も読めず、
-/// 無関係なジョブまで起こせなくなる。同じ親フォルダーの項目は同じボリューム / 共有に載って
-/// いるので、親の綴り（同じ FS）が一致すれば結果を使い回す。**綴りの一致で引くのは
-/// メモ化だけ**——外れても解決が 1 回増えるだけで、キーの正しさには影響しない。
+/// **項目ごとに解く。親フォルダーからは推定しない。** 同じ親を持つ兄弟でも、マウントされた
+/// フォルダー / ジャンクションは別のボリュームに解決される（`C:\root\ordinary` は `C:`、
+/// `C:\root\mount` は `D:`。`GetVolumePathNameW` はジャンクションを辿った先を返す）。親単位で
+/// 使い回すと一方のボリュームが予約集合から抜け、そこを使う別の転送が並走する
+/// （PR#2072 レビュー P2）。
+///
+/// 使い回してよいのは**共有（`Share`）を同じドライブレターで引いたとき**だけ。割り当て済み
+/// ドライブは 1 レター ＝ 1 共有で、`L:\a` も `L:\b` も `WNetGetUniversalNameW` の答えの
+/// 先頭 2 セグメント（＝共有）が同じになる——ここは推定ではなく、レターの対応が 1 つである
+/// ことから決まる。数千件の選択を項目ごとに `WNetGetUniversalNameW`（この開発機の NAS で
+/// 1 回 0.3〜3ms）へ回すとディスパッチャがその間塞がるので、この 1 点だけ畳む。ローカル
+/// ボリュームの解決（`GetVolumePathNameW` 系）は実 I/O を伴わないので項目ごとに払う。
 ///
 /// 返す集合は重複を畳んである（`scheduler::conflicts` で同じ資源とみなすものは 1 つ）。
 /// 畳まなくても正しさは変わらないが、保持中のキーとの線形比較が項目数ぶん増える。
@@ -539,11 +545,11 @@ pub trait FileJob: Send {
 /// `Share` だけを持つジョブとして並走した。
 fn transfer_keys<'a>(
     items: impl Iterator<Item = (&'a dyn FileSystem, &'a std::path::Path)>,
-    dest_fs: &dyn FileSystem,
-    dest: &std::path::Path,
+    dest_fs: &'a dyn FileSystem,
+    dest: &'a std::path::Path,
 ) -> Vec<ResourceKey> {
-    // (FS の番地, 親フォルダー) → 解決済みキー。
-    let mut resolved: Vec<(usize, std::path::PathBuf, ResourceKey)> = Vec::new();
+    // (FS の番地, ドライブレター) → その FS でそのレターが解決された共有。
+    let mut shares_by_drive: Vec<(usize, [u8; 2], ResourceKey)> = Vec::new();
     let mut keys: Vec<ResourceKey> = Vec::new();
     let mut unresolved = false;
     let mut push = |key: ResourceKey| {
@@ -553,27 +559,44 @@ fn transfer_keys<'a>(
             keys.push(key);
         }
     };
-    for (fs, path) in items {
+    // 宛先も項目と同じ手順で解く（同じレターの共有なら使い回せる）。
+    for (fs, path) in items.chain(std::iter::once((dest_fs, dest))) {
         let fs_addr = fs as *const dyn FileSystem as *const () as usize;
-        let parent = path.parent().unwrap_or(path).to_path_buf();
-        let key = match resolved
-            .iter()
-            .find(|(addr, dir, _)| *addr == fs_addr && *dir == parent)
-        {
-            Some((_, _, key)) => key.clone(),
+        let drive = drive_letter_of(path);
+        let cached = drive.and_then(|d| {
+            shares_by_drive
+                .iter()
+                .find(|(addr, letter, _)| *addr == fs_addr && *letter == d)
+                .map(|(_, _, key)| key.clone())
+        });
+        let key = match cached {
+            Some(key) => key,
             None => {
                 let key = resource_key_of(fs, path);
-                resolved.push((fs_addr, parent, key.clone()));
+                if let (Some(d), ResourceKey::Share(_)) = (drive, &key) {
+                    shares_by_drive.push((fs_addr, d, key.clone()));
+                }
                 key
             }
         };
         push(key);
     }
-    push(resource_key_of(dest_fs, dest));
     if unresolved {
         return vec![ResourceKey::All];
     }
     keys
+}
+
+/// `X:\...` の形のパスのドライブレター（大文字小文字を畳んだ 2 バイト）。UNC・相対・
+/// クラウドの id はここに当たらず `None`。
+fn drive_letter_of(path: &std::path::Path) -> Option<[u8; 2]> {
+    let text = path.to_str()?;
+    let bytes = text.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        Some([bytes[0].to_ascii_uppercase(), b':'])
+    } else {
+        None
+    }
 }
 
 /// 件数ベースのジョブ（属性/タイムスタンプ一括変更）の進捗を 1 件分通知する（#939）。
