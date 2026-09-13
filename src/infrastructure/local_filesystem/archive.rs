@@ -3,6 +3,7 @@ use crate::domain::archive_format::{
 };
 use crate::domain::error::AppError;
 use crate::domain::file_system::{ByteProgressScope, PasswordSource};
+use crate::infrastructure::local_filesystem::archive_source::{ArchiveSource, SourceFailure};
 use crate::infrastructure::transfer_utils::{
     ProgressCallback, check_cancellation, notify_progress,
 };
@@ -661,6 +662,88 @@ enum EntryBody<'a> {
     Skip,
 }
 
+/// 書き出し 1 回ぶんの大きさ。`io::copy` の 8 KiB ではなく 64 KiB（#2074。検証側の
+/// `VERIFY_READ_CHUNK` と同じ理由＝NAS への要求回数を減らす）。
+const EXTRACT_WRITE_CHUNK: usize = 64 * 1024;
+
+/// `reader` を `outfile` へ書き切り、**書けたバイト数**を返す。
+///
+/// `io::copy` を使わないのは 2 つ——チャンクの大きさを自分で決めるため、そして**チャンクごとに
+/// キャンセルを見る**ため（エントリの開始時だけだと、巨大な 1 件を書き終えるまでボタンが効かない）。
+/// 読み口（`ArchiveSource`）は token が立つと再開せずに失敗を返すので、`read` の失敗では
+/// キャンセルを**先に**見て `OperationCancelled` を優先する（I/O エラーとして出すと、
+/// 止めた利用者に「入出力エラー」のモーダルが出る）。
+fn write_entry(
+    reader: &mut dyn Read,
+    outfile: &mut File,
+    cancellation_token: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<u64, AppError> {
+    let mut buffer = vec![0u8; EXTRACT_WRITE_CHUNK].into_boxed_slice();
+    let mut copied = 0u64;
+    loop {
+        check_cancellation(cancellation_token)?;
+        let n = match reader.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                check_cancellation(cancellation_token)?;
+                return Err(AppError::Io(e));
+            }
+        };
+        outfile.write_all(&buffer[..n]).map_err(AppError::Io)?;
+        copied += n as u64;
+    }
+    Ok(copied)
+}
+
+/// 書きかけの削除をやり直す回数と間隔。読み口（`ArchiveSource`）の再開と同じ規則。
+const DISCARD_RETRIES: u32 = 3;
+const DISCARD_PAUSE: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// 途中で失敗・キャンセルした書き出しの残骸を消す（#2074）。
+///
+/// 切れたファイルは見た目が完全なファイルと区別できない。#868 の分割・結合と同じく
+/// 「途中で終わったら書きかけは残さない」。消せなかったときは失敗を上書きせず警告に留める
+/// （元の失敗のほうが利用者に必要な情報）。
+///
+/// **削除自体も一過性のネットワークエラーでやり直す。** 展開先が NAS なら、書き出しを落とした
+/// 瞬断は削除にも同じように掛かる——実機では読み取りを再開して書き出しで落ちた直後の
+/// `remove_file` が同じ os error 59 で失敗し、途中切れが残った（#2074 の実機検証）。
+fn discard_partial_output(outpath: &Path, name: &str) {
+    discard_partial_output_with(name, DISCARD_PAUSE, || std::fs::remove_file(outpath));
+}
+
+/// [`discard_partial_output`] の本体。削除の手段と待ち時間を差し替えられるようにしてある
+/// （テストは失敗を差し込んだ閉包と待ちゼロで回す）。
+fn discard_partial_output_with(
+    name: &str,
+    pause: std::time::Duration,
+    mut remove: impl FnMut() -> std::io::Result<()>,
+) {
+    use crate::infrastructure::local_filesystem::archive_source::is_transient_network_error;
+
+    let mut retries = 0u32;
+    loop {
+        match remove() {
+            Ok(()) => return,
+            Err(e) if is_transient_network_error(&e) && retries < DISCARD_RETRIES => {
+                retries += 1;
+                log::warn!(
+                    "書きかけの出力の削除が一過性のネットワークエラーで失敗しました。やり直します ({retries}/{DISCARD_RETRIES}): {name} ({e})"
+                );
+                if !pause.is_zero() {
+                    std::thread::sleep(pause);
+                }
+            }
+            Err(e) => {
+                log::warn!("書きかけの出力を消せませんでした: {name} ({e})");
+                return;
+            }
+        }
+    }
+}
+
 /// 1 エントリぶんを展開先へ書き出し、進捗を通知する。
 ///
 /// 「1 エントリにつき通知 1 回・書き出した後に `processed_bytes = total_bytes = エントリの
@@ -677,7 +760,14 @@ enum EntryBody<'a> {
 ///
 /// 申告サイズは全形式で「実際に読める量」と一致する——ZIP は中央ディレクトリの非圧縮サイズ、
 /// 7z はヘッダーの値、tar は sparse なら展開後サイズへ差し替わる（`tar` 側が食い違いを
-/// 自前で弾く）。**書き出しの合流点はここ 1 つ**なので、形式を足しても穴が開かない。
+/// 自前で弾く）。**書き出しの合流点はここ 1 つ**なので、形式を足しても穴が開かない
+/// （読み書きの粒度は [`write_entry`] にまとめてある）。
+///
+/// # 書きかけは残さない（#2074）
+///
+/// 途中で失敗・キャンセルして終わった出力ファイルは、見た目が完全なファイルと区別できない
+/// ので害がある。File 分岐では [`write_entry`] が失敗を返したら、開いたハンドルを閉じた
+/// うえで出力を消してから同じ失敗を返す（#868 の分割・結合と同じ規約）。
 ///
 /// **飛ばしたエントリでも件数は進める**。分母は書庫内の総エントリ数なので、進めないと
 /// `processed_items` が分母に届かず、完了と判定する側（`FileOperationWindowsNotifier`）が
@@ -731,15 +821,25 @@ fn extract_entry(
                 std::fs::create_dir_all(parent).map_err(AppError::Io)?;
             }
             let mut outfile = File::create(&outpath).map_err(AppError::Io)?;
-            let copied = std::io::copy(reader, &mut outfile).map_err(AppError::Io)?;
-            // **書けた量が申告と違うなら成功で返さない**（#1691）。復号器は壊れたストリームを
-            // 正常な終端と読み違えて 0 バイトで `Ok(0)` を返すことがあり、そのまま素通しにすると
-            // 空ファイルを書いて「展開できました」と言うことになる。
-            if copied != size {
-                log::warn!(
-                    "展開したバイト数が書庫の申告と違います: {name} (申告 {size} / 実際 {copied})"
-                );
-                return Err(AppError::ArchiveIntegrityFailed(ctx.archive_name.clone()));
+            let outcome = write_entry(reader, &mut outfile, ctx.cancellation_token).and_then(
+                |copied| {
+                    // **書けた量が申告と違うなら成功で返さない**（#1691）。復号器は壊れた
+                    // ストリームを正常な終端と読み違えて 0 バイトで `Ok(0)` を返すことがあり、
+                    // そのまま素通しにすると空ファイルを書いて「展開できました」と言うことになる。
+                    if copied != size {
+                        log::warn!(
+                            "展開したバイト数が書庫の申告と違います: {name} (申告 {size} / 実際 {copied})"
+                        );
+                        return Err(AppError::ArchiveIntegrityFailed(ctx.archive_name.clone()));
+                    }
+                    Ok(())
+                },
+            );
+            // ハンドルを閉じてから消す（開いたままでは Windows で削除できない）。
+            drop(outfile);
+            if let Err(e) = outcome {
+                discard_partial_output(&outpath, name);
+                return Err(e);
             }
         }
         (None, _) => {
@@ -929,13 +1029,22 @@ fn verify_7z_password(
     // いる。そこから先の失敗は鍵ではなく中身の破損なので、「パスワードが違います」で尋ね直すと
     // 正しい鍵を入れ続ける限り終わらない。逆にヘッダーが平文なら、この時点で鍵を確かめたものは
     // 何も無く、失敗は誤鍵と読むのが正しい。空の鍵で開けるかどうかがそのまま境目になる。
-    let header_authenticated = ArchiveReader::open(src, Password::empty()).is_err();
+    let header_source = ArchiveSource::open(src, cancellation_token).map_err(AppError::Io)?;
+    let header_failure = header_source.failure();
+    let header_authenticated = ArchiveReader::new(header_source, Password::empty()).is_err();
+    // 読み口自身が落ちていたなら「開けなかった」は鍵の照合ではない（#2074 / PR#2080 レビュー P2）。
+    // 環境側の失敗をここで `header_authenticated = true` に読み替えると、続く判定が全部ずれる。
+    if let Some(io) = header_failure.take() {
+        return Err(AppError::Io(io));
+    }
 
     // 開く時点での失敗は**ヘッダーが鍵を照合した結果**なので、誤鍵とみてよい（ヘッダーが
     // 平文ならそもそもここは失敗しない）。ただし壊れたヘッダーでも同じ `MaybeBadPassword` が
-    // 来るので、打ち切り規則は同じく掛ける。
-    let mut reader = ArchiveReader::open(src, Password::new(password))
-        .map_err(|e| sevenz_failure(src, e, !asked_again))?;
+    // 来るので、打ち切り規則は同じく掛ける。読み口の記録は先に見る（[`sevenz_failure_or_io`]）。
+    let source = ArchiveSource::open(src, cancellation_token).map_err(AppError::Io)?;
+    let failure = source.failure();
+    let mut reader = ArchiveReader::new(source, Password::new(password))
+        .map_err(|e| sevenz_failure_or_io(&failure, e, |e| sevenz_failure(src, e, !asked_again)))?;
 
     // 検査だけで書庫 1 本ぶん復号するので、途中で止められるようにする（展開ループと同じ規約）。
     let mut stopped: Option<VerifyStop> = None;
@@ -947,7 +1056,7 @@ fn verify_7z_password(
             // **`take` しない。** 末尾まで読み切って初めて CRC が照合される。
             // キャンセルは `read` のたびに見る——エントリの開始時だけだと、巨大なエントリ
             // （ソリッドなら巨大なブロック）1 つを復号し終えるまでボタンが効かない。
-            match drain_for_verification(body, entry.size(), cancellation_token) {
+            match drain_for_verification(body, entry.size(), cancellation_token, &failure) {
                 Ok(()) => Ok(true),
                 Err(stop) => {
                     stopped = Some(stop);
@@ -969,7 +1078,10 @@ fn verify_7z_password(
     // それを `MaybeBadPassword` に変換する。ここを素通しにすると、上で掛けた打ち切りを
     // 迂回して「正しい鍵を入れ続ける限り終わらない」が**この一般的な形にだけ**残る
     // （AES + Copy では構築が落ちないので、そちらのテストでは見えない）。
-    walked.map_err(|e| sevenz_failure(src, e, key_may_be_wrong))?;
+    // 読み口の記録は先に見る（[`sevenz_failure_or_io`]）。
+    walked.map_err(|e| {
+        sevenz_failure_or_io(&failure, e, |e| sevenz_failure(src, e, key_may_be_wrong))
+    })?;
     Ok(())
 }
 
@@ -986,6 +1098,26 @@ fn sevenz_failure(src: &Path, error: sevenz_rust2::Error, key_may_be_wrong: bool
             AppError::ArchiveIntegrityFailed(name)
         }
         other => other,
+    }
+}
+
+/// `sevenz-rust2` の失敗を、**読み口の記録を先に見てから**鍵・破損の分類へ回す（#2074 /
+/// PR#2080 レビュー P2）。
+///
+/// `ArchiveReader::new`（ヘッダーの読み取り）も `for_each_entries`（callback 前のデコーダーの
+/// 構築）も読み口を実際に読む。そこで読み口が再開を使い切ると、`sevenz-rust2` は鍵が非空なら
+/// その I/O 失敗を `MaybeBadPassword` に包んで返すので、`sevenz_failure` / `password_error`
+/// だけを通すと**環境側の失敗が「パスワードが違います」→「壊れている」に化ける**。
+/// [`drain_for_verification`] と同じ規則——読み口が自分の失敗を記録していれば出所は環境側で、
+/// 原因をそのまま返す。
+fn sevenz_failure_or_io(
+    source: &SourceFailure,
+    error: sevenz_rust2::Error,
+    classify: impl FnOnce(sevenz_rust2::Error) -> AppError,
+) -> AppError {
+    match source.take() {
+        Some(io) => AppError::Io(io),
+        None => classify(error),
     }
 }
 
@@ -1031,31 +1163,8 @@ enum VerifyStop {
     Io(std::io::Error),
 }
 
-/// この I/O エラーが**書庫の中身ではなく環境側**の失敗か（#1397 / PR#1649 レビュー P2）。
-///
-/// **既定は「中身」で、環境側と分かる種別だけを抜き出す。** 逆（中身側を列挙する）にすると
-/// 取りこぼす——復号器の失敗はライブラリごとに種別がばらばらで、実測では
-/// `sevenz-rust2` の CRC 不一致が `ErrorKind::Other`（`ChecksumVerificationFailed`）、
-/// `zip` の CRC 不一致が `InvalidData` だった。`InvalidData` / `UnexpectedEof` だけを中身と
-/// みなす形では、**7z の CRC 不一致が丸ごと環境側へ落ちて**「鍵が違うかもしれない」経路が
-/// 消えていた（実際にそれで自分のテストが赤くなって気付いた）。
-///
-/// ここに挙げるのは、読み取りの途中で起きたら**書庫の内容とは無関係**と言い切れるものだけ。
-fn is_environmental_io_error(kind: std::io::ErrorKind) -> bool {
-    use std::io::ErrorKind;
-
-    matches!(
-        kind,
-        ErrorKind::NotFound
-            | ErrorKind::PermissionDenied
-            | ErrorKind::ConnectionReset
-            | ErrorKind::ConnectionAborted
-            | ErrorKind::NotConnected
-            | ErrorKind::BrokenPipe
-            | ErrorKind::TimedOut
-            | ErrorKind::OutOfMemory
-    )
-}
+/// 検証の読み捨て 1 回ぶんの大きさ。NAS への要求回数を減らすため 8 KiB ではなく 64 KiB（#2074）。
+const VERIFY_READ_CHUNK: usize = 64 * 1024;
 
 /// 検証のために `reader` を**末尾まで**読み捨て、**読めたバイト数を返す**（#1397 / #1691）。
 ///
@@ -1083,30 +1192,56 @@ fn is_environmental_io_error(kind: std::io::ErrorKind) -> bool {
 /// どれか 1 つで忘れた瞬間にそこだけ穴が残る——しかも通常の書庫では発火しないので、
 /// テストでも気付けない。**忘れられる余地を引数の形で消す。**
 ///
+/// # 出所で分類する（#2074）
+///
+/// 以前は `io::ErrorKind` の許可リストで環境側を当てていたが、リストに無い種別（NAS 越しの
+/// 書庫で見た os error 59 は `ErrorKind::Uncategorized`）を取りこぼして「書庫が壊れている」と
+/// 誤診した。読み口（[`ArchiveSource`]）は自分自身の失敗を [`SourceFailure`] に記録するので、
+/// `source` を読み取りの**直前**に [`clear`](SourceFailure::clear) してから読み、失敗したときに
+/// 付いていれば出所は読み口＝環境側、付いていなければ出所は復号器＝中身、と**出所**で決める。
+/// 復号器側の失敗種別（`Other` / `InvalidData` / `UnexpectedEof` 等）はもう列挙しない。
+///
 /// キャンセルは**読み取りのたび**に見る。エントリの開始時だけだと、巨大なエントリ 1 件を
 /// 復号し終えるまでキャンセルボタンが効かない（しかもその後、本展開でもう一度復号する）。
 fn drain_for_verification(
     reader: &mut dyn Read,
     expected: u64,
     cancellation_token: Option<&std::sync::atomic::AtomicBool>,
+    source: &SourceFailure,
 ) -> Result<(), VerifyStop> {
     let mut drained = 0u64;
-    // 展開ループの `io::copy` と同じ粒度で回す。
-    let mut buffer = [0u8; 8192];
+    // NAS への要求回数を減らすため 64 KiB で回す。
+    let mut buffer = vec![0u8; VERIFY_READ_CHUNK].into_boxed_slice();
     loop {
         if check_cancellation(cancellation_token).is_err() {
             return Err(VerifyStop::Cancelled);
         }
+        // 読み取りの直前に消す——ここに残っているのは前回の周回の失敗であってはならない。
+        source.clear();
         match reader.read(&mut buffer) {
             // 早く終わる EOF は**照合失敗**であって正常終了ではない（doc を参照）。
             Ok(0) if drained == expected => return Ok(()),
-            Ok(0) => return Err(VerifyStop::Content),
+            // 読み口自身が失敗していれば（復号器がそれを飲み込んで早い EOF に化けた）、
+            // 出所は環境側。
+            Ok(0) => return Err(source.take().map_or(VerifyStop::Content, VerifyStop::Io)),
             Ok(n) => drained += n as u64,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-            // **中身の照合失敗と実 I/O 失敗を分ける。** 既定は「中身」で、環境側と分かる種別
-            // だけを抜き出す（[`is_environmental_io_error`] の doc を参照）。
-            Err(e) if is_environmental_io_error(e.kind()) => return Err(VerifyStop::Io(e)),
-            Err(_) => return Err(VerifyStop::Content),
+            Err(e) => {
+                // 読み口が待たずに返した失敗はキャンセルとして扱う（`ArchiveSource` は
+                // token が立つと再開せずに返す）。
+                if check_cancellation(cancellation_token).is_err() {
+                    return Err(VerifyStop::Cancelled);
+                }
+                return Err(match source.take() {
+                    Some(io) => VerifyStop::Io(io),
+                    None => {
+                        log::warn!(
+                            "書庫の検証で復号器が失敗しました（書庫の中身の問題として扱います）: {e}"
+                        );
+                        VerifyStop::Content
+                    }
+                });
+            }
         }
     }
 }
@@ -1141,9 +1276,10 @@ fn sevenz_is_encrypted(archive: &sevenz_rust2::Archive) -> bool {
 fn extract_zip(req: &ExtractRequest<'_>, password: Option<&str>) -> Result<(), AppError> {
     use crate::infrastructure::zip_utils;
 
-    let file = File::open(req.src).map_err(AppError::Io)?;
+    let source = ArchiveSource::open(req.src, req.cancellation_token).map_err(AppError::Io)?;
+    let failure = source.failure();
     let mut archive =
-        zip::ZipArchive::new(file).map_err(|e| AppError::ArchiveError(e.to_string().into()))?;
+        zip::ZipArchive::new(source).map_err(|e| AppError::ArchiveError(e.to_string().into()))?;
     // ZIP は中央ディレクトリを読んだ時点で件数が分かる。
     let total_items = archive.len();
     // 単一ルートの判定（#1364）は、下の事前走査で見た名前をそのまま食わせて済ませる。
@@ -1188,7 +1324,9 @@ fn extract_zip(req: &ExtractRequest<'_>, password: Option<&str>) -> Result<(), A
             .by_index_decrypt(i, password.as_bytes())
             .map_err(|e| zip_utils::password_error(e, req.src))?;
         let expected = entry.size();
-        if let Err(stop) = drain_for_verification(&mut entry, expected, req.cancellation_token) {
+        if let Err(stop) =
+            drain_for_verification(&mut entry, expected, req.cancellation_token, &failure)
+        {
             // **ここで鍵のせいにしない。** パスワード検証値を通った時点で鍵は認証済みなので、
             // その先の失敗は破損か実 I/O エラー（[`verification_failure`] の doc を参照）。
             return Err(verification_failure(req.src, stop, false));
@@ -1234,8 +1372,14 @@ fn extract_7z(
     use sevenz_rust2::{ArchiveReader, Password};
 
     let key = password.map_or_else(Password::empty, Password::new);
-    let mut reader = ArchiveReader::open(req.src, key)
-        .map_err(|e| crate::infrastructure::sevenz_provider::password_error(e, req.src))?;
+    let source = ArchiveSource::open(req.src, req.cancellation_token).map_err(AppError::Io)?;
+    // 読み口の記録は先に見る（[`sevenz_failure_or_io`]）。
+    let source_failure = source.failure();
+    let mut reader = ArchiveReader::new(source, key).map_err(|e| {
+        sevenz_failure_or_io(&source_failure, e, |e| {
+            crate::infrastructure::sevenz_provider::password_error(e, req.src)
+        })
+    })?;
 
     // ヘッダーが平文でも中身は暗号化されていることがある。鍵の要否も可否も**書き出す前に**
     // 決める（進みながら気付くと、そこまでのファイルを残したまま再試行で書き直すことになる）。
@@ -1294,7 +1438,12 @@ fn extract_7z(
     }
     // 鍵が違えば復号はここで落ちる（ヘッダーが平文の書庫）。開いた時点の失敗と同じ 2 つへ
     // 振り分けないと、打ち間違いが「書庫が壊れています」になって再入力の機会が消える。
-    walked.map_err(|e| crate::infrastructure::sevenz_provider::password_error(e, req.src))?;
+    // 読み口の記録は先に見る（[`sevenz_failure_or_io`]）。
+    walked.map_err(|e| {
+        sevenz_failure_or_io(&source_failure, e, |e| {
+            crate::infrastructure::sevenz_provider::password_error(e, req.src)
+        })
+    })?;
     Ok(())
 }
 
@@ -1321,8 +1470,12 @@ fn tar_entry_name<R: Read>(entry: &tar::Entry<'_, R>) -> String {
 /// デコーダーの選択は閲覧側（`tar_provider::open_tar`）と同じにする。特に gzip は
 /// 単一メンバーの `GzDecoder`（連結メンバーを読む `MultiGzDecoder` ではない）で揃えて
 /// おかないと、同じ書庫で「一覧に見える件数」と「展開される件数」が食い違う。
-fn open_tar_stream(src: &Path, format: ArchiveFormat) -> Result<Box<dyn Read>, AppError> {
-    let file = File::open(src).map_err(AppError::Io)?;
+fn open_tar_stream<'a>(
+    src: &Path,
+    format: ArchiveFormat,
+    cancellation_token: Option<&'a std::sync::atomic::AtomicBool>,
+) -> Result<Box<dyn Read + 'a>, AppError> {
+    let file = ArchiveSource::open(src, cancellation_token).map_err(AppError::Io)?;
     Ok(match format {
         ArchiveFormat::Tar => Box::new(file),
         ArchiveFormat::TarGz => Box::new(flate2::read::GzDecoder::new(file)),
@@ -1348,7 +1501,7 @@ fn extract_tar(req: &ExtractRequest<'_>, format: ArchiveFormat) -> Result<(), Ap
     // 単一ルートの判定（#1364）も**この走査で**済ませる。名前を溜めないので、数える走査が
     // 抱えるものは今までと変わらない（[`SingleRootProbe`] の doc を参照）。
     let mut probe = SingleRootProbe::new();
-    for entry in tar::Archive::new(open_tar_stream(req.src, format)?)
+    for entry in tar::Archive::new(open_tar_stream(req.src, format, req.cancellation_token)?)
         .entries()
         .map_err(AppError::Io)?
     {
@@ -1359,7 +1512,7 @@ fn extract_tar(req: &ExtractRequest<'_>, format: ArchiveFormat) -> Result<(), Ap
     let ctx = req.context(total_items, probe);
 
     let mut processed = 0;
-    for entry in tar::Archive::new(open_tar_stream(req.src, format)?)
+    for entry in tar::Archive::new(open_tar_stream(req.src, format, req.cancellation_token)?)
         .entries()
         .map_err(AppError::Io)?
     {
@@ -3753,6 +3906,309 @@ mod tests {
         .expect("申告どおりの本体まで弾いている");
     }
 
+    /// 読み取りが途中で失敗する `Read`。3 回だけ 1024 バイトずつ返し、4 回目で
+    /// os error 59（NAS 越しの書庫で実測した種別）を返す。
+    struct FailAfterReads {
+        reads: usize,
+    }
+
+    impl Read for FailAfterReads {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.reads < 3 {
+                self.reads += 1;
+                let n = 1024.min(buf.len());
+                buf[..n].fill(0);
+                Ok(n)
+            } else {
+                Err(std::io::Error::from_raw_os_error(59))
+            }
+        }
+    }
+
+    /// **書きかけの削除も一過性のネットワークエラーでやり直す**（#2074 実機検証）。
+    /// 展開先が NAS だと、書き出しを落とした瞬断が直後の `remove_file` にも掛かる。
+    /// 1 回で諦めると途中切れが残る（実機で `f23.bin` = 458752 バイトが残った）。
+    #[test]
+    fn discarding_partial_output_retries_a_transient_network_error() {
+        use windows::Win32::Foundation::ERROR_UNEXP_NET_ERR;
+        let mut calls = 0u32;
+        discard_partial_output_with("a.bin", std::time::Duration::ZERO, || {
+            calls += 1;
+            if calls <= 2 {
+                Err(std::io::Error::from_raw_os_error(
+                    ERROR_UNEXP_NET_ERR.0 as i32,
+                ))
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(
+            calls, 3,
+            "2 回の瞬断のあと 3 回目で消えるまでやり直していない"
+        );
+    }
+
+    /// やり直しは 3 回まで。消せなければ警告に留めて戻る（元の失敗を上書きしない）。
+    #[test]
+    fn discarding_partial_output_gives_up_after_three_retries() {
+        use windows::Win32::Foundation::ERROR_UNEXP_NET_ERR;
+        let mut calls = 0u32;
+        discard_partial_output_with("a.bin", std::time::Duration::ZERO, || {
+            calls += 1;
+            Err(std::io::Error::from_raw_os_error(
+                ERROR_UNEXP_NET_ERR.0 as i32,
+            ))
+        });
+        assert_eq!(calls, 4, "初回 + やり直し 3 回で止まっていない");
+    }
+
+    /// ネットワークの瞬断でない失敗（無い・権限が無い）はやり直さない。
+    #[test]
+    fn discarding_partial_output_does_not_retry_a_non_network_error() {
+        let mut calls = 0u32;
+        discard_partial_output_with("a.bin", std::time::Duration::ZERO, || {
+            calls += 1;
+            Err(std::io::Error::new(std::io::ErrorKind::NotFound, "gone"))
+        });
+        assert_eq!(calls, 1);
+    }
+
+    /// **読み取りが途中で失敗したら、書きかけの出力を消す**（#2074）。
+    ///
+    /// #868 の分割・結合と同じ規約——途中で終わった出力は見た目が完全なファイルと
+    /// 区別できないので、残さない。
+    #[test]
+    fn extract_entry_removes_the_partial_output_when_the_read_fails_midway() {
+        let temp = tempfile::tempdir().unwrap();
+        let dest = temp.path().join("dest");
+        fs::create_dir_all(&dest).unwrap();
+        let src = temp.path().join("broken.zip");
+
+        let req = ExtractRequest {
+            src: &src,
+            dest: &dest,
+            dest_real: fs::canonicalize(&dest).unwrap(),
+            zip_code_page: CP_UTF8,
+            password_source: None,
+            options: ExtractOptions::default(),
+            progress_callback: None,
+            cancellation_token: None,
+        };
+        let ctx = req.context(1, SingleRootProbe::new());
+
+        let mut processed = 0;
+        let mut reader = FailAfterReads { reads: 0 };
+        let err = extract_entry(
+            &ctx,
+            &mut processed,
+            "a.bin",
+            4096,
+            EntryBody::File(&mut reader),
+        )
+        .expect_err("read の失敗なのに成功した");
+        assert!(
+            matches!(&err, AppError::Io(e) if e.raw_os_error() == Some(59)),
+            "os error 59 のまま伝わっていない: {err:?}"
+        );
+        assert!(
+            !dest.join("a.bin").exists(),
+            "読み取り失敗なのに書きかけの出力が残っている"
+        );
+        assert_eq!(processed, 0, "失敗したのに件数が進んでいる");
+    }
+
+    /// 指定した長さだけ読める `Read`。申告サイズより短く終わる状況を作る。
+    struct ShortRead {
+        remaining: usize,
+    }
+
+    impl Read for ShortRead {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.remaining == 0 {
+                return Ok(0);
+            }
+            let n = self.remaining.min(buf.len());
+            buf[..n].fill(0xAB);
+            self.remaining -= n;
+            Ok(n)
+        }
+    }
+
+    /// **申告より早く終わる本体（`Ok(0)`）でも、書きかけの出力を消す**（#2074）。
+    ///
+    /// [`an_entry_that_ends_before_its_declared_size_fails`] は失敗そのものを見ている。
+    /// こちらは失敗のあとに残骸が残らないことを見る。対照として、申告どおりなら
+    /// 出力が残ることも確かめる（照合を「常に失敗」にしても緑にならないように）。
+    #[test]
+    fn extract_entry_removes_the_partial_output_when_the_entry_ends_short() {
+        let temp = tempfile::tempdir().unwrap();
+        let dest = temp.path().join("dest");
+        fs::create_dir_all(&dest).unwrap();
+        let src = temp.path().join("broken.zip");
+
+        let req = ExtractRequest {
+            src: &src,
+            dest: &dest,
+            dest_real: fs::canonicalize(&dest).unwrap(),
+            zip_code_page: CP_UTF8,
+            password_source: None,
+            options: ExtractOptions::default(),
+            progress_callback: None,
+            cancellation_token: None,
+        };
+        let ctx = req.context(2, SingleRootProbe::new());
+
+        let mut processed = 0;
+        let mut reader = ShortRead { remaining: 1024 };
+        let err = extract_entry(
+            &ctx,
+            &mut processed,
+            "a.bin",
+            4096,
+            EntryBody::File(&mut reader),
+        )
+        .expect_err("申告 4096 バイトに対して 1024 バイトしか無いのに成功した");
+        assert!(
+            matches!(&err, AppError::ArchiveIntegrityFailed(_)),
+            "整合性エラーで落ちていない: {err:?}"
+        );
+        assert!(
+            !dest.join("a.bin").exists(),
+            "早く終わった本体なのに書きかけの出力が残っている"
+        );
+
+        // 対照: 申告どおりなら出力が残る。
+        let mut reader = ShortRead { remaining: 1024 };
+        extract_entry(
+            &ctx,
+            &mut processed,
+            "b.bin",
+            1024,
+            EntryBody::File(&mut reader),
+        )
+        .expect("申告どおりの本体まで弾いている");
+        assert_eq!(
+            fs::metadata(dest.join("b.bin")).unwrap().len(),
+            1024,
+            "申告どおりの本体が書き出されていない"
+        );
+        assert_eq!(processed, 1, "成功した件数が進んでいない");
+    }
+
+    /// **エントリの途中でキャンセルしたら、書きかけの出力を消す**（#2074）。
+    ///
+    /// [`CancelAfterFirstRead`] は 1 回目の `read` の直後にキャンセル token を立てる
+    /// 決定的なモック（検証側のテストで使っているものをそのまま流用する）。`write_entry`
+    /// はチャンクごとにキャンセルを見るので、2 回目の `read` の手前で止まるはずである。
+    #[test]
+    fn extract_entry_returns_cancelled_and_leaves_nothing_when_cancelled_mid_entry() {
+        let temp = tempfile::tempdir().unwrap();
+        let dest = temp.path().join("dest");
+        fs::create_dir_all(&dest).unwrap();
+        let src = temp.path().join("broken.zip");
+        let token = std::sync::atomic::AtomicBool::new(false);
+
+        let req = ExtractRequest {
+            src: &src,
+            dest: &dest,
+            dest_real: fs::canonicalize(&dest).unwrap(),
+            zip_code_page: CP_UTF8,
+            password_source: None,
+            options: ExtractOptions::default(),
+            progress_callback: None,
+            cancellation_token: Some(&token),
+        };
+        let ctx = req.context(1, SingleRootProbe::new());
+
+        let mut processed = 0;
+        let mut reader = CancelAfterFirstRead {
+            token: &token,
+            reads: 0,
+        };
+        let size = (CancelAfterFirstRead::MAX_READS * EXTRACT_WRITE_CHUNK) as u64;
+        let err = extract_entry(
+            &ctx,
+            &mut processed,
+            "a.bin",
+            size,
+            EntryBody::File(&mut reader),
+        )
+        .expect_err("キャンセルしたのに成功した");
+        assert!(
+            matches!(err, AppError::OperationCancelled),
+            "キャンセルとして返っていない: {err:?}"
+        );
+        assert!(
+            !dest.join("a.bin").exists(),
+            "キャンセルしたのに書きかけの出力が残っている"
+        );
+    }
+
+    /// `read` の直後にキャンセルが立ち、続けて `read` 自体もエラーを返す `Read`。
+    /// 「読み取りの失敗」と「キャンセル」が同時に起きたときの優先順位を見る。
+    struct CancelThenFail<'a> {
+        token: &'a std::sync::atomic::AtomicBool,
+        reads: usize,
+    }
+
+    impl Read for CancelThenFail<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.reads += 1;
+            if self.reads == 1 {
+                let n = 1024.min(buf.len());
+                buf[..n].fill(0);
+                Ok(n)
+            } else {
+                self.token.store(true, std::sync::atomic::Ordering::Relaxed);
+                Err(std::io::Error::from_raw_os_error(59))
+            }
+        }
+    }
+
+    /// **キャンセルした直後の読み取り失敗は、I/O エラーでなくキャンセルとして返す**（#2074）。
+    ///
+    /// 止めた利用者に「入出力エラー」のモーダルが出ないように、`read` が失敗した後も
+    /// キャンセルを確かめてから `AppError` を選ぶ。
+    #[test]
+    fn extract_entry_treats_a_read_failure_after_cancellation_as_cancelled() {
+        let temp = tempfile::tempdir().unwrap();
+        let dest = temp.path().join("dest");
+        fs::create_dir_all(&dest).unwrap();
+        let src = temp.path().join("broken.zip");
+        let token = std::sync::atomic::AtomicBool::new(false);
+
+        let req = ExtractRequest {
+            src: &src,
+            dest: &dest,
+            dest_real: fs::canonicalize(&dest).unwrap(),
+            zip_code_page: CP_UTF8,
+            password_source: None,
+            options: ExtractOptions::default(),
+            progress_callback: None,
+            cancellation_token: Some(&token),
+        };
+        let ctx = req.context(1, SingleRootProbe::new());
+
+        let mut processed = 0;
+        let mut reader = CancelThenFail {
+            token: &token,
+            reads: 0,
+        };
+        let err = extract_entry(
+            &ctx,
+            &mut processed,
+            "a.bin",
+            8192,
+            EntryBody::File(&mut reader),
+        )
+        .expect_err("失敗したのに成功した");
+        assert!(
+            matches!(err, AppError::OperationCancelled),
+            "Io ではなくキャンセルとして返るべき: {err:?}"
+        );
+        assert!(!dest.join("a.bin").exists(), "書きかけの出力が残っている");
+    }
+
     /// **正しい鍵を渡せば展開できる**（ZIP / 7z）。1 周目は鍵なしなので、尋ねられるのは 1 回。
     #[test]
     fn an_encrypted_archive_extracts_with_the_right_password() {
@@ -4323,57 +4779,191 @@ mod tests {
         assert!(extracted_relative_paths(&dest).is_empty());
     }
 
-    /// **実 I/O の失敗は原因を保ったまま返す**（PR#1649 レビュー P2）。
+    /// [`drain_for_verification`] の読み口シミュレーター。`Step` を順番に消費する。
     ///
-    /// 復号以前の入出力が落ちたのを「中身が照合を通らない」に混ぜると、デバイスが外れた・
-    /// 権限が落ちたといった**直しようのない失敗**で鍵を尋ね直すことになる。
+    /// `FailRecording` は「`ArchiveSource::read` が自分の失敗を記録してから復号器がそれを
+    /// `Other` へ丸めて返す」形——実際の失敗種別が何であれ、記録の有無だけで出所を判定できる
+    /// ことを固定する。`FailSilently` は復号器自身の失敗（読み口には何も起きていない）を表す。
+    enum Step {
+        Ok,
+        FailRecording(i32),
+        FailSilently,
+    }
+
+    struct SourcedReader {
+        failure: SourceFailure,
+        steps: std::collections::VecDeque<Step>,
+    }
+
+    impl Read for SourcedReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            match self.steps.pop_front().expect("scripted steps exhausted") {
+                Step::Ok => {
+                    buf[0] = 0;
+                    Ok(1)
+                }
+                Step::FailRecording(code) => {
+                    self.failure
+                        .record(&std::io::Error::from_raw_os_error(code));
+                    Err(std::io::Error::other("decoder failure"))
+                }
+                Step::FailSilently => Err(std::io::Error::other("decoder failure")),
+            }
+        }
+    }
+
+    /// **7z のヘッダー読み取り・デコーダー構築の失敗も、読み口の記録を先に見る**（#2074 /
+    /// PR#2080 レビュー P2）。`sevenz-rust2` は鍵が非空なら I/O の失敗を `MaybeBadPassword` に
+    /// 包むので、鍵・破損の分類だけを通すと環境側の失敗が「パスワードが違います」に化ける。
     #[test]
-    fn a_real_io_error_is_not_reported_as_a_content_failure() {
+    fn a_sevenz_failure_with_a_source_record_is_reported_as_io() {
+        use windows::Win32::Foundation::ERROR_UNEXP_NET_ERR;
+        let code = ERROR_UNEXP_NET_ERR.0 as i32;
+        let bad_password =
+            || sevenz_rust2::Error::MaybeBadPassword(std::io::Error::other("wrapped"));
+
+        // 記録あり: 分類に回さず、原因の I/O エラーをそのまま返す。
+        let failure = SourceFailure::new();
+        failure.record(&std::io::Error::from_raw_os_error(code));
+        let err = sevenz_failure_or_io(&failure, bad_password(), |_| {
+            panic!("読み口の記録があるのに鍵・破損の分類へ回している")
+        });
+        assert!(matches!(&err, AppError::Io(e) if e.raw_os_error() == Some(code)));
+        assert!(failure.take().is_none(), "記録が消費されていない");
+
+        // 記録なし: 従来どおり分類に回る。
+        let failure = SourceFailure::new();
+        let err = sevenz_failure_or_io(&failure, bad_password(), |e| {
+            sevenz_failure(Path::new("a.7z"), e, true)
+        });
+        assert!(matches!(err, AppError::ArchivePasswordIncorrect(_)));
+    }
+
+    /// **出所で分類する**（#2074）。復号器が `Other` へ丸めた失敗でも、読み口
+    /// （`ArchiveSource`）自身が失敗を記録していれば `Io` になる——種別の許可リストには
+    /// NAS の os error 59（`ErrorKind::Uncategorized`）が乗らず誤診した反省で、種別ではなく
+    /// 記録の有無で判定する。
+    #[test]
+    fn a_source_failure_is_reported_as_io_even_when_the_decoder_reports_other() {
+        use windows::Win32::Foundation::ERROR_UNEXP_NET_ERR;
+        let code = ERROR_UNEXP_NET_ERR.0 as i32;
+
+        let failure = SourceFailure::new();
+        let mut reader = SourcedReader {
+            failure: failure.clone(),
+            steps: std::collections::VecDeque::from([Step::FailRecording(code)]),
+        };
+        match drain_for_verification(&mut reader, 0, None, &failure) {
+            Err(VerifyStop::Io(e)) => assert_eq!(e.raw_os_error(), Some(code)),
+            _ => panic!("読み口が記録した失敗が Io として分類されていない"),
+        }
+
+        // 分類がそのままエラーの型になる（鍵を尋ね直す型へ落ちない）。
+        let io_error = std::io::Error::from_raw_os_error(code);
+        assert!(matches!(
+            verification_failure(Path::new("a.7z"), VerifyStop::Io(io_error), true),
+            AppError::Io(_)
+        ));
+
+        // **`clear` は読み取りの直前に走る。** 呼び出し前に記録済みの値は、成功した
+        // 読み取りを 1 回挟んだ次の周回では既に消えている——次の失敗が記録を伴わなければ
+        // `Content` になる。
+        let failure = SourceFailure::new();
+        failure.record(&std::io::Error::from_raw_os_error(code));
+        let mut reader = SourcedReader {
+            failure: failure.clone(),
+            steps: std::collections::VecDeque::from([Step::Ok, Step::FailSilently]),
+        };
+        assert!(
+            matches!(
+                drain_for_verification(&mut reader, 100, None, &failure),
+                Err(VerifyStop::Content)
+            ),
+            "呼び出し前に記録済みの値が読み取り前に消えず Io へ誤分類されている"
+        );
+    }
+
+    /// **種別だけでは環境側と決めない**（#2074、`is_environmental_io_error` からの意図的な
+    /// 反転）。`SourceFailure` が空なら、`PermissionDenied` / `NotConnected` のような
+    /// 「環境要因に見える」種別でも `Content`——出所（読み口が記録したか）だけで決める。
+    #[test]
+    fn a_decoder_failure_without_a_source_failure_is_content() {
         struct FailingReader(std::io::ErrorKind);
         impl Read for FailingReader {
             fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
-                Err(std::io::Error::new(self.0, "device is gone"))
+                Err(std::io::Error::new(self.0, "decoder failure"))
             }
         }
 
-        // 中身の話（復号・伸長・CRC・認証コード・切り詰め）で実際に来る種別。
-        // **`Other` を必ず含める**——`sevenz-rust2` の CRC 不一致がこれで、ここを外すと
-        // 7z の照合失敗が丸ごと環境側へ落ちて「鍵が違うかもしれない」経路が消える。
         for kind in [
             std::io::ErrorKind::InvalidData,
             std::io::ErrorKind::UnexpectedEof,
             std::io::ErrorKind::Other,
-        ] {
-            let mut reader = FailingReader(kind);
-            assert!(
-                matches!(
-                    drain_for_verification(&mut reader, 0, None),
-                    Err(VerifyStop::Content)
-                ),
-                "{kind:?} は中身の照合失敗として扱うべき"
-            );
-        }
-
-        // それ以外は書庫の中身の話ではない。
-        for kind in [
             std::io::ErrorKind::PermissionDenied,
             std::io::ErrorKind::NotConnected,
         ] {
             let mut reader = FailingReader(kind);
+            let failure = SourceFailure::new();
             assert!(
                 matches!(
-                    drain_for_verification(&mut reader, 0, None),
-                    Err(VerifyStop::Io(_))
+                    drain_for_verification(&mut reader, 0, None, &failure),
+                    Err(VerifyStop::Content)
                 ),
-                "{kind:?} を中身の照合失敗に混ぜている（鍵を尋ね直すことになる）"
+                "{kind:?} は SourceFailure が空なら Content として扱うべき"
             );
         }
+    }
 
-        // 分類がそのままエラーの型になる（鍵を尋ね直す型へ落ちない）。
-        let io_error = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied");
+    /// 申告より早く終わる `Ok(0)`（[`a_stream_that_ends_before_its_declared_size_is_a_content_failure`]
+    /// と同じ状況）でも、読み口が自分の失敗を記録していれば `Io`——復号器が読み口の失敗を
+    /// 飲み込んで正常な終端に読み違えた形として扱う（#2074）。
+    #[test]
+    fn an_early_eof_with_a_source_failure_is_io() {
+        use windows::Win32::Foundation::ERROR_UNEXP_NET_ERR;
+        let code = ERROR_UNEXP_NET_ERR.0 as i32;
+
+        struct EarlyEofReader {
+            remaining: Vec<u8>,
+            failure: Option<SourceFailure>,
+            code: i32,
+        }
+        impl Read for EarlyEofReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.remaining.is_empty() {
+                    if let Some(f) = &self.failure {
+                        f.record(&std::io::Error::from_raw_os_error(self.code));
+                    }
+                    return Ok(0);
+                }
+                let n = self.remaining.len().min(buf.len());
+                buf[..n].copy_from_slice(&self.remaining[..n]);
+                self.remaining.drain(..n);
+                Ok(n)
+            }
+        }
+
+        // 記録あり: 早い EOF は読み口の失敗が飲み込まれた形として Io になる。
+        let failure = SourceFailure::new();
+        let mut reader = EarlyEofReader {
+            remaining: vec![0u8; 5],
+            failure: Some(failure.clone()),
+            code,
+        };
+        match drain_for_verification(&mut reader, 10, None, &failure) {
+            Err(VerifyStop::Io(e)) => assert_eq!(e.raw_os_error(), Some(code)),
+            _ => panic!("読み口の記録付きの早い EOF が Io として分類されていない"),
+        }
+
+        // 記録なし: 既存の「早い EOF は Content」（`_short` テスト）と同じ扱いのまま。
+        let failure = SourceFailure::new();
+        let mut reader = EarlyEofReader {
+            remaining: vec![0u8; 5],
+            failure: None,
+            code,
+        };
         assert!(matches!(
-            verification_failure(Path::new("a.7z"), VerifyStop::Io(io_error), true),
-            AppError::Io(_)
+            drain_for_verification(&mut reader, 10, None, &failure),
+            Err(VerifyStop::Content)
         ));
     }
 
@@ -4420,7 +5010,8 @@ mod tests {
         // 申告サイズは「読み切れば足りる」値にしておく。ここで見たいのは**打ち切り**であって
         // サイズの食い違いではないので、止まらなかった側が `Content` に化けないようにする。
         let expected = (CancelAfterFirstRead::MAX_READS * 8192) as u64;
-        let stopped = drain_for_verification(&mut reader, expected, Some(&token));
+        let stopped =
+            drain_for_verification(&mut reader, expected, Some(&token), &SourceFailure::new());
 
         assert!(
             matches!(stopped, Err(VerifyStop::Cancelled)),
@@ -4438,7 +5029,10 @@ mod tests {
     fn verification_reads_to_the_end_when_nothing_cancels() {
         let data = vec![0u8; 40 * 1024];
         let mut reader = data.as_slice();
-        assert!(drain_for_verification(&mut reader, data.len() as u64, None).is_ok());
+        assert!(
+            drain_for_verification(&mut reader, data.len() as u64, None, &SourceFailure::new())
+                .is_ok()
+        );
         assert!(reader.is_empty(), "末尾まで読み切っていない");
     }
 
@@ -4453,7 +5047,7 @@ mod tests {
         let mut empty = &b""[..];
         assert!(
             matches!(
-                drain_for_verification(&mut empty, 10, None),
+                drain_for_verification(&mut empty, 10, None, &SourceFailure::new()),
                 Err(VerifyStop::Content)
             ),
             "0 バイトで終わったのに通っている"
@@ -4463,7 +5057,7 @@ mod tests {
         let mut short = &b"0123"[..];
         assert!(
             matches!(
-                drain_for_verification(&mut short, 10, None),
+                drain_for_verification(&mut short, 10, None, &SourceFailure::new()),
                 Err(VerifyStop::Content)
             ),
             "申告より短いのに通っている"
@@ -4471,7 +5065,7 @@ mod tests {
 
         // 申告どおりなら通る（「常に失敗」で緑にならないための対照）。
         let mut exact = &b"0123456789"[..];
-        assert!(drain_for_verification(&mut exact, 10, None).is_ok());
+        assert!(drain_for_verification(&mut exact, 10, None, &SourceFailure::new()).is_ok());
     }
 
     /// **暗号化されていない書庫では調達先に一切触れない。**
