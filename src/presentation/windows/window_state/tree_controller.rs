@@ -6089,6 +6089,144 @@ mod tests {
         }
     }
 
+    /// 付与キーは **FS 境界形へ落とす前の値**から導く（#1770, PR#2068 レビュー P2）。
+    ///
+    /// 転送の項目列（`TransferSource::path`）は境界パスで、ツリーの Google Drive ノードは
+    /// 末尾 ID だけ、横断集約一覧の接続型 FS の行は `/home/alice/a.txt` になってスキームを失う。
+    /// そこから `identity_key_of` を引くと `file:///…` という誰も指さないキーへ付き、ドロップは
+    /// 受理されるのにバッジにも集約ビューにも現れない。ローカルの通常一覧では境界形と正規形が
+    /// 一致するので、そこだけ測っていると検出できない。
+    ///
+    /// ツリーのフラット ID クラウドと、`tag://{id}` 一覧に並んだ SFTP の行の 2 例で固定する。
+    #[test]
+    fn drop_keys_come_from_the_location_not_the_boundary_path() {
+        use crate::presentation::components::specs::{
+            DropDestination, DropEffectKind, PendingDrop,
+        };
+        use crate::presentation::windows::window_state::{FileOperationController, FocusedPane};
+        use windows::Win32::Foundation::HWND;
+
+        /// 状態の仕立て（ドラッグ元をフィクスチャの既定から差し替える）。
+        type Arrange = fn(&mut WindowState);
+
+        let sftp_row = "sftp://host/home/alice/a.txt";
+        // (説明, 状態の仕立て, 期待するキー)
+        let cases: &[(&str, Arrange, String)] = &[
+            (
+                "ツリーの Google Drive ノードは末尾 ID の正規形（祖先と表示名は含まない）",
+                |state| {
+                    // 実フォルダー `C:\work`（可視行 3）の下に GD のノードをぶら下げて選ぶ。
+                    let tv = state.ui.tree_view_state.view.as_ref().unwrap();
+                    let roots = tv.root_nodes();
+                    tv.expand_node(roots[1]);
+                    let gd = tv.set_children(roots[1], vec![dir_item("報告書")])[0];
+                    state.ui.tree_view_state.item_map.insert(
+                        gd,
+                        gd_path(&[("root", "Google Drive"), ("abc123", "報告書")]),
+                    );
+                    tv.select_node(gd);
+                    state.ui.layout_state.last_focused_pane = FocusedPane::TreeView;
+                },
+                VirtualPath::from_string("gdrive://abc123").to_canonical_url(),
+            ),
+            (
+                "タグ集約一覧に並んだ SFTP の行は行の正規 URL そのもの",
+                |state| {
+                    let tab = state.ui.pane_manager.panes[0].active_tab_mut();
+                    tab.navigator
+                        .set_current_path_for_test(VirtualPath::from_string("tag://t1"));
+                    // フィクスチャの一覧（`a.txt` / `b.txt`）を SFTP の 1 行へ差し替える。
+                    let lv = crate::tests::mocks::MockListView::new();
+                    lv.model_items.lock().unwrap().push(FileItem::new(
+                        "a.txt".to_string(),
+                        PathBuf::from("sftp://host/home/alice/a.txt"),
+                        FileType::File,
+                        0,
+                        None,
+                        0,
+                    ));
+                    *lv.item_count.lock().unwrap() = 1;
+                    lv.checked_indices.lock().unwrap().push(0);
+                    tab.list_view = Some(Box::new(lv));
+                },
+                VirtualPath::from_string(sftp_row).to_canonical_url(),
+            ),
+        ];
+
+        for (why, arrange, expected_key) in cases {
+            let TagDropFixture {
+                mut state,
+                store,
+                red,
+                ..
+            } = tag_drop_state();
+            arrange(&mut state);
+            assert!(
+                !expected_key.starts_with("file://"),
+                "期待キーの前提: {expected_key}"
+            );
+            let view = state.ui.tree_view_state.view.as_ref().unwrap().get_handle();
+            let target = DropDestination::View { view, x: 0, y: 2 };
+
+            assert_eq!(
+                FileOperationController::drop_effect_at(&mut state, target, false, false),
+                Some(DropEffectKind::Link),
+                "可否カーソル: {why}"
+            );
+            FileOperationController::handle_internal_drop(
+                &mut state,
+                HWND::default(),
+                PendingDrop {
+                    target,
+                    effect: DropEffectKind::Default,
+                },
+            );
+            assert_eq!(
+                store.assigned_keys(),
+                vec![expected_key.clone()],
+                "付いたキー（境界形由来の `file:///…` へ流れていない）: {why}"
+            );
+            assert_eq!(
+                store.assigned_ids(expected_key),
+                vec![red.clone()],
+                "付いたタグ: {why}"
+            );
+        }
+    }
+
+    /// 凍結ソース（#902）はキーそのものを持つ（#1770）。遷移後に境界形の `sources` から
+    /// 導き直すと、上と同じ理由でフラット ID のクラウドで別のキーになる。
+    #[test]
+    fn a_frozen_drag_source_keeps_the_identity_keys_themselves() {
+        use crate::presentation::windows::window_state::{FileOperationController, FocusedPane};
+
+        let TagDropFixture { mut state, .. } = tag_drop_state();
+        {
+            let tv = state.ui.tree_view_state.view.as_ref().unwrap();
+            let roots = tv.root_nodes();
+            tv.expand_node(roots[1]);
+            let gd = tv.set_children(roots[1], vec![dir_item("報告書")])[0];
+            state.ui.tree_view_state.item_map.insert(
+                gd,
+                gd_path(&[("root", "Google Drive"), ("abc123", "報告書")]),
+            );
+            tv.select_node(gd);
+        }
+        state.ui.layout_state.last_focused_pane = FocusedPane::TreeView;
+        FileOperationController::freeze_drag_source(&mut state);
+        assert_eq!(
+            state
+                .ui
+                .frozen_drag_source
+                .as_ref()
+                .map(|f| f.tag_keys.clone()),
+            Some(vec![
+                VirtualPath::from_string("gdrive://abc123").to_canonical_url()
+            ]),
+            "凍結時点で正規形のキーを確定して持つ"
+        );
+    }
+
     /// 外部ドロップの確認（#1484）を断ったら、**ドロップを引き受けなかった**と返す。
     ///
     /// 戻り値は `IDropTarget::Drop` がドラッグ元へ返す `DROPEFFECT` になる（真＝`COPY`＝受理

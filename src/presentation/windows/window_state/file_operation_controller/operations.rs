@@ -3662,6 +3662,7 @@ impl FileOperationController {
             contains_root: Self::selection_contains_root(state),
             src_parent: Self::selection_src_parent(state),
             src_listing: Some(Self::selection_listing(state)),
+            tag_keys: TagController::drag_source_keys(state),
         });
     }
 
@@ -4933,35 +4934,17 @@ impl FileOperationController {
 
     /// 内部 D&D（選択由来のソース）でタグを付ける先の**同一性キー**（#1770）。
     ///
-    /// 材料は転送とまったく同じ——凍結ソース（#902）があればその `sources` / `src_listing`、
-    /// 無ければ [`selection_transfer_sources`](Self::selection_transfer_sources) と
-    /// [`selection_listing`](Self::selection_listing)。導出は転送追従（#1319）が使う
-    /// [`tag_follow::source_keys`](crate::application::tag_follow::source_keys) で、
-    /// `item_identity_key` と同じ規則を通る。**別の導出を書かない**——付与キーの規則は
-    /// 1 か所に閉じるのが #1317 の柱で、取りこぼしは入口の数だけ再発する。
-    ///
-    /// キーを導けない場所（ごみ箱の中・セクション見出しの配下）の項目は落ちる。空なら
-    /// 「付ける先が決まらない」＝カーソルは禁止・落としても何も起きない。
+    /// 凍結ソース（#902）があればそこに保持したキー、無ければフォーカス中の選択から
+    /// [`TagController::drag_source_keys`]。**転送の項目列（FS 境界形）からは導かない**
+    /// ——理由はそちらの doc。可否カーソルと投入が同じ関数を通る（#1252 と同じ規約）。
     ///
     /// `frozen` は呼び出し側が持つ凍結ソース。投入側は `take()` で既に取り出しているので、
     /// ここで `state` から読み直すと凍結が無かったことになる。
-    fn drag_tag_keys(state: &mut WindowState, frozen: Option<&FrozenDragSource>) -> Vec<String> {
-        let (sources, listing) = match frozen {
-            Some(f) => (f.sources.clone(), f.src_listing.clone()),
-            None => (
-                Self::selection_transfer_sources(state, TransferPlacement::Flat),
-                Some(Self::selection_listing(state)),
-            ),
-        };
-        let Some(sources) = sources else {
-            return Vec::new();
-        };
-        crate::application::tag_follow::source_keys(
-            listing.as_ref(),
-            sources.iter().map(|s| (s.path.as_path(), s.name.as_str())),
-        )
-        .into_values()
-        .collect()
+    fn drag_tag_keys(state: &WindowState, frozen: Option<&FrozenDragSource>) -> Vec<String> {
+        match frozen {
+            Some(f) => f.tag_keys.clone(),
+            None => TagController::drag_source_keys(state),
+        }
     }
 
     /// `CF_HDROP` のローカルパス群（外部ドロップ・自インスタンス発の OLE ドラッグ）が
