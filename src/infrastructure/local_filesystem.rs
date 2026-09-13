@@ -14,6 +14,7 @@ use std::time::SystemTime;
 
 pub mod acl;
 pub mod archive;
+pub mod archive_source;
 pub mod crud;
 pub mod progress_sink;
 pub mod query;
