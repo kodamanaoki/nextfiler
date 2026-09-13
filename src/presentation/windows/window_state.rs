@@ -90,7 +90,7 @@ pub use preview_advance_controller::{
 pub use preview_controller::PreviewController;
 pub use roles_controller::RolesController;
 pub use search_controller::SearchController;
-pub use slideshow_controller::{SlideshowController, SlideshowRun, StopReason};
+pub use slideshow_controller::{SlideshowController, SlideshowRun, SlideshowRunId, StopReason};
 pub use state::{FocusedPane, UIState, WindowServices, WindowState};
 pub use status_ui_controller::StatusUiController;
 pub use tab::{PendingInlineEdit, PendingSelection, SelectionRestore, TabSeed};

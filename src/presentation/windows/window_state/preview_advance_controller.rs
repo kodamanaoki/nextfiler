@@ -51,8 +51,9 @@ pub enum AdvanceDirection {
 pub enum AdvanceOrigin {
     /// 利用者の操作（コマンド・右クリック・束縛）。
     User,
-    /// スライドショーの tick。
-    Slideshow,
+    /// スライドショーの tick。どの走行かを一緒に運ぶ（非同期の完了が届いたとき、その走行が
+    /// まだ走っているかを突き合わせる。前の走行の失敗で今の走行を止めないため）。
+    Slideshow(super::SlideshowRunId),
 }
 
 /// 隣のフォルダーへ越えたあと、カーソルをどちらの端へ置くか（#1408）。
@@ -394,8 +395,8 @@ impl PreviewAdvanceController {
         // 隣へ**移れなかった**（`navigate_to_path` がエラーを出して帰った）のがスライドショーの
         // 越境なら、ここで止める（#2015）。続けると次の tick がまた同じ隣へ向かい、間隔ごとに
         // 同じエラーを出し続ける。エラーはナビゲーション側が既に出しているので無言でよい。
-        if !bound && pending.origin == AdvanceOrigin::Slideshow {
-            super::SlideshowController::stop(state, super::StopReason::Silent);
+        if !bound && let AdvanceOrigin::Slideshow(run) = pending.origin {
+            super::SlideshowController::stop_run(state, run, super::StopReason::Silent);
         }
     }
 
@@ -934,7 +935,9 @@ mod tests {
             )))
             .expect("起点のフォルダーを開けること");
         let view_id = state.ui.pane_manager.panes[0].active_tab().view_id;
+        let run = crate::presentation::windows::window_state::SlideshowRunId(1);
         state.ui.layout_state.slideshow = Some(SlideshowRun {
+            id: run,
             view_id,
             interval_ms: 1000,
         });
@@ -946,7 +949,7 @@ mod tests {
             .preview_advance
             .as_mut()
             .expect("待ちを置いた")
-            .origin = AdvanceOrigin::Slideshow;
+            .origin = AdvanceOrigin::Slideshow(run);
         assert!(
             state.ui.pane_manager.panes[0]
                 .active_tab()

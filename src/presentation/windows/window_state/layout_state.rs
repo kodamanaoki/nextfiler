@@ -71,6 +71,8 @@ pub struct LayoutState {
     pub preview_advance: Option<PendingAdvance>,
     /// 走行中のスライドショー（#2015）。`None` が停止。
     pub slideshow: Option<super::SlideshowRun>,
+    /// これまでに始めたスライドショーの数。次の走行の識別子（`SlideshowRunId`）の元。
+    pub slideshow_runs: u64,
     /// 全文読み込み（#2002）の結果が届いたら適用し直す文字コード指定。
     ///
     /// `handle_preview_ready` は届いた結果で [`Self::preview_encoding_override`] を無条件に
@@ -207,6 +209,7 @@ impl Default for LayoutState {
             preview_pending_encoding: None,
             preview_advance: None,
             slideshow: None,
+            slideshow_runs: 0,
         }
     }
 }

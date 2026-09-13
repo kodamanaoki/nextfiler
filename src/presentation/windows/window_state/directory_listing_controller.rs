@@ -1609,13 +1609,15 @@ impl DirectoryListingController {
         // 走行そのものも止める（エラーは下の `report_listing_failure` が出すので無言。次の tick
         // に任せると同じ隣へ同じ失敗を繰り返す）。この時点で残っている着地点は上の照合を通った
         // ＝このジョブのものだけ。
+        // 止めるのは**その着地を投げた走行**だけ（`stop_run`）。利用者が止めて始め直した後に
+        // 前の走行の列挙が失敗して届くことがあり、走行を照合せずに止めると今の走行が巻き添えになる。
         if result.is_err()
             && let Some(landing) = state.ui.pane_manager.panes[pane_idx].tabs[tab_idx]
                 .pending_advance_landing
                 .take()
-            && landing.origin == AdvanceOrigin::Slideshow
+            && let AdvanceOrigin::Slideshow(run) = landing.origin
         {
-            SlideshowController::stop(state, StopReason::Silent);
+            SlideshowController::stop_run(state, run, StopReason::Silent);
         }
 
         let prepared = match result {
@@ -2753,7 +2755,9 @@ mod tests {
             let window = HWND(std::ptr::null_mut());
             let job = JobId::from_raw(9);
             let view_id = state.ui.pane_manager.panes[0].active_tab().view_id;
+            let run = crate::presentation::windows::window_state::SlideshowRunId(1);
             state.ui.layout_state.slideshow = Some(SlideshowRun {
+                id: run,
                 view_id,
                 interval_ms: 1000,
             });
@@ -2763,7 +2767,7 @@ mod tests {
                 tab.pending_advance_landing = Some(PendingAdvanceLanding {
                     job,
                     landing: AdvanceLanding::FirstFile,
-                    origin: AdvanceOrigin::Slideshow,
+                    origin: AdvanceOrigin::Slideshow(run),
                 });
             }
 
@@ -2792,6 +2796,92 @@ mod tests {
         }
     }
 
+    /// **前の走行**が投げた着地の列挙が失敗しても、始め直した**今の走行**は止めないこと
+    /// （着地点だけ落ちる）。
+    ///
+    /// 形は「A を開始 → 越境の列挙中に A を停止（着地点は残る）→ B を開始 → A の列挙が失敗して
+    /// 届く」。**`handle_list_dir_complete` の停止を `stop_run` でなく `stop` にすると落ちる**
+    /// （PR#2077 レビュー P2 の 3 回目）。
+    #[test]
+    fn a_failed_landing_of_a_previous_run_does_not_end_the_current_run() {
+        use crate::presentation::windows::window_state::SlideshowController;
+
+        let mut state = create_test_state();
+        attach_mock_list_view(&mut state);
+        state.ui.layout_state.preview_visible = true;
+        DirectoryListingController::apply_items_to_pane(
+            &mut state,
+            0,
+            vec![mk_item("only.txt")],
+            Some("only.txt"),
+            true,
+        )
+        .expect("apply should succeed");
+
+        // A を開始し、A の tick が越境してナビゲーションを投げた（着地待ち）状況を作る。
+        SlideshowController::toggle(&mut state);
+        let run_a = state
+            .ui
+            .layout_state
+            .slideshow
+            .as_ref()
+            .expect("A が走る")
+            .id;
+        let job = JobId::from_raw(11);
+        {
+            let tab = state.ui.pane_manager.panes[0].active_tab_mut();
+            tab.in_flight_listing = Some(job);
+            tab.pending_advance_landing = Some(PendingAdvanceLanding {
+                job,
+                landing: AdvanceLanding::FirstFile,
+                origin: AdvanceOrigin::Slideshow(run_a),
+            });
+        }
+        // 利用者が A を止め（着地待ちは仕様どおり残る）、すぐ B を始める。
+        SlideshowController::toggle(&mut state);
+        assert!(
+            state.ui.pane_manager.panes[0]
+                .active_tab()
+                .pending_advance_landing
+                .is_some(),
+            "前提: 着地待ちは停止で消えない"
+        );
+        SlideshowController::toggle(&mut state);
+        let run_b = state
+            .ui
+            .layout_state
+            .slideshow
+            .as_ref()
+            .expect("B が走る")
+            .id;
+        assert_ne!(run_a, run_b);
+
+        // A の列挙が失敗して届く。
+        DirectoryListingController::handle_list_dir_complete(
+            &mut state,
+            HWND(std::ptr::null_mut()),
+            ListDirCompletion {
+                job_id: job,
+                pane_index: 0,
+                path: VirtualPath::from_physical(PathBuf::from("C:\\dest")),
+                result: Err(AppError::OperationCancelled),
+            },
+        );
+
+        assert!(
+            state.ui.pane_manager.panes[0]
+                .active_tab()
+                .pending_advance_landing
+                .is_none(),
+            "A の着地点は落ちること"
+        );
+        assert_eq!(
+            state.ui.layout_state.slideshow.as_ref().map(|run| run.id),
+            Some(run_b),
+            "A の失敗で B を止めないこと"
+        );
+    }
+
     /// 利用者の越境（`User`）の着地が失敗しても、走行中のスライドショーは巻き込まないこと
     /// （着地点だけ落ちる）。
     #[test]
@@ -2803,6 +2893,7 @@ mod tests {
         let job = JobId::from_raw(10);
         let view_id = state.ui.pane_manager.panes[0].active_tab().view_id;
         state.ui.layout_state.slideshow = Some(SlideshowRun {
+            id: crate::presentation::windows::window_state::SlideshowRunId(1),
             view_id,
             interval_ms: 1000,
         });

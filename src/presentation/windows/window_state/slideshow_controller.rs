@@ -38,8 +38,19 @@ use super::{AdvanceOrigin, PreviewAdvanceController, PreviewController, WindowSt
 use crate::application::roles_updater::ViewId;
 use crate::presentation::constants::timer::SLIDESHOW_TIMER_ID;
 
+/// 走行の識別子。開始のたびに 1 つ進む（`LayoutState::slideshow_runs`）。
+///
+/// 非同期の送り（越境の列挙・着地）はこの走行より長生きしうる——利用者が止めて、すぐ次を
+/// 始めた後に、**前の走行**が投げた列挙の失敗が届く。そのとき「失敗したら止める」を走行の
+/// 照合なしに掛けると、前の走行の失敗が今の走行を無言で止める（PR#2077 レビュー P2）。
+/// 送りに載せて運び、止めるときに一致を見る（`SlideshowController::stop_run`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SlideshowRunId(pub u64);
+
 /// 走行中のスライドショー。
 pub struct SlideshowRun {
+    /// この走行の識別子。
+    pub id: SlideshowRunId,
     /// 開始したタブ。tick のたびにアクティブタブと照合し、違えば止める（別タブのカーソルが
     /// 勝手に動かないため）。
     pub view_id: ViewId,
@@ -97,7 +108,9 @@ impl SlideshowController {
         let pane_index = state.ui.pane_manager.active_pane_index();
         let view_id = state.ui.pane_manager.panes[pane_index].active_tab().view_id;
 
+        state.ui.layout_state.slideshow_runs += 1;
         state.ui.layout_state.slideshow = Some(SlideshowRun {
+            id: SlideshowRunId(state.ui.layout_state.slideshow_runs),
             view_id,
             interval_ms,
         });
@@ -109,6 +122,23 @@ impl SlideshowController {
                 seconds = interval_secs
             )));
         }
+    }
+
+    /// **その走行が**まだ走っていれば止める（非同期の送りの完了から呼ぶ形）。
+    ///
+    /// 送りに載せて運んだ [`SlideshowRunId`] と今の走行を突き合わせ、違えば何もしない——
+    /// 前の走行が投げた列挙の失敗で、利用者が始め直した今の走行を止めないため。
+    pub fn stop_run(state: &mut WindowState, run: SlideshowRunId, reason: StopReason) -> bool {
+        if state
+            .ui
+            .layout_state
+            .slideshow
+            .as_ref()
+            .is_none_or(|current| current.id != run)
+        {
+            return false;
+        }
+        Self::stop(state, reason)
     }
 
     /// スライドショーを止める。走っていたら `true`。
@@ -129,7 +159,7 @@ impl SlideshowController {
             .layout_state
             .preview_advance
             .as_ref()
-            .is_some_and(|pending| pending.origin == AdvanceOrigin::Slideshow)
+            .is_some_and(|pending| matches!(pending.origin, AdvanceOrigin::Slideshow(_)))
         {
             state.ui.layout_state.preview_advance = None;
         }
@@ -149,7 +179,13 @@ impl SlideshowController {
 
     /// 主窓の `WM_TIMER`（[`SLIDESHOW_TIMER_ID`]）から呼ぶ。
     pub fn on_tick(state: &mut WindowState) {
-        let Some(run) = state.ui.layout_state.slideshow.as_ref() else {
+        let Some((run_id, run_view_id)) = state
+            .ui
+            .layout_state
+            .slideshow
+            .as_ref()
+            .map(|run| (run.id, run.view_id))
+        else {
             // 取り残された tick（止めた直後に届いた等）。タイマーだけ確実に止める。
             Self::kill_timer(state);
             return;
@@ -162,7 +198,7 @@ impl SlideshowController {
 
         let pane_index = state.ui.pane_manager.active_pane_index();
         let active_view_id = state.ui.pane_manager.panes[pane_index].active_tab().view_id;
-        if active_view_id != run.view_id {
+        if active_view_id != run_view_id {
             Self::stop(state, StopReason::Ended);
             return;
         }
@@ -177,7 +213,7 @@ impl SlideshowController {
         PreviewAdvanceController::advance_from(
             state,
             crate::presentation::windows::window_state::AdvanceDirection::Next,
-            AdvanceOrigin::Slideshow,
+            AdvanceOrigin::Slideshow(run_id),
         );
     }
 
@@ -449,8 +485,8 @@ mod tests {
             "first.txt",
         );
         SlideshowController::toggle(&mut state);
-        state.ui.layout_state.preview_advance =
-            Some(pending_crossing(&state, AdvanceOrigin::Slideshow));
+        let origin = AdvanceOrigin::Slideshow(current_run(&state));
+        state.ui.layout_state.preview_advance = Some(pending_crossing(&state, origin));
 
         SlideshowController::on_tick(&mut state);
 
@@ -475,7 +511,7 @@ mod tests {
             .pending_advance_landing = Some(super::super::tab::PendingAdvanceLanding {
             job: crate::application::job_manager::JobId::from_raw(42),
             landing: super::super::AdvanceLanding::FirstFile,
-            origin: AdvanceOrigin::Slideshow,
+            origin: AdvanceOrigin::Slideshow(current_run(&state)),
         });
 
         SlideshowController::on_tick(&mut state);
@@ -495,8 +531,8 @@ mod tests {
         let mut state = state_with_items(vec![mk_item("only.txt")], "only.txt");
 
         SlideshowController::toggle(&mut state);
-        state.ui.layout_state.preview_advance =
-            Some(pending_crossing(&state, AdvanceOrigin::Slideshow));
+        let origin = AdvanceOrigin::Slideshow(current_run(&state));
+        state.ui.layout_state.preview_advance = Some(pending_crossing(&state, origin));
         SlideshowController::stop(&mut state, StopReason::User);
         assert!(
             state.ui.layout_state.preview_advance.is_none(),
@@ -510,6 +546,42 @@ mod tests {
             state.ui.layout_state.preview_advance.is_some(),
             "利用者が手で起こした越境の待ちは残すこと"
         );
+    }
+
+    fn current_run(state: &WindowState) -> SlideshowRunId {
+        state
+            .ui
+            .layout_state
+            .slideshow
+            .as_ref()
+            .expect("走行中である前提")
+            .id
+    }
+
+    /// 開始のたびに走行の識別子が進むこと（前の走行の非同期完了を今の走行と取り違えない
+    /// ための前提。`stop_run` の照合はこれに乗る）。
+    #[test]
+    fn each_start_gets_a_fresh_run_id() {
+        let mut state = state_with_items(vec![mk_item("only.txt")], "only.txt");
+
+        SlideshowController::toggle(&mut state);
+        let first = current_run(&state);
+        SlideshowController::toggle(&mut state);
+        SlideshowController::toggle(&mut state);
+        let second = current_run(&state);
+
+        assert_ne!(first, second, "始め直した走行は別の識別子を持つこと");
+        assert!(
+            !SlideshowController::stop_run(&mut state, first, StopReason::Silent),
+            "前の走行の識別子では今の走行を止められないこと"
+        );
+        assert!(state.ui.layout_state.slideshow.is_some());
+        assert!(SlideshowController::stop_run(
+            &mut state,
+            second,
+            StopReason::Silent
+        ));
+        assert!(state.ui.layout_state.slideshow.is_none());
     }
 
     /// 越境の待ちを組む（`on_siblings_ready` の照合が通る形。ここでは tick が送らないこと・
