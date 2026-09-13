@@ -531,6 +531,12 @@ pub trait FileJob: Send {
 ///
 /// 返す集合は重複を畳んである（`scheduler::conflicts` で同じ資源とみなすものは 1 つ）。
 /// 畳まなくても正しさは変わらないが、保持中のキーとの線形比較が項目数ぶん増える。
+///
+/// **`All` は畳む側ではなく畳まれる側を全部飲み込む。** 1 か所でも解決できなければジョブ全体が
+/// 「他の全てと競合する」でなければならない（解決失敗は安全側へ倒す規約）。`conflicts` で
+/// 「既にある」を判定すると `All` は何とでも競合するので、先に別のキーが入っていると **`All` の
+/// ほうが捨てられる**——2026-09-13 の実機検証で `subst` ドライブへの宛先がこの形で消え、
+/// `Share` だけを持つジョブとして並走した。
 fn transfer_keys<'a>(
     items: impl Iterator<Item = (&'a dyn FileSystem, &'a std::path::Path)>,
     dest_fs: &dyn FileSystem,
@@ -539,8 +545,11 @@ fn transfer_keys<'a>(
     // (FS の番地, 親フォルダー) → 解決済みキー。
     let mut resolved: Vec<(usize, std::path::PathBuf, ResourceKey)> = Vec::new();
     let mut keys: Vec<ResourceKey> = Vec::new();
+    let mut unresolved = false;
     let mut push = |key: ResourceKey| {
-        if !keys.iter().any(|k| super::scheduler::conflicts(k, &key)) {
+        if matches!(key, ResourceKey::All) {
+            unresolved = true;
+        } else if !keys.iter().any(|k| super::scheduler::conflicts(k, &key)) {
             keys.push(key);
         }
     };
@@ -561,6 +570,9 @@ fn transfer_keys<'a>(
         push(key);
     }
     push(resource_key_of(dest_fs, dest));
+    if unresolved {
+        return vec![ResourceKey::All];
+    }
     keys
 }
 

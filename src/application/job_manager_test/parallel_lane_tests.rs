@@ -345,6 +345,62 @@ fn transfer_keys_are_resolved_once_per_parent_and_deduplicated() {
     assert!(matches!(&keys[0], ResourceKey::Volume(_)));
 }
 
+/// 1 か所でも解決できなければジョブ全体が `All`（他の全てと競合）になる。
+/// 畳み込みを `conflicts` で書くと `All` は「既にある」に見えて捨てられ、解決できた側の
+/// キーだけを持つジョブとして並走する（2026-09-13 の実機検証で `subst` 宛先が実際にそうなった）。
+#[test]
+fn an_unresolved_location_makes_the_whole_transfer_conflict_with_everything() {
+    use crate::domain::file_system::TransferSource;
+    use std::path::PathBuf;
+
+    /// `resource_key` が `All` を返す FS（解決に失敗したローカル相当）。
+    struct UnresolvedFs;
+    impl crate::domain::FileSystem for UnresolvedFs {
+        fn list_directory(
+            &self,
+            _: &std::path::Path,
+            _: &mut dyn crate::domain::file_system::ListingSink,
+            _: Option<&AtomicBool>,
+        ) -> Result<(), AppError> {
+            unimplemented!()
+        }
+        fn exists(&self, _: &std::path::Path) -> bool {
+            false
+        }
+        fn list_drives(&self) -> Result<Vec<String>, AppError> {
+            Ok(vec![])
+        }
+        fn get_item(&self, _: &std::path::Path) -> Result<crate::domain::FileItem, AppError> {
+            unimplemented!()
+        }
+        fn resource_key(&self, _: &std::path::Path) -> Option<ResourceKey> {
+            Some(ResourceKey::All)
+        }
+    }
+
+    let src_fs: Arc<dyn crate::domain::FileSystem> = Arc::new(CountingFs {
+        calls: AtomicUsize::new(0),
+        key: "C",
+    });
+    let dest_fs: Arc<dyn crate::domain::FileSystem> = Arc::new(UnresolvedFs);
+    let job = CopyJob {
+        items: TransferSource::all_from(vec![PathBuf::from(r"C:\src\a.txt")], vec![], &src_fs),
+        dest: PathBuf::from(r"X:\dest"),
+        dest_fs,
+        hwnd: None,
+        acl: Default::default(),
+        preserve_dir_timestamps: false,
+        unattended: None,
+        timestamp_tolerance: Default::default(),
+    };
+
+    let keys = job.resource_keys();
+    assert!(
+        matches!(keys.as_slice(), [ResourceKey::All]),
+        "解決できない宛先を持つジョブは All だけを持つべき: {keys:?}"
+    );
+}
+
 /// `JobManager` が落ちたらディスパッチャスレッドも終わる（投入口の切断で知る）。
 /// 完了通知を投入と同じチャネルに載せていた形では、受信側が自分で送信端を握るため切断が
 /// 成立せず、`JobManager` を作るたびにスレッドが 1 本ずつ眠ったまま残った。

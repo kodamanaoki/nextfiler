@@ -26,11 +26,12 @@
 use crate::domain::file_system::ResourceKey;
 use crate::infrastructure::local_filesystem::acl;
 use crate::infrastructure::network_path::is_network_path;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use windows::Win32::Foundation::{ERROR_MORE_DATA, NO_ERROR};
 use windows::Win32::NetworkManagement::WNet::{
     UNIVERSAL_NAME_INFO_LEVEL, UNIVERSAL_NAME_INFOW, WNetGetConnectionW, WNetGetUniversalNameW,
 };
+use windows::Win32::Storage::FileSystem::QueryDosDeviceW;
 use windows::core::{PCWSTR, PWSTR};
 
 /// `path` から並列実行キーを解く。解決に失敗したら [`ResourceKey::All`]。
@@ -40,6 +41,14 @@ use windows::core::{PCWSTR, PWSTR};
 /// を返す——実際に触るボリュームとは限らないキーを作ってしまうので、ネットワーク判定より前に
 /// 弾く。
 pub(crate) fn local_resource_key(path: &Path) -> ResourceKey {
+    resolve(path, 0)
+}
+
+/// `subst` の連鎖を辿る上限。`X:` → `Y:` → `Z:` のように張れるが、この深さを超えるものは
+/// 解決を諦めて `All`（循環を追いかけない）。
+const MAX_SUBST_HOPS: usize = 4;
+
+fn resolve(path: &Path, hops: usize) -> ResourceKey {
     if is_network_path(path) {
         match unc_of(path).and_then(|unc| share_of(&unc)) {
             Some(share) => ResourceKey::Share(share.encode_utf16().collect()),
@@ -48,11 +57,53 @@ pub(crate) fn local_resource_key(path: &Path) -> ResourceKey {
     } else if path.is_absolute() {
         match acl::volume_guid_of(path) {
             Some(guid) => ResourceKey::Volume(guid),
+            // `subst` ドライブはボリュームのマウントポイントではないので `GetVolumePathNameW`
+            // が失敗する。実体のパスへ読み替えてもう一度解く（実機で `X:`＝`subst X: C:\tmp`
+            // が `All` へ落ちて並列化から外れた。安全側ではあるが、同じ実体が別レターに
+            // 見える例として設計文書が真っ先に挙げた形なので、解ける分は解く）。
+            None if hops < MAX_SUBST_HOPS => match subst_target(path) {
+                Some(real) => resolve(&real, hops + 1),
+                None => ResourceKey::All,
+            },
             None => ResourceKey::All,
         }
     } else {
         ResourceKey::All
     }
+}
+
+/// `path` のドライブレターが `subst` なら、実体のパスへ読み替えたものを返す。
+///
+/// `QueryDosDeviceW("X:")` は `subst` なら `\??\C:\tmp\dir` の形を返す。実ボリューム
+/// （`\Device\HarddiskVolumeN`）や割り当て済みネットワークドライブ（`\Device\LanmanRedirector\…`）
+/// の形はここでは扱わない——前者は `GetVolumePathNameW` が成功するのでここへ来ず、後者は
+/// ネットワーク判定が先に拾う。
+fn subst_target(path: &Path) -> Option<PathBuf> {
+    let text = path.to_string_lossy();
+    if !is_drive_letter(&text) {
+        return None;
+    }
+    let device: Vec<u16> = text[..2].encode_utf16().chain(std::iter::once(0)).collect();
+    let mut buf = vec![0u16; 1024];
+    // SAFETY: `device` は NUL 終端の `"X:"`。`buf` は書き込み先の可変バッファ。
+    let len = unsafe { QueryDosDeviceW(PCWSTR(device.as_ptr()), Some(&mut buf)) } as usize;
+    if len == 0 {
+        return None;
+    }
+    // 返るのは NUL 区切りの列（最後は空文字列で終わる）。先頭の 1 つが現在の対応。
+    let first_end = buf.iter().position(|&c| c == 0).unwrap_or(0);
+    let target = String::from_utf16_lossy(&buf[..first_end]);
+    let real = target.strip_prefix(r"\??\")?;
+    if !is_drive_letter(real) {
+        return None;
+    }
+    // `X:\a\b` の `\a\b` を実体の後ろへ繋ぐ。`X:` 直下（`X:\`）なら実体そのもの。
+    let rest = text[2..].trim_start_matches(['\\', '/']);
+    let mut joined = PathBuf::from(real);
+    if !rest.is_empty() {
+        joined.push(rest);
+    }
+    Some(joined)
 }
 
 /// `path` を UNC 文字列（`\\server\share\...`）へ正規化する。UNC に正規化できなければ `None`。
@@ -272,5 +323,58 @@ mod tests {
             panic!("UNC パスは Share のはず: {key:?}");
         };
         assert_eq!(String::from_utf16_lossy(&share), r"\\server\share");
+    }
+
+    /// テストの間だけ張る `subst`（`DefineDosDeviceW`。管理者権限は要らない）。Drop で外す。
+    struct TempSubst {
+        letter: char,
+    }
+
+    impl TempSubst {
+        fn new(target: &str) -> Option<Self> {
+            use windows::Win32::Storage::FileSystem::{DefineDosDeviceW, GetLogicalDrives};
+            use windows::core::HSTRING;
+            // SAFETY: 引数無し。
+            let used = unsafe { GetLogicalDrives() };
+            let letter = ('Q'..='Z').find(|c| used & (1 << (*c as u8 - b'A')) == 0)?;
+            let device = HSTRING::from(format!("{letter}:"));
+            // SAFETY: どちらも NUL 終端の HSTRING。
+            unsafe {
+                DefineDosDeviceW(
+                    windows::Win32::Storage::FileSystem::DEFINE_DOS_DEVICE_FLAGS(0),
+                    &device,
+                    &HSTRING::from(target),
+                )
+            }
+            .ok()?;
+            Some(Self { letter })
+        }
+    }
+
+    impl Drop for TempSubst {
+        fn drop(&mut self) {
+            use windows::Win32::Storage::FileSystem::{DDD_REMOVE_DEFINITION, DefineDosDeviceW};
+            use windows::core::{HSTRING, PCWSTR};
+            let device = HSTRING::from(format!("{}:", self.letter));
+            // SAFETY: `device` は NUL 終端。対象を省略（null）すると現在の定義を外す。
+            let _ = unsafe { DefineDosDeviceW(DDD_REMOVE_DEFINITION, &device, PCWSTR::null()) };
+        }
+    }
+
+    /// `subst` ドライブは実体のボリュームのキーになる（2026-09-13 の実機検証で `All` へ落ちて
+    /// いた）。`GetVolumePathNameW` は `subst` を解決しないので、`QueryDosDeviceW` で実体へ
+    /// 読み替えてから解く。
+    #[test]
+    fn a_subst_drive_resolves_to_the_volume_of_its_target() {
+        let Some(subst) = TempSubst::new(r"C:\Windows") else {
+            eprintln!("空きドライブレターが無いか subst を張れないため測れない");
+            return;
+        };
+        let via_subst = local_resource_key(Path::new(&format!(r"{}:\System32", subst.letter)));
+        let direct = local_resource_key(Path::new(r"C:\Windows\System32"));
+        let (ResourceKey::Volume(a), ResourceKey::Volume(b)) = (&via_subst, &direct) else {
+            panic!("どちらも Volume のはず: {via_subst:?} / {direct:?}");
+        };
+        assert_eq!(a, b, "subst 越しでも実体と同じボリューム GUID になるはず");
     }
 }
