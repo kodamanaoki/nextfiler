@@ -7,7 +7,8 @@ use crate::domain::FileSystem;
 use crate::domain::archive_format::CompressOptions;
 use crate::domain::error::AppError;
 use crate::domain::file_system::{
-    ByteProgressScope, FileTimestamps, ProgressInfo, TransferSource, is_same_filesystem,
+    ByteProgressScope, FileTimestamps, ProgressInfo, ResourceKey, TransferSource,
+    is_same_filesystem, resource_key_of,
 };
 use crate::domain::job_ui::{ConflictResolver, JobUiDelegate};
 use std::path::PathBuf;
@@ -472,7 +473,10 @@ pub struct JobContext<'a> {
 /// ジョブを実行するレーン。`JobManager` が振り分けに使用する。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum JobLane {
-    /// 直列キューで 1 件ずつ実行する（ファイル操作全般。書き込みを跨いで順序を保つ）。
+    /// 投入順の待ち行列で捌く（ファイル操作全般。書き込みを跨いで順序を保つ）。
+    ///
+    /// 既定は 1 件ずつの直列。並列化（#1475）を設定で選ぶと、[`FileJob::resource_keys`] が
+    /// 交わらないジョブどうしだけが並走し、交わるジョブは投入順のまま直列になる。
     Exclusive,
     /// ジョブごとにスレッドを生成して並列実行する（読み取り系、および読み取り主体で他の
     /// ファイル操作をブロックすべきでない走査向け）。進捗ダイアログの有無はレーンではなく
@@ -491,7 +495,7 @@ pub trait FileJob: Send {
     /// ジョブを実行する。
     fn execute(&self, ctx: &JobContext) -> Result<(), AppError>;
 
-    /// 実行レーン。デフォルトは `Exclusive`（直列キュー）。
+    /// 実行レーン。デフォルトは `Exclusive`（投入順の待ち行列）。
     ///
     /// ファイル操作はクラウドストレージ等で時間がかかり得るため、書き込み系はすべて
     /// `Exclusive` を採用する。読み取り系（一覧取得・ツリー展開・ロール解決・並べ替え計算・
@@ -499,6 +503,99 @@ pub trait FileJob: Send {
     /// 適用・フォルダー同期の走査）は `Concurrent` を返す。
     fn lane(&self) -> JobLane {
         JobLane::Exclusive
+    }
+
+    /// このジョブが触る資源のキー（#1475）。`Exclusive` レーンの並列化で、**交わらない
+    /// ジョブどうしだけ**が並走する。`Concurrent` レーンでは読まれない。
+    ///
+    /// 既定は [`ResourceKey::All`]＝他のあらゆるジョブと競合する（並列化を選んでも直列のまま）。
+    /// 宣言するのは、触る場所が投入時に全部分かっている転送系（コピー / 移動 / 複製 /
+    /// 圧縮 / 展開）だけで、リネーム・削除・作成・同期の適用・ごみ箱からの復元は既定のまま
+    /// ——復元先はごみ箱の中を読むまで分からず、それ以外は速いので並走させる利益が薄い。
+    ///
+    /// **宣言するなら送信元と宛先の両方を載せる。** 片方だけだと、同じ場所を反対向きに触る
+    /// 2 本が並走する。解決できなかった場所は [`resource_key_of`] が `All` へ倒す。
+    fn resource_keys(&self) -> Vec<ResourceKey> {
+        vec![ResourceKey::All]
+    }
+}
+
+/// 転送系ジョブの `resource_keys`（#1475）: 各項目の `(FS, パス)` と宛先の `(FS, パス)`。
+///
+/// **項目ごとに解く。親フォルダーからは推定しない。** 同じ親を持つ兄弟でも、マウントされた
+/// フォルダー / ジャンクションは別のボリュームに解決される（`C:\root\ordinary` は `C:`、
+/// `C:\root\mount` は `D:`。`GetVolumePathNameW` はジャンクションを辿った先を返す）。親単位で
+/// 使い回すと一方のボリュームが予約集合から抜け、そこを使う別の転送が並走する
+/// （PR#2072 レビュー P2）。
+///
+/// 使い回してよいのは**共有（`Share`）を同じドライブレターで引いたとき**だけ。割り当て済み
+/// ドライブは 1 レター ＝ 1 共有で、`L:\a` も `L:\b` も `WNetGetUniversalNameW` の答えの
+/// 先頭 2 セグメント（＝共有）が同じになる——ここは推定ではなく、レターの対応が 1 つである
+/// ことから決まる。数千件の選択を項目ごとに `WNetGetUniversalNameW`（この開発機の NAS で
+/// 1 回 0.3〜3ms）へ回すとディスパッチャがその間塞がるので、この 1 点だけ畳む。ローカル
+/// ボリュームの解決（`GetVolumePathNameW` 系）は実 I/O を伴わないので項目ごとに払う。
+///
+/// 返す集合は重複を畳んである（`scheduler::conflicts` で同じ資源とみなすものは 1 つ）。
+/// 畳まなくても正しさは変わらないが、保持中のキーとの線形比較が項目数ぶん増える。
+///
+/// **`All` は畳む側ではなく畳まれる側を全部飲み込む。** 1 か所でも解決できなければジョブ全体が
+/// 「他の全てと競合する」でなければならない（解決失敗は安全側へ倒す規約）。`conflicts` で
+/// 「既にある」を判定すると `All` は何とでも競合するので、先に別のキーが入っていると **`All` の
+/// ほうが捨てられる**——2026-09-13 の実機検証で `subst` ドライブへの宛先がこの形で消え、
+/// `Share` だけを持つジョブとして並走した。
+fn transfer_keys<'a>(
+    items: impl Iterator<Item = (&'a dyn FileSystem, &'a std::path::Path)>,
+    dest_fs: &'a dyn FileSystem,
+    dest: &'a std::path::Path,
+) -> Vec<ResourceKey> {
+    // (FS の番地, ドライブレター) → その FS でそのレターが解決された共有。
+    let mut shares_by_drive: Vec<(usize, [u8; 2], ResourceKey)> = Vec::new();
+    let mut keys: Vec<ResourceKey> = Vec::new();
+    let mut unresolved = false;
+    let mut push = |key: ResourceKey| {
+        if matches!(key, ResourceKey::All) {
+            unresolved = true;
+        } else if !keys.iter().any(|k| super::scheduler::conflicts(k, &key)) {
+            keys.push(key);
+        }
+    };
+    // 宛先も項目と同じ手順で解く（同じレターの共有なら使い回せる）。
+    for (fs, path) in items.chain(std::iter::once((dest_fs, dest))) {
+        let fs_addr = fs as *const dyn FileSystem as *const () as usize;
+        let drive = drive_letter_of(path);
+        let cached = drive.and_then(|d| {
+            shares_by_drive
+                .iter()
+                .find(|(addr, letter, _)| *addr == fs_addr && *letter == d)
+                .map(|(_, _, key)| key.clone())
+        });
+        let key = match cached {
+            Some(key) => key,
+            None => {
+                let key = resource_key_of(fs, path);
+                if let (Some(d), ResourceKey::Share(_)) = (drive, &key) {
+                    shares_by_drive.push((fs_addr, d, key.clone()));
+                }
+                key
+            }
+        };
+        push(key);
+    }
+    if unresolved {
+        return vec![ResourceKey::All];
+    }
+    keys
+}
+
+/// `X:\...` の形のパスのドライブレター（大文字小文字を畳んだ 2 バイト）。UNC・相対・
+/// クラウドの id はここに当たらず `None`。
+fn drive_letter_of(path: &std::path::Path) -> Option<[u8; 2]> {
+    let text = path.to_str()?;
+    let bytes = text.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        Some([bytes[0].to_ascii_uppercase(), b':'])
+    } else {
+        None
     }
 }
 
@@ -1017,6 +1114,16 @@ impl FileJob for CopyJob {
         file_op::COPY_ITEMS
     }
 
+    fn resource_keys(&self) -> Vec<ResourceKey> {
+        transfer_keys(
+            self.items
+                .iter()
+                .map(|item| (item.fs.as_ref(), item.path.as_path())),
+            self.dest_fs.as_ref(),
+            &self.dest,
+        )
+    }
+
     fn execute(&self, ctx: &JobContext) -> Result<(), AppError> {
         // 運ばれなかった項目の一覧（#1904）。**成否に関わらず ctx へ書き出す**——
         // 失敗した転送でこそ「どれが残ったか」が要る。**展開より前に用意する**のは、
@@ -1198,6 +1305,16 @@ pub struct MoveJob {
 impl FileJob for MoveJob {
     fn op_type(&self) -> usize {
         file_op::MOVE_ITEMS
+    }
+
+    fn resource_keys(&self) -> Vec<ResourceKey> {
+        transfer_keys(
+            self.items
+                .iter()
+                .map(|item| (item.fs.as_ref(), item.path.as_path())),
+            self.dest_fs.as_ref(),
+            &self.dest,
+        )
     }
 
     fn execute(&self, ctx: &JobContext) -> Result<(), AppError> {
@@ -1418,6 +1535,11 @@ pub struct DuplicateJob {
 impl FileJob for DuplicateJob {
     fn op_type(&self) -> usize {
         file_op::DUPLICATE_ITEM
+    }
+
+    /// 複製は出所も宛先も `dest_dir` の FS（同じ場所）なので、宛先だけで足りる。
+    fn resource_keys(&self) -> Vec<ResourceKey> {
+        vec![resource_key_of(self.fs.as_ref(), &self.dest_dir)]
     }
 
     /// 各項目を順に複製し、**実際に作れた分**を Undo 基盤へ運ぶ（#1427）。
@@ -1663,6 +1785,17 @@ impl FileJob for CompressJob {
         file_op::COMPRESS_ITEMS
     }
 
+    /// 出所の各項目と、作る書庫（`dest`）。書庫は出所と同じ FS 上に作る。
+    fn resource_keys(&self) -> Vec<ResourceKey> {
+        transfer_keys(
+            self.srcs
+                .iter()
+                .map(|path| (self.src_fs.as_ref(), path.as_path())),
+            self.src_fs.as_ref(),
+            &self.dest,
+        )
+    }
+
     fn execute(&self, ctx: &JobContext) -> Result<(), AppError> {
         self.src_fs
             .as_compressible()
@@ -1695,6 +1828,15 @@ pub struct ExtractJob {
 impl FileJob for ExtractJob {
     fn op_type(&self) -> usize {
         file_op::EXTRACT_ITEMS
+    }
+
+    /// 書庫（`src`）と展開先（`dest`）。どちらも `src_fs` 上のパス。
+    fn resource_keys(&self) -> Vec<ResourceKey> {
+        transfer_keys(
+            std::iter::once((self.src_fs.as_ref(), self.src.as_path())),
+            self.src_fs.as_ref(),
+            &self.dest,
+        )
     }
 
     fn execute(&self, ctx: &JobContext) -> Result<(), AppError> {

@@ -628,6 +628,14 @@ impl MainWindowInitializer {
             state.services.duplicate_name_resolved_notifier.clone(),
             state.services.folder_size_notifier.clone(),
         );
+        // 並列実行（#1475）の初期反映。起動時の 1 回。以後の変更は `on_settings_changed` が流す。
+        let startup_config = state
+            .services
+            .config_repository
+            .as_ref()
+            .map(|repo| repo.load())
+            .unwrap_or_default();
+        job_manager.set_parallel_transfers(startup_config.parallel_transfers());
 
         if let Ok(ab) = address_bar {
             // 履歴・登録フォルダーの投入は OmnibarController に集約（#42: コマンドモード終了時の

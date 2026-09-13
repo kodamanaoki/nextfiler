@@ -424,7 +424,8 @@ FS はサポートする能力だけを実装し、`FileSystem` 側のアクセ�
 
 1.  **Request**: ユーザー操作 -> `CommandHandler` -> `JobManager` へジョブ投入。`JobId` を採番し、
     `FileJob::lane()` が返す**レーン**に応じて振り分ける（#445）
-    - `Exclusive`（既定）: `crossbeam_channel` のキュー経由で**単一ワーカースレッド**が直列実行。
+    - `Exclusive`（既定）: `crossbeam_channel` の待ち行列をディスパッチャが捌き、**既定は 1 件ずつ
+      直列**。設定で並列化を選ぶと資源キーの交わらないジョブだけが並走する（#1475）。
       ファイル操作全般（コピー/移動/削除/作成/リネーム/圧縮/展開/同期など）
     - `Concurrent`: ジョブごとに `thread::spawn` で**並列実行**。読み取り系（一覧取得・ツリー展開・
       ロール解決・並べ替え・プレビュー生成・ショートカット解決）と、他のファイル操作をブロック
@@ -711,7 +712,7 @@ FS はサポートする能力だけを実装し、`FileSystem` 側のアクセ�
 #### 原則 2 の例外（意図された依存）
 
 Application 層のうち、**FS の生成・配線や OS 機能の実行そのものを担う箇所**は具象型を知る必要が
-あるため、Infrastructure 層へ意図的に依存している。以下がテストコードを除いた**全 12 モジュール**
+あるため、Infrastructure 層へ意図的に依存している。以下がテストコードを除いた**全 13 モジュール**
 （`src/application/` 内で `crate::infrastructure` を参照する production code の実測）。
 
 | 依存元                                     | 依存先と理由                                                        |
@@ -722,6 +723,7 @@ Application 層のうち、**FS の生成・配線や OS 機能の実行その�
 | `navigator/item_location.rs`               | 疑似ルートのパス定数（`PINNED_ROOT_PATH`）で合成一覧かを判定する |
 | `job_manager.rs`                           | ワーカースレッドの COM 初期化（`ComScope`）                          |
 | `job_manager/jobs.rs`                      | ジョブ本体が OS 機能を直接呼ぶ箇所（`shell_new::create_from_template` / `shortcut::create_shortcut`） |
+| `job_manager/scheduler.rs`                 | 資源キーの同一性判定（`path_identity::same_wide`。ボリューム GUID と `\\server\share` は大文字小文字を区別せずに比べる Win32 の序数比較）。#1475 |
 | `item_model.rs`                            | アイコン未解決時のプレースホルダー索引（`system_icon::placeholder_icon_index`） |
 | `smb_connection_service.rs`                | SMB 接続の実行（`SmbConnectionManager`）と接続情報の永続化           |
 | `archive_encoding.rs`                      | ZIP エントリ名の既定コードページ（`zip_utils::CP_UTF8`。閲覧側・展開側と同じ 1 つの定数を共有する）と、書庫の同一性判定（`path_identity`。Windows の序数・大文字小文字非区別の比較が Win32 の呼び出し）。#1283 / #1502 |
@@ -732,12 +734,12 @@ Application 層のうち、**FS の生成・配線や OS 機能の実行その�
 Domain のみに依存し、Win32 にも具象 FS にも触れないため、`MockFileSystem` だけでユニットテスト
 できる。
 
-なお `grep -rl "crate::infrastructure" src/application/` は **23 ファイル**返す。うち 4 件は
-`job_manager_test/` 配下のテストコードで、残る 19 件のうち **7 件**（`preview.rs` /
+なお `grep -rl "crate::infrastructure" src/application/` は **24 ファイル**返す。うち 4 件は
+`job_manager_test/` 配下のテストコードで、残る 20 件のうち **7 件**（`preview.rs` /
 `roles_updater.rs` / `home_model.rs` / `jump_list.rs` / `overlay_provider.rs` / `tag_manager.rs` /
 `icon_tuning.rs`）は
 既定バックエンド実装などを指す **doc コメントのリンクだけ**でコード上の依存ではない。
-実依存は上の表の 12 モジュールがすべて。
+実依存は上の表の 13 モジュールがすべて。
 
 表の「依存元」は `src/application/` からの相対パスで書く。この一覧と本節の散文中の件数は
 `tests/architecture_dependency_doc_test.rs` が実参照と突き合わせており、モジュールが増減した

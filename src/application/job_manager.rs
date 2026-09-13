@@ -1,23 +1,24 @@
 use crate::domain::FileSystem;
 use crate::domain::archive_format::CompressOptions;
 use crate::domain::error::AppError;
-use crate::domain::file_system::{FileTimestamps, ProgressInfo, TransferSource};
+use crate::domain::file_system::{FileTimestamps, ProgressInfo, ResourceKey, TransferSource};
 use crate::domain::fs_boundary_path::join_child;
 use crate::domain::job_ui::{
     ConflictInfo, ConflictResolution, ConflictResolver, ConflictSide, JobUiDelegate,
     NoopJobUiDelegate,
 };
-use crossbeam_channel::{Receiver, Sender, unbounded};
-use std::collections::HashMap;
+use crossbeam_channel::{Receiver, Sender, select, unbounded};
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 
 use crate::infrastructure::com_scope::ComScope;
 
 mod flatten_descend;
 mod jobs;
+mod scheduler;
 mod transfer_timestamps;
 pub use jobs::{
     ApplyViewPropsJob, BatchRenameJob, ChangeAttributesJob, CompressJob, CopyJob, CreateDirJob,
@@ -761,12 +762,25 @@ type JobRegistry = Arc<std::sync::Mutex<HashMap<JobId, JobEntry>>>;
 /// ファイル操作ジョブを受け取り、`JobId` を払い出して実行・状態を追跡するバックエンド。
 ///
 /// 2 つのレーンを持つ:
-/// - `Exclusive`: 単一ワーカースレッド + キューで 1 件ずつ直列実行する（進捗ダイアログ系）。
+/// - `Exclusive`: 投入順の待ち行列 1 本をディスパッチャスレッドが捌く（ファイル操作全般）。
+///   各ジョブが宣言する資源キー（[`FileJob::resource_keys`]）が**交わらないジョブだけ**を
+///   並走させ、交わるジョブは投入順に直列にする（#1475。規則は [`scheduler`]）。
+///   並列化は設定で選ぶ（[`set_parallel_transfers`]）。既定はオフで、そのときは全ジョブに
+///   [`ResourceKey::All`] を与えるので #445 以来の FIFO 直列と同じになる。
 /// - `Concurrent`: ジョブごとにスレッドを生成して並列実行する（ダイアログを伴わない読み取り系）。
+///
+/// [`set_parallel_transfers`]: JobManager::set_parallel_transfers
 pub struct JobManager {
-    sender: Sender<(JobId, Box<dyn FileJob>)>,
-    // Drop 時にワーカースレッドのライフタイムを管理するために保持する（値の読み取りは不要）
-    _worker_thread: Option<thread::JoinHandle<()>>,
+    /// Exclusive レーンの投入口。**この送信端を持つのは `JobManager` だけ**——落ちたときに
+    /// ディスパッチャが「もう投入は来ない」と知る手段がこれしか無い。
+    sender: Sender<Submission>,
+    // Drop 時にディスパッチャスレッドのライフタイムを管理するために保持する（値の読み取りは不要）
+    _dispatcher_thread: Option<thread::JoinHandle<()>>,
+    /// Exclusive レーンで資源キーの交わらないジョブを並走させるか（#1475）。**`submit()` が
+    /// 投入の瞬間に読んで [`Submission`] へ同梱する**——切り替えは以後の投入から効き、投入済みの
+    /// ジョブには遡らない。ディスパッチャ側で読むと、前のジョブのキー解決でディスパッチャが
+    /// 止まっている間に投入した分が、切り替え後のモードで解かれる（PR#2072 レビュー P2）。
+    parallel_transfers: AtomicBool,
     cancellation_tokens: CancellationTokenStore,
     next_id: AtomicU64,
     registry: JobRegistry,
@@ -853,27 +867,27 @@ impl JobManager {
         folder_size_notifier: Arc<dyn FolderSizeNotifier>,
     ) -> Self {
         let (sender, receiver) = unbounded();
+        let (done_tx, done_rx) = unbounded();
         let cancellation_tokens: CancellationTokenStore =
             Arc::new(std::sync::Mutex::new(HashMap::new()));
         let registry: JobRegistry = Arc::new(std::sync::Mutex::new(HashMap::new()));
-
-        let worker_notifier = notifier.clone();
-        let worker_tokens = cancellation_tokens.clone();
-        let worker_registry = registry.clone();
-        let worker_ui = ui_delegate.clone();
-        let thread_handle = thread::spawn(move || {
-            Self::worker_loop(
-                receiver,
-                worker_notifier,
-                worker_tokens,
-                worker_registry,
-                worker_ui,
-            );
-        });
+        let dispatcher = Dispatcher {
+            submissions: receiver,
+            done_rx,
+            done_tx,
+            notifier: notifier.clone(),
+            cancellation_tokens: cancellation_tokens.clone(),
+            registry: registry.clone(),
+            ui_delegate: ui_delegate.clone(),
+            queue: VecDeque::new(),
+            running: Vec::new(),
+        };
+        let thread_handle = thread::spawn(move || dispatcher.run());
 
         Self {
             sender,
-            _worker_thread: Some(thread_handle),
+            _dispatcher_thread: Some(thread_handle),
+            parallel_transfers: AtomicBool::new(false),
             cancellation_tokens,
             next_id: AtomicU64::new(1),
             registry,
@@ -888,6 +902,21 @@ impl JobManager {
             duplicate_name_notifier,
             folder_size_notifier,
         }
+    }
+
+    /// Exclusive レーンで資源キーの交わらないジョブを並走させるか（#1475）。
+    ///
+    /// 起動時と設定変更時に presentation 側が設定値を流し込む。**既定はオフ**——媒体の自動判別
+    /// はしない（HDD のヘッドシーク競合は直列が速く、SSD は並列が速いが、NAS・仮想ドライブでは
+    /// seek penalty の「取れなかった」と「無し」を区別できない）ので、速いと分かっている環境の
+    /// 利用者だけが選ぶ。
+    pub fn set_parallel_transfers(&self, enabled: bool) {
+        self.parallel_transfers.store(enabled, Ordering::Relaxed);
+    }
+
+    /// [`set_parallel_transfers`](Self::set_parallel_transfers) の現在値。
+    pub fn parallel_transfers(&self) -> bool {
+        self.parallel_transfers.load(Ordering::Relaxed)
     }
 
     /// 指定した `JobId` のジョブをキャンセルする。実行中・キュー待機中のいずれも対象。
@@ -977,7 +1006,11 @@ impl JobManager {
 
         match lane {
             JobLane::Exclusive => {
-                let _ = self.sender.send((id, job));
+                let _ = self.sender.send(Submission {
+                    id,
+                    job,
+                    parallel: self.parallel_transfers(),
+                });
             }
             JobLane::Concurrent => {
                 let notifier = self.notifier.clone();
@@ -1659,32 +1692,10 @@ impl JobManager {
         }))
     }
 
-    /// Exclusive レーンの単一ワーカー。キューから取り出したジョブを直列実行する。
-    fn worker_loop(
-        receiver: Receiver<(JobId, Box<dyn FileJob>)>,
-        notifier: Arc<dyn FileOperationNotifier>,
-        cancellation_tokens: CancellationTokenStore,
-        registry: JobRegistry,
-        ui_delegate: Arc<dyn JobUiDelegate>,
-    ) {
-        let _com = ComScope::new();
-
-        while let Ok((id, job)) = receiver.recv() {
-            Self::run_job(
-                id,
-                job,
-                &notifier,
-                &cancellation_tokens,
-                &registry,
-                &ui_delegate,
-            );
-        }
-    }
-
     /// 1 ジョブを実行し、状態遷移と完了通知を行う。
     ///
-    /// Exclusive レーン（`worker_loop`）と Concurrent レーン（`submit` の spawn）の双方から
-    /// 呼ばれる。COM の初期化は呼び出し側スレッドの責務とする。
+    /// Exclusive レーン（[`Dispatcher`] が起こすスレッド）と Concurrent レーン（`submit` の
+    /// spawn）の双方から呼ばれる。COM の初期化は呼び出し側スレッドの責務とする。
     fn run_job(
         id: JobId,
         job: Box<dyn FileJob>,
@@ -1758,6 +1769,145 @@ impl JobManager {
     fn remove_status(registry: &JobRegistry, id: JobId) {
         if let Ok(mut reg) = registry.lock() {
             reg.remove(&id);
+        }
+    }
+}
+
+/// Exclusive レーンへの投入 1 件。並列化の旗は**投入の瞬間の値**を同梱する。
+struct Submission {
+    id: JobId,
+    job: Box<dyn FileJob>,
+    /// 投入時点で並列化が選ばれていたか。ディスパッチャはこれだけを見てキーを解くかを決める。
+    parallel: bool,
+}
+
+/// Exclusive レーンで待っているジョブ 1 件。
+struct Pending {
+    id: JobId,
+    job: Box<dyn FileJob>,
+    keys: Vec<ResourceKey>,
+}
+
+/// Exclusive レーンのディスパッチャ（#1475）。
+///
+/// 投入順の待ち行列を 1 本持ち、[`scheduler::runnable`] が選んだジョブをスレッドを起こして
+/// 走らせる。ジョブ本体はディスパッチャでは実行しない——実行中のジョブが待ち行列を塞ぐと、
+/// 交わらないキーのジョブも起こせなくなる。
+///
+/// **資源キーはここで解く**（[`FileJob::resource_keys`]）。ローカルパスの解決は Win32 を叩き、
+/// 割り当て済みネットワークドライブでは実 I/O を伴いうるので、UI スレッド（`submit`）ではなく
+/// このスレッドで行う。並列化がオフなら解かずに [`ResourceKey::All`] を与える——オフの利用者に
+/// Win32 の呼び出しもスレッドの並走も一切増やさない。**オンかオフかは投入の瞬間の値**
+/// （[`Submission::parallel`]）で決め、ここで設定を読み直さない。
+///
+/// # 投入と完了は別のチャネル
+///
+/// 完了通知の送信端（`done_tx`）は実行スレッドへ配るためにディスパッチャ自身が持つ。これを
+/// 投入と同じチャネルに載せると、**受信側が自分で送信端を握っている**ので切断が永久に成立せず、
+/// `JobManager` が落ちてもディスパッチャスレッドが `recv` で眠ったまま残る（テストは
+/// `JobManager` を百回以上作るので、その数だけスレッドが溜まる）。投入の送信端は
+/// `JobManager` だけが持ち、その切断＋待ち行列と実行中の両方が空、をこのスレッドの終了条件にする。
+struct Dispatcher {
+    /// 投入口の受信端。切断＝`JobManager` が落ちた。
+    submissions: Receiver<Submission>,
+    /// 実行スレッドからの完了。保持していたキーを返す。
+    done_rx: Receiver<JobId>,
+    /// 実行スレッドへ配る完了の送信口。
+    done_tx: Sender<JobId>,
+    notifier: Arc<dyn FileOperationNotifier>,
+    cancellation_tokens: CancellationTokenStore,
+    registry: JobRegistry,
+    ui_delegate: Arc<dyn JobUiDelegate>,
+    queue: VecDeque<Pending>,
+    /// 実行中ジョブと、そのジョブが保持しているキー。
+    running: Vec<(JobId, Vec<ResourceKey>)>,
+}
+
+impl Dispatcher {
+    /// `JobManager` が落ち、待ち行列と実行中のジョブが両方空になるまで回す。
+    ///
+    /// 落ちた後も待ち行列に残っているジョブは捨てずに走らせ切る（#445 の単一ワーカーが
+    /// channel に残った分を処理し切っていたのと同じ）。
+    fn run(mut self) {
+        let mut submissions_closed = false;
+        loop {
+            select! {
+                recv(self.submissions) -> message => match message {
+                    Ok(submission) => self.enqueue(submission),
+                    Err(_) => {
+                        submissions_closed = true;
+                        // 切断したチャネルは `select!` で即座に選ばれ続けるので外す。
+                        self.submissions = crossbeam_channel::never();
+                    }
+                },
+                recv(self.done_rx) -> message => {
+                    // `done_tx` は自分が持っているので切断は無い。
+                    if let Ok(id) = message {
+                        log::debug!("dispatcher: finished job {}", id.to_raw());
+                        self.running.retain(|(running_id, _)| *running_id != id);
+                    }
+                }
+            }
+            self.dispatch();
+            if submissions_closed && self.queue.is_empty() && self.running.is_empty() {
+                return;
+            }
+        }
+    }
+
+    /// 投入されたジョブの資源キーを解いて待ち行列の末尾へ積む。
+    fn enqueue(&mut self, submission: Submission) {
+        let Submission { id, job, parallel } = submission;
+        let keys = if parallel {
+            let keys = job.resource_keys();
+            // 空集合は「何とも競合しない」になってしまう。宣言し忘れは安全側へ。
+            if keys.is_empty() {
+                vec![ResourceKey::All]
+            } else {
+                keys
+            }
+        } else {
+            vec![ResourceKey::All]
+        };
+        log::debug!(
+            "dispatcher: queued job {} keys={keys:?} queue={}",
+            id.to_raw(),
+            self.queue.len() + 1
+        );
+        self.queue.push_back(Pending { id, job, keys });
+    }
+
+    /// 走り出せるジョブを全部起こす。
+    fn dispatch(&mut self) {
+        let queued: Vec<&[ResourceKey]> = self.queue.iter().map(|p| p.keys.as_slice()).collect();
+        let held: Vec<&[ResourceKey]> = self.running.iter().map(|(_, k)| k.as_slice()).collect();
+        let start = scheduler::runnable(&queued, &held);
+        // 後ろから抜けば手前の添字がずれない。
+        for index in start.into_iter().rev() {
+            let Some(pending) = self.queue.remove(index) else {
+                continue;
+            };
+            // 実機検証の観測点（`RUST_LOG=debug`）。何がどのキーで並走したかはここでしか分からない。
+            log::debug!(
+                "dispatcher: start job {} keys={:?} running={}",
+                pending.id.to_raw(),
+                pending.keys,
+                self.running.len() + 1
+            );
+            self.running.push((pending.id, pending.keys));
+            let notifier = self.notifier.clone();
+            let tokens = self.cancellation_tokens.clone();
+            let registry = self.registry.clone();
+            let ui = self.ui_delegate.clone();
+            let done = self.done_tx.clone();
+            let id = pending.id;
+            let job = pending.job;
+            thread::spawn(move || {
+                let _com = ComScope::new();
+                JobManager::run_job(id, job, &notifier, &tokens, &registry, &ui);
+                // ディスパッチャは実行中が空になるまで居るので、必ず受け取られる。
+                let _ = done.send(id);
+            });
         }
     }
 }

@@ -629,6 +629,15 @@ impl AppConfig {
             .unwrap_or(false)
     }
 
+    /// 無関係な宛先どうしのコピー / 移動 / 複製 / 圧縮 / 展開を並列に走らせるか（#1475）。
+    /// `None`/未設定は無効（既定・現行挙動＝1 件ずつ直列）。
+    pub fn parallel_transfers(&self) -> bool {
+        self.file_operations
+            .as_ref()
+            .and_then(|c| c.parallel_transfers)
+            .unwrap_or(false)
+    }
+
     /// 集中複写 / 集中移動で所在を名前へ畳むときの区切り文字（#1479）。
     ///
     /// **反する綴りはすべて既定へ落ちる**——空・2 文字以上・ファイル名に使えない 1 文字
@@ -2448,6 +2457,13 @@ pub struct FileOperationsConfig {
     /// 表示が変わるだけで、何が上書きされるかは変わらない。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timestamp_tolerance_secs: Option<u32>,
+    /// 無関係な宛先どうしのコピー / 移動 / 複製 / 圧縮 / 展開を並列に走らせるか（#1475）。
+    /// `None`/未設定は無効（既定・現行挙動＝1 件ずつ直列）。
+    ///
+    /// **既定を現行挙動にしてある**のは、HDD ではヘッドシーク競合で並列のほうが遅くなり、
+    /// それを機械で判別できないから。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parallel_transfers: Option<bool>,
 }
 
 /// ディレクトリ監視（自動更新）のチューニング（#1375）。`[watch]` セクション。
@@ -6080,6 +6096,7 @@ nonexistent-group = "#FFFFFF"
                 copy_acl: Some(CopyAclChoice::Preserve.as_config_str().to_string()),
                 move_acl: None,
                 preserve_dir_timestamps: None,
+                parallel_transfers: None,
                 unattended: None,
                 timestamp_tolerance_secs: None,
             }),
@@ -6094,6 +6111,7 @@ nonexistent-group = "#FFFFFF"
                 copy_acl: None,
                 move_acl: Some(MoveAclChoice::Reinherit.as_config_str().to_string()),
                 preserve_dir_timestamps: None,
+                parallel_transfers: None,
                 unattended: None,
                 timestamp_tolerance_secs: None,
             }),
@@ -6117,6 +6135,7 @@ nonexistent-group = "#FFFFFF"
                 copy_acl: Some("preserve".to_string()),
                 move_acl: Some("reinherit".to_string()),
                 preserve_dir_timestamps: None,
+                parallel_transfers: None,
                 unattended: None,
                 timestamp_tolerance_secs: None,
             }),
@@ -6141,6 +6160,7 @@ nonexistent-group = "#FFFFFF"
                 copy_acl: None,
                 move_acl: None,
                 preserve_dir_timestamps: None,
+                parallel_transfers: None,
                 unattended: Some(UnattendedPolicy::KeepNewer.as_config_str().to_string()),
                 timestamp_tolerance_secs: None,
             }),
@@ -6175,6 +6195,7 @@ nonexistent-group = "#FFFFFF"
                     copy_acl: None,
                     move_acl: None,
                     preserve_dir_timestamps: None,
+                    parallel_transfers: None,
                     unattended: None,
                     timestamp_tolerance_secs: Some(secs),
                 }),
@@ -6195,6 +6216,7 @@ nonexistent-group = "#FFFFFF"
                 copy_acl: None,
                 move_acl: None,
                 preserve_dir_timestamps: None,
+                parallel_transfers: None,
                 unattended: None,
                 timestamp_tolerance_secs: Some(u32::MAX),
             }),
@@ -6204,6 +6226,40 @@ nonexistent-group = "#FFFFFF"
             roundtrip(config).timestamp_tolerance().as_secs(),
             crate::domain::timestamp_tolerance::MAX_TOLERANCE_SECS
         );
+    }
+
+    /// 並列実行（#1475）は `None`/`Some(false)` が既定（＝直列）で、`Some(true)` のときだけ効く。
+    #[test]
+    fn parallel_transfers_defaults_to_false() {
+        assert!(!AppConfig::default().parallel_transfers());
+
+        let disabled = AppConfig {
+            file_operations: Some(FileOperationsConfig {
+                flatten_separator: None,
+                copy_acl: None,
+                move_acl: None,
+                preserve_dir_timestamps: None,
+                parallel_transfers: Some(false),
+                unattended: None,
+                timestamp_tolerance_secs: None,
+            }),
+            ..Default::default()
+        };
+        assert!(!disabled.parallel_transfers());
+
+        let enabled = AppConfig {
+            file_operations: Some(FileOperationsConfig {
+                flatten_separator: None,
+                copy_acl: None,
+                move_acl: None,
+                preserve_dir_timestamps: None,
+                parallel_transfers: Some(true),
+                unattended: None,
+                timestamp_tolerance_secs: None,
+            }),
+            ..Default::default()
+        };
+        assert!(enabled.parallel_transfers());
     }
 
     /// 操作確認ポリシー（#1484）は TOML を往復し、`AppConfig` の窓口が方針まで解く。
@@ -6269,6 +6325,7 @@ nonexistent-group = "#FFFFFF"
                     copy_acl: None,
                     move_acl: None,
                     preserve_dir_timestamps: None,
+                    parallel_transfers: None,
                     unattended: value.clone(),
                     timestamp_tolerance_secs: None,
                 }),
@@ -6288,6 +6345,7 @@ nonexistent-group = "#FFFFFF"
                     copy_acl: None,
                     move_acl: None,
                     preserve_dir_timestamps: None,
+                    parallel_transfers: None,
                     unattended: None,
                     timestamp_tolerance_secs: None,
                 }),
@@ -6330,6 +6388,7 @@ nonexistent-group = "#FFFFFF"
                     copy_acl: None,
                     move_acl: None,
                     preserve_dir_timestamps: None,
+                    parallel_transfers: None,
                     unattended: None,
                     timestamp_tolerance_secs: None,
                 }),

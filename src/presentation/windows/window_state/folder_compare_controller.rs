@@ -200,6 +200,7 @@ mod tests {
                 copy_acl: None,
                 move_acl: None,
                 preserve_dir_timestamps: None,
+                parallel_transfers: None,
                 unattended: None,
                 timestamp_tolerance_secs: secs,
             }),

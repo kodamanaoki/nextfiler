@@ -1273,6 +1273,11 @@ pub unsafe fn handle(
             config.auto_fit_columns_enabled(),
         );
 
+        // 並列実行（#1475）の反映。旗は投入時に読まれるので、以後の投入から効く。
+        if let Some(jm) = &state.services.job_manager {
+            jm.set_parallel_transfers(config.parallel_transfers());
+        }
+
         // 自動更新のチューニング（#1375）の反映。デバウンス窓は監視スレッド生成時に渡し切り、
         // 除外・閾値も装着時にしか見ないため、**変わったときは張り直す**まで込みで反映になる。
         // 一時停止はセッション状態なのでここでは触らない（設定 OK で勝手に再開しない）。

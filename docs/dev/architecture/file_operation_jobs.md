@@ -12,7 +12,7 @@
 ```text
 Application  JobManager (job_manager.rs)
                ├── JobId 採番 / submit()（レーンで振り分け）
-               ├── Exclusive レーン: 単一ワーカースレッド + キュー（直列実行）
+               ├── Exclusive レーン: Dispatcher（投入順の待ち行列 1 本・資源キーの予約で並走を決める。既定は直列）
                ├── Concurrent レーン: ジョブごとに spawn（無制限・並列実行）
                ├── cancellation_tokens: HashMap<JobId, Arc<AtomicBool>>
                └── registry: HashMap<JobId, JobEntry>（状態 / レーン / op_type / 投入時刻）
@@ -20,6 +20,7 @@ Application  JobManager (job_manager.rs)
                         │ holds / executes
              FileJob (trait, job_manager/jobs.rs)
                ├── lane() -> JobLane { Exclusive | Concurrent }
+               ├── resource_keys() -> Vec<ResourceKey>（既定 All。Copy/Move/Duplicate/Compress/Extract が宣言）
                ├── [Exclusive] CreateDirJob / CreateFileJob / CreateShortcutsJob
                ├── [Exclusive] RenameJob / BatchRenameJob / ChangeAttributesJob
                ├── [Exclusive] DeleteJob / RestoreItemsJob
@@ -38,7 +39,7 @@ Application  JobManager (job_manager.rs)
 
 | レーン | 実行方式 | 用途 |
 | --- | --- | --- |
-| `Exclusive`（既定） | 単一ワーカー + キューで **直列**実行 | ファイル操作全般（コピー/移動/削除/作成/リネーム/一括リネーム/属性/圧縮/展開/分割/結合/同期の実行など）。クラウドストレージで時間がかかり得るため全て直列。 |
+| `Exclusive`（既定） | 投入順の待ち行列を `Dispatcher` が捌く。**既定は 1 件ずつ直列**。並列化（`[file_operations] parallel_transfers`, #1475）を選ぶと、`resource_keys` の交わらないジョブどうしだけが並走し、交わるジョブは投入順のまま | ファイル操作全般（コピー/移動/削除/作成/リネーム/一括リネーム/属性/圧縮/展開/分割/結合/同期の実行など）。クラウドストレージで時間がかかり得るため既定は全て直列。 |
 | `Concurrent` | ジョブごとに `thread::spawn`（**無制限・並列**） | 読み取り系（一覧取得・ツリー展開・ロール解決・並べ替え計算・プレビュー生成・ショートカット解決）と、読み取り主体で他のファイル操作をブロックすべきでない走査（ビュー設定のサブツリー適用・フォルダー同期の走査）。 |
 
 `Concurrent` を返すジョブは以下のとおり。
@@ -118,6 +119,54 @@ Concurrent レーンでも `APPLY_VIEW_PROPS` / `SYNC_SCAN` / `HASH_FILES` / `FI
 待機中のジョブを一覧で見せる UI（#1354）と、宛先デバイス単位でこのレーンを分割して無関係な操作を
 並列化する案（#1475）の検討結論は [job_queue_visibility.md](job_queue_visibility.md) にある。
 
+### 資源キーと並列化（#1475）
+
+`Exclusive` レーンは `Dispatcher`（`job_manager.rs`）が持つ投入順の待ち行列 1 本と、実行中ジョブが
+保持しているキーの集合とで構成する。設定 `[file_operations] parallel_transfers`（既定 `false`）が
+オフの間は、投入されたジョブに解決を行わず一律 `ResourceKey::All` を与えるので #445 以来の FIFO 直列と
+変わらない。オンにすると、各ジョブが宣言する `FileJob::resource_keys()` が交わらないジョブどうしだけを
+並走させる（規則は `job_manager::scheduler`）。
+
+**キーの種類と解決順**（`ResourceKey`。`domain::file_system`）:
+
+| 種類 | 対象 | 解決 |
+| --- | --- | --- |
+| `Volume` | ローカルボリューム・書庫内 | ネットワーク判定が先（`is_network_path`）。ネットワークでなければボリューム GUID（`GetVolumeNameForVolumeMountPointW`）。ドライブレターでは代用しない。書庫内パスは**書庫ファイルが載っているボリューム**のキーになる（`ArchiveFileSystem::resource_key`。引数のパスは見ない） |
+| `Share` | ネットワーク共有 | ネットワークなら UNC へ正規化（割り当て済みドライブは `WNetGetUniversalNameW` / `WNetGetConnectionW`）してから `\\server\share` を取る |
+| `Instance` | クラウド / 接続型 FS（`FileSystem::resource_key` の既定 `None`） | 委譲ラッパーを剥がした基底 FS インスタンス（＝アカウント）の番地（`resource_key_of`。`is_same_filesystem` と同じ取り方） |
+| `All` | 解決に失敗した、または宣言しない FS の既定値 | 他のあらゆるキー（`All` 自身も含む）と競合する。安全側（＝常に直列化される）へ倒す |
+
+**比較規則**: `Volume` / `Share` は大小を区別せず比べる（`infrastructure::path_identity::same_wide`。
+`\\SERVER\Share` と `\\server\share` は同じ共有）。`ResourceKey` は比較器（`PartialEq` / `Hash`）を
+持たず `HashMap` の鍵にはしない——保持中のキーは同時実行ジョブの数だけしか無いので、`Vec` に持って
+線形に比べる。
+
+**予約の規則（追い越し禁止）**: ジョブが走り出せるのは、保持中のキーとも、自分より前で待っている
+ジョブのキーとも交わらないときだけ（`scheduler::runnable`）。走り出せないジョブのキーも予約済みとして
+後続に見せる——そうしないと、混雑したキーを待つ大きな転送の脇を無関係な小さなジョブが延々と追い越し
+続けられる。例: A（`C:`→`D:`）が走っている間に B（`D:`→`E:`）・C（`E:`→`F:`）・X（`X:`→`Y:`）が
+投入されると、B は `D:` が空くまで待ち、C は B が予約した `E:` を追い越せずに待つ（A と C は
+キーが交わらないので本来は同時に走れるが、C が B を追い越すことは禁じる）。X は誰とも交わらない
+のですぐ走る。
+
+**宣言するのは転送系 5 型**（`CopyJob` / `MoveJob` / `DuplicateJob` / `CompressJob` / `ExtractJob`。
+`transfer_keys` ヘルパーが各項目の `(FS, パス)` と宛先の `(FS, パス)` から組む）で、それ以外
+（リネーム・削除・作成・同期の適用・ごみ箱からの復元等）は `FileJob::resource_keys` の既定
+（`vec![ResourceKey::All]`）のまま——触る場所が投入時に全部わかっている操作だけに限ってある。
+
+**キーはディスパッチャスレッドで解く**（`submit()` を呼ぶ UI スレッドでは解かない）。
+`WNetGetUniversalNameW` による割り当て済みネットワークドライブの UNC 化は実 I/O を伴いうるため。
+並列化がオフの利用者には、この Win32 呼び出しもスレッドの並走も一切増やさない——`Submit` 受信時に
+即 `ResourceKey::All` を積むだけで済む。**項目は 1 件ずつ解く**（`transfer_keys`）——同じ親を持つ
+兄弟でもマウントされたフォルダー / ジャンクションは別のボリュームに解決されるので、親からは
+推定しない。使い回すのは共有（`Share`）を同じドライブレターで引いたときだけ（1 レター ＝ 1 共有
+なので推定ではない）。1 か所でも `All` に落ちたジョブは `All` だけを持つ（安全側の既定を畳み込みで
+消さない）。
+
+ジョブ由来モーダル（上書き確認・書庫パスワード）の排他は、#1475 より前はレーンが 1 本であることが
+根拠だったが、レーンが並走しうるようになったので `Win32JobUiDelegate` の門（`modal_gate`）へ移した
+（下記「UI 委譲インターフェース」参照）。
+
 ## FileJob トレイト
 
 各操作は `FileJob` を実装した struct として表現される。
@@ -126,7 +175,8 @@ Concurrent レーンでも `APPLY_VIEW_PROPS` / `SYNC_SCAN` / `HASH_FILES` / `FI
 pub trait FileJob: Send {
     fn op_type(&self) -> usize;                              // file_op::* （完了通知に載せる種別）
     fn execute(&self, ctx: &JobContext) -> Result<(), AppError>;
-    fn lane(&self) -> JobLane { JobLane::Exclusive }         // 実行レーン（既定は直列）
+    fn lane(&self) -> JobLane { JobLane::Exclusive }         // 実行レーン（既定は Exclusive）
+    fn resource_keys(&self) -> Vec<ResourceKey> { vec![ResourceKey::All] } // 並列化キー（既定 All。#1475）
 }
 
 pub struct JobContext<'a> {
@@ -430,6 +480,9 @@ pub trait JobUiDelegate: Send + Sync {
 - **対象外**: エラー通知（`FileOperationNotifier` → `AppMessage::FileOpComplete` → `ErrorPresenter`）と
   操作前の確認（削除確認など、UI スレッドで `DialogService` 経由）は既に疎結合のため delegate には含めない。
 
+ワーカースレッドから同時に 2 枚のモーダルが出ないことは `Win32JobUiDelegate` の門（`modal_gate`）が
+保つ。#1475 より前はレーンが 1 本であることが根拠だった（`job_ui_delegate.rs` の module doc）。
+
 ## JobManager
 
 ```rust
@@ -443,10 +496,12 @@ let jobs: Vec<JobDescriptor> = job_manager.list_jobs(); // 未完了ジョブを
   （空リスト等で未投入の場合は `None`）。
 - `submit()` は `JobId` を採番し、`registry` に `JobEntry`（`Queued` ＋ レーン・`op_type`・投入時刻）と
   `cancellation_tokens` にトークンを登録した上で、
-  ジョブの `lane()` に応じて Exclusive ワーカーへ送る／Concurrent スレッドを spawn する。
+  ジョブの `lane()` に応じてディスパッチャの待ち行列へ送る（`DispatchMsg::Submit`）／Concurrent
+  スレッドを spawn する。
   **記述子の材料が採れるのはここだけ**で、この後ジョブ本体は channel か spawn したスレッドへ渡る。
 - 各レーンは受信したジョブを `Queued` → `Running` と状態遷移させながら `execute()` し、完了時に
-  `FileOperationNotifier` で UI スレッドへ通知する。
+  `FileOperationNotifier` で UI スレッドへ通知する。Exclusive はディスパッチャが走り出せるジョブ
+  ごとにスレッドを起こす。
 - `registry` は**実行中ジョブの追跡専用**で、完了（成功/失敗/キャンセル）したジョブのエントリは
   完了通知の直前に削除する（#450）。これにより長時間セッションでの緩やかなメモリ増加を防ぐ。
   終了状態は registry に残らないため、`job_status()` は完了後 `None` を返す（成否は通知側で伝える）。

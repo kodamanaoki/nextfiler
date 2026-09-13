@@ -45,9 +45,20 @@ use windows::Win32::Graphics::Gdi::HFONT;
 ///   届くので、こちらも到達しうる（未計測）。結末は `run_modal_loop` の `!IsWindow(handle)` で
 ///   抜けて既定の `Cancel` / `None`。この型は `Arc<dyn DialogService>` と `isize` しか持たず
 ///   `WindowState` を触らないので、解放済みを掴むことは無い
-/// - **ジョブ由来のモーダルが 2 枚同時に出ることは無い。** `JobContext::ui` を叩くのは
-///   `CopyJob` / `MoveJob` / `ExtractJob` / `SyncApplyJob` の 4 つだけで、どれも `lane()` を
-///   実装しない＝既定の `JobLane::Exclusive`（単一ワーカーの直列実行）だから
+/// - **ジョブ由来のモーダルが 2 枚同時に出ることは無い。** この型が持つ門（`modal_gate`）を
+///   [`ask_overwrite`] と [`ask_archive_password`] が通り、**1 枚が閉じるまで次は開かない**
+///   ——2 本目のワーカーは門で待つだけで、自分のモーダルループには入らない。
+///   `JobContext::ui` を叩く型は `CopyJob` / `MoveJob` / `ExtractJob` / `SyncApplyJob` の 4 つ
+///   （`tests/job_ui_modal_premise_test.rs` が集合を固定）で、どれも `Arc<dyn JobUiDelegate>`
+///   越しに**この 1 インスタンス**へ届くので、門はここに 1 つあれば全経路を覆う。
+///
+///   #1475 より前は、この 4 型がどれも `lane()` を実装せず既定の `JobLane::Exclusive`
+///   （当時は単一ワーカーの直列実行）だったことが排他の根拠だった。Exclusive レーンが
+///   キーの交わらないジョブを並走させるようになり（`JobManager` のディスパッチャ）、
+///   別々のワーカースレッドが同じ親に対して同時にモーダルを開きうる状態になったので、
+///   排他をレーンから切り離してここへ置いた。**「別スレッド 2 本が同時に同じ親を押さえる」
+///   場合の Win32 の振る舞いは測っていない**——測る代わりに、起きない構造にしてある
+///   （`modal_parent` が数えるのは入れ子で、同時 2 本は想定していない）。
 ///
 /// 一方 **UI スレッドが開くモーダルとは重なりうる**。ワーカーのモーダルが出ている間、UI スレッドは
 /// 通常のメインループを回したままで、`EnableWindow(FALSE)` が拒むのは利用者入力だけ——投函済みの
@@ -65,6 +76,9 @@ use windows::Win32::Graphics::Gdi::HFONT;
 pub struct Win32JobUiDelegate {
     dialog_service: Arc<dyn DialogService>,
     hwnd: isize,
+    /// ジョブ由来モーダルの門（#1475）。ダイアログを出している間だけ握り、次に尋ねたい
+    /// ワーカーはここで待つ。守るのは「同時に 1 枚」だけで、順番は問わない。
+    modal_gate: std::sync::Mutex<()>,
 }
 
 impl Win32JobUiDelegate {
@@ -72,7 +86,17 @@ impl Win32JobUiDelegate {
         Self {
             dialog_service,
             hwnd: hwnd.0 as isize,
+            modal_gate: std::sync::Mutex::new(()),
         }
+    }
+
+    /// 門を取る。中身は `()` なので汚染（他のワーカーがダイアログ表示中に panic した）を
+    /// 引き継ぐものは無く、そのまま通す——ここで panic を伝播させると、1 本のジョブの
+    /// 事故で以後の全ジョブが尋ねられなくなる。
+    fn enter_modal(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.modal_gate
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 }
 
@@ -83,6 +107,7 @@ impl JobUiDelegate for Win32JobUiDelegate {
             return OverwriteChoice::Overwrite;
         }
         let parent = HWND(self.hwnd as *mut _);
+        let _gate = self.enter_modal();
         // h_font に null を渡すとダイアログ側で既定フォント（Body 14px）を生成する
         self.dialog_service.show_overwrite_confirm_dialog(
             parent,
@@ -99,6 +124,7 @@ impl JobUiDelegate for Win32JobUiDelegate {
             return None;
         }
         let parent = HWND(self.hwnd as *mut _);
+        let _gate = self.enter_modal();
         self.dialog_service.show_archive_password_dialog(
             parent,
             archive_name,
@@ -170,6 +196,41 @@ mod tests {
 
         assert_eq!(delegate.ask_archive_password("secret.zip", false), None);
         assert!(service.archive_password_calls.lock().unwrap().is_empty());
+    }
+
+    /// **2 枚目のジョブ由来モーダルは 1 枚目が閉じるまで開かない**（#1475）。
+    ///
+    /// 1 枚目を開いたまま（関門つきモック）にして 2 本目のワーカーを走らせ、上限つきで
+    /// 「入口に来ないこと」を見る。門を外すと 2 本目がすぐ入口へ届き、列が
+    /// `enter, enter` になる。締切は負の確認なので短いまま（#1689）。
+    #[test]
+    fn a_second_job_modal_waits_for_the_first_to_close() {
+        let service = std::sync::Arc::new(MockDialogService::new());
+        service.hold_overwrite_dialogs();
+        let delegate = std::sync::Arc::new(Win32JobUiDelegate::new(
+            service.clone(),
+            HWND(std::ptr::dangling_mut()),
+        ));
+        let events = || service.overwrite_events.lock().unwrap().clone();
+        let ask = |name: &'static str| {
+            let delegate = delegate.clone();
+            std::thread::spawn(move || delegate.ask_overwrite(&ConflictInfo::named(name), true))
+        };
+
+        let first = ask("a.txt");
+        crate::tests::wait::until(|| events().len() == 1, "1 枚目のダイアログの入口");
+        let second = ask("b.txt");
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert_eq!(
+            events(),
+            vec!["enter"],
+            "1 枚目が開いている間に 2 枚目が入口へ届いた"
+        );
+
+        service.release_overwrite_dialogs();
+        first.join().unwrap();
+        second.join().unwrap();
+        assert_eq!(events(), vec!["enter", "exit", "enter", "exit"]);
     }
 
     #[test]
