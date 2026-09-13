@@ -638,6 +638,15 @@ fn dup_item(source: &str, new_name: &str) -> crate::application::job_manager::Du
     }
 }
 
+/// モックの呼び出し記録から `duplicate_item` の呼び出しだけを抜く。`DuplicateJob` は項目ごとに
+/// 宛先の `exists` も呼ぶ（部分生成物の帰属のため。#2066）ので、全件数では複製の回数を数えられない。
+fn duplicate_calls(fs: &MockFileSystem) -> Vec<CallLog> {
+    fs.get_calls()
+        .into_iter()
+        .filter(|c| matches!(c, CallLog::DuplicateItem(..)))
+        .collect()
+}
+
 #[test]
 fn test_request_duplicate_item() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -657,7 +666,7 @@ fn test_request_duplicate_item() {
 
     notifier.wait_for_completion(file_op::DUPLICATE_ITEM);
 
-    let calls = fs.get_calls();
+    let calls = duplicate_calls(&fs);
     assert_eq!(calls.len(), 1);
     match &calls[0] {
         CallLog::DuplicateItem(s, n) => {
@@ -702,7 +711,7 @@ fn duplicate_job_processes_every_item_and_reports_created_paths() {
     );
     notifier.wait_for_completion(file_op::DUPLICATE_ITEM);
 
-    let calls = fs.get_calls();
+    let calls = duplicate_calls(&fs);
     assert_eq!(calls.len(), 2, "選んだ件数ぶん複製すること");
     assert!(matches!(&calls[1], CallLog::DuplicateItem(s, n)
         if s == &PathBuf::from(format!("{CLOUD_DIR}/b.txt")) && n == "b~1.txt"));
@@ -762,7 +771,11 @@ fn duplicate_job_keeps_going_after_a_failure_and_names_the_skipped() {
     );
     notifier.wait_for_completion(file_op::DUPLICATE_ITEM);
 
-    assert_eq!(fs.get_calls().len(), 2, "失敗した次の項目も試みること");
+    assert_eq!(
+        duplicate_calls(&fs).len(),
+        2,
+        "失敗した次の項目も試みること"
+    );
     let completions = notifier.completions.lock().unwrap();
     let err = completions[0]
         .1
@@ -808,7 +821,7 @@ fn duplicate_job_stops_inside_an_item_when_cancelled() {
     );
     notifier.wait_for_completion(file_op::DUPLICATE_ITEM);
 
-    let calls = fs.get_calls();
+    let calls = duplicate_calls(&fs);
     assert_eq!(calls.len(), 1, "1 件目の内部で止まり 2 件目へ進まないこと");
     assert!(matches!(&calls[0], CallLog::DuplicateItem(s, n)
         if s == &PathBuf::from("C:\\test\\a.txt") && n == "a~1.txt"));
@@ -825,6 +838,78 @@ fn duplicate_job_stops_inside_an_item_when_cancelled() {
     assert!(!info.clean, "中止なので clean=false");
     assert_eq!(info.items.len(), 1, "作れた 1 件だけが実績になること");
     assert_eq!(info.items[0].0, PathBuf::from("C:\\test\\a.txt"));
+}
+
+/// #2066（PR#2067 レビュー P1）: 1 件の**内部**で宛先を途中まで作ってから中止されたら、その
+/// 部分生成物を実績に載せること。載せないと部分複製が残ったまま履歴が積まれず
+/// （`build_duplicate_record` は実績が空なら記録しない）、次の `Z` が 1 つ前の無関係な操作を
+/// 取り消す。
+///
+/// 中止で `created` へ積まない実装では `items` が空で赤。
+#[test]
+fn duplicate_job_records_the_partial_product_of_a_cancelled_item() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    fs.set_cancel_inside_duplicate_leaving_partial(true);
+    let notifier = Arc::new(CapturingFileOperationNotifier::new());
+    let service = JobManager::new(notifier.clone());
+
+    service.request_duplicate_items(
+        vec![dup_item("C:\\test\\dir", "dir~1")],
+        PathBuf::from("C:\\test"),
+        fs.clone(),
+        None,
+        Default::default(),
+    );
+    notifier.wait_for_completion(file_op::DUPLICATE_ITEM);
+
+    let completions = notifier.completions.lock().unwrap();
+    assert_eq!(
+        completions[0].1,
+        Err(crate::domain::error::AppError::OperationCancelled.to_string()),
+        "結末は中止のまま"
+    );
+    let undos = notifier.transfer_undos.lock().unwrap();
+    let info = undos[0].as_ref().expect("実績が載っていること");
+    assert!(!info.clean, "中止なので clean=false");
+    assert_eq!(
+        info.items,
+        vec![(
+            PathBuf::from("C:\\test\\dir"),
+            PathBuf::from("C:\\test\\dir~1")
+        )],
+        "途中まで作られた宛先を、この操作の生成物として載せること"
+    );
+}
+
+/// #2066: 呼ぶ前から在った宛先は、中止で止まっても**実績に載せない**。
+///
+/// 名前入力ダイアログは既存名を弾かないので、利用者が既存名を打つとシェルの上書き確認が出る。
+/// そこで「キャンセル」した宛先は前から在る利用者の物で、「止めた後に在る」だけを根拠にすると
+/// Undo がそれをごみ箱へ送る。呼ぶ前の不在を控えない実装では `items` に載って赤。
+#[test]
+fn duplicate_job_does_not_claim_a_dest_that_pre_existed() {
+    // 宛先 `C:\test\dir~1` を最初から在るものとして宣言する。
+    let fs = Arc::new(MockFileSystem::new(vec!["C:\\test\\dir~1"]));
+    fs.set_cancel_inside_duplicate_leaving_partial(true);
+    let notifier = Arc::new(CapturingFileOperationNotifier::new());
+    let service = JobManager::new(notifier.clone());
+
+    service.request_duplicate_items(
+        vec![dup_item("C:\\test\\dir", "dir~1")],
+        PathBuf::from("C:\\test"),
+        fs.clone(),
+        None,
+        Default::default(),
+    );
+    notifier.wait_for_completion(file_op::DUPLICATE_ITEM);
+
+    let undos = notifier.transfer_undos.lock().unwrap();
+    let info = undos[0].as_ref().expect("実績の器は載る");
+    assert!(
+        info.items.is_empty(),
+        "前から在った宛先を生成物として載せないこと: {:?}",
+        info.items
+    );
 }
 
 /// #1427: 1 件も作れなかったときは最初のエラーをそのまま返すこと。

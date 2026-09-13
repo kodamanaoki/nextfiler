@@ -181,6 +181,14 @@ pub struct MockFileSystem {
     /// 受け取った旗が本物かを測るためのレバー。`true` にすると `duplicate_item` の呼び出し
     /// 自身が成功しつつ、渡された旗を立てて次の項目の前で止まるかを検証できる。
     pub raise_cancel_on_duplicate: Arc<Mutex<bool>>,
+    /// `duplicate_item` が**宛先を途中まで作ってから** `OperationCancelled` を返すか（#2066）。
+    ///
+    /// 立てると、宛先 `join_child(dest_dir, new_name)` を [`Self::late_paths`] へ積んでから
+    /// `Err(OperationCancelled)` を返す——1 件の内部で止められたフォルダー複製の形。
+    pub cancel_inside_duplicate_leaving_partial: Arc<Mutex<bool>>,
+    /// 操作の途中で**生まれた**パス（#2066）。`existing_paths` はテストが最初に宣言する不変の
+    /// 世界で `&self` から足せないので、被テスト中に現れる項目はこちらへ積み、`exists` は両方を見る。
+    pub late_paths: Arc<Mutex<Vec<PathBuf>>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -351,6 +359,8 @@ impl MockFileSystem {
             capture_transfer_dests: false,
             nonempty_dirs: Arc::new(Mutex::new(Vec::new())),
             raise_cancel_on_duplicate: Arc::new(Mutex::new(false)),
+            cancel_inside_duplicate_leaving_partial: Arc::new(Mutex::new(false)),
+            late_paths: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -501,6 +511,11 @@ impl MockFileSystem {
         *self.raise_cancel_on_duplicate.lock().unwrap() = v;
     }
 
+    /// `duplicate_item` に「宛先を途中まで作ってから中止」を演じさせる（#2066）。
+    pub fn set_cancel_inside_duplicate_leaving_partial(&self, v: bool) {
+        *self.cancel_inside_duplicate_leaving_partial.lock().unwrap() = v;
+    }
+
     /// 恒久削除の対応可否を切り替える（#862）。
     pub fn set_permanent_delete_support(&self, supported: bool) {
         *self.permanent_delete_supported.lock().unwrap() = supported;
@@ -627,6 +642,7 @@ impl FileSystem for MockFileSystem {
         let p = path.to_path_buf();
         let normalized_p = crate::domain::virtual_path::normalize_path_buf(&p);
         self.existing_paths.contains(&normalized_p)
+            || self.late_paths.lock().unwrap().contains(&normalized_p)
             || p.as_os_str().is_empty()
             || p == Path::new(".")
     }
@@ -1378,7 +1394,7 @@ impl WritableFileSystem for MockFileSystem {
     fn duplicate_item(
         &self,
         src: &Path,
-        _dest_dir: &Path,
+        dest_dir: &Path,
         new_name: &str,
         _: Option<isize>,
         cancellation_token: Option<&AtomicBool>,
@@ -1387,6 +1403,16 @@ impl WritableFileSystem for MockFileSystem {
             src.to_path_buf(),
             new_name.to_string(),
         ));
+
+        // 宛先を途中まで作ってから止められた形（#2066）。実パスの規約はジョブ側と同じ `join_child`。
+        if *self.cancel_inside_duplicate_leaving_partial.lock().unwrap() {
+            let dest = crate::domain::fs_boundary_path::join_child(dest_dir, new_name);
+            self.late_paths
+                .lock()
+                .unwrap()
+                .push(crate::domain::virtual_path::normalize_path_buf(&dest));
+            return Err(AppError::OperationCancelled);
+        }
 
         if let Some(err) = self.errors.lock().unwrap().get(src) {
             return Err(AppError::Unknown(err.clone().into()));

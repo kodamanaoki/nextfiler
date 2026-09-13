@@ -1440,6 +1440,19 @@ impl FileJob for DuplicateJob {
     /// `ctx.cancellation_token`。#2066）の両方で見る。項目の間だけだと、利用者が選ぶのは
     /// 大抵 1 件なので「ジョブを中止」が一度も効かない。
     ///
+    /// # 途中で止まった項目の**部分生成物**も実績に載せる（#2066 PR レビュー P1）
+    ///
+    /// 項目の内部で中止・失敗すると、フォルダーの複製は途中まで作られた宛先が残る
+    /// （ローカルのシェル転送は 20000 件中 124 件で止めた宛先を消さない。REST クラウド／S3 の
+    /// 子ループも同じ）。`duplicate_item` は `Result<(), _>` で実パスを返さないが、複製の宛先は
+    /// `join_child(dest_dir, new_name)` で一意に決まるので、**呼ぶ前に無く、呼んだ後に在る**なら
+    /// この操作が作ったものとして `created` へ積む。載せないと部分複製が残ったまま履歴が積まれず、
+    /// 次の `Z` が 1 つ前の無関係な操作を取り消す（#935 / #1720 と同じ穴）。
+    ///
+    /// **呼ぶ前の不在を控えるのが要点。** 名前入力ダイアログは既存名を弾かないので、利用者が
+    /// 既存名を打つとシェルの上書き確認が出る。そこで「キャンセル」した宛先は**前から在る
+    /// 利用者の物**で、「止めた後に在る」だけを根拠にすると Undo がそれをごみ箱へ送る。
+    ///
     /// [`WritableFileSystem::duplicate_item`]: crate::domain::WritableFileSystem::duplicate_item
     fn execute(&self, ctx: &JobContext) -> Result<(), AppError> {
         let Some(w) = self.fs.as_writable() else {
@@ -1459,6 +1472,12 @@ impl FileJob for DuplicateJob {
                 break;
             }
             report_named_item_progress(ctx, total, i, item.display_name.clone());
+            // 生成物のパスは合成する——`duplicate_item` は実パスを返さない。名前は
+            // 解決済みで衝突しないので、`dest_dir` との結合で一意に定まる。`join_child`
+            // なのは FS 境界の規約（`dest_dir.join()` は URL / ID チェーンに `\` を挿す）。
+            let dest = crate::domain::fs_boundary_path::join_child(&self.dest_dir, &item.new_name);
+            // 部分生成物を帰属させるための「呼ぶ前は無かった」の控え（doc の節を見よ）。
+            let pre_existed = self.fs.exists(&dest);
             match w.duplicate_item(
                 &item.source,
                 &self.dest_dir,
@@ -1466,21 +1485,24 @@ impl FileJob for DuplicateJob {
                 self.hwnd,
                 Some(ctx.cancellation_token),
             ) {
-                // 生成物のパスは合成する——`duplicate_item` は実パスを返さない。名前は
-                // 解決済みで衝突しないので、`dest_dir` との結合で一意に定まる。`join_child`
-                // なのは FS 境界の規約（`dest_dir.join()` は URL / ID チェーンに `\` を挿す）。
-                Ok(()) => created.push((
-                    item.source.clone(),
-                    crate::domain::fs_boundary_path::join_child(&self.dest_dir, &item.new_name),
-                )),
-                // シェルの確認ダイアログで「キャンセル」を押した場合。残りを続けない。
-                Err(AppError::OperationCancelled) => {
-                    cancelled = true;
-                    break;
-                }
+                Ok(()) => created.push((item.source.clone(), dest)),
                 Err(e) => {
-                    skipped.push(item.display_name.clone());
-                    first_error.get_or_insert(e);
+                    // 途中まで作って止まった宛先はこの操作の生成物。成否に関わらず実績へ
+                    // （doc の節）。呼ぶ前から在ったものは他人の物なので載せない。
+                    if !pre_existed && self.fs.exists(&dest) {
+                        created.push((item.source.clone(), dest));
+                    }
+                    match e {
+                        // 利用者の中止（ジョブ一覧・進捗ダイアログ・シェルの窓）。残りを続けない。
+                        AppError::OperationCancelled => {
+                            cancelled = true;
+                            break;
+                        }
+                        e => {
+                            skipped.push(item.display_name.clone());
+                            first_error.get_or_insert(e);
+                        }
+                    }
                 }
             }
         }
