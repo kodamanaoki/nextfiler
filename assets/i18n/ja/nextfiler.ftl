@@ -1298,6 +1298,7 @@ settings-display-filter-clear-on-go-up = 即時フィルター中の「上へ」
 settings-display-blank-dblclick-go-up = 一覧の余白をダブルクリックしたら親フォルダーへ移動する
 settings-display-auto-fit-columns = 詳細表示の全列を常に内容の幅に合わせる
 settings-display-preview-advance-across-folders = プレビューの送りを隣のフォルダーへ続ける
+settings-display-preview-slideshow-interval = スライドショーの間隔（秒。既定 { $default }。空欄で既定）
 dialog-settings-category-editor = エディター
 settings-editor-description = E キーでファイルを開くエディターを指定します。空欄なら Windows の関連付け（edit 動詞）に従います。実行ファイルのパスの後ろに引数も書けます（開くファイルのパスは末尾に自動で追加されます）。
 settings-editor-command-label = エディター

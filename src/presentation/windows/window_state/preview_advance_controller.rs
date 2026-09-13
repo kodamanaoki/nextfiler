@@ -765,6 +765,7 @@ mod tests {
         state.services.config_repository = Some(std::sync::Arc::new(FixedConfigStore(AppConfig {
             preview: Some(PreviewConfig {
                 advance_across_folders: Some(true),
+                ..Default::default()
             }),
             ..Default::default()
         })));

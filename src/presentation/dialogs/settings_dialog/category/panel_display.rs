@@ -1,11 +1,14 @@
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Gdi::HFONT;
-use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, WINDOW_STYLE, WS_CHILD, WS_VISIBLE};
+use windows::Win32::UI::WindowsAndMessaging::{
+    ES_AUTOHSCROLL, ES_NUMBER, SendMessageW, WINDOW_STYLE, WS_BORDER, WS_CHILD, WS_VISIBLE,
+};
 use windows::core::w;
 
-use crate::domain::config::AppConfig as Config;
+use crate::domain::config::{AppConfig as Config, DEFAULT_SLIDESHOW_INTERVAL_SECS};
 use crate::presentation::dialogs::control_builder::ControlBuilder;
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
+use crate::presentation::dialogs::settings_dialog::category::executable_prefix::read_edit;
 
 use crate::presentation::dialogs::settings_dialog::layout::scale_to_dpi as s;
 use crate::presentation::dialogs::settings_dialog::panel::SettingsPanel;
@@ -24,6 +27,8 @@ pub const ID_CHECK_TOOLBAR: i32 = 410;
 pub const ID_CHECK_STATUS_BAR: i32 = 411;
 pub const ID_CHECK_ALTERNATING_ROWS: i32 = 412;
 pub const ID_CHECK_AUTO_FIT_COLUMNS: i32 = 413;
+pub const ID_LABEL_PREVIEW_SLIDESHOW_INTERVAL: i32 = 415;
+pub const ID_EDIT_PREVIEW_SLIDESHOW_INTERVAL: i32 = 416;
 
 // 行の矩形（96dpi 換算・`(x, y, width, height)`）。**`create` と `reposition` はこの表だけを
 // 見る。** 座標を両方へ書いていたため、#1505 で 2 行足したときに `reposition` 側が旧座標のまま
@@ -45,12 +50,17 @@ const ROW_AUTO_FIT_COLUMNS: (i32, i32, i32, i32) = (16, 304, 420, 24);
 // プレビューのファイル送りで隣のフォルダーへ続けて閲覧するか（#1408）。オートフィットの直後、
 // 8px 空けて 304 + 32 = 336。ラベルが長いので幅は 460。
 const ROW_PREVIEW_ADVANCE_ACROSS_FOLDERS: (i32, i32, i32, i32) = (16, 336, 460, 24);
+// スライドショーの自動送り間隔（秒, #2015）。#1408 の行の直後。ラベル行＋入力欄行は
+// `panel_editor` の `THRESHOLD_LABEL`/`THRESHOLD_EDIT` と同じ形。最下端 424 で
+// `BUTTON_AREA_TOP`（446）に収まる。
+const ROW_PREVIEW_SLIDESHOW_INTERVAL_LABEL: (i32, i32, i32, i32) = (16, 368, 460, 24);
+const ROW_PREVIEW_SLIDESHOW_INTERVAL_EDIT: (i32, i32, i32, i32) = (16, 400, 120, 24);
 
 /// 生成順に並べた行の矩形。`reposition` が [`DisplayPanel::controls_in_row_order`] と
 /// **同じ長さの配列**として対にするので、片方だけ増やすとコンパイルが通らない。
 ///
 /// 件数は `DISPLAY_IDS` とも突き合わせる（`the_rows_stack_without_overlapping_inside_the_panel`）。
-const ROWS: [(i32, i32, i32, i32); 11] = [
+const ROWS: [(i32, i32, i32, i32); 13] = [
     ROW_DUAL_PANE,
     ROW_TREE_VIEW,
     ROW_TOOLBAR,
@@ -62,6 +72,8 @@ const ROWS: [(i32, i32, i32, i32); 11] = [
     ROW_BLANK_DBLCLICK_GO_UP,
     ROW_AUTO_FIT_COLUMNS,
     ROW_PREVIEW_ADVANCE_ACROSS_FOLDERS,
+    ROW_PREVIEW_SLIDESHOW_INTERVAL_LABEL,
+    ROW_PREVIEW_SLIDESHOW_INTERVAL_EDIT,
 ];
 
 const BS_AUTOCHECKBOX: u32 = 0x0003;
@@ -84,13 +96,15 @@ const DISPLAY_IDS: [i32; ROWS.len()] = [
     ID_CHECK_BLANK_DBLCLICK_GO_UP,
     ID_CHECK_AUTO_FIT_COLUMNS,
     ID_CHECK_PREVIEW_ADVANCE_ACROSS_FOLDERS,
+    ID_LABEL_PREVIEW_SLIDESHOW_INTERVAL,
+    ID_EDIT_PREVIEW_SLIDESHOW_INTERVAL,
 ];
 
 /// 表示カテゴリのパネル。デュアルペイン/ツリービュー表示・非アクティブペインの減光（#1429）・
 /// 交互行色（#1430）・自然順ソート（#1357）・即時フィルター中の「上へ」（#1442）・
 /// 余白のダブルクリックで「上へ」（#1506）・ツールバー / ステータスバーの表示（#1505）・
 /// 全列の常時オートフィット（#1829）・プレビューのファイル送りで隣のフォルダーへ続ける
-/// か（#1408）のチェックボックスを保持する。
+/// か（#1408）・スライドショーの自動送り間隔（#2015）のチェックボックス / 入力欄を保持する。
 ///
 /// タブまわりの設定（新規タブで開く場所 #1261 / 既存タブへの合流 #1712）は #1992 で
 /// 「タブ」カテゴリ（`panel_tab.rs`）へ移した。
@@ -107,6 +121,8 @@ pub struct DisplayPanel {
     blank_dblclick_go_up: HWND,
     auto_fit_columns: HWND,
     preview_advance_across_folders: HWND,
+    preview_slideshow_interval_label: HWND,
+    preview_slideshow_interval: HWND,
 }
 
 /// 表示パネルのコントロールを生成する。
@@ -276,6 +292,48 @@ pub fn create(
         .id(ID_CHECK_PREVIEW_ADVANCE_ACROSS_FOLDERS)
         .build()?;
 
+    // スライドショーの自動送り間隔（秒, #2015）。`panel_editor.rs` の閾値入力欄と同じ形
+    // （ラベル + `EDIT`、`ES_NUMBER`）。空欄は既定へ倒す。
+    let preview_slideshow_interval_label = ControlBuilder::new(parent, dpi)
+        .text(&crate::fl!(
+            "settings-display-preview-slideshow-interval",
+            default = DEFAULT_SLIDESHOW_INTERVAL_SECS.to_string()
+        ))
+        .rect(
+            ROW_PREVIEW_SLIDESHOW_INTERVAL_LABEL.0,
+            ROW_PREVIEW_SLIDESHOW_INTERVAL_LABEL.1,
+            ROW_PREVIEW_SLIDESHOW_INTERVAL_LABEL.2,
+            ROW_PREVIEW_SLIDESHOW_INTERVAL_LABEL.3,
+        )
+        .id(ID_LABEL_PREVIEW_SLIDESHOW_INTERVAL)
+        .build()?;
+
+    // 初期テキストは `panel_editor::threshold_text` と同じ規則（`None` は空欄）。
+    let slideshow_interval_text = config
+        .preview
+        .as_ref()
+        .and_then(|c| c.slideshow_interval_secs)
+        .map(|v| v.to_string())
+        .unwrap_or_default();
+    let preview_slideshow_interval = ControlBuilder::new(parent, dpi)
+        .class(w!("EDIT"))
+        .text(&slideshow_interval_text)
+        .style(
+            WS_CHILD
+                | WS_VISIBLE
+                | WS_BORDER
+                | WINDOW_STYLE(ES_NUMBER as u32)
+                | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+        )
+        .rect(
+            ROW_PREVIEW_SLIDESHOW_INTERVAL_EDIT.0,
+            ROW_PREVIEW_SLIDESHOW_INTERVAL_EDIT.1,
+            ROW_PREVIEW_SLIDESHOW_INTERVAL_EDIT.2,
+            ROW_PREVIEW_SLIDESHOW_INTERVAL_EDIT.3,
+        )
+        .id(ID_EDIT_PREVIEW_SLIDESHOW_INTERVAL)
+        .build()?;
+
     unsafe {
         // #1829: 既定はオフ。`[columns]` セクションが無い旧 config も未チェックで開く。
         let auto_fit_check = if config.auto_fit_columns_enabled() {
@@ -422,6 +480,8 @@ pub fn create(
         blank_dblclick_go_up,
         auto_fit_columns,
         preview_advance_across_folders,
+        preview_slideshow_interval_label,
+        preview_slideshow_interval,
     }))
 }
 
@@ -443,6 +503,8 @@ impl DisplayPanel {
             self.blank_dblclick_go_up,
             self.auto_fit_columns,
             self.preview_advance_across_folders,
+            self.preview_slideshow_interval_label,
+            self.preview_slideshow_interval,
         ]
     }
 
@@ -476,6 +538,7 @@ impl SettingsPanel for DisplayPanel {
             config,
             Self::is_checked(self.preview_advance_across_folders),
         );
+        write_preview_slideshow_interval(config, read_number(self.preview_slideshow_interval));
     }
 
     fn reposition(&self, dpi: u32) {
@@ -553,6 +616,31 @@ fn write_preview_advance_across_folders(config: &mut Config, checked: bool) {
         .preview
         .get_or_insert_with(Default::default)
         .advance_across_folders = Some(checked);
+}
+
+/// スライドショーの自動送り間隔（秒, #2015）を config へ書き出す。
+///
+/// `None`（空欄）は**キーを消して**既定へ倒す（チェックボックス群と違い、既定側を明示的に
+/// 書き出す必要が無い——読み手はクランプ付きの既定へ落ちるだけで、旧値が生き残る形が無い）。
+/// `[preview]` セクションは `get_or_insert_with` で取り回すので、同じセクションの
+/// `advance_across_folders` を巻き添えにしない。
+fn write_preview_slideshow_interval(config: &mut Config, value: Option<i64>) {
+    config
+        .preview
+        .get_or_insert_with(Default::default)
+        .slideshow_interval_secs = value;
+}
+
+/// 数値入力欄を読む。空欄は `None`（既定のまま）、数値として読めない入力も `None` に倒す。
+///
+/// `panel_editor.rs` の同名関数と同じ規則（`ES_NUMBER` が数字以外を弾くので、ここへ来る
+/// 非数値は事実上「空欄」と桁あふれだけ）。`panel_editor` の関数は private なのでここへ複製する。
+fn read_number(hwnd: HWND) -> Option<i64> {
+    let text = read_edit(hwnd);
+    if text.is_empty() {
+        return None;
+    }
+    text.parse::<i64>().ok()
 }
 
 /// 交互行色（#1430）のチェック状態を config へ書き出す。
@@ -863,6 +951,7 @@ mod tests {
         let mut config = Config {
             preview: Some(PreviewConfig {
                 advance_across_folders: Some(true),
+                ..Default::default()
             }),
             ..Default::default()
         };
@@ -888,5 +977,36 @@ mod tests {
         write_preview_advance_across_folders(&mut config, true);
 
         assert!(config.preview_advance_across_folders());
+    }
+
+    /// #2015: 空欄は `None`（既定へ倒す）、数値は書いたとおり書き出す。どちらも
+    /// `advance_across_folders` を巻き添えにしない。
+    #[test]
+    fn a_blank_interval_writes_none_and_a_number_writes_the_number() {
+        let mut config = Config {
+            preview: Some(PreviewConfig {
+                advance_across_folders: Some(true),
+                slideshow_interval_secs: Some(99),
+            }),
+            ..Default::default()
+        };
+
+        write_preview_slideshow_interval(&mut config, None);
+        let preview = config.preview.as_ref().expect("[preview] は残る");
+        assert_eq!(preview.slideshow_interval_secs, None);
+        assert_eq!(
+            preview.advance_across_folders,
+            Some(true),
+            "送りの設定を巻き添えにしない"
+        );
+
+        write_preview_slideshow_interval(&mut config, Some(7));
+        let preview = config.preview.as_ref().expect("[preview] は残る");
+        assert_eq!(preview.slideshow_interval_secs, Some(7));
+        assert_eq!(
+            preview.advance_across_folders,
+            Some(true),
+            "送りの設定を巻き添えにしない"
+        );
     }
 }
