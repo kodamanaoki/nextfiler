@@ -168,8 +168,16 @@ pub struct JobContext<'a> {
 
 集中複写 / 集中移動でマークされたのが**フォルダー**なら、`execute()` は**グループ分けの前**に
 配下全階層を降りて 1 ファイル 1 項目へ展開する（#1984。`job_manager::flatten_descend`）。指示は
-`TransferSource::flatten_descend`（区切り文字）で項目ごとに運び、載せるのは `apply_placement` の
-1 か所——ディレクトリの項目にだけ載る。
+`TransferSource::descend`（`Descend::Flatten { separator }` / `Descend::Lift`）で項目ごとに運び、
+載せるのは `apply_placement` の 1 か所——ディレクトリの項目にだけ載る。
+
+「フォルダーの中身を引き上げ」（#1439）も同じ入口（`expand_descended` → `Descend::Lift` は
+`expand_lifted`）で展開する。`Descend::Flatten` との違いは 3 つ——**1 段だけ降りる**（配下全階層は
+降りない）、**名前を畳まない**（`dest_name` は付けない）、**サブフォルダーは階層ごと 1 項目**
+（`Flatten` はファイルへ展開するがサブフォルダー自身は項目にしない）。器は深さ 0 の
+`OpenedSource` としてだけ持ち帰る——直下の子は展開しないので、これより深い `OpenedSource` は
+積まない。器と同名の子（名前の比較は出所 FS の `name_equivalence`）と、実体がフォルダーで
+なくなっていた項目はどちらも運ばず `unfinished` へ載る。
 
 **降りるのを `copy_one_item` の中に書けない**のが位置の理由である。ローカル同士のネイティブ転送
 （`copy_items_partial` ＝ `IFileOperation`）はトップレベル項目のままシェルへ渡るので、器を作らず
