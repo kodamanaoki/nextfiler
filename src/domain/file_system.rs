@@ -1665,6 +1665,10 @@ pub struct DescendedPlacement {
     pub dest_rel_dir: Vec<String>,
     /// 出所での居場所。**`None` ＝ 導けない**で、記録側はそれを見て転送ごと非可逆へ倒す。
     pub origin: Option<DescendOrigin>,
+    /// 投入したトップレベル項目の FS 境界パス（[`TransferSource::path`]）。展開しなかった
+    /// 項目では自分自身。タグ追従（#1319）が投入時の表（キーはトップレベルの出所パス）から
+    /// 子のキーを組むための結び。
+    pub top_src: PathBuf,
 }
 
 /// 降下集約で運ばれた項目が**出所でどこに居たか**（#2033）。move の Undo の戻し先になる。

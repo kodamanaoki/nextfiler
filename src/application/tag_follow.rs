@@ -22,11 +22,23 @@
 //!
 //! フォルダーを 1 つ動かすだけで配下の付与すべてが対象になる。実体を列挙する必要は無く、
 //! 付与表（`tags.toml` の中身＝小さい）を走査して接頭辞で拾えばよい。
+//!
+//! # 展開する転送は配置から出所キーを組み直す
+//!
+//! 降下集約（`Descend::Flatten`、#1984）と引き上げ（`Descend::Lift`、#1439）は
+//! `group_transfer_items` の前で選択項目を配下の子へ展開するので、実績（`outcome`）の `src`
+//! は投入時の一覧（[`TagFollowPlan::Transfer`] の `sources`）に無い。取りこぼすと、引き上げた
+//! 子や畳んだファイルに付いていたタグが旧ロケーションに残ったまま、移動後は見えなくなる
+//! （PR#2070 レビュー）。展開時の配置（[`DescendedPlacement::origin`] と
+//! [`DescendedPlacement::top_src`]）から子の出所キーを組み、投入時の表と結び付ける
+//! （[`descended_source_key`]）。`origin` が `None`（一覧が所在を載せていた場合など、
+//! #2033 の「導けない」）の項目はここでも対象外のまま。
 
 use crate::application::navigator::{
     is_key_at_or_under, rebase_identity_key, renamed_identity_key, transferred_identity_key,
 };
 use crate::application::tag_manager::TagManager;
+use crate::domain::file_system::DescendedPlacement;
 use crate::domain::tag::TagId;
 use crate::domain::virtual_path::VirtualPath;
 use std::collections::HashMap;
@@ -208,6 +220,7 @@ impl TagFollowPlan {
         success: bool,
         outcome: &[(PathBuf, PathBuf)],
         deleted: &[PathBuf],
+        descended: &HashMap<PathBuf, DescendedPlacement>,
     ) -> Vec<TagKeyChange> {
         if self.needs_success() && !success {
             return Vec::new();
@@ -223,14 +236,19 @@ impl TagFollowPlan {
             } => {
                 let mut changes = Vec::new();
                 for (src, dest) in outcome {
-                    let Some(from) = sources.get(src) else {
-                        continue; // 投入していない項目（配下の 1 件など）は対象外。
+                    let from = match sources.get(src) {
+                        Some(from) => from.clone(),
+                        // 展開（#1984 / #1439）で子へ分かれた項目。配置から出所キーを組み直す。
+                        None => match descended_source_key(sources, descended, src) {
+                            Some(key) => key,
+                            None => continue, // 導けない（一覧が所在を載せていた等）は対象外。
+                        },
                     };
                     let rel = rel_dirs.get(src).map(Vec::as_slice).unwrap_or(&[]);
                     let Some(to) = transferred_identity_key(dest_dir, rel, dest) else {
                         continue; // 宛先の同一性キーを導けない（フラット ID のクラウド）。
                     };
-                    changes.extend(subtree_changes(store, &keys, from, &to, *is_move));
+                    changes.extend(subtree_changes(store, &keys, &from, &to, *is_move));
                 }
                 changes
             }
@@ -276,6 +294,38 @@ impl TagFollowPlan {
             }
         }
     }
+}
+
+/// 展開（`Descend::Flatten` / `Descend::Lift`）で子へ分かれた項目の出所キーを、投入時の表
+/// （`sources`）と展開時の配置（`descended`）から組む（PR#2070 レビュー）。導けなければ `None`。
+///
+/// `src` は実績（`outcome`）の出所——投入した項目そのものではなく、展開後の子の FS 境界パス。
+/// `descended` からその配置を引き、[`DescendedPlacement::top_src`] で投入時のキーへ結び付ける。
+fn descended_source_key(
+    sources: &HashMap<PathBuf, String>,
+    descended: &HashMap<PathBuf, DescendedPlacement>,
+    src: &Path,
+) -> Option<String> {
+    let placement = descended.get(src)?;
+    let origin = placement.origin.as_ref()?;
+    let top_key = sources.get(&placement.top_src)?;
+    if matches!(
+        VirtualPath::from_string(top_key),
+        VirtualPath::GoogleDrive { .. } | VirtualPath::Box { .. }
+    ) {
+        // フラット ID のクラウドは、子自身の境界パス（`gdrive://{id}` 形）が既にその項目
+        // 自身を指す。祖先を連ねる必要が無い（[`identity_key_of`] と同じ規則）。
+        //
+        // [`identity_key_of`]: crate::application::navigator::identity_key_of
+        return Some(VirtualPath::from_string(&src.to_string_lossy()).to_canonical_url());
+    }
+    // `origin.rel_dir` の先頭はトップレベル項目自身の実名——`top_key` が既にその項目を
+    // 指しているので飛ばし、2 番目以降のセグメントと `origin.name` を継ぐ。
+    let mut target = VirtualPath::from_string(top_key);
+    for seg in origin.rel_dir.iter().skip(1) {
+        target = target.join(seg)?;
+    }
+    Some(target.join(&origin.name)?.to_canonical_url())
 }
 
 /// `from` とその配下の付与を `to` の下へ動かす（`is_move`）／複写する変更を組む。
@@ -410,6 +460,7 @@ mod tests {
             true,
             &outcome(&[(r"C:\work\a.txt", r"D:\dst\a.txt")]),
             &[],
+            &HashMap::new(),
         );
         assert!(apply_all(&store, &changes));
 
@@ -432,6 +483,7 @@ mod tests {
             true,
             &outcome(&[(r"C:\work\a.txt", r"D:\dst\a.txt")]),
             &[],
+            &HashMap::new(),
         );
         apply_all(&store, &changes);
 
@@ -458,6 +510,7 @@ mod tests {
             true,
             &outcome(&[(r"C:\work\a.txt", r"D:\dst\a (2).txt")]),
             &[],
+            &HashMap::new(),
         );
         apply_all(&store, &changes);
 
@@ -485,6 +538,7 @@ mod tests {
             true,
             &outcome(&[(r"C:\work\a.txt", r"D:\dst\a.txt")]),
             &[],
+            &HashMap::new(),
         );
         apply_all(&store, &changes);
 
@@ -504,7 +558,13 @@ mod tests {
         ]);
         let plan = transfer(true, r"D:\dst", &[(r"C:\work", &url(r"C:\work"))]);
 
-        let changes = plan.resolve(&store, true, &outcome(&[(r"C:\work", r"D:\dst\work")]), &[]);
+        let changes = plan.resolve(
+            &store,
+            true,
+            &outcome(&[(r"C:\work", r"D:\dst\work")]),
+            &[],
+            &HashMap::new(),
+        );
         apply_all(&store, &changes);
 
         assert_eq!(store.assigned_ids(&url(r"D:\dst\work")), vec![red.clone()]);
@@ -541,6 +601,7 @@ mod tests {
             true,
             &outcome(&[(r"C:\src\2024\a.txt", r"D:\dst\2024\a.txt")]),
             &[],
+            &HashMap::new(),
         );
         apply_all(&store, &changes);
 
@@ -578,6 +639,7 @@ mod tests {
             true,
             &outcome(&[(r"C:\src\2024\a.txt", r"D:\dst\2024_a.txt")]),
             &[],
+            &HashMap::new(),
         );
         apply_all(&store, &changes);
 
@@ -593,7 +655,7 @@ mod tests {
             new_name: "b.txt".to_string(),
         };
 
-        let changes = plan.resolve(&store, true, &[], &[]);
+        let changes = plan.resolve(&store, true, &[], &[], &HashMap::new());
         apply_all(&store, &changes);
 
         assert_eq!(store.assigned_ids(&url(r"C:\work\b.txt")), vec![red]);
@@ -618,6 +680,7 @@ mod tests {
             true,
             &outcome(&[(r"C:\work\a.txt", r"C:\work\001.txt")]),
             &[],
+            &HashMap::new(),
         );
         apply_all(&store, &changes);
 
@@ -644,7 +707,13 @@ mod tests {
         let (store, _, _) = store_with(&[&url(r"C:\work"), &url(r"C:\work\docs\a.txt")]);
         let plan = forget(&[(r"C:\work", &url(r"C:\work"))]);
 
-        let changes = plan.resolve(&store, true, &[], &[PathBuf::from(r"C:\work")]);
+        let changes = plan.resolve(
+            &store,
+            true,
+            &[],
+            &[PathBuf::from(r"C:\work")],
+            &HashMap::new(),
+        );
         apply_all(&store, &changes);
         assert!(store.snapshot().assignments.is_empty());
     }
@@ -664,7 +733,13 @@ mod tests {
         ]);
 
         // 1 件目は消えて 2 件目が失敗＝ジョブは Err。
-        let changes = plan.resolve(&store, false, &[], &[PathBuf::from(r"C:\work\gone.txt")]);
+        let changes = plan.resolve(
+            &store,
+            false,
+            &[],
+            &[PathBuf::from(r"C:\work\gone.txt")],
+            &HashMap::new(),
+        );
         apply_all(&store, &changes);
 
         assert!(
@@ -684,7 +759,7 @@ mod tests {
         let (store, red, _) = store_with(&[&url(r"C:\work\a.txt")]);
         let plan = forget(&[(r"C:\work\a.txt", &url(r"C:\work\a.txt"))]);
 
-        let changes = plan.resolve(&store, false, &[], &[]);
+        let changes = plan.resolve(&store, false, &[], &[], &HashMap::new());
         apply_all(&store, &changes);
         assert_eq!(store.assigned_ids(&url(r"C:\work\a.txt")), vec![red]);
     }
@@ -704,6 +779,7 @@ mod tests {
             true,
             &outcome(&[(r"C:\work\a.txt", r"D:\dst\a.txt")]),
             &[],
+            &HashMap::new(),
         );
         apply_all(&store, &changes);
 
@@ -730,6 +806,7 @@ mod tests {
             true,
             &outcome(&[(r"C:\work\a.txt", r"D:\dst\a.txt")]),
             &[],
+            &HashMap::new(),
         );
         apply_all(&store, &changes);
 
@@ -754,6 +831,7 @@ mod tests {
             true,
             &outcome(&[(r"C:\work\a.txt", r"D:\dst\a.txt")]),
             &[],
+            &HashMap::new(),
         );
         apply_all(&store, &changes);
 
@@ -774,6 +852,7 @@ mod tests {
             true,
             &outcome(&[(r"C:\work\a.txt", r"D:\dst\a.txt")]),
             &[],
+            &HashMap::new(),
         );
         assert!(changes.is_empty());
         assert!(!apply_all(&store, &changes));
@@ -826,5 +905,125 @@ mod tests {
             Some(canonical.as_str())
         );
         assert!(canonical.starts_with("sftp://"), "{canonical}");
+    }
+
+    // ─── 展開する転送（#1984 / #1439）の出所キー（PR#2070 レビュー） ────────────
+
+    /// 展開時の配置 1 件。`origin` は「戻し先から見た元の親の実名列」と「元の実名」、
+    /// `top_src` は投入したトップレベル項目の FS 境界パス。
+    fn descended_placement(
+        top_src: &str,
+        origin_rel: &[&str],
+        origin_name: &str,
+    ) -> DescendedPlacement {
+        DescendedPlacement {
+            dest_name: None,
+            dest_rel_dir: Vec::new(),
+            origin: Some(crate::domain::file_system::DescendOrigin {
+                rel_dir: origin_rel.iter().map(|s| s.to_string()).collect(),
+                name: origin_name.to_string(),
+            }),
+            top_src: PathBuf::from(top_src),
+        }
+    }
+
+    /// 引き上げ（#1439）で親へ運ばれた子は、投入時の表に無くても配置から出所キーを組んで
+    /// 追従する。
+    ///
+    /// 落ちる条件: 子を対象外にする（従来の `sources.get(src)` が無ければ `continue` する
+    /// だけの実装）——引き上げた子に付いていたタグが旧ロケーションに残る。
+    #[test]
+    fn a_lifted_child_carries_its_tag_to_the_new_key() {
+        let (store, red, _) = store_with(&[&url(r"C:\p\sub\a.txt")]);
+        let plan = transfer(true, r"C:\p", &[(r"C:\p\sub", &url(r"C:\p\sub"))]);
+        let descended = HashMap::from([(
+            PathBuf::from(r"C:\p\sub\a.txt"),
+            descended_placement(r"C:\p\sub", &["sub"], "a.txt"),
+        )]);
+
+        let changes = plan.resolve(
+            &store,
+            true,
+            &outcome(&[(r"C:\p\sub\a.txt", r"C:\p\a.txt")]),
+            &[],
+            &descended,
+        );
+        assert!(apply_all(&store, &changes));
+
+        assert!(store.assigned_ids(&url(r"C:\p\sub\a.txt")).is_empty());
+        assert_eq!(store.assigned_ids(&url(r"C:\p\a.txt")), vec![red]);
+    }
+
+    /// 引き上げた子がフォルダーなら、その配下ごと追従する（`subtree_changes` が既に持つ
+    /// 「配下ごと動く」規則が、展開由来のキーでも効くことの確認）。
+    #[test]
+    fn a_lifted_subfolder_carries_its_subtree() {
+        let (store, red, _) = store_with(&[&url(r"C:\p\sub\inner\c.txt")]);
+        let plan = transfer(true, r"C:\p", &[(r"C:\p\sub", &url(r"C:\p\sub"))]);
+        let descended = HashMap::from([(
+            PathBuf::from(r"C:\p\sub\inner"),
+            descended_placement(r"C:\p\sub", &["sub"], "inner"),
+        )]);
+
+        let changes = plan.resolve(
+            &store,
+            true,
+            &outcome(&[(r"C:\p\sub\inner", r"C:\p\inner")]),
+            &[],
+            &descended,
+        );
+        assert!(apply_all(&store, &changes));
+
+        assert!(store.assigned_ids(&url(r"C:\p\sub\inner\c.txt")).is_empty());
+        assert_eq!(store.assigned_ids(&url(r"C:\p\inner\c.txt")), vec![red]);
+    }
+
+    /// 降下集約（#1984）で畳んだ名前へ落ちたファイルも、配置から出所キーを組んで追従する。
+    #[test]
+    fn a_flattened_descendant_carries_its_tag_with_the_folded_name() {
+        let (store, red, _) = store_with(&[&url(r"C:\proj\img\a\x.png")]);
+        let plan = transfer(true, r"D:\out", &[(r"C:\proj\img", &url(r"C:\proj\img"))]);
+        let descended = HashMap::from([(
+            PathBuf::from(r"C:\proj\img\a\x.png"),
+            descended_placement(r"C:\proj\img", &["img", "a"], "x.png"),
+        )]);
+
+        let changes = plan.resolve(
+            &store,
+            true,
+            &outcome(&[(r"C:\proj\img\a\x.png", r"D:\out\img_a_x.png")]),
+            &[],
+            &descended,
+        );
+        assert!(apply_all(&store, &changes));
+
+        assert!(store.assigned_ids(&url(r"C:\proj\img\a\x.png")).is_empty());
+        assert_eq!(store.assigned_ids(&url(r"D:\out\img_a_x.png")), vec![red]);
+    }
+
+    /// `origin` が `None`（一覧が所在を載せていた等、#2033 の「導けない」）の展開項目は、
+    /// 従来どおり対象外のまま——導けないものを既定の場所へ化けさせない（#1947）。
+    #[test]
+    fn a_descendant_without_an_origin_is_left_alone() {
+        let (store, _, _) = store_with(&[&url(r"C:\p\sub\x.txt")]);
+        let plan = transfer(true, r"C:\p", &[(r"C:\p\sub", &url(r"C:\p\sub"))]);
+        let descended = HashMap::from([(
+            PathBuf::from(r"C:\p\sub\x.txt"),
+            DescendedPlacement {
+                dest_name: None,
+                dest_rel_dir: Vec::new(),
+                origin: None,
+                top_src: PathBuf::from(r"C:\p\sub"),
+            },
+        )]);
+
+        let changes = plan.resolve(
+            &store,
+            true,
+            &outcome(&[(r"C:\p\sub\x.txt", r"C:\p\x.txt")]),
+            &[],
+            &descended,
+        );
+        assert!(changes.is_empty());
     }
 }

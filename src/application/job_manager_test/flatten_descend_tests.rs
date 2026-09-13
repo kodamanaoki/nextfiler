@@ -886,6 +886,13 @@ fn the_origin_starts_at_the_marked_folders_real_name() {
         Some("img_a_x.png".to_string()),
         "前向き（Redo 用）は畳んだ名前——同じ枠に両向きが載る"
     );
+    assert_eq!(
+        info.descended_placements
+            .get(Path::new("C:\\proj\\img\\a\\x.png"))
+            .map(|p| p.top_src.clone()),
+        Some(PathBuf::from("C:\\proj\\img")),
+        "タグ追従（#1319）が投入時の表と結び付けるための、投入したトップレベル項目の境界パス"
+    );
 }
 
 /// **一覧が所在を載せている項目の出所は導けない**（#2033）。
@@ -1261,6 +1268,13 @@ fn lift_records_the_container_as_the_origin() {
             .and_then(|p| p.dest_name.clone()),
         None,
         "引き上げは名前を畳まない"
+    );
+    assert_eq!(
+        info.descended_placements
+            .get(Path::new("C:\\p\\sub\\a.txt"))
+            .map(|p| p.top_src.clone()),
+        Some(PathBuf::from("C:\\p\\sub")),
+        "タグ追従（#1319）が投入時の表と結び付けるための、投入したトップレベル項目の境界パス"
     );
 }
 

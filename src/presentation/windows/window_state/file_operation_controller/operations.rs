@@ -6937,7 +6937,10 @@ mod tests {
         for sources in [&plain[..1], &plain[..], &lifted[..1], &lifted[..]] {
             let (_, message) = FileOperationController::transfer_confirm_text(true, sources, &dest);
             assert!(message.contains("dest<U+202E>pmet"), "{message}");
-            assert!(!message.contains('\u{202E}'), "宛先に制御文字が残っている: {message}");
+            assert!(
+                !message.contains('\u{202E}'),
+                "宛先に制御文字が残っている: {message}"
+            );
         }
     }
 

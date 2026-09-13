@@ -207,6 +207,7 @@ pub(super) fn expand_descended(
                         dest_name: item.dest_name.clone(),
                         dest_rel_dir: item.rel_dir.clone(),
                         origin: origin_of(&[], &item.name, item.dest_name.is_some()),
+                        top_src: item.path.clone(),
                     },
                 );
                 expanded.push(item.clone());
@@ -266,6 +267,7 @@ pub(super) fn expand_descended(
                     dest_name: item.dest_name.clone(),
                     dest_rel_dir: item.rel_dir.clone(),
                     origin: origin_of(&[], &entry.name, item.dest_name.is_some()),
+                    top_src: item.path.clone(),
                 },
             );
             expanded.push(item.clone());
@@ -368,6 +370,7 @@ pub(super) fn expand_descended(
                         dest_name: dest_name.clone(),
                         dest_rel_dir: item.rel_dir.clone(),
                         origin: origin_of(&origin_rel, &child.name, item.dest_name.is_some()),
+                        top_src: item.path.clone(),
                     },
                 );
                 expanded.push(TransferSource {
@@ -485,6 +488,7 @@ fn expand_lifted(
                 dest_name: None,
                 dest_rel_dir: item.rel_dir.clone(),
                 origin: origin_of(std::slice::from_ref(&entry.name), &child.name, false),
+                top_src: item.path.clone(),
             },
         );
         expanded.push(TransferSource {
