@@ -1464,8 +1464,9 @@ parallel_transfers = false
 - 設定ダイアログの「一般 › ファイル操作 › 並列実行」から切り替えられます。
 - 設定は起動時と設定ダイアログの OK（`AppMessage::SettingsChanged`）で `JobManager` へ
   流し込みます（`set_parallel_transfers`）。**以後の投入から効き**、待ち行列に入っている
-  ジョブと実行中のジョブには遡りません（他の `[file_operations]` の値のように投入ごとに
-  読み直す形ではなく、ディスパッチャが待ち行列へ入れる瞬間に旗を見ます）。
+  ジョブと実行中のジョブには遡りません（`submit()` が投入の瞬間の値を投入メッセージへ同梱し、
+  ディスパッチャはそれだけを見ます——ディスパッチャ側で設定を読み直すと、前のジョブのキー解決で
+  止まっている間に投入した分が切り替え後のモードで解かれます）。
 
 実装: `src/application/job_manager.rs`（`JobManager::set_parallel_transfers` /
 `parallel_transfers`）・

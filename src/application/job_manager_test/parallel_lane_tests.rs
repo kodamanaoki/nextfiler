@@ -385,6 +385,77 @@ fn transfer_keys_reuse_a_share_per_drive_letter() {
     assert_eq!(keys.len(), 2, "{keys:?}");
 }
 
+/// 並列化の旗は**投入の瞬間**に固定される（PR#2072 レビュー P2）。ディスパッチャが前の
+/// ジョブのキー解決で止まっている間に投入し、その後で旗を倒しても、投入済みのジョブは
+/// 投入時のモード（オン＝キーを解く）で扱われる。ディスパッチャ側で旗を読む形だと、
+/// 止まっている間の投入が切り替え後のモードで解かれる。
+#[test]
+fn the_parallel_flag_is_snapshotted_at_submit_time() {
+    /// `resource_keys` の中で関門が開くのを待つジョブ（＝ディスパッチャの `enqueue` を止める）。
+    struct SlowKeysJob {
+        gate: Arc<AtomicBool>,
+        entered: Arc<AtomicBool>,
+    }
+    impl FileJob for SlowKeysJob {
+        fn op_type(&self) -> usize {
+            file_op::COPY_ITEMS
+        }
+        fn execute(&self, _ctx: &JobContext) -> Result<(), AppError> {
+            Ok(())
+        }
+        fn resource_keys(&self) -> Vec<ResourceKey> {
+            self.entered.store(true, Ordering::SeqCst);
+            wait::until(|| self.gate.load(Ordering::SeqCst), "キー解決の関門");
+            vec![volume("A")]
+        }
+    }
+    /// `resource_keys` が呼ばれたかどうかを記録するジョブ。
+    struct ProbeJob {
+        keys_asked: Arc<AtomicBool>,
+    }
+    impl FileJob for ProbeJob {
+        fn op_type(&self) -> usize {
+            file_op::COPY_ITEMS
+        }
+        fn execute(&self, _ctx: &JobContext) -> Result<(), AppError> {
+            Ok(())
+        }
+        fn resource_keys(&self) -> Vec<ResourceKey> {
+            self.keys_asked.store(true, Ordering::SeqCst);
+            vec![volume("B")]
+        }
+    }
+
+    let notifier = Arc::new(CapturingFileOperationNotifier::new());
+    let manager = JobManager::new(notifier.clone());
+    manager.set_parallel_transfers(true);
+
+    let gate = Arc::new(AtomicBool::new(false));
+    let entered = Arc::new(AtomicBool::new(false));
+    manager.submit(Box::new(SlowKeysJob {
+        gate: gate.clone(),
+        entered: entered.clone(),
+    }));
+    wait::until(
+        || entered.load(Ordering::SeqCst),
+        "ディスパッチャがキー解決に入ること",
+    );
+
+    // ディスパッチャが止まっている間に投入し、そのあとで旗を倒す。
+    let keys_asked = Arc::new(AtomicBool::new(false));
+    manager.submit(Box::new(ProbeJob {
+        keys_asked: keys_asked.clone(),
+    }));
+    manager.set_parallel_transfers(false);
+    gate.store(true, Ordering::SeqCst);
+
+    notifier.wait_for_completion_count(2);
+    assert!(
+        keys_asked.load(Ordering::SeqCst),
+        "オンのときに投入したジョブは、旗を倒した後に取り出されてもキーを解くべき"
+    );
+}
+
 /// 1 か所でも解決できなければジョブ全体が `All`（他の全てと競合）になる。
 /// 畳み込みを `conflicts` で書くと `All` は「既にある」に見えて捨てられ、解決できた側の
 /// キーだけを持つジョブとして並走する（2026-09-13 の実機検証で `subst` 宛先が実際にそうなった）。

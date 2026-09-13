@@ -773,13 +773,14 @@ type JobRegistry = Arc<std::sync::Mutex<HashMap<JobId, JobEntry>>>;
 pub struct JobManager {
     /// Exclusive レーンの投入口。**この送信端を持つのは `JobManager` だけ**——落ちたときに
     /// ディスパッチャが「もう投入は来ない」と知る手段がこれしか無い。
-    sender: Sender<(JobId, Box<dyn FileJob>)>,
+    sender: Sender<Submission>,
     // Drop 時にディスパッチャスレッドのライフタイムを管理するために保持する（値の読み取りは不要）
     _dispatcher_thread: Option<thread::JoinHandle<()>>,
-    /// Exclusive レーンで資源キーの交わらないジョブを並走させるか（#1475）。ディスパッチャと
-    /// 共有し、投入されたジョブが待ち行列へ入る瞬間に読む——切り替えは以後の投入から効き、
-    /// 待ち行列に入っているジョブと実行中のジョブには遡らない。
-    parallel_transfers: Arc<AtomicBool>,
+    /// Exclusive レーンで資源キーの交わらないジョブを並走させるか（#1475）。**`submit()` が
+    /// 投入の瞬間に読んで [`Submission`] へ同梱する**——切り替えは以後の投入から効き、投入済みの
+    /// ジョブには遡らない。ディスパッチャ側で読むと、前のジョブのキー解決でディスパッチャが
+    /// 止まっている間に投入した分が、切り替え後のモードで解かれる（PR#2072 レビュー P2）。
+    parallel_transfers: AtomicBool,
     cancellation_tokens: CancellationTokenStore,
     next_id: AtomicU64,
     registry: JobRegistry,
@@ -870,8 +871,6 @@ impl JobManager {
         let cancellation_tokens: CancellationTokenStore =
             Arc::new(std::sync::Mutex::new(HashMap::new()));
         let registry: JobRegistry = Arc::new(std::sync::Mutex::new(HashMap::new()));
-        let parallel_transfers = Arc::new(AtomicBool::new(false));
-
         let dispatcher = Dispatcher {
             submissions: receiver,
             done_rx,
@@ -880,7 +879,6 @@ impl JobManager {
             cancellation_tokens: cancellation_tokens.clone(),
             registry: registry.clone(),
             ui_delegate: ui_delegate.clone(),
-            parallel_transfers: parallel_transfers.clone(),
             queue: VecDeque::new(),
             running: Vec::new(),
         };
@@ -889,7 +887,7 @@ impl JobManager {
         Self {
             sender,
             _dispatcher_thread: Some(thread_handle),
-            parallel_transfers,
+            parallel_transfers: AtomicBool::new(false),
             cancellation_tokens,
             next_id: AtomicU64::new(1),
             registry,
@@ -1008,7 +1006,11 @@ impl JobManager {
 
         match lane {
             JobLane::Exclusive => {
-                let _ = self.sender.send((id, job));
+                let _ = self.sender.send(Submission {
+                    id,
+                    job,
+                    parallel: self.parallel_transfers(),
+                });
             }
             JobLane::Concurrent => {
                 let notifier = self.notifier.clone();
@@ -1771,6 +1773,14 @@ impl JobManager {
     }
 }
 
+/// Exclusive レーンへの投入 1 件。並列化の旗は**投入の瞬間の値**を同梱する。
+struct Submission {
+    id: JobId,
+    job: Box<dyn FileJob>,
+    /// 投入時点で並列化が選ばれていたか。ディスパッチャはこれだけを見てキーを解くかを決める。
+    parallel: bool,
+}
+
 /// Exclusive レーンで待っているジョブ 1 件。
 struct Pending {
     id: JobId,
@@ -1787,7 +1797,8 @@ struct Pending {
 /// **資源キーはここで解く**（[`FileJob::resource_keys`]）。ローカルパスの解決は Win32 を叩き、
 /// 割り当て済みネットワークドライブでは実 I/O を伴いうるので、UI スレッド（`submit`）ではなく
 /// このスレッドで行う。並列化がオフなら解かずに [`ResourceKey::All`] を与える——オフの利用者に
-/// Win32 の呼び出しもスレッドの並走も一切増やさない。
+/// Win32 の呼び出しもスレッドの並走も一切増やさない。**オンかオフかは投入の瞬間の値**
+/// （[`Submission::parallel`]）で決め、ここで設定を読み直さない。
 ///
 /// # 投入と完了は別のチャネル
 ///
@@ -1798,7 +1809,7 @@ struct Pending {
 /// `JobManager` だけが持ち、その切断＋待ち行列と実行中の両方が空、をこのスレッドの終了条件にする。
 struct Dispatcher {
     /// 投入口の受信端。切断＝`JobManager` が落ちた。
-    submissions: Receiver<(JobId, Box<dyn FileJob>)>,
+    submissions: Receiver<Submission>,
     /// 実行スレッドからの完了。保持していたキーを返す。
     done_rx: Receiver<JobId>,
     /// 実行スレッドへ配る完了の送信口。
@@ -1807,7 +1818,6 @@ struct Dispatcher {
     cancellation_tokens: CancellationTokenStore,
     registry: JobRegistry,
     ui_delegate: Arc<dyn JobUiDelegate>,
-    parallel_transfers: Arc<AtomicBool>,
     queue: VecDeque<Pending>,
     /// 実行中ジョブと、そのジョブが保持しているキー。
     running: Vec<(JobId, Vec<ResourceKey>)>,
@@ -1823,7 +1833,7 @@ impl Dispatcher {
         loop {
             select! {
                 recv(self.submissions) -> message => match message {
-                    Ok((id, job)) => self.enqueue(id, job),
+                    Ok(submission) => self.enqueue(submission),
                     Err(_) => {
                         submissions_closed = true;
                         // 切断したチャネルは `select!` で即座に選ばれ続けるので外す。
@@ -1846,8 +1856,9 @@ impl Dispatcher {
     }
 
     /// 投入されたジョブの資源キーを解いて待ち行列の末尾へ積む。
-    fn enqueue(&mut self, id: JobId, job: Box<dyn FileJob>) {
-        let keys = if self.parallel_transfers.load(Ordering::Relaxed) {
+    fn enqueue(&mut self, submission: Submission) {
+        let Submission { id, job, parallel } = submission;
+        let keys = if parallel {
             let keys = job.resource_keys();
             // 空集合は「何とも競合しない」になってしまう。宣言し忘れは安全側へ。
             if keys.is_empty() {
