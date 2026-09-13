@@ -505,6 +505,11 @@ pub struct FrozenDragSource {
     /// 出所項目が並んでいた一覧のロケーション（`selection_listing` の結果, #1319）。
     /// タグの同一性キーの導出に使う。`src_parent` と違って合成一覧でも値を持つ。
     pub src_listing: Option<crate::domain::virtual_path::VirtualPath>,
+    /// タグノードへのドロップ（#1770）が付ける先の同一性キー
+    /// （`TagController::drag_source_keys` の結果）。**キーそのものを持つ**——`sources` は
+    /// FS 境界形なので、遷移後にそこから導き直すとフラット ID のクラウドと接続型 FS で
+    /// 別のキーになる。
+    pub tag_keys: Vec<String>,
 }
 
 /// 1 ペインに装着中のフォルダー監視。監視先パスを保持し、同一パスへの再装着

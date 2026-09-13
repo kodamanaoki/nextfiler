@@ -35,7 +35,7 @@ use crate::presentation::windows::window_state::undo_controller::{
     CreateKind, JobHistoryContext, OperationRecord, PendingCreateFile, UndoController,
 };
 use crate::presentation::windows::window_state::{
-    NavigationController, RolesController, StatusUiController,
+    NavigationController, RolesController, StatusUiController, TagController,
 };
 use std::path::PathBuf;
 use windows::Win32::Foundation::HWND;
@@ -265,7 +265,7 @@ pub struct PinnedReorder {
     pub slot: usize,
 }
 
-/// ドロップの宛先が**何を意味するか**（#1730 の転送 / #1899 の並べ替え）。
+/// ドロップの宛先が**何を意味するか**（#1730 の転送 / #1899 の並べ替え / #1770 のタグ付与）。
 ///
 /// [`FileOperationController::resolve_drop_target`] の戻り値。可否カーソルと投入の 4 か所が
 /// この 1 つの値を通るので、意味を足しても**網羅マッチをコンパイラが強制する**——
@@ -275,6 +275,10 @@ enum ResolvedDrop {
     Transfer(VirtualPath, std::sync::Arc<dyn crate::domain::FileSystem>),
     /// ピン留めセクション内の並べ替え（#1899）。FS 操作を伴わない config の編集。
     PinnedReorder(PinnedReorder),
+    /// ツリーのタグノード（`tag://{id}`）へのドロップ＝落とした項目へそのタグを付与する
+    /// （#1770）。FS 操作を伴わない `tags.toml` の編集で、コピーでも移動でもないので修飾キーは
+    /// 見ない。可否カーソルは [`DropEffectKind::Link`]（Files と同じくリンクの絵）。
+    TagAssign(crate::domain::tag::TagId),
 }
 
 /// ホバーしたピンと行の上下半分から、並べ替えの挿入位置を決める（#1899）。
@@ -3326,6 +3330,14 @@ impl FileOperationController {
                 LayoutController::restore_focus(state);
                 return;
             }
+            // タグノードへのドロップ（#1770）。転送ではないので門番も修飾キーも通さず、
+            // 凍結ソース（`frozen` はここで消費済み）と同じ材料からキーを引く。
+            Some(ResolvedDrop::TagAssign(tag)) => {
+                let keys = Self::drag_tag_keys(state, frozen.as_ref());
+                TagController::assign_dropped(state, &tag, &keys);
+                LayoutController::restore_focus(state);
+                return;
+            }
             Some(ResolvedDrop::Transfer(dest, fs)) => (dest, fs),
             None => return,
         };
@@ -3650,6 +3662,7 @@ impl FileOperationController {
             contains_root: Self::selection_contains_root(state),
             src_parent: Self::selection_src_parent(state),
             src_listing: Some(Self::selection_listing(state)),
+            tag_keys: TagController::drag_source_keys(state),
         });
     }
 
@@ -3671,8 +3684,15 @@ impl FileOperationController {
     ) -> Option<DropEffectKind> {
         // **宛先の解決が先**（`handle_internal_drop` と同じ順）。ピン留めセクション内の
         // 並べ替え（#1899）は転送ではないので、ソースの導出も門番も通さずカーソルは move。
+        // タグノード（#1770）も転送ではなく、キーを 1 つでも導けるなら Link（リンクの絵）。
+        // 修飾キーは見ない——コピーでも移動でもないものに Ctrl / Shift の意味は無い。
         let (dest, dest_fs) = match Self::resolve_drop_target(state, target)? {
             ResolvedDrop::PinnedReorder(_) => return Some(DropEffectKind::Move),
+            ResolvedDrop::TagAssign(_) => {
+                let frozen = state.ui.frozen_drag_source.clone();
+                return (!Self::drag_tag_keys(state, frozen.as_ref()).is_empty())
+                    .then_some(DropEffectKind::Link);
+            }
             ResolvedDrop::Transfer(dest, fs) => (dest, fs),
         };
 
@@ -3776,8 +3796,14 @@ impl FileOperationController {
         }
         // ローカルピンのドラッグは `CF_HDROP` なのでこちらへ来る（#1899）。並べ替えかどうかは
         // ドラッグ開始点の武装で決まっており、`paths` の中身では決まらない。
+        // タグノード（#1770）は `paths` の全部がローカル物理パス＝キーを導けるので Link。
+        // 自インスタンス発のローカルファイルのドラッグも OLE なのでこちらへ来る。
         let (dest, dest_fs) = match Self::resolve_drop_target(state, target)? {
             ResolvedDrop::PinnedReorder(_) => return Some(DropEffectKind::Move),
+            ResolvedDrop::TagAssign(_) => {
+                return (!Self::external_tag_keys(paths).is_empty())
+                    .then_some(DropEffectKind::Link);
+            }
             ResolvedDrop::Transfer(dest, fs) => (dest, fs),
         };
         let target_dir = dest.fs_boundary_path();
@@ -3926,6 +3952,18 @@ impl FileOperationController {
                 Self::apply_pinned_reorder(state, reorder);
                 // 転送を投入する各分岐と同じくフォーカスを戻す。ここだけ省くと、OLE の
                 // モーダルから抜けた後のフォーカスが並べ替えのときだけ戻らない。
+                LayoutController::restore_focus(state);
+                return ExternalDropPlan::Handled(true);
+            }
+            // タグノードへのドロップ（#1770）。`true`（＝ `DROPEFFECT_COPY`）を返すので
+            // ドラッグ元のファイルは消えない。付与の成否（既に付いていた等）は問わない
+            // ——「引き受けた」の意味で、並べ替えが動かない位置でも `true` なのと同じ。
+            Some(ResolvedDrop::TagAssign(tag)) => {
+                let keys = Self::external_tag_keys(&paths);
+                if keys.is_empty() {
+                    return ExternalDropPlan::Handled(false);
+                }
+                TagController::assign_dropped(state, &tag, &keys);
                 LayoutController::restore_focus(state);
                 return ExternalDropPlan::Handled(true);
             }
@@ -4785,6 +4823,9 @@ impl FileOperationController {
     /// （[`ResolvedDrop::PinnedReorder`], #1899）。ここで返し分けるのは、判定の材料
     /// （掴んだのはピンか・落ちた先はどのピンの上下どちらか）が宛先の解決とまったく同じで、
     /// 4 か所に同じ前置ガードを配ると入口が増えたときに取り残されるため。
+    ///
+    /// ツリーのタグノード（`tag://{id}`）へのドロップも転送ではなく**タグの付与**
+    /// （[`ResolvedDrop::TagAssign`], #1770）。同じ理由で同じ場所が返し分ける。
     fn resolve_drop_target(
         state: &mut WindowState,
         target: DropDestination,
@@ -4823,6 +4864,18 @@ impl FileOperationController {
                 return None;
             }
             let vpath = state.ui.tree_view_state.item_map.get(&node)?.clone();
+            // 「タグ」セクションのタグノード（`tag://{id}`, #1318）は実体の宛先を持たず、
+            // ドロップは**そのタグの付与**を意味する（#1770）。見出し（`tag://`）は
+            // どのタグに付けるか決まらないので宛先にしない——読み取り専用の疑似 FS として
+            // `evaluate_drop` が弾く形にも落ちるが、判定を 2 系統に分けないためここで止める。
+            if let VirtualPath::TagQuery { id } = &vpath {
+                return Some(ResolvedDrop::TagAssign(crate::domain::tag::TagId::new(
+                    id.clone(),
+                )));
+            }
+            if crate::presentation::utils::is_tag_root(&vpath) {
+                return None;
+            }
             let active_idx = state.ui.pane_manager.active_pane_index();
             let dest_fs = state.ui.pane_manager.panes[active_idx]
                 .active_tab_mut()
@@ -4877,6 +4930,51 @@ impl FileOperationController {
             return Some(ResolvedDrop::Transfer(dest, dest_fs));
         }
         None
+    }
+
+    /// 内部 D&D（選択由来のソース）でタグを付ける先の**同一性キー**（#1770）。
+    ///
+    /// 凍結ソース（#902）があればそこに保持したキー、無ければフォーカス中の選択から
+    /// [`TagController::drag_source_keys`]。**転送の項目列（FS 境界形）からは導かない**
+    /// ——理由はそちらの doc。可否カーソルと投入が同じ関数を通る（#1252 と同じ規約）。
+    ///
+    /// `frozen` は呼び出し側が持つ凍結ソース。投入側は `take()` で既に取り出しているので、
+    /// ここで `state` から読み直すと凍結が無かったことになる。
+    fn drag_tag_keys(state: &WindowState, frozen: Option<&FrozenDragSource>) -> Vec<String> {
+        match frozen {
+            Some(f) => f.tag_keys.clone(),
+            None => TagController::drag_source_keys(state),
+        }
+    }
+
+    /// `CF_HDROP` のローカルパス群（外部ドロップ・自インスタンス発の OLE ドラッグ）が
+    /// タグを付ける先の同一性キー（#1770）。一覧を経由しないので、項目パス自身を
+    /// ロケーションとして読む（転送追従の外部ドロップと同じ `source_keys(None, …)`）。
+    fn external_tag_keys(paths: &[PathBuf]) -> Vec<String> {
+        crate::application::tag_follow::source_keys(
+            None,
+            paths.iter().map(|p| {
+                (
+                    p.as_path(),
+                    p.file_name().and_then(|n| n.to_str()).unwrap_or_default(),
+                )
+            }),
+        )
+        .into_values()
+        .collect()
+    }
+
+    /// その宛先へのドロップが**タグの付与**か（#1770）。
+    ///
+    /// 右ボタンドラッグのドロップ時メニュー（コピー / 移動 / ショートカット）を出す前に
+    /// `external_drop_target` が引く。付与にはその 3 択が無い——どれを選んでも付与になる
+    /// メニューを見せるより、出さずにそのまま付与するほうが素直。判定は投入と同じ
+    /// [`resolve_drop_target`](Self::resolve_drop_target) を通す。
+    pub fn drop_assigns_tag(state: &mut WindowState, target: DropDestination) -> bool {
+        matches!(
+            Self::resolve_drop_target(state, target),
+            Some(ResolvedDrop::TagAssign(_))
+        )
     }
 
     /// ドラッグ開始点で、掴んだノードがツリーのピンなら記録する（#1899）。ピンでなければ

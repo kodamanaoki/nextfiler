@@ -61,7 +61,8 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::DataExchange::RegisterClipboardFormatW;
 use windows::Win32::System::Memory::{GHND, GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows::Win32::System::Ole::{
-    DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_MOVE, DROPEFFECT_NONE, DoDragDrop, ReleaseStgMedium,
+    DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE, DROPEFFECT_NONE, DoDragDrop,
+    ReleaseStgMedium,
 };
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Shell::{
@@ -805,12 +806,29 @@ impl IDataObjectAsyncCapability_Impl for VirtualFileDataObject_Impl {
     }
 }
 
+/// 仮想ドラッグの `dwOKEffects`（[`run_virtual_file_drag`] の doc を参照）。move は書き込み可能な
+/// ソースだけ、link は常に。
+fn ok_effects(allow_move: bool) -> DROPEFFECT {
+    if allow_move {
+        DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK
+    } else {
+        DROPEFFECT_COPY | DROPEFFECT_LINK
+    }
+}
+
 /// 非ローカルソース（クラウド／アーカイブ）の選択エントリで `DoDragDrop` を起動する（モーダル）。
 ///
 /// `dwOKEffects` に move を含めるのは書き込み可能なソース（クラウド）だけ。これは内部ドロップ
 /// （`handle_internal_drop`）のクロス FS move を成立させ（OLE はターゲット効果を `dwOKEffects` で
 /// マスクするため COPY だけだと move が NONE になる）、かつ外部 move 後の元削除を可能にするため。
-/// 読み取り専用ソース（アーカイブ）は COPY 固定。
+/// 読み取り専用ソース（アーカイブ）は COPY に留める。
+///
+/// **link は常に含める**（#1770）。ツリーのタグノードへのドロップは `DROPEFFECT_LINK` で
+/// 答える（コピーでも移動でもないタグの付与）ので、ここに無いと OLE が NONE へマスクして
+/// **クラウド / アーカイブの項目だけタグノードで禁止カーソルになる**（実機で踏んだ。ローカルの
+/// `CF_HDROP` ドラッグは `drag_source.rs` が元から link を含めている）。link は元削除の判定
+/// （`sync_fallback_delete_targets` / `post_move_delete_if_needed`）で move に数えないので、
+/// 外部のドロップ先が link を選んでも出所は消えない。
 ///
 /// `main_hwnd` は `WindowState` を持つメインウィンドウ（非同期転送完了時の元削除要求の投函先）。
 /// `move_sources` は外部 move 完了時に削除する top-level（path, 表示名）。
@@ -850,13 +868,8 @@ pub fn run_virtual_file_drag(
     let data: IDataObject = obj.into();
     let source = crate::presentation::itemviews::drag_source::make_drop_source(right);
 
-    let ok_effects = if allow_move {
-        DROPEFFECT_COPY | DROPEFFECT_MOVE
-    } else {
-        DROPEFFECT_COPY
-    };
     let mut effect = DROPEFFECT_NONE;
-    let _ = unsafe { DoDragDrop(&data, &source, ok_effects, &mut effect) };
+    let _ = unsafe { DoDragDrop(&data, &source, ok_effects(allow_move), &mut effect) };
 
     // 非同期転送が採用されたら元削除は EndOperation が遅延実行する（転送中の読み取りと衝突させない）。
     if async_started.load(Ordering::SeqCst) {
@@ -2258,6 +2271,34 @@ mod tests {
             .expect("async capability");
         unsafe { async_obj.EndOperation(S_OK, None::<&IBindCtx>, reported) }.expect("end");
         window.drain_move_deletes().len()
+    }
+
+    /// 仮想ドラッグの `dwOKEffects` は **link を常に含む**（#1770）。ツリーのタグノードへの
+    /// ドロップは `DROPEFFECT_LINK` で答えるので、ここに無いと OLE が NONE へマスクし、
+    /// クラウド / アーカイブの項目だけタグノードで禁止カーソルになる（実機で踏んだ）。
+    /// move は書き込み可能なソースだけ（従来どおり）。
+    #[test]
+    fn virtual_drag_always_allows_link_and_moves_only_writable_sources() {
+        for (allow_move, why) in [(true, "クラウド"), (false, "アーカイブ")] {
+            let ok = ok_effects(allow_move);
+            assert_ne!(ok & DROPEFFECT_LINK, DROPEFFECT_NONE, "link を許す: {why}");
+            assert_ne!(ok & DROPEFFECT_COPY, DROPEFFECT_NONE, "copy を許す: {why}");
+            assert_eq!(
+                (ok & DROPEFFECT_MOVE) != DROPEFFECT_NONE,
+                allow_move,
+                "move は書き込み可能なときだけ: {why}"
+            );
+        }
+        // link は元削除の判定で move に数えない（外部が link を選んでも出所は消えない）。
+        assert!(
+            sync_fallback_delete_targets(
+                true,
+                DROPEFFECT_LINK.0,
+                &EntrySet::ready(Vec::new()),
+                &[]
+            )
+            .is_empty()
+        );
     }
 
     #[test]
