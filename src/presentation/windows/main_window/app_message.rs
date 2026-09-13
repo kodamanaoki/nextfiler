@@ -697,6 +697,8 @@ pub enum ModalDialogKind {
         /// `None` で、そのときダイアログに名前欄は出ない。押した時点で確定させる理由は
         /// `initial` と同じ。
         rename_from: Option<String>,
+        /// 転送追従の出所キー表。投函時に確定させて連れていく（#2069）。
+        tag_keys: crate::application::tag_follow::TagSourceKeys,
     },
     /// 単一項目の改名（ダイアログの投函は #1942）。
     ///
@@ -724,6 +726,8 @@ pub enum ModalDialogKind {
         /// ダイアログに並べる表示名（`sources` と同じ並び）。
         names: Vec<String>,
         permanent: bool,
+        /// 転送追従の出所キー表。投函時に確定させて連れていく（#2069）。
+        tag_keys: crate::application::tag_follow::TagSourceKeys,
     },
     /// 登録フォルダーの一覧（移動先として開く。ダイアログの投函は #1942）。
     ///
@@ -739,6 +743,8 @@ pub enum ModalDialogKind {
         active_fs: std::sync::Arc<dyn crate::domain::FileSystem>,
         /// `(FS 境界形のパス, 表示名)`。表示名は進捗ダイアログに実名を出すため（#467）。
         items: Vec<(std::path::PathBuf, String)>,
+        /// 転送追従の出所キー表。投函時に確定させて連れていく（#2069）。
+        tag_keys: crate::application::tag_follow::TagSourceKeys,
     },
     /// 暗号化書庫の鍵の入力（#1397, ダイアログの投函は #1942）。
     ///

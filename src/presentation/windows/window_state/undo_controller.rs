@@ -3081,6 +3081,7 @@ mod tests {
                     vec!["a.txt".to_string()],
                     &fs,
                 ),
+                Default::default(),
                 HWND(std::ptr::null_mut()),
                 permanent,
             );

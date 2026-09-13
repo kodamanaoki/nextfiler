@@ -67,8 +67,8 @@ pub struct PendingMoveIntoNewDir {
     pub dest_fs: Arc<dyn crate::domain::FileSystem>,
     /// move の Undo 戻し先（FS 境界形）。一意に定められないなら `None`。
     pub undo_src_dir: Option<std::path::PathBuf>,
-    /// 出所項目が並んでいた一覧のロケーション（タグ追従 #1319 の同一性キー用）。
-    pub src_listing: crate::domain::virtual_path::VirtualPath,
+    /// 出所キーの表（境界形へ落とす前に確定, #2069）。
+    pub tag_keys: crate::application::tag_follow::TagSourceKeys,
 }
 
 /// 新規フォルダー作成に続けて行う進入（#1483）1 件分の材料。
@@ -502,9 +502,9 @@ pub struct FrozenDragSource {
     /// move の Undo 戻し先（`selection_src_parent` の結果）。`None` は戻し先を一意に定められない
     /// （合成一覧＝項目ごとに親が違う）ことを表し、その move は非可逆として記録される。
     pub src_parent: Option<std::path::PathBuf>,
-    /// 出所項目が並んでいた一覧のロケーション（`selection_listing` の結果, #1319）。
-    /// タグの同一性キーの導出に使う。`src_parent` と違って合成一覧でも値を持つ。
-    pub src_listing: Option<crate::domain::virtual_path::VirtualPath>,
+    /// 転送追従（#1319）の出所キーの表（`selection_transfer_sources_with_tag_keys` の結果,
+    /// #2069）。`tag_keys` はタグノードへのドロップ付与用（#1770）で別物。
+    pub transfer_tag_keys: crate::application::tag_follow::TagSourceKeys,
     /// タグノードへのドロップ（#1770）が付ける先の同一性キー
     /// （`TagController::drag_source_keys` の結果）。**キーそのものを持つ**——`sources` は
     /// FS 境界形なので、遷移後にそこから導き直すとフラット ID のクラウドと接続型 FS で

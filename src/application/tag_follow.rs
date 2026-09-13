@@ -115,11 +115,15 @@ pub fn revert_all(store: &TagManager, changes: &[TagKeyChange]) -> bool {
         .fold(false, |acc, c| c.revert().apply(store) | acc)
 }
 
+/// 出所の FS 境界パス → その項目の同一性キー（#2069）。境界形へ落とす**前**の値から組む。
+pub type TagSourceKeys = HashMap<PathBuf, String>;
+
 /// 投入時に組み、完了時に実績と突き合わせて適用する追従計画（#1319）。
 ///
-/// 出所側のキーは**投入時にしか導けない**（一覧のカレントを見ないと `sftp://host/...` の
-/// ような正規 URL を組めず、完了通知が返す FS 境界パスからは復元できない）。宛先側は逆に
-/// **完了時にしか確定しない**。両端の材料が別の時点にあるので、計画という形で橋渡しする。
+/// 出所側のキーは**投入時に、境界形へ落とす前の値から**しか導けない（一覧のカレントを見ないと
+/// `sftp://host/...` のような正規 URL を組めず、完了通知が返す FS 境界パスからは復元できない）。
+/// 宛先側は逆に**完了時にしか確定しない**。両端の材料が別の時点にあるので、計画という形で
+/// 橋渡しする。
 #[derive(Debug, Clone)]
 pub enum TagFollowPlan {
     /// コピー / 移動。実績の `(出所, 宛先)` 対から宛先キーを組む。
@@ -162,21 +166,18 @@ impl TagFollowPlan {
     /// 出所キーも配置（`rel_dir`）もここでしか導かない。呼び出し側に組み立てさせると、
     /// 同じ材料から 2 度導く形になって片方だけ更新し忘れる（#1645 で実際に踏んだ）。
     ///
-    /// `src_listing` は出所項目が並んでいた一覧のロケーション。`None` の意味は
-    /// [`source_keys`] を参照。
+    /// `tag_keys` は境界形へ落とす前に確定した表（`TagController::transfer_tag_keys`）。
+    /// 境界パスから導き直してはいけない（#2069）。
     pub fn from_transfer_sources(
         is_move: bool,
         sources: &[crate::domain::file_system::TransferSource],
         dest_dir: VirtualPath,
-        src_listing: Option<&VirtualPath>,
+        tag_keys: TagSourceKeys,
     ) -> Self {
         Self::Transfer {
             is_move,
             dest_dir,
-            sources: source_keys(
-                src_listing,
-                sources.iter().map(|s| (s.path.as_path(), s.name.as_str())),
-            ),
+            sources: tag_keys,
             rel_dirs: sources
                 .iter()
                 .filter(|s| !s.rel_dir.is_empty())
@@ -379,6 +380,12 @@ fn forget_subtree(store: &TagManager, keys: &[String], target: &str) -> Vec<TagK
 }
 
 /// 出所の項目列から「FS 境界パス → 同一性キー」の表を組む（#1319）。
+///
+/// 使えるのは**行の値が境界形へ落ちていない一覧**（書庫からの取り出し・複製・単一/一括
+/// リネーム）と、`None`＝外部ローカルパス（外部ドロップ・`CF_HDROP`・完了一覧からの再試行）
+/// だけ。**境界形へ落とす経路**（`selection_transfer_sources` を通る転送 / 削除、ツリー由来の
+/// クリップボード・登録フォルダー転送）はここを使わず `TagController::transfer_tag_keys` を
+/// 使う——落とした値からは戻せない（#2069）。
 ///
 /// `entries` は `(FS 境界パス, 表示名)`。**ジョブへ渡すのと同じ項目列**から組むこと——
 /// 一覧の `FileItem` を別途引き直すと、同じ材料から 2 度導く形になり片方だけ古くなる（#1645）。

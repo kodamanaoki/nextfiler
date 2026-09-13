@@ -38,7 +38,7 @@ use crate::domain::file_system::FileItem;
 use crate::domain::tag::{Tag, TagId, TagStore};
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::components::toast_notification::ToastOptions;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{
     MB_ICONWARNING, MB_YESNO, MESSAGEBOX_RESULT, MessageBoxW,
@@ -183,6 +183,74 @@ impl TagController {
             .into_iter()
             .map(|t| t.key)
             .collect()
+    }
+
+    /// 転送 / 削除の項目列に添える「転送へ渡すパス → 同一性キー」の表（#2069）。
+    ///
+    /// `entries` は `(一覧の行の値＝境界形へ落とす前のパス, 表示名, 転送へ渡すパス)`。キーは
+    /// 1 つめと 2 つめから、表の鍵は 3 つめから作る。規則は [`drag_source_keys`](Self::drag_source_keys)
+    /// と同じ 2 分岐——ツリーは選択ノードの `VirtualPath` から `location_identity_key`、一覧は
+    /// `identity_key_of(current, name, 行の値)`（`item_identity_key` と同じ）。**転送の項目列
+    /// （`TransferSource::path`）から導き直してはいけない**——あちらは FS 境界形で、横断集約一覧の
+    /// 接続型 FS の行は `/home/alice/a.txt`、ツリーの Google Drive / Box ノードは末尾 ID だけになり、
+    /// `file:///…` という誰も指さないキーへ流れる（#1770 の D&D 付与を直したときに見つけた既存欠陥）。
+    ///
+    /// タグを使っていない利用者（ストアが無い / 空）には導出コストを掛けず空の表を返す。導けない
+    /// 項目（セクション見出しの配下など）は落ちる。
+    ///
+    /// # 同じ境界パスで別のキーになる項目は追従しない
+    ///
+    /// 表の鍵は境界パスで、完了実績（`TransferUndoInfo::items` / `deleted_paths`）も FS を
+    /// 持たない境界パスで返るため、横断集約一覧で**別の接続先の同じパス**（`sftp://host-a/home/a.txt`
+    /// と `sftp://host-b/home/a.txt` はどちらも `/home/a.txt`）を同時に選ぶと、実績からどちらの
+    /// 項目かを区別できない。片方の表を残すと、移動ではその項目のタグが**両方の宛先へ**付き、
+    /// 恒久削除ではもう片方の付与が残る。取り違えるくらいなら追従しない——衝突した境界パスは
+    /// **両方とも表から落とし**、付与は旧キーに残る（実体が動いた後は「見つからない付与の掃除」で
+    /// 落ちる）。実績が項目を区別できる識別子を運ぶようになるまでの倒し方（PR#2071 レビュー）。
+    pub fn transfer_tag_keys<'a>(
+        state: &WindowState,
+        entries: impl IntoIterator<Item = (&'a Path, &'a str, PathBuf)>,
+    ) -> crate::application::tag_follow::TagSourceKeys {
+        if !state.ui.tags.store().is_some_and(|s| !s.is_empty()) {
+            return Default::default();
+        }
+        let mut table = crate::application::tag_follow::TagSourceKeys::default();
+        let mut ambiguous: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+        for (item_path, name, transfer_path) in entries {
+            let Some(key) = Self::selection_item_key(state, name, item_path) else {
+                continue;
+            };
+            match table.get(&transfer_path) {
+                Some(existing) if *existing != key => {
+                    log::warn!(
+                        "タグ追従: 境界パス {} に別のキー（{} / {}）が重なるので追従しない",
+                        transfer_path.display(),
+                        existing,
+                        key
+                    );
+                    ambiguous.insert(transfer_path);
+                }
+                _ => {
+                    table.insert(transfer_path, key);
+                }
+            }
+        }
+        for path in &ambiguous {
+            table.remove(path);
+        }
+        table
+    }
+
+    /// 選択項目 1 件の同一性キー。ツリーは選択ノードの `VirtualPath`（選択は 1 件なので引数は
+    /// 見ない）、一覧はカレントと行の値から。
+    fn selection_item_key(state: &WindowState, name: &str, item_path: &Path) -> Option<String> {
+        if state.ui.layout_state.last_focused_pane == super::FocusedPane::TreeView {
+            return super::TreeController::get_tree_selected_vpath(state)
+                .and_then(|vp| crate::application::navigator::location_identity_key(&vp));
+        }
+        let idx = state.ui.pane_manager.active_pane_index();
+        let current = state.ui.pane_manager.panes[idx].get_current_path();
+        crate::application::navigator::identity_key_of(current, name, item_path)
     }
 
     /// ツリーのタグノードへ D&D された項目へ、そのタグを付与する（#1770）。

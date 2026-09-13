@@ -4665,7 +4665,7 @@ mod tests {
                     fs.clone(),
                     w,
                     None,
-                    None,
+                    Default::default(),
                     PasteFollowUp {
                         declare_move: None,
                         temp_dir: Some(temp_dir.clone()),
@@ -4767,7 +4767,7 @@ mod tests {
                 fs.clone(),
                 w,
                 None,
-                None,
+                Default::default(),
                 policy,
                 PasteFollowUp::default(),
             )
