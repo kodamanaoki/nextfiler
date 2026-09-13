@@ -5,7 +5,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::w;
 
-use crate::domain::config::{AppConfig as Config, DEFAULT_SLIDESHOW_INTERVAL_SECS};
+use crate::domain::config::{
+    AppConfig as Config, DEFAULT_SLIDESHOW_INTERVAL_SECS, MAX_SLIDESHOW_INTERVAL_SECS,
+    MIN_SLIDESHOW_INTERVAL_SECS,
+};
 use crate::presentation::dialogs::control_builder::ControlBuilder;
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 use crate::presentation::dialogs::settings_dialog::category::executable_prefix::read_edit;
@@ -27,8 +30,9 @@ pub const ID_CHECK_TOOLBAR: i32 = 410;
 pub const ID_CHECK_STATUS_BAR: i32 = 411;
 pub const ID_CHECK_ALTERNATING_ROWS: i32 = 412;
 pub const ID_CHECK_AUTO_FIT_COLUMNS: i32 = 413;
-pub const ID_LABEL_PREVIEW_SLIDESHOW_INTERVAL: i32 = 415;
-pub const ID_EDIT_PREVIEW_SLIDESHOW_INTERVAL: i32 = 416;
+// スライドショーの間隔（#2015）は上の空き番から 2 つ使う。
+pub const ID_LABEL_PREVIEW_SLIDESHOW_INTERVAL: i32 = 403;
+pub const ID_EDIT_PREVIEW_SLIDESHOW_INTERVAL: i32 = 404;
 
 // 行の矩形（96dpi 換算・`(x, y, width, height)`）。**`create` と `reposition` はこの表だけを
 // 見る。** 座標を両方へ書いていたため、#1505 で 2 行足したときに `reposition` 側が旧座標のまま
@@ -538,7 +542,10 @@ impl SettingsPanel for DisplayPanel {
             config,
             Self::is_checked(self.preview_advance_across_folders),
         );
-        write_preview_slideshow_interval(config, read_number(self.preview_slideshow_interval));
+        write_preview_slideshow_interval(
+            config,
+            clamp_slideshow_interval(read_number(self.preview_slideshow_interval)),
+        );
     }
 
     fn reposition(&self, dpi: u32) {
@@ -629,6 +636,19 @@ fn write_preview_slideshow_interval(config: &mut Config, value: Option<i64>) {
         .preview
         .get_or_insert_with(Default::default)
         .slideshow_interval_secs = value;
+}
+
+/// 保存値と実際に効く値を揃えるため、書き出し側でもクランプする
+/// （[`AppConfig::preview_slideshow_interval_secs`](Config::preview_slideshow_interval_secs) と
+/// 同じ範囲）。手で書いた config を守るために読み出し側のクランプも残す。書き出し側を欠くと、
+/// `99999` と打って保存した利用者には次に開いた欄にも `99999` が見え続け、実際は 3600 秒で
+/// 動いていることが分からない（`panel_editor::clamp_threshold` と同じ理由・同じ形）。
+///
+/// `write_to_config` の外へ出してあるのは、`write_to_config` が HWND を要求してテストから
+/// 呼べないため（中に置くとテスト側で丸め方を書き写すことになり、実装のクランプを外しても
+/// 緑を出し続ける）。
+fn clamp_slideshow_interval(typed: Option<i64>) -> Option<i64> {
+    typed.map(|secs| secs.clamp(MIN_SLIDESHOW_INTERVAL_SECS, MAX_SLIDESHOW_INTERVAL_SECS))
 }
 
 /// 数値入力欄を読む。空欄は `None`（既定のまま）、数値として読めない入力も `None` に倒す。
@@ -977,6 +997,29 @@ mod tests {
         write_preview_advance_across_folders(&mut config, true);
 
         assert!(config.preview_advance_across_folders());
+    }
+
+    /// #2015: 書き出し側のクランプ。空欄は既定のまま、範囲外は読み出し側と同じ 1〜3600 へ。
+    /// **実装のクランプを外すと落ちる**（`Some(99_999)` がそのまま返る）。
+    #[test]
+    fn the_slideshow_interval_is_clamped_on_write() {
+        assert_eq!(clamp_slideshow_interval(None), None, "空欄は既定のまま");
+        assert_eq!(clamp_slideshow_interval(Some(5)), Some(5));
+        assert_eq!(
+            clamp_slideshow_interval(Some(0)),
+            Some(MIN_SLIDESHOW_INTERVAL_SECS),
+            "0 は下限へ"
+        );
+        assert_eq!(
+            clamp_slideshow_interval(Some(-3)),
+            Some(MIN_SLIDESHOW_INTERVAL_SECS),
+            "負数は下限へ"
+        );
+        assert_eq!(
+            clamp_slideshow_interval(Some(99_999)),
+            Some(MAX_SLIDESHOW_INTERVAL_SECS),
+            "上限超えは上限へ（保存値と効く値を揃える）"
+        );
     }
 
     /// #2015: 空欄は `None`（既定へ倒す）、数値は書いたとおり書き出す。どちらも
