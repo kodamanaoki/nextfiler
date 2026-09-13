@@ -315,12 +315,19 @@ pub struct JobContext<'a> {
 | --- | --- |
 | `items` | **復元の材料**（捕捉した `(元パス, ごみ箱内パス)`） |
 | `deleted_paths` | **消えたものの同一性**（材料を持たない FS でも埋まる） |
+| `deleted_src_fs` | `deleted_paths` の各項目の**出所 FS**（同順・同数。#2073） |
 | `changed_any` | **実体が 1 件以上動いたか**（同一性を名指しできない実変更でも真。復元も使う） |
 | `clean` | **出所 FS が 1 つか**（削除では取りこぼしを表さない） |
 
 **「消えたか」を `items` の件数で測ってはいけない。** 材料を持たない削除が 2 種類ある——恒久
 削除はごみ箱内パスがそもそも生まれず、捕捉非対応の FS（クラウド等）は削除に成功しても
 `delete_items` が `Ok(Vec::new())` を返す。件数で見ると、どちらも「何も起きなかった」と読める。
+
+**`deleted_src_fs` は `deleted_paths` を FS 跨ぎで区別するための列**（#2073）。境界パスは FS を
+持たないので、横断集約一覧から別の接続先の同じパス（`/home/a.txt`）を同時に消すと、パスだけでは
+どちらが消えたか言えない。ジョブは出所 FS ごとに束ねて削除しているので、そのグループの FS を
+`deleted_paths.extend` と同じ場所で同数だけ伸ばす。読むのはタグ追従（`TagFollowPlan::Forget`）
+だけで、履歴は複数 FS の削除を `Opaque` に倒す。
 
 **`deleted_paths` と `changed_any` を兼ねてもいけない。** `deleted_paths` は消費者（履歴の
 絞り込み・タグ追従）が「この項目に触ってよい」と読む枠なので**控えめ**でなければならない
@@ -404,6 +411,12 @@ Undo/Redo サブシステム全体の設計は [Undo / Redo サブシステム](
   → `notify_complete` → `CompletePayload.transfer_undo`（`TransferUndoInfo { items, clean }`）として
   UI まで運ぶ。UI（`UndoController`）が同一 FS・ごみ箱能力ありなら `OperationRecord::Copy/Move` を、
   そうでなければ `Opaque` を履歴へ積む。
+- **`items` の各項目の出所 FS を `item_src_fs` に同順・同数で添える**（#2073）。`items` の出所側は
+  FS を持たない境界パスなので、横断集約一覧で別の接続先の同じパスを同時に運ぶと、宛先の対から
+  どちらの項目かを区別できない。`TransferUndoAccumulator::add_native` / `add_streaming` は
+  グループの出所 FS を受け取り、`items.push` と同じ場所で `item_src_fs` を伸ばす（複製ジョブも
+  同じ列を埋める）。読むのはタグ追従（`TagFollowPlan::Transfer`）だけ——Undo 基盤は複数 FS の
+  転送を `Opaque` に倒すので、`items` の突き合わせは単一 FS＝境界パスが一意のときしか走らない。
 - ストリーミング経路は `cross_fs_copy_items` の `ItemOutcome` から、ネイティブ経路は
   `WritableFileSystem::copy_items` / `move_items` が返す `Vec<TransferDest>` から宛先を得る。ローカル FS は
   `ProgressSink` が `PostCopyItem` / `PostMoveItem` の `psinewlycreated`（実宛先）を捕捉し、事前存在
