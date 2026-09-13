@@ -90,6 +90,10 @@ impl PreviewController {
         if now_on {
             Self::ensure_host(state, window);
         } else {
+            // スライドショー（#2015）は**閉じたその場で**止める。次の tick に任せると、間隔が
+            // 長いときに閉じて開き直しただけで元のタイマーが生きたまま勝手に再開する（右クリックの
+            // チェックも走行中のまま）。閉じたのは利用者自身なので無言。
+            super::SlideshowController::stop(state, super::StopReason::Silent);
             Self::cancel_in_flight(state);
             // 生成中に閉じるとジョブは捨てられ、ホストには「読み込み中」が残ったままになる。
             // 閉じているあいだ「何を出しているか」は主張できないので同一性も落とす（#1569）。
@@ -523,6 +527,11 @@ impl PreviewController {
         if state.ui.layout_state.preview_in_flight == Some(payload.job_id) {
             state.ui.layout_state.preview_in_flight = None;
         }
+        // **内容が実際に映った時点**からスライドショーの間隔を数え直す（#2015）。`update_for_selection`
+        // の合流点で張り直した時点ではまだ「読み込み中」で、クラウドや大きい画像では生成に間隔以上
+        // かかる。ここで張り直さないと、内容が一度も映らないまま次の tick が旧ジョブを捨てて次へ
+        // 進み、「読み込み中」だけを見せながらファイルを飛ばし続ける（tick 側でも生成中は送らない）。
+        super::SlideshowController::on_preview_changed(state);
         // テキストだけは別扱いにする。復号元のバイト列を憶えておき、文字コードの指定（#1361）で
         // 読み直さずに復号し直せるようにするため。
         if let PreviewResult::Text(text) = payload.result {

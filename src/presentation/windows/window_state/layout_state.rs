@@ -93,6 +93,13 @@ pub struct PendingAdvance {
     pub view_id: crate::application::roles_updater::ViewId,
     /// どちら向きの送りだったか。隣を選ぶ向きと、着いた先での着地点の両方を決める。
     pub dir: super::AdvanceDirection,
+    /// 誰が起こした送りか（#2015）。スライドショーの tick が起こした越境は、スライドショーを
+    /// 止めた時点で**まだ待っている列挙ごと**捨てる（[`SlideshowController::stop`]）。捨てないと、
+    /// 親の列挙中に利用者が止めたのに、届いた結果が「停止しました」の後で隣のフォルダーへ連れて
+    /// 行く。利用者が手で起こした越境はスライドショーの停止と無関係なので残す。
+    ///
+    /// [`SlideshowController::stop`]: super::SlideshowController::stop
+    pub origin: super::AdvanceOrigin,
     /// 列挙を投げた親フォルダー。**照合キーであり、行き先を組む基点でもある。**
     ///
     /// `view_id` はタブごとに 1 度採番されるだけで**移動しても変わらない**ので、「同じタブか」

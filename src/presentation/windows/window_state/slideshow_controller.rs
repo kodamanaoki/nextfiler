@@ -23,8 +23,18 @@
 //! ぶつかってトーストが出る——間隔ごとにトーストが積み上がる。3 つの出口すべてに止める処理を
 //! 個別に書くと 1 つ書き忘れるだけで再発するので、`report_no_more` という 1 本の出口へ畳んで
 //! そこでだけ止める。
+//!
+//! ## tick は「送りがまだ進行中」なら送らない
+//!
+//! `SetTimer` は周期で鳴り続けるが、1 回の送りは同期に終わらない——プレビューの生成
+//! （`preview_in_flight`）、越境の親の列挙（`preview_advance`）、越境先の一覧の着地
+//! （`pending_advance_landing`）はどれも非同期で、遅い FS では間隔より長くかかる。進行中に
+//! 重ねて送ると、生成中のジョブを捨てて「読み込み中」のまま次へ飛ぶ／同じ隣への列挙を投げ直して
+//! 先行するナビゲーションを取り消す、という形で壊れる。tick は進行中なら**何もしないで帰り**、
+//! 終わった側（`handle_preview_ready` と `update_for_selection` の合流点）がタイマーを張り直して
+//! 間隔を数え直す。
 
-use super::{PreviewAdvanceController, PreviewController, WindowState};
+use super::{AdvanceOrigin, PreviewAdvanceController, PreviewController, WindowState};
 use crate::application::roles_updater::ViewId;
 use crate::presentation::constants::timer::SLIDESHOW_TIMER_ID;
 
@@ -109,6 +119,20 @@ impl SlideshowController {
             return false;
         }
         Self::kill_timer(state);
+        // この走行の tick が起こした越境の待ち（親の列挙中）は、走行ごと捨てる。残すと、届いた
+        // 結果が「停止しました」の後で隣のフォルダーへ連れて行く。利用者が手で起こした越境は
+        // この停止と無関係なので残す（`PendingAdvance::origin`）。既にナビゲーションを投げた後
+        // （着地待ち）は移動そのものが確定しているので触らない——着地点をここで消しても
+        // 「隣へ移ったのにカーソルが `..`」になるだけで、移らなかったことにはならない。
+        if state
+            .ui
+            .layout_state
+            .preview_advance
+            .as_ref()
+            .is_some_and(|pending| pending.origin == AdvanceOrigin::Slideshow)
+        {
+            state.ui.layout_state.preview_advance = None;
+        }
 
         let message = match reason {
             StopReason::User => Some(crate::fl!("toast-preview-slideshow-stopped")),
@@ -143,15 +167,39 @@ impl SlideshowController {
             return;
         }
 
+        // 前の送りがまだ進行中（生成中・越境の列挙中・着地待ち）なら重ねない（モジュール doc）。
+        // タイマーは周期で鳴り続けるので、次の tick か、終わった側の張り直しで続く。
+        if Self::advance_in_progress(state, pane_index) {
+            return;
+        }
+
         // 端なら `advance` 側が `PreviewAdvanceController::report_no_more` 経由で止める。
-        PreviewAdvanceController::advance(
+        PreviewAdvanceController::advance_from(
             state,
             crate::presentation::windows::window_state::AdvanceDirection::Next,
+            AdvanceOrigin::Slideshow,
         );
     }
 
-    /// [`PreviewController::update_for_selection`] の合流点から呼ぶ。走行中ならタイマーを
-    /// 打ち直し、「出すものが変わった」時点から間隔を数え直す。
+    /// 前の送りがまだ終わっていないか。
+    ///
+    /// 3 つのどれかが立っている間は「いま映しているもの」が確定していない: プレビューの生成待ち
+    /// （`preview_in_flight`）／越境の親の列挙待ち（`preview_advance`）／越境先の一覧の着地待ち
+    /// （`pending_advance_landing`。`on_siblings_ready` がナビゲーションを投げてから最初の一覧が
+    /// 確定するまで、現在地も一覧も旧フォルダーの末尾のままなので、ここで送ると新しい越境を
+    /// 投げ直して先行するナビゲーションを取り消す）。
+    fn advance_in_progress(state: &WindowState, pane_index: usize) -> bool {
+        state.ui.layout_state.preview_in_flight.is_some()
+            || state.ui.layout_state.preview_advance.is_some()
+            || state.ui.pane_manager.panes[pane_index]
+                .active_tab()
+                .pending_advance_landing
+                .is_some()
+    }
+
+    /// [`PreviewController::update_for_selection`] の合流点と、内容が実際に映った
+    /// `PreviewController::handle_preview_ready` から呼ぶ。走行中ならタイマーを打ち直し、
+    /// その時点から間隔を数え直す。
     pub fn on_preview_changed(state: &mut WindowState) {
         if Self::is_running(state) {
             Self::arm_timer(state);
@@ -343,6 +391,143 @@ mod tests {
             "別タブへ移っていたら走行を終えること"
         );
         assert_eq!(focused_index(&state), Some(0), "カーソルは動かないこと");
+    }
+
+    /// プレビューを閉じたら**その場で**止まること（次の tick を待たない）。
+    ///
+    /// **`PreviewController::toggle` の OFF 分岐から `stop` を呼ばないと落ちる**——閉じても
+    /// `slideshow` が `Some` のまま残り、間隔が長いときに開き直しただけで元のタイマーが生きた
+    /// まま勝手に再開する（PR#2077 レビュー P2）。
+    #[test]
+    fn closing_the_preview_stops_the_run_immediately() {
+        let mut state = state_with_items(
+            vec![mk_item("first.txt"), mk_item("second.txt")],
+            "first.txt",
+        );
+        SlideshowController::toggle(&mut state);
+        assert!(state.ui.layout_state.slideshow.is_some());
+
+        PreviewController::toggle(&mut state, windows::Win32::Foundation::HWND::default());
+
+        assert!(
+            state.ui.layout_state.slideshow.is_none(),
+            "閉じた時点で走行が消えること（tick を待たない）"
+        );
+    }
+
+    /// プレビューの生成がまだ終わっていない間の tick は送らないこと。
+    ///
+    /// **`advance_in_progress` の `preview_in_flight` を外すと落ちる**——遅い FS では内容が
+    /// 一度も映らないまま次の tick が旧ジョブを捨て、「読み込み中」だけを見せてファイルを
+    /// 飛ばし続ける（PR#2077 レビュー P2）。
+    #[test]
+    fn a_tick_while_the_preview_is_still_loading_does_not_advance() {
+        let mut state = state_with_items(
+            vec![mk_item("first.txt"), mk_item("second.txt")],
+            "first.txt",
+        );
+        SlideshowController::toggle(&mut state);
+        state.ui.layout_state.preview_in_flight =
+            Some(crate::application::job_manager::JobId::from_raw(41));
+
+        SlideshowController::on_tick(&mut state);
+
+        assert_eq!(focused_index(&state), Some(0), "生成中は送らないこと");
+        assert!(
+            state.ui.layout_state.slideshow.is_some(),
+            "走行は続いていること（止めるのではなく待つ）"
+        );
+    }
+
+    /// 越境の親の列挙を待っている間の tick は送らないこと。
+    ///
+    /// **`advance_in_progress` の `preview_advance` を外すと落ちる**。
+    #[test]
+    fn a_tick_while_a_crossing_is_pending_does_not_advance() {
+        let mut state = state_with_items(
+            vec![mk_item("first.txt"), mk_item("second.txt")],
+            "first.txt",
+        );
+        SlideshowController::toggle(&mut state);
+        state.ui.layout_state.preview_advance =
+            Some(pending_crossing(&state, AdvanceOrigin::Slideshow));
+
+        SlideshowController::on_tick(&mut state);
+
+        assert_eq!(focused_index(&state), Some(0), "列挙待ちの間は送らないこと");
+        assert!(state.ui.layout_state.slideshow.is_some());
+    }
+
+    /// 越境先の一覧の着地を待っている間の tick は送らないこと。
+    ///
+    /// **`advance_in_progress` の `pending_advance_landing` を外すと落ちる**——ナビゲーションを
+    /// 投げてから最初の一覧が確定するまで現在地も一覧も旧フォルダーの末尾のままなので、ここで
+    /// 送ると同じ隣への越境を投げ直して先行するナビゲーションを取り消す（PR#2077 レビュー P2）。
+    #[test]
+    fn a_tick_while_landing_in_the_next_folder_does_not_advance() {
+        let mut state = state_with_items(
+            vec![mk_item("first.txt"), mk_item("second.txt")],
+            "first.txt",
+        );
+        SlideshowController::toggle(&mut state);
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .pending_advance_landing = Some(super::super::tab::PendingAdvanceLanding {
+            job: crate::application::job_manager::JobId::from_raw(42),
+            landing: super::super::AdvanceLanding::FirstFile,
+        });
+
+        SlideshowController::on_tick(&mut state);
+
+        assert_eq!(focused_index(&state), Some(0), "着地待ちの間は送らないこと");
+        assert!(state.ui.layout_state.slideshow.is_some());
+    }
+
+    /// 止めたとき、この走行の tick が起こした越境の待ちは捨て、利用者が手で起こした越境の待ちは
+    /// 残すこと。
+    ///
+    /// **`stop` の `preview_advance` の掃除を外すと前半が落ちる**——親の列挙中に止めたのに、
+    /// 届いた結果が「停止しました」の後で隣のフォルダーへ連れて行く。**出所を見ずに無条件で
+    /// 捨てると後半が落ちる**（PR#2077 レビュー P2）。
+    #[test]
+    fn stopping_drops_the_crossing_the_run_started_but_keeps_a_manual_one() {
+        let mut state = state_with_items(vec![mk_item("only.txt")], "only.txt");
+
+        SlideshowController::toggle(&mut state);
+        state.ui.layout_state.preview_advance =
+            Some(pending_crossing(&state, AdvanceOrigin::Slideshow));
+        SlideshowController::stop(&mut state, StopReason::User);
+        assert!(
+            state.ui.layout_state.preview_advance.is_none(),
+            "走行が起こした越境の待ちは走行ごと捨てること"
+        );
+
+        SlideshowController::toggle(&mut state);
+        state.ui.layout_state.preview_advance = Some(pending_crossing(&state, AdvanceOrigin::User));
+        SlideshowController::stop(&mut state, StopReason::User);
+        assert!(
+            state.ui.layout_state.preview_advance.is_some(),
+            "利用者が手で起こした越境の待ちは残すこと"
+        );
+    }
+
+    /// 越境の待ちを組む（`on_siblings_ready` の照合が通る形。ここでは tick が送らないこと・
+    /// `stop` が捨てることだけを見るので、親や起点の値は照合に使われない）。
+    fn pending_crossing(
+        state: &WindowState,
+        origin: AdvanceOrigin,
+    ) -> super::super::layout_state::PendingAdvance {
+        super::super::layout_state::PendingAdvance {
+            job_id: crate::application::job_manager::JobId::from_raw(43),
+            view_id: state.ui.pane_manager.panes[0].active_tab().view_id,
+            dir: super::super::AdvanceDirection::Next,
+            origin,
+            parent: crate::domain::virtual_path::VirtualPath::from_physical(
+                std::path::PathBuf::from("C:\\"),
+            ),
+            from_folder_name: "a".to_string(),
+            generation: state.ui.layout_state.preview_generation,
+        }
     }
 
     /// 走行が無いまま tick しても何も起きないこと（取り残された tick）。
