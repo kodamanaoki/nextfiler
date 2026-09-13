@@ -135,6 +135,12 @@ impl<'a, O: SourceOpener> ArchiveSource<'a, O> {
 
     /// read / seek に共通の再試行ロジック。`op` の成功値を `apply` へ渡し、`self.pos` の
     /// 更新をそこへ委ねる（read は `pos += n`、seek は `pos = 結果`）。
+    ///
+    /// **`op` をやり直すのは、位置を復元できたときだけ。** 開き直しの途中で失敗したら
+    /// （開けたが `seek` が落ちた、あるいは開けなかった）、`op` ではなく開き直しをやり直す。
+    /// 開けたが `seek` が落ちた状態は「先頭を指す新しいハンドル」なので、そこへ `read` を
+    /// 掛けると**エラーも出さずに先頭からのバイト列が続きとして流れる**——長さは申告どおりに
+    /// なるので `extract_entry` の照合でも捕まらない（#2074 セルフレビュー high）。
     fn with_retry<T>(
         &mut self,
         mut op: impl FnMut(&mut O::Source) -> io::Result<T>,
@@ -142,52 +148,47 @@ impl<'a, O: SourceOpener> ArchiveSource<'a, O> {
     ) -> io::Result<T> {
         let mut retries = 0u32;
         loop {
-            match op(&mut self.inner) {
+            let error = match op(&mut self.inner) {
                 Ok(value) => {
                     apply(self, &value);
                     return Ok(value);
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) => {
-                    if !is_transient_network_error(&e) {
-                        self.failure.record(&e);
-                        return Err(e);
-                    }
-                    if retries >= MAX_RETRIES {
-                        self.failure.record(&e);
-                        return Err(e);
-                    }
-                    if self
-                        .cancellation_token
-                        .is_some_and(|t| t.load(Ordering::Relaxed))
-                    {
-                        self.failure.record(&e);
-                        return Err(e);
-                    }
-                    retries += 1;
-                    log::warn!(
-                        "書庫の読み取りが一過性のネットワークエラーで失敗しました。開き直して再開します ({retries}/{MAX_RETRIES}): {e}"
-                    );
-                    if !self.pause.is_zero() {
-                        std::thread::sleep(self.pause);
-                    }
-                    match self.reopen_and_seek() {
-                        Ok(()) => continue,
-                        Err(reopen_err) => {
-                            if !is_transient_network_error(&reopen_err) {
-                                self.failure.record(&reopen_err);
-                                return Err(reopen_err);
-                            }
-                            if retries >= MAX_RETRIES {
-                                self.failure.record(&reopen_err);
-                                return Err(reopen_err);
-                            }
-                            // 開き直し自体の失敗も同じ規則で扱う。次の周回で回数を消費して
-                            // もう一度試みる。
-                            continue;
-                        }
-                    }
-                }
+                Err(e) => e,
+            };
+            self.recover(&mut retries, error)?;
+        }
+    }
+
+    /// 一過性のネットワークエラー `error` から、位置を復元した状態まで戻す。
+    ///
+    /// 戻れないとき（一過性でない・回数超過・キャンセル済み）は最後の失敗を記録して返す。
+    /// `Ok(())` で返ったときは `inner` が `pos` を指しており、`op` をやり直してよい。
+    fn recover(&mut self, retries: &mut u32, mut error: io::Error) -> io::Result<()> {
+        loop {
+            if !is_transient_network_error(&error) || *retries >= MAX_RETRIES {
+                self.failure.record(&error);
+                return Err(error);
+            }
+            if self
+                .cancellation_token
+                .is_some_and(|t| t.load(Ordering::Relaxed))
+            {
+                self.failure.record(&error);
+                return Err(error);
+            }
+            *retries += 1;
+            log::warn!(
+                "書庫の読み取りが一過性のネットワークエラーで失敗しました。開き直して再開します ({retries}/{MAX_RETRIES}): {error}"
+            );
+            if !self.pause.is_zero() {
+                std::thread::sleep(self.pause);
+            }
+            match self.reopen_and_seek() {
+                Ok(()) => return Ok(()),
+                // 開き直し自体の失敗も同じ規則で扱う——回数を消費して**開き直しを**やり直す
+                // （`op` には戻らない）。
+                Err(reopen_err) => error = reopen_err,
             }
         }
     }
@@ -255,6 +256,8 @@ mod tests {
         data: Arc<Vec<u8>>,
         failures: Rc<RefCell<VecDeque<ScheduledFailure>>>,
         opens: Rc<Cell<usize>>,
+        /// 次の `open` を（この回数だけ）os error 59 で失敗させる。
+        open_failures: Rc<Cell<u32>>,
     }
 
     impl Script {
@@ -263,6 +266,7 @@ mod tests {
                 data: Arc::new(data),
                 failures: Rc::new(RefCell::new(VecDeque::new())),
                 opens: Rc::new(Cell::new(0)),
+                open_failures: Rc::new(Cell::new(0)),
             }
         }
 
@@ -334,6 +338,11 @@ mod tests {
         type Source = MockSource;
         fn open(&mut self) -> io::Result<MockSource> {
             self.opens.set(self.opens.get() + 1);
+            let pending = self.open_failures.get();
+            if pending > 0 {
+                self.open_failures.set(pending - 1);
+                return Err(io::Error::from_raw_os_error(ERROR_UNEXP_NET_ERR.0 as i32));
+            }
             Ok(MockSource {
                 data: self.data.clone(),
                 pos: 0,
@@ -462,6 +471,93 @@ mod tests {
             .expect_err("キャンセル済みなら待たずに失敗する");
         assert_eq!(err.raw_os_error(), Some(ERROR_UNEXP_NET_ERR.0 as i32));
         assert_eq!(opens.get(), 1);
+        assert!(source.failure().take().is_some());
+    }
+
+    /// **開き直しの `seek` が落ちたら、`op` ではなく開き直しをやり直す**（#2074 セルフレビュー
+    /// high）。開けたが `seek` が落ちた状態は先頭を指す新しいハンドルで、そこへ `read` を
+    /// 掛けると**エラーも出さずに先頭からのバイト列が続きとして流れる**。バイト列の一致で
+    /// 固定する——長さだけでは捕まらない。
+    #[test]
+    fn a_failed_seek_during_reopen_reopens_again_instead_of_reading_from_the_start() {
+        let data = pseudo_random_bytes(100 * 1024);
+        let script = Script::new(data.clone());
+        script.schedule_read_failure(24 * 1024, ERROR_UNEXP_NET_ERR.0 as i32);
+        // 開き直した直後の `seek(Start(24 KiB))` を落とす（新しいハンドルは位置 0 なので
+        // `at_or_after: 0` がそれに当たる）。
+        script.schedule_seek_failure(0, ERROR_UNEXP_NET_ERR.0 as i32);
+        let opens = script.opens.clone();
+
+        let mut source =
+            ArchiveSource::with_opener(script, Duration::ZERO, None).expect("open は成功する");
+
+        let mut out = Vec::with_capacity(data.len());
+        let mut buf = [0u8; 8 * 1024];
+        loop {
+            let n = source
+                .read(&mut buf)
+                .expect("開き直しをやり直して読み切れる");
+            if n == 0 {
+                break;
+            }
+            out.extend_from_slice(&buf[..n]);
+        }
+
+        assert_eq!(out, data, "先頭からのバイト列が続きとして流れている");
+        assert_eq!(opens.get(), 3, "seek が落ちた開き直しをやり直していない");
+        assert!(source.failure().take().is_none());
+    }
+
+    /// 開き直しの `open` 自体が一過性に落ちても、回数の範囲で開き直しをやり直す。
+    #[test]
+    fn a_failed_open_during_reopen_is_retried_within_the_limit() {
+        let data = pseudo_random_bytes(100 * 1024);
+        let script = Script::new(data.clone());
+        script.schedule_read_failure(24 * 1024, ERROR_UNEXP_NET_ERR.0 as i32);
+        let opens = script.opens.clone();
+        let open_failures = script.open_failures.clone();
+
+        let mut source =
+            ArchiveSource::with_opener(script, Duration::ZERO, None).expect("open は成功する");
+        // 初回の open は通し、**開き直し**だけを 1 回落とす。
+        open_failures.set(1);
+
+        let mut out = Vec::with_capacity(data.len());
+        let mut buf = [0u8; 8 * 1024];
+        loop {
+            let n = source
+                .read(&mut buf)
+                .expect("開き直しをやり直して読み切れる");
+            if n == 0 {
+                break;
+            }
+            out.extend_from_slice(&buf[..n]);
+        }
+
+        assert_eq!(out, data);
+        // 初回 + 落ちた開き直し + 通った開き直し。
+        assert_eq!(opens.get(), 3);
+        assert!(source.failure().take().is_none());
+    }
+
+    /// 開き直しの失敗も回数を消費する——`open` が落ち続ければ 3 回で諦め、最後の失敗を記録する。
+    #[test]
+    fn repeated_open_failures_during_reopen_count_toward_the_limit() {
+        let data = pseudo_random_bytes(1024);
+        let script = Script::new(data);
+        script.schedule_read_failure(0, ERROR_UNEXP_NET_ERR.0 as i32);
+        let opens = script.opens.clone();
+        let open_failures = script.open_failures.clone();
+
+        let mut source =
+            ArchiveSource::with_opener(script, Duration::ZERO, None).expect("open は成功する");
+        open_failures.set(10);
+
+        let mut buf = [0u8; 16];
+        let err = source.read(&mut buf).expect_err("開き直せないまま諦める");
+        assert_eq!(err.raw_os_error(), Some(ERROR_UNEXP_NET_ERR.0 as i32));
+        // 初回 + 落ちた開き直し 3 回。
+        assert_eq!(opens.get(), 4);
         assert!(source.failure().take().is_some());
     }
 
