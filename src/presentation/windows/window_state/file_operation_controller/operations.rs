@@ -9807,8 +9807,10 @@ mod tests {
             // 転送は「戻せない形で失う」操作ではない（#1757）。
             changed_any: false,
             deleted_paths: Vec::new(),
+            deleted_src_fs: Vec::new(),
             acl_snapshots: Vec::new(),
             descended_placements: std::collections::HashMap::new(),
+            item_src_fs: Vec::new(),
         }
     }
 
@@ -10188,8 +10190,10 @@ mod tests {
             move_source_retained: false,
             changed_any: false,
             deleted_paths: Vec::new(),
+            deleted_src_fs: Vec::new(),
             acl_snapshots: Vec::new(),
             descended_placements: std::collections::HashMap::new(),
+            item_src_fs: Vec::new(),
         }
     }
 

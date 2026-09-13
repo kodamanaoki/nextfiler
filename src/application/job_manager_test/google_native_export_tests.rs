@@ -447,7 +447,8 @@ fn a_converted_copy_is_still_recorded_for_undo() {
             dest: PathBuf::from("C:\\dest\\メモ.docx"),
         },
     };
-    let (items, clean) = super::super::jobs::undo_accumulation_for_test(&[converted]);
+    let src_fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec!["gdrive://DOC"]));
+    let (items, clean) = super::super::jobs::undo_accumulation_for_test(&src_fs, &[converted]);
     assert_eq!(
         items,
         vec![(

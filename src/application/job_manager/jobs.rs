@@ -23,6 +23,8 @@ use crate::domain::file_system::{NativeCopyOutcome, TransferDest};
 /// [`JobContext::transfer_undo`] へ書き出す。
 struct TransferUndoAccumulator {
     items: Vec<(PathBuf, PathBuf)>,
+    /// [`items`](Self::items) と同順・同数の出所 FS（#2073）。
+    item_src_fs: Vec<super::SourceFs>,
     clean: bool,
     /// この操作で 1 件でも上書きが起きたか（ネイティブ捕捉・ストリーミング双方）。上書きは
     /// Explorer 同様 OS が処理し旧内容は失われるため Undo 対象外で、#544 の部分失敗時の
@@ -43,6 +45,7 @@ impl TransferUndoAccumulator {
     fn new() -> Self {
         Self {
             items: Vec::new(),
+            item_src_fs: Vec::new(),
             clean: true,
             overwrote: false,
             move_source_retained: false,
@@ -90,7 +93,12 @@ impl TransferUndoAccumulator {
 
     /// ネイティブ捕捉の結果（実宛先・上書き有無）を取り込む。上書きが起きた項目は逆操作で
     /// 旧内容を失うため非可逆扱い（clean=false）にする（#576）。
-    fn add_native(&mut self, paths: &[PathBuf], dests: Vec<TransferDest>) {
+    fn add_native(
+        &mut self,
+        src_fs: &Arc<dyn FileSystem>,
+        paths: &[PathBuf],
+        dests: Vec<TransferDest>,
+    ) {
         if dests.len() != paths.len() {
             self.clean = false;
         }
@@ -100,11 +108,12 @@ impl TransferUndoAccumulator {
                 self.overwrote = true;
             }
             self.items.push((d.src, d.dest));
+            self.item_src_fs.push(super::SourceFs(src_fs.clone()));
         }
     }
 
     /// ストリーミングコピーの結果（`ItemOutcome`）を取り込む。完全コピー以外は非可逆。
-    fn add_streaming(&mut self, outcomes: &[ItemOutcome]) {
+    fn add_streaming(&mut self, src_fs: &Arc<dyn FileSystem>, outcomes: &[ItemOutcome]) {
         for o in outcomes {
             match &o.kind {
                 // 変換して書き出した項目（#1874）も**完全な転送として記録する**。宛先には
@@ -113,7 +122,8 @@ impl TransferUndoAccumulator {
                 // 担う——ここで `clean` を落とすと、安全に取り消せるコピーまで Undo 対象外に
                 // なる（PR#1884 レビュー P2）。
                 ItemOutcomeKind::Copied { dest } | ItemOutcomeKind::Converted { dest } => {
-                    self.items.push((o.src.clone(), dest.clone()))
+                    self.items.push((o.src.clone(), dest.clone()));
+                    self.item_src_fs.push(super::SourceFs(src_fs.clone()));
                 }
                 ItemOutcomeKind::CopiedPartial { .. }
                 | ItemOutcomeKind::Skipped
@@ -141,6 +151,8 @@ impl TransferUndoAccumulator {
             deleted_paths: Vec::new(),
             acl_snapshots: self.acl_snapshots,
             descended_placements: self.descended_placements,
+            item_src_fs: self.item_src_fs,
+            deleted_src_fs: Vec::new(),
         });
     }
 }
@@ -185,10 +197,11 @@ pub(super) fn sources_safe_to_delete_for_test(outcomes: Vec<ItemOutcome>) -> Vec
 /// この写像だけを固定できるようにしておく。
 #[cfg(test)]
 pub(super) fn undo_accumulation_for_test(
+    src_fs: &Arc<dyn FileSystem>,
     outcomes: &[ItemOutcome],
 ) -> (Vec<(PathBuf, PathBuf)>, bool) {
     let mut acc = TransferUndoAccumulator::new();
-    acc.add_streaming(outcomes);
+    acc.add_streaming(src_fs, outcomes);
     (acc.items, acc.clean)
 }
 
@@ -650,8 +663,10 @@ fn write_applied_subset(ctx: &JobContext, applied: Vec<PathBuf>, clean: bool) {
         move_source_retained: false,
         changed_any: false,
         deleted_paths: Vec::new(),
+        deleted_src_fs: Vec::new(),
         acl_snapshots: Vec::new(),
         descended_placements: std::collections::HashMap::new(),
+        item_src_fs: Vec::new(),
     });
 }
 
@@ -670,8 +685,10 @@ fn write_created_item(ctx: &JobContext, parent: &std::path::Path, created: PathB
         move_source_retained: false,
         changed_any: false,
         deleted_paths: Vec::new(),
+        deleted_src_fs: Vec::new(),
         acl_snapshots: Vec::new(),
         descended_placements: std::collections::HashMap::new(),
+        item_src_fs: Vec::new(),
     });
 }
 
@@ -868,8 +885,10 @@ impl FileJob for BatchRenameJob {
             move_source_retained: false,
             changed_any: false,
             deleted_paths: Vec::new(),
+            deleted_src_fs: Vec::new(),
             acl_snapshots: Vec::new(),
             descended_placements: std::collections::HashMap::new(),
+            item_src_fs: Vec::new(),
         });
         match outcome.error {
             Some(err) => Err(err),
@@ -967,6 +986,8 @@ impl FileJob for DeleteJob {
         //   捕捉件数で測ると、成功したクラウド削除が「何も起きなかった」に化ける。
         let mut trashed: Vec<(PathBuf, PathBuf)> = Vec::new();
         let mut deleted_paths: Vec<PathBuf> = Vec::new();
+        // `deleted_paths` と同順・同数の出所 FS（#2073）。
+        let mut deleted_src_fs: Vec<super::SourceFs> = Vec::new();
         let mut changed_any = false;
         let groups = group_by_src_fs(&self.items);
         // 出所 FS が複数なら、逆操作（`restore_items`）を 1 つの FS へは投げられない。
@@ -1004,6 +1025,9 @@ impl FileJob for DeleteJob {
                     )
                 };
                 changed_any |= outcome.deleted_any;
+                deleted_src_fs.extend(
+                    std::iter::repeat(super::SourceFs(fs.clone())).take(outcome.deleted.len()),
+                );
                 deleted_paths.extend(outcome.deleted);
                 trashed.extend(outcome.trashed.into_iter().map(|t| (t.src, t.trash)));
                 group_result?;
@@ -1011,6 +1035,7 @@ impl FileJob for DeleteJob {
             Ok(())
         })();
         *ctx.transfer_undo.borrow_mut() = Some(TransferUndoInfo {
+            item_src_fs: Vec::new(),
             items: trashed,
             clean,
             // delete は上書き・move 出所残存いずれも無い（#544）。
@@ -1018,6 +1043,7 @@ impl FileJob for DeleteJob {
             move_source_retained: false,
             changed_any,
             deleted_paths,
+            deleted_src_fs,
             acl_snapshots: Vec::new(),
             descended_placements: std::collections::HashMap::new(),
         });
@@ -1083,8 +1109,10 @@ impl FileJob for RestoreAllItemsJob {
             move_source_retained: false,
             changed_any: outcome.restored_any,
             deleted_paths: Vec::new(),
+            deleted_src_fs: Vec::new(),
             acl_snapshots: Vec::new(),
             descended_placements: std::collections::HashMap::new(),
+            item_src_fs: Vec::new(),
         });
         result
     }
@@ -1240,13 +1268,14 @@ impl FileJob for CopyJob {
                         self.dest_fs.as_ref(),
                         &reproduced_dir_times,
                     );
-                    undo.add_native(&paths, dests);
+                    undo.add_native(&src_fs, &paths, dests);
                     // 転送のエラーを優先して伝播する。「宛先に無い」のほうが先に直すべき話で、
                     // 権限の食い違いは運べた項目についてしか言えない。
                     res.and(acl_res)?;
                 } else {
                     // 異なる FS 間、またはネイティブ転送非対応の同一 FS はストリーミングでコピー。
                     // 名前は cross_fs 側が FileItem から取得するため不要。
+                    let src_fs_for_undo = src_fs.clone();
                     let (outcomes, not_transferred, res) = cross_fs_copy_items(
                         paths,
                         Some(&names),
@@ -1259,7 +1288,7 @@ impl FileJob for CopyJob {
                         &mut conflict,
                         self.preserve_dir_timestamps,
                     );
-                    undo.add_streaming(&outcomes);
+                    undo.add_streaming(&src_fs_for_undo, &outcomes);
                     unfinished.extend(not_transferred);
                     res?;
                 }
@@ -1415,7 +1444,7 @@ impl FileJob for MoveJob {
                     // 同一ボリュームの移動は OS が日時ごと付け替えるので、ここは同じ値を
                     // 書き直すだけの no-op になる。効くのはボリューム跨ぎ（実測済み）。
                     restore_native_dir_times(self.dest_fs.as_ref(), &paths, &dir_times, &dests);
-                    undo.add_native(&paths, dests);
+                    undo.add_native(&src_fs, &paths, dests);
                     res.and(acl_res)?;
                 } else {
                     // 異なる FS 間、またはネイティブ転送非対応の同一 FS は、コピーしてから
@@ -1438,7 +1467,7 @@ impl FileJob for MoveJob {
                         self.preserve_dir_timestamps,
                     );
 
-                    undo.add_streaming(&outcomes);
+                    undo.add_streaming(&src_fs, &outcomes);
                     unfinished.extend(not_transferred);
 
                     // 変換して書き出した項目が 1 つでもあれば、この Move は「宛先はできたが
@@ -1639,6 +1668,7 @@ impl FileJob for DuplicateJob {
             .collect();
         let (_snapshots, acl_res) = adjust_transfer_acl(self.fs.as_ref(), &dests, &self.acl);
         *ctx.transfer_undo.borrow_mut() = Some(TransferUndoInfo {
+            item_src_fs: vec![super::SourceFs(self.fs.clone()); created.len()],
             items: created.clone(),
             clean,
             // 複製は一意名を解決してから作るので上書きは起きず、move の出所残存とも無縁。
@@ -1646,6 +1676,7 @@ impl FileJob for DuplicateJob {
             move_source_retained: false,
             changed_any: false,
             deleted_paths: Vec::new(),
+            deleted_src_fs: Vec::new(),
             acl_snapshots: Vec::new(),
             descended_placements: std::collections::HashMap::new(),
         });
