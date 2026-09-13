@@ -697,14 +697,50 @@ fn write_entry(
     Ok(copied)
 }
 
+/// 書きかけの削除をやり直す回数と間隔。読み口（`ArchiveSource`）の再開と同じ規則。
+const DISCARD_RETRIES: u32 = 3;
+const DISCARD_PAUSE: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// 途中で失敗・キャンセルした書き出しの残骸を消す（#2074）。
 ///
 /// 切れたファイルは見た目が完全なファイルと区別できない。#868 の分割・結合と同じく
 /// 「途中で終わったら書きかけは残さない」。消せなかったときは失敗を上書きせず警告に留める
 /// （元の失敗のほうが利用者に必要な情報）。
+///
+/// **削除自体も一過性のネットワークエラーでやり直す。** 展開先が NAS なら、書き出しを落とした
+/// 瞬断は削除にも同じように掛かる——実機では読み取りを再開して書き出しで落ちた直後の
+/// `remove_file` が同じ os error 59 で失敗し、途中切れが残った（#2074 の実機検証）。
 fn discard_partial_output(outpath: &Path, name: &str) {
-    if let Err(e) = std::fs::remove_file(outpath) {
-        log::warn!("書きかけの出力を消せませんでした: {name} ({e})");
+    discard_partial_output_with(name, DISCARD_PAUSE, || std::fs::remove_file(outpath));
+}
+
+/// [`discard_partial_output`] の本体。削除の手段と待ち時間を差し替えられるようにしてある
+/// （テストは失敗を差し込んだ閉包と待ちゼロで回す）。
+fn discard_partial_output_with(
+    name: &str,
+    pause: std::time::Duration,
+    mut remove: impl FnMut() -> std::io::Result<()>,
+) {
+    use crate::infrastructure::local_filesystem::archive_source::is_transient_network_error;
+
+    let mut retries = 0u32;
+    loop {
+        match remove() {
+            Ok(()) => return,
+            Err(e) if is_transient_network_error(&e) && retries < DISCARD_RETRIES => {
+                retries += 1;
+                log::warn!(
+                    "書きかけの出力の削除が一過性のネットワークエラーで失敗しました。やり直します ({retries}/{DISCARD_RETRIES}): {name} ({e})"
+                );
+                if !pause.is_zero() {
+                    std::thread::sleep(pause);
+                }
+            }
+            Err(e) => {
+                log::warn!("書きかけの出力を消せませんでした: {name} ({e})");
+                return;
+            }
+        }
     }
 }
 
@@ -3850,6 +3886,54 @@ mod tests {
                 Err(std::io::Error::from_raw_os_error(59))
             }
         }
+    }
+
+    /// **書きかけの削除も一過性のネットワークエラーでやり直す**（#2074 実機検証）。
+    /// 展開先が NAS だと、書き出しを落とした瞬断が直後の `remove_file` にも掛かる。
+    /// 1 回で諦めると途中切れが残る（実機で `f23.bin` = 458752 バイトが残った）。
+    #[test]
+    fn discarding_partial_output_retries_a_transient_network_error() {
+        use windows::Win32::Foundation::ERROR_UNEXP_NET_ERR;
+        let mut calls = 0u32;
+        discard_partial_output_with("a.bin", std::time::Duration::ZERO, || {
+            calls += 1;
+            if calls <= 2 {
+                Err(std::io::Error::from_raw_os_error(
+                    ERROR_UNEXP_NET_ERR.0 as i32,
+                ))
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(
+            calls, 3,
+            "2 回の瞬断のあと 3 回目で消えるまでやり直していない"
+        );
+    }
+
+    /// やり直しは 3 回まで。消せなければ警告に留めて戻る（元の失敗を上書きしない）。
+    #[test]
+    fn discarding_partial_output_gives_up_after_three_retries() {
+        use windows::Win32::Foundation::ERROR_UNEXP_NET_ERR;
+        let mut calls = 0u32;
+        discard_partial_output_with("a.bin", std::time::Duration::ZERO, || {
+            calls += 1;
+            Err(std::io::Error::from_raw_os_error(
+                ERROR_UNEXP_NET_ERR.0 as i32,
+            ))
+        });
+        assert_eq!(calls, 4, "初回 + やり直し 3 回で止まっていない");
+    }
+
+    /// ネットワークの瞬断でない失敗（無い・権限が無い）はやり直さない。
+    #[test]
+    fn discarding_partial_output_does_not_retry_a_non_network_error() {
+        let mut calls = 0u32;
+        discard_partial_output_with("a.bin", std::time::Duration::ZERO, || {
+            calls += 1;
+            Err(std::io::Error::new(std::io::ErrorKind::NotFound, "gone"))
+        });
+        assert_eq!(calls, 1);
     }
 
     /// **読み取りが途中で失敗したら、書きかけの出力を消す**（#2074）。
