@@ -25,7 +25,7 @@
 
 use crate::application::job_manager::TransferReport;
 use crate::domain::file_system::{
-    FailureDetail, FileSystem, TransferSource, UnfinishedItem, UnfinishedKind,
+    Descend, FailureDetail, FileSystem, TransferSource, UnfinishedItem, UnfinishedKind,
 };
 use crate::domain::virtual_path::VirtualPath;
 use std::path::{Path, PathBuf};
@@ -148,12 +148,19 @@ fn location_of(src: &Path) -> String {
 /// 集中複写 / 集中移動でフォルダーをマークした転送では、[`UnfinishedItem::rel_dir`] は
 /// **畳み済み接頭辞の列**として記録されている（`flatten_descend::folded_prefix`）。同じ列を
 /// サブフォルダーとして読むと、宛先に `img/broken/` という階層を作ることになり、この機能が
-/// まさに避けている形になる。読み替えの分岐は `owner.flatten_descend` が持つ——**行ではなく
+/// まさに避けている形になる。読み替えの分岐は `owner.descend` が持つ——**行ではなく
 /// 投入した項目が配置を決める**という #1645 / #1479 からの規約をそのまま延ばしたもの。
 ///
-/// あわせて **`flatten_descend` を引き継ぐ**。落とすと、再試行したフォルダーが降下せずに
+/// あわせて **`descend` を引き継ぐ**。落とすと、再試行したフォルダーが降下せずに
 /// 階層付きで運ばれる——利用者が頼んだのは平坦化なのに、再試行でだけ逆のことが起きる
 /// （PR#2027 の再レビュー）。
+///
+/// # 引き上げ（#1439）の器そのものが読めなかった行
+///
+/// 器（`item.src == item.top_src`）が読めなかった行は、器を再び [`Descend::Lift`] として
+/// 投入し直す——器はまだフォルダーのはずなので、もう一度直下の子を展開させる。器の下の子が
+/// 個別に読めなかった行（`item.src != item.top_src`）はそのファイル / フォルダー自身を
+/// そのまま運べばよいだけなので、従来（`None`）と同じ経路へ落とす。
 pub fn retry_sources(
     submitted: &[TransferSource],
     selected: &[&UnfinishedItem],
@@ -164,8 +171,21 @@ pub fn retry_sources(
             // 突き合わせは**投入時トップレベルのパスの一致**だけ。実パス系でもフラット id 系
             // でも同じ 1 本で成立する。
             let owner = submitted.iter().find(|s| s.path == item.top_src)?;
-            if let Some(separator) = owner.flatten_descend {
-                return Some(descended_retry(item, owner, separator));
+            match owner.descend {
+                Some(Descend::Flatten { separator }) => {
+                    return Some(descended_retry(item, owner, separator));
+                }
+                Some(Descend::Lift) if item.src == item.top_src => {
+                    return Some(TransferSource {
+                        path: item.src.clone(),
+                        name: item.name.clone(),
+                        fs: owner.fs.clone(),
+                        rel_dir: Vec::new(),
+                        dest_name: None,
+                        descend: Some(Descend::Lift),
+                    });
+                }
+                _ => {}
             }
             let mut rel_dir = owner.rel_dir.clone();
             rel_dir.extend(item.rel_dir.iter().cloned());
@@ -182,7 +202,7 @@ pub fn retry_sources(
                 fs: owner.fs.clone(),
                 rel_dir,
                 dest_name,
-                flatten_descend: None,
+                descend: None,
             })
         })
         .collect()
@@ -213,7 +233,7 @@ fn descended_retry(
         dest_name,
         // フォルダーなら再び降りる。**利用者が名指しで再試行した起点**なので、それ自体が
         // reparse point でも 1 回は降りる（`copy_one_item` の `top_src` と同じ規約）。
-        flatten_descend: Some(separator),
+        descend: Some(Descend::Flatten { separator }),
     }
 }
 

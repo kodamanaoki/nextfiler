@@ -51,7 +51,7 @@ type SelectionTarget = (
 /// 所在は [`FileItem::relative_dir`](crate::domain::FileItem::relative_dir)（#1303）。
 ///
 /// 4 つめは**ディレクトリか**（#1984）。集中複写 / 集中移動は、マークされたのがフォルダーなら
-/// 配下全階層を降りて集めるので、降下の指示（[`TransferSource::flatten_descend`]）を載せる
+/// 配下全階層を降りて集めるので、降下の指示（[`TransferSource::descend`]）を載せる
 /// 相手をここで見分ける。**一覧が既に持っている値**なので、判定のために FS を引き直さない
 /// ——投入は UI スレッドで、`get_item` はクラウドで往復になる（#881）。
 pub(super) type SelectionEntry = (
@@ -2850,7 +2850,9 @@ impl FileOperationController {
                 .map(|(source, (_, name, rel, is_dir))| {
                     let source = source.with_flattened_name(rel.as_ref(), name, separator);
                     if *is_dir {
-                        source.with_flatten_descend(Some(separator))
+                        source.with_descend(Some(crate::domain::file_system::Descend::Flatten {
+                            separator,
+                        }))
                     } else {
                         source
                     }
@@ -2886,7 +2888,7 @@ impl FileOperationController {
                 rel_dir: Vec::new(),
                 // 配置は `apply_placement` が後から載せる（この経路は必ず `Flat` へ倒れる）。
                 dest_name: None,
-                flatten_descend: None,
+                descend: None,
             });
         }
         Some(sources)

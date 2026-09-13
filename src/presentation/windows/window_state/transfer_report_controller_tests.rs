@@ -13,7 +13,7 @@ fn top(path: &str) -> TransferSource {
     let path = PathBuf::from(path);
     TransferSource {
         dest_name: None,
-        flatten_descend: None,
+        descend: None,
         name: path.file_name().unwrap().to_string_lossy().into_owned(),
         path,
         fs: fs(),
@@ -316,13 +316,13 @@ fn the_submitted_relative_dir_is_carried_over() {
 fn marked_folder(path: &str, dest_name: Option<&str>) -> TransferSource {
     let mut src = top(path);
     src.dest_name = dest_name.map(str::to_string);
-    src.flatten_descend = Some('_');
+    src.descend = Some(Descend::Flatten { separator: '_' });
     src
 }
 
 /// 降りられなかった**起点そのもの**を再試行すると、降下の指示ごと戻る。
 ///
-/// 落ちる条件: `flatten_descend` を落とす——再試行でだけフォルダーが階層付きで運ばれる。
+/// 落ちる条件: `descend` を落とす——再試行でだけフォルダーが階層付きで運ばれる。
 /// 利用者が頼んだのは平坦化なので、これは「今回避けた不正動作が再試行に残る」形になる
 /// （PR#2027 の再レビュー）。
 #[test]
@@ -330,7 +330,11 @@ fn a_descending_origin_retries_with_the_descent_intact() {
     let submitted = vec![marked_folder(r"C:\src\img", None)];
     let out = retry(&submitted, &[failed(r"C:\src\img", "boom")]);
     assert_eq!(out.len(), 1);
-    assert_eq!(out[0].flatten_descend, Some('_'), "降下の指示ごと戻ること");
+    assert_eq!(
+        out[0].descend,
+        Some(Descend::Flatten { separator: '_' }),
+        "降下の指示ごと戻ること"
+    );
     assert!(
         out[0].rel_dir.is_empty(),
         "集中複写はサブフォルダーを切らない: {:?}",
@@ -345,7 +349,7 @@ fn a_descending_origin_keeps_the_folded_container_name() {
     let submitted = vec![marked_folder(r"C:\src\img", Some("proj_img"))];
     let out = retry(&submitted, &[failed(r"C:\src\img", "boom")]);
     assert_eq!(out[0].dest_name.as_deref(), Some("proj_img"));
-    assert_eq!(out[0].flatten_descend, Some('_'));
+    assert_eq!(out[0].descend, Some(Descend::Flatten { separator: '_' }));
 }
 
 /// **降りた先の枝は、その地点までの畳み済み接頭辞を保つ。**
@@ -370,7 +374,11 @@ fn a_descended_branch_keeps_its_folded_prefix() {
         "宛先にフォルダーを作らないこと: {:?}",
         out[0].rel_dir
     );
-    assert_eq!(out[0].flatten_descend, Some('_'), "枝の中もさらに降りる");
+    assert_eq!(
+        out[0].descend,
+        Some(Descend::Flatten { separator: '_' }),
+        "枝の中もさらに降りる"
+    );
 }
 
 /// 展開後のファイルの行は、**展開後の項目**を owner として引き当てる（#1984）。
@@ -396,9 +404,62 @@ fn an_expanded_file_row_retries_through_the_post_expansion_owner() {
         "畳んだ名前のまま再投入すること"
     );
     assert_eq!(
-        out[0].flatten_descend, None,
+        out[0].descend, None,
         "展開後の項目はファイル——二度目の降下は起きない"
     );
+}
+
+// ─── 引き上げ（#1439）の再試行 ──────────────────────────────────────────
+
+/// 引き上げの指示が付いたフォルダー 1 件（`apply_placement` に相当する形）。
+fn marked_lift(path: &str) -> TransferSource {
+    let mut src = top(path);
+    src.descend = Some(Descend::Lift);
+    src
+}
+
+/// 器そのもの（`item.src == item.top_src`）が読めなかった行は、`descend` に
+/// [`Descend::Lift`] を引き継いで再投入する——器はまだフォルダーのはずなので、もう一度
+/// 直下の子を展開させる。器の下の子が個別に読めなかった行（`item.src != item.top_src`）は
+/// そのファイル / フォルダー自身をそのまま運べばよいだけなので、従来（`None`）と同じ経路へ
+/// 落ちる。
+///
+/// 落ちる条件: 器の行にも `descend` を付けない（再試行が階層付きで運ばれる）／子の行にまで
+/// `descend` を引き継いでしまう（自己転送を試みる）。
+#[test]
+fn a_lift_container_that_could_not_be_read_is_retried_with_the_lift() {
+    let submitted = vec![marked_lift(r"C:\src\sub")];
+    let out = retry(
+        &submitted,
+        &[
+            failed(r"C:\src\sub", "boom"),
+            descendant(r"C:\src\sub", &[], r"C:\src\sub\x.txt"),
+        ],
+    );
+    assert_eq!(out.len(), 2);
+
+    let container = out
+        .iter()
+        .find(|s| s.path == PathBuf::from(r"C:\src\sub"))
+        .expect("器そのものの行が戻ること");
+    assert_eq!(
+        container.descend,
+        Some(Descend::Lift),
+        "器は再び展開されること"
+    );
+    assert!(container.rel_dir.is_empty());
+    assert_eq!(container.dest_name, None);
+
+    let child = out
+        .iter()
+        .find(|s| s.path == PathBuf::from(r"C:\src\sub\x.txt"))
+        .expect("子の行が戻ること");
+    assert_eq!(
+        child.descend, None,
+        "子はそのまま運べばよいので二度目の展開は起きない"
+    );
+    assert!(child.rel_dir.is_empty());
+    assert_eq!(child.dest_name, None);
 }
 
 /// **投入時のどのトップレベルにも結び付かない行は落とす。** 宛先での置き場所が決まらない

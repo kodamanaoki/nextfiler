@@ -349,7 +349,7 @@ pub struct PendingTransfer {
     /// **Redo だけが黙って平坦化する**（別フォルダーの同名ファイルが 1 つの宛先で衝突する
     /// ＝この機能が防ぐはずのもの）。
     pub placements: ItemPlacements,
-    /// 降下集約（#1984）の指示を含む転送か。
+    /// 降下集約（#1984）の指示を含む転送か。引き上げ（#1439）も含む。
     ///
     /// move の Undo は**項目ごとの戻し先**を要する（#2030）——降下した転送の項目は
     /// `src_dir` の直下ではなく階層の奥に居て、宛先では畳んだ名前を名乗っているため。印を
@@ -380,7 +380,7 @@ impl PendingTransfer {
             dest_dir,
             src_dir,
             placements: ItemPlacements::of_sources(sources),
-            descended: sources.iter().any(|s| s.flatten_descend.is_some()),
+            descended: sources.iter().any(|s| s.descend.is_some()),
         }
     }
 }
@@ -2074,6 +2074,7 @@ impl UndoController {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::file_system::Descend;
     use crate::tests::mocks::file_system_mock::MockFileSystem;
     use crate::tests::temp_files::TempConfig;
 
@@ -2561,7 +2562,7 @@ mod tests {
             fs: fs.clone(),
             rel_dir: Vec::new(),
             dest_name: None,
-            flatten_descend: None,
+            descend: None,
         };
 
         let single = PendingDelete::from_sources(&[
@@ -3361,7 +3362,7 @@ mod tests {
                 fs: fs.clone(),
                 rel_dir: Vec::new(),
                 dest_name: None,
-                flatten_descend: None,
+                descend: None,
             }
             .with_rel_dir(
                 crate::domain::file_system::RelativeLocation::from_joined("src\\a", '\\').as_ref(),
@@ -3372,7 +3373,7 @@ mod tests {
                 fs: fs.clone(),
                 rel_dir: Vec::new(),
                 dest_name: None,
-                flatten_descend: None,
+                descend: None,
             },
         ];
         let pt = PendingTransfer::from_sources(
@@ -3603,7 +3604,7 @@ mod tests {
             &fs,
         )
         .remove(0)
-        .with_flatten_descend(Some('_'));
+        .with_descend(Some(Descend::Flatten { separator: '_' }));
         let plain = TransferSource::all_from(
             vec![PathBuf::from("C:\\proj\\top.txt")],
             vec!["top.txt".to_string()],

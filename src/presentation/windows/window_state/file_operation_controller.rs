@@ -4539,7 +4539,7 @@ mod tests {
             "集中複写はサブフォルダーを切らない"
         );
         assert!(
-            flatten.flatten_descend.is_none(),
+            flatten.descend.is_none(),
             "ファイルには降下の指示を載せない（#1984）"
         );
     }
@@ -4552,7 +4552,7 @@ mod tests {
     /// 載せてはいけない——階層再現と降下集約は同時に選べない別の配置。
     #[test]
     fn apply_placement_marks_only_directories_for_descent() {
-        use crate::domain::file_system::{TransferPlacement, TransferSource};
+        use crate::domain::file_system::{Descend, TransferPlacement, TransferSource};
 
         let fs: Arc<dyn crate::domain::FileSystem> = Arc::new(MockFileSystem::new(vec![]));
         let items: Vec<super::operations::SelectionEntry> = vec![
@@ -4581,19 +4581,16 @@ mod tests {
         for placement in [TransferPlacement::Flat, TransferPlacement::KeepFolders] {
             let sources = placed(placement);
             assert!(
-                sources.iter().all(|s| s.flatten_descend.is_none()),
+                sources.iter().all(|s| s.descend.is_none()),
                 "{placement:?}: フォルダーにも降下の指示を載せてはいけない"
             );
         }
 
         let flatten = placed(TransferPlacement::Flatten);
+        assert_eq!(flatten[0].descend, None, "ファイルには降下の指示を載せない");
         assert_eq!(
-            flatten[0].flatten_descend, None,
-            "ファイルには降下の指示を載せない"
-        );
-        assert_eq!(
-            flatten[1].flatten_descend,
-            Some('_'),
+            flatten[1].descend,
+            Some(Descend::Flatten { separator: '_' }),
             "フォルダーには降下の指示を載せる"
         );
     }
@@ -4652,7 +4649,7 @@ mod tests {
             );
             let sources = vec![TransferSource {
                 dest_name: None,
-                flatten_descend: None,
+                descend: None,
                 path: std::path::PathBuf::from("C:\\src\\a.txt"),
                 name: "a.txt".to_string(),
                 fs: fs.clone(),
@@ -4748,7 +4745,7 @@ mod tests {
         );
         let sources = vec![TransferSource {
             dest_name: None,
-            flatten_descend: None,
+            descend: None,
             path: std::path::PathBuf::from("C:\\src\\a.txt"),
             name: "a.txt".to_string(),
             fs: fs.clone(),

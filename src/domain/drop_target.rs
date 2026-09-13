@@ -67,7 +67,8 @@ pub fn all_same_filesystem(sources: &[TransferSource], dest_fs: &dyn FileSystem)
 /// **配下を降りる項目（#1984）は決して冗長でない。** マークしたフォルダーの親をそのまま
 /// 宛先にする集中複写 / 集中移動は、配下のファイルを 1 段上へ引き上げる意味のある操作なのに、
 /// 「出所の親 == 宛先」だけで見ると冗長に見えて黙って何も起きない。フォルダー自身は動かない
-/// ので `renames_on_arrival` でも捕まらない。
+/// ので `renames_on_arrival` でも捕まらない。**引き上げ（#1439）も同じ**——出所の親が宛先
+/// そのものだが、直下の子を親へ運ぶ意味のある操作。
 pub fn is_redundant_transfer(
     sources: &[TransferSource],
     target_dir: &Path,
@@ -75,7 +76,7 @@ pub fn is_redundant_transfer(
 ) -> bool {
     all_same_filesystem(sources, dest_fs)
         && sources.iter().all(|s| {
-            s.flatten_descend.is_none()
+            s.descend.is_none()
                 && !renames_on_arrival(s)
                 && s.path.parent() == Some(effective_dest(target_dir, &s.rel_dir).as_path())
         })
@@ -187,7 +188,7 @@ mod tests {
                 name: String::new(),
                 fs: (*fs).clone(),
                 rel_dir: Vec::new(),
-                flatten_descend: None,
+                descend: None,
             })
             .collect()
     }
@@ -371,14 +372,34 @@ mod tests {
     ///
     /// マークしたフォルダーの親をそのまま宛先にする集中複写 / 集中移動は、配下のファイルを
     /// 1 段上へ引き上げる意味のある操作——フォルダー自身は動かないので `dest_name` は付かず
-    /// `renames_on_arrival` では捕まらない。`flatten_descend` を見落とすと、この組み合わせが
+    /// `renames_on_arrival` では捕まらない。`descend` を見落とすと、この組み合わせが
     /// また「出所の親 == 宛先」だけで冗長と判定されて黙って何も起きなくなる。
     #[test]
     fn a_descending_source_is_never_a_redundant_transfer() {
         let fs = mock_fs();
         let sources: Vec<TransferSource> = srcs(&["C:\\foo\\a"], &fs)
             .into_iter()
-            .map(|s| s.with_flatten_descend(Some('_')))
+            .map(|s| {
+                s.with_descend(Some(crate::domain::file_system::Descend::Flatten {
+                    separator: '_',
+                }))
+            })
+            .collect();
+        assert!(!is_redundant_transfer(
+            &sources,
+            Path::new("C:\\foo"),
+            fs.as_ref()
+        ));
+    }
+
+    /// 引き上げ（#1439）も同じ——出所の親が宛先そのものだが、直下の子を親へ運ぶ意味のある
+    /// 操作なので冗長と判定されてはいけない。
+    #[test]
+    fn a_lifting_source_is_never_a_redundant_transfer() {
+        let fs = mock_fs();
+        let sources: Vec<TransferSource> = srcs(&["C:\\foo\\a"], &fs)
+            .into_iter()
+            .map(|s| s.with_descend(Some(crate::domain::file_system::Descend::Lift)))
             .collect();
         assert!(!is_redundant_transfer(
             &sources,

@@ -46,12 +46,22 @@
 //!   ——前者が無いと展開後のファイルの行が owner を引き当てられずに黙って落ち、後者が
 //!   無いと再試行した枝が接頭辞を失う（PR#2027 の再レビュー）。
 //!
+//! # 引き上げも同じ入口で展開する（#1439）
+//!
+//! 「サブフォルダー内容の引き上げ」（選択したフォルダーの直下の子をそのまま 1 段上へ move し、
+//! 空になった器を消す）は [`Descend::Flatten`] と同じ入口（`group_transfer_items` の前）で
+//! 展開するが、違いは 3 つ——**1 段だけ降りる**（配下全階層は降りない）、**名前を畳まない**
+//! （`dest_name` は付けない）、**サブフォルダーは階層ごと 1 項目**（`Flatten` はファイルへ展開
+//! するがサブフォルダー自身は項目にしない）。器は深さ 0 の [`OpenedSource`] としてだけ持ち帰る
+//! ——直下の子は展開しないので、これより深い `OpenedSource` は積まない。
+//!
 //! [`WritableFileSystem`]: crate::domain::file_system::WritableFileSystem
 
 use crate::domain::error::AppError;
 use crate::domain::file_system::{
-    ByteProgressScope, DescendOrigin, DescendedPlacement, EmptyDirRemoval, FailureDetail, FileType,
-    ProgressInfo, TransferSource, UnfinishedItem, UnfinishedKind, VecSink, descended_flatten_name,
+    ByteProgressScope, Descend, DescendOrigin, DescendedPlacement, EmptyDirRemoval, FailureDetail,
+    FileType, ProgressInfo, TransferSource, UnfinishedItem, UnfinishedKind, VecSink,
+    descended_flatten_name,
 };
 use std::cmp::Reverse;
 use std::collections::{HashMap, VecDeque};
@@ -131,7 +141,7 @@ const PROGRESS_EVERY: usize = 64;
 
 /// 降下集約（#1984）の指示が付いた項目を、配下のファイル 1 件 1 項目へ展開する。
 ///
-/// [`TransferSource::flatten_descend`] が `None` の項目はそのまま通す。`Some(sep)` でも
+/// [`TransferSource::descend`] が `None` の項目はそのまま通す。[`Descend::Flatten`] でも
 /// **実体がディレクトリでなければそのまま通す**——一覧のスナップショットは古くなりうるので、
 /// 降りる前に出所 FS へ引き直す。**引けなかった項目は運ばず** `unfinished` へ載せる
 /// （理由は本体のコメント）。
@@ -166,7 +176,7 @@ const PROGRESS_EVERY: usize = 64;
 /// した項目の着地点は宛先の直下だが、**名前の頭に付く接頭辞は残さないと失われる**
 /// ——`img/a/broken` を再試行して `broken_x.png` になると、別フォルダーの同名ファイルとの
 /// 衝突をこの機能が防げない。読み替えは `transfer_report_controller::retry_sources` が
-/// `owner.flatten_descend` を見て行う。
+/// `owner.descend` を見て行う。
 pub(super) fn expand_descended(
     items: &[TransferSource],
     progress: &(dyn Fn(ProgressInfo) + Send + Sync),
@@ -175,7 +185,7 @@ pub(super) fn expand_descended(
 ) -> Result<DescendExpansion, AppError> {
     // 降下の指示が 1 つも無ければ、従来の転送と 1 バイトも違わない道を通す
     // （`get_item` の往復も 1 回払わない）。
-    if items.iter().all(|item| item.flatten_descend.is_none()) {
+    if items.iter().all(|item| item.descend.is_none()) {
         return Ok(DescendExpansion {
             items: items.to_vec(),
             placements: HashMap::new(),
@@ -189,17 +199,20 @@ pub(super) fn expand_descended(
     let mut found = 0usize;
 
     for item in items {
-        let Some(separator) = item.flatten_descend else {
-            placements.insert(
-                item.path.clone(),
-                DescendedPlacement {
-                    dest_name: item.dest_name.clone(),
-                    dest_rel_dir: item.rel_dir.clone(),
-                    origin: origin_of(&[], &item.name, item.dest_name.is_some()),
-                },
-            );
-            expanded.push(item.clone());
-            continue;
+        let descend = match item.descend {
+            None => {
+                placements.insert(
+                    item.path.clone(),
+                    DescendedPlacement {
+                        dest_name: item.dest_name.clone(),
+                        dest_rel_dir: item.rel_dir.clone(),
+                        origin: origin_of(&[], &item.name, item.dest_name.is_some()),
+                    },
+                );
+                expanded.push(item.clone());
+                continue;
+            }
+            Some(d) => d,
         };
         // 一覧が「フォルダー」と言っていても、投入までの間に消えている / 別物になっている
         // ことはある。降りる前に出所 FS へ引き直す。
@@ -227,6 +240,25 @@ pub(super) fn expand_descended(
                 continue;
             }
         };
+
+        let separator = match descend {
+            Descend::Lift => {
+                expand_lifted(
+                    item,
+                    entry,
+                    progress,
+                    cancellation_token,
+                    unfinished,
+                    &mut placements,
+                    &mut opened,
+                    &mut expanded,
+                    &mut found,
+                )?;
+                continue;
+            }
+            Descend::Flatten { separator } => separator,
+        };
+
         if !entry.is_dir() {
             placements.insert(
                 item.path.clone(),
@@ -348,7 +380,7 @@ pub(super) fn expand_descended(
                     // 相対階層が載る日に黙って落ちる。
                     rel_dir: item.rel_dir.clone(),
                     // 展開し終えた項目はファイル。二度目の降下は起きない。
-                    flatten_descend: None,
+                    descend: None,
                 });
                 found += 1;
                 if found.is_multiple_of(PROGRESS_EVERY) {
@@ -365,6 +397,111 @@ pub(super) fn expand_descended(
         placements,
         opened,
     })
+}
+
+/// [`Descend::Lift`] の展開（#1439）。直下の子（ファイルもフォルダーも）をそのまま 1 件 1 項目に
+/// して親（`item.rel_dir`）へ運び、名前は畳まない。列挙は 1 段だけ（非再帰）。
+///
+/// `entry` は呼び出し元が `get_item` で引き直した実体。**実体がフォルダーでなければ運ばない**
+/// ——引き上げは「自分の親へ運ぶ」操作なので、[`Descend::Flatten`] のようにそのまま通すと
+/// 自己転送（親であり自分自身でもある器へ、自分自身を move しようとする）になる。
+#[allow(clippy::too_many_arguments)]
+fn expand_lifted(
+    item: &TransferSource,
+    entry: crate::domain::file_system::FileItem,
+    progress: &(dyn Fn(ProgressInfo) + Send + Sync),
+    cancellation_token: &AtomicBool,
+    unfinished: &mut Vec<UnfinishedItem>,
+    placements: &mut HashMap<PathBuf, DescendedPlacement>,
+    opened: &mut Vec<OpenedSource>,
+    expanded: &mut Vec<TransferSource>,
+    found: &mut usize,
+) -> Result<(), AppError> {
+    if !entry.is_dir() {
+        unfinished.push(UnfinishedItem {
+            src: item.path.clone(),
+            name: entry.name,
+            top_src: item.path.clone(),
+            rel_dir: Vec::new(),
+            kind: UnfinishedKind::Skipped,
+        });
+        return Ok(());
+    }
+
+    let children = match list_children(item.fs.as_ref(), &item.path, cancellation_token) {
+        Ok(children) => children,
+        Err(e) if matches!(e, AppError::OperationCancelled) => return Err(e),
+        Err(e) => {
+            log::warn!(
+                "引き上げの対象 {:?} の列挙に失敗したため運ばない: {e}",
+                item.path
+            );
+            unfinished.push(UnfinishedItem {
+                src: item.path.clone(),
+                name: entry.name,
+                top_src: item.path.clone(),
+                rel_dir: Vec::new(),
+                kind: UnfinishedKind::Failed {
+                    detail: FailureDetail::of(&e),
+                },
+            });
+            return Ok(());
+        }
+    };
+
+    // 起点が reparse point なら、開いたフォルダーとしては後始末（#2029）の対象にしない
+    // ——`remove_dir` はジャンクションをリンク先が空でなくても消してしまう。
+    if !entry.is_reparse_point() {
+        opened.push(OpenedSource {
+            fs: item.fs.clone(),
+            path: item.path.clone(),
+            depth: 0,
+        });
+    }
+
+    let name_key = item.fs.name_equivalence().name_key(&entry.name);
+
+    for child in children {
+        if cancellation_token.load(Ordering::Relaxed) {
+            return Err(AppError::OperationCancelled);
+        }
+        if child.file_type == FileType::ParentDir {
+            continue;
+        }
+        // 器と同名の子は、引き上げた先（親）で器自身と衝突するので運ばない。
+        if item.fs.name_equivalence().name_key(&child.name) == name_key {
+            unfinished.push(UnfinishedItem {
+                src: child.path,
+                name: child.name,
+                top_src: item.path.clone(),
+                rel_dir: Vec::new(),
+                kind: UnfinishedKind::Skipped,
+            });
+            continue;
+        }
+        placements.insert(
+            child.path.clone(),
+            DescendedPlacement {
+                dest_name: None,
+                dest_rel_dir: item.rel_dir.clone(),
+                origin: origin_of(&[entry.name.clone()], &child.name, false),
+            },
+        );
+        expanded.push(TransferSource {
+            path: child.path,
+            name: child.name,
+            fs: item.fs.clone(),
+            rel_dir: item.rel_dir.clone(),
+            dest_name: None,
+            descend: None,
+        });
+        *found += 1;
+        if found.is_multiple_of(PROGRESS_EVERY) {
+            progress(collecting(*found, &entry.name));
+        }
+    }
+
+    Ok(())
 }
 
 /// 開いた出所フォルダーの後始末（#2029）。
@@ -411,7 +548,7 @@ pub(super) fn remove_emptied_sources(
 /// 枠の意味は「トップレベル項目の名前から始まる、その項目を包んでいたものの列」で、通常の
 /// 転送では**宛先の下に切るサブフォルダー**として読まれる。集中複写はサブフォルダーを切らない
 /// ので、`retry_sources` は同じ列を**名前の頭へ畳む材料**として読む（読み替えの分岐は
-/// `owner.flatten_descend` が持つ）。
+/// `owner.descend` が持つ）。
 ///
 /// ここを空にすると、再試行した項目が接頭辞を失って宛先の直下へ素の名前で落ちる
 /// ——`img/broken` を再試行すると `img_broken_x.png` ではなく `broken_x.png` になり、

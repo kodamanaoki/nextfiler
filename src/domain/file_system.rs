@@ -1305,6 +1305,18 @@ pub enum TransferPlacement {
     KeepFolders,
 }
 
+/// 転送の入口でフォルダーを展開する指示（#1984 / #1439）。ジョブ層が `group_transfer_items` の
+/// 前で行う。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Descend {
+    /// 配下全階層のファイルを 1 件 1 項目へ展開し、宛先で名乗る名前を `separator` で畳む
+    /// （#1984 集中複写 / 集中移動）。
+    Flatten { separator: char },
+    /// 直下の子（ファイルもフォルダーも）をそのまま 1 件 1 項目にして親へ運び、空になった器を
+    /// 消す（#1439 引き上げ）。名前は畳まない。
+    Lift,
+}
+
 /// コピー/移動の対象 1 件（#1644）。
 ///
 /// `path` は**その項目を持つ FS の境界形**、`name` は進捗ダイアログ用の表示名（#467。
@@ -1352,18 +1364,19 @@ pub struct TransferSource {
     /// ——あちらは既にある名前を宛先の 1 段として指すだけだが、こちらは**新しい名前を作る**ので、
     /// Windows が許さない綴り（`* ? " < > |` 等）を作らない側へ倒す（レビュー P2）。
     pub dest_name: Option<String>,
-    /// 配下を降りて 1 ファイル 1 項目へ展開するときの区切り（#1984）。`None` ＝ 降りない。
+    /// 転送の入口でフォルダーを展開する指示（#1984 / #1439）。`None` ＝ 展開しない。
     ///
-    /// `Some(sep)` は「**この項目がディレクトリなら**、配下全階層のファイルを 1 件 1 項目へ
-    /// 展開し、宛先で名乗る名前を `sep` で畳む」という指示。展開そのものはジョブ層が
-    /// `group_transfer_items` の**前**で行う——ローカル同士のネイティブ転送
+    /// [`Descend::Flatten`] は「配下全階層のファイルを 1 件 1 項目へ展開し、宛先で名乗る名前を
+    /// `separator` で畳む」（集中複写 / 集中移動）。[`Descend::Lift`] は「直下の子をそのまま
+    /// 1 段上へ運ぶ」（#1439 引き上げ）——1 段だけで名前は畳まない。どちらも展開そのものは
+    /// ジョブ層が `group_transfer_items` の**前**で行う——ローカル同士のネイティブ転送
     /// （`copy_items_partial`）はトップレベル項目のままシェルへ渡るので、`copy_one_item` の
     /// 中で降りる形ではその経路を通らない。
     ///
     /// 載せるのは `apply_placement`（[`TransferPlacement::Flatten`] かつディレクトリの項目）
     /// だけ。ファイルへ載せないのは、`is_redundant_transfer` が降下対象を「決して冗長でない」
     /// と扱うため——ファイルにも載せると、出所の親を宛先にした素の転送が門番を素通りする。
-    pub flatten_descend: Option<char>,
+    pub descend: Option<Descend>,
 }
 
 impl TransferSource {
@@ -1394,7 +1407,7 @@ impl TransferSource {
                     fs: fs.clone(),
                     rel_dir: Vec::new(),
                     dest_name: None,
-                    flatten_descend: None,
+                    descend: None,
                 }
             })
             .collect()
@@ -1465,12 +1478,12 @@ impl TransferSource {
             .then(|| self.with_dest_name(Some(name.to_string())))
     }
 
-    /// 配下を降りる指示を載せる（#1984）。`None` なら降りない（従来）。
+    /// 転送の入口で展開する指示を載せる（#1984 / #1439）。`None` なら展開しない（従来）。
     ///
     /// 載せるのは `apply_placement` 1 か所。指示であって材料ではないので、検証は無い
     /// ——区切りの綴りは `AppConfig::flatten_separator` が 1 か所で解いた後の値が来る。
-    pub fn with_flatten_descend(mut self, separator: Option<char>) -> Self {
-        self.flatten_descend = separator;
+    pub fn with_descend(mut self, descend: Option<Descend>) -> Self {
+        self.descend = descend;
         self
     }
 
@@ -1674,7 +1687,7 @@ impl std::fmt::Debug for TransferSource {
             .field("name", &self.name)
             .field("fs", &Arc::as_ptr(&self.fs).cast::<()>())
             .field("rel_dir", &self.rel_dir)
-            .field("flatten_descend", &self.flatten_descend)
+            .field("descend", &self.descend)
             .finish()
     }
 }
