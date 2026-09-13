@@ -522,16 +522,45 @@ pub trait FileJob: Send {
 
 /// 転送系ジョブの `resource_keys`（#1475）: 各項目の `(FS, パス)` と宛先の `(FS, パス)`。
 ///
-/// 重複は落とさない——比較器を持たない [`ResourceKey`] を「同じ」で畳むには
-/// `JobManager` 側の比較器が要り、落とさなくても線形比較の回数が項目数ぶん増えるだけ
-/// （選択項目は同じ場所にあることがほとんどで、どのみち同じキーが並ぶ）。
+/// **解決は親フォルダーごとに 1 回**。ローカルパスのキー解決は Win32 を叩き、割り当て済み
+/// ネットワークドライブでは `WNetGetUniversalNameW` が I/O を伴いうる（この開発機の NAS で
+/// 1 回 0.3〜3ms）。数千件の選択を項目ごとに解くと、その間ディスパッチャは完了通知も読めず、
+/// 無関係なジョブまで起こせなくなる。同じ親フォルダーの項目は同じボリューム / 共有に載って
+/// いるので、親の綴り（同じ FS）が一致すれば結果を使い回す。**綴りの一致で引くのは
+/// メモ化だけ**——外れても解決が 1 回増えるだけで、キーの正しさには影響しない。
+///
+/// 返す集合は重複を畳んである（`scheduler::conflicts` で同じ資源とみなすものは 1 つ）。
+/// 畳まなくても正しさは変わらないが、保持中のキーとの線形比較が項目数ぶん増える。
 fn transfer_keys<'a>(
     items: impl Iterator<Item = (&'a dyn FileSystem, &'a std::path::Path)>,
     dest_fs: &dyn FileSystem,
     dest: &std::path::Path,
 ) -> Vec<ResourceKey> {
-    let mut keys: Vec<ResourceKey> = items.map(|(fs, path)| resource_key_of(fs, path)).collect();
-    keys.push(resource_key_of(dest_fs, dest));
+    // (FS の番地, 親フォルダー) → 解決済みキー。
+    let mut resolved: Vec<(usize, std::path::PathBuf, ResourceKey)> = Vec::new();
+    let mut keys: Vec<ResourceKey> = Vec::new();
+    let mut push = |key: ResourceKey| {
+        if !keys.iter().any(|k| super::scheduler::conflicts(k, &key)) {
+            keys.push(key);
+        }
+    };
+    for (fs, path) in items {
+        let fs_addr = fs as *const dyn FileSystem as *const () as usize;
+        let parent = path.parent().unwrap_or(path).to_path_buf();
+        let key = match resolved
+            .iter()
+            .find(|(addr, dir, _)| *addr == fs_addr && *dir == parent)
+        {
+            Some((_, _, key)) => key.clone(),
+            None => {
+                let key = resource_key_of(fs, path);
+                resolved.push((fs_addr, parent, key.clone()));
+                key
+            }
+        };
+        push(key);
+    }
+    push(resource_key_of(dest_fs, dest));
     keys
 }
 

@@ -236,11 +236,10 @@ fn turning_parallel_off_applies_to_later_submissions_only() {
     h.manager.set_parallel_transfers(false);
     let c = h.submit("c", vec![volume("E")]);
     std::thread::sleep(std::time::Duration::from_millis(200));
-    assert_eq!(
-        h.started(),
-        vec!["a", "b"],
-        "オフに戻した後の投入が並走した"
-    );
+    // a と b は並走するので、走り出した順は決まらない（集合で見る）。
+    let mut first_two = h.started();
+    first_two.sort();
+    assert_eq!(first_two, vec!["a", "b"], "オフに戻した後の投入が並走した");
     assert_eq!(h.manager.job_status(c), Some(JobStatus::Queued));
     assert_eq!(
         h.active.load(Ordering::SeqCst),
@@ -249,7 +248,7 @@ fn turning_parallel_off_applies_to_later_submissions_only() {
     );
 
     h.finish(3);
-    assert_eq!(h.started(), vec!["a", "b", "c"]);
+    assert_eq!(h.started().last(), Some(&"c"));
 }
 
 /// 待機中に中止されたジョブは、キーが空いた時点で実行せず `Cancelled` として完了する
@@ -271,4 +270,119 @@ fn a_queued_job_cancelled_while_waiting_completes_as_cancelled() {
             .any(|(_, result)| *result == Err(AppError::OperationCancelled.to_string())),
         "b は Cancelled として完了するべき: {completions:?}"
     );
+}
+
+/// `resource_key` の呼び出し回数を数え、決まったキーを返す FS。
+struct CountingFs {
+    calls: AtomicUsize,
+    key: &'static str,
+}
+
+impl crate::domain::FileSystem for CountingFs {
+    fn list_directory(
+        &self,
+        _: &std::path::Path,
+        _: &mut dyn crate::domain::file_system::ListingSink,
+        _: Option<&AtomicBool>,
+    ) -> Result<(), AppError> {
+        unimplemented!()
+    }
+    fn exists(&self, _: &std::path::Path) -> bool {
+        false
+    }
+    fn list_drives(&self) -> Result<Vec<String>, AppError> {
+        Ok(vec![])
+    }
+    fn get_item(&self, _: &std::path::Path) -> Result<crate::domain::FileItem, AppError> {
+        unimplemented!()
+    }
+    fn resource_key(&self, _: &std::path::Path) -> Option<ResourceKey> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Some(volume(self.key))
+    }
+}
+
+/// 転送ジョブのキー解決は**親フォルダーごとに 1 回**で、同じ資源のキーは 1 つに畳む。
+/// 数千件の選択を項目ごとに解くと、ネットワークドライブの UNC 化（`WNetGetUniversalNameW`）が
+/// その回数だけディスパッチャを塞ぐ。
+#[test]
+fn transfer_keys_are_resolved_once_per_parent_and_deduplicated() {
+    use crate::domain::file_system::TransferSource;
+    use std::path::PathBuf;
+
+    let counting = Arc::new(CountingFs {
+        calls: AtomicUsize::new(0),
+        key: "C",
+    });
+    let fs: Arc<dyn crate::domain::FileSystem> = counting.clone();
+    let items = TransferSource::all_from(
+        vec![
+            PathBuf::from(r"C:\same\a.txt"),
+            PathBuf::from(r"C:\same\b.txt"),
+            PathBuf::from(r"C:\same\c.txt"),
+            PathBuf::from(r"C:\other\d.txt"),
+        ],
+        vec![],
+        &fs,
+    );
+    let job = CopyJob {
+        items,
+        dest: PathBuf::from(r"C:\dest"),
+        dest_fs: fs.clone(),
+        hwnd: None,
+        acl: Default::default(),
+        preserve_dir_timestamps: false,
+        unattended: None,
+        timestamp_tolerance: Default::default(),
+    };
+
+    let keys = job.resource_keys();
+
+    // 親フォルダー 2 つ（same / other）＋ 宛先で 3 回。項目ごとなら 5 回になる。
+    assert_eq!(counting.calls.load(Ordering::SeqCst), 3);
+    // 4 項目と宛先は全部同じボリュームなので、キーは 1 つに畳まれる。
+    assert_eq!(keys.len(), 1, "{keys:?}");
+    assert!(matches!(&keys[0], ResourceKey::Volume(_)));
+}
+
+/// `JobManager` が落ちたらディスパッチャスレッドも終わる（投入口の切断で知る）。
+/// 完了通知を投入と同じチャネルに載せていた形では、受信側が自分で送信端を握るため切断が
+/// 成立せず、`JobManager` を作るたびにスレッドが 1 本ずつ眠ったまま残った。
+#[test]
+fn the_dispatcher_thread_exits_after_the_manager_is_dropped() {
+    let mut h = Harness::new(true);
+    h.submit("a", vec![volume("C")]);
+    h.finish(1);
+
+    let handle = h
+        .manager
+        ._dispatcher_thread
+        .take()
+        .expect("ディスパッチャのハンドル");
+    drop(h);
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = handle.join();
+        let _ = tx.send(());
+    });
+    rx.recv_timeout(wait::ASYNC_RESULT_TIMEOUT)
+        .expect("ディスパッチャスレッドが JobManager の drop 後に終了すること");
+}
+
+/// 落ちた後も待ち行列に残っていたジョブは走らせ切る（#445 の単一ワーカーと同じ）。
+#[test]
+fn jobs_still_queued_when_the_manager_drops_are_run_to_completion() {
+    let h = Harness::new(false);
+    h.submit("a", vec![volume("C")]);
+    h.wait_started(1);
+    h.submit("b", vec![volume("C")]);
+    let notifier = h.notifier.clone();
+    let gate = h.gate.clone();
+    let started = h.started.clone();
+    drop(h);
+
+    gate.store(true, Ordering::SeqCst);
+    notifier.wait_for_completion_count(2);
+    assert_eq!(*started.lock().unwrap(), vec!["a", "b"]);
 }

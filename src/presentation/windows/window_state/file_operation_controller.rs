@@ -635,6 +635,12 @@ impl FileOperationController {
                     slot,
                 },
             );
+            // 窓が開いた＝このジョブは走り出した＝もう順番待ちではない。他の窓の
+            // 「（残り N 件）」はこのジョブを待機として数えたまま止まっているので引き直す
+            // （#1475。並列実行では投入の直後に走り出すジョブがあり、次の投入か完了まで
+            // 隣の窓に「（残り 1 件）」が残った）。直列でも害は無い——走り出せるのは前の
+            // ジョブが完了した後で、そのときは完了側が既に引き直している。
+            Self::refresh_progress_dialog_labels(state);
         }
 
         let Some(entry) = state.ui.progress_dialogs.get_mut(&job_id) else {
@@ -730,9 +736,12 @@ impl FileOperationController {
     /// その後。レーンが空いているときに投入すると、ラベルを組む瞬間の先頭ジョブは `Queued` に
     /// 見えるが、順番待ちではなく「これから走る」だけ。そのまま数えると、検証（Concurrent）の
     /// ダイアログへ「（残り 1 件）」が付いて次のイベントまで残る。**Exclusive に `Running` が
-    /// 1 件も無ければ先頭の 1 件を差し引く**——ワーカーは単一スレッドなので、何も走って
-    /// いなければ先頭は待っていない（完了直後の「A を消した → B を `Running` にする」の隙間も
-    /// 同じ形で、B はまさに走り出すところ）。
+    /// 1 件も無ければ先頭の 1 件を差し引く**——何も走っていなければディスパッチャは必ず先頭を
+    /// 起こすので、先頭は待っていない（完了直後の「A を消した → B を `Running` にする」の隙間も
+    /// 同じ形で、B はまさに走り出すところ）。並列実行（#1475）で走っているジョブがあるときに
+    /// 投入した非競合のジョブも同じく「これから走る」だが、ここでは見分けられない（キーは
+    /// ディスパッチャしか知らない）。そちらは窓が開いた瞬間に全窓のラベルを引き直す
+    /// （`handle_file_op_progress`）ことで消える。
     ///
     /// 中止を頼んだ待機ジョブ（`cancel_requested`）は数える。ワーカーが取り出すまでキューに
     /// 居るのは変わらないので、「溜まっている」という意味では他の待機ジョブと同じ。
@@ -5450,6 +5459,40 @@ mod tests {
                 .iter()
                 .any(|e| matches!(e, ProgressEvent::Label { job_id, .. } if *job_id == job2)),
             "残っている job2 のラベルが更新されているはず: {events:?}"
+        );
+    }
+
+    /// 新しい窓が開いた（＝そのジョブが走り出した）ときは、既に開いている窓のラベルも
+    /// 引き直す（#1475）。並列実行では走っているジョブの隣で投入したジョブが投入の瞬間だけ
+    /// `Queued` に見え、隣の窓の「（残り 1 件）」が次のイベントまで残る。
+    ///
+    /// **落ちる条件**: 窓を作るだけで他の窓のラベルを更新しない実装。
+    #[test]
+    fn opening_a_new_dialog_relabels_the_dialogs_already_open() {
+        let (mut state, dialog, _fs) = setup_test_state();
+        let job1 = crate::application::job_manager::JobId::from_raw(1);
+        let job2 = crate::application::job_manager::JobId::from_raw(2);
+        let window = HWND(std::ptr::null_mut());
+
+        FileOperationController::handle_file_op_progress(
+            &mut state,
+            window,
+            progress_payload(job1, 10, 0),
+        );
+        dialog.progress_events.lock().unwrap().clear();
+
+        FileOperationController::handle_file_op_progress(
+            &mut state,
+            window,
+            progress_payload(job2, 20, 0),
+        );
+
+        let events = dialog.progress_events.lock().unwrap();
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, ProgressEvent::Label { job_id, .. } if *job_id == job1)),
+            "job2 の窓が開いたとき job1 のラベルが引き直されているはず: {events:?}"
         );
     }
 

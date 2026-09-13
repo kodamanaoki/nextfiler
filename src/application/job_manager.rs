@@ -7,7 +7,7 @@ use crate::domain::job_ui::{
     ConflictInfo, ConflictResolution, ConflictResolver, ConflictSide, JobUiDelegate,
     NoopJobUiDelegate,
 };
-use crossbeam_channel::{Receiver, Sender, unbounded};
+use crossbeam_channel::{Receiver, Sender, select, unbounded};
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -771,7 +771,9 @@ type JobRegistry = Arc<std::sync::Mutex<HashMap<JobId, JobEntry>>>;
 ///
 /// [`set_parallel_transfers`]: JobManager::set_parallel_transfers
 pub struct JobManager {
-    sender: Sender<DispatchMsg>,
+    /// Exclusive レーンの投入口。**この送信端を持つのは `JobManager` だけ**——落ちたときに
+    /// ディスパッチャが「もう投入は来ない」と知る手段がこれしか無い。
+    sender: Sender<(JobId, Box<dyn FileJob>)>,
     // Drop 時にディスパッチャスレッドのライフタイムを管理するために保持する（値の読み取りは不要）
     _dispatcher_thread: Option<thread::JoinHandle<()>>,
     /// Exclusive レーンで資源キーの交わらないジョブを並走させるか（#1475）。ディスパッチャと
@@ -864,14 +866,16 @@ impl JobManager {
         folder_size_notifier: Arc<dyn FolderSizeNotifier>,
     ) -> Self {
         let (sender, receiver) = unbounded();
+        let (done_tx, done_rx) = unbounded();
         let cancellation_tokens: CancellationTokenStore =
             Arc::new(std::sync::Mutex::new(HashMap::new()));
         let registry: JobRegistry = Arc::new(std::sync::Mutex::new(HashMap::new()));
         let parallel_transfers = Arc::new(AtomicBool::new(false));
 
         let dispatcher = Dispatcher {
-            receiver,
-            finished: sender.clone(),
+            submissions: receiver,
+            done_rx,
+            done_tx,
             notifier: notifier.clone(),
             cancellation_tokens: cancellation_tokens.clone(),
             registry: registry.clone(),
@@ -1004,7 +1008,7 @@ impl JobManager {
 
         match lane {
             JobLane::Exclusive => {
-                let _ = self.sender.send(DispatchMsg::Submit(id, job));
+                let _ = self.sender.send((id, job));
             }
             JobLane::Concurrent => {
                 let notifier = self.notifier.clone();
@@ -1767,14 +1771,6 @@ impl JobManager {
     }
 }
 
-/// Exclusive レーンのディスパッチャへ届くメッセージ。
-enum DispatchMsg {
-    /// 投入。ジョブ本体は待ち行列へ入り、資源キーはここで解く。
-    Submit(JobId, Box<dyn FileJob>),
-    /// 実行スレッドからの完了。保持していたキーを返す。
-    Finished(JobId),
-}
-
 /// Exclusive レーンで待っているジョブ 1 件。
 struct Pending {
     id: JobId,
@@ -1792,10 +1788,21 @@ struct Pending {
 /// 割り当て済みネットワークドライブでは実 I/O を伴いうるので、UI スレッド（`submit`）ではなく
 /// このスレッドで行う。並列化がオフなら解かずに [`ResourceKey::All`] を与える——オフの利用者に
 /// Win32 の呼び出しもスレッドの並走も一切増やさない。
+///
+/// # 投入と完了は別のチャネル
+///
+/// 完了通知の送信端（`done_tx`）は実行スレッドへ配るためにディスパッチャ自身が持つ。これを
+/// 投入と同じチャネルに載せると、**受信側が自分で送信端を握っている**ので切断が永久に成立せず、
+/// `JobManager` が落ちてもディスパッチャスレッドが `recv` で眠ったまま残る（テストは
+/// `JobManager` を百回以上作るので、その数だけスレッドが溜まる）。投入の送信端は
+/// `JobManager` だけが持ち、その切断＋待ち行列と実行中の両方が空、をこのスレッドの終了条件にする。
 struct Dispatcher {
-    receiver: Receiver<DispatchMsg>,
-    /// 実行スレッドへ配って [`DispatchMsg::Finished`] を返してもらうための送信口。
-    finished: Sender<DispatchMsg>,
+    /// 投入口の受信端。切断＝`JobManager` が落ちた。
+    submissions: Receiver<(JobId, Box<dyn FileJob>)>,
+    /// 実行スレッドからの完了。保持していたキーを返す。
+    done_rx: Receiver<JobId>,
+    /// 実行スレッドへ配る完了の送信口。
+    done_tx: Sender<JobId>,
     notifier: Arc<dyn FileOperationNotifier>,
     cancellation_tokens: CancellationTokenStore,
     registry: JobRegistry,
@@ -1807,30 +1814,50 @@ struct Dispatcher {
 }
 
 impl Dispatcher {
-    /// メッセージが尽きる（`JobManager` が落ち、実行中のジョブも全部終わった）まで回す。
+    /// `JobManager` が落ち、待ち行列と実行中のジョブが両方空になるまで回す。
+    ///
+    /// 落ちた後も待ち行列に残っているジョブは捨てずに走らせ切る（#445 の単一ワーカーが
+    /// channel に残った分を処理し切っていたのと同じ）。
     fn run(mut self) {
-        while let Ok(message) = self.receiver.recv() {
-            match message {
-                DispatchMsg::Submit(id, job) => {
-                    let keys = if self.parallel_transfers.load(Ordering::Relaxed) {
-                        let keys = job.resource_keys();
-                        // 空集合は「何とも競合しない」になってしまう。宣言し忘れは安全側へ。
-                        if keys.is_empty() {
-                            vec![ResourceKey::All]
-                        } else {
-                            keys
-                        }
-                    } else {
-                        vec![ResourceKey::All]
-                    };
-                    self.queue.push_back(Pending { id, job, keys });
-                }
-                DispatchMsg::Finished(id) => {
-                    self.running.retain(|(running_id, _)| *running_id != id);
+        let mut submissions_closed = false;
+        loop {
+            select! {
+                recv(self.submissions) -> message => match message {
+                    Ok((id, job)) => self.enqueue(id, job),
+                    Err(_) => {
+                        submissions_closed = true;
+                        // 切断したチャネルは `select!` で即座に選ばれ続けるので外す。
+                        self.submissions = crossbeam_channel::never();
+                    }
+                },
+                recv(self.done_rx) -> message => {
+                    // `done_tx` は自分が持っているので切断は無い。
+                    if let Ok(id) = message {
+                        self.running.retain(|(running_id, _)| *running_id != id);
+                    }
                 }
             }
             self.dispatch();
+            if submissions_closed && self.queue.is_empty() && self.running.is_empty() {
+                return;
+            }
         }
+    }
+
+    /// 投入されたジョブの資源キーを解いて待ち行列の末尾へ積む。
+    fn enqueue(&mut self, id: JobId, job: Box<dyn FileJob>) {
+        let keys = if self.parallel_transfers.load(Ordering::Relaxed) {
+            let keys = job.resource_keys();
+            // 空集合は「何とも競合しない」になってしまう。宣言し忘れは安全側へ。
+            if keys.is_empty() {
+                vec![ResourceKey::All]
+            } else {
+                keys
+            }
+        } else {
+            vec![ResourceKey::All]
+        };
+        self.queue.push_back(Pending { id, job, keys });
     }
 
     /// 走り出せるジョブを全部起こす。
@@ -1848,15 +1875,14 @@ impl Dispatcher {
             let tokens = self.cancellation_tokens.clone();
             let registry = self.registry.clone();
             let ui = self.ui_delegate.clone();
-            let finished = self.finished.clone();
+            let done = self.done_tx.clone();
             let id = pending.id;
             let job = pending.job;
             thread::spawn(move || {
                 let _com = ComScope::new();
                 JobManager::run_job(id, job, &notifier, &tokens, &registry, &ui);
-                // ディスパッチャが先に居なくなっていれば（`JobManager` が落ちた後）誰も
-                // 受け取らないだけ。
-                let _ = finished.send(DispatchMsg::Finished(id));
+                // ディスパッチャは実行中が空になるまで居るので、必ず受け取られる。
+                let _ = done.send(id);
             });
         }
     }
