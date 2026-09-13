@@ -307,7 +307,6 @@ fn descended_source_key(
     src: &Path,
 ) -> Option<String> {
     let placement = descended.get(src)?;
-    let origin = placement.origin.as_ref()?;
     let top_key = sources.get(&placement.top_src)?;
     if matches!(
         VirtualPath::from_string(top_key),
@@ -315,10 +314,13 @@ fn descended_source_key(
     ) {
         // フラット ID のクラウドは、子自身の境界パス（`gdrive://{id}` 形）が既にその項目
         // 自身を指す。祖先を連ねる必要が無い（[`identity_key_of`] と同じ規則）。
+        // **`origin` は見ない**——Google Drive は名前に `/` を置けるので `origin_of` が
+        // `None` を返す子があるが、キーは名前と無関係に確定する（PR#2070 再レビュー）。
         //
         // [`identity_key_of`]: crate::application::navigator::identity_key_of
         return Some(VirtualPath::from_string(&src.to_string_lossy()).to_canonical_url());
     }
+    let origin = placement.origin.as_ref()?;
     // `origin.rel_dir` の先頭はトップレベル項目自身の実名——`top_key` が既にその項目を
     // 指しているので飛ばし、2 番目以降のセグメントと `origin.name` を継ぐ。
     let mut target = VirtualPath::from_string(top_key);
@@ -1025,5 +1027,41 @@ mod tests {
             &descended,
         );
         assert!(changes.is_empty());
+    }
+
+    /// フラット ID のクラウド（Google Drive）から降りて運んだ子は、`origin` が無くても追従する
+    /// （PR#2070 再レビュー）。Google Drive は名前に `/` を置けるので `origin_of` が `None` を
+    /// 返す子があるが、キーは子自身の id（`gdrive://{id}`）で名前と無関係に確定する。
+    ///
+    /// 落ちる条件: `origin` の有無をフラット ID の判定より先に見る（`/` を含む名前の子だけ
+    /// 追従から漏れる）。
+    #[test]
+    fn a_flat_id_descendant_follows_even_without_an_origin() {
+        let child_key = VirtualPath::from_string("gdrive://child1").to_canonical_url();
+        let (store, red, _) = store_with(&[&child_key]);
+        let top_key = VirtualPath::from_string("gdrive://top1").to_canonical_url();
+        let plan = transfer(true, r"D:\out", &[("gdrive://top1", &top_key)]);
+        let descended = HashMap::from([(
+            PathBuf::from("gdrive://child1"),
+            DescendedPlacement {
+                dest_name: Some("img_a_b.png".to_string()),
+                dest_rel_dir: Vec::new(),
+                // 名前 `a/b.png` は 1 段の子として解釈できないので `origin_of` は `None`。
+                origin: None,
+                top_src: PathBuf::from("gdrive://top1"),
+            },
+        )]);
+
+        let changes = plan.resolve(
+            &store,
+            true,
+            &outcome(&[("gdrive://child1", r"D:\out\img_a_b.png")]),
+            &[],
+            &descended,
+        );
+        assert!(apply_all(&store, &changes));
+
+        assert!(store.assigned_ids(&child_key).is_empty());
+        assert_eq!(store.assigned_ids(&url(r"D:\out\img_a_b.png")), vec![red]);
     }
 }
