@@ -662,6 +662,52 @@ enum EntryBody<'a> {
     Skip,
 }
 
+/// 書き出し 1 回ぶんの大きさ。`io::copy` の 8 KiB ではなく 64 KiB（#2074。検証側の
+/// `VERIFY_READ_CHUNK` と同じ理由＝NAS への要求回数を減らす）。
+const EXTRACT_WRITE_CHUNK: usize = 64 * 1024;
+
+/// `reader` を `outfile` へ書き切り、**書けたバイト数**を返す。
+///
+/// `io::copy` を使わないのは 2 つ——チャンクの大きさを自分で決めるため、そして**チャンクごとに
+/// キャンセルを見る**ため（エントリの開始時だけだと、巨大な 1 件を書き終えるまでボタンが効かない）。
+/// 読み口（`ArchiveSource`）は token が立つと再開せずに失敗を返すので、`read` の失敗では
+/// キャンセルを**先に**見て `OperationCancelled` を優先する（I/O エラーとして出すと、
+/// 止めた利用者に「入出力エラー」のモーダルが出る）。
+fn write_entry(
+    reader: &mut dyn Read,
+    outfile: &mut File,
+    cancellation_token: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<u64, AppError> {
+    let mut buffer = vec![0u8; EXTRACT_WRITE_CHUNK].into_boxed_slice();
+    let mut copied = 0u64;
+    loop {
+        check_cancellation(cancellation_token)?;
+        let n = match reader.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                check_cancellation(cancellation_token)?;
+                return Err(AppError::Io(e));
+            }
+        };
+        outfile.write_all(&buffer[..n]).map_err(AppError::Io)?;
+        copied += n as u64;
+    }
+    Ok(copied)
+}
+
+/// 途中で失敗・キャンセルした書き出しの残骸を消す（#2074）。
+///
+/// 切れたファイルは見た目が完全なファイルと区別できない。#868 の分割・結合と同じく
+/// 「途中で終わったら書きかけは残さない」。消せなかったときは失敗を上書きせず警告に留める
+/// （元の失敗のほうが利用者に必要な情報）。
+fn discard_partial_output(outpath: &Path, name: &str) {
+    if let Err(e) = std::fs::remove_file(outpath) {
+        log::warn!("書きかけの出力を消せませんでした: {name} ({e})");
+    }
+}
+
 /// 1 エントリぶんを展開先へ書き出し、進捗を通知する。
 ///
 /// 「1 エントリにつき通知 1 回・書き出した後に `processed_bytes = total_bytes = エントリの
@@ -678,7 +724,14 @@ enum EntryBody<'a> {
 ///
 /// 申告サイズは全形式で「実際に読める量」と一致する——ZIP は中央ディレクトリの非圧縮サイズ、
 /// 7z はヘッダーの値、tar は sparse なら展開後サイズへ差し替わる（`tar` 側が食い違いを
-/// 自前で弾く）。**書き出しの合流点はここ 1 つ**なので、形式を足しても穴が開かない。
+/// 自前で弾く）。**書き出しの合流点はここ 1 つ**なので、形式を足しても穴が開かない
+/// （読み書きの粒度は [`write_entry`] にまとめてある）。
+///
+/// # 書きかけは残さない（#2074）
+///
+/// 途中で失敗・キャンセルして終わった出力ファイルは、見た目が完全なファイルと区別できない
+/// ので害がある。File 分岐では [`write_entry`] が失敗を返したら、開いたハンドルを閉じた
+/// うえで出力を消してから同じ失敗を返す（#868 の分割・結合と同じ規約）。
 ///
 /// **飛ばしたエントリでも件数は進める**。分母は書庫内の総エントリ数なので、進めないと
 /// `processed_items` が分母に届かず、完了と判定する側（`FileOperationWindowsNotifier`）が
@@ -732,15 +785,25 @@ fn extract_entry(
                 std::fs::create_dir_all(parent).map_err(AppError::Io)?;
             }
             let mut outfile = File::create(&outpath).map_err(AppError::Io)?;
-            let copied = std::io::copy(reader, &mut outfile).map_err(AppError::Io)?;
-            // **書けた量が申告と違うなら成功で返さない**（#1691）。復号器は壊れたストリームを
-            // 正常な終端と読み違えて 0 バイトで `Ok(0)` を返すことがあり、そのまま素通しにすると
-            // 空ファイルを書いて「展開できました」と言うことになる。
-            if copied != size {
-                log::warn!(
-                    "展開したバイト数が書庫の申告と違います: {name} (申告 {size} / 実際 {copied})"
-                );
-                return Err(AppError::ArchiveIntegrityFailed(ctx.archive_name.clone()));
+            let outcome = write_entry(reader, &mut outfile, ctx.cancellation_token).and_then(
+                |copied| {
+                    // **書けた量が申告と違うなら成功で返さない**（#1691）。復号器は壊れた
+                    // ストリームを正常な終端と読み違えて 0 バイトで `Ok(0)` を返すことがあり、
+                    // そのまま素通しにすると空ファイルを書いて「展開できました」と言うことになる。
+                    if copied != size {
+                        log::warn!(
+                            "展開したバイト数が書庫の申告と違います: {name} (申告 {size} / 実際 {copied})"
+                        );
+                        return Err(AppError::ArchiveIntegrityFailed(ctx.archive_name.clone()));
+                    }
+                    Ok(())
+                },
+            );
+            // ハンドルを閉じてから消す（開いたままでは Windows で削除できない）。
+            drop(outfile);
+            if let Err(e) = outcome {
+                discard_partial_output(&outpath, name);
+                return Err(e);
             }
         }
         (None, _) => {
@@ -3768,6 +3831,261 @@ mod tests {
             EntryBody::File(&mut body),
         )
         .expect("申告どおりの本体まで弾いている");
+    }
+
+    /// 読み取りが途中で失敗する `Read`。3 回だけ 1024 バイトずつ返し、4 回目で
+    /// os error 59（NAS 越しの書庫で実測した種別）を返す。
+    struct FailAfterReads {
+        reads: usize,
+    }
+
+    impl Read for FailAfterReads {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.reads < 3 {
+                self.reads += 1;
+                let n = 1024.min(buf.len());
+                buf[..n].fill(0);
+                Ok(n)
+            } else {
+                Err(std::io::Error::from_raw_os_error(59))
+            }
+        }
+    }
+
+    /// **読み取りが途中で失敗したら、書きかけの出力を消す**（#2074）。
+    ///
+    /// #868 の分割・結合と同じ規約——途中で終わった出力は見た目が完全なファイルと
+    /// 区別できないので、残さない。
+    #[test]
+    fn extract_entry_removes_the_partial_output_when_the_read_fails_midway() {
+        let temp = tempfile::tempdir().unwrap();
+        let dest = temp.path().join("dest");
+        fs::create_dir_all(&dest).unwrap();
+        let src = temp.path().join("broken.zip");
+
+        let req = ExtractRequest {
+            src: &src,
+            dest: &dest,
+            dest_real: fs::canonicalize(&dest).unwrap(),
+            zip_code_page: CP_UTF8,
+            password_source: None,
+            options: ExtractOptions::default(),
+            progress_callback: None,
+            cancellation_token: None,
+        };
+        let ctx = req.context(1, SingleRootProbe::new());
+
+        let mut processed = 0;
+        let mut reader = FailAfterReads { reads: 0 };
+        let err = extract_entry(
+            &ctx,
+            &mut processed,
+            "a.bin",
+            4096,
+            EntryBody::File(&mut reader),
+        )
+        .expect_err("read の失敗なのに成功した");
+        assert!(
+            matches!(&err, AppError::Io(e) if e.raw_os_error() == Some(59)),
+            "os error 59 のまま伝わっていない: {err:?}"
+        );
+        assert!(
+            !dest.join("a.bin").exists(),
+            "読み取り失敗なのに書きかけの出力が残っている"
+        );
+        assert_eq!(processed, 0, "失敗したのに件数が進んでいる");
+    }
+
+    /// 指定した長さだけ読める `Read`。申告サイズより短く終わる状況を作る。
+    struct ShortRead {
+        remaining: usize,
+    }
+
+    impl Read for ShortRead {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.remaining == 0 {
+                return Ok(0);
+            }
+            let n = self.remaining.min(buf.len());
+            buf[..n].fill(0xAB);
+            self.remaining -= n;
+            Ok(n)
+        }
+    }
+
+    /// **申告より早く終わる本体（`Ok(0)`）でも、書きかけの出力を消す**（#2074）。
+    ///
+    /// [`an_entry_that_ends_before_its_declared_size_fails`] は失敗そのものを見ている。
+    /// こちらは失敗のあとに残骸が残らないことを見る。対照として、申告どおりなら
+    /// 出力が残ることも確かめる（照合を「常に失敗」にしても緑にならないように）。
+    #[test]
+    fn extract_entry_removes_the_partial_output_when_the_entry_ends_short() {
+        let temp = tempfile::tempdir().unwrap();
+        let dest = temp.path().join("dest");
+        fs::create_dir_all(&dest).unwrap();
+        let src = temp.path().join("broken.zip");
+
+        let req = ExtractRequest {
+            src: &src,
+            dest: &dest,
+            dest_real: fs::canonicalize(&dest).unwrap(),
+            zip_code_page: CP_UTF8,
+            password_source: None,
+            options: ExtractOptions::default(),
+            progress_callback: None,
+            cancellation_token: None,
+        };
+        let ctx = req.context(2, SingleRootProbe::new());
+
+        let mut processed = 0;
+        let mut reader = ShortRead { remaining: 1024 };
+        let err = extract_entry(
+            &ctx,
+            &mut processed,
+            "a.bin",
+            4096,
+            EntryBody::File(&mut reader),
+        )
+        .expect_err("申告 4096 バイトに対して 1024 バイトしか無いのに成功した");
+        assert!(
+            matches!(&err, AppError::ArchiveIntegrityFailed(_)),
+            "整合性エラーで落ちていない: {err:?}"
+        );
+        assert!(
+            !dest.join("a.bin").exists(),
+            "早く終わった本体なのに書きかけの出力が残っている"
+        );
+
+        // 対照: 申告どおりなら出力が残る。
+        let mut reader = ShortRead { remaining: 1024 };
+        extract_entry(
+            &ctx,
+            &mut processed,
+            "b.bin",
+            1024,
+            EntryBody::File(&mut reader),
+        )
+        .expect("申告どおりの本体まで弾いている");
+        assert_eq!(
+            fs::metadata(dest.join("b.bin")).unwrap().len(),
+            1024,
+            "申告どおりの本体が書き出されていない"
+        );
+        assert_eq!(processed, 1, "成功した件数が進んでいない");
+    }
+
+    /// **エントリの途中でキャンセルしたら、書きかけの出力を消す**（#2074）。
+    ///
+    /// [`CancelAfterFirstRead`] は 1 回目の `read` の直後にキャンセル token を立てる
+    /// 決定的なモック（検証側のテストで使っているものをそのまま流用する）。`write_entry`
+    /// はチャンクごとにキャンセルを見るので、2 回目の `read` の手前で止まるはずである。
+    #[test]
+    fn extract_entry_returns_cancelled_and_leaves_nothing_when_cancelled_mid_entry() {
+        let temp = tempfile::tempdir().unwrap();
+        let dest = temp.path().join("dest");
+        fs::create_dir_all(&dest).unwrap();
+        let src = temp.path().join("broken.zip");
+        let token = std::sync::atomic::AtomicBool::new(false);
+
+        let req = ExtractRequest {
+            src: &src,
+            dest: &dest,
+            dest_real: fs::canonicalize(&dest).unwrap(),
+            zip_code_page: CP_UTF8,
+            password_source: None,
+            options: ExtractOptions::default(),
+            progress_callback: None,
+            cancellation_token: Some(&token),
+        };
+        let ctx = req.context(1, SingleRootProbe::new());
+
+        let mut processed = 0;
+        let mut reader = CancelAfterFirstRead {
+            token: &token,
+            reads: 0,
+        };
+        let size = (CancelAfterFirstRead::MAX_READS * EXTRACT_WRITE_CHUNK) as u64;
+        let err = extract_entry(
+            &ctx,
+            &mut processed,
+            "a.bin",
+            size,
+            EntryBody::File(&mut reader),
+        )
+        .expect_err("キャンセルしたのに成功した");
+        assert!(
+            matches!(err, AppError::OperationCancelled),
+            "キャンセルとして返っていない: {err:?}"
+        );
+        assert!(
+            !dest.join("a.bin").exists(),
+            "キャンセルしたのに書きかけの出力が残っている"
+        );
+    }
+
+    /// `read` の直後にキャンセルが立ち、続けて `read` 自体もエラーを返す `Read`。
+    /// 「読み取りの失敗」と「キャンセル」が同時に起きたときの優先順位を見る。
+    struct CancelThenFail<'a> {
+        token: &'a std::sync::atomic::AtomicBool,
+        reads: usize,
+    }
+
+    impl Read for CancelThenFail<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.reads += 1;
+            if self.reads == 1 {
+                let n = 1024.min(buf.len());
+                buf[..n].fill(0);
+                Ok(n)
+            } else {
+                self.token.store(true, std::sync::atomic::Ordering::Relaxed);
+                Err(std::io::Error::from_raw_os_error(59))
+            }
+        }
+    }
+
+    /// **キャンセルした直後の読み取り失敗は、I/O エラーでなくキャンセルとして返す**（#2074）。
+    ///
+    /// 止めた利用者に「入出力エラー」のモーダルが出ないように、`read` が失敗した後も
+    /// キャンセルを確かめてから `AppError` を選ぶ。
+    #[test]
+    fn extract_entry_treats_a_read_failure_after_cancellation_as_cancelled() {
+        let temp = tempfile::tempdir().unwrap();
+        let dest = temp.path().join("dest");
+        fs::create_dir_all(&dest).unwrap();
+        let src = temp.path().join("broken.zip");
+        let token = std::sync::atomic::AtomicBool::new(false);
+
+        let req = ExtractRequest {
+            src: &src,
+            dest: &dest,
+            dest_real: fs::canonicalize(&dest).unwrap(),
+            zip_code_page: CP_UTF8,
+            password_source: None,
+            options: ExtractOptions::default(),
+            progress_callback: None,
+            cancellation_token: Some(&token),
+        };
+        let ctx = req.context(1, SingleRootProbe::new());
+
+        let mut processed = 0;
+        let mut reader = CancelThenFail {
+            token: &token,
+            reads: 0,
+        };
+        let err = extract_entry(
+            &ctx,
+            &mut processed,
+            "a.bin",
+            8192,
+            EntryBody::File(&mut reader),
+        )
+        .expect_err("失敗したのに成功した");
+        assert!(
+            matches!(err, AppError::OperationCancelled),
+            "Io ではなくキャンセルとして返るべき: {err:?}"
+        );
+        assert!(!dest.join("a.bin").exists(), "書きかけの出力が残っている");
     }
 
     /// **正しい鍵を渡せば展開できる**（ZIP / 7z）。1 周目は鍵なしなので、尋ねられるのは 1 回。
