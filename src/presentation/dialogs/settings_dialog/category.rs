@@ -47,6 +47,7 @@ pub mod panel_language;
 pub mod panel_mark_presets;
 pub mod panel_migemo;
 pub mod panel_open;
+pub mod panel_parallel;
 pub mod panel_settings_transfer;
 pub mod panel_startup;
 pub mod panel_tab;
@@ -183,6 +184,16 @@ pub const CATEGORIES: &[CategorySpec] = &[
         parent: Some("file-operations"),
         make_panel: Some(|hwnd, font, dpi, deps| {
             panel_timestamps::create(hwnd, font, dpi, deps.config)
+        }),
+    },
+    // 並列実行（#1475）。無関係な宛先どうしを並列に走らせるか。**同じ `[file_operations]` を
+    // 触る 3 枚目**で clone-modify-write。
+    CategorySpec {
+        id: "file-operations-parallel",
+        i18n_key: "dialog-settings-category-file-operations-parallel",
+        parent: Some("file-operations"),
+        make_panel: Some(|hwnd, font, dpi, deps| {
+            panel_parallel::create(hwnd, font, dpi, deps.config)
         }),
     },
     // 確認と自動化（#1448 / #1484）。確認をどこで出す / 出さないか。「ファイル操作」の隣に
