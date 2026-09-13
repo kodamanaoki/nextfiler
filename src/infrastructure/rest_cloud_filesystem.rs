@@ -1843,10 +1843,14 @@ impl<P: CloudProvider> WritableFileSystem for RestCloudFileSystem<P> {
         dest_dir: &Path,
         new_name: &str,
         _owner: Option<isize>,
-    ) -> Result<(), AppError> {
+        cancellation_token: Option<&AtomicBool>,
+    ) -> (Option<PathBuf>, Result<(), AppError>) {
         let parent = self.provider.duplicate_parent(src, dest_dir);
-        block_on_async(async {
-            let token = self.get_token()?;
+        let outcome = block_on_async(async {
+            let token = match self.get_token() {
+                Ok(t) => t,
+                Err(e) => return (None, Err(e)),
+            };
             let http = self.http(&token);
             // 複製もコピーと同じく新しいオブジェクトを作る（#1835）。ローカルの複製は
             // シェル転送が更新日時を保つので、揃えないと同じ「複製」が FS によって割れる。
@@ -1858,6 +1862,8 @@ impl<P: CloudProvider> WritableFileSystem for RestCloudFileSystem<P> {
             //
             // 進捗の器は捨てる（`duplicate_item` にコールバックが無い）。複製は 1 件の生成で、
             // 件数の進捗は呼び出し元の `DuplicateJob` が項目ごとに出している。
+            // 中止の旗は `copy_item` の再帰へ渡す（#2066）——フォルダーの階層再現は子の間で
+            // 止まれる。
             let mut ctx = CopyCtx {
                 http: &http,
                 progress: CopyProgress {
@@ -1865,16 +1871,32 @@ impl<P: CloudProvider> WritableFileSystem for RestCloudFileSystem<P> {
                     processed: 0,
                     total: 1,
                 },
-                cancel: None,
+                cancel: cancellation_token,
                 reproduced: Vec::new(),
                 // 複製は `preserve_dir_timestamps`（#1486）の対象外——採っても渡す先が無い。
                 dir_times: Vec::new(),
                 visited: Vec::new(),
             };
-            self.copy_item(&mut ctx, src, parent, Some(new_name), new_name)
+            let res = self
+                .copy_item(&mut ctx, src, parent, Some(new_name), new_name)
                 .await
-                .map(|_| ())
-        })?
+                .map(|_| ());
+            // 器（フォルダー）は `copy_tree` が実 id を `reproduced` の先頭へ積む（親は必ず
+            // 子より先に並ぶ）ので、それを合流点にする。`copy_one`（ファイル）は id を返さない
+            // ので、成功したときだけ合成パスで代える（従来と同じ。合成パスはフラット ID の FS
+            // では `exists` で解決できない——`resolve_existing` の doc——が、複製の Undo は
+            // ごみ箱送りなのでローカル限定で、クラウドの記録は履歴の順序を守る印にしかならない）。
+            // 中止・失敗で器も無ければ何も作っていない（#2066 PR#2067 レビュー P1）。
+            let made = ctx.reproduced.first().cloned().or_else(|| {
+                res.is_ok()
+                    .then(|| crate::domain::fs_boundary_path::join_child(parent, new_name))
+            });
+            (made, res)
+        });
+        match outcome {
+            Ok((made, res)) => (made, res),
+            Err(e) => (None, Err(e)),
+        }
     }
 
     /// 更新日時だけを書き換える（`created` / `accessed` は握り潰す）。

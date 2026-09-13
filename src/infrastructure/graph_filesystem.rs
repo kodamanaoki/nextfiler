@@ -1718,10 +1718,17 @@ impl<P: GraphProvider> WritableFileSystem for GraphFileSystem<P> {
         _dest_dir: &Path,
         new_name: &str,
         _owner: Option<isize>,
-    ) -> Result<(), AppError> {
+        // **旗は渡さない**（#2066 PR レビュー）。Graph のコピーはフォルダーごと 1 回の POST で
+        // サーバー側が運び、202 の後にこちらが見られるのは monitor URL の監視だけ。旗で監視を
+        // 打ち切ると `OperationCancelled` を返した後もサーバーではコピーが進み、宛先が遅れて
+        // 現れるのに `DuplicateJob` の実績には載らない（Undo 不能）。止められないものを
+        // 「中止した」と言わない——中止は項目の間（`DuplicateJob` のループ）だけで効く。
+        _cancellation_token: Option<&AtomicBool>,
+    ) -> (Option<PathBuf>, Result<(), AppError>) {
         let dest_parent = src.parent().unwrap_or_else(|| Path::new(""));
-        // 複製名は一意名解決済みなので衝突しない＝上書きは要らない（#1102）。
-        block_on_async(self.copy_item_async(
+        // 複製名は一意名解決済みなので衝突しない＝上書きは要らない（#1102）。1 往復で終わるので
+        // 部分生成物は無い。成功なら宛先、失敗なら何も作っていない。
+        let res = block_on_async(self.copy_item_async(
             src,
             dest_parent,
             Some(new_name),
@@ -1730,7 +1737,12 @@ impl<P: GraphProvider> WritableFileSystem for GraphFileSystem<P> {
             1,
             0,
             false,
-        ))?
+        ))
+        .and_then(|r| r);
+        let made = res
+            .is_ok()
+            .then(|| crate::domain::fs_boundary_path::join_child(dest_parent, new_name));
+        (made, res)
     }
 
     fn update_timestamps(

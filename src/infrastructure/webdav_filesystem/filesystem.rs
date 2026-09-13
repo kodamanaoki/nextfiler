@@ -682,12 +682,21 @@ impl WritableFileSystem for WebDavFileSystem {
         dest_dir: &Path,
         new_name: &str,
         _owner: Option<isize>,
-    ) -> Result<(), AppError> {
+        // 複製は provider の 1 呼び出し（COPY 1 本）で終わるので、途中で旗を見る場が無い（#2066）。
+        _cancellation_token: Option<&AtomicBool>,
+    ) -> (Option<PathBuf>, Result<(), AppError>) {
         let src_path = to_server_path(src);
         let target = join_server_path(&to_server_path(dest_dir), new_name);
-        // 複製先は新規名のため上書きしない。
-        let outcome = block_on_async(self.client.copy(&src_path, &target, false))??;
-        expect_completed(outcome, &target)
+        // 複製先は新規名のため上書きしない。1 往復で終わるので部分生成物は無い。成功なら
+        // 宛先、失敗なら何も作っていない（宛先は FS 境界形。サーバーパスの `target` ではない）。
+        let res = (|| -> Result<(), AppError> {
+            let outcome = block_on_async(self.client.copy(&src_path, &target, false))??;
+            expect_completed(outcome, &target)
+        })();
+        let made = res
+            .is_ok()
+            .then(|| crate::domain::fs_boundary_path::join_child(dest_dir, new_name));
+        (made, res)
     }
 
     fn update_timestamps(
@@ -1538,7 +1547,9 @@ mod tests {
                     Path::new("/dav"),
                     "a - コピー.txt",
                     None,
+                    None,
                 )
+                .1
                 .expect_err("既存名への複製は失敗する");
             assert!(matches!(err, AppError::AlreadyExists(_)), "got {err:?}");
         })

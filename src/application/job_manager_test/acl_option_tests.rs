@@ -148,8 +148,10 @@ impl WritableFileSystem for RecordingAclFs {
         dest_dir: &Path,
         new_name: &str,
         owner: Option<isize>,
-    ) -> Result<(), AppError> {
-        self.base.duplicate_item(src, dest_dir, new_name, owner)
+        cancellation_token: Option<&std::sync::atomic::AtomicBool>,
+    ) -> (Option<PathBuf>, Result<(), AppError>) {
+        self.base
+            .duplicate_item(src, dest_dir, new_name, owner, cancellation_token)
     }
     fn update_timestamps(
         &self,

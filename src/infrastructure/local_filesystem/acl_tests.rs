@@ -458,7 +458,9 @@ fn duplicate_applies_the_parents_inheritance_and_drops_explicit_aces() {
     let src = fx.src_file("a.txt");
     grant_explicit(&src, EXPLICIT_SID);
 
-    transfer::duplicate_item(&src, "b.txt", None).expect("複製");
+    transfer::duplicate_item(&src, "b.txt", None, None)
+        .1
+        .expect("複製");
 
     let after = read_security(&fx.src.join("b.txt"));
     assert!(

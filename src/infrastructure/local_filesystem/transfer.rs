@@ -1246,80 +1246,332 @@ fn duplicate_flags(owner_hwnd: HWND) -> FILEOPERATION_FLAGS {
 /// 単一項目を同じ親フォルダーへ別名でコピーする（複製）。
 ///
 /// copy/move と違い、**owner を持つ呼び出しでは `FOF_SILENT` を付けない**（#1021。判定は
-/// [`duplicate_flags`]）。`DuplicateJob` は `JobContext` を使わず、この関数も `ProgressSink` を
-/// `Advise` しないため進捗通知が一切発生せず、自前の進捗ダイアログは生成されない（生成条件は
-/// 最初の進捗通知受信。`docs/dev/specs/ui/dialogs/progress.md`）。ここでシェル進捗まで消すと、
-/// 大きなファイルの複製中に進捗もキャンセル手段も無くなる。owner を持たない呼び出し
-/// （テスト）だけは抑止する——そちらに見せる相手は居ない（#1922）。
-pub fn duplicate_item(src: &Path, new_name: &str, owner: Option<isize>) -> Result<(), AppError> {
-    validation::validate_new_file_name(new_name)?;
+/// [`duplicate_flags`]）。この関数が `Advise` する [`ProgressSink`] は**中止の旗だけを見る**
+/// （進捗コールバック無し）ので、シェルからの通知はここで止まり、上の `DuplicateJob` へ
+/// バイト進捗が届くことはない。自前の進捗ダイアログを出す材料は `DuplicateJob` が項目ごとに
+/// 出す件数の進捗だけで、1 件の複製では表示条件（`processed_items > 0`）に届かず生成されない
+/// （`docs/dev/specs/ui/dialogs/progress.md`）。だからここでシェル進捗まで消すと、大きな
+/// ファイルの複製中に進捗表示が無くなる。owner を持たない呼び出し（テスト）だけは抑止する
+/// ——そちらに見せる相手は居ない（#1922）。
+///
+/// # 中止はシェルの窓とアプリの「中止」の 2 口、合流点は `PerformOperations` の中断（#2066）
+///
+/// `cancellation_token` は `DuplicateJob` が `JobContext` の旗をそのまま渡す。旗が立つと sink の
+/// 各コールバック（[`ProgressSink::check_cancel`]）が `ERROR_CANCELLED` を返し、シェルが操作を
+/// 中断する。以前は sink を `Advise` していなかったので、ジョブ一覧の「ジョブを中止」は
+/// **項目の間でしか効かず**、利用者が選ぶのは大抵 1 件なので 2 GB のファイルも 20000 件の
+/// フォルダーも完走した（#2020 の実機検証）。シェルの窓の「キャンセル」はそれ以前から
+/// 効いていて、どちらも `PerformOperations` の結末に集まる。
+///
+/// 結末の読み方は [`transfer_items`] と同じ 2 段。`Err` はコードで
+/// [`win32_error_codes::is_cancelled`]、`Ok` でも `GetAnyOperationsAborted()` が真なら
+/// **成功とは言わない**（#578）。1 件の操作なので、#1904 が転送で分けた「スキップで説明の付く
+/// 中断」は起きない。
+///
+/// # 戻り値の `.0`——**一時名**で自分の生成物だけを返す（PR#2067 レビュー P1）
+///
+/// フォルダーの複製を途中で止めると、シェルは運び終えた子を消さない（実測: 20000 件中 89 件が
+/// 残った。ファイル 1 件なら部分ファイルは消される）。残った宛先を実績に載せないと、履歴が
+/// 積まれず次の `Z` が 1 つ前の無関係な操作を取り消す。ただし**他人の項目を返してはならない**
+/// （Undo がそれをごみ箱へ送る）。シェルは中止したトップレベルの `PostCopyItem` を成功として
+/// 通知しないので、捕捉で宛先の実体を引くこともできない。
+///
+/// そこで**この呼び出しに固有の一時名**（[`duplicate_temp_name`]）でコピーさせ、成功したら
+/// 置換なしの `MoveFileExW`（[`rename_no_replace`]）で本来の名前へ改名する。一時名の下に在る
+/// ものは何であれこの操作が作ったものなので、中止・失敗で残った部分生成物は所有権を問わずに
+/// 返せる（[`settle_partial`]。本来の名前が空いていればそこへ寄せ、空いていなければ一時名の
+/// まま返す）。「呼ぶ前後で宛先が在るか」を比べる形は採らない——名前入力ダイアログは既存名を
+/// 弾かないので、利用者が既存名を打ってシェルの上書き確認で「置き換える」を選ぶと前から在った
+/// 項目を生成物として記録し、他プロセスが同じ名前を同時に作る窓でも他人の物を掴む。
+///
+/// **呼ぶ前から宛先が在れば [`AppError::AlreadyExists`] で返し、シェルを呼ばない。** 複製は
+/// 一意名を解決してから呼ぶ操作で、上書きは契約に無い（S3 / WebDAV / Graph の複製も既存名を
+/// 拒む）。この検査と一時名の間に他プロセスが本来の名前を取っても、コピーは一時名へ着地して
+/// 改名だけが `AlreadyExists` で失敗し、完成した複製は一時名のまま `.0` で返る（利用者が名前を
+/// 直せる。上書きは起きない）。
+///
+/// 費用: シェルの進行状況窓には一時名（`名前.nfdup-…`）が出る。
+///
+/// [`ProgressSink::check_cancel`]: crate::infrastructure::local_filesystem::progress_sink::ProgressSink
+pub fn duplicate_item(
+    src: &Path,
+    new_name: &str,
+    owner: Option<isize>,
+    cancellation_token: Option<&std::sync::atomic::AtomicBool>,
+) -> (Option<PathBuf>, Result<(), AppError>) {
+    if let Err(e) = validation::validate_new_file_name(new_name) {
+        return (None, Err(e));
+    }
     let src = crate::domain::virtual_path::normalize_path_buf(src);
     // 複製も [`transfer_items`] と同じシェル解決を通るので、末尾ピリオド / スペースの名前を
     // 渡すと**隣の項目を複製する**（実測 2026-08-16: `dot.` の複製が `Ok` を返し、できた
     // ファイルの中身は隣の `dot` のものだった。エラーにならないぶん転送より気付けない）。
     // 名前の形で分かるのでシェルへ渡す前に返す（#1720）。
     if win32_path::has_shell_unaddressable_component(&src) {
-        return Err(AppError::ItemsNotTransferred(display_names(
-            std::slice::from_ref(&src),
-        )));
+        return (
+            None,
+            Err(AppError::ItemsNotTransferred(display_names(
+                std::slice::from_ref(&src),
+            ))),
+        );
     }
     let owner_hwnd = owner
         .map(|h| HWND(h as *mut _))
         .unwrap_or(HWND(std::ptr::null_mut()));
-    let file_op: IFileOperation = unsafe {
-        CoCreateInstance(&FileOperation, None, CLSCTX_ALL).map_err(|e| AppError::Io(e.into()))?
-    };
+    let file_op: IFileOperation =
+        match unsafe { CoCreateInstance(&FileOperation, None, CLSCTX_ALL) } {
+            Ok(f) => f,
+            Err(e) => return (None, Err(AppError::Io(e.into()))),
+        };
 
     unsafe {
         if !owner_hwnd.0.is_null() {
             let _ = file_op.SetOwnerWindow(owner_hwnd);
         }
-        file_op
-            .SetOperationFlags(duplicate_flags(owner_hwnd))
-            .map_err(|e| AppError::Io(e.into()))?;
+        if let Err(e) = file_op.SetOperationFlags(duplicate_flags(owner_hwnd)) {
+            return (None, Err(AppError::Io(e.into())));
+        }
+
+        // 中止の旗だけを見る sink（#2066）。進捗コールバックを渡さないので、シェルの通知は
+        // ここで止まり、自前の進捗ダイアログの生成条件（進捗通知）には触れない。
+        // `Advise` の失敗（cookie 0）は無視する——旗が届かないだけで複製そのものは成立する。
+        let cancel_ptr = cancellation_token.map(|t| t as *const _);
+        let sink: IFileOperationProgressSink = ProgressSink::new(cancel_ptr, None).into();
+        let cookie = file_op.Advise(&sink).unwrap_or(0);
 
         let src_wide = to_wide(src.as_os_str());
-        let src_item: IShellItem = SHCreateItemFromParsingName(PCWSTR(src_wide.as_ptr()), None)
-            .map_err(|e| AppError::Io(e.into()))?;
+        let src_item: IShellItem =
+            match SHCreateItemFromParsingName(PCWSTR(src_wide.as_ptr()), None) {
+                Ok(item) => item,
+                Err(e) => return (None, Err(AppError::Io(e.into()))),
+            };
 
-        let new_name_wide: Vec<u16> = new_name.encode_utf16().chain(std::iter::once(0)).collect();
+        let Some(parent_path) = src.parent() else {
+            return (
+                None,
+                Err(AppError::InvalidPath(
+                    "Source has no parent".to_string().into(),
+                )),
+            );
+        };
+        let parent_wide = to_wide(parent_path.as_os_str());
+        let parent_item: IShellItem =
+            match SHCreateItemFromParsingName(PCWSTR(parent_wide.as_ptr()), None) {
+                Ok(item) => item,
+                Err(e) => return (None, Err(AppError::Io(e.into()))),
+            };
+        // 複製は上書きしない（doc の節）。在るなら他 FS と同じ `AlreadyExists` で、シェルは呼ばない。
+        let dest = parent_path.join(new_name);
+        if dest.exists() {
+            return (None, Err(AppError::AlreadyExists(new_name.to_string())));
+        }
+        // シェルには一時名で作らせ、成功後に本来の名前へ改名する（doc の節）。
+        let temp_name = duplicate_temp_name(new_name);
+        let temp_path = parent_path.join(&temp_name);
+        let temp_name_wide: Vec<u16> = temp_name.encode_utf16().chain(std::iter::once(0)).collect();
 
-        if let Some(parent_path) = src.parent() {
-            let parent_wide = to_wide(parent_path.as_os_str());
-            let parent_item: IShellItem =
-                SHCreateItemFromParsingName(PCWSTR(parent_wide.as_ptr()), None)
-                    .map_err(|e| AppError::Io(e.into()))?;
-
-            // queue の失敗を捨てない（#1720）。捨てると空の `PerformOperations()` が返す
-            // `E_UNEXPECTED`＝「致命的なエラーです。」だけが出て、理由が利用者に伝わらない。
-            file_op
-                .CopyItem(
-                    &src_item,
-                    &parent_item,
-                    PCWSTR(new_name_wide.as_ptr()),
-                    None,
-                )
-                .map_err(|e| AppError::Io(e.into()))?;
-            let op_res = file_op.PerformOperations();
-            if let Err(e) = op_res {
+        // queue の失敗を捨てない（#1720）。捨てると空の `PerformOperations()` が返す
+        // `E_UNEXPECTED`＝「致命的なエラーです。」だけが出て、理由が利用者に伝わらない。
+        if let Err(e) = file_op.CopyItem(
+            &src_item,
+            &parent_item,
+            PCWSTR(temp_name_wide.as_ptr()),
+            None,
+        ) {
+            return (None, Err(AppError::Io(e.into())));
+        }
+        let op_res = file_op.PerformOperations();
+        if cookie != 0 {
+            let _ = file_op.Unadvise(cookie);
+        }
+        let failure = match op_res {
+            Err(e) => {
                 let code = e.code().0 as u32;
-                if code == 0x80270000 || code == 0x800704C7 {
-                    return Err(AppError::OperationCancelled);
+                if win32_error_codes::is_cancelled(code) {
+                    Some(AppError::OperationCancelled)
+                } else {
+                    Some(AppError::Io(e.into()))
                 }
-                return Err(AppError::Io(e.into()));
             }
-        } else {
-            return Err(AppError::InvalidPath(
-                "Source has no parent".to_string().into(),
-            ));
+            // `S_OK` でも中断の印が立っていれば成功と言わない（#578。読み方は doc）。
+            Ok(()) => file_op
+                .GetAnyOperationsAborted()
+                .map(|b| b.as_bool())
+                .unwrap_or(false)
+                .then_some(AppError::OperationCancelled),
+        };
+        match failure {
+            Some(e) => (settle_partial(&temp_path, &dest), Err(e)),
+            None => match rename_no_replace(&temp_path, &dest) {
+                Ok(()) => (Some(dest), Ok(())),
+                // 完成した複製は一時名のまま残っている。実績としては返す（Undo で戻せる）。
+                Err(e) => (Some(temp_path), Err(e)),
+            },
         }
     }
-    Ok(())
+}
+
+/// 複製がシェルに作らせる**この呼び出しに固有の一時名**（[`duplicate_item`] の doc）。
+///
+/// 本来の名前を先頭に置くのは、進行状況窓や途中で残った項目を見た利用者が何の複製か分かる
+/// ように。プロセス id と時刻で修飾し、同じ名前の複製が並行しても衝突しない。末尾が英数字なので
+/// [`validation::validate_new_file_name`] を通った `new_name` に足しても異常名にはならない。
+///
+/// **成分の上限（[`MAX_NAME_UTF16_UNITS`] = 255）に収める**（PR#2067 レビュー P2）。
+/// `validate_new_file_name` は長さを見ないので、255 単位ぎりぎりの有効な名前に接尾辞を足すと
+/// 一時名だけが上限を超えて `CopyItem` が拒み、**従来は複製できた名前が複製できなくなる**。
+/// 元名の側を UTF-16 単位で切り詰め、識別用の接尾辞は必ず残す。切る位置がサロゲート対の間なら
+/// 上位サロゲートも落とす——未対のサロゲートを作ると `String` に戻せない。
+///
+/// [`MAX_NAME_UTF16_UNITS`]: crate::domain::file_name::MAX_NAME_UTF16_UNITS
+fn duplicate_temp_name(new_name: &str) -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let suffix = format!(".nfdup-{:x}-{nanos:x}", std::process::id());
+    let budget = crate::domain::file_name::MAX_NAME_UTF16_UNITS - suffix.encode_utf16().count();
+    let mut stem: Vec<u16> = new_name.encode_utf16().take(budget).collect();
+    if matches!(stem.last(), Some(u) if (0xD800..=0xDBFF).contains(u)) {
+        stem.pop();
+    }
+    let mut name = String::from_utf16(&stem).expect("UTF-16 境界で切っている");
+    name.push_str(&suffix);
+    name
+}
+
+/// 置換なしの改名（`MoveFileExW`、フラグ 0）。宛先が在れば [`AppError::AlreadyExists`]。
+///
+/// `std::fs::rename` は Windows で `MOVEFILE_REPLACE_EXISTING` を付けるので使わない——同名の
+/// 既存項目をごみ箱にも残さず消す（`crud::rename_without_shell` と同じ判断）。
+///
+/// パスは [`win32_path`] の入口を通す（PR#2067 レビュー P2）。`to_wide` を直に渡すと
+/// `MAX_PATH` 超で黙って失敗し、**シェルのコピーは成功したのに最後の改名だけが落ちて**、利用者
+/// には複製失敗と一時名の生成物が残る。`from` はアプリが作らせた実在の項目
+/// （[`win32_path::existing_item_wide`]）、`to` はこれから作る名前（[`win32_path::file_api_wide`]）。
+fn rename_no_replace(from: &Path, to: &Path) -> Result<(), AppError> {
+    use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS};
+    use windows::Win32::Storage::FileSystem::{MOVE_FILE_FLAGS, MoveFileExW};
+
+    let from_wide = win32_path::existing_item_wide(from);
+    let to_wide_ = win32_path::file_api_wide(to);
+    unsafe {
+        MoveFileExW(
+            PCWSTR(from_wide.as_ptr()),
+            PCWSTR(to_wide_.as_ptr()),
+            MOVE_FILE_FLAGS(0),
+        )
+    }
+    .map_err(|e| match win32_error_codes::win32_code(&e) {
+        Some(code) if code == ERROR_ALREADY_EXISTS.0 || code == ERROR_FILE_EXISTS.0 => {
+            AppError::AlreadyExists(
+                to.file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+            )
+        }
+        _ => AppError::Io(e.into()),
+    })
+}
+
+/// 中止・失敗のあとに一時名の下に残った**部分生成物**の始末（[`duplicate_item`] の doc）。
+///
+/// 一時名の下に在るものはこの操作が作ったものなので、所有権を問わずに返せる。本来の名前が
+/// 空いていればそこへ寄せる（利用者から見て「途中まで複製された `docs~1`」になり、一時名を
+/// 使わなかった頃と同じ見え方）。空いていなければ一時名のまま返す——置換はしない。
+/// 何も残っていなければ `None`（ファイル 1 件の中止はシェルが部分ファイルを消す）。
+fn settle_partial(temp_path: &Path, dest: &Path) -> Option<PathBuf> {
+    if !temp_path.exists() {
+        return None;
+    }
+    match rename_no_replace(temp_path, dest) {
+        Ok(()) => Some(dest.to_path_buf()),
+        Err(_) => Some(temp_path.to_path_buf()),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 一時名は本来の名前で始まり、呼ぶたびに違い、異常名にならない（#2066 PR#2067 レビュー P1）。
+    #[test]
+    fn duplicate_temp_name_is_unique_and_keeps_the_intended_name_visible() {
+        let a = duplicate_temp_name("docs~1");
+        let b = duplicate_temp_name("docs~1");
+        assert!(a.starts_with("docs~1.nfdup-"), "{a}");
+        assert_ne!(a, b, "同じ名前の複製が並行しても衝突しない");
+        validation::validate_new_file_name(&a).expect("一時名が異常名にならないこと");
+    }
+
+    /// 上限ぎりぎりの名前でも一時名は 255 UTF-16 単位に収まり、接尾辞は必ず残る
+    /// （PR#2067 レビュー P2）。元名側を切り詰めない実装では 255 を超えて赤。
+    #[test]
+    fn duplicate_temp_name_stays_within_the_component_limit() {
+        use crate::domain::file_name::MAX_NAME_UTF16_UNITS;
+        for len in [240usize, 254, 255] {
+            let name: String = std::iter::repeat_n('あ', len).collect();
+            let temp = duplicate_temp_name(&name);
+            let units = temp.encode_utf16().count();
+            assert!(
+                units <= MAX_NAME_UTF16_UNITS,
+                "{len} 単位の名前 → {units} 単位"
+            );
+            assert!(temp.contains(".nfdup-"), "識別用の接尾辞が残ること");
+            assert!(temp.starts_with('あ'), "元名の先頭は残ること");
+        }
+    }
+
+    /// 切る位置がサロゲート対の間に当たっても未対のサロゲートを作らない（PR#2067 レビュー P2）。
+    /// 対の上位半分を落とさない実装は `String::from_utf16` で panic して赤。
+    #[test]
+    fn duplicate_temp_name_does_not_split_a_surrogate_pair() {
+        use crate::domain::file_name::MAX_NAME_UTF16_UNITS;
+        // 接尾辞の長さを実測して、ちょうど budget の直前に対の上位半分が来る名前を組む。
+        let suffix_units = duplicate_temp_name("").encode_utf16().count();
+        let budget = MAX_NAME_UTF16_UNITS - suffix_units;
+        // budget-1 単位の 'a' の後ろに U+1F600（サロゲート対 = 2 単位）。切り位置は対の間。
+        let mut name: String = std::iter::repeat_n('a', budget - 1).collect();
+        name.push('\u{1F600}');
+        name.push('z');
+        let temp = duplicate_temp_name(&name);
+        assert!(temp.encode_utf16().count() <= MAX_NAME_UTF16_UNITS);
+        assert!(
+            !temp.contains('\u{1F600}'),
+            "対が入りきらないなら対ごと落とす: {temp}"
+        );
+        assert!(temp.starts_with(&"a".repeat(budget - 1)));
+    }
+
+    /// 中止・失敗後の部分生成物の始末（#2066 PR#2067 レビュー P1）。実シェルで「途中まで作って
+    /// 止める」を決定的に起こす手が無いので、一時名の下に残った器をこちらで作って測る。
+    ///
+    /// 本来の名前が空いていればそこへ寄せ、取られていれば**置換せず**一時名のまま返す。
+    /// 「後に在る宛先を返す」形へ変異させると 2 つ目で他人の `docs~1` を返して赤。
+    #[test]
+    fn settle_partial_moves_to_the_intended_name_only_when_it_is_free() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dest = dir.path().join("docs~1");
+
+        // 何も残っていない。
+        assert_eq!(settle_partial(&dir.path().join("nothing"), &dest), None);
+
+        // 空いている → 本来の名前へ。
+        let temp = dir.path().join(duplicate_temp_name("docs~1"));
+        std::fs::create_dir(&temp).expect("partial");
+        std::fs::write(temp.join("a.bin"), b"x").expect("child");
+        assert_eq!(settle_partial(&temp, &dest), Some(dest.clone()));
+        assert!(dest.join("a.bin").exists() && !temp.exists());
+
+        // 取られている → 一時名のまま。他人の `docs~1` には触れない。
+        let temp2 = dir.path().join(duplicate_temp_name("docs~1"));
+        std::fs::create_dir(&temp2).expect("partial 2");
+        std::fs::write(temp2.join("b.bin"), b"y").expect("child 2");
+        assert_eq!(settle_partial(&temp2, &dest), Some(temp2.clone()));
+        assert!(dest.join("a.bin").exists(), "他人の宛先は無傷");
+        assert!(!dest.join("b.bin").exists(), "置換もマージもしない");
+        assert!(temp2.join("b.bin").exists());
+    }
 
     // 合成パス（非存在）の照合キーは `match_key` のフォールバック（小文字化）になる。
     // 捕捉側も同じ `match_key` を通すため一致する。

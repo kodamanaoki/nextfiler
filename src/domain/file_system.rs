@@ -2341,13 +2341,26 @@ pub trait WritableFileSystem: Send + Sync {
     /// `dest_dir` は複製を配置するフォルダー。階層パスの FS は `src.parent()` から
     /// 導出できるが、Google Drive はフラットな `gdrive://{id}` パスを使い `src.parent()`
     /// が意味を持たないため、複製先フォルダーを明示的に渡す必要がある。
+    ///
+    /// `cancellation_token` は中止の旗（#2066）。ローカルはシェル転送の
+    /// `IFileOperationProgressSink` で見るので**項目 1 件の内部**で止まる。子を 1 つずつ運ぶ
+    /// FS（REST クラウド／S3）は子の間で見る。1 往復で終わる FS（接続型・WebDAV）は見ない
+    /// ——止める手段が無い。**サーバー側で運ぶ FS（Graph）も見ない**——旗で監視を打ち切っても
+    /// コピーは向こうで進み、「中止」と言った後に宛先が現れて実績にも載らない。止められない
+    /// ものを中止と言わない。呼び出し側（`DuplicateJob`）は項目の間でも自分で旗を見る。
+    ///
+    /// 戻り値の `.0` は**この呼び出しが宛先に作った項目**の FS 境界形のパス（フラット ID の FS
+    /// は実 id を含む形）。成功なら生成物（`Ok` のとき必ず `Some`）で、中止・失敗なら途中まで
+    /// 作られた部分生成物、何も作っていなければ `None`。**呼ぶ前から在った項目を返してはならない**
+    /// （Undo がそれをごみ箱へ送る）。`.1` は従来どおりの結果（PR#2067 レビュー P1）。
     fn duplicate_item(
         &self,
         src: &Path,
         dest_dir: &Path,
         new_name: &str,
         owner: Option<isize>,
-    ) -> Result<(), AppError>;
+        cancellation_token: Option<&std::sync::atomic::AtomicBool>,
+    ) -> (Option<PathBuf>, Result<(), AppError>);
 
     /// Update timestamps of a file or directory
     ///

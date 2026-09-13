@@ -1436,6 +1436,20 @@ impl FileJob for DuplicateJob {
     /// 成功分の書き出しは**成否に関わらず**行う。積まないと部分実行が履歴に残らず、次の `Z`
     /// が 1 つ前の無関係な操作を取り消す（#935 / #1720 と同じ理由）。
     ///
+    /// 中止の旗は**項目の間**（このループ）と**項目の内部**（`duplicate_item` へ渡す
+    /// `ctx.cancellation_token`。#2066）の両方で見る。項目の間だけだと、利用者が選ぶのは
+    /// 大抵 1 件なので「ジョブを中止」が一度も効かない。
+    ///
+    /// # 途中で止まった項目の**部分生成物**も実績に載せる（#2066 PR レビュー P1）
+    ///
+    /// 帰属は **FS が [`WritableFileSystem::duplicate_item`] の戻り値
+    /// `(Option<PathBuf>, Result<(), AppError>)` で確定する**——フォルダーの階層再現は
+    /// FS が作った器の実 id、S3 は 1 件でも運んだ宛先キー、ローカルはシェル転送後に残った宛先。
+    /// 合成パス（`join_child(dest_dir, new_name)`）＋呼ぶ前後の `exists` 比較は採らない。
+    /// Google Drive / Box のようなフラット ID の FS では合成パスが有効な id でなく `exists` が
+    /// 常に false で解決できず、path 系でも呼ぶ前後の比較は他プロセスの同名作成を巻き込む
+    /// TOCTOU だった。**「呼ぶ前から在った項目を返さない」責務は FS 側にある**（`.0` の doc）。
+    ///
     /// [`WritableFileSystem::duplicate_item`]: crate::domain::WritableFileSystem::duplicate_item
     fn execute(&self, ctx: &JobContext) -> Result<(), AppError> {
         let Some(w) = self.fs.as_writable() else {
@@ -1455,15 +1469,30 @@ impl FileJob for DuplicateJob {
                 break;
             }
             report_named_item_progress(ctx, total, i, item.display_name.clone());
-            match w.duplicate_item(&item.source, &self.dest_dir, &item.new_name, self.hwnd) {
-                // 生成物のパスは合成する——`duplicate_item` は実パスを返さない。名前は
-                // 解決済みで衝突しないので、`dest_dir` との結合で一意に定まる。`join_child`
-                // なのは FS 境界の規約（`dest_dir.join()` は URL / ID チェーンに `\` を挿す）。
-                Ok(()) => created.push((
+            let (made, res) = w.duplicate_item(
+                &item.source,
+                &self.dest_dir,
+                &item.new_name,
+                self.hwnd,
+                Some(ctx.cancellation_token),
+            );
+            // 生成物は FS の戻り値をそのまま使う（成否に関わらず。doc の節）。`Ok` なのに
+            // `None` は契約違反だが、実績を落とすより合成パスで埋めるほうがまし。
+            if let Some(made) = made {
+                created.push((item.source.clone(), made));
+            } else if res.is_ok() {
+                log::warn!(
+                    "duplicate_item が Ok を返したのに生成物パスを返さなかった: {:?}",
+                    item.source
+                );
+                created.push((
                     item.source.clone(),
                     crate::domain::fs_boundary_path::join_child(&self.dest_dir, &item.new_name),
-                )),
-                // シェルの確認ダイアログで「キャンセル」を押した場合。残りを続けない。
+                ));
+            }
+            match res {
+                Ok(()) => {}
+                // 利用者の中止（ジョブ一覧・進捗ダイアログ・シェルの窓）。残りを続けない。
                 Err(AppError::OperationCancelled) => {
                     cancelled = true;
                     break;

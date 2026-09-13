@@ -1472,11 +1472,133 @@ fn test_duplicate_item() {
     let fs = LocalFileSystem::new();
     let new_name = "duplicate.txt";
 
-    fs.duplicate_item(&file_path, temp_path, new_name, None)
+    fs.duplicate_item(&file_path, temp_path, new_name, None, None)
+        .1
         .expect("Failed to duplicate item");
 
     assert!(file_path.exists()); // Original should exist
     assert!(temp_path.join(new_name).exists()); // Duplicate should exist
+}
+
+/// #2066: 中止の旗は複製の**内部**（シェル転送）にも届き、`OperationCancelled` で終わって
+/// 宛先を作らないこと。
+///
+/// 旗を先に立てて渡す——sink の最初のコールバックで中断されるので、複製の中身の大きさに
+/// 依らず決定的。`ProgressSink` を `Advise` していなかった以前の実装では旗を見る場が無く、
+/// `Ok` で宛先ができる（ジョブ一覧の「ジョブを中止」が 2 GB でも 20000 件でも効かなかった形）。
+///
+/// 結末が `Err(cancelled)` で来るか `Ok` + `GetAnyOperationsAborted` で来るかはシェルの都合で、
+/// どちらでも `OperationCancelled` に畳む（本体の doc）。ここではその外側だけを固定する。
+#[test]
+fn duplicate_item_stops_when_the_cancel_flag_is_raised() {
+    use std::sync::atomic::AtomicBool;
+
+    let _com = ComScope::new();
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let temp_path = temp_dir.path();
+    let file_path = temp_path.join("original.txt");
+    std::fs::write(&file_path, b"payload").expect("Failed to create file");
+
+    let fs = LocalFileSystem::new();
+    let cancel = AtomicBool::new(true);
+    let (made, res) =
+        fs.duplicate_item(&file_path, temp_path, "duplicate.txt", None, Some(&cancel));
+
+    assert!(
+        matches!(res, Err(AppError::OperationCancelled)),
+        "旗が立っていれば中止で終わること: {res:?}"
+    );
+    assert_eq!(made, None, "旗を先に立てているので何も作らない");
+    assert!(file_path.exists(), "出所は無傷");
+    assert!(
+        !temp_path.join("duplicate.txt").exists(),
+        "中止した複製は宛先を作らない"
+    );
+
+    // 対照: 旗が伏せてあれば同じ呼び出しが複製を作る（旗の有無だけが差）。
+    cancel.store(false, std::sync::atomic::Ordering::Relaxed);
+    let (made, res) =
+        fs.duplicate_item(&file_path, temp_path, "duplicate.txt", None, Some(&cancel));
+    res.expect("旗が伏せてあれば複製できること");
+    assert!(temp_path.join("duplicate.txt").exists());
+    assert_eq!(
+        made,
+        Some(temp_path.join("duplicate.txt")),
+        "成功なら生成物のパスを返すこと"
+    );
+}
+
+/// #2066（PR#2067 レビュー P1）: **前から在った宛先**へは複製しない——`AlreadyExists` で返し、
+/// 生成物も無く、既存の項目は無傷。
+///
+/// 名前入力ダイアログは既存名を弾かないので、ここで止めないとシェルの上書き確認へ届き、
+/// 「置き換える」を選ばれると前から在った項目を生成物として記録して Undo がごみ箱へ送る。
+/// 他の FS（S3 / WebDAV / Graph）の複製も既存名を拒むので、ローカルだけ上書きできる形にしない。
+/// 検査を外す変異では、シェルが上書き確認を出すか（owner 無しなので既定で置き換え）宛先が
+/// 上書きされて赤。
+#[test]
+fn duplicate_item_refuses_a_dest_that_existed_before_the_call() {
+    let _com = ComScope::new();
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let temp_path = temp_dir.path();
+    let file_path = temp_path.join("original.txt");
+    std::fs::write(&file_path, b"payload").expect("Failed to create file");
+    let existing = temp_path.join("taken.txt");
+    std::fs::write(&existing, b"theirs").expect("pre-existing dest");
+
+    let fs = LocalFileSystem::new();
+    let (made, res) = fs.duplicate_item(&file_path, temp_path, "taken.txt", None, None);
+
+    assert!(
+        matches!(res, Err(AppError::AlreadyExists(ref n)) if n == "taken.txt"),
+        "既存名へは複製せず AlreadyExists: {res:?}"
+    );
+    assert_eq!(
+        made, None,
+        "前から在った宛先をこの操作の生成物として返さないこと"
+    );
+    assert_eq!(
+        std::fs::read(&existing).expect("read"),
+        b"theirs",
+        "前から在った宛先は無傷"
+    );
+    let names: Vec<String> = std::fs::read_dir(temp_path)
+        .expect("read_dir")
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names.len(), 2, "一時名の残骸を残さない: {names:?}");
+}
+
+/// #2066（PR#2067 レビュー P1）: 成功した複製は**本来の名前**で在り、一時名の残骸を残さない。
+///
+/// シェルには一時名（`名前.nfdup-…`）で作らせ、成功後に置換なしで改名する。改名を忘れる変異
+/// では宛先が一時名のまま残って赤。
+#[test]
+fn duplicate_item_leaves_no_temp_name_behind_on_success() {
+    let _com = ComScope::new();
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let temp_path = temp_dir.path();
+    let file_path = temp_path.join("original.txt");
+    std::fs::write(&file_path, b"payload").expect("Failed to create file");
+
+    let fs = LocalFileSystem::new();
+    let (made, res) = fs.duplicate_item(&file_path, temp_path, "copy.txt", None, None);
+    res.expect("複製できること");
+    assert_eq!(made, Some(temp_path.join("copy.txt")));
+    let mut names: Vec<String> = std::fs::read_dir(temp_path)
+        .expect("read_dir")
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        vec!["copy.txt", "original.txt"],
+        "一時名が残らないこと"
+    );
+    assert_eq!(
+        std::fs::read(temp_path.join("copy.txt")).expect("read"),
+        b"payload"
+    );
 }
 
 /// **ローカルの複製は更新日時を保つ**（#1835）。
@@ -1500,7 +1622,8 @@ fn duplicate_item_keeps_the_modified_time() {
     fs.update_timestamps(&file_path, None, Some(old), None, None)
         .expect("set the source modified time");
 
-    fs.duplicate_item(&file_path, temp_path, "duplicate.txt", None)
+    fs.duplicate_item(&file_path, temp_path, "duplicate.txt", None, None)
+        .1
         .expect("Failed to duplicate item");
 
     let copied = fs

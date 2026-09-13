@@ -473,8 +473,9 @@ impl WritableFileSystem for LocalFileSystem {
         _dest_dir: &Path,
         new_name: &str,
         owner: Option<isize>,
-    ) -> Result<(), AppError> {
-        transfer::duplicate_item(src, new_name, owner)
+        cancellation_token: Option<&std::sync::atomic::AtomicBool>,
+    ) -> (Option<PathBuf>, Result<(), AppError>) {
+        transfer::duplicate_item(src, new_name, owner, cancellation_token)
     }
 
     fn update_timestamps(
