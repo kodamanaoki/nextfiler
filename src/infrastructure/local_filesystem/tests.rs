@@ -1528,17 +1528,16 @@ fn duplicate_item_stops_when_the_cancel_flag_is_raised() {
     );
 }
 
-/// #2066（PR#2067 レビュー P1）: **前から在った宛先**は、中止で止まっても部分生成物として
-/// 返さないこと。
+/// #2066（PR#2067 レビュー P1）: **前から在った宛先**へは複製しない——`AlreadyExists` で返し、
+/// 生成物も無く、既存の項目は無傷。
 ///
-/// 名前入力ダイアログは既存名を弾かないので、利用者が既存名を打つとシェルの上書き確認が出る。
-/// そこで「キャンセル」した宛先は前から在る利用者の物で、返すと Undo がごみ箱へ送る。ここでは
-/// 旗を先に立てて同じ結末（中止・宛先は在る）を作り、`.0` が `None` であることを見る。
-/// 「後に在る」だけで帰属させる実装（`pre_existed` を見ない）では `Some` で赤。
+/// 名前入力ダイアログは既存名を弾かないので、ここで止めないとシェルの上書き確認へ届き、
+/// 「置き換える」を選ばれると前から在った項目を生成物として記録して Undo がごみ箱へ送る。
+/// 他の FS（S3 / WebDAV / Graph）の複製も既存名を拒むので、ローカルだけ上書きできる形にしない。
+/// 検査を外す変異では、シェルが上書き確認を出すか（owner 無しなので既定で置き換え）宛先が
+/// 上書きされて赤。
 #[test]
-fn duplicate_item_does_not_claim_a_dest_that_existed_before_the_call() {
-    use std::sync::atomic::AtomicBool;
-
+fn duplicate_item_refuses_a_dest_that_existed_before_the_call() {
     let _com = ComScope::new();
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
     let temp_path = temp_dir.path();
@@ -1548,12 +1547,11 @@ fn duplicate_item_does_not_claim_a_dest_that_existed_before_the_call() {
     std::fs::write(&existing, b"theirs").expect("pre-existing dest");
 
     let fs = LocalFileSystem::new();
-    let cancel = AtomicBool::new(true);
-    let (made, res) = fs.duplicate_item(&file_path, temp_path, "taken.txt", None, Some(&cancel));
+    let (made, res) = fs.duplicate_item(&file_path, temp_path, "taken.txt", None, None);
 
     assert!(
-        matches!(res, Err(AppError::OperationCancelled)),
-        "旗が立っていれば中止で終わること: {res:?}"
+        matches!(res, Err(AppError::AlreadyExists(ref n)) if n == "taken.txt"),
+        "既存名へは複製せず AlreadyExists: {res:?}"
     );
     assert_eq!(
         made, None,
@@ -1563,6 +1561,43 @@ fn duplicate_item_does_not_claim_a_dest_that_existed_before_the_call() {
         std::fs::read(&existing).expect("read"),
         b"theirs",
         "前から在った宛先は無傷"
+    );
+    let names: Vec<String> = std::fs::read_dir(temp_path)
+        .expect("read_dir")
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names.len(), 2, "一時名の残骸を残さない: {names:?}");
+}
+
+/// #2066（PR#2067 レビュー P1）: 成功した複製は**本来の名前**で在り、一時名の残骸を残さない。
+///
+/// シェルには一時名（`名前.nfdup-…`）で作らせ、成功後に置換なしで改名する。改名を忘れる変異
+/// では宛先が一時名のまま残って赤。
+#[test]
+fn duplicate_item_leaves_no_temp_name_behind_on_success() {
+    let _com = ComScope::new();
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let temp_path = temp_dir.path();
+    let file_path = temp_path.join("original.txt");
+    std::fs::write(&file_path, b"payload").expect("Failed to create file");
+
+    let fs = LocalFileSystem::new();
+    let (made, res) = fs.duplicate_item(&file_path, temp_path, "copy.txt", None, None);
+    res.expect("複製できること");
+    assert_eq!(made, Some(temp_path.join("copy.txt")));
+    let mut names: Vec<String> = std::fs::read_dir(temp_path)
+        .expect("read_dir")
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        vec!["copy.txt", "original.txt"],
+        "一時名が残らないこと"
+    );
+    assert_eq!(
+        std::fs::read(temp_path.join("copy.txt")).expect("read"),
+        b"payload"
     );
 }
 

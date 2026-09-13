@@ -1268,19 +1268,29 @@ fn duplicate_flags(owner_hwnd: HWND) -> FILEOPERATION_FLAGS {
 /// **成功とは言わない**（#578）。1 件の操作なので、#1904 が転送で分けた「スキップで説明の付く
 /// 中断」は起きない。
 ///
-/// # 戻り値の `.0`——中止・失敗で残った**部分生成物**の帰属（PR#2067 レビュー P1）
+/// # 戻り値の `.0`——**一時名**で自分の生成物だけを返す（PR#2067 レビュー P1）
 ///
 /// フォルダーの複製を途中で止めると、シェルは運び終えた子を消さない（実測: 20000 件中 89 件が
-/// 残った）。ファイル 1 件なら部分ファイルは消される。残った宛先を実績に載せないと、履歴が
-/// 積まれず次の `Z` が 1 つ前の無関係な操作を取り消す。
+/// 残った。ファイル 1 件なら部分ファイルは消される）。残った宛先を実績に載せないと、履歴が
+/// 積まれず次の `Z` が 1 つ前の無関係な操作を取り消す。ただし**他人の項目を返してはならない**
+/// （Undo がそれをごみ箱へ送る）。シェルは中止したトップレベルの `PostCopyItem` を成功として
+/// 通知しないので、捕捉で宛先の実体を引くこともできない。
 ///
-/// シェルは中止したトップレベルの `PostCopyItem` を成功として通知しない（`hr` が中止コードで
-/// 来る）ので、sink の捕捉では宛先を引けない。代わりに **`PerformOperations` の前後で宛先の
-/// 存在を見る**（[`attribute_after_failure`]）——**前に無く、後に在る**ものだけをこの操作の
-/// 生成物とする。前から在った宛先は返さない: 名前入力ダイアログは既存名を弾かないので、利用者が
-/// 既存名を打つとシェルの上書き確認が出て、そこで「キャンセル」した宛先は前から在る利用者の物。
-/// それを返すと Undo がごみ箱へ送る。他プロセスが同じ名前を同時に作る窓は残る（ID を返せる
-/// クラウド FS と違い、シェルは部分生成物の実体を教えてくれない）。
+/// そこで**この呼び出しに固有の一時名**（[`duplicate_temp_name`]）でコピーさせ、成功したら
+/// 置換なしの `MoveFileExW`（[`rename_no_replace`]）で本来の名前へ改名する。一時名の下に在る
+/// ものは何であれこの操作が作ったものなので、中止・失敗で残った部分生成物は所有権を問わずに
+/// 返せる（[`settle_partial`]。本来の名前が空いていればそこへ寄せ、空いていなければ一時名の
+/// まま返す）。「呼ぶ前後で宛先が在るか」を比べる形は採らない——名前入力ダイアログは既存名を
+/// 弾かないので、利用者が既存名を打ってシェルの上書き確認で「置き換える」を選ぶと前から在った
+/// 項目を生成物として記録し、他プロセスが同じ名前を同時に作る窓でも他人の物を掴む。
+///
+/// **呼ぶ前から宛先が在れば [`AppError::AlreadyExists`] で返し、シェルを呼ばない。** 複製は
+/// 一意名を解決してから呼ぶ操作で、上書きは契約に無い（S3 / WebDAV / Graph の複製も既存名を
+/// 拒む）。この検査と一時名の間に他プロセスが本来の名前を取っても、コピーは一時名へ着地して
+/// 改名だけが `AlreadyExists` で失敗し、完成した複製は一時名のまま `.0` で返る（利用者が名前を
+/// 直せる。上書きは起きない）。
+///
+/// 費用: シェルの進行状況窓には一時名（`名前.nfdup-…`）が出る。
 ///
 /// [`ProgressSink::check_cancel`]: crate::infrastructure::local_filesystem::progress_sink::ProgressSink
 pub fn duplicate_item(
@@ -1336,8 +1346,6 @@ pub fn duplicate_item(
                 Err(e) => return (None, Err(AppError::Io(e.into()))),
             };
 
-        let new_name_wide: Vec<u16> = new_name.encode_utf16().chain(std::iter::once(0)).collect();
-
         let Some(parent_path) = src.parent() else {
             return (
                 None,
@@ -1352,16 +1360,22 @@ pub fn duplicate_item(
                 Ok(item) => item,
                 Err(e) => return (None, Err(AppError::Io(e.into()))),
             };
-        // 部分生成物の帰属に使う「呼ぶ前は無かった」の控え（doc の節）。
+        // 複製は上書きしない（doc の節）。在るなら他 FS と同じ `AlreadyExists` で、シェルは呼ばない。
         let dest = parent_path.join(new_name);
-        let pre_existed = dest.exists();
+        if dest.exists() {
+            return (None, Err(AppError::AlreadyExists(new_name.to_string())));
+        }
+        // シェルには一時名で作らせ、成功後に本来の名前へ改名する（doc の節）。
+        let temp_name = duplicate_temp_name(new_name);
+        let temp_path = parent_path.join(&temp_name);
+        let temp_name_wide: Vec<u16> = temp_name.encode_utf16().chain(std::iter::once(0)).collect();
 
         // queue の失敗を捨てない（#1720）。捨てると空の `PerformOperations()` が返す
         // `E_UNEXPECTED`＝「致命的なエラーです。」だけが出て、理由が利用者に伝わらない。
         if let Err(e) = file_op.CopyItem(
             &src_item,
             &parent_item,
-            PCWSTR(new_name_wide.as_ptr()),
+            PCWSTR(temp_name_wide.as_ptr()),
             None,
         ) {
             return (None, Err(AppError::Io(e.into())));
@@ -1387,50 +1401,116 @@ pub fn duplicate_item(
                 .then_some(AppError::OperationCancelled),
         };
         match failure {
-            Some(e) => (
-                attribute_after_failure(pre_existed, dest.exists()).then_some(dest),
-                Err(e),
-            ),
-            None => (Some(dest), Ok(())),
+            Some(e) => (settle_partial(&temp_path, &dest), Err(e)),
+            None => match rename_no_replace(&temp_path, &dest) {
+                Ok(()) => (Some(dest), Ok(())),
+                // 完成した複製は一時名のまま残っている。実績としては返す（Undo で戻せる）。
+                Err(e) => (Some(temp_path), Err(e)),
+            },
         }
     }
 }
 
-/// 中止・失敗のあとに宛先が在るとき、それを**この操作の部分生成物**と見るか
-/// （[`duplicate_item`] の doc「戻り値の `.0`」）。
+/// 複製がシェルに作らせる**この呼び出しに固有の一時名**（[`duplicate_item`] の doc）。
 ///
-/// 前に無く、後に在るときだけ真。前から在ったものは利用者の物（上書き確認をキャンセルした形）
-/// なので、後に在っても帰属させない。関数に出してあるのは、シェルを回さずに 4 通りを固定する
-/// ため——実シェルで「途中まで作って止める」を決定的に起こす手が無い（旗は sink の先頭で
-/// 見られ、器を作った後に立てる口が無い）。
-fn attribute_after_failure(pre_existed: bool, exists_after: bool) -> bool {
-    !pre_existed && exists_after
+/// 本来の名前を先頭に置くのは、進行状況窓や途中で残った項目を見た利用者が何の複製か分かる
+/// ように。プロセス id と時刻で修飾し、同じ名前の複製が並行しても衝突しない。末尾が英数字なので
+/// [`validation::validate_new_file_name`] を通った `new_name` に足しても異常名にはならない。
+fn duplicate_temp_name(new_name: &str) -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("{new_name}.nfdup-{:x}-{nanos:x}", std::process::id())
+}
+
+/// 置換なしの改名（`MoveFileExW`、フラグ 0）。宛先が在れば [`AppError::AlreadyExists`]。
+///
+/// `std::fs::rename` は Windows で `MOVEFILE_REPLACE_EXISTING` を付けるので使わない——同名の
+/// 既存項目をごみ箱にも残さず消す（`crud::rename_without_shell` と同じ判断）。
+fn rename_no_replace(from: &Path, to: &Path) -> Result<(), AppError> {
+    use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS};
+    use windows::Win32::Storage::FileSystem::{MOVE_FILE_FLAGS, MoveFileExW};
+
+    let from_wide = to_wide(from.as_os_str());
+    let to_wide_ = to_wide(to.as_os_str());
+    unsafe {
+        MoveFileExW(
+            PCWSTR(from_wide.as_ptr()),
+            PCWSTR(to_wide_.as_ptr()),
+            MOVE_FILE_FLAGS(0),
+        )
+    }
+    .map_err(|e| match win32_error_codes::win32_code(&e) {
+        Some(code) if code == ERROR_ALREADY_EXISTS.0 || code == ERROR_FILE_EXISTS.0 => {
+            AppError::AlreadyExists(
+                to.file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+            )
+        }
+        _ => AppError::Io(e.into()),
+    })
+}
+
+/// 中止・失敗のあとに一時名の下に残った**部分生成物**の始末（[`duplicate_item`] の doc）。
+///
+/// 一時名の下に在るものはこの操作が作ったものなので、所有権を問わずに返せる。本来の名前が
+/// 空いていればそこへ寄せる（利用者から見て「途中まで複製された `docs~1`」になり、一時名を
+/// 使わなかった頃と同じ見え方）。空いていなければ一時名のまま返す——置換はしない。
+/// 何も残っていなければ `None`（ファイル 1 件の中止はシェルが部分ファイルを消す）。
+fn settle_partial(temp_path: &Path, dest: &Path) -> Option<PathBuf> {
+    if !temp_path.exists() {
+        return None;
+    }
+    match rename_no_replace(temp_path, dest) {
+        Ok(()) => Some(dest.to_path_buf()),
+        Err(_) => Some(temp_path.to_path_buf()),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// 中止・失敗後の部分生成物の帰属（#2066 PR#2067 レビュー P1）。4 通りを固定する。
-    ///
-    /// 「後に在る」だけで帰属させる変異は `(true, true)` で赤——上書き確認をキャンセルした
-    /// 利用者の既存項目を Undo がごみ箱へ送る形。「前に無かった」だけで帰属させる変異は
-    /// `(false, false)` で赤——シェルが部分ファイルを消したのに在ることにする形。
+    /// 一時名は本来の名前で始まり、呼ぶたびに違い、異常名にならない（#2066 PR#2067 レビュー P1）。
     #[test]
-    fn partial_product_is_attributed_only_when_it_appeared_during_the_operation() {
-        assert!(
-            attribute_after_failure(false, true),
-            "前に無く後に在る＝この操作が作った"
-        );
-        assert!(
-            !attribute_after_failure(true, true),
-            "前から在った＝利用者の物"
-        );
-        assert!(!attribute_after_failure(false, false), "何も残っていない");
-        assert!(
-            !attribute_after_failure(true, false),
-            "前に在って後に無い（この関数の範囲外）"
-        );
+    fn duplicate_temp_name_is_unique_and_keeps_the_intended_name_visible() {
+        let a = duplicate_temp_name("docs~1");
+        let b = duplicate_temp_name("docs~1");
+        assert!(a.starts_with("docs~1.nfdup-"), "{a}");
+        assert_ne!(a, b, "同じ名前の複製が並行しても衝突しない");
+        validation::validate_new_file_name(&a).expect("一時名が異常名にならないこと");
+    }
+
+    /// 中止・失敗後の部分生成物の始末（#2066 PR#2067 レビュー P1）。実シェルで「途中まで作って
+    /// 止める」を決定的に起こす手が無いので、一時名の下に残った器をこちらで作って測る。
+    ///
+    /// 本来の名前が空いていればそこへ寄せ、取られていれば**置換せず**一時名のまま返す。
+    /// 「後に在る宛先を返す」形へ変異させると 2 つ目で他人の `docs~1` を返して赤。
+    #[test]
+    fn settle_partial_moves_to_the_intended_name_only_when_it_is_free() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dest = dir.path().join("docs~1");
+
+        // 何も残っていない。
+        assert_eq!(settle_partial(&dir.path().join("nothing"), &dest), None);
+
+        // 空いている → 本来の名前へ。
+        let temp = dir.path().join(duplicate_temp_name("docs~1"));
+        std::fs::create_dir(&temp).expect("partial");
+        std::fs::write(temp.join("a.bin"), b"x").expect("child");
+        assert_eq!(settle_partial(&temp, &dest), Some(dest.clone()));
+        assert!(dest.join("a.bin").exists() && !temp.exists());
+
+        // 取られている → 一時名のまま。他人の `docs~1` には触れない。
+        let temp2 = dir.path().join(duplicate_temp_name("docs~1"));
+        std::fs::create_dir(&temp2).expect("partial 2");
+        std::fs::write(temp2.join("b.bin"), b"y").expect("child 2");
+        assert_eq!(settle_partial(&temp2, &dest), Some(temp2.clone()));
+        assert!(dest.join("a.bin").exists(), "他人の宛先は無傷");
+        assert!(!dest.join("b.bin").exists(), "置換もマージもしない");
+        assert!(temp2.join("b.bin").exists());
     }
 
     // 合成パス（非存在）の照合キーは `match_key` のフォールバック（小文字化）になる。
