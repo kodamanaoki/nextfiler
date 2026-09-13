@@ -1030,15 +1030,21 @@ fn verify_7z_password(
     // 正しい鍵を入れ続ける限り終わらない。逆にヘッダーが平文なら、この時点で鍵を確かめたものは
     // 何も無く、失敗は誤鍵と読むのが正しい。空の鍵で開けるかどうかがそのまま境目になる。
     let header_source = ArchiveSource::open(src, cancellation_token).map_err(AppError::Io)?;
+    let header_failure = header_source.failure();
     let header_authenticated = ArchiveReader::new(header_source, Password::empty()).is_err();
+    // 読み口自身が落ちていたなら「開けなかった」は鍵の照合ではない（#2074 / PR#2080 レビュー P2）。
+    // 環境側の失敗をここで `header_authenticated = true` に読み替えると、続く判定が全部ずれる。
+    if let Some(io) = header_failure.take() {
+        return Err(AppError::Io(io));
+    }
 
     // 開く時点での失敗は**ヘッダーが鍵を照合した結果**なので、誤鍵とみてよい（ヘッダーが
     // 平文ならそもそもここは失敗しない）。ただし壊れたヘッダーでも同じ `MaybeBadPassword` が
-    // 来るので、打ち切り規則は同じく掛ける。
+    // 来るので、打ち切り規則は同じく掛ける。読み口の記録は先に見る（[`sevenz_failure_or_io`]）。
     let source = ArchiveSource::open(src, cancellation_token).map_err(AppError::Io)?;
     let failure = source.failure();
     let mut reader = ArchiveReader::new(source, Password::new(password))
-        .map_err(|e| sevenz_failure(src, e, !asked_again))?;
+        .map_err(|e| sevenz_failure_or_io(&failure, e, |e| sevenz_failure(src, e, !asked_again)))?;
 
     // 検査だけで書庫 1 本ぶん復号するので、途中で止められるようにする（展開ループと同じ規約）。
     let mut stopped: Option<VerifyStop> = None;
@@ -1072,7 +1078,10 @@ fn verify_7z_password(
     // それを `MaybeBadPassword` に変換する。ここを素通しにすると、上で掛けた打ち切りを
     // 迂回して「正しい鍵を入れ続ける限り終わらない」が**この一般的な形にだけ**残る
     // （AES + Copy では構築が落ちないので、そちらのテストでは見えない）。
-    walked.map_err(|e| sevenz_failure(src, e, key_may_be_wrong))?;
+    // 読み口の記録は先に見る（[`sevenz_failure_or_io`]）。
+    walked.map_err(|e| {
+        sevenz_failure_or_io(&failure, e, |e| sevenz_failure(src, e, key_may_be_wrong))
+    })?;
     Ok(())
 }
 
@@ -1089,6 +1098,26 @@ fn sevenz_failure(src: &Path, error: sevenz_rust2::Error, key_may_be_wrong: bool
             AppError::ArchiveIntegrityFailed(name)
         }
         other => other,
+    }
+}
+
+/// `sevenz-rust2` の失敗を、**読み口の記録を先に見てから**鍵・破損の分類へ回す（#2074 /
+/// PR#2080 レビュー P2）。
+///
+/// `ArchiveReader::new`（ヘッダーの読み取り）も `for_each_entries`（callback 前のデコーダーの
+/// 構築）も読み口を実際に読む。そこで読み口が再開を使い切ると、`sevenz-rust2` は鍵が非空なら
+/// その I/O 失敗を `MaybeBadPassword` に包んで返すので、`sevenz_failure` / `password_error`
+/// だけを通すと**環境側の失敗が「パスワードが違います」→「壊れている」に化ける**。
+/// [`drain_for_verification`] と同じ規則——読み口が自分の失敗を記録していれば出所は環境側で、
+/// 原因をそのまま返す。
+fn sevenz_failure_or_io(
+    source: &SourceFailure,
+    error: sevenz_rust2::Error,
+    classify: impl FnOnce(sevenz_rust2::Error) -> AppError,
+) -> AppError {
+    match source.take() {
+        Some(io) => AppError::Io(io),
+        None => classify(error),
     }
 }
 
@@ -1343,11 +1372,14 @@ fn extract_7z(
     use sevenz_rust2::{ArchiveReader, Password};
 
     let key = password.map_or_else(Password::empty, Password::new);
-    let mut reader = ArchiveReader::new(
-        ArchiveSource::open(req.src, req.cancellation_token).map_err(AppError::Io)?,
-        key,
-    )
-    .map_err(|e| crate::infrastructure::sevenz_provider::password_error(e, req.src))?;
+    let source = ArchiveSource::open(req.src, req.cancellation_token).map_err(AppError::Io)?;
+    // 読み口の記録は先に見る（[`sevenz_failure_or_io`]）。
+    let source_failure = source.failure();
+    let mut reader = ArchiveReader::new(source, key).map_err(|e| {
+        sevenz_failure_or_io(&source_failure, e, |e| {
+            crate::infrastructure::sevenz_provider::password_error(e, req.src)
+        })
+    })?;
 
     // ヘッダーが平文でも中身は暗号化されていることがある。鍵の要否も可否も**書き出す前に**
     // 決める（進みながら気付くと、そこまでのファイルを残したまま再試行で書き直すことになる）。
@@ -1406,7 +1438,12 @@ fn extract_7z(
     }
     // 鍵が違えば復号はここで落ちる（ヘッダーが平文の書庫）。開いた時点の失敗と同じ 2 つへ
     // 振り分けないと、打ち間違いが「書庫が壊れています」になって再入力の機会が消える。
-    walked.map_err(|e| crate::infrastructure::sevenz_provider::password_error(e, req.src))?;
+    // 読み口の記録は先に見る（[`sevenz_failure_or_io`]）。
+    walked.map_err(|e| {
+        sevenz_failure_or_io(&source_failure, e, |e| {
+            crate::infrastructure::sevenz_provider::password_error(e, req.src)
+        })
+    })?;
     Ok(())
 }
 
@@ -4773,6 +4810,33 @@ mod tests {
                 Step::FailSilently => Err(std::io::Error::other("decoder failure")),
             }
         }
+    }
+
+    /// **7z のヘッダー読み取り・デコーダー構築の失敗も、読み口の記録を先に見る**（#2074 /
+    /// PR#2080 レビュー P2）。`sevenz-rust2` は鍵が非空なら I/O の失敗を `MaybeBadPassword` に
+    /// 包むので、鍵・破損の分類だけを通すと環境側の失敗が「パスワードが違います」に化ける。
+    #[test]
+    fn a_sevenz_failure_with_a_source_record_is_reported_as_io() {
+        use windows::Win32::Foundation::ERROR_UNEXP_NET_ERR;
+        let code = ERROR_UNEXP_NET_ERR.0 as i32;
+        let bad_password =
+            || sevenz_rust2::Error::MaybeBadPassword(std::io::Error::other("wrapped"));
+
+        // 記録あり: 分類に回さず、原因の I/O エラーをそのまま返す。
+        let failure = SourceFailure::new();
+        failure.record(&std::io::Error::from_raw_os_error(code));
+        let err = sevenz_failure_or_io(&failure, bad_password(), |_| {
+            panic!("読み口の記録があるのに鍵・破損の分類へ回している")
+        });
+        assert!(matches!(&err, AppError::Io(e) if e.raw_os_error() == Some(code)));
+        assert!(failure.take().is_none(), "記録が消費されていない");
+
+        // 記録なし: 従来どおり分類に回る。
+        let failure = SourceFailure::new();
+        let err = sevenz_failure_or_io(&failure, bad_password(), |e| {
+            sevenz_failure(Path::new("a.7z"), e, true)
+        });
+        assert!(matches!(err, AppError::ArchivePasswordIncorrect(_)));
     }
 
     /// **出所で分類する**（#2074）。復号器が `Other` へ丸めた失敗でも、読み口
