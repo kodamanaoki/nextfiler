@@ -1,9 +1,10 @@
 use super::WindowState;
 use super::file_operation_controller::FileOperationController;
 use super::popup_host;
-use super::preview_advance_controller::AdvanceLanding;
+use super::preview_advance_controller::{AdvanceLanding, AdvanceOrigin};
 use super::tab::SelectionRestore;
 use super::{DirWatcherController, RolesController, StatusUiController};
+use super::{SlideshowController, StopReason};
 use crate::application::item_model::{FileItemModel, ItemModel, SortRole};
 use crate::domain::FileItem;
 use crate::domain::config::ConfigStore;
@@ -1601,6 +1602,22 @@ impl DirectoryListingController {
             }
         }
 
+        // 列挙が**成功しなかった**（失敗・取消・鍵の問い合わせ）なら、越境の着地点（#1408）は
+        // ここで消費して落とす。成功時は `apply_items_to_pane` が食うが、失敗時は誰も食わず
+        // 残る——残ると `SlideshowController::advance_in_progress` がこの印を見続け、走行中の
+        // 表示のまま全 tick を永久に捨てる（PR#2077 レビュー P2）。スライドショーの越境なら
+        // 走行そのものも止める（エラーは下の `report_listing_failure` が出すので無言。次の tick
+        // に任せると同じ隣へ同じ失敗を繰り返す）。この時点で残っている着地点は上の照合を通った
+        // ＝このジョブのものだけ。
+        if result.is_err()
+            && let Some(landing) = state.ui.pane_manager.panes[pane_idx].tabs[tab_idx]
+                .pending_advance_landing
+                .take()
+            && landing.origin == AdvanceOrigin::Slideshow
+        {
+            SlideshowController::stop(state, StopReason::Silent);
+        }
+
         let prepared = match result {
             Ok(p) => p,
             Err(AppError::OperationCancelled) => return,
@@ -2304,6 +2321,7 @@ mod tests {
             .pending_advance_landing = Some(PendingAdvanceLanding {
             job: JobId::from_raw(1),
             landing,
+            origin: AdvanceOrigin::User,
         });
         DirectoryListingController::apply_items_to_pane(&mut state, 0, items, target_name, true)
             .expect("apply_items_to_pane should succeed");
@@ -2404,6 +2422,7 @@ mod tests {
             .pending_advance_landing = Some(PendingAdvanceLanding {
             job: JobId::from_raw(5),
             landing: AdvanceLanding::FirstFile,
+            origin: AdvanceOrigin::User,
         });
 
         // ところが別の列挙（job 6）が先に確定する。
@@ -2431,11 +2450,19 @@ mod tests {
         );
     }
 
-    /// 逆に、**自分が載せたジョブの完了なら着地点は生き残る**（上の破棄が広すぎないこと）。
+    /// 逆に、**自分が載せたジョブの完了なら着地点は生き残って使われる**（上の破棄が広すぎない
+    /// こと）。
+    ///
+    /// 生き残ったことは**カーソルが着地点の行に落ちたか**で見る。以前はキャンセル終了で
+    /// 「消費されずに残る」形で見ていたが、失敗／取消の完了は着地点を落とすようになった
+    /// （PR#2077 レビュー P2。残すとスライドショーの `advance_in_progress` が永久に待つ）ので、
+    /// 成功の完了で「食われて効いた」を見る形へ改めた。照合を広げて自分のジョブの着地点まで
+    /// 捨てる実装だと、カーソルは既定の先頭行（`..`）に留まる。
     #[test]
     fn a_landing_survives_the_completion_of_its_own_listing() {
         let mut state = create_test_state();
         attach_mock_list_view(&mut state);
+        let fs = state.services.file_system.clone();
         let window = HWND(std::ptr::null_mut());
 
         let mine = JobId::from_raw(5);
@@ -2444,30 +2471,47 @@ mod tests {
             .pending_advance_landing = Some(PendingAdvanceLanding {
             job: mine,
             landing: AdvanceLanding::FirstFile,
+            origin: AdvanceOrigin::User,
         });
         state.ui.pane_manager.panes[0]
             .active_tab_mut()
             .in_flight_listing = Some(mine);
 
-        // キャンセルで終わる（`apply_items_to_pane` へ進まない）ので、着地点は消費されずに残る。
+        let dest = VirtualPath::from_physical(PathBuf::from("C:\\mine"));
         DirectoryListingController::handle_list_dir_complete(
             &mut state,
             window,
             ListDirCompletion {
                 job_id: mine,
                 pane_index: 0,
-                path: VirtualPath::from_physical(PathBuf::from("C:\\mine")),
-                result: Err(AppError::OperationCancelled),
+                path: dest.clone(),
+                result: Ok(PreparedListing {
+                    path: dest,
+                    fs,
+                    items: vec![
+                        parent_dir_item(),
+                        folder_item("sub"),
+                        mk_item("first.txt"),
+                        mk_item("second.txt"),
+                    ],
+                    kind: NavKind::Push,
+                    target_name: None,
+                    sorted_natural: Some(true),
+                }),
             },
         );
 
         assert_eq!(
+            selected(&state),
+            Some(2),
+            "自分の列挙の完了では着地点を捨てず、最初のファイルへ着地すること"
+        );
+        assert!(
             state.ui.pane_manager.panes[0]
                 .active_tab()
                 .pending_advance_landing
-                .map(|pending| pending.landing),
-            Some(AdvanceLanding::FirstFile),
-            "自分の列挙の完了では着地点を捨てないこと"
+                .is_none(),
+            "使った着地点を残さないこと"
         );
     }
 
@@ -2687,6 +2731,111 @@ mod tests {
             *placeholder.lock().unwrap(),
             ViewPlaceholder::None,
             "成功した起動に「読み込み中」を残さない"
+        );
+    }
+
+    /// 越境の着地（#1408）を預けた列挙が**失敗**したら、着地点は落ち、スライドショー（#2015）の
+    /// 越境なら走行も止まること。
+    ///
+    /// **`handle_list_dir_complete` の `result.is_err()` の分岐を外すと落ちる**——着地点が
+    /// 残り、`advance_in_progress` がそれを見続けて走行中の表示のまま全 tick を捨て続ける
+    /// （PR#2077 レビュー P2）。取消（`OperationCancelled`）も同じ経路なので後半で見る。
+    #[test]
+    fn a_failed_landing_listing_drops_the_marker_and_ends_the_slideshow() {
+        use crate::presentation::windows::window_state::SlideshowRun;
+
+        for err in [
+            AppError::PermissionDenied("C:\\dest".to_string()),
+            AppError::OperationCancelled,
+        ] {
+            let mut state = create_test_state();
+            attach_mock_list_view(&mut state);
+            let window = HWND(std::ptr::null_mut());
+            let job = JobId::from_raw(9);
+            let view_id = state.ui.pane_manager.panes[0].active_tab().view_id;
+            state.ui.layout_state.slideshow = Some(SlideshowRun {
+                view_id,
+                interval_ms: 1000,
+            });
+            {
+                let tab = state.ui.pane_manager.panes[0].active_tab_mut();
+                tab.in_flight_listing = Some(job);
+                tab.pending_advance_landing = Some(PendingAdvanceLanding {
+                    job,
+                    landing: AdvanceLanding::FirstFile,
+                    origin: AdvanceOrigin::Slideshow,
+                });
+            }
+
+            DirectoryListingController::handle_list_dir_complete(
+                &mut state,
+                window,
+                ListDirCompletion {
+                    job_id: job,
+                    pane_index: 0,
+                    path: VirtualPath::from_physical(PathBuf::from("C:\\dest")),
+                    result: Err(err),
+                },
+            );
+
+            assert!(
+                state.ui.pane_manager.panes[0]
+                    .active_tab()
+                    .pending_advance_landing
+                    .is_none(),
+                "失敗した列挙の着地点は残らないこと"
+            );
+            assert!(
+                state.ui.layout_state.slideshow.is_none(),
+                "スライドショーの越境が着地できなかったら走行を止めること"
+            );
+        }
+    }
+
+    /// 利用者の越境（`User`）の着地が失敗しても、走行中のスライドショーは巻き込まないこと
+    /// （着地点だけ落ちる）。
+    #[test]
+    fn a_failed_manual_landing_does_not_end_a_running_slideshow() {
+        use crate::presentation::windows::window_state::SlideshowRun;
+
+        let mut state = create_test_state();
+        attach_mock_list_view(&mut state);
+        let job = JobId::from_raw(10);
+        let view_id = state.ui.pane_manager.panes[0].active_tab().view_id;
+        state.ui.layout_state.slideshow = Some(SlideshowRun {
+            view_id,
+            interval_ms: 1000,
+        });
+        {
+            let tab = state.ui.pane_manager.panes[0].active_tab_mut();
+            tab.in_flight_listing = Some(job);
+            tab.pending_advance_landing = Some(PendingAdvanceLanding {
+                job,
+                landing: AdvanceLanding::LastFile,
+                origin: AdvanceOrigin::User,
+            });
+        }
+
+        DirectoryListingController::handle_list_dir_complete(
+            &mut state,
+            HWND(std::ptr::null_mut()),
+            ListDirCompletion {
+                job_id: job,
+                pane_index: 0,
+                path: VirtualPath::from_physical(PathBuf::from("C:\\dest")),
+                result: Err(AppError::OperationCancelled),
+            },
+        );
+
+        assert!(
+            state.ui.pane_manager.panes[0]
+                .active_tab()
+                .pending_advance_landing
+                .is_none()
+        );
+        assert!(
+            state.ui.layout_state.slideshow.is_some(),
+            "手動の越境の失敗でスライドショーは止めないこと"
         );
     }
 
@@ -5044,6 +5193,7 @@ mod tests {
             Some(PendingAdvanceLanding {
                 job,
                 landing: AdvanceLanding::FirstFile,
+                origin: AdvanceOrigin::User,
             });
 
         DirectoryListingController::handle_list_dir_complete(

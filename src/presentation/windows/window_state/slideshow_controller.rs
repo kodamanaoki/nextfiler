@@ -475,6 +475,7 @@ mod tests {
             .pending_advance_landing = Some(super::super::tab::PendingAdvanceLanding {
             job: crate::application::job_manager::JobId::from_raw(42),
             landing: super::super::AdvanceLanding::FirstFile,
+            origin: AdvanceOrigin::Slideshow,
         });
 
         SlideshowController::on_tick(&mut state);

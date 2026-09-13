@@ -527,11 +527,6 @@ impl PreviewController {
         if state.ui.layout_state.preview_in_flight == Some(payload.job_id) {
             state.ui.layout_state.preview_in_flight = None;
         }
-        // **内容が実際に映った時点**からスライドショーの間隔を数え直す（#2015）。`update_for_selection`
-        // の合流点で張り直した時点ではまだ「読み込み中」で、クラウドや大きい画像では生成に間隔以上
-        // かかる。ここで張り直さないと、内容が一度も映らないまま次の tick が旧ジョブを捨てて次へ
-        // 進み、「読み込み中」だけを見せながらファイルを飛ばし続ける（tick 側でも生成中は送らない）。
-        super::SlideshowController::on_preview_changed(state);
         // テキストだけは別扱いにする。復号元のバイト列を憶えておき、文字コードの指定（#1361）で
         // 読み直さずに復号し直せるようにするため。
         if let PreviewResult::Text(text) = payload.result {
@@ -553,6 +548,7 @@ impl PreviewController {
                 Some(encoding) => Self::apply_encoding(state, Some(encoding)),
                 None => Self::show_text(state, text),
             }
+            Self::content_shown(state);
             return;
         }
         Self::forget_text_source(state);
@@ -560,6 +556,20 @@ impl PreviewController {
         if let Some(host) = state.ui.ui_components.preview_host.as_mut() {
             host.set_content(content);
         }
+        Self::content_shown(state);
+    }
+
+    /// 届いた内容をホストへ**載せ終えた**あとに呼ぶ（#2015）。スライドショーの間隔をここから
+    /// 数え直す。
+    ///
+    /// `update_for_selection` の合流点で張り直した時点ではまだ「読み込み中」で、クラウドや
+    /// 大きい画像では生成に間隔以上かかる。**受理した時点でもまだ早い**——全文テキストは EDIT へ
+    /// 載せるだけで UI スレッドを数百 ms 使う（#2002: 約 93 ms/MiB）ので、載せる前に張ると
+    /// その時間が間隔から差し引かれる。`show_text` / `set_content` の**後**に置き、載せ終えて
+    /// から数え始める（描画の `WM_PAINT` は `WM_TIMER` より先に配送されるので、次の tick は
+    /// 必ず映った後になる）。
+    fn content_shown(state: &mut WindowState) {
+        super::SlideshowController::on_preview_changed(state);
     }
 
     // ─── 文字コードの手動指定（#1361）─────────────────────────────────────

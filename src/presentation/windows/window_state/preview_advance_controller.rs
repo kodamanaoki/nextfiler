@@ -384,7 +384,11 @@ impl PreviewAdvanceController {
             && let Some(job) = tab.in_flight_listing
             && Some(job) != before
         {
-            tab.pending_advance_landing = Some(PendingAdvanceLanding { job, landing });
+            tab.pending_advance_landing = Some(PendingAdvanceLanding {
+                job,
+                landing,
+                origin: pending.origin,
+            });
             bound = true;
         }
         // 隣へ**移れなかった**（`navigate_to_path` がエラーを出して帰った）のがスライドショーの

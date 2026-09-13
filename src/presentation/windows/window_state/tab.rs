@@ -175,6 +175,10 @@ pub struct PendingAdvanceLanding {
     pub job: JobId,
     /// 着地先の端。
     pub landing: crate::presentation::windows::window_state::AdvanceLanding,
+    /// 誰が起こした越境か（#2015）。着地の列挙が失敗／取消で終わったとき、スライドショーの
+    /// 越境ならここで走行を止める——止めないと `advance_in_progress` がこの印を見続けて
+    /// 「走行中」の表示のまま全 tick を永久に捨てる。
+    pub origin: crate::presentation::windows::window_state::AdvanceOrigin,
 }
 
 /// 再列挙のあと表示状態を戻すためのヒント（#1049 / #1407）。
