@@ -3106,7 +3106,15 @@ impl FileOperationController {
 
         state.ui.current_op_label = Some(OpLabel::new(crate::fl!("progress-operation-lift")));
         let undo_src_dir = Self::selection_src_parent_for(state, FocusedPane::ListView);
+        // タグの出所キー（#2069）は一覧固定の経路と同じく listing から組む（一覧の行は書庫内部
+        // パスで落ちていない）。この表に直接載るのは選択フォルダー（親）だけだが、引き上げで
+        // 展開された子は `DescendedPlacement::top_src` から親のキーへ結び付けて追従する
+        // （`tag_follow::descended_source_key`）。ここで親のキーを落とすと子も追従しなくなる。
         let src_listing = Self::selection_listing_for(state, FocusedPane::ListView);
+        let tag_keys = crate::application::tag_follow::source_keys(
+            Some(&src_listing),
+            sources.iter().map(|s| (s.path.as_path(), s.name.as_str())),
+        );
         let policy = super::transfer_policy(state);
         Self::submit_transfer_with_policy(
             state,
@@ -3116,7 +3124,7 @@ impl FileOperationController {
             fs,
             window,
             undo_src_dir,
-            Some(src_listing),
+            tag_keys,
             policy,
             PasteFollowUp::default(),
         );
