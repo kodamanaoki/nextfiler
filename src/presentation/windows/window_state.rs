@@ -39,6 +39,7 @@ pub mod preview_advance_controller;
 pub mod preview_controller;
 pub mod roles_controller;
 pub mod search_controller;
+pub mod slideshow_controller;
 pub mod startup_tabs;
 mod state;
 pub mod status_ui_controller;
@@ -87,6 +88,7 @@ pub use preview_advance_controller::{AdvanceDirection, AdvanceLanding, PreviewAd
 pub use preview_controller::PreviewController;
 pub use roles_controller::RolesController;
 pub use search_controller::SearchController;
+pub use slideshow_controller::{SlideshowController, SlideshowRun, StopReason};
 pub use state::{FocusedPane, UIState, WindowServices, WindowState};
 pub use status_ui_controller::StatusUiController;
 pub use tab::{PendingInlineEdit, PendingSelection, SelectionRestore, TabSeed};

@@ -270,6 +270,10 @@ dispatch_commands! {
         );
     }
 
+    menu::IDM_PREVIEW_SLIDESHOW => {
+        crate::presentation::windows::window_state::SlideshowController::toggle(state);
+    }
+
     menu::IDM_ARCHIVE_ENCODING => {
         // 書庫のファイル名を別のコードページで読み直す（#1502）。押した時点の対象（選択中の
         // 書庫 / いま居る書庫）で候補のポップアップを組み、選ばれたコードページをその書庫だけに

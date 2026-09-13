@@ -66,6 +66,28 @@ impl AdvanceLanding {
 pub struct PreviewAdvanceController;
 
 impl PreviewAdvanceController {
+    /// 端に達したことを知らせる唯一の出口（#2015）。
+    ///
+    /// スライドショー中は tick のたびに `advance` を叩き続けるので、端で送りを続けられない
+    /// ことをここで止めておかないと、次の tick でまた同じ端へぶつかってトーストが積み上がる
+    /// （3 つの出口それぞれで個別に止めると、非同期の越境失敗（`on_siblings_ready` の 2 か所）
+    /// だけ止め忘れて毎 tick トーストが出続ける、という穴が再発しやすい）。停止できたときは
+    /// スライドショー側のトースト（`toast-preview-slideshow-ended`）だけを出し、通常の
+    /// 「端に達した」トーストは出さない——**1 枚だけ**にするため。
+    fn report_no_more(state: &mut WindowState) {
+        use super::{SlideshowController, StopReason};
+        use crate::presentation::components::toast_notification::ToastOptions;
+
+        if SlideshowController::stop(state, StopReason::Ended) {
+            return;
+        }
+        if let Some(toast) = &mut state.ui.toast_manager {
+            toast.show(ToastOptions::warning(crate::fl!(
+                "toast-preview-advance-no-more"
+            )));
+        }
+    }
+
     /// `preview-next` / `preview-prev` の本体。
     ///
     /// プレビューが非表示のとき（[`PreviewController::is_active`] が false）はカーソルを動かさず
@@ -74,7 +96,7 @@ impl PreviewAdvanceController {
     /// その方向にもうファイル行が無いときは**フォルダーの端**である。設定
     /// [`AppConfig::preview_advance_across_folders`] が on なら隣のフォルダーへ続け
     /// （[`cross_to_sibling`](Self::cross_to_sibling)）、off（既定）ならカーソルを動かさず
-    /// トースト（`toast-preview-advance-no-more`）で返る。
+    /// [`report_no_more`](Self::report_no_more) で返る。
     ///
     /// [`AppConfig::preview_advance_across_folders`]:
     ///     crate::domain::config::AppConfig::preview_advance_across_folders
@@ -137,8 +159,6 @@ impl PreviewAdvanceController {
     ///
     /// 既に別の越境を待っているときは投げ直さない（連打で列挙が積み上がらないように）。
     fn cross_to_sibling(state: &mut WindowState, pane_index: usize, dir: AdvanceDirection) {
-        use crate::presentation::components::toast_notification::ToastOptions;
-
         // 端に達したときだけ読む（選択が動くたびに走る経路ではない）ので `load` でよい。
         let allowed = state
             .services
@@ -151,11 +171,7 @@ impl PreviewAdvanceController {
             .flatten();
 
         let Some((fs, parent, from_folder_name, show_hidden)) = target else {
-            if let Some(toast) = &mut state.ui.toast_manager {
-                toast.show(ToastOptions::warning(crate::fl!(
-                    "toast-preview-advance-no-more"
-                )));
-            }
+            Self::report_no_more(state);
             return;
         };
 
@@ -224,8 +240,6 @@ impl PreviewAdvanceController {
         job_id: JobId,
         result: Result<Vec<FileItem>, AppError>,
     ) {
-        use crate::presentation::components::toast_notification::ToastOptions;
-
         let Some(pending) = state.ui.layout_state.preview_advance.take() else {
             return;
         };
@@ -288,11 +302,7 @@ impl PreviewAdvanceController {
         let mut items = match result {
             Ok(items) => items,
             Err(_) => {
-                if let Some(toast) = &mut state.ui.toast_manager {
-                    toast.show(ToastOptions::warning(crate::fl!(
-                        "toast-preview-advance-no-more"
-                    )));
-                }
+                Self::report_no_more(state);
                 return;
             }
         };
@@ -306,11 +316,7 @@ impl PreviewAdvanceController {
 
         let Some(sibling) = Self::pick_sibling(&items, &pending.from_folder_name, pending.dir)
         else {
-            if let Some(toast) = &mut state.ui.toast_manager {
-                toast.show(ToastOptions::warning(crate::fl!(
-                    "toast-preview-advance-no-more"
-                )));
-            }
+            Self::report_no_more(state);
             return;
         };
 

@@ -1,0 +1,367 @@
+//! プレビューのスライドショー（一定間隔の自動送り、#2015）。
+//!
+//! **送りの規則は 1 行も持たない。** プレビューは一覧のカーソルへ追随する設計で、送りの動詞
+//! [`PreviewAdvanceController::advance`] が「フォルダーと `..` を飛ばす・カーソルだけ動かす・
+//! プレビューを明示追随・端でトースト・設定 on なら隣のフォルダーへ非同期に越境」を全部持って
+//! いる。ここは主窓の `WM_TIMER` からその動詞を叩くだけの薄い器で、規則を書き写さない
+//! （書き写すと、手動送りと自動送りで挙動がずれたときにどちらが正か分からなくなる）。
+//!
+//! ## タイマーは「プレビューの中身が変わった」合流点で張り直す
+//!
+//! [`PreviewController::update_for_selection`] の `preview_shown` を書き換える 1 か所
+//! （唯一の合流点）から [`SlideshowController::on_preview_changed`] を呼び、走行中なら
+//! `SetTimer` を打ち直す。手動送り・矢印キー・越境の着地——プレビューの中身を変えるどの経路も
+//! ここを通るので、「動いた時点から間隔を数え直す」が 1 か所の変更で全経路に効く。合流点でなく
+//! 個々の送り経路（矢印キー・右クリック・越境完了）へ張り直しを書き足す設計だと、新しい送り経路
+//! が増えるたびに書き忘れの穴が空く。
+//!
+//! ## 端は 1 か所で止める（[`PreviewAdvanceController::report_no_more`]）
+//!
+//! 「これ以上ファイルが無い」の出口は [`PreviewAdvanceController`] 内に 3 か所あった
+//! （越境そのものが不要な場合・列挙が失敗した場合・隣が見つからなかった場合）。越境が非同期に
+//! 失敗した場合も含めてスライドショーを止めないと、次の tick でまた `advance` が同じ端へ
+//! ぶつかってトーストが出る——間隔ごとにトーストが積み上がる。3 つの出口すべてに止める処理を
+//! 個別に書くと 1 つ書き忘れるだけで再発するので、`report_no_more` という 1 本の出口へ畳んで
+//! そこでだけ止める。
+
+use super::{PreviewAdvanceController, PreviewController, WindowState};
+use crate::application::roles_updater::ViewId;
+use crate::presentation::constants::timer::SLIDESHOW_TIMER_ID;
+
+/// 走行中のスライドショー。
+pub struct SlideshowRun {
+    /// 開始したタブ。tick のたびにアクティブタブと照合し、違えば止める（別タブのカーソルが
+    /// 勝手に動かないため）。
+    pub view_id: ViewId,
+    /// 送りの間隔（ms）。開始時に config から読んで固定する（実行中に config を書き換えても
+    /// 反映しないのは、`AppConfig::preview_slideshow_interval_secs` の規約どおり）。
+    pub interval_ms: u32,
+}
+
+/// スライドショーを止めた理由。文言をどれにするか（あるいは無言にするか）を決める。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopReason {
+    /// 利用者がトグルで止めた。
+    User,
+    /// 自然に終わった——フォルダーの端に達した、あるいは別のタブへ移っていた。トーストで
+    /// 知らせる（利用者が止めたのではないので、止まった理由を出さないと「送りが壊れた」に見える）。
+    Ended,
+    /// 黙って止める。プレビューを閉じたときがこれ——閉じたのは利用者自身で、閉じた機能に
+    /// ついてトーストを出すと「閉じたのに何か言ってくる」になる。
+    Silent,
+}
+
+pub struct SlideshowController;
+
+impl SlideshowController {
+    /// 走行中なら止め、そうでなければ始める（`preview-slideshow` コマンドの本体）。
+    pub fn toggle(state: &mut WindowState) {
+        if Self::is_running(state) {
+            Self::stop(state, StopReason::User);
+        } else {
+            Self::start(state);
+        }
+    }
+
+    /// スライドショーを始める。プレビューが非表示なら始めず、トーストで返す。
+    fn start(state: &mut WindowState) {
+        use crate::presentation::components::toast_notification::ToastOptions;
+
+        if !PreviewController::is_active(state) {
+            if let Some(toast) = &mut state.ui.toast_manager {
+                toast.show(ToastOptions::warning(crate::fl!(
+                    "toast-preview-advance-unavailable"
+                )));
+            }
+            return;
+        }
+
+        let interval_secs = state
+            .services
+            .config_repository
+            .as_ref()
+            .map(|repo| repo.load().preview_slideshow_interval_secs())
+            .unwrap_or(crate::domain::config::DEFAULT_SLIDESHOW_INTERVAL_SECS as u32);
+        let interval_ms = interval_secs.saturating_mul(1000);
+
+        let pane_index = state.ui.pane_manager.active_pane_index();
+        let view_id = state.ui.pane_manager.panes[pane_index].active_tab().view_id;
+
+        state.ui.layout_state.slideshow = Some(SlideshowRun {
+            view_id,
+            interval_ms,
+        });
+        Self::arm_timer(state);
+
+        if let Some(toast) = &mut state.ui.toast_manager {
+            toast.show(ToastOptions::info(crate::fl!(
+                "toast-preview-slideshow-started",
+                seconds = interval_secs
+            )));
+        }
+    }
+
+    /// スライドショーを止める。走っていたら `true`。
+    pub fn stop(state: &mut WindowState, reason: StopReason) -> bool {
+        use crate::presentation::components::toast_notification::ToastOptions;
+
+        if state.ui.layout_state.slideshow.take().is_none() {
+            return false;
+        }
+        Self::kill_timer(state);
+
+        let message = match reason {
+            StopReason::User => Some(crate::fl!("toast-preview-slideshow-stopped")),
+            StopReason::Ended => Some(crate::fl!("toast-preview-slideshow-ended")),
+            StopReason::Silent => None,
+        };
+        if let Some(message) = message
+            && let Some(toast) = &mut state.ui.toast_manager
+        {
+            toast.show(ToastOptions::info(message));
+        }
+        true
+    }
+
+    /// 主窓の `WM_TIMER`（[`SLIDESHOW_TIMER_ID`]）から呼ぶ。
+    pub fn on_tick(state: &mut WindowState) {
+        let Some(run) = state.ui.layout_state.slideshow.as_ref() else {
+            // 取り残された tick（止めた直後に届いた等）。タイマーだけ確実に止める。
+            Self::kill_timer(state);
+            return;
+        };
+
+        if !PreviewController::is_active(state) {
+            Self::stop(state, StopReason::Silent);
+            return;
+        }
+
+        let pane_index = state.ui.pane_manager.active_pane_index();
+        let active_view_id = state.ui.pane_manager.panes[pane_index].active_tab().view_id;
+        if active_view_id != run.view_id {
+            Self::stop(state, StopReason::Ended);
+            return;
+        }
+
+        // 端なら `advance` 側が `PreviewAdvanceController::report_no_more` 経由で止める。
+        PreviewAdvanceController::advance(
+            state,
+            crate::presentation::windows::window_state::AdvanceDirection::Next,
+        );
+    }
+
+    /// [`PreviewController::update_for_selection`] の合流点から呼ぶ。走行中ならタイマーを
+    /// 打ち直し、「出すものが変わった」時点から間隔を数え直す。
+    pub fn on_preview_changed(state: &mut WindowState) {
+        if Self::is_running(state) {
+            Self::arm_timer(state);
+        }
+    }
+
+    pub fn is_running(state: &WindowState) -> bool {
+        state.ui.layout_state.slideshow.is_some()
+    }
+
+    fn arm_timer(state: &WindowState) {
+        use windows::Win32::UI::WindowsAndMessaging::SetTimer;
+
+        let Some(hwnd) = state.ui.main_window else {
+            return;
+        };
+        let Some(run) = state.ui.layout_state.slideshow.as_ref() else {
+            return;
+        };
+        // SAFETY: 有効な主窓ハンドルへ、既知のタイマー ID を張るだけ。
+        unsafe {
+            let _ = SetTimer(Some(hwnd), SLIDESHOW_TIMER_ID, run.interval_ms, None);
+        }
+    }
+
+    fn kill_timer(state: &WindowState) {
+        use windows::Win32::UI::WindowsAndMessaging::KillTimer;
+
+        let Some(hwnd) = state.ui.main_window else {
+            return;
+        };
+        // SAFETY: `arm_timer` と同じ。
+        unsafe {
+            let _ = KillTimer(Some(hwnd), SLIDESHOW_TIMER_ID);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::presentation::windows::window_state::DirectoryListingController;
+    use crate::presentation::windows::window_state::pane_test_support::{
+        attach_mock_list_view, create_test_state, mk_item,
+    };
+
+    fn state_with_items(
+        items: Vec<crate::domain::file_system::FileItem>,
+        target: &str,
+    ) -> WindowState {
+        let mut state = create_test_state();
+        attach_mock_list_view(&mut state);
+        state.ui.layout_state.preview_visible = true;
+        DirectoryListingController::apply_items_to_pane(&mut state, 0, items, Some(target), true)
+            .expect("apply_items_to_pane should succeed");
+        state
+    }
+
+    fn focused_index(state: &WindowState) -> Option<i32> {
+        state.ui.pane_manager.panes[0]
+            .active_tab()
+            .list_view
+            .as_ref()?
+            .get_focused_item_index()
+    }
+
+    /// `toggle` が走行を始め、`on_tick` が送りの動詞（`advance`）を叩いて次のファイルへ進むこと。
+    ///
+    /// **`SlideshowController` が独自に送り先を計算していると壊れる**（そもそも計算する分岐が
+    /// 無いことを、この 1 本でしか確かめられない——「叩くだけ」を保証する唯一のテスト）。
+    #[test]
+    fn starting_arms_a_run_and_a_tick_advances_to_the_next_file() {
+        let mut state = state_with_items(
+            vec![mk_item("first.txt"), mk_item("second.txt")],
+            "first.txt",
+        );
+
+        SlideshowController::toggle(&mut state);
+        assert!(
+            state.ui.layout_state.slideshow.is_some(),
+            "開始でスライドショーが走り出すこと"
+        );
+
+        SlideshowController::on_tick(&mut state);
+
+        assert_eq!(
+            focused_index(&state),
+            Some(1),
+            "tick が次のファイルへカーソルを進めること"
+        );
+    }
+
+    /// 2 回目の `toggle` で止まること。
+    ///
+    /// **`toggle` が「常に開始する」実装だと落ちる**（2 回目も `Some` のままになる）。
+    #[test]
+    fn toggling_again_stops_the_run() {
+        let mut state = state_with_items(vec![mk_item("first.txt")], "first.txt");
+
+        SlideshowController::toggle(&mut state);
+        assert!(state.ui.layout_state.slideshow.is_some());
+
+        SlideshowController::toggle(&mut state);
+
+        assert!(
+            state.ui.layout_state.slideshow.is_none(),
+            "2 回目のトグルで止まること"
+        );
+    }
+
+    /// プレビューが非表示なら開始しないこと。
+    ///
+    /// **`PreviewController::is_active` の関門を欠くと落ちる**（非表示のまま走り出す）。
+    #[test]
+    fn starting_with_the_preview_hidden_does_not_arm() {
+        let mut state = state_with_items(vec![mk_item("first.txt")], "first.txt");
+        state.ui.layout_state.preview_visible = false;
+
+        SlideshowController::toggle(&mut state);
+
+        assert!(
+            state.ui.layout_state.slideshow.is_none(),
+            "プレビュー非表示では走り出さないこと"
+        );
+    }
+
+    /// 末尾のファイルで tick すると、端で走行を終えること。カーソルは動かない
+    /// （`config_repository` が無い＝越境オフの `advance` と同じ挙動）。
+    ///
+    /// **`on_tick` が端の通知（`PreviewAdvanceController::report_no_more`）と連動していないと
+    /// 落ちる**（走行が `Some` のまま残る）。
+    #[test]
+    fn a_tick_at_the_last_file_ends_the_run() {
+        let mut state = state_with_items(vec![mk_item("only.txt")], "only.txt");
+        SlideshowController::toggle(&mut state);
+        assert!(state.ui.layout_state.slideshow.is_some());
+
+        SlideshowController::on_tick(&mut state);
+
+        assert!(
+            state.ui.layout_state.slideshow.is_none(),
+            "端に達したら走行を終えること"
+        );
+        assert_eq!(focused_index(&state), Some(0), "カーソルは動かないこと");
+    }
+
+    /// 開始後にプレビューを閉じてから tick すると、走行を終えること。
+    ///
+    /// **`on_tick` 冒頭の `is_active` チェックを欠くと落ちる**（閉じたまま `advance` を叩き続ける）。
+    #[test]
+    fn a_tick_after_the_preview_was_closed_ends_the_run() {
+        let mut state = state_with_items(
+            vec![mk_item("first.txt"), mk_item("second.txt")],
+            "first.txt",
+        );
+        SlideshowController::toggle(&mut state);
+        assert!(state.ui.layout_state.slideshow.is_some());
+        state.ui.layout_state.preview_visible = false;
+
+        SlideshowController::on_tick(&mut state);
+
+        assert!(
+            state.ui.layout_state.slideshow.is_none(),
+            "閉じた後の tick で走行を終えること"
+        );
+        assert_eq!(focused_index(&state), Some(0), "カーソルは動かないこと");
+    }
+
+    /// 開始後に別のタブ（`view_id` が違う）がアクティブになってから tick すると、走行を終える
+    /// こと。カーソルは動かない。
+    ///
+    /// **`view_id` の照合を欠くと落ちる**（別タブのカーソルが勝手に動く）。
+    #[test]
+    fn a_tick_on_a_different_tab_ends_the_run() {
+        let mut state = state_with_items(
+            vec![mk_item("first.txt"), mk_item("second.txt")],
+            "first.txt",
+        );
+        SlideshowController::toggle(&mut state);
+        assert!(state.ui.layout_state.slideshow.is_some());
+        // 別タブへ切り替わったのと同じ状況を、控えの view_id をずらして作る（`pane_test_support`
+        // にはモックの一覧を保ったままタブを追加する手段が無いため、契約どおり照合だけを測る）。
+        state.ui.layout_state.slideshow.as_mut().unwrap().view_id = ViewId(u64::MAX);
+
+        SlideshowController::on_tick(&mut state);
+
+        assert!(
+            state.ui.layout_state.slideshow.is_none(),
+            "別タブへ移っていたら走行を終えること"
+        );
+        assert_eq!(focused_index(&state), Some(0), "カーソルは動かないこと");
+    }
+
+    /// 走行が無いまま tick しても何も起きないこと（取り残された tick）。
+    ///
+    /// **`on_tick` が `slideshow` の有無を見ずに `advance` を叩くと落ちる**
+    /// （カーソルが動いてしまう）。
+    #[test]
+    fn a_stale_tick_without_a_run_moves_nothing() {
+        let mut state = state_with_items(
+            vec![mk_item("first.txt"), mk_item("second.txt")],
+            "first.txt",
+        );
+        assert!(
+            state.ui.layout_state.slideshow.is_none(),
+            "前提: 走行していない"
+        );
+
+        SlideshowController::on_tick(&mut state);
+
+        assert_eq!(focused_index(&state), Some(0), "カーソルは動かないこと");
+    }
+}

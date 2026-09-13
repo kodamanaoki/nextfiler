@@ -69,6 +69,8 @@ pub struct LayoutState {
     /// 送りだったか**（`view_id`）も控えて、届いた結果を受理してよいか決める（#825 の
     /// `BreadcrumbFlyoutPending` と同じ理由）。
     pub preview_advance: Option<PendingAdvance>,
+    /// 走行中のスライドショー（#2015）。`None` が停止。
+    pub slideshow: Option<super::SlideshowRun>,
     /// 全文読み込み（#2002）の結果が届いたら適用し直す文字コード指定。
     ///
     /// `handle_preview_ready` は届いた結果で [`Self::preview_encoding_override`] を無条件に
@@ -197,6 +199,7 @@ impl Default for LayoutState {
             preview_request: None,
             preview_pending_encoding: None,
             preview_advance: None,
+            slideshow: None,
         }
     }
 }

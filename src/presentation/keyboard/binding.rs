@@ -660,6 +660,7 @@ fn intercept_ctrl_in_view_of(table: &[Binding], vkey: u16) -> bool {
 /// 割り当てるまでは引かれない（`focus_independent_command_for` は
 /// [`command_for`] を通すため、束縛が無ければ `None` のまま）。#1531 で `F11` が予約解除された
 /// ので、`F11 = "preview-next"` / `"Shift+F11" = "preview-prev"` と書けば「めくり読み」になる。
+/// スライドショーの開始 / 停止（`preview-slideshow`、#2015）も同じ理由で載せる。
 ///
 /// [`KeyEventFilter`]: crate::presentation::key_event_filter
 pub const FOCUS_INDEPENDENT_COMMANDS: &[usize] = &[
@@ -667,6 +668,7 @@ pub const FOCUS_INDEPENDENT_COMMANDS: &[usize] = &[
     menu::IDM_VIEW_PREVIEW,
     menu::IDM_PREVIEW_NEXT,
     menu::IDM_PREVIEW_PREV,
+    menu::IDM_PREVIEW_SLIDESHOW,
 ];
 
 /// [`FOCUS_INDEPENDENT_COMMANDS`] のうち、**既定の束縛を配っていない**もの（#1408）。
@@ -678,8 +680,11 @@ pub const FOCUS_INDEPENDENT_COMMANDS: &[usize] = &[
 /// **検査のための表なので `#[cfg(test)]`。** 製品側の分岐には使わない——「既定束縛が無い」は
 /// [`command_for`] が `None` を返すことで自然に表れるため、実行時に引く理由が無い。
 #[cfg(test)]
-const FOCUS_INDEPENDENT_WITHOUT_DEFAULT_BINDING: &[usize] =
-    &[menu::IDM_PREVIEW_NEXT, menu::IDM_PREVIEW_PREV];
+const FOCUS_INDEPENDENT_WITHOUT_DEFAULT_BINDING: &[usize] = &[
+    menu::IDM_PREVIEW_NEXT,
+    menu::IDM_PREVIEW_PREV,
+    menu::IDM_PREVIEW_SLIDESHOW,
+];
 
 /// この `chord` が入力欄にフォーカスがあっても横取りしてよいコマンドを引くなら、その
 /// Command ID（#906）。

@@ -2880,6 +2880,24 @@ pub const COMMANDS: &[Command] = &[
         enabled: always,
         checked: None,
     },
+    // プレビューのスライドショー（#2015）。実体は `IDM_PREVIEW_NEXT` と同じ送りを主窓のタイマーが
+    // 一定間隔で叩くだけで、送りの規則そのものは持たない。`enabled: always` と `accel_key: None`
+    // は送りの 2 本（`preview-next` / `preview-prev`）と同じ理由（内部状態を `CommandContext` へ
+    // 持ち込まない・空きキーがあっても既定では配らない）。
+    Command {
+        id: menu::IDM_PREVIEW_SLIDESHOW,
+        name: "preview-slideshow",
+        name_key: "cmd-preview-slideshow",
+        menu_key: Some("menu-preview-slideshow"),
+        glyph: None,
+        accel_key: None,
+        aliases: &["slideshow", "preview-slideshow-toggle"],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::View,
+        enabled: always,
+        checked: None,
+    },
     // 書庫のファイル名エンコーディング指定（#1502）。プレビュー側（#1361）と同じく、ここで開く
     // のはポップアップだけなので常に有効にし、「対象の書庫が無い」「その形式はコードページを
     // 使わない」はコントローラー側がトーストで返す。有効条件へ入れると `CommandContext` が
