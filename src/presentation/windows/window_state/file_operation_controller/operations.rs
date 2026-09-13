@@ -8,7 +8,7 @@ use crate::domain::drop_target::{
     DropEligibility, all_same_filesystem, evaluate_drop, is_redundant_transfer,
 };
 use crate::domain::file_system::{
-    TransferPlacement, TransferSource, is_same_filesystem, is_same_shell_backend,
+    Descend, TransferPlacement, TransferSource, is_same_filesystem, is_same_shell_backend,
 };
 use crate::domain::fs_boundary_path::join_child;
 use crate::domain::virtual_path::VirtualPath;
@@ -648,7 +648,12 @@ impl FileOperationController {
         // `MessageBoxW` も OS の中で投函済みの `AppMessage` を同じスレッドの `wnd_proc` へ
         // 配送する。確認が要らない設定（既定）ならそのまま投入するので、投函を挟むのは実際に
         // 尋ねるときだけ（削除の確認 #1942 と同じ作法）。
-        if Self::transfer_needs_confirm(state, is_move) {
+        //
+        // **引き上げ（#1439）は設定に関わらず確認する**——移動に空フォルダーの削除が続く
+        // 操作で、Files の Flatten と同じく破壊的操作として扱う。`before_move` が on でも
+        // 文言は引き上げ専用の 1 回だけ（`transfer_confirm_text` が `lifts_contents` を
+        // 先に見る）。
+        if Self::transfer_needs_confirm(state, is_move) || Self::lifts_contents(&sources) {
             // **ラベルも降ろす。** `current_op_label` を消費するのは
             // [`with_job_manager_history`](Self::with_job_manager_history) の `take()` だけで、
             // 呼び出し側はどれもここへ来る直前に「コピー」「移動」を立てている。ここは
@@ -859,6 +864,9 @@ impl FileOperationController {
     ///
     /// 宛先は `address_bar_path()`（人が読む形）。`fs_boundary_path()` は FS へ渡す形で、
     /// ID ベースのクラウドでは裸の ID になり利用者には読めない。
+    ///
+    /// **引き上げ（#1439）は専用の文言**（`confirm-lift*`）を先に返す——素の移動と同じ文言
+    /// では「空になったフォルダーを削除する」ことが伝わらない。
     fn transfer_confirm_text(
         is_move: bool,
         sources: &[TransferSource],
@@ -871,6 +879,23 @@ impl FileOperationController {
         // 移動しますか」という、名前も行き先も偽の文で「はい」を押させることになる。
         let safe_name =
             |s: &TransferSource| crate::domain::suspicious_name::display_safe(&s.name).into_owned();
+        if Self::lifts_contents(sources) {
+            return (
+                crate::fl!("confirm-lift-title"),
+                match sources {
+                    [only] => crate::fl!(
+                        "confirm-lift-one",
+                        name = safe_name(only),
+                        dest = dest_label.as_str()
+                    ),
+                    many => crate::fl!(
+                        "confirm-lift",
+                        count = many.len().to_string(),
+                        dest = dest_label.as_str()
+                    ),
+                },
+            );
+        }
         if is_move {
             (
                 crate::fl!("confirm-transfer-move-title"),
@@ -2960,6 +2985,101 @@ impl FileOperationController {
     /// （ルート・出所 FS・読み取り専用）と投入の経路は [`Self::handle_transfer_paths`] と同じ。
     pub fn handle_transfer_as(state: &mut WindowState, window: HWND, is_move: bool) {
         Self::transfer_paths_inner(state, window, is_move, TransferPlacement::Flat, true);
+    }
+
+    /// フォルダーの中身を引き上げ（#1439）。一覧で選んだフォルダー（複数可）の直下の子を
+    /// カレントへ move し、空になった器を消す。展開は投入後にジョブ層が行う
+    /// （`job_manager::flatten_descend`、[`Descend::Lift`]）。
+    ///
+    /// 対象は**一覧の選択だけ**（[`Self::pane_selection_entries`]。書庫の中からの取り出し
+    /// #1364 と同型）——ツリーのノードは対象にしない。宛先は常にアクティブペインのカレント
+    /// なので、`is_redundant_transfer`（出所の親 == 宛先で早期終了する判定）は**通さない**。
+    /// 引き上げは定義上「出所の親 == 宛先」であり、`descend` を見ずに判定すれば必ず冗長と
+    /// 出て何も投入されなくなる——冗長判定そのものが意味を持たない操作である。
+    ///
+    /// 確認は**設定に関わらず常に出す**（[`Self::submit_transfer_with_policy`] の門番。
+    /// Files の Flatten と同じ、破壊的操作の扱い）。
+    pub fn handle_lift_contents(state: &mut WindowState, window: HWND) {
+        let active_idx = state.ui.pane_manager.active_pane_index();
+        let current = state.ui.pane_manager.panes[active_idx]
+            .get_current_path()
+            .clone();
+
+        let items = Self::pane_selection_entries(state);
+        if items.is_empty() {
+            LayoutController::restore_focus(state);
+            return;
+        }
+
+        // 宛先はカレントそのものなので実体が要る（検索結果やタグ集約のような合成ビュー、
+        // 横断集約一覧は不可）。
+        if current.is_synthetic_view()
+            || crate::application::navigator::is_cross_fs_listing(&current)
+        {
+            crate::presentation::error_notification::ErrorPresenter::post_message(
+                window,
+                &crate::fl!("error-title-default"),
+                &crate::fl!("error-transfer-into-view"),
+            );
+            LayoutController::restore_focus(state);
+            return;
+        }
+
+        if Self::selection_contains_root(state) {
+            crate::presentation::error_notification::ErrorPresenter::post_message(
+                window,
+                &crate::fl!("error-title-default"),
+                &crate::fl!("error-root-not-transferable"),
+            );
+            LayoutController::restore_focus(state);
+            return;
+        }
+
+        if items.iter().any(|(_, _, _, is_dir)| !is_dir) {
+            crate::presentation::error_notification::ErrorPresenter::post_message(
+                window,
+                &crate::fl!("error-title-default"),
+                &crate::fl!("error-lift-folders-only"),
+            );
+            LayoutController::restore_focus(state);
+            return;
+        }
+
+        let fs = state.ui.pane_manager.panes[active_idx].get_current_fs();
+        let sources: Vec<TransferSource> = Self::same_fs_sources(&items, &fs)
+            .into_iter()
+            .map(|s| s.with_descend(Some(Descend::Lift)))
+            .collect();
+
+        if !Self::sources_writable_or_warn(state, &sources) {
+            return;
+        }
+
+        state.ui.current_op_label = Some(OpLabel::new(crate::fl!("progress-operation-lift")));
+        let undo_src_dir = Self::selection_src_parent_for(state, FocusedPane::ListView);
+        let src_listing = Self::selection_listing_for(state, FocusedPane::ListView);
+        let policy = super::transfer_policy(state);
+        Self::submit_transfer_with_policy(
+            state,
+            true,
+            sources,
+            current,
+            fs,
+            window,
+            undo_src_dir,
+            Some(src_listing),
+            policy,
+            PasteFollowUp::default(),
+        );
+        LayoutController::restore_focus(state);
+    }
+
+    /// `sources` のいずれかが引き上げ（#1439）の展開指示を載せているか。
+    ///
+    /// [`Self::submit_transfer_with_policy`] が確認の要否に使う——引き上げは設定に関わらず
+    /// 常に確認する（[`Self::handle_lift_contents`] の doc）。
+    pub(super) fn lifts_contents(sources: &[TransferSource]) -> bool {
+        sources.iter().any(|s| s.descend == Some(Descend::Lift))
     }
 
     /// コピー / 移動の入口の本体。`rename` が真なら別名でコピー / 移動（#1473）。
@@ -6786,6 +6906,87 @@ mod tests {
         );
         assert!(message.contains("photo<U+202E>gnp.exe"), "{message}");
         assert!(!message.contains('\u{202E}'), "制御文字が残っている");
+    }
+
+    /// [`FileOperationController::lifts_contents`] は [`Descend::Lift`] を載せた列だけを見る
+    /// （#1439）。`Flatten` や `None` は集中複写 / 素の転送であり、引き上げの確認を巻き添えに
+    /// してはいけない。
+    #[test]
+    fn lifts_contents_sees_only_the_lift_instruction() {
+        use crate::tests::mocks::MockFileSystem;
+        use std::sync::Arc;
+
+        let fs: Arc<dyn crate::domain::FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        let base = TransferSource::all_from(
+            vec![PathBuf::from("C:\\src\\dir")],
+            vec!["dir".to_string()],
+            &fs,
+        );
+
+        let lift: Vec<TransferSource> = base
+            .clone()
+            .into_iter()
+            .map(|s| s.with_descend(Some(Descend::Lift)))
+            .collect();
+        assert!(
+            FileOperationController::lifts_contents(&lift),
+            "Lift を載せた列は真であるべき"
+        );
+
+        let flatten: Vec<TransferSource> = base
+            .clone()
+            .into_iter()
+            .map(|s| s.with_descend(Some(Descend::Flatten { separator: '_' })))
+            .collect();
+        assert!(
+            !FileOperationController::lifts_contents(&flatten),
+            "Flatten を載せた列は偽であるべき"
+        );
+
+        assert!(
+            !FileOperationController::lifts_contents(&base),
+            "descend の無い列は偽であるべき"
+        );
+    }
+
+    /// 引き上げ（#1439）の確認文は専用の文言（`confirm-lift*`）を使う（#1439）。
+    ///
+    /// 落ちる条件: 素の移動の文言（`confirm-transfer-move*`）が選ばれる（「空になった
+    /// フォルダーを削除する」ことが伝わらない）。
+    #[test]
+    fn the_confirm_text_names_the_lift_when_a_source_lifts() {
+        use crate::tests::mocks::MockFileSystem;
+        use std::sync::Arc;
+
+        let _ = crate::infrastructure::i18n::init(None);
+
+        let fs: Arc<dyn crate::domain::FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        let dest = VirtualPath::from_string("C:\\dest");
+
+        let one: Vec<TransferSource> = TransferSource::all_from(
+            vec![PathBuf::from("C:\\src\\dir")],
+            vec!["dir".to_string()],
+            &fs,
+        )
+        .into_iter()
+        .map(|s| s.with_descend(Some(Descend::Lift)))
+        .collect();
+        let (title, body) = FileOperationController::transfer_confirm_text(true, &one, &dest);
+        assert_eq!(title, crate::fl!("confirm-lift-title"));
+        assert!(body.contains("dir"), "{body}");
+        assert!(body.contains("C:\\dest"), "{body}");
+
+        let many: Vec<TransferSource> = TransferSource::all_from(
+            vec![PathBuf::from("C:\\src\\a"), PathBuf::from("C:\\src\\b")],
+            vec!["a".to_string(), "b".to_string()],
+            &fs,
+        )
+        .into_iter()
+        .map(|s| s.with_descend(Some(Descend::Lift)))
+        .collect();
+        let (title, body) = FileOperationController::transfer_confirm_text(true, &many, &dest);
+        assert_eq!(title, crate::fl!("confirm-lift-title"));
+        assert!(body.contains('2'), "{body}");
     }
 
     /// ショートカット生成計画（#882, #590）の一意化。基底名は Explorer 準拠の

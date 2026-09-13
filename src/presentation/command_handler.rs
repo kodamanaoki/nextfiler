@@ -74,6 +74,8 @@ pub const MARK_CONSUMING_COMMANDS: &[(usize, MarkTarget)] = &[
     (menu::IDM_FILE_EXTRACT, MarkTarget::ListOnlyInArchive),
     // ここから下は**フォーカスを見ない**。どれもアクティブペインの一覧から対象を採る。
     (menu::IDM_FILE_DUPLICATE, MarkTarget::ListOnly),
+    // 引き上げ（#1439）は `pane_selection_entries` から採る。
+    (menu::IDM_EDIT_LIFT_CONTENTS, MarkTarget::ListOnly),
     (menu::IDM_FILE_SPLIT, MarkTarget::ListOnly),
     (menu::IDM_FILE_JOIN, MarkTarget::ListOnly),
     // 属性変更・日時変更の一覧版。ツリー版は `IDM_TREE_ATTRIBUTES` / `IDM_TREE_TIMESTAMP` と

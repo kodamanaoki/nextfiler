@@ -4064,6 +4064,163 @@ fn an_ungeneratable_new_name_is_refused_before_submission() {
     );
 }
 
+// ─── フォルダーの中身を引き上げ（#1439） ───────────────────────────────────
+
+/// 一覧のアクティブペインを `dir` へ据え、選択フォルダー 1 件（`sub`）をチェック済みにする。
+fn setup_for_lift(setup: &mut TestSetup) -> Arc<MockDialogService> {
+    use crate::presentation::windows::window_state::{FocusedPane, NavigationController};
+
+    let dialogs = setup.attach_dialog_service();
+    NavigationController::set_path(
+        &mut setup.state,
+        0,
+        VirtualPath::from_string("C:\\test_dir"),
+    )
+    .expect("アクティブペインをカレントへ寄せられるべき");
+    attach_checked_items(setup, vec![verify_dir("sub")], &[0]);
+    setup.state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
+    dialogs
+}
+
+/// `lift-contents` はメニュー / パレット / キー束縛が合流する id から実際のハンドラーへ
+/// 配線されている（#1439）。落ちる条件: id を足しただけでディスパッチの腕を書き忘れる
+/// （`HANDLED_ID_TABLES` には載るが実行しても無反応になる）。
+#[test]
+fn lift_contents_is_dispatched_to_its_handler() {
+    let mut setup = TestSetup::new();
+    let dialogs = setup_for_lift(&mut setup);
+    dialogs.push_confirm_result(true);
+
+    let res = with_modal_pump(&mut setup.state, |s, w| {
+        FileOpsHandler::handle(w, s, menu::IDM_EDIT_LIFT_CONTENTS as u32)
+    });
+
+    assert!(res.is_some(), "ハンドラーへ配線されているべき");
+    assert_eq!(
+        dialogs.confirm_calls.lock().unwrap().len(),
+        1,
+        "引き上げは常に確認するべき"
+    );
+}
+
+/// 引き上げ（#1439）は`MARK_CONSUMING_COMMANDS`に**一覧固定**（`ListOnly`）で載っている。
+///
+/// 対象は常にアクティブペインの一覧の選択（`pane_selection_entries`）で、ツリーに
+/// フォーカスが移っていても対象は変わらない——`FollowsFocus` にすると、ツリーを選んだまま
+/// コマンドパレットから実行したときに未マークのカーソル行がそのまま引き上げられる。
+#[test]
+fn lift_contents_consumes_marks_list_only() {
+    use crate::presentation::command_handler::MarkTarget;
+
+    assert!(
+        super::MARK_CONSUMING_COMMANDS
+            .iter()
+            .any(|(id, target)| *id == menu::IDM_EDIT_LIFT_CONTENTS
+                && *target == MarkTarget::ListOnly),
+        "引き上げは (IDM_EDIT_LIFT_CONTENTS, MarkTarget::ListOnly) で表に載っているべき"
+    );
+}
+
+/// 引き上げは**設定に関わらず常に確認する**（#1439）。「移動の確認」をオフのままでも
+/// `confirm-lift-title` の文言で訊き、承諾すれば移動として投入する。
+///
+/// 落ちる条件: `before_move` の既定（オフ）に従って確認を出さない、または文言が素の移動
+/// （`confirm-transfer-move*`）のまま。
+#[test]
+fn lift_contents_confirms_regardless_of_settings_and_submits_a_move() {
+    use crate::application::job_manager::file_op;
+    use crate::presentation::windows::window_state::FileOperationController;
+
+    let mut setup = TestSetup::new();
+    let dialogs = setup_for_lift(&mut setup);
+    let (notifier, _rx) = setup.attach_job_manager_capturing();
+    dialogs.push_confirm_result(true);
+
+    let window = HWND(std::ptr::null_mut());
+    with_modal_pump(&mut setup.state, |s, w| {
+        FileOperationController::handle_lift_contents(s, w)
+    });
+    let _ = window;
+
+    let calls = dialogs.confirm_calls.lock().unwrap().clone();
+    assert_eq!(calls.len(), 1, "確認ダイアログが出ていない: {calls:?}");
+    assert_eq!(
+        calls[0].0,
+        crate::fl!("confirm-lift-title"),
+        "見出しが引き上げ専用の文言でない"
+    );
+    notifier.wait_for_completion(file_op::MOVE_ITEMS);
+    assert!(
+        setup.state.ui.processing_tasks_count > 0,
+        "承諾したのに移動を投入していない"
+    );
+}
+
+/// 承諾しなければ投入しない（#1439。他の転送確認と同じ作法）。
+#[test]
+fn lift_contents_submits_nothing_when_the_confirmation_is_refused() {
+    use crate::presentation::windows::window_state::FileOperationController;
+
+    let mut setup = TestSetup::new();
+    let dialogs = setup_for_lift(&mut setup);
+    // 戻り値を積まない＝モックの既定 `false`（断る）。
+
+    with_modal_pump(&mut setup.state, |s, w| {
+        FileOperationController::handle_lift_contents(s, w)
+    });
+
+    assert_eq!(
+        dialogs.confirm_calls.lock().unwrap().len(),
+        1,
+        "確認ダイアログが出ていない"
+    );
+    assert_eq!(
+        setup.state.ui.processing_tasks_count, 0,
+        "断ったのに投入した"
+    );
+}
+
+/// フォルダー以外が選択に混ざっていれば断る（#1439）。
+///
+/// 落ちる条件: エラーを出さずにファイルだけ黙って除外する、またはフォルダーごと投入する
+/// （引き上げはフォルダーの中身を展開する操作なので、ファイルには意味を持たない）。
+#[test]
+fn lift_contents_refuses_a_selection_that_is_not_all_folders() {
+    use crate::presentation::windows::window_state::{FileOperationController, FocusedPane};
+
+    let mut setup = TestSetup::new();
+    let dialogs = setup.attach_dialog_service();
+    use crate::presentation::windows::window_state::NavigationController;
+    NavigationController::set_path(
+        &mut setup.state,
+        0,
+        VirtualPath::from_string("C:\\test_dir"),
+    )
+    .expect("アクティブペインをカレントへ寄せられるべき");
+    attach_checked_items(
+        &mut setup,
+        vec![verify_dir("sub"), verify_file("a.txt", 0)],
+        &[0, 1],
+    );
+    setup.state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
+
+    with_modal_pump(&mut setup.state, |s, w| {
+        FileOperationController::handle_lift_contents(s, w)
+    });
+
+    let errors = dialogs.error_calls.lock().unwrap().clone();
+    assert_eq!(errors.len(), 1, "フォルダーだけと知らせるべき: {errors:?}");
+    assert_eq!(errors[0].1, crate::fl!("error-lift-folders-only"));
+    assert!(
+        dialogs.confirm_calls.lock().unwrap().is_empty(),
+        "断ったのに確認ダイアログを出した"
+    );
+    assert_eq!(
+        setup.state.ui.processing_tasks_count, 0,
+        "断ったのに投入した"
+    );
+}
+
 // ─── マーク無しで操作コマンドが来たときの門番（#1484） ──────────────────────
 
 /// 表に載せた id が全部**実在し、実際にディスパッチされる**こと（#1484）。

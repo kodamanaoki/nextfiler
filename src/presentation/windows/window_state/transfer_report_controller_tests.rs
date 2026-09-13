@@ -440,7 +440,7 @@ fn a_lift_container_that_could_not_be_read_is_retried_with_the_lift() {
 
     let container = out
         .iter()
-        .find(|s| s.path == PathBuf::from(r"C:\src\sub"))
+        .find(|s| s.path == Path::new(r"C:\src\sub"))
         .expect("器そのものの行が戻ること");
     assert_eq!(
         container.descend,
@@ -452,7 +452,7 @@ fn a_lift_container_that_could_not_be_read_is_retried_with_the_lift() {
 
     let child = out
         .iter()
-        .find(|s| s.path == PathBuf::from(r"C:\src\sub\x.txt"))
+        .find(|s| s.path == Path::new(r"C:\src\sub\x.txt"))
         .expect("子の行が戻ること");
     assert_eq!(
         child.descend, None,

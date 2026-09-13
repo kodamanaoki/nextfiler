@@ -484,7 +484,7 @@ fn expand_lifted(
             DescendedPlacement {
                 dest_name: None,
                 dest_rel_dir: item.rel_dir.clone(),
-                origin: origin_of(&[entry.name.clone()], &child.name, false),
+                origin: origin_of(std::slice::from_ref(&entry.name), &child.name, false),
             },
         );
         expanded.push(TransferSource {

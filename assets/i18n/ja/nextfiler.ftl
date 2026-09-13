@@ -134,6 +134,7 @@ menu-copy-path-extended = 長いパス形式のコピー(&L)
 menu-copy-path-short = 8.3 形式のコピー(&8)
 menu-clipboard-paste = クリップボードから貼り付け(&V)
 menu-paste-into-folder = 選択フォルダーへ貼り付け(&J)
+menu-lift-contents = フォルダーの中身を引き上げ(&L)
 menu-edit-restore = 元に戻す(&U)
 menu-edit-restore-all = すべて元に戻す(&L)
 menu-edit-empty-recycle-bin = ごみ箱を空にする(&S)
@@ -259,6 +260,8 @@ error-root-not-deletable = ドライブやクラウドサービスのルート�
 error-source-fs-unavailable = 転送元の場所を開けませんでした。接続やサインインの状態を確認してください
 # 別名でコピー / 移動（#1473）は 1 件だけを対象にする。複数のワイルドカード変換は第 2 段階。
 error-transfer-as-single-only = 別名でコピー / 移動は 1 件だけ選んで実行してください
+# フォルダーの中身を引き上げ（#1439）はフォルダーだけを対象にする。
+error-lift-folders-only = フォルダーの中身を引き上げるには、フォルダーだけを選んでください
 
 # コピー / 移動の実行前確認（#1484）。既定では出ず、設定で有効にしたときだけ出る。
 confirm-transfer-copy-title = コピーの確認
@@ -267,6 +270,11 @@ confirm-transfer-copy-one = 「{ $name }」を「{ $dest }」へコピーしま�
 confirm-transfer-move-one = 「{ $name }」を「{ $dest }」へ移動します。よろしいですか？
 confirm-transfer-copy = { $count } 件を「{ $dest }」へコピーします。よろしいですか？
 confirm-transfer-move = { $count } 件を「{ $dest }」へ移動します。よろしいですか？
+
+# フォルダーの中身を引き上げの実行前確認（#1439）。設定に関わらず常に出す（破壊的操作）。
+confirm-lift-title = 引き上げの確認
+confirm-lift-one = 「{ $name }」の中身を「{ $dest }」へ移動し、空になったフォルダーを削除します。よろしいですか？
+confirm-lift = { $count } 件のフォルダーの中身を「{ $dest }」へ移動し、空になったフォルダーを削除します。よろしいですか？
 
 # 複製の実行前確認（#1924）。コピーのトグル（before_copy）で出す。宛先は常に同じフォルダー
 # なので書かない。1 件のときは名前入力ダイアログが承認を兼ねるので、これは出ない。
@@ -285,6 +293,7 @@ cmd-edit-copy-flatten = 階層を畳んでコピー
 cmd-edit-move-flatten = 階層を畳んで移動
 cmd-edit-copy-as = 別名でコピー
 cmd-edit-move-as = 別名で移動
+cmd-edit-lift-contents = フォルダーの中身を引き上げ
 cmd-clipboard-copy = クリップボードにコピー
 cmd-clipboard-cut = クリップボードに切り取り
 cmd-copy-path = フルパスのコピー
@@ -938,6 +947,7 @@ duration-seconds = 約 {$seconds} 秒
 progress-calculating-size = サイズを計算中...
 progress-operation-copy = コピー中...
 progress-operation-move = 移動中...
+progress-operation-lift = 引き上げ中...
 progress-operation-delete = 削除中...
 progress-operation-delete-permanent = 完全に削除中...
 progress-operation-shortcut = ショートカット作成中...

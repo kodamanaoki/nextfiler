@@ -1326,7 +1326,7 @@ fn lift_skips_a_child_that_shares_the_containers_name() {
     );
     let skipped = unfinished
         .iter()
-        .find(|u| u.src == PathBuf::from("C:\\p\\sub\\SUB"))
+        .find(|u| u.src == Path::new("C:\\p\\sub\\SUB"))
         .expect("同名の子が一覧に残っているべき");
     assert_eq!(skipped.kind, UnfinishedKind::Skipped);
     assert_eq!(
