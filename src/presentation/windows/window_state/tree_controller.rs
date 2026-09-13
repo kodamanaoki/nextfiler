@@ -7114,6 +7114,7 @@ mod tests {
                 vec!["Folder2".to_string()],
                 &fs,
             ),
+            Default::default(),
             HWND(std::ptr::null_mut()),
             false,
         );

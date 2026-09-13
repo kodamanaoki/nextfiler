@@ -318,10 +318,19 @@ impl TransferReportController {
                 state,
             );
         policy.unattended = None;
-        // `undo_src_dir` と `src_listing` は渡さない。一覧の行は配下の葉でもありうるので、
-        // move の戻し先もタグの出所も**元の転送のそれとは限らない**——引き継ぐと、取り消しが
-        // 選んでいない場所へ物を戻す。渡さなければその move は非可逆（`Opaque`）として
-        // 記録される（#1644 で複数の親を含む外部ドロップに `None` を渡すのと同じ扱い）。
+        // `undo_src_dir` は渡さない。一覧の行は配下の葉でもありうるので、move の戻し先は
+        // **元の転送のそれとは限らない**——引き継ぐと、取り消しが選んでいない場所へ物を戻す。
+        // 渡さなければその move は非可逆（`Opaque`）として記録される（#1644 で複数の親を含む
+        // 外部ドロップに `None` を渡すのと同じ扱い）。
+        //
+        // タグの出所キー（#1319）も同じ理由で元の転送の表（#2069）を引き継がず、再試行する
+        // 行のパス自身から組む——降下展開後の葉は元の表に無く、ローカルならパス自身が正規形
+        // になる。接続型 FS / フラット ID の出所では境界パスから戻せないので、再試行の追従は
+        // 効かない（#2069 の残件として認識済み・未起票）。
+        let tag_keys = crate::application::tag_follow::source_keys(
+            None,
+            sources.iter().map(|s| (s.path.as_path(), s.name.as_str())),
+        );
         crate::presentation::windows::window_state::FileOperationController::submit_transfer_with_policy(
             state,
             pending.is_move,
@@ -330,7 +339,7 @@ impl TransferReportController {
             pending.dest_fs,
             window,
             None,
-            None,
+            tag_keys,
             policy,
             crate::presentation::windows::window_state::file_operation_controller::PasteFollowUp::default(),
         );

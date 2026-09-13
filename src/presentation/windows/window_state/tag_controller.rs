@@ -38,7 +38,7 @@ use crate::domain::file_system::FileItem;
 use crate::domain::tag::{Tag, TagId, TagStore};
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::components::toast_notification::ToastOptions;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{
     MB_ICONWARNING, MB_YESNO, MESSAGEBOX_RESULT, MessageBoxW,
@@ -183,6 +183,48 @@ impl TagController {
             .into_iter()
             .map(|t| t.key)
             .collect()
+    }
+
+    /// 転送 / 削除の項目列に添える「転送へ渡すパス → 同一性キー」の表（#2069）。
+    ///
+    /// `entries` は `(一覧の行の値＝境界形へ落とす前のパス, 表示名, 転送へ渡すパス)`。キーは
+    /// 1 つめと 2 つめから、表の鍵は 3 つめから作る。規則は [`drag_source_keys`](Self::drag_source_keys)
+    /// と同じ 2 分岐——ツリーは選択ノードの `VirtualPath` から `location_identity_key`、一覧は
+    /// `identity_key_of(current, name, 行の値)`（`item_identity_key` と同じ）。**転送の項目列
+    /// （`TransferSource::path`）から導き直してはいけない**——あちらは FS 境界形で、横断集約一覧の
+    /// 接続型 FS の行は `/home/alice/a.txt`、ツリーの Google Drive / Box ノードは末尾 ID だけになり、
+    /// `file:///…` という誰も指さないキーへ流れる（#1770 の D&D 付与を直したときに見つけた既存欠陥）。
+    ///
+    /// タグを使っていない利用者（ストアが無い / 空）には導出コストを掛けず空の表を返す。導けない
+    /// 項目（セクション見出しの配下など）は落ちる。
+    pub fn transfer_tag_keys<'a>(
+        state: &WindowState,
+        entries: impl IntoIterator<Item = (&'a Path, &'a str, PathBuf)>,
+    ) -> crate::application::tag_follow::TagSourceKeys {
+        if !state.ui.tags.store().is_some_and(|s| !s.is_empty()) {
+            return Default::default();
+        }
+        entries
+            .into_iter()
+            .filter_map(|(item_path, name, transfer_path)| {
+                Some((
+                    transfer_path,
+                    Self::selection_item_key(state, name, item_path)?,
+                ))
+            })
+            .collect()
+    }
+
+    /// 選択項目 1 件の同一性キー。ツリーは選択ノードの `VirtualPath`（選択は 1 件なので引数は
+    /// 見ない）、一覧はカレントと行の値から。
+    fn selection_item_key(state: &WindowState, name: &str, item_path: &Path) -> Option<String> {
+        if state.ui.layout_state.last_focused_pane == super::FocusedPane::TreeView {
+            return super::TreeController::get_tree_selected_vpath(state)
+                .and_then(|vp| crate::application::navigator::location_identity_key(&vp));
+        }
+        let idx = state.ui.pane_manager.active_pane_index();
+        let current = state.ui.pane_manager.panes[idx].get_current_path();
+        crate::application::navigator::identity_key_of(current, name, item_path)
     }
 
     /// ツリーのタグノードへ D&D された項目へ、そのタグを付与する（#1770）。

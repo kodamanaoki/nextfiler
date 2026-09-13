@@ -1672,6 +1672,7 @@ pub(crate) unsafe fn open_modal_dialog(
                 initial,
                 sources,
                 rename_from,
+                tag_keys,
             } => FileOperationController::open_transfer_destination(
                 hwnd,
                 is_move,
@@ -1679,6 +1680,7 @@ pub(crate) unsafe fn open_modal_dialog(
                 initial,
                 sources,
                 rename_from,
+                tag_keys,
             ),
             Kind::RenameItem {
                 path,
@@ -1692,19 +1694,24 @@ pub(crate) unsafe fn open_modal_dialog(
                 sources,
                 names,
                 permanent,
-            } => FileOperationController::open_delete_confirm(hwnd, sources, names, permanent),
+                tag_keys,
+            } => {
+                FileOperationController::open_delete_confirm(hwnd, sources, names, permanent, tag_keys)
+            }
             Kind::RegisteredFolders => FileOpsHandler::open_registered_folders(hwnd),
             Kind::TransferToRegisteredFolder {
                 is_move,
                 active_index,
                 active_fs,
                 items,
+                tag_keys,
             } => FileOperationController::open_transfer_to_registered_folder(
                 hwnd,
                 is_move,
                 active_index,
                 active_fs,
                 items,
+                tag_keys,
             ),
             Kind::ArchivePassword { request } => {
                 DirectoryListingController::open_archive_password(hwnd, *request)
