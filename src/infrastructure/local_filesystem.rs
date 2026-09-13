@@ -2,7 +2,7 @@ use crate::domain::archive_format::CompressOptions;
 use crate::domain::error::AppError;
 use crate::domain::file_system::{
     CompressibleFileSystem, DeleteOutcome, FileItem, FileSystem, ListingSink, NativeCopyOutcome,
-    ProgressInfo, RestoreOutcome, ShellActionFileSystem, TransferDest, TrashedItem,
+    ProgressInfo, ResourceKey, RestoreOutcome, ShellActionFileSystem, TransferDest, TrashedItem,
     WritableFileSystem,
 };
 use crate::domain::watcher::{DirectoryWatch, FsEvent, WatchableFileSystem};
@@ -17,6 +17,7 @@ pub mod archive;
 pub mod crud;
 pub mod progress_sink;
 pub mod query;
+pub mod resource_key;
 pub mod shell_action;
 // ごみ箱の `delete` verb を実際に実行して測るライブ検証（`#[ignore]`、CI 非対象。#1765）。
 #[cfg(test)]
@@ -176,6 +177,10 @@ impl FileSystem for LocalFileSystem {
 
     fn as_watchable(&self) -> Option<&dyn WatchableFileSystem> {
         Some(self)
+    }
+
+    fn resource_key(&self, path: &Path) -> Option<ResourceKey> {
+        Some(resource_key::local_resource_key(path))
     }
 }
 

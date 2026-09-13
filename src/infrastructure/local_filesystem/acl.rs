@@ -392,15 +392,30 @@ pub(crate) struct Volume {
     pub(crate) persists_acls: bool,
 }
 
-/// `path` が載っているボリュームを引く。引けなければ `None`（＝調整しない側へ倒す）。
-pub(crate) fn volume_of(path: &Path) -> Option<Volume> {
+/// `path` が載っているボリュームの GUID 名（`\\?\Volume{GUID}\` 形式の UTF-16 列）を引く。
+/// 引けなければ `None`（＝ネットワーク上・マップしたドライブなど GUID を持たないボリューム）。
+///
+/// **ローカルボリュームでしか得られない**ので、これが取れること自体が「ネットワーク上ではない」
+/// の判定を兼ねる（UNC もマップしたドライブも `GetVolumeNameForVolumeMountPointW` が失敗する）。
+/// 同一性の比較にも使う——ドライブ文字とマウントポイントは同じボリュームに複数付きうるので、
+/// 根の綴りでは比べられない（#1475 の並列化キー解決もここを共有する）。
+pub(crate) fn volume_guid_of(path: &Path) -> Option<Vec<u16>> {
+    guid_of_root(&volume_root_of(path)?)
+}
+
+/// `path` が載っているボリュームの根（NUL 終端）。
+fn volume_root_of(path: &Path) -> Option<Vec<u16>> {
     let wide = win32_path::file_api_wide(path);
     // ボリュームのパスは `MAX_PATH + 1` を超えない（`GetVolumePathNameW` の documented な上限）。
     // 入力が `\\?\` 付きで長くても、返るのは `\\?\C:\` のような短い形。
     let mut root = vec![0u16; 261];
     // SAFETY: `wide` は NUL 終端。`root` は書き込み先の可変バッファ。
     unsafe { GetVolumePathNameW(PCWSTR(wide.as_ptr()), &mut root) }.ok()?;
+    Some(root)
+}
 
+/// ボリュームの根から GUID 名（NUL 終端なし）を引く。
+fn guid_of_root(root: &[u16]) -> Option<Vec<u16>> {
     let mut guid = vec![0u16; 50];
     // SAFETY: `root` は `GetVolumePathNameW` が NUL 終端で書いたパス。GUID 名は
     //         `\\?\Volume{………}\` の 49 文字 + NUL に収まる（documented な形）。
@@ -408,6 +423,13 @@ pub(crate) fn volume_of(path: &Path) -> Option<Volume> {
     if let Some(end) = guid.iter().position(|&c| c == 0) {
         guid.truncate(end);
     }
+    Some(guid)
+}
+
+/// `path` が載っているボリュームを引く。引けなければ `None`（＝調整しない側へ倒す）。
+pub(crate) fn volume_of(path: &Path) -> Option<Volume> {
+    let root = volume_root_of(path)?;
+    let guid = guid_of_root(&root)?;
 
     let mut flags = 0u32;
     // SAFETY: `root` は上と同じ NUL 終端のパス。他の出力は要らないので `None`。

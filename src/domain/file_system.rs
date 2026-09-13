@@ -649,6 +649,35 @@ fn identity_base(fs: &dyn FileSystem) -> &dyn FileSystem {
     current
 }
 
+/// 並列実行の可否を決める資源キー（#1475）。
+///
+/// キーが交わらないジョブどうしは並走できる（並走させるかどうかの判断は `JobManager` の
+/// ディスパッチャの仕事）。ここが決めるのは「どのキーになるか」だけ。
+///
+/// **この型は比較器を持たない。** `PartialEq` / `Hash` を derive していないので、素の等値
+/// 比較には使えない。文字列で表すキー（[`Volume`](Self::Volume) / [`Share`](Self::Share)）は
+/// 大文字小文字を区別せずに比べる契約（`\\SERVER\Share` と `\\server\share` は同じ共有）で、
+/// 比較器（ordinal な大小無視比較）は `JobManager` 側（application 層）が
+/// `infrastructure::path_identity::same_wide` で持つ。素の `Vec<u16>` の等値で比べる形にすると、
+/// 綴りの大小だけが違う別名を誤って別キーと判定し、同一デバイスへの同時書き込みが起きる。
+#[derive(Debug, Clone)]
+pub enum ResourceKey {
+    /// ローカルボリューム。`\\?\Volume{GUID}\` 形式の UTF-16 列（NUL 終端なし）。
+    Volume(Vec<u16>),
+    /// ネットワーク共有。`\\server\share` 形式の UTF-16 列（NUL 終端なし）。サーバー名だけでは
+    /// 共有ごとの帯域を区別できず、フルパスでは同じ共有が割れるため、この粒度で持つ。
+    Share(Vec<u16>),
+    /// FS インスタンス（＝アカウント）そのものがキー。クラウド / 接続型 FS の既定
+    /// （[`FileSystem::resource_key`] の既定 `None` から [`resource_key_of`] が組み立てる）。
+    /// 値は [`identity_base`] で委譲ラッパーを剥がした後の基底の番地
+    /// （[`is_same_filesystem`] と同じ取り方）。
+    Instance(usize),
+    /// 解決に失敗した、または宣言しない FS の既定値。**他のあらゆるキー（`All` 自身も含む）と
+    /// 競合する**——空のキーやパス文字列の代用より安全側（常に直列）に倒す。同じ実体を別キーと
+    /// 誤認して同時実行させるより、無関係なジョブを直列化してしまう方がまだ安全である。
+    All,
+}
+
 /// Returns true if `a` and `b` are the **same filesystem instance**.
 ///
 /// Uses pointer (instance) identity only. Two independently-constructed
@@ -667,6 +696,20 @@ pub fn is_same_filesystem(a: &dyn FileSystem, b: &dyn FileSystem) -> bool {
         a as *const dyn FileSystem as *const (),
         b as *const dyn FileSystem as *const (),
     )
+}
+
+/// [`FileSystem::resource_key`] を委譲ラッパー越しに解決する（#1475）。
+///
+/// 委譲ラッパー（[`FileSystem::delegation_base`]）は [`identity_base`] で剥がしてから引く
+/// ——[`is_same_filesystem`] と同じ理由で、基底が答えるべきキーをラッパー自身の番地で
+/// 代用すると「基底が同じなのに別のキー」になる。基底が `resource_key` を宣言しなければ
+/// （クラウド / 接続型の既定）、基底自身の番地を [`is_same_filesystem`] と同じ取り方で
+/// [`ResourceKey::Instance`] にする。
+pub fn resource_key_of(fs: &dyn FileSystem, path: &Path) -> ResourceKey {
+    let base = identity_base(fs);
+    base.resource_key(path).unwrap_or(ResourceKey::Instance(
+        base as *const dyn FileSystem as *const () as usize,
+    ))
 }
 
 /// `a` と `b` が **同じ OS シェルバックエンド**へ項目を渡すか（#1278）。
@@ -815,6 +858,12 @@ pub trait FileSystem: Send + Sync {
     /// 入れ子（手打ちでのみ到達する `search://search://…`）は
     /// [`is_same_filesystem`] 側が繰り返し剥がすので、実装は**自分の 1 段下**を返せばよい。
     fn delegation_base(&self) -> Option<&dyn FileSystem> {
+        None
+    }
+
+    /// 並列実行の可否を決める資源キー（#1475）。`None` は「FS インスタンスそのものがキー」
+    /// （クラウド / 接続型の既定）。ローカル実体と書庫だけが上書きする。
+    fn resource_key(&self, _path: &Path) -> Option<ResourceKey> {
         None
     }
 
@@ -3106,5 +3155,36 @@ mod tests {
         let outer: Arc<dyn FileSystem> = Arc::new(Wrapper(inner));
 
         assert!(is_same_filesystem(outer.as_ref(), base.as_ref()));
+    }
+
+    /// 委譲ラッパー越しの資源キーは基底のキーと一致する（#1475）。ラッパー自身の番地を
+    /// 使うと `resource_key_of` が同じ実体を別キーとして扱ってしまう。
+    #[test]
+    fn resource_key_of_unwraps_delegation_wrappers() {
+        let base: Arc<dyn FileSystem> = Arc::new(FsA);
+        let wrapper: Arc<dyn FileSystem> = Arc::new(Wrapper(base.clone()));
+
+        let base_key = resource_key_of(base.as_ref(), Path::new("x"));
+        let wrapper_key = resource_key_of(wrapper.as_ref(), Path::new("x"));
+
+        match (base_key, wrapper_key) {
+            (ResourceKey::Instance(a), ResourceKey::Instance(b)) => assert_eq!(a, b),
+            other => panic!("Instance キーが一致するはず: {other:?}"),
+        }
+    }
+
+    /// `resource_key` を宣言しない FS どうしは、別インスタンスなら別キー（#1475）。
+    #[test]
+    fn two_instances_get_two_keys() {
+        let fs1: Arc<dyn FileSystem> = Arc::new(FsA);
+        let fs2: Arc<dyn FileSystem> = Arc::new(FsA);
+
+        let key1 = resource_key_of(fs1.as_ref(), Path::new("x"));
+        let key2 = resource_key_of(fs2.as_ref(), Path::new("x"));
+
+        match (key1, key2) {
+            (ResourceKey::Instance(a), ResourceKey::Instance(b)) => assert_ne!(a, b),
+            other => panic!("Instance キーが得られるはず: {other:?}"),
+        }
     }
 }

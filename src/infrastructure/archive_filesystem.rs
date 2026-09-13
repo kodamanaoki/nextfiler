@@ -2,7 +2,7 @@ use crate::domain::archive_provider::{
     ArchiveFileSystemFactory, ArchiveProvider, is_archive_extension,
 };
 use crate::domain::error::AppError;
-use crate::domain::file_system::ListingSink;
+use crate::domain::file_system::{ListingSink, ResourceKey};
 use crate::domain::{FileItem, FileSystem, FileType};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -228,6 +228,17 @@ impl FileSystem for ArchiveFileSystem {
             .provider
             .read_entry_bounded(&self.archive_path, path, limit)?;
         Ok(Box::new(std::io::Cursor::new(bytes)))
+    }
+
+    /// 書庫が載っているボリュームがキー（#1475）。引数の `path`（書庫内パス）は見ない
+    /// ——書庫自身がどのボリュームにあるかだけが並列実行の可否を決める。ネストした書庫は
+    /// 一時ディレクトリ（`_temp_guards`）に展開されているので、そのボリュームになる。
+    fn resource_key(&self, _path: &Path) -> Option<ResourceKey> {
+        Some(
+            crate::infrastructure::local_filesystem::resource_key::local_resource_key(
+                &self.archive_path,
+            ),
+        )
     }
 }
 
