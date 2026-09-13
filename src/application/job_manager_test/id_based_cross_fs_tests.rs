@@ -161,7 +161,7 @@ impl WritableFileSystem for GdMockFs {
         new_name: &str,
         owner: Option<isize>,
         cancellation_token: Option<&std::sync::atomic::AtomicBool>,
-    ) -> Result<(), AppError> {
+    ) -> (Option<PathBuf>, Result<(), AppError>) {
         self.inner
             .duplicate_item(src, dest_dir, new_name, owner, cancellation_token)
     }

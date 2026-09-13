@@ -2483,7 +2483,62 @@ fn duplicate_item_reproduces_a_folder() {
         None,
         None,
     )
+    .1
     .expect("フォルダーの複製が成功すること");
+
+    folder_copy.assert();
+    create.assert();
+    list.assert();
+}
+
+/// 中止の旗を**先に立てて**フォルダー複製を呼ぶと、器（`create_dir`）は作られるが配下の列挙
+/// （`list_all_on`）はページ境界の入口で止まる（#2066 PR#2067 レビュー P1）。
+///
+/// 合成パス `gdrive://PARENT_ID/docs~1` は `exists` で解決できない（Google Drive はフラット
+/// id で、`resolve_existing` の doc が明記する）ので、戻り値 `.0` が**器の実 id**を運ぶことが
+/// Undo 履歴の唯一の材料になる。
+#[test]
+fn duplicate_item_returns_the_partial_container_when_cancelled_mid_tree() {
+    let mut server = Server::new();
+    let _src = server
+        .mock("GET", Matcher::Regex(r"^/files/10\?fields=".to_string()))
+        .with_status(200)
+        .with_body(gd_folder("10", "docs"))
+        .create();
+    let folder_copy = server.mock("POST", "/files/10/copy").expect(0).create();
+    let create = gd_create_dir(&mut server, "docs~1", "PARENT_ID", "200");
+    // 器を作った直後の `list_all_on` はループへ入る前にキャンセルを見るので、1 ページ目すら
+    // 取りに行かない（列挙 0 回。上の `duplicate_item_reproduces_a_folder` は同じ URL で
+    // `expect(1)` を取る）。
+    let list = server
+        .mock(
+            "GET",
+            Matcher::Regex(r"^/files\?q=%2710%27.*pageSize=1000".to_string()),
+        )
+        .with_status(200)
+        .with_body(r#"{"files":[]}"#)
+        .expect(0)
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    let cancel = std::sync::atomic::AtomicBool::new(true);
+    let (made, res) = fs.duplicate_item(
+        &PathBuf::from("gdrive://10"),
+        Path::new("PARENT_ID"),
+        "docs~1",
+        None,
+        Some(&cancel),
+    );
+
+    assert!(
+        matches!(res, Err(AppError::OperationCancelled)),
+        "キャンセルで返ること: {res:?}"
+    );
+    assert_eq!(
+        made,
+        Some(PathBuf::from("200")),
+        "器の実 id が部分生成物として返ること"
+    );
 
     folder_copy.assert();
     create.assert();
@@ -2616,6 +2671,7 @@ fn duplicate_item_carries_the_source_modified_time() {
         None,
         None,
     )
+    .1
     .expect("duplicate should succeed");
 
     src.assert();

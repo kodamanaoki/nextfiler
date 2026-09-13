@@ -1844,10 +1844,13 @@ impl<P: CloudProvider> WritableFileSystem for RestCloudFileSystem<P> {
         new_name: &str,
         _owner: Option<isize>,
         cancellation_token: Option<&AtomicBool>,
-    ) -> Result<(), AppError> {
+    ) -> (Option<PathBuf>, Result<(), AppError>) {
         let parent = self.provider.duplicate_parent(src, dest_dir);
-        block_on_async(async {
-            let token = self.get_token()?;
+        let outcome = block_on_async(async {
+            let token = match self.get_token() {
+                Ok(t) => t,
+                Err(e) => return (None, Err(e)),
+            };
             let http = self.http(&token);
             // 複製もコピーと同じく新しいオブジェクトを作る（#1835）。ローカルの複製は
             // シェル転送が更新日時を保つので、揃えないと同じ「複製」が FS によって割れる。
@@ -1874,10 +1877,25 @@ impl<P: CloudProvider> WritableFileSystem for RestCloudFileSystem<P> {
                 dir_times: Vec::new(),
                 visited: Vec::new(),
             };
-            self.copy_item(&mut ctx, src, parent, Some(new_name), new_name)
+            let res = self
+                .copy_item(&mut ctx, src, parent, Some(new_name), new_name)
                 .await
-                .map(|_| ())
-        })?
+                .map(|_| ());
+            // 器（フォルダー）は `copy_tree` が実 id を `reproduced` の先頭へ積む（親は必ず
+            // 子より先に並ぶ）ので、それを合流点にする。`copy_one`（ファイル）は id を返さない
+            // ので、成功したときだけ合成パスで代える——合成パスは `exists` で解決できない
+            // （`resolve_existing` の doc）が、Undo は成否の判定にしか使わない。中止・失敗で
+            // 器も無ければ何も作っていない（#2066 PR#2067 レビュー P1）。
+            let made = ctx.reproduced.first().cloned().or_else(|| {
+                res.is_ok()
+                    .then(|| crate::domain::fs_boundary_path::join_child(parent, new_name))
+            });
+            (made, res)
+        });
+        match outcome {
+            Ok((made, res)) => (made, res),
+            Err(e) => (None, Err(e)),
+        }
     }
 
     /// 更新日時だけを書き換える（`created` / `accessed` は握り潰す）。

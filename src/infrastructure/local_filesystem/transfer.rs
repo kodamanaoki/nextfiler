@@ -1274,32 +1274,39 @@ pub fn duplicate_item(
     new_name: &str,
     owner: Option<isize>,
     cancellation_token: Option<&std::sync::atomic::AtomicBool>,
-) -> Result<(), AppError> {
-    validation::validate_new_file_name(new_name)?;
+) -> (Option<PathBuf>, Result<(), AppError>) {
+    if let Err(e) = validation::validate_new_file_name(new_name) {
+        return (None, Err(e));
+    }
     let src = crate::domain::virtual_path::normalize_path_buf(src);
     // 複製も [`transfer_items`] と同じシェル解決を通るので、末尾ピリオド / スペースの名前を
     // 渡すと**隣の項目を複製する**（実測 2026-08-16: `dot.` の複製が `Ok` を返し、できた
     // ファイルの中身は隣の `dot` のものだった。エラーにならないぶん転送より気付けない）。
     // 名前の形で分かるのでシェルへ渡す前に返す（#1720）。
     if win32_path::has_shell_unaddressable_component(&src) {
-        return Err(AppError::ItemsNotTransferred(display_names(
-            std::slice::from_ref(&src),
-        )));
+        return (
+            None,
+            Err(AppError::ItemsNotTransferred(display_names(
+                std::slice::from_ref(&src),
+            ))),
+        );
     }
     let owner_hwnd = owner
         .map(|h| HWND(h as *mut _))
         .unwrap_or(HWND(std::ptr::null_mut()));
-    let file_op: IFileOperation = unsafe {
-        CoCreateInstance(&FileOperation, None, CLSCTX_ALL).map_err(|e| AppError::Io(e.into()))?
-    };
+    let file_op: IFileOperation =
+        match unsafe { CoCreateInstance(&FileOperation, None, CLSCTX_ALL) } {
+            Ok(f) => f,
+            Err(e) => return (None, Err(AppError::Io(e.into()))),
+        };
 
     unsafe {
         if !owner_hwnd.0.is_null() {
             let _ = file_op.SetOwnerWindow(owner_hwnd);
         }
-        file_op
-            .SetOperationFlags(duplicate_flags(owner_hwnd))
-            .map_err(|e| AppError::Io(e.into()))?;
+        if let Err(e) = file_op.SetOperationFlags(duplicate_flags(owner_hwnd)) {
+            return (None, Err(AppError::Io(e.into())));
+        }
 
         // 中止の旗だけを見る sink（#2066）。進捗コールバックを渡さないので、シェルの通知は
         // ここで止まり、自前の進捗ダイアログの生成条件（進捗通知）には触れない。
@@ -1309,31 +1316,39 @@ pub fn duplicate_item(
         let cookie = file_op.Advise(&sink).unwrap_or(0);
 
         let src_wide = to_wide(src.as_os_str());
-        let src_item: IShellItem = SHCreateItemFromParsingName(PCWSTR(src_wide.as_ptr()), None)
-            .map_err(|e| AppError::Io(e.into()))?;
+        let src_item: IShellItem =
+            match SHCreateItemFromParsingName(PCWSTR(src_wide.as_ptr()), None) {
+                Ok(item) => item,
+                Err(e) => return (None, Err(AppError::Io(e.into()))),
+            };
 
         let new_name_wide: Vec<u16> = new_name.encode_utf16().chain(std::iter::once(0)).collect();
 
         let Some(parent_path) = src.parent() else {
-            return Err(AppError::InvalidPath(
-                "Source has no parent".to_string().into(),
-            ));
+            return (
+                None,
+                Err(AppError::InvalidPath(
+                    "Source has no parent".to_string().into(),
+                )),
+            );
         };
         let parent_wide = to_wide(parent_path.as_os_str());
         let parent_item: IShellItem =
-            SHCreateItemFromParsingName(PCWSTR(parent_wide.as_ptr()), None)
-                .map_err(|e| AppError::Io(e.into()))?;
+            match SHCreateItemFromParsingName(PCWSTR(parent_wide.as_ptr()), None) {
+                Ok(item) => item,
+                Err(e) => return (None, Err(AppError::Io(e.into()))),
+            };
 
         // queue の失敗を捨てない（#1720）。捨てると空の `PerformOperations()` が返す
         // `E_UNEXPECTED`＝「致命的なエラーです。」だけが出て、理由が利用者に伝わらない。
-        file_op
-            .CopyItem(
-                &src_item,
-                &parent_item,
-                PCWSTR(new_name_wide.as_ptr()),
-                None,
-            )
-            .map_err(|e| AppError::Io(e.into()))?;
+        if let Err(e) = file_op.CopyItem(
+            &src_item,
+            &parent_item,
+            PCWSTR(new_name_wide.as_ptr()),
+            None,
+        ) {
+            return (None, Err(AppError::Io(e.into())));
+        }
         let op_res = file_op.PerformOperations();
         if cookie != 0 {
             let _ = file_op.Unadvise(cookie);
@@ -1342,9 +1357,9 @@ pub fn duplicate_item(
             Err(e) => {
                 let code = e.code().0 as u32;
                 if win32_error_codes::is_cancelled(code) {
-                    return Err(AppError::OperationCancelled);
+                    return (None, Err(AppError::OperationCancelled));
                 }
-                return Err(AppError::Io(e.into()));
+                return (None, Err(AppError::Io(e.into())));
             }
             // `S_OK` でも中断の印が立っていれば成功と言わない（#578。読み方は doc）。
             Ok(()) => {
@@ -1353,12 +1368,12 @@ pub fn duplicate_item(
                     .map(|b| b.as_bool())
                     .unwrap_or(false);
                 if aborted {
-                    return Err(AppError::OperationCancelled);
+                    return (None, Err(AppError::OperationCancelled));
                 }
             }
         }
+        (Some(parent_path.join(new_name)), Ok(()))
     }
-    Ok(())
 }
 
 #[cfg(test)]

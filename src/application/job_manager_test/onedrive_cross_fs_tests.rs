@@ -108,7 +108,7 @@ impl WritableFileSystem for OdMockFs {
         new_name: &str,
         owner: Option<isize>,
         cancellation_token: Option<&std::sync::atomic::AtomicBool>,
-    ) -> Result<(), AppError> {
+    ) -> (Option<PathBuf>, Result<(), AppError>) {
         self.0
             .duplicate_item(src, dest_dir, new_name, owner, cancellation_token)
     }
@@ -330,7 +330,7 @@ fn test_onedrive_to_sharepoint_copy() {
             n: &str,
             o: Option<isize>,
             c: Option<&std::sync::atomic::AtomicBool>,
-        ) -> Result<(), AppError> {
+        ) -> (Option<PathBuf>, Result<(), AppError>) {
             self.0.duplicate_item(src, dest_dir, n, o, c)
         }
         fn update_timestamps(

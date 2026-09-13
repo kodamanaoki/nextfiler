@@ -1037,7 +1037,7 @@ fn test_duplicate_item_omits_conflict_behavior() {
         None,
     );
 
-    assert!(res.is_ok(), "duplicate failed: {:?}", res);
+    assert!(res.1.is_ok(), "duplicate failed: {:?}", res);
     mock_copy.assert();
 }
 
@@ -1088,7 +1088,7 @@ fn duplicate_item_ignores_the_cancel_flag_and_waits_for_the_server() {
     );
 
     assert!(
-        res.is_ok(),
+        res.1.is_ok(),
         "旗が立っていても完走を待って Ok で返ること: {res:?}"
     );
     mock_monitor.assert();
@@ -1495,7 +1495,7 @@ fn test_duplicate_drive_root_is_unsupported() {
     );
 
     assert!(
-        matches!(res, Err(AppError::Unsupported)),
+        matches!(res.1, Err(AppError::Unsupported)),
         "expected Unsupported, got {:?}",
         res
     );

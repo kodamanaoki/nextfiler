@@ -1563,6 +1563,7 @@ fn duplicate_item_uses_supplied_name_verbatim() {
         None,
         None,
     )
+    .1
     .expect("duplicate should succeed");
     m.assert();
 }
@@ -1593,6 +1594,7 @@ fn duplicate_item_copies_into_src_parent() {
         None,
         None,
     )
+    .1
     .expect("duplicate should succeed");
     m.assert();
 }

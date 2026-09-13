@@ -113,7 +113,7 @@ impl WritableFileSystem for NoNativeFs {
         new_name: &str,
         owner: Option<isize>,
         cancellation_token: Option<&AtomicBool>,
-    ) -> Result<(), AppError> {
+    ) -> (Option<PathBuf>, Result<(), AppError>) {
         self.0
             .duplicate_item(src, dest_dir, new_name, owner, cancellation_token)
     }

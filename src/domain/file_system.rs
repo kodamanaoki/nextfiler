@@ -2348,6 +2348,11 @@ pub trait WritableFileSystem: Send + Sync {
     /// ——止める手段が無い。**サーバー側で運ぶ FS（Graph）も見ない**——旗で監視を打ち切っても
     /// コピーは向こうで進み、「中止」と言った後に宛先が現れて実績にも載らない。止められない
     /// ものを中止と言わない。呼び出し側（`DuplicateJob`）は項目の間でも自分で旗を見る。
+    ///
+    /// 戻り値の `.0` は**この呼び出しが宛先に作った項目**の FS 境界形のパス（フラット ID の FS
+    /// は実 id を含む形）。成功なら生成物（`Ok` のとき必ず `Some`）で、中止・失敗なら途中まで
+    /// 作られた部分生成物、何も作っていなければ `None`。**呼ぶ前から在った項目を返してはならない**
+    /// （Undo がそれをごみ箱へ送る）。`.1` は従来どおりの結果（PR#2067 レビュー P1）。
     fn duplicate_item(
         &self,
         src: &Path,
@@ -2355,7 +2360,7 @@ pub trait WritableFileSystem: Send + Sync {
         new_name: &str,
         owner: Option<isize>,
         cancellation_token: Option<&std::sync::atomic::AtomicBool>,
-    ) -> Result<(), AppError>;
+    ) -> (Option<PathBuf>, Result<(), AppError>);
 
     /// Update timestamps of a file or directory
     ///

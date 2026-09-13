@@ -878,28 +878,42 @@ impl WritableFileSystem for S3FileSystem {
         new_name: &str,
         _owner: Option<isize>,
         cancellation_token: Option<&AtomicBool>,
-    ) -> Result<(), AppError> {
+    ) -> (Option<PathBuf>, Result<(), AppError>) {
         let src_location = parse_location(src);
         let dest_location = parse_location(dest_dir);
         let (Some(src_bucket), src_key) = (src_location.bucket(), src_location.key()) else {
-            return Err(reject_bucket_level("duplicate"));
+            return (None, Err(reject_bucket_level("duplicate")));
         };
         let Some(dest_bucket) = dest_location.bucket() else {
-            return Err(reject_bucket_level("duplicate into the bucket list"));
+            return (
+                None,
+                Err(reject_bucket_level("duplicate into the bucket list")),
+            );
         };
         if src_key.is_empty() {
-            return Err(reject_bucket_level("duplicate a bucket"));
+            return (None, Err(reject_bucket_level("duplicate a bucket")));
         }
         let dest_key = join_key(dest_location.key(), new_name);
-        if self.dest_exists(dest_bucket, &dest_key)? {
-            return Err(AppError::AlreadyExists(dest_key));
+        match self.dest_exists(dest_bucket, &dest_key) {
+            Ok(true) => return (None, Err(AppError::AlreadyExists(dest_key))),
+            Ok(false) => {}
+            Err(e) => return (None, Err(e)),
         }
 
-        let (keys, is_dir) = self.expand_source(src_bucket, src_key, cancellation_token)?;
+        let (keys, is_dir) = match self.expand_source(src_bucket, src_key, cancellation_token) {
+            Ok(v) => v,
+            Err(e) => return (None, Err(e)),
+        };
         let src_prefix = format!("{}/", src_key.trim_end_matches('/'));
+        // 1 件でも運べていれば、その後の中止・失敗でも宛先キーを部分生成物として返す
+        // （#2066 PR#2067 レビュー P1。合成キーでなく実際に運んだ宛先）。
+        let mut any_copied = false;
         for (key, size) in &keys {
             if is_cancelled(cancellation_token) {
-                return Err(AppError::OperationCancelled);
+                return (
+                    any_copied.then(|| PathBuf::from(to_fs_path(dest_bucket, &dest_key))),
+                    Err(AppError::OperationCancelled),
+                );
             }
             let target_key = if is_dir {
                 let relative = key.strip_prefix(&src_prefix).unwrap_or(key);
@@ -907,15 +921,32 @@ impl WritableFileSystem for S3FileSystem {
             } else {
                 dest_key.clone()
             };
-            block_on_async(self.client.copy_object_sized(
+            match block_on_async(self.client.copy_object_sized(
                 src_bucket,
                 key,
                 dest_bucket,
                 &target_key,
                 *size,
-            ))??;
+            )) {
+                Ok(Ok(())) => any_copied = true,
+                Ok(Err(e)) => {
+                    return (
+                        any_copied.then(|| PathBuf::from(to_fs_path(dest_bucket, &dest_key))),
+                        Err(e),
+                    );
+                }
+                Err(e) => {
+                    return (
+                        any_copied.then(|| PathBuf::from(to_fs_path(dest_bucket, &dest_key))),
+                        Err(e),
+                    );
+                }
+            }
         }
-        Ok(())
+        (
+            Some(PathBuf::from(to_fs_path(dest_bucket, &dest_key))),
+            Ok(()),
+        )
     }
 
     /// S3 は `Last-Modified` を書き込めない（オブジェクトを置いた時刻がそのまま入る）。

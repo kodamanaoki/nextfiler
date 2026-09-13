@@ -474,7 +474,7 @@ impl WritableFileSystem for LocalFileSystem {
         new_name: &str,
         owner: Option<isize>,
         cancellation_token: Option<&std::sync::atomic::AtomicBool>,
-    ) -> Result<(), AppError> {
+    ) -> (Option<PathBuf>, Result<(), AppError>) {
         transfer::duplicate_item(src, new_name, owner, cancellation_token)
     }
 

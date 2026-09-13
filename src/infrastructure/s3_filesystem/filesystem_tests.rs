@@ -804,18 +804,16 @@ fn test_duplicate_stops_when_the_cancel_flag_is_raised() {
 
     let fs = fs_for(&server);
     let cancel = AtomicBool::new(true);
-    let err = fs
-        .as_writable()
-        .unwrap()
-        .duplicate_item(
-            Path::new("/b/a.txt"),
-            Path::new("/b"),
-            "a~1.txt",
-            None,
-            Some(&cancel),
-        )
-        .unwrap_err();
+    let (made, res) = fs.as_writable().unwrap().duplicate_item(
+        Path::new("/b/a.txt"),
+        Path::new("/b"),
+        "a~1.txt",
+        None,
+        Some(&cancel),
+    );
+    let err = res.unwrap_err();
     assert!(matches!(err, AppError::OperationCancelled), "got {err:?}");
+    assert_eq!(made, None, "1 件も運んでいないので何も作っていない");
     copy.assert();
 }
 

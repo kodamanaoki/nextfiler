@@ -181,14 +181,13 @@ pub struct MockFileSystem {
     /// 受け取った旗が本物かを測るためのレバー。`true` にすると `duplicate_item` の呼び出し
     /// 自身が成功しつつ、渡された旗を立てて次の項目の前で止まるかを検証できる。
     pub raise_cancel_on_duplicate: Arc<Mutex<bool>>,
-    /// `duplicate_item` が**宛先を途中まで作ってから** `OperationCancelled` を返すか（#2066）。
+    /// `duplicate_item` が**部分生成物を残して** `OperationCancelled` を返すか（#2066。
+    /// PR#2067 レビュー P1 で帰属を FS の戻り値へ移した）。
     ///
-    /// 立てると、宛先 `join_child(dest_dir, new_name)` を [`Self::late_paths`] へ積んでから
-    /// `Err(OperationCancelled)` を返す——1 件の内部で止められたフォルダー複製の形。
+    /// 立てると `(Some(合成できない実 id を含むパス), Err(OperationCancelled))` を返す——
+    /// 合成パス（`join_child`）では表せない「FS が実際に作った器」を戻り値がそのまま運ぶ形を
+    /// 測るためのレバー。ジョブ層が `exists` の前後比較でなく戻り値をそのまま使うことを縛る。
     pub cancel_inside_duplicate_leaving_partial: Arc<Mutex<bool>>,
-    /// 操作の途中で**生まれた**パス（#2066）。`existing_paths` はテストが最初に宣言する不変の
-    /// 世界で `&self` から足せないので、被テスト中に現れる項目はこちらへ積み、`exists` は両方を見る。
-    pub late_paths: Arc<Mutex<Vec<PathBuf>>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -360,7 +359,6 @@ impl MockFileSystem {
             nonempty_dirs: Arc::new(Mutex::new(Vec::new())),
             raise_cancel_on_duplicate: Arc::new(Mutex::new(false)),
             cancel_inside_duplicate_leaving_partial: Arc::new(Mutex::new(false)),
-            late_paths: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -642,7 +640,6 @@ impl FileSystem for MockFileSystem {
         let p = path.to_path_buf();
         let normalized_p = crate::domain::virtual_path::normalize_path_buf(&p);
         self.existing_paths.contains(&normalized_p)
-            || self.late_paths.lock().unwrap().contains(&normalized_p)
             || p.as_os_str().is_empty()
             || p == Path::new(".")
     }
@@ -1398,30 +1395,33 @@ impl WritableFileSystem for MockFileSystem {
         new_name: &str,
         _: Option<isize>,
         cancellation_token: Option<&AtomicBool>,
-    ) -> Result<(), AppError> {
+    ) -> (Option<PathBuf>, Result<(), AppError>) {
         self.calls.lock().unwrap().push(CallLog::DuplicateItem(
             src.to_path_buf(),
             new_name.to_string(),
         ));
 
-        // 宛先を途中まで作ってから止められた形（#2066）。実パスの規約はジョブ側と同じ `join_child`。
+        // 部分生成物を残して止められた形（#2066。PR#2067 レビュー P1）。合成パス
+        // （`join_child`）では表せない「FS が実際に作った器の実 id」を戻り値がそのまま
+        // 運ぶことを測るため、合成では作れない綴りを返す。
         if *self.cancel_inside_duplicate_leaving_partial.lock().unwrap() {
-            let dest = crate::domain::fs_boundary_path::join_child(dest_dir, new_name);
-            self.late_paths
-                .lock()
-                .unwrap()
-                .push(crate::domain::virtual_path::normalize_path_buf(&dest));
-            return Err(AppError::OperationCancelled);
+            return (
+                Some(PathBuf::from(format!("mock-real-id:{new_name}"))),
+                Err(AppError::OperationCancelled),
+            );
         }
 
         if let Some(err) = self.errors.lock().unwrap().get(src) {
-            return Err(AppError::Unknown(err.clone().into()));
+            return (None, Err(AppError::Unknown(err.clone().into())));
         }
 
         if *self.should_fail.lock().unwrap() {
-            return Err(AppError::Unknown(
-                "Mock error: duplicate_item".to_string().into(),
-            ));
+            return (
+                None,
+                Err(AppError::Unknown(
+                    "Mock error: duplicate_item".to_string().into(),
+                )),
+            );
         }
 
         // 受け取った旗が本物か測るためのレバー（#2066）。`DuplicateJob` が `ctx.cancellation_token`
@@ -1431,7 +1431,12 @@ impl WritableFileSystem for MockFileSystem {
         {
             token.store(true, std::sync::atomic::Ordering::Relaxed);
         }
-        Ok(())
+        (
+            Some(crate::domain::fs_boundary_path::join_child(
+                dest_dir, new_name,
+            )),
+            Ok(()),
+        )
     }
 
     fn update_timestamps(

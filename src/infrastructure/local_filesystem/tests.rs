@@ -1473,6 +1473,7 @@ fn test_duplicate_item() {
     let new_name = "duplicate.txt";
 
     fs.duplicate_item(&file_path, temp_path, new_name, None, None)
+        .1
         .expect("Failed to duplicate item");
 
     assert!(file_path.exists()); // Original should exist
@@ -1500,12 +1501,14 @@ fn duplicate_item_stops_when_the_cancel_flag_is_raised() {
 
     let fs = LocalFileSystem::new();
     let cancel = AtomicBool::new(true);
-    let res = fs.duplicate_item(&file_path, temp_path, "duplicate.txt", None, Some(&cancel));
+    let (made, res) =
+        fs.duplicate_item(&file_path, temp_path, "duplicate.txt", None, Some(&cancel));
 
     assert!(
         matches!(res, Err(AppError::OperationCancelled)),
         "旗が立っていれば中止で終わること: {res:?}"
     );
+    assert_eq!(made, None, "旗を先に立てているので何も作らない");
     assert!(file_path.exists(), "出所は無傷");
     assert!(
         !temp_path.join("duplicate.txt").exists(),
@@ -1515,6 +1518,7 @@ fn duplicate_item_stops_when_the_cancel_flag_is_raised() {
     // 対照: 旗が伏せてあれば同じ呼び出しが複製を作る（旗の有無だけが差）。
     cancel.store(false, std::sync::atomic::Ordering::Relaxed);
     fs.duplicate_item(&file_path, temp_path, "duplicate.txt", None, Some(&cancel))
+        .1
         .expect("旗が伏せてあれば複製できること");
     assert!(temp_path.join("duplicate.txt").exists());
 }
@@ -1541,6 +1545,7 @@ fn duplicate_item_keeps_the_modified_time() {
         .expect("set the source modified time");
 
     fs.duplicate_item(&file_path, temp_path, "duplicate.txt", None, None)
+        .1
         .expect("Failed to duplicate item");
 
     let copied = fs

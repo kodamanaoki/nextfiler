@@ -1724,10 +1724,11 @@ impl<P: GraphProvider> WritableFileSystem for GraphFileSystem<P> {
         // 現れるのに `DuplicateJob` の実績には載らない（Undo 不能）。止められないものを
         // 「中止した」と言わない——中止は項目の間（`DuplicateJob` のループ）だけで効く。
         _cancellation_token: Option<&AtomicBool>,
-    ) -> Result<(), AppError> {
+    ) -> (Option<PathBuf>, Result<(), AppError>) {
         let dest_parent = src.parent().unwrap_or_else(|| Path::new(""));
-        // 複製名は一意名解決済みなので衝突しない＝上書きは要らない（#1102）。
-        block_on_async(self.copy_item_async(
+        // 複製名は一意名解決済みなので衝突しない＝上書きは要らない（#1102）。1 往復で終わるので
+        // 部分生成物は無い。成功なら宛先、失敗なら何も作っていない。
+        let res = block_on_async(self.copy_item_async(
             src,
             dest_parent,
             Some(new_name),
@@ -1736,7 +1737,12 @@ impl<P: GraphProvider> WritableFileSystem for GraphFileSystem<P> {
             1,
             0,
             false,
-        ))?
+        ))
+        .and_then(|r| r);
+        let made = res
+            .is_ok()
+            .then(|| crate::domain::fs_boundary_path::join_child(dest_parent, new_name));
+        (made, res)
     }
 
     fn update_timestamps(

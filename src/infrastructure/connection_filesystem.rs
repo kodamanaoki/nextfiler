@@ -327,12 +327,17 @@ impl<P: ConnectionProvider> WritableFileSystem for ConnectionFileSystem<P> {
         _owner: Option<isize>,
         // 複製は provider の 1 呼び出し（COPY 1 本）で終わるので、途中で旗を見る場が無い（#2066）。
         _cancellation_token: Option<&AtomicBool>,
-    ) -> Result<(), AppError> {
-        self.pool.with_session_write(|s| {
+    ) -> (Option<PathBuf>, Result<(), AppError>) {
+        // 1 往復で終わるので部分生成物は無い。成功なら宛先、失敗なら何も作っていない。
+        let res = self.pool.with_session_write(|s| {
             self.pool
                 .provider()
                 .copy_one(s, src, dest_dir, Some(new_name))
-        })
+        });
+        let made = res
+            .is_ok()
+            .then(|| crate::domain::fs_boundary_path::join_child(dest_dir, new_name));
+        (made, res)
     }
 
     /// 更新日時だけを書き換える（`created` / `accessed` は握り潰す）。
