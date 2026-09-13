@@ -197,6 +197,16 @@ impl TagController {
     ///
     /// タグを使っていない利用者（ストアが無い / 空）には導出コストを掛けず空の表を返す。導けない
     /// 項目（セクション見出しの配下など）は落ちる。
+    ///
+    /// # 同じ境界パスで別のキーになる項目は追従しない
+    ///
+    /// 表の鍵は境界パスで、完了実績（`TransferUndoInfo::items` / `deleted_paths`）も FS を
+    /// 持たない境界パスで返るため、横断集約一覧で**別の接続先の同じパス**（`sftp://host-a/home/a.txt`
+    /// と `sftp://host-b/home/a.txt` はどちらも `/home/a.txt`）を同時に選ぶと、実績からどちらの
+    /// 項目かを区別できない。片方の表を残すと、移動ではその項目のタグが**両方の宛先へ**付き、
+    /// 恒久削除ではもう片方の付与が残る。取り違えるくらいなら追従しない——衝突した境界パスは
+    /// **両方とも表から落とし**、付与は旧キーに残る（実体が動いた後は「見つからない付与の掃除」で
+    /// 落ちる）。実績が項目を区別できる識別子を運ぶようになるまでの倒し方（PR#2071 レビュー）。
     pub fn transfer_tag_keys<'a>(
         state: &WindowState,
         entries: impl IntoIterator<Item = (&'a Path, &'a str, PathBuf)>,
@@ -204,15 +214,31 @@ impl TagController {
         if !state.ui.tags.store().is_some_and(|s| !s.is_empty()) {
             return Default::default();
         }
-        entries
-            .into_iter()
-            .filter_map(|(item_path, name, transfer_path)| {
-                Some((
-                    transfer_path,
-                    Self::selection_item_key(state, name, item_path)?,
-                ))
-            })
-            .collect()
+        let mut table = crate::application::tag_follow::TagSourceKeys::default();
+        let mut ambiguous: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+        for (item_path, name, transfer_path) in entries {
+            let Some(key) = Self::selection_item_key(state, name, item_path) else {
+                continue;
+            };
+            match table.get(&transfer_path) {
+                Some(existing) if *existing != key => {
+                    log::warn!(
+                        "タグ追従: 境界パス {} に別のキー（{} / {}）が重なるので追従しない",
+                        transfer_path.display(),
+                        existing,
+                        key
+                    );
+                    ambiguous.insert(transfer_path);
+                }
+                _ => {
+                    table.insert(transfer_path, key);
+                }
+            }
+        }
+        for path in &ambiguous {
+            table.remove(path);
+        }
+        table
     }
 
     /// 選択項目 1 件の同一性キー。ツリーは選択ノードの `VirtualPath`（選択は 1 件なので引数は

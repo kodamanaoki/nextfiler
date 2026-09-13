@@ -10430,6 +10430,47 @@ mod tests {
         }
     }
 
+    /// 横断集約一覧で**別の接続先の同じ境界パス**を同時に選ぶと、表の鍵（境界パス）でも完了実績
+    /// （FS を持たない境界パス）でも区別できないので、**衝突した項目はどちらも追従しない**
+    /// （PR#2071 レビュー）。片方を残すと移動ではその項目のタグが両方の宛先へ付き、恒久削除では
+    /// もう片方の付与が残る。衝突しない項目と、同じ項目が 2 度並んだだけの重複は従来どおり載る。
+    #[test]
+    fn transfer_tag_keys_drop_items_whose_boundary_path_collides_across_filesystems() {
+        use crate::tests::mocks::MockFileSystem;
+        use std::sync::Arc;
+
+        let host_a = "sftp://host-a/home/a.txt";
+        let host_b = "sftp://host-b/home/a.txt";
+        let other = "sftp://host-a/home/b.txt";
+        let local = Arc::new(MockFileSystem::new(vec![]));
+        let mut state = cross_fs_source_state_with(
+            local,
+            VirtualPath::from_string("tag://t1"),
+            &[host_a, host_b, other],
+            None,
+        );
+        stand_up_tag_store(&mut state, "unused");
+
+        let entries = [
+            (Path::new(host_a), "pin0", PathBuf::from("/home/a.txt")),
+            (Path::new(host_b), "pin1", PathBuf::from("/home/a.txt")),
+            (Path::new(other), "pin2", PathBuf::from("/home/b.txt")),
+            // 同じ項目が 2 度並んでも衝突ではない（キーが一致する）。
+            (Path::new(other), "pin2", PathBuf::from("/home/b.txt")),
+        ];
+        let table = TagController::transfer_tag_keys(&state, entries);
+        assert!(
+            !table.contains_key(Path::new("/home/a.txt")),
+            "別ホストの同じ境界パスはどちらのキーも載せない（片方を残すと取り違える）: {table:?}"
+        );
+        assert_eq!(
+            table.get(Path::new("/home/b.txt")),
+            Some(&VirtualPath::from_string(other).to_canonical_url()),
+            "衝突しない項目は載る"
+        );
+        assert_eq!(table.len(), 1);
+    }
+
     /// タグを使っていない（ストアが無い／定義はあっても付与が無い）ときは、導出コストを
     /// 掛けずに空の表を返す（#2069）。
     #[test]
