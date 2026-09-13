@@ -58,7 +58,7 @@ TOML へ直接シリアライズ／デシリアライズされる。
 | `filter` | `Option<FilterConfig>` | 即時フィルターの共通設定（「上へ」でまず解除するか）。詳細は [1.13](#113-即時フィルターfilter) |
 | `columns` | `Option<ColumnsConfig>` | 詳細表示の列の共通設定（常時オートフィット）。詳細は [1.26](#126-詳細表示の列columns) |
 | `navigation` | `Option<NavigationConfig>` | マウス・カーソルによる移動の既定動作（余白のダブルクリックで「上へ」）。詳細は [1.17](#117-移動の既定動作navigation) |
-| `preview` | `Option<PreviewConfig>` | プレビューのファイル送りで、フォルダーの端まで送ったとき隣のフォルダーへ続けて閲覧するか（オプトイン）。詳細は [1.30](#130-プレビューのファイル送りpreview) |
+| `preview` | `Option<PreviewConfig>` | プレビューのファイル送りで、フォルダーの端まで送ったとき隣のフォルダーへ続けて閲覧するか（オプトイン）と、スライドショーの間隔。詳細は [1.30](#130-プレビューのファイル送りとスライドショーpreview) |
 | `file_operations` | `Option<FileOperationsConfig>` | コピー / 移動の振る舞い（アクセス権・フォルダーの更新日時・無人モード）。詳細は [1.18](#118-コピー--移動の振る舞いfile_operations) |
 | `confirmations` | `Option<ConfirmationsConfig>` | 操作前に確認を出すか（種別ごと）と、コピー / 移動の宛先を確認するか、マークが無いまま操作を起こしたときの既定動作。詳細は [1.19](#119-操作確認ポリシーconfirmations) |
 | `watch` | `Option<WatchConfig>` | ディレクトリ監視（自動更新）のチューニング。詳細は [1.14](#114-自動更新watch) |
@@ -2132,19 +2132,22 @@ new_tab_position = "adjacent"
 `src/presentation/keyboard/tab_ops.rs`・
 `src/presentation/windows/window_state/navigation_controller.rs`。
 
-### 1.30 プレビューのファイル送り（preview）
+### 1.30 プレビューのファイル送りとスライドショー（preview）
 
 [プレビューのファイル送り](commands.md#プレビューのファイル送り)（#1408）がフォルダーの端まで
-送ったとき、隣のフォルダーへ続けて閲覧するか。セクションごと無い設定ファイルは既定（従来どおり
-フォルダーの端で止まる）として扱います。
+送ったとき、隣のフォルダーへ続けて閲覧するかと、[スライドショー](commands.md#プレビューのスライドショー)
+（#2015）の自動送りの間隔。セクションごと無い設定ファイルは既定（フォルダーの端で止まる・5 秒間隔）
+として扱います。
 
 | フィールド | 型 | 意味 |
 | --- | --- | --- |
 | `advance_across_folders` | `Option<bool>` | フォルダーの端まで送ったとき、隣のフォルダーへ続けて閲覧するか。未設定は**無効**（オプトイン） |
+| `slideshow_interval_secs` | `Option<i64>` | スライドショーの自動送りの間隔（秒）。未設定は **5**。1〜3600 の範囲へ丸める |
 
 ```toml
 [preview]
 advance_across_folders = true
+slideshow_interval_secs = 3
 ```
 
 - **既定は false。** 送りがペインの現在フォルダーを変える（履歴も積む）方向の変更なので、
@@ -2152,9 +2155,14 @@ advance_across_folders = true
 - true にすると、フォルダーの端に達したとき隣のフォルダーへ続けて閲覧します。false（未設定を
   含む）では端で止まり、トーストで知らせます。
 - 設定ダイアログの「表示」カテゴリからも切り替えられます。
+- `slideshow_interval_secs` は範囲外の値（0 や負数、3600 超）を書いても設定ファイル全体は
+  捨てられず、読み出し時に 1〜3600 へ丸めます（`[panes] inactive_opacity` と同じ規約）。
+  スライドショーの開始のたびに読むので、走行中に変えた値は次に始めたときから効きます。
+  設定ダイアログの「表示」カテゴリの数値欄からも編集でき、空欄にすると既定へ戻ります。
 
-実装: `src/domain/config.rs`（`PreviewConfig` と `AppConfig::preview_advance_across_folders`）・
-`src/presentation/dialogs/settings_dialog/category/panel_display.rs`（チェックボックス）。
+実装: `src/domain/config.rs`（`PreviewConfig`・`AppConfig::preview_advance_across_folders`・
+`AppConfig::preview_slideshow_interval_secs`）・
+`src/presentation/dialogs/settings_dialog/category/panel_display.rs`（チェックボックスと数値欄）。
 
 ---
 
