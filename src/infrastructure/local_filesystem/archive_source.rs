@@ -720,7 +720,7 @@ mod tests {
         failure.record(&io::Error::from_raw_os_error(ERROR_UNEXP_NET_ERR.0 as i32));
         let wrapped = io_or_recorded::<()>(
             &failure,
-            Err(AppError::Io(io::Error::other("復号器が包み直した失敗"))),
+            Err(AppError::Io(io::Error::other("wrapped by the decoder"))),
         )
         .unwrap_err();
         assert!(
