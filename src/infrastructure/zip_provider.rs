@@ -3,7 +3,9 @@ use crate::application::archive_password::ArchivePassword;
 use crate::domain::archive_provider::{ArchiveEntry, ArchiveProvider, read_prefix};
 use crate::domain::error::AppError;
 use crate::infrastructure::code_page;
-use crate::infrastructure::local_filesystem::archive_source::ArchiveSource;
+use crate::infrastructure::local_filesystem::archive_source::{
+    ArchiveSource, SourceFailure, SourceOpener,
+};
 use crate::infrastructure::zip_utils;
 use std::collections::HashMap;
 use std::path::Path;
@@ -15,7 +17,28 @@ use zip::read::ZipArchive;
 /// と共有する読み口）。
 fn open_archive(archive_path: &Path) -> Result<ZipArchive<ArchiveSource<'static>>, AppError> {
     let source = ArchiveSource::open(archive_path, None).map_err(AppError::Io)?;
-    ZipArchive::new(source).map_err(|e| AppError::ArchiveError(e.to_string().into()))
+    open_archive_with(source)
+}
+
+/// 読み口から `ZipArchive` を組み立てる（中央ディレクトリの読み取り）。
+///
+/// **読み口の記録は先に見る**（#2082 セルフレビュー）。中央ディレクトリを読む途中で読み口が
+/// 再開を使い切ると、`zip` は原因の I/O 失敗を `ZipError::Io` に包んで返す。それを文字列に
+/// 潰して `ArchiveError` へ落とすと、環境側の失敗が「書庫が壊れている」に化ける。
+pub(crate) fn open_archive_with<O: SourceOpener>(
+    source: ArchiveSource<'static, O>,
+) -> Result<ZipArchive<ArchiveSource<'static, O>>, AppError> {
+    let failure = source.failure();
+    ZipArchive::new(source).map_err(|e| zip_failure_or_io(&failure, e))
+}
+
+/// `ZipArchive::new` の失敗を、読み口の記録があれば `Io`、無ければ `ArchiveError` へ落とす。
+/// 展開側（`extract_zip`）と同じ規則。
+pub(crate) fn zip_failure_or_io(source: &SourceFailure, error: zip::result::ZipError) -> AppError {
+    match source.take() {
+        Some(io) => AppError::Io(io),
+        None => AppError::ArchiveError(error.to_string().into()),
+    }
 }
 
 pub struct ZipArchiveProvider {
@@ -1090,5 +1113,49 @@ mod tests {
             matches!(err, AppError::ArchivePasswordIncorrect(_)),
             "ArchivePasswordIncorrect 以外で戻った: {err:?}"
         );
+    }
+
+    /// **開く最中に読み口が再開し切れなければ、破損ではなく I/O として返す**（#2082 セルフ
+    /// レビュー）。中央ディレクトリの読み取りで再開を使い切ると `zip` は `ZipError::Io` を
+    /// 返し、文字列に潰すと「書庫が壊れている」に化ける。7z 側と同じ規則で固定する。
+    #[test]
+    fn a_source_failure_while_opening_is_reported_as_io_not_as_a_broken_archive() {
+        use crate::infrastructure::local_filesystem::archive_source::testing::Script;
+        use std::time::Duration;
+
+        let script = Script::new(build_legacy_zip(&[(b"hello.txt", b"Hello")]));
+        // MAX_RETRIES (3) を超える回数——再開し続けても最後には諦める。
+        for _ in 0..4 {
+            script.schedule_read_failure(0, 59);
+        }
+        let source =
+            ArchiveSource::with_opener(script, Duration::ZERO, None).expect("open は成功する");
+
+        let err = match open_archive_with(source) {
+            Ok(_) => panic!("読み口が失敗し続けているのに開けてしまった"),
+            Err(e) => e,
+        };
+        assert!(
+            matches!(&err, AppError::Io(e) if e.raw_os_error() == Some(59)),
+            "ArchiveError ではなく Io で戻るべき: {err:?}"
+        );
+    }
+
+    /// **開く最中の一過性の失敗は、開き直して再開すれば普通に開ける**（#2082）。
+    #[test]
+    fn a_transient_failure_while_opening_is_recovered_by_reopening() {
+        use crate::infrastructure::local_filesystem::archive_source::testing::Script;
+        use std::time::Duration;
+
+        let script = Script::new(build_legacy_zip(&[(b"hello.txt", b"Hello")]));
+        script.schedule_read_failure(0, 59);
+        let opens = script.opens.clone();
+        let source =
+            ArchiveSource::with_opener(script, Duration::ZERO, None).expect("open は成功する");
+
+        let mut archive = open_archive_with(source).expect("一過性の失敗は再開して開けるべき");
+        assert_eq!(archive.len(), 1);
+        assert_eq!(archive.by_index_raw(0).unwrap().name(), "hello.txt");
+        assert_eq!(opens.get(), 2, "初回 + 再開 1 回のはず");
     }
 }
