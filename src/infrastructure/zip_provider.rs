@@ -3,12 +3,20 @@ use crate::application::archive_password::ArchivePassword;
 use crate::domain::archive_provider::{ArchiveEntry, ArchiveProvider, read_prefix};
 use crate::domain::error::AppError;
 use crate::infrastructure::code_page;
+use crate::infrastructure::local_filesystem::archive_source::ArchiveSource;
 use crate::infrastructure::zip_utils;
 use std::collections::HashMap;
-use std::fs::File;
 use std::path::Path;
 use std::sync::Arc;
 use zip::read::ZipArchive;
+
+/// `archive_path` を [`ArchiveSource`] 経由で開く（#2082）。NAS 上の一過性ネットワークエラーは
+/// `ArchiveSource` が自動的に開き直して再開する（展開側 [`crate::infrastructure::local_filesystem::archive`]
+/// と共有する読み口）。
+fn open_archive(archive_path: &Path) -> Result<ZipArchive<ArchiveSource<'static>>, AppError> {
+    let source = ArchiveSource::open(archive_path, None).map_err(AppError::Io)?;
+    ZipArchive::new(source).map_err(|e| AppError::ArchiveError(e.to_string().into()))
+}
 
 pub struct ZipArchiveProvider {
     /// UTF-8 フラグ未設定エントリ名の復号に使うコードページの決定点（#1502）。
@@ -65,9 +73,7 @@ impl ZipArchiveProvider {
         entry_path: &Path,
         limit: u64,
     ) -> Result<Vec<u8>, AppError> {
-        let file = File::open(archive_path).map_err(AppError::Io)?;
-        let mut archive =
-            ZipArchive::new(file).map_err(|e| AppError::ArchiveError(e.to_string().into()))?;
+        let mut archive = open_archive(archive_path)?;
 
         let path_str = zip_utils::normalize_path(&entry_path.to_string_lossy());
         let code_page = self.code_page_for(archive_path);
@@ -120,9 +126,7 @@ impl ArchiveProvider for ZipArchiveProvider {
     }
 
     fn list_entries(&self, archive_path: &Path) -> Result<Vec<ArchiveEntry>, AppError> {
-        let file = File::open(archive_path).map_err(AppError::Io)?;
-        let mut archive =
-            ZipArchive::new(file).map_err(|e| AppError::ArchiveError(e.to_string().into()))?;
+        let mut archive = open_archive(archive_path)?;
         let mut entries = Vec::new();
         let code_page = self.code_page_for(archive_path);
 
@@ -171,9 +175,7 @@ impl ArchiveProvider for ZipArchiveProvider {
         archive_path: &Path,
         internal_path: &Path,
     ) -> Result<Vec<ArchiveEntry>, AppError> {
-        let file = File::open(archive_path).map_err(AppError::Io)?;
-        let mut archive =
-            ZipArchive::new(file).map_err(|e| AppError::ArchiveError(e.to_string().into()))?;
+        let mut archive = open_archive(archive_path)?;
 
         // 1. パス正規化と検索プレフィックスの生成
         let target_dir = zip_utils::normalize_path(&internal_path.to_string_lossy());
@@ -291,11 +293,7 @@ impl ArchiveProvider for ZipArchiveProvider {
             return true;
         }
 
-        let file = match File::open(archive_path) {
-            Ok(f) => f,
-            Err(_) => return false,
-        };
-        let mut archive = match ZipArchive::new(file) {
+        let mut archive = match open_archive(archive_path) {
             Ok(a) => a,
             Err(_) => return false,
         };
@@ -344,6 +342,7 @@ impl ArchiveProvider for ZipArchiveProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs::File;
     // UTF-8 フラグ無しの書庫を組み立てる fixture。展開側（`local_filesystem::archive`）の
     // テストと**同じ書庫**を材料にするため共有モジュールに置いてある。
     use crate::tests::zip_fixtures::{

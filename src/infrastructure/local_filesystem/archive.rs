@@ -268,7 +268,8 @@ fn write_zip(
             // 7z / tar 系と同じくストリーミングで流し込む（#1276）。`read_to_end` だと
             // 入力サイズぶんの `Vec` を一度に確保するので、巨大なファイルでそのまま破綻する。
             // `ZipWriter` は `start_file` の後 `Write` なので `io::copy` がそのまま使える。
-            let mut f = ArchiveSource::open(&entry.path, ctx.cancellation_token).map_err(AppError::Io)?;
+            let mut f =
+                ArchiveSource::open(&entry.path, ctx.cancellation_token).map_err(AppError::Io)?;
             std::io::copy(&mut f, &mut zip).map_err(AppError::Io)?;
             Ok(())
         })
@@ -322,7 +323,8 @@ fn write_7z(
                 .map_err(|e| AppError::ArchiveError(e.to_string().into()));
         }
         with_file_progress(&entry, ctx, &mut processed, || {
-            let f = ArchiveSource::open(&entry.path, ctx.cancellation_token).map_err(AppError::Io)?;
+            let f =
+                ArchiveSource::open(&entry.path, ctx.cancellation_token).map_err(AppError::Io)?;
             writer
                 .push_archive_entry(
                     sevenz_rust2::ArchiveEntry::from_path(&entry.path, entry.name.clone()),
@@ -984,7 +986,7 @@ impl<'a> ExtractRequest<'a> {
 /// 復号を**書き出す前に**最後まで試して、鍵が通るか確かめる（#1397）。
 ///
 /// 7z は ZIP と違い、鍵の可否が「開いた時点」では分からない形がある。ヘッダーが平文の書庫は
-/// 誤った鍵でも `ArchiveReader::open` が通り、**中身を読み始めて初めて**壊れたストリームとして
+/// 誤った鍵でも `ArchiveReader::new` が通り、**中身を読み始めて初めて**壊れたストリームとして
 /// 落ちる。しかもその失敗は展開ループの `io::copy` から出るので、素通しにすると
 ///
 /// - 半端なファイルを展開先へ残したまま再試行することになり、
@@ -1229,7 +1231,7 @@ fn drain_for_verification(
 
 /// この 7z が中身を AES256 で暗号化しているか（#1397）。
 ///
-/// ヘッダーが平文の書庫は鍵なしでも**開けて一覧も出る**ので、`ArchiveReader::open` の成否では
+/// ヘッダーが平文の書庫は鍵なしでも**開けて一覧も出る**ので、`ArchiveReader::new` の成否では
 /// 鍵の要否が分からない。ブロックのコーダー連鎖に暗号化メソッドが混ざっているかで判定し、
 /// 何も書き出す前に返せるようにする。
 fn sevenz_is_encrypted(archive: &sevenz_rust2::Archive) -> bool {
