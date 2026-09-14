@@ -85,6 +85,8 @@ define_menu_ids! {
 
     // Menu Command IDs
     IDM_FILE_OPEN;
+    /// 新しいトップレベルウィンドウをアクティブタブの現在地で開く（#798）。
+    IDM_FILE_NEW_WINDOW;
     IDM_FILE_EXIT;
     IDM_DIR_NEW;
     /// 新規フォルダーを作り、選択項目をその中へまとめて移動する（#1412）。

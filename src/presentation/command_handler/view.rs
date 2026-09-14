@@ -461,7 +461,10 @@ impl ViewHandler {
     /// `window` はメインウィンドウで、UI スレッドから呼ぶこと。
     pub unsafe fn open_settings_import(window: HWND) {
         if crate::presentation::dialogs::settings_transfer::run_import(window) {
-            post_app_message(window, AppMessage::SettingsImported);
+            // 全窓へ（#798。`SettingsChanged` と同じ理由）。
+            crate::presentation::windows::window_registry::broadcast(|| {
+                AppMessage::SettingsImported
+            });
         }
     }
 

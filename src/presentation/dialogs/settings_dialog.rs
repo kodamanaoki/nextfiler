@@ -48,7 +48,6 @@ struct DialogState {
     owned_font: Option<HFONT>,
     dpi: u32,
     config_store: Arc<dyn ConfigStore>,
-    parent_hwnd: HWND,
     registered_folder_manager: Arc<RegisteredFolderManager>,
     /// migemo 辞書の読み込み状態（#864）。`MigemoState` は `Arc` 共有なので、
     /// これを複製してもメインウィンドウが持つものと同じスロットを指す。
@@ -126,7 +125,6 @@ impl DialogState {
         config_store: &Arc<dyn ConfigStore>,
         registered_folder_manager: &Arc<RegisteredFolderManager>,
         migemo: &crate::presentation::windows::window_state::MigemoState,
-        parent_hwnd: HWND,
     ) -> anyhow::Result<(HWND, Vec<Box<dyn SettingsPanel>>)> {
         unsafe {
             let icce = INITCOMMONCONTROLSEX {
@@ -226,7 +224,6 @@ impl DialogState {
             config: &config,
             registered_folder_manager,
             migemo,
-            parent_hwnd,
         };
 
         // パネルはツリーノードの lParam（= パネル ID）と一致する index 順に並べる。
@@ -307,7 +304,6 @@ impl DialogHandler for DialogState {
             &self.config_store.clone(),
             &self.registered_folder_manager.clone(),
             &self.migemo.clone(),
-            self.parent_hwnd,
         ) {
             Ok((hwnd_tree, panels)) => {
                 self.hwnd_tree = hwnd_tree;
@@ -383,10 +379,11 @@ impl DialogHandler for DialogState {
             if let Err(e) = self.config_store.save(&config) {
                 log::error!("Failed to save config: {}", e);
             } else {
-                crate::presentation::windows::main_window::app_message::post_app_message(
-                    self.parent_hwnd,
-                    crate::presentation::windows::main_window::app_message::AppMessage::SettingsChanged,
-                );
+                // 全窓へ（#798）。テーマ・ペイン構成・ソートの適用は窓ローカルの仕事なので、
+                // 親窓 1 つに送ると他の窓は再起動まで古い設定のままになる。
+                crate::presentation::windows::window_registry::broadcast(|| {
+                    crate::presentation::windows::main_window::app_message::AppMessage::SettingsChanged
+                });
             }
 
             DialogHelper::restore_parent_and_close(window);
@@ -539,7 +536,6 @@ impl SettingsDialog {
             owned_font: None,
             dpi,
             config_store: self.config_store.clone(),
-            parent_hwnd: self.parent,
             registered_folder_manager: self.registered_folder_manager.clone(),
             migemo: self.migemo.clone(),
         }));

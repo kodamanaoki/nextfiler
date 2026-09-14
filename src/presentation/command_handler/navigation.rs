@@ -13,6 +13,28 @@ dispatch_commands! {
     /// 終了・ナビゲーション・タブ操作。
     NavigationHandler(window, state, id_val);
 
+    // 新しいウィンドウ（#798）。アクティブタブの現在地を左ペインの 1 枚目にして建てる。
+    // **建てるのは投函してから**——ここは `&mut WindowState` を握っている最中で、
+    // `CreateWindowExW` が新しい窓の `WM_CREATE` からこの窓へ同期でメッセージを届ける
+    // （`AppMessage::OpenWindow` の doc）。
+    menu::IDM_FILE_NEW_WINDOW => {
+        use crate::presentation::windows::window_state::startup_tabs::StartupTabs;
+        let active_idx = state.ui.pane_manager.active_pane_index();
+        let here = state.ui.pane_manager.panes[active_idx]
+            .active_tab()
+            .navigator
+            .get_current_path()
+            .clone();
+        crate::presentation::windows::main_window::app_message::post_app_message(
+            window,
+            crate::presentation::windows::main_window::app_message::AppMessage::OpenWindow(
+                crate::presentation::windows::window_state::WindowOpen::Tabs(
+                    StartupTabs::single(here),
+                ),
+            ),
+        );
+    }
+
     // 「終了」はプロセスを終える＝**全窓**を閉じる（#798）。この窓だけを閉じるのは
     // Esc の確認・×・Alt+F4 の側。台帳に載っている窓へ `WM_CLOSE` を**投函**する——
     // ここは `&mut WindowState` を握っている最中で、`DestroyWindow` を同期で呼ぶと

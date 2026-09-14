@@ -9,7 +9,7 @@ use crate::presentation::windows::window_state::{
     PaneLifecycleController, RolesController, StatusUiController,
 };
 use crate::presentation::windows::window_state::{
-    OmnibarController, PreviewAdvanceController, WindowState,
+    OmnibarController, PreviewAdvanceController, WindowOpen, WindowState,
     file_operation_controller::FileOperationController,
     folder_size_controller::FolderSizeController, preview_controller::PreviewController,
     tree_controller::TreeController,
@@ -728,8 +728,41 @@ pub unsafe fn handle(
                     }
                 }
             }
+
+            // --- マルチウィンドウ（#798）---
+            AppMessage::OpenWindow(open) => unsafe { open_window(hwnd, state_ptr, open) },
         }
         return Some(LRESULT(0));
+    }
+
+    /// 新しい窓を建てる（[`AppMessage::OpenWindow`] の配送先, #798）。
+    ///
+    /// 借用は 3 区間（`popup_host` と同じ形）: **1. 建てる前**に共有サービス群の `Arc` を値で
+    /// 取り出して借用を閉じる → **2. 建てている間**は借用ゼロ（新しい窓の `WM_CREATE` が
+    /// この窓へ同期で届けるメッセージは普通に処理されてよい）→ **3. 建てた後**は何もしない
+    /// （前面化は `CreateWindowExW` の `WS_VISIBLE` が済ませる）。
+    ///
+    /// # Safety
+    /// UI スレッドから、`state_ptr` が `hwnd` の `GWLP_USERDATA` であるときに呼ぶこと。
+    unsafe fn open_window(hwnd: HWND, state_ptr: *mut WindowState, open: WindowOpen) {
+        // --- 1. 建てる前 ---
+        if state_ptr.is_null() {
+            return;
+        }
+        let Some(shared) = (unsafe { &*state_ptr }).services.shared.clone() else {
+            log::warn!("OpenWindow: no shared services (headless state); ignored");
+            return;
+        };
+        // --- 2. 建てる: 借用ゼロ ---
+        match crate::presentation::windows::main_window::MainWindow::new(
+            crate::infrastructure::i18n::APP_NAME,
+            shared,
+            open,
+            crate::presentation::windows::main_window::Placement::CascadeFrom(hwnd),
+        ) {
+            Ok(_window) => {}
+            Err(e) => log::error!("Failed to open a new window: {e:?}"),
+        }
     }
 
     /// ログイン成功の共通ディスパッチ: サービス種別ごとの成功ハンドラーへ振り分ける。

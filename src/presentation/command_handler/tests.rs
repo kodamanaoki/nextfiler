@@ -405,6 +405,20 @@ fn an_out_of_range_tree_width_is_clamped_on_startup() {
     );
 }
 
+/// 「新しいウィンドウ」（#798）は建てるのではなく `AppMessage::OpenWindow` を投函して
+/// 終わる。投函先の HWND が null のテストではここで完結する——`&mut WindowState` を握った
+/// まま `CreateWindowExW` を呼ぶ形（新しい窓の `WM_CREATE` がこの窓へ同期でメッセージを
+/// 届ける）に戻ると、ここは通っても `tests/modal_dialog_borrow_test.rs` の族の穴が開く。
+#[test]
+fn new_window_is_dispatched_to_its_handler() {
+    let mut setup = TestSetup::new();
+    let window = HWND(std::ptr::null_mut());
+    let res = NavigationHandler::handle(window, &mut setup.state, menu::IDM_FILE_NEW_WINDOW as u32);
+    assert_eq!(res, Some(LRESULT(0)), "コマンドはここで消費されるべき");
+    // 投函で終わるので、この窓のペイン構成は変わらない。
+    assert_eq!(setup.state.ui.pane_manager.panes.len(), 1);
+}
+
 #[test]
 fn test_handle_navigation_exit() {
     let mut setup = TestSetup::new();
