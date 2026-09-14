@@ -63,6 +63,9 @@ windows = { version = "0.62.2", features = [
     # は `Win32_System_Kernel` の cfg 配下にある。
     "Wdk_System_Threading",
     "Win32_System_Kernel",
+    # Cloud Files プレースホルダーの偽装をスレッド単位で外す
+    # `RtlSetThreadPlaceholderCompatibilityMode`（#2092。`sync_status.rs`）。
+    "Wdk_Storage_FileSystem",
     "Win32_UI_HiDpi",
     "Win32_Security_Cryptography",
     # Authenticode 署名の検証（#1240）。`WinVerifyTrust` と、検証状態から署名者・証明書
