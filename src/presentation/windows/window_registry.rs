@@ -75,22 +75,29 @@ impl Registry {
 
     /// 最初に建った生存窓か。
     pub fn is_primary(&self, hwnd: isize) -> bool {
-        self.order
-            .iter()
-            .min_by_key(|e| e.seq)
-            .is_some_and(|e| e.hwnd == hwnd)
+        self.primary() == Some(hwnd)
     }
 
     pub fn contains(&self, hwnd: isize) -> bool {
         self.order.iter().any(|e| e.hwnd == hwnd)
     }
 
-    /// `preferred` が生きていればそれ、閉じていれば最後にアクティブだった窓。
-    pub fn alive_or_most_recent(&self, preferred: isize) -> Option<isize> {
+    /// 最初に建った生存窓（primary）。
+    pub fn primary(&self) -> Option<isize> {
+        self.order.iter().min_by_key(|e| e.seq).map(|e| e.hwnd)
+    }
+
+    /// `preferred` が生きていればそれ、閉じていれば**そのとき primary になっている窓**。
+    ///
+    /// トークン更新の完了通知の宛先。更新を始めた窓（primary）が閉じていたら、最後に
+    /// アクティブだった窓ではなく昇格した primary へ届ける——失敗処理はその窓のタイマーを
+    /// 止めるので、primary 以外へ届けると昇格した窓のタイマーが残って失敗した更新を
+    /// 試行し続ける（レビュー #2094）。
+    pub fn alive_or_primary(&self, preferred: isize) -> Option<isize> {
         if self.contains(preferred) {
             Some(preferred)
         } else {
-            self.most_recent()
+            self.primary()
         }
     }
 
@@ -153,11 +160,11 @@ pub fn is_primary(hwnd: HWND) -> bool {
     with(|r| r.is_primary(raw(hwnd)))
 }
 
-/// `preferred` が生きていればそれ、閉じていれば最後にアクティブだった窓。背景スレッドが
-/// 完了通知の宛先を**完了時に**引き直すのに使う（投入時の HWND を固定すると、その窓だけを
-/// 閉じたときに通知が捨てられる）。窓が 1 枚も無ければ `None`。
-pub fn alive_or_most_recent(preferred: HWND) -> Option<HWND> {
-    with(|r| r.alive_or_most_recent(raw(preferred))).map(hwnd_of)
+/// `preferred` が生きていればそれ、閉じていれば昇格した primary。トークン更新の背景
+/// スレッドが完了通知の宛先を**完了時に**引き直すのに使う（投入時の HWND を固定すると、
+/// その窓だけを閉じたときに通知が捨てられる）。窓が 1 枚も無ければ `None`。
+pub fn alive_or_primary(preferred: HWND) -> Option<HWND> {
+    with(|r| r.alive_or_primary(raw(preferred))).map(hwnd_of)
 }
 
 /// 台帳に載っている主窓か。メッセージループがキーフィルターの宛先を決めるのに使う。
@@ -212,23 +219,28 @@ mod tests {
         assert_eq!(r.all(), vec![1, 2]);
     }
 
-    /// 完了通知の宛先: 元の窓が生きていればそれ、閉じていれば最後にアクティブだった窓。
-    /// 落ちると、更新中に primary を閉じたときの `TokenRefreshFailed` が捨てられる。
+    /// 完了通知の宛先: 元の窓が生きていればそれ、閉じていれば**昇格した primary**。
+    /// 最後にアクティブだった窓へ倒すと、3 窓以上で失敗処理が primary でない窓のタイマーを
+    /// 止め、昇格した primary のタイマーが残る（レビュー #2094）。
     #[test]
-    fn alive_or_most_recent_falls_back_when_the_window_is_gone() {
+    fn alive_or_primary_falls_back_to_the_promoted_primary() {
         let mut r = Registry::new();
-        r.register(1);
-        r.register(2);
-        r.touch(1);
-        assert_eq!(r.alive_or_most_recent(2), Some(2), "生きていれば元の窓");
-        r.unregister(2);
-        assert_eq!(
-            r.alive_or_most_recent(2),
-            Some(1),
-            "閉じていれば最後にアクティブだった窓"
-        );
+        r.register(1); // primary
+        r.register(2); // 次に古い
+        r.register(3);
+        r.touch(3); // 最後にアクティブなのは 3
+        assert_eq!(r.alive_or_primary(1), Some(1), "生きていれば元の窓");
         r.unregister(1);
-        assert_eq!(r.alive_or_most_recent(2), None);
+        assert_eq!(r.primary(), Some(2));
+        assert_eq!(
+            r.alive_or_primary(1),
+            Some(2),
+            "閉じていれば昇格した primary（最後にアクティブな 3 ではない）"
+        );
+        r.unregister(2);
+        assert_eq!(r.alive_or_primary(1), Some(3));
+        r.unregister(3);
+        assert_eq!(r.alive_or_primary(1), None);
     }
 
     /// primary は最初に建った生存窓。閉じたら次に古い窓が引き継ぐ——トークン更新タイマーの

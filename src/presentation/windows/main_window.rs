@@ -401,11 +401,11 @@ impl MainWindow {
                                     // 配送先は**完了時に**引き直す（#798 レビュー）。更新中に
                                     // この窓だけを閉じると、固定した HWND への投函は失敗して
                                     // 捨てられ、`TokenRefreshFailed` が一度も処理されないまま
-                                    // 残る窓が動き続ける。共有状態（`cloud_fs`・トークン）の
-                                    // 更新は生きている窓ならどれでも同じに扱えるので、元の窓が
-                                    // 無ければ最後にアクティブだった窓へ届ける。
+                                    // 残る窓が動き続ける。元の窓が無ければ**昇格した primary**
+                                    // へ届ける——失敗処理は届いた窓のタイマーを止めるので、
+                                    // 最後にアクティブだった窓へ倒すと primary のタイマーが残る。
                                     let Some(target) =
-                                        crate::presentation::windows::window_registry::alive_or_most_recent(
+                                        crate::presentation::windows::window_registry::alive_or_primary(
                                             windows::Win32::Foundation::HWND(
                                                 hwnd_val as *mut std::ffi::c_void,
                                             ),
