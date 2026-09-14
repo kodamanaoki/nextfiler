@@ -25,6 +25,8 @@
 
 use super::WindowState;
 use super::popup_host::{self, PopupRequest};
+use crate::application::roles_updater::ViewId;
+use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::windows::window_state::NavigationController;
 use windows::Win32::Foundation::HWND;
 
@@ -90,6 +92,34 @@ impl HistoryRows {
     }
 }
 
+/// 開いた時点の「どのタブの、どの履歴項目か」。閉じた後の照合に使う（PR#2083 レビュー P2）。
+///
+/// メニューを開いている間（[`popup_host::with_state`] の区間 2）は `AppMessage` が再入し、
+/// **進行中の列挙が初回バッチで `begin_navigation` を呼んで履歴を確定する**。別フォルダーへの
+/// Push が in-flight のままポップアップを開くと、表示後にその Push が forward 側を切り捨てて
+/// 新しい項目を積むので、行に埋め込んだ `stack_index` は更新後のスタックでは別のパス（または
+/// 範囲外）を指す。タブが閉じられて（#1991）アクティブタブが入れ替わることもある。
+///
+/// だから **index だけを持ち越さず、パスとタブの同一性も一緒に運び、選択後に引き直した履歴と
+/// 突き合わせる**（[`entry_still_matches`]）。合わなければ何もしない——表示した行と違う場所へ
+/// 移るより、取りやめるほうが正しい。
+struct Shown {
+    /// 開いたときのアクティブペイン。
+    pane_index: usize,
+    /// 開いたときのアクティブタブの同一性（表示 index は並び替えで動く）。
+    view_id: ViewId,
+    /// 並べた行の `(stack_index, そのときのパス)`。現在行は選べないので含めない。
+    entries: Vec<(usize, VirtualPath)>,
+}
+
+/// 開いたときに `stack_index` に居たパスが、今も同じ位置に居るか。
+///
+/// パスの一致だけでなく位置も見るのは、ジャンプの意味論が「その index へ index を動かす」
+/// ことだから——同じパスが別の位置に移っていたら、それは表示した行とは別の履歴項目である。
+fn entry_still_matches(stack: &[VirtualPath], stack_index: usize, shown: &VirtualPath) -> bool {
+    stack.get(stack_index) == Some(shown)
+}
+
 /// ナビゲーション履歴の一覧ポップアップを開く（#1389）。
 ///
 /// # Safety
@@ -100,10 +130,9 @@ pub unsafe fn open(window: HWND) {
         popup_host::with_state(
             window,
             |state| build(state, window),
-            |state, cmd, ()| {
+            |state, cmd, shown| {
                 if cmd > 0 {
-                    let idx = state.ui.pane_manager.active_pane_index();
-                    NavigationController::navigate_go_history(state, window, idx, cmd - 1);
+                    jump_if_unchanged(state, window, cmd - 1, &shown);
                 }
                 || {}
             },
@@ -111,8 +140,33 @@ pub unsafe fn open(window: HWND) {
     }
 }
 
+/// 選ばれた行へ移動する（区間 3。#1725）。開いたときの [`Shown`] と、今の履歴を突き合わせて
+/// 一致したときだけジャンプする（理由は [`Shown`] の doc）。
+fn jump_if_unchanged(state: &mut WindowState, window: HWND, stack_index: usize, shown: &Shown) {
+    let Some((_, path)) = shown.entries.iter().find(|(i, _)| *i == stack_index) else {
+        return;
+    };
+    let matches = state
+        .ui
+        .pane_manager
+        .panes
+        .get(shown.pane_index)
+        .map(|pane| pane.active_tab())
+        .is_some_and(|tab| {
+            tab.view_id == shown.view_id
+                && entry_still_matches(tab.navigator.get_history().0, stack_index, path)
+        });
+    if !matches {
+        log::info!(
+            "履歴の一覧: 選んだ項目（index {stack_index}, {path:?}）がポップアップを開いた後に動いたので移動を取りやめた"
+        );
+        return;
+    }
+    NavigationController::navigate_go_history(state, window, shown.pane_index, stack_index);
+}
+
 /// メニューを組む（区間 1。#1725）。
-fn build(state: &mut WindowState, window: HWND) -> Option<PopupRequest<()>> {
+fn build(state: &mut WindowState, window: HWND) -> Option<PopupRequest<Shown>> {
     use crate::presentation::components::menu_builder::{
         MenuBuilder, MenuIconStyle, numbered_label,
     };
@@ -122,8 +176,19 @@ fn build(state: &mut WindowState, window: HWND) -> Option<PopupRequest<()>> {
 
     let active_idx = state.ui.pane_manager.active_pane_index();
     let pane = state.ui.pane_manager.panes.get(active_idx)?;
-    let (stack, current) = pane.active_tab().navigator.get_history();
+    let tab = pane.active_tab();
+    let (stack, current) = tab.navigator.get_history();
     let rows = HistoryRows::build(stack.len(), current, LIMIT);
+    let shown = Shown {
+        pane_index: active_idx,
+        view_id: tab.view_id,
+        entries: rows
+            .rows
+            .iter()
+            .filter(|row| !row.is_current)
+            .map(|row| (row.stack_index, stack[row.stack_index].clone()))
+            .collect(),
+    };
     let anchor = popup_host::active_list_anchor(state, window);
 
     let theme = &state.ui.theme_state.theme;
@@ -161,7 +226,7 @@ fn build(state: &mut WindowState, window: HWND) -> Option<PopupRequest<()>> {
         );
     }
 
-    Some(PopupRequest::new(builder, window, anchor))
+    Some(PopupRequest::new(builder, window, anchor).with_data(shown))
 }
 
 #[cfg(test)]
@@ -211,5 +276,27 @@ mod tests {
         assert!(rows.rows[0].is_current);
         assert_eq!(rows.dropped_forward, 0);
         assert_eq!(rows.dropped_back, 0);
+    }
+
+    /// 開いている間に in-flight の Push が確定してスタックが差し替わったら、表示した行の
+    /// `stack_index` は別のパス（または範囲外）を指す。突き合わせはパスと位置の両方で行う
+    /// （PR#2083 レビュー P2）。
+    #[test]
+    fn entry_matches_only_when_the_same_path_is_still_at_the_same_index() {
+        let vp = |s: &str| VirtualPath::from_string(s);
+        // 開いたときの [a, b, c]（index 2 が現在地）で、`&1 b`（index 1）を表示した。
+        let shown = vp(r"C:\b");
+        assert!(entry_still_matches(
+            &[vp(r"C:\a"), vp(r"C:\b"), vp(r"C:\c")],
+            1,
+            &shown
+        ));
+
+        // in-flight だった `C:\d` への Push が index 0 で確定し、[a, d] になった。
+        assert!(!entry_still_matches(&[vp(r"C:\a"), vp(r"C:\d")], 1, &shown));
+        // 切り詰められて範囲外。
+        assert!(!entry_still_matches(&[vp(r"C:\a")], 1, &shown));
+        // 同じパスでも位置が違えば別の履歴項目。
+        assert!(!entry_still_matches(&[vp(r"C:\b"), vp(r"C:\a")], 1, &shown));
     }
 }
