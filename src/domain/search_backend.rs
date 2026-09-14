@@ -77,7 +77,11 @@ pub trait SearchIndex: Send + Sync {
     /// 外部プロセスが居ない・基点が索引に載っていない（索引対象外のドライブ・ネットワーク
     /// パス）・締切までに返信が無い、のいずれでも偽。呼び出し元はそのまま再帰走査へ落ちる
     /// ——**索引が無いことは結果を変えず、速さだけを変える**。
-    fn covers(&self, base: &Path) -> bool;
+    ///
+    /// `cancel` がセットされたら待たずに偽を返してよい（呼び出し元の走査が直後に
+    /// `OperationCancelled` を返す）。外部プロセスへの往復は締切まで数秒かかりうるので、
+    /// ここで見ないと取り消しがその間だけ効かない。
+    fn covers(&self, base: &Path, cancel: Option<&AtomicBool>) -> bool;
 
     /// `base` 配下を索引で検索し、一致した行を `sink` へ流す。
     ///

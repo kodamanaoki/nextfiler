@@ -609,7 +609,7 @@ impl FileSystem for SearchFileSystem {
                 Ok(())
             }
             SearchStrategy::Index(index) => {
-                if index.covers(&self.base_path) {
+                if index.covers(&self.base_path, cancel) {
                     let mut filtered = FilteringSink {
                         filter: &filter,
                         sink,
@@ -3362,7 +3362,7 @@ mod tests {
             true
         }
 
-        fn covers(&self, _base: &Path) -> bool {
+        fn covers(&self, _base: &Path, _cancel: Option<&AtomicBool>) -> bool {
             self.covers
         }
 

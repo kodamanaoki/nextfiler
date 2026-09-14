@@ -260,8 +260,11 @@ fn hits_become_items_relative_to_the_base_and_outsiders_are_dropped() {
 fn live_everything_answers_for_the_repo_source_tree() {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let index = EverythingIndex;
-    assert!(index.covers(&src), "Everything must index the repository");
-    assert!(!index.covers(Path::new(r"C:\nonexistent_dir_651_xyz")));
+    assert!(
+        index.covers(&src, None),
+        "Everything must index the repository"
+    );
+    assert!(!index.covers(Path::new(r"C:\nonexistent_dir_651_xyz"), None));
     let mut sink = VecSink::default();
     index
         .search(&src, &q("search_query type:rs"), &mut sink, None)

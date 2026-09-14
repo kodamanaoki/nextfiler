@@ -167,13 +167,25 @@ pub fn find_everything_window() -> Option<HWND> {
     })
 }
 
+/// [`probe_version`] が Everything を待つ**合計**の上限。
+///
+/// 設定ダイアログは全パネルを開く前にまとめて作るので、この問い合わせは UI スレッドで
+/// 同期に走る。`SMTO_ABORTIFHUNG` は「ハング」と判定されたときしか切らず、索引化中で
+/// 単に忙しい Everything は締切いっぱい待たせる（`subst` 直後に検索が 7 秒待った実測がある）。
+/// 4 回の問い合わせに個別の締切を置くと最悪その 4 倍固まるので、1 つの予算を分け合う。
+const VERSION_PROBE_BUDGET: Duration = Duration::from_millis(300);
+
 /// 常駐している Everything の版（`1.4.1.1032` の形）。居ない・応答しないなら `None`。
 ///
 /// `WM_USER` 系の問い合わせは戻り値で答えるので返信窓が要らず、UI スレッド（設定パネル）から
-/// 短い締切で呼べる。
+/// 呼べる。待つのは合計で [`VERSION_PROBE_BUDGET`] まで——超えたら「起動していない」側に
+/// 倒す（表示が保守的になるだけで、検索の可否には影響しない。可否は列挙時の `covers` が
+/// 別に見る）。
 pub fn probe_version() -> Option<String> {
     let hwnd = find_everything_window()?;
+    let started = Instant::now();
     let ask = |what: usize| -> Option<usize> {
+        let remaining = VERSION_PROBE_BUDGET.checked_sub(started.elapsed())?;
         let mut result: usize = 0;
         // SAFETY: `hwnd` は直前に見つけた窓。`result` はこの呼び出しの間だけ有効な出力先。
         let sent = unsafe {
@@ -183,7 +195,7 @@ pub fn probe_version() -> Option<String> {
                 WPARAM(what),
                 LPARAM(0),
                 SMTO_ABORTIFHUNG,
-                500,
+                remaining.as_millis().max(1) as u32,
                 Some(&mut result),
             )
         };

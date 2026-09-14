@@ -68,7 +68,7 @@ impl SearchIndex for EverythingIndex {
         syntax::supports_query(query)
     }
 
-    fn covers(&self, base: &Path) -> bool {
+    fn covers(&self, base: &Path, cancel: Option<&AtomicBool>) -> bool {
         let Some(everything) = find_everything_window() else {
             log::info!(
                 "search(everything): base={} Everything is not running → recursive walk",
@@ -84,7 +84,7 @@ impl SearchIndex for EverythingIndex {
         // フォルダーは 0 件・エラー無しで返る（実測）ので、これが「答えられるか」の判定になる。
         // 索引に載っているが本当に空のフォルダーも偽になるが、その走査は一瞬で終わる。
         let probe = format!("\"{}\"", syntax::base_prefix(base));
-        match window.query(everything, &probe, 0, 1, COVERS_DEADLINE, None) {
+        match window.query(everything, &probe, 0, 1, COVERS_DEADLINE, cancel) {
             Ok(reply) if reply.total > 0 => true,
             Ok(_) => {
                 log::info!(

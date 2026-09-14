@@ -103,6 +103,9 @@ pub fn create(
         SendMessageW(check, BM_SETCHECK, Some(WPARAM(state)), Some(LPARAM(0)));
     }
 
+    // UI スレッドで同期に問い合わせる（全パネルはダイアログを開く前にまとめて作られる）。
+    // 待ちは `probe_version` 側の合計予算（300ms）で頭打ちなので、migemo のように背景
+    // スレッドと状態セルを置くほどではない——超えたら「起動していない」側の表示になるだけ。
     let version = crate::infrastructure::everything_search::probe_version();
     ControlBuilder::new(parent, dpi)
         .text(&status_text(version.as_deref()))
