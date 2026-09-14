@@ -5369,6 +5369,10 @@ impl FileOperationController {
     /// 横断集約一覧（`tag://{id}`）の行は読み取り専用のセクション疑似 FS へ投入されていた。
     /// キー束縛の `Shift+C` / `Shift+M` はツリーでは `C` / `M` へ倒れるが、コマンドパレットは
     /// `Scope::List` を掲載条件にしないので、ツリー選択でもここへ届く。
+    ///
+    /// 揃えたのは**対象と FS の解決だけ**。コピー / 移動が入口で通すルートの拒否（#1164）と
+    /// move の読み取り専用出所の拒否（#1328）は、この入口には元から無く、本 Issue でも足して
+    /// いない（宛先を登録フォルダーから選ぶだけの入口で門番を増やすかは別途の判断）。
     pub fn handle_transfer_to_registered_folder(
         state: &mut WindowState,
         window: HWND,
