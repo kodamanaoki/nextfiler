@@ -223,6 +223,14 @@ mode = "system"
 # enabled = true
 # dict_path = 'C:\tools\migemo\migemo-dict'
 
+# --- 検索（search://）------------------------------------------------------
+# voidtools Everything が起動していれば、ローカルフォルダーの検索は Everything の
+# 索引から答えます（既定でオン）。切りたいときだけ false にしてください。
+# 設定ダイアログの「一般 > 検索」からも変更できます。
+#
+# [search]
+# everything = true
+
 # --- クラウドストレージの OAuth クライアント情報 ---------------------------
 # client_id は公開識別子のため平文で保存します。
 # client_secret / tenant_id（特定テナント GUID）/ 個人 URL 履歴は配布物に含めません。

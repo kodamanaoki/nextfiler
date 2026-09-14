@@ -868,6 +868,7 @@ search-unsupported-cloud-content = Content search is unavailable here
 # The Recycle Bin is listed one level deep through the shell, which reports neither file
 # contents nor timestamps (#1586). Content, date and empty-folder conditions cannot be answered.
 search-unsupported-recycle-condition = Cannot use this condition in the Recycle Bin
+search-everything-no-reply = Everything did not respond. The search was not completed; try again, or turn off Everything under Settings > General > Search.
 search-unsupported-base = Cannot search from this location
 error-overwrite-unsupported = Cannot overwrite { $name } because the destination does not support overwriting. Copy or move it under a different name, or delete the destination item first.
 # A shell namespace item that does not support enumeration (#1572). Toasts end-ellipsize, so the
@@ -1473,6 +1474,11 @@ settings-migemo-status-disabled = Status: no dictionary configured (using ASCII 
 settings-migemo-status-loading = Status: loading the dictionary...
 settings-migemo-status-ready = Status: dictionary loaded ({ $count } readings)
 settings-migemo-status-failed = Status: could not load the dictionary ({ $reason })
+dialog-settings-category-search = Search
+settings-search-everything-check = Use Everything for searching local folders
+settings-search-everything-status-running = Status: Everything { $version } is running
+settings-search-everything-status-missing = Status: Everything is not running. Searches scan folders as before.
+settings-search-everything-description = When voidtools Everything is running, searches under a local folder are answered from its index instead of scanning the folder tree, which is much faster on large drives. Results are the same; folders Everything does not index (network drives, excluded folders) and conditions it cannot express (content:, empty:folders, wildcards) fall back to scanning automatically.
 settings-theme-label = Theme
 settings-theme-system = System
 settings-theme-light = Light

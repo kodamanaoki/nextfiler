@@ -48,6 +48,7 @@ pub mod panel_mark_presets;
 pub mod panel_migemo;
 pub mod panel_open;
 pub mod panel_parallel;
+pub mod panel_search;
 pub mod panel_settings_transfer;
 pub mod panel_startup;
 pub mod panel_tab;
@@ -283,6 +284,15 @@ pub const CATEGORIES: &[CategorySpec] = &[
         parent: Some("general"),
         make_panel: Some(|hwnd, font, dpi, deps| {
             panel_migemo::create(hwnd, font, dpi, deps.config, deps.migemo)
+        }),
+    },
+    // `search://` の外部索引（Everything, #651）。索引を使うかと、常駐しているかの表示。
+    CategorySpec {
+        id: "search",
+        i18n_key: "dialog-settings-category-search",
+        parent: Some("general"),
+        make_panel: Some(|hwnd, font, dpi, deps| {
+            panel_search::create(hwnd, font, dpi, deps.config)
         }),
     },
     CategorySpec {
