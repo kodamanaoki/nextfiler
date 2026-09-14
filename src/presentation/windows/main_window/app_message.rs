@@ -736,13 +736,17 @@ pub enum ModalDialogKind {
     /// 登録フォルダーの一覧を**転送先**として開く（ダイアログの投函は #1942）。
     ///
     /// 転送する対象は押した時点の選択で確定させる（一覧を開いている間に選択が変わりうる）。
+    /// 対象と出所 FS は**項目ごとに一組**で載せる（#1545 / #2079）——ツリーのノードはノードの
+    /// FS と境界形パス、横断集約一覧（`pinned://` / `tag://{id}`）の行は行ごとの実 FS。
+    /// 以前は `(パス, 表示名)` の列とアクティブペインのカレント FS を別々に載せていて、
+    /// ツリーが別の場所を指しているとロッシー形のパスがペインの FS へ投入されていた。
     TransferToRegisteredFolder {
         is_move: bool,
-        /// 出所のペイン。宛先 FS の解決はこのペインのナビゲーターが行う。
+        /// 宛先 FS の解決を行うペイン（`TransferDestination::dest_pane_index` と同じ役）。
         active_index: usize,
-        active_fs: std::sync::Arc<dyn crate::domain::FileSystem>,
-        /// `(FS 境界形のパス, 表示名)`。表示名は進捗ダイアログに実名を出すため（#467）。
-        items: Vec<(std::path::PathBuf, String)>,
+        /// 項目ごとの `(境界パス, 表示名, 出所 FS)`。表示名は進捗ダイアログに実名を出すため
+        /// （#467）。門番（対象 FS の解決）は投函側で済んでいる。
+        sources: Vec<crate::domain::file_system::TransferSource>,
         /// 転送追従の出所キー表。投函時に確定させて連れていく（#2069）。
         tag_keys: crate::application::tag_follow::TagSourceKeys,
     },
