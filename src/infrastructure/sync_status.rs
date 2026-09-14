@@ -10,6 +10,24 @@
 //! 返すのに `SHGetFileInfoW`（`SHGFI_OVERLAYINDEX`）も `IShellIconOverlay::GetOverlayIndex` も
 //! overlay 0 を返し、Explorer 自身も状態をアイコンではなく「状態」列に描いていることが確認された。
 //!
+//! **プロパティが空の Cloud Files プロバイダー（#2092）**: iCloud for Windows の sync root では
+//! 利用者ファイルとフォルダーで `System.StorageProviderState` が `VT_EMPTY` になる（同じ sync root
+//! でも `.localized` / `desktop.ini` は値を持つ）。プロパティ経路が値を返さなかった項目は
+//! `FindFirstFileW` で属性ビットと reparse tag（`dwReserved0`）を読み、
+//! [`SyncStatus::from_cloud_file_attributes`] で導く。非クラウド項目は REPARSE_POINT が無いので
+//! ここでも `None` のまま。追加コストはディレクトリ照会 1 回で、プロパティストアを開く
+//! コストに比べれば無視できる。
+//!
+//! **プレースホルダーは既定で偽装されている**（実測 2026-09-14）: cldflt はプロセスの
+//! 互換モードが `PHCM_DISGUISE_PLACEHOLDER`（本アプリの既定。`RtlQueryProcessPlaceholderCompatibilityMode`
+//! が 1 を返した）だと `FILE_ATTRIBUTE_REPARSE_POINT` と reparse tag を隠し、ハイドレート済みの
+//! iCloud ファイルは `0x20`（通常ファイルと区別不能）、フォルダーは `0x10` に見える
+//! （`PINNED` / `UNPINNED` / `RECALL_ON_DATA_ACCESS` は隠されない）。pwsh から `0x420` /
+//! `0x9000601A` が見えたのは pwsh が expose モードだったため。そこで属性の照会だけ
+//! **スレッド単位**で `PHCM_EXPOSE_PLACEHOLDERS` にして戻す（[`ExposePlaceholders`]）。
+//! プロセス全体を expose にすると `list_directory` が OneDrive / iCloud の全ファイルを
+//! reparse point（`FileType::Symlink`）として分類してしまうので、範囲はこの 1 呼び出しに限る。
+//!
 //! COM は `JobManager` の Concurrent レーンが各ワーカースレッド起動時に STA
 //! (`COINIT_APARTMENTTHREADED`) で初期化済み（[`crate::infrastructure::com_scope::ComScope`]）
 //! のため、本モジュールでは追加の COM 初期化を行わない。
@@ -18,9 +36,14 @@ use crate::application::roles_updater::{RoleItem, RoleKind, RoleResolver, RoleVa
 use crate::domain::error::AppError;
 use crate::domain::file_system::FileType;
 use crate::domain::sync_status::SyncStatus;
+use crate::infrastructure::win32_path;
 use std::path::Path;
 use std::sync::OnceLock;
-use windows::Win32::Foundation::PROPERTYKEY;
+use windows::Wdk::Storage::FileSystem::RtlSetThreadPlaceholderCompatibilityMode;
+use windows::Win32::Foundation::{INVALID_HANDLE_VALUE, PROPERTYKEY};
+use windows::Win32::Storage::FileSystem::{
+    FILE_ATTRIBUTE_REPARSE_POINT, FindClose, FindFirstFileW, WIN32_FIND_DATAW,
+};
 use windows::Win32::UI::Shell::PropertiesSystem::{
     GPS_DEFAULT, IPropertyStore, PSGetPropertyKeyFromName, SHGetPropertyStoreFromParsingName,
 };
@@ -47,12 +70,24 @@ fn storage_provider_state_key() -> Option<&'static PROPERTYKEY> {
     .as_ref()
 }
 
-/// 実パス `path` のクラウド同期状態を返す。クラウド同期対象でない（プロパティを持たない）
-/// 項目や、取得に失敗した場合は `None`。
+/// 実パス `path` のクラウド同期状態を返す。クラウド同期対象でない（プロパティも Cloud Files の
+/// reparse point も持たない）項目や、取得に失敗した場合は `None`。
+///
+/// `System.StorageProviderState` が値を返せばそれを優先し（OneDrive）、返さなければ Cloud Files
+/// プレースホルダーの属性ビットへフォールバックする（iCloud for Windows, #2092）。
 ///
 /// 1 アイテムごとにシェルのプロパティストアを開くため I/O を伴う。UI スレッドから直接呼ばず、
 /// ロール解決ジョブ（Concurrent レーン）から呼ぶこと。
 pub fn get_sync_status(path: &Path) -> Option<SyncStatus> {
+    storage_provider_state(path).or_else(|| {
+        let (attributes, reparse_tag) = cloud_file_attributes(path)?;
+        SyncStatus::from_cloud_file_attributes(attributes, reparse_tag)
+    })
+}
+
+/// `System.StorageProviderState` から読んだ同期状態。プロパティが無い（`VT_EMPTY`）か取得に
+/// 失敗したら `None`。
+fn storage_provider_state(path: &Path) -> Option<SyncStatus> {
     let key = storage_provider_state_key()?;
     let path_hstring = HSTRING::from(path.as_os_str());
     // SAFETY: `path_hstring` は null 終端 UTF-16 として呼び出し中は生存する。COM はワーカー
@@ -70,6 +105,69 @@ pub fn get_sync_status(path: &Path) -> Option<SyncStatus> {
         let raw = u32::try_from(&value).ok()?;
         Some(SyncStatus::from_storage_provider_state(raw))
     }
+}
+
+/// `PLACEHOLDER_COMPATIBILITY_MODE` の `PHCM_EXPOSE_PLACEHOLDERS`（ntifs.h。windows-rs には
+/// 関数だけあって定数が無い）。プレースホルダーの reparse point 属性と tag をそのまま見せる。
+const PHCM_EXPOSE_PLACEHOLDERS: i8 = 2;
+
+/// 呼び出しスレッドのプレースホルダー互換モードを expose にし、drop で元へ戻す RAII。
+///
+/// スレッド単位のモードはプロセス既定（`PHCM_APPLICATION_DEFAULT` = 0 で継承）より優先される。
+/// `RtlSetThreadPlaceholderCompatibilityMode` は直前のスレッドモードを返すので、それをそのまま
+/// 戻す。失敗（負値）を返したときは 0（プロセス既定へ戻す）を入れる。
+struct ExposePlaceholders {
+    previous: i8,
+}
+
+impl ExposePlaceholders {
+    fn new() -> Self {
+        // SAFETY: 呼び出しスレッドの状態を変えるだけで、引数もポインタも持たない。
+        let previous =
+            unsafe { RtlSetThreadPlaceholderCompatibilityMode(PHCM_EXPOSE_PLACEHOLDERS) };
+        Self {
+            previous: previous.max(0),
+        }
+    }
+}
+
+impl Drop for ExposePlaceholders {
+    fn drop(&mut self) {
+        // SAFETY: `new` と同じ。
+        unsafe {
+            RtlSetThreadPlaceholderCompatibilityMode(self.previous);
+        }
+    }
+}
+
+/// `path` の属性ビットと reparse tag（`WIN32_FIND_DATAW.dwReserved0`）。不在や照会失敗は `None`。
+///
+/// tag は REPARSE_POINT が立っている項目でだけ意味を持つ（それ以外は予約値）ので、無ければ 0 を
+/// 返す。異常名（末尾ピリオド / スペース, #1706）は `get_item` と同じ入口
+/// （[`win32_path::existing_item_wide`]）で名前そのものを指す形にする。
+///
+/// 照会の間だけ [`ExposePlaceholders`] で偽装を外す。外さないと cldflt が REPARSE_POINT と
+/// tag を隠し、ハイドレート済みの項目は通常ファイルと区別できない（モジュール doc）。
+fn cloud_file_attributes(path: &Path) -> Option<(u32, u32)> {
+    let wide = win32_path::existing_item_wide(path);
+    let mut find_data = WIN32_FIND_DATAW::default();
+    let _expose = ExposePlaceholders::new();
+    // SAFETY: `wide` は null 終端 UTF-16 として呼び出し中は生存し、`find_data` は書き込み先として
+    // 有効。得たハンドルは列挙を続けずに即 `FindClose` する。
+    unsafe {
+        let handle = FindFirstFileW(PCWSTR(wide.as_ptr()), &mut find_data).ok()?;
+        if handle == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        let _ = FindClose(handle);
+    }
+    let attributes = find_data.dwFileAttributes;
+    let reparse_tag = if attributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+        find_data.dwReserved0
+    } else {
+        0
+    };
+    Some((attributes, reparse_tag))
 }
 
 /// クラウド同期状態の解決バックエンド（#1105）。`RoleKind::SyncStatus` の投入時に submitter
@@ -139,6 +237,142 @@ mod tests {
         let path = dir.path().join("plain.txt");
         std::fs::write(&path, b"x").unwrap();
         assert_eq!(get_sync_status(&path), None);
+    }
+
+    /// domain のローカル定数（`cloud_file_bits`）が windows-rs の SDK 定数と一致すること。
+    /// ここが崩れると属性フォールバックが別のビットを見る。
+    #[test]
+    fn attribute_constants_match_windows_sdk() {
+        use crate::domain::sync_status::cloud_file_bits;
+        use windows::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_PINNED, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_UNPINNED,
+        };
+        use windows::Win32::System::SystemServices::{
+            IO_REPARSE_TAG_CLOUD, IO_REPARSE_TAG_CLOUD_MASK,
+        };
+        assert_eq!(
+            cloud_file_bits::REPARSE_POINT,
+            FILE_ATTRIBUTE_REPARSE_POINT.0
+        );
+        assert_eq!(cloud_file_bits::PINNED, FILE_ATTRIBUTE_PINNED.0);
+        assert_eq!(cloud_file_bits::UNPINNED, FILE_ATTRIBUTE_UNPINNED.0);
+        assert_eq!(
+            cloud_file_bits::RECALL_ON_DATA_ACCESS,
+            FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS.0
+        );
+        assert_eq!(cloud_file_bits::IO_REPARSE_TAG_CLOUD, IO_REPARSE_TAG_CLOUD);
+        assert_eq!(
+            cloud_file_bits::IO_REPARSE_TAG_CLOUD_MASK,
+            IO_REPARSE_TAG_CLOUD_MASK
+        );
+    }
+
+    /// 属性の照会が終わったらスレッドの互換モードが元へ戻っていること。戻らないと、同じ
+    /// ワーカースレッドで後から走る列挙が OneDrive / iCloud の全ファイルを reparse point として
+    /// 見てしまう。
+    #[test]
+    fn placeholder_exposure_is_restored_after_the_query() {
+        use windows::Wdk::Storage::FileSystem::RtlQueryThreadPlaceholderCompatibilityMode;
+        let before = unsafe { RtlQueryThreadPlaceholderCompatibilityMode() };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("plain.txt");
+        std::fs::write(&path, b"x").unwrap();
+        {
+            let _expose = ExposePlaceholders::new();
+            assert_eq!(
+                unsafe { RtlQueryThreadPlaceholderCompatibilityMode() },
+                PHCM_EXPOSE_PLACEHOLDERS
+            );
+        }
+        assert_eq!(
+            unsafe { RtlQueryThreadPlaceholderCompatibilityMode() },
+            before
+        );
+        assert!(cloud_file_attributes(&path).is_some());
+        assert_eq!(
+            unsafe { RtlQueryThreadPlaceholderCompatibilityMode() },
+            before
+        );
+    }
+
+    /// junction は reparse point だが Cloud Files ではないので、tag を読んだうえで `None` になる。
+    /// `dwReserved0` 以外を tag として読んでいたり、tag を見ずに REPARSE だけで判定していると落ちる。
+    #[test]
+    fn junction_is_read_as_non_cloud_reparse_point() {
+        use crate::domain::link::LinkKind;
+        use windows::Win32::System::SystemServices::IO_REPARSE_TAG_MOUNT_POINT;
+        // `get_sync_status` はプロパティ経路を先に通る。COM 未初期化で `PSGetPropertyKeyFromName`
+        // が失敗すると `OnceLock` に `None` が残り、同プロセスの他テストが巻き添えになる。
+        let _com = crate::infrastructure::com_scope::ComScope::new();
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        let link = crate::infrastructure::local_filesystem::link::create_link(
+            dir.path(),
+            "junction",
+            &target,
+            LinkKind::Junction,
+        )
+        .unwrap();
+        let (attributes, tag) = cloud_file_attributes(&link).expect("junction の属性を読めること");
+        assert_ne!(attributes & FILE_ATTRIBUTE_REPARSE_POINT.0, 0);
+        assert_eq!(tag, IO_REPARSE_TAG_MOUNT_POINT);
+        assert_eq!(
+            SyncStatus::from_cloud_file_attributes(attributes, tag),
+            None
+        );
+        assert_eq!(get_sync_status(&link), None);
+        // 通常ファイルは REPARSE_POINT が無く tag は 0。
+        let plain = dir.path().join("plain.txt");
+        std::fs::write(&plain, b"x").unwrap();
+        let (attributes, tag) = cloud_file_attributes(&plain).unwrap();
+        assert_eq!(attributes & FILE_ATTRIBUTE_REPARSE_POINT.0, 0);
+        assert_eq!(tag, 0);
+    }
+
+    /// 開発機の iCloud for Windows 同期フォルダーで、プロパティが空の利用者ファイルとフォルダーが
+    /// 属性フォールバックで「このデバイスで使用可能」になること（#2092 の実機観測点。アプリと
+    /// 同じ API を同一環境で直接叩く）。フォルダーが無い環境では何も検証せずに通る。
+    #[test]
+    #[ignore = "開発機の iCloud for Windows 同期フォルダー（%USERPROFILE%\\iCloudDrive）を要する"]
+    fn icloud_drive_items_resolve_via_attribute_fallback() {
+        let _com = crate::infrastructure::com_scope::ComScope::new();
+        let Some(profile) = std::env::var_os("USERPROFILE") else {
+            return;
+        };
+        let root = std::path::PathBuf::from(profile).join("iCloudDrive");
+        if !root.is_dir() {
+            eprintln!("skip: {} が無い", root.display());
+            return;
+        }
+        let mut checked = 0;
+        for entry in std::fs::read_dir(&root).unwrap().flatten() {
+            let path = entry.path();
+            let is_pdf = path
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
+            let is_desktop = path.file_name().is_some_and(|n| n == "Desktop");
+            if !(is_pdf || is_desktop) {
+                continue;
+            }
+            assert_eq!(
+                storage_provider_state(&path),
+                None,
+                "{}: 前提（プロパティが空）が変わった",
+                path.display()
+            );
+            let probe = cloud_file_attributes(&path);
+            assert_eq!(
+                get_sync_status(&path),
+                Some(SyncStatus::AvailableOnDevice),
+                "{} attrs/tag = {:X?}",
+                path.display(),
+                probe
+            );
+            checked += 1;
+        }
+        assert!(checked > 0, "iCloudDrive 直下に *.pdf も Desktop も無い");
+        eprintln!("checked {checked} items");
     }
 
     /// 存在しないパスはエラーになるが panic せず `None` を返す。
