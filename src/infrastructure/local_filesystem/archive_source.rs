@@ -140,6 +140,19 @@ impl<'a> ArchiveSource<'a, FileOpener> {
             cancellation_token,
         )
     }
+
+    /// **開いているハンドル自身**の metadata。パスから取り直さない。
+    ///
+    /// tar の書き出し（#2089）はヘッダー（size / mtime / mode）と本文を**同じファイル**から
+    /// 採らなければならない。`fs::metadata(path)` → `open(path)` と 2 操作に分けると、その間に
+    /// 対象が原子的に置き換えられた（同期ソフトや temp+rename の保存）とき、旧ファイルの size を
+    /// 持つヘッダーと新ファイルの本文が組み合わさり、`tar::Builder::append_data` はそれを検査
+    /// しないので壊れた書庫が `Ok` で出来上がる（PR#2101 レビュー）。置き換え前の
+    /// `append_path_with_name` は `File::open` 後に同じハンドルの `metadata()` を使っていた
+    /// （tar 0.4.46 `builder.rs` `append_file`）ので、それと同じ同一性をここで提供する。
+    pub fn metadata(&self) -> io::Result<std::fs::Metadata> {
+        self.inner.metadata()
+    }
 }
 
 impl<'a, O: SourceOpener> ArchiveSource<'a, O> {
@@ -727,6 +740,34 @@ mod tests {
             matches!(&wrapped, AppError::Io(e) if e.raw_os_error() == Some(ERROR_UNEXP_NET_ERR.0 as i32)),
             "包み直された失敗のまま返した: {wrapped:?}"
         );
+    }
+
+    /// **`metadata()` は開いたハンドルのもので、パスの現在の中身ではない**（#2089 / PR#2101）。
+    /// 開いた後にパスを別の長さのファイルへ原子的に置き換えても（rename で退かして新しく
+    /// 書く＝temp+rename の保存と同じ形）、`metadata().len()` と `read` の本文は開いたときの
+    /// ファイルのままで揃っている。`fs::metadata(path)` を使うとここで新しい長さが返る。
+    #[test]
+    fn metadata_comes_from_the_open_handle_not_from_the_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("source.bin");
+        std::fs::write(&path, b"original content").unwrap();
+
+        let mut source = ArchiveSource::open(&path, None).expect("open");
+
+        // 開いたまま退かして、同じ名前で別の長さのファイルを置く。
+        std::fs::rename(&path, dir.path().join("moved-away.bin")).unwrap();
+        std::fs::write(&path, b"new").unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().len(),
+            3,
+            "パス側は置き換わっている"
+        );
+
+        let meta = source.metadata().expect("handle metadata");
+        assert_eq!(meta.len(), b"original content".len() as u64);
+        let mut body = Vec::new();
+        source.read_to_end(&mut body).unwrap();
+        assert_eq!(body, b"original content");
     }
 
     #[test]

@@ -346,24 +346,40 @@ fn write_7z(
 /// tar 部分の組み立ては全 tar 系で完全に同一なので、ここだけを共有する。
 fn write_tar_into<W: Write>(w: W, srcs: &[PathBuf], ctx: &WriteContext<'_>) -> Result<W, AppError> {
     write_tar_with(w, srcs, ctx, |path| {
-        ArchiveSource::open(path, ctx.cancellation_token)
+        let src = ArchiveSource::open(path, ctx.cancellation_token)?;
+        // ヘッダーは開いたハンドル自身の metadata から。`fs::metadata(path)` を別に取ると、
+        // その間に対象が置き換えられたとき旧ファイルの size と新ファイルの本文が組み合わさる。
+        let meta = src.metadata()?;
+        Ok((meta, src))
     })
 }
 
 /// [`write_tar_into`] の本体。圧縮元を開く手 `open` を外から受け取る。
 ///
-/// 本番は [`ArchiveSource::open`]（NAS の一過性エラーを開き直して再開する読み口・#2074）。
-/// テストは失敗を差し込む mock を返して「tar 書き出し中の os error 59 が再開される」ことを
-/// 直接測る。#2082 で zip / 7z の圧縮元は `ArchiveSource` に乗ったが、tar 系は
-/// `tar::Builder::append_path_with_name` に任せていて `File::open` がクレートの中にあったので、
-/// 読み口を差し替えられなかった（#2089）。
+/// `open` は本文の読み口と、**その読み口と同じファイルの** metadata を一組で返す
+/// （ヘッダーの size / mtime / mode はこの metadata から採る）。パスから別に取った metadata を
+/// 返してはならない——読み口を開くまでの間に対象が原子的に置き換えられると（同期ソフト・
+/// temp+rename の保存）、旧ファイルの size を持つヘッダーに新ファイルの本文が続き、
+/// `tar::Builder::append_data` はそれを検査しないので壊れた書庫が `Ok` で出来上がる
+/// （PR#2101 レビュー）。本番は [`ArchiveSource::open`] + [`ArchiveSource::metadata`]
+/// （NAS の一過性エラーを開き直して再開する読み口・#2074）。テストは失敗を差し込む mock を
+/// 返して「tar 書き出し中の os error 59 が再開される」ことを直接測る。#2082 で zip / 7z の
+/// 圧縮元は `ArchiveSource` に乗ったが、tar 系は `tar::Builder::append_path_with_name` に
+/// 任せていて `File::open` がクレートの中にあったので、読み口を差し替えられなかった（#2089）。
 ///
 /// **ヘッダーの組み立ては `append_path_with_name` のファイルの腕と同じ手順**——
-/// `fs::metadata` → `Header::new_gnu` → `set_metadata`（`Builder` の既定 `HeaderMode::Complete`）
-/// → `append_data`（名前の書き込み・長い名前の GNU LongLink・チェックサム・本文・512 バイト境界の
-/// パディング）。クレート側との差は sparse ファイルの判定だけで、それは Windows では常に
-/// 「sparse でない」に落ちる（`find_sparse_entries` が Linux / FreeBSD 以外で `Ok(None)`）ので、
-/// 出力のバイト列は置き換え前と一致する（`tar_headers_match_the_crate_own_append_path_with_name`）。
+/// 開いたハンドルの metadata → `Header::new_gnu` → `set_metadata`（`HeaderMode::Complete` 固定。
+/// `Builder::mode` は見ないが、今は `Builder` の既定と同じ）→ `append_data`（名前の書き込み・
+/// 長い名前の GNU LongLink・チェックサム・本文・512 バイト境界のパディング）。クレート側との差は
+/// sparse ファイルの判定だけで、それは Windows では常に「sparse でない」に落ちる
+/// （`find_sparse_entries` が Linux / FreeBSD / Android 以外で `Ok(None)`）ので、出力のバイト列は
+/// 置き換え前と一致する（`tar_headers_match_the_crate_own_append_path_with_name`）。
+///
+/// **本文の長さがヘッダーの size と食い違ったら失敗にする。** tar はヘッダーに size を先に
+/// 書き、`append_data` は読み口を EOF まで写すだけなので、書き出し中にファイルが伸縮すると
+/// 次のエントリ境界がずれた書庫が無言で出来上がる（zip は data descriptor、7z は書いた長さで
+/// 確定するので自己整合する。tar 系だけの弱点）。読み口の再開（`ArchiveSource` の reopen+seek）
+/// が置き換え後のファイルに当たったときも同じ形になるので、同一性を揃えるだけでは塞ぎ切れない。
 fn write_tar_with<W, S, F>(
     w: W,
     srcs: &[PathBuf],
@@ -373,7 +389,7 @@ fn write_tar_with<W, S, F>(
 where
     W: Write,
     S: Read,
-    F: FnMut(&Path) -> std::io::Result<S>,
+    F: FnMut(&Path) -> std::io::Result<(std::fs::Metadata, S)>,
 {
     let mut builder = tar::Builder::new(w);
 
@@ -385,13 +401,29 @@ where
                 .map_err(AppError::Io);
         }
         with_file_progress(&entry, ctx, &mut processed, || {
-            let meta = std::fs::metadata(&entry.path).map_err(AppError::Io)?;
+            let (meta, mut src) = open(&entry.path).map_err(AppError::Io)?;
+            let expected = meta.len();
             let mut header = tar::Header::new_gnu();
             header.set_metadata(&meta);
-            let src = open(&entry.path).map_err(AppError::Io)?;
+            // `take` でヘッダーの size を超えて写さない（超えると次のヘッダーの位置がずれる）。
+            let mut body = (&mut src).take(expected);
             builder
-                .append_data(&mut header, &entry.name, src)
-                .map_err(AppError::Io)
+                .append_data(&mut header, &entry.name, &mut body)
+                .map_err(AppError::Io)?;
+            let short_by = body.limit();
+            // 縮んだ: ヘッダーぶん読めなかった。伸びた: size ぶん写した後にまだ本文が残っている。
+            let grew = short_by == 0 && src.read(&mut [0u8; 1]).map_err(AppError::Io)? != 0;
+            if short_by != 0 || grew {
+                return Err(AppError::ArchiveError(
+                    format!(
+                        "source changed while archiving ({}): header says {expected} bytes, body {}",
+                        entry.path.display(),
+                        if grew { "is longer" } else { "is shorter" },
+                    )
+                    .into(),
+                ));
+            }
+            Ok(())
         })
     })?;
 
@@ -1963,7 +1995,8 @@ mod tests {
             // 復元まで含めて測る。
             script.schedule_read_failure(10_000, 59);
             opens.borrow_mut().push(script.opens.clone());
-            ArchiveSource::with_opener(script, Duration::ZERO, None)
+            let source = ArchiveSource::with_opener(script, Duration::ZERO, None)?;
+            Ok((fs::metadata(path)?, source))
         })
         .expect("一過性の失敗は再開して書き切るべき");
 
@@ -1979,6 +2012,45 @@ mod tests {
         entry.read_to_end(&mut content).unwrap();
         assert_eq!(content, payload, "再開後の本文が欠けるか重複している");
         assert!(entries.next().is_none());
+    }
+
+    /// **ヘッダーの size と本文の長さが食い違う圧縮元は、壊れた書庫を `Ok` で返さず失敗にする**
+    /// （PR#2101 レビュー）。metadata を取ってから本文を開くまでの間に対象が原子的に置き換え
+    /// られた状態——「旧ファイルの size を持つ metadata」と「新ファイルの本文」の組——を
+    /// `open` から直接差し込む。`tar::Builder::append_data` は本文を EOF まで写すだけで size との
+    /// 一致を検査しないので、関門が無ければ縮んだ側は短い本文＋パディング、伸びた側は次の
+    /// ヘッダー位置がずれた書庫が `Ok` で出来上がる。
+    #[test]
+    fn tar_refuses_a_source_whose_body_length_differs_from_its_header() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("swapped.txt");
+        fs::write(&file_path, b"nine byte").unwrap();
+        let stale = fs::metadata(&file_path).unwrap();
+        assert_eq!(stale.len(), 9);
+
+        for (label, replaced_body) in [("縮んだ", &b"short"[..]), ("伸びた", &b"a longer body"[..])]
+        {
+            let ctx = WriteContext {
+                total_files: 1,
+                progress_callback: None,
+                cancellation_token: None,
+            };
+            let result = write_tar_with(Vec::new(), std::slice::from_ref(&file_path), &ctx, |_| {
+                Ok((stale.clone(), std::io::Cursor::new(replaced_body.to_vec())))
+            });
+            match result {
+                Err(AppError::ArchiveError(detail)) => {
+                    let msg = detail.to_string();
+                    assert!(
+                        msg.contains("source changed while archiving")
+                            && msg.contains("swapped.txt"),
+                        "{label}: 文言にパスと理由が無い: {msg}"
+                    );
+                }
+                Err(other) => panic!("{label}: ArchiveError ではなく {other:?}"),
+                Ok(_) => panic!("{label}: 本文の長さがヘッダーと違うのに Ok で書けてしまった"),
+            }
+        }
     }
 
     /// 選んだ形式は宛先名の拡張子と独立に効く（`CompressibleFileSystem` の契約）。
