@@ -286,9 +286,17 @@ impl EverythingSearchBackend {
 
 impl SearchBackendProvider for EverythingSearchBackend {
     fn supports(&self, base: &VirtualPath, query: &SearchQuery) -> bool {
-        self.toggle.is_enabled()
-            && matches!(base, VirtualPath::Physical(p) if p.is_absolute())
-            && self.index.supports_query(query)
+        let local = matches!(base, VirtualPath::Physical(p) if p.is_absolute());
+        if local && !self.toggle.is_enabled() {
+            // 走査側は何もログを出さないので、「設定で切った」ことはここでしか分からない
+            // （実機検証で「オフにして検索した」と「検索しなかった」が区別できなかった）。
+            log::info!(
+                "search(everything): base={} disabled by settings → recursive walk",
+                base.to_string_lossy()
+            );
+            return false;
+        }
+        local && self.index.supports_query(query)
     }
 
     fn create(
