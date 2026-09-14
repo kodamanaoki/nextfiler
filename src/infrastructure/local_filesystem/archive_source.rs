@@ -19,6 +19,7 @@
 //! 呼び出し側へ持ち帰り、一過性のネットワークエラーは [`is_transient_network_error`] が
 //! 判定して自動的に開き直して再開する。
 
+use crate::domain::error::AppError;
 use std::cell::RefCell;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
@@ -63,6 +64,36 @@ impl SourceFailure {
     pub fn clear(&self) {
         *self.0.borrow_mut() = None;
     }
+}
+
+/// 復号器・パーサーの失敗を、**読み口の記録を先に見てから** `classify` へ回す（#2082 / #2088）。
+///
+/// 読み口が再開を使い切ると、上に乗る復号器（`zip` / `sevenz-rust2` / `cab` / `hadris-iso` /
+/// 各ストリーム復号器）はその I/O 失敗を自分のエラー型に包んで返す。それを文字列に潰して
+/// `ArchiveError` へ落とすと、環境側の失敗が「書庫が壊れている」「パスワードが違う」に化ける。
+/// 読み口が自分の失敗を記録していれば出所は環境側で、原因（`AppError::Io`）をそのまま返す。
+///
+/// 形式ごとの入口（`zip_failure_or_io` / `sevenz_failure_or_io`）はこれへ委譲する。
+/// 分類の合流点を 1 つにしておかないと、形式を足すたびに片方へ規則が残る。
+pub fn failure_or_io<E>(
+    source: &SourceFailure,
+    error: E,
+    classify: impl FnOnce(E) -> AppError,
+) -> AppError {
+    match source.take() {
+        Some(io) => AppError::Io(io),
+        None => classify(error),
+    }
+}
+
+/// 既に `AppError` になっている読み取りの結果（`read_prefix` など）に、
+/// [`failure_or_io`] と同じ規則を掛ける。失敗していて読み口に記録があれば、
+/// 復号器が包み直した失敗ではなく読み口の原因を返す。
+pub fn io_or_recorded<T>(
+    source: &SourceFailure,
+    result: Result<T, AppError>,
+) -> Result<T, AppError> {
+    result.map_err(|error| failure_or_io(source, error, |error| error))
 }
 
 /// 読み口を開き直す手段。本番は [`FileOpener`]（`File::open`）。テストは失敗を差し込む
@@ -259,7 +290,11 @@ pub(crate) mod testing {
     pub(crate) struct Script {
         data: Arc<Vec<u8>>,
         failures: Rc<RefCell<VecDeque<ScheduledFailure>>>,
+        /// 呼び出し回数で予定した失敗（[`FailureScheduler::schedule_read_failure_on_call`]）。
+        call_failures: Rc<RefCell<VecDeque<(usize, i32)>>>,
         pub(crate) opens: Rc<Cell<usize>>,
+        /// `read` の呼び出し回数（開き直しをまたいで数える）。
+        pub(crate) reads: Rc<Cell<usize>>,
         /// 次の `open` を（この回数だけ）os error 59 で失敗させる。
         pub(crate) open_failures: Rc<Cell<u32>>,
     }
@@ -269,7 +304,9 @@ pub(crate) mod testing {
             Self {
                 data: Arc::new(data),
                 failures: Rc::new(RefCell::new(VecDeque::new())),
+                call_failures: Rc::new(RefCell::new(VecDeque::new())),
                 opens: Rc::new(Cell::new(0)),
+                reads: Rc::new(Cell::new(0)),
                 open_failures: Rc::new(Cell::new(0)),
             }
         }
@@ -285,17 +322,23 @@ pub(crate) mod testing {
         /// `Script` を `ArchiveSource` へ渡した**後**からも失敗を予定できる手（PR#2085）。
         /// 「開けた後のエントリ読み取りで落ちる」を作るのに使う。
         pub(crate) fn scheduler(&self) -> FailureScheduler {
-            FailureScheduler(self.failures.clone())
+            FailureScheduler {
+                failures: self.failures.clone(),
+                call_failures: self.call_failures.clone(),
+            }
         }
     }
 
     /// [`Script::scheduler`] が返す、失敗の予定表への複製ハンドル。
     #[derive(Clone)]
-    pub(crate) struct FailureScheduler(Rc<RefCell<VecDeque<ScheduledFailure>>>);
+    pub(crate) struct FailureScheduler {
+        failures: Rc<RefCell<VecDeque<ScheduledFailure>>>,
+        call_failures: Rc<RefCell<VecDeque<(usize, i32)>>>,
+    }
 
     impl FailureScheduler {
         pub(crate) fn schedule_read_failure(&self, at_or_after: u64, code: i32) {
-            self.0.borrow_mut().push_back(ScheduledFailure {
+            self.failures.borrow_mut().push_back(ScheduledFailure {
                 at_or_after,
                 code,
                 for_seek: false,
@@ -303,11 +346,18 @@ pub(crate) mod testing {
         }
 
         pub(crate) fn schedule_seek_failure(&self, at_or_after: u64, code: i32) {
-            self.0.borrow_mut().push_back(ScheduledFailure {
+            self.failures.borrow_mut().push_back(ScheduledFailure {
                 at_or_after,
                 code,
                 for_seek: true,
             });
+        }
+
+        /// 通算 `nth` 回目（1 始まり・[`Script::reads`] と同じ数え方）**以降**の `read` を
+        /// 1 回 `code` で落とす（#2088）。位置では狙えない読み取り——ディレクトリ本体の後に
+        /// 来る子の ICB など、同じ位置へ戻らない飛び飛びの読み取り——を落とすのに使う。
+        pub(crate) fn schedule_read_failure_on_call(&self, nth: usize, code: i32) {
+            self.call_failures.borrow_mut().push_back((nth, code));
         }
     }
 
@@ -315,9 +365,24 @@ pub(crate) mod testing {
         data: Arc<Vec<u8>>,
         pos: u64,
         failures: Rc<RefCell<VecDeque<ScheduledFailure>>>,
+        call_failures: Rc<RefCell<VecDeque<(usize, i32)>>>,
+        reads: Rc<Cell<usize>>,
     }
 
     impl MockSource {
+        /// 今回（`reads` を進めた後）の呼び出し回数に予定された失敗があれば取り出す。
+        fn take_due_call_failure(&mut self) -> Option<i32> {
+            let nth = self.reads.get();
+            let mut failures = self.call_failures.borrow_mut();
+            if let Some(&(due, code)) = failures.front()
+                && due <= nth
+            {
+                failures.pop_front();
+                return Some(code);
+            }
+            None
+        }
+
         fn take_due_failure(&mut self, for_seek: bool) -> Option<i32> {
             let mut failures = self.failures.borrow_mut();
             if let Some(front) = failures.front()
@@ -334,6 +399,10 @@ pub(crate) mod testing {
 
     impl Read for MockSource {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.reads.set(self.reads.get() + 1);
+            if let Some(code) = self.take_due_call_failure() {
+                return Err(io::Error::from_raw_os_error(code));
+            }
             if let Some(code) = self.take_due_failure(false) {
                 return Err(io::Error::from_raw_os_error(code));
             }
@@ -371,6 +440,8 @@ pub(crate) mod testing {
                 data: self.data.clone(),
                 pos: 0,
                 failures: self.failures.clone(),
+                call_failures: self.call_failures.clone(),
+                reads: self.reads.clone(),
             })
         }
     }
@@ -589,6 +660,67 @@ mod tests {
         // 初回 + 落ちた開き直し 3 回。
         assert_eq!(opens.get(), 4);
         assert!(source.failure().take().is_some());
+    }
+
+    /// `schedule_read_failure_on_call` は通算の呼び出し回数で落とす（#2088 の iso / udf の
+    /// テストが使う手）。位置の予定と違い、同じ位置へ戻らない読み取りでも狙える。
+    #[test]
+    fn a_read_failure_scheduled_by_call_count_hits_that_read_and_is_retried() {
+        let data = pseudo_random_bytes(64);
+        let script = Script::new(data.clone());
+        let opens = script.opens.clone();
+        let reads = script.reads.clone();
+        script
+            .scheduler()
+            .schedule_read_failure_on_call(2, ERROR_UNEXP_NET_ERR.0 as i32);
+
+        let mut source =
+            ArchiveSource::with_opener(script, Duration::ZERO, None).expect("open は成功する");
+
+        let mut buf = [0u8; 16];
+        source.read_exact(&mut buf).expect("1 回目は通る");
+        assert_eq!(&buf, &data[..16]);
+        assert_eq!(reads.get(), 1);
+        source.read_exact(&mut buf).expect("2 回目は落ちるが再開して読める");
+        assert_eq!(&buf, &data[16..32], "再開後に同じ位置から続いていない");
+        assert_eq!(opens.get(), 2);
+        assert_eq!(reads.get(), 3, "落ちた 2 回目と再開後の 3 回目を数えていない");
+    }
+
+    /// `failure_or_io` は記録があれば出所を読み口に倒し、無ければ `classify` に委ねる。
+    /// `io_or_recorded` も同じ規則で、成功はそのまま通す。
+    #[test]
+    fn failure_or_io_prefers_the_recorded_source_failure() {
+        let failure = SourceFailure::new();
+        let classified = failure_or_io(&failure, "decoder", |e| {
+            AppError::ArchiveError(e.to_string().into())
+        });
+        assert!(matches!(classified, AppError::ArchiveError(_)));
+
+        failure.record(&io::Error::from_raw_os_error(ERROR_UNEXP_NET_ERR.0 as i32));
+        let recorded = failure_or_io(&failure, "decoder", |e| {
+            AppError::ArchiveError(e.to_string().into())
+        });
+        assert!(
+            matches!(&recorded, AppError::Io(e) if e.raw_os_error() == Some(ERROR_UNEXP_NET_ERR.0 as i32)),
+            "記録があるのに復号器側の分類に落ちた: {recorded:?}"
+        );
+        assert!(failure.take().is_none(), "take で消費されていない");
+
+        failure.record(&io::Error::from_raw_os_error(ERROR_UNEXP_NET_ERR.0 as i32));
+        assert_eq!(io_or_recorded(&failure, Ok(1)).unwrap(), 1);
+        assert!(failure.take().is_some(), "成功で記録を消費してはいけない");
+
+        failure.record(&io::Error::from_raw_os_error(ERROR_UNEXP_NET_ERR.0 as i32));
+        let wrapped = io_or_recorded::<()>(
+            &failure,
+            Err(AppError::Io(io::Error::other("復号器が包み直した失敗"))),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&wrapped, AppError::Io(e) if e.raw_os_error() == Some(ERROR_UNEXP_NET_ERR.0 as i32)),
+            "包み直された失敗のまま返した: {wrapped:?}"
+        );
     }
 
     #[test]
