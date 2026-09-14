@@ -11091,6 +11091,180 @@ mod tests {
             );
         }
     }
+
+    /// 登録フォルダーへの転送を投入した直後の Undo 文脈（`ForwardTransfer`）と、タグ追従の
+    /// 出所キー表を取り出す（#2079 の観測点）。
+    ///
+    /// `src_fs` は項目列が単一 FS なら `Some(その FS)`——「ペインのカレント FS でなく対象由来の
+    /// FS が載ったか」はここで読む。キー表は `(出所 FS, 境界パス)` が鍵なので、投入された項目
+    /// 列の FS とパス形が両方正しいときだけ引ける。
+    fn registered_folder_transfer_outcome(
+        state: &WindowState,
+    ) -> (
+        Option<std::sync::Arc<dyn crate::domain::FileSystem>>,
+        crate::application::tag_follow::TagSourceKeys,
+    ) {
+        use crate::presentation::windows::window_state::undo_controller::JobHistoryContext;
+        let (job, ctx) = state
+            .ui
+            .undo
+            .pending
+            .iter()
+            .next()
+            .expect("転送ジョブが投入され Undo 文脈が登録されること");
+        let JobHistoryContext::ForwardTransfer(pt) = ctx else {
+            panic!("転送は ForwardTransfer 文脈で登録されるべき");
+        };
+        let plan = state
+            .ui
+            .undo
+            .tag_follow
+            .get(job)
+            .cloned()
+            .expect("タグを付けた項目を運ぶので追従の計画が登録される");
+        let crate::application::tag_follow::TagFollowPlan::Transfer { sources, .. } = plan else {
+            panic!("転送の追従計画は Transfer");
+        };
+        (pt.src_fs.clone(), sources)
+    }
+
+    /// 登録フォルダーへの転送は、ツリーにフォーカスがあるとき**ノードの FS** で投入する
+    /// （#2079）。
+    ///
+    /// アクティブペインはローカル `C:\` のまま、ツリーで Google Drive のノードを選んで実行する。
+    /// 以前は FS を無条件にペインのカレントで取っていたので、`src_fs` にローカル FS が載り、
+    /// 裸の ID `abc123` がローカル FS へ相対パスとして渡っていた（#1545 の事故形）。タグ追従の
+    /// 表も同じ `active_fs` を鍵にしていたので、正しい FS で引くと空になる。
+    #[test]
+    fn a_registered_folder_transfer_from_the_tree_uses_the_node_fs() {
+        use crate::domain::file_system::{FileItem, FileType};
+        use crate::presentation::components::specs::TreeViewOperation;
+        use crate::presentation::windows::window_state::pane_test_support::{
+            attach_listing_job_manager, create_test_state_observing_dialogs,
+        };
+        use crate::tests::mocks::{MockFileSystem, MockTreeView};
+        use std::sync::Arc;
+
+        let gd_node = "gdrive://root/abc123";
+        let local = Arc::new(MockFileSystem::new(vec![]));
+        let (mut state, dialogs) = create_test_state_observing_dialogs(local.clone());
+        let gd: Arc<dyn crate::domain::FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        state.services.cloud_fs.set_google_drive(Some(gd.clone()));
+
+        state.ui.layout_state.last_focused_pane = FocusedPane::TreeView;
+        let tv = MockTreeView::new(vec![FileItem::new(
+            "報告書".to_string(),
+            PathBuf::from("abc123"),
+            FileType::Directory,
+            0,
+            None,
+            0,
+        )]);
+        TreeViewOperation::select_node(&tv, 0);
+        state.ui.tree_view_state.view = Some(Box::new(tv));
+        state
+            .ui
+            .tree_view_state
+            .item_map
+            .insert(0, VirtualPath::from_string(gd_node));
+
+        let gd_key = crate::application::navigator::location_identity_key(
+            &VirtualPath::from_string(gd_node),
+        )
+        .expect("Google Drive のノードはキーを導ける");
+        stand_up_tag_store(&mut state, &gd_key);
+        state
+            .services
+            .registered_folder_manager
+            .add(r"D:\dest".to_string());
+        dialogs.push_registered_folder_result((Some(r"D:\dest".to_string()), false));
+        let _rx = attach_listing_job_manager(&mut state);
+
+        with_modal_pump(&mut state, |s, w| {
+            FileOperationController::handle_transfer_to_registered_folder(s, w, true)
+        });
+        assert!(
+            dialogs.error_calls.lock().unwrap().is_empty(),
+            "門番に弾かれず投入されること"
+        );
+
+        let (src_fs, tag_keys) = registered_folder_transfer_outcome(&state);
+        let src_fs = src_fs.expect("単一 FS の項目列なので出所 FS は 1 つに定まる");
+        assert!(
+            Arc::ptr_eq(&src_fs, &gd),
+            "ツリーフォーカス時の出所 FS はノード由来（Google Drive）。ペインのカレントを使うと\
+             裸の ID をローカル FS へ投げる（#1545 / #2079）"
+        );
+        assert!(
+            !is_same_filesystem(src_fs.as_ref(), local.as_ref()),
+            "ペインのローカル FS ではない"
+        );
+        assert_eq!(
+            tag_keys.get(gd.as_ref(), Path::new("abc123")),
+            Some(&gd_key),
+            "タグ追従の表は投入する項目列と同じ (出所 FS, 境界パス) を鍵に組む（#2073）"
+        );
+    }
+
+    /// 登録フォルダーへの転送は、横断集約一覧（`tag://{id}`）の行を**行ごとの実 FS**と
+    /// **境界形パス**で投入する（#2079）。
+    ///
+    /// SFTP の行 `sftp://host-a/home/a.txt` は接続先の FS と `/home/a.txt` で投入されるべき。
+    /// 以前はペインのカレント FS（読み取り専用のセクション疑似 FS）と行の値そのままの
+    /// `sftp://…` で投入していたので、正しい FS と境界パスで表を引くと空になる。
+    #[test]
+    fn a_registered_folder_transfer_from_a_tag_listing_resolves_the_fs_per_row() {
+        use crate::presentation::windows::window_state::pane_test_support::attach_listing_job_manager;
+        use crate::tests::mocks::MockFileSystem;
+        use std::sync::Arc;
+
+        let sftp_row = "sftp://host-a/home/a.txt";
+        let local = Arc::new(MockFileSystem::new(vec![]));
+        let (mut state, dialogs) = cross_fs_source_state_observing_dialogs(
+            local,
+            VirtualPath::from_string("tag://t1"),
+            &[sftp_row],
+            None,
+        );
+        let fs_a: Arc<dyn crate::domain::FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        state.ui.pane_manager.panes[1]
+            .sftp_connections
+            .inject_for_test("host-a", 22, fs_a.clone());
+        let section_fs = state.ui.pane_manager.panes[1].get_current_fs();
+
+        let key_a = VirtualPath::from_string(sftp_row).to_canonical_url();
+        stand_up_tag_store(&mut state, &key_a);
+        state
+            .services
+            .registered_folder_manager
+            .add(r"D:\dest".to_string());
+        dialogs.push_registered_folder_result((Some(r"D:\dest".to_string()), false));
+        let _rx = attach_listing_job_manager(&mut state);
+
+        with_modal_pump(&mut state, |s, w| {
+            FileOperationController::handle_transfer_to_registered_folder(s, w, false)
+        });
+        assert!(
+            dialogs.error_calls.lock().unwrap().is_empty(),
+            "門番に弾かれず投入されること"
+        );
+
+        let (src_fs, tag_keys) = registered_folder_transfer_outcome(&state);
+        let src_fs = src_fs.expect("1 行だけなので出所 FS は 1 つに定まる");
+        assert!(
+            Arc::ptr_eq(&src_fs, &fs_a),
+            "横断集約一覧の行は行ごとに解決した実 FS（SFTP）で投入する"
+        );
+        assert!(
+            !is_same_filesystem(src_fs.as_ref(), section_fs.as_ref()),
+            "ペインのカレント（セクション疑似 FS）ではない"
+        );
+        assert_eq!(
+            tag_keys.get(fs_a.as_ref(), Path::new("/home/a.txt")),
+            Some(&key_a),
+            "パスは境界形（`/home/a.txt`）で、表の鍵もそれに揃う"
+        );
+    }
 }
 
 /// 選択サブフォルダーへの貼り付けの**宛先解決**（#1501）。
