@@ -570,6 +570,9 @@ pub unsafe fn handle(
                     PopupMenuKind::TagQuickAssign => {
                         crate::presentation::windows::window_state::TagController::open_quick_popup(hwnd)
                     }
+                    PopupMenuKind::NavHistory => {
+                        crate::presentation::windows::window_state::history_popup::open(hwnd)
+                    }
                 }
             },
             AppMessage::ShowOpenWithMenu(request) => unsafe {

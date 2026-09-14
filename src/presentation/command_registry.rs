@@ -472,6 +472,10 @@ fn needs_history_back(ctx: &CommandContext) -> bool {
 fn needs_history_forward(ctx: &CommandContext) -> bool {
     ctx.can_go_forward
 }
+/// 戻り先か進み先のどちらかがあるときだけ有効（履歴の一覧, #1389）。
+fn needs_history_any(ctx: &CommandContext) -> bool {
+    ctx.can_go_back || ctx.can_go_forward
+}
 
 // ===== トグル状態の述語（#1266）=====
 //
@@ -642,6 +646,22 @@ pub const COMMANDS: &[Command] = &[
         scope: Scope::Any,
         category: Category::Navigation,
         enabled: needs_history_forward,
+        checked: None,
+    },
+    // ナビゲーション履歴の一覧ポップアップ（#1389）。戻る / 進むと同じくメニューバーには
+    // 載せない。既定キーは `Alt+↓`（TC の `cm_DirectoryHistory` 相当）。
+    Command {
+        id: menu::IDM_NAV_HISTORY_LIST,
+        name: "history-list",
+        name_key: "cmd-nav-history-list",
+        menu_key: None,
+        glyph: Some(glyph::HISTORY),
+        accel_key: Some("accel-nav-history-list"),
+        aliases: &["history", "dir-history"],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::Navigation,
+        enabled: needs_history_any,
         checked: None,
     },
     // 前後の有効ドライブへの巡回（#1491）。メニューバーには載せない（履歴の戻る / 進むと同じく
@@ -4340,6 +4360,31 @@ mod tests {
         };
         assert!(enabled(menu::IDM_NAV_BACK, &no_forward));
         assert!(!enabled(menu::IDM_NAV_FORWARD, &no_forward));
+    }
+
+    /// 履歴の一覧（#1389）は、戻る / 進むのどちらかがあれば有効。両方無いときだけ無効。
+    #[test]
+    fn history_list_needs_history_in_either_direction() {
+        assert!(enabled(menu::IDM_NAV_HISTORY_LIST, &full()));
+
+        let no_back = CommandContext {
+            can_go_back: false,
+            ..full()
+        };
+        assert!(enabled(menu::IDM_NAV_HISTORY_LIST, &no_back));
+
+        let no_forward = CommandContext {
+            can_go_forward: false,
+            ..full()
+        };
+        assert!(enabled(menu::IDM_NAV_HISTORY_LIST, &no_forward));
+
+        let neither = CommandContext {
+            can_go_back: false,
+            can_go_forward: false,
+            ..full()
+        };
+        assert!(!enabled(menu::IDM_NAV_HISTORY_LIST, &neither));
     }
 
     /// 「上へ」（親移動）と履歴の戻るは別コマンドで、有効条件も独立していること（#900）。

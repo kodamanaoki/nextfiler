@@ -255,6 +255,7 @@ toast-mark-pattern-invalid-regex = 正規表現の誤り: {$reason}
 # 「開いたのに何も無い」「上限で切った」を黙らせないためにある。
 breadcrumb-flyout-empty = サブフォルダーはありません
 breadcrumb-flyout-truncated = 他 {$count} 件は表示していません
+nav-history-truncated = 他 {$count} 件は表示していません
 search-result-name = 検索: {$term}
 # タグ集約ビュー（tag://{id}, #1318）のタブ名／パンくず表示。
 tag-view-name = タグ: {$name}
@@ -436,6 +437,7 @@ cmd-connection-manage = 接続の管理
 cmd-nav-up = 上へ
 cmd-nav-back = 戻る
 cmd-nav-forward = 進む
+cmd-nav-history-list = 履歴の一覧
 cmd-nav-prev-drive = 前のドライブへ
 cmd-nav-next-drive = 次のドライブへ
 cmd-edit-select-all = すべて選択
@@ -518,6 +520,7 @@ accel-mark-invert = Shift+Home
 accel-nav-up = Backspace
 accel-nav-back = Alt+←
 accel-nav-forward = Alt+→
+accel-nav-history-list = Alt+↓
 accel-pane-sync-to-other = O
 accel-pane-sync-from-other = Shift+O
 accel-help-shortcuts = F1

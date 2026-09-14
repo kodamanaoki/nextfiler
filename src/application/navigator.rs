@@ -49,6 +49,9 @@ pub enum NavKind {
     Back,
     /// 履歴を一つ進む。成功時に index を確定する。
     Forward,
+    /// 履歴の任意位置（stack の index）へ移動する（#1389）。成功時に index をその位置へ
+    /// 確定する。`Push` ではないので現在位置より先の履歴は切り捨てない。
+    Jump(usize),
     /// 現在パスの再列挙（refresh）。履歴は変更しない。
     Replace,
     /// 新規タブの初回列挙（#2013）。パスの正規化は `Push` と同じで、履歴は
@@ -426,6 +429,29 @@ impl Navigator {
         }
     }
 
+    /// 履歴の任意位置（stack の index）へジャンプする要求を組み立てる。履歴は peek のみで
+    /// index は変えない（#1389）。現在位置と同じ index、または範囲外なら `prepare_refresh`
+    /// へフォールバックする。
+    pub fn prepare_go_history(&mut self, index: usize) -> Result<NavigationRequest, AppError> {
+        let current_index = self.history.as_slice_with_index().1;
+        if index != current_index
+            && let Some(path) = self.history.peek_at(index)
+        {
+            let path = path.clone();
+            let fs = self
+                .router
+                .resolve(&path, &self.current_fs, &self.current_path)?;
+            return Ok(NavigationRequest {
+                path,
+                fs,
+                kind: NavKind::Jump(index),
+                target_name: None,
+                show_hidden: false,
+            });
+        }
+        Ok(self.prepare_refresh())
+    }
+
     /// 現在の fs/path で再列挙する要求を組み立てる（履歴は変更しない）。
     ///
     /// # 未解決のまま持ち越している場所はここで引き直す（#1802）
@@ -551,6 +577,7 @@ impl Navigator {
             NavKind::Push => self.history.push(commit.path),
             NavKind::Back => self.history.commit_back(),
             NavKind::Forward => self.history.commit_forward(),
+            NavKind::Jump(index) => self.history.commit_jump(index),
             NavKind::Replace => {}
             NavKind::Settle => self.history.replace_current(commit.path),
         }
@@ -1015,6 +1042,59 @@ mod tests {
         );
         assert!(!nav.can_go_back());
         assert!(nav.can_go_forward());
+    }
+
+    // ─── 履歴の任意位置へのジャンプ (#1389) ────────────────────────────────
+
+    /// `prepare_go_history` は `Jump` を返し、確定しても `Push` と違って先の履歴を
+    /// 切り捨てない（`can_go_forward` が立ったまま・stack 長も不変）。
+    #[test]
+    fn prepare_go_history_yields_jump_and_commit_keeps_forward_entries() {
+        let fs = Arc::new(MockFileSystem::new(vec![
+            "C:\\a", "C:\\b", "C:\\c", "C:\\d",
+        ]));
+        let mut nav = make_navigator(fs, "C:\\a", vec![]);
+        nav.set_path(VirtualPath::from_physical(PathBuf::from("C:\\b")))
+            .unwrap();
+        nav.set_path(VirtualPath::from_physical(PathBuf::from("C:\\c")))
+            .unwrap();
+        nav.set_path(VirtualPath::from_physical(PathBuf::from("C:\\d")))
+            .unwrap();
+
+        let req = nav.prepare_go_history(0).unwrap();
+        assert_eq!(req.kind, NavKind::Jump(0));
+
+        let prepared = Navigator::list_for_request(&req, None, None).unwrap();
+        nav.begin_navigation(NavCommit {
+            path: prepared.path,
+            fs: prepared.fs,
+            kind: prepared.kind,
+            target_name: prepared.target_name,
+        });
+
+        assert_eq!(
+            nav.get_current_path().as_physical_path().unwrap(),
+            &PathBuf::from("C:\\a")
+        );
+        assert!(!nav.can_go_back());
+        assert!(nav.can_go_forward());
+        assert_eq!(nav.get_history().0.len(), 4);
+    }
+
+    /// 現在位置と同じ index、または範囲外への `prepare_go_history` は `prepare_refresh`
+    /// （`Replace`）へフォールバックする（`prepare_go_back` の `None` 分岐と同じ扱い）。
+    #[test]
+    fn prepare_go_history_to_current_or_out_of_range_falls_back_to_refresh() {
+        let fs = Arc::new(MockFileSystem::new(vec!["C:\\a", "C:\\b"]));
+        let mut nav = make_navigator(fs, "C:\\a", vec![]);
+        nav.set_path(VirtualPath::from_physical(PathBuf::from("C:\\b")))
+            .unwrap();
+
+        let req = nav.prepare_go_history(1).unwrap();
+        assert_eq!(req.kind, NavKind::Replace);
+
+        let req = nav.prepare_go_history(9).unwrap();
+        assert_eq!(req.kind, NavKind::Replace);
     }
 
     // ─── 新規タブの初回列挙 (#2013) ────────────────────────────────────────

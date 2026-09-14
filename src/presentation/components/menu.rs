@@ -534,6 +534,9 @@ define_menu_ids! {
     /// ナビゲーション履歴を一つ進む（#900）。マウスの進むボタン（`XBUTTON2`）とコマンド
     /// パレットから呼ぶ。[`IDM_NAV_BACK`] と対。
     IDM_NAV_FORWARD;
+    /// ナビゲーション履歴の一覧ポップアップ（#1389）。`Alt+↓` とコマンドパレットから開き、
+    /// 選んだ地点へ `NavKind::Jump` で移動する。
+    IDM_NAV_HISTORY_LIST;
 
     /// `Ctrl+←`: 一つ前の有効ドライブのルートへ移動する（#1491、あふw の `Ctrl+←` 相当）。
     /// 対象は [`FileSystem::list_drives`](crate::domain::file_system::FileSystem::list_drives)

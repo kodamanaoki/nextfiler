@@ -40,6 +40,16 @@ dispatch_commands! {
         let active_idx = state.ui.pane_manager.active_pane_index();
         NavigationController::navigate_go_forward(state, window, active_idx);
     }
+    // 履歴の一覧ポップアップ（#1389）。**開くのは投函してから**（#1725）——ここは
+    // `&mut WindowState` を握っている最中で、ポップアップのモーダルループはその借用と重なる。
+    menu::IDM_NAV_HISTORY_LIST => {
+        crate::presentation::windows::main_window::app_message::post_app_message(
+            window,
+            crate::presentation::windows::main_window::app_message::AppMessage::ShowPopupMenu(
+                crate::presentation::windows::main_window::app_message::PopupMenuKind::NavHistory,
+            ),
+        );
+    }
 
     // ===== 前後の有効ドライブへの巡回（#1491）=====
     menu::IDM_NAV_PREV_DRIVE => {

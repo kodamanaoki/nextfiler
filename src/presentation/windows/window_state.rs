@@ -18,6 +18,7 @@ pub mod folder_size_controller;
 pub mod folder_sync_controller;
 pub mod fs_event_stat;
 pub mod fs_invalidation_controller;
+pub mod history_popup;
 pub mod home_controller;
 mod initialization;
 pub mod jump_list_controller;

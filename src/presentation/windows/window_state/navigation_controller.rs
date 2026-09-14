@@ -714,6 +714,23 @@ impl NavigationController {
         NavigationController::dispatch_prepared(state, window, pane_index, result);
     }
 
+    /// 履歴の任意位置へ移動する非同期ナビゲーション（#1389）。列挙成功時のみ history index を
+    /// 確定する。
+    pub fn navigate_go_history(
+        state: &mut WindowState,
+        window: HWND,
+        pane_index: usize,
+        index: usize,
+    ) {
+        let result = {
+            let Some(pane) = state.ui.pane_manager.panes.get_mut(pane_index) else {
+                return;
+            };
+            pane.active_tab_mut().navigator.prepare_go_history(index)
+        };
+        NavigationController::dispatch_prepared(state, window, pane_index, result);
+    }
+
     /// 履歴を一つ進む非同期ナビゲーション。列挙成功時のみ history index を確定する。
     pub fn navigate_go_forward(state: &mut WindowState, window: HWND, pane_index: usize) {
         let result = {
