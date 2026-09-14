@@ -377,6 +377,11 @@ inherent な `impl SyncApplyJob` なので、`impl FileJob` のブロックだ�
 **解消のしかた**: 排他を `modal_gate`（`Mutex<()>`）へ移し、`tests/job_ui_modal_premise_test.rs` は
 `ctx.ui` を叩く型の集合だけを固定する形にした（`lane()` 未実装の主張は退役）。
 
+**その後の追加**: #1342 の `CreateLinksJob`（リンク作成。宛先の同名衝突をコピーと同じ
+`ConflictResolver` で捌く）が 5 つ目の `ctx.ui` 利用者になった。門は 1 インスタンスに 1 つで
+全経路を覆うので、型が増えても排他の根拠は変わらない——変わるのは固定している集合だけで、
+`Win32JobUiDelegate` の module doc とこの節、検査の `DOCUMENTED_USERS` を同時に揃える。
+
 ### 自動判定はしない
 
 DOpus が直列化する理由はヘッドシーク競合、つまり **HDD を前提にしている**。SSD / NVMe では

@@ -222,6 +222,8 @@ fn every_job_submission_path_sets_an_operation_label() {
         (OPERATIONS, "open_split_dialog"),
         (OPERATIONS, "open_join_dialog"),
         (OPERATIONS, "handle_restore_all_items"),
+        // リンク作成（#1342）。宛先入力ダイアログの配送先が投入する。
+        (OPERATIONS, "open_create_links"),
         (FILE_OPS_PROPERTIES, "open_attribute_change"),
         (FILE_OPS_PROPERTIES, "submit_timestamp_change"),
         (FILE_VERIFY, "start"),
