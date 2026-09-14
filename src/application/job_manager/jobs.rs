@@ -2,15 +2,21 @@ use super::file_op;
 use crate::application::file_hash::{FileHashEntry, HashAlgorithm, HashTarget, hash_stream};
 use crate::application::file_signature::SignatureVerifier;
 use crate::application::folder_size::{FolderSizeEntry, FolderSizeTarget, FolderSizeTotals};
-use crate::application::unique_name::{name_exists, resolve_duplicate_names, resolve_unique_name};
+use crate::application::unique_name::{
+    name_exists, resolve_duplicate_name, resolve_duplicate_names, resolve_unique_name,
+};
 use crate::domain::FileSystem;
 use crate::domain::archive_format::CompressOptions;
 use crate::domain::error::AppError;
 use crate::domain::file_system::{
-    ByteProgressScope, FileTimestamps, ProgressInfo, ResourceKey, TransferSource,
+    ByteProgressScope, EmptyDirRemoval, FileTimestamps, ProgressInfo, ResourceKey, TransferSource,
     is_same_filesystem, resource_key_of,
 };
-use crate::domain::job_ui::{ConflictResolver, JobUiDelegate};
+use crate::domain::job_ui::{
+    ConflictInfo, ConflictResolution, ConflictResolver, ConflictSide, JobUiDelegate,
+    UnattendedPolicy,
+};
+use crate::domain::timestamp_tolerance::TimestampTolerance;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -713,6 +719,13 @@ fn unsupported_extract_err() -> AppError {
     ))
 }
 
+fn unsupported_link_err() -> AppError {
+    AppError::Io(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "File system does not support link creation",
+    ))
+}
+
 pub struct CreateDirJob {
     /// 作成先の**親**（FS 境界パス）。名前と連結せずに持つ（#1855）——フラット id 系では
     /// 連結した綴りから親 id を割り戻せない（Drive は名前に `/` `\` を許す）。
@@ -816,6 +829,164 @@ impl FileJob for CreateShortcutsJob {
             crate::infrastructure::shortcut::create_shortcut(target, lnk)?;
         }
         Ok(())
+    }
+}
+
+/// リンク（シンボリックリンク / ハードリンク / ジャンクション）を作るジョブ（#1342）。
+///
+/// 実績は**成否に関わらず**書く（`run_job` が `execute` の戻り値に関わらず
+/// `ctx.transfer_undo` を取り出す契約に乗る。理由は [`BatchRenameJob`] と同じ——途中失敗でも
+/// そこまでに作ったリンクは実在するので、Undo 基盤に渡さないと取り消せなくなる）。
+///
+/// Overwrite は既存がファイル・リンク（reparse point）・空フォルダーのときだけ置き換え、中身のある
+/// フォルダーは失敗させる（木を消さない）。
+pub struct CreateLinksJob {
+    pub items: Vec<TransferSource>,
+    pub dest_dir: PathBuf,
+    pub dest_fs: Arc<dyn FileSystem>,
+    pub mode: crate::domain::link::LinkMode,
+    pub unattended: Option<UnattendedPolicy>,
+    pub timestamp_tolerance: TimestampTolerance,
+}
+
+impl FileJob for CreateLinksJob {
+    fn op_type(&self) -> usize {
+        file_op::CREATE_LINKS
+    }
+
+    fn execute(&self, ctx: &JobContext) -> Result<(), AppError> {
+        let Some(w) = self.dest_fs.as_writable() else {
+            return Err(unsupported_write_err());
+        };
+        if !w.supports_link_creation() {
+            return Err(unsupported_link_err());
+        }
+
+        let mut conflict = ConflictResolver::for_policy(
+            ctx.ui,
+            self.items.len() > 1,
+            self.unattended,
+            self.timestamp_tolerance,
+        );
+
+        let total = self.items.len();
+        let mut created: Vec<(PathBuf, PathBuf)> = Vec::new();
+        let mut overwrote = false;
+        let mut error = None;
+
+        for (i, item) in self.items.iter().enumerate() {
+            if ctx
+                .cancellation_token
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                error = Some(AppError::OperationCancelled);
+                break;
+            }
+            report_named_item_progress(ctx, total, i, item.name.clone());
+
+            let dest_name: &str = item.dest_name.as_deref().unwrap_or(&item.name);
+
+            let source_item = match item.fs.get_item(&item.path) {
+                Ok(fi) => fi,
+                Err(e) => {
+                    error = Some(e);
+                    break;
+                }
+            };
+            let is_dir = source_item.is_dir();
+
+            let link_name = if name_exists(self.dest_fs.as_ref(), &self.dest_dir, dest_name) {
+                let existing =
+                    crate::domain::fs_boundary_path::join_child(&self.dest_dir, dest_name);
+                let dest_item = self.dest_fs.get_item(&existing).ok();
+                let info = if conflict.needs_conflict_info() {
+                    let source = ConflictSide::of(&source_item);
+                    let dest = dest_item.as_ref().map(ConflictSide::of).unwrap_or_default();
+                    let info = ConflictInfo::new(dest_name, source, dest);
+                    match &dest_item {
+                        Some(fi) => info.with_dest_name(fi.name.clone()),
+                        None => info,
+                    }
+                } else {
+                    ConflictInfo::named(dest_name)
+                };
+                match conflict.resolve(&info) {
+                    ConflictResolution::Overwrite => {
+                        // 既存を消してから置く。**中身のあるフォルダーは消さない**——実フォルダー
+                        // は `remove_empty_dir`（空でなければ失敗）へ、それ以外（ファイル・
+                        // ファイルリンク・ジャンクション / フォルダーへのシンボリックリンク）は
+                        // 恒久削除へ。reparse point をこちらへ回すのは、`remove_empty_dir` が
+                        // #1402 の安全弁で reparse point を拒むから——恒久削除はリンク自体だけを
+                        // 消す（`reparse_point_tests`）ので、既存のリンクを別のリンクへ置き換える
+                        // 経路が通る。
+                        let existing_is_plain_dir = dest_item
+                            .as_ref()
+                            .is_some_and(|fi| fi.is_dir() && !fi.is_reparse_point());
+                        let remove_result = if existing_is_plain_dir {
+                            match w.remove_empty_dir(&existing) {
+                                Ok(EmptyDirRemoval::Removed) => Ok(()),
+                                Ok(EmptyDirRemoval::Unsupported) => {
+                                    Err(AppError::Io(std::io::Error::new(
+                                        std::io::ErrorKind::Unsupported,
+                                        "File system cannot replace a directory with a link",
+                                    )))
+                                }
+                                Err(e) => Err(e),
+                            }
+                        } else {
+                            w.delete_items_permanently(&[existing.clone()], None, None, None, None)
+                        };
+                        match remove_result {
+                            Ok(()) => {
+                                overwrote = true;
+                                dest_name.to_string()
+                            }
+                            Err(e) => {
+                                error = Some(e);
+                                break;
+                            }
+                        }
+                    }
+                    ConflictResolution::KeepBoth => resolve_duplicate_name(dest_name, |n| {
+                        name_exists(self.dest_fs.as_ref(), &self.dest_dir, n)
+                    }),
+                    ConflictResolution::Skip => continue,
+                    ConflictResolution::Cancel => {
+                        error = Some(AppError::OperationCancelled);
+                        break;
+                    }
+                }
+            } else {
+                dest_name.to_string()
+            };
+
+            let kind = self.mode.kind_for(is_dir);
+            match w.create_link(&self.dest_dir, &link_name, &item.path, kind) {
+                Ok(link) => created.push((item.path.clone(), link)),
+                Err(e) => {
+                    error = Some(e);
+                    break;
+                }
+            }
+        }
+
+        *ctx.transfer_undo.borrow_mut() = Some(TransferUndoInfo {
+            items: created,
+            clean: error.is_none() && !overwrote,
+            overwrote,
+            move_source_retained: false,
+            changed_any: false,
+            deleted_paths: Vec::new(),
+            deleted_src_fs: Vec::new(),
+            acl_snapshots: Vec::new(),
+            descended_placements: std::collections::HashMap::new(),
+            item_src_fs: Vec::new(),
+        });
+
+        match error {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 }
 

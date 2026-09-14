@@ -22,12 +22,12 @@ mod scheduler;
 mod transfer_timestamps;
 pub use jobs::{
     ApplyViewPropsJob, BatchRenameJob, ChangeAttributesJob, CompressJob, CopyJob, CreateDirJob,
-    CreateFileJob, CreateFromTemplateJob, CreateShortcutsJob, DeleteJob, DuplicateJob,
-    DuplicateNameResolveJob, DuplicateNameResolveRequest, DuplicateScanJob, ExtractJob,
-    FileHashJob, FileJob, FolderSizeJob, JobContext, JobLane, JoinFilesJob, ListDirectoryJob,
-    MoveJob, PreviewJob, RenameJob, RestoreAllItemsJob, RestoreItemsJob, RoleResolveJob,
-    ShortcutResolveJob, ShortcutResolveRequest, SortJob, SplitFileJob, SyncApplyJob, SyncScanJob,
-    TreeExpansionJob, TreeExpansionProducer, UpdateTimestampsJob,
+    CreateFileJob, CreateFromTemplateJob, CreateLinksJob, CreateShortcutsJob, DeleteJob,
+    DuplicateJob, DuplicateNameResolveJob, DuplicateNameResolveRequest, DuplicateScanJob,
+    ExtractJob, FileHashJob, FileJob, FolderSizeJob, JobContext, JobLane, JoinFilesJob,
+    ListDirectoryJob, MoveJob, PreviewJob, RenameJob, RestoreAllItemsJob, RestoreItemsJob,
+    RoleResolveJob, ShortcutResolveJob, ShortcutResolveRequest, SortJob, SplitFileJob,
+    SyncApplyJob, SyncScanJob, TreeExpansionJob, TreeExpansionProducer, UpdateTimestampsJob,
 };
 
 /// ウィンドウハンドルの application 境界表現。presentation 層の `HWND`（windows crate 型）を
@@ -188,6 +188,9 @@ pub mod file_op {
         /// 受信側が進捗ダイアログを閉じた後に出す。**削除はこのジョブではなく**、結果ダイアログで
         /// 選ばれた対象に対して別途 `DELETE` を投入する（そちらは当然再列挙する）。
         FIND_DUPLICATES => GenericNoRefresh;
+        /// リンク（シンボリックリンク / ハードリンク / ジャンクション）の作成ジョブ（#1342）。
+        /// 実際に作ったリンクは `TransferUndoInfo` で UI へ返し、そこで Undo レコードが確定する。
+        CREATE_LINKS => Generic;
     }
 }
 
@@ -1108,6 +1111,31 @@ impl JobManager {
             return None;
         }
         Some(self.submit(Box::new(CreateShortcutsJob { items })))
+    }
+
+    /// リンク作成ジョブを投入する（#1342）。`items` は `(出所パス, 表示名, 出所 FS)`、`dest_name` が
+    /// `Some` ならその名前で置く（Redo が記録した名前を再現するのに使う）。宛先の同名衝突は
+    /// ジョブ内の `ConflictResolver` が捌く。空なら投入しない。
+    pub fn request_create_links(
+        &self,
+        items: Vec<TransferSource>,
+        dest_dir: PathBuf,
+        dest_fs: Arc<dyn FileSystem>,
+        mode: crate::domain::link::LinkMode,
+        unattended: Option<crate::domain::job_ui::UnattendedPolicy>,
+        timestamp_tolerance: crate::domain::timestamp_tolerance::TimestampTolerance,
+    ) -> Option<JobId> {
+        if items.is_empty() {
+            return None;
+        }
+        Some(self.submit(Box::new(CreateLinksJob {
+            items,
+            dest_dir,
+            dest_fs,
+            mode,
+            unattended,
+            timestamp_tolerance,
+        })))
     }
 
     pub fn request_rename(

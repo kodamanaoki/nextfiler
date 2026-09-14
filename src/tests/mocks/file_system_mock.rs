@@ -188,6 +188,8 @@ pub struct MockFileSystem {
     /// 合成パス（`join_child`）では表せない「FS が実際に作った器」を戻り値がそのまま運ぶ形を
     /// 測るためのレバー。ジョブ層が `exists` の前後比較でなく戻り値をそのまま使うことを縛る。
     pub cancel_inside_duplicate_leaving_partial: Arc<Mutex<bool>>,
+    /// `supports_link_creation()` の戻り値（#1342）。既定は `true`。
+    pub link_creation_supported: Arc<Mutex<bool>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -209,6 +211,10 @@ pub enum CallLog {
     CopyItems(Vec<PathBuf>, PathBuf),
     MoveItems(Vec<PathBuf>, PathBuf),
     DuplicateItem(PathBuf, String),
+    /// `WritableFileSystem::create_link`（#1342）。`(宛先ディレクトリ, 名前, リンク先, 種別)`。
+    /// **種別まで記録する**のは、`LinkMode` → `LinkKind` の落とし方がジョブを通って FS まで
+    /// 届いたことをテストで突き合わせるため。
+    CreateLink(PathBuf, String, PathBuf, crate::domain::link::LinkKind),
     UpdateTimestamps(PathBuf),
     /// 圧縮要求（元パス群, 宛先, 形式, パスワード, 圧縮レベル）。**形式・鍵・レベルまで
     /// 記録する**のは、UI で選んだ指定がジョブを通って FS まで届いたことをテストで
@@ -359,6 +365,7 @@ impl MockFileSystem {
             nonempty_dirs: Arc::new(Mutex::new(Vec::new())),
             raise_cancel_on_duplicate: Arc::new(Mutex::new(false)),
             cancel_inside_duplicate_leaving_partial: Arc::new(Mutex::new(false)),
+            link_creation_supported: Arc::new(Mutex::new(true)),
         }
     }
 
@@ -1437,6 +1444,31 @@ impl WritableFileSystem for MockFileSystem {
             )),
             Ok(()),
         )
+    }
+
+    fn supports_link_creation(&self) -> bool {
+        *self.link_creation_supported.lock().unwrap()
+    }
+
+    fn create_link(
+        &self,
+        dest_dir: &Path,
+        name: &str,
+        target: &Path,
+        kind: crate::domain::link::LinkKind,
+    ) -> Result<PathBuf, AppError> {
+        self.calls.lock().unwrap().push(CallLog::CreateLink(
+            dest_dir.to_path_buf(),
+            name.to_string(),
+            target.to_path_buf(),
+            kind,
+        ));
+
+        if let Some(err) = self.errors.lock().unwrap().get(target) {
+            return Err(AppError::Unknown(err.clone().into()));
+        }
+
+        Ok(crate::domain::fs_boundary_path::join_child(dest_dir, name))
     }
 
     fn update_timestamps(
