@@ -101,7 +101,10 @@ impl MainWindow {
                         None,
                         windows::Win32::UI::WindowsAndMessaging::IDC_ARROW,
                     )
-                    .unwrap_or_default(),
+                    .unwrap_or_else(|e| {
+                        log::warn!("LoadCursorW(IDC_ARROW) failed: {e:?}");
+                        Default::default()
+                    }),
                     ..Default::default()
                 };
                 if RegisterClassW(&wnd_class) == 0 {
@@ -127,9 +130,10 @@ impl MainWindow {
                 open,
             ));
 
-            // 置く場所。config 由来はワークスペース座標（`placement` の「座標系」節）なので
-            // `CreateWindowExW` にはそのまま渡さず、下の `restore_saved_placement` で
-            // `SetWindowPlacement` に任せる。カスケードはスクリーン座標なのでそのまま渡す。
+            // 置く場所。config 由来もカスケード（元の窓の `rcNormalPosition` から）も
+            // **ワークスペース座標**（`placement` の「座標系」節）なので、`CreateWindowExW`
+            // にはそのまま渡さず、下の `restore_saved_placement` で `SetWindowPlacement` に
+            // 任せる。元の窓の矩形が取れない（壊れた窓）ときは config の位置へ倒す。
             let (x, y, width, height, maximize) = match placement {
                 Placement::FromConfig => (
                     config.window.x,
@@ -138,10 +142,16 @@ impl MainWindow {
                     config.window.height,
                     config.window.is_maximized,
                 ),
-                Placement::CascadeFrom(source) => {
-                    let (x, y, w, h) = placement::cascade_from(source);
-                    (x, y, w, h, false)
-                }
+                Placement::CascadeFrom(source) => match placement::cascade_from(source) {
+                    Some((x, y, w, h)) => (x, y, w, h, false),
+                    None => (
+                        config.window.x,
+                        config.window.y,
+                        config.window.width,
+                        config.window.height,
+                        false,
+                    ),
+                },
             };
 
             let title_wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
@@ -170,9 +180,7 @@ impl MainWindow {
             // 保存値が `GetWindowPlacement` 由来のワークスペース座標だから（`placement` の
             // 「座標系」節）。上の `CreateWindowExW` へ渡した座標は、この直後に上書きされる
             // 初期値にすぎない。
-            if placement == Placement::FromConfig {
-                placement::restore_saved_placement(handle, x, y, width, height);
-            }
+            placement::restore_saved_placement(handle, x, y, width, height);
             // 前回終了時のモニターが外れている（外部ディスプレイを抜いた等）と、復元した窓は
             // 見えない場所で生き続けて操作できなくなる。判定は `GetWindowRect` の
             // スクリーン座標に対して行うので、設定ファイルの座標系に依存しない。

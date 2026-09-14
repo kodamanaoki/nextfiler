@@ -747,7 +747,7 @@ fn setup_shared() -> (
         let _ = nextfiler::infrastructure::i18n::init(Some("ja".to_string()));
     });
     let config = AppConfig::default();
-    let fs = Arc::new(MockFileSystem::new(vec!["C:\test"]));
+    let fs = Arc::new(MockFileSystem::new(vec!["C:\\test"]));
     let temp_config = TempConfig::new();
     let shared = Arc::new(
         nextfiler::presentation::windows::shared_services::SharedServices::new(
@@ -843,7 +843,7 @@ fn window_open_tabs_seeds_left_pane_with_given_paths() {
     let (shared, config, _temp_config) = setup_shared();
     let tabs = StartupTabs {
         tabs: vec![
-            VirtualPath::from_physical(PathBuf::from("C:\test")),
+            VirtualPath::from_physical(PathBuf::from("C:\\test")),
             VirtualPath::from_physical(PathBuf::from("C:\\")),
         ],
         active_index: 1,
@@ -857,7 +857,7 @@ fn window_open_tabs_seeds_left_pane_with_given_paths() {
         .iter()
         .map(|t| t.navigator.get_current_path().address_bar_path())
         .collect();
-    assert_eq!(paths, vec!["C:\test".to_string(), "C:\\".to_string()]);
+    assert_eq!(paths, vec!["C:\\test".to_string(), "C:\\".to_string()]);
     assert_eq!(pane.active_tab_index(), 1);
     // 右ペインは config（既定は単一ペイン）に従う。
     assert_eq!(state.ui.pane_manager.panes.len(), 1);

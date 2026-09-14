@@ -295,24 +295,17 @@ pub fn cascaded(source: &RECT) -> RECT {
     }
 }
 
-/// 新しい窓を `source` からカスケードで置くときの `(x, y, width, height)`（スクリーン座標）。
+/// 新しい窓を `source` からカスケードで置くときの `(x, y, width, height)`。
 ///
-/// `source` が最大化中なら復元時の矩形（`rcNormalPosition` はワークスペース座標だが、
-/// ずらし幅の基準にする分には差し支えない）を、取れなければ `GetWindowRect` を使う。
-/// どちらも取れない（壊れた窓など）なら `CW_USEDEFAULT`。
-pub fn cascade_from(source: HWND) -> (i32, i32, i32, i32) {
-    use windows::Win32::UI::WindowsAndMessaging::CW_USEDEFAULT;
-    let base = match window_placement(source) {
-        Some(p) if p.showCmd == SW_SHOWMAXIMIZED.0 as u32 => Some(p.rcNormalPosition),
-        _ => window_rect(source),
-    };
-    match base {
-        Some(rect) => {
-            let r = cascaded(&rect);
-            (r.left, r.top, width_of(&r), height_of(&r))
-        }
-        None => (CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT),
-    }
+/// **ワークスペース座標**（`GetWindowPlacement` の `rcNormalPosition`）で返す。使う側は
+/// 保存値と同じく [`restore_saved_placement`]（`SetWindowPlacement`）へ渡すこと——
+/// `CreateWindowExW` / `SetWindowPos` にそのまま渡すと、タスクバーを上端／左端に置いた
+/// 環境でその厚みぶんずれる（モジュール冒頭の「座標系」節）。`rcNormalPosition` を採るのは
+/// 元の窓が最大化中でも「復元したときの大きさ」で建てるため。矩形が取れない（壊れた窓）
+/// なら `None`。
+pub fn cascade_from(source: HWND) -> Option<(i32, i32, i32, i32)> {
+    let r = cascaded(&window_placement(source)?.rcNormalPosition);
+    Some((r.left, r.top, width_of(&r), height_of(&r)))
 }
 
 /// 主モニターの作業領域中央へ移動する（`center-window` コマンド）。

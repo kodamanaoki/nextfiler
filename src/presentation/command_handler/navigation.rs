@@ -41,7 +41,12 @@ dispatch_commands! {
     // `WM_DESTROY` がこの状態を `Box::from_raw` で落とす（他の窓へも同じ形で届く）。
     // 台帳が空（テスト）なら何もしない。
     menu::IDM_FILE_EXIT => {
-        for hwnd in crate::presentation::windows::window_registry::all() {
+        // 台帳に自分が載っていなくても（載る経路が将来壊れても）少なくとも自分は閉じる。
+        let mut targets = crate::presentation::windows::window_registry::all();
+        if !window.0.is_null() && !targets.contains(&window) {
+            targets.push(window);
+        }
+        for hwnd in targets {
             unsafe {
                 let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
                     Some(hwnd),
