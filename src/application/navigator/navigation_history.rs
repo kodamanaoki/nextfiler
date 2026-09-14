@@ -76,6 +76,12 @@ impl NavigationHistory {
         }
     }
 
+    /// 任意位置のパスを返すが index は変更しない（非同期ナビゲーションの先読み用）。
+    /// 列挙が成功してから `commit_jump` で index を確定する。
+    pub fn peek_at(&self, index: usize) -> Option<&VirtualPath> {
+        self.stack.get(index)
+    }
+
     /// `peek_back` で先読みした移動を確定する（index を一つ戻す）。
     pub fn commit_back(&mut self) {
         if self.index > 0 {
@@ -87,6 +93,15 @@ impl NavigationHistory {
     pub fn commit_forward(&mut self) {
         if self.index < self.stack.len() - 1 {
             self.index += 1;
+        }
+    }
+
+    /// `peek_at` で先読みした移動を確定する（index をその位置へ移す）。
+    /// 範囲外なら何もしない——先読みから確定までの間に `push` で `stack` が
+    /// truncate されている可能性があるため（`commit_back` の `if self.index > 0` と同じ防御）。
+    pub fn commit_jump(&mut self, index: usize) {
+        if index < self.stack.len() {
+            self.index = index;
         }
     }
 
@@ -281,6 +296,38 @@ mod tests {
         // 先頭で commit_back しても動かない。
         history.commit_back();
         assert_eq!(history.current(), &vp("a"));
+    }
+
+    #[test]
+    fn peek_at_does_not_move_the_index() {
+        let mut history = NavigationHistory::new(vp("a"));
+        history.push(vp("b"));
+        history.push(vp("c"));
+
+        assert_eq!(history.peek_at(0), Some(&vp("a")));
+        assert_eq!(history.peek_at(3), None);
+        // peek_at は index を変えない。
+        assert_eq!(history.current(), &vp("c"));
+        let (_, index) = history.as_slice_with_index();
+        assert_eq!(index, 2);
+    }
+
+    #[test]
+    fn commit_jump_ignores_out_of_range_index() {
+        let mut history = NavigationHistory::new(vp("a"));
+        history.push(vp("b"));
+        history.push(vp("c"));
+
+        history.commit_jump(0);
+        assert_eq!(history.current(), &vp("a"));
+        let (_, index) = history.as_slice_with_index();
+        assert_eq!(index, 0);
+        assert!(history.can_forward());
+
+        // 範囲外は無視され、index は動かない。
+        history.commit_jump(5);
+        let (_, index) = history.as_slice_with_index();
+        assert_eq!(index, 0);
     }
 
     #[test]

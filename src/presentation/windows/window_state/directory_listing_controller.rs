@@ -1822,7 +1822,12 @@ impl DirectoryListingController {
         // ツリーに手を置いたまま」を守っている。ここで一覧へ寄せると列挙完了の瞬間にそれが
         // 壊れる。`Replace` と同じく、タブ切替の各経路が「完了時にも focus を置かない」前提で
         // 組まれている（`tab_ops::close_tabs` / `PaneLifecycleController::close_tab`）。
-        if is_active_pane && matches!(kind, NavKind::Push | NavKind::Back | NavKind::Forward) {
+        if is_active_pane
+            && matches!(
+                kind,
+                NavKind::Push | NavKind::Back | NavKind::Forward | NavKind::Jump(_)
+            )
+        {
             // ツリー操作由来のナビゲーション（直前にツリーがフォーカスを持っていた）では、
             // フォーカスをツリーに残してカーソル上下移動を継続できるようにする。それ以外
             // （リストのダブルクリック・アドレスバー・Back/Forward 等）は従来どおりリストへ。
