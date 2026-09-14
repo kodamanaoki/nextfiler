@@ -576,6 +576,14 @@ pub enum AppError {
     #[error("Shortcut target not found: {0}")]
     ShortcutTargetNotFound(String),
 
+    /// シンボリックリンクの作成に必要な特権が無い（#1342。os error 1314 = ERROR_PRIVILEGE_NOT_HELD）。
+    /// 開発者モードを有効にするか管理者で起動すれば作れる。操作をブロックしないのでトースト。
+    #[error("Creating a symbolic link requires developer mode or elevation")]
+    LinkPrivilegeRequired,
+    /// ハードリンクの出所と宛先が別ボリューム（#1342。os error 17 = ERROR_NOT_SAME_DEVICE）。
+    #[error("Hard links can only be created within the same volume")]
+    HardLinkAcrossVolumes,
+
     #[error("SMB connection error: {message}")]
     SmbConnectionError {
         message: ErrorDetail,
@@ -716,6 +724,8 @@ impl AppError {
             AppError::ExternalOpenUnavailable => "error-external-open-unavailable",
             AppError::EditActionUnavailable => "error-edit-action-unavailable",
             AppError::ShortcutTargetNotFound(_) => "error-shortcut-target-not-found",
+            AppError::LinkPrivilegeRequired => "error-link-privilege-required",
+            AppError::HardLinkAcrossVolumes => "error-hardlink-across-volumes",
             AppError::SmbConnectionError { .. } => "error-smb-connection",
             AppError::SmbAuthError { .. } => "error-smb-auth",
             AppError::SmbTimeout { .. } => "error-smb-timeout",
@@ -807,6 +817,8 @@ impl AppError {
             AppError::ExternalOpenUnavailable => vec![],
             AppError::EditActionUnavailable => vec![],
             AppError::ShortcutTargetNotFound(path) => vec![("path", path.clone().into())],
+            AppError::LinkPrivilegeRequired => vec![],
+            AppError::HardLinkAcrossVolumes => vec![],
             AppError::SmbConnectionError { message, .. } => vec![("message", message.clone())],
             AppError::SmbAuthError { server } => vec![("server", server.clone().into())],
             AppError::SmbTimeout { server } => vec![("server", server.clone().into())],
@@ -838,6 +850,8 @@ impl AppError {
             | AppError::ExternalOpenUnavailable
             | AppError::EditActionUnavailable
             | AppError::ShortcutTargetNotFound(_)
+            | AppError::LinkPrivilegeRequired
+            | AppError::HardLinkAcrossVolumes
             | AppError::SplitTooManyParts(_)
             | AppError::SplitPartsMissing(_)
             // 無効化済み FS への操作は、利用者が自分で切断・削除した結果なので確認を求めない
@@ -930,6 +944,19 @@ mod tests {
         // モーダルにすると、削除済み項目が並ぶ一覧で Enter を押すたびに OK を押す羽目になる。
         assert_eq!(
             AppError::RecycleBinItemNotOpenable.severity(),
+            ErrorSeverity::Recoverable
+        );
+    }
+
+    /// リンク作成の失敗は操作をブロックしないのでトースト（#1342）。
+    #[test]
+    fn severity_classifies_link_failures_as_recoverable() {
+        assert_eq!(
+            AppError::LinkPrivilegeRequired.severity(),
+            ErrorSeverity::Recoverable
+        );
+        assert_eq!(
+            AppError::HardLinkAcrossVolumes.severity(),
             ErrorSeverity::Recoverable
         );
     }

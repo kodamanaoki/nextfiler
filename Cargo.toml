@@ -53,6 +53,8 @@ windows = { version = "0.62.2", features = [
     # 解決する探索路の先頭に置く（`process_launch::resolve_program`、#1360）。
     "Win32_System_SystemInformation",
     "Win32_System_Diagnostics_Debug",
+    # ジャンクション作成の FSCTL_SET_REPARSE_POINT（#1342）
+    "Win32_System_Ioctl",
     "Win32_System_IO",
     "Win32_System_Pipes",
     "Win32_System_Threading",
