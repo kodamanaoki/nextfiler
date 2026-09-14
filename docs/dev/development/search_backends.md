@@ -520,7 +520,7 @@ SDK の DLL（`Everything64.dll`）は Everything 本体に同梱されておら
 `[search] everything`（`SearchConfig::is_everything_enabled`、未設定は有効）で切り替える。
 共有スイッチは `SearchIndexToggle`（`Arc<AtomicBool>` のハンドル）で、
 `CloudFileSystems::everything_search()` / `set_everything_search_enabled()` 経由で持ち回る。
-書き手は起動時（`window_state/initialization.rs`）と設定適用時
+書き手は起動時（`shared_services.rs` の `SharedServices::new`。#798 以降、複数の窓が同じ保管庫を共有する）と設定適用時
 （`main_window/app_messages.rs` の `on_settings_changed`）の 2 か所——`ExportFormatCell`
 （Google ネイティブ形式の書き出し形式）と同じ形で、スイッチの中身を入れ替えるだけなので
 タブごとのレジストリを組み直す必要はない。設定ダイアログは「一般 > 検索」
