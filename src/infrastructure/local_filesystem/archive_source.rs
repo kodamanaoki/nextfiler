@@ -275,7 +275,27 @@ pub(crate) mod testing {
         }
 
         pub(crate) fn schedule_read_failure(&self, at_or_after: u64, code: i32) {
-            self.failures.borrow_mut().push_back(ScheduledFailure {
+            self.scheduler().schedule_read_failure(at_or_after, code);
+        }
+
+        pub(crate) fn schedule_seek_failure(&self, at_or_after: u64, code: i32) {
+            self.scheduler().schedule_seek_failure(at_or_after, code);
+        }
+
+        /// `Script` を `ArchiveSource` へ渡した**後**からも失敗を予定できる手（PR#2085）。
+        /// 「開けた後のエントリ読み取りで落ちる」を作るのに使う。
+        pub(crate) fn scheduler(&self) -> FailureScheduler {
+            FailureScheduler(self.failures.clone())
+        }
+    }
+
+    /// [`Script::scheduler`] が返す、失敗の予定表への複製ハンドル。
+    #[derive(Clone)]
+    pub(crate) struct FailureScheduler(Rc<RefCell<VecDeque<ScheduledFailure>>>);
+
+    impl FailureScheduler {
+        pub(crate) fn schedule_read_failure(&self, at_or_after: u64, code: i32) {
+            self.0.borrow_mut().push_back(ScheduledFailure {
                 at_or_after,
                 code,
                 for_seek: false,
@@ -283,7 +303,7 @@ pub(crate) mod testing {
         }
 
         pub(crate) fn schedule_seek_failure(&self, at_or_after: u64, code: i32) {
-            self.failures.borrow_mut().push_back(ScheduledFailure {
+            self.0.borrow_mut().push_back(ScheduledFailure {
                 at_or_after,
                 code,
                 for_seek: true,

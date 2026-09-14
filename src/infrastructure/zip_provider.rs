@@ -8,6 +8,7 @@ use crate::infrastructure::local_filesystem::archive_source::{
 };
 use crate::infrastructure::zip_utils;
 use std::collections::HashMap;
+use std::io::{Read, Seek};
 use std::path::Path;
 use std::sync::Arc;
 use zip::read::ZipArchive;
@@ -15,30 +16,110 @@ use zip::read::ZipArchive;
 /// `archive_path` を [`ArchiveSource`] 経由で開く（#2082）。NAS 上の一過性ネットワークエラーは
 /// `ArchiveSource` が自動的に開き直して再開する（展開側 [`crate::infrastructure::local_filesystem::archive`]
 /// と共有する読み口）。
-fn open_archive(archive_path: &Path) -> Result<ZipArchive<ArchiveSource<'static>>, AppError> {
+fn open_archive(
+    archive_path: &Path,
+) -> Result<(ZipArchive<ArchiveSource<'static>>, SourceFailure), AppError> {
     let source = ArchiveSource::open(archive_path, None).map_err(AppError::Io)?;
     open_archive_with(source)
 }
 
-/// 読み口から `ZipArchive` を組み立てる（中央ディレクトリの読み取り）。
+/// 読み口から `ZipArchive` を組み立てる（中央ディレクトリの読み取り）。読み口の失敗の記録
+/// （[`SourceFailure`]）も呼び出し元へ返す。
 ///
 /// **読み口の記録は先に見る**（#2082 セルフレビュー）。中央ディレクトリを読む途中で読み口が
 /// 再開を使い切ると、`zip` は原因の I/O 失敗を `ZipError::Io` に包んで返す。それを文字列に
 /// 潰して `ArchiveError` へ落とすと、環境側の失敗が「書庫が壊れている」に化ける。
+///
+/// **開けた後も記録は要る**（PR#2085 レビュー P2）。`by_index_raw` / `by_index` /
+/// `by_index_decrypt` はエントリごとにローカルヘッダーを読み口から seek / read するので、
+/// そこで再開を使い切った失敗も同じく `ZipError::Io` で来る。素通しにすると、列挙は
+/// 「該当エントリを黙って飛ばす」、取り出しは「entry not found」「壊れている」に化ける。
 pub(crate) fn open_archive_with<O: SourceOpener>(
     source: ArchiveSource<'static, O>,
-) -> Result<ZipArchive<ArchiveSource<'static, O>>, AppError> {
+) -> Result<(ZipArchive<ArchiveSource<'static, O>>, SourceFailure), AppError> {
     let failure = source.failure();
-    ZipArchive::new(source).map_err(|e| zip_failure_or_io(&failure, e))
+    let archive =
+        ZipArchive::new(source).map_err(|e| zip_failure_or_io(&failure, e, archive_error))?;
+    Ok((archive, failure))
 }
 
-/// `ZipArchive::new` の失敗を、読み口の記録があれば `Io`、無ければ `ArchiveError` へ落とす。
-/// 展開側（`extract_zip`）と同じ規則。
-pub(crate) fn zip_failure_or_io(source: &SourceFailure, error: zip::result::ZipError) -> AppError {
+/// `zip` の失敗を、**読み口の記録を先に見てから** `classify` へ回す（`sevenz_failure_or_io` と
+/// 同じ規則）。読み口が自分の失敗を記録していれば出所は環境側で、原因をそのまま返す。
+pub(crate) fn zip_failure_or_io(
+    source: &SourceFailure,
+    error: zip::result::ZipError,
+    classify: impl FnOnce(zip::result::ZipError) -> AppError,
+) -> AppError {
     match source.take() {
         Some(io) => AppError::Io(io),
-        None => AppError::ArchiveError(error.to_string().into()),
+        None => classify(error),
     }
+}
+
+/// `zip` の失敗を汎用の [`AppError::ArchiveError`] へ落とす（[`zip_failure_or_io`] の `classify`）。
+pub(crate) fn archive_error(error: zip::result::ZipError) -> AppError {
+    AppError::ArchiveError(error.to_string().into())
+}
+
+/// 列挙が `by_index_raw` の失敗を**飛ばしてよいか**。
+///
+/// 一覧は壊れたエントリ 1 件で書庫全体を出せなくしない（従来どおり飛ばす）が、**読み口の失敗は
+/// 飛ばさない**（PR#2085 レビュー P2）——飛ばすと NAS の瞬断が「不完全な一覧」「存在しない」に
+/// 化ける。読み口が記録していれば `Err(Io)` を返す。
+fn skip_or_io(source: &SourceFailure) -> Result<(), AppError> {
+    match source.take() {
+        Some(io) => Err(AppError::Io(io)),
+        None => Ok(()),
+    }
+}
+
+/// 開いた書庫の全エントリ（`list_entries` の実体）。読み口を差し替えたテストから呼べるよう、
+/// 開く処理とは分けてある。
+fn entries_of<R: Read + Seek>(
+    archive: &mut ZipArchive<R>,
+    failure: &SourceFailure,
+    code_page: u32,
+) -> Result<Vec<ArchiveEntry>, AppError> {
+    let mut entries = Vec::new();
+
+    for i in 0..archive.len() {
+        // **`by_index_raw`（復号を一切試みない入口）で読む**（#1397）。`by_index` は
+        // 暗号化フラグが立ったエントリで**中身に触れる前に**「鍵が要る」を返すため、
+        // これを使うと名前もサイズも平文で中央ディレクトリに入っているのに、
+        // パスワード付き ZIP の一覧が丸ごと出せなくなる。ここで要るのはメタデータだけで、
+        // それは暗号化されていない。
+        let file = archive
+            .by_index_raw(i)
+            .map_err(|e| zip_failure_or_io(failure, e, archive_error))?;
+        // UTF-8 フラグの有無に応じて、フラグありなら zip クレートの復号結果を採用、
+        // なしなら設定済みコードページで再復号する (詳細は decode_entry_name の doc 参照)。
+        let name = zip_utils::decode_entry_name(file.name_raw(), file.name(), code_page);
+
+        // Ignore macOS metadata
+        if zip_utils::is_macosx_metadata(&name) {
+            continue;
+        }
+
+        // ディレクトリ判定も復号後の名前で行う。`file.is_dir()`（クレートの CP437 復号名を
+        // 見る）のままだと、CP932 の「表」(0x95 0x5C) で終わる**ファイル**をディレクトリと
+        // 分類し、展開側の扱い（#1283 で復号後の名前へ揃えた）と食い違う。
+        let is_dir = zip_utils::is_dir_entry_name(&name);
+        let size = file.size();
+        let compressed_size = file.compressed_size();
+
+        entries.push(ArchiveEntry {
+            name: name.clone(), // ここでのnameはフルパス
+            path: name,
+            is_dir,
+            size,
+            compressed_size,
+            last_modified: file
+                .last_modified()
+                .and_then(zip_utils::zip_datetime_to_system_time),
+        });
+    }
+
+    Ok(entries)
 }
 
 pub struct ZipArchiveProvider {
@@ -96,7 +177,7 @@ impl ZipArchiveProvider {
         entry_path: &Path,
         limit: u64,
     ) -> Result<Vec<u8>, AppError> {
-        let mut archive = open_archive(archive_path)?;
+        let (mut archive, failure) = open_archive(archive_path)?;
 
         let path_str = zip_utils::normalize_path(&entry_path.to_string_lossy());
         let code_page = self.code_page_for(archive_path);
@@ -105,12 +186,16 @@ impl ZipArchiveProvider {
         // エントリには到達できない。デコード後の名前と一致するインデックスを探す。
         let mut found_index: Option<usize> = None;
         for i in 0..archive.len() {
-            if let Ok(file) = archive.by_index_raw(i) {
-                let name = zip_utils::decode_entry_name(file.name_raw(), file.name(), code_page);
-                if name == path_str {
-                    found_index = Some(i);
-                    break;
+            match archive.by_index_raw(i) {
+                Ok(file) => {
+                    let name =
+                        zip_utils::decode_entry_name(file.name_raw(), file.name(), code_page);
+                    if name == path_str {
+                        found_index = Some(i);
+                        break;
+                    }
                 }
+                Err(_) => skip_or_io(&failure)?,
             }
         }
 
@@ -123,7 +208,9 @@ impl ZipArchiveProvider {
             Some(password) => archive.by_index_decrypt(index, password.as_bytes()),
             None => archive.by_index(index),
         }
-        .map_err(|e| zip_utils::password_error(e, archive_path))?;
+        .map_err(|e| {
+            zip_failure_or_io(&failure, e, |e| zip_utils::password_error(e, archive_path))
+        })?;
 
         read_prefix(file, limit)
     }
@@ -149,48 +236,8 @@ impl ArchiveProvider for ZipArchiveProvider {
     }
 
     fn list_entries(&self, archive_path: &Path) -> Result<Vec<ArchiveEntry>, AppError> {
-        let mut archive = open_archive(archive_path)?;
-        let mut entries = Vec::new();
-        let code_page = self.code_page_for(archive_path);
-
-        for i in 0..archive.len() {
-            // **`by_index_raw`（復号を一切試みない入口）で読む**（#1397）。`by_index` は
-            // 暗号化フラグが立ったエントリで**中身に触れる前に**「鍵が要る」を返すため、
-            // これを使うと名前もサイズも平文で中央ディレクトリに入っているのに、
-            // パスワード付き ZIP の一覧が丸ごと出せなくなる。ここで要るのはメタデータだけで、
-            // それは暗号化されていない。
-            let file = archive
-                .by_index_raw(i)
-                .map_err(|e| AppError::ArchiveError(e.to_string().into()))?;
-            // UTF-8 フラグの有無に応じて、フラグありなら zip クレートの復号結果を採用、
-            // なしなら設定済みコードページで再復号する (詳細は decode_entry_name の doc 参照)。
-            let name = zip_utils::decode_entry_name(file.name_raw(), file.name(), code_page);
-
-            // Ignore macOS metadata
-            if zip_utils::is_macosx_metadata(&name) {
-                continue;
-            }
-
-            // ディレクトリ判定も復号後の名前で行う。`file.is_dir()`（クレートの CP437 復号名を
-            // 見る）のままだと、CP932 の「表」(0x95 0x5C) で終わる**ファイル**をディレクトリと
-            // 分類し、展開側の扱い（#1283 で復号後の名前へ揃えた）と食い違う。
-            let is_dir = zip_utils::is_dir_entry_name(&name);
-            let size = file.size();
-            let compressed_size = file.compressed_size();
-
-            entries.push(ArchiveEntry {
-                name: name.clone(), // ここでのnameはフルパス
-                path: name,
-                is_dir,
-                size,
-                compressed_size,
-                last_modified: file
-                    .last_modified()
-                    .and_then(zip_utils::zip_datetime_to_system_time),
-            });
-        }
-
-        Ok(entries)
+        let (mut archive, failure) = open_archive(archive_path)?;
+        entries_of(&mut archive, &failure, self.code_page_for(archive_path))
     }
 
     fn list_directory(
@@ -198,7 +245,7 @@ impl ArchiveProvider for ZipArchiveProvider {
         archive_path: &Path,
         internal_path: &Path,
     ) -> Result<Vec<ArchiveEntry>, AppError> {
-        let mut archive = open_archive(archive_path)?;
+        let (mut archive, failure) = open_archive(archive_path)?;
 
         // 1. パス正規化と検索プレフィックスの生成
         let target_dir = zip_utils::normalize_path(&internal_path.to_string_lossy());
@@ -217,7 +264,14 @@ impl ArchiveProvider for ZipArchiveProvider {
         let code_page = self.code_page_for(archive_path);
         for i in 0..archive.len() {
             // メタデータだけなので復号を試みない（#1397。`list_entries` の説明を参照）。
-            if let Ok(file) = archive.by_index_raw(i) {
+            let file = match archive.by_index_raw(i) {
+                Ok(file) => file,
+                Err(_) => {
+                    skip_or_io(&failure)?;
+                    continue;
+                }
+            };
+            {
                 let name = zip_utils::decode_entry_name(file.name_raw(), file.name(), code_page);
                 if !zip_utils::is_macosx_metadata(&name) && name.starts_with(&target_prefix) {
                     let last_modified = file
@@ -316,8 +370,8 @@ impl ArchiveProvider for ZipArchiveProvider {
             return true;
         }
 
-        let mut archive = match open_archive(archive_path) {
-            Ok(a) => a,
+        let (mut archive, failure) = match open_archive(archive_path) {
+            Ok(opened) => opened,
             Err(_) => return false,
         };
 
@@ -336,10 +390,20 @@ impl ArchiveProvider for ZipArchiveProvider {
             // 名前しか見ないので復号を試みない（#1397。`list_entries` の説明を参照）。
             // `by_index` のままだと、パスワード付き ZIP では全エントリが `Err` になり
             // 「存在しない」と答えてしまう。
-            if let Ok(file) = archive.by_index_raw(i) {
-                let name = zip_utils::decode_entry_name(file.name_raw(), file.name(), code_page);
-                if name == path_str || name == dir_path || name.starts_with(&dir_path) {
-                    return true;
+            match archive.by_index_raw(i) {
+                Ok(file) => {
+                    let name =
+                        zip_utils::decode_entry_name(file.name_raw(), file.name(), code_page);
+                    if name == path_str || name == dir_path || name.starts_with(&dir_path) {
+                        return true;
+                    }
+                }
+                // 読み口が落ちたなら「読めなかった」であって「存在しない」ではないが、`bool`
+                // では表せない。走査を続けて偽の「在る／無い」を作らず、ここで打ち切る。
+                Err(_) => {
+                    if skip_or_io(&failure).is_err() {
+                        return false;
+                    }
                 }
             }
         }
@@ -1153,9 +1217,60 @@ mod tests {
         let source =
             ArchiveSource::with_opener(script, Duration::ZERO, None).expect("open は成功する");
 
-        let mut archive = open_archive_with(source).expect("一過性の失敗は再開して開けるべき");
+        let (mut archive, _failure) =
+            open_archive_with(source).expect("一過性の失敗は再開して開けるべき");
         assert_eq!(archive.len(), 1);
         assert_eq!(archive.by_index_raw(0).unwrap().name(), "hello.txt");
+        assert_eq!(opens.get(), 2, "初回 + 再開 1 回のはず");
+    }
+
+    /// **開けた後、エントリのローカルヘッダーを読むところで読み口が再開し切れなければ、
+    /// 一覧は不完全な結果や「壊れている」ではなく I/O として返す**（PR#2085 レビュー P2）。
+    /// `by_index_raw` は中央ディレクトリの他にローカルヘッダーも読み口から読む。
+    #[test]
+    fn a_source_failure_while_reading_an_entry_header_is_reported_as_io() {
+        use crate::infrastructure::code_page::CP_UTF8;
+        use crate::infrastructure::local_filesystem::archive_source::testing::Script;
+        use std::time::Duration;
+
+        let script = Script::new(build_legacy_zip(&[(b"a.txt", b"A"), (b"b.txt", b"B")]));
+        let scheduler = script.scheduler();
+        let source =
+            ArchiveSource::with_opener(script, Duration::ZERO, None).expect("open は成功する");
+        let (mut archive, failure) = open_archive_with(source).expect("中央ディレクトリは読める");
+
+        // 開けた後に予定する——MAX_RETRIES (3) を超える回数。
+        for _ in 0..4 {
+            scheduler.schedule_read_failure(0, 59);
+        }
+        let err = match entries_of(&mut archive, &failure, CP_UTF8) {
+            Ok(entries) => panic!("読み口が失敗し続けているのに一覧が出た: {entries:?}"),
+            Err(e) => e,
+        };
+        assert!(
+            matches!(&err, AppError::Io(e) if e.raw_os_error() == Some(59)),
+            "ArchiveError ではなく Io で戻るべき: {err:?}"
+        );
+    }
+
+    /// **開けた後の一過性の失敗も、開き直して再開すれば一覧は揃う**（PR#2085 レビュー P2）。
+    #[test]
+    fn a_transient_failure_while_reading_an_entry_header_is_recovered() {
+        use crate::infrastructure::code_page::CP_UTF8;
+        use crate::infrastructure::local_filesystem::archive_source::testing::Script;
+        use std::time::Duration;
+
+        let script = Script::new(build_legacy_zip(&[(b"a.txt", b"A"), (b"b.txt", b"B")]));
+        let scheduler = script.scheduler();
+        let opens = script.opens.clone();
+        let source =
+            ArchiveSource::with_opener(script, Duration::ZERO, None).expect("open は成功する");
+        let (mut archive, failure) = open_archive_with(source).expect("中央ディレクトリは読める");
+
+        scheduler.schedule_read_failure(0, 59);
+        let entries = entries_of(&mut archive, &failure, CP_UTF8).expect("再開して揃うべき");
+        let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["a.txt", "b.txt"]);
         assert_eq!(opens.get(), 2, "初回 + 再開 1 回のはず");
     }
 }

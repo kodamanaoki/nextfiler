@@ -8,7 +8,7 @@ use crate::infrastructure::sevenz_provider::sevenz_failure_or_io;
 use crate::infrastructure::transfer_utils::{
     ProgressCallback, check_cancellation, notify_progress,
 };
-use crate::infrastructure::zip_provider::zip_failure_or_io;
+use crate::infrastructure::zip_provider::{archive_error, zip_failure_or_io};
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -1262,8 +1262,10 @@ fn extract_zip(req: &ExtractRequest<'_>, password: Option<&str>) -> Result<(), A
 
     let source = ArchiveSource::open(req.src, req.cancellation_token).map_err(AppError::Io)?;
     let failure = source.failure();
-    // 読み口の記録は先に見る（閲覧側 [`zip_failure_or_io`] と同じ規則。#2082）。
-    let mut archive = zip::ZipArchive::new(source).map_err(|e| zip_failure_or_io(&failure, e))?;
+    // 読み口の記録は先に見る（閲覧側 [`zip_failure_or_io`] と同じ規則。#2082）。エントリごとの
+    // `by_index_*` もローカルヘッダーを読み口から読むので、以下すべて同じ規則を掛ける。
+    let mut archive =
+        zip::ZipArchive::new(source).map_err(|e| zip_failure_or_io(&failure, e, archive_error))?;
     // ZIP は中央ディレクトリを読んだ時点で件数が分かる。
     let total_items = archive.len();
     // 単一ルートの判定（#1364）は、下の事前走査で見た名前をそのまま食わせて済ませる。
@@ -1291,7 +1293,7 @@ fn extract_zip(req: &ExtractRequest<'_>, password: Option<&str>) -> Result<(), A
         let (name, encrypted) = {
             let entry = archive
                 .by_index_raw(i)
-                .map_err(|e| AppError::ArchiveError(e.to_string().into()))?;
+                .map_err(|e| zip_failure_or_io(&failure, e, archive_error))?;
             (
                 zip_utils::decode_entry_name(entry.name_raw(), entry.name(), req.zip_code_page),
                 entry.encrypted(),
@@ -1306,7 +1308,9 @@ fn extract_zip(req: &ExtractRequest<'_>, password: Option<&str>) -> Result<(), A
         };
         let mut entry = archive
             .by_index_decrypt(i, password.as_bytes())
-            .map_err(|e| zip_utils::password_error(e, req.src))?;
+            .map_err(|e| {
+                zip_failure_or_io(&failure, e, |e| zip_utils::password_error(e, req.src))
+            })?;
         let expected = entry.size();
         if let Err(stop) =
             drain_for_verification(&mut entry, expected, req.cancellation_token, &failure)
@@ -1327,7 +1331,7 @@ fn extract_zip(req: &ExtractRequest<'_>, password: Option<&str>) -> Result<(), A
             Some(password) => archive.by_index_decrypt(i, password.as_bytes()),
             None => archive.by_index(i),
         }
-        .map_err(|e| zip_utils::password_error(e, req.src))?;
+        .map_err(|e| zip_failure_or_io(&failure, e, |e| zip_utils::password_error(e, req.src)))?;
         let name = zip_utils::decode_entry_name(entry.name_raw(), entry.name(), req.zip_code_page);
         let size = entry.size();
         // ディレクトリ判定も**復号後の名前**で行う（`ZipFile::is_dir()` を使わない理由は
