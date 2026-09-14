@@ -397,20 +397,33 @@ impl MainWindow {
                                 }
                                 let hwnd_val = hwnd.0 as isize;
                                 std::thread::spawn(move || {
-                                    let hwnd_clone = windows::Win32::Foundation::HWND(
-                                        hwnd_val as *mut std::ffi::c_void,
-                                    );
-                                    match auth_service.try_background_refresh() {
+                                    let result = auth_service.try_background_refresh();
+                                    // 配送先は**完了時に**引き直す（#798 レビュー）。更新中に
+                                    // この窓だけを閉じると、固定した HWND への投函は失敗して
+                                    // 捨てられ、`TokenRefreshFailed` が一度も処理されないまま
+                                    // 残る窓が動き続ける。共有状態（`cloud_fs`・トークン）の
+                                    // 更新は生きている窓ならどれでも同じに扱えるので、元の窓が
+                                    // 無ければ最後にアクティブだった窓へ届ける。
+                                    let Some(target) =
+                                        crate::presentation::windows::window_registry::alive_or_most_recent(
+                                            windows::Win32::Foundation::HWND(
+                                                hwnd_val as *mut std::ffi::c_void,
+                                            ),
+                                        )
+                                    else {
+                                        return;
+                                    };
+                                    match result {
                                         Ok(true) => {
                                             post_app_message(
-                                                hwnd_clone,
+                                                target,
                                                 AppMessage::TokenRefreshed(service),
                                             );
                                         }
                                         Ok(false) => {}
                                         Err(e) => {
                                             post_app_message(
-                                                hwnd_clone,
+                                                target,
                                                 AppMessage::TokenRefreshFailed(service, e),
                                             );
                                         }

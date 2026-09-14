@@ -430,10 +430,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 窓のハンドルより前に宣言する（#798）。
     let _ui_thread = nextfiler::presentation::windows::ui_thread::init();
 
+    // `--new-window <paths>` で未起動から起動したなら、そのパス群を**最初の 1 枚**に使う
+    // （#798 レビュー）。既定の窓を建ててから `NewWindow` を投函すると 2 枚開く。
+    // 書庫の解釈（`C:\a.zip` を中へ入る場所として読む）は `WindowState::with_shared` が
+    // ルーターを組んでから行うので、ここでは書庫を見ない述語で `VirtualPath` にするだけ。
+    let (first_window_paths, startup_command) =
+        single_instance::consume_new_window_for_first_instance(startup_command);
+    let first_open = match first_window_paths {
+        Some(paths) => nextfiler::presentation::windows::window_state::WindowOpen::Tabs(
+            nextfiler::presentation::windows::window_state::startup_tabs::StartupTabs {
+                tabs: paths
+                    .iter()
+                    .map(|p| single_instance::virtual_path_from_arg(p, |_| false))
+                    .collect(),
+                active_index: 0,
+            },
+        ),
+        None => nextfiler::presentation::windows::window_state::WindowOpen::Startup,
+    };
     let window = MainWindow::new(
         infrastructure::i18n::APP_NAME,
         shared,
-        nextfiler::presentation::windows::window_state::WindowOpen::Startup,
+        first_open,
         nextfiler::presentation::windows::main_window::Placement::FromConfig,
     )?;
 

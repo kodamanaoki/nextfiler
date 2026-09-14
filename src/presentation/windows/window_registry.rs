@@ -85,6 +85,15 @@ impl Registry {
         self.order.iter().any(|e| e.hwnd == hwnd)
     }
 
+    /// `preferred` が生きていればそれ、閉じていれば最後にアクティブだった窓。
+    pub fn alive_or_most_recent(&self, preferred: isize) -> Option<isize> {
+        if self.contains(preferred) {
+            Some(preferred)
+        } else {
+            self.most_recent()
+        }
+    }
+
     /// 全窓（アクティブ化の新しい順）。
     pub fn all(&self) -> Vec<isize> {
         self.order.iter().map(|e| e.hwnd).collect()
@@ -144,6 +153,13 @@ pub fn is_primary(hwnd: HWND) -> bool {
     with(|r| r.is_primary(raw(hwnd)))
 }
 
+/// `preferred` が生きていればそれ、閉じていれば最後にアクティブだった窓。背景スレッドが
+/// 完了通知の宛先を**完了時に**引き直すのに使う（投入時の HWND を固定すると、その窓だけを
+/// 閉じたときに通知が捨てられる）。窓が 1 枚も無ければ `None`。
+pub fn alive_or_most_recent(preferred: HWND) -> Option<HWND> {
+    with(|r| r.alive_or_most_recent(raw(preferred))).map(hwnd_of)
+}
+
 /// 台帳に載っている主窓か。メッセージループがキーフィルターの宛先を決めるのに使う。
 pub fn contains(hwnd: HWND) -> bool {
     with(|r| r.contains(raw(hwnd)))
@@ -194,6 +210,25 @@ mod tests {
         // 未登録の touch は何もしない。
         r.touch(9);
         assert_eq!(r.all(), vec![1, 2]);
+    }
+
+    /// 完了通知の宛先: 元の窓が生きていればそれ、閉じていれば最後にアクティブだった窓。
+    /// 落ちると、更新中に primary を閉じたときの `TokenRefreshFailed` が捨てられる。
+    #[test]
+    fn alive_or_most_recent_falls_back_when_the_window_is_gone() {
+        let mut r = Registry::new();
+        r.register(1);
+        r.register(2);
+        r.touch(1);
+        assert_eq!(r.alive_or_most_recent(2), Some(2), "生きていれば元の窓");
+        r.unregister(2);
+        assert_eq!(
+            r.alive_or_most_recent(2),
+            Some(1),
+            "閉じていれば最後にアクティブだった窓"
+        );
+        r.unregister(1);
+        assert_eq!(r.alive_or_most_recent(2), None);
     }
 
     /// primary は最初に建った生存窓。閉じたら次に古い窓が引き継ぐ——トークン更新タイマーの

@@ -218,7 +218,29 @@ impl WindowState {
         // 前回セッションのタブ列が新しい窓へ複製される。右ペインは常に config の判断で組む。
         let left = match &open {
             WindowOpen::Startup => build_pane(PaneSide::Left),
-            WindowOpen::Tabs(tabs) => make_pane(tabs),
+            WindowOpen::Tabs(tabs) => {
+                // 固定フォルダーと同じく、書庫を「その場所」として解釈し直す（argv の
+                // `--new-window C:\a.zip` は生の物理パスで届く）。判定にはルーターが要るので
+                // 一度組んでから、綴りが変わったときだけ組み直す（`build_pane` と同じ形）。
+                let pane = make_pane(tabs);
+                let resolved: Vec<_> = tabs
+                    .tabs
+                    .iter()
+                    .map(|raw| {
+                        resolve_startup_folder(raw.clone(), |p| {
+                            pane.active_tab().navigator.is_archive_file(p)
+                        })
+                    })
+                    .collect();
+                if resolved == tabs.tabs {
+                    pane
+                } else {
+                    make_pane(&StartupTabs {
+                        tabs: resolved,
+                        active_index: tabs.active_index,
+                    })
+                }
+            }
         };
         let mut pane_manager = PaneManager::new(left);
 

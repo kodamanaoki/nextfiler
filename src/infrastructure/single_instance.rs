@@ -373,6 +373,23 @@ where
     }
 }
 
+/// 第 1 インスタンス自身の起動引数から `--new-window` を**最初の 1 枚へ消費する**（#798）。
+///
+/// `--new-window` は「既存インスタンスに窓を足す」指定で、未起動なら足す先が無い。そのまま
+/// 起動時の既定の窓を建ててから [`IpcCommand::NewWindow`] を投函すると、1 回の起動で 2 枚
+/// 開く。戻り値は `(最初の窓が開くパス群, 残りのコマンド)`——パス群があれば最初の窓の
+/// タブ列に使い、コマンドは `Activate`（何もしない）へ落とす。パス無しの `--new-window` は
+/// 既定の窓 1 枚と同じ。他のコマンドはそのまま。
+pub fn consume_new_window_for_first_instance(
+    command: IpcCommand,
+) -> (Option<Vec<PathBuf>>, IpcCommand) {
+    match command {
+        IpcCommand::NewWindow(paths) if paths.is_empty() => (None, IpcCommand::Activate),
+        IpcCommand::NewWindow(paths) => (Some(paths), IpcCommand::Activate),
+        other => (None, other),
+    }
+}
+
 /// 実行ファイル名を除いたコマンドライン引数を [`IpcCommand`] へ分類する（本番用）。
 pub fn command_from_args() -> IpcCommand {
     let (switches, args) = split_switches(std::env::args_os().skip(1));
@@ -456,6 +473,29 @@ mod tests {
 
     fn switches_new_window() -> LaunchSwitches {
         LaunchSwitches { new_window: true }
+    }
+
+    /// 未起動で `--new-window <paths>` を実行したら、既定の窓＋パスの窓の 2 枚ではなく
+    /// **パスの窓 1 枚**で始まる。落ちるのは最初の窓を建てた後で `NewWindow` を投函する
+    /// 経路に戻ったとき。
+    #[test]
+    fn first_instance_consumes_new_window_into_the_first_window() {
+        let paths = vec![PathBuf::from(r"C:\a")];
+        assert_eq!(
+            consume_new_window_for_first_instance(IpcCommand::NewWindow(paths.clone())),
+            (Some(paths), IpcCommand::Activate)
+        );
+        // パス無しは既定の窓 1 枚と同じ（Activate は初回起動では何もしない）。
+        assert_eq!(
+            consume_new_window_for_first_instance(IpcCommand::NewWindow(vec![])),
+            (None, IpcCommand::Activate)
+        );
+        // 他のコマンドはそのまま通す（既定の窓を建ててからタブとして開く）。
+        let show = IpcCommand::ShowFolders(vec![PathBuf::from(r"C:\b")]);
+        assert_eq!(
+            consume_new_window_for_first_instance(show.clone()),
+            (None, show)
+        );
     }
 
     /// パス無しの `--new-window` は `Activate`（前面化）ではなく空の `NewWindow`
