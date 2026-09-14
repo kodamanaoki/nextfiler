@@ -13,9 +13,48 @@ dispatch_commands! {
     /// 終了・ナビゲーション・タブ操作。
     NavigationHandler(window, state, id_val);
 
+    // 新しいウィンドウ（#798）。アクティブタブの現在地を左ペインの 1 枚目にして建てる。
+    // **建てるのは投函してから**——ここは `&mut WindowState` を握っている最中で、
+    // `CreateWindowExW` が新しい窓の `WM_CREATE` からこの窓へ同期でメッセージを届ける
+    // （`AppMessage::OpenWindow` の doc）。
+    menu::IDM_FILE_NEW_WINDOW => {
+        use crate::presentation::windows::window_state::startup_tabs::StartupTabs;
+        let active_idx = state.ui.pane_manager.active_pane_index();
+        let here = state.ui.pane_manager.panes[active_idx]
+            .active_tab()
+            .navigator
+            .get_current_path()
+            .clone();
+        crate::presentation::windows::main_window::app_message::post_app_message(
+            window,
+            crate::presentation::windows::main_window::app_message::AppMessage::OpenWindow(
+                crate::presentation::windows::window_state::WindowOpen::Tabs(
+                    StartupTabs::single(here),
+                ),
+            ),
+        );
+    }
+
+    // 「終了」はプロセスを終える＝**全窓**を閉じる（#798）。この窓だけを閉じるのは
+    // Esc の確認・×・Alt+F4 の側。台帳に載っている窓へ `WM_CLOSE` を**投函**する——
+    // ここは `&mut WindowState` を握っている最中で、`DestroyWindow` を同期で呼ぶと
+    // `WM_DESTROY` がこの状態を `Box::from_raw` で落とす（他の窓へも同じ形で届く）。
+    // 台帳が空（テスト）なら何もしない。
     menu::IDM_FILE_EXIT => {
-        unsafe {
-            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(window);
+        // 台帳に自分が載っていなくても（載る経路が将来壊れても）少なくとも自分は閉じる。
+        let mut targets = crate::presentation::windows::window_registry::all();
+        if !window.0.is_null() && !targets.contains(&window) {
+            targets.push(window);
+        }
+        for hwnd in targets {
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                    Some(hwnd),
+                    windows::Win32::UI::WindowsAndMessaging::WM_CLOSE,
+                    windows::Win32::Foundation::WPARAM(0),
+                    windows::Win32::Foundation::LPARAM(0),
+                );
+            }
         }
     }
 

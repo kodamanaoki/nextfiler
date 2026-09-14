@@ -1,0 +1,159 @@
+//! プロセス単位で 1 つだけ存在する共有サービス群（#798）。
+//!
+//! マルチウィンドウ以前は [`WindowState::new`] がクラウド FS 保管庫・タグ・接続保管庫を
+//! 自分で組んでいた。窓が 2 枚になるとそれらは**窓ごとに別の実体**になり、たとえばタグは
+//! 窓ごとに `tags.toml` を読んで最後に保存した窓が他方の付け外しを消す。ここへ引き出して
+//! `Arc` で全窓へ配ることで、「どの窓から見ても同じもの」を型で保証する。
+//!
+//! 窓ごとに持つもの（`JobManager`・HWND を握る通知先・トースト・監視・Undo）は引き続き
+//! [`WindowState`] 側にある。線引きは「HWND を知っているか」——知っているものは窓の物。
+//!
+//! [`WindowState`]: super::window_state::WindowState
+//! [`WindowState::new`]: super::window_state::WindowState::new
+
+use crate::application::auth_services::AuthServices;
+use crate::application::history_manager::HistoryManager;
+use crate::application::navigator::CloudFileSystems;
+use crate::application::registered_folder_manager::RegisteredFolderManager;
+use crate::domain::FileSystem;
+use crate::domain::config::{AppConfig, ConfigStore};
+use crate::infrastructure::ftp_filesystem::FtpConnections;
+use crate::infrastructure::s3_filesystem::S3Connections;
+use crate::infrastructure::sftp_filesystem::SftpConnections;
+use crate::infrastructure::tag_repository::TagRepository;
+use crate::infrastructure::webdav_filesystem::WebDavConnections;
+use std::sync::Arc;
+
+/// 起動時にセッションを復元できたクラウド FS。復元できなかったサービスは `None` のまま
+/// （ログインしたときに `on_login_success` が保管庫へ投入する）。
+#[derive(Default)]
+pub struct CloudSeeds {
+    pub sharepoint: Option<Arc<dyn FileSystem>>,
+    pub onedrive_business: Option<Arc<dyn FileSystem>>,
+    pub onedrive_personal: Option<Arc<dyn FileSystem>>,
+    pub google_drive: Option<Arc<dyn FileSystem>>,
+    pub dropbox: Option<Arc<dyn FileSystem>>,
+    pub box_storage: Option<Arc<dyn FileSystem>>,
+}
+
+/// プロセス単位の共有サービス群。`main` が 1 つ組み、全窓が同じ `Arc` を持つ。
+pub struct SharedServices {
+    pub file_system: Arc<dyn FileSystem>,
+    pub shell_fs: Arc<dyn FileSystem>,
+    /// クラウド FS 保管庫。ピン留め管理・タグ管理・登録フォルダー管理・設定ストアも
+    /// ここへ投入済み（ツリーの疑似セクションが引くため）。
+    pub cloud_fs: Arc<CloudFileSystems>,
+    /// タグ（#1317）の永続化先（`tags.toml`）。
+    pub tag_repository: Arc<TagRepository>,
+    pub sftp_connections: Arc<SftpConnections>,
+    pub ftp_connections: Arc<FtpConnections>,
+    pub webdav_connections: Arc<WebDavConnections>,
+    pub s3_connections: Arc<S3Connections>,
+    pub auth_services: Arc<AuthServices>,
+    pub history_manager: Arc<HistoryManager>,
+    pub registered_folder_manager: Arc<RegisteredFolderManager>,
+    pub config_store: Arc<dyn ConfigStore>,
+    /// 書庫 FS の生成器。窓ごとに `clone_box` して配る。
+    pub archive_factory: Box<dyn crate::domain::archive_provider::ArchiveFileSystemFactory>,
+    pub archive_providers: Vec<Arc<dyn crate::domain::archive_provider::ArchiveProvider>>,
+    pub archive_encoding: Arc<crate::application::archive_encoding::ArchiveEncoding>,
+    pub archive_password: Arc<crate::application::archive_password::ArchivePassword>,
+}
+
+impl SharedServices {
+    /// 共有ホルダーを組む。**プロセスで 1 回だけ呼ぶ**——2 回呼ぶと `tags.toml` を 2 度読み、
+    /// 窓ごとに別のタグ表を持つ状態（このモジュールが無くす事故そのもの）に戻る。
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        config: &AppConfig,
+        fs: Arc<dyn FileSystem>,
+        shell_fs: Arc<dyn FileSystem>,
+        history_manager: Arc<HistoryManager>,
+        registered_folder_manager: Arc<RegisteredFolderManager>,
+        config_store: Arc<dyn ConfigStore>,
+        factory: Box<dyn crate::domain::archive_provider::ArchiveFileSystemFactory>,
+        providers: Vec<Arc<dyn crate::domain::archive_provider::ArchiveProvider>>,
+        archive_encoding: Arc<crate::application::archive_encoding::ArchiveEncoding>,
+        archive_password: Arc<crate::application::archive_password::ArchivePassword>,
+        auth_services: Arc<AuthServices>,
+        google_export_formats: crate::domain::google_export::ExportFormatCell,
+        seeds: CloudSeeds,
+    ) -> Self {
+        // 起動時に復元した各クラウド FS を 1 つの共有ホルダーへ投入する。
+        // 以降、全窓・全ペイン/タブのルーターとツリービュー等がこの単一インスタンスを共有し、
+        // 同一アカウントはどこからでも同じ Arc に解決される（Arc::ptr_eq が同一性判定軸になる）。
+        //
+        // 書き出し形式のセル（#1885）は `main` が作ったものをそのまま共有する。復元済みの
+        // Google Drive の FS は既にこのセルを持っており、ルーターの遅延生成もここから受け取る
+        // ——別の実体を作ると、設定変更が片方の FS にしか届かない。
+        let cloud_fs = Arc::new(CloudFileSystems::with_export_formats(google_export_formats));
+        cloud_fs.set_sharepoint(seeds.sharepoint);
+        cloud_fs.set_onedrive_business(seeds.onedrive_business);
+        cloud_fs.set_onedrive_personal(seeds.onedrive_personal);
+        cloud_fs.set_google_drive(seeds.google_drive);
+        cloud_fs.set_dropbox(seeds.dropbox);
+        cloud_fs.set_box_storage(seeds.box_storage);
+        // SharePoint トップ／サイトノードの ListView 合成リスティング（#609）で配下の
+        // サイト/ライブラリを列挙するため、登録フォルダー管理を共有ホルダーへ投入する。
+        cloud_fs.set_registered_folder_manager(registered_folder_manager.clone());
+        // クラウドセクション（cloud://）の ListView 合成リスティング（#656）で有効
+        // サービスを判定するため、設定ストアを共有ホルダーへ投入する。
+        cloud_fs.set_config_store(config_store.clone());
+        // 「ピン留め」セクション（pinned://）の ListView/ツリー合成リスティング（#657）で
+        // ピン一覧を列挙するため、ピン管理を生成・初期化して共有ホルダーへ投入する。config に
+        // pinned_folders が無ければ既定セット（デスクトップ/ダウンロード/ドキュメント）を seed
+        // する（seed 結果は次回保存時に config へ書き出され、以後は再 seed しない）。
+        let pinned_folder_manager =
+            Arc::new(crate::application::pinned_folder_manager::PinnedFolderManager::new());
+        pinned_folder_manager.load_state_or_seed(
+            config.pinned_folders.as_deref(),
+            crate::infrastructure::pinned_root_filesystem::default_pinned_paths(),
+        );
+        cloud_fs.set_pinned_folder_manager(pinned_folder_manager);
+
+        // ファイルタグ（#1317）。`config.toml` とは別ファイル（`tags.toml`）から読み込む。
+        // 読めなかった原本は最初の保存より前に退避しておく——空のタグ集合を書き戻すと、
+        // 手で付けたタグを取り戻す方法が無くなる（#1290 と同じ順序）。
+        let tag_repository = Arc::new(TagRepository::new(
+            crate::infrastructure::app_paths::tags_file(),
+        ));
+        let (tag_snapshot, tag_failure) = tag_repository.load();
+        tag_repository.preserve_if_unreadable(tag_failure);
+        let tag_manager = Arc::new(crate::application::tag_manager::TagManager::new());
+        tag_manager.load_state(tag_snapshot);
+        // 「タグ」セクション（`tag://`）と横断集約（`tag://{id}`, #1318）が同じ付与表を見る
+        // ように共有ホルダーへ投入する。各窓の表示側（`TagState`）はここから受け取る。
+        cloud_fs.set_tag_manager(tag_manager);
+
+        // SFTP（sftp://）接続の共有ホルダー。専用 tokio ランタイム・known_hosts・接続キャッシュを
+        // 全窓・全ペイン/タブで共有する（クラウドの cloud_fs に相当）。ランタイムは初回の sftp://
+        // 使用時に遅延生成されるため、sftp を使わない起動ではスレッドを立てない。
+        let sftp_connections = Arc::new(SftpConnections::new());
+        // FTP/FTPS（ftp:// / ftps://）接続の共有ホルダー。証明書 TOFU ストア・接続キャッシュを
+        // 共有する。suppaftp は同期のため専用ランタイムは持たない。
+        let ftp_connections = Arc::new(FtpConnections::new());
+        // WebDAV（webdav:// / davs://）接続の共有ホルダー。証明書 TOFU ストア・接続キャッシュを
+        // 共有する。HTTP のため接続プールは reqwest 内部に委ねる。
+        let webdav_connections = Arc::new(WebDavConnections::new());
+        let s3_connections = Arc::new(S3Connections::new());
+
+        Self {
+            file_system: fs,
+            shell_fs,
+            cloud_fs,
+            tag_repository,
+            sftp_connections,
+            ftp_connections,
+            webdav_connections,
+            s3_connections,
+            auth_services,
+            history_manager,
+            registered_folder_manager,
+            config_store,
+            archive_factory: factory,
+            archive_providers: providers,
+            archive_encoding,
+            archive_password,
+        }
+    }
+}

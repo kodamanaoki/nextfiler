@@ -62,20 +62,10 @@ const ALL_IDS: [i32; 5] = [
 /// 「書き出しと読み込み」カテゴリのパネル。
 pub struct SettingsTransferPanel {
     container: HWND,
-    /// 読み込み後に [`AppMessage::SettingsImported`] を投げる先＝メインウィンドウ。
-    ///
-    /// [`crate::presentation::dialogs::settings_dialog`] の OK が
-    /// `AppMessage::SettingsChanged` を投げるのと同じ相手。
-    parent_hwnd: HWND,
 }
 
 /// パネルのコントロールを生成する。
-pub fn create(
-    parent: HWND,
-    h_font: HFONT,
-    dpi: u32,
-    parent_hwnd: HWND,
-) -> anyhow::Result<Box<dyn SettingsPanel>> {
+pub fn create(parent: HWND, h_font: HFONT, dpi: u32) -> anyhow::Result<Box<dyn SettingsPanel>> {
     ControlBuilder::new(parent, dpi)
         .text(&crate::fl!("settings-transfer-description"))
         .rect(DESC.0, DESC.1, DESC.2, DESC.3)
@@ -132,10 +122,7 @@ pub fn create(
 
     DialogHelper::apply_font_to_controls(parent, &ALL_IDS, h_font);
 
-    Ok(Box::new(SettingsTransferPanel {
-        container: parent,
-        parent_hwnd,
-    }))
+    Ok(Box::new(SettingsTransferPanel { container: parent }))
 }
 
 impl SettingsPanel for SettingsTransferPanel {
@@ -188,10 +175,10 @@ impl SettingsPanel for SettingsTransferPanel {
                     DialogHelper::restore_parent_and_close(window);
                     // 反映はダイアログを閉じてから。ツリーの組み直しやペイン構成の切り替えを
                     // 含むので、モーダルが出ている最中には走らせない。
-                    crate::presentation::windows::main_window::app_message::post_app_message(
-                        self.parent_hwnd,
-                        crate::presentation::windows::main_window::app_message::AppMessage::SettingsImported,
-                    );
+                    // 全窓へ（#798。`SettingsChanged` と同じ理由）。
+                    crate::presentation::windows::window_registry::broadcast(|| {
+                        crate::presentation::windows::main_window::app_message::AppMessage::SettingsImported
+                    });
                 }
                 true
             }

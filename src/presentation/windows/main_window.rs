@@ -6,24 +6,21 @@ pub mod lifecycle;
 pub mod placement;
 
 use crate::application::auth_service::AuthService;
-use crate::application::auth_services::AuthServices;
-use crate::application::history_manager::HistoryManager;
-use crate::application::registered_folder_manager::RegisteredFolderManager;
-use crate::domain::FileSystem;
 use crate::domain::auth::ServiceType;
-use crate::domain::config::ConfigStore;
 use crate::presentation::windows::window_state::{
     DirWatcherController, NavigationController, RolesController, SlideshowController,
     StatusUiController,
 };
-use crate::presentation::windows::window_state::{LayoutController, SearchController, WindowState};
+use crate::presentation::windows::window_state::{
+    LayoutController, SearchController, WindowOpen, WindowState,
+};
 use std::sync::Arc;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::Controls::DRAWITEMSTRUCT;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DispatchMessageW, GWLP_USERDATA, GetMessageW, GetWindowLongPtrW,
-    RegisterClassW, TranslateMessage, WINDOW_EX_STYLE, WM_CLIPBOARDUPDATE, WM_COMMAND, WM_DRAWITEM,
-    WM_NOTIFY, WM_TIMER, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    CreateWindowExW, GWLP_USERDATA, GetWindowLongPtrW, RegisterClassW, WINDOW_EX_STYLE,
+    WM_CLIPBOARDUPDATE, WM_COMMAND, WM_DRAWITEM, WM_NOTIFY, WM_TIMER, WS_CLIPCHILDREN,
+    WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 use windows::core::{PCWSTR, w};
 
@@ -53,78 +50,69 @@ fn token_refresh_target(
         .map(|a| (service, a))
 }
 
+/// 建てた窓 1 枚のハンドル。OLE / GDI+ / メッセージループはスレッドの物なので
+/// [`ui_thread`](super::ui_thread) にある（#798）。
 pub struct MainWindow {
     pub handle: HWND,
-    /// UI スレッドで `OleInitialize` に成功したか。終了時の `OleUninitialize` を
-    /// このスレッドが OLE 初期化を所有している場合だけ呼ぶために保持する。
-    ole_initialized: bool,
-    /// GDI+ の初期化トークン（#675 の角丸描画用）。終了時に同一スレッドで解放する。
-    /// 初期化に失敗した場合は `None`（角丸描画が効かないだけで動作は続く）。
-    gdiplus_token: Option<crate::presentation::gdiplus::GdiplusToken>,
 }
 
+/// 新しい窓をどこに置くか（#798）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Placement {
+    /// config の `[window]` の矩形・最大化を復元する。プロセスの 1 枚目。
+    FromConfig,
+    /// 元の窓から右下へずらして置く（カスケード）。「新しいウィンドウ」と IPC の
+    /// `--new-window`。大きさは元の窓と同じ、最大化はしない。
+    CascadeFrom(HWND),
+}
+
+/// ウィンドウクラスはプロセスで 1 回だけ登録する。2 回目の `RegisterClassW` は
+/// `ERROR_CLASS_ALREADY_EXISTS` で失敗するだけだが、失敗を「登録済み」と読む形は
+/// 別の失敗を隠すので `Once` にする。
+static CLASS_ONCE: std::sync::Once = std::sync::Once::new();
+
 impl MainWindow {
-    #[allow(clippy::too_many_arguments)]
+    /// 窓を 1 枚建てる（#798）。プロセス共有のサービス群は `shared` から配り、開く場所は
+    /// `open`、置く場所は `placement` で決める（起動時の 1 枚目は [`WindowOpen::Startup`] と
+    /// [`Placement::FromConfig`]）。
+    ///
+    /// **`&mut WindowState` を握ったまま呼んではいけない。** 新しい窓の `WM_CREATE` が
+    /// フォーカスを奪い、元の窓の子コントロールへ `WM_KILLFOCUS` → `WM_NOTIFY` が同期で届く
+    /// ——`popup_host` と同じく、投函で受けた側が借用を閉じてから呼ぶ。
+    ///
+    /// # Safety
+    /// UI スレッド（[`ui_thread::init`](super::ui_thread::init) 済み）から呼ぶこと。
     pub fn new(
         title: &str,
-        fs: Arc<dyn FileSystem>,
-        shell_fs: Arc<dyn FileSystem>,
-        history_manager: Arc<HistoryManager>,
-        registered_folder_manager: Arc<RegisteredFolderManager>,
-        config_store: Arc<dyn ConfigStore>,
-        factory: Box<dyn crate::domain::archive_provider::ArchiveFileSystemFactory>,
-        providers: Vec<Arc<dyn crate::domain::archive_provider::ArchiveProvider>>,
-        archive_encoding: Arc<crate::application::archive_encoding::ArchiveEncoding>,
-        archive_password: Arc<crate::application::archive_password::ArchivePassword>,
-        auth_services: Arc<AuthServices>,
-        google_export_formats: crate::domain::google_export::ExportFormatCell,
-        sharepoint_fs: Option<Arc<dyn FileSystem>>,
-        onedrive_business_fs: Option<Arc<dyn FileSystem>>,
-        onedrive_personal_fs: Option<Arc<dyn FileSystem>>,
-        google_drive_fs: Option<Arc<dyn FileSystem>>,
-        dropbox_fs: Option<Arc<dyn FileSystem>>,
-        box_fs: Option<Arc<dyn FileSystem>>,
+        shared: Arc<crate::presentation::windows::shared_services::SharedServices>,
+        open: WindowOpen,
+        placement: Placement,
     ) -> Result<Self, windows::core::Error> {
         unsafe {
-            // UIスレッドで OLE を初期化する。OleInitialize は STA COM（CoInitializeEx）の
-            // 上位互換であり、WM_CREATE 内の SHCreateItemFromParsingName 等のシェルAPIに加え、
-            // 後続 Phase で必要となる RegisterDragDrop（OleInitialize が前提）も成立させる。
-            let hr = windows::Win32::System::Ole::OleInitialize(None);
-            let ole_initialized = hr.is_ok();
-            if !ole_initialized {
-                log::warn!("OleInitialize failed on UI thread: {:?}", hr);
-            }
-
-            // 角丸バックプレートを GDI+ で描くため、最初の描画より前に初期化する (#675)。
-            let gdiplus_token = crate::presentation::gdiplus::startup();
-
             let instance = windows::Win32::System::LibraryLoader::GetModuleHandleW(None)?;
             let class_name = w!("NextFilerMainWindow");
 
-            let wnd_class = windows::Win32::UI::WindowsAndMessaging::WNDCLASSW {
-                lpfnWndProc: Some(Self::wnd_proc),
-                hInstance: instance.into(),
-                lpszClassName: class_name,
-                hCursor: windows::Win32::UI::WindowsAndMessaging::LoadCursorW(
-                    None,
-                    windows::Win32::UI::WindowsAndMessaging::IDC_ARROW,
-                )?,
-                ..Default::default()
-            };
+            CLASS_ONCE.call_once(|| {
+                let wnd_class = windows::Win32::UI::WindowsAndMessaging::WNDCLASSW {
+                    lpfnWndProc: Some(Self::wnd_proc),
+                    hInstance: instance.into(),
+                    lpszClassName: class_name,
+                    hCursor: windows::Win32::UI::WindowsAndMessaging::LoadCursorW(
+                        None,
+                        windows::Win32::UI::WindowsAndMessaging::IDC_ARROW,
+                    )
+                    .unwrap_or_else(|e| {
+                        log::warn!("LoadCursorW(IDC_ARROW) failed: {e:?}");
+                        Default::default()
+                    }),
+                    ..Default::default()
+                };
+                if RegisterClassW(&wnd_class) == 0 {
+                    log::error!("RegisterClassW(NextFilerMainWindow) failed");
+                }
+            });
 
-            RegisterClassW(&wnd_class);
-
-            let config = config_store.load();
-
-            // Load history state
-            if let Some(history_config) = &config.history {
-                history_manager.load_state(history_config).ok();
-            }
-
-            // Load registered folders state
-            if let Some(folders) = &config.registered_folders {
-                registered_folder_manager.load_state(folders);
-            }
+            let config = shared.config_store.load();
 
             // Create JobManager using FileOperationWindowsNotifier with dummy handle
             let notifier = Arc::new(
@@ -133,36 +121,38 @@ impl MainWindow {
                 ),
             );
 
-            let mut state = Box::new(WindowState::new(
+            let state = Box::new(WindowState::with_shared(
                 &config,
-                fs.clone(),
-                shell_fs,
-                sharepoint_fs,
-                history_manager,
-                registered_folder_manager,
-                config_store.clone(),
-                factory,
-                providers,
-                archive_encoding,
-                archive_password,
-                notifier.clone(),
-                notifier.clone(),
-                notifier.clone(),
-                notifier.clone(),
-                notifier.clone(),
-                notifier.clone(),
-                notifier.clone(),
-                notifier.clone(),
-                notifier.clone(),
-                auth_services,
-                google_export_formats,
-                onedrive_business_fs,
-                onedrive_personal_fs,
-                google_drive_fs,
-                dropbox_fs,
-                box_fs,
+                shared,
+                crate::presentation::windows::window_state::WindowNotifiers::from_one(
+                    notifier.clone(),
+                ),
+                open,
             ));
-            state.services.config_repository = Some(config_store);
+
+            // 置く場所。config 由来もカスケード（元の窓の `rcNormalPosition` から）も
+            // **ワークスペース座標**（`placement` の「座標系」節）なので、`CreateWindowExW`
+            // にはそのまま渡さず、下の `restore_saved_placement` で `SetWindowPlacement` に
+            // 任せる。元の窓の矩形が取れない（壊れた窓）ときは config の位置へ倒す。
+            let (x, y, width, height, maximize) = match placement {
+                Placement::FromConfig => (
+                    config.window.x,
+                    config.window.y,
+                    config.window.width,
+                    config.window.height,
+                    config.window.is_maximized,
+                ),
+                Placement::CascadeFrom(source) => match placement::cascade_from(source) {
+                    Some((x, y, w, h)) => (x, y, w, h, false),
+                    None => (
+                        config.window.x,
+                        config.window.y,
+                        config.window.width,
+                        config.window.height,
+                        false,
+                    ),
+                },
+            };
 
             let title_wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
             let title_pcwstr = PCWSTR(title_wide.as_ptr());
@@ -172,10 +162,10 @@ impl MainWindow {
                 class_name,
                 title_pcwstr,
                 WS_OVERLAPPEDWINDOW | WS_VISIBLE | WS_CLIPCHILDREN,
-                config.window.x,
-                config.window.y,
-                config.window.width,
-                config.window.height,
+                x,
+                y,
+                width,
+                height,
                 None,
                 None,
                 Some(instance.into()),
@@ -190,13 +180,7 @@ impl MainWindow {
             // 保存値が `GetWindowPlacement` 由来のワークスペース座標だから（`placement` の
             // 「座標系」節）。上の `CreateWindowExW` へ渡した座標は、この直後に上書きされる
             // 初期値にすぎない。
-            placement::restore_saved_placement(
-                handle,
-                config.window.x,
-                config.window.y,
-                config.window.width,
-                config.window.height,
-            );
+            placement::restore_saved_placement(handle, x, y, width, height);
             // 前回終了時のモニターが外れている（外部ディスプレイを抜いた等）と、復元した窓は
             // 見えない場所で生き続けて操作できなくなる。判定は `GetWindowRect` の
             // スクリーン座標に対して行うので、設定ファイルの座標系に依存しない。
@@ -305,7 +289,7 @@ impl MainWindow {
                 );
             }
 
-            if config.window.is_maximized {
+            if maximize {
                 let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
                     handle,
                     windows::Win32::UI::WindowsAndMessaging::SW_SHOWMAXIMIZED,
@@ -323,52 +307,8 @@ impl MainWindow {
             // 開けない）場合や「最近」を無効化したまま起動した場合もここで確実に反映される。
             post_app_message(handle, AppMessage::PublishJumpList);
 
-            Ok(Self {
-                handle,
-                ole_initialized,
-                gdiplus_token,
-            })
+            Ok(Self { handle })
         }
-    }
-
-    pub fn run(&mut self) -> Result<(), windows::core::Error> {
-        use crate::presentation::key_event_filter::KeyEventFilter;
-        let filter = KeyEventFilter::new(self.handle);
-        unsafe {
-            let mut message = windows::Win32::UI::WindowsAndMessaging::MSG::default();
-            while GetMessageW(&mut message, None, 0, 0).into() {
-                if filter.process_keydown(&message) {
-                    continue;
-                }
-                // ホイールはフォーカスを持つ窓へ届くが、タブバーはフォーカスを取らないので
-                // 帯の上で回しても永久に届かない。カーソル下がタブバーのときだけ宛先を
-                // 振り替える（#1257）。他コントロールの経路はそのまま。
-                crate::presentation::components::tab_control::retarget_wheel(&mut message);
-                // プレビューペインも同じ理由でフォーカスを取らないことがある（画像を見ている間は
-                // 一覧にフォーカスが残る）。カーソル下がペインならそちらへ振り替える（#1362）。
-                crate::presentation::components::preview_host::retarget_wheel(&mut message);
-                // ジョブ一覧（#2019）はモードレスなので、`Tab` の巡回と `Esc` の取り消しは
-                // ここで `IsDialogMessageW` を通さないと一切効かない（進捗ダイアログで両方
-                // 効かないのはこれが無いため）。宛先が一覧とその子のときだけ通す。
-                if crate::presentation::dialogs::job_list_dialog::pretranslate(&message) {
-                    continue;
-                }
-                let _ = TranslateMessage(&message);
-                DispatchMessageW(&message);
-            }
-            // 初期化と同一の UI スレッドで GDI+ / OLE を解放する（new() の startup /
-            // OleInitialize と対称）。GDI+ は描画が終わってから、OLE より先に落とす。
-            if let Some(token) = self.gdiplus_token.take() {
-                crate::presentation::gdiplus::shutdown(token);
-            }
-            // OleInitialize が成功した（このスレッドが OLE 初期化を所有する）場合のみ呼ぶ。
-            // クリップボードのフラッシュ（#872）は `WindowState` が生きている `WM_DESTROY`
-            // （`handle_wm_destroy`）で所有判定つきに済ませてある。
-            if self.ole_initialized {
-                windows::Win32::System::Ole::OleUninitialize();
-            }
-        }
-        Ok(())
     }
 
     extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -446,22 +386,44 @@ impl MainWindow {
                                 token_refresh_target(&*state_ptr, timer_id)
                             {
                                 // 6 サービスのバックグラウンドトークン更新分岐を 1 本のテーブルへ集約 (#687)。
+                                //
+                                // タイマーは全窓が張るが、叩くのは最初に建った生存窓だけ（#798）。
+                                // 窓ごとに叩くと同じ refresh token で同時に更新し、使い捨ての
+                                // refresh token を持つサービス（Box）で片方が invalid_grant になる。
+                                // primary が閉じれば次に古い窓が自動的に担う（判定が台帳側にある）。
+                                if !crate::presentation::windows::window_registry::is_primary(hwnd)
+                                {
+                                    return LRESULT(0);
+                                }
                                 let hwnd_val = hwnd.0 as isize;
                                 std::thread::spawn(move || {
-                                    let hwnd_clone = windows::Win32::Foundation::HWND(
-                                        hwnd_val as *mut std::ffi::c_void,
-                                    );
-                                    match auth_service.try_background_refresh() {
+                                    let result = auth_service.try_background_refresh();
+                                    // 配送先は**完了時に**引き直す（#798 レビュー）。更新中に
+                                    // この窓だけを閉じると、固定した HWND への投函は失敗して
+                                    // 捨てられ、`TokenRefreshFailed` が一度も処理されないまま
+                                    // 残る窓が動き続ける。元の窓が無ければ**昇格した primary**
+                                    // へ届ける——失敗処理は届いた窓のタイマーを止めるので、
+                                    // 最後にアクティブだった窓へ倒すと primary のタイマーが残る。
+                                    let Some(target) =
+                                        crate::presentation::windows::window_registry::alive_or_primary(
+                                            windows::Win32::Foundation::HWND(
+                                                hwnd_val as *mut std::ffi::c_void,
+                                            ),
+                                        )
+                                    else {
+                                        return;
+                                    };
+                                    match result {
                                         Ok(true) => {
                                             post_app_message(
-                                                hwnd_clone,
+                                                target,
                                                 AppMessage::TokenRefreshed(service),
                                             );
                                         }
                                         Ok(false) => {}
                                         Err(e) => {
                                             post_app_message(
-                                                hwnd_clone,
+                                                target,
                                                 AppMessage::TokenRefreshFailed(service, e),
                                             );
                                         }

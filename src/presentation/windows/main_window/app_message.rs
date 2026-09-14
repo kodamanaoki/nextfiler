@@ -356,6 +356,14 @@ pub enum AppMessage {
     /// 外部アプリ / コマンドライン / 二重起動からの要求（#487）。IPC 受信スレッド（背景）が
     /// `post_app_message` で載せるほか、第 1 インスタンス自身の起動引数もこの経路で処理する。
     IpcCommand(crate::infrastructure::single_instance::IpcCommand),
+
+    /// 新しいトップレベルウィンドウを建てる（#798）。「新しいウィンドウ」コマンドと IPC の
+    /// `--new-window` が投函する。**投函で受けるのは借用のため**——`CreateWindowExW` は新しい
+    /// 窓の `WM_CREATE` の中でフォーカスを動かし、元の窓の子コントロールへ `WM_KILLFOCUS` →
+    /// `WM_NOTIFY` が同期で届く。`&mut WindowState` を握ったコマンドハンドラーから直に
+    /// 建てると、その配送で作られる `&mut WindowState` と重なる（`popup_host` と同じ族）。
+    /// 受信側は共有サービス群の `Arc` を値で取り出して借用を閉じてから建てる。
+    OpenWindow(crate::presentation::windows::window_state::WindowOpen),
 }
 
 /// [`ModalDialogKind::CloudLoginConfirm`] が運ぶ要求（#1957）。

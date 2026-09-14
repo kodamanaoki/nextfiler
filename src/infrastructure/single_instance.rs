@@ -39,6 +39,50 @@ pub fn classify_paths<F>(paths: Vec<PathBuf>, is_dir: F) -> IpcCommand
 where
     F: Fn(&PathBuf) -> bool,
 {
+    classify_paths_with(paths, is_dir, LaunchSwitches::default())
+}
+
+/// argv から剥がした起動スイッチ（#798）。パスではない引数はここへ集める。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LaunchSwitches {
+    /// `--new-window` / `-n`: 既存ウィンドウのタブではなく新しいウィンドウで開く。
+    pub new_window: bool,
+}
+
+/// argv（実行ファイル名を除く）からスイッチを剥がし、残りを返す。
+///
+/// **[`normalize_args`] より前に通す**——通さないと `absolutize_arg` が `--new-window` を
+/// カレントディレクトリ相対のパス `C:\cwd\--new-window` へ変形し、後段のどの判定にも
+/// 掛からないまま「開けない場所」としてタブになる（#1078 の `shell:` と同じ型の事故）。
+pub fn split_switches<I>(args: I) -> (LaunchSwitches, Vec<std::ffi::OsString>)
+where
+    I: IntoIterator<Item = std::ffi::OsString>,
+{
+    let mut switches = LaunchSwitches::default();
+    let mut rest = Vec::new();
+    for arg in args {
+        match arg.to_str() {
+            Some("--new-window") | Some("-n") => switches.new_window = true,
+            _ => rest.push(arg),
+        }
+    }
+    (switches, rest)
+}
+
+/// [`classify_paths`] のスイッチ付き版。`new_window` が立っていればディレクトリ判定を
+/// 待たずに [`IpcCommand::NewWindow`]（パス無しでも `Activate` にはならない——「新しい窓を
+/// 開け」と言われて前面化だけで済ませない）。
+pub fn classify_paths_with<F>(
+    paths: Vec<PathBuf>,
+    is_dir: F,
+    switches: LaunchSwitches,
+) -> IpcCommand
+where
+    F: Fn(&PathBuf) -> bool,
+{
+    if switches.new_window {
+        return IpcCommand::NewWindow(paths);
+    }
     if paths.is_empty() {
         return IpcCommand::Activate;
     }
@@ -329,9 +373,27 @@ where
     }
 }
 
+/// 第 1 インスタンス自身の起動引数から `--new-window` を**最初の 1 枚へ消費する**（#798）。
+///
+/// `--new-window` は「既存インスタンスに窓を足す」指定で、未起動なら足す先が無い。そのまま
+/// 起動時の既定の窓を建ててから [`IpcCommand::NewWindow`] を投函すると、1 回の起動で 2 枚
+/// 開く。戻り値は `(最初の窓が開くパス群, 残りのコマンド)`——パス群があれば最初の窓の
+/// タブ列に使い、コマンドは `Activate`（何もしない）へ落とす。パス無しの `--new-window` は
+/// 既定の窓 1 枚と同じ。他のコマンドはそのまま。
+pub fn consume_new_window_for_first_instance(
+    command: IpcCommand,
+) -> (Option<Vec<PathBuf>>, IpcCommand) {
+    match command {
+        IpcCommand::NewWindow(paths) if paths.is_empty() => (None, IpcCommand::Activate),
+        IpcCommand::NewWindow(paths) => (Some(paths), IpcCommand::Activate),
+        other => (None, other),
+    }
+}
+
 /// 実行ファイル名を除いたコマンドライン引数を [`IpcCommand`] へ分類する（本番用）。
 pub fn command_from_args() -> IpcCommand {
-    classify_paths(normalize_args(std::env::args_os().skip(1)), |p| p.is_dir())
+    let (switches, args) = split_switches(std::env::args_os().skip(1));
+    classify_paths_with(normalize_args(args), |p| p.is_dir(), switches)
 }
 
 /// argv（実行ファイル名を除く）を、[`IpcCommand`] へ載せられるパス列へ正規化する。
@@ -380,6 +442,74 @@ mod tests {
         assert_eq!(
             classify_paths(paths.clone(), |_| true),
             IpcCommand::ShowFolders(paths)
+        );
+    }
+
+    /// `--new-window` はパスではない（#798）。`normalize_args` へ流すと `absolutize_arg` が
+    /// カレント相対のパスへ変形するので、その前に剥がす。
+    #[test]
+    fn new_window_switch_is_not_a_path() {
+        use std::ffi::OsString;
+        let (switches, rest) =
+            split_switches(vec![OsString::from("--new-window"), OsString::from(r"C:")]);
+        assert!(switches.new_window);
+        assert_eq!(rest, vec![OsString::from(r"C:")]);
+        // 短い綴りも同じ。位置はどこでもよい。
+        let (switches, rest) = split_switches(vec![OsString::from(r"C:"), OsString::from("-n")]);
+        assert!(switches.new_window);
+        assert_eq!(rest, vec![OsString::from(r"C:")]);
+        // スイッチが無ければ何も剥がさない。
+        let (switches, rest) = split_switches(vec![OsString::from(r"C:")]);
+        assert_eq!(switches, LaunchSwitches::default());
+        assert_eq!(rest, vec![OsString::from(r"C:")]);
+
+        // 分類: スイッチが立っていればファイル混在でも `NewWindow`（親を開いて選択しない）。
+        let paths = vec![PathBuf::from(r"C:"), PathBuf::from(r"C:.txt")];
+        assert_eq!(
+            classify_paths_with(paths.clone(), |_| false, switches_new_window()),
+            IpcCommand::NewWindow(paths)
+        );
+    }
+
+    fn switches_new_window() -> LaunchSwitches {
+        LaunchSwitches { new_window: true }
+    }
+
+    /// 未起動で `--new-window <paths>` を実行したら、既定の窓＋パスの窓の 2 枚ではなく
+    /// **パスの窓 1 枚**で始まる。落ちるのは最初の窓を建てた後で `NewWindow` を投函する
+    /// 経路に戻ったとき。
+    #[test]
+    fn first_instance_consumes_new_window_into_the_first_window() {
+        let paths = vec![PathBuf::from(r"C:\a")];
+        assert_eq!(
+            consume_new_window_for_first_instance(IpcCommand::NewWindow(paths.clone())),
+            (Some(paths), IpcCommand::Activate)
+        );
+        // パス無しは既定の窓 1 枚と同じ（Activate は初回起動では何もしない）。
+        assert_eq!(
+            consume_new_window_for_first_instance(IpcCommand::NewWindow(vec![])),
+            (None, IpcCommand::Activate)
+        );
+        // 他のコマンドはそのまま通す（既定の窓を建ててからタブとして開く）。
+        let show = IpcCommand::ShowFolders(vec![PathBuf::from(r"C:\b")]);
+        assert_eq!(
+            consume_new_window_for_first_instance(show.clone()),
+            (None, show)
+        );
+    }
+
+    /// パス無しの `--new-window` は `Activate`（前面化）ではなく空の `NewWindow`
+    /// ——「新しい窓を開け」と言われて前面化だけで済ませない。
+    #[test]
+    fn new_window_without_paths_is_new_window_empty() {
+        assert_eq!(
+            classify_paths_with(vec![], |_| false, switches_new_window()),
+            IpcCommand::NewWindow(vec![])
+        );
+        // スイッチ無しの空は従来どおり Activate。
+        assert_eq!(
+            classify_paths_with(vec![], |_| false, LaunchSwitches::default()),
+            IpcCommand::Activate
         );
     }
 

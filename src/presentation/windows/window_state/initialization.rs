@@ -1,8 +1,10 @@
 use super::layout_state::{LayoutState, sanitize_splitter_pos};
 use super::pane_manager::PaneManager;
 use super::search_state::SearchState;
-use super::startup_tabs::{PaneSide, StartupTabs, resolve_startup_folder, startup_tabs};
-use super::state::{UIState, WindowServices, WindowState};
+use super::startup_tabs::{
+    PaneSide, StartupTabs, WindowOpen, resolve_startup_folder, startup_tabs,
+};
+use super::state::{UIState, WindowNotifiers, WindowServices, WindowState};
 use super::theme_state::ThemeState;
 use super::tree_view_state::TreeViewState;
 use super::ui_components::UIComponents;
@@ -52,6 +54,11 @@ impl Drop for UIState {
 }
 
 impl WindowState {
+    /// 単一窓の互換コンストラクタ。共有サービス群（[`SharedServices`]）をこの場で 1 つ組んで
+    /// [`WindowState::with_shared`] へ渡す。**製品は使わない**（`main` が組んだ共有群を全窓で
+    /// 使う）——残してあるのはテストが 1 窓ぶんの状態を組む口として。
+    ///
+    /// [`SharedServices`]: crate::presentation::windows::shared_services::SharedServices
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         config: &AppConfig,
@@ -86,74 +93,71 @@ impl WindowState {
         dropbox_fs: Option<Arc<dyn FileSystem>>,
         box_fs: Option<Arc<dyn FileSystem>>,
     ) -> Self {
-        // 起動時に復元した各クラウド FS を 1 つの共有ホルダーへ投入する。
-        // 以降、全ペイン/タブのルーターとツリービュー等がこの単一インスタンスを共有し、
-        // 同一アカウントはどこからでも同じ Arc に解決される（Arc::ptr_eq が同一性判定軸になる）。
-        //
-        // 書き出し形式のセル（#1885）は `main` が作ったものをそのまま共有する。復元済みの
-        // Google Drive の FS は既にこのセルを持っており、ルーターの遅延生成もここから受け取る
-        // ——別の実体を作ると、設定変更が片方の FS にしか届かない。
-        let cloud_fs = Arc::new(
-            crate::application::navigator::CloudFileSystems::with_export_formats(
-                google_export_formats,
-            ),
-        );
-        cloud_fs.set_sharepoint(sharepoint_fs);
-        cloud_fs.set_onedrive_business(onedrive_business_fs);
-        cloud_fs.set_onedrive_personal(onedrive_personal_fs);
-        cloud_fs.set_google_drive(google_drive_fs);
-        cloud_fs.set_dropbox(dropbox_fs);
-        cloud_fs.set_box_storage(box_fs);
-        // SharePoint トップ／サイトノードの ListView 合成リスティング（#609）で配下の
-        // サイト/ライブラリを列挙するため、登録フォルダー管理を共有ホルダーへ投入する。
-        cloud_fs.set_registered_folder_manager(registered_folder_manager.clone());
-        // クラウドセクション（cloud://）の ListView 合成リスティング（#656）で有効
-        // サービスを判定するため、設定ストアを共有ホルダーへ投入する。
-        cloud_fs.set_config_store(config_store.clone());
-        // 「ピン留め」セクション（pinned://）の ListView/ツリー合成リスティング（#657）で
-        // ピン一覧を列挙するため、ピン管理を生成・初期化して共有ホルダーへ投入する。config に
-        // pinned_folders が無ければ既定セット（デスクトップ/ダウンロード/ドキュメント）を seed
-        // する（seed 結果は次回保存時に config へ書き出され、以後は再 seed しない）。
-        let pinned_folder_manager =
-            Arc::new(crate::application::pinned_folder_manager::PinnedFolderManager::new());
-        pinned_folder_manager.load_state_or_seed(
-            config.pinned_folders.as_deref(),
-            crate::infrastructure::pinned_root_filesystem::default_pinned_paths(),
-        );
-        cloud_fs.set_pinned_folder_manager(pinned_folder_manager);
-
-        // ファイルタグ（#1317）。`config.toml` とは別ファイル（`tags.toml`）から読み込む。
-        // 読めなかった原本は最初の保存より前に退避しておく——空のタグ集合を書き戻すと、
-        // 手で付けたタグを取り戻す方法が無くなる（#1290 と同じ順序）。
-        let tag_repository = Arc::new(crate::infrastructure::tag_repository::TagRepository::new(
-            crate::infrastructure::app_paths::tags_file(),
+        use crate::presentation::windows::shared_services::{CloudSeeds, SharedServices};
+        let shared = Arc::new(SharedServices::new(
+            config,
+            fs,
+            shell_fs,
+            history_manager,
+            registered_folder_manager,
+            config_store,
+            factory,
+            providers,
+            archive_encoding,
+            archive_password,
+            auth_services,
+            google_export_formats,
+            CloudSeeds {
+                sharepoint: sharepoint_fs,
+                onedrive_business: onedrive_business_fs,
+                onedrive_personal: onedrive_personal_fs,
+                google_drive: google_drive_fs,
+                dropbox: dropbox_fs,
+                box_storage: box_fs,
+            },
         ));
-        let (tag_snapshot, tag_failure) = tag_repository.load();
-        tag_repository.preserve_if_unreadable(tag_failure);
-        let tag_manager = Arc::new(crate::application::tag_manager::TagManager::new());
-        tag_manager.load_state(tag_snapshot);
-        // 「タグ」セクション（`tag://`）と横断集約（`tag://{id}`, #1318）が同じ付与表を見る
-        // ように、表示側（`TagState`）へ渡す**前に**共有ホルダーへも投入する。別の実体を
-        // 持たせると、付け外しが集約ビューへ反映されないまま行のバッジだけが変わる。
-        cloud_fs.set_tag_manager(tag_manager.clone());
-        let tag_state = crate::presentation::itemviews::tag_badges::TagState::new(tag_manager);
+        let notifiers = WindowNotifiers {
+            file_operation: notifier,
+            list_directory: list_directory_notifier,
+            tree_expansion: tree_expansion_notifier,
+            role_resolved: role_resolved_notifier,
+            sort_done: sort_done_notifier,
+            preview_ready: preview_ready_notifier,
+            shortcut_resolved: shortcut_resolved_notifier,
+            duplicate_name_resolved: duplicate_name_resolved_notifier,
+            folder_size: folder_size_notifier,
+        };
+        Self::with_shared(config, shared, notifiers, WindowOpen::Startup)
+    }
 
-        // SFTP（sftp://）接続の共有ホルダー。専用 tokio ランタイム・known_hosts・接続キャッシュを
-        // 全ペイン/タブで共有する（クラウドの cloud_fs に相当）。ランタイムは初回の sftp:// 使用時に
-        // 遅延生成されるため、sftp を使わない起動ではスレッドを立てない。
-        let sftp_connections =
-            Arc::new(crate::infrastructure::sftp_filesystem::SftpConnections::new());
-
-        // FTP/FTPS（ftp:// / ftps://）接続の共有ホルダー。証明書 TOFU ストア・接続キャッシュを
-        // 全ペイン/タブで共有する。suppaftp は同期のため専用ランタイムは持たない。
-        let ftp_connections =
-            Arc::new(crate::infrastructure::ftp_filesystem::FtpConnections::new());
-
-        // WebDAV（webdav:// / davs://）接続の共有ホルダー。証明書 TOFU ストア・接続キャッシュを
-        // 全ペイン/タブで共有する。HTTP のため接続プールは reqwest 内部に委ねる。
-        let webdav_connections =
-            Arc::new(crate::infrastructure::webdav_filesystem::WebDavConnections::new());
-        let s3_connections = Arc::new(crate::infrastructure::s3_filesystem::S3Connections::new());
+    /// 窓 1 枚ぶんの状態を、プロセス共有のサービス群から組む（#798）。
+    ///
+    /// ここで**新しく作る**のは窓の物だけ（ペイン・ツリー・レイアウト・テーマ・監視・Undo …）。
+    /// クラウド FS 保管庫・タグ・接続保管庫は `shared` から `Arc` を複製するだけで、2 枚目の
+    /// 窓を建てても `tags.toml` を読み直したり SFTP へ繋ぎ直したりしない。
+    pub fn with_shared(
+        config: &AppConfig,
+        shared: Arc<crate::presentation::windows::shared_services::SharedServices>,
+        notifiers: WindowNotifiers,
+        open: WindowOpen,
+    ) -> Self {
+        let fs = shared.file_system.clone();
+        let shell_fs = shared.shell_fs.clone();
+        let cloud_fs = shared.cloud_fs.clone();
+        let auth_services = shared.auth_services.clone();
+        let sftp_connections = shared.sftp_connections.clone();
+        let ftp_connections = shared.ftp_connections.clone();
+        let webdav_connections = shared.webdav_connections.clone();
+        let s3_connections = shared.s3_connections.clone();
+        let factory = shared.archive_factory.clone_box();
+        let providers = shared.archive_providers.clone();
+        // 「タグ」セクションと同じ付与表を見る表示側（`TagState`）。別の実体を持たせると、
+        // 付け外しが集約ビューへ反映されないまま行のバッジだけが変わる。
+        let tag_state = crate::presentation::itemviews::tag_badges::TagState::new(
+            cloud_fs
+                .tag_manager()
+                .expect("SharedServices always seeds the tag manager"),
+        );
 
         // 起動時に各ペインが開く場所は `startup_tabs` が config だけから決める（#1472）。
         // 「前回のセッションを復元 / 固定フォルダー / ホーム」の分岐と、復元パスの足切りに
@@ -209,7 +213,36 @@ impl WindowState {
             make_pane(&StartupTabs::single(resolved))
         };
 
-        let mut pane_manager = PaneManager::new(build_pane(PaneSide::Left));
+        // 左ペインだけは開く場所が先に決まっていることがある（#798: 「新しいウィンドウ」と
+        // `--new-window <path>`）。そのときは config の起動時の判断を通さない——復元モードで
+        // 前回セッションのタブ列が新しい窓へ複製される。右ペインは常に config の判断で組む。
+        let left = match &open {
+            WindowOpen::Startup => build_pane(PaneSide::Left),
+            WindowOpen::Tabs(tabs) => {
+                // 固定フォルダーと同じく、書庫を「その場所」として解釈し直す（argv の
+                // `--new-window C:\a.zip` は生の物理パスで届く）。判定にはルーターが要るので
+                // 一度組んでから、綴りが変わったときだけ組み直す（`build_pane` と同じ形）。
+                let pane = make_pane(tabs);
+                let resolved: Vec<_> = tabs
+                    .tabs
+                    .iter()
+                    .map(|raw| {
+                        resolve_startup_folder(raw.clone(), |p| {
+                            pane.active_tab().navigator.is_archive_file(p)
+                        })
+                    })
+                    .collect();
+                if resolved == tabs.tabs {
+                    pane
+                } else {
+                    make_pane(&StartupTabs {
+                        tabs: resolved,
+                        active_index: tabs.active_index,
+                    })
+                }
+            }
+        };
+        let mut pane_manager = PaneManager::new(left);
 
         if config.window.is_dual_pane {
             pane_manager.panes.push(build_pane(PaneSide::Right));
@@ -332,10 +365,10 @@ impl WindowState {
         let services = WindowServices {
             job_manager: None,
             auth_services,
-            history_manager,
-            registered_folder_manager,
-            config_repository: Some(config_store),
-            tag_repository: Some(tag_repository),
+            history_manager: shared.history_manager.clone(),
+            registered_folder_manager: shared.registered_folder_manager.clone(),
+            config_repository: Some(shared.config_store.clone()),
+            tag_repository: Some(shared.tag_repository.clone()),
             file_system: fs,
             shell_fs,
             cloud_fs,
@@ -343,15 +376,15 @@ impl WindowState {
             ftp_connections,
             webdav_connections,
             s3_connections,
-            file_operation_notifier: notifier,
-            list_directory_notifier,
-            tree_expansion_notifier,
-            role_resolved_notifier,
-            sort_done_notifier,
-            preview_ready_notifier,
-            shortcut_resolved_notifier,
-            duplicate_name_resolved_notifier,
-            folder_size_notifier,
+            file_operation_notifier: notifiers.file_operation,
+            list_directory_notifier: notifiers.list_directory,
+            tree_expansion_notifier: notifiers.tree_expansion,
+            role_resolved_notifier: notifiers.role_resolved,
+            sort_done_notifier: notifiers.sort_done,
+            preview_ready_notifier: notifiers.preview_ready,
+            shortcut_resolved_notifier: notifiers.shortcut_resolved,
+            duplicate_name_resolved_notifier: notifiers.duplicate_name_resolved,
+            folder_size_notifier: notifiers.folder_size,
             role_resolver: Arc::new(
                 crate::infrastructure::system_icon::DefaultRoleResolver::new(icon_tuning.clone()),
             ),
@@ -366,8 +399,8 @@ impl WindowState {
             shortcut_resolver: Arc::new(crate::infrastructure::shortcut::NativeShortcutResolver),
             archive_factory: factory,
             archive_providers: providers,
-            archive_encoding,
-            archive_password,
+            archive_encoding: shared.archive_encoding.clone(),
+            archive_password: shared.archive_password.clone(),
             dialog_service: Arc::new(crate::presentation::dialogs::service::WindowsDialogService),
             view_factory: Arc::new(
                 crate::presentation::components::view_factory::WindowsViewFactory,
@@ -377,6 +410,7 @@ impl WindowState {
             ),
             published_jump_list: None,
             jump_list_recent_enabled: config.jump_list_recent_enabled(),
+            shared: Some(shared),
         };
 
         WindowState { ui, services }

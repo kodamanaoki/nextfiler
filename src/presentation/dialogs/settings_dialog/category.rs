@@ -68,11 +68,6 @@ pub struct PanelDeps<'a> {
     /// migemo 辞書の読み込み状態（#864）。パネルが「設定したのに効いていない」を出すために使う。
     /// 辞書はここで読まない——パネルは UI スレッドで作られるため（読み込みは背景スレッド）。
     pub migemo: &'a crate::presentation::windows::window_state::MigemoState,
-    /// 設定ダイアログの親＝メインウィンドウ（#1504）。設定ダイアログ自身の HWND ではない。
-    ///
-    /// パネルから `AppMessage` を投げるために要る（設定の読み込みは OK を待たずに効くので、
-    /// ダイアログ本体の OK 経路には相乗りできない）。
-    pub parent_hwnd: HWND,
 }
 
 /// カテゴリのパネルを生成する関数。引数は (コンテナ HWND, フォント, DPI, 依存)。
@@ -349,9 +344,7 @@ pub const CATEGORIES: &[CategorySpec] = &[
         id: "settings-transfer",
         i18n_key: "dialog-settings-category-settings-transfer",
         parent: None,
-        make_panel: Some(|hwnd, font, dpi, deps| {
-            panel_settings_transfer::create(hwnd, font, dpi, deps.parent_hwnd)
-        }),
+        make_panel: Some(|hwnd, font, dpi, _deps| panel_settings_transfer::create(hwnd, font, dpi)),
     },
 ];
 
@@ -470,7 +463,6 @@ mod tests {
             config: &config,
             registered_folder_manager: &manager,
             migemo: &migemo,
-            parent_hwnd: HWND::default(),
         };
 
         for category in CATEGORIES {

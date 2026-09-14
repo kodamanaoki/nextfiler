@@ -98,6 +98,7 @@ toast-pane-sync-needs-dual = Pane sync requires the dual-pane view
 toast-pane-swap-needs-dual = Swapping panes requires the dual-pane view
 toast-compare-needs-dual = Folder comparison requires the dual-pane view
 toast-compare-marked = Marked {$count} differing item(s)
+menu-file-new-window = New Window(&N)
 menu-file-exit = Exit(&X)
 menu-file-open = Open(&O)
 menu-open-in-new-tab = Open in New Tab(&N)
@@ -293,6 +294,7 @@ confirm-duplicate = Duplicate { $count } item(s)?
 # Command palette (#42) command display names
 cmd-file-open = Open
 cmd-file-properties = Change Attributes
+cmd-file-new-window = New window
 cmd-file-exit = Exit
 cmd-edit-copy = Copy
 cmd-edit-move = Move

@@ -392,8 +392,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ) as Arc<dyn nextfiler::domain::FileSystem>);
     }
 
-    let mut window = MainWindow::new(
-        infrastructure::i18n::APP_NAME,
+    // 履歴と登録フォルダーはプロセスで 1 回だけ config から復元する（窓ごとに読み直すと、
+    // 2 枚目の窓を建てたときに 1 枚目が積んだ履歴を config の古い値で上書きする）。
+    if let Some(history_config) = &config.history {
+        history_manager.load_state(history_config).ok();
+    }
+    if let Some(folders) = &config.registered_folders {
+        registered_folder_manager.load_state(folders);
+    }
+
+    // プロセス単位の共有サービス群（#798）。全窓がこの 1 つを持つ。
+    use nextfiler::presentation::windows::shared_services::{CloudSeeds, SharedServices};
+    let shared = Arc::new(SharedServices::new(
+        &config,
         fs,
         shell_fs,
         history_manager,
@@ -405,12 +416,43 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         archive_password,
         auth_services,
         google_export_formats,
-        sharepoint_fs,
-        onedrive_business_fs,
-        onedrive_personal_fs,
-        google_drive_fs,
-        dropbox_fs,
-        box_fs,
+        CloudSeeds {
+            sharepoint: sharepoint_fs,
+            onedrive_business: onedrive_business_fs,
+            onedrive_personal: onedrive_personal_fs,
+            google_drive: google_drive_fs,
+            dropbox: dropbox_fs,
+            box_storage: box_fs,
+        },
+    ));
+
+    // UI スレッドの初期化（OLE / GDI+）。窓より長く生かす——`Drop` が全窓の後に走るよう、
+    // 窓のハンドルより前に宣言する（#798）。
+    let _ui_thread = nextfiler::presentation::windows::ui_thread::init();
+
+    // `--new-window <paths>` で未起動から起動したなら、そのパス群を**最初の 1 枚**に使う
+    // （#798 レビュー）。既定の窓を建ててから `NewWindow` を投函すると 2 枚開く。
+    // 書庫の解釈（`C:\a.zip` を中へ入る場所として読む）は `WindowState::with_shared` が
+    // ルーターを組んでから行うので、ここでは書庫を見ない述語で `VirtualPath` にするだけ。
+    let (first_window_paths, startup_command) =
+        single_instance::consume_new_window_for_first_instance(startup_command);
+    let first_open = match first_window_paths {
+        Some(paths) => nextfiler::presentation::windows::window_state::WindowOpen::Tabs(
+            nextfiler::presentation::windows::window_state::startup_tabs::StartupTabs {
+                tabs: paths
+                    .iter()
+                    .map(|p| single_instance::virtual_path_from_arg(p, |_| false))
+                    .collect(),
+                active_index: 0,
+            },
+        ),
+        None => nextfiler::presentation::windows::window_state::WindowOpen::Startup,
+    };
+    let window = MainWindow::new(
+        infrastructure::i18n::APP_NAME,
+        shared,
+        first_open,
+        nextfiler::presentation::windows::main_window::Placement::FromConfig,
     )?;
 
     // IPC 受信スレッドを起動する（背景）。受信コマンドは AppMessage 経由で UI スレッドへ渡す。
@@ -432,12 +474,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
+    // 宛先は配送のたびに台帳から引く（#798）——最後にアクティブだった窓。起動時の HWND を
+    // 握ったままにすると、その窓を閉じた後の要求が壊れた HWND へ投函されて消える。
     if let Some(ipc_server) = ipc_server {
-        let hwnd_val = window.handle.0 as isize;
         std::thread::spawn(move || {
             ipc_server.serve(|cmd| {
-                let hwnd = windows::Win32::Foundation::HWND(hwnd_val as *mut std::ffi::c_void);
-                post_app_message(hwnd, AppMessage::IpcCommand(cmd));
+                match nextfiler::presentation::windows::window_registry::most_recent() {
+                    Some(hwnd) => {
+                        post_app_message(hwnd, AppMessage::IpcCommand(cmd));
+                    }
+                    None => log::warn!("IPC command dropped: no window is open ({cmd:?})"),
+                }
             });
         });
     }
@@ -466,7 +513,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         post_app_message(window.handle, AppMessage::IpcCommand(startup_command));
     }
 
-    window.run()?;
+    nextfiler::presentation::windows::ui_thread::run_message_loop();
 
     Ok(())
 }

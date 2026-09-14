@@ -279,6 +279,37 @@ pub fn ensure_window_reachable(hwnd: HWND) {
     move_and_center(hwnd, &target, &monitors.primary);
 }
 
+/// カスケードのずらし幅。単位は `rcNormalPosition` のもの（保存値と同じ）。Explorer / Files の
+/// 新規窓と同程度。実測（#798、主モニター 150%）では画面上 27px＝40 DIP ずれた——
+/// `SetWindowPlacement` へ渡す値は保存値と同じ規則で扱われるので、物理 px を期待しない。
+pub const CASCADE_OFFSET_PX: i32 = 40;
+
+/// `source` の**通常時の矩形**を右下へ [`CASCADE_OFFSET_PX`] ずらした矩形を返す（#798）。
+///
+/// 純粋関数。画面内へ収める判断は含めない——建てた後に [`ensure_window_reachable`] が
+/// 見る（元の窓がモニターの端にあっても、新しい窓が消えるのはそれで防げる）。
+pub fn cascaded(source: &RECT) -> RECT {
+    RECT {
+        left: source.left + CASCADE_OFFSET_PX,
+        top: source.top + CASCADE_OFFSET_PX,
+        right: source.right + CASCADE_OFFSET_PX,
+        bottom: source.bottom + CASCADE_OFFSET_PX,
+    }
+}
+
+/// 新しい窓を `source` からカスケードで置くときの `(x, y, width, height)`。
+///
+/// **ワークスペース座標**（`GetWindowPlacement` の `rcNormalPosition`）で返す。使う側は
+/// 保存値と同じく [`restore_saved_placement`]（`SetWindowPlacement`）へ渡すこと——
+/// `CreateWindowExW` / `SetWindowPos` にそのまま渡すと、タスクバーを上端／左端に置いた
+/// 環境でその厚みぶんずれる（モジュール冒頭の「座標系」節）。`rcNormalPosition` を採るのは
+/// 元の窓が最大化中でも「復元したときの大きさ」で建てるため。矩形が取れない（壊れた窓）
+/// なら `None`。
+pub fn cascade_from(source: HWND) -> Option<(i32, i32, i32, i32)> {
+    let r = cascaded(&window_placement(source)?.rcNormalPosition);
+    Some((r.left, r.top, width_of(&r), height_of(&r)))
+}
+
 /// 主モニターの作業領域中央へ移動する（`center-window` コマンド）。
 ///
 /// 最大化・最小化中は先に復元する。「中央へ」と言われて最大化のままでは何も起きないため。
