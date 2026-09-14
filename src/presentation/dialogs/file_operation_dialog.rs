@@ -140,6 +140,13 @@ pub struct TransferDestChoice {
     pub new_name: Option<String>,
 }
 
+/// リンク作成の宛先入力で確定した内容（#1342）。どれも「画面に出ていた値」。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreateLinkChoice {
+    pub dest: String,
+    pub mode: crate::domain::link::LinkMode,
+}
+
 /// 任意行の本体コントロールの見た目。**レイアウトが知る必要のあることだけ**をここに出す。
 ///
 /// 行を足すたびにレイアウト計算へ分岐が増えないよう、位置と幅は共通のままにして、
@@ -250,6 +257,36 @@ enum ExtraRowKind {
     /// （`is_generatable_name`）は呼び出し側が行う——ここが返すのは打たれた文字列そのもの。
     /// Shift+Enter の意味づけは持たない。
     DestName(String),
+    /// リンクの種類（#1342）。候補は `LinkModeChoice::ALL` の並び（シンボリックリンク /
+    /// ハードリンクかジャンクション）。
+    ///
+    /// 候補から選ぶだけなので `CBS_DROPDOWNLIST`。この行を持たせるのはリンク作成の宛先入力
+    /// （`show_create_link`）だけ。Shift+Enter の意味づけは持たない。
+    LinkMode(LinkModeChoice),
+    /// シンボリックリンクを相対パスで保存するか（#1342）。チェックボックス。
+    ///
+    /// ハードリンク / ジャンクションでは読まれない（画面に出ていた値をそのまま返し、畳むのは
+    /// [`link_mode_value`]）。
+    RelativeLink(bool),
+}
+
+/// 「種類」コンボの候補（#1342）。`LinkMode` からフラグを外したもの——相対パスは別のチェック
+/// 行が持つ。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkModeChoice {
+    Symbolic,
+    HardOrJunction,
+}
+
+impl LinkModeChoice {
+    pub const ALL: [LinkModeChoice; 2] = [Self::Symbolic, Self::HardOrJunction];
+
+    fn label_key(self) -> &'static str {
+        match self {
+            Self::Symbolic => "op-link-mode-symbolic",
+            Self::HardOrJunction => "op-link-mode-hard",
+        }
+    }
 }
 
 impl ExtraRowKind {
@@ -267,13 +304,15 @@ impl ExtraRowKind {
             Self::SeparateArchives(_) => "op-compress-separate",
             Self::ConflictPolicy(_) => "op-transfer-conflict-label",
             Self::DestName(_) => "op-transfer-as-name-label",
+            Self::LinkMode(_) => "op-link-mode-label",
+            Self::RelativeLink(_) => "op-link-relative",
         }
     }
 
     /// 本体コントロールの見た目。
     fn shape(&self) -> ExtraShape {
         match self {
-            Self::Format(_) | Self::Level { .. } | Self::ConflictPolicy(_) => {
+            Self::Format(_) | Self::Level { .. } | Self::ConflictPolicy(_) | Self::LinkMode(_) => {
                 ExtraShape::Combo { editable: false }
             }
             Self::Size { .. } => ExtraShape::Combo { editable: true },
@@ -282,7 +321,8 @@ impl ExtraRowKind {
             Self::MoveSelection(_)
             | Self::SkipSingleRoot(_)
             | Self::EnterCreatedDir(_)
-            | Self::SeparateArchives(_) => ExtraShape::Checkbox,
+            | Self::SeparateArchives(_)
+            | Self::RelativeLink(_) => ExtraShape::Checkbox,
         }
     }
 
@@ -311,7 +351,13 @@ impl ExtraRowKind {
             | Self::MoveSelection(_)
             | Self::SkipSingleRoot(_)
             | Self::EnterCreatedDir(_)
-            | Self::SeparateArchives(_) => Vec::new(),
+            | Self::SeparateArchives(_)
+            | Self::RelativeLink(_) => Vec::new(),
+            // 並び順は `LinkModeChoice::ALL` そのまま。インデックスで引き戻すので順序が命。
+            Self::LinkMode(_) => LinkModeChoice::ALL
+                .iter()
+                .map(|choice| crate::infrastructure::i18n::tr(choice.label_key()))
+                .collect(),
         }
     }
 
@@ -323,13 +369,15 @@ impl ExtraRowKind {
             Self::ConflictPolicy(selected) => {
                 UnattendedPolicy::CHOICES.iter().position(|c| c == selected)
             }
+            Self::LinkMode(selected) => LinkModeChoice::ALL.iter().position(|c| c == selected),
             Self::Size { .. }
             | Self::Password(_)
             | Self::DestName(_)
             | Self::MoveSelection(_)
             | Self::SkipSingleRoot(_)
             | Self::EnterCreatedDir(_)
-            | Self::SeparateArchives(_) => None,
+            | Self::SeparateArchives(_)
+            | Self::RelativeLink(_) => None,
         }
     }
 
@@ -342,7 +390,9 @@ impl ExtraRowKind {
             | Self::SkipSingleRoot(_)
             | Self::EnterCreatedDir(_)
             | Self::SeparateArchives(_)
-            | Self::ConflictPolicy(_) => None,
+            | Self::ConflictPolicy(_)
+            | Self::LinkMode(_)
+            | Self::RelativeLink(_) => None,
             Self::Size { text, .. } => Some(text),
             Self::Password(text) | Self::DestName(text) => Some(text),
         }
@@ -354,13 +404,15 @@ impl ExtraRowKind {
             Self::MoveSelection(checked)
             | Self::SkipSingleRoot(checked)
             | Self::EnterCreatedDir(checked)
-            | Self::SeparateArchives(checked) => Some(*checked),
+            | Self::SeparateArchives(checked)
+            | Self::RelativeLink(checked) => Some(*checked),
             Self::Format(_)
             | Self::Level { .. }
             | Self::Size { .. }
             | Self::Password(_)
             | Self::DestName(_)
-            | Self::ConflictPolicy(_) => None,
+            | Self::ConflictPolicy(_)
+            | Self::LinkMode(_) => None,
         }
     }
 
@@ -388,6 +440,13 @@ impl ExtraRowKind {
                     *selected = *current;
                 }
             }
+            Self::LinkMode(selected) => {
+                if let Some(current) =
+                    DialogState::selected_index(control).and_then(|i| LinkModeChoice::ALL.get(i))
+                {
+                    *selected = *current;
+                }
+            }
             // 編集欄を持つ種別は、候補を選んでも手で打っても文字列が最新の値。
             Self::Size { text, .. } => *text = DialogState::get_edit_text(control),
             Self::Password(text) | Self::DestName(text) => {
@@ -396,7 +455,8 @@ impl ExtraRowKind {
             Self::MoveSelection(checked)
             | Self::SkipSingleRoot(checked)
             | Self::EnterCreatedDir(checked)
-            | Self::SeparateArchives(checked) => *checked = DialogState::is_checked(control),
+            | Self::SeparateArchives(checked)
+            | Self::RelativeLink(checked) => *checked = DialogState::is_checked(control),
         }
     }
 }
@@ -521,7 +581,9 @@ fn compress_choice(name: String, extra: Vec<ExtraRowKind>) -> CompressChoice {
             | ExtraRowKind::SkipSingleRoot(_)
             | ExtraRowKind::EnterCreatedDir(_)
             | ExtraRowKind::ConflictPolicy(_)
-            | ExtraRowKind::DestName(_) => {}
+            | ExtraRowKind::DestName(_)
+            | ExtraRowKind::LinkMode(_)
+            | ExtraRowKind::RelativeLink(_) => {}
         }
     }
     // 行が消える経路は無いが、既定（ZIP / 標準）へ倒して型で穴を塞いでおく。
@@ -586,6 +648,41 @@ fn conflict_policy_value(kinds: &[ExtraRowKind]) -> Option<UnattendedPolicy> {
             _ => None,
         })
         .flatten()
+}
+
+/// リンク作成の宛先入力ダイアログが載せる任意行（#1342）。「種類」コンボと「相対パスで作成」
+/// チェックの 2 行固定。並びと組み立て・読み取り（[`link_mode_value`]）を隣に置く
+/// （[`compress_rows`] と同じ理由）。
+fn create_link_rows(initial: crate::domain::link::LinkMode) -> Vec<ExtraRowKind> {
+    let (choice, relative) = match initial {
+        crate::domain::link::LinkMode::Symbolic { relative } => {
+            (LinkModeChoice::Symbolic, relative)
+        }
+        crate::domain::link::LinkMode::HardOrJunction => (LinkModeChoice::HardOrJunction, false),
+    };
+    vec![
+        ExtraRowKind::LinkMode(choice),
+        ExtraRowKind::RelativeLink(relative),
+    ]
+}
+
+/// 任意行の確定値から「リンクの種類」を取り出す（[`create_link_rows`] の対、#1342）。
+/// 「種類」コンボが `Symbolic` のときだけ「相対パスで作成」チェックの値を畳み込む。
+/// 行が無ければ `Symbolic { relative: false }`。
+fn link_mode_value(kinds: &[ExtraRowKind]) -> crate::domain::link::LinkMode {
+    let choice = kinds.iter().find_map(|kind| match kind {
+        ExtraRowKind::LinkMode(c) => Some(*c),
+        _ => None,
+    });
+    let relative = kinds
+        .iter()
+        .any(|kind| matches!(kind, ExtraRowKind::RelativeLink(true)));
+    match choice {
+        Some(LinkModeChoice::HardOrJunction) => crate::domain::link::LinkMode::HardOrJunction,
+        Some(LinkModeChoice::Symbolic) | None => {
+            crate::domain::link::LinkMode::Symbolic { relative }
+        }
+    }
 }
 
 enum DialogMode {
@@ -1666,6 +1763,30 @@ impl FileOperationDialog {
             }))
     }
 
+    /// リンク作成の宛先入力（#1342）。「種類」コンボと「相対パスで作成」チェックを添える。
+    pub fn show_create_link(
+        &self,
+        title: &str,
+        initial_path: &str,
+        initial_mode: crate::domain::link::LinkMode,
+        history: Vec<String>,
+        h_font: HFONT,
+    ) -> anyhow::Result<Option<CreateLinkChoice>> {
+        Ok(self
+            .show_inner(
+                title,
+                initial_path,
+                history,
+                h_font,
+                create_link_rows(initial_mode),
+                false,
+            )?
+            .map(|(dest, extra)| CreateLinkChoice {
+                dest,
+                mode: link_mode_value(&extra),
+            }))
+    }
+
     fn show_inner(
         &self,
         title: &str,
@@ -2342,5 +2463,60 @@ mod tests {
             Some(UnattendedPolicy::KeepBoth),
             "名前の行が前に並んでも衝突時の値は引ける"
         );
+    }
+
+    /// リンク作成の宛先入力は「種類」コンボと「相対パスで作成」チェックの 2 行固定（#1342）。
+    ///
+    /// 落ちる条件: 行数がずれる、コンボが編集可能（`CBS_DROPDOWN`）になる、候補数が
+    /// `LinkModeChoice::ALL` と合わない、初期選択が渡した `initial` と食い違う。
+    #[test]
+    fn create_link_rows_are_a_combo_and_a_checkbox() {
+        let rows = create_link_rows(crate::domain::link::LinkMode::Symbolic { relative: false });
+        assert_eq!(rows.len(), 2);
+        assert!(matches!(rows[0], ExtraRowKind::LinkMode(LinkModeChoice::Symbolic)));
+        assert!(matches!(
+            rows[0].shape(),
+            ExtraShape::Combo { editable: false }
+        ));
+        assert_eq!(rows[0].items().len(), 2);
+        assert_eq!(rows[0].initial_index(), Some(0));
+        assert!(matches!(rows[1], ExtraRowKind::RelativeLink(false)));
+        assert!(matches!(rows[1].shape(), ExtraShape::Checkbox));
+        assert_eq!(rows[1].initial_check(), Some(false));
+
+        let hard = create_link_rows(crate::domain::link::LinkMode::HardOrJunction);
+        assert_eq!(hard[0].initial_index(), Some(1));
+    }
+
+    /// 「相対パスで作成」チェックは、コンボが `Symbolic` のときだけ `LinkMode` へ畳まれる
+    /// （#1342）。`HardOrJunction` のときはチェックの値を無視する。
+    #[test]
+    fn link_mode_value_folds_the_relative_checkbox_into_symbolic() {
+        assert_eq!(
+            link_mode_value(&[
+                ExtraRowKind::LinkMode(LinkModeChoice::Symbolic),
+                ExtraRowKind::RelativeLink(true),
+            ]),
+            crate::domain::link::LinkMode::Symbolic { relative: true }
+        );
+        assert_eq!(
+            link_mode_value(&[
+                ExtraRowKind::LinkMode(LinkModeChoice::HardOrJunction),
+                ExtraRowKind::RelativeLink(true),
+            ]),
+            crate::domain::link::LinkMode::HardOrJunction
+        );
+        assert_eq!(
+            link_mode_value(&[]),
+            crate::domain::link::LinkMode::Symbolic { relative: false }
+        );
+    }
+
+    /// リンク作成の行は、選択項目移動（#1412）と同じチェックボックスの形を借りていても
+    /// Shift+Enter の意味づけは持たない（[`move_selection_row`] が名指しで引く行だけが特別）。
+    #[test]
+    fn create_link_rows_have_no_shift_enter_meaning() {
+        let rows = create_link_rows(crate::domain::link::LinkMode::HardOrJunction);
+        assert_eq!(move_selection_row(&rows), None);
     }
 }

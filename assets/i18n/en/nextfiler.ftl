@@ -55,6 +55,7 @@ toast-clipboard-paste-failed = Cannot paste into this location
 toast-clipboard-paste-fetch-failed = Failed to fetch the data to paste
 toast-paste-into-folder-unavailable = Select a single folder in the list to paste into
 toast-shortcut-local-only = Shortcuts can only be created in local folders
+toast-link-local-only = Links can only be created between local folders
 toast-new-local-only = Templates can only be used in local folders
 toast-terminal-local-only = A terminal can only be opened in local folders
 toast-explorer-local-only = File Explorer can only be opened for local folders
@@ -110,6 +111,7 @@ menu-tab-close-left = Close Tabs to the Left(&L)
 menu-tab-close-right = Close Tabs to the Right(&R)
 menu-file-properties = Change Attributes(&A)
 menu-create-shortcut = Create Shortcut(&S)
+menu-create-link = Create Link(&L)
 menu-shell-more = More(&W)
 menu-dir = Directory(&D)
 menu-dir-new = New(&N)
@@ -320,6 +322,7 @@ cmd-edit-delete-permanent = Delete Permanently
 cmd-edit-rename = Rename
 cmd-batch-rename = Batch Rename
 cmd-create-shortcut = Create Shortcut
+cmd-create-link = Create Link
 cmd-edit-restore = Restore
 cmd-edit-restore-all = Restore All
 cmd-edit-empty-recycle-bin = Empty Recycle Bin
@@ -732,6 +735,12 @@ op-transfer-conflict-newer = Keep the newer one
 # "Name" row in the destination dialog opened by Copy As / Move As (#1473).
 op-transfer-as-name-label = Name
 
+# Rows in the create-link destination dialog (#1342)
+op-link-mode-label = Type
+op-link-mode-symbolic = Symbolic link
+op-link-mode-hard = Hard link / Junction
+op-link-relative = Store the target as a relative path (symbolic links only)
+
 # Password prompt for encrypted archives (#1397)
 archive-password-title = Enter Password
 archive-password-prompt = "{$name}" is password protected.
@@ -969,6 +978,7 @@ progress-operation-lift = Lifting...
 progress-operation-delete = Deleting...
 progress-operation-delete-permanent = Deleting permanently...
 progress-operation-shortcut = Creating shortcut...
+progress-operation-link = Creating link...
 # Default shortcut filename suffix (Explorer-style: "<name> - Shortcut.lnk").
 shortcut-name-suffix = {" "}- Shortcut
 # Right-button drag drop menu (#590, Explorer-style).

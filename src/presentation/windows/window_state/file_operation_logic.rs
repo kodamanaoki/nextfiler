@@ -31,6 +31,7 @@ impl FileOperationLogic {
             // ここから引くので、落ちると「操作(12)」のような行になる。
             op::UPDATE_TIMESTAMPS => crate::fl!("dialog-timestamp-title"),
             op::CREATE_SHORTCUTS => crate::fl!("cmd-create-shortcut"),
+            op::CREATE_LINKS => crate::fl!("cmd-create-link"),
             _ => crate::fl!("op-unknown", op_type = (op_type as i32)),
         }
     }
@@ -73,6 +74,7 @@ mod tests {
             (op::FIND_DUPLICATES, "op-find-duplicates-title"),
             (op::UPDATE_TIMESTAMPS, "dialog-timestamp-title"),
             (op::CREATE_SHORTCUTS, "cmd-create-shortcut"),
+            (op::CREATE_LINKS, "cmd-create-link"),
         ];
 
         for (op_type, expected_key) in test_cases {

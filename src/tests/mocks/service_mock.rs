@@ -196,6 +196,8 @@ type TransferDestDialogResult = (String, Option<UnattendedPolicy>, Option<String
 /// 宛先入力ダイアログへ渡された引数 ＝ (タイトル, 初期値, 初期方針, 名前行の初期値)。
 /// 4 つめは `copy-as` / `move-as`（#1473）から開いたときだけ `Some`。
 type TransferDestDialogCall = (String, String, Option<UnattendedPolicy>, Option<String>);
+/// リンク作成の宛先入力ダイアログ（#1342）の戻り値 ＝ (入力された宛先, 選ばれた種類)。
+type CreateLinkDialogResult = (String, crate::domain::link::LinkMode);
 
 pub struct MockDialogService {
     pub error_calls: Arc<Mutex<Vec<(String, String)>>>,
@@ -320,6 +322,12 @@ pub struct MockDialogService {
     /// 確かめるため。名前行の初期値（#1473）は、素の `C` / `M` に名前欄が漏れていないことと、
     /// 出所名が初期値に座っていることを見るため。
     pub transfer_dest_calls: Arc<Mutex<Vec<TransferDestDialogCall>>>,
+    /// リンク作成の宛先入力ダイアログ（`show_create_link_dialog`）の戻り値（#1342）。`None` を
+    /// 積むとキャンセル相当。
+    pub create_link_results: Arc<Mutex<VecDeque<Option<CreateLinkDialogResult>>>>,
+    /// リンク作成の宛先入力ダイアログに渡された `(タイトル, 初期値, 初期モード)` の記録。
+    /// **初期モードまで記録する**のは、呼び出し側が渡した初期値がコンボへ届くことを見るため。
+    pub create_link_calls: Arc<Mutex<Vec<(String, String, crate::domain::link::LinkMode)>>>,
 }
 
 impl MockDialogService {
@@ -368,6 +376,8 @@ impl MockDialogService {
             extract_calls: Arc::new(Mutex::new(Vec::new())),
             transfer_dest_results: Arc::new(Mutex::new(VecDeque::new())),
             transfer_dest_calls: Arc::new(Mutex::new(Vec::new())),
+            create_link_results: Arc::new(Mutex::new(VecDeque::new())),
+            create_link_calls: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -389,6 +399,11 @@ impl MockDialogService {
     /// 宛先入力ダイアログの戻り値を名前欄の文字列つきで積む（#1473）。`None` はキャンセル相当。
     pub fn push_transfer_dest_result_named(&self, result: Option<TransferDestDialogResult>) {
         self.transfer_dest_results.lock().unwrap().push_back(result);
+    }
+
+    /// リンク作成の宛先入力ダイアログの戻り値を積む（#1342）。`None` はキャンセル相当。
+    pub fn push_create_link_result(&self, result: Option<CreateLinkDialogResult>) {
+        self.create_link_results.lock().unwrap().push_back(result);
     }
 
     /// 新規フォルダー作成ダイアログの戻り値を**「作成後に開かない」で**積む（#1412）。
@@ -723,6 +738,39 @@ impl DialogService for MockDialogService {
                     dest,
                     policy,
                     new_name,
+                }
+            }))
+    }
+
+    fn show_create_link_dialog(
+        &self,
+        _parent: HWND,
+        title: &str,
+        initial_value: &str,
+        initial_mode: crate::domain::link::LinkMode,
+        _history: Vec<String>,
+        _h_font: windows::Win32::Graphics::Gdi::HFONT,
+        _history_manager: std::sync::Arc<crate::application::history_manager::HistoryManager>,
+        _registered_folder_manager: std::sync::Arc<
+            crate::application::registered_folder_manager::RegisteredFolderManager,
+        >,
+    ) -> anyhow::Result<Option<crate::presentation::dialogs::file_operation_dialog::CreateLinkChoice>>
+    {
+        self.create_link_calls.lock().unwrap().push((
+            title.to_string(),
+            initial_value.to_string(),
+            initial_mode,
+        ));
+        Ok(self
+            .create_link_results
+            .lock()
+            .unwrap()
+            .pop_front()
+            .flatten()
+            .map(|(dest, mode)| {
+                crate::presentation::dialogs::file_operation_dialog::CreateLinkChoice {
+                    dest,
+                    mode,
                 }
             }))
     }
