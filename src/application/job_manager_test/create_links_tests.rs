@@ -414,6 +414,69 @@ fn an_overwrite_of_a_directory_uses_remove_empty_dir() {
     );
 }
 
+/// **中身のあるフォルダーは「上書き」でも消さない**（PR レビュー指摘）。
+///
+/// 上書きの置き換えは実フォルダーを `remove_empty_dir` に任せるので、空でなければそこで
+/// 失敗し、リンクは作られず、フォルダーも残る。ここを「失敗を握りつぶして続行」や
+/// 「恒久削除へ倒す」に変えると、リンク 1 本のために木が丸ごと消える。
+#[test]
+fn an_overwrite_of_a_nonempty_directory_fails_without_deleting_it() {
+    let fs = Arc::new(MockFileSystem::new(vec!["C:\\dst\\dir"]));
+    fs.dir_paths
+        .lock()
+        .unwrap()
+        .push(PathBuf::from("C:\\dst\\dir"));
+    fs.dir_paths
+        .lock()
+        .unwrap()
+        .push(PathBuf::from("C:\\src\\dir"));
+    fs.set_nonempty_dir(PathBuf::from("C:\\dst\\dir"));
+    let items = sources(&fs, &[("C:\\src\\dir", "dir")]);
+
+    let (mgr, notifier) = manager(OverwriteChoice::Overwrite);
+    let dest_fs: Arc<dyn FileSystem> = fs.clone();
+    mgr.request_create_links(
+        items,
+        PathBuf::from("C:\\dst"),
+        dest_fs,
+        LinkMode::HardOrJunction,
+        None,
+        TimestampTolerance::default(),
+    );
+    notifier.wait_for_completion(file_op::CREATE_LINKS);
+
+    let calls = fs.get_calls();
+    assert!(
+        calls.iter().any(
+            |c| matches!(c, CallLog::RemoveEmptyDir(p) if p == &PathBuf::from("C:\\dst\\dir"))
+        ),
+        "空でないフォルダーでも消そうとするのは remove_empty_dir（そこで失敗する）: {calls:?}"
+    );
+    assert!(
+        !calls.iter().any(|c| matches!(c, CallLog::CreateLink(..))),
+        "置き換えに失敗したのにリンクを作っている: {calls:?}"
+    );
+    assert!(
+        !calls
+            .iter()
+            .any(|c| matches!(c, CallLog::DeleteItemsPermanently(_))),
+        "中身のあるフォルダーを恒久削除へ倒している: {calls:?}"
+    );
+    let completions = notifier.completions.lock().unwrap();
+    assert!(
+        matches!(completions.last(), Some((op, Err(_))) if *op == file_op::CREATE_LINKS),
+        "完了通知は Err であるべき: {completions:?}"
+    );
+    let undos = notifier.transfer_undos.lock().unwrap();
+    let info = undos
+        .last()
+        .cloned()
+        .flatten()
+        .expect("実績は成否に関わらず載る");
+    assert!(info.items.is_empty(), "作れたリンクは 0 件");
+    assert!(!info.clean);
+}
+
 #[test]
 fn an_fs_without_link_support_fails_with_unsupported() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
