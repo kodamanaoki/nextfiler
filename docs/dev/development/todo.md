@@ -33,8 +33,8 @@
 ### ファイルシステム拡張
 - [x] **シェルネームスペース**: シェルネームスペース（ゴミ箱、PCなど）のブラウズ対応（`shell_filesystem.rs`）
 - [x] **圧縮ファイル**: 圧縮ファイルの中身をフォルダーとしてブラウズ（読み取り専用。ZIP/RAR/7z/tar 系/gz/bz2/xz/zst/lz4/CAB/ISO/LZH）
-- [x] **クラウドストレージ**: SharePoint / OneDrive（Business・Personal）/ Google Drive / Dropbox / Box に対応（iCloud 等は未対応。サービスごとに有効／無効を設定でき、既定はすべて無効）
-- [x] **ネットワークプロトコル**: SMB（UNC パス）/ SFTP（`sftp://`。#539）/ FTP・FTPS（`ftp://` / `ftps://`。#871）/ WebDAV（`webdav://` / `davs://`。#870）に対応
+- [x] **クラウドストレージ**: SharePoint / OneDrive（Business・Personal）/ Google Drive / Dropbox / Box に対応（サービスごとに有効／無効を設定でき、既定はすべて無効）。iCloud Drive はサードパーティ向けの公開 API が無いため対象外（#408 検討クローズ）で、iCloud for Windows の同期フォルダーをローカルとして扱う
+- [x] **ネットワークプロトコル**: SMB（UNC パス）/ SFTP（`sftp://`。#539）/ FTP・FTPS（`ftp://` / `ftps://`。#871）/ WebDAV（`webdav://` / `davs://`。#870）/ S3・S3 互換（`s3://` / `s3http://`。#407）に対応
 - [x] **検索フォルダー**: 検索結果を仮想フォルダー（`search://`）として扱い、そのまま辿れる。リスト/ツリーにフォーカスがある状態で `S` キーを押すと Omnibar の検索モードが開く（#482 / #649）
 - [ ] **ファイルタグ付け**: OSの階層構造に依存しないファイル/フォルダーへのタグ付けと抽出機能
 

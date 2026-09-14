@@ -532,9 +532,19 @@ auth_services.insert(ServiceType::Box, box_auth_service);
 
 ## 新プロバイダー追加ガイド
 
-新しいクラウドサービス（例: S3 #407 / iCloud #408）を追加する手順。まず**どちらのクラスタに属するか**を
+新しいクラウドサービスを追加する手順。まず**どちらのクラスタに属するか**を
 判断し、該当 trait を実装した **provider を 1 ファイル**書いてレジストリへ登録するのが中核で、残りは
 認証・VirtualPath・ツリー等の定型ステップ。
+
+> **このガイドに乗らなかった実例**（乗る前提は「OAuth + ステートレス REST-JSON」）:
+>
+> - **S3（#407）**: 認証が OAuth ではなく **リクエストごとの SigV4 署名**で、`CloudHttp` の
+>   「1 操作 1 トークン」に乗らない。3 基盤のいずれにも乗せず `FileSystem` を直接実装した
+>   （[`filesystem_requirements.md`](filesystem_requirements.md) の「S3 / S3 互換の写像」）。
+> - **iCloud Drive（#408・検討クローズ）**: サードパーティが使える**公開 API が存在しない**
+>   （WebDAV / FTP は非公開、CloudKit は開発者自身のコンテナ限定、`icloud.com` の Web サービスは
+>   リバースエンジニアリング品で Apple の変更で壊れる）。iCloud for Windows の同期フォルダー
+>   （Cloud Files API の sync root）をローカル FS として扱う。自動検出は #1508。
 
 ### Step 0: クラスタを判断する
 
@@ -546,7 +556,8 @@ auth_services.insert(ServiceType::Box, box_auth_service);
 | 実装する trait | `CloudProvider` | `GraphProvider` |
 | 差し込む本体 | `RestCloudFileSystem<P>` | `GraphFileSystem<P>` |
 
-S3 / iCloud は Microsoft Graph ではないため、通常は**簡易REST クラスタ**（`CloudProvider`）で実装する。
+Microsoft Graph 以外のサービスは、認証が OAuth でステートレスな REST-JSON なら**簡易REST クラスタ**
+（`CloudProvider`）で実装する（認証形態がこれと違うなら上の注記のとおり本ガイドの対象外）。
 以下は簡易REST を例に説明する（Graph 双子の場合は Step 1 で `GraphProvider` を実装し、provider は
 メインファイル内に置く）。
 
