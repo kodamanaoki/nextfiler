@@ -24,11 +24,12 @@
 //! temp+rename の保存で）パスが**同じ長さの** B へ原子的に置き換えられると、A の prefix と
 //! B の suffix が申告どおりの長さで続きとして流れる。長さの関門（tar の書き出し）も検査和
 //! （zip の CRC32・gz の CRC32・xz の CRC64）も無い経路（tar の展開）ではそれが `Ok` のまま
-//! 出ていく。初回ハンドルの [`SourceFileId`]（ボリューム serial + file index）を保持し、
-//! 開き直したハンドルの同一性が違えば一過性扱いをやめて中断する（[`SourceIdentity`]）。
-//! 同一性が取れない FS（`None`）では照合しない——初回でも開き直し後でも同じ扱いで、
-//! 「取れなくなった」は別ファイルの証拠ではない（#2074 の実測環境 Buffalo NAS / SMB では
-//! 非ゼロで open をまたいで安定し、置換後は変わることを `GetFileInformationByHandle` で実測済み）。
+//! 出ていく。初回ハンドルの [`SourceFileId`]（`FileIdInfo` の 128-bit file ID。返さない FS では
+//! legacy の 64-bit file index）を保持し、開き直したハンドルの同一性が違えば一過性扱いをやめて
+//! 中断する（[`SourceIdentity`]）。同一性が取れない FS（`None`）や採った API の形が違う 2 値は
+//! 照合しない——初回でも開き直し後でも同じ扱いで、「取れなくなった」は別ファイルの証拠ではない
+//! （#2074 の実測環境 Buffalo NAS / SMB では `FileIdInfo` が 87 で取れず、legacy は非ゼロで
+//! open をまたいで安定し、置換後は変わることを実測済み）。
 
 use super::win32_error_codes;
 use crate::domain::error::AppError;
@@ -46,7 +47,10 @@ use windows::Win32::Foundation::{
     ERROR_NETWORK_BUSY, ERROR_NETWORK_UNREACHABLE, ERROR_NO_NETWORK, ERROR_REM_NOT_LIST,
     ERROR_SEM_TIMEOUT, ERROR_UNEXP_NET_ERR, HANDLE,
 };
-use windows::Win32::Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle};
+use windows::Win32::Storage::FileSystem::{
+    BY_HANDLE_FILE_INFORMATION, FILE_ID_INFO, FileIdInfo, GetFileInformationByHandle,
+    GetFileInformationByHandleEx,
+};
 
 /// 読み口自身（復号器ではなく）が最後に返した失敗。
 ///
@@ -110,37 +114,93 @@ pub fn io_or_recorded<T>(
     result.map_err(|error| failure_or_io(source, error, |error| error))
 }
 
+/// [`SourceFileId`] をどの API で採ったか。**同じ形どうしでしか比べない**——`FileIdInfo` の
+/// 64-bit volume serial と legacy の 32-bit serial は同じボリュームでも別の値なので、
+/// 形が違う 2 値の不一致は「別ファイル」の証拠にならない。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SourceFileIdKind {
+    /// `GetFileInformationByHandleEx(FileIdInfo)`: 64-bit volume serial + 128-bit file ID。
+    /// ReFS でも一意（legacy の 64-bit index は ReFS で一意を保証されない・PR#2103 レビュー）。
+    Extended,
+    /// `GetFileInformationByHandle`: 32-bit volume serial + 64-bit file index。
+    /// `FileIdInfo` を返さない FS（Buffalo NAS / Samba は `ERROR_INVALID_PARAMETER` (87) で
+    /// 実測）のフォールバック。
+    Legacy,
+}
+
 /// 開いたハンドルが指すファイルの同一性（#2102）。
 ///
-/// Windows は `GetFileInformationByHandle` の `dwVolumeSerialNumber` + `nFileIndexHigh/Low`。
 /// パスの同一性ではなく**ファイルオブジェクトの同一性**なので、rename で退かして同名で
 /// 書いた別ファイルは別の値になり、退かした先の元ファイルは同じ値のままになる。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct SourceFileId {
-    volume_serial: u32,
-    file_index: u64,
+    kind: SourceFileIdKind,
+    volume_serial: u64,
+    file_id: [u8; 16],
 }
 
 impl SourceFileId {
     /// **開いているハンドル自身**から採る。パスから開き直さない。
     ///
+    /// `FileIdInfo`（128-bit）を先に試し、FS が返さなければ legacy の 64-bit index へ落ちる。
     /// 全ゼロは「この FS は同一性を出さない」（一部のリダイレクタ）とみて `None` に倒す——
     /// 常に等しい値で照合しても意味が無く、呼び出し側が「照合しない」を選べるようにする。
     pub fn of(file: &File) -> io::Result<Option<Self>> {
+        let identity = match Self::extended_of(file) {
+            Ok(identity) => identity,
+            Err(e) => {
+                log::debug!("FileIdInfo が取れないので legacy の file index へ落とします: {e}");
+                Self::legacy_of(file)?
+            }
+        };
+        Ok((identity.volume_serial != 0 || identity.file_id != [0; 16]).then_some(identity))
+    }
+
+    /// `GetFileInformationByHandleEx(FileIdInfo)` で採る（[`SourceFileIdKind::Extended`]）。
+    pub(crate) fn extended_of(file: &File) -> io::Result<Self> {
+        let mut info = FILE_ID_INFO::default();
+        // SAFETY: `file` が生きている間、その raw handle は有効な開いたファイルハンドル。
+        // `info` は `FileIdInfo` が書く `FILE_ID_INFO` そのもので、サイズもそれに合わせている。
+        unsafe {
+            GetFileInformationByHandleEx(
+                HANDLE(file.as_raw_handle()),
+                FileIdInfo,
+                &mut info as *mut FILE_ID_INFO as *mut core::ffi::c_void,
+                std::mem::size_of::<FILE_ID_INFO>() as u32,
+            )
+        }
+        .map_err(win32_to_io)?;
+        Ok(Self {
+            kind: SourceFileIdKind::Extended,
+            volume_serial: info.VolumeSerialNumber,
+            file_id: info.FileId.Identifier,
+        })
+    }
+
+    /// `GetFileInformationByHandle` で採る（[`SourceFileIdKind::Legacy`]）。
+    pub(crate) fn legacy_of(file: &File) -> io::Result<Self> {
         let mut info = BY_HANDLE_FILE_INFORMATION::default();
         // SAFETY: `file` が生きている間、その raw handle は有効な開いたファイルハンドル。
         // `info` は書き込み先として十分な大きさの初期化済み構造体。
-        unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }.map_err(
-            |e| match win32_error_codes::win32_code(&e) {
-                Some(code) => io::Error::from_raw_os_error(code as i32),
-                None => e.into(),
-            },
-        )?;
-        let identity = Self {
-            volume_serial: info.dwVolumeSerialNumber,
-            file_index: ((info.nFileIndexHigh as u64) << 32) | info.nFileIndexLow as u64,
-        };
-        Ok((identity.volume_serial != 0 || identity.file_index != 0).then_some(identity))
+        unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }
+            .map_err(win32_to_io)?;
+        let index = ((info.nFileIndexHigh as u64) << 32) | info.nFileIndexLow as u64;
+        let mut file_id = [0u8; 16];
+        file_id[..8].copy_from_slice(&index.to_le_bytes());
+        Ok(Self {
+            kind: SourceFileIdKind::Legacy,
+            volume_serial: info.dwVolumeSerialNumber as u64,
+            file_id,
+        })
+    }
+}
+
+/// Win32 コードが取れるときはそれで `io::Error` を組む（`query.rs::to_io_error` と同じ規則。
+/// HRESULT のまま `into()` すると利用者に `os error -2147024891` の形で出る）。
+fn win32_to_io(e: windows::core::Error) -> io::Error {
+    match win32_error_codes::win32_code(&e) {
+        Some(code) => io::Error::from_raw_os_error(code as i32),
+        None => e.into(),
     }
 }
 
@@ -324,6 +384,11 @@ impl<'a, O: SourceOpener> ArchiveSource<'a, O> {
         if let Some(expected) = self.identity {
             // 取れなかった（`Err`）のは開き直しの失敗と同じ扱い——一過性ならもう一度開き直す。
             match reopened.identity()? {
+                // 採った API が違う 2 値は同じボリュームでも別の値になる（volume serial の幅が
+                // 違う）ので、不一致を「別ファイル」とは読めない。取れなくなった形と同じく諦める。
+                Some(actual) if actual.kind != expected.kind => log::warn!(
+                    "書庫の開き直し先の同一性が初回と別の形で取れました。照合せずに再開します (expected {expected:?}, got {actual:?})"
+                ),
                 Some(actual) if actual != expected => {
                     log::warn!(
                         "書庫の開き直し先が初回と別のファイルです。再開せずに中断します (expected {expected:?}, got {actual:?})"
@@ -412,6 +477,8 @@ pub(crate) mod testing {
         identity: Rc<Cell<u64>>,
         /// `true` の間に開いた `MockSource` は同一性を `None`（取れない FS）で答える。
         pub(crate) identity_hidden: Rc<Cell<bool>>,
+        /// `true` の間に開いた `MockSource` は同一性を `Legacy` の形で答える（既定は `Extended`）。
+        pub(crate) identity_legacy: Rc<Cell<bool>>,
         failures: Rc<RefCell<VecDeque<ScheduledFailure>>>,
         /// 呼び出し回数で予定した失敗（[`FailureScheduler::schedule_read_failure_on_call`]）。
         call_failures: Rc<RefCell<VecDeque<(usize, i32)>>>,
@@ -428,6 +495,7 @@ pub(crate) mod testing {
                 data: Rc::new(RefCell::new(Arc::new(data))),
                 identity: Rc::new(Cell::new(1)),
                 identity_hidden: Rc::new(Cell::new(false)),
+                identity_legacy: Rc::new(Cell::new(false)),
                 failures: Rc::new(RefCell::new(VecDeque::new())),
                 call_failures: Rc::new(RefCell::new(VecDeque::new())),
                 opens: Rc::new(Cell::new(0)),
@@ -515,6 +583,8 @@ pub(crate) mod testing {
         data: Arc<Vec<u8>>,
         /// 開いた時点の [`Script::identity`]（`identity_hidden` なら `None`）。
         identity: Option<u64>,
+        /// 開いた時点の [`Script::identity_legacy`]。
+        identity_kind: SourceFileIdKind,
         pos: u64,
         failures: Rc<RefCell<VecDeque<ScheduledFailure>>>,
         call_failures: Rc<RefCell<VecDeque<(usize, i32)>>>,
@@ -523,9 +593,14 @@ pub(crate) mod testing {
 
     impl SourceIdentity for MockSource {
         fn identity(&self) -> io::Result<Option<SourceFileId>> {
-            Ok(self.identity.map(|file_index| SourceFileId {
-                volume_serial: 0,
-                file_index,
+            Ok(self.identity.map(|index| {
+                let mut file_id = [0u8; 16];
+                file_id[..8].copy_from_slice(&index.to_le_bytes());
+                SourceFileId {
+                    kind: self.identity_kind,
+                    volume_serial: 0,
+                    file_id,
+                }
             }))
         }
     }
@@ -600,6 +675,11 @@ pub(crate) mod testing {
             Ok(MockSource {
                 data: self.data.borrow().clone(),
                 identity: (!self.identity_hidden.get()).then(|| self.identity.get()),
+                identity_kind: if self.identity_legacy.get() {
+                    SourceFileIdKind::Legacy
+                } else {
+                    SourceFileIdKind::Extended
+                },
                 pos: 0,
                 failures: self.failures.clone(),
                 call_failures: self.call_failures.clone(),
@@ -937,43 +1017,89 @@ mod tests {
 
     /// [`SourceFileId`] は**パスでなくファイルオブジェクト**の同一性。開いたまま rename で
     /// 退かして同名・同長で書き直すと、同じパスを開き直した同一性は初回と**違い**、退かした先の
-    /// 元ファイルを開いた同一性は初回と**同じ**。Win32 の配線（volume serial + file index）が
-    /// 間違っていればどちらかが落ちる。
+    /// 元ファイルを開いた同一性は初回と**同じ**。Win32 の配線が間違っていればどちらかが落ちる。
+    /// 本番の `of`（ローカル NTFS では `FileIdInfo` の 128-bit）と、`FileIdInfo` を返さない FS の
+    /// ための legacy（64-bit index）の両方で測る——legacy は NTFS では直接呼ばれないので、
+    /// ここで呼ばないと配線が測れない。
     #[test]
     fn file_identity_distinguishes_a_replaced_file_from_the_original() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("source.bin");
-        std::fs::write(&path, b"original content").unwrap();
+        type Acquire = fn(&File) -> io::Result<Option<SourceFileId>>;
+        let acquire: [(&str, Acquire); 2] = [
+            ("of", SourceFileId::of),
+            ("legacy_of", |f| SourceFileId::legacy_of(f).map(Some)),
+        ];
+        for (label, acquire) in acquire {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("source.bin");
+            std::fs::write(&path, b"original content").unwrap();
 
-        let first = File::open(&path).unwrap();
-        let first_identity = SourceFileId::of(&first)
-            .expect("GetFileInformationByHandle")
-            .expect("ローカル NTFS は同一性を返す");
+            let first = File::open(&path).unwrap();
+            let first_identity = acquire(&first)
+                .expect("GetFileInformationByHandle(Ex)")
+                .expect("ローカル NTFS は同一性を返す");
+            let expected_kind = match label {
+                "of" => SourceFileIdKind::Extended,
+                _ => SourceFileIdKind::Legacy,
+            };
+            assert_eq!(first_identity.kind, expected_kind, "{label}: 採った API");
 
-        let moved = dir.path().join("moved-away.bin");
-        std::fs::rename(&path, &moved).unwrap();
-        std::fs::write(&path, b"replaced content").unwrap();
+            let moved = dir.path().join("moved-away.bin");
+            std::fs::rename(&path, &moved).unwrap();
+            std::fs::write(&path, b"replaced content").unwrap();
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().len(),
+                b"original content".len() as u64,
+                "同じ長さで置き換える前提"
+            );
+
+            let reopened = File::open(&path).unwrap();
+            let reopened_identity = acquire(&reopened).unwrap().unwrap();
+            assert_ne!(
+                reopened_identity, first_identity,
+                "{label}: 同名の別ファイルが同じ同一性になっている"
+            );
+
+            let original_again = File::open(&moved).unwrap();
+            let original_identity = acquire(&original_again).unwrap().unwrap();
+            assert_eq!(
+                original_identity, first_identity,
+                "{label}: 退かした元ファイルの同一性が変わっている"
+            );
+            // 開いたままのハンドル自身も変わらない。
+            assert_eq!(acquire(&first).unwrap().unwrap(), first_identity);
+        }
+    }
+
+    /// 採った API の形が初回と違う 2 値（`Extended` と `Legacy`）は比べない——volume serial
+    /// の幅が違うので同じボリュームでも別の値になり、不一致は別ファイルの証拠にならない。
+    /// 取れなくなった形（`Some → None`）と同じく warn して再開する。
+    #[test]
+    fn an_identity_of_a_different_kind_on_reopen_is_not_compared() {
+        let data = pseudo_random_bytes(100 * 1024);
+        let script = Script::new(data.clone());
+        script.schedule_read_failure(24 * 1024, ERROR_UNEXP_NET_ERR.0 as i32);
+        let opens = script.opens.clone();
+        let legacy = script.identity_legacy.clone();
+        let replacer = script.replacer();
+
+        let mut source =
+            ArchiveSource::with_opener(script, Duration::ZERO, None).expect("open は成功する");
         assert_eq!(
-            std::fs::metadata(&path).unwrap().len(),
-            b"original content".len() as u64,
-            "同じ長さで置き換える前提"
+            source.identity.map(|id| id.kind),
+            Some(SourceFileIdKind::Extended),
+            "前提: 初回は Extended"
         );
+        // 同一性の値も進めておく——形が同じなら不一致で中断する値。形が違うので比べない。
+        replacer.replace(data.clone());
+        legacy.set(true);
 
-        let reopened = File::open(&path).unwrap();
-        let reopened_identity = SourceFileId::of(&reopened).unwrap().unwrap();
-        assert_ne!(
-            reopened_identity, first_identity,
-            "同名の別ファイルが同じ同一性になっている"
-        );
-
-        let original_again = File::open(&moved).unwrap();
-        let original_identity = SourceFileId::of(&original_again).unwrap().unwrap();
-        assert_eq!(
-            original_identity, first_identity,
-            "退かした元ファイルの同一性が変わっている"
-        );
-        // 開いたままのハンドル自身も変わらない。
-        assert_eq!(SourceFileId::of(&first).unwrap().unwrap(), first_identity);
+        let mut out = Vec::with_capacity(data.len());
+        source
+            .read_to_end(&mut out)
+            .expect("形の違う同一性は不一致ではない");
+        assert_eq!(out, data);
+        assert_eq!(opens.get(), 2);
+        assert!(source.failure().take().is_none());
     }
 
     /// `schedule_read_failure_on_call` は通算の呼び出し回数で落とす（#2088 の iso / udf の
