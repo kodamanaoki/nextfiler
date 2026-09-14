@@ -75,51 +75,91 @@ fn supports_query_declines_what_the_index_cannot_express() {
     assert!(supports_query(&q("type:tar.gz")));
 }
 
-// ─── 被覆（Everything.ini の除外設定）───────────────────────────────────
+// ─── 被覆（Everything.ini の索引範囲と除外設定）─────────────────────────
 
-use super::coverage::{ExclusionRules, settings_file_for};
+use super::coverage::{IndexSettings, config_override, settings_file_for};
 
-const INI_DEFAULT: &str = "[Everything]
-exclude_list_enabled=1
-exclude_hidden_files_and_folders=0
-exclude_system_files_and_folders=0
-include_only_files=
-exclude_files=
-ntfs_volume_include_onlys=\"\",\"\"
-exclude_folders=
-";
+/// 開発機の Everything 1.4.1.1032 の ini から、判定に関わる鍵だけを写したもの（`C:` を
+/// 丸ごと索引、`Q:` は `home\x` をルートに索引、除外なし）。
+const INI_DEFAULT: &str = "[Everything]\r\n\
+exclude_list_enabled=1\r\n\
+exclude_hidden_files_and_folders=0\r\n\
+exclude_system_files_and_folders=0\r\n\
+include_only_files=\r\n\
+exclude_files=\r\n\
+ntfs_volume_paths=\"C:\",\"Q:\"\r\n\
+ntfs_volume_roots=\"\",\"home\\\\x\"\r\n\
+ntfs_volume_includes=1,1\r\n\
+ntfs_volume_include_onlys=\"\",\"\"\r\n\
+refs_volume_paths=\r\n\
+refs_volume_includes=\r\n\
+folders=\r\n\
+exclude_folders=\r\n";
 
-/// 除外の無い既定の設定はどの基底も覆う。
-#[test]
-fn default_exclusion_rules_cover_every_base() {
-    let rules = ExclusionRules::parse(INI_DEFAULT);
-    assert_eq!(
-        rules,
-        ExclusionRules {
-            list_enabled: true,
-            ..Default::default()
-        }
-    );
-    assert_eq!(rules.covers_fully(r"C:\work\"), Ok(()));
+fn ini(replacements: &[(&str, &str)]) -> IndexSettings {
+    let mut text = INI_DEFAULT.to_string();
+    for (from, to) in replacements {
+        assert!(text.contains(from), "{from} は INI_DEFAULT に無い");
+        text = text.replace(from, to);
+    }
+    IndexSettings::parse(&text)
 }
 
-/// 隠し/システムの除外・ファイルパターン・ボリュームの include-only はどの基底にも掛かる。
+/// 索引範囲: ボリューム丸ごと（`C:\`）と、ルート付きのボリューム（`Q:\home\x\`）。
+#[test]
+fn indexed_roots_come_from_volume_paths_and_roots() {
+    let s = ini(&[]);
+    assert_eq!(s.roots, vec![r"C:\", r"Q:\home\x\"]);
+    assert_eq!(s.covers_fully(r"C:\work\"), Ok(()));
+    assert_eq!(s.covers_fully(r"c:\"), Ok(()));
+    assert_eq!(s.covers_fully(r"Q:\home\x\deep\"), Ok(()));
+    assert!(
+        s.covers_fully(r"Q:\home\").is_err(),
+        "ルートより上は一部しか索引に無い"
+    );
+    assert!(s.covers_fully(r"Q:\other\").is_err());
+    assert!(
+        s.covers_fully(r"D:\share\").is_err(),
+        "索引に無いボリューム"
+    );
+}
+
+/// 「含めない」ボリュームと include-only を持つボリュームは範囲外。フォルダー索引は範囲内。
+#[test]
+fn excluded_and_include_only_volumes_do_not_count_as_roots() {
+    let off = ini(&[("ntfs_volume_includes=1,1", "ntfs_volume_includes=1,0")]);
+    assert!(off.covers_fully(r"Q:\home\x\").is_err());
+
+    let only = ini(&[(
+        "ntfs_volume_include_onlys=\"\",\"\"",
+        "ntfs_volume_include_onlys=\"\",\"home\\\\x\\\\public\"",
+    )]);
+    assert!(only.covers_fully(r"Q:\home\x\").is_err());
+    assert_eq!(
+        only.covers_fully(r"C:\work\"),
+        Ok(()),
+        "他のボリュームには効かない"
+    );
+
+    // `folders=` は `exclude_folders=` の末尾にも現れるので、行頭ごと置き換える。
+    let folder = ini(&[(
+        "\r\nfolders=",
+        "\r\nfolders=\"\\\\\\\\nas\\\\share\\\\docs\"",
+    )]);
+    assert_eq!(folder.covers_fully(r"\\nas\share\docs\2026\"), Ok(()));
+    assert!(folder.covers_fully(r"\\nas\share\").is_err());
+}
+
+/// 隠し/システムの除外・ファイル名パターンはどの基底にも掛かる。
 #[test]
 fn global_exclusions_make_every_base_uncovered() {
-    let hidden = ExclusionRules::parse(&INI_DEFAULT.replace(
+    let hidden = ini(&[(
         "exclude_hidden_files_and_folders=0",
         "exclude_hidden_files_and_folders=1",
-    ));
+    )]);
     assert!(hidden.covers_fully(r"C:\work\").is_err());
-    let files =
-        ExclusionRules::parse(&INI_DEFAULT.replace("exclude_files=", "exclude_files=*.tmp;*.bak"));
+    let files = ini(&[("exclude_files=", "exclude_files=*.tmp;*.bak")]);
     assert!(files.covers_fully(r"C:\work\").is_err());
-    let only = ExclusionRules::parse(&INI_DEFAULT.replace(
-        "ntfs_volume_include_onlys=\"\",\"\"",
-        "ntfs_volume_include_onlys=\"\",\"C:\\work\\public\"",
-    ));
-    assert!(only.volume_include_only);
-    assert!(only.covers_fully(r"C:\work\").is_err());
 }
 
 /// 除外フォルダーは基底と重なるときだけ効く（内側・祖先・基底そのもの）。無関係な場所の
@@ -127,11 +167,7 @@ fn global_exclusions_make_every_base_uncovered() {
 /// 覆わない扱い。
 #[test]
 fn excluded_folders_matter_only_when_they_overlap_the_base() {
-    let with = |folders: &str| {
-        ExclusionRules::parse(
-            &INI_DEFAULT.replace("exclude_folders=", &format!("exclude_folders={folders}")),
-        )
-    };
+    let with = |folders: &str| ini(&[("exclude_folders=", &format!("exclude_folders={folders}"))]);
     assert!(
         with(r"C:\work\private").covers_fully(r"C:\work\").is_err(),
         "内側"
@@ -151,52 +187,55 @@ fn excluded_folders_matter_only_when_they_overlap_the_base() {
         "無関係"
     );
     assert!(
-        with(
-            r"*
-ode_modules"
-        )
-        .covers_fully(r"C:\work\")
-        .is_err(),
+        with(r"*\node_modules").covers_fully(r"C:\work\").is_err(),
         "ワイルドカード"
     );
 
-    let disabled = ExclusionRules::parse(
-        &INI_DEFAULT
-            .replace("exclude_list_enabled=1", "exclude_list_enabled=0")
-            .replace("exclude_folders=", r"exclude_folders=C:\work\private"),
-    );
+    let disabled = ini(&[
+        ("exclude_list_enabled=1", "exclude_list_enabled=0"),
+        ("exclude_folders=", r"exclude_folders=C:\work\private"),
+    ]);
     assert_eq!(disabled.covers_fully(r"C:\work\"), Ok(()));
 }
 
-/// 設定の実体は実行ファイルの隣の `app_data` で決まる。`app_data=1` なら `%APPDATA%` 側、
-/// 無ければ（ポータブル）隣のファイル自身。
+/// 設定の実体はコマンドラインの `-config` が最優先。無ければ実行ファイルの隣の `app_data` で
+/// 決まる: `app_data=1` なら `%APPDATA%` 側、無ければ（ポータブル）隣のファイル自身。
 #[test]
-fn settings_file_follows_the_app_data_flag() {
+fn settings_file_follows_config_override_then_the_app_data_flag() {
     let dir = tempfile::tempdir().unwrap();
     let exe = dir.path().join("Everything.exe");
     let beside = dir.path().join("Everything.ini");
-    std::fs::write(
-        &beside,
-        "[Everything]
-app_data=0
-exclude_files=*.tmp
-",
-    )
-    .unwrap();
-    assert_eq!(settings_file_for(&exe), Some(beside.clone()));
+    std::fs::write(&beside, "[Everything]\r\napp_data=0\r\n").unwrap();
 
-    std::fs::write(
-        &beside,
-        "[Everything]
-app_data=1
-",
-    )
-    .unwrap();
+    assert_eq!(
+        settings_file_for(&exe, r#""C:\tools\Everything.exe" -startup"#),
+        Some(beside.clone())
+    );
+    assert_eq!(
+        settings_file_for(
+            &exe,
+            r#""C:\tools\Everything.exe" -config "C:\my cfg\ev.ini""#
+        ),
+        Some(PathBuf::from(r"C:\my cfg\ev.ini")),
+        "引用付きの絶対パス"
+    );
+    assert_eq!(
+        settings_file_for(&exe, r#"Everything.exe -CONFIG custom.ini -startup"#),
+        Some(dir.path().join("custom.ini")),
+        "相対パスは実行ファイルのフォルダー基準・大文字小文字を区別しない"
+    );
+    assert_eq!(
+        config_override(r#""C:\t\Everything.exe" -config"#),
+        None,
+        "値が無い"
+    );
+
+    std::fs::write(&beside, "[Everything]\r\napp_data=1\r\n").unwrap();
     let appdata = std::env::var_os("APPDATA")
         .map(|d| PathBuf::from(d).join("Everything").join("Everything.ini"))
         .filter(|p| p.is_file());
     assert_eq!(
-        settings_file_for(&exe),
+        settings_file_for(&exe, r#""C:\tools\Everything.exe""#),
         appdata,
         "%APPDATA% 側（無ければ None）"
     );
@@ -413,4 +452,15 @@ fn live_everything_answers_for_the_repo_source_tree() {
     );
     assert!(hit.size > 0 && hit.last_modified.is_some());
     assert!(ipc::probe_version().is_some());
+    // 被覆の証明に使うコマンドラインが、相手プロセスの PEB から実際に読めること。
+    let hwnd = ipc::find_everything_window().unwrap();
+    let mut pid = 0u32;
+    unsafe {
+        windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(hwnd, Some(&mut pid))
+    };
+    let command_line = super::coverage::process_command_line(pid).expect("command line");
+    assert!(
+        command_line.to_ascii_lowercase().contains("everything"),
+        "{command_line:?}"
+    );
 }

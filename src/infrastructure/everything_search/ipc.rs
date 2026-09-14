@@ -47,12 +47,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{PCWSTR, w};
 
-/// Everything 1.4 の IPC 窓のクラス名。1.5 alpha は既定で別名（`…_(1.5a)`）になるが、
-/// プロトコル（QUERY2）は 1.4 と互換なので、1.4 の名前が無ければそちらも引く。
-const IPC_WINDOW_CLASSES: [PCWSTR; 2] = [
-    w!("EVERYTHING_TASKBAR_NOTIFICATION"),
-    w!("EVERYTHING_TASKBAR_NOTIFICATION_(1.5a)"),
-];
+/// Everything 1.4 の IPC 窓のクラス名。
+///
+/// 1.5 alpha の既定の窓（`…_(1.5a)`）は**引かない**。QUERY2 自体は互換だが、設定ファイルが
+/// `Everything-1.5a.ini` で鍵の綴りも 1.4 と違い、[`coverage`](super::coverage) が基底の被覆を
+/// 証明できない。証明できない索引は引き受けない（走査へ落ちる）。1.5 で 1.4 互換の窓を
+/// 出す設定にした場合も、設定の読み先が違うので同じ理由で引き受けない方が安全だが、
+/// その区別は窓からは付かない——1.5 の正式版が出た時点で別途対応する。
+const IPC_WINDOW_CLASSES: [PCWSTR; 1] = [w!("EVERYTHING_TASKBAR_NOTIFICATION")];
 
 /// `COPYDATASTRUCT.dwData`: `EVERYTHING_IPC_COPYDATA_QUERY2W`。
 const COPYDATA_QUERY2W: usize = 18;
