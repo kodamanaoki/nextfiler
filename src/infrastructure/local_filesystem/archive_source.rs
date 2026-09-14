@@ -236,8 +236,12 @@ pub fn is_transient_network_error(e: &io::Error) -> bool {
     TRANSIENT_CODES.contains(&code)
 }
 
+/// テスト用の [`SourceOpener`]（`Script`）と、それが返す `MockSource`（#2082）。
+///
+/// `sevenz_provider` のテストが読み口の失敗を差し込んだ書庫を作るのに使うため、`mod tests` の
+/// 外へ出して `pub(crate)` にしてある。本体の挙動は `mod tests` のケースと共通。
 #[cfg(test)]
-mod tests {
+pub(crate) mod testing {
     use super::*;
     use std::cell::Cell;
     use std::collections::VecDeque;
@@ -252,16 +256,16 @@ mod tests {
         for_seek: bool,
     }
 
-    struct Script {
+    pub(crate) struct Script {
         data: Arc<Vec<u8>>,
         failures: Rc<RefCell<VecDeque<ScheduledFailure>>>,
-        opens: Rc<Cell<usize>>,
+        pub(crate) opens: Rc<Cell<usize>>,
         /// 次の `open` を（この回数だけ）os error 59 で失敗させる。
-        open_failures: Rc<Cell<u32>>,
+        pub(crate) open_failures: Rc<Cell<u32>>,
     }
 
     impl Script {
-        fn new(data: Vec<u8>) -> Self {
+        pub(crate) fn new(data: Vec<u8>) -> Self {
             Self {
                 data: Arc::new(data),
                 failures: Rc::new(RefCell::new(VecDeque::new())),
@@ -270,16 +274,36 @@ mod tests {
             }
         }
 
-        fn schedule_read_failure(&self, at_or_after: u64, code: i32) {
-            self.failures.borrow_mut().push_back(ScheduledFailure {
+        pub(crate) fn schedule_read_failure(&self, at_or_after: u64, code: i32) {
+            self.scheduler().schedule_read_failure(at_or_after, code);
+        }
+
+        pub(crate) fn schedule_seek_failure(&self, at_or_after: u64, code: i32) {
+            self.scheduler().schedule_seek_failure(at_or_after, code);
+        }
+
+        /// `Script` を `ArchiveSource` へ渡した**後**からも失敗を予定できる手（PR#2085）。
+        /// 「開けた後のエントリ読み取りで落ちる」を作るのに使う。
+        pub(crate) fn scheduler(&self) -> FailureScheduler {
+            FailureScheduler(self.failures.clone())
+        }
+    }
+
+    /// [`Script::scheduler`] が返す、失敗の予定表への複製ハンドル。
+    #[derive(Clone)]
+    pub(crate) struct FailureScheduler(Rc<RefCell<VecDeque<ScheduledFailure>>>);
+
+    impl FailureScheduler {
+        pub(crate) fn schedule_read_failure(&self, at_or_after: u64, code: i32) {
+            self.0.borrow_mut().push_back(ScheduledFailure {
                 at_or_after,
                 code,
                 for_seek: false,
             });
         }
 
-        fn schedule_seek_failure(&self, at_or_after: u64, code: i32) {
-            self.failures.borrow_mut().push_back(ScheduledFailure {
+        pub(crate) fn schedule_seek_failure(&self, at_or_after: u64, code: i32) {
+            self.0.borrow_mut().push_back(ScheduledFailure {
                 at_or_after,
                 code,
                 for_seek: true,
@@ -287,7 +311,7 @@ mod tests {
         }
     }
 
-    struct MockSource {
+    pub(crate) struct MockSource {
         data: Arc<Vec<u8>>,
         pos: u64,
         failures: Rc<RefCell<VecDeque<ScheduledFailure>>>,
@@ -350,6 +374,12 @@ mod tests {
             })
         }
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::testing::*;
+    use super::*;
 
     /// 決定的な擬似乱数列（LCG）。
     fn pseudo_random_bytes(len: usize) -> Vec<u8> {

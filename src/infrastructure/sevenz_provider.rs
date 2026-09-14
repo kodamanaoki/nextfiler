@@ -1,10 +1,12 @@
 use crate::application::archive_password::ArchivePassword;
 use crate::domain::archive_provider::{ArchiveEntry, ArchiveProvider};
 use crate::domain::error::AppError;
+use crate::infrastructure::local_filesystem::archive_source::{
+    ArchiveSource, SourceFailure, SourceOpener,
+};
 use sevenz_rust2::{ArchiveReader, Password};
 use std::collections::HashMap;
-use std::fs::File;
-use std::io::Read;
+use std::io::{Read, Seek};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -58,8 +60,59 @@ pub(crate) fn password_error(error: sevenz_rust2::Error, archive_path: &Path) ->
     }
 }
 
+/// `sevenz-rust2` の失敗を、**読み口の記録を先に見てから**鍵・破損の分類へ回す（#2074 /
+/// PR#2080 レビュー P2）。
+///
+/// `ArchiveReader::new`（ヘッダーの読み取り）も `for_each_entries`（callback 前のデコーダーの
+/// 構築）も読み口を実際に読む。そこで読み口が再開を使い切ると、`sevenz-rust2` は鍵が非空なら
+/// その I/O 失敗を `MaybeBadPassword` に包んで返すので、[`password_error`] だけを通すと
+/// **環境側の失敗が「パスワードが違います」に化ける**。展開側の `drain_for_verification` と
+/// 同じ規則——読み口が自分の失敗を記録していれば出所は環境側で、原因をそのまま返す。
+///
+/// **閲覧側（ここ）と展開側（`local_filesystem::archive`）が共有する**（#2082）。
+/// [`password_error`] と同じ理由で、片方だけに置くと同じ書庫で分類がずれる。
+pub(crate) fn sevenz_failure_or_io(
+    source: &SourceFailure,
+    error: sevenz_rust2::Error,
+    classify: impl FnOnce(sevenz_rust2::Error) -> AppError,
+) -> AppError {
+    match source.take() {
+        Some(io) => AppError::Io(io),
+        None => classify(error),
+    }
+}
+
+/// [`ArchiveSource`] を読み口にして `ArchiveReader` を開く。読み口の失敗の記録
+/// （[`SourceFailure`]）も呼び出し元へ返す——`read_file` / `for_each_entries` の失敗を
+/// [`sevenz_failure_or_io`] へ通すのに要る。
+fn open_reader_with<O: SourceOpener>(
+    source: ArchiveSource<'static, O>,
+    key: Password,
+    archive_path: &Path,
+) -> Result<(ArchiveReader<ArchiveSource<'static, O>>, SourceFailure), AppError> {
+    let failure = source.failure();
+    let reader = ArchiveReader::new(source, key)
+        .map_err(|e| sevenz_failure_or_io(&failure, e, |e| password_error(e, archive_path)))?;
+    Ok((reader, failure))
+}
+
 fn normalize_path(name: &str) -> String {
     name.replace('\\', "/")
+}
+
+impl SevenZArchiveProvider {
+    /// `archive_path` を [`ArchiveSource`] 経由で開く。
+    ///
+    /// **閲覧側は鍵を尋ねない**（[`Self::key`] の doc を参照）。**読み口の記録は先に見る**
+    /// （#2082）——一過性のネットワークエラーがヘッダー読み取り中に起きると、鍵が非空な限り
+    /// `sevenz-rust2` はそれを `MaybeBadPassword` に包んで返す。
+    fn open_reader(
+        &self,
+        archive_path: &Path,
+    ) -> Result<(ArchiveReader<ArchiveSource<'static>>, SourceFailure), AppError> {
+        let source = ArchiveSource::open(archive_path, None).map_err(AppError::Io)?;
+        open_reader_with(source, self.key(archive_path), archive_path)
+    }
 }
 
 impl ArchiveProvider for SevenZArchiveProvider {
@@ -68,8 +121,7 @@ impl ArchiveProvider for SevenZArchiveProvider {
     }
 
     fn list_entries(&self, archive_path: &Path) -> Result<Vec<ArchiveEntry>, AppError> {
-        let reader = ArchiveReader::open(archive_path, self.key(archive_path))
-            .map_err(|e| password_error(e, archive_path))?;
+        let (reader, _failure) = self.open_reader(archive_path)?;
 
         let entries = reader
             .archive()
@@ -101,8 +153,7 @@ impl ArchiveProvider for SevenZArchiveProvider {
         archive_path: &Path,
         internal_path: &Path,
     ) -> Result<Vec<ArchiveEntry>, AppError> {
-        let reader = ArchiveReader::open(archive_path, self.key(archive_path))
-            .map_err(|e| password_error(e, archive_path))?;
+        let (reader, _failure) = self.open_reader(archive_path)?;
 
         let target_dir = normalize_path(&internal_path.to_string_lossy());
         let target_dir = target_dir.trim_end_matches('/').to_string();
@@ -216,8 +267,8 @@ impl ArchiveProvider for SevenZArchiveProvider {
             return true;
         }
 
-        let reader = match ArchiveReader::open(archive_path, self.key(archive_path)) {
-            Ok(r) => r,
+        let reader = match self.open_reader(archive_path) {
+            Ok((r, _failure)) => r,
             Err(_) => return false,
         };
 
@@ -231,15 +282,16 @@ impl ArchiveProvider for SevenZArchiveProvider {
     }
 
     fn read_entry(&self, archive_path: &Path, entry_path: &Path) -> Result<Vec<u8>, AppError> {
-        let mut reader = ArchiveReader::open(archive_path, self.key(archive_path))
-            .map_err(|e| password_error(e, archive_path))?;
+        let (mut reader, failure) = self.open_reader(archive_path)?;
 
         let path_str = normalize_path(&entry_path.to_string_lossy());
         let original_name = find_original_name(&reader, &path_str)?;
 
-        reader
-            .read_file(&original_name)
-            .map_err(|e| AppError::ArchiveError(e.to_string().into()))
+        reader.read_file(&original_name).map_err(|e| {
+            sevenz_failure_or_io(&failure, e, |e| {
+                AppError::ArchiveError(e.to_string().into())
+            })
+        })
     }
 
     /// エントリを 1 件ずつ復号ストリームとして受け取り、対象の先頭 `limit` バイトを取ったら
@@ -254,8 +306,7 @@ impl ArchiveProvider for SevenZArchiveProvider {
         entry_path: &Path,
         limit: u64,
     ) -> Result<Vec<u8>, AppError> {
-        let mut reader = ArchiveReader::open(archive_path, self.key(archive_path))
-            .map_err(|e| password_error(e, archive_path))?;
+        let (mut reader, failure) = self.open_reader(archive_path)?;
 
         let path_str = normalize_path(&entry_path.to_string_lossy());
         let original_name = find_original_name(&reader, &path_str)?;
@@ -286,7 +337,11 @@ impl ArchiveProvider for SevenZArchiveProvider {
                     Ok(true)
                 },
             )
-            .map_err(|e| AppError::ArchiveError(e.to_string().into()))?;
+            .map_err(|e| {
+                sevenz_failure_or_io(&failure, e, |e| {
+                    AppError::ArchiveError(e.to_string().into())
+                })
+            })?;
 
         found.ok_or_else(|| AppError::ArchiveError(format!("Entry not found: {path_str}").into()))
     }
@@ -295,7 +350,10 @@ impl ArchiveProvider for SevenZArchiveProvider {
 /// 正規化後の `path_str` に一致するエントリの**元の名前**を返す。
 ///
 /// `ArchiveReader` の索引は `entry.name` そのままで引かれるため、正規化形とは別に元の名前が要る。
-fn find_original_name(reader: &ArchiveReader<File>, path_str: &str) -> Result<String, AppError> {
+fn find_original_name<R: Read + Seek>(
+    reader: &ArchiveReader<R>,
+    path_str: &str,
+) -> Result<String, AppError> {
     reader
         .archive()
         .files
@@ -309,6 +367,7 @@ fn find_original_name(reader: &ArchiveReader<File>, path_str: &str) -> Result<St
 mod tests {
     use super::*;
     use sevenz_rust2::{ArchiveEntry as SzEntry, ArchiveWriter};
+    use std::fs::File;
     use std::io::Cursor;
 
     fn make_test_7z(archive_path: &Path) {
@@ -746,5 +805,96 @@ mod tests {
                 .is_err(),
             "鍵なしで中身が読めてしまった"
         );
+    }
+
+    /// **7z のヘッダー読み取り・デコーダー構築の失敗も、読み口の記録を先に見る**（#2074 /
+    /// PR#2080 レビュー P2）。`sevenz-rust2` は鍵が非空なら I/O の失敗を `MaybeBadPassword` に
+    /// 包むので、鍵・破損の分類だけを通すと環境側の失敗が「パスワードが違います」に化ける。
+    #[test]
+    fn a_sevenz_failure_with_a_source_record_is_reported_as_io() {
+        use windows::Win32::Foundation::ERROR_UNEXP_NET_ERR;
+        let code = ERROR_UNEXP_NET_ERR.0 as i32;
+        let bad_password =
+            || sevenz_rust2::Error::MaybeBadPassword(std::io::Error::other("wrapped"));
+
+        // 記録あり: 分類に回さず、原因の I/O エラーをそのまま返す。
+        let failure = SourceFailure::new();
+        failure.record(&std::io::Error::from_raw_os_error(code));
+        let err = sevenz_failure_or_io(&failure, bad_password(), |_| {
+            panic!("読み口の記録があるのに鍵・破損の分類へ回している")
+        });
+        assert!(matches!(&err, AppError::Io(e) if e.raw_os_error() == Some(code)));
+        assert!(failure.take().is_none(), "記録が消費されていない");
+
+        // 記録なし: 従来どおり分類に回る。
+        let failure = SourceFailure::new();
+        let err = sevenz_failure_or_io(&failure, bad_password(), |e| {
+            password_error(e, Path::new("a.7z"))
+        });
+        assert!(matches!(err, AppError::ArchivePasswordIncorrect(_)));
+    }
+
+    /// **開く最中に読み口が再開し切れなければ、鍵の分類へ回さず I/O として返す**（#2082）。
+    ///
+    /// ヘッダー暗号化 7z は鍵が非空だと `sevenz-rust2` が I/O 失敗を `MaybeBadPassword` に
+    /// 包むため、[`sevenz_failure_or_io`] を通さず [`password_error`] だけを通す実装だと
+    /// 環境側の失敗が「パスワードが違います」に化ける。`MAX_RETRIES` を超える回数
+    /// 読み口を失敗させ、再開し切れずに終わることを固定する。
+    #[test]
+    fn a_source_failure_while_opening_is_reported_as_io_not_as_a_bad_password() {
+        use crate::infrastructure::local_filesystem::archive_source::testing::Script;
+        use std::time::Duration;
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let archive_path = temp_dir.path().join("secret.7z");
+        make_encrypted_7z(&archive_path, "secret", true);
+
+        let bytes = std::fs::read(&archive_path).unwrap();
+        let script = Script::new(bytes);
+        // MAX_RETRIES (3) を超える回数——再開し続けても最後には諦める。
+        for _ in 0..4 {
+            script.schedule_read_failure(0, 59);
+        }
+        let source =
+            ArchiveSource::with_opener(script, Duration::ZERO, None).expect("open は成功する");
+
+        let err = match open_reader_with(source, Password::new("secret"), &archive_path) {
+            Ok(_) => panic!("読み口が失敗し続けているのに開けてしまった"),
+            Err(e) => e,
+        };
+        assert!(
+            matches!(&err, AppError::Io(e) if e.raw_os_error() == Some(59)),
+            "ArchivePasswordIncorrect 等ではなく Io で戻るべき: {err:?}"
+        );
+    }
+
+    /// **開く最中の一過性の失敗は、開き直して再開すれば普通に開ける**（#2082）。
+    #[test]
+    fn a_transient_failure_while_opening_is_recovered_by_reopening() {
+        use crate::infrastructure::local_filesystem::archive_source::testing::Script;
+        use std::time::Duration;
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let archive_path = temp_dir.path().join("secret.7z");
+        make_encrypted_7z(&archive_path, "secret", true);
+
+        let bytes = std::fs::read(&archive_path).unwrap();
+        let script = Script::new(bytes);
+        script.schedule_read_failure(0, 59);
+        let opens = script.opens.clone();
+        let source =
+            ArchiveSource::with_opener(script, Duration::ZERO, None).expect("open は成功する");
+
+        let (reader, _failure) = open_reader_with(source, Password::new("secret"), &archive_path)
+            .expect("一過性の失敗は再開して開けるべき");
+        assert!(
+            reader
+                .archive()
+                .files
+                .iter()
+                .any(|f| f.name() == "secret.txt"),
+            "再開後もヘッダーが正しく読めているべき"
+        );
+        assert_eq!(opens.get(), 2, "初回 + 再開 1 回のはず");
     }
 }

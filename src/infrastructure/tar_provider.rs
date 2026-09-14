@@ -1,9 +1,9 @@
 use crate::domain::archive_provider::{ArchiveEntry, ArchiveProvider, read_prefix};
 use crate::domain::error::AppError;
+use crate::infrastructure::local_filesystem::archive_source::ArchiveSource;
 use bzip2::read::BzDecoder;
 use flate2::read::GzDecoder;
 use std::collections::HashMap;
-use std::fs::File;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 use xz2::read::XzDecoder;
@@ -30,7 +30,7 @@ fn ext_of(path: &Path) -> Option<String> {
 fn open_tar(archive_path: &Path) -> Result<tar::Archive<Box<dyn std::io::Read>>, AppError> {
     let ext = ext_of(archive_path)
         .ok_or_else(|| AppError::ArchiveError("Unknown archive extension".to_string().into()))?;
-    let file = File::open(archive_path).map_err(AppError::Io)?;
+    let file = ArchiveSource::open(archive_path, None).map_err(AppError::Io)?;
     let reader: Box<dyn std::io::Read> = match ext.as_str() {
         "tar" => Box::new(file),
         "tar.gz" | "tgz" => Box::new(GzDecoder::new(file)),

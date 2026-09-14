@@ -4,9 +4,11 @@ use crate::domain::archive_format::{
 use crate::domain::error::AppError;
 use crate::domain::file_system::{ByteProgressScope, PasswordSource};
 use crate::infrastructure::local_filesystem::archive_source::{ArchiveSource, SourceFailure};
+use crate::infrastructure::sevenz_provider::sevenz_failure_or_io;
 use crate::infrastructure::transfer_utils::{
     ProgressCallback, check_cancellation, notify_progress,
 };
+use crate::infrastructure::zip_provider::{archive_error, zip_failure_or_io};
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -267,7 +269,8 @@ fn write_zip(
             // 7z / tar 系と同じくストリーミングで流し込む（#1276）。`read_to_end` だと
             // 入力サイズぶんの `Vec` を一度に確保するので、巨大なファイルでそのまま破綻する。
             // `ZipWriter` は `start_file` の後 `Write` なので `io::copy` がそのまま使える。
-            let mut f = File::open(&entry.path).map_err(AppError::Io)?;
+            let mut f =
+                ArchiveSource::open(&entry.path, ctx.cancellation_token).map_err(AppError::Io)?;
             std::io::copy(&mut f, &mut zip).map_err(AppError::Io)?;
             Ok(())
         })
@@ -313,7 +316,7 @@ fn write_7z(
     for_each_entry(srcs, ctx.cancellation_token, |entry| {
         if entry.is_dir {
             return writer
-                .push_archive_entry::<File>(
+                .push_archive_entry::<ArchiveSource<'_>>(
                     sevenz_rust2::ArchiveEntry::new_directory(&entry.name),
                     None,
                 )
@@ -321,7 +324,8 @@ fn write_7z(
                 .map_err(|e| AppError::ArchiveError(e.to_string().into()));
         }
         with_file_progress(&entry, ctx, &mut processed, || {
-            let f = File::open(&entry.path).map_err(AppError::Io)?;
+            let f =
+                ArchiveSource::open(&entry.path, ctx.cancellation_token).map_err(AppError::Io)?;
             writer
                 .push_archive_entry(
                     sevenz_rust2::ArchiveEntry::from_path(&entry.path, entry.name.clone()),
@@ -983,7 +987,7 @@ impl<'a> ExtractRequest<'a> {
 /// 復号を**書き出す前に**最後まで試して、鍵が通るか確かめる（#1397）。
 ///
 /// 7z は ZIP と違い、鍵の可否が「開いた時点」では分からない形がある。ヘッダーが平文の書庫は
-/// 誤った鍵でも `ArchiveReader::open` が通り、**中身を読み始めて初めて**壊れたストリームとして
+/// 誤った鍵でも `ArchiveReader::new` が通り、**中身を読み始めて初めて**壊れたストリームとして
 /// 落ちる。しかもその失敗は展開ループの `io::copy` から出るので、素通しにすると
 ///
 /// - 半端なファイルを展開先へ残したまま再試行することになり、
@@ -1098,26 +1102,6 @@ fn sevenz_failure(src: &Path, error: sevenz_rust2::Error, key_may_be_wrong: bool
             AppError::ArchiveIntegrityFailed(name)
         }
         other => other,
-    }
-}
-
-/// `sevenz-rust2` の失敗を、**読み口の記録を先に見てから**鍵・破損の分類へ回す（#2074 /
-/// PR#2080 レビュー P2）。
-///
-/// `ArchiveReader::new`（ヘッダーの読み取り）も `for_each_entries`（callback 前のデコーダーの
-/// 構築）も読み口を実際に読む。そこで読み口が再開を使い切ると、`sevenz-rust2` は鍵が非空なら
-/// その I/O 失敗を `MaybeBadPassword` に包んで返すので、`sevenz_failure` / `password_error`
-/// だけを通すと**環境側の失敗が「パスワードが違います」→「壊れている」に化ける**。
-/// [`drain_for_verification`] と同じ規則——読み口が自分の失敗を記録していれば出所は環境側で、
-/// 原因をそのまま返す。
-fn sevenz_failure_or_io(
-    source: &SourceFailure,
-    error: sevenz_rust2::Error,
-    classify: impl FnOnce(sevenz_rust2::Error) -> AppError,
-) -> AppError {
-    match source.take() {
-        Some(io) => AppError::Io(io),
-        None => classify(error),
     }
 }
 
@@ -1248,7 +1232,7 @@ fn drain_for_verification(
 
 /// この 7z が中身を AES256 で暗号化しているか（#1397）。
 ///
-/// ヘッダーが平文の書庫は鍵なしでも**開けて一覧も出る**ので、`ArchiveReader::open` の成否では
+/// ヘッダーが平文の書庫は鍵なしでも**開けて一覧も出る**ので、`ArchiveReader::new` の成否では
 /// 鍵の要否が分からない。ブロックのコーダー連鎖に暗号化メソッドが混ざっているかで判定し、
 /// 何も書き出す前に返せるようにする。
 fn sevenz_is_encrypted(archive: &sevenz_rust2::Archive) -> bool {
@@ -1278,8 +1262,10 @@ fn extract_zip(req: &ExtractRequest<'_>, password: Option<&str>) -> Result<(), A
 
     let source = ArchiveSource::open(req.src, req.cancellation_token).map_err(AppError::Io)?;
     let failure = source.failure();
+    // 読み口の記録は先に見る（閲覧側 [`zip_failure_or_io`] と同じ規則。#2082）。エントリごとの
+    // `by_index_*` もローカルヘッダーを読み口から読むので、以下すべて同じ規則を掛ける。
     let mut archive =
-        zip::ZipArchive::new(source).map_err(|e| AppError::ArchiveError(e.to_string().into()))?;
+        zip::ZipArchive::new(source).map_err(|e| zip_failure_or_io(&failure, e, archive_error))?;
     // ZIP は中央ディレクトリを読んだ時点で件数が分かる。
     let total_items = archive.len();
     // 単一ルートの判定（#1364）は、下の事前走査で見た名前をそのまま食わせて済ませる。
@@ -1307,7 +1293,7 @@ fn extract_zip(req: &ExtractRequest<'_>, password: Option<&str>) -> Result<(), A
         let (name, encrypted) = {
             let entry = archive
                 .by_index_raw(i)
-                .map_err(|e| AppError::ArchiveError(e.to_string().into()))?;
+                .map_err(|e| zip_failure_or_io(&failure, e, archive_error))?;
             (
                 zip_utils::decode_entry_name(entry.name_raw(), entry.name(), req.zip_code_page),
                 entry.encrypted(),
@@ -1322,7 +1308,9 @@ fn extract_zip(req: &ExtractRequest<'_>, password: Option<&str>) -> Result<(), A
         };
         let mut entry = archive
             .by_index_decrypt(i, password.as_bytes())
-            .map_err(|e| zip_utils::password_error(e, req.src))?;
+            .map_err(|e| {
+                zip_failure_or_io(&failure, e, |e| zip_utils::password_error(e, req.src))
+            })?;
         let expected = entry.size();
         if let Err(stop) =
             drain_for_verification(&mut entry, expected, req.cancellation_token, &failure)
@@ -1343,7 +1331,7 @@ fn extract_zip(req: &ExtractRequest<'_>, password: Option<&str>) -> Result<(), A
             Some(password) => archive.by_index_decrypt(i, password.as_bytes()),
             None => archive.by_index(i),
         }
-        .map_err(|e| zip_utils::password_error(e, req.src))?;
+        .map_err(|e| zip_failure_or_io(&failure, e, |e| zip_utils::password_error(e, req.src)))?;
         let name = zip_utils::decode_entry_name(entry.name_raw(), entry.name(), req.zip_code_page);
         let size = entry.size();
         // ディレクトリ判定も**復号後の名前**で行う（`ZipFile::is_dir()` を使わない理由は
@@ -4810,33 +4798,6 @@ mod tests {
                 Step::FailSilently => Err(std::io::Error::other("decoder failure")),
             }
         }
-    }
-
-    /// **7z のヘッダー読み取り・デコーダー構築の失敗も、読み口の記録を先に見る**（#2074 /
-    /// PR#2080 レビュー P2）。`sevenz-rust2` は鍵が非空なら I/O の失敗を `MaybeBadPassword` に
-    /// 包むので、鍵・破損の分類だけを通すと環境側の失敗が「パスワードが違います」に化ける。
-    #[test]
-    fn a_sevenz_failure_with_a_source_record_is_reported_as_io() {
-        use windows::Win32::Foundation::ERROR_UNEXP_NET_ERR;
-        let code = ERROR_UNEXP_NET_ERR.0 as i32;
-        let bad_password =
-            || sevenz_rust2::Error::MaybeBadPassword(std::io::Error::other("wrapped"));
-
-        // 記録あり: 分類に回さず、原因の I/O エラーをそのまま返す。
-        let failure = SourceFailure::new();
-        failure.record(&std::io::Error::from_raw_os_error(code));
-        let err = sevenz_failure_or_io(&failure, bad_password(), |_| {
-            panic!("読み口の記録があるのに鍵・破損の分類へ回している")
-        });
-        assert!(matches!(&err, AppError::Io(e) if e.raw_os_error() == Some(code)));
-        assert!(failure.take().is_none(), "記録が消費されていない");
-
-        // 記録なし: 従来どおり分類に回る。
-        let failure = SourceFailure::new();
-        let err = sevenz_failure_or_io(&failure, bad_password(), |e| {
-            sevenz_failure(Path::new("a.7z"), e, true)
-        });
-        assert!(matches!(err, AppError::ArchivePasswordIncorrect(_)));
     }
 
     /// **出所で分類する**（#2074）。復号器が `Other` へ丸めた失敗でも、読み口
