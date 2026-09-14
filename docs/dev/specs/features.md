@@ -14,7 +14,7 @@ NextFiler の機能要件・実行モデルに関する仕様です。
 | **ローカル**             | Windows ファイルシステム（UNC パスを含む）                |
 | **シェルネームスペース** | PC・ごみ箱などのシェルネームスペースのブラウズ            |
 | **圧縮ファイル**         | 圧縮ファイルのブラウズ（読み取り専用。ZIP / RAR / 7z / tar 系 / gz / bz2 / xz / zst / lz4 / CAB / ISO / LZH）。アーカイブ内のアーカイブも多段で開ける |
-| **クラウド**             | SharePoint / OneDrive（Business・Personal）/ Google Drive / Dropbox / Box（iCloud 等は未対応）。サービスごとに有効／無効を設定でき、既定はすべて無効 |
+| **クラウド**             | SharePoint / OneDrive（Business・Personal）/ Google Drive / Dropbox / Box。サービスごとに有効／無効を設定でき、既定はすべて無効。iCloud Drive は公開 API が無いため対象外（iCloud for Windows の同期フォルダーをローカルとして扱う） |
 | **ネットワーク**         | SMB（UNC パスとして扱う）/ SFTP（`sftp://`）/ FTP・FTPS（`ftp://` / `ftps://`）/ WebDAV（`webdav://` / `davs://`） |
 | **疑似フォルダー**       | ツリーのセクション見出し（`pinned://` / `tag://` / `drives://` / `cloud://`）、クラウドの合成ルート（`onedrive-root://` / `sharepoint-root://`）、検索結果（`search://`）、タグの横断集約（`tag://{id}`） |
 
