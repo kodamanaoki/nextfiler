@@ -37,11 +37,12 @@ use crate::domain::file_system::{
     ShellActionFileSystem, VecSink, WritableFileSystem,
 };
 use crate::domain::fs_resolver::LocationFileSystemResolver;
-use crate::domain::search_backend::SearchBackendProvider;
+use crate::domain::search_backend::{SearchBackendProvider, SearchIndex, SearchIndexToggle};
 use crate::domain::tag::{TagStore, TagStoreSource};
 use crate::domain::virtual_path::{
     SearchMatcher, SearchQuery, VirtualPath, is_recycle_bin_root_parsing_name,
 };
+use crate::infrastructure::everything_search::{EverythingIndex, EverythingSearchBackend};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -91,13 +92,15 @@ fn location_separator(base: &VirtualPath) -> char {
 
 /// 一致項目を集める手段（#1301）。委譲（書き込み・シェル・外部オープン・読み取り）は
 /// どちらでも同じなので、変わるのは検索ロケーション自身を列挙するときだけ。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone)]
 enum SearchStrategy {
     /// 基底 FS の `list_directory` を深さ優先で再帰する（既定）。
     Walk,
     /// 基底 FS の [`SearchableFileSystem`](crate::domain::file_system::SearchableFileSystem)
     /// にサーバーサイド検索を任せ、返った項目をメタデータ条件で再照合する。
     Server,
+    /// 外部索引に任せ、索引が基点を答えられなければ走査へ落ちる（#651）。
+    Index(Arc<dyn SearchIndex>),
 }
 
 /// サーバーサイド検索の結果を、メタデータ条件（名前・種類・更新日時）で絞ってから
@@ -290,6 +293,28 @@ impl SearchFileSystem {
             base,
             query,
             strategy: SearchStrategy::Server,
+            tags: None,
+        }
+    }
+
+    /// 外部索引（Everything, #651）に任せる検索 FS。
+    ///
+    /// 索引が基点を答えられるかは列挙時（`list_directory`）に [`SearchIndex::covers`] で見る。
+    /// 答えられなければ、この FS が自前で持つ再帰走査（[`Self::walk`]）へその場で落ちる
+    /// ——索引が無いことは結果を変えず、速さだけを変える。
+    pub fn with_index(
+        base_fs: Arc<dyn FileSystem>,
+        base: VirtualPath,
+        query: SearchQuery,
+        index: Arc<dyn SearchIndex>,
+    ) -> Self {
+        Self {
+            base_path: base.to_fs_path(),
+            separator: location_separator(&base),
+            base_fs,
+            base,
+            query,
+            strategy: SearchStrategy::Index(index),
             tags: None,
         }
     }
@@ -575,13 +600,25 @@ impl FileSystem for SearchFileSystem {
         }
         let matcher = self.query.matcher();
         let filter = ItemFilter::new(&matcher, self.tags.as_ref(), &self.listing());
-        match self.strategy {
+        match &self.strategy {
             SearchStrategy::Server => self.search_via_server(&filter, sink, cancel),
             // 戻り値（base 自身が実質空か）は起点の判定であり、列挙対象ではないため捨てる。
             // 起点の所在は空＝base 直下の項目は「場所」列が空欄になる（#653）。
             SearchStrategy::Walk => {
                 self.walk(&self.base_path, None, &filter, sink, cancel, true)?;
                 Ok(())
+            }
+            SearchStrategy::Index(index) => {
+                if index.covers(&self.base_path) {
+                    let mut filtered = FilteringSink {
+                        filter: &filter,
+                        sink,
+                    };
+                    index.search(&self.base_path, &self.query, &mut filtered, cancel)
+                } else {
+                    self.walk(&self.base_path, None, &filter, sink, cancel, true)?;
+                    Ok(())
+                }
             }
         }
     }
@@ -925,21 +962,29 @@ impl SearchBackendProvider for RecycleBinSearchBackend {
 
 /// 検索バックエンドの登録済みレジストリを構築する（先頭一致で評価）。
 ///
-/// **新バックエンドの追加はこのベクタへ 1 行足すだけで完結する**（Everything #651）。より
-/// 特殊なバックエンドを前に、汎用のフォールバック（現状は [`RecursiveWalkSearchBackend`]）を
-/// 末尾に置く。
+/// 新バックエンドの追加はこのベクタへ 1 行足すだけで完結する（Everything はこれで入った,
+/// #651）。より特殊なバックエンドを前に、汎用のフォールバック（現状は
+/// [`RecursiveWalkSearchBackend`]）を末尾に置く。
 /// `tags` はタグ絞り込み（`tag:`, #1319）の照合先を**その都度**引く口。値ではなく引き口を
 /// 渡すのは、付与表がアプリの起動途中で差し込まれる（`set_tag_manager`）ため——ここで値を
 /// 固めると、レジストリを組んだ時点の `None` が焼き付く。
+/// `everything` は外部索引（Everything, #651）を使うかどうかの共有スイッチ。
 pub fn build_search_backends(
     local_fs: Arc<dyn FileSystem>,
     base_resolver: Arc<dyn LocationFileSystemResolver>,
     tags: Arc<dyn TagStoreSource>,
+    everything: SearchIndexToggle,
 ) -> Vec<Arc<dyn SearchBackendProvider>> {
     vec![
         Arc::new(RecycleBinSearchBackend::new(
             base_resolver.clone(),
             tags.clone(),
+        )),
+        Arc::new(EverythingSearchBackend::new(
+            Arc::new(EverythingIndex),
+            local_fs.clone(),
+            tags.clone(),
+            everything,
         )),
         Arc::new(CloudSearchBackend::new(base_resolver, tags.clone())),
         Arc::new(RecursiveWalkSearchBackend::new(local_fs, tags)),
@@ -2141,6 +2186,7 @@ mod tests {
             Arc::new(LocalFileSystem::new()),
             stub_resolver(None),
             no_tags(),
+            SearchIndexToggle::default(),
         );
         // 既定レジストリには少なくとも再帰走査バックエンドが 1 つ登録されている。
         assert!(!backends.is_empty());
@@ -2430,6 +2476,7 @@ mod tests {
             Arc::new(LocalFileSystem::new()),
             stub_resolver(None),
             no_tags(),
+            SearchIndexToggle::default(),
         );
         let base = VirtualPath::Dropbox {
             url: "https://www.dropbox.com/home".to_string(),
@@ -3153,6 +3200,7 @@ mod tests {
             Arc::new(LocalFileSystem::new()),
             stub_resolver(None),
             no_tags(),
+            SearchIndexToggle::default(),
         );
         assert!(backends.iter().all(|b| !b.supports(&below, &q)));
     }
@@ -3184,6 +3232,7 @@ mod tests {
             Arc::new(LocalFileSystem::new()),
             stub_resolver(None),
             no_tags(),
+            SearchIndexToggle::default(),
         );
         assert!(
             backends
@@ -3201,6 +3250,7 @@ mod tests {
             Arc::new(LocalFileSystem::new()),
             stub_resolver(None),
             no_tags(),
+            SearchIndexToggle::default(),
         );
         let base = recycle_bin_base();
         let q = SearchQuery::new("x");
@@ -3294,6 +3344,188 @@ mod tests {
         assert!(
             search_fs.as_shell_actionable().is_some(),
             "検索結果からも復元できるよう、シェル操作の能力を基底へ委譲すべき"
+        );
+    }
+
+    // ─── 外部索引（Everything, #651）─────────────────────────────────────────
+
+    /// テスト用の [`SearchIndex`]。`covers` / `hits` / `fail` を固定できる。
+    struct FakeIndex {
+        covers: bool,
+        hits: Vec<FileItem>,
+        fail: bool,
+        searched: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl SearchIndex for FakeIndex {
+        fn supports_query(&self, _query: &SearchQuery) -> bool {
+            true
+        }
+
+        fn covers(&self, _base: &Path) -> bool {
+            self.covers
+        }
+
+        fn search(
+            &self,
+            _base: &Path,
+            _query: &SearchQuery,
+            sink: &mut dyn ListingSink,
+            _cancel: Option<&AtomicBool>,
+        ) -> Result<(), AppError> {
+            if self.fail {
+                return Err(AppError::SearchUnsupported(ErrorDetail::key(
+                    "search-everything-no-reply",
+                )));
+            }
+            self.searched
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if !self.hits.is_empty() {
+                sink.push_batch(self.hits.clone());
+            }
+            Ok(())
+        }
+    }
+
+    /// 基底の絶対性・非ローカル種別・索引で表せない条件・トグルのすべてが可否に効く。
+    /// `content:` の非対応は索引の構文（[`EverythingIndex::supports_query`]）が実際に持つ
+    /// 判定なので、常に真を返す `FakeIndex` ではなく実装を使う。**IPC は打たない**
+    /// ——`supports` は `supports_query` しか呼ばず、`covers`/`search` に触れない。
+    #[test]
+    fn everything_backend_supports_only_absolute_local_bases_with_representable_conditions() {
+        let backend = EverythingSearchBackend::new(
+            Arc::new(EverythingIndex),
+            Arc::new(LocalFileSystem::new()),
+            no_tags(),
+            SearchIndexToggle::default(),
+        );
+        let q = SearchQuery::new("report");
+
+        assert!(backend.supports(&abs_local_base(), &q));
+
+        // 相対パス（CWD 依存）は非対応。
+        assert!(!backend.supports(&VirtualPath::Physical(PathBuf::from("rel")), &q));
+        // 疑似ルート（`is_absolute()` が false）は非対応。
+        assert!(!backend.supports(
+            &VirtualPath::Physical(PathBuf::from("onedrive-root://")),
+            &q
+        ));
+        // クラウド基底は非対応。
+        assert!(!backend.supports(&gdrive_root(), &q));
+        // シェル名前空間は非対応。
+        assert!(!backend.supports(
+            &VirtualPath::from_shell("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}".to_string()),
+            &q
+        ));
+        // 索引で表せない条件（`content:`）は非対応。
+        assert!(!backend.supports(
+            &abs_local_base(),
+            &SearchQuery::parse_omnibar_text("content:x")
+        ));
+        // トグルが無効なら基底・条件が対応していても非対応。
+        let disabled_backend = EverythingSearchBackend::new(
+            Arc::new(FakeIndex {
+                covers: true,
+                hits: Vec::new(),
+                fail: false,
+                searched: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            }),
+            Arc::new(LocalFileSystem::new()),
+            no_tags(),
+            SearchIndexToggle::new(false),
+        );
+        assert!(!disabled_backend.supports(&abs_local_base(), &q));
+    }
+
+    /// 索引が基点を答えられなければ、`SearchFileSystem` 自前の再帰走査へその場で落ちる。
+    #[test]
+    fn an_index_that_does_not_cover_the_base_falls_back_to_walk() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::write(temp.path().join("report.txt"), b"x").unwrap();
+        fs::create_dir(temp.path().join("sub")).unwrap();
+        fs::write(temp.path().join("sub").join("report2.txt"), b"x").unwrap();
+
+        let searched = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let index = Arc::new(FakeIndex {
+            covers: false,
+            hits: Vec::new(),
+            fail: false,
+            searched: searched.clone(),
+        });
+        let search_fs = SearchFileSystem::with_index(
+            Arc::new(LocalFileSystem::new()),
+            VirtualPath::Physical(temp.path().to_path_buf()),
+            SearchQuery::new("report"),
+            index,
+        );
+        assert_eq!(found_names(&search_fs), vec!["report.txt", "report2.txt"]);
+        assert_eq!(
+            searched.load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "索引が基点を答えられないときは索引の search を呼んではいけない"
+        );
+    }
+
+    /// 索引が返した行も、他の集め方（サーバーサイド検索）と同じくメタデータ条件で再照合する。
+    #[test]
+    fn index_results_are_rechecked_against_metadata_conditions() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().to_path_buf();
+        let index = Arc::new(FakeIndex {
+            covers: true,
+            hits: vec![
+                cloud_item(
+                    "report.txt",
+                    base.join("report.txt").to_string_lossy().as_ref(),
+                    false,
+                ),
+                cloud_item(
+                    "other.txt",
+                    base.join("other.txt").to_string_lossy().as_ref(),
+                    false,
+                ),
+            ],
+            fail: false,
+            searched: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        });
+        let search_fs = SearchFileSystem::with_index(
+            Arc::new(LocalFileSystem::new()),
+            VirtualPath::Physical(base),
+            SearchQuery::new("report"),
+            index,
+        );
+        assert_eq!(found_names(&search_fs), vec!["report.txt"]);
+    }
+
+    /// 途中で返信が途絶えたら、既に流した行があるので走査へは落とさずエラーとして見せる
+    /// （落とすと同じ行が二重に出る）。
+    #[test]
+    fn an_index_that_stops_replying_surfaces_the_error_instead_of_walking() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::write(temp.path().join("report.txt"), b"x").unwrap();
+
+        let index = Arc::new(FakeIndex {
+            covers: true,
+            hits: Vec::new(),
+            fail: true,
+            searched: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        });
+        let search_fs = SearchFileSystem::with_index(
+            Arc::new(LocalFileSystem::new()),
+            VirtualPath::Physical(temp.path().to_path_buf()),
+            SearchQuery::new("report"),
+            index,
+        );
+        let mut sink = VecSink::default();
+        let result = search_fs.list_directory(&search_url(), &mut sink, None);
+        assert!(
+            matches!(result, Err(AppError::SearchUnsupported(_))),
+            "got {:?}",
+            result.err()
+        );
+        assert!(
+            sink.items.is_empty(),
+            "エラーになったときは走査へ落とさず、行を二重に出してはいけない"
         );
     }
 }

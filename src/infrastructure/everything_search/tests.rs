@@ -63,7 +63,9 @@ fn supports_query_declines_what_the_index_cannot_express() {
     assert!(!supports_query(&SearchQuery::new("say \"hi\"")));
     assert!(!supports_query(&q("x content:needle")));
     assert!(!supports_query(&q("empty:folders")));
-    assert!(supports_query(&q("report type:image after:2026-01-01 tag:work")));
+    assert!(supports_query(&q(
+        "report type:image after:2026-01-01 tag:work"
+    )));
     assert!(supports_query(&q("type:rs")));
 }
 
@@ -84,14 +86,23 @@ fn request_layout_matches_the_query2_header() {
         .chunks_exact(2)
         .map(|c| u16::from_le_bytes([c[0], c[1]]))
         .collect();
-    assert_eq!(String::from_utf16(&text[..text.len() - 1]).unwrap(), "\"C:\\\" x");
+    assert_eq!(
+        String::from_utf16(&text[..text.len() - 1]).unwrap(),
+        "\"C:\\\" x"
+    );
     assert_eq!(*text.last().unwrap(), 0, "NUL terminated");
 }
 
 /// `EVERYTHING_IPC_LIST2` を手で組む。`items` は (flags, name, full_path, size, created, modified, attributes)。
 fn encode_reply(total: u32, items: &[(u32, &str, &str, u64, u64, u64, u32)]) -> Vec<u8> {
     let mut out = Vec::new();
-    for dword in [total, items.len() as u32, 0, REQUEST_FLAGS, ipc::SORT_PATH_ASCENDING] {
+    for dword in [
+        total,
+        items.len() as u32,
+        0,
+        REQUEST_FLAGS,
+        ipc::SORT_PATH_ASCENDING,
+    ] {
         out.extend_from_slice(&dword.to_le_bytes());
     }
     let header_len = 20 + items.len() * 8;
@@ -128,8 +139,24 @@ fn reply_parser_reads_query2_items_in_request_flag_order() {
     let bytes = encode_reply(
         42,
         &[
-            (1, "Program Files", r"C:\Program Files", 0, 0, ONE_SECOND_AFTER_EPOCH, 0x11),
-            (0, "報告.txt", r"C:\base\a\b\報告.txt", 1234, ONE_SECOND_AFTER_EPOCH, 0, 0x20),
+            (
+                1,
+                "Program Files",
+                r"C:\Program Files",
+                0,
+                0,
+                ONE_SECOND_AFTER_EPOCH,
+                0x11,
+            ),
+            (
+                0,
+                "報告.txt",
+                r"C:\base\a\b\報告.txt",
+                1234,
+                ONE_SECOND_AFTER_EPOCH,
+                0,
+                0x20,
+            ),
         ],
     );
     let reply = ipc::parse_reply(&bytes).unwrap();
@@ -166,7 +193,10 @@ fn reply_parser_rejects_a_truncated_buffer() {
     // 要求していないフラグ（未知ビット）が立った返信も壊れているとみなす。
     let mut odd = bytes.clone();
     odd[12..16].copy_from_slice(&0x8000_0000u32.to_le_bytes());
-    assert!(matches!(ipc::parse_reply(&odd), Err(IpcError::Malformed(_))));
+    assert!(matches!(
+        ipc::parse_reply(&odd),
+        Err(IpcError::Malformed(_))
+    ));
 }
 
 // ─── 行の組み立て ────────────────────────────────────────────────────────

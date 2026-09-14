@@ -11,6 +11,8 @@
 //! - [`ipc`] — `WM_COPYDATA` の QUERY2 プロトコル（要求の組み立て・返信の解釈・返信窓と待ち）。
 //! - [`syntax`] — [`SearchQuery`] → Everything の検索文字列と、引き受けない条件の判定。
 //! - [`EverythingIndex`] — 2 つを束ねた [`SearchIndex`] 実装。行の組み立て（所在・種別）もここ。
+//! - [`EverythingSearchBackend`] — 検索バックエンドのレジストリへ登録する
+//!   [`SearchBackendProvider`](crate::domain::search_backend::SearchBackendProvider) 実装。
 //!
 //! **Everything の答えをそのまま信じない**のは他のサーバーサイド検索（#1301）と同じで、行は
 //! `SearchFileSystem` の `FilteringSink` で名前・種類・更新日時・タグを再照合してから出る。
@@ -23,19 +25,21 @@
 pub mod ipc;
 pub mod syntax;
 
+use crate::domain::FileSystem;
 use crate::domain::archive_provider::is_archive_extension;
 use crate::domain::error::{AppError, ErrorDetail};
 use crate::domain::file_system::{FileItem, FileType, ListingSink, RelativeLocation};
-use crate::domain::search_backend::SearchIndex;
+use crate::domain::search_backend::{SearchBackendProvider, SearchIndex, SearchIndexToggle};
+use crate::domain::tag::TagStoreSource;
 use crate::domain::virtual_path::{SearchQuery, VirtualPath};
+use crate::infrastructure::search_filesystem::SearchFileSystem;
 use ipc::{Hit, IpcError, ReplyWindow, find_everything_window};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
-use windows::Win32::Storage::FileSystem::{
-    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
-};
+use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT};
 
 pub use ipc::probe_version;
 
@@ -118,7 +122,14 @@ impl SearchIndex for EverythingIndex {
                 return Err(AppError::OperationCancelled);
             }
             let reply = window
-                .query(everything, &search, offset, PAGE_SIZE, PAGE_DEADLINE, cancel)
+                .query(
+                    everything,
+                    &search,
+                    offset,
+                    PAGE_SIZE,
+                    PAGE_DEADLINE,
+                    cancel,
+                )
                 .map_err(|e| match e {
                     IpcError::Cancelled => AppError::OperationCancelled,
                     other => {
@@ -179,10 +190,7 @@ pub(crate) fn hits_to_items(
                 return None;
             };
             // 親の相対部分 = 剥がした残りからファイル名を除いたもの。
-            let relative_parent = rest
-                .rfind(SEPARATOR)
-                .map(|cut| &rest[..cut])
-                .unwrap_or("");
+            let relative_parent = rest.rfind(SEPARATOR).map(|cut| &rest[..cut]).unwrap_or("");
             let parent_len = hit.full_path.len() - rest.len() + relative_parent.len();
             let parent = &hit.full_path[..parent_len];
             let rel = locations
@@ -241,6 +249,72 @@ fn strip_prefix_ci<'a>(haystack: &'a str, prefix: &str) -> Option<&'a str> {
         consumed = i + actual.len_utf8();
     }
     Some(&haystack[consumed..])
+}
+
+/// 検索バックエンドのレジストリへ登録する [`SearchBackendProvider`] 実装（#651）。
+///
+/// [`SearchIndex`] は「索引に基点を答えられるか」を知っているが、それは**列挙ワーカーから
+/// 外部プロセスへ往復して**しか分からない。レジストリの `supports` は UI スレッドから
+/// 呼ばれるため、ここでは静的な [`SearchIndex::supports_query`] だけを見る——IPC は打たない。
+///
+/// 引き受けない条件（相対パス・疑似ルート・非ローカル基底・索引で表せないクエリ・トグル無効）
+/// は [`RecursiveWalkSearchBackend`](crate::infrastructure::search_filesystem::RecursiveWalkSearchBackend)
+/// が拾う。基点が実際に索引に載っているかは列挙時（`SearchFileSystem::list_directory`）に
+/// [`SearchIndex::covers`] が見る。
+pub struct EverythingSearchBackend {
+    index: Arc<dyn SearchIndex>,
+    local_fs: Arc<dyn FileSystem>,
+    tags: Arc<dyn TagStoreSource>,
+    toggle: SearchIndexToggle,
+}
+
+impl EverythingSearchBackend {
+    pub fn new(
+        index: Arc<dyn SearchIndex>,
+        local_fs: Arc<dyn FileSystem>,
+        tags: Arc<dyn TagStoreSource>,
+        toggle: SearchIndexToggle,
+    ) -> Self {
+        Self {
+            index,
+            local_fs,
+            tags,
+            toggle,
+        }
+    }
+}
+
+impl SearchBackendProvider for EverythingSearchBackend {
+    fn supports(&self, base: &VirtualPath, query: &SearchQuery) -> bool {
+        self.toggle.is_enabled()
+            && matches!(base, VirtualPath::Physical(p) if p.is_absolute())
+            && self.index.supports_query(query)
+    }
+
+    fn create(
+        &self,
+        base: &VirtualPath,
+        query: &SearchQuery,
+    ) -> Result<Arc<dyn FileSystem>, AppError> {
+        if !self.supports(base, query) {
+            return Err(AppError::InvalidPath(
+                format!(
+                    "everything search backend supports only absolute local folders: {}",
+                    base.to_string_lossy()
+                )
+                .into(),
+            ));
+        }
+        Ok(Arc::new(
+            SearchFileSystem::with_index(
+                self.local_fs.clone(),
+                base.clone(),
+                query.clone(),
+                self.index.clone(),
+            )
+            .with_tag_store(self.tags.tag_store()),
+        ))
+    }
 }
 
 #[cfg(test)]

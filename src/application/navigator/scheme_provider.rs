@@ -977,6 +977,7 @@ pub(super) fn build_scheme_providers(
             // `tag:` の照合先（#1319）。付与表は起動途中で差し込まれるので、値ではなく
             // 入れ物を渡す（`CloudFileSystems` が `TagStoreSource` を実装している）。
             tag_cloud_fs.clone(),
+            tag_cloud_fs.everything_search(),
         ),
     }));
     providers.push(Arc::new(TagQuerySchemeProvider {
