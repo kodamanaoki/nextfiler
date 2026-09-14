@@ -315,16 +315,23 @@ impl IsoView {
     /// ファイルには `None` を返す。UDF ではディレクトリもファイルも同じ ICB で指されるので、
     /// ここで切らないと**ファイルを開ける「ディレクトリ」として答えてしまう**
     /// （ISO 9660 側は `as_dir_ref` 自身が弾く）。呼び出し側の `is_dir` 判定を当てにしない。
-    fn as_dir_ref(&self, entry: &ViewEntry) -> Option<DirRef> {
+    ///
+    /// `Ok(None)` は「降りられない」（ファイル・壊れたレコード）。ISO 9660 側は Rock Ridge の
+    /// CL（再配置ディレクトリ）があると `DirEntry::as_dir_ref` がイメージを読むので、
+    /// そこで読み口が再開を使い切った失敗だけは `Err(Io)` で伝える（#2088 セルフレビュー）。
+    fn as_dir_ref(&self, entry: &ViewEntry) -> Result<Option<DirRef>, AppError> {
         if !entry.is_dir {
-            return None;
+            return Ok(None);
         }
         match (self, &entry.body) {
-            (_, EntryBody::Udf(icb)) => Some(DirRef::Udf(*icb)),
-            (IsoView::Iso9660 { image, .. }, EntryBody::Iso9660(item)) => {
-                item.as_dir_ref(image).ok().map(DirRef::Iso9660)
+            (_, EntryBody::Udf(icb)) => Ok(Some(DirRef::Udf(*icb))),
+            (IsoView::Iso9660 { image, failure, .. }, EntryBody::Iso9660(item)) => {
+                match item.as_dir_ref(image) {
+                    Ok(dir) => Ok(Some(DirRef::Iso9660(dir))),
+                    Err(_) => skip_or_io(failure).map(|()| None),
+                }
             }
-            _ => None,
+            _ => Ok(None),
         }
     }
 
@@ -505,7 +512,7 @@ fn collect_entries_recursive(
                 compressed_size: 0,
                 last_modified: item.last_modified,
             });
-            if let Some(sub) = view.as_dir_ref(&item)
+            if let Some(sub) = view.as_dir_ref(&item)?
                 && visited.insert(sub.id())
             {
                 collect_entries_recursive(entries, view, sub, &path, visited)?;
@@ -546,17 +553,31 @@ fn path_components(internal_path: &str) -> Vec<&str> {
 }
 
 /// 指定パスのディレクトリを開く。空パスはルートを指す。
-/// 見つからない場合は `None` を返す。
-fn open_dir_at(view: &IsoView, internal_path: &str) -> Option<DirRef> {
+/// 見つからない場合は `Ok(None)` を返す。
+///
+/// 途中のディレクトリが壊れていて読めないのも「見つからない」だが、**読み口の失敗
+/// （`AppError::Io`）だけは伝える**（#2088 セルフレビュー）——潰すと NAS の瞬断が
+/// 「Directory not found」「Entry not found」に化ける。
+fn open_dir_at(view: &IsoView, internal_path: &str) -> Result<Option<DirRef>, AppError> {
     let mut current = view.root();
     for component in path_components(internal_path) {
-        let items = view.read_dir(current).ok()?;
-        let found = items
+        let items = match view.read_dir(current) {
+            Ok(items) => items,
+            Err(AppError::Io(e)) => return Err(AppError::Io(e)),
+            Err(_) => return Ok(None),
+        };
+        let Some(found) = items
             .iter()
-            .find(|item| item.is_dir && item.name.eq_ignore_ascii_case(component))?;
-        current = view.as_dir_ref(found)?;
+            .find(|item| item.is_dir && item.name.eq_ignore_ascii_case(component))
+        else {
+            return Ok(None);
+        };
+        let Some(next) = view.as_dir_ref(found)? else {
+            return Ok(None);
+        };
+        current = next;
     }
-    Some(current)
+    Ok(Some(current))
 }
 
 /// 内部パスを「親ディレクトリ」と「末尾の名前」に割る。ルート直下なら親は空。
@@ -595,7 +616,7 @@ impl ArchiveProvider for IsoArchiveProvider {
         let path_str = normalize_internal_path(internal_path);
 
         let view = IsoView::open(archive_path)?;
-        let dir = open_dir_at(&view, &path_str).ok_or_else(|| {
+        let dir = open_dir_at(&view, &path_str)?.ok_or_else(|| {
             AppError::ArchiveError(format!("Directory not found: {path_str}").into())
         })?;
 
@@ -644,7 +665,7 @@ impl ArchiveProvider for IsoArchiveProvider {
         let Some((parent_path, target_name)) = split_parent(&path_str) else {
             return false;
         };
-        let Some(dir) = open_dir_at(&view, parent_path) else {
+        let Ok(Some(dir)) = open_dir_at(&view, parent_path) else {
             return false;
         };
         let Ok(items) = view.read_dir(dir) else {
@@ -687,7 +708,7 @@ fn read_entry_limited(
 
     let view = IsoView::open(archive_path)?;
     let (parent_path, target_name) = split_parent(&path_str).ok_or_else(not_found)?;
-    let dir = open_dir_at(&view, parent_path).ok_or_else(not_found)?;
+    let dir = open_dir_at(&view, parent_path)?.ok_or_else(not_found)?;
 
     let items = view.read_dir(dir)?;
     let entry = items
@@ -1755,6 +1776,22 @@ mod tests {
         exhaust(&scheduler);
 
         let err = entries_of(&view).expect_err("読み口が失敗し続けているのに一覧が返った");
+        assert_io_59(&err);
+    }
+
+    /// **パスを降りる途中で読み口が再開し切れなければ、「見つからない」ではなく `Io` で返る**
+    /// （#2088 セルフレビュー）。`list_directory` / `read_entry` が親まで降りる `open_dir_at` は
+    /// 読めないディレクトリを `None` に潰していた。
+    #[test]
+    fn a_source_failure_while_descending_to_a_directory_is_reported() {
+        let script = script_for("test.iso");
+        let scheduler = script.scheduler();
+        let view = open_view(script).expect("開ける");
+        exhaust(&scheduler);
+
+        let err = open_dir_at(&view, SUBDIR)
+            .map(|dir| dir.is_some())
+            .expect_err("読み口が失敗し続けているのに「見つからない」で返った");
         assert_io_59(&err);
     }
 

@@ -127,8 +127,8 @@ fn read_entry_limited(
     decode_prefix(source, limit)
 }
 
-/// 復号器の失敗より読み口の記録を先に見る（#2088）。`zstd::Decoder::new` 自体の失敗
-/// （フレームヘッダーの読み取り）も、開いたあとの復号も同じ規則で扱う。
+/// 復号器の失敗より読み口の記録を先に見る（#2088）。`zstd::Decoder::new` は復号コンテキストを
+/// 作るだけで読み口を読まない（`zstd 0.13`）が、`io::Result` を返す入口なので同じ規則で扱う。
 fn decode_prefix<O: SourceOpener + 'static>(
     source: ArchiveSource<'static, O>,
     limit: u64,
