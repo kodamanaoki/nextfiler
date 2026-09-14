@@ -9,6 +9,7 @@
 //! 構成:
 //!
 //! - [`ipc`] — `WM_COPYDATA` の QUERY2 プロトコル（要求の組み立て・返信の解釈・返信窓と待ち）。
+//! - [`coverage`] — Everything の除外設定を読み、基底**全体**が索引にあるかを判定する。
 //! - [`syntax`] — [`SearchQuery`] → Everything の検索文字列と、引き受けない条件の判定。
 //! - [`EverythingIndex`] — 2 つを束ねた [`SearchIndex`] 実装。行の組み立て（所在・種別）もここ。
 //! - [`EverythingSearchBackend`] — 検索バックエンドのレジストリへ登録する
@@ -22,6 +23,7 @@
 //! 間隔）。索引対象外の場所（既定ではネットワークドライブ・除外フォルダー）は
 //! [`SearchIndex::covers`] が偽を返して走査へ落ちる。
 
+pub mod coverage;
 pub mod ipc;
 pub mod syntax;
 
@@ -83,9 +85,23 @@ impl SearchIndex for EverythingIndex {
         // 「基底配下に 1 件でもあるか」。索引に無い場所（ネットワーク・除外）と実在しない
         // フォルダーは 0 件・エラー無しで返る（実測）ので、これが「答えられるか」の判定になる。
         // 索引に載っているが本当に空のフォルダーも偽になるが、その走査は一瞬で終わる。
-        let probe = format!("\"{}\"", syntax::base_prefix(base));
+        let prefix = syntax::base_prefix(base);
+        let probe = format!("\"{prefix}\"");
         match window.query(everything, &probe, 0, 1, COVERS_DEADLINE, cancel) {
-            Ok(reply) if reply.total > 0 => true,
+            // 1 件あっても、基底の一部が Everything の除外設定に当たっていれば索引はその部分を
+            // 返さず、後段の再照合は無いものを回収できない。設定を読んで基底**全体**の被覆を
+            // 確かめ、証明できなければ走査へ（[`coverage`]）。
+            Ok(reply) if reply.total > 0 => match coverage::base_fully_indexed(everything, &prefix)
+            {
+                Ok(()) => true,
+                Err(why) => {
+                    log::info!(
+                        "search(everything): base={} not fully covered ({why}) → recursive walk",
+                        base.display()
+                    );
+                    false
+                }
+            },
             Ok(_) => {
                 log::info!(
                     "search(everything): base={} not covered by the index → recursive walk",
@@ -257,8 +273,7 @@ fn strip_prefix_ci<'a>(haystack: &'a str, prefix: &str) -> Option<&'a str> {
 /// 外部プロセスへ往復して**しか分からない。レジストリの `supports` は UI スレッドから
 /// 呼ばれるため、ここでは静的な [`SearchIndex::supports_query`] だけを見る——IPC は打たない。
 ///
-/// 引き受けない条件（相対パス・疑似ルート・非ローカル基底・索引で表せないクエリ・トグル無効）
-/// は [`RecursiveWalkSearchBackend`](crate::infrastructure::search_filesystem::RecursiveWalkSearchBackend)
+/// 引き受けない条件（相対パス・疑似ルート・非ローカル基底・索引で表せないクエリ）は [`RecursiveWalkSearchBackend`](crate::infrastructure::search_filesystem::RecursiveWalkSearchBackend)
 /// が拾う。基点が実際に索引に載っているかは列挙時（`SearchFileSystem::list_directory`）に
 /// [`SearchIndex::covers`] が見る。
 pub struct EverythingSearchBackend {
@@ -285,18 +300,12 @@ impl EverythingSearchBackend {
 }
 
 impl SearchBackendProvider for EverythingSearchBackend {
+    /// **設定のスイッチはここでは見ない。** 見るのは列挙時（`SearchStrategy::Index`）の 1 か所
+    /// で、そこなら開いたままのタブにもオフ→オンの両方向で効く。ここで見ると、オフの間に
+    /// 開いたタブが走査バックエンドの FS で固まり、オンに戻しても索引を使わない。
     fn supports(&self, base: &VirtualPath, query: &SearchQuery) -> bool {
-        let local = matches!(base, VirtualPath::Physical(p) if p.is_absolute());
-        if local && !self.toggle.is_enabled() {
-            // 走査側は何もログを出さないので、「設定で切った」ことはここでしか分からない
-            // （実機検証で「オフにして検索した」と「検索しなかった」が区別できなかった）。
-            log::info!(
-                "search(everything): base={} disabled by settings → recursive walk",
-                base.to_string_lossy()
-            );
-            return false;
-        }
-        local && self.index.supports_query(query)
+        matches!(base, VirtualPath::Physical(p) if p.is_absolute())
+            && self.index.supports_query(query)
     }
 
     fn create(
@@ -319,6 +328,7 @@ impl SearchBackendProvider for EverythingSearchBackend {
                 base.clone(),
                 query.clone(),
                 self.index.clone(),
+                self.toggle.clone(),
             )
             .with_tag_store(self.tags.tag_store()),
         ))

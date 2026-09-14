@@ -100,7 +100,14 @@ enum SearchStrategy {
     /// にサーバーサイド検索を任せ、返った項目をメタデータ条件で再照合する。
     Server,
     /// 外部索引に任せ、索引が基点を答えられなければ走査へ落ちる（#651）。
-    Index(Arc<dyn SearchIndex>),
+    ///
+    /// `toggle` は「索引を使う」設定の共有スイッチ。**列挙のたびに見る**——検索 FS は
+    /// タブに生きたまま再列挙（F5・タブの再表示）されるので、生成時にだけ見ると、開いた後に
+    /// 設定を切ってもそのタブは索引を使い続ける（PR#2096 のレビュー指摘）。
+    Index {
+        index: Arc<dyn SearchIndex>,
+        toggle: SearchIndexToggle,
+    },
 }
 
 /// サーバーサイド検索の結果を、メタデータ条件（名前・種類・更新日時）で絞ってから
@@ -302,11 +309,14 @@ impl SearchFileSystem {
     /// 索引が基点を答えられるかは列挙時（`list_directory`）に [`SearchIndex::covers`] で見る。
     /// 答えられなければ、この FS が自前で持つ再帰走査（[`Self::walk`]）へその場で落ちる
     /// ——索引が無いことは結果を変えず、速さだけを変える。
+    ///
+    /// `toggle` が切られていれば、索引に聞かずに走査する（設定は再起動なしで既存のタブにも効く）。
     pub fn with_index(
         base_fs: Arc<dyn FileSystem>,
         base: VirtualPath,
         query: SearchQuery,
         index: Arc<dyn SearchIndex>,
+        toggle: SearchIndexToggle,
     ) -> Self {
         Self {
             base_path: base.to_fs_path(),
@@ -314,7 +324,7 @@ impl SearchFileSystem {
             base_fs,
             base,
             query,
-            strategy: SearchStrategy::Index(index),
+            strategy: SearchStrategy::Index { index, toggle },
             tags: None,
         }
     }
@@ -608,7 +618,15 @@ impl FileSystem for SearchFileSystem {
                 self.walk(&self.base_path, None, &filter, sink, cancel, true)?;
                 Ok(())
             }
-            SearchStrategy::Index(index) => {
+            SearchStrategy::Index { index, toggle } => {
+                if !toggle.is_enabled() {
+                    log::info!(
+                        "search(everything): base={} disabled by settings → recursive walk",
+                        self.base_path.display()
+                    );
+                    self.walk(&self.base_path, None, &filter, sink, cancel, true)?;
+                    return Ok(());
+                }
                 if index.covers(&self.base_path, cancel) {
                     let mut filtered = FilteringSink {
                         filter: &filter,
@@ -3387,7 +3405,7 @@ mod tests {
         }
     }
 
-    /// 基底の絶対性・非ローカル種別・索引で表せない条件・トグルのすべてが可否に効く。
+    /// 基底の絶対性・非ローカル種別・索引で表せない条件が可否に効く（設定のスイッチは効かない）。
     /// `content:` の非対応は索引の構文（[`EverythingIndex::supports_query`]）が実際に持つ
     /// 判定なので、常に真を返す `FakeIndex` ではなく実装を使う。**IPC は打たない**
     /// ——`supports` は `supports_query` しか呼ばず、`covers`/`search` に触れない。
@@ -3422,7 +3440,9 @@ mod tests {
             &abs_local_base(),
             &SearchQuery::parse_omnibar_text("content:x")
         ));
-        // トグルが無効なら基底・条件が対応していても非対応。
+        // 設定のスイッチは `supports` では見ない（引き受けたうえで列挙時に走査へ倒す。
+        // `a_disabled_toggle_makes_an_existing_search_fs_walk_on_the_next_listing`）。ここで
+        // 見ると、オフの間に開いたタブが走査バックエンドで固まり、オンに戻しても索引を使わない。
         let disabled_backend = EverythingSearchBackend::new(
             Arc::new(FakeIndex {
                 covers: true,
@@ -3434,7 +3454,7 @@ mod tests {
             no_tags(),
             SearchIndexToggle::new(false),
         );
-        assert!(!disabled_backend.supports(&abs_local_base(), &q));
+        assert!(disabled_backend.supports(&abs_local_base(), &q));
     }
 
     /// 索引が基点を答えられなければ、`SearchFileSystem` 自前の再帰走査へその場で落ちる。
@@ -3457,6 +3477,7 @@ mod tests {
             VirtualPath::Physical(temp.path().to_path_buf()),
             SearchQuery::new("report"),
             index,
+            SearchIndexToggle::default(),
         );
         assert_eq!(found_names(&search_fs), vec!["report.txt", "report2.txt"]);
         assert_eq!(
@@ -3464,6 +3485,55 @@ mod tests {
             0,
             "索引が基点を答えられないときは索引の search を呼んではいけない"
         );
+    }
+
+    /// 設定のスイッチは**列挙のたびに**見る。開いたままの検索タブは同じ `SearchFileSystem` を
+    /// 再列挙するので、生成時にだけ見ると設定を切った後もそのタブは索引を使い続ける
+    /// （PR#2096 のレビュー指摘）。
+    #[test]
+    fn a_disabled_toggle_makes_an_existing_search_fs_walk_on_the_next_listing() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::write(temp.path().join("report-on-disk.txt"), b"x").unwrap();
+        let base = temp.path().to_path_buf();
+        // 索引はディスクに無い行を返す＝どちらの集め方が使われたかが名前で分かる。
+        let searched = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let index = Arc::new(FakeIndex {
+            covers: true,
+            hits: vec![cloud_item(
+                "report-from-index.txt",
+                base.join("report-from-index.txt")
+                    .to_string_lossy()
+                    .as_ref(),
+                false,
+            )],
+            fail: false,
+            searched: searched.clone(),
+        });
+        let toggle = SearchIndexToggle::new(true);
+        let search_fs = SearchFileSystem::with_index(
+            Arc::new(LocalFileSystem::new()),
+            VirtualPath::Physical(base),
+            SearchQuery::new("report"),
+            index,
+            toggle.clone(),
+        );
+        assert_eq!(found_names(&search_fs), vec!["report-from-index.txt"]);
+        assert_eq!(searched.load(std::sync::atomic::Ordering::Relaxed), 1);
+
+        toggle.set(false);
+        assert_eq!(
+            found_names(&search_fs),
+            vec!["report-on-disk.txt"],
+            "切った後の再列挙は走査でなければならない"
+        );
+        assert_eq!(
+            searched.load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "切った後は索引に聞かない"
+        );
+
+        toggle.set(true);
+        assert_eq!(found_names(&search_fs), vec!["report-from-index.txt"]);
     }
 
     /// 索引が返した行も、他の集め方（サーバーサイド検索）と同じくメタデータ条件で再照合する。
@@ -3493,6 +3563,7 @@ mod tests {
             VirtualPath::Physical(base),
             SearchQuery::new("report"),
             index,
+            SearchIndexToggle::default(),
         );
         assert_eq!(found_names(&search_fs), vec!["report.txt"]);
     }
@@ -3515,6 +3586,7 @@ mod tests {
             VirtualPath::Physical(temp.path().to_path_buf()),
             SearchQuery::new("report"),
             index,
+            SearchIndexToggle::default(),
         );
         let mut sink = VecSink::default();
         let result = search_fs.list_directory(&search_url(), &mut sink, None);

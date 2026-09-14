@@ -17,6 +17,8 @@
 //!   に変わる（`"archive*"` 5 件 vs `"*archive*"` 7 件を実測）。走査の「部分一致」と答えが違う。
 //! - 語に `"` を含むもの。引用を閉じてしまう（Windows のファイル名には置けないので、
 //!   一致する行が無いと分かっている語でもある）。
+//! - `type:` の生の拡張子に `;` `|` `!` `<` `>` `"` `*` `?` `:` 空白 `\` を含むもの。`ext:` の値は
+//!   引用で守れず、`;` は複数拡張子の区切りとして読まれる（`type:foo;bar` → 「`foo` または `bar`」）。
 //! - `content:`。Everything 1.4 の `content:` は索引でなく実読みで、走査と同じ速さにしかならない。
 //! - `empty:folders`。「実質空」は配下の再帰的な構成を見ないと決まらず、索引に無い。
 //!
@@ -32,10 +34,19 @@ const EXTENDED_PATH_PREFIX: &str = r"\\?\";
 /// 語の中に現れると引用しても意味が変わる文字。
 const UNQUOTABLE: [char; 3] = ['*', '?', '"'];
 
+/// `ext:` の値の中で Everything が演算子として読む文字（`;` は複数拡張子の区切り、残りは
+/// 検索文字列全体の演算子・関数・引用・ワイルドカード・空白）。`ext:` は引用で守れないので、
+/// これを含む拡張子は表せない——`type:foo;bar` を `ext:foo;bar` に写すと「`foo` または
+/// `bar`」になり、走査なら一致する `x.foo;bar` が候補にすら来ない（PR#2096 のレビュー指摘）。
+const EXT_OPERATORS: [char; 12] = [';', '|', '!', '<', '>', '"', '*', '?', ':', ' ', '\t', '\\'];
+
 /// 条件 `query` を索引の構文で正確に表せるか。モジュールの説明にある「引き受けない条件」の
 /// いずれかに当たれば偽。
 pub fn supports_query(query: &SearchQuery) -> bool {
-    !query.term.contains(UNQUOTABLE) && query.content.is_empty() && !query.empty_folders
+    !query.term.contains(UNQUOTABLE)
+        && query.content.is_empty()
+        && !query.empty_folders
+        && !matches!(&query.file_type, Some(TypeFilter::Extension(ext)) if ext.contains(EXT_OPERATORS))
 }
 
 /// 基底の**索引上の綴り**を末尾 `\` 付きで返す（`C:\base` → `C:\base\`、`C:\` → `C:\`、

@@ -459,17 +459,30 @@ SDK の DLL（`Everything64.dll`）は Everything 本体に同梱されておら
 判定を 2 段に分けているのは呼ばれるスレッドが違うため。
 
 - **`EverythingSearchBackend::supports`**（UI スレッド・レジストリの先頭一致）は
-  「トグルが有効」∧「絶対ローカル基底」∧「`EverythingIndex::supports_query` が真」だけを見る
-  **静的**な判定で、外部プロセスには触れない。
+  「絶対ローカル基底」∧「`EverythingIndex::supports_query` が真」だけを見る**静的**な判定で、
+  外部プロセスには触れない。設定のスイッチも見ない（下の `SearchStrategy::Index`）。
 - **`EverythingIndex::covers`**（列挙ワーカー・`SearchFileSystem::list_directory` からだけ
   呼ぶ）は、検索文字列の先頭に置くのと同じ `"<base>\"` を 1 件・締切 3 秒で問い合わせ、
-  1 件でも返れば「索引が基点を答えられる」と見なす。Everything が居ない・索引対象外の場所
-  （既定ではネットワークドライブ・除外フォルダー）・締切超過は、いずれも偽＝走査へ落ちる。
+  1 件でも返れば「索引が基点にある」と見なす。Everything が居ない・索引対象外の場所
+  （既定ではネットワークドライブ）・締切超過は、いずれも偽＝走査へ落ちる。
+- **1 件あるだけでは足りない。** 基底の**一部**が Everything の除外設定に当たっていると、索引は
+  その部分を返さず、後段の再照合は無いものを回収できない（PR#2096 のレビュー指摘）。IPC 1.4 に
+  「このパスは索引にあるか」を聞く手段は無いので、`coverage.rs` が Everything 自身の設定
+  （`Everything.ini`。実行ファイルの隣の `app_data` で `%APPDATA%` 側かポータブルかを決める）を
+  読んで**基底全体の被覆**を確かめる。隠し/システムの除外・ファイル名パターンの除外／限定・
+  ボリュームの include-only・基底と重なる（内側・祖先・ワイルドカード入りの）除外フォルダーの
+  いずれかがあれば覆っていない＝走査へ。設定ファイルが読めないときも走査へ倒す——既定を仮定して
+  引き受けると、除外を持つポータブル運用でだけ静かに欠落する。
 
 ### `SearchStrategy::Index` の落ち方
 
-`SearchFileSystem` の戦略の 1 つ（`SearchStrategy::Index(Arc<dyn SearchIndex>)`）として実装する。
+`SearchFileSystem` の戦略の 1 つ（`SearchStrategy::Index { index, toggle }`）として実装する。
 
+- **設定のスイッチは列挙のたびに、ここだけで見る。** 検索 FS はタブに生きたまま再列挙（F5・
+  タブの再表示）されるので、`supports`（生成時）で見ると、開いた後に設定を切ってもそのタブは
+  索引を使い続ける（PR#2096 のレビュー指摘）。逆に `supports` でも見ると、オフの間に開いた
+  タブが走査バックエンドの FS で固まり、オンに戻しても索引を使わない。列挙時の 1 か所なら
+  両方向で既存のタブに効く。切られていれば索引に聞かず `walk` へ。
 - `covers` が偽 → **同じ `SearchFileSystem` がそのまま `walk`**（既定バックエンドと同じ再帰
   走査）へ切り替える。呼び出し元からは区別が付かず、結果も変わらない。
 - 索引に答えさせている途中で通信が途切れた（`EverythingIndex::search` が `Err` を返す）
@@ -498,6 +511,7 @@ SDK の DLL（`Everything64.dll`）は Everything 本体に同梱されておら
 | --- | --- |
 | 語に `*` / `?` を含む | 引用内でもワイルドカードとして働き、しかも一致が「全名一致」に変わる（`"archive*"` 5 件 vs `"*archive*"` 7 件を実測）。走査の「部分一致」と答えが違う |
 | 語に `"` を含む | 引用を閉じてしまう（Windows のファイル名には置けない文字でもある） |
+| `type:` の生の拡張子に `;` `\|` `!` `<` `>` `"` `*` `?` `:` 空白 `\` を含む | `ext:` の値は引用で守れず、`;` は複数拡張子の区切りに読まれる（`type:foo;bar` → 「`foo` または `bar`」で、走査なら一致する `x.foo;bar` が候補に来ない） |
 | `content:` | Everything 1.4 の `content:` は索引でなく実読みで、走査と同じ速さにしかならない |
 | `empty:folders` | 「実質空」は配下の再帰的な構成を見ないと決まらず、索引に無い |
 | `tag:` | 索引へは送らない。付与表はローカルの `tags.toml` にあり、走査でも索引でも `SearchFileSystem` 自身が同じ述語（`ItemFilter`）で照合する（#1319 の規約） |
@@ -523,7 +537,8 @@ SDK の DLL（`Everything64.dll`）は Everything 本体に同梱されておら
 書き手は起動時（`shared_services.rs` の `SharedServices::new`。#798 以降、複数の窓が同じ保管庫を共有する）と設定適用時
 （`main_window/app_messages.rs` の `on_settings_changed`）の 2 か所——`ExportFormatCell`
 （Google ネイティブ形式の書き出し形式）と同じ形で、スイッチの中身を入れ替えるだけなので
-タブごとのレジストリを組み直す必要はない。設定ダイアログは「一般 > 検索」
+タブごとのレジストリを組み直す必要はない（読み手は `SearchStrategy::Index` の列挙時の
+1 か所で、開いたままのタブにも効く）。設定ダイアログは「一般 > 検索」
 （`panel_search.rs`）で、常駐している Everything の版（`probe_version()`）も表示する。
 
 ### テスト

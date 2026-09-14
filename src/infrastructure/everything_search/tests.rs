@@ -67,6 +67,139 @@ fn supports_query_declines_what_the_index_cannot_express() {
         "report type:image after:2026-01-01 tag:work"
     )));
     assert!(supports_query(&q("type:rs")));
+    // `ext:` の値は引用で守れない。`;` は複数拡張子の区切りに、その他は演算子に読まれる。
+    assert!(!supports_query(&q("type:foo;bar")));
+    assert!(!supports_query(&q("type:a|b")));
+    assert!(!supports_query(&q("type:a:b")));
+    assert!(!supports_query(&q("type:a*")));
+    assert!(supports_query(&q("type:tar.gz")));
+}
+
+// ─── 被覆（Everything.ini の除外設定）───────────────────────────────────
+
+use super::coverage::{ExclusionRules, settings_file_for};
+
+const INI_DEFAULT: &str = "[Everything]
+exclude_list_enabled=1
+exclude_hidden_files_and_folders=0
+exclude_system_files_and_folders=0
+include_only_files=
+exclude_files=
+ntfs_volume_include_onlys=\"\",\"\"
+exclude_folders=
+";
+
+/// 除外の無い既定の設定はどの基底も覆う。
+#[test]
+fn default_exclusion_rules_cover_every_base() {
+    let rules = ExclusionRules::parse(INI_DEFAULT);
+    assert_eq!(
+        rules,
+        ExclusionRules {
+            list_enabled: true,
+            ..Default::default()
+        }
+    );
+    assert_eq!(rules.covers_fully(r"C:\work\"), Ok(()));
+}
+
+/// 隠し/システムの除外・ファイルパターン・ボリュームの include-only はどの基底にも掛かる。
+#[test]
+fn global_exclusions_make_every_base_uncovered() {
+    let hidden = ExclusionRules::parse(&INI_DEFAULT.replace(
+        "exclude_hidden_files_and_folders=0",
+        "exclude_hidden_files_and_folders=1",
+    ));
+    assert!(hidden.covers_fully(r"C:\work\").is_err());
+    let files =
+        ExclusionRules::parse(&INI_DEFAULT.replace("exclude_files=", "exclude_files=*.tmp;*.bak"));
+    assert!(files.covers_fully(r"C:\work\").is_err());
+    let only = ExclusionRules::parse(&INI_DEFAULT.replace(
+        "ntfs_volume_include_onlys=\"\",\"\"",
+        "ntfs_volume_include_onlys=\"\",\"C:\\work\\public\"",
+    ));
+    assert!(only.volume_include_only);
+    assert!(only.covers_fully(r"C:\work\").is_err());
+}
+
+/// 除外フォルダーは基底と重なるときだけ効く（内側・祖先・基底そのもの）。無関係な場所の
+/// 除外や、除外リスト自体が無効なら覆う。ワイルドカード入りはどこに掛かるか分からないので
+/// 覆わない扱い。
+#[test]
+fn excluded_folders_matter_only_when_they_overlap_the_base() {
+    let with = |folders: &str| {
+        ExclusionRules::parse(
+            &INI_DEFAULT.replace("exclude_folders=", &format!("exclude_folders={folders}")),
+        )
+    };
+    assert!(
+        with(r"C:\work\private").covers_fully(r"C:\work\").is_err(),
+        "内側"
+    );
+    assert!(
+        with(r"c:\WORK").covers_fully(r"C:\work\sub\").is_err(),
+        "祖先（大小文字違い）"
+    );
+    assert!(
+        with(r"C:\work").covers_fully(r"C:\work\").is_err(),
+        "基底そのもの"
+    );
+    assert!(
+        with(r"D:\other;C:\workshop")
+            .covers_fully(r"C:\work\")
+            .is_ok(),
+        "無関係"
+    );
+    assert!(
+        with(
+            r"*
+ode_modules"
+        )
+        .covers_fully(r"C:\work\")
+        .is_err(),
+        "ワイルドカード"
+    );
+
+    let disabled = ExclusionRules::parse(
+        &INI_DEFAULT
+            .replace("exclude_list_enabled=1", "exclude_list_enabled=0")
+            .replace("exclude_folders=", r"exclude_folders=C:\work\private"),
+    );
+    assert_eq!(disabled.covers_fully(r"C:\work\"), Ok(()));
+}
+
+/// 設定の実体は実行ファイルの隣の `app_data` で決まる。`app_data=1` なら `%APPDATA%` 側、
+/// 無ければ（ポータブル）隣のファイル自身。
+#[test]
+fn settings_file_follows_the_app_data_flag() {
+    let dir = tempfile::tempdir().unwrap();
+    let exe = dir.path().join("Everything.exe");
+    let beside = dir.path().join("Everything.ini");
+    std::fs::write(
+        &beside,
+        "[Everything]
+app_data=0
+exclude_files=*.tmp
+",
+    )
+    .unwrap();
+    assert_eq!(settings_file_for(&exe), Some(beside.clone()));
+
+    std::fs::write(
+        &beside,
+        "[Everything]
+app_data=1
+",
+    )
+    .unwrap();
+    let appdata = std::env::var_os("APPDATA")
+        .map(|d| PathBuf::from(d).join("Everything").join("Everything.ini"))
+        .filter(|p| p.is_file());
+    assert_eq!(
+        settings_file_for(&exe),
+        appdata,
+        "%APPDATA% 側（無ければ None）"
+    );
 }
 
 // ─── IPC のバイト列 ──────────────────────────────────────────────────────
