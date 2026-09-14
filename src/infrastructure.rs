@@ -25,6 +25,7 @@ pub mod dpapi_crypto;
 pub mod drives_root_filesystem;
 pub mod dropbox_filesystem;
 pub mod elevation_trust;
+pub mod everything_search;
 pub mod explorer_launch;
 pub mod external_app_launch;
 pub mod external_open;
