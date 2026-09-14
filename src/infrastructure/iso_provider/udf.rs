@@ -18,7 +18,7 @@
 //!
 //! いずれも **ICB を自分で 1 回読めば同時に解ける**。クレート側の一覧は種別とサイズを埋める
 //! ためだけに子の ICB を読み直すので（Known Limitations の「one extra seek per file」）、
-//! 自前で走査すればその重複も無くなる——ただし**ルート直下だけは例外**で、[`UdfView::open`]
+//! 自前で走査すればその重複も無くなる——ただし**ルート直下だけは例外**で、[`UdfView::open_with`]
 //! がルートの ICB を引くのに `root_dir()` を通るぶん二重に読む（理由と実測はそちら）。
 //!
 //! [`ArchiveProvider::read_entry_bounded`]: crate::domain::archive_provider::ArchiveProvider::read_entry_bounded
@@ -30,18 +30,17 @@
 #[cfg(target_endian = "big")]
 compile_error!("UDF のオンディスク構造体はリトルエンディアン前提で読んでいる");
 
+use super::{SharedSource, skip_or_io};
 use crate::domain::error::AppError;
+use crate::infrastructure::local_filesystem::archive_source::{SourceFailure, failure_or_io};
 use hadris_udf::descriptor::{
     DescriptorTag, ExtentType, LongAllocationDescriptor, ShortAllocationDescriptor, TagIdentifier,
 };
 use hadris_udf::dir::{FileCharacteristics, FileIdentifierDescriptor};
 use hadris_udf::file::{AllocationType, ExtendedFileEntry, FileEntry};
 use hadris_udf::{SECTOR_SIZE, UdfTimestamp, UdfVolume};
-use std::cell::RefCell;
 use std::collections::HashSet;
-use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
-use std::path::Path;
 use std::time::SystemTime;
 
 /// エントリ 1 件を指す ICB。UDF ではディレクトリもファイルもこれで指され、
@@ -61,8 +60,11 @@ pub(super) struct UdfEntry {
 
 /// 開いた UDF ボリューム。
 pub(super) struct UdfView {
-    /// `UdfVolume` から取り戻したイメージ本体。走査も読み取りもこの 1 本で行う。
-    file: RefCell<File>,
+    /// `UdfVolume` から取り戻したイメージ本体。走査も読み取りもこの 1 本で行う
+    /// （ISO 9660 の試行とも共有する読み口。#2088）。
+    file: SharedSource,
+    /// 読み口の失敗の記録。子の ICB を「読めない 1 件」と見なす前に見る（#2088）。
+    failure: SourceFailure,
     /// パーティションの開始セクター。論理ブロック番号はここからの相対。
     partition_start: u32,
     /// ルートディレクトリの ICB。
@@ -74,9 +76,19 @@ pub(super) struct UdfView {
 impl UdfView {
     /// UDF として開く。UDF を持たない ISO では `Err` になる——`parse_vrs` が LBA 16 から
     /// 16 セクターだけを走査して `BEA01` / `NSR0x` / `TEA01` を探すので、空振りは安い。
-    pub(super) fn open(archive_path: &Path) -> Result<Self, AppError> {
-        let volume = UdfVolume::open(File::open(archive_path).map_err(AppError::Io)?)
-            .map_err(|e| AppError::ArchiveError(format!("udf: {e:?}").into()))?;
+    ///
+    /// **読み口の記録は先に見る**（#2088）。`UdfVolume::open` / `root_dir` が読み口の失敗を
+    /// 自分のエラーに包むと、呼び出し側（`IsoView::open_with`）はそれを「UDF でない」と
+    /// 見なして ISO 9660 へ落ちてしまう。記録があれば `AppError::Io` で返す。
+    pub(super) fn open_with(
+        source: SharedSource,
+        failure: SourceFailure,
+    ) -> Result<Self, AppError> {
+        let volume = UdfVolume::open(source).map_err(|e| {
+            failure_or_io(&failure, e, |e| {
+                AppError::ArchiveError(format!("udf: {e:?}").into())
+            })
+        })?;
         let partition_start = volume.info().partition_start;
 
         // ルートの ICB は File Set Descriptor にあるが、`UdfVolume` はそれを公開していない。
@@ -91,19 +103,27 @@ impl UdfView {
         // 増加に留まると見て、確かめられるほうを採った。
         let root = volume
             .root_dir()
-            .map_err(|e| AppError::ArchiveError(format!("udf root: {e:?}").into()))?
+            .map_err(|e| {
+                failure_or_io(&failure, e, |e| {
+                    AppError::ArchiveError(format!("udf root: {e:?}").into())
+                })
+            })?
             .all_entries()
             .find(|entry| entry.is_parent())
             .map(|entry| entry.icb)
             .ok_or_else(|| {
-                AppError::ArchiveError("udf root: the root directory has no parent FID".into())
+                // `all_entries` は読めない FID を黙って終端にするので、ここでも記録を先に見る。
+                failure_or_io(&failure, (), |()| {
+                    AppError::ArchiveError("udf root: the root directory has no parent FID".into())
+                })
             })?;
 
         let mut file = volume.into_inner();
         let image_len = file.seek(SeekFrom::End(0)).map_err(AppError::Io)?;
 
         Ok(Self {
-            file: RefCell::new(file),
+            file,
+            failure,
             partition_start,
             root,
             image_len,
@@ -127,21 +147,28 @@ impl UdfView {
         // 確保の上界はイメージ長で抑える（[`Self::read_bytes`] が行う）。
         let fid_data = self.read_bytes(&icb, icb.size)?;
 
-        Ok(visible_fids(&fid_data)
-            .into_iter()
-            .filter_map(|(name, icb)| {
-                // 種別・サイズ・更新日時は FID ではなく子の ICB にある。読めない 1 件で
-                // ディレクトリごと落とさない——ISO 9660 側も壊れたレコードは飛ばす。
-                let child = self.read_icb(&icb).ok()?;
-                Some(UdfEntry {
-                    name,
-                    is_dir: child.is_dir,
-                    size: child.size,
-                    last_modified: child.last_modified,
-                    icb,
-                })
-            })
-            .collect())
+        let mut entries = Vec::new();
+        for (name, icb) in visible_fids(&fid_data) {
+            // 種別・サイズ・更新日時は FID ではなく子の ICB にある。読めない 1 件で
+            // ディレクトリごと落とさない——ISO 9660 側も壊れたレコードは飛ばす。
+            // ただし**読み口の失敗は飛ばさない**（#2088）——飛ばすと NAS の瞬断が
+            // 「不完全な一覧」に化ける。
+            let child = match self.read_icb(&icb) {
+                Ok(child) => child,
+                Err(_) => {
+                    skip_or_io(&self.failure)?;
+                    continue;
+                }
+            };
+            entries.push(UdfEntry {
+                name,
+                is_dir: child.is_dir,
+                size: child.size,
+                last_modified: child.last_modified,
+                icb,
+            });
+        }
+        Ok(entries)
     }
 
     /// エントリ内容を読む。`limit` が `Some` なら**先頭 `limit` バイトまでしか
@@ -267,7 +294,8 @@ impl UdfView {
                 "udf: read past the end of the image".into(),
             ));
         }
-        let mut file = self.file.borrow_mut();
+        // `SharedSource` は中で `RefCell` を持つ複製ハンドルなので、`&self` から読み口を取れる。
+        let mut file = self.file.clone();
         file.seek(SeekFrom::Start(at)).map_err(AppError::Io)?;
         file.read_exact(buffer).map_err(AppError::Io)
     }
@@ -1001,5 +1029,53 @@ mod tests {
             microseconds: 0,
         };
         assert!(timestamp_to_system_time(&broken).is_none());
+    }
+
+    // ── 読み口の記録（#2088）────────────────────────────────────────────────
+
+    /// **子の ICB を読む途中で読み口が再開し切れなければ、「読めない 1 件」として飛ばさず
+    /// `Io` で返る**（#2088）。飛ばすと瞬断がその 1 件の欠けた一覧に化ける。
+    ///
+    /// 子の ICB はディレクトリ本体より前の位置にもありうるので、位置ではなく**呼び出し回数**で
+    /// 落とす——`read_dir` はルートの ICB（1 回目）・本体（2 回目）・最初の子の ICB（3 回目）の
+    /// 順に読む。
+    #[test]
+    fn a_source_failure_while_reading_a_child_icb_is_not_skipped() {
+        use crate::infrastructure::local_filesystem::archive_source::ArchiveSource;
+        use crate::infrastructure::local_filesystem::archive_source::testing::Script;
+        use std::time::Duration;
+        use windows::Win32::Foundation::ERROR_UNEXP_NET_ERR;
+
+        let mut fixture = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        fixture.push("tests/fixtures/udf_only.iso");
+        let script = Script::new(std::fs::read(fixture).unwrap());
+        let reads = script.reads.clone();
+        let scheduler = script.scheduler();
+        let source =
+            ArchiveSource::with_opener(script, Duration::ZERO, None).expect("open は成功する");
+        let failure = source.failure();
+        let view =
+            UdfView::open_with(SharedSource::new(source), failure).expect("UDF として開ける");
+
+        // 開いた直後を基準に、3 回目の read（最初の子の ICB）から落とし続ける。
+        let base = reads.get();
+        for _ in 0..10 {
+            scheduler.schedule_read_failure_on_call(base + 3, ERROR_UNEXP_NET_ERR.0 as i32);
+        }
+
+        let err = view
+            .read_dir(&view.root())
+            .map(|entries| entries.len())
+            .expect_err("読み口が失敗し続けているのに一覧が返った（子を飛ばしている）");
+        assert!(
+            matches!(&err, AppError::Io(e) if e.raw_os_error() == Some(ERROR_UNEXP_NET_ERR.0 as i32)),
+            "Io(59) ではなく別の分類で戻った: {err:?}"
+        );
+        assert_eq!(
+            reads.get(),
+            base + 3 + 3,
+            "落ちたのが 3 回目の read（最初の子の ICB）でない——ルートの ICB や本体で落ちて \
+             いるなら、この検査は子を飛ばす変異を捕まえていない"
+        );
     }
 }

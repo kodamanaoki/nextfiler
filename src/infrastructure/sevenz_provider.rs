@@ -2,7 +2,7 @@ use crate::application::archive_password::ArchivePassword;
 use crate::domain::archive_provider::{ArchiveEntry, ArchiveProvider};
 use crate::domain::error::AppError;
 use crate::infrastructure::local_filesystem::archive_source::{
-    ArchiveSource, SourceFailure, SourceOpener,
+    ArchiveSource, SourceFailure, SourceOpener, failure_or_io,
 };
 use sevenz_rust2::{ArchiveReader, Password};
 use std::collections::HashMap;
@@ -76,10 +76,8 @@ pub(crate) fn sevenz_failure_or_io(
     error: sevenz_rust2::Error,
     classify: impl FnOnce(sevenz_rust2::Error) -> AppError,
 ) -> AppError {
-    match source.take() {
-        Some(io) => AppError::Io(io),
-        None => classify(error),
-    }
+    // 本体は形式非依存の [`failure_or_io`]（#2088）。
+    failure_or_io(source, error, classify)
 }
 
 /// [`ArchiveSource`] を読み口にして `ArchiveReader` を開く。読み口の失敗の記録

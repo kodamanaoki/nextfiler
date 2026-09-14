@@ -4,7 +4,7 @@ use crate::domain::archive_provider::{ArchiveEntry, ArchiveProvider, read_prefix
 use crate::domain::error::AppError;
 use crate::infrastructure::code_page;
 use crate::infrastructure::local_filesystem::archive_source::{
-    ArchiveSource, SourceFailure, SourceOpener,
+    ArchiveSource, SourceFailure, SourceOpener, failure_or_io,
 };
 use crate::infrastructure::zip_utils;
 use std::collections::HashMap;
@@ -45,15 +45,13 @@ pub(crate) fn open_archive_with<O: SourceOpener>(
 
 /// `zip` の失敗を、**読み口の記録を先に見てから** `classify` へ回す（`sevenz_failure_or_io` と
 /// 同じ規則）。読み口が自分の失敗を記録していれば出所は環境側で、原因をそのまま返す。
+/// 本体は形式非依存の [`failure_or_io`]（#2088）。
 pub(crate) fn zip_failure_or_io(
     source: &SourceFailure,
     error: zip::result::ZipError,
     classify: impl FnOnce(zip::result::ZipError) -> AppError,
 ) -> AppError {
-    match source.take() {
-        Some(io) => AppError::Io(io),
-        None => classify(error),
-    }
+    failure_or_io(source, error, classify)
 }
 
 /// `zip` の失敗を汎用の [`AppError::ArchiveError`] へ落とす（[`zip_failure_or_io`] の `classify`）。

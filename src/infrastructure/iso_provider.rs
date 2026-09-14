@@ -1,20 +1,58 @@
 use crate::domain::archive_provider::{ArchiveEntry, ArchiveProvider};
 use crate::domain::error::AppError;
+use crate::infrastructure::local_filesystem::archive_source::{
+    ArchiveSource, SourceFailure, failure_or_io,
+};
 use hadris_iso::directory::{DirDateTime, DirectoryRef};
 use hadris_iso::file::EntryType;
 use hadris_iso::io::LogicalSector;
 use hadris_iso::joliet::{JolietLevel, decode_joliet_name};
 use hadris_iso::read::{DirEntry, IsoImage};
 use hadris_iso::volume::VolumeDescriptor;
+use std::cell::RefCell;
 use std::collections::HashSet;
-use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
+use std::rc::Rc;
 use std::time::SystemTime;
 
 mod udf;
 
 #[derive(Default)]
 pub struct IsoArchiveProvider;
+
+/// `Read + Seek` の読み口（[`SharedSource`] が箱に入れる型）。
+trait ReadSeek: Read + Seek {}
+impl<T: Read + Seek> ReadSeek for T {}
+
+/// UDF の試行と ISO 9660 の試行で**共有する** 1 本の読み口（#2088）。
+///
+/// `UdfVolume::open` も `IsoImage::open` も読み口を値で受け取って所有するので、素朴に書くと
+/// UDF で開けなかったときに ISO 9660 のためにもう 1 回ファイルを開くことになる（以前は
+/// そうしていた）。`Rc<RefCell<_>>` の複製を両方へ渡せば open は 1 回で済み、読み口の失敗の
+/// 記録（[`SourceFailure`]）も 1 つで両方の試行を覆う。同時に借りる者はいない——
+/// `IsoView` は UDF か ISO 9660 のどちらか 1 つだけを持ち、`read` / `seek` の呼び出しの
+/// 中でしか借りない。
+#[derive(Clone)]
+struct SharedSource(Rc<RefCell<dyn ReadSeek>>);
+
+impl SharedSource {
+    fn new(source: impl ReadSeek + 'static) -> Self {
+        Self(Rc::new(RefCell::new(source)))
+    }
+}
+
+impl Read for SharedSource {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.0.borrow_mut().read(buf)
+    }
+}
+
+impl Seek for SharedSource {
+    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+        self.0.borrow_mut().seek(pos)
+    }
+}
 
 /// ISO 9660 ファイル名のバージョン番号サフィックス（`;1` など）を除去する。
 /// `;` 以降が全て ASCII 数字の場合のみ除去し、Rock Ridge 名に含まれる
@@ -74,9 +112,23 @@ enum IsoView {
     Udf(udf::UdfView),
     /// ISO 9660 系。`namespace` が生名 / Rock Ridge / Joliet のどれを読むかを持つ。
     Iso9660 {
-        image: IsoImage<File>,
+        image: IsoImage<SharedSource>,
         namespace: IsoNamespace,
+        /// 読み口の失敗の記録。走査・読み取りの失敗を「壊れている」「読めない 1 件」と
+        /// 見なす前に見る（#2088）。
+        failure: SourceFailure,
     },
+}
+
+/// 走査が読めなかった 1 件を**飛ばしてよいか**（#2088。zip の `skip_or_io` と同じ規則）。
+///
+/// 壊れたレコードは従来どおり飛ばすが、読み口が自分の失敗を記録していれば出所は環境側で、
+/// 飛ばすと瞬断が「不完全な一覧」「存在しない」に化ける。そのときは `Err(Io)` を返す。
+fn skip_or_io(failure: &SourceFailure) -> Result<(), AppError> {
+    match failure.take() {
+        Some(io) => Err(AppError::Io(io)),
+        None => Ok(()),
+    }
 }
 
 /// ISO 9660 系のどの名前空間を読むか。
@@ -143,19 +195,54 @@ impl IsoView {
     /// Rock Ridge を Joliet より上に置くのは、NM が全エントリに入るのが普通で、
     /// Joliet の 64 文字上限も受けないため（両方持つ ISO で実測）。
     fn open(archive_path: &Path) -> Result<Self, AppError> {
+        // `archive_path` を [`ArchiveSource`] 経由で開く（#2088）。NAS 上の一過性ネットワーク
+        // エラーは `ArchiveSource` が自動的に開き直して再開する。UDF と ISO 9660 の両方の
+        // 試行がこの 1 回の open に乗る（[`SharedSource`]）。
+        let source = ArchiveSource::open(archive_path, None).map_err(AppError::Io)?;
+        let failure = source.failure();
+        Self::open_with(source, failure)
+    }
+
+    /// 読み口から開く（`open` の実体。読み口を差し替えたテストから呼べるよう分けてある）。
+    ///
+    /// **読み口の記録は先に見る**（#2088）。`UdfVolume::open` / `IsoImage::open` /
+    /// 名前空間の選択はどれも読み口を読む。そこで再開を使い切った失敗を、UDF 側は
+    /// 「UDF でない」と見なして ISO 9660 へ落ち、ISO 9660 側は文字列に潰して「壊れている」に
+    /// する——どちらも環境側の失敗を別の答えに化けさせる。
+    fn open_with(
+        source: impl ReadSeek + 'static,
+        failure: SourceFailure,
+    ) -> Result<Self, AppError> {
+        let mut source = SharedSource::new(source);
+
         // UDF として開けなかったら黙って ISO 9660 へ落ちる。UDF を持たない ISO が
         // 大半で、そこでの失敗は「無い」という答えそのものだから——`parse_vrs` は
         // LBA 16 から 16 セクターしか走査しないので空振りは安い。ボリューム認識
         // シーケンスはあるが構造が壊れている ISO も、ISO 9660 側が読めるなら読む。
-        if let Ok(view) = udf::UdfView::open(archive_path) {
-            return Ok(IsoView::Udf(view));
+        // **読み口の失敗だけは落とさない**——「無い」ではなく「読めなかった」だから。
+        match udf::UdfView::open_with(source.clone(), failure.clone()) {
+            Ok(view) => return Ok(IsoView::Udf(view)),
+            Err(AppError::Io(e)) => return Err(AppError::Io(e)),
+            Err(_) => {}
         }
 
-        let file = File::open(archive_path).map_err(AppError::Io)?;
-        let image =
-            IsoImage::open(file).map_err(|e| AppError::ArchiveError(e.to_string().into()))?;
+        source.seek(SeekFrom::Start(0)).map_err(AppError::Io)?;
+        let image = IsoImage::open(source).map_err(|e| {
+            failure_or_io(&failure, e, |e| {
+                AppError::ArchiveError(e.to_string().into())
+            })
+        })?;
         let namespace = IsoNamespace::select(&image);
-        Ok(IsoView::Iso9660 { image, namespace })
+        // 名前空間の選択（SVD の走査）は読めなくなったら打ち切って生名へ倒れる。
+        // それが読み口の失敗なら、別の名前空間で黙って開かずに落とす。
+        if let Some(io) = failure.take() {
+            return Err(AppError::Io(io));
+        }
+        Ok(IsoView::Iso9660 {
+            image,
+            namespace,
+            failure,
+        })
     }
 
     /// ルートディレクトリ。
@@ -183,10 +270,26 @@ impl IsoView {
                     body: EntryBody::Udf(entry.icb),
                 })
                 .collect()),
-            (IsoView::Iso9660 { image, namespace }, DirRef::Iso9660(dir_ref)) => {
+            (
+                IsoView::Iso9660 {
+                    image,
+                    namespace,
+                    failure,
+                },
+                DirRef::Iso9660(dir_ref),
+            ) => {
                 let mut entries = Vec::new();
                 for item in image.open_dir(dir_ref).entries() {
-                    let Ok(item) = item else { continue };
+                    let item = match item {
+                        Ok(item) => item,
+                        // 壊れたレコード 1 件で一覧を出せなくしない（従来どおり飛ばす）が、
+                        // **読み口の失敗は飛ばさない**（#2088）——飛ばすと NAS の瞬断が
+                        // 「不完全な一覧」に化ける。
+                        Err(_) => {
+                            skip_or_io(failure)?;
+                            continue;
+                        }
+                    };
                     if item.is_special() {
                         continue;
                     }
@@ -212,16 +315,23 @@ impl IsoView {
     /// ファイルには `None` を返す。UDF ではディレクトリもファイルも同じ ICB で指されるので、
     /// ここで切らないと**ファイルを開ける「ディレクトリ」として答えてしまう**
     /// （ISO 9660 側は `as_dir_ref` 自身が弾く）。呼び出し側の `is_dir` 判定を当てにしない。
-    fn as_dir_ref(&self, entry: &ViewEntry) -> Option<DirRef> {
+    ///
+    /// `Ok(None)` は「降りられない」（ファイル・壊れたレコード）。ISO 9660 側は Rock Ridge の
+    /// CL（再配置ディレクトリ）があると `DirEntry::as_dir_ref` がイメージを読むので、
+    /// そこで読み口が再開を使い切った失敗だけは `Err(Io)` で伝える（#2088 セルフレビュー）。
+    fn as_dir_ref(&self, entry: &ViewEntry) -> Result<Option<DirRef>, AppError> {
         if !entry.is_dir {
-            return None;
+            return Ok(None);
         }
         match (self, &entry.body) {
-            (_, EntryBody::Udf(icb)) => Some(DirRef::Udf(*icb)),
-            (IsoView::Iso9660 { image, .. }, EntryBody::Iso9660(item)) => {
-                item.as_dir_ref(image).ok().map(DirRef::Iso9660)
+            (_, EntryBody::Udf(icb)) => Ok(Some(DirRef::Udf(*icb))),
+            (IsoView::Iso9660 { image, failure, .. }, EntryBody::Iso9660(item)) => {
+                match item.as_dir_ref(image) {
+                    Ok(dir) => Ok(Some(DirRef::Iso9660(dir))),
+                    Err(_) => skip_or_io(failure).map(|()| None),
+                }
             }
-            _ => None,
+            _ => Ok(None),
         }
     }
 
@@ -229,11 +339,11 @@ impl IsoView {
     fn read_entry(&self, entry: &ViewEntry, limit: Option<u64>) -> Result<Vec<u8>, AppError> {
         match (self, &entry.body) {
             (IsoView::Udf(view), EntryBody::Udf(icb)) => view.read_file(icb, limit),
-            (IsoView::Iso9660 { image, .. }, EntryBody::Iso9660(item)) => match limit {
-                None => image
-                    .read_file(item)
-                    .map_err(|e| AppError::ArchiveError(e.to_string().into())),
-                Some(limit) => read_entry_prefix(image, item, limit),
+            (IsoView::Iso9660 { image, failure, .. }, EntryBody::Iso9660(item)) => match limit {
+                None => image.read_file(item).map_err(|e| {
+                    failure_or_io(failure, e, |e| AppError::ArchiveError(e.to_string().into()))
+                }),
+                Some(limit) => read_entry_prefix(image, item, limit, failure),
             },
             _ => Err(AppError::ArchiveError(
                 "iso: namespace and entry do not match".into(),
@@ -244,7 +354,7 @@ impl IsoView {
 
 impl IsoNamespace {
     /// ISO 9660 系のうちどれを読むかを決める。順序の根拠は [`IsoView::open`] にある。
-    fn select(image: &IsoImage<File>) -> Self {
+    fn select(image: &IsoImage<SharedSource>) -> Self {
         let best = image.root_dir();
         let entry_type = best.entry_type();
 
@@ -305,7 +415,7 @@ impl IsoNamespace {
 /// 先頭 3 バイトだけを見るので正しく、ここではそちらを使う。
 ///
 /// 複数の SVD があれば水準の高いほうを採る。
-fn find_joliet_root(image: &IsoImage<File>) -> Option<DirectoryRef> {
+fn find_joliet_root(image: &IsoImage<SharedSource>) -> Option<DirectoryRef> {
     let mut best: Option<(JolietLevel, DirectoryRef)> = None;
 
     for descriptor in image.read_volume_descriptors() {
@@ -370,15 +480,21 @@ fn entry_last_modified(entry: &DirEntry) -> Option<SystemTime> {
 /// ディレクトリは親を 1 つしか持てない（`..` の FID は 1 本のポインター）ので、同じ
 /// ディレクトリを 2 度見たらそのイメージは壊れている。祖先だけを見る形にすると、
 /// 同じディレクトリを何度も指す細工で経路数が指数的に増える。
+///
+/// 読めないディレクトリは飛ばす（壊れたディレクトリ 1 つで一覧を出せなくしない）が、
+/// **読み口の失敗（`AppError::Io`）は飛ばさず伝える**（#2088）——飛ばすと NAS の瞬断が
+/// 「不完全な一覧」に化ける。
 fn collect_entries_recursive(
     entries: &mut Vec<ArchiveEntry>,
     view: &IsoView,
     dir: DirRef,
     parent_path: &str,
     visited: &mut HashSet<u64>,
-) {
-    let Ok(items) = view.read_dir(dir) else {
-        return;
+) -> Result<(), AppError> {
+    let items = match view.read_dir(dir) {
+        Ok(items) => items,
+        Err(AppError::Io(e)) => return Err(AppError::Io(e)),
+        Err(_) => return Ok(()),
     };
     for item in items {
         let path = if parent_path.is_empty() {
@@ -396,10 +512,10 @@ fn collect_entries_recursive(
                 compressed_size: 0,
                 last_modified: item.last_modified,
             });
-            if let Some(sub) = view.as_dir_ref(&item)
+            if let Some(sub) = view.as_dir_ref(&item)?
                 && visited.insert(sub.id())
             {
-                collect_entries_recursive(entries, view, sub, &path, visited);
+                collect_entries_recursive(entries, view, sub, &path, visited)?;
             }
         } else {
             entries.push(ArchiveEntry {
@@ -412,6 +528,17 @@ fn collect_entries_recursive(
             });
         }
     }
+    Ok(())
+}
+
+/// 開いたイメージの全エントリ（`list_entries` の実体）。読み口を差し替えたテストから呼べるよう、
+/// 開く処理とは分けてある。
+fn entries_of(view: &IsoView) -> Result<Vec<ArchiveEntry>, AppError> {
+    let root = view.root();
+    let mut entries = Vec::new();
+    let mut visited = HashSet::from([root.id()]);
+    collect_entries_recursive(&mut entries, view, root, "", &mut visited)?;
+    Ok(entries)
 }
 
 /// 内部パス文字列（`/` 区切り）を正規化してコンポーネントのスライスを返す。
@@ -426,17 +553,31 @@ fn path_components(internal_path: &str) -> Vec<&str> {
 }
 
 /// 指定パスのディレクトリを開く。空パスはルートを指す。
-/// 見つからない場合は `None` を返す。
-fn open_dir_at(view: &IsoView, internal_path: &str) -> Option<DirRef> {
+/// 見つからない場合は `Ok(None)` を返す。
+///
+/// 途中のディレクトリが壊れていて読めないのも「見つからない」だが、**読み口の失敗
+/// （`AppError::Io`）だけは伝える**（#2088 セルフレビュー）——潰すと NAS の瞬断が
+/// 「Directory not found」「Entry not found」に化ける。
+fn open_dir_at(view: &IsoView, internal_path: &str) -> Result<Option<DirRef>, AppError> {
     let mut current = view.root();
     for component in path_components(internal_path) {
-        let items = view.read_dir(current).ok()?;
-        let found = items
+        let items = match view.read_dir(current) {
+            Ok(items) => items,
+            Err(AppError::Io(e)) => return Err(AppError::Io(e)),
+            Err(_) => return Ok(None),
+        };
+        let Some(found) = items
             .iter()
-            .find(|item| item.is_dir && item.name.eq_ignore_ascii_case(component))?;
-        current = view.as_dir_ref(found)?;
+            .find(|item| item.is_dir && item.name.eq_ignore_ascii_case(component))
+        else {
+            return Ok(None);
+        };
+        let Some(next) = view.as_dir_ref(found)? else {
+            return Ok(None);
+        };
+        current = next;
     }
-    Some(current)
+    Ok(Some(current))
 }
 
 /// 内部パスを「親ディレクトリ」と「末尾の名前」に割る。ルート直下なら親は空。
@@ -464,12 +605,7 @@ impl ArchiveProvider for IsoArchiveProvider {
     }
 
     fn list_entries(&self, archive_path: &Path) -> Result<Vec<ArchiveEntry>, AppError> {
-        let view = IsoView::open(archive_path)?;
-        let root = view.root();
-        let mut entries = Vec::new();
-        let mut visited = HashSet::from([root.id()]);
-        collect_entries_recursive(&mut entries, &view, root, "", &mut visited);
-        Ok(entries)
+        entries_of(&IsoView::open(archive_path)?)
     }
 
     fn list_directory(
@@ -480,7 +616,7 @@ impl ArchiveProvider for IsoArchiveProvider {
         let path_str = normalize_internal_path(internal_path);
 
         let view = IsoView::open(archive_path)?;
-        let dir = open_dir_at(&view, &path_str).ok_or_else(|| {
+        let dir = open_dir_at(&view, &path_str)?.ok_or_else(|| {
             AppError::ArchiveError(format!("Directory not found: {path_str}").into())
         })?;
 
@@ -529,7 +665,7 @@ impl ArchiveProvider for IsoArchiveProvider {
         let Some((parent_path, target_name)) = split_parent(&path_str) else {
             return false;
         };
-        let Some(dir) = open_dir_at(&view, parent_path) else {
+        let Ok(Some(dir)) = open_dir_at(&view, parent_path) else {
             return false;
         };
         let Ok(items) = view.read_dir(dir) else {
@@ -572,7 +708,7 @@ fn read_entry_limited(
 
     let view = IsoView::open(archive_path)?;
     let (parent_path, target_name) = split_parent(&path_str).ok_or_else(not_found)?;
-    let dir = open_dir_at(&view, parent_path).ok_or_else(not_found)?;
+    let dir = open_dir_at(&view, parent_path)?.ok_or_else(not_found)?;
 
     let items = view.read_dir(dir)?;
     let entry = items
@@ -602,10 +738,15 @@ fn iso_io_error(error: hadris_iso::Error) -> std::io::Error {
 ///
 /// 確保するのは `min(申告サイズ, limit)` ぶんだけなので、`data_len` が嘘でも過大な確保に
 /// ならない（多重 extent のファイルにも対応する）。
+///
+/// **読み口の記録は先に見る**（#2088）。`hadris-iso` 2.x は元の `io::Error` を保持しない
+/// （`Error::erase`）ので、[`iso_io_error`] で戻しても raw os error は消えている。読み口が
+/// 記録していれば、そちらの原因（os error 59 など）をそのまま返す。
 fn read_entry_prefix(
-    image: &IsoImage<File>,
+    image: &IsoImage<SharedSource>,
     entry: &DirEntry,
     limit: u64,
+    failure: &SourceFailure,
 ) -> Result<Vec<u8>, AppError> {
     let wanted = entry.total_size().min(limit);
     let wanted = usize::try_from(wanted)
@@ -622,7 +763,7 @@ fn read_entry_prefix(
                 extent.sector.0 as u64 * ISO_SECTOR_SIZE,
                 &mut buffer[offset..offset + take],
             )
-            .map_err(|e| AppError::Io(iso_io_error(e)))?;
+            .map_err(|e| failure_or_io(failure, e, |e| AppError::Io(iso_io_error(e))))?;
         offset += take;
     }
     // 申告より実 extent が短ければ読めた分だけ返す。
@@ -634,6 +775,7 @@ fn read_entry_prefix(
 mod tests {
     use super::*;
     use crate::infrastructure::archive_entry_test_support::summarize;
+    use std::fs::File;
 
     /// `tests/fixtures/` に置いた ISO のパス。
     fn fixture(name: &str) -> std::path::PathBuf {
@@ -1462,10 +1604,10 @@ mod tests {
 
         // ルートの ICB は「そこへ戻ったら循環」という唯一の相手なので、決め打ちにせず
         // 実際に開いて引く。
-        let root_block = udf::UdfView::open(&fixture("udf_only.iso"))
-            .expect("UDF として開ける")
-            .root()
-            .logical_block_num;
+        let root_block = match IsoView::open(&fixture("udf_only.iso")).expect("開ける") {
+            IsoView::Udf(view) => view.root().logical_block_num,
+            IsoView::Iso9660 { .. } => panic!("UDF として開けるフィクスチャのはず"),
+        };
         assert_eq!(
             repoint_subdir_icb(&mut bytes, root_block),
             1,
@@ -1503,5 +1645,176 @@ mod tests {
             entries.iter().map(|e| e.path.as_str()).collect::<Vec<_>>(),
             vec![SUBDIR, INNER_PATH, ROOT_FILE]
         );
+    }
+
+    // ── 読み口の記録（#2088）────────────────────────────────────────────────
+
+    use crate::infrastructure::local_filesystem::archive_source::testing::{
+        FailureScheduler, Script,
+    };
+    use std::time::Duration;
+    use windows::Win32::Foundation::ERROR_UNEXP_NET_ERR;
+
+    const NET_ERR: i32 = ERROR_UNEXP_NET_ERR.0 as i32;
+
+    /// フィクスチャのバイト列を読み口にする。返す `Script` は `with_opener` へ渡す前に
+    /// `opens` / `scheduler()` を取れる。
+    fn script_for(name: &str) -> Script {
+        Script::new(std::fs::read(fixture(name)).unwrap())
+    }
+
+    /// `script` から `IsoView` を開く（本番の `IsoView::open` と同じ経路で読み口だけ差し替え）。
+    fn open_view(script: Script) -> Result<IsoView, AppError> {
+        let source =
+            ArchiveSource::with_opener(script, Duration::ZERO, None).expect("open は成功する");
+        let failure = source.failure();
+        IsoView::open_with(source, failure)
+    }
+
+    fn assert_io_59(err: &AppError) {
+        assert!(
+            matches!(err, AppError::Io(e) if e.raw_os_error() == Some(NET_ERR)),
+            "Io(59) ではなく別の分類で戻った: {err:?}"
+        );
+    }
+
+    /// 再開 3 回を使い切る回数（1 回の read で 4 回失敗させれば諦める）。
+    fn exhaust(scheduler: &FailureScheduler) {
+        for _ in 0..10 {
+            scheduler.schedule_read_failure(0, NET_ERR);
+        }
+    }
+
+    /// **開く途中で読み口が再開し切れなければ、「壊れている」ではなく `Io` で返る**（#2088）。
+    #[test]
+    fn a_source_failure_while_opening_is_reported_as_io() {
+        let script = script_for("test.iso");
+        exhaust(&script.scheduler());
+        let err = open_view(script).map(|_| ()).expect_err("開けないはず");
+        assert_io_59(&err);
+    }
+
+    /// 一過性の失敗は開き直して再開し、普通に開ける。`opens == 2` で `ArchiveSource` を
+    /// 通っていることを固定する。
+    #[test]
+    fn a_transient_source_failure_is_retried_while_opening() {
+        let script = script_for("test.iso");
+        script.schedule_read_failure(0, NET_ERR);
+        let opens = script.opens.clone();
+        let view = open_view(script).expect("再開して開ける");
+        assert!(matches!(view, IsoView::Iso9660 { .. }));
+        assert_eq!(opens.get(), 2, "初回 + 再開 1 回のはず");
+    }
+
+    /// **UDF と ISO 9660 の試行は 1 回の open に乗る**（#2088）。以前は UDF で開けなかった
+    /// ときにもう 1 回ファイルを開いていた。
+    #[test]
+    fn an_iso_is_opened_once_for_both_namespace_attempts() {
+        let script = script_for("test.iso");
+        let opens = script.opens.clone();
+        let view = open_view(script).expect("開ける");
+        assert!(matches!(view, IsoView::Iso9660 { .. }));
+        assert_eq!(
+            opens.get(),
+            1,
+            "UDF の空振りのあと ISO 9660 のために開き直している"
+        );
+        assert_eq!(
+            entries_of(&view)
+                .unwrap()
+                .iter()
+                .map(|e| e.path.as_str())
+                .collect::<Vec<_>>(),
+            vec![SUBDIR, INNER_PATH, ROOT_FILE],
+            "共有した読み口を巻き戻さずに ISO 9660 を読んでいる"
+        );
+    }
+
+    /// **UDF の試行で読み口が落ちたら、ISO 9660 へ黙って落ちない**（#2088）。落ちると
+    /// UDF を持つ ISO が瞬断のときだけ別の名前空間（8.3 名）で開く。
+    #[test]
+    fn a_source_failure_during_the_udf_attempt_is_not_swallowed() {
+        let script = script_for("udf_iso9660.iso");
+        // ちょうど 4 回——UDF の試行の最初の read で再開を使い切り、そのあとの
+        // ISO 9660 の試行には失敗が残らない（素通しなら ISO 9660 で開けてしまう）。
+        for _ in 0..4 {
+            script.schedule_read_failure(0, NET_ERR);
+        }
+        let err = match open_view(script) {
+            Ok(IsoView::Iso9660 { .. }) => {
+                panic!("読み口の失敗を「UDF でない」と見なして ISO 9660 で開いた")
+            }
+            Ok(IsoView::Udf(_)) => panic!("読み口が失敗しているのに UDF で開けた"),
+            Err(e) => e,
+        };
+        assert_io_59(&err);
+    }
+
+    /// **走査の途中で読み口が再開し切れなければ、「読めない 1 件」として飛ばさず `Io` で返る**
+    /// （#2088）。飛ばすと `Ok(空)`——瞬断が「空のディレクトリ」に化ける。
+    #[test]
+    fn a_source_failure_while_listing_a_directory_is_not_skipped() {
+        let script = script_for("test.iso");
+        let scheduler = script.scheduler();
+        let view = open_view(script).expect("開ける");
+        exhaust(&scheduler);
+
+        let err = view
+            .read_dir(view.root())
+            .map(|items| items.len())
+            .expect_err("読み口が失敗し続けているのに一覧が返った");
+        assert_io_59(&err);
+    }
+
+    /// 同じことを `list_entries` の再帰でも——`collect_entries_recursive` は読めない
+    /// ディレクトリを飛ばすが、読み口の失敗は伝える（#2088）。
+    #[test]
+    fn a_source_failure_while_collecting_entries_is_reported() {
+        let script = script_for("test.iso");
+        let scheduler = script.scheduler();
+        let view = open_view(script).expect("開ける");
+        exhaust(&scheduler);
+
+        let err = entries_of(&view).expect_err("読み口が失敗し続けているのに一覧が返った");
+        assert_io_59(&err);
+    }
+
+    /// **パスを降りる途中で読み口が再開し切れなければ、「見つからない」ではなく `Io` で返る**
+    /// （#2088 セルフレビュー）。`list_directory` / `read_entry` が親まで降りる `open_dir_at` は
+    /// 読めないディレクトリを `None` に潰していた。
+    #[test]
+    fn a_source_failure_while_descending_to_a_directory_is_reported() {
+        let script = script_for("test.iso");
+        let scheduler = script.scheduler();
+        let view = open_view(script).expect("開ける");
+        exhaust(&scheduler);
+
+        let err = open_dir_at(&view, SUBDIR)
+            .map(|dir| dir.is_some())
+            .expect_err("読み口が失敗し続けているのに「見つからない」で返った");
+        assert_io_59(&err);
+    }
+
+    /// **取り出しの途中で読み口が再開し切れなければ、raw os error を保ったまま `Io` で返る**
+    /// （#2088）。全量（`read_file`）は `ArchiveError` に、先頭だけ（`read_bytes_at`）は
+    /// `hadris-iso` が元の `io::Error` を保持しないので kind だけの `Io` に化けていた。
+    #[test]
+    fn a_source_failure_while_reading_an_entry_keeps_the_os_error() {
+        for limit in [None, Some(4u64)] {
+            let script = script_for("test.iso");
+            let scheduler = script.scheduler();
+            let view = open_view(script).expect("開ける");
+            let items = view.read_dir(view.root()).expect("ルートは読める");
+            let entry = items
+                .iter()
+                .find(|item| item.name == ROOT_FILE)
+                .expect("フィクスチャのルートファイル");
+            exhaust(&scheduler);
+
+            let err = view
+                .read_entry(entry, limit)
+                .expect_err("読み口が失敗し続けているのに読めた");
+            assert_io_59(&err);
+        }
     }
 }
