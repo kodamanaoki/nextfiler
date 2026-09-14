@@ -526,9 +526,7 @@ fn build_link_record(
     pl: PendingLink,
     undo_info: Option<TransferUndoInfo>,
 ) -> Option<OperationRecord> {
-    let Some(undo_info) = undo_info else {
-        return None;
-    };
+    let undo_info = undo_info?;
     if undo_info.items.is_empty() {
         return None;
     }

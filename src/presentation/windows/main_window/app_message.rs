@@ -702,6 +702,19 @@ pub enum ModalDialogKind {
         /// 転送追従の出所キー表。投函時に確定させて連れていく（#2069）。
         tag_keys: crate::application::tag_follow::TagSourceKeys,
     },
+    /// リンク作成の宛先入力（#1342、ダイアログの投函は #1942 と同形）。
+    ///
+    /// 種類（シンボリック／ハード or ジャンクション）を訊く必要があるので、ペイン数や
+    /// `ask_transfer_destination` に依らず**常に**ここへ来る。**門番を通した `sources` を
+    /// そのまま載せる**——空選択・ルート・出所 FS の解決・出所がローカル実体であることの判定は
+    /// 投函より前で済んでいて、配送先は宛先を尋ねて解決し、投入するだけ。
+    CreateLinks {
+        /// 宛先 FS の解決に使うペイン（`TransferDestination::dest_pane_index` と同じ役）。
+        dest_pane_index: usize,
+        /// 入力欄の初期値（押した時点の `dest_pane_index` のペインの現在フォルダー）。
+        initial: String,
+        sources: Vec<crate::domain::file_system::TransferSource>,
+    },
     /// 単一項目の改名（ダイアログの投函は #1942）。
     ///
     /// 対象と FS は押した時点で確定させる（#1545 の「一組で決める」をそのまま連れていく）。

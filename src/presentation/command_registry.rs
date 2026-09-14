@@ -1048,6 +1048,26 @@ pub const COMMANDS: &[Command] = &[
         enabled: needs_local_dest,
         checked: None,
     },
+    // リンク（シンボリックリンク / ハードリンク / ジャンクション）作成（#1342）。宛先は反対
+    // ペインを初期値に入力ダイアログで訊くので、有効条件は「対象がある」だけ。出所・宛先が
+    // ローカルかは実行側の門番が見て、外れていれば理由をトーストで返す（`local_dest` は
+    // アクティブペインの**カレント**の判定で、ここでは宛先でも出所でもない）。
+    Command {
+        id: menu::IDM_FILE_CREATE_LINK,
+        name: "create-link",
+        name_key: "cmd-create-link",
+        menu_key: Some("menu-create-link"),
+        glyph: Some(glyph::LINK),
+        // 既定のキー割当は持たない（`Ctrl`+英字はインクリメンタルサーチ予約, 単独英字も空きが無い）。
+        accel_key: None,
+        // `link` は `create-shortcut` が先に持っている（#882）ので、ここでは重ねない。
+        aliases: &["symlink", "hardlink", "junction", "mklink"],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::FileOps,
+        enabled: needs_target,
+        checked: None,
+    },
     // パス文字列のテキストコピー（#863）。上の 2 件がファイルの実体を載せるのに対し、
     // こちらは `CF_UNICODETEXT` に文字列だけを載せる。
     Command {
@@ -4239,6 +4259,27 @@ mod tests {
             ..full()
         };
         assert!(!enabled(menu::IDM_FILE_CREATE_SHORTCUT, &no_target));
+    }
+
+    /// リンク作成（#1342）は**対象があれば有効**で、カレントがローカルかは見ない。
+    ///
+    /// 宛先は反対ペインを初期値に入力で訊くので、`local_dest`（アクティブペインのカレント）は
+    /// 宛先でも出所でもない。ショートカット作成と同じ `needs_local_dest` にすると、クラウドを
+    /// 開いた側のペインからローカルへリンクを作る正当な操作がグレーになる。出所・宛先の
+    /// ローカル判定は実行側の門番が持つ。
+    #[test]
+    fn create_link_needs_a_target_only() {
+        assert!(enabled(menu::IDM_FILE_CREATE_LINK, &full()));
+        let cloud_current = CommandContext {
+            local_dest: false,
+            ..full()
+        };
+        assert!(enabled(menu::IDM_FILE_CREATE_LINK, &cloud_current));
+        let no_target = CommandContext {
+            has_target: false,
+            ..full()
+        };
+        assert!(!enabled(menu::IDM_FILE_CREATE_LINK, &no_target));
     }
 
     /// ターミナルをここで開く（#877）はローカルの物理フォルダーを開いているときだけ有効。

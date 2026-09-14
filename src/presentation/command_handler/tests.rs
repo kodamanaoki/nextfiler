@@ -2347,6 +2347,7 @@ fn clipboard_and_shortcut_are_silent_no_ops_on_the_parent_dir_entry() {
         menu::IDM_CLIPBOARD_COPY,
         menu::IDM_CLIPBOARD_CUT,
         menu::IDM_FILE_CREATE_SHORTCUT,
+        menu::IDM_FILE_CREATE_LINK,
     ] {
         let mut setup = TestSetup::new();
         let calls = attach_focused_item(
@@ -3556,6 +3557,190 @@ fn a_two_pane_copy_asks_for_the_destination_when_opted_in() {
         })
         .expect("コピーが FS へ届くべき");
     assert_eq!(dest, std::path::PathBuf::from("C:\\other_dir"));
+}
+
+// ---------------------------------------------------------------------------------------------
+// リンク作成（#1342）
+// ---------------------------------------------------------------------------------------------
+
+/// リンク作成は**常に**宛先入力ダイアログを開き、初期値は反対ペインの現在フォルダー、
+/// 種類の初期値はシンボリックリンク（#1342）。
+///
+/// コピー（#1403）と違って `ask_transfer_destination` が既定のオフでも開くこと——種類を選ぶ
+/// 行があるので、訊かずに投入する経路は無い。初期値が反対ペインなのはコピーと同じ理由
+/// （Enter 一発で「向こうへ作る」になる）。
+#[test]
+fn create_link_opens_the_dialog_with_the_other_pane_as_destination() {
+    use crate::application::job_manager::file_op;
+    use crate::domain::link::{LinkKind, LinkMode};
+    use crate::presentation::windows::window_state::FileOperationController;
+
+    let mut setup = TestSetup::new();
+    let (dialogs, notifier) = setup_for_transfer_capturing(&mut setup);
+    // 利用者は宛先を書き換えず、種類だけ「ハードリンク / ジャンクション」へ変えて Enter。
+    dialogs.push_create_link_result(Some((
+        "C:\\other_dir".to_string(),
+        LinkMode::HardOrJunction,
+    )));
+
+    with_modal_pump(&mut setup.state, |s, w| {
+        FileOperationController::handle_create_links(s, w)
+    });
+
+    let calls = dialogs.create_link_calls.lock().unwrap().clone();
+    assert_eq!(
+        calls.len(),
+        1,
+        "宛先入力ダイアログが 1 回出るべき: {calls:?}"
+    );
+    assert_eq!(
+        calls[0].0,
+        crate::fl!("cmd-create-link"),
+        "表題はリンクの作成"
+    );
+    assert_eq!(
+        calls[0].1, "C:\\other_dir",
+        "初期値は反対ペインの現在フォルダーであるべき"
+    );
+    assert_eq!(
+        calls[0].2,
+        LinkMode::Symbolic { relative: false },
+        "種類の初期値はシンボリックリンク（絶対）"
+    );
+    assert!(
+        setup.state.ui.processing_tasks_count > 0,
+        "Enter で確定したのにリンク作成を投入していない"
+    );
+    notifier.wait_for_completion(file_op::CREATE_LINKS);
+    let created = setup
+        .fs
+        .get_calls()
+        .into_iter()
+        .find_map(|c| match c {
+            CallLog::CreateLink(dir, name, target, kind) => Some((dir, name, target, kind)),
+            _ => None,
+        })
+        .expect("リンク作成が FS へ届くべき");
+    assert_eq!(
+        created,
+        (
+            std::path::PathBuf::from("C:\\other_dir"),
+            "a.txt".to_string(),
+            std::path::PathBuf::from("C:\\test_dir\\a.txt"),
+            LinkKind::Hard,
+        ),
+        "宛先は入力値・名前は出所の名前・種別はダイアログの選択（ファイルなのでハードリンク）"
+    );
+}
+
+/// 宛先を書き換えて確定すると**書いた場所へ**作る（コピーの #1403 と同じ本題）。
+#[test]
+fn an_edited_link_destination_is_where_the_link_lands() {
+    use crate::application::job_manager::file_op;
+    use crate::domain::link::{LinkKind, LinkMode};
+    use crate::presentation::windows::window_state::FileOperationController;
+
+    let mut setup = TestSetup::new();
+    let (dialogs, notifier) = setup_for_transfer_capturing(&mut setup);
+    dialogs.push_create_link_result(Some((
+        "C:\\elsewhere".to_string(),
+        LinkMode::Symbolic { relative: true },
+    )));
+
+    with_modal_pump(&mut setup.state, |s, w| {
+        FileOperationController::handle_create_links(s, w)
+    });
+
+    notifier.wait_for_completion(file_op::CREATE_LINKS);
+    let created = setup
+        .fs
+        .get_calls()
+        .into_iter()
+        .find_map(|c| match c {
+            CallLog::CreateLink(dir, _, _, kind) => Some((dir, kind)),
+            _ => None,
+        })
+        .expect("リンク作成が FS へ届くべき");
+    assert_eq!(
+        created,
+        (
+            std::path::PathBuf::from("C:\\elsewhere"),
+            LinkKind::Symbolic { relative: true }
+        ),
+        "書き換えた宛先と、相対チェック込みの種別が FS まで届くべき"
+    );
+}
+
+/// ダイアログを閉じれば何も投入しない。
+#[test]
+fn a_cancelled_link_dialog_submits_nothing() {
+    use crate::presentation::windows::window_state::FileOperationController;
+
+    let mut setup = TestSetup::new();
+    let (dialogs, _notifier) = setup_for_transfer_capturing(&mut setup);
+    dialogs.push_create_link_result(None);
+
+    with_modal_pump(&mut setup.state, |s, w| {
+        FileOperationController::handle_create_links(s, w)
+    });
+
+    assert_eq!(dialogs.create_link_calls.lock().unwrap().len(), 1);
+    assert_eq!(
+        setup.state.ui.processing_tasks_count, 0,
+        "キャンセルしたのに投入されている"
+    );
+    assert!(
+        !setup
+            .fs
+            .get_calls()
+            .iter()
+            .any(|c| matches!(c, CallLog::CreateLink(..))),
+        "キャンセルしたのに FS へ届いている"
+    );
+}
+
+/// 出所がローカルの実体パスでなければ、**ダイアログを開く前に**断る（#1342）。
+///
+/// クラウドの合成パス（`gdrive://…`）は Windows では `is_absolute()` が偽で、OS のリンクの
+/// 参照先にできない。ダイアログを開いてから断ると、宛先を打ち終えた後で「作れない」と
+/// 言われることになる。トースト自体はテストから観測できない（`ToastManager` はテストでは
+/// `None`）ので、ダイアログが開いていないことと、投入が無いことで測る。
+#[test]
+fn create_link_refuses_non_local_sources_before_opening_the_dialog() {
+    use crate::presentation::windows::window_state::FileOperationController;
+    use crate::presentation::windows::window_state::FocusedPane;
+
+    let mut setup = TestSetup::new();
+    setup.make_dual_panes("C:\\other_dir");
+    let dialogs = setup.attach_dialog_service();
+    setup.attach_list_views(
+        vec![FileItem::new(
+            "cloud.txt".to_string(),
+            std::path::PathBuf::from("gdrive://1AbC"),
+            FileType::File,
+            0,
+            None,
+            0,
+        )],
+        vec![],
+    );
+    let (_notifier, _rx) = setup.attach_job_manager_capturing();
+    setup.state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
+    setup.state.ui.pane_manager.set_active_pane_index(0);
+    dialogs.push_create_link_result(Some((
+        "C:\\other_dir".to_string(),
+        crate::domain::link::LinkMode::HardOrJunction,
+    )));
+
+    with_modal_pump(&mut setup.state, |s, w| {
+        FileOperationController::handle_create_links(s, w)
+    });
+
+    assert!(
+        dialogs.create_link_calls.lock().unwrap().is_empty(),
+        "非ローカルの出所でダイアログを開いてはならない"
+    );
+    assert_eq!(setup.state.ui.processing_tasks_count, 0);
 }
 
 /// 宛先を書き換えて確定すると、**書いた場所へ**運ばれる（#1403 の本題）。

@@ -934,7 +934,13 @@ impl FileJob for CreateLinksJob {
                                 Err(e) => Err(e),
                             }
                         } else {
-                            w.delete_items_permanently(&[existing.clone()], None, None, None, None)
+                            w.delete_items_permanently(
+                                std::slice::from_ref(&existing),
+                                None,
+                                None,
+                                None,
+                                None,
+                            )
                         };
                         match remove_result {
                             Ok(()) => {

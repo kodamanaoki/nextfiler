@@ -68,6 +68,7 @@ pub const MARK_CONSUMING_COMMANDS: &[(usize, MarkTarget)] = &[
     (menu::IDM_CLIPBOARD_CUT, MarkTarget::FollowsFocus),
     // 作る / 変える
     (menu::IDM_FILE_CREATE_SHORTCUT, MarkTarget::FollowsFocus),
+    (menu::IDM_FILE_CREATE_LINK, MarkTarget::FollowsFocus),
     (menu::IDM_FILE_COMPRESS, MarkTarget::FollowsFocus),
     (menu::IDM_BATCH_RENAME, MarkTarget::FollowsFocus),
     // 展開だけは**カレントが書庫の中かどうかで対象の採り方が変わる**（#1364）。

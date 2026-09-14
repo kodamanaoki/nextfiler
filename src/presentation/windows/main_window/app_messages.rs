@@ -1690,6 +1690,11 @@ pub(crate) unsafe fn open_modal_dialog(
                 rename_from,
                 tag_keys,
             ),
+            Kind::CreateLinks {
+                dest_pane_index,
+                initial,
+                sources,
+            } => FileOperationController::open_create_links(hwnd, dest_pane_index, initial, sources),
             Kind::RenameItem {
                 path,
                 current_name,

@@ -125,6 +125,12 @@ dispatch_commands! {
         FileOperationController::handle_create_shortcuts(state);
     }
 
+    // リンク（シンボリックリンク / ハードリンク / ジャンクション）作成（#1342）。宛先と種類は
+    // 投函した入力ダイアログで訊き、配送先（`open_create_links`）がジョブへつなぐ。
+    menu::IDM_FILE_CREATE_LINK => {
+        FileOperationController::handle_create_links(state, window);
+    }
+
     // ターミナルをここで開く（#877）。対象はカレントフォルダーで、選択項目は見ない。
     menu::IDM_TOOLS_OPEN_TERMINAL => {
         FileExecuteController::open_terminal_here(state, window);
