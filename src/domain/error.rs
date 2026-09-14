@@ -583,6 +583,12 @@ pub enum AppError {
     /// ハードリンクの出所と宛先が別ボリューム（#1342。os error 17 = ERROR_NOT_SAME_DEVICE）。
     #[error("Hard links can only be created within the same volume")]
     HardLinkAcrossVolumes,
+    /// リンクの宛先で「上書き」した既存がリンク先そのもの（#1342、PR#2095 レビュー P1）。
+    /// 1 ペインの宛先初期値は出所のフォルダー自身なので、既定のまま上書きを選ぶと起きる。
+    /// 置き換えると元データを失う（ハードリンクなら元を消して作成失敗、シンボリックなら
+    /// 自己参照）ので断る。`0` は項目名。スキップ・別名で進めるのでトースト。
+    #[error("Cannot replace the link target with a link to itself: {0}")]
+    LinkReplacesSource(String),
 
     #[error("SMB connection error: {message}")]
     SmbConnectionError {
@@ -726,6 +732,7 @@ impl AppError {
             AppError::ShortcutTargetNotFound(_) => "error-shortcut-target-not-found",
             AppError::LinkPrivilegeRequired => "error-link-privilege-required",
             AppError::HardLinkAcrossVolumes => "error-hardlink-across-volumes",
+            AppError::LinkReplacesSource(_) => "error-link-replaces-source",
             AppError::SmbConnectionError { .. } => "error-smb-connection",
             AppError::SmbAuthError { .. } => "error-smb-auth",
             AppError::SmbTimeout { .. } => "error-smb-timeout",
@@ -819,6 +826,7 @@ impl AppError {
             AppError::ShortcutTargetNotFound(path) => vec![("path", path.clone().into())],
             AppError::LinkPrivilegeRequired => vec![],
             AppError::HardLinkAcrossVolumes => vec![],
+            AppError::LinkReplacesSource(name) => vec![("name", name.clone().into())],
             AppError::SmbConnectionError { message, .. } => vec![("message", message.clone())],
             AppError::SmbAuthError { server } => vec![("server", server.clone().into())],
             AppError::SmbTimeout { server } => vec![("server", server.clone().into())],
@@ -852,6 +860,7 @@ impl AppError {
             | AppError::ShortcutTargetNotFound(_)
             | AppError::LinkPrivilegeRequired
             | AppError::HardLinkAcrossVolumes
+            | AppError::LinkReplacesSource(_)
             | AppError::SplitTooManyParts(_)
             | AppError::SplitPartsMissing(_)
             // 無効化済み FS への操作は、利用者が自分で切断・削除した結果なので確認を求めない
@@ -957,6 +966,10 @@ mod tests {
         );
         assert_eq!(
             AppError::HardLinkAcrossVolumes.severity(),
+            ErrorSeverity::Recoverable
+        );
+        assert_eq!(
+            AppError::LinkReplacesSource("a.txt".into()).severity(),
             ErrorSeverity::Recoverable
         );
     }

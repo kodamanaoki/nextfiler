@@ -895,6 +895,7 @@ error-edit-action-unavailable = No application is associated with editing this f
 error-shortcut-target-not-found = The shortcut target could not be found: {$path}
 error-link-privilege-required = Creating a symbolic link requires Developer Mode or running as administrator.
 error-hardlink-across-volumes = A hard link can only be created on the same volume as the original.
+error-link-replaces-source = The link would replace its own target: {$name}
 error-smb-connection = SMB connection error: {$message}
 error-smb-connection-title = SMB Connection Error
 error-smb-auth = Authentication failed: {$server}

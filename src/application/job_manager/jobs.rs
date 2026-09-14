@@ -832,6 +832,96 @@ impl FileJob for CreateShortcutsJob {
     }
 }
 
+/// 1 件のリンクをどこへ置くか（衝突解決の結果）。
+enum LinkPlacement {
+    /// この名前で新しく作る（衝突なし、または「両方残す」の別名）。
+    Fresh(String),
+    /// 既存の項目を置き換える（「上書き」）。`existing` は置き換える項目の境界パス。
+    Replace {
+        existing: PathBuf,
+        /// 既存が reparse point でない実フォルダーか。実フォルダーだけは `remove_empty_dir`
+        /// で消す（空でなければ失敗＝木を消さない）。
+        existing_is_plain_dir: bool,
+    },
+}
+
+/// 既存の項目をリンクで置き換える。**作成が失敗しても既存を失わない順序**で行う
+/// （PR#2095 レビュー P1）。
+///
+/// 1. 既存を一時名（`{名前}.replaced`, 既存と衝突しない）へ改名して退避する。
+/// 2. 空いた名前でリンクを作る。失敗したら退避を元の名前へ戻してエラーを返す
+///    ——`create_link` は特権不足（1314）・別ボリューム（17）・通常の I/O で普通に失敗する
+///    ので、先に既存を消す順序では「上書きを選んだだけで既存が消え、宛先に何も残らない」。
+/// 3. 退避を消す。実フォルダーは `remove_empty_dir`（空でなければ失敗）、それ以外
+///    （ファイル・ファイルリンク・ジャンクション / フォルダーへのシンボリックリンク）は
+///    恒久削除——reparse point をこちらへ回すのは `remove_empty_dir` が #1402 の安全弁で
+///    reparse point を拒むからで、恒久削除はリンク自体だけを消す（`reparse_point_tests`）。
+///    消せなければ作ったリンクを消し、退避を元の名前へ戻してエラーを返す（中身のある
+///    フォルダーは木を消さずに残る）。
+///
+/// 戻し（2・3 の巻き戻し）が失敗した場合はログに残してエラーを返す。既存は一時名で残るので
+/// 失われはしない。
+#[allow(clippy::too_many_arguments)]
+fn replace_existing_with_link(
+    w: &dyn crate::domain::file_system::WritableFileSystem,
+    dest_fs: &dyn FileSystem,
+    dest_dir: &std::path::Path,
+    dest_name: &str,
+    existing: &std::path::Path,
+    existing_is_plain_dir: bool,
+    target: &std::path::Path,
+    kind: crate::domain::link::LinkKind,
+) -> Result<PathBuf, AppError> {
+    let backup_name = resolve_unique_name(&format!("{dest_name}.replaced"), |n| {
+        name_exists(dest_fs, dest_dir, n)
+    });
+    w.rename(existing, &backup_name, None)?;
+    let backup = crate::domain::fs_boundary_path::join_child(dest_dir, &backup_name);
+    let restore = |why: &str| {
+        if let Err(e) = w.rename(&backup, dest_name, None) {
+            log::error!(
+                "リンク作成の置き換えを巻き戻せない（{why}）: {} を {} へ戻せず: {e}",
+                backup.display(),
+                dest_name
+            );
+        }
+    };
+
+    let link = match w.create_link(dest_dir, dest_name, target, kind) {
+        Ok(link) => link,
+        Err(e) => {
+            restore("リンクの作成に失敗");
+            return Err(e);
+        }
+    };
+
+    let removed = if existing_is_plain_dir {
+        match w.remove_empty_dir(&backup) {
+            Ok(EmptyDirRemoval::Removed) => Ok(()),
+            Ok(EmptyDirRemoval::Unsupported) => Err(AppError::Io(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "File system cannot replace a directory with a link",
+            ))),
+            Err(e) => Err(e),
+        }
+    } else {
+        w.delete_items_permanently(std::slice::from_ref(&backup), None, None, None, None)
+    };
+    if let Err(e) = removed {
+        if let Err(undo_err) =
+            w.delete_items_permanently(std::slice::from_ref(&link), None, None, None, None)
+        {
+            log::error!(
+                "リンク作成の置き換えを巻き戻せない（既存を消せなかった）: 作ったリンク {} を消せず: {undo_err}",
+                link.display()
+            );
+        }
+        restore("既存を消せなかった");
+        return Err(e);
+    }
+    Ok(link)
+}
+
 /// リンク（シンボリックリンク / ハードリンク / ジャンクション）を作るジョブ（#1342）。
 ///
 /// 実績は**成否に関わらず**書く（`run_job` が `execute` の戻り値に関わらず
@@ -839,7 +929,9 @@ impl FileJob for CreateShortcutsJob {
 /// そこまでに作ったリンクは実在するので、Undo 基盤に渡さないと取り消せなくなる）。
 ///
 /// Overwrite は既存がファイル・リンク（reparse point）・空フォルダーのときだけ置き換え、中身のある
-/// フォルダーは失敗させる（木を消さない）。
+/// フォルダーは失敗させる（木を消さない）。置き換えは [`replace_existing_with_link`] が
+/// **作成が失敗しても既存を失わない順序**で行い、リンク先そのものを置き換える要求は
+/// [`AppError::LinkReplacesSource`] で断る。
 pub struct CreateLinksJob {
     pub items: Vec<TransferSource>,
     pub dest_dir: PathBuf,
@@ -895,7 +987,7 @@ impl FileJob for CreateLinksJob {
             };
             let is_dir = source_item.is_dir();
 
-            let link_name = if name_exists(self.dest_fs.as_ref(), &self.dest_dir, dest_name) {
+            let placement = if name_exists(self.dest_fs.as_ref(), &self.dest_dir, dest_name) {
                 let existing =
                     crate::domain::fs_boundary_path::join_child(&self.dest_dir, dest_name);
                 let dest_item = self.dest_fs.get_item(&existing).ok();
@@ -912,50 +1004,31 @@ impl FileJob for CreateLinksJob {
                 };
                 match conflict.resolve(&info) {
                     ConflictResolution::Overwrite => {
-                        // 既存を消してから置く。**中身のあるフォルダーは消さない**——実フォルダー
-                        // は `remove_empty_dir`（空でなければ失敗）へ、それ以外（ファイル・
-                        // ファイルリンク・ジャンクション / フォルダーへのシンボリックリンク）は
-                        // 恒久削除へ。reparse point をこちらへ回すのは、`remove_empty_dir` が
-                        // #1402 の安全弁で reparse point を拒むから——恒久削除はリンク自体だけを
-                        // 消す（`reparse_point_tests`）ので、既存のリンクを別のリンクへ置き換える
-                        // 経路が通る。
-                        let existing_is_plain_dir = dest_item
-                            .as_ref()
-                            .is_some_and(|fi| fi.is_dir() && !fi.is_reparse_point());
-                        let remove_result = if existing_is_plain_dir {
-                            match w.remove_empty_dir(&existing) {
-                                Ok(EmptyDirRemoval::Removed) => Ok(()),
-                                Ok(EmptyDirRemoval::Unsupported) => {
-                                    Err(AppError::Io(std::io::Error::new(
-                                        std::io::ErrorKind::Unsupported,
-                                        "File system cannot replace a directory with a link",
-                                    )))
-                                }
-                                Err(e) => Err(e),
-                            }
-                        } else {
-                            w.delete_items_permanently(
-                                std::slice::from_ref(&existing),
-                                None,
-                                None,
-                                None,
-                                None,
-                            )
-                        };
-                        match remove_result {
-                            Ok(()) => {
-                                overwrote = true;
-                                dest_name.to_string()
-                            }
-                            Err(e) => {
-                                error = Some(e);
-                                break;
-                            }
+                        // **リンク先そのものは置き換えない**（PR#2095 レビュー P1）。1 ペインの
+                        // 宛先初期値は出所のフォルダー自身なので、既定のまま「上書き」を選ぶと
+                        // `existing` が選択元になる——ハードリンクなら元を消して作成に失敗し、
+                        // シンボリックリンクなら元が自己参照リンクに化ける。名前の同一視は
+                        // FS に委ねる（`canonicalize_path` が実際の綴りへ寄せる）。
+                        let same_fs = is_same_filesystem(item.fs.as_ref(), self.dest_fs.as_ref());
+                        if same_fs
+                            && self.dest_fs.canonicalize_path(&existing)
+                                == item.fs.canonicalize_path(&item.path)
+                        {
+                            error = Some(AppError::LinkReplacesSource(dest_name.to_string()));
+                            break;
+                        }
+                        LinkPlacement::Replace {
+                            existing,
+                            existing_is_plain_dir: dest_item
+                                .as_ref()
+                                .is_some_and(|fi| fi.is_dir() && !fi.is_reparse_point()),
                         }
                     }
-                    ConflictResolution::KeepBoth => resolve_duplicate_name(dest_name, |n| {
-                        name_exists(self.dest_fs.as_ref(), &self.dest_dir, n)
-                    }),
+                    ConflictResolution::KeepBoth => {
+                        LinkPlacement::Fresh(resolve_duplicate_name(dest_name, |n| {
+                            name_exists(self.dest_fs.as_ref(), &self.dest_dir, n)
+                        }))
+                    }
                     ConflictResolution::Skip => continue,
                     ConflictResolution::Cancel => {
                         error = Some(AppError::OperationCancelled);
@@ -963,11 +1036,37 @@ impl FileJob for CreateLinksJob {
                     }
                 }
             } else {
-                dest_name.to_string()
+                LinkPlacement::Fresh(dest_name.to_string())
             };
 
             let kind = self.mode.kind_for(is_dir);
-            match w.create_link(&self.dest_dir, &link_name, &item.path, kind) {
+            let outcome = match placement {
+                LinkPlacement::Fresh(link_name) => {
+                    w.create_link(&self.dest_dir, &link_name, &item.path, kind)
+                }
+                LinkPlacement::Replace {
+                    existing,
+                    existing_is_plain_dir,
+                } => {
+                    let replaced = replace_existing_with_link(
+                        w,
+                        self.dest_fs.as_ref(),
+                        &self.dest_dir,
+                        dest_name,
+                        &existing,
+                        existing_is_plain_dir,
+                        &item.path,
+                        kind,
+                    );
+                    // 置き換えに成功したときだけ「上書きした」と数える。失敗した回は既存を
+                    // 元の名前へ戻してあるので、何も失っていない。
+                    if replaced.is_ok() {
+                        overwrote = true;
+                    }
+                    replaced
+                }
+            };
+            match outcome {
                 Ok(link) => created.push((item.path.clone(), link)),
                 Err(e) => {
                     error = Some(e);

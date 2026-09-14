@@ -888,6 +888,7 @@ error-edit-action-unavailable = このファイルを編集できるアプリが
 error-shortcut-target-not-found = ショートカットの参照先が見つかりません: {$path}
 error-link-privilege-required = シンボリックリンクの作成には開発者モードの有効化か管理者権限が必要です。
 error-hardlink-across-volumes = ハードリンクは元のファイルと同じボリューム内でのみ作成できます。
+error-link-replaces-source = リンク先そのものをリンクで置き換えることはできません: {$name}
 error-smb-connection = SMB接続エラー: {$message}
 error-smb-connection-title = SMB接続エラー
 error-smb-auth = 認証に失敗しました: {$server}
