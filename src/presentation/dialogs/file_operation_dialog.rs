@@ -2473,7 +2473,10 @@ mod tests {
     fn create_link_rows_are_a_combo_and_a_checkbox() {
         let rows = create_link_rows(crate::domain::link::LinkMode::Symbolic { relative: false });
         assert_eq!(rows.len(), 2);
-        assert!(matches!(rows[0], ExtraRowKind::LinkMode(LinkModeChoice::Symbolic)));
+        assert!(matches!(
+            rows[0],
+            ExtraRowKind::LinkMode(LinkModeChoice::Symbolic)
+        ));
         assert!(matches!(
             rows[0].shape(),
             ExtraShape::Combo { editable: false }

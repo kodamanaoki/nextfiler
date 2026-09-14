@@ -768,10 +768,7 @@ impl DialogService for MockDialogService {
             .pop_front()
             .flatten()
             .map(|(dest, mode)| {
-                crate::presentation::dialogs::file_operation_dialog::CreateLinkChoice {
-                    dest,
-                    mode,
-                }
+                crate::presentation::dialogs::file_operation_dialog::CreateLinkChoice { dest, mode }
             }))
     }
 

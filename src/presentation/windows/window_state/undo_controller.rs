@@ -522,7 +522,10 @@ pub struct PendingLink {
 /// ない）。上書きが起きていれば（`overwrote`）既存を恒久的に消しているので戻せず、`Opaque` へ
 /// 倒す——途中で止まった分（`clean == false` かつ `overwrote == false`）は、作れたリンクを消せば
 /// 戻るので `Link` のまま扱う。
-fn build_link_record(pl: PendingLink, undo_info: Option<TransferUndoInfo>) -> Option<OperationRecord> {
+fn build_link_record(
+    pl: PendingLink,
+    undo_info: Option<TransferUndoInfo>,
+) -> Option<OperationRecord> {
     let Some(undo_info) = undo_info else {
         return None;
     };
@@ -5093,11 +5096,7 @@ mod tests {
         }
     }
 
-    fn link_undo_info(
-        items: Vec<(&str, &str)>,
-        clean: bool,
-        overwrote: bool,
-    ) -> TransferUndoInfo {
+    fn link_undo_info(items: Vec<(&str, &str)>, clean: bool, overwrote: bool) -> TransferUndoInfo {
         TransferUndoInfo {
             items: items
                 .into_iter()
