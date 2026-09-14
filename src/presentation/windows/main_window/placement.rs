@@ -279,7 +279,9 @@ pub fn ensure_window_reachable(hwnd: HWND) {
     move_and_center(hwnd, &target, &monitors.primary);
 }
 
-/// カスケードのずらし幅（px）。Explorer / Files の新規窓と同程度。
+/// カスケードのずらし幅。単位は `rcNormalPosition` のもの（保存値と同じ）。Explorer / Files の
+/// 新規窓と同程度。実測（#798、主モニター 150%）では画面上 27px＝40 DIP ずれた——
+/// `SetWindowPlacement` へ渡す値は保存値と同じ規則で扱われるので、物理 px を期待しない。
 pub const CASCADE_OFFSET_PX: i32 = 40;
 
 /// `source` の**通常時の矩形**を右下へ [`CASCADE_OFFSET_PX`] ずらした矩形を返す（#798）。
