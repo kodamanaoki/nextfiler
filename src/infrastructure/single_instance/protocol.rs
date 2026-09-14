@@ -22,6 +22,11 @@ pub enum IpcCommand {
     ShowItemProperties(Vec<PathBuf>),
     /// 既存ウィンドウを前面化する（引数なしの二重起動時）。
     Activate,
+    /// 新しいトップレベルウィンドウを建て、各フォルダーをそのタブとして開く（#798）。
+    /// 空なら config の起動時の判断（前回のセッション / 固定フォルダー / ホーム）で開く。
+    /// argv の `--new-window` スイッチが起こす。ファイルと混ざっていても「親を開いて選択」
+    /// はしない（ディレクトリ判定の前にスイッチで分岐する）。
+    NewWindow(Vec<PathBuf>),
 }
 
 impl IpcCommand {
@@ -51,6 +56,8 @@ mod tests {
             IpcCommand::ShowItems(vec![PathBuf::from(r"C:\Users\foo\Downloads\bar.zip")]),
             IpcCommand::ShowItemProperties(vec![PathBuf::from(r"C:\a.txt")]),
             IpcCommand::Activate,
+            IpcCommand::NewWindow(vec![PathBuf::from(r"C:\a")]),
+            IpcCommand::NewWindow(vec![]),
         ];
         for cmd in cases {
             let json = cmd.serialize().expect("serialize");

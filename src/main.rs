@@ -456,12 +456,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
+    // 宛先は配送のたびに台帳から引く（#798）——最後にアクティブだった窓。起動時の HWND を
+    // 握ったままにすると、その窓を閉じた後の要求が壊れた HWND へ投函されて消える。
     if let Some(ipc_server) = ipc_server {
-        let hwnd_val = window.handle.0 as isize;
         std::thread::spawn(move || {
             ipc_server.serve(|cmd| {
-                let hwnd = windows::Win32::Foundation::HWND(hwnd_val as *mut std::ffi::c_void);
-                post_app_message(hwnd, AppMessage::IpcCommand(cmd));
+                match nextfiler::presentation::windows::window_registry::most_recent() {
+                    Some(hwnd) => {
+                        post_app_message(hwnd, AppMessage::IpcCommand(cmd));
+                    }
+                    None => log::warn!("IPC command dropped: no window is open ({cmd:?})"),
+                }
             });
         });
     }

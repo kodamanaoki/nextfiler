@@ -721,6 +721,19 @@ pub unsafe fn handle(
             }
 
             // --- 外部連携 IPC（#487）---
+            // `NewWindow`（#798）だけは窓を建てるので `on_ipc_command` の `&mut WindowState`
+            // に入れない。パスの解釈（借用区間）と建てる区間を分け、`OpenWindow` と同じ形にする。
+            AppMessage::IpcCommand(
+                crate::infrastructure::single_instance::IpcCommand::NewWindow(paths),
+            ) => {
+                if !state_ptr.is_null() {
+                    let open = {
+                        let state = unsafe { &*state_ptr };
+                        ipc_new_window_open(state, &paths)
+                    };
+                    unsafe { open_window(hwnd, state_ptr, open) };
+                }
+            }
             AppMessage::IpcCommand(command) => {
                 if !state_ptr.is_null() {
                     unsafe {
@@ -1508,7 +1521,30 @@ pub unsafe fn handle(
             }
             // 引数なし二重起動: 既存ウィンドウを前面化するだけ。
             IpcCommand::Activate => unsafe { bring_to_front(hwnd) },
+            // `handle` の腕が先に受ける（窓を建てるので `&mut WindowState` には入れない）。
+            IpcCommand::NewWindow(_) => {
+                log::warn!("IpcCommand::NewWindow reached on_ipc_command; ignored");
+            }
         }
+    }
+
+    /// `--new-window <paths>`（#798）をどのタブ列で建てるかへ落とす。パス無しなら config の
+    /// 起動時の判断（[`WindowOpen::Startup`]）。パスの解釈は `ShowFolders` と同じ
+    /// [`arg_to_vpath`]（`https://` / `gdrive://` も同じ口から入る）。
+    fn ipc_new_window_open(state: &WindowState, paths: &[std::path::PathBuf]) -> WindowOpen {
+        use crate::presentation::windows::window_state::startup_tabs::StartupTabs;
+        if paths.is_empty() {
+            return WindowOpen::Startup;
+        }
+        let pane_index = state.ui.pane_manager.active_pane_index();
+        let tabs: Vec<_> = paths
+            .iter()
+            .map(|path| arg_to_vpath(state, pane_index, path))
+            .collect();
+        WindowOpen::Tabs(StartupTabs {
+            tabs,
+            active_index: 0,
+        })
     }
 
     /// argv / IPC のパス 1 件を `VirtualPath` へ変換する（#1078 / #1199）。
