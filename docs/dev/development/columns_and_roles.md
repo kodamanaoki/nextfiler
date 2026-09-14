@@ -433,4 +433,7 @@ created / attributes の固定フィールドを持つ。追加のメタデー�
   [../specs/ui/listview.md](../specs/ui/listview.md)「解決を投入するタイミング」節。
 - クラウド同期状態の「状態」列（#1105）: 非同期解決列（`resolved_role`）と既定非表示
   （`default_visible`）の最初の実例。値は `System.StorageProviderState`
-  （`src/infrastructure/sync_status.rs`）。
+  （`src/infrastructure/sync_status.rs`）。プロパティが空の Cloud Files 項目
+  （iCloud for Windows の利用者ファイル / フォルダー）はプレースホルダーの属性ビットと
+  reparse tag から 3 区分（オンライン時のみ / このデバイス / 常にこのデバイス）へ
+  フォールバックする（#2092。`SyncStatus::from_cloud_file_attributes`）。
