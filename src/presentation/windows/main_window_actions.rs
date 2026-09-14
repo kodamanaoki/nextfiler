@@ -929,6 +929,20 @@ impl MainWindowActions {
                         } else {
                             builder
                         };
+                        // リンク（シンボリックリンク / ハードリンク / ジャンクション）作成
+                        // （#1342）。出所がローカルの実体でなければ作れないので、その場合は
+                        // 項目ごと出さない。宛先（反対ペイン）の可否は入力を受けてから見る。
+                        // 判定は `V`（登録ビューアー）と同じ「一覧の項目が OS のパスを持つか」。
+                        let builder =
+                            if FileOperationController::local_physical_source_ok(state, idx) {
+                                builder.add_icon_item(
+                                    menu::IDM_FILE_CREATE_LINK,
+                                    &crate::fl!("menu-create-link"),
+                                    glyph::LINK,
+                                )
+                            } else {
+                                builder
+                            };
                         // 選択項目を書庫から取り出す（#1364）。コマンド自体は書庫の外でも
                         // 有効だが、**掲載は書庫の中だけ**にする（判定は 1 つ上の
                         // `is_in_archive`）。

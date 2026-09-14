@@ -2479,6 +2479,30 @@ pub trait WritableFileSystem: Send + Sync {
         false
     }
 
+    /// リンク（シンボリックリンク / ハードリンク / ジャンクション）を作れるか（#1342）。
+    /// 既定は偽。真を返す FS は [`create_link`](Self::create_link) を実装する。
+    fn supports_link_creation(&self) -> bool {
+        false
+    }
+
+    /// `dest_dir` 直下に `name` という名前で `target` を指すリンクを作り、**実際に作った場所**を
+    /// 返す（`create_dir` と同じ規約: 呼び出し側は合成した `{dest_dir}/{name}` ではなく戻り値を
+    /// 使う）。`target` は絶対パス。`LinkKind::Symbolic { relative: true }` のときは実装側が
+    /// 相対形へ変換して保存する（変換できない＝別ドライブ等なら絶対のまま）。既定は
+    /// `ErrorKind::Unsupported` の `AppError::Io`。
+    fn create_link(
+        &self,
+        _dest_dir: &Path,
+        _name: &str,
+        _target: &Path,
+        _kind: crate::domain::link::LinkKind,
+    ) -> Result<PathBuf, AppError> {
+        Err(AppError::Io(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "File system does not support link creation",
+        )))
+    }
+
     /// 指定パスの 3 種タイムスタンプを読み取る（#939）。
     ///
     /// ダイアログの初期値表示と Undo の旧値捕捉に使う。`FileItem` が持たない作成/アクセス日時を

@@ -389,6 +389,11 @@ UI スレッドを待たせないこと。
     `TransferUndoInfo::acl_snapshots` → `OperationRecord::Move` と運び、戻し転送のジョブへ
     `AclAction::Restore` として渡して書き戻す。コピー / 複製は Undo が宛先ごとごみ箱へ送るので
     記録しない。
+- `supports_link_creation` / `create_link(dest_dir, name, target, kind)` はデフォルトあり
+  （既定は非対応）。リンクを作れる FS（現状ローカルのみ）が両方を上書きし、`create_link` は
+  `create_dir` と同じく**実際に作った場所**を返す。`LinkKind::Symbolic { relative: true }` の
+  相対形への変換は実装側の責務（`domain::link::relative_link_target`、変換できなければ絶対の
+  まま）。#1342。
 
 ### 3.5 配線・横断要件
 

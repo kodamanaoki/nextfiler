@@ -320,6 +320,24 @@ mod tests {
             Ok(None)
         }
 
+        fn show_create_link_dialog(
+            &self,
+            _parent: HWND,
+            _title: &str,
+            _initial_value: &str,
+            _initial_mode: crate::domain::link::LinkMode,
+            _history: Vec<String>,
+            _h_font: windows::Win32::Graphics::Gdi::HFONT,
+            _history_manager: std::sync::Arc<crate::application::history_manager::HistoryManager>,
+            _registered_folder_manager: std::sync::Arc<
+                crate::application::registered_folder_manager::RegisteredFolderManager,
+            >,
+        ) -> anyhow::Result<
+            Option<crate::presentation::dialogs::file_operation_dialog::CreateLinkChoice>,
+        > {
+            Ok(None)
+        }
+
         fn show_archive_password_dialog(
             &self,
             _parent: HWND,

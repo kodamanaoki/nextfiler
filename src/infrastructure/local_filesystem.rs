@@ -16,6 +16,7 @@ pub mod acl;
 pub mod archive;
 pub mod archive_source;
 pub mod crud;
+pub mod link;
 pub mod progress_sink;
 pub mod query;
 pub mod resource_key;
@@ -503,6 +504,20 @@ impl WritableFileSystem for LocalFileSystem {
     fn supports_attribute_change(&self) -> bool {
         // ローカル FS のみ SetFileAttributes で属性を変更できる（#939）。
         true
+    }
+
+    fn supports_link_creation(&self) -> bool {
+        true
+    }
+
+    fn create_link(
+        &self,
+        dest_dir: &Path,
+        name: &str,
+        target: &Path,
+        kind: crate::domain::link::LinkKind,
+    ) -> Result<PathBuf, AppError> {
+        link::create_link(dest_dir, name, target, kind)
     }
 
     fn read_timestamps(

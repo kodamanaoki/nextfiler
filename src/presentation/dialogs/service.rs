@@ -154,6 +154,23 @@ pub trait DialogService: Send + Sync {
         Option<crate::presentation::dialogs::file_operation_dialog::TransferDestChoice>,
     >;
 
+    /// リンク作成の宛先入力（#1342）。「種類」コンボと「相対パスで作成」チェックを添える。
+    /// `None` はキャンセル。
+    #[allow(clippy::too_many_arguments)]
+    fn show_create_link_dialog(
+        &self,
+        parent: HWND,
+        title: &str,
+        initial_value: &str,
+        initial_mode: crate::domain::link::LinkMode,
+        history: Vec<String>,
+        h_font: windows::Win32::Graphics::Gdi::HFONT,
+        history_manager: std::sync::Arc<crate::application::history_manager::HistoryManager>,
+        registered_folder_manager: std::sync::Arc<
+            crate::application::registered_folder_manager::RegisteredFolderManager,
+        >,
+    ) -> anyhow::Result<Option<crate::presentation::dialogs::file_operation_dialog::CreateLinkChoice>>;
+
     /// 暗号化書庫のパスワードを尋ねる（#1397）。`None` は中断（キャンセル・閉じる）。
     ///
     /// `archive_name` は書庫のファイル名（パスではない）。`retry` が真なら「違っていた」ことを
@@ -482,6 +499,28 @@ impl DialogService for WindowsDialogService {
             history,
             h_font,
         )
+    }
+
+    fn show_create_link_dialog(
+        &self,
+        parent: HWND,
+        title: &str,
+        initial_value: &str,
+        initial_mode: crate::domain::link::LinkMode,
+        history: Vec<String>,
+        h_font: windows::Win32::Graphics::Gdi::HFONT,
+        history_manager: std::sync::Arc<crate::application::history_manager::HistoryManager>,
+        registered_folder_manager: std::sync::Arc<
+            crate::application::registered_folder_manager::RegisteredFolderManager,
+        >,
+    ) -> anyhow::Result<Option<crate::presentation::dialogs::file_operation_dialog::CreateLinkChoice>>
+    {
+        let dialog = crate::presentation::dialogs::file_operation_dialog::FileOperationDialog::new(
+            parent,
+            history_manager,
+            registered_folder_manager,
+        );
+        dialog.show_create_link(title, initial_value, initial_mode, history, h_font)
     }
 
     fn show_archive_password_dialog(

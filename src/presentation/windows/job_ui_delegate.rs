@@ -48,11 +48,12 @@ use windows::Win32::Graphics::Gdi::HFONT;
 /// - **ジョブ由来のモーダルが 2 枚同時に出ることは無い。** この型が持つ門（`modal_gate`）を
 ///   [`ask_overwrite`] と [`ask_archive_password`] が通り、**1 枚が閉じるまで次は開かない**
 ///   ——2 本目のワーカーは門で待つだけで、自分のモーダルループには入らない。
-///   `JobContext::ui` を叩く型は `CopyJob` / `MoveJob` / `ExtractJob` / `SyncApplyJob` の 4 つ
-///   （`tests/job_ui_modal_premise_test.rs` が集合を固定）で、どれも `Arc<dyn JobUiDelegate>`
-///   越しに**この 1 インスタンス**へ届くので、門はここに 1 つあれば全経路を覆う。
+///   `JobContext::ui` を叩く型は `CopyJob` / `MoveJob` / `ExtractJob` / `SyncApplyJob` /
+///   `CreateLinksJob`（#1342）の 5 つ（`tests/job_ui_modal_premise_test.rs` が集合を固定）で、
+///   どれも `Arc<dyn JobUiDelegate>` 越しに**この 1 インスタンス**へ届くので、門はここに 1 つ
+///   あれば全経路を覆う。
 ///
-///   #1475 より前は、この 4 型がどれも `lane()` を実装せず既定の `JobLane::Exclusive`
+///   #1475 より前は、当時の 4 型がどれも `lane()` を実装せず既定の `JobLane::Exclusive`
 ///   （当時は単一ワーカーの直列実行）だったことが排他の根拠だった。Exclusive レーンが
 ///   キーの交わらないジョブを並走させるようになり（`JobManager` のディスパッチャ）、
 ///   別々のワーカースレッドが同じ親に対して同時にモーダルを開きうる状態になったので、

@@ -203,6 +203,18 @@ pub enum OperationRecord {
         fs: Arc<dyn FileSystem>,
         items: Vec<(PathBuf, PathBuf)>,
     },
+    /// リンク（シンボリックリンク / ハードリンク / ジャンクション）作成（#1342）。`items` は
+    /// `(リンク先, 生成したリンク)` の対。
+    ///
+    /// Undo = 生成したリンク群をごみ箱送り（reparse point のごみ箱送りはリンク自体だけを消す
+    /// ——`reparse_point_tests`）。Redo = `items` の名前で同じ `dest_dir` へ作り直す
+    /// （`dest_name` に記録した名前を載せる）。ローカル宛先限定。
+    Link {
+        fs: Arc<dyn FileSystem>,
+        dest_dir: PathBuf,
+        mode: crate::domain::link::LinkMode,
+        items: Vec<(PathBuf, PathBuf)>,
+    },
     /// 一括リネーム（#935, 親 #43）。**1 バッチ = 1 操作**として、実行した全リネームを
     /// `undo` に保持する。Undo = 各項目を `new_path → old_name` へ逆順で戻す。
     /// Redo = `old_path → new_name` を前向き順で再適用する。いずれも
@@ -241,7 +253,8 @@ impl OperationRecord {
         match self {
             OperationRecord::Rename { fs, .. }
             | OperationRecord::Create { fs, .. }
-            | OperationRecord::Shortcut { fs, .. } => fs.as_shell_actionable().is_some(),
+            | OperationRecord::Shortcut { fs, .. }
+            | OperationRecord::Link { fs, .. } => fs.as_shell_actionable().is_some(),
             // 一括リネーム（#935）は単一 Rename と同じ可逆条件（ローカル FS 限定）。加えて、
             // 戻す対象が 1 件も無い（全件失敗等で実績が空）なら Undo しても意味が無いため不可とする。
             OperationRecord::BatchRename { fs, undo } => {
@@ -490,6 +503,43 @@ fn build_duplicate_record(
         fs: pd.fs,
         dest_dir: pd.dest_dir,
         items,
+    })
+}
+
+/// リンク作成の投入時に保持し、完了通知の `TransferUndoInfo`（実際に作れた `(出所, 生成した
+/// リンク)` の対）と突き合わせて `Link` レコードを確定するための文脈（#1342）。
+pub struct PendingLink {
+    pub fs: Arc<dyn FileSystem>,
+    /// リンクの置き場所（FS 境界形）。Redo の投入先。
+    pub dest_dir: PathBuf,
+    pub mode: crate::domain::link::LinkMode,
+}
+
+/// `PendingLink` と完了時の `TransferUndoInfo` から `Link` レコードを確定する（#1342）。
+///
+/// **成否に関わらず**完了通知の実績（`undo_info.items`）と突き合わせ、作れた分だけの `Link` を
+/// 積む。`undo_info` が無い、または実績が空なら記録しない（実変更が無いので履歴に載せる理由が
+/// ない）。上書きが起きていれば（`overwrote`）既存を恒久的に消しているので戻せず、`Opaque` へ
+/// 倒す——途中で止まった分（`clean == false` かつ `overwrote == false`）は、作れたリンクを消せば
+/// 戻るので `Link` のまま扱う。
+fn build_link_record(
+    pl: PendingLink,
+    undo_info: Option<TransferUndoInfo>,
+) -> Option<OperationRecord> {
+    let undo_info = undo_info?;
+    if undo_info.items.is_empty() {
+        return None;
+    }
+    if undo_info.overwrote {
+        return Some(OperationRecord::Opaque {
+            op_type: crate::application::job_manager::file_op::CREATE_LINKS,
+        });
+    }
+    Some(OperationRecord::Link {
+        fs: pl.fs,
+        dest_dir: pl.dest_dir,
+        mode: pl.mode,
+        items: undo_info.items,
     })
 }
 
@@ -905,6 +955,9 @@ fn target_paths(
         // Shortcut: Undo は生成した .lnk（dest）を削除、Redo はリンク先（src）が要る。
         (OperationRecord::Shortcut { fs, items }, Undo) => Some((fs, dests(items))),
         (OperationRecord::Shortcut { fs, items }, Redo) => Some((fs, srcs(items))),
+        // リンク（#1342）: Undo は生成したリンク（dest）を削除、Redo はリンク先（src）が要る。
+        (OperationRecord::Link { fs, items, .. }, Undo) => Some((fs, dests(items))),
+        (OperationRecord::Link { fs, items, .. }, Redo) => Some((fs, srcs(items))),
         // 一括リネーム（#935）: Undo は改名後の全パス、Redo は改名前の全パスが揃っている必要がある。
         (OperationRecord::BatchRename { fs, undo }, Undo) => Some((
             fs,
@@ -1331,6 +1384,10 @@ pub enum JobHistoryContext {
     /// 1 件ずつ独立に成否が決まるので、部分失敗でも作れた分を 1 バッチとして取り消せるように
     /// するため（一括リネームと同じ扱い）。
     ForwardDuplicate(PendingDuplicate),
+    /// リンク作成の前向き操作（#1342）。**成否に関わらず**完了通知の実績（`TransferUndoInfo`）と
+    /// 突き合わせ、作れた分だけの `Link` を `undo_stack` へ push する。上書きした（`clean ==
+    /// false` かつ `overwrote`）なら `Opaque` を積む。
+    ForwardLink(PendingLink),
     /// 一括リネームの前向き操作（#935）。**成否に関わらず**完了通知の実績（`TransferUndoInfo`）と
     /// 突き合わせ、実際に改名できた分だけの `BatchRename` を `undo_stack` へ push する。
     /// 途中キャンセル・部分失敗でも成功分を 1 バッチとして取り消せるようにするため。
@@ -1447,6 +1504,15 @@ impl UndoState {
                 // 記録する（#1427）。成功時のみ記録にすると、5 件中 4 件だけ作れた状態が履歴に
                 // 載らず、次の Undo が「その 1 つ前の操作」を取り消してしまう（厳密逆順の破れ）。
                 if let Some(record) = build_duplicate_record(pd, undo_info) {
+                    self.undo_stack.push(entry(record));
+                    self.redo_stack.clear();
+                }
+            }
+            JobHistoryContext::ForwardLink(pl) => {
+                // 成功・部分失敗・キャンセルのいずれでも、実際に作れた分があれば記録する
+                // （#1342）。成功時のみ記録にすると、途中キャンセルで一部だけ作れた状態が履歴に
+                // 載らず、次の Undo が「その 1 つ前の操作」を取り消してしまう（厳密逆順の破れ）。
+                if let Some(record) = build_link_record(pl, undo_info) {
                     self.undo_stack.push(entry(record));
                     self.redo_stack.clear();
                 }
@@ -1901,6 +1967,12 @@ impl UndoController {
                 let names = file_names(&lnks);
                 jm.request_delete_items(TransferSource::all_from(lnks, names, fs), hwnd)
             }
+            // リンクの Undo: 生成したリンク群をごみ箱送り（#1342）。
+            OperationRecord::Link { fs, items, .. } => {
+                let links: Vec<PathBuf> = items.iter().map(|(_, l)| l.clone()).collect();
+                let names = file_names(&links);
+                jm.request_delete_items(TransferSource::all_from(links, names, fs), hwnd)
+            }
             // 一括リネームの Undo: 逆向きのプラン（new_path → old_name を逆順）を、前向きと
             // 同じ一括リネームジョブとして投入する（#935）。
             OperationRecord::BatchRename { fs, undo } => {
@@ -2015,6 +2087,42 @@ impl UndoController {
             ),
             // Shortcut の Redo: items（リンク先, .lnk）から再生成（#590）。
             OperationRecord::Shortcut { items, .. } => jm.request_create_shortcuts(items.clone()),
+            // リンクの Redo: items（出所, 生成したリンク）から記録した名前で作り直す（#1342）。
+            // **戻し転送と同じ理由で無人モードは効かせない**（#1448）——宛先に何かあるのは
+            // 「取り消したい操作が上書きしていた」ときで、そこを設定の方針で黙って処理すると
+            // 取り消しが 2 度目の破壊になる。
+            OperationRecord::Link {
+                fs,
+                dest_dir,
+                mode,
+                items,
+            } => {
+                let sources: Vec<TransferSource> = items
+                    .iter()
+                    .map(|(target, link)| {
+                        let link_name = link
+                            .file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_default();
+                        TransferSource {
+                            path: target.clone(),
+                            name: link_name.clone(),
+                            fs: fs.clone(),
+                            rel_dir: Vec::new(),
+                            dest_name: Some(link_name),
+                            descend: None,
+                        }
+                    })
+                    .collect();
+                jm.request_create_links(
+                    sources,
+                    dest_dir.clone(),
+                    fs.clone(),
+                    *mode,
+                    None,
+                    crate::domain::timestamp_tolerance::TimestampTolerance::default(),
+                )
+            }
             // 一括リネームの Redo: 前向きのプラン（old_path → new_name）を再適用する（#935）。
             OperationRecord::BatchRename { fs, undo } => {
                 jm.request_batch_rename(undo.to_redo_plan(), fs.clone())
@@ -4974,6 +5082,200 @@ mod tests {
             &rec(local_with(vec![sources[0]])),
             HistoryDirection::Redo
         ));
+    }
+
+    // ─── リンク（#1342）───────────────────────────────────────────────────────
+
+    fn pending_link(mode: crate::domain::link::LinkMode) -> PendingLink {
+        PendingLink {
+            fs: local_with(vec![]),
+            dest_dir: PathBuf::from("C:\\dst"),
+            mode,
+        }
+    }
+
+    fn link_undo_info(items: Vec<(&str, &str)>, clean: bool, overwrote: bool) -> TransferUndoInfo {
+        TransferUndoInfo {
+            items: items
+                .into_iter()
+                .map(|(src, dst)| (PathBuf::from(src), PathBuf::from(dst)))
+                .collect(),
+            clean,
+            overwrote,
+            move_source_retained: false,
+            changed_any: false,
+            deleted_paths: Vec::new(),
+            deleted_src_fs: Vec::new(),
+            acl_snapshots: Vec::new(),
+            descended_placements: std::collections::HashMap::new(),
+            item_src_fs: Vec::new(),
+        }
+    }
+
+    /// #1342: 記録するのは**実際に作れた分だけ**。`undo_info` が無い、または実績が空なら記録
+    /// しない。
+    #[test]
+    fn build_link_record_keeps_only_created_items() {
+        let pl = pending_link(crate::domain::link::LinkMode::Symbolic { relative: false });
+        let undo_info = link_undo_info(vec![("C:\\src\\a.txt", "C:\\dst\\a.txt")], true, false);
+        let record = build_link_record(pl, Some(undo_info)).expect("実績があれば記録する");
+        match record {
+            OperationRecord::Link {
+                dest_dir, items, ..
+            } => {
+                assert_eq!(dest_dir, PathBuf::from("C:\\dst"));
+                assert_eq!(
+                    items,
+                    vec![(
+                        PathBuf::from("C:\\src\\a.txt"),
+                        PathBuf::from("C:\\dst\\a.txt")
+                    )]
+                );
+            }
+            other => panic!("Link であること: {:?}", other.is_undoable()),
+        }
+
+        let empty_items = pending_link(crate::domain::link::LinkMode::HardOrJunction);
+        assert!(
+            build_link_record(empty_items, Some(link_undo_info(vec![], true, false))).is_none(),
+            "実績が空なら記録しない"
+        );
+
+        let no_info = pending_link(crate::domain::link::LinkMode::HardOrJunction);
+        assert!(
+            build_link_record(no_info, None).is_none(),
+            "undo_info が無ければ記録しない"
+        );
+    }
+
+    /// #1342: 上書きが起きていれば既存を恒久的に消しているので戻せない。`Opaque` へ倒す。
+    #[test]
+    fn an_overwriting_link_result_is_opaque() {
+        let pl = pending_link(crate::domain::link::LinkMode::Symbolic { relative: false });
+        let undo_info = link_undo_info(vec![("C:\\src\\a.txt", "C:\\dst\\a.txt")], false, true);
+        let record = build_link_record(pl, Some(undo_info)).expect("実績があれば記録する");
+        assert!(matches!(
+            record,
+            OperationRecord::Opaque {
+                op_type: crate::application::job_manager::file_op::CREATE_LINKS
+            }
+        ));
+    }
+
+    /// #1342: 途中失敗・キャンセルで作れた分だけの実績（`clean == false` かつ `overwrote ==
+    /// false`）は、作れたリンクを消せば戻るので `Link` のまま扱う。
+    #[test]
+    fn a_partially_failed_link_result_keeps_the_created_links() {
+        let pl = pending_link(crate::domain::link::LinkMode::HardOrJunction);
+        let undo_info = link_undo_info(vec![("C:\\src\\a.txt", "C:\\dst\\a.txt")], false, false);
+        let record = build_link_record(pl, Some(undo_info)).expect("実績があれば記録する");
+        match record {
+            OperationRecord::Link { items, .. } => assert_eq!(items.len(), 1),
+            other => panic!("Link であること: {:?}", other.is_undoable()),
+        }
+    }
+
+    /// #1342: リンクの Undo は生成したリンク群だけをごみ箱送りする。リンク先を巻き込まない。
+    #[test]
+    fn undo_of_links_trashes_the_created_links_only() {
+        let (mut state, _cfg) = make_window_state();
+        let window = HWND(std::ptr::null_mut());
+        state.services.job_manager = Some(JobManager::new(
+            state.services.file_operation_notifier.clone(),
+        ));
+        let fs = Arc::new(MockFileSystem::new(vec!["C:\\dst\\a.txt"]).shell_actionable());
+        state.ui.undo.undo_stack.push(
+            OperationRecord::Link {
+                fs: fs.clone(),
+                dest_dir: PathBuf::from("C:\\dst"),
+                mode: crate::domain::link::LinkMode::Symbolic { relative: false },
+                items: vec![(
+                    PathBuf::from("C:\\src\\a.txt"),
+                    PathBuf::from("C:\\dst\\a.txt"),
+                )],
+            }
+            .into(),
+        );
+
+        UndoController::perform_undo(&mut state, window);
+
+        crate::tests::wait::until(
+            || {
+                fs.get_calls().iter().any(|c| {
+                    matches!(
+                        c,
+                        crate::tests::mocks::file_system_mock::CallLog::DeleteItems(_)
+                    )
+                })
+            },
+            "リンクの Undo による削除ジョブ",
+        );
+        let deleted = fs
+            .get_calls()
+            .into_iter()
+            .find_map(|c| match c {
+                crate::tests::mocks::file_system_mock::CallLog::DeleteItems(paths) => Some(paths),
+                _ => None,
+            })
+            .expect("削除ジョブが投入されるべき");
+        assert_eq!(
+            deleted,
+            vec![PathBuf::from("C:\\dst\\a.txt")],
+            "生成したリンクだけをごみ箱へ送ること（リンク先は含まない）"
+        );
+    }
+
+    /// #1342: リンクの Redo は記録した名前で同じ `dest_dir` へ作り直す。
+    #[test]
+    fn redo_of_links_recreates_with_the_recorded_names() {
+        let (mut state, _cfg) = make_window_state();
+        let window = HWND(std::ptr::null_mut());
+        state.services.job_manager = Some(JobManager::new(
+            state.services.file_operation_notifier.clone(),
+        ));
+        let fs = Arc::new(MockFileSystem::new(vec!["C:\\src\\a.txt"]).shell_actionable());
+        state.ui.undo.redo_stack.push(
+            OperationRecord::Link {
+                fs: fs.clone(),
+                dest_dir: PathBuf::from("C:\\dst"),
+                mode: crate::domain::link::LinkMode::HardOrJunction,
+                items: vec![(
+                    PathBuf::from("C:\\src\\a.txt"),
+                    PathBuf::from("C:\\dst\\renamed.txt"),
+                )],
+            }
+            .into(),
+        );
+
+        UndoController::perform_redo(&mut state, window);
+
+        crate::tests::wait::until(
+            || {
+                fs.get_calls().iter().any(|c| {
+                    matches!(
+                        c,
+                        crate::tests::mocks::file_system_mock::CallLog::CreateLink(..)
+                    )
+                })
+            },
+            "リンクの Redo による作成ジョブ",
+        );
+        let created = fs.get_calls().into_iter().find_map(|c| match c {
+            crate::tests::mocks::file_system_mock::CallLog::CreateLink(dir, name, target, kind) => {
+                Some((dir, name, target, kind))
+            }
+            _ => None,
+        });
+        assert_eq!(
+            created,
+            Some((
+                PathBuf::from("C:\\dst"),
+                "renamed.txt".to_string(),
+                PathBuf::from("C:\\src\\a.txt"),
+                crate::domain::link::LinkKind::Hard,
+            )),
+            "記録した名前でリンクを作り直すこと"
+        );
     }
 
     #[test]

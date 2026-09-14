@@ -102,6 +102,7 @@ src/
 │   ├── fs_boundary_path.rs        # FS 境界パスへの子名連結規約
 │   ├── internet_shortcut.rs       # `.url` の解釈（純粋部分）
 │   ├── job_ui.rs                  # ジョブ→UI 通知の抽象
+│   ├── link.rs                    # リンク作成の種別（LinkMode / LinkKind）と相対パス計算
 │   ├── named_presets.rs           # 名前付き登録一覧の作法（一括リネーム・パターンマーク共用）
 │   ├── office_uri.rs              # Office URI スキーム（`ms-excel:` 等）の組み立て
 │   ├── onedrive_models.rs         # OneDrive API モデル
@@ -315,6 +316,7 @@ src/
 | `shortcut.rs` / `internet_shortcut.rs` | `.lnk` / `.url` のリンク先解決の抽象と `.url` の解釈（#1054 / #1055） |
 | `office_uri.rs` / `cloud_web_url.rs` | Office URI（`ms-excel:` 等）の組み立てと、クラウド項目 → ブラウザー用 Web URL の変換（#857 / #858） |
 | `shell_new.rs`        | シェルの「新規作成」テンプレートのモデル（#884）                       |
+| `link.rs`             | リンク作成の種別（利用者が選ぶ `LinkMode` と FS に頼む `LinkKind`）と、シンボリックリンクを相対形で保存するための相対パス計算（#1342） |
 | `drop_target.rs`      | ドロップ可否判定（D&D とメニュー経由のコピー/移動で共用）              |
 | `fs_boundary_path.rs` | FS 境界のディレクトリパスへ子の名前を連結する規約（#1079）             |
 | `job_ui.rs`           | ジョブから UI への通知を抽象化するトレイト                            |
@@ -495,6 +497,7 @@ FS はサポートする能力だけを実装し、`FileSystem` 側のアクセ�
 | --------------- | -------------------------------------------- |
 | `query.rs`               | ディレクトリ一覧取得・ファイル情報読み取り   |
 | `crud.rs`                | ファイル/フォルダーの作成・リネーム・削除      |
+| `link.rs`                | リンク作成（ハードリンク / シンボリックリンク / ジャンクション。ジャンクションは `REPARSE_DATA_BUFFER` を手組みして `FSCTL_SET_REPARSE_POINT`。#1342） |
 | `transfer.rs`            | ファイルのコピー・移動操作（`IFileOperation`） |
 | `archive.rs`             | アーカイブ関連操作（`CompressibleFileSystem` の実装） |
 | `shell_action.rs`        | シェルのアクション実行（`ShellActionFileSystem` の実装。開く/編集/プロパティ/ごみ箱の復元・恒久削除） |
@@ -740,7 +743,7 @@ Application 層のうち、**FS の生成・配線や OS 機能の実行その�
 Domain のみに依存し、Win32 にも具象 FS にも触れないため、`MockFileSystem` だけでユニットテスト
 できる。
 
-なお `grep -rl "crate::infrastructure" src/application/` は **24 ファイル**返す。うち 4 件は
+なお `grep -rl "crate::infrastructure" src/application/` は **25 ファイル**返す。うち 5 件は
 `job_manager_test/` 配下のテストコードで、残る 20 件のうち **7 件**（`preview.rs` /
 `roles_updater.rs` / `home_model.rs` / `jump_list.rs` / `overlay_provider.rs` / `tag_manager.rs` /
 `icon_tuning.rs`）は

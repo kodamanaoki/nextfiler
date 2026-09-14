@@ -69,7 +69,7 @@ const TRANSFER_REQUESTS: [&str; 4] = [
 /// どちらかへ分類しないと通らない**——4 つの綴りを決め打ちしただけでは、新しい転送系ジョブが
 /// 生えたときに投入地点の検査が黙って素通りする（それでは「4 本目が生えたら赤になる」という
 /// この検査の触れ込みが嘘になる）。
-const NON_TRANSFER_REQUESTS: [&str; 30] = [
+const NON_TRANSFER_REQUESTS: [&str; 31] = [
     // 読み取り・解決だけで、何も作らない。
     "request_cancel",
     "request_list_directory",
@@ -101,6 +101,10 @@ const NON_TRANSFER_REQUESTS: [&str; 30] = [
     "request_restore_all_items",
     // 実体を運ばず参照（`.lnk`）を作るだけ。出所は増えも減りもしない。
     "request_create_shortcuts",
+    // 同上。リンク（シンボリック / ハード / ジャンクション, #1342）も出所を指す参照を作る
+    // だけで、出所は増えも減りもしない。宛先の同名衝突はコピーと同じ `ConflictResolver` で
+    // 捌くが、それは「運ぶ」ことではない（転送前の確認 #1484 の対象外）。
+    "request_create_links",
     // 出力先はカレントで、実行前に必ず名前 / 出力の入力ダイアログが出て承認を兼ねる
     // （`configuration.md` 1.19 が圧縮 / 展開に専用トグルを置かないのと同じ理由）。
     "request_compress_items",

@@ -55,6 +55,7 @@ toast-clipboard-paste-failed = この場所には貼り付けできません
 toast-clipboard-paste-fetch-failed = 貼り付けるデータを取得できませんでした
 toast-paste-into-folder-unavailable = 貼り付け先にするフォルダーを一覧で 1 つ選んでください
 toast-shortcut-local-only = ショートカットはローカルフォルダーでのみ作成できます
+toast-link-local-only = リンクはローカルのフォルダー間でのみ作成できます
 toast-new-local-only = テンプレートからの新規作成はローカルフォルダーでのみ行えます
 toast-terminal-local-only = ターミナルはローカルフォルダーでのみ開けます
 toast-explorer-local-only = エクスプローラーはローカルフォルダーでのみ開けます
@@ -111,6 +112,7 @@ menu-tab-close-left = 左のタブをすべて閉じる(&L)
 menu-tab-close-right = 右のタブをすべて閉じる(&R)
 menu-file-properties = 属性の変更(&A)
 menu-create-shortcut = ショートカットの作成(&S)
+menu-create-link = リンクの作成(&L)
 menu-shell-more = その他(&W)
 menu-dir = ディレクトリ(&D)
 menu-dir-new = 新規作成(&N)
@@ -318,6 +320,7 @@ cmd-edit-delete-permanent = 完全に削除
 cmd-edit-rename = 名前の変更
 cmd-batch-rename = 一括リネーム
 cmd-create-shortcut = ショートカットの作成
+cmd-create-link = リンクの作成
 cmd-edit-restore = 復元
 cmd-edit-restore-all = すべて復元
 cmd-edit-empty-recycle-bin = ごみ箱を空にする
@@ -730,6 +733,12 @@ op-transfer-conflict-newer = 新しい方を残す
 # 別名でコピー / 移動（#1473）で宛先入力ダイアログに並ぶ「名前」の行。
 op-transfer-as-name-label = 名前
 
+# リンク作成の宛先入力ダイアログに並ぶ行（#1342）
+op-link-mode-label = 種類
+op-link-mode-symbolic = シンボリックリンク
+op-link-mode-hard = ハードリンク / ジャンクション
+op-link-relative = 相対パスで作成（シンボリックリンクのみ）
+
 # 暗号化書庫のパスワード入力（#1397）
 archive-password-title = パスワードの入力
 archive-password-prompt = 「{$name}」はパスワードで保護されています。
@@ -879,6 +888,9 @@ error-external-open-unavailable = このファイルを開くための URL を�
 # カーソル行の 1 件だから（#1886）。
 error-edit-action-unavailable = このファイルを編集できるアプリが関連付けられていません。
 error-shortcut-target-not-found = ショートカットの参照先が見つかりません: {$path}
+error-link-privilege-required = シンボリックリンクの作成には開発者モードの有効化か管理者権限が必要です。
+error-hardlink-across-volumes = ハードリンクは元のファイルと同じボリューム内でのみ作成できます。
+error-link-replaces-source = リンク先そのものをリンクで置き換えることはできません: {$name}
 error-smb-connection = SMB接続エラー: {$message}
 error-smb-connection-title = SMB接続エラー
 error-smb-auth = 認証に失敗しました: {$server}
@@ -961,6 +973,7 @@ progress-operation-lift = 引き上げ中...
 progress-operation-delete = 削除中...
 progress-operation-delete-permanent = 完全に削除中...
 progress-operation-shortcut = ショートカット作成中...
+progress-operation-link = リンクを作成中...
 # ショートカットの既定ファイル名の接尾辞（Explorer 準拠。「<元名> - ショートカット.lnk」）。
 shortcut-name-suffix = {" "}- ショートカット
 # 右ボタンドラッグのドロップ時メニュー（#590, Explorer 準拠）。

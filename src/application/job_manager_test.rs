@@ -4,6 +4,8 @@ mod acl_option_tests;
 mod basic_ops_tests;
 #[path = "job_manager_test/conflict_resolution_tests.rs"]
 mod conflict_resolution_tests;
+#[path = "job_manager_test/create_links_tests.rs"]
+mod create_links_tests;
 #[path = "job_manager_test/cross_fs_reparse_tests.rs"]
 mod cross_fs_reparse_tests;
 #[path = "job_manager_test/duplicate_finder_tests.rs"]

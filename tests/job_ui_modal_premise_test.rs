@@ -49,8 +49,15 @@ use std::fs;
 use syn::visit::Visit;
 
 /// `JobContext::ui` を叩くと文書化されているジョブ型。`Win32JobUiDelegate` の module doc と
-/// `docs/dev/architecture/job_queue_visibility.md`（前提 3）が同じ 4 つを挙げている。
-const DOCUMENTED_USERS: [&str; 4] = ["CopyJob", "MoveJob", "ExtractJob", "SyncApplyJob"];
+/// `docs/dev/architecture/job_queue_visibility.md`（前提 3）が同じ 5 つを挙げている
+/// （5 つ目の `CreateLinksJob` は #1342。宛先の同名衝突をコピーと同じ `ConflictResolver` で捌く）。
+const DOCUMENTED_USERS: [&str; 5] = [
+    "CopyJob",
+    "MoveJob",
+    "ExtractJob",
+    "SyncApplyJob",
+    "CreateLinksJob",
+];
 
 /// ジョブのトレイト。陽性対照で「4 型の impl が見えている」ことを数えるのに使う。
 const JOB_TRAIT: &str = "FileJob";
@@ -312,7 +319,7 @@ fn the_scan_finds_the_known_uses() {
     assert_eq!(
         scan.ui_uses.len(),
         DOCUMENTED_USERS.len(),
-        "`ctx.ui` の参照は 4 件のはず: {:?}",
+        "`ctx.ui` の参照は 5 件のはず: {:?}",
         scan.ui_uses
     );
     assert!(

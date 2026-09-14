@@ -183,6 +183,7 @@ fn cannot_pump(kind: &ModalDialogKind) -> Option<&'static str> {
         | K::DuplicateName { .. }
         | K::DuplicateResult { .. }
         | K::TransferDestination { .. }
+        | K::CreateLinks { .. }
         | K::TransferToRegisteredFolder { .. }
         | K::RegisteredFolders
         | K::RenameItem { .. }

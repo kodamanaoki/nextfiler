@@ -1,0 +1,743 @@
+//! リンク作成ジョブ（`CreateLinksJob`, #1342）。
+//!
+//! `LinkMode` → `LinkKind` の落とし方・衝突解決（`ConflictResolver`）・キャンセル・実績
+//! （`TransferUndoInfo`）が、投入口（`request_create_links`）からジョブを通って FS の
+//! `create_link` まで正しく届くかを確かめる。
+
+use super::super::*;
+use crate::domain::job_ui::OverwriteChoice;
+use crate::domain::link::{LinkKind, LinkMode};
+use crate::domain::timestamp_tolerance::TimestampTolerance;
+use crate::tests::mocks::{
+    CallLog, CapturingFileOperationNotifier, FixedChoiceDelegate, MockFileSystem,
+};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+/// `(path, name)` の列から `TransferSource` を組む。全項目が同一 FS。
+fn sources(fs: &Arc<MockFileSystem>, paths: &[(&str, &str)]) -> Vec<TransferSource> {
+    let fs_dyn: Arc<dyn FileSystem> = fs.clone();
+    let (ps, names): (Vec<PathBuf>, Vec<String>) = paths
+        .iter()
+        .map(|(p, n)| (PathBuf::from(p), n.to_string()))
+        .unzip();
+    TransferSource::all_from(ps, names, &fs_dyn)
+}
+
+/// `JobManager` を固定の上書き選択の UI 委譲で組み立てる。衝突が起きないテストでは
+/// `choice` は一度も読まれない。
+fn manager(choice: OverwriteChoice) -> (JobManager, Arc<CapturingFileOperationNotifier>) {
+    let notifier = Arc::new(CapturingFileOperationNotifier::new());
+    let ui: Arc<dyn crate::domain::job_ui::JobUiDelegate> = Arc::new(FixedChoiceDelegate(choice));
+    let mgr = JobManager::new_with_ui_delegate(
+        notifier.clone(),
+        ui,
+        Arc::new(NoopListDirectoryNotifier),
+        Arc::new(NoopTreeExpansionNotifier),
+        Arc::new(NoopRoleResolvedNotifier),
+        Arc::new(NoopSortDoneNotifier),
+        Arc::new(NoopPreviewReadyNotifier),
+        Arc::new(NoopShortcutResolvedNotifier),
+        Arc::new(NoopDuplicateNameResolvedNotifier),
+        Arc::new(NoopFolderSizeNotifier),
+    );
+    (mgr, notifier)
+}
+
+/// `CallLog::CreateLink` だけを、記録された順のまま抜き出す。
+fn create_link_calls(calls: &[CallLog]) -> Vec<&CallLog> {
+    calls
+        .iter()
+        .filter(|c| matches!(c, CallLog::CreateLink(..)))
+        .collect()
+}
+
+#[test]
+fn hard_or_junction_mode_dispatches_by_kind() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    fs.dir_paths
+        .lock()
+        .unwrap()
+        .push(PathBuf::from("C:\\src\\dir"));
+    let items = sources(&fs, &[("C:\\src\\a.txt", "a.txt"), ("C:\\src\\dir", "dir")]);
+
+    let (mgr, notifier) = manager(OverwriteChoice::Cancel);
+    let dest_fs: Arc<dyn FileSystem> = fs.clone();
+    mgr.request_create_links(
+        items,
+        PathBuf::from("C:\\dst"),
+        dest_fs,
+        LinkMode::HardOrJunction,
+        None,
+        TimestampTolerance::default(),
+    );
+    notifier.wait_for_completion(file_op::CREATE_LINKS);
+
+    let calls = fs.get_calls();
+    let links = create_link_calls(&calls);
+    assert_eq!(
+        links,
+        vec![
+            &CallLog::CreateLink(
+                PathBuf::from("C:\\dst"),
+                "a.txt".to_string(),
+                PathBuf::from("C:\\src\\a.txt"),
+                LinkKind::Hard,
+            ),
+            &CallLog::CreateLink(
+                PathBuf::from("C:\\dst"),
+                "dir".to_string(),
+                PathBuf::from("C:\\src\\dir"),
+                LinkKind::Junction,
+            ),
+        ],
+        "ファイルは Hard・フォルダーは Junction へ、この順で届くこと"
+    );
+
+    let completions = notifier.completions.lock().unwrap();
+    assert!(matches!(
+        completions.last(),
+        Some((op, Ok(()))) if *op == file_op::CREATE_LINKS
+    ));
+
+    let undos = notifier.transfer_undos.lock().unwrap();
+    let info = undos
+        .last()
+        .unwrap()
+        .as_ref()
+        .expect("実績が書かれていること");
+    assert_eq!(
+        info.items,
+        vec![
+            (
+                PathBuf::from("C:\\src\\a.txt"),
+                PathBuf::from("C:\\dst\\a.txt")
+            ),
+            (PathBuf::from("C:\\src\\dir"), PathBuf::from("C:\\dst\\dir")),
+        ]
+    );
+    assert!(info.clean);
+    assert!(!info.overwrote);
+}
+
+#[test]
+fn symbolic_mode_carries_the_relative_flag() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let items = sources(&fs, &[("C:\\src\\a.txt", "a.txt")]);
+
+    let (mgr, notifier) = manager(OverwriteChoice::Cancel);
+    let dest_fs: Arc<dyn FileSystem> = fs.clone();
+    mgr.request_create_links(
+        items,
+        PathBuf::from("C:\\dst"),
+        dest_fs,
+        LinkMode::Symbolic { relative: true },
+        None,
+        TimestampTolerance::default(),
+    );
+    notifier.wait_for_completion(file_op::CREATE_LINKS);
+
+    let calls = fs.get_calls();
+    let links = create_link_calls(&calls);
+    assert_eq!(
+        links,
+        vec![&CallLog::CreateLink(
+            PathBuf::from("C:\\dst"),
+            "a.txt".to_string(),
+            PathBuf::from("C:\\src\\a.txt"),
+            LinkKind::Symbolic { relative: true },
+        )]
+    );
+}
+
+#[test]
+fn a_dest_name_overrides_the_source_name() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let items: Vec<TransferSource> = sources(&fs, &[("C:\\src\\a.txt", "a.txt")])
+        .into_iter()
+        .map(|s| s.with_new_name("renamed.txt").expect("生成可能な名前"))
+        .collect();
+
+    let (mgr, notifier) = manager(OverwriteChoice::Cancel);
+    let dest_fs: Arc<dyn FileSystem> = fs.clone();
+    mgr.request_create_links(
+        items,
+        PathBuf::from("C:\\dst"),
+        dest_fs,
+        LinkMode::HardOrJunction,
+        None,
+        TimestampTolerance::default(),
+    );
+    notifier.wait_for_completion(file_op::CREATE_LINKS);
+
+    let calls = fs.get_calls();
+    let links = create_link_calls(&calls);
+    assert_eq!(
+        links,
+        vec![&CallLog::CreateLink(
+            PathBuf::from("C:\\dst"),
+            "renamed.txt".to_string(),
+            PathBuf::from("C:\\src\\a.txt"),
+            LinkKind::Hard,
+        )]
+    );
+}
+
+#[test]
+fn a_conflict_asks_the_resolver_and_keep_both_renames() {
+    let fs = Arc::new(MockFileSystem::new(vec!["C:\\dst\\a.txt"]));
+    let items = sources(&fs, &[("C:\\src\\a.txt", "a.txt")]);
+
+    let (mgr, notifier) = manager(OverwriteChoice::KeepBoth);
+    let dest_fs: Arc<dyn FileSystem> = fs.clone();
+    mgr.request_create_links(
+        items,
+        PathBuf::from("C:\\dst"),
+        dest_fs,
+        LinkMode::HardOrJunction,
+        None,
+        TimestampTolerance::default(),
+    );
+    notifier.wait_for_completion(file_op::CREATE_LINKS);
+
+    let calls = fs.get_calls();
+    let links = create_link_calls(&calls);
+    assert_eq!(
+        links,
+        vec![&CallLog::CreateLink(
+            PathBuf::from("C:\\dst"),
+            "a~1.txt".to_string(),
+            PathBuf::from("C:\\src\\a.txt"),
+            LinkKind::Hard,
+        )]
+    );
+
+    let undos = notifier.transfer_undos.lock().unwrap();
+    let info = undos
+        .last()
+        .unwrap()
+        .as_ref()
+        .expect("実績が書かれていること");
+    assert!(info.clean);
+}
+
+#[test]
+fn skip_leaves_the_item_out_of_the_undo_info() {
+    let fs = Arc::new(MockFileSystem::new(vec!["C:\\dst\\a.txt"]));
+    let items = sources(
+        &fs,
+        &[("C:\\src\\a.txt", "a.txt"), ("C:\\src\\b.txt", "b.txt")],
+    );
+
+    let (mgr, notifier) = manager(OverwriteChoice::Skip);
+    let dest_fs: Arc<dyn FileSystem> = fs.clone();
+    mgr.request_create_links(
+        items,
+        PathBuf::from("C:\\dst"),
+        dest_fs,
+        LinkMode::HardOrJunction,
+        None,
+        TimestampTolerance::default(),
+    );
+    notifier.wait_for_completion(file_op::CREATE_LINKS);
+
+    let calls = fs.get_calls();
+    let links = create_link_calls(&calls);
+    assert_eq!(
+        links,
+        vec![&CallLog::CreateLink(
+            PathBuf::from("C:\\dst"),
+            "b.txt".to_string(),
+            PathBuf::from("C:\\src\\b.txt"),
+            LinkKind::Hard,
+        )],
+        "衝突した a.txt はスキップされ、b.txt だけ作られること"
+    );
+
+    let completions = notifier.completions.lock().unwrap();
+    assert!(matches!(
+        completions.last(),
+        Some((op, Ok(()))) if *op == file_op::CREATE_LINKS
+    ));
+
+    let undos = notifier.transfer_undos.lock().unwrap();
+    let info = undos
+        .last()
+        .unwrap()
+        .as_ref()
+        .expect("実績が書かれていること");
+    assert_eq!(info.items.len(), 1);
+    assert!(info.clean);
+}
+
+#[test]
+fn cancel_stops_and_still_reports_created_items() {
+    let fs = Arc::new(MockFileSystem::new(vec!["C:\\dst\\a.txt"]));
+    // b.txt（非衝突）が先、a.txt（衝突 → Cancel）が後。
+    let items = sources(
+        &fs,
+        &[("C:\\src\\b.txt", "b.txt"), ("C:\\src\\a.txt", "a.txt")],
+    );
+
+    let (mgr, notifier) = manager(OverwriteChoice::Cancel);
+    let dest_fs: Arc<dyn FileSystem> = fs.clone();
+    mgr.request_create_links(
+        items,
+        PathBuf::from("C:\\dst"),
+        dest_fs,
+        LinkMode::HardOrJunction,
+        None,
+        TimestampTolerance::default(),
+    );
+    notifier.wait_for_completion(file_op::CREATE_LINKS);
+
+    let calls = fs.get_calls();
+    let links = create_link_calls(&calls);
+    assert_eq!(
+        links,
+        vec![&CallLog::CreateLink(
+            PathBuf::from("C:\\dst"),
+            "b.txt".to_string(),
+            PathBuf::from("C:\\src\\b.txt"),
+            LinkKind::Hard,
+        )]
+    );
+
+    let completions = notifier.completions.lock().unwrap();
+    assert_eq!(
+        completions.last().map(|(op, res)| (*op, res.clone())),
+        Some((
+            file_op::CREATE_LINKS,
+            Err(crate::domain::error::AppError::OperationCancelled.to_string())
+        ))
+    );
+
+    let undos = notifier.transfer_undos.lock().unwrap();
+    let info = undos
+        .last()
+        .unwrap()
+        .as_ref()
+        .expect("実績が書かれていること");
+    assert_eq!(info.items.len(), 1);
+    assert!(!info.clean);
+}
+
+/// 上書きの置き換えは **退避 → 作成 → 退避の削除** の順（PR#2095 レビュー P1）。
+///
+/// 先に既存を消す順序だと、`create_link` の失敗（特権不足・別ボリューム・I/O）で
+/// 「上書きを選んだだけで既存が消え、宛先に何も残らない」。ここでは呼び出し順そのものを
+/// 固定する。
+#[test]
+fn an_overwrite_replaces_the_file_and_marks_the_undo_info_unclean() {
+    let fs = Arc::new(MockFileSystem::new(vec!["C:\\dst\\a.txt"]));
+    let items = sources(&fs, &[("C:\\src\\a.txt", "a.txt")]);
+
+    let (mgr, notifier) = manager(OverwriteChoice::Overwrite);
+    let dest_fs: Arc<dyn FileSystem> = fs.clone();
+    mgr.request_create_links(
+        items,
+        PathBuf::from("C:\\dst"),
+        dest_fs,
+        LinkMode::HardOrJunction,
+        None,
+        TimestampTolerance::default(),
+    );
+    notifier.wait_for_completion(file_op::CREATE_LINKS);
+
+    let calls = fs.get_calls();
+    let rename_index = calls
+        .iter()
+        .position(|c| matches!(c, CallLog::Rename(..)))
+        .expect("既存を一時名へ退避する Rename が呼ばれること");
+    let link_index = calls
+        .iter()
+        .position(|c| matches!(c, CallLog::CreateLink(..)))
+        .expect("CreateLink が呼ばれること");
+    let delete_index = calls
+        .iter()
+        .position(|c| matches!(c, CallLog::DeleteItemsPermanently(_)))
+        .expect("退避を消す DeleteItemsPermanently が呼ばれること");
+    assert!(
+        rename_index < link_index && link_index < delete_index,
+        "退避 → 作成 → 退避の削除 の順であること: {calls:?}"
+    );
+    assert_eq!(
+        calls[rename_index],
+        CallLog::Rename(
+            PathBuf::from("C:\\dst\\a.txt"),
+            "a.txt.replaced".to_string()
+        )
+    );
+    assert_eq!(
+        calls[delete_index],
+        CallLog::DeleteItemsPermanently(vec![PathBuf::from("C:\\dst\\a.txt.replaced")]),
+        "消すのは退避した側で、作ったリンクではない"
+    );
+
+    let undos = notifier.transfer_undos.lock().unwrap();
+    let info = undos
+        .last()
+        .unwrap()
+        .as_ref()
+        .expect("実績が書かれていること");
+    assert!(info.overwrote);
+    assert!(!info.clean);
+}
+
+/// リンクの作成に失敗したら、退避した既存を元の名前へ戻す（PR#2095 レビュー P1）。
+#[test]
+fn a_failed_replacement_restores_the_existing_item() {
+    let fs = Arc::new(MockFileSystem::new(vec!["C:\\dst\\a.txt"]));
+    fs.errors.lock().unwrap().insert(
+        PathBuf::from("C:\\src\\a.txt"),
+        "privilege not held".to_string(),
+    );
+    let items = sources(&fs, &[("C:\\src\\a.txt", "a.txt")]);
+
+    let (mgr, notifier) = manager(OverwriteChoice::Overwrite);
+    let dest_fs: Arc<dyn FileSystem> = fs.clone();
+    mgr.request_create_links(
+        items,
+        PathBuf::from("C:\\dst"),
+        dest_fs,
+        LinkMode::Symbolic { relative: false },
+        None,
+        TimestampTolerance::default(),
+    );
+    notifier.wait_for_completion(file_op::CREATE_LINKS);
+
+    let calls = fs.get_calls();
+    let renames: Vec<&CallLog> = calls
+        .iter()
+        .filter(|c| matches!(c, CallLog::Rename(..)))
+        .collect();
+    assert_eq!(
+        renames,
+        vec![
+            &CallLog::Rename(
+                PathBuf::from("C:\\dst\\a.txt"),
+                "a.txt.replaced".to_string()
+            ),
+            &CallLog::Rename(
+                PathBuf::from("C:\\dst\\a.txt.replaced"),
+                "a.txt".to_string()
+            ),
+        ],
+        "退避してから元の名前へ戻すこと: {calls:?}"
+    );
+    assert!(
+        !calls.iter().any(|c| matches!(
+            c,
+            CallLog::DeleteItemsPermanently(_) | CallLog::RemoveEmptyDir(_)
+        )),
+        "作成に失敗したのに何かを消している: {calls:?}"
+    );
+    let completions = notifier.completions.lock().unwrap();
+    assert!(matches!(completions.last(), Some((_, Err(_)))));
+    let undos = notifier.transfer_undos.lock().unwrap();
+    let info = undos
+        .last()
+        .cloned()
+        .flatten()
+        .expect("実績は成否に関わらず載る");
+    assert!(info.items.is_empty());
+    assert!(!info.overwrote, "置き換えていないので上書きにも数えない");
+}
+
+/// 既存がリンク先そのものなら「上書き」を断る（PR#2095 レビュー P1）。
+///
+/// 1 ペインの宛先初期値は出所のフォルダー自身。既定のまま上書きを選ぶと、ハードリンクは元を
+/// 消して作成に失敗し、シンボリックリンクは元を自己参照へ置き換える。どちらも元データを失う。
+#[test]
+fn an_overwrite_onto_the_link_target_itself_is_refused() {
+    let fs = Arc::new(MockFileSystem::new(vec!["C:\\dst\\a.txt"]));
+    let items = sources(&fs, &[("C:\\dst\\a.txt", "a.txt")]);
+
+    let (mgr, notifier) = manager(OverwriteChoice::Overwrite);
+    let dest_fs: Arc<dyn FileSystem> = fs.clone();
+    mgr.request_create_links(
+        items,
+        PathBuf::from("C:\\dst"),
+        dest_fs,
+        LinkMode::Symbolic { relative: false },
+        None,
+        TimestampTolerance::default(),
+    );
+    notifier.wait_for_completion(file_op::CREATE_LINKS);
+
+    let calls = fs.get_calls();
+    assert!(
+        !calls.iter().any(|c| matches!(
+            c,
+            CallLog::Rename(..)
+                | CallLog::CreateLink(..)
+                | CallLog::DeleteItemsPermanently(_)
+                | CallLog::RemoveEmptyDir(_)
+        )),
+        "自分自身への上書きで何かに触れている: {calls:?}"
+    );
+    let completions = notifier.completions.lock().unwrap();
+    let (_, result) = completions.last().expect("完了通知");
+    let msg = result.as_ref().expect_err("Err で終わること");
+    assert!(
+        msg.contains("replace the link target"),
+        "LinkReplacesSource の理由で断ること: {msg}"
+    );
+}
+
+#[test]
+fn an_overwrite_of_a_directory_uses_remove_empty_dir() {
+    let fs = Arc::new(MockFileSystem::new(vec!["C:\\dst\\dir"]));
+    fs.dir_paths
+        .lock()
+        .unwrap()
+        .push(PathBuf::from("C:\\dst\\dir"));
+    fs.dir_paths
+        .lock()
+        .unwrap()
+        .push(PathBuf::from("C:\\src\\dir"));
+    let items = sources(&fs, &[("C:\\src\\dir", "dir")]);
+
+    let (mgr, notifier) = manager(OverwriteChoice::Overwrite);
+    let dest_fs: Arc<dyn FileSystem> = fs.clone();
+    mgr.request_create_links(
+        items,
+        PathBuf::from("C:\\dst"),
+        dest_fs,
+        LinkMode::HardOrJunction,
+        None,
+        TimestampTolerance::default(),
+    );
+    notifier.wait_for_completion(file_op::CREATE_LINKS);
+
+    let calls = fs.get_calls();
+    let rename_index = calls
+        .iter()
+        .position(|c| matches!(c, CallLog::Rename(..)))
+        .expect("既存を退避する Rename が呼ばれること");
+    let link_index = calls
+        .iter()
+        .position(|c| matches!(c, CallLog::CreateLink(..)))
+        .expect("CreateLink が呼ばれること");
+    let remove_index = calls
+        .iter()
+        .position(|c| matches!(c, CallLog::RemoveEmptyDir(_)))
+        .expect("退避を消す RemoveEmptyDir が呼ばれること（DeleteItemsPermanently ではない）");
+    assert!(
+        rename_index < link_index && link_index < remove_index,
+        "退避 → 作成 → 退避の削除 の順であること: {calls:?}"
+    );
+    assert_eq!(
+        calls[remove_index],
+        CallLog::RemoveEmptyDir(PathBuf::from("C:\\dst\\dir.replaced"))
+    );
+    assert!(
+        !calls
+            .iter()
+            .any(|c| matches!(c, CallLog::DeleteItemsPermanently(_))),
+        "フォルダーの上書きは DeleteItemsPermanently を経由しないこと"
+    );
+}
+
+/// **中身のあるフォルダーは「上書き」でも消さない**（PR レビュー指摘）。
+///
+/// 上書きの置き換えは実フォルダーを `remove_empty_dir` に任せるので、空でなければそこで
+/// 失敗する。失敗したら**作ったリンクを消し、退避を元の名前へ戻す**——宛先は操作前の姿に
+/// 戻り、フォルダーの木は残る。ここを「失敗を握りつぶして続行」や「恒久削除へ倒す」に
+/// 変えると、リンク 1 本のために木が丸ごと消える。
+#[test]
+fn an_overwrite_of_a_nonempty_directory_fails_without_deleting_it() {
+    let fs = Arc::new(MockFileSystem::new(vec!["C:\\dst\\dir"]));
+    fs.dir_paths
+        .lock()
+        .unwrap()
+        .push(PathBuf::from("C:\\dst\\dir"));
+    fs.dir_paths
+        .lock()
+        .unwrap()
+        .push(PathBuf::from("C:\\src\\dir"));
+    // 退避後の名前で「空でない」と答えさせる（`remove_empty_dir` は退避先を消しに行く）。
+    fs.set_nonempty_dir(PathBuf::from("C:\\dst\\dir.replaced"));
+    let items = sources(&fs, &[("C:\\src\\dir", "dir")]);
+
+    let (mgr, notifier) = manager(OverwriteChoice::Overwrite);
+    let dest_fs: Arc<dyn FileSystem> = fs.clone();
+    mgr.request_create_links(
+        items,
+        PathBuf::from("C:\\dst"),
+        dest_fs,
+        LinkMode::HardOrJunction,
+        None,
+        TimestampTolerance::default(),
+    );
+    notifier.wait_for_completion(file_op::CREATE_LINKS);
+
+    let calls = fs.get_calls();
+    assert!(
+        calls.iter().any(
+            |c| matches!(c, CallLog::RemoveEmptyDir(p) if p == &PathBuf::from("C:\\dst\\dir.replaced"))
+        ),
+        "退避したフォルダーは remove_empty_dir で消そうとする（そこで失敗する）: {calls:?}"
+    );
+    // 巻き戻し: 作ったリンクだけを消し、退避を元の名前へ戻す。
+    let deletes: Vec<&CallLog> = calls
+        .iter()
+        .filter(|c| matches!(c, CallLog::DeleteItemsPermanently(_)))
+        .collect();
+    assert_eq!(
+        deletes,
+        vec![&CallLog::DeleteItemsPermanently(vec![PathBuf::from(
+            "C:\\dst\\dir"
+        )])],
+        "恒久削除の対象は作ったリンク（元の名前に座っている）だけで、退避したフォルダーではない: {calls:?}"
+    );
+    let renames: Vec<&CallLog> = calls
+        .iter()
+        .filter(|c| matches!(c, CallLog::Rename(..)))
+        .collect();
+    assert_eq!(
+        renames,
+        vec![
+            &CallLog::Rename(PathBuf::from("C:\\dst\\dir"), "dir.replaced".to_string()),
+            &CallLog::Rename(PathBuf::from("C:\\dst\\dir.replaced"), "dir".to_string()),
+        ],
+        "退避してから元の名前へ戻すこと: {calls:?}"
+    );
+    let completions = notifier.completions.lock().unwrap();
+    assert!(
+        matches!(completions.last(), Some((op, Err(_))) if *op == file_op::CREATE_LINKS),
+        "完了通知は Err であるべき: {completions:?}"
+    );
+    let undos = notifier.transfer_undos.lock().unwrap();
+    let info = undos
+        .last()
+        .cloned()
+        .flatten()
+        .expect("実績は成否に関わらず載る");
+    assert!(info.items.is_empty(), "作れたリンクは 0 件");
+    assert!(!info.clean);
+    assert!(!info.overwrote, "置き換えていないので上書きにも数えない");
+}
+
+#[test]
+fn an_fs_without_link_support_fails_with_unsupported() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    *fs.link_creation_supported.lock().unwrap() = false;
+    let items = sources(&fs, &[("C:\\src\\a.txt", "a.txt")]);
+
+    let (mgr, notifier) = manager(OverwriteChoice::Cancel);
+    let dest_fs: Arc<dyn FileSystem> = fs.clone();
+    mgr.request_create_links(
+        items,
+        PathBuf::from("C:\\dst"),
+        dest_fs,
+        LinkMode::HardOrJunction,
+        None,
+        TimestampTolerance::default(),
+    );
+    notifier.wait_for_completion(file_op::CREATE_LINKS);
+
+    let calls = fs.get_calls();
+    assert!(!calls.iter().any(|c| matches!(c, CallLog::CreateLink(..))));
+
+    let completions = notifier.completions.lock().unwrap();
+    assert!(matches!(
+        completions.last(),
+        Some((op, Err(_))) if *op == file_op::CREATE_LINKS
+    ));
+}
+
+#[test]
+fn a_failing_create_link_stops_and_keeps_the_created_ones() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    fs.errors.lock().unwrap().insert(
+        PathBuf::from("C:\\src\\b.txt"),
+        "mock create_link failure".to_string(),
+    );
+    let items = sources(
+        &fs,
+        &[("C:\\src\\a.txt", "a.txt"), ("C:\\src\\b.txt", "b.txt")],
+    );
+
+    let (mgr, notifier) = manager(OverwriteChoice::Cancel);
+    let dest_fs: Arc<dyn FileSystem> = fs.clone();
+    mgr.request_create_links(
+        items,
+        PathBuf::from("C:\\dst"),
+        dest_fs,
+        LinkMode::HardOrJunction,
+        None,
+        TimestampTolerance::default(),
+    );
+    notifier.wait_for_completion(file_op::CREATE_LINKS);
+
+    let completions = notifier.completions.lock().unwrap();
+    assert!(matches!(
+        completions.last(),
+        Some((op, Err(_))) if *op == file_op::CREATE_LINKS
+    ));
+
+    let undos = notifier.transfer_undos.lock().unwrap();
+    let info = undos
+        .last()
+        .unwrap()
+        .as_ref()
+        .expect("実績が書かれていること");
+    assert_eq!(info.items.len(), 1);
+    assert!(!info.clean);
+}
+
+/// 本物のローカル FS で「上書き」の置き換えが通ること（退避の改名はシェル経由なので、
+/// モックでは測れない）。既存の `dst\a.txt` がハードリンクに置き換わり、退避名
+/// `a.txt.replaced` は残らず、出所は無傷。
+#[test]
+fn an_overwrite_on_the_real_local_fs_replaces_the_file_with_a_hard_link() {
+    use crate::infrastructure::local_filesystem::LocalFileSystem;
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let src_dir = dir.path().join("src");
+    let dst_dir = dir.path().join("dst");
+    std::fs::create_dir_all(&src_dir).unwrap();
+    std::fs::create_dir_all(&dst_dir).unwrap();
+    std::fs::write(src_dir.join("a.txt"), b"source").unwrap();
+    std::fs::write(dst_dir.join("a.txt"), b"existing").unwrap();
+
+    let fs: Arc<dyn FileSystem> = Arc::new(LocalFileSystem::new());
+    let items =
+        TransferSource::all_from(vec![src_dir.join("a.txt")], vec!["a.txt".to_string()], &fs);
+    let (mgr, notifier) = manager(OverwriteChoice::Overwrite);
+    mgr.request_create_links(
+        items,
+        dst_dir.clone(),
+        fs,
+        LinkMode::HardOrJunction,
+        None,
+        TimestampTolerance::default(),
+    );
+    notifier.wait_for_completion(file_op::CREATE_LINKS);
+
+    let completions = notifier.completions.lock().unwrap();
+    assert!(
+        matches!(completions.last(), Some((_, Ok(())))),
+        "置き換えが成功すること: {completions:?}"
+    );
+    assert_eq!(
+        std::fs::read(dst_dir.join("a.txt")).unwrap(),
+        b"source",
+        "宛先はハードリンク（出所と同じ内容）に置き換わる"
+    );
+    assert!(
+        !dst_dir.join("a.txt.replaced").exists(),
+        "退避した既存は消えていること"
+    );
+    assert_eq!(std::fs::read(src_dir.join("a.txt")).unwrap(), b"source");
+    let names: Vec<String> = std::fs::read_dir(&dst_dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        names,
+        vec!["a.txt".to_string()],
+        "宛先には置き換えた 1 件だけ"
+    );
+}

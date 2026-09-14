@@ -655,6 +655,14 @@ define_menu_ids! {
     /// （`main_window::placement`）と同じ引き戻し先を使う。メニューバーには載せず、
     /// コマンドパレットと `[keybindings]` から起動する。既定キーは持たない。
     IDM_WINDOW_CENTER;
+
+    /// 選択項目を指すリンク（シンボリックリンク / ハードリンク / ジャンクション）を作る
+    /// （#1342）。宛先はコピーと同じく反対ペイン（1 ペインなら自分）を初期値にした入力
+    /// ダイアログで訊き、そこで種類（シンボリック／ハード or ジャンクション）と相対パスかを
+    /// 選ぶ。ショートカット（[`IDM_FILE_CREATE_SHORTCUT`]）が「カレント直下に `.lnk`」なのと
+    /// 違い、こちらは出所と同じ名前で置くので宛先を訊かないと必ず衝突する。出所・宛先とも
+    /// ローカル FS 限定。既定キーは持たない。
+    IDM_FILE_CREATE_LINK;
 }
 
 /// 「新規作成」テンプレート（#884）に貸し出すコマンド id 帯の先頭。
@@ -928,6 +936,7 @@ const MENUBAR: &[MenuSection] = &[
             MenuNode::Item(IDM_FILE_NEW_WINDOW),
             MenuNode::Separator,
             MenuNode::Item(IDM_FILE_CREATE_SHORTCUT),
+            MenuNode::Item(IDM_FILE_CREATE_LINK),
             MenuNode::Separator,
             MenuNode::Item(IDM_FILE_EXIT),
         ],

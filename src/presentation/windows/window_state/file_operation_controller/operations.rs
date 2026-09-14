@@ -33,7 +33,7 @@ use crate::presentation::windows::window_state::state::{
 };
 use crate::presentation::windows::window_state::tree_controller::TreeController;
 use crate::presentation::windows::window_state::undo_controller::{
-    CreateKind, JobHistoryContext, OperationRecord, PendingCreateFile, UndoController,
+    CreateKind, JobHistoryContext, OperationRecord, PendingCreateFile, PendingLink, UndoController,
 };
 use crate::presentation::windows::window_state::{
     NavigationController, RolesController, StatusUiController, TagController,
@@ -3765,6 +3765,234 @@ impl FileOperationController {
         // リンク先は消えていないため）。作成物へ移す仕掛け（`select_after_op`）は入れない
         // ——「コピー元は選択されたまま」で Explorer とも揃う。
         Self::submit_shortcuts(state, items, dest_fs);
+    }
+
+    /// リンク（シンボリックリンク / ハードリンク / ジャンクション）作成の入口（#1342）。
+    ///
+    /// コピー（[`Self::handle_transfer_paths`]）の変種として組む——対象は同じ選択の取り方
+    /// （`..` の除外は `Pane::get_selected_file_items` の 1 か所）、宛先の初期値は反対ペイン
+    /// （1 ペインなら自分）。違いは 2 つ:
+    ///
+    /// - **宛先入力ダイアログを常に出す**。種類（シンボリック／ハード or ジャンクション）と
+    ///   相対パスかを訊く必要があるので、`ask_transfer_destination` には従わない。
+    /// - **出所はローカルの実体だけ**。リンクは OS のパスを指す仕組みなので、クラウド／書庫／
+    ///   疑似 FS の項目を出所にはできない。ここで弾いてトーストで返す——ダイアログを開いてから
+    ///   断るより、押した直後に理由が分かるほうがよい。宛先側のローカル判定は入力を受けてから
+    ///   （[`Self::open_create_links`]）。
+    ///
+    /// ショートカット（[`Self::handle_create_shortcuts`], #882）と別の入口なのは、あちらが
+    /// 「カレント直下に `.lnk`、名前は自動一意化」で宛先を訊かないため。リンクは出所と同じ
+    /// 名前で置くので、カレントに作ると必ず衝突する。
+    pub fn handle_create_links(state: &mut WindowState, window: HWND) {
+        use crate::presentation::components::toast_notification::ToastOptions;
+
+        let active_index = state.ui.pane_manager.active_pane_index();
+        // 選択が空なら黙って戻る（`..` にカーソルがあるだけの常態を警告にしない, #1274）。
+        if Self::selection_operation_items(state).is_empty() {
+            LayoutController::restore_focus(state);
+            return;
+        }
+        // ルートはリンク先にできる（ドライブへのジャンクションは Explorer でも作れる）が、
+        // 名前を持たないので「出所と同じ名前で置く」が成立しない。転送と同じ門番で断る。
+        if Self::selection_contains_root(state) {
+            crate::presentation::error_notification::ErrorPresenter::post_message(
+                window,
+                &crate::fl!("error-title-default"),
+                &crate::fl!("error-root-not-transferable"),
+            );
+            LayoutController::restore_focus(state);
+            return;
+        }
+        let Some(sources) = Self::selection_transfer_sources(state, TransferPlacement::Flat) else {
+            crate::presentation::error_notification::ErrorPresenter::post_message(
+                window,
+                &crate::fl!("error-title-default"),
+                &crate::fl!("error-source-fs-unavailable"),
+            );
+            LayoutController::restore_focus(state);
+            return;
+        };
+        // 出所が全件ローカルの実体パスであること。判定はアプリのローカル FS との同一性
+        // （委譲する検索 FS も通る）と絶対パスの形の両方で見る——`is_absolute()` だけでは
+        // 疑似ルートの `Physical` を通し、FS の同一性だけではごみ箱のシェルパスを通す。
+        let all_local = sources.iter().all(|src| {
+            src.path.is_absolute()
+                && is_same_filesystem(src.fs.as_ref(), state.services.file_system.as_ref())
+        });
+        if !all_local {
+            if let Some(toast) = &mut state.ui.toast_manager {
+                toast.show(ToastOptions::warning(crate::fl!("toast-link-local-only")));
+            }
+            LayoutController::restore_focus(state);
+            return;
+        }
+
+        let dual = state.ui.pane_manager.panes.len() > 1;
+        let target_index = if !dual {
+            active_index
+        } else if active_index == 0 {
+            1
+        } else {
+            0
+        };
+        // 初期値は押した時点で確定させる（投函から配送までに別のキーが先に処理されうる。
+        // 理由は `handle_transfer_paths` の投函箇所と同じ）。
+        let initial = state.ui.pane_manager.panes[target_index]
+            .get_current_path()
+            .to_input_default();
+        // **投函して開く**（#1942）——ここは `&mut WindowState` を握った文脈。
+        Self::post_modal(
+            window,
+            ModalDialogKind::CreateLinks {
+                dest_pane_index: target_index,
+                initial,
+                sources,
+            },
+        );
+    }
+
+    /// リンク作成の宛先を尋ねて投入する（[`ModalDialogKind::CreateLinks`] の配送先, #1342）。
+    ///
+    /// 借用は 3 区間（[`Self::open_transfer_destination`] と同じ形）。門番の大半は
+    /// [`Self::handle_create_links`] で済んでいて、ここで残っているのは**宛先**の判定だけ——
+    /// 合成ビューでないこと、宛先 FS がリンクを作れること（`supports_link_creation`）、出所と
+    /// 同じ FS であること。外れていれば入口と同じ「ローカル限定」のトーストで返す。
+    ///
+    /// 衝突の方針（無人モード・許容差）は転送と同じ [`TransferPolicy`](super::TransferPolicy)
+    /// を 1 回だけ解いて渡す。ダイアログに衝突時コンボは出していない（種類の 2 行で足りる）
+    /// ので、設定の値がそのまま効く。
+    ///
+    /// # Safety
+    ///
+    /// UI スレッドから呼ぶこと。`window` はメインウィンドウであること。
+    pub(crate) unsafe fn open_create_links(
+        window: HWND,
+        dest_pane_index: usize,
+        initial: String,
+        sources: Vec<TransferSource>,
+    ) {
+        use crate::presentation::components::toast_notification::ToastOptions;
+
+        // --- 1. 開く前 ---
+        let Some(state) = (unsafe { popup_host::state_of(window) }) else {
+            return;
+        };
+        if state.ui.pane_manager.panes.get(dest_pane_index).is_none() {
+            log::warn!(
+                "宛先ペイン {} は投函後に無くなったのでリンク作成の宛先入力を開かない",
+                dest_pane_index
+            );
+            LayoutController::restore_focus(state);
+            return;
+        }
+        let ctx = OperationContext::from_state(state);
+        let title = crate::fl!("cmd-create-link");
+        let dialog_service = ctx.dialog_service.clone();
+        let policy = super::transfer_policy(state);
+
+        // --- 2. モーダル中: 借用ゼロ ---
+        let answer = dialog_service
+            .show_create_link_dialog(
+                window,
+                &title,
+                &initial,
+                crate::domain::link::LinkMode::Symbolic { relative: false },
+                ctx.history,
+                ctx.font,
+                ctx.history_manager,
+                ctx.registered_folder_manager,
+            )
+            .unwrap_or_else(|e| {
+                log::error!("show_create_link_dialog failed: {}", e);
+                None
+            });
+
+        // --- 3. 閉じた後 ---
+        let Some(state) = (unsafe { popup_host::state_of(window) }) else {
+            return;
+        };
+        let Some(crate::presentation::dialogs::file_operation_dialog::CreateLinkChoice {
+            dest: dest_path_str,
+            mode,
+        }) = answer
+        else {
+            LayoutController::restore_focus(state);
+            return;
+        };
+        let vp = VirtualPath::from_string(&dest_path_str);
+        // 実体を持たない合成ビュー（検索 #482 / タグ集約 #1318）は宛先にできない。
+        if vp.is_synthetic_view() {
+            crate::presentation::error_notification::ErrorPresenter::post_message(
+                window,
+                &crate::fl!("error-title-default"),
+                &crate::fl!("error-transfer-into-view"),
+            );
+            LayoutController::restore_focus(state);
+            return;
+        }
+        let Some(dest_pane) = state.ui.pane_manager.panes.get_mut(dest_pane_index) else {
+            log::warn!(
+                "宛先ペイン {} は宛先入力の間に無くなったのでリンク作成を投入しない",
+                dest_pane_index
+            );
+            LayoutController::restore_focus(state);
+            return;
+        };
+        let dest_fs = match dest_pane.active_tab_mut().navigator.resolve_fs(&vp) {
+            Ok(fs) => fs,
+            Err(e) => {
+                log::error!("Failed to resolve link destination filesystem: {}", e);
+                crate::presentation::error_notification::ErrorPresenter::post_message(
+                    window,
+                    &crate::fl!("error-title-default"),
+                    &crate::fl!("error-source-fs-unavailable"),
+                );
+                LayoutController::restore_focus(state);
+                return;
+            }
+        };
+        // 宛先がリンクを作れる FS で、出所と同じ FS であること（ハードリンクは同一ボリューム、
+        // シンボリック / ジャンクションも OS のパスどうしでしか結べない）。
+        let dest_ok = dest_fs
+            .as_writable()
+            .is_some_and(|w| w.supports_link_creation())
+            && sources
+                .iter()
+                .all(|src| is_same_filesystem(src.fs.as_ref(), dest_fs.as_ref()));
+        if !dest_ok {
+            if let Some(toast) = &mut state.ui.toast_manager {
+                toast.show(ToastOptions::warning(crate::fl!("toast-link-local-only")));
+            }
+            LayoutController::restore_focus(state);
+            return;
+        }
+        let dest_dir = vp.fs_boundary_path();
+        let names: Vec<String> = sources.iter().map(|s| s.name.clone()).collect();
+        state.ui.current_op_label = Some(
+            OpLabel::new(crate::fl!("progress-operation-link"))
+                .with_target(summarize_targets(&names, Some(&dest_path_str))),
+        );
+        // Undo レコードは完了通知の実績（作れたリンクの実パス）で確定する（`ForwardLink`）。
+        let pending = PendingLink {
+            fs: dest_fs.clone(),
+            dest_dir: dest_dir.clone(),
+            mode,
+        };
+        Self::with_job_manager_history(
+            state,
+            Some(JobHistoryContext::ForwardLink(pending)),
+            |jm| {
+                jm.request_create_links(
+                    sources,
+                    dest_dir,
+                    dest_fs,
+                    mode,
+                    policy.unattended,
+                    policy.timestamp_tolerance,
+                )
+            },
+        );
+        LayoutController::restore_focus(state);
     }
 
     /// 宛先ディレクトリ内で衝突しないショートカット `.lnk` のフルパスを決める。基底は Explorer 準拠で
