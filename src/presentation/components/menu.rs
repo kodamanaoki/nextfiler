@@ -925,6 +925,8 @@ const MENUBAR: &[MenuSection] = &[
     MenuSection {
         title_key: "menu-file",
         items: &[
+            MenuNode::Item(IDM_FILE_NEW_WINDOW),
+            MenuNode::Separator,
             MenuNode::Item(IDM_FILE_CREATE_SHORTCUT),
             MenuNode::Separator,
             MenuNode::Item(IDM_FILE_EXIT),

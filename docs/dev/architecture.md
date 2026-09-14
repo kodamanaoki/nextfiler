@@ -249,6 +249,9 @@ src/
 │   │   ├── navigation.rs / search.rs / tab_ops.rs # 系統別のキー処理
 │   ├── windows/                   # ウィンドウ管理
 │   │   ├── main_window.rs         # メインウィンドウ本体
+│   │   ├── shared_services.rs     # プロセス単位の共有サービス群（#798）
+│   │   ├── window_registry.rs     # 開いている窓の台帳（#798）
+│   │   ├── ui_thread.rs           # OLE/GDI+ 初期化とメッセージループ（#798）
 │   │   ├── main_window/           # app_message / app_messages / input / layout / lifecycle
 │   │   ├── main_window_actions.rs / main_window_initializer.rs / main_window_layout.rs
 │   │   ├── pane_layout.rs         # ペインレイアウト（+ single / dual）
@@ -509,7 +512,10 @@ FS はサポートする能力だけを実装し、`FileSystem` 側のアクセ�
 #### windows/
 | モジュール                   | 責務                                                     |
 | ---------------------------- | -------------------------------------------------------- |
-| `main_window.rs`             | メインウィンドウのメッセージループとイベントハンドリング |
+| `main_window.rs`             | メインウィンドウ 1 枚の生成とウィンドウプロシージャ       |
+| `shared_services.rs`         | プロセス単位の共有サービス群。全窓が同じ `Arc` を持つ（#798） |
+| `window_registry.rs`         | 開いている窓の台帳。IPC の宛先・設定変更の全窓投函・最後の窓での終了判定（#798） |
+| `ui_thread.rs`               | OLE/GDI+ の初期化とメッセージループ。スレッドの物なので窓から分離（#798） |
 | `main_window_initializer.rs` | ウィンドウとコンポーネントの初期化                       |
 | `main_window_layout.rs`      | ウィンドウサイズ変更時のレイアウト計算                   |
 | `main_window_actions.rs`     | ファイル操作・ナビゲーションなどのアクション実行         |

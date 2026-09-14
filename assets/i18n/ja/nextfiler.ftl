@@ -98,6 +98,7 @@ toast-pane-sync-needs-dual = ペインの同期には 2 ペイン表示が必要
 toast-pane-swap-needs-dual = ペインの交換には 2 ペイン表示が必要です
 toast-compare-needs-dual = フォルダー比較には 2 ペイン表示が必要です
 toast-compare-marked = 差分 {$count} 件をマークしました
+menu-file-new-window = 新しいウィンドウ(&N)
 menu-file-exit = 終了(&X)
 menu-file-open = 開く(&O)
 menu-open-in-new-tab = 新しいタブで開く(&N)
@@ -289,6 +290,7 @@ confirm-duplicate = { $count } 件を複製します。よろしいですか？
 # コマンドパレット（#42）のコマンド表示名
 cmd-file-open = 開く
 cmd-file-properties = 属性の変更
+cmd-file-new-window = 新しいウィンドウ
 cmd-file-exit = 終了
 cmd-edit-copy = コピー
 cmd-edit-move = 移動
