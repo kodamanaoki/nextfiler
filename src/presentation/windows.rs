@@ -9,4 +9,6 @@ pub mod main_window_layout;
 pub mod pane_layout;
 pub mod shared_services;
 pub mod treeview_notify_handler;
+pub mod ui_thread;
+pub mod window_registry;
 pub mod window_state;

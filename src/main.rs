@@ -426,10 +426,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
     ));
 
-    let mut window = MainWindow::new(
+    // UI スレッドの初期化（OLE / GDI+）。窓より長く生かす——`Drop` が全窓の後に走るよう、
+    // 窓のハンドルより前に宣言する（#798）。
+    let _ui_thread = nextfiler::presentation::windows::ui_thread::init();
+
+    let window = MainWindow::new(
         infrastructure::i18n::APP_NAME,
         shared,
         nextfiler::presentation::windows::window_state::WindowOpen::Startup,
+        nextfiler::presentation::windows::main_window::Placement::FromConfig,
     )?;
 
     // IPC 受信スレッドを起動する（背景）。受信コマンドは AppMessage 経由で UI スレッドへ渡す。
@@ -485,7 +490,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         post_app_message(window.handle, AppMessage::IpcCommand(startup_command));
     }
 
-    window.run()?;
+    nextfiler::presentation::windows::ui_thread::run_message_loop();
 
     Ok(())
 }

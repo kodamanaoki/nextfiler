@@ -279,6 +279,42 @@ pub fn ensure_window_reachable(hwnd: HWND) {
     move_and_center(hwnd, &target, &monitors.primary);
 }
 
+/// カスケードのずらし幅（px）。Explorer / Files の新規窓と同程度。
+pub const CASCADE_OFFSET_PX: i32 = 40;
+
+/// `source` の**通常時の矩形**を右下へ [`CASCADE_OFFSET_PX`] ずらした矩形を返す（#798）。
+///
+/// 純粋関数。画面内へ収める判断は含めない——建てた後に [`ensure_window_reachable`] が
+/// 見る（元の窓がモニターの端にあっても、新しい窓が消えるのはそれで防げる）。
+pub fn cascaded(source: &RECT) -> RECT {
+    RECT {
+        left: source.left + CASCADE_OFFSET_PX,
+        top: source.top + CASCADE_OFFSET_PX,
+        right: source.right + CASCADE_OFFSET_PX,
+        bottom: source.bottom + CASCADE_OFFSET_PX,
+    }
+}
+
+/// 新しい窓を `source` からカスケードで置くときの `(x, y, width, height)`（スクリーン座標）。
+///
+/// `source` が最大化中なら復元時の矩形（`rcNormalPosition` はワークスペース座標だが、
+/// ずらし幅の基準にする分には差し支えない）を、取れなければ `GetWindowRect` を使う。
+/// どちらも取れない（壊れた窓など）なら `CW_USEDEFAULT`。
+pub fn cascade_from(source: HWND) -> (i32, i32, i32, i32) {
+    use windows::Win32::UI::WindowsAndMessaging::CW_USEDEFAULT;
+    let base = match window_placement(source) {
+        Some(p) if p.showCmd == SW_SHOWMAXIMIZED.0 as u32 => Some(p.rcNormalPosition),
+        _ => window_rect(source),
+    };
+    match base {
+        Some(rect) => {
+            let r = cascaded(&rect);
+            (r.left, r.top, width_of(&r), height_of(&r))
+        }
+        None => (CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT),
+    }
+}
+
 /// 主モニターの作業領域中央へ移動する（`center-window` コマンド）。
 ///
 /// 最大化・最小化中は先に復元する。「中央へ」と言われて最大化のままでは何も起きないため。

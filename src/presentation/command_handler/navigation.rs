@@ -13,9 +13,21 @@ dispatch_commands! {
     /// 終了・ナビゲーション・タブ操作。
     NavigationHandler(window, state, id_val);
 
+    // 「終了」はプロセスを終える＝**全窓**を閉じる（#798）。この窓だけを閉じるのは
+    // Esc の確認・×・Alt+F4 の側。台帳に載っている窓へ `WM_CLOSE` を**投函**する——
+    // ここは `&mut WindowState` を握っている最中で、`DestroyWindow` を同期で呼ぶと
+    // `WM_DESTROY` がこの状態を `Box::from_raw` で落とす（他の窓へも同じ形で届く）。
+    // 台帳が空（テスト）なら何もしない。
     menu::IDM_FILE_EXIT => {
-        unsafe {
-            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(window);
+        for hwnd in crate::presentation::windows::window_registry::all() {
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                    Some(hwnd),
+                    windows::Win32::UI::WindowsAndMessaging::WM_CLOSE,
+                    windows::Win32::Foundation::WPARAM(0),
+                    windows::Win32::Foundation::LPARAM(0),
+                );
+            }
         }
     }
 

@@ -36,13 +36,20 @@ pub unsafe fn handle(
             if !createstruct.is_null() {
                 let state = unsafe { (*createstruct).lpCreateParams as *mut WindowState };
                 unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, state as isize) };
+                // 台帳（#798）へ載せる。`WM_ACTIVATE` は `CreateWindowExW` の中で先に届くことが
+                // あるので、`touch` が空振りしないよう最初のメッセージで登録する。
+                crate::presentation::windows::window_registry::register(hwnd);
             }
             None // Continue processing
         }
         WM_ACTIVATE => {
             let active = (wparam.0 & 0xFFFF) as u32;
-            if (active == WA_ACTIVE || active == WA_CLICKACTIVE) && !state_ptr.is_null() {
-                unsafe { LayoutController::restore_active_pane_focus(&*state_ptr) };
+            if active == WA_ACTIVE || active == WA_CLICKACTIVE {
+                // IPC の宛先は「最後にアクティブだった窓」（#798）。
+                crate::presentation::windows::window_registry::touch(hwnd);
+                if !state_ptr.is_null() {
+                    unsafe { LayoutController::restore_active_pane_focus(&*state_ptr) };
+                }
             }
             Some(LRESULT(0))
         }
@@ -469,5 +476,10 @@ unsafe fn handle_wm_destroy(window: HWND, state_ptr: *mut WindowState) {
         let _ = unsafe { Box::from_raw(state_ptr) };
         unsafe { SetWindowLongPtrW(window, GWLP_USERDATA, 0) };
     }
-    unsafe { PostQuitMessage(0) };
+    // プロセスを終えるのは最後の窓が壊れたときだけ（#798）。他の窓が残っていれば
+    // メッセージループはそのまま回る。台帳に載っていない窓（`WM_NCCREATE` を通らずに
+    // 失敗した窓）でも残数 0 なら終える——1 枚目が建たなかった起動を回さないため。
+    if crate::presentation::windows::window_registry::unregister(window) == 0 {
+        unsafe { PostQuitMessage(0) };
+    }
 }
