@@ -378,8 +378,10 @@ fn write_tar_into<W: Write>(w: W, srcs: &[PathBuf], ctx: &WriteContext<'_>) -> R
 /// **本文の長さがヘッダーの size と食い違ったら失敗にする。** tar はヘッダーに size を先に
 /// 書き、`append_data` は読み口を EOF まで写すだけなので、書き出し中にファイルが伸縮すると
 /// 次のエントリ境界がずれた書庫が無言で出来上がる（zip は data descriptor、7z は書いた長さで
-/// 確定するので自己整合する。tar 系だけの弱点）。読み口の再開（`ArchiveSource` の reopen+seek）
-/// が置き換え後のファイルに当たったときも同じ形になるので、同一性を揃えるだけでは塞ぎ切れない。
+/// 確定するので自己整合する。tar 系だけの弱点）。この関門は**長さしか見ない**ので、読み口の
+/// 再開（`ArchiveSource` の reopen+seek）が**同じ長さの**別ファイルに当たった形は通してしまう。
+/// そちらは `ArchiveSource` 自身が開き直した先の同一性を初回と照合して中断する（#2102）——
+/// 「長さが変わった」はここ、「同じ長さで中身が変わった」は読み口、の分担。
 fn write_tar_with<W, S, F>(
     w: W,
     srcs: &[PathBuf],
@@ -2012,6 +2014,68 @@ mod tests {
         entry.read_to_end(&mut content).unwrap();
         assert_eq!(content, payload, "再開後の本文が欠けるか重複している");
         assert!(entries.next().is_none());
+    }
+
+    /// **tar 書き出し中の再開が同じ長さの別ファイルに当たったら、`Ok` にしない**
+    /// （#2102 / PR#2101 レビュー P2）。途中で 59 が起き、再試行までにパスが同長・別内容の
+    /// B へ置き換わる形。長さの関門（`take` の残量＋先読み）は `short_by == 0` かつ EOF で
+    /// 通してしまい、読み口の同一性照合が無ければ A の prefix + B の suffix を本文に持つ
+    /// 有効そうな tar が `Ok` で出来上がる。
+    #[test]
+    fn tar_refuses_to_resume_onto_a_same_length_replacement() {
+        use crate::infrastructure::local_filesystem::archive_source::testing::Script;
+        use std::time::Duration;
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("big.bin");
+        let payload: Vec<u8> = (0..70_000u32).map(|i| (i % 251) as u8).collect();
+        let replacement: Vec<u8> = payload.iter().map(|b| !b).collect();
+        fs::write(&file_path, &payload).unwrap();
+
+        let replacers = std::cell::RefCell::new(Vec::new());
+        let ctx = WriteContext {
+            total_files: 1,
+            progress_callback: None,
+            cancellation_token: None,
+        };
+        let result = write_tar_with(Vec::new(), std::slice::from_ref(&file_path), &ctx, |path| {
+            let script = Script::new(fs::read(path)?);
+            script.schedule_read_failure(10_000, 59);
+            let replacer = script.replacer();
+            let source = ArchiveSource::with_opener(script, Duration::ZERO, None)?;
+            // 開いた後・再試行の前に、パスの中身を同じ長さの別ファイルへ置き換える。
+            replacer.replace(replacement.clone());
+            replacers.borrow_mut().push(replacer);
+            Ok((fs::metadata(path)?, source))
+        });
+
+        assert_eq!(
+            replacers.borrow().len(),
+            1,
+            "圧縮元は 1 ファイルぶんだけ開く"
+        );
+        match result {
+            Err(AppError::Io(e)) => {
+                assert!(
+                    e.to_string().contains("source replaced during retry"),
+                    "読み口の同一性不一致でなく別の失敗: {e}"
+                );
+            }
+            Err(other) => panic!("AppError::Io ではなく {other:?}"),
+            Ok(bytes) => {
+                // 何が出来上がったかを添える——prefix+suffix が混ざった本文なら照合が抜けている。
+                let mut archive = tar::Archive::new(&bytes[..]);
+                let mut entry = archive.entries().unwrap().next().unwrap().unwrap();
+                let mut content = Vec::new();
+                entry.read_to_end(&mut content).unwrap();
+                panic!(
+                    "同長の別ファイルへの再開が Ok で書けてしまった（本文 {} バイト・A と一致 {}・B と一致 {}）",
+                    content.len(),
+                    content == payload,
+                    content == replacement,
+                );
+            }
+        }
     }
 
     /// **ヘッダーの size と本文の長さが食い違う圧縮元は、壊れた書庫を `Ok` で返さず失敗にする**

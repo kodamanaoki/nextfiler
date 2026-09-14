@@ -18,11 +18,21 @@
 //! [`ArchiveSource`] はこの2点を1つの読み口へ集約する。失敗の出所は [`SourceFailure`] で
 //! 呼び出し側へ持ち帰り、一過性のネットワークエラーは [`is_transient_network_error`] が
 //! 判定して自動的に開き直して再開する。
+//!
+//! **開き直した先が同じファイルであることは、パスではなく同一性で確かめる**（#2102）。
+//! 開き直しはパスで `open` するので、途中まで A を読んだ後の再試行までに（同期ソフトや
+//! temp+rename の保存で）パスが**同じ長さの** B へ原子的に置き換えられると、A の prefix と
+//! B の suffix が申告どおりの長さで続きとして流れる。長さの関門（tar の書き出し）も zip の
+//! CRC も無い経路（tar の展開・単体圧縮の閲覧）ではそれが `Ok` のまま出ていく。初回ハンドルの
+//! [`FileIdentity`]（ボリューム serial + file index）を保持し、開き直したハンドルの同一性が
+//! 違えば一過性扱いをやめて中断する（[`SourceIdentity`]）。
 
+use super::win32_error_codes;
 use crate::domain::error::AppError;
 use std::cell::RefCell;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
+use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -31,8 +41,9 @@ use std::time::Duration;
 use windows::Win32::Foundation::{
     ERROR_BAD_NETPATH, ERROR_DEV_NOT_EXIST, ERROR_HOST_UNREACHABLE, ERROR_NETNAME_DELETED,
     ERROR_NETWORK_BUSY, ERROR_NETWORK_UNREACHABLE, ERROR_NO_NETWORK, ERROR_REM_NOT_LIST,
-    ERROR_SEM_TIMEOUT, ERROR_UNEXP_NET_ERR,
+    ERROR_SEM_TIMEOUT, ERROR_UNEXP_NET_ERR, HANDLE,
 };
+use windows::Win32::Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle};
 
 /// 読み口自身（復号器ではなく）が最後に返した失敗。
 ///
@@ -96,10 +107,56 @@ pub fn io_or_recorded<T>(
     result.map_err(|error| failure_or_io(source, error, |error| error))
 }
 
+/// 開いたハンドルが指すファイルの同一性（#2102）。
+///
+/// Windows は `GetFileInformationByHandle` の `dwVolumeSerialNumber` + `nFileIndexHigh/Low`。
+/// パスの同一性ではなく**ファイルオブジェクトの同一性**なので、rename で退かして同名で
+/// 書いた別ファイルは別の値になり、退かした先の元ファイルは同じ値のままになる。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct FileIdentity {
+    volume_serial: u32,
+    file_index: u64,
+}
+
+impl FileIdentity {
+    /// **開いているハンドル自身**から採る。パスから開き直さない。
+    ///
+    /// 全ゼロは「この FS は同一性を出さない」（一部のリダイレクタ）とみて `None` に倒す——
+    /// 常に等しい値で照合しても意味が無く、呼び出し側が「照合しない」を選べるようにする。
+    pub fn of(file: &File) -> io::Result<Option<Self>> {
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: `file` が生きている間、その raw handle は有効な開いたファイルハンドル。
+        // `info` は書き込み先として十分な大きさの初期化済み構造体。
+        unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }.map_err(
+            |e| match win32_error_codes::win32_code(&e) {
+                Some(code) => io::Error::from_raw_os_error(code as i32),
+                None => e.into(),
+            },
+        )?;
+        let identity = Self {
+            volume_serial: info.dwVolumeSerialNumber,
+            file_index: ((info.nFileIndexHigh as u64) << 32) | info.nFileIndexLow as u64,
+        };
+        Ok((identity.volume_serial != 0 || identity.file_index != 0).then_some(identity))
+    }
+}
+
+/// 読み口が「今どのファイルを指しているか」を答える手。[`ArchiveSource`] が開き直しの後に
+/// 初回と照合する。`Ok(None)` は「同一性が取れない」で、照合は行われない。
+pub trait SourceIdentity {
+    fn identity(&self) -> io::Result<Option<FileIdentity>>;
+}
+
+impl SourceIdentity for File {
+    fn identity(&self) -> io::Result<Option<FileIdentity>> {
+        FileIdentity::of(self)
+    }
+}
+
 /// 読み口を開き直す手段。本番は [`FileOpener`]（`File::open`）。テストは失敗を差し込む
 /// mock を返す。
 pub trait SourceOpener {
-    type Source: Read + Seek;
+    type Source: Read + Seek + SourceIdentity;
     fn open(&mut self) -> io::Result<Self::Source>;
 }
 
@@ -128,6 +185,9 @@ pub struct ArchiveSource<'a, O: SourceOpener = FileOpener> {
     pause: Duration,
     cancellation_token: Option<&'a AtomicBool>,
     failure: SourceFailure,
+    /// 初回に開いたハンドルの同一性（#2102）。開き直したハンドルをこれと照合する。
+    /// `None` は「この読み口では同一性が取れない」で、照合しない（現状維持）。
+    identity: Option<FileIdentity>,
 }
 
 impl<'a> ArchiveSource<'a, FileOpener> {
@@ -162,6 +222,17 @@ impl<'a, O: SourceOpener> ArchiveSource<'a, O> {
         cancellation_token: Option<&'a AtomicBool>,
     ) -> io::Result<Self> {
         let inner = opener.open()?;
+        // 同一性が取れないのは開けないのとは別で、読み口としては使える。照合を諦めるだけ
+        // （開き直しが別ファイルに当たる形は今までどおり捕まらない）にして、その事実は残す。
+        let identity = match inner.identity() {
+            Ok(identity) => identity,
+            Err(e) => {
+                log::warn!(
+                    "書庫の読み口の同一性が取れませんでした。開き直し先の照合は行いません: {e}"
+                );
+                None
+            }
+        };
         Ok(Self {
             opener,
             inner,
@@ -169,6 +240,7 @@ impl<'a, O: SourceOpener> ArchiveSource<'a, O> {
             pause,
             cancellation_token,
             failure: SourceFailure::new(),
+            identity,
         })
     }
 
@@ -237,8 +309,27 @@ impl<'a, O: SourceOpener> ArchiveSource<'a, O> {
         }
     }
 
+    /// 開き直して `pos` へ戻す。**開き直した先が初回と同じファイルでなければ中断する**（#2102）。
+    ///
+    /// パスで開き直すので、再試行までにパスが別ファイルへ原子的に置き換えられていると、
+    /// `seek` は成功し、そこからの `read` は**エラーも出さずに別ファイルの続き**を流す。
+    /// 同じ長さなら長さの関門も通る。同一性の不一致は `raw_os_error` を持たない失敗で返す——
+    /// [`recover`](Self::recover) はそれを「一過性でない」と読んで再試行せず、読み口の失敗として
+    /// 記録する（復号器側の「書庫が壊れている」に化けない）。
     fn reopen_and_seek(&mut self) -> io::Result<()> {
-        self.inner = self.opener.open()?;
+        let reopened = self.opener.open()?;
+        if let Some(expected) = self.identity {
+            // 取れなかった（`Err`）のは開き直しの失敗と同じ扱い——一過性ならもう一度開き直す。
+            // `Ok(None)` は初回で取れたものが取れなくなった形で、同じファイルとは言えないので
+            // 不一致と同じく中断する。
+            let actual = reopened.identity()?;
+            if actual != Some(expected) {
+                return Err(io::Error::other(format!(
+                    "source replaced during retry: reopened a different file (expected {expected:?}, got {actual:?})"
+                )));
+            }
+        }
+        self.inner = reopened;
         self.inner.seek(SeekFrom::Start(self.pos))?;
         Ok(())
     }
@@ -301,7 +392,12 @@ pub(crate) mod testing {
     }
 
     pub(crate) struct Script {
-        data: Arc<Vec<u8>>,
+        /// 「パスの今の中身」。[`SourceReplacer::replace`] で丸ごと差し替わる。開いた
+        /// `MockSource` は開いた時点の `Arc` を持ち続ける（開いたハンドルは置き換えの影響を
+        /// 受けない、という実ファイルと同じ形）。
+        data: Rc<RefCell<Arc<Vec<u8>>>>,
+        /// 「パスの今のファイル」の同一性。差し替えのたびに進む。
+        identity: Rc<Cell<u64>>,
         failures: Rc<RefCell<VecDeque<ScheduledFailure>>>,
         /// 呼び出し回数で予定した失敗（[`FailureScheduler::schedule_read_failure_on_call`]）。
         call_failures: Rc<RefCell<VecDeque<(usize, i32)>>>,
@@ -315,7 +411,8 @@ pub(crate) mod testing {
     impl Script {
         pub(crate) fn new(data: Vec<u8>) -> Self {
             Self {
-                data: Arc::new(data),
+                data: Rc::new(RefCell::new(Arc::new(data))),
+                identity: Rc::new(Cell::new(1)),
                 failures: Rc::new(RefCell::new(VecDeque::new())),
                 call_failures: Rc::new(RefCell::new(VecDeque::new())),
                 opens: Rc::new(Cell::new(0)),
@@ -339,6 +436,31 @@ pub(crate) mod testing {
                 failures: self.failures.clone(),
                 call_failures: self.call_failures.clone(),
             }
+        }
+
+        /// 「パスの中身を別ファイルへ原子的に置き換える」手（#2102）。`Script` を
+        /// `ArchiveSource` へ渡した**後**から使う——次の `open` から新しい中身と新しい同一性が
+        /// 返り、既に開いている `MockSource` は旧ファイルのまま。
+        pub(crate) fn replacer(&self) -> SourceReplacer {
+            SourceReplacer {
+                data: self.data.clone(),
+                identity: self.identity.clone(),
+            }
+        }
+    }
+
+    /// [`Script::replacer`] が返す、「パスの今のファイル」への複製ハンドル。
+    #[derive(Clone)]
+    pub(crate) struct SourceReplacer {
+        data: Rc<RefCell<Arc<Vec<u8>>>>,
+        identity: Rc<Cell<u64>>,
+    }
+
+    impl SourceReplacer {
+        /// 中身を `data` に差し替え、同一性を進める（temp+rename の保存と同じ形）。
+        pub(crate) fn replace(&self, data: Vec<u8>) {
+            *self.data.borrow_mut() = Arc::new(data);
+            self.identity.set(self.identity.get() + 1);
         }
     }
 
@@ -376,10 +498,21 @@ pub(crate) mod testing {
 
     pub(crate) struct MockSource {
         data: Arc<Vec<u8>>,
+        /// 開いた時点の [`Script::identity`]。
+        identity: u64,
         pos: u64,
         failures: Rc<RefCell<VecDeque<ScheduledFailure>>>,
         call_failures: Rc<RefCell<VecDeque<(usize, i32)>>>,
         reads: Rc<Cell<usize>>,
+    }
+
+    impl SourceIdentity for MockSource {
+        fn identity(&self) -> io::Result<Option<FileIdentity>> {
+            Ok(Some(FileIdentity {
+                volume_serial: 0,
+                file_index: self.identity,
+            }))
+        }
     }
 
     impl MockSource {
@@ -450,7 +583,8 @@ pub(crate) mod testing {
                 return Err(io::Error::from_raw_os_error(ERROR_UNEXP_NET_ERR.0 as i32));
             }
             Ok(MockSource {
-                data: self.data.clone(),
+                data: self.data.borrow().clone(),
+                identity: self.identity.get(),
                 pos: 0,
                 failures: self.failures.clone(),
                 call_failures: self.call_failures.clone(),
@@ -673,6 +807,106 @@ mod tests {
         // 初回 + 落ちた開き直し 3 回。
         assert_eq!(opens.get(), 4);
         assert!(source.failure().take().is_some());
+    }
+
+    /// **開き直した先が別ファイルなら、再開せずに中断する**（#2102 / PR#2101 レビュー P2）。
+    /// 途中まで A を読んだ後に 59 が起き、再試行までにパスが**同じ長さの** B へ置き換わる形。
+    /// 照合が無ければ B を開いて同じ位置へ seek し、A の prefix + B の suffix が申告どおりの
+    /// 長さで `Ok` のまま流れる。バイト列でなく**失敗すること**で固定する。
+    #[test]
+    fn a_reopen_onto_a_different_file_is_refused_instead_of_resumed() {
+        let original = pseudo_random_bytes(100 * 1024);
+        let replacement: Vec<u8> = original.iter().map(|b| !b).collect();
+        assert_eq!(
+            original.len(),
+            replacement.len(),
+            "同じ長さで差し替える前提"
+        );
+        let script = Script::new(original.clone());
+        script.schedule_read_failure(24 * 1024, ERROR_UNEXP_NET_ERR.0 as i32);
+        let opens = script.opens.clone();
+        let replacer = script.replacer();
+
+        let mut source =
+            ArchiveSource::with_opener(script, Duration::ZERO, None).expect("open は成功する");
+        // 開いた後・再試行の前に、パスの中身を別ファイルへ置き換える。
+        replacer.replace(replacement);
+
+        let mut out = Vec::with_capacity(original.len());
+        let mut buf = [0u8; 8 * 1024];
+        let err = loop {
+            match source.read(&mut buf) {
+                Ok(0) => panic!("別ファイルへの再開が Ok のまま読み切れてしまった"),
+                Ok(n) => out.extend_from_slice(&buf[..n]),
+                Err(e) => break e,
+            }
+        };
+
+        assert_eq!(
+            err.raw_os_error(),
+            None,
+            "同一性の不一致は OS エラーではない（再試行の対象に見えてはいけない）: {err}"
+        );
+        assert!(
+            err.to_string().contains("source replaced during retry"),
+            "文言に理由が無い: {err}"
+        );
+        assert_eq!(opens.get(), 2, "不一致の後にさらに開き直している");
+        assert_eq!(
+            out,
+            &original[..24 * 1024],
+            "落ちる前に読めた分は A の prefix のまま"
+        );
+        let recorded = source
+            .failure()
+            .take()
+            .expect("読み口の失敗として記録されている（復号器側の分類に落ちてはいけない）");
+        assert!(
+            recorded
+                .to_string()
+                .contains("source replaced during retry")
+        );
+    }
+
+    /// [`FileIdentity`] は**パスでなくファイルオブジェクト**の同一性。開いたまま rename で
+    /// 退かして同名・同長で書き直すと、同じパスを開き直した同一性は初回と**違い**、退かした先の
+    /// 元ファイルを開いた同一性は初回と**同じ**。Win32 の配線（volume serial + file index）が
+    /// 間違っていればどちらかが落ちる。
+    #[test]
+    fn file_identity_distinguishes_a_replaced_file_from_the_original() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("source.bin");
+        std::fs::write(&path, b"original content").unwrap();
+
+        let first = File::open(&path).unwrap();
+        let first_identity = FileIdentity::of(&first)
+            .expect("GetFileInformationByHandle")
+            .expect("ローカル NTFS は同一性を返す");
+
+        let moved = dir.path().join("moved-away.bin");
+        std::fs::rename(&path, &moved).unwrap();
+        std::fs::write(&path, b"replaced content").unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().len(),
+            b"original content".len() as u64,
+            "同じ長さで置き換える前提"
+        );
+
+        let reopened = File::open(&path).unwrap();
+        let reopened_identity = FileIdentity::of(&reopened).unwrap().unwrap();
+        assert_ne!(
+            reopened_identity, first_identity,
+            "同名の別ファイルが同じ同一性になっている"
+        );
+
+        let original_again = File::open(&moved).unwrap();
+        let original_identity = FileIdentity::of(&original_again).unwrap().unwrap();
+        assert_eq!(
+            original_identity, first_identity,
+            "退かした元ファイルの同一性が変わっている"
+        );
+        // 開いたままのハンドル自身も変わらない。
+        assert_eq!(FileIdentity::of(&first).unwrap().unwrap(), first_identity);
     }
 
     /// `schedule_read_failure_on_call` は通算の呼び出し回数で落とす（#2088 の iso / udf の
