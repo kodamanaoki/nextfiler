@@ -733,3 +733,132 @@ fn test_close_last_tab_dual_pane_right() {
         "C:\\"
     );
 }
+
+// ===== マルチウィンドウ（#798）: 共有サービス群と開く場所 =====
+
+/// 2 枚の窓ぶんの `WindowState` を組む材料。`SharedServices` を 1 つ組み、通知先は窓ごとに
+/// 別の実体にする（製品も HWND ごとに別の `FileOperationWindowsNotifier` を持つ）。
+fn setup_shared() -> (
+    Arc<nextfiler::presentation::windows::shared_services::SharedServices>,
+    AppConfig,
+    TempConfig,
+) {
+    INIT.call_once(|| {
+        let _ = nextfiler::infrastructure::i18n::init(Some("ja".to_string()));
+    });
+    let config = AppConfig::default();
+    let fs = Arc::new(MockFileSystem::new(vec!["C:\test"]));
+    let temp_config = TempConfig::new();
+    let shared = Arc::new(
+        nextfiler::presentation::windows::shared_services::SharedServices::new(
+            &config,
+            fs.clone(),
+            fs,
+            Arc::new(HistoryManager::new()),
+            Arc::new(RegisteredFolderManager::new()),
+            temp_config.shared(),
+            Box::new(MockFactory),
+            vec![],
+            Arc::new(nextfiler::application::archive_encoding::ArchiveEncoding::default()),
+            Arc::new(nextfiler::application::archive_password::ArchivePassword::new()),
+            Arc::new(nextfiler::application::auth_services::AuthServices::new()),
+            nextfiler::domain::google_export::ExportFormatCell::default(),
+            nextfiler::presentation::windows::shared_services::CloudSeeds::default(),
+        ),
+    );
+    (shared, config, temp_config)
+}
+
+fn window_notifiers() -> nextfiler::presentation::windows::window_state::WindowNotifiers {
+    use nextfiler::application::job_manager::*;
+    nextfiler::presentation::windows::window_state::WindowNotifiers {
+        file_operation: Arc::new(CapturingFileOperationNotifier::new()),
+        list_directory: Arc::new(NoopListDirectoryNotifier),
+        tree_expansion: Arc::new(NoopTreeExpansionNotifier),
+        role_resolved: Arc::new(NoopRoleResolvedNotifier),
+        sort_done: Arc::new(NoopSortDoneNotifier),
+        preview_ready: Arc::new(NoopPreviewReadyNotifier),
+        shortcut_resolved: Arc::new(NoopShortcutResolvedNotifier),
+        duplicate_name_resolved: Arc::new(NoopDuplicateNameResolvedNotifier),
+        folder_size: Arc::new(NoopFolderSizeNotifier),
+    }
+}
+
+/// 同じ `SharedServices` から組んだ 2 枚の窓は、クラウド FS 保管庫・タグ表・接続保管庫を
+/// **同じ実体**として持つ。落ちるのは共有ホルダーが窓ごとに複製されたとき——タグなら
+/// 窓ごとに `tags.toml` を読み、最後に保存した窓が他方の付け外しを消す。
+#[test]
+fn two_windows_share_one_tag_manager_and_cloud_fs() {
+    use nextfiler::presentation::windows::window_state::WindowOpen;
+    let (shared, config, _temp_config) = setup_shared();
+    let a = WindowState::with_shared(
+        &config,
+        shared.clone(),
+        window_notifiers(),
+        WindowOpen::Startup,
+    );
+    let b = WindowState::with_shared(
+        &config,
+        shared.clone(),
+        window_notifiers(),
+        WindowOpen::Startup,
+    );
+
+    assert!(Arc::ptr_eq(&a.services.cloud_fs, &b.services.cloud_fs));
+    assert!(Arc::ptr_eq(&a.services.cloud_fs, &shared.cloud_fs));
+    let tag_a = a
+        .services
+        .cloud_fs
+        .tag_manager()
+        .expect("tag manager seeded");
+    let tag_b = b
+        .services
+        .cloud_fs
+        .tag_manager()
+        .expect("tag manager seeded");
+    assert!(Arc::ptr_eq(&tag_a, &tag_b));
+    assert!(Arc::ptr_eq(
+        &a.services.sftp_connections,
+        &b.services.sftp_connections
+    ));
+    assert!(Arc::ptr_eq(
+        &a.services.history_manager,
+        &b.services.history_manager
+    ));
+    // 窓の物は窓ごとに別。通知先は HWND を握るので共有してはいけない。
+    assert!(!Arc::ptr_eq(
+        &a.services.file_operation_notifier,
+        &b.services.file_operation_notifier
+    ));
+}
+
+/// `WindowOpen::Tabs` で建てた窓は、左ペインを与えられたタブ列そのもので始める。
+/// 落ちるのは config の起動時の判断（復元 / 固定 / ホーム）を通してしまったとき——
+/// 「新しいウィンドウ」が現在地ではなく前回セッションのタブ列で開く。
+#[test]
+fn window_open_tabs_seeds_left_pane_with_given_paths() {
+    use nextfiler::domain::virtual_path::VirtualPath;
+    use nextfiler::presentation::windows::window_state::WindowOpen;
+    use nextfiler::presentation::windows::window_state::startup_tabs::StartupTabs;
+    let (shared, config, _temp_config) = setup_shared();
+    let tabs = StartupTabs {
+        tabs: vec![
+            VirtualPath::from_physical(PathBuf::from("C:\test")),
+            VirtualPath::from_physical(PathBuf::from("C:\\")),
+        ],
+        active_index: 1,
+    };
+    let state =
+        WindowState::with_shared(&config, shared, window_notifiers(), WindowOpen::Tabs(tabs));
+
+    let pane = &state.ui.pane_manager.panes[0];
+    let paths: Vec<String> = pane
+        .tabs
+        .iter()
+        .map(|t| t.navigator.get_current_path().address_bar_path())
+        .collect();
+    assert_eq!(paths, vec!["C:\test".to_string(), "C:\\".to_string()]);
+    assert_eq!(pane.active_tab_index(), 1);
+    // 右ペインは config（既定は単一ペイン）に従う。
+    assert_eq!(state.ui.pane_manager.panes.len(), 1);
+}

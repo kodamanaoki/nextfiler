@@ -6,17 +6,14 @@ pub mod lifecycle;
 pub mod placement;
 
 use crate::application::auth_service::AuthService;
-use crate::application::auth_services::AuthServices;
-use crate::application::history_manager::HistoryManager;
-use crate::application::registered_folder_manager::RegisteredFolderManager;
-use crate::domain::FileSystem;
 use crate::domain::auth::ServiceType;
-use crate::domain::config::ConfigStore;
 use crate::presentation::windows::window_state::{
     DirWatcherController, NavigationController, RolesController, SlideshowController,
     StatusUiController,
 };
-use crate::presentation::windows::window_state::{LayoutController, SearchController, WindowState};
+use crate::presentation::windows::window_state::{
+    LayoutController, SearchController, WindowOpen, WindowState,
+};
 use std::sync::Arc;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::Controls::DRAWITEMSTRUCT;
@@ -64,26 +61,12 @@ pub struct MainWindow {
 }
 
 impl MainWindow {
-    #[allow(clippy::too_many_arguments)]
+    /// 窓を 1 枚建てる（#798）。プロセス共有のサービス群は `shared` から配り、開く場所は
+    /// `open` で決める（起動時の 1 枚目は [`WindowOpen::Startup`]）。
     pub fn new(
         title: &str,
-        fs: Arc<dyn FileSystem>,
-        shell_fs: Arc<dyn FileSystem>,
-        history_manager: Arc<HistoryManager>,
-        registered_folder_manager: Arc<RegisteredFolderManager>,
-        config_store: Arc<dyn ConfigStore>,
-        factory: Box<dyn crate::domain::archive_provider::ArchiveFileSystemFactory>,
-        providers: Vec<Arc<dyn crate::domain::archive_provider::ArchiveProvider>>,
-        archive_encoding: Arc<crate::application::archive_encoding::ArchiveEncoding>,
-        archive_password: Arc<crate::application::archive_password::ArchivePassword>,
-        auth_services: Arc<AuthServices>,
-        google_export_formats: crate::domain::google_export::ExportFormatCell,
-        sharepoint_fs: Option<Arc<dyn FileSystem>>,
-        onedrive_business_fs: Option<Arc<dyn FileSystem>>,
-        onedrive_personal_fs: Option<Arc<dyn FileSystem>>,
-        google_drive_fs: Option<Arc<dyn FileSystem>>,
-        dropbox_fs: Option<Arc<dyn FileSystem>>,
-        box_fs: Option<Arc<dyn FileSystem>>,
+        shared: Arc<crate::presentation::windows::shared_services::SharedServices>,
+        open: WindowOpen,
     ) -> Result<Self, windows::core::Error> {
         unsafe {
             // UIスレッドで OLE を初期化する。OleInitialize は STA COM（CoInitializeEx）の
@@ -114,17 +97,7 @@ impl MainWindow {
 
             RegisterClassW(&wnd_class);
 
-            let config = config_store.load();
-
-            // Load history state
-            if let Some(history_config) = &config.history {
-                history_manager.load_state(history_config).ok();
-            }
-
-            // Load registered folders state
-            if let Some(folders) = &config.registered_folders {
-                registered_folder_manager.load_state(folders);
-            }
+            let config = shared.config_store.load();
 
             // Create JobManager using FileOperationWindowsNotifier with dummy handle
             let notifier = Arc::new(
@@ -133,36 +106,14 @@ impl MainWindow {
                 ),
             );
 
-            let mut state = Box::new(WindowState::new(
+            let state = Box::new(WindowState::with_shared(
                 &config,
-                fs.clone(),
-                shell_fs,
-                sharepoint_fs,
-                history_manager,
-                registered_folder_manager,
-                config_store.clone(),
-                factory,
-                providers,
-                archive_encoding,
-                archive_password,
-                notifier.clone(),
-                notifier.clone(),
-                notifier.clone(),
-                notifier.clone(),
-                notifier.clone(),
-                notifier.clone(),
-                notifier.clone(),
-                notifier.clone(),
-                notifier.clone(),
-                auth_services,
-                google_export_formats,
-                onedrive_business_fs,
-                onedrive_personal_fs,
-                google_drive_fs,
-                dropbox_fs,
-                box_fs,
+                shared,
+                crate::presentation::windows::window_state::WindowNotifiers::from_one(
+                    notifier.clone(),
+                ),
+                open,
             ));
-            state.services.config_repository = Some(config_store);
 
             let title_wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
             let title_pcwstr = PCWSTR(title_wide.as_ptr());

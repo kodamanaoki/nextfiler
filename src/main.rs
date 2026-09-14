@@ -392,8 +392,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ) as Arc<dyn nextfiler::domain::FileSystem>);
     }
 
-    let mut window = MainWindow::new(
-        infrastructure::i18n::APP_NAME,
+    // 履歴と登録フォルダーはプロセスで 1 回だけ config から復元する（窓ごとに読み直すと、
+    // 2 枚目の窓を建てたときに 1 枚目が積んだ履歴を config の古い値で上書きする）。
+    if let Some(history_config) = &config.history {
+        history_manager.load_state(history_config).ok();
+    }
+    if let Some(folders) = &config.registered_folders {
+        registered_folder_manager.load_state(folders);
+    }
+
+    // プロセス単位の共有サービス群（#798）。全窓がこの 1 つを持つ。
+    use nextfiler::presentation::windows::shared_services::{CloudSeeds, SharedServices};
+    let shared = Arc::new(SharedServices::new(
+        &config,
         fs,
         shell_fs,
         history_manager,
@@ -405,12 +416,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         archive_password,
         auth_services,
         google_export_formats,
-        sharepoint_fs,
-        onedrive_business_fs,
-        onedrive_personal_fs,
-        google_drive_fs,
-        dropbox_fs,
-        box_fs,
+        CloudSeeds {
+            sharepoint: sharepoint_fs,
+            onedrive_business: onedrive_business_fs,
+            onedrive_personal: onedrive_personal_fs,
+            google_drive: google_drive_fs,
+            dropbox: dropbox_fs,
+            box_storage: box_fs,
+        },
+    ));
+
+    let mut window = MainWindow::new(
+        infrastructure::i18n::APP_NAME,
+        shared,
+        nextfiler::presentation::windows::window_state::WindowOpen::Startup,
     )?;
 
     // IPC 受信スレッドを起動する（背景）。受信コマンドは AppMessage 経由で UI スレッドへ渡す。

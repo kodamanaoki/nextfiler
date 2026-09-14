@@ -14,6 +14,21 @@ use std::path::{Path, PathBuf};
 use crate::domain::config::{AppConfig, StartupLocation};
 use crate::domain::virtual_path::{VirtualPath, is_pseudo_root_path};
 
+/// 窓を建てるときにどのタブ列で始めるか（#798）。
+///
+/// 起動時の 1 枚目は config（[`startup_tabs`]）から決めるが、2 枚目以降は「今いる場所を
+/// もう 1 枚」や argv の `--new-window <path>` のように、**開く場所が先に決まっている**。
+/// 後者を config の判断へ回すと、復元モードでは前回セッションのタブ列が新しい窓へも
+/// 複製される。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WindowOpen {
+    /// config の起動時の判断（[`startup_tabs`]）に従う。プロセスの 1 枚目。
+    Startup,
+    /// 左ペインをこのタブ列で開く。右ペインは `config.window.is_dual_pane` のときだけ、
+    /// config の判断（[`startup_tabs`] の `Right`）で組む。
+    Tabs(StartupTabs),
+}
+
 /// 開く場所が決まらなかったときの行き先。復元パスが実在しないときの既定でもある
 /// （#1472 以前からの挙動で、固定フォルダーが実在しないときもここへ倒す）。
 pub const FALLBACK_START_PATH: &str = "C:\\";

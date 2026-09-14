@@ -117,6 +117,7 @@ pub(crate) fn create_test_state_observing_dialogs(
             pinned_drag_source: None,
         },
         services: WindowServices {
+            shared: None,
             job_manager: None,
             auth_services: Arc::new(crate::application::auth_services::AuthServices::new()),
             history_manager,

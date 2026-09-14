@@ -97,7 +97,58 @@ pub enum FocusedPane {
     TreeView,
 }
 
+/// 窓 1 枚ぶんの背景ジョブ通知先（#798）。9 本の trait object はいずれも**その窓の HWND**
+/// を握る 1 つの `FileOperationWindowsNotifier` を別の顔で持つ。窓ごとに別実体なので、
+/// 窓 A のジョブの完了通知が窓 B へ届くことは構造的に無い。
+pub struct WindowNotifiers {
+    pub file_operation: Arc<dyn FileOperationNotifier>,
+    pub list_directory: Arc<dyn ListDirectoryNotifier>,
+    pub tree_expansion: Arc<dyn TreeExpansionNotifier>,
+    pub role_resolved: Arc<dyn RoleResolvedNotifier>,
+    pub sort_done: Arc<dyn SortDoneNotifier>,
+    pub preview_ready: Arc<dyn PreviewReadyNotifier>,
+    pub shortcut_resolved: Arc<dyn crate::application::job_manager::ShortcutResolvedNotifier>,
+    pub duplicate_name_resolved:
+        Arc<dyn crate::application::job_manager::DuplicateNameResolvedNotifier>,
+    pub folder_size: Arc<dyn crate::application::job_manager::FolderSizeNotifier>,
+}
+
+impl WindowNotifiers {
+    /// 全 trait を実装する 1 つの通知先から 9 本の顔を作る（製品の
+    /// `FileOperationWindowsNotifier` はこの形）。
+    pub fn from_one<T>(notifier: Arc<T>) -> Self
+    where
+        T: FileOperationNotifier
+            + ListDirectoryNotifier
+            + TreeExpansionNotifier
+            + RoleResolvedNotifier
+            + SortDoneNotifier
+            + PreviewReadyNotifier
+            + crate::application::job_manager::ShortcutResolvedNotifier
+            + crate::application::job_manager::DuplicateNameResolvedNotifier
+            + crate::application::job_manager::FolderSizeNotifier
+            + 'static,
+    {
+        Self {
+            file_operation: notifier.clone(),
+            list_directory: notifier.clone(),
+            tree_expansion: notifier.clone(),
+            role_resolved: notifier.clone(),
+            sort_done: notifier.clone(),
+            preview_ready: notifier.clone(),
+            shortcut_resolved: notifier.clone(),
+            duplicate_name_resolved: notifier.clone(),
+            folder_size: notifier,
+        }
+    }
+}
+
 pub struct WindowServices {
+    /// プロセス単位の共有サービス群（#798）。新しい窓を建てるときはここから配る。
+    /// 下の個別フィールド（`cloud_fs` 等）はこの中身の `Arc` の複製で、呼び出し側の
+    /// `state.services.xxx` を変えずに済ませるために残してある。
+    /// `None` は `WindowServices` を直に組んだテストだけ（製品は常に `Some`）。
+    pub shared: Option<Arc<crate::presentation::windows::shared_services::SharedServices>>,
     pub job_manager: Option<JobManager>,
     /// 全サービスの `AuthService` を `ServiceType` で引くレジストリ（旧: 6 個の
     /// `Option<Arc<AuthService>>` フィールド）。起動時に構築後は不変で、全ペイン/タブの

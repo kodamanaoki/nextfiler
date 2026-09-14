@@ -1008,6 +1008,7 @@ mod tests {
             crate::infrastructure::webdav_filesystem::WebDavConnections::for_test();
         let s3_connections = crate::infrastructure::s3_filesystem::S3Connections::for_test();
         let services = WindowServices {
+            shared: None,
             job_manager: None,
             auth_services: Arc::new(crate::application::auth_services::AuthServices::new()),
             history_manager: history_manager.clone(),
