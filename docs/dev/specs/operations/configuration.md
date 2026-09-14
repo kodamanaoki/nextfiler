@@ -53,6 +53,7 @@ TOML へ直接シリアライズ／デシリアライズされる。
 | `file_colors` | `Option<FileColorConfig>` | 拡張子別の色分け・隠しファイルの淡色表示・偽装名の警告色・経過時間の色分け・属性の色分け。詳細は [1.8](#18-一覧の色分けfile_colors) |
 | `overlays` | `Option<OverlayConfig>` | アイテム状態オーバーレイ（Git 等の状態バッジ）。詳細は [1.9](#19-アイテム状態オーバーレイoverlays) |
 | `migemo` | `Option<MigemoConfig>` | ローマ字で日本語ファイル名を引くインクリメンタルサーチ（migemo）。詳細は [1.10](#110-migemomigemo) |
+| `search` | `Option<SearchConfig>` | `search://` の実行（Everything の索引を使うか）。詳細は [1.31](#131-検索search) |
 | `panes` | `Option<PaneConfig>` | 非アクティブペインの減光（オプトイン）。詳細は [1.11](#111-ペインの見せ方panes) |
 | `sort` | `Option<SortConfig>` | 並べ替えの共通設定（自然順ソート）。詳細は [1.12](#112-並べ替えsort) |
 | `filter` | `Option<FilterConfig>` | 即時フィルターの共通設定（「上へ」でまず解除するか）。詳細は [1.13](#113-即時フィルターfilter) |
@@ -2164,6 +2165,33 @@ slideshow_interval_secs = 3
 `AppConfig::preview_slideshow_interval_secs`）・
 `src/presentation/dialogs/settings_dialog/category/panel_display.rs`（チェックボックスと数値欄）。
 
+### 1.31 検索（search）
+
+`search://` の実行（#651）。ローカルフォルダーの検索を、常駐している voidtools Everything の
+索引で答えるかを決めます。セクションごと無い設定ファイルは既定（Everything を使う）として
+扱います。
+
+| フィールド | 型 | 意味 |
+| --- | --- | --- |
+| `everything` | `Option<bool>` | Everything の索引を使うか。未設定は**有効** |
+
+```toml
+[search]
+everything = true
+```
+
+- Everything が無い環境では効果がありません（索引が無ければ従来どおりの走査へ落ちます）。
+  結果の集合は走査と同じで、Everything が索引しない場所（ネットワークドライブ・除外フォルダー）
+  や索引で表せない条件（`content:` / `empty:folders` / ワイルドカード）は自動的に走査へ
+  切り替わります。
+- 設定ダイアログの「一般 > 検索」からも切り替えられ、そちらには常駐している Everything の版が
+  表示されます。
+- 詳細は `docs/dev/development/search_backends.md` の「Everything バックエンド（#651）」を
+  参照してください。
+
+実装: `src/domain/config.rs`（`SearchConfig`・`AppConfig::everything_search_enabled`）・
+`src/presentation/dialogs/settings_dialog/category/panel_search.rs`。
+
 ---
 
 ## 2. 永続化フォーマット
@@ -2388,7 +2416,7 @@ save のたびに回転させると、設定が既定へ落ちた起動でまさ
 
 ### 3.1 全体構成
 
-左ペインのツリーは 29 カテゴリで構成される。カテゴリの定義は `category.rs` の `CATEGORIES`
+左ペインのツリーは 30 カテゴリで構成される。カテゴリの定義は `category.rs` の `CATEGORIES`
 **1 箇所**にあり、ツリー構造・パネル生成・パネル index はすべてここから導出される（#791）。
 ツリーノードの選択（`TVN_SELCHANGEDW`）で対応するパネルへ切り替わる。
 
@@ -2412,16 +2440,17 @@ save のたびに回転させると、設定が既定へ落ちた起動でまさ
   ├── ユーザーコマンド (idx=16)
   ├── 自動更新 (idx=17)
   ├── アイコン (idx=18)
-  └── migemo (idx=19)
-外観 (idx=20)
-  ├── テーマ (idx=21)
-  └── フォント (idx=22)
-登録フォルダー (idx=23)
-クラウド (idx=24)
-  ├── 全般 (idx=25)
-  ├── Google Drive (idx=26)
-  └── Box (idx=27)
-書き出しと読み込み (idx=28)
+  ├── migemo (idx=19)
+  └── 検索 (idx=20)
+外観 (idx=21)
+  ├── テーマ (idx=22)
+  └── フォント (idx=23)
+登録フォルダー (idx=24)
+クラウド (idx=25)
+  ├── 全般 (idx=26)
+  ├── Google Drive (idx=27)
+  └── Box (idx=28)
+書き出しと読み込み (idx=29)
 ```
 
 > インデックスはツリーノードの `lParam`（＝パネル ID）で、`CATEGORIES` の並び順に一致する。
@@ -2502,15 +2531,16 @@ OK 押下・DPI 変更・コマンドをすべてこのトレイト越しにイ�
 | 自動更新 (17) | `panel_watch.rs` | 説明ラベル + デバウンス時間エディット（`ES_NUMBER`）+ 項目数閾値エディット（`ES_NUMBER`）+ チェックボックス（フォルダーがなくなったらタブを閉じる, `BS_MULTILINE`）+ 除外パスの複数行エディット | `watch.debounce_ms` / `watch.max_items` / `watch.on_folder_gone` / `watch.excludes` |
 | アイコン (18) | `panel_icons.rs` | 説明ラベル + 取得方法のコンボボックス（通常 / ネットワークのみ簡易 / 常に簡易）+ タイムアウトエディット（`ES_NUMBER`）+ 簡易にする拡張子の複数行エディット | `icons.mode` / `icons.timeout_ms` / `icons.simple_extensions` |
 | migemo (19) | `panel_migemo.rs` | 説明ラベル + チェックボックス（migemo を使う）＋ 辞書パスエディット + 「参照…」ボタン + 読み込み状態ラベル | `migemo.enabled` / `migemo.dict_path` |
-| 外観 (20) | — （`EmptyPanel`） | （子カテゴリの親ノード。専用コントロールなし） | — |
-| テーマ (21) | `panel_theme.rs` | ラジオボタン 3 種（System / Light / Dark）＋ チェックボックス 2 種（半透明の背景 / アニメーション）＋ 説明ラベル | `theme.mode` / `theme.backdrop` / `theme.animations` |
-| フォント (22) | `panel_font.rs` | フォント名エディット + サイズスピン | `theme.font_family` / `theme.font_size` |
-| 登録フォルダー (23) | `panel_bookmark.rs` | リストボックス + 追加 / 削除 / 上 / 下ボタン | `registered_folders` |
-| クラウド (24) | — （`EmptyPanel`） | （子カテゴリの親ノード。専用コントロールなし） | — |
-| 全般 (25) | `panel_cloud.rs` | チェックボックス 5 種（SharePoint / OneDrive / Google Drive / Dropbox / Box） | 各サービスの `enabled` |
-| Google Drive (26) | `panel_google_drive.rs` | client_id エディット + client_secret エディット（`ES_PASSWORD`）+ 書き出し形式コンボ 4 種（ドキュメント / スプレッドシート / スライド / 図形描画） | `google_drive.client_id` / DPAPI の client_secret / `google_drive.export_*` |
-| Box (27) | `panel_box.rs` | client_id エディット + client_secret エディット（`ES_PASSWORD`） | `box.client_id` / DPAPI の client_secret |
-| 書き出しと読み込み (28) | `panel_settings_transfer.rs` | 説明ラベル + 「書き出し...」「読み込み...」ボタン + 設定ファイルの場所（読み取り専用エディット） | 設定値ではなく操作（[3.4](#34-設定の書き出しと読み込み)） |
+| 検索 (20) | `panel_search.rs` | チェックボックス（Everything を使う）+ 常駐状態ラベル + 説明ラベル | `search.everything` |
+| 外観 (21) | — （`EmptyPanel`） | （子カテゴリの親ノード。専用コントロールなし） | — |
+| テーマ (22) | `panel_theme.rs` | ラジオボタン 3 種（System / Light / Dark）＋ チェックボックス 2 種（半透明の背景 / アニメーション）＋ 説明ラベル | `theme.mode` / `theme.backdrop` / `theme.animations` |
+| フォント (23) | `panel_font.rs` | フォント名エディット + サイズスピン | `theme.font_family` / `theme.font_size` |
+| 登録フォルダー (24) | `panel_bookmark.rs` | リストボックス + 追加 / 削除 / 上 / 下ボタン | `registered_folders` |
+| クラウド (25) | — （`EmptyPanel`） | （子カテゴリの親ノード。専用コントロールなし） | — |
+| 全般 (26) | `panel_cloud.rs` | チェックボックス 5 種（SharePoint / OneDrive / Google Drive / Dropbox / Box） | 各サービスの `enabled` |
+| Google Drive (27) | `panel_google_drive.rs` | client_id エディット + client_secret エディット（`ES_PASSWORD`）+ 書き出し形式コンボ 4 種（ドキュメント / スプレッドシート / スライド / 図形描画） | `google_drive.client_id` / DPAPI の client_secret / `google_drive.export_*` |
+| Box (28) | `panel_box.rs` | client_id エディット + client_secret エディット（`ES_PASSWORD`） | `box.client_id` / DPAPI の client_secret |
+| 書き出しと読み込み (29) | `panel_settings_transfer.rs` | 説明ラベル + 「書き出し...」「読み込み...」ボタン + 設定ファイルの場所（読み取り専用エディット） | 設定値ではなく操作（[3.4](#34-設定の書き出しと読み込み)） |
 
 > カテゴリ名はツリーに出る表示名（ja カタログの値）をそのまま書く。
 >

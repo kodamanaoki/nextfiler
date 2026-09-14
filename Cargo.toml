@@ -58,6 +58,11 @@ windows = { version = "0.62.2", features = [
     "Win32_System_IO",
     "Win32_System_Pipes",
     "Win32_System_Threading",
+    # 常駐 Everything のコマンドラインを読む（`-config <ini>` の解決、#651）。
+    # `NtQueryInformationProcess` は `Wdk_System_Threading`、`PEB` / `PROCESS_BASIC_INFORMATION`
+    # は `Win32_System_Kernel` の cfg 配下にある。
+    "Wdk_System_Threading",
+    "Win32_System_Kernel",
     "Win32_UI_HiDpi",
     "Win32_Security_Cryptography",
     # Authenticode 署名の検証（#1240）。`WinVerifyTrust` と、検証状態から署名者・証明書

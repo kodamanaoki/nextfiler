@@ -416,6 +416,10 @@ pub struct AppConfig {
     /// 「辞書未設定」として扱う（従来どおりの ASCII 前方一致）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub migemo: Option<MigemoConfig>,
+    /// `search://` の実行（#651）。セクションごと無い旧 config は既定（Everything を使う）
+    /// として扱う。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search: Option<SearchConfig>,
     /// ペインの見せ方（#1429）。セクションごと無い旧 config は既定（減光しない）として扱う。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub panes: Option<PaneConfig>,
@@ -539,6 +543,14 @@ impl AppConfig {
             .as_ref()
             .and_then(|c| c.natural)
             .unwrap_or(DEFAULT_NATURAL_SORT)
+    }
+
+    /// `search://` でローカルフォルダーを検索するとき、Everything の索引を使うか（#651）。
+    /// **未設定は有効**（Everything が無い環境では何も変わらない——索引が無ければ走査へ落ちる）。
+    pub fn everything_search_enabled(&self) -> bool {
+        self.search
+            .as_ref()
+            .is_none_or(|s| s.is_everything_enabled())
     }
 
     /// 表示中の全列を常に内容へ合わせ続けるか（常時オートフィット, #1829）。**未設定は無効**
@@ -1716,6 +1728,24 @@ impl MigemoConfig {
     /// 「辞書があるかどうか」は別で、設定ダイアログはその 2 つを分けて見せる。
     pub fn is_enabled(&self) -> bool {
         self.enabled.unwrap_or(true)
+    }
+}
+
+/// `search://` の実行（#651）。`[search]` セクション。
+///
+/// `everything`: Everything が常駐していればローカルフォルダーの検索を索引で答えるか。
+/// `None`/未設定は**有効**（Everything が無い環境では何も変わらない——索引が無ければ
+/// 走査へ落ちる）。
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct SearchConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub everything: Option<bool>,
+}
+
+impl SearchConfig {
+    pub fn is_everything_enabled(&self) -> bool {
+        self.everything.unwrap_or(true)
     }
 }
 
@@ -4540,6 +4570,22 @@ label = "旧ラベル"
         assert!(!config.natural_sort_enabled());
         // TOML 往復で設定が保たれる（OFF が保存されずに ON へ戻らない）。
         assert!(!roundtrip(config).natural_sort_enabled());
+    }
+
+    /// Everything の索引利用はオプトアウト（#651）。セクションごと無い旧 config でも有効
+    /// として扱い、`false` を明示したときだけ走査のみへ戻る。
+    #[test]
+    fn everything_search_is_on_by_default_and_roundtrips() {
+        assert!(AppConfig::default().everything_search_enabled());
+
+        let disabled: AppConfig = toml::from_str("[search]\neverything = false").unwrap();
+        assert!(!disabled.everything_search_enabled());
+
+        let enabled: AppConfig = toml::from_str("[search]\neverything = true").unwrap();
+        assert!(enabled.everything_search_enabled());
+
+        // TOML 往復で設定が保たれる（OFF が保存されずに ON へ戻らない）。
+        assert!(!roundtrip(disabled).everything_search_enabled());
     }
 
     /// 常時オートフィットはオプトイン（#1829）。セクションごと無い旧 config は従来どおり

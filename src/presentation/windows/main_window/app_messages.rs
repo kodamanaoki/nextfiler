@@ -1308,6 +1308,13 @@ pub unsafe fn handle(
             .cloud_fs
             .set_google_export_formats(config.google_export_formats());
 
+        // 外部索引（Everything, #651）の反映。スイッチの中身を入れ替えるだけ——タブごとの
+        // レジストリは同じハンドルを見ているので組み直さない。
+        state
+            .services
+            .cloud_fs
+            .set_everything_search_enabled(config.everything_search_enabled());
+
         // 自然順ソート（#1357）の反映。差分判定・全ペイン全タブとツリーへの適用・進行中の
         // 背景ソートの陳腐化は `apply_natural_sort` が担う。
         crate::presentation::windows::window_state::ViewSettingsController::apply_natural_sort(

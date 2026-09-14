@@ -87,6 +87,9 @@ impl SharedServices {
         // Google Drive の FS は既にこのセルを持っており、ルーターの遅延生成もここから受け取る
         // ——別の実体を作ると、設定変更が片方の FS にしか届かない。
         let cloud_fs = Arc::new(CloudFileSystems::with_export_formats(google_export_formats));
+        // 外部索引（Everything, #651）を使うか。設定変更時は `app_messages.rs` の適用が
+        // 同じ setter を呼ぶ。
+        cloud_fs.set_everything_search_enabled(config.everything_search_enabled());
         cloud_fs.set_sharepoint(seeds.sharepoint);
         cloud_fs.set_onedrive_business(seeds.onedrive_business);
         cloud_fs.set_onedrive_personal(seeds.onedrive_personal);

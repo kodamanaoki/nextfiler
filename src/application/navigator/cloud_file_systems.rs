@@ -5,6 +5,7 @@ use crate::domain::FileSystem;
 use crate::domain::auth::ServiceType;
 use crate::domain::config::ConfigStore;
 use crate::domain::google_export::{ExportFormatCell, GoogleExportFormats};
+use crate::domain::search_backend::SearchIndexToggle;
 use std::sync::{Arc, RwLock};
 
 /// アプリ全体で共有するクラウド `FileSystem` インスタンスの保管庫。
@@ -48,6 +49,13 @@ pub struct CloudFileSystems {
     /// がセルの中身を入れ替えるだけで生きているインスタンスへ届く——スロットを差し替えると
     /// `Arc::ptr_eq` による同一 FS 判定（この型の説明を参照）が開いているタブの分だけ壊れる。
     export_formats: ExportFormatCell,
+    /// 外部索引（Everything）を使うかどうかの共有スイッチ（#651）。
+    ///
+    /// `export_formats` と同じ作り: 起動時と設定変更時に
+    /// [`set_everything_search_enabled`](Self::set_everything_search_enabled) で書く。検索
+    /// バックエンドのレジストリはタブごとに組まれるので、値でなく**このハンドル**を配り、
+    /// 設定変更が組み直しなしで全タブに届くようにする。
+    everything_search: SearchIndexToggle,
 }
 
 #[derive(Default)]
@@ -167,6 +175,19 @@ impl CloudFileSystems {
     /// 書き出し形式の選択を入れ替える（起動時と設定変更時）。
     pub fn set_google_export_formats(&self, formats: GoogleExportFormats) {
         self.export_formats.set(formats);
+    }
+
+    /// 外部索引（Everything）を使うかどうかの共有スイッチ（#651）。
+    ///
+    /// `EverythingSearchBackend` を作る 1 か所は**ここから受け取る**。別に持つと、設定変更が
+    /// 届くタブと届かないタブが混ざる。
+    pub fn everything_search(&self) -> SearchIndexToggle {
+        self.everything_search.clone()
+    }
+
+    /// 外部索引（Everything）を使うかどうかを入れ替える（起動時と設定変更時）。
+    pub fn set_everything_search_enabled(&self, enabled: bool) {
+        self.everything_search.set(enabled);
     }
 }
 

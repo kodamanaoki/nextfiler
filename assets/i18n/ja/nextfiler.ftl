@@ -870,6 +870,7 @@ search-unsupported-cloud-content = クラウドでは内容検索を使えませ
 # ごみ箱はシェル越しに 1 段だけ列挙する（#1586）。中身も更新日時も取れないため、内容・
 # 更新日時・空フォルダーの条件は答えを出せない。
 search-unsupported-recycle-condition = ごみ箱ではこの条件で検索できません
+search-everything-no-reply = Everything が応答しませんでした。検索は完了していません。もう一度実行するか、設定 > 一般 > 検索 で Everything をオフにしてください。
 search-unsupported-base = この場所では検索できません
 error-overwrite-unsupported = 保存先が上書きに対応していないため、{$name} を上書きできません。別名でコピー／移動するか、宛先の項目を先に削除してください。
 # 列挙に対応しないシェル名前空間の項目（#1572）。トーストは末尾省略なので、省略で消えてよい
@@ -1475,6 +1476,11 @@ settings-migemo-status-disabled = 状態: 辞書は未設定です（英字前�
 settings-migemo-status-loading = 状態: 辞書を読み込んでいます...
 settings-migemo-status-ready = 状態: 辞書を読み込みました（読み { $count } 件）
 settings-migemo-status-failed = 状態: 辞書を読み込めませんでした（{ $reason }）
+dialog-settings-category-search = 検索
+settings-search-everything-check = ローカルフォルダーの検索に Everything を使う
+settings-search-everything-status-running = 状態: Everything { $version } が起動しています
+settings-search-everything-status-missing = 状態: Everything は起動していません。検索は従来どおりフォルダーを走査します。
+settings-search-everything-description = voidtools Everything が起動していれば、ローカルフォルダー配下の検索はフォルダーを走査せず Everything の索引から答えます（大きなドライブほど速くなります）。結果は同じです。Everything が索引しない場所（ネットワークドライブ・除外フォルダー）や索引で表せない条件（content: / empty:folders / ワイルドカード）は自動的に走査へ切り替わります。
 settings-theme-label = テーマ
 settings-theme-system = システム
 settings-theme-light = ライト
