@@ -345,6 +345,36 @@ fn write_7z(
 /// 圧縮を掛ける形式は呼び出し側がエンコーダーで `w` を包んで渡し、戻った値を `finish()` する。
 /// tar 部分の組み立ては全 tar 系で完全に同一なので、ここだけを共有する。
 fn write_tar_into<W: Write>(w: W, srcs: &[PathBuf], ctx: &WriteContext<'_>) -> Result<W, AppError> {
+    write_tar_with(w, srcs, ctx, |path| {
+        ArchiveSource::open(path, ctx.cancellation_token)
+    })
+}
+
+/// [`write_tar_into`] の本体。圧縮元を開く手 `open` を外から受け取る。
+///
+/// 本番は [`ArchiveSource::open`]（NAS の一過性エラーを開き直して再開する読み口・#2074）。
+/// テストは失敗を差し込む mock を返して「tar 書き出し中の os error 59 が再開される」ことを
+/// 直接測る。#2082 で zip / 7z の圧縮元は `ArchiveSource` に乗ったが、tar 系は
+/// `tar::Builder::append_path_with_name` に任せていて `File::open` がクレートの中にあったので、
+/// 読み口を差し替えられなかった（#2089）。
+///
+/// **ヘッダーの組み立ては `append_path_with_name` のファイルの腕と同じ手順**——
+/// `fs::metadata` → `Header::new_gnu` → `set_metadata`（`Builder` の既定 `HeaderMode::Complete`）
+/// → `append_data`（名前の書き込み・長い名前の GNU LongLink・チェックサム・本文・512 バイト境界の
+/// パディング）。クレート側との差は sparse ファイルの判定だけで、それは Windows では常に
+/// 「sparse でない」に落ちる（`find_sparse_entries` が Linux / FreeBSD 以外で `Ok(None)`）ので、
+/// 出力のバイト列は置き換え前と一致する（`tar_headers_match_the_crate_own_append_path_with_name`）。
+fn write_tar_with<W, S, F>(
+    w: W,
+    srcs: &[PathBuf],
+    ctx: &WriteContext<'_>,
+    mut open: F,
+) -> Result<W, AppError>
+where
+    W: Write,
+    S: Read,
+    F: FnMut(&Path) -> std::io::Result<S>,
+{
     let mut builder = tar::Builder::new(w);
 
     let mut processed = 0;
@@ -355,8 +385,12 @@ fn write_tar_into<W: Write>(w: W, srcs: &[PathBuf], ctx: &WriteContext<'_>) -> R
                 .map_err(AppError::Io);
         }
         with_file_progress(&entry, ctx, &mut processed, || {
+            let meta = std::fs::metadata(&entry.path).map_err(AppError::Io)?;
+            let mut header = tar::Header::new_gnu();
+            header.set_metadata(&meta);
+            let src = open(&entry.path).map_err(AppError::Io)?;
             builder
-                .append_path_with_name(&entry.path, &entry.name)
+                .append_data(&mut header, &entry.name, src)
                 .map_err(AppError::Io)
         })
     })?;
@@ -1730,6 +1764,221 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// tar のヘッダー同値性を測るためのツリー。通常ファイル・読み取り専用ファイル・
+    /// サブディレクトリ・100 バイトを超える名前（GNU LongLink が要る）を持つ。
+    ///
+    /// 戻り値は `src` のパスと、読み取り専用にしたファイルのパス（後始末で属性を戻す）。
+    fn make_tar_header_tree(root: &Path) -> (PathBuf, PathBuf) {
+        let src_dir = make_source_tree(root);
+        let readonly = src_dir.join("readonly.txt");
+        fs::write(&readonly, b"Read only").unwrap();
+        let mut perms = fs::metadata(&readonly).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&readonly, perms).unwrap();
+        let long_name = format!("{}.txt", "a".repeat(110));
+        fs::write(src_dir.join(long_name), b"Long name").unwrap();
+        (src_dir, readonly)
+    }
+
+    fn clear_readonly(path: &Path) {
+        let mut perms = fs::metadata(path).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        perms.set_readonly(false);
+        fs::set_permissions(path, perms).unwrap();
+    }
+
+    /// UNIX 秒に丸めた更新日時（tar の mtime フィールドと同じ単位）。
+    fn mtime_secs(path: &Path) -> u64 {
+        fs::metadata(path)
+            .unwrap()
+            .modified()
+            .unwrap()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+    }
+
+    /// **tar 系の書き出しは、置き換える前の `append_path_with_name` とバイト単位で同じ書庫を
+    /// 作る**（#2089）。圧縮元の読み口を `ArchiveSource` へ差し替えるためにヘッダーの組み立てを
+    /// 自前（`Header::new_gnu` + `set_metadata` + `append_data`）へ移したので、mode / mtime /
+    /// uid / gid / size / entry_type / 長い名前の LongLink のどれかがクレート自身の手順から
+    /// 逸れたら、ここで差が出る。参照側はクレートの `append_path_with_name` を同じ走査順で
+    /// 直接呼んで作る。
+    #[test]
+    fn tar_headers_match_the_crate_own_append_path_with_name() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let (src_dir, readonly) = make_tar_header_tree(temp_dir.path());
+        let archive_path = temp_dir.path().join("ours.tar");
+
+        let mut reference = tar::Builder::new(Vec::new());
+        for_each_entry(std::slice::from_ref(&src_dir), None, |entry| {
+            if entry.is_dir {
+                reference.append_dir(&entry.name, &entry.path)
+            } else {
+                reference.append_path_with_name(&entry.path, &entry.name)
+            }
+            .map_err(AppError::Io)
+        })
+        .unwrap();
+        let reference = reference.into_inner().unwrap();
+
+        compress_items(
+            std::slice::from_ref(&src_dir),
+            &archive_path,
+            &CompressOptions::plain(ArchiveFormat::Tar),
+            None,
+            None,
+            None,
+        )
+        .expect("compress failed");
+        let ours = fs::read(&archive_path).unwrap();
+        clear_readonly(&readonly);
+
+        assert_eq!(
+            ours.len(),
+            reference.len(),
+            "書庫の長さがクレート自身の append_path_with_name と違う"
+        );
+        if let Some(offset) = ours.iter().zip(&reference).position(|(a, b)| a != b) {
+            panic!(
+                "オフセット {offset}（ブロック {}）でクレート自身の append_path_with_name と食い違う",
+                offset / 512
+            );
+        }
+    }
+
+    /// **エントリには元ファイルの mtime と mode が乗る**（#2089）。上のバイト一致だけでは
+    /// 「参照と同じに間違う」（例: `set_metadata` を呼ばず両方 0）を通してしまうので、
+    /// 値そのものを元ファイルの属性から直接引いて突き合わせる。Windows の mode は
+    /// tar クレートの写像（通常 0o644・読み取り専用 0o444・ディレクトリ 0o755）。
+    #[test]
+    fn tar_entries_carry_the_source_mtime_and_mode() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let (src_dir, readonly) = make_tar_header_tree(temp_dir.path());
+        let archive_path = temp_dir.path().join("attrs.tar");
+
+        compress_items(
+            std::slice::from_ref(&src_dir),
+            &archive_path,
+            &CompressOptions::plain(ArchiveFormat::Tar),
+            None,
+            None,
+            None,
+        )
+        .expect("compress failed");
+
+        let bytes = fs::read(&archive_path).unwrap();
+        let mut archive = tar::Archive::new(&bytes[..]);
+        let mut seen: std::collections::HashMap<String, (u32, u64, u64, tar::EntryType)> =
+            std::collections::HashMap::new();
+        for entry in archive.entries().unwrap() {
+            let entry = entry.unwrap();
+            let header = entry.header();
+            seen.insert(
+                entry.path().unwrap().to_string_lossy().replace('\\', "/"),
+                (
+                    header.mode().unwrap(),
+                    header.mtime().unwrap(),
+                    header.size().unwrap(),
+                    header.entry_type(),
+                ),
+            );
+        }
+        clear_readonly(&readonly);
+
+        let long_name = format!("{}.txt", "a".repeat(110));
+        let expectations = [
+            (
+                "src/file1.txt",
+                "file1.txt",
+                0o644,
+                9,
+                tar::EntryType::Regular,
+            ),
+            (
+                "src/readonly.txt",
+                "readonly.txt",
+                0o444,
+                9,
+                tar::EntryType::Regular,
+            ),
+            (
+                "src/sub/file2.txt",
+                "sub/file2.txt",
+                0o644,
+                9,
+                tar::EntryType::Regular,
+            ),
+            ("src/sub", "sub", 0o755, 0, tar::EntryType::Directory),
+        ];
+        for (name, rel, mode, size, kind) in expectations {
+            let (got_mode, got_mtime, got_size, got_kind) = seen.get(name).unwrap_or_else(|| {
+                panic!("{name} が無い（{:?}）", seen.keys().collect::<Vec<_>>())
+            });
+            assert_eq!(*got_mode, mode, "{name} の mode");
+            assert_eq!(*got_size, size, "{name} の size");
+            assert_eq!(*got_kind, kind, "{name} の entry_type");
+            assert_eq!(
+                *got_mtime,
+                mtime_secs(&src_dir.join(rel)),
+                "{name} の mtime"
+            );
+            assert!(
+                *got_mtime > 0,
+                "{name} の mtime が 0（set_metadata が効いていない）"
+            );
+        }
+        let long_entry = format!("src/{long_name}");
+        let (mode, _, size, _) = seen
+            .get(&long_entry)
+            .unwrap_or_else(|| panic!("長い名前のエントリが LongLink 経由で読めない"));
+        assert_eq!((*mode, *size), (0o644, 9), "{long_entry} の mode / size");
+    }
+
+    /// **tar 書き出し中の一過性のネットワークエラーは、読み口が開き直して同じ位置から再開する**
+    /// （#2089）。`write_tar_with` の読み口に、途中で os error 59 を 1 回返す mock を
+    /// `ArchiveSource` で包んで渡す。本文が欠けも重複もせず書け、開き直しが 1 回だけ起きたことを
+    /// 固定する。読み口が `ArchiveSource` を経由していなければ、59 がそのまま失敗として返る。
+    #[test]
+    fn tar_source_reopens_on_a_transient_network_error_while_compressing() {
+        use crate::infrastructure::local_filesystem::archive_source::testing::Script;
+        use std::time::Duration;
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("big.bin");
+        let payload: Vec<u8> = (0..70_000u32).map(|i| (i % 251) as u8).collect();
+        fs::write(&file_path, &payload).unwrap();
+
+        let opens = std::cell::RefCell::new(Vec::new());
+        let ctx = WriteContext {
+            total_files: 1,
+            progress_callback: None,
+            cancellation_token: None,
+        };
+        let bytes = write_tar_with(Vec::new(), std::slice::from_ref(&file_path), &ctx, |path| {
+            let script = Script::new(fs::read(path)?);
+            // 先頭からではなく途中（10,000 バイト以上読んだところ）で落とす——再開位置の
+            // 復元まで含めて測る。
+            script.schedule_read_failure(10_000, 59);
+            opens.borrow_mut().push(script.opens.clone());
+            ArchiveSource::with_opener(script, Duration::ZERO, None)
+        })
+        .expect("一過性の失敗は再開して書き切るべき");
+
+        let opens = opens.borrow();
+        assert_eq!(opens.len(), 1, "圧縮元は 1 ファイルぶんだけ開く");
+        assert_eq!(opens[0].get(), 2, "初回 + 再開 1 回のはず");
+
+        let mut archive = tar::Archive::new(&bytes[..]);
+        let mut entries = archive.entries().unwrap();
+        let mut entry = entries.next().unwrap().unwrap();
+        assert_eq!(entry.path().unwrap().to_string_lossy(), "big.bin");
+        let mut content = Vec::new();
+        entry.read_to_end(&mut content).unwrap();
+        assert_eq!(content, payload, "再開後の本文が欠けるか重複している");
+        assert!(entries.next().is_none());
     }
 
     /// 選んだ形式は宛先名の拡張子と独立に効く（`CompressibleFileSystem` の契約）。
