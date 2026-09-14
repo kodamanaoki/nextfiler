@@ -1,6 +1,7 @@
 use crate::application::archive_password::ArchivePassword;
 use crate::domain::archive_provider::{ArchiveEntry, ArchiveProvider};
 use crate::domain::error::AppError;
+use crate::infrastructure::local_filesystem::archive_source::SourceFailure;
 use sevenz_rust2::{ArchiveReader, Password};
 use std::collections::HashMap;
 use std::fs::File;
@@ -55,6 +56,28 @@ pub(crate) fn password_error(error: sevenz_rust2::Error, archive_path: &Path) ->
         Error::PasswordRequired => AppError::ArchivePasswordRequired(name),
         Error::MaybeBadPassword(_) => AppError::ArchivePasswordIncorrect(name),
         other => AppError::ArchiveError(other.to_string().into()),
+    }
+}
+
+/// `sevenz-rust2` の失敗を、**読み口の記録を先に見てから**鍵・破損の分類へ回す（#2074 /
+/// PR#2080 レビュー P2）。
+///
+/// `ArchiveReader::new`（ヘッダーの読み取り）も `for_each_entries`（callback 前のデコーダーの
+/// 構築）も読み口を実際に読む。そこで読み口が再開を使い切ると、`sevenz-rust2` は鍵が非空なら
+/// その I/O 失敗を `MaybeBadPassword` に包んで返すので、[`password_error`] だけを通すと
+/// **環境側の失敗が「パスワードが違います」に化ける**。展開側の `drain_for_verification` と
+/// 同じ規則——読み口が自分の失敗を記録していれば出所は環境側で、原因をそのまま返す。
+///
+/// **閲覧側（ここ）と展開側（`local_filesystem::archive`）が共有する**（#2082）。
+/// [`password_error`] と同じ理由で、片方だけに置くと同じ書庫で分類がずれる。
+pub(crate) fn sevenz_failure_or_io(
+    source: &SourceFailure,
+    error: sevenz_rust2::Error,
+    classify: impl FnOnce(sevenz_rust2::Error) -> AppError,
+) -> AppError {
+    match source.take() {
+        Some(io) => AppError::Io(io),
+        None => classify(error),
     }
 }
 
@@ -746,5 +769,32 @@ mod tests {
                 .is_err(),
             "鍵なしで中身が読めてしまった"
         );
+    }
+
+    /// **7z のヘッダー読み取り・デコーダー構築の失敗も、読み口の記録を先に見る**（#2074 /
+    /// PR#2080 レビュー P2）。`sevenz-rust2` は鍵が非空なら I/O の失敗を `MaybeBadPassword` に
+    /// 包むので、鍵・破損の分類だけを通すと環境側の失敗が「パスワードが違います」に化ける。
+    #[test]
+    fn a_sevenz_failure_with_a_source_record_is_reported_as_io() {
+        use windows::Win32::Foundation::ERROR_UNEXP_NET_ERR;
+        let code = ERROR_UNEXP_NET_ERR.0 as i32;
+        let bad_password =
+            || sevenz_rust2::Error::MaybeBadPassword(std::io::Error::other("wrapped"));
+
+        // 記録あり: 分類に回さず、原因の I/O エラーをそのまま返す。
+        let failure = SourceFailure::new();
+        failure.record(&std::io::Error::from_raw_os_error(code));
+        let err = sevenz_failure_or_io(&failure, bad_password(), |_| {
+            panic!("読み口の記録があるのに鍵・破損の分類へ回している")
+        });
+        assert!(matches!(&err, AppError::Io(e) if e.raw_os_error() == Some(code)));
+        assert!(failure.take().is_none(), "記録が消費されていない");
+
+        // 記録なし: 従来どおり分類に回る。
+        let failure = SourceFailure::new();
+        let err = sevenz_failure_or_io(&failure, bad_password(), |e| {
+            password_error(e, Path::new("a.7z"))
+        });
+        assert!(matches!(err, AppError::ArchivePasswordIncorrect(_)));
     }
 }

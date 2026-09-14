@@ -4,6 +4,7 @@ use crate::domain::archive_format::{
 use crate::domain::error::AppError;
 use crate::domain::file_system::{ByteProgressScope, PasswordSource};
 use crate::infrastructure::local_filesystem::archive_source::{ArchiveSource, SourceFailure};
+use crate::infrastructure::sevenz_provider::sevenz_failure_or_io;
 use crate::infrastructure::transfer_utils::{
     ProgressCallback, check_cancellation, notify_progress,
 };
@@ -267,7 +268,7 @@ fn write_zip(
             // 7z / tar 系と同じくストリーミングで流し込む（#1276）。`read_to_end` だと
             // 入力サイズぶんの `Vec` を一度に確保するので、巨大なファイルでそのまま破綻する。
             // `ZipWriter` は `start_file` の後 `Write` なので `io::copy` がそのまま使える。
-            let mut f = File::open(&entry.path).map_err(AppError::Io)?;
+            let mut f = ArchiveSource::open(&entry.path, ctx.cancellation_token).map_err(AppError::Io)?;
             std::io::copy(&mut f, &mut zip).map_err(AppError::Io)?;
             Ok(())
         })
@@ -313,7 +314,7 @@ fn write_7z(
     for_each_entry(srcs, ctx.cancellation_token, |entry| {
         if entry.is_dir {
             return writer
-                .push_archive_entry::<File>(
+                .push_archive_entry::<ArchiveSource<'_>>(
                     sevenz_rust2::ArchiveEntry::new_directory(&entry.name),
                     None,
                 )
@@ -321,7 +322,7 @@ fn write_7z(
                 .map_err(|e| AppError::ArchiveError(e.to_string().into()));
         }
         with_file_progress(&entry, ctx, &mut processed, || {
-            let f = File::open(&entry.path).map_err(AppError::Io)?;
+            let f = ArchiveSource::open(&entry.path, ctx.cancellation_token).map_err(AppError::Io)?;
             writer
                 .push_archive_entry(
                     sevenz_rust2::ArchiveEntry::from_path(&entry.path, entry.name.clone()),
@@ -1098,26 +1099,6 @@ fn sevenz_failure(src: &Path, error: sevenz_rust2::Error, key_may_be_wrong: bool
             AppError::ArchiveIntegrityFailed(name)
         }
         other => other,
-    }
-}
-
-/// `sevenz-rust2` の失敗を、**読み口の記録を先に見てから**鍵・破損の分類へ回す（#2074 /
-/// PR#2080 レビュー P2）。
-///
-/// `ArchiveReader::new`（ヘッダーの読み取り）も `for_each_entries`（callback 前のデコーダーの
-/// 構築）も読み口を実際に読む。そこで読み口が再開を使い切ると、`sevenz-rust2` は鍵が非空なら
-/// その I/O 失敗を `MaybeBadPassword` に包んで返すので、`sevenz_failure` / `password_error`
-/// だけを通すと**環境側の失敗が「パスワードが違います」→「壊れている」に化ける**。
-/// [`drain_for_verification`] と同じ規則——読み口が自分の失敗を記録していれば出所は環境側で、
-/// 原因をそのまま返す。
-fn sevenz_failure_or_io(
-    source: &SourceFailure,
-    error: sevenz_rust2::Error,
-    classify: impl FnOnce(sevenz_rust2::Error) -> AppError,
-) -> AppError {
-    match source.take() {
-        Some(io) => AppError::Io(io),
-        None => classify(error),
     }
 }
 
@@ -4810,33 +4791,6 @@ mod tests {
                 Step::FailSilently => Err(std::io::Error::other("decoder failure")),
             }
         }
-    }
-
-    /// **7z のヘッダー読み取り・デコーダー構築の失敗も、読み口の記録を先に見る**（#2074 /
-    /// PR#2080 レビュー P2）。`sevenz-rust2` は鍵が非空なら I/O の失敗を `MaybeBadPassword` に
-    /// 包むので、鍵・破損の分類だけを通すと環境側の失敗が「パスワードが違います」に化ける。
-    #[test]
-    fn a_sevenz_failure_with_a_source_record_is_reported_as_io() {
-        use windows::Win32::Foundation::ERROR_UNEXP_NET_ERR;
-        let code = ERROR_UNEXP_NET_ERR.0 as i32;
-        let bad_password =
-            || sevenz_rust2::Error::MaybeBadPassword(std::io::Error::other("wrapped"));
-
-        // 記録あり: 分類に回さず、原因の I/O エラーをそのまま返す。
-        let failure = SourceFailure::new();
-        failure.record(&std::io::Error::from_raw_os_error(code));
-        let err = sevenz_failure_or_io(&failure, bad_password(), |_| {
-            panic!("読み口の記録があるのに鍵・破損の分類へ回している")
-        });
-        assert!(matches!(&err, AppError::Io(e) if e.raw_os_error() == Some(code)));
-        assert!(failure.take().is_none(), "記録が消費されていない");
-
-        // 記録なし: 従来どおり分類に回る。
-        let failure = SourceFailure::new();
-        let err = sevenz_failure_or_io(&failure, bad_password(), |e| {
-            sevenz_failure(Path::new("a.7z"), e, true)
-        });
-        assert!(matches!(err, AppError::ArchivePasswordIncorrect(_)));
     }
 
     /// **出所で分類する**（#2074）。復号器が `Other` へ丸めた失敗でも、読み口
