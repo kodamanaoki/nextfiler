@@ -1707,15 +1707,13 @@ pub(crate) unsafe fn open_modal_dialog(
             Kind::TransferToRegisteredFolder {
                 is_move,
                 active_index,
-                active_fs,
-                items,
+                sources,
                 tag_keys,
             } => FileOperationController::open_transfer_to_registered_folder(
                 hwnd,
                 is_move,
                 active_index,
-                active_fs,
-                items,
+                sources,
                 tag_keys,
             ),
             Kind::ArchivePassword { request } => {

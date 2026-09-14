@@ -5360,14 +5360,23 @@ impl FileOperationController {
     /// ダイアログは投函して開く（#1942）。**対象は押した時点の選択で確定させて連れていく**
     /// ——一覧を開いている間にも列挙や監視は配送されるので、閉じた後に選択を読み直すと別の
     /// ものを転送しうる（[`ModalDialogKind`] の規約）。
+    ///
+    /// 対象と出所 FS は [`Self::selection_transfer_sources_with_tag_keys`] で**項目ごとに一組**で
+    /// 決める（#1545 / #1644 / #2079）——コピー / 移動（[`Self::handle_transfer_paths`]）と同じ
+    /// 経路。以前はこの入口だけが対象を `get_selected_items`（ツリーならロッシー形のノード
+    /// パス）で、FS を無条件にアクティブペインのカレントで取っていて、ツリーで Google Drive /
+    /// SFTP のノードを選びペインがローカルのままだと裸の ID / 正規 URL がローカル FS へ、
+    /// 横断集約一覧（`tag://{id}`）の行は読み取り専用のセクション疑似 FS へ投入されていた。
+    /// キー束縛の `Shift+C` / `Shift+M` はツリーでは `C` / `M` へ倒れるが、コマンドパレットは
+    /// `Scope::List` を掲載条件にしないので、ツリー選択でもここへ届く。
     pub fn handle_transfer_to_registered_folder(
         state: &mut WindowState,
         window: HWND,
         is_move: bool,
     ) {
-        // 進捗ダイアログに実名を出すため、パスだけでなく表示名も取得する（#467）。
-        let items = Self::get_selected_items(state);
-        if items.is_empty() {
+        // 選択が空なら黙って戻る（`..` にカーソルがあるだけの状態を含む, #1274）。登録フォルダー
+        // の有無より前に置くのは、対象が無いのに「登録フォルダーがありません」と言わないため。
+        if Self::selection_operation_items(state).is_empty() {
             LayoutController::restore_focus(state);
             return;
         }
@@ -5381,21 +5390,28 @@ impl FileOperationController {
             LayoutController::restore_focus(state);
             return;
         }
+        // 対象と出所 FS を項目ごとに一組で解決する。宛先は登録フォルダーから選ぶだけなので
+        // 配置は常に `Flat`（階層再現・集中複写はこの入口に無い）。
+        let Some((sources, tag_keys)) =
+            Self::selection_transfer_sources_with_tag_keys(state, TransferPlacement::Flat)
+        else {
+            // 対象の FS を引けなかった（ツリーならサインアウト・接続断 #1545、合成一覧なら
+            // その行のサービスを解決できない #1644）。コピー / 移動と同じ案内。
+            crate::presentation::error_notification::ErrorPresenter::post_message(
+                window,
+                &crate::fl!("error-title-default"),
+                &crate::fl!("error-source-fs-unavailable"),
+            );
+            LayoutController::restore_focus(state);
+            return;
+        };
         let active_index = state.ui.pane_manager.active_pane_index();
-        let active_fs = state.ui.pane_manager.panes[active_index].get_current_fs();
-        let tag_keys = TagController::transfer_tag_keys(
-            state,
-            items
-                .iter()
-                .map(|(p, n)| (p.as_path(), n.as_str(), &active_fs, p.clone())),
-        );
         Self::post_modal(
             window,
             ModalDialogKind::TransferToRegisteredFolder {
                 is_move,
                 active_index,
-                active_fs,
-                items,
+                sources,
                 tag_keys,
             },
         );
@@ -5406,6 +5422,10 @@ impl FileOperationController {
     ///
     /// 借用を「開く前 / モーダル中 / 閉じた後」の 3 区間へ割る（`popup_host` と同じ形）。
     ///
+    /// `sources` は投函側が項目ごとの出所 FS と境界形パスまで解決した項目列（#2079）。ここで
+    /// FS を引き直さない——閉じた後のペインのカレントを使うと、投函時に決めた対象と別の FS へ
+    /// 投げる（#1545 の事故形）。宛先 FS だけを `active_index` のペインのナビゲーターで解く。
+    ///
     /// # Safety
     ///
     /// UI スレッドから呼ぶこと。`window` はメインウィンドウであること。
@@ -5413,8 +5433,7 @@ impl FileOperationController {
         window: HWND,
         is_move: bool,
         active_index: usize,
-        active_fs: std::sync::Arc<dyn crate::domain::FileSystem>,
-        items: Vec<(PathBuf, String)>,
+        sources: Vec<TransferSource>,
         tag_keys: TagSourceKeys,
     ) {
         // --- 1. 開く前: 必要な値を取り出して借用を閉じる ---
@@ -5448,8 +5467,6 @@ impl FileOperationController {
             return;
         };
 
-        let paths: Vec<PathBuf> = items.iter().map(|(p, _)| p.clone()).collect();
-        let names: Vec<String> = items.iter().map(|(_, n)| n.clone()).collect();
         let vp = crate::domain::virtual_path::VirtualPath::from_string(&dest_path_str);
         let dest_fs_result = state.ui.pane_manager.panes[active_index]
             .active_tab_mut()
@@ -5460,7 +5477,6 @@ impl FileOperationController {
             Ok(dest_fs) => {
                 // 宛先を FS 境界形へ落とす（GD/Box は末尾 file_id、SharePoint は生 URL 等）。#778 で一本化。
                 let target_dir = vp.fs_boundary_path();
-                let sources = TransferSource::all_from(paths, names, &active_fs);
 
                 if is_redundant_transfer(&sources, &target_dir, dest_fs.as_ref()) {
                     LayoutController::restore_focus(state);
