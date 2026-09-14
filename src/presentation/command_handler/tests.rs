@@ -991,6 +991,20 @@ fn nav_forward_without_history_falls_back_to_refreshing_the_current_path() {
     assert_eq!(requested, current, "現在パスの再列挙にとどまるべき");
 }
 
+/// 履歴の一覧ポップアップ（#1389）はここへディスパッチされること。実際に開くのはポップアップ
+/// を投函してから（#1725）で、投函先の HWND が null のテストではここで完結する——他の投函系
+/// コマンド（[`AppMessage::ShowPopupMenu`](crate::presentation::windows::main_window::app_message::AppMessage::ShowPopupMenu)
+/// 経由のもの）のテストと同じ形。
+#[test]
+fn nav_history_list_is_dispatched_to_its_handler() {
+    let mut setup = setup_with_history();
+    let window = HWND(std::ptr::null_mut());
+
+    let res =
+        NavigationHandler::handle(window, &mut setup.state, menu::IDM_NAV_HISTORY_LIST as u32);
+    assert_eq!(res, Some(LRESULT(0)), "コマンドはここで消費されるべき");
+}
+
 /// シングルペイン表示では相手のペインが無いため、コマンドは消費するがナビゲートしないこと
 /// （同期は #869、交換は #1393）。どちらもトーストで知らせて何もしない。
 #[test]

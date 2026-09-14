@@ -418,7 +418,7 @@ mod tests {
     /// `Alt`+コマンドキーもフォールバックで素のコマンドへ化けない。
     #[test]
     fn alt_arrows_resolve_to_history_commands() {
-        use windows::Win32::UI::Input::KeyboardAndMouse::{VK_LEFT, VK_RIGHT};
+        use windows::Win32::UI::Input::KeyboardAndMouse::{VK_DOWN, VK_LEFT, VK_RIGHT};
         for tree_focused in [false, true] {
             assert_eq!(
                 resolve_with_alt(VK_LEFT.0, tree_focused),
@@ -430,6 +430,12 @@ mod tests {
             );
             assert_eq!(resolve(VK_LEFT.0, false, false, tree_focused), None);
             assert_eq!(resolve(VK_RIGHT.0, false, false, tree_focused), None);
+            // 履歴の一覧ポップアップ（#1389）。`Alt+↓` も同じ完全一致レーン。
+            assert_eq!(
+                resolve_with_alt(VK_DOWN.0, tree_focused),
+                Some(menu::IDM_NAV_HISTORY_LIST)
+            );
+            assert_eq!(resolve(VK_DOWN.0, false, false, tree_focused), None);
             // Alt+K がメニューバーのニーモニックを奪わない（K = 新規フォルダーへ化けない）。
             assert_eq!(resolve_with_alt(KEY_K, tree_focused), None);
         }

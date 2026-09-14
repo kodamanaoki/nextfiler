@@ -434,20 +434,20 @@ impl Navigator {
     /// へフォールバックする。
     pub fn prepare_go_history(&mut self, index: usize) -> Result<NavigationRequest, AppError> {
         let current_index = self.history.as_slice_with_index().1;
-        if index != current_index {
-            if let Some(path) = self.history.peek_at(index) {
-                let path = path.clone();
-                let fs = self
-                    .router
-                    .resolve(&path, &self.current_fs, &self.current_path)?;
-                return Ok(NavigationRequest {
-                    path,
-                    fs,
-                    kind: NavKind::Jump(index),
-                    target_name: None,
-                    show_hidden: false,
-                });
-            }
+        if index != current_index
+            && let Some(path) = self.history.peek_at(index)
+        {
+            let path = path.clone();
+            let fs = self
+                .router
+                .resolve(&path, &self.current_fs, &self.current_path)?;
+            return Ok(NavigationRequest {
+                path,
+                fs,
+                kind: NavKind::Jump(index),
+                target_name: None,
+                show_hidden: false,
+            });
         }
         Ok(self.prepare_refresh())
     }

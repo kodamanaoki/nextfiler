@@ -47,6 +47,8 @@ pub mod glyph {
     pub const BACK: u16 = 0xE72B;
     /// 履歴を進む（`Forward`）。[`BACK`] と対。
     pub const FORWARD: u16 = 0xE72A;
+    /// 履歴の一覧（`History`）。ナビゲーション履歴の一覧ポップアップ（#1389）。
+    pub const HISTORY: u16 = 0xE81C;
     /// オーバーフロー（`More`）。コマンドバーの「…」ボタン（#677）。
     pub const MORE: u16 = 0xE712;
     /// グリッド/大アイコン表示（`Tiles`）。詳細⇄グリッド切替ボタン（#535）。

@@ -456,6 +456,8 @@ pub enum PopupMenuKind {
     UserCommandLauncher,
     /// タグのクイック付与（#1410）。数字キー付きのタグ一覧。
     TagQuickAssign,
+    /// ナビゲーション履歴の一覧（#1389）。
+    NavHistory,
 }
 
 /// [`AppMessage::ShowModalDialog`] で開けるモーダルダイアログ（#1940）。

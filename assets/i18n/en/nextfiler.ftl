@@ -257,6 +257,7 @@ toast-mark-pattern-invalid-regex = Bad regular expression: {$reason}
 # "opened but nothing in it" and "cut off at the cap" are never silent.
 breadcrumb-flyout-empty = No subfolders
 breadcrumb-flyout-truncated = {$count} more not shown
+nav-history-truncated = {$count} more not shown
 search-result-name = Search: {$term}
 # Tab / breadcrumb name for a tag aggregate view (tag://{id}, #1318).
 tag-view-name = Tag: {$name}
@@ -440,6 +441,7 @@ cmd-connection-manage = Manage Connections
 cmd-nav-up = Up
 cmd-nav-back = Back
 cmd-nav-forward = Forward
+cmd-nav-history-list = History list
 cmd-nav-prev-drive = Previous Drive
 cmd-nav-next-drive = Next Drive
 cmd-edit-select-all = Select All
@@ -522,6 +524,7 @@ accel-mark-invert = Shift+Home
 accel-nav-up = Backspace
 accel-nav-back = Alt+←
 accel-nav-forward = Alt+→
+accel-nav-history-list = Alt+↓
 accel-pane-sync-to-other = O
 accel-pane-sync-from-other = Shift+O
 accel-help-shortcuts = F1

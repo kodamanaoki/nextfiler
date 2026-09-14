@@ -49,8 +49,8 @@ use crate::presentation::command_registry;
 use crate::presentation::components::menu;
 use std::sync::OnceLock;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    VK_DELETE, VK_F1, VK_F2, VK_F3, VK_F4, VK_F5, VK_HOME, VK_INSERT, VK_LEFT, VK_NEXT, VK_PRIOR,
-    VK_RIGHT, VK_SPACE,
+    VK_DELETE, VK_DOWN, VK_F1, VK_F2, VK_F3, VK_F4, VK_F5, VK_HOME, VK_INSERT, VK_LEFT, VK_NEXT,
+    VK_PRIOR, VK_RIGHT, VK_SPACE,
 };
 
 /// フォーカス文脈と一覧の見出し。定義はコマンド定義と同居させてある（#1530）ので、
@@ -253,6 +253,12 @@ pub const BINDINGS: &[Binding] = &[
     // アクティブペイン。Alt 併用のため `WM_SYSKEYDOWN` 経由で届く（[`intercept_alt_in_view`]）。
     b(Chord::alt(VK_LEFT.0), Scope::Any, menu::IDM_NAV_BACK),
     b(Chord::alt(VK_RIGHT.0), Scope::Any, menu::IDM_NAV_FORWARD),
+    // 履歴の一覧ポップアップ（#1389）。同じ完全一致レーン。
+    b(
+        Chord::alt(VK_DOWN.0),
+        Scope::Any,
+        menu::IDM_NAV_HISTORY_LIST,
+    ),
     // 前後の有効ドライブへの巡回（#1491）。あふw と同じ `Ctrl+←` / `Ctrl+→`。
     //
     // 矢印は素通し集合（[`is_pass_through_key`]）なので、この 2 行が効くのは**完全一致レーン**
