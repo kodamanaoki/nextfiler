@@ -210,20 +210,63 @@ fn split_list(value: &str) -> Vec<String> {
         return Vec::new();
     }
     if value.starts_with('"') {
-        // 引用カンマ形は `\` が `\\` にエスケープされている（`"\\\\?\\Volume{…}"` を実測）。
-        value
-            .split(',')
-            .map(|s| s.trim().trim_matches('"').replace("\\\\", "\\"))
-            .collect()
+        split_quoted_list(value)
     } else if value.contains(',') && !value.contains(';') {
         value.split(',').map(|s| s.trim().to_string()).collect()
     } else {
+        // `;` 区切り。名前に `;` を含むフォルダーは表せないが、それは Everything 自身の
+        // 読み方と同じ（同じ切り方をすれば、Everything が除外している範囲と一致する）。
         value
             .split(';')
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .collect()
     }
+}
+
+/// 引用カンマ形（`"a","b"`）。**引用の中の `,` は区切りではない**（Windows のフォルダー名には
+/// `,` を置けるので、`"C:\foo,bar"` を `C:\foo` と `bar` に割ると除外の重なりを見落とす。
+/// PR#2096 のレビュー指摘）。引用の中では `\` が次の 1 文字をエスケープする
+/// （`"\\?\Volume{…}"` を実測。`\"` も同じ規則で読む）。引用されていない断片は
+/// そのまま 1 項目にする。
+fn split_quoted_list(value: &str) -> Vec<String> {
+    let mut items = Vec::new();
+    let mut chars = value.chars().peekable();
+    loop {
+        // 区切りと空白を読み飛ばす。
+        while matches!(chars.peek(), Some(c) if *c == ',' || c.is_whitespace()) {
+            chars.next();
+        }
+        let Some(&first) = chars.peek() else {
+            break;
+        };
+        let mut item = String::new();
+        if first == '"' {
+            chars.next();
+            loop {
+                match chars.next() {
+                    None | Some('"') => break,
+                    Some('\\') => {
+                        if let Some(escaped) = chars.next() {
+                            item.push(escaped);
+                        }
+                    }
+                    Some(c) => item.push(c),
+                }
+            }
+        } else {
+            while let Some(&c) = chars.peek() {
+                if c == ',' {
+                    break;
+                }
+                item.push(c);
+                chars.next();
+            }
+            item = item.trim().to_string();
+        }
+        items.push(item);
+    }
+    items
 }
 
 /// 除外フォルダー `folder` が基底 `base_prefix` と重なるか（基底の内側・基底そのもの・
@@ -282,12 +325,15 @@ pub(crate) fn settings_file_for(exe: &Path, command_line: &str) -> Option<PathBu
     }
 }
 
-/// コマンドラインの `-config <ini>`（大文字小文字を区別しない。値は引用符付きでもよい）。
+/// コマンドラインの `-config <ini>` / `/config <ini>`（大文字小文字を区別しない。値は引用符付きでもよい）。
 pub(crate) fn config_override(command_line: &str) -> Option<PathBuf> {
     let args = split_command_line(command_line);
-    let at = args
-        .iter()
-        .position(|a| a.eq_ignore_ascii_case("-config"))?;
+    // スイッチは `-` でも `/` でも始められる（公式のコマンドライン仕様）。
+    let is_config = |a: &String| {
+        a.strip_prefix(['-', '/'])
+            .is_some_and(|name| name.eq_ignore_ascii_case("config"))
+    };
+    let at = args.iter().position(is_config)?;
     args.get(at + 1)
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)

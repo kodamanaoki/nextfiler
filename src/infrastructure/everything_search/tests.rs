@@ -241,6 +241,63 @@ fn settings_file_follows_config_override_then_the_app_data_flag() {
     );
 }
 
+/// 引用カンマ形の中の `,` は区切りではない（Windows のフォルダー名に置ける）。単純に `,` で
+/// 割ると `"C:\\foo,bar"` が `C:\foo` と `bar` になり、除外の重なりも索引ルートも見落とす
+/// （PR#2096 のレビュー指摘）。`\"` のエスケープも同じ規則で読む。
+#[test]
+fn quoted_lists_keep_commas_and_escapes_inside_quotes() {
+    // 除外フォルダーがカンマ入り: 基底がその内側なら覆っていない。
+    let excluded = ini(&[(
+        "exclude_folders=",
+        r#"exclude_folders="C:\\foo,bar","D:\\x""#,
+    )]);
+    assert_eq!(excluded.folders, vec![r"C:\foo,bar", r"D:\x"]);
+    assert!(excluded.covers_fully(r"C:\foo,bar\sub\").is_err());
+    assert!(
+        excluded.covers_fully(r"C:\foo\").is_ok(),
+        "`C:\\foo` は除外されていない"
+    );
+
+    // フォルダー索引がカンマ入り: そのフォルダーの配下は範囲内、外は範囲外。
+    let root = ini(&[("\r\nfolders=", "\r\nfolders=\"\\\\\\\\nas\\\\a,b\"")]);
+    assert_eq!(root.covers_fully(r"\\nas\a,b\sub\"), Ok(()));
+    assert!(root.covers_fully(r"\\nas\a\").is_err());
+
+    // ボリュームの並列一覧でも位置がずれない。
+    let roots = ini(&[(
+        r#"ntfs_volume_roots="","home\\x""#,
+        r#"ntfs_volume_roots="","x,y""#,
+    )]);
+    assert_eq!(roots.roots, vec![r"C:\", r"Q:\x,y\"]);
+
+    // エスケープされた引用符。
+    let quoted = ini(&[("exclude_folders=", r#"exclude_folders="C:\\say \"hi\"""#)]);
+    assert_eq!(quoted.folders, vec![r#"C:\say "hi""#]);
+}
+
+/// 索引を引き受けるのは 1.4.x だけ。1.5 alpha が 1.4 と同じ窓を出していても版で弾く。
+#[test]
+fn only_everything_1_4_is_accepted_for_the_index() {
+    assert!(ipc::is_supported_version([1, 4, 1, 1032]));
+    assert!(ipc::is_supported_version([1, 4, 0, 0]));
+    assert!(!ipc::is_supported_version([1, 5, 0, 1391]));
+    assert!(!ipc::is_supported_version([1, 3, 4, 686]));
+    assert!(!ipc::is_supported_version([2, 0, 0, 0]));
+}
+
+/// スイッチは `/` でも始められる（公式のコマンドライン仕様）。前方一致では拾わない。
+#[test]
+fn config_override_accepts_slash_switches() {
+    assert_eq!(
+        config_override(r#"Everything.exe /config "C:\my cfg\ev.ini""#),
+        Some(PathBuf::from(r"C:\my cfg\ev.ini"))
+    );
+    assert_eq!(
+        config_override("Everything.exe /CONFIG custom.ini"),
+        Some(PathBuf::from("custom.ini"))
+    );
+    assert_eq!(config_override("Everything.exe -configx a.ini"), None);
+}
 // ─── IPC のバイト列 ──────────────────────────────────────────────────────
 
 #[test]
@@ -452,6 +509,8 @@ fn live_everything_answers_for_the_repo_source_tree() {
     );
     assert!(hit.size > 0 && hit.last_modified.is_some());
     assert!(ipc::probe_version().is_some());
+    let parts = ipc::probe_version_parts(ipc::find_everything_window().unwrap()).unwrap();
+    assert!(ipc::is_supported_version(parts), "{parts:?}");
     // 被覆の証明に使うコマンドラインが、相手プロセスの PEB から実際に読めること。
     let hwnd = ipc::find_everything_window().unwrap();
     let mut pid = 0u32;

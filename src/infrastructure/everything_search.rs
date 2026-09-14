@@ -78,6 +78,29 @@ impl SearchIndex for EverythingIndex {
             );
             return false;
         };
+        // 1.4.x 以外（1.5 alpha が 1.4 の窓を出しているとき）は設定の形が違い、被覆を証明
+        // できないので引き受けない。
+        match ipc::probe_version_parts(everything) {
+            Some(parts) if ipc::is_supported_version(parts) => {}
+            Some(parts) => {
+                log::info!(
+                    "search(everything): base={} Everything {}.{}.{}.{} is not 1.4 → recursive walk",
+                    base.display(),
+                    parts[0],
+                    parts[1],
+                    parts[2],
+                    parts[3]
+                );
+                return false;
+            }
+            None => {
+                log::info!(
+                    "search(everything): base={} Everything did not report its version → recursive walk",
+                    base.display()
+                );
+                return false;
+            }
+        }
         let Ok(window) = ReplyWindow::new() else {
             log::warn!("search(everything): could not create the reply window → recursive walk");
             return false;

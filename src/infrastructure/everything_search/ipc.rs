@@ -51,9 +51,8 @@ use windows::core::{PCWSTR, w};
 ///
 /// 1.5 alpha の既定の窓（`…_(1.5a)`）は**引かない**。QUERY2 自体は互換だが、設定ファイルが
 /// `Everything-1.5a.ini` で鍵の綴りも 1.4 と違い、[`coverage`](super::coverage) が基底の被覆を
-/// 証明できない。証明できない索引は引き受けない（走査へ落ちる）。1.5 で 1.4 互換の窓を
-/// 出す設定にした場合も、設定の読み先が違うので同じ理由で引き受けない方が安全だが、
-/// その区別は窓からは付かない——1.5 の正式版が出た時点で別途対応する。
+/// 証明できない。1.5 が `alpha_instance=0` で 1.4 と同じ窓を出しているときは
+/// [`is_supported_version`] が版で弾く。
 const IPC_WINDOW_CLASSES: [PCWSTR; 1] = [w!("EVERYTHING_TASKBAR_NOTIFICATION")];
 
 /// `COPYDATASTRUCT.dwData`: `EVERYTHING_IPC_COPYDATA_QUERY2W`。
@@ -185,6 +184,22 @@ const VERSION_PROBE_BUDGET: Duration = Duration::from_millis(300);
 /// 別に見る）。
 pub fn probe_version() -> Option<String> {
     let hwnd = find_everything_window()?;
+    let [major, minor, revision, build] = probe_version_parts(hwnd)?;
+    Some(format!("{major}.{minor}.{revision}.{build}"))
+}
+
+/// 索引を引き受けてよい版か。**1.4.x だけ**。
+///
+/// 1.5 alpha は `alpha_instance=0` で 1.4 と同じ IPC 窓を出せるが、設定は `Everything-1.5a.ini`
+/// で鍵の綴りも違うので、[`coverage`](super::coverage) が 1.4 の `Everything.ini` を読んで
+/// 被覆を誤証明する（PR#2096 のレビュー指摘）。窓では区別できないが版は区別できるので、
+/// 1.4 以外は引き受けない。将来の版も同じ理由で、設定の形を確かめてから足す。
+pub fn is_supported_version(parts: [usize; 4]) -> bool {
+    matches!(parts, [1, 4, ..])
+}
+
+/// 版番号の 4 つ組（major / minor / revision / build）。応答しなければ `None`。
+pub fn probe_version_parts(hwnd: HWND) -> Option<[usize; 4]> {
     let started = Instant::now();
     let ask = |what: usize| -> Option<usize> {
         let remaining = VERSION_PROBE_BUDGET.checked_sub(started.elapsed())?;
@@ -203,11 +218,12 @@ pub fn probe_version() -> Option<String> {
         };
         (sent.0 != 0).then_some(result)
     };
-    let major = ask(IPC_GET_MAJOR_VERSION)?;
-    let minor = ask(IPC_GET_MINOR_VERSION)?;
-    let revision = ask(IPC_GET_REVISION)?;
-    let build = ask(IPC_GET_BUILD_NUMBER)?;
-    Some(format!("{major}.{minor}.{revision}.{build}"))
+    Some([
+        ask(IPC_GET_MAJOR_VERSION)?,
+        ask(IPC_GET_MINOR_VERSION)?,
+        ask(IPC_GET_REVISION)?,
+        ask(IPC_GET_BUILD_NUMBER)?,
+    ])
 }
 
 /// `EVERYTHING_IPC_QUERY2` のバイト列を組む。
