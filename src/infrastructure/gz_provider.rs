@@ -1,5 +1,8 @@
 use crate::domain::archive_provider::{ArchiveEntry, ArchiveProvider, read_prefix};
 use crate::domain::error::AppError;
+use crate::infrastructure::local_filesystem::archive_source::{
+    ArchiveSource, SourceOpener, io_or_recorded,
+};
 use bzip2::read::BzDecoder;
 use flate2::read::GzDecoder;
 use std::io::Read;
@@ -53,7 +56,7 @@ impl ArchiveProvider for GzArchiveProvider {
 
         let (size, last_modified) = match ext.as_str() {
             "gz" => {
-                let mut file = std::fs::File::open(archive_path).map_err(AppError::Io)?;
+                let mut file = ArchiveSource::open(archive_path, None).map_err(AppError::Io)?;
                 // gzip ヘッダー: bytes 4-7 = MTIME (little-endian u32, Unix timestamp)
                 let mut buf = [0u8; 8];
                 file.read_exact(&mut buf).map_err(AppError::Io)?;
@@ -141,22 +144,34 @@ fn read_entry_limited(
             format!("Entry not found: {path_str}").into(),
         ));
     }
-    let file = std::fs::File::open(archive_path).map_err(AppError::Io)?;
     let ext = archive_path
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or("")
         .to_lowercase();
-    let reader: Box<dyn Read> = match ext.as_str() {
-        "gz" => Box::new(GzDecoder::new(file)),
-        "bz2" => Box::new(BzDecoder::new(file)),
+    let source = ArchiveSource::open(archive_path, None).map_err(AppError::Io)?;
+    decode_prefix(source, &ext, limit)
+}
+
+/// `ext` に応じた復号器を通して先頭 `limit` バイトを読む。**読み口の記録は先に見る**（#2088）。
+/// 復号中に `ArchiveSource` が再開を使い切ると、`read_prefix` は復号器が包み直した失敗を
+/// 返すが、読み口が自分の失敗を記録していれば出所は環境側で、原因をそのまま返す。
+fn decode_prefix<O: SourceOpener + 'static>(
+    source: ArchiveSource<'static, O>,
+    ext: &str,
+    limit: u64,
+) -> Result<Vec<u8>, AppError> {
+    let failure = source.failure();
+    let reader: Box<dyn Read> = match ext {
+        "gz" => Box::new(GzDecoder::new(source)),
+        "bz2" => Box::new(BzDecoder::new(source)),
         _ => {
             return Err(AppError::ArchiveError(
                 format!("Unsupported extension: {ext}").into(),
             ));
         }
     };
-    read_prefix(reader, limit)
+    io_or_recorded(&failure, read_prefix(reader, limit))
 }
 
 #[cfg(test)]
@@ -297,5 +312,75 @@ mod tests {
         let provider = GzArchiveProvider;
         let entries = provider.list_entries(&archive_path).unwrap();
         assert_eq!(entries[0].last_modified, None);
+    }
+
+    // ── 読み口の記録（#2088）────────────────────────────────────────────────
+
+    /// 決定的な擬似乱数列（LCG）。`archive_source::tests::pseudo_random_bytes` と同じ生成式。
+    fn pseudo_random_bytes(len: usize) -> Vec<u8> {
+        let mut state: u64 = 0x1234_5678_9abc_def0;
+        (0..len)
+            .map(|_| {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (state >> 56) as u8
+            })
+            .collect()
+    }
+
+    /// **復号中に読み口が再開し切れなければ、`ArchiveError` ではなく `Io` として返る**
+    /// （#2088）。`GzDecoder` は読み口の I/O 失敗を自分のエラーへ包むため、`decode_prefix` が
+    /// 読み口の記録を先に見ていないと環境側の失敗が別の分類に化ける。
+    #[test]
+    fn a_source_failure_while_decoding_is_reported_as_io() {
+        use crate::infrastructure::local_filesystem::archive_source::testing::Script;
+        use windows::Win32::Foundation::ERROR_UNEXP_NET_ERR;
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let gz_path = temp_dir.path().join("data.txt.gz");
+        create_gz(&gz_path, b"Hello World");
+        let bytes = std::fs::read(&gz_path).unwrap();
+
+        let script = Script::new(bytes);
+        // MAX_RETRIES (3) を超える回数——再開し続けても最後には諦める。
+        for _ in 0..10 {
+            script.schedule_read_failure(0, ERROR_UNEXP_NET_ERR.0 as i32);
+        }
+        let source = ArchiveSource::with_opener(script, std::time::Duration::ZERO, None)
+            .expect("open は成功する");
+
+        let err = match decode_prefix(source, "gz", u64::MAX) {
+            Ok(_) => panic!("読み口が失敗し続けているのに復号できてしまった"),
+            Err(e) => e,
+        };
+        assert!(
+            matches!(&err, AppError::Io(e) if e.raw_os_error() == Some(ERROR_UNEXP_NET_ERR.0 as i32)),
+            "Io ではなく別の分類で戻った: {err:?}"
+        );
+    }
+
+    /// **復号中の一過性の失敗は、開き直して再開すれば普通に復号できる**（#2088）。
+    #[test]
+    fn a_transient_source_failure_is_retried_while_decoding() {
+        use crate::infrastructure::local_filesystem::archive_source::testing::Script;
+        use windows::Win32::Foundation::ERROR_UNEXP_NET_ERR;
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let gz_path = temp_dir.path().join("data.bin.gz");
+        let content = pseudo_random_bytes(64 * 1024);
+        create_gz(&gz_path, &content);
+        let bytes = std::fs::read(&gz_path).unwrap();
+
+        let script = Script::new(bytes.clone());
+        script.schedule_read_failure(bytes.len() as u64 / 2, ERROR_UNEXP_NET_ERR.0 as i32);
+        let opens = script.opens.clone();
+        let source = ArchiveSource::with_opener(script, std::time::Duration::ZERO, None)
+            .expect("open は成功する");
+
+        let decoded =
+            decode_prefix(source, "gz", u64::MAX).expect("一過性の失敗は再開して復号できるべき");
+        assert_eq!(decoded, content);
+        assert_eq!(opens.get(), 2, "初回 + 再開 1 回のはず");
     }
 }

@@ -681,10 +681,16 @@ mod tests {
         source.read_exact(&mut buf).expect("1 回目は通る");
         assert_eq!(&buf, &data[..16]);
         assert_eq!(reads.get(), 1);
-        source.read_exact(&mut buf).expect("2 回目は落ちるが再開して読める");
+        source
+            .read_exact(&mut buf)
+            .expect("2 回目は落ちるが再開して読める");
         assert_eq!(&buf, &data[16..32], "再開後に同じ位置から続いていない");
         assert_eq!(opens.get(), 2);
-        assert_eq!(reads.get(), 3, "落ちた 2 回目と再開後の 3 回目を数えていない");
+        assert_eq!(
+            reads.get(),
+            3,
+            "落ちた 2 回目と再開後の 3 回目を数えていない"
+        );
     }
 
     /// `failure_or_io` は記録があれば出所を読み口に倒し、無ければ `classify` に委ねる。
