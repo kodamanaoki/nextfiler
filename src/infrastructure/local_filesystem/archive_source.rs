@@ -43,9 +43,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use windows::Win32::Foundation::{
-    ERROR_BAD_NETPATH, ERROR_DEV_NOT_EXIST, ERROR_HOST_UNREACHABLE, ERROR_NETNAME_DELETED,
-    ERROR_NETWORK_BUSY, ERROR_NETWORK_UNREACHABLE, ERROR_NO_NETWORK, ERROR_REM_NOT_LIST,
-    ERROR_SEM_TIMEOUT, ERROR_UNEXP_NET_ERR, HANDLE,
+    ERROR_BAD_NETPATH, ERROR_CALL_NOT_IMPLEMENTED, ERROR_DEV_NOT_EXIST, ERROR_HOST_UNREACHABLE,
+    ERROR_INVALID_FUNCTION, ERROR_INVALID_LEVEL, ERROR_INVALID_PARAMETER, ERROR_NETNAME_DELETED,
+    ERROR_NETWORK_BUSY, ERROR_NETWORK_UNREACHABLE, ERROR_NO_NETWORK, ERROR_NOT_SUPPORTED,
+    ERROR_REM_NOT_LIST, ERROR_SEM_TIMEOUT, ERROR_UNEXP_NET_ERR, HANDLE,
 };
 use windows::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, FILE_ID_INFO, FileIdInfo, GetFileInformationByHandle,
@@ -155,6 +156,12 @@ impl SourceFileId {
     /// legacy でも file ID がゼロなら「この FS は同一性を出さない」とみて `None`——常に等しい
     /// 値で照合しても意味が無く、呼び出し側が「照合しない」を選べるようにする。volume serial は
     /// ファイルの同一性ではないので、単独では `Some` にしない。
+    ///
+    /// **`extended` の失敗で legacy へ落ちるのは「情報クラス非対応」と確定できるコードだけ**
+    /// （[`is_unsupported_query`]）。一過性のネットワークエラー（59 など）まで落とすと、初回は
+    /// `Extended` を持てたのに開き直しでは `Legacy` になり、再開側が「形が違うので比べない」で
+    /// 通して置換を見逃す（PR#2103 レビュー P2）。それ以外の失敗はそのまま返し、`recover` に
+    /// 開き直しをやり直させる。
     fn resolve(
         extended: io::Result<Self>,
         legacy: impl FnOnce() -> io::Result<Self>,
@@ -164,9 +171,12 @@ impl SourceFileId {
             Ok(identity) => log::debug!(
                 "FileIdInfo の file ID が全ゼロなので legacy の file index へ落とします: {identity:?}"
             ),
-            Err(e) => {
-                log::debug!("FileIdInfo が取れないので legacy の file index へ落とします: {e}")
+            Err(e) if is_unsupported_query(&e) => {
+                log::debug!(
+                    "FileIdInfo に対応しない FS なので legacy の file index へ落とします: {e}"
+                )
             }
+            Err(e) => return Err(e),
         }
         let identity = legacy()?;
         Ok(identity.has_file_id().then_some(identity))
@@ -213,6 +223,27 @@ impl SourceFileId {
             file_id,
         })
     }
+}
+
+/// `FileIdInfo` の失敗が「この FS / リダイレクタは情報クラスに対応しない」と確定できるか。
+///
+/// 実測は Samba（Buffalo NAS）の `ERROR_INVALID_PARAMETER` (87)——カーネルの
+/// `STATUS_INVALID_INFO_CLASS` はこれに写る。他は同じ意味で返りうる隣接コード
+/// （`ERROR_INVALID_FUNCTION` / `ERROR_NOT_SUPPORTED` / `ERROR_CALL_NOT_IMPLEMENTED` /
+/// `ERROR_INVALID_LEVEL`）。**ここに無いコードは legacy へ落とさない**——一過性の失敗なら
+/// `recover` が開き直しをやり直す。
+fn is_unsupported_query(e: &io::Error) -> bool {
+    let Some(code) = e.raw_os_error() else {
+        return false;
+    };
+    const UNSUPPORTED_CODES: [i32; 5] = [
+        ERROR_INVALID_PARAMETER.0 as i32,
+        ERROR_INVALID_FUNCTION.0 as i32,
+        ERROR_NOT_SUPPORTED.0 as i32,
+        ERROR_CALL_NOT_IMPLEMENTED.0 as i32,
+        ERROR_INVALID_LEVEL.0 as i32,
+    ];
+    UNSUPPORTED_CODES.contains(&code)
 }
 
 /// Win32 コードが取れるときはそれで `io::Error` を組む（`query.rs::to_io_error` と同じ規則。
@@ -1122,11 +1153,19 @@ mod tests {
             Some(legacy_ok),
             "volume serial だけ非ゼロの Extended を有効扱いしている"
         );
-        // 失敗 → legacy。
+        // 情報クラス非対応（Samba の 87）→ legacy。
         assert_eq!(
             SourceFileId::resolve(Err(io::Error::from_raw_os_error(87)), || Ok(legacy_ok)).unwrap(),
             Some(legacy_ok)
         );
+        // **一過性のネットワークエラー（59）は legacy へ落とさずそのまま返す**（PR#2103 レビュー
+        // P2）。落とすと初回 Extended / 開き直し Legacy の形違いで照合が素通りする。
+        let err = SourceFileId::resolve(
+            Err(io::Error::from_raw_os_error(ERROR_UNEXP_NET_ERR.0 as i32)),
+            || panic!("一過性の失敗で legacy へ落ちている"),
+        )
+        .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(ERROR_UNEXP_NET_ERR.0 as i32));
         // legacy もゼロ index → この FS は同一性を出さない。
         assert_eq!(
             SourceFileId::resolve(Ok(extended_zero), || Ok(legacy_zero)).unwrap(),
