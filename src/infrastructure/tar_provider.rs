@@ -905,4 +905,67 @@ mod tests {
         let (mut archive, _) = striped_archive(&token, u64::MAX);
         assert!(exists_in(&mut archive, Path::new("e7.bin"), Some(&token)));
     }
+
+    /// trait の 5 メソッドは受け取った `cancel` を走査へ渡す（セルフレビュー medium）。
+    /// 上の 3 本は `*_in` を直接呼ぶので、trait 側で `cancel` を落とす変異はここでしか捕まらない。
+    /// 立ったトークンでも `ArchiveSource::open` は開ける（トークンは再開待ちにしか効かない）ので、
+    /// 最初のエントリ境界の check で落ちるのが期待。
+    #[test]
+    fn trait_methods_hand_the_token_to_the_walk() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let archive_path = temp_dir.path().join("striped.tar.gz");
+        create_tar_gz(&archive_path, &make_striped_tar());
+        let provider = TarArchiveProvider;
+        let cancelled = AtomicBool::new(true);
+        let target = Path::new("e7.bin");
+
+        let results: [(&str, Result<usize, AppError>); 4] = [
+            (
+                "list_entries",
+                provider
+                    .list_entries(&archive_path, Some(&cancelled))
+                    .map(|v| v.len()),
+            ),
+            (
+                "list_directory",
+                provider
+                    .list_directory(&archive_path, Path::new(""), Some(&cancelled))
+                    .map(|v| v.len()),
+            ),
+            (
+                "read_entry",
+                provider
+                    .read_entry(&archive_path, target, Some(&cancelled))
+                    .map(|v| v.len()),
+            ),
+            (
+                "read_entry_bounded",
+                provider
+                    .read_entry_bounded(&archive_path, target, 16, Some(&cancelled))
+                    .map(|v| v.len()),
+            ),
+        ];
+        for (label, result) in results {
+            let err = result.expect_err(&format!("{label}: 立ったトークンを渡したのに Ok"));
+            assert!(
+                matches!(err, AppError::OperationCancelled),
+                "{label}: OperationCancelled 以外で戻った: {err}"
+            );
+        }
+        assert!(
+            !provider.exists(&archive_path, target, Some(&cancelled)),
+            "exists: 立ったトークンを渡したのに true"
+        );
+
+        // 対照: 立っていなければ同じ書庫が普通に読める。
+        let live = AtomicBool::new(false);
+        assert_eq!(
+            provider
+                .list_directory(&archive_path, Path::new(""), Some(&live))
+                .unwrap()
+                .len(),
+            STRIPE_COUNT as usize
+        );
+        assert!(provider.exists(&archive_path, target, Some(&live)));
+    }
 }
