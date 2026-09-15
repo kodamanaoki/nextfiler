@@ -4264,6 +4264,11 @@ mod tests {
             tree_node_parent_location(&node),
             Some(VirtualPath::Physical(PathBuf::from("C:\\src")))
         );
+
+        // UNC 共有ルートは parent() 自体が None（#2107）。#2086 の「ルート級として断る」は
+        // この経路で成立している。
+        let unc_share_root = VirtualPath::Physical(PathBuf::from(r"\\server\share"));
+        assert_eq!(tree_node_parent_location(&unc_share_root), None);
     }
 
     /// 出所が複数 FS にまたがる転送は、完全成功でも非可逆（`Opaque`）として記録する（#1644）。

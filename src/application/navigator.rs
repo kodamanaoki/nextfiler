@@ -887,6 +887,30 @@ mod tests {
         );
     }
 
+    /// #2107: 一般の UNC 共有ルート（`\\server\share`）に親は無いので、「上へ」は再列挙
+    /// （`prepare_refresh`）になる。SFTP のサーバールートと同じ扱い。
+    #[test]
+    fn go_up_at_a_unc_share_root_stays_put() {
+        let fs = Arc::new(MockFileSystem::new(vec![r"\\server\share"]));
+        let mut nav = make_navigator(fs, r"\\server\share", vec![]);
+
+        let req = nav.prepare_go_up().expect("再列挙は失敗しない");
+        assert_eq!(
+            req.path,
+            VirtualPath::Physical(PathBuf::from(r"\\server\share")),
+            "共有ルートに親は無いので現在地のまま"
+        );
+        assert_eq!(
+            req.kind,
+            NavKind::Replace,
+            "上へ行けないので再列挙（Replace）になる"
+        );
+        assert_eq!(
+            req.target_name, None,
+            "再列挙にはフォーカスすべき元フォルダー名が無い"
+        );
+    }
+
     #[test]
     fn test_navigator_list_drives() {
         let fs = Arc::new(MockFileSystem::new(vec![]));

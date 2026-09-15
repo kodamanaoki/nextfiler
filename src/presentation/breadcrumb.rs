@@ -224,6 +224,29 @@ mod tests {
         assert!(!drive.label.is_empty());
     }
 
+    /// #2107: 一般の UNC 共有ルートは `parent()` が親を返さないため、パンくずは共有ルート
+    /// から始まる（先頭に「ドライブ」セクションは無い）。共有ルートのラベルは `file_name()`
+    /// が `None` なので `address_bar_path()` の綴り `\\server\share` に落ちる（`C:\` と同じ経路）。
+    #[test]
+    fn unc_share_segments_start_at_the_share_root_with_its_full_spelling() {
+        let path = VirtualPath::from_string(r"\\server\share\folder");
+        let segments = build_segments(&path);
+
+        let labels: Vec<&str> = segments.iter().map(|s| s.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            vec![r"\\server\share", "folder"],
+            "先頭に「ドライブ」セクションは無く、共有ルート自身から始まる"
+        );
+        assert!(!segments[0].label.is_empty());
+        assert_eq!(
+            segments[0].target,
+            VirtualPath::from_string(r"\\server\share\"),
+            "先頭セグメントのクリック先は共有ルート自身（末尾 \\ 付き。Path::parent() の形）"
+        );
+        assert_eq!(segments.last().unwrap().target, path);
+    }
+
     #[test]
     fn section_root_label_uses_localized_registry_name() {
         // セクション見出しは address_bar_path の英語固定値ではなくレジストリ名を使う

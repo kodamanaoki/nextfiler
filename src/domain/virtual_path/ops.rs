@@ -84,12 +84,25 @@ impl VirtualPathOps for VirtualPath {
                     }
                 } else if super::is_wsl_distro_root(p) {
                     // WSL ディストリビューションの共有ルート（`\\wsl.localhost\Ubuntu`）の親は
-                    // 「WSL」セクション（#658）。UNC 共有ルートは `Path::parent()` が `None` を
-                    // 返すため、下のドライブ直下と同じ枝へ落ちて `drives://` になってしまう。
-                    // 判定順が逆だとパンくず・ツリー同期が WSL をドライブ配下に置く。
+                    // 「WSL」セクション（#658）。`Path::parent()` は UNC 共有ルートに対して
+                    // `None` を返すため、下の判定順が逆だとパンくず・ツリー同期が WSL を
+                    // 一般の UNC 共有ルート（下の分岐、親なし）扱いにしてしまう。
                     Some(Self::Physical(std::path::PathBuf::from("wsl://")))
                 } else if let Some(parent) = p.parent() {
                     Some(Self::Physical(parent.to_path_buf()))
+                } else if self.is_smb() {
+                    // 一般の UNC 共有ルート（`\\server\share`）に親は無い（#2107）。
+                    // `Path::parent()` は `None` を返すが、`drives://` はドライブレターしか
+                    // 含まない「偽の階層」なので、`is_root_location`（`p.is_absolute() &&
+                    // p.parent().is_none()`）と同じ扱いへ揃える。SharePoint / OneDrive / SFTP の
+                    // ルートと同じ「ルートに親は無い」側に付く。副次的にツリー同期が
+                    // `drives://` を再列挙しなくなる。
+                    //
+                    // UNC かどうかは `is_smb()`（先頭コンポーネントの `Prefix::UNC |
+                    // VerbatimUNC`）の 1 本に寄せる。文字列ではなく `Prefix` 種別で見るので
+                    // `//server/share` も `\\サーバー\共有` も同じ枝に乗り、UNC prefix は暗黙の
+                    // ルートを持つため `is_absolute()` の再確認は要らない。
+                    None
                 } else if p.is_absolute() && p.components().next().is_some() {
                     // ドライブ直下（C:\ 等）の親は「ドライブ」セクション（#656）
                     Some(Self::Physical(std::path::PathBuf::from("drives://")))
@@ -576,6 +589,11 @@ impl VirtualPathOps for VirtualPath {
             // WSL の共有ルート（`\\wsl.localhost\Ubuntu`）は `Path::file_name()` が `None` に
             // なるため、フレンドリ名（ディストリビューション名）へフォールバックする。
             // 無いとパンくずの末尾が生の UNC 文字列になる（#658）。
+            //
+            // 一般の UNC 共有ルート（`\\server\share`）は `C:\` と同じく `None` のまま変えない
+            // （#2107）。消費側（パンくずの `segment_label` / タブ名は FS の `get_display_name` /
+            // ジャンプリスト等）はここが `None` のとき `address_bar_path()` へフォールバックして
+            // `\\server\share` を出すので、ここで `server\share` のような別綴りを作らない。
             Self::Physical(p) => p
                 .file_name()
                 .map(|s| s.to_string_lossy().to_string())

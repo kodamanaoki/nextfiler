@@ -340,7 +340,7 @@ SharePoint URL として誤解釈される。これを防ぐため共有リン�
 | `Physical("C:\foo\bar")` | `Some(Physical("C:\foo"))` |
 | `Physical("C:\")` | `Some(Physical("drives://"))` — 「ドライブ」セクションへ (#656) |
 | `Physical(r"\\wsl.localhost\Ubuntu")` / `Physical(r"\\wsl$\Ubuntu")` | `Some(Physical("wsl://"))` — 「WSL」セクションへ (#658) |
-| `Physical(r"\\server\share")`（WSL 以外の UNC 共有ルート） | `Some(Physical("drives://"))` |
+| `Physical(r"\\server\share")`（WSL 以外の UNC 共有ルート） | `None` — `drives://` はドライブレターしか含まず共有を含まない「偽の階層」なので、`is_root_location` と同じ「ルートに親は無い」側に揃える (#2107) |
 | `Physical("drives://" 等の疑似ルート)` | `None` — `://` 入り Physical に親はない |
 | `Archive { internal: "folder/file.txt" }` | `Some(Archive { internal: "folder" })` |
 | `Archive { internal: "folder" }` | `Some(Archive { internal: "" })` — アーカイブルートへ |
@@ -361,10 +361,14 @@ URL バリアントの `parent()` は decode → セグメント除去 → encod
 `Sftp` / `Ftp` / `WebDav` の `path` はデコード済みで保持するため、この再構築は不要（末尾 `/` を
 落として最後の `/` で切るだけ）。
 
-UNC 共有ルート（`\\server\share`）は `Path::parent()` が `None` を返すため、ドライブ直下と同じ枝に
-落ちて `drives://` が返る。WSL のディストリビューション共有だけはツリーの「WSL」セクション配下に
-属するので、その手前で判定して `wsl://` へ繋ぐ（判定は `virtual_path/wsl.rs` の
-`is_wsl_distro_root`。`\\wsl.localhost\` と旧来の `\\wsl$\` の双方を大小無視で受理する）。
+`Path::parent()` が `None` を返す絶対パス（＝ルート級）は 3 種に分かれる。WSL のディストリビューション
+共有（`\\wsl.localhost\Ubuntu` 等）はツリーの「WSL」セクション配下に属するので、他の判定より手前で
+拾って `wsl://` へ繋ぐ（判定は `virtual_path/wsl.rs` の `is_wsl_distro_root`。`\\wsl.localhost\` と
+旧来の `\\wsl$\` の双方を大小無視で受理する）。それ以外の一般の UNC 共有ルート（`\\server\share`、
+先頭コンポーネントが `Prefix::UNC` / `Prefix::VerbatimUNC`）には親が無い（`None`、#2107）——`drives://`
+はドライブレターしか含まないため、共有ルートをそこへ繋ぐと「偽の階層」ができてしまう。ドライブルート
+（`C:\`、`Prefix::Disk` / `Prefix::VerbatimDisk`）だけが従来どおり「ドライブ」セクション
+（`drives://`）へ繋がる。
 
 ### `join(child: &str) -> Option<VirtualPath>`
 
@@ -390,6 +394,7 @@ UNC 共有ルート（`\\server\share`）は `Path::parent()` が `None` を返�
 |------|--------|
 | `Physical("C:\foo\bar.txt")` | `Some("bar.txt")` |
 | `Physical(r"\\wsl.localhost\Ubuntu")` | `Some("Ubuntu")` — UNC 共有ルートは `Path::file_name()` が `None` なので、WSL のみディストリビューション名へフォールバックする (#658) |
+| `Physical("C:\")` / `Physical(r"\\server\share")` | `None` — ルートに名前は無い。消費側（パンくず・タブ名等）は `address_bar_path()` へフォールバックする (#2107) |
 | `Archive { internal: "" }` | アーカイブファイル名（例: `"archive.zip"`） |
 | `Archive { internal: "folder/file.txt" }` | `Some("file.txt")` |
 | `Shell("::{GUID}")` | 最後の `\` 以降を簡易的な表示名として返す（区切りが無ければ parsing name 全体）。正確な仮想フォルダー名は別途シェル API で取得する |
