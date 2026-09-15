@@ -4,6 +4,7 @@ use crate::domain::error::AppError;
 use crate::tests::mocks::file_system_mock::MockFileSystem;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 pub struct MockArchiveProvider;
 
@@ -11,16 +12,25 @@ impl ArchiveProvider for MockArchiveProvider {
     fn supported_extensions(&self) -> &[&str] {
         &["zip"]
     }
-    fn list_entries(&self, _: &Path) -> Result<Vec<ArchiveEntry>, AppError> {
+    fn list_entries(
+        &self,
+        _: &Path,
+        _: Option<&AtomicBool>,
+    ) -> Result<Vec<ArchiveEntry>, AppError> {
         Ok(vec![])
     }
-    fn list_directory(&self, _: &Path, _: &Path) -> Result<Vec<ArchiveEntry>, AppError> {
+    fn list_directory(
+        &self,
+        _: &Path,
+        _: &Path,
+        _: Option<&AtomicBool>,
+    ) -> Result<Vec<ArchiveEntry>, AppError> {
         Ok(vec![])
     }
-    fn exists(&self, _: &Path, _: &Path) -> bool {
+    fn exists(&self, _: &Path, _: &Path, _: Option<&AtomicBool>) -> bool {
         true
     }
-    fn read_entry(&self, _: &Path, _: &Path) -> Result<Vec<u8>, AppError> {
+    fn read_entry(&self, _: &Path, _: &Path, _: Option<&AtomicBool>) -> Result<Vec<u8>, AppError> {
         Ok(vec![])
     }
 }

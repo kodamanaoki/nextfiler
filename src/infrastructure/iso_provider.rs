@@ -14,6 +14,7 @@ use std::collections::HashSet;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::rc::Rc;
+use std::sync::atomic::AtomicBool;
 use std::time::SystemTime;
 
 mod udf;
@@ -34,21 +35,21 @@ impl<T: Read + Seek> ReadSeek for T {}
 /// `IsoView` は UDF か ISO 9660 のどちらか 1 つだけを持ち、`read` / `seek` の呼び出しの
 /// 中でしか借りない。
 #[derive(Clone)]
-struct SharedSource(Rc<RefCell<dyn ReadSeek>>);
+struct SharedSource<'a>(Rc<RefCell<dyn ReadSeek + 'a>>);
 
-impl SharedSource {
-    fn new(source: impl ReadSeek + 'static) -> Self {
+impl<'a> SharedSource<'a> {
+    fn new(source: impl ReadSeek + 'a) -> Self {
         Self(Rc::new(RefCell::new(source)))
     }
 }
 
-impl Read for SharedSource {
+impl Read for SharedSource<'_> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         self.0.borrow_mut().read(buf)
     }
 }
 
-impl Seek for SharedSource {
+impl Seek for SharedSource<'_> {
     fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
         self.0.borrow_mut().seek(pos)
     }
@@ -107,12 +108,12 @@ fn naive_to_system_time_with_offset(
 /// ISO は同じ内容を複数の名前空間で持てる（UDF / ISO 9660 の生名 / Rock Ridge / Joliet）。
 /// **どれを見るかを 1 か所で決めて全経路へ配る**——経路ごとに選ぶと、一覧に出た名前で
 /// `exists` が引けない・読めないという食い違いが出る。その 1 か所が [`IsoView::open`]。
-enum IsoView {
+enum IsoView<'a> {
     /// UDF 名前空間（#1856）。走査と読み取りは [`udf`] が持つ。
-    Udf(udf::UdfView),
+    Udf(udf::UdfView<'a>),
     /// ISO 9660 系。`namespace` が生名 / Rock Ridge / Joliet のどれを読むかを持つ。
     Iso9660 {
-        image: IsoImage<SharedSource>,
+        image: IsoImage<SharedSource<'a>>,
         namespace: IsoNamespace,
         /// 読み口の失敗の記録。走査・読み取りの失敗を「壊れている」「読めない 1 件」と
         /// 見なす前に見る（#2088）。
@@ -175,7 +176,7 @@ enum EntryBody {
     Iso9660(Box<DirEntry>),
 }
 
-impl IsoView {
+impl<'a> IsoView<'a> {
     /// 使う名前空間を決める。**優先順を書き下すのはここだけ**。
     ///
     /// 順は **UDF → Rock Ridge → Joliet → ISO 9660 の生名**。
@@ -194,11 +195,11 @@ impl IsoView {
     ///
     /// Rock Ridge を Joliet より上に置くのは、NM が全エントリに入るのが普通で、
     /// Joliet の 64 文字上限も受けないため（両方持つ ISO で実測）。
-    fn open(archive_path: &Path) -> Result<Self, AppError> {
+    fn open(archive_path: &Path, cancel: Option<&'a AtomicBool>) -> Result<Self, AppError> {
         // `archive_path` を [`ArchiveSource`] 経由で開く（#2088）。NAS 上の一過性ネットワーク
         // エラーは `ArchiveSource` が自動的に開き直して再開する。UDF と ISO 9660 の両方の
         // 試行がこの 1 回の open に乗る（[`SharedSource`]）。
-        let source = ArchiveSource::open(archive_path, None).map_err(AppError::Io)?;
+        let source = ArchiveSource::open(archive_path, cancel).map_err(AppError::Io)?;
         let failure = source.failure();
         Self::open_with(source, failure)
     }
@@ -209,10 +210,7 @@ impl IsoView {
     /// 名前空間の選択はどれも読み口を読む。そこで再開を使い切った失敗を、UDF 側は
     /// 「UDF でない」と見なして ISO 9660 へ落ち、ISO 9660 側は文字列に潰して「壊れている」に
     /// する——どちらも環境側の失敗を別の答えに化けさせる。
-    fn open_with(
-        source: impl ReadSeek + 'static,
-        failure: SourceFailure,
-    ) -> Result<Self, AppError> {
+    fn open_with(source: impl ReadSeek + 'a, failure: SourceFailure) -> Result<Self, AppError> {
         let mut source = SharedSource::new(source);
 
         // UDF として開けなかったら黙って ISO 9660 へ落ちる。UDF を持たない ISO が
@@ -354,7 +352,7 @@ impl IsoView {
 
 impl IsoNamespace {
     /// ISO 9660 系のうちどれを読むかを決める。順序の根拠は [`IsoView::open`] にある。
-    fn select(image: &IsoImage<SharedSource>) -> Self {
+    fn select(image: &IsoImage<SharedSource<'_>>) -> Self {
         let best = image.root_dir();
         let entry_type = best.entry_type();
 
@@ -415,7 +413,7 @@ impl IsoNamespace {
 /// 先頭 3 バイトだけを見るので正しく、ここではそちらを使う。
 ///
 /// 複数の SVD があれば水準の高いほうを採る。
-fn find_joliet_root(image: &IsoImage<SharedSource>) -> Option<DirectoryRef> {
+fn find_joliet_root(image: &IsoImage<SharedSource<'_>>) -> Option<DirectoryRef> {
     let mut best: Option<(JolietLevel, DirectoryRef)> = None;
 
     for descriptor in image.read_volume_descriptors() {
@@ -486,7 +484,7 @@ fn entry_last_modified(entry: &DirEntry) -> Option<SystemTime> {
 /// 「不完全な一覧」に化ける。
 fn collect_entries_recursive(
     entries: &mut Vec<ArchiveEntry>,
-    view: &IsoView,
+    view: &IsoView<'_>,
     dir: DirRef,
     parent_path: &str,
     visited: &mut HashSet<u64>,
@@ -533,7 +531,7 @@ fn collect_entries_recursive(
 
 /// 開いたイメージの全エントリ（`list_entries` の実体）。読み口を差し替えたテストから呼べるよう、
 /// 開く処理とは分けてある。
-fn entries_of(view: &IsoView) -> Result<Vec<ArchiveEntry>, AppError> {
+fn entries_of(view: &IsoView<'_>) -> Result<Vec<ArchiveEntry>, AppError> {
     let root = view.root();
     let mut entries = Vec::new();
     let mut visited = HashSet::from([root.id()]);
@@ -558,7 +556,7 @@ fn path_components(internal_path: &str) -> Vec<&str> {
 /// 途中のディレクトリが壊れていて読めないのも「見つからない」だが、**読み口の失敗
 /// （`AppError::Io`）だけは伝える**（#2088 セルフレビュー）——潰すと NAS の瞬断が
 /// 「Directory not found」「Entry not found」に化ける。
-fn open_dir_at(view: &IsoView, internal_path: &str) -> Result<Option<DirRef>, AppError> {
+fn open_dir_at(view: &IsoView<'_>, internal_path: &str) -> Result<Option<DirRef>, AppError> {
     let mut current = view.root();
     for component in path_components(internal_path) {
         let items = match view.read_dir(current) {
@@ -604,18 +602,23 @@ impl ArchiveProvider for IsoArchiveProvider {
         &["iso"]
     }
 
-    fn list_entries(&self, archive_path: &Path) -> Result<Vec<ArchiveEntry>, AppError> {
-        entries_of(&IsoView::open(archive_path)?)
+    fn list_entries(
+        &self,
+        archive_path: &Path,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Vec<ArchiveEntry>, AppError> {
+        entries_of(&IsoView::open(archive_path, cancel)?)
     }
 
     fn list_directory(
         &self,
         archive_path: &Path,
         internal_path: &Path,
+        cancel: Option<&AtomicBool>,
     ) -> Result<Vec<ArchiveEntry>, AppError> {
         let path_str = normalize_internal_path(internal_path);
 
-        let view = IsoView::open(archive_path)?;
+        let view = IsoView::open(archive_path, cancel)?;
         let dir = open_dir_at(&view, &path_str)?.ok_or_else(|| {
             AppError::ArchiveError(format!("Directory not found: {path_str}").into())
         })?;
@@ -653,13 +656,13 @@ impl ArchiveProvider for IsoArchiveProvider {
         Ok(entries)
     }
 
-    fn exists(&self, archive_path: &Path, entry_path: &Path) -> bool {
+    fn exists(&self, archive_path: &Path, entry_path: &Path, cancel: Option<&AtomicBool>) -> bool {
         let path_str = normalize_internal_path(entry_path);
         if path_str.is_empty() {
             return true;
         }
 
-        let Ok(view) = IsoView::open(archive_path) else {
+        let Ok(view) = IsoView::open(archive_path, cancel) else {
             return false;
         };
         let Some((parent_path, target_name)) = split_parent(&path_str) else {
@@ -677,8 +680,13 @@ impl ArchiveProvider for IsoArchiveProvider {
             .any(|item| item.name.eq_ignore_ascii_case(target_name))
     }
 
-    fn read_entry(&self, archive_path: &Path, entry_path: &Path) -> Result<Vec<u8>, AppError> {
-        read_entry_limited(archive_path, entry_path, None)
+    fn read_entry(
+        &self,
+        archive_path: &Path,
+        entry_path: &Path,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Vec<u8>, AppError> {
+        read_entry_limited(archive_path, entry_path, None, cancel)
     }
 
     /// ISO は非圧縮なので展開比による増幅は無いが、申告サイズぶんのバッファを**読む前に
@@ -691,8 +699,9 @@ impl ArchiveProvider for IsoArchiveProvider {
         archive_path: &Path,
         entry_path: &Path,
         limit: u64,
+        cancel: Option<&AtomicBool>,
     ) -> Result<Vec<u8>, AppError> {
-        read_entry_limited(archive_path, entry_path, Some(limit))
+        read_entry_limited(archive_path, entry_path, Some(limit), cancel)
     }
 }
 
@@ -701,12 +710,13 @@ fn read_entry_limited(
     archive_path: &Path,
     entry_path: &Path,
     limit: Option<u64>,
+    cancel: Option<&AtomicBool>,
 ) -> Result<Vec<u8>, AppError> {
     let path_str = normalize_internal_path(entry_path);
     let not_found =
         || AppError::ArchiveError(format!("Entry not found: {path_str}").into()) as AppError;
 
-    let view = IsoView::open(archive_path)?;
+    let view = IsoView::open(archive_path, cancel)?;
     let (parent_path, target_name) = split_parent(&path_str).ok_or_else(not_found)?;
     let dir = open_dir_at(&view, parent_path)?.ok_or_else(not_found)?;
 
@@ -743,7 +753,7 @@ fn iso_io_error(error: hadris_iso::Error) -> std::io::Error {
 /// （`Error::erase`）ので、[`iso_io_error`] で戻しても raw os error は消えている。読み口が
 /// 記録していれば、そちらの原因（os error 59 など）をそのまま返す。
 fn read_entry_prefix(
-    image: &IsoImage<SharedSource>,
+    image: &IsoImage<SharedSource<'_>>,
     entry: &DirEntry,
     limit: u64,
     failure: &SourceFailure,
@@ -827,7 +837,9 @@ mod tests {
     /// レコードが `SUBDIR` → `HELLO.TXT` の順なので、間に `SUBDIR` の中身が挟まる。
     #[test]
     fn test_iso_list_entries() {
-        let entries = IsoArchiveProvider.list_entries(&fixture_path()).unwrap();
+        let entries = IsoArchiveProvider
+            .list_entries(&fixture_path(), None)
+            .unwrap();
 
         // list_entries の name はルートからのフルパス（= path と同値）。
         assert_eq!(
@@ -855,7 +867,7 @@ mod tests {
     #[test]
     fn test_iso_list_directory_root() {
         let entries = IsoArchiveProvider
-            .list_directory(&fixture_path(), Path::new(""))
+            .list_directory(&fixture_path(), Path::new(""), None)
             .unwrap();
 
         // ルート直下はディレクトリが先、その中で名前順。
@@ -880,7 +892,7 @@ mod tests {
         let provider = IsoArchiveProvider;
 
         let sub = provider
-            .list_directory(&iso_path, Path::new(SUBDIR))
+            .list_directory(&iso_path, Path::new(SUBDIR), None)
             .unwrap();
 
         // list_directory の name は直下のエントリ名だけ、path はルートからのフルパス。
@@ -898,7 +910,7 @@ mod tests {
         // ディレクトリの照合は大文字小文字を区別しない（ISO 9660 の生名は大文字だが、
         // 利用者が入力する内部パスの表記は揃わないため）。
         let lowercase = provider
-            .list_directory(&iso_path, Path::new(&SUBDIR.to_lowercase()))
+            .list_directory(&iso_path, Path::new(&SUBDIR.to_lowercase()), None)
             .unwrap();
         assert_eq!(
             lowercase
@@ -910,7 +922,7 @@ mod tests {
 
         assert!(
             provider
-                .list_directory(&iso_path, Path::new("NO_SUCH_DIR"))
+                .list_directory(&iso_path, Path::new("NO_SUCH_DIR"), None)
                 .is_err(),
             "存在しないディレクトリの列挙はエラーにすべき"
         );
@@ -920,7 +932,7 @@ mod tests {
     fn test_iso_exists_root() {
         let iso_path = fixture_path();
         let provider = IsoArchiveProvider;
-        assert!(provider.exists(&iso_path, Path::new("")));
+        assert!(provider.exists(&iso_path, Path::new(""), None));
     }
 
     #[test]
@@ -931,18 +943,22 @@ mod tests {
         // ルート直下のファイル・ディレクトリ・その配下のファイルをそれぞれ明示的に見る。
         for path in [ROOT_FILE, SUBDIR, INNER_PATH] {
             assert!(
-                provider.exists(&iso_path, Path::new(path)),
+                provider.exists(&iso_path, Path::new(path), None),
                 "{path} はフィクスチャに存在する"
             );
         }
 
-        assert!(!provider.exists(&iso_path, Path::new(MISSING)));
+        assert!(!provider.exists(&iso_path, Path::new(MISSING), None));
         assert!(
-            !provider.exists(&iso_path, Path::new(&format!("{SUBDIR}/{MISSING}"))),
+            !provider.exists(&iso_path, Path::new(&format!("{SUBDIR}/{MISSING}")), None),
             "親ディレクトリが存在しても、その配下に無い名前は存在しない"
         );
         assert!(
-            !provider.exists(&iso_path, Path::new(&format!("{MISSING}/{INNER_FILE}"))),
+            !provider.exists(
+                &iso_path,
+                Path::new(&format!("{MISSING}/{INNER_FILE}")),
+                None
+            ),
             "親ディレクトリを解決できない場合も存在しない"
         );
     }
@@ -955,17 +971,17 @@ mod tests {
     fn bounded_read_returns_only_the_prefix() {
         let iso_path = fixture_path();
         let provider = IsoArchiveProvider;
-        let entries = provider.list_entries(&iso_path).unwrap();
+        let entries = provider.list_entries(&iso_path, None).unwrap();
         let file_entry = entries
             .iter()
             .find(|e| !e.is_dir && e.size > 4)
             .expect("fixture should contain a file entry");
 
         let whole = provider
-            .read_entry(&iso_path, Path::new(&file_entry.path))
+            .read_entry(&iso_path, Path::new(&file_entry.path), None)
             .expect("read_entry");
         let prefix = provider
-            .read_entry_bounded(&iso_path, Path::new(&file_entry.path), 4)
+            .read_entry_bounded(&iso_path, Path::new(&file_entry.path), 4, None)
             .expect("read_entry_bounded");
 
         assert_eq!(prefix.len(), 4);
@@ -973,7 +989,7 @@ mod tests {
 
         // 上限がエントリ全体より大きければ切り詰めない。
         let all = provider
-            .read_entry_bounded(&iso_path, Path::new(&file_entry.path), 1 << 20)
+            .read_entry_bounded(&iso_path, Path::new(&file_entry.path), 1 << 20, None)
             .expect("read_entry_bounded");
         assert_eq!(all, whole);
     }
@@ -990,23 +1006,27 @@ mod tests {
 
         assert_eq!(
             provider
-                .read_entry(&iso_path, Path::new(ROOT_FILE))
+                .read_entry(&iso_path, Path::new(ROOT_FILE), None)
                 .unwrap(),
             ROOT_FILE_CONTENT
         );
         assert_eq!(
             provider
-                .read_entry(&iso_path, Path::new(INNER_PATH))
+                .read_entry(&iso_path, Path::new(INNER_PATH), None)
                 .unwrap(),
             INNER_CONTENT
         );
 
         assert!(
-            provider.read_entry(&iso_path, Path::new(MISSING)).is_err(),
+            provider
+                .read_entry(&iso_path, Path::new(MISSING), None)
+                .is_err(),
             "存在しないエントリの読み取りはエラーにすべき"
         );
         assert!(
-            provider.read_entry(&iso_path, Path::new(SUBDIR)).is_err(),
+            provider
+                .read_entry(&iso_path, Path::new(SUBDIR), None)
+                .is_err(),
             "ディレクトリはファイルとして読めない"
         );
     }
@@ -1179,7 +1199,11 @@ mod tests {
 
         // ルート直下はディレクトリが先、その中で名前順。
         assert_eq!(
-            summarize(&provider.list_directory(iso_path, Path::new("")).unwrap()),
+            summarize(
+                &provider
+                    .list_directory(iso_path, Path::new(""), None)
+                    .unwrap()
+            ),
             vec![
                 (JOLIET_DIR, JOLIET_DIR, true, 0, 0),
                 (JOLIET_LONG, JOLIET_LONG, false, long_size, long_size),
@@ -1191,7 +1215,7 @@ mod tests {
         assert_eq!(
             summarize(
                 &provider
-                    .list_directory(iso_path, Path::new(JOLIET_DIR))
+                    .list_directory(iso_path, Path::new(JOLIET_DIR), None)
                     .unwrap()
             ),
             vec![(
@@ -1205,7 +1229,7 @@ mod tests {
 
         // フラット列挙はレコード順のままなので、並べ替えてから突き合わせる
         // （順序は書き出し側の都合で、こちらの契約ではない）。
-        let mut flat = provider.list_entries(iso_path).unwrap();
+        let mut flat = provider.list_entries(iso_path, None).unwrap();
         flat.sort_by(|a, b| a.path.cmp(&b.path));
         assert_eq!(
             summarize(&flat),
@@ -1224,17 +1248,19 @@ mod tests {
             ]
         );
 
-        assert!(provider.exists(iso_path, Path::new(JOLIET_LONG)));
-        assert!(provider.exists(iso_path, Path::new(JOLIET_JA)));
-        assert!(provider.exists(iso_path, Path::new(&inner_path)));
+        assert!(provider.exists(iso_path, Path::new(JOLIET_LONG), None));
+        assert!(provider.exists(iso_path, Path::new(JOLIET_JA), None));
+        assert!(provider.exists(iso_path, Path::new(&inner_path), None));
 
         assert_eq!(
-            provider.read_entry(iso_path, Path::new(JOLIET_JA)).unwrap(),
+            provider
+                .read_entry(iso_path, Path::new(JOLIET_JA), None)
+                .unwrap(),
             JOLIET_JA_CONTENT
         );
         assert_eq!(
             provider
-                .read_entry(iso_path, Path::new(&inner_path))
+                .read_entry(iso_path, Path::new(&inner_path), None)
                 .unwrap(),
             JOLIET_INNER_CONTENT
         );
@@ -1296,14 +1322,14 @@ mod tests {
         assert_eq!(
             summarize(
                 &IsoArchiveProvider
-                    .list_directory(&iso_path, Path::new(""))
+                    .list_directory(&iso_path, Path::new(""), None)
                     .unwrap()
             ),
             vec![(RRIP_LONG, RRIP_LONG, false, size, size)]
         );
         assert_eq!(
             IsoArchiveProvider
-                .read_entry(&iso_path, Path::new(RRIP_LONG))
+                .read_entry(&iso_path, Path::new(RRIP_LONG), None)
                 .unwrap(),
             RRIP_LONG_CONTENT
         );
@@ -1389,7 +1415,11 @@ mod tests {
 
         // ルート直下はディレクトリが先、その中で名前順。
         assert_eq!(
-            summarize(&provider.list_directory(iso_path, Path::new("")).unwrap()),
+            summarize(
+                &provider
+                    .list_directory(iso_path, Path::new(""), None)
+                    .unwrap()
+            ),
             vec![
                 (UDF_DIR, UDF_DIR, true, 0, 0),
                 (UDF_LONG, UDF_LONG, false, long_size, long_size),
@@ -1402,7 +1432,7 @@ mod tests {
         assert_eq!(
             summarize(
                 &provider
-                    .list_directory(iso_path, Path::new(UDF_DIR))
+                    .list_directory(iso_path, Path::new(UDF_DIR), None)
                     .unwrap()
             ),
             vec![(
@@ -1416,7 +1446,7 @@ mod tests {
 
         // フラット列挙はレコード順のままなので、並べ替えてから突き合わせる
         // （順序は書き出し側の都合で、こちらの契約ではない）。
-        let mut flat = provider.list_entries(iso_path).unwrap();
+        let mut flat = provider.list_entries(iso_path, None).unwrap();
         flat.sort_by(|a, b| a.path.cmp(&b.path));
         assert_eq!(
             summarize(&flat),
@@ -1438,11 +1468,11 @@ mod tests {
 
         for path in [UDF_LONG, UDF_JA, UDF_EMOJI, UDF_DIR, inner_path.as_str()] {
             assert!(
-                provider.exists(iso_path, Path::new(path)),
+                provider.exists(iso_path, Path::new(path), None),
                 "{path} はフィクスチャに存在する"
             );
         }
-        assert!(!provider.exists(iso_path, Path::new(MISSING)));
+        assert!(!provider.exists(iso_path, Path::new(MISSING), None));
 
         for (path, content) in [
             (UDF_JA, UDF_JA_CONTENT),
@@ -1450,14 +1480,18 @@ mod tests {
             (inner_path.as_str(), UDF_INNER_CONTENT),
         ] {
             assert_eq!(
-                provider.read_entry(iso_path, Path::new(path)).unwrap(),
+                provider
+                    .read_entry(iso_path, Path::new(path), None)
+                    .unwrap(),
                 content,
                 "{path} の中身"
             );
         }
 
         assert!(
-            provider.read_entry(iso_path, Path::new(UDF_DIR)).is_err(),
+            provider
+                .read_entry(iso_path, Path::new(UDF_DIR), None)
+                .is_err(),
             "ディレクトリはファイルとして読めない"
         );
     }
@@ -1509,7 +1543,9 @@ mod tests {
     fn udf_entries_carry_the_modification_time() {
         let expected = udf_fixture_mtime();
         for name in ["udf_only.iso", "udf_iso9660.iso"] {
-            let entries = IsoArchiveProvider.list_entries(&fixture(name)).unwrap();
+            let entries = IsoArchiveProvider
+                .list_entries(&fixture(name), None)
+                .unwrap();
             assert!(!entries.is_empty());
             for entry in &entries {
                 assert_eq!(
@@ -1532,17 +1568,19 @@ mod tests {
         let provider = IsoArchiveProvider;
         let entry = Path::new(UDF_LONG);
 
-        let whole = provider.read_entry(&iso_path, entry).unwrap();
+        let whole = provider.read_entry(&iso_path, entry, None).unwrap();
         assert_eq!(whole, UDF_LONG_CONTENT);
 
-        let prefix = provider.read_entry_bounded(&iso_path, entry, 4).unwrap();
+        let prefix = provider
+            .read_entry_bounded(&iso_path, entry, 4, None)
+            .unwrap();
         assert_eq!(prefix.len(), 4);
         assert_eq!(prefix, whole[..4]);
 
         // 上限がエントリ全体より大きければ切り詰めない。
         assert_eq!(
             provider
-                .read_entry_bounded(&iso_path, entry, 1 << 20)
+                .read_entry_bounded(&iso_path, entry, 1 << 20, None)
                 .unwrap(),
             whole
         );
@@ -1604,7 +1642,7 @@ mod tests {
 
         // ルートの ICB は「そこへ戻ったら循環」という唯一の相手なので、決め打ちにせず
         // 実際に開いて引く。
-        let root_block = match IsoView::open(&fixture("udf_only.iso")).expect("開ける") {
+        let root_block = match IsoView::open(&fixture("udf_only.iso"), None).expect("開ける") {
             IsoView::Udf(view) => view.root().logical_block_num,
             IsoView::Iso9660 { .. } => panic!("UDF として開けるフィクスチャのはず"),
         };
@@ -1616,7 +1654,7 @@ mod tests {
 
         let iso_path = write_iso(&dir, "cycle.iso", &bytes);
         let entries = IsoArchiveProvider
-            .list_entries(&iso_path)
+            .list_entries(&iso_path, None)
             .expect("循環していても列挙は返る");
 
         // `UDF_DIR` はルート自身を指すようになったので、そこへは降りない。
@@ -1640,7 +1678,9 @@ mod tests {
     /// をここで固定する（`parse_vrs` は LBA 16 から 16 セクターしか走査しない）。
     #[test]
     fn plain_iso9660_is_unaffected_by_the_udf_probe() {
-        let entries = IsoArchiveProvider.list_entries(&fixture_path()).unwrap();
+        let entries = IsoArchiveProvider
+            .list_entries(&fixture_path(), None)
+            .unwrap();
         assert_eq!(
             entries.iter().map(|e| e.path.as_str()).collect::<Vec<_>>(),
             vec![SUBDIR, INNER_PATH, ROOT_FILE]
@@ -1664,7 +1704,7 @@ mod tests {
     }
 
     /// `script` から `IsoView` を開く（本番の `IsoView::open` と同じ経路で読み口だけ差し替え）。
-    fn open_view(script: Script) -> Result<IsoView, AppError> {
+    fn open_view(script: Script) -> Result<IsoView<'static>, AppError> {
         let source =
             ArchiveSource::with_opener(script, Duration::ZERO, None).expect("open は成功する");
         let failure = source.failure();

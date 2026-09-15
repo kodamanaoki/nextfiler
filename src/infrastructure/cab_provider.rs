@@ -7,6 +7,7 @@ use crate::infrastructure::local_filesystem::archive_source::{
 use std::collections::HashSet;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 use std::time::SystemTime;
 
 #[derive(Default)]
@@ -143,8 +144,11 @@ struct OpenedCabinet<R: Read + Seek> {
 
 /// `archive_path` を [`ArchiveSource`] 経由で開く（#2088）。NAS 上の一過性ネットワークエラーは
 /// `ArchiveSource` が自動的に開き直して再開する。
-fn open_cabinet(archive_path: &Path) -> Result<OpenedCabinet<ArchiveSource<'static>>, AppError> {
-    let source = ArchiveSource::open(archive_path, None).map_err(AppError::Io)?;
+fn open_cabinet<'a>(
+    archive_path: &Path,
+    cancel: Option<&'a AtomicBool>,
+) -> Result<OpenedCabinet<ArchiveSource<'a>>, AppError> {
+    let source = ArchiveSource::open(archive_path, cancel).map_err(AppError::Io)?;
     open_cabinet_with(source)
 }
 
@@ -153,9 +157,9 @@ fn open_cabinet(archive_path: &Path) -> Result<OpenedCabinet<ArchiveSource<'stat
 /// **読み口の記録は先に見る**（#2088）。`cab::Cabinet::new` はヘッダーを読む途中で読み口が
 /// 再開を使い切ると、その I/O 失敗を `io::Error` のまま返す。それを文字列に潰して
 /// `ArchiveError` へ落とすと、環境側の失敗が「壊れている」に化ける。
-fn open_cabinet_with<O: SourceOpener>(
-    mut source: ArchiveSource<'static, O>,
-) -> Result<OpenedCabinet<ArchiveSource<'static, O>>, AppError> {
+fn open_cabinet_with<'a, O: SourceOpener>(
+    mut source: ArchiveSource<'a, O>,
+) -> Result<OpenedCabinet<ArchiveSource<'a, O>>, AppError> {
     let failure = source.failure();
     let raw_names = read_raw_file_names(&mut source)?;
     source.seek(SeekFrom::Start(0)).map_err(AppError::Io)?;
@@ -202,8 +206,11 @@ fn entries_from<R: Read + Seek>(opened: &OpenedCabinet<R>) -> Vec<ArchiveEntry> 
     entries
 }
 
-fn collect_all_entries(archive_path: &Path) -> Result<Vec<ArchiveEntry>, AppError> {
-    Ok(entries_from(&open_cabinet(archive_path)?))
+fn collect_all_entries(
+    archive_path: &Path,
+    cancel: Option<&AtomicBool>,
+) -> Result<Vec<ArchiveEntry>, AppError> {
+    Ok(entries_from(&open_cabinet(archive_path, cancel)?))
 }
 
 impl ArchiveProvider for CabArchiveProvider {
@@ -211,16 +218,21 @@ impl ArchiveProvider for CabArchiveProvider {
         &["cab"]
     }
 
-    fn list_entries(&self, archive_path: &Path) -> Result<Vec<ArchiveEntry>, AppError> {
-        collect_all_entries(archive_path)
+    fn list_entries(
+        &self,
+        archive_path: &Path,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Vec<ArchiveEntry>, AppError> {
+        collect_all_entries(archive_path, cancel)
     }
 
     fn list_directory(
         &self,
         archive_path: &Path,
         internal_path: &Path,
+        cancel: Option<&AtomicBool>,
     ) -> Result<Vec<ArchiveEntry>, AppError> {
-        let all_entries = collect_all_entries(archive_path)?;
+        let all_entries = collect_all_entries(archive_path, cancel)?;
 
         let target_dir = normalize_cab_path(&internal_path.to_string_lossy());
         let target_prefix = if target_dir.is_empty() {
@@ -294,13 +306,13 @@ impl ArchiveProvider for CabArchiveProvider {
         Ok(entries)
     }
 
-    fn exists(&self, archive_path: &Path, entry_path: &Path) -> bool {
+    fn exists(&self, archive_path: &Path, entry_path: &Path, cancel: Option<&AtomicBool>) -> bool {
         let path_str = normalize_cab_path(&entry_path.to_string_lossy());
         if path_str.is_empty() {
             return true;
         }
 
-        let Ok(entries) = collect_all_entries(archive_path) else {
+        let Ok(entries) = collect_all_entries(archive_path, cancel) else {
             return false;
         };
 
@@ -312,8 +324,13 @@ impl ArchiveProvider for CabArchiveProvider {
         entries.iter().any(|e| e.path.starts_with(&dir_prefix))
     }
 
-    fn read_entry(&self, archive_path: &Path, entry_path: &Path) -> Result<Vec<u8>, AppError> {
-        read_entry_limited(archive_path, entry_path, u64::MAX)
+    fn read_entry(
+        &self,
+        archive_path: &Path,
+        entry_path: &Path,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Vec<u8>, AppError> {
+        read_entry_limited(archive_path, entry_path, u64::MAX, cancel)
     }
 
     /// ヘッダーの申告サイズは見ずに、展開するバイト数そのものを `limit` で抑える（#1091）。
@@ -322,8 +339,9 @@ impl ArchiveProvider for CabArchiveProvider {
         archive_path: &Path,
         entry_path: &Path,
         limit: u64,
+        cancel: Option<&AtomicBool>,
     ) -> Result<Vec<u8>, AppError> {
-        read_entry_limited(archive_path, entry_path, limit)
+        read_entry_limited(archive_path, entry_path, limit, cancel)
     }
 }
 
@@ -332,8 +350,9 @@ fn read_entry_limited(
     archive_path: &Path,
     entry_path: &Path,
     limit: u64,
+    cancel: Option<&AtomicBool>,
 ) -> Result<Vec<u8>, AppError> {
-    read_entry_from(&mut open_cabinet(archive_path)?, entry_path, limit)
+    read_entry_from(&mut open_cabinet(archive_path, cancel)?, entry_path, limit)
 }
 
 /// 開いた CAB からエントリ内容を先頭 `limit` バイトまで読む（[`read_entry_limited`] の実体）。
@@ -449,13 +468,13 @@ mod tests {
         let provider = CabArchiveProvider;
         assert_eq!(
             provider
-                .read_entry_bounded(&cab_path, Path::new("big.bin"), 64)
+                .read_entry_bounded(&cab_path, Path::new("big.bin"), 64, None)
                 .expect("read_entry_bounded"),
             &content[..64]
         );
         assert_eq!(
             provider
-                .read_entry_bounded(&cab_path, Path::new("big.bin"), 1 << 20)
+                .read_entry_bounded(&cab_path, Path::new("big.bin"), 1 << 20, None)
                 .expect("read_entry_bounded"),
             content
         );
@@ -486,7 +505,7 @@ mod tests {
         writer.finish().expect("finish cabinet");
 
         let entry = CabArchiveProvider
-            .list_entries(&cab_path)
+            .list_entries(&cab_path, None)
             .expect("list_entries")
             .into_iter()
             .find(|e| e.name == "stamped.txt")
@@ -503,7 +522,7 @@ mod tests {
     #[test]
     fn test_cab_provider_nonexistent_file() {
         let provider = CabArchiveProvider;
-        let result = provider.list_entries(Path::new("nonexistent.cab"));
+        let result = provider.list_entries(Path::new("nonexistent.cab"), None);
         assert!(result.is_err());
     }
 

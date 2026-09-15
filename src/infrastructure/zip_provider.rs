@@ -11,15 +11,17 @@ use std::collections::HashMap;
 use std::io::{Read, Seek};
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use zip::read::ZipArchive;
 
 /// `archive_path` を [`ArchiveSource`] 経由で開く（#2082）。NAS 上の一過性ネットワークエラーは
 /// `ArchiveSource` が自動的に開き直して再開する（展開側 [`crate::infrastructure::local_filesystem::archive`]
-/// と共有する読み口）。
-fn open_archive(
+/// と共有する読み口）。`cancel` は再開待ちを止めるためのトークン（#2090）。
+fn open_archive<'a>(
     archive_path: &Path,
-) -> Result<(ZipArchive<ArchiveSource<'static>>, SourceFailure), AppError> {
-    let source = ArchiveSource::open(archive_path, None).map_err(AppError::Io)?;
+    cancel: Option<&'a AtomicBool>,
+) -> Result<(ZipArchive<ArchiveSource<'a>>, SourceFailure), AppError> {
+    let source = ArchiveSource::open(archive_path, cancel).map_err(AppError::Io)?;
     open_archive_with(source)
 }
 
@@ -34,9 +36,9 @@ fn open_archive(
 /// `by_index_decrypt` はエントリごとにローカルヘッダーを読み口から seek / read するので、
 /// そこで再開を使い切った失敗も同じく `ZipError::Io` で来る。素通しにすると、列挙は
 /// 「該当エントリを黙って飛ばす」、取り出しは「entry not found」「壊れている」に化ける。
-pub(crate) fn open_archive_with<O: SourceOpener>(
-    source: ArchiveSource<'static, O>,
-) -> Result<(ZipArchive<ArchiveSource<'static, O>>, SourceFailure), AppError> {
+pub(crate) fn open_archive_with<'a, O: SourceOpener>(
+    source: ArchiveSource<'a, O>,
+) -> Result<(ZipArchive<ArchiveSource<'a, O>>, SourceFailure), AppError> {
     let failure = source.failure();
     let archive =
         ZipArchive::new(source).map_err(|e| zip_failure_or_io(&failure, e, archive_error))?;
@@ -174,8 +176,9 @@ impl ZipArchiveProvider {
         archive_path: &Path,
         entry_path: &Path,
         limit: u64,
+        cancel: Option<&AtomicBool>,
     ) -> Result<Vec<u8>, AppError> {
-        let (mut archive, failure) = open_archive(archive_path)?;
+        let (mut archive, failure) = open_archive(archive_path, cancel)?;
 
         let path_str = zip_utils::normalize_path(&entry_path.to_string_lossy());
         let code_page = self.code_page_for(archive_path);
@@ -233,8 +236,12 @@ impl ArchiveProvider for ZipArchiveProvider {
         true
     }
 
-    fn list_entries(&self, archive_path: &Path) -> Result<Vec<ArchiveEntry>, AppError> {
-        let (mut archive, failure) = open_archive(archive_path)?;
+    fn list_entries(
+        &self,
+        archive_path: &Path,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Vec<ArchiveEntry>, AppError> {
+        let (mut archive, failure) = open_archive(archive_path, cancel)?;
         entries_of(&mut archive, &failure, self.code_page_for(archive_path))
     }
 
@@ -242,8 +249,9 @@ impl ArchiveProvider for ZipArchiveProvider {
         &self,
         archive_path: &Path,
         internal_path: &Path,
+        cancel: Option<&AtomicBool>,
     ) -> Result<Vec<ArchiveEntry>, AppError> {
-        let (mut archive, failure) = open_archive(archive_path)?;
+        let (mut archive, failure) = open_archive(archive_path, cancel)?;
 
         // 1. パス正規化と検索プレフィックスの生成
         let target_dir = zip_utils::normalize_path(&internal_path.to_string_lossy());
@@ -360,7 +368,7 @@ impl ArchiveProvider for ZipArchiveProvider {
         Ok(entries)
     }
 
-    fn exists(&self, archive_path: &Path, entry_path: &Path) -> bool {
+    fn exists(&self, archive_path: &Path, entry_path: &Path, cancel: Option<&AtomicBool>) -> bool {
         let path_str = zip_utils::normalize_path(&entry_path.to_string_lossy());
         // ルートは書庫を開かずに「在る」と答える（`SevenZArchiveProvider::exists` の doc を参照。
         // 読めるかどうかは列挙の仕事で、ここで潰すと理由が失われる）。
@@ -368,7 +376,7 @@ impl ArchiveProvider for ZipArchiveProvider {
             return true;
         }
 
-        let (mut archive, failure) = match open_archive(archive_path) {
+        let (mut archive, failure) = match open_archive(archive_path, cancel) {
             Ok(opened) => opened,
             Err(_) => return false,
         };
@@ -409,8 +417,13 @@ impl ArchiveProvider for ZipArchiveProvider {
         false
     }
 
-    fn read_entry(&self, archive_path: &Path, entry_path: &Path) -> Result<Vec<u8>, AppError> {
-        self.read_entry_limited(archive_path, entry_path, u64::MAX)
+    fn read_entry(
+        &self,
+        archive_path: &Path,
+        entry_path: &Path,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Vec<u8>, AppError> {
+        self.read_entry_limited(archive_path, entry_path, u64::MAX, cancel)
     }
 
     /// ヘッダーの申告サイズは見ずに、実際に展開するバイト数を `limit` で抑える（#1091）。
@@ -419,8 +432,9 @@ impl ArchiveProvider for ZipArchiveProvider {
         archive_path: &Path,
         entry_path: &Path,
         limit: u64,
+        cancel: Option<&AtomicBool>,
     ) -> Result<Vec<u8>, AppError> {
-        self.read_entry_limited(archive_path, entry_path, limit)
+        self.read_entry_limited(archive_path, entry_path, limit, cancel)
     }
 }
 
@@ -466,27 +480,27 @@ mod tests {
 
         // list_entries
         let entries = provider
-            .list_entries(&zip_path)
+            .list_entries(&zip_path, None)
             .expect("Failed to list entries");
         assert!(entries.iter().any(|e| e.name == "hello.txt"));
         assert!(entries.iter().any(|e| e.name == "folder/"));
 
         // exists
-        assert!(provider.exists(&zip_path, Path::new("hello.txt")));
-        assert!(provider.exists(&zip_path, Path::new("folder")));
-        assert!(provider.exists(&zip_path, Path::new("folder/inner.txt")));
-        assert!(!provider.exists(&zip_path, Path::new("nonexistent")));
+        assert!(provider.exists(&zip_path, Path::new("hello.txt"), None));
+        assert!(provider.exists(&zip_path, Path::new("folder"), None));
+        assert!(provider.exists(&zip_path, Path::new("folder/inner.txt"), None));
+        assert!(!provider.exists(&zip_path, Path::new("nonexistent"), None));
 
         // list_directory
         let root_dir_entries = provider
-            .list_directory(&zip_path, Path::new(""))
+            .list_directory(&zip_path, Path::new(""), None)
             .expect("Failed to list root directory");
         assert!(root_dir_entries.iter().any(|e| e.name == "hello.txt"));
         assert!(root_dir_entries.iter().any(|e| e.name == "folder"));
         assert_eq!(root_dir_entries.len(), 2);
 
         let sub_dir_entries = provider
-            .list_directory(&zip_path, Path::new("folder"))
+            .list_directory(&zip_path, Path::new("folder"), None)
             .expect("Failed to list sub directory");
         assert!(sub_dir_entries.iter().any(|e| e.name == "inner.txt"));
         assert_eq!(sub_dir_entries.len(), 1);
@@ -497,12 +511,12 @@ mod tests {
         // アーカイブの取り出しにも使うため常時コンパイルされる（`ArchiveProvider::read_entry`
         // の doc を参照）。CI は既定 feature で走るので、ゲートしたままでは検証されない（#1230）。
         let content = provider
-            .read_entry(&zip_path, Path::new("hello.txt"))
+            .read_entry(&zip_path, Path::new("hello.txt"), None)
             .expect("Failed to read entry");
         assert_eq!(content, b"Hello World");
 
         let inner_content = provider
-            .read_entry(&zip_path, Path::new("folder/inner.txt"))
+            .read_entry(&zip_path, Path::new("folder/inner.txt"), None)
             .expect("Failed to read inner entry");
         assert_eq!(inner_content, b"Inner");
     }
@@ -550,13 +564,13 @@ mod tests {
 
         assert!(
             provider
-                .read_entry(&zip_path, Path::new("big.bin"))
+                .read_entry(&zip_path, Path::new("big.bin"), None)
                 .is_err(),
             "末尾まで読む実装は CRC 照合で失敗するはず（テストの前提の確認）"
         );
 
         let prefix = provider
-            .read_entry_bounded(&zip_path, Path::new("big.bin"), MARKER.len() as u64)
+            .read_entry_bounded(&zip_path, Path::new("big.bin"), MARKER.len() as u64, None)
             .expect("上限まで読むだけなら壊れた末尾に触れないので成功するはず");
         assert_eq!(prefix, MARKER);
     }
@@ -578,7 +592,7 @@ mod tests {
 
         let provider = ZipArchiveProvider::default();
         let bytes = provider
-            .read_entry_bounded(&zip_path, Path::new("hello.txt"), 1024)
+            .read_entry_bounded(&zip_path, Path::new("hello.txt"), 1024, None)
             .expect("Failed to read entry");
         assert_eq!(bytes, b"Hello World");
     }
@@ -607,7 +621,7 @@ mod tests {
         let provider = ZipArchiveProvider::default();
 
         let listed = provider
-            .list_entries(&zip_path)
+            .list_entries(&zip_path, None)
             .expect("list_entries")
             .into_iter()
             .find(|e| e.name == "folder/stamped.txt")
@@ -619,7 +633,7 @@ mod tests {
 
         // list_directory は別経路で last_modified を組み立てるので、そちらも確認する
         let in_dir = provider
-            .list_directory(&zip_path, Path::new("folder"))
+            .list_directory(&zip_path, Path::new("folder"), None)
             .expect("list_directory")
             .into_iter()
             .find(|e| e.name == "stamped.txt")
@@ -662,33 +676,37 @@ mod tests {
 
         // exists
         assert!(
-            provider.exists(&zip_path, Path::new("a")),
+            provider.exists(&zip_path, Path::new("a"), None),
             "Implicit dir 'a' should exist"
         );
         assert!(
-            provider.exists(&zip_path, Path::new("a/b")),
+            provider.exists(&zip_path, Path::new("a/b"), None),
             "Implicit dir 'a/b' should exist"
         );
         assert!(
-            provider.exists(&zip_path, Path::new("a/b/c.txt")),
+            provider.exists(&zip_path, Path::new("a/b/c.txt"), None),
             "File 'a/b/c.txt' should exist"
         );
 
         // list_directory - root
-        let root_entries = provider.list_directory(&zip_path, Path::new("")).unwrap();
+        let root_entries = provider
+            .list_directory(&zip_path, Path::new(""), None)
+            .unwrap();
         assert_eq!(root_entries.len(), 1);
         assert_eq!(root_entries[0].name, "a");
         assert!(root_entries[0].is_dir);
 
         // list_directory - a
-        let a_entries = provider.list_directory(&zip_path, Path::new("a")).unwrap();
+        let a_entries = provider
+            .list_directory(&zip_path, Path::new("a"), None)
+            .unwrap();
         assert_eq!(a_entries.len(), 1);
         assert_eq!(a_entries[0].name, "b");
         assert!(a_entries[0].is_dir);
 
         // list_directory - a/b
         let ab_entries = provider
-            .list_directory(&zip_path, Path::new("a/b"))
+            .list_directory(&zip_path, Path::new("a/b"), None)
             .unwrap();
         assert_eq!(ab_entries.len(), 1);
         assert_eq!(ab_entries[0].name, "c.txt");
@@ -732,7 +750,7 @@ mod tests {
         let provider = ZipArchiveProvider::default();
 
         // 1. list_entries should not contain __MACOSX
-        let all_entries = provider.list_entries(&zip_path).unwrap();
+        let all_entries = provider.list_entries(&zip_path, None).unwrap();
         for entry in &all_entries {
             assert!(
                 !entry.path.starts_with("__MACOSX/") && entry.path != "__MACOSX",
@@ -744,7 +762,9 @@ mod tests {
         assert!(all_entries.iter().any(|e| e.path == "data/"));
 
         // 2. list_directory (root) should not contain __MACOSX
-        let root_entries = provider.list_directory(&zip_path, Path::new("")).unwrap();
+        let root_entries = provider
+            .list_directory(&zip_path, Path::new(""), None)
+            .unwrap();
         for entry in &root_entries {
             assert!(
                 entry.name != "__MACOSX",
@@ -778,17 +798,19 @@ mod tests {
 
         let provider = ZipArchiveProvider::default();
 
-        let entries = provider.list_entries(&zip_path).unwrap();
+        let entries = provider.list_entries(&zip_path, None).unwrap();
         assert!(
             entries.iter().any(|e| e.name == "日本語.txt"),
             "UTF-8 フラグ付きの日本語ファイル名が復号されること: got {:?}",
             entries.iter().map(|e| &e.name).collect::<Vec<_>>()
         );
 
-        let root = provider.list_directory(&zip_path, Path::new("")).unwrap();
+        let root = provider
+            .list_directory(&zip_path, Path::new(""), None)
+            .unwrap();
         assert!(root.iter().any(|e| e.name == "日本語.txt"));
 
-        assert!(provider.exists(&zip_path, Path::new("日本語.txt")));
+        assert!(provider.exists(&zip_path, Path::new("日本語.txt"), None));
     }
 
     #[test]
@@ -818,7 +840,7 @@ mod tests {
 
         // list_entries
         let entries = provider
-            .list_entries(&zip_path)
+            .list_entries(&zip_path, None)
             .expect("list_entries failed");
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].name, "日本語.txt");
@@ -827,20 +849,20 @@ mod tests {
 
         // list_directory (root)
         let root = provider
-            .list_directory(&zip_path, Path::new(""))
+            .list_directory(&zip_path, Path::new(""), None)
             .expect("list_directory failed");
         assert_eq!(root.len(), 1);
         assert_eq!(root[0].name, "日本語.txt");
 
         // exists / read_entry も復号後の名前で動作する
-        assert!(provider.exists(&zip_path, Path::new("日本語.txt")));
-        assert!(!provider.exists(&zip_path, Path::new("nonexistent.txt")));
+        assert!(provider.exists(&zip_path, Path::new("日本語.txt"), None));
+        assert!(!provider.exists(&zip_path, Path::new("nonexistent.txt"), None));
 
         // このブロックは `feature = "file-viewer"` で囲まれていたが、`read_entry` はネストした
         // アーカイブの取り出しにも使うため常時コンパイルされる（`ArchiveProvider::read_entry`
         // の doc を参照）。CI は既定 feature で走るので、ゲートしたままでは検証されない（#1230）。
         let read = provider
-            .read_entry(&zip_path, Path::new("日本語.txt"))
+            .read_entry(&zip_path, Path::new("日本語.txt"), None)
             .expect("read_entry failed");
         assert_eq!(read, content);
     }
@@ -872,13 +894,13 @@ mod tests {
         let provider = ZipArchiveProvider::new(encoding);
 
         let entries = provider
-            .list_entries(&overridden)
+            .list_entries(&overridden, None)
             .expect("list_entries failed");
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].name, "日本語.txt", "上書きが列挙に効いていない");
 
         let root = provider
-            .list_directory(&overridden, Path::new(""))
+            .list_directory(&overridden, Path::new(""), None)
             .expect("list_directory failed");
         assert_eq!(root.len(), 1);
         assert_eq!(
@@ -887,12 +909,12 @@ mod tests {
         );
 
         assert!(
-            provider.exists(&overridden, Path::new("日本語.txt")),
+            provider.exists(&overridden, Path::new("日本語.txt"), None),
             "上書きが存在確認に効いていない"
         );
         assert_eq!(
             provider
-                .read_entry(&overridden, Path::new("日本語.txt"))
+                .read_entry(&overridden, Path::new("日本語.txt"), None)
                 .expect("read_entry failed"),
             b"hello",
             "上書きが読み出しの名前解決に効いていない"
@@ -900,7 +922,7 @@ mod tests {
 
         // **対照**: 同じ provider でも、上書きしていない書庫は既定（UTF-8）のまま。
         let untouched_entries = provider
-            .list_entries(&untouched)
+            .list_entries(&untouched, None)
             .expect("list_entries failed");
         assert_eq!(untouched_entries.len(), 1);
         assert_ne!(
@@ -908,7 +930,7 @@ mod tests {
             "上書きを設定していない書庫まで CP932 で復号されている"
         );
         assert!(
-            !provider.exists(&untouched, Path::new("日本語.txt")),
+            !provider.exists(&untouched, Path::new("日本語.txt"), None),
             "上書きを設定していない書庫で CP932 の名前が引けている"
         );
     }
@@ -937,12 +959,12 @@ mod tests {
         let provider = ZipArchiveProvider::with_code_page(437);
 
         let entries = provider
-            .list_entries(&zip_path)
+            .list_entries(&zip_path, None)
             .expect("list_entries failed");
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].name, "│.txt");
 
-        assert!(provider.exists(&zip_path, Path::new("│.txt")));
+        assert!(provider.exists(&zip_path, Path::new("│.txt"), None));
     }
 
     /// ディレクトリ判定は**復号後の名前**で行う（PR#1284 レビュー P2）。
@@ -972,7 +994,7 @@ mod tests {
         let provider = ZipArchiveProvider::with_code_page(932);
 
         let entries = provider
-            .list_entries(&zip_path)
+            .list_entries(&zip_path, None)
             .expect("list_entries failed");
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].name, "表");
@@ -983,7 +1005,7 @@ mod tests {
         assert_eq!(entries[0].size, 4);
 
         let root = provider
-            .list_directory(&zip_path, Path::new(""))
+            .list_directory(&zip_path, Path::new(""), None)
             .expect("list_directory failed");
         assert_eq!(root.len(), 1);
         assert_eq!(root[0].name, "表");
@@ -995,7 +1017,7 @@ mod tests {
         // ファイルとして分類する以上、中身も取り出せる。
         assert_eq!(
             provider
-                .read_entry(&zip_path, Path::new("表"))
+                .read_entry(&zip_path, Path::new("表"), None)
                 .expect("read_entry failed"),
             b"hyou"
         );
@@ -1025,7 +1047,7 @@ mod tests {
 
         let provider = ZipArchiveProvider::default();
         let entries = provider
-            .list_directory(&zip_path, Path::new(""))
+            .list_directory(&zip_path, Path::new(""), None)
             .expect("list_directory failed");
 
         let dir_entry = entries.iter().find(|e| e.name == "subdir").unwrap();
@@ -1079,7 +1101,7 @@ mod tests {
         let provider = ZipArchiveProvider::default();
 
         let entries = provider
-            .list_entries(&archive_path)
+            .list_entries(&archive_path, None)
             .expect("鍵が無くても一覧は出るべき");
         assert_eq!(
             entries.iter().map(|e| e.path.as_str()).collect::<Vec<_>>(),
@@ -1088,16 +1110,16 @@ mod tests {
         assert_eq!(entries[0].size, "Top Secret".len() as u64);
 
         let root = provider
-            .list_directory(&archive_path, Path::new(""))
+            .list_directory(&archive_path, Path::new(""), None)
             .expect("鍵が無くてもディレクトリ一覧は出るべき");
         assert_eq!(
             root.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
             vec!["dir"]
         );
 
-        assert!(provider.exists(&archive_path, Path::new("dir/secret.txt")));
-        assert!(provider.exists(&archive_path, Path::new("dir")));
-        assert!(!provider.exists(&archive_path, Path::new("missing.txt")));
+        assert!(provider.exists(&archive_path, Path::new("dir/secret.txt"), None));
+        assert!(provider.exists(&archive_path, Path::new("dir"), None));
+        assert!(!provider.exists(&archive_path, Path::new("missing.txt"), None));
     }
 
     /// **中身は鍵が無ければ読めず、その旨が型で返る。**
@@ -1112,7 +1134,7 @@ mod tests {
 
         let provider = ZipArchiveProvider::default();
         let err = provider
-            .read_entry(&archive_path, Path::new("dir/secret.txt"))
+            .read_entry(&archive_path, Path::new("dir/secret.txt"), None)
             .expect_err("鍵なしで読めてしまった");
         assert!(
             matches!(err, AppError::ArchivePasswordRequired(_)),
@@ -1139,7 +1161,7 @@ mod tests {
 
         assert_eq!(
             provider
-                .read_entry(&archive_path, Path::new("dir/secret.txt"))
+                .read_entry(&archive_path, Path::new("dir/secret.txt"), None)
                 .expect("預かっている鍵で読めるべき"),
             b"Top Secret"
         );
@@ -1148,7 +1170,7 @@ mod tests {
         let other = temp_dir.path().join("other.zip");
         make_encrypted_zip(&other, "hunter2");
         assert!(matches!(
-            provider.read_entry(&other, Path::new("dir/secret.txt")),
+            provider.read_entry(&other, Path::new("dir/secret.txt"), None),
             Err(AppError::ArchivePasswordRequired(_))
         ));
     }
@@ -1169,7 +1191,7 @@ mod tests {
         let provider = ZipArchiveProvider::default().with_password(store);
 
         let err = provider
-            .read_entry(&archive_path, Path::new("dir/secret.txt"))
+            .read_entry(&archive_path, Path::new("dir/secret.txt"), None)
             .expect_err("違う鍵で読めてしまった");
         assert!(
             matches!(err, AppError::ArchivePasswordIncorrect(_)),

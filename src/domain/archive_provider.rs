@@ -3,6 +3,7 @@ use crate::domain::error::AppError;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 /// 圧縮アーカイブ内のエントリ情報。
 ///
@@ -68,6 +69,12 @@ pub fn is_archive_extension(name: &str) -> bool {
 /// `ArchiveFileSystem` はこのトレイトを通じて形式を問わずアーカイブを操作する。
 ///
 /// 新しい圧縮形式を追加する場合は `docs/dev/development/archive_providers.md` を参照。
+///
+/// `cancel` は読み口（`ArchiveSource`）の再開待ちを止めるためのトークン（#2090）。provider は
+/// `ArchiveSource::open(archive_path, cancel)` へそのまま渡す。`Some` で来るのは
+/// `ArchiveFileSystem::list_directory`（`FileSystem::list_directory` の `cancel`）だけで、
+/// `exists` / `get_item` / `open_read` / `open_read_bounded` は `FileSystem` 側にトークンの口が
+/// 無いので `None` で来る。
 pub trait ArchiveProvider: Send + Sync {
     /// このプロバイダーが対応する拡張子の一覧を返す。
     ///
@@ -122,7 +129,11 @@ pub trait ArchiveProvider: Send + Sync {
     ///
     /// ディレクトリエントリが明示されていないアーカイブ（暗黙的ディレクトリ）でも
     /// ファイルパスから親ディレクトリを推定して返す実装が望ましい。
-    fn list_entries(&self, archive_path: &Path) -> Result<Vec<ArchiveEntry>, AppError>;
+    fn list_entries(
+        &self,
+        archive_path: &Path,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Vec<ArchiveEntry>, AppError>;
 
     /// `internal_path` 直下のエントリを列挙する（ディレクトリ内容の取得）。
     ///
@@ -132,13 +143,14 @@ pub trait ArchiveProvider: Send + Sync {
         &self,
         archive_path: &Path,
         internal_path: &Path,
+        cancel: Option<&AtomicBool>,
     ) -> Result<Vec<ArchiveEntry>, AppError>;
 
     /// `entry_path` に対応するエントリがアーカイブ内に存在するか返す。
     ///
     /// ファイルとしての一致、ディレクトリとしての一致（末尾 `/` 付き）、
     /// 暗黙的ディレクトリ（子エントリの存在による推定）を順に確認する実装が望ましい。
-    fn exists(&self, archive_path: &Path, entry_path: &Path) -> bool;
+    fn exists(&self, archive_path: &Path, entry_path: &Path, cancel: Option<&AtomicBool>) -> bool;
 
     /// `entry_path` のエントリ内容をバイト列として読み取る。
     ///
@@ -151,7 +163,12 @@ pub trait ArchiveProvider: Send + Sync {
     ///
     /// **エントリ全体を展開する**。先頭の一部しか要らない用途では代わりに
     /// [`read_entry_bounded`](Self::read_entry_bounded) を使うこと。
-    fn read_entry(&self, archive_path: &Path, entry_path: &Path) -> Result<Vec<u8>, AppError>;
+    fn read_entry(
+        &self,
+        archive_path: &Path,
+        entry_path: &Path,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Vec<u8>, AppError>;
 
     /// `entry_path` のエントリ内容を**先頭 `limit` バイトまで**読み取る（#1091）。
     ///
@@ -176,6 +193,7 @@ pub trait ArchiveProvider: Send + Sync {
         _archive_path: &Path,
         entry_path: &Path,
         _limit: u64,
+        _cancel: Option<&AtomicBool>,
     ) -> Result<Vec<u8>, AppError> {
         Err(AppError::ArchiveError(
             format!(
@@ -239,16 +257,30 @@ mod tests {
         fn supported_extensions(&self) -> &[&str] {
             &["zip", "7z"]
         }
-        fn list_entries(&self, _: &Path) -> Result<Vec<ArchiveEntry>, AppError> {
+        fn list_entries(
+            &self,
+            _: &Path,
+            _: Option<&AtomicBool>,
+        ) -> Result<Vec<ArchiveEntry>, AppError> {
             unimplemented!()
         }
-        fn list_directory(&self, _: &Path, _: &Path) -> Result<Vec<ArchiveEntry>, AppError> {
+        fn list_directory(
+            &self,
+            _: &Path,
+            _: &Path,
+            _: Option<&AtomicBool>,
+        ) -> Result<Vec<ArchiveEntry>, AppError> {
             unimplemented!()
         }
-        fn exists(&self, _: &Path, _: &Path) -> bool {
+        fn exists(&self, _: &Path, _: &Path, _: Option<&AtomicBool>) -> bool {
             unimplemented!()
         }
-        fn read_entry(&self, _: &Path, _: &Path) -> Result<Vec<u8>, AppError> {
+        fn read_entry(
+            &self,
+            _: &Path,
+            _: &Path,
+            _: Option<&AtomicBool>,
+        ) -> Result<Vec<u8>, AppError> {
             unimplemented!()
         }
     }

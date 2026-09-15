@@ -1768,7 +1768,7 @@ mod tests {
             );
 
             let entries = provider
-                .list_entries(&archive_path)
+                .list_entries(&archive_path, None)
                 .unwrap_or_else(|e| panic!("{format:?}: 読み戻しに失敗: {e}"));
 
             for (path, expected) in [
@@ -1791,7 +1791,7 @@ mod tests {
                 );
                 assert_eq!(
                     provider
-                        .read_entry(&archive_path, Path::new(path))
+                        .read_entry(&archive_path, Path::new(path), None)
                         .unwrap_or_else(|e| panic!("{format:?}: {path} を読めない: {e}")),
                     expected,
                     "{format:?}: {path} の内容が違う"
@@ -3353,7 +3353,7 @@ mod tests {
 
         // 一覧側（ディレクトリエントリは末尾の `/` を持つので落として比べる）。
         let mut listed: Vec<(String, bool)> = ZipArchiveProvider::with_code_page(CP932)
-            .list_entries(&archive_path)
+            .list_entries(&archive_path, None)
             .expect("一覧に失敗")
             .into_iter()
             .map(|e| (e.path.trim_end_matches('/').to_string(), e.is_dir))
@@ -3707,7 +3707,7 @@ mod tests {
                 ] {
                     assert_eq!(
                         provider
-                            .read_entry(&archive_path, Path::new(path))
+                            .read_entry(&archive_path, Path::new(path), None)
                             .unwrap_or_else(|e| panic!("{format:?}/{level:?}: {path}: {e}")),
                         expected,
                         "{format:?}/{level:?}: {path} の内容が違う"
@@ -3745,7 +3745,7 @@ mod tests {
 
                 assert_eq!(
                     reader_for(*format)
-                        .read_entry(&archive_path, Path::new("src/file1.txt"))
+                        .read_entry(&archive_path, Path::new("src/file1.txt"), None)
                         .unwrap_or_else(|e| panic!("{format:?}/{level:?}: 読み戻せない: {e}")),
                     b"Content 1",
                 );

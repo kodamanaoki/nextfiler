@@ -6,6 +6,7 @@ use crate::infrastructure::dos_time;
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::SystemTime;
 
 // delharc extra header type identifiers
@@ -260,6 +261,8 @@ fn read_all_entries(
     Ok(entries)
 }
 
+// この provider の読み口は `delharc::parse_file`（パスから直接開く）で、`ArchiveSource` を
+// 経由しない。したがって `cancel` は受け取るだけで使わない（#2090）。
 impl ArchiveProvider for LzhArchiveProvider {
     fn supported_extensions(&self) -> &[&str] {
         &["lzh", "lha"]
@@ -276,7 +279,11 @@ impl ArchiveProvider for LzhArchiveProvider {
         Some(self.default_code_page)
     }
 
-    fn list_entries(&self, archive_path: &Path) -> Result<Vec<ArchiveEntry>, AppError> {
+    fn list_entries(
+        &self,
+        archive_path: &Path,
+        _cancel: Option<&AtomicBool>,
+    ) -> Result<Vec<ArchiveEntry>, AppError> {
         read_all_entries(archive_path, &self.decoder_for(archive_path))
     }
 
@@ -284,6 +291,7 @@ impl ArchiveProvider for LzhArchiveProvider {
         &self,
         archive_path: &Path,
         internal_path: &Path,
+        _cancel: Option<&AtomicBool>,
     ) -> Result<Vec<ArchiveEntry>, AppError> {
         let target_dir = normalize_path(&internal_path.to_string_lossy().replace('\\', "/"));
         let target_prefix = if target_dir.is_empty() {
@@ -344,7 +352,7 @@ impl ArchiveProvider for LzhArchiveProvider {
         Ok(entries)
     }
 
-    fn exists(&self, archive_path: &Path, entry_path: &Path) -> bool {
+    fn exists(&self, archive_path: &Path, entry_path: &Path, _cancel: Option<&AtomicBool>) -> bool {
         let path_str = normalize_path(&entry_path.to_string_lossy().replace('\\', "/"));
         if path_str.is_empty() {
             return true;
@@ -362,7 +370,12 @@ impl ArchiveProvider for LzhArchiveProvider {
         entries.iter().any(|e| e.path.starts_with(&dir_prefix))
     }
 
-    fn read_entry(&self, archive_path: &Path, entry_path: &Path) -> Result<Vec<u8>, AppError> {
+    fn read_entry(
+        &self,
+        archive_path: &Path,
+        entry_path: &Path,
+        _cancel: Option<&AtomicBool>,
+    ) -> Result<Vec<u8>, AppError> {
         read_entry_limited(
             archive_path,
             entry_path,
@@ -377,6 +390,7 @@ impl ArchiveProvider for LzhArchiveProvider {
         archive_path: &Path,
         entry_path: &Path,
         limit: u64,
+        _cancel: Option<&AtomicBool>,
     ) -> Result<Vec<u8>, AppError> {
         read_entry_limited(
             archive_path,
@@ -463,23 +477,23 @@ mod tests {
         let archive_path = fixture_path();
         let provider = LzhArchiveProvider::default();
         let entry = provider
-            .list_entries(&archive_path)
+            .list_entries(&archive_path, None)
             .expect("list_entries")
             .into_iter()
             .find(|e| !e.is_dir && e.size > 2)
             .expect("fixture should contain a file entry");
 
         let whole = provider
-            .read_entry(&archive_path, Path::new(&entry.path))
+            .read_entry(&archive_path, Path::new(&entry.path), None)
             .expect("read_entry");
         let prefix = provider
-            .read_entry_bounded(&archive_path, Path::new(&entry.path), 2)
+            .read_entry_bounded(&archive_path, Path::new(&entry.path), 2, None)
             .expect("read_entry_bounded");
 
         assert_eq!(prefix, whole[..2]);
         assert_eq!(
             provider
-                .read_entry_bounded(&archive_path, Path::new(&entry.path), 1 << 20)
+                .read_entry_bounded(&archive_path, Path::new(&entry.path), 1 << 20, None)
                 .expect("read_entry_bounded"),
             whole
         );
@@ -515,7 +529,7 @@ mod tests {
         std::fs::write(&archive_path, &raw).unwrap();
 
         let entry = LzhArchiveProvider::default()
-            .list_entries(&archive_path)
+            .list_entries(&archive_path, None)
             .expect("list_entries")
             .into_iter()
             .find(|e| e.name == "hello.txt")
@@ -783,7 +797,7 @@ mod tests {
 
     fn listed_paths(provider: &LzhArchiveProvider, archive: &std::path::Path) -> Vec<String> {
         provider
-            .list_entries(archive)
+            .list_entries(archive, None)
             .expect("list_entries")
             .into_iter()
             .map(|e| e.path)
@@ -874,7 +888,7 @@ mod tests {
         let listed = listed_paths(&provider, &archive);
         assert_eq!(
             provider
-                .read_entry(&archive, Path::new(&listed[0]))
+                .read_entry(&archive, Path::new(&listed[0]), None)
                 .expect("read_entry"),
             b"body"
         );
@@ -883,7 +897,7 @@ mod tests {
         let listed = listed_paths(&provider, &archive);
         assert_eq!(
             provider
-                .read_entry(&archive, Path::new(&listed[0]))
+                .read_entry(&archive, Path::new(&listed[0]), None)
                 .expect("指定後も一覧の名前で開けるべき"),
             b"body"
         );
@@ -911,7 +925,7 @@ mod tests {
     #[test]
     fn test_lzh_list_entries() {
         let entries = LzhArchiveProvider::default()
-            .list_entries(&fixture_path())
+            .list_entries(&fixture_path(), None)
             .unwrap();
 
         // list_entries の name はルートからのフルパス（= path と同値）。
@@ -939,7 +953,7 @@ mod tests {
     #[test]
     fn test_lzh_list_directory_root() {
         let entries = LzhArchiveProvider::default()
-            .list_directory(&fixture_path(), Path::new(""))
+            .list_directory(&fixture_path(), Path::new(""), None)
             .unwrap();
 
         // ルート直下はディレクトリが先、その中で名前順。
@@ -963,7 +977,9 @@ mod tests {
         let path = fixture_path();
         let provider = LzhArchiveProvider::default();
 
-        let sub = provider.list_directory(&path, Path::new(SUBDIR)).unwrap();
+        let sub = provider
+            .list_directory(&path, Path::new(SUBDIR), None)
+            .unwrap();
 
         // list_directory の name は直下のエントリ名だけ、path はルートからのフルパス。
         assert_eq!(
@@ -981,13 +997,13 @@ mod tests {
         // 空になる（ISO のようにエラーにはならない）。照合は大文字小文字を区別する。
         assert!(
             provider
-                .list_directory(&path, Path::new("no_such_dir"))
+                .list_directory(&path, Path::new("no_such_dir"), None)
                 .unwrap()
                 .is_empty()
         );
         assert!(
             provider
-                .list_directory(&path, Path::new(&SUBDIR.to_uppercase()))
+                .list_directory(&path, Path::new(&SUBDIR.to_uppercase()), None)
                 .unwrap()
                 .is_empty()
         );
@@ -997,7 +1013,7 @@ mod tests {
     fn test_lzh_exists_root() {
         let path = fixture_path();
         let provider = LzhArchiveProvider::default();
-        assert!(provider.exists(&path, Path::new("")));
+        assert!(provider.exists(&path, Path::new(""), None));
     }
 
     #[test]
@@ -1008,18 +1024,18 @@ mod tests {
         // ルート直下のファイル・暗黙ディレクトリ・その配下のファイルをそれぞれ明示的に見る。
         for entry_path in [ROOT_FILE, SUBDIR, INNER_PATH] {
             assert!(
-                provider.exists(&path, Path::new(entry_path)),
+                provider.exists(&path, Path::new(entry_path), None),
                 "{entry_path} はフィクスチャに存在する"
             );
         }
 
-        assert!(!provider.exists(&path, Path::new(MISSING)));
+        assert!(!provider.exists(&path, Path::new(MISSING), None));
         assert!(
-            !provider.exists(&path, Path::new(&format!("{SUBDIR}/{MISSING}"))),
+            !provider.exists(&path, Path::new(&format!("{SUBDIR}/{MISSING}")), None),
             "親ディレクトリが存在しても、その配下に無い名前は存在しない"
         );
         assert!(
-            !provider.exists(&path, Path::new(&SUBDIR[..SUBDIR.len() - 1])),
+            !provider.exists(&path, Path::new(&SUBDIR[..SUBDIR.len() - 1]), None),
             "パスは前方一致ではなくコンポーネント単位で一致すべき"
         );
     }
@@ -1031,14 +1047,14 @@ mod tests {
         let path = fixture_path();
         let provider = LzhArchiveProvider::default();
 
-        let entries = provider.list_entries(&path).unwrap();
+        let entries = provider.list_entries(&path, None).unwrap();
         assert!(
             !entries.iter().any(|e| e.is_dir || e.path == SUBDIR),
             "フィクスチャは明示的なディレクトリエントリを持たない: {:?}",
             summarize(&entries)
         );
 
-        let root = provider.list_directory(&path, Path::new("")).unwrap();
+        let root = provider.list_directory(&path, Path::new(""), None).unwrap();
         let dirs: Vec<_> = root
             .iter()
             .filter(|e| e.is_dir)
@@ -1051,7 +1067,7 @@ mod tests {
         );
 
         assert!(
-            provider.exists(&path, Path::new(SUBDIR)),
+            provider.exists(&path, Path::new(SUBDIR), None),
             "暗黙ディレクトリも存在するものとして扱うべき"
         );
     }
@@ -1067,20 +1083,26 @@ mod tests {
         let provider = LzhArchiveProvider::default();
 
         assert_eq!(
-            provider.read_entry(&path, Path::new(ROOT_FILE)).unwrap(),
+            provider
+                .read_entry(&path, Path::new(ROOT_FILE), None)
+                .unwrap(),
             ROOT_FILE_CONTENT
         );
         assert_eq!(
-            provider.read_entry(&path, Path::new(INNER_PATH)).unwrap(),
+            provider
+                .read_entry(&path, Path::new(INNER_PATH), None)
+                .unwrap(),
             INNER_CONTENT
         );
 
         assert!(
-            provider.read_entry(&path, Path::new(MISSING)).is_err(),
+            provider
+                .read_entry(&path, Path::new(MISSING), None)
+                .is_err(),
             "存在しないエントリの読み取りはエラーにすべき"
         );
         assert!(
-            provider.read_entry(&path, Path::new(SUBDIR)).is_err(),
+            provider.read_entry(&path, Path::new(SUBDIR), None).is_err(),
             "暗黙ディレクトリはファイルとして読めない"
         );
     }

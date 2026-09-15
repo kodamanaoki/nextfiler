@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::io::{Read, Seek};
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::SystemTime;
 
 #[derive(Default)]
@@ -83,11 +84,11 @@ pub(crate) fn sevenz_failure_or_io(
 /// [`ArchiveSource`] を読み口にして `ArchiveReader` を開く。読み口の失敗の記録
 /// （[`SourceFailure`]）も呼び出し元へ返す——`read_file` / `for_each_entries` の失敗を
 /// [`sevenz_failure_or_io`] へ通すのに要る。
-fn open_reader_with<O: SourceOpener>(
-    source: ArchiveSource<'static, O>,
+fn open_reader_with<'a, O: SourceOpener>(
+    source: ArchiveSource<'a, O>,
     key: Password,
     archive_path: &Path,
-) -> Result<(ArchiveReader<ArchiveSource<'static, O>>, SourceFailure), AppError> {
+) -> Result<(ArchiveReader<ArchiveSource<'a, O>>, SourceFailure), AppError> {
     let failure = source.failure();
     let reader = ArchiveReader::new(source, key)
         .map_err(|e| sevenz_failure_or_io(&failure, e, |e| password_error(e, archive_path)))?;
@@ -104,11 +105,12 @@ impl SevenZArchiveProvider {
     /// **閲覧側は鍵を尋ねない**（[`Self::key`] の doc を参照）。**読み口の記録は先に見る**
     /// （#2082）——一過性のネットワークエラーがヘッダー読み取り中に起きると、鍵が非空な限り
     /// `sevenz-rust2` はそれを `MaybeBadPassword` に包んで返す。
-    fn open_reader(
+    fn open_reader<'a>(
         &self,
         archive_path: &Path,
-    ) -> Result<(ArchiveReader<ArchiveSource<'static>>, SourceFailure), AppError> {
-        let source = ArchiveSource::open(archive_path, None).map_err(AppError::Io)?;
+        cancel: Option<&'a AtomicBool>,
+    ) -> Result<(ArchiveReader<ArchiveSource<'a>>, SourceFailure), AppError> {
+        let source = ArchiveSource::open(archive_path, cancel).map_err(AppError::Io)?;
         open_reader_with(source, self.key(archive_path), archive_path)
     }
 }
@@ -118,8 +120,12 @@ impl ArchiveProvider for SevenZArchiveProvider {
         &["7z"]
     }
 
-    fn list_entries(&self, archive_path: &Path) -> Result<Vec<ArchiveEntry>, AppError> {
-        let (reader, _failure) = self.open_reader(archive_path)?;
+    fn list_entries(
+        &self,
+        archive_path: &Path,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Vec<ArchiveEntry>, AppError> {
+        let (reader, _failure) = self.open_reader(archive_path, cancel)?;
 
         let entries = reader
             .archive()
@@ -150,8 +156,9 @@ impl ArchiveProvider for SevenZArchiveProvider {
         &self,
         archive_path: &Path,
         internal_path: &Path,
+        cancel: Option<&AtomicBool>,
     ) -> Result<Vec<ArchiveEntry>, AppError> {
-        let (reader, _failure) = self.open_reader(archive_path)?;
+        let (reader, _failure) = self.open_reader(archive_path, cancel)?;
 
         let target_dir = normalize_path(&internal_path.to_string_lossy());
         let target_dir = target_dir.trim_end_matches('/').to_string();
@@ -250,7 +257,7 @@ impl ArchiveProvider for SevenZArchiveProvider {
         Ok(entries)
     }
 
-    fn exists(&self, archive_path: &Path, entry_path: &Path) -> bool {
+    fn exists(&self, archive_path: &Path, entry_path: &Path, cancel: Option<&AtomicBool>) -> bool {
         let path_str = normalize_path(&entry_path.to_string_lossy());
         let path_str = path_str.trim_end_matches('/').to_string();
 
@@ -265,7 +272,7 @@ impl ArchiveProvider for SevenZArchiveProvider {
             return true;
         }
 
-        let reader = match self.open_reader(archive_path) {
+        let reader = match self.open_reader(archive_path, cancel) {
             Ok((r, _failure)) => r,
             Err(_) => return false,
         };
@@ -279,8 +286,13 @@ impl ArchiveProvider for SevenZArchiveProvider {
         })
     }
 
-    fn read_entry(&self, archive_path: &Path, entry_path: &Path) -> Result<Vec<u8>, AppError> {
-        let (mut reader, failure) = self.open_reader(archive_path)?;
+    fn read_entry(
+        &self,
+        archive_path: &Path,
+        entry_path: &Path,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Vec<u8>, AppError> {
+        let (mut reader, failure) = self.open_reader(archive_path, cancel)?;
 
         let path_str = normalize_path(&entry_path.to_string_lossy());
         let original_name = find_original_name(&reader, &path_str)?;
@@ -303,8 +315,9 @@ impl ArchiveProvider for SevenZArchiveProvider {
         archive_path: &Path,
         entry_path: &Path,
         limit: u64,
+        cancel: Option<&AtomicBool>,
     ) -> Result<Vec<u8>, AppError> {
-        let (mut reader, failure) = self.open_reader(archive_path)?;
+        let (mut reader, failure) = self.open_reader(archive_path, cancel)?;
 
         let path_str = normalize_path(&entry_path.to_string_lossy());
         let original_name = find_original_name(&reader, &path_str)?;
@@ -435,13 +448,13 @@ mod tests {
         let provider = SevenZArchiveProvider::default();
         assert_eq!(
             provider
-                .read_entry_bounded(&archive_path, Path::new("second.bin"), 64)
+                .read_entry_bounded(&archive_path, Path::new("second.bin"), 64, None)
                 .expect("read second.bin"),
             &second[..64]
         );
         assert_eq!(
             provider
-                .read_entry_bounded(&archive_path, Path::new("first.bin"), 1 << 20)
+                .read_entry_bounded(&archive_path, Path::new("first.bin"), 1 << 20, None)
                 .expect("read first.bin"),
             first
         );
@@ -475,12 +488,12 @@ mod tests {
         let provider = SevenZArchiveProvider::default();
 
         let prefix = provider
-            .read_entry_bounded(&archive_path, Path::new("second.bin"), 64)
+            .read_entry_bounded(&archive_path, Path::new("second.bin"), 64, None)
             .expect("read second.bin");
         assert_eq!(prefix, &second[..64]);
 
         let whole = provider
-            .read_entry_bounded(&archive_path, Path::new("first.bin"), 1 << 20)
+            .read_entry_bounded(&archive_path, Path::new("first.bin"), 1 << 20, None)
             .expect("read first.bin");
         assert_eq!(whole, first);
     }
@@ -494,19 +507,21 @@ mod tests {
         let provider = SevenZArchiveProvider::default();
 
         // list_entries
-        let entries = provider.list_entries(&archive_path).expect("list_entries");
+        let entries = provider
+            .list_entries(&archive_path, None)
+            .expect("list_entries");
         assert!(entries.iter().any(|e| e.name == "hello.txt"));
         assert!(entries.iter().any(|e| e.name == "folder" && e.is_dir));
 
         // exists
-        assert!(provider.exists(&archive_path, Path::new("hello.txt")));
-        assert!(provider.exists(&archive_path, Path::new("folder")));
-        assert!(provider.exists(&archive_path, Path::new("folder/inner.txt")));
-        assert!(!provider.exists(&archive_path, Path::new("nonexistent")));
+        assert!(provider.exists(&archive_path, Path::new("hello.txt"), None));
+        assert!(provider.exists(&archive_path, Path::new("folder"), None));
+        assert!(provider.exists(&archive_path, Path::new("folder/inner.txt"), None));
+        assert!(!provider.exists(&archive_path, Path::new("nonexistent"), None));
 
         // list_directory (root)
         let root = provider
-            .list_directory(&archive_path, Path::new(""))
+            .list_directory(&archive_path, Path::new(""), None)
             .expect("list root");
         assert!(root.iter().any(|e| e.name == "hello.txt" && !e.is_dir));
         assert!(root.iter().any(|e| e.name == "folder" && e.is_dir));
@@ -514,7 +529,7 @@ mod tests {
 
         // list_directory (subfolder)
         let sub = provider
-            .list_directory(&archive_path, Path::new("folder"))
+            .list_directory(&archive_path, Path::new("folder"), None)
             .expect("list folder");
         assert!(sub.iter().any(|e| e.name == "inner.txt" && !e.is_dir));
         assert_eq!(sub.len(), 1);
@@ -525,12 +540,12 @@ mod tests {
         // アーカイブの取り出しにも使うため常時コンパイルされる（`ArchiveProvider::read_entry`
         // の doc を参照）。CI は既定 feature で走るので、ゲートしたままでは検証されない（#1230）。
         let content = provider
-            .read_entry(&archive_path, Path::new("hello.txt"))
+            .read_entry(&archive_path, Path::new("hello.txt"), None)
             .expect("read hello.txt");
         assert_eq!(content, b"Hello World");
 
         let inner = provider
-            .read_entry(&archive_path, Path::new("folder/inner.txt"))
+            .read_entry(&archive_path, Path::new("folder/inner.txt"), None)
             .expect("read folder/inner.txt");
         assert_eq!(inner, b"Inner");
     }
@@ -554,21 +569,21 @@ mod tests {
 
         // exists
         assert!(
-            provider.exists(&archive_path, Path::new("a")),
+            provider.exists(&archive_path, Path::new("a"), None),
             "Implicit dir 'a' should exist"
         );
         assert!(
-            provider.exists(&archive_path, Path::new("a/b")),
+            provider.exists(&archive_path, Path::new("a/b"), None),
             "Implicit dir 'a/b' should exist"
         );
         assert!(
-            provider.exists(&archive_path, Path::new("a/b/c.txt")),
+            provider.exists(&archive_path, Path::new("a/b/c.txt"), None),
             "File 'a/b/c.txt' should exist"
         );
 
         // list_directory - root
         let root = provider
-            .list_directory(&archive_path, Path::new(""))
+            .list_directory(&archive_path, Path::new(""), None)
             .unwrap();
         assert_eq!(root.len(), 1);
         assert_eq!(root[0].name, "a");
@@ -576,7 +591,7 @@ mod tests {
 
         // list_directory - a
         let a = provider
-            .list_directory(&archive_path, Path::new("a"))
+            .list_directory(&archive_path, Path::new("a"), None)
             .unwrap();
         assert_eq!(a.len(), 1);
         assert_eq!(a[0].name, "b");
@@ -584,7 +599,7 @@ mod tests {
 
         // list_directory - a/b
         let ab = provider
-            .list_directory(&archive_path, Path::new("a/b"))
+            .list_directory(&archive_path, Path::new("a/b"), None)
             .unwrap();
         assert_eq!(ab.len(), 1);
         assert_eq!(ab[0].name, "c.txt");
@@ -630,7 +645,7 @@ mod tests {
 
         let provider = SevenZArchiveProvider::default();
         let entries = provider
-            .list_directory(&archive_path, Path::new(""))
+            .list_directory(&archive_path, Path::new(""), None)
             .expect("list_directory failed");
 
         let dir = entries.iter().find(|e| e.name == "subdir").unwrap();
@@ -687,7 +702,7 @@ mod tests {
 
         let provider = SevenZArchiveProvider::default();
         let err = provider
-            .list_entries(&archive_path)
+            .list_entries(&archive_path, None)
             .expect_err("鍵なしで一覧できてしまった");
         assert!(
             matches!(err, AppError::ArchivePasswordRequired(_)),
@@ -710,7 +725,7 @@ mod tests {
         let provider = SevenZArchiveProvider::new(store);
 
         let entries = provider
-            .list_entries(&archive_path)
+            .list_entries(&archive_path, None)
             .expect("預かっている鍵で一覧できるべき");
         assert_eq!(
             entries.iter().map(|e| e.path.as_str()).collect::<Vec<_>>(),
@@ -718,7 +733,7 @@ mod tests {
         );
         assert_eq!(
             provider
-                .read_entry(&archive_path, Path::new("secret.txt"))
+                .read_entry(&archive_path, Path::new("secret.txt"), None)
                 .expect("預かっている鍵で読めるべき"),
             b"Top Secret"
         );
@@ -740,7 +755,7 @@ mod tests {
         let provider = SevenZArchiveProvider::new(store);
 
         let err = provider
-            .list_entries(&archive_path)
+            .list_entries(&archive_path, None)
             .expect_err("違う鍵で一覧できてしまった");
         assert!(
             matches!(err, AppError::ArchivePasswordIncorrect(_)),
@@ -767,16 +782,16 @@ mod tests {
         let provider = SevenZArchiveProvider::default();
         // 前提: 鍵が無いので一覧は「鍵が要る」で失敗する（＝材料が狙った形になっている）。
         assert!(matches!(
-            provider.list_entries(&archive_path),
+            provider.list_entries(&archive_path, None),
             Err(AppError::ArchivePasswordRequired(_))
         ));
 
         assert!(
-            provider.exists(&archive_path, Path::new("")),
+            provider.exists(&archive_path, Path::new(""), None),
             "ルートが「無い」と答えると、鍵を尋ねる前に PathNotFound へ潰れる"
         );
         // 中のエントリは鍵が無ければ判定できないので、従来どおり偽のまま。
-        assert!(!provider.exists(&archive_path, Path::new("secret.txt")));
+        assert!(!provider.exists(&archive_path, Path::new("secret.txt"), None));
     }
 
     /// **ヘッダーが平文なら、鍵が無くても一覧は出る。**
@@ -791,7 +806,7 @@ mod tests {
 
         let provider = SevenZArchiveProvider::default();
         let entries = provider
-            .list_entries(&archive_path)
+            .list_entries(&archive_path, None)
             .expect("ヘッダーが平文なら一覧は出るべき");
         assert_eq!(
             entries.iter().map(|e| e.path.as_str()).collect::<Vec<_>>(),
@@ -799,7 +814,7 @@ mod tests {
         );
         assert!(
             provider
-                .read_entry(&archive_path, Path::new("secret.txt"))
+                .read_entry(&archive_path, Path::new("secret.txt"), None)
                 .is_err(),
             "鍵なしで中身が読めてしまった"
         );

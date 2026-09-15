@@ -1162,16 +1162,30 @@ mod tests {
         fn supported_extensions(&self) -> &[&str] {
             &["zip"]
         }
-        fn list_entries(&self, _: &Path) -> Result<Vec<ArchiveEntry>, AppError> {
+        fn list_entries(
+            &self,
+            _: &Path,
+            _: Option<&std::sync::atomic::AtomicBool>,
+        ) -> Result<Vec<ArchiveEntry>, AppError> {
             unimplemented!("open_archive_fs は列挙しない")
         }
-        fn list_directory(&self, _: &Path, _: &Path) -> Result<Vec<ArchiveEntry>, AppError> {
+        fn list_directory(
+            &self,
+            _: &Path,
+            _: &Path,
+            _: Option<&std::sync::atomic::AtomicBool>,
+        ) -> Result<Vec<ArchiveEntry>, AppError> {
             unimplemented!("open_archive_fs は列挙しない")
         }
-        fn exists(&self, _: &Path, _: &Path) -> bool {
+        fn exists(&self, _: &Path, _: &Path, _: Option<&std::sync::atomic::AtomicBool>) -> bool {
             unimplemented!("open_archive_fs は存在確認しない")
         }
-        fn read_entry(&self, _: &Path, _: &Path) -> Result<Vec<u8>, AppError> {
+        fn read_entry(
+            &self,
+            _: &Path,
+            _: &Path,
+            _: Option<&std::sync::atomic::AtomicBool>,
+        ) -> Result<Vec<u8>, AppError> {
             unimplemented!("読み取りは FileSystem 側（MockFileSystem）が担う")
         }
     }

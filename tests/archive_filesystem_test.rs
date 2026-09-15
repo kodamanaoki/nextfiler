@@ -7,6 +7,7 @@ use nextfiler::infrastructure::zip_provider::ZipArchiveProvider;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use zip::write::FileOptions;
 
 struct MockArchiveProvider {
@@ -18,7 +19,11 @@ impl ArchiveProvider for MockArchiveProvider {
         &["zip"]
     }
 
-    fn list_entries(&self, _archive_path: &Path) -> Result<Vec<ArchiveEntry>, AppError> {
+    fn list_entries(
+        &self,
+        _archive_path: &Path,
+        _cancel: Option<&AtomicBool>,
+    ) -> Result<Vec<ArchiveEntry>, AppError> {
         Ok(self.entries.clone())
     }
 
@@ -26,6 +31,7 @@ impl ArchiveProvider for MockArchiveProvider {
         &self,
         _archive_path: &Path,
         internal_path: &Path,
+        _cancel: Option<&AtomicBool>,
     ) -> Result<Vec<ArchiveEntry>, AppError> {
         let path_str = internal_path.to_string_lossy().replace('\\', "/");
         let path_str = if path_str.ends_with('/') && path_str.len() > 1 {
@@ -57,7 +63,12 @@ impl ArchiveProvider for MockArchiveProvider {
         Ok(filtered)
     }
 
-    fn exists(&self, _archive_path: &Path, entry_path: &Path) -> bool {
+    fn exists(
+        &self,
+        _archive_path: &Path,
+        entry_path: &Path,
+        _cancel: Option<&AtomicBool>,
+    ) -> bool {
         let path_str = entry_path.to_string_lossy().replace('\\', "/");
         let path_str = if path_str.ends_with('/') && path_str.len() > 1 {
             path_str[..path_str.len() - 1].to_string()
@@ -78,7 +89,12 @@ impl ArchiveProvider for MockArchiveProvider {
             || path_str == "/"
     }
 
-    fn read_entry(&self, _archive_path: &Path, _entry_path: &Path) -> Result<Vec<u8>, AppError> {
+    fn read_entry(
+        &self,
+        _archive_path: &Path,
+        _entry_path: &Path,
+        _cancel: Option<&AtomicBool>,
+    ) -> Result<Vec<u8>, AppError> {
         Ok(vec![])
     }
 }

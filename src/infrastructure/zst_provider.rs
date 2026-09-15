@@ -5,6 +5,7 @@ use crate::infrastructure::local_filesystem::archive_source::{
 };
 use std::io::Read;
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 
 /// 単体 .zst ファイル用プロバイダー。
 /// アーカイブとして開くと、圧縮前のファイル（拡張子を除いた名前）1エントリを返す。
@@ -13,8 +14,8 @@ pub struct ZstArchiveProvider;
 
 /// zstd フレームヘッダーからオリジナルの展開後サイズを読み取る。
 /// サイズが埋め込まれていない場合は 0 を返す。
-fn decompressed_size(archive_path: &Path) -> u64 {
-    let Ok(mut file) = ArchiveSource::open(archive_path, None) else {
+fn decompressed_size(archive_path: &Path, cancel: Option<&AtomicBool>) -> u64 {
+    let Ok(mut file) = ArchiveSource::open(archive_path, cancel) else {
         return 0;
     };
     // zstd フレームヘッダーの最大サイズ: magic(4) + descriptor(1) + window(1) + dict_id(4) + content_size(8) = 18 bytes
@@ -55,9 +56,13 @@ impl ArchiveProvider for ZstArchiveProvider {
         lower.ends_with(".zst") && !lower.ends_with(".tar.zst")
     }
 
-    fn list_entries(&self, archive_path: &Path) -> Result<Vec<ArchiveEntry>, AppError> {
+    fn list_entries(
+        &self,
+        archive_path: &Path,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Vec<ArchiveEntry>, AppError> {
         let name = inner_name(archive_path);
-        let size = decompressed_size(archive_path);
+        let size = decompressed_size(archive_path, cancel);
         let compressed_size = std::fs::metadata(archive_path)
             .map(|m| m.len())
             .unwrap_or(0);
@@ -78,16 +83,17 @@ impl ArchiveProvider for ZstArchiveProvider {
         &self,
         archive_path: &Path,
         internal_path: &Path,
+        cancel: Option<&AtomicBool>,
     ) -> Result<Vec<ArchiveEntry>, AppError> {
         let target = internal_path.to_string_lossy();
         if target.is_empty() {
-            self.list_entries(archive_path)
+            self.list_entries(archive_path, cancel)
         } else {
             Ok(Vec::new())
         }
     }
 
-    fn exists(&self, archive_path: &Path, entry_path: &Path) -> bool {
+    fn exists(&self, archive_path: &Path, entry_path: &Path, _cancel: Option<&AtomicBool>) -> bool {
         let path_str = entry_path.to_string_lossy();
         if path_str.is_empty() {
             return true;
@@ -95,8 +101,13 @@ impl ArchiveProvider for ZstArchiveProvider {
         path_str == inner_name(archive_path)
     }
 
-    fn read_entry(&self, archive_path: &Path, entry_path: &Path) -> Result<Vec<u8>, AppError> {
-        read_entry_limited(archive_path, entry_path, u64::MAX)
+    fn read_entry(
+        &self,
+        archive_path: &Path,
+        entry_path: &Path,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Vec<u8>, AppError> {
+        read_entry_limited(archive_path, entry_path, u64::MAX, cancel)
     }
 
     /// 列挙時のサイズは常に `0`（未知）のため、展開するバイト数そのものを抑える（#1091）。
@@ -105,8 +116,9 @@ impl ArchiveProvider for ZstArchiveProvider {
         archive_path: &Path,
         entry_path: &Path,
         limit: u64,
+        cancel: Option<&AtomicBool>,
     ) -> Result<Vec<u8>, AppError> {
-        read_entry_limited(archive_path, entry_path, limit)
+        read_entry_limited(archive_path, entry_path, limit, cancel)
     }
 }
 
@@ -115,6 +127,7 @@ fn read_entry_limited(
     archive_path: &Path,
     entry_path: &Path,
     limit: u64,
+    cancel: Option<&AtomicBool>,
 ) -> Result<Vec<u8>, AppError> {
     let expected = inner_name(archive_path);
     let path_str = entry_path.to_string_lossy();
@@ -123,14 +136,14 @@ fn read_entry_limited(
             format!("Entry not found: {path_str}").into(),
         ));
     }
-    let source = ArchiveSource::open(archive_path, None).map_err(AppError::Io)?;
+    let source = ArchiveSource::open(archive_path, cancel).map_err(AppError::Io)?;
     decode_prefix(source, limit)
 }
 
 /// 復号器の失敗より読み口の記録を先に見る（#2088）。`zstd::Decoder::new` は復号コンテキストを
 /// 作るだけで読み口を読まない（`zstd 0.13`）が、`io::Result` を返す入口なので同じ規則で扱う。
-fn decode_prefix<O: SourceOpener + 'static>(
-    source: ArchiveSource<'static, O>,
+fn decode_prefix<'a, O: SourceOpener + 'a>(
+    source: ArchiveSource<'a, O>,
     limit: u64,
 ) -> Result<Vec<u8>, AppError> {
     let failure = source.failure();
@@ -168,13 +181,13 @@ mod tests {
         let provider = ZstArchiveProvider;
         assert_eq!(
             provider
-                .read_entry_bounded(&path, Path::new("data.txt"), 64)
+                .read_entry_bounded(&path, Path::new("data.txt"), 64, None)
                 .unwrap(),
             &content[..64]
         );
         assert_eq!(
             provider
-                .read_entry_bounded(&path, Path::new("data.txt"), 1 << 20)
+                .read_entry_bounded(&path, Path::new("data.txt"), 1 << 20, None)
                 .unwrap(),
             content
         );

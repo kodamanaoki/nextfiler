@@ -419,6 +419,7 @@ enum を持つ（#866）。目的が違うため統合していない——閲�
 use crate::domain::archive_provider::{ArchiveEntry, ArchiveProvider, read_prefix};
 use crate::domain::error::AppError;
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 
 pub struct XarArchiveProvider;
 
@@ -427,8 +428,12 @@ impl ArchiveProvider for XarArchiveProvider {
         &["xar"]
     }
 
-    fn list_entries(&self, archive_path: &Path) -> Result<Vec<ArchiveEntry>, AppError> {
-        // TODO: xar クレートを使ってエントリを列挙する
+    fn list_entries(
+        &self,
+        archive_path: &Path,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Vec<ArchiveEntry>, AppError> {
+        // TODO: xar クレートを使ってエントリを列挙する。読み口は `ArchiveSource::open(archive_path, cancel)` へ渡す。
         todo!()
     }
 
@@ -436,17 +441,23 @@ impl ArchiveProvider for XarArchiveProvider {
         &self,
         archive_path: &Path,
         internal_path: &Path,
+        cancel: Option<&AtomicBool>,
     ) -> Result<Vec<ArchiveEntry>, AppError> {
         // TODO: internal_path 直下のエントリのみ返す
         todo!()
     }
 
-    fn exists(&self, archive_path: &Path, entry_path: &Path) -> bool {
+    fn exists(&self, archive_path: &Path, entry_path: &Path, cancel: Option<&AtomicBool>) -> bool {
         // TODO: エントリの存在確認
         todo!()
     }
 
-    fn read_entry(&self, archive_path: &Path, entry_path: &Path) -> Result<Vec<u8>, AppError> {
+    fn read_entry(
+        &self,
+        archive_path: &Path,
+        entry_path: &Path,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Vec<u8>, AppError> {
         // TODO: エントリ内容の読み取り（ビューアー表示・ネストアーカイブ展開に使用）
         todo!()
     }
@@ -456,6 +467,7 @@ impl ArchiveProvider for XarArchiveProvider {
         archive_path: &Path,
         entry_path: &Path,
         limit: u64,
+        cancel: Option<&AtomicBool>,
     ) -> Result<Vec<u8>, AppError> {
         // TODO: 先頭 limit バイトまでの読み取り。エントリの Read が取れるなら
         //       `read_prefix(reader, limit)` に渡すだけでよい。
@@ -463,6 +475,12 @@ impl ArchiveProvider for XarArchiveProvider {
     }
 }
 ```
+
+**`cancel` は読み口へそのまま渡す（#2090）**。`ArchiveSource::open(archive_path, cancel)` に
+渡すと、NAS の一過性エラーからの再開待ちを止められる。`Some` で来るのは一覧
+（`ArchiveFileSystem::list_directory`）だけで、`exists` / `get_item` / プレビュー・内容検索・
+ネスト進入の `read_entry` 系は `FileSystem` 側にトークンの口が無いため `None` で来る。
+provider 側でトークンを見て自前で中断する必要はない。
 
 **`read_entry_bounded` は必ず実装する（#1091 / #1094）**。プレビュー・リンクファイル解決・
 内容検索は「先頭 N バイトだけ」を、ネストしたアーカイブへの進入は「上限までの全量」を
