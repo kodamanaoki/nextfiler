@@ -280,6 +280,10 @@ enum を持つ（#866）。目的が違うため統合していない——閲�
 - **特記事項**: 複合拡張子（`.tar.gz` 等）を処理するため `supports()` をオーバーライドしている。
   デフォルト実装の `path.extension()`（末尾の単純拡張子のみ）ではなく、ファイル名全体
   （`path.file_name()`）に対して各拡張子の `ends_with` を試す実装になっている。
+- **エントリ境界でキャンセルを見る（#2109）**: 逐次形式なので一覧も `exists` も `read_entry` も
+  目的のエントリまで（一覧なら末尾まで）本文を読み飛ばす。走査ループ（`list_entries_in` /
+  `list_directory_in` / `exists_in` / `read_entry_in`）は各エントリの先頭で `check_cancellation` を
+  呼ぶ。開く処理（`open_tar`）と分けてあるのは、読み口を差し替えたテストから呼ぶため。
 
 ### GzArchiveProvider
 
@@ -480,7 +484,17 @@ impl ArchiveProvider for XarArchiveProvider {
 渡すと、NAS の一過性エラーからの再開待ちを止められる。`Some` で来るのは一覧
 （`ArchiveFileSystem::list_directory`）だけで、`exists` / `get_item` / プレビュー・内容検索・
 ネスト進入の `read_entry` 系は `FileSystem` 側にトークンの口が無いため `None` で来る。
-provider 側でトークンを見て自前で中断する必要はない。
+位置指定で読める形式（zip の中央ディレクトリ、7z / cab のヘッダー、iso のディレクトリレコード、
+単体圧縮のヘッダー・フッター）では、provider 側でトークンを見て自前で中断する必要はない。
+
+**ストリームを末尾まで読み切る逐次形式だけは、エントリ境界で自分でも見る（#2109）**。tar 系は
+次のエントリへ進むために前のエントリの本文を読み飛ばす（＝外側の復号器を通す）ので、一覧だけでも
+全量を復号する。読み口のトークンは一過性エラーからの再開待ちにしか効かず、読み口が失敗しない限り
+キャンセルは届かないため、`TarArchiveProvider` の走査ループ（`*_in`）は各エントリの先頭で
+`transfer_utils::check_cancellation(cancel)?` を呼んで `AppError::OperationCancelled` で抜ける
+（`exists` は `bool` なので `false`）。粒度はエントリ 1 件で、巨大な 1 件の本文を読み飛ばしている
+途中では止まらない。合流点 `ArchiveFileSystem::list_directory` は provider の `Err` をトークン
+確認のうえ `OperationCancelled` に畳むので、provider が直接この型を返しても同じに乗る。
 
 **`read_entry_bounded` は必ず実装する（#1091 / #1094）**。プレビュー・リンクファイル解決・
 内容検索は「先頭 N バイトだけ」を、ネストしたアーカイブへの進入は「上限までの全量」を
