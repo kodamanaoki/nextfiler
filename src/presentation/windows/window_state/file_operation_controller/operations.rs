@@ -9381,8 +9381,65 @@ mod tests {
         }
     }
 
+    /// 横断集約一覧で**同じ親**の複数行を選ぶと、1 本の書庫に揃う（#2106）。
+    ///
+    /// 単一行の成功と親違いの拒否だけでは、「2 行以上なら必ず断る」変異（`items.len() > 1`）が
+    /// 生き残る。Issue の主張は「全行の親が 1 つに揃うときだけそこを宛先にする」なので、揃う
+    /// 側の複数行も固定する。
+    #[test]
+    fn compress_from_a_cross_fs_listing_bundles_rows_sharing_a_parent() {
+        use crate::application::job_manager::JobManager;
+        use crate::infrastructure::pinned_root_filesystem::PINNED_ROOT_PATH;
+        use crate::tests::mocks::CallLog;
+        use crate::tests::mocks::MockFileSystem;
+        use crate::tests::mocks::service_mock::CapturingFileOperationNotifier;
+        use std::sync::Arc;
+
+        const SIBLING_PIN: &str = "C:\\pinned\\sibling";
+        let local = Arc::new(MockFileSystem::new(vec![]));
+        let (mut state, dialogs) = cross_fs_source_state_observing_dialogs(
+            local.clone(),
+            VirtualPath::from_physical(PathBuf::from(PINNED_ROOT_PATH)),
+            &[LOCAL_PIN, SIBLING_PIN],
+            None,
+        );
+        let notifier = Arc::new(CapturingFileOperationNotifier::new());
+        state.services.file_operation_notifier = notifier.clone();
+        state.services.job_manager = Some(JobManager::new(notifier.clone()));
+        dialogs.push_compress_result(Some((
+            "both.zip".to_string(),
+            ArchiveFormat::Zip,
+            String::new(),
+        )));
+
+        with_modal_pump(&mut state, |s, w| {
+            FileOperationController::handle_compress_paths(s, w)
+        });
+
+        assert_eq!(
+            dialogs.compress_calls.lock().unwrap().len(),
+            1,
+            "親が揃う複数行はダイアログが開くべき"
+        );
+        notifier.wait_for_completion(file_op::COMPRESS_ITEMS);
+        match local.get_calls().as_slice() {
+            [CallLog::CompressItems(srcs, dest, ..)] => {
+                assert_eq!(
+                    srcs,
+                    &vec![PathBuf::from(LOCAL_PIN), PathBuf::from(SIBLING_PIN)],
+                    "2 行とも 1 本の書庫の対象になる"
+                );
+                assert_eq!(dest, &PathBuf::from("C:\\pinned\\both.zip"));
+            }
+            other => panic!("圧縮が 1 回だけ届くはず: {other:?}"),
+        }
+    }
+
     /// 横断集約一覧の選択行の親フォルダーが 2 つ以上に分かれていれば、圧縮を拒否する
     /// （#2106）。先頭行の親を無条件で宛先にする実装だと通ってしまう。
+    ///
+    /// 拒否の**理由**も固定する（`Scattered`）——ダイアログとジョブの不在だけでは、無音の
+    /// `Empty` へ倒す変異や `toast_message` の腕を `None` にする変異が捕まらない。
     #[test]
     fn compress_from_a_cross_fs_listing_refuses_rows_in_different_folders() {
         use crate::application::job_manager::JobManager;
@@ -9401,6 +9458,11 @@ mod tests {
             state.services.file_operation_notifier.clone(),
         ));
 
+        assert_eq!(
+            FileOperationController::compress_target(&mut state).err(),
+            Some(CompressRefusal::Scattered),
+            "断る理由は「別々のフォルダー」であるべき"
+        );
         with_modal_pump(&mut state, |s, w| {
             FileOperationController::handle_compress_paths(s, w)
         });
@@ -9426,6 +9488,7 @@ mod tests {
         struct Case {
             pins: &'static [&'static str],
             cloud: Option<Arc<dyn crate::domain::FileSystem>>,
+            refusal: CompressRefusal,
             why: &'static str,
         }
 
@@ -9433,21 +9496,30 @@ mod tests {
             Case {
                 pins: &[CLOUD_PIN],
                 cloud: Some(Arc::new(MockReadOnlyFs(MockFileSystem::new(vec![])))),
+                refusal: CompressRefusal::Unsupported,
                 why: "圧縮不可の FS が混ざる",
             },
             Case {
                 pins: &[UNRESOLVABLE_PIN],
                 cloud: None,
+                refusal: CompressRefusal::Unresolvable,
                 why: "FS を解決できない行がある",
             },
             Case {
                 pins: &["C:\\"],
                 cloud: None,
+                refusal: CompressRefusal::NoParent,
                 why: "親がセクション疑似ルート（drives://）",
             },
         ];
 
-        for Case { pins, cloud, why } in cases {
+        for Case {
+            pins,
+            cloud,
+            refusal,
+            why,
+        } in cases
+        {
             let local = Arc::new(MockFileSystem::new(vec![]));
             let (mut state, dialogs) = cross_fs_source_state_observing_dialogs(
                 local.clone(),
@@ -9459,6 +9531,11 @@ mod tests {
                 state.services.file_operation_notifier.clone(),
             ));
 
+            assert_eq!(
+                FileOperationController::compress_target(&mut state).err(),
+                Some(refusal),
+                "{why}: 断る理由が違う"
+            );
             with_modal_pump(&mut state, |s, w| {
                 FileOperationController::handle_compress_paths(s, w)
             });
