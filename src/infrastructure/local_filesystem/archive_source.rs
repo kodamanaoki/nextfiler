@@ -143,17 +143,37 @@ impl SourceFileId {
     /// **開いているハンドル自身**から採る。パスから開き直さない。
     ///
     /// `FileIdInfo`（128-bit）を先に試し、FS が返さなければ legacy の 64-bit index へ落ちる。
-    /// 全ゼロは「この FS は同一性を出さない」（一部のリダイレクタ）とみて `None` に倒す——
-    /// 常に等しい値で照合しても意味が無く、呼び出し側が「照合しない」を選べるようにする。
+    /// 決め方は [`resolve`](Self::resolve)。
     pub fn of(file: &File) -> io::Result<Option<Self>> {
-        let identity = match Self::extended_of(file) {
-            Ok(identity) => identity,
+        Self::resolve(Self::extended_of(file), || Self::legacy_of(file))
+    }
+
+    /// 採り方の決定。`extended` が失敗したときだけでなく、**成功して file ID が全ゼロ**の
+    /// ときも legacy へ落ちる——MS-FSCC の `FileIdInformation` は「128-bit file ID を持たない
+    /// FS は失敗させず `FileId` を 0 で返す」契約で（PR#2103 レビュー P2）、volume serial だけ
+    /// 非ゼロの値を有効扱いすると同じボリューム上の全ファイルが同一値になり、置換を見逃す。
+    /// legacy でも file ID がゼロなら「この FS は同一性を出さない」とみて `None`——常に等しい
+    /// 値で照合しても意味が無く、呼び出し側が「照合しない」を選べるようにする。volume serial は
+    /// ファイルの同一性ではないので、単独では `Some` にしない。
+    fn resolve(
+        extended: io::Result<Self>,
+        legacy: impl FnOnce() -> io::Result<Self>,
+    ) -> io::Result<Option<Self>> {
+        match extended {
+            Ok(identity) if identity.has_file_id() => return Ok(Some(identity)),
+            Ok(identity) => log::debug!(
+                "FileIdInfo の file ID が全ゼロなので legacy の file index へ落とします: {identity:?}"
+            ),
             Err(e) => {
-                log::debug!("FileIdInfo が取れないので legacy の file index へ落とします: {e}");
-                Self::legacy_of(file)?
+                log::debug!("FileIdInfo が取れないので legacy の file index へ落とします: {e}")
             }
-        };
-        Ok((identity.volume_serial != 0 || identity.file_id != [0; 16]).then_some(identity))
+        }
+        let identity = legacy()?;
+        Ok(identity.has_file_id().then_some(identity))
+    }
+
+    fn has_file_id(&self) -> bool {
+        self.file_id != [0; 16]
     }
 
     /// `GetFileInformationByHandleEx(FileIdInfo)` で採る（[`SourceFileIdKind::Extended`]）。
@@ -1068,6 +1088,55 @@ mod tests {
             // 開いたままのハンドル自身も変わらない。
             assert_eq!(acquire(&first).unwrap().unwrap(), first_identity);
         }
+    }
+
+    /// **`FileIdInfo` が成功して file ID が全ゼロなら legacy へ落ちる**（PR#2103 レビュー P2）。
+    /// MS-FSCC は 128-bit を持たない FS に「失敗させず `FileId` を 0 で返す」ことを許すので、
+    /// volume serial だけ非ゼロの値を有効扱いすると同じボリューム上の全ファイルが同一値になり、
+    /// 置換を見逃す。実 FS ではこの応答を作れないので、決定関数へ構成した値を直接渡す。
+    #[test]
+    fn a_zero_extended_file_id_falls_back_to_the_legacy_index() {
+        let id = |kind, volume_serial: u64, low: u64| SourceFileId {
+            kind,
+            volume_serial,
+            file_id: {
+                let mut b = [0u8; 16];
+                b[..8].copy_from_slice(&low.to_le_bytes());
+                b
+            },
+        };
+        let extended_ok = id(SourceFileIdKind::Extended, 0x1234, 0x99);
+        let extended_zero = id(SourceFileIdKind::Extended, 0x1234, 0);
+        let legacy_ok = id(SourceFileIdKind::Legacy, 0x1234, 0x42);
+        let legacy_zero = id(SourceFileIdKind::Legacy, 0x1234, 0);
+        let unreachable = || panic!("Extended が有効なら legacy を呼ばない");
+
+        // 有効な 128-bit はそのまま。
+        assert_eq!(
+            SourceFileId::resolve(Ok(extended_ok), unreachable).unwrap(),
+            Some(extended_ok)
+        );
+        // 成功 + ゼロ ID + 非ゼロ volume → legacy。
+        assert_eq!(
+            SourceFileId::resolve(Ok(extended_zero), || Ok(legacy_ok)).unwrap(),
+            Some(legacy_ok),
+            "volume serial だけ非ゼロの Extended を有効扱いしている"
+        );
+        // 失敗 → legacy。
+        assert_eq!(
+            SourceFileId::resolve(Err(io::Error::from_raw_os_error(87)), || Ok(legacy_ok)).unwrap(),
+            Some(legacy_ok)
+        );
+        // legacy もゼロ index → この FS は同一性を出さない。
+        assert_eq!(
+            SourceFileId::resolve(Ok(extended_zero), || Ok(legacy_zero)).unwrap(),
+            None
+        );
+        // legacy が失敗 → その失敗。
+        let err =
+            SourceFileId::resolve(Ok(extended_zero), || Err(io::Error::from_raw_os_error(87)))
+                .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(87));
     }
 
     /// 採った API の形が初回と違う 2 値（`Extended` と `Legacy`）は比べない——volume serial
