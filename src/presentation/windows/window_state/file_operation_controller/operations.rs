@@ -34,6 +34,7 @@ use crate::presentation::windows::window_state::state::{
 use crate::presentation::windows::window_state::tree_controller::TreeController;
 use crate::presentation::windows::window_state::undo_controller::{
     CreateKind, JobHistoryContext, OperationRecord, PendingCreateFile, PendingLink, UndoController,
+    tree_node_parent_location,
 };
 use crate::presentation::windows::window_state::{
     NavigationController, RolesController, StatusUiController, TagController,
@@ -90,9 +91,10 @@ pub struct CompressRequest {
     paths: Vec<PathBuf>,
     /// 対象の表示名（既定名と個別圧縮の名前解決に使う）。
     selected_names: Vec<String>,
-    /// 書庫を置く親フォルダー（FS 境界形）。
-    current_path: PathBuf,
-    active_fs: std::sync::Arc<dyn crate::domain::FileSystem>,
+    /// 書庫を置く親フォルダー（FS 境界形。対象と同じ FS 上）。
+    dest_dir: PathBuf,
+    /// 対象を持つ FS（書庫もこの FS に作る）。
+    fs: std::sync::Arc<dyn crate::domain::FileSystem>,
     /// 形式・圧縮レベルの初期選択（前回値）。閉じた後の「変わったか」判定にも使う。
     initial_format: ArchiveFormat,
     initial_level: crate::domain::archive_format::CompressionLevel,
@@ -471,10 +473,21 @@ impl FileOperationController {
 
     /// [`selection_src_parent`](Self::selection_src_parent) を、**出所の所在を明示して**引く。
     ///
-    /// 対象を一覧からしか採らない経路（書庫の中からの取り出し, #1364）は周囲のフォーカスで
-    /// 出所が変わってはいけない。ツリーへフォーカスが移ったままコマンドパレットから実行すると
-    /// （`Scope::List` はキー束縛の解決にしか効かないので届く）、運ぶ項目は一覧のものなのに
-    /// Undo の戻し先だけツリー由来になる。
+    /// 対象を一覧からしか採らない経路（書庫の中からの取り出し, #1364）は、出所も一覧に固定する。
+    /// 運ぶ項目と Undo の戻し先を別々の場所（対象は一覧・戻し先はフォーカスの所在）から引くと、
+    /// 両者が別の場所を指す組み合わせが**構造として**残る——`last_focused_pane` が `TreeView`
+    /// のまま呼ばれる入口が現れた時点で事故になる。
+    ///
+    /// なお現状の UI にその入口は無い（#2087）。コマンドパレットは実行の前にパレットを畳んで
+    /// 一覧へフォーカスを戻す（[`OmnibarController::execute_selected_command`] →
+    /// `deactivate_command` → `restore_path_mode` → `lv.set_focus()`。`SetFocus` は同期に
+    /// `ILVN_GOT_FOCUS` を起こし `last_focused_pane = ListView` にしてから
+    /// `CommandHandler::handle` が走る）ので、
+    /// 「ツリーへフォーカスが移ったままパレットから実行する」状態は作れない（#2079 の実機で
+    /// 確認）。ここで明示するのは到達可能な欠陥の修正ではなく、対象と出所を同じ側から引く
+    /// という**規約の明示**。
+    ///
+    /// [`OmnibarController::execute_selected_command`]: crate::presentation::windows::window_state::OmnibarController::execute_selected_command
     pub(super) fn selection_src_parent_for(
         state: &WindowState,
         focused: FocusedPane,
@@ -1071,8 +1084,9 @@ impl FileOperationController {
     ///
     /// **ツリー側のパスは表示・ログ用のロッシー形**（接続型では正規 URL、フラット ID の
     /// クラウドでは裸の ID）。FS 操作の対象にするなら [`Self::selection_operation_target`]
-    /// を使うこと（#1545）。**この形を `VirtualPath::from_string` で復元してはいけない**
-    /// ——往復するのは `Physical` と正規 URL を返す FS だけで、Google Drive / Box は戻らない
+    /// を使うこと（#1545。圧縮も #2086 で揃えた）。**この形を `VirtualPath::from_string` で
+    /// 復元してはいけない**——往復するのは `Physical` と正規 URL を返す FS だけで、
+    /// Google Drive / Box は戻らない
     /// （#1880）。パスとして意味を要するなら
     /// [`TreeController::get_tree_selected_vpath_with_name`] でノードの `VirtualPath` を直に取る。
     pub(super) fn get_selected_items(state: &WindowState) -> Vec<(PathBuf, String)> {
@@ -6124,9 +6138,22 @@ impl FileOperationController {
         LayoutController::restore_focus(state);
     }
 
-    /// 圧縮（#866 / #1454 / #1478 / #1650）の入口。門番を通したら要求を投函する（#1942）。
+    /// 圧縮（#866 / #1454 / #1478 / #1650 / #2086）の入口。門番を通したら要求を投函する（#1942）。
+    ///
+    /// 対象と FS は一組で決める（[`Self::selection_operation_target`]、#1545 の規約）。書庫は
+    /// 対象と同じ FS 上に作る（`submit_compress` の `request_compress_items` は宛先 FS も
+    /// 対象の FS を使う）ため、ツリー選択時の宛先ディレクトリは**ノードの親**——アクティブ
+    /// ペインのカレントではない（別 FS でありうる）。
+    ///
+    /// `IDM_FILE_COMPRESS` は `Scope::List` 固定のキーとコマンドパレットだけが入口で、パレットは
+    /// 実行前に一覧へフォーカスを戻すため、現状ツリー分岐へ届く入口は無い（#2079 と同じ理由）。
+    /// それでも規約へ揃えておくのは、入口が増えたときの再発防止のため。
     pub fn handle_compress_paths(state: &mut WindowState, window: HWND) {
-        let items = Self::get_selected_items(state);
+        let Some((items, fs)) = Self::selection_operation_target(state) else {
+            // ツリーの選択が FS を解決できない（サインアウト・接続断等）。
+            LayoutController::restore_focus(state);
+            return;
+        };
         if items.is_empty() {
             // `..` にカーソルがあるだけの状態がここへ来る（#1274）。フォルダーを開いた直後の
             // 常態なので、メニューから来たときにフォーカスを一覧へ戻さないと「メニューを閉じた
@@ -6135,20 +6162,10 @@ impl FileOperationController {
             return;
         }
 
-        let active_idx = state.ui.pane_manager.active_pane_index();
-        // 作成・複製系と同じく FS 境界のパスを渡す（`handle_create_dir` 参照）。現状は直後の
-        // `as_compressible()` ガードで接続型 FS がここへ到達しないため実害は無いが、将来
-        // 圧縮能力を持つ接続型 FS が現れたときに同じ取り違えが再発しないよう揃えておく
-        // （ローカルは `Physical` なので `to_path_buf()` と同値・挙動は変わらない）。
-        let current_path = state.ui.pane_manager.panes[active_idx]
-            .get_current_path()
-            .fs_boundary_path();
-        let active_fs = state.ui.pane_manager.panes[active_idx].get_current_fs();
-
-        // アクティブ FS が圧縮能力を持たない（クラウド等）場合は、アーカイブ名入力ダイアログを
+        // 対象の FS が圧縮能力を持たない（クラウド等）場合は、アーカイブ名入力ダイアログを
         // 出す前にグレースフルに不可を伝える（#468）。ジョブ実行時の生 I/O エラー
         // （"File system does not support compression operations"）を回避する。
-        if active_fs.as_compressible().is_none() {
+        if fs.as_compressible().is_none() {
             use crate::presentation::components::toast_notification::ToastOptions;
             if let Some(toast) = &mut state.ui.toast_manager {
                 toast.show(ToastOptions::warning(crate::fl!(
@@ -6158,6 +6175,38 @@ impl FileOperationController {
             LayoutController::restore_focus(state);
             return;
         }
+
+        // 作成・複製系と同じく FS 境界のパスを渡す（`handle_create_dir` 参照）。書庫は対象と
+        // 同じ FS に作るので、宛先ディレクトリはアクティブペインのカレントではなく対象の親——
+        // 一覧選択ならペインのカレント、ツリー選択ならノードの親（#2086）。
+        let dest_dir = match state.ui.layout_state.last_focused_pane {
+            FocusedPane::ListView => {
+                let active_idx = state.ui.pane_manager.active_pane_index();
+                state.ui.pane_manager.panes[active_idx]
+                    .get_current_path()
+                    .fs_boundary_path()
+            }
+            FocusedPane::TreeView => {
+                let Some(vpath) = TreeController::get_tree_selected_vpath(state) else {
+                    LayoutController::restore_focus(state);
+                    return;
+                };
+                let Some(parent) = tree_node_parent_location(&vpath) else {
+                    // ドライブやサービスのルートは書庫を置く親が無い（#656 のセクション疑似ルート）。
+                    // 上の `as_compressible()` の門番と同じく、黙って戻らずトーストで理由を伝える
+                    // ——無音の no-op は入口が増えたときに「押しても何も起きない」になる。
+                    use crate::presentation::components::toast_notification::ToastOptions;
+                    if let Some(toast) = &mut state.ui.toast_manager {
+                        toast.show(ToastOptions::warning(crate::fl!(
+                            "toast-compress-no-parent"
+                        )));
+                    }
+                    LayoutController::restore_focus(state);
+                    return;
+                };
+                parent.fs_boundary_path()
+            }
+        };
 
         // 形式の初期選択は前回選んだもの（#866）。設定は毎回読み直す——`WindowState` に写しを
         // 持つと、設定を変えた直後の 1 回が古い値のままになる（`new_tab_location` と同じ規約）。
@@ -6186,7 +6235,7 @@ impl FileOperationController {
             &base_name,
             initial_format,
             &selected_names,
-            active_fs.name_equivalence(),
+            fs.name_equivalence(),
         );
 
         Self::post_modal(
@@ -6195,8 +6244,8 @@ impl FileOperationController {
                 request: Box::new(CompressRequest {
                     paths: items.into_iter().map(|(path, _)| path).collect(),
                     selected_names,
-                    current_path,
-                    active_fs,
+                    dest_dir,
+                    fs,
                     initial_format,
                     initial_level,
                     default_name,
@@ -6258,13 +6307,13 @@ impl FileOperationController {
         let CompressRequest {
             paths,
             selected_names,
-            current_path,
-            active_fs,
+            dest_dir,
+            fs,
             initial_format,
             initial_level,
             default_name: _,
         } = request;
-        let name_case = active_fs.name_equivalence();
+        let name_case = fs.name_equivalence();
         let CompressChoice {
             name: archive_name,
             format: chosen_format,
@@ -6295,12 +6344,12 @@ impl FileOperationController {
                 .cloned()
                 .zip(selected_names.iter().cloned())
                 .zip(names)
-                .map(|((src, src_name), name)| (vec![src], current_path.join(name), vec![src_name]))
+                .map(|((src, src_name), name)| (vec![src], dest_dir.join(name), vec![src_name]))
                 .collect()
         } else {
             vec![(
                 paths.clone(),
-                current_path.join(&archive_name),
+                dest_dir.join(&archive_name),
                 selected_names.clone(),
             )]
         };
@@ -6386,10 +6435,9 @@ impl FileOperationController {
                 OpLabel::new(crate::fl!("progress-operation-compress"))
                     .with_target(summarize_targets(&src_names, Some(&archive_name))),
             );
-            let (src_fs, dest_fs, options) =
-                (active_fs.clone(), active_fs.clone(), options.clone());
-            Self::with_job_manager(state, move |fs| {
-                fs.request_compress_items(srcs, src_fs, dest, dest_fs, options)
+            let (src_fs, dest_fs, options) = (fs.clone(), fs.clone(), options.clone());
+            Self::with_job_manager(state, move |jm| {
+                jm.request_compress_items(srcs, src_fs, dest, dest_fs, options)
             });
         }
     }
@@ -6719,8 +6767,8 @@ impl FileOperationController {
         // Undo の出所は書庫の中で、そこへは戻せない。**コピーなので戻す必要も無い**
         // （取り消しは宛先に出来たものを消す側で成立する）。
         //
-        // **出所は一覧に固定して引く。** 対象を一覧からしか採らないので、ツリーへフォーカスが
-        // 移ったままパレットから実行されたときに出所だけツリー由来になってはいけない。
+        // **出所は一覧に固定して引く。** 対象を一覧からしか採らないので、出所だけをフォーカスの
+        // 所在から引く形を残さない（届く入口は現状無い——`selection_src_parent_for` の doc, #2087）。
         let undo_src_dir = Self::selection_src_parent_for(state, FocusedPane::ListView);
         // 一覧の行は書庫内部パスで落ちていないので listing から組める。
         let src_listing = Self::selection_listing_for(state, FocusedPane::ListView);

@@ -736,6 +736,16 @@ impl OmnibarController {
     /// 送ると、同じ位置に別の登録が入れ替わっていたときに画面で選んだのとは違う外部
     /// プロセスが起動する。
     ///
+    /// **コマンドが走るとき、フォーカスは必ず一覧にある**（#2079 / #2087）。先に
+    /// [`deactivate_command`](Self::deactivate_command) → `restore_path_mode` → `lv.set_focus()`
+    /// を通し、本物の `SetFocus` は `WM_SETFOCUS` → `ILVN_GOT_FOCUS`（`notify_parent` は
+    /// `SendMessageW`）を**同期に**起こして `handle_got_focus` が `last_focused_pane = ListView`
+    /// にしてから、`CommandHandler::handle` が呼ばれる。したがってパレット経由のコマンドは、
+    /// パレットを開く前にツリーへフォーカスを置いていても常に**一覧の選択**を対象にする——
+    /// `Scope::List` を掲載条件にしないことを「ツリー選択へ届く」根拠にしてはいけない。
+    /// 順序（フォーカス復帰 → 実行）は下のテストが固定し、`GOT_FOCUS` → `last_focused_pane`
+    /// の側は `listview_notify_handler::handle_got_focus` が持つ。
+    ///
     /// [`UserCommandController::run_by_alias`]: crate::presentation::windows::window_state::UserCommandController::run_by_alias
     pub fn execute_selected_command(state: &mut WindowState, window: HWND) {
         use crate::presentation::command_registry::PaletteTarget;
@@ -1469,6 +1479,57 @@ mod tests {
         assert_eq!(
             target.to_canonical_url(),
             "search://file:///C:/work?q=report&type=image&modified_since=2026-01-01"
+        );
+    }
+
+    /// **パレットはコマンドを走らせる前に一覧へフォーカスを戻す**（#2079 / #2087）。
+    ///
+    /// ツリーへフォーカスを置いたままパレットを開いて確定しても、`CommandHandler::handle` が
+    /// 呼ばれる時点では一覧が `SetFocus` 済み——本物では `WM_SETFOCUS` → `ILVN_GOT_FOCUS` が
+    /// 同期に `last_focused_pane = ListView` にする——ので、パレット経由のコマンドは常に一覧の
+    /// 選択を対象にする。ここで固定するのはその**順序**（`set_focus` → 実行）。`MockListView`
+    /// の `set_focus` は通知を起こさないので `last_focused_pane` 自体は動かず、順序を
+    /// `calls` の並びで見る。`deactivate_command` を `handle` の後ろへ動かすと落ちる。
+    ///
+    /// 実行するコマンドは一覧に痕跡（`select_all(true)`）を残す `IDM_EDIT_SELECT_ALL`。
+    /// 対象を「いまフォーカスがある側」から引くコマンドでは、モックが通知を起こさない以上
+    /// 差が出ない。
+    #[test]
+    fn the_palette_hands_focus_back_to_the_list_before_running_the_command() {
+        use crate::presentation::command_registry::PaletteTarget;
+        use crate::presentation::components::menu;
+        use crate::presentation::windows::window_state::FocusedPane;
+        use crate::tests::mocks::MockListView;
+
+        let (mut state, _ab) = state_with_presets(vec![]);
+        let lv = MockListView::new();
+        let calls = lv.calls.clone();
+        state.ui.pane_manager.panes[0].active_tab_mut().list_view = Some(Box::new(lv));
+        state.ui.layout_state.last_focused_pane = FocusedPane::TreeView;
+
+        OmnibarController::activate_command(&mut state, HWND::default());
+        assert!(OmnibarController::is_command_active(&state));
+        // 候補の先頭（未選択時に確定されるもの）を「すべて選択」に差し替える。
+        state.ui.ui_components.omnibar_command_results =
+            vec![PaletteTarget::Builtin(menu::IDM_EDIT_SELECT_ALL)];
+        calls.lock().unwrap().clear();
+
+        OmnibarController::execute_selected_command(&mut state, HWND::default());
+
+        let calls = calls.lock().unwrap().clone();
+        let focus = calls.iter().position(|c| c == "set_focus");
+        let run = calls.iter().position(|c| c == "select_all(true)");
+        assert!(
+            run.is_some(),
+            "確定したコマンドが一覧まで届いていない: {calls:?}"
+        );
+        assert!(
+            matches!((focus, run), (Some(f), Some(r)) if f < r),
+            "一覧の set_focus はコマンド実行より前でなければならない: {calls:?}"
+        );
+        assert!(
+            !OmnibarController::is_command_active(&state),
+            "実行後はコマンドモードが畳まれている"
         );
     }
 }
