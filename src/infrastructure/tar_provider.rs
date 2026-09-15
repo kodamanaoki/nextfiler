@@ -1,13 +1,18 @@
 use crate::domain::archive_provider::{ArchiveEntry, ArchiveProvider, read_prefix};
 use crate::domain::error::AppError;
 use crate::infrastructure::local_filesystem::archive_source::ArchiveSource;
+use crate::infrastructure::transfer_utils::check_cancellation;
 use bzip2::read::BzDecoder;
 use flate2::read::GzDecoder;
 use std::collections::HashMap;
+use std::io::Read;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, SystemTime};
 use xz2::read::XzDecoder;
+
+/// `open_tar` が返す書庫の読み口。復号器の種類は拡張子で決まるので箱に入れる。
+type TarReader<'a> = Box<dyn Read + 'a>;
 
 #[derive(Default)]
 pub struct TarArchiveProvider;
@@ -31,11 +36,11 @@ fn ext_of(path: &Path) -> Option<String> {
 fn open_tar<'a>(
     archive_path: &Path,
     cancel: Option<&'a AtomicBool>,
-) -> Result<tar::Archive<Box<dyn std::io::Read + 'a>>, AppError> {
+) -> Result<tar::Archive<TarReader<'a>>, AppError> {
     let ext = ext_of(archive_path)
         .ok_or_else(|| AppError::ArchiveError("Unknown archive extension".to_string().into()))?;
     let file = ArchiveSource::open(archive_path, cancel).map_err(AppError::Io)?;
-    let reader: Box<dyn std::io::Read + 'a> = match ext.as_str() {
+    let reader: TarReader<'a> = match ext.as_str() {
         "tar" => Box::new(file),
         "tar.gz" | "tgz" => Box::new(GzDecoder::new(file)),
         "tar.bz2" | "tbz2" => Box::new(BzDecoder::new(file)),
@@ -49,6 +54,221 @@ fn open_tar<'a>(
         }
     };
     Ok(tar::Archive::new(reader))
+}
+
+// 以下の `*_in` は `open_tar` が返した書庫のエントリを順に回す実体で、**エントリ境界ごとに
+// `cancel` を見る**（#2109）。tar は逐次形式で、次のエントリへ進むには前のエントリの本文を
+// 読み飛ばす（＝外側の復号器を通す）ので、一覧だけでもストリーム全体を読み切る。読み口
+// （`ArchiveSource`）に渡したトークンは一過性エラーからの再開待ちにしか効かず、読み口が
+// 失敗しない限りキャンセルは届かない——NAS 上の数 GB の tar は、ここで見ないと一覧が
+// 終わるまで止められない。
+//
+// 開く処理と分けてあるのは、読み口を差し替えたテストから呼ぶため（cab の `entries_from` と
+// 同じ形）。粒度はエントリ 1 件で、巨大な 1 件の本文を読み飛ばしている途中では止まらない。
+
+/// `list_entries` の実体。
+fn list_entries_in(
+    archive: &mut tar::Archive<TarReader<'_>>,
+    cancel: Option<&AtomicBool>,
+) -> Result<Vec<ArchiveEntry>, AppError> {
+    let mut entries = Vec::new();
+
+    for entry in archive
+        .entries()
+        .map_err(|e| AppError::ArchiveError(e.to_string().into()))?
+    {
+        check_cancellation(cancel)?;
+        let entry = entry.map_err(|e| AppError::ArchiveError(e.to_string().into()))?;
+        let path = entry
+            .path()
+            .map_err(|e| AppError::ArchiveError(e.to_string().into()))?;
+        let name = normalize_path(&path.to_string_lossy());
+        if name.is_empty() {
+            continue;
+        }
+        let is_dir = entry.header().entry_type().is_dir();
+        let size = entry.header().size().unwrap_or(0);
+        let last_modified = entry
+            .header()
+            .mtime()
+            .ok()
+            .map(|secs| SystemTime::UNIX_EPOCH + Duration::from_secs(secs));
+
+        entries.push(ArchiveEntry {
+            name: name.clone(),
+            path: name,
+            is_dir,
+            size,
+            compressed_size: 0, // tar は全体圧縮のためエントリ単位の圧縮サイズなし
+            last_modified,
+        });
+    }
+
+    Ok(entries)
+}
+
+/// `list_directory` の実体。
+fn list_directory_in(
+    archive: &mut tar::Archive<TarReader<'_>>,
+    internal_path: &Path,
+    cancel: Option<&AtomicBool>,
+) -> Result<Vec<ArchiveEntry>, AppError> {
+    let target_dir = normalize_path(&internal_path.to_string_lossy());
+    let target_prefix = if target_dir.is_empty() {
+        String::new()
+    } else {
+        format!("{}/", target_dir)
+    };
+
+    let mut raw_entries: Vec<(String, bool, u64, Option<SystemTime>)> = Vec::new();
+    for entry in archive
+        .entries()
+        .map_err(|e| AppError::ArchiveError(e.to_string().into()))?
+    {
+        check_cancellation(cancel)?;
+        let entry = entry.map_err(|e| AppError::ArchiveError(e.to_string().into()))?;
+        let path = entry
+            .path()
+            .map_err(|e| AppError::ArchiveError(e.to_string().into()))?;
+        let name = normalize_path(&path.to_string_lossy());
+        if name.is_empty() {
+            continue;
+        }
+        if !target_prefix.is_empty() && !name.starts_with(&target_prefix) {
+            continue;
+        }
+        let is_dir = entry.header().entry_type().is_dir();
+        let size = entry.header().size().unwrap_or(0);
+        let last_modified = entry
+            .header()
+            .mtime()
+            .ok()
+            .map(|secs| SystemTime::UNIX_EPOCH + Duration::from_secs(secs));
+        raw_entries.push((name, is_dir, size, last_modified));
+    }
+
+    let mut entries = raw_entries
+        .into_iter()
+        .filter_map(|(full_path, is_dir_entry, size, last_modified)| {
+            let relative_path = &full_path[target_prefix.len()..];
+            if relative_path.is_empty() {
+                return None;
+            }
+
+            if let Some(idx) = relative_path.find('/') {
+                let entry_name = &relative_path[0..idx];
+                if entry_name.is_empty() {
+                    None
+                } else {
+                    Some(ArchiveEntry {
+                        name: entry_name.to_string(),
+                        path: format!("{}{}", target_prefix, entry_name),
+                        is_dir: true,
+                        size: 0,
+                        compressed_size: 0,
+                        last_modified: None,
+                    })
+                }
+            } else {
+                Some(ArchiveEntry {
+                    name: relative_path.to_string(),
+                    path: full_path,
+                    is_dir: is_dir_entry,
+                    size,
+                    compressed_size: 0,
+                    last_modified,
+                })
+            }
+        })
+        .fold(
+            (HashMap::<String, usize>::new(), Vec::<ArchiveEntry>::new()),
+            |(mut seen, mut acc), entry| {
+                if let Some(&pos) = seen.get(&entry.name) {
+                    // 暗黙ディレクトリが先に登録された場合、明示エントリの日時で補完
+                    if acc[pos].last_modified.is_none() && entry.last_modified.is_some() {
+                        acc[pos].last_modified = entry.last_modified;
+                    }
+                } else {
+                    seen.insert(entry.name.clone(), acc.len());
+                    acc.push(entry);
+                }
+                (seen, acc)
+            },
+        )
+        .1;
+
+    entries.sort_by(|a, b| {
+        if a.is_dir != b.is_dir {
+            return b.is_dir.cmp(&a.is_dir);
+        }
+        a.name.cmp(&b.name)
+    });
+
+    Ok(entries)
+}
+
+/// `exists` の実体。止められたら「無い」と答える（`bool` に失敗の型が無いため）。
+fn exists_in(
+    archive: &mut tar::Archive<TarReader<'_>>,
+    entry_path: &Path,
+    cancel: Option<&AtomicBool>,
+) -> bool {
+    let path_str = normalize_path(&entry_path.to_string_lossy());
+    if path_str.is_empty() {
+        return true;
+    }
+
+    let dir_prefix = format!("{}/", path_str);
+
+    let Ok(entries_iter) = archive.entries() else {
+        return false;
+    };
+    for entry in entries_iter {
+        if check_cancellation(cancel).is_err() {
+            return false;
+        }
+        let Ok(entry) = entry else { continue };
+        let Ok(entry_path) = entry.path() else {
+            continue;
+        };
+        let name = normalize_path(&entry_path.to_string_lossy());
+        if name == path_str || name.starts_with(&dir_prefix) {
+            return true;
+        }
+    }
+
+    false
+}
+
+/// `read_entry` / `read_entry_bounded` の実体。エントリ内容を先頭 `limit` バイトまで読む。
+fn read_entry_in(
+    archive: &mut tar::Archive<TarReader<'_>>,
+    entry_path: &Path,
+    limit: u64,
+    cancel: Option<&AtomicBool>,
+) -> Result<Vec<u8>, AppError> {
+    let path_str = normalize_path(&entry_path.to_string_lossy());
+
+    for entry in archive
+        .entries()
+        .map_err(|e| AppError::ArchiveError(e.to_string().into()))?
+    {
+        check_cancellation(cancel)?;
+        let entry = entry.map_err(|e| AppError::ArchiveError(e.to_string().into()))?;
+        let name = {
+            let p = entry
+                .path()
+                .map_err(|e| AppError::ArchiveError(e.to_string().into()))?;
+            normalize_path(&p.to_string_lossy())
+        };
+        if name == path_str {
+            return read_prefix(entry, limit);
+        }
+    }
+
+    Err(AppError::ArchiveError(
+        format!("Entry not found: {path_str}").into(),
+    ))
 }
 
 impl ArchiveProvider for TarArchiveProvider {
@@ -76,39 +296,7 @@ impl ArchiveProvider for TarArchiveProvider {
         cancel: Option<&AtomicBool>,
     ) -> Result<Vec<ArchiveEntry>, AppError> {
         let mut archive = open_tar(archive_path, cancel)?;
-        let mut entries = Vec::new();
-
-        for entry in archive
-            .entries()
-            .map_err(|e| AppError::ArchiveError(e.to_string().into()))?
-        {
-            let entry = entry.map_err(|e| AppError::ArchiveError(e.to_string().into()))?;
-            let path = entry
-                .path()
-                .map_err(|e| AppError::ArchiveError(e.to_string().into()))?;
-            let name = normalize_path(&path.to_string_lossy());
-            if name.is_empty() {
-                continue;
-            }
-            let is_dir = entry.header().entry_type().is_dir();
-            let size = entry.header().size().unwrap_or(0);
-            let last_modified = entry
-                .header()
-                .mtime()
-                .ok()
-                .map(|secs| SystemTime::UNIX_EPOCH + Duration::from_secs(secs));
-
-            entries.push(ArchiveEntry {
-                name: name.clone(),
-                path: name,
-                is_dir,
-                size,
-                compressed_size: 0, // tar は全体圧縮のためエントリ単位の圧縮サイズなし
-                last_modified,
-            });
-        }
-
-        Ok(entries)
+        list_entries_in(&mut archive, cancel)
     }
 
     fn list_directory(
@@ -118,98 +306,7 @@ impl ArchiveProvider for TarArchiveProvider {
         cancel: Option<&AtomicBool>,
     ) -> Result<Vec<ArchiveEntry>, AppError> {
         let mut archive = open_tar(archive_path, cancel)?;
-
-        let target_dir = normalize_path(&internal_path.to_string_lossy());
-        let target_prefix = if target_dir.is_empty() {
-            String::new()
-        } else {
-            format!("{}/", target_dir)
-        };
-
-        let mut raw_entries: Vec<(String, bool, u64, Option<SystemTime>)> = Vec::new();
-        for entry in archive
-            .entries()
-            .map_err(|e| AppError::ArchiveError(e.to_string().into()))?
-        {
-            let entry = entry.map_err(|e| AppError::ArchiveError(e.to_string().into()))?;
-            let path = entry
-                .path()
-                .map_err(|e| AppError::ArchiveError(e.to_string().into()))?;
-            let name = normalize_path(&path.to_string_lossy());
-            if name.is_empty() {
-                continue;
-            }
-            if !target_prefix.is_empty() && !name.starts_with(&target_prefix) {
-                continue;
-            }
-            let is_dir = entry.header().entry_type().is_dir();
-            let size = entry.header().size().unwrap_or(0);
-            let last_modified = entry
-                .header()
-                .mtime()
-                .ok()
-                .map(|secs| SystemTime::UNIX_EPOCH + Duration::from_secs(secs));
-            raw_entries.push((name, is_dir, size, last_modified));
-        }
-
-        let mut entries = raw_entries
-            .into_iter()
-            .filter_map(|(full_path, is_dir_entry, size, last_modified)| {
-                let relative_path = &full_path[target_prefix.len()..];
-                if relative_path.is_empty() {
-                    return None;
-                }
-
-                if let Some(idx) = relative_path.find('/') {
-                    let entry_name = &relative_path[0..idx];
-                    if entry_name.is_empty() {
-                        None
-                    } else {
-                        Some(ArchiveEntry {
-                            name: entry_name.to_string(),
-                            path: format!("{}{}", target_prefix, entry_name),
-                            is_dir: true,
-                            size: 0,
-                            compressed_size: 0,
-                            last_modified: None,
-                        })
-                    }
-                } else {
-                    Some(ArchiveEntry {
-                        name: relative_path.to_string(),
-                        path: full_path,
-                        is_dir: is_dir_entry,
-                        size,
-                        compressed_size: 0,
-                        last_modified,
-                    })
-                }
-            })
-            .fold(
-                (HashMap::<String, usize>::new(), Vec::<ArchiveEntry>::new()),
-                |(mut seen, mut acc), entry| {
-                    if let Some(&pos) = seen.get(&entry.name) {
-                        // 暗黙ディレクトリが先に登録された場合、明示エントリの日時で補完
-                        if acc[pos].last_modified.is_none() && entry.last_modified.is_some() {
-                            acc[pos].last_modified = entry.last_modified;
-                        }
-                    } else {
-                        seen.insert(entry.name.clone(), acc.len());
-                        acc.push(entry);
-                    }
-                    (seen, acc)
-                },
-            )
-            .1;
-
-        entries.sort_by(|a, b| {
-            if a.is_dir != b.is_dir {
-                return b.is_dir.cmp(&a.is_dir);
-            }
-            a.name.cmp(&b.name)
-        });
-
-        Ok(entries)
+        list_directory_in(&mut archive, internal_path, cancel)
     }
 
     fn exists(&self, archive_path: &Path, entry_path: &Path, cancel: Option<&AtomicBool>) -> bool {
@@ -217,29 +314,7 @@ impl ArchiveProvider for TarArchiveProvider {
             Ok(a) => a,
             Err(_) => return false,
         };
-
-        let path_str = normalize_path(&entry_path.to_string_lossy());
-        if path_str.is_empty() {
-            return true;
-        }
-
-        let dir_prefix = format!("{}/", path_str);
-
-        let Ok(entries_iter) = archive.entries() else {
-            return false;
-        };
-        for entry in entries_iter {
-            let Ok(entry) = entry else { continue };
-            let Ok(entry_path) = entry.path() else {
-                continue;
-            };
-            let name = normalize_path(&entry_path.to_string_lossy());
-            if name == path_str || name.starts_with(&dir_prefix) {
-                return true;
-            }
-        }
-
-        false
+        exists_in(&mut archive, entry_path, cancel)
     }
 
     fn read_entry(
@@ -248,7 +323,8 @@ impl ArchiveProvider for TarArchiveProvider {
         entry_path: &Path,
         cancel: Option<&AtomicBool>,
     ) -> Result<Vec<u8>, AppError> {
-        read_entry_limited(archive_path, entry_path, u64::MAX, cancel)
+        let mut archive = open_tar(archive_path, cancel)?;
+        read_entry_in(&mut archive, entry_path, u64::MAX, cancel)
     }
 
     /// tar ヘッダーの申告サイズは見ずに、展開するバイト数そのものを `limit` で抑える（#1091）。
@@ -259,46 +335,19 @@ impl ArchiveProvider for TarArchiveProvider {
         limit: u64,
         cancel: Option<&AtomicBool>,
     ) -> Result<Vec<u8>, AppError> {
-        read_entry_limited(archive_path, entry_path, limit, cancel)
+        let mut archive = open_tar(archive_path, cancel)?;
+        read_entry_in(&mut archive, entry_path, limit, cancel)
     }
-}
-
-/// エントリ内容を先頭 `limit` バイトまで読む。`read_entry` / `read_entry_bounded` の実体。
-fn read_entry_limited(
-    archive_path: &Path,
-    entry_path: &Path,
-    limit: u64,
-    cancel: Option<&AtomicBool>,
-) -> Result<Vec<u8>, AppError> {
-    let mut archive = open_tar(archive_path, cancel)?;
-    let path_str = normalize_path(&entry_path.to_string_lossy());
-
-    for entry in archive
-        .entries()
-        .map_err(|e| AppError::ArchiveError(e.to_string().into()))?
-    {
-        let entry = entry.map_err(|e| AppError::ArchiveError(e.to_string().into()))?;
-        let name = {
-            let p = entry
-                .path()
-                .map_err(|e| AppError::ArchiveError(e.to_string().into()))?;
-            normalize_path(&p.to_string_lossy())
-        };
-        if name == path_str {
-            return read_prefix(entry, limit);
-        }
-    }
-
-    Err(AppError::ArchiveError(
-        format!("Entry not found: {path_str}").into(),
-    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
     use std::fs::File;
     use std::io::Write;
+    use std::rc::Rc;
+    use std::sync::atomic::Ordering;
 
     const TEST_MTIME: u64 = 1_700_000_000;
 
@@ -706,5 +755,154 @@ mod tests {
             Some(UNIX_EPOCH + Duration::from_secs(TEST_MTIME)),
             "明示的ディレクトリエントリの日時が後から補完されるべき"
         );
+    }
+
+    // ---- エントリ境界のキャンセル（#2109） ----
+
+    /// 1 エントリの本文の大きさ。512 の倍数にして末尾のパディングを無くし、バイト消費を
+    /// ストライドの等式で書けるようにする。
+    const STRIPE_BODY: u64 = 4096;
+    /// 1 エントリが占めるバイト数（ヘッダー 512 + 本文）。
+    const STRIPE: u64 = 512 + STRIPE_BODY;
+    const STRIPE_COUNT: u64 = 8;
+
+    /// `e0.bin`〜`e7.bin` の 8 件、各本文 4096 B の tar。GNU ヘッダー＋短名なので long-name の
+    /// 付随エントリは出ず、k 件目のヘッダーは `k * STRIPE` に置かれる。
+    fn make_striped_tar() -> Vec<u8> {
+        let mut builder = tar::Builder::new(Vec::new());
+        for k in 0..STRIPE_COUNT {
+            let body: Vec<u8> = std::iter::repeat_n(k as u8, STRIPE_BODY as usize).collect();
+            let mut header = tar::Header::new_gnu();
+            header.set_size(body.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, format!("e{k}.bin"), &body[..])
+                .unwrap();
+        }
+        builder.into_inner().unwrap()
+    }
+
+    /// 累計読み取りバイトが `at` 以上になった `read` の直後にトークンを立てる読み口。
+    /// 累計は `consumed` で外から読める（tar が本文を読み飛ばした量＝どこまで進んだか）。
+    struct CancelAtOffset<'t> {
+        inner: std::io::Cursor<Vec<u8>>,
+        token: &'t AtomicBool,
+        at: u64,
+        consumed: Rc<Cell<u64>>,
+    }
+
+    impl Read for CancelAtOffset<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.inner.read(buf)?;
+            self.consumed.set(self.consumed.get() + n as u64);
+            if self.consumed.get() >= self.at {
+                self.token.store(true, Ordering::Relaxed);
+            }
+            Ok(n)
+        }
+    }
+
+    /// `at` でトークンが立つ書庫と、その累計読み取り量の観測口。
+    fn striped_archive<'t>(
+        token: &'t AtomicBool,
+        at: u64,
+    ) -> (tar::Archive<TarReader<'t>>, Rc<Cell<u64>>) {
+        let consumed = Rc::new(Cell::new(0u64));
+        let reader = CancelAtOffset {
+            inner: std::io::Cursor::new(make_striped_tar()),
+            token,
+            at,
+            consumed: consumed.clone(),
+        };
+        (tar::Archive::new(Box::new(reader)), consumed)
+    }
+
+    /// 走査を伴う `Result` 型の 3 操作。`exists` は `bool` なので別に見る。
+    type Walk =
+        fn(&mut tar::Archive<TarReader<'_>>, Option<&AtomicBool>) -> Result<usize, AppError>;
+    const WALKS: &[(&str, Walk)] = &[
+        ("list_entries", |a, c| {
+            list_entries_in(a, c).map(|v| v.len())
+        }),
+        ("list_directory", |a, c| {
+            list_directory_in(a, Path::new(""), c).map(|v| v.len())
+        }),
+        ("read_entry", |a, c| {
+            read_entry_in(a, Path::new("e7.bin"), u64::MAX, c).map(|v| v.len())
+        }),
+    ];
+
+    /// e3 のヘッダーを読み切った時点（＝トークンが立つ位置）。ここで止まれば e3 の本文は
+    /// 読まれず、e4 のヘッダーへも進まない。
+    const CANCEL_AT: u64 = 3 * STRIPE + 512;
+
+    /// 走査はトークンが立った次のエントリ境界で `OperationCancelled` になり、それ以上は
+    /// 読まない（#2109）。境界のチェックを消す変異では `Ok` で末尾まで読んで落ちる。
+    #[test]
+    fn listing_stops_at_the_entry_boundary_when_cancelled() {
+        for (label, walk) in WALKS {
+            let token = AtomicBool::new(false);
+            let (mut archive, consumed) = striped_archive(&token, CANCEL_AT);
+            let err = walk(&mut archive, Some(&token))
+                .expect_err(&format!("{label}: 止められたのに Ok で返った"));
+            assert!(
+                matches!(err, AppError::OperationCancelled),
+                "{label}: OperationCancelled 以外で戻った: {err}"
+            );
+            assert_eq!(
+                consumed.get(),
+                CANCEL_AT,
+                "{label}: 境界を越えて読んだ（e3 の本文か e4 のヘッダーへ進んだ）"
+            );
+        }
+    }
+
+    /// `exists` は失敗の型が無いので、止められたら `false`（在るエントリを探していても）。
+    #[test]
+    fn exists_returns_false_at_the_entry_boundary_when_cancelled() {
+        let token = AtomicBool::new(false);
+        let (mut archive, consumed) = striped_archive(&token, CANCEL_AT);
+        assert!(
+            !exists_in(&mut archive, Path::new("e7.bin"), Some(&token)),
+            "止められたのに true を返した"
+        );
+        assert_eq!(consumed.get(), CANCEL_AT, "境界を越えて読んだ");
+    }
+
+    /// 対照: トークンが立たなければ読み口は末尾まで流れ、3 操作とも普通に答える
+    /// （`CancelAtOffset` 自身が読みを壊していないことの固定）。
+    #[test]
+    fn listing_reads_to_the_end_when_not_cancelled() {
+        // 8 件の本文まで全部。終端の零ブロックをいくつ読んで打ち切るかは tar クレートの
+        // 都合（0.4.46 は 1 つ）なので下限で見る。
+        let all_bodies = STRIPE_COUNT * STRIPE;
+        for (label, walk) in WALKS {
+            let token = AtomicBool::new(false);
+            let (mut archive, consumed) = striped_archive(&token, u64::MAX);
+            let n = walk(&mut archive, Some(&token))
+                .unwrap_or_else(|e| panic!("{label}: 止めていないのに失敗した: {e}"));
+            let expected = if *label == "read_entry" {
+                STRIPE_BODY as usize
+            } else {
+                STRIPE_COUNT as usize
+            };
+            assert_eq!(n, expected, "{label}: 件数／バイト数");
+            assert!(
+                !token.load(Ordering::Relaxed),
+                "{label}: トークンが立っている"
+            );
+            if *label != "read_entry" {
+                assert!(
+                    consumed.get() >= all_bodies,
+                    "{label}: 末尾まで読んでいない ({} < {all_bodies})",
+                    consumed.get()
+                );
+            }
+        }
+
+        let token = AtomicBool::new(false);
+        let (mut archive, _) = striped_archive(&token, u64::MAX);
+        assert!(exists_in(&mut archive, Path::new("e7.bin"), Some(&token)));
     }
 }
