@@ -473,10 +473,20 @@ impl FileOperationController {
 
     /// [`selection_src_parent`](Self::selection_src_parent) を、**出所の所在を明示して**引く。
     ///
-    /// 対象を一覧からしか採らない経路（書庫の中からの取り出し, #1364）は周囲のフォーカスで
-    /// 出所が変わってはいけない。ツリーへフォーカスが移ったままコマンドパレットから実行すると
-    /// （`Scope::List` はキー束縛の解決にしか効かないので届く）、運ぶ項目は一覧のものなのに
-    /// Undo の戻し先だけツリー由来になる。
+    /// 対象を一覧からしか採らない経路（書庫の中からの取り出し, #1364）は、出所も一覧に固定する。
+    /// 運ぶ項目と Undo の戻し先を別々の場所（対象は一覧・戻し先はフォーカスの所在）から引くと、
+    /// 両者が別の場所を指す組み合わせが**構造として**残る——`last_focused_pane` が `TreeView`
+    /// のまま呼ばれる入口が現れた時点で事故になる。
+    ///
+    /// なお現状の UI にその入口は無い（#2087）。コマンドパレットは実行の前にパレットを畳んで
+    /// 一覧へフォーカスを戻す（[`OmnibarController::execute_selected_command`] →
+    /// `restore_path_mode` → `lv.set_focus()`。`SetFocus` は同期に `ILVN_GOT_FOCUS` を起こし
+    /// `last_focused_pane = ListView` にしてから `CommandHandler::handle` が走る）ので、
+    /// 「ツリーへフォーカスが移ったままパレットから実行する」状態は作れない（#2079 の実機で
+    /// 確認）。ここで明示するのは到達可能な欠陥の修正ではなく、対象と出所を同じ側から引く
+    /// という**規約の明示**。
+    ///
+    /// [`OmnibarController::execute_selected_command`]: crate::presentation::windows::window_state::OmnibarController::execute_selected_command
     pub(super) fn selection_src_parent_for(
         state: &WindowState,
         focused: FocusedPane,
@@ -6749,8 +6759,8 @@ impl FileOperationController {
         // Undo の出所は書庫の中で、そこへは戻せない。**コピーなので戻す必要も無い**
         // （取り消しは宛先に出来たものを消す側で成立する）。
         //
-        // **出所は一覧に固定して引く。** 対象を一覧からしか採らないので、ツリーへフォーカスが
-        // 移ったままパレットから実行されたときに出所だけツリー由来になってはいけない。
+        // **出所は一覧に固定して引く。** 対象を一覧からしか採らないので、出所だけをフォーカスの
+        // 所在から引く形を残さない（届く入口は現状無い——`selection_src_parent_for` の doc, #2087）。
         let undo_src_dir = Self::selection_src_parent_for(state, FocusedPane::ListView);
         // 一覧の行は書庫内部パスで落ちていないので listing から組める。
         let src_listing = Self::selection_listing_for(state, FocusedPane::ListView);
