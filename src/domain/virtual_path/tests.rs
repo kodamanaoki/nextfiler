@@ -2713,10 +2713,72 @@ fn test_parent_wsl_distribution_share_root() {
             r"\\wsl.localhost\Ubuntu"
         ))),
     );
-    // WSL 以外の UNC 共有ルートは従来どおり（既存挙動を変えていないことの確認）。
+}
+
+/// #2107: 一般の UNC 共有ルート（`\\server\share`）に親は無い。
+///
+/// 以前は `Path::parent()` が `None` を返す絶対パスをすべて「ドライブ直下」とみなし、
+/// `drives://`（ドライブレターしか含まない「偽の階層」）を親として返していた。
+/// `is_root_location` は既に `p.is_absolute() && p.parent().is_none()` で共有ルートを
+/// root と判定しており、`parent()` 側だけが食い違っていた。
+#[test]
+fn test_parent_unc_share_root_has_no_parent() {
+    for raw in [
+        r"\\server\share",
+        r"\\server\share\",
+        "//server/share",
+        r"\\サーバー\共有",
+        r"\\?\UNC\server\share",
+    ] {
+        assert_eq!(
+            VirtualPath::Physical(PathBuf::from(raw)).parent(),
+            None,
+            "{raw} の parent() は None（drives:// は共有を含まない偽の階層）"
+        );
+    }
+    // 共有ルート配下は通常どおり 1 段上のディレクトリ。
     assert_eq!(
-        VirtualPath::Physical(PathBuf::from(r"\\server\share")).parent(),
+        VirtualPath::Physical(PathBuf::from(r"\\server\share\folder")).parent(),
+        Some(VirtualPath::Physical(PathBuf::from(r"\\server\share\"))),
+        "共有ルート配下の parent() は共有ルート自身"
+    );
+    // 退行確認: ドライブ直下は従来どおり drives:// セクション。
+    assert_eq!(
+        VirtualPath::Physical(PathBuf::from(r"C:\")).parent(),
         Some(VirtualPath::Physical(PathBuf::from("drives://"))),
+        "C:\\ の parent() は従来どおり drives:// セクション"
+    );
+    // 退行確認: WSL ディストリビューション共有ルートは UNC 判定より先に wsl:// へ拾われる
+    // （判定順の退行検出）。
+    assert_eq!(
+        VirtualPath::Physical(PathBuf::from(r"\\wsl.localhost\Ubuntu")).parent(),
+        Some(VirtualPath::Physical(PathBuf::from("wsl://"))),
+        "WSL ディストリビューション共有ルートの parent() は wsl:// セクション"
+    );
+}
+
+/// #2107: 一般の UNC 共有ルートの `file_name()` は `C:\` と同じく `None`。
+///
+/// 消費側は `None` のとき `address_bar_path()` へフォールバックするので、ここで
+/// `server\share` のような別綴りを作らない。
+#[test]
+fn test_file_name_unc_share_root_is_none_like_a_drive_root() {
+    for raw in [r"\\server\share", r"\\server\share\"] {
+        let vp = VirtualPath::Physical(PathBuf::from(raw));
+        assert_eq!(vp.file_name(), None, "{raw} の file_name() は None");
+        assert_eq!(
+            vp.address_bar_path(),
+            r"\\server\share",
+            "{raw} の address_bar_path() は末尾 \\ を落として \\\\server\\share"
+        );
+    }
+    // 対比: ドライブルートも同じく file_name() は None、address_bar_path() は末尾 \ を保持。
+    let drive_root = VirtualPath::Physical(PathBuf::from(r"C:\"));
+    assert_eq!(drive_root.file_name(), None, "C:\\ の file_name() は None");
+    assert_eq!(
+        drive_root.address_bar_path(),
+        r"C:\",
+        "C:\\ の address_bar_path() は末尾 \\ を保持する"
     );
 }
 
