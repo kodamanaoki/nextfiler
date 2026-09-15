@@ -143,7 +143,7 @@ fn assert_list_entries(
 ) {
     let label = case.label;
     let entries = provider
-        .list_entries(archive_path)
+        .list_entries(archive_path, None)
         .unwrap_or_else(|e| panic!("{label}: list_entries が失敗した: {e}"));
 
     assert_eq!(
@@ -202,7 +202,7 @@ fn assert_list_directory(
     let label = case.label;
 
     let root = provider
-        .list_directory(archive_path, Path::new(""))
+        .list_directory(archive_path, Path::new(""), None)
         .unwrap_or_else(|e| panic!("{label}: list_directory(ルート) が失敗した: {e}"));
     assert_eq!(root.len(), 1, "{label}: ルート直下は 1 エントリだけ");
     assert_eq!(root[0].name, "data.txt", "{label}: ルート直下のエントリ名");
@@ -212,7 +212,7 @@ fn assert_list_directory(
     );
 
     let sub = provider
-        .list_directory(archive_path, Path::new("some/dir"))
+        .list_directory(archive_path, Path::new("some/dir"), None)
         .unwrap_or_else(|e| panic!("{label}: list_directory(下位) が失敗した: {e}"));
     assert!(
         sub.is_empty(),
@@ -228,15 +228,15 @@ fn assert_exists(
 ) {
     let label = case.label;
     assert!(
-        provider.exists(archive_path, Path::new("")),
+        provider.exists(archive_path, Path::new(""), None),
         "{label}: ルート（空パス）は常に存在する"
     );
     assert!(
-        provider.exists(archive_path, Path::new("data.txt")),
+        provider.exists(archive_path, Path::new("data.txt"), None),
         "{label}: 唯一のエントリは存在する"
     );
     assert!(
-        !provider.exists(archive_path, Path::new("other.txt")),
+        !provider.exists(archive_path, Path::new("other.txt"), None),
         "{label}: 名前の異なるエントリは存在しない"
     );
 }
@@ -254,13 +254,13 @@ fn assert_read_entry(
 ) {
     let label = case.label;
     let content = provider
-        .read_entry(archive_path, Path::new("data.txt"))
+        .read_entry(archive_path, Path::new("data.txt"), None)
         .unwrap_or_else(|e| panic!("{label}: read_entry が失敗した: {e}"));
     assert_eq!(content, CONTENT, "{label}: 展開結果が元の内容と一致すべき");
 
     assert!(
         provider
-            .read_entry(archive_path, Path::new("other.txt"))
+            .read_entry(archive_path, Path::new("other.txt"), None)
             .is_err(),
         "{label}: 名前の異なるエントリの読み取りはエラーにすべき"
     );

@@ -5,6 +5,7 @@ use bzip2::read::BzDecoder;
 use flate2::read::GzDecoder;
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, SystemTime};
 use xz2::read::XzDecoder;
 
@@ -27,11 +28,14 @@ fn ext_of(path: &Path) -> Option<String> {
         .map(|e| e.to_lowercase())
 }
 
-fn open_tar(archive_path: &Path) -> Result<tar::Archive<Box<dyn std::io::Read>>, AppError> {
+fn open_tar<'a>(
+    archive_path: &Path,
+    cancel: Option<&'a AtomicBool>,
+) -> Result<tar::Archive<Box<dyn std::io::Read + 'a>>, AppError> {
     let ext = ext_of(archive_path)
         .ok_or_else(|| AppError::ArchiveError("Unknown archive extension".to_string().into()))?;
-    let file = ArchiveSource::open(archive_path, None).map_err(AppError::Io)?;
-    let reader: Box<dyn std::io::Read> = match ext.as_str() {
+    let file = ArchiveSource::open(archive_path, cancel).map_err(AppError::Io)?;
+    let reader: Box<dyn std::io::Read + 'a> = match ext.as_str() {
         "tar" => Box::new(file),
         "tar.gz" | "tgz" => Box::new(GzDecoder::new(file)),
         "tar.bz2" | "tbz2" => Box::new(BzDecoder::new(file)),
@@ -66,8 +70,12 @@ impl ArchiveProvider for TarArchiveProvider {
             .any(|ext| file_name.ends_with(&format!(".{ext}")))
     }
 
-    fn list_entries(&self, archive_path: &Path) -> Result<Vec<ArchiveEntry>, AppError> {
-        let mut archive = open_tar(archive_path)?;
+    fn list_entries(
+        &self,
+        archive_path: &Path,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Vec<ArchiveEntry>, AppError> {
+        let mut archive = open_tar(archive_path, cancel)?;
         let mut entries = Vec::new();
 
         for entry in archive
@@ -107,8 +115,9 @@ impl ArchiveProvider for TarArchiveProvider {
         &self,
         archive_path: &Path,
         internal_path: &Path,
+        cancel: Option<&AtomicBool>,
     ) -> Result<Vec<ArchiveEntry>, AppError> {
-        let mut archive = open_tar(archive_path)?;
+        let mut archive = open_tar(archive_path, cancel)?;
 
         let target_dir = normalize_path(&internal_path.to_string_lossy());
         let target_prefix = if target_dir.is_empty() {
@@ -203,8 +212,8 @@ impl ArchiveProvider for TarArchiveProvider {
         Ok(entries)
     }
 
-    fn exists(&self, archive_path: &Path, entry_path: &Path) -> bool {
-        let mut archive = match open_tar(archive_path) {
+    fn exists(&self, archive_path: &Path, entry_path: &Path, cancel: Option<&AtomicBool>) -> bool {
+        let mut archive = match open_tar(archive_path, cancel) {
             Ok(a) => a,
             Err(_) => return false,
         };
@@ -233,8 +242,13 @@ impl ArchiveProvider for TarArchiveProvider {
         false
     }
 
-    fn read_entry(&self, archive_path: &Path, entry_path: &Path) -> Result<Vec<u8>, AppError> {
-        read_entry_limited(archive_path, entry_path, u64::MAX)
+    fn read_entry(
+        &self,
+        archive_path: &Path,
+        entry_path: &Path,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Vec<u8>, AppError> {
+        read_entry_limited(archive_path, entry_path, u64::MAX, cancel)
     }
 
     /// tar ヘッダーの申告サイズは見ずに、展開するバイト数そのものを `limit` で抑える（#1091）。
@@ -243,8 +257,9 @@ impl ArchiveProvider for TarArchiveProvider {
         archive_path: &Path,
         entry_path: &Path,
         limit: u64,
+        cancel: Option<&AtomicBool>,
     ) -> Result<Vec<u8>, AppError> {
-        read_entry_limited(archive_path, entry_path, limit)
+        read_entry_limited(archive_path, entry_path, limit, cancel)
     }
 }
 
@@ -253,8 +268,9 @@ fn read_entry_limited(
     archive_path: &Path,
     entry_path: &Path,
     limit: u64,
+    cancel: Option<&AtomicBool>,
 ) -> Result<Vec<u8>, AppError> {
-    let mut archive = open_tar(archive_path)?;
+    let mut archive = open_tar(archive_path, cancel)?;
     let path_str = normalize_path(&entry_path.to_string_lossy());
 
     for entry in archive
@@ -416,7 +432,7 @@ mod tests {
 
         // list_entries: フルパスでのフラットな列挙
         let entries = provider
-            .list_entries(archive_path)
+            .list_entries(archive_path, None)
             .unwrap_or_else(|e| panic!("{label}: list_entries が失敗した: {e}"));
         assert!(
             entries.iter().any(|e| e.name == "hello.txt" && !e.is_dir),
@@ -435,25 +451,25 @@ mod tests {
 
         // exists
         assert!(
-            provider.exists(archive_path, Path::new("hello.txt")),
+            provider.exists(archive_path, Path::new("hello.txt"), None),
             "{label}: exists(ファイル)"
         );
         assert!(
-            provider.exists(archive_path, Path::new("folder")),
+            provider.exists(archive_path, Path::new("folder"), None),
             "{label}: exists(ディレクトリ)"
         );
         assert!(
-            provider.exists(archive_path, Path::new("folder/inner.txt")),
+            provider.exists(archive_path, Path::new("folder/inner.txt"), None),
             "{label}: exists(下位のファイル)"
         );
         assert!(
-            !provider.exists(archive_path, Path::new("nonexistent")),
+            !provider.exists(archive_path, Path::new("nonexistent"), None),
             "{label}: 存在しない名前に true を返してはいけない"
         );
 
         // list_directory(ルート): 直下だけを名前で返す
         let root = provider
-            .list_directory(archive_path, Path::new(""))
+            .list_directory(archive_path, Path::new(""), None)
             .unwrap_or_else(|e| panic!("{label}: list_directory(ルート) が失敗した: {e}"));
         assert_eq!(root.len(), 2, "{label}: ルート直下は 2 エントリ");
         let hello = root
@@ -473,7 +489,7 @@ mod tests {
 
         // list_directory(下位ディレクトリ)
         let sub = provider
-            .list_directory(archive_path, Path::new("folder"))
+            .list_directory(archive_path, Path::new("folder"), None)
             .unwrap_or_else(|e| panic!("{label}: list_directory(folder) が失敗した: {e}"));
         assert_eq!(sub.len(), 1, "{label}: folder 直下は 1 エントリ");
         let inner = sub
@@ -490,14 +506,14 @@ mod tests {
         // read_entry
         assert_eq!(
             provider
-                .read_entry(archive_path, Path::new("hello.txt"))
+                .read_entry(archive_path, Path::new("hello.txt"), None)
                 .unwrap_or_else(|e| panic!("{label}: read_entry(hello.txt) が失敗した: {e}")),
             b"Hello World",
             "{label}: ルート直下のファイルの内容"
         );
         assert_eq!(
             provider
-                .read_entry(archive_path, Path::new("folder/inner.txt"))
+                .read_entry(archive_path, Path::new("folder/inner.txt"), None)
                 .unwrap_or_else(|e| panic!(
                     "{label}: read_entry(folder/inner.txt) が失敗した: {e}"
                 )),
@@ -506,7 +522,7 @@ mod tests {
         );
         assert!(
             provider
-                .read_entry(archive_path, Path::new("nonexistent"))
+                .read_entry(archive_path, Path::new("nonexistent"), None)
                 .is_err(),
             "{label}: 存在しないエントリの読み取りはエラーにすべき"
         );
@@ -551,13 +567,13 @@ mod tests {
 
         let provider = TarArchiveProvider;
         let prefix = provider
-            .read_entry_bounded(&archive_path, Path::new("big.bin"), 100)
+            .read_entry_bounded(&archive_path, Path::new("big.bin"), 100, None)
             .expect("Failed to read entry");
         assert_eq!(prefix, &payload[..100]);
 
         // 上限がエントリ全体より大きければ切り詰めない。
         let whole = provider
-            .read_entry_bounded(&archive_path, Path::new("big.bin"), 1 << 20)
+            .read_entry_bounded(&archive_path, Path::new("big.bin"), 1 << 20, None)
             .expect("Failed to read entry");
         assert_eq!(whole, payload);
     }
@@ -571,31 +587,31 @@ mod tests {
         let provider = TarArchiveProvider;
 
         assert!(
-            provider.exists(&archive_path, Path::new("a")),
+            provider.exists(&archive_path, Path::new("a"), None),
             "Implicit dir 'a' should exist"
         );
         assert!(
-            provider.exists(&archive_path, Path::new("a/b")),
+            provider.exists(&archive_path, Path::new("a/b"), None),
             "Implicit dir 'a/b' should exist"
         );
-        assert!(provider.exists(&archive_path, Path::new("a/b/c.txt")));
+        assert!(provider.exists(&archive_path, Path::new("a/b/c.txt"), None));
 
         let root = provider
-            .list_directory(&archive_path, Path::new(""))
+            .list_directory(&archive_path, Path::new(""), None)
             .unwrap();
         assert_eq!(root.len(), 1);
         assert_eq!(root[0].name, "a");
         assert!(root[0].is_dir);
 
         let a = provider
-            .list_directory(&archive_path, Path::new("a"))
+            .list_directory(&archive_path, Path::new("a"), None)
             .unwrap();
         assert_eq!(a.len(), 1);
         assert_eq!(a[0].name, "b");
         assert!(a[0].is_dir);
 
         let ab = provider
-            .list_directory(&archive_path, Path::new("a/b"))
+            .list_directory(&archive_path, Path::new("a/b"), None)
             .unwrap();
         assert_eq!(ab.len(), 1);
         assert_eq!(ab[0].name, "c.txt");
@@ -636,7 +652,7 @@ mod tests {
 
         let provider = TarArchiveProvider;
         let root = provider
-            .list_directory(&archive_path, Path::new(""))
+            .list_directory(&archive_path, Path::new(""), None)
             .unwrap();
         // 暗黙ディレクトリはヘッダーを持たないため last_modified は None
         let dir_entry = root.iter().find(|e| e.name == "a" && e.is_dir).unwrap();
@@ -679,7 +695,7 @@ mod tests {
 
         let provider = TarArchiveProvider;
         let root = provider
-            .list_directory(&archive_path, Path::new(""))
+            .list_directory(&archive_path, Path::new(""), None)
             .unwrap();
         let dir_entry = root
             .iter()

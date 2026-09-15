@@ -5,6 +5,7 @@ use crate::infrastructure::local_filesystem::archive_source::{
 };
 use std::io::{Read as _, Seek, SeekFrom};
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 
 /// 単体 .xz ファイル用プロバイダー。
 /// アーカイブとして開くと、圧縮前のファイル（拡張子を除いた名前）1エントリを返す。
@@ -14,12 +15,12 @@ pub struct XzArchiveProvider;
 /// XZ ファイル全ストリームの展開後合計サイズを返す。
 /// XZ は複数 stream の連結が有効な形式のため、末尾から全 stream を逆走査して合算する。
 /// 解析できない場合は 0 を返す。
-fn decompressed_size(archive_path: &Path) -> u64 {
-    decompressed_size_inner(archive_path).unwrap_or(0)
+fn decompressed_size(archive_path: &Path, cancel: Option<&AtomicBool>) -> u64 {
+    decompressed_size_inner(archive_path, cancel).unwrap_or(0)
 }
 
-fn decompressed_size_inner(archive_path: &Path) -> Option<u64> {
-    let mut file = ArchiveSource::open(archive_path, None).ok()?;
+fn decompressed_size_inner(archive_path: &Path, cancel: Option<&AtomicBool>) -> Option<u64> {
+    let mut file = ArchiveSource::open(archive_path, cancel).ok()?;
     let file_size = file.seek(SeekFrom::End(0)).ok()?;
 
     let mut total = 0u64;
@@ -142,9 +143,13 @@ impl ArchiveProvider for XzArchiveProvider {
         lower.ends_with(".xz") && !lower.ends_with(".tar.xz")
     }
 
-    fn list_entries(&self, archive_path: &Path) -> Result<Vec<ArchiveEntry>, AppError> {
+    fn list_entries(
+        &self,
+        archive_path: &Path,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Vec<ArchiveEntry>, AppError> {
         let name = inner_name(archive_path);
-        let size = decompressed_size(archive_path);
+        let size = decompressed_size(archive_path, cancel);
         let compressed_size = std::fs::metadata(archive_path)
             .map(|m| m.len())
             .unwrap_or(0);
@@ -165,16 +170,17 @@ impl ArchiveProvider for XzArchiveProvider {
         &self,
         archive_path: &Path,
         internal_path: &Path,
+        cancel: Option<&AtomicBool>,
     ) -> Result<Vec<ArchiveEntry>, AppError> {
         let target = internal_path.to_string_lossy();
         if target.is_empty() {
-            self.list_entries(archive_path)
+            self.list_entries(archive_path, cancel)
         } else {
             Ok(Vec::new())
         }
     }
 
-    fn exists(&self, archive_path: &Path, entry_path: &Path) -> bool {
+    fn exists(&self, archive_path: &Path, entry_path: &Path, _cancel: Option<&AtomicBool>) -> bool {
         let path_str = entry_path.to_string_lossy();
         if path_str.is_empty() {
             return true;
@@ -182,8 +188,13 @@ impl ArchiveProvider for XzArchiveProvider {
         path_str == inner_name(archive_path)
     }
 
-    fn read_entry(&self, archive_path: &Path, entry_path: &Path) -> Result<Vec<u8>, AppError> {
-        read_entry_limited(archive_path, entry_path, u64::MAX)
+    fn read_entry(
+        &self,
+        archive_path: &Path,
+        entry_path: &Path,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Vec<u8>, AppError> {
+        read_entry_limited(archive_path, entry_path, u64::MAX, cancel)
     }
 
     /// 列挙時のサイズは常に `0`（未知）のため、展開するバイト数そのものを抑える（#1091）。
@@ -192,8 +203,9 @@ impl ArchiveProvider for XzArchiveProvider {
         archive_path: &Path,
         entry_path: &Path,
         limit: u64,
+        cancel: Option<&AtomicBool>,
     ) -> Result<Vec<u8>, AppError> {
-        read_entry_limited(archive_path, entry_path, limit)
+        read_entry_limited(archive_path, entry_path, limit, cancel)
     }
 }
 
@@ -202,6 +214,7 @@ fn read_entry_limited(
     archive_path: &Path,
     entry_path: &Path,
     limit: u64,
+    cancel: Option<&AtomicBool>,
 ) -> Result<Vec<u8>, AppError> {
     let expected = inner_name(archive_path);
     let path_str = entry_path.to_string_lossy();
@@ -210,13 +223,13 @@ fn read_entry_limited(
             format!("Entry not found: {path_str}").into(),
         ));
     }
-    let source = ArchiveSource::open(archive_path, None).map_err(AppError::Io)?;
+    let source = ArchiveSource::open(archive_path, cancel).map_err(AppError::Io)?;
     decode_prefix(source, limit)
 }
 
 /// 復号器の失敗より読み口の記録を先に見る（#2088）。
-fn decode_prefix<O: SourceOpener + 'static>(
-    source: ArchiveSource<'static, O>,
+fn decode_prefix<'a, O: SourceOpener + 'a>(
+    source: ArchiveSource<'a, O>,
     limit: u64,
 ) -> Result<Vec<u8>, AppError> {
     let failure = source.failure();
@@ -262,13 +275,13 @@ mod tests {
         let provider = XzArchiveProvider;
         assert_eq!(
             provider
-                .read_entry_bounded(&path, Path::new("data.txt"), 64)
+                .read_entry_bounded(&path, Path::new("data.txt"), 64, None)
                 .unwrap(),
             &content[..64]
         );
         assert_eq!(
             provider
-                .read_entry_bounded(&path, Path::new("data.txt"), 1 << 20)
+                .read_entry_bounded(&path, Path::new("data.txt"), 1 << 20, None)
                 .unwrap(),
             content
         );
@@ -298,7 +311,7 @@ mod tests {
         create_xz_concatenated(&archive_path, b"Hello", b" World");
 
         // 連結ストリームの全展開後サイズを正しく合算できることを確認
-        assert_eq!(decompressed_size(&archive_path), 11);
+        assert_eq!(decompressed_size(&archive_path, None), 11);
     }
 
     #[test]
@@ -309,7 +322,7 @@ mod tests {
 
         let provider = XzArchiveProvider;
         let content = provider
-            .read_entry(&archive_path, Path::new("data.txt"))
+            .read_entry(&archive_path, Path::new("data.txt"), None)
             .unwrap();
         assert_eq!(content, b"Hello World");
     }

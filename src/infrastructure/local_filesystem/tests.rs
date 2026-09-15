@@ -1894,7 +1894,7 @@ fn a_per_archive_override_keeps_listing_and_extraction_in_agreement() {
     extracted.sort();
 
     let mut listed: Vec<String> = ZipArchiveProvider::new(encoding)
-        .list_entries(&archive_path)
+        .list_entries(&archive_path, None)
         .expect("一覧に失敗")
         .into_iter()
         .map(|e| e.path)

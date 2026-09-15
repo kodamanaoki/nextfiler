@@ -7,6 +7,7 @@ use bzip2::read::BzDecoder;
 use flate2::read::GzDecoder;
 use std::io::Read;
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 
 /// 単体 .gz / .bz2 ファイル用プロバイダー。
 /// アーカイブとして開くと、圧縮前のファイル（拡張子を除いた名前）1エントリを返す。
@@ -44,7 +45,11 @@ impl ArchiveProvider for GzArchiveProvider {
             || (lower.ends_with(".bz2") && !lower.ends_with(".tar.bz2"))
     }
 
-    fn list_entries(&self, archive_path: &Path) -> Result<Vec<ArchiveEntry>, AppError> {
+    fn list_entries(
+        &self,
+        archive_path: &Path,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Vec<ArchiveEntry>, AppError> {
         use std::io::{Read, Seek, SeekFrom};
 
         let name = inner_name(archive_path);
@@ -56,7 +61,7 @@ impl ArchiveProvider for GzArchiveProvider {
 
         let (size, last_modified) = match ext.as_str() {
             "gz" => {
-                let mut file = ArchiveSource::open(archive_path, None).map_err(AppError::Io)?;
+                let mut file = ArchiveSource::open(archive_path, cancel).map_err(AppError::Io)?;
                 // gzip ヘッダー: bytes 4-7 = MTIME (little-endian u32, Unix timestamp)
                 let mut buf = [0u8; 8];
                 file.read_exact(&mut buf).map_err(AppError::Io)?;
@@ -98,16 +103,17 @@ impl ArchiveProvider for GzArchiveProvider {
         &self,
         archive_path: &Path,
         internal_path: &Path,
+        cancel: Option<&AtomicBool>,
     ) -> Result<Vec<ArchiveEntry>, AppError> {
         let target = internal_path.to_string_lossy();
         if target.is_empty() {
-            self.list_entries(archive_path)
+            self.list_entries(archive_path, cancel)
         } else {
             Ok(Vec::new())
         }
     }
 
-    fn exists(&self, archive_path: &Path, entry_path: &Path) -> bool {
+    fn exists(&self, archive_path: &Path, entry_path: &Path, _cancel: Option<&AtomicBool>) -> bool {
         let path_str = entry_path.to_string_lossy();
         if path_str.is_empty() {
             return true;
@@ -115,8 +121,13 @@ impl ArchiveProvider for GzArchiveProvider {
         path_str == inner_name(archive_path)
     }
 
-    fn read_entry(&self, archive_path: &Path, entry_path: &Path) -> Result<Vec<u8>, AppError> {
-        read_entry_limited(archive_path, entry_path, u64::MAX)
+    fn read_entry(
+        &self,
+        archive_path: &Path,
+        entry_path: &Path,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Vec<u8>, AppError> {
+        read_entry_limited(archive_path, entry_path, u64::MAX, cancel)
     }
 
     /// 列挙時のサイズは当てにならない（`.bz2` は `0`、`.gz` の ISIZE は 2^32 の剰余）ため、
@@ -126,8 +137,9 @@ impl ArchiveProvider for GzArchiveProvider {
         archive_path: &Path,
         entry_path: &Path,
         limit: u64,
+        cancel: Option<&AtomicBool>,
     ) -> Result<Vec<u8>, AppError> {
-        read_entry_limited(archive_path, entry_path, limit)
+        read_entry_limited(archive_path, entry_path, limit, cancel)
     }
 }
 
@@ -136,6 +148,7 @@ fn read_entry_limited(
     archive_path: &Path,
     entry_path: &Path,
     limit: u64,
+    cancel: Option<&AtomicBool>,
 ) -> Result<Vec<u8>, AppError> {
     let expected = inner_name(archive_path);
     let path_str = entry_path.to_string_lossy();
@@ -149,20 +162,20 @@ fn read_entry_limited(
         .and_then(|e| e.to_str())
         .unwrap_or("")
         .to_lowercase();
-    let source = ArchiveSource::open(archive_path, None).map_err(AppError::Io)?;
+    let source = ArchiveSource::open(archive_path, cancel).map_err(AppError::Io)?;
     decode_prefix(source, &ext, limit)
 }
 
 /// `ext` に応じた復号器を通して先頭 `limit` バイトを読む。**読み口の記録は先に見る**（#2088）。
 /// 復号中に `ArchiveSource` が再開を使い切ると、`read_prefix` は復号器が包み直した失敗を
 /// 返すが、読み口が自分の失敗を記録していれば出所は環境側で、原因をそのまま返す。
-fn decode_prefix<O: SourceOpener + 'static>(
-    source: ArchiveSource<'static, O>,
+fn decode_prefix<'a, O: SourceOpener + 'a>(
+    source: ArchiveSource<'a, O>,
     ext: &str,
     limit: u64,
 ) -> Result<Vec<u8>, AppError> {
     let failure = source.failure();
-    let reader: Box<dyn Read> = match ext {
+    let reader: Box<dyn Read + 'a> = match ext {
         "gz" => Box::new(GzDecoder::new(source)),
         "bz2" => Box::new(BzDecoder::new(source)),
         _ => {
@@ -273,13 +286,13 @@ mod tests {
         let provider = GzArchiveProvider;
         assert!(
             provider
-                .read_entry(&gz_path, Path::new("data.txt"))
+                .read_entry(&gz_path, Path::new("data.txt"), None)
                 .is_err(),
             "末尾まで復号する実装は失敗するはず（テストの前提の確認）"
         );
 
         let prefix = provider
-            .read_entry_bounded(&gz_path, Path::new("data.txt"), 32)
+            .read_entry_bounded(&gz_path, Path::new("data.txt"), 32, None)
             .expect("上限まで復号するだけなら末尾に達しないので成功するはず");
         assert_eq!(prefix, &content[..32]);
     }
@@ -294,7 +307,7 @@ mod tests {
         create_gz_with_mtime(&archive_path, content, mtime);
 
         let provider = GzArchiveProvider;
-        let entries = provider.list_entries(&archive_path).unwrap();
+        let entries = provider.list_entries(&archive_path, None).unwrap();
         assert_eq!(entries[0].size, content.len() as u64);
         assert_eq!(
             entries[0].last_modified,
@@ -310,7 +323,7 @@ mod tests {
         create_gz(&archive_path, b"data");
 
         let provider = GzArchiveProvider;
-        let entries = provider.list_entries(&archive_path).unwrap();
+        let entries = provider.list_entries(&archive_path, None).unwrap();
         assert_eq!(entries[0].last_modified, None);
     }
 

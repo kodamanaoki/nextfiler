@@ -4,6 +4,7 @@ use crate::domain::archive_provider::{
 use crate::domain::error::AppError;
 use crate::domain::file_system::{ListingSink, ResourceKey};
 use crate::domain::{FileItem, FileSystem, FileType};
+use crate::infrastructure::transfer_utils::check_cancellation;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -82,9 +83,22 @@ impl FileSystem for ArchiveFileSystem {
         &self,
         path: &Path,
         sink: &mut dyn ListingSink,
-        _cancel: Option<&AtomicBool>,
+        cancel: Option<&AtomicBool>,
     ) -> Result<(), AppError> {
-        let entries = self.provider.list_directory(&self.archive_path, path)?;
+        // 読み口（`ArchiveSource`）はトークンが立つと再開せずに元の I/O 失敗を返す。それを
+        // そのまま出すと、古いナビゲーションの失敗がエラーモーダルになってしまうため、まず
+        // キャンセル済みかを見てから元エラーを返す（展開側 `local_filesystem/archive.rs::write_entry`
+        // と同じ規則、#2090）。
+        let entries = match self
+            .provider
+            .list_directory(&self.archive_path, path, cancel)
+        {
+            Ok(entries) => entries,
+            Err(e) => {
+                check_cancellation(cancel)?;
+                return Err(e);
+            }
+        };
 
         let mut items = Vec::new();
 
@@ -131,7 +145,8 @@ impl FileSystem for ArchiveFileSystem {
 
     /// `path` に対応するエントリが存在するか返す。判定は `ArchiveProvider` に委譲する。
     fn exists(&self, path: &Path) -> bool {
-        self.provider.exists(&self.archive_path, path)
+        // `FileSystem::exists` にトークンの口が無いので `None`（`open_read(_bounded)` の doc を参照）。
+        self.provider.exists(&self.archive_path, path, None)
     }
 
     /// アーカイブ内にドライブの概念はないため、常に空ベクターを返す。
@@ -171,7 +186,10 @@ impl FileSystem for ArchiveFileSystem {
         let parent = path.parent().unwrap_or(Path::new(""));
 
         // 親ディレクトリを列挙し、名前一致するエントリの is_dir を権威として用いる。
-        let entries = self.provider.list_directory(&self.archive_path, parent)?;
+        // `get_item` にトークンの口が無いので `None`（`open_read(_bounded)` の doc を参照）。
+        let entries = self
+            .provider
+            .list_directory(&self.archive_path, parent, None)?;
         let entry = entries
             .into_iter()
             .find(|e| e.name == name)
@@ -208,8 +226,11 @@ impl FileSystem for ArchiveFileSystem {
     ///
     /// ネストしたアーカイブを開く際、ルーターがこの経路で内側アーカイブのバイトを
     /// 取得して一時ファイルへ展開する。`ArchiveProvider::read_entry` に委譲する。
+    ///
+    /// `FileSystem::open_read` にトークンの口が無いので `None` を渡す。届けるなら
+    /// `FileSystem` 側の trait 変更が要る（#2090 で範囲外とした）。
     fn open_read(&self, path: &Path) -> Result<Box<dyn std::io::Read + Send>, AppError> {
-        let bytes = self.provider.read_entry(&self.archive_path, path)?;
+        let bytes = self.provider.read_entry(&self.archive_path, path, None)?;
         Ok(Box::new(std::io::Cursor::new(bytes)))
     }
 
@@ -219,6 +240,9 @@ impl FileSystem for ArchiveFileSystem {
     /// [`ArchiveProvider::read_entry`] でエントリ全体を `Vec<u8>` へ展開してから `Cursor` を
     /// 返すため、読み側で打ち切っても戻ってきた時点で全量がメモリに載っている。
     /// [`ArchiveProvider::read_entry_bounded`] へ委譲して**展開量そのもの**を抑える。
+    ///
+    /// `FileSystem::open_read_bounded` にトークンの口が無いので `None`。届けるなら
+    /// `FileSystem` 側の trait 変更が要る（#2090 で範囲外とした）。
     fn open_read_bounded(
         &self,
         path: &Path,
@@ -226,7 +250,7 @@ impl FileSystem for ArchiveFileSystem {
     ) -> Result<Box<dyn std::io::Read + Send>, AppError> {
         let bytes = self
             .provider
-            .read_entry_bounded(&self.archive_path, path, limit)?;
+            .read_entry_bounded(&self.archive_path, path, limit, None)?;
         Ok(Box::new(std::io::Cursor::new(bytes)))
     }
 
@@ -461,20 +485,30 @@ mod tests {
             fn supported_extensions(&self) -> &[&str] {
                 &["zip"]
             }
-            fn list_entries(&self, _: &Path) -> Result<Vec<crate::domain::ArchiveEntry>, AppError> {
+            fn list_entries(
+                &self,
+                _: &Path,
+                _: Option<&AtomicBool>,
+            ) -> Result<Vec<crate::domain::ArchiveEntry>, AppError> {
                 Ok(vec![])
             }
             fn list_directory(
                 &self,
                 _: &Path,
                 _: &Path,
+                _: Option<&AtomicBool>,
             ) -> Result<Vec<crate::domain::ArchiveEntry>, AppError> {
                 Ok(vec![])
             }
-            fn exists(&self, _: &Path, _: &Path) -> bool {
+            fn exists(&self, _: &Path, _: &Path, _: Option<&AtomicBool>) -> bool {
                 true
             }
-            fn read_entry(&self, _: &Path, _: &Path) -> Result<Vec<u8>, AppError> {
+            fn read_entry(
+                &self,
+                _: &Path,
+                _: &Path,
+                _: Option<&AtomicBool>,
+            ) -> Result<Vec<u8>, AppError> {
                 panic!(
                     "read_entry() はエントリ全体を展開するので bounded 経路から呼んではならない"
                 );
@@ -484,6 +518,7 @@ mod tests {
                 _: &Path,
                 _: &Path,
                 limit: u64,
+                _: Option<&AtomicBool>,
             ) -> Result<Vec<u8>, AppError> {
                 *self.seen_limit.lock().unwrap() = Some(limit);
                 Ok(vec![b'a'; limit as usize])
@@ -528,5 +563,126 @@ mod tests {
         let provider = Arc::new(MockArchiveProvider);
         let fs = factory.create(PathBuf::from("test.zip"), provider, Vec::new(), None);
         assert!(fs.list_drives().is_ok());
+    }
+
+    /// `ArchiveFileSystem::list_directory` に渡した `cancel` が、`ArchiveProvider::list_directory`
+    /// へそのまま届くことを検証する（#2090）。
+    #[test]
+    fn list_directory_hands_the_cancel_token_to_the_provider() {
+        use crate::domain::file_system::VecSink;
+        use std::sync::Mutex;
+
+        struct SpyProvider {
+            seen_token: Mutex<Option<usize>>,
+        }
+
+        impl ArchiveProvider for SpyProvider {
+            fn supported_extensions(&self) -> &[&str] {
+                &["zip"]
+            }
+            fn list_entries(
+                &self,
+                _: &Path,
+                _: Option<&AtomicBool>,
+            ) -> Result<Vec<crate::domain::ArchiveEntry>, AppError> {
+                Ok(vec![])
+            }
+            fn list_directory(
+                &self,
+                _: &Path,
+                _: &Path,
+                cancel: Option<&AtomicBool>,
+            ) -> Result<Vec<crate::domain::ArchiveEntry>, AppError> {
+                *self.seen_token.lock().unwrap() = cancel.map(|c| c as *const AtomicBool as usize);
+                Ok(vec![])
+            }
+            fn exists(&self, _: &Path, _: &Path, _: Option<&AtomicBool>) -> bool {
+                true
+            }
+            fn read_entry(
+                &self,
+                _: &Path,
+                _: &Path,
+                _: Option<&AtomicBool>,
+            ) -> Result<Vec<u8>, AppError> {
+                Ok(vec![])
+            }
+        }
+
+        let provider = Arc::new(SpyProvider {
+            seen_token: Mutex::new(None),
+        });
+        let fs = ArchiveFileSystem::new(PathBuf::from("test.zip"), provider.clone());
+
+        let token = AtomicBool::new(false);
+        let mut sink = VecSink::default();
+        fs.list_directory(Path::new(""), &mut sink, Some(&token))
+            .expect("list_directory failed");
+
+        let expected = &token as *const AtomicBool as usize;
+        assert_eq!(*provider.seen_token.lock().unwrap(), Some(expected));
+    }
+
+    /// provider の失敗が**キャンセル後**なら `OperationCancelled` に変換され、**キャンセル前**
+    /// なら元の `Io` のまま出ることを検証する（#2090）。読み口（`ArchiveSource`）はトークンが
+    /// 立つと再開せずに元の I/O 失敗を返すため、`list_directory` はキャンセル済みかどうかを
+    /// エラー変換の合流点で見分ける必要がある。
+    #[test]
+    fn a_provider_failure_after_cancellation_is_reported_as_cancelled() {
+        use crate::domain::file_system::VecSink;
+
+        struct AlwaysFailingProvider;
+
+        impl ArchiveProvider for AlwaysFailingProvider {
+            fn supported_extensions(&self) -> &[&str] {
+                &["zip"]
+            }
+            fn list_entries(
+                &self,
+                _: &Path,
+                _: Option<&AtomicBool>,
+            ) -> Result<Vec<crate::domain::ArchiveEntry>, AppError> {
+                Ok(vec![])
+            }
+            fn list_directory(
+                &self,
+                _: &Path,
+                _: &Path,
+                _: Option<&AtomicBool>,
+            ) -> Result<Vec<crate::domain::ArchiveEntry>, AppError> {
+                Err(AppError::Io(std::io::Error::from_raw_os_error(59)))
+            }
+            fn exists(&self, _: &Path, _: &Path, _: Option<&AtomicBool>) -> bool {
+                true
+            }
+            fn read_entry(
+                &self,
+                _: &Path,
+                _: &Path,
+                _: Option<&AtomicBool>,
+            ) -> Result<Vec<u8>, AppError> {
+                Ok(vec![])
+            }
+        }
+
+        let fs = ArchiveFileSystem::new(PathBuf::from("test.zip"), Arc::new(AlwaysFailingProvider));
+
+        // (a) キャンセル済みなら OperationCancelled へ変換される。
+        let cancelled = AtomicBool::new(true);
+        let mut sink = VecSink::default();
+        let result = fs.list_directory(Path::new(""), &mut sink, Some(&cancelled));
+        assert!(
+            matches!(result, Err(AppError::OperationCancelled)),
+            "キャンセル後の失敗は OperationCancelled のはず: {result:?}"
+        );
+
+        // (b) キャンセルされていなければ、元の Io のまま出る（OperationCancelled に化けない）。
+        let not_cancelled = AtomicBool::new(false);
+        let mut sink = VecSink::default();
+        let result = fs.list_directory(Path::new(""), &mut sink, Some(&not_cancelled));
+        assert!(
+            matches!(result, Err(AppError::Io(_))),
+            "キャンセルされていない失敗は Io のはず: {result:?}"
+        );
     }
 }

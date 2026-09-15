@@ -5,6 +5,7 @@ use crate::domain::error::AppError;
 use crate::infrastructure::dos_time::dos_bits_to_system_time;
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 use std::time::SystemTime;
 use unrar::Archive;
 
@@ -15,12 +16,18 @@ fn normalize_path(name: &str) -> String {
     name.replace('\\', "/").trim_end_matches('/').to_string()
 }
 
+// この provider の読み口は `unrar::Archive::new`（パスから直接開く）で、`ArchiveSource` を
+// 経由しない。したがって `cancel` は受け取るだけで使わない（#2090）。
 impl ArchiveProvider for RarArchiveProvider {
     fn supported_extensions(&self) -> &[&str] {
         &["rar"]
     }
 
-    fn list_entries(&self, archive_path: &Path) -> Result<Vec<ArchiveEntry>, AppError> {
+    fn list_entries(
+        &self,
+        archive_path: &Path,
+        _cancel: Option<&AtomicBool>,
+    ) -> Result<Vec<ArchiveEntry>, AppError> {
         let archive = Archive::new(archive_path)
             .open_for_listing()
             .map_err(|e| AppError::ArchiveError(e.to_string().into()))?;
@@ -48,6 +55,7 @@ impl ArchiveProvider for RarArchiveProvider {
         &self,
         archive_path: &Path,
         internal_path: &Path,
+        _cancel: Option<&AtomicBool>,
     ) -> Result<Vec<ArchiveEntry>, AppError> {
         let archive = Archive::new(archive_path)
             .open_for_listing()
@@ -138,7 +146,7 @@ impl ArchiveProvider for RarArchiveProvider {
         Ok(entries)
     }
 
-    fn exists(&self, archive_path: &Path, entry_path: &Path) -> bool {
+    fn exists(&self, archive_path: &Path, entry_path: &Path, _cancel: Option<&AtomicBool>) -> bool {
         let archive = match Archive::new(archive_path).open_for_listing() {
             Ok(a) => a,
             Err(_) => return false,
@@ -162,7 +170,12 @@ impl ArchiveProvider for RarArchiveProvider {
         false
     }
 
-    fn read_entry(&self, archive_path: &Path, entry_path: &Path) -> Result<Vec<u8>, AppError> {
+    fn read_entry(
+        &self,
+        archive_path: &Path,
+        entry_path: &Path,
+        _cancel: Option<&AtomicBool>,
+    ) -> Result<Vec<u8>, AppError> {
         read_entry_limited(archive_path, entry_path, None)
     }
 
@@ -180,6 +193,7 @@ impl ArchiveProvider for RarArchiveProvider {
         archive_path: &Path,
         entry_path: &Path,
         limit: u64,
+        _cancel: Option<&AtomicBool>,
     ) -> Result<Vec<u8>, AppError> {
         read_entry_limited(archive_path, entry_path, Some(limit))
     }
@@ -259,13 +273,13 @@ mod tests {
         let provider = RarArchiveProvider;
 
         let whole = provider
-            .read_entry_bounded(&archive_path, Path::new("hello.txt"), 1 << 20)
+            .read_entry_bounded(&archive_path, Path::new("hello.txt"), 1 << 20, None)
             .expect("上限内のエントリは読めるべき");
         assert!(!whole.is_empty());
 
         assert!(
             provider
-                .read_entry_bounded(&archive_path, Path::new("hello.txt"), 1)
+                .read_entry_bounded(&archive_path, Path::new("hello.txt"), 1, None)
                 .is_err(),
             "上限を超えるエントリは展開せずエラーにすべき"
         );
@@ -283,7 +297,7 @@ mod tests {
     #[test]
     fn list_entries_restores_the_stored_instant_from_local_dos_time() {
         let entry = RarArchiveProvider
-            .list_entries(&fixture_path("test.rar"))
+            .list_entries(&fixture_path("test.rar"), None)
             .expect("list_entries")
             .into_iter()
             .find(|e| e.name == "hello.txt")
@@ -303,7 +317,9 @@ mod tests {
         let provider = RarArchiveProvider;
 
         // list_entries
-        let entries = provider.list_entries(&archive_path).expect("list_entries");
+        let entries = provider
+            .list_entries(&archive_path, None)
+            .expect("list_entries");
         assert!(entries.iter().any(|e| e.name == "hello.txt" && !e.is_dir));
         assert!(entries.iter().any(|e| e.name == "folder" && e.is_dir));
         assert!(
@@ -313,14 +329,14 @@ mod tests {
         );
 
         // exists
-        assert!(provider.exists(&archive_path, Path::new("hello.txt")));
-        assert!(provider.exists(&archive_path, Path::new("folder")));
-        assert!(provider.exists(&archive_path, Path::new("folder/inner.txt")));
-        assert!(!provider.exists(&archive_path, Path::new("nonexistent")));
+        assert!(provider.exists(&archive_path, Path::new("hello.txt"), None));
+        assert!(provider.exists(&archive_path, Path::new("folder"), None));
+        assert!(provider.exists(&archive_path, Path::new("folder/inner.txt"), None));
+        assert!(!provider.exists(&archive_path, Path::new("nonexistent"), None));
 
         // list_directory (root)
         let root = provider
-            .list_directory(&archive_path, Path::new(""))
+            .list_directory(&archive_path, Path::new(""), None)
             .expect("list root");
         assert!(root.iter().any(|e| e.name == "hello.txt" && !e.is_dir));
         assert!(root.iter().any(|e| e.name == "folder" && e.is_dir));
@@ -328,7 +344,7 @@ mod tests {
 
         // list_directory (subfolder)
         let sub = provider
-            .list_directory(&archive_path, Path::new("folder"))
+            .list_directory(&archive_path, Path::new("folder"), None)
             .expect("list folder");
         assert!(sub.iter().any(|e| e.name == "inner.txt" && !e.is_dir));
         assert_eq!(sub.len(), 1);
@@ -339,12 +355,12 @@ mod tests {
         // アーカイブの取り出しにも使うため常時コンパイルされる（`ArchiveProvider::read_entry`
         // の doc を参照）。CI は既定 feature で走るので、ゲートしたままでは検証されない（#1230）。
         let content = provider
-            .read_entry(&archive_path, Path::new("hello.txt"))
+            .read_entry(&archive_path, Path::new("hello.txt"), None)
             .expect("read hello.txt");
         assert_eq!(content, b"Hello World");
 
         let inner = provider
-            .read_entry(&archive_path, Path::new("folder/inner.txt"))
+            .read_entry(&archive_path, Path::new("folder/inner.txt"), None)
             .expect("read folder/inner.txt");
         assert_eq!(inner, b"Inner");
     }
@@ -355,7 +371,7 @@ mod tests {
         let provider = RarArchiveProvider;
 
         let entries = provider
-            .list_directory(&archive_path, Path::new(""))
+            .list_directory(&archive_path, Path::new(""), None)
             .expect("list_directory failed");
 
         let dir_entry = entries.iter().find(|e| e.name == "folder").unwrap();
@@ -378,18 +394,18 @@ mod tests {
 
         // exists
         assert!(
-            provider.exists(&archive_path, Path::new("a")),
+            provider.exists(&archive_path, Path::new("a"), None),
             "Implicit dir 'a' should exist"
         );
         assert!(
-            provider.exists(&archive_path, Path::new("a/b")),
+            provider.exists(&archive_path, Path::new("a/b"), None),
             "Implicit dir 'a/b' should exist"
         );
-        assert!(provider.exists(&archive_path, Path::new("a/b/c.txt")));
+        assert!(provider.exists(&archive_path, Path::new("a/b/c.txt"), None));
 
         // list_directory - root
         let root = provider
-            .list_directory(&archive_path, Path::new(""))
+            .list_directory(&archive_path, Path::new(""), None)
             .unwrap();
         assert_eq!(root.len(), 1);
         assert_eq!(root[0].name, "a");
@@ -397,7 +413,7 @@ mod tests {
 
         // list_directory - a
         let a = provider
-            .list_directory(&archive_path, Path::new("a"))
+            .list_directory(&archive_path, Path::new("a"), None)
             .unwrap();
         assert_eq!(a.len(), 1);
         assert_eq!(a[0].name, "b");
@@ -405,7 +421,7 @@ mod tests {
 
         // list_directory - a/b
         let ab = provider
-            .list_directory(&archive_path, Path::new("a/b"))
+            .list_directory(&archive_path, Path::new("a/b"), None)
             .unwrap();
         assert_eq!(ab.len(), 1);
         assert_eq!(ab[0].name, "c.txt");

@@ -59,10 +59,10 @@ pub(super) struct UdfEntry {
 }
 
 /// 開いた UDF ボリューム。
-pub(super) struct UdfView {
+pub(super) struct UdfView<'a> {
     /// `UdfVolume` から取り戻したイメージ本体。走査も読み取りもこの 1 本で行う
     /// （ISO 9660 の試行とも共有する読み口。#2088）。
-    file: SharedSource,
+    file: SharedSource<'a>,
     /// 読み口の失敗の記録。子の ICB を「読めない 1 件」と見なす前に見る（#2088）。
     failure: SourceFailure,
     /// パーティションの開始セクター。論理ブロック番号はここからの相対。
@@ -73,7 +73,7 @@ pub(super) struct UdfView {
     image_len: u64,
 }
 
-impl UdfView {
+impl<'a> UdfView<'a> {
     /// UDF として開く。UDF を持たない ISO では `Err` になる——`parse_vrs` が LBA 16 から
     /// 16 セクターだけを走査して `BEA01` / `NSR0x` / `TEA01` を探すので、空振りは安い。
     ///
@@ -81,7 +81,7 @@ impl UdfView {
     /// 自分のエラーに包むと、呼び出し側（`IsoView::open_with`）はそれを「UDF でない」と
     /// 見なして ISO 9660 へ落ちてしまう。記録があれば `AppError::Io` で返す。
     pub(super) fn open_with(
-        source: SharedSource,
+        source: SharedSource<'a>,
         failure: SourceFailure,
     ) -> Result<Self, AppError> {
         let volume = UdfVolume::open(source).map_err(|e| {
