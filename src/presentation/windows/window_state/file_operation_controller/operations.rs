@@ -49,6 +49,15 @@ type SelectionTarget = (
     std::sync::Arc<dyn crate::domain::FileSystem>,
 );
 
+/// 圧縮の対象（FS 境界形のパスと表示名の列）・FS・書庫を置く宛先ディレクトリの組（#2106）。
+/// [`FileOperationController::compress_target`] / [`FileOperationController::cross_fs_listing_compress_target`]
+/// が返す。
+type CompressTarget = (
+    Vec<(PathBuf, String)>,
+    std::sync::Arc<dyn crate::domain::FileSystem>,
+    PathBuf,
+);
+
 /// 選択された 1 項目の `(FS 境界形のパス, 表示名, 一覧が載せた所在, ディレクトリか)`（#1645）。
 /// 所在は [`FileItem::relative_dir`](crate::domain::FileItem::relative_dir)（#1303）。
 ///
@@ -337,6 +346,46 @@ enum PasteDestRefusal {
     /// （`drives://` 等）のように子のロケーションを組めない場所か、FS の解決に失敗した場合
     /// （サインアウト・接続断）。選び直しても通らない。
     Unresolvable,
+}
+
+/// 圧縮の対象を決められない理由（#2106）。
+///
+/// [`FileOperationController::compress_target`] が返す。理由ごとにトーストの出し方が違うので
+/// （無音で戻る／文言で案内する）、`Option` ではなく列挙にして呼び出し側の網羅 `match` に
+/// 案内漏れを検査させる。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum CompressRefusal {
+    /// 対象が無い（`..` にカーソルがあるだけ等）。無音で戻る既存の挙動を保つ。
+    Empty,
+    /// 対象・FS を解決できない（サインアウト・接続断・横断集約一覧の項目の FS 解決失敗等）。
+    Unresolvable,
+    /// 対象の FS が圧縮に対応していない。
+    Unsupported,
+    /// 書庫を置く親フォルダーが無い（ツリーのルート級ノード＝セクション疑似ルート）。
+    NoParent,
+    /// 横断集約一覧の選択行が複数のフォルダーにまたがっており、宛先を 1 つに決められない。
+    Scattered,
+}
+
+impl CompressRefusal {
+    /// 利用者へ伝える文言。`None` は無音で戻る理由。
+    ///
+    /// 無音なのは「対象が無い」と「FS を解決できない」だけ——前者はフォルダーを開いた直後の
+    /// 常態（`..` にカーソルがあるだけ）で毎回鳴らすものではなく、後者は解決の失敗そのものが
+    /// ログに残る（`resolve_node_fs` / `cross_fs_listing_sources`）。それ以外は黙って戻らず
+    /// 理由を伝える——無音の no-op は入口が増えたときに「押しても何も起きない」になる。
+    fn toast_message(self) -> Option<String> {
+        match self {
+            Self::Empty | Self::Unresolvable => None,
+            // 対象の FS が圧縮能力を持たない（クラウド等）。ダイアログを出す前に伝え、ジョブ
+            // 実行時の生 I/O エラーを回避する（#468）。
+            Self::Unsupported => Some(crate::fl!("toast-compress-unsupported")),
+            // ドライブやサービスのルートは書庫を置く親が無い（#656 のセクション疑似ルート）。
+            Self::NoParent => Some(crate::fl!("toast-compress-no-parent")),
+            // 横断集約一覧の行が別々のフォルダーにあり、書庫を置く場所を 1 つに決められない。
+            Self::Scattered => Some(crate::fl!("toast-compress-scattered")),
+        }
+    }
 }
 
 /// インラインリネーム（#899）の開始判断。
@@ -1119,6 +1168,9 @@ impl FileOperationController {
     ///
     /// FS の解決に失敗した（スキームに対応する provider が無い／アーカイブを開けない等）
     /// ときは `None`。`Navigator::resolve_fs` が `&mut` を要するので `&mut WindowState` を取る。
+    ///
+    /// 横断集約一覧の行は別 FS の実体を指すので、圧縮は呼び出し側で行ごとに解決する
+    /// （[`Self::cross_fs_listing_compress_target`], #2106）。
     fn selection_operation_target(state: &mut WindowState) -> Option<SelectionTarget> {
         let items = Self::selection_operation_items(state);
         let fs = match state.ui.layout_state.last_focused_pane {
@@ -6138,42 +6190,38 @@ impl FileOperationController {
         LayoutController::restore_focus(state);
     }
 
-    /// 圧縮（#866 / #1454 / #1478 / #1650 / #2086）の入口。門番を通したら要求を投函する（#1942）。
+    /// 圧縮の対象・FS・宛先ディレクトリを一組で決める（#1545 / #2086 / #2106）。
     ///
-    /// 対象と FS は一組で決める（[`Self::selection_operation_target`]、#1545 の規約）。書庫は
-    /// 対象と同じ FS 上に作る（`submit_compress` の `request_compress_items` は宛先 FS も
-    /// 対象の FS を使う）ため、ツリー選択時の宛先ディレクトリは**ノードの親**——アクティブ
-    /// ペインのカレントではない（別 FS でありうる）。
+    /// アクティブペインが横断集約一覧（`pinned://` / `tag://{id}`）を開いているときは
+    /// [`Self::cross_fs_listing_compress_target`] へ委譲する。一覧の行はそれぞれ別 FS の
+    /// 実体を指すので、`selection_operation_target` のようにペインのカレント FS を対象の FS
+    /// として代表させると、常に読み取り専用のセクション疑似 FS を見て断ることになる。
     ///
-    /// `IDM_FILE_COMPRESS` は `Scope::List` 固定のキーとコマンドパレットだけが入口で、パレットは
-    /// 実行前に一覧へフォーカスを戻すため、現状ツリー分岐へ届く入口は無い（#2079 と同じ理由）。
-    /// それでも規約へ揃えておくのは、入口が増えたときの再発防止のため。
-    pub fn handle_compress_paths(state: &mut WindowState, window: HWND) {
-        let Some((items, fs)) = Self::selection_operation_target(state) else {
-            // ツリーの選択が FS を解決できない（サインアウト・接続断等）。
-            LayoutController::restore_focus(state);
-            return;
-        };
+    /// それ以外は [`Self::selection_operation_target`] の規約（対象と FS は一組）どおりで、
+    /// 宛先は一覧選択ならペインのカレント、ツリー選択ならノードの親（#2086）。
+    fn compress_target(state: &mut WindowState) -> Result<CompressTarget, CompressRefusal> {
+        if state.ui.layout_state.last_focused_pane == FocusedPane::ListView {
+            let active_idx = state.ui.pane_manager.active_pane_index();
+            let current = state.ui.pane_manager.panes[active_idx]
+                .get_current_path()
+                .clone();
+            if crate::application::navigator::is_cross_fs_listing(&current) {
+                return Self::cross_fs_listing_compress_target(state);
+            }
+        }
+
+        let (items, fs) =
+            Self::selection_operation_target(state).ok_or(CompressRefusal::Unresolvable)?;
         if items.is_empty() {
-            // `..` にカーソルがあるだけの状態がここへ来る（#1274）。フォルダーを開いた直後の
-            // 常態なので、メニューから来たときにフォーカスを一覧へ戻さないと「メニューを閉じた
-            // だけで操作不能」に見える。他の早期 return と揃える。
-            LayoutController::restore_focus(state);
-            return;
+            // `..` にカーソルがあるだけの状態がここへ来る（#1274）。
+            return Err(CompressRefusal::Empty);
         }
 
         // 対象の FS が圧縮能力を持たない（クラウド等）場合は、アーカイブ名入力ダイアログを
         // 出す前にグレースフルに不可を伝える（#468）。ジョブ実行時の生 I/O エラー
         // （"File system does not support compression operations"）を回避する。
         if fs.as_compressible().is_none() {
-            use crate::presentation::components::toast_notification::ToastOptions;
-            if let Some(toast) = &mut state.ui.toast_manager {
-                toast.show(ToastOptions::warning(crate::fl!(
-                    "toast-compress-unsupported"
-                )));
-            }
-            LayoutController::restore_focus(state);
-            return;
+            return Err(CompressRefusal::Unsupported);
         }
 
         // 作成・複製系と同じく FS 境界のパスを渡す（`handle_create_dir` 参照）。書庫は対象と
@@ -6187,24 +6235,90 @@ impl FileOperationController {
                     .fs_boundary_path()
             }
             FocusedPane::TreeView => {
-                let Some(vpath) = TreeController::get_tree_selected_vpath(state) else {
-                    LayoutController::restore_focus(state);
-                    return;
-                };
-                let Some(parent) = tree_node_parent_location(&vpath) else {
-                    // ドライブやサービスのルートは書庫を置く親が無い（#656 のセクション疑似ルート）。
-                    // 上の `as_compressible()` の門番と同じく、黙って戻らずトーストで理由を伝える
-                    // ——無音の no-op は入口が増えたときに「押しても何も起きない」になる。
+                let vpath = TreeController::get_tree_selected_vpath(state)
+                    .ok_or(CompressRefusal::Unresolvable)?;
+                let parent = tree_node_parent_location(&vpath).ok_or(CompressRefusal::NoParent)?;
+                parent.fs_boundary_path()
+            }
+        };
+
+        Ok((items, fs, dest_dir))
+    }
+
+    /// 横断集約一覧（`pinned://` / `tag://{id}`）からの圧縮対象を決める（#2106）。
+    ///
+    /// 書庫は `CompressJob` が `src_fs` 1 本で読みも書きも行う（`request_compress_items` は
+    /// 宛先 FS を捨てる）ため、全行が同一 FS 上になければ投入できない。そして横断集約一覧の
+    /// 行はそれぞれ別々の場所の実体なので、通常の一覧選択のような「カレント」に相当する宛先が
+    /// 無い——全行の親フォルダーが 1 つに揃うときだけ、そこを宛先にして圧縮できる。
+    ///
+    /// 行のパスを `to_string_lossy` → [`VirtualPath::from_string`] で復元しているのは
+    /// [`Self::cross_fs_listing_sources`]（#1644）と同じ往復で、**ここでは無損失**。この 2 つの
+    /// 一覧の行は `pinned_folders`（config）／`tags.toml` のキーという **UTF-8 の文字列**から
+    /// `from_string` で組まれる（`build_pinned_children` / `TagAggregateFileSystem::item_for_key`）
+    /// ので、lone surrogate のような文字列に落とせない名前は最初から載っていない。
+    fn cross_fs_listing_compress_target(
+        state: &mut WindowState,
+    ) -> Result<CompressTarget, CompressRefusal> {
+        let items = Self::pane_selection_entries(state);
+        if items.is_empty() {
+            return Err(CompressRefusal::Empty);
+        }
+        let sources =
+            Self::cross_fs_listing_sources(state, &items).ok_or(CompressRefusal::Unresolvable)?;
+        if sources.iter().any(|s| s.fs.as_compressible().is_none()) {
+            return Err(CompressRefusal::Unsupported);
+        }
+
+        let mut parents = Vec::with_capacity(items.len());
+        for (path, _, _, _) in &items {
+            let vpath = VirtualPath::from_string(&path.to_string_lossy());
+            parents.push(tree_node_parent_location(&vpath).ok_or(CompressRefusal::NoParent)?);
+        }
+
+        let first_parent = parents[0].clone();
+        let first_fs = sources[0].fs.clone();
+        let scattered = parents.iter().any(|p| *p != first_parent)
+            || sources
+                .iter()
+                .any(|s| !is_same_filesystem(s.fs.as_ref(), first_fs.as_ref()));
+        if scattered {
+            return Err(CompressRefusal::Scattered);
+        }
+
+        let dest_dir = first_parent.fs_boundary_path();
+        let items = sources.into_iter().map(|s| (s.path, s.name)).collect();
+        Ok((items, first_fs, dest_dir))
+    }
+
+    /// 圧縮（#866 / #1454 / #1478 / #1650 / #2086 / #2106）の入口。門番を通したら要求を投函する
+    /// （#1942）。
+    ///
+    /// 対象・FS・宛先は [`Self::compress_target`] が一組で決める（#1545 の規約）。横断集約一覧
+    /// （`pinned://` / `tag://{id}`）の行は行ごとの実 FS を引き、全行の親が 1 つに揃うときだけ
+    /// そこを宛先にする（#2106）。それ以外は書庫を対象と同じ FS 上に作る（`submit_compress` の
+    /// `request_compress_items` は宛先 FS も対象の FS を使う）ため、ツリー選択時の宛先
+    /// ディレクトリは**ノードの親**——アクティブペインのカレントではない（別 FS でありうる）。
+    ///
+    /// `IDM_FILE_COMPRESS` は `Scope::List` 固定のキーとコマンドパレットだけが入口で、パレットは
+    /// 実行前に一覧へフォーカスを戻すため、現状ツリー分岐へ届く入口は無い（#2079 と同じ理由）。
+    /// それでも規約へ揃えておくのは、入口が増えたときの再発防止のため。
+    pub fn handle_compress_paths(state: &mut WindowState, window: HWND) {
+        let (items, fs, dest_dir) = match Self::compress_target(state) {
+            Ok(target) => target,
+            Err(refusal) => {
+                // 断る理由があるものはトーストで伝える（[`CompressRefusal::toast_message`]）。
+                // 無音で戻る理由（`..` にカーソルがあるだけ等）でもフォーカスは一覧へ戻す——
+                // フォルダーを開いた直後の常態がここへ来るので、メニューから来たときに戻さないと
+                // 「メニューを閉じただけで操作不能」に見える（#1274）。
+                if let Some(message) = refusal.toast_message() {
                     use crate::presentation::components::toast_notification::ToastOptions;
                     if let Some(toast) = &mut state.ui.toast_manager {
-                        toast.show(ToastOptions::warning(crate::fl!(
-                            "toast-compress-no-parent"
-                        )));
+                        toast.show(ToastOptions::warning(message));
                     }
-                    LayoutController::restore_focus(state);
-                    return;
-                };
-                parent.fs_boundary_path()
+                }
+                LayoutController::restore_focus(state);
+                return;
             }
         };
 
@@ -9208,6 +9322,237 @@ mod tests {
     const CLOUD_PIN: &str = "https://onedrive.live.com/root/docs";
     /// FS を解決できないピン（サインアウト・未対応スキーム相当）。
     const UNRESOLVABLE_PIN: &str = "gdrive://abc123:docs";
+
+    /// 横断集約一覧（`pinned://` / `tag://{id}`）の行から圧縮すると、行ごとの実 FS と全行の
+    /// 共通の親フォルダーを対象にする（#2106）。
+    ///
+    /// 旧形（ペインの疑似 FS を見る）は読み取り専用のセクション疑似 FS で `as_compressible()`
+    /// が `None` になり断るので、ダイアログが開かない。
+    #[test]
+    fn compress_from_a_cross_fs_listing_uses_the_rows_filesystem_and_parent() {
+        use crate::application::job_manager::JobManager;
+        use crate::infrastructure::pinned_root_filesystem::PINNED_ROOT_PATH;
+        use crate::tests::mocks::CallLog;
+        use crate::tests::mocks::MockFileSystem;
+        use crate::tests::mocks::service_mock::CapturingFileOperationNotifier;
+        use std::sync::Arc;
+
+        for current in [
+            VirtualPath::from_physical(PathBuf::from(PINNED_ROOT_PATH)),
+            VirtualPath::from_string("tag://t1"),
+        ] {
+            let local = Arc::new(MockFileSystem::new(vec![]));
+            let (mut state, dialogs) =
+                cross_fs_source_state_observing_dialogs(local.clone(), current, &[LOCAL_PIN], None);
+
+            let notifier = Arc::new(CapturingFileOperationNotifier::new());
+            state.services.file_operation_notifier = notifier.clone();
+            state.services.job_manager = Some(JobManager::new(notifier.clone()));
+
+            dialogs.push_compress_result(Some((
+                "pin0.zip".to_string(),
+                ArchiveFormat::Zip,
+                String::new(),
+            )));
+
+            with_modal_pump(&mut state, |s, w| {
+                FileOperationController::handle_compress_paths(s, w)
+            });
+
+            // ダイアログの検査はジョブ完了を待つ**前**に置く——門番がペインの疑似 FS を見る
+            // 旧形ではジョブが投入されず、`wait_for_completion` の締切まで待ってから落ちる
+            // （#2086 と同じ理由）。
+            let calls = dialogs.compress_calls.lock().unwrap();
+            assert_eq!(
+                calls.len(),
+                1,
+                "行の FS が圧縮可能なのでダイアログが開くべき"
+            );
+            assert_eq!(calls[0].0, "pin0.zip", "既定名は行の表示名から");
+            drop(calls);
+
+            notifier.wait_for_completion(file_op::COMPRESS_ITEMS);
+
+            match local.get_calls().as_slice() {
+                [CallLog::CompressItems(srcs, dest, ..)] => {
+                    assert_eq!(srcs, &vec![PathBuf::from(LOCAL_PIN)], "対象は行そのもの");
+                    assert_eq!(
+                        dest,
+                        &PathBuf::from("C:\\pinned\\pin0.zip"),
+                        "宛先は行の親フォルダー（pinned:// / tag:// 由来なら落ちる）"
+                    );
+                }
+                other => panic!("圧縮が 1 回だけ届くはず: {other:?}"),
+            }
+        }
+    }
+
+    /// 横断集約一覧で**同じ親**の複数行を選ぶと、1 本の書庫に揃う（#2106）。
+    ///
+    /// 単一行の成功と親違いの拒否だけでは、「2 行以上なら必ず断る」変異（`items.len() > 1`）が
+    /// 生き残る。Issue の主張は「全行の親が 1 つに揃うときだけそこを宛先にする」なので、揃う
+    /// 側の複数行も固定する。
+    #[test]
+    fn compress_from_a_cross_fs_listing_bundles_rows_sharing_a_parent() {
+        use crate::application::job_manager::JobManager;
+        use crate::infrastructure::pinned_root_filesystem::PINNED_ROOT_PATH;
+        use crate::tests::mocks::CallLog;
+        use crate::tests::mocks::MockFileSystem;
+        use crate::tests::mocks::service_mock::CapturingFileOperationNotifier;
+        use std::sync::Arc;
+
+        const SIBLING_PIN: &str = "C:\\pinned\\sibling";
+        let local = Arc::new(MockFileSystem::new(vec![]));
+        let (mut state, dialogs) = cross_fs_source_state_observing_dialogs(
+            local.clone(),
+            VirtualPath::from_physical(PathBuf::from(PINNED_ROOT_PATH)),
+            &[LOCAL_PIN, SIBLING_PIN],
+            None,
+        );
+        let notifier = Arc::new(CapturingFileOperationNotifier::new());
+        state.services.file_operation_notifier = notifier.clone();
+        state.services.job_manager = Some(JobManager::new(notifier.clone()));
+        dialogs.push_compress_result(Some((
+            "both.zip".to_string(),
+            ArchiveFormat::Zip,
+            String::new(),
+        )));
+
+        with_modal_pump(&mut state, |s, w| {
+            FileOperationController::handle_compress_paths(s, w)
+        });
+
+        assert_eq!(
+            dialogs.compress_calls.lock().unwrap().len(),
+            1,
+            "親が揃う複数行はダイアログが開くべき"
+        );
+        notifier.wait_for_completion(file_op::COMPRESS_ITEMS);
+        match local.get_calls().as_slice() {
+            [CallLog::CompressItems(srcs, dest, ..)] => {
+                assert_eq!(
+                    srcs,
+                    &vec![PathBuf::from(LOCAL_PIN), PathBuf::from(SIBLING_PIN)],
+                    "2 行とも 1 本の書庫の対象になる"
+                );
+                assert_eq!(dest, &PathBuf::from("C:\\pinned\\both.zip"));
+            }
+            other => panic!("圧縮が 1 回だけ届くはず: {other:?}"),
+        }
+    }
+
+    /// 横断集約一覧の選択行の親フォルダーが 2 つ以上に分かれていれば、圧縮を拒否する
+    /// （#2106）。先頭行の親を無条件で宛先にする実装だと通ってしまう。
+    ///
+    /// 拒否の**理由**も固定する（`Scattered`）——ダイアログとジョブの不在だけでは、無音の
+    /// `Empty` へ倒す変異や `toast_message` の腕を `None` にする変異が捕まらない。
+    #[test]
+    fn compress_from_a_cross_fs_listing_refuses_rows_in_different_folders() {
+        use crate::application::job_manager::JobManager;
+        use crate::infrastructure::pinned_root_filesystem::PINNED_ROOT_PATH;
+        use crate::tests::mocks::MockFileSystem;
+        use std::sync::Arc;
+
+        let local = Arc::new(MockFileSystem::new(vec![]));
+        let (mut state, dialogs) = cross_fs_source_state_observing_dialogs(
+            local.clone(),
+            VirtualPath::from_physical(PathBuf::from(PINNED_ROOT_PATH)),
+            &[LOCAL_PIN, "C:\\elsewhere\\folder2"],
+            None,
+        );
+        state.services.job_manager = Some(JobManager::new(
+            state.services.file_operation_notifier.clone(),
+        ));
+
+        assert_eq!(
+            FileOperationController::compress_target(&mut state).err(),
+            Some(CompressRefusal::Scattered),
+            "断る理由は「別々のフォルダー」であるべき"
+        );
+        with_modal_pump(&mut state, |s, w| {
+            FileOperationController::handle_compress_paths(s, w)
+        });
+
+        assert!(
+            dialogs.compress_calls.lock().unwrap().is_empty(),
+            "親が揃わない選択はダイアログを開いてはいけない"
+        );
+        assert!(local.get_calls().is_empty(), "ジョブも投入されない");
+    }
+
+    /// 横断集約一覧の行の親を対象にできない場合は拒否する（#2106）。
+    ///
+    /// (a) 圧縮不可の FS が混ざる・(b) FS を解決できない行がある・(c) 親がセクション疑似ルート
+    /// （ドライブ直下の選択、親は `drives://`）——(a) は圧縮可否の門番を飛ばすと、(c) は親検査を
+    /// 飛ばすと落ちる。
+    #[test]
+    fn compress_from_a_cross_fs_listing_refuses_rows_without_a_compressible_parent() {
+        use crate::application::job_manager::JobManager;
+        use crate::tests::mocks::{MockFileSystem, MockReadOnlyFs};
+        use std::sync::Arc;
+
+        struct Case {
+            pins: &'static [&'static str],
+            cloud: Option<Arc<dyn crate::domain::FileSystem>>,
+            refusal: CompressRefusal,
+            why: &'static str,
+        }
+
+        let cases = [
+            Case {
+                pins: &[CLOUD_PIN],
+                cloud: Some(Arc::new(MockReadOnlyFs(MockFileSystem::new(vec![])))),
+                refusal: CompressRefusal::Unsupported,
+                why: "圧縮不可の FS が混ざる",
+            },
+            Case {
+                pins: &[UNRESOLVABLE_PIN],
+                cloud: None,
+                refusal: CompressRefusal::Unresolvable,
+                why: "FS を解決できない行がある",
+            },
+            Case {
+                pins: &["C:\\"],
+                cloud: None,
+                refusal: CompressRefusal::NoParent,
+                why: "親がセクション疑似ルート（drives://）",
+            },
+        ];
+
+        for Case {
+            pins,
+            cloud,
+            refusal,
+            why,
+        } in cases
+        {
+            let local = Arc::new(MockFileSystem::new(vec![]));
+            let (mut state, dialogs) = cross_fs_source_state_observing_dialogs(
+                local.clone(),
+                VirtualPath::from_string("tag://t1"),
+                pins,
+                cloud,
+            );
+            state.services.job_manager = Some(JobManager::new(
+                state.services.file_operation_notifier.clone(),
+            ));
+
+            assert_eq!(
+                FileOperationController::compress_target(&mut state).err(),
+                Some(refusal),
+                "{why}: 断る理由が違う"
+            );
+            with_modal_pump(&mut state, |s, w| {
+                FileOperationController::handle_compress_paths(s, w)
+            });
+
+            assert!(
+                dialogs.compress_calls.lock().unwrap().is_empty(),
+                "{why}: ダイアログを開いてはいけない"
+            );
+            assert!(local.get_calls().is_empty(), "{why}: ジョブも投入されない");
+        }
+    }
 
     /// 可否カーソル（`drop_effect_at`）と投入（`handle_internal_drop`）は**同じソース解決**を
     /// 見る（#1252）。片方だけがアクティブペインの現在 FS を読むと、`pinned://` 一覧で

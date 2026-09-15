@@ -27,6 +27,7 @@ toast-readonly-location = This location is read-only
 toast-move-into-new-folder-failed = Could not move the selected items
 toast-compress-unsupported = Compression is not supported in this location
 toast-compress-no-parent = A root cannot be compressed: there is no parent folder to put the archive in
+toast-compress-scattered = Items in different folders cannot be compressed together
 toast-compress-dest-is-source = Cannot use the name of an item being compressed
 toast-compress-password-unsupported = {$format} does not support passwords; clear the password or choose a format that does
 toast-extract-unsupported = Extraction is not supported in this location
