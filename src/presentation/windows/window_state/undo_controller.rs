@@ -1029,15 +1029,21 @@ pub(crate) fn source_parent_location(
 ) -> VirtualPath {
     match focused {
         FocusedPane::TreeView => tree_selected
-            .and_then(|vp| vp.parent())
+            .and_then(tree_node_parent_location)
             // セクション疑似ルート（cloud:// 等, #656）が親になるルート級ノードは、
             // 実 FS ディレクトリを戻し先にできないため現在ディレクトリへフォールバックする。
-            .filter(
-                |p| !matches!(p, VirtualPath::Physical(pb) if pb.to_string_lossy().contains("://")),
-            )
             .unwrap_or_else(|| current_path.clone()),
         FocusedPane::ListView => current_path.clone(),
     }
+}
+
+/// ツリーのノードの**親フォルダーのロケーション**（#542 / #2086）。
+///
+/// セクション疑似ルート（`drives://` / `cloud://` 等, #656）が親になるルート級ノードは、
+/// 実 FS のディレクトリを親にできないので `None`。
+pub(crate) fn tree_node_parent_location(node: &VirtualPath) -> Option<VirtualPath> {
+    node.parent()
+        .filter(|p| !matches!(p, VirtualPath::Physical(pb) if pb.to_string_lossy().contains("://")))
 }
 
 /// 転送の項目列を、記録した配置ごと組み直す（#1645 / #1479 / #2030）。`paths` を引ける形で
@@ -4244,6 +4250,20 @@ mod tests {
         let current = VirtualPath::Physical(PathBuf::from("C:\\fallback"));
         let dir = source_parent_dir(FocusedPane::TreeView, &current, Some(&node));
         assert_eq!(dir, PathBuf::from("C:\\fallback"));
+    }
+
+    #[test]
+    fn tree_node_parent_location_rejects_section_pseudo_roots() {
+        // ドライブ直下はセクション疑似ルート（drives://）が親になるので None。
+        let drive_root = VirtualPath::Physical(PathBuf::from("C:\\"));
+        assert_eq!(tree_node_parent_location(&drive_root), None);
+
+        // 通常のディレクトリはそのまま親を返す。
+        let node = VirtualPath::Physical(PathBuf::from("C:\\src\\dir"));
+        assert_eq!(
+            tree_node_parent_location(&node),
+            Some(VirtualPath::Physical(PathBuf::from("C:\\src")))
+        );
     }
 
     /// 出所が複数 FS にまたがる転送は、完全成功でも非可逆（`Opaque`）として記録する（#1644）。

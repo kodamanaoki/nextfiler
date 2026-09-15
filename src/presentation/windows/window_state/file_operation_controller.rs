@@ -4290,6 +4290,187 @@ mod tests {
         );
     }
 
+    /// ツリーのノードを選んで圧縮すると、対象・宛先の親・FS は**そのノード**から決まる
+    /// （#1545 / #2086）。アクティブペインが別の場所・別の FS を開いていても影響しない。
+    ///
+    /// 旧形（ペイン FS の門番・ペインのカレントが宛先）では、非圧縮のペイン FS で断られて
+    /// ダイアログが開かず、仮に開いても宛先が別 FS のパスになる。
+    #[test]
+    fn compress_takes_its_fs_and_destination_from_the_tree_node_not_the_active_pane() {
+        use crate::application::job_manager::file_op;
+        use crate::domain::archive_format::ArchiveFormat;
+        use crate::domain::file_system::{FileItem, FileType};
+        use crate::presentation::components::specs::TreeViewOperation;
+        use crate::tests::mocks::service_mock::CapturingFileOperationNotifier;
+        use crate::tests::mocks::{MockReadOnlyFs, MockTreeView};
+
+        let (mut state, dialog_service, fs) = setup_test_state();
+
+        let notifier = Arc::new(CapturingFileOperationNotifier::new());
+        state.services.file_operation_notifier = notifier.clone();
+        state.services.job_manager = Some(crate::application::job_manager::JobManager::new(
+            notifier.clone(),
+        ));
+
+        state.ui.layout_state.last_focused_pane = FocusedPane::TreeView;
+        let tree_node = "C:\\dir\\sub";
+        let tv = MockTreeView::new(vec![FileItem::new(
+            "sub".to_string(),
+            PathBuf::from(tree_node),
+            FileType::Directory,
+            0,
+            None,
+            0,
+        )]);
+        TreeViewOperation::select_node(&tv, 0);
+        state.ui.tree_view_state.view = Some(Box::new(tv));
+        state
+            .ui
+            .tree_view_state
+            .item_map
+            .insert(0, VirtualPath::from_string(tree_node));
+
+        // アクティブペインは別の場所（非圧縮の別 FS）を開いたまま。
+        let pane = &mut state.ui.pane_manager.panes[0];
+        pane.active_tab_mut()
+            .navigator
+            .set_current_fs_for_test(Arc::new(MockReadOnlyFs(MockFileSystem::new(vec![]))));
+        pane.active_tab_mut()
+            .navigator
+            .set_current_path_for_test(VirtualPath::from_physical(PathBuf::from(r"C:\elsewhere")));
+
+        dialog_service.push_compress_result(Some((
+            "sub.zip".to_string(),
+            ArchiveFormat::Zip,
+            String::new(),
+        )));
+
+        with_modal_pump(&mut state, |s, w| {
+            FileOperationController::handle_compress_paths(s, w)
+        });
+
+        // ダイアログの検査はジョブ完了を待つ**前**に置く——門番がペイン FS を見る旧形では
+        // ジョブが投入されず、`wait_for_completion` の締切まで待ってから落ちることになる。
+        let calls = dialog_service.compress_calls.lock().unwrap();
+        assert_eq!(
+            calls.len(),
+            1,
+            "ノードの FS が圧縮可能なのでダイアログが開くべき"
+        );
+        assert_eq!(calls[0].0, "sub.zip", "既定名はノードの表示名から");
+        drop(calls);
+
+        notifier.wait_for_completion(file_op::COMPRESS_ITEMS);
+
+        match fs.get_calls().as_slice() {
+            [crate::tests::mocks::CallLog::CompressItems(srcs, dest, ..)] => {
+                assert_eq!(
+                    srcs,
+                    &vec![PathBuf::from(tree_node)],
+                    "対象はノードそのもの"
+                );
+                assert_eq!(
+                    dest,
+                    &PathBuf::from("C:\\dir\\sub.zip"),
+                    "宛先はノードの親であるべき（ペインのカレント C:\\elsewhere ではない）"
+                );
+            }
+            other => panic!("圧縮が 1 回だけ届くはず: {other:?}"),
+        }
+    }
+
+    /// 圧縮不可の門番は**対象の FS**を見る。アクティブペインの FS が圧縮可能でも、
+    /// ツリーで選んだノードの FS が非対応なら断る（#2086）。
+    ///
+    /// 旧形（ペイン FS の門番）ではペイン FS で通ってダイアログが開いてしまう。
+    #[test]
+    fn compress_gate_checks_the_target_fs_not_the_active_pane() {
+        use crate::domain::file_system::{FileItem, FileType};
+        use crate::presentation::components::specs::TreeViewOperation;
+        use crate::tests::mocks::{MockReadOnlyFs, MockTreeView};
+
+        let (mut state, dialog_service, fs) = setup_test_state();
+        state.services.job_manager = Some(crate::application::job_manager::JobManager::new(
+            state.services.file_operation_notifier.clone(),
+        ));
+
+        state.ui.layout_state.last_focused_pane = FocusedPane::TreeView;
+        let tv = MockTreeView::new(vec![FileItem::new(
+            "docs".to_string(),
+            PathBuf::from("docs"),
+            FileType::Directory,
+            0,
+            None,
+            0,
+        )]);
+        TreeViewOperation::select_node(&tv, 0);
+        state.ui.tree_view_state.view = Some(Box::new(tv));
+        let vpath = VirtualPath::from_string("https://onedrive.live.com/root/docs");
+        assert!(
+            matches!(vpath, VirtualPath::OneDrive { .. }),
+            "前提: OneDrive の URL は OneDrive バリアントへ解決される"
+        );
+        state.ui.tree_view_state.item_map.insert(0, vpath);
+
+        // ノードの FS（OneDrive、非圧縮）を注入する。アクティブペインの FS はそのまま
+        // （`setup_test_state` の `MockFileSystem` ＝圧縮可）。
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .navigator
+            .inject_onedrive_personal_fs(Arc::new(MockReadOnlyFs(MockFileSystem::new(vec![]))));
+
+        with_modal_pump(&mut state, |s, w| {
+            FileOperationController::handle_compress_paths(s, w)
+        });
+
+        assert!(
+            dialog_service.compress_calls.lock().unwrap().is_empty(),
+            "対象の FS が非圧縮なのでダイアログを開いてはいけない"
+        );
+        assert!(fs.get_calls().is_empty(), "ペインの FS を触ってはいけない");
+    }
+
+    /// ツリーのルート級ノード（`C:\`）を圧縮しようとしても、書庫を置く親フォルダーが無い
+    /// （親はセクション疑似ルート `drives://`）ので投入しない（#2086）。
+    #[test]
+    fn compress_from_a_root_node_has_nowhere_to_put_the_archive() {
+        use crate::domain::file_system::{FileItem, FileType};
+        use crate::presentation::components::specs::TreeViewOperation;
+        use crate::tests::mocks::MockTreeView;
+
+        let (mut state, dialog_service, fs) = setup_test_state();
+        state.services.job_manager = Some(crate::application::job_manager::JobManager::new(
+            state.services.file_operation_notifier.clone(),
+        ));
+
+        state.ui.layout_state.last_focused_pane = FocusedPane::TreeView;
+        let tv = MockTreeView::new(vec![FileItem::new(
+            "C:".to_string(),
+            PathBuf::from("C:\\"),
+            FileType::Directory,
+            0,
+            None,
+            0,
+        )]);
+        TreeViewOperation::select_node(&tv, 0);
+        state.ui.tree_view_state.view = Some(Box::new(tv));
+        state
+            .ui
+            .tree_view_state
+            .item_map
+            .insert(0, VirtualPath::from_physical(PathBuf::from("C:\\")));
+
+        with_modal_pump(&mut state, |s, w| {
+            FileOperationController::handle_compress_paths(s, w)
+        });
+
+        assert!(
+            dialog_service.compress_calls.lock().unwrap().is_empty(),
+            "宛先が無いのでダイアログを開いてはいけない"
+        );
+        assert!(fs.get_calls().is_empty(), "FS を触ってはいけない");
+    }
+
     /// 分割対象 1 件を選択した状態を、内容とフォルダー列挙ごと組み立てる（#868）。
     fn setup_split_state(
         name: &str,
