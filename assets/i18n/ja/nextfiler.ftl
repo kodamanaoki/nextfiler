@@ -26,6 +26,7 @@ toast-no-registered-folders = 登録フォルダーがありません
 toast-readonly-location = この場所は読み取り専用です
 toast-move-into-new-folder-failed = 選択項目を移動できませんでした
 toast-compress-unsupported = この場所は圧縮に対応していません
+toast-compress-no-parent = ルートは圧縮できません（書庫を置く親フォルダーがありません）
 toast-compress-dest-is-source = 圧縮対象と同じ名前は指定できません
 toast-compress-password-unsupported = {$format} はパスワードに対応していません。パスワードを消すか、対応する形式を選んでください
 toast-extract-unsupported = この場所は展開に対応していません

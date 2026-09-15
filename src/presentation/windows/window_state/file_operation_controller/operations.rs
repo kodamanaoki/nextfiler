@@ -480,8 +480,9 @@ impl FileOperationController {
     ///
     /// なお現状の UI にその入口は無い（#2087）。コマンドパレットは実行の前にパレットを畳んで
     /// 一覧へフォーカスを戻す（[`OmnibarController::execute_selected_command`] →
-    /// `restore_path_mode` → `lv.set_focus()`。`SetFocus` は同期に `ILVN_GOT_FOCUS` を起こし
-    /// `last_focused_pane = ListView` にしてから `CommandHandler::handle` が走る）ので、
+    /// `deactivate_command` → `restore_path_mode` → `lv.set_focus()`。`SetFocus` は同期に
+    /// `ILVN_GOT_FOCUS` を起こし `last_focused_pane = ListView` にしてから
+    /// `CommandHandler::handle` が走る）ので、
     /// 「ツリーへフォーカスが移ったままパレットから実行する」状態は作れない（#2079 の実機で
     /// 確認）。ここで明示するのは到達可能な欠陥の修正ではなく、対象と出所を同じ側から引く
     /// という**規約の明示**。
@@ -6192,7 +6193,14 @@ impl FileOperationController {
                 };
                 let Some(parent) = tree_node_parent_location(&vpath) else {
                     // ドライブやサービスのルートは書庫を置く親が無い（#656 のセクション疑似ルート）。
-                    log::warn!("compress: tree node has no writable parent, skipping");
+                    // 上の `as_compressible()` の門番と同じく、黙って戻らずトーストで理由を伝える
+                    // ——無音の no-op は入口が増えたときに「押しても何も起きない」になる。
+                    use crate::presentation::components::toast_notification::ToastOptions;
+                    if let Some(toast) = &mut state.ui.toast_manager {
+                        toast.show(ToastOptions::warning(crate::fl!(
+                            "toast-compress-no-parent"
+                        )));
+                    }
                     LayoutController::restore_focus(state);
                     return;
                 };
