@@ -6251,6 +6251,12 @@ impl FileOperationController {
     /// 宛先 FS を捨てる）ため、全行が同一 FS 上になければ投入できない。そして横断集約一覧の
     /// 行はそれぞれ別々の場所の実体なので、通常の一覧選択のような「カレント」に相当する宛先が
     /// 無い——全行の親フォルダーが 1 つに揃うときだけ、そこを宛先にして圧縮できる。
+    ///
+    /// 行のパスを `to_string_lossy` → [`VirtualPath::from_string`] で復元しているのは
+    /// [`Self::cross_fs_listing_sources`]（#1644）と同じ往復で、**ここでは無損失**。この 2 つの
+    /// 一覧の行は `pinned_folders`（config）／`tags.toml` のキーという **UTF-8 の文字列**から
+    /// `from_string` で組まれる（`build_pinned_children` / `TagAggregateFileSystem::item_for_key`）
+    /// ので、lone surrogate のような文字列に落とせない名前は最初から載っていない。
     fn cross_fs_listing_compress_target(
         state: &mut WindowState,
     ) -> Result<CompressTarget, CompressRefusal> {
