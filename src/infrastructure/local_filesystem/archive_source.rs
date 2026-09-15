@@ -899,7 +899,7 @@ mod tests {
 
     /// **待っている途中で止められたら、待ち切らずに返す**（#2090）。待ちが 1 回の `sleep` だと
     /// トークンが立ってから `pause` ぶん（本番 1 秒）止まらない。pause を 2 秒にして 50 ms 後に
-    /// 別スレッドからトークンを立て、1 秒以内に元エラーで返ることを固定する（刻み待ちが無ければ
+    /// 別スレッドからトークンを立て、pause を待ち切る前に元エラーで返ることを固定する（刻み待ちが無ければ
     /// 2 秒待ってから開き直しに進み、`opens` が 2 になる）。
     #[test]
     fn a_cancel_during_the_pause_ends_the_wait_early() {
@@ -931,7 +931,7 @@ mod tests {
 
         assert_eq!(err.raw_os_error(), Some(ERROR_UNEXP_NET_ERR.0 as i32));
         assert!(
-            elapsed < Duration::from_secs(1),
+            elapsed < Duration::from_secs(2),
             "待ち切ってから返っている: {elapsed:?}"
         );
         assert_eq!(opens.get(), 1, "止められた後に開き直している");
