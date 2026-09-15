@@ -40,23 +40,6 @@ fn https_url_join(url: &str, child: &str) -> String {
     )
 }
 
-/// `p` の先頭コンポーネントが UNC の prefix（`\\server\share…`・`\\?\UNC\server\share…`）か（#2107）。
-///
-/// ルート級かどうかは見ない。`parent()` が「`Path::parent()` が `None` を返す絶対パス」に絞った
-/// うえで、ドライブルート（`C:\`）と UNC 共有ルートを見分けるために使う。**文字列ではなく先頭コンポーネントの `Prefix` 種別で判定する**——
-/// `//server/share` のようなスラッシュ区切りや `\\サーバー\共有` のような非 ASCII サーバー名も
-/// 同じ `Prefix::UNC` に正規化されるため、これらも取りこぼさない。
-fn has_unc_prefix(p: &std::path::Path) -> bool {
-    matches!(
-        p.components().next(),
-        Some(std::path::Component::Prefix(prefix))
-            if matches!(
-                prefix.kind(),
-                std::path::Prefix::UNC(..) | std::path::Prefix::VerbatimUNC(..)
-            )
-    )
-}
-
 /// パス操作の責務を定義するtrait
 pub trait VirtualPathOps {
     /// 親パスを取得する
@@ -107,13 +90,18 @@ impl VirtualPathOps for VirtualPath {
                     Some(Self::Physical(std::path::PathBuf::from("wsl://")))
                 } else if let Some(parent) = p.parent() {
                     Some(Self::Physical(parent.to_path_buf()))
-                } else if p.is_absolute() && has_unc_prefix(p) {
+                } else if self.is_smb() {
                     // 一般の UNC 共有ルート（`\\server\share`）に親は無い（#2107）。
                     // `Path::parent()` は `None` を返すが、`drives://` はドライブレターしか
                     // 含まない「偽の階層」なので、`is_root_location`（`p.is_absolute() &&
                     // p.parent().is_none()`）と同じ扱いへ揃える。SharePoint / OneDrive / SFTP の
                     // ルートと同じ「ルートに親は無い」側に付く。副次的にツリー同期が
                     // `drives://` を再列挙しなくなる。
+                    //
+                    // UNC かどうかは `is_smb()`（先頭コンポーネントの `Prefix::UNC |
+                    // VerbatimUNC`）の 1 本に寄せる。文字列ではなく `Prefix` 種別で見るので
+                    // `//server/share` も `\\サーバー\共有` も同じ枝に乗り、UNC prefix は暗黙の
+                    // ルートを持つため `is_absolute()` の再確認は要らない。
                     None
                 } else if p.is_absolute() && p.components().next().is_some() {
                     // ドライブ直下（C:\ 等）の親は「ドライブ」セクション（#656）
