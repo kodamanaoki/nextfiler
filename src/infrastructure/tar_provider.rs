@@ -103,6 +103,10 @@ fn list_entries_in(
             last_modified,
         });
     }
+    // 最終エントリの本文を読み飛ばしている間に立ったトークンは、次の `next()` が `None` を
+    // 返すのでループ本体では見られない。ここで見ないと取り消した一覧が `Ok` で成功扱いになる
+    // （合流点は `Err` しか畳まない。PR#2110 レビュー P2）。
+    check_cancellation(cancel)?;
 
     Ok(entries)
 }
@@ -146,6 +150,8 @@ fn list_directory_in(
             .map(|secs| SystemTime::UNIX_EPOCH + Duration::from_secs(secs));
         raw_entries.push((name, is_dir, size, last_modified));
     }
+    // `list_entries_in` と同じ——最終本文の読み飛ばし中に立ったトークンを後処理の前に見る。
+    check_cancellation(cancel)?;
 
     let mut entries = raw_entries
         .into_iter()
@@ -265,6 +271,9 @@ fn read_entry_in(
             return read_prefix(entry, limit);
         }
     }
+    // 見つからずに末尾まで来た場合も、最終本文の読み飛ばし中に立ったトークンを「無い」より先に
+    // 見る（止めたのに "Entry not found" が出ないように）。
+    check_cancellation(cancel)?;
 
     Err(AppError::ArchiveError(
         format!("Entry not found: {path_str}").into(),
@@ -854,6 +863,42 @@ mod tests {
                 consumed.get(),
                 CANCEL_AT,
                 "{label}: 境界を越えて読んだ（e3 の本文か e4 のヘッダーへ進んだ）"
+            );
+        }
+    }
+
+    /// 最終エントリの本文を読み飛ばしている間に立ったトークンも `OperationCancelled` になる
+    /// （PR#2110 レビュー P2）。その後の `next()` は `None` を返してループ本体の check を通らない
+    /// ので、走査後の check を消す変異では `Ok`（`read_entry` は "Entry not found"）で落ちる。
+    #[test]
+    fn a_cancel_during_the_last_body_is_still_reported() {
+        // e7 のヘッダーを読み切った直後の read（＝e7 の本文の読み飛ばし）でトークンが立つ。
+        let in_last_body = 7 * STRIPE + 512 + 1;
+        let walks: [(&str, Walk); 3] = [
+            ("list_entries", |a, c| {
+                list_entries_in(a, c).map(|v| v.len())
+            }),
+            ("list_directory", |a, c| {
+                list_directory_in(a, Path::new(""), c).map(|v| v.len())
+            }),
+            // 見つからない名前で末尾まで走らせる。
+            ("read_entry", |a, c| {
+                read_entry_in(a, Path::new("missing.bin"), u64::MAX, c).map(|v| v.len())
+            }),
+        ];
+        for (label, walk) in walks {
+            let token = AtomicBool::new(false);
+            let (mut archive, consumed) = striped_archive(&token, in_last_body);
+            let err = walk(&mut archive, Some(&token))
+                .expect_err(&format!("{label}: 最終本文の途中で止めたのに Ok で返った"));
+            assert!(
+                matches!(err, AppError::OperationCancelled),
+                "{label}: OperationCancelled 以外で戻った: {err}"
+            );
+            assert!(
+                consumed.get() >= STRIPE_COUNT * STRIPE,
+                "{label}: 前提が崩れている（最終本文の読み飛ばしまで届いていない: {})",
+                consumed.get()
             );
         }
     }
