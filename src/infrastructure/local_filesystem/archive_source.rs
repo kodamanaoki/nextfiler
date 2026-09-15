@@ -418,7 +418,7 @@ impl<'a, O: SourceOpener> ArchiveSource<'a, O> {
             log::warn!(
                 "書庫の読み取りが一過性のネットワークエラーで失敗しました。開き直して再開します ({retries}/{MAX_RETRIES}): {error}"
             );
-            if !self.pause_unless_cancelled() {
+            if !pause_unless_cancelled(self.pause, self.cancellation_token, std::thread::sleep) {
                 // 待っている間に止められた。上の「立っていたら待たない」と同じ扱い——
                 // 開き直さず、最後の失敗を記録して返す。
                 self.failure.record(&error);
@@ -430,25 +430,6 @@ impl<'a, O: SourceOpener> ArchiveSource<'a, O> {
                 // （`op` には戻らない）。
                 Err(reopen_err) => error = reopen_err,
             }
-        }
-    }
-
-    /// 再開前の待ち。[`PAUSE_SLICE`] ごとにキャンセルトークンを見て、立っていれば途中で
-    /// 切り上げる。待ち切ったら `true`、止められたら `false`。
-    fn pause_unless_cancelled(&self) -> bool {
-        let deadline = std::time::Instant::now() + self.pause;
-        loop {
-            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-            if remaining.is_zero() {
-                return true;
-            }
-            if self
-                .cancellation_token
-                .is_some_and(|t| t.load(Ordering::Relaxed))
-            {
-                return false;
-            }
-            std::thread::sleep(remaining.min(PAUSE_SLICE));
         }
     }
 
@@ -489,6 +470,32 @@ impl<'a, O: SourceOpener> ArchiveSource<'a, O> {
         self.inner = reopened;
         self.inner.seek(SeekFrom::Start(self.pos))?;
         Ok(())
+    }
+}
+
+/// 再開前の待ち。[`PAUSE_SLICE`] ごとにキャンセルトークンを見て、立っていれば途中で
+/// 切り上げる。待ち切ったら `true`、止められたら `false`。
+///
+/// **トークンは期限より先に見る**（PR#2105 レビュー P2）。期限を先に見ると、最後のスライス
+/// （最大 50 ms）の途中で立ったトークンは「待ち切った」に負けて `true` が返り、止められた
+/// 後に開き直しが 1 回走る。残りは `Instant` でなく眠った量の差し引きで持つ——`sleep` を
+/// 差し替えたテストで時計を進めずに最後のスライスを狙えるようにするため。
+fn pause_unless_cancelled(
+    pause: Duration,
+    token: Option<&AtomicBool>,
+    mut sleep: impl FnMut(Duration),
+) -> bool {
+    let mut remaining = pause;
+    loop {
+        if token.is_some_and(|t| t.load(Ordering::Relaxed)) {
+            return false;
+        }
+        if remaining.is_zero() {
+            return true;
+        }
+        let slice = remaining.min(PAUSE_SLICE);
+        sleep(slice);
+        remaining -= slice;
     }
 }
 
@@ -936,6 +943,45 @@ mod tests {
         );
         assert_eq!(opens.get(), 1, "止められた後に開き直している");
         assert!(source.failure().take().is_some());
+    }
+
+    /// **最後のスライスの途中で立ったトークンも待ち切りに負けない**（PR#2105 レビュー P2）。
+    /// 期限を先に見る形だと、最後の `sleep` 中に立ったトークンは次の周回で「残り 0」に
+    /// 先を越されて `true`（待ち切った）になり、止められた後に開き直しが 1 回走る。`sleep` を
+    /// 差し替えて最後のスライス（残りが [`PAUSE_SLICE`] 未満の回）でトークンを立て、`false` で
+    /// 返ることを固定する。時計は進めないので実時間に依存しない。
+    #[test]
+    fn a_cancel_during_the_last_slice_still_stops_the_wait() {
+        let token = AtomicBool::new(false);
+        let mut slept = Vec::new();
+        let stopped = !pause_unless_cancelled(Duration::from_millis(120), Some(&token), |d| {
+            slept.push(d);
+            if d < PAUSE_SLICE {
+                token.store(true, Ordering::Relaxed);
+            }
+        });
+        assert_eq!(
+            slept,
+            vec![PAUSE_SLICE, PAUSE_SLICE, Duration::from_millis(20)],
+            "刻みが 50 / 50 / 20 になっていない"
+        );
+        assert!(
+            stopped,
+            "最後のスライス中のキャンセルが待ち切りに負けている"
+        );
+    }
+
+    /// 対照: 立たなければ待ち切って `true`。
+    #[test]
+    fn the_pause_completes_when_not_cancelled() {
+        let token = AtomicBool::new(false);
+        let mut calls = 0;
+        assert!(pause_unless_cancelled(
+            Duration::from_millis(120),
+            Some(&token),
+            |_| calls += 1
+        ));
+        assert_eq!(calls, 3);
     }
 
     /// **開き直しの `seek` が落ちたら、`op` ではなく開き直しをやり直す**（#2074 セルフレビュー
