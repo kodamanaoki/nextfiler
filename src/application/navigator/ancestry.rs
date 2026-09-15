@@ -151,6 +151,35 @@ mod tests {
         assert_no_duplicates(&path);
     }
 
+    /// #2107: 一般の UNC 共有ルートに `parent()` が親を返さなくなったことで、チェーンは
+    /// 共有ルート自身から始まる（`drives://` を含まない）。以前は `parent()` が
+    /// `drives://` を返していたため、ツリー同期（`sync_tree_to_current`）が UNC 遷移の
+    /// たびにドライブ一覧を `Reload` していた。
+    #[test]
+    fn unc_share_chain_starts_at_the_share_root() {
+        let path = VirtualPath::from_string(r"\\server\share\a\b");
+        let chain = ancestor_chain(&path);
+
+        assert_eq!(
+            urls(&path),
+            vec![
+                "file://server/share/".to_string(),
+                "file://server/share/a".to_string(),
+                "file://server/share/a/b".to_string(),
+            ],
+            "chain={:?}",
+            urls(&path)
+        );
+        assert_eq!(chain.len(), 3, "chain={:?}", urls(&path));
+        assert_eq!(chain.last(), Some(&path));
+        assert!(
+            !urls(&path).contains(&"drives://".to_string()),
+            "drives:// はドライブレターしか含まない偽の階層なので含めない: {:?}",
+            urls(&path)
+        );
+        assert_no_duplicates(&path);
+    }
+
     #[test]
     fn section_root_is_its_own_chain() {
         // セクション見出し自身は親を持たない（ops.rs で None）
