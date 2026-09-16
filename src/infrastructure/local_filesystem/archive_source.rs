@@ -285,7 +285,9 @@ impl SourceOpener for FileOpener {
 }
 
 /// 最大再開回数（1 回の read / seek につき）。成功すれば数え直す。
-const MAX_RETRIES: u32 = 3;
+///
+/// `extract_output`（#2081・展開先の書き出し）も同じ回数で共有する。
+pub(super) const MAX_RETRIES: u32 = 3;
 
 /// 再開前の待ちの刻み（#2090）。この間隔でキャンセルトークンを見る。
 ///
@@ -480,7 +482,7 @@ impl<'a, O: SourceOpener> ArchiveSource<'a, O> {
 /// （最大 50 ms）の途中で立ったトークンは「待ち切った」に負けて `true` が返り、止められた
 /// 後に開き直しが 1 回走る。残りは `Instant` でなく眠った量の差し引きで持つ——`sleep` を
 /// 差し替えたテストで時計を進めずに最後のスライスを狙えるようにするため。
-fn pause_unless_cancelled(
+pub(super) fn pause_unless_cancelled(
     pause: Duration,
     token: Option<&AtomicBool>,
     mut sleep: impl FnMut(Duration),

@@ -16,6 +16,7 @@ pub mod acl;
 pub mod archive;
 pub mod archive_source;
 pub mod crud;
+pub mod extract_output;
 pub mod link;
 pub mod progress_sink;
 pub mod query;
