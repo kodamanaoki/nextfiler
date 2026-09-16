@@ -791,6 +791,69 @@ mod tests {
     }
 
     #[test]
+    fn retry_transient_io_gives_up_after_max_retries() {
+        let mut calls = 0u32;
+        let err = retry_transient_io("テスト操作", Duration::ZERO, None, || {
+            calls += 1;
+            Err::<(), _>(io::Error::from_raw_os_error(ERROR_UNEXP_NET_ERR.0 as i32))
+        })
+        .expect_err("最大再試行回数を超えたら失敗を返す");
+        assert_eq!(err.raw_os_error(), Some(ERROR_UNEXP_NET_ERR.0 as i32));
+        assert_eq!(
+            calls,
+            1 + MAX_RETRIES,
+            "初回 + MAX_RETRIES 回のやり直しで諦めていない（無限に再試行している可能性がある）"
+        );
+    }
+
+    #[test]
+    fn retry_transient_io_stops_when_cancelled() {
+        let mut calls = 0u32;
+        let token = AtomicBool::new(true);
+        let err = retry_transient_io("テスト操作", Duration::ZERO, Some(&token), || {
+            calls += 1;
+            Err::<(), _>(io::Error::from_raw_os_error(ERROR_UNEXP_NET_ERR.0 as i32))
+        })
+        .expect_err("キャンセル済みなら失敗を返す");
+        assert_eq!(err.raw_os_error(), Some(ERROR_UNEXP_NET_ERR.0 as i32));
+        assert_eq!(calls, 1, "キャンセル済みなら待たずに 1 回で諦める");
+    }
+
+    #[test]
+    fn reopen_keeps_the_existing_content_on_the_real_filesystem() {
+        let dir = tempfile::tempdir().expect("tempdir を作れる");
+        let path = dir.path().join("reopen.bin");
+        let mut opener = FileOutputOpener::new(path.clone(), OutputMode::Unbuffered);
+
+        let original = pseudo_random_bytes(4096 * 3);
+        {
+            let mut handle = opener.create().expect("create は成功する");
+            handle.write_all(&original).expect("write_all は成功する");
+        }
+
+        // trait 経由で開き直す（`reopen` が truncate 側へ倒れる変異をここで捕まえる）。
+        let mut handle = opener.reopen().expect("reopen は成功する");
+        assert_eq!(
+            OutputHandle::len(&handle).expect("len は取れる"),
+            original.len() as u64,
+            "reopen で truncate されている（既存の内容を失っている）"
+        );
+
+        let overwrite = vec![0xEEu8; 4096];
+        handle.seek(SeekFrom::Start(8192)).expect("seek は成功する");
+        handle.write_all(&overwrite).expect("write_all は成功する");
+        drop(handle);
+
+        let actual = std::fs::read(&path).expect("read は成功する");
+        let mut expected = original.clone();
+        expected[8192..12288].copy_from_slice(&overwrite);
+        assert_eq!(
+            actual, expected,
+            "先頭 8192 バイトは元のまま、末尾 4096 バイトは書き足した内容と一致するはず"
+        );
+    }
+
+    #[test]
     fn unbuffered_output_writes_a_byte_exact_file_on_the_real_filesystem() {
         let dir = tempfile::tempdir().expect("tempdir を作れる");
         for len in [0usize, 1, 4096, 256 * 1024 + 1, 1024 * 1024 + 1234] {
