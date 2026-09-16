@@ -6744,18 +6744,17 @@ impl FileOperationController {
         let current = state.ui.pane_manager.panes[active_idx]
             .get_current_path()
             .clone();
-        let (path, fs, initial_dest) = if crate::application::navigator::is_cross_fs_listing(
-            &current,
-        ) {
-            Self::cross_fs_listing_extract_target(state)?
-        } else {
-            let paths = Self::get_selected_paths(state);
-            if paths.len() != 1 {
-                return Err(ExtractRefusal::Empty);
-            }
-            let fs = state.ui.pane_manager.panes[active_idx].get_current_fs();
-            (paths[0].clone(), fs, current.to_input_default())
-        };
+        let (path, fs, initial_dest) =
+            if crate::application::navigator::is_cross_fs_listing(&current) {
+                Self::cross_fs_listing_extract_target(state)?
+            } else {
+                let paths = Self::get_selected_paths(state);
+                if paths.len() != 1 {
+                    return Err(ExtractRefusal::Empty);
+                }
+                let fs = state.ui.pane_manager.panes[active_idx].get_current_fs();
+                (paths[0].clone(), fs, current.to_input_default())
+            };
 
         if fs.as_compressible().is_none() {
             return Err(ExtractRefusal::Unsupported);
@@ -6781,8 +6780,8 @@ impl FileOperationController {
         if items.len() != 1 {
             return Err(ExtractRefusal::Empty);
         }
-        let mut sources = Self::cross_fs_listing_sources(state, &items)
-            .map_err(ExtractRefusal::Unresolvable)?;
+        let mut sources =
+            Self::cross_fs_listing_sources(state, &items).map_err(ExtractRefusal::Unresolvable)?;
         let source = sources.remove(0);
 
         // 行のパスは TOML 文字列由来なので `to_string_lossy` → `from_string` の往復は無損失
