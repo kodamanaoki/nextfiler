@@ -16,6 +16,9 @@ pub mod acl;
 pub mod archive;
 pub mod archive_source;
 pub mod crud;
+// 展開先が NAS のときの書き出しの再開を実機で測るライブ検証（`#[ignore]`、CI 非対象。#2081）。
+#[cfg(test)]
+mod extract_nas_probe;
 pub mod extract_output;
 pub mod link;
 pub mod progress_sink;
