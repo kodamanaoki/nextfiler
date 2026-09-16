@@ -348,17 +348,47 @@ enum PasteDestRefusal {
     Unresolvable,
 }
 
+/// 選択の出所 FS を解決できなかった理由（#2115）。
+///
+/// [`FileOperationController::selection_transfer_sources`] 系が `Err` で返す。利用者へ伝える
+/// 出し口は [`FileOperationController::notify_source_resolve_failure`] の 1 か所。
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(super) enum SourceResolveFailure {
+    /// ツリーの選択ノードが無い／ノードの FS を引けない（サインアウト・接続断, #1545）。
+    TreeNode,
+    /// 横断集約一覧（`pinned://` / `tag://{id}`）の行で FS を解決できない（#1644）。
+    /// `count` は解決できなかった行数、`first_name` はその先頭の表示名。
+    CrossListingRows { count: usize, first_name: String },
+}
+
+impl SourceResolveFailure {
+    /// 利用者へ伝える文言。
+    fn message(&self) -> String {
+        match self {
+            Self::TreeNode => crate::fl!("error-source-fs-unavailable"),
+            Self::CrossListingRows { count, first_name } => {
+                let count = *count;
+                crate::fl!(
+                    "error-source-rows-unresolvable",
+                    name = first_name.clone(),
+                    count = count
+                )
+            }
+        }
+    }
+}
+
 /// 圧縮の対象を決められない理由（#2106）。
 ///
 /// [`FileOperationController::compress_target`] が返す。理由ごとにトーストの出し方が違うので
 /// （無音で戻る／文言で案内する）、`Option` ではなく列挙にして呼び出し側の網羅 `match` に
 /// 案内漏れを検査させる。
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 enum CompressRefusal {
     /// 対象が無い（`..` にカーソルがあるだけ等）。無音で戻る既存の挙動を保つ。
     Empty,
     /// 対象・FS を解決できない（サインアウト・接続断・横断集約一覧の項目の FS 解決失敗等）。
-    Unresolvable,
+    Unresolvable(SourceResolveFailure),
     /// 対象の FS が圧縮に対応していない。
     Unsupported,
     /// 書庫を置く親フォルダーが無い（ツリーのルート級ノード＝セクション疑似ルート）。
@@ -370,13 +400,15 @@ enum CompressRefusal {
 impl CompressRefusal {
     /// 利用者へ伝える文言。`None` は無音で戻る理由。
     ///
-    /// 無音なのは「対象が無い」と「FS を解決できない」だけ——前者はフォルダーを開いた直後の
-    /// 常態（`..` にカーソルがあるだけ）で毎回鳴らすものではなく、後者は解決の失敗そのものが
-    /// ログに残る（`resolve_node_fs` / `cross_fs_listing_sources`）。それ以外は黙って戻らず
-    /// 理由を伝える——無音の no-op は入口が増えたときに「押しても何も起きない」になる。
-    fn toast_message(self) -> Option<String> {
+    /// 無音なのは「対象が無い」だけ——フォルダーを開いた直後の常態（`..` にカーソルがある
+    /// だけ）で毎回鳴らすものではない。FS を解決できないのは `handle_compress_paths` が先に
+    /// [`FileOperationController::notify_source_resolve_failure`] へ倒す（#2115）ので、ここへは
+    /// 届かない。それ以外は黙って戻らず理由を伝える——無音の no-op は入口が増えたときに
+    /// 「押しても何も起きない」になる。
+    fn toast_message(&self) -> Option<String> {
         match self {
-            Self::Empty | Self::Unresolvable => None,
+            Self::Empty => None,
+            Self::Unresolvable(_) => None,
             // 対象の FS が圧縮能力を持たない（クラウド等）。ダイアログを出す前に伝え、ジョブ
             // 実行時の生 I/O エラーを回避する（#468）。
             Self::Unsupported => Some(crate::fl!("toast-compress-unsupported")),
@@ -1502,8 +1534,11 @@ impl FileOperationController {
             Self::warn_and_restore(state, crate::fl!("toast-move-into-new-folder-failed"));
             return None;
         }
+        // 解決失敗（#2115）はここでは合流点を通さない——この入口は専用トースト
+        // `toast-move-into-new-folder-failed` を既に持ち、理由を問わず同じ案内でよい。
         let sources =
             Self::selection_transfer_sources_with_tag_keys(state, TransferPlacement::Flat)
+                .ok()
                 .filter(|(s, _)| !s.is_empty());
         let Some((sources, tag_keys)) = sources else {
             // 出所 FS を引けなかった（サインアウト・接続断 #1545 / 合成一覧 #1644）か、
@@ -1897,12 +1932,14 @@ impl FileOperationController {
             LayoutController::restore_focus(state);
             return;
         }
-        let Some((sources, tag_keys)) =
-            Self::selection_transfer_sources_with_tag_keys(state, TransferPlacement::Flat)
-        else {
-            LayoutController::restore_focus(state);
-            return;
-        };
+        let (sources, tag_keys) =
+            match Self::selection_transfer_sources_with_tag_keys(state, TransferPlacement::Flat) {
+                Ok(sources_and_keys) => sources_and_keys,
+                Err(failure) => {
+                    Self::notify_source_resolve_failure(state, window, &failure);
+                    return;
+                }
+            };
         Self::delete_paths_inner(state, sources, tag_keys, window, permanent);
     }
 
@@ -2837,11 +2874,12 @@ impl FileOperationController {
     ///
     /// # 戻り値
     ///
-    /// - `Some(空でない列)` … 転送できる
-    /// - `Some(空)` … 選択が空（呼び出し側は黙って戻る）
-    /// - `None` … 対象の FS を解決できない（ツリーならサインアウト・接続断 #1545、合成一覧なら
-    ///   そのピンのサービスが解決できない）。**1 件でも解決できなければ選択全体を拒否する**——
-    ///   解決できた分だけ運ぶと、利用者が選んだうちの一部だけが黙って転送される。
+    /// - `Ok(空でない列)` … 転送できる
+    /// - `Ok(空)` … 選択が空（呼び出し側は黙って戻る）
+    /// - `Err`（解決できない行数と先頭の名前, #2115） … 対象の FS を解決できない（ツリーなら
+    ///   サインアウト・接続断 #1545、合成一覧ならそのピンのサービスが解決できない）。**1 件でも
+    ///   解決できなければ選択全体を拒否する**——解決できた分だけ運ぶと、利用者が選んだうちの
+    ///   一部だけが黙って転送される。
     ///
     /// # 宛先での配置（#1645 / #1479）
     ///
@@ -2867,7 +2905,7 @@ impl FileOperationController {
     fn selection_transfer_sources(
         state: &mut WindowState,
         placement: TransferPlacement,
-    ) -> Option<Vec<TransferSource>> {
+    ) -> Result<Vec<TransferSource>, SourceResolveFailure> {
         Self::selection_sources_inner(state, placement, false).map(|(sources, _)| sources)
     }
 
@@ -2879,7 +2917,7 @@ impl FileOperationController {
     pub(super) fn selection_transfer_sources_with_tag_keys(
         state: &mut WindowState,
         placement: TransferPlacement,
-    ) -> Option<(Vec<TransferSource>, TagSourceKeys)> {
+    ) -> Result<(Vec<TransferSource>, TagSourceKeys), SourceResolveFailure> {
         Self::selection_sources_inner(state, placement, true)
     }
 
@@ -2889,15 +2927,16 @@ impl FileOperationController {
         state: &mut WindowState,
         placement: TransferPlacement,
         with_tag_keys: bool,
-    ) -> Option<(Vec<TransferSource>, TagSourceKeys)> {
+    ) -> Result<(Vec<TransferSource>, TagSourceKeys), SourceResolveFailure> {
         let items = Self::selection_operation_entries(state);
         if items.is_empty() {
-            return Some((Vec::new(), TagSourceKeys::default()));
+            return Ok((Vec::new(), TagSourceKeys::default()));
         }
         let mut placement = placement;
         let sources = if state.ui.layout_state.last_focused_pane == FocusedPane::TreeView {
-            let vpath = TreeController::get_tree_selected_vpath(state)?;
-            let fs = Self::resolve_node_fs(state, &vpath)?;
+            let vpath = TreeController::get_tree_selected_vpath(state)
+                .ok_or(SourceResolveFailure::TreeNode)?;
+            let fs = Self::resolve_node_fs(state, &vpath).ok_or(SourceResolveFailure::TreeNode)?;
             Self::same_fs_sources(&items, &fs)
         } else {
             let active_index = state.ui.pane_manager.active_pane_index();
@@ -2943,7 +2982,7 @@ impl FileOperationController {
             TransferPlacement::Flatten => super::flatten_separator(state),
             _ => crate::domain::file_name::DEFAULT_FLATTEN_SEPARATOR,
         };
-        Some((
+        Ok((
             Self::apply_placement(sources, &items, placement, separator),
             tag_keys,
         ))
@@ -3006,13 +3045,16 @@ impl FileOperationController {
         }
     }
 
-    /// 横断集約一覧の選択を項目ごとに解決する（#1644）。1 件でも解決できなければ `None`。
+    /// 横断集約一覧の選択を項目ごとに解決する（#1644）。**全行を回して**解決できない行数を数え、
+    /// 1 件でもあれば `Err`（解決できない行数と先頭の名前, #2115）。
     fn cross_fs_listing_sources(
         state: &mut WindowState,
         items: &[SelectionEntry],
-    ) -> Option<Vec<TransferSource>> {
+    ) -> Result<Vec<TransferSource>, SourceResolveFailure> {
         let active_index = state.ui.pane_manager.active_pane_index();
         let mut sources = Vec::with_capacity(items.len());
+        let mut unresolved_count = 0usize;
+        let mut first_unresolved_name: Option<String> = None;
         for (path, name, _, _) in items {
             let vpath = VirtualPath::from_string(&path.to_string_lossy());
             let fs = match state.ui.pane_manager.panes[active_index]
@@ -3023,7 +3065,11 @@ impl FileOperationController {
                 Ok(fs) => fs,
                 Err(e) => {
                     log::error!("合成一覧の項目 {} の FS を解決できない: {}", name, e);
-                    return None;
+                    unresolved_count += 1;
+                    if first_unresolved_name.is_none() {
+                        first_unresolved_name = Some(name.clone());
+                    }
+                    continue;
                 }
             };
             sources.push(TransferSource {
@@ -3036,7 +3082,13 @@ impl FileOperationController {
                 descend: None,
             });
         }
-        Some(sources)
+        if let Some(first_name) = first_unresolved_name {
+            return Err(SourceResolveFailure::CrossListingRows {
+                count: unresolved_count,
+                first_name,
+            });
+        }
+        Ok(sources)
     }
 
     /// 転送元候補を `VirtualPath` として解決する（ルート判定専用, #1164）。
@@ -3260,19 +3312,16 @@ impl FileOperationController {
         // クラウドが混在しうるので、ここで per-item に解決しておく。**ルート判定の後**に置く
         // ——解決はルーターを通す（未サインインのクラウドなら確認、アーカイブなら実体を開く）
         // ので、どのみち弾く対象のためにそれを起こさない。
-        let Some((sources, tag_keys)) =
-            Self::selection_transfer_sources_with_tag_keys(state, placement)
-        else {
-            // 対象の FS を引けなかった（ツリーならサインアウト・接続断 #1545、合成一覧なら
-            // そのピンのサービスを解決できない #1644）。どちらも同じ案内で正しい。
-            crate::presentation::error_notification::ErrorPresenter::post_message(
-                window,
-                &crate::fl!("error-title-default"),
-                &crate::fl!("error-source-fs-unavailable"),
-            );
-            LayoutController::restore_focus(state);
-            return;
-        };
+        // 対象の FS を引けなかった（ツリーならサインアウト・接続断 #1545、合成一覧ならそのピンの
+        // サービスを解決できない #1644）ときは合流点（#2115）へ倒す。
+        let (sources, tag_keys) =
+            match Self::selection_transfer_sources_with_tag_keys(state, placement) {
+                Ok(sources_and_keys) => sources_and_keys,
+                Err(failure) => {
+                    Self::notify_source_resolve_failure(state, window, &failure);
+                    return;
+                }
+            };
         // 移動は出所の削除を伴うので、読み取り専用の場所（アーカイブ等）からは行えない（#1328）。
         // コピーは同じ状況でも正当（書庫の中身を外へ取り出す）ため、`is_move` のときだけ見る。
         // **1 つでも**書き込み不可があれば止める——消せない項目が混ざった選択は、選択全体
@@ -3605,10 +3654,13 @@ impl FileOperationController {
         // ソースにできないため黙って無視（Eligible 以外を黙殺する本ハンドラーのポリシーに合わせる）。
         // 可否カーソル（`drop_effect_at`）も同じ導出を使う（#1252）。凍結が無いときだけ
         // タグの出所キー（#2069）も一緒に採る——凍結済みなら `freeze_drag_source` が確定済み。
+        // D&D は解決失敗を伝えない——可否はカーソル（`drop_effect_at`）が示し、投入側は
+        // Eligible 以外を黙殺する方針（合流点 #2115 の対象外）。
         let (sources, live_tag_keys) = match &frozen {
             Some(f) => (f.sources.clone(), TagSourceKeys::default()),
             None => {
                 match Self::selection_transfer_sources_with_tag_keys(state, TransferPlacement::Flat)
+                    .ok()
                 {
                     Some((s, k)) => (Some(s), k),
                     None => (None, TagSourceKeys::default()),
@@ -3869,14 +3921,12 @@ impl FileOperationController {
             LayoutController::restore_focus(state);
             return;
         }
-        let Some(sources) = Self::selection_transfer_sources(state, TransferPlacement::Flat) else {
-            crate::presentation::error_notification::ErrorPresenter::post_message(
-                window,
-                &crate::fl!("error-title-default"),
-                &crate::fl!("error-source-fs-unavailable"),
-            );
-            LayoutController::restore_focus(state);
-            return;
+        let sources = match Self::selection_transfer_sources(state, TransferPlacement::Flat) {
+            Ok(sources) => sources,
+            Err(failure) => {
+                Self::notify_source_resolve_failure(state, window, &failure);
+                return;
+            }
         };
         // 出所が全件ローカルの実体パスであること。判定はアプリのローカル FS との同一性
         // （委譲する検索 FS も通る）と絶対パスの形の両方で見る——`is_absolute()` だけでは
@@ -4143,8 +4193,10 @@ impl FileOperationController {
         if state.ui.frozen_drag_source.is_some() {
             return;
         }
+        // D&D は解決失敗を伝えない——可否はカーソル（`drop_effect_at`）が示す方針（合流点
+        // #2115 の対象外）。
         let sources_and_keys =
-            Self::selection_transfer_sources_with_tag_keys(state, TransferPlacement::Flat);
+            Self::selection_transfer_sources_with_tag_keys(state, TransferPlacement::Flat).ok();
         // 選択が空なら凍結しない（凍結しないときと同じく、ドロップ側が選択を読んで空振りする）。
         if sources_and_keys.as_ref().is_some_and(|(s, _)| s.is_empty()) {
             return;
@@ -4200,9 +4252,10 @@ impl FileOperationController {
         // セクション疑似 FS を見てしまい（`selection_transfer_sources` は項目ごとの実 FS を引く）、
         // カーソルは move を不可にするのに投入は通る、という食い違いになる。解決できない選択は
         // 投入側も弾くので不可。**Link 分岐より手前**に置くのも投入側と揃えるため。
+        // D&D はカーソルが可否を示すだけで、解決失敗は伝えない（合流点 #2115 の対象外）。
         let sources = match &frozen {
             Some(f) => f.sources.clone(),
-            None => Self::selection_transfer_sources(state, TransferPlacement::Flat),
+            None => Self::selection_transfer_sources(state, TransferPlacement::Flat).ok(),
         };
         let sources = sources.filter(|s| !s.is_empty())?;
 
@@ -5697,19 +5750,16 @@ impl FileOperationController {
         }
         // 対象と出所 FS を項目ごとに一組で解決する。宛先は登録フォルダーから選ぶだけなので
         // 配置は常に `Flat`（階層再現・集中複写はこの入口に無い）。
-        let Some((sources, tag_keys)) =
-            Self::selection_transfer_sources_with_tag_keys(state, TransferPlacement::Flat)
-        else {
-            // 対象の FS を引けなかった（ツリーならサインアウト・接続断 #1545、合成一覧なら
-            // その行のサービスを解決できない #1644）。コピー / 移動と同じ案内。
-            crate::presentation::error_notification::ErrorPresenter::post_message(
-                window,
-                &crate::fl!("error-title-default"),
-                &crate::fl!("error-source-fs-unavailable"),
-            );
-            LayoutController::restore_focus(state);
-            return;
-        };
+        // 対象の FS を引けなかった（ツリーならサインアウト・接続断 #1545、合成一覧ならその行の
+        // サービスを解決できない #1644）ときは合流点（#2115）へ倒す。
+        let (sources, tag_keys) =
+            match Self::selection_transfer_sources_with_tag_keys(state, TransferPlacement::Flat) {
+                Ok(sources_and_keys) => sources_and_keys,
+                Err(failure) => {
+                    Self::notify_source_resolve_failure(state, window, &failure);
+                    return;
+                }
+            };
         let active_index = state.ui.pane_manager.active_pane_index();
         Self::post_modal(
             window,
@@ -6210,8 +6260,9 @@ impl FileOperationController {
             }
         }
 
-        let (items, fs) =
-            Self::selection_operation_target(state).ok_or(CompressRefusal::Unresolvable)?;
+        let (items, fs) = Self::selection_operation_target(state).ok_or(
+            CompressRefusal::Unresolvable(SourceResolveFailure::TreeNode),
+        )?;
         if items.is_empty() {
             // `..` にカーソルがあるだけの状態がここへ来る（#1274）。
             return Err(CompressRefusal::Empty);
@@ -6235,8 +6286,9 @@ impl FileOperationController {
                     .fs_boundary_path()
             }
             FocusedPane::TreeView => {
-                let vpath = TreeController::get_tree_selected_vpath(state)
-                    .ok_or(CompressRefusal::Unresolvable)?;
+                let vpath = TreeController::get_tree_selected_vpath(state).ok_or(
+                    CompressRefusal::Unresolvable(SourceResolveFailure::TreeNode),
+                )?;
                 let parent = tree_node_parent_location(&vpath).ok_or(CompressRefusal::NoParent)?;
                 parent.fs_boundary_path()
             }
@@ -6265,7 +6317,7 @@ impl FileOperationController {
             return Err(CompressRefusal::Empty);
         }
         let sources =
-            Self::cross_fs_listing_sources(state, &items).ok_or(CompressRefusal::Unresolvable)?;
+            Self::cross_fs_listing_sources(state, &items).map_err(CompressRefusal::Unresolvable)?;
         if sources.iter().any(|s| s.fs.as_compressible().is_none()) {
             return Err(CompressRefusal::Unsupported);
         }
@@ -6306,6 +6358,12 @@ impl FileOperationController {
     pub fn handle_compress_paths(state: &mut WindowState, window: HWND) {
         let (items, fs, dest_dir) = match Self::compress_target(state) {
             Ok(target) => target,
+            // 解決失敗は合流点（#2115）——他の理由と違い、案内の文言は
+            // `SourceResolveFailure::message` から出す。
+            Err(CompressRefusal::Unresolvable(failure)) => {
+                Self::notify_source_resolve_failure(state, window, &failure);
+                return;
+            }
             Err(refusal) => {
                 // 断る理由があるものはトーストで伝える（[`CompressRefusal::toast_message`]）。
                 // 無音で戻る理由（`..` にカーソルがあるだけ等）でもフォーカスは一覧へ戻す——
@@ -6991,6 +7049,26 @@ impl FileOperationController {
         if let Some(toast) = &mut state.ui.toast_manager {
             toast.show(ToastOptions::warning(message));
         }
+        LayoutController::restore_focus(state);
+    }
+
+    /// 出所 FS を解決できなかったことを利用者に伝え、フォーカスを一覧へ戻す（#2115）。
+    ///
+    /// 転送・リンク作成・登録フォルダーへの転送・削除・圧縮の**唯一の出し口**。入口ごとに文言を
+    /// 持つと、入口が増えたときに無音の no-op が戻る（削除と圧縮が実際にそうなっていた）。
+    /// モーダルにしているのは転送（#1545）が元から使っている見せ方で、単体テストからも
+    /// `with_modal_pump` 越しに観測できるため。D&D は対象外——可否はカーソル（`drop_effect_at`）
+    /// が示し、投入側は Eligible 以外を黙殺する方針。
+    fn notify_source_resolve_failure(
+        state: &mut WindowState,
+        window: HWND,
+        failure: &SourceResolveFailure,
+    ) {
+        crate::presentation::error_notification::ErrorPresenter::post_message(
+            window,
+            &crate::fl!("error-title-default"),
+            &failure.message(),
+        );
         LayoutController::restore_focus(state);
     }
 
@@ -9508,7 +9586,10 @@ mod tests {
             Case {
                 pins: &[UNRESOLVABLE_PIN],
                 cloud: None,
-                refusal: CompressRefusal::Unresolvable,
+                refusal: CompressRefusal::Unresolvable(SourceResolveFailure::CrossListingRows {
+                    count: 1,
+                    first_name: "pin0".to_string(),
+                }),
                 why: "FS を解決できない行がある",
             },
             Case {
@@ -9552,6 +9633,133 @@ mod tests {
             );
             assert!(local.get_calls().is_empty(), "{why}: ジョブも投入されない");
         }
+    }
+
+    /// タグ集約一覧（`tag://{id}`）の行に解決できないものが混ざると、削除は合流点（#2115）で
+    /// 案内を出し、確認ダイアログは開かない。従来は無音で戻っていた（`handle_delete_selection`）。
+    #[test]
+    fn deleting_from_a_tag_listing_with_an_unresolvable_row_tells_the_user() {
+        use crate::presentation::windows::window_state::pane_test_support::attach_listing_job_manager;
+        use crate::tests::mocks::MockFileSystem;
+        use std::sync::Arc;
+
+        let local = Arc::new(MockFileSystem::new(vec![]));
+        let (mut state, dialogs) = cross_fs_source_state_observing_dialogs(
+            local,
+            VirtualPath::from_string("tag://t1"),
+            &[LOCAL_PIN, UNRESOLVABLE_PIN],
+            None,
+        );
+        let _rx = attach_listing_job_manager(&mut state);
+
+        with_modal_pump(&mut state, |s, w| {
+            FileOperationController::handle_delete_paths(s, w)
+        });
+
+        let calls = dialogs.error_calls.lock().unwrap();
+        assert_eq!(
+            calls.len(),
+            1,
+            "解決できない行があれば案内をちょうど 1 回出す"
+        );
+        assert_eq!(
+            calls[0].1,
+            crate::fl!(
+                "error-source-rows-unresolvable",
+                name = "pin1".to_string(),
+                count = 1usize
+            ),
+            "文言は合流点（SourceResolveFailure::message）から"
+        );
+        drop(calls);
+        assert!(
+            dialogs.delete_confirm_names.lock().unwrap().is_empty(),
+            "解決失敗は削除確認ダイアログより前に断る"
+        );
+    }
+
+    /// 横断集約一覧（`pinned://`）からの圧縮も同じ合流点（#2115）を通る。旧形は
+    /// `cross_fs_listing_compress_target` が無音で `None`（Empty 相当の扱い）を返していた。
+    #[test]
+    fn compressing_from_a_cross_fs_listing_with_an_unresolvable_row_tells_the_user() {
+        use crate::application::job_manager::JobManager;
+        use crate::infrastructure::pinned_root_filesystem::PINNED_ROOT_PATH;
+        use crate::tests::mocks::MockFileSystem;
+        use std::sync::Arc;
+
+        let local = Arc::new(MockFileSystem::new(vec![]));
+        let (mut state, dialogs) = cross_fs_source_state_observing_dialogs(
+            local.clone(),
+            VirtualPath::from_physical(PathBuf::from(PINNED_ROOT_PATH)),
+            &[LOCAL_PIN, UNRESOLVABLE_PIN],
+            None,
+        );
+        state.services.job_manager = Some(JobManager::new(
+            state.services.file_operation_notifier.clone(),
+        ));
+
+        with_modal_pump(&mut state, |s, w| {
+            FileOperationController::handle_compress_paths(s, w)
+        });
+
+        let calls = dialogs.error_calls.lock().unwrap();
+        assert_eq!(
+            calls.len(),
+            1,
+            "解決できない行があれば案内をちょうど 1 回出す"
+        );
+        assert_eq!(
+            calls[0].1,
+            crate::fl!(
+                "error-source-rows-unresolvable",
+                name = "pin1".to_string(),
+                count = 1usize
+            ),
+            "文言は合流点（SourceResolveFailure::message）から"
+        );
+        drop(calls);
+        assert!(
+            dialogs.compress_calls.lock().unwrap().is_empty(),
+            "解決できない行があれば圧縮ダイアログを開かない"
+        );
+        assert!(local.get_calls().is_empty(), "ジョブも投入されない");
+    }
+
+    /// 転送（コピー/移動）の解決失敗の文言も合流点（#2115）から出る。旧文言
+    /// `error-source-fs-unavailable` の直書きのままだと落ちる。
+    #[test]
+    fn transferring_from_a_cross_fs_listing_with_an_unresolvable_row_names_the_count() {
+        use crate::infrastructure::pinned_root_filesystem::PINNED_ROOT_PATH;
+        use crate::tests::mocks::MockFileSystem;
+        use std::sync::Arc;
+
+        let local = Arc::new(MockFileSystem::new(vec![]));
+        let (mut state, dialogs) = cross_fs_source_state_observing_dialogs(
+            local,
+            VirtualPath::from_physical(PathBuf::from(PINNED_ROOT_PATH)),
+            &[LOCAL_PIN, UNRESOLVABLE_PIN],
+            None,
+        );
+
+        with_modal_pump(&mut state, |s, w| {
+            FileOperationController::handle_transfer_paths(s, w, false, TransferPlacement::Flat)
+        });
+
+        let calls = dialogs.error_calls.lock().unwrap();
+        assert_eq!(
+            calls.len(),
+            1,
+            "解決できない行があれば案内をちょうど 1 回出す"
+        );
+        assert_eq!(
+            calls[0].1,
+            crate::fl!(
+                "error-source-rows-unresolvable",
+                name = "pin1".to_string(),
+                count = 1usize
+            ),
+            "旧文言 error-source-fs-unavailable のままだと落ちる"
+        );
     }
 
     /// 可否カーソル（`drop_effect_at`）と投入（`handle_internal_drop`）は**同じソース解決**を
@@ -10093,7 +10301,8 @@ mod tests {
 
     /// 混在選択のうち **1 件でも解決できなければ選択全体を拒否する**（#1644）。
     ///
-    /// 解決できた分だけ運ぶと、利用者が選んだうちの一部が黙って転送される。
+    /// 解決できた分だけ運ぶと、利用者が選んだうちの一部が黙って転送される。理由も固定する
+    /// （#2115）——`pin1` が解決できないので `count: 1, first_name: "pin1"`。
     #[test]
     fn a_synthetic_listing_rejects_the_whole_selection_when_one_item_is_unresolvable() {
         use crate::tests::mocks::MockFileSystem;
@@ -10102,13 +10311,46 @@ mod tests {
         let local = Arc::new(MockFileSystem::new(vec![]));
         let mut state = pinned_source_state_with(local, &[LOCAL_PIN, UNRESOLVABLE_PIN], None);
 
-        assert!(
-            FileOperationController::selection_transfer_sources(
-                &mut state,
-                TransferPlacement::Flat
-            )
-            .is_none(),
+        let result = FileOperationController::selection_transfer_sources(
+            &mut state,
+            TransferPlacement::Flat,
+        );
+        assert_eq!(
+            result.err(),
+            Some(SourceResolveFailure::CrossListingRows {
+                count: 1,
+                first_name: "pin1".to_string(),
+            }),
             "解決できない項目が 1 件でもあれば選択全体が転送元にならない"
+        );
+    }
+
+    /// 横断集約一覧の解決失敗は**全行を回して数える**（#2115）。最初の失敗で返る実装だと
+    /// `count` が 1 になって落ちる——ここでは解決できない行が 2 件（`UNRESOLVABLE_PIN` と
+    /// 3 件目）ある。
+    #[test]
+    fn cross_fs_listing_sources_counts_every_unresolvable_row() {
+        use crate::tests::mocks::MockFileSystem;
+        use std::sync::Arc;
+
+        let local = Arc::new(MockFileSystem::new(vec![]));
+        let mut state = pinned_source_state_with(
+            local,
+            &[LOCAL_PIN, UNRESOLVABLE_PIN, "gdrive://zzz999:other"],
+            None,
+        );
+
+        let result = FileOperationController::selection_transfer_sources(
+            &mut state,
+            TransferPlacement::Flat,
+        );
+        assert_eq!(
+            result.err(),
+            Some(SourceResolveFailure::CrossListingRows {
+                count: 2,
+                first_name: "pin1".to_string(),
+            }),
+            "解決できない 2 行すべてを数え、先頭の名前を報告する"
         );
     }
 
@@ -11159,7 +11401,7 @@ mod tests {
                     &mut state,
                     TransferPlacement::Flat,
                 )
-                .unwrap_or_else(|| panic!("{why}: 転送元にできる"));
+                .unwrap_or_else(|e| panic!("{why}: 転送元にできる: {e:?}"));
             assert_eq!(sources.len(), 1, "{why}");
             assert_eq!(sources[0].path, PathBuf::from("abc123"), "{why}");
             assert_eq!(

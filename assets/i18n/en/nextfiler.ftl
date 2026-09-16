@@ -270,6 +270,7 @@ error-transfer-into-view = Cannot copy or move items into search results or tag 
 error-root-not-transferable = Drives and cloud service roots cannot be copied or moved
 error-root-not-deletable = Drives and cloud service roots cannot be deleted
 error-source-fs-unavailable = Could not open the source location. Check the connection or sign-in state
+error-source-rows-unresolvable = Could not open the location of "{$name}" ({$count} unresolvable item(s)). Check the connection or sign-in state
 # Copy As / Move As (#1473) take exactly one item. Wildcard renaming of several items is a later stage.
 error-transfer-as-single-only = Copy As / Move As work on exactly one selected item
 # Lift Folder Contents (#1439) only accepts folders.

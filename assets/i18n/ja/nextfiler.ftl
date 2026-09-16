@@ -268,6 +268,8 @@ error-transfer-into-view = 検索結果やタグの一覧へはコピー/移動�
 error-root-not-transferable = ドライブやクラウドサービスのルートはコピーまたは移動できません
 error-root-not-deletable = ドライブやクラウドサービスのルートは削除できません
 error-source-fs-unavailable = 転送元の場所を開けませんでした。接続やサインインの状態を確認してください
+# 横断集約一覧で FS を解決できない行があるとき（#2115）。件数と先頭の名前を載せる
+error-source-rows-unresolvable = 「{$name}」の場所を開けませんでした（解決できない行: {$count} 件）。接続やサインインの状態を確認してください
 # 別名でコピー / 移動（#1473）は 1 件だけを対象にする。複数のワイルドカード変換は第 2 段階。
 error-transfer-as-single-only = 別名でコピー / 移動は 1 件だけ選んで実行してください
 # フォルダーの中身を引き上げ（#1439）はフォルダーだけを対象にする。
