@@ -382,6 +382,11 @@ enum を持つ（#866）。目的が違うため統合していない——閲�
   目的のエントリまで（一覧なら末尾まで）本文を読み飛ばす。走査ループ（`list_entries_in` /
   `list_directory_in` / `exists_in` / `read_entry_in`）は各エントリの先頭で `check_cancellation` を
   呼ぶ。開く処理（`open_tar`）と分けてあるのは、読み口を差し替えたテストから呼ぶため。
+- **失敗は読み口の記録を先に見て分類する（#2120）**: `open_tar_with` が `(tar::Archive, SourceFailure)` を
+  返し、走査ループの `map_err` はすべて `tar_failure_or_io`（`failure_or_io` への委譲）を通す。
+  `read_entry_in` の本文読み（`read_prefix`）は `io_or_recorded`。`exists_in` は `bool` なので対象外。
+  `tar` と各復号器は読み口の `io::Error` を包まずに返すが、`to_string()` で `ArchiveError` に潰すと
+  `raw_os_error` が落ちて NAS の瞬断が「書庫が壊れている」に化ける。
 
 ### GzArchiveProvider
 

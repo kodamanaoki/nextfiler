@@ -1,11 +1,13 @@
 use crate::domain::archive_provider::{ArchiveEntry, ArchiveProvider, read_prefix};
 use crate::domain::error::AppError;
-use crate::infrastructure::local_filesystem::archive_source::ArchiveSource;
+use crate::infrastructure::local_filesystem::archive_source::{
+    ArchiveSource, SourceFailure, SourceOpener, failure_or_io, io_or_recorded,
+};
 use crate::infrastructure::transfer_utils::check_cancellation;
 use bzip2::read::BzDecoder;
 use flate2::read::GzDecoder;
 use std::collections::HashMap;
-use std::io::Read;
+use std::io::{self, Read};
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, SystemTime};
@@ -33,27 +35,50 @@ fn ext_of(path: &Path) -> Option<String> {
         .map(|e| e.to_lowercase())
 }
 
+/// 書庫を開く。読み口は `ArchiveSource`、失敗の記録（[`SourceFailure`]）も呼び出し元へ返す。
 fn open_tar<'a>(
     archive_path: &Path,
     cancel: Option<&'a AtomicBool>,
-) -> Result<tar::Archive<TarReader<'a>>, AppError> {
+) -> Result<(tar::Archive<TarReader<'a>>, SourceFailure), AppError> {
     let ext = ext_of(archive_path)
         .ok_or_else(|| AppError::ArchiveError("Unknown archive extension".to_string().into()))?;
-    let file = ArchiveSource::open(archive_path, cancel).map_err(AppError::Io)?;
-    let reader: TarReader<'a> = match ext.as_str() {
-        "tar" => Box::new(file),
-        "tar.gz" | "tgz" => Box::new(GzDecoder::new(file)),
-        "tar.bz2" | "tbz2" => Box::new(BzDecoder::new(file)),
-        "tar.xz" | "txz" => Box::new(XzDecoder::new(file)),
-        "tar.zst" => Box::new(zstd::Decoder::new(file).map_err(AppError::Io)?),
-        "tar.lz4" | "tlz4" => Box::new(lz4_flex::frame::FrameDecoder::new(file)),
+    let source = ArchiveSource::open(archive_path, cancel).map_err(AppError::Io)?;
+    open_tar_with(source, &ext)
+}
+
+/// 読み口を受け取る側。拡張子で復号器を選び、`tar::Archive` に載せる。テストは失敗を
+/// 差し込んだ読み口（`testing::Script`）をここへ渡す（zip の `open_archive_with` と同形）。
+///
+/// 復号器へ渡す前に `failure()` の複製ハンドルを取る。走査中の失敗を [`tar_failure_or_io`] で
+/// 分類するのに要る（#2120）。
+fn open_tar_with<'a, O: SourceOpener + 'a>(
+    source: ArchiveSource<'a, O>,
+    ext: &str,
+) -> Result<(tar::Archive<TarReader<'a>>, SourceFailure), AppError> {
+    let failure = source.failure();
+    let reader: TarReader<'a> = match ext {
+        "tar" => Box::new(source),
+        "tar.gz" | "tgz" => Box::new(GzDecoder::new(source)),
+        "tar.bz2" | "tbz2" => Box::new(BzDecoder::new(source)),
+        "tar.xz" | "txz" => Box::new(XzDecoder::new(source)),
+        "tar.zst" => Box::new(zstd::Decoder::new(source).map_err(AppError::Io)?),
+        "tar.lz4" | "tlz4" => Box::new(lz4_flex::frame::FrameDecoder::new(source)),
         _ => {
             return Err(AppError::ArchiveError(
                 format!("Unsupported extension: {ext}").into(),
             ));
         }
     };
-    Ok(tar::Archive::new(reader))
+    Ok((tar::Archive::new(reader), failure))
+}
+
+/// `tar` / 復号器の失敗を、**読み口の記録を先に見てから** `ArchiveError` へ落とす（#2120）。
+///
+/// 読み口が再開を使い切ると `tar` と各復号器は元の I/O 失敗を `io::Error` のまま返すが、
+/// `to_string()` で `raw_os_error` が落ちるため、NAS の瞬断が「書庫が壊れている」として出る。
+/// 本体は形式非依存の [`failure_or_io`]（`zip_failure_or_io` と同じ委譲）。
+fn tar_failure_or_io(failure: &SourceFailure, e: io::Error) -> AppError {
+    failure_or_io(failure, e, |e| AppError::ArchiveError(e.to_string().into()))
 }
 
 // 以下の `*_in` は `open_tar` が返した書庫のエントリを順に回す実体で、**エントリ境界ごとに
@@ -65,23 +90,25 @@ fn open_tar<'a>(
 //
 // 開く処理と分けてあるのは、読み口を差し替えたテストから呼ぶため（cab の `entries_from` と
 // 同じ形）。粒度はエントリ 1 件で、巨大な 1 件の本文を読み飛ばしている途中では止まらない。
+//
+// `failure` は `open_tar_with` が読み口から取った記録で、走査中の失敗はすべて
+// `tar_failure_or_io` を通して分類する（#2120）。`exists_in` だけは `bool` なので通さない。
 
 /// `list_entries` の実体。
 fn list_entries_in(
     archive: &mut tar::Archive<TarReader<'_>>,
+    failure: &SourceFailure,
     cancel: Option<&AtomicBool>,
 ) -> Result<Vec<ArchiveEntry>, AppError> {
     let mut entries = Vec::new();
 
     for entry in archive
         .entries()
-        .map_err(|e| AppError::ArchiveError(e.to_string().into()))?
+        .map_err(|e| tar_failure_or_io(failure, e))?
     {
         check_cancellation(cancel)?;
-        let entry = entry.map_err(|e| AppError::ArchiveError(e.to_string().into()))?;
-        let path = entry
-            .path()
-            .map_err(|e| AppError::ArchiveError(e.to_string().into()))?;
+        let entry = entry.map_err(|e| tar_failure_or_io(failure, e))?;
+        let path = entry.path().map_err(|e| tar_failure_or_io(failure, e))?;
         let name = normalize_path(&path.to_string_lossy());
         if name.is_empty() {
             continue;
@@ -114,6 +141,7 @@ fn list_entries_in(
 /// `list_directory` の実体。
 fn list_directory_in(
     archive: &mut tar::Archive<TarReader<'_>>,
+    failure: &SourceFailure,
     internal_path: &Path,
     cancel: Option<&AtomicBool>,
 ) -> Result<Vec<ArchiveEntry>, AppError> {
@@ -127,13 +155,11 @@ fn list_directory_in(
     let mut raw_entries: Vec<(String, bool, u64, Option<SystemTime>)> = Vec::new();
     for entry in archive
         .entries()
-        .map_err(|e| AppError::ArchiveError(e.to_string().into()))?
+        .map_err(|e| tar_failure_or_io(failure, e))?
     {
         check_cancellation(cancel)?;
-        let entry = entry.map_err(|e| AppError::ArchiveError(e.to_string().into()))?;
-        let path = entry
-            .path()
-            .map_err(|e| AppError::ArchiveError(e.to_string().into()))?;
+        let entry = entry.map_err(|e| tar_failure_or_io(failure, e))?;
+        let path = entry.path().map_err(|e| tar_failure_or_io(failure, e))?;
         let name = normalize_path(&path.to_string_lossy());
         if name.is_empty() {
             continue;
@@ -249,6 +275,7 @@ fn exists_in(
 /// `read_entry` / `read_entry_bounded` の実体。エントリ内容を先頭 `limit` バイトまで読む。
 fn read_entry_in(
     archive: &mut tar::Archive<TarReader<'_>>,
+    failure: &SourceFailure,
     entry_path: &Path,
     limit: u64,
     cancel: Option<&AtomicBool>,
@@ -257,18 +284,17 @@ fn read_entry_in(
 
     for entry in archive
         .entries()
-        .map_err(|e| AppError::ArchiveError(e.to_string().into()))?
+        .map_err(|e| tar_failure_or_io(failure, e))?
     {
         check_cancellation(cancel)?;
-        let entry = entry.map_err(|e| AppError::ArchiveError(e.to_string().into()))?;
+        let entry = entry.map_err(|e| tar_failure_or_io(failure, e))?;
         let name = {
-            let p = entry
-                .path()
-                .map_err(|e| AppError::ArchiveError(e.to_string().into()))?;
+            let p = entry.path().map_err(|e| tar_failure_or_io(failure, e))?;
             normalize_path(&p.to_string_lossy())
         };
         if name == path_str {
-            return read_prefix(entry, limit);
+            // 本文の読み取りも復号器が包み直した `io::Error` で来るので、読み口の記録を先に見る。
+            return io_or_recorded(failure, read_prefix(entry, limit));
         }
     }
     // 見つからずに末尾まで来た場合も、最終本文の読み飛ばし中に立ったトークンを「無い」より先に
@@ -304,8 +330,8 @@ impl ArchiveProvider for TarArchiveProvider {
         archive_path: &Path,
         cancel: Option<&AtomicBool>,
     ) -> Result<Vec<ArchiveEntry>, AppError> {
-        let mut archive = open_tar(archive_path, cancel)?;
-        list_entries_in(&mut archive, cancel)
+        let (mut archive, failure) = open_tar(archive_path, cancel)?;
+        list_entries_in(&mut archive, &failure, cancel)
     }
 
     fn list_directory(
@@ -314,13 +340,14 @@ impl ArchiveProvider for TarArchiveProvider {
         internal_path: &Path,
         cancel: Option<&AtomicBool>,
     ) -> Result<Vec<ArchiveEntry>, AppError> {
-        let mut archive = open_tar(archive_path, cancel)?;
-        list_directory_in(&mut archive, internal_path, cancel)
+        let (mut archive, failure) = open_tar(archive_path, cancel)?;
+        list_directory_in(&mut archive, &failure, internal_path, cancel)
     }
 
     fn exists(&self, archive_path: &Path, entry_path: &Path, cancel: Option<&AtomicBool>) -> bool {
+        // `bool` に失敗の型が無いので記録は捨てる。
         let mut archive = match open_tar(archive_path, cancel) {
-            Ok(a) => a,
+            Ok((a, _failure)) => a,
             Err(_) => return false,
         };
         exists_in(&mut archive, entry_path, cancel)
@@ -332,8 +359,8 @@ impl ArchiveProvider for TarArchiveProvider {
         entry_path: &Path,
         cancel: Option<&AtomicBool>,
     ) -> Result<Vec<u8>, AppError> {
-        let mut archive = open_tar(archive_path, cancel)?;
-        read_entry_in(&mut archive, entry_path, u64::MAX, cancel)
+        let (mut archive, failure) = open_tar(archive_path, cancel)?;
+        read_entry_in(&mut archive, &failure, entry_path, u64::MAX, cancel)
     }
 
     /// tar ヘッダーの申告サイズは見ずに、展開するバイト数そのものを `limit` で抑える（#1091）。
@@ -344,8 +371,8 @@ impl ArchiveProvider for TarArchiveProvider {
         limit: u64,
         cancel: Option<&AtomicBool>,
     ) -> Result<Vec<u8>, AppError> {
-        let mut archive = open_tar(archive_path, cancel)?;
-        read_entry_in(&mut archive, entry_path, limit, cancel)
+        let (mut archive, failure) = open_tar(archive_path, cancel)?;
+        read_entry_in(&mut archive, &failure, entry_path, limit, cancel)
     }
 }
 
@@ -828,17 +855,19 @@ mod tests {
     }
 
     /// 走査を伴う `Result` 型の 3 操作。`exists` は `bool` なので別に見る。
+    /// 読み口は `CancelAtOffset`（`ArchiveSource` でない）なので、記録は空のものを渡す。
     type Walk =
         fn(&mut tar::Archive<TarReader<'_>>, Option<&AtomicBool>) -> Result<usize, AppError>;
     const WALKS: &[(&str, Walk)] = &[
         ("list_entries", |a, c| {
-            list_entries_in(a, c).map(|v| v.len())
+            list_entries_in(a, &SourceFailure::new(), c).map(|v| v.len())
         }),
         ("list_directory", |a, c| {
-            list_directory_in(a, Path::new(""), c).map(|v| v.len())
+            list_directory_in(a, &SourceFailure::new(), Path::new(""), c).map(|v| v.len())
         }),
         ("read_entry", |a, c| {
-            read_entry_in(a, Path::new("e7.bin"), u64::MAX, c).map(|v| v.len())
+            read_entry_in(a, &SourceFailure::new(), Path::new("e7.bin"), u64::MAX, c)
+                .map(|v| v.len())
         }),
     ];
 
@@ -876,14 +905,21 @@ mod tests {
         let in_last_body = 7 * STRIPE + 512 + 1;
         let walks: [(&str, Walk); 3] = [
             ("list_entries", |a, c| {
-                list_entries_in(a, c).map(|v| v.len())
+                list_entries_in(a, &SourceFailure::new(), c).map(|v| v.len())
             }),
             ("list_directory", |a, c| {
-                list_directory_in(a, Path::new(""), c).map(|v| v.len())
+                list_directory_in(a, &SourceFailure::new(), Path::new(""), c).map(|v| v.len())
             }),
             // 見つからない名前で末尾まで走らせる。
             ("read_entry", |a, c| {
-                read_entry_in(a, Path::new("missing.bin"), u64::MAX, c).map(|v| v.len())
+                read_entry_in(
+                    a,
+                    &SourceFailure::new(),
+                    Path::new("missing.bin"),
+                    u64::MAX,
+                    c,
+                )
+                .map(|v| v.len())
             }),
         ];
         for (label, walk) in walks {
@@ -1012,5 +1048,144 @@ mod tests {
             STRIPE_COUNT as usize
         );
         assert!(provider.exists(&archive_path, target, Some(&live)));
+    }
+
+    // ---- 読み口の記録（#2120） ----
+
+    /// 決定的な擬似乱数列（LCG）。`archive_source::tests::pseudo_random_bytes` と同じ生成式。
+    /// 圧縮が効かない本文にして、gz のバイト列が本文と同じ桁になるようにする（`len / 2` の
+    /// 位置で落とすには、読み口が複数回 `read` を呼ぶ長さが要る）。
+    fn pseudo_random_bytes(len: usize) -> Vec<u8> {
+        let mut state: u64 = 0x1234_5678_9abc_def0;
+        (0..len)
+            .map(|_| {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (state >> 56) as u8
+            })
+            .collect()
+    }
+
+    /// `raw_tar` を gz で包んだバイト列（`Script` に載せる用）。
+    fn gz_bytes(raw_tar: &[u8]) -> Vec<u8> {
+        use flate2::Compression;
+        use flate2::write::GzEncoder;
+        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(raw_tar).unwrap();
+        enc.finish().unwrap()
+    }
+
+    /// `Script` を読み口にして `open_tar_with(…, "tar.gz")` で開く。
+    fn open_scripted_tar_gz(
+        script: crate::infrastructure::local_filesystem::archive_source::testing::Script,
+    ) -> (tar::Archive<TarReader<'static>>, SourceFailure) {
+        let source = ArchiveSource::with_opener(script, std::time::Duration::ZERO, None)
+            .expect("open は成功する");
+        open_tar_with(source, "tar.gz").expect("復号器の生成は読み口に触らない")
+    }
+
+    /// **走査中に読み口が再開し切れなければ、`ArchiveError` ではなく `Io` として返る**
+    /// （#2120）。`tar` と復号器は読み口の I/O 失敗を自分のエラーで返すため、走査が読み口の
+    /// 記録を先に見ていないと環境側の失敗（NAS の瞬断）が「書庫が壊れている」に化ける。
+    /// `map_err` を `ArchiveError(e.to_string())` に戻す変異で落ちる。
+    #[test]
+    fn a_source_failure_while_walking_is_reported_as_io() {
+        use crate::infrastructure::local_filesystem::archive_source::testing::Script;
+        use windows::Win32::Foundation::ERROR_UNEXP_NET_ERR;
+
+        let bytes = gz_bytes(&make_raw_tar());
+        // 3 走査 × (初回 + MAX_RETRIES) を超えて失敗し続ける——再開しても最後には諦める。
+        type Walk = fn(&mut tar::Archive<TarReader<'_>>, &SourceFailure) -> Result<usize, AppError>;
+        let walks: [(&str, Walk); 3] = [
+            ("list_entries", |a, f| {
+                list_entries_in(a, f, None).map(|v| v.len())
+            }),
+            ("list_directory", |a, f| {
+                list_directory_in(a, f, Path::new(""), None).map(|v| v.len())
+            }),
+            ("read_entry", |a, f| {
+                read_entry_in(a, f, Path::new("hello.txt"), u64::MAX, None).map(|v| v.len())
+            }),
+        ];
+        for (label, walk) in walks {
+            let script = Script::new(bytes.clone());
+            for _ in 0..10 {
+                script.schedule_read_failure(0, ERROR_UNEXP_NET_ERR.0 as i32);
+            }
+            let (mut archive, failure) = open_scripted_tar_gz(script);
+            let err = walk(&mut archive, &failure).expect_err(&format!(
+                "{label}: 読み口が失敗し続けているのに走査できてしまった"
+            ));
+            assert!(
+                matches!(&err, AppError::Io(e) if e.raw_os_error() == Some(ERROR_UNEXP_NET_ERR.0 as i32)),
+                "{label}: Io ではなく別の分類で戻った: {err:?}"
+            );
+        }
+
+        // 本文の途中で落ちる形。位置 0 で落とすとヘッダー読みで抜けるので、本文の読み取り
+        // （`read_prefix`）が `Io` で `raw_os_error` を残すことはここでしか固定できない。
+        // なお `io_or_recorded` を外す変異はここでも捕まらない——今の復号器（flate2 等）は
+        // 読み口の `io::Error` を包まずに返し、`read_prefix` はそれを `AppError::Io` に
+        // 載せるだけなので、記録の有無で結果が変わらない。掛けてあるのは docs の規則
+        // （復号器が包み直す形式が来ても分類が崩れない）どおりにするため。
+        let (_content, bytes) = big_tar_gz();
+        let script = Script::new(bytes.clone());
+        for _ in 0..10 {
+            script.schedule_read_failure(bytes.len() as u64 / 2, ERROR_UNEXP_NET_ERR.0 as i32);
+        }
+        let (mut archive, failure) = open_scripted_tar_gz(script);
+        let err = read_entry_in(&mut archive, &failure, Path::new("big.bin"), u64::MAX, None)
+            .expect_err("read_entry(本文の途中): 読み口が失敗し続けているのに読めてしまった");
+        assert!(
+            matches!(&err, AppError::Io(e) if e.raw_os_error() == Some(ERROR_UNEXP_NET_ERR.0 as i32)),
+            "read_entry(本文の途中): Io ではなく別の分類で戻った: {err:?}"
+        );
+    }
+
+    /// 64 KiB の擬似乱数本文 1 件（`big.bin`）の tar.gz。`(本文, 書庫のバイト列)`。
+    fn big_tar_gz() -> (Vec<u8>, Vec<u8>) {
+        let content = pseudo_random_bytes(64 * 1024);
+        let mut builder = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_gnu();
+        header.set_size(content.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        builder
+            .append_data(&mut header, "big.bin", &content[..])
+            .unwrap();
+        let bytes = gz_bytes(&builder.into_inner().unwrap());
+        (content, bytes)
+    }
+
+    /// **走査中の一過性の失敗は、開き直して再開すれば普通に読める**（#2120）。
+    /// 再開せずに最初の失敗で抜ける変異、読み口を `ArchiveSource` に載せない変異で落ちる。
+    #[test]
+    fn a_transient_source_failure_is_retried_while_walking() {
+        use crate::infrastructure::local_filesystem::archive_source::testing::Script;
+        use windows::Win32::Foundation::ERROR_UNEXP_NET_ERR;
+
+        let (content, bytes) = big_tar_gz();
+
+        // 一覧: 1 件が見え、開き直しは 1 回。
+        let script = Script::new(bytes.clone());
+        script.schedule_read_failure(bytes.len() as u64 / 2, ERROR_UNEXP_NET_ERR.0 as i32);
+        let opens = script.opens.clone();
+        let (mut archive, failure) = open_scripted_tar_gz(script);
+        let entries = list_entries_in(&mut archive, &failure, None)
+            .expect("一過性の失敗は再開して一覧できるべき");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].path, "big.bin");
+        assert_eq!(opens.get(), 2, "list_entries: 初回 + 再開 1 回のはず");
+
+        // 本文: 復号結果が一致し、開き直しは 1 回。
+        let script = Script::new(bytes.clone());
+        script.schedule_read_failure(bytes.len() as u64 / 2, ERROR_UNEXP_NET_ERR.0 as i32);
+        let opens = script.opens.clone();
+        let (mut archive, failure) = open_scripted_tar_gz(script);
+        let read = read_entry_in(&mut archive, &failure, Path::new("big.bin"), u64::MAX, None)
+            .expect("一過性の失敗は再開して読めるべき");
+        assert_eq!(read, content);
+        assert_eq!(opens.get(), 2, "read_entry: 初回 + 再開 1 回のはず");
     }
 }
