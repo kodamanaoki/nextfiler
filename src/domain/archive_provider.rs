@@ -72,10 +72,12 @@ pub fn is_archive_extension(name: &str) -> bool {
 ///
 /// `cancel` は読み口（`ArchiveSource`）の再開待ちを止めるためのトークン（#2090）。provider は
 /// `ArchiveSource::open(archive_path, cancel)` へそのまま渡す。`Some` で来るのは
-/// `ArchiveFileSystem::list_directory`（`FileSystem::list_directory` の `cancel`）だけで、
-/// `FileSystem::exists` / `get_item` / `open_read` / `open_read_bounded` 経由の呼び出し
-/// （provider の `exists` / `list_directory` / `read_entry` / `read_entry_bounded`）は
-/// `FileSystem` 側にトークンの口が無いので `None` で来る。
+/// `ArchiveFileSystem::list_directory`（`FileSystem::list_directory` の `cancel`）と、
+/// `FileSystem::open_read_bounded` 経由の `read_entry_bounded` のうち呼び出し元がトークンを
+/// 持つもの——内容検索・重複検索の先頭ハッシュ——である（#2108）。`FileSystem::exists` /
+/// `get_item` / `open_read` 経由の呼び出し（provider の `exists` / `list_directory` /
+/// `read_entry`）は `FileSystem` 側にトークンの口が無く、プレビュー・ネスト進入・リンク解決の
+/// `open_read_bounded` は口はあっても出所にトークンが無いので `None` で来る。
 pub trait ArchiveProvider: Send + Sync {
     /// このプロバイダーが対応する拡張子の一覧を返す。
     ///
