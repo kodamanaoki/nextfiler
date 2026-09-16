@@ -451,7 +451,9 @@ impl SearchFileSystem {
                         if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                             return Err(AppError::OperationCancelled);
                         }
-                        self.content_matches(&item, needle)
+                        // 読み取り中に立ったキャンセルは `Err` で上がってくる（読み取り前の
+                        // 上の確認だけでは、最後の候補の読み取り中に立った分が漏れる）。
+                        self.content_matches(&item, needle, cancel)?
                     }
                     None => true,
                 };
@@ -538,39 +540,53 @@ impl SearchFileSystem {
     ///   陳腐化サイズなら読み取り途中で打ち切ってスキップ）
     /// - NUL バイトを含むバイナリ
     /// - 読み取りに失敗したファイル（アクセス拒否等）
-    fn content_matches(&self, item: &FileItem, needle_lower: &str) -> bool {
+    ///
+    /// `cancel` は読み口へ渡す（書庫の NAS 再開待ち・tar のエントリ境界で効く、#2108）。
+    /// 読み口が [`AppError::OperationCancelled`] で返したときだけは**不一致に畳まず** `Err` で
+    /// 伝える。ここで `false` にすると、`walk` はトークンを読み取りの**前**にしか見ないため、
+    /// 最後の候補の読み取り中に立ったキャンセルが `list_directory` の `Ok` に化ける
+    /// （逐次処理の境界で見る形は終端に穴が開く、#2109 と同型）。
+    fn content_matches(
+        &self,
+        item: &FileItem,
+        needle_lower: &str,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<bool, AppError> {
         if item.file_type == FileType::Directory {
-            return false;
+            return Ok(false);
         }
         // 既知サイズが上限超なら開かずにスキップ（速い経路）。
         if item.size > MAX_CONTENT_SCAN_BYTES {
-            return false;
+            return Ok(false);
         }
         // サイズが未知/陳腐化していても上限で必ず打ち切る（+1 で超過を検出）。打ち切りは
         // 読み側の `take()` ではなく `open_read_bounded()` で効かせる。アーカイブの
         // `open_read()` はエントリ全体を展開してから返すため、読み側では手遅れ（#1091）。
-        let Ok(mut reader) = self
-            .base_fs
-            .open_read_bounded(&item.path, MAX_CONTENT_SCAN_BYTES + 1)
-        else {
-            return false;
-        };
+        let mut reader =
+            match self
+                .base_fs
+                .open_read_bounded(&item.path, MAX_CONTENT_SCAN_BYTES + 1, cancel)
+            {
+                Ok(reader) => reader,
+                Err(AppError::OperationCancelled) => return Err(AppError::OperationCancelled),
+                Err(_) => return Ok(false),
+            };
         let mut buf = Vec::new();
         if reader.read_to_end(&mut buf).is_err() {
-            return false;
+            return Ok(false);
         }
         // 実サイズが上限超だった（陳腐化した size でここまで来た）ならスキップ。
         if buf.len() as u64 > MAX_CONTENT_SCAN_BYTES {
-            return false;
+            return Ok(false);
         }
         // NUL を含むならバイナリとみなしスキップ。
         if buf.contains(&0) {
-            return false;
+            return Ok(false);
         }
         // 大文字小文字を無視した literal 部分一致。非 UTF-8 は lossy 復号で近似する。
-        String::from_utf8_lossy(&buf)
+        Ok(String::from_utf8_lossy(&buf)
             .to_lowercase()
-            .contains(needle_lower)
+            .contains(needle_lower))
     }
 
     /// この検索結果ロケーション自身（`search://{base}?…`）＝ペインが表示している一覧の場所。
@@ -688,8 +704,9 @@ impl FileSystem for SearchFileSystem {
         &self,
         path: &Path,
         limit: u64,
+        cancel: Option<&AtomicBool>,
     ) -> Result<Box<dyn std::io::Read + Send>, AppError> {
-        self.base_fs.open_read_bounded(path, limit)
+        self.base_fs.open_read_bounded(path, limit, cancel)
     }
 
     /// 同一性判定でも基底 FS で答える（#1763）。
@@ -1709,7 +1726,10 @@ mod tests {
             SearchQuery::parse_omnibar_text("content:needle"),
         );
 
-        assert!(fs.content_matches(&item, "needle"));
+        assert!(
+            fs.content_matches(&item, "needle", None)
+                .expect("content_matches failed")
+        );
         assert!(
             base.get_calls().iter().any(|c| matches!(
                 c,
@@ -1728,6 +1748,153 @@ mod tests {
         );
     }
 
+    /// `walk` から呼ばれる `content_matches` にも `cancel` が入口まで届く（#2108）。
+    /// `list_directory()`（`walk` を通る本番経路）から駆動し、`content_matches` 単体呼び出しの
+    /// 場合（`content_search_reads_through_bounded_entry_point`）と別に固定する。
+    #[test]
+    fn content_search_hands_the_cancel_token_to_the_bounded_read() {
+        let base = Arc::new(MockFileSystem::new(vec!["/base/a.txt"]));
+        base.set_read_data(PathBuf::from("/base/a.txt"), b"needle here".to_vec());
+        base.set_directory_listing(
+            PathBuf::from("/base"),
+            vec![FileItem::new(
+                "a.txt".to_string(),
+                PathBuf::from("/base/a.txt"),
+                FileType::File,
+                11,
+                None,
+                0,
+            )],
+        );
+
+        let fs = SearchFileSystem::new(
+            base.clone(),
+            VirtualPath::Physical(PathBuf::from("/base")),
+            SearchQuery::parse_omnibar_text("content:needle"),
+        );
+
+        let mut sink = VecSink::default();
+        let cancel = AtomicBool::new(false);
+        fs.list_directory(&search_url(), &mut sink, Some(&cancel))
+            .expect("list_directory failed");
+
+        assert_eq!(
+            *base.open_read_bounded_cancel_supplied.lock().unwrap(),
+            vec![true],
+            "walk() は content_matches() へキャンセルトークンを渡すべき"
+        );
+    }
+
+    /// **読み取り中**に立ったキャンセルも `list_directory` を `OperationCancelled` で終える
+    /// （#2108）。`walk` はトークンを読み取りの前にしか見ないので、最後の候補の読み取り中に
+    /// 立った分は読み口の `Err(OperationCancelled)` を伝播する以外に拾えない。
+    /// `content_matches` が読み取り失敗を一律「不一致」に畳むと、ここは `Ok` で抜けて
+    /// キャンセルが完了通知にならない。
+    #[test]
+    fn a_cancellation_raised_inside_the_bounded_read_ends_the_listing_as_cancelled() {
+        /// 読み口の中でトークンを立て、書庫の合流点（`ArchiveFileSystem::open_read_bounded`）と
+        /// 同じく `OperationCancelled` で返す基底 FS。一覧は `MockFileSystem` に委譲する。
+        struct CancelInsideReadFs(Arc<MockFileSystem>);
+
+        impl FileSystem for CancelInsideReadFs {
+            fn list_directory(
+                &self,
+                path: &Path,
+                sink: &mut dyn ListingSink,
+                cancel: Option<&AtomicBool>,
+            ) -> Result<(), AppError> {
+                self.0.list_directory(path, sink, cancel)
+            }
+            fn exists(&self, path: &Path) -> bool {
+                self.0.exists(path)
+            }
+            fn list_drives(&self) -> Result<Vec<String>, AppError> {
+                self.0.list_drives()
+            }
+            fn get_item(&self, path: &Path) -> Result<FileItem, AppError> {
+                self.0.get_item(path)
+            }
+            fn open_read_bounded(
+                &self,
+                _: &Path,
+                _: u64,
+                cancel: Option<&AtomicBool>,
+            ) -> Result<Box<dyn std::io::Read + Send>, AppError> {
+                cancel
+                    .expect("walk は読み口へトークンを渡すはず")
+                    .store(true, Ordering::Relaxed);
+                Err(AppError::OperationCancelled)
+            }
+        }
+
+        let inner = Arc::new(MockFileSystem::new(vec!["/base/a.txt"]));
+        inner.set_directory_listing(
+            PathBuf::from("/base"),
+            vec![FileItem::new(
+                "a.txt".to_string(),
+                PathBuf::from("/base/a.txt"),
+                FileType::File,
+                11,
+                None,
+                0,
+            )],
+        );
+        let fs = SearchFileSystem::new(
+            Arc::new(CancelInsideReadFs(inner)),
+            VirtualPath::Physical(PathBuf::from("/base")),
+            SearchQuery::parse_omnibar_text("content:needle"),
+        );
+
+        let mut sink = VecSink::default();
+        let cancel = AtomicBool::new(false);
+        let result = fs.list_directory(&search_url(), &mut sink, Some(&cancel));
+        assert!(
+            matches!(result, Err(AppError::OperationCancelled)),
+            "読み取り中のキャンセルは OperationCancelled で終わるべき: {result:?}"
+        );
+    }
+
+    /// キャンセル以外の読み取り失敗（アクセス拒否等）は従来どおり「不一致」で、走査は続く
+    /// （#2108 で `OperationCancelled` だけを伝播に変えた際の過剰変換を防ぐ）。
+    #[test]
+    fn a_plain_read_failure_is_still_a_mismatch_not_an_error() {
+        let base = Arc::new(MockFileSystem::new(vec!["/base/a.txt", "/base/b.txt"]));
+        // a.txt は read_data 未設定＝open_read が失敗する。b.txt は一致する。
+        base.set_read_data(PathBuf::from("/base/b.txt"), b"needle".to_vec());
+        base.set_directory_listing(
+            PathBuf::from("/base"),
+            vec![
+                FileItem::new(
+                    "a.txt".to_string(),
+                    PathBuf::from("/base/a.txt"),
+                    FileType::File,
+                    6,
+                    None,
+                    0,
+                ),
+                FileItem::new(
+                    "b.txt".to_string(),
+                    PathBuf::from("/base/b.txt"),
+                    FileType::File,
+                    6,
+                    None,
+                    0,
+                ),
+            ],
+        );
+        let fs = SearchFileSystem::new(
+            base,
+            VirtualPath::Physical(PathBuf::from("/base")),
+            SearchQuery::parse_omnibar_text("content:needle"),
+        );
+
+        let mut sink = VecSink::default();
+        fs.list_directory(&search_url(), &mut sink, Some(&AtomicBool::new(false)))
+            .expect("読めないファイルが 1 件あっても走査は失敗しない");
+        let names: Vec<&str> = sink.items.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(names, vec!["b.txt"]);
+    }
+
     /// `SearchFileSystem` は `open_read_bounded()` を委譲先へ**転送**する（#1091）。
     ///
     /// 既定実装（`open_read()` + `take()`）にしてしまうと、委譲先（アーカイブ）の bounded
@@ -1742,7 +1909,8 @@ mod tests {
             SearchQuery::new(""),
         );
 
-        fs.open_read_bounded(Path::new("/base/a.txt"), 3)
+        let token = AtomicBool::new(false);
+        fs.open_read_bounded(Path::new("/base/a.txt"), 3, Some(&token))
             .expect("bounded read failed");
 
         assert!(
@@ -1751,6 +1919,11 @@ mod tests {
                 .any(|c| matches!(c, CallLog::OpenReadBounded(_, 3))),
             "委譲先の open_read_bounded() を呼ぶべき: {:?}",
             base.get_calls()
+        );
+        assert_eq!(
+            *base.open_read_bounded_cancel_supplied.lock().unwrap(),
+            vec![true],
+            "委譲先へキャンセルトークンも転送すべき"
         );
     }
 

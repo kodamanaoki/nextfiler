@@ -45,6 +45,10 @@ pub struct MockFileSystem {
     /// 呼び出し側の責任で、**届いた後にどう効かせるかは各 FS の契約**だから
     /// （`local_filesystem::query` は列挙ループの中で見ている）。
     pub list_cancel_supplied: Arc<Mutex<Vec<bool>>>,
+    /// `open_read_bounded` が中断トークンを渡されたか（呼び出しごとに 1 要素、#2108）。
+    ///
+    /// 渡されたかだけを記録して、モック側では見ない。
+    pub open_read_bounded_cancel_supplied: Arc<Mutex<Vec<bool>>>,
     /// Pre-populated byte data served by `open_read()`.
     pub read_data: Arc<Mutex<HashMap<PathBuf, Vec<u8>>>>,
     /// `open_read_bounded()` が [`AppError::ArchiveEntryTooLarge`] を返すパス（#1094）。
@@ -332,6 +336,7 @@ impl MockFileSystem {
             errors: Arc::new(Mutex::new(HashMap::new())),
             get_item_errors: Arc::new(Mutex::new(HashMap::new())),
             list_cancel_supplied: Arc::new(Mutex::new(Vec::new())),
+            open_read_bounded_cancel_supplied: Arc::new(Mutex::new(Vec::new())),
             read_data: Arc::new(Mutex::new(HashMap::new())),
             bounded_too_large: Arc::new(Mutex::new(Vec::new())),
             open_read_unsupported: Arc::new(Mutex::new(Vec::new())),
@@ -743,11 +748,16 @@ impl FileSystem for MockFileSystem {
         &self,
         path: &Path,
         limit: u64,
+        cancel: Option<&AtomicBool>,
     ) -> Result<Box<dyn std::io::Read + Send>, AppError> {
         self.calls
             .lock()
             .unwrap()
             .push(CallLog::OpenReadBounded(path.to_path_buf(), limit));
+        self.open_read_bounded_cancel_supplied
+            .lock()
+            .unwrap()
+            .push(cancel.is_some());
 
         if self
             .bounded_too_large
@@ -1559,8 +1569,9 @@ impl FileSystem for MockReadOnlyFs {
         &self,
         path: &Path,
         limit: u64,
+        cancel: Option<&AtomicBool>,
     ) -> Result<Box<dyn std::io::Read + Send>, AppError> {
-        self.0.open_read_bounded(path, limit)
+        self.0.open_read_bounded(path, limit, cancel)
     }
 
     fn as_writable(&self) -> Option<&dyn WritableFileSystem> {

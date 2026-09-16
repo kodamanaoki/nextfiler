@@ -432,9 +432,10 @@ impl FileSystem for TagAggregateFileSystem {
         &self,
         path: &Path,
         limit: u64,
+        cancel: Option<&AtomicBool>,
     ) -> Result<Box<dyn std::io::Read + Send>, AppError> {
         let (fs, target) = self.delegate(path)?;
-        fs.open_read_bounded(&target, limit)
+        fs.open_read_bounded(&target, limit, cancel)
     }
 }
 
@@ -723,6 +724,33 @@ mod tests {
         // クラウドの行は **FS 境界形**（末尾 id）で届く。ロケーションのまま渡すと 404 になる。
         assert!(collect_directory(&fs, Path::new("gdrive://abc123")).is_ok());
         assert_eq!(cloud.listed(), vec!["abc123".to_string()]);
+    }
+
+    /// `open_read_bounded` は中断トークンも委譲先の FS へそのまま転送する（#2108）。
+    /// `StubFs` は `open_read_bounded` を持たない（実体読み取りを試さない最小 FS）ため、
+    /// 転送を測れる [`MockFileSystem`] を使う。
+    #[test]
+    fn bounded_read_forwards_the_cancel_token() {
+        use crate::tests::mocks::file_system_mock::MockFileSystem;
+
+        let local = Arc::new(MockFileSystem::new(vec![r"C:\work\a.txt"]));
+        local.set_read_data(PathBuf::from(r"C:\work\a.txt"), b"data".to_vec());
+        let (store, tag) = store_with(&[]);
+        let fs = TagAggregateFileSystem::new(
+            store,
+            tag,
+            Arc::new(StubResolver::default().with("file://", local.clone())),
+        );
+
+        let token = AtomicBool::new(false);
+        fs.open_read_bounded(Path::new(r"C:\work\a.txt"), 10, Some(&token))
+            .expect("bounded read failed");
+
+        assert_eq!(
+            *local.open_read_bounded_cancel_supplied.lock().unwrap(),
+            vec![true],
+            "委譲先へキャンセルトークンも転送すべき"
+        );
     }
 
     /// **別のタグの集約ロケーションには応えない。** 接頭辞一致で引き受けると、開いているのと
