@@ -731,6 +731,8 @@ pub enum ModalDialogKind {
         path: std::path::PathBuf,
         current_name: String,
         fs: std::sync::Arc<dyn crate::domain::FileSystem>,
+        /// 改名追従（#1319）の出所キー。投函時に確定させて連れていく（#2069 / #2114）。
+        old_key: Option<String>,
     },
     /// 一括リネーム（#935 / 親 #43, ダイアログの投函は #1942）。
     ///
@@ -738,6 +740,9 @@ pub enum ModalDialogKind {
     BatchRename {
         items: Vec<(std::path::PathBuf, String)>,
         active_fs: std::sync::Arc<dyn crate::domain::FileSystem>,
+        /// 出所の FS 境界パス → その項目の同一性キー。投函時に確定させて連れていく
+        /// （#2069 / #2114）。
+        tag_keys: std::collections::HashMap<std::path::PathBuf, String>,
     },
     /// 削除の確認（#862 / #1484, ダイアログの投函は #1942）。
     ///
