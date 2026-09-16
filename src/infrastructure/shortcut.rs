@@ -172,7 +172,8 @@ fn read_link_bytes(fs: &dyn FileSystem, link_path: &Path) -> Option<Vec<u8>> {
         }
     }
     // 上限 + 1 バイトまで読み、読めてしまったら超過と判定する。
-    let mut reader = match fs.open_read_bounded(link_path, MAX_REMOTE_LINK_BYTES + 1) {
+    // トークンは `ShortcutResolver::resolve_remote` に口が無いので `None`（#2108）。
+    let mut reader = match fs.open_read_bounded(link_path, MAX_REMOTE_LINK_BYTES + 1, None) {
         Ok(reader) => reader,
         Err(error) => {
             log::debug!(
@@ -419,8 +420,9 @@ mod tests {
             &self,
             path: &Path,
             limit: u64,
+            cancel: Option<&std::sync::atomic::AtomicBool>,
         ) -> Result<Box<dyn std::io::Read + Send>, AppError> {
-            self.0.open_read_bounded(path, limit)
+            self.0.open_read_bounded(path, limit, cancel)
         }
     }
 

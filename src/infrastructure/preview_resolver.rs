@@ -226,9 +226,10 @@ fn meta(request: &PreviewRequest, reason: MetaReason) -> PreviewResult {
 /// （zip の嘘ヘッダー・`.gz` の ISIZE の剰余）には効かない。
 fn read_bounded(request: &PreviewRequest, limit: usize) -> Result<(Vec<u8>, bool), AppError> {
     // limit + 1 まで読み、超過を検出する。
+    // プレビューは世代識別子で破棄するだけでトークンを持たない（#2108）。
     let mut reader = request
         .fs
-        .open_read_bounded(&request.path, limit as u64 + 1)?;
+        .open_read_bounded(&request.path, limit as u64 + 1, None)?;
     let mut buf = Vec::new();
     reader.read_to_end(&mut buf).map_err(AppError::Io)?;
     let more = buf.len() > limit;

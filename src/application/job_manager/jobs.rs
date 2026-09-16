@@ -3825,6 +3825,8 @@ impl DuplicateScanJob {
     /// 「先頭だけ読めない」形式（RAR。#1094）は [`AppError::ArchiveEntryTooLarge`] のまま
     /// 呼び出し側へ返す。**読み取り失敗と混ぜてはいけない**——読めているものを「読み取れません
     /// でした」と数えることになる。扱いは [`hash_heads`](Self::hash_heads) が決める。
+    ///
+    /// トークンも入口へ渡す——書庫の読み口が止められる（#2108）。
     fn hash_file(
         &self,
         path: &Path,
@@ -3833,7 +3835,9 @@ impl DuplicateScanJob {
         progress: &dyn Fn(u64),
     ) -> Result<HashOutcome, AppError> {
         let mut reader = match limit {
-            Some(l) => self.fs.open_read_bounded(path, l)?,
+            Some(l) => self
+                .fs
+                .open_read_bounded(path, l, Some(ctx.cancellation_token))?,
             None => self.fs.open_read(path)?,
         };
         hash_stream(

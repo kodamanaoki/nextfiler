@@ -845,10 +845,16 @@ pub trait FileSystem: Send + Sync {
     /// **このメソッドを上書きすること**。他 FS へ `open_read` を委譲する FS
     /// （[`SearchFileSystem`](crate::infrastructure::search_filesystem::SearchFileSystem)）も、
     /// 委譲先の上書きを殺さないよう同じく転送すること。
+    ///
+    /// `cancel` は読み口が止められる FS（書庫: NAS の一過性エラーからの再開待ち・tar 系の
+    /// エントリ境界）へ届ける（#2108）。既定実装は見ない——遅延ストリームを返す FS は途中で
+    /// drop すれば止まる。呼び出し側は持っているトークンを必ず渡し、無い経路（UI スレッドの
+    /// ネスト進入・プレビュー・リンク解決）だけ `None`。
     fn open_read_bounded(
         &self,
         path: &Path,
         limit: u64,
+        _cancel: Option<&AtomicBool>,
     ) -> Result<Box<dyn std::io::Read + Send>, AppError> {
         Ok(Box::new(std::io::Read::take(self.open_read(path)?, limit)))
     }

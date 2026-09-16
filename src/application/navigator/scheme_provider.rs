@@ -508,7 +508,8 @@ impl ArchiveSchemeProvider {
                 // エントリ全体を `Vec<u8>` へ展開してから `Cursor` を返すため、戻ってきた
                 // 時点で全量がメモリに載っている。`open_read_bounded()` は
                 // `read_entry_bounded()` へ委譲され、展開量そのものを抑える（#1091）。
-                let mut reader = match parent_fs.open_read_bounded(internal_path, limit + 1) {
+                // UI スレッドの `router.resolve` 内でトークンは無い（#2108）。
+                let mut reader = match parent_fs.open_read_bounded(internal_path, limit + 1, None) {
                     Ok(reader) => reader,
                     // 逐次読みできない形式（RAR）は、先頭だけを取り出せないので provider が
                     // 申告サイズで先に超過を弾く。下の `written > limit` には到達しないため、
@@ -1404,6 +1405,7 @@ mod tests {
                 &self,
                 path: &Path,
                 _: u64,
+                _: Option<&std::sync::atomic::AtomicBool>,
             ) -> Result<Box<dyn Read + Send>, AppError> {
                 Err(AppError::ArchiveEntryTooLarge(path.display().to_string()))
             }

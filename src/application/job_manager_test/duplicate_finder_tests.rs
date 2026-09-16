@@ -131,6 +131,34 @@ fn identical_files_are_grouped_and_others_are_not() {
     assert_eq!(scan.groups[0].size, "same content".len() as u64);
 }
 
+/// 先頭ハッシュ（bounded 読み取り）の入口へキャンセルトークンが渡る（#2108）。
+///
+/// 書庫の読み口（NAS の再開待ち・tar のエントリ境界）はトークンが届いて初めて止められる。
+/// `hash_file` が `open_read_bounded` を `None` で呼ぶ変異はここで検出する。
+#[test]
+fn head_hash_hands_the_cancel_token_to_the_bounded_read() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let items = vec![
+        place(&fs, "a.txt", b"same content"),
+        place(&fs, "b.txt", b"same content"),
+    ];
+    fs.set_directory_listing(PathBuf::from(ROOT), items);
+
+    let collected = Arc::new(Mutex::new(DuplicateScan::default()));
+    let job = scan_job(&fs, &collected);
+    assert!(run(&job, &AtomicBool::new(false)).0.is_ok());
+
+    let supplied = fs.open_read_bounded_cancel_supplied.lock().unwrap();
+    assert!(
+        !supplied.is_empty(),
+        "先頭ハッシュは bounded 読み取りを使うはず"
+    );
+    assert!(
+        supplied.iter().all(|&v| v),
+        "bounded 読み取りの全呼び出しにキャンセルトークンを渡すべき: {supplied:?}"
+    );
+}
+
 /// **サイズが同じでも内容が違えば重複ではない**（受け入れ基準 2）。
 ///
 /// 違いを先頭ブロックより**後ろ**に置く。先頭だけを見て判定していればここで落ちる

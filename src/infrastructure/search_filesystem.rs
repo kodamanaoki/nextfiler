@@ -451,7 +451,7 @@ impl SearchFileSystem {
                         if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                             return Err(AppError::OperationCancelled);
                         }
-                        self.content_matches(&item, needle)
+                        self.content_matches(&item, needle, cancel)
                     }
                     None => true,
                 };
@@ -538,7 +538,14 @@ impl SearchFileSystem {
     ///   陳腐化サイズなら読み取り途中で打ち切ってスキップ）
     /// - NUL バイトを含むバイナリ
     /// - 読み取りに失敗したファイル（アクセス拒否等）
-    fn content_matches(&self, item: &FileItem, needle_lower: &str) -> bool {
+    ///
+    /// `cancel` は読み口へ渡す（書庫の NAS 再開待ち・tar のエントリ境界で効く、#2108）。
+    fn content_matches(
+        &self,
+        item: &FileItem,
+        needle_lower: &str,
+        cancel: Option<&AtomicBool>,
+    ) -> bool {
         if item.file_type == FileType::Directory {
             return false;
         }
@@ -549,9 +556,9 @@ impl SearchFileSystem {
         // サイズが未知/陳腐化していても上限で必ず打ち切る（+1 で超過を検出）。打ち切りは
         // 読み側の `take()` ではなく `open_read_bounded()` で効かせる。アーカイブの
         // `open_read()` はエントリ全体を展開してから返すため、読み側では手遅れ（#1091）。
-        let Ok(mut reader) = self
-            .base_fs
-            .open_read_bounded(&item.path, MAX_CONTENT_SCAN_BYTES + 1)
+        let Ok(mut reader) =
+            self.base_fs
+                .open_read_bounded(&item.path, MAX_CONTENT_SCAN_BYTES + 1, cancel)
         else {
             return false;
         };
@@ -688,8 +695,9 @@ impl FileSystem for SearchFileSystem {
         &self,
         path: &Path,
         limit: u64,
+        cancel: Option<&AtomicBool>,
     ) -> Result<Box<dyn std::io::Read + Send>, AppError> {
-        self.base_fs.open_read_bounded(path, limit)
+        self.base_fs.open_read_bounded(path, limit, cancel)
     }
 
     /// 同一性判定でも基底 FS で答える（#1763）。
@@ -1709,7 +1717,7 @@ mod tests {
             SearchQuery::parse_omnibar_text("content:needle"),
         );
 
-        assert!(fs.content_matches(&item, "needle"));
+        assert!(fs.content_matches(&item, "needle", None));
         assert!(
             base.get_calls().iter().any(|c| matches!(
                 c,
@@ -1728,6 +1736,43 @@ mod tests {
         );
     }
 
+    /// `walk` から呼ばれる `content_matches` にも `cancel` が入口まで届く（#2108）。
+    /// `list_directory()`（`walk` を通る本番経路）から駆動し、`content_matches` 単体呼び出しの
+    /// 場合（`content_search_reads_through_bounded_entry_point`）と別に固定する。
+    #[test]
+    fn content_search_hands_the_cancel_token_to_the_bounded_read() {
+        let base = Arc::new(MockFileSystem::new(vec!["/base/a.txt"]));
+        base.set_read_data(PathBuf::from("/base/a.txt"), b"needle here".to_vec());
+        base.set_directory_listing(
+            PathBuf::from("/base"),
+            vec![FileItem::new(
+                "a.txt".to_string(),
+                PathBuf::from("/base/a.txt"),
+                FileType::File,
+                11,
+                None,
+                0,
+            )],
+        );
+
+        let fs = SearchFileSystem::new(
+            base.clone(),
+            VirtualPath::Physical(PathBuf::from("/base")),
+            SearchQuery::parse_omnibar_text("content:needle"),
+        );
+
+        let mut sink = VecSink::default();
+        let cancel = AtomicBool::new(false);
+        fs.list_directory(&search_url(), &mut sink, Some(&cancel))
+            .expect("list_directory failed");
+
+        assert_eq!(
+            *base.open_read_bounded_cancel_supplied.lock().unwrap(),
+            vec![true],
+            "walk() は content_matches() へキャンセルトークンを渡すべき"
+        );
+    }
+
     /// `SearchFileSystem` は `open_read_bounded()` を委譲先へ**転送**する（#1091）。
     ///
     /// 既定実装（`open_read()` + `take()`）にしてしまうと、委譲先（アーカイブ）の bounded
@@ -1742,7 +1787,8 @@ mod tests {
             SearchQuery::new(""),
         );
 
-        fs.open_read_bounded(Path::new("/base/a.txt"), 3)
+        let token = AtomicBool::new(false);
+        fs.open_read_bounded(Path::new("/base/a.txt"), 3, Some(&token))
             .expect("bounded read failed");
 
         assert!(
@@ -1751,6 +1797,11 @@ mod tests {
                 .any(|c| matches!(c, CallLog::OpenReadBounded(_, 3))),
             "委譲先の open_read_bounded() を呼ぶべき: {:?}",
             base.get_calls()
+        );
+        assert_eq!(
+            *base.open_read_bounded_cancel_supplied.lock().unwrap(),
+            vec![true],
+            "委譲先へキャンセルトークンも転送すべき"
         );
     }
 

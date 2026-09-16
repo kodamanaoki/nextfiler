@@ -145,7 +145,7 @@ impl FileSystem for ArchiveFileSystem {
 
     /// `path` に対応するエントリが存在するか返す。判定は `ArchiveProvider` に委譲する。
     fn exists(&self, path: &Path) -> bool {
-        // `FileSystem::exists` にトークンの口が無いので `None`（`open_read(_bounded)` の doc を参照）。
+        // `FileSystem::exists` にトークンの口が無いので `None`（`open_read` の doc を参照）。
         self.provider.exists(&self.archive_path, path, None)
     }
 
@@ -227,8 +227,8 @@ impl FileSystem for ArchiveFileSystem {
     /// ネストしたアーカイブを開く際、ルーターがこの経路で内側アーカイブのバイトを
     /// 取得して一時ファイルへ展開する。`ArchiveProvider::read_entry` に委譲する。
     ///
-    /// `FileSystem::open_read` にトークンの口が無いので `None` を渡す。届けるなら
-    /// `FileSystem` 側の trait 変更が要る（#2090 で範囲外とした）。
+    /// `FileSystem::open_read` にトークンの口が無いので `None`（#2108 でも `open_read` 側は
+    /// 据え置き。bounded 側だけ通した）。
     fn open_read(&self, path: &Path) -> Result<Box<dyn std::io::Read + Send>, AppError> {
         let bytes = self.provider.read_entry(&self.archive_path, path, None)?;
         Ok(Box::new(std::io::Cursor::new(bytes)))
@@ -241,16 +241,24 @@ impl FileSystem for ArchiveFileSystem {
     /// 返すため、読み側で打ち切っても戻ってきた時点で全量がメモリに載っている。
     /// [`ArchiveProvider::read_entry_bounded`] へ委譲して**展開量そのもの**を抑える。
     ///
-    /// `FileSystem::open_read_bounded` にトークンの口が無いので `None`。届けるなら
-    /// `FileSystem` 側の trait 変更が要る（#2090 で範囲外とした）。
+    /// `cancel` は `read_entry_bounded` へ渡す。provider の失敗はキャンセル済みなら
+    /// `OperationCancelled` へ畳む（`list_directory` と同じ規則、#2090 / #2108）。
     fn open_read_bounded(
         &self,
         path: &Path,
         limit: u64,
+        cancel: Option<&AtomicBool>,
     ) -> Result<Box<dyn std::io::Read + Send>, AppError> {
-        let bytes = self
+        let bytes = match self
             .provider
-            .read_entry_bounded(&self.archive_path, path, limit, None)?;
+            .read_entry_bounded(&self.archive_path, path, limit, cancel)
+        {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                check_cancellation(cancel)?;
+                return Err(e);
+            }
+        };
         Ok(Box::new(std::io::Cursor::new(bytes)))
     }
 
@@ -531,7 +539,7 @@ mod tests {
         let fs = ArchiveFileSystem::new(PathBuf::from("bomb.zip"), provider.clone());
 
         let mut buf = Vec::new();
-        fs.open_read_bounded(Path::new("huge.txt"), 16)
+        fs.open_read_bounded(Path::new("huge.txt"), 16, None)
             .expect("bounded read failed")
             .read_to_end(&mut buf)
             .expect("read failed");
@@ -552,7 +560,8 @@ mod tests {
 
         // read_entry() は Ok(vec![]) を返すので、フォールバックしていれば成功してしまう。
         assert!(
-            fs.open_read_bounded(Path::new("any.txt"), 16).is_err(),
+            fs.open_read_bounded(Path::new("any.txt"), 16, None)
+                .is_err(),
             "既定実装は read_entry() へフォールバックしてはならない"
         );
     }
@@ -680,6 +689,143 @@ mod tests {
         let not_cancelled = AtomicBool::new(false);
         let mut sink = VecSink::default();
         let result = fs.list_directory(Path::new(""), &mut sink, Some(&not_cancelled));
+        assert!(
+            matches!(result, Err(AppError::Io(_))),
+            "キャンセルされていない失敗は Io のはず: {result:?}"
+        );
+    }
+
+    /// `ArchiveFileSystem::open_read_bounded` に渡した `cancel` が、
+    /// `ArchiveProvider::read_entry_bounded` へそのまま届くことを検証する（#2108）。
+    #[test]
+    fn bounded_read_hands_the_cancel_token_to_the_provider() {
+        use std::sync::Mutex;
+
+        struct SpyProvider {
+            seen_token: Mutex<Option<usize>>,
+        }
+
+        impl ArchiveProvider for SpyProvider {
+            fn supported_extensions(&self) -> &[&str] {
+                &["zip"]
+            }
+            fn list_entries(
+                &self,
+                _: &Path,
+                _: Option<&AtomicBool>,
+            ) -> Result<Vec<crate::domain::ArchiveEntry>, AppError> {
+                Ok(vec![])
+            }
+            fn list_directory(
+                &self,
+                _: &Path,
+                _: &Path,
+                _: Option<&AtomicBool>,
+            ) -> Result<Vec<crate::domain::ArchiveEntry>, AppError> {
+                Ok(vec![])
+            }
+            fn exists(&self, _: &Path, _: &Path, _: Option<&AtomicBool>) -> bool {
+                true
+            }
+            fn read_entry(
+                &self,
+                _: &Path,
+                _: &Path,
+                _: Option<&AtomicBool>,
+            ) -> Result<Vec<u8>, AppError> {
+                panic!(
+                    "read_entry() はエントリ全体を展開するので bounded 経路から呼んではならない"
+                );
+            }
+            fn read_entry_bounded(
+                &self,
+                _: &Path,
+                _: &Path,
+                limit: u64,
+                cancel: Option<&AtomicBool>,
+            ) -> Result<Vec<u8>, AppError> {
+                *self.seen_token.lock().unwrap() = cancel.map(|c| c as *const AtomicBool as usize);
+                Ok(vec![b'a'; limit as usize])
+            }
+        }
+
+        let provider = Arc::new(SpyProvider {
+            seen_token: Mutex::new(None),
+        });
+        let fs = ArchiveFileSystem::new(PathBuf::from("test.zip"), provider.clone());
+
+        let token = AtomicBool::new(false);
+        fs.open_read_bounded(Path::new("a.txt"), 16, Some(&token))
+            .expect("bounded read failed");
+
+        let expected = &token as *const AtomicBool as usize;
+        assert_eq!(*provider.seen_token.lock().unwrap(), Some(expected));
+    }
+
+    /// `open_read_bounded` の provider 失敗も、`list_directory` と同じ規則で
+    /// **キャンセル済みなら** `OperationCancelled` へ畳む（#2108）。
+    #[test]
+    fn a_bounded_read_failure_after_cancellation_is_reported_as_cancelled() {
+        struct AlwaysFailingProvider;
+
+        impl ArchiveProvider for AlwaysFailingProvider {
+            fn supported_extensions(&self) -> &[&str] {
+                &["zip"]
+            }
+            fn list_entries(
+                &self,
+                _: &Path,
+                _: Option<&AtomicBool>,
+            ) -> Result<Vec<crate::domain::ArchiveEntry>, AppError> {
+                Ok(vec![])
+            }
+            fn list_directory(
+                &self,
+                _: &Path,
+                _: &Path,
+                _: Option<&AtomicBool>,
+            ) -> Result<Vec<crate::domain::ArchiveEntry>, AppError> {
+                Ok(vec![])
+            }
+            fn exists(&self, _: &Path, _: &Path, _: Option<&AtomicBool>) -> bool {
+                true
+            }
+            fn read_entry(
+                &self,
+                _: &Path,
+                _: &Path,
+                _: Option<&AtomicBool>,
+            ) -> Result<Vec<u8>, AppError> {
+                Ok(vec![])
+            }
+            fn read_entry_bounded(
+                &self,
+                _: &Path,
+                _: &Path,
+                _: u64,
+                _: Option<&AtomicBool>,
+            ) -> Result<Vec<u8>, AppError> {
+                Err(AppError::Io(std::io::Error::from_raw_os_error(59)))
+            }
+        }
+
+        let fs = ArchiveFileSystem::new(PathBuf::from("test.zip"), Arc::new(AlwaysFailingProvider));
+
+        // (a) キャンセル済みなら OperationCancelled へ変換される。
+        let cancelled = AtomicBool::new(true);
+        let result = fs
+            .open_read_bounded(Path::new("a.txt"), 16, Some(&cancelled))
+            .map(|_| ());
+        assert!(
+            matches!(result, Err(AppError::OperationCancelled)),
+            "キャンセル後の失敗は OperationCancelled のはず: {result:?}"
+        );
+
+        // (b) キャンセルされていなければ、元の Io のまま出る（OperationCancelled に化けない）。
+        let not_cancelled = AtomicBool::new(false);
+        let result = fs
+            .open_read_bounded(Path::new("a.txt"), 16, Some(&not_cancelled))
+            .map(|_| ());
         assert!(
             matches!(result, Err(AppError::Io(_))),
             "キャンセルされていない失敗は Io のはず: {result:?}"
