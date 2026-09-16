@@ -500,6 +500,7 @@ FS はサポートする能力だけを実装し、`FileSystem` 側のアクセ�
 | `link.rs`                | リンク作成（ハードリンク / シンボリックリンク / ジャンクション。ジャンクションは `REPARSE_DATA_BUFFER` を手組みして `FSCTL_SET_REPARSE_POINT`。#1342） |
 | `transfer.rs`            | ファイルのコピー・移動操作（`IFileOperation`） |
 | `archive.rs`             | アーカイブ関連操作（`CompressibleFileSystem` の実装） |
+| `archive_source.rs`      | 書庫ファイルの読み口 `ArchiveSource`（#2074）。NAS の一過性ネットワークエラーを開き直して再開し、失敗の出所を `SourceFailure` に記録する。閲覧側の全 `*_provider.rs` と `archive.rs` が共有: [`development/archive_providers.md`](development/archive_providers.md#書庫ファイルの読み口archivesource) |
 | `shell_action.rs`        | シェルのアクション実行（`ShellActionFileSystem` の実装。開く/編集/プロパティ/ごみ箱の復元・恒久削除） |
 | `progress_sink.rs`       | `IFileOperationProgressSink` による進捗・実宛先の捕捉 |
 | `validation.rs`          | ファイル名バリデーション（予約語チェック等） |

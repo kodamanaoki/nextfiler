@@ -27,6 +27,9 @@ Infrastructure
   CabArchiveProvider               src/infrastructure/cab_provider.rs
   IsoArchiveProvider               src/infrastructure/iso_provider.rs
   LzhArchiveProvider               src/infrastructure/lzh_provider.rs
+  ArchiveSource                    src/infrastructure/local_filesystem/archive_source.rs
+    └── 書庫ファイルの読み口（Read + Seek）。全プロバイダーと作成・展開側
+        （local_filesystem/archive.rs）が共有する。後述「書庫ファイルの読み口」。
 
 Application
   FileSystemRouter                 src/application/navigator/filesystem_router.rs
@@ -83,6 +86,87 @@ Application
 戻り長がそのまま全量なので、読み直しはしない）。`open_read()` を使うと `read_entry()` が
 エントリ全体を `Vec<u8>` へ展開してから返すため、呼び出し側で切り詰めても手遅れになる。
 書き出し側（`spill_to_temp`）でも同じ上限を独立に効かせ、一時ディスクの消費も抑える。
+
+### 書庫ファイルの読み口（ArchiveSource）
+
+**書庫ファイルは `std::fs::File` ではなく `ArchiveSource::open(archive_path, cancel)` で開く**
+（`src/infrastructure/local_filesystem/archive_source.rs`。#2074 / #2082 / #2088）。`Read + Seek` を
+実装しているので、`zip::ZipArchive::new` や各ストリーム復号器へは `File` と同じように渡せる。
+閲覧側の全プロバイダーと、作成側の圧縮元（zip / 7z は #2082、tar 系は #2089）・展開側の書庫が
+この 1 つの読み口に乗っており、**素の `File::open` で書庫を読む箇所は残っていない**。新しい形式も
+同じにする。理由は 3 つ。
+
+1. **一過性のネットワークエラーを開き直して再開する。** NAS（SMB）上の書庫を読むと、途中の
+   `read` が `ERROR_UNEXP_NET_ERR`（os error 59）を返すことがある（開発機の Buffalo NAS で実測。
+   同じ NAS で `reopen` + `seek` すれば全件読めるので、切断ではなく瞬断）。`File` は失敗した
+   ハンドルを使い続けるしかないが、`ArchiveSource` は `is_transient_network_error` に当たる
+   コードなら開き直して論理位置へ `seek` し、同じ操作をやり直す。回数・間隔の利用者向けの規則は
+   [commands.md の「展開」](../specs/operations/commands.md#展開) に書いてある（ここには重複して
+   書かない）。**開き直した先が同じファイルかはパスでなく同一性で確かめる**（#2102。初回ハンドルの
+   `SourceFileId` と照合し、違えば一過性扱いをやめて中断する。同一性が取れない FS では照合しない）。
+2. **失敗の出所を記録する。** std は os error 59 を `ErrorKind::Uncategorized` に落とすので、
+   種類だけでは「書庫が壊れている」と「環境側の失敗」を区別できない。読み口は自分自身の失敗を
+   `SourceFailure`（`Rc<RefCell<Option<io::Error>>>` の複製ハンドル）に記録し、呼び出し側が
+   **出所**で分類できるようにする（下記）。
+3. **キャンセルトークンの口になる。** `cancel` を渡すと、再開前の待ちを刻みごとに見て止められる
+   （#2090。詳細は「新しい圧縮形式を追加する手順」の `cancel` の段落）。
+
+**デコーダーの失敗は `SourceFailure` を先に見てから分類する。** 読み口が再開を使い切ると、上に乗る
+復号器（`zip` / `sevenz-rust2` / `cab` / `hadris-iso` / 各ストリーム復号器）はその I/O 失敗を自分の
+エラー型に包んで返す。それを文字列に潰して `AppError::ArchiveError` へ落とすと、環境側の失敗が
+「書庫が壊れている」「パスワードが違う」に化ける。型は次の 2 つで、合流点は
+`archive_source::failure_or_io` の 1 つ（`zip_failure_or_io` / `sevenz_failure_or_io` はそこへの
+委譲で、形式固有の `classify` を渡すだけの入口）:
+
+```rust
+let source = ArchiveSource::open(archive_path, cancel).map_err(AppError::Io)?;
+let failure = source.failure();          // 読み口を復号器へ渡す前に複製ハンドルを取る
+let archive = SomeCrate::open(source)    // 読み口の所有権はクレートへ移る
+    .map_err(|e| failure_or_io(&failure, e, |e| AppError::ArchiveError(e.to_string().into())))?;
+// 既に AppError になっている結果（read_prefix など）には io_or_recorded を掛ける
+io_or_recorded(&failure, read_prefix(reader, limit))
+```
+
+- `failure_or_io(&failure, e, classify)` — 記録があれば `AppError::Io(記録)`、無ければ `classify(e)`。
+- `io_or_recorded(&failure, result)` — `Result<T, AppError>` に同じ規則を掛ける。
+
+**開けた後も記録は要る**（PR#2085 レビュー P2）。ZIP の `by_index_raw` / `by_index`、7z の
+`for_each_entries`、cab の `read_file` はエントリごとに読み口を `seek` / `read` するので、そこで
+再開を使い切った失敗も復号器のエラー型で来る。開く箇所だけ通して以降を素通しにすると、列挙は
+「該当エントリを黙って飛ばす」、取り出しは「entry not found」「壊れている」に化ける。
+
+**「壊れた 1 件を飛ばす」箇所は、読み口の失敗だけは飛ばさない。** 一覧は壊れたエントリ 1 件で
+書庫全体を出せなくしないが、飛ばす前に `SourceFailure` を見て記録があれば `Err(Io)` で抜ける
+（`zip_provider` / `iso_provider` の `skip_or_io`）。飛ばすと NAS の瞬断が「不完全な一覧」
+「存在しない」に化ける。この箇所は**一覧の入口だけでなく、親へ降りる経路（`open_dir_at`）と
+参照解決（Rock Ridge CL の `as_dir_ref`）まで数える**——`.ok()` で `AppError` を `Option` に潰して
+いる箇所を grep すると漏れが見える（#2088 セルフレビューが 2 か所拾った）。
+
+**読み口を所有する API を 2 回試すなら、共有ハンドルで 1 回の open に乗せる。** `IsoImage::open` /
+`UdfVolume::open` のように読み口を値で受け取る API を UDF → ISO 9660 の順で試すとき、素朴に
+差し替えると空振りのたびに開き直す。`Rc<RefCell<dyn Read + Seek>>` の複製を渡せば open も
+`SourceFailure` も 1 つで両試行を覆う（`iso_provider` の `SharedSource`。同時に借りる者が
+いないことは呼び出し構造で担保する）。
+
+**作成側の圧縮元も同じ読み口で、ヘッダーと本文は同じハンドルから採る**（#2089）。tar のヘッダー
+（size / mtime / mode）は `ArchiveSource::metadata()`（開いているハンドル自身の metadata）から
+取る。`fs::metadata(path)` → `open(path)` の 2 操作に分けると、その間に対象が原子的に置き換え
+られた（同期ソフトや temp+rename の保存）とき、旧ファイルの size を持つヘッダーと新ファイルの
+本文が組み合わさり、`tar::Builder::append_data` はそれを検査しないので壊れた書庫が `Ok` で
+出来上がる（PR#2101 レビュー P2）。**書き出し側（展開先）の失敗は再開しない**——書けたはずの
+データが相手に届いているかを確かめる手段が無い。
+
+**テストは読み口を差し替えて失敗を差し込む。** `archive_source::testing::Script`（`pub(crate)`）に
+書庫のバイト列を渡し、`schedule_read_failure(at_or_after, code)` で失敗を予定してから
+`ArchiveSource::with_opener(script, Duration::ZERO, None)` で読み口にする。そのため provider は
+**開く処理（`ArchiveSource::open` を呼ぶ側）と、読み口を受け取って走査・復号する処理を分けて
+おく**（`zip_provider::open_archive_with` / `zst_provider::decode_prefix<O: SourceOpener>` /
+`tar_provider` の `*_in`）。置く定型は 2 本で、`gz_provider.rs` の末尾 2 テストが手本:
+
+| テスト | 落ちる条件 |
+| --- | --- |
+| 再開し切れなければ `Io` で返る（`MAX_RETRIES` を超える回数を予定し、`AppError::Io` の `raw_os_error` が予定したコード） | 復号器のエラーを文字列に潰して `ArchiveError` へ落としている |
+| 一過性の 1 回なら再開して復号できる（復号結果が一致し、`script.opens` が 2） | 再開せずに最初の失敗で抜けている |
 
 ### 暗号化された書庫（#1397）
 
@@ -228,6 +312,10 @@ enum を持つ（#866）。目的が違うため統合していない——閲�
 （`AppError::UnsupportedArchiveFormat`）で、従来どおり `archive://` として開いて中身をコピー
 する経路で扱う。これらまで展開したくなったら、`ArchiveProvider` に**先頭から全エントリを
 順に流す**入口を足すのが筋で、`read_entry` を回すのでは足りない。
+
+系統は別だが、**書庫ファイルを読む口だけは共有している**——展開側の書庫も圧縮側の元ファイルも
+閲覧側と同じ `ArchiveSource` で開き、失敗の分類も同じ `failure_or_io` を通る（前述
+「書庫ファイルの読み口」）。
 
 ---
 
@@ -422,10 +510,36 @@ enum を持つ（#866）。目的が違うため統合していない——閲�
 ```rust
 use crate::domain::archive_provider::{ArchiveEntry, ArchiveProvider, read_prefix};
 use crate::domain::error::AppError;
+use crate::infrastructure::local_filesystem::archive_source::{
+    ArchiveSource, SourceFailure, SourceOpener, failure_or_io, io_or_recorded,
+};
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
 pub struct XarArchiveProvider;
+
+/// `xar` の失敗を `ArchiveError` へ落とす（`failure_or_io` の `classify`）。
+fn archive_error(e: xar::Error) -> AppError {
+    AppError::ArchiveError(e.to_string().into())
+}
+
+/// 書庫を開く。読み口は `ArchiveSource`、失敗の記録（`SourceFailure`）も呼び出し元へ返す。
+fn open_archive<'a>(
+    archive_path: &Path,
+    cancel: Option<&'a AtomicBool>,
+) -> Result<(xar::Archive<ArchiveSource<'a>>, SourceFailure), AppError> {
+    let source = ArchiveSource::open(archive_path, cancel).map_err(AppError::Io)?;
+    open_archive_with(source)
+}
+
+/// 読み口を受け取る側。テストは失敗を差し込んだ読み口（`testing::Script`）をここへ渡す。
+fn open_archive_with<'a, O: SourceOpener>(
+    source: ArchiveSource<'a, O>,
+) -> Result<(xar::Archive<ArchiveSource<'a, O>>, SourceFailure), AppError> {
+    let failure = source.failure();
+    let archive = xar::Archive::new(source).map_err(|e| failure_or_io(&failure, e, archive_error))?;
+    Ok((archive, failure))
+}
 
 impl ArchiveProvider for XarArchiveProvider {
     fn supported_extensions(&self) -> &[&str] {
@@ -437,7 +551,9 @@ impl ArchiveProvider for XarArchiveProvider {
         archive_path: &Path,
         cancel: Option<&AtomicBool>,
     ) -> Result<Vec<ArchiveEntry>, AppError> {
-        // TODO: xar クレートを使ってエントリを列挙する。読み口は `ArchiveSource::open(archive_path, cancel)` へ渡す。
+        let (archive, failure) = open_archive(archive_path, cancel)?;
+        // TODO: archive を走査して ArchiveEntry を組み立てる。エントリごとの読み取りの失敗も
+        //       `failure_or_io(&failure, e, archive_error)` を通す（開けた後も記録は要る）。
         todo!()
     }
 
@@ -473,12 +589,19 @@ impl ArchiveProvider for XarArchiveProvider {
         limit: u64,
         cancel: Option<&AtomicBool>,
     ) -> Result<Vec<u8>, AppError> {
-        // TODO: 先頭 limit バイトまでの読み取り。エントリの Read が取れるなら
-        //       `read_prefix(reader, limit)` に渡すだけでよい。
-        todo!()
+        let (mut archive, failure) = open_archive(archive_path, cancel)?;
+        // TODO: エントリの Read を取る。取れるなら `read_prefix(reader, limit)` に渡すだけでよい。
+        //       結果は既に AppError なので `io_or_recorded` で読み口の記録を先に見る。
+        let reader = todo!();
+        io_or_recorded(&failure, read_prefix(reader, limit))
     }
 }
 ```
+
+**書庫は `ArchiveSource::open` で開き、失敗は `SourceFailure` を先に見て分類する。** 上の例の
+`open_archive` / `open_archive_with` / `archive_error` がその型で、`std::fs::File` を直接クレートへ
+渡してはいけない理由と、開けた後のエントリ読み取り・「壊れた 1 件を飛ばす」箇所での扱いは前述の
+[書庫ファイルの読み口](#書庫ファイルの読み口archivesource) にある。
 
 **`cancel` は読み口へそのまま渡す（#2090）**。`ArchiveSource::open(archive_path, cancel)` に
 渡すと、NAS の一過性エラーからの再開待ちを止められる。`Some` で来るのは一覧
@@ -625,6 +748,12 @@ mod tests {
 
 フィクスチャは相対パスではなく `env!("CARGO_MANIFEST_DIR")` 起点で組み立てること
 （カレントディレクトリに依存しない）。`RarArchiveProvider` のテストを参照。
+
+**読み口を差し替えたテストを 2 本置く**（「再開し切れなければ `Io` で返る」「一過性の 1 回なら
+再開して読める」）。書庫のバイト列を `archive_source::testing::Script` に渡し、
+`schedule_read_failure` で失敗を予定してから `ArchiveSource::with_opener(script, Duration::ZERO, None)`
+で読み口にして `open_archive_with` へ渡す。手本と落ちる条件は前述の
+[書庫ファイルの読み口](#書庫ファイルの読み口archivesource) の表。
 
 #### テストフィクスチャの用意
 
