@@ -28,7 +28,7 @@ Infrastructure
   IsoArchiveProvider               src/infrastructure/iso_provider.rs
   LzhArchiveProvider               src/infrastructure/lzh_provider.rs
   ArchiveSource                    src/infrastructure/local_filesystem/archive_source.rs
-    └── 書庫ファイルの読み口（Read + Seek）。全プロバイダーと作成・展開側
+    └── 書庫ファイルの読み口（Read + Seek）。rar / lzh を除くプロバイダーと作成・展開側
         （local_filesystem/archive.rs）が共有する。後述「書庫ファイルの読み口」。
 
 Application
@@ -92,9 +92,17 @@ Application
 **書庫ファイルは `std::fs::File` ではなく `ArchiveSource::open(archive_path, cancel)` で開く**
 （`src/infrastructure/local_filesystem/archive_source.rs`。#2074 / #2082 / #2088）。`Read + Seek` を
 実装しているので、`zip::ZipArchive::new` や各ストリーム復号器へは `File` と同じように渡せる。
-閲覧側の全プロバイダーと、作成側の圧縮元（zip / 7z は #2082、tar 系は #2089）・展開側の書庫が
-この 1 つの読み口に乗っており、**素の `File::open` で書庫を読む箇所は残っていない**。新しい形式も
-同じにする。理由は 3 つ。
+閲覧側のプロバイダーと、作成側の圧縮元（zip / 7z は #2082、tar 系は #2089）・展開側の書庫が
+この 1 つの読み口に乗っており、**乗せられる形式で素の `File::open` を使って書庫を読む箇所は
+残っていない**。新しい形式も同じにする。
+
+例外は **rar と lzh** で、`unrar::Archive::new` / `delharc::parse_file` が**パスから直接開く**
+API しか公開していないため乗っていない（`cancel` も受け取るだけで使わない。各 provider の
+`impl` 直前のコメント）。この 2 形式では NAS の瞬断は再開されず、素の I/O エラーがそのまま出る。
+新しい形式のクレートも `Read + Seek` を受け取る入口が無いなら同じ例外になるが、その場合は
+provider にその旨をコメントで残し、この段落の例外に足すこと。
+
+理由は 3 つ。
 
 1. **一過性のネットワークエラーを開き直して再開する。** NAS（SMB）上の書庫を読むと、途中の
    `read` が `ERROR_UNEXP_NET_ERR`（os error 59）を返すことがある（開発機の Buffalo NAS で実測。
@@ -148,9 +156,10 @@ io_or_recorded(&failure, read_prefix(reader, limit))
 `SourceFailure` も 1 つで両試行を覆う（`iso_provider` の `SharedSource`。同時に借りる者が
 いないことは呼び出し構造で担保する）。
 
-**作成側の圧縮元も同じ読み口で、ヘッダーと本文は同じハンドルから採る**（#2089）。tar のヘッダー
-（size / mtime / mode）は `ArchiveSource::metadata()`（開いているハンドル自身の metadata）から
-取る。`fs::metadata(path)` → `open(path)` の 2 操作に分けると、その間に対象が原子的に置き換え
+**作成側の圧縮元も同じ読み口で、tar 系はヘッダーと本文を同じハンドルから採る**（#2089）。tar の
+ヘッダー（size / mtime / mode）は `ArchiveSource::metadata()`（開いているハンドル自身の metadata）
+から取る（7z は `ArchiveEntry::from_path` がパスから metadata を取り、zip はエントリごとの
+metadata を持たない）。`fs::metadata(path)` → `open(path)` の 2 操作に分けると、その間に対象が原子的に置き換え
 られた（同期ソフトや temp+rename の保存）とき、旧ファイルの size を持つヘッダーと新ファイルの
 本文が組み合わさり、`tar::Builder::append_data` はそれを検査しないので壊れた書庫が `Ok` で
 出来上がる（PR#2101 レビュー P2）。**書き出し側（展開先）の失敗は再開しない**——書けたはずの
@@ -166,7 +175,7 @@ io_or_recorded(&failure, read_prefix(reader, limit))
 | テスト | 落ちる条件 |
 | --- | --- |
 | 再開し切れなければ `Io` で返る（`MAX_RETRIES` を超える回数を予定し、`AppError::Io` の `raw_os_error` が予定したコード） | 復号器のエラーを文字列に潰して `ArchiveError` へ落としている |
-| 一過性の 1 回なら再開して復号できる（復号結果が一致し、`script.opens` が 2） | 再開せずに最初の失敗で抜けている |
+| 一過性の 1 回なら再開して復号できる（復号結果が一致し、`with_opener` へ渡す前に取った `script.opens.clone()` が 2） | 再開せずに最初の失敗で抜けている |
 
 ### 暗号化された書庫（#1397）
 
@@ -314,8 +323,9 @@ enum を持つ（#866）。目的が違うため統合していない——閲�
 順に流す**入口を足すのが筋で、`read_entry` を回すのでは足りない。
 
 系統は別だが、**書庫ファイルを読む口だけは共有している**——展開側の書庫も圧縮側の元ファイルも
-閲覧側と同じ `ArchiveSource` で開き、失敗の分類も同じ `failure_or_io` を通る（前述
-「書庫ファイルの読み口」）。
+閲覧側と同じ `ArchiveSource` で開き、zip / 7z の展開は失敗の分類も同じ `failure_or_io` を通る
+（tar 系の展開と圧縮元の読み取りは `failure_or_io` を通さず `AppError::Io` へ直接落とすが、
+出所の区別が要る分類を持たないので結果は同じ。前述「書庫ファイルの読み口」）。
 
 ---
 
@@ -590,10 +600,11 @@ impl ArchiveProvider for XarArchiveProvider {
         cancel: Option<&AtomicBool>,
     ) -> Result<Vec<u8>, AppError> {
         let (mut archive, failure) = open_archive(archive_path, cancel)?;
-        // TODO: エントリの Read を取る。取れるなら `read_prefix(reader, limit)` に渡すだけでよい。
-        //       結果は既に AppError なので `io_or_recorded` で読み口の記録を先に見る。
-        let reader = todo!();
-        io_or_recorded(&failure, read_prefix(reader, limit))
+        // TODO: archive から entry_path の Read（xar クレートのエントリ型）を取る。
+        //       取れるなら `read_prefix(reader, limit)` に渡すだけでよく、結果は既に AppError
+        //       なので `io_or_recorded` で読み口の記録を先に見る:
+        //       io_or_recorded(&failure, read_prefix(reader, limit))
+        todo!()
     }
 }
 ```
@@ -740,7 +751,7 @@ mod tests {
     fn test_xar_provider_integration() {
         // テストフィクスチャを使う
         let provider = XarArchiveProvider;
-        let entries = provider.list_entries(&fixture_path("test.xar")).unwrap();
+        let entries = provider.list_entries(&fixture_path("test.xar"), None).unwrap();
         assert!(!entries.is_empty());
     }
 }
