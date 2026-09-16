@@ -58,6 +58,19 @@ type CompressTarget = (
     PathBuf,
 );
 
+/// 書庫まるごとの展開の対象（FS 境界形の書庫パス）・その書庫を持つ FS・展開先入力欄の既定値の組
+/// （#2113）。[`FileOperationController::extract_target`] /
+/// [`FileOperationController::cross_fs_listing_extract_target`] が返す。
+///
+/// FS を対象と一組で持つのは圧縮の [`CompressTarget`] と同じ理由——`ExtractJob` は `src_fs`
+/// 1 本で読みも書きも行うので、ペインのカレント FS で代表させると横断集約一覧で読み取り専用の
+/// セクション疑似 FS を見ることになる。
+type ExtractTarget = (
+    PathBuf,
+    std::sync::Arc<dyn crate::domain::FileSystem>,
+    String,
+);
+
 /// 選択された 1 項目の `(FS 境界形のパス, 表示名, 一覧が載せた所在, ディレクトリか)`（#1645）。
 /// 所在は [`FileItem::relative_dir`](crate::domain::FileItem::relative_dir)（#1303）。
 ///
@@ -122,10 +135,12 @@ pub enum ExtractRequest {
     WholeArchive {
         /// 書庫（FS 境界形）。
         path: PathBuf,
+        /// 書庫を持つ FS。`ExtractJob` はこの 1 本で読みも書きも行う。横断集約一覧の行なら
+        /// ペインのカレント FS ではなく行の実 FS（#2113）。
         active_fs: std::sync::Arc<dyn crate::domain::FileSystem>,
         /// 宛先 FS の解決を行うペイン。
         active_idx: usize,
-        /// 展開先の入力欄の既定値。
+        /// 展開先の入力欄の既定値（書庫が置かれているフォルダー）。
         initial_dest: String,
         /// 「単一のフォルダーなら階層を作らない」の初期値（前回値）。閉じた後の
         /// 「変わったか」判定にも使う。
@@ -416,6 +431,38 @@ impl CompressRefusal {
             Self::NoParent => Some(crate::fl!("toast-compress-no-parent")),
             // 横断集約一覧の行が別々のフォルダーにあり、書庫を置く場所を 1 つに決められない。
             Self::Scattered => Some(crate::fl!("toast-compress-scattered")),
+        }
+    }
+}
+
+/// 書庫まるごとの展開の対象を決められない理由（#2113）。
+///
+/// [`FileOperationController::extract_target`] が返す。形は [`CompressRefusal`] と同じで、
+/// 無音で戻る理由と文言で案内する理由を列挙にして、呼び出し側の網羅 `match` に案内漏れを
+/// 検査させる。宛先は展開ダイアログで訊くので、圧縮の `NoParent` / `Scattered` に当たる理由は無い。
+#[derive(Clone, PartialEq, Eq, Debug)]
+enum ExtractRefusal {
+    /// 対象が 1 件でない（`..` にカーソルがあるだけ・複数選択）。無音で戻る既存の挙動を保つ。
+    Empty,
+    /// 横断集約一覧の行の FS を解決できない（サインアウト・接続断等）。
+    Unresolvable(SourceResolveFailure),
+    /// 書庫を持つ FS が展開（圧縮能力）に対応していない。
+    Unsupported,
+}
+
+impl ExtractRefusal {
+    /// 利用者へ伝える文言。`None` は無音で戻る理由。
+    ///
+    /// FS を解決できないのは `handle_extract_paths` が先に
+    /// [`FileOperationController::notify_source_resolve_failure`] へ倒す（#2115）ので、ここへは
+    /// 届かない。
+    fn toast_message(&self) -> Option<String> {
+        match self {
+            Self::Empty => None,
+            Self::Unresolvable(_) => None,
+            // 展開は ExtractJob がソース（書庫）側 FS の圧縮能力を要求する。非対応（クラウド等）
+            // なら、宛先入力ダイアログを出す前にグレースフルに不可を伝える（#468）。
+            Self::Unsupported => Some(crate::fl!("toast-extract-unsupported")),
         }
     }
 }
@@ -6624,6 +6671,10 @@ impl FileOperationController {
     /// どれも同じ動詞を指しているため（#1672 と同じ形）。別コマンドにすると、片方だけ直したときに
     /// もう片方が取り残される。
     ///
+    /// 書庫まるごとの側の対象・FS・既定の展開先は [`Self::extract_target`] が一組で決める。
+    /// 横断集約一覧（`tag://{id}`）の書庫の行は行の実 FS を引く（#2113）——ペインのカレント FS
+    /// で代表させると、読み取り専用のセクション疑似 FS を見て「対応していません」で断っていた。
+    ///
     /// [`ExtractJob`]: crate::application::job_manager::jobs::ExtractJob
     pub fn handle_extract_paths(state: &mut WindowState, window: HWND) {
         let active_idx = state.ui.pane_manager.active_pane_index();
@@ -6637,26 +6688,27 @@ impl FileOperationController {
             return;
         }
 
-        let paths = Self::get_selected_paths(state);
-        if paths.len() != 1 {
-            LayoutController::restore_focus(state);
-            return;
-        }
-        let path = paths[0].clone();
-        let active_fs = state.ui.pane_manager.panes[active_idx].get_current_fs();
-
-        // 展開は ExtractJob がソース（アーカイブ）側 FS の圧縮能力を要求する。アクティブ FS が
-        // 非対応（クラウド等）なら、宛先入力ダイアログを出す前にグレースフルに不可を伝える（#468）。
-        if active_fs.as_compressible().is_none() {
-            use crate::presentation::components::toast_notification::ToastOptions;
-            if let Some(toast) = &mut state.ui.toast_manager {
-                toast.show(ToastOptions::warning(crate::fl!(
-                    "toast-extract-unsupported"
-                )));
+        let (path, active_fs, initial_dest) = match Self::extract_target(state) {
+            Ok(target) => target,
+            // 解決失敗は合流点（#2115）——他の理由と違い、案内の文言は
+            // `SourceResolveFailure::message` から出す。
+            Err(ExtractRefusal::Unresolvable(failure)) => {
+                Self::notify_source_resolve_failure(state, window, &failure);
+                return;
             }
-            LayoutController::restore_focus(state);
-            return;
-        }
+            Err(refusal) => {
+                // 断る理由があるものはトーストで伝える（[`ExtractRefusal::toast_message`]）。
+                // 無音で戻る理由（対象が 1 件でない）でもフォーカスは一覧へ戻す（#1274 と同じ）。
+                if let Some(message) = refusal.toast_message() {
+                    use crate::presentation::components::toast_notification::ToastOptions;
+                    if let Some(toast) = &mut state.ui.toast_manager {
+                        toast.show(ToastOptions::warning(message));
+                    }
+                }
+                LayoutController::restore_focus(state);
+                return;
+            }
+        };
 
         // チェックの初期値は前回の選択（#1364）。設定の読み書きは UI スレッドから行う規約。
         let initially_checked = state
@@ -6672,11 +6724,75 @@ impl FileOperationController {
                     path,
                     active_fs,
                     active_idx,
-                    initial_dest: current.to_input_default(),
+                    initial_dest,
                     initially_checked,
                 }),
             },
         );
+    }
+
+    /// 書庫まるごとの展開の対象・FS・既定の展開先を一組で決める（#2113）。
+    ///
+    /// アクティブペインが横断集約一覧（`pinned://` / `tag://{id}`）を開いているときは
+    /// [`Self::cross_fs_listing_extract_target`] へ委譲する。それ以外は従来どおり、選択 1 件と
+    /// ペインのカレント FS、既定の展開先はカレント（＝書庫の置かれているフォルダー）。
+    ///
+    /// `as_compressible()` の門番は両経路の合流後の 1 か所——`ExtractJob` がソース（書庫）側 FS
+    /// の圧縮能力を要求するので、どちらの経路でも**書庫を持つ FS**で見る。
+    fn extract_target(state: &mut WindowState) -> Result<ExtractTarget, ExtractRefusal> {
+        let active_idx = state.ui.pane_manager.active_pane_index();
+        let current = state.ui.pane_manager.panes[active_idx]
+            .get_current_path()
+            .clone();
+        let (path, fs, initial_dest) = if crate::application::navigator::is_cross_fs_listing(
+            &current,
+        ) {
+            Self::cross_fs_listing_extract_target(state)?
+        } else {
+            let paths = Self::get_selected_paths(state);
+            if paths.len() != 1 {
+                return Err(ExtractRefusal::Empty);
+            }
+            let fs = state.ui.pane_manager.panes[active_idx].get_current_fs();
+            (paths[0].clone(), fs, current.to_input_default())
+        };
+
+        if fs.as_compressible().is_none() {
+            return Err(ExtractRefusal::Unsupported);
+        }
+        Ok((path, fs, initial_dest))
+    }
+
+    /// 横断集約一覧（`pinned://` / `tag://{id}`）の書庫の行を展開の対象にする（#2113）。
+    ///
+    /// 行はそれぞれ別の場所の実体なので、FS は行ごとに [`Self::cross_fs_listing_sources`] で
+    /// 引く（解決できなければ `Unresolvable`）。既定の展開先は**書庫が置かれているフォルダー**
+    /// ——書庫の中からの取り出し（[`Self::extract_from_open_archive`]）と同じ規約で、カレント
+    /// （`tag://t1`）は書き込めない場所なので初期値にできない。`ExtractJob` は `src_fs` で書く
+    /// ので、この既定値は書庫と同じ FS 上にある。
+    ///
+    /// 書庫の行が載るのは `tag://{id}` だけ（`pinned://` はフォルダーしか載らない）が、分岐は
+    /// [`is_cross_fs_listing`](crate::application::navigator::is_cross_fs_listing) の 1 か所で
+    /// 判定し、一覧の種類でさらに分けない。
+    fn cross_fs_listing_extract_target(
+        state: &mut WindowState,
+    ) -> Result<ExtractTarget, ExtractRefusal> {
+        let items = Self::pane_selection_entries(state);
+        if items.len() != 1 {
+            return Err(ExtractRefusal::Empty);
+        }
+        let mut sources = Self::cross_fs_listing_sources(state, &items)
+            .map_err(ExtractRefusal::Unresolvable)?;
+        let source = sources.remove(0);
+
+        // 行のパスは TOML 文字列由来なので `to_string_lossy` → `from_string` の往復は無損失
+        // （`cross_fs_listing_compress_target` の doc 参照）。
+        let vpath = VirtualPath::from_string(&items[0].0.to_string_lossy());
+        let initial_dest = tree_node_parent_location(&vpath)
+            .map(|p| p.to_input_default())
+            .unwrap_or_default();
+
+        Ok((source.path, source.fs, initial_dest))
     }
 
     /// 開いている書庫の中から、選んだ項目だけを取り出す（#1364）。
@@ -9554,6 +9670,187 @@ mod tests {
         assert!(
             dialogs.compress_calls.lock().unwrap().is_empty(),
             "親が揃わない選択はダイアログを開いてはいけない"
+        );
+        assert!(local.get_calls().is_empty(), "ジョブも投入されない");
+    }
+
+    /// [`cross_fs_source_state_observing_dialogs`] の一覧を、書庫ファイル 1 件だけを選んだ形へ
+    /// 差し替える（#2113）。あちらの行は全部フォルダー（ピンの形）なので、書庫の行はここで作る。
+    fn select_single_archive_row(state: &mut WindowState, name: &str, path: &str) {
+        use crate::domain::file_system::{FileItem, FileType};
+        use crate::tests::mocks::MockListView;
+
+        let lv = MockListView::new();
+        lv.model_items.lock().unwrap().push(FileItem::new(
+            name.to_string(),
+            PathBuf::from(path),
+            FileType::File,
+            0,
+            None,
+            0,
+        ));
+        lv.checked_indices.lock().unwrap().push(0);
+        *lv.item_count.lock().unwrap() = 1;
+        let active_idx = state.ui.pane_manager.active_pane_index();
+        state.ui.pane_manager.panes[active_idx]
+            .active_tab_mut()
+            .list_view = Some(Box::new(lv));
+    }
+
+    /// 横断集約一覧（`tag://{id}`）の書庫の行から展開すると、行の実 FS を対象にする（#2113）。
+    ///
+    /// 旧形（ペインの疑似 FS を `as_compressible()` で見る）は読み取り専用のセクション疑似 FS で
+    /// 断るので、ダイアログが開かない。既定の展開先も同時に見る——旧形のカレント由来
+    /// （`tag://t1`）は書き込めない場所で、そのまま Enter を押した利用者が読み取り専用の場所へ
+    /// 書きに行く。
+    #[test]
+    fn extract_from_a_cross_fs_listing_uses_the_rows_filesystem() {
+        use crate::application::job_manager::JobManager;
+        use crate::domain::archive_format::ExtractOptions;
+        use crate::tests::mocks::CallLog;
+        use crate::tests::mocks::MockFileSystem;
+        use crate::tests::mocks::service_mock::CapturingFileOperationNotifier;
+        use std::sync::Arc;
+
+        const ARCHIVE_ROW: &str = "C:\\pinned\\data.zip";
+        let local = Arc::new(MockFileSystem::new(vec![]));
+        let (mut state, dialogs) = cross_fs_source_state_observing_dialogs(
+            local.clone(),
+            VirtualPath::from_string("tag://t1"),
+            &[],
+            None,
+        );
+        select_single_archive_row(&mut state, "data.zip", ARCHIVE_ROW);
+
+        let notifier = Arc::new(CapturingFileOperationNotifier::new());
+        state.services.file_operation_notifier = notifier.clone();
+        state.services.job_manager = Some(JobManager::new(notifier.clone()));
+        dialogs.push_extract_result(Some(("C:\\out", false)));
+
+        with_modal_pump(&mut state, |s, w| {
+            FileOperationController::handle_extract_paths(s, w)
+        });
+
+        // ダイアログの検査はジョブ完了を待つ**前**に置く——旧形ではジョブが投入されず、
+        // `wait_for_completion` の締切まで待ってから落ちる（#2086 / #2106 と同じ理由）。
+        let calls = dialogs.extract_calls.lock().unwrap();
+        assert_eq!(
+            calls.len(),
+            1,
+            "行の FS が展開可能なのでダイアログが開くべき"
+        );
+        assert_eq!(
+            calls[0].0, "C:\\pinned",
+            "既定の展開先は書庫が置かれているフォルダー（カレント tag://t1 ではない）"
+        );
+        drop(calls);
+
+        notifier.wait_for_completion(file_op::EXTRACT_ITEMS);
+        match local.get_calls().as_slice() {
+            [CallLog::ExtractItems(src, dest, options)] => {
+                assert_eq!(src, &PathBuf::from(ARCHIVE_ROW), "書庫は行そのもの");
+                assert_eq!(dest, &PathBuf::from("C:\\out"));
+                assert_eq!(
+                    *options,
+                    ExtractOptions {
+                        skip_single_root: false
+                    }
+                );
+            }
+            other => panic!("展開が 1 回だけ行の FS へ届くはず: {other:?}"),
+        }
+    }
+
+    /// 横断集約一覧（`tag://{id}`）の書庫の行の FS を解決できなければ、展開も同じ合流点
+    /// （#2115）を通って案内する。旧形はペインの疑似 FS を見てトースト（単体テストでは
+    /// 観測不能）で終わっていた。
+    #[test]
+    fn extracting_from_a_cross_fs_listing_with_an_unresolvable_row_tells_the_user() {
+        use crate::application::job_manager::JobManager;
+        use crate::tests::mocks::MockFileSystem;
+        use std::sync::Arc;
+
+        let local = Arc::new(MockFileSystem::new(vec![]));
+        let (mut state, dialogs) = cross_fs_source_state_observing_dialogs(
+            local.clone(),
+            VirtualPath::from_string("tag://t1"),
+            &[],
+            None,
+        );
+        select_single_archive_row(&mut state, "docs.zip", "gdrive://abc123:docs.zip");
+        state.services.job_manager = Some(JobManager::new(
+            state.services.file_operation_notifier.clone(),
+        ));
+
+        with_modal_pump(&mut state, |s, w| {
+            FileOperationController::handle_extract_paths(s, w)
+        });
+
+        let calls = dialogs.error_calls.lock().unwrap();
+        assert_eq!(
+            calls.len(),
+            1,
+            "解決できない行があれば案内をちょうど 1 回出す"
+        );
+        assert_eq!(
+            calls[0].1,
+            crate::fl!(
+                "error-source-rows-unresolvable",
+                name = "docs.zip".to_string(),
+                count = 1usize
+            ),
+            "文言は合流点（SourceResolveFailure::message）から"
+        );
+        drop(calls);
+        assert!(
+            dialogs.extract_calls.lock().unwrap().is_empty(),
+            "解決できない行があれば展開ダイアログを開かない"
+        );
+        assert!(local.get_calls().is_empty(), "ジョブも投入されない");
+    }
+
+    /// 横断集約一覧の行の FS が展開（圧縮能力）に対応していなければ、理由 `Unsupported` で
+    /// 断る（#2113）。理由の variant まで固定するのは、無音の `Empty` へ倒す変異や
+    /// `toast_message` の腕を `None` にする変異を捕まえるため（#2106 と同じ）。
+    ///
+    /// 対象の解決は成功させる（`inject_onedrive_personal_fs` で読み取り専用モックを注ぐ）ので、
+    /// `Unresolvable` と区別できる。
+    #[test]
+    fn extract_target_refuses_a_cross_fs_listing_row_whose_filesystem_cannot_extract() {
+        use crate::tests::mocks::MockFileSystem;
+        use crate::tests::mocks::file_system_mock::MockReadOnlyFs;
+        use std::sync::Arc;
+
+        let local = Arc::new(MockFileSystem::new(vec![]));
+        let cloud: Arc<dyn crate::domain::FileSystem> =
+            Arc::new(MockReadOnlyFs(MockFileSystem::new(vec![])));
+        let (mut state, dialogs) = cross_fs_source_state_observing_dialogs(
+            local.clone(),
+            VirtualPath::from_string("tag://t1"),
+            &[],
+            Some(cloud),
+        );
+        select_single_archive_row(
+            &mut state,
+            "docs.zip",
+            "https://onedrive.live.com/root/docs.zip",
+        );
+
+        assert_eq!(
+            FileOperationController::extract_target(&mut state).err(),
+            Some(ExtractRefusal::Unsupported),
+            "断る理由は「FS が展開に対応していない」であるべき"
+        );
+        with_modal_pump(&mut state, |s, w| {
+            FileOperationController::handle_extract_paths(s, w)
+        });
+        assert!(
+            dialogs.extract_calls.lock().unwrap().is_empty(),
+            "対応しない FS の行はダイアログを開いてはいけない"
+        );
+        assert!(
+            dialogs.error_calls.lock().unwrap().is_empty(),
+            "解決はできているので解決失敗の案内は出ない"
         );
         assert!(local.get_calls().is_empty(), "ジョブも投入されない");
     }
