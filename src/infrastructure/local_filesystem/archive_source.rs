@@ -99,8 +99,20 @@ pub fn failure_or_io<E>(
     error: E,
     classify: impl FnOnce(E) -> AppError,
 ) -> AppError {
+    failure_or(source, error, AppError::Io, classify)
+}
+
+/// [`failure_or_io`] の本体で、戻りの型を固定しない形。`AppError` を持たない呼び出し元
+/// （設定一式の読み込み `settings_archive`、#2121）が自分のエラー型で同じ規則を使う口。
+/// 読み口が失敗を記録していれば `io` で、無ければ `classify` で組む。
+pub fn failure_or<E, R>(
+    source: &SourceFailure,
+    error: E,
+    io: impl FnOnce(io::Error) -> R,
+    classify: impl FnOnce(E) -> R,
+) -> R {
     match source.take() {
-        Some(io) => AppError::Io(io),
+        Some(recorded) => io(recorded),
         None => classify(error),
     }
 }

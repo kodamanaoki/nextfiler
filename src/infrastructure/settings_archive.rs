@@ -28,7 +28,10 @@
 //!
 //! # 読み込みの順序
 //!
-//! 1. zip を検査し、収録内容を**すべてメモリへ**読み出す（対象は数十 KB 規模）。
+//! 1. zip を検査し、収録内容を**すべてメモリへ**読み出す（対象は数十 KB 規模）。読み口は
+//!    書庫の閲覧・展開と同じ [`ArchiveSource`]（#2121）——読み込み元は利用者が選ぶ任意の
+//!    パスで NAS 上でもありえ、瞬断は開き直して再開し、再開し切れなければ「zip が壊れている」
+//!    ではなく I/O の失敗として返す。
 //! 2. 置き換える対象を 1 世代だけ [`PREIMPORT_SUFFIX`] へ退避する。
 //! 3. 一時ファイルへ書き切ってから置き換える。
 //!
@@ -45,6 +48,10 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+
+use crate::infrastructure::local_filesystem::archive_source::{
+    ArchiveSource, SourceFailure, SourceOpener, failure_or,
+};
 
 /// アーカイブに載せるファイル名。`app_paths::data_dir()` 直下の名前で、順序はこの並び。
 ///
@@ -129,6 +136,18 @@ fn io_err(path: &Path, source: std::io::Error) -> SettingsArchiveError {
 
 fn zip_err(e: impl std::fmt::Display) -> SettingsArchiveError {
     SettingsArchiveError::Zip(e.to_string())
+}
+
+/// `zip` の失敗を、**読み口の記録を先に見てから** [`zip_err`] へ落とす
+/// （`zip_provider::open_archive_with` と同じ規則。#2121）。読み口が再開を使い切ると `zip` は
+/// その I/O 失敗を `ZipError::Io` に包んで返し、文字列に潰すと NAS の瞬断が「設定アーカイブ
+/// として読めない（選び直す）」に化ける。記録があれば出所は環境側なので [`SettingsArchiveError::Io`]。
+fn zip_or_io(
+    archive_path: &Path,
+    failure: &SourceFailure,
+    e: zip::result::ZipError,
+) -> SettingsArchiveError {
+    failure_or(failure, e, |io| io_err(archive_path, io), zip_err)
 }
 
 /// マニフェストの中身。
@@ -298,15 +317,34 @@ pub fn import(archive_path: &Path, data_dir: &Path) -> Result<ImportSummary> {
 /// アーカイブを開いて検証し、マニフェストと収録ファイルの中身を返す。
 ///
 /// 検証はここ 1 か所に置く——[`inspect`] と [`import`] で別々に書くと、片方だけが緩む。
+///
+/// 読み口は [`ArchiveSource`]（#2121）。`cancel` は渡さない——読み込みは UI スレッドで同期に
+/// 呼ばれる短い操作で、止める口が無い（再開待ちは最長で 1 秒 × MAX_RETRIES）。
 fn read_validated(archive_path: &Path) -> Result<ValidatedArchive> {
-    let file = fs::File::open(archive_path).map_err(|e| io_err(archive_path, e))?;
-    let mut archive = zip::ZipArchive::new(file).map_err(zip_err)?;
+    let source = ArchiveSource::open(archive_path, None).map_err(|e| io_err(archive_path, e))?;
+    read_validated_from(archive_path, source)
+}
+
+/// 開いた読み口から検証する本体。読み口を差し替えたテストから呼べるよう、開く処理とは
+/// 分けてある。`archive_path` はエラーに載せる表示用。
+fn read_validated_from<O: SourceOpener>(
+    archive_path: &Path,
+    source: ArchiveSource<'_, O>,
+) -> Result<ValidatedArchive> {
+    // 読み口の記録は zip の失敗より先に見る。中央ディレクトリ（`ZipArchive::new`）も
+    // 各エントリのローカルヘッダー（`by_index`）も読み口から読むので、どちらで再開を
+    // 使い切っても `ZipError::Io` で来る。
+    let failure = source.failure();
+    let mut archive =
+        zip::ZipArchive::new(source).map_err(|e| zip_or_io(archive_path, &failure, e))?;
 
     let mut manifest_src: Option<String> = None;
     let mut payloads: Vec<(String, Vec<u8>)> = Vec::new();
 
     for i in 0..archive.len() {
-        let entry = archive.by_index(i).map_err(zip_err)?;
+        let entry = archive
+            .by_index(i)
+            .map_err(|e| zip_or_io(archive_path, &failure, e))?;
         let name = entry.name().to_string();
         // 受理するのはマニフェストと `ARCHIVED_FILES` の**完全一致**だけ。ディレクトリ・
         // `../` 付き・無関係なファイルはすべてここで落ちる。
@@ -318,10 +356,13 @@ fn read_validated(archive_path: &Path) -> Result<ValidatedArchive> {
         // 申告と実体が食い違うアーカイブは作れるので、それだけを見る検査は素通りする。
         // `take` で上限 + 1 バイトまでに切り、超えた時点で落とす。
         let mut bytes = Vec::new();
+        // 本文の失敗も読み口の記録を先に見る（provider 側の `io_or_recorded` と同じ形）。
+        // 復号器は下層の `io::Error` を素通しするので結果は変わらないが、記録を取り切って
+        // 次のエントリへ持ち越さない。
         entry
             .take(MAX_ENTRY_SIZE + 1)
             .read_to_end(&mut bytes)
-            .map_err(|e| io_err(archive_path, e))?;
+            .map_err(|e| io_err(archive_path, failure.take().unwrap_or(e)))?;
         if bytes.len() as u64 > MAX_ENTRY_SIZE {
             return Err(SettingsArchiveError::EntryTooLarge {
                 name,
@@ -998,5 +1039,118 @@ mod tests {
             .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
             .collect();
         assert_eq!(names, ARCHIVED_FILES);
+    }
+
+    // ---- 読み口（ArchiveSource）の失敗の分類（#2121） ----
+
+    /// `export` で作った本物の設定アーカイブのバイト列を、失敗を予定できる読み口に載せる。
+    fn exported_archive_bytes() -> Vec<u8> {
+        let src = tempfile::tempdir().unwrap();
+        write(src.path(), "config.toml", "version = 3\n");
+        write(src.path(), "tags.toml", "version = 1\n");
+        let archive = src.path().join("out.zip");
+        export(src.path(), &archive, "9.9.9", "2026-09-17T00:00:00+09:00").unwrap();
+        fs::read(&archive).unwrap()
+    }
+
+    /// **開く最中に読み口が再開し切れなければ、「設定アーカイブとして読めない」ではなく
+    /// I/O として返す**（#2121）。中央ディレクトリの読み取りで再開を使い切ると `zip` は
+    /// `ZipError::Io` を返し、`zip_err` で文字列に潰すと NAS の瞬断が「選び直す」に化ける
+    /// （presentation は `Zip` を `NotSettingsArchive` と同じ文言にまとめている）。
+    #[test]
+    fn a_source_failure_while_opening_is_reported_as_io_not_as_a_broken_archive() {
+        use crate::infrastructure::local_filesystem::archive_source::testing::Script;
+        use std::time::Duration;
+
+        let script = Script::new(exported_archive_bytes());
+        // MAX_RETRIES (3) を超える回数——再開し続けても最後には諦める。
+        for _ in 0..4 {
+            script.schedule_read_failure(0, 59);
+        }
+        let source =
+            ArchiveSource::with_opener(script, Duration::ZERO, None).expect("open は成功する");
+        let shown = Path::new(r"\\nas\share\settings.zip");
+
+        let err = match read_validated_from(shown, source) {
+            Ok(_) => panic!("読み口が失敗し続けているのに開けてしまった"),
+            Err(e) => e,
+        };
+        match &err {
+            SettingsArchiveError::Io { path, source } => {
+                assert_eq!(path, shown);
+                assert_eq!(source.raw_os_error(), Some(59));
+            }
+            other => panic!("Zip ではなく Io で戻るべき: {other:?}"),
+        }
+    }
+
+    /// **開く最中の一過性の失敗は、開き直して再開すれば普通に読める**（#2121）。
+    #[test]
+    fn a_transient_failure_while_opening_is_recovered_by_reopening() {
+        use crate::infrastructure::local_filesystem::archive_source::testing::Script;
+        use std::time::Duration;
+
+        let script = Script::new(exported_archive_bytes());
+        script.schedule_read_failure(0, 59);
+        let opens = script.opens.clone();
+        let source =
+            ArchiveSource::with_opener(script, Duration::ZERO, None).expect("open は成功する");
+
+        let validated = read_validated_from(Path::new("settings.zip"), source)
+            .expect("一過性の失敗は再開して読めるべき");
+        assert_eq!(validated.manifest.files, vec!["config.toml", "tags.toml"]);
+        assert_eq!(opens.get(), 2, "初回 + 再開 1 回のはず");
+    }
+
+    /// **開けた後、エントリのローカルヘッダーを読むところで読み口が再開し切れなくても
+    /// I/O として返す**（#2121）。`by_index` は中央ディレクトリの他にローカルヘッダーも
+    /// 読み口から読む。ローカルヘッダーは先頭・中央ディレクトリは末尾なので位置では
+    /// 狙えず（`at_or_after` は「その位置以上」）、`ZipArchive::new` が使う read の回数を
+    /// 先に測って「その次の read から」落とす（#2088 と同じ手）。
+    #[test]
+    fn a_source_failure_while_reading_an_entry_is_reported_as_io() {
+        use crate::infrastructure::local_filesystem::archive_source::testing::Script;
+        use std::time::Duration;
+
+        let bytes = exported_archive_bytes();
+
+        // 校正: `ZipArchive::new` が読み口を何回 read するか。`by_index(0)` がその後に
+        // 少なくとも 1 回 read することも確かめる——そうでなければ「次の read」は
+        // 本文の読み取りで、ローカルヘッダー（`ZipError::Io` で来る経路）を測っていない。
+        let probe = Script::new(bytes.clone());
+        let reads = probe.reads.clone();
+        let source =
+            ArchiveSource::with_opener(probe, Duration::ZERO, None).expect("open は成功する");
+        let mut archive = zip::ZipArchive::new(source).expect("中央ディレクトリは読める");
+        let base = reads.get();
+        archive.by_index(0).expect("失敗を予定していなければ読める");
+        assert!(
+            reads.get() > base,
+            "by_index はローカルヘッダーを読み口から読むはず"
+        );
+        drop(archive);
+
+        let script = Script::new(bytes);
+        // 開けた後の最初の read から MAX_RETRIES (3) を超える回数。
+        for _ in 0..4 {
+            script
+                .scheduler()
+                .schedule_read_failure_on_call(base + 1, 59);
+        }
+        let source =
+            ArchiveSource::with_opener(script, Duration::ZERO, None).expect("open は成功する");
+        let shown = Path::new("settings.zip");
+
+        let err = match read_validated_from(shown, source) {
+            Ok(_) => panic!("読み口が失敗し続けているのにエントリが読めた"),
+            Err(e) => e,
+        };
+        match &err {
+            SettingsArchiveError::Io { path, source } => {
+                assert_eq!(path, shown);
+                assert_eq!(source.raw_os_error(), Some(59));
+            }
+            other => panic!("Zip ではなく Io で戻るべき: {other:?}"),
+        }
     }
 }

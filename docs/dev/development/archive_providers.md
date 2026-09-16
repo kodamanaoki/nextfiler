@@ -92,9 +92,11 @@ Application
 **書庫ファイルは `std::fs::File` ではなく `ArchiveSource::open(archive_path, cancel)` で開く**
 （`src/infrastructure/local_filesystem/archive_source.rs`。#2074 / #2082 / #2088）。`Read + Seek` を
 実装しているので、`zip::ZipArchive::new` や各ストリーム復号器へは `File` と同じように渡せる。
-閲覧側のプロバイダーと、作成側の圧縮元（zip / 7z は #2082、tar 系は #2089）・展開側の書庫が
-この 1 つの読み口に乗っており、**乗せられる形式で素の `File::open` を使って書庫を読む箇所は
-残っていない**。新しい形式も同じにする。
+閲覧側のプロバイダーと、作成側の圧縮元（zip / 7z は #2082、tar 系は #2089）・展開側の書庫・
+`ArchiveProvider` の外にある設定一式の読み込み（`settings_archive`、#2121）がこの 1 つの読み口に
+乗っており、**乗せられる形式で素の `File::open` を使って書庫を読む箇所は残っていない**。
+新しい形式も同じにする。`AppError` を持たない呼び出し元は `archive_source::failure_or`
+（`failure_or_io` の戻りの型を固定しない本体）で同じ分類規則を自分のエラー型に載せる。
 
 例外は **rar と lzh** で、`unrar::Archive::new` / `delharc::parse_file` が**パスから直接開く**
 API しか公開していないため乗っていない（`cancel` も受け取るだけで使わない。各 provider の
