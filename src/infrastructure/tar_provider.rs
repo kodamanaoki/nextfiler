@@ -1096,8 +1096,9 @@ mod tests {
 
         let bytes = gz_bytes(&make_raw_tar());
         // 3 走査 × (初回 + MAX_RETRIES) を超えて失敗し続ける——再開しても最後には諦める。
-        type Walk = fn(&mut tar::Archive<TarReader<'_>>, &SourceFailure) -> Result<usize, AppError>;
-        let walks: [(&str, Walk); 3] = [
+        type FailingWalk =
+            fn(&mut tar::Archive<TarReader<'_>>, &SourceFailure) -> Result<usize, AppError>;
+        let walks: [(&str, FailingWalk); 3] = [
             ("list_entries", |a, f| {
                 list_entries_in(a, f, None).map(|v| v.len())
             }),

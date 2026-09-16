@@ -170,7 +170,7 @@ metadata を持たない）。`fs::metadata(path)` → `open(path)` の 2 操作
 `ArchiveSource::with_opener(script, Duration::ZERO, None)` で読み口にする。そのため provider は
 **開く処理（`ArchiveSource::open` を呼ぶ側）と、読み口を受け取って走査・復号する処理を分けて
 おく**（`zip_provider::open_archive_with` / `zst_provider::decode_prefix<O: SourceOpener>` /
-`tar_provider` の `*_in`）。置く定型は 2 本で、`gz_provider.rs` の末尾 2 テストが手本:
+`tar_provider::open_tar_with` と、それが返す書庫を受け取る `*_in`）。置く定型は 2 本で、`gz_provider.rs` の末尾 2 テストが手本:
 
 | テスト | 落ちる条件 |
 | --- | --- |
