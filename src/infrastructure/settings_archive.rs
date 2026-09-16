@@ -319,7 +319,12 @@ pub fn import(archive_path: &Path, data_dir: &Path) -> Result<ImportSummary> {
 /// 検証はここ 1 か所に置く——[`inspect`] と [`import`] で別々に書くと、片方だけが緩む。
 ///
 /// 読み口は [`ArchiveSource`]（#2121）。`cancel` は渡さない——読み込みは UI スレッドで同期に
-/// 呼ばれる短い操作で、止める口が無い（再開待ちは最長で 1 秒 × MAX_RETRIES）。
+/// 呼ばれ、止める口が無い。再開待ちは **read / seek 1 回につき**最長 1 秒 × MAX_RETRIES で、
+/// 全体ではその op 数（中央ディレクトリ＋エントリごとのローカルヘッダーと本文で十数回）に
+/// 比例する。NAS が瞬断を繰り返す状態では UI がその分止まるが、それは従来「即失敗で
+/// 選び直す文言」だった経路が再開できるようになった代償で、設定 zip は小さく利用者が
+/// 明示的に始める操作なので受け入れる（ワーカーへ逃がすなら `inspect` / `import` の
+/// 呼び出し側ごと動かす別の話）。
 fn read_validated(archive_path: &Path) -> Result<ValidatedArchive> {
     let source = ArchiveSource::open(archive_path, None).map_err(|e| io_err(archive_path, e))?;
     read_validated_from(archive_path, source)
@@ -356,13 +361,13 @@ fn read_validated_from<O: SourceOpener>(
         // 申告と実体が食い違うアーカイブは作れるので、それだけを見る検査は素通りする。
         // `take` で上限 + 1 バイトまでに切り、超えた時点で落とす。
         let mut bytes = Vec::new();
-        // 本文の失敗も読み口の記録を先に見る（provider 側の `io_or_recorded` と同じ形）。
-        // 復号器は下層の `io::Error` を素通しするので結果は変わらないが、記録を取り切って
-        // 次のエントリへ持ち越さない。
+        // 本文の失敗は `io::Error` のまま来る（zip / flate2 は下層の失敗を包まず素通しする）
+        // ので、読み口の記録を見る必要が無い。記録を先に見るのは `zip` が `ZipError` に
+        // 包み直す `ZipArchive::new` / `by_index` の側（`zip_or_io`）。
         entry
             .take(MAX_ENTRY_SIZE + 1)
             .read_to_end(&mut bytes)
-            .map_err(|e| io_err(archive_path, failure.take().unwrap_or(e)))?;
+            .map_err(|e| io_err(archive_path, e))?;
         if bytes.len() as u64 > MAX_ENTRY_SIZE {
             return Err(SettingsArchiveError::EntryTooLarge {
                 name,
