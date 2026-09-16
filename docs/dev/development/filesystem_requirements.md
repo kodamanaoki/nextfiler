@@ -132,15 +132,18 @@ FS は 0 を入れる。**FS 固有のフラグを生で載せてはならない
 ### 3.2 よく上書きするデフォルトありメソッド
 
 - `open_read(path)` — 読み取りストリーム。既定は `Unsupported` エラー。**読めるなら実装必須**。
-- `open_read_bounded(path, limit)` — 先頭 `limit` バイトまでの読み取りストリーム（#1091）。既定は
+- `open_read_bounded(path, limit, cancel)` — 先頭 `limit` バイトまでの読み取りストリーム（#1091）。既定は
   `open_read()` + `take(limit)` で、**遅延ストリームを返す FS はこのままでよい**（途中で drop すれば
-  以降の転送は起きない）。上書きが要るのは次の 2 種類:
+  以降の転送は起きない）。`cancel` は読み口が止められる FS へ届けるための口（#2108）——書庫は
+  `ArchiveProvider::read_entry_bounded()` へ渡して NAS の一過性エラーからの再開待ちと tar 系の
+  エントリ境界で効かせ、provider の失敗はキャンセル済みなら `OperationCancelled` へ畳む
+  （`list_directory` と同じ規則）。既定実装はトークンを見ない。上書きが要るのは次の 2 種類:
   - **`open_read()` が実体を丸ごと構築してから返す FS** — `ArchiveFileSystem` は
     `ArchiveProvider::read_entry()` でエントリ全体を `Vec<u8>` へ展開してから `Cursor` を返すため、
     読み側で打ち切っても戻ってきた時点で手遅れ。`ArchiveProvider::read_entry_bounded()` へ委譲して
     展開量そのものを抑える。
   - **`open_read()` を他 FS へ委譲する FS** — `SearchFileSystem` のように委譲するなら
-    `open_read_bounded()` も同じ相手へ転送する。既定のままだと委譲先の上書きが呼ばれず、防御が
+    `open_read_bounded()` も同じ相手へ `cancel` ごと転送する。既定のままだと委譲先の上書きが呼ばれず、防御が
     黙って無効になる。
 
   「サイズを見てから読む」形の事前ガードだけでは足りない。`FileItem::size` は FS 由来の**申告値**で、

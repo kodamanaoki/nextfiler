@@ -482,8 +482,11 @@ impl ArchiveProvider for XarArchiveProvider {
 
 **`cancel` は読み口へそのまま渡す（#2090）**。`ArchiveSource::open(archive_path, cancel)` に
 渡すと、NAS の一過性エラーからの再開待ちを止められる。`Some` で来るのは一覧
-（`ArchiveFileSystem::list_directory`）だけで、`exists` / `get_item` / プレビュー・内容検索・
-ネスト進入の `read_entry` 系は `FileSystem` 側にトークンの口が無いため `None` で来る。
+（`ArchiveFileSystem::list_directory`）と、`FileSystem::open_read_bounded` 経由の `read_entry_bounded`
+のうちトークンを持つ呼び出し元——内容検索（`SearchFileSystem::walk`）と重複検索の先頭ハッシュ
+（`DuplicateScanJob::hash_file`）——である（#2108）。`exists` / `get_item` / `read_entry`（無制限の
+`open_read`）は `FileSystem` 側にトークンの口が無く、プレビュー・ネスト進入（UI スレッド）・
+リンク解決は口があっても出所にトークンが無いため `None` で来る。
 位置指定で読める形式（zip の中央ディレクトリ、7z / cab のヘッダー、iso のディレクトリレコード、
 単体圧縮のヘッダー・フッター）では、provider 側でトークンを見て自前で中断する必要はない。
 
