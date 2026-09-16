@@ -6733,9 +6733,15 @@ impl FileOperationController {
 
     /// 書庫まるごとの展開の対象・FS・既定の展開先を一組で決める（#2113）。
     ///
-    /// アクティブペインが横断集約一覧（`pinned://` / `tag://{id}`）を開いているときは
-    /// [`Self::cross_fs_listing_extract_target`] へ委譲する。それ以外は従来どおり、選択 1 件と
-    /// ペインのカレント FS、既定の展開先はカレント（＝書庫の置かれているフォルダー）。
+    /// フォーカスが一覧にあり、アクティブペインが横断集約一覧（`pinned://` / `tag://{id}`）を
+    /// 開いているときは [`Self::cross_fs_listing_extract_target`] へ委譲する。それ以外は従来
+    /// どおり、選択 1 件とペインのカレント FS、既定の展開先はカレント（＝書庫の置かれている
+    /// フォルダー）。
+    ///
+    /// フォーカスの条件を付けるのは [`Self::compress_target`] と同じ理由——横断分岐は一覧の
+    /// 選択から対象を採るので、ツリーにフォーカスがあるときまで入れると、未マークの門番
+    /// （`MarkTarget::ListOnlyInArchive` は書庫の外を「フォーカス追随」と分類する）が
+    /// 素通りした状態で一覧のカーソル行を展開することになる。
     ///
     /// `as_compressible()` の門番は両経路の合流後の 1 か所——`ExtractJob` がソース（書庫）側 FS
     /// の圧縮能力を要求するので、どちらの経路でも**書庫を持つ FS**で見る。
@@ -6744,17 +6750,19 @@ impl FileOperationController {
         let current = state.ui.pane_manager.panes[active_idx]
             .get_current_path()
             .clone();
-        let (path, fs, initial_dest) =
-            if crate::application::navigator::is_cross_fs_listing(&current) {
-                Self::cross_fs_listing_extract_target(state)?
-            } else {
-                let paths = Self::get_selected_paths(state);
-                if paths.len() != 1 {
-                    return Err(ExtractRefusal::Empty);
-                }
-                let fs = state.ui.pane_manager.panes[active_idx].get_current_fs();
-                (paths[0].clone(), fs, current.to_input_default())
-            };
+        let (path, fs, initial_dest) = if state.ui.layout_state.last_focused_pane
+            == FocusedPane::ListView
+            && crate::application::navigator::is_cross_fs_listing(&current)
+        {
+            Self::cross_fs_listing_extract_target(state)?
+        } else {
+            let paths = Self::get_selected_paths(state);
+            if paths.len() != 1 {
+                return Err(ExtractRefusal::Empty);
+            }
+            let fs = state.ui.pane_manager.panes[active_idx].get_current_fs();
+            (paths[0].clone(), fs, current.to_input_default())
+        };
 
         if fs.as_compressible().is_none() {
             return Err(ExtractRefusal::Unsupported);
