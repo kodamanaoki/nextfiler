@@ -170,7 +170,7 @@ metadata を持たない）。`fs::metadata(path)` → `open(path)` の 2 操作
 `ArchiveSource::with_opener(script, Duration::ZERO, None)` で読み口にする。そのため provider は
 **開く処理（`ArchiveSource::open` を呼ぶ側）と、読み口を受け取って走査・復号する処理を分けて
 おく**（`zip_provider::open_archive_with` / `zst_provider::decode_prefix<O: SourceOpener>` /
-`tar_provider` の `*_in`）。置く定型は 2 本で、`gz_provider.rs` の末尾 2 テストが手本:
+`tar_provider::open_tar_with` と、それが返す書庫を受け取る `*_in`）。置く定型は 2 本で、`gz_provider.rs` の末尾 2 テストが手本:
 
 | テスト | 落ちる条件 |
 | --- | --- |
@@ -382,6 +382,11 @@ enum を持つ（#866）。目的が違うため統合していない——閲�
   目的のエントリまで（一覧なら末尾まで）本文を読み飛ばす。走査ループ（`list_entries_in` /
   `list_directory_in` / `exists_in` / `read_entry_in`）は各エントリの先頭で `check_cancellation` を
   呼ぶ。開く処理（`open_tar`）と分けてあるのは、読み口を差し替えたテストから呼ぶため。
+- **失敗は読み口の記録を先に見て分類する（#2120）**: `open_tar_with` が `(tar::Archive, SourceFailure)` を
+  返し、走査ループの `map_err` はすべて `tar_failure_or_io`（`failure_or_io` への委譲）を通す。
+  `read_entry_in` の本文読み（`read_prefix`）は `io_or_recorded`。`exists_in` は `bool` なので対象外。
+  `tar` と各復号器は読み口の `io::Error` を包まずに返すが、`to_string()` で `ArchiveError` に潰すと
+  `raw_os_error` が落ちて NAS の瞬断が「書庫が壊れている」に化ける。
 
 ### GzArchiveProvider
 
