@@ -20,8 +20,8 @@
 //! 不正な正規表現はプレビュー段階でサマリ欄にメッセージを出し、実行を抑止する。
 
 use std::cell::RefCell;
-use std::collections::HashSet;
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -1000,11 +1000,36 @@ fn read_pad_target(window: HWND) -> NumberTarget {
     }
 }
 
-/// 対象フォルダーを 1 度だけ列挙し、既存パスの集合（`case` で正規化）を作る。
+/// 既存ファイル衝突の判定に使う、親フォルダーごとの既存パス集合（`case` で正規化済み）。
 ///
-/// 全項目が同一フォルダー配下でなければ `None`（この UI の対象は「カレントフォルダー内の選択
-/// ファイル」なので通常は同一だが、そうでない入力を静かに誤判定しないため）。列挙に失敗した
-/// 場合も `None` を返し、呼び出し側は `fs.exists` の逐次問い合わせへ落ちる。
+/// [`collect_existing`] が作る。列挙できなかった親は載らず、その親配下の問い合わせだけ
+/// [`FileSystem::exists`] へ落ちる（[`Self::exists`]）。
+struct ExistingSnapshot(HashMap<PathBuf, HashSet<String>>);
+
+impl ExistingSnapshot {
+    /// `path` が既に存在するか。親が列挙済みなら集合引き、そうでなければ `fs.exists`。
+    ///
+    /// 親を持たないパス（ルートや、`compute_new_path` が親無しの旧パスから作る裸の名前）は
+    /// 集合に載りようがないので `fs.exists` へ落ちる。
+    fn exists(&self, fs: &dyn FileSystem, case: NameEquivalence, path: &Path) -> bool {
+        match path.parent().and_then(|parent| self.0.get(parent)) {
+            Some(set) => set.contains(&case.key(path)),
+            None => fs.exists(path),
+        }
+    }
+}
+
+/// 対象の親フォルダーを**それぞれ 1 度だけ**列挙し、親ごとの既存パス集合（`case` で正規化）を
+/// 作る。
+///
+/// 親は `items` の `parent()` を重複排除した集合。列挙に失敗した親は結果に載せず、呼び出し側は
+/// その親配下だけ `fs.exists` の逐次問い合わせへ落ちる（[`ExistingSnapshot::exists`]）。
+///
+/// かつては「全項目が同一フォルダー配下」のときだけ列挙し、そうでなければ全件を `fs.exists`
+/// へ落としていた。「この UI の対象はカレントフォルダー内の選択ファイルなので通常は同一」が
+/// 前提だったが、検索結果（`search://`）と横断集約一覧（`tag://{id}`, #2114）からの入口では
+/// 行がほぼ常に別フォルダーで、必ず逐次問い合わせに落ちていた。NAS（`Path::exists()` が SMB で
+/// 数十秒ブロックする、#881）や接続型 FS の行が混ざると入力 1 文字ごとに UI が止まる（#2130）。
 ///
 /// 集合はダイアログを開いた時点のスナップショットで、表示中に外部でファイルが増減しても
 /// 追随しない。プレビューの衝突表示が実態とずれ得るが、実行時の `rename` 自体は失敗として
@@ -1018,24 +1043,30 @@ fn read_pad_target(window: HWND) -> NumberTarget {
 /// 大小解釈に従う。
 ///
 /// トレードオフ（判断の記録）: 入力のたびの「選択件数 × `exists`」を、開くとき 1 回の
-/// 「フォルダー全列挙」へ移し替えている。巨大フォルダーで少数だけ選んだ場合はこの 1 回が
-/// 逆に重くなるが、(1) そのフォルダーは直前に一覧表示で同等の列挙を済ませている、
-/// (2) 重い側が 1 回きりで入力操作には乗らない、の 2 点から全列挙で一律に扱う。件数で
-/// 経路を切り替える案は分岐が増えるわりに得が小さいため採らない。
+/// 「親フォルダーごとの全列挙」へ移し替えている。開くときのコストは親の数に比例し、巨大
+/// フォルダーで少数だけ選んだ場合はその 1 回が逆に重くなるが、(1) 通常一覧ではそのフォルダーは
+/// 直前に一覧表示で同等の列挙を済ませている、(2) 重い側が開くとき 1 回きりで入力操作には
+/// 乗らない、の 2 点から全列挙で一律に扱う。件数で経路を切り替える案は分岐が増えるわりに
+/// 得が小さいため採らない。
 fn collect_existing(
     fs: &Arc<dyn FileSystem>,
     items: &[(PathBuf, String)],
     case: NameEquivalence,
-) -> Option<HashSet<String>> {
-    let parent = items.first()?.0.parent()?.to_path_buf();
-    if items
+) -> ExistingSnapshot {
+    let parents: HashSet<PathBuf> = items
         .iter()
-        .any(|(p, _)| p.parent() != Some(parent.as_path()))
-    {
-        return None;
-    }
-    let entries = crate::domain::file_system::collect_directory(fs.as_ref(), &parent).ok()?;
-    Some(entries.iter().map(|item| case.key(&item.path)).collect())
+        .filter_map(|(p, _)| p.parent().map(Path::to_path_buf))
+        .collect();
+    let map = parents
+        .into_iter()
+        .filter_map(|parent| {
+            let entries =
+                crate::domain::file_system::collect_directory(fs.as_ref(), &parent).ok()?;
+            let set = entries.iter().map(|item| case.key(&item.path)).collect();
+            Some((parent, set))
+        })
+        .collect();
+    ExistingSnapshot(map)
 }
 
 /// プランを実行してよいか。変更対象が 1 件以上あり、かつ衝突が 1 件も無いときだけ実行を許す。
@@ -1084,20 +1115,19 @@ struct DialogState {
     /// リネーム対象の `(パス, 表示名)`。呼び出し側の選択順（＝一覧のソート順）を保つ。
     /// 連番の採番順はこの並びに従う。
     items: Vec<(PathBuf, String)>,
-    /// 既存ファイル衝突の判定に使う FS。[`existing`](Self::existing) を作れなかったときの
+    /// 既存ファイル衝突の判定に使う FS。[`existing`](Self::existing) に載らない親配下の
     /// フォールバック（1 件ずつ `exists` を問い合わせる）に使う。
     fs: Arc<dyn FileSystem>,
     /// 対象 FS がパスの大小を区別するか（#970）。[`existing`](Self::existing) の集合を作った
     /// ときと同じ値を [`build_plan`] へ渡し、衝突判定のキーを一致させる。
     case: NameEquivalence,
-    /// 対象フォルダーの既存パス集合（[`case`](Self::case) で正規化済み）。
+    /// 対象の親フォルダーごとの既存パス集合（[`case`](Self::case) で正規化済み）。
     ///
-    /// 既存ファイル衝突の判定を**ダイアログを開いた時点の 1 回の列挙**で賄うためのキャッシュ。
-    /// 入力 1 文字ごとに選択件数ぶんの `fs.exists` を UI スレッドで叩くと、大量選択や
+    /// 既存ファイル衝突の判定を**ダイアログを開いた時点の親ごと 1 回の列挙**で賄うための
+    /// キャッシュ。入力 1 文字ごとに選択件数ぶんの `fs.exists` を UI スレッドで叩くと、大量選択や
     /// ネットワーク FS（`sftp://` / `ftp://` / クラウド）で入力が固まるため事前に読む。
-    /// 列挙できなかった場合（対象が複数フォルダーにまたがる・列挙失敗）は `None` とし、
-    /// 従来どおり `fs.exists` へ落とす。
-    existing: Option<HashSet<String>>,
+    /// 列挙できなかった親の配下だけ、従来どおり `fs.exists` へ落とす。
+    existing: ExistingSnapshot,
     /// 操作とそのパラメーター。コントロールから毎回読み直す。
     inputs: RuleInputs,
     scope: ExtensionScope,
@@ -1794,18 +1824,10 @@ impl DialogState {
             }
         };
         let case = self.case;
-        let plan = match &self.existing {
-            Some(set) => build_plan(&self.items, rule.as_ref(), self.scope, case, |p| {
-                set.contains(&case.key(p))
-            }),
-            None => {
-                let fs = &self.fs;
-                build_plan(&self.items, rule.as_ref(), self.scope, case, |p| {
-                    fs.exists(p)
-                })
-            }
-        };
-        self.plan = plan;
+        let fs = self.fs.as_ref();
+        self.plan = build_plan(&self.items, rule.as_ref(), self.scope, case, |p| {
+            self.existing.exists(fs, case, p)
+        });
     }
 
     fn refresh_list(&self, window: HWND) {
@@ -2128,6 +2150,7 @@ impl BatchRenameDialog {
 mod tests {
     use super::*;
     use crate::application::batch_rename::RenamePlanEntry;
+    use crate::tests::mocks::file_system_mock::{CallLog, MockFileSystem};
 
     fn entry(status: EntryStatus) -> RenamePlanEntry {
         RenamePlanEntry {
@@ -2144,6 +2167,142 @@ mod tests {
             .iter()
             .map(|n| (PathBuf::from(format!("C:\\d\\{n}")), n.to_string()))
             .collect()
+    }
+
+    // ---- 既存衝突のスナップショット（#2130） ----
+
+    /// モックの `list_directory` は登録済みの親なら内部で `exists` を呼ばないので、
+    /// 記録に残る `Exists` はすべて [`ExistingSnapshot::exists`] のフォールバック由来になる。
+    fn listing(parent: &str, names: &[&str]) -> Vec<crate::domain::file_system::FileItem> {
+        names
+            .iter()
+            .map(|n| {
+                crate::domain::file_system::FileItem::new(
+                    n.to_string(),
+                    PathBuf::from(parent).join(n),
+                    crate::domain::file_system::FileType::File,
+                    0,
+                    None,
+                    0,
+                )
+            })
+            .collect()
+    }
+
+    fn count_listings(calls: &[CallLog]) -> usize {
+        calls
+            .iter()
+            .filter(|c| matches!(c, CallLog::ListDirectory(_)))
+            .count()
+    }
+
+    fn exists_probes(calls: &[CallLog]) -> Vec<PathBuf> {
+        calls
+            .iter()
+            .filter_map(|c| match c {
+                CallLog::Exists(p) => Some(p.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// 別フォルダーにまたがる対象（`search://` / `tag://{id}` からの入口）でも、列挙は
+    /// **親ごとに 1 回**で、その後の問い合わせは何度繰り返しても `fs.exists` へ落ちない（#2130）。
+    ///
+    /// 旧実装は「全項目が同一フォルダー」でなければ集合を作らず、入力 1 文字ごとに選択件数ぶん
+    /// `exists` を UI スレッドで叩いていた。
+    #[test]
+    fn collect_existing_lists_each_parent_once_for_scattered_items() {
+        let mock = Arc::new(MockFileSystem::new(vec![]));
+        mock.set_directory_listing(
+            PathBuf::from("C:\\a"),
+            listing("C:\\a", &["x.txt", "z.txt"]),
+        );
+        mock.set_directory_listing(PathBuf::from("C:\\b"), listing("C:\\b", &["y.txt"]));
+        let fs: Arc<dyn FileSystem> = mock.clone();
+        let items = vec![
+            (PathBuf::from("C:\\a\\x.txt"), "x.txt".to_string()),
+            (PathBuf::from("C:\\b\\y.txt"), "y.txt".to_string()),
+            (PathBuf::from("C:\\a\\z.txt"), "z.txt".to_string()),
+        ];
+        let case = fs.name_equivalence();
+
+        let snapshot = collect_existing(&fs, &items, case);
+
+        // 入力 2 回分（1 文字ごとの再計算）を模して、全項目の新パスを 2 周問い合わせる。
+        for round in ["n", "ne"] {
+            for (old, _) in &items {
+                let new_path = old.with_file_name(format!("{round}.txt"));
+                assert!(!snapshot.exists(fs.as_ref(), case, &new_path));
+            }
+        }
+
+        let calls = mock.get_calls();
+        assert_eq!(count_listings(&calls), 2, "親ごとに 1 回の列挙: {calls:?}");
+        assert!(
+            exists_probes(&calls).is_empty(),
+            "列挙済みの親配下で exists が呼ばれた: {calls:?}"
+        );
+    }
+
+    /// 集合は親ごとに分かれ、同名でも別の親では衝突にならない。比較キーは `case` で正規化する
+    /// （#970: `IgnoreCase` なら大小違いも衝突）。
+    #[test]
+    fn existing_snapshot_distinguishes_parents() {
+        let mock = MockFileSystem::new(vec![]);
+        mock.set_directory_listing(PathBuf::from("C:\\a"), listing("C:\\a", &["x.txt"]));
+        mock.set_directory_listing(
+            PathBuf::from("C:\\b"),
+            listing("C:\\b", &["y.txt", "taken.txt"]),
+        );
+        let fs: Arc<dyn FileSystem> = Arc::new(mock);
+        let items = vec![
+            (PathBuf::from("C:\\a\\x.txt"), "x.txt".to_string()),
+            (PathBuf::from("C:\\b\\y.txt"), "y.txt".to_string()),
+        ];
+        let case = fs.name_equivalence();
+        assert_eq!(case, NameEquivalence::IgnoreCase);
+
+        let snapshot = collect_existing(&fs, &items, case);
+
+        assert!(snapshot.exists(fs.as_ref(), case, Path::new("C:\\b\\taken.txt")));
+        assert!(snapshot.exists(fs.as_ref(), case, Path::new("C:\\b\\TAKEN.TXT")));
+        assert!(!snapshot.exists(fs.as_ref(), case, Path::new("C:\\a\\taken.txt")));
+    }
+
+    /// 列挙に失敗した親の配下**だけ** `fs.exists` へ落ちる。列挙できた親の配下は集合引きのまま。
+    ///
+    /// 落ちる条件: 1 親の失敗で全体を `exists` へ落とす（旧設計の名残）／失敗した親を空集合で
+    /// 載せて `exists` を呼ばない（その親の既存ファイルを取りこぼす）。
+    #[test]
+    fn existing_snapshot_falls_back_to_exists_only_for_unlisted_parent() {
+        // `C:\b` は登録も実在もしないので `list_directory` が `PathNotFound` で失敗する。
+        // `C:\b\new.txt` だけ実在させ、フォールバックが本物の答えを返すことも見る。
+        let mock = Arc::new(MockFileSystem::new(vec!["C:\\b\\new.txt"]));
+        mock.set_directory_listing(PathBuf::from("C:\\a"), listing("C:\\a", &["x.txt"]));
+        let fs: Arc<dyn FileSystem> = mock.clone();
+        let items = vec![
+            (PathBuf::from("C:\\a\\x.txt"), "x.txt".to_string()),
+            (PathBuf::from("C:\\b\\y.txt"), "y.txt".to_string()),
+        ];
+        let case = fs.name_equivalence();
+
+        let snapshot = collect_existing(&fs, &items, case);
+        // 収集中の記録（列挙失敗時にモックが内部で呼ぶ `exists(C:\b)`）は問い合わせと区別する。
+        let before = mock.get_calls().len();
+
+        for _ in 0..2 {
+            assert!(!snapshot.exists(fs.as_ref(), case, Path::new("C:\\a\\new.txt")));
+            assert!(snapshot.exists(fs.as_ref(), case, Path::new("C:\\b\\new.txt")));
+        }
+
+        let calls = mock.get_calls();
+        let probes = exists_probes(&calls[before..]);
+        assert_eq!(
+            probes,
+            vec![PathBuf::from("C:\\b\\new.txt"); 2],
+            "列挙できなかった親の配下だけが exists へ落ちる: {calls:?}"
+        );
     }
 
     /// 状態表示は全バリアントを網羅し、未対応で空文字になる列を作らない。
