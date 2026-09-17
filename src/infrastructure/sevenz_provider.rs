@@ -257,33 +257,33 @@ impl ArchiveProvider for SevenZArchiveProvider {
         Ok(entries)
     }
 
-    fn exists(&self, archive_path: &Path, entry_path: &Path, cancel: Option<&AtomicBool>) -> bool {
+    fn exists(
+        &self,
+        archive_path: &Path,
+        entry_path: &Path,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<bool, AppError> {
         let path_str = normalize_path(&entry_path.to_string_lossy());
         let path_str = path_str.trim_end_matches('/').to_string();
 
         // **ルートは書庫を開かずに「在る」と答える**（gz / xz / zst / lz4 / cab / iso と同じ順序）。
         //
-        // 開いてから答えると、鍵の要る書庫で `exists("") == false` になり、`ArchiveSchemeProvider`
-        // が理由を持たない `PathNotFound`（「パスが見つかりません」）へ潰してしまう。`exists` は
-        // `bool` なので「鍵が要る」を表せず、**そこで潰すと列挙まで辿り着けない**——つまり
-        // ヘッダー暗号化 7z を開こうとしたときにプロンプトを出す経路（#1397）が成立しない。
         // ルートが在るかどうかは書庫ファイルそのものの話で、**読めるかどうかは列挙の仕事**。
+        // 子パスは鍵が要れば `Err(ArchivePasswordRequired)` として上がる（#2127）——ヘッダー
+        // 暗号化 7z を開こうとしたときにプロンプトを出す経路（#1397）はここで成立する。
         if path_str.is_empty() {
-            return true;
+            return Ok(true);
         }
 
-        let reader = match self.open_reader(archive_path, cancel) {
-            Ok((r, _failure)) => r,
-            Err(_) => return false,
-        };
+        let (reader, _failure) = self.open_reader(archive_path, cancel)?;
 
         let dir_prefix = format!("{}/", path_str);
 
-        reader.archive().files.iter().any(|e| {
+        Ok(reader.archive().files.iter().any(|e| {
             let name = normalize_path(e.name());
             let name_trimmed = name.trim_end_matches('/');
             name_trimmed == path_str || name.starts_with(&dir_prefix)
-        })
+        }))
     }
 
     fn read_entry(
@@ -514,10 +514,26 @@ mod tests {
         assert!(entries.iter().any(|e| e.name == "folder" && e.is_dir));
 
         // exists
-        assert!(provider.exists(&archive_path, Path::new("hello.txt"), None));
-        assert!(provider.exists(&archive_path, Path::new("folder"), None));
-        assert!(provider.exists(&archive_path, Path::new("folder/inner.txt"), None));
-        assert!(!provider.exists(&archive_path, Path::new("nonexistent"), None));
+        assert!(
+            provider
+                .exists(&archive_path, Path::new("hello.txt"), None)
+                .unwrap()
+        );
+        assert!(
+            provider
+                .exists(&archive_path, Path::new("folder"), None)
+                .unwrap()
+        );
+        assert!(
+            provider
+                .exists(&archive_path, Path::new("folder/inner.txt"), None)
+                .unwrap()
+        );
+        assert!(
+            !provider
+                .exists(&archive_path, Path::new("nonexistent"), None)
+                .unwrap()
+        );
 
         // list_directory (root)
         let root = provider
@@ -569,15 +585,21 @@ mod tests {
 
         // exists
         assert!(
-            provider.exists(&archive_path, Path::new("a"), None),
+            provider
+                .exists(&archive_path, Path::new("a"), None)
+                .unwrap(),
             "Implicit dir 'a' should exist"
         );
         assert!(
-            provider.exists(&archive_path, Path::new("a/b"), None),
+            provider
+                .exists(&archive_path, Path::new("a/b"), None)
+                .unwrap(),
             "Implicit dir 'a/b' should exist"
         );
         assert!(
-            provider.exists(&archive_path, Path::new("a/b/c.txt"), None),
+            provider
+                .exists(&archive_path, Path::new("a/b/c.txt"), None)
+                .unwrap(),
             "File 'a/b/c.txt' should exist"
         );
 
@@ -766,10 +788,10 @@ mod tests {
     /// **ルートは鍵が無くても「在る」と答える**（#1397。実機検証で見つけた欠陥の回帰）。
     ///
     /// `ArchiveSchemeProvider::resolve` は `exists(internal_path)` が偽なら理由を持たない
-    /// [`AppError::PathNotFound`]（「パスが見つかりません」）へ潰す。`exists` は `bool` なので
-    /// 「鍵が要る」を表せず、**ここで偽を返すと列挙まで辿り着けない**——つまり `archive://` を
-    /// 開こうとしてプロンプトを出す経路が成立しなくなる。実際、開いてから答えていたときは
-    /// ヘッダー暗号化 7z を開くと「パスが見つかりません」で終わっていた。
+    /// [`AppError::PathNotFound`]（「パスが見つかりません」）へ潰す。**ここで偽を返すと列挙まで
+    /// 辿り着けない**——つまり `archive://` を開こうとしてプロンプトを出す経路が成立しなくなる。
+    /// 実際、開いてから答えていたときはヘッダー暗号化 7z を開くと「パスが見つかりません」で
+    /// 終わっていた。子パスは鍵が無ければ `Err(ArchivePasswordRequired)` として上がる（#2127）。
     ///
     /// 単体で `list_entries` を突く検査では**この穴は見えない**（あちらは正しく
     /// `ArchivePasswordRequired` を返していた）。境界はルートの `exists` にある。
@@ -787,11 +809,14 @@ mod tests {
         ));
 
         assert!(
-            provider.exists(&archive_path, Path::new(""), None),
+            provider.exists(&archive_path, Path::new(""), None).unwrap(),
             "ルートが「無い」と答えると、鍵を尋ねる前に PathNotFound へ潰れる"
         );
-        // 中のエントリは鍵が無ければ判定できないので、従来どおり偽のまま。
-        assert!(!provider.exists(&archive_path, Path::new("secret.txt"), None));
+        // 中のエントリは鍵が無ければ判定できないので「分からない」＝`Err(ArchivePasswordRequired)`。
+        assert!(matches!(
+            provider.exists(&archive_path, Path::new("secret.txt"), None),
+            Err(AppError::ArchivePasswordRequired(_))
+        ));
     }
 
     /// **ヘッダーが平文なら、鍵が無くても一覧は出る。**

@@ -146,28 +146,32 @@ impl ArchiveProvider for RarArchiveProvider {
         Ok(entries)
     }
 
-    fn exists(&self, archive_path: &Path, entry_path: &Path, _cancel: Option<&AtomicBool>) -> bool {
-        let archive = match Archive::new(archive_path).open_for_listing() {
-            Ok(a) => a,
-            Err(_) => return false,
-        };
+    fn exists(
+        &self,
+        archive_path: &Path,
+        entry_path: &Path,
+        _cancel: Option<&AtomicBool>,
+    ) -> Result<bool, AppError> {
+        let archive = Archive::new(archive_path)
+            .open_for_listing()
+            .map_err(|e| AppError::ArchiveError(e.to_string().into()))?;
 
         let path_str = normalize_path(&entry_path.to_string_lossy());
         if path_str.is_empty() {
-            return true;
+            return Ok(true);
         }
 
         let dir_prefix = format!("{}/", path_str);
 
         for result in archive {
-            let Ok(header) = result else { continue };
+            let header = result.map_err(|e| AppError::ArchiveError(e.to_string().into()))?;
             let name = normalize_path(&header.filename.to_string_lossy());
             if name == path_str || name.starts_with(&dir_prefix) {
-                return true;
+                return Ok(true);
             }
         }
 
-        false
+        Ok(false)
     }
 
     fn read_entry(
@@ -329,10 +333,26 @@ mod tests {
         );
 
         // exists
-        assert!(provider.exists(&archive_path, Path::new("hello.txt"), None));
-        assert!(provider.exists(&archive_path, Path::new("folder"), None));
-        assert!(provider.exists(&archive_path, Path::new("folder/inner.txt"), None));
-        assert!(!provider.exists(&archive_path, Path::new("nonexistent"), None));
+        assert!(
+            provider
+                .exists(&archive_path, Path::new("hello.txt"), None)
+                .unwrap()
+        );
+        assert!(
+            provider
+                .exists(&archive_path, Path::new("folder"), None)
+                .unwrap()
+        );
+        assert!(
+            provider
+                .exists(&archive_path, Path::new("folder/inner.txt"), None)
+                .unwrap()
+        );
+        assert!(
+            !provider
+                .exists(&archive_path, Path::new("nonexistent"), None)
+                .unwrap()
+        );
 
         // list_directory (root)
         let root = provider
@@ -394,14 +414,22 @@ mod tests {
 
         // exists
         assert!(
-            provider.exists(&archive_path, Path::new("a"), None),
+            provider
+                .exists(&archive_path, Path::new("a"), None)
+                .unwrap(),
             "Implicit dir 'a' should exist"
         );
         assert!(
-            provider.exists(&archive_path, Path::new("a/b"), None),
+            provider
+                .exists(&archive_path, Path::new("a/b"), None)
+                .unwrap(),
             "Implicit dir 'a/b' should exist"
         );
-        assert!(provider.exists(&archive_path, Path::new("a/b/c.txt"), None));
+        assert!(
+            provider
+                .exists(&archive_path, Path::new("a/b/c.txt"), None)
+                .unwrap()
+        );
 
         // list_directory - root
         let root = provider

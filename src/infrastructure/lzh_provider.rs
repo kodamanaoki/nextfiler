@@ -352,22 +352,25 @@ impl ArchiveProvider for LzhArchiveProvider {
         Ok(entries)
     }
 
-    fn exists(&self, archive_path: &Path, entry_path: &Path, _cancel: Option<&AtomicBool>) -> bool {
+    fn exists(
+        &self,
+        archive_path: &Path,
+        entry_path: &Path,
+        _cancel: Option<&AtomicBool>,
+    ) -> Result<bool, AppError> {
         let path_str = normalize_path(&entry_path.to_string_lossy().replace('\\', "/"));
         if path_str.is_empty() {
-            return true;
+            return Ok(true);
         }
 
-        let Ok(entries) = read_all_entries(archive_path, &self.decoder_for(archive_path)) else {
-            return false;
-        };
+        let entries = read_all_entries(archive_path, &self.decoder_for(archive_path))?;
 
         if entries.iter().any(|e| e.path == path_str) {
-            return true;
+            return Ok(true);
         }
 
         let dir_prefix = format!("{}/", path_str);
-        entries.iter().any(|e| e.path.starts_with(&dir_prefix))
+        Ok(entries.iter().any(|e| e.path.starts_with(&dir_prefix)))
     }
 
     fn read_entry(
@@ -1013,7 +1016,7 @@ mod tests {
     fn test_lzh_exists_root() {
         let path = fixture_path();
         let provider = LzhArchiveProvider::default();
-        assert!(provider.exists(&path, Path::new(""), None));
+        assert!(provider.exists(&path, Path::new(""), None).unwrap());
     }
 
     #[test]
@@ -1024,18 +1027,22 @@ mod tests {
         // ルート直下のファイル・暗黙ディレクトリ・その配下のファイルをそれぞれ明示的に見る。
         for entry_path in [ROOT_FILE, SUBDIR, INNER_PATH] {
             assert!(
-                provider.exists(&path, Path::new(entry_path), None),
+                provider.exists(&path, Path::new(entry_path), None).unwrap(),
                 "{entry_path} はフィクスチャに存在する"
             );
         }
 
-        assert!(!provider.exists(&path, Path::new(MISSING), None));
+        assert!(!provider.exists(&path, Path::new(MISSING), None).unwrap());
         assert!(
-            !provider.exists(&path, Path::new(&format!("{SUBDIR}/{MISSING}")), None),
+            !provider
+                .exists(&path, Path::new(&format!("{SUBDIR}/{MISSING}")), None)
+                .unwrap(),
             "親ディレクトリが存在しても、その配下に無い名前は存在しない"
         );
         assert!(
-            !provider.exists(&path, Path::new(&SUBDIR[..SUBDIR.len() - 1]), None),
+            !provider
+                .exists(&path, Path::new(&SUBDIR[..SUBDIR.len() - 1]), None)
+                .unwrap(),
             "パスは前方一致ではなくコンポーネント単位で一致すべき"
         );
     }
@@ -1067,7 +1074,7 @@ mod tests {
         );
 
         assert!(
-            provider.exists(&path, Path::new(SUBDIR), None),
+            provider.exists(&path, Path::new(SUBDIR), None).unwrap(),
             "暗黙ディレクトリも存在するものとして扱うべき"
         );
     }

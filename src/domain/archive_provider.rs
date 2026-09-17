@@ -153,7 +153,17 @@ pub trait ArchiveProvider: Send + Sync {
     ///
     /// ファイルとしての一致、ディレクトリとしての一致（末尾 `/` 付き）、
     /// 暗黙的ディレクトリ（子エントリの存在による推定）を順に確認する実装が望ましい。
-    fn exists(&self, archive_path: &Path, entry_path: &Path, cancel: Option<&AtomicBool>) -> bool;
+    ///
+    /// `Ok(true)`＝在る、`Ok(false)`＝確かに無い、`Err`＝読めなかった（読み口の失敗・鍵が要る・
+    /// 取り消し）。**読めなかったを `Ok(false)` に畳まない**（NAS の瞬断が「存在しない」に化ける、
+    /// #2127）。ルート（空パス）は書庫を開かずに `Ok(true)` を返す——読めるかどうかは列挙の
+    /// 仕事（#1397）。
+    fn exists(
+        &self,
+        archive_path: &Path,
+        entry_path: &Path,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<bool, AppError>;
 
     /// `entry_path` のエントリ内容をバイト列として読み取る。
     ///
@@ -275,7 +285,7 @@ mod tests {
         ) -> Result<Vec<ArchiveEntry>, AppError> {
             unimplemented!()
         }
-        fn exists(&self, _: &Path, _: &Path, _: Option<&AtomicBool>) -> bool {
+        fn exists(&self, _: &Path, _: &Path, _: Option<&AtomicBool>) -> Result<bool, AppError> {
             unimplemented!()
         }
         fn read_entry(

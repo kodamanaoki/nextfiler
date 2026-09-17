@@ -306,22 +306,25 @@ impl ArchiveProvider for CabArchiveProvider {
         Ok(entries)
     }
 
-    fn exists(&self, archive_path: &Path, entry_path: &Path, cancel: Option<&AtomicBool>) -> bool {
+    fn exists(
+        &self,
+        archive_path: &Path,
+        entry_path: &Path,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<bool, AppError> {
         let path_str = normalize_cab_path(&entry_path.to_string_lossy());
         if path_str.is_empty() {
-            return true;
+            return Ok(true);
         }
 
-        let Ok(entries) = collect_all_entries(archive_path, cancel) else {
-            return false;
-        };
+        let entries = collect_all_entries(archive_path, cancel)?;
 
         if entries.iter().any(|e| e.path == path_str) {
-            return true;
+            return Ok(true);
         }
 
         let dir_prefix = format!("{}/", path_str);
-        entries.iter().any(|e| e.path.starts_with(&dir_prefix))
+        Ok(entries.iter().any(|e| e.path.starts_with(&dir_prefix)))
     }
 
     fn read_entry(

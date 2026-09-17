@@ -93,12 +93,17 @@ impl ArchiveProvider for ZstArchiveProvider {
         }
     }
 
-    fn exists(&self, archive_path: &Path, entry_path: &Path, _cancel: Option<&AtomicBool>) -> bool {
+    fn exists(
+        &self,
+        archive_path: &Path,
+        entry_path: &Path,
+        _cancel: Option<&AtomicBool>,
+    ) -> Result<bool, AppError> {
         let path_str = entry_path.to_string_lossy();
         if path_str.is_empty() {
-            return true;
+            return Ok(true);
         }
-        path_str == inner_name(archive_path)
+        Ok(path_str == inner_name(archive_path))
     }
 
     fn read_entry(

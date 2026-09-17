@@ -143,9 +143,16 @@ impl FileSystem for ArchiveFileSystem {
         Ok(())
     }
 
-    /// `path` に対応するエントリが存在するか返す。判定は `ArchiveProvider` に委譲する。
+    /// `path` に対応するエントリが存在するか返す。失敗は `false` に畳む互換形。
+    /// 区別が要る側は [`try_exists`](Self::try_exists) を使う。
     fn exists(&self, path: &Path) -> bool {
-        // `FileSystem::exists` にトークンの口が無いので `None`（`open_read` の doc を参照）。
+        self.try_exists(path).unwrap_or(false)
+    }
+
+    /// `path` に対応するエントリが存在するか返す。判定は `ArchiveProvider` に委譲する。
+    ///
+    /// `FileSystem::exists` にトークンの口が無いので `None`（`open_read` の doc を参照）。
+    fn try_exists(&self, path: &Path) -> Result<bool, AppError> {
         self.provider.exists(&self.archive_path, path, None)
     }
 
@@ -508,8 +515,8 @@ mod tests {
             ) -> Result<Vec<crate::domain::ArchiveEntry>, AppError> {
                 Ok(vec![])
             }
-            fn exists(&self, _: &Path, _: &Path, _: Option<&AtomicBool>) -> bool {
-                true
+            fn exists(&self, _: &Path, _: &Path, _: Option<&AtomicBool>) -> Result<bool, AppError> {
+                Ok(true)
             }
             fn read_entry(
                 &self,
@@ -605,8 +612,8 @@ mod tests {
                 *self.seen_token.lock().unwrap() = cancel.map(|c| c as *const AtomicBool as usize);
                 Ok(vec![])
             }
-            fn exists(&self, _: &Path, _: &Path, _: Option<&AtomicBool>) -> bool {
-                true
+            fn exists(&self, _: &Path, _: &Path, _: Option<&AtomicBool>) -> Result<bool, AppError> {
+                Ok(true)
             }
             fn read_entry(
                 &self,
@@ -661,8 +668,8 @@ mod tests {
             ) -> Result<Vec<crate::domain::ArchiveEntry>, AppError> {
                 Err(AppError::Io(std::io::Error::from_raw_os_error(59)))
             }
-            fn exists(&self, _: &Path, _: &Path, _: Option<&AtomicBool>) -> bool {
-                true
+            fn exists(&self, _: &Path, _: &Path, _: Option<&AtomicBool>) -> Result<bool, AppError> {
+                Ok(true)
             }
             fn read_entry(
                 &self,
@@ -724,8 +731,8 @@ mod tests {
             ) -> Result<Vec<crate::domain::ArchiveEntry>, AppError> {
                 Ok(vec![])
             }
-            fn exists(&self, _: &Path, _: &Path, _: Option<&AtomicBool>) -> bool {
-                true
+            fn exists(&self, _: &Path, _: &Path, _: Option<&AtomicBool>) -> Result<bool, AppError> {
+                Ok(true)
             }
             fn read_entry(
                 &self,
@@ -787,8 +794,8 @@ mod tests {
             ) -> Result<Vec<crate::domain::ArchiveEntry>, AppError> {
                 Ok(vec![])
             }
-            fn exists(&self, _: &Path, _: &Path, _: Option<&AtomicBool>) -> bool {
-                true
+            fn exists(&self, _: &Path, _: &Path, _: Option<&AtomicBool>) -> Result<bool, AppError> {
+                Ok(true)
             }
             fn read_entry(
                 &self,
@@ -829,6 +836,58 @@ mod tests {
         assert!(
             matches!(result, Err(AppError::Io(_))),
             "キャンセルされていない失敗は Io のはず: {result:?}"
+        );
+    }
+
+    /// **`try_exists` は provider の失敗をそのまま伝え、`exists` はそれを `false` に畳む**
+    /// （#2127）。`try_exists` が畳む変異、`exists` が `unwrap` 等で panic する変異で落ちる。
+    #[test]
+    fn try_exists_propagates_the_provider_failure_and_exists_folds_it() {
+        struct AlwaysFailingProvider;
+
+        impl ArchiveProvider for AlwaysFailingProvider {
+            fn supported_extensions(&self) -> &[&str] {
+                &["zip"]
+            }
+            fn list_entries(
+                &self,
+                _: &Path,
+                _: Option<&AtomicBool>,
+            ) -> Result<Vec<crate::domain::ArchiveEntry>, AppError> {
+                Ok(vec![])
+            }
+            fn list_directory(
+                &self,
+                _: &Path,
+                _: &Path,
+                _: Option<&AtomicBool>,
+            ) -> Result<Vec<crate::domain::ArchiveEntry>, AppError> {
+                Ok(vec![])
+            }
+            fn exists(&self, _: &Path, _: &Path, _: Option<&AtomicBool>) -> Result<bool, AppError> {
+                Err(AppError::Io(std::io::Error::from_raw_os_error(59)))
+            }
+            fn read_entry(
+                &self,
+                _: &Path,
+                _: &Path,
+                _: Option<&AtomicBool>,
+            ) -> Result<Vec<u8>, AppError> {
+                Ok(vec![])
+            }
+        }
+
+        let fs = ArchiveFileSystem::new(PathBuf::from("test.zip"), Arc::new(AlwaysFailingProvider));
+
+        let result = fs.try_exists(Path::new("a.txt"));
+        assert!(
+            matches!(&result, Err(AppError::Io(e)) if e.raw_os_error() == Some(59)),
+            "try_exists は provider の失敗をそのまま伝えるべき: {result:?}"
+        );
+
+        assert!(
+            !fs.exists(Path::new("a.txt")),
+            "exists は失敗を false に畳むべき"
         );
     }
 }

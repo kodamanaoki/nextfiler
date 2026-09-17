@@ -228,15 +228,19 @@ fn assert_exists(
 ) {
     let label = case.label;
     assert!(
-        provider.exists(archive_path, Path::new(""), None),
+        provider.exists(archive_path, Path::new(""), None).unwrap(),
         "{label}: ルート（空パス）は常に存在する"
     );
     assert!(
-        provider.exists(archive_path, Path::new("data.txt"), None),
+        provider
+            .exists(archive_path, Path::new("data.txt"), None)
+            .unwrap(),
         "{label}: 唯一のエントリは存在する"
     );
     assert!(
-        !provider.exists(archive_path, Path::new("other.txt"), None),
+        !provider
+            .exists(archive_path, Path::new("other.txt"), None)
+            .unwrap(),
         "{label}: 名前の異なるエントリは存在しない"
     );
 }

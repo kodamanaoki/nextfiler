@@ -1178,7 +1178,12 @@ mod tests {
         ) -> Result<Vec<ArchiveEntry>, AppError> {
             unimplemented!("open_archive_fs は列挙しない")
         }
-        fn exists(&self, _: &Path, _: &Path, _: Option<&std::sync::atomic::AtomicBool>) -> bool {
+        fn exists(
+            &self,
+            _: &Path,
+            _: &Path,
+            _: Option<&std::sync::atomic::AtomicBool>,
+        ) -> Result<bool, AppError> {
             unimplemented!("open_archive_fs は存在確認しない")
         }
         fn read_entry(
