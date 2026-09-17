@@ -690,26 +690,18 @@ impl FileOperationController {
         )
     }
 
-    /// 選択項目が並んでいた**一覧のロケーション**（#1319）。行の値が落ちていない一覧での
-    /// キー導出に使う（`source_keys(Some(..))`）。境界形へ落とす経路は
-    /// `TagController::transfer_tag_keys`（#2069）。
+    /// 選択項目が並んでいた**一覧のロケーション**（#1319）を、**出所の所在を明示して**引く
+    /// （`focused`。理由は [`selection_src_parent_for`](Self::selection_src_parent_for) と同じ、
+    /// #1364）。行の値が落ちていない一覧でのキー導出に使う（`source_keys(Some(..))`）。境界形へ
+    /// 落とす経路は `TagController::transfer_tag_keys`（#2069）。
     ///
     /// 対象の決め方は [`selection_src_parent`](Self::selection_src_parent) と同じ規則
     /// （`source_parent_location`）だが、**合成一覧を弾かない**。あちらが弾くのは move の
     /// 戻し先を一意に定められないからで、キーの導出には支障が無い——合成一覧の項目は
     /// `item.path` 自身が完全なロケーションなので、`identity_key_of` がそのまま解釈できる。
     ///
-    /// 本体（`open_rename_dialog` / `batch_rename_tag_follow`）は #2114 で押した時点のキー確定
-    /// （#2069 と同じ形）へ揃え、この経路を使わなくなった。以降は
-    /// `extracting_from_an_archive_takes_its_source_from_the_list_even_when_the_tree_has_focus`
-    /// が対照として読む——「対象と出所を同じ側から引く」規約自体はまだ生きている。
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(super) fn selection_listing(state: &WindowState) -> VirtualPath {
-        Self::selection_listing_for(state, state.ui.layout_state.last_focused_pane)
-    }
-
-    /// [`selection_listing`](Self::selection_listing) を、**出所の所在を明示して**引く。
-    /// 理由は [`selection_src_parent_for`](Self::selection_src_parent_for) と同じ（#1364）。
+    /// 周囲のフォーカスで引く版（`selection_listing`）は #2114 で無くした——単一 / 一括
+    /// リネームのキーを投函時に確定させて連れていく形（#2069）へ揃え、唯一の呼び出し元が消えた。
     pub(super) fn selection_listing_for(state: &WindowState, focused: FocusedPane) -> VirtualPath {
         let active_index = state.ui.pane_manager.active_pane_index();
         let current_path = state.ui.pane_manager.panes[active_index]
@@ -2635,6 +2627,9 @@ impl FileOperationController {
                         .and_then(|i| lv.item_at(i as usize).map(|item| (i as usize, item)))
                 });
             let Some((index, item)) = focused else {
+                // 行が引けない（ビュー不在・フォーカス行なし）ときは通常経路と同じくダイアログへ
+                // 落とす——門番は `handle_rename_path` 側の `rename_target` が受け持つ。
+                Self::handle_rename_path(state, window);
                 return;
             };
             match Self::cross_fs_listing_row_fs(state, active_idx, &item.name, &item.path) {
@@ -9631,8 +9626,7 @@ mod tests {
     /// 別々の接続先が混ざる選択はまとめて改名できない。
     #[test]
     fn a_tag_listing_batch_rename_requires_a_single_filesystem() {
-        use crate::presentation::windows::window_state::pane_test_support::create_test_state_observing_dialogs;
-        use crate::tests::mocks::{MockFileSystem, MockListView};
+        use crate::tests::mocks::MockFileSystem;
         use std::sync::Arc;
 
         // (a) ローカルとクラウドが混ざる横断集約一覧の選択は拒否される。
@@ -9665,46 +9659,33 @@ mod tests {
             );
         }
 
-        // (b) 同一 FS の複数選択（通常の一覧）は一括リネームダイアログへ進む（対照）。
+        // (b) 同じ `local` 上の別フォルダーの 2 行は一括リネームダイアログへ進む（対照）。
+        //     「別々のフォルダー」は拒否理由にならない——一括の新パスは行ごとの親から組む
+        //     （`compute_new_path`）ので、揃えるべきは FS だけ。
         {
-            let local = Arc::new(MockFileSystem::new(vec!["C:\\a\\x.txt", "C:\\b\\y.txt"]));
-            let (mut state, dialogs) = create_test_state_observing_dialogs(local);
-            let lv = MockListView::new();
-            for (i, path) in ["C:\\a\\x.txt", "C:\\b\\y.txt"].iter().enumerate() {
-                lv.model_items
-                    .lock()
-                    .unwrap()
-                    .push(crate::domain::FileItem::new(
-                        std::path::Path::new(path)
-                            .file_name()
-                            .unwrap()
-                            .to_string_lossy()
-                            .into_owned(),
-                        PathBuf::from(*path),
-                        crate::domain::FileType::File,
-                        0,
-                        None,
-                        0,
-                    ));
-                lv.checked_indices.lock().unwrap().push(i as i32);
-            }
-            *lv.item_count.lock().unwrap() = 2;
-            state.ui.pane_manager.panes[0].active_tab_mut().list_view = Some(Box::new(lv));
+            let rows = ["C:\\a\\x.txt", "C:\\b\\y.txt"];
+            let local = Arc::new(MockFileSystem::new(vec![]));
+            let (mut state, dialogs) = cross_fs_source_state_observing_dialogs(
+                local,
+                VirtualPath::from_string("tag://t1"),
+                &rows,
+                None,
+            );
             dialogs.push_batch_rename_result(None);
 
+            assert!(
+                FileOperationController::rename_target(&mut state).is_ok(),
+                "同一 FS なら Scattered にならない"
+            );
             with_modal_pump(&mut state, |s, w| {
                 FileOperationController::handle_rename_path(s, w)
             });
 
             let items = dialogs.batch_rename_items.lock().unwrap();
             assert_eq!(
-                items.len(),
-                2,
-                "同一 FS の 2 件は一括リネームダイアログへ渡る"
-            );
-            assert_eq!(
                 items.iter().map(|(p, _)| p.clone()).collect::<Vec<_>>(),
-                vec![PathBuf::from("C:\\a\\x.txt"), PathBuf::from("C:\\b\\y.txt")],
+                rows.iter().map(PathBuf::from).collect::<Vec<_>>(),
+                "同一 FS の 2 行は一括リネームダイアログへ渡る（パスは境界形）"
             );
         }
     }
