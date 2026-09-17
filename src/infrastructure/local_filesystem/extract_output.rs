@@ -31,8 +31,17 @@
 //! なければならない。[`ExtractOutput`] は 256 KiB・4096 バイト整列の窓（[`AlignedBuffer`]）に
 //! 入力を溜め、窓が満杯になるたびに書き出す。末尾の半端な長さは 4096 境界までゼロ詰めして
 //! 書いてから、**同一ハンドル**の `set_len` で論理長に切り詰める（実機で動作確認済み）。
+//!
+//! **開き直した先が同じファイルであることは、パスではなく同一性で確かめる**（#2102 と同じ規則。
+//! PR#2123 レビュー P2）。開き直しはパスで `open` するので、瞬断待ちの間に別プロセスが出力を
+//! rename して同名の別ファイルを置くと、長さの関門（`len() >= acked`）だけではそのファイルへ
+//! 残りを書き、`finish` で切り詰めてしまう。初回ハンドルの [`SourceFileId`] を保持し、開き直した
+//! ハンドル（再開でも `set_len` のやり直しでも）の同一性が違えば再開せずに中断する。
 
-use super::archive_source::{MAX_RETRIES, is_transient_network_error, pause_unless_cancelled};
+use super::archive_source::{
+    MAX_RETRIES, SourceFileId, SourceIdentity, is_transient_network_error, pause_unless_cancelled,
+    verify_reopened_identity,
+};
 use crate::infrastructure::network_path::is_network_path;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Seek, SeekFrom, Write};
@@ -85,6 +94,8 @@ pub trait OutputHandle {
     fn len(&self) -> io::Result<u64>;
     /// ファイル長を切り詰める／伸ばす。
     fn set_len(&self, len: u64) -> io::Result<()>;
+    /// このハンドルが指すファイルの同一性。`Ok(None)` は「取れない FS」で照合しない。
+    fn identity(&self) -> io::Result<Option<SourceFileId>>;
 }
 
 impl OutputHandle for File {
@@ -94,6 +105,10 @@ impl OutputHandle for File {
 
     fn set_len(&self, len: u64) -> io::Result<()> {
         File::set_len(self, len)
+    }
+
+    fn identity(&self) -> io::Result<Option<SourceFileId>> {
+        SourceIdentity::identity(self)
     }
 }
 
@@ -234,6 +249,9 @@ pub struct ExtractOutput<'a, O: OutputOpener = FileOutputOpener> {
     filled: usize,
     pause: Duration,
     cancellation_token: Option<&'a AtomicBool>,
+    /// 初回に作ったハンドルの同一性。開き直したハンドルをこれと照合する。
+    /// `None` は「この出力では同一性が取れない」で、照合しない。
+    identity: Option<SourceFileId>,
 }
 
 impl<'a> ExtractOutput<'a, FileOutputOpener> {
@@ -269,6 +287,17 @@ impl<'a, O: OutputOpener> ExtractOutput<'a, O> {
             }
             OutputMode::Cached => opener.create()?,
         };
+        // 同一性が取れないのは作れないのとは別で、書き口としては使える。照合を諦めるだけ
+        // にして、その事実は残す（`ArchiveSource::with_opener` と同じ扱い）。
+        let identity = match inner.identity() {
+            Ok(identity) => identity,
+            Err(e) => {
+                log::warn!(
+                    "展開先の出力の同一性が取れませんでした。開き直し先の照合は行いません: {e}"
+                );
+                None
+            }
+        };
         Ok(Self {
             opener,
             inner,
@@ -278,6 +307,7 @@ impl<'a, O: OutputOpener> ExtractOutput<'a, O> {
             filled: 0,
             pause,
             cancellation_token,
+            identity,
         })
     }
 
@@ -394,11 +424,14 @@ impl<'a, O: OutputOpener> ExtractOutput<'a, O> {
         }
     }
 
-    /// 開き直して `acked` へ seek する。開き直した先が `acked` より短ければ、相手が既に ack した
-    /// バイトを失っているということなので再開せず中断する。`raw_os_error` を持たない失敗で
-    /// 返す——[`recover`](Self::recover) はそれを「一過性でない」と読んで再試行しない。
+    /// 開き直して**同一性を照合し**、`acked` へ seek する。
+    ///
+    /// 開き直した先が初回と別のファイルなら（[`verify_reopened_identity`]）、あるいは
+    /// `acked` より短ければ（相手が既に ack したバイトを失っている）、再開せず中断する。
+    /// どちらも `raw_os_error` を持たない失敗で返す——[`recover`](Self::recover) はそれを
+    /// 「一過性でない」と読んで再試行しない。
     fn reopen_and_seek(&mut self) -> io::Result<()> {
-        let reopened = self.opener.reopen()?;
+        let reopened = self.reopen_same_file()?;
         let len = reopened.len()?;
         if len < self.acked {
             return Err(io::Error::other(format!(
@@ -411,20 +444,33 @@ impl<'a, O: OutputOpener> ExtractOutput<'a, O> {
         Ok(())
     }
 
+    /// 開き直して初回と同じファイルであることを確かめる。再開（[`reopen_and_seek`]）と
+    /// `set_len` のやり直し（[`set_len_with_retry`]）の両方がここを通る——切り詰めも別ファイルに
+    /// 掛けてはいけない。
+    ///
+    /// [`reopen_and_seek`]: Self::reopen_and_seek
+    /// [`set_len_with_retry`]: Self::set_len_with_retry
+    fn reopen_same_file(&mut self) -> io::Result<O::Output> {
+        let reopened = self.opener.reopen()?;
+        if let Some(expected) = self.identity {
+            // 取れなかった（`Err`）のは開き直しの失敗と同じ扱い——一過性ならもう一度開き直す。
+            verify_reopened_identity("展開先の出力", expected, reopened.identity()?)?;
+        }
+        Ok(reopened)
+    }
+
     /// `finish` の末尾切り詰め。一過性のネットワークエラーで失敗したら、reopen して
     /// **同じ新しいハンドル**で `set_len` をやり直す。
     fn set_len_with_retry(&mut self, logical_len: u64) -> io::Result<()> {
         let pause = self.pause;
         let token = self.cancellation_token;
         let mut first = true;
-        let opener = &mut self.opener;
-        let inner = &mut self.inner;
-        retry_transient_io("展開先の切り詰め", pause, token, move || {
+        retry_transient_io("展開先の切り詰め", pause, token, || {
             if !first {
-                *inner = opener.reopen()?;
+                self.inner = self.reopen_same_file()?;
             }
             first = false;
-            inner.set_len(logical_len)
+            self.inner.set_len(logical_len)
         })
     }
 }
@@ -432,6 +478,7 @@ impl<'a, O: OutputOpener> ExtractOutput<'a, O> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::infrastructure::local_filesystem::archive_source::SourceFileIdKind;
     use std::cell::RefCell;
     use std::rc::Rc;
     use windows::Win32::Foundation::ERROR_UNEXP_NET_ERR;
@@ -460,6 +507,11 @@ mod tests {
         /// 次の reopen でこの長さぶん末尾を削る（一度きり）。
         lose_tail_on_reopen: usize,
         mode: OutputMode,
+        /// 「パスの今のファイル」の同一性。`replace_on_reopen` で進む（別ファイルに置き換わった形）。
+        /// `None` は「同一性が取れない FS」。
+        identity: Option<u64>,
+        /// 次の reopen の前にパスの先を別ファイルへ置き換える（一度きり）。
+        replace_on_reopen: bool,
     }
 
     impl MockStore {
@@ -473,6 +525,8 @@ mod tests {
                 fail_create: None,
                 lose_tail_on_reopen: 0,
                 mode,
+                identity: Some(1),
+                replace_on_reopen: false,
             }
         }
     }
@@ -491,6 +545,8 @@ mod tests {
     struct MockOutput {
         store: Rc<RefCell<MockStore>>,
         pos: u64,
+        /// 開いた時点の同一性（開いたハンドルは置き換えの影響を受けない）。
+        identity: Option<u64>,
     }
 
     impl Write for MockOutput {
@@ -556,6 +612,12 @@ mod tests {
             store.data.resize(len as usize, 0);
             Ok(())
         }
+
+        fn identity(&self) -> io::Result<Option<SourceFileId>> {
+            Ok(self
+                .identity
+                .map(|index| SourceFileId::for_test(SourceFileIdKind::Extended, index)))
+        }
     }
 
     impl OutputOpener for MockOpener {
@@ -572,10 +634,12 @@ mod tests {
             }
             store.data.clear();
             store.writes.clear();
+            let identity = store.identity;
             drop(store);
             Ok(MockOutput {
                 store: self.store.clone(),
                 pos: 0,
+                identity,
             })
         }
 
@@ -588,10 +652,17 @@ mod tests {
                 store.data.truncate(new_len);
                 store.lose_tail_on_reopen = 0;
             }
+            if store.replace_on_reopen {
+                // 同名の別ファイル（長さは十分にある＝長さの関門は通る）。
+                store.identity = store.identity.map(|i| i + 1);
+                store.replace_on_reopen = false;
+            }
+            let identity = store.identity;
             drop(store);
             Ok(MockOutput {
                 store: self.store.clone(),
                 pos: 0,
+                identity,
             })
         }
     }
@@ -657,6 +728,100 @@ mod tests {
             "同一性の欠落は OS エラーではない（再試行の対象に見えてはいけない）: {err}"
         );
         assert_eq!(store.borrow().opens, 2, "それ以上再試行していない");
+    }
+
+    /// **開き直した先が別のファイルなら再開しない**（PR#2123 レビュー P2・#2102 と同じ規則）。
+    /// 瞬断待ちの間に出力が rename で同名の別ファイルに置き換わると、長さの関門だけでは
+    /// そこへ残りを書いてしまう。同一性の不一致は OS エラーでない失敗で返り、再試行されない。
+    #[test]
+    fn write_refuses_to_resume_when_the_reopened_file_is_a_different_file() {
+        let data = pseudo_random_bytes(600 * 1024);
+        let store = Rc::new(RefCell::new(MockStore::new(OutputMode::Unbuffered)));
+        {
+            let mut store = store.borrow_mut();
+            store.fail_write_at_or_after = Some((256 * 1024, ERROR_UNEXP_NET_ERR.0 as i32, 1));
+            store.replace_on_reopen = true;
+        }
+        let opener = MockOpener::new(store.clone());
+
+        let mut output =
+            ExtractOutput::with_opener(opener, OutputMode::Unbuffered, Duration::ZERO, None)
+                .expect("create は成功する");
+
+        let mut result = Ok(());
+        for chunk in data.chunks(64 * 1024) {
+            if let Err(e) = output.write(chunk) {
+                result = Err(e);
+                break;
+            }
+        }
+        let err = result.expect_err("別ファイルへの再開は拒否される");
+        assert!(
+            err.raw_os_error().is_none(),
+            "再試行の対象に見えてはいけない: {err}"
+        );
+        assert!(
+            err.to_string().contains("file replaced during retry"),
+            "同一性の不一致として返っていない: {err}"
+        );
+        let store = store.borrow();
+        assert_eq!(store.opens, 2, "それ以上再試行していない");
+        // 置き換わった先へは 1 バイトも書いていない（write の記録は最初の窓だけ）。
+        assert_eq!(
+            store.writes,
+            vec![(0, 256 * 1024)],
+            "別ファイルへ書き込んでいる"
+        );
+    }
+
+    /// 同一性が取れない FS（`None`）では照合せずに再開する（現状維持）。
+    #[test]
+    fn write_resumes_without_identity_when_the_filesystem_does_not_provide_one() {
+        let data = pseudo_random_bytes(600 * 1024);
+        let store = Rc::new(RefCell::new(MockStore::new(OutputMode::Unbuffered)));
+        {
+            let mut store = store.borrow_mut();
+            store.fail_write_at_or_after = Some((256 * 1024, ERROR_UNEXP_NET_ERR.0 as i32, 1));
+            store.identity = None;
+        }
+        let opener = MockOpener::new(store.clone());
+
+        let mut output =
+            ExtractOutput::with_opener(opener, OutputMode::Unbuffered, Duration::ZERO, None)
+                .expect("create は成功する");
+        for chunk in data.chunks(64 * 1024) {
+            output.write(chunk).expect("同一性が無くても再開できる");
+        }
+        output.finish().expect("finish は成功する");
+        assert_eq!(store.borrow().data, data);
+    }
+
+    /// `set_len` のやり直しでも開き直した先の同一性を照合する——切り詰めを別ファイルに
+    /// 掛けてはいけない。
+    #[test]
+    fn set_len_retry_refuses_a_different_file() {
+        let data = pseudo_random_bytes(1234);
+        let store = Rc::new(RefCell::new(MockStore::new(OutputMode::Unbuffered)));
+        {
+            let mut store = store.borrow_mut();
+            store.fail_set_len = Some((ERROR_UNEXP_NET_ERR.0 as i32, 1));
+            store.replace_on_reopen = true;
+        }
+        let opener = MockOpener::new(store.clone());
+
+        let mut output =
+            ExtractOutput::with_opener(opener, OutputMode::Unbuffered, Duration::ZERO, None)
+                .expect("create は成功する");
+        output.write(&data).expect("write は成功する");
+        let err = output
+            .finish()
+            .expect_err("別ファイルへの切り詰めは拒否される");
+        assert!(
+            err.to_string().contains("file replaced during retry"),
+            "{err}"
+        );
+        // 別ファイルは切り詰められていない（ゼロ詰めの 4096 バイトのまま）。
+        assert_eq!(store.borrow().data.len(), 4096);
     }
 
     #[test]

@@ -212,4 +212,7 @@ fn extract_to_nas_completes_despite_transient_network_errors() {
     );
     assert_eq!(mismatches, 0, "再開後の出力が元データと一致しない");
     assert_eq!(leftovers, 0, "失敗した run に書きかけが残った");
+    // 「一過性エラーがあっても完走する」が主題なので、完走数そのものを関門にする
+    // （PR#2123 レビュー P2。表示だけだと全 run が失敗しても残骸 0 で緑になる）。
+    assert_eq!(successes, runs, "完走しなかった run がある");
 }

@@ -2158,7 +2158,7 @@ mod tests {
         match result {
             Err(AppError::Io(e)) => {
                 assert!(
-                    e.to_string().contains("source replaced during retry"),
+                    e.to_string().contains("file replaced during retry"),
                     "読み口の同一性不一致でなく別の失敗: {e}"
                 );
             }
@@ -4713,6 +4713,13 @@ mod tests {
         }
         fn set_len(&self, _len: u64) -> std::io::Result<()> {
             Ok(())
+        }
+        fn identity(
+            &self,
+        ) -> std::io::Result<
+            Option<crate::infrastructure::local_filesystem::archive_source::SourceFileId>,
+        > {
+            Ok(None)
         }
     }
 
