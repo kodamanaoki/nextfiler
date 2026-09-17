@@ -164,8 +164,11 @@ io_or_recorded(&failure, read_prefix(reader, limit))
 metadata を持たない）。`fs::metadata(path)` → `open(path)` の 2 操作に分けると、その間に対象が原子的に置き換え
 られた（同期ソフトや temp+rename の保存）とき、旧ファイルの size を持つヘッダーと新ファイルの
 本文が組み合わさり、`tar::Builder::append_data` はそれを検査しないので壊れた書庫が `Ok` で
-出来上がる（PR#2101 レビュー P2）。**書き出し側（展開先）の失敗は再開しない**——書けたはずの
-データが相手に届いているかを確かめる手段が無い。
+出来上がる（PR#2101 レビュー P2）。**展開先への書き出しは `ExtractOutput`（`extract_output.rs`）**
+で、展開先がネットワークパスのときだけ `FILE_FLAG_NO_BUFFERING` の同期書きにして `write` の
+成功をサーバー到達の証拠とし、一過性のネットワークエラーを成功済みの位置から書き直す（#2081。
+ローカル宛てのキャッシュ書きでは成功が到達を意味しないので再開しない）。provider が展開を
+自前で書くことは無い（書き出しの合流点は `archive.rs` の `extract_entry` 1 つ）。
 
 **テストは読み口を差し替えて失敗を差し込む。** `archive_source::testing::Script`（`pub(crate)`）に
 書庫のバイト列を渡し、`schedule_read_failure(at_or_after, code)` で失敗を予定してから

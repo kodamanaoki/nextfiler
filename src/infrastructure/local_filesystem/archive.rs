@@ -4,6 +4,9 @@ use crate::domain::archive_format::{
 use crate::domain::error::AppError;
 use crate::domain::file_system::{ByteProgressScope, PasswordSource};
 use crate::infrastructure::local_filesystem::archive_source::{ArchiveSource, SourceFailure};
+use crate::infrastructure::local_filesystem::extract_output::{
+    ExtractOutput, OutputMode, OutputOpener, retry_transient_io,
+};
 use crate::infrastructure::sevenz_provider::sevenz_failure_or_io;
 use crate::infrastructure::transfer_utils::{
     ProgressCallback, check_cancellation, notify_progress,
@@ -533,8 +536,70 @@ struct ExtractContext<'a> {
     ///
     /// 決めるのは [`SingleRootProbe`]、剥がすのは [`extract_entry`] の 1 か所だけ。
     strip_root: Option<String>,
+    /// 展開先への書き方（#2081）。NAS 宛てなら [`OutputMode::Unbuffered`] で、書き出しの
+    /// 一過性ネットワークエラーを再開する。展開先はエントリをまたいで同じなので
+    /// [`ExtractRequest::context`] で 1 回だけ決める（`GetDriveTypeW` をエントリごとに引かない）。
+    output_mode: OutputMode,
     progress_callback: ProgressCallback<'a>,
     cancellation_token: Option<&'a std::sync::atomic::AtomicBool>,
+}
+
+/// 展開先側の I/O（存在確認・実パス解決・ディレクトリ作成）のやり直し間隔。書き口
+/// （`ExtractOutput`）・書きかけの削除と同じ 1 秒。
+const DEST_IO_PAUSE: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// 展開先側の 1 操作。NAS 宛て（[`OutputMode::Unbuffered`]）なら一過性のネットワークエラーを
+/// [`retry_transient_io`] でやり直し、ローカル宛て（[`OutputMode::Cached`]）は今までどおり
+/// 1 回だけ。**展開先に触る操作はエントリ単位では全部ここを通す**——`create_dir_all` だけに
+/// 掛けて `canonicalize` に掛けないと、同じ瞬断がエントリを「展開先の外」と誤判定して
+/// 無言で飛ばす（セルフレビュー high）。
+fn dest_io<T>(
+    mode: OutputMode,
+    pause: std::time::Duration,
+    token: Option<&std::sync::atomic::AtomicBool>,
+    what: &str,
+    mut op: impl FnMut() -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    match mode {
+        OutputMode::Unbuffered => retry_transient_io(what, pause, token, op),
+        OutputMode::Cached => op(),
+    }
+}
+
+/// 失敗のあとにキャンセルを**先に**見て、立っていれば `OperationCancelled`、
+/// でなければ `Io(e)`。読み口も書き口も token が立つと再開せずに失敗を返すので、
+/// その失敗を I/O エラーとして出すと止めた利用者に「入出力エラー」のモーダルが出る。
+fn cancelled_or_io(token: Option<&std::sync::atomic::AtomicBool>, e: std::io::Error) -> AppError {
+    match check_cancellation(token) {
+        Err(cancelled) => cancelled,
+        Ok(()) => AppError::Io(e),
+    }
+}
+
+impl ExtractContext<'_> {
+    /// 展開先にディレクトリを作る（`create_dir_all` は途中まで作れていてもやり直しで害がない）。
+    fn create_dir_all(&self, path: &Path) -> std::io::Result<()> {
+        dest_io(
+            self.output_mode,
+            DEST_IO_PAUSE,
+            self.cancellation_token,
+            "展開先のディレクトリ作成",
+            || std::fs::create_dir_all(path),
+        )
+    }
+
+    /// `outpath` が展開先の実体の配下に解決されるか（[`resolves_within_dest_with`]）。
+    fn resolves_within_dest(&self, outpath: &Path) -> std::io::Result<bool> {
+        resolves_within_dest_with(
+            &self.dest_real,
+            outpath,
+            self.output_mode,
+            DEST_IO_PAUSE,
+            self.cancellation_token,
+            |p: &Path| std::fs::symlink_metadata(p).map(|_| ()),
+            |p: &Path| std::fs::canonicalize(p),
+        )
+    }
 }
 
 /// 書庫の中身が「単一のフォルダー 1 つだけ」かを、エントリ名を 1 件ずつ食わせて判定する（#1364）。
@@ -702,25 +767,52 @@ fn safe_out_path(dest: &Path, name: &str) -> Option<PathBuf> {
 /// 「内側」と判定され、続く `File::create` がリンクを辿って**外側に実体を作ってしまう**
 /// （PR#1282 レビュー追記）。`symlink_metadata` はリンク自体を見るので dangling でも
 /// 検出でき、その後の `canonicalize` が解決に失敗して拒否側へ落ちる。
-fn resolves_within_dest(dest_real: &Path, outpath: &Path) -> bool {
+///
+/// **一過性のネットワークエラーは「外を指す」の証拠ではない**（#2081）。展開先が NAS だと
+/// `symlink_metadata` / `canonicalize` も書き出しと同じ os error 59 を返しうる。それを
+/// 「解決できない＝飛ばす」に落とすと、そのエントリだけ無い出力で展開が**成功**する
+/// （警告ログしか痕跡が無い）。NAS 宛てなら [`dest_io`] でやり直し、それでも一過性エラーの
+/// ままなら `Err` で展開を止める。飛ばす（`Ok(false)`）のは、外を指すと分かったときと、
+/// 一過性でない理由で解決できないとき（dangling link・消えた・アクセス不可）だけ。
+///
+/// 存在確認と解決の手段は差し替えられる（テストは失敗を差し込んだ閉包で回す）。
+fn resolves_within_dest_with(
+    dest_real: &Path,
+    outpath: &Path,
+    mode: OutputMode,
+    pause: std::time::Duration,
+    token: Option<&std::sync::atomic::AtomicBool>,
+    mut exists: impl FnMut(&Path) -> std::io::Result<()>,
+    mut canonicalize: impl FnMut(&Path) -> std::io::Result<PathBuf>,
+) -> std::io::Result<bool> {
+    use crate::infrastructure::local_filesystem::archive_source::is_transient_network_error;
+
     let mut existing = outpath;
     loop {
-        if std::fs::symlink_metadata(existing).is_ok() {
-            break;
+        match dest_io(mode, pause, token, "展開先の存在確認", || {
+            exists(existing)
+        }) {
+            Ok(()) => break,
+            Err(e) if is_transient_network_error(&e) => return Err(e),
+            // 無い（あるいは見られない）。親へ遡る。
+            Err(_) => {}
         }
         match existing.parent() {
             Some(parent) => existing = parent,
             // 展開先まで遡っても存在しない（呼び出し側が展開先を作ってから来るので起きない）。
-            None => return false,
+            None => return Ok(false),
         }
     }
 
-    match std::fs::canonicalize(existing) {
-        Ok(real) => real.starts_with(dest_real),
+    match dest_io(mode, pause, token, "展開先の解決", || {
+        canonicalize(existing)
+    }) {
+        Ok(real) => Ok(real.starts_with(dest_real)),
+        Err(e) if is_transient_network_error(&e) => Err(e),
         // 解決できないものへは書かない（dangling link・消えた・アクセス不可）。
         Err(e) => {
             log::warn!("展開先の解決に失敗しました（{}）: {e}", existing.display());
-            false
+            Ok(false)
         }
     }
 }
@@ -734,23 +826,24 @@ enum EntryBody<'a> {
     Skip,
 }
 
-/// 書き出し 1 回ぶんの大きさ。`io::copy` の 8 KiB ではなく 64 KiB（#2074。検証側の
-/// `VERIFY_READ_CHUNK` と同じ理由＝NAS への要求回数を減らす）。
-const EXTRACT_WRITE_CHUNK: usize = 64 * 1024;
+/// 読み口から 1 回に読む大きさ。`io::copy` の 8 KiB ではなく 64 KiB（#2074。検証側の
+/// `VERIFY_READ_CHUNK` と同じ理由＝NAS への要求回数を減らす）。書き出しの粒度は
+/// [`ExtractOutput`] が自分の窓（256 KiB）で決める。
+const EXTRACT_READ_CHUNK: usize = 64 * 1024;
 
-/// `reader` を `outfile` へ書き切り、**書けたバイト数**を返す。
+/// `reader` を `out` へ書き切り（`finish` まで）、**書けたバイト数**を返す。
 ///
 /// `io::copy` を使わないのは 2 つ——チャンクの大きさを自分で決めるため、そして**チャンクごとに
 /// キャンセルを見る**ため（エントリの開始時だけだと、巨大な 1 件を書き終えるまでボタンが効かない）。
-/// 読み口（`ArchiveSource`）は token が立つと再開せずに失敗を返すので、`read` の失敗では
-/// キャンセルを**先に**見て `OperationCancelled` を優先する（I/O エラーとして出すと、
-/// 止めた利用者に「入出力エラー」のモーダルが出る）。
-fn write_entry(
+/// 読み口（`ArchiveSource`）も書き口（[`ExtractOutput`]）も token が立つと再開せずに失敗を
+/// 返すので、read / write の失敗ではキャンセルを**先に**見て `OperationCancelled` を優先する
+/// （I/O エラーとして出すと、止めた利用者に「入出力エラー」のモーダルが出る）。
+fn write_entry<O: OutputOpener>(
     reader: &mut dyn Read,
-    outfile: &mut File,
+    out: &mut ExtractOutput<'_, O>,
     cancellation_token: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<u64, AppError> {
-    let mut buffer = vec![0u8; EXTRACT_WRITE_CHUNK].into_boxed_slice();
+    let mut buffer = vec![0u8; EXTRACT_READ_CHUNK].into_boxed_slice();
     let mut copied = 0u64;
     loop {
         check_cancellation(cancellation_token)?;
@@ -758,19 +851,18 @@ fn write_entry(
             Ok(0) => break,
             Ok(n) => n,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => {
-                check_cancellation(cancellation_token)?;
-                return Err(AppError::Io(e));
-            }
+            Err(e) => return Err(cancelled_or_io(cancellation_token, e)),
         };
-        outfile.write_all(&buffer[..n]).map_err(AppError::Io)?;
+        out.write(&buffer[..n])
+            .map_err(|e| cancelled_or_io(cancellation_token, e))?;
         copied += n as u64;
     }
+    out.finish()
+        .map_err(|e| cancelled_or_io(cancellation_token, e))?;
     Ok(copied)
 }
 
-/// 書きかけの削除をやり直す回数と間隔。読み口（`ArchiveSource`）の再開と同じ規則。
-const DISCARD_RETRIES: u32 = 3;
+/// 書きかけの削除をやり直す間隔。回数は読み口・書き口の再開と同じ `MAX_RETRIES`（3）。
 const DISCARD_PAUSE: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// 途中で失敗・キャンセルした書き出しの残骸を消す（#2074）。
@@ -791,28 +883,16 @@ fn discard_partial_output(outpath: &Path, name: &str) {
 fn discard_partial_output_with(
     name: &str,
     pause: std::time::Duration,
-    mut remove: impl FnMut() -> std::io::Result<()>,
+    remove: impl FnMut() -> std::io::Result<()>,
 ) {
-    use crate::infrastructure::local_filesystem::archive_source::is_transient_network_error;
-
-    let mut retries = 0u32;
-    loop {
-        match remove() {
-            Ok(()) => return,
-            Err(e) if is_transient_network_error(&e) && retries < DISCARD_RETRIES => {
-                retries += 1;
-                log::warn!(
-                    "書きかけの出力の削除が一過性のネットワークエラーで失敗しました。やり直します ({retries}/{DISCARD_RETRIES}): {name} ({e})"
-                );
-                if !pause.is_zero() {
-                    std::thread::sleep(pause);
-                }
-            }
-            Err(e) => {
-                log::warn!("書きかけの出力を消せませんでした: {name} ({e})");
-                return;
-            }
-        }
+    // キャンセルトークンは渡さない——止められた後こそ書きかけを消し切りたい。
+    if let Err(e) = retry_transient_io(
+        &format!("書きかけの出力の削除 ({name})"),
+        pause,
+        None,
+        remove,
+    ) {
+        log::warn!("書きかけの出力を消せませんでした: {name} ({e})");
     }
 }
 
@@ -840,6 +920,14 @@ fn discard_partial_output_with(
 /// 途中で失敗・キャンセルして終わった出力ファイルは、見た目が完全なファイルと区別できない
 /// ので害がある。File 分岐では [`write_entry`] が失敗を返したら、開いたハンドルを閉じた
 /// うえで出力を消してから同じ失敗を返す（#868 の分割・結合と同じ規約）。
+///
+/// # 展開先が NAS なら書き出しの瞬断を再開する（#2081）
+///
+/// 書き口は [`ExtractOutput`]。`ExtractContext::output_mode` が `Unbuffered`（展開先が
+/// ネットワークパス）なら NO_BUFFERING の同期書きになり、`create` / `write` / 末尾の切り詰め
+/// の一過性ネットワークエラーを開き直して続きから書く。ディレクトリ作成も同じ規則
+/// （[`ExtractContext::create_dir_all`]）。再開し切れなかったときだけ上の「書きかけは残さない」
+/// に落ちる。
 ///
 /// **飛ばしたエントリでも件数は進める**。分母は書庫内の総エントリ数なので、進めないと
 /// `processed_items` が分母に届かず、完了と判定する側（`FileOperationWindowsNotifier`）が
@@ -878,23 +966,36 @@ fn extract_entry(
     // 字句の検査（`..` / 絶対パス）と実パスの検査（junction / symlink）は**両方**要る。
     // どちらか片方だけでは展開先の外へ書ける。実パスの検査は必ず作成・書き込みの手前で行う
     // （`create_dir_all` 自体が junction を辿って外にディレクトリを作るため）。
-    let target = safe_out_path(ctx.dest, name)
-        .filter(|outpath| resolves_within_dest(&ctx.dest_real, outpath));
+    //
+    // 展開先側の失敗（存在確認・解決・ディレクトリ作成・作成）は、書き出しと同じく
+    // **キャンセルを先に見る**——NAS 宛ての再試行は token が立つと待たずに最後の失敗を返すので、
+    // それを I/O エラーとして出すと止めた利用者に「入出力エラー」のモーダルが出る。
+    let io = |e| cancelled_or_io(ctx.cancellation_token, e);
+    let target = match safe_out_path(ctx.dest, name) {
+        Some(outpath) => ctx
+            .resolves_within_dest(&outpath)
+            .map_err(io)?
+            .then_some(outpath),
+        None => None,
+    };
 
     match (target, body) {
         (_, EntryBody::Skip) => {}
         (Some(outpath), EntryBody::Directory) => {
-            std::fs::create_dir_all(&outpath).map_err(AppError::Io)?;
+            ctx.create_dir_all(&outpath).map_err(io)?;
         }
         (Some(outpath), EntryBody::File(reader)) => {
             if let Some(parent) = outpath.parent()
                 && !parent.exists()
             {
-                std::fs::create_dir_all(parent).map_err(AppError::Io)?;
+                ctx.create_dir_all(parent).map_err(io)?;
             }
-            let mut outfile = File::create(&outpath).map_err(AppError::Io)?;
-            let outcome = write_entry(reader, &mut outfile, ctx.cancellation_token).and_then(
-                |copied| {
+            // 書き口（#2081）。NAS 宛てなら `create` / `write` / 末尾の切り詰めの一過性
+            // ネットワークエラーを開き直して再開する。ローカル宛ては今までどおり。
+            let mut out = ExtractOutput::create(&outpath, ctx.output_mode, ctx.cancellation_token)
+                .map_err(io)?;
+            let outcome =
+                write_entry(reader, &mut out, ctx.cancellation_token).and_then(|copied| {
                     // **書けた量が申告と違うなら成功で返さない**（#1691）。復号器は壊れた
                     // ストリームを正常な終端と読み違えて 0 バイトで `Ok(0)` を返すことがあり、
                     // そのまま素通しにすると空ファイルを書いて「展開できました」と言うことになる。
@@ -905,10 +1006,9 @@ fn extract_entry(
                         return Err(AppError::ArchiveIntegrityFailed(ctx.archive_name.clone()));
                     }
                     Ok(())
-                },
-            );
+                });
             // ハンドルを閉じてから消す（開いたままでは Windows で削除できない）。
-            drop(outfile);
+            drop(out);
             if let Err(e) = outcome {
                 discard_partial_output(&outpath, name);
                 return Err(e);
@@ -1046,6 +1146,7 @@ impl<'a> ExtractRequest<'a> {
                 .skip_single_root
                 .then(|| probe.finish())
                 .flatten(),
+            output_mode: OutputMode::for_dest(self.dest),
             progress_callback: self.progress_callback,
             cancellation_token: self.cancellation_token,
         }
@@ -2057,7 +2158,7 @@ mod tests {
         match result {
             Err(AppError::Io(e)) => {
                 assert!(
-                    e.to_string().contains("source replaced during retry"),
+                    e.to_string().contains("file replaced during retry"),
                     "読み口の同一性不一致でなく別の失敗: {e}"
                 );
             }
@@ -4498,7 +4599,7 @@ mod tests {
             token: &token,
             reads: 0,
         };
-        let size = (CancelAfterFirstRead::MAX_READS * EXTRACT_WRITE_CHUNK) as u64;
+        let size = (CancelAfterFirstRead::MAX_READS * EXTRACT_READ_CHUNK) as u64;
         let err = extract_entry(
             &ctx,
             &mut processed,
@@ -4580,6 +4681,202 @@ mod tests {
             "Io ではなくキャンセルとして返るべき: {err:?}"
         );
         assert!(!dest.join("a.bin").exists(), "書きかけの出力が残っている");
+    }
+
+    /// 書き口のモック（#2081）。`write` でキャンセル token を立ててから os error 59 を返す
+    /// ——「書き出しの失敗」と「キャンセル」が同時に起きた形。
+    struct CancelThenFailOutput<'a> {
+        token: &'a std::sync::atomic::AtomicBool,
+    }
+
+    impl Write for CancelThenFailOutput<'_> {
+        fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+            self.token.store(true, std::sync::atomic::Ordering::Relaxed);
+            Err(std::io::Error::from_raw_os_error(59))
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl std::io::Seek for CancelThenFailOutput<'_> {
+        fn seek(&mut self, _pos: std::io::SeekFrom) -> std::io::Result<u64> {
+            Ok(0)
+        }
+    }
+
+    impl crate::infrastructure::local_filesystem::extract_output::OutputHandle
+        for CancelThenFailOutput<'_>
+    {
+        fn len(&self) -> std::io::Result<u64> {
+            Ok(0)
+        }
+        fn set_len(&self, _len: u64) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn identity(
+            &self,
+        ) -> std::io::Result<
+            Option<crate::infrastructure::local_filesystem::archive_source::SourceFileId>,
+        > {
+            Ok(None)
+        }
+    }
+
+    struct CancelThenFailOpener<'a> {
+        token: &'a std::sync::atomic::AtomicBool,
+    }
+
+    impl<'a> OutputOpener for CancelThenFailOpener<'a> {
+        type Output = CancelThenFailOutput<'a>;
+        fn create(&mut self) -> std::io::Result<Self::Output> {
+            Ok(CancelThenFailOutput { token: self.token })
+        }
+        fn reopen(&mut self) -> std::io::Result<Self::Output> {
+            panic!("キャンセル済みなので開き直してはいけない");
+        }
+    }
+
+    /// **キャンセルした直後の書き出し失敗も、I/O エラーでなくキャンセルとして返す**（#2081）。
+    ///
+    /// 書き口（`ExtractOutput`）は token が立つと再開せずに失敗を返す。読み取りの失敗
+    /// （[`extract_entry_treats_a_read_failure_after_cancellation_as_cancelled`]）と同じく、
+    /// `write` が失敗した後もキャンセルを確かめてから `AppError` を選ぶ。
+    #[test]
+    fn write_entry_treats_a_write_failure_after_cancellation_as_cancelled() {
+        let token = std::sync::atomic::AtomicBool::new(false);
+        let mut out = ExtractOutput::with_opener(
+            CancelThenFailOpener { token: &token },
+            OutputMode::Unbuffered,
+            std::time::Duration::ZERO,
+            Some(&token),
+        )
+        .unwrap();
+        // 書き口の窓（256 KiB）をちょうど満たし、`finish` ではなく `write` の中で失敗させる。
+        let mut reader = ShortRead {
+            remaining: 256 * 1024,
+        };
+
+        let err =
+            write_entry(&mut reader, &mut out, Some(&token)).expect_err("失敗したのに成功した");
+        assert!(
+            matches!(err, AppError::OperationCancelled),
+            "Io ではなくキャンセルとして返るべき: {err:?}"
+        );
+    }
+
+    /// 展開先側の失敗も**キャンセルが先**（#2081 セルフレビュー medium）。token が立って
+    /// いれば `OperationCancelled`、でなければ元の I/O エラーがそのまま（種別を保って）返る。
+    #[test]
+    fn cancelled_or_io_prefers_cancellation_over_the_io_error() {
+        let token = std::sync::atomic::AtomicBool::new(true);
+        let err = cancelled_or_io(Some(&token), std::io::Error::from_raw_os_error(59));
+        assert!(matches!(err, AppError::OperationCancelled), "{err:?}");
+
+        let token = std::sync::atomic::AtomicBool::new(false);
+        let err = cancelled_or_io(Some(&token), std::io::Error::from_raw_os_error(59));
+        assert!(
+            matches!(&err, AppError::Io(e) if e.raw_os_error() == Some(59)),
+            "{err:?}"
+        );
+    }
+
+    /// `resolves_within_dest_with` を、存在確認と解決の失敗を差し込んで回す。
+    /// 戻り値は（結果, 存在確認の呼び出し数, 解決の呼び出し数）。
+    fn resolve_with_failures(
+        mode: OutputMode,
+        exists_failures: &mut Vec<std::io::Error>,
+        canonicalize_failures: &mut Vec<std::io::Error>,
+    ) -> (std::io::Result<bool>, usize, usize) {
+        let dest_real = PathBuf::from(r"C:\dest");
+        let outpath = dest_real.join("a.bin");
+        let mut exists_calls = 0;
+        let mut canonicalize_calls = 0;
+        let result = resolves_within_dest_with(
+            &dest_real,
+            &outpath,
+            mode,
+            std::time::Duration::ZERO,
+            None,
+            |_| {
+                exists_calls += 1;
+                match exists_failures.pop() {
+                    Some(e) => Err(e),
+                    None => Ok(()),
+                }
+            },
+            |p| {
+                canonicalize_calls += 1;
+                match canonicalize_failures.pop() {
+                    Some(e) => Err(e),
+                    None => Ok(p.to_path_buf()),
+                }
+            },
+        );
+        (result, exists_calls, canonicalize_calls)
+    }
+
+    fn transient() -> std::io::Error {
+        std::io::Error::from_raw_os_error(59)
+    }
+
+    /// **展開先の存在確認・解決の瞬断は「外を指す」ではない**（#2081 セルフレビュー high）。
+    /// NAS 宛てならやり直して、通れば内側と判定する。
+    #[test]
+    fn resolves_within_dest_retries_transient_failures_for_network_destinations() {
+        let (result, exists_calls, canonicalize_calls) = resolve_with_failures(
+            OutputMode::Unbuffered,
+            &mut vec![transient()],
+            &mut vec![transient()],
+        );
+        assert!(
+            matches!(result, Ok(true)),
+            "やり直せば内側と判定できるはず: {result:?}"
+        );
+        assert_eq!(exists_calls, 2, "存在確認をやり直していない");
+        assert_eq!(canonicalize_calls, 2, "解決をやり直していない");
+    }
+
+    /// やり直しても瞬断のままなら、飛ばす（`Ok(false)`＝そのエントリだけ無い出力で成功）
+    /// ではなく失敗で展開を止める。
+    #[test]
+    fn resolves_within_dest_fails_instead_of_skipping_when_the_transient_failure_persists() {
+        let (result, _, canonicalize_calls) = resolve_with_failures(
+            OutputMode::Unbuffered,
+            &mut Vec::new(),
+            &mut (0..8).map(|_| transient()).collect(),
+        );
+        let err = result.expect_err("瞬断が続いたのに飛ばして成功にした");
+        assert_eq!(err.raw_os_error(), Some(59));
+        assert_eq!(
+            canonicalize_calls, 4,
+            "初回 + やり直し 3 回で止まっていない"
+        );
+    }
+
+    /// 一過性でない理由（無い・アクセス不可・dangling link）で解決できないものは今までどおり
+    /// 飛ばす。ローカル宛て（Cached）はやり直しもしない。
+    #[test]
+    fn resolves_within_dest_still_skips_an_unresolvable_path() {
+        let not_found = || std::io::Error::from(std::io::ErrorKind::NotFound);
+        let (result, _, canonicalize_calls) = resolve_with_failures(
+            OutputMode::Unbuffered,
+            &mut Vec::new(),
+            &mut vec![not_found()],
+        );
+        assert!(matches!(result, Ok(false)), "{result:?}");
+        assert_eq!(canonicalize_calls, 1);
+
+        let (result, _, canonicalize_calls) = resolve_with_failures(
+            OutputMode::Cached,
+            &mut Vec::new(),
+            &mut vec![transient(), transient()],
+        );
+        assert!(
+            matches!(&result, Err(e) if e.raw_os_error() == Some(59)),
+            "Cached でも瞬断は飛ばす理由にならない: {result:?}"
+        );
+        assert_eq!(canonicalize_calls, 1, "Cached はやり直さない");
     }
 
     /// **正しい鍵を渡せば展開できる**（ZIP / 7z）。1 周目は鍵なしなので、尋ねられるのは 1 回。

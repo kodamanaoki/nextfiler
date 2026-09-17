@@ -153,6 +153,18 @@ pub struct SourceFileId {
 }
 
 impl SourceFileId {
+    /// テスト用の値（`index` を file ID の下位 8 バイトに置く）。
+    #[cfg(test)]
+    pub(super) fn for_test(kind: SourceFileIdKind, index: u64) -> Self {
+        let mut file_id = [0u8; 16];
+        file_id[..8].copy_from_slice(&index.to_le_bytes());
+        Self {
+            kind,
+            volume_serial: 0,
+            file_id,
+        }
+    }
+
     /// **開いているハンドル自身**から採る。パスから開き直さない。
     ///
     /// `FileIdInfo`（128-bit）を先に試し、FS が返さなければ legacy の 64-bit index へ落ちる。
@@ -297,7 +309,9 @@ impl SourceOpener for FileOpener {
 }
 
 /// 最大再開回数（1 回の read / seek につき）。成功すれば数え直す。
-const MAX_RETRIES: u32 = 3;
+///
+/// `extract_output`（#2081・展開先の書き出し）も同じ回数で共有する。
+pub(super) const MAX_RETRIES: u32 = 3;
 
 /// 再開前の待ちの刻み（#2090）。この間隔でキャンセルトークンを見る。
 ///
@@ -456,33 +470,49 @@ impl<'a, O: SourceOpener> ArchiveSource<'a, O> {
         let reopened = self.opener.open()?;
         if let Some(expected) = self.identity {
             // 取れなかった（`Err`）のは開き直しの失敗と同じ扱い——一過性ならもう一度開き直す。
-            match reopened.identity()? {
-                // 採った API が違う 2 値は同じボリュームでも別の値になる（volume serial の幅が
-                // 違う）ので、不一致を「別ファイル」とは読めない。取れなくなった形と同じく諦める。
-                Some(actual) if actual.kind != expected.kind => log::warn!(
-                    "書庫の開き直し先の同一性が初回と別の形で取れました。照合せずに再開します (expected {expected:?}, got {actual:?})"
-                ),
-                Some(actual) if actual != expected => {
-                    log::warn!(
-                        "書庫の開き直し先が初回と別のファイルです。再開せずに中断します (expected {expected:?}, got {actual:?})"
-                    );
-                    return Err(io::Error::other(
-                        "source replaced during retry: reopened a different file",
-                    ));
-                }
-                Some(_) => {}
-                // 初回は取れたのに取れなくなった。同じパス＝同じボリュームなので FS が変わった
-                // わけではなく、リダイレクタ側の都合とみて初回 `None` と同じく照合を諦める——
-                // ここを中断に倒すと、置き換えられていない書庫の再開まで潰す。
-                None => log::warn!(
-                    "書庫の開き直し先の同一性が取れませんでした。照合せずに再開します (expected {expected:?})"
-                ),
-            }
+            verify_reopened_identity("書庫", expected, reopened.identity()?)?;
         }
         self.inner = reopened;
         self.inner.seek(SeekFrom::Start(self.pos))?;
         Ok(())
     }
+}
+
+/// 開き直したハンドルの同一性 `actual` を初回の `expected` と照合する（#2102）。
+/// 読み口（[`ArchiveSource`]）と展開先の書き口（`extract_output`、#2081 PR レビュー P2）で
+/// 同じ規則を使う——書き口でも、瞬断待ちの間に出力が rename で同名の別ファイルに置き換わると、
+/// 長さの関門だけでは残りをそこへ書き `finish` で切り詰めてしまう。
+///
+/// 不一致は `raw_os_error` を持たない失敗で返す——呼び出し側の再開ループはそれを
+/// 「一過性でない」と読んで再試行しない。`what` はログの主語（「書庫」「展開先の出力」）。
+pub(super) fn verify_reopened_identity(
+    what: &str,
+    expected: SourceFileId,
+    actual: Option<SourceFileId>,
+) -> io::Result<()> {
+    match actual {
+        // 採った API が違う 2 値は同じボリュームでも別の値になる（volume serial の幅が
+        // 違う）ので、不一致を「別ファイル」とは読めない。取れなくなった形と同じく諦める。
+        Some(actual) if actual.kind != expected.kind => log::warn!(
+            "{what}の開き直し先の同一性が初回と別の形で取れました。照合せずに再開します (expected {expected:?}, got {actual:?})"
+        ),
+        Some(actual) if actual != expected => {
+            log::warn!(
+                "{what}の開き直し先が初回と別のファイルです。再開せずに中断します (expected {expected:?}, got {actual:?})"
+            );
+            return Err(io::Error::other(
+                "file replaced during retry: reopened a different file",
+            ));
+        }
+        Some(_) => {}
+        // 初回は取れたのに取れなくなった。同じパス＝同じボリュームなので FS が変わった
+        // わけではなく、リダイレクタ側の都合とみて初回 `None` と同じく照合を諦める——
+        // ここを中断に倒すと、置き換えられていないファイルの再開まで潰す。
+        None => log::warn!(
+            "{what}の開き直し先の同一性が取れませんでした。照合せずに再開します (expected {expected:?})"
+        ),
+    }
+    Ok(())
 }
 
 /// 再開前の待ち。[`PAUSE_SLICE`] ごとにキャンセルトークンを見て、立っていれば途中で
@@ -492,7 +522,7 @@ impl<'a, O: SourceOpener> ArchiveSource<'a, O> {
 /// （最大 50 ms）の途中で立ったトークンは「待ち切った」に負けて `true` が返り、止められた
 /// 後に開き直しが 1 回走る。残りは `Instant` でなく眠った量の差し引きで持つ——`sleep` を
 /// 差し替えたテストで時計を進めずに最後のスライスを狙えるようにするため。
-fn pause_unless_cancelled(
+pub(super) fn pause_unless_cancelled(
     pause: Duration,
     token: Option<&AtomicBool>,
     mut sleep: impl FnMut(Duration),
@@ -1122,7 +1152,7 @@ mod tests {
             "同一性の不一致は OS エラーではない（再試行の対象に見えてはいけない）: {err}"
         );
         assert!(
-            err.to_string().contains("source replaced during retry"),
+            err.to_string().contains("file replaced during retry"),
             "文言に理由が無い: {err}"
         );
         assert_eq!(opens.get(), 2, "不一致の後にさらに開き直している");
@@ -1135,11 +1165,7 @@ mod tests {
             .failure()
             .take()
             .expect("読み口の失敗として記録されている（復号器側の分類に落ちてはいけない）");
-        assert!(
-            recorded
-                .to_string()
-                .contains("source replaced during retry")
-        );
+        assert!(recorded.to_string().contains("file replaced during retry"));
     }
 
     /// 同一性を出さない FS（初回から `None`）では照合せず、今までどおり再開する。
