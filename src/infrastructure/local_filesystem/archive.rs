@@ -596,15 +596,16 @@ fn cancelled_or_io(token: Option<&std::sync::atomic::AtomicBool>, e: std::io::Er
 /// [`cancelled_or_io`] の、既に `AppError` になった失敗に対する形（#2126）。
 ///
 /// ジョブの入口（[`compress_items`] / [`extract_items`]）はこれで結果を畳む。読み口
-/// （`ArchiveSource`）は token が立つと再開せずに元の I/O 失敗を返すが、それを受ける側は
-/// 展開本文の [`write_entry`] と検証の [`drain_for_verification`] だけが `cancelled_or_io` を
-/// 掛けていて、圧縮元の読み取りや展開の開き口・ヘッダー読み（`ZipArchive::new` /
-/// `ArchiveReader::new` / tar の `entries()`）は `map_err(AppError::Io)` か復号器の失敗として
-/// 素通しだった。取り消した直後の失敗が `Io(59)` のまま完了通知へ乗ると、止めた利用者に
-/// 「入出力エラー」のモーダルが出てジョブ履歴も「失敗」になる。途中の `map_err` へ規則を
-/// 書き写す（十数か所・形式を足すたびに漏れる）代わりに、閲覧側の合流点
-/// `ArchiveFileSystem::list_directory`（#2090）と同じく**境界で 1 度だけ**畳む。
-/// 内側の `cancelled_or_io` は早期停止・鍵の尋ね直しの抑止のためにそのまま残す。
+/// （`ArchiveSource`）は token が立つと再開せずに元の I/O 失敗を返すが、それを受ける側で
+/// 自分でも token を見ているのは、展開本文の [`write_entry`]（`cancelled_or_io`）・展開先側の
+/// 存在確認・実パス解決・ディレクトリ作成・作成の [`extract_entry`]（同）・検証の
+/// [`drain_for_verification`]（`check_cancellation` を直に見て `VerifyStop::Cancelled`）の 3 つで、
+/// 圧縮元の読み取りや展開の開き口・ヘッダー読み（`ZipArchive::new` / `ArchiveReader::new` /
+/// tar の `entries()`）は `map_err(AppError::Io)` か復号器の失敗として素通しだった。取り消した
+/// 直後の失敗が `Io(59)` のまま完了通知へ乗ると、止めた利用者に「入出力エラー」のモーダルが
+/// 出てジョブ履歴も「失敗」になる。途中の `map_err` へ規則を書き写す（十数か所・形式を足す
+/// たびに漏れる）代わりに、閲覧側の合流点 `ArchiveFileSystem::list_directory`（#2090）と同じく
+/// **境界で 1 度だけ**畳む。内側の 3 つは早期停止・鍵の尋ね直しの抑止のためにそのまま残す。
 fn cancelled_or(token: Option<&std::sync::atomic::AtomicBool>, e: AppError) -> AppError {
     match check_cancellation(token) {
         Err(cancelled) => cancelled,

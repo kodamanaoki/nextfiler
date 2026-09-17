@@ -123,11 +123,12 @@ provider にその旨をコメントで残し、この段落の例外に足す�
    開き直さず**元の I/O 失敗**（`Io(59)` 等）を返す——`OperationCancelled` に相当する
    `io::Error` は無い（`Interrupted` は `with_retry` / `io::copy` / `write_entry` が再試行する
    種別なので使えない）。その失敗を「取り消し」として出すのは**境界の仕事**で、閲覧側は
-   `ArchiveFileSystem::list_directory` / `open_read_bounded`（#2090）、ジョブ側は
+   `ArchiveFileSystem::list_directory` / `open_read_bounded`（#2090 / #2108）、ジョブ側は
    `archive::compress_items` / `extract_items`（#2126）が、provider・形式側の `Err` を
    トークン確認のうえ `OperationCancelled` へ畳む。間の `map_err(AppError::Io)` や復号器の
-   分類（`failure_or_io`）にこの規則を書き写す必要はない。展開本文の `write_entry` と検証の
-   `drain_for_verification` が自分でも見ているのは、早期停止と鍵の尋ね直しの抑止のため。
+   分類（`failure_or_io`）にこの規則を書き写す必要はない。展開本文の `write_entry`・展開先側 I/O の
+   `extract_entry`・検証の `drain_for_verification` が自分でも見ているのは、早期停止と鍵の
+   尋ね直しの抑止のため。
 
 **デコーダーの失敗は `SourceFailure` を先に見てから分類する。** 読み口が再開を使い切ると、上に乗る
 復号器（`zip` / `sevenz-rust2` / `cab` / `hadris-iso` / 各ストリーム復号器）はその I/O 失敗を自分の
