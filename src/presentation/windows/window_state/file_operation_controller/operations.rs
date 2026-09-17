@@ -500,6 +500,9 @@ enum RenameRefusal {
     PinnedRow,
     /// 横断集約一覧の選択行が複数の接続先にまたがっており、1 回の改名にまとめられない。
     Scattered,
+    /// ツリーの選択ノードが疑似ノード（セクション見出し・ドライブ・クラウドルート・ピン留め）で、
+    /// 改名の対象にならない（#1050 / #2129）。`F2` のその場編集と同じく無音で空振りする。
+    PseudoTreeNode,
 }
 
 impl RenameRefusal {
@@ -514,6 +517,7 @@ impl RenameRefusal {
             Self::Unresolvable(_) => None,
             Self::PinnedRow => Some(crate::fl!("toast-rename-pinned")),
             Self::Scattered => Some(crate::fl!("toast-rename-scattered")),
+            Self::PseudoTreeNode => None,
         }
     }
 }
@@ -2417,15 +2421,30 @@ impl FileOperationController {
     /// （一覧固定）で対象を採るため、条件なしだとツリーフォーカス時に一覧のカーソル行を対象に
     /// してしまう。
     ///
+    /// ツリーにフォーカスがあるとき、疑似ノード（セクション見出し・ドライブ・クラウドルート・
+    /// ピン留め）は改名できない（#1050）。特に**ピン留め項目は実フォルダーのパスを持つ**ため、
+    /// ここで弾かないと [`TreeController::get_tree_selected_boundary_item`] がピンの参照先の
+    /// 実パスを返し、ダイアログ経由で参照先そのものを改名できてしまう。門番は入口
+    /// （[`Self::handle_rename_path`] / [`Self::handle_batch_rename`]）ではなくこの合流点に置く
+    /// ——入口ごとに書くと `R` にはあって一括リネームには無い、が起きる（#2129）。`F2` の
+    /// その場編集（[`Self::handle_inline_rename`]）とも判定を共有し、入口による差を作らない。
+    ///
     /// それ以外は [`Self::selection_operation_target`] の規約（対象と FS は一組）どおり。
     fn rename_target(state: &mut WindowState) -> Result<RenameTarget, RenameRefusal> {
-        if state.ui.layout_state.last_focused_pane == FocusedPane::ListView {
-            let active_idx = state.ui.pane_manager.active_pane_index();
-            let current = state.ui.pane_manager.panes[active_idx]
-                .get_current_path()
-                .clone();
-            if crate::application::navigator::is_cross_fs_listing(&current) {
-                return Self::cross_fs_listing_rename_target(state);
+        match state.ui.layout_state.last_focused_pane {
+            FocusedPane::ListView => {
+                let active_idx = state.ui.pane_manager.active_pane_index();
+                let current = state.ui.pane_manager.panes[active_idx]
+                    .get_current_path()
+                    .clone();
+                if crate::application::navigator::is_cross_fs_listing(&current) {
+                    return Self::cross_fs_listing_rename_target(state);
+                }
+            }
+            FocusedPane::TreeView => {
+                if TreeController::renamable_selected_tree_node(state).is_none() {
+                    return Err(RenameRefusal::PseudoTreeNode);
+                }
             }
         }
 
@@ -2833,20 +2852,11 @@ impl FileOperationController {
     /// ——ダイアログを開いている間にも列挙や監視は配送されるので、閉じた後に選択を読み直すと
     /// 別のものを改名しうる（[`ModalDialogKind`] の規約）。
     pub fn handle_rename_path(state: &mut WindowState, window: HWND) {
-        // ツリーが対象のとき、疑似ノード（セクション見出し・ドライブ・クラウドルート・ピン留め）は
-        // 改名できない（#1050）。特に**ピン留め項目は実フォルダーのパスを持つ**ため、ここで弾か
-        // ないとダイアログ経由でピンの参照先そのものを改名できてしまう。`F2` のその場編集と
-        // 判定を共有し、入口による差を作らない。
-        if state.ui.layout_state.last_focused_pane == FocusedPane::TreeView
-            && TreeController::renamable_selected_tree_node(state).is_none()
-        {
-            LayoutController::restore_focus(state);
-            return;
-        }
         // 対象・FS・タグ追従の出所キーは一組で決める（#1545 / #2069 / #2114）。ツリーに
         // フォーカスがあるときの対象はツリーのノードなので、FS もそのノードから引く——
         // アクティブペインのカレント FS で改名すると別 FS へ投げることになる。横断集約一覧
         // （`pinned://` / `tag://{id}`）はさらに行ごとに実 FS を引く（[`Self::rename_target`]）。
+        // ツリーの疑似ノード（ピン留め等, #1050）を弾く門番も `rename_target` にある（#2129）。
         let (items, fs, mut tag_keys) = match Self::rename_target(state) {
             Ok(target) => target,
             Err(refusal) => {
@@ -3022,6 +3032,8 @@ impl FileOperationController {
     pub fn handle_batch_rename(state: &mut WindowState, window: HWND) {
         // 対象・FS・タグ追従の出所キーは一組で決める（#1545 / #2069 / #2114）。ツリーフォーカス時の
         // 対象はツリーのノード、横断集約一覧は行ごとに実 FS を引く（[`Self::rename_target`]）。
+        // ツリーの疑似ノード（ピン留め等）を弾く門番も `rename_target` にある——この入口だけ
+        // 門番が無く、メニューバー / `[keybindings]` からピンの参照先を改名できていた（#2129）。
         let (items, fs, tag_keys) = match Self::rename_target(state) {
             Ok(target) => target,
             Err(refusal) => {
@@ -9173,11 +9185,14 @@ mod tests {
     }
 
     /// ツリーフォーカス時の名前変更（#1050）。実ディレクトリのノードだけが対象で、疑似ノード
-    /// （セクション見出し・ピン留め項目）は `F2`・`R` のどちらでも**空振り**する。
+    /// （セクション見出し・ピン留め項目）は `F2`・`R`・一括リネーム（`IDM_BATCH_RENAME`）の
+    /// いずれでも**空振り**する。
     ///
     /// ピン留め項目は実フォルダーのパスを持つため、ダイアログ経路へ落とすとピンの参照先その
-    /// ものを改名できてしまう。入口（その場編集／ダイアログ）で対象が食い違わないことを、
-    /// 「ビューへ開始要求が出るか」と「リネームダイアログが呼ばれるか」の両方で押さえる。
+    /// ものを改名できてしまう。入口（その場編集／ダイアログ／一括ダイアログ）で対象が食い違わ
+    /// ないことを、「ビューへ開始要求が出るか」「リネームダイアログが呼ばれるか」「一括リネーム
+    /// ダイアログが呼ばれるか」で押さえる。一括の入口は #2129 まで門番が無く、メニューバー /
+    /// `[keybindings]` からピンの参照先を一括改名できていた。
     #[test]
     fn tree_rename_targets_only_real_directory_nodes() {
         use crate::domain::file_system::{FileItem, FileType};
@@ -9210,11 +9225,13 @@ mod tests {
             ),
             (3, true, "実階層のフォルダーはその場編集"),
         ];
-        // `F2`（その場編集の入口）と `R`（ダイアログの入口）の双方で同じ対象判定になること。
+        // `F2`（その場編集の入口）・`R`（ダイアログの入口）・一括（`IDM_BATCH_RENAME` の
+        // 明示経路）の 3 本で同じ対象判定になること。
         type RenameEntry = (&'static str, fn(&mut WindowState, HWND));
         let entries: &[RenameEntry] = &[
             ("F2", FileOperationController::handle_inline_rename),
             ("R", FileOperationController::handle_rename_path),
+            ("一括", FileOperationController::handle_batch_rename),
         ];
 
         for (entry_name, entry) in entries {
@@ -9255,6 +9272,15 @@ mod tests {
                 }
                 // ダイアログが呼ばれれば取り出される（＝キューが空になる）。
                 dialog_service.push_rename_result(None);
+                dialog_service.push_batch_rename_result(None);
+
+                // 合流点の拒否理由まで固定する（#2129）——`Empty` 等の別 variant で偶然
+                // 空振りしているのではないこと。
+                assert_eq!(
+                    FileOperationController::rename_target(&mut state).err(),
+                    (!*starts_inline).then_some(RenameRefusal::PseudoTreeNode),
+                    "{entry_name}: {why}（rename_target の拒否理由）"
+                );
 
                 with_modal_pump(&mut state, entry);
 
@@ -9267,9 +9293,23 @@ mod tests {
                 }
                 assert_eq!(
                     dialog_service.rename_results.lock().unwrap().is_empty(),
-                    // 対象ノードは `R` ならダイアログが開く。`F2` はその場編集で完結する。
+                    // 対象ノードは `R` ならダイアログが開く。`F2` はその場編集で完結し、一括は
+                    // 単一改名ダイアログを使わない。
                     *starts_inline && *entry_name == "R",
                     "{entry_name}: {why}（リネームダイアログの呼び出し）"
+                );
+                // 一括リネームダイアログは一括の入口かつ対象ノードのときだけ開き、渡る対象は
+                // ツリーの選択ノード 1 件。疑似ノードでは開かない（ピンの参照先を渡さない）。
+                let expected_batch_items: Vec<(PathBuf, String)> =
+                    if *starts_inline && *entry_name == "一括" {
+                        vec![(PathBuf::from("C:\\dir\\sub"), "sub".to_string())]
+                    } else {
+                        vec![]
+                    };
+                assert_eq!(
+                    *dialog_service.batch_rename_items.lock().unwrap(),
+                    expected_batch_items,
+                    "{entry_name}: {why}（一括リネームダイアログの呼び出し）"
                 );
             }
         }
