@@ -3642,7 +3642,10 @@ mod tests {
         with_selected_tree_node(&mut state);
 
         assert_eq!(
-            FileOperationController::selection_listing(&state),
+            FileOperationController::selection_listing_for(
+                &state,
+                state.ui.layout_state.last_focused_pane
+            ),
             VirtualPath::Physical(PathBuf::from("C:\\dir")),
             "足場の前提: 周囲のフォーカスで引くとツリーの親になる"
         );

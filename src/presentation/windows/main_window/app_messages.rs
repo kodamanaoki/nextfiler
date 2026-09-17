@@ -1775,10 +1775,13 @@ pub(crate) unsafe fn open_modal_dialog(
                 path,
                 current_name,
                 fs,
-            } => FileOperationController::open_rename_dialog(hwnd, path, current_name, fs),
-            Kind::BatchRename { items, active_fs } => {
-                FileOperationController::open_batch_rename_dialog(hwnd, items, active_fs)
-            }
+                old_key,
+            } => FileOperationController::open_rename_dialog(hwnd, path, current_name, fs, old_key),
+            Kind::BatchRename {
+                items,
+                active_fs,
+                tag_keys,
+            } => FileOperationController::open_batch_rename_dialog(hwnd, items, active_fs, tag_keys),
             Kind::DeleteConfirm {
                 sources,
                 names,

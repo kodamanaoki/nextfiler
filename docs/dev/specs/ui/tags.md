@@ -541,9 +541,11 @@ ID だけになり、ツリーの Google Drive / Box ノードも末尾 ID だ�
 決まるので同じパスなら同じ内容になり、`top_src` を**実績の出所 FS** で表から引き分ければホストごとの
 子キーになる。
 
-行の値が落ちていない一覧（書庫からの取り出し・複製・単一 / 一括リネーム）と、アプリの一覧を
-経由しないローカル物理パス（外部ドロップ・`CF_HDROP`・完了一覧からの再試行）だけは、従来どおり
-`tag_follow::source_keys` で組む。再試行は元の転送の表を引き継がない（降下展開後の葉は表に
+行の値が落ちていない一覧（書庫からの取り出し・複製）と、アプリの一覧を経由しないローカル物理
+パス（外部ドロップ・`CF_HDROP`・完了一覧からの再試行）だけは、従来どおり `tag_follow::source_keys`
+で組む。単一 / 一括リネームは #2114 で境界形へ落とす側（`transfer_tag_keys`）へ移した——横断
+集約一覧の行を改名できるようになり、行の値と FS へ渡すパスが別物になったため。キーは押した時点で
+確定させ、ダイアログの投函（`ModalDialogKind::RenameItem` / `BatchRename`）に載せて連れていく。再試行は元の転送の表を引き継がない（降下展開後の葉は表に
 無い）ので、接続型 FS / フラット ID の出所では追従しない（既知の残件）。
 
 計画を登録するのは**動詞の合流点**（`submit_transfer` / `submit_single_rename` /
@@ -696,7 +698,10 @@ FS を返すと、2 件目以降が黙って別の FS の実装で処理され�
 | --- | --- |
 | コピー / 移動 | `selection_transfer_sources` の横断集約経路（`is_cross_fs_listing`, #1644） |
 | 開く / 外部オープン / リンク解決 | `FileExecuteController::open_target` |
-| 削除 | **未対応**。FS 横断削除の器（#1757）待ちで、いまは読み取り専用として通常のガードが弾く |
+| 削除 | 同じ横断集約経路で行ごとに解決し、FS 横断削除の器（#1757）へ投入する。`pinned://` の行だけはピン解除（#1755） |
+| 圧縮 | `cross_fs_listing_compress_target`（#2106）。全行の親フォルダーが 1 つに揃うときだけ、そこへ書庫を置く |
+| 展開 | `cross_fs_listing_extract_target`（#2113）。既定の展開先は書庫の置かれているフォルダー |
+| 改名（単一 / その場編集 / 一括） | `cross_fs_listing_rename_target` / `cross_fs_listing_row_fs`（#2114）。一括は全行が同一 FS のときだけ。`pinned://` の行はピンなので改名しない |
 
 集約ビュー「への」貼り付け・新規作成は、実体を持たない場所なので presentation 層が事前に拒否する
 （`VirtualPath::is_synthetic_view` → `CommandContext::has_real_dest`）。

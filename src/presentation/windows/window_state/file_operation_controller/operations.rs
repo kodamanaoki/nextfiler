@@ -39,7 +39,7 @@ use crate::presentation::windows::window_state::undo_controller::{
 use crate::presentation::windows::window_state::{
     NavigationController, RolesController, StatusUiController, TagController,
 };
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use windows::Win32::Foundation::HWND;
 
 /// FS 操作の**対象**（FS 境界形のパスと表示名）と、その対象を持つ**FS** の組（#1545）。
@@ -69,6 +69,24 @@ type ExtractTarget = (
     PathBuf,
     std::sync::Arc<dyn crate::domain::FileSystem>,
     String,
+);
+
+/// 改名の対象（FS 境界形のパスと表示名の列）・FS・改名追従（#1319）の出所キー表の組
+/// （#2114）。[`FileOperationController::rename_target`] /
+/// [`FileOperationController::cross_fs_listing_rename_target`] が返す。
+///
+/// キー表は `HashMap<PathBuf, String>`（転送側の `selection_transfer_sources_with_tag_keys` が
+/// 返す [`crate::application::tag_follow::TagSourceKeys`] ではない）——対象は必ず単一 FS
+/// （横断集約一覧は行の FS が揃わなければ `RenameRefusal::Scattered` で拒否する）なので、
+/// FS ごとに表を分ける必要が無い。鍵は FS 境界形のパス（[`TagFollowPlan::BatchRename`] /
+/// [`TagFollowPlan::Rename`] が突き合わせに使う形と同じ）。
+///
+/// [`TagFollowPlan::BatchRename`]: crate::application::tag_follow::TagFollowPlan::BatchRename
+/// [`TagFollowPlan::Rename`]: crate::application::tag_follow::TagFollowPlan::Rename
+type RenameTarget = (
+    Vec<(PathBuf, String)>,
+    std::sync::Arc<dyn crate::domain::FileSystem>,
+    std::collections::HashMap<PathBuf, String>,
 );
 
 /// 選択された 1 項目の `(FS 境界形のパス, 表示名, 一覧が載せた所在, ディレクトリか)`（#1645）。
@@ -467,6 +485,39 @@ impl ExtractRefusal {
     }
 }
 
+/// 改名の対象を決められない理由（#2114）。
+///
+/// [`FileOperationController::rename_target`] が返す。形は [`CompressRefusal`] と同じで、
+/// 理由ごとにトーストの出し方が違うので、呼び出し側の網羅 `match` に案内漏れを検査させる。
+#[derive(Clone, PartialEq, Eq, Debug)]
+enum RenameRefusal {
+    /// 対象が無い（`..` にカーソルがあるだけ等）。無音で戻る既存の挙動を保つ。
+    Empty,
+    /// 対象・FS を解決できない（サインアウト・接続断・横断集約一覧の項目の FS 解決失敗等）。
+    Unresolvable(SourceResolveFailure),
+    /// `pinned://` の行はピンという登録レコードで、実体を改名する意味が未定義
+    /// （ツリーのピン留めノード #1050 と同じく拒否する）。
+    PinnedRow,
+    /// 横断集約一覧の選択行が複数の接続先にまたがっており、1 回の改名にまとめられない。
+    Scattered,
+}
+
+impl RenameRefusal {
+    /// 利用者へ伝える文言。`None` は無音で戻る理由。
+    ///
+    /// FS を解決できないのは `handle_rename_path` / `handle_batch_rename` が先に
+    /// [`FileOperationController::notify_source_resolve_failure`] へ倒す（#2115）ので、ここへは
+    /// 届かない。
+    fn toast_message(&self) -> Option<String> {
+        match self {
+            Self::Empty => None,
+            Self::Unresolvable(_) => None,
+            Self::PinnedRow => Some(crate::fl!("toast-rename-pinned")),
+            Self::Scattered => Some(crate::fl!("toast-rename-scattered")),
+        }
+    }
+}
+
 /// インラインリネーム（#899）の開始判断。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum InlineRenameStart {
@@ -639,20 +690,18 @@ impl FileOperationController {
         )
     }
 
-    /// 選択項目が並んでいた**一覧のロケーション**（#1319）。行の値が落ちていない一覧での
-    /// キー導出に使う（`source_keys(Some(..))`）。境界形へ落とす経路は
-    /// `TagController::transfer_tag_keys`（#2069）。
+    /// 選択項目が並んでいた**一覧のロケーション**（#1319）を、**出所の所在を明示して**引く
+    /// （`focused`。理由は [`selection_src_parent_for`](Self::selection_src_parent_for) と同じ、
+    /// #1364）。行の値が落ちていない一覧でのキー導出に使う（`source_keys(Some(..))`）。境界形へ
+    /// 落とす経路は `TagController::transfer_tag_keys`（#2069）。
     ///
     /// 対象の決め方は [`selection_src_parent`](Self::selection_src_parent) と同じ規則
     /// （`source_parent_location`）だが、**合成一覧を弾かない**。あちらが弾くのは move の
     /// 戻し先を一意に定められないからで、キーの導出には支障が無い——合成一覧の項目は
     /// `item.path` 自身が完全なロケーションなので、`identity_key_of` がそのまま解釈できる。
-    pub(super) fn selection_listing(state: &WindowState) -> VirtualPath {
-        Self::selection_listing_for(state, state.ui.layout_state.last_focused_pane)
-    }
-
-    /// [`selection_listing`](Self::selection_listing) を、**出所の所在を明示して**引く。
-    /// 理由は [`selection_src_parent_for`](Self::selection_src_parent_for) と同じ（#1364）。
+    ///
+    /// 周囲のフォーカスで引く版（`selection_listing`）は #2114 で無くした——単一 / 一括
+    /// リネームのキーを投函時に確定させて連れていく形（#2069）へ揃え、唯一の呼び出し元が消えた。
     pub(super) fn selection_listing_for(state: &WindowState, focused: FocusedPane) -> VirtualPath {
         let active_index = state.ui.pane_manager.active_pane_index();
         let current_path = state.ui.pane_manager.panes[active_index]
@@ -1248,8 +1297,9 @@ impl FileOperationController {
     /// FS の解決に失敗した（スキームに対応する provider が無い／アーカイブを開けない等）
     /// ときは `None`。`Navigator::resolve_fs` が `&mut` を要するので `&mut WindowState` を取る。
     ///
-    /// 横断集約一覧の行は別 FS の実体を指すので、圧縮は呼び出し側で行ごとに解決する
-    /// （[`Self::cross_fs_listing_compress_target`], #2106）。
+    /// 横断集約一覧の行は別 FS の実体を指すので、圧縮・改名は呼び出し側で行ごとに解決する
+    /// （[`Self::cross_fs_listing_compress_target`] #2106 / [`Self::cross_fs_listing_rename_target`]
+    /// #2114）。
     fn selection_operation_target(state: &mut WindowState) -> Option<SelectionTarget> {
         let items = Self::selection_operation_items(state);
         let fs = match state.ui.layout_state.last_focused_pane {
@@ -1315,7 +1365,7 @@ impl FileOperationController {
             .collect()
     }
 
-    /// `VirtualPath` から、その場所を持つ FS を解決する（#1545）。
+    /// `VirtualPath` から、その場所を持つ FS を解決する（#1545）。**アクティブペイン**で解決する。
     ///
     /// [`Self::commit_inline_rename_tree`]（#1050）が持っていた解決をヘルパーへ出したもの。
     /// ルーターはパスのスキームで FS を選ぶので、アクティブペインがどこを開いていても結果は
@@ -1324,12 +1374,28 @@ impl FileOperationController {
     /// 使うのはツリーのノードに限らない——**アクティブペインのカレント FS で代用できない
     /// 場所**を対象にするときは常にこちら。一覧の行を宛先にする貼り付け（#1501）も、
     /// 横断集約一覧（`pinned://` / `tag://{id}`）の行が別 FS の実体を指すため同じ扱いになる。
+    ///
+    /// 通知元ペインが必ずしもアクティブペインとは限らない呼び出し側（[`Self::commit_inline_rename`]、
+    /// #2114）は、こちらではなく [`Self::resolve_fs_in_pane`] を直接使うこと。
     fn resolve_node_fs(
         state: &mut WindowState,
         vpath: &VirtualPath,
     ) -> Option<std::sync::Arc<dyn crate::domain::FileSystem>> {
         let active_idx = state.ui.pane_manager.active_pane_index();
-        match state.ui.pane_manager.panes[active_idx]
+        Self::resolve_fs_in_pane(state, active_idx, vpath)
+    }
+
+    /// `VirtualPath` から、その場所を持つ FS を**指定ペインの navigator**で解決する（#1545 / #2114）。
+    ///
+    /// [`Self::resolve_node_fs`] の本体（元は `active_pane_index()` に固定していた）をここへ
+    /// 出したもの。通知元ペイン（`pane_index`）がアクティブペインと限らない
+    /// [`Self::commit_inline_rename`] のように、解決に使う navigator を呼び出し側が選べる必要がある。
+    fn resolve_fs_in_pane(
+        state: &mut WindowState,
+        pane_index: usize,
+        vpath: &VirtualPath,
+    ) -> Option<std::sync::Arc<dyn crate::domain::FileSystem>> {
+        match state.ui.pane_manager.panes[pane_index]
             .active_tab_mut()
             .navigator
             .resolve_fs(vpath)
@@ -2343,6 +2409,161 @@ impl FileOperationController {
         (!trashable.is_empty()).then_some(trashable)
     }
 
+    /// 改名の対象・FS・改名追従（#1319）の出所キー表を一組で決める（#1545 / #2069 / #2114）。
+    ///
+    /// アクティブペインが横断集約一覧（`pinned://` / `tag://{id}`）を開いていて、かつフォーカスが
+    /// 一覧のときは [`Self::cross_fs_listing_rename_target`] へ委譲する。フォーカス条件を必ず
+    /// 入れるのは [`Self::extract_target`] と同じ理由——横断集約分岐は `pane_selection_entries`
+    /// （一覧固定）で対象を採るため、条件なしだとツリーフォーカス時に一覧のカーソル行を対象に
+    /// してしまう。
+    ///
+    /// それ以外は [`Self::selection_operation_target`] の規約（対象と FS は一組）どおり。
+    fn rename_target(state: &mut WindowState) -> Result<RenameTarget, RenameRefusal> {
+        if state.ui.layout_state.last_focused_pane == FocusedPane::ListView {
+            let active_idx = state.ui.pane_manager.active_pane_index();
+            let current = state.ui.pane_manager.panes[active_idx]
+                .get_current_path()
+                .clone();
+            if crate::application::navigator::is_cross_fs_listing(&current) {
+                return Self::cross_fs_listing_rename_target(state);
+            }
+        }
+
+        let (items, fs) = Self::selection_operation_target(state)
+            .ok_or(RenameRefusal::Unresolvable(SourceResolveFailure::TreeNode))?;
+        // 通常の一覧・ツリーは行の値と改名ジョブへ渡すパスが同じ（横断集約一覧のような
+        // 境界形への落とし込みが要らない）。
+        let tag_keys = TagController::transfer_tag_keys(
+            state,
+            items
+                .iter()
+                .map(|(path, name)| (path.as_path(), name.as_str(), &fs, path.clone())),
+        );
+        let table = items
+            .iter()
+            .filter_map(|(path, _)| {
+                tag_keys
+                    .get(fs.as_ref(), path)
+                    .map(|key| (path.clone(), key.clone()))
+            })
+            .collect();
+        Ok((items, fs, table))
+    }
+
+    /// 横断集約一覧（`pinned://` / `tag://{id}`）からの改名対象を決める（#2114）。
+    ///
+    /// `pinned://` の行は登録レコード（ピン）で、実体を改名する意味が未定義——ツリーの
+    /// ピン留めノード（#1050）と同じく拒否する。それ以外の行は
+    /// [`Self::cross_fs_listing_sources`]（#1644）で行ごとに実 FS を引き、全行が同一 FS
+    /// （[`is_same_filesystem`]）でなければ拒否する——`request_batch_rename` は FS 1 本を要求し、
+    /// Undo も「1 バッチ＝1 操作」（[`Self::submit_batch_rename`]）なので、複数 FS にまたがる
+    /// 選択を 1 回の改名にまとめられない。
+    ///
+    /// 行のパスを `to_string_lossy` → [`VirtualPath::from_string`] で復元しているのは
+    /// [`Self::cross_fs_listing_compress_target`]（#2106）と同じ往復で、**ここでは無損失**——
+    /// この一覧の行は `pinned_folders`（config）／`tags.toml` のキーという UTF-8 の文字列から
+    /// `from_string` で組まれる。
+    fn cross_fs_listing_rename_target(
+        state: &mut WindowState,
+    ) -> Result<RenameTarget, RenameRefusal> {
+        let active_idx = state.ui.pane_manager.active_pane_index();
+        let current = state.ui.pane_manager.panes[active_idx]
+            .get_current_path()
+            .clone();
+        let items = Self::pane_selection_entries(state);
+        if items.is_empty() {
+            return Err(RenameRefusal::Empty);
+        }
+        // 対象の有無を先に見る——ピン 0 件の `pinned://` で押しても、対象が無いのに
+        // 「ピン留めは改名できません」と出さない。
+        if crate::presentation::utils::is_pinned_root(&current) {
+            return Err(RenameRefusal::PinnedRow);
+        }
+        let sources =
+            Self::cross_fs_listing_sources(state, &items).map_err(RenameRefusal::Unresolvable)?;
+        let first_fs = sources[0].fs.clone();
+        if sources
+            .iter()
+            .any(|s| !is_same_filesystem(s.fs.as_ref(), first_fs.as_ref()))
+        {
+            return Err(RenameRefusal::Scattered);
+        }
+
+        // タグの出所キー（#2069）は**境界形へ落とす前**の行の値から組む（`selection_sources_inner`
+        // と同じ規約）。`items` と `sources` は同順・同数。
+        let tag_keys = TagController::transfer_tag_keys(
+            state,
+            items
+                .iter()
+                .zip(&sources)
+                .map(|((item_path, name, _, _), src)| {
+                    (
+                        item_path.as_path(),
+                        name.as_str(),
+                        &src.fs,
+                        src.path.clone(),
+                    )
+                }),
+        );
+        let table = sources
+            .iter()
+            .filter_map(|src| {
+                tag_keys
+                    .get(src.fs.as_ref(), &src.path)
+                    .map(|key| (src.path.clone(), key.clone()))
+            })
+            .collect();
+
+        let items = sources.into_iter().map(|s| (s.path, s.name)).collect();
+        Ok((items, first_fs, table))
+    }
+
+    /// 改名の対象を決められなかったことを利用者に伝える（#2114）。
+    ///
+    /// FS を解決できないのは合流点（[`Self::notify_source_resolve_failure`]、#2115）へ、それ以外
+    /// （`Empty` / `PinnedRow` / `Scattered`）は [`RenameRefusal::toast_message`] の文言でトースト
+    /// （`None` なら無音）——[`Self::handle_compress_paths`] / [`Self::handle_extract_paths`] と
+    /// 同じ形。
+    fn refuse_rename(state: &mut WindowState, window: HWND, refusal: RenameRefusal) {
+        if let RenameRefusal::Unresolvable(failure) = refusal {
+            Self::notify_source_resolve_failure(state, window, &failure);
+            return;
+        }
+        match refusal.toast_message() {
+            Some(message) => Self::warn_and_restore(state, message),
+            None => LayoutController::restore_focus(state),
+        }
+    }
+
+    /// 横断集約一覧の 1 行を、実 FS へ解決する（`F2` のその場編集用, #2114）。
+    ///
+    /// [`Self::cross_fs_listing_sources`] は一覧の**選択全体**を対象にするが、その場編集は
+    /// フォーカス行 1 件だけを見る。`pinned://` の行はピンなので拒否し、それ以外は
+    /// `pane_index` のペインの navigator（[`Self::resolve_fs_in_pane`]）で行の FS を解決する
+    /// ——`ILVN_RENAME_COMMIT` の通知元ペイン（[`Self::commit_inline_rename`]）はアクティブペイン
+    /// とは限らないため、アクティブペイン固定の [`Self::resolve_node_fs`] は使えない。
+    fn cross_fs_listing_row_fs(
+        state: &mut WindowState,
+        pane_index: usize,
+        name: &str,
+        row_path: &Path,
+    ) -> Result<(PathBuf, std::sync::Arc<dyn crate::domain::FileSystem>), RenameRefusal> {
+        let current = state.ui.pane_manager.panes[pane_index]
+            .get_current_path()
+            .clone();
+        if crate::presentation::utils::is_pinned_root(&current) {
+            return Err(RenameRefusal::PinnedRow);
+        }
+        let vpath = VirtualPath::from_string(&row_path.to_string_lossy());
+        let fs = Self::resolve_fs_in_pane(state, pane_index, &vpath).ok_or_else(|| {
+            RenameRefusal::Unresolvable(SourceResolveFailure::CrossListingRows {
+                count: 1,
+                first_name: name.to_string(),
+            })
+        })?;
+        Ok((vpath.fs_boundary_path(), fs))
+    }
+
     /// インラインリネーム（#899、`F2`）の入口。フォーカスのあるペインの対象でその場編集を
     /// 開始する。
     ///
@@ -2356,6 +2577,10 @@ impl FileOperationController {
     /// カレントの親そのもの、疑似ノード（セクション見出し・ドライブ・クラウドルート・ピン留め）は
     /// 改名できる実体を持たない。どちらもダイアログへ落としても意味が無い（むしろピン留めは
     /// 参照先の実フォルダーを改名できてしまう）ため、フォールバックもしない。
+    ///
+    /// **横断集約一覧（`pinned://` / `tag://{id}`）はフォーカス行ごとに実 FS を引く**（#2114）。
+    /// ペインのカレント FS で書き込み可否を見ると、常に読み取り専用のセクション疑似 FS を見て
+    /// 断ることになる。
     pub fn handle_inline_rename(state: &mut WindowState, window: HWND) {
         // ツリーにフォーカスがあるときの対象は**ツリーの選択フォルダー**（[`Self::get_selected_items`]
         // と同じ規則）。一覧には常にフォーカス行が残っているため、ここで分けないと「ツリー上の
@@ -2376,6 +2601,58 @@ impl FileOperationController {
             if !started {
                 // 対象ではあるが（折り畳み等で）その場編集を開始できないときだけダイアログへ。
                 Self::handle_rename_path(state, window);
+            }
+            return;
+        }
+        // 横断集約一覧（`pinned://` / `tag://{id}`）は行ごとに実 FS が違う（#2114）。ペインの
+        // カレント FS（読み取り専用のセクション疑似 FS）で `writable_or_warn` すると常に断る。
+        let active_idx = state.ui.pane_manager.active_pane_index();
+        let current = state.ui.pane_manager.panes[active_idx]
+            .get_current_path()
+            .clone();
+        if crate::application::navigator::is_cross_fs_listing(&current) {
+            // 複数選択のときは一括リネーム側の判断に従う（インラインは単一の UI）。
+            if Self::get_selected_items(state).len() > 1 {
+                Self::handle_rename_path(state, window);
+                return;
+            }
+            let focused = state
+                .ui
+                .pane_manager
+                .panes
+                .get(active_idx)
+                .and_then(|pane| pane.active_tab().list_view.as_ref())
+                .and_then(|lv| {
+                    lv.get_focused_item_index()
+                        .filter(|&i| i >= 0)
+                        .and_then(|i| lv.item_at(i as usize).map(|item| (i as usize, item)))
+                });
+            let Some((index, item)) = focused else {
+                // 行が引けない（ビュー不在・フォーカス行なし）ときは通常経路と同じくダイアログへ
+                // 落とす——門番は `handle_rename_path` 側の `rename_target` が受け持つ。
+                Self::handle_rename_path(state, window);
+                return;
+            };
+            match Self::cross_fs_listing_row_fs(state, active_idx, &item.name, &item.path) {
+                Err(refusal) => Self::refuse_rename(state, window, refusal),
+                Ok((_, fs)) => {
+                    if !Self::writable_or_warn(state, &fs) {
+                        return;
+                    }
+                    let started = state
+                        .ui
+                        .pane_manager
+                        .panes
+                        .get(active_idx)
+                        .and_then(|pane| pane.active_tab().list_view.as_ref())
+                        .is_some_and(|lv| {
+                            Self::start_inline_rename_at(lv.as_ref(), index)
+                                == InlineRenameStart::Started
+                        });
+                    if !started {
+                        Self::handle_rename_path(state, window);
+                    }
+                }
             }
             return;
         }
@@ -2446,6 +2723,11 @@ impl FileOperationController {
     /// 名前）では再列挙が起きないため、それを当てにする後処理——`Tab` の続行（#1453）——を
     /// 呼び出し側が取り止められるようにする。積んだまま空振りすると、無関係な後続の再列挙で
     /// 不意にその場編集が始まる。
+    ///
+    /// 通知元ペインのカレントが横断集約一覧（`pinned://` / `tag://{id}`）なら、行の実 FS を
+    /// [`Self::cross_fs_listing_row_fs`] で解決してから投入する（#2114）——ペインのカレント FS
+    /// （読み取り専用のセクション疑似 FS）へ投げると、確定時に無音で失敗する。解決できなければ
+    /// [`Self::refuse_rename`] で案内する。
     pub fn commit_inline_rename(
         state: &mut WindowState,
         window: HWND,
@@ -2456,7 +2738,8 @@ impl FileOperationController {
         let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
             return false;
         };
-        let fs = pane.get_current_fs();
+        let current = pane.get_current_path().clone();
+        let current_fs = pane.get_current_fs();
         let Some(item) = pane
             .active_tab()
             .list_view
@@ -2467,20 +2750,29 @@ impl FileOperationController {
         };
         // 編集開始から確定までの間に一覧が入れ替わった場合に備え、確定時点の行を真とする。
         // 一覧差分（`apply_diff`）はインライン編集を畳むため、ここへ来るのは同一行のまま。
-        let old_key = crate::application::navigator::identity_key_of(
-            pane.get_current_path(),
-            &item.name,
-            &item.path,
-        );
+        let old_key =
+            crate::application::navigator::identity_key_of(&current, &item.name, &item.path);
+        let (path, fs) = if crate::application::navigator::is_cross_fs_listing(&current) {
+            let (path, fs) =
+                match Self::cross_fs_listing_row_fs(state, pane_index, &item.name, &item.path) {
+                    Ok(resolved) => resolved,
+                    Err(refusal) => {
+                        Self::refuse_rename(state, window, refusal);
+                        return false;
+                    }
+                };
+            // 横断集約一覧は行ごとに FS が違うので、`F2` の入口で見た書き込み可否は**この行**の
+            // 保証にならない——`Tab` / `Shift+Tab` の続行（#1453）は門番を通らずに隣の行の編集を
+            // 始める。通常一覧は全行が同じ FS なので入口の門番で足りる。
+            if !Self::writable_or_warn(state, &fs) {
+                return false;
+            }
+            (path, fs)
+        } else {
+            (item.path.clone(), current_fs)
+        };
         Self::submit_single_rename(
-            state,
-            window,
-            pane_index,
-            item.path.clone(),
-            item.name,
-            new_name,
-            fs,
-            old_key,
+            state, window, pane_index, path, item.name, new_name, fs, old_key,
         )
     }
 
@@ -2551,18 +2843,22 @@ impl FileOperationController {
             LayoutController::restore_focus(state);
             return;
         }
-        // 対象と FS は一組で決める（#1545）。ツリーにフォーカスがあるときの対象はツリーの
-        // ノードなので、FS もそのノードから引く——アクティブペインのカレント FS で改名すると
-        // 別 FS へ投げることになる。
-        let Some((items, fs)) = Self::selection_operation_target(state) else {
-            LayoutController::restore_focus(state);
-            return;
+        // 対象・FS・タグ追従の出所キーは一組で決める（#1545 / #2069 / #2114）。ツリーに
+        // フォーカスがあるときの対象はツリーのノードなので、FS もそのノードから引く——
+        // アクティブペインのカレント FS で改名すると別 FS へ投げることになる。横断集約一覧
+        // （`pinned://` / `tag://{id}`）はさらに行ごとに実 FS を引く（[`Self::rename_target`]）。
+        let (items, fs, mut tag_keys) = match Self::rename_target(state) {
+            Ok(target) => target,
+            Err(refusal) => {
+                Self::refuse_rename(state, window, refusal);
+                return;
+            }
         };
         // 複数選択は一括リネームダイアログへ分岐する（#935）。単一選択はダイアログでの
         // 単一リネーム。`F2` のインラインリネーム（#899）は `handle_inline_rename` が入口で、
         // その場編集できないときだけここへ落ちてくる。
         if items.len() > 1 {
-            Self::post_batch_rename(state, items, fs, window);
+            Self::post_batch_rename(state, items, fs, tag_keys, window);
             return;
         }
         if items.len() != 1 {
@@ -2575,12 +2871,14 @@ impl FileOperationController {
         if !Self::writable_or_warn(state, &fs) {
             return;
         }
+        let old_key = tag_keys.remove(&path);
         Self::post_modal(
             window,
             ModalDialogKind::RenameItem {
                 path,
                 current_name,
                 fs,
+                old_key,
             },
         );
     }
@@ -2590,6 +2888,11 @@ impl FileOperationController {
     /// 借用は 3 区間（`popup_host` と同じ形）。門番は
     /// [`Self::handle_rename_path`] で済んでいて、ここは尋ねて投入するだけ。
     ///
+    /// `old_key` は改名追従（#1319）の出所キー。**投函時（[`Self::handle_rename_path`]）に確定
+    /// させたものをそのまま連れてくる**——ここで改めて `identity_key_of` を引き直すと、横断集約
+    /// 一覧の行のように「行の値」と「FS へ渡すパス」が別物になる対象でキーを取り違える（#2069 と
+    /// 同じ理由でここへも揃えた, #2114）。
+    ///
     /// # Safety
     ///
     /// UI スレッドから呼ぶこと。`window` はメインウィンドウであること。
@@ -2598,6 +2901,7 @@ impl FileOperationController {
         path: PathBuf,
         current_name: String,
         fs: std::sync::Arc<dyn crate::domain::FileSystem>,
+        old_key: Option<String>,
     ) {
         // --- 1. 開く前 ---
         let Some(ctx) = (unsafe { popup_host::state_of(window) })
@@ -2626,11 +2930,6 @@ impl FileOperationController {
         };
         if let Some(new_name) = new_name {
             let active_idx = state.ui.pane_manager.active_pane_index();
-            let old_key = crate::application::navigator::identity_key_of(
-                &Self::selection_listing(state),
-                &current_name,
-                &path,
-            );
             Self::submit_single_rename(
                 state,
                 window,
@@ -2721,12 +3020,16 @@ impl FileOperationController {
     /// メニュー・コマンドパレット（`IDM_BATCH_RENAME`）から選択が 1 件でも一括ダイアログを
     /// 開くための明示経路。
     pub fn handle_batch_rename(state: &mut WindowState, window: HWND) {
-        // 対象と FS は一組で決める（#1545）。ツリーフォーカス時の対象はツリーのノード。
-        let Some((items, fs)) = Self::selection_operation_target(state) else {
-            LayoutController::restore_focus(state);
-            return;
+        // 対象・FS・タグ追従の出所キーは一組で決める（#1545 / #2069 / #2114）。ツリーフォーカス時の
+        // 対象はツリーのノード、横断集約一覧は行ごとに実 FS を引く（[`Self::rename_target`]）。
+        let (items, fs, tag_keys) = match Self::rename_target(state) {
+            Ok(target) => target,
+            Err(refusal) => {
+                Self::refuse_rename(state, window, refusal);
+                return;
+            }
         };
-        Self::post_batch_rename(state, items, fs, window);
+        Self::post_batch_rename(state, items, fs, tag_keys, window);
     }
 
     /// 一括リネームダイアログの門番。通ったら要求を投函する（#1942）。
@@ -2737,10 +3040,12 @@ impl FileOperationController {
     /// 分だけを `undo_stack` へ積む（[`Self::finish_batch_rename`]）。
     ///
     /// `active_fs` は**対象そのものの FS**。呼び出し側が対象と一組で決めて渡す（#1545）。
+    /// `tag_keys` は改名追従（#1319）の出所キー表——投函時に確定させて連れていく（#2069 / #2114）。
     fn post_batch_rename(
         state: &mut WindowState,
         items: Vec<(PathBuf, String)>,
         active_fs: std::sync::Arc<dyn crate::domain::FileSystem>,
+        tag_keys: std::collections::HashMap<PathBuf, String>,
         window: HWND,
     ) {
         // 親ディレクトリ（`..`）を対象から外す。`..` の `FileItem` は **path が親ディレクトリ
@@ -2758,7 +3063,14 @@ impl FileOperationController {
         if !Self::writable_or_warn(state, &active_fs) {
             return;
         }
-        Self::post_modal(window, ModalDialogKind::BatchRename { items, active_fs });
+        Self::post_modal(
+            window,
+            ModalDialogKind::BatchRename {
+                items,
+                active_fs,
+                tag_keys,
+            },
+        );
     }
 
     /// 一括リネームダイアログを開き、実行が選ばれたらジョブを投入する
@@ -2773,6 +3085,7 @@ impl FileOperationController {
         window: HWND,
         items: Vec<(PathBuf, String)>,
         active_fs: std::sync::Arc<dyn crate::domain::FileSystem>,
+        tag_keys: std::collections::HashMap<PathBuf, String>,
     ) {
         // --- 1. 開く前 ---
         // 名前付きプリセット（#1452）。設定は毎回読み直す——`WindowState` に写しを持つと、
@@ -2837,8 +3150,17 @@ impl FileOperationController {
                 })
                 .collect(),
         };
-        // タグ追従（#1319）の出所キーは、ダイアログへ渡した対象と同じ一覧から導く。
-        let follow = Self::batch_rename_tag_follow(state, &undo);
+        // タグ追従（#1319）の出所キーは、押した時点で確定させて連れてきたもの（#2069 / #2114）。
+        // 完了時は実績（実際に改名できた対）で絞られるので、ここは投函時の全件で構わない。
+        let follow = state
+            .ui
+            .tags
+            .store()
+            .is_some_and(|s| !s.is_empty())
+            .then(
+                || crate::application::tag_follow::TagFollowPlan::BatchRename { sources: tag_keys },
+            )
+            .filter(|p| !p.is_empty());
         state.ui.current_op_label =
             Some(OpLabel::new(crate::fl!("progress-operation-batch-rename")));
         Self::submit_batch_rename(state, plan, undo, active_fs, follow);
@@ -2875,29 +3197,6 @@ impl FileOperationController {
         if let (Some(id), Some(plan)) = (job_id, follow) {
             UndoController::register_tag_follow(state, id, plan);
         }
-    }
-
-    /// 一括リネームのタグ追従計画（#1319）。タグが 1 件も付いていなければ組まない。
-    ///
-    /// 出所キーは**投入する対象と同じリスト**（`BatchRenameUndo` の各エントリ）から導く。
-    /// 完了時は実績（実際に改名できた対）で絞られるので、ここは全件で構わない。
-    fn batch_rename_tag_follow(
-        state: &WindowState,
-        undo: &BatchRenameUndo,
-    ) -> Option<crate::application::tag_follow::TagFollowPlan> {
-        let store = state.ui.tags.store()?;
-        if store.is_empty() {
-            return None;
-        }
-        let listing = Self::selection_listing(state);
-        Some(crate::application::tag_follow::TagFollowPlan::BatchRename {
-            sources: crate::application::tag_follow::source_keys(
-                Some(&listing),
-                undo.entries
-                    .iter()
-                    .map(|e| (e.old_path.as_path(), e.old_name.as_str())),
-            ),
-        })
     }
 
     /// 転送の対象を「項目ごとの `(境界パス, 表示名, 出所 FS)`」で解決する（#657 レビュー / #1644）。
@@ -7177,8 +7476,8 @@ impl FileOperationController {
 
     /// 出所 FS を解決できなかったことを利用者に伝え、フォーカスを一覧へ戻す（#2115）。
     ///
-    /// 転送・リンク作成・登録フォルダーへの転送・削除・圧縮の**唯一の出し口**。入口ごとに文言を
-    /// 持つと、入口が増えたときに無音の no-op が戻る（削除と圧縮が実際にそうなっていた）。
+    /// 転送・リンク作成・登録フォルダーへの転送・削除・圧縮・改名の**唯一の出し口**。入口ごとに
+    /// 文言を持つと、入口が増えたときに無音の no-op が戻る（削除と圧縮が実際にそうなっていた）。
     /// モーダルにしているのは転送（#1545）が元から使っている見せ方で、単体テストからも
     /// `with_modal_pump` 越しに観測できるため。D&D は対象外——可否はカーソル（`drop_effect_at`）
     /// が示し、投入側は Eligible 以外を黙殺する方針。
@@ -8974,6 +9273,545 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// 横断集約一覧（`tag://{id}`）の行から改名すると、行の実 FS へ投入される（#2114）。
+    ///
+    /// 旧形（ペインの疑似 FS を見る）は読み取り専用のセクション疑似 FS で `writable_or_warn`
+    /// が断るので、ダイアログが呼ばれない。タグ追従（#1319）の出所キーも合わせて固定する。
+    #[test]
+    fn a_tag_listing_renames_the_real_item_on_its_own_filesystem() {
+        use crate::presentation::windows::window_state::pane_test_support::attach_listing_job_manager;
+        use crate::presentation::windows::window_state::undo_controller::JobHistoryContext;
+        use crate::tests::mocks::MockFileSystem;
+        use std::sync::Arc;
+
+        let local = Arc::new(MockFileSystem::new(vec![]));
+        let (mut state, dialogs) = cross_fs_source_state_observing_dialogs(
+            local.clone(),
+            VirtualPath::from_string("tag://t1"),
+            &[LOCAL_PIN],
+            None,
+        );
+        let _rx = attach_listing_job_manager(&mut state);
+        stand_up_tag_store(&mut state, "unused");
+        dialogs.push_rename_result(Some("renamed".to_string()));
+
+        with_modal_pump(&mut state, |s, w| {
+            FileOperationController::handle_rename_path(s, w)
+        });
+
+        assert_eq!(
+            dialogs.rename_calls.lock().unwrap().as_slice(),
+            ["pin0".to_string()],
+            "ダイアログには行の現在名が渡ること"
+        );
+        let ctx = state
+            .ui
+            .undo
+            .pending
+            .values()
+            .next()
+            .expect("改名ジョブが投入され Undo 文脈が登録されること");
+        match ctx {
+            JobHistoryContext::Forward(OperationRecord::Rename {
+                fs,
+                old_path,
+                new_name,
+                ..
+            }) => {
+                assert!(
+                    is_same_filesystem(fs.as_ref(), local.as_ref()),
+                    "行の実 FS（ローカル）へ投入されること"
+                );
+                assert_eq!(old_path, &PathBuf::from(LOCAL_PIN));
+                assert_eq!(new_name, "renamed");
+            }
+            _ => panic!("Rename 文脈で登録されるべき"),
+        }
+        let plan = state
+            .ui
+            .undo
+            .tag_follow
+            .values()
+            .next()
+            .expect("タグ追従の計画も登録されること");
+        match plan {
+            crate::application::tag_follow::TagFollowPlan::Rename { key, new_name } => {
+                assert_eq!(
+                    key,
+                    &VirtualPath::from_string(LOCAL_PIN).to_canonical_url(),
+                    "追従キーは行の値（LOCAL_PIN）から導くこと"
+                );
+                assert_eq!(new_name, "renamed");
+            }
+            other => panic!("Rename の追従計画であるべき: {other:?}"),
+        }
+    }
+
+    /// 横断集約一覧の改名追従キーは**行の値**から導く。FS 境界形（`abc123`）から引くと
+    /// `file:///abc123` という誰も指さないキーへ流れる（#2069 と同じ構図, #2114）。
+    #[test]
+    fn a_tag_listing_rename_key_comes_from_the_row_not_the_boundary_path() {
+        use crate::presentation::windows::window_state::undo_controller::JobHistoryContext;
+        use crate::tests::mocks::MockFileSystem;
+        use std::sync::Arc;
+
+        let local = Arc::new(MockFileSystem::new(vec![]));
+        let (mut state, dialogs) = cross_fs_source_state_observing_dialogs(
+            local,
+            VirtualPath::from_string("tag://t1"),
+            &["gdrive://abc123"],
+            None,
+        );
+        let gd: Arc<dyn crate::domain::FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        state.services.cloud_fs.set_google_drive(Some(gd));
+        state.services.job_manager = Some(crate::application::job_manager::JobManager::new(
+            state.services.file_operation_notifier.clone(),
+        ));
+        stand_up_tag_store(&mut state, "unused");
+        dialogs.push_rename_result(Some("renamed".to_string()));
+
+        with_modal_pump(&mut state, |s, w| {
+            FileOperationController::handle_rename_path(s, w)
+        });
+
+        let ctx = state
+            .ui
+            .undo
+            .pending
+            .values()
+            .next()
+            .expect("改名ジョブが投入されること");
+        match ctx {
+            JobHistoryContext::Forward(OperationRecord::Rename { old_path, .. }) => {
+                assert_eq!(old_path, &PathBuf::from("abc123"), "FS へ渡すパスは境界形");
+            }
+            _ => panic!("Rename 文脈で登録されるべき"),
+        }
+        let expected_key = VirtualPath::from_string("gdrive://abc123").to_canonical_url();
+        assert!(
+            !expected_key.starts_with("file://"),
+            "前提: 境界パス abc123 から identity_key_of を引く旧実装は file:///abc123 になる"
+        );
+        let plan = state
+            .ui
+            .undo
+            .tag_follow
+            .values()
+            .next()
+            .expect("タグ追従の計画も登録されること");
+        match plan {
+            crate::application::tag_follow::TagFollowPlan::Rename { key, .. } => {
+                assert_eq!(key, &expected_key, "行の値（gdrive://abc123）から導くこと");
+            }
+            other => panic!("Rename の追従計画であるべき: {other:?}"),
+        }
+    }
+
+    /// `pinned://` の行は登録レコード（ピン）なので改名できない（#1050 のツリーのピンと同じ,
+    /// #2114）。`rename_target` の理由・ダイアログ経由・その場編集経由の 3 面で固定する。
+    #[test]
+    fn a_pinned_listing_refuses_rename_as_a_pin() {
+        use crate::infrastructure::pinned_root_filesystem::PINNED_ROOT_PATH;
+        use crate::tests::mocks::{MockFileSystem, MockListView};
+        use std::sync::Arc;
+
+        let pinned_current = || VirtualPath::from_physical(PathBuf::from(PINNED_ROOT_PATH));
+
+        // (a) ダイアログ経由（`R` / handle_rename_path）。
+        {
+            let local = Arc::new(MockFileSystem::new(vec![]));
+            let (mut state, dialogs) = cross_fs_source_state_observing_dialogs(
+                local,
+                pinned_current(),
+                &[LOCAL_PIN],
+                None,
+            );
+            dialogs.push_rename_result(Some("x".to_string()));
+
+            with_modal_pump(&mut state, |s, w| {
+                FileOperationController::handle_rename_path(s, w)
+            });
+
+            assert!(
+                dialogs.rename_calls.lock().unwrap().is_empty(),
+                "ピンの参照先を改名するダイアログを開いてはいけない"
+            );
+            assert!(
+                dialogs.error_calls.lock().unwrap().is_empty(),
+                "FS 解決の失敗ではないので合流点の案内も出ない"
+            );
+        }
+
+        // (b) その場編集経由（`F2` / handle_inline_rename）。
+        {
+            let local = Arc::new(MockFileSystem::new(vec![]));
+            let (mut state, _dialogs) = cross_fs_source_state_observing_dialogs(
+                local,
+                pinned_current(),
+                &[LOCAL_PIN],
+                None,
+            );
+            let active_idx = state.ui.pane_manager.active_pane_index();
+            let lv = MockListView::new();
+            lv.model_items
+                .lock()
+                .unwrap()
+                .push(crate::domain::FileItem::new(
+                    "pin0".to_string(),
+                    PathBuf::from(LOCAL_PIN),
+                    crate::domain::FileType::Directory,
+                    0,
+                    None,
+                    0,
+                ));
+            *lv.item_count.lock().unwrap() = 1;
+            *lv.selected_index.lock().unwrap() = Some(0);
+            let observed = lv.inline_rename_at.clone();
+            state.ui.pane_manager.panes[active_idx]
+                .active_tab_mut()
+                .list_view = Some(Box::new(lv));
+
+            FileOperationController::handle_inline_rename(&mut state, HWND::default());
+
+            assert!(
+                observed.lock().unwrap().is_none(),
+                "ピンの行ではその場編集を開始しない"
+            );
+        }
+
+        // (c) `rename_target` の理由そのもの。
+        {
+            let local = Arc::new(MockFileSystem::new(vec![]));
+            let (mut state, _dialogs) = cross_fs_source_state_observing_dialogs(
+                local,
+                pinned_current(),
+                &[LOCAL_PIN],
+                None,
+            );
+            assert_eq!(
+                FileOperationController::rename_target(&mut state).err(),
+                Some(RenameRefusal::PinnedRow)
+            );
+        }
+    }
+
+    /// `F2` のその場編集は、横断集約一覧のフォーカス行の**実 FS**で書き込み可否を見る
+    /// （#2114）。旧形（ペインの疑似 FS）は常に読み取り専用で断り、その場編集が始まらない。
+    ///
+    /// ツリーにフォーカスが移っているときは横断分岐に入らず、通常のツリー経路
+    /// （対象ノードが無ければ空振り）へ行くことも併せて固定する。
+    #[test]
+    fn inline_rename_in_a_tag_listing_gates_on_the_row_filesystem() {
+        use crate::tests::mocks::{MockFileSystem, MockListView};
+        use std::sync::Arc;
+
+        // (a) 一覧フォーカス: 行の実 FS（書き込み可）でその場編集が始まる。
+        {
+            let local = Arc::new(MockFileSystem::new(vec![]));
+            let (mut state, _dialogs) = cross_fs_source_state_observing_dialogs(
+                local,
+                VirtualPath::from_string("tag://t1"),
+                &[LOCAL_PIN],
+                None,
+            );
+            let active_idx = state.ui.pane_manager.active_pane_index();
+            let lv = MockListView::new();
+            lv.model_items
+                .lock()
+                .unwrap()
+                .push(crate::domain::FileItem::new(
+                    "pin0".to_string(),
+                    PathBuf::from(LOCAL_PIN),
+                    crate::domain::FileType::Directory,
+                    0,
+                    None,
+                    0,
+                ));
+            *lv.item_count.lock().unwrap() = 1;
+            *lv.selected_index.lock().unwrap() = Some(0);
+            let observed = lv.inline_rename_at.clone();
+            state.ui.pane_manager.panes[active_idx]
+                .active_tab_mut()
+                .list_view = Some(Box::new(lv));
+
+            FileOperationController::handle_inline_rename(&mut state, HWND::default());
+
+            assert_eq!(
+                *observed.lock().unwrap(),
+                Some(0),
+                "行の実 FS は書き込み可なのでその場編集が始まる（旧形は None で断る）"
+            );
+        }
+
+        // (b) ツリーフォーカス: 横断分岐に入らず、対象ノードが無いので空振りする。
+        {
+            let local = Arc::new(MockFileSystem::new(vec![]));
+            let (mut state, _dialogs) = cross_fs_source_state_observing_dialogs(
+                local,
+                VirtualPath::from_string("tag://t1"),
+                &[LOCAL_PIN],
+                None,
+            );
+            state.ui.layout_state.last_focused_pane = FocusedPane::TreeView;
+            let active_idx = state.ui.pane_manager.active_pane_index();
+            let lv = MockListView::new();
+            lv.model_items
+                .lock()
+                .unwrap()
+                .push(crate::domain::FileItem::new(
+                    "pin0".to_string(),
+                    PathBuf::from(LOCAL_PIN),
+                    crate::domain::FileType::Directory,
+                    0,
+                    None,
+                    0,
+                ));
+            *lv.item_count.lock().unwrap() = 1;
+            *lv.selected_index.lock().unwrap() = Some(0);
+            let observed = lv.inline_rename_at.clone();
+            state.ui.pane_manager.panes[active_idx]
+                .active_tab_mut()
+                .list_view = Some(Box::new(lv));
+
+            FileOperationController::handle_inline_rename(&mut state, HWND::default());
+
+            assert!(
+                observed.lock().unwrap().is_none(),
+                "ツリーフォーカスでは一覧の行を編集しない（ツリーに対象ノードが無いので空振り）"
+            );
+        }
+
+        // (c) 行の実 FS が読み取り専用なら、その場編集を**始めない**（(a) の対照。ここが無いと
+        //     行 FS の `writable_or_warn` を外す変異が通る）。
+        {
+            use crate::tests::mocks::MockReadOnlyFs;
+            let local = Arc::new(MockFileSystem::new(vec![]));
+            let read_only: Arc<dyn crate::domain::FileSystem> =
+                Arc::new(MockReadOnlyFs(MockFileSystem::new(vec![])));
+            let (mut state, _dialogs) = cross_fs_source_state_observing_dialogs(
+                local,
+                VirtualPath::from_string("tag://t1"),
+                &[CLOUD_PIN],
+                Some(read_only),
+            );
+            let active_idx = state.ui.pane_manager.active_pane_index();
+            let lv = MockListView::new();
+            lv.model_items
+                .lock()
+                .unwrap()
+                .push(crate::domain::FileItem::new(
+                    "pin0".to_string(),
+                    PathBuf::from(CLOUD_PIN),
+                    crate::domain::FileType::Directory,
+                    0,
+                    None,
+                    0,
+                ));
+            *lv.item_count.lock().unwrap() = 1;
+            *lv.selected_index.lock().unwrap() = Some(0);
+            let observed = lv.inline_rename_at.clone();
+            state.ui.pane_manager.panes[active_idx]
+                .active_tab_mut()
+                .list_view = Some(Box::new(lv));
+
+            FileOperationController::handle_inline_rename(&mut state, HWND::default());
+
+            assert!(
+                observed.lock().unwrap().is_none(),
+                "行の実 FS が読み取り専用ならその場編集を始めない"
+            );
+        }
+    }
+
+    /// `Tab` / `Shift+Tab` の続行（#1453）は `F2` の門番を通らずに隣の行の編集を始めるので、
+    /// 横断集約一覧では**確定時**にも行の実 FS で書き込み可否を見る（#2114 セルフレビュー）。
+    /// 通常一覧は全行が同じ FS なので入口の門番で足りるが、`tag://{id}` は行ごとに違う。
+    #[test]
+    fn committing_an_inline_rename_on_a_read_only_row_of_a_tag_listing_is_refused() {
+        use crate::presentation::windows::window_state::pane_test_support::attach_listing_job_manager;
+        use crate::tests::mocks::{MockFileSystem, MockReadOnlyFs};
+        use std::sync::Arc;
+
+        let local = Arc::new(MockFileSystem::new(vec![]));
+        let read_only: Arc<dyn crate::domain::FileSystem> =
+            Arc::new(MockReadOnlyFs(MockFileSystem::new(vec![])));
+        let (mut state, _dialogs) = cross_fs_source_state_observing_dialogs(
+            local,
+            VirtualPath::from_string("tag://t1"),
+            &[CLOUD_PIN],
+            Some(read_only),
+        );
+        let _rx = attach_listing_job_manager(&mut state);
+
+        let committed = FileOperationController::commit_inline_rename(
+            &mut state,
+            HWND::default(),
+            1,
+            0,
+            "renamed".to_string(),
+        );
+
+        assert!(!committed, "読み取り専用の行の確定は投入しない");
+        assert!(
+            state.ui.undo.pending.is_empty(),
+            "改名ジョブも Undo 文脈も登録されない"
+        );
+    }
+
+    /// `ILVN_RENAME_COMMIT`（その場編集の確定）も、横断集約一覧の行を確定時に実 FS へ投入する
+    /// （#2114）。確定の合流点は `commit_inline_rename` 単体で、`F2` の入口とは別に固定する。
+    #[test]
+    fn committing_an_inline_rename_in_a_tag_listing_submits_to_the_row_filesystem() {
+        use crate::presentation::windows::window_state::pane_test_support::attach_listing_job_manager;
+        use crate::presentation::windows::window_state::undo_controller::JobHistoryContext;
+        use crate::tests::mocks::MockFileSystem;
+        use std::sync::Arc;
+
+        let local = Arc::new(MockFileSystem::new(vec![]));
+        let (mut state, _dialogs) = cross_fs_source_state_observing_dialogs(
+            local.clone(),
+            VirtualPath::from_string("tag://t1"),
+            &[LOCAL_PIN],
+            None,
+        );
+        let _rx = attach_listing_job_manager(&mut state);
+
+        let committed = FileOperationController::commit_inline_rename(
+            &mut state,
+            HWND::default(),
+            1,
+            0,
+            "renamed".to_string(),
+        );
+
+        assert!(committed, "改名ジョブが投入されること");
+        let ctx = state
+            .ui
+            .undo
+            .pending
+            .values()
+            .next()
+            .expect("Undo 文脈が登録されること");
+        match ctx {
+            JobHistoryContext::Forward(OperationRecord::Rename { fs, old_path, .. }) => {
+                assert!(
+                    is_same_filesystem(fs.as_ref(), local.as_ref()),
+                    "行の実 FS（ローカル）へ投入されること"
+                );
+                assert_eq!(old_path, &PathBuf::from(LOCAL_PIN));
+            }
+            _ => panic!("Rename 文脈で登録されるべき"),
+        }
+    }
+
+    /// 横断集約一覧の一括リネームは、全行が同一 FS でなければ 1 回の改名にまとめられない
+    /// （#2114）。`request_batch_rename` は FS 1 本を要求し、Undo も「1 バッチ＝1 操作」なので、
+    /// 別々の接続先が混ざる選択はまとめて改名できない。
+    #[test]
+    fn a_tag_listing_batch_rename_requires_a_single_filesystem() {
+        use crate::tests::mocks::MockFileSystem;
+        use std::sync::Arc;
+
+        // (a) ローカルとクラウドが混ざる横断集約一覧の選択は拒否される。
+        {
+            let local = Arc::new(MockFileSystem::new(vec![]));
+            let cloud: Arc<dyn crate::domain::FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+            let (mut state, dialogs) = cross_fs_source_state_observing_dialogs(
+                local.clone(),
+                VirtualPath::from_string("tag://t1"),
+                &[LOCAL_PIN, CLOUD_PIN],
+                Some(cloud),
+            );
+
+            assert_eq!(
+                FileOperationController::rename_target(&mut state).err(),
+                Some(RenameRefusal::Scattered)
+            );
+
+            with_modal_pump(&mut state, |s, w| {
+                FileOperationController::handle_rename_path(s, w)
+            });
+
+            assert!(
+                dialogs.batch_rename_items.lock().unwrap().is_empty(),
+                "一括リネームダイアログを開いてはいけない"
+            );
+            assert!(
+                dialogs.rename_calls.lock().unwrap().is_empty(),
+                "単一改名ダイアログも開いてはいけない"
+            );
+        }
+
+        // (b) 同じ `local` 上の別フォルダーの 2 行は一括リネームダイアログへ進む（対照）。
+        //     「別々のフォルダー」は拒否理由にならない——一括の新パスは行ごとの親から組む
+        //     （`compute_new_path`）ので、揃えるべきは FS だけ。
+        {
+            let rows = ["C:\\a\\x.txt", "C:\\b\\y.txt"];
+            let local = Arc::new(MockFileSystem::new(vec![]));
+            let (mut state, dialogs) = cross_fs_source_state_observing_dialogs(
+                local,
+                VirtualPath::from_string("tag://t1"),
+                &rows,
+                None,
+            );
+            dialogs.push_batch_rename_result(None);
+
+            assert!(
+                FileOperationController::rename_target(&mut state).is_ok(),
+                "同一 FS なら Scattered にならない"
+            );
+            with_modal_pump(&mut state, |s, w| {
+                FileOperationController::handle_rename_path(s, w)
+            });
+
+            let items = dialogs.batch_rename_items.lock().unwrap();
+            assert_eq!(
+                items.iter().map(|(p, _)| p.clone()).collect::<Vec<_>>(),
+                rows.iter().map(PathBuf::from).collect::<Vec<_>>(),
+                "同一 FS の 2 行は一括リネームダイアログへ渡る（パスは境界形）"
+            );
+        }
+    }
+
+    /// 横断集約一覧の行を FS 解決できなければ、ダイアログより前に合流点（#2115）で案内する
+    /// （#2114）。
+    #[test]
+    fn a_tag_listing_row_that_cannot_be_resolved_is_reported_before_the_dialog() {
+        use crate::tests::mocks::MockFileSystem;
+        use std::sync::Arc;
+
+        let local = Arc::new(MockFileSystem::new(vec![]));
+        let (mut state, dialogs) = cross_fs_source_state_observing_dialogs(
+            local,
+            VirtualPath::from_string("tag://t1"),
+            &[UNRESOLVABLE_PIN],
+            None,
+        );
+
+        assert_eq!(
+            FileOperationController::rename_target(&mut state).err(),
+            Some(RenameRefusal::Unresolvable(
+                SourceResolveFailure::CrossListingRows {
+                    count: 1,
+                    first_name: "pin0".to_string(),
+                }
+            ))
+        );
+
+        with_modal_pump(&mut state, |s, w| {
+            FileOperationController::handle_rename_path(s, w)
+        });
+
+        assert!(
+            !dialogs.error_calls.lock().unwrap().is_empty(),
+            "案内は出す（無反応にしない）"
+        );
+        assert!(
+            dialogs.rename_calls.lock().unwrap().is_empty(),
+            "改名ダイアログを開いてはいけない"
+        );
     }
 
     /// ルート（ドライブ／クラウドサービスのルート／セクション見出し）は転送元にできず、
