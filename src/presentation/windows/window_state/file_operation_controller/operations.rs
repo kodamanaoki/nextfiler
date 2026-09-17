@@ -75,8 +75,8 @@ type ExtractTarget = (
 /// （#2114）。[`FileOperationController::rename_target`] /
 /// [`FileOperationController::cross_fs_listing_rename_target`] が返す。
 ///
-/// キー表は `HashMap<PathBuf, String>`（[`CompressTarget`] / [`ExtractTarget`] と違い
-/// [`crate::application::tag_follow::TagSourceKeys`] ではない）——対象は必ず単一 FS
+/// キー表は `HashMap<PathBuf, String>`（転送側の `selection_transfer_sources_with_tag_keys` が
+/// 返す [`crate::application::tag_follow::TagSourceKeys`] ではない）——対象は必ず単一 FS
 /// （横断集約一覧は行の FS が揃わなければ `RenameRefusal::Scattered` で拒否する）なので、
 /// FS ごとに表を分ける必要が無い。鍵は FS 境界形のパス（[`TagFollowPlan::BatchRename`] /
 /// [`TagFollowPlan::Rename`] が突き合わせに使う形と同じ）。
@@ -2470,13 +2470,14 @@ impl FileOperationController {
         let current = state.ui.pane_manager.panes[active_idx]
             .get_current_path()
             .clone();
-        if crate::presentation::utils::is_pinned_root(&current) {
-            return Err(RenameRefusal::PinnedRow);
-        }
-
         let items = Self::pane_selection_entries(state);
         if items.is_empty() {
             return Err(RenameRefusal::Empty);
+        }
+        // 対象の有無を先に見る——ピン 0 件の `pinned://` で押しても、対象が無いのに
+        // 「ピン留めは改名できません」と出さない。
+        if crate::presentation::utils::is_pinned_root(&current) {
+            return Err(RenameRefusal::PinnedRow);
         }
         let sources =
             Self::cross_fs_listing_sources(state, &items).map_err(RenameRefusal::Unresolvable)?;
@@ -2752,13 +2753,21 @@ impl FileOperationController {
         let old_key =
             crate::application::navigator::identity_key_of(&current, &item.name, &item.path);
         let (path, fs) = if crate::application::navigator::is_cross_fs_listing(&current) {
-            match Self::cross_fs_listing_row_fs(state, pane_index, &item.name, &item.path) {
-                Ok(resolved) => resolved,
-                Err(refusal) => {
-                    Self::refuse_rename(state, window, refusal);
-                    return false;
-                }
+            let (path, fs) =
+                match Self::cross_fs_listing_row_fs(state, pane_index, &item.name, &item.path) {
+                    Ok(resolved) => resolved,
+                    Err(refusal) => {
+                        Self::refuse_rename(state, window, refusal);
+                        return false;
+                    }
+                };
+            // 横断集約一覧は行ごとに FS が違うので、`F2` の入口で見た書き込み可否は**この行**の
+            // 保証にならない——`Tab` / `Shift+Tab` の続行（#1453）は門番を通らずに隣の行の編集を
+            // 始める。通常一覧は全行が同じ FS なので入口の門番で足りる。
+            if !Self::writable_or_warn(state, &fs) {
+                return false;
             }
+            (path, fs)
         } else {
             (item.path.clone(), current_fs)
         };
@@ -9573,6 +9582,82 @@ mod tests {
                 "ツリーフォーカスでは一覧の行を編集しない（ツリーに対象ノードが無いので空振り）"
             );
         }
+
+        // (c) 行の実 FS が読み取り専用なら、その場編集を**始めない**（(a) の対照。ここが無いと
+        //     行 FS の `writable_or_warn` を外す変異が通る）。
+        {
+            use crate::tests::mocks::MockReadOnlyFs;
+            let local = Arc::new(MockFileSystem::new(vec![]));
+            let read_only: Arc<dyn crate::domain::FileSystem> =
+                Arc::new(MockReadOnlyFs(MockFileSystem::new(vec![])));
+            let (mut state, _dialogs) = cross_fs_source_state_observing_dialogs(
+                local,
+                VirtualPath::from_string("tag://t1"),
+                &[CLOUD_PIN],
+                Some(read_only),
+            );
+            let active_idx = state.ui.pane_manager.active_pane_index();
+            let lv = MockListView::new();
+            lv.model_items
+                .lock()
+                .unwrap()
+                .push(crate::domain::FileItem::new(
+                    "pin0".to_string(),
+                    PathBuf::from(CLOUD_PIN),
+                    crate::domain::FileType::Directory,
+                    0,
+                    None,
+                    0,
+                ));
+            *lv.item_count.lock().unwrap() = 1;
+            *lv.selected_index.lock().unwrap() = Some(0);
+            let observed = lv.inline_rename_at.clone();
+            state.ui.pane_manager.panes[active_idx]
+                .active_tab_mut()
+                .list_view = Some(Box::new(lv));
+
+            FileOperationController::handle_inline_rename(&mut state, HWND::default());
+
+            assert!(
+                observed.lock().unwrap().is_none(),
+                "行の実 FS が読み取り専用ならその場編集を始めない"
+            );
+        }
+    }
+
+    /// `Tab` / `Shift+Tab` の続行（#1453）は `F2` の門番を通らずに隣の行の編集を始めるので、
+    /// 横断集約一覧では**確定時**にも行の実 FS で書き込み可否を見る（#2114 セルフレビュー）。
+    /// 通常一覧は全行が同じ FS なので入口の門番で足りるが、`tag://{id}` は行ごとに違う。
+    #[test]
+    fn committing_an_inline_rename_on_a_read_only_row_of_a_tag_listing_is_refused() {
+        use crate::presentation::windows::window_state::pane_test_support::attach_listing_job_manager;
+        use crate::tests::mocks::{MockFileSystem, MockReadOnlyFs};
+        use std::sync::Arc;
+
+        let local = Arc::new(MockFileSystem::new(vec![]));
+        let read_only: Arc<dyn crate::domain::FileSystem> =
+            Arc::new(MockReadOnlyFs(MockFileSystem::new(vec![])));
+        let (mut state, _dialogs) = cross_fs_source_state_observing_dialogs(
+            local,
+            VirtualPath::from_string("tag://t1"),
+            &[CLOUD_PIN],
+            Some(read_only),
+        );
+        let _rx = attach_listing_job_manager(&mut state);
+
+        let committed = FileOperationController::commit_inline_rename(
+            &mut state,
+            HWND::default(),
+            1,
+            0,
+            "renamed".to_string(),
+        );
+
+        assert!(!committed, "読み取り専用の行の確定は投入しない");
+        assert!(
+            state.ui.undo.pending.is_empty(),
+            "改名ジョブも Undo 文脈も登録されない"
+        );
     }
 
     /// `ILVN_RENAME_COMMIT`（その場編集の確定）も、横断集約一覧の行を確定時に実 FS へ投入する
