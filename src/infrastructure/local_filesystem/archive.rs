@@ -435,7 +435,27 @@ where
     builder.into_inner().map_err(AppError::Io)
 }
 
+/// 書庫を作る。取り消した後の失敗は境界でキャンセルへ畳む（[`cancelled_or`]）。
 pub fn compress_items(
+    srcs: &[PathBuf],
+    dest: &Path,
+    options: &CompressOptions,
+    owner: Option<isize>,
+    progress_callback: ProgressCallback<'_>,
+    cancellation_token: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<(), AppError> {
+    compress_items_inner(
+        srcs,
+        dest,
+        options,
+        owner,
+        progress_callback,
+        cancellation_token,
+    )
+    .map_err(|e| cancelled_or(cancellation_token, e))
+}
+
+fn compress_items_inner(
     srcs: &[PathBuf],
     dest: &Path,
     options: &CompressOptions,
@@ -570,9 +590,25 @@ fn dest_io<T>(
 /// でなければ `Io(e)`。読み口も書き口も token が立つと再開せずに失敗を返すので、
 /// その失敗を I/O エラーとして出すと止めた利用者に「入出力エラー」のモーダルが出る。
 fn cancelled_or_io(token: Option<&std::sync::atomic::AtomicBool>, e: std::io::Error) -> AppError {
+    cancelled_or(token, AppError::Io(e))
+}
+
+/// [`cancelled_or_io`] の、既に `AppError` になった失敗に対する形（#2126）。
+///
+/// ジョブの入口（[`compress_items`] / [`extract_items`]）はこれで結果を畳む。読み口
+/// （`ArchiveSource`）は token が立つと再開せずに元の I/O 失敗を返すが、それを受ける側は
+/// 展開本文の [`write_entry`] と検証の [`drain_for_verification`] だけが `cancelled_or_io` を
+/// 掛けていて、圧縮元の読み取りや展開の開き口・ヘッダー読み（`ZipArchive::new` /
+/// `ArchiveReader::new` / tar の `entries()`）は `map_err(AppError::Io)` か復号器の失敗として
+/// 素通しだった。取り消した直後の失敗が `Io(59)` のまま完了通知へ乗ると、止めた利用者に
+/// 「入出力エラー」のモーダルが出てジョブ履歴も「失敗」になる。途中の `map_err` へ規則を
+/// 書き写す（十数か所・形式を足すたびに漏れる）代わりに、閲覧側の合流点
+/// `ArchiveFileSystem::list_directory`（#2090）と同じく**境界で 1 度だけ**畳む。
+/// 内側の `cancelled_or_io` は早期停止・鍵の尋ね直しの抑止のためにそのまま残す。
+fn cancelled_or(token: Option<&std::sync::atomic::AtomicBool>, e: AppError) -> AppError {
     match check_cancellation(token) {
         Err(cancelled) => cancelled,
-        Ok(()) => AppError::Io(e),
+        Ok(()) => e,
     }
 }
 
@@ -1710,8 +1746,34 @@ fn extract_tar(req: &ExtractRequest<'_>, format: ArchiveFormat) -> Result<(), Ap
 /// `options` は UI で選ばれた展開の指定（#1364）。
 /// [`ExtractOptions::skip_single_root`] が真でも、**剥がせる書庫かどうかは書庫が決める**
 /// （[`SingleRootProbe`] の条件を満たさない書庫は従来どおり展開する）。
+///
+/// 取り消した後の失敗は境界でキャンセルへ畳む（[`cancelled_or`]）。
 #[allow(clippy::too_many_arguments)]
 pub fn extract_items(
+    src: &Path,
+    dest: &Path,
+    owner: Option<isize>,
+    zip_code_page: u32,
+    password_source: PasswordSource<'_>,
+    options: ExtractOptions,
+    progress_callback: ProgressCallback<'_>,
+    cancellation_token: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<(), AppError> {
+    extract_items_inner(
+        src,
+        dest,
+        owner,
+        zip_code_page,
+        password_source,
+        options,
+        progress_callback,
+        cancellation_token,
+    )
+    .map_err(|e| cancelled_or(cancellation_token, e))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn extract_items_inner(
     src: &Path,
     dest: &Path,
     _owner: Option<isize>,
@@ -4779,6 +4841,109 @@ mod tests {
             matches!(&err, AppError::Io(e) if e.raw_os_error() == Some(59)),
             "{err:?}"
         );
+    }
+
+    /// 境界の畳み（#2126）は I/O 以外の失敗にも掛かる——復号器が包み直した失敗
+    /// （`ArchiveError`）も、token が立っていればキャンセル。立っていなければそのまま。
+    #[test]
+    fn cancelled_or_prefers_cancellation_over_any_error() {
+        let token = std::sync::atomic::AtomicBool::new(true);
+        let err = cancelled_or(Some(&token), AppError::ArchiveError("broken".into()));
+        assert!(matches!(err, AppError::OperationCancelled), "{err:?}");
+
+        let token = std::sync::atomic::AtomicBool::new(false);
+        let err = cancelled_or(Some(&token), AppError::ArchiveError("broken".into()));
+        assert!(matches!(err, AppError::ArchiveError(_)), "{err:?}");
+
+        let err = cancelled_or(None, AppError::ArchiveError("broken".into()));
+        assert!(matches!(err, AppError::ArchiveError(_)), "{err:?}");
+    }
+
+    /// **圧縮元を開けなかった失敗も、取り消した後ならキャンセルとして返す**（#2126）。
+    ///
+    /// 圧縮元の読み口（`ArchiveSource`）は token が立つと再開せずに失敗を返すが、圧縮側の
+    /// 読み取りは `map_err(AppError::Io)` で素通しだった。瞬断は作れないので、テストが元ファイルを
+    /// 共有なしで握って `open` を `ERROR_SHARING_VIOLATION`(32) で落とし、進捗コールバックの
+    /// 初回（`with_file_progress` が `open` の直前に呼ぶ）で token を立てる。走査の
+    /// `check_cancellation` はその前に済んでいるので、境界の畳みが無ければ `Io(32)` のまま出る。
+    #[test]
+    fn compress_items_reports_a_source_failure_after_cancellation_as_cancelled() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let src = temp_dir.path().join("locked.bin");
+        fs::write(&src, b"locked").unwrap();
+        let _lock = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&src)
+            .unwrap();
+        let archive_path = temp_dir.path().join("out.zip");
+
+        let token = std::sync::atomic::AtomicBool::new(false);
+        let set_token = |_: ProgressInfo| token.store(true, std::sync::atomic::Ordering::Relaxed);
+        let err = compress_items(
+            std::slice::from_ref(&src),
+            &archive_path,
+            &CompressOptions::plain(ArchiveFormat::Zip),
+            None,
+            Some(&set_token),
+            Some(&token),
+        )
+        .expect_err("握られた元ファイルは開けない");
+        assert!(
+            matches!(err, AppError::OperationCancelled),
+            "Io ではなくキャンセルとして返るべき: {err:?}"
+        );
+
+        // 対照: 取り消していなければ開けなかった失敗がそのまま出る。
+        let err = compress_items(
+            std::slice::from_ref(&src),
+            &archive_path,
+            &CompressOptions::plain(ArchiveFormat::Zip),
+            None,
+            None,
+            None,
+        )
+        .expect_err("握られた元ファイルは開けない");
+        assert!(
+            matches!(&err, AppError::Io(e) if e.raw_os_error() == Some(32)),
+            "{err:?}"
+        );
+    }
+
+    /// **書庫を開く時点の失敗も、取り消した後ならキャンセルとして返す**（#2126）。
+    ///
+    /// 展開は本文の読み書き（`write_entry`）だけがキャンセルを先に見ていて、`ZipArchive::new`
+    /// （中央ディレクトリの読み取り）の失敗は復号器の分類のまま出ていた。`extract_items` から
+    /// そこまでに `check_cancellation` は無いので、立てた token で呼んで境界の畳みだけを測る。
+    #[test]
+    fn extract_items_reports_an_open_failure_after_cancellation_as_cancelled() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let zip_path = temp_dir.path().join("garbage.zip");
+        fs::write(&zip_path, b"this is not a zip archive at all").unwrap();
+        let dest_dir = temp_dir.path().join("out");
+
+        let token = std::sync::atomic::AtomicBool::new(true);
+        let err = extract_with_defaults(
+            &zip_path,
+            &dest_dir,
+            None,
+            CP_UTF8,
+            None,
+            None,
+            Some(&token),
+        )
+        .expect_err("壊れた書庫は開けない");
+        assert!(
+            matches!(err, AppError::OperationCancelled),
+            "復号器の失敗ではなくキャンセルとして返るべき: {err:?}"
+        );
+
+        // 対照: 取り消していなければ「書庫が壊れている」がそのまま出る。
+        let err = extract_with_defaults(&zip_path, &dest_dir, None, CP_UTF8, None, None, None)
+            .expect_err("壊れた書庫は開けない");
+        assert!(matches!(err, AppError::ArchiveError(_)), "{err:?}");
     }
 
     /// `resolves_within_dest_with` を、存在確認と解決の失敗を差し込んで回す。

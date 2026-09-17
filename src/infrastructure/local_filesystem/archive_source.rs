@@ -427,6 +427,11 @@ impl<'a, O: SourceOpener> ArchiveSource<'a, O> {
     ///
     /// 戻れないとき（一過性でない・回数超過・キャンセル済み）は最後の失敗を記録して返す。
     /// `Ok(())` で返ったときは `inner` が `pos` を指しており、`op` をやり直してよい。
+    ///
+    /// キャンセル済みでも返すのは**元の失敗**で、「取り消し」に相当する `io::Error` は作らない
+    /// （`Interrupted` は上に乗る `with_retry` / `io::copy` が再試行する種別）。それを
+    /// `OperationCancelled` として出すのは境界の仕事——閲覧側 `ArchiveFileSystem`（#2090）と
+    /// ジョブ側 `archive::compress_items` / `extract_items`（#2126）がトークン確認のうえ畳む。
     fn recover(&mut self, retries: &mut u32, mut error: io::Error) -> io::Result<()> {
         loop {
             if !is_transient_network_error(&error) || *retries >= MAX_RETRIES {
