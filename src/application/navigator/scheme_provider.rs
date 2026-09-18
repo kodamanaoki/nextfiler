@@ -1807,30 +1807,32 @@ mod tests {
         );
     }
 
-    /// ネストした書庫を指す付与キーが複数あっても、書庫 FS（親・内側それぞれ）は 1 回しか
-    /// 作らない（#2146）。共有しないと項目ごとに親を開いて内側を一時ファイルへ書き出すため
-    /// 4 回（`x.txt` / `y.txt` それぞれで outer + inner）になっていた。
+    /// ネストした書庫を指すキーを 1 つの走査スコープで複数解決しても、書庫 FS（親・内側
+    /// それぞれ）は 1 回しか作らない（#2146）。共有しないと項目ごとに親を開いて内側を一時
+    /// ファイルへ書き出すため 4 回（`x.txt` / `y.txt` それぞれで outer + inner）になっていた。
+    ///
+    /// 走査する側（タグ掃除 `collect_missing_keys`）がこのスコープを通ることは presentation 側の
+    /// `sweep_counts_confirmed_missing_archive_entry_and_keeps_the_rest` が固定する。ここは
+    /// 本物の `SchemeLocationResolver` と `ScopedLocationResolver` の組み合わせだけを測る
+    /// （application のテストから presentation の関数を呼ばない）。
     #[test]
-    fn tag_sweep_creates_one_archive_fs_per_nested_archive() {
+    fn scoped_resolution_creates_one_archive_fs_per_nested_archive() {
+        use crate::domain::fs_resolver::ScopedLocationResolver;
+
         let (provider, factory) = setup_one_level(vec![b'a'; 8]);
-        let resolver: Arc<dyn LocationFileSystemResolver> = Arc::new(SchemeLocationResolver {
+        let resolver = SchemeLocationResolver {
             providers: vec![Arc::new(provider)],
-        });
-        let keys: Vec<String> = ["x.txt", "y.txt"]
-            .iter()
-            .map(|name| {
-                VirtualPath::Archive {
+        };
+        let mut scope = ScopedLocationResolver::new(&resolver);
+
+        for name in ["x.txt", "y.txt"] {
+            scope
+                .resolve_unverified(&VirtualPath::Archive {
                     archive_path: Box::new(nested_zip_path()),
                     internal_path: PathBuf::from(name),
-                }
-                .to_canonical_url()
-            })
-            .collect();
-
-        let _ = crate::presentation::windows::window_state::tag_controller::collect_missing_keys(
-            keys,
-            resolver.as_ref(),
-        );
+                })
+                .expect("上限以下のネスト書庫は開けるはず");
+        }
 
         let created = factory.created.lock().unwrap();
         assert_eq!(
@@ -1839,11 +1841,7 @@ mod tests {
             "outer.zip 1 回・内側 1 回のはず: {:?}",
             created.iter().map(|(p, _, _)| p).collect::<Vec<_>>()
         );
-        let outer_count = created
-            .iter()
-            .filter(|(p, _, _)| p == &PathBuf::from("outer.zip"))
-            .count();
-        assert_eq!(outer_count, 1, "outer.zip は 1 回だけ作られるはず");
+        assert_eq!(created[0].0, PathBuf::from("outer.zip"), "親を先に 1 回");
     }
 
     /// ネストした暗号化書庫へ鍵が届くか（#1972）。
