@@ -101,7 +101,8 @@ Application
 例外は **rar と lzh** で、`unrar::Archive::new` / `delharc::parse_file` が**パスから直接開く**
 API しか公開していないため乗っていない（`cancel` も受け取るだけで使わない。各 provider の
 `impl` 直前のコメント）。この 2 形式では NAS の瞬断は再開されない。失敗の出方は 2 形式で違う——
-lzh は `delharc` が `io::Error` を素通しするので `raw_os_error` 付きの `Io` がそのまま出る。rar は
+lzh は開く失敗（`delharc::parse_file`）だけ `io::Error` を素通しで `raw_os_error` 付きの `Io` になり、
+走査（`next_file`）の失敗は `LhaDecodeError` ごと `ArchiveError` に潰されたまま（未対応）。rar は
 libunrar が OS のエラーコードを `ERAR_EOPEN` / `ERAR_EREAD` に畳んで捨てるため、
 `RarArchiveProvider::classify` が `UnrarError::code` でファイル側（`EOpen` / `ERead` / `EClose` /
 `EWrite` / `ECreate`）を `Io`（種別 `Other`、`raw_os_error()` は `None`）に、それ以外
