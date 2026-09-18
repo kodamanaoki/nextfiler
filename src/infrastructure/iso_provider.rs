@@ -656,28 +656,29 @@ impl ArchiveProvider for IsoArchiveProvider {
         Ok(entries)
     }
 
-    fn exists(&self, archive_path: &Path, entry_path: &Path, cancel: Option<&AtomicBool>) -> bool {
+    fn exists(
+        &self,
+        archive_path: &Path,
+        entry_path: &Path,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<bool, AppError> {
         let path_str = normalize_internal_path(entry_path);
         if path_str.is_empty() {
-            return true;
+            return Ok(true);
         }
 
-        let Ok(view) = IsoView::open(archive_path, cancel) else {
-            return false;
-        };
+        let view = IsoView::open(archive_path, cancel)?;
         let Some((parent_path, target_name)) = split_parent(&path_str) else {
-            return false;
+            return Ok(false);
         };
-        let Ok(Some(dir)) = open_dir_at(&view, parent_path) else {
-            return false;
+        let Some(dir) = open_dir_at(&view, parent_path)? else {
+            return Ok(false);
         };
-        let Ok(items) = view.read_dir(dir) else {
-            return false;
-        };
+        let items = view.read_dir(dir)?;
 
-        items
+        Ok(items
             .iter()
-            .any(|item| item.name.eq_ignore_ascii_case(target_name))
+            .any(|item| item.name.eq_ignore_ascii_case(target_name)))
     }
 
     fn read_entry(
@@ -932,7 +933,7 @@ mod tests {
     fn test_iso_exists_root() {
         let iso_path = fixture_path();
         let provider = IsoArchiveProvider;
-        assert!(provider.exists(&iso_path, Path::new(""), None));
+        assert!(provider.exists(&iso_path, Path::new(""), None).unwrap());
     }
 
     #[test]
@@ -943,22 +944,30 @@ mod tests {
         // ルート直下のファイル・ディレクトリ・その配下のファイルをそれぞれ明示的に見る。
         for path in [ROOT_FILE, SUBDIR, INNER_PATH] {
             assert!(
-                provider.exists(&iso_path, Path::new(path), None),
+                provider.exists(&iso_path, Path::new(path), None).unwrap(),
                 "{path} はフィクスチャに存在する"
             );
         }
 
-        assert!(!provider.exists(&iso_path, Path::new(MISSING), None));
         assert!(
-            !provider.exists(&iso_path, Path::new(&format!("{SUBDIR}/{MISSING}")), None),
+            !provider
+                .exists(&iso_path, Path::new(MISSING), None)
+                .unwrap()
+        );
+        assert!(
+            !provider
+                .exists(&iso_path, Path::new(&format!("{SUBDIR}/{MISSING}")), None)
+                .unwrap(),
             "親ディレクトリが存在しても、その配下に無い名前は存在しない"
         );
         assert!(
-            !provider.exists(
-                &iso_path,
-                Path::new(&format!("{MISSING}/{INNER_FILE}")),
-                None
-            ),
+            !provider
+                .exists(
+                    &iso_path,
+                    Path::new(&format!("{MISSING}/{INNER_FILE}")),
+                    None
+                )
+                .unwrap(),
             "親ディレクトリを解決できない場合も存在しない"
         );
     }
@@ -1248,9 +1257,21 @@ mod tests {
             ]
         );
 
-        assert!(provider.exists(iso_path, Path::new(JOLIET_LONG), None));
-        assert!(provider.exists(iso_path, Path::new(JOLIET_JA), None));
-        assert!(provider.exists(iso_path, Path::new(&inner_path), None));
+        assert!(
+            provider
+                .exists(iso_path, Path::new(JOLIET_LONG), None)
+                .unwrap()
+        );
+        assert!(
+            provider
+                .exists(iso_path, Path::new(JOLIET_JA), None)
+                .unwrap()
+        );
+        assert!(
+            provider
+                .exists(iso_path, Path::new(&inner_path), None)
+                .unwrap()
+        );
 
         assert_eq!(
             provider
@@ -1468,11 +1489,11 @@ mod tests {
 
         for path in [UDF_LONG, UDF_JA, UDF_EMOJI, UDF_DIR, inner_path.as_str()] {
             assert!(
-                provider.exists(iso_path, Path::new(path), None),
+                provider.exists(iso_path, Path::new(path), None).unwrap(),
                 "{path} はフィクスチャに存在する"
             );
         }
-        assert!(!provider.exists(iso_path, Path::new(MISSING), None));
+        assert!(!provider.exists(iso_path, Path::new(MISSING), None).unwrap());
 
         for (path, content) in [
             (UDF_JA, UDF_JA_CONTENT),

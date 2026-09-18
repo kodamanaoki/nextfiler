@@ -601,7 +601,11 @@ impl SchemeProvider for ArchiveSchemeProvider {
             None => self.open_archive_fs(archive_path)?,
         };
 
-        if !fs.exists(internal_path) {
+        // 「確かに無い」だけを `PathNotFound` にする（#2127）。読み口の失敗（NAS の瞬断で
+        // 再開を使い切った `Io`）や「鍵が要る」（`ArchivePasswordRequired`）は理由ごと上げる。
+        // `bool` の `exists` で畳むと、瞬断が「パスが見つかりません」に化け、ヘッダー暗号化
+        // 7z の子パスでは鍵を尋ねる経路（#1397）ごと消えていた。
+        if !fs.try_exists(internal_path)? {
             return Err(AppError::PathNotFound(format!(
                 "Path does not exist in archive: {}",
                 internal_path.display()
@@ -1178,7 +1182,12 @@ mod tests {
         ) -> Result<Vec<ArchiveEntry>, AppError> {
             unimplemented!("open_archive_fs は列挙しない")
         }
-        fn exists(&self, _: &Path, _: &Path, _: Option<&std::sync::atomic::AtomicBool>) -> bool {
+        fn exists(
+            &self,
+            _: &Path,
+            _: &Path,
+            _: Option<&std::sync::atomic::AtomicBool>,
+        ) -> Result<bool, AppError> {
             unimplemented!("open_archive_fs は存在確認しない")
         }
         fn read_entry(
@@ -1411,24 +1420,6 @@ mod tests {
             }
         }
 
-        /// 常に同じ FS を返すだけのファクトリ。
-        struct FixedFactory(Arc<dyn FileSystem>);
-
-        impl ArchiveFileSystemFactory for FixedFactory {
-            fn create(
-                &self,
-                _: PathBuf,
-                _: Arc<dyn ArchiveProvider>,
-                _: Vec<tempfile::TempDir>,
-                _: Option<crate::domain::archive_identity::ArchiveIdentity>,
-            ) -> Arc<dyn FileSystem> {
-                self.0.clone()
-            }
-            fn clone_box(&self) -> Box<dyn ArchiveFileSystemFactory> {
-                Box::new(FixedFactory(self.0.clone()))
-            }
-        }
-
         let provider = ArchiveSchemeProvider {
             providers: vec![Arc::new(ZipOnlyProvider)],
             archive_fs_factory: Box::new(FixedFactory(Arc::new(TooLargeFs))),
@@ -1490,6 +1481,90 @@ mod tests {
         assert_eq!(written, 10);
         assert_eq!(std::fs::read(&path).unwrap(), vec![b'x'; 10]);
         assert!(path.starts_with(dir.path()));
+    }
+
+    /// 存在確認の答えを固定した最小 FS（`resolve` の分岐を突く用）。
+    struct ProbeFs(fn() -> Result<bool, AppError>);
+
+    impl FileSystem for ProbeFs {
+        fn list_directory(
+            &self,
+            _: &Path,
+            _: &mut dyn crate::domain::file_system::ListingSink,
+            _: Option<&std::sync::atomic::AtomicBool>,
+        ) -> Result<(), AppError> {
+            unimplemented!("resolve は列挙しない")
+        }
+        fn exists(&self, path: &Path) -> bool {
+            self.try_exists(path).unwrap_or(false)
+        }
+        fn try_exists(&self, _: &Path) -> Result<bool, AppError> {
+            (self.0)()
+        }
+        fn list_drives(&self) -> Result<Vec<String>, AppError> {
+            Ok(vec![])
+        }
+        fn get_item(&self, _: &Path) -> Result<crate::domain::FileItem, AppError> {
+            unimplemented!("resolve は項目を引かない")
+        }
+    }
+
+    /// どの書庫にも同じ FS を返すだけのファクトリ（`resolve` の分岐と、上限超過の経路が共用）。
+    #[derive(Clone)]
+    struct FixedFactory(Arc<dyn FileSystem>);
+
+    impl ArchiveFileSystemFactory for FixedFactory {
+        fn create(
+            &self,
+            _: PathBuf,
+            _: Arc<dyn ArchiveProvider>,
+            _: Vec<tempfile::TempDir>,
+            _: Option<crate::domain::archive_identity::ArchiveIdentity>,
+        ) -> Arc<dyn FileSystem> {
+            self.0.clone()
+        }
+        fn clone_box(&self) -> Box<dyn ArchiveFileSystemFactory> {
+            Box::new(self.clone())
+        }
+    }
+
+    /// `archive.zip/sub` を解決した結果を、FS の中身を持たない形で返す（`Err` だけを見る）。
+    fn resolve_sub_with(probe: fn() -> Result<bool, AppError>) -> Result<(), AppError> {
+        let provider = ArchiveSchemeProvider {
+            providers: vec![Arc::new(ZipOnlyProvider)],
+            archive_fs_factory: Box::new(FixedFactory(Arc::new(ProbeFs(probe)))),
+        };
+        let path = VirtualPath::from_archive(PathBuf::from("archive.zip"), PathBuf::from("sub"));
+        provider
+            .resolve(&path, &ResolveContext { current: None })
+            .map(|_| ())
+    }
+
+    /// **「読めなかった」は `PathNotFound` にしない**（#2127）。読み口が再開を使い切った `Io`
+    /// も鍵が要る `ArchivePasswordRequired` も、理由を持ったまま呼び出し元へ上がる。`bool` の
+    /// `exists` で畳んでいたときは、NAS の瞬断が「パスが見つかりません」に化け、ヘッダー暗号化
+    /// 7z の子パスでは鍵を尋ねる経路（#1397）が成立しなかった。`try_exists` を `exists` に
+    /// 戻す変異、`Err` を `PathNotFound` に潰す変異で落ちる。
+    #[test]
+    fn archive_resolve_reports_a_read_failure_instead_of_path_not_found() {
+        let err = resolve_sub_with(|| Err(AppError::Io(std::io::Error::from_raw_os_error(59))))
+            .expect_err("読み口が失敗しているのに解決できてしまった");
+        assert!(
+            matches!(&err, AppError::Io(e) if e.raw_os_error() == Some(59)),
+            "Io(59) 以外で戻った: {err:?}"
+        );
+
+        let err = resolve_sub_with(|| Err(AppError::ArchivePasswordRequired("archive.zip".into())))
+            .expect_err("鍵が要るのに解決できてしまった");
+        assert!(
+            matches!(err, AppError::ArchivePasswordRequired(_)),
+            "ArchivePasswordRequired 以外で戻った: {err:?}"
+        );
+
+        // 対照: 「確かに無い」だけが `PathNotFound`、在れば FS が返る。
+        let err = resolve_sub_with(|| Ok(false)).expect_err("無いのに解決できてしまった");
+        assert!(matches!(err, AppError::PathNotFound(_)), "{err:?}");
+        resolve_sub_with(|| Ok(true)).expect("在るのに解決できない");
     }
 
     /// ネストした暗号化書庫へ鍵が届くか（#1972）。

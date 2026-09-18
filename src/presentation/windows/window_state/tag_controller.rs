@@ -585,6 +585,8 @@ impl TagController {
     ///
     /// **FS を解決できないキーは対象から外す。** 未ログインのクラウド・未設定の接続先を
     /// 「無い」と読むと同じ事故になる（集約ビューがそのキーを黙って落とすのと同じ判断, #1318）。
+    /// 同じ理由で、**確かめられなかった（`try_exists` が `Err`）キーも掃除しない**
+    /// （[`is_confirmed_missing`]、#2127）。
     ///
     /// [`TagFollowPlan`]: crate::application::tag_follow::TagFollowPlan
     pub fn handle_sweep_missing(state: &mut WindowState, window: HWND) {
@@ -625,7 +627,7 @@ impl TagController {
         std::thread::spawn(move || {
             let missing: Vec<String> = targets
                 .into_iter()
-                .filter(|(_, fs, path)| !fs.exists(path))
+                .filter(|(_, fs, path)| is_confirmed_missing(fs.as_ref(), path))
                 .map(|(key, _, _)| key)
                 .collect();
             let hwnd = HWND(hwnd_val as *mut std::ffi::c_void);
@@ -868,6 +870,19 @@ enum TagBlocked {
     NoTarget,
 }
 
+/// 掃除の対象にしてよい＝**FS が「確かに無い」と答えた**キーか（#2127）。
+///
+/// `Err`（読み口の失敗・鍵が要る）は「分からない」であって「無い」ではない。掃除は取り返しが
+/// 効かないので、表示中フォルダーの消滅判定（#1310 の `PathPresence`）と同じく在る側に倒す。
+///
+/// 書庫の中の項目に付けたタグは、UI スレッドの `resolve_fs`（`ArchiveSchemeProvider::resolve`
+/// が `try_exists` を 1 回引く）を通った後、**背景スレッドでもう一度書庫を開いて確かめる**。
+/// この 2 回目が NAS の瞬断に当たると、`bool` の `exists` では「実体なし」に数えられていた
+/// （1 回目の失敗は `resolve` の `Err` → `continue` で除外されるが、2 回目は除外の外）。
+pub(crate) fn is_confirmed_missing(fs: &dyn crate::domain::FileSystem, path: &Path) -> bool {
+    matches!(fs.try_exists(path), Ok(false))
+}
+
 /// 掃除の確認。件数を出すのは、1 件と 200 件とで判断が変わるため（タグ削除の確認と同じ形）。
 fn confirm_sweep(window: HWND, count: usize) -> bool {
     let text = crate::fl!("dialog-tags-sweep-confirm", count = count.to_string());
@@ -885,7 +900,7 @@ fn confirm_sweep(window: HWND, count: usize) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{TagController, TagTarget, menu_state_for};
+    use super::{TagController, TagTarget, is_confirmed_missing, menu_state_for};
     use crate::application::tag_manager::TagManager;
     use crate::application::tag_rule::TagRule;
     use crate::domain::file_system::{FileItem, FileType};
@@ -1089,5 +1104,59 @@ mod tests {
         let shape = menu_state_for(&store, &[tagged, untagged], &red);
         assert!(!shape.checked);
         assert!(shape.enabled);
+    }
+
+    /// **掃除は「確かに無い」だけを数え、「分からない」は残す**（#2127）。
+    /// `try_exists` を `exists` に戻す変異（`Err` が `false`＝無いに畳まれる）で落ちる。
+    #[test]
+    fn sweep_keeps_keys_whose_existence_is_unknown() {
+        use crate::domain::error::AppError;
+        use crate::domain::file_system::{FileSystem, ListingSink};
+        use std::path::Path;
+
+        struct ProbeFs(fn() -> Result<bool, AppError>);
+        impl FileSystem for ProbeFs {
+            fn list_directory(
+                &self,
+                _: &Path,
+                _: &mut dyn ListingSink,
+                _: Option<&std::sync::atomic::AtomicBool>,
+            ) -> Result<(), AppError> {
+                unimplemented!()
+            }
+            fn exists(&self, path: &Path) -> bool {
+                self.try_exists(path).unwrap_or(false)
+            }
+            fn try_exists(&self, _: &Path) -> Result<bool, AppError> {
+                (self.0)()
+            }
+            fn list_drives(&self) -> Result<Vec<String>, AppError> {
+                Ok(vec![])
+            }
+            fn get_item(&self, _: &Path) -> Result<FileItem, AppError> {
+                unimplemented!()
+            }
+        }
+
+        let path = Path::new("sub/a.txt");
+        assert!(
+            !is_confirmed_missing(
+                &ProbeFs(|| Err(AppError::Io(std::io::Error::from_raw_os_error(59)))),
+                path
+            ),
+            "読み口の失敗を「無い」に数えてはならない"
+        );
+        assert!(
+            !is_confirmed_missing(
+                &ProbeFs(|| Err(AppError::ArchivePasswordRequired("a.7z".into()))),
+                path
+            ),
+            "鍵が要るだけの書庫の中身を「無い」に数えてはならない"
+        );
+        assert!(!is_confirmed_missing(&ProbeFs(|| Ok(true)), path));
+        assert!(
+            is_confirmed_missing(&ProbeFs(|| Ok(false)), path),
+            "確かに無いキーは掃除の対象"
+        );
     }
 }

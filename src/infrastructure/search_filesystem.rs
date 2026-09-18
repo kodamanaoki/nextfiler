@@ -665,6 +665,14 @@ impl FileSystem for SearchFileSystem {
         }
     }
 
+    fn try_exists(&self, path: &Path) -> Result<bool, AppError> {
+        if is_search_location(path) {
+            self.base_fs.try_exists(&self.base_path)
+        } else {
+            self.base_fs.try_exists(path)
+        }
+    }
+
     fn list_drives(&self) -> Result<Vec<String>, AppError> {
         Ok(vec![])
     }

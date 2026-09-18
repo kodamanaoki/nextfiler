@@ -68,7 +68,7 @@ impl ArchiveProvider for MockArchiveProvider {
         _archive_path: &Path,
         entry_path: &Path,
         _cancel: Option<&AtomicBool>,
-    ) -> bool {
+    ) -> Result<bool, AppError> {
         let path_str = entry_path.to_string_lossy().replace('\\', "/");
         let path_str = if path_str.ends_with('/') && path_str.len() > 1 {
             path_str[..path_str.len() - 1].to_string()
@@ -76,7 +76,7 @@ impl ArchiveProvider for MockArchiveProvider {
             path_str
         };
 
-        self.entries.iter().any(|e| {
+        Ok(self.entries.iter().any(|e| {
             let e_normalized = e.path.replace('\\', "/");
             let e_normalized = if e_normalized.ends_with('/') && e_normalized.len() > 1 {
                 &e_normalized[..e_normalized.len() - 1]
@@ -86,7 +86,7 @@ impl ArchiveProvider for MockArchiveProvider {
             e_normalized == path_str
         }) || path_str.is_empty()
             || path_str == "."
-            || path_str == "/"
+            || path_str == "/")
     }
 
     fn read_entry(

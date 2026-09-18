@@ -92,7 +92,7 @@ fn tar_failure_or_io(failure: &SourceFailure, e: io::Error) -> AppError {
 // 同じ形）。粒度はエントリ 1 件で、巨大な 1 件の本文を読み飛ばしている途中では止まらない。
 //
 // `failure` は `open_tar_with` が読み口から取った記録で、走査中の失敗はすべて
-// `tar_failure_or_io` を通して分類する（#2120）。`exists_in` だけは `bool` なので通さない。
+// `tar_failure_or_io` を通して分類する（#2120。`exists_in` も #2127 で同じ規則に揃えた）。
 
 /// `list_entries` の実体。
 fn list_entries_in(
@@ -239,37 +239,34 @@ fn list_directory_in(
     Ok(entries)
 }
 
-/// `exists` の実体。止められたら「無い」と答える（`bool` に失敗の型が無いため）。
+/// `exists` の実体。読み口の失敗は「無い」に畳まず `Err` で返す（#2127）。
 fn exists_in(
     archive: &mut tar::Archive<TarReader<'_>>,
+    failure: &SourceFailure,
     entry_path: &Path,
     cancel: Option<&AtomicBool>,
-) -> bool {
+) -> Result<bool, AppError> {
     let path_str = normalize_path(&entry_path.to_string_lossy());
     if path_str.is_empty() {
-        return true;
+        return Ok(true);
     }
 
     let dir_prefix = format!("{}/", path_str);
 
-    let Ok(entries_iter) = archive.entries() else {
-        return false;
-    };
-    for entry in entries_iter {
-        if check_cancellation(cancel).is_err() {
-            return false;
-        }
-        let Ok(entry) = entry else { continue };
-        let Ok(entry_path) = entry.path() else {
-            continue;
-        };
+    for entry in archive
+        .entries()
+        .map_err(|e| tar_failure_or_io(failure, e))?
+    {
+        check_cancellation(cancel)?;
+        let entry = entry.map_err(|e| tar_failure_or_io(failure, e))?;
+        let entry_path = entry.path().map_err(|e| tar_failure_or_io(failure, e))?;
         let name = normalize_path(&entry_path.to_string_lossy());
         if name == path_str || name.starts_with(&dir_prefix) {
-            return true;
+            return Ok(true);
         }
     }
 
-    false
+    Ok(false)
 }
 
 /// `read_entry` / `read_entry_bounded` の実体。エントリ内容を先頭 `limit` バイトまで読む。
@@ -344,13 +341,20 @@ impl ArchiveProvider for TarArchiveProvider {
         list_directory_in(&mut archive, &failure, internal_path, cancel)
     }
 
-    fn exists(&self, archive_path: &Path, entry_path: &Path, cancel: Option<&AtomicBool>) -> bool {
-        // `bool` に失敗の型が無いので記録は捨てる。
-        let mut archive = match open_tar(archive_path, cancel) {
-            Ok((a, _failure)) => a,
-            Err(_) => return false,
-        };
-        exists_in(&mut archive, entry_path, cancel)
+    fn exists(
+        &self,
+        archive_path: &Path,
+        entry_path: &Path,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<bool, AppError> {
+        // ルートは書庫を開かずに「在る」と答える（`ArchiveProvider::exists` の契約。7z / zip と
+        // 同じ順序）。開いてから答えると、読み口の失敗が `Err` になり `archive.tar!/` の解決で
+        // 一覧に辿り着けない——理由の分類は列挙の仕事。
+        if normalize_path(&entry_path.to_string_lossy()).is_empty() {
+            return Ok(true);
+        }
+        let (mut archive, failure) = open_tar(archive_path, cancel)?;
+        exists_in(&mut archive, &failure, entry_path, cancel)
     }
 
     fn read_entry(
@@ -536,19 +540,27 @@ mod tests {
 
         // exists
         assert!(
-            provider.exists(archive_path, Path::new("hello.txt"), None),
+            provider
+                .exists(archive_path, Path::new("hello.txt"), None)
+                .unwrap(),
             "{label}: exists(ファイル)"
         );
         assert!(
-            provider.exists(archive_path, Path::new("folder"), None),
+            provider
+                .exists(archive_path, Path::new("folder"), None)
+                .unwrap(),
             "{label}: exists(ディレクトリ)"
         );
         assert!(
-            provider.exists(archive_path, Path::new("folder/inner.txt"), None),
+            provider
+                .exists(archive_path, Path::new("folder/inner.txt"), None)
+                .unwrap(),
             "{label}: exists(下位のファイル)"
         );
         assert!(
-            !provider.exists(archive_path, Path::new("nonexistent"), None),
+            !provider
+                .exists(archive_path, Path::new("nonexistent"), None)
+                .unwrap(),
             "{label}: 存在しない名前に true を返してはいけない"
         );
 
@@ -672,14 +684,22 @@ mod tests {
         let provider = TarArchiveProvider;
 
         assert!(
-            provider.exists(&archive_path, Path::new("a"), None),
+            provider
+                .exists(&archive_path, Path::new("a"), None)
+                .unwrap(),
             "Implicit dir 'a' should exist"
         );
         assert!(
-            provider.exists(&archive_path, Path::new("a/b"), None),
+            provider
+                .exists(&archive_path, Path::new("a/b"), None)
+                .unwrap(),
             "Implicit dir 'a/b' should exist"
         );
-        assert!(provider.exists(&archive_path, Path::new("a/b/c.txt"), None));
+        assert!(
+            provider
+                .exists(&archive_path, Path::new("a/b/c.txt"), None)
+                .unwrap()
+        );
 
         let root = provider
             .list_directory(&archive_path, Path::new(""), None)
@@ -939,14 +959,22 @@ mod tests {
         }
     }
 
-    /// `exists` は失敗の型が無いので、止められたら `false`（在るエントリを探していても）。
+    /// `exists` は読み口の失敗を畳まないので、止められたら `Err(OperationCancelled)`
+    /// （在るエントリを探していても、#2127）。
     #[test]
-    fn exists_returns_false_at_the_entry_boundary_when_cancelled() {
+    fn exists_reports_cancelled_at_the_entry_boundary() {
         let token = AtomicBool::new(false);
         let (mut archive, consumed) = striped_archive(&token, CANCEL_AT);
+        let err = exists_in(
+            &mut archive,
+            &SourceFailure::new(),
+            Path::new("e7.bin"),
+            Some(&token),
+        )
+        .expect_err("止められたのに Ok を返した");
         assert!(
-            !exists_in(&mut archive, Path::new("e7.bin"), Some(&token)),
-            "止められたのに true を返した"
+            matches!(err, AppError::OperationCancelled),
+            "OperationCancelled 以外で戻った: {err}"
         );
         assert_eq!(consumed.get(), CANCEL_AT, "境界を越えて読んだ");
     }
@@ -984,7 +1012,15 @@ mod tests {
 
         let token = AtomicBool::new(false);
         let (mut archive, _) = striped_archive(&token, u64::MAX);
-        assert!(exists_in(&mut archive, Path::new("e7.bin"), Some(&token)));
+        assert!(
+            exists_in(
+                &mut archive,
+                &SourceFailure::new(),
+                Path::new("e7.bin"),
+                Some(&token)
+            )
+            .unwrap()
+        );
     }
 
     /// trait の 5 メソッドは受け取った `cancel` を走査へ渡す（セルフレビュー medium）。
@@ -1033,9 +1069,12 @@ mod tests {
                 "{label}: OperationCancelled 以外で戻った: {err}"
             );
         }
+        let exists_err = provider
+            .exists(&archive_path, target, Some(&cancelled))
+            .expect_err("exists: 立ったトークンを渡したのに Ok");
         assert!(
-            !provider.exists(&archive_path, target, Some(&cancelled)),
-            "exists: 立ったトークンを渡したのに true"
+            matches!(exists_err, AppError::OperationCancelled),
+            "exists: OperationCancelled 以外で戻った: {exists_err}"
         );
 
         // 対照: 立っていなければ同じ書庫が普通に読める。
@@ -1047,7 +1086,7 @@ mod tests {
                 .len(),
             STRIPE_COUNT as usize
         );
-        assert!(provider.exists(&archive_path, target, Some(&live)));
+        assert!(provider.exists(&archive_path, target, Some(&live)).unwrap());
     }
 
     // ---- 読み口の記録（#2120） ----
@@ -1188,5 +1227,45 @@ mod tests {
             .expect("一過性の失敗は再開して読めるべき");
         assert_eq!(read, content);
         assert_eq!(opens.get(), 2, "read_entry: 初回 + 再開 1 回のはず");
+    }
+
+    /// **`exists` も読み口の失敗を `Ok(false)` に畳まず `Io` として返す**（#2127）。
+    /// 畳んで `Ok(false)` を返す回帰で落ちる。
+    #[test]
+    fn exists_reports_a_source_failure_as_io() {
+        use crate::infrastructure::local_filesystem::archive_source::testing::Script;
+        use windows::Win32::Foundation::ERROR_UNEXP_NET_ERR;
+
+        let bytes = gz_bytes(&make_raw_tar());
+        let script = Script::new(bytes.clone());
+        for _ in 0..10 {
+            script.schedule_read_failure(0, ERROR_UNEXP_NET_ERR.0 as i32);
+        }
+        let (mut archive, failure) = open_scripted_tar_gz(script);
+        let err = exists_in(&mut archive, &failure, Path::new("hello.txt"), None)
+            .expect_err("読み口が失敗し続けているのに exists できてしまった");
+        assert!(
+            matches!(&err, AppError::Io(e) if e.raw_os_error() == Some(ERROR_UNEXP_NET_ERR.0 as i32)),
+            "Io ではなく別の分類で戻った: {err:?}"
+        );
+    }
+
+    /// **ルートは書庫を開かずに「在る」と答える**（`ArchiveProvider::exists` の契約。PR#2137
+    /// レビュー P2）。開けない書庫（存在しないパス）でもルートは `Ok(true)`、子パスは開こうとして
+    /// `Err`。ルート判定を `open_tar` の後ろへ戻す変異で落ちる。
+    #[test]
+    fn the_root_exists_without_opening_the_archive() {
+        let provider = TarArchiveProvider;
+        let missing = Path::new("C:/nonexistent/archive.tar");
+        assert!(
+            provider.exists(missing, Path::new(""), None).unwrap(),
+            "ルートは開かずに在ると答えるべき"
+        );
+        assert!(
+            provider
+                .exists(missing, Path::new("hello.txt"), None)
+                .is_err(),
+            "子パスは開こうとして失敗するべき"
+        );
     }
 }

@@ -146,28 +146,33 @@ impl ArchiveProvider for RarArchiveProvider {
         Ok(entries)
     }
 
-    fn exists(&self, archive_path: &Path, entry_path: &Path, _cancel: Option<&AtomicBool>) -> bool {
-        let archive = match Archive::new(archive_path).open_for_listing() {
-            Ok(a) => a,
-            Err(_) => return false,
-        };
-
+    fn exists(
+        &self,
+        archive_path: &Path,
+        entry_path: &Path,
+        _cancel: Option<&AtomicBool>,
+    ) -> Result<bool, AppError> {
+        // ルートは書庫を開かずに「在る」と答える（`ArchiveProvider::exists` の契約）。
         let path_str = normalize_path(&entry_path.to_string_lossy());
         if path_str.is_empty() {
-            return true;
+            return Ok(true);
         }
+
+        let archive = Archive::new(archive_path)
+            .open_for_listing()
+            .map_err(|e| AppError::ArchiveError(e.to_string().into()))?;
 
         let dir_prefix = format!("{}/", path_str);
 
         for result in archive {
-            let Ok(header) = result else { continue };
+            let header = result.map_err(|e| AppError::ArchiveError(e.to_string().into()))?;
             let name = normalize_path(&header.filename.to_string_lossy());
             if name == path_str || name.starts_with(&dir_prefix) {
-                return true;
+                return Ok(true);
             }
         }
 
-        false
+        Ok(false)
     }
 
     fn read_entry(
@@ -329,10 +334,26 @@ mod tests {
         );
 
         // exists
-        assert!(provider.exists(&archive_path, Path::new("hello.txt"), None));
-        assert!(provider.exists(&archive_path, Path::new("folder"), None));
-        assert!(provider.exists(&archive_path, Path::new("folder/inner.txt"), None));
-        assert!(!provider.exists(&archive_path, Path::new("nonexistent"), None));
+        assert!(
+            provider
+                .exists(&archive_path, Path::new("hello.txt"), None)
+                .unwrap()
+        );
+        assert!(
+            provider
+                .exists(&archive_path, Path::new("folder"), None)
+                .unwrap()
+        );
+        assert!(
+            provider
+                .exists(&archive_path, Path::new("folder/inner.txt"), None)
+                .unwrap()
+        );
+        assert!(
+            !provider
+                .exists(&archive_path, Path::new("nonexistent"), None)
+                .unwrap()
+        );
 
         // list_directory (root)
         let root = provider
@@ -394,14 +415,22 @@ mod tests {
 
         // exists
         assert!(
-            provider.exists(&archive_path, Path::new("a"), None),
+            provider
+                .exists(&archive_path, Path::new("a"), None)
+                .unwrap(),
             "Implicit dir 'a' should exist"
         );
         assert!(
-            provider.exists(&archive_path, Path::new("a/b"), None),
+            provider
+                .exists(&archive_path, Path::new("a/b"), None)
+                .unwrap(),
             "Implicit dir 'a/b' should exist"
         );
-        assert!(provider.exists(&archive_path, Path::new("a/b/c.txt"), None));
+        assert!(
+            provider
+                .exists(&archive_path, Path::new("a/b/c.txt"), None)
+                .unwrap()
+        );
 
         // list_directory - root
         let root = provider
@@ -426,5 +455,24 @@ mod tests {
         assert_eq!(ab.len(), 1);
         assert_eq!(ab[0].name, "c.txt");
         assert!(!ab[0].is_dir);
+    }
+
+    /// **ルートは書庫を開かずに「在る」と答える**（`ArchiveProvider::exists` の契約。PR#2137
+    /// レビュー P2）。開けない書庫でもルートは `Ok(true)`、子パスは `Err`。
+    /// ルート判定を `open_for_listing` の後ろへ戻す変異で落ちる。
+    #[test]
+    fn the_root_exists_without_opening_the_archive() {
+        let provider = RarArchiveProvider;
+        let missing = Path::new("C:/nonexistent/archive.rar");
+        assert!(
+            provider.exists(missing, Path::new(""), None).unwrap(),
+            "ルートは開かずに在ると答えるべき"
+        );
+        assert!(
+            provider
+                .exists(missing, Path::new("hello.txt"), None)
+                .is_err(),
+            "子パスは開こうとして失敗するべき"
+        );
     }
 }

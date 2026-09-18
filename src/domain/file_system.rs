@@ -762,6 +762,16 @@ pub trait FileSystem: Send + Sync {
     /// Check if path exists
     fn exists(&self, path: &Path) -> bool;
 
+    /// `path` が在るかを、**分からなかった場合を `Err` で返す**形で確かめる（#2127）。
+    ///
+    /// [`exists`](Self::exists) はこの `Err` を `false` へ畳んだ互換形。「無い」を根拠に
+    /// 後戻りできない動作（表示中フォルダーの消滅判定・タグの掃除）をする側はこちらを使い、
+    /// `Err` を「分からない」＝在る側に倒す。既定はどの FS も `exists` の結果を `Ok` で包む
+    /// （失敗の型を持つ FS だけが上書きする）。
+    fn try_exists(&self, path: &Path) -> Result<bool, AppError> {
+        Ok(self.exists(path))
+    }
+
     /// `list_directory` が返した並び順をそのまま表示すべきか（#656）。
     ///
     /// 既定は `false`（表示順ソートを適用）。クラウドセクション（`cloud://`）のような

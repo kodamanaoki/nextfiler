@@ -383,14 +383,17 @@ impl FileSystem for TagAggregateFileSystem {
     }
 
     fn exists(&self, path: &Path) -> bool {
+        self.try_exists(path).unwrap_or(false)
+    }
+
+    fn try_exists(&self, path: &Path) -> Result<bool, AppError> {
         if self.is_own_location(path) {
             // 定義が残っているあいだは存在する。付与が 0 件でも「空のタグ」として開ける
             // （空だから場所ごと消える、では削除との区別が付かない）。
-            return self.store.tags().iter().any(|t| t.id == self.tag);
+            return Ok(self.store.tags().iter().any(|t| t.id == self.tag));
         }
-        self.delegate(path)
-            .map(|(fs, target)| fs.exists(&target))
-            .unwrap_or(false)
+        let (fs, target) = self.delegate(path)?;
+        fs.try_exists(&target)
     }
 
     fn list_drives(&self) -> Result<Vec<String>, AppError> {
@@ -455,6 +458,9 @@ mod tests {
         /// パス → 細分種別（#1873）。既定は空＝どの項目も持たない。
         subkinds: HashMap<String, ItemSubkind>,
         listed: Mutex<Vec<String>>,
+        /// `true` なら `try_exists` は読み口の失敗として `Err` を返す
+        /// （#2127 の委譲テスト用。既定は無効）。
+        fail_exists: bool,
     }
 
     impl StubFs {
@@ -466,6 +472,7 @@ mod tests {
                     .collect(),
                 subkinds: HashMap::new(),
                 listed: Mutex::new(Vec::new()),
+                fail_exists: false,
             })
         }
 
@@ -475,6 +482,17 @@ mod tests {
                 items: HashMap::from([(path.to_string(), (FileType::File, 0))]),
                 subkinds: HashMap::from([(path.to_string(), subkind)]),
                 listed: Mutex::new(Vec::new()),
+                fail_exists: false,
+            })
+        }
+
+        /// `try_exists` が常に `Err(Io)` を返す FS（委譲先の失敗を確かめる用）。
+        fn failing_exists() -> Arc<Self> {
+            Arc::new(Self {
+                items: HashMap::new(),
+                subkinds: HashMap::new(),
+                listed: Mutex::new(Vec::new()),
+                fail_exists: true,
             })
         }
 
@@ -499,6 +517,13 @@ mod tests {
 
         fn exists(&self, path: &Path) -> bool {
             self.items.contains_key(path.to_string_lossy().as_ref())
+        }
+
+        fn try_exists(&self, path: &Path) -> Result<bool, AppError> {
+            if self.fail_exists {
+                return Err(AppError::Io(std::io::Error::from_raw_os_error(59)));
+            }
+            Ok(self.exists(path))
         }
 
         fn list_drives(&self) -> Result<Vec<String>, AppError> {
@@ -724,6 +749,30 @@ mod tests {
         // クラウドの行は **FS 境界形**（末尾 id）で届く。ロケーションのまま渡すと 404 になる。
         assert!(collect_directory(&fs, Path::new("gdrive://abc123")).is_ok());
         assert_eq!(cloud.listed(), vec!["abc123".to_string()]);
+    }
+
+    /// **委譲先の失敗は `try_exists` へそのまま伝わり、`exists` はそれを `false` に畳む**
+    /// （#2127）。`try_exists` が畳む変異、`exists` が失敗で panic する変異で落ちる。
+    #[test]
+    fn try_exists_delegates_the_failure() {
+        let local = StubFs::failing_exists();
+        let (store, tag) = store_with(&[]);
+        let fs = TagAggregateFileSystem::new(
+            store,
+            tag,
+            Arc::new(StubResolver::default().with("file://", local)),
+        );
+
+        let result = fs.try_exists(Path::new(r"C:\work\dir"));
+        assert!(
+            matches!(&result, Err(AppError::Io(e)) if e.raw_os_error() == Some(59)),
+            "try_exists は委譲先の失敗をそのまま伝えるべき: {result:?}"
+        );
+
+        assert!(
+            !fs.exists(Path::new(r"C:\work\dir")),
+            "exists は失敗を false に畳むべき"
+        );
     }
 
     /// `open_read_bounded` は中断トークンも委譲先の FS へそのまま転送する（#2108）。

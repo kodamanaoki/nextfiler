@@ -27,8 +27,8 @@ impl ArchiveProvider for MockArchiveProvider {
     ) -> Result<Vec<ArchiveEntry>, AppError> {
         Ok(vec![])
     }
-    fn exists(&self, _: &Path, _: &Path, _: Option<&AtomicBool>) -> bool {
-        true
+    fn exists(&self, _: &Path, _: &Path, _: Option<&AtomicBool>) -> Result<bool, AppError> {
+        Ok(true)
     }
     fn read_entry(&self, _: &Path, _: &Path, _: Option<&AtomicBool>) -> Result<Vec<u8>, AppError> {
         Ok(vec![])

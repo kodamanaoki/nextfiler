@@ -249,15 +249,19 @@ metadata を持たない）。`fs::metadata(path)` → `open(path)` の 2 操作
 > 前後してずれた回に、遅れて戻った側の失敗が**先に答えられた正しい鍵まで巻き添えで消す**。
 
 > [!IMPORTANT]
-> **`exists()` は `bool` なので「鍵が要る」を表せない。** `ArchiveSchemeProvider::resolve` は
-> `exists(internal_path)` が偽なら理由を持たない `AppError::PathNotFound` へ潰すので、
-> ここで偽を返すと**列挙まで辿り着けず、尋ねる経路ごと消える**。そのため **ルートは書庫を
-> 開く前に「在る」と答える**（gz / xz / zst / lz4 / cab / iso は元からその順序で、zip / 7z /
-> tar だけが開いてから答えていた）。ルートが在るかは書庫ファイルそのものの話で、
+> **`exists()` は「確かに無い」と「読めなかった」を分ける（`Result<bool, AppError>`、#2127）。**
+> `ArchiveSchemeProvider::resolve` は `try_exists(internal_path)` が `Ok(false)` のときだけ
+> `AppError::PathNotFound` にし、`Err`（読み口が再開を使い切った `Io`・`ArchivePasswordRequired`・
+> `OperationCancelled`）は理由ごと上げる。provider が失敗を `Ok(false)` に畳むと、NAS の瞬断が
+> 「パスが見つかりません」に化け、ヘッダー暗号化 7z の子パスでは**列挙まで辿り着けず、尋ねる
+> 経路ごと消える**（`bool` だった頃に実際に起きていた）。
+>
+> **ルートは書庫を開く前に `Ok(true)` と答える**（gz / xz / zst / lz4 / cab / iso は元からその
+> 順序で、zip / 7z / tar は #1397 で揃えた）。ルートが在るかは書庫ファイルそのものの話で、
 > **読めるかどうかは列挙の仕事**。
 >
 > この穴は `list_entries` を直接突く検査では見えない（あちらは正しく
-> `ArchivePasswordRequired` を返していた）。境界はルートの `exists` にある。
+> `ArchivePasswordRequired` を返していた）。境界は `exists` にある。
 
 鍵が要るかどうかがどこで分かるかは**形式によって違う**。ここが Issue の言う「形式により
 暗号化範囲が異なる」の実体で、閲覧の見え方もそれに従う。
@@ -398,7 +402,8 @@ enum を持つ（#866）。目的が違うため統合していない——閲�
   呼ぶ。開く処理（`open_tar`）と分けてあるのは、読み口を差し替えたテストから呼ぶため。
 - **失敗は読み口の記録を先に見て分類する（#2120）**: `open_tar_with` が `(tar::Archive, SourceFailure)` を
   返し、走査ループの `map_err` はすべて `tar_failure_or_io`（`failure_or_io` への委譲）を通す。
-  `read_entry_in` の本文読み（`read_prefix`）は `io_or_recorded`。`exists_in` は `bool` なので対象外。
+  `read_entry_in` の本文読み（`read_prefix`）は `io_or_recorded`。`exists_in` も同じ規則で
+  `Result<bool, AppError>` を返す（#2127。`bool` だった頃は失敗を `false` に畳んでいた）。
   `tar` と各復号器は読み口の `io::Error` を包まずに返すが、`to_string()` で `ArchiveError` に潰すと
   `raw_os_error` が落ちて NAS の瞬断が「書庫が壊れている」に化ける。
 
@@ -596,8 +601,13 @@ impl ArchiveProvider for XarArchiveProvider {
         todo!()
     }
 
-    fn exists(&self, archive_path: &Path, entry_path: &Path, cancel: Option<&AtomicBool>) -> bool {
-        // TODO: エントリの存在確認
+    fn exists(
+        &self,
+        archive_path: &Path,
+        entry_path: &Path,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<bool, AppError> {
+        // TODO: エントリの存在確認。ルートは開かずに Ok(true)、読めなかったら Err（Ok(false) に畳まない）
         todo!()
     }
 
@@ -648,8 +658,8 @@ impl ArchiveProvider for XarArchiveProvider {
 全量を復号する。読み口のトークンは一過性エラーからの再開待ちにしか効かず、読み口が失敗しない限り
 キャンセルは届かないため、`TarArchiveProvider` の走査ループ（`*_in`）は各エントリの先頭で
 `transfer_utils::check_cancellation(cancel)?` を呼んで `AppError::OperationCancelled` で抜ける
-（`exists` は `bool` なので `false`）。粒度はエントリ 1 件で、巨大な 1 件の本文を読み飛ばしている
-途中では止まらない。合流点 `ArchiveFileSystem::list_directory` は provider の `Err` をトークン
+（`exists` も同じく `Err(OperationCancelled)`、#2127）。粒度はエントリ 1 件で、巨大な 1 件の
+本文を読み飛ばしている途中では止まらない。合流点 `ArchiveFileSystem::list_directory` は provider の `Err` をトークン
 確認のうえ `OperationCancelled` に畳むので、provider が直接この型を返しても同じに乗る。
 
 **`read_entry_bounded` は必ず実装する（#1091 / #1094）**。プレビュー・リンクファイル解決・

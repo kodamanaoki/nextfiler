@@ -122,6 +122,44 @@ fn entries_of<R: Read + Seek>(
     Ok(entries)
 }
 
+/// `exists` の実体（ルートの早期 `Ok(true)` は呼び出し側 [`ArchiveProvider::exists`] に残す）。
+/// 読み口を差し替えたテストから呼べるよう、開く処理とは分けてある（`entries_of` と同形）。
+fn exists_in<R: Read + Seek>(
+    archive: &mut ZipArchive<R>,
+    failure: &SourceFailure,
+    code_page: u32,
+    path_str: &str,
+) -> Result<bool, AppError> {
+    let dir_path = if path_str.ends_with('/') {
+        path_str.to_string()
+    } else {
+        format!("{}/", path_str)
+    };
+
+    // ZipArchive::by_name() は zip クレートが CP437 で復号した名前に対する検索のため、
+    // Shift-JIS 等の非 UTF-8 エントリには到達できない。
+    // 全エントリを走査してデコード後の名前で完全一致 / ディレクトリ一致 / 暗黙的ディレクトリ
+    // のいずれかに該当するか確認する。
+    for i in 0..archive.len() {
+        // 名前しか見ないので復号を試みない（#1397。`list_entries` の説明を参照）。
+        // `by_index` のままだと、パスワード付き ZIP では全エントリが `Err` になり
+        // 「存在しない」と答えてしまう。
+        match archive.by_index_raw(i) {
+            Ok(file) => {
+                let name = zip_utils::decode_entry_name(file.name_raw(), file.name(), code_page);
+                if name == path_str || name == dir_path || name.starts_with(&dir_path) {
+                    return Ok(true);
+                }
+            }
+            // 読み口の失敗は「読めなかった」であって「存在しない」ではないので `Err` で返す
+            // （#2127）。復号器側の失敗（読み口は無事）は列挙と同じく飛ばして続行する。
+            Err(_) => skip_or_io(failure)?,
+        }
+    }
+
+    Ok(false)
+}
+
 pub struct ZipArchiveProvider {
     /// UTF-8 フラグ未設定エントリ名の復号に使うコードページの決定点（#1502）。
     ///
@@ -368,53 +406,22 @@ impl ArchiveProvider for ZipArchiveProvider {
         Ok(entries)
     }
 
-    fn exists(&self, archive_path: &Path, entry_path: &Path, cancel: Option<&AtomicBool>) -> bool {
+    fn exists(
+        &self,
+        archive_path: &Path,
+        entry_path: &Path,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<bool, AppError> {
         let path_str = zip_utils::normalize_path(&entry_path.to_string_lossy());
         // ルートは書庫を開かずに「在る」と答える（`SevenZArchiveProvider::exists` の doc を参照。
         // 読めるかどうかは列挙の仕事で、ここで潰すと理由が失われる）。
         if path_str.is_empty() {
-            return true;
+            return Ok(true);
         }
 
-        let (mut archive, failure) = match open_archive(archive_path, cancel) {
-            Ok(opened) => opened,
-            Err(_) => return false,
-        };
-
-        let dir_path = if path_str.ends_with('/') {
-            path_str.clone()
-        } else {
-            format!("{}/", path_str)
-        };
-
-        // ZipArchive::by_name() は zip クレートが CP437 で復号した名前に対する検索のため、
-        // Shift-JIS 等の非 UTF-8 エントリには到達できない。
-        // 全エントリを走査してデコード後の名前で完全一致 / ディレクトリ一致 / 暗黙的ディレクトリ
-        // のいずれかに該当するか確認する。
+        let (mut archive, failure) = open_archive(archive_path, cancel)?;
         let code_page = self.code_page_for(archive_path);
-        for i in 0..archive.len() {
-            // 名前しか見ないので復号を試みない（#1397。`list_entries` の説明を参照）。
-            // `by_index` のままだと、パスワード付き ZIP では全エントリが `Err` になり
-            // 「存在しない」と答えてしまう。
-            match archive.by_index_raw(i) {
-                Ok(file) => {
-                    let name =
-                        zip_utils::decode_entry_name(file.name_raw(), file.name(), code_page);
-                    if name == path_str || name == dir_path || name.starts_with(&dir_path) {
-                        return true;
-                    }
-                }
-                // 読み口が落ちたなら「読めなかった」であって「存在しない」ではないが、`bool`
-                // では表せない。走査を続けて偽の「在る／無い」を作らず、ここで打ち切る。
-                Err(_) => {
-                    if skip_or_io(&failure).is_err() {
-                        return false;
-                    }
-                }
-            }
-        }
-
-        false
+        exists_in(&mut archive, &failure, code_page, &path_str)
     }
 
     fn read_entry(
@@ -486,10 +493,26 @@ mod tests {
         assert!(entries.iter().any(|e| e.name == "folder/"));
 
         // exists
-        assert!(provider.exists(&zip_path, Path::new("hello.txt"), None));
-        assert!(provider.exists(&zip_path, Path::new("folder"), None));
-        assert!(provider.exists(&zip_path, Path::new("folder/inner.txt"), None));
-        assert!(!provider.exists(&zip_path, Path::new("nonexistent"), None));
+        assert!(
+            provider
+                .exists(&zip_path, Path::new("hello.txt"), None)
+                .unwrap()
+        );
+        assert!(
+            provider
+                .exists(&zip_path, Path::new("folder"), None)
+                .unwrap()
+        );
+        assert!(
+            provider
+                .exists(&zip_path, Path::new("folder/inner.txt"), None)
+                .unwrap()
+        );
+        assert!(
+            !provider
+                .exists(&zip_path, Path::new("nonexistent"), None)
+                .unwrap()
+        );
 
         // list_directory
         let root_dir_entries = provider
@@ -676,15 +699,17 @@ mod tests {
 
         // exists
         assert!(
-            provider.exists(&zip_path, Path::new("a"), None),
+            provider.exists(&zip_path, Path::new("a"), None).unwrap(),
             "Implicit dir 'a' should exist"
         );
         assert!(
-            provider.exists(&zip_path, Path::new("a/b"), None),
+            provider.exists(&zip_path, Path::new("a/b"), None).unwrap(),
             "Implicit dir 'a/b' should exist"
         );
         assert!(
-            provider.exists(&zip_path, Path::new("a/b/c.txt"), None),
+            provider
+                .exists(&zip_path, Path::new("a/b/c.txt"), None)
+                .unwrap(),
             "File 'a/b/c.txt' should exist"
         );
 
@@ -810,7 +835,11 @@ mod tests {
             .unwrap();
         assert!(root.iter().any(|e| e.name == "日本語.txt"));
 
-        assert!(provider.exists(&zip_path, Path::new("日本語.txt"), None));
+        assert!(
+            provider
+                .exists(&zip_path, Path::new("日本語.txt"), None)
+                .unwrap()
+        );
     }
 
     #[test]
@@ -855,8 +884,16 @@ mod tests {
         assert_eq!(root[0].name, "日本語.txt");
 
         // exists / read_entry も復号後の名前で動作する
-        assert!(provider.exists(&zip_path, Path::new("日本語.txt"), None));
-        assert!(!provider.exists(&zip_path, Path::new("nonexistent.txt"), None));
+        assert!(
+            provider
+                .exists(&zip_path, Path::new("日本語.txt"), None)
+                .unwrap()
+        );
+        assert!(
+            !provider
+                .exists(&zip_path, Path::new("nonexistent.txt"), None)
+                .unwrap()
+        );
 
         // このブロックは `feature = "file-viewer"` で囲まれていたが、`read_entry` はネストした
         // アーカイブの取り出しにも使うため常時コンパイルされる（`ArchiveProvider::read_entry`
@@ -909,7 +946,9 @@ mod tests {
         );
 
         assert!(
-            provider.exists(&overridden, Path::new("日本語.txt"), None),
+            provider
+                .exists(&overridden, Path::new("日本語.txt"), None)
+                .unwrap(),
             "上書きが存在確認に効いていない"
         );
         assert_eq!(
@@ -930,7 +969,9 @@ mod tests {
             "上書きを設定していない書庫まで CP932 で復号されている"
         );
         assert!(
-            !provider.exists(&untouched, Path::new("日本語.txt"), None),
+            !provider
+                .exists(&untouched, Path::new("日本語.txt"), None)
+                .unwrap(),
             "上書きを設定していない書庫で CP932 の名前が引けている"
         );
     }
@@ -964,7 +1005,11 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].name, "│.txt");
 
-        assert!(provider.exists(&zip_path, Path::new("│.txt"), None));
+        assert!(
+            provider
+                .exists(&zip_path, Path::new("│.txt"), None)
+                .unwrap()
+        );
     }
 
     /// ディレクトリ判定は**復号後の名前**で行う（PR#1284 レビュー P2）。
@@ -1117,9 +1162,21 @@ mod tests {
             vec!["dir"]
         );
 
-        assert!(provider.exists(&archive_path, Path::new("dir/secret.txt"), None));
-        assert!(provider.exists(&archive_path, Path::new("dir"), None));
-        assert!(!provider.exists(&archive_path, Path::new("missing.txt"), None));
+        assert!(
+            provider
+                .exists(&archive_path, Path::new("dir/secret.txt"), None)
+                .unwrap()
+        );
+        assert!(
+            provider
+                .exists(&archive_path, Path::new("dir"), None)
+                .unwrap()
+        );
+        assert!(
+            !provider
+                .exists(&archive_path, Path::new("missing.txt"), None)
+                .unwrap()
+        );
     }
 
     /// **中身は鍵が無ければ読めず、その旨が型で返る。**
@@ -1292,5 +1349,31 @@ mod tests {
         let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(names, ["a.txt", "b.txt"]);
         assert_eq!(opens.get(), 2, "初回 + 再開 1 回のはず");
+    }
+
+    /// **`exists` も読み口の失敗を `Ok(false)` に畳まず `Io` として返す**（#2127）。
+    /// 畳んで `Ok(false)` を返す回帰で落ちる。
+    #[test]
+    fn exists_reports_a_source_failure_as_io() {
+        use crate::infrastructure::code_page::CP_UTF8;
+        use crate::infrastructure::local_filesystem::archive_source::testing::Script;
+        use std::time::Duration;
+
+        let script = Script::new(build_legacy_zip(&[(b"a.txt", b"A"), (b"b.txt", b"B")]));
+        let scheduler = script.scheduler();
+        let source =
+            ArchiveSource::with_opener(script, Duration::ZERO, None).expect("open は成功する");
+        let (mut archive, failure) = open_archive_with(source).expect("中央ディレクトリは読める");
+
+        // 開けた後に予定する——MAX_RETRIES (3) を超える回数。
+        for _ in 0..4 {
+            scheduler.schedule_read_failure(0, 59);
+        }
+        let err = exists_in(&mut archive, &failure, CP_UTF8, "a.txt")
+            .expect_err("読み口が失敗し続けているのに exists できてしまった");
+        assert!(
+            matches!(&err, AppError::Io(e) if e.raw_os_error() == Some(59)),
+            "ArchiveError ではなく Io で戻るべき: {err:?}"
+        );
     }
 }
