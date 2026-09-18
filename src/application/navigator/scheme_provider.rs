@@ -86,9 +86,10 @@ pub(super) trait SchemeProvider: Send + Sync {
     /// [`resolve`](Self::resolve) と同じ——実在の門番を持つ provider（書庫・シェル）だけが
     /// 上書きする。
     ///
-    /// 門番を持つ provider は `resolve` を「`resolve_unverified` ＋ 門番」の合成で書くので、
-    /// **その provider がこの上書きを落とすと既定と `resolve` が呼び合って無限再帰する**
-    /// （テストはスタックオーバーフローで落ちる）。合成にした側は必ず上書きすること。
+    /// 上書きする側は、`resolve` と `resolve_unverified` の**両方を固有メソッドへ委譲**する
+    /// （`ArchiveSchemeProvider::fs_and_internal_path` の形）。`resolve` からトレイトの
+    /// `resolve_unverified` を呼ぶ合成にすると、上書きを落とした瞬間にこの既定と呼び合って
+    /// 無限再帰し、テストバイナリごとスタックオーバーフローで落ちる。
     fn resolve_unverified(
         &self,
         path: &VirtualPath,
@@ -306,8 +307,9 @@ impl SchemeProvider for SectionSchemeProvider {
 
 /// ロケーションを、そこを読める FS へ解決する [`LocationFileSystemResolver`]（#652 / #1318）。
 ///
-/// 使う側は 2 つある——`search://` のバックエンド（起点を 1 回）と `tag://{id}` の集約 FS
-/// （項目ごとに）。どちらも「レジストリへ戻って解決する」だけなので実装は 1 つで足りる。
+/// 使う側は 3 つある——`search://` のバックエンド（起点を 1 回）、`tag://{id}` の集約 FS
+/// （項目ごとに）、タグ掃除（付与キーごと・背景スレッド, #2138）。いずれも「レジストリへ
+/// 戻って解決する」だけなので実装は 1 つで足りる。
 ///
 /// 保持するのは **合成ビュー自身のプロバイダー（検索・タグ）を除いた**一覧。これらの合成
 /// ビューが解決の相手になることは無い——`search://` の基底が `search://` になることは無く
@@ -475,14 +477,9 @@ impl SchemeProvider for ShellSchemeProvider {
     fn resolve(
         &self,
         path: &VirtualPath,
-        ctx: &ResolveContext,
+        _ctx: &ResolveContext,
     ) -> Result<Arc<dyn FileSystem>, AppError> {
-        let fs = self.resolve_unverified(path, ctx)?;
-        let VirtualPath::Shell(s) = path else {
-            return Err(AppError::InvalidPath(
-                format!("Not a shell path: {}", path.to_string_lossy()).into(),
-            ));
-        };
+        let (fs, s) = self.fs_and_shell_path(path)?;
         let p = PathBuf::from(s);
         if !fs.exists(&p) {
             return Err(AppError::PathNotFound(format!(
@@ -499,12 +496,23 @@ impl SchemeProvider for ShellSchemeProvider {
         path: &VirtualPath,
         _ctx: &ResolveContext,
     ) -> Result<Arc<dyn FileSystem>, AppError> {
-        let VirtualPath::Shell(_) = path else {
+        self.fs_and_shell_path(path).map(|(fs, _)| fs)
+    }
+}
+
+impl ShellSchemeProvider {
+    /// バリアントの分解と FS の取得。`resolve` / `resolve_unverified` の共通本体で、
+    /// 門番（`exists`）はここには無い。
+    fn fs_and_shell_path<'p>(
+        &self,
+        path: &'p VirtualPath,
+    ) -> Result<(Arc<dyn FileSystem>, &'p str), AppError> {
+        let VirtualPath::Shell(s) = path else {
             return Err(AppError::InvalidPath(
                 format!("Not a shell path: {}", path.to_string_lossy()).into(),
             ));
         };
-        Ok(self.shell_fs.clone())
+        Ok((self.shell_fs.clone(), s.as_str()))
     }
 }
 
@@ -611,6 +619,38 @@ impl ArchiveSchemeProvider {
         }
     }
 
+    /// バリアントの分解と、書庫の FS の取得（再利用判定つき）。`resolve` /
+    /// `resolve_unverified` の共通本体で、`internal_path` の実在の門番はここには無い。
+    fn fs_and_internal_path<'p>(
+        &self,
+        path: &'p VirtualPath,
+        ctx: &ResolveContext,
+    ) -> Result<(Arc<dyn FileSystem>, &'p Path), AppError> {
+        let VirtualPath::Archive {
+            archive_path,
+            internal_path,
+        } = path
+        else {
+            return Err(AppError::ArchiveError(
+                format!("Not an archive path: {}", path.to_string_lossy()).into(),
+            ));
+        };
+
+        // 同じアーカイブ内を移動している場合は FS を再生成しない。**現在地がある**ことが
+        // 前提で、無い（生成時点）なら必ず開き直す。現在地なしを「同じパス」として扱うと、
+        // そのアーカイブの FS ではない FS を使い回してしまう（#1199）。
+        let reusable = ctx.current.and_then(|(fs, path)| {
+            matches!(path, VirtualPath::Archive { archive_path: cur, .. } if cur == archive_path)
+                .then(|| fs.clone())
+        });
+
+        let fs = match reusable {
+            Some(fs) => fs,
+            None => self.open_archive_fs(archive_path)?,
+        };
+        Ok((fs, internal_path.as_path()))
+    }
+
     /// 拡張子に対応する `ArchiveProvider` を選択する。
     fn find_archive_provider(&self, path: &Path) -> Result<Arc<dyn ArchiveProvider>, AppError> {
         self.providers
@@ -635,12 +675,7 @@ impl SchemeProvider for ArchiveSchemeProvider {
         path: &VirtualPath,
         ctx: &ResolveContext,
     ) -> Result<Arc<dyn FileSystem>, AppError> {
-        let fs = self.resolve_unverified(path, ctx)?;
-        let VirtualPath::Archive { internal_path, .. } = path else {
-            return Err(AppError::ArchiveError(
-                format!("Not an archive path: {}", path.to_string_lossy()).into(),
-            ));
-        };
+        let (fs, internal_path) = self.fs_and_internal_path(path, ctx)?;
 
         // 「確かに無い」だけを `PathNotFound` にする（#2127）。読み口の失敗（NAS の瞬断で
         // 再開を使い切った `Io`）や「鍵が要る」（`ArchivePasswordRequired`）は理由ごと上げる。
@@ -663,24 +698,7 @@ impl SchemeProvider for ArchiveSchemeProvider {
         path: &VirtualPath,
         ctx: &ResolveContext,
     ) -> Result<Arc<dyn FileSystem>, AppError> {
-        let VirtualPath::Archive { archive_path, .. } = path else {
-            return Err(AppError::ArchiveError(
-                format!("Not an archive path: {}", path.to_string_lossy()).into(),
-            ));
-        };
-
-        // 同じアーカイブ内を移動している場合は FS を再生成しない。**現在地がある**ことが
-        // 前提で、無い（生成時点）なら必ず開き直す。現在地なしを「同じパス」として扱うと、
-        // そのアーカイブの FS ではない FS を使い回してしまう（#1199）。
-        let reusable = ctx.current.and_then(|(fs, path)| {
-            matches!(path, VirtualPath::Archive { archive_path: cur, .. } if cur == archive_path)
-                .then(|| fs.clone())
-        });
-
-        match reusable {
-            Some(fs) => Ok(fs),
-            None => self.open_archive_fs(archive_path),
-        }
+        self.fs_and_internal_path(path, ctx).map(|(fs, _)| fs)
     }
 
     /// アーカイブ内エントリが**ネストアーカイブとして入れるファイル**か（#1199）。

@@ -18,9 +18,9 @@
 //!   実体を確かめる。門番を持たない [`resolve_location_unverified`](
 //!   LocationFileSystemResolver::resolve_location_unverified) を使う。
 //!
-//! 2 つに別々のトレイトを持たせない（かつては `SearchBaseResolver` という検索専用の名前
-//! だった）のは、**同じ 1 つの実装**（`SchemeBaseResolver`）が両方に答えるため。名前と
-//! メソッドを分けると、片方の契約だけを直したときにもう片方が取り残される。
+//! 使う側ごとに別々のトレイトを持たせない（かつては `SearchBaseResolver` という検索専用の
+//! 名前だった）のは、**同じ 1 つの実装**（`SchemeLocationResolver`）が全部に答えるため。
+//! 名前とメソッドを分けると、片方の契約だけを直したときにもう片方が取り残される。
 
 use crate::domain::FileSystem;
 use crate::domain::error::AppError;
