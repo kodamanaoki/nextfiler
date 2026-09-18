@@ -1664,9 +1664,10 @@ mod tests {
     }
 
     /// `resolve_unverified` は書庫内の実在を確かめない（#2138）。存在しないエントリを指す
-    /// パスでも `Ok` が返り、`exists` は 1 回も呼ばれない——タグ掃除が `try_exists` を自分で
-    /// 引く前提。対照の `resolve` は同じ入力で `PathNotFound` になり、門番のために `exists`
-    /// を 1 回呼ぶ。`ArchiveSchemeProvider` の `resolve_unverified` 上書きを消す（既定の
+    /// パスでも `Ok` が返り、存在確認（`CallLog::Exists`。`MockFileSystem` は `exists` と
+    /// `try_exists` のどちらもこれで積む）は 1 回も無い——タグ掃除が `try_exists` を自分で
+    /// 引く前提。対照の `resolve` は同じ入力で `PathNotFound` になり、門番のために存在確認
+    /// を 1 回行う。`ArchiveSchemeProvider` の `resolve_unverified` 上書きを消す（既定の
     /// `resolve` に落ちる）変異で `resolve_unverified` 側が赤になる。
     #[test]
     fn archive_resolve_unverified_returns_fs_without_probing() {
