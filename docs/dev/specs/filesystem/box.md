@@ -264,7 +264,7 @@ Box の ID は種別を持たず、エンドポイントは **`files` / `folders
 | 操作 | メソッド | 状態 | Box REST API |
 | --- | --- | --- | --- |
 | 一覧取得 | `list_directory` | ✅ 実装済 | `GET /folders/{id}/items` |
-| 存在確認 | `exists` | ✅ 実装済 | `GET /folders\|files\|web_links/{id}` |
+| 存在確認 | `exists` / `try_exists` | ✅ 実装済 | `GET /folders\|files\|web_links/{id}`（`try_exists` は 404 だけ `Ok(false)`、他の失敗は `Err`、#2139） |
 | アイテム取得 | `get_item` | ✅ 実装済 | `GET /folders\|files\|web_links/{id}` |
 | ダウンロード | `open_read` | ✅ 実装済 | `GET /files/{id}/content`（302 追従）。`web_link` は本体バイトを持たないので届かない |
 | アップロード | `open_write` | ✅ 実装済 | `POST /files/{id}/content`（simple） / upload session（chunked） |

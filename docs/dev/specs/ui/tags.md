@@ -605,7 +605,12 @@ Undo / Redo の投入経路（`submit_reverse` / `submit_forward`）は前向き
 （`resolve_fs` / `resolve_location`）は書庫・シェルで「そのパスが在るか」を確かめて無ければ
 `PathNotFound` を返すため、それを「解決できない」と読むと**確かに無い書庫内キーだけが永遠に
 掃除されない**。実体の有無は `try_exists` の 1 回で確かめ、`Ok(false)` だけを対象にする
-（`Err`＝読み口の失敗・鍵が要るは「分からない」なので残す、#2127 / #2140）。
+（`Err`＝読み口の失敗・鍵が要るは「分からない」なので残す、#2127 / #2140）。接続型
+（SFTP / FTP）・REST（Google Drive / Dropbox / Box）・Graph（OneDrive / SharePoint）・S3・WebDAV
+も同じ規則で `try_exists` を上書きしている（#2139）——`stat` / `HEAD` / `get_metadata` の失敗
+のうち `PathNotFound`（404 / `NoSuchKey` / `NoSuchFile`）だけが `Ok(false)` で、通信断・認証
+切れ・権限は `Err`。`bool` の `exists` は従来どおり `false` に畳む互換形なので、掃除に使って
+はいけない。
 
 同じ書庫（`archive_path`）のキーは 1 回の走査の中で書庫 FS を共有する（`ScopedLocationResolver`、
 #2146）。掃除は全付与キーを 1 回で走査するので、その走査の中で共有する——ネスト書庫内のファイルに

@@ -276,7 +276,7 @@ Graph API の `@odata.nextLink` による追加ページ取得に対応してい
 | 操作 | メソッド | 状態 | Graph API |
 | --- | --- | --- | --- |
 | 一覧取得 | `list_directory` | ✅ 実装済 | `GET /me/drive/root/children` 等 |
-| 存在確認 | `exists` | ✅ 実装済 | `GET /me/drive/root:/{path}` |
+| 存在確認 | `exists` / `try_exists` | ✅ 実装済 | `GET /me/drive/root:/{path}`（`try_exists` は 404 だけ `Ok(false)`、他の失敗は `Err`、#2139） |
 | アイテム取得 | `get_item` | ✅ 実装済 | `GET /me/drive/root:/{path}` |
 | ダウンロード | `open_read` | ✅ 実装済 | `GET /me/drive/root:/{path}:/content` |
 | アップロード | `open_write` | ✅ 実装済 | `PUT` (≤4 MB) / Upload Session (>4 MB) |
