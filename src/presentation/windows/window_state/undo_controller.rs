@@ -984,6 +984,13 @@ fn target_paths(
 /// 同じレコードを無限リトライしてスタックが詰まる。投入前に検出して当該レコードを破棄するための判定。
 /// クラウド FS（ごみ箱能力なし）は `exists()` がネットワーク I/O で UI を塞ぐため確認をスキップし
 /// （`true` を返し）、従来どおりジョブ失敗経路に委ねる。存在確認のみで厳密な同一性確認はしない。
+///
+/// 存在確認は [`FileSystem::try_exists`](crate::domain::file_system::FileSystem::try_exists)
+/// を使う。`Ok(false)`（確かに無い）だけを対象不在として
+/// レコードを破棄する。`Err`（NAS の瞬断など「分からない」）はレコードを残し、従来どおりジョブ
+/// 失敗経路に委ねる——失敗した Undo/Redo は `apply_completion` がレコードをスタックへ戻すので、
+/// 接続が戻ってから再度 `Z` で取り消せる。`bool` の `exists` で畳むと瞬断の瞬間に履歴が恒久的に
+/// 消えていた（#2140）。
 fn targets_present(record: &OperationRecord, dir: HistoryDirection) -> bool {
     let Some((fs, paths)) = target_paths(record, dir) else {
         return true;
@@ -992,7 +999,7 @@ fn targets_present(record: &OperationRecord, dir: HistoryDirection) -> bool {
     if fs.as_shell_actionable().is_none() {
         return true;
     }
-    paths.iter().all(|p| fs.exists(p))
+    paths.iter().all(|p| !matches!(fs.try_exists(p), Ok(false)))
 }
 
 /// move の Undo の戻し先となる「コピー元ディレクトリ」を FS 境界形で決める（#542）。
@@ -4898,6 +4905,32 @@ mod tests {
         // new_path が外部削除されていれば Undo 対象不在。
         let rec = rename_rec(local_with(vec![]));
         assert!(!targets_present(&rec, HistoryDirection::Undo));
+    }
+
+    /// NAS の瞬断など「分からない」（`try_exists` が `Err`）はレコードを残す（#2140）。
+    ///
+    /// `try_exists` を `exists` に戻す変異（`Err` が `false`＝無いに畳まれる）と
+    /// `matches!(.., Ok(true))` にする変異で落ちる。
+    #[test]
+    fn undo_keeps_the_record_when_target_presence_is_unknown() {
+        let fs: Arc<dyn FileSystem> = Arc::new(
+            MockFileSystem::new(vec![])
+                .presence_unknown(vec!["C:\\new.txt", "C:\\old.txt"])
+                .shell_actionable(),
+        );
+        assert!(
+            !fs.exists(std::path::Path::new("C:\\new.txt")),
+            "bool の exists は Err を false に畳む＝これを見ていれば破棄される"
+        );
+        let rec = rename_rec(fs);
+        assert!(
+            targets_present(&rec, HistoryDirection::Undo),
+            "分からないレコードは残す（ジョブ失敗経路に委ねる）"
+        );
+        assert!(
+            targets_present(&rec, HistoryDirection::Redo),
+            "Redo 側も同じ"
+        );
     }
 
     #[test]
