@@ -152,14 +152,15 @@ impl ArchiveProvider for RarArchiveProvider {
         entry_path: &Path,
         _cancel: Option<&AtomicBool>,
     ) -> Result<bool, AppError> {
-        let archive = Archive::new(archive_path)
-            .open_for_listing()
-            .map_err(|e| AppError::ArchiveError(e.to_string().into()))?;
-
+        // ルートは書庫を開かずに「在る」と答える（`ArchiveProvider::exists` の契約）。
         let path_str = normalize_path(&entry_path.to_string_lossy());
         if path_str.is_empty() {
             return Ok(true);
         }
+
+        let archive = Archive::new(archive_path)
+            .open_for_listing()
+            .map_err(|e| AppError::ArchiveError(e.to_string().into()))?;
 
         let dir_prefix = format!("{}/", path_str);
 
@@ -454,5 +455,24 @@ mod tests {
         assert_eq!(ab.len(), 1);
         assert_eq!(ab[0].name, "c.txt");
         assert!(!ab[0].is_dir);
+    }
+
+    /// **ルートは書庫を開かずに「在る」と答える**（`ArchiveProvider::exists` の契約。PR#2137
+    /// レビュー P2）。開けない書庫でもルートは `Ok(true)`、子パスは `Err`。
+    /// ルート判定を `open_for_listing` の後ろへ戻す変異で落ちる。
+    #[test]
+    fn the_root_exists_without_opening_the_archive() {
+        let provider = RarArchiveProvider;
+        let missing = Path::new("C:/nonexistent/archive.rar");
+        assert!(
+            provider.exists(missing, Path::new(""), None).unwrap(),
+            "ルートは開かずに在ると答えるべき"
+        );
+        assert!(
+            provider
+                .exists(missing, Path::new("hello.txt"), None)
+                .is_err(),
+            "子パスは開こうとして失敗するべき"
+        );
     }
 }

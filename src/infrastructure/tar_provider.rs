@@ -92,7 +92,7 @@ fn tar_failure_or_io(failure: &SourceFailure, e: io::Error) -> AppError {
 // 同じ形）。粒度はエントリ 1 件で、巨大な 1 件の本文を読み飛ばしている途中では止まらない。
 //
 // `failure` は `open_tar_with` が読み口から取った記録で、走査中の失敗はすべて
-// `tar_failure_or_io` を通して分類する（#2120）。`exists_in` だけは `bool` なので通さない。
+// `tar_failure_or_io` を通して分類する（#2120。`exists_in` も #2127 で同じ規則に揃えた）。
 
 /// `list_entries` の実体。
 fn list_entries_in(
@@ -347,6 +347,12 @@ impl ArchiveProvider for TarArchiveProvider {
         entry_path: &Path,
         cancel: Option<&AtomicBool>,
     ) -> Result<bool, AppError> {
+        // ルートは書庫を開かずに「在る」と答える（`ArchiveProvider::exists` の契約。7z / zip と
+        // 同じ順序）。開いてから答えると、読み口の失敗が `Err` になり `archive.tar!/` の解決で
+        // 一覧に辿り着けない——理由の分類は列挙の仕事。
+        if normalize_path(&entry_path.to_string_lossy()).is_empty() {
+            return Ok(true);
+        }
         let (mut archive, failure) = open_tar(archive_path, cancel)?;
         exists_in(&mut archive, &failure, entry_path, cancel)
     }
@@ -1241,6 +1247,25 @@ mod tests {
         assert!(
             matches!(&err, AppError::Io(e) if e.raw_os_error() == Some(ERROR_UNEXP_NET_ERR.0 as i32)),
             "Io ではなく別の分類で戻った: {err:?}"
+        );
+    }
+
+    /// **ルートは書庫を開かずに「在る」と答える**（`ArchiveProvider::exists` の契約。PR#2137
+    /// レビュー P2）。開けない書庫（存在しないパス）でもルートは `Ok(true)`、子パスは開こうとして
+    /// `Err`。ルート判定を `open_tar` の後ろへ戻す変異で落ちる。
+    #[test]
+    fn the_root_exists_without_opening_the_archive() {
+        let provider = TarArchiveProvider;
+        let missing = Path::new("C:/nonexistent/archive.tar");
+        assert!(
+            provider.exists(missing, Path::new(""), None).unwrap(),
+            "ルートは開かずに在ると答えるべき"
+        );
+        assert!(
+            provider
+                .exists(missing, Path::new("hello.txt"), None)
+                .is_err(),
+            "子パスは開こうとして失敗するべき"
         );
     }
 }
