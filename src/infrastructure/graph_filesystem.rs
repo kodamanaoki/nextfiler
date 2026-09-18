@@ -1185,10 +1185,14 @@ impl<P: GraphProvider> FileSystem for GraphFileSystem<P> {
     }
 
     fn exists(&self, path: &Path) -> bool {
-        block_on_async(self.exists_async(path))
-            .ok()
-            .and_then(|r| r.ok())
-            .unwrap_or(false)
+        self.try_exists(path).unwrap_or(false)
+    }
+
+    /// `exists_async` の失敗を「無い」に畳まない（#2139）。404 は `exists_async` 自身が
+    /// `Ok(false)` に写している（本ファイル [`Self::exists_async`]）ので、それ以外の
+    /// 失敗（通信断・認証切れ・context 解決失敗）は `Err` のまま上げる。
+    fn try_exists(&self, path: &Path) -> Result<bool, AppError> {
+        block_on_async(self.exists_async(path))?
     }
 
     fn list_drives(&self) -> Result<Vec<String>, AppError> {

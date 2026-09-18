@@ -257,6 +257,36 @@ fn test_get_item_missing_is_path_not_found() {
     assert!(!fs.exists(Path::new("/b/nope")));
 }
 
+/// `try_exists` は `HeadObject` の 404（→ 空の一覧で「無い」を確定）を `Ok(false)` に写す
+/// （#2139）。
+#[test]
+fn test_try_exists_reports_404_as_false() {
+    let mut server = mockito::Server::new();
+    let _head = server.mock("HEAD", "/b/nope").with_status(404).create();
+    let _list = server
+        .mock("GET", "/b")
+        .match_query(mockito::Matcher::Any)
+        .with_status(200)
+        .with_body("<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>")
+        .create();
+
+    let fs = fs_for(&server);
+    assert!(!fs.try_exists(Path::new("/b/nope")).unwrap());
+}
+
+/// 権限・通信・署名の失敗は「無い」に畳まない（#2139）。`dest_exists` が「無い」と読むと
+/// 無確認の上書きへ進むため、`PathNotFound` ではないことまで確かめる。
+#[test]
+fn test_try_exists_propagates_403_and_exists_folds_it() {
+    let mut server = mockito::Server::new();
+    let _head = server.mock("HEAD", "/b/secret").with_status(403).create();
+
+    let fs = fs_for(&server);
+    let err = fs.try_exists(Path::new("/b/secret")).unwrap_err();
+    assert!(!matches!(err, AppError::PathNotFound(_)), "got {err:?}");
+    assert!(!fs.exists(Path::new("/b/secret")));
+}
+
 // ─── 作成 ────────────────────────────────────────────────────────────
 
 /// フォルダー作成は `key/` の 0 バイトマーカーを置く。

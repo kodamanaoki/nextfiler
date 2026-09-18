@@ -661,6 +661,39 @@ fn exists_false_on_409() {
     assert!(!fs.exists(&home_url("missing.txt")));
 }
 
+#[test]
+fn try_exists_is_false_on_409_not_found() {
+    let mut server = Server::new();
+    let _m = server
+        .mock("POST", "/files/get_metadata")
+        .match_body(Matcher::Json(serde_json::json!({ "path": "/missing.txt" })))
+        .with_status(409)
+        .with_body(r#"{"error_summary":"path/not_found/.."}"#)
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    assert!(!fs.try_exists(&home_url("missing.txt")).unwrap());
+}
+
+#[test]
+fn try_exists_propagates_a_500_and_exists_folds_it() {
+    let mut server = Server::new();
+    let _m = server
+        .mock("POST", "/files/get_metadata")
+        .match_body(Matcher::Json(serde_json::json!({ "path": "/a.txt" })))
+        .with_status(500)
+        .with_body("internal server error")
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    let result = fs.try_exists(&home_url("a.txt"));
+    assert!(
+        matches!(result, Err(AppError::DropboxError(_))),
+        "{result:?}"
+    );
+    assert!(!fs.exists(&home_url("a.txt")));
+}
+
 // ─── 書き込み系メタ操作（create_dir/create_file/rename/delete/copy/move）─────
 
 #[test]

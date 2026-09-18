@@ -27,7 +27,7 @@ use crate::domain::file_system::{
     ByteProgressScope, DeleteOutcome, EmptyDirRemoval, ExportPlan, ExportableFileSystem, FileItem,
     FileSystem, FileType, ItemSubkind, ListingSink, NameEquivalence, NativeCopyOutcome,
     ProgressInfo, SearchableFileSystem, TimestampSupport, TransferDest, TrashedItem,
-    WritableFileSystem,
+    WritableFileSystem, exists_from_lookup,
 };
 use crate::domain::virtual_path::{SearchQuery, VirtualPath};
 use crate::infrastructure::async_utils::block_on_async;
@@ -1466,14 +1466,19 @@ impl<P: CloudProvider> FileSystem for RestCloudFileSystem<P> {
     }
 
     fn exists(&self, path: &Path) -> bool {
-        block_on_async(async {
+        self.try_exists(path).unwrap_or(false)
+    }
+
+    /// `get_metadata` の失敗を「無い」に畳まない（#2139）。「無い」は各 provider が
+    /// `PathNotFound` に写している（Google Drive は `fetch_drive_file` の 404、Dropbox は
+    /// 409 `path/not_found`、Box は全族 404 の `item_not_found`）ので、それだけ `Ok(false)`。
+    /// トークン取得の失敗・通信断・認証切れは `Err` のまま上げる。
+    fn try_exists(&self, path: &Path) -> Result<bool, AppError> {
+        exists_from_lookup(block_on_async(async {
             let token = self.get_token()?;
             let http = self.http(&token);
             self.provider.get_metadata(&http, path).await
-        })
-        .ok()
-        .and_then(|r| r.ok())
-        .is_some()
+        })?)
     }
 
     fn list_drives(&self) -> Result<Vec<String>, AppError> {
