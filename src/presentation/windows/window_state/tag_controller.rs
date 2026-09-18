@@ -35,6 +35,7 @@ use super::popup_host::{self, PopupRequest};
 use crate::application::navigator::{item_identity_key, scope_witness};
 use crate::application::tag_manager::TagManager;
 use crate::domain::file_system::FileItem;
+use crate::domain::fs_resolver::LocationFileSystemResolver;
 use crate::domain::tag::{Tag, TagId, TagStore};
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::components::toast_notification::ToastOptions;
@@ -578,19 +579,16 @@ impl TagController {
     /// ——未接続のドライブや未ログインのクラウドでは実体の有無を確かめられず、そこを「無い」と
     /// 読むとその場所のタグが一斉に消える。利用者が明示的に始めたときだけ走らせる。
     ///
-    /// **キー → FS の解決は UI スレッドで済ませ、実体の有無だけを背景スレッドへ出す。** 解決は
-    /// スキームのレジストリを引くだけで I/O を伴わないのに対し、`exists` は到達できない NAS で
-    /// 1 件が数十秒ブロックしうる（#881 / #1192）。掃除を選んだだけでウィンドウが固まっては
-    /// 掃除にならない。
-    ///
-    /// **FS を解決できないキーは対象から外す。** 未ログインのクラウド・未設定の接続先を
-    /// 「無い」と読むと同じ事故になる（集約ビューがそのキーを黙って落とすのと同じ判断, #1318）。
-    /// 同じ理由で、**確かめられなかった（`try_exists` が `Err`）キーも掃除しない**
-    /// （[`is_confirmed_missing`]、#2127）。
+    /// **UI スレッドで取るのはキー一覧と解決口だけで、キー → FS の解決も実体の確認も背景
+    /// スレッドで行う**（[`collect_missing_keys`]、#2138）。`exists` は到達できない NAS で 1 件が
+    /// 数十秒ブロックしうる（#881 / #1192）が、解決も無傷ではない——`archive://` の解決は
+    /// 書庫を開いて中を読み、ネストした書庫では親から内側を一時ファイルへ書き出す。かつては
+    /// 「解決は I/O を伴わない」として UI スレッドで `resolve_fs` を回していたが、それは
+    /// 書庫キーには当てはまらなかった。掃除を選んだだけでウィンドウが固まっては掃除に
+    /// ならない。
     ///
     /// [`TagFollowPlan`]: crate::application::tag_follow::TagFollowPlan
     pub fn handle_sweep_missing(state: &mut WindowState, window: HWND) {
-        use crate::domain::virtual_path::VirtualPath;
         use crate::presentation::windows::main_window::app_message::{
             AppMessage, post_app_message,
         };
@@ -598,38 +596,19 @@ impl TagController {
         let Some(store) = state.ui.tags.store().cloned() else {
             return;
         };
-        let idx = state.ui.pane_manager.active_pane_index();
-        let mut targets: Vec<(
-            String,
-            std::sync::Arc<dyn crate::domain::FileSystem>,
-            PathBuf,
-        )> = Vec::new();
-        for key in store.assigned_keys() {
-            let vpath = VirtualPath::from_string(&key);
-            // 実体を持たない場所（手編集された `tags.toml` の `tag://…` 等）は確かめようがない。
-            if vpath.is_synthetic_view() {
-                continue;
-            }
-            let Ok(fs) = state.ui.pane_manager.panes[idx]
-                .active_tab_mut()
-                .navigator
-                .resolve_fs(&vpath)
-            else {
-                continue;
-            };
-            targets.push((key, fs, vpath.fs_boundary_path()));
-        }
-        if targets.is_empty() {
+        let keys = store.assigned_keys();
+        if keys.is_empty() {
             Self::finish_sweep(state, window, Vec::new());
             return;
         }
+        let idx = state.ui.pane_manager.active_pane_index();
+        let resolver = state.ui.pane_manager.panes[idx]
+            .active_tab()
+            .navigator
+            .location_resolver();
         let hwnd_val = window.0 as isize;
         std::thread::spawn(move || {
-            let missing: Vec<String> = targets
-                .into_iter()
-                .filter(|(_, fs, path)| is_confirmed_missing(fs.as_ref(), path))
-                .map(|(key, _, _)| key)
-                .collect();
+            let missing = collect_missing_keys(keys, resolver.as_ref());
             let hwnd = HWND(hwnd_val as *mut std::ffi::c_void);
             post_app_message(hwnd, AppMessage::TagSweepFinished(missing));
         });
@@ -870,15 +849,43 @@ enum TagBlocked {
     NoTarget,
 }
 
+/// 掃除の走査本体（背景スレッド, #1319 / #2138）。付与キーのうち**確かに無い**ものを返す。
+///
+/// キーごとに 3 段で落とす。いずれも「分からない」は残す側に倒す——掃除は取り返しが効かない。
+///
+/// - 実体を持たない場所（手編集された `tags.toml` の `tag://…` 等）は確かめようがない。
+/// - **FS を解決できないキーは対象から外す。** 未ログインのクラウド・未設定の接続先を
+///   「無い」と読むとその場所のタグが一斉に消える（集約ビューがそのキーを黙って落とすのと
+///   同じ判断, #1318）。
+/// - 解決は門番を持たない [`resolve_location_unverified`] で行う。門番つきの
+///   `resolve_location`（＝`resolve_fs`）は書庫内の確かに無いキーを `PathNotFound` で返し、
+///   それを「解決できない」と読むと**確かに無いキーだけが永遠に掃除されない**（#2138）。
+///   実体の有無は [`is_confirmed_missing`] の 1 回で確かめる。
+///
+/// [`resolve_location_unverified`]: LocationFileSystemResolver::resolve_location_unverified
+pub(crate) fn collect_missing_keys(
+    keys: Vec<String>,
+    resolver: &dyn LocationFileSystemResolver,
+) -> Vec<String> {
+    keys.into_iter()
+        .filter(|key| {
+            let vpath = VirtualPath::from_string(key);
+            if vpath.is_synthetic_view() {
+                return false;
+            }
+            let Ok(fs) = resolver.resolve_location_unverified(&vpath) else {
+                return false;
+            };
+            is_confirmed_missing(fs.as_ref(), &vpath.fs_boundary_path())
+        })
+        .collect()
+}
+
 /// 掃除の対象にしてよい＝**FS が「確かに無い」と答えた**キーか（#2127）。
 ///
 /// `Err`（読み口の失敗・鍵が要る）は「分からない」であって「無い」ではない。掃除は取り返しが
 /// 効かないので、表示中フォルダーの消滅判定（#1310 の `PathPresence`）と同じく在る側に倒す。
-///
-/// 書庫の中の項目に付けたタグは、UI スレッドの `resolve_fs`（`ArchiveSchemeProvider::resolve`
-/// が `try_exists` を 1 回引く）を通った後、**背景スレッドでもう一度書庫を開いて確かめる**。
-/// この 2 回目が NAS の瞬断に当たると、`bool` の `exists` では「実体なし」に数えられていた
-/// （1 回目の失敗は `resolve` の `Err` → `continue` で除外されるが、2 回目は除外の外）。
+/// `bool` の `exists` では、書庫のキーで NAS の瞬断に当たると「実体なし」に数えられていた。
 pub(crate) fn is_confirmed_missing(fs: &dyn crate::domain::FileSystem, path: &Path) -> bool {
     matches!(fs.try_exists(path), Ok(false))
 }
@@ -900,14 +907,19 @@ fn confirm_sweep(window: HWND, count: usize) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{TagController, TagTarget, is_confirmed_missing, menu_state_for};
+    use super::{
+        TagController, TagTarget, collect_missing_keys, is_confirmed_missing, menu_state_for,
+    };
     use crate::application::tag_manager::TagManager;
     use crate::application::tag_rule::TagRule;
-    use crate::domain::file_system::{FileItem, FileType};
+    use crate::domain::error::AppError;
+    use crate::domain::file_system::{FileItem, FileSystem, FileType, ListingSink};
+    use crate::domain::fs_resolver::LocationFileSystemResolver;
     use crate::domain::tag::{TagColor, TagId, TagStore};
     use crate::domain::virtual_path::VirtualPath;
     use crate::presentation::components::popup_menu::layout;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Mutex};
 
     fn target(name: &str) -> TagTarget {
         let path = PathBuf::from(format!(r"C:\work\{name}"));
@@ -1108,36 +1120,33 @@ mod tests {
 
     /// **掃除は「確かに無い」だけを数え、「分からない」は残す**（#2127）。
     /// `try_exists` を `exists` に戻す変異（`Err` が `false`＝無いに畳まれる）で落ちる。
+    /// `try_exists` の答えだけを差し替えられる最小の FS（掃除の判定用）。
+    struct ProbeFs(fn() -> Result<bool, AppError>);
+    impl FileSystem for ProbeFs {
+        fn list_directory(
+            &self,
+            _: &Path,
+            _: &mut dyn ListingSink,
+            _: Option<&std::sync::atomic::AtomicBool>,
+        ) -> Result<(), AppError> {
+            unimplemented!()
+        }
+        fn exists(&self, path: &Path) -> bool {
+            self.try_exists(path).unwrap_or(false)
+        }
+        fn try_exists(&self, _: &Path) -> Result<bool, AppError> {
+            (self.0)()
+        }
+        fn list_drives(&self) -> Result<Vec<String>, AppError> {
+            Ok(vec![])
+        }
+        fn get_item(&self, _: &Path) -> Result<FileItem, AppError> {
+            unimplemented!()
+        }
+    }
+
     #[test]
     fn sweep_keeps_keys_whose_existence_is_unknown() {
-        use crate::domain::error::AppError;
-        use crate::domain::file_system::{FileSystem, ListingSink};
-        use std::path::Path;
-
-        struct ProbeFs(fn() -> Result<bool, AppError>);
-        impl FileSystem for ProbeFs {
-            fn list_directory(
-                &self,
-                _: &Path,
-                _: &mut dyn ListingSink,
-                _: Option<&std::sync::atomic::AtomicBool>,
-            ) -> Result<(), AppError> {
-                unimplemented!()
-            }
-            fn exists(&self, path: &Path) -> bool {
-                self.try_exists(path).unwrap_or(false)
-            }
-            fn try_exists(&self, _: &Path) -> Result<bool, AppError> {
-                (self.0)()
-            }
-            fn list_drives(&self) -> Result<Vec<String>, AppError> {
-                Ok(vec![])
-            }
-            fn get_item(&self, _: &Path) -> Result<FileItem, AppError> {
-                unimplemented!()
-            }
-        }
-
         let path = Path::new("sub/a.txt");
         assert!(
             !is_confirmed_missing(
@@ -1157,6 +1166,125 @@ mod tests {
         assert!(
             is_confirmed_missing(&ProbeFs(|| Ok(false)), path),
             "確かに無いキーは掃除の対象"
+        );
+    }
+
+    /// 付与キーごとの答えを固定した解決口（掃除の走査用）。
+    ///
+    /// **`resolve_location` は門番の代役として常に `PathNotFound` を返す**——本物の
+    /// `ArchiveSchemeProvider::resolve` が「確かに無い」書庫内キーに返すのと同じ形。走査が
+    /// こちらを呼ぶと、確かに無いキーが「解決できない」に化けて掃除から漏れる（#2138）。
+    /// 呼ばれた事実は `verified_calls` に残す。
+    type SweepAnswer = Result<Arc<dyn FileSystem>, AppError>;
+
+    #[derive(Default)]
+    struct SweepResolver {
+        by_key: Vec<(String, SweepAnswer)>,
+        verified_calls: Mutex<Vec<String>>,
+        unverified_calls: Mutex<Vec<String>>,
+    }
+
+    impl SweepResolver {
+        fn with(mut self, key: &str, answer: SweepAnswer) -> Self {
+            self.by_key.push((key.to_string(), answer));
+            self
+        }
+        fn answer_for(&self, location: &VirtualPath) -> SweepAnswer {
+            let url = location.to_canonical_url();
+            match self.by_key.iter().find(|(key, _)| *key == url) {
+                Some((_, Ok(fs))) => Ok(fs.clone()),
+                Some((_, Err(AppError::CredentialsNotConfigured(m)))) => {
+                    Err(AppError::CredentialsNotConfigured(m.clone()))
+                }
+                Some((_, Err(other))) => panic!("未対応の答え: {other:?}"),
+                None => panic!("答えを持たないキーが解決された: {url}"),
+            }
+        }
+    }
+
+    impl LocationFileSystemResolver for SweepResolver {
+        fn resolve_location(
+            &self,
+            location: &VirtualPath,
+        ) -> Result<Arc<dyn FileSystem>, AppError> {
+            self.verified_calls
+                .lock()
+                .unwrap()
+                .push(location.to_canonical_url());
+            Err(AppError::PathNotFound(location.to_canonical_url()))
+        }
+        fn resolve_location_unverified(
+            &self,
+            location: &VirtualPath,
+        ) -> Result<Arc<dyn FileSystem>, AppError> {
+            self.unverified_calls
+                .lock()
+                .unwrap()
+                .push(location.to_canonical_url());
+            self.answer_for(location)
+        }
+    }
+
+    fn probe(answer: fn() -> Result<bool, AppError>) -> SweepAnswer {
+        Ok(Arc::new(ProbeFs(answer)))
+    }
+
+    /// **書庫内の確かに無いキーは掃除の対象に入り、それ以外は残る**（#2138）。
+    ///
+    /// 走査を門番つきの `resolve_location`（＝旧 `resolve_fs`）へ戻す変異で落ちる——
+    /// `gone.txt` が `PathNotFound` → 「解決できない」に化けて結果から消える。
+    /// 「読み口の失敗」「鍵が要る」「解決できない」「合成ビュー」を残す側は、それぞれの
+    /// 分岐を `true` に倒す変異で落ちる。
+    #[test]
+    fn sweep_counts_confirmed_missing_archive_entry_and_keeps_the_rest() {
+        const GONE: &str = "archive:///C:/x/a.zip!/gone.txt";
+        const PRESENT: &str = "archive:///C:/x/a.zip!/x.txt";
+        const UNREADABLE: &str = "archive:///L:/nas/b.zip!/y.txt";
+        const LOCKED: &str = "archive:///C:/x/c.7z!/z.txt";
+        const NOT_LOGGED_IN: &str = "gdrive://abc";
+        const SYNTHETIC: &str = "tag://t1";
+
+        let resolver = SweepResolver::default()
+            .with(GONE, probe(|| Ok(false)))
+            .with(PRESENT, probe(|| Ok(true)))
+            .with(
+                UNREADABLE,
+                probe(|| Err(AppError::Io(std::io::Error::from_raw_os_error(59)))),
+            )
+            .with(
+                LOCKED,
+                probe(|| Err(AppError::ArchivePasswordRequired("c.7z".into()))),
+            )
+            .with(
+                NOT_LOGGED_IN,
+                Err(AppError::CredentialsNotConfigured("gdrive".into())),
+            );
+        let keys: Vec<String> = [GONE, PRESENT, UNREADABLE, LOCKED, NOT_LOGGED_IN, SYNTHETIC]
+            .iter()
+            .map(|k| k.to_string())
+            .collect();
+
+        let missing = collect_missing_keys(keys, &resolver);
+
+        assert_eq!(
+            missing,
+            vec![GONE.to_string()],
+            "確かに無いキーだけが掃除の対象"
+        );
+        assert!(
+            resolver.verified_calls.lock().unwrap().is_empty(),
+            "走査は門番つきの resolve_location を通ってはならない: {:?}",
+            resolver.verified_calls.lock().unwrap()
+        );
+        let unverified = resolver.unverified_calls.lock().unwrap();
+        assert!(
+            !unverified.iter().any(|k| k == SYNTHETIC),
+            "合成ビューのキーは解決しない: {unverified:?}"
+        );
+        assert_eq!(
+            unverified.len(),
+            5,
+            "実体を持つ 5 キーはそれぞれ 1 回だけ解決する"
         );
     }
 }
