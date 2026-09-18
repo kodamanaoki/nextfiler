@@ -47,7 +47,7 @@
 use crate::application::tag_manager::TagManager;
 use crate::domain::error::AppError;
 use crate::domain::file_system::{FileItem, FileSystem, FileType, ListingSink, RelativeLocation};
-use crate::domain::fs_resolver::LocationFileSystemResolver;
+use crate::domain::fs_resolver::{LocationFileSystemResolver, ScopedLocationResolver};
 use crate::domain::tag::{TagId, TagStore};
 use crate::domain::virtual_path::{TAG_URL_PREFIX, VirtualPath, is_pseudo_root_path};
 use std::path::{Path, PathBuf};
@@ -318,12 +318,20 @@ impl TagAggregateFileSystem {
     /// 実体の有無を答えるのは `get_item` の 1 回だけ。解決は門番なしの
     /// `resolve_location_unverified`（#2142）——`resolve_location` の `try_exists` 門番を通すと
     /// `archive://` のキーは項目 1 件につき書庫を 2 回読む。
-    fn item_for_key(&self, key: &str) -> Option<FileItem> {
+    ///
+    /// 解決は `ScopedLocationResolver` 経由（#2146）。1 回の列挙の中では同じ書庫
+    /// （`archive_path`）のキーが書庫 FS を共有する——共有しないと同じ書庫の項目が N 件あれば
+    /// 書庫 FS を N 回作り、ネスト書庫では項目ごとに内側を一時ファイルへ書き出す。
+    fn item_for_key(
+        &self,
+        resolver: &mut ScopedLocationResolver<'_>,
+        key: &str,
+    ) -> Option<FileItem> {
         let vpath = VirtualPath::from_string(key);
         if matches!(vpath, VirtualPath::TagQuery { .. }) {
             return None;
         }
-        let fs = self.resolver.resolve_location_unverified(&vpath).ok()?;
+        let fs = resolver.resolve_unverified(&vpath).ok()?;
         let resolved = fs.get_item(&vpath.fs_boundary_path()).ok()?;
 
         // 行が持つパスは**付与キーそのもの**にする（`pinned://` と同じ規約）。ローカルは実体の
@@ -373,11 +381,12 @@ impl FileSystem for TagAggregateFileSystem {
                 .and_then(|(fs, target)| fs.list_directory(&target, sink, cancel));
         }
         let mut batch: Vec<FileItem> = Vec::with_capacity(BATCH_SIZE);
+        let mut scope = ScopedLocationResolver::new(self.resolver.as_ref());
         for key in self.store.items_with(&self.tag) {
             if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                 return Ok(());
             }
-            let Some(item) = self.item_for_key(&key) else {
+            let Some(item) = self.item_for_key(&mut scope, &key) else {
                 continue;
             };
             batch.push(item);
@@ -587,6 +596,10 @@ mod tests {
     #[derive(Default)]
     struct StubResolver {
         by_prefix: Vec<(String, Arc<dyn FileSystem>)>,
+        /// `resolve_location_unverified` に来たロケーションの正規 URL（#2146）。
+        /// `ScopedLocationResolver` が同じ書庫を共有していれば、その書庫のキーが何件あっても
+        /// ここには 1 件しか積まれない。
+        resolved: Mutex<Vec<String>>,
     }
 
     impl StubResolver {
@@ -612,6 +625,7 @@ mod tests {
             location: &VirtualPath,
         ) -> Result<Arc<dyn FileSystem>, AppError> {
             let url = location.to_canonical_url();
+            self.resolved.lock().unwrap().push(url.clone());
             match self
                 .by_prefix
                 .iter()
@@ -824,6 +838,44 @@ mod tests {
             fetched,
             vec![r"dir\alive.txt".to_string(), r"dir\deleted.txt".to_string()],
             "無いキーも get_item で 1 回だけ確かめ、失敗で落とす"
+        );
+    }
+
+    /// **同じ書庫を指すキーは 1 回の列挙で書庫 FS を 1 回しか解決しない**（#2146）。
+    ///
+    /// `item_for_key` が `ScopedLocationResolver` を通さず `self.resolver` を直接引く変異に
+    /// 戻すと、`resolved` に 3 件（項目ごと）積まれて落ちる。実体の取得（`get_item`）は
+    /// 共有の対象外なので項目ごとに 1 回のまま。
+    #[test]
+    fn listing_resolves_each_archive_once() {
+        let archive = StubFs::new(&[
+            ("a.txt", FileType::File, 1),
+            ("b.txt", FileType::File, 2),
+            ("c.txt", FileType::File, 3),
+        ]);
+        let keys: Vec<String> = ["a.txt", "b.txt", "c.txt"]
+            .iter()
+            .map(|name| {
+                VirtualPath::from_archive(PathBuf::from(r"C:\x\a.zip"), PathBuf::from(name))
+                    .to_canonical_url()
+            })
+            .collect();
+        let (store, tag) = store_with(&keys.iter().map(String::as_str).collect::<Vec<_>>());
+        let resolver = Arc::new(StubResolver::default().with("archive://", archive.clone()));
+        let fs = TagAggregateFileSystem::new(store, tag.clone(), resolver.clone());
+
+        let items = collect_directory(&fs, Path::new(&format!("tag://{tag}"))).unwrap();
+
+        assert_eq!(names(&items), vec!["a.txt", "b.txt", "c.txt"]);
+        assert_eq!(
+            resolver.resolved.lock().unwrap().len(),
+            1,
+            "同じ書庫の 3 キーは 1 回しか解決しない"
+        );
+        assert_eq!(
+            archive.fetched().len(),
+            3,
+            "get_item は共有の対象外で項目ごとに 1 回"
         );
     }
 

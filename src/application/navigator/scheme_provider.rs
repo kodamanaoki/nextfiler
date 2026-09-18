@@ -1759,6 +1759,93 @@ mod tests {
         assert!(matches!(err, AppError::PathNotFound(_)), "{err:?}");
     }
 
+    /// 同じ書庫を指す付与キーが N 件あっても書庫 FS は 1 回しか作らない（#2146）。
+    /// 共有前は 4 回だった。
+    ///
+    /// `TagAggregateFileSystem` が `ScopedLocationResolver` を通さず `resolver` を直接引く
+    /// 変異に戻すと、`a.zip` だけで 3 回（`x.txt` / `y.txt` / `z.txt` それぞれ）になる。
+    #[test]
+    fn tag_listing_creates_one_archive_fs_per_archive() {
+        use crate::application::tag_manager::TagManager;
+        use crate::domain::file_system::collect_directory;
+        use crate::domain::tag::{TagColor, TagStore};
+        use crate::infrastructure::tag_aggregate_filesystem::TagAggregateFileSystem;
+
+        let (provider, factory) = setup(&[]);
+        let resolver: Arc<dyn LocationFileSystemResolver> = Arc::new(SchemeLocationResolver {
+            providers: vec![Arc::new(provider)],
+        });
+        let store = Arc::new(TagManager::new());
+        let tag = store.create("作業中", TagColor::Red).id;
+        for name in ["x.txt", "y.txt", "z.txt"] {
+            let key = VirtualPath::from_archive(PathBuf::from(r"C:\x\a.zip"), PathBuf::from(name))
+                .to_canonical_url();
+            store.assign(&key, &tag);
+        }
+        let b_key = VirtualPath::from_archive(PathBuf::from(r"C:\x\b.zip"), PathBuf::from("w.txt"))
+            .to_canonical_url();
+        store.assign(&b_key, &tag);
+
+        let fs = TagAggregateFileSystem::new(store, tag.clone(), resolver);
+        // 実体の取得（get_item）が失敗して行が 0 件でもよい——ここで測るのは生成回数。
+        let _ = collect_directory(&fs, Path::new(&format!("tag://{tag}")));
+
+        let created = factory.created.lock().unwrap();
+        let created_paths: Vec<&PathBuf> = created.iter().map(|(p, _, _)| p).collect();
+        assert_eq!(
+            created.len(),
+            2,
+            "a.zip と b.zip でそれぞれ 1 回のはず: {created_paths:?}"
+        );
+        assert!(
+            created_paths.contains(&&PathBuf::from(r"C:\x\a.zip")),
+            "{created_paths:?}"
+        );
+        assert!(
+            created_paths.contains(&&PathBuf::from(r"C:\x\b.zip")),
+            "{created_paths:?}"
+        );
+    }
+
+    /// ネストした書庫を指す付与キーが複数あっても、書庫 FS（親・内側それぞれ）は 1 回しか
+    /// 作らない（#2146）。共有しないと項目ごとに親を開いて内側を一時ファイルへ書き出すため
+    /// 4 回（`x.txt` / `y.txt` それぞれで outer + inner）になっていた。
+    #[test]
+    fn tag_sweep_creates_one_archive_fs_per_nested_archive() {
+        let (provider, factory) = setup_one_level(vec![b'a'; 8]);
+        let resolver: Arc<dyn LocationFileSystemResolver> = Arc::new(SchemeLocationResolver {
+            providers: vec![Arc::new(provider)],
+        });
+        let keys: Vec<String> = ["x.txt", "y.txt"]
+            .iter()
+            .map(|name| {
+                VirtualPath::Archive {
+                    archive_path: Box::new(nested_zip_path()),
+                    internal_path: PathBuf::from(name),
+                }
+                .to_canonical_url()
+            })
+            .collect();
+
+        let _ = crate::presentation::windows::window_state::tag_controller::collect_missing_keys(
+            keys,
+            resolver.as_ref(),
+        );
+
+        let created = factory.created.lock().unwrap();
+        assert_eq!(
+            created.len(),
+            2,
+            "outer.zip 1 回・内側 1 回のはず: {:?}",
+            created.iter().map(|(p, _, _)| p).collect::<Vec<_>>()
+        );
+        let outer_count = created
+            .iter()
+            .filter(|(p, _, _)| p == &PathBuf::from("outer.zip"))
+            .count();
+        assert_eq!(outer_count, 1, "outer.zip は 1 回だけ作られるはず");
+    }
+
     /// ネストした暗号化書庫へ鍵が届くか（#1972）。
     ///
     /// **本物の材料と本物の provider・本物の生成器で通す。** モックの生成器へ「同一性が渡って
