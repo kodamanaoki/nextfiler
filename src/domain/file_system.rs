@@ -766,8 +766,11 @@ pub trait FileSystem: Send + Sync {
     ///
     /// [`exists`](Self::exists) はこの `Err` を `false` へ畳んだ互換形。「無い」を根拠に
     /// 後戻りできない動作（表示中フォルダーの消滅判定・タグの掃除）をする側はこちらを使い、
-    /// `Err` を「分からない」＝在る側に倒す。既定はどの FS も `exists` の結果を `Ok` で包む
-    /// （失敗の型を持つ FS だけが上書きする）。
+    /// `Err` を「分からない」＝在る側に倒す。既定は `exists` の結果を `Ok` で包むだけで、
+    /// 上書きしているのは失敗を `Err` で答えられる FS——書庫（provider の
+    /// `exists` が `Result`、#2127）・ローカル（`GetFileAttributesW` の 3 値振り分け、#2140）——と、
+    /// 委譲先の答えをそのまま通す横断ラッパー（`search://` / `tag://`）。クラウド・接続型 FS は
+    /// 既定のままで、読み口の失敗は `false` に畳まれている。
     fn try_exists(&self, path: &Path) -> Result<bool, AppError> {
         Ok(self.exists(path))
     }
