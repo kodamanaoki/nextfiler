@@ -72,7 +72,7 @@ NextFiler に**新しい種類のファイルシステム**（クラウド・接
 | メソッド | 役割 | 最低限の実装 |
 |----------|------|--------------|
 | `list_directory(path, sink, cancel)` | ディレクトリ列挙 | 得られた項目を `sink.push_batch()` へ 1 回以上のバッチで渡す。`cancel` がセットされたら `Err(AppError::OperationCancelled)` を返してよい。 |
-| `exists(path)` | 存在判定 | 真偽を返す（`get_item` の成否で代用可）。 |
+| `exists(path)` | 存在判定 | 真偽を返す（`get_item` の成否で代用可）。**失敗の型を持つ FS（通信・認証を伴う）は `try_exists` も上書きし**、`get_item` / `stat` の `Result` を `exists_from_lookup` に通して `PathNotFound` だけ `Ok(false)`、他は `Err` にする（`exists` はその `unwrap_or(false)`、#2139）。既定の `try_exists` は `exists` を `Ok` で包むので、失敗が「確かに無い」に化けてタグ掃除の恒久削除の根拠になる。 |
 | `list_drives()` | ドライブ一覧 | 概念が無ければ `Ok(vec![])`。 |
 | `get_item(path)` | 単一項目のメタデータ | `FileItem`（name/path/file_type/size/last_modified/attributes）を返す。 |
 

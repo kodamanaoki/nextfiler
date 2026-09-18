@@ -675,6 +675,26 @@ fn try_exists_is_false_on_409_not_found() {
     assert!(!fs.try_exists(&home_url("missing.txt")).unwrap());
 }
 
+/// 409 でも `path/not_found` 以外（閲覧制限のある実在ファイル等）は「無い」ではない（#2139）。
+/// ステータスだけで畳むと `Ok(false)` になり、タグ掃除がそのキーを恒久削除する。
+#[test]
+fn try_exists_keeps_a_409_that_is_not_path_not_found_as_an_error() {
+    let mut server = Server::new();
+    let _m = server
+        .mock("POST", "/files/get_metadata")
+        .match_body(Matcher::Json(serde_json::json!({ "path": "/locked.txt" })))
+        .with_status(409)
+        .with_body(r#"{"error_summary":"path/restricted_content/..","error":{".tag":"path","path":{".tag":"restricted_content"}}}"#)
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    let result = fs.try_exists(&home_url("locked.txt"));
+    assert!(
+        matches!(&result, Err(AppError::DropboxError(msg)) if msg.contains("restricted_content")),
+        "{result:?}"
+    );
+}
+
 #[test]
 fn try_exists_propagates_a_500_and_exists_folds_it() {
     let mut server = Server::new();

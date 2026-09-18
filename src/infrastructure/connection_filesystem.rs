@@ -554,6 +554,31 @@ mod tests {
         assert!(!fs.exists(Path::new("/a.txt")));
     }
 
+    /// #2139 の変種: 生きていたセッションが落ち、プールの 1 回だけの再接続も拒否される枝
+    /// （`with_session_read` の 2 周目の `checkout` 失敗）。最初から接続できない枝とは
+    /// 通る場所が違うので別に固定する。
+    #[test]
+    fn test_try_exists_propagates_a_disconnect_that_does_not_recover() {
+        let remote = MockRemote::with_dirs(&["/"]);
+        remote.put_file("/a.txt", b"hello");
+        let fs = fs_with(remote.clone());
+        // 接続を確立してからそのセッションを殺し、再接続も拒否する。
+        fs.pool()
+            .with_session_read(|s| {
+                remote.kill_session(s);
+                Ok(())
+            })
+            .unwrap();
+        remote.refuse_connections();
+
+        let result = fs.try_exists(Path::new("/a.txt"));
+        assert!(
+            matches!(&result, Err(AppError::Io(e)) if e.kind() == std::io::ErrorKind::ConnectionRefused),
+            "再接続の失敗も理由ごと上げる: {result:?}"
+        );
+        assert!(!fs.exists(Path::new("/a.txt")));
+    }
+
     #[test]
     fn test_open_read_streams_bytes() {
         let remote = MockRemote::with_dirs(&["/"]);
