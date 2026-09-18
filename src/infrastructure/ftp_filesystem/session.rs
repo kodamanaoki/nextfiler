@@ -243,8 +243,8 @@ fn map_response(resp: Response) -> AppError {
     let body = String::from_utf8_lossy(&resp.body).trim().to_string();
     match resp.status {
         // 550 は「存在しない」以外に権限不足・MKD の『既に存在』もカバーする。単一コードでは
-        // 判別できないため、サーバーの応答文（英語慣用句）から推定して振り分ける。判別できなければ
-        // 最頻の「存在しない」に倒す。
+        // 判別できないため、サーバーの応答文（英語慣用句）から推定して振り分ける。判別できない
+        // ものは「存在しない」に倒さず `Io` のまま（#2139）。
         Status::FileUnavailable => classify_550(body),
         // 530: 未ログイン（認証失敗）。
         Status::NotLoggedIn => AppError::AuthenticationError(body.into()),
@@ -254,23 +254,40 @@ fn map_response(resp: Response) -> AppError {
     }
 }
 
-/// 550 応答の本文から [`AppError`] 種別を推定する。応答文はサーバー依存だが、権限不足・既存の
-/// 慣用句は概ね共通のため、それらを拾って残りを [`AppError::PathNotFound`] にフォールバックする。
+/// 550 応答の本文から [`AppError`] 種別を推定する。応答文はサーバー依存だが、権限不足・既存・
+/// 不在の慣用句は概ね共通のため、それらを拾う。**どれにも一致しない 550 は
+/// [`AppError::Io`] のまま**（#2139）。
+///
+/// かつては残りを [`AppError::PathNotFound`] にフォールバックしていたが、`PathNotFound` は
+/// `try_exists` が `Ok(false)`＝「確かに無い」に写す唯一の種別になり、タグ掃除の恒久削除の
+/// 根拠になる。非英語の応答文を返すサーバーの権限拒否まで「無い」に倒すと、実在する
+/// `ftp://` のキーが掃除される。判別できないものは「分からない」として残す側に倒す。
 ///
 /// **ベストエフォート**。部分文字列判定のため、ファイル名由来の誤分類（例:
-/// `nonexistent.dat not found` が `exist` に一致）は起こり得るが、影響はエラー種別（表示メッセージ）
-/// のみで挙動は変わらない。厳密化するなら操作文脈（MKD か DELE か等）を渡して分類する。
+/// `nonexistent.dat not found` が `exist` に一致）は起こり得る。厳密化するなら操作文脈
+/// （MKD か DELE か等）を渡して分類する。
 fn classify_550(body: String) -> AppError {
     let lower = body.to_ascii_lowercase();
     if lower.contains("permission") || lower.contains("denied") || lower.contains("not allowed") {
         AppError::PermissionDenied(body)
-    } else if lower.contains("exist") && !lower.contains("no such") && !lower.contains("not exist")
-    {
-        // 「already exists」「directory exists」等（MKD の重複）。「does not exist」等は除外する。
+    } else if is_not_found_idiom(&lower) {
+        AppError::PathNotFound(body)
+    } else if lower.contains("exist") {
+        // 「already exists」「directory exists」等（MKD の重複）。「does not exist」等は
+        // 上の不在の慣用句で先に拾っている。
         AppError::AlreadyExists(body)
     } else {
-        AppError::PathNotFound(body)
+        AppError::Io(std::io::Error::other(format!("FTP error (550): {body}")))
     }
+}
+
+/// 550 の本文が「無い」を言っているか（英語慣用句）。
+fn is_not_found_idiom(lower: &str) -> bool {
+    lower.contains("no such")
+        || lower.contains("not exist")
+        || lower.contains("not found")
+        || lower.contains("cannot find")
+        || lower.contains("can't find")
 }
 
 #[cfg(test)]
@@ -306,14 +323,33 @@ mod tests {
     #[test]
     fn test_classify_550_not_exist_is_path_not_found() {
         // 「does not exist」「no such file」は AlreadyExists ではなく PathNotFound。
-        assert!(matches!(
-            classify_550("File does not exist".to_string()),
-            AppError::PathNotFound(_)
-        ));
-        assert!(matches!(
-            classify_550("550 No such file or directory".to_string()),
-            AppError::PathNotFound(_)
-        ));
+        for body in [
+            "File does not exist",
+            "550 No such file or directory",
+            "550 /pub/x.txt: Not found",
+            "550 The system cannot find the file specified.",
+        ] {
+            assert!(
+                matches!(classify_550(body.to_string()), AppError::PathNotFound(_)),
+                "{body}"
+            );
+        }
+    }
+
+    /// 不在・権限・既存のどの慣用句にも一致しない 550 は `PathNotFound` に倒さない（#2139）。
+    /// 倒すと `try_exists` が `Ok(false)`＝「確かに無い」に写し、非英語サーバーの権限拒否で
+    /// 実在する `ftp://` のキーがタグ掃除に数えられる。
+    #[test]
+    fn test_classify_550_ambiguous_is_not_path_not_found() {
+        for body in [
+            "550 Zugriff verweigert.",
+            "550 操作に失敗しました。",
+            "550 Requested action not taken.",
+            "",
+        ] {
+            let err = classify_550(body.to_string());
+            assert!(matches!(err, AppError::Io(_)), "{body:?} → {err:?}");
+        }
     }
 
     #[test]

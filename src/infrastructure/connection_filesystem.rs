@@ -105,9 +105,10 @@ impl<P: ConnectionProvider> FileSystem for ConnectionFileSystem<P> {
         self.try_exists(path).unwrap_or(false)
     }
 
-    /// `stat` の失敗を「無い」に畳まない（#2139）。`NoSuchFile` / 550 は provider が
-    /// `PathNotFound` に写しているのでそれだけ `Ok(false)`。接続拒否・切断（再接続 1 回でも
-    /// 回復せず）・権限は `Err` のまま上げ、タグ掃除が瞬断で「実体なし」に数えないようにする。
+    /// `stat` の失敗を「無い」に畳まない（#2139）。SFTP の `NoSuchFile` と、FTP の 550 のうち
+    /// 不在の慣用句に一致したものだけを provider が `PathNotFound` に写しているのでそれだけ
+    /// `Ok(false)`。接続拒否・切断（再接続 1 回でも回復せず）・権限・判別できない 550 は
+    /// `Err` のまま上げ、タグ掃除が瞬断で「実体なし」に数えないようにする。
     fn try_exists(&self, path: &Path) -> Result<bool, AppError> {
         exists_from_lookup(
             self.pool
