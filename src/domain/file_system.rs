@@ -711,6 +711,23 @@ pub fn is_same_filesystem(a: &dyn FileSystem, b: &dyn FileSystem) -> bool {
     )
 }
 
+/// 項目の照会（`stat` / `HEAD` / `get_metadata`）の結果を [`FileSystem::try_exists`] の形へ
+/// 畳む（#2139）。
+///
+/// 「確かに無い」と言えるのは [`AppError::PathNotFound`] だけ——404 / `NoSuchKey` /
+/// `NoSuchFile` を各 FS がそこへ写している。それ以外の `Err`（通信断・認証切れ・権限・
+/// サーバー障害）は「分からない」なので理由ごと上げる。ここで `is_ok()` に畳むと、掃除
+/// （`is_confirmed_missing`）が瞬断の瞬間に `sftp://` 等のキーを「実体なし」に数える。
+/// 振り分けの規則は表示中フォルダーの消滅判定（`presence_from_app_error`、#1310）と同じで、
+/// 包み（[`AppError::Unresolved`]）は [`AppError::root_cause`] で剥がしてから見る。
+pub fn exists_from_lookup<T>(lookup: Result<T, AppError>) -> Result<bool, AppError> {
+    match lookup {
+        Ok(_) => Ok(true),
+        Err(e) if matches!(e.root_cause(), AppError::PathNotFound(_)) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 /// [`FileSystem::resource_key`] を委譲ラッパー越しに解決する（#1475）。
 ///
 /// 委譲ラッパー（[`FileSystem::delegation_base`]）は [`identity_base`] で剥がしてから引く
@@ -768,9 +785,10 @@ pub trait FileSystem: Send + Sync {
     /// 後戻りできない動作（表示中フォルダーの消滅判定・タグの掃除）をする側はこちらを使い、
     /// `Err` を「分からない」＝在る側に倒す。既定は `exists` の結果を `Ok` で包むだけで、
     /// 上書きしているのは失敗を `Err` で答えられる FS——書庫（provider の
-    /// `exists` が `Result`、#2127）・ローカル（`GetFileAttributesW` の 3 値振り分け、#2140）——と、
-    /// 委譲先の答えをそのまま通す横断ラッパー（`search://` / `tag://`）。クラウド・接続型 FS は
-    /// 既定のままで、読み口の失敗は `false` に畳まれている。
+    /// `exists` が `Result`、#2127）・ローカル（`GetFileAttributesW` の 3 値振り分け、#2140）・
+    /// 接続型 / REST / Graph / S3 / WebDAV（`stat` / `HEAD` の `Result` を
+    /// [`exists_from_lookup`] に通す、#2139）——と、委譲先の答えをそのまま通す横断ラッパー
+    /// （`search://` / `tag://`）。
     fn try_exists(&self, path: &Path) -> Result<bool, AppError> {
         Ok(self.exists(path))
     }
@@ -2625,6 +2643,41 @@ pub trait CompressibleFileSystem: Send + Sync {
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    // ---- exists_from_lookup（#2139）----
+
+    /// `false` に畳んでよいのは `PathNotFound` だけ。通信断・認証切れを `Ok(false)` にすると
+    /// タグ掃除が瞬断で「実体なし」に数える（#2127 / #2140 と同型）。
+    #[test]
+    fn exists_from_lookup_folds_only_path_not_found_to_false() {
+        assert!(exists_from_lookup(Ok(())).unwrap());
+        assert!(
+            !exists_from_lookup::<()>(Err(AppError::PathNotFound("sftp://h/x".into()))).unwrap()
+        );
+        // 包みは剥がして見る（タブ経由で掴んだ FS の失敗は `Unresolved` で届く）。
+        assert!(
+            !exists_from_lookup::<()>(Err(AppError::Unresolved(Arc::new(AppError::PathNotFound(
+                "sftp://h/x".into()
+            )))))
+            .unwrap()
+        );
+        let unknown = [
+            AppError::Io(std::io::Error::new(
+                std::io::ErrorKind::ConnectionRefused,
+                "refused",
+            )),
+            AppError::Unauthorized,
+            AppError::PermissionDenied("sftp://h/x".into()),
+            AppError::DropboxError("HTTP 500".into()),
+        ];
+        for e in unknown {
+            let kind = format!("{e:?}");
+            assert!(
+                exists_from_lookup::<()>(Err(e)).is_err(),
+                "{kind} は「分からない」なので Err のまま"
+            );
+        }
+    }
 
     // ---- create_dir の関門（#1871）----
 

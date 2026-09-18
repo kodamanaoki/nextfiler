@@ -29,6 +29,8 @@ enum Entry {
 #[derive(Clone)]
 pub struct MockRemote {
     connects: Arc<AtomicUsize>,
+    /// 立っていると `connect` が接続拒否（`ConnectionRefused`）で失敗する（#2139）。
+    refuse_connections: Arc<AtomicBool>,
     tree: Arc<Mutex<BTreeMap<String, Entry>>>,
 }
 
@@ -79,8 +81,15 @@ impl MockRemote {
         }
         Self {
             connects: Arc::new(AtomicUsize::new(0)),
+            refuse_connections: Arc::new(AtomicBool::new(false)),
             tree: Arc::new(Mutex::new(tree)),
         }
+    }
+
+    /// 以後の `connect` を接続拒否で失敗させる（サーバー停止・瞬断の代役、#2139）。
+    /// `kill_session` と違い再接続でも回復しないので、「読み口の失敗」を FS の外から作れる。
+    pub fn refuse_connections(&self) {
+        self.refuse_connections.store(true, Ordering::SeqCst);
     }
 
     /// 接続確立回数のカウンタ（テストが `.load()` で観測する）。
@@ -179,6 +188,12 @@ impl ConnectionProvider for MockConnectionProvider {
         _credential: Option<&Credential>,
         _timeout: Duration,
     ) -> Result<Self::Session, AppError> {
+        if self.remote.refuse_connections.load(Ordering::SeqCst) {
+            return Err(AppError::Io(io::Error::new(
+                ErrorKind::ConnectionRefused,
+                "mock connection refused",
+            )));
+        }
         self.remote.connects.fetch_add(1, Ordering::SeqCst);
         Ok(MockSession {
             alive: Arc::new(AtomicBool::new(true)),
