@@ -1420,24 +1420,6 @@ mod tests {
             }
         }
 
-        /// 常に同じ FS を返すだけのファクトリ。
-        struct FixedFactory(Arc<dyn FileSystem>);
-
-        impl ArchiveFileSystemFactory for FixedFactory {
-            fn create(
-                &self,
-                _: PathBuf,
-                _: Arc<dyn ArchiveProvider>,
-                _: Vec<tempfile::TempDir>,
-                _: Option<crate::domain::archive_identity::ArchiveIdentity>,
-            ) -> Arc<dyn FileSystem> {
-                self.0.clone()
-            }
-            fn clone_box(&self) -> Box<dyn ArchiveFileSystemFactory> {
-                Box::new(FixedFactory(self.0.clone()))
-            }
-        }
-
         let provider = ArchiveSchemeProvider {
             providers: vec![Arc::new(ZipOnlyProvider)],
             archive_fs_factory: Box::new(FixedFactory(Arc::new(TooLargeFs))),
@@ -1501,11 +1483,6 @@ mod tests {
         assert!(path.starts_with(dir.path()));
     }
 
-    /// ネストした暗号化書庫へ鍵が届くか（#1972）。
-    ///
-    /// **本物の材料と本物の provider・本物の生成器で通す。** モックの生成器へ「同一性が渡って
-    /// いるか」だけを問うと、渡した先が実際にその値で鍵を引き当てるかは 1 つも試していない
-    /// ——別名を張る側も引く側も差し替えずに、`resolve` から一覧までを 1 本で通す。
     /// 存在確認の答えを固定した最小 FS（`resolve` の分岐を突く用）。
     struct ProbeFs(fn() -> Result<bool, AppError>);
 
@@ -1532,7 +1509,7 @@ mod tests {
         }
     }
 
-    /// どの書庫にも同じ FS を返すファクトリ。
+    /// どの書庫にも同じ FS を返すだけのファクトリ（`resolve` の分岐と、上限超過の経路が共用）。
     #[derive(Clone)]
     struct FixedFactory(Arc<dyn FileSystem>);
 
@@ -1590,6 +1567,11 @@ mod tests {
         resolve_sub_with(|| Ok(true)).expect("在るのに解決できない");
     }
 
+    /// ネストした暗号化書庫へ鍵が届くか（#1972）。
+    ///
+    /// **本物の材料と本物の provider・本物の生成器で通す。** モックの生成器へ「同一性が渡って
+    /// いるか」だけを問うと、渡した先が実際にその値で鍵を引き当てるかは 1 つも試していない
+    /// ——別名を張る側も引く側も差し替えずに、`resolve` から一覧までを 1 本で通す。
     mod nested_password {
         use super::*;
         use crate::application::archive_password::ArchivePassword;

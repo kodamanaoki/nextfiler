@@ -872,10 +872,13 @@ enum TagBlocked {
 
 /// 掃除の対象にしてよい＝**FS が「確かに無い」と答えた**キーか（#2127）。
 ///
-/// `Err`（読み口の失敗・鍵が要る・取り消し）は「分からない」であって「無い」ではない。
-/// 掃除は取り返しが効かないので、表示中フォルダーの消滅判定（#1310 の `PathPresence`）と
-/// 同じく在る側に倒す。`bool` の `exists` を使うと、書庫の中の項目に付けたタグが NAS の
-/// 瞬断で「実体なし」に数えられる。
+/// `Err`（読み口の失敗・鍵が要る）は「分からない」であって「無い」ではない。掃除は取り返しが
+/// 効かないので、表示中フォルダーの消滅判定（#1310 の `PathPresence`）と同じく在る側に倒す。
+///
+/// 書庫の中の項目に付けたタグは、UI スレッドの `resolve_fs`（`ArchiveSchemeProvider::resolve`
+/// が `try_exists` を 1 回引く）を通った後、**背景スレッドでもう一度書庫を開いて確かめる**。
+/// この 2 回目が NAS の瞬断に当たると、`bool` の `exists` では「実体なし」に数えられていた
+/// （1 回目の失敗は `resolve` の `Err` → `continue` で除外されるが、2 回目は除外の外）。
 pub(crate) fn is_confirmed_missing(fs: &dyn crate::domain::FileSystem, path: &Path) -> bool {
     matches!(fs.try_exists(path), Ok(false))
 }
