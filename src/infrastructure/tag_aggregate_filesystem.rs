@@ -289,13 +289,19 @@ impl TagAggregateFileSystem {
     /// `tag://…` は**ここへ来てはならない**。来たら（手編集された `tags.toml` に集約 URL が
     /// 書かれていた等）明示エラーで止める——素通しすると解決が自分へ戻り、
     /// `collect_directory` が無限再帰する。
+    ///
+    /// 解決は実在の門番を持たない `resolve_location_unverified`（#2142）。`resolve_location`
+    /// は書庫・シェルで「そのパスが在るか」を先に確かめるので、委譲先のメソッド（`get_item` /
+    /// `try_exists` / `open_read`…）と合わせて同じ書庫を 2 回読んでいた。実在の答えは委譲先の
+    /// 各メソッドが出す——無いパスの `try_exists` は門番の `Err(PathNotFound)` ではなく
+    /// `Ok(false)` になる（`try_exists` 本来の契約）。
     fn delegate(&self, path: &Path) -> Result<(Arc<dyn FileSystem>, PathBuf), AppError> {
         let raw = path.to_string_lossy();
         let vpath = VirtualPath::from_string(&raw);
         if matches!(vpath, VirtualPath::TagQuery { .. }) {
             return Err(AppError::PathNotFound(raw.to_string()));
         }
-        let fs = self.resolver.resolve_location(&vpath)?;
+        let fs = self.resolver.resolve_location_unverified(&vpath)?;
         Ok((fs, vpath.fs_boundary_path()))
     }
 
@@ -308,12 +314,16 @@ impl TagAggregateFileSystem {
     ///   一覧全体をエラーにすると、ローカルのタグまで見えなくなる。
     /// - 実体が無い（`get_item` が失敗）… 移動・削除された項目。`tags.toml` からの掃除は
     ///   移動追従（#1319）の担当で、列挙は現状を見せるだけにする。
+    ///
+    /// 実体の有無を答えるのは `get_item` の 1 回だけ。解決は門番なしの
+    /// `resolve_location_unverified`（#2142）——`resolve_location` の `try_exists` 門番を通すと
+    /// `archive://` のキーは項目 1 件につき書庫を 2 回読む。
     fn item_for_key(&self, key: &str) -> Option<FileItem> {
         let vpath = VirtualPath::from_string(key);
         if matches!(vpath, VirtualPath::TagQuery { .. }) {
             return None;
         }
-        let fs = self.resolver.resolve_location(&vpath).ok()?;
+        let fs = self.resolver.resolve_location_unverified(&vpath).ok()?;
         let resolved = fs.get_item(&vpath.fs_boundary_path()).ok()?;
 
         // 行が持つパスは**付与キーそのもの**にする（`pinned://` と同じ規約）。ローカルは実体の
@@ -458,6 +468,11 @@ mod tests {
         /// パス → 細分種別（#1873）。既定は空＝どの項目も持たない。
         subkinds: HashMap<String, ItemSubkind>,
         listed: Mutex<Vec<String>>,
+        /// `try_exists` に来たパス（#2142）。集約側が実在の門番を再実装していないこと
+        /// （列挙中に 1 度も呼ばれない）を確かめる。
+        probed: Mutex<Vec<String>>,
+        /// `get_item` に来たパス（#2142）。項目 1 件につき 1 回だけであることを確かめる。
+        fetched: Mutex<Vec<String>>,
         /// `true` なら `try_exists` は読み口の失敗として `Err` を返す
         /// （#2127 の委譲テスト用。既定は無効）。
         fail_exists: bool,
@@ -472,6 +487,8 @@ mod tests {
                     .collect(),
                 subkinds: HashMap::new(),
                 listed: Mutex::new(Vec::new()),
+                probed: Mutex::new(Vec::new()),
+                fetched: Mutex::new(Vec::new()),
                 fail_exists: false,
             })
         }
@@ -482,6 +499,8 @@ mod tests {
                 items: HashMap::from([(path.to_string(), (FileType::File, 0))]),
                 subkinds: HashMap::from([(path.to_string(), subkind)]),
                 listed: Mutex::new(Vec::new()),
+                probed: Mutex::new(Vec::new()),
+                fetched: Mutex::new(Vec::new()),
                 fail_exists: false,
             })
         }
@@ -492,12 +511,22 @@ mod tests {
                 items: HashMap::new(),
                 subkinds: HashMap::new(),
                 listed: Mutex::new(Vec::new()),
+                probed: Mutex::new(Vec::new()),
+                fetched: Mutex::new(Vec::new()),
                 fail_exists: true,
             })
         }
 
         fn listed(&self) -> Vec<String> {
             self.listed.lock().unwrap().clone()
+        }
+
+        fn probed(&self) -> Vec<String> {
+            self.probed.lock().unwrap().clone()
+        }
+
+        fn fetched(&self) -> Vec<String> {
+            self.fetched.lock().unwrap().clone()
         }
     }
 
@@ -520,6 +549,10 @@ mod tests {
         }
 
         fn try_exists(&self, path: &Path) -> Result<bool, AppError> {
+            self.probed
+                .lock()
+                .unwrap()
+                .push(path.to_string_lossy().to_string());
             if self.fail_exists {
                 return Err(AppError::Io(std::io::Error::from_raw_os_error(59)));
             }
@@ -532,6 +565,7 @@ mod tests {
 
         fn get_item(&self, path: &Path) -> Result<FileItem, AppError> {
             let key = path.to_string_lossy().to_string();
+            self.fetched.lock().unwrap().push(key.clone());
             let Some((file_type, size)) = self.items.get(&key) else {
                 return Err(AppError::PathNotFound(key));
             };
@@ -545,6 +579,11 @@ mod tests {
 
     /// 接頭辞で FS を振り分けるスタブ解決器。**どれにも一致しないロケーションはエラー**で、
     /// 未ログインのクラウド・未設定の接続先に相当する。
+    ///
+    /// 答えるのは `resolve_location_unverified` だけで、`resolve_location` は常に
+    /// `PathNotFound`（#2142）。書庫・シェルの解決は実在の門番を持ち、集約側がそちらを引くと
+    /// 項目ごとに書庫を 2 回読む。門番が弾く形を固定しておくと、集約側の解決口を
+    /// `resolve_location` へ戻す変異で本モジュールの列挙・委譲テストがすべて赤になる。
     #[derive(Default)]
     struct StubResolver {
         by_prefix: Vec<(String, Arc<dyn FileSystem>)>,
@@ -562,6 +601,16 @@ mod tests {
             &self,
             location: &VirtualPath,
         ) -> Result<Arc<dyn FileSystem>, AppError> {
+            Err(AppError::PathNotFound(format!(
+                "existence gate rejected: {}",
+                location.to_canonical_url()
+            )))
+        }
+
+        fn resolve_location_unverified(
+            &self,
+            location: &VirtualPath,
+        ) -> Result<Arc<dyn FileSystem>, AppError> {
             let url = location.to_canonical_url();
             match self
                 .by_prefix
@@ -571,13 +620,6 @@ mod tests {
                 Some((_, fs)) => Ok(fs.clone()),
                 None => Err(AppError::PathNotFound(url)),
             }
-        }
-
-        fn resolve_location_unverified(
-            &self,
-            location: &VirtualPath,
-        ) -> Result<Arc<dyn FileSystem>, AppError> {
-            self.resolve_location(location)
         }
     }
 
@@ -729,6 +771,62 @@ mod tests {
         assert_eq!(names(&items), vec!["alive.txt"]);
     }
 
+    /// 出所 FS の解決は実在の門番を通さない（#2142）。書庫内の実在項目が一覧に出ることに
+    /// 加え、委譲先の `try_exists` は列挙中に **1 度も呼ばれず**、`get_item` は項目 1 件に
+    /// つき **1 回**。解決口を `resolve_location` へ戻す変異（`StubResolver` の門番が弾く）と、
+    /// 集約側で `try_exists` を先に引く変異（門番の再実装）で落ちる。
+    #[test]
+    fn archive_keys_are_resolved_without_the_existence_gate() {
+        let inner = StubFs::new(&[(r"dir\x.txt", FileType::File, 7)]);
+        let (store, tag) = store_with(&[r"archive:///C:/a.zip!/dir/x.txt"]);
+        let fs = TagAggregateFileSystem::new(
+            store,
+            tag.clone(),
+            Arc::new(StubResolver::default().with("archive://", inner.clone())),
+        );
+
+        let items = collect_directory(&fs, Path::new(&format!("tag://{tag}"))).unwrap();
+        assert_eq!(names(&items), vec!["x.txt"]);
+        assert_eq!(items[0].size, 7, "種別・サイズは実体から埋まる");
+        assert!(
+            inner.probed().is_empty(),
+            "列挙は実在の門番を引かない（書庫を 2 回読む）: {:?}",
+            inner.probed()
+        );
+        assert_eq!(
+            inner.fetched(),
+            vec![r"dir\x.txt".to_string()],
+            "実体は get_item の 1 回で引く"
+        );
+    }
+
+    /// 書庫内の実体が消えたキーも `get_item` の失敗で落ちる（#2142）。門番を外しても
+    /// 「実体が無い項目は出ない」は変わらない——`item_for_key` の `.ok()?` を外す変異で落ちる。
+    #[test]
+    fn drops_archive_keys_whose_entry_is_gone() {
+        let inner = StubFs::new(&[(r"dir\alive.txt", FileType::File, 1)]);
+        let (store, tag) = store_with(&[
+            r"archive:///C:/a.zip!/dir/alive.txt",
+            r"archive:///C:/a.zip!/dir/deleted.txt",
+        ]);
+        let fs = TagAggregateFileSystem::new(
+            store,
+            tag.clone(),
+            Arc::new(StubResolver::default().with("archive://", inner.clone())),
+        );
+
+        let items = collect_directory(&fs, Path::new(&format!("tag://{tag}"))).unwrap();
+        assert_eq!(names(&items), vec!["alive.txt"]);
+        // `items_with` の順は付与順を保証しないので並べてから比べる。
+        let mut fetched = inner.fetched();
+        fetched.sort();
+        assert_eq!(
+            fetched,
+            vec![r"dir\alive.txt".to_string(), r"dir\deleted.txt".to_string()],
+            "無いキーも get_item で 1 回だけ確かめ、失敗で落とす"
+        );
+    }
+
     // ─── path 引数のディスパッチ規約 ─────────────────────────────────────────
 
     /// 自ロケーション以外は**その項目自身の FS へ委譲**する。委譲しないと「任意のパスに
@@ -779,6 +877,38 @@ mod tests {
         assert!(
             !fs.exists(Path::new(r"C:\work\dir")),
             "exists は失敗を false に畳むべき"
+        );
+    }
+
+    /// 委譲先に無いパスの `try_exists` は **`Ok(false)`**（#2142）。解決を門番つきの
+    /// `resolve_location` で行うと、書庫内の無いエントリは門番の `Err(PathNotFound)` になり、
+    /// 「確かに無い」と「分からない」の区別（#2127）が呼び出し側に届かない。
+    #[test]
+    fn try_exists_reports_a_missing_delegated_entry_as_false() {
+        let inner = StubFs::new(&[(r"dir\x.txt", FileType::File, 1)]);
+        let (store, tag) = store_with(&[]);
+        let fs = TagAggregateFileSystem::new(
+            store,
+            tag,
+            Arc::new(StubResolver::default().with("archive://", inner.clone())),
+        );
+
+        let result = fs.try_exists(Path::new(r"archive:///C:/a.zip!/dir/missing.txt"));
+        assert!(
+            matches!(result, Ok(false)),
+            "確かに無いエントリは Ok(false) で答えるべき: {result:?}"
+        );
+        assert_eq!(
+            inner.probed(),
+            vec![r"dir\missing.txt".to_string()],
+            "実在の判定は委譲先の try_exists の 1 回"
+        );
+        assert!(
+            matches!(
+                fs.try_exists(Path::new(r"archive:///C:/a.zip!/dir/x.txt")),
+                Ok(true)
+            ),
+            "在るエントリは Ok(true)"
         );
     }
 
