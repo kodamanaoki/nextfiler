@@ -82,6 +82,21 @@ pub(super) trait SchemeProvider: Send + Sync {
         ctx: &ResolveContext,
     ) -> Result<Arc<dyn FileSystem>, AppError>;
 
+    /// `path` の場所の FS を返すが、`path` 自身の実在は確かめない（#2138）。既定は
+    /// [`resolve`](Self::resolve) と同じ——実在の門番を持つ provider（書庫・シェル）だけが
+    /// 上書きする。
+    ///
+    /// 門番を持つ provider は `resolve` を「`resolve_unverified` ＋ 門番」の合成で書くので、
+    /// **その provider がこの上書きを落とすと既定と `resolve` が呼び合って無限再帰する**
+    /// （テストはスタックオーバーフローで落ちる）。合成にした側は必ず上書きすること。
+    fn resolve_unverified(
+        &self,
+        path: &VirtualPath,
+        ctx: &ResolveContext,
+    ) -> Result<Arc<dyn FileSystem>, AppError> {
+        self.resolve(path, ctx)
+    }
+
     /// `path` が指す項目が**実体としてアーカイブファイル**か（#1199）。
     ///
     /// argv / IPC のパスを分解するとき、「この成分の先へアーカイブとして入ってよいか」を
@@ -307,21 +322,48 @@ struct SchemeLocationResolver {
     providers: Vec<Arc<dyn SchemeProvider>>,
 }
 
+impl SchemeLocationResolver {
+    /// [`resolve_location`](LocationFileSystemResolver::resolve_location) /
+    /// [`resolve_location_unverified`](LocationFileSystemResolver::resolve_location_unverified)
+    /// の共通本体。provider を先頭一致で見つけたあと、`verified` で門番付き/無しの解決に
+    /// 分岐する（走査ループは 1 本）。
+    fn resolve_with(
+        &self,
+        location: &VirtualPath,
+        verified: bool,
+    ) -> Result<Arc<dyn FileSystem>, AppError> {
+        let ctx = ResolveContext { current: None };
+        let provider = self
+            .providers
+            .iter()
+            .find(|provider| provider.supports(location))
+            .ok_or_else(|| {
+                AppError::InvalidPath(
+                    format!(
+                        "No scheme provider for location: {}",
+                        location.to_string_lossy()
+                    )
+                    .into(),
+                )
+            })?;
+        if verified {
+            provider.resolve(location, &ctx)
+        } else {
+            provider.resolve_unverified(location, &ctx)
+        }
+    }
+}
+
 impl LocationFileSystemResolver for SchemeLocationResolver {
     fn resolve_location(&self, location: &VirtualPath) -> Result<Arc<dyn FileSystem>, AppError> {
-        let ctx = ResolveContext { current: None };
-        for provider in &self.providers {
-            if provider.supports(location) {
-                return provider.resolve(location, &ctx);
-            }
-        }
-        Err(AppError::InvalidPath(
-            format!(
-                "No scheme provider for location: {}",
-                location.to_string_lossy()
-            )
-            .into(),
-        ))
+        self.resolve_with(location, true)
+    }
+
+    fn resolve_location_unverified(
+        &self,
+        location: &VirtualPath,
+    ) -> Result<Arc<dyn FileSystem>, AppError> {
+        self.resolve_with(location, false)
     }
 }
 
@@ -433,20 +475,35 @@ impl SchemeProvider for ShellSchemeProvider {
     fn resolve(
         &self,
         path: &VirtualPath,
-        _ctx: &ResolveContext,
+        ctx: &ResolveContext,
     ) -> Result<Arc<dyn FileSystem>, AppError> {
+        let fs = self.resolve_unverified(path, ctx)?;
         let VirtualPath::Shell(s) = path else {
             return Err(AppError::InvalidPath(
                 format!("Not a shell path: {}", path.to_string_lossy()).into(),
             ));
         };
         let p = PathBuf::from(s);
-        if !self.shell_fs.exists(&p) {
+        if !fs.exists(&p) {
             return Err(AppError::PathNotFound(format!(
                 "Shell path does not exist: {}",
                 s
             )));
         }
+        Ok(fs)
+    }
+
+    /// 実在の門番を持たない（#2138）。`shell_fs` を返すだけで、`s` が実在するかは見ない。
+    fn resolve_unverified(
+        &self,
+        path: &VirtualPath,
+        _ctx: &ResolveContext,
+    ) -> Result<Arc<dyn FileSystem>, AppError> {
+        let VirtualPath::Shell(_) = path else {
+            return Err(AppError::InvalidPath(
+                format!("Not a shell path: {}", path.to_string_lossy()).into(),
+            ));
+        };
         Ok(self.shell_fs.clone())
     }
 }
@@ -578,27 +635,11 @@ impl SchemeProvider for ArchiveSchemeProvider {
         path: &VirtualPath,
         ctx: &ResolveContext,
     ) -> Result<Arc<dyn FileSystem>, AppError> {
-        let VirtualPath::Archive {
-            archive_path,
-            internal_path,
-        } = path
-        else {
+        let fs = self.resolve_unverified(path, ctx)?;
+        let VirtualPath::Archive { internal_path, .. } = path else {
             return Err(AppError::ArchiveError(
                 format!("Not an archive path: {}", path.to_string_lossy()).into(),
             ));
-        };
-
-        // 同じアーカイブ内を移動している場合は FS を再生成しない。**現在地がある**ことが
-        // 前提で、無い（生成時点）なら必ず開き直す。現在地なしを「同じパス」として扱うと、
-        // そのアーカイブの FS ではない FS を使い回してしまう（#1199）。
-        let reusable = ctx.current.and_then(|(fs, path)| {
-            matches!(path, VirtualPath::Archive { archive_path: cur, .. } if cur == archive_path)
-                .then(|| fs.clone())
-        });
-
-        let fs = match reusable {
-            Some(fs) => fs,
-            None => self.open_archive_fs(archive_path)?,
         };
 
         // 「確かに無い」だけを `PathNotFound` にする（#2127）。読み口の失敗（NAS の瞬断で
@@ -612,6 +653,34 @@ impl SchemeProvider for ArchiveSchemeProvider {
             )));
         }
         Ok(fs)
+    }
+
+    /// 実在の門番を持たない（#2138）。同じアーカイブの再利用判定と `open_archive_fs` だけを
+    /// 行い、`internal_path` の実在は確かめない——タグ掃除のように呼ぶ側が `try_exists` を
+    /// 自分で引くとき、書庫を 2 回開かずに済む。
+    fn resolve_unverified(
+        &self,
+        path: &VirtualPath,
+        ctx: &ResolveContext,
+    ) -> Result<Arc<dyn FileSystem>, AppError> {
+        let VirtualPath::Archive { archive_path, .. } = path else {
+            return Err(AppError::ArchiveError(
+                format!("Not an archive path: {}", path.to_string_lossy()).into(),
+            ));
+        };
+
+        // 同じアーカイブ内を移動している場合は FS を再生成しない。**現在地がある**ことが
+        // 前提で、無い（生成時点）なら必ず開き直す。現在地なしを「同じパス」として扱うと、
+        // そのアーカイブの FS ではない FS を使い回してしまう（#1199）。
+        let reusable = ctx.current.and_then(|(fs, path)| {
+            matches!(path, VirtualPath::Archive { archive_path: cur, .. } if cur == archive_path)
+                .then(|| fs.clone())
+        });
+
+        match reusable {
+            Some(fs) => Ok(fs),
+            None => self.open_archive_fs(archive_path),
+        }
     }
 
     /// アーカイブ内エントリが**ネストアーカイブとして入れるファイル**か（#1199）。
@@ -820,6 +889,10 @@ impl SchemeProvider for S3SchemeProvider {
 ///
 /// 各クラウドの `AuthService` は [`AuthServices`] レジストリから [`ServiceType`] で引く
 /// （旧: 6 個の `Option<Arc<AuthService>>` 引数）。
+///
+/// 戻り値は provider 一覧に加え、[`LocationFileSystemResolver`] として渡せるロケーション
+/// 解決口（`SchemeLocationResolver` そのもの、#2138）。呼び出し元（`FileSystemRouter`）が
+/// タグ掃除のように背景スレッドから引く用途へ渡せるようにするため。
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_scheme_providers(
     local_fs: Arc<dyn FileSystem>,
@@ -832,7 +905,10 @@ pub(super) fn build_scheme_providers(
     s3_connections: Arc<S3Connections>,
     archive_fs_factory: Box<dyn ArchiveFileSystemFactory>,
     archive_providers: Vec<Arc<dyn ArchiveProvider>>,
-) -> Vec<Arc<dyn SchemeProvider>> {
+) -> (
+    Vec<Arc<dyn SchemeProvider>>,
+    Arc<dyn LocationFileSystemResolver>,
+) {
     let search_local_fs = local_fs.clone();
     // タグ集約は付与表を `CloudFileSystems` から引く。下の `CloudSchemeProvider` が
     // `cloud_fs` を最後に move するため、ここで複製を取っておく。
@@ -985,11 +1061,13 @@ pub(super) fn build_scheme_providers(
             tag_cloud_fs.everything_search(),
         ),
     }));
+    let location_resolver_for_router: Arc<dyn LocationFileSystemResolver> =
+        location_resolver.clone();
     providers.push(Arc::new(TagQuerySchemeProvider {
         cloud_fs: tag_cloud_fs,
         resolver: location_resolver,
     }));
-    providers
+    (providers, location_resolver_for_router)
 }
 
 /// 内側アーカイブが上限を超えて進入できないことを伝えるエラー（#1094）。
@@ -1565,6 +1643,101 @@ mod tests {
         let err = resolve_sub_with(|| Ok(false)).expect_err("無いのに解決できてしまった");
         assert!(matches!(err, AppError::PathNotFound(_)), "{err:?}");
         resolve_sub_with(|| Ok(true)).expect("在るのに解決できない");
+    }
+
+    /// `resolve_unverified` は書庫内の実在を確かめない（#2138）。存在しないエントリを指す
+    /// パスでも `Ok` が返り、`exists` は 1 回も呼ばれない——タグ掃除が `try_exists` を自分で
+    /// 引く前提。対照の `resolve` は同じ入力で `PathNotFound` になり、門番のために `exists`
+    /// を 1 回呼ぶ。`ArchiveSchemeProvider` の `resolve_unverified` 上書きを消す（既定の
+    /// `resolve` に落ちる）変異で `resolve_unverified` 側が赤になる。
+    #[test]
+    fn archive_resolve_unverified_returns_fs_without_probing() {
+        let (provider, factory) = setup(&[]);
+        let path =
+            VirtualPath::from_archive(PathBuf::from("C:/x/a.zip"), PathBuf::from("gone.txt"));
+        let ctx = ResolveContext { current: None };
+
+        let fs = provider
+            .resolve_unverified(&path, &ctx)
+            .expect("resolve_unverified は実在を確かめないので Ok になるはず");
+        assert!(Arc::ptr_eq(
+            &fs,
+            &(factory.fs.clone() as Arc<dyn FileSystem>)
+        ));
+        assert!(
+            factory
+                .fs
+                .get_calls()
+                .iter()
+                .all(|call| !matches!(call, CallLog::Exists(_))),
+            "resolve_unverified が exists を呼んではならない: {:?}",
+            factory.fs.get_calls()
+        );
+
+        // 対照: `resolve` は同じ入力で門番に掛かり、`PathNotFound` かつ `exists` を 1 回呼ぶ。
+        let err = provider
+            .resolve(&path, &ctx)
+            .err()
+            .expect("gone.txt は無いので resolve は失敗するはず");
+        assert!(matches!(err, AppError::PathNotFound(_)), "{err:?}");
+        let exists_calls = factory
+            .fs
+            .get_calls()
+            .into_iter()
+            .filter(|call| matches!(call, CallLog::Exists(_)))
+            .count();
+        assert_eq!(exists_calls, 1, "resolve の門番は exists を 1 回だけ呼ぶ");
+    }
+
+    /// `ShellSchemeProvider::resolve_unverified` は実在の門番を持たない（#2138）。
+    #[test]
+    fn shell_resolve_unverified_skips_existence_gate() {
+        let provider = ShellSchemeProvider {
+            shell_fs: Arc::new(MockFileSystem::new(vec![])),
+        };
+        let path = VirtualPath::Shell("::{missing}".to_string());
+        let ctx = ResolveContext { current: None };
+
+        provider
+            .resolve_unverified(&path, &ctx)
+            .expect("resolve_unverified は実在を確かめないので Ok になるはず");
+        let err = provider
+            .resolve(&path, &ctx)
+            .err()
+            .expect("実在しないシェルパスは resolve では弾かれるはず");
+        assert!(matches!(err, AppError::PathNotFound(_)), "{err:?}");
+    }
+
+    /// [`SchemeLocationResolver::resolve_location_unverified`] は provider を見つけて
+    /// `resolve_unverified` へ委譲する（#2138）。`resolve_location` へ委譲する変異
+    /// （`resolve_unverified` の呼び分けを `resolve` に差し替える）で赤くなる。
+    #[test]
+    fn location_resolver_unverified_reaches_the_provider() {
+        let (provider, factory) = setup(&[]);
+        let resolver = SchemeLocationResolver {
+            providers: vec![Arc::new(provider)],
+        };
+        let path =
+            VirtualPath::from_archive(PathBuf::from("C:/x/a.zip"), PathBuf::from("gone.txt"));
+
+        resolver
+            .resolve_location_unverified(&path)
+            .expect("resolve_location_unverified は実在を確かめないので Ok になるはず");
+        assert!(
+            factory
+                .fs
+                .get_calls()
+                .iter()
+                .all(|call| !matches!(call, CallLog::Exists(_))),
+            "resolve_location_unverified が exists を呼んではならない: {:?}",
+            factory.fs.get_calls()
+        );
+
+        let err = resolver
+            .resolve_location(&path)
+            .err()
+            .expect("gone.txt は無いので resolve_location は失敗するはず");
+        assert!(matches!(err, AppError::PathNotFound(_)), "{err:?}");
     }
 
     /// ネストした暗号化書庫へ鍵が届くか（#1972）。

@@ -30,6 +30,7 @@ use crate::application::auth_services::AuthServices;
 use crate::domain::archive_provider::{ArchiveFileSystemFactory, ArchiveProvider};
 use crate::domain::error::AppError;
 use crate::domain::file_system::{ListingSink, collect_directory};
+use crate::domain::fs_resolver::LocationFileSystemResolver;
 use crate::domain::virtual_path::VirtualPath;
 use crate::domain::{FileItem, FileSystem};
 use crate::infrastructure::ftp_filesystem::FtpConnections;
@@ -690,6 +691,12 @@ impl Navigator {
     pub fn resolve_fs(&mut self, path: &VirtualPath) -> Result<Arc<dyn FileSystem>, AppError> {
         self.router
             .resolve(path, &self.current_fs, &self.current_path)
+    }
+
+    /// ロケーションごとの解決口（#2138）。タグ掃除のように、UI スレッドを離れて付与キー
+    /// ごとに FS を引く用途に使う。`Send + Sync` なので背景スレッドへ持ち出せる。
+    pub fn location_resolver(&self) -> Arc<dyn LocationFileSystemResolver> {
+        self.router.location_resolver()
     }
 
     /// `path` が指す項目が**実体としてアーカイブファイル**か（#1199）。
