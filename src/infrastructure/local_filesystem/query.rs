@@ -75,7 +75,7 @@ const LISTING_BATCH_SIZE: usize = 256;
 /// **これは「パスが存在しない」とは別物**。`FindFirstFileW` は、ドライブのルート
 /// （実測: `FindFirstFileW(r"C:\")` は `ERROR_FILE_NOT_FOUND`。#1620）や、実在するのに
 /// パターンに 1 件も当たらない場合にも同じコードを返す。不在を名乗るには
-/// [`Path::exists`] まで確かめる必要がある。
+/// [`try_exists`] が `Ok(false)` と答えるところまで確かめる必要がある。
 ///
 /// 比較を [`win32_error_codes::win32_code`] 経由にしているのが要点で、以前はここが
 /// `e.code().0 as u32` を `2` / `3` と比べていた。`Error::code()` が返すのは HRESULT
@@ -115,19 +115,37 @@ fn finish_failed_listing(
         // 列挙が「その名前のフォルダーは無い」と言っているのに**隣を見て「在る」と答える**
         // ——`C:\foo.\bar` が実在する `C:\foo\bar` に解決される形で、症状は
         // 「存在しないフォルダーが空フォルダーとして開く」になる（#1719）。
-        //
-        // `PathNotFound` は上流で「確かに無い」と読まれるので、名乗るのは確実に `Ok(false)`
-        // のとき（＝ `Missing`）だけ。`Err`（判定不能。NAS の瞬断など）は元のエラーのまま返す
-        // （#2140）。
-        if matches!(try_exists(path), Ok(false)) {
-            return Err(AppError::PathNotFound(path.display().to_string()));
-        }
-        // 空ディレクトリ: 蓄積済みの ".." だけを渡して完了する
-        sink.push_batch(batch);
-        return Ok(());
+        return finish_no_match_listing(error, path, try_exists(path), batch, sink);
     }
     // その他のエラー（アクセス拒否など）はエラーとして返す
     Err(to_io_error(error))
+}
+
+/// 「一致無し」で終わった列挙を、パスの存在確認の答え `presence` で締める（#2140）。
+///
+/// `PathNotFound` は上流で「確かに無い」と読まれるので、名乗るのは `Ok(false)`（＝ `Missing`）
+/// のときだけ。`Err`（判定不能。NAS の瞬断など）は列挙側のエラーのまま返す——ここを
+/// 「`Ok(false)` 以外は空ディレクトリ」と一括りにすると、瞬断が「`..` だけの空フォルダーが正常に
+/// 開いた」という無音の結果になる（#1719 が潰した見え方。セルフレビュー high）。
+///
+/// 存在確認を引数にしてあるのは、`Err` を実ファイルシステムでは作れない（`FindFirstFileW` の
+/// 「一致無し」と `GetFileAttributesW` の失敗が 2 呼び出しの間で割れる必要がある）ため。
+fn finish_no_match_listing(
+    error: &windows::core::Error,
+    path: &Path,
+    presence: Result<bool, AppError>,
+    batch: Vec<FileItem>,
+    sink: &mut dyn ListingSink,
+) -> Result<(), AppError> {
+    match presence {
+        Ok(false) => Err(AppError::PathNotFound(path.display().to_string())),
+        Err(_) => Err(to_io_error(error)),
+        Ok(true) => {
+            // 空ディレクトリ: 蓄積済みの ".." だけを渡して完了する
+            sink.push_batch(batch);
+            Ok(())
+        }
+    }
 }
 
 pub fn list_directory(
@@ -340,8 +358,9 @@ pub(crate) fn exists_from_probe(probe: Result<u32, u32>) -> Result<bool, AppErro
     match probe {
         Ok(_) => Ok(true),
         Err(code) => match presence_from_error(code) {
+            PathPresence::Present => Ok(true),
             PathPresence::Missing => Ok(false),
-            PathPresence::Present | PathPresence::Unknown => {
+            PathPresence::Unknown => {
                 Err(AppError::Io(std::io::Error::from_raw_os_error(code as i32)))
             }
         },
@@ -403,9 +422,10 @@ pub fn try_exists(path: &Path) -> Result<bool, AppError> {
 
 /// パスが実在するか。[`try_exists`] の `Err`（判定不能）を `false` へ畳んだ互換形。
 ///
-/// 呼び出し元の大半（一覧の門番・門番的な早期 return）は `bool` のシグネチャのまま「分からない」
-/// を「在る」側へ丸めて構わない——`Err` を見て後戻りできない動作（表示中フォルダーを畳んで祖先へ
-/// 飛ぶ、Undo 履歴を破棄する等）をする側だけが [`try_exists`] を直接使う。
+/// 呼び出し元の大半（書き込み先の空き判定・一意名の生成など）は「分からない」を「無い」側へ
+/// 丸めても後戻りできる動作しかしないので `bool` のままでよい——「無い」を根拠に後戻りできない
+/// 動作（表示中フォルダーを畳んで祖先へ飛ぶ、Undo 履歴を破棄する、タグを掃除する）をする側
+/// だけが [`try_exists`] を直接使い、`Err` を在る側に倒す。
 ///
 /// # 元は `Path::exists()`（`CreateFileW`）だった（#1198 実測）
 ///
@@ -665,6 +685,38 @@ mod tests {
         let res = finish_failed_listing(&error_from(0x80070005), &missing, Vec::new(), &mut sink);
 
         assert!(matches!(res, Err(AppError::Io(_))), "got {res:?}");
+    }
+
+    /// 「一致無し」の直後に存在確認が判定不能（`Err`）になったら、空ディレクトリとして
+    /// **完了させない**（#2140）。`Ok(false)` 以外を空ディレクトリに一括りにする変異で落ちる
+    /// （瞬断が「`..` だけの空フォルダーが正常に開いた」という無音の結果になる）。
+    #[test]
+    fn a_no_match_failure_with_unknown_presence_is_not_an_empty_listing() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let mut sink = VecSink::default();
+        let batch = vec![FileItem::new(
+            "..".to_string(),
+            temp.path().to_path_buf(),
+            FileType::ParentDir,
+            0,
+            None,
+            FILE_ATTRIBUTE_DIRECTORY.0,
+        )];
+        let unknown = Err(AppError::Io(std::io::Error::from_raw_os_error(59)));
+
+        let res = finish_no_match_listing(
+            &error_from(0x80070003),
+            temp.path(),
+            unknown,
+            batch,
+            &mut sink,
+        );
+
+        assert!(
+            matches!(res, Err(AppError::Io(_))),
+            "判定不能は列挙側のエラーのまま返す（PathNotFound でも Ok でもない）: {res:?}"
+        );
+        assert!(sink.items.is_empty(), "失敗した列挙は `..` も渡さない");
     }
 
     #[test]
