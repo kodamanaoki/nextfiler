@@ -35,7 +35,7 @@ use super::popup_host::{self, PopupRequest};
 use crate::application::navigator::{item_identity_key, scope_witness};
 use crate::application::tag_manager::TagManager;
 use crate::domain::file_system::FileItem;
-use crate::domain::fs_resolver::LocationFileSystemResolver;
+use crate::domain::fs_resolver::{LocationFileSystemResolver, ScopedLocationResolver};
 use crate::domain::tag::{Tag, TagId, TagStore};
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::components::toast_notification::ToastOptions;
@@ -861,19 +861,23 @@ enum TagBlocked {
 ///   `resolve_location`（＝`resolve_fs`）は書庫内の確かに無いキーを `PathNotFound` で返し、
 ///   それを「解決できない」と読むと**確かに無いキーだけが永遠に掃除されない**（#2138）。
 ///   実体の有無は [`is_confirmed_missing`] の 1 回で確かめる。
+/// - 同じ書庫（`archive_path`）のキーは 1 回の走査の中で書庫 FS を共有する
+///   （[`ScopedLocationResolver`]、#2146）。掃除は全タグの付与キーを一度に走査するので、
+///   書庫内のファイルにまとめて付けたタグで効く。
 ///
 /// [`resolve_location_unverified`]: LocationFileSystemResolver::resolve_location_unverified
 pub(crate) fn collect_missing_keys(
     keys: Vec<String>,
     resolver: &dyn LocationFileSystemResolver,
 ) -> Vec<String> {
+    let mut scope = ScopedLocationResolver::new(resolver);
     keys.into_iter()
         .filter(|key| {
             let vpath = VirtualPath::from_string(key);
             if vpath.is_synthetic_view() {
                 return false;
             }
-            let Ok(fs) = resolver.resolve_location_unverified(&vpath) else {
+            let Ok(fs) = scope.resolve_unverified(&vpath) else {
                 return false;
             };
             is_confirmed_missing(fs.as_ref(), &vpath.fs_boundary_path())
@@ -1169,6 +1173,39 @@ mod tests {
         );
     }
 
+    /// 書庫内の内部パスごとに答えを固定した FS（掃除の走査用、#2146）。
+    ///
+    /// `ScopedLocationResolver` が同じ書庫のキーへ同じ FS を返すため、`try_exists` は
+    /// 呼び出し時の内部パスで答えを選ぶ必要がある（`ProbeFs` はパスを無視する 1 答え固定
+    /// なので、同じ書庫の 2 キーで使い分けられない）。一致しないパスは `panic!`。
+    type PathProbeAnswer = fn() -> Result<bool, AppError>;
+    struct PathProbeFs(Vec<(PathBuf, PathProbeAnswer)>);
+    impl FileSystem for PathProbeFs {
+        fn list_directory(
+            &self,
+            _: &Path,
+            _: &mut dyn ListingSink,
+            _: Option<&std::sync::atomic::AtomicBool>,
+        ) -> Result<(), AppError> {
+            unimplemented!()
+        }
+        fn exists(&self, path: &Path) -> bool {
+            self.try_exists(path).unwrap_or(false)
+        }
+        fn try_exists(&self, path: &Path) -> Result<bool, AppError> {
+            match self.0.iter().find(|(p, _)| p == path) {
+                Some((_, answer)) => answer(),
+                None => panic!("答えを持たない内部パスが解決された: {}", path.display()),
+            }
+        }
+        fn list_drives(&self) -> Result<Vec<String>, AppError> {
+            Ok(vec![])
+        }
+        fn get_item(&self, _: &Path) -> Result<FileItem, AppError> {
+            unimplemented!()
+        }
+    }
+
     /// 付与キーごとの答えを固定した解決口（掃除の走査用）。
     ///
     /// **`resolve_location` は門番の代役として常に `PathNotFound` を返す**——本物の
@@ -1235,6 +1272,9 @@ mod tests {
     /// `gone.txt` が `PathNotFound` → 「解決できない」に化けて結果から消える。
     /// 「読み口の失敗」「鍵が要る」「解決できない」「合成ビュー」を残す側は、それぞれの
     /// 分岐を `true` に倒す変異で落ちる。
+    ///
+    /// 同じ書庫の 2 キー（`GONE` / `PRESENT`、共に `a.zip`）が 1 回の解決になる（#2146）。
+    /// 掃除が `ScopedLocationResolver` を通らない変異で 5 回になり落ちる。
     #[test]
     fn sweep_counts_confirmed_missing_archive_entry_and_keeps_the_rest() {
         const GONE: &str = "archive:///C:/x/a.zip!/gone.txt";
@@ -1244,9 +1284,16 @@ mod tests {
         const NOT_LOGGED_IN: &str = "gdrive://abc";
         const SYNTHETIC: &str = "tag://t1";
 
+        // a.zip は内部パスごとに答える 1 つの FS を共有する（GONE と PRESENT の両方に登録）。
+        // ScopedLocationResolver が書庫 FS を共有するので、2 つ目のキーでは resolver
+        // ではなく既に返した FS の try_exists が引かれる。
+        let a_zip_fs: Arc<dyn FileSystem> = Arc::new(PathProbeFs(vec![
+            (PathBuf::from("gone.txt"), || Ok(false)),
+            (PathBuf::from("x.txt"), || Ok(true)),
+        ]));
         let resolver = SweepResolver::default()
-            .with(GONE, probe(|| Ok(false)))
-            .with(PRESENT, probe(|| Ok(true)))
+            .with(GONE, Ok(a_zip_fs.clone()))
+            .with(PRESENT, Ok(a_zip_fs))
             .with(
                 UNREADABLE,
                 probe(|| Err(AppError::Io(std::io::Error::from_raw_os_error(59)))),
@@ -1283,8 +1330,8 @@ mod tests {
         );
         assert_eq!(
             unverified.len(),
-            5,
-            "実体を持つ 5 キーはそれぞれ 1 回だけ解決する"
+            4,
+            "同じ書庫の 2 キーは 1 回だけ解決し、他の 3 キーはそれぞれ 1 回"
         );
     }
 }
