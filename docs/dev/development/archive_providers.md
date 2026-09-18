@@ -104,9 +104,12 @@ API しか公開していないため乗っていない（`cancel` も受け取�
 lzh は開く失敗（`delharc::parse_file`）だけ `io::Error` を素通しで `raw_os_error` 付きの `Io` になり、
 走査（`next_file`）の失敗は `LhaDecodeError` ごと `ArchiveError` に潰されたまま（未対応）。rar は
 libunrar が OS のエラーコードを `ERAR_EOPEN` / `ERAR_EREAD` に畳んで捨てるため、
-`RarArchiveProvider::classify` が `UnrarError::code` でファイル側（`EOpen` / `ERead` / `EClose` /
+`RarArchiveProvider::classify` が `UnrarError::code` でファイル側（`EOpen` / `EClose` /
 `EWrite` / `ECreate`）を `Io`（種別 `Other`、`raw_os_error()` は `None`）に、それ以外
 （`BadArchive` / `BadData` / `UnknownFormat` …）を `ArchiveError` に振り分ける（#2141。
+**`ERead` は `ArchiveError` 側**——libunrar は読み取りの失敗 `RARX_READ` と書庫側の異常でも立つ
+`RARX_FATAL`（分割ボリュームの次巻が RAR でない・未知の暗号化バージョン）を同じ `ERAR_EREAD` に
+畳むので識別できない。走査中の瞬断は rar では「書庫が壊れている」に見えたまま。
 `GetLastError` を戻った直後に読めば値は残っていることが多いが、libunrar が `\\?\` 前置で
 `CreateFile` を掛け直してから戻るので契約ではなく、採らない）。
 新しい形式のクレートも `Read + Seek` を受け取る入口が無いなら同じ例外になるが、その場合は
@@ -393,8 +396,9 @@ enum を持つ（#866）。目的が違うため統合していない——閲�
   出力を申告値（`DestUnpSize`）でクランプするため。結果として、上限を超える RAR エントリの
   プレビューはメタ表示に、その中の `.lnk` / `.url` は従来経路へフォールバックする。
 - **失敗は `UnrarError::code` で分類する（#2141）**: `ArchiveSource` に乗らないので `SourceFailure`
-  の記録は無く、`classify` がファイル側のコード（`EOpen` / `ERead` / `EClose` / `EWrite` / `ECreate`）を
-  `Io`、それ以外を `ArchiveError` にする。OS のエラーコードは libunrar が捨てるので `Io` でも
+  の記録は無く、`classify` がファイル側のコード（`EOpen` / `EClose` / `EWrite` / `ECreate`）を
+  `Io`、それ以外を `ArchiveError` にする。`ERead` は `RARX_READ` と `RARX_FATAL`（書庫側の異常でも
+  立つ）の合流なので `ArchiveError` 側。OS のエラーコードは libunrar が捨てるので `Io` でも
   `raw_os_error()` は `None`（上の「例外は rar と lzh」の段落）。
 
 ### SevenZArchiveProvider

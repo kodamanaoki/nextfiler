@@ -26,13 +26,22 @@ fn normalize_path(name: &str) -> String {
 /// `UnrarError` は `code` と `when` しか持たず、OS のエラーコードは libunrar が捨てる
 /// （`CreateFile` の失敗を `ERAR_EOPEN` に畳み、`\\?\` 前置で開き直してから戻るので、戻った
 /// 直後の `GetLastError` も契約ではない）。したがって `Io` にしても `raw_os_error()` は `None` で、
-/// 種別は `Other`。それでも `ArchiveError` に潰すよりは正しい——開けない・読めない書庫を
+/// 種別は `Other`。それでも `ArchiveError` に潰すよりは正しい——開けない書庫を
 /// 「書庫が壊れている」と見せず、呼び出し側（`try_exists` の「分からない」側）にも I/O として届く。
+///
+/// **`ERead` は I/O に数えない**（PR#2148 レビュー P2）。libunrar の `RarErrorToDll` は
+/// `RARX_READ`（`ErrorHandler::ReadError`＝読み取りの失敗）だけでなく `RARX_FATAL` も
+/// `ERAR_EREAD` に畳み、後者は書庫側の異常でも立つ——分割ボリュームの次巻が RAR でない
+/// （`Archive::CheckArc`）・巻の途中で暗号化状態が変わる（`volume.cpp`）・未知の暗号化
+/// バージョン（`UnkEncVerMsg`、開くときに `ERead@Open`）。`code` / `when` からは識別できないので、
+/// 曖昧な側は従来どおり `ArchiveError` に残す。走査中の NAS の瞬断が「書庫が壊れている」に
+/// 見える点は rar では直らない。
 fn classify(e: UnrarError) -> AppError {
     match e.code {
-        // libunrar の `RarErrorToDll`: RARX_OPEN → EOpen、RARX_READ / RARX_FATAL → ERead、
-        // RARX_WRITE → EWrite、RARX_CREATE → ECreate。閉じられないのも同じくファイル側の失敗。
-        Code::EOpen | Code::ERead | Code::EClose | Code::EWrite | Code::ECreate => {
+        // libunrar の `RarErrorToDll`: RARX_OPEN → EOpen（`File::Open` の失敗・次巻が開けない）、
+        // RARX_WRITE → EWrite、RARX_CREATE → ECreate。EClose も閉じられないファイル側の失敗。
+        // どれも書庫側の異常からは立たない。
+        Code::EOpen | Code::EClose | Code::EWrite | Code::ECreate => {
             AppError::Io(std::io::Error::other(e.to_string()))
         }
         _ => AppError::ArchiveError(e.to_string().into()),
@@ -570,19 +579,16 @@ mod tests {
         );
     }
 
-    /// `classify` の振り分けを `Code` 全 variant で固定する。`ERead` 等は実ファイルでは
-    /// 作れない（読み口を差し替えられない）ので、ここが唯一の観測点。
+    /// `classify` の振り分けを `Code` 全 variant で固定する。`EClose` 等は実ファイルでは
+    /// 作れない（読み口を差し替えられない）ので、ここが唯一の観測点。**`ERead` は書庫側
+    /// （`RARX_FATAL`）も混じるので `ArchiveError` 側**（PR#2148 レビュー P2）。`ERead` を
+    /// `Io` に足す変異で落ちる。
     #[test]
     fn classify_maps_file_side_codes_to_io_and_the_rest_to_archive_error() {
         use unrar::error::When;
-        let io_side = [
-            Code::EOpen,
-            Code::ERead,
-            Code::EClose,
-            Code::EWrite,
-            Code::ECreate,
-        ];
+        let io_side = [Code::EOpen, Code::EClose, Code::EWrite, Code::ECreate];
         let archive_side = [
+            Code::ERead,
             Code::Success,
             Code::EndArchive,
             Code::NoMemory,
