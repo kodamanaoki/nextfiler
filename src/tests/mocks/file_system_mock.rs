@@ -203,6 +203,8 @@ pub struct MockFileSystem {
 #[derive(Debug, Clone, PartialEq)]
 pub enum CallLog {
     ListDirectory(PathBuf),
+    /// 存在確認 1 回。`exists` と `try_exists` の**どちらも**積む（#2138）——「存在を確かめて
+    /// いない」を固定するテストが、被テストがどちらの口を引くかに依存しないため。
     Exists(PathBuf),
     SetAttributes(PathBuf, u32),
     /// `(親, 名前)`（#1855）。`CreateFile` と同じ対で記録する——連結した 1 本で持つと、
@@ -524,6 +526,23 @@ impl MockFileSystem {
         self.calls.lock().unwrap().clone()
     }
 
+    /// 存在確認を [`CallLog::Exists`] として 1 回積む（`exists` / `try_exists` 共通）。
+    fn record_exists(&self, path: &Path) {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(CallLog::Exists(path.to_path_buf()));
+    }
+
+    /// 登録済みパスか（ルート相当の空パス・`.` は常に在る）。記録はしない。
+    fn presence_of(&self, path: &Path) -> bool {
+        let p = path.to_path_buf();
+        let normalized_p = crate::domain::virtual_path::normalize_path_buf(&p);
+        self.existing_paths.contains(&normalized_p)
+            || p.as_os_str().is_empty()
+            || p == Path::new(".")
+    }
+
     pub fn set_should_fail(&self, fail: bool) {
         *self.should_fail.lock().unwrap() = fail;
     }
@@ -657,18 +676,12 @@ impl FileSystem for MockFileSystem {
     }
 
     fn exists(&self, path: &Path) -> bool {
-        self.calls
-            .lock()
-            .unwrap()
-            .push(CallLog::Exists(path.to_path_buf()));
-        let p = path.to_path_buf();
-        let normalized_p = crate::domain::virtual_path::normalize_path_buf(&p);
-        self.existing_paths.contains(&normalized_p)
-            || p.as_os_str().is_empty()
-            || p == Path::new(".")
+        self.record_exists(path);
+        self.presence_of(path)
     }
 
     fn try_exists(&self, path: &Path) -> Result<bool, AppError> {
+        self.record_exists(path);
         let normalized_p = crate::domain::virtual_path::normalize_path_buf(path);
         if self
             .unknown_presence
@@ -678,7 +691,7 @@ impl FileSystem for MockFileSystem {
         {
             return Err(AppError::Io(std::io::Error::from_raw_os_error(59)));
         }
-        Ok(self.exists(path))
+        Ok(self.presence_of(path))
     }
 
     fn list_drives(&self) -> Result<Vec<String>, AppError> {

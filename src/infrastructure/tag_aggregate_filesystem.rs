@@ -572,6 +572,13 @@ mod tests {
                 None => Err(AppError::PathNotFound(url)),
             }
         }
+
+        fn resolve_location_unverified(
+            &self,
+            location: &VirtualPath,
+        ) -> Result<Arc<dyn FileSystem>, AppError> {
+            self.resolve_location(location)
+        }
     }
 
     /// タグ 1 つと、`keys` の付与を持つストア。

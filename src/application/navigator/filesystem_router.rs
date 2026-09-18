@@ -4,6 +4,7 @@ use crate::application::auth_services::AuthServices;
 use crate::domain::FileSystem;
 use crate::domain::archive_provider::{ArchiveFileSystemFactory, ArchiveProvider};
 use crate::domain::error::AppError;
+use crate::domain::fs_resolver::LocationFileSystemResolver;
 use crate::domain::virtual_path::VirtualPath;
 use crate::infrastructure::ftp_filesystem::FtpConnections;
 use crate::infrastructure::s3_filesystem::S3Connections;
@@ -21,6 +22,8 @@ pub struct FileSystemRouter {
     cloud_fs: Arc<CloudFileSystems>,
     /// スキーム解決プロバイダー（先頭一致で評価）。
     providers: Vec<Arc<dyn SchemeProvider>>,
+    /// ロケーションごとの解決口（#2138）。`location_resolver()` で取り出せる。
+    location_resolver: Arc<dyn LocationFileSystemResolver>,
 }
 
 impl FileSystemRouter {
@@ -39,7 +42,7 @@ impl FileSystemRouter {
     ) -> Self {
         #[cfg(test)]
         let cloud_fs_for_inject = cloud_fs.clone();
-        let scheme_providers = build_scheme_providers(
+        let (scheme_providers, location_resolver) = build_scheme_providers(
             local_fs.clone(),
             shell_fs,
             cloud_fs,
@@ -56,11 +59,18 @@ impl FileSystemRouter {
             #[cfg(test)]
             cloud_fs: cloud_fs_for_inject,
             providers: scheme_providers,
+            location_resolver,
         }
     }
 
     pub fn local_fs(&self) -> Arc<dyn FileSystem> {
         self.local_fs.clone()
+    }
+
+    /// ロケーションごとの解決口（#652 / #1318 / #2138）。`Send + Sync` なので背景スレッドへ
+    /// 持ち出せる。現在地の文脈は持たない（[`resolve_initial`](Self::resolve_initial) と同じ）。
+    pub fn location_resolver(&self) -> Arc<dyn LocationFileSystemResolver> {
+        self.location_resolver.clone()
     }
 
     /// パスに対応する `FileSystem` 実装を返す。

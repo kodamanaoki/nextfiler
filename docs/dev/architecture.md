@@ -307,7 +307,7 @@ src/
 | `archive_provider.rs` | アーカイブ操作のための `ArchiveProvider` トレイトと拡張子判定          |
 | `file_name.rs`        | 「どこからが拡張子か」の単一規則 `split_stem_ext`。一括リネーム（#43）の拡張子保持と、名前列・グリッドのラベルの中間省略（#1470 / #1554）が共有する |
 | `search_backend.rs`   | 検索（`search://`）バックエンドのプロバイダーレジストリ（#886）           |
-| `fs_resolver.rs`      | ロケーション → `FileSystem` の解決口 `LocationFileSystemResolver`（#652 / #1318）。合成ビュー（検索の起点・タグ集約の項目）が application 層のスキームレジストリへ戻るための一方向のトレイト |
+| `fs_resolver.rs`      | ロケーション → `FileSystem` の解決口 `LocationFileSystemResolver`（#652 / #1318 / #2138）。合成ビュー（検索の起点・タグ集約の項目）とタグ掃除（背景スレッドでキーごと）が application 層のスキームレジストリへ戻るための一方向のトレイト。実在の門番を持たない `resolve_location_unverified` を併せ持つ |
 | `tag.rs`              | ファイルタグ（#641 / #1317）のモデル `Tag` / `TagId` / `TagColor` と保持口 `TagStore`。詳細: [`specs/ui/tags.md`](specs/ui/tags.md) |
 | `auth.rs`             | 認証関連のドメインモデル（アカウント種別・トークン等）                  |
 | `credential.rs` / `connection_profile.rs` | 資格情報 `Credential` と接続プロファイル `ConnectionProfile`、およびその永続化トレイト（`CredentialStore` / `ConnectionProfileStore`） |

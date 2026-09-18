@@ -2468,6 +2468,13 @@ mod tests {
                 )),
             }
         }
+
+        fn resolve_location_unverified(
+            &self,
+            location: &VirtualPath,
+        ) -> Result<Arc<dyn FileSystem>, AppError> {
+            self.resolve_location(location)
+        }
     }
 
     fn stub_resolver(fs: Option<Arc<dyn FileSystem>>) -> Arc<StubBaseResolver> {
