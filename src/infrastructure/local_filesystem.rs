@@ -128,6 +128,10 @@ impl FileSystem for LocalFileSystem {
         query::exists(path)
     }
 
+    fn try_exists(&self, path: &Path) -> Result<bool, AppError> {
+        query::try_exists(path)
+    }
+
     fn list_drives(&self) -> Result<Vec<String>, AppError> {
         query::list_drives()
     }

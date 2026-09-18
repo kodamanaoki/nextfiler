@@ -25,6 +25,10 @@ pub struct MockFileSystem {
     /// 持つと UI の検査がモックの賢さで緑になる。ここは「この項目は送れない」という
     /// 事実だけをテストが宣言する。
     pub untrashable_paths: Arc<Mutex<Vec<PathBuf>>>,
+    /// `try_exists` が `Err(AppError::Io(os error 59))` を返すパス（#2140）。ローカル FS が
+    /// NAS の瞬断で「分からない」を返す状態を模す。`exists` は登録が無いので `false`＝本番の
+    /// `exists` が `Err` を畳むのと同じ答えになる。
+    pub unknown_presence: Arc<Mutex<Vec<PathBuf>>>,
     /// `delete_items` がごみ箱内パスを捕捉して返すか（#563 / #1757）。既定は `false`
     /// ＝捕捉非対応（クラウド相当）で空 Vec を返す。`true` にすると 1 件ごとに
     /// `$Recycle.Bin` 風のパスを作って返し、ローカル FS 相当の「可逆な削除」を模す。
@@ -332,6 +336,7 @@ impl MockFileSystem {
             should_fail: Arc::new(Mutex::new(false)),
             permanent_delete_supported: Arc::new(Mutex::new(true)),
             untrashable_paths: Arc::new(Mutex::new(Vec::new())),
+            unknown_presence: Arc::new(Mutex::new(Vec::new())),
             trash_capture: Arc::new(Mutex::new(false)),
             errors: Arc::new(Mutex::new(HashMap::new())),
             get_item_errors: Arc::new(Mutex::new(HashMap::new())),
@@ -419,6 +424,13 @@ impl MockFileSystem {
     /// `as_shell_actionable()` が `Some` を返す（ローカル FS 相当）モックにする。
     pub fn shell_actionable(mut self) -> Self {
         self.shell_actionable = true;
+        self
+    }
+
+    /// これらのパスの存在確認を「分からない」（#2140）にする。`try_exists` が
+    /// `Err(AppError::Io(os error 59))` を返すようになる。NAS の瞬断を模すためのノブ。
+    pub fn presence_unknown(self, paths: Vec<&str>) -> Self {
+        *self.unknown_presence.lock().unwrap() = paths.iter().map(PathBuf::from).collect();
         self
     }
 
@@ -654,6 +666,19 @@ impl FileSystem for MockFileSystem {
         self.existing_paths.contains(&normalized_p)
             || p.as_os_str().is_empty()
             || p == Path::new(".")
+    }
+
+    fn try_exists(&self, path: &Path) -> Result<bool, AppError> {
+        let normalized_p = crate::domain::virtual_path::normalize_path_buf(path);
+        if self
+            .unknown_presence
+            .lock()
+            .unwrap()
+            .contains(&normalized_p)
+        {
+            return Err(AppError::Io(std::io::Error::from_raw_os_error(59)));
+        }
+        Ok(self.exists(path))
     }
 
     fn list_drives(&self) -> Result<Vec<String>, AppError> {

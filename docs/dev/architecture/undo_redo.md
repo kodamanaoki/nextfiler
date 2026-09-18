@@ -464,14 +464,17 @@ Undo は `DescendedPlacement.origin`（器の実名 `rel_dir` と子の実名 `n
    | --- | --- | --- |
    | `Empty` | スタックが空 | 情報 toast（履歴端） |
    | `NotReversible` | 先頭が `is_undoable() == false`（`Opaque` 等） | 警告 toast・古い操作を飛び越えない |
-   | `TargetMissing` | 逆操作/再適用の対象がローカル上に不在 | レコードを破棄し警告 toast（安全失敗） |
+   | `TargetMissing` | 逆操作/再適用の対象がローカル上に**確かに**不在（`try_exists` が `Ok(false)`） | レコードを破棄し警告 toast（安全失敗） |
    | `Ready` | 実行可 | pop して JobManager へ投入 |
 
 3. **投入前存在チェック `targets_present`**: 逆操作/再適用が触る対象がローカル FS 上に実在するかを
    `target_paths` で求めて確認する。外部要因で対象が消えていると、ジョブ投入 → ハード失敗 →
    押し戻しで同じレコードを無限リトライしてスタックが詰まるため、投入前に検出して破棄する。
    クラウド FS（ごみ箱能力なし）は `exists()` がネットワーク I/O で UI を塞ぐためスキップし、
-   従来どおりジョブ失敗経路に委ねる。
+   従来どおりジョブ失敗経路に委ねる。存在確認は `FileSystem::try_exists` を使い、`Ok(false)`
+   （確かに無い）だけを対象不在としてレコードを破棄する。`Err`（NAS の瞬断など「分からない」）は
+   レコードを残し、従来どおりジョブ失敗経路（失敗時は `apply_completion` がスタックへ戻す）に
+   委ねる（#2140）。
 
 `target_paths` が返す「成功に必要な対象」は向きで変わる。
 

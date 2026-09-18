@@ -594,7 +594,8 @@ Undo / Redo の投入経路（`submit_reverse` / `submit_forward`）は前向き
 有無を確かめられず、そこを「無い」と読むとその場所のタグが一斉に消える。同じ理由で、**FS を
 解決できないキーは対象から外す**（集約ビューの列挙がそのキーを黙って落とすのと同じ判断）。
 
-走査（`FileSystem::exists`）は背景スレッドで行い、結果を `AppMessage::TagSweepFinished` で
+走査（`FileSystem::try_exists`。`Ok(false)` だけを「確かに無い」と数え、`Err` は残す。
+#2127 / #2140）は背景スレッドで行い、結果を `AppMessage::TagSweepFinished` で
 受け取る。到達できない NAS では 1 件が数十秒ブロックしうる（#881 / #1192）ので、UI スレッドで
 回すと掃除を選んだだけでウィンドウが固まる。キー → FS の解決は I/O を伴わないので UI スレッド側。
 

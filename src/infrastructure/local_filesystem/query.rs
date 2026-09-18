@@ -10,11 +10,11 @@ use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use windows::Win32::Foundation::{
-    ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, INVALID_HANDLE_VALUE,
+    ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, GetLastError, INVALID_HANDLE_VALUE,
 };
 use windows::Win32::Storage::FileSystem::{
-    FILE_ATTRIBUTE_DIRECTORY, FindClose, FindFirstFileW, FindNextFileW, GetLogicalDrives,
-    GetLongPathNameW, INVALID_FILE_ATTRIBUTES, WIN32_FIND_DATAW,
+    FILE_ATTRIBUTE_DIRECTORY, FindClose, FindFirstFileW, FindNextFileW, GetFileAttributesW,
+    GetLogicalDrives, GetLongPathNameW, INVALID_FILE_ATTRIBUTES, WIN32_FIND_DATAW,
 };
 use windows::core::PCWSTR;
 
@@ -75,7 +75,7 @@ const LISTING_BATCH_SIZE: usize = 256;
 /// **これは「パスが存在しない」とは別物**。`FindFirstFileW` は、ドライブのルート
 /// （実測: `FindFirstFileW(r"C:\")` は `ERROR_FILE_NOT_FOUND`。#1620）や、実在するのに
 /// パターンに 1 件も当たらない場合にも同じコードを返す。不在を名乗るには
-/// [`Path::exists`] まで確かめる必要がある。
+/// [`try_exists`] が `Ok(false)` と答えるところまで確かめる必要がある。
 ///
 /// 比較を [`win32_error_codes::win32_code`] 経由にしているのが要点で、以前はここが
 /// `e.code().0 as u32` を `2` / `3` と比べていた。`Error::code()` が返すのは HRESULT
@@ -111,19 +111,41 @@ fn finish_failed_listing(
     sink: &mut dyn ListingSink,
 ) -> Result<(), AppError> {
     if is_no_match(error) {
-        // 不在の判定は [`exists`] で行う。`Path::exists()` は通常名前空間で解決するので、
+        // 不在の判定は [`try_exists`] で行う。`Path::exists()` は通常名前空間で解決するので、
         // 列挙が「その名前のフォルダーは無い」と言っているのに**隣を見て「在る」と答える**
         // ——`C:\foo.\bar` が実在する `C:\foo\bar` に解決される形で、症状は
         // 「存在しないフォルダーが空フォルダーとして開く」になる（#1719）。
-        if !exists(path) {
-            return Err(AppError::PathNotFound(path.display().to_string()));
-        }
-        // 空ディレクトリ: 蓄積済みの ".." だけを渡して完了する
-        sink.push_batch(batch);
-        return Ok(());
+        return finish_no_match_listing(error, path, try_exists(path), batch, sink);
     }
     // その他のエラー（アクセス拒否など）はエラーとして返す
     Err(to_io_error(error))
+}
+
+/// 「一致無し」で終わった列挙を、パスの存在確認の答え `presence` で締める（#2140）。
+///
+/// `PathNotFound` は上流で「確かに無い」と読まれるので、名乗るのは `Ok(false)`（＝ `Missing`）
+/// のときだけ。`Err`（判定不能。NAS の瞬断など）は列挙側のエラーのまま返す——ここを
+/// 「`Ok(false)` 以外は空ディレクトリ」と一括りにすると、瞬断が「`..` だけの空フォルダーが正常に
+/// 開いた」という無音の結果になる（#1719 が潰した見え方。セルフレビュー high）。
+///
+/// 存在確認を引数にしてあるのは、`Err` を実ファイルシステムでは作れない（`FindFirstFileW` の
+/// 「一致無し」と `GetFileAttributesW` の失敗が 2 呼び出しの間で割れる必要がある）ため。
+fn finish_no_match_listing(
+    error: &windows::core::Error,
+    path: &Path,
+    presence: Result<bool, AppError>,
+    batch: Vec<FileItem>,
+    sink: &mut dyn ListingSink,
+) -> Result<(), AppError> {
+    match presence {
+        Ok(false) => Err(AppError::PathNotFound(path.display().to_string())),
+        Err(_) => Err(to_io_error(error)),
+        Ok(true) => {
+            // 空ディレクトリ: 蓄積済みの ".." だけを渡して完了する
+            sink.push_batch(batch);
+            Ok(())
+        }
+    }
 }
 
 pub fn list_directory(
@@ -261,13 +283,129 @@ pub fn list_directory(
     Ok(())
 }
 
-/// パスが実在するか。
+/// パスが在るかの 3 値（#1198）。「無い」と「分からない」を分けるための型。
 ///
-/// パスとして成立しない成分（禁止文字・制御文字）を含むものは照会せず偽を返す——シグネチャが
-/// `bool` なので、エラーを分けて伝えられない。**異常名（末尾ピリオド / スペース・予約デバイス名）
-/// はここで弾かない**（#1706）。実在するのに「無い」と答えると、その項目に対する操作が
-/// 上位で全部前提から崩れる。
-pub fn exists(path: &Path) -> bool {
+/// 存在確認の用途は**外部削除の検知**（#552）で、`Missing` はそのまま「表示中フォルダーを畳んで
+/// 祖先へ飛ぶ」という後戻りできない動作に繋がる。ネットワークが一瞬途切れただけで飛ばされては
+/// たまらないので、`Missing` は**確かに無いと分かったときだけ**にする。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PathPresence {
+    /// 在る（アクセス拒否など「開けないが在る」も含む）。
+    Present,
+    /// 確かに無い。振り分けは [`presence_from_error`] を参照。
+    Missing,
+    /// 判定できない（ネットワーク断・共有消失・タイムアウト等）。**在る側として扱う。**
+    Unknown,
+}
+
+impl PathPresence {
+    /// 「確かに無い」か。フォールバックを起こしてよいのはこれが真のときだけ。
+    pub fn is_missing(self) -> bool {
+        self == PathPresence::Missing
+    }
+}
+
+/// `GetFileAttributesW` の失敗コードを [`PathPresence`] へ振り分ける（#1198）。
+///
+/// Win32 API を呼ばない純粋関数にして、分類の誤りを単体テストで捕まえられるようにしている。
+/// ここが甘いと「ネットワークが一瞬切れただけで表示中フォルダーから飛ばされる」か、逆に
+/// 「本当に消えたのに残骸を表示し続ける」のどちらかになる。
+pub(crate) fn presence_from_error(code: u32) -> PathPresence {
+    use windows::Win32::Foundation::{ERROR_INVALID_DRIVE, ERROR_INVALID_NAME};
+    // 「その名前のものは無い」と言い切れるコードだけを Missing にする。ERROR_INVALID_DRIVE は
+    // ドライブ自体の割り当てが無い（マップ解除済み）＝表示し続けても意味が無いので Missing 側。
+    //
+    // 残りはすべて Unknown ＝**在る側**。ネットワーク断（ERROR_BAD_NETPATH /
+    // ERROR_NETNAME_DELETED / ERROR_SEM_TIMEOUT 等）は相手が落ちているだけで共有は消えて
+    // いない場合があり、飛ばしてしまうと復帰時に戻れない。アクセス拒否・共有違反は
+    // 「開けないが在る」。未知のコードも同じ扱いにして安全側へ倒す。
+    if code == ERROR_FILE_NOT_FOUND.0
+        || code == ERROR_PATH_NOT_FOUND.0
+        || code == ERROR_INVALID_NAME.0
+        || code == ERROR_INVALID_DRIVE.0
+    {
+        PathPresence::Missing
+    } else {
+        PathPresence::Unknown
+    }
+}
+
+/// 名前そのものを指す形で `GetFileAttributesW` を呼ぶ（#1706 / #1719 / #2140）。
+///
+/// 選び分け（異常名なら `exact_wide`、それ以外は `file_api_wide`。`MAX_PATH` 超は
+/// `file_api_wide` 側で `\\?\` 化）は [`win32_path::existing_item_wide`] に一本化してある。
+/// 成功は `Ok(属性)`、失敗は `Err(GetLastError)`。未準備メディアや切断済みマップドライブを
+/// 含み得るので [`with_fail_critical_errors`]（[`crate::infrastructure::drives_root_filesystem::with_fail_critical_errors`]）
+/// で包む。
+fn probe_attributes(path: &Path) -> Result<u32, u32> {
+    let wide = win32_path::existing_item_wide(path);
+    crate::infrastructure::drives_root_filesystem::with_fail_critical_errors(|| {
+        let attrs = unsafe { GetFileAttributesW(PCWSTR(wide.as_ptr())) };
+        if attrs != INVALID_FILE_ATTRIBUTES {
+            Ok(attrs)
+        } else {
+            Err(unsafe { GetLastError() }.0)
+        }
+    })
+}
+
+/// [`probe_attributes`] の結果を「確認済みで無い」だけ `false` に畳んだ形へ変換する（#2140）。
+///
+/// `Err` は「分からない」——`bool` に畳む側（[`exists`]）だけが `false` にする。ここで
+/// `Unknown` を `Ok(false)` に畳んでしまうと、NAS の瞬断が「パスが見つかりません」に化けて
+/// Undo の対象照合（`targets_present`）とタグの掃除が「実体なし」と誤認する（#2140 の欠陥そのもの）。
+pub(crate) fn exists_from_probe(probe: Result<u32, u32>) -> Result<bool, AppError> {
+    match probe {
+        Ok(_) => Ok(true),
+        Err(code) => match presence_from_error(code) {
+            PathPresence::Present => Ok(true),
+            PathPresence::Missing => Ok(false),
+            PathPresence::Unknown => {
+                Err(AppError::Io(std::io::Error::from_raw_os_error(code as i32)))
+            }
+        },
+    }
+}
+
+/// パスが在るかを **`GetFileAttributesW`** で確かめる（#1198）。
+///
+/// # `Path::exists()` を使わないこと（実測）
+///
+/// `Path::exists()` は `std::fs::metadata` ＝ **`CreateFileW` でハンドルを開く**ため、SMB では
+/// 実 I/O になる。実機のマップネットワークドライブ（`\\NAS\Share` を `L:` へ割り当て）に対し
+/// 1 秒間隔で 25 回叩いた計測では、通常 2〜3ms のところ **13.5s / 20.4s / 27.3s / 47.6s** と
+/// 周期的にブロックした。同じ判定を `GetFileAttributesW`（ハンドルを開かない属性問い合わせ）で
+/// 行うと**全サンプルが 1ms 未満**だった。表示中フォルダーの存在確認 (#552) は 1 秒周期の
+/// `WM_TIMER` から UI スレッドで走るため、前者だとアプリがそのまま数十秒固まる（#1198）。
+///
+/// 未準備メディアや切断済みマップドライブを含み得るので
+/// [`with_fail_critical_errors`](crate::infrastructure::drives_root_filesystem::with_fail_critical_errors)
+/// で包む（包まないと「ディスクを挿入してください」ダイアログが出る／長時間ブロックする）。
+/// エラーモードは**スレッドごと**の設定なので、呼ぶスレッドの中で包む必要がある
+/// （[`probe_attributes`] が引き受ける）。
+///
+/// `MAX_PATH`(260) 超のパス（`\\?\` 化しないと err=3＝`Missing` に化ける。#1198 / #1327）や
+/// 異常名（末尾ピリオド / スペース。#1719）は [`win32_path::existing_item_wide`] が形式の
+/// 選び分けごと引き受ける。
+pub fn path_presence(path: &Path) -> PathPresence {
+    match probe_attributes(path) {
+        Ok(_) => PathPresence::Present,
+        Err(code) => presence_from_error(code),
+    }
+}
+
+/// パスが実在するかを、**分からなかった場合を `Err` で返す**形で確かめる（#2140）。
+///
+/// [`FileSystem::try_exists`](crate::domain::file_system::FileSystem::try_exists) の
+/// `LocalFileSystem` 側の実体。NAS の瞬断（`ERROR_BAD_NETPATH`(53) /
+/// `ERROR_NETNAME_DELETED`(64) / `ERROR_BAD_NET_NAME`(67) / `ERROR_SEM_TIMEOUT`(121) 等）を
+/// `Ok(false)` へ畳むと、`targets_present` が Undo 履歴のレコードを恒久的に破棄したり、
+/// タグ掃除が接続が戻れば見えるはずのタグを「実体なし」と数えて捨てたりする（#2140）。
+///
+/// パスとして成立しない成分（禁止文字・制御文字）を含むものは照会せず `Ok(false)` を返す。
+/// **異常名（末尾ピリオド / スペース・予約デバイス名）はここで弾かない**（#1706）。実在するのに
+/// 「無い」と答えると、その項目に対する操作が上位で全部前提から崩れる。
+pub fn try_exists(path: &Path) -> Result<bool, AppError> {
     let has_invalid_component = path.components().any(|component| {
         if let std::path::Component::Normal(name) = component {
             validation::validate_existing_path_component(&name.to_string_lossy()).is_err()
@@ -277,22 +415,35 @@ pub fn exists(path: &Path) -> bool {
     });
 
     if has_invalid_component {
-        return false;
+        return Ok(false);
     }
-    // `Path::exists()` は通常名前空間で解決するため、末尾ピリオド / スペースの名前には届かない。
-    // 名前そのものを指す形で照会する（#1706）。
-    if win32_path::has_shell_unaddressable_component(path) {
-        return exact_attributes(path).is_some();
-    }
-    path.exists()
+    exists_from_probe(probe_attributes(path))
 }
 
-/// 名前そのものを指す形で属性を読む（#1706）。`None` は不在。
-fn exact_attributes(path: &Path) -> Option<u32> {
-    let wide = win32_path::exact_wide(path);
-    let attrs =
-        unsafe { windows::Win32::Storage::FileSystem::GetFileAttributesW(PCWSTR(wide.as_ptr())) };
-    (attrs != INVALID_FILE_ATTRIBUTES).then_some(attrs)
+/// パスが実在するか。[`try_exists`] の `Err`（判定不能）を `false` へ畳んだ互換形。
+///
+/// 呼び出し元の大半（書き込み先の空き判定・一意名の生成など）は「分からない」を「無い」側へ
+/// 丸めても後戻りできる動作しかしないので `bool` のままでよい——「無い」を根拠に後戻りできない
+/// 動作（表示中フォルダーを畳んで祖先へ飛ぶ、Undo 履歴を破棄する、タグを掃除する）をする側
+/// だけが [`try_exists`] を直接使い、`Err` を在る側に倒す。
+///
+/// # 元は `Path::exists()`（`CreateFileW`）だった（#1198 実測）
+///
+/// SMB ではハンドルを開く分だけ実 I/O になり、マップネットワークドライブで
+/// **13.5s / 20.4s / 27.3s / 47.6s** の周期的なブロックを計測した。`GetFileAttributesW`
+/// （属性照会のみ、ハンドルを開かない）へ置き換えると全サンプルが 1ms 未満になった。
+///
+/// **意味が変わる唯一の点**: dangling symlink / ジャンクションで、`Path::exists()` はリンク先
+/// を辿って解決できなければ `false` を返していたが、`GetFileAttributesW` はリンク自身を見るので
+/// `true` を返す。一覧（`FindFirstFileW`）に出ている項目である以上「在る」という答えのほうが
+/// ファイラーとしては正しい。
+///
+/// std の `Path::exists()` が暗黙に引き受けていた残りの面（#1198 で 4 回取りこぼした）は
+/// `win32_path::existing_item_wide` が担う: `MAX_PATH` 超は `\\?\` 化、未対サロゲートは
+/// UTF-16 のまま扱う、`.`/`..` を含むパスは verbatim 化せず通常名前空間の解決に任せる、
+/// 末尾ピリオド/スペースは名前そのものを指す verbatim 形へ切り替える。
+pub fn exists(path: &Path) -> bool {
+    try_exists(path).unwrap_or(false)
 }
 
 pub fn list_drives() -> Result<Vec<String>, AppError> {
@@ -332,7 +483,10 @@ pub fn get_item(path: &Path) -> Result<FileItem, AppError> {
         let handle = match FindFirstFileW(PCWSTR(path_wide.as_ptr()), &mut find_data) {
             Ok(h) => h,
             Err(e) => {
-                if is_no_match(&e) && !exists(path) {
+                // `PathNotFound` は上流で「確かに無い」と読まれるので、名乗るのは確実に
+                // `Ok(false)`（＝ `Missing`）のときだけ。`Err`（判定不能）は元のエラーのまま
+                // 返す（#2140）。
+                if is_no_match(&e) && matches!(try_exists(path), Ok(false)) {
                     return Err(AppError::PathNotFound(path.display().to_string()));
                 }
                 return Err(to_io_error(&e));
@@ -531,5 +685,230 @@ mod tests {
         let res = finish_failed_listing(&error_from(0x80070005), &missing, Vec::new(), &mut sink);
 
         assert!(matches!(res, Err(AppError::Io(_))), "got {res:?}");
+    }
+
+    /// 「一致無し」の直後に存在確認が判定不能（`Err`）になったら、空ディレクトリとして
+    /// **完了させない**（#2140）。`Ok(false)` 以外を空ディレクトリに一括りにする変異で落ちる
+    /// （瞬断が「`..` だけの空フォルダーが正常に開いた」という無音の結果になる）。
+    #[test]
+    fn a_no_match_failure_with_unknown_presence_is_not_an_empty_listing() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let mut sink = VecSink::default();
+        let batch = vec![FileItem::new(
+            "..".to_string(),
+            temp.path().to_path_buf(),
+            FileType::ParentDir,
+            0,
+            None,
+            FILE_ATTRIBUTE_DIRECTORY.0,
+        )];
+        let unknown = Err(AppError::Io(std::io::Error::from_raw_os_error(59)));
+
+        let res = finish_no_match_listing(
+            &error_from(0x80070003),
+            temp.path(),
+            unknown,
+            batch,
+            &mut sink,
+        );
+
+        assert!(
+            matches!(res, Err(AppError::Io(_))),
+            "判定不能は列挙側のエラーのまま返す（PathNotFound でも Ok でもない）: {res:?}"
+        );
+        assert!(sink.items.is_empty(), "失敗した列挙は `..` も渡さない");
+    }
+
+    #[test]
+    fn presence_from_error_reports_missing_only_when_certain() {
+        use windows::Win32::Foundation::{
+            ERROR_FILE_NOT_FOUND, ERROR_INVALID_DRIVE, ERROR_INVALID_NAME, ERROR_PATH_NOT_FOUND,
+        };
+        // 「その名前のものは無い」と言い切れるコードだけが Missing＝祖先へ畳んでよい。
+        for code in [
+            ERROR_FILE_NOT_FOUND.0,
+            ERROR_PATH_NOT_FOUND.0,
+            ERROR_INVALID_NAME.0,
+            ERROR_INVALID_DRIVE.0,
+        ] {
+            assert_eq!(presence_from_error(code), PathPresence::Missing, "{code}");
+        }
+    }
+
+    #[test]
+    fn presence_from_error_keeps_transient_network_failures_unknown() {
+        use windows::Win32::Foundation::{
+            ERROR_ACCESS_DENIED, ERROR_BAD_NETPATH, ERROR_NETNAME_DELETED, ERROR_SEM_TIMEOUT,
+        };
+        // ネットワークが一瞬途切れた・相手が落ちている・権限が無いだけで表示中フォルダーから
+        // 飛ばされてはいけない。実機のマップネットワークドライブでは `Path::exists()` が
+        // 39.7 秒待った末に「無い」と答える瞬間が実在した（#1198）。
+        for code in [
+            ERROR_BAD_NETPATH.0,
+            ERROR_NETNAME_DELETED.0,
+            ERROR_SEM_TIMEOUT.0,
+            ERROR_ACCESS_DENIED.0,
+        ] {
+            assert_eq!(presence_from_error(code), PathPresence::Unknown, "{code}");
+            assert!(!presence_from_error(code).is_missing());
+        }
+    }
+
+    /// 途中に `.` を挟んだ実在パスを「消えた」と誤判定しないこと（PR#1204 レビュー指摘）。
+    ///
+    /// verbatim パスでは `.` が解決されないため、`C:\foo\.\bar` を素通しで `\\?\` 化すると
+    /// 実在するのに `Missing` になる。`Path::components()` は途中の `.` を正規化して落とすので、
+    /// そちらでガードすると素通りする——**同じ絵を実ファイルシステムで固定する**。
+    #[test]
+    fn path_presence_handles_dot_segments_in_real_paths() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let inner = tmp.path().join("foo").join("bar");
+        std::fs::create_dir_all(&inner).expect("create_dir_all");
+
+        let dotted = tmp.path().join("foo").join(".").join("bar");
+        assert_eq!(path_presence(&dotted), PathPresence::Present);
+
+        let dotdot = tmp.path().join("foo").join("bar").join("..").join("bar");
+        assert_eq!(path_presence(&dotdot), PathPresence::Present);
+
+        // 実在しないものは `.` を挟んでも Missing のまま（ガードで甘くなっていない）。
+        let gone = tmp.path().join("foo").join(".").join("no-such-child");
+        assert_eq!(path_presence(&gone), PathPresence::Missing);
+    }
+
+    /// 末尾ピリオド / スペースを含むパスは**その名前の項目**について答えること（#1719）。
+    ///
+    /// # PR#1204 のときとは答えが変わっている
+    ///
+    /// 元はここが「置き換え前の `Path::exists()`（＝通常名前空間）と同じ答えになること」を
+    /// 固定していた。通常名前空間は `foo.\bar` を `foo\bar` に解決するので、`foo` しか無くても
+    /// `Present` を返すのが正しい、という契約だった。
+    ///
+    /// #1706 / #1719 でその前提が消えた。一覧も照会も「その名前の項目」を指すようになったため、
+    /// `foo.\bar` は**開けない**（`PathNotFound`）。ここだけ通常名前空間に合わせると
+    /// **開けないフォルダーを「健在」と答える**ことになり、しかも隣が消えた / 増えたときに
+    /// 表示中フォルダーの生死を隣で判定してしまう。よって基準は [`exists`] 側へ揃える。
+    ///
+    /// #1198 が守っているのは `.` / `..` を含むパス（`path_presence_handles_dot_segments_in_real_paths`）
+    /// で、そちらは今も通常名前空間の解決を保つ。
+    #[test]
+    fn path_presence_answers_about_the_named_item_for_trailing_dot_and_space() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(tmp.path().join("foo").join("bar")).expect("create_dir_all");
+
+        // `foo.` という名前の項目は無い（在るのは `foo`）ので Missing。
+        let via_dot = tmp.path().join("foo.").join("bar");
+        assert_eq!(path_presence(&via_dot), PathPresence::Missing);
+        assert_eq!(
+            path_presence(&tmp.path().join("foo").join("bar.")),
+            PathPresence::Missing
+        );
+        assert_eq!(
+            path_presence(&tmp.path().join("foo").join("bar ")),
+            PathPresence::Missing
+        );
+
+        // 実在する異常名なら Present（「常に Missing」で通る実装になっていないこと）。
+        let real_dot = tmp.path().join("dotdir.");
+        std::fs::create_dir(win32_path::exact_path(&real_dot)).expect("create dotdir.");
+        assert_eq!(path_presence(&real_dot), PathPresence::Present);
+
+        // 判定基準は一覧・照会側（`exists`）と一致していること。ここが割れると、
+        // 「開けるのに消えたと言われる」か「開けないのに健在と言われる」のどちらかになる。
+        for p in [
+            via_dot,
+            tmp.path().join("foo").join("bar."),
+            tmp.path().join("foo").join("bar "),
+            // 中間セグメントの末尾スペースは通常名前空間でも解決されない（＝どちらも「無い」）。
+            tmp.path().join("foo ").join("bar"),
+            real_dot,
+            tmp.path().join("foo").join("bar"),
+        ] {
+            assert_eq!(
+                path_presence(&p) != PathPresence::Missing,
+                exists(&p),
+                "{p:?} は exists() と同じ答えになるべき"
+            );
+        }
+    }
+
+    /// [`exists_from_probe`] が「確実に無い」（`Missing`）だけを `Ok(false)` に畳むこと（#2140）。
+    ///
+    /// **Unknown を `Ok(false)` に畳む変異**（Issue の欠陥そのもの——NAS の瞬断が
+    /// 「パスが見つかりません」に化ける）と、**Missing を `Err` にする変異**（通常の不在確認まで
+    /// エラー扱いになる）の両方でこのテストが落ちる。
+    #[test]
+    fn try_exists_folds_only_confirmed_absence_to_false() {
+        use windows::Win32::Foundation::{
+            ERROR_ACCESS_DENIED, ERROR_BAD_NET_NAME, ERROR_BAD_NETPATH, ERROR_FILE_NOT_FOUND,
+            ERROR_INVALID_DRIVE, ERROR_INVALID_NAME, ERROR_NETNAME_DELETED, ERROR_PATH_NOT_FOUND,
+            ERROR_SEM_TIMEOUT,
+        };
+
+        for code in [
+            ERROR_FILE_NOT_FOUND.0,
+            ERROR_PATH_NOT_FOUND.0,
+            ERROR_INVALID_NAME.0,
+            ERROR_INVALID_DRIVE.0,
+        ] {
+            assert!(
+                matches!(exists_from_probe(Err(code)), Ok(false)),
+                "確実な不在 {code} は Ok(false): {:?}",
+                exists_from_probe(Err(code))
+            );
+        }
+
+        for code in [
+            ERROR_BAD_NETPATH.0,
+            ERROR_NETNAME_DELETED.0,
+            ERROR_BAD_NET_NAME.0,
+            ERROR_SEM_TIMEOUT.0,
+            ERROR_ACCESS_DENIED.0,
+        ] {
+            match exists_from_probe(Err(code)) {
+                Err(AppError::Io(e)) => {
+                    assert_eq!(e.raw_os_error(), Some(code as i32), "code={code}");
+                }
+                other => panic!("code={code} は Err(AppError::Io) を期待: {other:?}"),
+            }
+        }
+
+        assert!(matches!(
+            exists_from_probe(Ok(FILE_ATTRIBUTE_DIRECTORY.0)),
+            Ok(true)
+        ));
+    }
+
+    /// 到達不能な UNC 共有への `GetFileAttributesW` が実機でどう分類されるかのライブ検証
+    /// （#2140）。CI 非対象・実機検証用:
+    /// `cargo test --lib try_exists_unreachable_share_probe -- --ignored --nocapture`。
+    ///
+    /// SMB クライアントの状態（DNS 解決の失敗か、名前解決後の接続失敗か等）によって
+    /// 53 / 67 / 1231 のどれかになるので値は固定しない。**`Err(AppError::Io)` であること**
+    /// （＝ `Ok(false)` へ畳まれていないこと）だけを固定する。
+    #[test]
+    #[ignore]
+    fn try_exists_unreachable_share_probe() {
+        let path = Path::new(r"\\127.0.0.1\nosuchshare\x.txt");
+
+        let result = try_exists(path);
+        println!(
+            "try_exists({path:?}) = {result:?}, raw_os_error = {:?}",
+            match &result {
+                Err(AppError::Io(e)) => e.raw_os_error(),
+                _ => None,
+            }
+        );
+        assert!(
+            matches!(result, Err(AppError::Io(_))),
+            "到達不能な共有は判定不能 Err のはず: {result:?}"
+        );
+
+        assert!(!exists(path), "exists() は Err を false へ畳む");
+        assert_eq!(
+            path_presence(path),
+            PathPresence::Unknown,
+            "path_presence も在る側（Unknown）に倒すはず"
+        );
     }
 }
