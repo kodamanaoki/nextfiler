@@ -33,8 +33,8 @@
 use crate::application::navigator::child_location_of;
 use crate::domain::error::{AppError, ErrorDetail};
 use crate::domain::file_system::{
-    CompressibleFileSystem, FileItem, FileSystem, FileType, ListingSink, RelativeLocation,
-    ShellActionFileSystem, VecSink, WritableFileSystem,
+    CompressibleFileSystem, FileItem, FileSystem, FileType, ListingSink, NameEquivalence,
+    RelativeLocation, ShellActionFileSystem, VecSink, WritableFileSystem,
 };
 use crate::domain::fs_resolver::LocationFileSystemResolver;
 use crate::domain::search_backend::{SearchBackendProvider, SearchIndex, SearchIndexToggle};
@@ -725,6 +725,16 @@ impl FileSystem for SearchFileSystem {
     /// `application::navigator::is_cross_fs_listing` の注記を参照）。
     fn delegation_base(&self) -> Option<&dyn FileSystem> {
         Some(self.base_fs.as_ref())
+    }
+
+    /// 名前をどこまで同一視するかも基底 FS の規則（#970 / #2134）。
+    ///
+    /// 改名・作成・衝突判定を実際に行うのは基底 FS なので、名前の同一視もそちらに従う。
+    /// 既定（`IgnoreCase`）のままだと、大小を区別する基底（`sftp://` / `ftp://` / `s3://` /
+    /// `webdav://`）の検索結果から開いた一括リネームが `A.TXT` と `a.txt` を同名扱いし、
+    /// 存在しない名前を「既存」と断っていた。
+    fn name_equivalence(&self) -> NameEquivalence {
+        self.base_fs.name_equivalence()
     }
 
     fn as_writable(&self) -> Option<&dyn WritableFileSystem> {
@@ -1851,6 +1861,48 @@ mod tests {
         assert!(
             matches!(result, Err(AppError::OperationCancelled)),
             "読み取り中のキャンセルは OperationCancelled で終わるべき: {result:?}"
+        );
+    }
+
+    /// 名前の同一視の規則は基底 FS のもの（#2134）。既定の `IgnoreCase` に落ちると、
+    /// 大小を区別する基底の検索結果から開いた一括リネームが `A.TXT` / `a.txt` を同名扱いする。
+    #[test]
+    fn name_equivalence_follows_the_base_fs() {
+        /// 大小を区別する基底（`sftp://` 等の代役）。一覧は `MockFileSystem` に委譲する。
+        struct ExactNameFs(Arc<MockFileSystem>);
+
+        impl FileSystem for ExactNameFs {
+            fn list_directory(
+                &self,
+                path: &Path,
+                sink: &mut dyn ListingSink,
+                cancel: Option<&AtomicBool>,
+            ) -> Result<(), AppError> {
+                self.0.list_directory(path, sink, cancel)
+            }
+            fn exists(&self, path: &Path) -> bool {
+                self.0.exists(path)
+            }
+            fn list_drives(&self) -> Result<Vec<String>, AppError> {
+                self.0.list_drives()
+            }
+            fn get_item(&self, path: &Path) -> Result<FileItem, AppError> {
+                self.0.get_item(path)
+            }
+            fn name_equivalence(&self) -> NameEquivalence {
+                NameEquivalence::Exact
+            }
+        }
+
+        let fs = SearchFileSystem::new(
+            Arc::new(ExactNameFs(Arc::new(MockFileSystem::new(vec![])))),
+            VirtualPath::Physical(PathBuf::from("/base")),
+            SearchQuery::new("a"),
+        );
+        assert_eq!(
+            fs.name_equivalence(),
+            NameEquivalence::Exact,
+            "検索結果の FS は基底の名前規則をそのまま返すべき"
         );
     }
 
