@@ -100,7 +100,18 @@ Application
 
 例外は **rar と lzh** で、`unrar::Archive::new` / `delharc::parse_file` が**パスから直接開く**
 API しか公開していないため乗っていない（`cancel` も受け取るだけで使わない。各 provider の
-`impl` 直前のコメント）。この 2 形式では NAS の瞬断は再開されず、素の I/O エラーがそのまま出る。
+`impl` 直前のコメント）。この 2 形式では NAS の瞬断は再開されない。失敗の出方は 2 形式で違う——
+lzh は開く失敗（`delharc::parse_file`）だけ `io::Error` を素通しで `raw_os_error` 付きの `Io` になり、
+走査（`next_file`）の失敗は `LhaDecodeError` ごと `ArchiveError` に潰されたまま（未対応）。rar は
+libunrar が OS のエラーコードを `ERAR_EOPEN` / `ERAR_EREAD` に畳んで捨てるため、
+`RarArchiveProvider::classify` が `UnrarError::code` でファイル側（`EOpen` / `EClose` /
+`EWrite` / `ECreate`）を `Io`（種別 `Other`、`raw_os_error()` は `None`）に、それ以外
+（`BadArchive` / `BadData` / `UnknownFormat` …）を `ArchiveError` に振り分ける（#2141。
+**`ERead` は `ArchiveError` 側**——libunrar は読み取りの失敗 `RARX_READ` と書庫側の異常でも立つ
+`RARX_FATAL`（分割ボリュームの次巻が RAR でない・未知の暗号化バージョン）を同じ `ERAR_EREAD` に
+畳むので識別できない。走査中の瞬断は rar では「書庫が壊れている」に見えたまま。
+`GetLastError` を戻った直後に読めば値は残っていることが多いが、libunrar が `\\?\` 前置で
+`CreateFile` を掛け直してから戻るので契約ではなく、採らない）。
 新しい形式のクレートも `Read + Seek` を受け取る入口が無いなら同じ例外になるが、その場合は
 provider にその旨をコメントで残し、この段落の例外に足すこと。
 
@@ -251,8 +262,9 @@ metadata を持たない）。`fs::metadata(path)` → `open(path)` の 2 操作
 > [!IMPORTANT]
 > **`exists()` は「確かに無い」と「読めなかった」を分ける（`Result<bool, AppError>`、#2127）。**
 > `ArchiveSchemeProvider::resolve` は `try_exists(internal_path)` が `Ok(false)` のときだけ
-> `AppError::PathNotFound` にし、`Err`（読み口が再開を使い切った `Io`・`ArchivePasswordRequired`・
-> `OperationCancelled`）は理由ごと上げる。provider が失敗を `Ok(false)` に畳むと、NAS の瞬断が
+> `AppError::PathNotFound` にし、`Err`（読み口が再開を使い切った `Io`・`ArchivePasswordRequired`）は
+> 理由ごと上げる。provider の `exists` は `cancel` を受けたときだけ `OperationCancelled` も返すが、
+> `ArchiveFileSystem::try_exists` はトークンを渡さない（`None`）ので、`resolve` 経由では出ない。provider が失敗を `Ok(false)` に畳むと、NAS の瞬断が
 > 「パスが見つかりません」に化け、ヘッダー暗号化 7z の子パスでは**列挙まで辿り着けず、尋ねる
 > 経路ごと消える**（`bool` だった頃に実際に起きていた）。
 >
@@ -383,6 +395,11 @@ enum を持つ（#866）。目的が違うため統合していない——閲�
   展開サイズで事前に判定し、上限を超えるエントリはエラーにする。判定が健全なのは libunrar が
   出力を申告値（`DestUnpSize`）でクランプするため。結果として、上限を超える RAR エントリの
   プレビューはメタ表示に、その中の `.lnk` / `.url` は従来経路へフォールバックする。
+- **失敗は `UnrarError::code` で分類する（#2141）**: `ArchiveSource` に乗らないので `SourceFailure`
+  の記録は無く、`classify` がファイル側のコード（`EOpen` / `EClose` / `EWrite` / `ECreate`）を
+  `Io`、それ以外を `ArchiveError` にする。`ERead` は `RARX_READ` と `RARX_FATAL`（書庫側の異常でも
+  立つ）の合流なので `ArchiveError` 側。OS のエラーコードは libunrar が捨てるので `Io` でも
+  `raw_os_error()` は `None`（上の「例外は rar と lzh」の段落）。
 
 ### SevenZArchiveProvider
 
@@ -399,7 +416,9 @@ enum を持つ（#866）。目的が違うため統合していない——閲�
 - **エントリ境界でキャンセルを見る（#2109）**: 逐次形式なので一覧も `exists` も `read_entry` も
   目的のエントリまで（一覧なら末尾まで）本文を読み飛ばす。走査ループ（`list_entries_in` /
   `list_directory_in` / `exists_in` / `read_entry_in`）は各エントリの先頭で `check_cancellation` を
-  呼ぶ。開く処理（`open_tar`）と分けてあるのは、読み口を差し替えたテストから呼ぶため。
+  呼び、**ループを抜けた後にももう 1 回呼ぶ**（最終本文の読み飛ばし中に立ったトークンは次の
+  `next()` が `None` を返すのでループ本体では見えない。PR#2110 レビュー P2、`exists_in` は #2141）。
+  開く処理（`open_tar`）と分けてあるのは、読み口を差し替えたテストから呼ぶため。
 - **失敗は読み口の記録を先に見て分類する（#2120）**: `open_tar_with` が `(tar::Archive, SourceFailure)` を
   返し、走査ループの `map_err` はすべて `tar_failure_or_io`（`failure_or_io` への委譲）を通す。
   `read_entry_in` の本文読み（`read_prefix`）は `io_or_recorded`。`exists_in` も同じ規則で

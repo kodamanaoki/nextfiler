@@ -8,6 +8,7 @@ use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::time::SystemTime;
 use unrar::Archive;
+use unrar::error::{Code, UnrarError};
 
 #[derive(Default)]
 pub struct RarArchiveProvider;
@@ -17,7 +18,36 @@ fn normalize_path(name: &str) -> String {
 }
 
 // この provider の読み口は `unrar::Archive::new`（パスから直接開く）で、`ArchiveSource` を
-// 経由しない。したがって `cancel` は受け取るだけで使わない（#2090）。
+// 経由しない。したがって `cancel` は受け取るだけで使わない（#2090）。読み口の失敗の分類は
+// `classify` が `UnrarError::code` で行う（#2141）。
+
+/// `unrar` の失敗を、環境側（I/O）か書庫側かで `AppError` に振り分ける（#2141）。
+///
+/// `UnrarError` は `code` と `when` しか持たず、OS のエラーコードは libunrar が捨てる
+/// （`CreateFile` の失敗を `ERAR_EOPEN` に畳み、`\\?\` 前置で開き直してから戻るので、戻った
+/// 直後の `GetLastError` も契約ではない）。したがって `Io` にしても `raw_os_error()` は `None` で、
+/// 種別は `Other`。それでも `ArchiveError` に潰すよりは正しい——開けない書庫を
+/// 「書庫が壊れている」と見せず、呼び出し側（`try_exists` の「分からない」側）にも I/O として届く。
+///
+/// **`ERead` は I/O に数えない**（PR#2148 レビュー P2）。libunrar の `RarErrorToDll` は
+/// `RARX_READ`（`ErrorHandler::ReadError`＝読み取りの失敗）だけでなく `RARX_FATAL` も
+/// `ERAR_EREAD` に畳み、後者は書庫側の異常でも立つ——分割ボリュームの次巻が RAR でない
+/// （`Archive::CheckArc`）・巻の途中で暗号化状態が変わる（`volume.cpp`）・未知の暗号化
+/// バージョン（`UnkEncVerMsg`、開くときに `ERead@Open`）。`code` / `when` からは識別できないので、
+/// 曖昧な側は従来どおり `ArchiveError` に残す。走査中の NAS の瞬断が「書庫が壊れている」に
+/// 見える点は rar では直らない。
+fn classify(e: UnrarError) -> AppError {
+    match e.code {
+        // libunrar の `RarErrorToDll`: RARX_OPEN → EOpen（`File::Open` の失敗・次巻が開けない）、
+        // RARX_WRITE → EWrite、RARX_CREATE → ECreate。EClose も閉じられないファイル側の失敗。
+        // どれも書庫側の異常からは立たない。
+        Code::EOpen | Code::EClose | Code::EWrite | Code::ECreate => {
+            AppError::Io(std::io::Error::other(e.to_string()))
+        }
+        _ => AppError::ArchiveError(e.to_string().into()),
+    }
+}
+
 impl ArchiveProvider for RarArchiveProvider {
     fn supported_extensions(&self) -> &[&str] {
         &["rar"]
@@ -30,11 +60,11 @@ impl ArchiveProvider for RarArchiveProvider {
     ) -> Result<Vec<ArchiveEntry>, AppError> {
         let archive = Archive::new(archive_path)
             .open_for_listing()
-            .map_err(|e| AppError::ArchiveError(e.to_string().into()))?;
+            .map_err(classify)?;
 
         let mut entries = Vec::new();
         for result in archive {
-            let header = result.map_err(|e| AppError::ArchiveError(e.to_string().into()))?;
+            let header = result.map_err(classify)?;
             let name = normalize_path(&header.filename.to_string_lossy());
             if name.is_empty() {
                 continue;
@@ -59,7 +89,7 @@ impl ArchiveProvider for RarArchiveProvider {
     ) -> Result<Vec<ArchiveEntry>, AppError> {
         let archive = Archive::new(archive_path)
             .open_for_listing()
-            .map_err(|e| AppError::ArchiveError(e.to_string().into()))?;
+            .map_err(classify)?;
 
         let target_dir = normalize_path(&internal_path.to_string_lossy());
         let target_prefix = if target_dir.is_empty() {
@@ -70,7 +100,7 @@ impl ArchiveProvider for RarArchiveProvider {
 
         let mut raw_entries: Vec<(String, bool, u64, Option<SystemTime>)> = Vec::new();
         for result in archive {
-            let header = result.map_err(|e| AppError::ArchiveError(e.to_string().into()))?;
+            let header = result.map_err(classify)?;
             let path = normalize_path(&header.filename.to_string_lossy());
             if path.is_empty() {
                 continue;
@@ -160,12 +190,12 @@ impl ArchiveProvider for RarArchiveProvider {
 
         let archive = Archive::new(archive_path)
             .open_for_listing()
-            .map_err(|e| AppError::ArchiveError(e.to_string().into()))?;
+            .map_err(classify)?;
 
         let dir_prefix = format!("{}/", path_str);
 
         for result in archive {
-            let header = result.map_err(|e| AppError::ArchiveError(e.to_string().into()))?;
+            let header = result.map_err(classify)?;
             let name = normalize_path(&header.filename.to_string_lossy());
             if name == path_str || name.starts_with(&dir_prefix) {
                 return Ok(true);
@@ -215,12 +245,10 @@ fn read_entry_limited(
 
     let mut cursor = Archive::new(archive_path)
         .open_for_processing()
-        .map_err(|e| AppError::ArchiveError(e.to_string().into()))?;
+        .map_err(classify)?;
 
     loop {
-        let header = cursor
-            .read_header()
-            .map_err(|e| AppError::ArchiveError(e.to_string().into()))?;
+        let header = cursor.read_header().map_err(classify)?;
 
         match header {
             None => break,
@@ -239,14 +267,10 @@ fn read_entry_limited(
                         );
                         return Err(AppError::ArchiveEntryTooLarge(path_str));
                     }
-                    let (data, _) = header
-                        .read()
-                        .map_err(|e| AppError::ArchiveError(e.to_string().into()))?;
+                    let (data, _) = header.read().map_err(classify)?;
                     return Ok(data);
                 }
-                cursor = header
-                    .skip()
-                    .map_err(|e| AppError::ArchiveError(e.to_string().into()))?;
+                cursor = header.skip().map_err(classify)?;
             }
         }
     }
@@ -474,5 +498,119 @@ mod tests {
                 .is_err(),
             "子パスは開こうとして失敗するべき"
         );
+    }
+
+    /// **開けない書庫は `ArchiveError` ではなく `Io` として返る**（#2141）。`unrar` は
+    /// `ArchiveSource` を通らないので `SourceFailure` の記録は無く、`UnrarError::code`（`EOpen`）
+    /// だけが手掛かり。`classify` を `ArchiveError(e.to_string())` に戻す変異で落ちる。
+    /// 4 経路（`open_for_listing` ×3 と `open_for_processing`）をまとめて見る。
+    #[test]
+    fn opening_a_missing_archive_is_reported_as_io() {
+        let provider = RarArchiveProvider;
+        let missing = Path::new("C:/nonexistent/archive.rar");
+        let child = Path::new("hello.txt");
+        let attempts: [(&str, Result<(), AppError>); 4] = [
+            (
+                "list_entries",
+                provider.list_entries(missing, None).map(|_| ()),
+            ),
+            (
+                "list_directory",
+                provider
+                    .list_directory(missing, Path::new(""), None)
+                    .map(|_| ()),
+            ),
+            ("exists", provider.exists(missing, child, None).map(|_| ())),
+            (
+                "read_entry",
+                provider.read_entry(missing, child, None).map(|_| ()),
+            ),
+        ];
+        for (label, result) in attempts {
+            let err = result.expect_err(&format!("{label}: 存在しない書庫で成功した"));
+            assert!(
+                matches!(&err, AppError::Io(e) if e.raw_os_error().is_none()),
+                "{label}: Io 以外で戻った: {err:?}"
+            );
+        }
+    }
+
+    /// 対照: **rar でないファイルは `ArchiveError`のまま**（`BadArchive`）。開く失敗を一律
+    /// `Io` にする変異で落ちる。
+    #[test]
+    fn a_non_rar_file_is_still_an_archive_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let not_rar = dir.path().join("plain.rar");
+        std::fs::write(&not_rar, b"this is not a rar archive").expect("write");
+
+        let err = RarArchiveProvider
+            .exists(&not_rar, Path::new("hello.txt"), None)
+            .expect_err("rar でないファイルで成功した");
+        assert!(
+            matches!(err, AppError::ArchiveError(_)),
+            "ArchiveError 以外で戻った: {err:?}"
+        );
+    }
+
+    /// 対照: **走査中に壊れたヘッダーに当たれば `ArchiveError`**（`BadData@Read`）。fixture を
+    /// 途中で切ると開くところまでは通り、2 件目のヘッダーで落ちる。走査側の `map_err` を
+    /// 一律 `Io` にする変異で落ちる。
+    #[test]
+    fn a_damaged_header_while_walking_is_an_archive_error() {
+        let whole = std::fs::read(fixture_path("test.rar")).expect("fixture");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let truncated = dir.path().join("truncated.rar");
+        std::fs::write(&truncated, &whole[..whole.len() / 2]).expect("write");
+
+        let provider = RarArchiveProvider;
+        let err = provider
+            .list_entries(&truncated, None)
+            .expect_err("切れた書庫の走査が成功した");
+        assert!(
+            matches!(err, AppError::ArchiveError(_)),
+            "ArchiveError 以外で戻った: {err:?}"
+        );
+        // 前提: 開くところは通っている（開けなければ `Io` で上の assert が別の理由で落ちる）。
+        assert!(
+            provider
+                .exists(&truncated, Path::new("hello.txt"), None)
+                .expect("1 件目までは読める"),
+            "1 件目の hello.txt は切る前に在る"
+        );
+    }
+
+    /// `classify` の振り分けを `Code` 全 variant で固定する。`EClose` 等は実ファイルでは
+    /// 作れない（読み口を差し替えられない）ので、ここが唯一の観測点。**`ERead` は書庫側
+    /// （`RARX_FATAL`）も混じるので `ArchiveError` 側**（PR#2148 レビュー P2）。`ERead` を
+    /// `Io` に足す変異で落ちる。
+    #[test]
+    fn classify_maps_file_side_codes_to_io_and_the_rest_to_archive_error() {
+        use unrar::error::When;
+        let io_side = [Code::EOpen, Code::EClose, Code::EWrite, Code::ECreate];
+        let archive_side = [
+            Code::ERead,
+            Code::Success,
+            Code::EndArchive,
+            Code::NoMemory,
+            Code::BadData,
+            Code::BadArchive,
+            Code::UnknownFormat,
+            Code::SmallBuf,
+            Code::Unknown,
+            Code::MissingPassword,
+            Code::EReference,
+            Code::BadPassword,
+        ];
+        for code in io_side {
+            let err = classify(UnrarError::from(code, When::Read));
+            assert!(matches!(err, AppError::Io(_)), "{code:?}: {err:?}");
+        }
+        for code in archive_side {
+            let err = classify(UnrarError::from(code, When::Read));
+            assert!(
+                matches!(err, AppError::ArchiveError(_)),
+                "{code:?}: {err:?}"
+            );
+        }
     }
 }

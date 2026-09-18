@@ -265,6 +265,10 @@ fn exists_in(
             return Ok(true);
         }
     }
+    // 見つからずに末尾まで来た場合も、最終本文の読み飛ばし中に立ったトークンを「無い」より先に
+    // 見る（他の 3 走査と同じ。#2141）。ここで見ないと止めた確認が `Ok(false)`＝「確かに無い」に
+    // なり、それを根拠に後戻りできない側（タグの掃除）が動く。
+    check_cancellation(cancel)?;
 
     Ok(false)
 }
@@ -977,6 +981,32 @@ mod tests {
             "OperationCancelled 以外で戻った: {err}"
         );
         assert_eq!(consumed.get(), CANCEL_AT, "境界を越えて読んだ");
+    }
+
+    /// `exists` も、見つからずに末尾まで走った最終本文の途中で立ったトークンを「無い」より先に
+    /// 見る（#2141。他の 3 走査は PR#2110 レビュー P2 で揃えていた）。ループ後の check を消す
+    /// 変異では `Ok(false)`（＝「確かに無い」）で落ちる。
+    #[test]
+    fn exists_reports_a_cancel_during_the_last_body() {
+        let in_last_body = 7 * STRIPE + 512 + 1;
+        let token = AtomicBool::new(false);
+        let (mut archive, consumed) = striped_archive(&token, in_last_body);
+        let err = exists_in(
+            &mut archive,
+            &SourceFailure::new(),
+            Path::new("missing.bin"),
+            Some(&token),
+        )
+        .expect_err("最終本文の途中で止めたのに Ok で返った");
+        assert!(
+            matches!(err, AppError::OperationCancelled),
+            "OperationCancelled 以外で戻った: {err}"
+        );
+        assert!(
+            consumed.get() >= STRIPE_COUNT * STRIPE,
+            "前提が崩れている（最終本文の読み飛ばしまで届いていない: {})",
+            consumed.get()
+        );
     }
 
     /// 対照: トークンが立たなければ読み口は末尾まで流れ、3 操作とも普通に答える
