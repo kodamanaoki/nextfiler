@@ -9844,16 +9844,31 @@ mod tests {
         }
     }
 
-    /// 登録されたタグ追従計画がただ 1 件の `BatchRename` であることを確かめ、その `sources` を返す。
+    /// 登録されたタグ追従計画がただ 1 件の `BatchRename` で、**一括リネームのジョブと同じ
+    /// `JobId`** に載っていることを確かめ、その `sources` を返す。
+    ///
+    /// 完了処理（`UndoController::handle_completion`）は完了したジョブの ID で `tag_follow` を
+    /// 引くので、`pending` の `ForwardBatchRename` と別の ID で登録されると、両方に 1 件ずつ
+    /// あっても追従は発火しない。件数と中身だけでなく、同じキーで両方を引けることまで固定する。
     fn the_only_batch_rename_follow_plan(
         state: &WindowState,
     ) -> &std::collections::HashMap<PathBuf, String> {
+        use crate::presentation::windows::window_state::undo_controller::JobHistoryContext;
+
         assert_eq!(
             state.ui.undo.tag_follow.len(),
             1,
             "タグ追従の計画がちょうど 1 件登録されること"
         );
-        match state.ui.undo.tag_follow.values().next().unwrap() {
+        let (job_id, plan) = state.ui.undo.tag_follow.iter().next().unwrap();
+        assert!(
+            matches!(
+                state.ui.undo.pending.get(job_id),
+                Some(JobHistoryContext::ForwardBatchRename(_))
+            ),
+            "追従計画は一括リネームのジョブ（pending の ForwardBatchRename）と同じ JobId に載ること: {job_id:?}"
+        );
+        match plan {
             crate::application::tag_follow::TagFollowPlan::BatchRename { sources } => sources,
             other => panic!("BatchRename の追従計画であるべき: {other:?}"),
         }
@@ -9868,7 +9883,6 @@ mod tests {
     /// この食い違いは見えない——2 行とも Google Drive にして、鍵と値の形が違う場所で固定する。
     #[test]
     fn a_tag_listing_batch_rename_registers_a_follow_plan_keyed_by_boundary_path() {
-        use crate::presentation::windows::window_state::undo_controller::JobHistoryContext;
         use crate::tests::mocks::MockFileSystem;
         use std::sync::Arc;
 
@@ -9902,13 +9916,6 @@ mod tests {
                 .map(|(p, _)| p.clone())
                 .collect::<Vec<_>>(),
             [PathBuf::from("abc123"), PathBuf::from("def456")],
-        );
-        assert!(
-            matches!(
-                state.ui.undo.pending.values().next(),
-                Some(JobHistoryContext::ForwardBatchRename(_))
-            ),
-            "一括リネームのジョブが投入され Undo 文脈が登録されること"
         );
 
         let expected: std::collections::HashMap<PathBuf, String> = rows
