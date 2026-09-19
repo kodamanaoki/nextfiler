@@ -13,10 +13,14 @@
 //! - **検索の起点**（`search://` のバックエンド, #652）… 1 回だけ解決し、以後はその 1 つの
 //!   基底 FS を走査・委譲に使う。
 //! - **タグ集約の項目**（`tag://{id}`, #1318）… **項目ごとに**解決する。付与されたアイテムは
-//!   あらゆる場所にあるので、1 つの基底では表せない。
+//!   あらゆる場所にあるので、1 つの基底では表せない。実体は続く `get_item` が引くので、
+//!   門番を持たない [`resolve_location_unverified`](
+//!   LocationFileSystemResolver::resolve_location_unverified) を使う（#2142）。
 //! - **タグ掃除**（#1319 / #2138）… 付与キーごとに背景スレッドで解決し、`try_exists` で
-//!   実体を確かめる。門番を持たない [`resolve_location_unverified`](
-//!   LocationFileSystemResolver::resolve_location_unverified) を使う。
+//!   実体を確かめる。集約の項目と同じ理由で門番なしの `resolve_location_unverified` を使う。
+//!
+//! 門番つきの [`resolve_location`](LocationFileSystemResolver::resolve_location) を引くのは
+//! 検索の起点だけ。
 //!
 //! 使う側ごとに別々のトレイトを持たせない（かつては `SearchBaseResolver` という検索専用の
 //! 名前だった）のは、**同じ 1 つの実装**（`SchemeLocationResolver`）が全部に答えるため。
@@ -52,7 +56,8 @@ pub trait LocationFileSystemResolver: Send + Sync {
     /// `location` の**場所**を読める `FileSystem` を返すが、`location` 自身の実在は確かめない
     /// （#2138）。[`resolve_location`](Self::resolve_location) は書庫（`archive://`）と
     /// シェル（`shell://`）で「そのパスが在るか」の門番を持ち、無ければ `PathNotFound` を
-    /// 返す。呼ぶ側が自分で `try_exists` 等を引くとき（タグ掃除）はその門番が二重になり、
+    /// 返す。呼ぶ側が自分で実在を引くとき（タグ集約の項目は `get_item`、タグ掃除は
+    /// `try_exists`。#2142 / #2138）はその門番が二重になり、
     /// 書庫では同じ書庫を 2 回開くうえ、門番の `Err` と「確かに無い」の区別が呼ぶ側に
     /// 届かない。エラーの契約は `resolve_location` と同じ（未ログイン・未設定は同じ `Err`）。
     fn resolve_location_unverified(

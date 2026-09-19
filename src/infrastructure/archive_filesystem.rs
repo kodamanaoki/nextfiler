@@ -175,7 +175,6 @@ impl FileSystem for ArchiveFileSystem {
         // アーカイブ内での ".." は特殊な ParentDir として扱う必要はない（親の物理パスやアーカイブ内フォルダーになる）
         // ただし、list_directory で ".." を作っているのと整合性を取る
         if path == Path::new("..") {
-            let _is_root = true; // 仮定：親を取得しようとしている
             return Ok(FileItem::new(
                 "..".to_string(),
                 PathBuf::from(".."),

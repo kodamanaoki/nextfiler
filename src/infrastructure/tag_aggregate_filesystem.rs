@@ -592,7 +592,8 @@ mod tests {
     /// 答えるのは `resolve_location_unverified` だけで、`resolve_location` は常に
     /// `PathNotFound`（#2142）。書庫・シェルの解決は実在の門番を持ち、集約側がそちらを引くと
     /// 項目ごとに書庫を 2 回読む。門番が弾く形を固定しておくと、集約側の解決口を
-    /// `resolve_location` へ戻す変異で本モジュールの列挙・委譲テストがすべて赤になる。
+    /// `resolve_location` へ戻す変異で、本モジュールのうち**項目が出る／委譲先へ届くことを
+    /// 期待する**テストが赤になる（解決口に触れないテストは変異でも緑）。
     #[derive(Default)]
     struct StubResolver {
         by_prefix: Vec<(String, Arc<dyn FileSystem>)>,
