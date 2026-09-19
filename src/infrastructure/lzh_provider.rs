@@ -8,9 +8,11 @@ use crate::infrastructure::local_filesystem::archive_source::{
 };
 use crate::infrastructure::transfer_utils::check_cancellation;
 use delharc::{LhaDecodeReader, LhaError};
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::io::{self, Read};
 use std::path::Path;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::SystemTime;
@@ -228,6 +230,67 @@ fn ts_to_system_time(ts: delharc::TimestampResult) -> Option<SystemTime> {
     }
 }
 
+/// 読み口が渡したバイト数の観測口（[`Counted`] の外側ハンドル、[`SourceFailure`] と同じ形）。
+///
+/// `LhaDecodeReader` は内側の読み口への参照を出さない（`into_inner` / `take_inner` だけ）ので、
+/// 走査の途中で「どこまで読んだか」を知るには読み口の外に複製ハンドルを置くしかない。
+#[derive(Clone, Default)]
+struct Consumed(Rc<Cell<u64>>);
+
+impl Consumed {
+    fn get(&self) -> u64 {
+        self.0.get()
+    }
+
+    fn add(&self, n: u64) {
+        self.0.set(self.0.get() + n);
+    }
+}
+
+/// `read` が返したバイト数を数えるだけの読み口（#2159）。
+///
+/// 数えるのは**実際に渡した**バイトだけ。`ArchiveSource` の再開は `read` の中で完結して
+/// 同じ位置から続きを返すので、瞬断で読み直した分は二重に数えない。
+struct Counted<R> {
+    inner: R,
+    consumed: Consumed,
+}
+
+impl<R> Counted<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            inner,
+            consumed: Consumed::default(),
+        }
+    }
+
+    /// 復号器へ渡す前に取る複製ハンドル。
+    fn consumed(&self) -> Consumed {
+        self.consumed.clone()
+    }
+}
+
+impl<R: Read> Read for Counted<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.consumed.add(n as u64);
+        Ok(n)
+    }
+}
+
+/// 開いた書庫の走査に要る 3 点。走査ループ（[`entries_in`] / [`read_entry_in`]）はこれを
+/// 値で受け取って読み口を消費する。
+///
+/// `consumed` は `reader` の内側の読み口と同じものを指すハンドルであること（`open_lzh_with` が
+/// 組む。テストで `Counted` 以外の読み口を使うときは、その読み口が持つハンドルを渡す）。
+struct OpenedLzh<R: Read> {
+    reader: LhaDecodeReader<R>,
+    /// 読み口の失敗の記録（`Io` と `ArchiveError` の分類に使う）。
+    failure: SourceFailure,
+    /// 読み口が渡した累計バイト数（本文の途中で切れた書庫の検出に使う）。
+    consumed: Consumed,
+}
+
 /// 書庫を開いて先頭のヘッダーまで読む。読み口は `ArchiveSource`、失敗の記録
 /// （[`SourceFailure`]）も呼び出し元へ返す（tar の `open_tar` と同形、#2149）。
 ///
@@ -237,7 +300,7 @@ fn ts_to_system_time(ts: delharc::TimestampResult) -> Option<SystemTime> {
 fn open_lzh<'a>(
     archive_path: &Path,
     cancel: Option<&'a AtomicBool>,
-) -> Result<(LhaDecodeReader<ArchiveSource<'a>>, SourceFailure), AppError> {
+) -> Result<OpenedLzh<Counted<ArchiveSource<'a>>>, AppError> {
     let source = ArchiveSource::open(archive_path, cancel).map_err(AppError::Io)?;
     open_lzh_with(source)
 }
@@ -245,14 +308,21 @@ fn open_lzh<'a>(
 /// 読み口を受け取る側。テストは失敗を差し込んだ読み口（`testing::Script`）をここへ渡す。
 ///
 /// 先頭のヘッダーは `LhaDecodeReader::new` がここで読むので、開く失敗も走査と同じ規則
-/// （[`lzh_failure_or_io`]）で分類する。復号器へ渡す前に `failure()` の複製ハンドルを取る。
+/// （[`lzh_failure_or_io`]）で分類する。復号器へ渡す前に `failure()` / `consumed()` の
+/// 複製ハンドルを取る。
 fn open_lzh_with<'a, O: SourceOpener + 'a>(
     source: ArchiveSource<'a, O>,
-) -> Result<(LhaDecodeReader<ArchiveSource<'a, O>>, SourceFailure), AppError> {
+) -> Result<OpenedLzh<Counted<ArchiveSource<'a, O>>>, AppError> {
     let failure = source.failure();
-    let reader =
-        LhaDecodeReader::new(source).map_err(|e| lzh_failure_or_io(&failure, LhaError::from(e)))?;
-    Ok((reader, failure))
+    let counted = Counted::new(source);
+    let consumed = counted.consumed();
+    let reader = LhaDecodeReader::new(counted)
+        .map_err(|e| lzh_failure_or_io(&failure, LhaError::from(e)))?;
+    Ok(OpenedLzh {
+        reader,
+        failure,
+        consumed,
+    })
 }
 
 /// `delharc` の失敗を、**読み口の記録を先に見てから** `ArchiveError` へ落とす（#2149）。
@@ -279,21 +349,77 @@ fn lzh_read_failure_or_io(failure: &SourceFailure, e: AppError) -> AppError {
     })
 }
 
+/// 今のヘッダーの本文が終わる位置（読み口の累計バイト数で）。**ヘッダーを読んだ直後に呼ぶ。**
+///
+/// `LhaHeader::read` は `Parser` が要求量ちょうど `read_exact` する（先読み無し。level 2 の
+/// パディング 1 バイトも、level 1 の拡張ヘッダーもこの中で読み切る）ので、戻った時点の累計が
+/// 本文の先頭。`delharc` はそこから `header.compressed_size`（level 1 は拡張ヘッダー分を引いた
+/// 後の値）の `Take` を復号器に渡す。復号器の `new` は先読みしない（`BitStream::new` は
+/// バッファを空で作る）ので、`next_file` / `LhaDecodeReader::new` が戻った直後なら、
+/// どの level・圧縮法でも「累計 + `compressed_size`」が本文の終端に一致する。
+fn body_end_of<R: Read>(reader: &LhaDecodeReader<R>, consumed: &Consumed) -> u64 {
+    consumed
+        .get()
+        .saturating_add(reader.header().compressed_size)
+}
+
+/// 走査の終端（`next_file` が `Ok(false)` を返した直後）で呼ぶ。否定側の答え（一覧の完了・
+/// `exists` の `Ok(false)`・`read_entry` の「見つからない」）の**直前**に置く唯一の合流点（#2159）。
+///
+/// 1. 最終本文の読み飛ばし中に立ったトークン（`next_file` が `Ok(false)` を返すのでループ本体
+///    では見えない。tar の PR#2110 レビュー P2 と同じ穴）。
+/// 2. **本文の途中で切れた書庫**。`delharc` の `next_file` は前の本文を `discard_to_end` で
+///    EOF まで読むだけで `Take` の残量を見ず、続く `LhaHeader::read` は EOF を `Ok(None)`＝正常な
+///    終端と読む。そのままだと切断位置までの部分一覧が `Ok`、`exists` が切断以降を `Ok(false)`
+///    （「確かに無い」＝タグ掃除 #2138 / Undo #2140 の根拠）になる（rar #2150 と同形）。
+///    正常終端なら累計は「本文の終端」（終端バイト無しの EOF）か「本文の終端 + 1」（終端バイト
+///    `0x00`）なので、届いていなければ切断。追加 I/O は無い。
+///
+/// 見つかった側（`Ok(true)`）は通さない——次のヘッダーが読めたことが前の本文が揃っていた証拠。
+/// **検出できない限界**: 本文の終端ちょうどで切れた（終端バイトだけ欠けた）書庫は、終端マーカーを
+/// 書かない正常な書庫と区別できない（`delharc` も EOF を終端と読む）。
+fn end_of_walk(
+    consumed: &Consumed,
+    body_end: u64,
+    cancel: Option<&AtomicBool>,
+) -> Result<(), AppError> {
+    check_cancellation(cancel)?;
+    let consumed = consumed.get();
+    if consumed < body_end {
+        return Err(AppError::ArchiveError(
+            format!(
+                "archive is truncated: the body of the last entry extends to {body_end} \
+                 but the stream ends at {consumed} bytes"
+            )
+            .into(),
+        ));
+    }
+    Ok(())
+}
+
 /// LZH アーカイブの全エントリを列挙して返す。
 ///
 /// `next_file` は前のエントリの本文を読み飛ばしてから次のヘッダーを読む逐次形式なので、
 /// 一覧だけでもストリーム全体を読み切る。読み口のトークンは再開待ちにしか効かないため、
 /// **エントリ境界で自分でもキャンセルを見る**（tar と同じ、#2109）。
 fn entries_in<R: Read>(
-    mut reader: LhaDecodeReader<R>,
-    failure: &SourceFailure,
+    opened: OpenedLzh<R>,
     decoder: &CodePageDecoder,
     cancel: Option<&AtomicBool>,
 ) -> Result<Vec<ArchiveEntry>, AppError> {
+    let OpenedLzh {
+        mut reader,
+        failure,
+        consumed,
+    } = opened;
+    let failure = &failure;
     let mut entries = Vec::new();
+    // ループ先頭で毎回控え、`Ok(false)` で抜けた後に読む（最後のヘッダーの本文の終端）。
+    let mut body_end;
 
     loop {
         check_cancellation(cancel)?;
+        body_end = body_end_of(&reader, &consumed);
         let path_str = normalize_path(&decode_lzh_path(reader.header(), decoder));
 
         if !path_str.is_empty() {
@@ -319,10 +445,8 @@ fn entries_in<R: Read>(
             break;
         }
     }
-    // 最終エントリの本文を読み飛ばしている間に立ったトークンは、`next_file` が `Ok(false)` を
-    // 返すのでループ本体では見られない。ここで見ないと取り消した一覧が `Ok` で成功扱いになる
-    // （合流点は `Err` しか畳まない。tar の PR#2110 レビュー P2 と同じ穴）。
-    check_cancellation(cancel)?;
+    // 一覧の完了は否定側の答え（「これで全部」）なので、取り消しと切断を先に見る。
+    end_of_walk(&consumed, body_end, cancel)?;
 
     Ok(entries)
 }
@@ -483,8 +607,8 @@ fn read_entry_limited(
     decoder: &CodePageDecoder,
     cancel: Option<&AtomicBool>,
 ) -> Result<Vec<u8>, AppError> {
-    let (reader, failure) = open_lzh(archive_path, cancel)?;
-    read_entry_in(reader, &failure, entry_path, limit, decoder, cancel)
+    let opened = open_lzh(archive_path, cancel)?;
+    read_entry_in(opened, entry_path, limit, decoder, cancel)
 }
 
 /// 書庫を開いて全エントリを列挙する。`list_entries` / `list_directory` / `exists` の実体。
@@ -493,24 +617,32 @@ fn list_all_entries(
     decoder: &CodePageDecoder,
     cancel: Option<&AtomicBool>,
 ) -> Result<Vec<ArchiveEntry>, AppError> {
-    let (reader, failure) = open_lzh(archive_path, cancel)?;
-    entries_in(reader, &failure, decoder, cancel)
+    let opened = open_lzh(archive_path, cancel)?;
+    entries_in(opened, decoder, cancel)
 }
 
 /// [`read_entry_limited`] の走査側。目的のエントリまで前の本文を読み飛ばすので、
 /// [`entries_in`] と同じくエントリ境界でキャンセルを見る。
 fn read_entry_in<R: Read>(
-    mut reader: LhaDecodeReader<R>,
-    failure: &SourceFailure,
+    opened: OpenedLzh<R>,
     entry_path: &Path,
     limit: u64,
     decoder: &CodePageDecoder,
     cancel: Option<&AtomicBool>,
 ) -> Result<Vec<u8>, AppError> {
+    let OpenedLzh {
+        mut reader,
+        failure,
+        consumed,
+    } = opened;
+    let failure = &failure;
     let target = normalize_path(&entry_path.to_string_lossy().replace('\\', "/"));
+    // ループ先頭で毎回控え、`Ok(false)` で抜けた後に読む（最後のヘッダーの本文の終端）。
+    let mut body_end;
 
     loop {
         check_cancellation(cancel)?;
+        body_end = body_end_of(&reader, &consumed);
         let path_str = normalize_path(&decode_lzh_path(reader.header(), decoder));
 
         if path_str == target {
@@ -524,8 +656,9 @@ fn read_entry_in<R: Read>(
             break;
         }
     }
-    // `entries_in` と同じ終端の穴——最終本文を読み飛ばしている間に立ったトークン。
-    check_cancellation(cancel)?;
+    // 「見つからない」も否定側の答え——`entries_in` と同じ終端の判定を先に通す
+    // （切れた書庫で "Entry not found" と言わない）。
+    end_of_walk(&consumed, body_end, cancel)?;
 
     Err(AppError::ArchiveError(
         format!("Entry not found: {target}").into(),
@@ -535,6 +668,7 @@ fn read_entry_in<R: Read>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::error::ErrorDetail;
     use crate::infrastructure::archive_entry_test_support::summarize;
     use crate::infrastructure::code_page::CP_UTF8;
 
@@ -1219,8 +1353,6 @@ mod tests {
     // --- 読み口（`ArchiveSource`）の失敗の分類とキャンセル境界（#2149） ---
 
     use crate::infrastructure::local_filesystem::archive_source::testing::Script;
-    use std::cell::Cell;
-    use std::rc::Rc;
     use std::sync::atomic::Ordering;
     use windows::Win32::Foundation::ERROR_UNEXP_NET_ERR;
 
@@ -1233,22 +1365,15 @@ mod tests {
     }
 
     /// `Script` を読み口にして `open_lzh_with` で開く（tar の `open_scripted_tar_gz` と同形）。
-    fn open_scripted_lzh(
-        script: Script,
-    ) -> (
-        LhaDecodeReader<ArchiveSource<'static, Script>>,
-        SourceFailure,
-    ) {
+    fn open_scripted_lzh(script: Script) -> OpenedLzh<Counted<ArchiveSource<'static, Script>>> {
         let source = ArchiveSource::with_opener(script, std::time::Duration::ZERO, None)
             .expect("open は成功する");
         open_lzh_with(source).expect("先頭のヘッダーは読み口が失敗する前に読める")
     }
 
     /// 走査を伴う操作。読み口を消費するので値で受け取る関数ポインタで持つ。
-    type ScriptedWalk = fn(
-        LhaDecodeReader<ArchiveSource<'static, Script>>,
-        &SourceFailure,
-    ) -> Result<usize, AppError>;
+    type ScriptedWalk =
+        fn(OpenedLzh<Counted<ArchiveSource<'static, Script>>>) -> Result<usize, AppError>;
 
     /// **開けない書庫は `ArchiveError` ではなく `Io`（`raw_os_error` 付き）として返る**。
     /// `ArchiveSource::open` の失敗は `File::open` の `io::Error` そのもの。5 入口すべてで見る。
@@ -1341,17 +1466,17 @@ mod tests {
         let (_content, bytes) = big_lzh();
         let walks: [(&str, ScriptedWalk); 3] = [
             // 本文の読み飛ばし（`next_file` の `discard_to_end`）で落ちる。
-            ("list_entries", |r, f| {
-                entries_in(r, f, &cp932(), None).map(|v| v.len())
+            ("list_entries", |o| {
+                entries_in(o, &cp932(), None).map(|v| v.len())
             }),
             // 見つからない名前で末尾まで走らせる——同じく読み飛ばしで落ちる。
-            ("read_entry(走査)", |r, f| {
-                read_entry_in(r, f, Path::new("missing.bin"), u64::MAX, &cp932(), None)
+            ("read_entry(走査)", |o| {
+                read_entry_in(o, Path::new("missing.bin"), u64::MAX, &cp932(), None)
                     .map(|v| v.len())
             }),
             // 本文そのものの読み取り（`read_prefix`）で落ちる。
-            ("read_entry(本文)", |r, f| {
-                read_entry_in(r, f, Path::new("big.bin"), u64::MAX, &cp932(), None).map(|v| v.len())
+            ("read_entry(本文)", |o| {
+                read_entry_in(o, Path::new("big.bin"), u64::MAX, &cp932(), None).map(|v| v.len())
             }),
         ];
         for (label, walk) in walks {
@@ -1360,8 +1485,8 @@ mod tests {
             for _ in 0..10 {
                 script.schedule_read_failure(bytes.len() as u64 / 2, ERROR_UNEXP_NET_ERR.0 as i32);
             }
-            let (reader, failure) = open_scripted_lzh(script);
-            let err = walk(reader, &failure).expect_err(&format!(
+            let opened = open_scripted_lzh(script);
+            let err = walk(opened).expect_err(&format!(
                 "{label}: 読み口が失敗し続けているのに走査できてしまった"
             ));
             assert!(
@@ -1381,9 +1506,9 @@ mod tests {
         let script = Script::new(bytes.clone());
         script.schedule_read_failure(bytes.len() as u64 / 2, ERROR_UNEXP_NET_ERR.0 as i32);
         let opens = script.opens.clone();
-        let (reader, failure) = open_scripted_lzh(script);
-        let entries = entries_in(reader, &failure, &cp932(), None)
-            .expect("一過性の失敗は再開して一覧できるべき");
+        let opened = open_scripted_lzh(script);
+        let entries =
+            entries_in(opened, &cp932(), None).expect("一過性の失敗は再開して一覧できるべき");
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].path, "big.bin");
         assert_eq!(opens.get(), 2, "list_entries: 初回 + 再開 1 回のはず");
@@ -1392,16 +1517,9 @@ mod tests {
         let script = Script::new(bytes.clone());
         script.schedule_read_failure(bytes.len() as u64 / 2, ERROR_UNEXP_NET_ERR.0 as i32);
         let opens = script.opens.clone();
-        let (reader, failure) = open_scripted_lzh(script);
-        let read = read_entry_in(
-            reader,
-            &failure,
-            Path::new("big.bin"),
-            u64::MAX,
-            &cp932(),
-            None,
-        )
-        .expect("一過性の失敗は再開して読めるべき");
+        let opened = open_scripted_lzh(script);
+        let read = read_entry_in(opened, Path::new("big.bin"), u64::MAX, &cp932(), None)
+            .expect("一過性の失敗は再開して読めるべき");
         assert_eq!(read, content);
         assert_eq!(opens.get(), 2, "read_entry: 初回 + 再開 1 回のはず");
     }
@@ -1428,23 +1546,129 @@ mod tests {
             "走査: ArchiveError 以外で戻った: {err:?}"
         );
 
-        // 本文読み: 本文の途中で切る。一覧はヘッダーまで読めるので通る（前提の確認）。
+        // 本文読み: 本文の途中で切る。見つかった側（`Ok(true)`）は走査の終端判定を通らないので、
+        // ここで見るのは `read_prefix` の失敗の分類だけ（一覧側の切断検出は下の 2 本）。
         let (_content, bytes) = big_lzh();
         let cut_in_body = dir.path().join("body.lzh");
         std::fs::write(&cut_in_body, &bytes[..bytes.len() / 2]).expect("write");
-        assert_eq!(
-            provider
-                .list_entries(&cut_in_body, None)
-                .expect("ヘッダーは切る前に在る")
-                .len(),
-            1
-        );
         let err = provider
             .read_entry(&cut_in_body, Path::new("big.bin"), None)
             .expect_err("本文の途中で切れたエントリの読み取りが成功した");
         assert!(
             matches!(err, AppError::ArchiveError(_)),
             "本文読み: ArchiveError 以外で戻った: {err:?}"
+        );
+    }
+
+    // --- 本文の途中で切れた書庫の検出（rar の #2150 と同形、#2159） ---
+
+    /// `a.bin`(100 B) / `b.bin`(100 B) の 2 件書庫。level 0 ヘッダーは 2 + 22 + 名前長(5) = 29 B
+    /// なので、各エントリは 129 B、本文の終端は 258、終端バイトを足して 259 B。
+    const TWO_ENTRY_HEADER: usize = 2 + 22 + 5;
+    const TWO_ENTRY_BODY: usize = 100;
+    const TWO_ENTRY_STRIDE: usize = TWO_ENTRY_HEADER + TWO_ENTRY_BODY;
+
+    fn two_entry_lzh() -> Vec<u8> {
+        let bytes = build_lzh(&[
+            (b"a.bin", &[1u8; TWO_ENTRY_BODY]),
+            (b"b.bin", &[2u8; TWO_ENTRY_BODY]),
+        ]);
+        assert_eq!(
+            bytes.len(),
+            2 * TWO_ENTRY_STRIDE + 1,
+            "fixture の前提が崩れている"
+        );
+        bytes
+    }
+
+    /// **本文の途中で切れた書庫は部分一覧の `Ok` にならず、`exists` も `Ok(false)` にならない。**
+    /// `delharc` の `next_file` は本文の読み飛ばしで EOF に当たっても `Ok(false)`＝正常終端と
+    /// 読むので、`end_of_walk` の判定を外す変異では `list_entries` が切断位置までの一覧を `Ok`、
+    /// `exists(切断以降の名前)` が `Ok(false)`（「確かに無い」）、`read_entry(同)` が
+    /// "Entry not found" で落ちる。1 件目の本文の途中と 2 件目（最終）の本文の途中の 2 位置。
+    /// 探す名前は切断より後ろのもの（1 件目で切れば `b.bin`、2 件目で切れば無い名前）——
+    /// 切断より前で見つかる側は `Ok(true)` / 本文読みの `UnexpectedEof`（#2149）で、ここの主題ではない。
+    #[test]
+    fn a_body_truncated_lzh_is_an_archive_error_not_a_partial_listing() {
+        let provider = LzhArchiveProvider::default();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let whole = two_entry_lzh();
+        let cuts = [
+            (
+                "1 件目の本文",
+                TWO_ENTRY_HEADER + TWO_ENTRY_BODY / 2,
+                "b.bin",
+            ),
+            (
+                "2 件目の本文",
+                TWO_ENTRY_STRIDE + TWO_ENTRY_HEADER + TWO_ENTRY_BODY / 2,
+                "c.bin",
+            ),
+        ];
+        for (label, cut, beyond) in cuts {
+            let path = dir.path().join(format!("cut{cut}.lzh"));
+            std::fs::write(&path, &whole[..cut]).expect("write");
+
+            let attempts: [(&str, Result<(), AppError>); 4] = [
+                (
+                    "list_entries",
+                    provider.list_entries(&path, None).map(|_| ()),
+                ),
+                (
+                    "list_directory",
+                    provider
+                        .list_directory(&path, Path::new(""), None)
+                        .map(|_| ()),
+                ),
+                (
+                    "exists",
+                    provider
+                        .exists(&path, Path::new(beyond), None)
+                        .map(|found| assert!(!found, "切断以降の {beyond} が見つかった")),
+                ),
+                (
+                    "read_entry",
+                    provider
+                        .read_entry(&path, Path::new(beyond), None)
+                        .map(|_| ()),
+                ),
+            ];
+            for (entry, result) in attempts {
+                let err = result.err().unwrap_or_else(|| {
+                    panic!("{label}で切った書庫の {entry} が Ok で戻った（部分一覧 / 確かに無い）")
+                });
+                assert!(
+                    matches!(&err, AppError::ArchiveError(ErrorDetail::Raw(m)) if m.contains("truncated")),
+                    "{label}で切った書庫の {entry}: truncated の ArchiveError 以外で戻った: {err:?}"
+                );
+            }
+        }
+    }
+
+    /// 対照: **本文の終端ちょうどで切れた（終端バイト `0x00` だけ欠けた）書庫は正常として通る。**
+    /// 終端マーカーを書かない正常な書庫と区別できないので検出しない（docs の「検出できない
+    /// 限界」）。同時に判定の off-by-one（`<=` にする変異）を止める——それは終端バイトの無い
+    /// 正常な書庫を全部「切れている」にする。
+    #[test]
+    fn a_lzh_cut_exactly_at_the_body_end_is_accepted() {
+        let provider = LzhArchiveProvider::default();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let whole = two_entry_lzh();
+        let path = dir.path().join("no-terminator.lzh");
+        std::fs::write(&path, &whole[..2 * TWO_ENTRY_STRIDE]).expect("write");
+
+        let listed: Vec<String> = provider
+            .list_entries(&path, None)
+            .expect("終端バイトだけ欠けた書庫は正常として一覧できるべき")
+            .into_iter()
+            .map(|e| e.path)
+            .collect();
+        assert_eq!(listed, ["a.bin", "b.bin"]);
+        assert!(
+            !provider
+                .exists(&path, Path::new("c.bin"), None)
+                .expect("終端バイトだけ欠けた書庫の exists は判定できるべき"),
+            "無い名前が見つかった"
         );
     }
 
@@ -1473,18 +1697,19 @@ mod tests {
     }
 
     /// 累計読み取りバイトが `at` 以上になった `read` の直後にトークンを立てる読み口。
-    /// 累計は `consumed` で外から読める（どこまで読み飛ばしたか）。
+    /// 累計は `consumed` で外から読める（どこまで読み飛ばしたか）。本番の `Counted` と同じ
+    /// ハンドル型で持ち、`OpenedLzh::consumed` にもそのまま渡す。
     struct CancelAtOffset<'t> {
         inner: std::io::Cursor<Vec<u8>>,
         token: &'t AtomicBool,
         at: u64,
-        consumed: Rc<Cell<u64>>,
+        consumed: Consumed,
     }
 
     impl Read for CancelAtOffset<'_> {
         fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
             let n = self.inner.read(buf)?;
-            self.consumed.set(self.consumed.get() + n as u64);
+            self.consumed.add(n as u64);
             if self.consumed.get() >= self.at {
                 self.token.store(true, Ordering::Relaxed);
             }
@@ -1493,11 +1718,12 @@ mod tests {
     }
 
     /// `at` でトークンが立つ書庫と、その累計読み取り量の観測口。
+    /// 読み口は `CancelAtOffset`（`ArchiveSource` でない）なので、失敗の記録は空のものを渡す。
     fn striped_archive<'t>(
         token: &'t AtomicBool,
         at: u64,
-    ) -> (LhaDecodeReader<CancelAtOffset<'t>>, Rc<Cell<u64>>) {
-        let consumed = Rc::new(Cell::new(0u64));
+    ) -> (OpenedLzh<CancelAtOffset<'t>>, Consumed) {
+        let consumed = Consumed::default();
         let reader = CancelAtOffset {
             inner: std::io::Cursor::new(make_striped_lzh()),
             token,
@@ -1505,12 +1731,16 @@ mod tests {
             consumed: consumed.clone(),
         };
         let reader = LhaDecodeReader::new(reader).unwrap_or_else(|e| panic!("open: {e}"));
-        (reader, consumed)
+        let opened = OpenedLzh {
+            reader,
+            failure: SourceFailure::new(),
+            consumed: consumed.clone(),
+        };
+        (opened, consumed)
     }
 
-    /// 読み口は `CancelAtOffset`（`ArchiveSource` でない）なので、記録は空のものを渡す。
     type CancelWalk =
-        fn(LhaDecodeReader<CancelAtOffset<'_>>, Option<&AtomicBool>) -> Result<usize, AppError>;
+        fn(OpenedLzh<CancelAtOffset<'_>>, Option<&AtomicBool>) -> Result<usize, AppError>;
 
     /// e3 のヘッダーを読み切った時点（＝トークンが立つ位置）。ここで止まれば e3 の本文は
     /// 読まれず、e4 のヘッダーへも進まない。
@@ -1521,25 +1751,17 @@ mod tests {
     #[test]
     fn walking_stops_at_the_entry_boundary_when_cancelled() {
         let walks: [(&str, CancelWalk); 2] = [
-            ("list_entries", |r, c| {
-                entries_in(r, &SourceFailure::new(), &cp932(), c).map(|v| v.len())
+            ("list_entries", |o, c| {
+                entries_in(o, &cp932(), c).map(|v| v.len())
             }),
-            ("read_entry", |r, c| {
-                read_entry_in(
-                    r,
-                    &SourceFailure::new(),
-                    Path::new("e7.bin"),
-                    u64::MAX,
-                    &cp932(),
-                    c,
-                )
-                .map(|v| v.len())
+            ("read_entry", |o, c| {
+                read_entry_in(o, Path::new("e7.bin"), u64::MAX, &cp932(), c).map(|v| v.len())
             }),
         ];
         for (label, walk) in walks {
             let token = AtomicBool::new(false);
-            let (reader, consumed) = striped_archive(&token, CANCEL_AT);
-            let err = walk(reader, Some(&token))
+            let (opened, consumed) = striped_archive(&token, CANCEL_AT);
+            let err = walk(opened, Some(&token))
                 .expect_err(&format!("{label}: 止められたのに Ok で返った"));
             assert!(
                 matches!(err, AppError::OperationCancelled),
@@ -1561,26 +1783,18 @@ mod tests {
         // e7 のヘッダーを読み切った直後の read（＝e7 の本文の読み飛ばし）でトークンが立つ。
         let in_last_body = 7 * STRIPE + STRIPE_HEADER + 1;
         let walks: [(&str, CancelWalk); 2] = [
-            ("list_entries", |r, c| {
-                entries_in(r, &SourceFailure::new(), &cp932(), c).map(|v| v.len())
+            ("list_entries", |o, c| {
+                entries_in(o, &cp932(), c).map(|v| v.len())
             }),
             // 見つからない名前で末尾まで走らせる。
-            ("read_entry", |r, c| {
-                read_entry_in(
-                    r,
-                    &SourceFailure::new(),
-                    Path::new("missing.bin"),
-                    u64::MAX,
-                    &cp932(),
-                    c,
-                )
-                .map(|v| v.len())
+            ("read_entry", |o, c| {
+                read_entry_in(o, Path::new("missing.bin"), u64::MAX, &cp932(), c).map(|v| v.len())
             }),
         ];
         for (label, walk) in walks {
             let token = AtomicBool::new(false);
-            let (reader, consumed) = striped_archive(&token, in_last_body);
-            let err = walk(reader, Some(&token))
+            let (opened, consumed) = striped_archive(&token, in_last_body);
+            let err = walk(opened, Some(&token))
                 .expect_err(&format!("{label}: 最終本文の途中で止めたのに Ok で返った"));
             assert!(
                 matches!(err, AppError::OperationCancelled),

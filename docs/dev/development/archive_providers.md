@@ -584,8 +584,23 @@ enum を持つ（#866）。目的が違うため統合していない——閲�
   ヘッダーを読む逐次形式なので、tar と同じく走査ループ（`entries_in` / `read_entry_in`）の各エントリ
   先頭と**ループを抜けた後**で `check_cancellation` を呼ぶ（最終本文の読み飛ばし中に立ったトークンは
   `next_file` が `Ok(false)` を返すのでループ本体では見えない。#2109 と同じ穴）。
-  本文の途中で切れた書庫は `next_file` が EOF を終端と読んで**部分一覧を `Ok` で返す**
-  （rar が #2150 で直す前と同じ形。lzh は未対応）。
+- **本文の途中で切れた書庫は読み口の消費バイト数で検出する（#2159）**: `delharc` の `next_file` は
+  前の本文を `discard_to_end` で EOF まで読むだけで `Take` の残量を見ず、続く `LhaHeader::read` は
+  EOF を `Ok(None)`＝正常な終端と読む。そのままだと `list_entries` が切断位置までの部分一覧を
+  `Ok`、`exists` が切断以降を `Ok(false)`（「確かに無い」＝タグ掃除 / Undo の根拠）で返す
+  （rar #2150 と同形）。読み口を `read` が返したバイト数を数える `Counted` で包み
+  （`open_lzh_with`。走査に要る 3 点は `OpenedLzh`＝復号器・失敗の記録・累計バイト数）、
+  各ヘッダーを読んだ直後の累計 + `header.compressed_size` を「本文の終端」として控え
+  （`body_end_of`）、`next_file` が `Ok(false)` を返した直後の `end_of_walk` で累計がそこに届いて
+  いなければ `ArchiveError`。rar と違い**追加 I/O は無い**（`LhaHeader::read` は要求量ちょうど
+  `read_exact` し、復号器の `new` は先読みしないので、どの level・圧縮法でも等式が成立する。
+  level 1 は `delharc` が拡張ヘッダー分を引いた後の `compressed_size` を `Take` に渡すので同じ）。
+  `end_of_walk` は取り消しの検査も兼ねた**走査の終端の唯一の合流点**で、否定側の答え（一覧の
+  完了・`exists` の `Ok(false)`・`read_entry` の「見つからない」）の直前にだけ置く。見つかった側
+  （`Ok(true)`）は通さない——次のヘッダーが読めたことが前の本文が揃っていた証拠。
+  **検出できない限界**: 本文の終端ちょうどで切れた（終端バイト `0x00` だけ欠けた）書庫は、
+  終端マーカーを書かない正常な書庫と区別できない（`delharc` も EOF を終端と読む）。ヘッダーの
+  途中で切れた形は `delharc` の `UnexpectedEof` 合成で先に `ArchiveError` になる（上の #2149）。
 
 ---
 
