@@ -144,20 +144,32 @@ impl FtpProvider {
 /// 一部の行だけ `parse_list_line` が受け付けないサーバーで、その行を黙って飛ばして「無い」と
 /// 表明すると、実在する `ftp://` のキーが掃除される。
 ///
-/// `ls -l` を素通しするサーバー（busybox ftpd 等）が先頭に出す `total N` と空行は既知の
-/// 非エントリ行として除外する（[`is_non_entry_line`]）。これを解析不能に数えると、そのサーバー
-/// では不在の stat が**常に** `Io` になり、掃除も消滅判定も永久に効かなくなる。
+/// `ls -l` を素通しするサーバー（busybox ftpd 等）が先頭に出す要約行 `total N` は、**同じ一覧に
+/// POSIX 形式の行が 1 つでもあるときだけ**非エントリ行として除外する（[`is_ls_total_header`]）。
+/// 無条件に除外すると、裸の名前だけを返すサーバーで `total 12` という実在ファイルが唯一の
+/// 行のとき、それを要約行として捨てて `PathNotFound` を返してしまう（防ぐはずの掃除が再発）。
+/// 逆に要約行を解析不能に数えると、busybox 系では不在の stat が**常に** `Io` になり掃除も
+/// 消滅判定も永久に効かなくなる。POSIX 行を伴わない `total N` だけの一覧（`ls -l` の空
+/// ディレクトリか、裸の名前の `total 12` か）は区別できないので「分からない」側に数える。
+/// 空白だけの行は常に無視する。
 fn stat_from_listing(lines: Vec<String>, parent: &str, remote: &str) -> Result<FileItem, AppError> {
     let target_name = base_name(remote);
     let mut unparsable = 0usize;
-    for line in lines {
-        match parse_list_line(&line) {
+    let mut posix_entries = 0usize;
+    let mut ls_total_header = false;
+    for (index, line) in lines.iter().enumerate() {
+        match parse_list_line(line) {
             Some(file) if file.name() == target_name => {
                 let child = join_remote(parent, file.name());
                 return Ok(to_file_item(&file, &child));
             }
-            Some(_) => {}
-            None if is_non_entry_line(&line) => {}
+            Some(_) => {
+                if ListParser::parse_posix(line).is_ok() {
+                    posix_entries += 1;
+                }
+            }
+            None if line.trim().is_empty() => {}
+            None if index == 0 && is_ls_total_header(line) => ls_total_header = true,
             None => {
                 // 生の行を残す。`list_dir` も同じ行を無言で捨てるので、ここで記録しないと
                 // どのサーバーのどの行形式が `parse_list_line` を通らないのか後から分からない。
@@ -165,6 +177,13 @@ fn stat_from_listing(lines: Vec<String>, parent: &str, remote: &str) -> Result<F
                 unparsable += 1;
             }
         }
+    }
+    if ls_total_header && posix_entries == 0 {
+        log::warn!(
+            "FTP LIST of {parent}: leading `total N` line without any POSIX entry; \
+             cannot tell an ls summary from a bare file name"
+        );
+        unparsable += 1;
     }
     if unparsable > 0 {
         return Err(AppError::Io(std::io::Error::new(
@@ -178,13 +197,10 @@ fn stat_from_listing(lines: Vec<String>, parent: &str, remote: &str) -> Result<F
     Err(AppError::PathNotFound(remote.to_string()))
 }
 
-/// LIST 応答のうち項目を表さない既知の行か。空白だけの行と、`ls -l` の先頭要約 `total N`。
-fn is_non_entry_line(line: &str) -> bool {
-    let trimmed = line.trim();
-    if trimmed.is_empty() {
-        return true;
-    }
-    trimmed
+/// `ls -l` の先頭要約 `total N` の形か。形だけの判定で、要約行として扱ってよいかは
+/// [`stat_from_listing`] が一覧全体（POSIX 行の有無）から決める。
+fn is_ls_total_header(line: &str) -> bool {
+    line.trim()
         .strip_prefix("total ")
         .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
 }
@@ -744,8 +760,8 @@ mod tests {
         assert!(exists_from_lookup::<FileItem>(Err(err)).is_err());
     }
 
-    /// `ls -l` の先頭要約 `total N` と空行は非エントリ行なので、解析不能に数えない。
-    /// 数えると busybox 系のサーバーで不在の stat が常に `Io` になり掃除が永久に効かない。
+    /// `ls -l` の先頭要約 `total N` と空行は、POSIX 行を伴う一覧では非エントリ行なので解析不能に
+    /// 数えない。数えると busybox 系のサーバーで不在の stat が常に `Io` になり掃除が永久に効かない。
     #[test]
     fn test_stat_from_listing_ignores_ls_total_header_and_blank_lines() {
         let err = stat_from_listing(
@@ -757,16 +773,50 @@ mod tests {
         assert!(matches!(err, AppError::PathNotFound(_)), "{err:?}");
     }
 
+    /// 裸の名前だけを返すサーバーで `total 12` という実在ファイルが唯一の行のとき、要約行として
+    /// 捨てて `PathNotFound` にしない（PR#2167 P2）。POSIX 行を伴わない `total N` は
+    /// `ls -l` の空ディレクトリと区別できないので「分からない」。
     #[test]
-    fn test_is_non_entry_line() {
-        assert!(is_non_entry_line("total 12"));
-        assert!(is_non_entry_line("  total 0  "));
-        assert!(is_non_entry_line(""));
-        assert!(is_non_entry_line("\t"));
+    fn test_stat_from_listing_does_not_treat_a_lone_total_line_as_a_header() {
+        for target in ["/pub/total 12", "/pub/missing.txt"] {
+            let err = stat_from_listing(lines(&["total 12"]), "/pub", target)
+                .expect_err("a bare name cannot be matched");
+            assert!(matches!(err, AppError::Io(_)), "{target}: {err:?}");
+            assert!(
+                exists_from_lookup::<FileItem>(Err(err)).is_err(),
+                "{target}"
+            );
+        }
+    }
+
+    /// 先頭以外の `total N` は要約行でなく解析不能行。
+    #[test]
+    fn test_stat_from_listing_counts_a_total_line_after_entries_as_unparsable() {
+        let err = stat_from_listing(lines(&[POSIX_FILE, "total 12"]), "/pub", "/pub/missing.txt")
+            .expect_err("target is not listed");
+        assert!(matches!(err, AppError::Io(_)), "{err:?}");
+    }
+
+    /// DOS 形式の行しか無い一覧の先頭 `total N` も要約行とは確定しない（`ls -l` の要約は
+    /// POSIX 形式にしか付かない）。
+    #[test]
+    fn test_stat_from_listing_needs_a_posix_entry_to_accept_the_total_header() {
+        let dos = "01-01-24  12:00PM                 1024 a.txt";
+        assert!(parse_list_line(dos).is_some(), "fixture must parse as DOS");
+        let err = stat_from_listing(lines(&["total 12", dos]), "/pub", "/pub/missing.txt")
+            .expect_err("target is not listed");
+        assert!(matches!(err, AppError::Io(_)), "{err:?}");
+    }
+
+    #[test]
+    fn test_is_ls_total_header() {
+        assert!(is_ls_total_header("total 12"));
+        assert!(is_ls_total_header("  total 0  "));
         // 数字が続かなければ `total` で始まるファイル名かもしれないので除外しない。
-        assert!(!is_non_entry_line("total"));
-        assert!(!is_non_entry_line("total abc"));
-        assert!(!is_non_entry_line("total 12 extra"));
-        assert!(!is_non_entry_line(GARBAGE));
+        assert!(!is_ls_total_header("total"));
+        assert!(!is_ls_total_header("total abc"));
+        assert!(!is_ls_total_header("total 12 extra"));
+        assert!(!is_ls_total_header(""));
+        assert!(!is_ls_total_header(GARBAGE));
     }
 }
