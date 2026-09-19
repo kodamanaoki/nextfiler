@@ -162,7 +162,7 @@ dispatch_commands! {
     }
 
     menu::IDM_VIEW_SUSPEND_GLOBAL_HIDE => {
-        // 常時非表示パターン（#1457）の一時解除をトグルし、全ペインと可視展開中のツリーノードを取り直す。
+        // 常時非表示パターン（#1457）の一時解除をトグルし、全ペインと現在フォルダーのツリーノードを取り直す。
         ViewSettingsController::toggle_global_hide(state, window);
     }
 

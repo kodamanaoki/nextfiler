@@ -1645,21 +1645,6 @@ impl TreeController {
     /// 「監視は張ったのに取り直さない（またはその逆）」というずれが静かに入るので、
     /// 判定はここ 1 か所に置いて射影だけを変える。
     fn watchable_tree_nodes(state: &WindowState) -> Vec<(NodeHandle, PathBuf)> {
-        Self::visible_expanded_nodes(state)
-            .into_iter()
-            .filter(|(_, vpath)| matches!(vpath, VirtualPath::Physical(p) if p.is_absolute()))
-            .filter_map(|(node, vpath)| Some((node, vpath.as_physical_path()?.clone())))
-            .filter(|(_, path)| state.ui.watch.allows(path, None))
-            .collect()
-    }
-
-    /// 「可視ツリー上に存在し（全祖先が展開済み）かつ展開中」のノード全部（FS を問わない）。
-    ///
-    /// 監視（[`Self::watchable_tree_nodes`]）はここからローカル絶対パスだけを取り、常時非表示
-    /// パターン（#1457）の取り直し（[`Self::reload_visible_expanded_nodes`]）は全部を対象に
-    /// する——展開時のフィルタは FS を問わず効く（`spawn_tree_expansion_job`）ので、取り直しも
-    /// クラウドや書庫のノードを除外しない。
-    fn visible_expanded_nodes(state: &WindowState) -> Vec<(NodeHandle, VirtualPath)> {
         let Some(tv) = &state.ui.tree_view_state.view else {
             return Vec::new();
         };
@@ -1668,8 +1653,13 @@ impl TreeController {
             .tree_view_state
             .item_map
             .iter()
-            .filter(|(node, _)| tv.is_node_visible(**node) && tv.is_node_expanded(**node))
-            .map(|(node, vpath)| (*node, vpath.clone()))
+            .filter(|(node, vpath)| {
+                matches!(vpath, VirtualPath::Physical(p) if p.is_absolute())
+                    && tv.is_node_visible(**node)
+                    && tv.is_node_expanded(**node)
+            })
+            .filter_map(|(node, vpath)| Some((*node, vpath.as_physical_path()?.clone())))
+            .filter(|(_, path)| state.ui.watch.allows(path, None))
             .collect()
     }
 
@@ -1684,15 +1674,43 @@ impl TreeController {
         }
     }
 
-    /// 列挙フィルタ（常時非表示パターン #1457）が変わったとき、可視かつ展開中のノードの子を
-    /// 取り直す。
+    /// 列挙フィルタ（常時非表示パターン #1457）が変わったとき、**各ペインの現在フォルダー**の
+    /// ノードがロード済みならその子を取り直す（隠しファイル表示のトグル #835 と同じ範囲）。
     ///
-    /// 監視対象（`watchable_tree_nodes`）と同じ列挙から、ローカル限定と `watch.allows` の
-    /// 絞りを外した集合——フィルタは FS にも監視の可否にも無関係に効くため。畳まれている
-    /// ノードは次の展開で新しいフィルタを通る。未展開のプレースホルダー（OneDrive の
-    /// ログイン確認等）は展開中でないので含まれない。
-    pub fn reload_visible_expanded_nodes(state: &mut WindowState, hwnd: HWND) {
-        for (node, vpath) in Self::visible_expanded_nodes(state) {
+    /// 「可視かつ展開中のノード全部」を取り直してはいけない——`set_children` は配下の展開を
+    /// 丸ごと置き換えるので、`C:\` やセクション疑似ルートまで取り直すとツリー全体が最上位まで
+    /// 畳まれる（#1457 の実機検証で観測）。展開中の他の
+    /// ノードは次に畳んで開いたときに新しいフィルタを通る。FS は問わない（クラウドの現在
+    /// フォルダーも対象）が、セクション見出しは中身が設定とデバイス列挙で決まり固定順なので
+    /// 除く（`reload_unwatched_current_folders` と同じ判断）。
+    pub fn reload_current_folder_nodes(state: &mut WindowState, hwnd: HWND) {
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let targets: Vec<VirtualPath> = state
+            .ui
+            .pane_manager
+            .panes
+            .iter()
+            .map(|pane| pane.get_current_path().clone())
+            .filter(|vpath| seen.insert(vpath.to_canonical_url()))
+            .collect();
+        for vpath in targets {
+            if crate::application::navigator::is_section_root(
+                &vpath.to_path_buf().to_string_lossy(),
+            ) {
+                continue;
+            }
+            let Some(node) = Self::find_tree_item_by_virtual_path(state, &vpath) else {
+                continue;
+            };
+            let loaded = state
+                .ui
+                .tree_view_state
+                .view
+                .as_ref()
+                .is_some_and(|tv| tv.is_node_loaded(node));
+            if !loaded {
+                continue;
+            }
             Self::reload_tree_children(state, hwnd, node, &vpath.to_path_buf());
         }
     }
@@ -6787,6 +6805,58 @@ mod tests {
                 .contains_key(&f1_node),
             "遷移先が変われば再取得の記録は失効すべき"
         );
+    }
+
+    /// 常時非表示パターンの変更（#1457）で取り直すのは**各ペインの現在フォルダーのノードだけ**。
+    ///
+    /// 「可視かつ展開中のノード全部」を取り直すと、`C:\` のような祖先の `set_children` が
+    /// 配下の展開を丸ごと置き換えてツリーが最上位まで畳まれる（実機で観測）。現在フォルダーが
+    /// ロード済みの祖先の下にあっても、その祖先へは投入しないことを固定する。
+    #[test]
+    fn a_global_hide_change_reloads_only_the_current_folder_node() {
+        let (mut state, _fs, parent, kids) =
+            parent_with_children(vec![dir_item(r"C:\p\a"), dir_item(r"C:\p\b")]);
+        state.services.job_manager = Some(crate::application::job_manager::JobManager::new(
+            state.services.file_operation_notifier.clone(),
+        ));
+        let hwnd = HWND(std::ptr::null_mut());
+
+        // 現在フォルダー `C:\p\a` は未ロード（子を読んでいない）。展開中の祖先 `C:\p` は
+        // 取り直さない＝何も投入しない。
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .navigator
+            .set_current_path_for_test(VirtualPath::from_string(r"C:\p\a"));
+        TreeController::reload_current_folder_nodes(&mut state, hwnd);
+        assert!(
+            state.ui.tree_view_state.in_flight_expansions.is_empty(),
+            "祖先を取り直すとツリーが畳まれる。未ロードの現在フォルダーには投入しない"
+        );
+        assert_eq!(
+            child_names(&state, parent),
+            vec!["a", "b"],
+            "ツリーは触られない"
+        );
+
+        // 現在フォルダーがロード済みの `C:\p` なら、そのノードだけ取り直す。
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .navigator
+            .set_current_path_for_test(VirtualPath::from_string(r"C:\p"));
+        TreeController::reload_current_folder_nodes(&mut state, hwnd);
+        let in_flight: Vec<NodeHandle> = state
+            .ui
+            .tree_view_state
+            .in_flight_expansions
+            .keys()
+            .copied()
+            .collect();
+        assert_eq!(
+            in_flight,
+            vec![parent],
+            "現在フォルダーのノードだけ取り直す"
+        );
+        assert!(!in_flight.iter().any(|n| kids.contains(n)));
     }
 
     /// ファイル操作の完了で、監視の無い FS のカレントフォルダーは取り直される（#1306）。

@@ -369,15 +369,15 @@ impl ViewSettingsController {
     /// 常時非表示パターン（#1457）の一時解除をトグルする。切り替え後の状態（解除中＝`true`）を返す。
     ///
     /// セッション限りで config へは書かない（`GlobalHideState` のモジュール解説）。反映は
-    /// 設定 OK と同じ 2 手順——全ペインの再列挙と、可視かつ展開中のツリーノードの取り直し
-    /// （`app_messages.rs` の `apply_config` 分岐と同じ）。パターン未設定でもフラグは反転する
-    /// （`effective()` は元から `None` なので表示は変わらない）。
+    /// 設定 OK と同じ 2 手順——全ペインの再列挙と、各ペインの現在フォルダーのツリーノードの
+    /// 取り直し（`app_messages.rs` の `apply_config` 分岐と同じ）。パターン未設定でもフラグは
+    /// 反転する（`effective()` は元から `None` なので表示は変わらない）。
     pub fn toggle_global_hide(state: &mut WindowState, window: HWND) -> bool {
         let suspended = state.ui.global_hide.toggle_suspended();
         for pane_index in 0..state.ui.pane_manager.panes.len() {
             let _ = NavigationController::refresh_pane(state, pane_index, None);
         }
-        TreeController::reload_visible_expanded_nodes(state, window);
+        TreeController::reload_current_folder_nodes(state, window);
         suspended
     }
 

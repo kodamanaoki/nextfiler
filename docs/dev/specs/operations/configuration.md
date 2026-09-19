@@ -1063,7 +1063,7 @@ hide_patterns = ['desktop.ini', 'Thumbs.db', '*.tmp']
 - FS を選びません。`search://` の結果・書庫の中・クラウドでも同じパターンが効きます
   （DOpus の global filters と同じ）。検索で `*.tmp` を探しても出ないのはこのためです。
 - 変更は設定ダイアログの OK で反映します。パターン列が変わったときだけ全ペインの再列挙と
-  可視展開中ノードの取り直しまで込みで反映になります（`GlobalHideState::apply_config`）。
+  各ペインの現在フォルダーのツリーノードの取り直しまで込みで反映になります（`GlobalHideState::apply_config`）。他の展開中ノードは次に畳んで開いたときに新しいフィルターを通ります（可視ノード全部を取り直すとツリーが最上位まで畳まれる）。
 - **一時解除はセッション限りで保存しません**（`GlobalHideState::suspended`）。トグルする
   コマンドは [commands.md](commands.md) を参照してください。
 
