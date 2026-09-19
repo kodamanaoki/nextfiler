@@ -40,6 +40,11 @@ pub struct DriveFile {
     /// ショートカットのときだけ**返る。
     #[serde(rename = "shortcutDetails", default)]
     pub shortcut_details: Option<ShortcutDetails>,
+    /// ごみ箱に入っているか（#2165）。`fields` に含めて要求したときだけ返る（要求しなければ
+    /// 既定の `false`）。**親フォルダーがごみ箱に入った子孫も真**——Drive は「明示的に」と
+    /// 「親から」を区別せずこの 1 つで答える。
+    #[serde(default)]
+    pub trashed: bool,
 }
 
 /// ショートカット（`application/vnd.google-apps.shortcut`）の参照先（#1869）。

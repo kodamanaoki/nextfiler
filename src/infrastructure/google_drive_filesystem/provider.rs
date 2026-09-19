@@ -21,8 +21,10 @@ pub const BASE_URL: &str = "https://www.googleapis.com/drive/v3";
 /// `shortcutDetails` を**一覧にも**含めるのが #1869 の要——フォルダーへのショートカットを
 /// フォルダーとして並べる判定材料がこれで、**往復は 1 つも増えない**（`files.list` の
 /// 応答に載る）。
-const FIELDS: &str =
-    "id,name,mimeType,size,modifiedTime,createdTime,shortcutDetails(targetId,targetMimeType)";
+///
+/// `trashed` は [`get_metadata`](GoogleDriveProvider::get_metadata) のため（#2165）。一覧側は
+/// `q` の `trashed = false` が先に絞るので常に偽で返り、値を見る腕は無い。
+const FIELDS: &str = "id,name,mimeType,size,modifiedTime,createdTime,shortcutDetails(targetId,targetMimeType),trashed";
 /// ショートカットの参照先を引くときだけのフィールド（#1869）。[`DriveFile`] は `id` / `name` /
 /// `mimeType` を必須で持つため、`shortcutDetails` だけを要求すると復元に失敗する。
 const SHORTCUT_FIELDS: &str = "id,name,mimeType,shortcutDetails(targetId,targetMimeType)";
@@ -151,6 +153,11 @@ pub(crate) fn escape_drive_literal(s: &str) -> String {
 ///
 /// 一覧（`list_page`）は対象外。Google Drive の列挙は `q` クエリなので、**存在しない親 ID でも
 /// 200 + 空リスト**が返り、そもそも 404 にならない。
+///
+/// **ごみ箱内の項目は 200 で返る**（`trashed: true`）。ここでは畳まない——「無い」に倒すのは
+/// 通常の一覧・存在確認の文脈だけで、その判定は `trashed` を要求する
+/// [`get_metadata`](GoogleDriveProvider::get_metadata) が持つ（#2165）。他の呼び出し
+/// （ショートカット探索・祖先チェーン・`webViewLink`）は要求せず、既定の `false` のまま通る。
 async fn fetch_drive_file(
     http: &CloudHttp<'_>,
     file_id: &str,
@@ -491,6 +498,14 @@ impl CloudProvider for GoogleDriveProvider {
     // 再帰走査は遅いが基底の外を返さない。ここでは正しさを取る。
     // 内容検索（`content:`）も従って非対応のまま（`CloudSearchBackend` が通知する）。
 
+    /// **ごみ箱内の項目は [`AppError::PathNotFound`] に写す**（#2165）。`GET /files/{id}` は
+    /// ごみ箱に入った項目にも 200 を返すが、一覧（[`list_children_page`]）と名前照合
+    /// （[`find_existing`](Self::find_existing)）は `trashed = false` で絞っているので、ここだけ
+    /// 「在る」と答えると、一覧から消えた項目のタグが掃除されず（`try_exists`）、表示中フォルダー
+    /// の消滅判定（`get_item` → `fs_path_presence`、#1310）も「在る」に倒れる。404 と並ぶ
+    /// 2 つ目の「無い」で、Box（ごみ箱内は 404）と同じ境界に揃う。
+    ///
+    /// 親フォルダーがごみ箱に入った子孫も `trashed` が真で返るので、往復はこの 1 本で足りる。
     async fn get_metadata<'a>(
         &'a self,
         http: &'a CloudHttp<'a>,
@@ -498,6 +513,9 @@ impl CloudProvider for GoogleDriveProvider {
     ) -> Result<FileItem, AppError> {
         let file_id = extract_file_id(path);
         let file = fetch_drive_file(http, &file_id, FIELDS).await?;
+        if file.trashed {
+            return Err(AppError::PathNotFound(format!("gdrive://{file_id}")));
+        }
         Ok(file.to_file_item())
     }
 

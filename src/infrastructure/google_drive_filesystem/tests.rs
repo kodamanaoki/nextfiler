@@ -277,6 +277,88 @@ async fn test_get_metadata_keeps_other_failures_as_google_drive_error() {
     }
 }
 
+/// ごみ箱内の項目（200 + `trashed: true`）は [`AppError::PathNotFound`] へ落とす（#2165）。
+///
+/// 一覧は `trashed = false` で絞るのに `files/{id}` は見ないので、そのままだとタグ掃除も表示中
+/// フォルダーの消滅判定も「在る」と読む。Box はごみ箱内が 404 で「無い」なので、そこへ揃える。
+///
+/// モックは `fields` に `trashed` を含む要求にしかマッチしない——要求しなければ応答に載らず、
+/// 判定の材料そのものが無い。
+#[tokio::test]
+async fn test_get_metadata_maps_trashed_to_path_not_found() {
+    let mut server = Server::new_async().await;
+    let m = server
+        .mock(
+            "GET",
+            Matcher::Regex(r"^/files/TRASHED\?fields=.*trashed".to_string()),
+        )
+        .with_status(200)
+        .with_body(r#"{"id":"TRASHED","name":"old.txt","mimeType":"text/plain","trashed":true}"#)
+        .create_async()
+        .await;
+
+    let url = server.url();
+    let client = client();
+    let provider = GoogleDriveProvider::create();
+    let err = provider
+        .get_metadata(&http!(client, url), Path::new("gdrive://TRASHED"))
+        .await
+        .expect_err("trashed item should be reported as missing");
+
+    match err {
+        AppError::PathNotFound(p) => assert!(p.contains("TRASHED"), "対象が分かること: {p}"),
+        other => panic!("expected PathNotFound, got {other:?}"),
+    }
+    m.assert_async().await;
+}
+
+/// 対照: `trashed: false` は従来どおり項目を返す。`trashed` 欠落（要求しなかった応答）は
+/// `test_get_metadata_strips_gdrive_scheme` が同じ `Ok` を固定している。
+#[tokio::test]
+async fn test_get_metadata_keeps_untrashed_item() {
+    let mut server = Server::new_async().await;
+    let _m = server
+        .mock("GET", Matcher::Regex(r"^/files/LIVE".to_string()))
+        .with_status(200)
+        .with_body(r#"{"id":"LIVE","name":"live.txt","mimeType":"text/plain","trashed":false}"#)
+        .create_async()
+        .await;
+
+    let url = server.url();
+    let client = client();
+    let provider = GoogleDriveProvider::create();
+    let item = provider
+        .get_metadata(&http!(client, url), Path::new("gdrive://LIVE"))
+        .await
+        .expect("untrashed item should be returned");
+    assert_eq!(item.name, "live.txt");
+}
+
+/// FS レベル: `try_exists` はごみ箱内を `Ok(false)`、生きている項目を `Ok(true)` にする
+/// （#2165）。`get_metadata` の `PathNotFound` が `exists_from_lookup`（#2139）まで届くことを
+/// 固定する——タグ掃除が見るのはこの値。
+#[test]
+fn try_exists_is_false_for_a_trashed_item_and_true_otherwise() {
+    let mut server = Server::new();
+    let _trashed = server
+        .mock(
+            "GET",
+            Matcher::Regex(r"^/files/TRASHED\?fields=.*trashed".to_string()),
+        )
+        .with_status(200)
+        .with_body(r#"{"id":"TRASHED","name":"old.txt","mimeType":"text/plain","trashed":true}"#)
+        .create();
+    let _live = server
+        .mock("GET", Matcher::Regex(r"^/files/LIVE\?fields=".to_string()))
+        .with_status(200)
+        .with_body(r#"{"id":"LIVE","name":"live.txt","mimeType":"text/plain","trashed":false}"#)
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    assert!(!fs.try_exists(Path::new("TRASHED")).unwrap());
+    assert!(fs.try_exists(Path::new("LIVE")).unwrap());
+}
+
 /// `open_read` は `gdrive://{id}` を裸 id に正規化して `/files/{id}?alt=media` をダウンロードする
 /// （#462, GD→ローカルコピー）。
 #[test]

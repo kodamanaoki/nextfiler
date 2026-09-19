@@ -194,7 +194,7 @@ GET /files?q={query}&fields=...&pageSize=1000&orderBy=folder,name
 ```
 
 - クエリ: `'{parent_id}' in parents and trashed = false`
-- `fields`: `id,name,mimeType,size,modifiedTime,createdTime,shortcutDetails(targetId,targetMimeType)`
+- `fields`: `id,name,mimeType,size,modifiedTime,createdTime,shortcutDetails(targetId,targetMimeType),trashed`
 - `pageSize=1000`（Drive API の上限）
 
 ### 4.2 レスポンスのマッピング
@@ -209,6 +209,7 @@ GET /files?q={query}&fields=...&pageSize=1000&orderBy=folder,name
 | `createdTime` | `created` | 作成日時（#1748）。RFC 3339 → `SystemTime` 変換。`fields` に含めて要求したときだけ返る |
 | `mimeType` | `subkind` | 書き出せるネイティブ形式（`…apps.document` / `.spreadsheet` / `.presentation` / `.drawing` / `.script` / `.video`）に `ItemSubkind::GoogleNative(種別)` を載せる（#1874）。**ショートカットは参照先の種別**。書き出せないネイティブ形式（フォーム・サイト等）と通常のファイルは `None` |
 | `id` | `path` (PathBuf) | `gdrive://{id}` 形式で格納し、後続操作にそのまま渡せるようにする |
+| `trashed` | （`get_metadata` の判定材料） | ごみ箱に入っているか（#2165）。一覧では `q` が先に絞るので常に `false`。`GET /files/{id}` はごみ箱内の項目にも 200 を返すため、`get_metadata` はこれが `true` なら `PathNotFound` に写す（5.1）。**親がごみ箱に入った子孫も `true`** |
 
 > [!NOTE]
 > 一覧から返す各アイテムの `path` は `gdrive://{id}` 形式（ID のみ）。コピー/削除/リネーム時はこの形式の
@@ -304,8 +305,8 @@ id からは分からず、その id を渡してくる側（タブの復元・�
 | 操作 | メソッド | 状態 | Drive REST API |
 | --- | --- | --- | --- |
 | 一覧取得 | `list_directory` | ✅ 実装済 | `GET /files?q=...` |
-| 存在確認 | `exists` / `try_exists` | ✅ 実装済 | `GET /files/{id}?fields=id`（`try_exists` は 404 だけ `Ok(false)`、他の失敗は `Err`、#2139） |
-| アイテム取得 | `get_item` | ✅ 実装済 | `GET /files/{id}?fields=id,name,...` |
+| 存在確認 | `exists` / `try_exists` | ✅ 実装済 | `get_item` と同じ `GET /files/{id}?fields=id,name,...,trashed`（`try_exists` は `PathNotFound` だけ `Ok(false)`、他の失敗は `Err`、#2139）。**ごみ箱内の項目（200 + `trashed: true`）も `Ok(false)`**（#2165）——一覧の `trashed = false` と同じ境界で、Box（ごみ箱内は 404）と揃う |
+| アイテム取得 | `get_item` | ✅ 実装済 | `GET /files/{id}?fields=id,name,...,trashed`。404 と `trashed: true` を `PathNotFound` に写す（#1310 / #2165）。表示中フォルダーの消滅判定（`fs_path_presence`）はこれを見る |
 | ダウンロード | `open_read` | ✅ 実装済 | `GET /files/{id}?alt=media`。ネイティブ形式は本体バイトを持たないので届かない（5.3, #1868）。失敗したらショートカットとして参照先で 1 回だけ引き直す（4.4, #1869） |
 | 書き出し | `open_export` | ✅ 実装済 | `GET /files/{id}/export?mimeType=...`（5.3.1, #1874）。ネイティブ形式を docx / xlsx / pptx / png 等へ変換して持ち出す（形式は設定で選べる, #1885）。**コピーと外部への D&D／貼り付けだけが通る** |
 | アップロード | `open_write` | ✅ 実装済 | `PATCH /upload/.../files/{id}` (media / resumable) |
