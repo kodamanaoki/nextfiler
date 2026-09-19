@@ -1025,6 +1025,77 @@ mod tests {
         archive
     }
 
+    /// level 1 / level 2 のヘッダーを持つ LZH を組み立てる（#2159）。`method` は圧縮法の
+    /// 識別子（`b"-lh5-"` など）で、**本文は復号しないので中身は何でもよい**——一覧の走査は
+    /// 圧縮法に依らず `Take(compressed_size)` を読み飛ばすだけで、復号器はヘッダー直後に
+    /// 作られるが先読みしない。その前提（`body_end_of` の等式）を圧縮法を宣言した書庫で見る。
+    ///
+    /// `delharc` の `LhaHeader::read` が読む順のとおりに並べる（`header/parser.rs`）:
+    /// - level 1: `[0]`=ヘッダーサイズ `[1]`=チェックサム `[2..21]`=基本 19 B（圧縮法・圧縮後
+    ///   サイズ・元サイズ・日時・属性・level）`[21]`=名前長・名前・CRC16・OS 種別・**次ヘッダー
+    ///   サイズ u16**（ヘッダーサイズはここまでを数える）・拡張ヘッダー列（各: 種別 1 B + データ +
+    ///   次サイズ u16）。**圧縮後サイズには
+    ///   拡張ヘッダーの総バイト数を含める**（skip size。`delharc` が引いた値を `Take` に渡す）。
+    ///   チェックサムは `[2..]` から次ヘッダーサイズ u16 まで（拡張ヘッダーは含まない）。
+    /// - level 2: `[0..2]`=ヘッダー全長 u16・基本 19 B・CRC16・OS 種別・次ヘッダーサイズ u16・
+    ///   拡張ヘッダー列・**パディング 1 B**（全長を「読んだ量 + 1」にすると `delharc` がそこで
+    ///   1 B 読む分岐に入る）。名前は拡張ヘッダー `0x01` に置く（基本ヘッダーに名前欄が無い）。
+    fn build_lzh_at(level: u8, method: &[u8; 5], entries: &[(&[u8], &[u8])]) -> Vec<u8> {
+        assert!(level == 1 || level == 2, "level 0 は build_lzh、3 は未対応");
+        let mut archive: Vec<u8> = Vec::new();
+        for (raw_name, body) in entries {
+            // 拡張ヘッダー: level 1 は MS-DOS 属性（0x40）、level 2 はファイル名（0x01）。
+            let mut ext: Vec<u8> = Vec::new();
+            if level == 1 {
+                ext.push(0x40);
+                ext.extend_from_slice(&0x20u16.to_le_bytes());
+            } else {
+                ext.push(0x01);
+                ext.extend_from_slice(raw_name);
+            }
+            ext.extend_from_slice(&0u16.to_le_bytes()); // 次ヘッダーサイズ 0（最後）
+
+            let compressed = if level == 1 {
+                body.len() + ext.len()
+            } else {
+                body.len()
+            };
+            let mut base: Vec<u8> = Vec::new();
+            base.extend_from_slice(method);
+            base.extend_from_slice(&(compressed as u32).to_le_bytes());
+            base.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            base.extend_from_slice(&0u32.to_le_bytes()); // 日時
+            base.push(0x20); // 属性
+            base.push(level);
+            if level == 1 {
+                base.push(raw_name.len() as u8);
+                base.extend_from_slice(raw_name);
+            }
+            base.extend_from_slice(&crc16(body).to_le_bytes());
+            base.push(b'M'); // OS 種別
+            base.extend_from_slice(&(ext.len() as u16).to_le_bytes());
+
+            if level == 1 {
+                // ヘッダーサイズ = `[2..]` の基本部の長さ（次ヘッダーサイズ u16 まで含む。
+                // `delharc` は「先頭 2 B を含めて読んだ量」と比べるので、ここが 2 少ないと
+                // "wrong header size"）。
+                archive.push(base.len() as u8);
+                archive.push(base.iter().fold(0u8, |acc, b| acc.wrapping_add(*b)));
+                archive.extend_from_slice(&base);
+                archive.extend_from_slice(&ext);
+            } else {
+                let total = 2 + base.len() + ext.len() + 1;
+                archive.extend_from_slice(&(total as u16).to_le_bytes());
+                archive.extend_from_slice(&base);
+                archive.extend_from_slice(&ext);
+                archive.push(0x00); // パディング
+            }
+            archive.extend_from_slice(body);
+        }
+        archive.push(0x00); // 終端
+        archive
+    }
+
     /// 「表.txt」（CP932）の名前を持つ書庫を一時ディレクトリへ書き出す。
     fn sjis_archive(dir: &std::path::Path) -> (std::path::PathBuf, Vec<u8>) {
         let mut raw = SJIS_HYOU.to_vec();
@@ -1670,6 +1741,62 @@ mod tests {
                 .expect("終端バイトだけ欠けた書庫の exists は判定できるべき"),
             "無い名前が見つかった"
         );
+    }
+
+    /// **「ヘッダー直後の累計 + `compressed_size` = 本文の終端」は level 1 / level 2 と圧縮法の
+    /// 宣言があっても成立する。** `end_of_walk` は正常な一覧すべてが通る関門になったので、
+    /// 等式が level 0 `-lh0-` でしか合っていないと、実在する書庫の大半（level 2・`-lh5-`）が
+    /// 「truncated」で開けなくなる（セルフレビュー M1）。level 1 は `delharc` が拡張ヘッダー分を
+    /// 引いた `compressed_size` を `Take` に渡す分岐、level 2 はパディング 1 B を `LhaHeader::read`
+    /// 内で読み切る分岐。`-lh5-` を宣言した本文は一覧では復号されない（復号器はヘッダー直後に
+    /// 作られるが先読みしない）ので、中身は何でもよい。等式が 1 B でもずれると (a) 完全な書庫が
+    /// `Err`、または (c) 終端ちょうどの書庫が `Err` になる。
+    #[test]
+    fn the_body_end_equation_holds_for_level_1_and_2_headers() {
+        let provider = LzhArchiveProvider::default();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let a: &[u8] = &[1u8; TWO_ENTRY_BODY];
+        let b: &[u8] = &[2u8; TWO_ENTRY_BODY];
+        for level in [1u8, 2u8] {
+            let whole = build_lzh_at(level, b"-lh5-", &[(b"a.bin", a), (b"b.bin", b)]);
+            // 1 件目のヘッダーの長さは、1 件だけの書庫の長さから本文と終端バイトを引いて求める。
+            let first_header = build_lzh_at(level, b"-lh5-", &[(b"a.bin", a)]).len() - a.len() - 1;
+            let label = format!("level {level}");
+
+            // (a) 完全な書庫は 2 件が一覧できる（ヘッダーの組み立てが delharc に通る前提の確認も兼ねる）。
+            let complete = dir.path().join(format!("l{level}-complete.lzh"));
+            std::fs::write(&complete, &whole).expect("write");
+            let listed: Vec<String> = provider
+                .list_entries(&complete, None)
+                .unwrap_or_else(|e| panic!("{label}: 完全な書庫が一覧できない: {e:?}"))
+                .into_iter()
+                .map(|e| e.path)
+                .collect();
+            assert_eq!(listed, ["a.bin", "b.bin"], "{label}: 完全な書庫の一覧");
+
+            // (b) 1 件目の本文の途中で切ると truncated。
+            let cut = dir.path().join(format!("l{level}-cut.lzh"));
+            std::fs::write(&cut, &whole[..first_header + a.len() / 2]).expect("write");
+            let err = provider.list_entries(&cut, None).expect_err(&format!(
+                "{label}: 本文の途中で切った書庫が Ok で一覧できた"
+            ));
+            assert!(
+                matches!(&err, AppError::ArchiveError(ErrorDetail::Raw(m)) if m.contains("truncated")),
+                "{label}: truncated の ArchiveError 以外で戻った: {err:?}"
+            );
+
+            // (c) 終端バイトだけ欠けた書庫は正常（等式の off-by-one をここで止める）。
+            let exact = dir.path().join(format!("l{level}-exact.lzh"));
+            std::fs::write(&exact, &whole[..whole.len() - 1]).expect("write");
+            assert_eq!(
+                provider
+                    .list_entries(&exact, None)
+                    .unwrap_or_else(|e| panic!("{label}: 終端バイトだけ欠けた書庫が Err: {e:?}"))
+                    .len(),
+                2,
+                "{label}: 終端バイトだけ欠けた書庫の一覧"
+            );
+        }
     }
 
     // --- エントリ境界のキャンセル（tar の #2109 と同型） ---
