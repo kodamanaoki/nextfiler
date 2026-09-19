@@ -786,9 +786,9 @@ pub trait FileSystem: Send + Sync {
     /// `Err` を「分からない」＝在る側に倒す。既定は `exists` の結果を `Ok` で包むだけで、
     /// 上書きしているのは失敗を `Err` で答えられる FS——書庫（provider の
     /// `exists` が `Result`、#2127）・ローカル（`GetFileAttributesW` の 3 値振り分け、#2140）・
-    /// 接続型 / REST / Graph / S3 / WebDAV（`stat` / `HEAD` の `Result` を
-    /// [`exists_from_lookup`] に通す、#2139）——と、委譲先の答えをそのまま通す横断ラッパー
-    /// （`search://` / `tag://`）。
+    /// 接続型 / REST / S3 / WebDAV（`stat` / `HEAD` の `Result` を [`exists_from_lookup`] に
+    /// 通す、#2139）・Graph（`exists_async` が項目 GET の 404 だけを `Ok(false)` に写す）——と、
+    /// 委譲先の答えをそのまま通す横断ラッパー（`search://` / `tag://`）。
     fn try_exists(&self, path: &Path) -> Result<bool, AppError> {
         Ok(self.exists(path))
     }
