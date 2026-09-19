@@ -609,9 +609,10 @@ Undo / Redo の投入経路（`submit_reverse` / `submit_forward`）は前向き
 （SFTP / FTP）・REST（Google Drive / Dropbox / Box）・Graph（OneDrive / SharePoint）・S3・WebDAV
 も同じ規則で `try_exists` を上書きしている（#2139）——`stat` / `HEAD` / `get_metadata` の失敗
 のうち `PathNotFound`（404 / `NoSuchKey` / `NoSuchFile`・Dropbox の 409 `path/not_found`・FTP の
-550 のうち不在の慣用句に一致したもの・Google Drive のごみ箱内＝200 + `trashed: true`、#2165）
-だけが `Ok(false)` で、通信断・認証切れ・権限・判別
-できない応答は `Err`。`bool` の `exists` は従来どおり `false` に畳む互換形なので、掃除に使って
+550 のうち不在の慣用句に一致したものと、親の `LIST` が全行解析できて名前が無いもの・Google
+Drive のごみ箱内＝200 + `trashed: true`、#2165）だけが `Ok(false)` で、通信断・認証切れ・権限・
+判別できない応答・解析できない `LIST` 行の混在は `Err`（#2139 / #2162）。`bool` の `exists` は
+従来どおり `false` に畳む互換形なので、掃除に使って
 はいけない。
 
 同じ書庫（`archive_path`）のキーは 1 回の走査の中で書庫 FS を共有する（`ScopedLocationResolver`、

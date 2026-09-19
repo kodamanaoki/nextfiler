@@ -77,6 +77,17 @@ fn live_plain_ftp_register_list_and_download() {
         "expected readme.txt; got {ex_names:?}"
     );
 
+    // 親の LIST を名前で引く `stat`（#2162）: 実在は `Ok(true)`、不在は「全行が解析できて
+    // 名前が無い」ので `Ok(false)`。`Err` なら実サーバーの LIST 行に解析できないものがある。
+    assert!(
+        fs.try_exists(Path::new("/pub/example/readme.txt"))
+            .expect("stat readme")
+    );
+    assert!(
+        !fs.try_exists(Path::new("/pub/example/no-such-file-2162.txt"))
+            .expect("stat missing: every LIST line should parse on rebex")
+    );
+
     // readme.txt をダウンロードして中身を読む。
     use std::io::Read;
     let mut reader = fs
