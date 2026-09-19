@@ -27,6 +27,47 @@ fn invalidate_resolved(hwnd: HWND, state: &ViewState, source_id: usize) {
     }
 }
 
+/// `Insert` の本体（[`ItemListView::apply_diff`]）。既に同名があれば重複挿入を避けて内容更新として
+/// 扱い（ADDED の重複/競合救済）、無ければ挿入する。返り値は `(結果, override 破棄, 内容依存の
+/// 解決値の破棄)`。旧名の無い `Rename`（列挙フィルタで落ちていた名前からの改名）も同じ経路を通る。
+fn insert_or_update(
+    flat: &mut crate::application::item_model::FileItemModel,
+    item: FileItem,
+) -> Option<(ListDiffApplied, bool, bool)> {
+    let name = item.name.clone();
+    if let Some(source_id) = flat.source_id_of(&name) {
+        let old_disp = flat.visible_index_of(source_id);
+        flat.update_item(&name, item)?;
+        let new_disp = flat.visible_index_of(source_id);
+        // 内容更新扱い: アイコンは維持、サムネイルは無効化。
+        Some((
+            ListDiffApplied {
+                old_pos: old_disp,
+                new_pos: new_disp,
+                source_id,
+            },
+            false,
+            true,
+        ))
+    } else {
+        let pos = flat.insert_item(item);
+        // `pos` は `order` 上の位置。フィルター有効時は表示順 index と食い違うため、
+        // 表示順依存の stable_id ではなく order 直参照で安定 ID を得る（#642）。
+        let source_id = flat.source_id_at_order(pos)?;
+        let new_disp = flat.visible_index_of(source_id);
+        // 新規追加: 旧アイコン・旧サムネイルは存在しないので無効化不要。
+        Some((
+            ListDiffApplied {
+                old_pos: None,
+                new_pos: new_disp,
+                source_id,
+            },
+            false,
+            false,
+        ))
+    }
+}
+
 impl ItemListView {
     /// ルートノードのハンドル列（表示順）。`set_model` 直後に呼び root→VirtualPath を登録する。
     pub fn root_nodes(&self) -> Vec<usize> {
@@ -569,41 +610,7 @@ impl ItemListView {
         let (applied, drop_override, drop_content_derived): (ListDiffApplied, bool, bool) = {
             let flat = state.model.as_deref_mut()?.as_flat_mut()?;
             match diff {
-                ListDiff::Insert(item) => {
-                    let name = item.name.clone();
-                    // 既に同名があれば重複挿入を避け内容更新として扱う（ADDED の重複/競合救済）。
-                    if let Some(source_id) = flat.source_id_of(&name) {
-                        let old_disp = flat.visible_index_of(source_id);
-                        flat.update_item(&name, item)?;
-                        let new_disp = flat.visible_index_of(source_id);
-                        // 内容更新扱い: アイコンは維持、サムネイルは無効化。
-                        (
-                            ListDiffApplied {
-                                old_pos: old_disp,
-                                new_pos: new_disp,
-                                source_id,
-                            },
-                            false,
-                            true,
-                        )
-                    } else {
-                        let pos = flat.insert_item(item);
-                        // `pos` は `order` 上の位置。フィルター有効時は表示順 index と食い違うため、
-                        // 表示順依存の stable_id ではなく order 直参照で安定 ID を得る（#642）。
-                        let source_id = flat.source_id_at_order(pos)?;
-                        let new_disp = flat.visible_index_of(source_id);
-                        // 新規追加: 旧アイコン・旧サムネイルは存在しないので無効化不要。
-                        (
-                            ListDiffApplied {
-                                old_pos: None,
-                                new_pos: new_disp,
-                                source_id,
-                            },
-                            false,
-                            false,
-                        )
-                    }
-                }
+                ListDiff::Insert(item) => insert_or_update(flat, item)?,
                 ListDiff::Remove(name) => {
                     let source_id = flat.source_id_of(&name)?;
                     let old_disp = flat.visible_index_of(source_id);
@@ -636,23 +643,28 @@ impl ItemListView {
                         true,
                     )
                 }
-                ListDiff::Rename { old_name, item } => {
-                    let source_id = flat.source_id_of(&old_name)?;
-                    let old_disp = flat.visible_index_of(source_id);
-                    flat.rename_item(&old_name, item)?;
-                    let new_disp = flat.visible_index_of(source_id);
-                    // 拡張子が変わるとアイコンが変わり得るため override を破棄し再解決させる。
-                    // パス変化でサムネイルも無効化する。
-                    (
-                        ListDiffApplied {
-                            old_pos: old_disp,
-                            new_pos: new_disp,
-                            source_id,
-                        },
-                        true,
-                        true,
-                    )
-                }
+                ListDiff::Rename { old_name, item } => match flat.source_id_of(&old_name) {
+                    Some(source_id) => {
+                        let old_disp = flat.visible_index_of(source_id);
+                        flat.rename_item(&old_name, item)?;
+                        let new_disp = flat.visible_index_of(source_id);
+                        // 拡張子が変わるとアイコンが変わり得るため override を破棄し再解決させる。
+                        // パス変化でサムネイルも無効化する。
+                        (
+                            ListDiffApplied {
+                                old_pos: old_disp,
+                                new_pos: new_disp,
+                                source_id,
+                            },
+                            true,
+                            true,
+                        )
+                    }
+                    // 旧名がモデルに無い＝列挙フィルタ（#835 / #1457）で落ちていた名前からの改名
+                    // （`a.tmp` → `a.txt`）。新名は stat 済みで実在するので挿入として扱う。ここで
+                    // `None` を返すと、フィルタから外れたファイルが次の再列挙まで現れない。
+                    None => insert_or_update(flat, item)?,
+                },
             }
         };
 

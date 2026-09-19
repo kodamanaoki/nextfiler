@@ -548,7 +548,8 @@ mod tests {
     use crate::domain::virtual_path::VirtualPath;
     use crate::presentation::itemviews::columns;
     use crate::presentation::windows::window_state::pane_test_support::{
-        create_test_state, mk_item, seed_list_with_viewport, sync_status_role_submitted,
+        create_test_state, enable_role_resolve_jobs, mk_item, seed_list_with_viewport,
+        sync_status_role_submitted,
     };
 
     /// 表示中のフォルダーへ `count` 件のファイルを載せ、先頭 `rows` 行だけが見える状態にする。
@@ -1126,19 +1127,31 @@ mod tests {
     }
 
     #[test]
-    fn toggle_global_hide_flips_the_session_flag_without_touching_config() {
-        // #1457: セッション限りのフラグを反転するだけで、config には触らない
+    fn toggle_global_hide_flips_the_session_flag_and_relists_every_pane() {
+        // #1457: セッション限りのフラグを反転し、全ペインを再列挙する。config には触らない
         // （`config_repository` が `None` の state でも panic しない）。
         let mut state = create_test_state();
+        enable_role_resolve_jobs(&mut state);
         assert!(
             !state.ui.global_hide.is_suspended(),
             "前提: 既定は一時解除していない"
         );
+        let in_flight = |state: &WindowState| {
+            state
+                .ui
+                .pane_manager
+                .panes
+                .iter()
+                .all(|p| p.active_tab().in_flight_listing.is_some())
+        };
+        assert!(!in_flight(&state), "前提: まだ列挙は投入されていない");
 
         let suspended =
             ViewSettingsController::toggle_global_hide(&mut state, HWND(std::ptr::null_mut()));
         assert!(suspended, "false からの反転で true（解除中）");
         assert!(state.ui.global_hide.is_suspended());
+        // トグルの価値は「一覧が変わる」こと。フラグだけ見ていると再列挙のループを消しても緑のまま。
+        assert!(in_flight(&state), "全ペインへ再列挙が投入される");
 
         let suspended =
             ViewSettingsController::toggle_global_hide(&mut state, HWND(std::ptr::null_mut()));

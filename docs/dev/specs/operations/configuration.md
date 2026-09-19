@@ -1054,7 +1054,14 @@ hide_patterns = ['desktop.ini', 'Thumbs.db', '*.tmp']
   判定すると、画面が何も変わらないまま「上へ」が 1 回飲まれます。
 - **`hide_patterns` は全体一致**（`NameMatcher::parse_masks`）で、大小文字は無視します。
   効くのは一覧とツリーの両経路（`VisibilityFilter::admits`）で、解決点は
-  `DirectoryListingController::resolve_visibility` の 1 本です。
+  `DirectoryListingController::resolve_visibility` の 1 本です。項目が一覧へ入る入口は
+  列挙（`StreamingSink`・起動時の同期列挙 `apply_initial_listing`）と監視イベントの差分
+  （`list_diff_for_event` / `apply_tree_fs_events_for_dir`）の両方で、**どちらも同じ判定を
+  通ります**——列挙だけで落とすと、`Thumbs.db` が作られた瞬間に監視経由で現れて次の再列挙まで
+  居座ります。フィルターに掛かっていた名前からの改名（`a.tmp` → `a.txt`）は旧名が一覧に無いので、
+  ビューが `Rename` を挿入として扱います。
+- FS を選びません。`search://` の結果・書庫の中・クラウドでも同じパターンが効きます
+  （DOpus の global filters と同じ）。検索で `*.tmp` を探しても出ないのはこのためです。
 - 変更は設定ダイアログの OK で反映します。パターン列が変わったときだけ全ペインの再列挙と
   可視展開中ノードの取り直しまで込みで反映になります（`GlobalHideState::apply_config`）。
 - **一時解除はセッション限りで保存しません**（`GlobalHideState::suspended`）。トグルする

@@ -1645,17 +1645,21 @@ impl TreeController {
     /// 「監視は張ったのに取り直さない（またはその逆）」というずれが静かに入るので、
     /// 判定はここ 1 か所に置いて射影だけを変える。
     fn watchable_tree_nodes(state: &WindowState) -> Vec<(NodeHandle, PathBuf)> {
-        Self::visible_expanded_local_nodes(state)
+        Self::visible_expanded_nodes(state)
             .into_iter()
+            .filter(|(_, vpath)| matches!(vpath, VirtualPath::Physical(p) if p.is_absolute()))
+            .filter_map(|(node, vpath)| Some((node, vpath.as_physical_path()?.clone())))
             .filter(|(_, path)| state.ui.watch.allows(path, None))
             .collect()
     }
 
-    /// 「可視ツリー上に存在し（全祖先が展開済み）かつ展開中」の実ローカルディレクトリノード
-    /// （[`Self::watchable_tree_nodes`] の監視可否を掛ける前の集合）。監視の張り替えと
-    /// 常時非表示パターン（#1457）の取り直しは対象こそ同じだが、後者は監視の一時停止や
-    /// 除外パターンとは無関係に効くべきため、`watch.allows` を掛ける前をここで公開する。
-    fn visible_expanded_local_nodes(state: &WindowState) -> Vec<(NodeHandle, PathBuf)> {
+    /// 「可視ツリー上に存在し（全祖先が展開済み）かつ展開中」のノード全部（FS を問わない）。
+    ///
+    /// 監視（[`Self::watchable_tree_nodes`]）はここからローカル絶対パスだけを取り、常時非表示
+    /// パターン（#1457）の取り直し（[`Self::reload_visible_expanded_nodes`]）は全部を対象に
+    /// する——展開時のフィルタは FS を問わず効く（`spawn_tree_expansion_job`）ので、取り直しも
+    /// クラウドや書庫のノードを除外しない。
+    fn visible_expanded_nodes(state: &WindowState) -> Vec<(NodeHandle, VirtualPath)> {
         let Some(tv) = &state.ui.tree_view_state.view else {
             return Vec::new();
         };
@@ -1664,12 +1668,8 @@ impl TreeController {
             .tree_view_state
             .item_map
             .iter()
-            .filter(|(node, vpath)| {
-                matches!(vpath, VirtualPath::Physical(p) if p.is_absolute())
-                    && tv.is_node_visible(**node)
-                    && tv.is_node_expanded(**node)
-            })
-            .filter_map(|(node, vpath)| Some((*node, vpath.as_physical_path()?.clone())))
+            .filter(|(node, _)| tv.is_node_visible(**node) && tv.is_node_expanded(**node))
+            .map(|(node, vpath)| (*node, vpath.clone()))
             .collect()
     }
 
@@ -1687,12 +1687,13 @@ impl TreeController {
     /// 列挙フィルタ（常時非表示パターン #1457）が変わったとき、可視かつ展開中のノードの子を
     /// 取り直す。
     ///
-    /// 監視対象（`watchable_tree_nodes`）と同じ列挙から `watch.allows` の絞りだけを外した
-    /// 集合——フィルタは監視の可否とは無関係に効くため。畳まれているノードは次の展開で
-    /// 新しいフィルタを通る。
+    /// 監視対象（`watchable_tree_nodes`）と同じ列挙から、ローカル限定と `watch.allows` の
+    /// 絞りを外した集合——フィルタは FS にも監視の可否にも無関係に効くため。畳まれている
+    /// ノードは次の展開で新しいフィルタを通る。未展開のプレースホルダー（OneDrive の
+    /// ログイン確認等）は展開中でないので含まれない。
     pub fn reload_visible_expanded_nodes(state: &mut WindowState, hwnd: HWND) {
-        for (node, path) in Self::visible_expanded_local_nodes(state) {
-            Self::reload_tree_children(state, hwnd, node, &path);
+        for (node, vpath) in Self::visible_expanded_nodes(state) {
+            Self::reload_tree_children(state, hwnd, node, &vpath.to_path_buf());
         }
     }
 
@@ -2012,6 +2013,10 @@ impl TreeController {
         if !ready {
             return false;
         }
+        // 列挙フィルタ（#835 隠し属性 + #1457 常時非表示パターン）は差分にも掛ける。展開
+        // （`TreeExpansionJob`）で落とすディレクトリを、監視イベント経由では挿入してしまわない
+        // ように——解決は展開と同じ 1 本（`resolve_visibility`）をディレクトリにつき 1 回。
+        let visibility = DirectoryListingController::resolve_visibility(state, &dir_vpath);
 
         let mut changed = false;
         for ev in events {
@@ -2025,14 +2030,14 @@ impl TreeController {
                     return true;
                 }
                 FsEvent::Added(name) => match stats.get(&dir.join(&name)) {
-                    Some(item) if item.file_type.is_dir() => {
+                    Some(item) if item.file_type.is_dir() && visibility.admits(item) => {
                         if Self::find_tree_child_by_name(state, parent, &name).is_none() {
                             let item = item.clone();
                             Self::insert_tree_child(state, parent, item);
                             changed = true;
                         }
                     }
-                    // ファイルはツリー非表示。
+                    // ファイルと、列挙フィルタで落とすディレクトリはツリー非表示。
                     Some(_) => {}
                     // stat 失敗（直後に削除/移動された等）→ 全再取得へフォールバック。
                     None => {
@@ -2065,12 +2070,15 @@ impl TreeController {
                                 return true;
                             }
                             match stats.get(&dir.join(&new_name)) {
-                                Some(item) if item.file_type.is_dir() => {
+                                Some(item)
+                                    if item.file_type.is_dir() && visibility.admits(item) =>
+                                {
                                     let item = item.clone();
                                     Self::update_tree_child(state, parent, child, item);
                                     changed = true;
                                 }
-                                // ディレクトリでなくなった/消えた → 旧ノードをツリーから外す。
+                                // ディレクトリでなくなった / 列挙フィルタに掛かる名前になった / 消えた
+                                // → 旧ノードをツリーから外す。
                                 Some(_) => {
                                     Self::remove_tree_child(state, parent, child);
                                     changed = true;
@@ -2082,10 +2090,11 @@ impl TreeController {
                                 }
                             }
                         }
-                        // 旧名がツリーに無い（元々ファイル/未表示）→ 新名がディレクトリなら追加。
+                        // 旧名がツリーに無い（元々ファイル/未表示）→ 新名が見せるディレクトリなら追加。
                         None => {
                             if let Some(item) = stats.get(&dir.join(&new_name))
                                 && item.file_type.is_dir()
+                                && visibility.admits(item)
                                 && Self::find_tree_child_by_name(state, parent, &new_name).is_none()
                             {
                                 let item = item.clone();

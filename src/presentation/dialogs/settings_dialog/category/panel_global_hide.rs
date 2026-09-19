@@ -120,9 +120,9 @@ impl SettingsPanel for GlobalHidePanel {
         // `[filter]` セクションの `clear_on_go_up` を書くため、ここでセクションを丸ごと差し替える
         // と走査順であちらの値が消える。
         let mut filter = config.filter.clone().unwrap_or_default();
-        // 空でも `Some(vec![])` を書き出す。`None` にすると
-        // `skip_serializing_if = "Option::is_none"` でキーごと消え、「全部消した」のか
-        // 「一度も書いていない」のかが区別できなくなる（`panel_watch` の `excludes` と同じ理由）。
+        // 空でも `Some(vec![])` を書き出す。`None` にすると toml がキーごと省くので、
+        // 「全部消した」のか「一度も書いていない」のかが区別できなくなる（`panel_watch` の
+        // `excludes` と同じ理由）。
         filter.hide_patterns = Some(text_to_patterns(&read_edit(self.patterns)));
         config.filter = Some(filter);
     }
