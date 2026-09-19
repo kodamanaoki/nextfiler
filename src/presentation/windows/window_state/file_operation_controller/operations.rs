@@ -9815,6 +9815,180 @@ mod tests {
         }
     }
 
+    /// 全件が実行対象（`Ok`）の一括リネームのプランを組む。`(境界パス, 新名)` の列。
+    /// 新パスは [`crate::application::batch_rename`] の `compute_new_path` と同じ規則
+    /// （親を持たない境界パスは新名そのもの）。
+    fn batch_plan(entries: &[(&str, &str)]) -> crate::application::batch_rename::RenamePlan {
+        use crate::application::batch_rename::{EntryStatus, RenamePlan, RenamePlanEntry};
+        RenamePlan {
+            entries: entries
+                .iter()
+                .map(|(old, new)| {
+                    let old_path = PathBuf::from(old);
+                    let new_path = match old_path.parent() {
+                        Some(parent) if !parent.as_os_str().is_empty() => parent.join(new),
+                        _ => PathBuf::from(new),
+                    };
+                    RenamePlanEntry {
+                        old_path: old_path.clone(),
+                        old_name: old_path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| (*old).to_string()),
+                        new_name: (*new).to_string(),
+                        new_path,
+                        status: EntryStatus::Ok,
+                    }
+                })
+                .collect(),
+        }
+    }
+
+    /// 登録されたタグ追従計画がただ 1 件の `BatchRename` であることを確かめ、その `sources` を返す。
+    fn the_only_batch_rename_follow_plan(
+        state: &WindowState,
+    ) -> &std::collections::HashMap<PathBuf, String> {
+        assert_eq!(
+            state.ui.undo.tag_follow.len(),
+            1,
+            "タグ追従の計画がちょうど 1 件登録されること"
+        );
+        match state.ui.undo.tag_follow.values().next().unwrap() {
+            crate::application::tag_follow::TagFollowPlan::BatchRename { sources } => sources,
+            other => panic!("BatchRename の追従計画であるべき: {other:?}"),
+        }
+    }
+
+    /// 横断集約一覧（`tag://{id}`）からの一括リネームは、投函時に確定した出所キー表から
+    /// `TagFollowPlan::BatchRename` を組んで登録する（#1319 / #2114, #2131）。
+    ///
+    /// 表の**鍵は境界パス**（完了実績の `(旧パス, 新パス)` は境界形で返るので、それで引く）、
+    /// **値は行の値から導いた正規 URL**（境界パス `abc123` から引き直すと `file:///abc123` という
+    /// 誰も指さないキーへ潰れる、#2069 と同じ構図）。ローカルの通常一覧では境界形＝行の値なので
+    /// この食い違いは見えない——2 行とも Google Drive にして、鍵と値の形が違う場所で固定する。
+    #[test]
+    fn a_tag_listing_batch_rename_registers_a_follow_plan_keyed_by_boundary_path() {
+        use crate::presentation::windows::window_state::undo_controller::JobHistoryContext;
+        use crate::tests::mocks::MockFileSystem;
+        use std::sync::Arc;
+
+        let rows = ["gdrive://abc123", "gdrive://def456"];
+        let local = Arc::new(MockFileSystem::new(vec![]));
+        let (mut state, dialogs) = cross_fs_source_state_observing_dialogs(
+            local,
+            VirtualPath::from_string("tag://t1"),
+            &rows,
+            None,
+        );
+        let gd: Arc<dyn crate::domain::FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        state.services.cloud_fs.set_google_drive(Some(gd));
+        state.services.job_manager = Some(crate::application::job_manager::JobManager::new(
+            state.services.file_operation_notifier.clone(),
+        ));
+        stand_up_tag_store(&mut state, "unused");
+        dialogs.push_batch_rename_result(Some(batch_plan(&[("abc123", "x"), ("def456", "y")])));
+
+        with_modal_pump(&mut state, |s, w| {
+            FileOperationController::handle_rename_path(s, w)
+        });
+
+        // 前提: ダイアログには境界形が渡り、ジョブは投入されている。
+        assert_eq!(
+            dialogs
+                .batch_rename_items
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(p, _)| p.clone())
+                .collect::<Vec<_>>(),
+            [PathBuf::from("abc123"), PathBuf::from("def456")],
+        );
+        assert!(
+            matches!(
+                state.ui.undo.pending.values().next(),
+                Some(JobHistoryContext::ForwardBatchRename(_))
+            ),
+            "一括リネームのジョブが投入され Undo 文脈が登録されること"
+        );
+
+        let expected: std::collections::HashMap<PathBuf, String> = rows
+            .iter()
+            .map(|row| {
+                let key = VirtualPath::from_string(row).to_canonical_url();
+                assert!(
+                    !key.starts_with("file://"),
+                    "前提: 境界パスから identity_key_of を引く旧実装は file:///{{id}} になる"
+                );
+                (
+                    PathBuf::from(row.trim_start_matches("gdrive://")),
+                    key,
+                )
+            })
+            .collect();
+        assert_eq!(
+            the_only_batch_rename_follow_plan(&state),
+            &expected,
+            "鍵は境界パス・値は行の値の正規形で、選択の全行が載ること"
+        );
+    }
+
+    /// 通常の一覧（ローカル）からの一括リネームでも、選択の全行ぶんの出所キー表から
+    /// `TagFollowPlan::BatchRename` を組んで登録する（#1319, #2131）。
+    ///
+    /// こちらは `rename_target` の通常分岐（境界形＝行の値）。横断集約側だけを固定すると、
+    /// 通常分岐で表を作り忘れても緑のままになる。
+    #[test]
+    fn a_local_batch_rename_registers_a_follow_plan_for_every_row() {
+        use crate::domain::file_system::{FileItem, FileType};
+        use crate::presentation::windows::window_state::pane_test_support::create_test_state_observing_dialogs;
+        use crate::tests::mocks::{MockFileSystem, MockListView};
+        use std::sync::Arc;
+
+        let rows = [r"C:\a.txt", r"C:\b.txt"];
+        let local = Arc::new(MockFileSystem::new(vec![]));
+        let (mut state, dialogs) = create_test_state_observing_dialogs(local);
+        let lv = MockListView::new();
+        for (i, row) in rows.iter().enumerate() {
+            let path = PathBuf::from(row);
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            lv.model_items
+                .lock()
+                .unwrap()
+                .push(FileItem::new(name, path, FileType::File, 0, None, 0));
+            lv.checked_indices.lock().unwrap().push(i as i32);
+        }
+        *lv.item_count.lock().unwrap() = rows.len() as i32;
+        state.ui.pane_manager.panes[0].active_tab_mut().list_view = Some(Box::new(lv));
+        state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
+        state.services.job_manager = Some(crate::application::job_manager::JobManager::new(
+            state.services.file_operation_notifier.clone(),
+        ));
+        stand_up_tag_store(&mut state, "unused");
+        dialogs.push_batch_rename_result(Some(batch_plan(&[
+            (r"C:\a.txt", "x.txt"),
+            (r"C:\b.txt", "y.txt"),
+        ])));
+
+        with_modal_pump(&mut state, |s, w| {
+            FileOperationController::handle_batch_rename(s, w)
+        });
+
+        let expected: std::collections::HashMap<PathBuf, String> = rows
+            .iter()
+            .map(|row| {
+                (
+                    PathBuf::from(row),
+                    VirtualPath::from_string(row).to_canonical_url(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            the_only_batch_rename_follow_plan(&state),
+            &expected,
+            "通常一覧では鍵＝行の値で、選択の全行が載ること"
+        );
+    }
+
     /// 横断集約一覧の行を FS 解決できなければ、ダイアログより前に合流点（#2115）で案内する
     /// （#2114）。
     #[test]
