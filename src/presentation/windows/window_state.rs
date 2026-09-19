@@ -52,6 +52,7 @@ pub mod undo_controller;
 pub mod user_command_controller;
 pub mod view_settings_controller;
 
+pub mod global_hide_state;
 pub mod layout_state;
 pub mod pane_manager;
 pub mod search_state;
@@ -74,6 +75,7 @@ pub use folder_existence::FolderExistenceState;
 pub use folder_size_controller::{FolderSizeController, FolderSizeState};
 pub use folder_sync_controller::{FolderSyncController, PendingSync};
 pub use fs_invalidation_controller::{FsInvalidation, FsInvalidationController};
+pub use global_hide_state::GlobalHideState;
 pub use home_controller::{HomeController, HomeLoadState};
 pub use jump_list_controller::JumpListController;
 pub use layout_controller::LayoutController;

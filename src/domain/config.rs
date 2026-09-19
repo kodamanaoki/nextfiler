@@ -580,6 +580,16 @@ impl AppConfig {
             .unwrap_or(false)
     }
 
+    /// 全フォルダー共通の常時非表示パターン（#1457）。1 要素 1 パターンで、`None`/未設定は
+    /// 空スライス（＝無効）へ畳む。照合器への組み立ては
+    /// [`GlobalHideState`](crate::presentation::windows::window_state::GlobalHideState) が担う。
+    pub fn global_hide_patterns(&self) -> &[String] {
+        self.filter
+            .as_ref()
+            .and_then(|c| c.hide_patterns.as_deref())
+            .unwrap_or(&[])
+    }
+
     /// 一覧の余白（行のない領域）のダブルクリックで親フォルダーへ移動するか（#1506）。
     /// **未設定は無効**＝従来どおり何も起きない（即時フィルターの #1442 と同じオプトイン設定）。
     ///
@@ -2365,6 +2375,12 @@ pub struct FilterConfig {
     /// 現行の操作感を変えずに済むオプトインにしてある。
     #[serde(default)]
     pub clear_on_go_up: Option<bool>,
+
+    /// 全フォルダー共通の常時非表示パターン（#1457）。1 要素 1 パターン、`*`/`?` のワイルドカードで
+    /// **名前全体**に一致した項目（ファイル・フォルダーとも）を一覧とツリーから除外する。
+    /// 大小文字は無視する。`None`/空は無効（既定オフ＝DOpus の global filters と同じ既定）。
+    #[serde(default)]
+    pub hide_patterns: Option<Vec<String>>,
 }
 
 /// マウス・カーソルによる移動の既定動作（#1506）。`[navigation]` セクション。
@@ -4727,12 +4743,44 @@ auto_fit = true
         let config = AppConfig {
             filter: Some(FilterConfig {
                 clear_on_go_up: Some(true),
+                hide_patterns: None,
             }),
             ..Default::default()
         };
         assert!(config.filter_clear_on_go_up());
         // TOML 往復で設定が保たれる（ON が保存されずに既定へ戻らない）。
         assert!(roundtrip(config).filter_clear_on_go_up());
+    }
+
+    /// 全フォルダー共通の常時非表示パターン（#1457）。既定は空スライス、設定すれば TOML 往復で
+    /// 保たれ、`[filter]` の他のキーと同じ生 TOML の実 load 経路でも読める。
+    #[test]
+    fn test_filter_hide_patterns_round_trip() {
+        assert!(AppConfig::default().global_hide_patterns().is_empty());
+
+        let config = AppConfig {
+            filter: Some(FilterConfig {
+                clear_on_go_up: None,
+                hide_patterns: Some(vec!["desktop.ini".to_string(), "*.tmp".to_string()]),
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            config.global_hide_patterns(),
+            &["desktop.ini".to_string(), "*.tmp".to_string()]
+        );
+        assert_eq!(
+            roundtrip(config).global_hide_patterns(),
+            &["desktop.ini".to_string(), "*.tmp".to_string()]
+        );
+
+        let loaded: AppConfig = toml::from_str("[filter]\nhide_patterns = ['Thumbs.db']\n")
+            .expect("hide_patterns のみの config を読めない");
+        assert_eq!(loaded.global_hide_patterns(), &["Thumbs.db".to_string()]);
+
+        let empty_section: AppConfig =
+            toml::from_str("[filter]\n").expect("空セクションでも読める");
+        assert!(empty_section.global_hide_patterns().is_empty());
     }
 
     /// `[filter]` セクションが在ってキーだけ無い config でも、そのキーだけが既定になる

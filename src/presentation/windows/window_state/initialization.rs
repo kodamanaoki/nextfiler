@@ -347,6 +347,9 @@ impl WindowState {
             // 自動更新のチューニング（#1375）。設定変更時は `on_settings_changed` が
             // `apply_config` で取り込み直し、変わっていれば監視を張り直す。
             watch: super::watch_state::WatchState::new(config),
+            // 常時非表示パターン（#1457）。設定変更時は `on_settings_changed` が
+            // `apply_config` で取り込み直し、変わっていれば全ペイン再列挙＋ツリー取り直し。
+            global_hide: super::global_hide_state::GlobalHideState::new(config),
             icons: icon_tuning.clone(),
             tree_watch: Default::default(),
             undo: Default::default(),

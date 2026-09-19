@@ -102,6 +102,7 @@ pub(crate) fn create_test_state_observing_dialogs(
             panels: Vec::new(),
             dir_watchers: Vec::new(),
             watch: Default::default(),
+            global_hide: Default::default(),
             icons: Default::default(),
             tree_watch: Default::default(),
             undo: Default::default(),

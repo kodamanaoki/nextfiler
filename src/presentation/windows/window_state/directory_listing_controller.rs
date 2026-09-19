@@ -509,7 +509,7 @@ impl DirectoryListingController {
     pub(crate) fn resolve_visibility(state: &WindowState, path: &VirtualPath) -> VisibilityFilter {
         VisibilityFilter {
             show_hidden: Self::resolve_saved_show_hidden(state, path),
-            hide: None, // M2（#1457）で state.ui.global_hide から載せる
+            hide: state.ui.global_hide.effective(),
         }
     }
 

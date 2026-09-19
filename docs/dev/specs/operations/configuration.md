@@ -56,7 +56,7 @@ TOML へ直接シリアライズ／デシリアライズされる。
 | `search` | `Option<SearchConfig>` | `search://` の実行（Everything の索引を使うか）。詳細は [1.31](#131-検索search) |
 | `panes` | `Option<PaneConfig>` | 非アクティブペインの減光（オプトイン）。詳細は [1.11](#111-ペインの見せ方panes) |
 | `sort` | `Option<SortConfig>` | 並べ替えの共通設定（自然順ソート）。詳細は [1.12](#112-並べ替えsort) |
-| `filter` | `Option<FilterConfig>` | 即時フィルターの共通設定（「上へ」でまず解除するか）。詳細は [1.13](#113-即時フィルターfilter) |
+| `filter` | `Option<FilterConfig>` | 即時フィルターの共通設定（「上へ」でまず解除するか）と、全フォルダー共通の常時非表示パターン。詳細は [1.13](#113-即時フィルターと常時非表示filter) |
 | `columns` | `Option<ColumnsConfig>` | 詳細表示の列の共通設定（常時オートフィット）。詳細は [1.26](#126-詳細表示の列columns) |
 | `navigation` | `Option<NavigationConfig>` | マウス・カーソルによる移動の既定動作（余白のダブルクリックで「上へ」）。詳細は [1.17](#117-移動の既定動作navigation) |
 | `preview` | `Option<PreviewConfig>` | プレビューのファイル送りで、フォルダーの端まで送ったとき隣のフォルダーへ続けて閲覧するか（オプトイン）と、スライドショーの間隔。詳細は [1.30](#130-プレビューのファイル送りとスライドショーpreview) |
@@ -1021,18 +1021,21 @@ natural = true
 `src/application/item_model.rs`（一覧の照合キーと `sort_in_display_order`）・
 `src/application/tree_item_model.rs`（ツリーの比較）。
 
-### 1.13 即時フィルター（filter）
+### 1.13 即時フィルターと常時非表示（filter）
 
-[即時フィルター](commands.md#即時フィルター)（`/`）中の「上へ」の扱い（#1442）。セクションごと無い
-設定ファイルは既定（従来どおり 1 回で親フォルダーへ移動）として扱います。
+[即時フィルター](commands.md#即時フィルター)（`/`）中の「上へ」の扱い（#1442）と、全フォルダー
+共通の常時非表示パターン（#1457）。セクションごと無い設定ファイルは両方とも既定
+（従来どおり 1 回で親フォルダーへ移動・常時非表示パターン無し）として扱います。
 
 | フィールド | 型 | 意味 |
 | --- | --- | --- |
 | `clear_on_go_up` | `Option<bool>` | 即時フィルターが掛かっているあいだの「上へ」を、まずフィルター解除に充てるか。未設定は**無効**（オプトイン） |
+| `hide_patterns` | `Option<Vec<String>>` | 全フォルダー共通の常時非表示パターン（#1457）。1 要素 1 パターン。`None`/空は無効 |
 
 ```toml
 [filter]
 clear_on_go_up = true
+hide_patterns = ['desktop.ini', 'Thumbs.db', '*.tmp']
 ```
 
 - **既定はオフ。** 「上へ」を押した回数と移動した階層が 1 対 1 でなくなる方向の変更なので、
@@ -1049,10 +1052,19 @@ clear_on_go_up = true
 - **判定は「フィルターモードか」ではなく「行が隠れているか」**です。`/` を押しただけ（照合語が
   空）の状態は絞り込みが掛かっていないので、解除を挟まずそのまま移動します。ここをモードで
   判定すると、画面が何も変わらないまま「上へ」が 1 回飲まれます。
+- **`hide_patterns` は全体一致**（`NameMatcher::parse_masks`）で、大小文字は無視します。
+  効くのは一覧とツリーの両経路（`VisibilityFilter::admits`）で、解決点は
+  `DirectoryListingController::resolve_visibility` の 1 本です。
+- 変更は設定ダイアログの OK で反映します。パターン列が変わったときだけ全ペインの再列挙と
+  可視展開中ノードの取り直しまで込みで反映になります（`GlobalHideState::apply_config`）。
+- **一時解除はセッション限りで保存しません**（`GlobalHideState::suspended`）。トグルする
+  コマンドは [commands.md](commands.md) を参照してください。
 
 実装: `src/presentation/windows/window_state/navigation_controller.rs`（`navigate_go_up` の
 ガードと、ガードを通さない `navigate_go_up_ignoring_filter`）・
-`src/presentation/windows/window_state/omnibar_controller.rs`（`clear_filter_if_filtering`）。
+`src/presentation/windows/window_state/omnibar_controller.rs`（`clear_filter_if_filtering`）・
+`src/application/visibility_filter.rs`（`VisibilityFilter::admits`）・
+`src/presentation/windows/window_state/global_hide_state.rs`（`GlobalHideState`）。
 
 ### 1.14 自動更新（watch）
 
@@ -1231,7 +1243,7 @@ blank_double_click_go_up = true
   グループ表示](../ui/listview.md)）。ツリービューには効きません。
 - 呼ぶのは[「上へ」](commands.md#親ディレクトリへ移動)と同じ `navigate_go_up` です。`..` 行の
   Enter / ダブルクリックが使う `navigate_go_up_ignoring_filter` ではないので、`filter`
-  （[1.13](#113-即時フィルターfilter)）を on にしていれば絞り込み中の 1 回目はフィルター解除に
+  （[1.13](#113-即時フィルターと常時非表示filter)）を on にしていれば絞り込み中の 1 回目はフィルター解除に
   充てられます。余白は目で見て選んだ対象ではないため、「必ず移動」側には置きません。
 - 設定は**ダブルクリックのたびに読みます**（`ConfigStore::load`）。打鍵のたびに走る `BackSpace`
   と違い TOML の解析を挟んでも体感に出ない頻度なので、`UIComponents` のキャッシュ（1.13）を

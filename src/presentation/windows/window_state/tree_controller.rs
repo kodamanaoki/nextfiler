@@ -1645,6 +1645,17 @@ impl TreeController {
     /// 「監視は張ったのに取り直さない（またはその逆）」というずれが静かに入るので、
     /// 判定はここ 1 か所に置いて射影だけを変える。
     fn watchable_tree_nodes(state: &WindowState) -> Vec<(NodeHandle, PathBuf)> {
+        Self::visible_expanded_local_nodes(state)
+            .into_iter()
+            .filter(|(_, path)| state.ui.watch.allows(path, None))
+            .collect()
+    }
+
+    /// 「可視ツリー上に存在し（全祖先が展開済み）かつ展開中」の実ローカルディレクトリノード
+    /// （[`Self::watchable_tree_nodes`] の監視可否を掛ける前の集合）。監視の張り替えと
+    /// 常時非表示パターン（#1457）の取り直しは対象こそ同じだが、後者は監視の一時停止や
+    /// 除外パターンとは無関係に効くべきため、`watch.allows` を掛ける前をここで公開する。
+    fn visible_expanded_local_nodes(state: &WindowState) -> Vec<(NodeHandle, PathBuf)> {
         let Some(tv) = &state.ui.tree_view_state.view else {
             return Vec::new();
         };
@@ -1659,7 +1670,6 @@ impl TreeController {
                     && tv.is_node_expanded(**node)
             })
             .filter_map(|(node, vpath)| Some((*node, vpath.as_physical_path()?.clone())))
-            .filter(|(_, path)| state.ui.watch.allows(path, None))
             .collect()
     }
 
@@ -1670,6 +1680,18 @@ impl TreeController {
     /// 古いまま残る**。取得は展開ジョブ（Concurrent レーン）経由なので UI スレッドは止まらない。
     pub fn reload_watched_nodes(state: &mut WindowState, hwnd: HWND) {
         for (node, path) in Self::watchable_tree_nodes(state) {
+            Self::reload_tree_children(state, hwnd, node, &path);
+        }
+    }
+
+    /// 列挙フィルタ（常時非表示パターン #1457）が変わったとき、可視かつ展開中のノードの子を
+    /// 取り直す。
+    ///
+    /// 監視対象（`watchable_tree_nodes`）と同じ列挙から `watch.allows` の絞りだけを外した
+    /// 集合——フィルタは監視の可否とは無関係に効くため。畳まれているノードは次の展開で
+    /// 新しいフィルタを通る。
+    pub fn reload_visible_expanded_nodes(state: &mut WindowState, hwnd: HWND) {
+        for (node, path) in Self::visible_expanded_local_nodes(state) {
             Self::reload_tree_children(state, hwnd, node, &path);
         }
     }
@@ -3317,6 +3339,7 @@ mod tests {
                 panels: Vec::new(),
                 dir_watchers: Vec::new(),
                 watch: Default::default(),
+                global_hide: Default::default(),
                 icons: Default::default(),
                 tree_watch: Default::default(),
                 undo: Default::default(),

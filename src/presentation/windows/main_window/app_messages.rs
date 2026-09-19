@@ -1343,6 +1343,16 @@ pub unsafe fn handle(
             );
         }
 
+        // 常時非表示パターン（#1457）の反映。列挙時に落とすので、変わったときは全ペインの再列挙と
+        // 可視展開中ノードの取り直しまで込みで反映になる。一時解除はセッション状態なのでここでは
+        // 触らない。
+        if state.ui.global_hide.apply_config(&config) {
+            for pane_index in 0..state.ui.pane_manager.panes.len() {
+                let _ = NavigationController::refresh_pane(state, pane_index, None);
+            }
+            TreeController::reload_visible_expanded_nodes(state, hwnd);
+        }
+
         // アイコン取得のチューニング（#1374）の反映。解決済みのアイコンは引き直さない限り
         // 古い方針のまま残るので、**変わったときはツリーのルートと全ペインを引き直す**まで
         // 込みで反映になる。ツリーのルート（ドライブ・ピン）は UI スレッドで同期取得した
