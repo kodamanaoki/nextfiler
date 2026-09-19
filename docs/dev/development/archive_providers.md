@@ -28,7 +28,7 @@ Infrastructure
   IsoArchiveProvider               src/infrastructure/iso_provider.rs
   LzhArchiveProvider               src/infrastructure/lzh_provider.rs
   ArchiveSource                    src/infrastructure/local_filesystem/archive_source.rs
-    └── 書庫ファイルの読み口（Read + Seek）。rar / lzh を除くプロバイダーと作成・展開側
+    └── 書庫ファイルの読み口（Read + Seek）。rar を除くプロバイダーと作成・展開側
         （local_filesystem/archive.rs）が共有する。後述「書庫ファイルの読み口」。
 
 Application
@@ -98,11 +98,13 @@ Application
 新しい形式も同じにする。`AppError` を持たない呼び出し元は `archive_source::failure_or`
 （`failure_or_io` の戻りの型を固定しない本体）で同じ分類規則を自分のエラー型に載せる。
 
-例外は **rar と lzh** で、`unrar::Archive::new` / `delharc::parse_file` が**パスから直接開く**
-API しか公開していないため乗っていない（`cancel` も受け取るだけで使わない。各 provider の
-`impl` 直前のコメント）。この 2 形式では NAS の瞬断は再開されない。失敗の出方は 2 形式で違う——
-lzh は開く失敗（`delharc::parse_file`）だけ `io::Error` を素通しで `raw_os_error` 付きの `Io` になり、
-走査（`next_file`）の失敗は `LhaDecodeError` ごと `ArchiveError` に潰されたまま（未対応）。rar は
+例外は **rar** で、`unrar::Archive::new` が**パスから直接開く** API しか公開していないため
+乗っていない（`cancel` も受け取るだけで使わない。provider の `impl` 直前のコメント）。rar では
+NAS の瞬断は再開されない。lzh も #2149 までは同じ例外に数えていたが、`delharc::parse_file` は
+`File::open` → `LhaDecodeReader::new(Read)` の便利関数にすぎず、`LhaDecodeReader::new` 自体は
+任意の `Read` を受け取る（`Seek` は要らない）ので、`open_lzh_with` で `ArchiveSource` に載せて
+tar と同じ形にした。**新しい形式で「パスから開く便利関数しか無い」と見えたら、その中身が
+`Read` を受け取るコンストラクタの薄い包みでないかを先に読むこと。** rar は
 libunrar が OS のエラーコードを `ERAR_EOPEN` / `ERAR_EREAD` に畳んで捨てるため、
 `RarArchiveProvider::classify` が `UnrarError::code` でファイル側（`EOpen` / `EClose` /
 `EWrite` / `ECreate`）を `Io`（種別 `Other`、`raw_os_error()` は `None`）に、それ以外
@@ -112,7 +114,7 @@ libunrar が OS のエラーコードを `ERAR_EOPEN` / `ERAR_EREAD` に畳ん�
 畳むので識別できない。走査中の瞬断は rar では「書庫が壊れている」に見えたまま。
 `GetLastError` を戻った直後に読めば値は残っていることが多いが、libunrar が `\\?\` 前置で
 `CreateFile` を掛け直してから戻るので契約ではなく、採らない）。
-新しい形式のクレートも `Read + Seek` を受け取る入口が無いなら同じ例外になるが、その場合は
+新しい形式のクレートも `Read`（＋必要なら `Seek`）を受け取る入口が無いなら同じ例外になるが、その場合は
 provider にその旨をコメントで残し、この段落の例外に足すこと。
 
 理由は 3 つ。
@@ -399,7 +401,7 @@ enum を持つ（#866）。目的が違うため統合していない——閲�
   の記録は無く、`classify` がファイル側のコード（`EOpen` / `EClose` / `EWrite` / `ECreate`）を
   `Io`、それ以外を `ArchiveError` にする。`ERead` は `RARX_READ` と `RARX_FATAL`（書庫側の異常でも
   立つ）の合流なので `ArchiveError` 側。OS のエラーコードは libunrar が捨てるので `Io` でも
-  `raw_os_error()` は `None`（上の「例外は rar と lzh」の段落）。
+  `raw_os_error()` は `None`（上の「例外は rar」の段落）。
 - **本文の途中で切れた書庫は自前のブロック走査で検出する（#2150）**: libunrar はエントリ本文の
   途中でファイルが終わると `UnexpEndArcMsg` で `RARX_WARNING` を立てるだけで、`RARReadHeaderEx` は
   `ERAR_END_ARCHIVE` を返し、`unrar` クレートはそれを正常終了（`None`）に畳む。そのままだと
@@ -570,6 +572,20 @@ enum を持つ（#866）。目的が違うため統合していない——閲�
   GBK / UHC / Big5 は `0x81–0xFE`）。ここを固定にすると、2 バイト目が `0x5C` / `0x2F` の
   文字を含む名前でパスが誤分割される。
   展開・作成は非対応（`ArchiveFormat` に無い）なので、指定が効くのは一覧の表示だけ。
+- **読み口は `ArchiveSource`（#2149）**: `delharc::parse_file` ではなく `open_lzh_with` が
+  `LhaDecodeReader::new(source)` で開く。失敗は読み口の記録を先に見て分類する（`lzh_failure_or_io`、
+  `tar_failure_or_io` と同じ `failure_or_io` への委譲）。**`LhaError::Io` の variant では振り分けない**
+  ——`delharc` は書庫が途中で切れていると EOF を自前で `LhaError::Io(UnexpectedEof)` に合成する
+  （`stub_io::read_exact` / `bitstream`）ので、読み口の記録が無い `Io` は書庫側（`ArchiveError`）。
+  本文読み（`read_prefix`）も `std::io::Read for LhaDecodeReader` が `LhaError` を `io::Error` に畳んで
+  返すため、`AppError::Io` を記録の有無で `ArchiveError` に直す（`lzh_read_failure_or_io`）。
+  lzh でないファイル・途中で切れた書庫は `ArchiveError`、開けない書庫は `raw_os_error` 付きの `Io`。
+- **エントリ境界でキャンセルを見る**: `next_file` は前のエントリの本文を読み飛ばしてから次の
+  ヘッダーを読む逐次形式なので、tar と同じく走査ループ（`entries_in` / `read_entry_in`）の各エントリ
+  先頭と**ループを抜けた後**で `check_cancellation` を呼ぶ（最終本文の読み飛ばし中に立ったトークンは
+  `next_file` が `Ok(false)` を返すのでループ本体では見えない。#2109 と同じ穴）。
+  本文の途中で切れた書庫は `next_file` が EOF を終端と読んで**部分一覧を `Ok` で返す**
+  （rar が #2150 で直す前と同じ形。lzh は未対応）。
 
 ---
 
@@ -698,7 +714,8 @@ impl ArchiveProvider for XarArchiveProvider {
 全量を復号する。読み口のトークンは一過性エラーからの再開待ちにしか効かず、読み口が失敗しない限り
 キャンセルは届かないため、`TarArchiveProvider` の走査ループ（`*_in`）は各エントリの先頭で
 `transfer_utils::check_cancellation(cancel)?` を呼んで `AppError::OperationCancelled` で抜ける
-（`exists` も同じく `Err(OperationCancelled)`、#2127）。粒度はエントリ 1 件で、巨大な 1 件の
+（`exists` も同じく `Err(OperationCancelled)`、#2127）。lzh も同じ逐次形式（`next_file` が前の本文を
+読み飛ばす）なので、`LzhArchiveProvider` の `entries_in` / `read_entry_in` が同じ形で見る（#2149）。粒度はエントリ 1 件で、巨大な 1 件の
 本文を読み飛ばしている途中では止まらない。合流点 `ArchiveFileSystem::list_directory` は provider の `Err` をトークン
 確認のうえ `OperationCancelled` に畳むので、provider が直接この型を返しても同じに乗る。
 
