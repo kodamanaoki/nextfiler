@@ -57,22 +57,36 @@ impl NameMatcher {
         Self { query, matcher }
     }
 
-    /// 常時非表示パターン（#1457）用。`;` 区切りのマスクを常に**全体一致**として解釈する
-    /// （`*` / `?` を含まなくてもマスクのまま扱い、[`parse`] のように部分一致へは倒さない）。
+    /// `;` 区切りのマスクを常に**全体一致**として解釈する（`*` / `?` を含まなくてもマスクの
+    /// まま扱い、[`parse`](Self::parse) のように部分一致へは倒さない）。1 本の入力欄から
+    /// 読む形。要素の境界が既に決まっているなら [`from_masks`](Self::from_masks) を使う。
+    pub fn parse_masks(input: &str) -> Option<Self> {
+        Self::from_masks(&input.split(';').collect::<Vec<_>>())
+    }
+
+    /// 常時非表示パターン（#1457）用。**要素ごとに 1 つの全体一致マスク**として解釈する
+    /// （`*` / `?` を含まなくてもマスクのまま扱い、[`parse`](Self::parse) のように部分一致へは
+    /// 倒さない）。要素の中の `;` は区切りではなく文字そのもの——Windows では `a;b` が有効な
+    /// ファイル名なので、`['a;b']` を `;` で再分割すると `a;b` を隠せずに無関係な `a` と `b` を
+    /// 隠す（PR#2158 レビュー P2）。
     ///
     /// 非表示は「消えたことに気付けない」操作なので、`desktop.ini` という入力が
     /// `xdesktop.ini.bak` のような無関係な名前まで部分一致で拾ってしまうのは避ける。
-    /// trim + 小文字化して空（空白のみ、または全マスクが空）なら `None`。
-    pub fn parse_masks(input: &str) -> Option<Self> {
-        let trimmed = input.trim();
-        if trimmed.is_empty() {
-            return None;
-        }
-        let query = trimmed.to_lowercase();
-        let masks = compile_masks(&query);
-        (!masks.is_empty()).then(|| Self {
-            query,
-            matcher: Matcher::Mask(masks),
+    /// 各要素を trim + 小文字化し、空要素を捨てて 1 つも残らなければ `None`。
+    pub fn from_masks<S: AsRef<str>>(masks: &[S]) -> Option<Self> {
+        let masks: Vec<String> = masks
+            .iter()
+            .map(|m| m.as_ref().trim().to_lowercase())
+            .filter(|m| !m.is_empty())
+            .collect();
+        let compiled: Vec<Regex> = masks
+            .iter()
+            .filter_map(|mask| Regex::new(&wildcard_to_regex(mask).0).ok())
+            .collect();
+        (!compiled.is_empty()).then(|| Self {
+            // 表示用。要素の境界は `compiled` 側が持つ（ここを `;` で再分割することは無い）。
+            query: masks.join(";"),
+            matcher: Matcher::Mask(compiled),
         })
     }
 
@@ -179,5 +193,18 @@ mod tests {
 
         assert!(NameMatcher::parse_masks("  ").is_none());
         assert!(NameMatcher::parse_masks(";;").is_none());
+    }
+
+    #[test]
+    fn from_masks_keeps_element_boundaries() {
+        // `a;b` は Windows で有効なファイル名。要素の中の `;` を区切りに読むと、その名前を
+        // 隠せずに無関係な `a` と `b` を隠す（PR#2158 レビュー P2）。
+        let m = NameMatcher::from_masks(&["a;b", " *.TMP "]).expect("空でない入力");
+        assert!(m.matches("a;b"));
+        assert!(!m.matches("a"));
+        assert!(!m.matches("b"));
+        assert!(m.matches("x.tmp"));
+        assert!(NameMatcher::from_masks::<&str>(&[]).is_none());
+        assert!(NameMatcher::from_masks(&["  ", ""]).is_none());
     }
 }

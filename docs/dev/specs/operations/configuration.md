@@ -1052,7 +1052,7 @@ hide_patterns = ['desktop.ini', 'Thumbs.db', '*.tmp']
 - **判定は「フィルターモードか」ではなく「行が隠れているか」**です。`/` を押しただけ（照合語が
   空）の状態は絞り込みが掛かっていないので、解除を挟まずそのまま移動します。ここをモードで
   判定すると、画面が何も変わらないまま「上へ」が 1 回飲まれます。
-- **`hide_patterns` は全体一致**（`NameMatcher::parse_masks`）で、大小文字は無視します。
+- **`hide_patterns` は全体一致**（`NameMatcher::from_masks`。要素ごとに 1 マスクで、要素の中の `;` は文字そのもの）で、大小文字は無視します。
   効くのは一覧とツリーの両経路（`VisibilityFilter::admits`）で、解決点は
   `DirectoryListingController::resolve_visibility` の 1 本です。項目が一覧へ入る入口は
   列挙（`StreamingSink`・起動時の同期列挙 `apply_initial_listing`）と監視イベントの差分

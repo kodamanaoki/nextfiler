@@ -21,8 +21,8 @@ use std::sync::Arc;
 /// 常時非表示パターンの照合器と、一時解除の状態。
 #[derive(Default)]
 pub struct GlobalHideState {
-    /// 設定の `hide_patterns` を `;` で連結して [`NameMatcher::parse_masks`] した照合器。
-    /// パターン無しは `None`。
+    /// 設定の `hide_patterns` を要素ごとの全体一致マスクとして [`NameMatcher::from_masks`] した
+    /// 照合器。パターン無しは `None`。
     matcher: Option<Arc<NameMatcher>>,
     /// 照合器の元になったパターン列（[`Self::apply_config`] の差分判定用）。
     patterns: Vec<String>,
@@ -74,13 +74,12 @@ impl GlobalHideState {
     }
 }
 
-/// パターン列を 1 つの照合器へまとめる。`;` 連結なので 1 要素に `;` を書けば追加の区切りに
-/// なるが、それは即時フィルターのマスクと同じ規約なので許容する。
+/// パターン列を 1 つの照合器へまとめる。**要素の境界を保つ**——設定と UI の契約は「1 要素
+/// （1 行）1 パターン」で、特殊文字として案内しているのは `*` / `?` だけ。`;` で連結して
+/// 1 本の入力として読み直すと、`['a;b']`（Windows で有効な名前）が `a` と `b` に化ける
+/// （PR#2158 レビュー P2）。
 fn compile(patterns: &[String]) -> Option<Arc<NameMatcher>> {
-    if patterns.is_empty() {
-        return None;
-    }
-    NameMatcher::parse_masks(&patterns.join(";")).map(Arc::new)
+    NameMatcher::from_masks(patterns).map(Arc::new)
 }
 
 #[cfg(test)]
@@ -98,7 +97,7 @@ mod tests {
         }
     }
 
-    /// パターンは `NameMatcher::parse_masks` と同じ全体一致でコンパイルされる。
+    /// パターンは `NameMatcher::from_masks` の全体一致でコンパイルされる。
     #[test]
     fn patterns_compile_to_a_whole_name_matcher() {
         let state = GlobalHideState::new(&config_with(vec!["desktop.ini"]));
@@ -127,6 +126,19 @@ mod tests {
         assert!(state.effective().expect("Some").matches("thumbs.db"));
         assert!(state.apply_config(&config_with(vec![])));
         assert!(state.effective().is_none());
+    }
+
+    /// 要素の中の `;` は文字そのもの（PR#2158 レビュー P2）。
+    #[test]
+    fn a_semicolon_inside_an_element_is_not_a_separator() {
+        let state = GlobalHideState::new(&config_with(vec!["a;b"]));
+        let matcher = state.effective().expect("パターンありなら Some");
+        assert!(matcher.matches("a;b"));
+        assert!(
+            !matcher.matches("a"),
+            "`a;b` を `a` と `b` に分けてはいけない"
+        );
+        assert!(!matcher.matches("b"));
     }
 
     /// パターン無しは最初から照合器が無い。
