@@ -416,6 +416,13 @@ pub struct UIState {
     /// [`DirWatcherController::reattach_watcher`]: super::DirWatcherController::reattach_watcher
     pub watch: super::watch_state::WatchState,
 
+    /// 全フォルダー共通の常時非表示パターン（#1457）。設定から組んだ照合器と、セッション限りの
+    /// 一時解除フラグを持つ。列挙の解決点（[`DirectoryListingController::resolve_visibility`]）が
+    /// ここだけを見る。詳細は [`global_hide_state`](super::global_hide_state)。
+    ///
+    /// [`DirectoryListingController::resolve_visibility`]: super::DirectoryListingController::resolve_visibility
+    pub global_hide: super::global_hide_state::GlobalHideState,
+
     /// アイコン取得の効き方 (#1374)。設定から解決した判定（モード・拡張子指定・タイムアウト）と、
     /// タイムアウト由来の簡易化の学習結果を持つ。**UI スレッドからアイコンを取る経路
     /// （ツリーのルート構築・ドライブ着脱・ピン追加・ホーム画面のカード）はここを見る。**

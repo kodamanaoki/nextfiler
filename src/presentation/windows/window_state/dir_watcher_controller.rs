@@ -904,8 +904,6 @@ impl DirWatcherController {
         events: Vec<crate::domain::watcher::FsEvent>,
         stats: &crate::presentation::windows::window_state::fs_event_stat::FsEventStats,
     ) {
-        use crate::domain::watcher::FsEvent;
-
         let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
             return;
         };
@@ -918,56 +916,27 @@ impl DirWatcherController {
             NavigationController::get_focused_item(state, pane_index).map(|i| i.name.clone());
         let fallback_target = rename_follow_target(focused_name.as_deref(), &events);
 
+        // 列挙フィルタ（#835 隠し属性 + #1457 常時非表示パターン）は差分にも掛ける。列挙
+        // （`StreamingSink`）だけで落としても、監視イベントで挿入される項目は stat 結果を
+        // そのまま持ち込むので、`Thumbs.db` や `~$*.docx` が作られた瞬間に一覧へ現れて次の
+        // 再列挙まで居座る。解決は列挙と同じ 1 本（`resolve_visibility`）をバッチにつき 1 回。
+        let visibility = super::DirectoryListingController::resolve_visibility(
+            state,
+            &VirtualPath::from_string(&dir.to_string_lossy()),
+        );
+
         for ev in events {
-            // FsEvent を ListDiff + roles_updater 用 FileItem へ変換する。
-            let (diff, item) = match ev {
-                FsEvent::Overflow => continue, // 呼び出し側で除外済みだが防御的に。
-                FsEvent::Removed(name) => (ListDiff::Remove(name), None),
-                FsEvent::Added(name) => match stats.get(&dir.join(&name)) {
-                    Some(item) => (ListDiff::Insert(item.clone()), Some(item.clone())),
-                    None => {
-                        let _ = NavigationController::refresh_pane(
-                            state,
-                            pane_index,
-                            fallback_target.as_deref(),
-                        );
-                        return;
-                    }
-                },
-                FsEvent::Modified(name) => match stats.get(&dir.join(&name)) {
-                    Some(item) => (
-                        ListDiff::Update {
-                            name: name.clone(),
-                            item: item.clone(),
-                        },
-                        Some(item.clone()),
-                    ),
-                    None => {
-                        let _ = NavigationController::refresh_pane(
-                            state,
-                            pane_index,
-                            fallback_target.as_deref(),
-                        );
-                        return;
-                    }
-                },
-                FsEvent::Renamed { old_name, new_name } => match stats.get(&dir.join(&new_name)) {
-                    Some(item) => (
-                        ListDiff::Rename {
-                            old_name,
-                            item: item.clone(),
-                        },
-                        Some(item.clone()),
-                    ),
-                    None => {
-                        let _ = NavigationController::refresh_pane(
-                            state,
-                            pane_index,
-                            fallback_target.as_deref(),
-                        );
-                        return;
-                    }
-                },
+            let (diff, item) = match list_diff_for_event(ev, dir, stats, &visibility) {
+                EventDiff::Apply(diff, item) => (diff, item),
+                EventDiff::Skip => continue,
+                EventDiff::Fallback => {
+                    let _ = NavigationController::refresh_pane(
+                        state,
+                        pane_index,
+                        fallback_target.as_deref(),
+                    );
+                    return;
+                }
             };
             DirWatcherController::apply_one_list_diff(state, pane_index, view_id, diff, item);
         }
@@ -1048,6 +1017,70 @@ impl DirWatcherController {
                 .roles_updater
                 .insert_role_item(view_id, new, role_item);
         }
+    }
+}
+
+/// 監視イベント 1 件を一覧へ当てる差分に変換した結果（[`list_diff_for_event`]）。
+///
+/// イベントごとに作ってその場で消費する一時値なので、`Apply` の中身を `Box` へ逃がして
+/// 大きさを揃える意味は無い（割り当てが 1 件ごとに増えるだけ）。
+#[allow(clippy::large_enum_variant)]
+enum EventDiff {
+    /// この差分を当てる。`FileItem` は roles_updater の増分更新用（削除は `None`）。
+    Apply(ListDiff, Option<crate::domain::FileItem>),
+    /// 列挙フィルタで見せない項目なので何もしない。
+    Skip,
+    /// stat 結果が無い（対象が既に消えた等）ので、このバッチを中断してフル再列挙へ倒す。
+    Fallback,
+}
+
+/// 監視イベント 1 件を、列挙フィルタ（#835 / #1457）を通した一覧の差分へ変換する。
+///
+/// 列挙で落とす項目は差分でも落とす——`Added` は挿入しない、`Modified` / `Renamed` で
+/// フィルタに掛かるようになった項目は削除にする（一覧に無ければ削除は素通りする）。逆向き
+/// （フィルタに掛かっていた名前からの改名）は `Rename` のまま渡し、旧名が一覧に無ければ
+/// ビュー側が挿入として扱う（`ItemListView::apply_diff`）。
+fn list_diff_for_event(
+    ev: crate::domain::watcher::FsEvent,
+    dir: &std::path::Path,
+    stats: &crate::presentation::windows::window_state::fs_event_stat::FsEventStats,
+    visibility: &crate::application::visibility_filter::VisibilityFilter,
+) -> EventDiff {
+    use crate::domain::watcher::FsEvent;
+    match ev {
+        FsEvent::Overflow => EventDiff::Skip, // 呼び出し側で除外済みだが防御的に。
+        FsEvent::Removed(name) => EventDiff::Apply(ListDiff::Remove(name), None),
+        FsEvent::Added(name) => match stats.get(&dir.join(&name)) {
+            Some(item) if !visibility.admits(item) => EventDiff::Skip,
+            Some(item) => EventDiff::Apply(ListDiff::Insert(item.clone()), Some(item.clone())),
+            None => EventDiff::Fallback,
+        },
+        FsEvent::Modified(name) => match stats.get(&dir.join(&name)) {
+            Some(item) if !visibility.admits(item) => {
+                EventDiff::Apply(ListDiff::Remove(name), None)
+            }
+            Some(item) => EventDiff::Apply(
+                ListDiff::Update {
+                    name: name.clone(),
+                    item: item.clone(),
+                },
+                Some(item.clone()),
+            ),
+            None => EventDiff::Fallback,
+        },
+        FsEvent::Renamed { old_name, new_name } => match stats.get(&dir.join(&new_name)) {
+            Some(item) if !visibility.admits(item) => {
+                EventDiff::Apply(ListDiff::Remove(old_name), None)
+            }
+            Some(item) => EventDiff::Apply(
+                ListDiff::Rename {
+                    old_name,
+                    item: item.clone(),
+                },
+                Some(item.clone()),
+            ),
+            None => EventDiff::Fallback,
+        },
     }
 }
 
@@ -1747,6 +1780,81 @@ mod tests {
             DirWatcherController::panes_to_probe(&state).is_empty(),
             "一時停止中は 1 ペインも確認しない"
         );
+    }
+
+    // ---- 監視イベントも列挙フィルタを通る (#1457) ----------------------------------
+
+    /// `dir` 直下の `names` を stat 済みにした結果を組む（`MockFileSystem` の `get_item` は
+    /// 任意のパスに成功し、属性はすべて 0）。`gone.txt` だけは stat 失敗にする。
+    fn stats_for(
+        dir: &str,
+        names: &[&str],
+    ) -> crate::presentation::windows::window_state::fs_event_stat::FsEventStats {
+        let fs = crate::tests::mocks::MockFileSystem::new(vec![dir]);
+        fs.set_get_item_error(
+            PathBuf::from(dir).join("gone.txt"),
+            "stat failed".to_string(),
+        );
+        let fs: std::sync::Arc<dyn crate::domain::FileSystem> = std::sync::Arc::new(fs);
+        let mut targets: Vec<String> = names.iter().map(|n| n.to_string()).collect();
+        targets.push("gone.txt".to_string());
+        crate::presentation::windows::window_state::fs_event_stat::collect(
+            &fs,
+            std::path::Path::new(dir),
+            &targets,
+        )
+    }
+
+    fn hiding(patterns: &str) -> crate::application::visibility_filter::VisibilityFilter {
+        crate::application::visibility_filter::VisibilityFilter {
+            show_hidden: false,
+            hide: crate::application::name_matcher::NameMatcher::parse_masks(patterns)
+                .map(std::sync::Arc::new),
+        }
+    }
+
+    /// 列挙で落とす名前は、監視イベント経由でも一覧へ入らない（#1457）。
+    ///
+    /// `Thumbs.db` や `~$report.docx` は「作られた瞬間」にパターンへ一致するので、差分適用が
+    /// フィルタを素通しすると、この機能の主用途がいちばん多い経路で破れる。
+    #[test]
+    fn watcher_diffs_skip_names_the_global_hide_patterns_reject() {
+        let dir = std::path::Path::new("C:\\p");
+        let stats = stats_for("C:\\p", &["Thumbs.db", "keep.txt", "old.txt", "a.tmp"]);
+        let v = hiding("thumbs.db;*.tmp");
+
+        // Added: 一致する名前は挿入しない。一致しない名前は従来どおり挿入。
+        assert!(matches!(
+            list_diff_for_event(FsEvent::Added("Thumbs.db".into()), dir, &stats, &v),
+            EventDiff::Skip
+        ));
+        assert!(matches!(
+            list_diff_for_event(FsEvent::Added("keep.txt".into()), dir, &stats, &v),
+            EventDiff::Apply(ListDiff::Insert(_), Some(_))
+        ));
+        // Renamed: 一致する名前へ改名されたら旧名を消す（一覧に旧名が無ければ削除は素通り）。
+        assert!(matches!(
+            list_diff_for_event(
+                FsEvent::Renamed {
+                    old_name: "old.txt".into(),
+                    new_name: "a.tmp".into(),
+                },
+                dir,
+                &stats,
+                &v,
+            ),
+            EventDiff::Apply(ListDiff::Remove(ref old), None) if old == "old.txt"
+        ));
+        // Modified: 一致する名前は（一覧に居れば）消す。
+        assert!(matches!(
+            list_diff_for_event(FsEvent::Modified("a.tmp".into()), dir, &stats, &v),
+            EventDiff::Apply(ListDiff::Remove(ref n), None) if n == "a.tmp"
+        ));
+        // stat 失敗はフィルタに関係なくフォールバック。
+        assert!(matches!(
+            list_diff_for_event(FsEvent::Added("gone.txt".into()), dir, &stats, &v),
+            EventDiff::Fallback
+        ));
     }
 
     // ---- 監視イベントの per-item stat を UI スレッドから外す (#1206) ----------

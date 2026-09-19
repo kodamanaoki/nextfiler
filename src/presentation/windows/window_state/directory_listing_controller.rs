@@ -6,6 +6,7 @@ use super::tab::SelectionRestore;
 use super::{DirWatcherController, RolesController, StatusUiController};
 use super::{SlideshowController, StopReason};
 use crate::application::item_model::{FileItemModel, ItemModel, SortRole};
+use crate::application::visibility_filter::VisibilityFilter;
 use crate::domain::FileItem;
 use crate::domain::config::ConfigStore;
 use crate::domain::error::AppError;
@@ -503,6 +504,15 @@ impl DirectoryListingController {
             .unwrap_or(false)
     }
 
+    /// 列挙フィルタ一式（#835 隠し属性 + #1457 常時非表示パターン）を解決する。リストペイン・
+    /// ツリー・パンくずフライアウト・プレビュー送りの全経路がここを通る（解決点は 1 本）。
+    pub(crate) fn resolve_visibility(state: &WindowState, path: &VirtualPath) -> VisibilityFilter {
+        VisibilityFilter {
+            show_hidden: Self::resolve_saved_show_hidden(state, path),
+            hide: state.ui.global_hide.effective(),
+        }
+    }
+
     /// このフォルダー `path` の保存済み「表示する列（可視カラム）」を解決する（#836）。フォルダー
     /// 個別 → グローバル既定の順にフォールバックし、どちらにも無ければ（または `config_repository`
     /// 未設定なら）ハードコード既定＝既定表示の列（Name/Size/Type/Modified）。「状態」列（#1105）は
@@ -754,9 +764,15 @@ impl DirectoryListingController {
         // preserves_listing_order な FS のときは再ソートを抑止する（セッション復元でこれらを
         // 表示中だと初回フレームだけ並びが崩れるのを防ぐ）。
         let presorted = tab.navigator.get_current_fs().preserves_listing_order();
+        // この経路は `StreamingSink` を通らないので、列挙フィルタ（#835 / #1457）をここで掛ける。
+        // 掛けないと、復元先に `Thumbs.db` があれば起動直後だけ見えて最初の再列挙で消える。
+        let visibility = Self::resolve_visibility(state, tab.navigator.get_current_path());
 
         let items = match listed {
-            Ok(items) => items,
+            Ok(mut items) => {
+                items.retain(|item| visibility.admits(item));
+                items
+            }
             Err(e) => {
                 log::warn!("起動時の初回列挙に失敗（HWND 確定後に開き直す）: {e}");
                 state.ui.pane_manager.panes[pane_index]
@@ -2710,6 +2726,44 @@ mod tests {
             *placeholder.lock().unwrap(),
             ViewPlaceholder::Loading,
             "開き直しを待つ間は「空です」ではなく「読み込み中」"
+        );
+    }
+
+    /// 起動時の同期列挙も列挙フィルタ（常時非表示パターン #1457）を通る。
+    ///
+    /// この経路は `StreamingSink` を通らないので、ここで落とさないと復元先の `Thumbs.db` が
+    /// 起動直後だけ見える。
+    #[test]
+    fn apply_initial_listing_applies_the_global_hide_patterns() {
+        use crate::domain::config::{AppConfig, FilterConfig};
+        let fs = Arc::new(crate::tests::mocks::MockFileSystem::new(vec!["C:\\"]));
+        fs.set_directory_listing(
+            PathBuf::from("C:\\"),
+            vec![mk_item("keep.txt"), mk_item("Thumbs.db")],
+        );
+        let mut state = create_test_state_with_fs(fs);
+        state.ui.global_hide =
+            crate::presentation::windows::window_state::GlobalHideState::new(&AppConfig {
+                filter: Some(FilterConfig {
+                    clear_on_go_up: None,
+                    hide_patterns: Some(vec!["thumbs.db".to_string()]),
+                }),
+                ..Default::default()
+            });
+        let (items, _placeholder) = attach_mock_list_view_observed(&mut state);
+
+        DirectoryListingController::apply_initial_listing(&mut state, 0);
+
+        let names: Vec<String> = items
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|i| i.name.clone())
+            .collect();
+        assert!(names.contains(&"keep.txt".to_string()), "{names:?}");
+        assert!(
+            !names.contains(&"Thumbs.db".to_string()),
+            "起動時の同期列挙でも常時非表示パターンが効く: {names:?}"
         );
     }
 

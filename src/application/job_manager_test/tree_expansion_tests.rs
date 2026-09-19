@@ -10,6 +10,7 @@
 use crate::application::job_manager::{
     ExpansionTarget, JobManager, TreeExpansionCompletion, TreeExpansionJob, TreeExpansionNotifier,
 };
+use crate::application::visibility_filter::VisibilityFilter;
 use crate::domain::file_system::{FileItem, FileType};
 use crate::tests::mocks::MockFileSystem;
 use std::path::PathBuf;
@@ -59,7 +60,7 @@ fn parent_fs() -> Arc<MockFileSystem> {
 /// 標準ディレクトリ展開を走らせ、`(宛先, 子の名前列)` を返す。
 fn run_directory_expansion(
     target: ExpansionTarget,
-    show_hidden: bool,
+    visibility: VisibilityFilter,
 ) -> (ExpansionTarget, Vec<String>) {
     let (tx, rx) = mpsc::channel();
     let jm = JobManager::new(Arc::new(
@@ -70,7 +71,7 @@ fn run_directory_expansion(
         PathBuf::from("C:\\parent"),
         target,
         Arc::new(CapturingNotifier(Mutex::new(tx))),
-        show_hidden,
+        visibility,
     )));
     rx.recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT)
         .expect("展開完了が通知されるべき")
@@ -83,7 +84,7 @@ fn the_target_survives_the_round_trip_to_the_completion() {
         ExpansionTarget::TreeNode(4242),
         ExpansionTarget::BreadcrumbFlyout,
     ] {
-        let (reported, _) = run_directory_expansion(target, false);
+        let (reported, _) = run_directory_expansion(target, VisibilityFilter::default());
         assert_eq!(reported, target);
     }
 }
@@ -106,13 +107,36 @@ fn a_tree_node_and_a_flyout_are_not_interchangeable() {
 fn only_folders_come_back_sorted_by_name() {
     // フライアウトもツリーも「フォルダーだけ・名前順」。並べ替えを受け取り側でやらないので、
     // ここが崩れるとメニューの並びが列挙順（FS 任せ）になる。
-    let (_, names) = run_directory_expansion(ExpansionTarget::BreadcrumbFlyout, false);
+    let (_, names) = run_directory_expansion(
+        ExpansionTarget::BreadcrumbFlyout,
+        VisibilityFilter::default(),
+    );
     assert_eq!(names, vec!["apple", "zebra"]);
 }
 
 #[test]
 fn hidden_folders_follow_the_show_hidden_setting() {
     // 隠しフォルダーの扱いはリストペインと同じ解決（#835）を呼び出し側が渡す。
-    let (_, shown) = run_directory_expansion(ExpansionTarget::BreadcrumbFlyout, true);
+    let (_, shown) = run_directory_expansion(
+        ExpansionTarget::BreadcrumbFlyout,
+        VisibilityFilter {
+            show_hidden: true,
+            hide: None,
+        },
+    );
     assert_eq!(shown, vec![".hidden", "apple", "zebra"]);
+}
+
+#[test]
+fn folders_matching_the_global_hide_patterns_are_excluded() {
+    // 常時非表示パターン（#1457）は隠し属性フィルターとは独立に効く。
+    let hide = crate::application::name_matcher::NameMatcher::parse_masks("zebra").map(Arc::new);
+    let (_, names) = run_directory_expansion(
+        ExpansionTarget::BreadcrumbFlyout,
+        VisibilityFilter {
+            show_hidden: false,
+            hide,
+        },
+    );
+    assert_eq!(names, vec!["apple"]);
 }

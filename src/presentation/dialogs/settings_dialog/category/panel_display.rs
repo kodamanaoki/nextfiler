@@ -873,6 +873,7 @@ mod tests {
         let mut config = Config {
             filter: Some(FilterConfig {
                 clear_on_go_up: Some(true),
+                hide_patterns: None,
             }),
             ..Default::default()
         };

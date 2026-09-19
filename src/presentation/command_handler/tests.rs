@@ -2437,6 +2437,7 @@ fn setup_filtered_pane(clear_on_go_up: bool) -> (TestSetup, mpsc::Receiver<Virtu
     let mut setup = TestSetup::with_config(AppConfig {
         filter: Some(FilterConfig {
             clear_on_go_up: Some(clear_on_go_up),
+            hide_patterns: None,
         }),
         ..Default::default()
     });

@@ -2769,15 +2769,15 @@ pub struct TreeExpansionJob {
 }
 
 impl TreeExpansionJob {
-    /// 標準的なディレクトリ展開: `fs.list_directory()` → `is_dir()`（+ 隠し）フィルター → 名前順ソート。
-    /// `show_hidden == false` のとき、リストペインと同じ per-folder 設定（#835）に合わせて隠し
-    /// ディレクトリ（`FILE_ATTRIBUTE_HIDDEN`）を除外する。呼び出し側が親フォルダーの解決済み値を渡す。
+    /// 標準的なディレクトリ展開: `fs.list_directory()` → `is_dir()`（+ 可視性）フィルター →
+    /// 名前順ソート。リストペインと同じ列挙フィルタ（#835 隠し属性 + #1457 常時非表示パターン）
+    /// に合わせて対象外ディレクトリを除外する。呼び出し側が親フォルダーの解決済み値を渡す。
     pub fn new_for_directory(
         fs: Arc<dyn FileSystem>,
         path: PathBuf,
         target: super::ExpansionTarget,
         tree_notifier: Arc<dyn super::TreeExpansionNotifier>,
-        show_hidden: bool,
+        visibility: crate::application::visibility_filter::VisibilityFilter,
     ) -> Self {
         Self::new_custom(
             target,
@@ -2785,7 +2785,7 @@ impl TreeExpansionJob {
                 let items = crate::domain::file_system::collect_directory(fs.as_ref(), &path)?;
                 let mut dirs: Vec<FileItem> = items
                     .into_iter()
-                    .filter(|i| i.file_type.is_dir() && (show_hidden || !i.is_hidden()))
+                    .filter(|i| i.file_type.is_dir() && visibility.admits(i))
                     .collect();
                 dirs.sort_by(|a, b| a.name.cmp(&b.name));
                 Ok(dirs)

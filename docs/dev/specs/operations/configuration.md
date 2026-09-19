@@ -56,7 +56,7 @@ TOML へ直接シリアライズ／デシリアライズされる。
 | `search` | `Option<SearchConfig>` | `search://` の実行（Everything の索引を使うか）。詳細は [1.31](#131-検索search) |
 | `panes` | `Option<PaneConfig>` | 非アクティブペインの減光（オプトイン）。詳細は [1.11](#111-ペインの見せ方panes) |
 | `sort` | `Option<SortConfig>` | 並べ替えの共通設定（自然順ソート）。詳細は [1.12](#112-並べ替えsort) |
-| `filter` | `Option<FilterConfig>` | 即時フィルターの共通設定（「上へ」でまず解除するか）。詳細は [1.13](#113-即時フィルターfilter) |
+| `filter` | `Option<FilterConfig>` | 即時フィルターの共通設定（「上へ」でまず解除するか）と、全フォルダー共通の常時非表示パターン。詳細は [1.13](#113-即時フィルターと常時非表示filter) |
 | `columns` | `Option<ColumnsConfig>` | 詳細表示の列の共通設定（常時オートフィット）。詳細は [1.26](#126-詳細表示の列columns) |
 | `navigation` | `Option<NavigationConfig>` | マウス・カーソルによる移動の既定動作（余白のダブルクリックで「上へ」）。詳細は [1.17](#117-移動の既定動作navigation) |
 | `preview` | `Option<PreviewConfig>` | プレビューのファイル送りで、フォルダーの端まで送ったとき隣のフォルダーへ続けて閲覧するか（オプトイン）と、スライドショーの間隔。詳細は [1.30](#130-プレビューのファイル送りとスライドショーpreview) |
@@ -1021,18 +1021,21 @@ natural = true
 `src/application/item_model.rs`（一覧の照合キーと `sort_in_display_order`）・
 `src/application/tree_item_model.rs`（ツリーの比較）。
 
-### 1.13 即時フィルター（filter）
+### 1.13 即時フィルターと常時非表示（filter）
 
-[即時フィルター](commands.md#即時フィルター)（`/`）中の「上へ」の扱い（#1442）。セクションごと無い
-設定ファイルは既定（従来どおり 1 回で親フォルダーへ移動）として扱います。
+[即時フィルター](commands.md#即時フィルター)（`/`）中の「上へ」の扱い（#1442）と、全フォルダー
+共通の常時非表示パターン（#1457）。セクションごと無い設定ファイルは両方とも既定
+（従来どおり 1 回で親フォルダーへ移動・常時非表示パターン無し）として扱います。
 
 | フィールド | 型 | 意味 |
 | --- | --- | --- |
 | `clear_on_go_up` | `Option<bool>` | 即時フィルターが掛かっているあいだの「上へ」を、まずフィルター解除に充てるか。未設定は**無効**（オプトイン） |
+| `hide_patterns` | `Option<Vec<String>>` | 全フォルダー共通の常時非表示パターン（#1457）。1 要素 1 パターン。`None`/空は無効 |
 
 ```toml
 [filter]
 clear_on_go_up = true
+hide_patterns = ['desktop.ini', 'Thumbs.db', '*.tmp']
 ```
 
 - **既定はオフ。** 「上へ」を押した回数と移動した階層が 1 対 1 でなくなる方向の変更なので、
@@ -1049,10 +1052,26 @@ clear_on_go_up = true
 - **判定は「フィルターモードか」ではなく「行が隠れているか」**です。`/` を押しただけ（照合語が
   空）の状態は絞り込みが掛かっていないので、解除を挟まずそのまま移動します。ここをモードで
   判定すると、画面が何も変わらないまま「上へ」が 1 回飲まれます。
+- **`hide_patterns` は全体一致**（`NameMatcher::from_masks`。要素ごとに 1 マスクで、要素の中の `;` は文字そのもの）で、大小文字は無視します。
+  効くのは一覧とツリーの両経路（`VisibilityFilter::admits`）で、解決点は
+  `DirectoryListingController::resolve_visibility` の 1 本です。項目が一覧へ入る入口は
+  列挙（`StreamingSink`・起動時の同期列挙 `apply_initial_listing`）と監視イベントの差分
+  （`list_diff_for_event` / `apply_tree_fs_events_for_dir`）の両方で、**どちらも同じ判定を
+  通ります**——列挙だけで落とすと、`Thumbs.db` が作られた瞬間に監視経由で現れて次の再列挙まで
+  居座ります。フィルターに掛かっていた名前からの改名（`a.tmp` → `a.txt`）は旧名が一覧に無いので、
+  ビューが `Rename` を挿入として扱います。
+- FS を選びません。`search://` の結果・書庫の中・クラウドでも同じパターンが効きます
+  （DOpus の global filters と同じ）。検索で `*.tmp` を探しても出ないのはこのためです。
+- 変更は設定ダイアログの OK で反映します。パターン列が変わったときだけ全ペインの再列挙と
+  各ペインの現在フォルダーのツリーノードの取り直しまで込みで反映になります（`GlobalHideState::apply_config`）。他の展開中ノードは次に畳んで開いたときに新しいフィルターを通ります（可視ノード全部を取り直すとツリーが最上位まで畳まれる）。
+- **一時解除はセッション限りで保存しません**（`GlobalHideState::suspended`）。トグルする
+  コマンドは [commands.md](commands.md) を参照してください。
 
 実装: `src/presentation/windows/window_state/navigation_controller.rs`（`navigate_go_up` の
 ガードと、ガードを通さない `navigate_go_up_ignoring_filter`）・
-`src/presentation/windows/window_state/omnibar_controller.rs`（`clear_filter_if_filtering`）。
+`src/presentation/windows/window_state/omnibar_controller.rs`（`clear_filter_if_filtering`）・
+`src/application/visibility_filter.rs`（`VisibilityFilter::admits`）・
+`src/presentation/windows/window_state/global_hide_state.rs`（`GlobalHideState`）。
 
 ### 1.14 自動更新（watch）
 
@@ -1231,7 +1250,7 @@ blank_double_click_go_up = true
   グループ表示](../ui/listview.md)）。ツリービューには効きません。
 - 呼ぶのは[「上へ」](commands.md#親ディレクトリへ移動)と同じ `navigate_go_up` です。`..` 行の
   Enter / ダブルクリックが使う `navigate_go_up_ignoring_filter` ではないので、`filter`
-  （[1.13](#113-即時フィルターfilter)）を on にしていれば絞り込み中の 1 回目はフィルター解除に
+  （[1.13](#113-即時フィルターと常時非表示filter)）を on にしていれば絞り込み中の 1 回目はフィルター解除に
   充てられます。余白は目で見て選んだ対象ではないため、「必ず移動」側には置きません。
 - 設定は**ダブルクリックのたびに読みます**（`ConfigStore::load`）。打鍵のたびに走る `BackSpace`
   と違い TOML の解析を挟んでも体感に出ない頻度なので、`UIComponents` のキャッシュ（1.13）を
@@ -2416,7 +2435,7 @@ save のたびに回転させると、設定が既定へ落ちた起動でまさ
 
 ### 3.1 全体構成
 
-左ペインのツリーは 30 カテゴリで構成される。カテゴリの定義は `category.rs` の `CATEGORIES`
+左ペインのツリーは 31 カテゴリで構成される。カテゴリの定義は `category.rs` の `CATEGORIES`
 **1 箇所**にあり、ツリー構造・パネル生成・パネル index はすべてここから導出される（#791）。
 ツリーノードの選択（`TVN_SELCHANGEDW`）で対応するパネルへ切り替わる。
 
@@ -2427,30 +2446,31 @@ save のたびに回転させると、設定が既定へ落ちた起動でまさ
   ├── タブ (idx=3)
   ├── 起動 (idx=4)
   ├── パターンマーク (idx=5)
-  ├── ファイル操作 (idx=6)
-  │   ├── アクセス権 (idx=7)
-  │   ├── タイムスタンプ (idx=8)
-  │   └── 並列実行 (idx=9)
-  ├── 確認と自動化 (idx=10)
-  │   ├── 操作前の確認 (idx=11)
-  │   └── 無人モード (idx=12)
-  ├── エディター (idx=13)
-  ├── 開くアプリ (idx=14)
-  ├── ビューアー (idx=15)
-  ├── ユーザーコマンド (idx=16)
-  ├── 自動更新 (idx=17)
-  ├── アイコン (idx=18)
-  ├── migemo (idx=19)
-  └── 検索 (idx=20)
-外観 (idx=21)
-  ├── テーマ (idx=22)
-  └── フォント (idx=23)
-登録フォルダー (idx=24)
-クラウド (idx=25)
-  ├── 全般 (idx=26)
-  ├── Google Drive (idx=27)
-  └── Box (idx=28)
-書き出しと読み込み (idx=29)
+  ├── 常時非表示 (idx=6)
+  ├── ファイル操作 (idx=7)
+  │   ├── アクセス権 (idx=8)
+  │   ├── タイムスタンプ (idx=9)
+  │   └── 並列実行 (idx=10)
+  ├── 確認と自動化 (idx=11)
+  │   ├── 操作前の確認 (idx=12)
+  │   └── 無人モード (idx=13)
+  ├── エディター (idx=14)
+  ├── 開くアプリ (idx=15)
+  ├── ビューアー (idx=16)
+  ├── ユーザーコマンド (idx=17)
+  ├── 自動更新 (idx=18)
+  ├── アイコン (idx=19)
+  ├── migemo (idx=20)
+  └── 検索 (idx=21)
+外観 (idx=22)
+  ├── テーマ (idx=23)
+  └── フォント (idx=24)
+登録フォルダー (idx=25)
+クラウド (idx=26)
+  ├── 全般 (idx=27)
+  ├── Google Drive (idx=28)
+  └── Box (idx=29)
+書き出しと読み込み (idx=30)
 ```
 
 > インデックスはツリーノードの `lParam`（＝パネル ID）で、`CATEGORIES` の並び順に一致する。
@@ -2517,30 +2537,31 @@ OK 押下・DPI 変更・コマンドをすべてこのトレイト越しにイ�
 | タブ (3) | `panel_tab.rs` | ラジオボタン 2 種（新規タブで開く場所: 現在のフォルダー / ホーム）＋ チェックボックス 1 種（同じフォルダーのタブがあれば切り替える）＋ ラジオボタン 2 種（新規タブを追加する位置: 末尾 / アクティブタブの右隣）＋ ラジオボタン 5 種（タブを閉じたあとにアクティブにするタブ: 右 / 左 / 先頭 / 末尾 / 直前にアクティブだったタブ） | `window.new_tab_location` / `window.new_tab_find_existing` / `window.new_tab_position` / `window.close_tab_focus` |
 | 起動 (4) | `panel_startup.rs` | ラジオボタン 3 種（起動時に開く場所: 前回のセッションを復元する / 指定したフォルダーを開く / ホームを開く）＋ フォルダーエディット + 「参照...」ボタン（固定フォルダーを選んでいる間だけ有効） | `window.startup_location` / `window.startup_folder` |
 | パターンマーク (5) | `panel_mark_presets.rs` | リストボックス + 名前エディット + パターンエディット + 保存 / 削除 / 上 / 下ボタン + 説明ラベル（「保存」「削除」は名前欄の内容で有効/無効が変わる） | `mark_pattern_presets` |
-| ファイル操作 (6) | — （`EmptyPanel`） | （子カテゴリの親ノード。専用コントロールなし） | — |
-| アクセス権 (7) | `panel_file_operations.rs` | 説明ラベル + コピー / 複製先のアクセス権のコンボボックス（運び先フォルダーから継承する / コピー元のアクセス権を保持する）+ 移動先のアクセス権のコンボボックス（移動元のアクセス権を保持する / 移動先フォルダーから継承し直す） | `file_operations.copy_acl` / `file_operations.move_acl` |
-| タイムスタンプ (8) | `panel_timestamps.rs` | 「コピー・移動でフォルダーの更新日時を保持する」チェックボックス + 説明ラベル + 更新日時の許容誤差エディット（`ES_NUMBER`）+ 説明ラベル | `file_operations.preserve_dir_timestamps` / `file_operations.timestamp_tolerance_secs` |
-| 並列実行 (9) | `panel_parallel.rs` | 「関係のないドライブどうしの操作を同時に実行する」チェックボックス + 説明ラベル | `file_operations.parallel_transfers` |
-| 確認と自動化 (10) | — （`EmptyPanel`） | （子カテゴリの親ノード。専用コントロールなし） | — |
-| 操作前の確認 (11) | `panel_confirm_before.rs` | 説明ラベル + 操作種別ごとのチェックボックス 4 種（コピー / 移動 / 削除 / 恒久削除）+ 宛先の確認チェックボックス + 説明ラベル + マークが無いときのコンボボックス（カーソル位置を対象 / マークする / 何もしない）+ 説明ラベル | `confirmations.before_*` / `confirmations.ask_transfer_destination` / `confirmations.unmarked_action` |
-| 無人モード (12) | `panel_unattended.rs` | 説明ラベル + 無人モードのコンボボックス（確認する / 上書き / スキップ / 両方残す / 新しい方を残す）+ 説明ラベル | `file_operations.unattended` |
-| エディター (13) | `panel_editor.rs` | 説明ラベル + コマンドエディット + 「参照…」ボタン + 複数選択時の動作のコンボボックス（カーソル行 1 件 / 1 回で開く / 1 件ずつ開く） + 確認件数エディット（`ES_NUMBER`） | `editor.command` / `editor.multiple` / `editor.confirm_threshold` |
-| 開くアプリ (14) | `panel_open.rs` | 説明ラベル + 振り分けのリストボックス + 追加 / 編集 / 削除 / 上 / 下ボタン（1 件の編集は `launch_rule_edit_dialog.rs`） | `open_rules` |
-| ビューアー (15) | `panel_viewer.rs` | 振り分けのリストボックス + 追加 / 編集 / 削除 / 上 / 下ボタン（1 件の編集は `launch_rule_edit_dialog.rs`）+ フォールバックのコマンドエディット + 「参照…」ボタン | `viewer.rules` / `viewer.command` |
-| ユーザーコマンド (16) | `panel_user_commands.rs` | リストボックス + 追加 / 編集 / 削除 / 上 / 下ボタン + 確認回数エディット（`ES_NUMBER`） | `user_commands` / `user_command.confirm_threshold` |
-| 自動更新 (17) | `panel_watch.rs` | 説明ラベル + デバウンス時間エディット（`ES_NUMBER`）+ 項目数閾値エディット（`ES_NUMBER`）+ チェックボックス（フォルダーがなくなったらタブを閉じる, `BS_MULTILINE`）+ 除外パスの複数行エディット | `watch.debounce_ms` / `watch.max_items` / `watch.on_folder_gone` / `watch.excludes` |
-| アイコン (18) | `panel_icons.rs` | 説明ラベル + 取得方法のコンボボックス（通常 / ネットワークのみ簡易 / 常に簡易）+ タイムアウトエディット（`ES_NUMBER`）+ 簡易にする拡張子の複数行エディット | `icons.mode` / `icons.timeout_ms` / `icons.simple_extensions` |
-| migemo (19) | `panel_migemo.rs` | 説明ラベル + チェックボックス（migemo を使う）＋ 辞書パスエディット + 「参照…」ボタン + 読み込み状態ラベル | `migemo.enabled` / `migemo.dict_path` |
-| 検索 (20) | `panel_search.rs` | チェックボックス（Everything を使う）+ 常駐状態ラベル + 説明ラベル | `search.everything` |
-| 外観 (21) | — （`EmptyPanel`） | （子カテゴリの親ノード。専用コントロールなし） | — |
-| テーマ (22) | `panel_theme.rs` | ラジオボタン 3 種（System / Light / Dark）＋ チェックボックス 2 種（半透明の背景 / アニメーション）＋ 説明ラベル | `theme.mode` / `theme.backdrop` / `theme.animations` |
-| フォント (23) | `panel_font.rs` | フォント名エディット + サイズスピン | `theme.font_family` / `theme.font_size` |
-| 登録フォルダー (24) | `panel_bookmark.rs` | リストボックス + 追加 / 削除 / 上 / 下ボタン | `registered_folders` |
-| クラウド (25) | — （`EmptyPanel`） | （子カテゴリの親ノード。専用コントロールなし） | — |
-| 全般 (26) | `panel_cloud.rs` | チェックボックス 5 種（SharePoint / OneDrive / Google Drive / Dropbox / Box） | 各サービスの `enabled` |
-| Google Drive (27) | `panel_google_drive.rs` | client_id エディット + client_secret エディット（`ES_PASSWORD`）+ 書き出し形式コンボ 4 種（ドキュメント / スプレッドシート / スライド / 図形描画） | `google_drive.client_id` / DPAPI の client_secret / `google_drive.export_*` |
-| Box (28) | `panel_box.rs` | client_id エディット + client_secret エディット（`ES_PASSWORD`） | `box.client_id` / DPAPI の client_secret |
-| 書き出しと読み込み (29) | `panel_settings_transfer.rs` | 説明ラベル + 「書き出し...」「読み込み...」ボタン + 設定ファイルの場所（読み取り専用エディット） | 設定値ではなく操作（[3.4](#34-設定の書き出しと読み込み)） |
+| 常時非表示 (6) | `panel_global_hide.rs` | 説明ラベル + 常時非表示にする名前の複数行エディット（1 行 1 パターン） | `filter.hide_patterns` |
+| ファイル操作 (7) | — （`EmptyPanel`） | （子カテゴリの親ノード。専用コントロールなし） | — |
+| アクセス権 (8) | `panel_file_operations.rs` | 説明ラベル + コピー / 複製先のアクセス権のコンボボックス（運び先フォルダーから継承する / コピー元のアクセス権を保持する）+ 移動先のアクセス権のコンボボックス（移動元のアクセス権を保持する / 移動先フォルダーから継承し直す） | `file_operations.copy_acl` / `file_operations.move_acl` |
+| タイムスタンプ (9) | `panel_timestamps.rs` | 「コピー・移動でフォルダーの更新日時を保持する」チェックボックス + 説明ラベル + 更新日時の許容誤差エディット（`ES_NUMBER`）+ 説明ラベル | `file_operations.preserve_dir_timestamps` / `file_operations.timestamp_tolerance_secs` |
+| 並列実行 (10) | `panel_parallel.rs` | 「関係のないドライブどうしの操作を同時に実行する」チェックボックス + 説明ラベル | `file_operations.parallel_transfers` |
+| 確認と自動化 (11) | — （`EmptyPanel`） | （子カテゴリの親ノード。専用コントロールなし） | — |
+| 操作前の確認 (12) | `panel_confirm_before.rs` | 説明ラベル + 操作種別ごとのチェックボックス 4 種（コピー / 移動 / 削除 / 恒久削除）+ 宛先の確認チェックボックス + 説明ラベル + マークが無いときのコンボボックス（カーソル位置を対象 / マークする / 何もしない）+ 説明ラベル | `confirmations.before_*` / `confirmations.ask_transfer_destination` / `confirmations.unmarked_action` |
+| 無人モード (13) | `panel_unattended.rs` | 説明ラベル + 無人モードのコンボボックス（確認する / 上書き / スキップ / 両方残す / 新しい方を残す）+ 説明ラベル | `file_operations.unattended` |
+| エディター (14) | `panel_editor.rs` | 説明ラベル + コマンドエディット + 「参照…」ボタン + 複数選択時の動作のコンボボックス（カーソル行 1 件 / 1 回で開く / 1 件ずつ開く） + 確認件数エディット（`ES_NUMBER`） | `editor.command` / `editor.multiple` / `editor.confirm_threshold` |
+| 開くアプリ (15) | `panel_open.rs` | 説明ラベル + 振り分けのリストボックス + 追加 / 編集 / 削除 / 上 / 下ボタン（1 件の編集は `launch_rule_edit_dialog.rs`） | `open_rules` |
+| ビューアー (16) | `panel_viewer.rs` | 振り分けのリストボックス + 追加 / 編集 / 削除 / 上 / 下ボタン（1 件の編集は `launch_rule_edit_dialog.rs`）+ フォールバックのコマンドエディット + 「参照…」ボタン | `viewer.rules` / `viewer.command` |
+| ユーザーコマンド (17) | `panel_user_commands.rs` | リストボックス + 追加 / 編集 / 削除 / 上 / 下ボタン + 確認回数エディット（`ES_NUMBER`） | `user_commands` / `user_command.confirm_threshold` |
+| 自動更新 (18) | `panel_watch.rs` | 説明ラベル + デバウンス時間エディット（`ES_NUMBER`）+ 項目数閾値エディット（`ES_NUMBER`）+ チェックボックス（フォルダーがなくなったらタブを閉じる, `BS_MULTILINE`）+ 除外パスの複数行エディット | `watch.debounce_ms` / `watch.max_items` / `watch.on_folder_gone` / `watch.excludes` |
+| アイコン (19) | `panel_icons.rs` | 説明ラベル + 取得方法のコンボボックス（通常 / ネットワークのみ簡易 / 常に簡易）+ タイムアウトエディット（`ES_NUMBER`）+ 簡易にする拡張子の複数行エディット | `icons.mode` / `icons.timeout_ms` / `icons.simple_extensions` |
+| migemo (20) | `panel_migemo.rs` | 説明ラベル + チェックボックス（migemo を使う）＋ 辞書パスエディット + 「参照…」ボタン + 読み込み状態ラベル | `migemo.enabled` / `migemo.dict_path` |
+| 検索 (21) | `panel_search.rs` | チェックボックス（Everything を使う）+ 常駐状態ラベル + 説明ラベル | `search.everything` |
+| 外観 (22) | — （`EmptyPanel`） | （子カテゴリの親ノード。専用コントロールなし） | — |
+| テーマ (23) | `panel_theme.rs` | ラジオボタン 3 種（System / Light / Dark）＋ チェックボックス 2 種（半透明の背景 / アニメーション）＋ 説明ラベル | `theme.mode` / `theme.backdrop` / `theme.animations` |
+| フォント (24) | `panel_font.rs` | フォント名エディット + サイズスピン | `theme.font_family` / `theme.font_size` |
+| 登録フォルダー (25) | `panel_bookmark.rs` | リストボックス + 追加 / 削除 / 上 / 下ボタン | `registered_folders` |
+| クラウド (26) | — （`EmptyPanel`） | （子カテゴリの親ノード。専用コントロールなし） | — |
+| 全般 (27) | `panel_cloud.rs` | チェックボックス 5 種（SharePoint / OneDrive / Google Drive / Dropbox / Box） | 各サービスの `enabled` |
+| Google Drive (28) | `panel_google_drive.rs` | client_id エディット + client_secret エディット（`ES_PASSWORD`）+ 書き出し形式コンボ 4 種（ドキュメント / スプレッドシート / スライド / 図形描画） | `google_drive.client_id` / DPAPI の client_secret / `google_drive.export_*` |
+| Box (29) | `panel_box.rs` | client_id エディット + client_secret エディット（`ES_PASSWORD`） | `box.client_id` / DPAPI の client_secret |
+| 書き出しと読み込み (30) | `panel_settings_transfer.rs` | 説明ラベル + 「書き出し...」「読み込み...」ボタン + 設定ファイルの場所（読み取り専用エディット） | 設定値ではなく操作（[3.4](#34-設定の書き出しと読み込み)） |
 
 > カテゴリ名はツリーに出る表示名（ja カタログの値）をそのまま書く。
 >

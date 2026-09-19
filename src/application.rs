@@ -39,6 +39,7 @@ pub mod tree_item_model;
 pub mod unique_name;
 pub mod update_check_service;
 pub mod viewer_rules;
+pub mod visibility_filter;
 pub mod watch_tuning;
 pub mod web_open;
 pub mod wildcard;

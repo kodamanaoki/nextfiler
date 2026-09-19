@@ -188,6 +188,8 @@ menu-view-group-modified = Group by Date Modified(&3)
 menu-view-group-created = Group by Date Created(&4)
 menu-view-group-size = Group by Size(&5)
 menu-view-show-hidden = Show Hidden Files(&H)
+# Checked only while suspended. Not saved, so the patterns are back in effect on the next launch (#1457).
+menu-view-suspend-global-hide = Suspend Always-Hidden Patterns(&N)
 # Column width autofit on the header context menu (#1499)
 menu-view-col-autofit = Size This Column to Fit(&F)
 menu-view-col-autofit-all = Size All Columns to Fit(&A)
@@ -373,6 +375,7 @@ cmd-view-group-modified = Group by Date Modified
 cmd-view-group-created = Group by Date Created
 cmd-view-group-size = Group by Size
 cmd-view-show-hidden = Toggle Hidden Files
+cmd-view-suspend-global-hide = Suspend always-hidden patterns
 cmd-view-preview = Toggle Preview Pane
 cmd-preview-encoding = Pick Preview Text Encoding
 cmd-preview-load-full = Load the Whole Preview Text
@@ -1517,6 +1520,11 @@ settings-mark-presets-pattern-label = Pattern
 settings-mark-presets-btn-save = Save
 settings-mark-presets-hint = Patterns registered here can be recalled from Mark by Preset. Type a name and press Save to add one; an existing name is replaced. The order here is the order in the menu.
 settings-mark-presets-syntax = The format is [switches] pattern. -D folders only / -F files only / -U clear marks / -! invert marks / -- end of switches. Write m/…/ for a regular expression (case is ignored; use (?-i) to make it matter).
+
+# Always-hidden patterns (#1457)
+dialog-settings-category-global-hide = Always Hidden
+settings-global-hide-description = Files and folders whose names match these patterns are left out of the list and the tree in every folder. Only whole-name matches count (desktop.ini does not hide xdesktop.ini.bak). To see everything for a while, use "Suspend Always-Hidden Patterns" in the View menu (not saved).
+settings-global-hide-patterns-label = Names to always hide (one per line; * and ? are allowed; case is ignored)
 
 # Settings export / import (#1504)
 dialog-settings-category-settings-transfer = Export & Import

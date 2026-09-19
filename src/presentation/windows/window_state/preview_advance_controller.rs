@@ -196,7 +196,7 @@ impl PreviewAdvanceController {
             .then(|| Self::sibling_scan_request(state, pane_index))
             .flatten();
 
-        let Some((fs, parent, from_folder_name, show_hidden)) = target else {
+        let Some((fs, parent, from_folder_name, visibility)) = target else {
             Self::report_no_more(state);
             return;
         };
@@ -212,7 +212,7 @@ impl PreviewAdvanceController {
                 fs,
                 parent.to_fs_path(),
                 ExpansionTarget::PreviewSibling,
-                show_hidden,
+                visibility,
             )
         }) else {
             return;
@@ -230,8 +230,8 @@ impl PreviewAdvanceController {
 
     /// 越境の投入に要る材料。越えられない場所なら `None`（判定を 1 か所へ集める）。
     ///
-    /// 返すのは（親を列挙する FS・親のパス・いま居るフォルダーの名前・隠しファイルを含めるか）。
-    /// 隠しの解決は一覧・ツリー・パンくずと同じ 1 本（フォルダー個別 → 既定 → false, #835）を
+    /// 返すのは（親を列挙する FS・親のパス・いま居るフォルダーの名前・列挙フィルタ）。
+    /// フィルタの解決は一覧・ツリー・パンくずと同じ 1 本（#835 / #1457）を
     /// 通す——ここだけ別の基準で読むと、一覧に出ていないフォルダーへ送りが飛ぶ。
     fn sibling_scan_request(
         state: &WindowState,
@@ -240,7 +240,7 @@ impl PreviewAdvanceController {
         std::sync::Arc<dyn crate::domain::FileSystem>,
         VirtualPath,
         String,
-        bool,
+        crate::application::visibility_filter::VisibilityFilter,
     )> {
         let pane = state.ui.pane_manager.panes.get(pane_index)?;
         let current = pane.get_current_path();
@@ -250,8 +250,8 @@ impl PreviewAdvanceController {
         let parent = current.parent()?;
         let from_folder_name = current.file_name()?;
         let fs = pane.active_tab().navigator.get_current_fs();
-        let show_hidden = DirectoryListingController::resolve_saved_show_hidden(state, &parent);
-        Some((fs, parent, from_folder_name, show_hidden))
+        let visibility = DirectoryListingController::resolve_visibility(state, &parent);
+        Some((fs, parent, from_folder_name, visibility))
     }
 
     /// 親フォルダーの列挙が返ってきた（`AppMessage::TreeExpandComplete` の

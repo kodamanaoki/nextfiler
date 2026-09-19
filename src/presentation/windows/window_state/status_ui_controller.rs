@@ -594,6 +594,7 @@ impl StatusUiController {
             show_hidden: false,
             preview_visible: false,
             auto_update_paused: false,
+            global_hide_suspended: false,
         }
     }
 
@@ -634,6 +635,9 @@ impl StatusUiController {
             // 触らない（ホットパスの `command_context` へ入れても安全ではあるが、他のトグルと
             // 同じくメニューを開くときだけ埋める）。
             auto_update_paused: state.ui.watch.is_paused(),
+            // 常時非表示パターンの一時解除（#1457）。自動更新の一時停止と同じくウィンドウ全体の
+            // 状態で、読み取りに FS も config も触らない。
+            global_hide_suspended: state.ui.global_hide.is_suspended(),
             // ペイン分割（#1496）。ツリー / ツールバーと同じウィンドウ全体の状態で、実体
             // （`PaneManager::panes` の枚数）から引く。`LayoutState` には持たせていないので、
             // 保存値ではなく今のペインそのものを数える。

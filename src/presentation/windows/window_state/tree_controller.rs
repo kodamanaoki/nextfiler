@@ -855,9 +855,9 @@ impl TreeController {
         if !needs_load && load == ChildLoad::IfMissing {
             return;
         }
-        // #835: 展開する親フォルダーの per-folder「隠しファイル表示」を解決し、リストペインと同じ
-        // 基準でツリーの隠しディレクトリを除外する。フォルダー個別 → グローバル既定 → false。
-        let show_hidden = DirectoryListingController::resolve_saved_show_hidden(
+        // #835 / #1457: 展開する親フォルダーの列挙フィルタを解決し、リストペインと同じ基準で
+        // ツリーの対象外ディレクトリを除外する。
+        let visibility = DirectoryListingController::resolve_visibility(
             state,
             &VirtualPath::from_string(&path.to_string_lossy()),
         );
@@ -866,7 +866,7 @@ impl TreeController {
                 fs,
                 path,
                 ExpansionTarget::TreeNode(node as isize),
-                show_hidden,
+                visibility,
             )
         });
     }
@@ -1574,26 +1574,24 @@ impl TreeController {
         } else {
             state.services.file_system.clone()
         };
-        // #835: 展開時（spawn_tree_expansion_job）と同じ per-folder「隠しファイル表示」で隠し
+        // #835 / #1457: 展開時（spawn_tree_expansion_job）と同じ列挙フィルタで対象外
         // ディレクトリを除外する。トグル後の再読込（toggle_show_hidden → refresh_tree_path）で
         // 新しい設定が反映される。
-        let show_hidden = DirectoryListingController::resolve_saved_show_hidden(state, &vpath);
-        let children: Vec<FileItem> =
-            if let Ok(items) = crate::domain::file_system::collect_directory(fs.as_ref(), path) {
-                let mut dirs: Vec<_> = items
-                    .into_iter()
-                    .filter(|i| {
-                        i.file_type.is_dir()
-                            && i.name != "."
-                            && i.name != ".."
-                            && (show_hidden || !i.is_hidden())
-                    })
-                    .collect();
-                dirs.sort_by(|a, b| a.name.cmp(&b.name));
-                dirs
-            } else {
-                Vec::new()
-            };
+        let visibility = DirectoryListingController::resolve_visibility(state, &vpath);
+        let children: Vec<FileItem> = if let Ok(items) =
+            crate::domain::file_system::collect_directory(fs.as_ref(), path)
+        {
+            let mut dirs: Vec<_> = items
+                .into_iter()
+                .filter(|i| {
+                    i.file_type.is_dir() && i.name != "." && i.name != ".." && visibility.admits(i)
+                })
+                .collect();
+            dirs.sort_by(|a, b| a.name.cmp(&b.name));
+            dirs
+        } else {
+            Vec::new()
+        };
         let child_vpaths: Vec<VirtualPath> = children
             .iter()
             .map(|dir| VirtualPath::from_string(&dir.path.to_string_lossy()))
@@ -1673,6 +1671,47 @@ impl TreeController {
     pub fn reload_watched_nodes(state: &mut WindowState, hwnd: HWND) {
         for (node, path) in Self::watchable_tree_nodes(state) {
             Self::reload_tree_children(state, hwnd, node, &path);
+        }
+    }
+
+    /// 列挙フィルタ（常時非表示パターン #1457）が変わったとき、**各ペインの現在フォルダー**の
+    /// ノードがロード済みならその子を取り直す（隠しファイル表示のトグル #835 と同じ範囲）。
+    ///
+    /// 「可視かつ展開中のノード全部」を取り直してはいけない——`set_children` は配下の展開を
+    /// 丸ごと置き換えるので、`C:\` やセクション疑似ルートまで取り直すとツリー全体が最上位まで
+    /// 畳まれる（#1457 の実機検証で観測）。展開中の他の
+    /// ノードは次に畳んで開いたときに新しいフィルタを通る。FS は問わない（クラウドの現在
+    /// フォルダーも対象）が、セクション見出しは中身が設定とデバイス列挙で決まり固定順なので
+    /// 除く（`reload_unwatched_current_folders` と同じ判断）。
+    pub fn reload_current_folder_nodes(state: &mut WindowState, hwnd: HWND) {
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let targets: Vec<VirtualPath> = state
+            .ui
+            .pane_manager
+            .panes
+            .iter()
+            .map(|pane| pane.get_current_path().clone())
+            .filter(|vpath| seen.insert(vpath.to_canonical_url()))
+            .collect();
+        for vpath in targets {
+            if crate::application::navigator::is_section_root(
+                &vpath.to_path_buf().to_string_lossy(),
+            ) {
+                continue;
+            }
+            let Some(node) = Self::find_tree_item_by_virtual_path(state, &vpath) else {
+                continue;
+            };
+            let loaded = state
+                .ui
+                .tree_view_state
+                .view
+                .as_ref()
+                .is_some_and(|tv| tv.is_node_loaded(node));
+            if !loaded {
+                continue;
+            }
+            Self::reload_tree_children(state, hwnd, node, &vpath.to_path_buf());
         }
     }
 
@@ -1992,6 +2031,10 @@ impl TreeController {
         if !ready {
             return false;
         }
+        // 列挙フィルタ（#835 隠し属性 + #1457 常時非表示パターン）は差分にも掛ける。展開
+        // （`TreeExpansionJob`）で落とすディレクトリを、監視イベント経由では挿入してしまわない
+        // ように——解決は展開と同じ 1 本（`resolve_visibility`）をディレクトリにつき 1 回。
+        let visibility = DirectoryListingController::resolve_visibility(state, &dir_vpath);
 
         let mut changed = false;
         for ev in events {
@@ -2005,14 +2048,14 @@ impl TreeController {
                     return true;
                 }
                 FsEvent::Added(name) => match stats.get(&dir.join(&name)) {
-                    Some(item) if item.file_type.is_dir() => {
+                    Some(item) if item.file_type.is_dir() && visibility.admits(item) => {
                         if Self::find_tree_child_by_name(state, parent, &name).is_none() {
                             let item = item.clone();
                             Self::insert_tree_child(state, parent, item);
                             changed = true;
                         }
                     }
-                    // ファイルはツリー非表示。
+                    // ファイルと、列挙フィルタで落とすディレクトリはツリー非表示。
                     Some(_) => {}
                     // stat 失敗（直後に削除/移動された等）→ 全再取得へフォールバック。
                     None => {
@@ -2045,12 +2088,15 @@ impl TreeController {
                                 return true;
                             }
                             match stats.get(&dir.join(&new_name)) {
-                                Some(item) if item.file_type.is_dir() => {
+                                Some(item)
+                                    if item.file_type.is_dir() && visibility.admits(item) =>
+                                {
                                     let item = item.clone();
                                     Self::update_tree_child(state, parent, child, item);
                                     changed = true;
                                 }
-                                // ディレクトリでなくなった/消えた → 旧ノードをツリーから外す。
+                                // ディレクトリでなくなった / 列挙フィルタに掛かる名前になった / 消えた
+                                // → 旧ノードをツリーから外す。
                                 Some(_) => {
                                     Self::remove_tree_child(state, parent, child);
                                     changed = true;
@@ -2062,10 +2108,11 @@ impl TreeController {
                                 }
                             }
                         }
-                        // 旧名がツリーに無い（元々ファイル/未表示）→ 新名がディレクトリなら追加。
+                        // 旧名がツリーに無い（元々ファイル/未表示）→ 新名が見せるディレクトリなら追加。
                         None => {
                             if let Some(item) = stats.get(&dir.join(&new_name))
                                 && item.file_type.is_dir()
+                                && visibility.admits(item)
                                 && Self::find_tree_child_by_name(state, parent, &new_name).is_none()
                             {
                                 let item = item.clone();
@@ -3319,6 +3366,7 @@ mod tests {
                 panels: Vec::new(),
                 dir_watchers: Vec::new(),
                 watch: Default::default(),
+                global_hide: Default::default(),
                 icons: Default::default(),
                 tree_watch: Default::default(),
                 undo: Default::default(),
@@ -6757,6 +6805,58 @@ mod tests {
                 .contains_key(&f1_node),
             "遷移先が変われば再取得の記録は失効すべき"
         );
+    }
+
+    /// 常時非表示パターンの変更（#1457）で取り直すのは**各ペインの現在フォルダーのノードだけ**。
+    ///
+    /// 「可視かつ展開中のノード全部」を取り直すと、`C:\` のような祖先の `set_children` が
+    /// 配下の展開を丸ごと置き換えてツリーが最上位まで畳まれる（実機で観測）。現在フォルダーが
+    /// ロード済みの祖先の下にあっても、その祖先へは投入しないことを固定する。
+    #[test]
+    fn a_global_hide_change_reloads_only_the_current_folder_node() {
+        let (mut state, _fs, parent, kids) =
+            parent_with_children(vec![dir_item(r"C:\p\a"), dir_item(r"C:\p\b")]);
+        state.services.job_manager = Some(crate::application::job_manager::JobManager::new(
+            state.services.file_operation_notifier.clone(),
+        ));
+        let hwnd = HWND(std::ptr::null_mut());
+
+        // 現在フォルダー `C:\p\a` は未ロード（子を読んでいない）。展開中の祖先 `C:\p` は
+        // 取り直さない＝何も投入しない。
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .navigator
+            .set_current_path_for_test(VirtualPath::from_string(r"C:\p\a"));
+        TreeController::reload_current_folder_nodes(&mut state, hwnd);
+        assert!(
+            state.ui.tree_view_state.in_flight_expansions.is_empty(),
+            "祖先を取り直すとツリーが畳まれる。未ロードの現在フォルダーには投入しない"
+        );
+        assert_eq!(
+            child_names(&state, parent),
+            vec!["a", "b"],
+            "ツリーは触られない"
+        );
+
+        // 現在フォルダーがロード済みの `C:\p` なら、そのノードだけ取り直す。
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .navigator
+            .set_current_path_for_test(VirtualPath::from_string(r"C:\p"));
+        TreeController::reload_current_folder_nodes(&mut state, hwnd);
+        let in_flight: Vec<NodeHandle> = state
+            .ui
+            .tree_view_state
+            .in_flight_expansions
+            .keys()
+            .copied()
+            .collect();
+        assert_eq!(
+            in_flight,
+            vec![parent],
+            "現在フォルダーのノードだけ取り直す"
+        );
+        assert!(!in_flight.iter().any(|n| kids.contains(n)));
     }
 
     /// ファイル操作の完了で、監視の無い FS のカレントフォルダーは取り直される（#1306）。
