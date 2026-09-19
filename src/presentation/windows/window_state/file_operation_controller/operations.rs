@@ -9919,10 +9919,7 @@ mod tests {
                     !key.starts_with("file://"),
                     "前提: 境界パスから identity_key_of を引く旧実装は file:///{{id}} になる"
                 );
-                (
-                    PathBuf::from(row.trim_start_matches("gdrive://")),
-                    key,
-                )
+                (PathBuf::from(row.trim_start_matches("gdrive://")), key)
             })
             .collect();
         assert_eq!(
@@ -9951,10 +9948,14 @@ mod tests {
         for (i, row) in rows.iter().enumerate() {
             let path = PathBuf::from(row);
             let name = path.file_name().unwrap().to_string_lossy().into_owned();
-            lv.model_items
-                .lock()
-                .unwrap()
-                .push(FileItem::new(name, path, FileType::File, 0, None, 0));
+            lv.model_items.lock().unwrap().push(FileItem::new(
+                name,
+                path,
+                FileType::File,
+                0,
+                None,
+                0,
+            ));
             lv.checked_indices.lock().unwrap().push(i as i32);
         }
         *lv.item_count.lock().unwrap() = rows.len() as i32;
