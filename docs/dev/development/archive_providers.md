@@ -400,6 +400,21 @@ enum を持つ（#866）。目的が違うため統合していない——閲�
   `Io`、それ以外を `ArchiveError` にする。`ERead` は `RARX_READ` と `RARX_FATAL`（書庫側の異常でも
   立つ）の合流なので `ArchiveError` 側。OS のエラーコードは libunrar が捨てるので `Io` でも
   `raw_os_error()` は `None`（上の「例外は rar と lzh」の段落）。
+- **本文の途中で切れた書庫は自前のブロック走査で検出する（#2150）**: libunrar はエントリ本文の
+  途中でファイルが終わると `UnexpEndArcMsg` で `RARX_WARNING` を立てるだけで、`RARReadHeaderEx` は
+  `ERAR_END_ARCHIVE` を返し、`unrar` クレートはそれを正常終了（`None`）に畳む。そのままだと
+  `list_entries` が切断位置までの部分一覧を `Ok`、`exists` が切断以降を `Ok(false)`（「確かに
+  無い」＝タグ掃除 / Undo の根拠）で返す。警告は公開 API に出ないので、`ensure_not_truncated` が
+  libunrar と同じ規則（`NextBlockPos > ArcSize`）を RAR4 / RAR5 のヘッダーサイズと本文サイズ
+  （RAR4 `HEAD_SIZE` + `PACK_SIZE`（`LHD_LARGE` の上位 32 bit 込み）、RAR5 `vint HeadSize` +
+  `vint DataSize`）だけで再現し、**一覧の完了・`exists` の `Ok(false)`・`read_entry` の
+  「見つからない」の直前**で呼ぶ（見つかった側の `Ok(true)` は開かない）。切れていれば
+  `ArchiveError`、書庫を読めなければ `Io`。libunrar の走査が正常終了した後にだけ呼ぶので
+  ヘッダー CRC の検査は libunrar 任せ（壊れたヘッダーは先に `BadData` で止まる）。
+  **ブロック境界ちょうどで切れた書庫（ENDARC だけが欠けた形）は libunrar 同様に検出できない**
+  （RAR 1.5 の ENDARC 無し書庫と区別が付かない）。暗号化ヘッダー（RAR4 `MHD_PASSWORD`、RAR5 の
+  暗号化ヘッダー）と未知の signature は判定しない。RAR5 の fixture `tests/fixtures/rar5_single.rar`
+  は `unrar` 0.5.8 クレート同梱 `data/solid.rar` の複製（1 エントリ・solid）。
 
 ### SevenZArchiveProvider
 
