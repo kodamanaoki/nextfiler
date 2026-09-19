@@ -1470,8 +1470,9 @@ impl<P: CloudProvider> FileSystem for RestCloudFileSystem<P> {
     }
 
     /// `get_metadata` の失敗を「無い」に畳まない（#2139）。「無い」は各 provider が
-    /// `PathNotFound` に写している（Google Drive は `fetch_drive_file` の 404、Dropbox は
-    /// 409 `path/not_found`、Box は全族 404 の `item_not_found`）ので、それだけ `Ok(false)`。
+    /// `PathNotFound` に写している（Google Drive は `fetch_drive_file` の 404 と `get_metadata`
+    /// のごみ箱内 `trashed: true`（#2165）、Dropbox は 409 `path/not_found`、Box は全族 404 の
+    /// `item_not_found`）ので、それだけ `Ok(false)`。
     /// トークン取得の失敗・通信断・認証切れは `Err` のまま上げる。
     fn try_exists(&self, path: &Path) -> Result<bool, AppError> {
         exists_from_lookup(block_on_async(async {
