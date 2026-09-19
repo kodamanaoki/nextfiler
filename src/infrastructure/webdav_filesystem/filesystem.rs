@@ -38,6 +38,7 @@ use crate::domain::error::AppError;
 use crate::domain::file_system::{
     ByteProgressScope, DeleteOutcome, FileItem, FileSystem, FileType, ListingSink, NameEquivalence,
     ProgressInfo, TransferDest, TrashedItem, WebOpenableFileSystem, WritableFileSystem,
+    exists_from_lookup,
 };
 use crate::infrastructure::async_utils::block_on_async;
 use crate::infrastructure::fs_boundary::debug_assert_server_path;
@@ -369,7 +370,14 @@ impl FileSystem for WebDavFileSystem {
     }
 
     fn exists(&self, path: &Path) -> bool {
-        self.stat(path).is_ok()
+        self.try_exists(path).unwrap_or(false)
+    }
+
+    /// `stat`（PROPFIND）の失敗を「無い」に畳まない（#2139）。404/410 は `PathNotFound` に
+    /// 写っている（[`crate::infrastructure::webdav_filesystem::error`]）ので、それだけ
+    /// `Ok(false)`。通信断・認証切れは `Err` のまま上げる。
+    fn try_exists(&self, path: &Path) -> Result<bool, AppError> {
+        exists_from_lookup(self.stat(path))
     }
 
     /// WebDAV のリソースパスは大小を区別する（#970）。サーバー実装によっては非区別のことも
@@ -1242,6 +1250,51 @@ mod tests {
             .expect(0)
             .create_async()
             .await
+    }
+
+    /// `try_exists` は PROPFIND の 404 を「確かに無い」に写す（#2139）。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_try_exists_reports_404_as_false() {
+        let mut server = mockito::Server::new_async().await;
+        let propfind = server
+            .mock("PROPFIND", "/dav/gone")
+            .with_status(404)
+            .create_async()
+            .await;
+
+        let fs = mock_fs(&server);
+        let result = tokio::task::spawn_blocking(move || fs.try_exists(Path::new("/dav/gone")))
+            .await
+            .expect("blocking task should not panic");
+
+        assert!(!result.unwrap());
+        propfind.assert_async().await;
+    }
+
+    /// 404 以外（通信断・認証切れ相当）は `Err` のまま上げ、`exists` はそれを `false` に
+    /// 畳む（#2139）。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_try_exists_propagates_a_500_and_exists_folds_it() {
+        let mut server = mockito::Server::new_async().await;
+        let propfind = server
+            .mock("PROPFIND", "/dav/x")
+            .with_status(500)
+            .expect(2)
+            .create_async()
+            .await;
+
+        let fs = mock_fs(&server);
+        let (try_result, exists_result) = tokio::task::spawn_blocking(move || {
+            let try_result = fs.try_exists(Path::new("/dav/x"));
+            let exists_result = fs.exists(Path::new("/dav/x"));
+            (try_result, exists_result)
+        })
+        .await
+        .expect("blocking task should not panic");
+
+        assert!(try_result.is_err(), "{try_result:?}");
+        assert!(!exists_result);
+        propfind.assert_async().await;
     }
 
     /// 削除は項目ごとに DELETE 1 本だけを送ること（種別を調べる PROPFIND を挟まない）。

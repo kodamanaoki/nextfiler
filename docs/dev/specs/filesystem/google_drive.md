@@ -304,7 +304,7 @@ id からは分からず、その id を渡してくる側（タブの復元・�
 | 操作 | メソッド | 状態 | Drive REST API |
 | --- | --- | --- | --- |
 | 一覧取得 | `list_directory` | ✅ 実装済 | `GET /files?q=...` |
-| 存在確認 | `exists` | ✅ 実装済 | `GET /files/{id}?fields=id` |
+| 存在確認 | `exists` / `try_exists` | ✅ 実装済 | `GET /files/{id}?fields=id`（`try_exists` は 404 だけ `Ok(false)`、他の失敗は `Err`、#2139） |
 | アイテム取得 | `get_item` | ✅ 実装済 | `GET /files/{id}?fields=id,name,...` |
 | ダウンロード | `open_read` | ✅ 実装済 | `GET /files/{id}?alt=media`。ネイティブ形式は本体バイトを持たないので届かない（5.3, #1868）。失敗したらショートカットとして参照先で 1 回だけ引き直す（4.4, #1869） |
 | 書き出し | `open_export` | ✅ 実装済 | `GET /files/{id}/export?mimeType=...`（5.3.1, #1874）。ネイティブ形式を docx / xlsx / pptx / png 等へ変換して持ち出す（形式は設定で選べる, #1885）。**コピーと外部への D&D／貼り付けだけが通る** |

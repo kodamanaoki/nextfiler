@@ -32,6 +32,7 @@ use crate::domain::error::AppError;
 use crate::domain::file_system::{
     ByteProgressScope, DeleteOutcome, FileItem, FileSystem, FileType, ListingSink, NameEquivalence,
     ProgressInfo, TimestampSupport, TransferDest, TrashedItem, WritableFileSystem,
+    exists_from_lookup,
 };
 use crate::domain::job_ui::{ConflictInfo, ConflictResolution, ConflictResolver, ConflictSide};
 use crate::infrastructure::async_utils::block_on_async;
@@ -224,13 +225,10 @@ impl S3FileSystem {
     /// `AccessDenied`・タイムアウト・TLS/署名エラー・XML 解析失敗まで「無い」になり、
     /// その直後の `CopyObject`（S3 は無条件に上書きする）が**既存の宛先を無確認で壊す**。
     /// 判定できたときだけ真偽を返し、それ以外は転送を止めるためエラーを伝播する。
+    ///
+    /// 判定そのものは `try_exists` と同じ（#2139）。
     fn dest_exists(&self, bucket: &str, key: &str) -> Result<bool, AppError> {
-        match self.stat(Path::new(&to_fs_path(bucket, key))) {
-            Ok(_) => Ok(true),
-            // 「確かに無い」と言えるのは明示的な不在だけ。
-            Err(AppError::PathNotFound(_)) => Ok(false),
-            Err(e) => Err(e),
-        }
+        self.try_exists(Path::new(&to_fs_path(bucket, key)))
     }
 
     /// 競合ダイアログへ渡す比較材料（#801 / #1186）。取れなかった側は空のまま渡す。
@@ -562,7 +560,14 @@ impl FileSystem for S3FileSystem {
     }
 
     fn exists(&self, path: &Path) -> bool {
-        self.stat(path).is_ok()
+        self.try_exists(path).unwrap_or(false)
+    }
+
+    /// `stat` の失敗を「無い」に畳まない（#2139）。404 相当は `PathNotFound` に写っている
+    /// ので、それだけ `Ok(false)`。`AccessDenied`・タイムアウト・署名エラーは `Err` のまま
+    /// 上げる。
+    fn try_exists(&self, path: &Path) -> Result<bool, AppError> {
+        exists_from_lookup(self.stat(path))
     }
 
     /// S3 のキーはバイト列として比較され、**大小を区別する**（`A.txt` と `a.txt` は共存できる）。

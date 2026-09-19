@@ -38,6 +38,22 @@ pub(crate) async fn check_dropbox_response(
     .await
 }
 
+/// 409 の本文が「パスが無い」（`error_summary` が `path/not_found` で始まる）か（#2139）。
+///
+/// Dropbox のエラー本文は `{"error_summary":"path/not_found/...","error":{...}}` の形で、
+/// `error_summary` は `.tag` を `/` で連ねた文字列。本文が JSON でない・`error_summary` が
+/// 無い場合は「無い」とは言えないので偽。
+fn is_path_not_found_summary(body: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| {
+            v.get("error_summary")
+                .and_then(|s| s.as_str())
+                .map(|s| s.starts_with("path/not_found"))
+        })
+        .unwrap_or(false)
+}
+
 /// 親の境界 URL と子の名前から、作成先の API パス（`/Work/a.txt`）を組む（#1855）。
 ///
 /// Dropbox は**階層パスベース**なので、`create_dir` / `create_file` はどちらも親を API パスへ
@@ -362,8 +378,17 @@ impl CloudProvider for DropboxProvider {
 
         let status = resp.status();
         if status.as_u16() == 409 {
-            // path_not_found
-            return Err(AppError::PathNotFound(path.to_string_lossy().to_string()));
+            // 409 は `path/*` の族すべて（`not_found` のほか `restricted_content` /
+            // `locked` / `not_file` …）に共通なので、本文の `error_summary` で「無い」だけを
+            // `PathNotFound` に写す（#2139）。ステータスだけで畳むと、閲覧制限のある実在
+            // ファイルが `try_exists` の `Ok(false)`＝「確かに無い」になり、タグ掃除の恒久
+            // 削除の根拠にされる。
+            let body = resp.text().await.unwrap_or_default();
+            return Err(if is_path_not_found_summary(&body) {
+                AppError::PathNotFound(path.to_string_lossy().to_string())
+            } else {
+                AppError::DropboxError(format!("get_metadata: HTTP {} — {}", status, body))
+            });
         }
         let resp = check_dropbox_response(resp, "get_metadata").await?;
         let entry: DropboxEntry = resp

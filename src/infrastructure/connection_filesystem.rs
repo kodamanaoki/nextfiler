@@ -27,6 +27,7 @@ use crate::domain::error::AppError;
 use crate::domain::file_system::{
     ByteProgressScope, DeleteOutcome, EmptyDirRemoval, FileItem, FileSystem, ListingSink,
     NameEquivalence, ProgressInfo, TransferDest, TrashedItem, WritableFileSystem,
+    exists_from_lookup,
 };
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -101,9 +102,18 @@ impl<P: ConnectionProvider> FileSystem for ConnectionFileSystem<P> {
     }
 
     fn exists(&self, path: &Path) -> bool {
-        self.pool
-            .with_session_read(|s| self.pool.provider().stat(s, path))
-            .is_ok()
+        self.try_exists(path).unwrap_or(false)
+    }
+
+    /// `stat` の失敗を「無い」に畳まない（#2139）。SFTP の `NoSuchFile` と、FTP の 550 のうち
+    /// 不在の慣用句に一致したものだけを provider が `PathNotFound` に写しているのでそれだけ
+    /// `Ok(false)`。接続拒否・切断（再接続 1 回でも回復せず）・権限・判別できない 550 は
+    /// `Err` のまま上げ、タグ掃除が瞬断で「実体なし」に数えないようにする。
+    fn try_exists(&self, path: &Path) -> Result<bool, AppError> {
+        exists_from_lookup(
+            self.pool
+                .with_session_read(|s| self.pool.provider().stat(s, path)),
+        )
     }
 
     /// 大小区別はプロトコル固有点なので provider の宣言をそのまま公開する（#970）。
@@ -514,6 +524,60 @@ mod tests {
         let item = fs.get_item(Path::new("/a.txt")).unwrap();
         assert_eq!(item.name, "a.txt");
         assert_eq!(item.size, 5);
+    }
+
+    /// #2139: `PathNotFound` だけが「確かに無い」。
+    #[test]
+    fn test_try_exists_reports_a_missing_path_as_false() {
+        let remote = MockRemote::with_dirs(&["/"]);
+        remote.put_file("/a.txt", b"hello");
+        let fs = fs_with(remote);
+
+        assert!(fs.try_exists(Path::new("/a.txt")).unwrap());
+        assert!(!fs.try_exists(Path::new("/missing")).unwrap());
+    }
+
+    /// #2139: 接続できない（サーバー停止・瞬断）は「分からない」であって「無い」ではない。
+    /// 上書きを落として既定（`Ok(exists)`）へ戻すと `Ok(false)` になり、タグ掃除が
+    /// `sftp://` のキーを実体なしに数える。`bool` の `exists` は従来どおり `false` に畳む。
+    #[test]
+    fn test_try_exists_propagates_a_connection_failure_and_exists_folds_it() {
+        let remote = MockRemote::with_dirs(&["/"]);
+        remote.put_file("/a.txt", b"hello");
+        remote.refuse_connections();
+        let fs = fs_with(remote);
+
+        let result = fs.try_exists(Path::new("/a.txt"));
+        assert!(
+            matches!(&result, Err(AppError::Io(e)) if e.kind() == std::io::ErrorKind::ConnectionRefused),
+            "接続拒否は理由ごと上げる: {result:?}"
+        );
+        assert!(!fs.exists(Path::new("/a.txt")));
+    }
+
+    /// #2139 の変種: 生きていたセッションが落ち、プールの 1 回だけの再接続も拒否される枝
+    /// （`with_session_read` の 2 周目の `checkout` 失敗）。最初から接続できない枝とは
+    /// 通る場所が違うので別に固定する。
+    #[test]
+    fn test_try_exists_propagates_a_disconnect_that_does_not_recover() {
+        let remote = MockRemote::with_dirs(&["/"]);
+        remote.put_file("/a.txt", b"hello");
+        let fs = fs_with(remote.clone());
+        // 接続を確立してからそのセッションを殺し、再接続も拒否する。
+        fs.pool()
+            .with_session_read(|s| {
+                remote.kill_session(s);
+                Ok(())
+            })
+            .unwrap();
+        remote.refuse_connections();
+
+        let result = fs.try_exists(Path::new("/a.txt"));
+        assert!(
+            matches!(&result, Err(AppError::Io(e)) if e.kind() == std::io::ErrorKind::ConnectionRefused),
+            "再接続の失敗も理由ごと上げる: {result:?}"
+        );
+        assert!(!fs.exists(Path::new("/a.txt")));
     }
 
     #[test]

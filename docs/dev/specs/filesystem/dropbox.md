@@ -327,7 +327,7 @@ POST /files/list_folder
 | 操作 | メソッド | 状態 | Dropbox API |
 | --- | --- | --- | --- |
 | 一覧取得 | `list_directory` | ✅ 実装済 | `POST /files/list_folder` |
-| 存在確認 | `exists` | ✅ 実装済 | `POST /files/get_metadata` |
+| 存在確認 | `exists` / `try_exists` | ✅ 実装済 | `POST /files/get_metadata`（`try_exists` は 409 `path/not_found` だけ `Ok(false)`、他の失敗は `Err`、#2139） |
 | アイテム取得 | `get_item` | ✅ 実装済 | `POST /files/get_metadata` |
 | ダウンロード | `open_read` | ✅ 実装済 | `POST /files/download` |
 | アップロード | `open_write` | ✅ 実装済 | `POST /files/upload`（< 4 MB）/ `upload_session/*`（≥ 4 MB） |

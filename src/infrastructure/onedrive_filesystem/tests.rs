@@ -1,6 +1,6 @@
 use super::*;
 use crate::domain::auth::{AuthConfig, AuthToken, AuthTokenProvider, ServiceType};
-use crate::domain::file_system::{WebOpenableFileSystem, WritableFileSystem};
+use crate::domain::file_system::{FileSystem, WebOpenableFileSystem, WritableFileSystem};
 use crate::domain::fs_boundary_path::join_child;
 use crate::infrastructure::graph_api_utils;
 use crate::tests::mocks::cloud_auth_mock::{
@@ -596,6 +596,45 @@ async fn existence_check_under_a_query_bearing_dir_looks_at_the_child() {
     );
     mock_child.assert_async().await;
     mock_dir.assert_async().await;
+}
+
+/// `try_exists` は `exists_async` 同様 404 を「確かに無い」に写す（#2139）。
+///
+/// `try_exists` / `exists` は同期メソッドで内部が `block_on_async` のため、`#[tokio::test]`
+/// の current-thread ランタイム上で直接呼ぶとドライバを塞ぐ。同期テスト＋同期 `Server::new()`
+/// で書く（本ファイル `test_personal_document_url_uses_docs_live_net` 付近のコメントを参照）。
+#[test]
+fn try_exists_reports_404_as_false() {
+    let mut server = Server::new();
+    let mock = server
+        .mock("GET", "/me/drive/root:/a.txt")
+        .with_status(404)
+        .create();
+
+    let fs = create_test_fs(&server.url(), OneDriveType::Personal);
+    assert!(
+        !fs.try_exists(Path::new("https://onedrive.live.com/a.txt"))
+            .unwrap()
+    );
+    mock.assert();
+}
+
+/// 404 以外の失敗は `Err` のまま上げ、`exists` はそれを `false` に畳む（#2139）。
+#[test]
+fn try_exists_propagates_a_500_and_exists_folds_it() {
+    let mut server = Server::new();
+    let mock = server
+        .mock("GET", "/me/drive/root:/a.txt")
+        .with_status(500)
+        .with_body("internal server error")
+        .expect(2)
+        .create();
+
+    let fs = create_test_fs(&server.url(), OneDriveType::Personal);
+    let result = fs.try_exists(Path::new("https://onedrive.live.com/a.txt"));
+    assert!(result.is_err(), "{result:?}");
+    assert!(!fs.exists(Path::new("https://onedrive.live.com/a.txt")));
+    mock.assert();
 }
 
 /// クエリ付きロケーションの直下にフォルダーを作ると、**そのフォルダーの下**へ作られること
