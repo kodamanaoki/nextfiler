@@ -485,7 +485,7 @@ UI スレッドを待たせないこと。
 | クレート | `suppaftp` 10（純 Rust・同期・`rustls-ring` feature で既存 `ring` を再利用し新規 C 依存なし） |
 | `Session` | 制御コネクション 1 本（`RustlsFtpStream`）。`ftp://`（平文）と `ftps://`（Explicit TLS）を**単一型**で扱う（`into_secure` を呼ばなければ内部 `DataStream::Tcp` で平文動作）。データ転送は都度データコネクションを張る（**2 チャネル**）。既定 **EPSV**（拡張パッシブ、単一ポート・IPv6 対応で NAT 越えが安定） |
 | `connect` | `Credential::UsernamePassword`（匿名は user=`anonymous`）。`ftps://` は AUTH TLS で昇格し、サーバー証明書を**指紋 TOFU**（`infrastructure::cert_tofu`、公的 CA チェーン検証でなく SHA256 指紋を信頼ストアと照合。自己署名・社内 CA サーバーにも接続可能） |
-| `list_dir` / `stat` | `LIST` を `suppaftp::list::ListParser`（POSIX→DOS フォールバック）で解析。単一 stat コマンドが無いため `stat` は親を LIST して名前一致で引く |
+| `list_dir` / `stat` | `LIST` を `suppaftp::list::ListParser`（POSIX→DOS フォールバック）で解析。単一 stat コマンドが無いため `stat` は親を LIST して名前一致で引く。名前が無いとき、解析できない行が 1 行でもあれば `PathNotFound` に倒さず `Io`（「分からない」）で、全行が解析できたときだけ `PathNotFound`（`total N` と空行は非エントリ行として除外。#2162） |
 | `open_read` | `RETR`（`retr_as_stream`）の `DataStream` を `FtpReader`（`Read`）で包み `SessionLease` で 1 本占有。EOF で `finalize_retr_stream`（制御チャネルの 226 を読む）、途中終了は `poison` |
 | `open_write` | `STOR`（`put_with_stream`）の `DataStream` を `FtpWriter`（`Write`）で包む。`flush`/drop で `finalize_put_stream` により転送確定＋エラー検出。キャンセルは `ErrorKind::Other`（`write_all` が再試行する `Interrupted` は不可）で中断し `poison` |
 | `create_dir` / `create_file` / `rename` | `MKD` / 空バイト列を `STOR`（touch 相当）/ `RNFR`+`RNTO`（同一ディレクトリ内改名） |

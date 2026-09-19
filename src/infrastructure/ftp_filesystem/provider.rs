@@ -113,7 +113,8 @@ impl FtpProvider {
     /// `path` の 1 項目のメタデータを、親ディレクトリの列挙から引く。
     ///
     /// FTP には単一項目 stat コマンドが無い（`SIZE` はファイル限定、`MDTM` も同様）。親を LIST
-    /// して名前一致する項目を返す。ルート `/` は合成のディレクトリ項目を返す。
+    /// して名前一致する項目を返す。ルート `/` は合成のディレクトリ項目を返す。一覧の照合と
+    /// 「無い」「分からない」の振り分けは [`stat_from_listing`]。
     fn stat_via_parent(&self, session: &FtpSession, path: &Path) -> Result<FileItem, AppError> {
         let remote = to_remote_path(path);
         if remote == "/" {
@@ -127,18 +128,60 @@ impl FtpProvider {
             ));
         }
         let parent = parent_remote(&remote);
-        let target_name = base_name(&remote);
         let entries = list_dir_raw(session, &parent)?;
-        for line in entries {
-            if let Some(file) = parse_list_line(&line)
-                && file.name() == target_name
-            {
-                let child = join_remote(&parent, file.name());
+        stat_from_listing(entries, &parent, &remote)
+    }
+}
+
+/// 親 `parent` の LIST 応答 `lines` から `remote` の項目を引く（[`FtpProvider::stat_via_parent`]
+/// の照合部。純関数にしてあるのはモックの FTP サーバー無しで振り分けを固定するため）。
+///
+/// 名前一致する行があれば `Ok`。無いときは、**解析できない行が 1 行でもあれば
+/// [`AppError::Io`]（分からない）**、全行が解析できたときだけ [`AppError::PathNotFound`]
+/// （確かに無い）にする（#2162）。`PathNotFound` は `try_exists` が `Ok(false)` に写す唯一の
+/// 種別で、タグ掃除の恒久削除（`is_confirmed_missing`）と表示中フォルダーの消滅判定
+/// （`presence_from_app_error`）の根拠になる。非標準の LIST 形式を返すサーバー、あるいは
+/// 一部の行だけ `parse_list_line` が受け付けないサーバーで、その行を黙って飛ばして「無い」と
+/// 表明すると、実在する `ftp://` のキーが掃除される。
+///
+/// `ls -l` を素通しするサーバー（busybox ftpd 等）が先頭に出す `total N` と空行は既知の
+/// 非エントリ行として除外する（[`is_non_entry_line`]）。これを解析不能に数えると、そのサーバー
+/// では不在の stat が**常に** `Io` になり、掃除も消滅判定も永久に効かなくなる。
+fn stat_from_listing(lines: Vec<String>, parent: &str, remote: &str) -> Result<FileItem, AppError> {
+    let target_name = base_name(remote);
+    let mut unparsable = 0usize;
+    for line in lines {
+        match parse_list_line(&line) {
+            Some(file) if file.name() == target_name => {
+                let child = join_remote(parent, file.name());
                 return Ok(to_file_item(&file, &child));
             }
+            Some(_) => {}
+            None if is_non_entry_line(&line) => {}
+            None => unparsable += 1,
         }
-        Err(AppError::PathNotFound(remote))
     }
+    if unparsable > 0 {
+        return Err(AppError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "FTP LIST of {parent} has {unparsable} unparsable line(s); \
+                 cannot confirm {remote} is absent"
+            ),
+        )));
+    }
+    Err(AppError::PathNotFound(remote.to_string()))
+}
+
+/// LIST 応答のうち項目を表さない既知の行か。空白だけの行と、`ls -l` の先頭要約 `total N`。
+fn is_non_entry_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    trimmed
+        .strip_prefix("total ")
+        .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
 }
 
 impl ConnectionProvider for FtpProvider {
@@ -343,7 +386,8 @@ fn list_dir_raw(session: &FtpSession, dir: &str) -> Result<Vec<String>, AppError
 }
 
 /// LIST の 1 行を [`FtpFile`] へ解析する。POSIX（`ls -l`）を優先し、失敗したら DOS 形式を試す。
-/// どちらでも解析できなければ `None`（呼び出し側でスキップ）。
+/// どちらでも解析できなければ `None`。列挙（`list_dir`）と再帰削除は `None` の行を飛ばすが、
+/// `stat` は「無い」を表明する根拠が要るので数える（[`stat_from_listing`]、#2162）。
 fn parse_list_line(line: &str) -> Option<FtpFile> {
     ListParser::parse_posix(line)
         .or_else(|_| ListParser::parse_dos(line))
@@ -489,6 +533,7 @@ fn parent_remote(remote: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::file_system::exists_from_lookup;
 
     #[test]
     fn test_to_remote_path_normalizes_separators() {
@@ -633,5 +678,90 @@ mod tests {
     #[test]
     fn test_parse_list_line_rejects_garbage() {
         assert!(parse_list_line("not a valid listing line !!!").is_none());
+    }
+
+    const POSIX_FILE: &str = "-rw-r--r--   1 owner group        1024 Jan 01 12:00 a.txt";
+    const POSIX_DIR: &str = "drwxr-xr-x   2 owner group        4096 Jan 01 12:00 subdir";
+    const GARBAGE: &str = "not a valid listing line !!!";
+
+    fn lines(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn test_stat_from_listing_finds_the_target_among_posix_lines() {
+        let item = stat_from_listing(lines(&[POSIX_DIR, POSIX_FILE]), "/pub", "/pub/a.txt")
+            .expect("target is listed");
+        assert_eq!(item.name, "a.txt");
+        assert_eq!(item.path, PathBuf::from("/pub/a.txt"));
+        assert!(!item.is_dir());
+        assert_eq!(item.size, 1024);
+    }
+
+    /// 一致行があれば、他の行が解析できなくても `Ok`（一致が優先）。
+    #[test]
+    fn test_stat_from_listing_finds_the_target_even_when_other_lines_are_unparsable() {
+        let item = stat_from_listing(lines(&[GARBAGE, POSIX_FILE, GARBAGE]), "/pub", "/pub/a.txt")
+            .expect("target is listed");
+        assert_eq!(item.path, PathBuf::from("/pub/a.txt"));
+    }
+
+    /// 全行が解析でき名前が無いときだけ「確かに無い」（従来契約）。
+    #[test]
+    fn test_stat_from_listing_reports_not_found_only_when_every_line_parsed() {
+        let err = stat_from_listing(lines(&[POSIX_DIR, POSIX_FILE]), "/pub", "/pub/missing.txt")
+            .expect_err("target is not listed");
+        assert!(
+            matches!(&err, AppError::PathNotFound(p) if p == "/pub/missing.txt"),
+            "{err:?}"
+        );
+        assert!(!exists_from_lookup::<FileItem>(Err(err)).unwrap());
+    }
+
+    /// 解析できない行が 1 行でもあれば、名前が無くても「無い」に倒さない（#2162）。
+    /// `PathNotFound` はタグ掃除の恒久削除の根拠なので、`exists_from_lookup` が `Err` のまま
+    /// 上げることまで固定する。
+    #[test]
+    fn test_stat_from_listing_does_not_fold_unparsable_lines_into_not_found() {
+        let err = stat_from_listing(lines(&[POSIX_DIR, GARBAGE]), "/pub", "/pub/missing.txt")
+            .expect_err("target is not listed");
+        match &err {
+            AppError::Io(e) => {
+                assert_eq!(e.kind(), std::io::ErrorKind::InvalidData);
+                let msg = e.to_string();
+                assert!(
+                    msg.contains("/pub") && msg.contains("1 unparsable"),
+                    "{msg}"
+                );
+            }
+            other => panic!("expected Io, got {other:?}"),
+        }
+        assert!(exists_from_lookup::<FileItem>(Err(err)).is_err());
+    }
+
+    /// `ls -l` の先頭要約 `total N` と空行は非エントリ行なので、解析不能に数えない。
+    /// 数えると busybox 系のサーバーで不在の stat が常に `Io` になり掃除が永久に効かない。
+    #[test]
+    fn test_stat_from_listing_ignores_ls_total_header_and_blank_lines() {
+        let err = stat_from_listing(
+            lines(&["total 3", "", "   ", POSIX_DIR, POSIX_FILE]),
+            "/pub",
+            "/pub/missing.txt",
+        )
+        .expect_err("target is not listed");
+        assert!(matches!(err, AppError::PathNotFound(_)), "{err:?}");
+    }
+
+    #[test]
+    fn test_is_non_entry_line() {
+        assert!(is_non_entry_line("total 12"));
+        assert!(is_non_entry_line("  total 0  "));
+        assert!(is_non_entry_line(""));
+        assert!(is_non_entry_line("\t"));
+        // 数字が続かなければ `total` で始まるファイル名かもしれないので除外しない。
+        assert!(!is_non_entry_line("total"));
+        assert!(!is_non_entry_line("total abc"));
+        assert!(!is_non_entry_line("total 12 extra"));
+        assert!(!is_non_entry_line(GARBAGE));
     }
 }
