@@ -239,14 +239,14 @@ impl OmnibarController {
             }
         };
 
-        // 隠しフォルダーの扱いはリストペイン・ツリーと同じ解決（フォルダー個別 → 既定 → false, #835）。
-        let show_hidden = DirectoryListingController::resolve_saved_show_hidden(state, &target);
+        // 列挙フィルタの扱いはリストペイン・ツリーと同じ解決（#835 / #1457）。
+        let visibility = DirectoryListingController::resolve_visibility(state, &target);
         let Some(job_id) = state.services.job_manager.as_ref().and_then(|jm| {
             jm.request_tree_expansion(
                 fs,
                 target.to_fs_path(),
                 ExpansionTarget::BreadcrumbFlyout,
-                show_hidden,
+                visibility,
             )
         }) else {
             return;

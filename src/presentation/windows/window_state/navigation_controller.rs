@@ -909,11 +909,12 @@ impl NavigationController {
         pane_index: usize,
         mut req: crate::application::navigator::NavigationRequest,
     ) {
-        // #835: 遷移先フォルダーの「隠しファイル表示」を解決して要求へ載せる。全ナビ
-        // （Push/Back/Forward/Replace/refresh）はここへ集約されるため、単一箇所で列挙前に確定できる。
-        // まずタブの transient オーバーライド（検索結果のトグル値）を、現在パスの canonical URL が
-        // 一致するときだけ優先する。一致しなければ config 解決（フォルダー個別→グローバル既定→false）。
-        // ワーカー側 StreamingSink がこの値で隠し項目を除外する。
+        // #835 / #1457: 遷移先フォルダーの列挙フィルタ（隠しファイル表示 + 常時非表示パターン）を
+        // 解決して要求へ載せる。全ナビ（Push/Back/Forward/Replace/refresh）はここへ集約されるため、
+        // 単一箇所で列挙前に確定できる。まずタブの transient オーバーライド（検索結果の
+        // 隠しファイル表示トグル値）を、現在パスの canonical URL が一致するときだけ `show_hidden`
+        // だけに適用する。一致しなければ config 解決（フォルダー個別→グローバル既定→false）。
+        // ワーカー側 StreamingSink がこの値で対象項目を除外する。
         let url = req.path.to_canonical_url();
         let override_val = state
             .ui
@@ -923,9 +924,10 @@ impl NavigationController {
             .and_then(|p| p.active_tab().show_hidden_override.clone())
             .filter(|(k, _)| *k == url)
             .map(|(_, v)| v);
-        req.show_hidden = override_val.unwrap_or_else(|| {
-            DirectoryListingController::resolve_saved_show_hidden(state, &req.path)
-        });
+        req.visibility = DirectoryListingController::resolve_visibility(state, &req.path);
+        if let Some(v) = override_val {
+            req.visibility.show_hidden = v;
+        }
         // 「別の場所へ移る列挙か」。`Replace`（＝手動更新・ファイル操作後の refresh・監視由来）は
         // 同一パスの再列挙なので false。以降の 3 つの分岐がこの区別を共有する。要求は下で move
         // されるため先に控える。
@@ -1384,7 +1386,7 @@ mod tests {
             fs: blocking_fs,
             kind: NavKind::Replace,
             target_name: None,
-            show_hidden: false,
+            visibility: Default::default(),
         };
         let old_id = state
             .services
@@ -1411,7 +1413,7 @@ mod tests {
             fs: state.services.file_system.clone(),
             kind: NavKind::Replace,
             target_name: None,
-            show_hidden: false,
+            visibility: Default::default(),
         };
         NavigationController::request_navigation(&mut state, 0, new_req);
 
@@ -1465,7 +1467,7 @@ mod tests {
             fs: state.services.file_system.clone(),
             kind,
             target_name: None,
-            show_hidden: false,
+            visibility: Default::default(),
         }
     }
 

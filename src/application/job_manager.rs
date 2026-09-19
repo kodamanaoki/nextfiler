@@ -1473,14 +1473,14 @@ impl JobManager {
         fs: Arc<dyn FileSystem>,
         path: PathBuf,
         target: ExpansionTarget,
-        show_hidden: bool,
+        visibility: crate::application::visibility_filter::VisibilityFilter,
     ) -> Option<JobId> {
         Some(self.submit(Box::new(TreeExpansionJob::new_for_directory(
             fs,
             path,
             target,
             self.tree_notifier.clone(),
-            show_hidden,
+            visibility,
         ))))
     }
 

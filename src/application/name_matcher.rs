@@ -57,6 +57,25 @@ impl NameMatcher {
         Self { query, matcher }
     }
 
+    /// 常時非表示パターン（#1457）用。`;` 区切りのマスクを常に**全体一致**として解釈する
+    /// （`*` / `?` を含まなくてもマスクのまま扱い、[`parse`] のように部分一致へは倒さない）。
+    ///
+    /// 非表示は「消えたことに気付けない」操作なので、`desktop.ini` という入力が
+    /// `xdesktop.ini.bak` のような無関係な名前まで部分一致で拾ってしまうのは避ける。
+    /// trim + 小文字化して空（空白のみ、または全マスクが空）なら `None`。
+    pub fn parse_masks(input: &str) -> Option<Self> {
+        let trimmed = input.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let query = trimmed.to_lowercase();
+        let masks = compile_masks(&query);
+        (!masks.is_empty()).then(|| Self {
+            query,
+            matcher: Matcher::Mask(masks),
+        })
+    }
+
     /// trim + 小文字化済みの入力そのもの。
     pub fn query(&self) -> &str {
         &self.query
@@ -145,5 +164,20 @@ mod tests {
     fn brackets_alone_stay_substring() {
         // 角括弧だけの入力を文字集合と読むと、そういう名前のファイルを探せなくなる。
         assert!(matches("[2024]report", "x[2024]report.txt"));
+    }
+
+    #[test]
+    fn parse_masks_forces_whole_name_match() {
+        let m = NameMatcher::parse_masks("desktop.ini").expect("空でない入力");
+        assert!(m.matches("desktop.ini"));
+        assert!(!m.matches("xdesktop.ini.bak"));
+
+        let m = NameMatcher::parse_masks("Thumbs.db;*.tmp").expect("空でない入力");
+        assert!(m.matches("thumbs.db"));
+        assert!(m.matches("a.tmp"));
+        assert!(!m.matches("thumbs.db.bak"));
+
+        assert!(NameMatcher::parse_masks("  ").is_none());
+        assert!(NameMatcher::parse_masks(";;").is_none());
     }
 }

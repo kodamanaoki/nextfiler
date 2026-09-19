@@ -855,9 +855,9 @@ impl TreeController {
         if !needs_load && load == ChildLoad::IfMissing {
             return;
         }
-        // #835: 展開する親フォルダーの per-folder「隠しファイル表示」を解決し、リストペインと同じ
-        // 基準でツリーの隠しディレクトリを除外する。フォルダー個別 → グローバル既定 → false。
-        let show_hidden = DirectoryListingController::resolve_saved_show_hidden(
+        // #835 / #1457: 展開する親フォルダーの列挙フィルタを解決し、リストペインと同じ基準で
+        // ツリーの対象外ディレクトリを除外する。
+        let visibility = DirectoryListingController::resolve_visibility(
             state,
             &VirtualPath::from_string(&path.to_string_lossy()),
         );
@@ -866,7 +866,7 @@ impl TreeController {
                 fs,
                 path,
                 ExpansionTarget::TreeNode(node as isize),
-                show_hidden,
+                visibility,
             )
         });
     }
@@ -1574,26 +1574,24 @@ impl TreeController {
         } else {
             state.services.file_system.clone()
         };
-        // #835: 展開時（spawn_tree_expansion_job）と同じ per-folder「隠しファイル表示」で隠し
+        // #835 / #1457: 展開時（spawn_tree_expansion_job）と同じ列挙フィルタで対象外
         // ディレクトリを除外する。トグル後の再読込（toggle_show_hidden → refresh_tree_path）で
         // 新しい設定が反映される。
-        let show_hidden = DirectoryListingController::resolve_saved_show_hidden(state, &vpath);
-        let children: Vec<FileItem> =
-            if let Ok(items) = crate::domain::file_system::collect_directory(fs.as_ref(), path) {
-                let mut dirs: Vec<_> = items
-                    .into_iter()
-                    .filter(|i| {
-                        i.file_type.is_dir()
-                            && i.name != "."
-                            && i.name != ".."
-                            && (show_hidden || !i.is_hidden())
-                    })
-                    .collect();
-                dirs.sort_by(|a, b| a.name.cmp(&b.name));
-                dirs
-            } else {
-                Vec::new()
-            };
+        let visibility = DirectoryListingController::resolve_visibility(state, &vpath);
+        let children: Vec<FileItem> = if let Ok(items) =
+            crate::domain::file_system::collect_directory(fs.as_ref(), path)
+        {
+            let mut dirs: Vec<_> = items
+                .into_iter()
+                .filter(|i| {
+                    i.file_type.is_dir() && i.name != "." && i.name != ".." && visibility.admits(i)
+                })
+                .collect();
+            dirs.sort_by(|a, b| a.name.cmp(&b.name));
+            dirs
+        } else {
+            Vec::new()
+        };
         let child_vpaths: Vec<VirtualPath> = children
             .iter()
             .map(|dir| VirtualPath::from_string(&dir.path.to_string_lossy()))
