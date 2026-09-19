@@ -76,11 +76,15 @@ const RAR5_MARKER: [u8; 8] = *b"Rar!\x1a\x07\x01\x00";
 ///
 /// **libunrar の走査が正常終了した後にだけ呼ぶ前提**。ヘッダー CRC は libunrar が検査済みで、
 /// ここは同じ欄を読み直すだけなので、libunrar が受け入れた書庫で libunrar と違う判定にはならない
-/// （壊れたヘッダーは先に `BadData` で止まる）。
+/// （RAR4 でヘッダーの途中で切れた書庫は先に `BadData` で止まる。RAR5 は `ReadHeader50` が
+/// CRC を見る前に `UnexpEndArcMsg` で `ERAR_END_ARCHIVE` にするので、ヘッダー途中の切断も
+/// ここが唯一の観測点）。
 ///
 /// libunrar と同じく **ブロック境界ちょうどで切れた書庫は検出できない**（ENDARC だけが欠けた形。
-/// RAR 1.5 の ENDARC 無し書庫と区別が付かない）。暗号化ヘッダー（RAR4 `MHD_PASSWORD`、RAR5 の
-/// 暗号化ヘッダー）と未知の signature は `Unverifiable` で、判定しない。
+/// RAR 1.5 の ENDARC 無し書庫と区別が付かない）。**分割ボリュームは渡された巻しか見ない**
+/// （`unrar` クレートは次巻へ続けて走査するが、2 巻目以降の切断はここでは分からない）。
+/// 暗号化ヘッダー（RAR4 `MHD_PASSWORD`、RAR5 の暗号化ヘッダー）と、先頭に signature が無い
+/// ファイル（SFX 前置を含む）は `Unverifiable` で、判定しない。
 fn walk_blocks<R: Read + Seek>(reader: &mut R, file_len: u64) -> io::Result<Layout> {
     let mut head = [0u8; 8];
     let got = read_at(reader, 0, &mut head)?;
@@ -120,6 +124,7 @@ fn walk_rar4_blocks<R: Read + Seek>(
 ) -> io::Result<Layout> {
     const HEAD_MAIN: u8 = 0x73;
     const HEAD_FILE: u8 = 0x74;
+    const HEAD_CMT: u8 = 0x75;
     const HEAD_OLDSERVICE: u8 = 0x77;
     const HEAD_PROTECT: u8 = 0x78;
     const HEAD_SERVICE: u8 = 0x7a;
@@ -156,9 +161,13 @@ fn walk_rar4_blocks<R: Read + Seek>(
         }
 
         let is_file = matches!(head_type, HEAD_FILE | HEAD_SERVICE);
-        let has_data_size = is_file
-            || matches!(head_type, HEAD_OLDSERVICE | HEAD_PROTECT)
-            || flags & LONG_BLOCK != 0;
+        // `LONG_BLOCK` を見るのは libunrar の `default` 分岐に落ちる種別だけ。main / ENDARC /
+        // 旧コメントは専用の分岐で本文サイズを足さない（main のオフセット 7 は `PosAV`）。
+        let has_data_size = match head_type {
+            HEAD_FILE | HEAD_SERVICE | HEAD_OLDSERVICE | HEAD_PROTECT => true,
+            HEAD_MAIN | HEAD_ENDARC | HEAD_CMT => false,
+            _ => flags & LONG_BLOCK != 0,
+        };
         let mut data_size = 0u64;
         if has_data_size {
             if got < SHORT_BLOCK + 4 {
@@ -952,6 +961,7 @@ mod tests {
             block_end: end,
         };
         let table = [
+            (0x25, truncated(0x17, 0x5c)),
             (0x3c, truncated(0x17, 0x5c)),
             (0x50, truncated(0x17, 0x5c)),
             (0x5c, Layout::Complete),
@@ -998,6 +1008,21 @@ mod tests {
                 block_end: file_pos + 41 + (1u64 << 32) + 11,
             }
         );
+    }
+
+    /// RAR4 の `LONG_BLOCK`（0x8000）を本文サイズとして足すのは libunrar の `default` 分岐に落ちる
+    /// 種別だけ。main header のオフセット 7 は `PosAV` なので、そこを本文サイズと読む変異では
+    /// ENDARC までしか無い書庫が `Truncated` になって落ちる（libunrar が受け入れる書庫を
+    /// 偽陽性にしない、の固定）。
+    #[test]
+    fn walk_blocks_ignores_long_block_on_headers_unrar_handles_specially() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&RAR4_MARKER);
+        // main header: CRC / 0x73 / flags LONG_BLOCK / size 13 / HighPosAV / PosAV = 0xffffffff
+        bytes.extend_from_slice(&[0, 0, 0x73, 0x00, 0x80, 13, 0, 0, 0, 0xff, 0xff, 0xff, 0xff]);
+        // ENDARC: CRC / 0x7b / flags LONG_BLOCK / size 7
+        bytes.extend_from_slice(&[0, 0, 0x7b, 0x00, 0x80, 7, 0]);
+        assert_eq!(layout_of(&bytes), Layout::Complete);
     }
 
     /// 暗号化ヘッダー（RAR4 main header の `MHD_PASSWORD`、RAR5 の暗号化ヘッダー type 4）は
@@ -1072,8 +1097,9 @@ mod tests {
         );
     }
 
-    /// RAR5 でも同じ。ENDARC の途中で切れた書庫（0x60）は libunrar が `BadData` すら出さずに
-    /// 正常終了するので、ここが唯一の観測点。
+    /// RAR5 でも同じ。ファイルヘッダーの途中（0x25）と ENDARC の途中（0x60）で切れた書庫は
+    /// libunrar が `BadData` すら出さずに正常終了する（`ReadHeader50` は CRC より先に
+    /// `UnexpEndArcMsg` で返す）ので、ここが唯一の観測点。
     #[test]
     fn a_body_truncated_rar5_is_an_archive_error() {
         let provider = RarArchiveProvider;
@@ -1084,7 +1110,7 @@ mod tests {
         assert_eq!(whole[0].name, ".gitignore");
 
         let dir = tempfile::tempdir().expect("tempdir");
-        for len in [0x50, 0x60] {
+        for len in [0x25, 0x50, 0x60] {
             let truncated = truncated_copy(dir.path(), "rar5_single.rar", len);
             let err = provider
                 .list_entries(&truncated, None)

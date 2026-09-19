@@ -409,12 +409,18 @@ enum を持つ（#866）。目的が違うため統合していない——閲�
   （RAR4 `HEAD_SIZE` + `PACK_SIZE`（`LHD_LARGE` の上位 32 bit 込み）、RAR5 `vint HeadSize` +
   `vint DataSize`）だけで再現し、**一覧の完了・`exists` の `Ok(false)`・`read_entry` の
   「見つからない」の直前**で呼ぶ（見つかった側の `Ok(true)` は開かない）。切れていれば
-  `ArchiveError`、書庫を読めなければ `Io`。libunrar の走査が正常終了した後にだけ呼ぶので
-  ヘッダー CRC の検査は libunrar 任せ（壊れたヘッダーは先に `BadData` で止まる）。
-  **ブロック境界ちょうどで切れた書庫（ENDARC だけが欠けた形）は libunrar 同様に検出できない**
-  （RAR 1.5 の ENDARC 無し書庫と区別が付かない）。暗号化ヘッダー（RAR4 `MHD_PASSWORD`、RAR5 の
-  暗号化ヘッダー）と未知の signature は判定しない。RAR5 の fixture `tests/fixtures/rar5_single.rar`
-  は `unrar` 0.5.8 クレート同梱 `data/solid.rar` の複製（1 エントリ・solid）。
+  `ArchiveError`、書庫を読めなければ `Io`。コストはエントリ数に比例する（ヘッダーごとの
+  seek + 小さな read をもう 1 周。クレートがブロック位置を出さないので避けられない）。libunrar の
+  走査が正常終了した後にだけ呼ぶのでヘッダー CRC の検査は libunrar 任せ（RAR4 でヘッダーの途中で
+  切れた書庫は先に `BadData` で止まる。RAR5 は `ReadHeader50` が CRC より先に `UnexpEndArcMsg` で
+  `ERAR_END_ARCHIVE` にするので、ヘッダー途中の切断もここが唯一の観測点）。
+  **検出できない限界**: (1) ブロック境界ちょうどで切れた書庫（ENDARC だけが欠けた形）は libunrar
+  同様に RAR 1.5 の ENDARC 無し書庫と区別が付かない。(2) **分割ボリュームは渡された巻しか見ない**
+  ——`unrar` クレートは `UCM_CHANGEVOLUMEW` で次巻へ続けて走査するので、2 巻目以降が本文途中で
+  切れていれば従来どおり部分一覧の `Ok` / `Ok(false)` になる（次巻名の解決が要るので未対応）。
+  (3) 暗号化ヘッダー（RAR4 `MHD_PASSWORD`、RAR5 の暗号化ヘッダー）と、先頭に signature が無い
+  ファイル（SFX 前置を含む）は判定しない。RAR5 の fixture `tests/fixtures/rar5_single.rar` は
+  `unrar` 0.5.8 クレート同梱 `data/solid.rar` の複製（1 エントリ・solid）。
 
 ### SevenZArchiveProvider
 
@@ -839,8 +845,9 @@ mod tests {
 現在フィクスチャを持つのは以下の 3 形式:
 
 ```
-tests/fixtures/test.rar            # 基本的なファイル・ディレクトリ構成
-tests/fixtures/implicit_dirs.rar   # 暗黙的ディレクトリを含む構成
+tests/fixtures/test.rar            # 基本的なファイル・ディレクトリ構成（RAR4）
+tests/fixtures/implicit_dirs.rar   # 暗黙的ディレクトリを含む構成（RAR4）
+tests/fixtures/rar5_single.rar     # RAR5・1 エントリ（unrar クレート同梱 data/solid.rar の複製、#2150）
 tests/fixtures/test.lzh
 tests/fixtures/test.iso
 ```
