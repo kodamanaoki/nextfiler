@@ -1518,6 +1518,11 @@ settings-mark-presets-btn-save = Save
 settings-mark-presets-hint = Patterns registered here can be recalled from Mark by Preset. Type a name and press Save to add one; an existing name is replaced. The order here is the order in the menu.
 settings-mark-presets-syntax = The format is [switches] pattern. -D folders only / -F files only / -U clear marks / -! invert marks / -- end of switches. Write m/…/ for a regular expression (case is ignored; use (?-i) to make it matter).
 
+# Always-hidden patterns (#1457)
+dialog-settings-category-global-hide = Always Hidden
+settings-global-hide-description = Files and folders whose names match these patterns are left out of the list and the tree in every folder. Only whole-name matches count (desktop.ini does not hide xdesktop.ini.bak). To see everything for a while, use "Suspend Always-Hidden Patterns" in the View menu (not saved).
+settings-global-hide-patterns-label = Names to always hide (one per line; * and ? are allowed; case is ignored)
+
 # Settings export / import (#1504)
 dialog-settings-category-settings-transfer = Export & Import
 settings-transfer-description = Collect your settings (config.toml and file tags) into a single zip to carry to another machine or to restore later. Key bindings are part of config.toml. Cloud and connection credentials are not included, because they can only be decrypted on this machine. What gets exported is the saved settings (press OK first to save changes made in this dialog).

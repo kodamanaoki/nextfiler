@@ -41,6 +41,7 @@ pub mod panel_display;
 pub mod panel_editor;
 pub mod panel_file_operations;
 pub mod panel_font;
+pub mod panel_global_hide;
 pub mod panel_google_drive;
 pub mod panel_icons;
 pub mod panel_language;
@@ -148,6 +149,17 @@ pub const CATEGORIES: &[CategorySpec] = &[
         parent: Some("general"),
         make_panel: Some(|hwnd, font, dpi, deps| {
             panel_mark_presets::create(hwnd, font, dpi, deps.config)
+        }),
+    },
+    // 常時非表示パターン（#1457）。全フォルダー共通で一覧とツリーから外す名前の登録先。
+    // 「表示」パネルは最下端が 424/446 で満杯のため（#2015 の時点）、複数行エディットを持つ
+    // 独立カテゴリにした。「パターンマーク」の隣に置くのは、どちらもワイルドカードの表だから。
+    CategorySpec {
+        id: "global-hide",
+        i18n_key: "dialog-settings-category-global-hide",
+        parent: Some("general"),
+        make_panel: Some(|hwnd, font, dpi, deps| {
+            panel_global_hide::create(hwnd, font, dpi, deps.config)
         }),
     },
     // ファイル操作（#1583 / #1486 / #1485）。「運ぶときに何を保つか」をまとめる場所。

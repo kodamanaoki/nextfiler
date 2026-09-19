@@ -1508,6 +1508,11 @@ settings-mark-presets-btn-save = 保存
 settings-mark-presets-hint = ここで登録したパターンは「プリセットでマーク」で呼び出せます。名前を打って「保存」で追加し、同じ名前なら上書きします。並び順がそのままメニューの並び順です。
 settings-mark-presets-syntax = 書式は [スイッチ] パターン。-D フォルダーのみ / -F ファイルのみ / -U マークを外す / -! マークを反転 / -- スイッチの終わり。m/…/ で正規表現（大文字小文字は無視。区別するには (?-i)）。
 
+# 常時非表示パターン（#1457）
+dialog-settings-category-global-hide = 常時非表示
+settings-global-hide-description = ここに書いた名前に一致するファイル・フォルダーを、どのフォルダーでも一覧とツリーから外します。名前全体に一致したものだけが対象です（desktop.ini は xdesktop.ini.bak を外しません）。一時的にすべて見たいときは、表示メニューの「常時非表示パターンを一時解除」を使ってください（保存されません）。
+settings-global-hide-patterns-label = 常時非表示にする名前（1 行に 1 つ。* と ? が使えます。大小文字は区別しません）
+
 # 設定の書き出しと読み込み（#1504）
 dialog-settings-category-settings-transfer = 書き出しと読み込み
 settings-transfer-description = 設定一式（config.toml とファイルタグ）を 1 つの zip にまとめて持ち出し、別のマシンや復旧時に読み込めます。キーの割り当ては config.toml に含まれます。クラウドや接続の認証情報は、このマシンでしか復号できないため含まれません。書き出すのは保存済みの設定です（このダイアログでの変更は、先に「OK」で保存してください）。
