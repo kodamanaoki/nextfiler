@@ -240,7 +240,7 @@ Explorer から移植できたのが上の 2 つだけなのは、**NextFiler �
 3. 取得完了後、`AppMessage::TreeExpandComplete` を `post_app_message`（`WM_APP_DISPATCH` を `PostMessageW`）で親ウィンドウへ通知。
 4. 受信側が `ExpansionTarget` で宛先を振り分け、`TreeNode` なら `handle_tree_expansion_complete` が `JobId` を照合して古い completion を捨て、`set_children()` で子を取り付ける。
 
-このジョブはパンくずのシェブロンフライアウト（#825）も使います（宛先 `ExpansionTarget::BreadcrumbFlyout`）。列挙の中身（フォルダーだけ・隠しは設定どおり・名前順）は共通で、違うのは結果の届け先だけです。
+このジョブはパンくずのシェブロンフライアウト（#825）も使います（宛先 `ExpansionTarget::BreadcrumbFlyout`）。列挙の中身（フォルダーだけ・隠しと常時非表示パターン（#1457）は設定どおり・名前順）は共通で、違うのは結果の届け先だけです。
 
 ノード選択時は `selected_node()`／選択変化通知（`ILVN_TREE_SELECTION_CHANGED`）でノードハンドルを取り、`item_map` から `VirtualPath` を引いて `NavigationController::navigate_to_path()` でペインのナビゲーションと連動します。`item_map` の値を直接使うため、パスと乖離する表示名（`gdrive://{id}` 等）もそのまま保たれます。
 

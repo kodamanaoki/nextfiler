@@ -282,6 +282,9 @@ pub struct CommandContext {
     /// 自動更新（ディレクトリ監視）を一時停止中（`IDM_VIEW_AUTO_UPDATE`、#1375）。
     /// ウィンドウ全体の状態で、セッション限り（config へ保存しない）。
     pub auto_update_paused: bool,
+    /// 常時非表示パターンを一時解除中（`IDM_VIEW_SUSPEND_GLOBAL_HIDE`、#1457）。ウィンドウ全体の
+    /// 状態で、セッション限り（config へ保存しない）。
+    pub global_hide_suspended: bool,
     /// 2 ペイン表示中（`IDM_VIEW_DUAL_PANE`、#1496）。表示メニューの「1 ペイン表示 /
     /// 2 ペイン表示」はこの 1 つの値からラジオ的に**どちらか一方だけ**チェックする
     /// （2 つの bool にすると、同時にチェックが付く状態を型で許してしまう）。
@@ -505,6 +508,10 @@ fn is_show_hidden(ctx: &CommandContext) -> bool {
 /// 自動更新を一時停止中（`IDM_VIEW_AUTO_UPDATE`、#1375）。
 fn is_auto_update_paused(ctx: &CommandContext) -> bool {
     ctx.auto_update_paused
+}
+/// 常時非表示パターンを一時解除中（`IDM_VIEW_SUSPEND_GLOBAL_HIDE`、#1457）。
+fn is_global_hide_suspended(ctx: &CommandContext) -> bool {
+    ctx.global_hide_suspended
 }
 /// プレビューペイン表示中（`IDM_VIEW_PREVIEW`、#795）。
 fn is_preview_visible(ctx: &CommandContext) -> bool {
@@ -2730,6 +2737,25 @@ pub const COMMANDS: &[Command] = &[
         enabled: always,
         checked: Some(is_show_hidden),
     },
+    // 常時非表示パターンの一時解除（#1457）。既定キーは割り当てない（空きがあっても配らない
+    // 方針 #1381。`[keybindings]` で任意の chord を割り当てられる）。
+    Command {
+        id: menu::IDM_VIEW_SUSPEND_GLOBAL_HIDE,
+        name: "toggle-global-hide",
+        name_key: "cmd-view-suspend-global-hide",
+        menu_key: Some("menu-view-suspend-global-hide"),
+        glyph: None,
+        accel_key: None,
+        aliases: &["show-everything", "suspend-global-hide"],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::View,
+        // パターン未設定でも押せる（チェックが反転するだけで無害）。判定に config を読ませない
+        // ——`CommandContext` は選択が動くたびに評価されるホットパス（#1266）。
+        enabled: always,
+        // チェックが付くのは**解除しているとき**（自動更新の一時停止と同じ「既定は OFF」の向き）。
+        checked: Some(is_global_hide_suspended),
+    },
     Command {
         id: menu::IDM_VIEW_PREVIEW,
         name: "toggle-preview",
@@ -3747,6 +3773,7 @@ mod tests {
             show_hidden: true,
             preview_visible: true,
             auto_update_paused: true,
+            global_hide_suspended: true,
         }
     }
 
@@ -4482,6 +4509,9 @@ mod tests {
         (menu::IDM_VIEW_SHOW_HIDDEN, |c| c.show_hidden = true),
         (menu::IDM_VIEW_PREVIEW, |c| c.preview_visible = true),
         (menu::IDM_VIEW_AUTO_UPDATE, |c| c.auto_update_paused = true),
+        (menu::IDM_VIEW_SUSPEND_GLOBAL_HIDE, |c| {
+            c.global_hide_suspended = true
+        }),
     ];
 
     /// 表示メニューの 4 トグルが `checked` 述語を持ち、**自分の状態だけ**を見ていること（#1266）。

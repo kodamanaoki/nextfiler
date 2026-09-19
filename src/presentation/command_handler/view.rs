@@ -161,6 +161,11 @@ dispatch_commands! {
         ViewSettingsController::toggle_show_hidden(state);
     }
 
+    menu::IDM_VIEW_SUSPEND_GLOBAL_HIDE => {
+        // 常時非表示パターン（#1457）の一時解除をトグルし、全ペインと可視展開中のツリーノードを取り直す。
+        ViewSettingsController::toggle_global_hide(state, window);
+    }
+
     menu::IDM_VIEW_APPLY_VIEWPROPS => {
         // 現在フォルダーの表示設定を、その配下すべてのサブフォルダーへ再帰適用する（#485）。
         use crate::presentation::windows::window_state::file_operation_controller::FileOperationController;

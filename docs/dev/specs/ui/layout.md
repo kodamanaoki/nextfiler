@@ -132,7 +132,7 @@ NextFiler のウィンドウ構成・レイアウト・デザインに関する�
 
 | 種類 | 項目 | 状態の持ち主 |
 | --- | --- | --- |
-| 独立したトグル | `IDM_VIEW_TREE` / `IDM_VIEW_TOOLBAR` / `IDM_VIEW_STATUS_BAR` / `IDM_VIEW_GRID` / `IDM_VIEW_SHOW_HIDDEN` / `IDM_VIEW_PREVIEW` / `IDM_VIEW_AUTO_UPDATE` | ウィンドウ全体（ツリー / バー 2 種 / プレビュー / 自動更新）・アクティブペイン（表示モード）・カレントフォルダー（隠しファイル） |
+| 独立したトグル | `IDM_VIEW_TREE` / `IDM_VIEW_TOOLBAR` / `IDM_VIEW_STATUS_BAR` / `IDM_VIEW_GRID` / `IDM_VIEW_SHOW_HIDDEN` / `IDM_VIEW_PREVIEW` / `IDM_VIEW_AUTO_UPDATE` / `IDM_VIEW_SUSPEND_GLOBAL_HIDE` | ウィンドウ全体（ツリー / バー 2 種 / プレビュー / 自動更新 / 常時非表示パターン（ウィンドウ全体））・アクティブペイン（表示モード）・カレントフォルダー（隠しファイル） |
 | ペイン分割のラジオ（#1496） | `IDM_VIEW_SINGLE_PANE` / `IDM_VIEW_DUAL_PANE` | ウィンドウ全体（`PaneManager` のペイン枚数） |
 | アイコンサイズ段のラジオ（#883） | `IDM_VIEW_ICON_SIZE_MEDIUM` / `_LARGE` / `_EXTRA_LARGE` | アクティブペインのビュー |
 | グループ表示のラジオ（#880 / #1500） | `IDM_VIEW_GROUP_NONE` / `_NAME` / `_TYPE` / `_MODIFIED` / `_CREATED` / `_SIZE` | アクティブペインのビュー |

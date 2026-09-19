@@ -187,6 +187,8 @@ menu-view-group-modified = 更新日時でグループ化(&3)
 menu-view-group-created = 作成日時でグループ化(&4)
 menu-view-group-size = サイズでグループ化(&5)
 menu-view-show-hidden = 隠しファイルを表示(&H)
+# 解除している間だけチェックが付く。保存しないので、次の起動ではパターンが効いた状態に戻る（#1457）。
+menu-view-suspend-global-hide = 常時非表示パターンを一時解除(&N)
 # 列ヘッダー右クリックの列幅オートフィット（#1499）
 menu-view-col-autofit = この列の幅を内容に合わせる(&F)
 menu-view-col-autofit-all = すべての列の幅を内容に合わせる(&A)
@@ -370,6 +372,7 @@ cmd-view-group-modified = 更新日時でグループ化
 cmd-view-group-created = 作成日時でグループ化
 cmd-view-group-size = サイズでグループ化
 cmd-view-show-hidden = 隠しファイルの表示切替
+cmd-view-suspend-global-hide = 常時非表示パターンの一時解除
 cmd-view-preview = プレビューの表示切替
 cmd-preview-encoding = プレビューの文字コードを指定
 cmd-preview-load-full = プレビュー本文をすべて読み込む

@@ -2,6 +2,7 @@ use super::WindowState;
 use super::tree_controller::TreeController;
 use super::{DirectoryListingController, NavigationController, RolesController};
 use crate::application::item_model::SortRole;
+use windows::Win32::Foundation::HWND;
 
 pub struct ViewSettingsController;
 
@@ -363,6 +364,21 @@ impl ViewSettingsController {
             TreeController::reload_loaded_folder_node(state, &p);
         }
         next
+    }
+
+    /// 常時非表示パターン（#1457）の一時解除をトグルする。切り替え後の状態（解除中＝`true`）を返す。
+    ///
+    /// セッション限りで config へは書かない（`GlobalHideState` のモジュール解説）。反映は
+    /// 設定 OK と同じ 2 手順——全ペインの再列挙と、可視かつ展開中のツリーノードの取り直し
+    /// （`app_messages.rs` の `apply_config` 分岐と同じ）。パターン未設定でもフラグは反転する
+    /// （`effective()` は元から `None` なので表示は変わらない）。
+    pub fn toggle_global_hide(state: &mut WindowState, window: HWND) -> bool {
+        let suspended = state.ui.global_hide.toggle_suspended();
+        for pane_index in 0..state.ui.pane_manager.panes.len() {
+            let _ = NavigationController::refresh_pane(state, pane_index, None);
+        }
+        TreeController::reload_visible_expanded_nodes(state, window);
+        suspended
     }
 
     /// アクティブペインのカレントフォルダーの**個別ビュー設定を捨てて既定へ戻す**（#1492）。
@@ -1107,6 +1123,27 @@ mod tests {
             Some((url, true)),
             "検索結果のトグルは URL キー付き transient を載せる"
         );
+    }
+
+    #[test]
+    fn toggle_global_hide_flips_the_session_flag_without_touching_config() {
+        // #1457: セッション限りのフラグを反転するだけで、config には触らない
+        // （`config_repository` が `None` の state でも panic しない）。
+        let mut state = create_test_state();
+        assert!(
+            !state.ui.global_hide.is_suspended(),
+            "前提: 既定は一時解除していない"
+        );
+
+        let suspended =
+            ViewSettingsController::toggle_global_hide(&mut state, HWND(std::ptr::null_mut()));
+        assert!(suspended, "false からの反転で true（解除中）");
+        assert!(state.ui.global_hide.is_suspended());
+
+        let suspended =
+            ViewSettingsController::toggle_global_hide(&mut state, HWND(std::ptr::null_mut()));
+        assert!(!suspended, "もう一度で false（元に戻る）");
+        assert!(!state.ui.global_hide.is_suspended());
     }
 
     #[test]

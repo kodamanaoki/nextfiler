@@ -188,6 +188,8 @@ menu-view-group-modified = Group by Date Modified(&3)
 menu-view-group-created = Group by Date Created(&4)
 menu-view-group-size = Group by Size(&5)
 menu-view-show-hidden = Show Hidden Files(&H)
+# Checked only while suspended. Not saved, so the patterns are back in effect on the next launch (#1457).
+menu-view-suspend-global-hide = Suspend Always-Hidden Patterns(&N)
 # Column width autofit on the header context menu (#1499)
 menu-view-col-autofit = Size This Column to Fit(&F)
 menu-view-col-autofit-all = Size All Columns to Fit(&A)
@@ -373,6 +375,7 @@ cmd-view-group-modified = Group by Date Modified
 cmd-view-group-created = Group by Date Created
 cmd-view-group-size = Group by Size
 cmd-view-show-hidden = Toggle Hidden Files
+cmd-view-suspend-global-hide = Suspend always-hidden patterns
 cmd-view-preview = Toggle Preview Pane
 cmd-preview-encoding = Pick Preview Text Encoding
 cmd-preview-load-full = Load the Whole Preview Text

@@ -170,6 +170,8 @@ define_menu_ids! {
     /// 隠しファイル（`FILE_ATTRIBUTE_HIDDEN`）の表示/非表示をトグルする（#835）。フォルダー単位で
     /// `ViewProperties.show_hidden`（#478 経路）へ永続化する。
     IDM_VIEW_SHOW_HIDDEN;
+    /// 常時非表示パターン（#1457）の一時解除。セッション限りで保存しない。
+    IDM_VIEW_SUSPEND_GLOBAL_HIDE;
     /// 列ヘッダー右クリックの「表示する列」メニュー項目（#836）。詳細表示の各列の表示/非表示を
     /// トグルし、フォルダー単位で `ViewProperties.visible_columns`（#478 経路）へ永続化する。
     /// Name 列は必須のため無効項目（チェック済・トグル不可）として表示する。掲載するだけで
@@ -1052,6 +1054,7 @@ const MENUBAR: &[MenuSection] = &[
             MenuNode::Item(IDM_VIEW_GROUP_SIZE),
             MenuNode::Separator,
             MenuNode::Item(IDM_VIEW_SHOW_HIDDEN),
+            MenuNode::Item(IDM_VIEW_SUSPEND_GLOBAL_HIDE),
             MenuNode::Item(IDM_VIEW_PREVIEW),
             // 文字コードの指定（#1361）。候補は `MenuNode` にサブメニューが無いので平置きせず、
             // 選ぶと開くポップアップへ載せる（#867 と同じ扱い）。候補 8 件を表示メニューへ
