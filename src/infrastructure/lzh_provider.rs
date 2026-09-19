@@ -1289,6 +1289,28 @@ mod tests {
         }
     }
 
+    /// **先頭のヘッダーを読む段階で読み口が再開し切れなくても `Io` として返る**。tar の
+    /// `open_tar_with` は復号器を組むだけで読まないが、lzh は `LhaDecodeReader::new` が
+    /// ここで先頭のヘッダーを読むので、`open_lzh_with` の `map_err` は走査ループとは別の
+    /// 分類点になる（セルフレビュー medium）。ここだけ `ArchiveError(e.to_string())` に戻す変異で落ちる。
+    #[test]
+    fn a_source_failure_while_opening_is_reported_as_io() {
+        let (_content, bytes) = big_lzh();
+        let script = Script::new(bytes);
+        for _ in 0..10 {
+            script.schedule_read_failure(0, ERROR_UNEXP_NET_ERR.0 as i32);
+        }
+        let source = ArchiveSource::with_opener(script, std::time::Duration::ZERO, None)
+            .expect("open 自体は成功する（失敗するのは read）");
+        let err = open_lzh_with(source)
+            .err()
+            .expect("読み口が失敗し続けているのに先頭のヘッダーが読めてしまった");
+        assert!(
+            matches!(&err, AppError::Io(e) if e.raw_os_error() == Some(ERROR_UNEXP_NET_ERR.0 as i32)),
+            "Io(59) ではなく別の分類で戻った: {err:?}"
+        );
+    }
+
     /// 対照: **lzh でないファイルは `ArchiveError`**。`delharc::parse_file` 経由だった頃は
     /// `HeaderParse` が `io::Error(InvalidData)` に畳まれて `Io` で出ていた（rar の
     /// `a_non_rar_file_is_still_an_archive_error` と同じ対照）。読み口の記録が無い失敗を
