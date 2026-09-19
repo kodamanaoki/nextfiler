@@ -4,6 +4,7 @@ use crate::domain::error::AppError;
 // 現地時刻なので `dos_bits_to_system_time` が現地時刻として解釈する（#1154）。
 use crate::infrastructure::dos_time::dos_bits_to_system_time;
 use std::collections::HashMap;
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::time::SystemTime;
@@ -48,6 +49,290 @@ fn classify(e: UnrarError) -> AppError {
     }
 }
 
+/// 書庫の末尾がブロックの途中で切れていないか（#2150）。[`walk_blocks`] の結果。
+#[derive(Debug, PartialEq, Eq)]
+enum Layout {
+    /// 最後のブロックが ENDARC か、ブロック境界ちょうどでファイルが終わっている。
+    Complete,
+    /// `block_pos` から始まるブロックが `block_end` まで続くと申告しているのに、ファイルが
+    /// その手前で終わっている。
+    Truncated { block_pos: u64, block_end: u64 },
+    /// ヘッダーが暗号化されている・形式を知らない等で、切断の有無を判定できない。
+    Unverifiable(&'static str),
+}
+
+const RAR4_MARKER: [u8; 7] = *b"Rar!\x1a\x07\x00";
+const RAR5_MARKER: [u8; 8] = *b"Rar!\x1a\x07\x01\x00";
+
+/// 書庫のブロック構造を先頭から辿り、本文の途中で切れていないかを判定する（#2150）。
+///
+/// libunrar は本文の途中でファイルが終わると `Archive::UnexpEndArcMsg` で `RARX_WARNING` を
+/// 立てるだけで、`RARReadHeaderEx` は `ERAR_END_ARCHIVE` を返す。`unrar` クレートはそれを
+/// 正常終了（iterator の `None`）に畳むので、切断位置までの部分一覧が `Ok` に、切断以降の
+/// エントリが `Ok(false)`（「確かに無い」）になる。libunrar 自身の判定
+/// （`arcread.cpp` `UnexpEndArcMsg`: `NextBlockPos > ArcSize`）は公開 API に出ないが、
+/// ヘッダーサイズと本文サイズだけで同じ規則を再現できる——RAR4 は `HEAD_SIZE` + `PACK_SIZE`
+/// （`LHD_LARGE` なら上位 32 bit も）、RAR5 は `vint HeadSize` + `vint DataSize`。
+///
+/// **libunrar の走査が正常終了した後にだけ呼ぶ前提**。ヘッダー CRC は libunrar が検査済みで、
+/// ここは同じ欄を読み直すだけなので、libunrar が受け入れた書庫で libunrar と違う判定にはならない
+/// （RAR4 でヘッダーの途中で切れた書庫は先に `BadData` で止まる。RAR5 は `ReadHeader50` が
+/// CRC を見る前に `UnexpEndArcMsg` で `ERAR_END_ARCHIVE` にするので、ヘッダー途中の切断も
+/// ここが唯一の観測点）。
+///
+/// libunrar と同じく **ブロック境界ちょうどで切れた書庫は検出できない**（ENDARC だけが欠けた形。
+/// RAR 1.5 の ENDARC 無し書庫と区別が付かない）。**分割ボリュームは渡された巻しか見ない**
+/// （`unrar` クレートは次巻へ続けて走査するが、2 巻目以降の切断はここでは分からない）。
+/// 暗号化ヘッダー（RAR4 `MHD_PASSWORD`、RAR5 の暗号化ヘッダー）と、先頭に signature が無い
+/// ファイル（SFX 前置を含む）は `Unverifiable` で、判定しない。
+fn walk_blocks<R: Read + Seek>(reader: &mut R, file_len: u64) -> io::Result<Layout> {
+    let mut head = [0u8; 8];
+    let got = read_at(reader, 0, &mut head)?;
+    if got >= RAR5_MARKER.len() && head[..8] == RAR5_MARKER {
+        walk_rar5_blocks(reader, RAR5_MARKER.len() as u64, file_len)
+    } else if got >= RAR4_MARKER.len() && head[..7] == RAR4_MARKER {
+        walk_rar4_blocks(reader, RAR4_MARKER.len() as u64, file_len)
+    } else {
+        Ok(Layout::Unverifiable("unknown signature"))
+    }
+}
+
+/// `pos` から `buf` を埋められるだけ読む（末尾で短くなる）。読めたバイト数を返す。
+fn read_at<R: Read + Seek>(reader: &mut R, pos: u64, buf: &mut [u8]) -> io::Result<usize> {
+    reader.seek(SeekFrom::Start(pos))?;
+    let mut filled = 0;
+    while filled < buf.len() {
+        match reader.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(filled)
+}
+
+/// RAR4（`RARFMT15`）のブロック: `HEAD_CRC u16 / HEAD_TYPE u8 / HEAD_FLAGS u16 / HEAD_SIZE u16`
+/// に続いて、ファイル・サービスヘッダー（0x74 / 0x7a）と保護・旧サービスヘッダー（0x78 / 0x77）
+/// は本文サイズ `u32` を持ち、それ以外は `LONG_BLOCK`（0x8000）が立つときだけ持つ。ファイル
+/// ヘッダーで `LHD_LARGE`（0x0100）が立つと、属性の後ろ（オフセット 32）に上位 32 bit が続く
+/// （`arcread.cpp` `ReadHeader15`）。
+fn walk_rar4_blocks<R: Read + Seek>(
+    reader: &mut R,
+    start: u64,
+    file_len: u64,
+) -> io::Result<Layout> {
+    const HEAD_MAIN: u8 = 0x73;
+    const HEAD_FILE: u8 = 0x74;
+    const HEAD_CMT: u8 = 0x75;
+    const HEAD_OLDSERVICE: u8 = 0x77;
+    const HEAD_PROTECT: u8 = 0x78;
+    const HEAD_SERVICE: u8 = 0x7a;
+    const HEAD_ENDARC: u8 = 0x7b;
+    const MHD_PASSWORD: u16 = 0x0080;
+    const LHD_LARGE: u16 = 0x0100;
+    const LONG_BLOCK: u16 = 0x8000;
+    const SHORT_BLOCK: usize = 7;
+    const HIGH_PACK_SIZE_OFFSET: usize = 32;
+
+    let mut pos = start;
+    loop {
+        if pos == file_len {
+            return Ok(Layout::Complete);
+        }
+        let mut buf = [0u8; HIGH_PACK_SIZE_OFFSET + 4];
+        let got = read_at(reader, pos, &mut buf)?;
+        if got < SHORT_BLOCK {
+            return Ok(Layout::Truncated {
+                block_pos: pos,
+                block_end: pos + SHORT_BLOCK as u64,
+            });
+        }
+        let head_type = buf[2];
+        let flags = u16::from_le_bytes([buf[3], buf[4]]);
+        let head_size = u64::from(u16::from_le_bytes([buf[5], buf[6]]));
+        if head_size < SHORT_BLOCK as u64 {
+            return Ok(Layout::Unverifiable(
+                "rar4 header shorter than the fixed part",
+            ));
+        }
+        if head_type == HEAD_MAIN && flags & MHD_PASSWORD != 0 {
+            return Ok(Layout::Unverifiable("rar4 encrypted headers"));
+        }
+
+        let is_file = matches!(head_type, HEAD_FILE | HEAD_SERVICE);
+        // `LONG_BLOCK` を見るのは libunrar の `default` 分岐に落ちる種別だけ。main / ENDARC /
+        // 旧コメントは専用の分岐で本文サイズを足さない（main のオフセット 7 は `PosAV`）。
+        let has_data_size = match head_type {
+            HEAD_FILE | HEAD_SERVICE | HEAD_OLDSERVICE | HEAD_PROTECT => true,
+            HEAD_MAIN | HEAD_ENDARC | HEAD_CMT => false,
+            _ => flags & LONG_BLOCK != 0,
+        };
+        let mut data_size = 0u64;
+        if has_data_size {
+            if got < SHORT_BLOCK + 4 {
+                return Ok(Layout::Truncated {
+                    block_pos: pos,
+                    block_end: pos + head_size,
+                });
+            }
+            data_size = u64::from(u32::from_le_bytes([buf[7], buf[8], buf[9], buf[10]]));
+            if is_file && flags & LHD_LARGE != 0 {
+                if got < HIGH_PACK_SIZE_OFFSET + 4 {
+                    return Ok(Layout::Truncated {
+                        block_pos: pos,
+                        block_end: pos + head_size,
+                    });
+                }
+                let high = u32::from_le_bytes([
+                    buf[HIGH_PACK_SIZE_OFFSET],
+                    buf[HIGH_PACK_SIZE_OFFSET + 1],
+                    buf[HIGH_PACK_SIZE_OFFSET + 2],
+                    buf[HIGH_PACK_SIZE_OFFSET + 3],
+                ]);
+                data_size |= u64::from(high) << 32;
+            }
+        }
+
+        let block_end = pos.saturating_add(head_size).saturating_add(data_size);
+        if block_end > file_len {
+            return Ok(Layout::Truncated {
+                block_pos: pos,
+                block_end,
+            });
+        }
+        if head_type == HEAD_ENDARC {
+            return Ok(Layout::Complete);
+        }
+        pos = block_end;
+    }
+}
+
+/// RAR5 のブロック: `CRC32 u32 / vint HeadSize / vint HeadType / vint HeadFlags /
+/// [vint ExtraSize if 0x1] / [vint DataSize if 0x2]`。ブロックの終わりは
+/// `pos + 4 + len(vint HeadSize) + HeadSize + DataSize`（`arcread.cpp` `ReadHeader50`）。
+/// libunrar は先頭 7 バイトが読めない時点で `UnexpEndArcMsg` を出す（ENDARC の途中で切れても
+/// `ERAR_END_ARCHIVE`）。
+fn walk_rar5_blocks<R: Read + Seek>(
+    reader: &mut R,
+    start: u64,
+    file_len: u64,
+) -> io::Result<Layout> {
+    const HEAD_CRYPT: u64 = 4;
+    const HEAD_ENDARC: u64 = 5;
+    const HFL_EXTRA: u64 = 0x1;
+    const HFL_DATA: u64 = 0x2;
+    const SMALLEST_BLOCK: usize = 7;
+    // CRC 4 + vint 5 本（各 10 バイト以内）。ここで読むのは先頭の数欄だけ。
+    const PREFIX: usize = 4 + 10 * 5;
+
+    let mut pos = start;
+    loop {
+        if pos == file_len {
+            return Ok(Layout::Complete);
+        }
+        let mut buf = [0u8; PREFIX];
+        let got = read_at(reader, pos, &mut buf)?;
+        if got < SMALLEST_BLOCK {
+            return Ok(Layout::Truncated {
+                block_pos: pos,
+                block_end: pos + SMALLEST_BLOCK as u64,
+            });
+        }
+        let mut cursor = 4usize;
+        let Some(head_size) = read_vint(&buf[..got], &mut cursor) else {
+            return Ok(Layout::Unverifiable("rar5 header size vint"));
+        };
+        let header_end = pos.saturating_add(cursor as u64).saturating_add(head_size);
+        let (Some(head_type), Some(flags)) = (
+            read_vint(&buf[..got], &mut cursor),
+            read_vint(&buf[..got], &mut cursor),
+        ) else {
+            // ヘッダーの先頭欄すら読み切れない＝ブロックがファイルの外に出ている。
+            return Ok(Layout::Truncated {
+                block_pos: pos,
+                block_end: header_end,
+            });
+        };
+        if head_type == HEAD_CRYPT {
+            return Ok(Layout::Unverifiable("rar5 encrypted headers"));
+        }
+        if flags & HFL_EXTRA != 0 && read_vint(&buf[..got], &mut cursor).is_none() {
+            return Ok(Layout::Truncated {
+                block_pos: pos,
+                block_end: header_end,
+            });
+        }
+        let mut data_size = 0u64;
+        if flags & HFL_DATA != 0 {
+            let Some(size) = read_vint(&buf[..got], &mut cursor) else {
+                return Ok(Layout::Truncated {
+                    block_pos: pos,
+                    block_end: header_end,
+                });
+            };
+            data_size = size;
+        }
+
+        let block_end = header_end.saturating_add(data_size);
+        if block_end > file_len {
+            return Ok(Layout::Truncated {
+                block_pos: pos,
+                block_end,
+            });
+        }
+        if head_type == HEAD_ENDARC {
+            return Ok(Layout::Complete);
+        }
+        pos = block_end;
+    }
+}
+
+/// RAR5 の可変長整数（7 bit ずつ little-endian、最上位 bit が継続）。`buf` の中で終わらなければ
+/// `None`（`cursor` はそのまま）。
+fn read_vint(buf: &[u8], cursor: &mut usize) -> Option<u64> {
+    let mut value = 0u64;
+    for (i, &byte) in buf[*cursor..].iter().enumerate().take(10) {
+        value |= u64::from(byte & 0x7f) << (7 * i);
+        if byte & 0x80 == 0 {
+            *cursor += i + 1;
+            return Some(value);
+        }
+    }
+    None
+}
+
+/// 走査が正常に終わった書庫が本文の途中で切れていないことを確かめる（#2150）。
+///
+/// 一覧の完了・`exists` の `Ok(false)`・`read_entry` の「見つからない」の**直前**で呼ぶ。
+/// 見つかった側（`Ok(true)`）は開かないので、コストが乗るのは否定側の答えだけ。切れていれば
+/// `ArchiveError`（走査中に壊れたヘッダーへ当たったときの `BadData` と同じ側）、書庫を読めなければ
+/// `Io`——どちらも「確かに無い」には畳まない。
+fn ensure_not_truncated(archive_path: &Path) -> Result<(), AppError> {
+    let mut file = std::fs::File::open(archive_path).map_err(AppError::Io)?;
+    let file_len = file.metadata().map_err(AppError::Io)?.len();
+    match walk_blocks(&mut file, file_len).map_err(AppError::Io)? {
+        Layout::Complete => Ok(()),
+        Layout::Unverifiable(reason) => {
+            log::debug!(
+                "rar {}: cannot verify whether the archive is truncated ({reason})",
+                archive_path.display()
+            );
+            Ok(())
+        }
+        Layout::Truncated {
+            block_pos,
+            block_end,
+        } => Err(AppError::ArchiveError(
+            format!(
+                "archive is truncated: the block at {block_pos} extends to {block_end} \
+                 but the file is {file_len} bytes"
+            )
+            .into(),
+        )),
+    }
+}
+
 impl ArchiveProvider for RarArchiveProvider {
     fn supported_extensions(&self) -> &[&str] {
         &["rar"]
@@ -78,6 +363,8 @@ impl ArchiveProvider for RarArchiveProvider {
                 last_modified: dos_bits_to_system_time(header.file_time),
             });
         }
+        // 走査の正常終了は「最後まで読めた」を意味しない（本文途中の切断は `None` に畳まれる）。
+        ensure_not_truncated(archive_path)?;
         Ok(entries)
     }
 
@@ -115,6 +402,7 @@ impl ArchiveProvider for RarArchiveProvider {
                 dos_bits_to_system_time(header.file_time),
             ));
         }
+        ensure_not_truncated(archive_path)?;
 
         let mut entries = raw_entries
             .into_iter()
@@ -202,6 +490,8 @@ impl ArchiveProvider for RarArchiveProvider {
             }
         }
 
+        // 「確かに無い」と答える前に、切断以降に在ったかもしれない可能性を消す（#2150）。
+        ensure_not_truncated(archive_path)?;
         Ok(false)
     }
 
@@ -275,6 +565,7 @@ fn read_entry_limited(
         }
     }
 
+    ensure_not_truncated(archive_path)?;
     Err(AppError::ArchiveError(
         format!("Entry not found: {path_str}").into(),
     ))
@@ -283,6 +574,7 @@ fn read_entry_limited(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::error::ErrorDetail;
     use std::path::PathBuf;
 
     fn fixture_path(name: &str) -> PathBuf {
@@ -612,5 +904,251 @@ mod tests {
                 "{code:?}: {err:?}"
             );
         }
+    }
+
+    // ---- #2150: 本文の途中で切れた書庫 ----
+    //
+    // `test.rar`（RAR4、170 B）のブロック配置:
+    //   0x00 marker / 0x07 main / 0x14 hello.txt header（本文 0x3d..0x48）/ 0x48 folder /
+    //   0x6e folder/inner.txt header（本文 0x9e..0xa3）/ 0xa3 ENDARC（..0xaa）
+    // `rar5_single.rar`（RAR5、100 B。unrar 0.5.8 クレート同梱 `data/solid.rar` の複製）:
+    //   0x00 marker / 0x08 main / 0x17 .gitignore header（本文 0x3c..0x5c）/ 0x5c ENDARC（..0x64）
+
+    fn truncated_copy(dir: &Path, name: &str, len: usize) -> PathBuf {
+        let whole = std::fs::read(fixture_path(name)).expect("fixture");
+        let path = dir.join(format!("{}-{len}.rar", name.trim_end_matches(".rar")));
+        std::fs::write(&path, &whole[..len]).expect("write");
+        path
+    }
+
+    fn layout_of(bytes: &[u8]) -> Layout {
+        walk_blocks(&mut std::io::Cursor::new(bytes), bytes.len() as u64).expect("walk")
+    }
+
+    /// `walk_blocks` は libunrar の `UnexpEndArcMsg` と同じ規則（`NextBlockPos > ArcSize`）を
+    /// RAR4 で再現する。本文途中（0x42）・ヘッダー途中（0x55）・本文欠落（0x9e）・ENDARC 途中
+    /// （0xa6）は `Truncated`、ブロック境界ちょうど（0x48 / 0xa3）は libunrar 同様に `Complete`。
+    /// 境界判定を `>=` にする変異・ENDARC を要求する変異で落ちる。
+    #[test]
+    fn walk_blocks_reproduces_unrar_end_of_archive_rule_for_rar4() {
+        let whole = std::fs::read(fixture_path("test.rar")).expect("fixture");
+        let truncated = |pos, end| Layout::Truncated {
+            block_pos: pos,
+            block_end: end,
+        };
+        let table = [
+            (0x42, truncated(0x14, 0x48)),
+            (0x48, Layout::Complete),
+            (0x55, truncated(0x48, 0x6e)),
+            (0x9e, truncated(0x6e, 0xa3)),
+            (0xa0, truncated(0x6e, 0xa3)),
+            (0xa3, Layout::Complete),
+            (0xa6, truncated(0xa3, 0xaa)),
+            (whole.len(), Layout::Complete),
+        ];
+        for (len, expected) in table {
+            assert_eq!(layout_of(&whole[..len]), expected, "cut at {len:#x}");
+        }
+    }
+
+    /// 同じ規則を RAR5 で。`vint DataSize` を読まない変異（本文欠落 0x3c が `Complete` になる）・
+    /// 先頭 7 バイト未満を `Complete` にする変異（ENDARC 途中 0x60）で落ちる。
+    #[test]
+    fn walk_blocks_reproduces_unrar_end_of_archive_rule_for_rar5() {
+        let whole = std::fs::read(fixture_path("rar5_single.rar")).expect("fixture");
+        let truncated = |pos, end| Layout::Truncated {
+            block_pos: pos,
+            block_end: end,
+        };
+        let table = [
+            (0x25, truncated(0x17, 0x5c)),
+            (0x3c, truncated(0x17, 0x5c)),
+            (0x50, truncated(0x17, 0x5c)),
+            (0x5c, Layout::Complete),
+            (0x60, truncated(0x5c, 0x63)),
+            (whole.len(), Layout::Complete),
+        ];
+        for (len, expected) in table {
+            assert_eq!(layout_of(&whole[..len]), expected, "cut at {len:#x}");
+        }
+    }
+
+    /// RAR4 の `LHD_LARGE` は本文サイズの上位 32 bit を属性の後ろに置く。上位を無視する変異では
+    /// `block_end` が `1 << 32` 小さくなって落ちる。
+    #[test]
+    fn walk_blocks_counts_the_high_pack_size_of_large_rar4_entries() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&RAR4_MARKER);
+        // main header: CRC / 0x73 / flags 0 / size 13 / 6 bytes
+        bytes.extend_from_slice(&[0, 0, 0x73, 0, 0, 13, 0, 0, 0, 0, 0, 0, 0]);
+        let file_pos = bytes.len() as u64;
+        // file header: CRC / 0x74 / flags LHD_LARGE / size 41 / pack 11 / unp 11 / os / crc /
+        // time / ver / method / name size 1 / attr / HIGH_PACK 1 / HIGH_UNP 0 / name "a"
+        let mut header = vec![0, 0, 0x74, 0x00, 0x01, 41, 0];
+        header.extend_from_slice(&11u32.to_le_bytes());
+        header.extend_from_slice(&11u32.to_le_bytes());
+        header.push(2);
+        header.extend_from_slice(&[0; 4]);
+        header.extend_from_slice(&[0; 4]);
+        header.push(0x14);
+        header.push(0x30);
+        header.extend_from_slice(&1u16.to_le_bytes());
+        header.extend_from_slice(&[0; 4]);
+        assert_eq!(header.len(), 32, "HIGH_PACK_SIZE はオフセット 32");
+        header.extend_from_slice(&1u32.to_le_bytes());
+        header.extend_from_slice(&0u32.to_le_bytes());
+        header.push(b'a');
+        assert_eq!(header.len(), 41);
+        bytes.extend_from_slice(&header);
+
+        assert_eq!(
+            layout_of(&bytes),
+            Layout::Truncated {
+                block_pos: file_pos,
+                block_end: file_pos + 41 + (1u64 << 32) + 11,
+            }
+        );
+    }
+
+    /// RAR4 の `LONG_BLOCK`（0x8000）を本文サイズとして足すのは libunrar の `default` 分岐に落ちる
+    /// 種別だけ。main header のオフセット 7 は `PosAV` なので、そこを本文サイズと読む変異では
+    /// ENDARC までしか無い書庫が `Truncated` になって落ちる（libunrar が受け入れる書庫を
+    /// 偽陽性にしない、の固定）。
+    #[test]
+    fn walk_blocks_ignores_long_block_on_headers_unrar_handles_specially() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&RAR4_MARKER);
+        // main header: CRC / 0x73 / flags LONG_BLOCK / size 13 / HighPosAV / PosAV = 0xffffffff
+        bytes.extend_from_slice(&[0, 0, 0x73, 0x00, 0x80, 13, 0, 0, 0, 0xff, 0xff, 0xff, 0xff]);
+        // ENDARC: CRC / 0x7b / flags LONG_BLOCK / size 7
+        bytes.extend_from_slice(&[0, 0, 0x7b, 0x00, 0x80, 7, 0]);
+        assert_eq!(layout_of(&bytes), Layout::Complete);
+    }
+
+    /// 暗号化ヘッダー（RAR4 main header の `MHD_PASSWORD`、RAR5 の暗号化ヘッダー type 4）は
+    /// 以降のヘッダーを読めないので判定しない。暗号化を無視して読み進める変異では、後続の
+    /// 暗号文をヘッダーとして解釈して `Truncated` を返しうるので落ちる。
+    #[test]
+    fn walk_blocks_does_not_judge_encrypted_headers() {
+        let mut rar4 = Vec::new();
+        rar4.extend_from_slice(&RAR4_MARKER);
+        rar4.extend_from_slice(&[0, 0, 0x73, 0x80, 0x00, 13, 0, 0, 0, 0, 0, 0, 0]);
+        rar4.extend_from_slice(&[0xff; 24]); // 暗号化されたヘッダーの代役
+        assert_eq!(
+            layout_of(&rar4),
+            Layout::Unverifiable("rar4 encrypted headers")
+        );
+
+        let mut rar5 = Vec::new();
+        rar5.extend_from_slice(&RAR5_MARKER);
+        // CRC / size 4 / type 4 (crypt) / flags 0 / version 0 / enc flags 0 、続きは暗号文
+        rar5.extend_from_slice(&[0, 0, 0, 0, 4, 4, 0, 0, 0]);
+        rar5.extend_from_slice(&[0xff; 24]);
+        assert_eq!(
+            layout_of(&rar5),
+            Layout::Unverifiable("rar5 encrypted headers")
+        );
+
+        assert_eq!(
+            layout_of(b"this is not a rar archive"),
+            Layout::Unverifiable("unknown signature")
+        );
+    }
+
+    /// **本文の途中で切れた書庫は部分一覧を `Ok` にしない**（#2150）。libunrar は `hello.txt` の
+    /// 本文途中で終わる書庫を `ERAR_END_ARCHIVE` で正常終了させるので、切断以降の
+    /// `folder/inner.txt` が `Ok(false)`（「確かに無い」）に化けていた。`ensure_not_truncated`
+    /// の呼び出しをどれか 1 本外すと、その経路が落ちる。見つかった側の `exists("hello.txt")` は
+    /// 書庫を再度開かずに `Ok(true)` のまま。
+    #[test]
+    fn a_body_truncated_rar_is_an_archive_error_not_a_partial_listing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let truncated = truncated_copy(dir.path(), "test.rar", 0x42);
+        let provider = RarArchiveProvider;
+
+        let err = provider
+            .list_entries(&truncated, None)
+            .expect_err("list_entries: 部分一覧が Ok で返った");
+        assert!(matches!(err, AppError::ArchiveError(_)), "{err:?}");
+
+        let err = provider
+            .list_directory(&truncated, Path::new(""), None)
+            .expect_err("list_directory: 部分一覧が Ok で返った");
+        assert!(matches!(err, AppError::ArchiveError(_)), "{err:?}");
+
+        let err = provider
+            .exists(&truncated, Path::new("folder/inner.txt"), None)
+            .expect_err("exists: 切断以降のエントリが Ok(false) になった");
+        assert!(matches!(err, AppError::ArchiveError(_)), "{err:?}");
+
+        let err = provider
+            .read_entry(&truncated, Path::new("folder/inner.txt"), None)
+            .expect_err("read_entry: 切断以降のエントリで成功した");
+        assert!(
+            matches!(&err, AppError::ArchiveError(ErrorDetail::Raw(m)) if m.contains("truncated")),
+            "not found でなく truncated と言うべき: {err:?}"
+        );
+
+        assert!(
+            provider
+                .exists(&truncated, Path::new("hello.txt"), None)
+                .expect("切断より前のエントリは在る"),
+            "hello.txt のヘッダーは切る前に在る"
+        );
+    }
+
+    /// RAR5 でも同じ。ファイルヘッダーの途中（0x25）と ENDARC の途中（0x60）で切れた書庫は
+    /// libunrar が `BadData` すら出さずに正常終了する（`ReadHeader50` は CRC より先に
+    /// `UnexpEndArcMsg` で返す）ので、ここが唯一の観測点。
+    #[test]
+    fn a_body_truncated_rar5_is_an_archive_error() {
+        let provider = RarArchiveProvider;
+        let whole = provider
+            .list_entries(&fixture_path("rar5_single.rar"), None)
+            .expect("無傷の RAR5 は読める");
+        assert_eq!(whole.len(), 1);
+        assert_eq!(whole[0].name, ".gitignore");
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        for len in [0x25, 0x50, 0x60] {
+            let truncated = truncated_copy(dir.path(), "rar5_single.rar", len);
+            let err = provider
+                .list_entries(&truncated, None)
+                .err()
+                .unwrap_or_else(|| {
+                    panic!("cut at {len:#x}: list_entries が部分一覧を Ok で返した")
+                });
+            assert!(
+                matches!(err, AppError::ArchiveError(_)),
+                "cut at {len:#x}: {err:?}"
+            );
+            let err = provider
+                .exists(&truncated, Path::new("missing"), None)
+                .err()
+                .unwrap_or_else(|| panic!("cut at {len:#x}: exists が Ok(false) を返した"));
+            assert!(
+                matches!(err, AppError::ArchiveError(_)),
+                "cut at {len:#x}: {err:?}"
+            );
+        }
+    }
+
+    /// **限界の固定**: ブロック境界ちょうどで切れた書庫（ENDARC だけ欠けた形）は libunrar が
+    /// RAR 1.5 の ENDARC 無し書庫と区別しないので、こちらも受け入れる。ENDARC を要求する変異で
+    /// 落ちる。
+    #[test]
+    fn a_rar_cut_exactly_at_a_block_boundary_is_still_accepted() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cut = truncated_copy(dir.path(), "test.rar", 0xa3);
+        let provider = RarArchiveProvider;
+        let entries = provider
+            .list_entries(&cut, None)
+            .expect("境界ちょうどの書庫は読める");
+        assert_eq!(entries.len(), 3);
+        assert!(
+            !provider
+                .exists(&cut, Path::new("nonexistent"), None)
+                .expect("境界ちょうどの書庫は確かに無いと答えられる")
+        );
     }
 }
