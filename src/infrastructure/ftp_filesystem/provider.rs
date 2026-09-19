@@ -158,7 +158,12 @@ fn stat_from_listing(lines: Vec<String>, parent: &str, remote: &str) -> Result<F
             }
             Some(_) => {}
             None if is_non_entry_line(&line) => {}
-            None => unparsable += 1,
+            None => {
+                // 生の行を残す。`list_dir` も同じ行を無言で捨てるので、ここで記録しないと
+                // どのサーバーのどの行形式が `parse_list_line` を通らないのか後から分からない。
+                log::warn!("FTP LIST of {parent}: unparsable line {line:?}");
+                unparsable += 1;
+            }
         }
     }
     if unparsable > 0 {
