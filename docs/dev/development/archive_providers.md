@@ -441,8 +441,12 @@ enum を持つ（#866）。目的が違うため統合していない——閲�
   読み替えられて別の鍵になり、正しい鍵で「パスワードが違います」を繰り返す。zip / 7z は
   クレートが UTF-8 を受けるのでこの変換は rar だけ。ACP に表せない文字（絵文字など）を含む鍵は
   `char*` の入口では渡しようがなく、best-fit で似た文字に落とすと黙って別の鍵になるので、
-  開く前に理由つきの `ArchiveError` で終わる（`ArchivePasswordIncorrect` にすると同じ鍵を
-  入れ直す往復になる）。
+  変換せず **`ArchivePasswordIncorrect` として返す**（PR#2176 レビュー P2）。ナビゲーション側は
+  入力値を検証前に預け、`ArchivePasswordIncorrect` のときだけ尋ね直す直前に預かりを捨てる
+  （`open_archive_password`）。`ArchiveError` にするとその破棄経路に乗らず、正しい鍵が ASCII の
+  書庫で 1 度絵文字入りに打ち間違えた値がセッション中その書庫に貼り付いて、正しい鍵を入れ直せ
+  なくなる。本当に ACP に無い文字を鍵に持つ書庫はこの入口からは開けない（文言は「パスワードが
+  違います」で理由は出ない。理由は `warn` ログ）。
 - **本文の途中で切れた書庫は自前のブロック走査で検出する（#2150）**: libunrar はエントリ本文の
   途中でファイルが終わると `UnexpEndArcMsg` で `RARX_WARNING` を立てるだけで、`RARReadHeaderEx` は
   `ERAR_END_ARCHIVE` を返し、`unrar` クレートはそれを正常終了（`None`）に畳む。そのままだと

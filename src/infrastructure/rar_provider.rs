@@ -71,9 +71,15 @@ impl RarArchiveProvider {
     /// UTF-8 を受けるのでこの変換は rar だけ。
     ///
     /// ACP に表せない文字（絵文字など）を含む鍵は、`char*` の入口では原理的に渡せない。
-    /// best-fit で似た文字に落とすと黙って別の鍵になるので、変換できなければ `ArchiveError`
-    /// で理由を出して終わる——`ArchivePasswordIncorrect` にすると「違う」と言われて同じ鍵を
-    /// 入れ直す無限の往復になる。
+    /// best-fit で似た文字に落とすと黙って別の鍵になるので変換せず、**`ArchivePasswordIncorrect`
+    /// として返す**（PR#2176 レビュー P2）。ナビゲーション側は入力値を検証前に預け、
+    /// `ArchivePasswordIncorrect` のときだけ尋ね直す直前に預かりを捨てる
+    /// （`open_archive_password`）——それ以外の失敗（`ArchiveError` 等）では捨てないので、
+    /// 正しい鍵が ASCII の書庫で 1 度 `pass🔑word` と打ち間違えると、渡せない値が同一セッション
+    /// 中その書庫に貼り付き、libunrar に届く前に毎回ここで失敗して正しい鍵を入れ直せなくなる。
+    /// 「違う」として返せば預かりが消えて次は入力し直せる。本当に ACP に無い文字を鍵に持つ
+    /// 書庫はこの入口からは開けない（文言は「パスワードが違います」で理由は出ない）ので、
+    /// 理由はログに残す。
     fn key(&self, archive_path: &Path) -> Result<Option<Vec<u8>>, AppError> {
         let Some(password) = self.password.password_for(archive_path) else {
             return Ok(None);
@@ -81,14 +87,15 @@ impl RarArchiveProvider {
         let acp = unsafe { windows::Win32::Globalization::GetACP() };
         match crate::infrastructure::code_page::encode(&password, acp) {
             Some(bytes) => Ok(Some(bytes)),
-            None => Err(AppError::ArchiveError(
-                format!(
-                    "the password for {} contains characters that cannot be passed to \
-                     libunrar through the system code page ({acp})",
-                    archive_name(archive_path)
-                )
-                .into(),
-            )),
+            None => {
+                let name = archive_name(archive_path);
+                log::warn!(
+                    "rar {name}: the stored password contains characters that cannot be passed \
+                     to libunrar through the system code page ({acp}); reporting it as incorrect \
+                     so the prompt discards it"
+                );
+                Err(AppError::ArchivePasswordIncorrect(name))
+            }
         }
     }
 
@@ -1224,33 +1231,42 @@ mod tests {
         );
     }
 
-    /// **ACP に表せない文字を含む鍵は、「違う」ではなく理由つきの `ArchiveError` で終わる。**
+    /// **ACP に表せない文字を含む鍵は「違う」として返り、UI が預かりを捨てて尋ね直せる**
+    /// （PR#2176 レビュー P2）。
     ///
     /// `RARSetPassword(char*)` は libunrar 側で `CP_ACP` として読まれるので、絵文字のように
-    /// ACP に無い文字は渡しようがない。best-fit で似た文字に落とすと黙って別の鍵になり、
-    /// `ArchivePasswordIncorrect` にすると同じ鍵を入れ直す無限の往復になる——どちらでもなく
-    /// 開く前に止める。ACP が UTF-8（65001）の環境では表せない文字が無いので、この境界は
-    /// 現れない（`encode` の単体テストが変換そのものを固定している）。
+    /// ACP に無い文字は渡しようがない。best-fit で似た文字に落とすと黙って別の鍵になる。
+    /// `ArchiveError` にすると UI の破棄経路（`open_archive_password` は
+    /// `ArchivePasswordIncorrect` のときだけ捨てる）に乗らず、打ち間違えた値がその書庫に
+    /// セッション中ずっと貼り付いて正しい鍵を入れ直せない。
+    ///
+    /// 材料は **RAR4 のファイル暗号化**にする——RAR5 ヘッダー暗号化だと、UTF-8 のまま渡す変異でも
+    /// libunrar の `BadPassword` → `Incorrect` になって見分けが付かない。RAR4 は誤鍵が `BadData`
+    /// （`ArchiveError`）なので、`Incorrect` で戻るのは変換の段で止めたときだけ。ACP が UTF-8
+    /// （65001）の環境では表せない文字が無いので、この境界は現れない（`encode` の単体テストが
+    /// 変換そのものを固定している）。
     #[test]
-    fn a_key_the_system_code_page_cannot_carry_is_refused_before_opening() {
+    fn a_key_the_system_code_page_cannot_carry_is_reported_as_incorrect_so_the_ui_discards_it() {
         let acp = unsafe { windows::Win32::Globalization::GetACP() };
         if acp == crate::infrastructure::code_page::CP_UTF8 {
             return;
         }
-        let archive_path = fixture_path("rar5_encrypted_headers.rar");
+        let archive_path = fixture_path("rar4_encrypted_files.rar");
         let provider = provider_with_key(&archive_path, "pass\u{1F511}word");
 
         let err = provider
-            .list_entries(&archive_path, None)
-            .expect_err("表せない鍵で開けてしまった");
+            .read_entry(&archive_path, Path::new(ENCRYPTED_ENTRY), None)
+            .expect_err("表せない鍵で読めてしまった");
         assert!(
-            matches!(&err, AppError::ArchiveError(detail)
-                if detail.to_string().contains("system code page")),
-            "理由つきの ArchiveError 以外で戻った: {err:?}"
+            matches!(&err, AppError::ArchivePasswordIncorrect(name) if name == "rar4_encrypted_files.rar"),
+            "ArchivePasswordIncorrect 以外で戻った: {err:?}"
         );
+        // ヘッダー暗号化でも同じ段で止まる（一覧の入口）。
+        let header_encrypted = fixture_path("rar5_encrypted_headers.rar");
+        let provider = provider_with_key(&header_encrypted, "pass\u{1F511}word");
         assert!(matches!(
-            provider.read_entry(&archive_path, Path::new(ENCRYPTED_ENTRY), None),
-            Err(AppError::ArchiveError(_))
+            provider.list_entries(&header_encrypted, None),
+            Err(AppError::ArchivePasswordIncorrect(_))
         ));
     }
 
