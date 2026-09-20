@@ -136,7 +136,10 @@ impl FilePropertiesController {
     /// システム/アーカイブ）を 3 状態で一括変更する。属性を持たない FS（クラウド/アーカイブ）では
     /// toast で通知して開かない。
     pub fn handle_show_properties(state: &mut WindowState, pane_index: usize, window: HWND) {
-        let (active_fs, items) = Self::collect_targets(state, pane_index);
+        let Some((active_fs, items)) = Self::collect_targets(state, pane_index) else {
+            LayoutController::restore_focus(state);
+            return;
+        };
         Self::apply_attribute_change(state, active_fs, items, window);
     }
 
@@ -326,7 +329,10 @@ impl FilePropertiesController {
     /// 個別に「変更する/しない」指定して一括変更する。FS の対応範囲（ローカル=3 種, GD=更新のみ,
     /// その他=非対応）に応じて日時フィールドを無効化する。
     pub fn handle_update_timestamp(state: &mut WindowState, pane_index: usize, window: HWND) {
-        let (active_fs, items) = Self::collect_targets(state, pane_index);
+        let Some((active_fs, items)) = Self::collect_targets(state, pane_index) else {
+            LayoutController::restore_focus(state);
+            return;
+        };
         let focused = NavigationController::get_focused_item(state, pane_index);
         Self::apply_timestamp_change(state, active_fs, items, focused, window);
     }
@@ -619,7 +625,10 @@ impl FilePropertiesController {
     /// `MessageBoxW` へ入ると再入した `wnd_proc` の借用と重なる。対象は押した時点で確定させて
     /// 連れていく（開くのは [`Self::confirm_unblock`]）。
     pub fn handle_unblock(state: &mut WindowState, pane_index: usize, window: HWND) {
-        let (fs, items) = Self::collect_targets(state, pane_index);
+        let Some((fs, items)) = Self::collect_targets(state, pane_index) else {
+            LayoutController::restore_focus(state);
+            return;
+        };
         let supported = fs
             .as_writable()
             .is_some_and(|w| w.supports_zone_identifier_removal());
@@ -706,18 +715,21 @@ impl FilePropertiesController {
     /// 親ディレクトリ擬似エントリ（`..`）は対象から除外する。`..` の `FileItem` は path が親
     /// ディレクトリ自身を指すため、フォーカスフォールバックで拾うとカレントの親フォルダーの属性/
     /// 日時を変えてしまう（batch_rename と同じ入口ガード, #939）。
+    ///
+    /// 範囲外の `pane_index` は `None`（`NavigationController::get_focused_item` と同じ規則,
+    /// #2181）。添字で引くと panic するが、呼び出し元は「対象なし」として畳めばよい。
     fn collect_targets(
         state: &WindowState,
         pane_index: usize,
-    ) -> (Arc<dyn FileSystem>, Vec<FileItem>) {
+    ) -> Option<(Arc<dyn FileSystem>, Vec<FileItem>)> {
         use crate::domain::file_system::FileType;
-        let pane = &state.ui.pane_manager.panes[pane_index];
+        let pane = state.ui.pane_manager.panes.get(pane_index)?;
         let items = pane
             .get_selected_file_items()
             .into_iter()
             .filter(|item| item.file_type != FileType::ParentDir)
             .collect();
-        (pane.get_current_fs(), items)
+        Some((pane.get_current_fs(), items))
     }
 
     /// ダイアログの初期値。更新日時はフォーカス項目の `last_modified`、作成/アクセス日時は
@@ -1863,6 +1875,55 @@ mod tests {
 
         with_modal_pump(&mut state, |s, w| {
             FilePropertiesController::handle_unblock(s, 0, w)
+        });
+
+        assert!(dialogs.confirm_calls.lock().unwrap().is_empty());
+        assert!(state.ui.pending_unblock.is_empty());
+        assert_eq!(state.ui.processing_tasks_count, 0);
+    }
+
+    // ---- collect_targets（#2181）----
+
+    /// 範囲外の `pane_index` は `None`（添字で引いていた頃は index out of bounds で panic）。
+    #[test]
+    fn collect_targets_is_none_for_an_out_of_range_pane() {
+        let fs = Arc::new(MockFileSystem::new(vec![r"C:\dir\a.txt"]));
+        let mut state = create_test_state_with_fs(fs);
+        focus_single_item(&mut state, file_item("a.txt", r"C:\dir\a.txt"));
+        assert_eq!(state.ui.pane_manager.panes.len(), 1);
+
+        assert!(FilePropertiesController::collect_targets(&state, 1).is_none());
+    }
+
+    /// `Some` 側は従来どおり——そのペインの現在 FS と選択項目（フォーカス行フォールバック）。
+    #[test]
+    fn collect_targets_keeps_the_pane_fs_and_targets() {
+        let fs = Arc::new(MockFileSystem::new(vec![r"C:\dir\a.txt"]));
+        let mut state = create_test_state_with_fs(fs.clone());
+        focus_single_item(&mut state, file_item("a.txt", r"C:\dir\a.txt"));
+
+        let (got_fs, items) = FilePropertiesController::collect_targets(&state, 0)
+            .expect("範囲内のペインは Some");
+
+        assert!(
+            std::ptr::addr_eq(Arc::as_ptr(&got_fs), Arc::as_ptr(&fs)),
+            "ペインの現在 FS を返すこと"
+        );
+        assert_eq!(
+            items.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(),
+            vec!["a.txt"]
+        );
+    }
+
+    /// 呼び出し元は `None` を「対象なし」へ畳む——確認もジョブも起こさない。
+    /// 添字で引いていた頃は入口ごと panic していた。
+    #[test]
+    fn unblock_with_an_out_of_range_pane_does_nothing() {
+        let (mut state, _fs, dialogs) = state_for_unblock(vec![r"C:\dir\a.txt"]);
+        focus_single_item(&mut state, file_item("a.txt", r"C:\dir\a.txt"));
+
+        with_modal_pump(&mut state, |s, w| {
+            FilePropertiesController::handle_unblock(s, 1, w)
         });
 
         assert!(dialogs.confirm_calls.lock().unwrap().is_empty());
