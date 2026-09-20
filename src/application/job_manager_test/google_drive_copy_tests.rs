@@ -44,6 +44,7 @@ fn run_gd_copy(
         None,
         &mut conflict,
         false,
+        None,
     );
     result
 }
@@ -183,6 +184,7 @@ fn test_cross_fs_copy_large_file_resumable() {
         None,
         &mut conflict,
         false,
+        None,
     );
 
     assert!(result.is_ok(), "large file copy failed: {:?}", result);
@@ -251,6 +253,7 @@ fn test_cross_fs_copy_cancellation_before_upload() {
         Some(&token),
         &mut conflict,
         false,
+        None,
     );
 
     assert!(
@@ -290,6 +293,7 @@ fn run_gd_copy_with_timeout(
             None,
             &mut conflict,
             false,
+            None,
         );
         let _ = tx.send(result);
     });

@@ -76,6 +76,7 @@ fn run_job_with(
         progress: &progress,
         cancellation_token: &cancel,
         ui: &ui as &dyn JobUiDelegate,
+        archive_password: None,
         transfer_undo: std::cell::RefCell::new(None),
         transfer_report: std::cell::RefCell::new(None),
     };

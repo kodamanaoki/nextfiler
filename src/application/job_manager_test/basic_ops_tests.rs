@@ -1265,7 +1265,6 @@ fn test_request_extract_items() {
         fs.clone(),
         dst.clone(),
         fs.clone(),
-        std::sync::Arc::new(crate::application::archive_password::ArchivePassword::new()),
         crate::domain::archive_format::ExtractOptions::default(),
     );
 

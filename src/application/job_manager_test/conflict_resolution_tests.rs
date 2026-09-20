@@ -30,6 +30,7 @@ fn run_cross_fs_copy(
         None,
         &mut conflict,
         false,
+        None,
     );
     result
 }
@@ -284,6 +285,7 @@ fn test_cross_fs_copy_conflict_passes_both_sides_to_the_dialog() {
         None,
         &mut conflict,
         false,
+        None,
     );
     assert!(result.is_ok());
 
@@ -381,6 +383,7 @@ fn test_cross_fs_copy_folded_conflict_passes_the_real_dest_name() {
         None,
         &mut conflict,
         false,
+        None,
     );
     assert!(result.is_ok());
 
@@ -664,6 +667,7 @@ fn run_unattended_transfer_timed(
         progress: &progress,
         cancellation_token: &cancel,
         ui: &ui as &dyn crate::domain::job_ui::JobUiDelegate,
+        archive_password: None,
         transfer_undo: std::cell::RefCell::new(None),
         transfer_report: std::cell::RefCell::new(None),
     };
@@ -831,6 +835,7 @@ fn a_jobs_timestamp_tolerance_reaches_the_dialog() {
             progress: &progress,
             cancellation_token: &cancel,
             ui: &ui as &dyn crate::domain::job_ui::JobUiDelegate,
+            archive_password: None,
             transfer_undo: std::cell::RefCell::new(None),
             transfer_report: std::cell::RefCell::new(None),
         };

@@ -202,6 +202,7 @@ fn run_copy_watching_progress(
         None,
         &mut conflict,
         false,
+        None,
     );
     CopyRun {
         outcomes,
@@ -373,6 +374,7 @@ fn a_flat_id_destination_also_resolves_the_exported_name() {
         None,
         &mut conflict,
         false,
+        None,
     );
 
     assert!(result.is_ok(), "{result:?}");
@@ -565,6 +567,7 @@ fn a_skipped_descendant_outranks_a_conversion() {
         None,
         &mut conflict,
         false,
+        None,
     );
 
     assert!(result.is_ok(), "{result:?}");
@@ -602,6 +605,7 @@ fn an_item_carried_as_is_stays_a_full_copy() {
         None,
         &mut conflict,
         false,
+        None,
     );
 
     assert!(result.is_ok(), "通常のファイルは運べるはず: {result:?}");
@@ -754,6 +758,7 @@ fn the_conflict_is_detected_against_the_configured_name_on_a_flat_id_destination
         None,
         &mut conflict,
         false,
+        None,
     );
 
     assert!(result.is_ok(), "{result:?}");

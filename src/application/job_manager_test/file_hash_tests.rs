@@ -38,6 +38,7 @@ fn run(job: &dyn FileJob, token: &AtomicBool) -> (Result<(), AppError>, Vec<Prog
             progress,
             cancellation_token: token,
             ui: &ui,
+            archive_password: None,
             transfer_undo: std::cell::RefCell::new(None),
             transfer_report: std::cell::RefCell::new(None),
         };
@@ -255,6 +256,7 @@ fn cancellation_midway_stops_reading_further_files() {
             progress,
             cancellation_token: &token,
             ui: &ui,
+            archive_password: None,
             transfer_undo: std::cell::RefCell::new(None),
             transfer_report: std::cell::RefCell::new(None),
         };
@@ -307,6 +309,7 @@ fn cancellation_inside_a_single_file_is_not_recorded_as_a_read_failure() {
             progress,
             cancellation_token: &token,
             ui: &ui,
+            archive_password: None,
             transfer_undo: std::cell::RefCell::new(None),
             transfer_report: std::cell::RefCell::new(None),
         };

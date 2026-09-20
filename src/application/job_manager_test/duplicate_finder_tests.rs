@@ -83,6 +83,7 @@ fn run_with(
             progress,
             cancellation_token: token,
             ui: &ui,
+            archive_password: None,
             transfer_undo: std::cell::RefCell::new(None),
             transfer_report: std::cell::RefCell::new(None),
         };

@@ -29,6 +29,7 @@ fn run_job_with_cancel(
         progress,
         cancellation_token: token,
         ui: &ui,
+        archive_password: None,
         transfer_undo: std::cell::RefCell::new(None),
         transfer_report: std::cell::RefCell::new(None),
     };
@@ -460,6 +461,7 @@ fn sync_apply_job_reports_progress_as_a_running_total() {
         progress,
         cancellation_token: &token,
         ui: &ui,
+        archive_password: None,
         transfer_undo: std::cell::RefCell::new(None),
         transfer_report: std::cell::RefCell::new(None),
     };

@@ -72,6 +72,7 @@ fn run_job(job: impl FileJob, ui: &dyn JobUiDelegate) -> Result<(), AppError> {
         progress: &progress,
         cancellation_token: &cancel,
         ui,
+        archive_password: None,
         transfer_undo: std::cell::RefCell::new(None),
         transfer_report: std::cell::RefCell::new(None),
     };
@@ -90,6 +91,7 @@ fn run_job_capture(
         progress: &progress,
         cancellation_token: &cancel,
         ui,
+        archive_password: None,
         transfer_undo: std::cell::RefCell::new(None),
         transfer_report: std::cell::RefCell::new(None),
     };
@@ -668,6 +670,7 @@ fn cross_fs_records_per_item_outcomes() {
         None,
         &mut conflict,
         false,
+        None,
     );
 
     assert!(result.is_ok(), "copy failed: {:?}", result);
@@ -723,6 +726,7 @@ fn cross_fs_move_emits_clean_transfer_undo() {
         progress: &progress,
         cancellation_token: &cancel,
         ui: &ui,
+        archive_password: None,
         transfer_undo: std::cell::RefCell::new(None),
         transfer_report: std::cell::RefCell::new(None),
     };

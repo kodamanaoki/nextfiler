@@ -227,6 +227,7 @@ fn run_gd_copy_choosing(
         None,
         &mut conflict,
         false,
+        None,
     );
     result
 }
@@ -251,6 +252,7 @@ fn run_gd_copy_with(
         None,
         &mut conflict,
         preserve_dir_timestamps,
+        None,
     );
     result
 }

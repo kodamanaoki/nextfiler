@@ -837,6 +837,9 @@ pub struct JobManager {
     duplicate_name_notifier: Arc<dyn DuplicateNameResolvedNotifier>,
     // FolderSizeJob 専用の通知先。走査の途中経過と合計を UI へ運ぶ別経路（#39）。
     folder_size_notifier: Arc<dyn FolderSizeNotifier>,
+    // 暗号化書庫の鍵の預かり所（#2187）。閲覧側 provider へ配ったのと同じ `Arc`。
+    // Concurrent レーンの spawn スレッドと `Dispatcher` へ渡すために保持する。
+    archive_password: Arc<crate::application::archive_password::ArchivePassword>,
 }
 
 /// コピー / 移動の投入時に渡す「転送の振る舞い」。どれも**設定から解いた値**で、
@@ -877,6 +880,8 @@ impl JobManager {
             Arc::new(NoopShortcutResolvedNotifier),
             Arc::new(NoopDuplicateNameResolvedNotifier),
             Arc::new(NoopFolderSizeNotifier),
+            // 誰も見ない預かり所でよいのは `NoopJobUiDelegate` が鍵を答えないから。
+            Arc::new(crate::application::archive_password::ArchivePassword::new()),
         )
     }
 
@@ -886,6 +891,9 @@ impl JobManager {
     ///
     /// 引数はジョブ種別ごとの結果通知先が 1 本ずつ並ぶだけで、束ねても呼び出し側の
     /// 情報量は変わらないため列挙のままにする。
+    ///
+    /// `archive_password` は暗号化書庫の鍵の預かり所（#2187）。閲覧側 provider へ配ったのと
+    /// **同じ `Arc`** を渡す。
     #[allow(clippy::too_many_arguments)]
     pub fn new_with_ui_delegate(
         notifier: Arc<dyn FileOperationNotifier>,
@@ -898,6 +906,7 @@ impl JobManager {
         shortcut_notifier: Arc<dyn ShortcutResolvedNotifier>,
         duplicate_name_notifier: Arc<dyn DuplicateNameResolvedNotifier>,
         folder_size_notifier: Arc<dyn FolderSizeNotifier>,
+        archive_password: Arc<crate::application::archive_password::ArchivePassword>,
     ) -> Self {
         let (sender, receiver) = unbounded();
         let (done_tx, done_rx) = unbounded();
@@ -914,6 +923,7 @@ impl JobManager {
             ui_delegate: ui_delegate.clone(),
             queue: VecDeque::new(),
             running: Vec::new(),
+            archive_password: archive_password.clone(),
         };
         let thread_handle = thread::spawn(move || dispatcher.run());
 
@@ -934,6 +944,7 @@ impl JobManager {
             shortcut_notifier,
             duplicate_name_notifier,
             folder_size_notifier,
+            archive_password,
         }
     }
 
@@ -1050,9 +1061,18 @@ impl JobManager {
                 let tokens = self.cancellation_tokens.clone();
                 let registry = self.registry.clone();
                 let ui = self.ui_delegate.clone();
+                let archive_password = self.archive_password.clone();
                 thread::spawn(move || {
                     let _com = ComScope::new();
-                    Self::run_job(id, job, &notifier, &tokens, &registry, &ui);
+                    Self::run_job(
+                        id,
+                        job,
+                        &notifier,
+                        &tokens,
+                        &registry,
+                        &ui,
+                        &archive_password,
+                    );
                 });
             }
         }
@@ -1375,14 +1395,12 @@ impl JobManager {
         src_fs: Arc<dyn FileSystem>,
         dst: PathBuf,
         _dest_fs: Arc<dyn FileSystem>,
-        password_store: Arc<crate::application::archive_password::ArchivePassword>,
         options: crate::domain::archive_format::ExtractOptions,
     ) -> Option<JobId> {
         Some(self.submit(Box::new(ExtractJob {
             src,
             src_fs,
             dest: dst,
-            password_store,
             options,
         })))
     }
@@ -1778,6 +1796,7 @@ impl JobManager {
         cancellation_tokens: &CancellationTokenStore,
         registry: &JobRegistry,
         ui_delegate: &Arc<dyn JobUiDelegate>,
+        archive_password: &Arc<crate::application::archive_password::ArchivePassword>,
     ) {
         let op_type = job.op_type();
         let cancellation_guard = CancellationGuard::new(cancellation_tokens, id);
@@ -1805,6 +1824,7 @@ impl JobManager {
             progress: &progress_callback,
             cancellation_token: cancellation_guard.token(),
             ui: ui_delegate.as_ref(),
+            archive_password: Some(archive_password.as_ref()),
             transfer_undo: std::cell::RefCell::new(None),
             transfer_report: std::cell::RefCell::new(None),
         };
@@ -1896,6 +1916,8 @@ struct Dispatcher {
     queue: VecDeque<Pending>,
     /// 実行中ジョブと、そのジョブが保持しているキー。
     running: Vec<(JobId, Vec<ResourceKey>)>,
+    /// 暗号化書庫の鍵の預かり所（#2187）。`run_job` へ渡すために保持する。
+    archive_password: Arc<crate::application::archive_password::ArchivePassword>,
 }
 
 impl Dispatcher {
@@ -1974,12 +1996,21 @@ impl Dispatcher {
             let tokens = self.cancellation_tokens.clone();
             let registry = self.registry.clone();
             let ui = self.ui_delegate.clone();
+            let archive_password = self.archive_password.clone();
             let done = self.done_tx.clone();
             let id = pending.id;
             let job = pending.job;
             thread::spawn(move || {
                 let _com = ComScope::new();
-                JobManager::run_job(id, job, &notifier, &tokens, &registry, &ui);
+                JobManager::run_job(
+                    id,
+                    job,
+                    &notifier,
+                    &tokens,
+                    &registry,
+                    &ui,
+                    &archive_password,
+                );
                 // ディスパッチャは実行中が空になるまで居るので、必ず受け取られる。
                 let _ = done.send(id);
             });
@@ -2039,6 +2070,9 @@ struct CrossFsCtx<'a> {
     /// 作ったフォルダーの更新日時を出所へ揃えるか（#1486）。設定から解いた値をジョブが運ぶ。
     /// 宛先 FS が日時の書き換えを受け付けない場合はここが `true` でも何も起きない。
     preserve_dir_timestamps: bool,
+    /// 暗号化書庫の鍵の調達先（#2187）。`None` の経路は尋ねない（フォルダー同期など）。
+    /// 出所が書庫（`ArchiveFileSystem`）でなければ触られない。
+    password_source: crate::domain::file_system::PasswordSource<'a>,
     /// **配下も含めて**運ばれなかった項目（#1904）。
     ///
     /// トップレベルの顛末は [`ItemOutcome`] が返すが、`CopiedPartial` は「配下に運べなかった
@@ -2404,7 +2438,11 @@ fn copy_one_item(
                     file_total_bytes = size.unwrap_or(0);
                     reader
                 }
-                None => ctx.src_fs.open_read(&src_path)?,
+                // 書庫が出所なら `ArchiveFileSystem` がここで鍵を尋ねる（#2187）。他の FS は
+                // 既定実装で `open_read` と同じ。
+                None => ctx
+                    .src_fs
+                    .open_read_with_password(&src_path, ctx.password_source)?,
             };
             // **宛先の実体を作るのは `open_read` に成功してから**（#1878）。フラット id 系は
             // 書き込み先を指すのに実 id が要るので `open_write` より前に作る必要があるが、
@@ -2531,6 +2569,9 @@ fn copy_one_item(
 ///
 /// `preserve_dir_timestamps` は作ったフォルダーの更新日時を出所へ揃えるか（#1486）。設定から
 /// 解いた値をジョブが運ぶ。
+///
+/// `password_source` は暗号化書庫の鍵の調達先（#2187）。出所が書庫（`ArchiveFileSystem`）で
+/// 暗号化エントリに当たったときだけ引かれる——`None` を渡した経路（フォルダー同期）は尋ねない。
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn cross_fs_copy_items(
     srcs: Vec<PathBuf>,
@@ -2548,6 +2589,7 @@ pub(crate) fn cross_fs_copy_items(
     cancellation_token: Option<&std::sync::atomic::AtomicBool>,
     conflict: &mut ConflictResolver,
     preserve_dir_timestamps: bool,
+    password_source: crate::domain::file_system::PasswordSource<'_>,
 ) -> (
     Vec<ItemOutcome>,
     Vec<crate::domain::file_system::UnfinishedItem>,
@@ -2574,6 +2616,7 @@ pub(crate) fn cross_fs_copy_items(
         cancellation_token,
         total_items: srcs.len(),
         preserve_dir_timestamps,
+        password_source,
         unfinished: std::cell::RefCell::new(Vec::new()),
     };
 

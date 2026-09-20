@@ -229,6 +229,7 @@ impl TestSetup {
             Arc::new(crate::application::job_manager::NoopShortcutResolvedNotifier),
             Arc::new(crate::application::job_manager::NoopDuplicateNameResolvedNotifier),
             Arc::new(crate::application::job_manager::NoopFolderSizeNotifier),
+            Arc::new(crate::application::archive_password::ArchivePassword::new()),
         ));
     }
 }

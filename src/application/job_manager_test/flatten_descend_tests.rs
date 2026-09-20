@@ -173,6 +173,7 @@ fn run_job_watching(
         progress,
         cancellation_token: &cancel,
         ui: &ui as &dyn JobUiDelegate,
+        archive_password: None,
         transfer_undo: std::cell::RefCell::new(None),
         transfer_report: std::cell::RefCell::new(None),
     };
@@ -789,6 +790,7 @@ fn run_job_undo(job: impl FileJob) -> crate::application::job_manager::TransferU
         progress: &|_| {},
         cancellation_token: &cancel,
         ui: &ui as &dyn JobUiDelegate,
+        archive_password: None,
         transfer_undo: std::cell::RefCell::new(None),
         transfer_report: std::cell::RefCell::new(None),
     };
