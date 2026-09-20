@@ -61,6 +61,8 @@ impl FolderSizeController {
             Self::toast_warn(state, crate::fl!("toast-folder-size-no-target"));
             return;
         }
+        // `collect_targets` が `Some` なら範囲内なので、この `else` には届かない。添字へ戻さず
+        // `get()` のままにしているのは、範囲外を `None` で畳む規則をこのファイルで 1 つにするため。
         let Some(view_id) = state
             .ui
             .pane_manager
