@@ -654,6 +654,9 @@ impl AppError {
     /// **バリアントで振り分ける判定はすべてここを通す**。素通しにすると、同じ理由でも
     /// タブ経由かアドレス欄経由かで分岐が変わる——`presence_from_app_error` がその実例で、
     /// 包んだままだと「確かに無い」が「判定不能」に化ける。
+    ///
+    /// 例外は「照会した結果」を畳む `exists_from_lookup`（#2163）。包みを作る埋め草は照会を
+    /// していないので、そこでは素性そのものが「分からない」の根拠になる。
     pub fn root_cause(&self) -> &AppError {
         match self {
             AppError::Unresolved(inner) => inner.root_cause(),

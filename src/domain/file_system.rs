@@ -718,12 +718,16 @@ pub fn is_same_filesystem(a: &dyn FileSystem, b: &dyn FileSystem) -> bool {
 /// `NoSuchFile` を各 FS がそこへ写している。それ以外の `Err`（通信断・認証切れ・権限・
 /// サーバー障害）は「分からない」なので理由ごと上げる。ここで `is_ok()` に畳むと、掃除
 /// （`is_confirmed_missing`）が瞬断の瞬間に `sftp://` 等のキーを「実体なし」に数える。
-/// 振り分けの規則は表示中フォルダーの消滅判定（`presence_from_app_error`、#1310）と同じで、
-/// 包み（[`AppError::Unresolved`]）は [`AppError::root_cause`] で剥がしてから見る。
+///
+/// 包み（[`AppError::Unresolved`]）は**剥がさない**（#2163）。[`AppError::root_cause`] で
+/// 剥がす判定（`presence_from_app_error`、#1310）と違い、ここは「照会した結果」を畳む
+/// 関数で、`Unresolved` を作る唯一の FS（`UnresolvedFileSystem`）は照会をしていない——
+/// 抱えているのは解決時に掴んだ理由で、今の実在を測っていない。剥がすと、起動時に書庫
+/// ファイルが無かったタブの埋め草が `Ok(false)`＝恒久削除の根拠に化ける。
 pub fn exists_from_lookup<T>(lookup: Result<T, AppError>) -> Result<bool, AppError> {
     match lookup {
         Ok(_) => Ok(true),
-        Err(e) if matches!(e.root_cause(), AppError::PathNotFound(_)) => Ok(false),
+        Err(AppError::PathNotFound(_)) => Ok(false),
         Err(e) => Err(e),
     }
 }
@@ -2655,14 +2659,10 @@ mod tests {
         assert!(
             !exists_from_lookup::<()>(Err(AppError::PathNotFound("sftp://h/x".into()))).unwrap()
         );
-        // 包みは剥がして見る（タブ経由で掴んだ FS の失敗は `Unresolved` で届く）。
-        assert!(
-            !exists_from_lookup::<()>(Err(AppError::Unresolved(Arc::new(AppError::PathNotFound(
-                "sftp://h/x".into()
-            )))))
-            .unwrap()
-        );
+        // 包みは剥がさない（#2163）。`Unresolved` を作る埋め草は照会をしていないので、内側が
+        // `PathNotFound` でも「確かに無い」ではない。
         let unknown = [
+            AppError::Unresolved(Arc::new(AppError::PathNotFound("sftp://h/x".into()))),
             AppError::Io(std::io::Error::new(
                 std::io::ErrorKind::ConnectionRefused,
                 "refused",

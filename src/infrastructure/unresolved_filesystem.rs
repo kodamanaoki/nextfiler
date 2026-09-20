@@ -168,23 +168,29 @@ mod tests {
     /// `try_exists` が `Ok` で包むと、タグ掃除・Undo の破棄の消費側（`matches!(…, Ok(false))`）
     /// が埋め草を「実体なし」に数える。**抱えている理由が `PathNotFound` でも同じ**——起動時に
     /// 書庫ファイルが無かったタブは、書庫が戻っても解決時の理由を抱えたままなので、それを
-    /// 今の実在の答えにしてはならない。未ログイン（`DropboxError`）側の `Err` と包みの型は
+    /// 今の実在の答えにしてはならない。[`exists_from_lookup`] に通しても `Err` のまま
+    /// （包みを剥がして `Ok(false)` に畳むと、この保証が消費側の 1 段先で失われる）。
+    /// 未ログイン（`DropboxError`）側の `Err` と包みの型は
     /// [`every_operation_reports_the_reason_it_could_not_be_resolved`] が固定している。
     #[test]
     fn try_exists_does_not_claim_the_path_is_confirmed_missing() {
+        use crate::domain::file_system::exists_from_lookup;
+
         let fs = UnresolvedFileSystem::new(AppError::PathNotFound(
             "Archive file not found: C:\\gone.zip".to_string(),
         ));
+        let path = Path::new("archive:///C:/gone.zip!/dir");
 
-        let result = fs.try_exists(Path::new("archive:///C:/gone.zip!/dir"));
-
-        assert!(
-            !matches!(result, Ok(false)),
-            "解決時の PathNotFound を今の「確かに無い」に写している: {result:?}"
-        );
+        let result = fs.try_exists(path);
         assert!(
             matches!(result, Err(AppError::Unresolved(_))),
             "解決を経ていないことが型に出ていない: {result:?}"
+        );
+
+        let folded = exists_from_lookup(fs.try_exists(path));
+        assert!(
+            matches!(folded, Err(AppError::Unresolved(_))),
+            "解決時の PathNotFound を今の「確かに無い」に畳んでいる: {folded:?}"
         );
     }
 }
