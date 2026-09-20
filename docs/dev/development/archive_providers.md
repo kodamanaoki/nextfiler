@@ -103,7 +103,8 @@ Application
 NAS の瞬断は再開されない。lzh も #2149 までは同じ例外に数えていたが、`delharc::parse_file` は
 `File::open` → `LhaDecodeReader::new(Read)` の便利関数にすぎず、`LhaDecodeReader::new` 自体は
 任意の `Read` を受け取る（`Seek` は要らない）ので、`open_lzh_with` で `ArchiveSource` に載せて
-tar と同じ形にした（開くのは `new` と同じ読み方の `begin_new`。#2161 の項）。**新しい形式で「パスから開く便利関数しか無い」と見えたら、その中身が
+tar と同じ形にした（開くのは `new` と同じ読み方の `begin_new`。#2161 の項）。
+**新しい形式で「パスから開く便利関数しか無い」と見えたら、その中身が
 `Read` を受け取るコンストラクタの薄い包みでないかを先に読むこと。** rar は
 libunrar が OS のエラーコードを `ERAR_EOPEN` / `ERAR_EREAD` に畳んで捨てるため、
 `RarArchiveProvider::classify` が `UnrarError::code` でファイル側（`EOpen` / `EClose` /
@@ -595,6 +596,19 @@ enum を持つ（#866）。目的が違うため統合していない——閲�
   が終端バイト無しの EOF を正常終端として受け入れているのと同じ読み方。分けるなら読み口の累計
   `consumed` が 0 か 1 かで分けられるが、分ける根拠が無い）。先頭が `0x00` 以外のゴミは従来どおり
   `ArchiveError`（`a_non_lzh_file_is_an_archive_error`）。
+  **「空」と言えるのは終端マーカー（または EOF）の後ろに何も無いときだけ**——`begin_new` は先頭
+  バイトが `0x00` なら後続が何バイトあっても `Ok(false)` を返すので、そのまま空と答えると
+  ゼロ埋めされたコピー途中の `.lzh`（`CopyFile` は宛先の長さを先に確保し、未書き込み領域は 0 で
+  読める）が「確かに空」＝ `exists(子)` の `Ok(false)`（タグ掃除 / Undo の「確かに無い」の根拠）に
+  なる（#2139 / #2162 で潰した「判別できないときは不在に倒す」の同型）。`open_lzh_with` は
+  ヘッダーが無かったときだけ読み口を 1 バイト探り（`ensure_nothing_follows`。`Ok(false)` の後の
+  `into_inner` は `UnsupportedDecoder(take(0))` から読み口を返すので panic しない）、何か返れば
+  `ArchiveError`（`a_zero_filled_lzh_is_not_an_empty_archive`）。`lha a` が作る空の書庫は 1 バイト
+  ちょうど、0 バイトは EOF なので正規の 2 形はこの関門を通る。**本文の途中の終端バイト以降の
+  ゴミは検出しない**（走査中の `0x00` を delharc は正常終端と読み、`end_of_walk` は「累計 >= 本文の
+  終端」しか見ない）——ゼロ埋めされたコピー途中のファイルは書き込み済みの先頭数件だけが見え、残りは
+  「確かに無い」になる。#2161 以前からの穴で、`ArchiveSource::metadata().len()`（開いたハンドル
+  自身の長さ）と「終端バイトの位置 + 1」の比較を `end_of_walk` に足せば塞げる（未起票）。
 - **エントリ境界でキャンセルを見る**: `next_file` は前のエントリの本文を読み飛ばしてから次の
   ヘッダーを読む逐次形式なので、tar と同じく走査ループ（`entries_in` / `read_entry_in`）の各エントリ
   先頭で `check_cancellation` を呼び、**ループを抜けた後**は `end_of_walk`（内部で

@@ -278,20 +278,22 @@ impl<R: Read> Read for Counted<R> {
     }
 }
 
-/// 開いた書庫の走査に要る 3 点。走査ループ（[`entries_in`] / [`read_entry_in`]）はこれを
+/// 開いた書庫の走査に要る 4 点。走査ループ（[`entries_in`] / [`read_entry_in`]）はこれを
 /// 値で受け取って読み口を消費する。
 ///
 /// `consumed` は `reader` の内側の読み口と同じものを指すハンドルであること（`open_lzh_with` が
 /// 組む。テストで `Counted` 以外の読み口を使うときは、その読み口が持つハンドルを渡す）。
 struct OpenedLzh<R: Read> {
+    /// `has_header` が偽のときは読み口を持たない `LhaDecodeReader::default()`（走査ループが
+    /// 一度も回らないので触られない）。
     reader: LhaDecodeReader<R>,
     /// 読み口の失敗の記録（`Io` と `ArchiveError` の分類に使う）。
     failure: SourceFailure,
     /// 読み口が渡した累計バイト数（本文の途中で切れた書庫の検出に使う）。
     consumed: Consumed,
     /// 先頭のヘッダーが読めたか。`false` は**空の書庫**（終端バイト `0x00` だけ、または
-    /// 0 バイト。#2161）で、`reader.header()` は delharc の空のヘッダーを指すので走査ループは
-    /// 一度も回さない。
+    /// 0 バイト。#2161）で、走査ループは一度も回さない。終端マーカーの後ろに何かある形は
+    /// `open_lzh_with` が `ArchiveError` にするので、ここまで来ない。
     has_header: bool,
 }
 
@@ -326,6 +328,15 @@ fn open_lzh<'a>(
 /// 消す＝ 0 バイトも 1 バイトも空の書庫）。エラー文字列の照合で判定しないのは、公開 API の
 /// 戻り値（`Ok(false)` = 「ヘッダーが無い」）が仕様として文書化されているのに対し、
 /// メッセージの文面は版で変わりうるため。
+///
+/// **「空」と言えるのは、終端マーカー（または EOF）の後ろに何も無いときだけ。** `begin_new` は
+/// 先頭バイトが `0x00` なら後続が何バイトあっても `Ok(false)` を返すので、そのまま空と答えると
+/// ゼロ埋めされたコピー途中の `.lzh`（`CopyFile` は宛先の長さを先に確保し、未書き込み領域は
+/// 0 で読める）が「確かに空」＝ `exists(子)` の `Ok(false)`（タグ掃除 #2138 / Undo #2140 の
+/// 「確かに無い」の根拠）になる。#2139 / #2162 で潰した「判別できないときは不在に倒す」の同型
+/// なので、ヘッダーが無かったときは読み口を 1 バイトだけ探り（[`ensure_nothing_follows`]）、
+/// 何か返れば `ArchiveError`（セルフレビュー medium）。`lha a` が作る空の書庫は 1 バイト
+/// ちょうど、0 バイトは EOF なので、正規の 2 形はこの関門を通る。
 fn open_lzh_with<'a, O: SourceOpener + 'a>(
     source: ArchiveSource<'a, O>,
 ) -> Result<OpenedLzh<Counted<ArchiveSource<'a, O>>>, AppError> {
@@ -336,12 +347,36 @@ fn open_lzh_with<'a, O: SourceOpener + 'a>(
     let has_header = reader
         .begin_new(counted)
         .map_err(|e| lzh_failure_or_io(&failure, LhaError::from(e)))?;
+    let reader = if has_header {
+        reader
+    } else {
+        // `Ok(false)` の後の復号器は `UnsupportedDecoder(rd.take(0))` なので `into_inner` は
+        // panic せずに読み口を返す（`delharc::decode.rs` の `begin_new` / `into_inner`）。
+        ensure_nothing_follows(reader.into_inner(), &failure)?;
+        LhaDecodeReader::default()
+    };
     Ok(OpenedLzh {
         reader,
         failure,
         consumed,
         has_header,
     })
+}
+
+/// 空の書庫の関門（[`open_lzh_with`] の doc）。終端マーカー（または EOF）の直後に置かれた
+/// 読み口から 1 バイト読み、返れば「ヘッダーが無いのに続きがある」として `ArchiveError`。
+/// 読み口自体の失敗は走査と同じ規則（読み口の記録を先に見る）で `Io` に分類する。
+fn ensure_nothing_follows<R: Read>(mut rest: R, failure: &SourceFailure) -> Result<(), AppError> {
+    let mut probe = [0u8; 1];
+    let n = rest
+        .read(&mut probe)
+        .map_err(|e| failure_or_io(failure, e, AppError::Io))?;
+    if n != 0 {
+        return Err(AppError::ArchiveError(
+            "archive has no header but data follows the end-of-archive marker".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// `delharc` の失敗を、**読み口の記録を先に見てから** `ArchiveError` へ落とす（#2149）。
@@ -1615,9 +1650,37 @@ mod tests {
         assert_empty_archive("0 バイト", &[]);
     }
 
+    /// **対照: 終端マーカーの後ろに何かあるファイルは「空」でなく `ArchiveError`。** ゼロ埋め
+    /// されたコピー途中の `.lzh` がこの形（先頭 `0x00` + 残り 0）で、`begin_new` は後続を見ずに
+    /// `Ok(false)` を返す。そのまま空と答えると `exists(子)` の `Ok(false)` が「確かに無い」の
+    /// 根拠になる（#2139 / #2162 の同型、セルフレビュー medium）。`ensure_nothing_follows` を
+    /// 外す変異で `Ok(vec![])` / `Ok(false)` になって落ちる。
+    #[test]
+    fn a_zero_filled_lzh_is_not_an_empty_archive() {
+        let provider = LzhArchiveProvider::default();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("copying.lzh");
+        std::fs::write(&path, [0u8; 512]).expect("write");
+
+        let err = provider
+            .list_entries(&path, None)
+            .expect_err("先頭 0x00 の後ろにデータがあるのに空の一覧として開けた");
+        assert!(
+            matches!(&err, AppError::ArchiveError(ErrorDetail::Raw(m)) if m.contains("follows")),
+            "ArchiveError 以外で戻った: {err:?}"
+        );
+        let err = provider
+            .exists(&path, Path::new("hello.txt"), None)
+            .expect_err("判別できないファイルで exists が答えた");
+        assert!(
+            matches!(err, AppError::ArchiveError(_)),
+            "ArchiveError 以外で戻った: {err:?}"
+        );
+    }
+
     /// **空の書庫でも走査の終端 `end_of_walk` は通る。** 立っているトークンは
     /// `OperationCancelled` で返る。`has_header` が偽のとき `end_of_walk` を飛ばして
-    /// `Ok(vec![])` を先に返す変異で落ちる（一覧の完了は否定側の答え）。
+    /// `Ok(vec![])` / 「見つからない」を先に返す変異で落ちる（どちらも否定側の答え）。
     #[test]
     fn an_empty_lzh_still_honours_cancellation() {
         let provider = LzhArchiveProvider::default();
@@ -1626,13 +1689,24 @@ mod tests {
         std::fs::write(&path, [0x00]).expect("write");
         let token = AtomicBool::new(true);
 
-        let err = provider
-            .list_entries(&path, Some(&token))
-            .expect_err("取り消し済みのトークンで一覧が成功した");
-        assert!(
-            matches!(err, AppError::OperationCancelled),
-            "OperationCancelled 以外で戻った: {err:?}"
-        );
+        for (label, result) in [
+            (
+                "list_entries",
+                provider.list_entries(&path, Some(&token)).map(|_| ()),
+            ),
+            (
+                "read_entry",
+                provider
+                    .read_entry(&path, Path::new("hello.txt"), Some(&token))
+                    .map(|_| ()),
+            ),
+        ] {
+            let err = result.expect_err(&format!("{label}: 取り消し済みのトークンで成功した"));
+            assert!(
+                matches!(err, AppError::OperationCancelled),
+                "{label}: OperationCancelled 以外で戻った: {err:?}"
+            );
+        }
     }
 
     /// **走査中に読み口が再開し切れなければ、`ArchiveError` ではなく `Io` として返る**。
