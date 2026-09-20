@@ -106,6 +106,17 @@ impl Registry {
         self.order.iter().map(|e| e.hwnd).collect()
     }
 
+    /// セッション終了（`WM_ENDSESSION`）で config を保存する順（#2194）。
+    ///
+    /// `save_config` は読んで重ねて書くので、**後に書いた窓が `[window]` を決める**。
+    /// 「最後に閉じた窓が次回起動の既定」（#798）に合わせ、最後にアクティブだった窓
+    /// （[`most_recent`](Self::most_recent)）を**末尾**に置く＝ [`all`](Self::all) の逆順。
+    /// `WM_ENDSESSION` はどの窓にも届き、どの窓が受けても同じ順で全窓を書くので、
+    /// OS が窓へ届ける順に既定が左右されない。
+    pub fn end_session_save_order(&self) -> Vec<isize> {
+        self.order.iter().rev().map(|e| e.hwnd).collect()
+    }
+
     pub fn len(&self) -> usize {
         self.order.len()
     }
@@ -177,6 +188,15 @@ pub fn all() -> Vec<HWND> {
     with(|r| r.all()).into_iter().map(hwnd_of).collect()
 }
 
+/// セッション終了で config を保存する順（最後にアクティブだった窓が末尾）。
+/// `main_window/lifecycle.rs` の `WM_ENDSESSION` が使う（#2194）。
+pub fn end_session_save_order() -> Vec<HWND> {
+    with(|r| r.end_session_save_order())
+        .into_iter()
+        .map(hwnd_of)
+        .collect()
+}
+
 pub fn count() -> usize {
     with(|r| r.len())
 }
@@ -241,6 +261,40 @@ mod tests {
         assert_eq!(r.alive_or_primary(1), Some(3));
         r.unregister(3);
         assert_eq!(r.alive_or_primary(1), None);
+    }
+
+    /// セッション終了の保存順は**最後にアクティブだった窓が末尾**（#2194）。`save_config` は
+    /// 後に書いた窓が `[window]` を決めるので、`all()` をそのまま返すと IPC の宛先（先頭）が
+    /// 最初に書かれ、最古の窓の配置とタブ列が次回起動の既定になる。
+    #[test]
+    fn end_session_save_order_writes_the_most_recent_window_last() {
+        let mut r = Registry::new();
+        assert!(r.end_session_save_order().is_empty(), "窓が無ければ空");
+        r.register(1);
+        r.register(2);
+        r.register(3);
+        r.touch(2);
+        assert_eq!(
+            r.all(),
+            vec![2, 3, 1],
+            "前提: 先頭が最後にアクティブだった窓"
+        );
+        assert_eq!(r.end_session_save_order(), vec![1, 3, 2]);
+        assert_eq!(
+            r.end_session_save_order().last().copied(),
+            r.most_recent(),
+            "末尾は most_recent"
+        );
+        // 閉じた窓は残らず、末尾は昇格した most_recent に追従する。
+        r.unregister(2);
+        assert_eq!(r.end_session_save_order(), vec![1, 3]);
+        assert_eq!(r.end_session_save_order().last().copied(), r.most_recent());
+        // 隠れている窓（トレイ格納中）も台帳にある限り含まれる——台帳は表示状態を持たない。
+        let mut sorted = r.end_session_save_order();
+        sorted.sort_unstable();
+        let mut all = r.all();
+        all.sort_unstable();
+        assert_eq!(sorted, all, "全窓を 1 回ずつ");
     }
 
     /// primary は最初に建った生存窓。閉じたら次に古い窓が引き継ぐ——トークン更新タイマーの
