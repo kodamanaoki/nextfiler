@@ -305,8 +305,8 @@ id からは分からず、その id を渡してくる側（タブの復元・�
 | 操作 | メソッド | 状態 | Drive REST API |
 | --- | --- | --- | --- |
 | 一覧取得 | `list_directory` | ✅ 実装済 | `GET /files?q=...` |
-| 存在確認 | `exists` / `try_exists` | ✅ 実装済 | `get_item` と同じ `GET /files/{id}?fields=id,name,...,trashed`（`try_exists` は `PathNotFound` だけ `Ok(false)`、他の失敗は `Err`、#2139）。**ごみ箱内の項目（200 + `trashed: true`）も `Ok(false)`**（#2165）——一覧の `trashed = false` と同じ境界で、Box（ごみ箱内は 404）と揃う |
-| アイテム取得 | `get_item` | ✅ 実装済 | `GET /files/{id}?fields=id,name,...,trashed`。404 と `trashed: true` を `PathNotFound` に写す（#1310 / #2165）。表示中フォルダーの消滅判定（`fs_path_presence`）はこれを見る |
+| 存在確認 | `exists` / `try_exists` | ✅ 実装済 | `get_item` と同じ `GET /files/{id}?fields=id,name,...,trashed`（`try_exists` は `PathNotFound` だけ `Ok(false)`、他の失敗は `Err`、#2139）。**ごみ箱内の項目（200 + `trashed: true`）も `Ok(false)`**（#2165）——一覧の `trashed = false` と同じ境界で、Box（ごみ箱内は 404）と揃う。表示中フォルダーの消滅判定（`fs_path_presence`）は `try_exists` を見る（#2164） |
+| アイテム取得 | `get_item` | ✅ 実装済 | `GET /files/{id}?fields=id,name,...,trashed`。404 と `trashed: true` を `PathNotFound` に写す（#1310 / #2165） |
 | ダウンロード | `open_read` | ✅ 実装済 | `GET /files/{id}?alt=media`。ネイティブ形式は本体バイトを持たないので届かない（5.3, #1868）。失敗したらショートカットとして参照先で 1 回だけ引き直す（4.4, #1869） |
 | 書き出し | `open_export` | ✅ 実装済 | `GET /files/{id}/export?mimeType=...`（5.3.1, #1874）。ネイティブ形式を docx / xlsx / pptx / png 等へ変換して持ち出す（形式は設定で選べる, #1885）。**コピーと外部への D&D／貼り付けだけが通る** |
 | アップロード | `open_write` | ✅ 実装済 | `PATCH /upload/.../files/{id}` (media / resumable) |

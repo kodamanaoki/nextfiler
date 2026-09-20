@@ -490,10 +490,11 @@ impl DirWatcherController {
     /// ローカルとの違いは 2 点だけで、判定後の振る舞い（[`Self::apply_fallback`]）も結果の受け口
     /// （[`Self::handle_existence_probed`]）も共有する:
     ///
-    /// - **判定手段**: `GetFileAttributesW` ではなく `FileSystem::get_item` の失敗を
-    ///   [`presence_from_app_error`] で振り分ける。「確かに無い」は各 FS が
-    ///   [`AppError::PathNotFound`] として表明しており、通信断・認証切れは `Unknown` ＝在る側に
-    ///   倒れるので、ネットワークが切れただけで表示中フォルダーから飛ばされることはない。
+    /// - **判定手段**: `GetFileAttributesW` ではなく `FileSystem::try_exists`（#2164。それ以前は
+    ///   `get_item` の失敗を振り分けていた）。「確かに無い」（`Ok(false)`）は各 FS が
+    ///   [`AppError::PathNotFound`] から写しており、通信断・認証切れは `Err` のまま上がって
+    ///   [`presence_from_app_error`] が `Unknown` ＝在る側に倒すので、ネットワークが切れただけで
+    ///   表示中フォルダーから飛ばされることはない。
     /// - **起こす頻度**: 周期タイマーではなく、**列挙が終わった直後に 1 回だけ**
     ///   （呼び出し元は [`DirectoryListingController::handle_list_dir_complete`]）。1 秒周期で
     ///   サービスを叩き続けないための制約であると同時に、`in_flight_listing` が下りた後に
@@ -503,14 +504,17 @@ impl DirWatcherController {
     ///
     /// - **ルート**（サービスのトップ・セクション見出し）。中身は config とデバイス列挙から決まる
     ///   もので、ファイル操作では消えない。
-    /// - **シェル名前空間**（`shell://`、ごみ箱等）。`ShellFileSystem::get_item` は
+    /// - **シェル名前空間に根ざす場所**（`shell://` のごみ箱等と、それを基底にした検索結果、
+    ///   [`is_rooted_in_shell_namespace`]）。`ShellFileSystem` の存在確認は
     ///   `SHCreateItemFromParsingName`＝**COM を初期化したスレッドでしか成功しない**呼び出しで、
-    ///   ここで起こすワーカーは初期化していない。しかも実装はパース失敗を一律
-    ///   [`AppError::PathNotFound`] へ落とすため、そのまま通すと**健在の名前空間を「消えた」と
-    ///   読んで**表示中の場所から飛ばしてしまう。
+    ///   ここで起こすワーカーは初期化していない。しかも `try_exists` を上書きしておらず既定の
+    ///   `Ok(exists())` が失敗を `false` に畳むため、そのまま通すと**健在の名前空間を「確かに
+    ///   無い」と読んで**しまう。ごみ箱基点の検索（#1586）は `search://` 自身が基底の
+    ///   `try_exists` へ委譲する（#2164）ので、基底まで見て除外する。
     ///
-    /// 残るアーカイブと検索結果は通しても無害。アーカイブは失敗を `ArchiveError` で返し、検索結果は
-    /// `search://` 自身の `get_item` が必ず成功するので、どちらも「確かに無い」にはならない。
+    /// 残るアーカイブと検索結果・タグ集約は通す。`try_exists` が測るのは書庫内のエントリ・検索の
+    /// 基底フォルダー・タグ定義の実在で（#2164）、どれも消えていれば祖先へ移ってよい場所であり、
+    /// 読めなかった失敗は `Err`（`ArchiveError` / 基底 FS の理由）のまま `Unknown` に倒れる。
     ///
     /// 確認を起こしたら `true`。ローカル表示・ルート・列挙が進行中・確認が既に走っている、の
     /// いずれかで起こさなかったときは `false`。列挙失敗の経路はこの戻り値でエラー通知を伏せるか
@@ -538,7 +542,7 @@ impl DirWatcherController {
             return false;
         }
         let current = pane.get_current_path().clone();
-        if current.is_root_location() || current.is_shell() {
+        if current.is_root_location() || is_rooted_in_shell_namespace(&current) {
             return false;
         }
         let fs = pane.get_current_fs();
@@ -1117,6 +1121,26 @@ fn nearest_existing_ancestor(
         .skip(1)
         .find(|p| exists(p))
         .map(|p| p.to_path_buf())
+}
+
+/// その場所の存在確認がシェル名前空間（`ShellFileSystem`）へ届くか（#1310 / #2164）。
+///
+/// [`DirWatcherController::begin_existence_probe`] が確認ワーカーを起こさない条件。シェル
+/// 自身（ごみ箱等）に加えて、**シェルを基底にした検索結果**も真——`search://` の `try_exists`
+/// は基底の `try_exists` へ委譲する（#2164 で消滅判定がそちらを見るようになった）ので、
+/// `is_shell()` だけで弾くと、ごみ箱基点の検索（#1586）の列挙完了で COM を初期化していない
+/// ワーカーが `SHCreateItemFromParsingName` を叩き、失敗を `false`＝「確かに無い」と読む。
+///
+/// 基底の判定は再帰にしない。検索結果を基底にした検索は `RecycleBinSearchBackend` が引き
+/// 受けず（`recycle_bin_backend_does_not_claim_a_nested_search_over_the_bin`）、ここで
+/// 見るべき入れ子は 1 段だけ。`is_recycle_bin()` を使わないのは、ごみ箱に限らず
+/// シェル名前空間全体が同じ理由（COM 初期化）で対象外だから。
+fn is_rooted_in_shell_namespace(path: &VirtualPath) -> bool {
+    match path {
+        VirtualPath::Shell(_) => true,
+        VirtualPath::Search { base, .. } => base.is_shell(),
+        _ => false,
+    }
 }
 
 /// [`nearest_existing_ancestor`] の `VirtualPath` 版 (#1310)。監視を持たない FS
@@ -2232,6 +2256,42 @@ mod tests {
         );
     }
 
+    /// 確認ワーカーを起こさないのはシェル自身と**シェルを基底にした検索結果**（#2164）。
+    /// `ShellFileSystem` は `try_exists` を上書きしておらず、COM を初期化していないワーカーでは
+    /// `SHCreateItemFromParsingName` の失敗が `Ok(false)`＝「確かに無い」に化ける。
+    /// `search://` の `try_exists` は基底へ委譲するので、`is_shell()` だけで弾く形へ戻す変異は
+    /// ごみ箱基点の検索の行で落ちる。ローカル基点の検索・書庫・クラウドは通す（消えていれば
+    /// 祖先へ移ってよい場所）。
+    #[test]
+    fn existence_probe_skips_places_rooted_in_the_shell_namespace() {
+        use crate::domain::virtual_path::SearchQuery;
+        let recycle_bin = VirtualPath::Shell("::{645FF040-5081-101B-9F08-00AA002F954E}".into());
+        assert!(recycle_bin.is_shell(), "前提: ごみ箱はシェル名前空間");
+        assert!(is_rooted_in_shell_namespace(&recycle_bin));
+
+        let search_over_bin = VirtualPath::Search {
+            base: Box::new(recycle_bin),
+            query: SearchQuery::new("report"),
+        };
+        assert!(
+            is_rooted_in_shell_namespace(&search_over_bin),
+            "ごみ箱基点の検索の存在確認は ShellFileSystem へ届く"
+        );
+
+        let search_over_local = VirtualPath::Search {
+            base: Box::new(VirtualPath::from_string("C:\\work")),
+            query: SearchQuery::new("report"),
+        };
+        assert!(!is_rooted_in_shell_namespace(&search_over_local));
+
+        let archive = VirtualPath::Archive {
+            archive_path: Box::new(VirtualPath::from_string("C:\\work\\a.zip")),
+            internal_path: PathBuf::from("sub"),
+        };
+        assert!(!is_rooted_in_shell_namespace(&archive));
+        assert!(!is_rooted_in_shell_namespace(&gd_folder3()));
+    }
+
     /// クラウドの存在確認は **UI スレッドで走らせない**（#1198 / #1206 と同じ禁じ手）。
     ///
     /// 判定も祖先探索もワーカー側で終える。**問い合わせを実行したスレッドを直接見る。**
@@ -2317,33 +2377,45 @@ mod tests {
         drop(held);
     }
 
-    /// シェル名前空間（ごみ箱等）は確かめない。
+    /// シェル名前空間（ごみ箱等）と、それを基底にした検索結果は確かめない（#2164）。
     ///
-    /// `ShellFileSystem::get_item` は `SHCreateItemFromParsingName`＝COM を初期化したスレッドで
-    /// しか成功しない呼び出しで、確認ワーカーは初期化していない。しかも実装はパース失敗を一律
-    /// `PathNotFound` へ落とすので、通すと**健在のごみ箱を「消えた」と読んで**表示中の場所から
-    /// 飛ばしてしまう。
+    /// `ShellFileSystem` の存在確認は `SHCreateItemFromParsingName`＝COM を初期化したスレッドで
+    /// しか成功しない呼び出しで、確認ワーカーは初期化していない。しかも `try_exists` を上書き
+    /// しておらず既定の `Ok(exists())` が失敗を `false` に畳むので、通すと**健在のごみ箱を
+    /// 「確かに無い」と読んで**しまう。`search://` の `try_exists` は基底へ委譲するので、
+    /// ごみ箱基点の検索（#1586）も同じ理由で入口から外す——ガードを `is_shell()` に戻す変異は
+    /// 2 つ目の場所で落ちる。
     #[test]
     fn cloud_existence_probe_is_not_started_for_shell_namespaces() {
-        let mut state = create_test_state();
-        let (fs, _rx, gate) = probing_fs(&[]);
-        let held = gate.lock().unwrap();
-        {
-            let nav = &mut state.ui.pane_manager.panes[0].active_tab_mut().navigator;
-            // ごみ箱の parsing name。
-            nav.set_current_path_for_test(VirtualPath::Shell(
-                "::{645FF040-5081-101B-9F08-00AA002F954E}".to_string(),
-            ));
-            nav.set_current_fs_for_test(fs);
-        }
+        use crate::domain::virtual_path::SearchQuery;
+        // ごみ箱の parsing name。
+        let recycle_bin =
+            VirtualPath::Shell("::{645FF040-5081-101B-9F08-00AA002F954E}".to_string());
+        let search_over_bin = VirtualPath::Search {
+            base: Box::new(recycle_bin.clone()),
+            query: SearchQuery::new("report"),
+        };
+        for place in [recycle_bin, search_over_bin] {
+            let mut state = create_test_state();
+            let (fs, _rx, gate) = probing_fs(&[]);
+            let held = gate.lock().unwrap();
+            {
+                let nav = &mut state.ui.pane_manager.panes[0].active_tab_mut().navigator;
+                nav.set_current_path_for_test(place.clone());
+                nav.set_current_fs_for_test(fs);
+            }
 
-        assert!(!DirWatcherController::begin_existence_probe(
-            &mut state,
-            HWND(std::ptr::null_mut()),
-            0
-        ));
-        assert!(!existence_probe_in_flight(&state, 0));
-        drop(held);
+            assert!(
+                !DirWatcherController::begin_existence_probe(
+                    &mut state,
+                    HWND(std::ptr::null_mut()),
+                    0
+                ),
+                "{place:?}"
+            );
+            assert!(!existence_probe_in_flight(&state, 0), "{place:?}");
+            drop(held);
+        }
     }
 
     /// 確認結果が届いたら、クラウドのペインが**実際に**祖先へ移ること（Issue #1310 の完了条件）。

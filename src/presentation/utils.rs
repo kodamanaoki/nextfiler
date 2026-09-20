@@ -441,14 +441,26 @@ pub fn presence_from_app_error(err: &crate::domain::error::AppError) -> PathPres
 
 /// `fs` にとって `path` が在るか（#1310）。[`path_presence`] のファイルシステム版。
 ///
-/// **ネットワーク往復を伴うので UI スレッドから呼ばないこと。** クラウド FS の `get_item` は
+/// 判定は [`FileSystem::try_exists`](crate::domain::file_system::FileSystem::try_exists) に
+/// 寄せる（#2164）。「確かに無い」を決める規則——`PathNotFound` だけを `Ok(false)` にし、
+/// 通信断・認証切れは `Err` で上げる——は #2139 で各 FS の `try_exists` に集約されており、
+/// `get_item` の失敗をここで振り分け直すと同じ規則の写しが 2 か所になる（Dropbox の 409
+/// `path/not_found`・FTP 550 の慣用句のような判別を足すたびに、もう片方へ効いているかを
+/// 別に数えることになる）。`Ok(false)` が `Missing`、`Err` は [`presence_from_app_error`] で
+/// 振り分ける（`Unresolved` 剥がしを含めて `Missing` は `PathNotFound` だけ）。
+///
+/// `get_item` と違い、`search://` は基底フォルダーの、`tag://{id}` はタグ定義の、書庫内は
+/// provider の `exists` の答えになる——どれも「その場所自身が必ず在る」ではなく実在を測る。
+///
+/// **ネットワーク往復を伴うので UI スレッドから呼ばないこと。** クラウド FS の `try_exists` は
 /// `block_on_async` で同期 HTTP になる（#1198 / #1206 で潰した禁じ手そのもの）。
 pub fn fs_path_presence(
     fs: &dyn crate::domain::file_system::FileSystem,
     path: &crate::domain::virtual_path::VirtualPath,
 ) -> PathPresence {
-    match fs.get_item(&path.fs_boundary_path()) {
-        Ok(_) => PathPresence::Present,
+    match fs.try_exists(&path.fs_boundary_path()) {
+        Ok(true) => PathPresence::Present,
+        Ok(false) => PathPresence::Missing,
         Err(e) => presence_from_app_error(&e),
     }
 }
@@ -604,6 +616,135 @@ mod tests {
             presence_from_app_error(&AppError::Unresolved(Arc::new(AppError::DropboxError(
                 "Dropbox is not configured or not logged in".into()
             )))),
+            PathPresence::Unknown
+        );
+    }
+
+    /// `try_exists` と `get_item` の答えを別々に差し替えられる最小の FS（#2164）。
+    /// 片方だけを見ていることを固定するために両方を持つ。
+    struct SplitFs {
+        try_exists: fn() -> Result<bool, crate::domain::error::AppError>,
+        get_item: fn() -> Result<FileItem, crate::domain::error::AppError>,
+    }
+    impl crate::domain::file_system::FileSystem for SplitFs {
+        fn list_directory(
+            &self,
+            _: &std::path::Path,
+            _: &mut dyn crate::domain::file_system::ListingSink,
+            _: Option<&std::sync::atomic::AtomicBool>,
+        ) -> Result<(), crate::domain::error::AppError> {
+            unimplemented!()
+        }
+        fn exists(&self, path: &std::path::Path) -> bool {
+            self.try_exists(path).unwrap_or(false)
+        }
+        fn try_exists(&self, _: &std::path::Path) -> Result<bool, crate::domain::error::AppError> {
+            (self.try_exists)()
+        }
+        fn list_drives(&self) -> Result<Vec<String>, crate::domain::error::AppError> {
+            Ok(vec![])
+        }
+        fn get_item(
+            &self,
+            _: &std::path::Path,
+        ) -> Result<FileItem, crate::domain::error::AppError> {
+            (self.get_item)()
+        }
+    }
+
+    fn some_item() -> Result<FileItem, crate::domain::error::AppError> {
+        Ok(FileItem::new(
+            "x".to_string(),
+            PathBuf::from("x"),
+            FileType::Directory,
+            0,
+            None,
+            0,
+        ))
+    }
+
+    /// 判定は `try_exists` の答えで、`get_item` の成否ではない（#2164）。`search://` の
+    /// `get_item` は無条件に成功し、書庫内の無いエントリは `ArchiveError` になる——`get_item`
+    /// を見る形へ戻す変異は、前者を `Present`、後者を `Unknown` にしてここで落ちる。
+    #[test]
+    fn fs_path_presence_follows_try_exists_not_get_item() {
+        use crate::domain::error::AppError;
+        let path = VirtualPath::from_string("gdrive://root/gone");
+
+        let item_ok_but_gone = SplitFs {
+            try_exists: || Ok(false),
+            get_item: some_item,
+        };
+        assert_eq!(
+            fs_path_presence(&item_ok_but_gone, &path),
+            PathPresence::Missing
+        );
+
+        let item_fails_but_present = SplitFs {
+            try_exists: || Ok(true),
+            get_item: || Err(AppError::ArchiveError("Path not found in archive".into())),
+        };
+        assert_eq!(
+            fs_path_presence(&item_fails_but_present, &path),
+            PathPresence::Present
+        );
+    }
+
+    /// `try_exists` の `Err` は「分からない」＝在る側（#2164）。`Err` を `Missing` に畳む変異と、
+    /// `exists()`（`Err` を `false` に畳む互換形）へ戻す変異の両方で落ちる。
+    #[test]
+    fn fs_path_presence_keeps_try_exists_failures_unknown() {
+        use crate::domain::error::AppError;
+        let path = VirtualPath::from_string("gdrive://root/gone");
+        let failures: [fn() -> Result<bool, AppError>; 4] = [
+            || Err(AppError::Io(std::io::Error::from_raw_os_error(59))),
+            || Err(AppError::Unauthorized),
+            || Err(AppError::DropboxError("timed out".into())),
+            || Err(AppError::ArchiveError("read failed".into())),
+        ];
+        for try_exists in failures {
+            let fs = SplitFs {
+                try_exists,
+                get_item: some_item,
+            };
+            let presence = fs_path_presence(&fs, &path);
+            assert_eq!(presence, PathPresence::Unknown, "{:?}", try_exists());
+            assert!(!presence.is_missing(), "{:?}", try_exists());
+        }
+    }
+
+    /// `try_exists` が理由ごと `Err` で返す包み（`UnresolvedFileSystem`、#2163）も
+    /// `presence_from_app_error` と同じく剥がして振り分ける（#1802）。剥がしを落とす変異は
+    /// 前半（`PathNotFound` 由来が `Unknown` に化ける）で落ちる。
+    #[test]
+    fn fs_path_presence_looks_through_the_unresolved_wrapper() {
+        use crate::domain::error::AppError;
+        use std::sync::Arc;
+        let path = VirtualPath::from_string("gdrive://root/gone");
+
+        let gone_behind_wrapper = SplitFs {
+            try_exists: || {
+                Err(AppError::Unresolved(Arc::new(AppError::PathNotFound(
+                    "gdrive://id3".into(),
+                ))))
+            },
+            get_item: some_item,
+        };
+        assert_eq!(
+            fs_path_presence(&gone_behind_wrapper, &path),
+            PathPresence::Missing
+        );
+
+        let logged_out_behind_wrapper = SplitFs {
+            try_exists: || {
+                Err(AppError::Unresolved(Arc::new(AppError::DropboxError(
+                    "Dropbox is not configured or not logged in".into(),
+                ))))
+            },
+            get_item: some_item,
+        };
+        assert_eq!(
+            fs_path_presence(&logged_out_behind_wrapper, &path),
             PathPresence::Unknown
         );
     }

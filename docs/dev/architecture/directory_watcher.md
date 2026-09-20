@@ -269,9 +269,9 @@ UI スレッド
 
 | | ローカル | 監視を持たない FS |
 | --- | --- | --- |
-| 判定手段 | `path_presence()`（`GetFileAttributesW`） | `FileSystem::get_item()` の失敗を `presence_from_app_error()` で振り分け |
+| 判定手段 | `path_presence()`（`GetFileAttributesW`） | `FileSystem::try_exists()`（#2164）。`Ok(false)` が「確かに無い」、`Err` は `presence_from_app_error()` で振り分け |
 | 起こす場所 | 1 秒周期の `WM_TIMER` | 列挙完了（`handle_list_dir_complete`）— 再列挙 (`Replace`) の成功時と、表示中パスの列挙が「確かに無い」で失敗したとき |
-| 「確かに無い」 | `ERROR_FILE_NOT_FOUND` / `ERROR_PATH_NOT_FOUND` / `ERROR_INVALID_NAME` / `ERROR_INVALID_DRIVE` | `AppError::PathNotFound`（各 FS が HTTP 404 や `NoSuchFile` から落とす。Google Drive はごみ箱内の 200 + `trashed: true` も、#2165） |
+| 「確かに無い」 | `ERROR_FILE_NOT_FOUND` / `ERROR_PATH_NOT_FOUND` / `ERROR_INVALID_NAME` / `ERROR_INVALID_DRIVE` | `try_exists` の `Ok(false)`。クラウド・接続型は `AppError::PathNotFound`（各 FS が HTTP 404 や `NoSuchFile` から落とす。Google Drive はごみ箱内の 200 + `trashed: true` も、#2165）を写したもの。書庫は provider の `exists`、`search://` は基底フォルダー、`tag://{id}` はタグ定義の不在（#2164） |
 
 起こし方は FS の種類で分けているが、**右列の引き金（列挙の失敗が「確かに無い」だったとき）自体は FS で
 ゲートしていない**。ローカル FS も `AppError::PathNotFound` を返すようになったので（#1673。それ以前は
@@ -288,6 +288,7 @@ HRESULT の比較を誤っていて `AppError::Io` ＝ `Unknown` にしか落ち
 - **列挙の成功は「フォルダーが健在」の証明にならない。** Google Drive の列挙は `'{id}' in parents` という
   クエリなので、**消えた親 ID でも 200 + 空リスト**が返る。削除済みフォルダーが「空のフォルダー」として
   居座るのが Issue #1310 の実機症状で、判定には項目自身のメタデータ取得が要る。
+- **シェル名前空間に根ざす場所は確かめない。** ごみ箱等（`shell://`）と、それを基底にした検索結果（#1586）。`ShellFileSystem` の存在確認は COM を初期化したスレッドでしか成功せず、確認ワーカーは初期化していない。`search://` の `try_exists` は基底へ委譲するので、基底まで見て入口で除外する（`is_rooted_in_shell_namespace`、#2164）。
 - **判定不能では動かさない。** 認証切れ・通信断は `PathPresence::Unknown` ＝在る側。祖先を遡る途中で
   `Unknown` に当たった場合も、そこで打ち切って何もしない（一時的な障害で階層を駆け上がらない）。
 - **祖先探索はサービスのルートで止まる。** ルート（`gdrive://root` 等）とセクション見出し（`cloud://`）は

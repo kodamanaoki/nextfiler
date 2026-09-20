@@ -502,7 +502,7 @@ impl CloudProvider for GoogleDriveProvider {
     /// ごみ箱に入った項目にも 200 を返すが、一覧（[`list_children_page`]）と名前照合
     /// （[`find_existing`](Self::find_existing)）は `trashed = false` で絞っているので、ここだけ
     /// 「在る」と答えると、一覧から消えた項目のタグが掃除されず（`try_exists`）、表示中フォルダー
-    /// の消滅判定（`get_item` → `fs_path_presence`、#1310）も「在る」に倒れる。404 と並ぶ
+    /// の消滅判定（`try_exists` → `fs_path_presence`、#1310 / #2164）も「在る」に倒れる。404 と並ぶ
     /// 2 つ目の「無い」で、Box（ごみ箱内は 404）と同じ境界に揃う。
     ///
     /// 親フォルダーがごみ箱に入った子孫も `trashed` が真で返るので、往復はこの 1 本で足りる。
