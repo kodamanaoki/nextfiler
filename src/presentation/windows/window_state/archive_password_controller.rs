@@ -104,15 +104,20 @@ impl ArchivePasswordController {
     /// 一覧は描き直さない——中身だけ暗号化した書庫はヘッダーが平文で、鍵の有無で名前は変わらない
     /// （エンコーディング #1502 が書庫ルートへ掃き出すのとは逆）。変わるのは**プレビュー**で、
     /// 同じ対象を描き直す入口が [`PreviewController::update_for_selection`] の同一性判定
-    /// （`preview_shown`）に弾かれるので、判定を落としてから呼ぶ。対象の書庫の中に居ないとき
-    /// （物理フォルダーで書庫を選んで預けた）は何も変わらないので、預かったことをトーストで返す。
+    /// （`preview_shown`）に弾かれるので、判定を落としてから呼ぶ。**描き直す相手が無いとき**
+    /// ——対象の書庫の中に居ない（物理フォルダーで書庫を選んで預けた）か、プレビューを畳んで
+    /// いる——は画面が何も変わらないので、預かったことをトーストで返す。黙って終わると
+    /// 「入ったのか」が分からず同じ操作を繰り返す。
     ///
     /// # 同じ書庫の列挙が走っていたら
     ///
     /// 開いている間に届いた同じ書庫の失敗は台帳（`ArchivePromptState`）が後続として積み、
     /// 決着後に [`DirectoryListingController::settle_explicit_prompt`] が答えのとおりに捌く。
     /// 決着の瞬間に走っていた列挙は決着済みとして控え、遅れて失敗が届いても尋ね直さない
-    /// （#1961。「覚えている鍵があるあいだは尋ねない」を明示コマンドにも通す）。
+    /// （#1961。「覚えている鍵があるあいだは尋ねない」を明示コマンドにも通す）。**中断も
+    /// 決着**で、`Declined` として引き継ぐ——遅れて届いた失敗は尋ね直さず表示だけになる。
+    /// 明示コマンドは「保護されています」を見て断ったわけではないが、閉じた直後に同じ書庫の
+    /// プロンプトが出るのは、要らないと答えた直後に尋ね直されるのと同じ体験なので揃える。
     ///
     /// [`DirectoryListingController::open_archive_password`]:
     ///     super::DirectoryListingController::open_archive_password
@@ -159,10 +164,11 @@ impl ArchivePasswordController {
         DirectoryListingController::settle_explicit_prompt(state, window, &archive, true);
 
         let pane_index = state.ui.pane_manager.active_pane_index();
-        if Self::is_inside(
+        let redraws_preview = Self::is_inside(
             state.ui.pane_manager.panes[pane_index].get_current_path(),
             &archive,
-        ) {
+        ) && PreviewController::is_active(state);
+        if redraws_preview {
             state.ui.layout_state.preview_shown = None;
             PreviewController::update_for_selection(state, pane_index);
         } else if let Some(toast) = &mut state.ui.toast_manager {
@@ -569,29 +575,96 @@ mod tests {
         );
     }
 
-    /// **その書庫の中に居るなら、預けた後にプレビューの同一性判定を落とす**（#1569 の
-    /// `preview_shown`）。落とさないと `update_for_selection` が「同じ対象」として弾き、
-    /// 鍵を入れたのにプレビューが「パスワードで保護されています」のまま残る。
+    /// **その書庫の中に居てプレビューが出ているなら、預けた後にプレビューを描き直す**
+    /// （#1569 の同一性判定 `preview_shown` を落として `update_for_selection` へ通す）。
+    /// 落とさないと「同じ対象」として弾かれ、鍵を入れたのにプレビューが「パスワードで
+    /// 保護されています」のまま残る。
+    ///
+    /// 実運用で起きるのは**出すものが変わらない**ケース（同じファイルにカーソルを置いたまま鍵を
+    /// 入れる）なので、鍵を入れる前の同一性を「いま出すべきもの」と**同じ値**にしておく。
+    /// 描き直したことは、プレビュー要求の世代（`preview_generation`）が進んだことで見る
+    /// ——同一性の値は前後で同じなので、値では区別できない。
     #[test]
-    fn entering_the_key_inside_the_archive_drops_the_preview_identity() {
+    fn entering_the_key_inside_the_archive_redraws_the_same_preview() {
         use crate::presentation::windows::window_state::layout_state::PreviewShown;
 
         let (mut state, dialogs) = state_with_dialogs();
         dialogs.push_archive_password_result(Some("hunter2".to_string()));
         let tab = state.ui.pane_manager.panes[0].add_tab(secret_rar_root());
         state.ui.pane_manager.panes[0].switch_tab(tab);
+        state.ui.layout_state.preview_visible = true;
+        // 一覧は空（モックのリストビュー）で対象なし＝「現在フォルダー」の表示。その同一性を
+        // 先に据えておくと、判定を落とさない実装では `update_for_selection` が弾いて世代が進まない。
         state.ui.layout_state.preview_shown = Some(PreviewShown::CurrentFolder {
             url: secret_rar_root().to_canonical_url(),
-            item_count: 1,
+            item_count: 0,
         });
+        let before = state.ui.layout_state.preview_generation;
 
         with_modal_pump(&mut state, |_, window| unsafe {
             ArchivePasswordController::open_entry(window, secret_rar())
         });
 
+        assert_ne!(
+            state.ui.layout_state.preview_generation, before,
+            "書庫の中で鍵を預けたのに、同じ対象のプレビューが描き直されていない"
+        );
         assert!(
-            state.ui.layout_state.preview_shown.is_none(),
-            "書庫の中で鍵を預けたのにプレビューの同一性判定が残っている"
+            state.ui.layout_state.preview_shown.is_some(),
+            "描き直した後の同一性が組み直されていない"
+        );
+    }
+
+    /// プレビューを畳んでいるときは描き直す相手が無い——同一性判定に触らず、預かったことを
+    /// トーストへ倒す（`update_for_selection` は非表示なら何もしないので、落としただけでは
+    /// 画面が何も変わらず「入ったのか」が分からない）。
+    #[test]
+    fn entering_the_key_with_the_preview_hidden_leaves_the_identity_alone() {
+        use crate::presentation::windows::window_state::layout_state::PreviewShown;
+
+        let (mut state, dialogs) = state_with_dialogs();
+        dialogs.push_archive_password_result(Some("hunter2".to_string()));
+        let tab = state.ui.pane_manager.panes[0].add_tab(secret_rar_root());
+        state.ui.pane_manager.panes[0].switch_tab(tab);
+        state.ui.layout_state.preview_visible = false;
+        let shown = PreviewShown::CurrentFolder {
+            url: secret_rar_root().to_canonical_url(),
+            item_count: 1,
+        };
+        state.ui.layout_state.preview_shown = Some(shown.clone());
+
+        with_modal_pump(&mut state, |_, window| unsafe {
+            ArchivePasswordController::open_entry(window, secret_rar())
+        });
+
+        assert_eq!(
+            state.ui.layout_state.preview_shown,
+            Some(shown),
+            "プレビューを畳んでいるのに同一性判定を落としている"
+        );
+    }
+
+    /// ネストした書庫でも、鍵を受け付けるかは**最内殻の名前**で引いた provider が決める
+    /// （`display_path()` の末尾成分）。根の拡張子で引くと、`outer.zip` の中の `inner.tar` に
+    /// 鍵の導線が出る（またはその逆）。
+    #[test]
+    fn a_nested_archive_is_judged_by_its_innermost_name() {
+        let providers = vec![rar_provider(), tar_provider()];
+        let root = PathBuf::from(r"C:\work\outer.tar");
+
+        let inner_rar = ArchiveIdentity::nested(root.clone(), vec!["inner.rar".into()]);
+        assert!(
+            ArchivePasswordController::accepts_password(&inner_rar, &providers),
+            "outer.tar の中の inner.rar は鍵を受け付ける"
+        );
+
+        let inner_tar = ArchiveIdentity::nested(
+            PathBuf::from(r"C:\work\outer.rar"),
+            vec!["inner.tar".into()],
+        );
+        assert!(
+            !ArchivePasswordController::accepts_password(&inner_tar, &providers),
+            "outer.rar の中の inner.tar は鍵を受け付けない"
         );
     }
 

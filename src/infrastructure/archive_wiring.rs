@@ -117,12 +117,16 @@ mod tests {
         );
     }
 
-    /// **鍵の導線（`accepts_password`）を申告する provider は、配線が実際に共有預かり所を
-    /// 渡している provider と過不足なく一致する**（#2177）。
+    /// **鍵の導線（`accepts_password`）を申告する形式の顔ぶれを固定する**（#2177）——
+    /// 本番の配線で `ArchivePassword` を受け取っている zip / 7z / rar の 3 つと過不足なく一致
+    /// すること。
     ///
+    /// 見ているのは**申告**であって、配線が実際に預かり所を渡したかではない（そちらは rar を
+    /// 上の `the_wiring_hands_the_rar_provider_the_shared_password_store` が実測している）。
     /// 対応形式が増えたときに `accepts_password` の上書きだけ書き忘れると、鍵を入れる導線
     /// （明示コマンド／プレビューの案内）が出し分けの根拠を失って黙って出なくなる。逆に、
-    /// 鍵を引かない形式が誤って `true` を申告すると、開けない書庫に導線だけ出る。
+    /// 鍵を引かない形式が誤って `true` を申告すると、開けない書庫に導線だけ出る。どちらも
+    /// この固定値との食い違いで赤になる。
     #[test]
     fn every_provider_that_reads_the_password_store_accepts_a_password() {
         let (providers, _factory) = archive_wiring(
