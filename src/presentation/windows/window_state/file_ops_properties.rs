@@ -1896,18 +1896,25 @@ mod tests {
     }
 
     /// `Some` 側は従来どおり——そのペインの現在 FS と選択項目（フォーカス行フォールバック）。
+    ///
+    /// ペインの FS と `services.file_system` を別物にしておく（`state_with_distinct_local_fs`）。
+    /// 同じ `Arc` だと、ローカル固定を返す退行（#1123 の形）でも通ってしまう。
     #[test]
     fn collect_targets_keeps_the_pane_fs_and_targets() {
-        let fs = Arc::new(MockFileSystem::new(vec![r"C:\dir\a.txt"]));
-        let mut state = create_test_state_with_fs(fs.clone());
+        let pane_fs = Arc::new(MockFileSystem::new(vec![r"C:\dir\a.txt"]));
+        let (mut state, local_fs, _dialogs) = state_with_distinct_local_fs(pane_fs.clone());
         focus_single_item(&mut state, file_item("a.txt", r"C:\dir\a.txt"));
 
         let (got_fs, items) =
             FilePropertiesController::collect_targets(&state, 0).expect("範囲内のペインは Some");
 
         assert!(
-            std::ptr::addr_eq(Arc::as_ptr(&got_fs), Arc::as_ptr(&fs)),
+            std::ptr::addr_eq(Arc::as_ptr(&got_fs), Arc::as_ptr(&pane_fs)),
             "ペインの現在 FS を返すこと"
+        );
+        assert!(
+            !std::ptr::addr_eq(Arc::as_ptr(&got_fs), Arc::as_ptr(&local_fs)),
+            "services.file_system（ローカル固定）を返してはならない"
         );
         assert_eq!(
             items.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(),
