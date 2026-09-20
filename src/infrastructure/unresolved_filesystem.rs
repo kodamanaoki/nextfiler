@@ -59,13 +59,27 @@ impl FileSystem for UnresolvedFileSystem {
     }
 
     /// 「在る」とは言えない。**「無い」とも言っていない**のが要点で、`exists` の偽は
-    /// 一意名の解決のように「空いているか」を尋ねる側にしか使われない。表示中フォルダーの
-    /// 消失判定は `get_item` の失敗を [`presence_from_app_error`] へ通す別経路で、そちらは
-    /// この FS の理由（未ログイン等）を「判定不能」＝在る側に倒す。
+    /// 一意名の解決のように「空いているか」を尋ねる側にしか使われない。「無い」を根拠に
+    /// 後戻りできない動作をする側は [`try_exists`](Self::try_exists) を使い、そちらは
+    /// 理由ごと `Err` で答える。表示中フォルダーの消失判定は `get_item` の失敗を
+    /// [`presence_from_app_error`] へ通す別経路で、そちらもこの FS の理由（未ログイン等）を
+    /// 「判定不能」＝在る側に倒す。
     ///
     /// [`presence_from_app_error`]: crate::presentation::utils::presence_from_app_error
     fn exists(&self, _path: &Path) -> bool {
         false
+    }
+
+    /// 分からないので理由ごと `Err`（#2163）。既定の `Ok(self.exists(path))` は `Ok(false)`＝
+    /// 「確かに無い」で、`try_exists` の契約（#2127）に反する。現状の消費側——タグ掃除は
+    /// resolver 経由で埋め草を受け取らず、Undo の破棄は `as_shell_actionable` の関門で先に
+    /// 抜ける——には届かないが、タブの `current_fs` から `try_exists` を引く消費側が増えた
+    /// 時点で、未ログインのクラウドのタブが恒久削除の根拠になるので先に塞ぐ。消費側は `Err`
+    /// を理由に関わらず「分からない」に倒す（`matches!(…, Ok(false))` / `?`）ので、抱えている
+    /// 理由が `PathNotFound`（起動時に書庫ファイル自体が無かった等）でも「確かに無い」には
+    /// ならない——解決時に掴んだ理由は今の実在を測っていない。
+    fn try_exists(&self, _path: &Path) -> Result<bool, AppError> {
+        Err(self.error())
     }
 
     fn list_drives(&self) -> Result<Vec<String>, AppError> {
@@ -115,6 +129,7 @@ mod tests {
             fs.list_directory(path, &mut Discard, None).unwrap_err(),
             fs.list_drives().unwrap_err(),
             fs.get_item(path).unwrap_err(),
+            fs.try_exists(path).unwrap_err(),
         ];
         for err in errors {
             assert!(
@@ -147,5 +162,35 @@ mod tests {
     fn it_declares_itself_unresolved() {
         assert!(dropbox_not_logged_in().unresolved_cause().is_some());
         assert!(!dropbox_not_logged_in().exists(Path::new("anything")));
+    }
+
+    /// `try_exists` は「確かに無い」（`Ok(false)`）を答えない（#2163）。`exists` の偽を既定の
+    /// `try_exists` が `Ok` で包むと、タグ掃除・Undo の破棄の消費側（`matches!(…, Ok(false))`）
+    /// が埋め草を「実体なし」に数える。**抱えている理由が `PathNotFound` でも同じ**——起動時に
+    /// 書庫ファイルが無かったタブは、書庫が戻っても解決時の理由を抱えたままなので、それを
+    /// 今の実在の答えにしてはならない。[`exists_from_lookup`] に通しても `Err` のまま
+    /// （包みを剥がして `Ok(false)` に畳むと、この保証が消費側の 1 段先で失われる）。
+    /// 未ログイン（`DropboxError`）側の `Err` と包みの型は
+    /// [`every_operation_reports_the_reason_it_could_not_be_resolved`] が固定している。
+    #[test]
+    fn try_exists_does_not_claim_the_path_is_confirmed_missing() {
+        use crate::domain::file_system::exists_from_lookup;
+
+        let fs = UnresolvedFileSystem::new(AppError::PathNotFound(
+            "Archive file not found: C:\\gone.zip".to_string(),
+        ));
+        let path = Path::new("archive:///C:/gone.zip!/dir");
+
+        let result = fs.try_exists(path);
+        assert!(
+            matches!(result, Err(AppError::Unresolved(_))),
+            "解決を経ていないことが型に出ていない: {result:?}"
+        );
+
+        let folded = exists_from_lookup(fs.try_exists(path));
+        assert!(
+            matches!(folded, Err(AppError::Unresolved(_))),
+            "解決時の PathNotFound を今の「確かに無い」に畳んでいる: {folded:?}"
+        );
     }
 }
