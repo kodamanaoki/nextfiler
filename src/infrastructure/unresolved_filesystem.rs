@@ -176,7 +176,9 @@ mod tests {
         let path = Path::new("https://www.dropbox.com/home/%E6%97%A5%E6%9C%AC%E8%AA%9E");
 
         let result = fs.try_exists(path);
-        let err = result.as_ref().expect_err("既定の Ok(false) は「確かに無い」になる");
+        let err = result
+            .as_ref()
+            .expect_err("既定の Ok(false) は「確かに無い」になる");
         assert!(
             !matches!(err.root_cause(), AppError::PathNotFound(_)),
             "未ログインが「無い」に写っている: {:?}",
