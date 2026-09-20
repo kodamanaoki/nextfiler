@@ -550,6 +550,7 @@ SharePoint / OneDrive の共有リンクは通常の URL と構造が異なる�
 | `file_name()` | 最後のパスセグメントを返す。URL 系はデコードして返す。**クエリは名前に含めない**（同上） |
 | `normalize()` | `.` / `..` を解決して正規化した新インスタンスを返す |
 | `is_in_archive()` / `is_shell()` / `is_sharepoint()` / `is_onedrive()` / `is_google_drive()` / `is_dropbox()` / `is_box()` / `is_sftp()` / `is_ftp()` / `is_webdav()` / `is_search()` | バリアント単位の種別判定（`is_smb()` は `Physical` の UNC プレフィックス判定） |
+| `is_archive_root()` | `Archive` で `internal_path` が空か `"."`＝書庫ルート（圧縮ファイル自身）。`is_in_archive()` が「書庫の中」なら、こちらはその**天井**。`parent()` が FS 境界を跨ぐ（書庫ファイルの置き場所へ抜ける）唯一の場所で、判定は `parent()` の Archive 枝と共有する（#2174） |
 | `is_cloud()` / `is_id_based()` / `service_type()` | 複数バリアントをまとめた構造的判別子 (#777)。「クラウドか」= SharePoint / OneDrive / GoogleDrive / Dropbox / Box、「ID ベースか」= GoogleDrive / Box の単一定義。いずれも全バリアント網羅 `match` で書かれており、新バリアント追加時に漏れがコンパイルエラーになる |
 | `search_base()` | `Search` の場合のみ検索起点 `base` を返す。検索結果の「場所」列 (#653) が実体パスを base 基準の相対パスへ変換するのに使う |
 | `as_physical_path()` | `Physical` の場合のみ `&PathBuf` を返す。それ以外は `None` |

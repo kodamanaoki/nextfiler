@@ -344,7 +344,7 @@ SharePoint URL として誤解釈される。これを防ぐため共有リン�
 | `Physical("drives://" 等の疑似ルート)` | `None` — `://` 入り Physical に親はない |
 | `Archive { internal: "folder/file.txt" }` | `Some(Archive { internal: "folder" })` |
 | `Archive { internal: "folder" }` | `Some(Archive { internal: "" })` — アーカイブルートへ |
-| `Archive { internal: "" }` | `Some(Physical("C:\"))` — 物理親フォルダーへ |
+| `Archive { internal: "" }` | `Some(Physical("C:\"))` — 物理親フォルダーへ（`is_archive_root()` が真＝書庫 FS の天井で、ここだけ FS 境界を跨ぐ、#2174） |
 | `Shell(...)` | `None` — ナビゲーション最上位 |
 | `SharePoint` / `OneDrive` / `Dropbox`（共有リンク） | `None` — 不透明な locator に上位階層は無い（#1796 / #1806） |
 | `SharePoint { ライブラリルート }` | `None` |

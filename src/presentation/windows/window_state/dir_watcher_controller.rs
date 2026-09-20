@@ -515,6 +515,8 @@ impl DirWatcherController {
     /// 残るアーカイブと検索結果・タグ集約は通す。`try_exists` が測るのは書庫内のエントリ・検索の
     /// 基底フォルダー・タグ定義の実在で（#2164）、どれも消えていれば祖先へ移ってよい場所であり、
     /// 読めなかった失敗は `Err`（`ArchiveError` / 基底 FS の理由）のまま `Unknown` に倒れる。
+    /// 祖先探索は書庫ルートで打ち切る（[`nearest_existing_ancestor_vpath`]、#2174）——その上は
+    /// 書庫 FS では確かめられない。
     ///
     /// 確認を起こしたら `true`。ローカル表示・ルート・列挙が進行中・確認が既に走っている、の
     /// いずれかで起こさなかったときは `false`。列挙失敗の経路はこの戻り値でエラー通知を伏せるか
@@ -589,6 +591,8 @@ impl DirWatcherController {
 
     /// 監視を持たない FS 向けの存在確認本体 (#1310)。背景スレッドで走る。
     /// `path` が確かに消えていれば遡るべき祖先を返し、健在・判定不能・祖先全滅なら `None`。
+    /// 祖先は `path` と同じ `fs` で確かめるので、探索はその `fs` の天井（書庫ルート）を越えない
+    /// （#2174）。
     fn probe_fallback_vpath(
         fs: &dyn crate::domain::file_system::FileSystem,
         path: &VirtualPath,
@@ -1158,21 +1162,38 @@ fn is_rooted_in_shell_namespace(path: &VirtualPath) -> bool {
 /// ルートより上は別の FS が持つ場所で、この FS では確かめようがない。ルート自身は config と
 /// デバイス列挙から決まるのでファイル操作では消えない。
 ///
+/// **書庫ルート（[`VirtualPath::is_archive_root`]）も天井だが、確かめずには行かない**（#2174）。
+/// `VirtualPath::parent()` が FS 境界を跨ぐのはここだけで、書庫ルートの親は書庫ファイルの
+/// 置き場所（物理フォルダー、ネストなら親書庫内のフォルダー）——`presence` の `fs` は書庫 FS
+/// なので、そのパスを渡すと provider が**書庫内の内部パス**として探して `Missing` を返し、
+/// 探索がドライブルートまで駆け上がる。一方でサービスのルートと違い、書庫ファイル自身は
+/// ファイル操作で消えるので「確かめずに行き先にする」わけにもいかない。書庫ルートは他の祖先と
+/// 同じく確かめ、`Present` ならそこへ、`Missing` ならその上は確かめようがないので `Unknown` と
+/// 同じ側に倒して `None`。provider の `exists("")` が `Ok(true)` を返す契約（#1397 / #2127）に
+/// 「到達しない」根拠を預けない。他の境界（`C:\` → `drives://`、GD ルート → `cloud://`、
+/// `tag://{id}` → `tag://`）は `is_root_location` が手前で止め、`search://` の親＝基底は
+/// `SearchFileSystem::try_exists` が基底へ委譲するので同じ `fs` から正しく届く。
+///
 /// 存在判定を引数で受けることで I/O に依存せず単体テストできる（ローカル版と同じ形）。
 fn nearest_existing_ancestor_vpath(
     path: &VirtualPath,
     presence: impl Fn(&VirtualPath) -> crate::presentation::utils::PathPresence,
 ) -> Option<VirtualPath> {
     use crate::presentation::utils::PathPresence;
-    let mut current = path.parent()?;
+    let mut current = path.clone();
     loop {
+        // この `fs` の天井。上は別の FS の管轄で `presence` では確かめられない。
+        if current.is_archive_root() {
+            return None;
+        }
+        current = current.parent()?;
         if current.is_root_location() {
             return Some(current);
         }
         match presence(&current) {
             PathPresence::Present => return Some(current),
             PathPresence::Unknown => return None,
-            PathPresence::Missing => current = current.parent()?,
+            PathPresence::Missing => {}
         }
     }
 }
@@ -2254,6 +2275,101 @@ mod tests {
             nearest_existing_ancestor_vpath(&orphan, |_| PathPresence::Missing),
             None
         );
+    }
+
+    // ---- 書庫ルート＝書庫 FS の天井 (#2174) --------------------------------------------
+
+    fn zip_path(archive: VirtualPath, internal: &str) -> VirtualPath {
+        VirtualPath::Archive {
+            archive_path: Box::new(archive),
+            internal_path: PathBuf::from(internal),
+        }
+    }
+
+    fn physical_zip(internal: &str) -> VirtualPath {
+        zip_path(
+            VirtualPath::from_physical(PathBuf::from(r"C:\d\a.zip")),
+            internal,
+        )
+    }
+
+    /// `C:\o.zip` の中の `x/in.zip` を開いた、内側の書庫のパス。
+    fn nested_zip(internal: &str) -> VirtualPath {
+        zip_path(inner_zip_as_outer_item(), internal)
+    }
+
+    /// 外側の書庫 `C:\o.zip` の中の項目 `x/in.zip`（＝内側の書庫を項目として指す外側のパス）。
+    fn inner_zip_as_outer_item() -> VirtualPath {
+        zip_path(
+            VirtualPath::from_physical(PathBuf::from(r"C:\o.zip")),
+            "x/in.zip",
+        )
+    }
+
+    /// 書庫内のサブフォルダーが消えていれば書庫ルートへ。書庫ルートは他の祖先と同じく**確かめて**
+    /// 行き先にする（サービスのルートと違い、書庫ファイル自身はファイル操作で消える）。
+    /// 書庫ルートを確かめずに `None` へ倒す変異で落ちる。
+    #[test]
+    fn ancestor_walk_stops_at_the_archive_root_when_it_is_present() {
+        assert_eq!(
+            nearest_existing_ancestor_vpath(&physical_zip("sub"), presence_of(&["sub"], &[""])),
+            Some(physical_zip(""))
+        );
+    }
+
+    /// 書庫ルートも `Missing` なら **`None`**。その上（書庫ファイルの置き場所）は別の FS の管轄で、
+    /// 書庫 FS の `presence` に物理フォルダーや親書庫内のフォルダーを渡してはいけない——provider は
+    /// それを書庫内の内部パスとして探して `Missing` を返し、探索がドライブルートへ駆け上がる。
+    ///
+    /// `presence` に渡ったパスを記録し、**書庫の外のパスが 1 件も無い**ことまで見る。
+    /// `parent()` をそのまま辿る形へ戻す変異は、物理書庫では `Some(C:\)` を返し、ネスト書庫では
+    /// 親書庫内のフォルダー `Archive{o.zip, "x"}` を内側の書庫 FS で測るので、どちらも落ちる。
+    #[test]
+    fn ancestor_walk_does_not_leave_the_archive_when_its_root_is_missing() {
+        let asked = std::cell::RefCell::new(Vec::new());
+        let record_all_missing = |p: &VirtualPath| {
+            asked.borrow_mut().push(p.clone());
+            PathPresence::Missing
+        };
+
+        // 物理書庫: sub → ルート("") まで確かめ、C:\d へは出ない。
+        assert_eq!(
+            nearest_existing_ancestor_vpath(&physical_zip("sub"), record_all_missing),
+            None
+        );
+        assert_eq!(asked.borrow().as_slice(), &[physical_zip("")]);
+
+        // ネスト書庫: 内側のルートで止まり、外側の書庫内フォルダー `x` を内側の FS で測らない。
+        asked.borrow_mut().clear();
+        assert_eq!(
+            nearest_existing_ancestor_vpath(&nested_zip("sub"), record_all_missing),
+            None
+        );
+        assert_eq!(asked.borrow().as_slice(), &[nested_zip("")]);
+
+        // 表示中の場所が書庫ルート自身なら、1 段も確かめずに `None`。
+        asked.borrow_mut().clear();
+        assert_eq!(
+            nearest_existing_ancestor_vpath(&physical_zip(""), record_all_missing),
+            None
+        );
+        assert!(
+            asked.borrow().is_empty(),
+            "書庫ルートの親は別 FS。確かめない"
+        );
+    }
+
+    /// 本体経由でも同じ（helper を迂回して `parent()` を辿る変異を本体で捕まえる。#2164 SR low の型）。
+    /// `try_exists` に渡された内部パスは `sub` と `""`（書庫ルート）だけで、書庫ファイルの
+    /// 置き場所 `C:\d` を書庫 FS に尋ねない。
+    #[test]
+    fn fallback_probe_never_asks_the_archive_fs_about_the_archive_file_location() {
+        let (fs, rx, _gate) = probing_fs(&["sub", ""]);
+        let fallback =
+            DirWatcherController::probe_fallback_vpath(fs.as_ref(), &physical_zip("sub"));
+        assert_eq!(fallback, None);
+        let asked: Vec<PathBuf> = rx.try_iter().map(|probe| probe.path).collect();
+        assert_eq!(asked, vec![PathBuf::from("sub"), PathBuf::new()]);
     }
 
     /// 確認ワーカーを起こさないのはシェル自身と**シェルを基底にした検索結果**（#2164）。

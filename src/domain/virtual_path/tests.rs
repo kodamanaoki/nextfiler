@@ -2674,6 +2674,133 @@ fn test_parent_archive_dot_internal_path() {
     );
 }
 
+/// 書庫ルートの述語は `internal_path` が空か `"."` のときだけ真（#2174）。
+/// `Physical` や書庫内のサブフォルダー、ネスト書庫の内側書庫を指す `"x/in.zip"` は偽。
+#[test]
+fn is_archive_root_is_true_only_for_the_empty_or_dot_internal_path() {
+    let outer = || Box::new(VirtualPath::Physical(PathBuf::from("C:\\o.zip")));
+
+    // 真: 書庫ルート（空 / "."）
+    assert!(
+        VirtualPath::Archive {
+            archive_path: Box::new(VirtualPath::Physical(PathBuf::from("C:\\data.zip"))),
+            internal_path: PathBuf::new(),
+        }
+        .is_archive_root()
+    );
+    assert!(
+        VirtualPath::Archive {
+            archive_path: Box::new(VirtualPath::Physical(PathBuf::from("C:\\data.zip"))),
+            internal_path: PathBuf::from("."),
+        }
+        .is_archive_root()
+    );
+    // ネスト書庫のルートも真
+    assert!(
+        VirtualPath::Archive {
+            archive_path: Box::new(VirtualPath::Archive {
+                archive_path: outer(),
+                internal_path: PathBuf::from("x/in.zip"),
+            }),
+            internal_path: PathBuf::new(),
+        }
+        .is_archive_root()
+    );
+
+    // 偽: 書庫内のサブフォルダー
+    assert!(
+        !VirtualPath::Archive {
+            archive_path: Box::new(VirtualPath::Physical(PathBuf::from("C:\\data.zip"))),
+            internal_path: PathBuf::from("sub"),
+        }
+        .is_archive_root()
+    );
+    // 偽: 内側書庫を「項目として」指す外側のパス（internal_path が空でも "." でもない）
+    assert!(
+        !VirtualPath::Archive {
+            archive_path: outer(),
+            internal_path: PathBuf::from("x/in.zip"),
+        }
+        .is_archive_root()
+    );
+    // 偽: Archive でない
+    assert!(!VirtualPath::Physical(PathBuf::from("C:\\data.zip")).is_archive_root());
+}
+
+/// `parent()` が書庫の外へ抜けるのは `is_archive_root()` が真の場所だけ（#2174）。
+/// 述語と `parent()` の Archive 枝が別々の判定を持つ変異——片方だけ `"."` を見なくなる等——で落ちる。
+#[test]
+fn parent_leaves_the_archive_exactly_where_is_archive_root_says() {
+    fn leaves_archive(p: &VirtualPath) -> bool {
+        let VirtualPath::Archive { archive_path, .. } = p else {
+            panic!("test only feeds Archive paths");
+        };
+        match p.parent() {
+            None => false,
+            Some(VirtualPath::Archive {
+                archive_path: parent_archive_path,
+                ..
+            }) => parent_archive_path != *archive_path,
+            Some(_) => true,
+        }
+    }
+
+    // 物理書庫の系列
+    let physical_archive = || Box::new(VirtualPath::Physical(PathBuf::from("C:\\data.zip")));
+    for internal in ["a/b.txt", "a", "", "."] {
+        let p = VirtualPath::Archive {
+            archive_path: physical_archive(),
+            internal_path: PathBuf::from(internal),
+        };
+        assert_eq!(
+            p.is_archive_root(),
+            leaves_archive(&p),
+            "internal_path={internal:?} で is_archive_root() と parent() の脱出判定が食い違う"
+        );
+    }
+
+    // ネスト書庫の系列
+    let nested_archive = || {
+        Box::new(VirtualPath::Archive {
+            archive_path: Box::new(VirtualPath::Physical(PathBuf::from("C:\\o.zip"))),
+            internal_path: PathBuf::from("x/in.zip"),
+        })
+    };
+    for internal in ["sub/f.txt", "sub", "", "."] {
+        let p = VirtualPath::Archive {
+            archive_path: nested_archive(),
+            internal_path: PathBuf::from(internal),
+        };
+        assert_eq!(
+            p.is_archive_root(),
+            leaves_archive(&p),
+            "ネスト書庫内 internal_path={internal:?} で is_archive_root() と parent() の脱出判定が食い違う"
+        );
+    }
+
+    // 値の固定: 書庫ルートの parent() は物理親フォルダーへ抜ける
+    assert_eq!(
+        VirtualPath::Archive {
+            archive_path: physical_archive(),
+            internal_path: PathBuf::new(),
+        }
+        .parent(),
+        Some(VirtualPath::Physical(PathBuf::from("C:\\"))),
+    );
+    // 値の固定: ネスト書庫のルートの parent() は親書庫内のフォルダーへ抜ける
+    assert_eq!(
+        VirtualPath::Archive {
+            archive_path: nested_archive(),
+            internal_path: PathBuf::new(),
+        }
+        .parent(),
+        Some(VirtualPath::Archive {
+            archive_path: Box::new(VirtualPath::Physical(PathBuf::from("C:\\o.zip"))),
+            internal_path: PathBuf::from("x"),
+        }),
+    );
+}
+
 #[test]
 fn test_parent_physical_drive_root() {
     // C:\ の parent() は None ではなく「ドライブ」セクション（drives://, #656）が返る

@@ -703,6 +703,24 @@ impl VirtualPath {
         matches!(self, Self::S3 { .. })
     }
 
+    /// 書庫ルート（圧縮ファイル自身）か。`internal_path` が文字列として空か `"."`（`./` は含まない。
+    /// `parent()` の Archive 枝が元から見ていた集合と同じ）。
+    ///
+    /// **書庫 FS の天井**である。`parent()` はここで `archive_path.parent()`＝書庫ファイルが
+    /// 置かれた場所（物理フォルダー、ネストなら親書庫内のフォルダー）へ抜け、別の FS の
+    /// 管轄に入る（#2174）。`parent()` の Archive 枝はこの述語で判定する（対）。
+    ///
+    /// `is_root_location()` とは別物: 書庫ルートは親フォルダーの中の 1 項目なので転送でき、
+    /// ファイル操作で消える（`is_root_location` は偽のまま）。
+    pub fn is_archive_root(&self) -> bool {
+        match self {
+            Self::Archive { internal_path, .. } => {
+                internal_path.as_os_str().is_empty() || internal_path.as_os_str() == "."
+            }
+            _ => false,
+        }
+    }
+
     /// 検索結果ロケーション（`search://`）かどうか
     pub fn is_search(&self) -> bool {
         matches!(self, Self::Search { .. })
