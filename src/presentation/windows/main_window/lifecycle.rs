@@ -494,10 +494,10 @@ pub unsafe fn handle(
 ///
 /// `WM_ENDSESSION` は台帳の窓それぞれに届くが、受けた窓だけを書くと既定（`[window]`）が
 /// OS の配る順で決まる。どの窓が受けても [`end_session_save_order`] の順（最後にアクティブ
-/// だった窓が末尾）で全窓を書くことで、何度走っても末尾は同じ窓になる。2 回目以降の
-/// `save_config` は内容が同じなので書き込み自体が省かれる（#1446）。プロセス単位で「保存済み」
-/// を持たないのは、Restart Manager（force なし）が `WM_ENDSESSION` を送ってもプロセスは
-/// 生き残るからで、旗を立てると次の本物のシャットダウンで保存されない。
+/// だった窓が末尾）で全窓を書くことで、何度走っても末尾は同じ窓になる（冪等）。N 窓なら
+/// 終了時に N² 回の小さな `load` + `save` が走るが、それは許容する——プロセス単位で
+/// 「保存済み」の旗を持たないのは、Restart Manager（force なし）が `WM_ENDSESSION` を送っても
+/// プロセスは生き残るからで、旗を立てると次の本物のシャットダウンで保存されない。
 ///
 /// [`end_session_save_order`]: crate::presentation::windows::window_registry::end_session_save_order
 ///

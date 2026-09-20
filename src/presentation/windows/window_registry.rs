@@ -8,6 +8,8 @@
 //!   同時に更新し、使い捨ての refresh token を持つサービス（Box）で片方が invalid_grant になる。
 //!
 //! それと **プロセスの終わり**。`PostQuitMessage` は最後の窓が壊れたときだけ呼ぶ。
+//! **セッション終了**（`WM_ENDSESSION`）は窓を壊さずプロセスごと終わるので、台帳の全窓を
+//! [`Registry::end_session_save_order`] の順で保存する（#2194）。
 //!
 //! 台帳の中身は [`Registry`]（Win32 非依存）で、順序の規約はそこに書いてある。静的な実体は
 //! このモジュールの関数からしか触らず、`WM_NCCREATE` / `WM_ACTIVATE` / `WM_DESTROY`
@@ -265,7 +267,8 @@ mod tests {
 
     /// セッション終了の保存順は**最後にアクティブだった窓が末尾**（#2194）。`save_config` は
     /// 後に書いた窓が `[window]` を決めるので、`all()` をそのまま返すと IPC の宛先（先頭）が
-    /// 最初に書かれ、最古の窓の配置とタブ列が次回起動の既定になる。
+    /// 最初に書かれ、最後にアクティブになってから最も時間が経った窓の配置とタブ列が次回起動の
+    /// 既定になる。
     #[test]
     fn end_session_save_order_writes_the_most_recent_window_last() {
         let mut r = Registry::new();
