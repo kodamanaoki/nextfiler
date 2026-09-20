@@ -1081,7 +1081,7 @@ confirm-apply-viewprops-title = 表示設定の一括適用
 confirm-apply-viewprops-message = このフォルダー以下のすべてのサブフォルダーに、現在の表示設定（表示モード・ソート・列・隠しファイル）を適用します。各サブフォルダーの個別設定は上書きされます。よろしいですか？
 # ブロックの解除の確認。選択にフォルダーが含まれるときだけ出す（#1373）
 confirm-unblock-title = ブロックの解除
-confirm-unblock-message = 選択した {$count} 件から Mark of the Web（Zone.Identifier）を取り除きます。フォルダーは配下をすべて再帰的に処理し、中のファイルとサブフォルダーもブロックが解除されます。続行しますか？
+confirm-unblock-message = 選択した {$count} 件から Mark of the Web（Zone.Identifier）を取り除きます。フォルダーは配下をすべて再帰的に処理し、中のファイルとサブフォルダーもブロックが解除されます（ジャンクションやシンボリックリンクの中には入りません）。続行しますか？
 confirm-edit-many-title = 複数のファイルを編集
 confirm-edit-many-message = { $count } 件のファイルをエディターで開きます。よろしいですか？
 confirm-user-command-many-title = 外部コマンドの繰り返し実行

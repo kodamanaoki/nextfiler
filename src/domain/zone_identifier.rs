@@ -35,7 +35,7 @@ pub enum ZoneId {
 }
 
 impl ZoneId {
-    /// 全バリアント（M3 の ftl 検査テストが走査に使う）。
+    /// 全バリアント（`roles_controller` の `every_zone_label_key_exists_in_both_catalogs` が走査に使う）。
     pub const ALL: &'static [ZoneId] = &[
         ZoneId::LocalMachine,
         ZoneId::Intranet,
@@ -79,7 +79,7 @@ impl ZoneId {
         ZoneId::Unknown
     }
 
-    /// 列のセル文言の i18n キー（M3 で ftl を足す。動的キー解決用）。
+    /// 列のセル文言の i18n キー（動的キー解決用。en/ja の ftl に実在することは上のテストが縛る）。
     pub fn label_key(self) -> &'static str {
         match self {
             ZoneId::LocalMachine => "zone-local-machine",

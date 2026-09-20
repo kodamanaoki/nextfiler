@@ -14,6 +14,11 @@
 //! - ディレクトリにも `Zone.Identifier` は付けられ、同じ `DeleteFileW` で消せる。
 //! - 非 NTFS（FAT 等）では `path:stream` の形自体が `ERROR_INVALID_NAME` になる（本機に FAT
 //!   ボリュームが無いため未実測。「無い」扱いにする）。
+//! - **Cloud Files のプレースホルダーはハイドレートしない**（OneDrive の未ハイドレート項目
+//!   `attrs=0x501620` に対して ADS の `CreateFileW`（読み）と `DeleteFileW` を行っても
+//!   `RECALL_ON_DATA_ACCESS` は立ったまま、本文はダウンロードされない）。「ゾーン」列は可視範囲
+//!   の全項目でストリームを開くので、ここが要点——OneDrive フォルダーで列を出しても可視分が
+//!   落ちてくることは無い。
 
 use crate::application::roles_updater::{RoleItem, RoleKind, RoleResolver, RoleValue};
 use crate::domain::error::AppError;
@@ -23,8 +28,8 @@ use crate::infrastructure::local_filesystem::win32_error_codes;
 use crate::infrastructure::win32_path;
 use std::path::Path;
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_INVALID_NAME, GENERIC_READ,
-    HANDLE,
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_INVALID_NAME,
+    ERROR_PATH_NOT_FOUND, GENERIC_READ, HANDLE,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, DeleteFileW, FILE_ATTRIBUTE_READONLY, FILE_FLAG_OPEN_REPARSE_POINT,
@@ -66,6 +71,10 @@ fn stream_wide(path: &Path) -> Vec<u16> {
 ///
 /// 開けなければ（無い・非 NTFS・アクセス拒否のいずれでも）`None` に倒す——列は「確かにある」
 /// ものだけを出す。ハンドルが開けた後の失敗（`ReadFile`）も同様に `None`。
+///
+/// `path` は一覧（`RoleItem.path`）由来の絶対パスをそのまま受ける。[`remove`] と違って
+/// `crud::resolved_target` を通さないのは、列挙結果のパスは既に FS 境界形の絶対パスで、
+/// 利用者が打った相対パスや `.` / `..` を含む形がここへ来ないため。
 pub fn read(path: &Path) -> Option<ZoneId> {
     let wide = stream_wide(path);
     // SAFETY: `wide` は NUL 終端 UTF-16 として呼び出し中は生存する。
@@ -93,17 +102,22 @@ pub fn read(path: &Path) -> Option<ZoneId> {
     Some(ZoneId::parse(&text))
 }
 
+/// 「消すものが無い」を表す Win32 エラー。ストリームが無い（`FILE_NOT_FOUND`）、非 NTFS で
+/// `path:stream` の形自体が受け付けられない（`INVALID_NAME`）、再帰走査の途中で親フォルダーごと
+/// 消えた（`PATH_NOT_FOUND`）のどれも、ジョブにとっては「解除するものが無かった」で同じ。
+fn is_absent(code: u32) -> bool {
+    code == ERROR_FILE_NOT_FOUND.0 || code == ERROR_INVALID_NAME.0 || code == ERROR_PATH_NOT_FOUND.0
+}
+
 /// `path` の `Zone.Identifier` ストリームを削除する。消したら `Ok(true)`、元から無ければ
-/// `Ok(false)`。読み取り専用ファイルは属性を一時的に外して再試行する（実測）。
+/// `Ok(false)`（[`is_absent`]）。読み取り専用ファイルは属性を一時的に外して再試行する（実測）。
 pub fn remove(path: &Path) -> Result<bool, AppError> {
     let stream = stream_wide(path);
     // SAFETY: `stream` は NUL 終端 UTF-16 として呼び出し中は生存する。
     match unsafe { DeleteFileW(PCWSTR(stream.as_ptr())) } {
         Ok(()) => Ok(true),
         Err(e) => match win32_error_codes::win32_code(&e) {
-            Some(code) if code == ERROR_FILE_NOT_FOUND.0 || code == ERROR_INVALID_NAME.0 => {
-                Ok(false)
-            }
+            Some(code) if is_absent(code) => Ok(false),
             Some(code) if code == ERROR_ACCESS_DENIED.0 => {
                 remove_after_clearing_readonly(path, &stream)
             }
@@ -138,9 +152,7 @@ fn remove_after_clearing_readonly(path: &Path, stream: &[u16]) -> Result<bool, A
     let delete_outcome = match unsafe { DeleteFileW(PCWSTR(stream.as_ptr())) } {
         Ok(()) => Ok(true),
         Err(e) => match win32_error_codes::win32_code(&e) {
-            Some(code) if code == ERROR_FILE_NOT_FOUND.0 || code == ERROR_INVALID_NAME.0 => {
-                Ok(false)
-            }
+            Some(code) if is_absent(code) => Ok(false),
             _ => Err(AppError::Io(e.into())),
         },
     };

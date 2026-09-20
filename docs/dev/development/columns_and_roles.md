@@ -134,7 +134,7 @@ renderer・layouter・config 永続化・ソートインジケータは**変更�
    通ってしまう。ftl 本文にキーがあることを直接見るテストを添える。
 
 2 例目はゾーン列（#1373。`RoleKind::ZoneId`・`infrastructure::zone_identifier::ZoneIdResolver`）。
-M1（本節手順 4 の汎用ゲート化）の後に足した最初の非同期解決列で、上記手順 4 が言うとおり
+本節手順 4 の汎用ゲート化（同 Issue）の後に足した最初の非同期解決列で、上記手順 4 が言うとおり
 **ゲート追随箇所への変更はゼロだった**——`ColumnDef.resolved_role: Some(RoleKind::ZoneId)` を
 書いただけで、5 か所の呼び出し側（`seed_roles_updater_for_pane` ／ストリーミング初回バッチ／
 `toggle_column` ／ `toggle_content_view_mode` ／ `set_display_ladder`）は無改修のまま追随した。

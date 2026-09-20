@@ -1302,7 +1302,14 @@ impl FileJob for UnblockJob {
         }
 
         // 1. 収集: ファイルはそれ自身、フォルダーは配下を再帰（フォルダー自身も対象）。
+        //
+        // 起点フォルダーの列挙失敗（アクセス拒否等）は**ここでジョブを止めない**。起点は複数
+        // あり、1 つが読めないからといって他の起点や、そのフォルダー自身のストリームまで
+        // 解除しない理由が無い（`ApplyViewPropsJob::walk` が起点の失敗で止まるのは起点が
+        // 1 つだから）。失敗は控えて削除フェーズへ進み、結果として返す。キャンセルだけは即座に
+        // 抜ける。
         let mut targets: Vec<PathBuf> = Vec::new();
+        let mut error = None;
         for root in &self.roots {
             if ctx
                 .cancellation_token
@@ -1314,7 +1321,13 @@ impl FileJob for UnblockJob {
                 Ok(item) if item.is_dir() => {
                     targets.push(root.clone());
                     if !item.is_reparse_point() {
-                        self.walk(root, ctx, true, &mut targets)?;
+                        match self.walk(root, ctx, true, &mut targets) {
+                            Ok(()) => {}
+                            Err(AppError::OperationCancelled) => {
+                                return Err(AppError::OperationCancelled);
+                            }
+                            Err(e) => error = Some(e),
+                        }
                     }
                 }
                 // `get_item` が `Err` のとき／ファイルのときは、そのパスだけを対象にする。
@@ -1323,9 +1336,8 @@ impl FileJob for UnblockJob {
             }
         }
 
-        // 2. 削除: 中断せず最後まで続け、最後に見たエラーを返す。
+        // 2. 削除: 中断せず最後まで続け、最後に見たエラー（収集フェーズのものも含む）を返す。
         let total = targets.len();
-        let mut error = None;
         for (i, path) in targets.iter().enumerate() {
             if ctx
                 .cancellation_token

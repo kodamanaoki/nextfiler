@@ -1782,7 +1782,7 @@ mod zone_identifier_tests {
     use super::*;
 
     /// `WritableFileSystem::remove_zone_identifier` を呼ぶと `CallLog::RemoveZoneIdentifier` に
-    /// 積まれること（#1373）。ジョブ配線（M4/M5）より前に、モック単体で呼び出しの記録経路を
+    /// 積まれること（#1373）。`UnblockJob` のテストはこの記録経路の上に立つので、モック単体で先に
     /// 固定しておく。
     #[test]
     fn remove_zone_identifier_is_recorded_in_call_log() {

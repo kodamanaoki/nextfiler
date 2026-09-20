@@ -681,6 +681,48 @@ fn unblock_continues_after_a_failure_and_reports_it() {
     assert_eq!(removed.load(std::sync::atomic::Ordering::Relaxed), 0);
 }
 
+/// 起点フォルダーの 1 つが列挙できなくても（アクセス拒否等）、そのフォルダー自身と**他の起点**の
+/// 解除は行い、失敗は完了通知に載せる。起点が複数ある本ジョブで `ApplyViewPropsJob` と同じ
+/// 「起点の失敗＝ジョブ失敗」にすると、10 件のファイルと読めないフォルダー 1 つを選んだ利用者は
+/// 1 件も解除されずにエラーだけ見ることになる（セルフレビュー指摘）。
+#[test]
+fn unblock_keeps_going_when_a_root_folder_cannot_be_listed() {
+    let fs = Arc::new(MockFileSystem::new(vec![]).zone_identifier_removal());
+    let notifier = Arc::new(CapturingFileOperationNotifier::new());
+    let service = JobManager::new(notifier.clone());
+
+    let bad = PathBuf::from("C:\\r\\bad");
+    let a = PathBuf::from("C:\\r\\a.txt");
+    fs.mark_as_dir(bad.clone());
+    fs.set_error(bad.clone(), "access denied".to_string());
+    let removed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    service.request_unblock_items(vec![bad.clone(), a.clone()], fs.clone(), removed.clone());
+
+    notifier.wait_for_completion(file_op::UNBLOCK_ITEMS);
+
+    let targets: Vec<PathBuf> = fs
+        .get_calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            CallLog::RemoveZoneIdentifier(p) => Some(p),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        targets,
+        vec![bad, a],
+        "読めないフォルダー自身と、他の起点のファイルは解除されること"
+    );
+    assert_eq!(removed.load(std::sync::atomic::Ordering::Relaxed), 2);
+
+    let completions = notifier.completions.lock().unwrap();
+    assert_eq!(completions.len(), 1);
+    assert!(
+        completions[0].1.is_err(),
+        "列挙の失敗は黙らず完了通知に載せること"
+    );
+}
+
 /// 空の `roots` はジョブを起こさない。
 #[test]
 fn unblock_with_no_roots_submits_nothing() {

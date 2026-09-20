@@ -1091,7 +1091,7 @@ confirm-apply-viewprops-title = Apply view settings to subtree
 confirm-apply-viewprops-message = Apply the current view settings (view mode, sorting, columns, hidden files) to every subfolder below this folder? Each subfolder's individual settings will be overwritten.
 # Unblock confirmation, shown only when the selection contains folders (#1373)
 confirm-unblock-title = Unblock
-confirm-unblock-message = Remove the Mark of the Web (Zone.Identifier) from {$count} selected item(s)? Folders are processed recursively: every file and subfolder inside them will be unblocked too.
+confirm-unblock-message = Remove the Mark of the Web (Zone.Identifier) from {$count} selected item(s)? Folders are processed recursively: every file and subfolder inside them will be unblocked too (junctions and symbolic links are not followed).
 confirm-edit-many-title = Edit multiple files
 confirm-edit-many-message = Open { $count } files in the editor?
 confirm-user-command-many-title = Run the command repeatedly
