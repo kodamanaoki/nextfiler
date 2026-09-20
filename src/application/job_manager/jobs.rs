@@ -1232,14 +1232,19 @@ pub struct UnblockJob {
 impl UnblockJob {
     /// `dir` 配下を深さ優先で走査し、対象パスを `targets` へ積む（`ApplyViewPropsJob::walk`
     /// と同じ形）。フォルダー自身も対象に入れるが、reparse point のフォルダーには降りない
-    /// （junction cycle 回避）。起点自身の列挙エラーは呼び出し元へ伝播し、配下のエラー
-    /// （アクセス拒否等）はスキップして走査を続ける。
+    /// （junction cycle 回避）。
+    ///
+    /// **列挙の失敗（アクセス拒否等）は起点でも配下でも `error` に控えて走査を続ける**。
+    /// `ApplyViewPropsJob::walk` のように配下の失敗を黙って飛ばすと、その枝の子孫は 1 件も
+    /// `targets` に入らないままジョブが成功し、完了側が「解除しました」の成功トーストを出す
+    /// ——利用者はその枝の `Zone.Identifier` が残ったことを知れない（PR#2180 レビュー P1）。
+    /// 戻り値が `Err` になるのはキャンセルだけ。
     fn walk(
         &self,
         dir: &std::path::Path,
         ctx: &JobContext,
-        is_root: bool,
         targets: &mut Vec<PathBuf>,
+        error: &mut Option<AppError>,
     ) -> Result<(), AppError> {
         if ctx
             .cancellation_token
@@ -1254,10 +1259,11 @@ impl UnblockJob {
         {
             Ok(()) => {}
             Err(AppError::OperationCancelled) => return Err(AppError::OperationCancelled),
-            // 起点自身が読めない場合はジョブ失敗として伝播（0 件と区別）。
-            Err(e) if is_root => return Err(e),
-            // 配下の列挙エラーはスキップして続行する。
-            Err(_) => return Ok(()),
+            // 読めなかった枝は控えて続行する（結果は失敗になる）。
+            Err(e) => {
+                *error = Some(e);
+                return Ok(());
+            }
         }
         for item in sink.items {
             if item.file_type == crate::domain::file_system::FileType::ParentDir {
@@ -1277,7 +1283,7 @@ impl UnblockJob {
             });
             // reparse point（directory junction / symlink / volume mount point）は再帰しない。
             if item.is_dir() && !item.is_reparse_point() {
-                self.walk(&item.path, ctx, false, targets)?;
+                self.walk(&item.path, ctx, targets, error)?;
             }
         }
         Ok(())
@@ -1303,11 +1309,11 @@ impl FileJob for UnblockJob {
 
         // 1. 収集: ファイルはそれ自身、フォルダーは配下を再帰（フォルダー自身も対象）。
         //
-        // 起点フォルダーの列挙失敗（アクセス拒否等）は**ここでジョブを止めない**。起点は複数
-        // あり、1 つが読めないからといって他の起点や、そのフォルダー自身のストリームまで
+        // 列挙失敗（アクセス拒否等）は起点でも配下でも**ここでジョブを止めず、黙りもしない**。
+        // 起点は複数あり、1 つが読めないからといって他の起点や、そのフォルダー自身のストリームまで
         // 解除しない理由が無い（`ApplyViewPropsJob::walk` が起点の失敗で止まるのは起点が
-        // 1 つだから）。失敗は控えて削除フェーズへ進み、結果として返す。キャンセルだけは即座に
-        // 抜ける。
+        // 1 つだから）。失敗は `error` に控えて削除フェーズへ進み、結果として返す（成功トーストを
+        // 出さない）。キャンセルだけは即座に抜ける。
         let mut targets: Vec<PathBuf> = Vec::new();
         let mut error = None;
         for root in &self.roots {
@@ -1321,13 +1327,7 @@ impl FileJob for UnblockJob {
                 Ok(item) if item.is_dir() => {
                     targets.push(root.clone());
                     if !item.is_reparse_point() {
-                        match self.walk(root, ctx, true, &mut targets) {
-                            Ok(()) => {}
-                            Err(AppError::OperationCancelled) => {
-                                return Err(AppError::OperationCancelled);
-                            }
-                            Err(e) => error = Some(e),
-                        }
+                        self.walk(root, ctx, &mut targets, &mut error)?;
                     }
                 }
                 // `get_item` が `Err` のとき／ファイルのときは、そのパスだけを対象にする。

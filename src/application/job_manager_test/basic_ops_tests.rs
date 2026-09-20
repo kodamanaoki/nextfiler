@@ -723,6 +723,62 @@ fn unblock_keeps_going_when_a_root_folder_cannot_be_listed() {
     );
 }
 
+/// **配下**のフォルダーが列挙できないときも、黙って成功にしない（PR#2180 レビュー P1）。
+/// 読めなかった枝の子孫は 1 件も対象に入らないので、`Ok` で終えると完了側が「解除しました」の
+/// 成功トーストを出し、利用者はその枝の `Zone.Identifier` が残ったことを知れない。
+/// 他の枝（`a.txt`）と読めないフォルダー自身は解除しつつ、完了通知は `Err` にする。
+#[test]
+fn unblock_reports_failure_when_a_subfolder_cannot_be_listed() {
+    use crate::domain::file_system::{FileItem, FileType};
+    let fs = Arc::new(MockFileSystem::new(vec![]).zone_identifier_removal());
+    let notifier = Arc::new(CapturingFileOperationNotifier::new());
+    let service = JobManager::new(notifier.clone());
+
+    let root = PathBuf::from("C:\\r");
+    let bad = PathBuf::from("C:\\r\\bad");
+    let a = PathBuf::from("C:\\r\\a.txt");
+    fs.mark_as_dir(root.clone());
+    fs.set_directory_listing(
+        root.clone(),
+        vec![
+            FileItem::new(
+                "bad".to_string(),
+                bad.clone(),
+                FileType::Directory,
+                0,
+                None,
+                0,
+            ),
+            FileItem::new("a.txt".to_string(), a.clone(), FileType::File, 0, None, 0),
+        ],
+    );
+    // `bad` は一覧に登録せず、`exists` にも無いので `list_directory` が `PathNotFound` を返す。
+    let removed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    service.request_unblock_items(vec![root.clone()], fs.clone(), removed.clone());
+
+    notifier.wait_for_completion(file_op::UNBLOCK_ITEMS);
+
+    let targets: Vec<PathBuf> = fs
+        .get_calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            CallLog::RemoveZoneIdentifier(p) => Some(p),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        targets,
+        vec![root, bad, a],
+        "読めない枝以外は解除されること"
+    );
+    let completions = notifier.completions.lock().unwrap();
+    assert_eq!(completions.len(), 1);
+    assert!(
+        completions[0].1.is_err(),
+        "配下の列挙失敗を成功扱いにしてはならない"
+    );
+}
+
 /// 空の `roots` はジョブを起こさない。
 #[test]
 fn unblock_with_no_roots_submits_nothing() {
