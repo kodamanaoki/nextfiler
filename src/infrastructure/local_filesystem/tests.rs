@@ -2749,8 +2749,8 @@ fn get_item_cannot_read_a_drive_root() {
     );
     // ただし **`PathNotFound` は名乗らない**（#1673）。ルートは `ERROR_FILE_NOT_FOUND` で
     // 失敗するが実在しており、`PathNotFound` は上位で「確かに無い」＝表示中のフォルダーから
-    // 離れてよい、と読まれる（`presence_from_app_error`。祖先を遡る `fs_path_presence` は
-    // この `get_item` を叩くので、ドライブルートまで遡れば必ずここへ来る）。コードだけで
+    // 離れてよい、と読まれる（`presence_from_app_error`。表示中パスの列挙失敗を
+    // `directory_listing_controller` がこれで振り分ける）。コードだけで
     // 分類するとそこが「消えた」側へ倒れる。
     assert!(
         !matches!(res, Err(crate::domain::error::AppError::PathNotFound(_))),

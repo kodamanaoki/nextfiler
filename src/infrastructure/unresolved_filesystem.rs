@@ -61,9 +61,9 @@ impl FileSystem for UnresolvedFileSystem {
     /// 「在る」とは言えない。**「無い」とも言っていない**のが要点で、`exists` の偽は
     /// 一意名の解決のように「空いているか」を尋ねる側にしか使われない。「無い」を根拠に
     /// 後戻りできない動作をする側は [`try_exists`](Self::try_exists) を使い、そちらは
-    /// 理由ごと `Err` で答える。表示中フォルダーの消失判定は `get_item` の失敗を
-    /// [`presence_from_app_error`] へ通す別経路で、そちらもこの FS の理由（未ログイン等）を
-    /// 「判定不能」＝在る側に倒す。
+    /// 理由ごと `Err` で答える。表示中フォルダーの消滅判定（`fs_path_presence`、#2164）も
+    /// [`try_exists`](Self::try_exists) を見て、その `Err` を [`presence_from_app_error`] で
+    /// 振り分ける——この FS の理由（未ログイン等）は「判定不能」＝在る側に倒れる。
     ///
     /// [`presence_from_app_error`]: crate::presentation::utils::presence_from_app_error
     fn exists(&self, _path: &Path) -> bool {
