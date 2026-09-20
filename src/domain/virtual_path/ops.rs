@@ -114,11 +114,11 @@ impl VirtualPathOps for VirtualPath {
                 archive_path,
                 internal_path,
             } => {
-                let internal_str = internal_path.to_string_lossy();
-                if internal_str.is_empty() || internal_str == "." {
+                if self.is_archive_root() {
                     // ルート（圧縮ファイル自体）の親は、圧縮ファイルが置かれている場所。
                     // archive_path が Physical ならそのディレクトリ、Archive（ネスト）なら
                     // 親アーカイブ内のディレクトリへ再帰的に遡る。
+                    // 判定は `is_archive_root()` と共有する（#2174）。
                     archive_path.parent()
                 } else {
                     // 圧縮ファイル内の親へ移動
