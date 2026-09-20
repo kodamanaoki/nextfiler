@@ -326,6 +326,10 @@ unsafe extern "system" fn wnd_proc(
                     // エクスプローラーが（再）起動した。シェル側のアイコンは消えているので
                     // 出し直す。基準は「出ていたか」でなく「望まれているか」——サインイン直後に
                     // `NIM_ADD` が失敗した状態（タスクバーがまだ無い）もここで回復する。
+                    // 先に消しておくのは、シェル側に同じ id が残っている状況（再起動でなく
+                    // この通知だけが届いた場合）で `NIM_ADD` が「既にある」で失敗し、出ているのに
+                    // 格納が無効へ倒れるのを避けるため（無ければ失敗するだけで害は無い）。
+                    let _ = Shell_NotifyIconW(NIM_DELETE, &notify_data(hwnd));
                     state.tray_added = add_icon_to_shell(hwnd);
                     if !state.tray_added {
                         log::warn!("tray icon could not be restored after TaskbarCreated");
