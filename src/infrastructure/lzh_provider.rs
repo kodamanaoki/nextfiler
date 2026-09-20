@@ -278,7 +278,7 @@ impl<R: Read> Read for Counted<R> {
     }
 }
 
-/// 開いた書庫の走査に要る 4 点。走査ループ（[`entries_in`] / [`read_entry_in`]）はこれを
+/// 開いた書庫の走査に要る 4 点。走査ループ（[`entries_in`] / [`exists_in`] / [`read_entry_in`]）はこれを
 /// 値で受け取って読み口を消費する。
 ///
 /// `consumed` は `reader` の内側の読み口と同じものを指すハンドルであること（`open_lzh_with` が
@@ -429,7 +429,9 @@ fn body_end_of<R: Read>(reader: &LhaDecodeReader<R>, consumed: &Consumed) -> u64
 ///    正常終端なら累計は「本文の終端」（終端バイト無しの EOF）か「本文の終端 + 1」（終端バイト
 ///    `0x00`）なので、届いていなければ切断。追加 I/O は無い。
 ///
-/// 見つかった側（`Ok(true)`）は通さない——次のヘッダーが読めたことが前の本文が揃っていた証拠。
+/// 見つかった側（`exists_in` の `Ok(true)`・`read_entry_in` の本文読み）は通さない——一致した
+/// ヘッダーが読めたことが前の本文が揃っていた証拠（#2160。切れた書庫でも切断より前のエントリの
+/// `exists` は `Ok(true)`）。
 /// **検出できない限界**: 本文の終端ちょうどで切れた（終端バイトだけ欠けた）書庫は、終端マーカーを
 /// 書かない正常な書庫と区別できない（`delharc` も EOF を終端と読む）。
 fn end_of_walk(
@@ -506,7 +508,7 @@ fn entries_in<R: Read>(
 }
 
 // この provider の読み口は `ArchiveSource`（`open_lzh`）。`cancel` は読み口の再開待ちと、
-// 走査のエントリ境界（`entries_in` / `read_entry_in`）で見る（#2149）。
+// 走査のエントリ境界（`entries_in` / `exists_in` / `read_entry_in`）で見る（#2149）。
 impl ArchiveProvider for LzhArchiveProvider {
     fn supported_extensions(&self) -> &[&str] {
         &["lzh", "lha"]
@@ -602,19 +604,14 @@ impl ArchiveProvider for LzhArchiveProvider {
         entry_path: &Path,
         cancel: Option<&AtomicBool>,
     ) -> Result<bool, AppError> {
-        let path_str = normalize_path(&entry_path.to_string_lossy().replace('\\', "/"));
-        if path_str.is_empty() {
+        // ルートは書庫を開かずに「在る」と答える（`ArchiveProvider::exists` の契約。tar / zip と
+        // 同じ順序）。開いてから答えると、読み口の失敗が `Err` になり `archive.lzh!/` の解決で
+        // 一覧に辿り着けない——理由の分類は列挙の仕事。
+        if normalize_path(&entry_path.to_string_lossy().replace('\\', "/")).is_empty() {
             return Ok(true);
         }
-
-        let entries = list_all_entries(archive_path, &self.decoder_for(archive_path), cancel)?;
-
-        if entries.iter().any(|e| e.path == path_str) {
-            return Ok(true);
-        }
-
-        let dir_prefix = format!("{}/", path_str);
-        Ok(entries.iter().any(|e| e.path.starts_with(&dir_prefix)))
+        let opened = open_lzh(archive_path, cancel)?;
+        exists_in(opened, entry_path, &self.decoder_for(archive_path), cancel)
     }
 
     fn read_entry(
@@ -665,7 +662,7 @@ fn read_entry_limited(
     read_entry_in(opened, entry_path, limit, decoder, cancel)
 }
 
-/// 書庫を開いて全エントリを列挙する。`list_entries` / `list_directory` / `exists` の実体。
+/// 書庫を開いて全エントリを列挙する。`list_entries` / `list_directory` の実体。
 fn list_all_entries(
     archive_path: &Path,
     decoder: &CodePageDecoder,
@@ -673,6 +670,58 @@ fn list_all_entries(
 ) -> Result<Vec<ArchiveEntry>, AppError> {
     let opened = open_lzh(archive_path, cancel)?;
     entries_in(opened, decoder, cancel)
+}
+
+/// `exists` の走査側（tar の `exists_in` と同形、#2160）。**一致した時点で `Ok(true)` を返し、
+/// 末尾まで読まない。** `next_file` は前の本文を読み飛ばすので、全列挙してから探すと 1 件目で
+/// 一致しても書庫全体を読む（NAS 上の大きな lzh でタブ復元・タグ掃除・Undo の存在確認が
+/// 一覧と同じコストになっていた）。
+///
+/// 一致は「ファイル一致」または「ディレクトリ接頭辞一致」。暗黙ディレクトリ（`subdir/inner.txt`
+/// だけがあって `subdir` エントリが無い）も `starts_with("subdir/")` で走査中に決まるので、
+/// 全列挙は要らない。`target` は空でないこと（ルートは呼び出し元が書庫を開く前に答える）。
+///
+/// 見つかった側は [`end_of_walk`] を**通さない**（一致したヘッダーが読めたことが、その前の本文が
+/// 揃っていた証拠。一致したエントリ自身の本文が切れていても「在る」——`read_entry` が同じ
+/// エントリを読んで初めて `ArchiveError`）。見つからない側は `entries_in` / `read_entry_in` と
+/// 同じく否定側の答えなので、`Ok(false)` の直前で `end_of_walk`（取り消しと切断）を通す。
+fn exists_in<R: Read>(
+    opened: OpenedLzh<R>,
+    entry_path: &Path,
+    decoder: &CodePageDecoder,
+    cancel: Option<&AtomicBool>,
+) -> Result<bool, AppError> {
+    let OpenedLzh {
+        mut reader,
+        failure,
+        consumed,
+        mut has_header,
+    } = opened;
+    let failure = &failure;
+    let target = normalize_path(&entry_path.to_string_lossy().replace('\\', "/"));
+    let dir_prefix = format!("{}/", target);
+    // ループ先頭で毎回控え、`Ok(false)` で抜けた後に読む（最後のヘッダーの本文の終端）。
+    // ヘッダーが 1 件も無い空の書庫（#2161）は本文も無いので 0 のまま。
+    let mut body_end = 0;
+
+    while has_header {
+        check_cancellation(cancel)?;
+        body_end = body_end_of(&reader, &consumed);
+        let path_str = normalize_path(&decode_lzh_path(reader.header(), decoder));
+
+        if path_str == target || path_str.starts_with(&dir_prefix) {
+            return Ok(true);
+        }
+
+        has_header = reader
+            .next_file()
+            .map_err(|e| lzh_failure_or_io(failure, LhaError::from(e)))?;
+    }
+    // 「無い」は否定側の答え（タグ掃除 #2138 / Undo #2140 の「確かに無い」の根拠）——
+    // 取り消しと切断を先に見る。
+    end_of_walk(&consumed, body_end, cancel)?;
+
+    Ok(false)
 }
 
 /// [`read_entry_limited`] の走査側。目的のエントリまで前の本文を読み飛ばすので、
@@ -1717,12 +1766,15 @@ mod tests {
     #[test]
     fn a_source_failure_while_walking_is_reported_as_io() {
         let (_content, bytes) = big_lzh();
-        let walks: [(&str, ScriptedWalk); 3] = [
+        let walks: [(&str, ScriptedWalk); 4] = [
             // 本文の読み飛ばし（`next_file` の `discard_to_end`）で落ちる。
             ("list_entries", |o| {
                 entries_in(o, &cp932(), None).map(|v| v.len())
             }),
             // 見つからない名前で末尾まで走らせる——同じく読み飛ばしで落ちる。
+            ("exists", |o| {
+                exists_in(o, Path::new("missing.bin"), &cp932(), None).map(usize::from)
+            }),
             ("read_entry(走査)", |o| {
                 read_entry_in(o, Path::new("missing.bin"), u64::MAX, &cp932(), None)
                     .map(|v| v.len())
@@ -1898,6 +1950,44 @@ mod tests {
         }
     }
 
+    /// **切断より前に在るエントリの `exists` は `Ok(true)`**（#2160）。見つかった側は `end_of_walk`
+    /// を通らない——一致したヘッダーが読めたことが前の本文が揃っていた証拠で、一致したエントリ
+    /// 自身の本文が切れていても「在る」（`read_entry` が同じエントリを読んで初めて `ArchiveError`）。
+    /// 全列挙してから探す旧形（`list_all_entries` → `any`）や、一致側にも `end_of_walk` を通す
+    /// 変異では `Err(truncated)` になって落ちる。上のテストの `exists(切断以降)` → `Err` と対。
+    #[test]
+    fn exists_of_an_entry_before_the_cut_is_true() {
+        let provider = LzhArchiveProvider::default();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let whole = two_entry_lzh();
+        let cuts: [(&str, usize, &[&str]); 2] = [
+            // 1 件目の本文の途中: a.bin のヘッダーは読めている（本文は切れている）。
+            (
+                "1 件目の本文",
+                TWO_ENTRY_HEADER + TWO_ENTRY_BODY / 2,
+                &["a.bin"],
+            ),
+            // 2 件目の本文の途中: a.bin は本文も揃い、b.bin はヘッダーだけ読める。
+            (
+                "2 件目の本文",
+                TWO_ENTRY_STRIDE + TWO_ENTRY_HEADER + TWO_ENTRY_BODY / 2,
+                &["a.bin", "b.bin"],
+            ),
+        ];
+        for (label, cut, before) in cuts {
+            let path = dir.path().join(format!("cut{cut}.lzh"));
+            std::fs::write(&path, &whole[..cut]).expect("write");
+            for name in before {
+                let found = provider
+                    .exists(&path, Path::new(name), None)
+                    .unwrap_or_else(|e| {
+                        panic!("{label}で切った書庫の exists({name}) が Err で戻った: {e:?}")
+                    });
+                assert!(found, "{label}で切った書庫の {name} が見つからない");
+            }
+        }
+    }
+
     /// 対照: **本文の終端ちょうどで切れた（終端バイト `0x00` だけ欠けた）書庫は正常として通る。**
     /// 終端マーカーを書かない正常な書庫と区別できないので検出しない（docs の「検出できない
     /// 限界」）。同時に判定の off-by-one（`<=` にする変異）を止める——それは終端バイトの無い
@@ -2060,9 +2150,13 @@ mod tests {
     /// 読まない。境界のチェックを消す変異では `Ok` で末尾まで読んで落ちる。
     #[test]
     fn walking_stops_at_the_entry_boundary_when_cancelled() {
-        let walks: [(&str, CancelWalk); 2] = [
+        let walks: [(&str, CancelWalk); 3] = [
             ("list_entries", |o, c| {
                 entries_in(o, &cp932(), c).map(|v| v.len())
+            }),
+            // 一致するのは境界より後ろ（e7）——止まらなければ `Ok(true)` で返る。
+            ("exists", |o, c| {
+                exists_in(o, Path::new("e7.bin"), &cp932(), c).map(usize::from)
             }),
             ("read_entry", |o, c| {
                 read_entry_in(o, Path::new("e7.bin"), u64::MAX, &cp932(), c).map(|v| v.len())
@@ -2087,16 +2181,20 @@ mod tests {
 
     /// 最終エントリの本文を読み飛ばしている間に立ったトークンも `OperationCancelled` になる。
     /// その後の `next_file` は `Ok(false)` を返してループ本体の check を通らないので、
-    /// 走査後の check を消す変異では `Ok`（`read_entry` は "Entry not found"）で落ちる。
+    /// 走査後の check を消す変異では `Ok`（`exists` は `Ok(false)`＝「確かに無い」、`read_entry` は
+    /// "Entry not found"）で落ちる。
     #[test]
     fn a_cancel_during_the_last_body_is_still_reported() {
         // e7 のヘッダーを読み切った直後の read（＝e7 の本文の読み飛ばし）でトークンが立つ。
         let in_last_body = 7 * STRIPE + STRIPE_HEADER + 1;
-        let walks: [(&str, CancelWalk); 2] = [
+        let walks: [(&str, CancelWalk); 3] = [
             ("list_entries", |o, c| {
                 entries_in(o, &cp932(), c).map(|v| v.len())
             }),
             // 見つからない名前で末尾まで走らせる。
+            ("exists", |o, c| {
+                exists_in(o, Path::new("missing.bin"), &cp932(), c).map(usize::from)
+            }),
             ("read_entry", |o, c| {
                 read_entry_in(o, Path::new("missing.bin"), u64::MAX, &cp932(), c).map(|v| v.len())
             }),
@@ -2133,5 +2231,67 @@ mod tests {
             matches!(err, AppError::OperationCancelled),
             "OperationCancelled 以外で戻った: {err}"
         );
+    }
+
+    // --- `exists` は一致した時点で読むのをやめる（#2160） ---
+
+    /// 本番の `Counted` でメモリ上の書庫を包み、`LhaDecodeReader::new` で先頭のヘッダーまで読む。
+    /// 読み口は `ArchiveSource` でないので失敗の記録は空のものを渡す（`striped_archive` と同形）。
+    fn counted_archive(bytes: Vec<u8>) -> (OpenedLzh<Counted<std::io::Cursor<Vec<u8>>>>, Consumed) {
+        let counted = Counted::new(std::io::Cursor::new(bytes));
+        let consumed = counted.consumed();
+        let reader = LhaDecodeReader::new(counted).unwrap_or_else(|e| panic!("open: {e}"));
+        let opened = OpenedLzh {
+            reader,
+            failure: SourceFailure::new(),
+            consumed: consumed.clone(),
+            has_header: true,
+        };
+        (opened, consumed)
+    }
+
+    /// **`exists_in` は一致した時点で `Ok(true)` を返し、一致したエントリの本文も次のヘッダーも
+    /// 読まない**（消費バイト数の等式）。`next_file` は前の本文を読み飛ばすので、全列挙してから
+    /// 探す旧形（`list_all_entries` → `any`）では累計が書庫全長になって落ちる。ファイル一致と
+    /// 暗黙ディレクトリの接頭辞一致の 2 形——接頭辞一致だけ全列挙後に回す変異も後者で落ちる。
+    #[test]
+    fn exists_stops_reading_at_the_first_match() {
+        // level 0 ヘッダーは 2 + 22 + 名前長。`sub/x.bin` は 9 文字なので 33 B。
+        let nested = build_lzh(&[(b"sub/x.bin", &[1u8; 100]), (b"y.bin", &[2u8; 100])]);
+        let nested_len = nested.len() as u64;
+        let cases: [(&str, Vec<u8>, &str, u64); 2] = [
+            // e3 のヘッダーを読み切った位置で止まる（e3 の本文にも e4 のヘッダーにも進まない）。
+            (
+                "ファイル一致",
+                make_striped_lzh(),
+                "e3.bin",
+                3 * STRIPE + STRIPE_HEADER,
+            ),
+            // `sub` エントリは無く、`sub/x.bin` の接頭辞で 1 件目のヘッダーだけで決まる。
+            ("暗黙ディレクトリ", nested, "sub", 2 + 22 + 9),
+        ];
+        for (label, bytes, target, expected) in cases {
+            let whole = bytes.len() as u64;
+            let (opened, consumed) = counted_archive(bytes);
+            let found = exists_in(opened, Path::new(target), &cp932(), None)
+                .unwrap_or_else(|e| panic!("{label}: exists_in({target}) が Err: {e:?}"));
+            assert!(found, "{label}: {target} が見つからない");
+            assert_eq!(
+                consumed.get(),
+                expected,
+                "{label}: 一致した後も読み進めた（書庫全長 {whole}）"
+            );
+        }
+        // 対照: 見つからない名前は末尾（終端バイトまで）を読む——早期 return が「探さない」に
+        // なっていないことの確認。
+        let (opened, consumed) = counted_archive(build_lzh(&[
+            (b"sub/x.bin", &[1u8; 100]),
+            (b"y.bin", &[2u8; 100]),
+        ]));
+        assert!(
+            !exists_in(opened, Path::new("z.bin"), &cp932(), None).expect("exists_in(z.bin)"),
+            "無い名前が見つかった"
+        );
+        assert_eq!(consumed.get(), nested_len, "無い名前は末尾まで読む");
     }
 }

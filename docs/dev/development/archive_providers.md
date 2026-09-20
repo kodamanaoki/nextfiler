@@ -589,7 +589,7 @@ enum を持つ（#866）。目的が違うため統合していない——閲�
   バイトが `0x00` でも EOF でも `Ok(None)` を返し、`LhaDecodeReader::new` はそれを
   `HeaderParse("a header is missing")` にするが、同じ読み方の `begin_new` は `Ok(false)` を返す。
   `open_lzh_with` はこの `bool` を `OpenedLzh::has_header` に持ち、走査ループ（`entries_in` /
-  `read_entry_in`）は `while has_header` で一度も回らず、`end_of_walk`（取り消しの検査）だけを
+  `exists_in` / `read_entry_in`）は `while has_header` で一度も回らず、`end_of_walk`（取り消しの検査）だけを
   通って `list_entries` が `Ok(vec![])`、`exists(子)` が `Ok(false)`、`read_entry` が
   「見つからない」（zip の空書庫と同じ）。**エラー文字列の照合で判定しない**——`Ok(false)` の意味は
   公開 API の仕様だが、メッセージの文面は版で変わりうる。**0 バイトの lzh も空の書庫**（`end_of_walk`
@@ -610,8 +610,8 @@ enum を持つ（#866）。目的が違うため統合していない——閲�
   「確かに無い」になる。#2161 以前からの穴で、`ArchiveSource::metadata().len()`（開いたハンドル
   自身の長さ）と「終端バイトの位置 + 1」の比較を `end_of_walk` に足せば塞げる（未起票）。
 - **エントリ境界でキャンセルを見る**: `next_file` は前のエントリの本文を読み飛ばしてから次の
-  ヘッダーを読む逐次形式なので、tar と同じく走査ループ（`entries_in` / `read_entry_in`）の各エントリ
-  先頭で `check_cancellation` を呼び、**ループを抜けた後**は `end_of_walk`（内部で
+  ヘッダーを読む逐次形式なので、tar と同じく走査ループ（`entries_in` / `exists_in` /
+  `read_entry_in`）の各エントリ先頭で `check_cancellation` を呼び、**ループを抜けた後**は `end_of_walk`（内部で
   `check_cancellation`。次の項）で見る（最終本文の読み飛ばし中に立ったトークンは
   `next_file` が `Ok(false)` を返すのでループ本体では見えない。#2109 と同じ穴）。
 - **本文の途中で切れた書庫は読み口の消費バイト数で検出する（#2159）**: `delharc` の `next_file` は
@@ -627,10 +627,17 @@ enum を持つ（#866）。目的が違うため統合していない——閲�
   level 1 は `delharc` が拡張ヘッダー分を引いた後の `compressed_size` を `Take` に渡すので同じ）。
   `end_of_walk` は取り消しの検査も兼ねた**走査の終端の唯一の合流点**で、否定側の答え（一覧の
   完了・`exists` の `Ok(false)`・`read_entry` の「見つからない」）の直前にだけ置く。見つかった側
-  （`Ok(true)`）は通さない——次のヘッダーが読めたことが前の本文が揃っていた証拠。ただし現在の
-  `exists` は `list_all_entries` で末尾まで走査してから答えるので、切れた書庫では切断より前に
-  在るエントリの `exists` も `Err`（`read_entry` は同じエントリを読める）。一致した時点で
-  `Ok(true)` を返す形は #2160（`end_of_walk` を共有する `exists_in`）。
+  （`exists_in` の `Ok(true)`・`read_entry_in` の本文読み）は通さない——一致したヘッダーが読めた
+  ことが前の本文が揃っていた証拠で、切れた書庫でも切断より前に在るエントリの `exists` は
+  `Ok(true)`（一致したエントリ自身の本文が切れていても「在る」。`read_entry` が同じエントリを
+  読んで初めて `ArchiveError`）。
+- **`exists` は一致した時点で読むのをやめる（#2160）**: tar の `exists_in` と同形の `exists_in` が
+  ファイル一致またはディレクトリ接頭辞一致（暗黙ディレクトリは `starts_with("subdir/")` で走査中に
+  決まる）で `Ok(true)` を返し、一致したエントリの本文も次のヘッダーも読まない
+  （`exists_stops_reading_at_the_first_match` が消費バイト数の等式で固定）。#2159 までは
+  `list_all_entries` で末尾まで走査してから `any` で探していたので、1 件目で一致しても書庫全体を
+  読み、NAS 上の大きな lzh でタブ復元・タグ掃除・Undo の存在確認が一覧と同じコストだった。
+  `list_directory` は全件が要るので引き続き `list_all_entries`。
   **検出できない限界**: 本文の終端ちょうどで切れた（終端バイト `0x00` だけ欠けた）書庫は、
   終端マーカーを書かない正常な書庫と区別できない（`delharc` も EOF を終端と読む）。ヘッダーの
   途中で切れた形は `delharc` の `UnexpectedEof` 合成で先に `ArchiveError` になる（上の #2149）。
@@ -763,7 +770,7 @@ impl ArchiveProvider for XarArchiveProvider {
 キャンセルは届かないため、`TarArchiveProvider` の走査ループ（`*_in`）は各エントリの先頭で
 `transfer_utils::check_cancellation(cancel)?` を呼んで `AppError::OperationCancelled` で抜ける
 （`exists` も同じく `Err(OperationCancelled)`、#2127）。lzh も同じ逐次形式（`next_file` が前の本文を
-読み飛ばす）なので、`LzhArchiveProvider` の `entries_in` / `read_entry_in` が同じ形で見る（#2149）。粒度はエントリ 1 件で、巨大な 1 件の
+読み飛ばす）なので、`LzhArchiveProvider` の `entries_in` / `exists_in` / `read_entry_in` が同じ形で見る（#2149 / #2160）。粒度はエントリ 1 件で、巨大な 1 件の
 本文を読み飛ばしている途中では止まらない。合流点 `ArchiveFileSystem::list_directory` は provider の `Err` をトークン
 確認のうえ `OperationCancelled` に畳むので、provider が直接この型を返しても同じに乗る。
 
