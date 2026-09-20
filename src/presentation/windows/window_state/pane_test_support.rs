@@ -567,8 +567,8 @@ pub(crate) fn gd_path(segments: &[(&str, &str)]) -> VirtualPath {
     }
 }
 
-/// `get_item` の呼び出しを記録し、`missing` に載せたパスだけ [`AppError::PathNotFound`] を返す
-/// テスト用 FS（#1310）。
+/// `try_exists` の呼び出しを記録し、`missing` に載せたパスだけ `Ok(false)` を返すテスト用 FS
+/// （#1310。消滅判定が `get_item` ではなく `try_exists` を叩くようになった #2164 で観測点も移した）。
 ///
 /// 存在確認は背景スレッドで走るので、「確かめたかどうか」は戻り値では観測できない。観測の向きで
 /// 手段を分ける:
@@ -579,12 +579,11 @@ pub(crate) fn gd_path(segments: &[(&str, &str)]) -> VirtualPath {
 ///   区別できないため、`gate` を握ってワーカーを止め、引換券
 ///   （[`folder_existence::is_in_flight`]）で見る。
 ///
-/// [`AppError::PathNotFound`]: crate::domain::error::AppError::PathNotFound
 /// [`folder_existence::is_in_flight`]: super::folder_existence::is_in_flight
 pub(crate) struct ProbingFileSystem {
     calls: std::sync::Mutex<std::sync::mpsc::Sender<Probe>>,
     missing: Vec<String>,
-    /// 握られている間 `get_item` を待たせるゲート。
+    /// 握られている間 `try_exists` を待たせるゲート。
     gate: Arc<std::sync::Mutex<()>>,
 }
 
@@ -609,13 +608,10 @@ impl crate::domain::FileSystem for ProbingFileSystem {
     ) -> Result<(), crate::domain::error::AppError> {
         Ok(())
     }
-    fn exists(&self, _: &std::path::Path) -> bool {
-        true
+    fn exists(&self, path: &std::path::Path) -> bool {
+        self.try_exists(path).unwrap_or(false)
     }
-    fn list_drives(&self) -> Result<Vec<String>, crate::domain::error::AppError> {
-        Ok(vec![])
-    }
-    fn get_item(&self, path: &std::path::Path) -> Result<FileItem, crate::domain::error::AppError> {
+    fn try_exists(&self, path: &std::path::Path) -> Result<bool, crate::domain::error::AppError> {
         // ゲートが握られている間は進まない（確認が起きたかを引換券で見るため）。
         let _held = self.gate.lock().unwrap_or_else(|e| e.into_inner());
         let _ = self
@@ -626,20 +622,21 @@ impl crate::domain::FileSystem for ProbingFileSystem {
                 path: path.to_path_buf(),
                 thread: std::thread::current().id(),
             });
-        if self.missing.contains(&path.to_string_lossy().to_string()) {
-            return Err(crate::domain::error::AppError::PathNotFound(
-                path.to_string_lossy().to_string(),
-            ));
-        }
+        Ok(!self.missing.contains(&path.to_string_lossy().to_string()))
+    }
+    fn list_drives(&self) -> Result<Vec<String>, crate::domain::error::AppError> {
+        Ok(vec![])
+    }
+    fn get_item(&self, path: &std::path::Path) -> Result<FileItem, crate::domain::error::AppError> {
         Ok(mk_item(&path.to_string_lossy()))
     }
 }
 
 /// 存在確認を止めておくためのゲート。テスト側で `lock()` を握っている間、
-/// [`ProbingFileSystem::get_item`] は進まない。
+/// [`ProbingFileSystem::try_exists`] は進まない。
 pub(crate) type ProbeGate = Arc<std::sync::Mutex<()>>;
 
-/// [`ProbingFileSystem`] と、その `get_item` 呼び出しを受け取る側、そしてゲートを作る。
+/// [`ProbingFileSystem`] と、その `try_exists` 呼び出しを受け取る側、そしてゲートを作る。
 pub(crate) fn probing_fs(
     missing: &[&str],
 ) -> (
