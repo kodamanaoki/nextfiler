@@ -54,7 +54,9 @@ pub struct FolderSizeController;
 impl FolderSizeController {
     /// `IDM_TOOLS_FOLDER_SIZE` の本体。選択項目の合計サイズ計算を投入する。
     pub fn start(state: &mut WindowState, pane_index: usize) {
-        let (fs, targets) = Self::collect_targets(state, pane_index);
+        let Some((fs, targets)) = Self::collect_targets(state, pane_index) else {
+            return;
+        };
         if targets.is_empty() {
             Self::toast_warn(state, crate::fl!("toast-folder-size-no-target"));
             return;
@@ -143,11 +145,14 @@ impl FolderSizeController {
     /// フォルダーだけでなく選択中のファイルも対象にする（「選択したものは合わせて何バイトか」に
     /// 答えるため）。`..` は落とす——その `FileItem` の path は親フォルダー自身なので、
     /// フォーカスフォールバックで拾うと親フォルダー全体を測ってしまう（#1113 / #939 と同じ入口ガード）。
+    ///
+    /// 範囲外の `pane_index` は `None`（`NavigationController::get_focused_item` と同じ規則,
+    /// #2181 / #2184）。添字で引くと panic するが、呼び出し元は「対象なし」として畳めばよい。
     fn collect_targets(
         state: &WindowState,
         pane_index: usize,
-    ) -> (Arc<dyn FileSystem>, Vec<FolderSizeTarget>) {
-        let pane = &state.ui.pane_manager.panes[pane_index];
+    ) -> Option<(Arc<dyn FileSystem>, Vec<FolderSizeTarget>)> {
+        let pane = state.ui.pane_manager.panes.get(pane_index)?;
         let targets = pane
             .get_selected_file_items()
             .into_iter()
@@ -161,7 +166,7 @@ impl FolderSizeController {
                 size: item.size,
             })
             .collect();
-        (pane.get_current_fs(), targets)
+        Some((pane.get_current_fs(), targets))
     }
 
     /// 対象ごとの結果をサイズ列へ載せ、並べ替えの比較キーにも載せる（#1426）。
@@ -245,6 +250,7 @@ impl FolderSizeController {
 mod tests {
     use super::*;
     use crate::domain::FileItem;
+    use crate::presentation::components::specs::ListViewOperation;
     use crate::presentation::windows::window_state::pane_test_support::{
         MeasurementHandles, create_test_state, seed_list_with_viewport_observing_measurement,
     };
@@ -669,5 +675,118 @@ mod tests {
         let current = state.ui.folder_size.as_ref().unwrap();
         assert_eq!(current.totals.bytes, 4_096);
         assert!(current.running);
+    }
+
+    // ---- collect_targets（#2184。#2181 の FilePropertiesController と同型）----
+
+    /// ペインの FS と `services.file_system` を**別物**にした state を作る。戻り値は
+    /// `(state, ローカル FS)`。
+    ///
+    /// `create_test_state_with_fs` は両方に同じモックを据えるため、そのままではローカル固定を
+    /// 返す退行（#1123 の形）がテストを素通りしてしまう。
+    fn state_with_distinct_local_fs(
+        pane_fs: Arc<crate::tests::mocks::MockFileSystem>,
+    ) -> (WindowState, Arc<crate::tests::mocks::MockFileSystem>) {
+        use crate::presentation::windows::window_state::pane_test_support::create_test_state_with_fs;
+        let mut state = create_test_state_with_fs(pane_fs);
+        let local_fs = Arc::new(crate::tests::mocks::MockFileSystem::new(vec![]));
+        state.services.file_system = local_fs.clone();
+        (state, local_fs)
+    }
+
+    /// 指定した 1 件だけを載せたリストビューを差し込み、その行にカーソルを置く。
+    fn focus_single_item(state: &mut WindowState, item: FileItem) {
+        let mock_lv = Box::new(crate::tests::mocks::ui_mock::MockListView::new());
+        mock_lv.set_model(Box::new(
+            crate::application::item_model::FileItemModel::new(vec![item]),
+        ));
+        mock_lv.selected_index.lock().unwrap().replace(0);
+        state.ui.pane_manager.panes[0].active_tab_mut().list_view = Some(mock_lv);
+    }
+
+    /// `job_manager: None` のまま in-flight（`job_id = 7`）を据える。`start` が範囲内で
+    /// 対象ありなら `cancel_in_flight` がこれを take し、JobManager 不在で再投入されないので
+    /// `folder_size` は `None` になる——範囲外の早期 return と「素通り」を区別する観測点。
+    fn state_with_in_flight_without_job_manager() -> (WindowState, JobId) {
+        let pane_fs = Arc::new(crate::tests::mocks::MockFileSystem::new(vec![r"C:\sub"]));
+        let (mut state, _local_fs) = state_with_distinct_local_fs(pane_fs);
+        let view_id = state.ui.pane_manager.panes[0].active_tab().view_id;
+        let job_id = JobId::from_raw(7);
+        state.ui.folder_size = Some(FolderSizeState {
+            job_id,
+            pane_index: 0,
+            view_id,
+            collected: Arc::new(Mutex::new(Vec::new())),
+            totals: FolderSizeTotals::default(),
+            running: true,
+        });
+        assert!(state.services.job_manager.is_none());
+        (state, job_id)
+    }
+
+    /// 範囲外の `pane_index` は `None`（添字で引いていた頃は index out of bounds で panic）。
+    #[test]
+    fn collect_targets_is_none_for_an_out_of_range_pane() {
+        let pane_fs = Arc::new(crate::tests::mocks::MockFileSystem::new(vec![r"C:\sub"]));
+        let (mut state, _local_fs) = state_with_distinct_local_fs(pane_fs);
+        focus_single_item(&mut state, dir_item("sub"));
+        assert_eq!(state.ui.pane_manager.panes.len(), 1);
+
+        assert!(FolderSizeController::collect_targets(&state, 1).is_none());
+    }
+
+    /// `Some` 側は従来どおり——そのペインの現在 FS と選択項目（フォーカス行フォールバック）。
+    #[test]
+    fn collect_targets_keeps_the_pane_fs_and_targets() {
+        let pane_fs = Arc::new(crate::tests::mocks::MockFileSystem::new(vec![r"C:\sub"]));
+        let (mut state, local_fs) = state_with_distinct_local_fs(pane_fs.clone());
+        focus_single_item(&mut state, dir_item("sub"));
+
+        let (got_fs, targets) =
+            FolderSizeController::collect_targets(&state, 0).expect("範囲内のペインは Some");
+
+        assert!(
+            std::ptr::addr_eq(Arc::as_ptr(&got_fs), Arc::as_ptr(&pane_fs)),
+            "ペインの現在 FS を返すこと"
+        );
+        assert!(
+            !std::ptr::addr_eq(Arc::as_ptr(&got_fs), Arc::as_ptr(&local_fs)),
+            "services.file_system（ローカル固定）を返してはならない"
+        );
+        assert_eq!(
+            targets
+                .iter()
+                .map(|t| (t.name.as_str(), t.is_dir))
+                .collect::<Vec<_>>(),
+            vec![("sub", true)]
+        );
+    }
+
+    /// 呼び出し元は `None` を「対象なし」へ畳む——in-flight の計算にも触らない。
+    /// 添字で引いていた頃は入口ごと panic していた。
+    #[test]
+    fn start_with_an_out_of_range_pane_leaves_the_in_flight_measurement_alone() {
+        let (mut state, job_id) = state_with_in_flight_without_job_manager();
+        focus_single_item(&mut state, dir_item("sub"));
+
+        FolderSizeController::start(&mut state, 1);
+
+        assert_eq!(
+            state.ui.folder_size.as_ref().map(|f| f.job_id),
+            Some(job_id),
+            "範囲外は cancel_in_flight に届かない"
+        );
+    }
+
+    /// 対照：範囲内で対象ありなら in-flight を take する（JobManager 不在なので再投入はされず
+    /// `None` で終わる）。これが通らないと上のテストは「素通り」でも緑になる。
+    #[test]
+    fn start_within_range_takes_the_in_flight_measurement() {
+        let (mut state, _job_id) = state_with_in_flight_without_job_manager();
+        focus_single_item(&mut state, dir_item("sub"));
+
+        FolderSizeController::start(&mut state, 0);
+
+        assert!(state.ui.folder_size.is_none());
     }
 }
