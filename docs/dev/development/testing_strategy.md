@@ -214,6 +214,14 @@ LF を含むパターンが何にも当たらない。そのとき落ちるの�
 （`src/tests/fixtures/crlf_sample.txt`、`.gitattributes` で `-text`）を読む単体テストが測る——
 作業ツリーが LF に揃ったあとは、この 1 本が無いと正規化を消しても永久に緑のままになる。
 
+リポジトリ全体を読んで「書き方」を縛る走査は `tests/` の結合テストに置く
+（`tests/common/mod.rs` の `rust_files` / `lex`）。`tests/temp_file_ownership_test.rs`（#1708。
+上記「被テストへ渡すパス」）と `tests/archive_source_open_scan_test.rs`（#2122。書庫の読み口が
+素の `File::open` へ戻らないことを、対象を glob で導出したうえで非テスト行だけ検査する）が
+その型で、**禁じた形を検出すること**と**許す形を検出しないこと**を組み立てた入力で固定する
+テストを走査本体とは別に持つ（走査本体は「違反ゼロ」しか主張しないので、目印の作り方を壊しても
+緑のまま通る）。
+
 ---
 
 ## Win32 API テストの CI 制約
