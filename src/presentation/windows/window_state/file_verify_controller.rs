@@ -46,7 +46,9 @@ pub struct FileVerifyController;
 impl FileVerifyController {
     /// `IDM_TOOLS_FILE_VERIFY` の本体。選択ファイルのハッシュ計算を投入する。
     pub fn start(state: &mut WindowState, pane_index: usize) {
-        let (fs, targets) = Self::collect_targets(state, pane_index);
+        let Some((fs, targets)) = Self::collect_targets(state, pane_index) else {
+            return;
+        };
 
         // 「`open_read` を持つか」の事前判定はしない。`FileSystem` にその能力述語は無く
         // （`as_writable` のような分岐点が読み取りには無い）、`open_read` を実装しない疑似 FS
@@ -165,11 +167,14 @@ impl FileVerifyController {
     /// フォーカスフォールバックで拾うと親フォルダーを対象にしてしまう（#1113 / #939 と同じ
     /// 入口ガード）。ディレクトリを落とすのは、中身の再帰ハッシュという別の機能に化けるため
     /// （それが要るなら重複ファイル検索 #879 の領分）。
+    ///
+    /// 範囲外の `pane_index` は `None`（`NavigationController::get_focused_item` と同じ規則,
+    /// #2181 / #2184）。添字で引くと panic するが、呼び出し元は「対象なし」として畳めばよい。
     fn collect_targets(
         state: &WindowState,
         pane_index: usize,
-    ) -> (Arc<dyn FileSystem>, Vec<HashTarget>) {
-        let pane = &state.ui.pane_manager.panes[pane_index];
+    ) -> Option<(Arc<dyn FileSystem>, Vec<HashTarget>)> {
+        let pane = state.ui.pane_manager.panes.get(pane_index)?;
         let targets = pane
             .get_selected_file_items()
             .into_iter()
@@ -180,7 +185,7 @@ impl FileVerifyController {
                 size: item.size,
             })
             .collect();
-        (pane.get_current_fs(), targets)
+        Some((pane.get_current_fs(), targets))
     }
 
     fn toast_warn(state: &mut WindowState, message: String) {
@@ -206,6 +211,7 @@ fn supports_signature_check(current: &VirtualPath) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::presentation::components::specs::ListViewOperation;
     use std::path::PathBuf;
 
     /// 実体のあるローカルパスだけが署名検証の対象。
@@ -245,5 +251,130 @@ mod tests {
 
         let sftp = VirtualPath::from_string("sftp://user@host:22/srv/setup.exe");
         assert!(!supports_signature_check(&sftp));
+    }
+
+    // ---- collect_targets（#2184。#2181 の FilePropertiesController と同型）----
+
+    /// ペインの FS と `services.file_system` を**別物**にした state を作る。戻り値は
+    /// `(state, ローカル FS)`。
+    ///
+    /// `create_test_state_with_fs` は両方に同じモックを据えるため、そのままではローカル固定を
+    /// 返す退行（#1123 の形）がテストを素通りしてしまう。
+    fn state_with_distinct_local_fs(
+        pane_fs: Arc<crate::tests::mocks::MockFileSystem>,
+    ) -> (WindowState, Arc<crate::tests::mocks::MockFileSystem>) {
+        use crate::presentation::windows::window_state::pane_test_support::create_test_state_with_fs;
+        let mut state = create_test_state_with_fs(pane_fs);
+        let local_fs = Arc::new(crate::tests::mocks::MockFileSystem::new(vec![]));
+        state.services.file_system = local_fs.clone();
+        (state, local_fs)
+    }
+
+    fn file_item(name: &str, size: u64) -> crate::domain::FileItem {
+        crate::domain::FileItem::new(
+            name.to_string(),
+            PathBuf::from(format!(r"C:\{name}")),
+            FileType::File,
+            size,
+            None,
+            0,
+        )
+    }
+
+    /// 指定した 1 件だけを載せたリストビューを差し込み、その行にカーソルを置く。
+    fn focus_single_item(state: &mut WindowState, item: crate::domain::FileItem) {
+        let mock_lv = Box::new(crate::tests::mocks::ui_mock::MockListView::new());
+        mock_lv.set_model(Box::new(
+            crate::application::item_model::FileItemModel::new(vec![item]),
+        ));
+        mock_lv.selected_index.lock().unwrap().replace(0);
+        state.ui.pane_manager.panes[0].active_tab_mut().list_view = Some(mock_lv);
+    }
+
+    /// 範囲外の `pane_index` は `None`（添字で引いていた頃は index out of bounds で panic）。
+    #[test]
+    fn collect_targets_is_none_for_an_out_of_range_pane() {
+        let pane_fs = Arc::new(crate::tests::mocks::MockFileSystem::new(vec![r"C:\a.txt"]));
+        let (mut state, _local_fs) = state_with_distinct_local_fs(pane_fs);
+        focus_single_item(&mut state, file_item("a.txt", 3));
+        assert_eq!(state.ui.pane_manager.panes.len(), 1);
+
+        assert!(FileVerifyController::collect_targets(&state, 1).is_none());
+    }
+
+    /// `Some` 側は従来どおり——そのペインの現在 FS と選択項目（フォーカス行フォールバック）。
+    #[test]
+    fn collect_targets_keeps_the_pane_fs_and_targets() {
+        let pane_fs = Arc::new(crate::tests::mocks::MockFileSystem::new(vec![r"C:\a.txt"]));
+        let (mut state, local_fs) = state_with_distinct_local_fs(pane_fs.clone());
+        focus_single_item(&mut state, file_item("a.txt", 3));
+
+        let (got_fs, targets) =
+            FileVerifyController::collect_targets(&state, 0).expect("範囲内のペインは Some");
+
+        assert!(
+            std::ptr::addr_eq(Arc::as_ptr(&got_fs), Arc::as_ptr(&pane_fs)),
+            "ペインの現在 FS を返すこと"
+        );
+        assert!(
+            !std::ptr::addr_eq(Arc::as_ptr(&got_fs), Arc::as_ptr(&local_fs)),
+            "services.file_system（ローカル固定）を返してはならない"
+        );
+        assert_eq!(
+            targets
+                .iter()
+                .map(|t| (t.name.as_str(), t.size))
+                .collect::<Vec<_>>(),
+            vec![("a.txt", 3)]
+        );
+    }
+
+    /// ジョブを投入できる state（`enable_role_resolve_jobs` の `JobManager`）で、ファイル 1 件に
+    /// カーソルを置く。ペインは**書庫内**に置く——`C:\` のままだと `signature_verifier` が
+    /// `AuthenticodeVerifier` を返し、ワーカースレッドが実パスへ `WinVerifyTrust` を掛けに行く。
+    fn state_ready_to_submit() -> WindowState {
+        use crate::presentation::windows::window_state::pane_test_support::enable_role_resolve_jobs;
+        let pane_fs = Arc::new(crate::tests::mocks::MockFileSystem::new(vec![r"C:\a.txt"]));
+        let (mut state, _local_fs) = state_with_distinct_local_fs(pane_fs);
+        enable_role_resolve_jobs(&mut state);
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .navigator
+            .set_current_path_for_test(VirtualPath::from_archive(
+                PathBuf::from(r"C:\work\dist.zip"),
+                PathBuf::new(),
+            ));
+        focus_single_item(&mut state, file_item("a.txt", 3));
+        state
+    }
+
+    /// 呼び出し元は `None` を「対象なし」へ畳む——ジョブを投入しない。
+    /// 添字で引いていた頃は入口ごと panic していた。
+    #[test]
+    fn start_with_an_out_of_range_pane_does_nothing() {
+        let mut state = state_ready_to_submit();
+
+        FileVerifyController::start(&mut state, 1);
+
+        assert!(state.ui.pending_file_verify.is_empty());
+    }
+
+    /// 対照：範囲内で対象ありなら投入され、完了待ちに載る。これが通らないと上のテストは
+    /// 「素通り」でも緑になる。
+    #[test]
+    fn start_within_range_submits_the_job() {
+        let mut state = state_ready_to_submit();
+
+        FileVerifyController::start(&mut state, 0);
+
+        assert_eq!(state.ui.pending_file_verify.len(), 1);
+        assert!(
+            state
+                .ui
+                .pending_file_verify
+                .values()
+                .all(|p| !p.signature_checked),
+            "書庫内なので署名検証は行わない"
+        );
     }
 }
