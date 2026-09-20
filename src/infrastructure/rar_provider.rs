@@ -3,6 +3,7 @@ use crate::domain::error::AppError;
 // `unrar` の `file_time` は MS-DOS の日付/時刻ビット列 (u32)。タイムゾーン情報を持たない
 // 現地時刻なので `dos_bits_to_system_time` が現地時刻として解釈する（#1154）。
 use crate::infrastructure::dos_time::dos_bits_to_system_time;
+use crate::infrastructure::local_filesystem::archive_source::ArchiveSource;
 use std::collections::HashMap;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
@@ -18,9 +19,10 @@ fn normalize_path(name: &str) -> String {
     name.replace('\\', "/").trim_end_matches('/').to_string()
 }
 
-// この provider の読み口は `unrar::Archive::new`（パスから直接開く）で、`ArchiveSource` を
-// 経由しない。したがって `cancel` は受け取るだけで使わない（#2090）。読み口の失敗の分類は
-// `classify` が `UnrarError::code` で行う（#2141）。
+// この provider のエントリ走査（`Archive::new`、パスから直接開く）は `ArchiveSource` を
+// 経由せず、`cancel` も受け取るだけで使わない（#2090）。読み口の失敗の分類は `classify` が
+// `UnrarError::code` で行う（#2141）。一方、切断検出 `ensure_not_truncated`（#2150）の読み口は
+// `ArchiveSource` に載っており、そこでは瞬断の再開と `cancel` が効く（#2122）。
 
 /// `unrar` の失敗を、環境側（I/O）か書庫側かで `AppError` に振り分ける（#2141）。
 ///
@@ -305,13 +307,24 @@ fn read_vint(buf: &[u8], cursor: &mut usize) -> Option<u64> {
 /// 走査が正常に終わった書庫が本文の途中で切れていないことを確かめる（#2150）。
 ///
 /// 一覧の完了・`exists` の `Ok(false)`・`read_entry` の「見つからない」の**直前**で呼ぶ。
-/// 見つかった側（`Ok(true)`）は開かないので、コストが乗るのは否定側の答えだけ。切れていれば
-/// `ArchiveError`（走査中に壊れたヘッダーへ当たったときの `BadData` と同じ側）、書庫を読めなければ
-/// `Io`——どちらも「確かに無い」には畳まない。
-fn ensure_not_truncated(archive_path: &Path) -> Result<(), AppError> {
-    let mut file = std::fs::File::open(archive_path).map_err(AppError::Io)?;
-    let file_len = file.metadata().map_err(AppError::Io)?.len();
-    match walk_blocks(&mut file, file_len).map_err(AppError::Io)? {
+/// 見つかった側（`Ok(true)`）は開かないので、コストが乗るのは否定側の答えだけ。読み口は
+/// `ArchiveSource`（#2122）——NAS の瞬断はここで再開される。
+fn ensure_not_truncated(archive_path: &Path, cancel: Option<&AtomicBool>) -> Result<(), AppError> {
+    let mut source = ArchiveSource::open(archive_path, cancel).map_err(AppError::Io)?;
+    let file_len = source.metadata().map_err(AppError::Io)?.len();
+    ensure_not_truncated_in(&mut source, file_len, archive_path)
+}
+
+/// [`ensure_not_truncated`] の判定部分。読み口を切り出してテストできるようにしてある。
+///
+/// 切れていれば `ArchiveError`（走査中に壊れたヘッダーへ当たったときの `BadData` と同じ側）、
+/// 書庫を読めなければ `Io`——どちらも「確かに無い」には畳まない。
+fn ensure_not_truncated_in<R: Read + Seek>(
+    reader: &mut R,
+    file_len: u64,
+    archive_path: &Path,
+) -> Result<(), AppError> {
+    match walk_blocks(reader, file_len).map_err(AppError::Io)? {
         Layout::Complete => Ok(()),
         Layout::Unverifiable(reason) => {
             log::debug!(
@@ -341,7 +354,7 @@ impl ArchiveProvider for RarArchiveProvider {
     fn list_entries(
         &self,
         archive_path: &Path,
-        _cancel: Option<&AtomicBool>,
+        cancel: Option<&AtomicBool>,
     ) -> Result<Vec<ArchiveEntry>, AppError> {
         let archive = Archive::new(archive_path)
             .open_for_listing()
@@ -364,7 +377,7 @@ impl ArchiveProvider for RarArchiveProvider {
             });
         }
         // 走査の正常終了は「最後まで読めた」を意味しない（本文途中の切断は `None` に畳まれる）。
-        ensure_not_truncated(archive_path)?;
+        ensure_not_truncated(archive_path, cancel)?;
         Ok(entries)
     }
 
@@ -372,7 +385,7 @@ impl ArchiveProvider for RarArchiveProvider {
         &self,
         archive_path: &Path,
         internal_path: &Path,
-        _cancel: Option<&AtomicBool>,
+        cancel: Option<&AtomicBool>,
     ) -> Result<Vec<ArchiveEntry>, AppError> {
         let archive = Archive::new(archive_path)
             .open_for_listing()
@@ -402,7 +415,7 @@ impl ArchiveProvider for RarArchiveProvider {
                 dos_bits_to_system_time(header.file_time),
             ));
         }
-        ensure_not_truncated(archive_path)?;
+        ensure_not_truncated(archive_path, cancel)?;
 
         let mut entries = raw_entries
             .into_iter()
@@ -468,7 +481,7 @@ impl ArchiveProvider for RarArchiveProvider {
         &self,
         archive_path: &Path,
         entry_path: &Path,
-        _cancel: Option<&AtomicBool>,
+        cancel: Option<&AtomicBool>,
     ) -> Result<bool, AppError> {
         // ルートは書庫を開かずに「在る」と答える（`ArchiveProvider::exists` の契約）。
         let path_str = normalize_path(&entry_path.to_string_lossy());
@@ -491,7 +504,7 @@ impl ArchiveProvider for RarArchiveProvider {
         }
 
         // 「確かに無い」と答える前に、切断以降に在ったかもしれない可能性を消す（#2150）。
-        ensure_not_truncated(archive_path)?;
+        ensure_not_truncated(archive_path, cancel)?;
         Ok(false)
     }
 
@@ -499,9 +512,9 @@ impl ArchiveProvider for RarArchiveProvider {
         &self,
         archive_path: &Path,
         entry_path: &Path,
-        _cancel: Option<&AtomicBool>,
+        cancel: Option<&AtomicBool>,
     ) -> Result<Vec<u8>, AppError> {
-        read_entry_limited(archive_path, entry_path, None)
+        read_entry_limited(archive_path, entry_path, None, cancel)
     }
 
     /// **先頭だけの取り出しには対応できない**（#1091）。unrar は展開結果を `Vec<u8>` で一括に
@@ -518,9 +531,9 @@ impl ArchiveProvider for RarArchiveProvider {
         archive_path: &Path,
         entry_path: &Path,
         limit: u64,
-        _cancel: Option<&AtomicBool>,
+        cancel: Option<&AtomicBool>,
     ) -> Result<Vec<u8>, AppError> {
-        read_entry_limited(archive_path, entry_path, Some(limit))
+        read_entry_limited(archive_path, entry_path, Some(limit), cancel)
     }
 }
 
@@ -530,6 +543,7 @@ fn read_entry_limited(
     archive_path: &Path,
     entry_path: &Path,
     limit: Option<u64>,
+    cancel: Option<&AtomicBool>,
 ) -> Result<Vec<u8>, AppError> {
     let path_str = normalize_path(&entry_path.to_string_lossy());
 
@@ -565,7 +579,7 @@ fn read_entry_limited(
         }
     }
 
-    ensure_not_truncated(archive_path)?;
+    ensure_not_truncated(archive_path, cancel)?;
     Err(AppError::ArchiveError(
         format!("Entry not found: {path_str}").into(),
     ))
@@ -1150,5 +1164,55 @@ mod tests {
                 .exists(&cut, Path::new("nonexistent"), None)
                 .expect("境界ちょうどの書庫は確かに無いと答えられる")
         );
+    }
+
+    // ---- #2122: 切断検出（`ensure_not_truncated`）の読み口は `ArchiveSource` ----
+
+    /// **読み口が `ArchiveSource` でない、あるいは失敗を再開せず最初の失敗で抜ける変異で落ちる**。
+    /// `ensure_not_truncated_in` は `walk_blocks` の `io::Error` をそのまま `Io` へ包むので、
+    /// `ArchiveSource` が再開を使い切って返す最後の失敗の `raw_os_error` がそのまま出る。
+    #[test]
+    fn a_source_failure_during_the_truncation_check_is_reported_as_io() {
+        use crate::infrastructure::local_filesystem::archive_source::testing::Script;
+        use windows::Win32::Foundation::ERROR_UNEXP_NET_ERR;
+
+        let bytes = std::fs::read(fixture_path("test.rar")).expect("fixture");
+        let code = ERROR_UNEXP_NET_ERR.0 as i32;
+        let script = Script::new(bytes.clone());
+        // MAX_RETRIES (3) を超える回数——再開し続けても最後には諦める。
+        for _ in 0..10 {
+            script.schedule_read_failure(0, code);
+        }
+        let mut source = ArchiveSource::with_opener(script, std::time::Duration::ZERO, None)
+            .expect("open は成功する");
+
+        let err = ensure_not_truncated_in(&mut source, bytes.len() as u64, Path::new("test.rar"))
+            .expect_err("読み口が失敗し続けているのに判定できてしまった");
+        assert!(
+            matches!(&err, AppError::Io(e) if e.raw_os_error() == Some(code)),
+            "Io ではなく別の分類で戻った: {err:?}"
+        );
+    }
+
+    /// **一過性の失敗は開き直して再開すれば普通に判定できる**。
+    ///
+    /// `walk_blocks` はブロック境界へ `seek` して小さいヘッダーだけを読むので、本文中ほどの
+    /// 位置に read は来ない——最初の read（先頭 8 バイトの signature 判定、位置 0）に予定する。
+    #[test]
+    fn a_transient_source_failure_during_the_truncation_check_is_retried() {
+        use crate::infrastructure::local_filesystem::archive_source::testing::Script;
+        use windows::Win32::Foundation::ERROR_UNEXP_NET_ERR;
+
+        let bytes = std::fs::read(fixture_path("test.rar")).expect("fixture");
+        let code = ERROR_UNEXP_NET_ERR.0 as i32;
+        let script = Script::new(bytes.clone());
+        script.schedule_read_failure(0, code);
+        let opens = script.opens.clone();
+        let mut source = ArchiveSource::with_opener(script, std::time::Duration::ZERO, None)
+            .expect("open は成功する");
+
+        ensure_not_truncated_in(&mut source, bytes.len() as u64, Path::new("test.rar"))
+            .expect("一過性の失敗は再開して判定できるべき");
+        assert_eq!(opens.get(), 2, "初回 + 再開 1 回のはず");
     }
 }

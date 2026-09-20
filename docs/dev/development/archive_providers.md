@@ -98,9 +98,11 @@ Application
 新しい形式も同じにする。`AppError` を持たない呼び出し元は `archive_source::failure_or`
 （`failure_or_io` の戻りの型を固定しない本体）で同じ分類規則を自分のエラー型に載せる。
 
-例外は **rar** で、`unrar::Archive::new` が**パスから直接開く** API しか公開していないため
-乗っていない（`cancel` も受け取るだけで使わない。provider の `impl` 直前のコメント）。rar では
-NAS の瞬断は再開されない。lzh も #2149 までは同じ例外に数えていたが、`delharc::parse_file` は
+例外は **rar のエントリ走査**（`unrar::Archive::new`）だけで、**パスから直接開く** API しか
+公開していないため乗っていない（`cancel` も受け取るだけで使わない。provider の `impl` 直前の
+コメント）。unrar の走査中の NAS の瞬断は再開されない。一方、rar の切断検出
+`ensure_not_truncated`（#2150）の読み口は `ArchiveSource` に載っており、瞬断の再開と `cancel` が
+効く（#2122）。lzh も #2149 までは同じ例外に数えていたが、`delharc::parse_file` は
 `File::open` → `LhaDecodeReader::new(Read)` の便利関数にすぎず、`LhaDecodeReader::new` 自体は
 任意の `Read` を受け取る（`Seek` は要らない）ので、`open_lzh_with` で `ArchiveSource` に載せて
 tar と同じ形にした（開くのは `new` と同じ読み方の `begin_new`。#2161 の項）。
@@ -117,6 +119,10 @@ libunrar が OS のエラーコードを `ERAR_EOPEN` / `ERAR_EREAD` に畳ん�
 `CreateFile` を掛け直してから戻るので契約ではなく、採らない）。
 新しい形式のクレートも `Read`（＋必要なら `Seek`）を受け取る入口が無いなら同じ例外になるが、その場合は
 provider にその旨をコメントで残し、この段落の例外に足すこと。
+
+素の `File::open` 等が provider の非テスト行に戻らないことは `tests/archive_source_open_scan_test.rs`
+が走査で縛る（#2122。対象は `*_provider.rs` / `iso_provider/` / `local_filesystem/archive.rs` を
+glob で導出する）。
 
 理由は 3 つ。
 
@@ -398,8 +404,9 @@ enum を持つ（#866）。目的が違うため統合していない——閲�
   展開サイズで事前に判定し、上限を超えるエントリはエラーにする。判定が健全なのは libunrar が
   出力を申告値（`DestUnpSize`）でクランプするため。結果として、上限を超える RAR エントリの
   プレビューはメタ表示に、その中の `.lnk` / `.url` は従来経路へフォールバックする。
-- **失敗は `UnrarError::code` で分類する（#2141）**: `ArchiveSource` に乗らないので `SourceFailure`
-  の記録は無く、`classify` がファイル側のコード（`EOpen` / `EClose` / `EWrite` / `ECreate`）を
+- **失敗は `UnrarError::code` で分類する（#2141）**: unrar の読み口（エントリ走査）は
+  `ArchiveSource` に乗らないので `SourceFailure` の記録は無く、`classify` がファイル側のコード
+  （`EOpen` / `EClose` / `EWrite` / `ECreate`）を
   `Io`、それ以外を `ArchiveError` にする。`ERead` は `RARX_READ` と `RARX_FATAL`（書庫側の異常でも
   立つ）の合流なので `ArchiveError` 側。OS のエラーコードは libunrar が捨てるので `Io` でも
   `raw_os_error()` は `None`（上の「例外は rar」の段落）。
@@ -412,7 +419,8 @@ enum を持つ（#866）。目的が違うため統合していない——閲�
   （RAR4 `HEAD_SIZE` + `PACK_SIZE`（`LHD_LARGE` の上位 32 bit 込み）、RAR5 `vint HeadSize` +
   `vint DataSize`）だけで再現し、**一覧の完了・`exists` の `Ok(false)`・`read_entry` の
   「見つからない」の直前**で呼ぶ（見つかった側の `Ok(true)` は開かない）。切れていれば
-  `ArchiveError`、書庫を読めなければ `Io`。コストはエントリ数に比例する（ヘッダーごとの
+  `ArchiveError`、書庫を読めなければ `Io`。**この読み口は `ArchiveSource`**（#2122）なので、
+  unrar のエントリ走査と違って NAS の瞬断はここで再開される。コストはエントリ数に比例する（ヘッダーごとの
   seek + 小さな read をもう 1 周。クレートがブロック位置を出さないので避けられない）。libunrar の
   走査が正常終了した後にだけ呼ぶのでヘッダー CRC の検査は libunrar 任せ（RAR4 でヘッダーの途中で
   切れた書庫は先に `BadData` で止まる。RAR5 は `ReadHeader50` が CRC より先に `UnexpEndArcMsg` で

@@ -79,6 +79,9 @@ let config = TempConfig::new(); // 一時ディレクトリ内の空 config.toml
 `tests/temp_file_ownership_test.rs` が走査で縛っている（除外なし）。置き換え先を呼び出し側が
 決める `NamedTempFile::new_in(dir)` は対象外——本番コードの原子的な書き込みはこの形でよい。
 
+同型の走査として `tests/archive_source_open_scan_test.rs`（#2122）がある。書庫の読み口が
+素の `File::open` へ戻らないことを、対象を glob で導出したうえで非テスト行だけ検査する。
+
 **書くべき場面:** Win32 API 依存の操作（ファイル作成・削除・コピー・属性変更）の動作確認
 
 **書かなくてよい場面:** ビジネスロジックの分岐検証（それはユニットテストで行う）
