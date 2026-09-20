@@ -194,6 +194,10 @@ impl FileOperationController {
         // 重複ファイル検索（#879）の走査完了。同上。
         let duplicates = state.ui.pending_duplicate_scan.remove(&job_id);
 
+        // ブロックの解除（#1373）が実際に消した件数。取り出しはどの結末でも行い、エントリを
+        // 残さない。トーストは進捗ダイアログを閉じた後（この関数の末尾）。
+        let unblocked = state.ui.pending_unblock.remove(&job_id);
+
         // 新規フォルダー作成に続く move（#1412）。**実際に作られた場所**が要るので、
         // 完了通知が運ぶ生成物のパスをここで取り出す（`transfer_undo` は下の
         // `UndoController::handle_completion` へ渡すときに消費されるため、その前に読む）。
@@ -293,6 +297,22 @@ impl FileOperationController {
             // `Dedicated` は冒頭で早期 return 済み。ここへは来ない。
             CompletionRoute::Generic | CompletionRoute::Dedicated => {
                 Self::refresh_ui_after_op(state, window, operated_parent.map(|p| (p, op_type)))
+            }
+        }
+
+        // ブロックの解除（#1373）が成功して終わったら、消した件数をトーストで知らせる。列を
+        // 出していなければ画面上に変化が無く、フォルダーを再帰した結果は選択数からは分からない
+        // ため。失敗・キャンセルはエラー通知／利用者の意思なので数字は出さない。
+        if let Some(removed) = unblocked
+            && result.is_ok()
+        {
+            use crate::presentation::components::toast_notification::ToastOptions;
+            let count = removed.load(std::sync::atomic::Ordering::Relaxed);
+            if let Some(toast) = &mut state.ui.toast_manager {
+                toast.show(ToastOptions::info(crate::fl!(
+                    "toast-unblock-done",
+                    count = count
+                )));
             }
         }
 
@@ -1112,6 +1132,7 @@ mod tests {
             pending_op_labels: Default::default(),
             job_history: Default::default(),
             pending_apply_view_props: Default::default(),
+            pending_unblock: Default::default(),
             pending_folder_sync: Default::default(),
             pending_file_verify: Default::default(),
             pending_transfer_report: Default::default(),

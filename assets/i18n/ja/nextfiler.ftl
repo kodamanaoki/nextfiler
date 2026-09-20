@@ -40,6 +40,9 @@ toast-join-unsupported = この場所は結合に対応していません
 toast-join-needs-single-file = 結合するパートを 1 つ選んでください
 toast-join-not-a-part = 連番のパート（.001 / .002 …）ではありません: {$name}
 toast-attr-unsupported = この場所は属性変更に対応していません
+# ブロックの解除（Zone.Identifier の削除, #1373）
+toast-unblock-unsupported = この場所はブロックの解除に対応していません
+toast-unblock-done = {$count} 件のブロックを解除しました
 toast-properties-unsupported = この場所はプロパティの表示に対応していません
 toast-timestamp-unsupported = この場所はタイムスタンプ変更に対応していません
 toast-timestamp-shift-skipped = {$count} 個の項目をずらせませんでした（元の日時が分からないか、ずらした先が扱える範囲を超えます）
@@ -1074,6 +1077,9 @@ unblock-progress-collecting = 対象を集めています... ({$count} 件)
 menu-view-apply-viewprops = このフォルダー以下すべてに表示設定を適用(&S)
 confirm-apply-viewprops-title = 表示設定の一括適用
 confirm-apply-viewprops-message = このフォルダー以下のすべてのサブフォルダーに、現在の表示設定（表示モード・ソート・列・隠しファイル）を適用します。各サブフォルダーの個別設定は上書きされます。よろしいですか？
+# ブロックの解除の確認。選択にフォルダーが含まれるときだけ出す（#1373）
+confirm-unblock-title = ブロックの解除
+confirm-unblock-message = 選択した {$count} 件から Mark of the Web（Zone.Identifier）を取り除きます。フォルダーは配下をすべて再帰的に処理し、中のファイルとサブフォルダーもブロックが解除されます。続行しますか？
 confirm-edit-many-title = 複数のファイルを編集
 confirm-edit-many-message = { $count } 件のファイルをエディターで開きます。よろしいですか？
 confirm-user-command-many-title = 外部コマンドの繰り返し実行

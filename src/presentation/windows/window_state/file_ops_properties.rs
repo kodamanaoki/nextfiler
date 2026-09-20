@@ -603,6 +603,104 @@ impl FilePropertiesController {
         LayoutController::restore_focus(state);
     }
 
+    /// 選択項目のブロックを解除する（`IDM_FILE_UNBLOCK`, #1373）——`Zone.Identifier`
+    /// （Mark of the Web）ストリームの一括削除。Explorer のプロパティで 1 件ずつ行う
+    /// 「許可する」の一括版。
+    ///
+    /// - 対象は [`Self::collect_targets`]（一覧のマーク集合、無ければカーソル行。`..` は除外）。
+    /// - 能力判定は `WritableFileSystem::supports_zone_identifier_removal`（対応はローカル FS と
+    ///   ローカル基底の検索結果だけ）。非対応はトースト。
+    /// - **フォルダーが含まれるときだけ確認を出す**。フォルダーは配下を常に再帰するので、
+    ///   選択した数より多くの項目に触れる——その旨を訊く。ファイルだけなら無確認で投入する
+    ///   （害の無い操作で、Explorer の「許可する」も確認しない）。
+    /// - Undo 対象外。ストリームを作り直す逆操作には意味が無い。
+    ///
+    /// **ダイアログはここで開かず投函する**（#1940）。`&mut WindowState` を握ったまま
+    /// `MessageBoxW` へ入ると再入した `wnd_proc` の借用と重なる。対象は押した時点で確定させて
+    /// 連れていく（開くのは [`Self::confirm_unblock`]）。
+    pub fn handle_unblock(state: &mut WindowState, pane_index: usize, window: HWND) {
+        let (fs, items) = Self::collect_targets(state, pane_index);
+        let supported = fs
+            .as_writable()
+            .is_some_and(|w| w.supports_zone_identifier_removal());
+        if !supported {
+            Self::toast_warn(state, crate::fl!("toast-unblock-unsupported"));
+            return;
+        }
+        if items.is_empty() {
+            LayoutController::restore_focus(state);
+            return;
+        }
+        let has_folder = items.iter().any(|item| item.file_type.is_dir());
+        if has_folder {
+            post_modal(window, ModalDialogKind::UnblockConfirm { fs, items });
+        } else {
+            Self::start_unblock(state, fs, items);
+        }
+    }
+
+    /// ブロックの解除を確認し、承認されたらジョブを投入する
+    /// （[`ModalDialogKind::UnblockConfirm`] の配送先, #1373）。
+    ///
+    /// 借用は 3 区間（`popup_host` と同じ形）。門番（能力判定・対象の確定）は
+    /// [`Self::handle_unblock`] で済んでいる。
+    ///
+    /// # Safety
+    ///
+    /// UI スレッドから呼ぶこと。`window` はメインウィンドウであること。
+    pub(crate) unsafe fn confirm_unblock(
+        window: HWND,
+        fs: Arc<dyn FileSystem>,
+        items: Vec<FileItem>,
+    ) {
+        use crate::presentation::windows::window_state::popup_host;
+
+        // --- 1. 開く前 ---
+        let Some(dialog_service) = (unsafe { popup_host::state_of(window) })
+            .map(|state| state.services.dialog_service.clone())
+        else {
+            return;
+        };
+        // --- 2. モーダル中: 借用ゼロ ---
+        let title = crate::fl!("confirm-unblock-title");
+        let message = crate::fl!("confirm-unblock-message", count = items.len());
+        let confirmed = dialog_service.show_confirm_dialog(Some(window), &title, &message);
+        // --- 3. 閉じた後 ---
+        let Some(state) = (unsafe { popup_host::state_of(window) }) else {
+            return;
+        };
+        if !confirmed {
+            LayoutController::restore_focus(state);
+            return;
+        }
+        Self::start_unblock(state, fs, items);
+    }
+
+    /// 承認済み（または確認不要）のブロック解除を投入する（#1373）。
+    ///
+    /// 実際に消した件数はジョブと共有するカウンターに溜まり、完了通知で
+    /// `pending_unblock` から引いてトーストに出す（`FileOperationController` の完了処理）。
+    /// Undo 文脈は登録しない（不可逆）。
+    fn start_unblock(state: &mut WindowState, fs: Arc<dyn FileSystem>, items: Vec<FileItem>) {
+        let target = if items.len() == 1 {
+            items[0].name.clone()
+        } else {
+            crate::fl!("dialog-attr-target-multiple", count = items.len())
+        };
+        let roots: Vec<PathBuf> = items.into_iter().map(|item| item.path).collect();
+        let removed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let removed_for_job = removed.clone();
+        state.ui.current_op_label =
+            Some(OpLabel::new(crate::fl!("progress-operation-unblock")).with_target(target));
+        let job_id = FileOperationController::with_job_manager_history(state, None, |jm| {
+            jm.request_unblock_items(roots, fs, removed_for_job)
+        });
+        if let Some(id) = job_id {
+            state.ui.pending_unblock.insert(id, removed);
+        }
+        LayoutController::restore_focus(state);
+    }
+
     /// 対象ペインの現在 FS と選択項目（フォーカス行フォールバック込み）をまとめて取り出す。
     ///
     /// 親ディレクトリ擬似エントリ（`..`）は対象から除外する。`..` の `FileItem` は path が親
@@ -1642,5 +1740,133 @@ mod tests {
             FilePropertiesController::shifted_timestamps(&old_both, both, &out_of_range).is_none(),
             "表現できる範囲を外れる結果を投入してはならない"
         );
+    }
+
+    // ===== ブロックの解除（#1373）=====
+
+    /// 解除に対応する FS を据え、ジョブ投入まで見られる状態を作る。戻り値は
+    /// `(state, ペイン FS, ダイアログ)`。
+    fn state_for_unblock(
+        paths: Vec<&str>,
+    ) -> (WindowState, Arc<MockFileSystem>, Arc<MockDialogService>) {
+        let fs = Arc::new(MockFileSystem::new(paths).zone_identifier_removal());
+        let (mut state, dialogs) = create_test_state_observing_dialogs(fs.clone());
+        state.services.job_manager = Some(crate::application::job_manager::JobManager::new(
+            state.services.file_operation_notifier.clone(),
+        ));
+        (state, fs, dialogs)
+    }
+
+    fn dir_item(name: &str, path: &str) -> FileItem {
+        FileItem::new(
+            name.to_string(),
+            PathBuf::from(path),
+            FileType::Directory,
+            0,
+            None,
+            0,
+        )
+    }
+
+    /// 非対応 FS（`supports_zone_identifier_removal() == false`）ではジョブを起こさず、確認も
+    /// 出さない。トーストで返るだけ（`toast_manager` 未設定のテストでは無音）。
+    #[test]
+    fn unblock_on_unsupported_fs_submits_no_job_and_asks_nothing() {
+        let fs = Arc::new(MockFileSystem::new(vec![r"C:\dir\a.txt"]));
+        let (mut state, dialogs) = create_test_state_observing_dialogs(fs);
+        state.services.job_manager = Some(crate::application::job_manager::JobManager::new(
+            state.services.file_operation_notifier.clone(),
+        ));
+        focus_single_item(&mut state, file_item("a.txt", r"C:\dir\a.txt"));
+
+        with_modal_pump(&mut state, |s, w| {
+            FilePropertiesController::handle_unblock(s, 0, w)
+        });
+
+        assert!(
+            state.ui.pending_unblock.is_empty(),
+            "非対応 FS でジョブを起こしてはならない"
+        );
+        assert_eq!(state.ui.processing_tasks_count, 0);
+        assert!(dialogs.confirm_calls.lock().unwrap().is_empty());
+    }
+
+    /// ファイルだけの選択は**無確認で**投入する（Explorer の「許可する」も確認しない）。
+    /// 投入の記帳（`pending_unblock` の控え・処理中カウント）が揃うこと。
+    #[test]
+    fn unblock_with_only_files_submits_without_confirm() {
+        let (mut state, _fs, dialogs) = state_for_unblock(vec![r"C:\dir\a.txt"]);
+        focus_single_item(&mut state, file_item("a.txt", r"C:\dir\a.txt"));
+
+        with_modal_pump(&mut state, |s, w| {
+            FilePropertiesController::handle_unblock(s, 0, w)
+        });
+
+        assert!(
+            dialogs.confirm_calls.lock().unwrap().is_empty(),
+            "ファイルだけの選択で確認を出してはならない"
+        );
+        assert_eq!(
+            state.ui.pending_unblock.len(),
+            1,
+            "件数カウンターが控えられていない"
+        );
+        assert_eq!(state.ui.processing_tasks_count, 1);
+        assert!(
+            state.ui.undo.pending.is_empty(),
+            "不可逆な操作なので Undo 文脈を登録してはならない"
+        );
+    }
+
+    /// フォルダーが含まれる選択は確認を挟み、「いいえ」なら何も投入しない。
+    #[test]
+    fn unblock_with_a_folder_asks_first_and_cancel_submits_nothing() {
+        let (mut state, _fs, dialogs) = state_for_unblock(vec![r"C:\dir\sub"]);
+        focus_single_item(&mut state, dir_item("sub", r"C:\dir\sub"));
+        dialogs.push_confirm_result(false);
+
+        with_modal_pump(&mut state, |s, w| {
+            FilePropertiesController::handle_unblock(s, 0, w)
+        });
+
+        assert_eq!(
+            dialogs.confirm_calls.lock().unwrap().len(),
+            1,
+            "フォルダーを含む選択では確認を 1 回出すこと"
+        );
+        assert!(state.ui.pending_unblock.is_empty());
+        assert_eq!(state.ui.processing_tasks_count, 0);
+    }
+
+    /// フォルダーが含まれる選択で「はい」なら、確認のあとに投入される。
+    #[test]
+    fn unblock_with_a_folder_submits_after_confirmation() {
+        let (mut state, _fs, dialogs) = state_for_unblock(vec![r"C:\dir\sub"]);
+        focus_single_item(&mut state, dir_item("sub", r"C:\dir\sub"));
+        dialogs.push_confirm_result(true);
+
+        with_modal_pump(&mut state, |s, w| {
+            FilePropertiesController::handle_unblock(s, 0, w)
+        });
+
+        assert_eq!(dialogs.confirm_calls.lock().unwrap().len(), 1);
+        assert_eq!(state.ui.pending_unblock.len(), 1);
+        assert_eq!(state.ui.processing_tasks_count, 1);
+    }
+
+    /// `..` にカーソルがあるときは対象にしない（`collect_targets` の入口ガード、#1113 と同型）。
+    /// 通すと**カレントの親フォルダー**の配下を丸ごと再帰することになる。
+    #[test]
+    fn unblock_ignores_parent_dir_entry() {
+        let (mut state, _fs, dialogs) = state_for_unblock(vec![]);
+        focus_single_item(&mut state, parent_dir_entry());
+
+        with_modal_pump(&mut state, |s, w| {
+            FilePropertiesController::handle_unblock(s, 0, w)
+        });
+
+        assert!(dialogs.confirm_calls.lock().unwrap().is_empty());
+        assert!(state.ui.pending_unblock.is_empty());
+        assert_eq!(state.ui.processing_tasks_count, 0);
     }
 }

@@ -226,6 +226,8 @@ fn every_job_submission_path_sets_an_operation_label() {
         (OPERATIONS, "open_create_links"),
         (FILE_OPS_PROPERTIES, "open_attribute_change"),
         (FILE_OPS_PROPERTIES, "submit_timestamp_change"),
+        // ブロックの解除（#1373）。確認あり／なし両方の入口がここへ合流して投入する。
+        (FILE_OPS_PROPERTIES, "start_unblock"),
         (FILE_VERIFY, "start"),
         (FOLDER_SYNC, "start"),
         (FOLDER_SYNC, "open_preview"),

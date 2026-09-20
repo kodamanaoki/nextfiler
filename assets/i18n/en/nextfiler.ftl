@@ -40,6 +40,9 @@ toast-join-unsupported = Joining is not supported in this location
 toast-join-needs-single-file = Select a single part to join
 toast-join-not-a-part = Not a numbered part (.001, .002, ...): {$name}
 toast-attr-unsupported = Attribute change is not supported in this location
+# Unblock (Zone.Identifier removal, #1373)
+toast-unblock-unsupported = Unblock is not supported in this location
+toast-unblock-done = Unblocked {$count} item(s)
 toast-properties-unsupported = Showing properties is not supported in this location
 toast-timestamp-unsupported = Timestamp change is not supported in this location
 toast-timestamp-shift-skipped = {$count} item(s) could not be shifted (the original timestamp is unknown, or the result falls outside the supported range)
@@ -1084,6 +1087,9 @@ unblock-progress-collecting = Collecting targets... ({$count})
 menu-view-apply-viewprops = Apply view settings to all subfolders(&S)
 confirm-apply-viewprops-title = Apply view settings to subtree
 confirm-apply-viewprops-message = Apply the current view settings (view mode, sorting, columns, hidden files) to every subfolder below this folder? Each subfolder's individual settings will be overwritten.
+# Unblock confirmation, shown only when the selection contains folders (#1373)
+confirm-unblock-title = Unblock
+confirm-unblock-message = Remove the Mark of the Web (Zone.Identifier) from {$count} selected item(s)? Folders are processed recursively: every file and subfolder inside them will be unblocked too.
 confirm-edit-many-title = Edit multiple files
 confirm-edit-many-message = Open { $count } files in the editor?
 confirm-user-command-many-title = Run the command repeatedly

@@ -340,6 +340,11 @@ pub struct UIState {
     /// このエントリを引き、UI スレッド上で config へ一括適用・保存する（config 書き込みを
     /// UI スレッド単独に保つため、走査ジョブ自身は config に触れない）。
     pub pending_apply_view_props: HashMap<JobId, ApplyViewPropsPending>,
+    /// 実行中の `UnblockJob`（#1373）ごとの、実際に消した `Zone.Identifier` の件数（ジョブと
+    /// 共有するカウンター）。完了通知（`op_type=UNBLOCK_ITEMS`）でこのエントリを引き、件数を
+    /// トーストで知らせる。件数は完了通知に載らないため、投入時にここへ控える
+    /// （`pending_apply_view_props` の `collected` と同じ形）。
+    pub pending_unblock: HashMap<JobId, Arc<std::sync::atomic::AtomicUsize>>,
     /// 実行中のフォルダー同期の走査ジョブ（#940）ごとの、収集先と左右の素性。完了通知
     /// （`op_type=SYNC_SCAN`）でこのエントリを引き、プレビュー → 実行ジョブ投入へ繋ぐ。
     /// 走査中にペインが動いても投入時の対象へ同期するため、パスと FS をここに抱えておく。

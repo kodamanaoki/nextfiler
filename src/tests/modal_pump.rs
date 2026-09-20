@@ -175,6 +175,7 @@ fn cannot_pump(kind: &ModalDialogKind) -> Option<&'static str> {
         // --- `DialogService` 越し（モックが答える）。回してよい。---
         K::ExitConfirm { .. }
         | K::ApplyViewPropsConfirm { .. }
+        | K::UnblockConfirm { .. }
         | K::BulkEditConfirm { .. }
         | K::UserCommandBulkConfirm { .. }
         | K::TransferConfirm { .. }
