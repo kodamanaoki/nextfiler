@@ -97,7 +97,7 @@ fn target_files() -> Vec<PathBuf> {
 /// 切り出しは「テスト専用領域はファイル末尾の `mod tests` 1 つ」という現状の慣習に依存する。
 /// 慣習が崩れて `#[cfg(test)]` の後ろに本番コードが続くと、そこは走査の外へ落ちて**黙って盲目に
 /// なる**ので、前提のほうを検査にする: 列 0 の `#[cfg(test)]` は高々 1 個で、付く項目は `mod`、
-/// その閉じ `}`（列 0）より後ろに空行以外が無いこと。崩したときはこの関数を領域単位の判定へ広げる
+/// その閉じ `}`（列 0 の `}` だけの行）が在って、より後ろに空行以外が無いこと。崩したときはこの関数を領域単位の判定へ広げる
 /// （`tests/architecture_dependency_doc_test.rs` の `classify_lines` がその形）。
 fn production_region<'a>(src: &'a str, name: &str) -> &'a str {
     let (cut, markers) = first_top_level_cfg_test(src);
@@ -140,6 +140,14 @@ fn production_region<'a>(src: &'a str, name: &str) -> &'a str {
             closed = true;
         }
     }
+    // 閉じが見つからない形（外部宣言 `mod tests;`・`} // tests` のような閉じ行）は、上の後続検査が
+    // 1 行も見ないまま通るので、閉じ自体を必須にする（PR#2172 レビュー P2）。
+    assert!(
+        closed,
+        "{name}: `#[cfg(test)]` の項目の閉じ `}}`（列 0 の `}}` だけの行）が見つからない。\
+         外部宣言 `mod tests;` や `}} // …` の閉じ行では、以降の本番コードを走査が見られない。\
+         テスト専用領域はインラインの `mod tests {{ … }}` にすること"
+    );
     &src[..cut]
 }
 
@@ -366,6 +374,20 @@ fn a_second_top_level_cfg_test_is_rejected() {
 fn a_cfg_test_on_a_non_module_item_is_rejected() {
     let src = "fn prod() {}\n#[cfg(test)]\nuse x;\nfn late() {}\n";
     production_region(src, "use_item");
+}
+
+#[test]
+#[should_panic(expected = "が見つからない")]
+fn an_external_test_module_declaration_is_rejected() {
+    let src = "fn prod() {}\n#[cfg(test)]\nmod tests;\nfn late() {}\n";
+    production_region(src, "external_mod");
+}
+
+#[test]
+#[should_panic(expected = "が見つからない")]
+fn a_test_module_closed_with_a_trailing_comment_is_rejected() {
+    let src = "fn prod() {}\n#[cfg(test)]\nmod tests {\n    fn t() {}\n} // tests\nfn late() {}\n";
+    production_region(src, "commented_close");
 }
 
 #[test]
