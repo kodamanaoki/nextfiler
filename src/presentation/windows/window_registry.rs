@@ -8,8 +8,8 @@
 //!   同時に更新し、使い捨ての refresh token を持つサービス（Box）で片方が invalid_grant になる。
 //!
 //! それと **プロセスの終わり**。`PostQuitMessage` は最後の窓が壊れたときだけ呼ぶ。
-//! **セッション終了**（`WM_ENDSESSION`）は窓を壊さずプロセスごと終わるので、台帳の全窓を
-//! [`Registry::end_session_save_order`] の順で保存する（#2194）。
+//! **セッション終了**（`WM_ENDSESSION`）は窓を壊さずプロセスごと終わるので、primary が受けた
+//! ときに台帳の全窓を [`Registry::end_session_save_order`] の順で保存する（#2194）。
 //!
 //! 台帳の中身は [`Registry`]（Win32 非依存）で、順序の規約はそこに書いてある。静的な実体は
 //! このモジュールの関数からしか触らず、`WM_NCCREATE` / `WM_ACTIVATE` / `WM_DESTROY`
@@ -113,8 +113,8 @@ impl Registry {
     /// `save_config` は読んで重ねて書くので、**後に書いた窓が `[window]` を決める**。
     /// 「最後に閉じた窓が次回起動の既定」（#798）に合わせ、最後にアクティブだった窓
     /// （[`most_recent`](Self::most_recent)）を**末尾**に置く＝ [`all`](Self::all) の逆順。
-    /// `WM_ENDSESSION` はどの窓にも届き、どの窓が受けても同じ順で全窓を書くので、
-    /// OS が窓へ届ける順に既定が左右されない。
+    /// `WM_ENDSESSION` はどの窓にも届くが、この順で全窓を書くのは primary が受けた 1 回だけ
+    /// （`main_window/lifecycle.rs`）。OS が窓へ届ける順に既定が左右されない。
     pub fn end_session_save_order(&self) -> Vec<isize> {
         self.order.iter().rev().map(|e| e.hwnd).collect()
     }

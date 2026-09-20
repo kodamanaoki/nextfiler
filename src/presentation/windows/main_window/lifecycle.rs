@@ -455,9 +455,10 @@ pub unsafe fn handle(
         // この後はシステムがプロセスを終えるので `WM_DESTROY` は来ず、ここで保存しないと
         // 最後のウィンドウ状態が失われる（#2194）。`wParam == 0` は取り消しなので何もしない。
         // `lParam`（`ENDSESSION_CLOSEAPP` / `CRITICAL` / `LOGOFF`）は区別しない——どの理由でも
-        // 壊す経路は通らない。
+        // 壊す経路は通らない。保存のバッチを走らせるのは台帳の primary（最古の生存窓）が
+        // 受けたときだけ（`save_all_for_end_session` の doc）。
         WM_ENDSESSION => {
-            if wparam.0 != 0 {
+            if wparam.0 != 0 && crate::presentation::windows::window_registry::is_primary(hwnd) {
                 unsafe { save_all_for_end_session() };
             }
             Some(LRESULT(0))
@@ -493,11 +494,15 @@ pub unsafe fn handle(
 /// セッション終了で台帳の全窓ぶん config を保存する（#2194）。
 ///
 /// `WM_ENDSESSION` は台帳の窓それぞれに届くが、受けた窓だけを書くと既定（`[window]`）が
-/// OS の配る順で決まる。どの窓が受けても [`end_session_save_order`] の順（最後にアクティブ
-/// だった窓が末尾）で全窓を書くことで、何度走っても末尾は同じ窓になる（冪等）。N 窓なら
-/// 終了時に N² 回の小さな `load` + `save` が走るが、それは許容する——プロセス単位で
-/// 「保存済み」の旗を持たないのは、Restart Manager（force なし）が `WM_ENDSESSION` を送っても
-/// プロセスは生き残るからで、旗を立てると次の本物のシャットダウンで保存されない。
+/// OS の配る順で決まる。そこで [`end_session_save_order`] の順（最後にアクティブだった窓が
+/// 末尾）で全窓を書く。ただし窓ごとに走らせると N 窓で N² 回の `load` + `save` になる
+/// （各バッチが `[window]` を書き替えるので無変更スキップも効かず、終了通知の応答時間を
+/// 食う——PR レビュー P2）ので、バッチは**台帳の primary が受けた 1 回だけ**。代表を
+/// primary（最古の生存窓）にするのは、`most_recent` だと配達の合間の `WM_ACTIVATE` で
+/// 代表が移り、どの窓も自分を代表と見ないまま終わる筋があるから（primary は `unregister`
+/// でしか変わらない）。プロセス単位の「保存済み」旗にしないのは、Restart Manager（force
+/// なし）が `WM_ENDSESSION` を送ってもプロセスは生き残るからで、旗を立てると次の本物の
+/// シャットダウンで保存されない。
 ///
 /// [`end_session_save_order`]: crate::presentation::windows::window_registry::end_session_save_order
 ///
