@@ -2377,33 +2377,45 @@ mod tests {
         drop(held);
     }
 
-    /// シェル名前空間（ごみ箱等）は確かめない。
+    /// シェル名前空間（ごみ箱等）と、それを基底にした検索結果は確かめない（#2164）。
     ///
-    /// `ShellFileSystem::get_item` は `SHCreateItemFromParsingName`＝COM を初期化したスレッドで
-    /// しか成功しない呼び出しで、確認ワーカーは初期化していない。しかも実装はパース失敗を一律
-    /// `PathNotFound` へ落とすので、通すと**健在のごみ箱を「消えた」と読んで**表示中の場所から
-    /// 飛ばしてしまう。
+    /// `ShellFileSystem` の存在確認は `SHCreateItemFromParsingName`＝COM を初期化したスレッドで
+    /// しか成功しない呼び出しで、確認ワーカーは初期化していない。しかも `try_exists` を上書き
+    /// しておらず既定の `Ok(exists())` が失敗を `false` に畳むので、通すと**健在のごみ箱を
+    /// 「確かに無い」と読んで**しまう。`search://` の `try_exists` は基底へ委譲するので、
+    /// ごみ箱基点の検索（#1586）も同じ理由で入口から外す——ガードを `is_shell()` に戻す変異は
+    /// 2 つ目の場所で落ちる。
     #[test]
     fn cloud_existence_probe_is_not_started_for_shell_namespaces() {
-        let mut state = create_test_state();
-        let (fs, _rx, gate) = probing_fs(&[]);
-        let held = gate.lock().unwrap();
-        {
-            let nav = &mut state.ui.pane_manager.panes[0].active_tab_mut().navigator;
-            // ごみ箱の parsing name。
-            nav.set_current_path_for_test(VirtualPath::Shell(
-                "::{645FF040-5081-101B-9F08-00AA002F954E}".to_string(),
-            ));
-            nav.set_current_fs_for_test(fs);
-        }
+        use crate::domain::virtual_path::SearchQuery;
+        // ごみ箱の parsing name。
+        let recycle_bin =
+            VirtualPath::Shell("::{645FF040-5081-101B-9F08-00AA002F954E}".to_string());
+        let search_over_bin = VirtualPath::Search {
+            base: Box::new(recycle_bin.clone()),
+            query: SearchQuery::new("report"),
+        };
+        for place in [recycle_bin, search_over_bin] {
+            let mut state = create_test_state();
+            let (fs, _rx, gate) = probing_fs(&[]);
+            let held = gate.lock().unwrap();
+            {
+                let nav = &mut state.ui.pane_manager.panes[0].active_tab_mut().navigator;
+                nav.set_current_path_for_test(place.clone());
+                nav.set_current_fs_for_test(fs);
+            }
 
-        assert!(!DirWatcherController::begin_existence_probe(
-            &mut state,
-            HWND(std::ptr::null_mut()),
-            0
-        ));
-        assert!(!existence_probe_in_flight(&state, 0));
-        drop(held);
+            assert!(
+                !DirWatcherController::begin_existence_probe(
+                    &mut state,
+                    HWND(std::ptr::null_mut()),
+                    0
+                ),
+                "{place:?}"
+            );
+            assert!(!existence_probe_in_flight(&state, 0), "{place:?}");
+            drop(held);
+        }
     }
 
     /// 確認結果が届いたら、クラウドのペインが**実際に**祖先へ移ること（Issue #1310 の完了条件）。

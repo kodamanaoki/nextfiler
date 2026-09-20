@@ -476,10 +476,11 @@ pub fn get_item(path: &Path) -> Result<FileItem, AppError> {
     unsafe {
         // 不在は [`AppError::PathNotFound`] として分類する（#1673）。ただし
         // [`is_no_match`] のとおりコードだけでは不在と言い切れず、実在するドライブの
-        // ルートもここへ来る（#1620）。`PathNotFound` は上位で「確かに無い」——表示中の
-        // フォルダーから離れてよい——と読まれる（`presence_from_app_error`。表示中パスの
-        // 列挙失敗を `directory_listing_controller` がこれで振り分ける）ので、`exists()` が
-        // 真なら名乗らずに [`AppError::Io`]（＝判定不能な「在る側」）のままにする。
+        // ルートもここへ来る（#1620）。`PathNotFound` はコードベース全体で「確かに無い」の
+        // 契約（`exists_from_lookup` / `presence_from_app_error` がそれだけを「無い」に写す。
+        // 後戻りできない動作——表示中のフォルダーから離れる・タグを掃除する——の根拠になる）
+        // なので、判定不能なものに名乗らせない。`exists()` が真なら [`AppError::Io`]
+        // （＝判定不能な「在る側」）のままにする。
         let handle = match FindFirstFileW(PCWSTR(path_wide.as_ptr()), &mut find_data) {
             Ok(h) => h,
             Err(e) => {

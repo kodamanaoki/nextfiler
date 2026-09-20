@@ -271,7 +271,7 @@ UI スレッド
 | --- | --- | --- |
 | 判定手段 | `path_presence()`（`GetFileAttributesW`） | `FileSystem::try_exists()`（#2164）。`Ok(false)` が「確かに無い」、`Err` は `presence_from_app_error()` で振り分け |
 | 起こす場所 | 1 秒周期の `WM_TIMER` | 列挙完了（`handle_list_dir_complete`）— 再列挙 (`Replace`) の成功時と、表示中パスの列挙が「確かに無い」で失敗したとき |
-| 「確かに無い」 | `ERROR_FILE_NOT_FOUND` / `ERROR_PATH_NOT_FOUND` / `ERROR_INVALID_NAME` / `ERROR_INVALID_DRIVE` | `AppError::PathNotFound`（各 FS が HTTP 404 や `NoSuchFile` から落とす。Google Drive はごみ箱内の 200 + `trashed: true` も、#2165） |
+| 「確かに無い」 | `ERROR_FILE_NOT_FOUND` / `ERROR_PATH_NOT_FOUND` / `ERROR_INVALID_NAME` / `ERROR_INVALID_DRIVE` | `try_exists` の `Ok(false)`。クラウド・接続型は `AppError::PathNotFound`（各 FS が HTTP 404 や `NoSuchFile` から落とす。Google Drive はごみ箱内の 200 + `trashed: true` も、#2165）を写したもの。書庫は provider の `exists`、`search://` は基底フォルダー、`tag://{id}` はタグ定義の不在（#2164） |
 
 起こし方は FS の種類で分けているが、**右列の引き金（列挙の失敗が「確かに無い」だったとき）自体は FS で
 ゲートしていない**。ローカル FS も `AppError::PathNotFound` を返すようになったので（#1673。それ以前は

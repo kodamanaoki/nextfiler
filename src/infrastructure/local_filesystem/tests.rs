@@ -2748,10 +2748,9 @@ fn get_item_cannot_read_a_drive_root() {
         "FindFirstFileW はルートを検索できない（読めるようになったら入口のガードを見直す）"
     );
     // ただし **`PathNotFound` は名乗らない**（#1673）。ルートは `ERROR_FILE_NOT_FOUND` で
-    // 失敗するが実在しており、`PathNotFound` は上位で「確かに無い」＝表示中のフォルダーから
-    // 離れてよい、と読まれる（`presence_from_app_error`。表示中パスの列挙失敗を
-    // `directory_listing_controller` がこれで振り分ける）。コードだけで
-    // 分類するとそこが「消えた」側へ倒れる。
+    // 失敗するが実在しており、`PathNotFound` はコードベース全体で「確かに無い」の契約
+    // （`exists_from_lookup` / `presence_from_app_error` がそれだけを「無い」に写し、後戻り
+    // できない動作の根拠になる）。コードだけで分類するとそこが「消えた」側へ倒れる。
     assert!(
         !matches!(res, Err(crate::domain::error::AppError::PathNotFound(_))),
         "実在するルートを不在として分類してはならない"
