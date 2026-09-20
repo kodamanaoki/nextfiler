@@ -201,9 +201,16 @@ pub fn apply(config: &AppConfig) -> Vec<ApplyFailure> {
 /// host が `TaskbarCreated` でアイコンを出し直せた（あるいは出せなくなった）ことを反映する。
 /// 「隠してよいか」はアイコンの実在に結んであるので、ここを通さないと再起動後の × が
 /// 壊す側（あるいは戻せない側）へ倒れたままになる。
+///
+/// 出し直せなかったときは、**再起動前から格納されていた窓を表示する**（トレイを off にした
+/// 経路と同じ）。アイコンが無いのに隠れたままだと、ホットキー未設定なら UI から戻せない
+/// （PR #2185 レビュー）。
 pub(crate) fn note_tray_icon_shown(shown: bool) {
     TRAY_ENABLED.store(shown, Ordering::Relaxed);
     applied().tray = shown;
+    if !shown {
+        show_hidden_windows();
+    }
 }
 
 /// トレイアイコンが出ているか（＝格納が効いているか）。

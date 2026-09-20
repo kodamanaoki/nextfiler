@@ -406,21 +406,9 @@ pub unsafe fn handle(
         // （台帳には残り、復帰は `resident::activate` / `bring_to_front`）。
         WM_CLOSE => {
             use crate::presentation::windows::resident::CloseDisposition;
-            use windows::Win32::UI::WindowsAndMessaging::{DestroyWindow, SW_HIDE, ShowWindow};
+            use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
             match CloseDisposition::current() {
-                CloseDisposition::Hide => {
-                    // 利用者にとっては「閉じた」瞬間なので、壊す経路（`WM_DESTROY`）と同じく
-                    // ここで config を保存する。格納したままシャットダウンされると
-                    // `WM_DESTROY` は来ない（`WM_ENDSESSION` は保存しない）ので、隠すだけだと
-                    // ×を押した状態が何も残らない。
-                    if !state_ptr.is_null() {
-                        let state = unsafe { &mut *state_ptr };
-                        if state.services.config_repository.is_some() {
-                            LayoutController::save_config(state, Some(hwnd));
-                        }
-                    }
-                    let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
-                }
+                CloseDisposition::Hide => unsafe { hide_to_tray(hwnd, state_ptr) },
                 CloseDisposition::Destroy => {
                     let _ = unsafe { DestroyWindow(hwnd) };
                 }
@@ -431,12 +419,12 @@ pub unsafe fn handle(
         // `DefWindowProc` に任せる（`SC_MINIMIZE` 以外のシステムコマンドも同じ）。
         WM_SYSCOMMAND => {
             use crate::presentation::windows::resident::CloseDisposition;
-            use windows::Win32::UI::WindowsAndMessaging::{SC_MINIMIZE, SW_HIDE, ShowWindow};
+            use windows::Win32::UI::WindowsAndMessaging::SC_MINIMIZE;
             // 下位 4 ビットはシステムが内部で使う（Alt+Space からの経路等）ので落として比べる。
             if (wparam.0 & 0xFFF0) as u32 == SC_MINIMIZE
                 && CloseDisposition::current() == CloseDisposition::Hide
             {
-                let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
+                unsafe { hide_to_tray(hwnd, state_ptr) };
                 Some(LRESULT(0))
             } else {
                 None
@@ -490,6 +478,26 @@ pub unsafe fn handle(
         }
         _ => None,
     }
+}
+
+/// 主窓をトレイへ格納する（#1441）。`WM_CLOSE` と `SC_MINIMIZE` の両方がここを通る。
+///
+/// 利用者にとっては「閉じた」瞬間なので、壊す経路（`WM_DESTROY`）と同じく**隠す前に** config を
+/// 保存する。格納したままシャットダウンされると `WM_DESTROY` は来ない（`WM_ENDSESSION` は
+/// 保存しない）ので、隠すだけだと ×／最小化を押した時点の配置とタブ列が何も残らない。
+///
+/// # Safety
+///
+/// `state_ptr` は `hwnd` の `GWLP_USERDATA` か null であること。UI スレッドから呼ぶこと。
+unsafe fn hide_to_tray(hwnd: HWND, state_ptr: *mut WindowState) {
+    use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, ShowWindow};
+    if !state_ptr.is_null() {
+        let state = unsafe { &mut *state_ptr };
+        if state.services.config_repository.is_some() {
+            LayoutController::save_config(state, Some(hwnd));
+        }
+    }
+    let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
 }
 
 /// # Safety
