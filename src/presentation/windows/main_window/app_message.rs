@@ -796,6 +796,12 @@ pub enum ModalDialogKind {
             crate::presentation::windows::window_state::directory_listing_controller::ArchivePasswordRequest,
         >,
     },
+    /// 書庫のパスワードを明示コマンドで預ける（#2177）。配送先は
+    /// `ArchivePasswordController::open_entry`。`ArchivePassword` が列挙の失敗から来るのに対し、
+    /// こちらは利用者が押した時点の対象を運ぶ。
+    ArchivePasswordEntry {
+        archive: crate::domain::archive_identity::ArchiveIdentity,
+    },
     /// フォルダー同期の実行前プレビュー（#940, ダイアログの投函は #1942）。
     ///
     /// 走査の結果は完了時点で確定しているので、`pending` ごと連れていく（完了後にペインから

@@ -314,6 +314,7 @@ args = "$D $O"
 | `preview-prev` | `prev-file` `previous-file` | プレビューを前のファイルへ戻す | ○ |
 | `preview-slideshow` | `slideshow` `preview-slideshow-toggle` | プレビューのスライドショーを開始 / 停止 | ○ |
 | `archive-encoding` | `zip-encoding` `archive-charset` | 書庫のファイル名の文字コードを指定 | ○ |
+| `archive-password` | `archive-key` `zip-password` | 書庫のパスワードを入力 | ○ |
 | `apply-view-props` | — | このフォルダー以下すべてに表示設定を適用 | — |
 | `reset-view-props` | `reset-view` `default-view` | このフォルダーの表示設定を既定に戻す | ○ |
 | `settings` | `config` `preferences` `options` | 設定 | ○ |

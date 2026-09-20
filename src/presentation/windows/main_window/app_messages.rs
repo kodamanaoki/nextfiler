@@ -1819,6 +1819,11 @@ pub(crate) unsafe fn open_modal_dialog(
             Kind::ArchivePassword { request } => {
                 DirectoryListingController::open_archive_password(hwnd, *request)
             }
+            Kind::ArchivePasswordEntry { archive } => {
+                crate::presentation::windows::window_state::ArchivePasswordController::open_entry(
+                    hwnd, archive,
+                )
+            }
             Kind::SyncPreview { pending } => FolderSyncController::open_preview(hwnd, *pending),
             Kind::FileVerify { pending } => FileVerifyController::open_result(hwnd, *pending),
             Kind::DuplicateResult { pending } => {

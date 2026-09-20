@@ -246,6 +246,10 @@ define_menu_ids! {
     /// 開き、選んだコードページを**その書庫だけ**に効かせる。指定は一覧（閲覧）と展開の双方へ
     /// 同時に効き（#1283 の不変条件）、セッション限りで設定ファイルには残らない。
     IDM_ARCHIVE_ENCODING;
+    /// 書庫のパスワードを利用者が明示的に預ける（#2177）。中身だけ暗号化した書庫は一覧が通るので
+    /// 鍵を尋ねる合流点に届かず、rar は展開対象外なので展開ジョブのプロンプトも無い。押すと同じ
+    /// パスワードダイアログが開き、`ArchivePassword` へ預けてプレビューを描き直す。セッション限り。
+    IDM_ARCHIVE_PASSWORD;
     /// 親フォルダーへ移動（#677）。コマンドバーの「上へ」とコマンドパレットから呼ぶ。
     /// メニューバーには載せない（Backspace と重複するため）。
     IDM_NAV_UP;
@@ -1074,6 +1078,9 @@ const MENUBAR: &[MenuSection] = &[
             // プレビュー側の隣に置く。対象（選択中の書庫 / 今いる書庫）が無いときはコントローラー
             // 側がトーストで返すため、ここは常設でよい。
             MenuNode::Item(IDM_ARCHIVE_ENCODING),
+            // 書庫のパスワード（#2177）。同じ「書庫の読み方を指定する」操作なので文字コードの隣。
+            // 対象が無いときはコントローラー側がトーストで返すため常設でよい。
+            MenuNode::Item(IDM_ARCHIVE_PASSWORD),
             MenuNode::Separator,
             MenuNode::Item(IDM_VIEW_APPLY_VIEWPROPS),
             // 個別設定を捨てて既定へ戻す（#1492）。一括適用の逆向きなので同じ帯へ並べる。
@@ -1407,6 +1414,7 @@ mod tests {
             None
         );
         assert_eq!(archive_encoding_cmd_index(IDM_ARCHIVE_ENCODING), None);
+        assert_eq!(archive_encoding_cmd_index(IDM_ARCHIVE_PASSWORD), None);
         assert_eq!(archive_encoding_cmd_index(ENCODING_CMD_FIRST), None);
         assert_eq!(archive_encoding_cmd_index(ENCODING_CMD_LAST), None);
         assert_eq!(archive_encoding_cmd_index(USER_CMD_FIRST), None);
