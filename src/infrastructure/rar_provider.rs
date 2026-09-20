@@ -20,9 +20,9 @@ fn normalize_path(name: &str) -> String {
 }
 
 // この provider のエントリ走査（`Archive::new`、パスから直接開く）は `ArchiveSource` を
-// 経由せず、`cancel` も受け取るだけで使わない（#2090）。読み口の失敗の分類は `classify` が
+// 経由せず、そこでは `cancel` を使わない（#2090）。読み口の失敗の分類は `classify` が
 // `UnrarError::code` で行う（#2141）。一方、切断検出 `ensure_not_truncated`（#2150）の読み口は
-// `ArchiveSource` に載っており、そこでは瞬断の再開と `cancel` が効く（#2122）。
+// `ArchiveSource` に載っており、瞬断が再開され、`cancel` はその再開待ちの打ち切りに効く（#2122）。
 
 /// `unrar` の失敗を、環境側（I/O）か書庫側かで `AppError` に振り分ける（#2141）。
 ///
@@ -1168,9 +1168,11 @@ mod tests {
 
     // ---- #2122: 切断検出（`ensure_not_truncated`）の読み口は `ArchiveSource` ----
 
-    /// **読み口が `ArchiveSource` でない、あるいは失敗を再開せず最初の失敗で抜ける変異で落ちる**。
+    /// **読み口の失敗を `ArchiveError` に潰す／`Unverifiable` に倒す変異で落ちる**。
     /// `ensure_not_truncated_in` は `walk_blocks` の `io::Error` をそのまま `Io` へ包むので、
     /// `ArchiveSource` が再開を使い切って返す最後の失敗の `raw_os_error` がそのまま出る。
+    /// 外側の `ensure_not_truncated` が素の `File::open` に戻る変異はここでは捕まらない——
+    /// それを止めるのは `tests/archive_source_open_scan_test.rs`。
     #[test]
     fn a_source_failure_during_the_truncation_check_is_reported_as_io() {
         use crate::infrastructure::local_filesystem::archive_source::testing::Script;

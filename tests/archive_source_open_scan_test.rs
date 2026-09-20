@@ -18,13 +18,14 @@
 //!
 //! 走査対象は**列挙せず導出する**（#2088 の数え漏れの再発を防ぐ）:
 //!
-//! - `src/infrastructure/` 直下の `*_provider.rs`
-//! - `src/infrastructure/iso_provider/` 配下
-//! - `src/infrastructure/local_filesystem/archive.rs`（作成側・展開側）
+//! - `src/infrastructure/` 直下の `*_provider.rs` と、その子モジュール `*_provider/` 配下
+//!   （`iso_provider/udf.rs` がその形。`mod.rs` を使わない分割規約に合わせる）
+//! - `src/infrastructure/local_filesystem/archive.rs`（作成側・展開側）と `archive/` 配下
 //!
 //! 各ファイルの**非テスト行**（列 0 の `#[cfg(test)]` より前）に、ファイルを読みで開く素の形を
 //! 1 件も許さない。`File::open(` だけを禁じると `OpenOptions::new().read(true).open(` や
-//! `fs::read(` で同じことが書けるので、読み口を自前で作れる形をまとめて塞ぐ。
+//! `fs::read(`、`.map(File::open)` で同じことが書けるので、読み口を自前で作れる関数のパスを
+//! 識別子境界で塞ぐ。
 //!
 //! # 対象にしないもの
 //!
@@ -45,15 +46,17 @@ mod common;
 use common::{lex, line_of, rel, rust_files};
 use std::path::PathBuf;
 
-/// 禁じる形。どれも「パスから読み口を自分で作る」呼び出しの開き括弧まで。
+/// 禁じる形。どれも「パスから読み口を自分で作る」関数のパス。
 ///
-/// 直前が識別子の一部なら別の型（`TempFile::open(` など）として通す。
+/// 開き括弧まで含めない。`.map(File::open)` のように**関数値として渡す**形も同じ読み口を作るので、
+/// 境界は識別子文字で取る: 直前が識別子の一部なら別の型（`TempFile::open`）、直後が識別子の
+/// 一部なら別の関数（`fs::read_dir`）として通す。
 const BANNED: &[&str] = &[
-    "File::open(",
-    "File::options(",
-    "OpenOptions::new(",
-    "fs::read(",
-    "fs::read_to_string(",
+    "File::open",
+    "File::options",
+    "OpenOptions::new",
+    "fs::read",
+    "fs::read_to_string",
 ];
 
 /// 集約先。ここが空振りしていないことは [`the_sanctioned_entry_is_alive`] が別に見る。
@@ -63,15 +66,23 @@ const OWNER: &str = "src/infrastructure/local_filesystem/archive_source.rs";
 const MISSED_ONCE: &str = "src/infrastructure/iso_provider/udf.rs";
 
 /// 走査対象か。パスの形だけで決め、ファイル名を列挙しない。
+///
+/// このリポジトリは `mod.rs` を使わず `foo.rs` + `foo/` でモジュールを分割する（`iso_provider.rs` と
+/// `iso_provider/udf.rs` がその形）。したがって `*_provider.rs` と対になる `*_provider/` 配下、
+/// `local_filesystem/archive.rs` と対になる `local_filesystem/archive/` 配下も対象に入れる。
+/// `iso_provider/` を名指しにすると、次に分割された provider の子モジュールが黙って走査の外へ落ちる。
 fn is_target(rel: &str) -> bool {
     const INFRA: &str = "src/infrastructure/";
     let Some(under_infra) = rel.strip_prefix(INFRA) else {
         return false;
     };
+    let (head, _) = under_infra.split_once('/').unwrap_or((under_infra, ""));
     let provider_at_top = under_infra.ends_with("_provider.rs") && !under_infra.contains('/');
+    let provider_submodule = head.ends_with("_provider") && under_infra.contains('/');
     provider_at_top
-        || under_infra.starts_with("iso_provider/")
+        || provider_submodule
         || under_infra == "local_filesystem/archive.rs"
+        || under_infra.starts_with("local_filesystem/archive/")
 }
 
 fn target_files() -> Vec<PathBuf> {
@@ -85,8 +96,8 @@ fn target_files() -> Vec<PathBuf> {
 ///
 /// 切り出しは「テスト専用領域はファイル末尾の `mod tests` 1 つ」という現状の慣習に依存する。
 /// 慣習が崩れて `#[cfg(test)]` の後ろに本番コードが続くと、そこは走査の外へ落ちて**黙って盲目に
-/// なる**ので、前提のほうを検査にする: 列 0 の `#[cfg(test)]` は高々 1 個で、その項目の閉じ `}`
-/// （列 0）より後ろに空行以外が無いこと。崩したときはこの関数を領域単位の判定へ広げる
+/// なる**ので、前提のほうを検査にする: 列 0 の `#[cfg(test)]` は高々 1 個で、付く項目は `mod`、
+/// その閉じ `}`（列 0）より後ろに空行以外が無いこと。崩したときはこの関数を領域単位の判定へ広げる
 /// （`tests/architecture_dependency_doc_test.rs` の `classify_lines` がその形）。
 fn production_region<'a>(src: &'a str, name: &str) -> &'a str {
     let (cut, markers) = first_top_level_cfg_test(src);
@@ -100,10 +111,23 @@ fn production_region<'a>(src: &'a str, name: &str) -> &'a str {
         return src;
     };
 
-    // 閉じ `}`（列 0）より後ろに本番コードが続いていないこと。
+    // 付く項目が `mod` で、その閉じ `}`（列 0）より後ろに本番コードが続いていないこと。
+    // `#[cfg(test)] use …;` に付けて本番の関数が 1 つ続く形は、2 個目の目印も閉じ `}` の後続も
+    // 無いので、項目の種類を見ないと黙って通る。
     let tail = &src[cut..];
     let mut lines = tail.lines();
     lines.next(); // `#[cfg(test)]` 自身
+    let item = lines
+        .clone()
+        .find(|l| !l.trim().is_empty() && !l.starts_with('#'))
+        .unwrap_or("");
+    assert!(
+        item.starts_with("mod ")
+            || item.starts_with("pub(crate) mod ")
+            || item.starts_with("pub mod "),
+        "{name}: 列 0 の `#[cfg(test)]` が `{item}` に付いている。走査はここより後ろを見ないので、\
+         テスト専用領域は `mod tests` 1 つにまとめること"
+    );
     let mut closed = false;
     for line in lines {
         if closed {
@@ -142,13 +166,20 @@ fn is_ident_char(c: u8) -> bool {
 fn offending_lines(src: &str, name: &str) -> Vec<(usize, &'static str)> {
     let region = production_region(src, name);
     let masked = lex(region).masked;
+    let bytes = masked.as_bytes();
     let mut out = Vec::new();
     for needle in BANNED {
         for (at, _) in masked.match_indices(needle) {
-            if at > 0 && is_ident_char(masked.as_bytes()[at - 1]) {
+            let end = at + needle.len();
+            if at > 0 && is_ident_char(bytes[at - 1]) {
                 continue;
             }
-            out.push((line_of(&masked, at), *needle));
+            if end < bytes.len() && is_ident_char(bytes[end]) {
+                continue;
+            }
+            // 行番号は元ソースで数える。`lex` は文字列リテラルやブロックコメントの中の改行も
+            // 空白へ潰すので、`masked` で数えると `format!` の行継続の分だけ小さく出る。
+            out.push((line_of(region, at), *needle));
         }
     }
     out.sort();
@@ -246,8 +277,19 @@ fn the_sanctioned_entry_is_alive() {
 /// **許す形を検出しないこと**の両方を、組み立てた入力で固定する。
 #[test]
 fn the_scanner_separates_the_banned_form_from_the_allowed_ones() {
-    let cases: [(&str, &str, usize); 12] = [
+    let cases: [(&str, &str, usize); 15] = [
         ("素の File::open", "let f = File::open(path)?;", 1),
+        (
+            "関数値として渡す File::open",
+            "paths.iter().map(File::open)",
+            1,
+        ),
+        (
+            "関数値として渡す fs::read",
+            "candidates.into_iter().find_map(|p| std::fs::read(p).ok())",
+            1,
+        ),
+        ("別の関数 fs::read_dir", "for e in fs::read_dir(dir)? {}", 0),
         (
             "完全修飾の File::open",
             "let f = std::fs::File::open(path)?;",
@@ -302,10 +344,12 @@ fn the_scanner_separates_the_banned_form_from_the_allowed_ones() {
     }
 
     // `#[cfg(test)]` より後ろは対象外。前にある違反は行番号付きで全部挙げる（1 件で打ち切らない）。
-    let with_tests = "let a = File::open(a)?;\nlet b = fs::read(b)?;\n#[cfg(test)]\nmod tests {\n    let c = File::open(c);\n}\n";
+    // 行番号は元ソースのもの——文字列リテラルの中の改行（2〜3 行目にまたがる `"…\n…"`）を
+    // 潰した後で数えると `fs::read` が 3 行目に見える。
+    let with_tests = "let a = File::open(a)?;\nlet m = \"two\nlines\";\nlet b = fs::read(b)?;\n#[cfg(test)]\nmod tests {\n    let c = File::open(c);\n}\n";
     assert_eq!(
         offending_lines(with_tests, "with_tests"),
-        vec![(1, "File::open("), (2, "fs::read(")]
+        vec![(1, "File::open"), (4, "fs::read")]
     );
 }
 
@@ -315,6 +359,13 @@ fn the_scanner_separates_the_banned_form_from_the_allowed_ones() {
 fn a_second_top_level_cfg_test_is_rejected() {
     let src = "#[cfg(test)]\nuse x;\nfn prod() {}\n#[cfg(test)]\nmod tests {}\n";
     production_region(src, "two_markers");
+}
+
+#[test]
+#[should_panic(expected = "に付いている")]
+fn a_cfg_test_on_a_non_module_item_is_rejected() {
+    let src = "fn prod() {}\n#[cfg(test)]\nuse x;\nfn late() {}\n";
+    production_region(src, "use_item");
 }
 
 #[test]

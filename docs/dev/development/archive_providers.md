@@ -28,8 +28,9 @@ Infrastructure
   IsoArchiveProvider               src/infrastructure/iso_provider.rs
   LzhArchiveProvider               src/infrastructure/lzh_provider.rs
   ArchiveSource                    src/infrastructure/local_filesystem/archive_source.rs
-    └── 書庫ファイルの読み口（Read + Seek）。rar を除くプロバイダーと作成・展開側
-        （local_filesystem/archive.rs）が共有する。後述「書庫ファイルの読み口」。
+    └── 書庫ファイルの読み口（Read + Seek）。全プロバイダー（rar は切断検出だけ。エントリ
+        走査は unrar がパスから開く）と作成・展開側（local_filesystem/archive.rs）が共有する。
+        後述「書庫ファイルの読み口」。
 
 Application
   FileSystemRouter                 src/application/navigator/filesystem_router.rs
@@ -99,10 +100,11 @@ Application
 （`failure_or_io` の戻りの型を固定しない本体）で同じ分類規則を自分のエラー型に載せる。
 
 例外は **rar のエントリ走査**（`unrar::Archive::new`）だけで、**パスから直接開く** API しか
-公開していないため乗っていない（`cancel` も受け取るだけで使わない。provider の `impl` 直前の
+公開していないため乗っていない（エントリ走査では `cancel` を使わない。provider の `impl` 直前の
 コメント）。unrar の走査中の NAS の瞬断は再開されない。一方、rar の切断検出
-`ensure_not_truncated`（#2150）の読み口は `ArchiveSource` に載っており、瞬断の再開と `cancel` が
-効く（#2122）。lzh も #2149 までは同じ例外に数えていたが、`delharc::parse_file` は
+`ensure_not_truncated`（#2150）の読み口は `ArchiveSource` に載っており、瞬断が再開され、`cancel` は
+その再開待ちの打ち切りに効く（`ArchiveSource::recover`。#2122。走査そのものを途中で止める口ではない）。
+lzh も #2149 までは同じ例外に数えていたが、`delharc::parse_file` は
 `File::open` → `LhaDecodeReader::new(Read)` の便利関数にすぎず、`LhaDecodeReader::new` 自体は
 任意の `Read` を受け取る（`Seek` は要らない）ので、`open_lzh_with` で `ArchiveSource` に載せて
 tar と同じ形にした（開くのは `new` と同じ読み方の `begin_new`。#2161 の項）。

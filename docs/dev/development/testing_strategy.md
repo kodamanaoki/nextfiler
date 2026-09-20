@@ -79,9 +79,6 @@ let config = TempConfig::new(); // 一時ディレクトリ内の空 config.toml
 `tests/temp_file_ownership_test.rs` が走査で縛っている（除外なし）。置き換え先を呼び出し側が
 決める `NamedTempFile::new_in(dir)` は対象外——本番コードの原子的な書き込みはこの形でよい。
 
-同型の走査として `tests/archive_source_open_scan_test.rs`（#2122）がある。書庫の読み口が
-素の `File::open` へ戻らないことを、対象を glob で導出したうえで非テスト行だけ検査する。
-
 **書くべき場面:** Win32 API 依存の操作（ファイル作成・削除・コピー・属性変更）の動作確認
 
 **書かなくてよい場面:** ビジネスロジックの分岐検証（それはユニットテストで行う）
@@ -216,6 +213,14 @@ LF を含むパターンが何にも当たらない。そのとき落ちるの�
 `source_of!` が実際に CRLF を均していることは、CRLF のまま保つフィクスチャ
 （`src/tests/fixtures/crlf_sample.txt`、`.gitattributes` で `-text`）を読む単体テストが測る——
 作業ツリーが LF に揃ったあとは、この 1 本が無いと正規化を消しても永久に緑のままになる。
+
+リポジトリ全体を読んで「書き方」を縛る走査は `tests/` の結合テストに置く
+（`tests/common/mod.rs` の `rust_files` / `lex`）。`tests/temp_file_ownership_test.rs`（#1708。
+上記「被テストへ渡すパス」）と `tests/archive_source_open_scan_test.rs`（#2122。書庫の読み口が
+素の `File::open` へ戻らないことを、対象を glob で導出したうえで非テスト行だけ検査する）が
+その型で、**禁じた形を検出すること**と**許す形を検出しないこと**を組み立てた入力で固定する
+テストを走査本体とは別に持つ（走査本体は「違反ゼロ」しか主張しないので、目印の作り方を壊しても
+緑のまま通る）。
 
 ---
 
