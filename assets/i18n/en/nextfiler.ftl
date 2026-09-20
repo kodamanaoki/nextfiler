@@ -410,6 +410,8 @@ preview-truncated-full = …(truncated — this file is too large to show any fu
 preview-meta-unsupported = This format can't be previewed
 preview-meta-too-large = File too large to preview
 preview-meta-failed = Couldn't generate a preview
+preview-meta-archive-password-required = "{$name}" is password protected. Enter the password from View › "Enter archive password" to read it
+preview-meta-archive-password-incorrect = The stored password for "{$name}" is incorrect. Enter it again from View › "Enter archive password"
 # プレビュー本文内検索（#1362）
 preview-find-placeholder = Find in text
 preview-find-no-matches = No matches
@@ -760,6 +762,7 @@ op-link-relative = Store the target as a relative path (symbolic links only)
 archive-password-title = Enter Password
 archive-password-prompt = "{$name}" is password protected.
 archive-password-retry-prompt = Incorrect password. Enter the password for "{$name}" again.
+archive-password-entry-prompt = Enter the password for "{$name}".
 archive-password-label = Password
 op-split-title = Split File
 op-split-size-label = Part size

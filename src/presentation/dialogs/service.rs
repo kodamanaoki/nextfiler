@@ -171,15 +171,16 @@ pub trait DialogService: Send + Sync {
         >,
     ) -> anyhow::Result<Option<crate::presentation::dialogs::file_operation_dialog::CreateLinkChoice>>;
 
-    /// 暗号化書庫のパスワードを尋ねる（#1397）。`None` は中断（キャンセル・閉じる）。
+    /// 暗号化書庫のパスワードを尋ねる（#1397 / #2177）。`None` は中断（キャンセル・閉じる）。
     ///
-    /// `archive_name` は書庫のファイル名（パスではない）。`retry` が真なら「違っていた」ことを
-    /// 添えた文言にする。**入力は履歴へ残さない**ので、`show_input_dialog` とは別の入口にする。
+    /// `archive_name` は書庫のファイル名（パスではない）。`prompt` で文言を出し分ける
+    /// （[`ArchivePasswordPrompt`](crate::presentation::dialogs::archive_password_dialog::ArchivePasswordPrompt)）。
+    /// **入力は履歴へ残さない**ので、`show_input_dialog` とは別の入口にする。
     fn show_archive_password_dialog(
         &self,
         parent: HWND,
         archive_name: &str,
-        retry: bool,
+        prompt: crate::presentation::dialogs::archive_password_dialog::ArchivePasswordPrompt,
         h_font: windows::Win32::Graphics::Gdi::HFONT,
     ) -> Option<String>;
 
@@ -527,11 +528,11 @@ impl DialogService for WindowsDialogService {
         &self,
         parent: HWND,
         archive_name: &str,
-        retry: bool,
+        prompt: crate::presentation::dialogs::archive_password_dialog::ArchivePasswordPrompt,
         h_font: windows::Win32::Graphics::Gdi::HFONT,
     ) -> Option<String> {
         crate::presentation::dialogs::archive_password_dialog::ArchivePasswordDialog::new(parent)
-            .show(archive_name, retry, h_font)
+            .show(archive_name, prompt, h_font)
     }
 
     fn show_split_dialog(

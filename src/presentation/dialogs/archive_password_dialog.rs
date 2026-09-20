@@ -269,6 +269,19 @@ impl DialogHandler for DialogState {
     }
 }
 
+/// 書庫の鍵を尋ねる文言の種類（#1397 / #2177）。
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum ArchivePasswordPrompt {
+    /// 書庫を開こうとして「鍵が要る」で失敗した（「〜はパスワードで保護されています」）。
+    Required,
+    /// 直前に渡した鍵が拒否された（「パスワードが違います」）。同じ文言で出し直すと、届いて
+    /// いないのか間違っていたのかを区別できない。
+    Retry,
+    /// 利用者が明示コマンドで預けに来た（#2177。「〜のパスワードを入力してください」）。書庫が
+    /// 暗号化されているかは分からないので「保護されています」とは言わない。
+    Explicit,
+}
+
 pub struct ArchivePasswordDialog {
     parent: HWND,
 }
@@ -280,9 +293,14 @@ impl ArchivePasswordDialog {
 
     /// パスワードを尋ねる。`None` は中断（キャンセル・閉じる）。
     ///
-    /// `retry` が真なら「違っていた」ことを添えた文言にする。同じ文言のまま出し直すと、
+    /// `prompt` で文言を出し分ける（[`ArchivePasswordPrompt`]）。同じ文言のまま出し直すと、
     /// 利用者は**入力が届いていないのか間違っていたのか**を区別できない。
-    pub fn show(&self, archive_name: &str, retry: bool, h_font: HFONT) -> Option<String> {
+    pub fn show(
+        &self,
+        archive_name: &str,
+        prompt: ArchivePasswordPrompt,
+        h_font: HFONT,
+    ) -> Option<String> {
         let dpi = unsafe {
             let d = GetDpiForWindow(self.parent);
             if d == 0 { 96 } else { d }
@@ -296,10 +314,16 @@ impl ArchivePasswordDialog {
         };
         let effective_font: HFONT = initial_font.unwrap_or(h_font);
 
-        let message = if retry {
-            crate::fl!("archive-password-retry-prompt", name = archive_name)
-        } else {
-            crate::fl!("archive-password-prompt", name = archive_name)
+        let message = match prompt {
+            ArchivePasswordPrompt::Retry => {
+                crate::fl!("archive-password-retry-prompt", name = archive_name)
+            }
+            ArchivePasswordPrompt::Required => {
+                crate::fl!("archive-password-prompt", name = archive_name)
+            }
+            ArchivePasswordPrompt::Explicit => {
+                crate::fl!("archive-password-entry-prompt", name = archive_name)
+            }
         };
 
         let state = Rc::new(RefCell::new(DialogState {

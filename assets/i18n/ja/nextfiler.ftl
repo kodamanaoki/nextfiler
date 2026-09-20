@@ -407,6 +407,8 @@ preview-truncated-full = …（以下省略。ファイルが大きすぎるた�
 preview-meta-unsupported = この形式はプレビューに対応していません
 preview-meta-too-large = ファイルが大きいためプレビューを省略しました
 preview-meta-failed = プレビューを生成できませんでした
+preview-meta-archive-password-required = 「{$name}」はパスワードで保護されています。表示メニューの「書庫のパスワードを入力」で鍵を預けると読めます
+preview-meta-archive-password-incorrect = 「{$name}」の預かっているパスワードが違います。表示メニューの「書庫のパスワードを入力」で入れ直してください
 # プレビュー本文内検索（#1362）
 preview-find-placeholder = 本文内を検索
 preview-find-no-matches = 見つかりません
@@ -757,6 +759,7 @@ op-link-relative = 相対パスで作成（シンボリックリンクのみ）
 archive-password-title = パスワードの入力
 archive-password-prompt = 「{$name}」はパスワードで保護されています。
 archive-password-retry-prompt = パスワードが違います。「{$name}」のパスワードを入力し直してください。
+archive-password-entry-prompt = 「{$name}」のパスワードを入力してください。
 archive-password-label = パスワード
 op-split-title = ファイルの分割
 op-split-size-label = 分割サイズ

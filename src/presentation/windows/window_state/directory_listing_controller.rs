@@ -1290,10 +1290,15 @@ impl DirectoryListingController {
 
         // --- 2. モーダル中: `WindowState` の借用はゼロ ---
         // h_font に null を渡すとダイアログ側が既定フォント（Body 14px）を作る。
+        let prompt = if retry {
+            crate::presentation::dialogs::archive_password_dialog::ArchivePasswordPrompt::Retry
+        } else {
+            crate::presentation::dialogs::archive_password_dialog::ArchivePasswordPrompt::Required
+        };
         let password = dialog_service.show_archive_password_dialog(
             window,
             &archive_name,
-            retry,
+            prompt,
             windows::Win32::Graphics::Gdi::HFONT(std::ptr::null_mut()),
         );
 
@@ -3242,7 +3247,14 @@ mod tests {
     fn complete_with(
         error: AppError,
         stored: Option<&str>,
-    ) -> (Vec<(String, bool)>, Option<String>, Vec<String>) {
+    ) -> (
+        Vec<(
+            String,
+            crate::presentation::dialogs::archive_password_dialog::ArchivePasswordPrompt,
+        )>,
+        Option<String>,
+        Vec<String>,
+    ) {
         use crate::presentation::windows::window_state::pane_test_support::create_test_state_observing_dialogs;
 
         let (mut state, dialogs) = create_test_state_observing_dialogs(Arc::new(
@@ -3305,7 +3317,10 @@ mod tests {
 
         assert_eq!(
             asked,
-            vec![("secret.7z".to_string(), false)],
+            vec![(
+                "secret.7z".to_string(),
+                crate::presentation::dialogs::archive_password_dialog::ArchivePasswordPrompt::Required
+            )],
             "書庫名つき・初回として尋ねられていない"
         );
         assert_eq!(
@@ -3330,7 +3345,10 @@ mod tests {
 
         assert_eq!(
             asked,
-            vec![("secret.7z".to_string(), true)],
+            vec![(
+                "secret.7z".to_string(),
+                crate::presentation::dialogs::archive_password_dialog::ArchivePasswordPrompt::Retry
+            )],
             "「再入力」として尋ねられていない"
         );
         assert_eq!(
@@ -3369,10 +3387,15 @@ mod tests {
         ] {
             let wrapped = AppError::Unresolved(Arc::new(inner));
             let (asked, stored, _) = complete_with(wrapped, stored_before);
+            let expect_prompt = if expect_retry {
+                crate::presentation::dialogs::archive_password_dialog::ArchivePasswordPrompt::Retry
+            } else {
+                crate::presentation::dialogs::archive_password_dialog::ArchivePasswordPrompt::Required
+            };
 
             assert_eq!(
                 asked,
-                vec![("secret.7z".to_string(), expect_retry)],
+                vec![("secret.7z".to_string(), expect_prompt)],
                 "包まれた失敗で尋ねられていない（または初回/再入力の出し分けが逆）"
             );
             assert_eq!(
@@ -3475,7 +3498,10 @@ mod tests {
 
         assert_eq!(
             dialogs.archive_password_calls.lock().unwrap().clone(),
-            vec![("inner.7z".to_string(), false)],
+            vec![(
+                "inner.7z".to_string(),
+                crate::presentation::dialogs::archive_password_dialog::ArchivePasswordPrompt::Required
+            )],
             "訊いている書庫の名前が最外殻になっている"
         );
         let inner_identity =

@@ -1300,6 +1300,18 @@ impl PreviewController {
             MetaReason::Unsupported => crate::fl!("preview-meta-unsupported"),
             MetaReason::TooLarge => crate::fl!("preview-meta-too-large"),
             MetaReason::DecodeFailed => crate::fl!("preview-meta-failed"),
+            MetaReason::ArchivePasswordRequired { archive } => {
+                crate::fl!(
+                    "preview-meta-archive-password-required",
+                    name = archive.as_str()
+                )
+            }
+            MetaReason::ArchivePasswordIncorrect { archive } => {
+                crate::fl!(
+                    "preview-meta-archive-password-incorrect",
+                    name = archive.as_str()
+                )
+            }
         };
         let lines = vec![reason, format_size(m.size)];
         // 実ファイル（非仮想）のみシステムアイコンを引ける。

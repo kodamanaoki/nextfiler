@@ -745,6 +745,97 @@ fn preview_job_skips_notification_when_pre_cancelled() {
     );
 }
 
+/// 失敗を返すだけのスタブ解決器。`AppError` は `Clone` でないため、渡す 1 回分を
+/// `Mutex<Option<_>>` で預かって `take()` する。
+struct FailingResolver(Mutex<Option<AppError>>);
+impl crate::application::preview::PreviewResolver for FailingResolver {
+    fn resolve(
+        &self,
+        _request: &crate::application::preview::PreviewRequest,
+    ) -> Result<crate::application::preview::PreviewResult, AppError> {
+        Err(self
+            .0
+            .lock()
+            .unwrap()
+            .take()
+            .expect("resolve は 1 回だけ呼ぶ"))
+    }
+}
+
+/// 直近の payload を捕まえるスパイ notifier。
+#[derive(Default)]
+struct CapturingPreviewNotifier {
+    last: Mutex<Option<PreviewReadyPayload>>,
+}
+impl PreviewReadyNotifier for CapturingPreviewNotifier {
+    fn notify_preview_ready(&self, payload: PreviewReadyPayload) {
+        *self.last.lock().unwrap() = Some(payload);
+    }
+}
+
+/// `resolver` が返した `err` から `PreviewJob` 実行後のメタ表示理由を取り出す。
+fn preview_job_meta_reason(err: AppError) -> crate::application::preview::MetaReason {
+    let notifier = Arc::new(CapturingPreviewNotifier::default());
+    let job = PreviewJob {
+        target: crate::application::preview::PreviewTarget(1),
+        request: make_preview_request(),
+        resolver: Arc::new(FailingResolver(Mutex::new(Some(err)))),
+        preview_notifier: notifier.clone(),
+    };
+    let token = std::sync::atomic::AtomicBool::new(false);
+    let progress: &(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync) =
+        &noop_progress;
+    let ui = crate::domain::job_ui::NoopJobUiDelegate;
+    let ctx = JobContext {
+        job_id: JobId::from_raw(0),
+        progress,
+        cancellation_token: &token,
+        ui: &ui,
+        transfer_undo: std::cell::RefCell::new(None),
+        transfer_report: std::cell::RefCell::new(None),
+    };
+    job.execute(&ctx).unwrap();
+    let payload = notifier
+        .last
+        .lock()
+        .unwrap()
+        .take()
+        .expect("通知が届くべき");
+    match payload.result {
+        crate::application::preview::PreviewResult::Meta(meta) => meta.reason,
+        other => panic!("Meta フォールバックへ落ちるべき: {other:?}"),
+    }
+}
+
+/// **書庫が鍵を要求した失敗／預かっている鍵が拒否された失敗は、`DecodeFailed` に潰さず
+/// 理由を運ぶ**（#2177）。プレビューはここでしか鍵が要ることを利用者に見せられない
+/// ——潰すと「プレビューを生成できませんでした」しか出ず、鍵を入れる導線に気づけない。
+///
+/// それ以外の失敗（汎用の `ArchiveError` 等）は従来どおり `DecodeFailed` のままであることも
+/// 一緒に固定する（片方だけ直すと退行が見えない）。
+#[test]
+fn preview_job_reports_a_password_required_archive_as_such() {
+    assert_eq!(
+        preview_job_meta_reason(AppError::ArchivePasswordRequired("a.rar".to_string())),
+        crate::application::preview::MetaReason::ArchivePasswordRequired {
+            archive: "a.rar".to_string()
+        },
+        "鍵が要る書庫の失敗が DecodeFailed に潰れている"
+    );
+    assert_eq!(
+        preview_job_meta_reason(AppError::ArchivePasswordIncorrect("a.rar".to_string())),
+        crate::application::preview::MetaReason::ArchivePasswordIncorrect {
+            archive: "a.rar".to_string()
+        },
+        "鍵が拒否された失敗が DecodeFailed に潰れている"
+    );
+    assert_eq!(
+        preview_job_meta_reason(AppError::ArchiveError("x".into())),
+        crate::application::preview::MetaReason::DecodeFailed,
+        "鍵と無関係な失敗まで理由付きへ変わっている"
+    );
+}
+
 // ---- list_jobs (#2018 ジョブ一覧の土台) ----
 
 /// [`JobManager::list_jobs`] の検証用に、gate が開くまでワーカーを占有し続けるジョブ。

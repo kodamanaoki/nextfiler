@@ -116,4 +116,28 @@ mod tests {
                 .unwrap()
         );
     }
+
+    /// **鍵の導線（`accepts_password`）を申告する provider は、配線が実際に共有預かり所を
+    /// 渡している provider と過不足なく一致する**（#2177）。
+    ///
+    /// 対応形式が増えたときに `accepts_password` の上書きだけ書き忘れると、鍵を入れる導線
+    /// （明示コマンド／プレビューの案内）が出し分けの根拠を失って黙って出なくなる。逆に、
+    /// 鍵を引かない形式が誤って `true` を申告すると、開けない書庫に導線だけ出る。
+    #[test]
+    fn every_provider_that_reads_the_password_store_accepts_a_password() {
+        let (providers, _factory) = archive_wiring(
+            Arc::new(ArchiveEncoding::default()),
+            Arc::new(ArchivePassword::new()),
+        );
+        let accepting: std::collections::BTreeSet<&str> = providers
+            .iter()
+            .filter(|p| p.accepts_password())
+            .map(|p| p.supported_extensions()[0])
+            .collect();
+        assert_eq!(
+            accepting,
+            std::collections::BTreeSet::from(["zip", "7z", "rar"]),
+            "鍵を引く provider の申告が過不足している: {accepting:?}"
+        );
+    }
 }
