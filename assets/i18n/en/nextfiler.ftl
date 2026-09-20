@@ -1456,6 +1456,13 @@ settings-startup-restore = Restore the previous session
 settings-startup-folder = Open a fixed folder
 settings-startup-home = Open Home
 settings-startup-browse = Browse...
+settings-startup-register-check = Start NextFiler when I sign in to Windows
+settings-startup-tray-check = Close and minimize to the taskbar tray (shows a tray icon)
+settings-startup-hotkey-label = Global hotkey to bring NextFiler to the front
+settings-startup-hotkey-note = Combine with Ctrl, Alt or Shift. Press Backspace to clear. Ctrl+letter is reserved for incremental search.
+settings-startup-hotkey-invalid-modifier = A modifier (Ctrl, Alt or Shift) is required. This will not be registered.
+settings-startup-hotkey-invalid-reserved = This combination is reserved (Ctrl+letter, Alt+F4, ...). This will not be registered.
+settings-startup-register-failed = Could not change the startup registration: {$message}
 
 dialog-settings-category-file-operations = File operations
 dialog-settings-category-file-operations-acl = Permissions

@@ -1446,6 +1446,13 @@ settings-startup-restore = 前回のセッションを復元する
 settings-startup-folder = 指定したフォルダーを開く
 settings-startup-home = ホームを開く
 settings-startup-browse = 参照...
+settings-startup-register-check = Windows へのサインイン時に NextFiler を起動する
+settings-startup-tray-check = 閉じる・最小化でタスクトレイに格納する（トレイアイコンを表示）
+settings-startup-hotkey-label = 前面化するグローバルホットキー
+settings-startup-hotkey-note = Ctrl / Alt / Shift のいずれかと組み合わせます。Backspace で解除します。Ctrl+英字はインクリメンタルサーチのため使えません。
+settings-startup-hotkey-invalid-modifier = 修飾キー（Ctrl / Alt / Shift）が必要です。このままでは登録されません。
+settings-startup-hotkey-invalid-reserved = この組み合わせは予約されています（Ctrl+英字・Alt+F4 など）。このままでは登録されません。
+settings-startup-register-failed = スタートアップの登録を変更できませんでした: {$message}
 
 dialog-settings-category-file-operations = ファイル操作
 dialog-settings-category-file-operations-acl = アクセス権
