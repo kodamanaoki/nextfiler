@@ -1,3 +1,4 @@
+use crate::application::archive_password::ArchivePassword;
 use crate::domain::archive_provider::{ArchiveEntry, ArchiveProvider};
 use crate::domain::error::AppError;
 // `unrar` の `file_time` は MS-DOS の日付/時刻ビット列 (u32)。タイムゾーン情報を持たない
@@ -7,24 +8,78 @@ use crate::infrastructure::local_filesystem::archive_source::ArchiveSource;
 use std::collections::HashMap;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::SystemTime;
-use unrar::Archive;
 use unrar::error::{Code, UnrarError};
+use unrar::{Archive, CursorBeforeHeader, List, OpenArchive, Process};
 
 #[derive(Default)]
-pub struct RarArchiveProvider;
+pub struct RarArchiveProvider {
+    /// 暗号化書庫の鍵の預かり所（#1397 / #2151）。zip / 7z の provider と**同じ `Arc`**
+    /// （`archive_wiring`）。
+    ///
+    /// **ここは尋ねない**（`SevenZArchiveProvider::password` と同じ分担）。rar は 7z と同じく
+    /// **ヘッダー自体を暗号化できる**（`rar a -hp`）ので、鍵が無いと一覧すら出せない書庫が
+    /// ある。その場合のプロンプトは、利用者が `archive://` を開こうとして失敗した合流点
+    /// （UI スレッド）が出す。ファイルだけを暗号化した書庫（`-p`）は一覧が通り、`read_entry`
+    /// で初めて鍵が要る——rar は展開対象外（閲覧のみの形式）なので、この形に鍵を入れる
+    /// 導線は今のところ無い。
+    password: Arc<ArchivePassword>,
+}
+
+impl RarArchiveProvider {
+    /// アプリで唯一の [`ArchivePassword`] を配る（#2151）。
+    pub fn new(password: Arc<ArchivePassword>) -> Self {
+        Self { password }
+    }
+
+    /// `archive_path` を一覧モードで開く。預かっている鍵があれば `Archive::with_password`
+    /// （`RARSetPassword`）で渡す。この provider が書庫を開く入口はここと
+    /// [`Self::open_for_processing`] の 2 つだけ。
+    fn open_for_listing(
+        &self,
+        archive_path: &Path,
+    ) -> Result<OpenArchive<List, CursorBeforeHeader>, AppError> {
+        let key = self.password.password_for(archive_path);
+        self.archive(archive_path, key.as_deref())
+            .open_for_listing()
+            .map_err(|e| classify(e, archive_path))
+    }
+
+    /// `archive_path` を展開モードで開く（`read_entry` 用）。鍵の扱いは
+    /// [`Self::open_for_listing`] と同じ。
+    fn open_for_processing(
+        &self,
+        archive_path: &Path,
+    ) -> Result<OpenArchive<Process, CursorBeforeHeader>, AppError> {
+        let key = self.password.password_for(archive_path);
+        self.archive(archive_path, key.as_deref())
+            .open_for_processing()
+            .map_err(|e| classify(e, archive_path))
+    }
+
+    /// 鍵の有無で `Archive` の作り方を分ける。`with_password` は鍵を借用で持つので、
+    /// 呼び出し側が `String` を生かしている間に開き切る。
+    fn archive<'a>(&self, archive_path: &'a Path, key: Option<&'a str>) -> Archive<'a> {
+        match key {
+            Some(key) => Archive::with_password(archive_path, key),
+            None => Archive::new(archive_path),
+        }
+    }
+}
 
 fn normalize_path(name: &str) -> String {
     name.replace('\\', "/").trim_end_matches('/').to_string()
 }
 
-// この provider のエントリ走査（`Archive::new`、パスから直接開く）は `ArchiveSource` を
-// 経由せず、そこでは `cancel` を使わない（#2090）。読み口の失敗の分類は `classify` が
-// `UnrarError::code` で行う（#2141）。一方、切断検出 `ensure_not_truncated`（#2150）の読み口は
-// `ArchiveSource` に載っており、瞬断が再開され、`cancel` はその再開待ちの打ち切りに効く（#2122）。
+// この provider のエントリ走査（`Archive::new` / `with_password`、パスから直接開く）は
+// `ArchiveSource` を経由せず、そこでは `cancel` を使わない（#2090）。読み口の失敗の分類は
+// `classify` が `UnrarError::code` で行う（#2141）。一方、切断検出 `ensure_not_truncated`（#2150）
+// の読み口は `ArchiveSource` に載っており、瞬断が再開され、`cancel` はその再開待ちの打ち切りに
+// 効く（#2122）。
 
-/// `unrar` の失敗を、環境側（I/O）か書庫側かで `AppError` に振り分ける（#2141）。
+/// `unrar` の失敗を、環境側（I/O）・鍵・書庫側で `AppError` に振り分ける（#2141 / #2151）。
 ///
 /// `UnrarError` は `code` と `when` しか持たず、OS のエラーコードは libunrar が捨てる
 /// （`CreateFile` の失敗を `ERAR_EOPEN` に畳み、`\\?\` 前置で開き直してから戻るので、戻った
@@ -39,7 +94,19 @@ fn normalize_path(name: &str) -> String {
 /// バージョン（`UnkEncVerMsg`、開くときに `ERead@Open`）。`code` / `when` からは識別できないので、
 /// 曖昧な側は従来どおり `ArchiveError` に残す。走査中の NAS の瞬断が「書庫が壊れている」に
 /// 見える点は rar では直らない。
-fn classify(e: UnrarError) -> AppError {
+///
+/// **鍵の問題は型に載せる**（#2151。7z の `password_error` と同じ分担）。`MissingPassword` は
+/// `ArchivePasswordRequired`、`BadPassword` は `ArchivePasswordIncorrect`。汎用の `ArchiveError`
+/// に混ぜると、`archive://` を開けなかった合流点が「鍵が要る」を見分けられず、尋ねて開き直す
+/// 経路に乗らない。`when` は見ない——ヘッダー暗号化書庫は `RAROpenArchiveEx` がコールバック
+/// 未設定のとき HEAD_CRYPT の手前で止まって成功し、鍵が要ると分かるのは最初の
+/// `RARReadHeaderEx`（`@Read`）、ファイルだけ暗号化した書庫は本文を読む `@Process` で、
+/// どちらも同じ 2 つへ落とす。**RAR4 のファイル暗号化に誤鍵を渡した失敗は `BadData`**
+/// （パスワード検証値を持たないので復号結果の CRC 不一致にしかならない）で、ここでは鍵の
+/// せいにしない——書庫が壊れているのと区別できず、正しい鍵で壊れた書庫を「パスワードが
+/// 違います」にすると同じ鍵を入れ続ける限り終わらない（#1397 の規則）。RAR5 は検証値を持ち
+/// `BadPassword` で返る。
+fn classify(e: UnrarError, archive_path: &Path) -> AppError {
     match e.code {
         // libunrar の `RarErrorToDll`: RARX_OPEN → EOpen（`File::Open` の失敗・次巻が開けない）、
         // RARX_WRITE → EWrite、RARX_CREATE → ECreate。EClose も閉じられないファイル側の失敗。
@@ -47,8 +114,18 @@ fn classify(e: UnrarError) -> AppError {
         Code::EOpen | Code::EClose | Code::EWrite | Code::ECreate => {
             AppError::Io(std::io::Error::other(e.to_string()))
         }
+        Code::MissingPassword => AppError::ArchivePasswordRequired(archive_name(archive_path)),
+        Code::BadPassword => AppError::ArchivePasswordIncorrect(archive_name(archive_path)),
         _ => AppError::ArchiveError(e.to_string().into()),
     }
+}
+
+/// 鍵のエラーに載せる書庫の名前（7z の `password_error` と同じ取り方）。
+fn archive_name(archive_path: &Path) -> String {
+    archive_path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default()
 }
 
 /// 書庫の末尾がブロックの途中で切れていないか（#2150）。[`walk_blocks`] の結果。
@@ -356,13 +433,11 @@ impl ArchiveProvider for RarArchiveProvider {
         archive_path: &Path,
         cancel: Option<&AtomicBool>,
     ) -> Result<Vec<ArchiveEntry>, AppError> {
-        let archive = Archive::new(archive_path)
-            .open_for_listing()
-            .map_err(classify)?;
+        let archive = self.open_for_listing(archive_path)?;
 
         let mut entries = Vec::new();
         for result in archive {
-            let header = result.map_err(classify)?;
+            let header = result.map_err(|e| classify(e, archive_path))?;
             let name = normalize_path(&header.filename.to_string_lossy());
             if name.is_empty() {
                 continue;
@@ -387,9 +462,7 @@ impl ArchiveProvider for RarArchiveProvider {
         internal_path: &Path,
         cancel: Option<&AtomicBool>,
     ) -> Result<Vec<ArchiveEntry>, AppError> {
-        let archive = Archive::new(archive_path)
-            .open_for_listing()
-            .map_err(classify)?;
+        let archive = self.open_for_listing(archive_path)?;
 
         let target_dir = normalize_path(&internal_path.to_string_lossy());
         let target_prefix = if target_dir.is_empty() {
@@ -400,7 +473,7 @@ impl ArchiveProvider for RarArchiveProvider {
 
         let mut raw_entries: Vec<(String, bool, u64, Option<SystemTime>)> = Vec::new();
         for result in archive {
-            let header = result.map_err(classify)?;
+            let header = result.map_err(|e| classify(e, archive_path))?;
             let path = normalize_path(&header.filename.to_string_lossy());
             if path.is_empty() {
                 continue;
@@ -489,14 +562,12 @@ impl ArchiveProvider for RarArchiveProvider {
             return Ok(true);
         }
 
-        let archive = Archive::new(archive_path)
-            .open_for_listing()
-            .map_err(classify)?;
+        let archive = self.open_for_listing(archive_path)?;
 
         let dir_prefix = format!("{}/", path_str);
 
         for result in archive {
-            let header = result.map_err(classify)?;
+            let header = result.map_err(|e| classify(e, archive_path))?;
             let name = normalize_path(&header.filename.to_string_lossy());
             if name == path_str || name.starts_with(&dir_prefix) {
                 return Ok(true);
@@ -514,7 +585,7 @@ impl ArchiveProvider for RarArchiveProvider {
         entry_path: &Path,
         cancel: Option<&AtomicBool>,
     ) -> Result<Vec<u8>, AppError> {
-        read_entry_limited(archive_path, entry_path, None, cancel)
+        self.read_entry_limited(archive_path, entry_path, None, cancel)
     }
 
     /// **先頭だけの取り出しには対応できない**（#1091）。unrar は展開結果を `Vec<u8>` で一括に
@@ -533,56 +604,59 @@ impl ArchiveProvider for RarArchiveProvider {
         limit: u64,
         cancel: Option<&AtomicBool>,
     ) -> Result<Vec<u8>, AppError> {
-        read_entry_limited(archive_path, entry_path, Some(limit), cancel)
+        self.read_entry_limited(archive_path, entry_path, Some(limit), cancel)
     }
 }
 
-/// エントリ内容を読む。`limit` が `Some` なら、申告展開サイズが上限を超えるエントリは
-/// 読まずにエラーにする。
-fn read_entry_limited(
-    archive_path: &Path,
-    entry_path: &Path,
-    limit: Option<u64>,
-    cancel: Option<&AtomicBool>,
-) -> Result<Vec<u8>, AppError> {
-    let path_str = normalize_path(&entry_path.to_string_lossy());
+impl RarArchiveProvider {
+    /// エントリ内容を読む。`limit` が `Some` なら、申告展開サイズが上限を超えるエントリは
+    /// 読まずにエラーにする。
+    fn read_entry_limited(
+        &self,
+        archive_path: &Path,
+        entry_path: &Path,
+        limit: Option<u64>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Vec<u8>, AppError> {
+        let path_str = normalize_path(&entry_path.to_string_lossy());
 
-    let mut cursor = Archive::new(archive_path)
-        .open_for_processing()
-        .map_err(classify)?;
+        let mut cursor = self.open_for_processing(archive_path)?;
 
-    loop {
-        let header = cursor.read_header().map_err(classify)?;
+        loop {
+            let header = cursor
+                .read_header()
+                .map_err(|e| classify(e, archive_path))?;
 
-        match header {
-            None => break,
-            Some(header) => {
-                let name = normalize_path(&header.entry().filename.to_string_lossy());
-                if name == path_str {
-                    let unpacked_size = header.entry().unpacked_size;
-                    if let Some(limit) = limit
-                        && unpacked_size > limit
-                    {
-                        // 「上限超過」は型で伝える（#1094）。汎用の `ArchiveError` に混ぜると、
-                        // 呼び出し側が超過を破損等と区別できず、用途ごとの文言へ変換できない。
-                        log::debug!(
-                            "rar entry {path_str} unpacks to {unpacked_size} bytes, over the {limit} byte limit; \
-                             the unrar crate cannot yield only the first bytes"
-                        );
-                        return Err(AppError::ArchiveEntryTooLarge(path_str));
+            match header {
+                None => break,
+                Some(header) => {
+                    let name = normalize_path(&header.entry().filename.to_string_lossy());
+                    if name == path_str {
+                        let unpacked_size = header.entry().unpacked_size;
+                        if let Some(limit) = limit
+                            && unpacked_size > limit
+                        {
+                            // 「上限超過」は型で伝える（#1094）。汎用の `ArchiveError` に混ぜると、
+                            // 呼び出し側が超過を破損等と区別できず、用途ごとの文言へ変換できない。
+                            log::debug!(
+                                "rar entry {path_str} unpacks to {unpacked_size} bytes, over the {limit} byte limit; \
+                                 the unrar crate cannot yield only the first bytes"
+                            );
+                            return Err(AppError::ArchiveEntryTooLarge(path_str));
+                        }
+                        let (data, _) = header.read().map_err(|e| classify(e, archive_path))?;
+                        return Ok(data);
                     }
-                    let (data, _) = header.read().map_err(classify)?;
-                    return Ok(data);
+                    cursor = header.skip().map_err(|e| classify(e, archive_path))?;
                 }
-                cursor = header.skip().map_err(classify)?;
             }
         }
-    }
 
-    ensure_not_truncated(archive_path, cancel)?;
-    Err(AppError::ArchiveError(
-        format!("Entry not found: {path_str}").into(),
-    ))
+        ensure_not_truncated(archive_path, cancel)?;
+        Err(AppError::ArchiveError(
+            format!("Entry not found: {path_str}").into(),
+        ))
+    }
 }
 
 #[cfg(test)]
@@ -605,7 +679,7 @@ mod tests {
     #[test]
     fn bounded_read_rejects_entries_over_the_limit() {
         let archive_path = fixture_path("test.rar");
-        let provider = RarArchiveProvider;
+        let provider = RarArchiveProvider::default();
 
         let whole = provider
             .read_entry_bounded(&archive_path, Path::new("hello.txt"), 1 << 20, None)
@@ -631,7 +705,7 @@ mod tests {
     /// （#1171: 壁時計 `1985-01-01 09:00:00` を決め打ちしていたため CI（UTC）で落ちていた）。
     #[test]
     fn list_entries_restores_the_stored_instant_from_local_dos_time() {
-        let entry = RarArchiveProvider
+        let entry = RarArchiveProvider::default()
             .list_entries(&fixture_path("test.rar"), None)
             .expect("list_entries")
             .into_iter()
@@ -649,7 +723,7 @@ mod tests {
     #[test]
     fn test_rar_provider_integration() {
         let archive_path = fixture_path("test.rar");
-        let provider = RarArchiveProvider;
+        let provider = RarArchiveProvider::default();
 
         // list_entries
         let entries = provider
@@ -719,7 +793,7 @@ mod tests {
     #[test]
     fn test_rar_provider_last_modified_in_list_directory() {
         let archive_path = fixture_path("test.rar");
-        let provider = RarArchiveProvider;
+        let provider = RarArchiveProvider::default();
 
         let entries = provider
             .list_directory(&archive_path, Path::new(""), None)
@@ -741,7 +815,7 @@ mod tests {
     #[test]
     fn test_rar_provider_implicit_directories() {
         let archive_path = fixture_path("implicit_dirs.rar");
-        let provider = RarArchiveProvider;
+        let provider = RarArchiveProvider::default();
 
         // exists
         assert!(
@@ -792,7 +866,7 @@ mod tests {
     /// ルート判定を `open_for_listing` の後ろへ戻す変異で落ちる。
     #[test]
     fn the_root_exists_without_opening_the_archive() {
-        let provider = RarArchiveProvider;
+        let provider = RarArchiveProvider::default();
         let missing = Path::new("C:/nonexistent/archive.rar");
         assert!(
             provider.exists(missing, Path::new(""), None).unwrap(),
@@ -812,7 +886,7 @@ mod tests {
     /// 4 経路（`open_for_listing` ×3 と `open_for_processing`）をまとめて見る。
     #[test]
     fn opening_a_missing_archive_is_reported_as_io() {
-        let provider = RarArchiveProvider;
+        let provider = RarArchiveProvider::default();
         let missing = Path::new("C:/nonexistent/archive.rar");
         let child = Path::new("hello.txt");
         let attempts: [(&str, Result<(), AppError>); 4] = [
@@ -849,7 +923,7 @@ mod tests {
         let not_rar = dir.path().join("plain.rar");
         std::fs::write(&not_rar, b"this is not a rar archive").expect("write");
 
-        let err = RarArchiveProvider
+        let err = RarArchiveProvider::default()
             .exists(&not_rar, Path::new("hello.txt"), None)
             .expect_err("rar でないファイルで成功した");
         assert!(
@@ -868,7 +942,7 @@ mod tests {
         let truncated = dir.path().join("truncated.rar");
         std::fs::write(&truncated, &whole[..whole.len() / 2]).expect("write");
 
-        let provider = RarArchiveProvider;
+        let provider = RarArchiveProvider::default();
         let err = provider
             .list_entries(&truncated, None)
             .expect_err("切れた書庫の走査が成功した");
@@ -889,10 +963,19 @@ mod tests {
     /// 作れない（読み口を差し替えられない）ので、ここが唯一の観測点。**`ERead` は書庫側
     /// （`RARX_FATAL`）も混じるので `ArchiveError` 側**（PR#2148 レビュー P2）。`ERead` を
     /// `Io` に足す変異で落ちる。
+    ///
+    /// 鍵の 2 つ（`MissingPassword` / `BadPassword`）は第 3 の分類（#2151）。`when` は見ない
+    /// ——ヘッダー暗号化は `@Read`、ファイル暗号化は `@Process` で同じ code が立つので、
+    /// `When` 3 種すべてで同じ答えになることも固定する。
     #[test]
-    fn classify_maps_file_side_codes_to_io_and_the_rest_to_archive_error() {
+    fn classify_maps_file_side_codes_to_io_password_codes_to_password_and_the_rest_to_archive_error()
+     {
         use unrar::error::When;
         let io_side = [Code::EOpen, Code::EClose, Code::EWrite, Code::ECreate];
+        let password_side = [
+            (Code::MissingPassword, "required"),
+            (Code::BadPassword, "incorrect"),
+        ];
         let archive_side = [
             Code::ERead,
             Code::Success,
@@ -903,21 +986,208 @@ mod tests {
             Code::UnknownFormat,
             Code::SmallBuf,
             Code::Unknown,
-            Code::MissingPassword,
             Code::EReference,
-            Code::BadPassword,
         ];
-        for code in io_side {
-            let err = classify(UnrarError::from(code, When::Read));
-            assert!(matches!(err, AppError::Io(_)), "{code:?}: {err:?}");
+        let archive_path = Path::new(r"C:\data\secret.rar");
+        for when in [When::Open, When::Read, When::Process] {
+            for code in io_side {
+                let err = classify(UnrarError::from(code, when), archive_path);
+                assert!(matches!(err, AppError::Io(_)), "{code:?}@{when:?}: {err:?}");
+            }
+            for (code, expected) in password_side {
+                let err = classify(UnrarError::from(code, when), archive_path);
+                let actual = match &err {
+                    AppError::ArchivePasswordRequired(name) if name == "secret.rar" => "required",
+                    AppError::ArchivePasswordIncorrect(name) if name == "secret.rar" => "incorrect",
+                    _ => "other",
+                };
+                assert_eq!(actual, expected, "{code:?}@{when:?}: {err:?}");
+            }
+            for code in archive_side {
+                let err = classify(UnrarError::from(code, when), archive_path);
+                assert!(
+                    matches!(err, AppError::ArchiveError(_)),
+                    "{code:?}@{when:?}: {err:?}"
+                );
+            }
         }
-        for code in archive_side {
-            let err = classify(UnrarError::from(code, When::Read));
-            assert!(
-                matches!(err, AppError::ArchiveError(_)),
-                "{code:?}: {err:?}"
-            );
-        }
+    }
+
+    // ---- #2151: 暗号化書庫の鍵 ----
+    //
+    // fixture は `unrar` 0.5.8 クレート同梱 `data/` の複製（WinRAR が無い環境で作れないため。
+    // #2150 の `rar5_single.rar` と同じ供給源）。どちらも `.gitignore` 1 件（18 B、
+    // `target\nCargo.lock\n`）を持つ:
+    //
+    // - `rar5_encrypted_headers.rar` = `comment-hpw-password.rar`（RAR5、`-hp`、鍵 `password`）。
+    //   ヘッダーごと暗号化されており、鍵が無いと一覧も出ない。
+    // - `rar4_encrypted_files.rar` = `crypted.rar`（RAR4、`-p`、鍵 `unrar`）。ヘッダーは平文で
+    //   一覧は通り、本文を読むときだけ鍵が要る。
+
+    const RAR5_HEADERS_KEY: &str = "password";
+    const RAR4_FILES_KEY: &str = "unrar";
+    const ENCRYPTED_ENTRY: &str = ".gitignore";
+    const ENCRYPTED_ENTRY_BODY: &[u8] = b"target\nCargo.lock\n";
+
+    fn provider_with_key(archive_path: &Path, key: &str) -> RarArchiveProvider {
+        let store = Arc::new(ArchivePassword::new());
+        store.set(
+            &crate::domain::archive_identity::ArchiveIdentity::physical(archive_path.to_path_buf()),
+            Some(key.to_string()),
+        );
+        RarArchiveProvider::new(store)
+    }
+
+    /// **ヘッダー暗号化の rar は「鍵が要る」として返る。**
+    ///
+    /// 7z の `-mhe=on` と同じで一覧すら出せない形。`ArchiveError` に混ぜたままだと（#2141 の
+    /// `classify` がそうだった）、`archive://` を開けなかった合流点が尋ねる経路に乗せられず、
+    /// 「アーカイブエラー: Password for encrypted archive not specified」で終わる。
+    /// ルートの `exists` は書庫を開かずに「在る」と答え、子パスは「分からない」＝`Err` で
+    /// 上がる（#2127。ここで `Ok(false)` に畳むと `resolve` が `PathNotFound` へ潰す）。
+    #[test]
+    fn a_header_encrypted_rar_reports_that_a_password_is_required() {
+        let archive_path = fixture_path("rar5_encrypted_headers.rar");
+        let provider = RarArchiveProvider::default();
+
+        let err = provider
+            .list_entries(&archive_path, None)
+            .expect_err("鍵なしで一覧できてしまった");
+        assert!(
+            matches!(&err, AppError::ArchivePasswordRequired(name) if name == "rar5_encrypted_headers.rar"),
+            "ArchivePasswordRequired 以外で戻った: {err:?}"
+        );
+        assert!(matches!(
+            provider.list_directory(&archive_path, Path::new(""), None),
+            Err(AppError::ArchivePasswordRequired(_))
+        ));
+
+        assert!(
+            provider.exists(&archive_path, Path::new(""), None).unwrap(),
+            "ルートが「無い」と答えると、鍵を尋ねる前に PathNotFound へ潰れる"
+        );
+        assert!(matches!(
+            provider.exists(&archive_path, Path::new(ENCRYPTED_ENTRY), None),
+            Err(AppError::ArchivePasswordRequired(_))
+        ));
+        assert!(matches!(
+            provider.read_entry(&archive_path, Path::new(ENCRYPTED_ENTRY), None),
+            Err(AppError::ArchivePasswordRequired(_))
+        ));
+    }
+
+    /// **預かっている鍵があれば、一覧も中身も読める。** 鍵は `Archive::with_password`
+    /// （`RARSetPassword`）で渡す。分類だけ直して受け渡しを忘れると、尋ねたのに渡す口が無く
+    /// 同じ失敗を繰り返す（Issue が「分類と受け渡しは一緒に入れる」とした理由）。
+    ///
+    /// 預かりは書庫 1 つ単位——別の書庫の鍵は使わない。
+    #[test]
+    fn a_stored_password_opens_a_header_encrypted_rar() {
+        let archive_path = fixture_path("rar5_encrypted_headers.rar");
+        let provider = provider_with_key(&archive_path, RAR5_HEADERS_KEY);
+
+        let entries = provider
+            .list_entries(&archive_path, None)
+            .expect("預かっている鍵で一覧できるべき");
+        assert_eq!(
+            entries.iter().map(|e| e.path.as_str()).collect::<Vec<_>>(),
+            vec![ENCRYPTED_ENTRY]
+        );
+        assert!(
+            provider
+                .exists(&archive_path, Path::new(ENCRYPTED_ENTRY), None)
+                .unwrap()
+        );
+        assert_eq!(
+            provider
+                .read_entry(&archive_path, Path::new(ENCRYPTED_ENTRY), None)
+                .expect("預かっている鍵で読めるべき"),
+            ENCRYPTED_ENTRY_BODY
+        );
+
+        // 同じ預かり所でも、鍵を預けていない別の書庫には効かない。
+        let other = fixture_path("rar4_encrypted_files.rar");
+        assert!(matches!(
+            provider.read_entry(&other, Path::new(ENCRYPTED_ENTRY), None),
+            Err(AppError::ArchivePasswordRequired(_))
+        ));
+    }
+
+    /// **間違った鍵は「違う」として返る。** RAR5 はパスワード検証値を持つので、libunrar が
+    /// `ERAR_BAD_PASSWORD` で区別してくれる。呼び出し側はこれで文言を出し分け、尋ね直す前に
+    /// 預かりを捨てる（`open_archive_password`）。
+    #[test]
+    fn a_wrong_stored_password_reports_that_it_is_incorrect() {
+        let archive_path = fixture_path("rar5_encrypted_headers.rar");
+        let provider = provider_with_key(&archive_path, "wrong");
+
+        let err = provider
+            .list_entries(&archive_path, None)
+            .expect_err("違う鍵で一覧できてしまった");
+        assert!(
+            matches!(&err, AppError::ArchivePasswordIncorrect(name) if name == "rar5_encrypted_headers.rar"),
+            "ArchivePasswordIncorrect 以外で戻った: {err:?}"
+        );
+        assert!(matches!(
+            provider.read_entry(&archive_path, Path::new(ENCRYPTED_ENTRY), None),
+            Err(AppError::ArchivePasswordIncorrect(_))
+        ));
+    }
+
+    /// **ヘッダーが平文なら、鍵が無くても一覧は出る。** 本文を読むときだけ「鍵が要る」になり、
+    /// 預ければ読める（展開モードの入口 `open_for_processing` にも鍵が届いている）。
+    ///
+    /// 「rar は鍵が無いと何も見えない」と一般化しないための境界。この形は一覧が通るので
+    /// 鍵を尋ねる合流点に届かず、rar は展開対象外なので鍵を入れる導線が無い（docs に明記）。
+    #[test]
+    fn a_file_only_encrypted_rar_still_lists_its_entries() {
+        let archive_path = fixture_path("rar4_encrypted_files.rar");
+        let provider = RarArchiveProvider::default();
+
+        let entries = provider
+            .list_entries(&archive_path, None)
+            .expect("ヘッダーが平文なら鍵なしで一覧できるべき");
+        assert_eq!(
+            entries.iter().map(|e| e.path.as_str()).collect::<Vec<_>>(),
+            vec![ENCRYPTED_ENTRY]
+        );
+        assert!(
+            provider
+                .exists(&archive_path, Path::new(ENCRYPTED_ENTRY), None)
+                .unwrap()
+        );
+        assert!(matches!(
+            provider.read_entry(&archive_path, Path::new(ENCRYPTED_ENTRY), None),
+            Err(AppError::ArchivePasswordRequired(_))
+        ));
+
+        let provider = provider_with_key(&archive_path, RAR4_FILES_KEY);
+        assert_eq!(
+            provider
+                .read_entry(&archive_path, Path::new(ENCRYPTED_ENTRY), None)
+                .expect("預かっている鍵で読めるべき"),
+            ENCRYPTED_ENTRY_BODY
+        );
+    }
+
+    /// **RAR4 のファイル暗号化に誤鍵を渡した失敗は書庫側（`ArchiveError`）のまま。**
+    ///
+    /// RAR4 はパスワード検証値を持たず、誤鍵は復号結果の CRC 不一致＝`ERAR_BAD_DATA` にしか
+    /// ならない。壊れた書庫と区別できないので「パスワードが違います」にしない——#1397 の
+    /// 「正しい鍵で壊れた書庫を鍵のせいにすると同じ鍵を入れ続ける限り終わらない」の規則。
+    /// `BadData` を `ArchivePasswordIncorrect` へ読み替える変更で落ちる。
+    #[test]
+    fn a_wrong_key_on_a_rar4_file_only_archive_reads_as_damage() {
+        let archive_path = fixture_path("rar4_encrypted_files.rar");
+        let provider = provider_with_key(&archive_path, "wrong");
+
+        let err = provider
+            .read_entry(&archive_path, Path::new(ENCRYPTED_ENTRY), None)
+            .expect_err("違う鍵で読めてしまった");
+        assert!(
+            matches!(err, AppError::ArchiveError(_)),
+            "RAR4 の誤鍵は破損と区別できないので ArchiveError のまま: {err:?}"
+        );
     }
 
     // ---- #2150: 本文の途中で切れた書庫 ----
@@ -1078,7 +1348,7 @@ mod tests {
     fn a_body_truncated_rar_is_an_archive_error_not_a_partial_listing() {
         let dir = tempfile::tempdir().expect("tempdir");
         let truncated = truncated_copy(dir.path(), "test.rar", 0x42);
-        let provider = RarArchiveProvider;
+        let provider = RarArchiveProvider::default();
 
         let err = provider
             .list_entries(&truncated, None)
@@ -1116,7 +1386,7 @@ mod tests {
     /// `UnexpEndArcMsg` で返す）ので、ここが唯一の観測点。
     #[test]
     fn a_body_truncated_rar5_is_an_archive_error() {
-        let provider = RarArchiveProvider;
+        let provider = RarArchiveProvider::default();
         let whole = provider
             .list_entries(&fixture_path("rar5_single.rar"), None)
             .expect("無傷の RAR5 は読める");
@@ -1154,7 +1424,7 @@ mod tests {
     fn a_rar_cut_exactly_at_a_block_boundary_is_still_accepted() {
         let dir = tempfile::tempdir().expect("tempdir");
         let cut = truncated_copy(dir.path(), "test.rar", 0xa3);
-        let provider = RarArchiveProvider;
+        let provider = RarArchiveProvider::default();
         let entries = provider
             .list_entries(&cut, None)
             .expect("境界ちょうどの書庫は読める");

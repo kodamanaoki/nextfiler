@@ -43,7 +43,7 @@ pub fn archive_wiring(
         Arc::new(ZipArchiveProvider::new(encoding.clone()).with_password(password.clone())),
         Arc::new(SevenZArchiveProvider::new(password.clone())),
         Arc::new(TarArchiveProvider),
-        Arc::new(RarArchiveProvider),
+        Arc::new(RarArchiveProvider::new(password.clone())),
         Arc::new(GzArchiveProvider),
         Arc::new(XzArchiveProvider),
         Arc::new(ZstArchiveProvider),
@@ -60,4 +60,60 @@ pub fn archive_wiring(
         crate::infrastructure::archive_filesystem::ArchiveFileSystemFactoryImpl::new(password),
     );
     (providers, factory)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::archive_identity::ArchiveIdentity;
+    use crate::domain::error::AppError;
+    use std::path::{Path, PathBuf};
+
+    fn fixture_path(name: &str) -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("fixtures")
+            .join(name)
+    }
+
+    /// **配線が rar の provider へ渡す預かり所は、呼び出し側が渡したものと同じ `Arc` である**
+    /// （#2151）。provider 単体のテストは自分で作った預かり所を渡すので、ここで別の `Arc`
+    /// （`RarArchiveProvider::default()`）を配ってもそちらは緑のまま——症状は「プロンプトで
+    /// 鍵を入れても rar が開かない」で、#1972 が zip / 7z で踏んだ穴と同じ。配線後に預けた鍵で
+    /// ヘッダー暗号化 rar が一覧できることで、同じ預かり所を見ていることを固定する。
+    #[test]
+    fn the_wiring_hands_the_rar_provider_the_shared_password_store() {
+        let store = Arc::new(ArchivePassword::new());
+        let (providers, _factory) =
+            archive_wiring(Arc::new(ArchiveEncoding::default()), store.clone());
+        let rar = providers
+            .iter()
+            .find(|p| p.supported_extensions() == ["rar"])
+            .expect("rar の provider が配線に無い");
+        let archive_path = fixture_path("rar5_encrypted_headers.rar");
+
+        // 前提: 預ける前は鍵が要る（材料と配線が狙った形になっている）。
+        assert!(matches!(
+            rar.list_entries(&archive_path, None),
+            Err(AppError::ArchivePasswordRequired(_))
+        ));
+
+        // 配線の後に、呼び出し側が持つ `Arc` へ預ける——provider が別の預かり所を見ていれば
+        // 届かない。
+        store.set(
+            &ArchiveIdentity::physical(archive_path.clone()),
+            Some("password".to_string()),
+        );
+        let entries = rar
+            .list_entries(&archive_path, None)
+            .expect("配線後に預けた鍵で一覧できるべき");
+        assert_eq!(
+            entries.iter().map(|e| e.path.as_str()).collect::<Vec<_>>(),
+            vec![".gitignore"]
+        );
+        assert!(
+            rar.exists(&archive_path, Path::new(".gitignore"), None)
+                .unwrap()
+        );
+    }
 }
