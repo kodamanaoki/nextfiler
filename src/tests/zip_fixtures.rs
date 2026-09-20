@@ -112,6 +112,9 @@ pub fn make_zip_with_raw_entry_names(archive_path: &Path, entries: &[(&[u8], &[u
 pub struct ZipCryptoEntry<'a> {
     pub name: &'a [u8],
     pub content: &'a [u8],
+    /// このエントリの鍵のバイト列。**ZIP の鍵はエントリ単位**なので、別のツールで追記した
+    /// エントリは同じ綴りの鍵でも符号化が違いうる（PR#2179 レビュー P2）。
+    pub password: &'a [u8],
     /// 暗号化ヘッダーの先頭 11 バイト（本来は乱数）。誤鍵で検証値が通る／通らないを
     /// 決定的にするために指定する（[`zipcrypto_prefix_slipping_through`] /
     /// [`zipcrypto_prefix_rejecting`]）。
@@ -129,7 +132,7 @@ pub struct ZipCryptoEntry<'a> {
 /// 検証値は CRC の最上位バイト（汎用ビット 3 を立てない形。`zip` クレートはそれと照合する）。
 /// **0 バイトのエントリは CRC が 0 で検証値も `0x00`**——末尾の照合が何も弾かないので、
 /// 候補を固定してよいエントリかを試す材料になる。
-pub fn build_zipcrypto_zip(entries: &[ZipCryptoEntry<'_>], password: &[u8]) -> Vec<u8> {
+pub fn build_zipcrypto_zip(entries: &[ZipCryptoEntry<'_>]) -> Vec<u8> {
     let mut data = Vec::new();
     // (lfh_offset, crc, csize, usize, name)
     let mut cd_records: Vec<(u32, u32, u32, u32, &[u8])> = Vec::new();
@@ -139,7 +142,7 @@ pub fn build_zipcrypto_zip(entries: &[ZipCryptoEntry<'_>], password: &[u8]) -> V
         let mut plain = entry.header_prefix.to_vec();
         plain.push((crc >> 24) as u8);
         plain.extend_from_slice(entry.content);
-        let body = ZipCryptoKeys::new(password).encrypt(&plain);
+        let body = ZipCryptoKeys::new(entry.password).encrypt(&plain);
         let csize = body.len() as u32;
         let usize_ = entry.content.len() as u32;
         let name = entry.name;

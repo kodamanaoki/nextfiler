@@ -1409,14 +1409,12 @@ mod tests {
         let archive_path = temp_dir.path().join("slip.zip");
         std::fs::write(
             &archive_path,
-            build_zipcrypto_zip(
-                &[ZipCryptoEntry {
-                    name: b"secret.txt",
-                    content,
-                    header_prefix: prefix,
-                }],
-                HIMITSU.as_bytes(),
-            ),
+            build_zipcrypto_zip(&[ZipCryptoEntry {
+                name: b"secret.txt",
+                content,
+                password: HIMITSU.as_bytes(),
+                header_prefix: prefix,
+            }]),
         )
         .unwrap();
         // 前提の確認: CP932 の候補が検証値を通る（通らなければ、この材料では何も試していない）。
@@ -1465,14 +1463,12 @@ mod tests {
         use crate::tests::zip_fixtures::{ZipCryptoEntry, build_zipcrypto_zip};
 
         let content = b"Top Secret";
-        let mut bytes = build_zipcrypto_zip(
-            &[ZipCryptoEntry {
-                name: b"secret.txt",
-                content,
-                header_prefix: [0u8; 11],
-            }],
-            SJIS_HIMITSU,
-        );
+        let mut bytes = build_zipcrypto_zip(&[ZipCryptoEntry {
+            name: b"secret.txt",
+            content,
+            password: SJIS_HIMITSU,
+            header_prefix: [0u8; 11],
+        }]);
         // ローカルヘッダー 30 + 名前 10 + 暗号化ヘッダー 12 の後が本文。最後のバイトを壊す。
         let last = 30 + 10 + 12 + content.len() - 1;
         bytes[last] ^= 0xFF;
