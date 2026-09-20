@@ -365,6 +365,10 @@ pub struct AppConfig {
     /// として扱う。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub update_check: Option<UpdateCheckConfig>,
+    /// 常駐運用（#1441）。セクションごと無い旧 config は既定（トレイ格納なし・ホットキーなし）
+    /// として扱う。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resident: Option<ResidentConfig>,
     /// タスクバーのジャンプリスト（#799）。セクションごと無い旧 config は既定
     /// （「最近」を載せる）として扱う。
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -533,6 +537,23 @@ impl AppConfig {
             .as_ref()
             .and_then(|c| c.enabled)
             .unwrap_or(true)
+    }
+
+    /// × と最小化でウィンドウを閉じずタスクトレイへ格納するか（#1441）。**未設定は無効**
+    /// （オプトイン。閉じたつもりのプロセスが残る挙動の変化を伴うため既定で入れない）。
+    pub fn tray_enabled(&self) -> bool {
+        self.resident.as_ref().and_then(|c| c.tray).unwrap_or(false)
+    }
+
+    /// 前面化するグローバルホットキーの chord 文字列（#1441）。未設定・空文字列は
+    /// `None`（登録しない）。文字列の解釈と検証は上位層（キー束縛と同じパーサ）が行い、
+    /// ここは書かれた文字列を持つだけ。
+    pub fn global_hotkey(&self) -> Option<&str> {
+        self.resident
+            .as_ref()
+            .and_then(|c| c.hotkey.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
     }
 
     /// ファイル名中の連番を数値として比較するか（自然順, #1357）。**未設定は有効**
@@ -1561,6 +1582,24 @@ pub struct UpdateCheckConfig {
     /// 書き換える。成否ではなく「試みた」時刻なので、オフラインでも更新される。
     #[serde(default)]
     pub last_checked: Option<String>,
+}
+
+/// 常駐運用の設定（#1441）。`[resident]` セクション。
+///
+/// スタートアップ登録（Windows サインイン時の自動起動）はここに持たない。
+/// `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` の値の有無が真実で、
+/// 設定パネルが [`crate::infrastructure::startup_registration`] 経由で直接読み書きする。
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq)]
+pub struct ResidentConfig {
+    /// ×ボタンと最小化でウィンドウを閉じずタスクトレイへ格納し、トレイアイコンを出すか。
+    /// `None`/未設定は**無効**（既定オフ）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tray: Option<bool>,
+    /// 前面化するグローバルホットキーの chord 文字列（`[keybindings]` と同じ書式、
+    /// `Ctrl` / `Alt`（＋`Shift`）+ キー名）。未設定・空文字列なら登録しない。解釈と検証は
+    /// 上位層が行い、ここは文字列を持つだけ。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hotkey: Option<String>,
 }
 
 /// 拡張子別の色分け表示（#865）。`[file_colors]` セクション。
@@ -4060,6 +4099,64 @@ label = "旧ラベル"
         assert!(!config.jump_list_recent_enabled());
         // TOML 往復で設定が保たれる。
         assert!(!roundtrip(config).jump_list_recent_enabled());
+    }
+
+    /// 常駐運用（#1441）はオプトイン。`[resident]` セクションごと無い旧 config でも
+    /// トレイ格納なし・ホットキーなしとして扱う。
+    #[test]
+    fn test_resident_defaults_to_off() {
+        assert!(!AppConfig::default().tray_enabled());
+        assert_eq!(AppConfig::default().global_hotkey(), None);
+
+        let toml_str = r#"
+[window]
+x = 100
+y = 100
+width = 1024
+height = 768
+is_maximized = false
+is_dual_pane = false
+show_tree_view = true
+"#;
+        let loaded: AppConfig =
+            toml::from_str(toml_str).expect("config without [resident] should parse");
+        assert!(!loaded.tray_enabled());
+        assert_eq!(loaded.global_hotkey(), None);
+    }
+
+    #[test]
+    fn test_resident_roundtrip() {
+        let config = AppConfig {
+            resident: Some(ResidentConfig {
+                tray: Some(true),
+                hotkey: Some("Ctrl+Alt+F12".to_string()),
+            }),
+            ..Default::default()
+        };
+        let loaded = roundtrip(config);
+        assert!(loaded.tray_enabled());
+        assert_eq!(loaded.global_hotkey(), Some("Ctrl+Alt+F12"));
+    }
+
+    #[test]
+    fn test_global_hotkey_blank_is_none() {
+        let blank = AppConfig {
+            resident: Some(ResidentConfig {
+                tray: None,
+                hotkey: Some("   ".to_string()),
+            }),
+            ..Default::default()
+        };
+        assert_eq!(blank.global_hotkey(), None);
+
+        let padded = AppConfig {
+            resident: Some(ResidentConfig {
+                tray: None,
+                hotkey: Some(" Ctrl+F9 ".to_string()),
+            }),
+            ..Default::default()
+        };
+        assert_eq!(padded.global_hotkey(), Some("Ctrl+F9"));
     }
 
     /// `[[open_rules]]` を書いていない旧 config は「振り分けなし」＝どの項目も Windows の

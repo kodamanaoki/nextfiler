@@ -313,6 +313,11 @@ pub enum AppMessage {
         backup_dir: Option<String>,
     },
 
+    /// 起動時の常駐運用の反映（`resident::apply`、#1441）で反映できなかった項目。
+    /// `main` がメッセージループ開始前に積む（`ConfigLoadFailed` と同じ流儀）。設定変更時の
+    /// 失敗は `on_settings_changed` が同じ関数でトーストにするので、この変種は起動時専用。
+    ResidentApplyFailed(Vec<crate::presentation::windows::resident::ApplyFailure>),
+
     /// ジョブ一覧（#2019）を開く。
     ///
     /// 一覧は**モードレス**（`job_list_dialog` のモジュールコメント）なので開くだけなら

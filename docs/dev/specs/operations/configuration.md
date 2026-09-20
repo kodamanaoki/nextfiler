@@ -2213,6 +2213,61 @@ everything = true
 
 ---
 
+### 1.32 常駐運用（resident）
+
+閉じる・最小化でウィンドウを壊さずタスクトレイへ格納するか（トレイアイコンを出すか）と、
+前面化するグローバルホットキーを決めます（#1441）。セクションごと無い設定ファイルは既定
+（トレイ格納なし・ホットキーなし）として扱います。
+
+| フィールド | 型 | 意味 |
+| --- | --- | --- |
+| `tray` | `Option<bool>` | ×ボタンと最小化でウィンドウを閉じずタスクトレイへ格納するか。未設定は**無効** |
+| `hotkey` | `Option<String>` | 前面化するグローバルホットキーの chord 文字列（`[keybindings]` と同じ書式。`Ctrl` か `Alt` を含み、`Shift` は併用のみ）。未設定・空文字列は登録しない |
+
+```toml
+[resident]
+tray = true
+hotkey = "Ctrl+Shift+F9"
+```
+
+- Windows サインイン時の自動起動（スタートアップ登録）は**この `[resident]` セクションに
+  持ちません**。真実は `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` の値 `NextFiler`
+  （実行ファイルの絶対パスを引用符で囲んだもの）の有無そのもので、設定パネルが
+  `StartupRegistrar` 越しに直接読み書きします。config へ書くと「config の値」と「実際に登録
+  されているか」がズレうる（他アプリの体験と同じくタスクマネージャーからも切り替えられるため）
+  ので、config はこの状態を持たず追随もしません。タスクマネージャーの「スタートアップ アプリ」
+  で無効化された状態は `StartupApproved` 側の印であり、これとは別に管理されます。
+- トレイ格納が有効なとき、×・`Alt+F4`・`Esc` の終了確認・最小化はウィンドウを壊さず隠します
+  （台帳には残る）。復帰はトレイアイコンのクリック・グローバルホットキー・トレイメニューの
+  「開く」のいずれでも、隠れている窓を全部表示して最後にアクティブだった窓を前面化します。
+  プロセスを終えるのはメニューバー「ファイル > 終了」とトレイメニューの「終了」だけです。
+- `hotkey` は `RegisterHotKey` で OS に登録するため、アプリのどの窓より手前で奪われます。
+  検証は `[keybindings]` と同じパーサと予約述語（`Ctrl`+英字・`Alt+F4` 等は不可）に加えて
+  「`Ctrl` か `Alt` を含む」ことを要求し（`Shift` だけの chord は OS 全体から大文字・記号の
+  入力を奪うので不可。設定パネルの hotkey コントロールも `HKCOMB_NONE | HKCOMB_S` で同じ
+  2 形を拒む）、config に書ける名前を持たないキー（テンキー・OEM 記号）も通しません。既定値は
+  ありません。他のアプリが同じ chord を握っていて `RegisterHotKey` が失敗した場合や、手書きの
+  値が検証を通らない場合は、設定ダイアログからの変更・起動時のどちらもトーストで知らせます
+  （起動時は `AppMessage::ResidentApplyFailed` をループ開始前に積む）。
+- トレイ格納は**アイコンが実際に出ているとき**だけ効きます。サインイン直後などタスクバーが
+  無く `Shell_NotifyIconW(NIM_ADD)` が失敗したときは、× は従来どおり閉じ（戻す手段の無い
+  隠れた窓を作らない）、エクスプローラーの `TaskbarCreated` で出し直せた時点から格納が効きます。
+  出せなかったこともトーストで知らせます。
+- 格納（隠す）のときも `WM_DESTROY` と同じく config を保存します。格納したまま Windows を
+  シャットダウンしても「閉じた」状態が残るためで、最大化の判定は隠れた窓でも残る
+  `WS_MAXIMIZE`（`IsZoomed`）で見ます。
+- 反映は起動時と設定変更時の両方から `resident::apply` を通り、**冪等**（前回反映した状態との
+  差分だけを OS へ反映）です。詳細は [4. 設定変更の UI 反映経路](#4-設定変更の-ui-反映経路)。
+
+実装: `src/domain/config.rs`（`ResidentConfig`・`AppConfig::tray_enabled`・
+`AppConfig::global_hotkey`）・`src/infrastructure/startup_registration.rs`・
+`src/presentation/windows/resident.rs`・`src/presentation/windows/resident/host.rs`・
+`src/presentation/windows/resident/tray_menu.rs`・
+`src/presentation/keyboard/global_hotkey.rs`・
+`src/presentation/dialogs/settings_dialog/category/panel_startup.rs`。
+
+---
+
 ## 2. 永続化フォーマット
 
 ### 2.1 形式と保存場所
@@ -2535,7 +2590,7 @@ OK 押下・DPI 変更・コマンドをすべてこのトレイト越しにイ�
 | 言語 (1) | `panel_language.rs` | コンボボックス（日本語 / 英語） | `language` |
 | 表示 (2) | `panel_display.rs` | チェックボックス 10 種（2 画面分割 / ツリービュー / ツールバー / ステータスバー / 非アクティブペインの減光 / 交互行色 / 連番を数値として比較 / 即時フィルター中の「上へ」でまず解除 / 余白のダブルクリックで親フォルダーへ / 全列を常に内容の幅に合わせる） | `window.is_dual_pane` / `window.show_tree_view` / `window.show_toolbar` / `window.show_status_bar` / `panes.dim_inactive` / `theme.alternating_rows` / `sort.natural` / `filter.clear_on_go_up` / `navigation.blank_double_click_go_up` / `columns.auto_fit` |
 | タブ (3) | `panel_tab.rs` | ラジオボタン 2 種（新規タブで開く場所: 現在のフォルダー / ホーム）＋ チェックボックス 1 種（同じフォルダーのタブがあれば切り替える）＋ ラジオボタン 2 種（新規タブを追加する位置: 末尾 / アクティブタブの右隣）＋ ラジオボタン 5 種（タブを閉じたあとにアクティブにするタブ: 右 / 左 / 先頭 / 末尾 / 直前にアクティブだったタブ） | `window.new_tab_location` / `window.new_tab_find_existing` / `window.new_tab_position` / `window.close_tab_focus` |
-| 起動 (4) | `panel_startup.rs` | ラジオボタン 3 種（起動時に開く場所: 前回のセッションを復元する / 指定したフォルダーを開く / ホームを開く）＋ フォルダーエディット + 「参照...」ボタン（固定フォルダーを選んでいる間だけ有効） | `window.startup_location` / `window.startup_folder` |
+| 起動 (4) | `panel_startup.rs` | ラジオボタン 3 種（起動時に開く場所: 前回のセッションを復元する / 指定したフォルダーを開く / ホームを開く）＋ フォルダーエディット + 「参照...」ボタン（固定フォルダーを選んでいる間だけ有効）＋ チェックボックス（Windows へのサインイン時に起動する）＋ チェックボックス（閉じる・最小化でタスクトレイに格納する）＋ hotkey コントロール（`msctls_hotkey32`。前面化するグローバルホットキー）+ 状態ラベル | `window.startup_location` / `window.startup_folder` / `resident.tray` / `resident.hotkey` /（レジストリ `Run` 値。`StartupRegistrar` 越し） |
 | パターンマーク (5) | `panel_mark_presets.rs` | リストボックス + 名前エディット + パターンエディット + 保存 / 削除 / 上 / 下ボタン + 説明ラベル（「保存」「削除」は名前欄の内容で有効/無効が変わる） | `mark_pattern_presets` |
 | 常時非表示 (6) | `panel_global_hide.rs` | 説明ラベル + 常時非表示にする名前の複数行エディット（1 行 1 パターン） | `filter.hide_patterns` |
 | ファイル操作 (7) | — （`EmptyPanel`） | （子カテゴリの親ノード。専用コントロールなし） | — |
@@ -2698,6 +2753,7 @@ zip ツールで開いて保存し直すだけで変わるので、そこで弾�
 | 言語 | 変更があれば `i18n::change_language` で切り替え、`LocaleController::reapply` で**コントロールへ置いてある文字列**を作り直す（メニューバー / 一覧の列ヘッダー / ステータスバー Part 0 / ツリーの見出し / パンくず・アドレスバー・タブの見出し / 支援技術向けの名前）。描画のたびに `fl!` を引くラベル（ホーム画面のカード見出し・一覧のプレースホルダー）は、これらの更新に巻き添えで描き直されるため明示的な無効化はしない（実機で対照と差が出なかった）。ローダーの差し替えだけでは既に書き込んだ文字列が残るため、作り直す対象はこの 1 か所に集約してある（#1667 / #1675）。**シェルの表示名（デスクトップ・ごみ箱・ネットワーク）は対象外**——OS の表示言語に従うのが正しい |
 | 自然順ソート | 現状と異なるときだけ実行時フラグを更新し、全ペイン・全タブの一覧とツリーへ `set_natural_sort` を適用して `roles_updater` を再 seed（名前の照合キーを全件作り直すため、差があるときに限る） |
 | 即時フィルター中の「上へ」 | `filter.clear_on_go_up` を `UIComponents` のキャッシュへ写す（#1442）。「上へ」の打鍵ごとに `ConfigRepository::load` を通さないためのもので、次の「上へ」から効く |
+| 常駐運用（`[resident]`） | `resident::apply` を呼び、トレイアイコンの表示 / 非表示・`RegisterHotKey` の登録 / 解除を**差分だけ**反映する（冪等。全窓へ配られるので窓の数だけ呼ばれる）。失敗は primary の窓だけがトーストにする |
 
 > クラウドの差分判定は、統合スキームレジストリのクラウド記述子（`navigator::cloud_services()`）を
 > 反復し、各サービスのツリールートが現在表示されているかと `config` 上の有効/無効を突き合わせる。

@@ -30,7 +30,7 @@ pub const LIST_BOX_SELECTABLE: WINDOW_STYLE =
 /// もの＝ `WS_TABSTOP` を持つコントロールだけを対象にする。ここに載るクラスは
 /// [`ControlBuilder::build`] が `WS_TABSTOP` を自動で付けるので、**付け忘れが起こらない**。
 /// 巡回へ入れたくないものは [`ControlBuilder::no_tab_stop`] で理由つきに外す（#1682）。
-const TAB_STOP_CLASSES: [&str; 7] = [
+const TAB_STOP_CLASSES: [&str; 8] = [
     "button",
     "edit",
     "combobox",
@@ -38,6 +38,7 @@ const TAB_STOP_CLASSES: [&str; 7] = [
     "syslistview32",   // WC_LISTVIEWW
     "systreeview32",   // WC_TREEVIEWW
     "msctls_updown32", // UPDOWN_CLASS
+    "msctls_hotkey32", // HOTKEY_CLASSW（#1441 のグローバルホットキー欄）
 ];
 
 /// 対話コントロールを Tab 巡回から外す理由。

@@ -5,6 +5,7 @@
 pub mod binding;
 pub mod cheat_sheet;
 pub mod constants;
+pub mod global_hotkey;
 pub mod handler;
 pub mod handlers;
 pub mod key_mapping;

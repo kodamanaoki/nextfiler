@@ -9,12 +9,15 @@
 //! `REG_BINARY` を UTF-16 として読むと文字化けした文字列がそのまま画面や CLSID 解決へ流れる。
 //! 各 `read_*` は期待する型に合わなければ読まずに `None` を返す。
 //!
-//! 書き込みは扱わない。本アプリがレジストリへ書く場面が無く、`KEY_READ` に閉じておく方が
-//! 事故の余地が小さいため。
+//! 書き込みは **HKCU 配下の自アプリの値**に限る（スタートアップ登録、#1441）。`HKLM` や
+//! 他アプリのキーへは書かない。読み取りの [`RegKey::open`] は従来どおり `KEY_READ` のみで、
+//! 書き込みが要る場面では [`RegKey::open_for_write`] を別に使う。
 
+use windows::Win32::Foundation::ERROR_FILE_NOT_FOUND;
 use windows::Win32::System::Registry::{
-    HKEY, KEY_READ, REG_BINARY, REG_DWORD, REG_EXPAND_SZ, REG_SZ, REG_VALUE_TYPE, RegCloseKey,
-    RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW,
+    HKEY, KEY_QUERY_VALUE, KEY_READ, KEY_SET_VALUE, REG_BINARY, REG_DWORD, REG_EXPAND_SZ,
+    REG_OPTION_NON_VOLATILE, REG_SZ, REG_VALUE_TYPE, RegCloseKey, RegCreateKeyExW, RegDeleteValueW,
+    RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
 };
 use windows::core::{PCWSTR, PWSTR};
 
@@ -38,6 +41,53 @@ impl RegKey {
             RegOpenKeyExW(root, PCWSTR(w.as_ptr()), Some(0), KEY_READ, &mut hkey)
                 .is_ok()
                 .then_some(RegKey(hkey))
+        }
+    }
+
+    /// `root\subkey` を書き込み可能で開く。無ければ作る（`RegCreateKeyExW`）。
+    /// **HKCU 配下の自アプリの値に限って**使うこと（[`Self::set_string`] / [`Self::delete_value`]
+    /// と対）。`KEY_QUERY_VALUE` も含めるため、開いたキーで `read_string` 等も使える。
+    pub fn open_for_write(root: HKEY, subkey: &str) -> Option<Self> {
+        let w: Vec<u16> = subkey.encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            let mut hkey = HKEY::default();
+            RegCreateKeyExW(
+                root,
+                PCWSTR(w.as_ptr()),
+                None,
+                PCWSTR::null(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_SET_VALUE | KEY_QUERY_VALUE,
+                None,
+                &mut hkey,
+                None,
+            )
+            .is_ok()
+            .then_some(RegKey(hkey))
+        }
+    }
+
+    /// `REG_SZ` として文字列を書く。失敗すれば `WIN32_ERROR` を含む説明文字列を返す。
+    pub fn set_string(&self, name: &str, value: &str) -> Result<(), String> {
+        let name_w: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        let value_w: Vec<u16> = value.encode_utf16().chain(std::iter::once(0)).collect();
+        let bytes: Vec<u8> = value_w.iter().flat_map(|u| u.to_le_bytes()).collect();
+        let result =
+            unsafe { RegSetValueExW(self.0, PCWSTR(name_w.as_ptr()), None, REG_SZ, Some(&bytes)) };
+        result
+            .is_ok()
+            .then_some(())
+            .ok_or_else(|| format!("RegSetValueExW failed: {result:?}"))
+    }
+
+    /// 値を消す。**値が元から無い場合も `Ok(())`**（「無い状態にする」が目的のため）。
+    pub fn delete_value(&self, name: &str) -> Result<(), String> {
+        let name_w: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        let result = unsafe { RegDeleteValueW(self.0, PCWSTR(name_w.as_ptr())) };
+        if result.is_ok() || result == ERROR_FILE_NOT_FOUND {
+            Ok(())
+        } else {
+            Err(format!("RegDeleteValueW failed: {result:?}"))
         }
     }
 

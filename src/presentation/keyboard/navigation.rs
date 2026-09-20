@@ -1227,8 +1227,16 @@ impl KeyboardHandler {
         );
         // --- 3. 閉じた後 ---
         if confirmed {
+            // × と同じ合流点（`WM_CLOSE`）を通す（#1441）。`DestroyWindow` を直に呼ぶと、
+            // この経路だけがトレイ格納をすり抜けて窓を壊す。同期送信なので、従来の
+            // `DestroyWindow` と同じくここで閉じ終わる。
             unsafe {
-                let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(window);
+                windows::Win32::UI::WindowsAndMessaging::SendMessageW(
+                    window,
+                    windows::Win32::UI::WindowsAndMessaging::WM_CLOSE,
+                    None,
+                    None,
+                );
             }
             return;
         }

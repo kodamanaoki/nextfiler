@@ -84,7 +84,7 @@ const MIN_DETECTED_BUTTON_ROWS: usize = 20;
 /// `.class()` へ渡してよい値。ビルダーは**クラス名**で巡回対象かを決めるので、
 /// ここに無い形（変数渡しなど）が現れたら判断が効かなくなる。増やすときは
 /// `control_builder.rs` の `TAB_STOP_CLASSES` を一緒に見直すこと。
-const KNOWN_CLASSES: [&str; 9] = [
+const KNOWN_CLASSES: [&str; 10] = [
     "w!(\"BUTTON\")",
     "w!(\"EDIT\")",
     "w!(\"COMBOBOX\")",
@@ -94,6 +94,7 @@ const KNOWN_CLASSES: [&str; 9] = [
     "WC_LISTVIEWW",
     "WC_TREEVIEWW",
     "UPDOWN_CLASS",
+    "HOTKEY_CLASSW",
 ];
 
 fn dialogs_dir() -> PathBuf {

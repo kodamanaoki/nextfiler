@@ -668,6 +668,12 @@ pub unsafe fn handle(
                     on_config_load_failed(state, failure, backup_dir);
                 }
             }
+            AppMessage::ResidentApplyFailed(failures) => {
+                if !state_ptr.is_null() {
+                    let state = unsafe { &mut *state_ptr };
+                    on_resident_apply_failures(state, failures);
+                }
+            }
 
             // --- 単発 ---
             // ジョブ一覧（#2019）。**モードレスの窓**なので `ShowModalDialog` の系列には
@@ -1463,8 +1469,50 @@ pub unsafe fn handle(
         // ためのキャッシュなので、変更のたびにここで写す。
         state.ui.ui_components.filter_clear_on_go_up = config.filter_clear_on_go_up();
 
+        // 常駐運用（#1441）の反映。プロセスに 1 つの物なので、全窓へ配られるこの通知で窓の
+        // 数だけ呼ばれるが `apply` は冪等（差分だけを OS に反映する）。失敗（他アプリが
+        // 握っているホットキー・config の手書き値が検証を通らない）はトーストで知らせる
+        // ——ログだけでは「書いたのに効かない」が実装のバグと区別できない（#1290 と同じ理由）。
+        // 窓の数だけ同じトーストが出ないよう、出すのは primary の窓だけ。
+        {
+            let failures = crate::presentation::windows::resident::apply(&config);
+            if crate::presentation::windows::window_registry::is_primary(hwnd) {
+                on_resident_apply_failures(state, failures);
+            }
+        }
+
         // 設定変更を全 Panel へ通知する（Dolphin の Panel::readSettings 相当の足場）。
         PanelHost::refresh_settings(state, hwnd);
+    }
+
+    /// `resident::apply` の失敗をトーストにする（#1441）。文面が短いのはトーストが幅固定・
+    /// 単一行のため（#855）＝理由の詳細は `apply` 側の warn ログに残る。
+    fn on_resident_apply_failures(
+        state: &mut WindowState,
+        failures: Vec<crate::presentation::windows::resident::ApplyFailure>,
+    ) {
+        use crate::presentation::components::toast_notification::ToastOptions;
+        use crate::presentation::windows::resident::ApplyFailure;
+        for failure in failures {
+            let message = match &failure {
+                ApplyFailure::HotkeyInvalid { value, reason } => {
+                    log::warn!("[resident] hotkey {value:?} rejected: {reason:?}");
+                    crate::fl!("toast-hotkey-invalid", value = value.as_str())
+                }
+                ApplyFailure::HotkeyRegisterFailed { chord } => {
+                    crate::fl!("toast-hotkey-register-failed", chord = chord.as_str())
+                }
+                ApplyFailure::TrayIconFailed => {
+                    log::warn!("[resident] tray icon could not be added");
+                    crate::fl!("toast-tray-icon-failed")
+                }
+            };
+            let Some(toast) = &mut state.ui.toast_manager else {
+                log::warn!("[resident] {message} (toast manager not ready)");
+                continue;
+            };
+            toast.show(ToastOptions::warning(message));
+        }
     }
 
     /// 外部連携 IPC コマンドを実行する（#487）。第 1 インスタンス自身の起動引数も、第 2
@@ -1581,20 +1629,13 @@ pub unsafe fn handle(
         })
     }
 
-    /// 既存ウィンドウを前面化する。最小化されていれば復元してから最前面へ持ってくる。
+    /// 既存ウィンドウを前面化する。トレイ格納（非表示）なら表示し、最小化されていれば
+    /// 復元してから最前面へ（合流点は `resident::bring_to_front`、#1441）。
     ///
     /// # Safety
     /// Win32 のウィンドウ操作を行うため unsafe。
     unsafe fn bring_to_front(hwnd: HWND) {
-        use windows::Win32::UI::WindowsAndMessaging::{
-            IsIconic, SW_RESTORE, SetForegroundWindow, ShowWindow,
-        };
-        unsafe {
-            if IsIconic(hwnd).as_bool() {
-                let _ = ShowWindow(hwnd, SW_RESTORE);
-            }
-            let _ = SetForegroundWindow(hwnd);
-        }
+        unsafe { crate::presentation::windows::resident::bring_to_front(hwnd) }
     }
 
     None
