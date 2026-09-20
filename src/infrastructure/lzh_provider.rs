@@ -679,7 +679,9 @@ fn list_all_entries(
 ///
 /// 一致は「ファイル一致」または「ディレクトリ接頭辞一致」。暗黙ディレクトリ（`subdir/inner.txt`
 /// だけがあって `subdir` エントリが無い）も `starts_with("subdir/")` で走査中に決まるので、
-/// 全列挙は要らない。`target` は空でないこと（ルートは呼び出し元が書庫を開く前に答える）。
+/// 全列挙は要らない。ルート（空の `target`）は tar と同じく走査せずに `Ok(true)`——`exists` は
+/// 書庫を開く前に答えるのでここへは来ないが、`dir_prefix` が `"/"` になって非空の書庫のルートを
+/// `Ok(false)`（「確かに無い」）と答える形を関数の中でも塞ぐ。
 ///
 /// 見つかった側は [`end_of_walk`] を**通さない**（一致したヘッダーが読めたことが、その前の本文が
 /// 揃っていた証拠。一致したエントリ自身の本文が切れていても「在る」——`read_entry` が同じ
@@ -699,6 +701,9 @@ fn exists_in<R: Read>(
     } = opened;
     let failure = &failure;
     let target = normalize_path(&entry_path.to_string_lossy().replace('\\', "/"));
+    if target.is_empty() {
+        return Ok(true);
+    }
     let dir_prefix = format!("{}/", target);
     // ループ先頭で毎回控え、`Ok(false)` で抜けた後に読む（最後のヘッダーの本文の終端）。
     // ヘッダーが 1 件も無い空の書庫（#2161）は本文も無いので 0 のまま。
@@ -2293,5 +2298,13 @@ mod tests {
             "無い名前が見つかった"
         );
         assert_eq!(consumed.get(), nested_len, "無い名前は末尾まで読む");
+        // ルート（空の名前）は走査せずに `Ok(true)`（tar の `exists_in` と同じ）。`dir_prefix` が
+        // `"/"` になって `Ok(false)` を返す形で落ちる。
+        let (opened, consumed) = counted_archive(make_striped_lzh());
+        assert!(
+            exists_in(opened, Path::new(""), &cp932(), None).expect("exists_in(ルート)"),
+            "ルートが「無い」になった"
+        );
+        assert_eq!(consumed.get(), STRIPE_HEADER, "ルートは走査しない");
     }
 }
