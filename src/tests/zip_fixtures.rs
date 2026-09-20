@@ -6,6 +6,9 @@
 //! API では作れず、コードページ復号（#1283）を試すテストが書けない。**生のバイナリを組み立てる**
 //! のはこのためで、閲覧側（`zip_provider`）と展開側（`local_filesystem::archive`）の双方が
 //! 同じ書庫を材料にできるようにここへ置いている。
+//!
+//! ZipCrypto の書庫（[`build_zipcrypto_zip`]）も同じ理由で生のバイナリ——クレートの書き出しは
+//! `pub(crate)` で、鍵の符号化の候補（#2178）を試すには検証値をすり抜ける材料が要る。
 
 use std::path::Path;
 
@@ -102,6 +105,190 @@ pub fn make_zip_with_raw_entry_names(archive_path: &Path, entries: &[(&[u8], &[u
             "エントリ {i}: UTF-8 フラグが立っている（クレートの復号結果 == 生バイト列）。\
              この状態ではコードページ復号の経路に入らない"
         );
+    }
+}
+
+/// [`build_zipcrypto_zip`] のエントリ 1 件。
+pub struct ZipCryptoEntry<'a> {
+    pub name: &'a [u8],
+    pub content: &'a [u8],
+    /// このエントリの鍵のバイト列。**ZIP の鍵はエントリ単位**なので、別のツールで追記した
+    /// エントリは同じ綴りの鍵でも符号化が違いうる（PR#2179 レビュー P2）。
+    pub password: &'a [u8],
+    /// 暗号化ヘッダーの先頭 11 バイト（本来は乱数）。誤鍵で検証値が通る／通らないを
+    /// 決定的にするために指定する（[`zipcrypto_prefix_slipping_through`] /
+    /// [`zipcrypto_prefix_rejecting`]）。
+    pub header_prefix: [u8; 11],
+}
+
+/// ZipCrypto（PKWARE の伝統的な暗号）で暗号化した Stored エントリの ZIP を組み立てる
+/// （#2178）。
+///
+/// `zip` クレートの ZipCrypto 書き出し（`with_deprecated_encryption`）は `pub(crate)` で、
+/// テストから ZipCrypto の書庫を作れない。鍵の符号化の候補を順に試す実装は、**誤った候補が
+/// 1 バイトのパスワード検証値をたまたま通る（1/256）**場合を扱うので、その場合を決定的に
+/// 作れる材料が要る——`header_prefix` をこちらで決められるのはそのため。
+///
+/// 検証値は CRC の最上位バイト（汎用ビット 3 を立てない形。`zip` クレートはそれと照合する）。
+/// **0 バイトのエントリは CRC が 0 で検証値も `0x00`**——末尾の照合が何も弾かないので、
+/// 候補を固定してよいエントリかを試す材料になる。
+pub fn build_zipcrypto_zip(entries: &[ZipCryptoEntry<'_>]) -> Vec<u8> {
+    let mut data = Vec::new();
+    // (lfh_offset, crc, csize, usize, name)
+    let mut cd_records: Vec<(u32, u32, u32, u32, &[u8])> = Vec::new();
+
+    for entry in entries {
+        let crc = crc32(entry.content);
+        let mut plain = entry.header_prefix.to_vec();
+        plain.push((crc >> 24) as u8);
+        plain.extend_from_slice(entry.content);
+        let body = ZipCryptoKeys::new(entry.password).encrypt(&plain);
+        let csize = body.len() as u32;
+        let usize_ = entry.content.len() as u32;
+        let name = entry.name;
+
+        let lfh_offset = data.len() as u32;
+        // Local File Header（汎用ビット 0 = 暗号化）
+        data.extend_from_slice(&0x04034b50u32.to_le_bytes());
+        data.extend_from_slice(&0x0014u16.to_le_bytes());
+        data.extend_from_slice(&0x0001u16.to_le_bytes());
+        data.extend_from_slice(&0x0000u16.to_le_bytes()); // Stored
+        data.extend_from_slice(&0x0000u16.to_le_bytes());
+        data.extend_from_slice(&0x0021u16.to_le_bytes());
+        data.extend_from_slice(&crc.to_le_bytes());
+        data.extend_from_slice(&csize.to_le_bytes());
+        data.extend_from_slice(&usize_.to_le_bytes());
+        data.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        data.extend_from_slice(&0u16.to_le_bytes());
+        data.extend_from_slice(name);
+        data.extend_from_slice(&body);
+
+        cd_records.push((lfh_offset, crc, csize, usize_, name));
+    }
+
+    let cd_offset = data.len() as u32;
+    for &(lfh_offset, crc, csize, usize_, name) in &cd_records {
+        data.extend_from_slice(&0x02014b50u32.to_le_bytes());
+        data.extend_from_slice(&0x0014u16.to_le_bytes());
+        data.extend_from_slice(&0x0014u16.to_le_bytes());
+        data.extend_from_slice(&0x0001u16.to_le_bytes());
+        data.extend_from_slice(&0x0000u16.to_le_bytes());
+        data.extend_from_slice(&0x0000u16.to_le_bytes());
+        data.extend_from_slice(&0x0021u16.to_le_bytes());
+        data.extend_from_slice(&crc.to_le_bytes());
+        data.extend_from_slice(&csize.to_le_bytes());
+        data.extend_from_slice(&usize_.to_le_bytes());
+        data.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        data.extend_from_slice(&0u16.to_le_bytes());
+        data.extend_from_slice(&0u16.to_le_bytes());
+        data.extend_from_slice(&0u16.to_le_bytes());
+        data.extend_from_slice(&0u16.to_le_bytes());
+        data.extend_from_slice(&0u32.to_le_bytes());
+        data.extend_from_slice(&lfh_offset.to_le_bytes());
+        data.extend_from_slice(name);
+    }
+    let cd_size = data.len() as u32 - cd_offset;
+    let n_records = cd_records.len() as u16;
+
+    data.extend_from_slice(&0x06054b50u32.to_le_bytes());
+    data.extend_from_slice(&0u16.to_le_bytes());
+    data.extend_from_slice(&0u16.to_le_bytes());
+    data.extend_from_slice(&n_records.to_le_bytes());
+    data.extend_from_slice(&n_records.to_le_bytes());
+    data.extend_from_slice(&cd_size.to_le_bytes());
+    data.extend_from_slice(&cd_offset.to_le_bytes());
+    data.extend_from_slice(&0u16.to_le_bytes());
+    data
+}
+
+/// 鍵 `right` で暗号化した [`build_zipcrypto_zip`] のエントリを、**誤った鍵 `wrong` で開いても
+/// 1 バイトの検証値が通ってしまう** `header_prefix` を探す。
+///
+/// 検証値の照合は「復号したヘッダー 12 バイト目 == CRC の最上位バイト」で、誤鍵での復号結果は
+/// 先行 11 バイトに依存するので、11 バイトを変えていけば 1/256 で一致する組が見つかる
+/// （計数を little-endian で埋めて 0 から順に。見つからなければ検索が壊れている）。
+pub fn zipcrypto_prefix_slipping_through(right: &[u8], wrong: &[u8], content: &[u8]) -> [u8; 11] {
+    zipcrypto_prefix_where(right, wrong, content, true)
+}
+
+/// [`zipcrypto_prefix_slipping_through`] の逆——誤った鍵 `wrong` が**検証値で落ちる**
+/// `header_prefix`。ほとんどの値がそうだが、「落ちる」を前提にするテストが偶然の 1/256 で
+/// 黙って別の経路を通らないよう、こちらも探索で決める。
+pub fn zipcrypto_prefix_rejecting(right: &[u8], wrong: &[u8], content: &[u8]) -> [u8; 11] {
+    zipcrypto_prefix_where(right, wrong, content, false)
+}
+
+fn zipcrypto_prefix_where(right: &[u8], wrong: &[u8], content: &[u8], slips: bool) -> [u8; 11] {
+    let check = (crc32(content) >> 24) as u8;
+    for counter in 0u64..=65536 {
+        let mut prefix = [0u8; 11];
+        prefix[..8].copy_from_slice(&counter.to_le_bytes());
+        let mut plain = prefix.to_vec();
+        plain.push(check);
+        let encrypted = ZipCryptoKeys::new(right).encrypt(&plain);
+        let decrypted_with_wrong = ZipCryptoKeys::new(wrong).decrypt(&encrypted);
+        if (decrypted_with_wrong[11] == check) == slips {
+            return prefix;
+        }
+    }
+    panic!("条件を満たすヘッダーが 65537 通りで見つからない（探索が壊れている）");
+}
+
+/// ZipCrypto の鍵ストリーム（APPNOTE 6.1「Traditional PKWARE Encryption」）。
+struct ZipCryptoKeys([u32; 3]);
+
+impl ZipCryptoKeys {
+    fn new(password: &[u8]) -> Self {
+        let mut keys = Self([0x1234_5678, 0x2345_6789, 0x3456_7890]);
+        for &b in password {
+            keys.update(b);
+        }
+        keys
+    }
+
+    /// `crc32(crc, b)`＝表引きの 1 段（`table[(crc ^ b) & 0xff] ^ (crc >> 8)`）。
+    fn crc32_step(crc: u32, b: u8) -> u32 {
+        let mut entry = (crc ^ b as u32) & 0xff;
+        for _ in 0..8 {
+            let mask = 0u32.wrapping_sub(entry & 1);
+            entry = (entry >> 1) ^ (0xEDB88320 & mask);
+        }
+        entry ^ (crc >> 8)
+    }
+
+    fn update(&mut self, c: u8) {
+        let k = &mut self.0;
+        k[0] = Self::crc32_step(k[0], c);
+        k[1] = k[1].wrapping_add(k[0] & 0xff);
+        k[1] = k[1].wrapping_mul(134_775_813).wrapping_add(1);
+        k[2] = Self::crc32_step(k[2], (k[1] >> 24) as u8);
+    }
+
+    fn stream_byte(&self) -> u8 {
+        let t = (self.0[2] | 2) & 0xffff;
+        ((t.wrapping_mul(t ^ 1)) >> 8) as u8
+    }
+
+    fn encrypt(mut self, plain: &[u8]) -> Vec<u8> {
+        plain
+            .iter()
+            .map(|&c| {
+                let t = self.stream_byte();
+                self.update(c);
+                c ^ t
+            })
+            .collect()
+    }
+
+    fn decrypt(mut self, encrypted: &[u8]) -> Vec<u8> {
+        encrypted
+            .iter()
+            .map(|&c| {
+                let p = c ^ self.stream_byte();
+                self.update(p);
+                p
+            })
+            .collect()
     }
 }
 

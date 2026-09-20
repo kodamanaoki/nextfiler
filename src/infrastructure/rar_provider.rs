@@ -67,8 +67,9 @@ impl RarArchiveProvider {
     /// `MultiByteToWideChar(CP_ACP, …)`（`unicode.cpp`）で読む。ワイド版の入口
     /// （`UCM_NEEDPASSWORDW` コールバック）はクレートが公開していない。UTF-8 を渡すと ASCII
     /// 以外の鍵が ACP で読み替えられて**別の鍵**になり、利用者は正しい鍵を入れているのに
-    /// 「パスワードが違います」を繰り返す（セルフレビュー high）。zip / 7z はクレートが
-    /// UTF-8 を受けるのでこの変換は rar だけ。
+    /// 「パスワードが違います」を繰り返す（セルフレビュー high）。7z はクレートが仕様どおり
+    /// UTF-16LE にするので変換不要、zip は作成側ツール依存なので候補を順に試す
+    /// （`zip_utils::password_candidates`、#2178）。
     ///
     /// ACP に表せない文字（絵文字など）を含む鍵は、`char*` の入口では原理的に渡せない。
     /// best-fit で似た文字に落とすと黙って別の鍵になるので変換せず、**`ArchivePasswordIncorrect`

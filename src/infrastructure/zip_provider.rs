@@ -243,16 +243,84 @@ impl ZipArchiveProvider {
         })?;
         // 預かっている鍵があれば使う。無ければ `by_index` が「鍵が要る」で落ちるので、
         // それを型に載せ替えて返す（[`Self::password`] の doc を参照。ここでは尋ねない）。
-        let file = match self.password.password_for(archive_path) {
-            Some(password) => archive.by_index_decrypt(index, password.as_bytes()),
-            None => archive.by_index(index),
-        }
-        .map_err(|e| {
-            zip_failure_or_io(&failure, e, |e| zip_utils::password_error(e, archive_path))
-        })?;
-
-        read_prefix(file, limit)
+        let Some(password) = self.password.password_for(archive_path) else {
+            let file = archive.by_index(index).map_err(|e| {
+                zip_failure_or_io(&failure, e, |e| zip_utils::password_error(e, archive_path))
+            })?;
+            return read_prefix(file, limit);
+        };
+        // 鍵の符号化は名前と同じコードページから試す（[`zip_utils::password_candidates`]）。
+        let candidates =
+            zip_utils::password_candidates(&password, code_page, zip_utils::ansi_code_page());
+        read_entry_with_candidates(
+            &mut archive,
+            index,
+            &candidates,
+            limit,
+            &failure,
+            archive_path,
+        )
     }
+}
+
+/// 鍵のバイト列の候補を順に試して `index` のエントリを読む（#2178）。
+///
+/// 候補の順序と、**検証値をたまたま通った誤候補**の扱いは
+/// [`zip_utils::password_candidates`] の doc。ここでは:
+///
+/// - `by_index_decrypt` が `InvalidPassword` → 次の候補。最後の候補でもそうなら、先に検証値を
+///   通った候補が読み出しで落ちていればその失敗（鍵は認証済みなので「違います」ではない。
+///   #1397）、無ければ「パスワードが違います」。
+/// - 検証値を通った候補の読み出しが落ちた → **読み口の記録があれば環境側**なので候補を変えても
+///   直らず、そのまま `Io`（#2074 の「出所で分類」）。無ければ中身の照合失敗（CRC・伸長の
+///   解釈失敗）で、すり抜けた誤候補の可能性があるので次の候補。
+///
+/// `limit` で途中までしか読まないとき（プレビュー）、すり抜けた誤候補の読み出しは末尾の照合に
+/// 届かないので化けたまま返りうる（Deflate でも伸長器が偶然受理すれば同じ。圧縮方式に依らず
+/// 「末尾まで読まない限り検出できない」）。防ぐには末尾まで読む（＝上限の意味が無くなる）しか
+/// なく、確率（ZipCrypto で 1/256・AES で 1/65536）と、候補が 2 つあるのは非 ASCII の鍵だけで
+/// あることから、ここでは払わない。展開側は末尾まで読み捨てる検査を元から持つので、この穴は無い。
+fn read_entry_with_candidates<R: Read + Seek>(
+    archive: &mut ZipArchive<R>,
+    index: usize,
+    candidates: &[Vec<u8>],
+    limit: u64,
+    failure: &SourceFailure,
+    archive_path: &Path,
+) -> Result<Vec<u8>, AppError> {
+    let mut after_verification: Option<AppError> = None;
+    let last = candidates.len() - 1;
+    for (i, candidate) in candidates.iter().enumerate() {
+        let file = match archive.by_index_decrypt(index, candidate) {
+            Ok(file) => file,
+            Err(zip::result::ZipError::InvalidPassword) if i < last => continue,
+            Err(e @ zip::result::ZipError::InvalidPassword) => {
+                return Err(after_verification
+                    .unwrap_or_else(|| zip_utils::password_error(e, archive_path)));
+            }
+            Err(e) => {
+                return Err(zip_failure_or_io(failure, e, |e| {
+                    zip_utils::password_error(e, archive_path)
+                }));
+            }
+        };
+        // 読み取りの直前に消す——残っているのは前の候補や名前探しの失敗であってはならない。
+        failure.clear();
+        match read_prefix(file, limit) {
+            Ok(bytes) => return Ok(bytes),
+            Err(error) => {
+                if let Some(recorded) = failure.take() {
+                    return Err(AppError::Io(recorded));
+                }
+                if i < last {
+                    after_verification = Some(error);
+                } else {
+                    return Err(error);
+                }
+            }
+        }
+    }
+    unreachable!("password_candidates は空にならない")
 }
 
 impl Default for ZipArchiveProvider {
@@ -1253,6 +1321,171 @@ mod tests {
         assert!(
             matches!(err, AppError::ArchivePasswordIncorrect(_)),
             "ArchivePasswordIncorrect 以外で戻った: {err:?}"
+        );
+    }
+
+    // ── 鍵の符号化（#2178）────────────────────────────────────────────────
+    //
+    // 材料の鍵は `秘密`。CP932 では `94 E9 96 A7`、UTF-8 では `E7 A7 98 E5 AF 86`。
+    // provider の書庫コードページを 932 に固定するので、候補は [CP932, (この機の ACP),
+    // UTF-8]——ACP が 932 なら畳まれ、932 に無い文字は無いので、どの CI 機でも 932 が先頭で
+    // UTF-8 が末尾。
+
+    const HIMITSU: &str = "秘密";
+    const SJIS_HIMITSU: &[u8] = b"\x94\xe9\x96\xa7";
+
+    /// `dir/secret.txt` 1 件を、**生のバイト列の鍵**で AES-256 暗号化した ZIP を作る。
+    fn make_encrypted_zip_with_key_bytes(path: &Path, key: &[u8]) {
+        use std::io::Write;
+        use zip::write::SimpleFileOptions;
+
+        let file = std::fs::File::create(path).unwrap();
+        let mut writer = zip::ZipWriter::new(file);
+        let options =
+            SimpleFileOptions::default().with_aes_encryption_bytes(zip::AesMode::Aes256, key);
+        writer.start_file("dir/secret.txt", options).unwrap();
+        writer.write_all(b"Top Secret").unwrap();
+        writer.finish().unwrap();
+    }
+
+    /// 書庫コードページ 932・鍵 `key` を預けた provider。
+    fn provider_with_key_932(archive_path: &Path, key: &str) -> ZipArchiveProvider {
+        let store = Arc::new(ArchivePassword::new());
+        store.set(
+            &crate::domain::archive_identity::ArchiveIdentity::physical(archive_path.to_path_buf()),
+            Some(key.to_string()),
+        );
+        ZipArchiveProvider::with_code_page(932).with_password(store)
+    }
+
+    /// **鍵を書庫のコードページで符号化した書庫が読める。** 日本語 Windows の 7-Zip・
+    /// Explorer・bsdtar が `秘密` で作る（読む）書庫はこの形（実測）。UTF-8 だけで渡す元の
+    /// 実装では、正しい鍵で「パスワードが違います」になっていた。
+    #[test]
+    fn an_entry_whose_key_was_encoded_in_the_archive_code_page_is_readable() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let archive_path = temp_dir.path().join("sjis_key.zip");
+        make_encrypted_zip_with_key_bytes(&archive_path, SJIS_HIMITSU);
+        let provider = provider_with_key_932(&archive_path, HIMITSU);
+
+        assert_eq!(
+            provider
+                .read_entry(&archive_path, Path::new("dir/secret.txt"), None)
+                .expect("CP932 の鍵で読めるべき"),
+            b"Top Secret"
+        );
+    }
+
+    /// **UTF-8 の鍵の書庫（Unix のツール製）も読める**——コードページの候補が検証値で落ちた
+    /// あと UTF-8 を試す。候補を ACP だけにすると、今まで開けていた書庫が開けなくなる。
+    #[test]
+    fn a_utf8_keyed_entry_is_still_readable_after_the_code_page_candidate_fails() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let archive_path = temp_dir.path().join("utf8_key.zip");
+        make_encrypted_zip_with_key_bytes(&archive_path, HIMITSU.as_bytes());
+        let provider = provider_with_key_932(&archive_path, HIMITSU);
+
+        assert_eq!(
+            provider
+                .read_entry(&archive_path, Path::new("dir/secret.txt"), None)
+                .expect("UTF-8 の鍵で読めるべき"),
+            b"Top Secret"
+        );
+    }
+
+    /// **検証値をたまたま通った誤候補は最終回答ではない。** ZipCrypto の検証値は 1 バイトで、
+    /// CP932 の候補が 1/256 で通ってしまう UTF-8 鍵の書庫を決定的に作る（fixture が探索）。
+    /// 通った候補の読み出しが末尾の CRC で落ちたら次の候補（UTF-8）で読み直し、中身が
+    /// 返るべき。「鍵は認証済みなので破損」で終えると、開ける書庫を「壊れている」にする。
+    #[test]
+    fn a_candidate_that_slips_through_the_check_byte_is_not_the_final_answer() {
+        use crate::tests::zip_fixtures::{
+            ZipCryptoEntry, build_zipcrypto_zip, zipcrypto_prefix_slipping_through,
+        };
+
+        let content = b"Top Secret";
+        let prefix = zipcrypto_prefix_slipping_through(HIMITSU.as_bytes(), SJIS_HIMITSU, content);
+        let temp_dir = tempfile::tempdir().unwrap();
+        let archive_path = temp_dir.path().join("slip.zip");
+        std::fs::write(
+            &archive_path,
+            build_zipcrypto_zip(&[ZipCryptoEntry {
+                name: b"secret.txt",
+                content,
+                password: HIMITSU.as_bytes(),
+                header_prefix: prefix,
+            }]),
+        )
+        .unwrap();
+        // 前提の確認: CP932 の候補が検証値を通る（通らなければ、この材料では何も試していない）。
+        {
+            let mut archive =
+                zip::ZipArchive::new(std::fs::File::open(&archive_path).unwrap()).unwrap();
+            assert!(
+                archive.by_index_decrypt(0, SJIS_HIMITSU).is_ok(),
+                "CP932 の誤候補が検証値で落ちている（すり抜ける材料になっていない）"
+            );
+        }
+        let provider = provider_with_key_932(&archive_path, HIMITSU);
+
+        assert_eq!(
+            provider
+                .read_entry(&archive_path, Path::new("secret.txt"), None)
+                .expect("すり抜けた候補の後に UTF-8 で読めるべき"),
+            content
+        );
+    }
+
+    /// **どの符号化でも通らない鍵は「違う」。** 候補が増えても、最後まで検証値で落ちれば
+    /// 従来どおり `ArchivePasswordIncorrect`（尋ね直しの経路に乗る）。
+    #[test]
+    fn a_wrong_key_in_every_encoding_is_reported_as_incorrect() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let archive_path = temp_dir.path().join("utf8_key.zip");
+        make_encrypted_zip_with_key_bytes(&archive_path, HIMITSU.as_bytes());
+        let provider = provider_with_key_932(&archive_path, "秘蜜");
+
+        let err = provider
+            .read_entry(&archive_path, Path::new("dir/secret.txt"), None)
+            .expect_err("違う鍵で読めてしまった");
+        assert!(
+            matches!(err, AppError::ArchivePasswordIncorrect(_)),
+            "ArchivePasswordIncorrect 以外で戻った: {err:?}"
+        );
+    }
+
+    /// **検証値を通った候補が末尾で落ち、残りの候補が検証値で落ちたら、返すのは末尾の失敗**
+    /// （鍵は認証済みなので「違います」ではない。#1397 の規則）。CP932 の鍵で作った書庫の
+    /// 本文を 1 バイト壊す: 先頭の候補（CP932）が通って CRC で落ち、UTF-8 は検証値で落ちる。
+    /// 後の候補の「違います」で上書きすると、正しい鍵を入れ続ける限り尋ね直しが終わらない。
+    #[test]
+    fn a_corrupt_entry_read_with_an_authenticated_key_is_not_reported_as_incorrect() {
+        use crate::tests::zip_fixtures::{ZipCryptoEntry, build_zipcrypto_zip};
+
+        let content = b"Top Secret";
+        let mut bytes = build_zipcrypto_zip(&[ZipCryptoEntry {
+            name: b"secret.txt",
+            content,
+            password: SJIS_HIMITSU,
+            header_prefix: [0u8; 11],
+        }]);
+        // ローカルヘッダー 30 + 名前 10 + 暗号化ヘッダー 12 の後が本文。最後のバイトを壊す。
+        let last = 30 + 10 + 12 + content.len() - 1;
+        bytes[last] ^= 0xFF;
+        let temp_dir = tempfile::tempdir().unwrap();
+        let archive_path = temp_dir.path().join("corrupt.zip");
+        std::fs::write(&archive_path, bytes).unwrap();
+        let provider = provider_with_key_932(&archive_path, HIMITSU);
+
+        let err = provider
+            .read_entry(&archive_path, Path::new("secret.txt"), None)
+            .expect_err("壊した本文が読めてしまった");
+        assert!(
+            !matches!(
+                err,
+                AppError::ArchivePasswordIncorrect(_) | AppError::ArchivePasswordRequired(_)
+            ),
+            "認証済みの鍵の失敗が鍵のせいになった: {err:?}"
         );
     }
 

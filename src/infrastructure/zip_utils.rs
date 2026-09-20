@@ -34,6 +34,70 @@ pub fn password_error(
     }
 }
 
+/// 作成側（`write_zip`）が暗号化に使う鍵のバイト列——**この環境の ANSI コードページ**、
+/// 表せなければ UTF-8（#2178）。閲覧・展開側は [`password_candidates`] で同じ値も試す。
+///
+/// ZIP の暗号化（ZipCrypto / AES）は鍵を**バイト列**として扱い、仕様は文字の符号化を定めて
+/// いない。何で符号化するかはツールごとで、Windows 上の実装は測った限りすべて ANSI
+/// コードページ（7-Zip 26.01 の読み側は `ZipHandler.cpp` で `CP_ACP`、Explorer の
+/// zipfldr、Windows 同梱の bsdtar は読み書きとも）、UTF-8 なのは Unix ロケールのツール
+/// （Info-ZIP、Linux の 7z）だけ。NextFiler が作る書庫を同じ機の 7-Zip / Explorer で開ける
+/// 側に揃える。
+///
+/// `code_page` が UTF-8（65001）なら両者は同じバイト列。ACP に表せない文字（絵文字など）を
+/// 含む鍵は best-fit で似た文字へ落とさず（黙って別の鍵になる）UTF-8 にする——NextFiler
+/// 自身と Unix のツールでは開ける。rar と違って `char*` の入口ではないので拒む必要は無い。
+pub fn password_bytes(password: &str, code_page: u32) -> Vec<u8> {
+    code_page::encode(password, code_page).unwrap_or_else(|| password.as_bytes().to_vec())
+}
+
+/// この環境の ANSI コードページ（`GetACP`）。[`password_bytes`] と [`password_candidates`] の
+/// `ansi_code_page` に本番が渡す値（テストは番号を直接渡す）。
+pub fn ansi_code_page() -> u32 {
+    unsafe { windows::Win32::Globalization::GetACP() }
+}
+
+/// 閲覧・展開が試す鍵のバイト列の候補、試す順（#2178）。空にならず、重複しない。
+///
+/// 順は **書庫のコードページ（`archive_code_page`）→ この環境の ANSI コードページ
+/// （`ansi_code_page`）→ UTF-8**。同じバイト列になるものと表せないものは落とす。
+///
+/// - 書庫のコードページは、UTF-8 フラグの無いエントリ名を復号するのと同じ値
+///   （`ArchiveEncoding::code_page_for`。設定 `zip_filename_encoding` は初回起動時の `GetACP`
+///   で、書庫ごとに上書きできる）。ZIP が符号化を定めていない 2 つ——フラグ無しの名前と鍵
+///   ——は作成側のツールが同じ環境で同じ符号化にするので、同じ値で読む。他国の書庫で名前の
+///   コードページを上書きすれば鍵もそれで試す。
+/// - ANSI コードページは、同じ機の他のツール（7-Zip / Explorer / bsdtar）と [`password_bytes`]
+///   で作った書庫の側。設定が既定のままなら書庫のコードページと一致して 1 つに畳まれる。
+/// - UTF-8 は Unix ロケールのツールの側。
+///
+/// 候補を順に試す側は、**検証値をたまたま通った誤候補**に気を付ける。`by_index_decrypt` が
+/// 構築時に見るのは AES で 2 バイト・ZipCrypto で 1 バイトのパスワード検証値だけなので、
+/// 誤った候補をそれぞれ 1/65536・1/256 で受理し、末尾（CRC / 認証コード）で初めて落ちる。
+/// その失敗を「鍵は認証済みなので破損」（#1397）で終えると、次の候補なら開けた書庫を
+/// 「書庫が壊れています」にする。**末尾で落ちた候補の次にまだ候補があればそれも試し**、
+/// 全候補が検証値で落ちたときだけ「パスワードが違います」、検証値を通った候補が末尾で
+/// 落ちて他に無いときだけ破損とする。
+pub fn password_candidates(
+    password: &str,
+    archive_code_page: u32,
+    ansi_code_page: u32,
+) -> Vec<Vec<u8>> {
+    let mut candidates: Vec<Vec<u8>> = Vec::with_capacity(3);
+    for code_page in [archive_code_page, ansi_code_page] {
+        if let Some(bytes) = code_page::encode(password, code_page)
+            && !candidates.contains(&bytes)
+        {
+            candidates.push(bytes);
+        }
+    }
+    let utf8 = password.as_bytes();
+    if !candidates.iter().any(|c| c == utf8) {
+        candidates.push(utf8.to_vec());
+    }
+    candidates
+}
+
 /// ZIPのエントリ名からMacOS固有のメタデータ（__MACOSX/等）かどうかを判定する
 pub fn is_macosx_metadata(name: &str) -> bool {
     name.starts_with("__MACOSX/") || name == "__MACOSX"
@@ -120,6 +184,67 @@ mod tests {
         assert_eq!(datetime.hour(), 12);
         assert_eq!(datetime.minute(), 0);
         assert_eq!(datetime.second(), 0);
+    }
+
+    // ── 鍵の符号化（#2178）────────────────────────────────────────────────
+
+    /// CP932 の `秘密`（Windows のツールが渡すバイト列）。
+    const SJIS_HIMITSU: &[u8] = b"\x94\xe9\x96\xa7";
+
+    /// 非 ASCII の鍵は書庫のコードページ → ANSI コードページ → UTF-8 の順。
+    ///
+    /// UTF-8 だけ（元の実装）だと bsdtar・旧 7-Zip が作った書庫が開けず、ACP だけだと
+    /// Unix のツールが作った書庫が開けない。書庫のコードページが先なのは、名前と同じ値で
+    /// 利用者が上書きできる側だから。
+    #[test]
+    fn password_candidates_try_the_archive_code_page_then_ansi_then_utf8() {
+        // 設定が既定（ACP と同じ）のとき: 2 つに畳まれる。
+        assert_eq!(
+            password_candidates("秘密", 932, 932),
+            vec![SJIS_HIMITSU.to_vec(), "秘密".as_bytes().to_vec()]
+        );
+        // 書庫の上書きが ACP と違うとき（GBK の書庫を日本語 Windows で）: 3 つ、上書きが先。
+        assert_eq!(
+            password_candidates("秘密", 936, 932),
+            vec![
+                b"\xc3\xd8\xc3\xdc".to_vec(),
+                SJIS_HIMITSU.to_vec(),
+                "秘密".as_bytes().to_vec()
+            ]
+        );
+        assert_eq!(password_bytes("秘密", 932), SJIS_HIMITSU);
+    }
+
+    /// ASCII の鍵と UTF-8 の環境では全部が同じバイト列なので候補は 1 つ——同じ鍵を 2 度
+    /// 試すと、誤鍵の「違います」が 2 倍の時間になるだけで何も得ない。
+    #[test]
+    fn ascii_and_utf8_code_pages_yield_a_single_candidate() {
+        assert_eq!(
+            password_candidates("hunter2", 932, 1252),
+            vec![b"hunter2".to_vec()]
+        );
+        assert_eq!(
+            password_candidates("秘密", CP_UTF8, CP_UTF8),
+            vec!["秘密".as_bytes().to_vec()]
+        );
+    }
+
+    /// コードページに表せない文字を含む鍵はそのコードページを飛ばす——best-fit で似た文字へ
+    /// 落とした別の鍵を候補に混ぜない（`code_page::encode` が `None` を返す側）。
+    /// 全部で表せなければ UTF-8 だけで、作成側も同じ 1 つ。
+    #[test]
+    fn a_key_the_code_page_cannot_carry_falls_back_to_utf8() {
+        let key = "pass\u{1F511}word";
+        assert_eq!(
+            password_candidates(key, 932, 1252),
+            vec![key.as_bytes().to_vec()]
+        );
+        assert_eq!(password_bytes(key, 932), key.as_bytes());
+        // 1252 には無く 932 にはある文字: 1252 を飛ばして 932 と UTF-8。
+        assert_eq!(
+            password_candidates("秘密", 1252, 932),
+            vec![SJIS_HIMITSU.to_vec(), "秘密".as_bytes().to_vec()]
+        );
     }
 
     #[test]
