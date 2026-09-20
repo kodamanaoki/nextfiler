@@ -336,6 +336,9 @@ define_menu_ids! {
     IDM_FILE_JOIN;
     /// `T`: 選択項目のタイムスタンプを更新。
     IDM_FILE_TIMESTAMP;
+    /// 選択項目の `Zone.Identifier`（Mark of the Web）を一括削除する（#1373）。
+    /// 既定のキー割当は持たない。フォルダーは配下を再帰。
+    IDM_FILE_UNBLOCK;
     /// `^`（CARET）: カレントフォルダーをピン留めにトグル（#657）。`Q`=登録フォルダーと対。
     /// リスト選択項目の [`IDM_TOGGLE_PINNED_ITEM`] とは別（カレント自身が対象）。
     IDM_PIN_FOLDER;
@@ -1098,6 +1101,9 @@ const MENUBAR: &[MenuSection] = &[
             // キーを覚えていないため、メニューから探せる場所に置く。
             MenuNode::Item(IDM_FILE_SPLIT),
             MenuNode::Item(IDM_FILE_JOIN),
+            // ブロックの解除（#1373）。分割・結合と同じく既定のキー割当を持たないので、
+            // メニューが唯一の常設の入口（ほかはパレットと `[keybindings]`）。
+            MenuNode::Item(IDM_FILE_UNBLOCK),
             MenuNode::Separator,
             // 登録した外部ツールのランチャー（#867）。個々の登録はここに並べず、選ぶと開く
             // ポップアップへ載せる——メニューバーは起動時に 1 度だけ組み立てるので、設定を
