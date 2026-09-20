@@ -71,13 +71,13 @@ impl FileSystem for UnresolvedFileSystem {
     }
 
     /// 分からないので理由ごと `Err`（#2163）。既定の `Ok(self.exists(path))` は `Ok(false)`＝
-    /// 「確かに無い」で、タグ掃除の恒久削除や Undo レコードの破棄（#2127 / #2140）の根拠に
-    /// なる——未ログインのクラウドのタブが「実体なし」に見えてはならない。包みの中身が
-    /// `PathNotFound`（起動時に書庫ファイル自体が無かった等）のときは `root_cause()` で
-    /// 「無い」に写るが、それは `get_item` の失敗を [`presence_from_app_error`] に通した
-    /// ときと同じ振り分けで、埋め草が理由を作り替えているわけではない。
-    ///
-    /// [`presence_from_app_error`]: crate::presentation::utils::presence_from_app_error
+    /// 「確かに無い」で、`try_exists` の契約（#2127）に反する。現状の消費側——タグ掃除は
+    /// resolver 経由で埋め草を受け取らず、Undo の破棄は `as_shell_actionable` の関門で先に
+    /// 抜ける——には届かないが、タブの `current_fs` から `try_exists` を引く消費側が増えた
+    /// 時点で、未ログインのクラウドのタブが恒久削除の根拠になるので先に塞ぐ。消費側は `Err`
+    /// を理由に関わらず「分からない」に倒す（`matches!(…, Ok(false))` / `?`）ので、抱えている
+    /// 理由が `PathNotFound`（起動時に書庫ファイル自体が無かった等）でも「確かに無い」には
+    /// ならない——解決時に掴んだ理由は今の実在を測っていない。
     fn try_exists(&self, _path: &Path) -> Result<bool, AppError> {
         Err(self.error())
     }
@@ -165,28 +165,26 @@ mod tests {
     }
 
     /// `try_exists` は「確かに無い」（`Ok(false)`）を答えない（#2163）。`exists` の偽を既定の
-    /// `try_exists` が `Ok` で包むと、未ログインのクラウドのタブがタグ掃除・Undo の破棄で
-    /// 「実体なし」に数えられる。理由が `PathNotFound` でない限り、[`exists_from_lookup`] に
-    /// 通しても `Ok(false)` にならないこと。
+    /// `try_exists` が `Ok` で包むと、タグ掃除・Undo の破棄の消費側（`matches!(…, Ok(false))`）
+    /// が埋め草を「実体なし」に数える。**抱えている理由が `PathNotFound` でも同じ**——起動時に
+    /// 書庫ファイルが無かったタブは、書庫が戻っても解決時の理由を抱えたままなので、それを
+    /// 今の実在の答えにしてはならない。未ログイン（`DropboxError`）側の `Err` と包みの型は
+    /// [`every_operation_reports_the_reason_it_could_not_be_resolved`] が固定している。
     #[test]
     fn try_exists_does_not_claim_the_path_is_confirmed_missing() {
-        use crate::domain::file_system::exists_from_lookup;
+        let fs = UnresolvedFileSystem::new(AppError::PathNotFound(
+            "Archive file not found: C:\\gone.zip".to_string(),
+        ));
 
-        let fs = dropbox_not_logged_in();
-        let path = Path::new("https://www.dropbox.com/home/%E6%97%A5%E6%9C%AC%E8%AA%9E");
+        let result = fs.try_exists(Path::new("archive:///C:/gone.zip!/dir"));
 
-        let result = fs.try_exists(path);
-        let err = result
-            .as_ref()
-            .expect_err("既定の Ok(false) は「確かに無い」になる");
         assert!(
-            !matches!(err.root_cause(), AppError::PathNotFound(_)),
-            "未ログインが「無い」に写っている: {:?}",
-            err.root_cause()
+            !matches!(result, Ok(false)),
+            "解決時の PathNotFound を今の「確かに無い」に写している: {result:?}"
         );
         assert!(
-            !matches!(exists_from_lookup(result), Ok(false)),
-            "exists_from_lookup が「確かに無い」に畳んだ"
+            matches!(result, Err(AppError::Unresolved(_))),
+            "解決を経ていないことが型に出ていない: {result:?}"
         );
     }
 }
