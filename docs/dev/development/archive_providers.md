@@ -313,6 +313,62 @@ ZIP のメタデータは `by_index_raw`（復号を一切試みない入口）�
 `ArchivePasswordIncorrect`）。汎用の `ArchiveError` に混ぜると、呼び出し側が「鍵が足りない」と
 「書庫が壊れている」を区別できず、尋ね直す経路に乗せられない。
 
+#### 鍵の符号化（#2178）
+
+鍵は利用者の入力（UTF-8 の `&str`）だが、形式の入口へ渡す**バイト列**の符号化は形式ごとに違う。
+
+| 形式 | 入口へ渡す形 | 根拠 |
+| --- | --- | --- |
+| 7z | `sevenz_rust2::Password::new(&str)`（UTF-16LE） | 仕様が UTF-16LE を定めている |
+| rar | ANSI コードページのバイト列（`code_page::encode(GetACP())`。表せなければ `Incorrect`） | `RARSetPassword(char*)` を libunrar が `CP_ACP` で読む（#2151。下の rar の項） |
+| ZIP | **候補を順に試す**（閲覧・展開）／ANSI コードページ（作成） | 仕様が符号化を定めておらず、**作成側のツール依存**（下記） |
+
+ZIP の暗号化（ZipCrypto / AES）は鍵をバイト列として扱い、仕様は文字の符号化を定めていない。
+非 ASCII の鍵で何が渡るかは作成側のツールごとで、鍵 `秘密` で実測すると（日本語 Windows、
+ACP = OEMCP = 932）:
+
+| ツール | 読む | 作る |
+| --- | --- | --- |
+| 7-Zip 26.01（CLI・GUI） | ACP（`ZipHandler.cpp`: `UnicodeStringToMultiByte2(…, CP_ACP)`。Unix 由来の書庫を UTF-8 で読む分岐は `#if 0`） | 非 ASCII を拒否（`ZipHandlerOut.cpp`: `if (!IsSimpleAsciiString(password)) return E_INVALIDARG;`。「パラメーターが間違っています」） |
+| Explorer（zipfldr、ZipCrypto のみ） | ACP | 不可 |
+| Windows 同梱 `tar.exe`（bsdtar 3.8.8） | ACP | ACP |
+| Info-ZIP unzip 6.00（Git 同梱、UTF-8 ロケール） | UTF-8（ロケールのバイト列） | — |
+
+Windows 上の実装は測った限りすべて ANSI コードページ、UTF-8 なのは Unix ロケールのツール
+（WinRAR / Bandizip は未測）。したがって:
+
+- **閲覧・展開**は `zip_utils::password_candidates` の候補を順に試す。順は **書庫のコードページ
+  （`ArchiveEncoding::code_page_for`、UTF-8 フラグ無しのエントリ名と同じ値）→ この機の ANSI
+  コードページ → UTF-8** で、同じバイト列になるものと表せない文字を含むものは落とす。ZIP が
+  符号化を定めていない 2 つ——フラグ無しの名前と鍵——は作成側のツールが同じ環境で同じ符号化に
+  するので同じ値で読み、他国の書庫で名前のコードページを上書きすれば鍵もそれで試す。設定が
+  既定（初回起動時の `GetACP`）なら先頭 2 つは畳まれて ACP → UTF-8 の 2 候補。
+- **作成**（`write_zip`）は `zip_utils::password_bytes`＝ANSI コードページ（同じ機の 7-Zip /
+  Explorer / bsdtar が開ける側）。表せない文字（絵文字など）を含む鍵は UTF-8 で暗号化する
+  ——rar と違って `char*` の入口ではないので拒まない。NextFiler 自身（候補の UTF-8）と Unix の
+  ツールでは開ける。best-fit で似た文字へ落とすことはどちらの向きでもしない（黙って別の鍵になる）。
+
+> [!IMPORTANT]
+> **候補を順に試す側は、検証値をたまたま通った誤候補を最終回答にしない。** `by_index_decrypt`
+> が構築時に見るのは AES で 2 バイト・ZipCrypto で 1 バイトのパスワード検証値だけで、誤った候補を
+> それぞれ 1/65536・1/256 で受理し、末尾（CRC / 認証コード）で初めて落ちる。そこで #1397 の
+> 「鍵は認証済みなので破損」で終えると、次の候補なら開けた書庫を「壊れている」にする。規則は
+> 3 つ: **末尾で落ちた候補の次にまだ候補があればそれも試す**／全候補が検証値で落ちたときだけ
+> 「パスワードが違います」／検証値を通った候補が末尾で落ちて他に無いときだけ破損
+> （閲覧側 `read_entry_with_candidates`・展開側 `resolve_zip_key`）。
+>
+> 展開は**最初の暗号化エントリで候補を 1 つに決め**、以降のエントリと本展開はその 1 つだけを使う
+> （1 書庫 1 鍵）。本展開で候補を選び直してはいけない——そこで検証値をすり抜けた別の候補を掴むと、
+> 事前検査が塞いだ部分出力がそのまま戻る。
+>
+> 閲覧側の `read_entry_bounded`（プレビュー）は途中までしか読まないので、Stored のエントリでは
+> すり抜けた誤候補の化けた中身が返りうる。防ぐには末尾まで読む（＝上限の意味が無くなる）しか
+> なく、確率と「候補が 2 つ以上あるのは非 ASCII の鍵だけ」から払っていない。
+>
+> ZipCrypto の書庫は `zip` クレートでは作れない（書き出しが `pub(crate)`）ので、このすり抜けを
+> 決定的に作るテストの材料は `tests::zip_fixtures::build_zipcrypto_zip`（生のバイナリ）と、誤鍵で
+> 検証値が通る暗号化ヘッダーを探す `zipcrypto_prefix_slipping_through`。
+
 **ネストした書庫も自分の鍵を持てる**（#1972）。内側は一時ファイルへ書き出してから開くため、
 provider が受け取る物理パスは実行のたびに変わる一時パスで、そこへ鍵を預けても次の開き直しには
 効かない。そこで引き当てのキーを**書庫の同一性**（`domain::archive_identity::ArchiveIdentity`。
@@ -438,8 +494,9 @@ enum を持つ（#866）。目的が違うため統合していない——閲�
   `with_password` は `&[u8]` を `CString` にして `RARSetPassword(char*)` へ渡し、libunrar は
   それを `CharToWide`＝`MultiByteToWideChar(CP_ACP, …)` で読む（ワイド版の入口
   `UCM_NEEDPASSWORDW` はクレートが公開していない）。UTF-8 のまま渡すと ASCII 以外の鍵が
-  読み替えられて別の鍵になり、正しい鍵で「パスワードが違います」を繰り返す。zip / 7z は
-  クレートが UTF-8 を受けるのでこの変換は rar だけ。ACP に表せない文字（絵文字など）を含む鍵は
+  読み替えられて別の鍵になり、正しい鍵で「パスワードが違います」を繰り返す。7z はクレートが
+  仕様どおり UTF-16LE にするので変換不要、zip は符号化が作成側ツール依存なので候補を順に試す
+  （上の「鍵の符号化」）。ACP に表せない文字（絵文字など）を含む鍵は
   `char*` の入口では渡しようがなく、best-fit で似た文字に落とすと黙って別の鍵になるので、
   変換せず **`ArchivePasswordIncorrect` として返す**（PR#2176 レビュー P2）。ナビゲーション側は
   入力値を検証前に預け、`ArchivePasswordIncorrect` のときだけ尋ね直す直前に預かりを捨てる
