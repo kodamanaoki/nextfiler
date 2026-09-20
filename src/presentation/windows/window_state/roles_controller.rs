@@ -96,6 +96,7 @@ struct RoleResolvers {
     icon: std::sync::Arc<dyn crate::application::roles_updater::RoleResolver>,
     thumbnail: std::sync::Arc<dyn crate::application::roles_updater::RoleResolver>,
     sync_status: std::sync::Arc<dyn crate::application::roles_updater::RoleResolver>,
+    zone_id: std::sync::Arc<dyn crate::application::roles_updater::RoleResolver>,
 }
 
 impl RoleResolvers {
@@ -104,6 +105,7 @@ impl RoleResolvers {
             icon: state.services.role_resolver.clone(),
             thumbnail: state.services.thumbnail_resolver.clone(),
             sync_status: state.services.sync_status_resolver.clone(),
+            zone_id: state.services.zone_id_resolver.clone(),
         }
     }
 
@@ -116,6 +118,7 @@ impl RoleResolvers {
             RoleKind::Icon => self.icon.clone(),
             RoleKind::Thumbnail => self.thumbnail.clone(),
             RoleKind::SyncStatus => self.sync_status.clone(),
+            RoleKind::ZoneId => self.zone_id.clone(),
         }
     }
 }
@@ -150,6 +153,15 @@ pub(crate) fn sync_status_cell_text(
     status
         .and_then(|s| s.label_key())
         .map(crate::infrastructure::i18n::tr)
+        .unwrap_or_default()
+}
+
+/// 解決済みのゾーンを「ゾーン」列のセルテキストへ整形する（#1373）。
+///
+/// `None`（ストリームを持たない項目）は空文字＝空セル。ラベルは列ヘッダーと同じく動的キー解決
+/// （`fl!` はリテラル専用）。
+pub(crate) fn zone_cell_text(zone: Option<crate::domain::zone_identifier::ZoneId>) -> String {
+    zone.map(|z| crate::infrastructure::i18n::tr(z.label_key()))
         .unwrap_or_default()
 }
 
@@ -597,6 +609,18 @@ impl RolesController {
                     );
                     Vec::new()
                 }
+                // Zone.Identifier のゾーン（#1373）をビュー側のセルテキスト側テーブルへ格納する。
+                (
+                    crate::application::roles_updater::RoleKind::ZoneId,
+                    crate::application::roles_updater::RoleValue::ZoneId(zone),
+                ) => {
+                    lv.apply_resolved_cell_text(
+                        index,
+                        crate::presentation::itemviews::columns::ZONE,
+                        zone_cell_text(zone),
+                    );
+                    Vec::new()
+                }
                 // kind と value の不整合（フォールバック等）は破棄。
                 _ => Vec::new(),
             }
@@ -716,6 +740,12 @@ mod tests {
                 "{mode:?}"
             );
         }
+        // 複数の非同期解決列が可視なら、可視順にすべて要求される（#1373）。
+        let with_status_and_zone = [columns::NAME, columns::STATUS, columns::ZONE];
+        assert_eq!(
+            column_roles_wanted(ViewMode::List, &with_status_and_zone),
+            vec![RoleKind::SyncStatus, RoleKind::ZoneId]
+        );
     }
 
     /// 既知の状態はラベルへ、未知値・状態なしは空セルへ落ちる（#1105）。未知値にラベルを当てると、
@@ -737,6 +767,21 @@ mod tests {
         }
         assert_eq!(sync_status_cell_text(Some(SyncStatus::Unknown(7))), "");
         assert_eq!(sync_status_cell_text(None), "");
+    }
+
+    /// 全ゾーン値（`ZoneId::Unknown` を含む）はラベルへ、ストリームを持たない項目（`None`）は
+    /// 空セルへ落ちる（#1373）。`SyncStatus` と違い `ZoneId::Unknown` にも「不明なゾーン」の
+    /// ラベルがあるので、空セルになるのは `None` だけ。
+    #[test]
+    fn zone_cell_text_maps_every_zone_and_blanks_none() {
+        use crate::domain::zone_identifier::ZoneId;
+        for z in ZoneId::ALL {
+            assert!(
+                !zone_cell_text(Some(*z)).is_empty(),
+                "{z:?} にはラベルが要る"
+            );
+        }
+        assert_eq!(zone_cell_text(None), "");
     }
 
     /// 「状態」列のラベルキーが en/ja 双方の ftl に定義されていること（#1105）。
@@ -766,6 +811,32 @@ mod tests {
             .iter()
             .filter_map(|s| s.label_key()),
         );
+        for (lang, catalog) in [("en", EN), ("ja", JA)] {
+            for key in &keys {
+                assert!(
+                    catalog
+                        .lines()
+                        .any(|l| l.trim_start().starts_with(&format!("{key} ="))),
+                    "{lang} の ftl に `{key}` が無い"
+                );
+            }
+        }
+    }
+
+    /// 「ゾーン」列のラベルキーと全ゾーン値のラベルキーが en/ja 双方の ftl に定義されていること
+    /// （#1373）。理由は `status_column_labels_exist_in_both_catalogs` と同じ
+    /// （動的キー解決なのでビルドは通ってしまう）。
+    #[test]
+    fn every_zone_label_key_exists_in_both_catalogs() {
+        use crate::domain::zone_identifier::ZoneId;
+        const EN: &str = include_str!("../../../../assets/i18n/en/nextfiler.ftl");
+        const JA: &str = include_str!("../../../../assets/i18n/ja/nextfiler.ftl");
+        let mut keys: Vec<&str> = vec![
+            columns::column_def(columns::ZONE)
+                .expect("ゾーン列がレジストリに在ること")
+                .label_key,
+        ];
+        keys.extend(ZoneId::ALL.iter().map(|z| z.label_key()));
         for (lang, catalog) in [("en", EN), ("ja", JA)] {
             for key in &keys {
                 assert!(
@@ -848,6 +919,46 @@ mod tests {
             },
         );
         assert!(cells.lock().unwrap().is_empty());
+    }
+
+    /// `AppMessage::RoleResolved` のゾーンが、**安定 ID と「ゾーン」列**をキーにビューへ届く
+    /// （#1373）。`resolved_sync_status_reaches_the_view_keyed_by_stable_id_and_column` と同形。
+    #[test]
+    fn resolved_zone_id_reaches_the_view_keyed_by_stable_id_and_column() {
+        use crate::application::job_manager::RoleResolvedPayload;
+        use crate::application::roles_updater::{RoleKind, RoleValue};
+        use crate::domain::zone_identifier::ZoneId;
+        use crate::presentation::windows::window_state::pane_test_support::{
+            create_test_state, in_flight_job, mk_item, seed_list_with_viewport_observing_cells,
+        };
+        use crate::presentation::windows::window_state::view_settings_controller::ViewSettingsController;
+
+        let mut state = create_test_state();
+        let items: Vec<crate::domain::FileItem> =
+            (0..10).map(|i| mk_item(&format!("f{i}.txt"))).collect();
+        let cells = seed_list_with_viewport_observing_cells(&mut state, items, 5);
+        ViewSettingsController::toggle_column(&mut state, columns::ZONE);
+        let view_id = state.ui.pane_manager.panes[0].active_tab().view_id;
+        let job_id = in_flight_job(&state, 3, RoleKind::ZoneId);
+
+        RolesController::handle_role_resolved(
+            &mut state,
+            RoleResolvedPayload {
+                job_id,
+                view_id,
+                index: 3,
+                kind: RoleKind::ZoneId,
+                value: RoleValue::ZoneId(Some(ZoneId::Internet)),
+            },
+        );
+
+        let cells = cells.lock().unwrap();
+        assert_eq!(
+            cells.get(&(3, columns::ZONE)).map(String::as_str),
+            Some(zone_cell_text(Some(ZoneId::Internet)).as_str()),
+            "安定 ID 3 の「ゾーン」列へローカライズ済みラベルが載ること"
+        );
+        assert_eq!(cells.len(), 1, "他の行・他の列へは載らないこと");
     }
 
     /// WSL のディストリビューション共有ルートは virtual 扱い＝シェル API に渡さない

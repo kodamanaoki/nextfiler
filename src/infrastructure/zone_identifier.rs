@@ -154,17 +154,15 @@ fn remove_after_clearing_readonly(path: &Path, stream: &[u16]) -> Result<bool, A
     delete_outcome
 }
 
-/// `RoleKind::ZoneId`（M3 で追加予定）の解決バックエンド（#1373）。
-///
-/// 今はまだ `RoleKind::ZoneId` / `RoleValue::ZoneId` が無いため、`resolve` 本体は仮置きで
-/// 「状態なし」を返す。ゾーン解決そのものは [`zone_id_for`] として先に用意しておき、M3 で
-/// `RoleKind::ZoneId` が入ったら `resolve` をこれを呼ぶ形へ差し替える。
+/// `RoleKind::ZoneId` の解決バックエンド（#1373）。
 pub struct ZoneIdResolver;
 
 impl RoleResolver for ZoneIdResolver {
-    fn resolve(&self, _item: &RoleItem, _kind: RoleKind) -> Result<RoleValue, AppError> {
-        // TODO(#1373 M3): RoleKind::ZoneId / RoleValue::ZoneId が入ったら差し替える。
-        Ok(RoleValue::SyncStatus(None))
+    fn resolve(&self, item: &RoleItem, kind: RoleKind) -> Result<RoleValue, AppError> {
+        if kind != RoleKind::ZoneId {
+            return Ok(RoleValue::ZoneId(None));
+        }
+        Ok(RoleValue::ZoneId(zone_id_for(item)))
     }
 }
 

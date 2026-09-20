@@ -164,6 +164,7 @@ pub(crate) fn create_test_state_observing_dialogs(
             ),
             thumbnail_resolver: Arc::new(crate::infrastructure::thumbnail::ThumbnailResolver::new()),
             sync_status_resolver: Arc::new(crate::infrastructure::sync_status::SyncStatusResolver),
+            zone_id_resolver: Arc::new(crate::infrastructure::zone_identifier::ZoneIdResolver),
             // テストのペインでは状態オーバーレイのプロバイダーを登録しない。登録すると
             // 一覧を組むテストがそのたびに外部プロセスを起こす。
             overlay_providers: Arc::new(
@@ -402,6 +403,7 @@ impl crate::application::roles_updater::RoleResolver for StubRoleResolver {
         use crate::application::roles_updater::{RoleKind, RoleValue};
         Ok(match kind {
             RoleKind::SyncStatus => RoleValue::SyncStatus(None),
+            RoleKind::ZoneId => RoleValue::ZoneId(None),
             _ => RoleValue::Icon(crate::application::item_model::IconRef::plain(0)),
         })
     }
@@ -411,14 +413,16 @@ impl crate::application::roles_updater::RoleResolver for StubRoleResolver {
 /// スタブのバックエンドを差し込む。投入は in-flight として記録されるので、ジョブの完了を
 /// 待たずに観測できる（#1104 / #1116）。
 ///
-/// 同期状態（#1105）のバックエンドも差し替える。差し替えないと、テストのワーカースレッドが
-/// 実パスに対してシェルのプロパティストアを開きに行く。
+/// 同期状態（#1105）・ゾーン（#1373）のバックエンドも差し替える。差し替えないと、テストの
+/// ワーカースレッドが実パスに対してシェルのプロパティストア／`Zone.Identifier` ストリームを
+/// 開きに行く。
 pub(crate) fn enable_role_resolve_jobs(state: &mut WindowState) {
     state.services.job_manager = Some(crate::application::job_manager::JobManager::new(Arc::new(
         CapturingFileOperationNotifier::new(),
     )));
     state.services.role_resolver = Arc::new(StubRoleResolver);
     state.services.sync_status_resolver = Arc::new(StubRoleResolver);
+    state.services.zone_id_resolver = Arc::new(StubRoleResolver);
 }
 
 /// 先頭 `rows` 行だけが見える一覧へ `items` を載せ、ロール解決を「その時点の可視範囲で

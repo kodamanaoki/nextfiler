@@ -1120,6 +1120,7 @@ label-col-type = Type
 label-col-modified = Modified
 label-col-created = Created
 label-col-status = Status
+label-col-zone = Zone
 label-col-tags = Tags
 label-col-location = Location
 
@@ -1129,6 +1130,14 @@ sync-status-available = Available on this device
 sync-status-always-available = Always available on this device
 sync-status-pending = Sync pending
 sync-status-excluded = Excluded (not syncing)
+
+# Zone.Identifier (Mark of the Web) security zones (#1373)
+zone-local-machine = Local computer
+zone-intranet = Local intranet
+zone-trusted = Trusted sites
+zone-internet = Internet
+zone-restricted = Restricted sites
+zone-unknown = Unknown zone
 
 # Item state overlays (#479). Info-tip heading and the meaning of one badge.
 overlay-tip-label = State

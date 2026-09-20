@@ -63,11 +63,19 @@ pub enum RoleKind {
     /// 可視のビューだけ可視範囲へ投入される。1 アイテムごとにプロパティストアを開く I/O を
     /// 伴うため、列が出ていないフォルダーでは投入しない。
     SyncStatus,
+    /// `Zone.Identifier` の URL セキュリティゾーン（#1373）。「ゾーン」列が可視のビューだけ
+    /// 投入される。1 アイテムごとにストリームを開く I/O を伴う。
+    ZoneId,
 }
 
 /// ゲートに依らず存在しうる全ロール種別。差分削除時のキー掃除など、投入ゲートとは無関係に
 /// 全種を対象にしたい箇所で使う。
-const ALL_ROLE_KINDS: &[RoleKind] = &[RoleKind::Icon, RoleKind::Thumbnail, RoleKind::SyncStatus];
+const ALL_ROLE_KINDS: &[RoleKind] = &[
+    RoleKind::Icon,
+    RoleKind::Thumbnail,
+    RoleKind::SyncStatus,
+    RoleKind::ZoneId,
+];
 
 /// ロール解決の入力。1 アイテムに必要な最小情報をビュー側から `set_items` 時に登録する。
 #[derive(Clone, Debug)]
@@ -128,6 +136,9 @@ pub enum RoleValue {
     /// クラウド同期状態（#1105）。`None` は「同期状態を持たない項目」（非クラウド・仮想パス・
     /// `..`）で、表示は空セルになる。「解決できなかった」と区別せず同じ空セルへ倒す。
     SyncStatus(Option<crate::domain::sync_status::SyncStatus>),
+    /// `Zone.Identifier` のゾーン（#1373）。`None` は「ストリームを持たない項目」（無い・
+    /// 非 NTFS・仮想パス・`..`）で、表示は空セルになる。
+    ZoneId(Option<crate::domain::zone_identifier::ZoneId>),
 }
 
 /// ロール解決のバックエンド。
@@ -1283,7 +1294,7 @@ mod tests {
         let mut up = ViewportRolesUpdater::new();
         let view = ViewId(1);
         up.set_items(view, (0..5).map(make_item).collect(), empty_canceler());
-        up.set_column_roles(view, vec![RoleKind::SyncStatus]);
+        up.set_column_roles(view, vec![RoleKind::SyncStatus, RoleKind::ZoneId]);
         let mut counter: u64 = 1;
         up.update_viewport(
             view,
@@ -1296,15 +1307,17 @@ mod tests {
             empty_canceler(),
         );
         assert!(up.is_in_flight(view, 2, RoleKind::SyncStatus));
-        // ゲートを切ってから削除しても、SyncStatus の in-flight はキャンセルされる。
+        assert!(up.is_in_flight(view, 2, RoleKind::ZoneId));
+        // ゲートを切ってから削除しても、SyncStatus / ZoneId の in-flight はキャンセルされる。
         up.set_column_roles(view, vec![]);
         let canceled = RefCell::new(0usize);
         up.remove_role_item(view, 2, |_| *canceled.borrow_mut() += 1);
         assert!(!up.is_in_flight(view, 2, RoleKind::SyncStatus));
+        assert!(!up.is_in_flight(view, 2, RoleKind::ZoneId));
         assert_eq!(
             *canceled.borrow(),
-            2,
-            "Icon と SyncStatus の両方がキャンセルされること"
+            3,
+            "Icon / SyncStatus / ZoneId の全てがキャンセルされること"
         );
     }
 

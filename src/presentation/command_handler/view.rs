@@ -321,6 +321,10 @@ dispatch_commands! {
             crate::presentation::itemviews::columns::STATUS,
         );
     }
+    menu::IDM_VIEW_COL_ZONE => {
+        // Zone.Identifier のゾーン（#1373）。ON にすると可視範囲へ解決が投入され始める。
+        ViewSettingsController::toggle_column(state, crate::presentation::itemviews::columns::ZONE);
+    }
     menu::IDM_VIEW_COL_TAGS => {
         // ファイルタグ（#1317）。値は装飾器が同期で埋めるので、解決の投入ゲートは要らない。
         ViewSettingsController::toggle_column(state, crate::presentation::itemviews::columns::TAGS);

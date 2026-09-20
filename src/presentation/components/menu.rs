@@ -184,6 +184,8 @@ define_menu_ids! {
     IDM_VIEW_COL_CREATED;
     /// クラウド同期状態の「状態」列（#1105）。既定非表示で、ここから出し入れする。
     IDM_VIEW_COL_STATUS;
+    /// `Zone.Identifier` の「ゾーン」列（#1373）。既定非表示で、ここから出し入れする。
+    IDM_VIEW_COL_ZONE;
     /// ファイルタグの「タグ」列（#1317）。既定非表示で、ここから出し入れする。
     IDM_VIEW_COL_TAGS;
     /// 右クリックした 1 列の幅を内容へ合わせる（オートフィット、#1499）。

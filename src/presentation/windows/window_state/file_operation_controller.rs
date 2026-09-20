@@ -1056,6 +1056,7 @@ mod tests {
             ),
             thumbnail_resolver: Arc::new(crate::infrastructure::thumbnail::ThumbnailResolver::new()),
             sync_status_resolver: Arc::new(crate::infrastructure::sync_status::SyncStatusResolver),
+            zone_id_resolver: Arc::new(crate::infrastructure::zone_identifier::ZoneIdResolver),
             overlay_providers: Arc::new(
                 crate::application::overlay_provider::OverlayProviderRegistry::new(),
             ),

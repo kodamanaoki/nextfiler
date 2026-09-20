@@ -1110,6 +1110,7 @@ label-col-type = 種類
 label-col-modified = 更新日時
 label-col-created = 作成日時
 label-col-status = 状態
+label-col-zone = ゾーン
 label-col-tags = タグ
 label-col-location = 場所
 
@@ -1119,6 +1120,14 @@ sync-status-available = このデバイスで使用可能
 sync-status-always-available = このデバイスで常に使用可能
 sync-status-pending = 同期保留中
 sync-status-excluded = 除外 (非同期)
+
+# Zone.Identifier（Mark of the Web）の URL セキュリティゾーン（#1373）
+zone-local-machine = ローカル コンピューター
+zone-intranet = ローカル イントラネット
+zone-trusted = 信頼済みサイト
+zone-internet = インターネット
+zone-restricted = 制限付きサイト
+zone-unknown = 不明なゾーン
 
 # アイテム状態オーバーレイ（#479）。インフォチップの見出しと、バッジ 1 個ぶんの意味。
 overlay-tip-label = 状態
