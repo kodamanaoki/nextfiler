@@ -772,6 +772,7 @@ shellnew-generic-type = {$ext} File
 shellnew-item-name = New {$kind}
 op-change-attributes = Change Attributes
 op-update-timestamps = Change Timestamps
+op-unblock = Unblock
 
 error-io = I/O error occurred: {$message}
 error-io-title = I/O error
@@ -991,6 +992,7 @@ progress-operation-delete = Deleting...
 progress-operation-delete-permanent = Deleting permanently...
 progress-operation-shortcut = Creating shortcut...
 progress-operation-link = Creating link...
+progress-operation-unblock = Unblocking...
 # Default shortcut filename suffix (Explorer-style: "<name> - Shortcut.lnk").
 shortcut-name-suffix = {" "}- Shortcut
 # Right-button drag drop menu (#590, Explorer-style).
@@ -1077,6 +1079,8 @@ progress-remaining-jobs = {" "}({$count} queued)
 # Apply view settings recursively to a subtree (#485, Dolphin ApplyViewPropsJob equivalent)
 progress-operation-apply-viewprops = Applying view settings...
 apply-viewprops-progress = Processing {$count} folders...
+# Progress while collecting the targets of an unblock (Zone.Identifier removal) job (#1373).
+unblock-progress-collecting = Collecting targets... ({$count})
 menu-view-apply-viewprops = Apply view settings to all subfolders(&S)
 confirm-apply-viewprops-title = Apply view settings to subtree
 confirm-apply-viewprops-message = Apply the current view settings (view mode, sorting, columns, hidden files) to every subfolder below this folder? Each subfolder's individual settings will be overwritten.

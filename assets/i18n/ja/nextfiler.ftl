@@ -769,6 +769,7 @@ shellnew-generic-type = {$ext} ファイル
 shellnew-item-name = 新しい{$kind}
 op-change-attributes = 属性変更
 op-update-timestamps = タイムスタンプ変更
+op-unblock = ブロックの解除
 
 error-io = 入出力エラーが発生しました: {$message}
 error-io-title = 入出力エラー
@@ -984,6 +985,7 @@ progress-operation-delete = 削除中...
 progress-operation-delete-permanent = 完全に削除中...
 progress-operation-shortcut = ショートカット作成中...
 progress-operation-link = リンクを作成中...
+progress-operation-unblock = ブロックを解除中...
 # ショートカットの既定ファイル名の接尾辞（Explorer 準拠。「<元名> - ショートカット.lnk」）。
 shortcut-name-suffix = {" "}- ショートカット
 # 右ボタンドラッグのドロップ時メニュー（#590, Explorer 準拠）。
@@ -1067,6 +1069,8 @@ progress-remaining-jobs = {" "}（残り {$count} 件）
 # サブツリーへのビュー設定一括適用（#485・Dolphin ApplyViewPropsJob 相当）
 progress-operation-apply-viewprops = ビュー設定を適用中...
 apply-viewprops-progress = {$count} 個のフォルダーを処理中...
+# ブロックの解除（Zone.Identifier 削除）ジョブが対象を集めている間の進捗（#1373）。
+unblock-progress-collecting = 対象を集めています... ({$count} 件)
 menu-view-apply-viewprops = このフォルダー以下すべてに表示設定を適用(&S)
 confirm-apply-viewprops-title = 表示設定の一括適用
 confirm-apply-viewprops-message = このフォルダー以下のすべてのサブフォルダーに、現在の表示設定（表示モード・ソート・列・隠しファイル）を適用します。各サブフォルダーの個別設定は上書きされます。よろしいですか？

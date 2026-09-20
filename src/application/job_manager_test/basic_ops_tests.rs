@@ -541,6 +541,188 @@ fn test_request_change_attributes_multi() {
     );
 }
 
+/// ブロックの解除（#1373）はフォルダーを再帰するが、reparse point のフォルダーへは降りない。
+/// フォルダー自身（起点も配下も）も削除対象に入る。
+#[test]
+fn unblock_recurses_into_folders_but_not_into_reparse_points() {
+    use crate::domain::file_system::{FileItem, FileType};
+    use std::collections::HashSet;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+
+    let fs = Arc::new(MockFileSystem::new(vec![]).zone_identifier_removal());
+    let notifier = Arc::new(CapturingFileOperationNotifier::new());
+    let service = JobManager::new(notifier.clone());
+
+    let root = PathBuf::from("C:\\r");
+    let a = PathBuf::from("C:\\r\\a.txt");
+    let sub = PathBuf::from("C:\\r\\sub");
+    let b = PathBuf::from("C:\\r\\sub\\b.txt");
+    let link = PathBuf::from("C:\\r\\link");
+    let c = PathBuf::from("C:\\r\\link\\c.txt");
+
+    fs.mark_as_dir(root.clone());
+    fs.set_directory_listing(
+        root.clone(),
+        vec![
+            FileItem::new("a.txt".to_string(), a.clone(), FileType::File, 0, None, 0),
+            FileItem::new(
+                "sub".to_string(),
+                sub.clone(),
+                FileType::Directory,
+                0,
+                None,
+                0,
+            ),
+            FileItem::new(
+                "link".to_string(),
+                link.clone(),
+                FileType::Directory,
+                0,
+                None,
+                FILE_ATTRIBUTE_REPARSE_POINT,
+            ),
+        ],
+    );
+    fs.set_directory_listing(
+        sub.clone(),
+        vec![FileItem::new(
+            "b.txt".to_string(),
+            b.clone(),
+            FileType::File,
+            0,
+            None,
+            0,
+        )],
+    );
+    // reparse point の配下。降りていないことをこの一覧が呼ばれていないことで確認する。
+    fs.set_directory_listing(
+        link.clone(),
+        vec![FileItem::new(
+            "c.txt".to_string(),
+            c.clone(),
+            FileType::File,
+            0,
+            None,
+            0,
+        )],
+    );
+
+    let removed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    service.request_unblock_items(vec![root.clone()], fs.clone(), removed.clone());
+
+    notifier.wait_for_completion(file_op::UNBLOCK_ITEMS);
+
+    let targets: HashSet<PathBuf> = fs
+        .get_calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            CallLog::RemoveZoneIdentifier(p) => Some(p),
+            _ => None,
+        })
+        .collect();
+    let expected: HashSet<PathBuf> = [root, a, sub, b, link].into_iter().collect();
+    assert_eq!(targets, expected);
+    assert!(
+        !targets.contains(&c),
+        "reparse point の配下は対象に入らない"
+    );
+    assert_eq!(removed.load(std::sync::atomic::Ordering::Relaxed), 5);
+
+    let completions = notifier.completions.lock().unwrap();
+    assert_eq!(completions.len(), 1);
+    assert!(completions[0].1.is_ok());
+}
+
+/// `removed` には `remove_zone_identifier` が実際に消した件数だけが積まれる。
+#[test]
+fn unblock_counts_only_removed_streams() {
+    let fs = Arc::new(MockFileSystem::new(vec![]).zone_identifier_removal());
+    let notifier = Arc::new(CapturingFileOperationNotifier::new());
+    let service = JobManager::new(notifier.clone());
+
+    let a = PathBuf::from("C:\\test\\a.txt");
+    let b = PathBuf::from("C:\\test\\b.txt");
+    let removed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    service.request_unblock_items(vec![a.clone(), b.clone()], fs.clone(), removed.clone());
+
+    notifier.wait_for_completion(file_op::UNBLOCK_ITEMS);
+
+    let calls = fs.get_calls();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0], CallLog::RemoveZoneIdentifier(a));
+    assert_eq!(calls[1], CallLog::RemoveZoneIdentifier(b));
+    assert_eq!(removed.load(std::sync::atomic::Ordering::Relaxed), 2);
+}
+
+/// 途中の 1 件が失敗しても、他の対象の解除は止めない（可逆性が無い操作なので途中で
+/// 打ち切る理由が無い）。ただし完了通知はエラーになる。
+#[test]
+fn unblock_continues_after_a_failure_and_reports_it() {
+    let fs = Arc::new(MockFileSystem::new(vec![]).zone_identifier_removal());
+    let notifier = Arc::new(CapturingFileOperationNotifier::new());
+    let service = JobManager::new(notifier.clone());
+
+    let a = PathBuf::from("C:\\test\\a.txt");
+    let b = PathBuf::from("C:\\test\\b.txt");
+    *fs.should_fail.lock().unwrap() = true;
+    let removed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    service.request_unblock_items(vec![a.clone(), b.clone()], fs.clone(), removed.clone());
+
+    notifier.wait_for_completion(file_op::UNBLOCK_ITEMS);
+
+    let calls = fs.get_calls();
+    assert_eq!(calls.len(), 2, "1 件目の失敗で止まらない");
+    assert_eq!(calls[0], CallLog::RemoveZoneIdentifier(a));
+    assert_eq!(calls[1], CallLog::RemoveZoneIdentifier(b));
+
+    let completions = notifier.completions.lock().unwrap();
+    assert_eq!(completions.len(), 1);
+    assert!(completions[0].1.is_err());
+    assert_eq!(removed.load(std::sync::atomic::Ordering::Relaxed), 0);
+}
+
+/// 空の `roots` はジョブを起こさない。
+#[test]
+fn unblock_with_no_roots_submits_nothing() {
+    let fs = Arc::new(MockFileSystem::new(vec![]).zone_identifier_removal());
+    let notifier = Arc::new(CapturingFileOperationNotifier::new());
+    let service = JobManager::new(notifier.clone());
+    let removed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+    assert!(
+        service
+            .request_unblock_items(vec![], fs.clone(), removed)
+            .is_none()
+    );
+}
+
+/// `supports_zone_identifier_removal()` が `false` の FS では、1 件も触らずに失敗する
+/// （UI 側が先に弾く前提だが、ジョブ側も最後の砦として確かめる）。
+#[test]
+fn unblock_on_a_filesystem_without_the_capability_fails_without_touching_it() {
+    let fs = Arc::new(MockFileSystem::new(vec![])); // zone_identifier_removal() を呼ばない
+    let notifier = Arc::new(CapturingFileOperationNotifier::new());
+    let service = JobManager::new(notifier.clone());
+
+    let a = PathBuf::from("C:\\test\\a.txt");
+    let removed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    service.request_unblock_items(vec![a], fs.clone(), removed.clone());
+
+    notifier.wait_for_completion(file_op::UNBLOCK_ITEMS);
+
+    let completions = notifier.completions.lock().unwrap();
+    assert_eq!(completions.len(), 1);
+    assert!(completions[0].1.is_err());
+    let calls = fs.get_calls();
+    assert!(
+        !calls
+            .iter()
+            .any(|c| matches!(c, CallLog::RemoveZoneIdentifier(_))),
+        "対応していない FS は 1 件も触らない"
+    );
+    assert_eq!(removed.load(std::sync::atomic::Ordering::Relaxed), 0);
+}
+
 #[test]
 fn test_request_update_timestamps_multi() {
     // 複数対象を 1 ジョブで処理し、各パスへ update_timestamps が呼ばれる（#939）。

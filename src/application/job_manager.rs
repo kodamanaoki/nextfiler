@@ -27,7 +27,8 @@ pub use jobs::{
     ExtractJob, FileHashJob, FileJob, FolderSizeJob, JobContext, JobLane, JoinFilesJob,
     ListDirectoryJob, MoveJob, PreviewJob, RenameJob, RestoreAllItemsJob, RestoreItemsJob,
     RoleResolveJob, ShortcutResolveJob, ShortcutResolveRequest, SortJob, SplitFileJob,
-    SyncApplyJob, SyncScanJob, TreeExpansionJob, TreeExpansionProducer, UpdateTimestampsJob,
+    SyncApplyJob, SyncScanJob, TreeExpansionJob, TreeExpansionProducer, UnblockJob,
+    UpdateTimestampsJob,
 };
 
 /// ウィンドウハンドルの application 境界表現。presentation 層の `HWND`（windows crate 型）を
@@ -137,6 +138,8 @@ pub mod file_op {
         /// 連番パートを 1 本のファイルへ結合するジョブ（#868）。
         JOIN_FILES => Generic;
         UPDATE_TIMESTAMPS => Generic;
+        /// 選択項目の `Zone.Identifier` を一括削除するジョブ（#1373）。フォルダーは配下を再帰。
+        UNBLOCK_ITEMS => Generic;
         /// list view のディレクトリ列挙ジョブ（Concurrent レーン）。結果は
         /// `AppMessage::ListDirComplete`。
         LIST_DIR => Dedicated;
@@ -1443,6 +1446,23 @@ impl JobManager {
             fs,
             hwnd: hwnd.map(|h| h.0),
         })))
+    }
+
+    /// 選択項目の `Zone.Identifier`（Mark of the Web）を一括削除するジョブを投入する（#1373）。
+    ///
+    /// `roots` は投入側が選択から採った対象（ファイルとフォルダーの混在可）。`removed` は
+    /// 実際に消したストリーム数の出力枠で、完了通知には載らないため UI 側が投入時に
+    /// 持っておく（`ApplyViewPropsJob` の `collected` と同じ形）。
+    pub fn request_unblock_items(
+        &self,
+        roots: Vec<PathBuf>,
+        fs: Arc<dyn FileSystem>,
+        removed: Arc<std::sync::atomic::AtomicUsize>,
+    ) -> Option<JobId> {
+        if roots.is_empty() {
+            return None;
+        }
+        Some(self.submit(Box::new(UnblockJob { roots, fs, removed })))
     }
 
     /// list view のディレクトリ列挙を Concurrent レーンに投入する。
