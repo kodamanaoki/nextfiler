@@ -1559,11 +1559,17 @@ mod tests {
         let listed = provider
             .list_entries(&path, None)
             .unwrap_or_else(|e| panic!("{label}: list_entries が失敗した: {e:?}"));
-        assert!(listed.is_empty(), "{label}: 空の書庫に項目が出た: {listed:?}");
+        assert!(
+            listed.is_empty(),
+            "{label}: 空の書庫に項目が出た: {listed:?}"
+        );
         let root = provider
             .list_directory(&path, Path::new(""), None)
             .unwrap_or_else(|e| panic!("{label}: list_directory が失敗した: {e:?}"));
-        assert!(root.is_empty(), "{label}: 空の書庫のルートに項目が出た: {root:?}");
+        assert!(
+            root.is_empty(),
+            "{label}: 空の書庫のルートに項目が出た: {root:?}"
+        );
         assert!(
             provider
                 .exists(&path, Path::new(""), None)
