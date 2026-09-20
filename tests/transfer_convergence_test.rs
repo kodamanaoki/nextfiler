@@ -69,7 +69,7 @@ const TRANSFER_REQUESTS: [&str; 4] = [
 /// どちらかへ分類しないと通らない**——4 つの綴りを決め打ちしただけでは、新しい転送系ジョブが
 /// 生えたときに投入地点の検査が黙って素通りする（それでは「4 本目が生えたら赤になる」という
 /// この検査の触れ込みが嘘になる）。
-const NON_TRANSFER_REQUESTS: [&str; 31] = [
+const NON_TRANSFER_REQUESTS: [&str; 32] = [
     // 読み取り・解決だけで、何も作らない。
     "request_cancel",
     "request_list_directory",
@@ -93,6 +93,8 @@ const NON_TRANSFER_REQUESTS: [&str; 31] = [
     "request_batch_rename",
     "request_change_attributes",
     "request_update_timestamps",
+    // `Zone.Identifier` を消すだけ（#1373）。属性変更と同じく対象そのものを書き換え、運ぶ先が無い。
+    "request_unblock_items",
     // 削除。宛先を持たず、確認は `submit_delete` 側の門番が受け持つ（#1484 の削除 2 種）。
     "request_delete_items",
     "request_delete_items_permanently",
