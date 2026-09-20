@@ -1352,9 +1352,7 @@ mod tests {
     fn provider_with_key_932(archive_path: &Path, key: &str) -> ZipArchiveProvider {
         let store = Arc::new(ArchivePassword::new());
         store.set(
-            &crate::domain::archive_identity::ArchiveIdentity::physical(
-                archive_path.to_path_buf(),
-            ),
+            &crate::domain::archive_identity::ArchiveIdentity::physical(archive_path.to_path_buf()),
             Some(key.to_string()),
         );
         ZipArchiveProvider::with_code_page(932).with_password(store)
