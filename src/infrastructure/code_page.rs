@@ -53,6 +53,61 @@ pub fn decode(bytes: &[u8], code_page: u32) -> String {
     }
 }
 
+/// UTF-8 文字列を指定された Windows コードページのバイト列に変換する（#2151）。
+///
+/// [`decode`] の逆向きだが、**表せない文字があれば `None`**（`WC_NO_BEST_FIT_CHARS` を立て、
+/// 既定文字への置換が起きたかを `lpUsedDefaultChar` で見る）。復号は化けてでも出す方が
+/// よいのに対し、こちらの用途は**鍵を `char*` の API へ渡す**ことで、似た文字へ黙って
+/// 落とすと「別の鍵」になり、利用者は正しい鍵を入れ続けているのに「違う」と言われ続ける。
+/// NUL を含む文字列も `None`（C 文字列として渡せない）。
+///
+/// UTF-8（65001）は `WideCharToMultiByte` が `lpUsedDefaultChar` を受け付けないので、
+/// バイト列をそのまま返す（表せない文字は無い）。
+pub fn encode(text: &str, code_page: u32) -> Option<Vec<u8>> {
+    use windows::Win32::Globalization::{WC_NO_BEST_FIT_CHARS, WideCharToMultiByte};
+    use windows_core::{BOOL, PCSTR};
+
+    if text.contains('\0') {
+        return None;
+    }
+    if text.is_empty() {
+        return Some(Vec::new());
+    }
+    if code_page == CP_UTF8 {
+        return Some(text.as_bytes().to_vec());
+    }
+
+    let wide: Vec<u16> = text.encode_utf16().collect();
+    unsafe {
+        let len = WideCharToMultiByte(
+            code_page,
+            WC_NO_BEST_FIT_CHARS,
+            &wide,
+            None,
+            PCSTR::null(),
+            None,
+        );
+        if len <= 0 {
+            return None;
+        }
+        let mut buf = vec![0u8; len as usize];
+        let mut used_default = BOOL(0);
+        let written = WideCharToMultiByte(
+            code_page,
+            WC_NO_BEST_FIT_CHARS,
+            &wide,
+            Some(&mut buf),
+            PCSTR::null(),
+            Some(&mut used_default),
+        );
+        if written <= 0 || used_default.as_bool() {
+            return None;
+        }
+        buf.truncate(written as usize);
+        Some(buf)
+    }
+}
+
 /// コードページ 1 つ分の復号器（#1633）。番号と、そのコードページの先行バイト範囲を持つ。
 ///
 /// **1 書庫（1 回の列挙）につき 1 つ作って使い回す。** [`GetCPInfo`] はエントリごとに呼ぶような
@@ -117,6 +172,41 @@ fn lead_byte_ranges(code_page: u32) -> Vec<(u8, u8)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **`encode` は表せる文字だけを通し、表せない文字があれば `None`**（#2151）。
+    ///
+    /// rar の鍵は libunrar の `RARSetPassword(char*)` が `CP_ACP` として読むので、UTF-8 の
+    /// バイト列をそのまま渡すと ASCII 以外の鍵が別の鍵に化ける。ACP に落とす変換が
+    /// [`decode`] で元に戻ること、best-fit（`秘` を `?` にする類）で黙って別の鍵を作らないこと、
+    /// NUL は C 文字列にできないので拒むことを固定する。コードページは引数なので、開発機
+    /// （ACP 932）でも CI（1252）でも同じ答えになる。
+    #[test]
+    fn encode_round_trips_representable_text_and_refuses_the_rest() {
+        assert_eq!(
+            encode("秘密", 932).as_deref(),
+            Some(&[0x94, 0xE9, 0x96, 0xA7][..])
+        );
+        assert_eq!(decode(&encode("秘密", 932).unwrap(), 932), "秘密");
+        assert_eq!(
+            encode("pass word", 1252).as_deref(),
+            Some(b"pass word".as_slice())
+        );
+        assert_eq!(encode("", 932).as_deref(), Some(&[][..]));
+
+        assert_eq!(
+            encode("秘密", 1252),
+            None,
+            "1252 に無い文字は best-fit で `?` にせず拒む"
+        );
+        assert_eq!(encode("a\u{1F511}b", 932), None, "絵文字は 932 に無い");
+        assert_eq!(encode("a\0b", 932), None, "NUL は C 文字列として渡せない");
+        assert_eq!(encode("a\0b", CP_UTF8), None);
+        assert_eq!(
+            encode("秘密\u{1F511}", CP_UTF8).as_deref(),
+            Some("秘密\u{1F511}".as_bytes()),
+            "UTF-8 は表せない文字が無いのでそのまま"
+        );
+    }
 
     /// **先行バイトの範囲はコードページごとに違う**（#1633）。
     ///

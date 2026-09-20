@@ -99,7 +99,7 @@ Application
 新しい形式も同じにする。`AppError` を持たない呼び出し元は `archive_source::failure_or`
 （`failure_or_io` の戻りの型を固定しない本体）で同じ分類規則を自分のエラー型に載せる。
 
-例外は **rar のエントリ走査**（`unrar::Archive::new`）だけで、**パスから直接開く** API しか
+例外は **rar のエントリ走査**（`unrar::Archive::new` / `with_password`）だけで、**パスから直接開く** API しか
 公開していないため乗っていない（エントリ走査では `cancel` を使わない。provider の `impl` 直前の
 コメント）。unrar の走査中の NAS の瞬断は再開されない。一方、rar の切断検出
 `ensure_not_truncated`（#2150）の読み口は `ArchiveSource` に載っており、瞬断が再開され、`cancel` は
@@ -215,11 +215,12 @@ metadata を持たない）。`fs::metadata(path)` → `open(path)` の 2 操作
 
 ### 暗号化された書庫（#1397）
 
-パスワード付きの ZIP / 7z は、書庫 1 つ単位の鍵を `ArchivePassword`
+パスワード付きの ZIP / 7z / rar は、書庫 1 つ単位の鍵を `ArchivePassword`
 （`src/application/archive_password.rs`）が預かる。構造は `ArchiveEncoding`（#1502。
 `ZipArchiveProvider` の項を参照）とまったく同じで、**閲覧側の provider と展開側
-（`ExtractJob`）へ同じ `Arc` を配る**。展開のために 1 度入れた鍵でそのまま一覧もプレビューも
-読めるのはこの形のため。鍵は設定ファイルへ書かない（セッション限り）。
+（`ExtractJob`）へ同じ `Arc` を配る**（`infrastructure::archive_wiring`）。展開のために 1 度
+入れた鍵でそのまま一覧もプレビューも読めるのはこの形のため。鍵は設定ファイルへ書かない
+（セッション限り）。rar は閲覧のみの形式なので配られるのは閲覧側だけ（#2151）。
 
 > [!IMPORTANT]
 > **プロンプトを出すのは利用者が明示的に始めた 2 経路だけである。**
@@ -294,6 +295,15 @@ metadata を持たない）。`fs::metadata(path)` → `open(path)` の 2 操作
 | ZIP | 常に平文（中央ディレクトリ） | 暗号化 | **一覧は出る**。中身を読むときだけ失敗する |
 | 7z（ヘッダー暗号化） | 暗号化 | 暗号化 | 開けない。一覧も出ない |
 | 7z（中身のみ暗号化） | 平文 | 暗号化 | 一覧は出る。中身を読むときだけ失敗する |
+| rar（ヘッダー暗号化 `-hp`） | 暗号化 | 暗号化 | 開けない。一覧も出ない（#2151） |
+| rar（中身のみ暗号化 `-p`） | 平文 | 暗号化 | 一覧は出る。中身を読むときだけ失敗する。**鍵を入れる導線が無い**（下記） |
+
+rar は展開対象外（閲覧のみの形式）なので、鍵を尋ねる 2 経路のうち展開ジョブは通らず、
+`archive://` を開く合流点だけが残る。中身だけ暗号化した rar は一覧が通ってしまい、その合流点に
+届かない——プレビューは `ArchivePasswordRequired` の表示で終わり、鍵を入れる手段が今のところ
+無い（ZIP なら展開で入れた鍵がプレビューに効くが、rar にはその入口が無い）。ヘッダー暗号化の
+rar は合流点でプロンプトが出て、`RarArchiveProvider` が `Archive::with_password`
+（`RARSetPassword`）で渡す。
 
 ZIP のメタデータは `by_index_raw`（復号を一切試みない入口）で読む。`by_index` は暗号化フラグが
 立ったエントリで**中身に触れる前に**「鍵が要る」を返すため、そちらを使うと名前もサイズも平文で
@@ -409,9 +419,34 @@ enum を持つ（#866）。目的が違うため統合していない——閲�
 - **失敗は `UnrarError::code` で分類する（#2141）**: unrar の読み口（エントリ走査）は
   `ArchiveSource` に乗らないので `SourceFailure` の記録は無く、`classify` がファイル側のコード
   （`EOpen` / `EClose` / `EWrite` / `ECreate`）を
-  `Io`、それ以外を `ArchiveError` にする。`ERead` は `RARX_READ` と `RARX_FATAL`（書庫側の異常でも
-  立つ）の合流なので `ArchiveError` 側。OS のエラーコードは libunrar が捨てるので `Io` でも
-  `raw_os_error()` は `None`（上の「例外は rar」の段落）。
+  `Io`、鍵のコード（`MissingPassword` / `BadPassword`）を `ArchivePasswordRequired` /
+  `ArchivePasswordIncorrect`（#2151）、それ以外を `ArchiveError` にする。`ERead` は `RARX_READ` と
+  `RARX_FATAL`（書庫側の異常でも立つ）の合流なので `ArchiveError` 側。OS のエラーコードは
+  libunrar が捨てるので `Io` でも `raw_os_error()` は `None`（上の「例外は rar」の段落）。
+- **暗号化書庫の鍵は `ArchivePassword` から `Archive::with_password` で渡す（#2151）**: 書庫を
+  開く入口は `open_for_listing` / `open_for_processing` の 2 本だけで、どちらも預かりを引いてから
+  開く。鍵が要ると分かる時点は `when` で変わる——ヘッダー暗号化書庫は `RAROpenArchiveEx` が
+  （コールバック未設定＝`SilentOpen`）HEAD_CRYPT の手前で止まって**成功**し、最初の
+  `RARReadHeaderEx` が `MissingPassword@Read`（誤鍵は `BadPassword@Read`）、中身だけ暗号化した
+  書庫は本文を読む `@Process` で立つ。分類は `code` だけを見る。**RAR4 の中身暗号化に誤鍵を
+  渡した失敗は `BadData`** で、鍵のせいにしない——RAR4 はパスワード検証値を持たず、復号結果の
+  CRC 不一致にしかならないので壊れた書庫と区別できない（#1397 の「正しい鍵で壊れた書庫を
+  『パスワードが違います』にすると同じ鍵を入れ続ける限り終わらない」の規則）。RAR5 は検証値を
+  持ち `BadPassword` で返る。閲覧のみの形式なので展開側の配線は無く、中身だけ暗号化した rar に
+  鍵を入れる導線は無い（上の「暗号化された書庫」の表）。
+  **鍵は ACP のバイト列にしてから渡す**（`code_page::encode(GetACP())`）。`unrar` クレートの
+  `with_password` は `&[u8]` を `CString` にして `RARSetPassword(char*)` へ渡し、libunrar は
+  それを `CharToWide`＝`MultiByteToWideChar(CP_ACP, …)` で読む（ワイド版の入口
+  `UCM_NEEDPASSWORDW` はクレートが公開していない）。UTF-8 のまま渡すと ASCII 以外の鍵が
+  読み替えられて別の鍵になり、正しい鍵で「パスワードが違います」を繰り返す。zip / 7z は
+  クレートが UTF-8 を受けるのでこの変換は rar だけ。ACP に表せない文字（絵文字など）を含む鍵は
+  `char*` の入口では渡しようがなく、best-fit で似た文字に落とすと黙って別の鍵になるので、
+  変換せず **`ArchivePasswordIncorrect` として返す**（PR#2176 レビュー P2）。ナビゲーション側は
+  入力値を検証前に預け、`ArchivePasswordIncorrect` のときだけ尋ね直す直前に預かりを捨てる
+  （`open_archive_password`）。`ArchiveError` にするとその破棄経路に乗らず、正しい鍵が ASCII の
+  書庫で 1 度絵文字入りに打ち間違えた値がセッション中その書庫に貼り付いて、正しい鍵を入れ直せ
+  なくなる。本当に ACP に無い文字を鍵に持つ書庫はこの入口からは開けない（文言は「パスワードが
+  違います」で理由は出ない。理由は `warn` ログ）。
 - **本文の途中で切れた書庫は自前のブロック走査で検出する（#2150）**: libunrar はエントリ本文の
   途中でファイルが終わると `UnexpEndArcMsg` で `RARX_WARNING` を立てるだけで、`RARReadHeaderEx` は
   `ERAR_END_ARCHIVE` を返し、`unrar` クレートはそれを正常終了（`None`）に畳む。そのままだと
@@ -930,6 +965,8 @@ mod tests {
 tests/fixtures/test.rar            # 基本的なファイル・ディレクトリ構成（RAR4）
 tests/fixtures/implicit_dirs.rar   # 暗黙的ディレクトリを含む構成（RAR4）
 tests/fixtures/rar5_single.rar     # RAR5・1 エントリ（unrar クレート同梱 data/solid.rar の複製、#2150）
+tests/fixtures/rar5_encrypted_headers.rar  # RAR5・ヘッダー暗号化・鍵 password（同 data/comment-hpw-password.rar の複製、#2151）
+tests/fixtures/rar4_encrypted_files.rar    # RAR4・中身のみ暗号化・鍵 unrar（同 data/crypted.rar の複製、#2151）
 tests/fixtures/test.lzh
 tests/fixtures/test.iso
 ```
