@@ -788,7 +788,8 @@ pub trait FileSystem: Send + Sync {
     /// `exists` が `Result`、#2127）・ローカル（`GetFileAttributesW` の 3 値振り分け、#2140）・
     /// 接続型 / REST / S3 / WebDAV（`stat` / `HEAD` の `Result` を [`exists_from_lookup`] に
     /// 通す、#2139）・Graph（`exists_async` が項目 GET の 404 だけを `Ok(false)` に写す）——と、
-    /// 委譲先の答えをそのまま通す横断ラッパー（`search://` / `tag://`）。
+    /// 委譲先の答えをそのまま通す横断ラッパー（`search://` / `tag://`）、そして解決の失敗を
+    /// 理由ごと `Err` で返す未解決の埋め草（`UnresolvedFileSystem`、#2163）。
     fn try_exists(&self, path: &Path) -> Result<bool, AppError> {
         Ok(self.exists(path))
     }

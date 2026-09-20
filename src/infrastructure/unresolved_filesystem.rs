@@ -59,13 +59,27 @@ impl FileSystem for UnresolvedFileSystem {
     }
 
     /// 「在る」とは言えない。**「無い」とも言っていない**のが要点で、`exists` の偽は
-    /// 一意名の解決のように「空いているか」を尋ねる側にしか使われない。表示中フォルダーの
-    /// 消失判定は `get_item` の失敗を [`presence_from_app_error`] へ通す別経路で、そちらは
-    /// この FS の理由（未ログイン等）を「判定不能」＝在る側に倒す。
+    /// 一意名の解決のように「空いているか」を尋ねる側にしか使われない。「無い」を根拠に
+    /// 後戻りできない動作をする側は [`try_exists`](Self::try_exists) を使い、そちらは
+    /// 理由ごと `Err` で答える。表示中フォルダーの消失判定は `get_item` の失敗を
+    /// [`presence_from_app_error`] へ通す別経路で、そちらもこの FS の理由（未ログイン等）を
+    /// 「判定不能」＝在る側に倒す。
     ///
     /// [`presence_from_app_error`]: crate::presentation::utils::presence_from_app_error
     fn exists(&self, _path: &Path) -> bool {
         false
+    }
+
+    /// 分からないので理由ごと `Err`（#2163）。既定の `Ok(self.exists(path))` は `Ok(false)`＝
+    /// 「確かに無い」で、タグ掃除の恒久削除や Undo レコードの破棄（#2127 / #2140）の根拠に
+    /// なる——未ログインのクラウドのタブが「実体なし」に見えてはならない。包みの中身が
+    /// `PathNotFound`（起動時に書庫ファイル自体が無かった等）のときは `root_cause()` で
+    /// 「無い」に写るが、それは `get_item` の失敗を [`presence_from_app_error`] に通した
+    /// ときと同じ振り分けで、埋め草が理由を作り替えているわけではない。
+    ///
+    /// [`presence_from_app_error`]: crate::presentation::utils::presence_from_app_error
+    fn try_exists(&self, _path: &Path) -> Result<bool, AppError> {
+        Err(self.error())
     }
 
     fn list_drives(&self) -> Result<Vec<String>, AppError> {
@@ -115,6 +129,7 @@ mod tests {
             fs.list_directory(path, &mut Discard, None).unwrap_err(),
             fs.list_drives().unwrap_err(),
             fs.get_item(path).unwrap_err(),
+            fs.try_exists(path).unwrap_err(),
         ];
         for err in errors {
             assert!(
@@ -147,5 +162,29 @@ mod tests {
     fn it_declares_itself_unresolved() {
         assert!(dropbox_not_logged_in().unresolved_cause().is_some());
         assert!(!dropbox_not_logged_in().exists(Path::new("anything")));
+    }
+
+    /// `try_exists` は「確かに無い」（`Ok(false)`）を答えない（#2163）。`exists` の偽を既定の
+    /// `try_exists` が `Ok` で包むと、未ログインのクラウドのタブがタグ掃除・Undo の破棄で
+    /// 「実体なし」に数えられる。理由が `PathNotFound` でない限り、[`exists_from_lookup`] に
+    /// 通しても `Ok(false)` にならないこと。
+    #[test]
+    fn try_exists_does_not_claim_the_path_is_confirmed_missing() {
+        use crate::domain::file_system::exists_from_lookup;
+
+        let fs = dropbox_not_logged_in();
+        let path = Path::new("https://www.dropbox.com/home/%E6%97%A5%E6%9C%AC%E8%AA%9E");
+
+        let result = fs.try_exists(path);
+        let err = result.as_ref().expect_err("既定の Ok(false) は「確かに無い」になる");
+        assert!(
+            !matches!(err.root_cause(), AppError::PathNotFound(_)),
+            "未ログインが「無い」に写っている: {:?}",
+            err.root_cause()
+        );
+        assert!(
+            !matches!(exists_from_lookup(result), Ok(false)),
+            "exists_from_lookup が「確かに無い」に畳んだ"
+        );
     }
 }
