@@ -567,6 +567,7 @@ FS はサポートする能力だけを実装し、`FileSystem` 側のアクセ�
 | `undo_controller.rs`             | Undo/Redo コマンドスタック（#541）。詳細: [`architecture/undo_redo.md`](architecture/undo_redo.md) |
 | `folder_compare_controller.rs` / `folder_sync_controller.rs` | フォルダー比較マーク（#861）とフォルダー同期（#940）のコマンド本体 |
 | `preview_controller.rs`          | プレビューペインの制御（#795）       |
+| `archive_encoding_controller.rs` / `archive_password_controller.rs` | 書庫 1 つ単位の読み方の指定——ファイル名の文字コード（#1502）と鍵の明示入力（#2177）。前者は根の物理書庫へ、後者は最内殻の書庫の同一性へ効く |
 | `view_settings_controller.rs`    | 表示設定（`ViewProperties`）の適用・永続化 |
 | `status_ui_controller.rs`        | ステータスバー等の表示更新           |
 
