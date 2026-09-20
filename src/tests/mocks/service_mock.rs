@@ -285,9 +285,16 @@ pub struct MockDialogService {
     pub compress_calls: Arc<Mutex<Vec<CompressDialogCall>>>,
     /// パスワード入力ダイアログ（#1397）の戻り値。`None` を積むとキャンセル相当。
     pub archive_password_results: Arc<Mutex<VecDeque<Option<String>>>>,
-    /// パスワード入力ダイアログに渡された `(書庫名, 再入力か)` の記録。**`retry` まで記録する**
+    /// パスワード入力ダイアログに渡された `(書庫名, 文言の種類)` の記録。**種類まで記録する**
     /// のは、間違えた後に文言が入力し直しへ変わることをテストで確かめるため。
-    pub archive_password_calls: Arc<Mutex<Vec<(String, bool)>>>,
+    pub archive_password_calls: Arc<
+        Mutex<
+            Vec<(
+                String,
+                crate::presentation::dialogs::archive_password_dialog::ArchivePasswordPrompt,
+            )>,
+        >,
+    >,
     /// パスワード入力ダイアログを**開いている最中**に走らせる仕掛け（#1961）。既定は `None`。
     ///
     /// 製品のモーダルループは開いている間も投函を配送するので、「1 枚目が開いている最中に
@@ -776,13 +783,13 @@ impl DialogService for MockDialogService {
         &self,
         _parent: HWND,
         archive_name: &str,
-        retry: bool,
+        prompt: crate::presentation::dialogs::archive_password_dialog::ArchivePasswordPrompt,
         _h_font: windows::Win32::Graphics::Gdi::HFONT,
     ) -> Option<String> {
         self.archive_password_calls
             .lock()
             .unwrap()
-            .push((archive_name.to_string(), retry));
+            .push((archive_name.to_string(), prompt));
         // **答えは先に決める。** 仕掛けの中から別のダイアログが開くと、そちらが先に
         // `pop_front` して**積んだ順と尋ねられた順がずれる**（記録は上で済んでいるのに答えだけ
         // 入れ替わる）。取り出してから走らせれば、どちらの順序も積んだ順のままになる。

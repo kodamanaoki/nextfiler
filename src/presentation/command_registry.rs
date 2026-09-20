@@ -3012,6 +3012,24 @@ pub const COMMANDS: &[Command] = &[
         enabled: always,
         checked: None,
     },
+    // 書庫のパスワードを利用者が明示的に預ける（#2177）。エンコーディング（#1502）と同じく、
+    // ここで開くのはダイアログだけなので常に有効にし、「対象の書庫が無い」「その形式は鍵を
+    // 受け付けない」はコントローラー側がトーストで返す。有効条件へ入れると `CommandContext` が
+    // 選択項目の provider 解決を抱え、選択が動くたびの評価に持ち込まれる。
+    Command {
+        id: menu::IDM_ARCHIVE_PASSWORD,
+        name: "archive-password",
+        name_key: "cmd-archive-password",
+        menu_key: Some("menu-archive-password"),
+        glyph: None,
+        accel_key: None,
+        aliases: &["archive-key", "zip-password"],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::View,
+        enabled: always,
+        checked: None,
+    },
     Command {
         id: menu::IDM_VIEW_APPLY_VIEWPROPS,
         name: "apply-view-props",

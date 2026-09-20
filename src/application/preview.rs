@@ -362,7 +362,12 @@ impl std::fmt::Debug for PreviewText {
 }
 
 /// メタ表示（フォールバック）へ落ちた理由。
-#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+///
+/// provider は尋ねない規約（`archive_password.rs`）なので、プレビューは失敗の**理由**だけを
+/// 見せ、鍵を入れる導線（表示メニュー「書庫のパスワードを入力」）を案内する
+/// （[`ArchivePasswordRequired`](Self::ArchivePasswordRequired) /
+/// [`ArchivePasswordIncorrect`](Self::ArchivePasswordIncorrect)、#2177）。
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub enum MetaReason {
     /// ネイティブ描画にも IPreviewHandler にも該当しない形式。
     Unsupported,
@@ -370,6 +375,10 @@ pub enum MetaReason {
     TooLarge,
     /// 読み取り/デコードに失敗した。
     DecodeFailed,
+    /// 書庫が鍵を要求した（`AppError::ArchivePasswordRequired` の書庫名）。
+    ArchivePasswordRequired { archive: String },
+    /// 預かっている鍵が拒否された（`AppError::ArchivePasswordIncorrect` の書庫名）。
+    ArchivePasswordIncorrect { archive: String },
 }
 
 /// フォールバックのメタデータ表示内容（アイコン＋情報）。

@@ -126,10 +126,15 @@ impl JobUiDelegate for Win32JobUiDelegate {
         }
         let parent = HWND(self.hwnd as *mut _);
         let _gate = self.enter_modal();
+        let prompt = if retry {
+            crate::presentation::dialogs::archive_password_dialog::ArchivePasswordPrompt::Retry
+        } else {
+            crate::presentation::dialogs::archive_password_dialog::ArchivePasswordPrompt::Required
+        };
         self.dialog_service.show_archive_password_dialog(
             parent,
             archive_name,
-            retry,
+            prompt,
             HFONT(std::ptr::null_mut()),
         )
     }
@@ -181,7 +186,10 @@ mod tests {
         );
         assert_eq!(
             service.archive_password_calls.lock().unwrap().as_slice(),
-            &[("secret.zip".to_string(), true)]
+            &[(
+                "secret.zip".to_string(),
+                crate::presentation::dialogs::archive_password_dialog::ArchivePasswordPrompt::Retry
+            )]
         );
     }
 

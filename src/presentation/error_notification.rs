@@ -342,7 +342,7 @@ mod tests {
             &self,
             _parent: HWND,
             _archive_name: &str,
-            _retry: bool,
+            _prompt: crate::presentation::dialogs::archive_password_dialog::ArchivePasswordPrompt,
             _h_font: windows::Win32::Graphics::Gdi::HFONT,
         ) -> Option<String> {
             None

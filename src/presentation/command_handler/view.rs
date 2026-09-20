@@ -291,6 +291,34 @@ dispatch_commands! {
         );
     }
 
+    menu::IDM_ARCHIVE_PASSWORD => {
+        // 書庫のパスワードを明示的に預ける（#2177）。押した時点の対象（選択中の書庫 / いま
+        // 居る書庫）をここで決めてから投函する——モーダルは `&mut WindowState` を握ったままでは
+        // 開けない（#1725 / #1942）。
+        use crate::presentation::components::toast_notification::ToastOptions;
+        use crate::presentation::windows::window_state::ArchivePasswordController;
+        use crate::presentation::windows::window_state::archive_password_controller::PasswordBlocked;
+
+        match ArchivePasswordController::resolve_target(state) {
+            Ok(archive) => {
+                post_app_message(
+                    window,
+                    AppMessage::ShowModalDialog(ModalDialogKind::ArchivePasswordEntry { archive }),
+                );
+            }
+            Err(blocked) => {
+                if let Some(toast) = &mut state.ui.toast_manager {
+                    toast.show(ToastOptions::warning(match blocked {
+                        PasswordBlocked::NoTarget => crate::fl!("toast-archive-password-no-target"),
+                        PasswordBlocked::Unsupported => {
+                            crate::fl!("toast-archive-password-unsupported")
+                        }
+                    }));
+                }
+            }
+        }
+    }
+
     // 詳細表示の可視カラム（#836）: 列ヘッダー右クリックメニューの各列項目。表示/非表示を
     // トグルしてフォルダー単位で `ViewProperties.visible_columns`（#478 経路）へ永続化する。
     // Name 列（`IDM_VIEW_COL_NAME`）は必須のため無効項目で掲載し、コマンドを発火しない

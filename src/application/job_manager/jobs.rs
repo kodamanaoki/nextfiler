@@ -2587,7 +2587,23 @@ impl FileJob for PreviewJob {
         }
         // 解決（読み取り/デコード）はここ（ワーカースレッド）で行い UI をブロックしない。失敗時は
         // メタ表示フォールバックへ落とし、UI に「クラッシュせず何か表示する」を保証する（#795 受け入れ条件）。
-        let result = self.resolver.resolve(&self.request).unwrap_or_else(|_| {
+        // 書庫が鍵を要求した／預かっている鍵が拒否された場合だけは、理由を運んで UI に鍵の
+        // 導線（表示メニュー「書庫のパスワードを入力」）を案内させる（#2177）。それ以外は従来
+        // どおり `DecodeFailed` へ潰す。
+        let result = self.resolver.resolve(&self.request).unwrap_or_else(|err| {
+            let reason = match err.root_cause() {
+                AppError::ArchivePasswordRequired(name) => {
+                    crate::application::preview::MetaReason::ArchivePasswordRequired {
+                        archive: name.clone(),
+                    }
+                }
+                AppError::ArchivePasswordIncorrect(name) => {
+                    crate::application::preview::MetaReason::ArchivePasswordIncorrect {
+                        archive: name.clone(),
+                    }
+                }
+                _ => crate::application::preview::MetaReason::DecodeFailed,
+            };
             crate::application::preview::PreviewResult::Meta(
                 crate::application::preview::PreviewMeta {
                     path: self.request.path.clone(),
@@ -2595,7 +2611,7 @@ impl FileJob for PreviewJob {
                     size: self.request.size,
                     file_type: self.request.file_type,
                     is_virtual: self.request.is_virtual,
-                    reason: crate::application::preview::MetaReason::DecodeFailed,
+                    reason,
                 },
             )
         });

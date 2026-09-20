@@ -342,6 +342,11 @@ impl ArchiveProvider for ZipArchiveProvider {
         true
     }
 
+    /// `ArchivePassword` から鍵を引いて復号する（#2177）。
+    fn accepts_password(&self) -> bool {
+        true
+    }
+
     fn list_entries(
         &self,
         archive_path: &Path,

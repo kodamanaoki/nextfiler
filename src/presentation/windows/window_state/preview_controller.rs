@@ -1296,10 +1296,28 @@ impl PreviewController {
     /// メタ情報を描画内容（`PreviewContent::Meta`）へ変換する（i18n 済み）。フォールバック表示と
     /// 通常のメタ表示で共有する。
     fn meta_content(m: crate::application::preview::PreviewMeta) -> PreviewContent {
+        // 実機検証の観測点（`RUST_LOG=debug`）。メタ表示の文言は自前描画で、外からは読めない。
+        log::debug!(
+            "preview: meta fallback reason={:?} path={}",
+            m.reason,
+            m.path.display()
+        );
         let reason = match m.reason {
             MetaReason::Unsupported => crate::fl!("preview-meta-unsupported"),
             MetaReason::TooLarge => crate::fl!("preview-meta-too-large"),
             MetaReason::DecodeFailed => crate::fl!("preview-meta-failed"),
+            MetaReason::ArchivePasswordRequired { archive } => {
+                crate::fl!(
+                    "preview-meta-archive-password-required",
+                    name = archive.as_str()
+                )
+            }
+            MetaReason::ArchivePasswordIncorrect { archive } => {
+                crate::fl!(
+                    "preview-meta-archive-password-incorrect",
+                    name = archive.as_str()
+                )
+            }
         };
         let lines = vec![reason, format_size(m.size)];
         // 実ファイル（非仮想）のみシステムアイコンを引ける。

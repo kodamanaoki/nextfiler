@@ -4,7 +4,7 @@ use crate::presentation::itemviews::shell_context_menu::ShellContextMenu;
 use crate::presentation::panels::PanelHost;
 use crate::presentation::windows::window_state::popup_host::{self, PopupRequest};
 use crate::presentation::windows::window_state::{
-    ArchiveEncodingController, FileOperationController, WindowState,
+    ArchiveEncodingController, ArchivePasswordController, FileOperationController, WindowState,
 };
 use crate::presentation::windows::window_state::{
     MacroTarget, NavigationController, PaneLifecycleController, StatusUiController, TreeController,
@@ -1200,11 +1200,27 @@ impl MainWindowActions {
                 // `apply_menu_enable`（`WM_INITMENUPOPUP` 経由）を通らないため、淡色化ではなく
                 // 非掲載で揃える（ターミナル・ショートカット作成と同じ扱い）。判定は
                 // コマンド本体と同じ 1 か所を共有する。
-                if ArchiveEncodingController::resolve_target(state).is_ok() {
-                    builder = builder.add_separator().add_item(
-                        menu::IDM_ARCHIVE_ENCODING,
-                        &crate::fl!("menu-archive-encoding"),
-                    );
+                // 書庫のパスワード（#2177）。エンコーディングと同じ判断（このメニューは
+                // `apply_menu_enable` を通らないため、非掲載で揃える）を同じ帯へ並べる。両方の
+                // 判定を先に取り、どちらかが真なら区切りを 1 回だけ足してから項目を並べる。
+                let show_archive_encoding =
+                    ArchiveEncodingController::resolve_target(state).is_ok();
+                let show_archive_password =
+                    ArchivePasswordController::resolve_target(state).is_ok();
+                if show_archive_encoding || show_archive_password {
+                    builder = builder.add_separator();
+                    if show_archive_encoding {
+                        builder = builder.add_item(
+                            menu::IDM_ARCHIVE_ENCODING,
+                            &crate::fl!("menu-archive-encoding"),
+                        );
+                    }
+                    if show_archive_password {
+                        builder = builder.add_item(
+                            menu::IDM_ARCHIVE_PASSWORD,
+                            &crate::fl!("menu-archive-password"),
+                        );
+                    }
                 }
 
                 // ローカル/SMB 選択なら、シェルのコンテキストメニュー（プログラムから開く／送る／

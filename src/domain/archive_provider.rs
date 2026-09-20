@@ -112,6 +112,14 @@ pub trait ArchiveProvider: Send + Sync {
         false
     }
 
+    /// 暗号化された書庫を `ArchivePassword` の鍵で読める形式か（#2177）。
+    ///
+    /// 閲覧側の鍵の導線（`ArchivePasswordController`）を出し分ける問い合わせ口で、**UI 側で
+    /// 拡張子を見て判断しない**ため。書き写すと対応形式が増えたときに導線だけ取り残される。
+    fn accepts_password(&self) -> bool {
+        false
+    }
+
     /// 書庫ごとの上書きが無いときに、この形式が使うコードページ（#1633）。
     ///
     /// `None` なら設定 `zip_filename_encoding`（初回起動時の `GetACP()`）を使う——閲覧者の

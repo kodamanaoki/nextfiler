@@ -195,6 +195,7 @@ fn cannot_pump(kind: &ModalDialogKind) -> Option<&'static str> {
         | K::Split { .. }
         | K::Join { .. }
         | K::ArchivePassword { .. }
+        | K::ArchivePasswordEntry { .. }
         | K::SyncPreview { .. }
         | K::FileVerify { .. }
         | K::FolderCompare => None,
