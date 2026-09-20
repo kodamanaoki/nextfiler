@@ -542,7 +542,7 @@ impl LayoutController {
 
             if let Some(hwnd) = window_handle {
                 use windows::Win32::UI::WindowsAndMessaging::{
-                    GetWindowPlacement, SW_SHOWMAXIMIZED, WINDOWPLACEMENT,
+                    GetWindowPlacement, IsZoomed, SW_SHOWMAXIMIZED, WINDOWPLACEMENT,
                 };
                 let mut placement = WINDOWPLACEMENT {
                     length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
@@ -555,7 +555,11 @@ impl LayoutController {
                         placement.rcNormalPosition.right - placement.rcNormalPosition.left;
                     config.window.height =
                         placement.rcNormalPosition.bottom - placement.rcNormalPosition.top;
-                    config.window.is_maximized = placement.showCmd == SW_SHOWMAXIMIZED.0 as u32;
+                    // トレイ格納中（非表示）の窓は `showCmd` が `SW_HIDE` になるので、
+                    // 最大化は `WS_MAXIMIZE` スタイル（`IsZoomed`。隠しても残る）でも見る
+                    // （#1441。格納したまま「終了」すると最大化が保存されなかった）。
+                    config.window.is_maximized = placement.showCmd == SW_SHOWMAXIMIZED.0 as u32
+                        || unsafe { IsZoomed(hwnd) }.as_bool();
                 }
             }
 

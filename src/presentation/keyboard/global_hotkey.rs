@@ -4,8 +4,11 @@
 //! 奪われる——`WM_KEYDOWN` として届く前に `WM_HOTKEY` へ化けるので、同じ chord を
 //! `[keybindings]` に書いていてもそちらは影に入る。だから受け付ける集合は
 //! `[keybindings]` と同じパーサ（[`parse_chord`]）と同じ予約述語（[`is_reserved`]）で決め、
-//! さらに「修飾キーが 1 つ以上」を要求する（修飾なしの `F12` を OS 全体から奪うと、他の
-//! アプリで `F12` が押せなくなる）。
+//! さらに「`Ctrl` か `Alt` を含む」ことを要求する（修飾なしの `F12` や `Shift+A` を OS 全体
+//! から奪うと、他のアプリで `F12` や大文字の `A` が打てなくなる。設定パネルの hotkey
+//! コントロールも `HKCOMB_NONE | HKCOMB_S` で同じ 2 形を拒む）。加えて、chord は config に
+//! **書けて読み戻せる**名前を持たなければならない——hotkey コントロールはテンキーや OEM 記号
+//! も受けるが、`format_chord` がそれらを `VK_0x..` と書き、`parse_chord` はその形を受けない。
 //!
 //! 入口は 2 つ——config の手書き値（`[resident] hotkey`、起動時と設定変更時に
 //! [`parse_global_hotkey`]）と、設定パネルの hotkey コントロール（`msctls_hotkey32`、
@@ -17,7 +20,7 @@
 //! 設定パネルで入れられない値が config にだけ書ける非対称になる。
 
 use crate::presentation::keyboard::binding::Chord;
-use crate::presentation::keyboard::binding::parse::{is_reserved, parse_chord};
+use crate::presentation::keyboard::binding::parse::{format_chord, is_reserved, parse_chord};
 use windows::Win32::UI::Controls::{HOTKEYF_ALT, HOTKEYF_CONTROL, HOTKEYF_SHIFT};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT,
@@ -26,9 +29,11 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 /// グローバルホットキーとして受け付けられない理由。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HotkeyRejection {
-    /// chord 文字列を解釈できない（[`parse_chord`] の説明メッセージ）。
+    /// chord 文字列を解釈できない（[`parse_chord`] の説明メッセージ）。hotkey コントロール
+    /// 由来の chord では「config に書ける名前を持たないキー」（テンキー・OEM 記号等）。
     Unparsable(String),
-    /// 修飾キーが 1 つも無い。OS 全体からその素のキーを奪うことになる。
+    /// `Ctrl` も `Alt` も無い。OS 全体からその素のキー（`Shift` だけなら大文字や記号）を
+    /// 奪うことになる。
     NoModifier,
     /// `[keybindings]` でも予約されている chord（`Ctrl`+英字＝インクリメンタルサーチ、
     /// `Alt+F4` / `Alt+Space` など）。
@@ -41,11 +46,16 @@ pub enum HotkeyRejection {
 /// 持たない**——`Ctrl`+英字の予約帯（#1379 原則 2）が `[keybindings]` 側で広がったり
 /// 狭まったりしたとき、こちらだけ古い集合を見続けないため。
 pub fn validate_global_hotkey(chord: Chord) -> Result<(), HotkeyRejection> {
-    if !(chord.ctrl || chord.alt || chord.shift) {
+    if !(chord.ctrl || chord.alt) {
         return Err(HotkeyRejection::NoModifier);
     }
     if is_reserved(chord) {
         return Err(HotkeyRejection::Reserved);
+    }
+    // config を往復できるか。`[keybindings]` のキー名表に無い仮想キーは `VK_0x..` と書かれ、
+    // 次の起動で `Unparsable` になる（設定パネルで通したのに効かない）。
+    if let Err(reason) = parse_chord(&format_chord(chord)) {
+        return Err(HotkeyRejection::Unparsable(reason));
     }
     Ok(())
 }
@@ -115,14 +125,39 @@ mod tests {
     use windows::Win32::UI::Controls::HOTKEYF_EXT;
     use windows::Win32::UI::Input::KeyboardAndMouse::{VK_F12, VK_HOME, VK_RETURN};
 
-    /// 修飾なしのキーは OS 全体から素のキーを奪うので登録しない。
+    /// 修飾なし・`Shift` だけのキーは OS 全体から素のキー（大文字・記号）を奪うので登録しない
+    /// （設定パネルの `HKCOMB_NONE | HKCOMB_S` と同じ 2 形）。
     #[test]
-    fn a_global_hotkey_needs_a_modifier() {
-        assert_eq!(parse_global_hotkey("F12"), Err(HotkeyRejection::NoModifier));
-        assert_eq!(
-            parse_global_hotkey("Home"),
-            Err(HotkeyRejection::NoModifier)
-        );
+    fn a_global_hotkey_needs_ctrl_or_alt() {
+        for text in ["F12", "Home", "Shift+F12", "Shift+A", "Shift+1"] {
+            assert_eq!(
+                parse_global_hotkey(text),
+                Err(HotkeyRejection::NoModifier),
+                "{text}"
+            );
+        }
+    }
+
+    /// config に書けない名前のキー（テンキー・OEM 記号）は、hotkey コントロールが受けても
+    /// 登録しない——書いても次の起動で読めない。
+    #[test]
+    fn keys_without_a_config_name_are_rejected() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{VK_NUMPAD0, VK_OEM_PLUS};
+        for vk in [VK_NUMPAD0.0, VK_OEM_PLUS.0] {
+            let chord = Chord {
+                key: vk,
+                ctrl: true,
+                alt: true,
+                shift: false,
+            };
+            assert!(
+                matches!(
+                    validate_global_hotkey(chord),
+                    Err(HotkeyRejection::Unparsable(_))
+                ),
+                "vk={vk:#x}"
+            );
+        }
     }
 
     /// 予約の集合は `[keybindings]` の `is_reserved` と同一で、独自に持たない。

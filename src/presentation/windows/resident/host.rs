@@ -52,7 +52,11 @@ struct HostState {
     shared: Arc<SharedServices>,
     /// `TaskbarCreated`（エクスプローラー再起動）の登録済みメッセージ番号。
     taskbar_created: u32,
+    /// アイコンがシェルに出ているか。`TaskbarCreated`（エクスプローラー再起動）でシェル側が
+    /// 消えるので、`tray_wanted` と別に持つ。
     tray_added: bool,
+    /// `apply` がアイコンを望んでいるか。出せなかった／消えたときの出し直しの基準。
+    tray_wanted: bool,
     hotkey_registered: bool,
 }
 
@@ -88,8 +92,10 @@ pub(super) fn create(shared: Arc<SharedServices>) {
             shared,
             taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
             tray_added: false,
+            tray_wanted: false,
             hotkey_registered: false,
         });
+        let state_ptr = Box::into_raw(state);
         match CreateWindowExW(
             WS_EX_TOOLWINDOW,
             CLASS_NAME,
@@ -102,10 +108,15 @@ pub(super) fn create(shared: Arc<SharedServices>) {
             None,
             None,
             Some(instance.into()),
-            Some(Box::into_raw(state) as *mut _),
+            Some(state_ptr as *mut _),
         ) {
             Ok(hwnd) => HOST_HWND.store(hwnd.0 as isize, Ordering::Relaxed),
-            Err(e) => log::error!("resident host window could not be created: {e:?}"),
+            Err(e) => {
+                log::error!("resident host window could not be created: {e:?}");
+                // 失敗した窓は `WM_DESTROY` を通らないので、`Box` はここで落とす（`WM_NCCREATE`
+                // まで届いていても `GWLP_USERDATA` の写しは壊れた窓ごと消える）。
+                drop(Box::from_raw(state_ptr));
+            }
         }
     }
 }
@@ -141,6 +152,7 @@ pub(super) fn add_tray_icon() -> bool {
     let Some(state) = (unsafe { state_of(hwnd) }) else {
         return false;
     };
+    state.tray_wanted = true;
     if state.tray_added {
         return true;
     }
@@ -173,7 +185,14 @@ fn add_icon_to_shell(hwnd: HWND) -> bool {
             return false;
         }
         // バージョン 4: callback の `lParam` 下位語がイベント、`wParam` がカーソル座標。
-        let _ = Shell_NotifyIconW(NIM_SETVERSION, &data);
+        // 失敗すると callback は旧形式（`lParam` がマウスメッセージ）になり、`NIN_SELECT` /
+        // `WM_CONTEXTMENU` の分岐が一切当たらない＝クリックしても戻せないアイコンになる。
+        // 出ていないのと同じ扱いにして消す。
+        if !Shell_NotifyIconW(NIM_SETVERSION, &data).as_bool() {
+            log::warn!("Shell_NotifyIconW(NIM_SETVERSION) failed; removing the icon");
+            let _ = Shell_NotifyIconW(NIM_DELETE, &data);
+            return false;
+        }
     }
     true
 }
@@ -186,6 +205,7 @@ pub(super) fn remove_tray_icon() {
     let Some(state) = (unsafe { state_of(hwnd) }) else {
         return;
     };
+    state.tray_wanted = false;
     if !state.tray_added {
         return;
     }
@@ -301,12 +321,16 @@ unsafe extern "system" fn wnd_proc(
             _ => {
                 if let Some(state) = state_of(hwnd)
                     && msg == state.taskbar_created
-                    && state.tray_added
+                    && state.tray_wanted
                 {
-                    // エクスプローラーが再起動した。シェル側のアイコンは消えているので出し直す。
-                    if !add_icon_to_shell(hwnd) {
+                    // エクスプローラーが（再）起動した。シェル側のアイコンは消えているので
+                    // 出し直す。基準は「出ていたか」でなく「望まれているか」——サインイン直後に
+                    // `NIM_ADD` が失敗した状態（タスクバーがまだ無い）もここで回復する。
+                    state.tray_added = add_icon_to_shell(hwnd);
+                    if !state.tray_added {
                         log::warn!("tray icon could not be restored after TaskbarCreated");
                     }
+                    super::note_tray_icon_shown(state.tray_added);
                     return LRESULT(0);
                 }
                 DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -331,6 +355,11 @@ fn build_menu_model(state: &HostState) -> TrayMenuModel {
 }
 
 /// 右クリックメニューを出して、選ばれた操作を実行する。
+///
+/// 主窓のポップアップは `menu_builder.rs` / `popup_host` の合流点を通る（借用の区間割りと
+/// #853 の自前描画のため）が、ホスト窓は `WindowState` を持たないのでそこへは乗れず、素の
+/// `TrackPopupMenuEx` を使う。テーマ（自前描画）は当たらず、`tests/popup_state_borrow_test.rs`
+/// が言う「`TrackPopupMenu` を通る唯一の入口」の外にある 1 か所。
 ///
 /// `SetForegroundWindow(ホスト)` を先に呼ぶのは Win32 の定石——呼ばないとメニューの外を
 /// クリックしても閉じない。閉じた後の `WM_NULL` は、その定石の後半（メニューが 2 度目に
@@ -370,7 +399,7 @@ fn build_hmenu(entries: &[TrayMenuEntry]) -> Option<HMENU> {
         for entry in entries {
             match entry {
                 TrayMenuEntry::Item { id, label } => {
-                    let text: Vec<u16> = label.encode_utf16().chain(std::iter::once(0)).collect();
+                    let text = menu_text(label);
                     let _ = AppendMenuW(menu, MF_STRING, *id as usize, PCWSTR(text.as_ptr()));
                 }
                 TrayMenuEntry::Separator => {
@@ -380,7 +409,7 @@ fn build_hmenu(entries: &[TrayMenuEntry]) -> Option<HMENU> {
                     let Some(sub) = build_hmenu(items) else {
                         continue;
                     };
-                    let text: Vec<u16> = label.encode_utf16().chain(std::iter::once(0)).collect();
+                    let text = menu_text(label);
                     let _ = AppendMenuW(
                         menu,
                         MF_POPUP | MF_STRING,
@@ -392,6 +421,16 @@ fn build_hmenu(entries: &[TrayMenuEntry]) -> Option<HMENU> {
         }
         Some(menu)
     }
+}
+
+/// メニュー項目の表示文字列。`&` はアクセラレータの接頭辞として食われるので `&&` に逃がす
+/// （場所の項目は利用者のフォルダー名。`menu_builder.rs` の `numbered_label` と同じ扱い）。
+fn menu_text(label: &str) -> Vec<u16> {
+    label
+        .replace('&', "&&")
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect()
 }
 
 /// 選ばれた操作を実行する。窓の側の仕事は `AppMessage` の投函で渡す（ここは主窓の

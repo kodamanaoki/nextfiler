@@ -668,6 +668,12 @@ pub unsafe fn handle(
                     on_config_load_failed(state, failure, backup_dir);
                 }
             }
+            AppMessage::ResidentApplyFailed(failures) => {
+                if !state_ptr.is_null() {
+                    let state = unsafe { &mut *state_ptr };
+                    on_resident_apply_failures(state, failures);
+                }
+            }
 
             // --- 単発 ---
             // ジョブ一覧（#2019）。**モードレスの窓**なので `ShowModalDialog` の系列には
@@ -1498,7 +1504,7 @@ pub unsafe fn handle(
                 }
                 ApplyFailure::TrayIconFailed => {
                     log::warn!("[resident] tray icon could not be added");
-                    continue;
+                    crate::fl!("toast-tray-icon-failed")
                 }
             };
             let Some(toast) = &mut state.ui.toast_manager else {

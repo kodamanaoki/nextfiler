@@ -546,8 +546,8 @@ impl AppConfig {
     }
 
     /// 前面化するグローバルホットキーの chord 文字列（#1441）。未設定・空文字列は
-    /// `None`（登録しない）。文字列の解釈と検証は
-    /// [`global_hotkey`](crate::presentation::keyboard::global_hotkey) が行う。
+    /// `None`（登録しない）。文字列の解釈と検証は上位層（キー束縛と同じパーサ）が行い、
+    /// ここは書かれた文字列を持つだけ。
     pub fn global_hotkey(&self) -> Option<&str> {
         self.resident
             .as_ref()
@@ -1596,8 +1596,8 @@ pub struct ResidentConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tray: Option<bool>,
     /// 前面化するグローバルホットキーの chord 文字列（`[keybindings]` と同じ書式、
-    /// `Ctrl`/`Alt`/`Shift` + キー名）。未設定・空文字列なら登録しない。解釈と検証は
-    /// [`crate::presentation::keyboard::global_hotkey`] が行う。
+    /// `Ctrl` / `Alt`（＋`Shift`）+ キー名）。未設定・空文字列なら登録しない。解釈と検証は
+    /// 上位層が行い、ここは文字列を持つだけ。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hotkey: Option<String>,
 }

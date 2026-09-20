@@ -1449,9 +1449,10 @@ settings-startup-browse = 参照...
 settings-startup-register-check = Windows へのサインイン時に NextFiler を起動する
 settings-startup-tray-check = 閉じる・最小化でタスクトレイに格納する（トレイアイコンを表示）
 settings-startup-hotkey-label = 前面化するグローバルホットキー
-settings-startup-hotkey-note = Ctrl / Alt / Shift のいずれかと組み合わせます。Backspace で解除します。Ctrl+英字はインクリメンタルサーチのため使えません。
-settings-startup-hotkey-invalid-modifier = 修飾キー（Ctrl / Alt / Shift）が必要です。このままでは登録されません。
+settings-startup-hotkey-note = Ctrl または Alt と組み合わせます（Shift だけでは登録できません）。Backspace で解除します。Ctrl+英字はインクリメンタルサーチのため使えません。
+settings-startup-hotkey-invalid-modifier = Ctrl または Alt が必要です（Shift だけでは他のアプリの文字入力を奪います）。このままでは登録されません。
 settings-startup-hotkey-invalid-reserved = この組み合わせは予約されています（Ctrl+英字・Alt+F4 など）。このままでは登録されません。
+settings-startup-hotkey-invalid-key = このキーは設定に書けません（テンキー・記号キーなど）。このままでは登録されません。
 settings-startup-register-failed = スタートアップの登録を変更できませんでした: {$message}
 
 dialog-settings-category-file-operations = ファイル操作
@@ -1787,6 +1788,7 @@ tray-menu-exit = 終了
 # トーストは幅固定・単一行なので短く。理由の詳細は warn ログに残る。
 toast-hotkey-register-failed = ホットキー {$chord} を登録できません（他のアプリが使用中）
 toast-hotkey-invalid = 設定のホットキー「{$value}」は使えません
+toast-tray-icon-failed = トレイアイコンを表示できません（トレイへの格納は無効のまま）
 
 # スクリーンリーダーが読み上げるアクセシブル名（#802）。いずれも画面には描かれず、支援技術が
 # 「今どのコントロールにフォーカスがあるか」を言うためだけに存在する。自前描画のバー・ビューは

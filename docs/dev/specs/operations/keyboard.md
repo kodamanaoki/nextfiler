@@ -405,10 +405,11 @@ FD / あふ系のマーク操作体系を芯として残す判断（#1379）に�
 > **注記（グローバルホットキー、#1441）**: `[resident] hotkey` は `RegisterHotKey` で OS に
 > 登録するため、アプリのどの窓より手前で奪われます——同じ chord を `[keybindings]` に書いて
 > いてもそちらは影に入ります。受け付ける集合は `[keybindings]` と同じパーサと予約述語
-> （`Ctrl`+英字・`Alt+F4`・`Alt+Space` 等は不可）に加えて修飾キーが 1 つ以上必須で、既定値は
-> ありません（原則 1）。上の表 1 のファンクション段や名前付きキーに修飾を足した chord（例
-> `Ctrl+Shift+F9`）を勧めます。実装は
-> `src/presentation/keyboard/global_hotkey.rs`。
+> （`Ctrl`+英字・`Alt+F4`・`Alt+Space` 等は不可）に加えて `Ctrl` か `Alt` を含むことが必須で
+> （`Shift` だけでは OS 全体から大文字・記号の入力を奪う）、既定値はありません（原則 1）。
+> 上の表 1 のファンクション段や名前付きキーに `Ctrl` / `Alt` を足した chord（例 `Ctrl+Shift+F9`）
+> を勧めます。`[keybindings]` のキー名表に無いキー（テンキー・OEM 記号）は config に書けない
+> ので通りません。実装は `src/presentation/keyboard/global_hotkey.rs`。
 
 **新しく既定キーを増やすときは、`Shift` 段・ファンクション段が第一候補です**（#1494 の
 `Shift+F4` 方式）。単押しの英字は 4 個しか残っていません。

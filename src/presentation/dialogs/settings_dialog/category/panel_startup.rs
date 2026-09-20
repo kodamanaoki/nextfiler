@@ -9,8 +9,9 @@
 //! レジストリを直接読み書き）、トレイ格納（`[resident] tray`）、前面化のグローバルホットキー
 //! （`[resident] hotkey`、hotkey コントロールと
 //! [`validate_global_hotkey`](crate::presentation::keyboard::global_hotkey::validate_global_hotkey)
-//! 越し）。スタートアップ登録だけは config に値を持たず、開いたときの登録状態と違うときだけ
-//! 書き戻す（毎回書くとレジストリを不要に触る）。
+//! 越し）。スタートアップ登録だけは config に値を持たない。OK で**チェック済みなら毎回**
+//! 今の exe のパスで書き直し（値の有無しか見ていないので、exe を移した後の古いパスを
+//! そのまま残さない）、チェックを外したときだけ値を消す。
 
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Foundation::{LPARAM, WPARAM};
@@ -126,8 +127,7 @@ pub struct StartupPanel {
     hotkey: HWND,
     hotkey_status: HWND,
     registrar: Box<dyn StartupRegistrar>,
-    /// 開いたときの登録状態。OK でこれと違うときだけレジストリへ書く
-    /// （毎回書くと未変更でもレジストリを触る）。
+    /// 開いたときの登録状態。「外した」（登録済み → 未チェック）の判定に使う。
     registered_at_open: bool,
 }
 
@@ -423,8 +423,12 @@ fn hotkey_status_text(word: u16) -> String {
             Err(HotkeyRejection::NoModifier) => {
                 crate::fl!("settings-startup-hotkey-invalid-modifier")
             }
-            Err(HotkeyRejection::Reserved) | Err(HotkeyRejection::Unparsable(_)) => {
+            Err(HotkeyRejection::Reserved) => {
                 crate::fl!("settings-startup-hotkey-invalid-reserved")
+            }
+            // hotkey コントロールは config に書けないキー（テンキー・OEM 記号）も受ける。
+            Err(HotkeyRejection::Unparsable(_)) => {
+                crate::fl!("settings-startup-hotkey-invalid-key")
             }
         },
     }
@@ -464,12 +468,14 @@ impl SettingsPanel for StartupPanel {
             .filter(|&chord| validate_global_hotkey(chord).is_ok())
             .map(format_chord);
 
-        // スタートアップ登録は**変わったときだけ**レジストリへ書く（未変更でも毎回書くと
-        // 無用にレジストリを触る）。
+        // スタートアップ登録。**チェック済みなら毎回**今の exe のパスで書き直す——
+        // `is_registered` は値の有無しか見ないので、exe を移した（ポータブル運用・ビルドの
+        // 置き場所の変更）後の古いパスは書き直さない限り残り、サインイン時に何も起きない
+        // のにパネルは「登録済み」を示し続ける。書き込みは HKCU の自アプリ値 1 個で安価。
+        // 外したときは、開いたときに登録されていた場合だけ消す（元から無ければ触らない）。
         let checked = Self::is_checked(self.register_check);
-        if checked != self.registered_at_open
-            && let Err(e) = self.registrar.set_registered(checked)
-        {
+        let write = checked || self.registered_at_open;
+        if write && let Err(e) = self.registrar.set_registered(checked) {
             log::error!("スタートアップ登録の変更に失敗しました: {e}");
             DialogHelper::show_error_message(
                 self.container,
@@ -1144,9 +1150,10 @@ mod tests {
         );
     }
 
-    /// スタートアップ登録の変更は、開いたときの状態と違うときだけレジストラを呼ぶ。
+    /// スタートアップ登録は、チェック済みなら毎回書き直し（exe の移動に追随）、外したときは
+    /// 開いたときに登録されていた場合だけ消す。元から無くて外れたままなら触らない。
     #[test]
-    fn toggling_startup_registration_calls_the_registrar_only_on_change() {
+    fn writing_back_rewrites_the_run_value_while_checked_and_removes_it_when_unchecked() {
         let host = PanelHost::visible();
         let registrar = RecordingRegistrar::new(false);
         let panel = create_with(
@@ -1174,8 +1181,11 @@ mod tests {
         }
         panel.write_to_config(&mut config);
         assert_eq!(*registrar.calls.borrow(), vec![true]);
+        // もう一度 OK → チェック済みなので**また**書く（古いパスを残さない）。
+        panel.write_to_config(&mut config);
+        assert_eq!(*registrar.calls.borrow(), vec![true, true]);
 
-        // 登録済みで開いてチェックを外さず書く → 呼ばれない。
+        // 登録済みで開いてチェックを外さず書く → 今のパスで書き直す。外して書く → 消す。
         let host2 = PanelHost::visible();
         let registrar2 = RecordingRegistrar::new(true);
         let panel2 = create_with(
@@ -1188,7 +1198,18 @@ mod tests {
         .expect("起動パネルを作れない");
         let mut config2 = Config::default();
         panel2.write_to_config(&mut config2);
-        assert!(registrar2.calls.borrow().is_empty());
+        assert_eq!(*registrar2.calls.borrow(), vec![true]);
+        unsafe {
+            SendMessageW(
+                host2.control(ID_STARTUP_REGISTER_CHECK),
+                BM_SETCHECK,
+                Some(WPARAM(BST_UNCHECKED)),
+                Some(LPARAM(0)),
+            );
+        }
+        panel2.write_to_config(&mut config2);
+        assert_eq!(*registrar2.calls.borrow(), vec![true, false]);
+        assert!(!registrar2.is_registered());
     }
 
     /// `hotkey_status_text` は純粋関数として、語だけから文言を決める。
@@ -1230,6 +1251,18 @@ mod tests {
         assert_eq!(
             hotkey_status_text(to_hotkey_control(ctrl_alt_f12)),
             crate::fl!("settings-startup-hotkey-note")
+        );
+
+        // hotkey コントロールが受けても config に書けないキー（テンキー）。
+        let ctrl_alt_numpad0 = Chord {
+            key: windows::Win32::UI::Input::KeyboardAndMouse::VK_NUMPAD0.0,
+            ctrl: true,
+            shift: false,
+            alt: true,
+        };
+        assert_eq!(
+            hotkey_status_text(to_hotkey_control(ctrl_alt_numpad0)),
+            crate::fl!("settings-startup-hotkey-invalid-key")
         );
     }
 }

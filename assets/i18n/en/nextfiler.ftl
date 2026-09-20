@@ -1459,9 +1459,10 @@ settings-startup-browse = Browse...
 settings-startup-register-check = Start NextFiler when I sign in to Windows
 settings-startup-tray-check = Close and minimize to the taskbar tray (shows a tray icon)
 settings-startup-hotkey-label = Global hotkey to bring NextFiler to the front
-settings-startup-hotkey-note = Combine with Ctrl, Alt or Shift. Press Backspace to clear. Ctrl+letter is reserved for incremental search.
-settings-startup-hotkey-invalid-modifier = A modifier (Ctrl, Alt or Shift) is required. This will not be registered.
+settings-startup-hotkey-note = Combine with Ctrl or Alt (Shift alone cannot be registered). Press Backspace to clear. Ctrl+letter is reserved for incremental search.
+settings-startup-hotkey-invalid-modifier = Ctrl or Alt is required (Shift alone would steal typing from other apps). This will not be registered.
 settings-startup-hotkey-invalid-reserved = This combination is reserved (Ctrl+letter, Alt+F4, ...). This will not be registered.
+settings-startup-hotkey-invalid-key = This key cannot be written to the settings (numpad, symbol keys, ...). This will not be registered.
 settings-startup-register-failed = Could not change the startup registration: {$message}
 
 dialog-settings-category-file-operations = File operations
@@ -1798,6 +1799,7 @@ tray-menu-exit = Exit
 # Keep toasts short (fixed width, single line). Details stay in the warn log.
 toast-hotkey-register-failed = Cannot register hotkey {$chord} (in use by another app)
 toast-hotkey-invalid = Hotkey "{$value}" in settings cannot be used
+toast-tray-icon-failed = Tray icon could not be shown (minimize-to-tray stays off)
 
 # Accessible names read by screen readers (#802). None of these are ever drawn on screen; they
 # exist only so assistive technology can say which control has focus. The custom-drawn bars and

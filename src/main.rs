@@ -513,10 +513,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // 常駐運用（#1441）の設定を OS へ反映する。ホスト窓は上で建ててあるので、トレイアイコンと
-    // ホットキーの登録はここで済む。失敗はまだトーストの宛先が回っていないので warn ログ
-    // （設定ダイアログからの変更は `on_settings_changed` がトーストにする）。
-    for failure in nextfiler::presentation::windows::resident::apply(&config) {
-        log::warn!("[resident] startup apply failed: {failure:?}");
+    // ホットキーの登録はここで済む。失敗（他アプリが同じホットキーを握っている・config の
+    // 手書き値が検証を通らない）は `ConfigLoadFailed` と同じくループ開始前に積んでトーストに
+    // する——ログだけでは「書いたのに効かない」が毎回の起動で黙って続く。
+    let resident_failures = nextfiler::presentation::windows::resident::apply(&config);
+    if !resident_failures.is_empty() {
+        for failure in &resident_failures {
+            log::warn!("[resident] startup apply failed: {failure:?}");
+        }
+        post_app_message(
+            window.handle,
+            AppMessage::ResidentApplyFailed(resident_failures),
+        );
     }
 
     // 第 1 インスタンス自身の起動引数を適用する。メッセージループ開始後に処理されるよう

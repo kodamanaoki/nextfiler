@@ -44,7 +44,9 @@ use crate::presentation::keyboard::binding::Chord;
 use crate::presentation::keyboard::global_hotkey::{HotkeyRejection, parse_global_hotkey};
 use crate::presentation::windows::shared_services::SharedServices;
 
-/// `[resident] tray` の実行時の写し。`lifecycle.rs` が `WM_CLOSE` / `SC_MINIMIZE` のたびに読む。
+/// 「トレイアイコンが**実際に出ている**」。`lifecycle.rs` が `WM_CLOSE` / `SC_MINIMIZE` のたびに
+/// 読む。config の `tray = true` ではなくアイコンの実在に結ぶ——サインイン直後など
+/// `Shell_NotifyIconW(NIM_ADD)` が失敗した状態で隠すと、戻す手段の無い窓を作る。
 static TRAY_ENABLED: AtomicBool = AtomicBool::new(false);
 /// [`quit_all`] が立てる。立った後の `WM_CLOSE` は格納せず壊す。
 static QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
@@ -151,20 +153,25 @@ pub fn apply(config: &AppConfig) -> Vec<ApplyFailure> {
         },
     };
 
-    TRAY_ENABLED.store(want_tray, Ordering::Relaxed);
-
     let before = *applied();
     let mut after = before;
-    if before.tray != want_tray {
-        if want_tray {
+    // 「望み」と「出ている」の差分で動く。前回出せなかった（`after.tray` が false のまま）なら
+    // 次の `apply` で出し直す。エクスプローラー再起動後の出し直しは host（`TaskbarCreated`）が
+    // 行い、結果を [`note_tray_icon_shown`] で返す。
+    if want_tray {
+        if !before.tray {
             if host::add_tray_icon() {
                 after.tray = true;
             } else {
                 failures.push(ApplyFailure::TrayIconFailed);
             }
-        } else {
-            host::remove_tray_icon();
-            after.tray = false;
+        }
+    } else {
+        // 出ていなくても「望み」は下ろす（出せずに終わった後で off にしたとき、
+        // `TaskbarCreated` が望みだけを見て出し直さないように）。
+        host::remove_tray_icon();
+        after.tray = false;
+        if before.tray {
             show_hidden_windows();
         }
     }
@@ -177,17 +184,29 @@ pub fn apply(config: &AppConfig) -> Vec<ApplyFailure> {
             if host::register_hotkey(chord) {
                 after.hotkey = Some(chord);
             } else {
+                // `after.hotkey` は `None` のまま——他のアプリが離せば次の `apply`
+                // （設定変更のたび）で通る。意図した再試行。
                 failures.push(ApplyFailure::HotkeyRegisterFailed {
                     chord: crate::presentation::keyboard::binding::parse::format_chord(chord),
                 });
             }
         }
     }
+    // 隠してよいのはアイコンが出ているときだけ。
+    TRAY_ENABLED.store(after.tray, Ordering::Relaxed);
     *applied() = after;
     failures
 }
 
-/// `[resident] tray` が有効か（格納が効いているか）。
+/// host が `TaskbarCreated` でアイコンを出し直せた（あるいは出せなくなった）ことを反映する。
+/// 「隠してよいか」はアイコンの実在に結んであるので、ここを通さないと再起動後の × が
+/// 壊す側（あるいは戻せない側）へ倒れたままになる。
+pub(crate) fn note_tray_icon_shown(shown: bool) {
+    TRAY_ENABLED.store(shown, Ordering::Relaxed);
+    applied().tray = shown;
+}
+
+/// トレイアイコンが出ているか（＝格納が効いているか）。
 pub fn tray_enabled() -> bool {
     TRAY_ENABLED.load(Ordering::Relaxed)
 }

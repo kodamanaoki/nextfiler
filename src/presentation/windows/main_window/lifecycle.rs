@@ -409,6 +409,16 @@ pub unsafe fn handle(
             use windows::Win32::UI::WindowsAndMessaging::{DestroyWindow, SW_HIDE, ShowWindow};
             match CloseDisposition::current() {
                 CloseDisposition::Hide => {
+                    // 利用者にとっては「閉じた」瞬間なので、壊す経路（`WM_DESTROY`）と同じく
+                    // ここで config を保存する。格納したままシャットダウンされると
+                    // `WM_DESTROY` は来ない（`WM_ENDSESSION` は保存しない）ので、隠すだけだと
+                    // ×を押した状態が何も残らない。
+                    if !state_ptr.is_null() {
+                        let state = unsafe { &mut *state_ptr };
+                        if state.services.config_repository.is_some() {
+                            LayoutController::save_config(state, Some(hwnd));
+                        }
+                    }
                     let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
                 }
                 CloseDisposition::Destroy => {
