@@ -103,7 +103,7 @@ Application
 NAS の瞬断は再開されない。lzh も #2149 までは同じ例外に数えていたが、`delharc::parse_file` は
 `File::open` → `LhaDecodeReader::new(Read)` の便利関数にすぎず、`LhaDecodeReader::new` 自体は
 任意の `Read` を受け取る（`Seek` は要らない）ので、`open_lzh_with` で `ArchiveSource` に載せて
-tar と同じ形にした。**新しい形式で「パスから開く便利関数しか無い」と見えたら、その中身が
+tar と同じ形にした（開くのは `new` と同じ読み方の `begin_new`。#2161 の項）。**新しい形式で「パスから開く便利関数しか無い」と見えたら、その中身が
 `Read` を受け取るコンストラクタの薄い包みでないかを先に読むこと。** rar は
 libunrar が OS のエラーコードを `ERAR_EOPEN` / `ERAR_EREAD` に畳んで捨てるため、
 `RarArchiveProvider::classify` が `UnrarError::code` でファイル側（`EOpen` / `EClose` /
@@ -573,13 +573,28 @@ enum を持つ（#866）。目的が違うため統合していない——閲�
   文字を含む名前でパスが誤分割される。
   展開・作成は非対応（`ArchiveFormat` に無い）なので、指定が効くのは一覧の表示だけ。
 - **読み口は `ArchiveSource`（#2149）**: `delharc::parse_file` ではなく `open_lzh_with` が
-  `LhaDecodeReader::new(source)` で開く。失敗は読み口の記録を先に見て分類する（`lzh_failure_or_io`、
+  `LhaDecodeReader::default()` + `begin_new(source)` で開く（`new` と同じ `LhaHeader::read` +
+  復号器の構築。`new` でない理由は次の項）。失敗は読み口の記録を先に見て分類する（`lzh_failure_or_io`、
   `tar_failure_or_io` と同じ `failure_or_io` への委譲）。**`LhaError::Io` の variant では振り分けない**
   ——`delharc` は書庫が途中で切れていると EOF を自前で `LhaError::Io(UnexpectedEof)` に合成する
   （`stub_io::read_exact` / `bitstream`）ので、読み口の記録が無い `Io` は書庫側（`ArchiveError`）。
   本文読み（`read_prefix`）も `std::io::Read for LhaDecodeReader` が `LhaError` を `io::Error` に畳んで
   返すため、`AppError::Io` を記録の有無で `ArchiveError` に直す（`lzh_read_failure_or_io`）。
   lzh でないファイル・途中で切れた書庫は `ArchiveError`、開けない書庫は `raw_os_error` 付きの `Io`。
+- **空の書庫は「エントリ 0 件」として開く（#2161）**: 終端バイト `0x00` だけの lzh は実在する
+  ——LHA for UNIX の `lha a`（`lhadd.c` の `cmd_add`）は入力を 1 件も読めなくても
+  `write_archive_tail`（`putc(0x00)`）を書いて書庫を作る（`cmd_delete` は `new_archive_size <= 1`
+  を「空」として書庫ごと消すので、0 バイトも 1 バイトも同じ「空」）。`LhaHeader::read` は先頭
+  バイトが `0x00` でも EOF でも `Ok(None)` を返し、`LhaDecodeReader::new` はそれを
+  `HeaderParse("a header is missing")` にするが、同じ読み方の `begin_new` は `Ok(false)` を返す。
+  `open_lzh_with` はこの `bool` を `OpenedLzh::has_header` に持ち、走査ループ（`entries_in` /
+  `read_entry_in`）は `while has_header` で一度も回らず、`end_of_walk`（取り消しの検査）だけを
+  通って `list_entries` が `Ok(vec![])`、`exists(子)` が `Ok(false)`、`read_entry` が
+  「見つからない」（zip の空書庫と同じ）。**エラー文字列の照合で判定しない**——`Ok(false)` の意味は
+  公開 API の仕様だが、メッセージの文面は版で変わりうる。**0 バイトの lzh も空の書庫**（`end_of_walk`
+  が終端バイト無しの EOF を正常終端として受け入れているのと同じ読み方。分けるなら読み口の累計
+  `consumed` が 0 か 1 かで分けられるが、分ける根拠が無い）。先頭が `0x00` 以外のゴミは従来どおり
+  `ArchiveError`（`a_non_lzh_file_is_an_archive_error`）。
 - **エントリ境界でキャンセルを見る**: `next_file` は前のエントリの本文を読み飛ばしてから次の
   ヘッダーを読む逐次形式なので、tar と同じく走査ループ（`entries_in` / `read_entry_in`）の各エントリ
   先頭で `check_cancellation` を呼び、**ループを抜けた後**は `end_of_walk`（内部で
