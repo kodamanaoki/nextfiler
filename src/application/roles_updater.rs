@@ -156,8 +156,9 @@ struct ViewState {
     paused: bool,
     /// サムネイル投入ゲート（#534）。既定 OFF。ON のビューだけ可視範囲へ `Thumbnail` を投入する。
     thumbnails_enabled: bool,
-    /// クラウド同期状態の投入ゲート（#1105）。既定 OFF。「状態」列が可視のビューだけ ON になる。
-    sync_status_enabled: bool,
+    /// 可視列が要求する解決ロール種別の集合（#1105 / #1373）。既定は空。列が出ていないビューで
+    /// 1 アイテムごとの I/O を走らせないためのゲート。
+    column_roles: Vec<RoleKind>,
     /// 投入済みで未完了のジョブ。キーは (index, kind)。
     in_flight: HashMap<(usize, RoleKind), JobId>,
     /// 解決済みのキー。`set_items` 後は空、`mark_resolved` で追加される。
@@ -170,16 +171,21 @@ impl ViewState {
             .padded(DEFAULT_VIEWPORT_BUFFER, self.items.len())
     }
 
-    /// このビューへ投入すべきロール種別。`Icon` は常時、`Thumbnail`（#534）と `SyncStatus`
-    /// （#1105）はそれぞれのゲートが ON のビューのみ。ゲートは独立なので 4 通りの組み合わせを
-    /// 静的スライスで返す（投入経路は 1 アイテムごとに通るため確保を挟まない）。
-    fn active_kinds(&self) -> &'static [RoleKind] {
-        match (self.thumbnails_enabled, self.sync_status_enabled) {
-            (true, true) => ALL_ROLE_KINDS,
-            (true, false) => &[RoleKind::Icon, RoleKind::Thumbnail],
-            (false, true) => &[RoleKind::Icon, RoleKind::SyncStatus],
-            (false, false) => &[RoleKind::Icon],
+    /// このビューへ投入すべきロール種別。`Icon` は常時、`Thumbnail`（#534）はそのゲートが ON の
+    /// ビューのみ、加えて `column_roles`（#1105 / #1373、可視列が要求するロール）の各要素。
+    /// 重複は入れない（`column_roles` に `Icon`/`Thumbnail` が混ざっても二重投入しない）。
+    /// `update_viewport` 1 回につき 1 回しか呼ばれないため Vec 確保は問題ない。
+    fn active_kinds(&self) -> Vec<RoleKind> {
+        let mut kinds = vec![RoleKind::Icon];
+        if self.thumbnails_enabled {
+            kinds.push(RoleKind::Thumbnail);
         }
+        for &kind in &self.column_roles {
+            if !kinds.contains(&kind) {
+                kinds.push(kind);
+            }
+        }
+        kinds
     }
 }
 
@@ -293,14 +299,14 @@ impl ViewportRolesUpdater {
         entry.thumbnails_enabled = enabled;
     }
 
-    /// ビュー単位のクラウド同期状態の投入ゲートを設定する（#1105）。既定 OFF。「状態」列が可視の
-    /// ビューだけ ON にすると、以降の `update_viewport`/`resume` で可視範囲へ `SyncStatus` ロールも
-    /// 投入される。1 アイテムごとにシェルのプロパティストアを開くため、列が出ていないフォルダーで
-    /// 投入しないことが目的のゲート。OFF に戻しても既に投入/解決済みの状態はそのまま
+    /// 可視列（`ColumnDef.resolved_role`）が要求するロール種別の集合を置き換える（#1105 /
+    /// #1373）。列が出ていないビューで 1 アイテムごとの I/O を走らせないためのゲート。以降の
+    /// `update_viewport`/`resume` で可視範囲へ、渡したロールも投入されるようになる。OFF
+    /// （空集合）に戻しても、既に投入/解決済みの状態はそのまま
     /// （[`set_thumbnails_enabled`](Self::set_thumbnails_enabled) と同じ扱い）。
-    pub fn set_sync_status_enabled(&mut self, view_id: ViewId, enabled: bool) {
+    pub fn set_column_roles(&mut self, view_id: ViewId, roles: Vec<RoleKind>) {
         let entry = self.views.entry(view_id).or_default();
-        entry.sync_status_enabled = enabled;
+        entry.column_roles = roles;
     }
 
     /// 可視範囲を更新する。範囲外に出た in-flight ジョブを cancel し、
@@ -432,14 +438,14 @@ impl ViewportRolesUpdater {
         }
         // 範囲内で未解決かつ未投入のものを submitter へ
         let len = entry.items.len();
-        // Icon は常時、Thumbnail はゲート ON のビューのみ投入する（#534）。
+        // Icon は常時、Thumbnail はゲート ON のビューのみ、加えて column_roles の各要素を投入する。
         let kinds = entry.active_kinds();
         for i in padded.start..padded.end.min(len) {
             let item = &entry.items[i];
             // RoleItem.index と Vec のインデックスが食い違うケース（TV のように
             // 任意 index を使うビュー）に備え、入力 index を採用する。
             let key_index = item.index;
-            for &kind in kinds {
+            for &kind in &kinds {
                 let key = (key_index, kind);
                 if entry.resolved.contains(&key) || entry.in_flight.contains_key(&key) {
                     continue;
@@ -1168,7 +1174,7 @@ mod tests {
         let mut up = ViewportRolesUpdater::new();
         let view = ViewId(1);
         up.set_items(view, (0..50).map(make_item).collect(), empty_canceler());
-        up.set_sync_status_enabled(view, true);
+        up.set_column_roles(view, vec![RoleKind::SyncStatus]);
         let submitted = RefCell::new(Vec::<(usize, RoleKind)>::new());
         let mut counter: u64 = 1;
         up.update_viewport(
@@ -1203,7 +1209,7 @@ mod tests {
         let view = ViewId(1);
         up.set_items(view, (0..50).map(make_item).collect(), empty_canceler());
         up.set_thumbnails_enabled(view, true);
-        up.set_sync_status_enabled(view, true);
+        up.set_column_roles(view, vec![RoleKind::SyncStatus]);
         let mut counter: u64 = 1;
         let kinds_for = |up: &mut ViewportRolesUpdater, range: ViewportRange, counter: &mut u64| {
             let kinds = RefCell::new(Vec::<RoleKind>::new());
@@ -1233,7 +1239,7 @@ mod tests {
         assert!(sync_only.contains(&RoleKind::SyncStatus));
 
         // 状態列も切ると Icon だけに戻る。
-        up.set_sync_status_enabled(view, false);
+        up.set_column_roles(view, vec![]);
         let icon_only = kinds_for(&mut up, ViewportRange { start: 40, end: 42 }, &mut counter);
         assert!(!icon_only.is_empty());
         assert!(icon_only.iter().all(|&k| k == RoleKind::Icon));
@@ -1245,7 +1251,7 @@ mod tests {
         let mut up = ViewportRolesUpdater::new();
         let view = ViewId(1);
         up.set_items(view, (0..100).map(make_item).collect(), empty_canceler());
-        up.set_sync_status_enabled(view, true);
+        up.set_column_roles(view, vec![RoleKind::SyncStatus]);
         let mut counter: u64 = 1;
         let mut submit = |_: &RoleItem, _: RoleKind| {
             let id = JobId::from_raw(counter);
@@ -1277,7 +1283,7 @@ mod tests {
         let mut up = ViewportRolesUpdater::new();
         let view = ViewId(1);
         up.set_items(view, (0..5).map(make_item).collect(), empty_canceler());
-        up.set_sync_status_enabled(view, true);
+        up.set_column_roles(view, vec![RoleKind::SyncStatus]);
         let mut counter: u64 = 1;
         up.update_viewport(
             view,
@@ -1291,7 +1297,7 @@ mod tests {
         );
         assert!(up.is_in_flight(view, 2, RoleKind::SyncStatus));
         // ゲートを切ってから削除しても、SyncStatus の in-flight はキャンセルされる。
-        up.set_sync_status_enabled(view, false);
+        up.set_column_roles(view, vec![]);
         let canceled = RefCell::new(0usize);
         up.remove_role_item(view, 2, |_| *canceled.borrow_mut() += 1);
         assert!(!up.is_in_flight(view, 2, RoleKind::SyncStatus));
@@ -1299,6 +1305,43 @@ mod tests {
             *canceled.borrow(),
             2,
             "Icon と SyncStatus の両方がキャンセルされること"
+        );
+    }
+
+    /// `column_roles` に複数種を渡しても、それぞれ 1 回ずつ投入され、既定で常時投入される
+    /// `Icon` が二重に入らないこと（#1373）。
+    #[test]
+    fn column_roles_of_two_kinds_are_both_submitted_and_icon_is_not_duplicated() {
+        let mut up = ViewportRolesUpdater::new();
+        let view = ViewId(1);
+        up.set_items(view, (0..50).map(make_item).collect(), empty_canceler());
+        up.set_column_roles(view, vec![RoleKind::SyncStatus, RoleKind::Icon]);
+        let submitted = RefCell::new(Vec::<(usize, RoleKind)>::new());
+        let mut counter: u64 = 1;
+        up.update_viewport(
+            view,
+            ViewportRange { start: 0, end: 1 },
+            |item, kind| {
+                submitted.borrow_mut().push((item.index, kind));
+                let id = JobId::from_raw(counter);
+                counter += 1;
+                id
+            },
+            empty_canceler(),
+        );
+        let s = submitted.borrow();
+        // viewport 0..1 + buffer 10 → 0..11 = 11 件。可視 index 0 だけ確認すれば足りる。
+        // 集合にする前に件数を数える——集合へ畳むと二重投入が消えて見えなくなる。
+        let for_index_0: Vec<_> = s.iter().filter(|(idx, _)| *idx == 0).copied().collect();
+        assert_eq!(
+            for_index_0.len(),
+            2,
+            "index 0 への投入はちょうど 2 件（Icon / SyncStatus）であること: {s:?}"
+        );
+        assert_eq!(
+            for_index_0.into_iter().collect::<std::collections::HashSet<_>>(),
+            std::collections::HashSet::from([(0, RoleKind::Icon), (0, RoleKind::SyncStatus)]),
+            "Icon が二重投入されず、SyncStatus も 1 回だけ投入されること: {s:?}"
         );
     }
 }

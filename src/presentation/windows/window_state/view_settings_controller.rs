@@ -105,7 +105,7 @@ impl ViewSettingsController {
         let pane_index = state.ui.pane_manager.active_pane_index();
         // pane/lv の不変借用はこのブロックに閉じ、view_id と新モードだけ持ち出してから
         // roles_updater を可変借用する。
-        let (view_id, new_mode, want_sync_status) = {
+        let (view_id, new_mode, column_roles) = {
             let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
                 return false;
             };
@@ -123,7 +123,7 @@ impl ViewSettingsController {
             (
                 view_id,
                 new_mode,
-                super::roles_controller::sync_status_wanted(new_mode, &lv.visible_columns()),
+                super::roles_controller::column_roles_wanted(new_mode, &lv.visible_columns()),
             )
         };
         let is_grid = new_mode == ViewMode::Grid;
@@ -131,12 +131,12 @@ impl ViewSettingsController {
             .ui
             .roles_updater
             .set_thumbnails_enabled(view_id, is_grid);
-        // #1105: グリッドには列が無いので同期状態の解決も止める。詳細へ戻すと、可視集合に
-        // 「状態」列が残っていれば再び ON になる（可視集合はモード切替で失われない）。
+        // #1105 / #1373: グリッドには列が無いので可視列の解決も止める。詳細へ戻すと、可視集合に
+        // 非同期解決列が残っていれば再び投入される（可視集合はモード切替で失われない）。
         state
             .ui
             .roles_updater
-            .set_sync_status_enabled(view_id, want_sync_status);
+            .set_column_roles(view_id, column_roles);
         // 現在の可視範囲で再投入（grid: サムネイル投入開始 / list: 以後の新規投入停止）。
         RolesController::update_roles_viewport_for_active_tab(state, pane_index);
         // #535: 確定モードをこのフォルダーへ即保存する（#478 の ViewProperties 経路）。次回このフォルダー
@@ -215,7 +215,7 @@ impl ViewSettingsController {
         already_applied: bool,
     ) -> bool {
         use crate::presentation::itemviews::item_list_view::ViewMode;
-        let (view_id, want_sync_status) = {
+        let (view_id, column_roles) = {
             let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
                 return false;
             };
@@ -235,18 +235,18 @@ impl ViewSettingsController {
             }
             (
                 view_id,
-                super::roles_controller::sync_status_wanted(mode, &lv.visible_columns()),
+                super::roles_controller::column_roles_wanted(mode, &lv.visible_columns()),
             )
         };
         state
             .ui
             .roles_updater
             .set_thumbnails_enabled(view_id, mode == ViewMode::Grid);
-        // #1105: グリッドには列が無いので同期状態の解決も止める（#535 の切替と同じ扱い）。
+        // #1105 / #1373: グリッドには列が無いので可視列の解決も止める（#535 の切替と同じ扱い）。
         state
             .ui
             .roles_updater
-            .set_sync_status_enabled(view_id, want_sync_status);
+            .set_column_roles(view_id, column_roles);
         // 新しい要求サイズを載せて全件登録し直す。`update_viewport` だけでは、解決済みの行が
         // 「解決済み」のまま再投入されず、旧サイズのままになる。
         RolesController::seed_role_items_for_pane(state, pane_index);
@@ -527,11 +527,11 @@ impl ViewSettingsController {
             lv.set_visible_columns(Some(cols));
             (view_id, lv.visible_columns())
         };
-        // #1105: 「状態」列の出し入れに追随して解決ゲートを切り替え、現在の可視範囲へ投入し直す。
+        // #1105 / #1373: 列の出し入れに追随して解決ゲートを切り替え、現在の可視範囲へ投入し直す。
         // これが無いと、列を足しても次にフォルダーを開き直すまで値が埋まらない。
-        state.ui.roles_updater.set_sync_status_enabled(
+        state.ui.roles_updater.set_column_roles(
             view_id,
-            super::roles_controller::sync_status_wanted(ViewMode::List, &normalized),
+            super::roles_controller::column_roles_wanted(ViewMode::List, &normalized),
         );
         RolesController::update_roles_viewport_for_active_tab(state, pane_index);
         DirectoryListingController::persist_visible_columns_for_pane(

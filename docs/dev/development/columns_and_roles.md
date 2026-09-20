@@ -115,12 +115,17 @@ renderer・layouter・config 永続化・ソートインジケータは**変更�
    `ALL_ROLE_KINDS` への追加漏れは、差分削除時に古いキーが残る形でバグになる。
 3. `RoleResolver` の実装を infrastructure に置き、`WindowServices` へ登録して
    `roles_controller.rs` の `RoleResolvers::for_kind` の分岐に足す。
-4. **投入ゲート**: `ViewState` にフラグと `set_xxx_enabled` を足し、`active_kinds()` に反映する。
-   列が可視でないときに投入しないためのもの。ゲートの追随が要る経路は 4 つある:
-   ナビ完了（`seed_roles_updater_for_pane`）／**ストリーミング列挙の初回バッチ**
-   （`handle_list_dir_partial`）／列トグル（`toggle_column`）／表示モード切替
-   （`toggle_content_view_mode`）。**初回バッチを忘れると、旧フォルダーのゲートが列挙完了まで
-   残る**（列が無いのに I/O が走り続ける／列があるのに空セルのまま）。
+4. **投入ゲート**: 列側で `resolved_role: Some(kind)` を書けば、ゲートは
+   `roles_controller::column_roles_wanted` が可視列の `resolved_role` から自動で導き、
+   `roles_updater::set_column_roles` へ置く（#1373）。**追随箇所への追加は不要**——ゲートは
+   `ViewState.column_roles: Vec<RoleKind>` という汎用の集合で、`active_kinds()` が `Icon` 常時 +
+   （サムネイルゲート ON なら）`Thumbnail` + `column_roles` の各要素を返す。ただし
+   `column_roles_wanted` の**呼び出し側**（可視列を読んで `set_column_roles` を呼ぶ経路）自体は
+   ロール種別が増えても変わらない。追随している経路は 5 か所ある: ナビ完了
+   （`seed_roles_updater_for_pane`）／**ストリーミング列挙の初回バッチ**（`handle_list_dir_partial`）
+   ／列トグル（`toggle_column`）／表示モード切替（`toggle_content_view_mode`）／表示段の適用
+   （`set_display_ladder`）。**初回バッチを忘れると、旧フォルダーのゲートが列挙完了まで残る**
+   （列が無いのに I/O が走り続ける／列があるのに空セルのまま）。
 5. `RolesController::handle_role_resolved` で `lv.apply_resolved_cell_text(index, COLUMN, text)` を
    呼ぶ。キーは**安定 ID**（表示 index ではない。ソート・差分で行が動いても正しい行へ載せるため）。
    空文字は「値なし」＝エントリを作らない扱いで、空セルになる。

@@ -63,7 +63,7 @@
 
 - 幾何の切り替えは `Layouter` の `LayoutMode`（`Detail` / `Grid`）が担い、グリッドの 1 行あたり列数は `viewport_width / cell_width`（最低 1）で決まります。
 - `set_view_mode()` が扱うのは **List ⇄ Grid だけ**です。`Tree` は左ペイン専用のため、引数が `Tree` の場合も現在モードが `Tree` の場合も何もしません。切替時は件数・選択・チェック・解決済みアイコン／サムネイルを保持し、スクロールは先頭へ戻します（幾何単位がモード間で異なり px 位置の保存が無意味なため）。
-- サムネイル生成ゲート（`thumbnails_enabled`）と「状態」列の解決ゲートの ON/OFF、および再投入は**呼び出し側**（`ViewSettingsController::toggle_content_view_mode` / `set_display_ladder`）が行います。ビューは幾何と描画だけを切り替えます。
+- サムネイル生成ゲート（`thumbnails_enabled`）と列の解決ゲートの ON/OFF、および再投入は**呼び出し側**（`ViewSettingsController::toggle_content_view_mode` / `set_display_ladder`）が行います。ビューは幾何と描画だけを切り替えます。
 - 確定した表示モードは `ViewProperties.view_mode` へフォルダー単位で永続化されます（#478 経路）。config 上の安定文字列は `ViewMode::as_config_str` の `"details"` / `"grid"` で、`Tree` は対象外（`None`）です。
 
 ### アイコンサイズ段（#883）
@@ -185,7 +185,7 @@
 
 ロール解決に載るのはアイコンだけではありません。1 アイテム単位の I/O が要る**列の値**も同じ経路で解決し、結果は `apply_resolved_cell_text(source_id, column, text)` でビュー側の `cell_overrides`（安定 ID × 列）へ格納されます。renderer は `effective_cell_text()` でこのサイドテーブルを**どの列でも先に見ます**。値が無いときだけ、`ColumnDef.resolved_role` が `Some` の列は空セル、`None` の列は `ItemRoles` から引きます。実例は「状態」列（クラウド同期状態、#1105）と、サイズ列に載るフォルダーサイズ計算の結果（#39）です。後者は行データが常に ` <dir>` なので、行データ優先のままでは出す先がありません。
 
-ロール種別ごとに**ビュー単位の投入ゲート**があり、必要なビューでだけ投入します。`Icon` は常時、`Thumbnail` はグリッド表示のビューだけ（#534）、`SyncStatus` は詳細表示で「状態」列が可視のビューだけ（#1105）。ゲートはナビ完了・**ストリーミング列挙の初回バッチ**・列トグル・表示モード切替の 4 経路で追随させます。初回バッチを忘れると、旧フォルダーのゲートが列挙完了まで残ります。
+`Icon` は常時、`Thumbnail` はグリッド表示のビューだけ投入する専用ゲート（`thumbnails_enabled`, #534）を持ちます。列の解決ロール（`ColumnDef.resolved_role`）は、詳細表示でその列が可視のビューだけ（#1105 / #1373）——どの列かは可視集合から自動で決まり、`roles_controller::column_roles_wanted` が導いた集合を `roles_updater::set_column_roles` へ置きます。ゲートはナビ完了・**ストリーミング列挙の初回バッチ**・列トグル・表示モード切替・表示段の適用の 5 経路で追随させます。初回バッチを忘れると、旧フォルダーのゲートが列挙完了まで残ります。
 
 ### 解決を投入するタイミング（#1116 / #1121）
 

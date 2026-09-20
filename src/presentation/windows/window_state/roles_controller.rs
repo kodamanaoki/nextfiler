@@ -120,19 +120,24 @@ impl RoleResolvers {
     }
 }
 
-/// 「状態」列（#1105）のロール解決を投入すべきビューか。
+/// 可視列（`ColumnDef.resolved_role`）が要求する解決ロールの集合（#1105 / #1373）。
 ///
-/// 列を持つのは詳細（List）モードだけなので、可視集合に `STATUS` が入っていてもグリッド/ツリーでは
-/// 投入しない。列を出していないフォルダーで 1 アイテムごとのシェル I/O を走らせないためのゲートで、
-/// ここが甘いと「見えない列のために全項目のプロパティストアを開く」状態になる。表示モードと
-/// 可視集合だけから決まる純粋関数にして、ビュー無しで直接テストできるようにしている。
-pub(crate) fn sync_status_wanted(
+/// 列を持つのは詳細（List）モードだけなので、可視集合に非同期解決列が入っていてもグリッド/
+/// ツリーでは投入しない。列を出していないフォルダーで 1 アイテムごとのシェル I/O を走らせない
+/// ためのゲートで、ここが甘いと「見えない列のために全項目のプロパティストアを開く」状態になる。
+/// 表示モードと可視集合だけから決まる純粋関数にして、ビュー無しで直接テストできるようにしている。
+pub(crate) fn column_roles_wanted(
     mode: crate::presentation::itemviews::item_list_view::ViewMode,
     visible_columns: &[crate::presentation::itemviews::columns::ColumnId],
-) -> bool {
+) -> Vec<crate::application::roles_updater::RoleKind> {
     use crate::presentation::itemviews::item_list_view::ViewMode;
-    mode == ViewMode::List
-        && visible_columns.contains(&crate::presentation::itemviews::columns::STATUS)
+    if mode != ViewMode::List {
+        return Vec::new();
+    }
+    visible_columns
+        .iter()
+        .filter_map(|c| crate::presentation::itemviews::columns::resolved_role(*c))
+        .collect()
 }
 
 /// 解決済みの同期状態を「状態」列のセルテキストへ整形する（#1105）。
@@ -187,9 +192,9 @@ impl RolesController {
             return;
         };
         let view_id = pane.active_tab().view_id;
-        // #1105: 「状態」列が実際に描かれるフォルダーかどうか。列適用後のビューの実効集合から採る
+        // #1105 / #1373: 可視列が要求する解決ロール。列適用後のビューの実効集合から採る
         // （保存値は正規化前で、Name 必須化や既定へのフォールバックを経ていないため）。
-        let mut want_sync_status = false;
+        let mut column_roles = Vec::new();
         if let Some(lv) = pane.active_tab().list_view.as_ref() {
             // #535: このフォルダーの保存済みモードをビューへ適用する（詳細⇄グリッド）。以降の
             // viewport_range はグリッドなら多列基準になるため、role 投入範囲の算出前に適用する。
@@ -212,7 +217,7 @@ impl RolesController {
                     .as_ref()
                     .unwrap_or(&std::collections::BTreeMap::new()),
             );
-            want_sync_status = sync_status_wanted(target_mode, &lv.visible_columns());
+            column_roles = column_roles_wanted(target_mode, &lv.visible_columns());
         }
         // #535: グリッド表示のフォルダーだけサムネイル生成ゲートを ON にする。以降の
         // submit_role_jobs / update_viewport が可視範囲へ Thumbnail を投入する（詳細は Icon のみ）。
@@ -222,12 +227,12 @@ impl RolesController {
             .ui
             .roles_updater
             .set_thumbnails_enabled(view_id, want_thumbnails);
-        // #1105: 「状態」列を出すフォルダーだけ同期状態の解決ゲートを ON にする。列が無いのに
-        // 投入すると、可視アイテムごとにシェルのプロパティストアを開く I/O が無駄に走る。
+        // #1105 / #1373: 可視列が要求する解決ロールだけをゲートに置く。列が無いのに投入すると、
+        // 可視アイテムごとにシェルのプロパティストアを開く I/O が無駄に走る。
         state
             .ui
             .roles_updater
-            .set_sync_status_enabled(view_id, want_sync_status);
+            .set_column_roles(view_id, column_roles);
         RolesController::seed_role_items_for_pane(state, pane_index);
     }
 
@@ -692,16 +697,24 @@ mod tests {
     use crate::presentation::itemviews::item_list_view::ViewMode;
     use std::path::PathBuf;
 
-    /// 「状態」列の解決ゲートは **詳細（List）モードで列が可視のとき** だけ立つ（#1105）。
+    /// 列の解決ゲートは **詳細（List）モードで列が可視のとき** だけ立つ（#1105 / #1373）。
     /// グリッド／ツリーには列そのものが無いので、可視集合に残っていても投入しない。
     #[test]
-    fn sync_status_is_wanted_only_for_the_list_mode_with_the_status_column() {
+    fn column_roles_are_wanted_only_for_the_list_mode_with_the_status_column() {
+        use crate::application::roles_updater::RoleKind;
         let with_status = [columns::NAME, columns::STATUS];
         let without = [columns::NAME, columns::SIZE];
-        assert!(sync_status_wanted(ViewMode::List, &with_status));
-        assert!(!sync_status_wanted(ViewMode::List, &without));
+        assert_eq!(
+            column_roles_wanted(ViewMode::List, &with_status),
+            vec![RoleKind::SyncStatus]
+        );
+        assert_eq!(column_roles_wanted(ViewMode::List, &without), Vec::new());
         for mode in [ViewMode::Grid, ViewMode::Tree] {
-            assert!(!sync_status_wanted(mode, &with_status), "{mode:?}");
+            assert_eq!(
+                column_roles_wanted(mode, &with_status),
+                Vec::new(),
+                "{mode:?}"
+            );
         }
     }
 
