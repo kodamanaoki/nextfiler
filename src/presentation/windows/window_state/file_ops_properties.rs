@@ -1902,8 +1902,8 @@ mod tests {
         let mut state = create_test_state_with_fs(fs.clone());
         focus_single_item(&mut state, file_item("a.txt", r"C:\dir\a.txt"));
 
-        let (got_fs, items) = FilePropertiesController::collect_targets(&state, 0)
-            .expect("範囲内のペインは Some");
+        let (got_fs, items) =
+            FilePropertiesController::collect_targets(&state, 0).expect("範囲内のペインは Some");
 
         assert!(
             std::ptr::addr_eq(Arc::as_ptr(&got_fs), Arc::as_ptr(&fs)),
