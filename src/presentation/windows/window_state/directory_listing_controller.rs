@@ -1348,11 +1348,54 @@ impl DirectoryListingController {
         }
     }
 
+    /// 明示コマンド（#2177）が `archive` の鍵を尋ね始める印を付ける。
+    ///
+    /// 列挙の失敗から来るプロンプト（[`Self::open_archive_password`]）と**同じ台帳**
+    /// （`ArchivePromptState`）に載せるのは、開いている間に同じ書庫の列挙が失敗して届いても
+    /// 2 枚目を開かず後続として積ませるため（#1961 と同じ形）。閉じるのは
+    /// [`Self::settle_explicit_prompt`] で、**必ず対で呼ぶ**——開いたままにすると、その書庫の
+    /// 失敗が永久に後続へ積まれて誰にも配られない。
+    pub(crate) fn begin_explicit_prompt(
+        state: &mut WindowState,
+        archive: &crate::domain::archive_identity::ArchiveIdentity,
+    ) {
+        state.ui.archive_prompt.begin(archive);
+    }
+
+    /// 明示コマンド（#2177）の鍵の入力が決着した——列挙の失敗から来るプロンプトと**同じ
+    /// 後始末**をする。
+    ///
+    /// 1. 台帳を閉じて、開いている間に届いた同じ書庫の後続を引き取る。
+    /// 2. **決着した瞬間に走っていた列挙**へ結末を引き継がせる（[`Self::mark_settled_for`]）。
+    ///    鍵が入ったなら、その列挙は預けられる前の鍵で走り切っているだけなので、失敗が届いても
+    ///    尋ね直さず今の預かりで開き直す。中断なら尋ね直さず表示だけにする。
+    /// 3. 後続を答えのとおりに捌く（[`Self::settle_waiting`]）。
+    ///
+    /// 呼ぶ順は**鍵を預けた後**（`answered` のとき）。先に呼ぶと、後続の開き直しが鍵なしで走る。
+    pub(crate) fn settle_explicit_prompt(
+        state: &mut WindowState,
+        window: HWND,
+        archive: &crate::domain::archive_identity::ArchiveIdentity,
+        answered: bool,
+    ) {
+        let waiting = state.ui.archive_prompt.finish(archive);
+        let outcome = if answered {
+            PromptOutcome::Answered
+        } else {
+            PromptOutcome::Declined
+        };
+        Self::mark_settled_for(state, archive, outcome);
+        for follower in waiting {
+            Self::settle_waiting(state, window, follower, answered);
+        }
+    }
+
     /// `archive` のプロンプトの決着を、**今まだ走っている列挙**へ引き継がせる
     /// （PR#1971 レビュー P1）。
     ///
     /// 呼ぶのは決着した 2 か所（鍵が入力された／中断された）だけ。**どちらも呼ぶ**——中断側で
-    /// 呼び忘れると、遅れて届いた失敗が同じ問いをもう一度立てる。
+    /// 呼び忘れると、遅れて届いた失敗が同じ問いをもう一度立てる。明示コマンド（#2177）の決着は
+    /// [`Self::settle_explicit_prompt`] 経由でここへ来る。
     fn mark_settled_for(
         state: &mut WindowState,
         archive: &crate::domain::archive_identity::ArchiveIdentity,
