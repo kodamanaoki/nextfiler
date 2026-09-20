@@ -514,6 +514,15 @@ impl WritableFileSystem for LocalFileSystem {
         true
     }
 
+    fn supports_zone_identifier_removal(&self) -> bool {
+        // ローカル FS のみ Zone.Identifier（ADS）を持てる（#1373）。
+        true
+    }
+
+    fn remove_zone_identifier(&self, path: &Path) -> Result<bool, AppError> {
+        crud::remove_zone_identifier(path)
+    }
+
     fn supports_link_creation(&self) -> bool {
         true
     }

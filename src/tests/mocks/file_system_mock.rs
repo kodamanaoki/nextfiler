@@ -136,6 +136,8 @@ pub struct MockFileSystem {
     pub item_last_modified: Option<std::time::SystemTime>,
     /// `supports_attribute_change()` の戻り値。既定は `false`（非対応）。
     pub attribute_change: bool,
+    /// `supports_zone_identifier_removal()` の戻り値。既定は `false`（非対応、#1373）。
+    pub zone_identifier_removal: bool,
     /// `as_watchable()` が `Some(self)` を返すか（ローカル FS 相当、#1375）。既定は `false`。
     ///
     /// 既定を偽にしてあるのは、ディレクトリ監視を持つのが本番でもローカル FS だけで、
@@ -207,6 +209,8 @@ pub enum CallLog {
     /// いない」を固定するテストが、被テストがどちらの口を引くかに依存しないため。
     Exists(PathBuf),
     SetAttributes(PathBuf, u32),
+    /// `WritableFileSystem::remove_zone_identifier`（#1373）。
+    RemoveZoneIdentifier(PathBuf),
     /// `(親, 名前)`（#1855）。`CreateFile` と同じ対で記録する——連結した 1 本で持つと、
     /// 名前に区切りを含むときにどちらの綴りだったかがログから消える。
     CreateDir(PathBuf, String),
@@ -367,6 +371,7 @@ impl MockFileSystem {
             timestamp_support: TimestampSupport::None,
             item_last_modified: None,
             attribute_change: false,
+            zone_identifier_removal: false,
             item_attributes: 0,
             watchable: false,
             watch_log: Arc::new(Mutex::new(Vec::new())),
@@ -407,6 +412,12 @@ impl MockFileSystem {
     /// `supports_attribute_change()` を `true` にする（#1620）。
     pub fn attribute_change(mut self) -> Self {
         self.attribute_change = true;
+        self
+    }
+
+    /// `supports_zone_identifier_removal()` を `true` にする（#1373）。
+    pub fn zone_identifier_removal(mut self) -> Self {
+        self.zone_identifier_removal = true;
         self
     }
 
@@ -1091,6 +1102,24 @@ impl WritableFileSystem for MockFileSystem {
         self.attribute_change
     }
 
+    fn supports_zone_identifier_removal(&self) -> bool {
+        self.zone_identifier_removal
+    }
+
+    fn remove_zone_identifier(&self, path: &Path) -> Result<bool, AppError> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(CallLog::RemoveZoneIdentifier(path.to_path_buf()));
+
+        if *self.should_fail.lock().unwrap() {
+            return Err(AppError::Unknown(
+                "Mock error: remove_zone_identifier".to_string().into(),
+            ));
+        }
+        Ok(true)
+    }
+
     /// `nonempty_dirs` に登録されたパスだけ `Err` を返す（#2029）。それ以外は常に
     /// `Ok(EmptyDirRemoval::Removed)`——`should_fail` は見ない（#2029 のテストは
     /// `should_fail` を使う既存の失敗系テストと独立させたい）。
@@ -1745,5 +1774,25 @@ impl FileSystem for MockDelegatingFs {
 
     fn as_writable(&self) -> Option<&dyn WritableFileSystem> {
         self.base.as_writable()
+    }
+}
+
+#[cfg(test)]
+mod zone_identifier_tests {
+    use super::*;
+
+    /// `WritableFileSystem::remove_zone_identifier` を呼ぶと `CallLog::RemoveZoneIdentifier` に
+    /// 積まれること（#1373）。ジョブ配線（M4/M5）より前に、モック単体で呼び出しの記録経路を
+    /// 固定しておく。
+    #[test]
+    fn remove_zone_identifier_is_recorded_in_call_log() {
+        let fs = MockFileSystem::new(vec![]).zone_identifier_removal();
+        let path = PathBuf::from("C:\\downloads\\a.txt");
+
+        assert!(fs.supports_zone_identifier_removal());
+        assert!(fs.remove_zone_identifier(&path).unwrap());
+
+        let calls = fs.calls.lock().unwrap();
+        assert_eq!(calls.as_slice(), &[CallLog::RemoveZoneIdentifier(path)]);
     }
 }

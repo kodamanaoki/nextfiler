@@ -2838,3 +2838,31 @@ fn remove_empty_dir_refuses_a_folder_with_a_child_and_keeps_it() {
     assert!(target.exists(), "フォルダー自体が消えてしまった");
     assert!(child.exists(), "子ファイルが消えてしまった");
 }
+
+/// `remove_zone_identifier` が `FileSystem::as_writable()` 経由の `WritableFileSystem` 契約を
+/// 通って実ストリームを消すこと（#1373）。
+#[test]
+fn remove_zone_identifier_goes_through_the_writable_contract() {
+    use crate::domain::file_system::WritableFileSystem;
+
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let path = temp_dir.path().join("downloaded.txt");
+    std::fs::write(&path, b"x").expect("ファイル作成");
+    let stream_path = format!("{}:Zone.Identifier", path.display());
+    std::fs::write(&stream_path, b"[ZoneTransfer]\r\nZoneId=3\r\n").expect("ストリーム作成");
+
+    let fs = LocalFileSystem::new();
+    let writable: &dyn WritableFileSystem =
+        FileSystem::as_writable(&fs).expect("LocalFileSystem は WritableFileSystem を持つ");
+
+    assert!(writable.supports_zone_identifier_removal());
+    assert!(
+        writable
+            .remove_zone_identifier(&path)
+            .expect("remove_zone_identifier に失敗")
+    );
+    assert!(
+        std::fs::metadata(&stream_path).is_err(),
+        "Zone.Identifier ストリームが残っている"
+    );
+}

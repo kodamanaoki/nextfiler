@@ -1339,7 +1339,9 @@ mod tests {
             "index 0 への投入はちょうど 2 件（Icon / SyncStatus）であること: {s:?}"
         );
         assert_eq!(
-            for_index_0.into_iter().collect::<std::collections::HashSet<_>>(),
+            for_index_0
+                .into_iter()
+                .collect::<std::collections::HashSet<_>>(),
             std::collections::HashSet::from([(0, RoleKind::Icon), (0, RoleKind::SyncStatus)]),
             "Icon が二重投入されず、SyncStatus も 1 回だけ投入されること: {s:?}"
         );

@@ -48,6 +48,7 @@ pub mod update_check;
 pub mod user_command;
 pub mod virtual_path;
 pub mod watcher;
+pub mod zone_identifier;
 
 pub use archive_format::ArchiveFormat;
 pub use archive_identity::ArchiveIdentity;
