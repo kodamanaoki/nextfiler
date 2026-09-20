@@ -638,10 +638,7 @@ mod tests {
         fn exists(&self, path: &std::path::Path) -> bool {
             self.try_exists(path).unwrap_or(false)
         }
-        fn try_exists(
-            &self,
-            _: &std::path::Path,
-        ) -> Result<bool, crate::domain::error::AppError> {
+        fn try_exists(&self, _: &std::path::Path) -> Result<bool, crate::domain::error::AppError> {
             (self.try_exists)()
         }
         fn list_drives(&self) -> Result<Vec<String>, crate::domain::error::AppError> {
