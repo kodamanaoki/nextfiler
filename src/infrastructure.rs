@@ -79,6 +79,7 @@ pub mod single_file_archive_test_support;
 pub mod single_instance;
 pub mod smb_connection_repository;
 pub mod smb_filesystem;
+pub mod startup_registration;
 pub mod sync_status;
 pub mod system_icon;
 pub mod tag_aggregate_filesystem;
