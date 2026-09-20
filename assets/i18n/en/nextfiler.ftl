@@ -1784,6 +1784,14 @@ toast-config-load-failed = Config unreadable; using defaults (click to open)
 jump-list-pinned = Pinned
 jump-list-recent = Recent
 
+# Resident mode (#1441): tray menu and hotkey notifications
+tray-menu-open = Open
+tray-menu-new-window = New Window
+tray-menu-exit = Exit
+# Keep toasts short (fixed width, single line). Details stay in the warn log.
+toast-hotkey-register-failed = Cannot register hotkey {$chord} (in use by another app)
+toast-hotkey-invalid = Hotkey "{$value}" in settings cannot be used
+
 # Accessible names read by screen readers (#802). None of these are ever drawn on screen; they
 # exist only so assistive technology can say which control has focus. The custom-drawn bars and
 # views carry them as window text (never painted), and the address bar carries one as a dynamic

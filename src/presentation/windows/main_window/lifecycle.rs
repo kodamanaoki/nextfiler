@@ -10,7 +10,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetMenuState, MENU_ITEM_FLAGS, MF_BYCOMMAND, MF_DISABLED, MF_ENABLED, MF_GRAYED, MF_STRING,
     ModifyMenuW, PostQuitMessage, SetWindowLongPtrW, WA_ACTIVE, WA_CLICKACTIVE, WM_ACTIVATE,
     WM_CLOSE, WM_CREATE, WM_DESTROY, WM_DEVICECHANGE, WM_ENDSESSION, WM_INITMENUPOPUP, WM_NCCREATE,
-    WM_NCDESTROY, WM_QUERYENDSESSION,
+    WM_NCDESTROY, WM_QUERYENDSESSION, WM_SYSCOMMAND,
 };
 
 /// # Safety
@@ -401,9 +401,36 @@ pub unsafe fn handle(
             }
             Some(LRESULT(0))
         }
+        // 閉じる入口の合流点（#1441）。× / Alt+F4 / `IDM_FILE_EXIT` の投函 / Esc の終了確認は
+        // すべてここへ来る。トレイ格納が有効で終了が要求されていなければ壊さず隠す
+        // （台帳には残り、復帰は `resident::activate` / `bring_to_front`）。
         WM_CLOSE => {
-            let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd) };
+            use crate::presentation::windows::resident::CloseDisposition;
+            use windows::Win32::UI::WindowsAndMessaging::{DestroyWindow, SW_HIDE, ShowWindow};
+            match CloseDisposition::current() {
+                CloseDisposition::Hide => {
+                    let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
+                }
+                CloseDisposition::Destroy => {
+                    let _ = unsafe { DestroyWindow(hwnd) };
+                }
+            }
             Some(LRESULT(0))
+        }
+        // 最小化もトレイ格納の入口（#1441）。格納が有効なら最小化せず隠す。それ以外は
+        // `DefWindowProc` に任せる（`SC_MINIMIZE` 以外のシステムコマンドも同じ）。
+        WM_SYSCOMMAND => {
+            use crate::presentation::windows::resident::CloseDisposition;
+            use windows::Win32::UI::WindowsAndMessaging::{SC_MINIMIZE, SW_HIDE, ShowWindow};
+            // 下位 4 ビットはシステムが内部で使う（Alt+Space からの経路等）ので落として比べる。
+            if (wparam.0 & 0xFFF0) as u32 == SC_MINIMIZE
+                && CloseDisposition::current() == CloseDisposition::Hide
+            {
+                let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
+                Some(LRESULT(0))
+            } else {
+                None
+            }
         }
         WM_DESTROY => {
             let _ = unsafe {

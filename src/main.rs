@@ -430,6 +430,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 窓のハンドルより前に宣言する（#798）。
     let _ui_thread = nextfiler::presentation::windows::ui_thread::init();
 
+    // 常駐運用（#1441）のホスト窓。トレイアイコン・グローバルホットキーの受け口で、窓より
+    // 長く（`ResidentGuard` の `Drop` で片付ける）、UI スレッドより短く生きる（宣言順）。
+    // 設定の反映（`resident::apply`）は窓を建てた後・ループの前に行う（下）。
+    let _resident = nextfiler::presentation::windows::resident::init(shared.clone());
+
     // `--new-window <paths>` で未起動から起動したなら、そのパス群を**最初の 1 枚**に使う
     // （#798 レビュー）。既定の窓を建ててから `NewWindow` を投函すると 2 枚開く。
     // 書庫の解釈（`C:\a.zip` を中へ入る場所として読む）は `WindowState::with_shared` が
@@ -505,6 +510,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 post_app_message(hwnd, AppMessage::UpdateAvailable(release));
             }
         });
+    }
+
+    // 常駐運用（#1441）の設定を OS へ反映する。ホスト窓は上で建ててあるので、トレイアイコンと
+    // ホットキーの登録はここで済む。失敗はまだトーストの宛先が回っていないので warn ログ
+    // （設定ダイアログからの変更は `on_settings_changed` がトーストにする）。
+    for failure in nextfiler::presentation::windows::resident::apply(&config) {
+        log::warn!("[resident] startup apply failed: {failure:?}");
     }
 
     // 第 1 インスタンス自身の起動引数を適用する。メッセージループ開始後に処理されるよう
