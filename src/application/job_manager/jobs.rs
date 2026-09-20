@@ -1220,6 +1220,149 @@ impl FileJob for ChangeAttributesJob {
     }
 }
 
+/// 選択項目の `Zone.Identifier`（Mark of the Web）を一括削除するジョブ（#1373）。
+pub struct UnblockJob {
+    /// 投入側が選択から採った起点。ファイルはそれ自身、フォルダーは配下を再帰。
+    pub roots: Vec<PathBuf>,
+    pub fs: Arc<dyn FileSystem>,
+    /// 実際に消したストリーム数（`remove_zone_identifier` が `Ok(true)` を返した件数）。
+    pub removed: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl UnblockJob {
+    /// `dir` 配下を深さ優先で走査し、対象パスを `targets` へ積む（`ApplyViewPropsJob::walk`
+    /// と同じ形）。フォルダー自身も対象に入れるが、reparse point のフォルダーには降りない
+    /// （junction cycle 回避）。
+    ///
+    /// **列挙の失敗（アクセス拒否等）は起点でも配下でも `error` に控えて走査を続ける**。
+    /// `ApplyViewPropsJob::walk` のように配下の失敗を黙って飛ばすと、その枝の子孫は 1 件も
+    /// `targets` に入らないままジョブが成功し、完了側が「解除しました」の成功トーストを出す
+    /// ——利用者はその枝の `Zone.Identifier` が残ったことを知れない（PR#2180 レビュー P1）。
+    /// 戻り値が `Err` になるのはキャンセルだけ。
+    fn walk(
+        &self,
+        dir: &std::path::Path,
+        ctx: &JobContext,
+        targets: &mut Vec<PathBuf>,
+        error: &mut Option<AppError>,
+    ) -> Result<(), AppError> {
+        if ctx
+            .cancellation_token
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return Err(AppError::OperationCancelled);
+        }
+        let mut sink = crate::domain::file_system::VecSink::default();
+        match self
+            .fs
+            .list_directory(dir, &mut sink, Some(ctx.cancellation_token))
+        {
+            Ok(()) => {}
+            Err(AppError::OperationCancelled) => return Err(AppError::OperationCancelled),
+            // 読めなかった枝は控えて続行する（結果は失敗になる）。
+            Err(e) => {
+                *error = Some(e);
+                return Ok(());
+            }
+        }
+        for item in sink.items {
+            if item.file_type == crate::domain::file_system::FileType::ParentDir {
+                continue;
+            }
+            targets.push(item.path.clone());
+            // 総数は走査完了まで未知のため、単一ダイアログ（件数バー無し）で見つけた件数を
+            // 出す（`ApplyViewPropsJob::walk` と同じ形。total_items=1・processed_items>0 で
+            // reveal）。
+            (ctx.progress)(ProgressInfo {
+                total_items: 1,
+                processed_items: targets.len(),
+                total_bytes: 0,
+                processed_bytes: 0,
+                current_item_name: crate::fl!("unblock-progress-collecting", count = targets.len()),
+                byte_scope: ByteProgressScope::Item,
+            });
+            // reparse point（directory junction / symlink / volume mount point）は再帰しない。
+            if item.is_dir() && !item.is_reparse_point() {
+                self.walk(&item.path, ctx, targets, error)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl FileJob for UnblockJob {
+    fn op_type(&self) -> usize {
+        file_op::UNBLOCK_ITEMS
+    }
+
+    /// 削除は Undo 対象外（`Zone.Identifier` を再作成する意味の無い操作）なので、属性/
+    /// タイムスタンプ変更ジョブと違い `write_applied_subset` は呼ばない——ロールバックでき
+    /// ない操作の「どこまで進んだか」を Undo 履歴に混ぜない。エラーが出ても中断せず、
+    /// 集めた対象を最後まで処理する（1 件の失敗で他の対象の解除まで止める理由が無い）。
+    fn execute(&self, ctx: &JobContext) -> Result<(), AppError> {
+        let Some(w) = self.fs.as_writable() else {
+            return Err(unsupported_write_err());
+        };
+        if !w.supports_zone_identifier_removal() {
+            return Err(AppError::Unsupported);
+        }
+
+        // 1. 収集: ファイルはそれ自身、フォルダーは配下を再帰（フォルダー自身も対象）。
+        //
+        // 列挙失敗（アクセス拒否等）は起点でも配下でも**ここでジョブを止めず、黙りもしない**。
+        // 起点は複数あり、1 つが読めないからといって他の起点や、そのフォルダー自身のストリームまで
+        // 解除しない理由が無い（`ApplyViewPropsJob::walk` が起点の失敗で止まるのは起点が
+        // 1 つだから）。失敗は `error` に控えて削除フェーズへ進み、結果として返す（成功トーストを
+        // 出さない）。キャンセルだけは即座に抜ける。
+        let mut targets: Vec<PathBuf> = Vec::new();
+        let mut error = None;
+        for root in &self.roots {
+            if ctx
+                .cancellation_token
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                return Err(AppError::OperationCancelled);
+            }
+            match self.fs.get_item(root) {
+                Ok(item) if item.is_dir() => {
+                    targets.push(root.clone());
+                    if !item.is_reparse_point() {
+                        self.walk(root, ctx, &mut targets, &mut error)?;
+                    }
+                }
+                // `get_item` が `Err` のとき／ファイルのときは、そのパスだけを対象にする。
+                // 消えていれば削除側が `Ok(false)` を返すだけ。
+                _ => targets.push(root.clone()),
+            }
+        }
+
+        // 2. 削除: 中断せず最後まで続け、最後に見たエラー（収集フェーズのものも含む）を返す。
+        let total = targets.len();
+        for (i, path) in targets.iter().enumerate() {
+            if ctx
+                .cancellation_token
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                error = Some(AppError::OperationCancelled);
+                break;
+            }
+            report_item_progress(ctx, total, i, path);
+            match w.remove_zone_identifier(path) {
+                Ok(true) => {
+                    self.removed
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                Ok(false) => {}
+                Err(e) => error = Some(e),
+            }
+        }
+        match error {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+}
+
 /// 削除ジョブ（#563 / #862 / #1757 / #1764）。
 ///
 /// # なぜ項目ごとに FS を持つのか

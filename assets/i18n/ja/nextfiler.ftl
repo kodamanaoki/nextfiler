@@ -40,6 +40,9 @@ toast-join-unsupported = この場所は結合に対応していません
 toast-join-needs-single-file = 結合するパートを 1 つ選んでください
 toast-join-not-a-part = 連番のパート（.001 / .002 …）ではありません: {$name}
 toast-attr-unsupported = この場所は属性変更に対応していません
+# ブロックの解除（Zone.Identifier の削除, #1373）
+toast-unblock-unsupported = この場所はブロックの解除に対応していません
+toast-unblock-done = {$count} 件のブロックを解除しました
 toast-properties-unsupported = この場所はプロパティの表示に対応していません
 toast-timestamp-unsupported = この場所はタイムスタンプ変更に対応していません
 toast-timestamp-shift-skipped = {$count} 個の項目をずらせませんでした（元の日時が分からないか、ずらした先が扱える範囲を超えます）
@@ -221,6 +224,7 @@ menu-open-in-explorer = エクスプローラーで開く(&X)
 menu-file-extract = 展開(&U)...
 menu-file-split = ファイルの分割(&S)...
 menu-file-join = ファイルの結合(&J)...
+menu-file-unblock = ブロックの解除(&I)
 menu-user-commands = ユーザーコマンド(&U)...
 # 通知履歴の一覧（#1411）。ツールメニューで空いているニーモニックは N。
 menu-notifications = 通知履歴(&N)...
@@ -350,6 +354,7 @@ cmd-file-extract = 展開
 cmd-file-split = ファイルの分割
 cmd-file-join = ファイルの結合
 cmd-file-timestamp = タイムスタンプの変更
+cmd-file-unblock = ブロックの解除
 cmd-pin-folder = ピン留めの切替
 cmd-transfer-registered-copy = 登録フォルダーへコピー
 cmd-transfer-registered-move = 登録フォルダーへ移動
@@ -769,6 +774,7 @@ shellnew-generic-type = {$ext} ファイル
 shellnew-item-name = 新しい{$kind}
 op-change-attributes = 属性変更
 op-update-timestamps = タイムスタンプ変更
+op-unblock = ブロックの解除
 
 error-io = 入出力エラーが発生しました: {$message}
 error-io-title = 入出力エラー
@@ -984,6 +990,7 @@ progress-operation-delete = 削除中...
 progress-operation-delete-permanent = 完全に削除中...
 progress-operation-shortcut = ショートカット作成中...
 progress-operation-link = リンクを作成中...
+progress-operation-unblock = ブロックを解除中...
 # ショートカットの既定ファイル名の接尾辞（Explorer 準拠。「<元名> - ショートカット.lnk」）。
 shortcut-name-suffix = {" "}- ショートカット
 # 右ボタンドラッグのドロップ時メニュー（#590, Explorer 準拠）。
@@ -1067,9 +1074,14 @@ progress-remaining-jobs = {" "}（残り {$count} 件）
 # サブツリーへのビュー設定一括適用（#485・Dolphin ApplyViewPropsJob 相当）
 progress-operation-apply-viewprops = ビュー設定を適用中...
 apply-viewprops-progress = {$count} 個のフォルダーを処理中...
+# ブロックの解除（Zone.Identifier 削除）ジョブが対象を集めている間の進捗（#1373）。
+unblock-progress-collecting = 対象を集めています... ({$count} 件)
 menu-view-apply-viewprops = このフォルダー以下すべてに表示設定を適用(&S)
 confirm-apply-viewprops-title = 表示設定の一括適用
 confirm-apply-viewprops-message = このフォルダー以下のすべてのサブフォルダーに、現在の表示設定（表示モード・ソート・列・隠しファイル）を適用します。各サブフォルダーの個別設定は上書きされます。よろしいですか？
+# ブロックの解除の確認。選択にフォルダーが含まれるときだけ出す（#1373）
+confirm-unblock-title = ブロックの解除
+confirm-unblock-message = 選択した {$count} 件から Mark of the Web（Zone.Identifier）を取り除きます。フォルダーは配下をすべて再帰的に処理し、中のファイルとサブフォルダーもブロックが解除されます（ジャンクションやシンボリックリンクの中には入りません）。続行しますか？
 confirm-edit-many-title = 複数のファイルを編集
 confirm-edit-many-message = { $count } 件のファイルをエディターで開きます。よろしいですか？
 confirm-user-command-many-title = 外部コマンドの繰り返し実行
@@ -1110,6 +1122,7 @@ label-col-type = 種類
 label-col-modified = 更新日時
 label-col-created = 作成日時
 label-col-status = 状態
+label-col-zone = ゾーン
 label-col-tags = タグ
 label-col-location = 場所
 
@@ -1119,6 +1132,14 @@ sync-status-available = このデバイスで使用可能
 sync-status-always-available = このデバイスで常に使用可能
 sync-status-pending = 同期保留中
 sync-status-excluded = 除外 (非同期)
+
+# Zone.Identifier（Mark of the Web）の URL セキュリティゾーン（#1373）
+zone-local-machine = ローカル コンピューター
+zone-intranet = ローカル イントラネット
+zone-trusted = 信頼済みサイト
+zone-internet = インターネット
+zone-restricted = 制限付きサイト
+zone-unknown = 不明なゾーン
 
 # アイテム状態オーバーレイ（#479）。インフォチップの見出しと、バッジ 1 個ぶんの意味。
 overlay-tip-label = 状態

@@ -1644,6 +1644,9 @@ pub(crate) unsafe fn open_modal_dialog(
             Kind::ApplyViewPropsConfirm { current, fs } => {
                 FileOperationController::confirm_apply_view_props(hwnd, current, fs)
             }
+            Kind::UnblockConfirm { fs, items } => {
+                FilePropertiesController::confirm_unblock(hwnd, fs, items)
+            }
             Kind::BulkEditConfirm { plan } => {
                 crate::presentation::windows::window_state::FileExecuteController::confirm_bulk_edit_and_run(
                     hwnd, *plan,

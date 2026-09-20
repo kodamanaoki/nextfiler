@@ -5,7 +5,8 @@
 状態バッジを重ねる、といった追加が「レジストリへ 1 行」「デコレータを 1 つ差し込む」で完結する。
 
 対象となる下流機能: タグ（#641 / #1317）／拡張子別色分け（#865）／状態オーバーレイ（#479）／
-フォルダー比較マーク（#861）／可視カラム（#836）／クラウド同期状態の「状態」列（#1105）。
+フォルダー比較マーク（#861）／可視カラム（#836）／クラウド同期状態の「状態」列（#1105）／
+`Zone.Identifier` の「ゾーン」列（#1373）。
 
 ## 全体像
 
@@ -115,17 +116,28 @@ renderer・layouter・config 永続化・ソートインジケータは**変更�
    `ALL_ROLE_KINDS` への追加漏れは、差分削除時に古いキーが残る形でバグになる。
 3. `RoleResolver` の実装を infrastructure に置き、`WindowServices` へ登録して
    `roles_controller.rs` の `RoleResolvers::for_kind` の分岐に足す。
-4. **投入ゲート**: `ViewState` にフラグと `set_xxx_enabled` を足し、`active_kinds()` に反映する。
-   列が可視でないときに投入しないためのもの。ゲートの追随が要る経路は 4 つある:
-   ナビ完了（`seed_roles_updater_for_pane`）／**ストリーミング列挙の初回バッチ**
-   （`handle_list_dir_partial`）／列トグル（`toggle_column`）／表示モード切替
-   （`toggle_content_view_mode`）。**初回バッチを忘れると、旧フォルダーのゲートが列挙完了まで
-   残る**（列が無いのに I/O が走り続ける／列があるのに空セルのまま）。
+4. **投入ゲート**: 列側で `resolved_role: Some(kind)` を書けば、ゲートは
+   `roles_controller::column_roles_wanted` が可視列の `resolved_role` から自動で導き、
+   `roles_updater::set_column_roles` へ置く（#1373）。**追随箇所への追加は不要**——ゲートは
+   `ViewState.column_roles: Vec<RoleKind>` という汎用の集合で、`active_kinds()` が `Icon` 常時 +
+   （サムネイルゲート ON なら）`Thumbnail` + `column_roles` の各要素を返す。ただし
+   `column_roles_wanted` の**呼び出し側**（可視列を読んで `set_column_roles` を呼ぶ経路）自体は
+   ロール種別が増えても変わらない。追随している経路は 5 か所ある: ナビ完了
+   （`seed_roles_updater_for_pane`）／**ストリーミング列挙の初回バッチ**（`handle_list_dir_partial`）
+   ／列トグル（`toggle_column`）／表示モード切替（`toggle_content_view_mode`）／表示段の適用
+   （`set_display_ladder`）。**初回バッチを忘れると、旧フォルダーのゲートが列挙完了まで残る**
+   （列が無いのに I/O が走り続ける／列があるのに空セルのまま）。
 5. `RolesController::handle_role_resolved` で `lv.apply_resolved_cell_text(index, COLUMN, text)` を
    呼ぶ。キーは**安定 ID**（表示 index ではない。ソート・差分で行が動いても正しい行へ載せるため）。
    空文字は「値なし」＝エントリを作らない扱いで、空セルになる。
 6. i18n（列ラベル＋値のラベル）。値のラベルも動的キー解決のため、ftl の定義漏れはビルドを
    通ってしまう。ftl 本文にキーがあることを直接見るテストを添える。
+
+2 例目はゾーン列（#1373。`RoleKind::ZoneId`・`infrastructure::zone_identifier::ZoneIdResolver`）。
+本節手順 4 の汎用ゲート化（同 Issue）の後に足した最初の非同期解決列で、上記手順 4 が言うとおり
+**ゲート追随箇所への変更はゼロだった**——`ColumnDef.resolved_role: Some(RoleKind::ZoneId)` を
+書いただけで、5 か所の呼び出し側（`seed_roles_updater_for_pane` ／ストリーミング初回バッチ／
+`toggle_column` ／ `toggle_content_view_mode` ／ `set_display_ladder`）は無改修のまま追随した。
 
 renderer は `effective_cell_text()` が引き分ける汎用実装のため**変更不要**。
 無効化（`set_model` でのクリア、差分適用時の該当アイテム破棄）も `cell_overrides` 側で共通に効く。

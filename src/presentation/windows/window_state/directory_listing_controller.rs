@@ -2030,9 +2030,9 @@ impl DirectoryListingController {
 
         // 後続バッチで追記された行が並び始める表示位置（#1121）。初回バッチは `None`。
         let mut appended_from: Option<usize> = None;
-        // 初回バッチで確定した「状態」列の可視状態（#1105）。`lv` の借用を手放した後に
+        // 初回バッチで確定した可視列が要求する解決ロール（#1105 / #1373）。`lv` の借用を手放した後に
         // `roles_updater` のゲートへ反映するため、ここで控える。後続バッチは `None`（不変）。
-        let mut want_sync_status: Option<bool> = None;
+        let mut column_roles: Option<Vec<crate::application::roles_updater::RoleKind>> = None;
 
         if is_first {
             // 初回バッチ: 旧フォルダー表示をクリアし、到着順の新規モデルで描画を開始する
@@ -2070,11 +2070,11 @@ impl DirectoryListingController {
             if let Some(columns) = target_columns {
                 lv.set_visible_columns(Some(columns));
             }
-            // #1105: 確定した表示モードと可視カラムから「状態」列の解決ゲートを決める。正規化後の
-            // 実効集合をビューから読む（保存値は Name 必須化・既定フォールバック前）。
+            // #1105 / #1373: 確定した表示モードと可視カラムから解決ゲートに置くロールを決める。
+            // 正規化後の実効集合をビューから読む（保存値は Name 必須化・既定フォールバック前）。
             if let Some(mode) = target_mode {
-                want_sync_status = Some(
-                    crate::presentation::windows::window_state::roles_controller::sync_status_wanted(
+                column_roles = Some(
+                    crate::presentation::windows::window_state::roles_controller::column_roles_wanted(
                         mode,
                         &lv.visible_columns(),
                     ),
@@ -2136,16 +2136,13 @@ impl DirectoryListingController {
                 .roles_updater
                 .set_thumbnails_enabled(view_id, want_thumbnails);
         }
-        // #1105: 同様に「状態」列の解決ゲートも初回バッチで更新する。これを欠くと、旧フォルダーの
-        // gate が列挙完了（`apply_items_to_pane`→seed）まで残り、「状態」列を出していないフォルダー
+        // #1105 / #1373: 同様に可視列の解決ゲートも初回バッチで更新する。これを欠くと、旧フォルダーの
+        // gate が列挙完了（`apply_items_to_pane`→seed）まで残り、対象列を出していないフォルダー
         // でも可視アイテムごとにシェルのプロパティストアを開き続ける（逆向きなら、列を出している
         // フォルダーで列挙完了まで空セルのままになる）。
-        if let Some(want) = want_sync_status {
+        if let Some(roles) = column_roles {
             let view_id = state.ui.pane_manager.panes[pane_idx].tabs[tab_idx].view_id;
-            state
-                .ui
-                .roles_updater
-                .set_sync_status_enabled(view_id, want);
+            state.ui.roles_updater.set_column_roles(view_id, roles);
         }
 
         // #1121: ロール解決層を今表示しているモデルへ揃える。初回バッチはモデルを新フォルダーへ
@@ -4380,10 +4377,10 @@ mod tests {
         let fs = state.services.file_system.clone();
         // 遷移元フォルダーでゲートが立っていた状態を作る。
         let view_id = state.ui.pane_manager.panes[0].active_tab().view_id;
-        state
-            .ui
-            .roles_updater
-            .set_sync_status_enabled(view_id, true);
+        state.ui.roles_updater.set_column_roles(
+            view_id,
+            vec![crate::application::roles_updater::RoleKind::SyncStatus],
+        );
 
         // 保存設定なし＝既定表示（「状態」列は含まない）のフォルダーへ移る。
         let job = JobId::from_raw(1);

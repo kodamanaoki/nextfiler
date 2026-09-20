@@ -97,4 +97,5 @@ pub mod wsl_root_filesystem;
 pub mod xz_provider;
 pub mod zip_provider;
 pub mod zip_utils;
+pub mod zone_identifier;
 pub mod zst_provider;

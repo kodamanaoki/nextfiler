@@ -75,6 +75,9 @@ pub const CREATED: ColumnId = ColumnId("created");
 /// クラウド同期状態列（#1105）。値は非同期のロール解決（`RoleKind::SyncStatus`）で埋まるため
 /// `ItemRoles` には対応フィールドが無い。既定非表示。
 pub const STATUS: ColumnId = ColumnId("status");
+/// `Zone.Identifier` のゾーン列（#1373）。値は非同期のロール解決（`RoleKind::ZoneId`）。
+/// 既定非表示。
+pub const ZONE: ColumnId = ColumnId("zone");
 /// タグ列（`ItemRoles.tags_text`, #1317）。値は同期的に引けるが、供給元は FS の外
 /// （タグストア）なので `RowDecorator` が `ItemRoles` へ埋める。既定非表示。
 pub const TAGS: ColumnId = ColumnId("tags");
@@ -82,7 +85,7 @@ pub const TAGS: ColumnId = ColumnId("tags");
 pub const LOCATION: ColumnId = ColumnId("location");
 
 /// 組み込み列の定義テーブル（#887）。並び順は「基本列の正準順
-/// （Name→Size→Type→Modified→Created→Status→Tags）」で、末尾に自動軸の場所列を置く。
+/// （Name→Size→Type→Modified→Created→Status→Zone→Tags）」で、末尾に自動軸の場所列を置く。
 /// 列を足すときはここへ [`ColumnDef`] を 1 行追加する。
 static BUILTIN_COLUMNS: &[ColumnDef] = &[
     ColumnDef {
@@ -162,6 +165,23 @@ static BUILTIN_COLUMNS: &[ColumnDef] = &[
         resolved_role: Some(RoleKind::SyncStatus),
     },
     ColumnDef {
+        id: ZONE,
+        label_key: "label-col-zone",
+        // 最長ラベルが既定幅で切れないようにする。ja「ローカル イントラネット」は 12 文字
+        // （実測 96dpi 換算で約 150px）、en "Restricted sites" は 16 文字で約 100px。セルは
+        // 左右 `CELL_PADDING`（各 4px）を引くため、これらに余裕を持たせた幅を既定にする。
+        default_width: 160,
+        right_aligned: false,
+        // ソート対象外。値が非同期解決で後から届くため、クリック時点では未解決の行が混ざる。
+        sort_role: None,
+        // 値は `ItemRoles` から導けない。描画は解決済みサイドテーブルから引く（`resolved_role`）。
+        value: |_| "",
+        toggleable: true,
+        // 1 アイテムごとに Zone.Identifier ストリームを開くため、既定では出さない（#1373）。
+        default_visible: false,
+        resolved_role: Some(RoleKind::ZoneId),
+    },
+    ColumnDef {
         id: TAGS,
         label_key: "label-col-tags",
         default_width: 160,
@@ -215,6 +235,7 @@ pub fn toggle_command_id(id: ColumnId) -> Option<usize> {
         MODIFIED => Some(menu::IDM_VIEW_COL_MODIFIED),
         CREATED => Some(menu::IDM_VIEW_COL_CREATED),
         STATUS => Some(menu::IDM_VIEW_COL_STATUS),
+        ZONE => Some(menu::IDM_VIEW_COL_ZONE),
         TAGS => Some(menu::IDM_VIEW_COL_TAGS),
         _ => None,
     }
@@ -326,7 +347,9 @@ mod tests {
     #[test]
     fn config_str_roundtrips_all_builtins() {
         // 全組み込み列が as_str → column_by_config_str で往復すること（config 永続化の安定性）。
-        for id in [NAME, SIZE, TYPE, MODIFIED, CREATED, STATUS, TAGS, LOCATION] {
+        for id in [
+            NAME, SIZE, TYPE, MODIFIED, CREATED, STATUS, ZONE, TAGS, LOCATION,
+        ] {
             assert_eq!(column_by_config_str(id.as_str()), Some(id));
         }
         // 安定文字列値を固定（変えると既存 config が読めなくなる）。
@@ -334,6 +357,7 @@ mod tests {
         assert_eq!(MODIFIED.as_str(), "modified");
         assert_eq!(CREATED.as_str(), "created");
         assert_eq!(STATUS.as_str(), "status");
+        assert_eq!(ZONE.as_str(), "zone");
         assert_eq!(LOCATION.as_str(), "location");
         // 未知・空・大文字は None。
         assert_eq!(column_by_config_str("bogus"), None);
@@ -343,7 +367,9 @@ mod tests {
 
     #[test]
     fn column_index_is_unique_and_bounded_by_the_registry() {
-        let ids = [NAME, SIZE, TYPE, MODIFIED, CREATED, STATUS, TAGS, LOCATION];
+        let ids = [
+            NAME, SIZE, TYPE, MODIFIED, CREATED, STATUS, ZONE, TAGS, LOCATION,
+        ];
         let mut seen = Vec::new();
         for id in ids {
             let index = column_index(id).expect("組み込み列は必ず引ける");
@@ -380,25 +406,26 @@ mod tests {
 
     #[test]
     fn toggleable_columns_are_canonical_base_set() {
-        // トグル可能列は Name→Size→Type→Modified→Created→Status→Tags の正準順、場所列は
-        // 含まない（#836 / #653 / #1317 / #1500）。
+        // トグル可能列は Name→Size→Type→Modified→Created→Status→Zone→Tags の正準順、場所列は
+        // 含まない（#836 / #653 / #1317 / #1500 / #1373）。
         let cols: Vec<ColumnId> = toggleable_columns().collect();
         assert_eq!(
             cols,
-            vec![NAME, SIZE, TYPE, MODIFIED, CREATED, STATUS, TAGS]
+            vec![NAME, SIZE, TYPE, MODIFIED, CREATED, STATUS, ZONE, TAGS]
         );
         assert!(!cols.contains(&LOCATION));
     }
 
     /// 既定表示はトグル可能列より狭い。「状態」列（#1105）は 1 アイテムごとの I/O を伴うため、
-    /// 「タグ」列（#1317）はタグを使っていなければ空列にしかならないため、「作成日時」列（#1500）は
-    /// 供給する FS が限られるため、メニューには並ぶが最初は出ない。
+    /// 「ゾーン」列（#1373）も同じく 1 アイテムごとの I/O を伴うため、「タグ」列（#1317）は
+    /// タグを使っていなければ空列にしかならないため、「作成日時」列（#1500）は供給する FS が
+    /// 限られるため、メニューには並ぶが最初は出ない。
     #[test]
     fn default_columns_exclude_the_optional_columns() {
         let defaults: Vec<ColumnId> = default_columns().collect();
         assert_eq!(defaults, vec![NAME, SIZE, TYPE, MODIFIED]);
         let toggleable: Vec<ColumnId> = toggleable_columns().collect();
-        for hidden in [CREATED, STATUS, TAGS] {
+        for hidden in [CREATED, STATUS, ZONE, TAGS] {
             assert!(toggleable.contains(&hidden), "{hidden:?}");
             assert!(!defaults.contains(&hidden), "{hidden:?}");
         }
@@ -406,15 +433,24 @@ mod tests {
         assert!(defaults.iter().all(|c| toggleable.contains(c)));
     }
 
-    /// 非同期解決の対象列は「状態」列だけ。他の列は `ItemRoles` から同期で値が引ける。
+    /// 非同期解決の対象列は「状態」列と「ゾーン」列だけ。他の列は `ItemRoles` から同期で値が引ける。
     #[test]
-    fn only_the_status_column_is_resolved_asynchronously() {
+    fn only_the_status_and_zone_columns_are_resolved_asynchronously() {
         assert_eq!(resolved_role(STATUS), Some(RoleKind::SyncStatus));
+        assert_eq!(resolved_role(ZONE), Some(RoleKind::ZoneId));
         // タグ（#1317）は供給元が FS の外だが、値はメモリ上のストアから同期で引ける
         // （`RowDecorator` が `ItemRoles` へ埋める）ので非同期解決の経路は通らない。
         for id in [NAME, SIZE, TYPE, MODIFIED, CREATED, TAGS, LOCATION] {
             assert_eq!(resolved_role(id), None, "{id:?}");
         }
+    }
+
+    /// 「ゾーン」列は既定非表示で、トグル可能列に入り、非同期解決ロールを持つ（#1373）。
+    #[test]
+    fn zone_column_is_toggleable_hidden_by_default_and_resolved_asynchronously() {
+        assert_eq!(resolved_role(ZONE), Some(RoleKind::ZoneId));
+        assert!(!default_columns().collect::<Vec<_>>().contains(&ZONE));
+        assert!(toggleable_columns().collect::<Vec<_>>().contains(&ZONE));
     }
 
     /// 非同期解決の列は `value` を使わない。誤って行データを引かないよう空文字であること。
@@ -426,14 +462,16 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(cell_text(STATUS, &roles), "");
+        assert_eq!(cell_text(ZONE, &roles), "");
     }
 
     #[test]
     fn sort_role_maps_columns_and_location_is_unsortable() {
-        // 場所列（#653）・状態列（#1105）・タグ列（#1317）はソートロールを持たない。
-        // 他 5 列は対応ロールを返す。
+        // 場所列（#653）・状態列（#1105）・ゾーン列（#1373）・タグ列（#1317）はソートロールを
+        // 持たない。他 5 列は対応ロールを返す。
         assert_eq!(sort_role(LOCATION), None);
         assert_eq!(sort_role(STATUS), None);
+        assert_eq!(sort_role(ZONE), None);
         assert_eq!(sort_role(TAGS), None);
         assert_eq!(sort_role(NAME), Some(SortRole::Name));
         assert_eq!(sort_role(SIZE), Some(SortRole::Size));

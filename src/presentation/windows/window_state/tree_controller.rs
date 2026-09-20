@@ -3350,6 +3350,7 @@ mod tests {
                 pending_op_labels: Default::default(),
                 job_history: Default::default(),
                 pending_apply_view_props: Default::default(),
+                pending_unblock: Default::default(),
                 pending_folder_sync: Default::default(),
                 pending_file_verify: Default::default(),
                 pending_transfer_report: Default::default(),
@@ -3436,6 +3437,7 @@ mod tests {
                 sync_status_resolver: Arc::new(
                     crate::infrastructure::sync_status::SyncStatusResolver,
                 ),
+                zone_id_resolver: Arc::new(crate::infrastructure::zone_identifier::ZoneIdResolver),
                 overlay_providers: Arc::new(
                     crate::application::overlay_provider::OverlayProviderRegistry::new(),
                 ),

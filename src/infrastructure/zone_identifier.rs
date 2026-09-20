@@ -1,0 +1,313 @@
+//! `Zone.Identifier`（Mark of the Web）ストリームの読み取り・削除（#1373）。
+//!
+//! ゾーンの意味づけ（`ZoneId=<n>` の解釈）は [`crate::domain::zone_identifier`] 側。ここは
+//! OS のファイル API を直に叩く層で、ドメインは `windows` クレートに触れない規約
+//! （`docs/dev/development/guide.md`）のためインフラに置く。
+//!
+//! # 実測（2026-09-20, Windows 11 26200, NTFS）
+//!
+//! - `\\?\<path>:Zone.Identifier` を `GetFileAttributesW` / `CreateFileW`（読み）/
+//!   `DeleteFileW` にそのまま渡せる。存在しないストリームは `ERROR_FILE_NOT_FOUND`。
+//! - **読み取り専用ファイル**のストリームを `DeleteFileW` すると `ERROR_ACCESS_DENIED`。
+//!   `FILE_ATTRIBUTE_READONLY` を外すと消せる。
+//! - ストリーム削除後もファイル本文と `LastWriteTime` は変わらない。
+//! - ディレクトリにも `Zone.Identifier` は付けられ、同じ `DeleteFileW` で消せる。
+//! - 非 NTFS（FAT 等）では `path:stream` の形自体が `ERROR_INVALID_NAME` になる（本機に FAT
+//!   ボリュームが無いため未実測。「無い」扱いにする）。
+//! - **Cloud Files のプレースホルダーはハイドレートしない**（OneDrive の未ハイドレート項目
+//!   `attrs=0x501620` に対して ADS の `CreateFileW`（読み）と `DeleteFileW` を行っても
+//!   `RECALL_ON_DATA_ACCESS` は立ったまま、本文はダウンロードされない）。「ゾーン」列は可視範囲
+//!   の全項目でストリームを開くので、ここが要点——OneDrive フォルダーで列を出しても可視分が
+//!   落ちてくることは無い。
+
+use crate::application::roles_updater::{RoleItem, RoleKind, RoleResolver, RoleValue};
+use crate::domain::error::AppError;
+use crate::domain::file_system::FileType;
+use crate::domain::zone_identifier::ZoneId;
+use crate::infrastructure::local_filesystem::win32_error_codes;
+use crate::infrastructure::win32_path;
+use std::path::Path;
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_INVALID_NAME,
+    ERROR_PATH_NOT_FOUND, GENERIC_READ, HANDLE,
+};
+use windows::Win32::Storage::FileSystem::{
+    CreateFileW, DeleteFileW, FILE_ATTRIBUTE_READONLY, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    GetFileAttributesW, INVALID_FILE_ATTRIBUTES, OPEN_EXISTING, ReadFile, SetFileAttributesW,
+};
+use windows::core::PCWSTR;
+
+const STREAM_NAME: &str = "Zone.Identifier";
+
+/// 開いたストリームハンドルを、関数を抜けるどの経路でも必ず閉じるための RAII 包み
+/// （`authenticode.rs` の `FileHandle` と同じ形）。
+struct OwnedHandle(HANDLE);
+
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        // SAFETY: 保持しているのは自分で開いた有効なハンドルで、以後どの経路でも使わない。
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+/// `path` の `Zone.Identifier` ストリームを指す、NUL 終端の UTF-16 を組み立てる。
+///
+/// **ストリームのパス組み立てはこの 1 か所だけ**（読み・削除・属性照会すべてがここを通る）。
+/// 呼び出し側で既に `local_filesystem::crud::resolved_target` 相当を通した絶対パスを渡す前提で、
+/// この関数自身は正規化しない（`.` / `..` を含む相対パスをそのまま渡すと verbatim 変換の結果が
+/// 呼び出しごとに変わりうる）。
+fn stream_wide(path: &Path) -> Vec<u16> {
+    let mut wide = win32_path::existing_item_wide(path);
+    wide.pop(); // 末尾 NUL を外す。
+    wide.extend(format!(":{STREAM_NAME}").encode_utf16());
+    wide.push(0);
+    wide
+}
+
+/// `path` に `Zone.Identifier` があれば読んでゾーンを返す。
+///
+/// 開けなければ（無い・非 NTFS・アクセス拒否のいずれでも）`None` に倒す——列は「確かにある」
+/// ものだけを出す。ハンドルが開けた後の失敗（`ReadFile`）も同様に `None`。
+///
+/// `path` は一覧（`RoleItem.path`）由来の絶対パスをそのまま受ける。[`remove`] と違って
+/// `crud::resolved_target` を通さないのは、列挙結果のパスは既に FS 境界形の絶対パスで、
+/// 利用者が打った相対パスや `.` / `..` を含む形がここへ来ないため。
+pub fn read(path: &Path) -> Option<ZoneId> {
+    let wide = stream_wide(path);
+    // SAFETY: `wide` は NUL 終端 UTF-16 として呼び出し中は生存する。
+    let handle = unsafe {
+        CreateFileW(
+            PCWSTR(wide.as_ptr()),
+            GENERIC_READ.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT,
+            None,
+        )
+    }
+    .ok()?;
+    let handle = OwnedHandle(handle);
+
+    let mut buf = [0u8; 4096];
+    let mut read_len: u32 = 0;
+    // SAFETY: `handle` は直前に開いた有効なハンドル、`buf` は有効なバッファ。
+    if unsafe { ReadFile(handle.0, Some(&mut buf), Some(&mut read_len), None) }.is_err() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&buf[..read_len as usize]);
+    Some(ZoneId::parse(&text))
+}
+
+/// 「消すものが無い」を表す Win32 エラー。ストリームが無い（`FILE_NOT_FOUND`）、非 NTFS で
+/// `path:stream` の形自体が受け付けられない（`INVALID_NAME`）、再帰走査の途中で親フォルダーごと
+/// 消えた（`PATH_NOT_FOUND`）のどれも、ジョブにとっては「解除するものが無かった」で同じ。
+fn is_absent(code: u32) -> bool {
+    code == ERROR_FILE_NOT_FOUND.0 || code == ERROR_INVALID_NAME.0 || code == ERROR_PATH_NOT_FOUND.0
+}
+
+/// `path` の `Zone.Identifier` ストリームを削除する。消したら `Ok(true)`、元から無ければ
+/// `Ok(false)`（[`is_absent`]）。読み取り専用ファイルは属性を一時的に外して再試行する（実測）。
+pub fn remove(path: &Path) -> Result<bool, AppError> {
+    let stream = stream_wide(path);
+    // SAFETY: `stream` は NUL 終端 UTF-16 として呼び出し中は生存する。
+    match unsafe { DeleteFileW(PCWSTR(stream.as_ptr())) } {
+        Ok(()) => Ok(true),
+        Err(e) => match win32_error_codes::win32_code(&e) {
+            Some(code) if is_absent(code) => Ok(false),
+            Some(code) if code == ERROR_ACCESS_DENIED.0 => {
+                remove_after_clearing_readonly(path, &stream)
+            }
+            _ => Err(AppError::Io(e.into())),
+        },
+    }
+}
+
+/// [`remove`] が `ERROR_ACCESS_DENIED` を受けたときの再試行。
+///
+/// 属性を照会し、`FILE_ATTRIBUTE_READONLY` が立っていなければ（＝別の理由での拒否）元の
+/// エラーをそのまま返す。立っていれば外して再試行し、**削除の成否に関わらず**元の属性へ戻す。
+/// 属性の復元自体が失敗したら、削除の結果よりそれを優先して知らせる（呼び出し元に「属性が
+/// 変わったままかもしれない」ことを伝えるため）。
+fn remove_after_clearing_readonly(path: &Path, stream: &[u16]) -> Result<bool, AppError> {
+    let attr_wide = win32_path::existing_item_wide(path);
+    // SAFETY: `attr_wide` は NUL 終端 UTF-16 として呼び出し中は生存する。
+    let original = unsafe { GetFileAttributesW(PCWSTR(attr_wide.as_ptr())) };
+    if original == INVALID_FILE_ATTRIBUTES || original & FILE_ATTRIBUTE_READONLY.0 == 0 {
+        return Err(AppError::Io(std::io::Error::from_raw_os_error(
+            ERROR_ACCESS_DENIED.0 as i32,
+        )));
+    }
+
+    let cleared = FILE_FLAGS_AND_ATTRIBUTES(original & !FILE_ATTRIBUTE_READONLY.0);
+    // SAFETY: 上と同じ `attr_wide` を使う。
+    if let Err(e) = unsafe { SetFileAttributesW(PCWSTR(attr_wide.as_ptr()), cleared) } {
+        return Err(AppError::Io(e.into()));
+    }
+
+    // SAFETY: `stream` は呼び出し元 (`remove`) が組んだ NUL 終端 UTF-16 で、呼び出し中は生存する。
+    let delete_outcome = match unsafe { DeleteFileW(PCWSTR(stream.as_ptr())) } {
+        Ok(()) => Ok(true),
+        Err(e) => match win32_error_codes::win32_code(&e) {
+            Some(code) if is_absent(code) => Ok(false),
+            _ => Err(AppError::Io(e.into())),
+        },
+    };
+
+    let original_flags = FILE_FLAGS_AND_ATTRIBUTES(original);
+    // SAFETY: 同じ `attr_wide`。
+    if let Err(e) = unsafe { SetFileAttributesW(PCWSTR(attr_wide.as_ptr()), original_flags) } {
+        return Err(AppError::Io(e.into()));
+    }
+
+    delete_outcome
+}
+
+/// `RoleKind::ZoneId` の解決バックエンド（#1373）。
+pub struct ZoneIdResolver;
+
+impl RoleResolver for ZoneIdResolver {
+    fn resolve(&self, item: &RoleItem, kind: RoleKind) -> Result<RoleValue, AppError> {
+        if kind != RoleKind::ZoneId {
+            return Ok(RoleValue::ZoneId(None));
+        }
+        Ok(RoleValue::ZoneId(zone_id_for(item)))
+    }
+}
+
+/// 1 アイテム分の Zone.Identifier ゾーン。`sync_status.rs` の `sync_status_for` と同じ理由で、
+/// 仮想パス（実体がローカルに無いか触ると副作用がある）と `..`（[`FileType::ParentDir`]）は
+/// 対象外。
+pub fn zone_id_for(item: &RoleItem) -> Option<ZoneId> {
+    if item.is_virtual || item.file_type == FileType::ParentDir {
+        return None;
+    }
+    read(&item.path)
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use std::fs::File;
+    use std::io::Write;
+
+    fn write_zone_identifier(path: &Path, body: &str) {
+        let stream_path = format!("{}:Zone.Identifier", path.display());
+        let mut f = File::create(&stream_path).expect("create Zone.Identifier stream");
+        f.write_all(body.as_bytes()).expect("write stream body");
+    }
+
+    fn role_item(path: std::path::PathBuf, file_type: FileType, is_virtual: bool) -> RoleItem {
+        RoleItem {
+            index: 0,
+            name: path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            path,
+            file_type,
+            is_virtual,
+            thumb_size: 0,
+        }
+    }
+
+    #[test]
+    fn read_returns_none_without_a_stream() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("plain.txt");
+        std::fs::write(&path, b"x").unwrap();
+        assert_eq!(read(&path), None);
+    }
+
+    #[test]
+    fn read_parses_an_existing_stream() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("downloaded.txt");
+        std::fs::write(&path, b"x").unwrap();
+        write_zone_identifier(&path, "[ZoneTransfer]\r\nZoneId=3\r\n");
+        assert_eq!(read(&path), Some(ZoneId::Internet));
+    }
+
+    #[test]
+    fn remove_returns_false_when_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("plain.txt");
+        std::fs::write(&path, b"x").unwrap();
+        assert!(!remove(&path).unwrap());
+    }
+
+    #[test]
+    fn remove_deletes_the_stream_and_keeps_the_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("downloaded.txt");
+        std::fs::write(&path, b"hello").unwrap();
+        write_zone_identifier(&path, "[ZoneTransfer]\r\nZoneId=3\r\n");
+        let before_modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+
+        assert!(remove(&path).unwrap());
+
+        assert_eq!(read(&path), None);
+        assert_eq!(std::fs::read(&path).unwrap(), b"hello");
+        let after_modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        assert_eq!(before_modified, after_modified);
+    }
+
+    #[test]
+    fn remove_clears_and_restores_readonly() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("downloaded.txt");
+        std::fs::write(&path, b"hello").unwrap();
+        write_zone_identifier(&path, "[ZoneTransfer]\r\nZoneId=3\r\n");
+
+        let mut perms = std::fs::metadata(&path).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&path, perms).unwrap();
+
+        assert!(remove(&path).unwrap());
+        assert_eq!(read(&path), None);
+        assert!(
+            std::fs::metadata(&path).unwrap().permissions().readonly(),
+            "削除後も READONLY が立っていること"
+        );
+
+        // 後片付け: TempDir の Drop が読み取り専用ファイルを消せるようにしておく。
+        #[allow(clippy::permissions_set_readonly_false)]
+        {
+            let mut perms = std::fs::metadata(&path).unwrap().permissions();
+            perms.set_readonly(false);
+            std::fs::set_permissions(&path, perms).unwrap();
+        }
+    }
+
+    #[test]
+    fn remove_works_on_a_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("subdir");
+        std::fs::create_dir(&sub).unwrap();
+        write_zone_identifier(&sub, "[ZoneTransfer]\r\nZoneId=3\r\n");
+
+        assert_eq!(read(&sub), Some(ZoneId::Internet));
+        assert!(remove(&sub).unwrap());
+        assert_eq!(read(&sub), None);
+    }
+
+    #[test]
+    fn zone_id_for_skips_virtual_and_parent_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("downloaded.txt");
+        std::fs::write(&path, b"x").unwrap();
+        write_zone_identifier(&path, "[ZoneTransfer]\r\nZoneId=3\r\n");
+
+        let virtual_item = role_item(path.clone(), FileType::File, true);
+        assert_eq!(zone_id_for(&virtual_item), None);
+
+        let parent_item = role_item(path.clone(), FileType::ParentDir, false);
+        assert_eq!(zone_id_for(&parent_item), None);
+
+        let normal_item = role_item(path, FileType::File, false);
+        assert_eq!(zone_id_for(&normal_item), Some(ZoneId::Internet));
+    }
+}

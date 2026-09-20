@@ -96,6 +96,7 @@ struct RoleResolvers {
     icon: std::sync::Arc<dyn crate::application::roles_updater::RoleResolver>,
     thumbnail: std::sync::Arc<dyn crate::application::roles_updater::RoleResolver>,
     sync_status: std::sync::Arc<dyn crate::application::roles_updater::RoleResolver>,
+    zone_id: std::sync::Arc<dyn crate::application::roles_updater::RoleResolver>,
 }
 
 impl RoleResolvers {
@@ -104,6 +105,7 @@ impl RoleResolvers {
             icon: state.services.role_resolver.clone(),
             thumbnail: state.services.thumbnail_resolver.clone(),
             sync_status: state.services.sync_status_resolver.clone(),
+            zone_id: state.services.zone_id_resolver.clone(),
         }
     }
 
@@ -116,23 +118,29 @@ impl RoleResolvers {
             RoleKind::Icon => self.icon.clone(),
             RoleKind::Thumbnail => self.thumbnail.clone(),
             RoleKind::SyncStatus => self.sync_status.clone(),
+            RoleKind::ZoneId => self.zone_id.clone(),
         }
     }
 }
 
-/// 「状態」列（#1105）のロール解決を投入すべきビューか。
+/// 可視列（`ColumnDef.resolved_role`）が要求する解決ロールの集合（#1105 / #1373）。
 ///
-/// 列を持つのは詳細（List）モードだけなので、可視集合に `STATUS` が入っていてもグリッド/ツリーでは
-/// 投入しない。列を出していないフォルダーで 1 アイテムごとのシェル I/O を走らせないためのゲートで、
-/// ここが甘いと「見えない列のために全項目のプロパティストアを開く」状態になる。表示モードと
-/// 可視集合だけから決まる純粋関数にして、ビュー無しで直接テストできるようにしている。
-pub(crate) fn sync_status_wanted(
+/// 列を持つのは詳細（List）モードだけなので、可視集合に非同期解決列が入っていてもグリッド/
+/// ツリーでは投入しない。列を出していないフォルダーで 1 アイテムごとのシェル I/O を走らせない
+/// ためのゲートで、ここが甘いと「見えない列のために全項目のプロパティストアを開く」状態になる。
+/// 表示モードと可視集合だけから決まる純粋関数にして、ビュー無しで直接テストできるようにしている。
+pub(crate) fn column_roles_wanted(
     mode: crate::presentation::itemviews::item_list_view::ViewMode,
     visible_columns: &[crate::presentation::itemviews::columns::ColumnId],
-) -> bool {
+) -> Vec<crate::application::roles_updater::RoleKind> {
     use crate::presentation::itemviews::item_list_view::ViewMode;
-    mode == ViewMode::List
-        && visible_columns.contains(&crate::presentation::itemviews::columns::STATUS)
+    if mode != ViewMode::List {
+        return Vec::new();
+    }
+    visible_columns
+        .iter()
+        .filter_map(|c| crate::presentation::itemviews::columns::resolved_role(*c))
+        .collect()
 }
 
 /// 解決済みの同期状態を「状態」列のセルテキストへ整形する（#1105）。
@@ -145,6 +153,15 @@ pub(crate) fn sync_status_cell_text(
     status
         .and_then(|s| s.label_key())
         .map(crate::infrastructure::i18n::tr)
+        .unwrap_or_default()
+}
+
+/// 解決済みのゾーンを「ゾーン」列のセルテキストへ整形する（#1373）。
+///
+/// `None`（ストリームを持たない項目）は空文字＝空セル。ラベルは列ヘッダーと同じく動的キー解決
+/// （`fl!` はリテラル専用）。
+pub(crate) fn zone_cell_text(zone: Option<crate::domain::zone_identifier::ZoneId>) -> String {
+    zone.map(|z| crate::infrastructure::i18n::tr(z.label_key()))
         .unwrap_or_default()
 }
 
@@ -187,9 +204,9 @@ impl RolesController {
             return;
         };
         let view_id = pane.active_tab().view_id;
-        // #1105: 「状態」列が実際に描かれるフォルダーかどうか。列適用後のビューの実効集合から採る
+        // #1105 / #1373: 可視列が要求する解決ロール。列適用後のビューの実効集合から採る
         // （保存値は正規化前で、Name 必須化や既定へのフォールバックを経ていないため）。
-        let mut want_sync_status = false;
+        let mut column_roles = Vec::new();
         if let Some(lv) = pane.active_tab().list_view.as_ref() {
             // #535: このフォルダーの保存済みモードをビューへ適用する（詳細⇄グリッド）。以降の
             // viewport_range はグリッドなら多列基準になるため、role 投入範囲の算出前に適用する。
@@ -212,7 +229,7 @@ impl RolesController {
                     .as_ref()
                     .unwrap_or(&std::collections::BTreeMap::new()),
             );
-            want_sync_status = sync_status_wanted(target_mode, &lv.visible_columns());
+            column_roles = column_roles_wanted(target_mode, &lv.visible_columns());
         }
         // #535: グリッド表示のフォルダーだけサムネイル生成ゲートを ON にする。以降の
         // submit_role_jobs / update_viewport が可視範囲へ Thumbnail を投入する（詳細は Icon のみ）。
@@ -222,12 +239,12 @@ impl RolesController {
             .ui
             .roles_updater
             .set_thumbnails_enabled(view_id, want_thumbnails);
-        // #1105: 「状態」列を出すフォルダーだけ同期状態の解決ゲートを ON にする。列が無いのに
-        // 投入すると、可視アイテムごとにシェルのプロパティストアを開く I/O が無駄に走る。
+        // #1105 / #1373: 可視列が要求する解決ロールだけをゲートに置く。列が無いのに投入すると、
+        // 可視アイテムごとにシェルのプロパティストアを開く I/O が無駄に走る。
         state
             .ui
             .roles_updater
-            .set_sync_status_enabled(view_id, want_sync_status);
+            .set_column_roles(view_id, column_roles);
         RolesController::seed_role_items_for_pane(state, pane_index);
     }
 
@@ -592,6 +609,18 @@ impl RolesController {
                     );
                     Vec::new()
                 }
+                // Zone.Identifier のゾーン（#1373）をビュー側のセルテキスト側テーブルへ格納する。
+                (
+                    crate::application::roles_updater::RoleKind::ZoneId,
+                    crate::application::roles_updater::RoleValue::ZoneId(zone),
+                ) => {
+                    lv.apply_resolved_cell_text(
+                        index,
+                        crate::presentation::itemviews::columns::ZONE,
+                        zone_cell_text(zone),
+                    );
+                    Vec::new()
+                }
                 // kind と value の不整合（フォールバック等）は破棄。
                 _ => Vec::new(),
             }
@@ -692,17 +721,31 @@ mod tests {
     use crate::presentation::itemviews::item_list_view::ViewMode;
     use std::path::PathBuf;
 
-    /// 「状態」列の解決ゲートは **詳細（List）モードで列が可視のとき** だけ立つ（#1105）。
+    /// 列の解決ゲートは **詳細（List）モードで列が可視のとき** だけ立つ（#1105 / #1373）。
     /// グリッド／ツリーには列そのものが無いので、可視集合に残っていても投入しない。
     #[test]
-    fn sync_status_is_wanted_only_for_the_list_mode_with_the_status_column() {
+    fn column_roles_are_wanted_only_for_the_list_mode_with_the_status_column() {
+        use crate::application::roles_updater::RoleKind;
         let with_status = [columns::NAME, columns::STATUS];
         let without = [columns::NAME, columns::SIZE];
-        assert!(sync_status_wanted(ViewMode::List, &with_status));
-        assert!(!sync_status_wanted(ViewMode::List, &without));
+        assert_eq!(
+            column_roles_wanted(ViewMode::List, &with_status),
+            vec![RoleKind::SyncStatus]
+        );
+        assert_eq!(column_roles_wanted(ViewMode::List, &without), Vec::new());
         for mode in [ViewMode::Grid, ViewMode::Tree] {
-            assert!(!sync_status_wanted(mode, &with_status), "{mode:?}");
+            assert_eq!(
+                column_roles_wanted(mode, &with_status),
+                Vec::new(),
+                "{mode:?}"
+            );
         }
+        // 複数の非同期解決列が可視なら、可視順にすべて要求される（#1373）。
+        let with_status_and_zone = [columns::NAME, columns::STATUS, columns::ZONE];
+        assert_eq!(
+            column_roles_wanted(ViewMode::List, &with_status_and_zone),
+            vec![RoleKind::SyncStatus, RoleKind::ZoneId]
+        );
     }
 
     /// 既知の状態はラベルへ、未知値・状態なしは空セルへ落ちる（#1105）。未知値にラベルを当てると、
@@ -724,6 +767,21 @@ mod tests {
         }
         assert_eq!(sync_status_cell_text(Some(SyncStatus::Unknown(7))), "");
         assert_eq!(sync_status_cell_text(None), "");
+    }
+
+    /// 全ゾーン値（`ZoneId::Unknown` を含む）はラベルへ、ストリームを持たない項目（`None`）は
+    /// 空セルへ落ちる（#1373）。`SyncStatus` と違い `ZoneId::Unknown` にも「不明なゾーン」の
+    /// ラベルがあるので、空セルになるのは `None` だけ。
+    #[test]
+    fn zone_cell_text_maps_every_zone_and_blanks_none() {
+        use crate::domain::zone_identifier::ZoneId;
+        for z in ZoneId::ALL {
+            assert!(
+                !zone_cell_text(Some(*z)).is_empty(),
+                "{z:?} にはラベルが要る"
+            );
+        }
+        assert_eq!(zone_cell_text(None), "");
     }
 
     /// 「状態」列のラベルキーが en/ja 双方の ftl に定義されていること（#1105）。
@@ -753,6 +811,32 @@ mod tests {
             .iter()
             .filter_map(|s| s.label_key()),
         );
+        for (lang, catalog) in [("en", EN), ("ja", JA)] {
+            for key in &keys {
+                assert!(
+                    catalog
+                        .lines()
+                        .any(|l| l.trim_start().starts_with(&format!("{key} ="))),
+                    "{lang} の ftl に `{key}` が無い"
+                );
+            }
+        }
+    }
+
+    /// 「ゾーン」列のラベルキーと全ゾーン値のラベルキーが en/ja 双方の ftl に定義されていること
+    /// （#1373）。理由は `status_column_labels_exist_in_both_catalogs` と同じ
+    /// （動的キー解決なのでビルドは通ってしまう）。
+    #[test]
+    fn every_zone_label_key_exists_in_both_catalogs() {
+        use crate::domain::zone_identifier::ZoneId;
+        const EN: &str = include_str!("../../../../assets/i18n/en/nextfiler.ftl");
+        const JA: &str = include_str!("../../../../assets/i18n/ja/nextfiler.ftl");
+        let mut keys: Vec<&str> = vec![
+            columns::column_def(columns::ZONE)
+                .expect("ゾーン列がレジストリに在ること")
+                .label_key,
+        ];
+        keys.extend(ZoneId::ALL.iter().map(|z| z.label_key()));
         for (lang, catalog) in [("en", EN), ("ja", JA)] {
             for key in &keys {
                 assert!(
@@ -835,6 +919,46 @@ mod tests {
             },
         );
         assert!(cells.lock().unwrap().is_empty());
+    }
+
+    /// `AppMessage::RoleResolved` のゾーンが、**安定 ID と「ゾーン」列**をキーにビューへ届く
+    /// （#1373）。`resolved_sync_status_reaches_the_view_keyed_by_stable_id_and_column` と同形。
+    #[test]
+    fn resolved_zone_id_reaches_the_view_keyed_by_stable_id_and_column() {
+        use crate::application::job_manager::RoleResolvedPayload;
+        use crate::application::roles_updater::{RoleKind, RoleValue};
+        use crate::domain::zone_identifier::ZoneId;
+        use crate::presentation::windows::window_state::pane_test_support::{
+            create_test_state, in_flight_job, mk_item, seed_list_with_viewport_observing_cells,
+        };
+        use crate::presentation::windows::window_state::view_settings_controller::ViewSettingsController;
+
+        let mut state = create_test_state();
+        let items: Vec<crate::domain::FileItem> =
+            (0..10).map(|i| mk_item(&format!("f{i}.txt"))).collect();
+        let cells = seed_list_with_viewport_observing_cells(&mut state, items, 5);
+        ViewSettingsController::toggle_column(&mut state, columns::ZONE);
+        let view_id = state.ui.pane_manager.panes[0].active_tab().view_id;
+        let job_id = in_flight_job(&state, 3, RoleKind::ZoneId);
+
+        RolesController::handle_role_resolved(
+            &mut state,
+            RoleResolvedPayload {
+                job_id,
+                view_id,
+                index: 3,
+                kind: RoleKind::ZoneId,
+                value: RoleValue::ZoneId(Some(ZoneId::Internet)),
+            },
+        );
+
+        let cells = cells.lock().unwrap();
+        assert_eq!(
+            cells.get(&(3, columns::ZONE)).map(String::as_str),
+            Some(zone_cell_text(Some(ZoneId::Internet)).as_str()),
+            "安定 ID 3 の「ゾーン」列へローカライズ済みラベルが載ること"
+        );
+        assert_eq!(cells.len(), 1, "他の行・他の列へは載らないこと");
     }
 
     /// WSL のディストリビューション共有ルートは virtual 扱い＝シェル API に渡さない

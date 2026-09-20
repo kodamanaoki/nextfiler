@@ -157,6 +157,8 @@ impl RoleResolver for ThumbnailResolver {
             RoleKind::Icon => Ok(self.icon_fallback(item)),
             // クラウド同期状態（#1105）は `SyncStatusResolver` の担当。ここへ来たら「状態なし」。
             RoleKind::SyncStatus => Ok(RoleValue::SyncStatus(None)),
+            // Zone.Identifier のゾーン（#1373）は `ZoneIdResolver` の担当。ここへ来たら「状態なし」。
+            RoleKind::ZoneId => Ok(RoleValue::ZoneId(None)),
         }
     }
 }

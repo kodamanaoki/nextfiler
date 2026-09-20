@@ -1902,6 +1902,21 @@ pub const COMMANDS: &[Command] = &[
         checked: None,
     },
     Command {
+        id: menu::IDM_FILE_UNBLOCK,
+        name: "unblock",
+        name_key: "cmd-file-unblock",
+        menu_key: Some("menu-file-unblock"),
+        glyph: None,
+        accel_key: None,
+        // Zone.Identifier の削除は対象そのものへの書き込み。
+        aliases: &["zone", "motw", "remove-zone-id"],
+        in_palette: true,
+        scope: Scope::List,
+        category: Category::FileOps,
+        enabled: needs_writable_target,
+        checked: None,
+    },
+    Command {
         id: menu::IDM_PIN_FOLDER,
         name: "pin-folder",
         name_key: "cmd-pin-folder",
@@ -4008,6 +4023,7 @@ mod tests {
             menu::IDM_BATCH_RENAME,
             menu::IDM_FILE_DUPLICATE,
             menu::IDM_FILE_TIMESTAMP,
+            menu::IDM_FILE_UNBLOCK,
             // 移動は出所の削除を伴うので不可。
             menu::IDM_EDIT_MOVE,
         ] {
@@ -4084,6 +4100,7 @@ mod tests {
             menu::IDM_BATCH_RENAME,
             menu::IDM_FILE_DUPLICATE,
             menu::IDM_FILE_TIMESTAMP,
+            menu::IDM_FILE_UNBLOCK,
         ] {
             assert!(
                 !enabled(id, &pinned),
@@ -5323,6 +5340,7 @@ mod tests {
             menu::IDM_EDIT_MOVE,
             menu::IDM_FILE_DUPLICATE,
             menu::IDM_FILE_TIMESTAMP,
+            menu::IDM_FILE_UNBLOCK,
         ] {
             assert!(!enabled(id, &bin), "ごみ箱で id={id} まで開いている");
         }

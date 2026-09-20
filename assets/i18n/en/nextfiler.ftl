@@ -40,6 +40,9 @@ toast-join-unsupported = Joining is not supported in this location
 toast-join-needs-single-file = Select a single part to join
 toast-join-not-a-part = Not a numbered part (.001, .002, ...): {$name}
 toast-attr-unsupported = Attribute change is not supported in this location
+# Unblock (Zone.Identifier removal, #1373)
+toast-unblock-unsupported = Unblock is not supported in this location
+toast-unblock-done = Unblocked {$count} item(s)
 toast-properties-unsupported = Showing properties is not supported in this location
 toast-timestamp-unsupported = Timestamp change is not supported in this location
 toast-timestamp-shift-skipped = {$count} item(s) could not be shifted (the original timestamp is unknown, or the result falls outside the supported range)
@@ -222,6 +225,7 @@ menu-open-in-explorer = Open in File Explorer(&X)
 menu-file-extract = Extract(&U)...
 menu-file-split = Split File(&S)...
 menu-file-join = Join Files(&J)...
+menu-file-unblock = Unblock(&I)
 menu-user-commands = User Commands(&U)...
 # Notification history (#1411). N is the mnemonic still free in the Tools menu.
 menu-notifications = Notification History(&N)...
@@ -353,6 +357,7 @@ cmd-file-extract = Extract
 cmd-file-split = Split File
 cmd-file-join = Join Files
 cmd-file-timestamp = Change Timestamp
+cmd-file-unblock = Unblock
 cmd-pin-folder = Toggle Pinned Folder
 cmd-transfer-registered-copy = Copy to Registered Folder
 cmd-transfer-registered-move = Move to Registered Folder
@@ -772,6 +777,7 @@ shellnew-generic-type = {$ext} File
 shellnew-item-name = New {$kind}
 op-change-attributes = Change Attributes
 op-update-timestamps = Change Timestamps
+op-unblock = Unblock
 
 error-io = I/O error occurred: {$message}
 error-io-title = I/O error
@@ -991,6 +997,7 @@ progress-operation-delete = Deleting...
 progress-operation-delete-permanent = Deleting permanently...
 progress-operation-shortcut = Creating shortcut...
 progress-operation-link = Creating link...
+progress-operation-unblock = Unblocking...
 # Default shortcut filename suffix (Explorer-style: "<name> - Shortcut.lnk").
 shortcut-name-suffix = {" "}- Shortcut
 # Right-button drag drop menu (#590, Explorer-style).
@@ -1077,9 +1084,14 @@ progress-remaining-jobs = {" "}({$count} queued)
 # Apply view settings recursively to a subtree (#485, Dolphin ApplyViewPropsJob equivalent)
 progress-operation-apply-viewprops = Applying view settings...
 apply-viewprops-progress = Processing {$count} folders...
+# Progress while collecting the targets of an unblock (Zone.Identifier removal) job (#1373).
+unblock-progress-collecting = Collecting targets... ({$count})
 menu-view-apply-viewprops = Apply view settings to all subfolders(&S)
 confirm-apply-viewprops-title = Apply view settings to subtree
 confirm-apply-viewprops-message = Apply the current view settings (view mode, sorting, columns, hidden files) to every subfolder below this folder? Each subfolder's individual settings will be overwritten.
+# Unblock confirmation, shown only when the selection contains folders (#1373)
+confirm-unblock-title = Unblock
+confirm-unblock-message = Remove the Mark of the Web (Zone.Identifier) from {$count} selected item(s)? Folders are processed recursively: every file and subfolder inside them will be unblocked too (junctions and symbolic links are not followed).
 confirm-edit-many-title = Edit multiple files
 confirm-edit-many-message = Open { $count } files in the editor?
 confirm-user-command-many-title = Run the command repeatedly
@@ -1120,6 +1132,7 @@ label-col-type = Type
 label-col-modified = Modified
 label-col-created = Created
 label-col-status = Status
+label-col-zone = Zone
 label-col-tags = Tags
 label-col-location = Location
 
@@ -1129,6 +1142,14 @@ sync-status-available = Available on this device
 sync-status-always-available = Always available on this device
 sync-status-pending = Sync pending
 sync-status-excluded = Excluded (not syncing)
+
+# Zone.Identifier (Mark of the Web) security zones (#1373)
+zone-local-machine = Local computer
+zone-intranet = Local intranet
+zone-trusted = Trusted sites
+zone-internet = Internet
+zone-restricted = Restricted sites
+zone-unknown = Unknown zone
 
 # Item state overlays (#479). Info-tip heading and the meaning of one badge.
 overlay-tip-label = State

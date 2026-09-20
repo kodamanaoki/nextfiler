@@ -86,6 +86,16 @@ pub fn set_attributes(path: &Path, attributes: u32) -> Result<(), AppError> {
     }
 }
 
+/// `path` の `Zone.Identifier`（Mark of the Web）ストリームを削除する（#1373）。
+///
+/// [`set_attributes`] と同じく [`resolved_target`] を通してから
+/// [`crate::infrastructure::zone_identifier::remove`] へ委譲する——ストリームのパス組み立て自体は
+/// あちらの `stream_wide` 1 か所に集約してある。
+pub fn remove_zone_identifier(path: &Path) -> Result<bool, AppError> {
+    let path = resolved_target(path);
+    crate::infrastructure::zone_identifier::remove(&path)
+}
+
 /// ディレクトリを作成し、**実際に作成したパス**を返す。
 ///
 /// 戻り値は入力ではなく正規化後のパス。呼び出し側で正規化をやり直すと、この関数の

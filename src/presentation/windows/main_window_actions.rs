@@ -994,6 +994,16 @@ impl MainWindowActions {
                         &crate::fl!("menu-file-properties"),
                         glyph::PROPERTIES,
                     );
+                    // ブロックの解除（#1373）。`Zone.Identifier` は NTFS の ADS なので、
+                    // 一覧の項目が OS のパスを持つときだけ出す。ごみ箱の項目は元の場所へ
+                    // 戻る前提のもので出さない。
+                    let builder = if FileOperationController::local_physical_source_ok(state, idx)
+                        && !is_in_recycle_bin
+                    {
+                        builder.add_item(menu::IDM_FILE_UNBLOCK, &crate::fl!("menu-file-unblock"))
+                    } else {
+                        builder
+                    };
                     // タグ（#1317）。ごみ箱の中の項目は元の場所へ戻る前提のもので、
                     // 今のパスに付けても復元後には残らないため出さない。設定オフ・
                     // ハイコントラストでも出さない（付けても見えないため）。

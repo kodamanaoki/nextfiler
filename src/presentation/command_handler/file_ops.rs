@@ -286,6 +286,10 @@ dispatch_commands! {
     menu::IDM_FILE_TIMESTAMP => {
         FilePropertiesController::handle_update_timestamp(state, active_idx, window);
     }
+    // ブロックの解除（#1373）。
+    menu::IDM_FILE_UNBLOCK => {
+        FilePropertiesController::handle_unblock(state, active_idx, window);
+    }
     menu::IDM_PIN_FOLDER => {
         FileOperationController::handle_toggle_pinned_folder(state, window);
     }

@@ -2521,6 +2521,20 @@ pub trait WritableFileSystem: Send + Sync {
         false
     }
 
+    /// この FS が `Zone.Identifier`（Mark of the Web）の除去を受け付けるか（#1373）。
+    ///
+    /// 既定 `false`。**ここに FS 名を並べない**（[`timestamp_change_support`](Self::timestamp_change_support)
+    /// の doc と同じ規約）。
+    fn supports_zone_identifier_removal(&self) -> bool {
+        false
+    }
+
+    /// `path` の `Zone.Identifier` ストリームを削除する（#1373）。消したら `Ok(true)`、
+    /// 元から無ければ `Ok(false)`。既定は非対応。
+    fn remove_zone_identifier(&self, _path: &Path) -> Result<bool, AppError> {
+        Err(AppError::Unsupported)
+    }
+
     /// リンク（シンボリックリンク / ハードリンク / ジャンクション）を作れるか（#1342）。
     /// 既定は偽。真を返す FS は [`create_link`](Self::create_link) を実装する。
     fn supports_link_creation(&self) -> bool {

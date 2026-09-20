@@ -32,6 +32,7 @@ impl FileOperationLogic {
             op::UPDATE_TIMESTAMPS => crate::fl!("dialog-timestamp-title"),
             op::CREATE_SHORTCUTS => crate::fl!("cmd-create-shortcut"),
             op::CREATE_LINKS => crate::fl!("cmd-create-link"),
+            op::UNBLOCK_ITEMS => crate::fl!("op-unblock"),
             _ => crate::fl!("op-unknown", op_type = (op_type as i32)),
         }
     }
@@ -75,6 +76,7 @@ mod tests {
             (op::UPDATE_TIMESTAMPS, "dialog-timestamp-title"),
             (op::CREATE_SHORTCUTS, "cmd-create-shortcut"),
             (op::CREATE_LINKS, "cmd-create-link"),
+            (op::UNBLOCK_ITEMS, "op-unblock"),
         ];
 
         for (op_type, expected_key) in test_cases {

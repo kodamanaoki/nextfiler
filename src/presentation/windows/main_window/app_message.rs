@@ -520,6 +520,15 @@ pub enum ModalDialogKind {
         current: crate::domain::virtual_path::VirtualPath,
         fs: std::sync::Arc<dyn crate::domain::FileSystem>,
     },
+    /// ブロックの解除（`Zone.Identifier` の一括削除, #1373）の確認。選択にフォルダーが
+    /// 含まれるときだけ投函される（配下を再帰する旨を訊く。ファイルだけなら無確認で投入）。
+    ///
+    /// **対象は押した時点で確定させる**（`ApplyViewPropsConfirm` と同じ作法）。モーダル中も
+    /// 一覧の再列挙は配送されるので、閉じた後に選択を引き直すと別の項目を解除する。
+    UnblockConfirm {
+        fs: std::sync::Arc<dyn crate::domain::FileSystem>,
+        items: Vec<crate::domain::FileItem>,
+    },
     /// 複数件をまとめて編集で開くときの確認（#1371 の受け皿, 投函は #1957）。
     ///
     /// 起動の計画は押した時点で確定済み。配送先は訊いて起動するだけで `WindowState` を要らない。

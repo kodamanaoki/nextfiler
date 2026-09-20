@@ -83,6 +83,8 @@ pub const MARK_CONSUMING_COMMANDS: &[(usize, MarkTarget)] = &[
     // いう**別のコマンド**で、そちらはマークを見ないので表に載せない。
     (menu::IDM_FILE_PROPERTIES, MarkTarget::ListOnly),
     (menu::IDM_FILE_TIMESTAMP, MarkTarget::ListOnly),
+    // ブロックの解除（#1373）も `collect_targets` から採る一覧版。
+    (menu::IDM_FILE_UNBLOCK, MarkTarget::ListOnly),
 ];
 
 /// [`MARK_CONSUMING_COMMANDS`] の各コマンドが**対象をどこから採るか**（#1484）。
