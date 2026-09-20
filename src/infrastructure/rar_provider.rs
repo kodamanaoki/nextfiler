@@ -41,7 +41,7 @@ impl RarArchiveProvider {
         &self,
         archive_path: &Path,
     ) -> Result<OpenArchive<List, CursorBeforeHeader>, AppError> {
-        let key = self.password.password_for(archive_path);
+        let key = self.key(archive_path)?;
         self.archive(archive_path, key.as_deref())
             .open_for_listing()
             .map_err(|e| classify(e, archive_path))
@@ -53,15 +53,49 @@ impl RarArchiveProvider {
         &self,
         archive_path: &Path,
     ) -> Result<OpenArchive<Process, CursorBeforeHeader>, AppError> {
-        let key = self.password.password_for(archive_path);
+        let key = self.key(archive_path)?;
         self.archive(archive_path, key.as_deref())
             .open_for_processing()
             .map_err(|e| classify(e, archive_path))
     }
 
+    /// `archive_path` に預かっている鍵を、libunrar へ渡せるバイト列にする。預かっていなければ
+    /// `Ok(None)`。
+    ///
+    /// **UTF-8 のまま渡してはいけない。** `unrar` クレートの `with_password` は `&[u8]` を
+    /// `CString` にして `RARSetPassword(char*)` へ渡し、libunrar はそれを `CharToWide`＝
+    /// `MultiByteToWideChar(CP_ACP, …)`（`unicode.cpp`）で読む。ワイド版の入口
+    /// （`UCM_NEEDPASSWORDW` コールバック）はクレートが公開していない。UTF-8 を渡すと ASCII
+    /// 以外の鍵が ACP で読み替えられて**別の鍵**になり、利用者は正しい鍵を入れているのに
+    /// 「パスワードが違います」を繰り返す（セルフレビュー high）。zip / 7z はクレートが
+    /// UTF-8 を受けるのでこの変換は rar だけ。
+    ///
+    /// ACP に表せない文字（絵文字など）を含む鍵は、`char*` の入口では原理的に渡せない。
+    /// best-fit で似た文字に落とすと黙って別の鍵になるので、変換できなければ `ArchiveError`
+    /// で理由を出して終わる——`ArchivePasswordIncorrect` にすると「違う」と言われて同じ鍵を
+    /// 入れ直す無限の往復になる。
+    fn key(&self, archive_path: &Path) -> Result<Option<Vec<u8>>, AppError> {
+        let Some(password) = self.password.password_for(archive_path) else {
+            return Ok(None);
+        };
+        let acp = unsafe { windows::Win32::Globalization::GetACP() };
+        match crate::infrastructure::code_page::encode(&password, acp) {
+            Some(bytes) => Ok(Some(bytes)),
+            None => Err(AppError::ArchiveError(
+                format!(
+                    "the password for {} contains characters that cannot be passed to \
+                     libunrar through the system code page ({acp})",
+                    archive_name(archive_path)
+                )
+                .into(),
+            )),
+        }
+    }
+
     /// 鍵の有無で `Archive` の作り方を分ける。`with_password` は鍵を借用で持つので、
-    /// 呼び出し側が `String` を生かしている間に開き切る。
-    fn archive<'a>(&self, archive_path: &'a Path, key: Option<&'a str>) -> Archive<'a> {
+    /// 呼び出し側がバイト列を生かしている間に開き切る（`OpenArchive` は借用を持たない——
+    /// `RARSetPassword` がワイド文字列へ写し終えている）。
+    fn archive<'a>(&self, archive_path: &'a Path, key: Option<&'a [u8]>) -> Archive<'a> {
         match key {
             Some(key) => Archive::with_password(archive_path, key),
             None => Archive::new(archive_path),
@@ -1188,6 +1222,36 @@ mod tests {
             matches!(err, AppError::ArchiveError(_)),
             "RAR4 の誤鍵は破損と区別できないので ArchiveError のまま: {err:?}"
         );
+    }
+
+    /// **ACP に表せない文字を含む鍵は、「違う」ではなく理由つきの `ArchiveError` で終わる。**
+    ///
+    /// `RARSetPassword(char*)` は libunrar 側で `CP_ACP` として読まれるので、絵文字のように
+    /// ACP に無い文字は渡しようがない。best-fit で似た文字に落とすと黙って別の鍵になり、
+    /// `ArchivePasswordIncorrect` にすると同じ鍵を入れ直す無限の往復になる——どちらでもなく
+    /// 開く前に止める。ACP が UTF-8（65001）の環境では表せない文字が無いので、この境界は
+    /// 現れない（`encode` の単体テストが変換そのものを固定している）。
+    #[test]
+    fn a_key_the_system_code_page_cannot_carry_is_refused_before_opening() {
+        let acp = unsafe { windows::Win32::Globalization::GetACP() };
+        if acp == crate::infrastructure::code_page::CP_UTF8 {
+            return;
+        }
+        let archive_path = fixture_path("rar5_encrypted_headers.rar");
+        let provider = provider_with_key(&archive_path, "pass\u{1F511}word");
+
+        let err = provider
+            .list_entries(&archive_path, None)
+            .expect_err("表せない鍵で開けてしまった");
+        assert!(
+            matches!(&err, AppError::ArchiveError(detail)
+                if detail.to_string().contains("system code page")),
+            "理由つきの ArchiveError 以外で戻った: {err:?}"
+        );
+        assert!(matches!(
+            provider.read_entry(&archive_path, Path::new(ENCRYPTED_ENTRY), None),
+            Err(AppError::ArchiveError(_))
+        ));
     }
 
     // ---- #2150: 本文の途中で切れた書庫 ----
