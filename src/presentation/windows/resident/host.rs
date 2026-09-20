@@ -58,7 +58,7 @@ struct HostState {
 
 fn host() -> Option<HWND> {
     let raw = HOST_HWND.load(Ordering::Relaxed);
-    (raw != 0).then(|| HWND(raw as *mut std::ffi::c_void))
+    (raw != 0).then_some(HWND(raw as *mut std::ffi::c_void))
 }
 
 /// # Safety

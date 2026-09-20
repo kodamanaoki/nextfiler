@@ -23,8 +23,7 @@ use windows::Win32::UI::Controls::{
 use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
     BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, EN_CHANGE, ES_AUTOHSCROLL, GetWindowTextLengthW,
-    GetWindowTextW, SendMessageW, SetWindowTextW, WINDOW_STYLE, WS_BORDER, WS_CHILD, WS_TABSTOP,
-    WS_VISIBLE,
+    GetWindowTextW, SendMessageW, SetWindowTextW, WINDOW_STYLE, WS_BORDER, WS_CHILD, WS_VISIBLE,
 };
 use windows::core::w;
 
@@ -289,7 +288,7 @@ pub fn create_with(
     }
     let hotkey = ControlBuilder::new(parent, dpi)
         .class(HOTKEY_CLASSW)
-        .style(WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP)
+        .style(WS_CHILD | WS_VISIBLE | WS_BORDER)
         .rect(ROW_HOTKEY.0, ROW_HOTKEY.1, ROW_HOTKEY.2, ROW_HOTKEY.3)
         .id(ID_STARTUP_HOTKEY)
         .build()?;

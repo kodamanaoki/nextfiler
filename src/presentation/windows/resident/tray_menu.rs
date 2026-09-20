@@ -250,6 +250,6 @@ mod tests {
         sorted.sort_unstable();
         sorted.dedup();
         assert_eq!(all.len(), sorted.len(), "id が重複している: {all:?}");
-        assert!(ID_LOCATION_BASE > ID_EXIT);
+        const { assert!(ID_LOCATION_BASE > ID_EXIT) };
     }
 }
