@@ -275,11 +275,11 @@ impl ZipArchiveProvider {
 ///   直らず、そのまま `Io`（#2074 の「出所で分類」）。無ければ中身の照合失敗（CRC・伸長の
 ///   解釈失敗）で、すり抜けた誤候補の可能性があるので次の候補。
 ///
-/// `limit` で途中までしか読まないとき（プレビュー）、Stored のエントリはすり抜けた誤候補でも
-/// 末尾に届かず CRC が照合されないので化けたまま返る。防ぐには末尾まで読む（＝上限の意味が
-/// 無くなる）しかなく、確率（ZipCrypto で 1/256・AES で 1/65536）と、候補が 2 つあるのは
-/// 非 ASCII の鍵だけであることから、ここでは払わない。展開側は末尾まで読み捨てる検査を
-/// 元から持つので、この穴は無い。
+/// `limit` で途中までしか読まないとき（プレビュー）、すり抜けた誤候補の読み出しは末尾の照合に
+/// 届かないので化けたまま返りうる（Deflate でも伸長器が偶然受理すれば同じ。圧縮方式に依らず
+/// 「末尾まで読まない限り検出できない」）。防ぐには末尾まで読む（＝上限の意味が無くなる）しか
+/// なく、確率（ZipCrypto で 1/256・AES で 1/65536）と、候補が 2 つあるのは非 ASCII の鍵だけで
+/// あることから、ここでは払わない。展開側は末尾まで読み捨てる検査を元から持つので、この穴は無い。
 fn read_entry_with_candidates<R: Read + Seek>(
     archive: &mut ZipArchive<R>,
     index: usize,
@@ -1399,7 +1399,9 @@ mod tests {
     /// 返るべき。「鍵は認証済みなので破損」で終えると、開ける書庫を「壊れている」にする。
     #[test]
     fn a_candidate_that_slips_through_the_check_byte_is_not_the_final_answer() {
-        use crate::tests::zip_fixtures::{build_zipcrypto_zip, zipcrypto_prefix_slipping_through};
+        use crate::tests::zip_fixtures::{
+            ZipCryptoEntry, build_zipcrypto_zip, zipcrypto_prefix_slipping_through,
+        };
 
         let content = b"Top Secret";
         let prefix = zipcrypto_prefix_slipping_through(HIMITSU.as_bytes(), SJIS_HIMITSU, content);
@@ -1407,7 +1409,14 @@ mod tests {
         let archive_path = temp_dir.path().join("slip.zip");
         std::fs::write(
             &archive_path,
-            build_zipcrypto_zip(b"secret.txt", content, HIMITSU.as_bytes(), &prefix),
+            build_zipcrypto_zip(
+                &[ZipCryptoEntry {
+                    name: b"secret.txt",
+                    content,
+                    header_prefix: prefix,
+                }],
+                HIMITSU.as_bytes(),
+            ),
         )
         .unwrap();
         // 前提の確認: CP932 の候補が検証値を通る（通らなければ、この材料では何も試していない）。
@@ -1453,10 +1462,17 @@ mod tests {
     /// 後の候補の「違います」で上書きすると、正しい鍵を入れ続ける限り尋ね直しが終わらない。
     #[test]
     fn a_corrupt_entry_read_with_an_authenticated_key_is_not_reported_as_incorrect() {
-        use crate::tests::zip_fixtures::build_zipcrypto_zip;
+        use crate::tests::zip_fixtures::{ZipCryptoEntry, build_zipcrypto_zip};
 
         let content = b"Top Secret";
-        let mut bytes = build_zipcrypto_zip(b"secret.txt", content, SJIS_HIMITSU, &[0u8; 11]);
+        let mut bytes = build_zipcrypto_zip(
+            &[ZipCryptoEntry {
+                name: b"secret.txt",
+                content,
+                header_prefix: [0u8; 11],
+            }],
+            SJIS_HIMITSU,
+        );
         // ローカルヘッダー 30 + 名前 10 + 暗号化ヘッダー 12 の後が本文。最後のバイトを壊す。
         let last = 30 + 10 + 12 + content.len() - 1;
         bytes[last] ^= 0xFF;

@@ -1510,21 +1510,30 @@ fn extract_zip(req: &ExtractRequest<'_>, password: Option<&str>) -> Result<(), A
     //
     // **鍵のバイト列は 1 つに決まらない**（#2178）。ZIP は鍵の符号化を定めておらず、作成側の
     // ツールごとに ANSI コードページか UTF-8 かが違うので、候補（[`zip_utils::password_candidates`]）
-    // を**最初の暗号化エントリ**で順に試して 1 つに決め（[`resolve_zip_key`]）、以降のエントリと
-    // 本展開はその 1 つだけを使う（1 書庫 1 鍵）。本展開で候補を選び直さないのは、そこで
-    // 検証値をすり抜けた別の候補を掴むと、事前検査が塞いだ部分出力がそのまま戻るため。
+    // を**末尾まで照合できる最初の暗号化エントリ**で順に試して 1 つに決め（[`resolve_zip_key`]）、
+    // 以降のエントリと本展開はその 1 つだけを使う（1 書庫 1 鍵）。本展開で候補を選び直さないのは、
+    // そこで検証値をすり抜けた別の候補を掴むと、事前検査が塞いだ部分出力がそのまま戻るため。
+    //
+    // **0 バイトのエントリでは決めない**（セルフレビュー medium）。ZipCrypto の空エントリは CRC が
+    // 0 で検証値も `0x00`、`zip` の CRC 照合は空の読み出しでも通るので、末尾まで読んでも誤候補を
+    // 弾けない（AES は認証コードで守られるが、形式で分けずに一律にする）。ここで決めて固定すると、
+    // 先頭が `.gitkeep` のような UTF-8 鍵の書庫で CP932 の誤候補が 1/256 で固定され、次の
+    // エントリの「違います」が正しい鍵を入れ直しても**決定的に**繰り返す。通った候補は仮
+    // （`passed`）として控え、本文のあるエントリで初めて確定する。
     let candidates = password.map(|password| {
         zip_utils::password_candidates(password, req.zip_code_page, zip_utils::ansi_code_page())
     });
-    let mut resolved: Option<&[u8]> = None;
+    let mut resolved: Option<usize> = None;
+    let mut passed: Option<usize> = None;
     for i in 0..total_items {
-        let (name, encrypted) = {
+        let (name, encrypted, size) = {
             let entry = archive
                 .by_index_raw(i)
                 .map_err(|e| zip_failure_or_io(&failure, e, archive_error))?;
             (
                 zip_utils::decode_entry_name(entry.name_raw(), entry.name(), req.zip_code_page),
                 entry.encrypted(),
+                entry.size(),
             )
         };
         probe.observe(&name);
@@ -1535,20 +1544,33 @@ fn extract_zip(req: &ExtractRequest<'_>, password: Option<&str>) -> Result<(), A
             return Err(AppError::ArchivePasswordRequired(archive_name(req.src)));
         };
         match resolved {
-            Some(key) => verify_zip_entry(&mut archive, i, key, req, &failure)?,
-            None => resolved = Some(resolve_zip_key(&mut archive, i, candidates, req, &failure)?),
+            Some(key) => verify_zip_entry(&mut archive, i, &candidates[key], req, &failure)?,
+            None => {
+                let key = resolve_zip_key(
+                    &mut archive,
+                    i,
+                    candidates,
+                    passed.unwrap_or(0),
+                    req,
+                    &failure,
+                )?;
+                if size > 0 {
+                    resolved = Some(key);
+                } else {
+                    passed = Some(key);
+                }
+            }
         }
     }
 
     let ctx = req.context(total_items, probe);
 
-    // 暗号化エントリが 1 つも無ければ鍵は使われない（`zip` は平文エントリで鍵を捨てる）ので、
-    // 候補の先頭で形だけ揃える。
-    let key = resolved.or_else(|| {
-        candidates
-            .as_ref()
-            .and_then(|c| c.first().map(Vec::as_slice))
-    });
+    // 確定した鍵。本文のあるエントリが無ければ仮に通った候補（空エントリしか無い書庫）、暗号化
+    // エントリが 1 つも無ければ鍵は使われない（`zip` は平文エントリで鍵を捨てる）ので候補の先頭で
+    // 形だけ揃える。
+    let key = candidates
+        .as_ref()
+        .map(|c| c[resolved.or(passed).unwrap_or(0)].as_slice());
     let mut processed = 0;
     for i in 0..ctx.total_items {
         // 鍵があるなら常に `by_index_decrypt` を通す。暗号化されていないエントリでは
@@ -1607,21 +1629,29 @@ fn verify_zip_entry<R: Read + std::io::Seek>(
 ///   候補が残っていれば次へ。残っていなければ破損。キャンセルと読み口の失敗は候補を変えても
 ///   直らないので、その場で返す。
 ///
+/// 返すのは `candidates` の添字。`first` を最初に試し、残りは並び順——0 バイトのエントリで仮に
+/// 通った候補（[`extract_zip`] の `passed`）を次の空エントリでも先に試すためで、そうしないと
+/// 空エントリごとに別の誤候補を仮に掴み直し、本展開で前のエントリの検証値に落ちる。
+///
 /// [`zip_utils::password_candidates`]: crate::infrastructure::zip_utils::password_candidates
-fn resolve_zip_key<'k, R: Read + std::io::Seek>(
+fn resolve_zip_key<R: Read + std::io::Seek>(
     archive: &mut zip::ZipArchive<R>,
     index: usize,
-    candidates: &'k [Vec<u8>],
+    candidates: &[Vec<u8>],
+    first: usize,
     req: &ExtractRequest<'_>,
     failure: &SourceFailure,
-) -> Result<&'k [u8], AppError> {
+) -> Result<usize, AppError> {
     use crate::infrastructure::zip_utils;
     use zip::result::ZipError;
 
+    let order: Vec<usize> = std::iter::once(first)
+        .chain((0..candidates.len()).filter(|&c| c != first))
+        .collect();
     let mut after_verification: Option<AppError> = None;
-    let last = candidates.len() - 1;
-    for (n, candidate) in candidates.iter().enumerate() {
-        let mut entry = match archive.by_index_decrypt(index, candidate) {
+    let last = order.len() - 1;
+    for (n, &which) in order.iter().enumerate() {
+        let mut entry = match archive.by_index_decrypt(index, &candidates[which]) {
             Ok(entry) => entry,
             Err(ZipError::InvalidPassword) if n < last => continue,
             Err(e @ ZipError::InvalidPassword) => {
@@ -1637,7 +1667,7 @@ fn resolve_zip_key<'k, R: Read + std::io::Seek>(
         };
         let expected = entry.size();
         match drain_for_verification(&mut entry, expected, req.cancellation_token, failure) {
-            Ok(()) => return Ok(candidate),
+            Ok(()) => return Ok(which),
             Err(VerifyStop::Content) if n < last => {
                 after_verification =
                     Some(verification_failure(req.src, VerifyStop::Content, false));
@@ -5400,7 +5430,9 @@ mod tests {
     /// `ArchiveIntegrityFailed` になる。
     #[test]
     fn a_slipped_candidate_does_not_turn_a_utf8_keyed_zip_into_an_integrity_failure() {
-        use crate::tests::zip_fixtures::{build_zipcrypto_zip, zipcrypto_prefix_slipping_through};
+        use crate::tests::zip_fixtures::{
+            ZipCryptoEntry, build_zipcrypto_zip, zipcrypto_prefix_slipping_through,
+        };
 
         let content = b"Top Secret";
         let prefix = zipcrypto_prefix_slipping_through(HIMITSU.as_bytes(), SJIS_HIMITSU, content);
@@ -5408,7 +5440,14 @@ mod tests {
         let archive_path = temp.path().join("slip.zip");
         fs::write(
             &archive_path,
-            build_zipcrypto_zip(b"secret.txt", content, HIMITSU.as_bytes(), &prefix),
+            build_zipcrypto_zip(
+                &[ZipCryptoEntry {
+                    name: b"secret.txt",
+                    content,
+                    header_prefix: prefix,
+                }],
+                HIMITSU.as_bytes(),
+            ),
         )
         .unwrap();
         // 前提の確認: CP932 の候補が検証値を通る（通らなければ何も試していない）。
@@ -5427,16 +5466,80 @@ mod tests {
         assert_eq!(fs::read(dest.join("secret.txt")).unwrap(), content);
     }
 
+    /// **0 バイトのエントリでは候補を固定しない**（セルフレビュー medium）。ZipCrypto の空
+    /// エントリは CRC が 0・検証値が `0x00` で、末尾まで読んでも誤候補を弾けない。先頭が
+    /// `.gitkeep` のような UTF-8 鍵の書庫で CP932 の誤候補が検証値を通ったとき（1/256 を fixture で
+    /// 決定的に作る）、そこで固定すると次のエントリが「違います」になり、正しい鍵を入れ直しても
+    /// 同じ結果を繰り返す。本文のあるエントリで決め直して両方展開できるべき。
+    #[test]
+    fn a_zero_byte_first_entry_does_not_lock_a_slipped_candidate() {
+        use crate::tests::zip_fixtures::{
+            ZipCryptoEntry, build_zipcrypto_zip, zipcrypto_prefix_rejecting,
+            zipcrypto_prefix_slipping_through,
+        };
+
+        let content = b"Top Secret";
+        let temp = tempfile::tempdir().unwrap();
+        let archive_path = temp.path().join("gitkeep_first.zip");
+        fs::write(
+            &archive_path,
+            build_zipcrypto_zip(
+                &[
+                    ZipCryptoEntry {
+                        name: b".gitkeep",
+                        content: b"",
+                        header_prefix: zipcrypto_prefix_slipping_through(
+                            HIMITSU.as_bytes(),
+                            SJIS_HIMITSU,
+                            b"",
+                        ),
+                    },
+                    ZipCryptoEntry {
+                        name: b"secret.txt",
+                        content,
+                        header_prefix: zipcrypto_prefix_rejecting(
+                            HIMITSU.as_bytes(),
+                            SJIS_HIMITSU,
+                            content,
+                        ),
+                    },
+                ],
+                HIMITSU.as_bytes(),
+            ),
+        )
+        .unwrap();
+        // 前提の確認: 空エントリは CP932 の誤候補が通り、本文のあるエントリは通らない。
+        {
+            let mut archive = zip::ZipArchive::new(File::open(&archive_path).unwrap()).unwrap();
+            assert!(archive.by_index_decrypt(0, SJIS_HIMITSU).is_ok());
+            assert!(archive.by_index_decrypt(1, SJIS_HIMITSU).is_err());
+        }
+        let dest = temp.path().join("dest");
+        fs::create_dir_all(&dest).unwrap();
+
+        extract_with_himitsu_932(&archive_path, &dest)
+            .expect("空エントリで仮に通った誤候補を本文のあるエントリで決め直すべき");
+        assert_eq!(fs::read(dest.join(".gitkeep")).unwrap(), b"");
+        assert_eq!(fs::read(dest.join("secret.txt")).unwrap(), content);
+    }
+
     /// **認証済みの鍵で末尾が落ちた書庫は候補が増えても破損のまま**（#1397 の規則の回帰）。
     /// CP932 の鍵で作った ZipCrypto 書庫の本文を 1 バイト壊す: 先頭の候補（CP932）が検証値を
     /// 通って CRC で落ち、UTF-8 は検証値で落ちる。後の候補の「違います」で上書きすると、
     /// 正しい鍵を入れ続ける限り尋ね直しが終わらない。何も書き出さないことも従来どおり。
     #[test]
     fn a_corrupt_entry_with_an_authenticated_key_is_still_an_integrity_failure() {
-        use crate::tests::zip_fixtures::build_zipcrypto_zip;
+        use crate::tests::zip_fixtures::{ZipCryptoEntry, build_zipcrypto_zip};
 
         let content = b"Top Secret";
-        let mut bytes = build_zipcrypto_zip(b"secret.txt", content, SJIS_HIMITSU, &[0u8; 11]);
+        let mut bytes = build_zipcrypto_zip(
+            &[ZipCryptoEntry {
+                name: b"secret.txt",
+                content,
+                header_prefix: [0u8; 11],
+            }],
+            SJIS_HIMITSU,
+        );
         // ローカルヘッダー 30 + 名前 10 + 暗号化ヘッダー 12 の後が本文。最後のバイトを壊す。
         let last = 30 + 10 + 12 + content.len() - 1;
         bytes[last] ^= 0xFF;
@@ -6326,8 +6429,8 @@ mod tests {
         assert!(files > 0 && dirs > 0, "材料に両方が含まれていない");
     }
 
-    /// 鍵 `password` で `src` 1 件の ZIP を作り、最初のファイルエントリの index を返す。
-    fn make_zip_with_password(temp: &Path, password: &str) -> (PathBuf, usize) {
+    /// 鍵 `password` で `secret.txt`（`Top Secret`）1 件の ZIP を作る。エントリは index 0 の 1 つ。
+    fn make_zip_with_password(temp: &Path, password: &str) -> PathBuf {
         let src = temp.join("secret.txt");
         fs::write(&src, b"Top Secret").unwrap();
         let archive_path = temp.join("created.zip");
@@ -6345,14 +6448,14 @@ mod tests {
             None,
         )
         .unwrap();
-        (archive_path, 0)
+        archive_path
     }
 
-    /// 鍵のバイト列 `key` でエントリ `index` が**末尾まで**読めるか（構築だけでは AES の 2 バイト
-    /// の検証値を 1/65536 で通るので、読み切って認証コードまで見る）。
-    fn opens_with_key_bytes(archive_path: &Path, index: usize, key: &[u8]) -> bool {
+    /// 鍵のバイト列 `key` で `make_zip_with_password` のエントリが**末尾まで**読めるか（構築だけ
+    /// では AES の 2 バイトの検証値を 1/65536 で通るので、読み切って認証コードまで見る）。
+    fn opens_with_key_bytes(archive_path: &Path, key: &[u8]) -> bool {
         let mut archive = zip::ZipArchive::new(File::open(archive_path).unwrap()).unwrap();
-        let Ok(mut entry) = archive.by_index_decrypt(index, key) else {
+        let Ok(mut entry) = archive.by_index_decrypt(0, key) else {
             return false;
         };
         let mut sink = Vec::new();
@@ -6372,16 +6475,16 @@ mod tests {
 
         let temp = tempfile::tempdir().unwrap();
         let password = "§key";
-        let (archive_path, index) = make_zip_with_password(temp.path(), password);
+        let archive_path = make_zip_with_password(temp.path(), password);
 
         let acp_key = password_bytes(password, ansi_code_page());
         assert!(
-            opens_with_key_bytes(&archive_path, index, &acp_key),
+            opens_with_key_bytes(&archive_path, &acp_key),
             "ACP のバイト列で開けない"
         );
         if acp_key != password.as_bytes() {
             assert!(
-                !opens_with_key_bytes(&archive_path, index, password.as_bytes()),
+                !opens_with_key_bytes(&archive_path, password.as_bytes()),
                 "UTF-8 のバイト列でも開ける＝ACP で暗号化していない"
             );
         }
@@ -6393,10 +6496,10 @@ mod tests {
     fn a_key_the_code_page_cannot_carry_is_written_as_utf8() {
         let temp = tempfile::tempdir().unwrap();
         let password = "pass\u{1F511}word";
-        let (archive_path, index) = make_zip_with_password(temp.path(), password);
+        let archive_path = make_zip_with_password(temp.path(), password);
 
         assert!(
-            opens_with_key_bytes(&archive_path, index, password.as_bytes()),
+            opens_with_key_bytes(&archive_path, password.as_bytes()),
             "UTF-8 のバイト列で開けない"
         );
     }
