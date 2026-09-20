@@ -179,7 +179,7 @@ impl ArchivePassword {
             // 読み替えより先に抜ける——読み替えた先にも預かりは無い）。
             return None;
         }
-        self.password_for_identity(&self.resolve_alias(archive_path))
+        self.password_for_identity(&self.identity_for(archive_path))
     }
 
     /// `identity` に預かっている鍵（無ければ `None`）。
@@ -194,13 +194,17 @@ impl ArchivePassword {
             .map(|(_, password)| password.clone())
     }
 
-    /// 一時パスを、登録されていれば書庫の同一性へ読み替える（#1972）。読み替えが無ければ、
-    /// その物理パスそのものを指す同一性になる。
+    /// provider が受け取った物理パス（ネストなら一時パス）を、別名が登録されていれば書庫の
+    /// 同一性へ読み替える（#1972）。読み替えが無ければ、その物理パスそのものを指す同一性になる。
+    ///
+    /// 別名が生きているのは、その書庫を読む [`FileSystem`](crate::domain::file_system::FileSystem)
+    /// と同じ期間（#1972）なので、**その FS を持っている呼び出し側が引く分には必ず当たる**
+    /// （書庫内書庫への `open_read_with_password` のコピー元も同じ FS が引くので当たる、#2187）。
     ///
     /// **1 段しか辿らない。** 同一性は [`identity_of`] が `VirtualPath` から直に組み立てるので、
     /// 多段ネストでも「一時パス → その書庫の同一性」の 1 対で足りる。連鎖させると、別名の
     /// 登録順という関係の無いものが答えを左右する。
-    fn resolve_alias(&self, physical: &Path) -> ArchiveIdentity {
+    pub fn identity_for(&self, physical: &Path) -> ArchiveIdentity {
         use crate::infrastructure::path_identity;
 
         let fallback = || ArchiveIdentity::physical(physical.to_path_buf());
@@ -257,7 +261,8 @@ impl ArchivePassword {
     /// **渡すのは同一性（[`identity_of`]）だけ**。[`password_for`](Self::password_for) と違い
     /// ここは別名を読み替えない（#1972）——一時パスを渡すと、**二度と現れないパスへ平文が
     /// 固定され**、別名が消えた後も表に残る。別名は「引くときだけの読み替え」であって、
-    /// 預け先を増やすものではない。
+    /// 預け先を増やすものではない。一時パスしか持たない呼び出し側は
+    /// [`identity_for`](Self::identity_for) で読み替えてから渡す。
     ///
     /// 預けるのは**実際に通ったことが分かった鍵だけ**にする（`ArchivePasswordSource` の
     /// `accept`）。入力された時点で預けると、打ち間違いがそのまま次の一覧・プレビューへ
@@ -304,7 +309,8 @@ impl Drop for ArchiveAliasGuard {
     }
 }
 
-/// 展開ジョブが使う調達先（#1397）。**預かり所と尋ね先を束ねる唯一の場所**。
+/// 展開ジョブと、書庫から外へのコピー／移動（#2187）が使う調達先（#1397）。
+/// **預かり所と尋ね先を束ねる唯一の場所**。
 ///
 /// 展開側（infrastructure）は「鍵をどこから得ているか」を知らないので、覚えている値を返すのか
 /// 利用者へ尋ねるのかの判断はここにしかない。判断は 2 行に尽きる:
@@ -328,9 +334,10 @@ impl<'a> JobArchivePassword<'a> {
 
 impl crate::domain::file_system::ArchivePasswordSource for JobArchivePassword<'_> {
     fn password(&self, archive_path: &Path, retry: bool) -> Option<String> {
-        // 展開の対象は常に**物理ファイルとして存在する書庫**（`ExtractJob::src`）。書庫内書庫の
-        // 展開は `ArchiveFileSystem::as_compressible()` が常に `None` なので経路が無い。
-        let identity = ArchiveIdentity::physical(archive_path.to_path_buf());
+        // 展開（物理書庫）とコピー／移動（`ArchiveFileSystem`。ネストなら一時パス、#2187）の
+        // 両方から呼ばれるので、預かり所の別名で同一性へ読み替える。物理書庫は読み替えても
+        // 結果が同じなので、展開の挙動はこれまでと変わらない。
+        let identity = self.store.identity_for(archive_path);
         if !retry && let Some(stored) = self.store.password_for_identity(&identity) {
             return Some(stored);
         }
@@ -348,7 +355,7 @@ impl crate::domain::file_system::ArchivePasswordSource for JobArchivePassword<'_
 
     fn accept(&self, archive_path: &Path, password: &str) {
         self.store.set(
-            &ArchiveIdentity::physical(archive_path.to_path_buf()),
+            &self.store.identity_for(archive_path),
             Some(password.to_string()),
         );
     }
@@ -900,6 +907,49 @@ mod tests {
             None,
             "別の展開で作られた一時パスへ鍵が漏れている"
         );
+    }
+
+    /// **`JobArchivePassword` は一時パスを別名で同一性へ読み替えて引く・預ける**（#2187）。
+    ///
+    /// コピー／移動が渡すのはネストした書庫の一時パス（`ArchiveFileSystem::archive_path`）
+    /// なので、`ArchiveIdentity::physical(temp_path)` で預けると二度と現れないパスへ固定される
+    /// （[`ArchivePassword::set`] の doc の注記）。`identity_for` を経由することで、通った鍵は
+    /// **書庫の同一性**へ預かり、一時パスそのものへは残らないことを固定する。
+    #[test]
+    fn job_password_resolves_alias_for_retry_and_accept() {
+        let store = Arc::new(ArchivePassword::new());
+        let nested_identity = ArchiveIdentity::nested(
+            PathBuf::from(r"C:\work\outer.zip"),
+            vec![OsString::from("inner.7z")],
+        );
+        let temp = PathBuf::from(r"C:\Temp\abc123\inner.7z");
+        let guard = ArchivePassword::alias(&store, &temp, &nested_identity);
+
+        let ui = RecordingUi::new(vec![]);
+        let source = JobArchivePassword::new(&store, &ui);
+        source.accept(&temp, "k");
+
+        assert_eq!(
+            store.password_for_identity(&nested_identity),
+            Some("k".to_string()),
+            "受け入れた鍵が書庫の同一性へ預かられていない"
+        );
+        assert_eq!(
+            store.password_for_identity(&ArchiveIdentity::physical(temp.clone())),
+            None,
+            "一時パスそのものへ鍵が固定されている（二度と現れないパス）"
+        );
+
+        let ui = RecordingUi::new(vec![None]);
+        let source = JobArchivePassword::new(&store, &ui);
+        assert_eq!(source.password(&temp, true), None, "UI は None を答える");
+        assert_eq!(
+            store.password_for_identity(&nested_identity),
+            None,
+            "拒否された鍵が同一性の預かりに残っている"
+        );
+
+        drop(guard);
     }
 
     /// 同じ一時パスを張り直しても項目は 1 つ（引き当てが並び順まかせにならない）。

@@ -459,6 +459,17 @@ impl FileSystem for TagAggregateFileSystem {
         let (fs, target) = self.delegate(path)?;
         fs.open_read_bounded(&target, limit, cancel)
     }
+
+    /// 委譲先へそのまま転送する（#2187、#1091 と同じ理由）。既定実装（`open_read()`）のままだと、
+    /// タグ一覧をコピー元にした項目が書庫の中にあっても鍵を尋ねる経路ごと消える。
+    fn open_read_with_password(
+        &self,
+        path: &Path,
+        source: crate::domain::file_system::PasswordSource<'_>,
+    ) -> Result<Box<dyn std::io::Read + Send>, AppError> {
+        let (fs, target) = self.delegate(path)?;
+        fs.open_read_with_password(&target, source)
+    }
 }
 
 #[cfg(test)]
@@ -989,6 +1000,80 @@ mod tests {
             *local.open_read_bounded_cancel_supplied.lock().unwrap(),
             vec![true],
             "委譲先へキャンセルトークンも転送すべき"
+        );
+    }
+
+    /// `open_read_with_password` は委譲先へそのまま転送する（#2187）。既定実装（`open_read()`）
+    /// のままだと、タグ一覧をコピー元にした項目が書庫の中にあっても鍵を尋ねる経路ごと消える。
+    /// `MockFileSystem` は `open_read_with_password` を上書きしていない（既定のまま）ので、
+    /// 記録には自前の基底 FS を使う。
+    #[test]
+    fn open_read_with_password_forwards_the_source() {
+        use crate::tests::mocks::file_system_mock::MockFileSystem;
+
+        /// `open_read_with_password` に渡された `source` が `Some` だったかを記録する基底 FS。
+        struct RecordingPasswordFs {
+            inner: Arc<MockFileSystem>,
+            seen_source: Mutex<Option<bool>>,
+        }
+
+        impl FileSystem for RecordingPasswordFs {
+            fn list_directory(
+                &self,
+                path: &Path,
+                sink: &mut dyn ListingSink,
+                cancel: Option<&AtomicBool>,
+            ) -> Result<(), AppError> {
+                self.inner.list_directory(path, sink, cancel)
+            }
+            fn exists(&self, path: &Path) -> bool {
+                self.inner.exists(path)
+            }
+            fn list_drives(&self) -> Result<Vec<String>, AppError> {
+                self.inner.list_drives()
+            }
+            fn get_item(&self, path: &Path) -> Result<FileItem, AppError> {
+                self.inner.get_item(path)
+            }
+            fn open_read_with_password(
+                &self,
+                path: &Path,
+                source: crate::domain::file_system::PasswordSource<'_>,
+            ) -> Result<Box<dyn std::io::Read + Send>, AppError> {
+                *self.seen_source.lock().unwrap() = Some(source.is_some());
+                self.inner.open_read(path)
+            }
+        }
+
+        struct NoopSource;
+        impl crate::domain::file_system::ArchivePasswordSource for NoopSource {
+            fn password(&self, _archive_path: &Path, _retry: bool) -> Option<String> {
+                None
+            }
+            fn accept(&self, _archive_path: &Path, _password: &str) {}
+        }
+
+        let inner = Arc::new(MockFileSystem::new(vec![r"C:\work\a.txt"]));
+        inner.set_read_data(PathBuf::from(r"C:\work\a.txt"), b"data".to_vec());
+        let local = Arc::new(RecordingPasswordFs {
+            inner,
+            seen_source: Mutex::new(None),
+        });
+        let (store, tag) = store_with(&[]);
+        let fs = TagAggregateFileSystem::new(
+            store,
+            tag,
+            Arc::new(StubResolver::default().with("file://", local.clone())),
+        );
+
+        let source = NoopSource;
+        fs.open_read_with_password(Path::new(r"C:\work\a.txt"), Some(&source))
+            .expect("read failed");
+
+        assert_eq!(
+            *local.seen_source.lock().unwrap(),
+            Some(true),
+            "委譲先へ source が Some のまま届いていない"
         );
     }
 

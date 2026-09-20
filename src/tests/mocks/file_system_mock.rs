@@ -1768,6 +1768,16 @@ impl FileSystem for MockDelegatingFs {
         self.base.open_read(path)
     }
 
+    /// 委譲先へそのまま転送する（#2187）。既定実装（`open_read()`）のままだと、鍵を尋ねる経路
+    /// ごと消える。
+    fn open_read_with_password(
+        &self,
+        path: &Path,
+        source: crate::domain::file_system::PasswordSource<'_>,
+    ) -> Result<Box<dyn std::io::Read + Send>, AppError> {
+        self.base.open_read_with_password(path, source)
+    }
+
     fn delegation_base(&self) -> Option<&dyn FileSystem> {
         Some(self.base.as_ref())
     }

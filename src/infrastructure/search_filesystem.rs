@@ -717,6 +717,16 @@ impl FileSystem for SearchFileSystem {
         self.base_fs.open_read_bounded(path, limit, cancel)
     }
 
+    /// 委譲先へそのまま転送する（#2187）。既定実装（`open_read()`）のままだと、`base_fs` が
+    /// 書庫（コピー元が `archive://`）のときに鍵を尋ねる経路ごと消える。
+    fn open_read_with_password(
+        &self,
+        path: &Path,
+        source: crate::domain::file_system::PasswordSource<'_>,
+    ) -> Result<Box<dyn std::io::Read + Send>, AppError> {
+        self.base_fs.open_read_with_password(path, source)
+    }
+
     /// 同一性判定でも基底 FS で答える（#1763）。
     ///
     /// 下の `as_*` を委譲している以上、読み書きも OS シェル操作も実際に行うのは基底 FS で、
@@ -1984,6 +1994,78 @@ mod tests {
             *base.open_read_bounded_cancel_supplied.lock().unwrap(),
             vec![true],
             "委譲先へキャンセルトークンも転送すべき"
+        );
+    }
+
+    /// `SearchFileSystem` は `open_read_with_password()` を委譲先へ**転送**する（#2187）。
+    ///
+    /// 既定実装（`open_read()`）のままだと、`base_fs` が書庫のときに鍵を尋ねる経路ごと消える
+    /// ——`MockFileSystem` は `open_read_with_password` を上書きしていない（既定のまま）ので、
+    /// 記録には自前の基底 FS を使う。
+    #[test]
+    fn open_read_with_password_is_forwarded_to_base_fs() {
+        /// `open_read_with_password` に渡された `source` が `Some` だったかを記録する基底 FS。
+        struct RecordingPasswordFs {
+            inner: Arc<MockFileSystem>,
+            seen_source: std::sync::Mutex<Option<bool>>,
+        }
+
+        impl FileSystem for RecordingPasswordFs {
+            fn list_directory(
+                &self,
+                path: &Path,
+                sink: &mut dyn ListingSink,
+                cancel: Option<&AtomicBool>,
+            ) -> Result<(), AppError> {
+                self.inner.list_directory(path, sink, cancel)
+            }
+            fn exists(&self, path: &Path) -> bool {
+                self.inner.exists(path)
+            }
+            fn list_drives(&self) -> Result<Vec<String>, AppError> {
+                self.inner.list_drives()
+            }
+            fn get_item(&self, path: &Path) -> Result<FileItem, AppError> {
+                self.inner.get_item(path)
+            }
+            fn open_read_with_password(
+                &self,
+                path: &Path,
+                source: crate::domain::file_system::PasswordSource<'_>,
+            ) -> Result<Box<dyn std::io::Read + Send>, AppError> {
+                *self.seen_source.lock().unwrap() = Some(source.is_some());
+                self.inner.open_read(path)
+            }
+        }
+
+        struct NoopSource;
+        impl crate::domain::file_system::ArchivePasswordSource for NoopSource {
+            fn password(&self, _archive_path: &Path, _retry: bool) -> Option<String> {
+                None
+            }
+            fn accept(&self, _archive_path: &Path, _password: &str) {}
+        }
+
+        let inner = Arc::new(MockFileSystem::new(vec!["/base/a.txt"]));
+        inner.set_read_data(PathBuf::from("/base/a.txt"), b"hello".to_vec());
+        let base = Arc::new(RecordingPasswordFs {
+            inner,
+            seen_source: std::sync::Mutex::new(None),
+        });
+        let fs = SearchFileSystem::new(
+            base.clone(),
+            VirtualPath::Physical(PathBuf::from("/base")),
+            SearchQuery::new(""),
+        );
+
+        let source = NoopSource;
+        fs.open_read_with_password(Path::new("/base/a.txt"), Some(&source))
+            .expect("read failed");
+
+        assert_eq!(
+            *base.seen_source.lock().unwrap(),
+            Some(true),
+            "委譲先へ source が Some のまま届いていない"
         );
     }
 

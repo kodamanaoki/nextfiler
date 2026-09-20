@@ -895,6 +895,28 @@ pub trait FileSystem: Send + Sync {
         Ok(Box::new(std::io::Read::take(self.open_read(path)?, limit)))
     }
 
+    /// [`open_read`](Self::open_read) の、暗号化書庫の鍵を調達しながら開ける版（#2187）。
+    ///
+    /// `source` は [`PasswordSource`]。`None` を渡した経路は尋ねない——既定実装は `source` を
+    /// 見ずに `open_read` へ落ちる（鍵の要らない FS はこれで足りる）。
+    ///
+    /// **尋ねてよいのは利用者が明示的に始めた経路（コピー／移動ジョブ）だけ。** プレビュー・
+    /// 内容検索・ネスト進入は従来どおり `open_read` / `open_read_bounded` を使い、この入口を
+    /// 呼ばない——理由は [`ArchivePasswordSource`] の doc を参照（利用者が始めていない走査から
+    /// モーダルが飛び出す）。
+    ///
+    /// 他 FS へ `open_read` を委譲する FS（[`SearchFileSystem`](crate::infrastructure::search_filesystem::SearchFileSystem)・
+    /// [`TagAggregateFileSystem`](crate::infrastructure::tag_aggregate_filesystem::TagAggregateFileSystem)）
+    /// も、委譲先の上書きを殺さないよう同じく転送すること（`open_read_bounded` と同じ注意）
+    /// ——既定のままだと、検索結果・タグ一覧を出所にしたコピーだけ鍵を尋ねなくなる。
+    fn open_read_with_password(
+        &self,
+        path: &Path,
+        _source: PasswordSource<'_>,
+    ) -> Result<Box<dyn std::io::Read + Send>, AppError> {
+        self.open_read(path)
+    }
+
     // ========== Capabilities (Accessors) ==========
 
     /// この FS が**能力を丸ごと委譲するラッパー**なら、その基底 FS（#1763）。既定は `None`。
