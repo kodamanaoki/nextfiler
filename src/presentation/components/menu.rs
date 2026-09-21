@@ -422,6 +422,8 @@ define_menu_ids! {
     IDM_TAB_CLOSE_LEFT;
     /// アクティブタブより右のタブをすべて閉じる（#1428）。
     IDM_TAB_CLOSE_RIGHT;
+    /// 直近に閉じたタブを開き直す（#1343）。履歴（`PaneManager::closed_tabs`）が空なら何もしない。
+    IDM_TAB_REOPEN_CLOSED;
     /// アクティブタブを 1 つ左へ動かす（#1428）。ドラッグ並べ替え（#901）のキーボード版で、
     /// 端では何もしない（巡回しない）。
     IDM_TAB_MOVE_LEFT;
@@ -1647,14 +1649,14 @@ mod tests {
                         (key, label_of(key))
                     })
                     .collect();
-            assert_eq!(tab_menu.len(), 6, "タブの右クリックメニューの項目数");
+            assert_eq!(tab_menu.len(), 7, "タブの右クリックメニューの項目数");
             measured +=
                 collect_duplicates(locale, "タブ（コンテキスト）", &tab_menu, &mut violations);
         }
         // 空回り防止。ロケールごとにメニューバー 8 + 項目 74 + サブメニュー 8 + ツリー余白 3
-        // + タブ 6 を測る。
+        // + タブ 7 を測る。
         assert!(
-            measured >= 184,
+            measured >= 186,
             "アクセスキーを {measured} 件しか測れていない（レイアウトかカタログの読み出しが壊れている）"
         );
         assert!(

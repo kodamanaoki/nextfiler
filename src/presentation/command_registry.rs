@@ -2236,6 +2236,23 @@ pub const COMMANDS: &[Command] = &[
         enabled: always,
         checked: None,
     },
+    // 閉じたタブを開き直す（#1343）。#1428 の 15 個と同じく既定キーは無い——ブラウザー慣習の
+    // `Ctrl+Shift+T` は `Ctrl`+英字の恒久予約帯に当たる。パレットと `[keybindings]` から届く。
+    // `enabled` は `always`（「迷ったら有効にする」）——履歴が空なら実行側が no-op になる。
+    Command {
+        id: menu::IDM_TAB_REOPEN_CLOSED,
+        name: "reopen-closed-tab",
+        name_key: "cmd-tab-reopen-closed",
+        menu_key: Some("menu-tab-reopen-closed"),
+        glyph: None,
+        accel_key: None,
+        aliases: &["undo-close-tab"],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::Tab,
+        enabled: always,
+        checked: None,
+    },
     Command {
         id: menu::IDM_TAB_MOVE_LEFT,
         name: "move-tab-left",
@@ -5050,6 +5067,19 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// 「閉じたタブを開き直す」（#1343）は名前でもエイリアスでも同じコマンドへ届く。
+    ///
+    /// [`by_name_resolves_aliases`] が全コマンドの全エイリアスをまとめて確かめている一方、
+    /// このコマンドは #1428 の 15 個と同じく既定キーを持たないので、パレット名とエイリアス
+    /// `undo-close-tab`（ブラウザー慣習）の両方が実際に引けることをここで名指しに固定する。
+    #[test]
+    fn reopen_closed_tab_is_reachable_by_name_and_alias() {
+        let by_display_name = by_name("reopen-closed-tab").map(|c| c.id);
+        let by_alias = by_name("undo-close-tab").map(|c| c.id);
+        assert_eq!(by_display_name, Some(menu::IDM_TAB_REOPEN_CLOSED));
+        assert_eq!(by_alias, Some(menu::IDM_TAB_REOPEN_CLOSED));
     }
 
     /// コマンド名はエイリアスに勝つ（#1528）。

@@ -518,6 +518,17 @@ pub unsafe fn handle(
                     }
                 }
             }
+            AppMessage::ReopenClosedTab { pane_index } => {
+                if !state_ptr.is_null() {
+                    unsafe {
+                        crate::presentation::keyboard::tab_ops::reopen_closed_tab(
+                            &mut *state_ptr,
+                            hwnd,
+                            pane_index,
+                        );
+                    }
+                }
+            }
             AppMessage::TabDragHoverSwitch {
                 pane_index,
                 tab_index,

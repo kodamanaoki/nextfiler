@@ -300,6 +300,9 @@ enum TabMenuEffect {
     Close,
     /// 押したタブを基準に、範囲でまとめて閉じる。
     CloseRange(crate::presentation::keyboard::tab_ops::CloseRange),
+    /// 直近に閉じたタブをそのペインへ開き直す（#1343）。「新しいタブ」と同じく**押したタブに
+    /// 依らない**ので余白のメニューにも並ぶ。
+    ReopenClosed,
 }
 
 impl TabMenuEffect {
@@ -308,7 +311,7 @@ impl TabMenuEffect {
     /// 食い違いうる（ツリー余白 #1752 は不変条件を検査で見張っているが、ここは表を引く側が
     /// 述語そのものを使うので違反を作れない）。
     fn needs_tab(self) -> bool {
-        !matches!(self, TabMenuEffect::NewTab)
+        !matches!(self, TabMenuEffect::NewTab | TabMenuEffect::ReopenClosed)
     }
 
     /// この項目を押せるか。**淡色化の判定と実際に閉じる対象を同じ関数から引く**
@@ -317,10 +320,12 @@ impl TabMenuEffect {
     /// 淡色化はここで確定させるしかない。
     ///
     /// 「閉じる」は 1 枚しか無くても押せる（ペインごと畳む）。「複製」「新しいタブ」も常に
-    /// 押せる。
+    /// 押せる。「閉じたタブを開き直す」（#1343）は閉じたタブの記録（`closed_tabs`＝
+    /// `PaneManager::closed_tabs().len()`）が 1 件も無ければ淡色——実行側（`reopen_closed_tab`）
+    /// が空なら何もしないのと同じ条件で、押せるのに何も起きない行を出さない。
     ///
     /// [`close_range_targets`]: crate::presentation::keyboard::tab_ops::close_range_targets
-    fn is_enabled(self, tab_count: usize, tab_index: Option<usize>) -> bool {
+    fn is_enabled(self, tab_count: usize, tab_index: Option<usize>, closed_tabs: usize) -> bool {
         match (self, tab_index) {
             (TabMenuEffect::CloseRange(range), Some(index)) => {
                 !crate::presentation::keyboard::tab_ops::close_range_targets(
@@ -329,6 +334,7 @@ impl TabMenuEffect {
                 .is_empty()
             }
             (TabMenuEffect::CloseRange(_), None) => false,
+            (TabMenuEffect::ReopenClosed, _) => closed_tabs > 0,
             _ => true,
         }
     }
@@ -358,6 +364,7 @@ impl TabMenuEffect {
                 tab_index: tab_index?,
                 action: TabMenuAction::Close(range),
             }),
+            TabMenuEffect::ReopenClosed => Some(AppMessage::ReopenClosedTab { pane_index }),
         }
     }
 }
@@ -415,6 +422,13 @@ pub(crate) const TAB_MENU_ITEMS: &[TabMenuItem] = &[
         ),
         separator_before: false,
     },
+    // 閉じる群の下に区切って置く（#1343）。ブラウザーのタブメニューと同じ並びで、
+    // 「閉じる」を押した直後の目線の先に「開き直す」が来る。
+    TabMenuItem {
+        command: menu::IDM_TAB_REOPEN_CLOSED,
+        effect: TabMenuEffect::ReopenClosed,
+        separator_before: true,
+    },
 ];
 
 /// メニューに実際に並ぶ項目を決める（#1734）。返すのは「項目・直前に区切り線を置くか・
@@ -426,9 +440,12 @@ pub(crate) const TAB_MENU_ITEMS: &[TabMenuItem] = &[
 ///
 /// 区切り線は**先頭には置かない**。余白のメニューでは前半が丸ごと消えるため、
 /// `separator_before` をそのまま流すと区切り線から始まるメニューになる。
+///
+/// `closed_tabs` は閉じたタブの記録の件数（#1343）。「閉じたタブを開き直す」の淡色化にだけ使う。
 fn tab_menu_layout(
     tab_count: usize,
     tab_index: Option<usize>,
+    closed_tabs: usize,
 ) -> Vec<(&'static TabMenuItem, bool, bool)> {
     let mut placed = false;
     TAB_MENU_ITEMS
@@ -440,7 +457,7 @@ fn tab_menu_layout(
             (
                 item,
                 separator,
-                item.effect.is_enabled(tab_count, tab_index),
+                item.effect.is_enabled(tab_count, tab_index, closed_tabs),
             )
         })
         .collect()
@@ -1471,6 +1488,7 @@ impl MainWindowActions {
             popup_host::with_state(
                 window,
                 |state| {
+                    let closed_tabs = state.ui.pane_manager.closed_tabs().len();
                     let pane = state.ui.pane_manager.panes.get(pane_index)?;
                     let tab_control = pane.tab_control.as_ref()?;
                     let tab_count = pane.tabs.len();
@@ -1515,7 +1533,9 @@ impl MainWindowActions {
                     let mut builder = MenuBuilder::new_popup()
                         .ok()?
                         .with_style(MenuPopupStyle::from_theme(&state.ui.theme_state.theme));
-                    for (item, separator, enabled) in tab_menu_layout(tab_count, tab_index) {
+                    for (item, separator, enabled) in
+                        tab_menu_layout(tab_count, tab_index, closed_tabs)
+                    {
                         if separator {
                             builder = builder.add_separator();
                         }
@@ -2095,9 +2115,12 @@ mod tests {
     /// 決まる——決まらないものが混じっていると、押しても何も起きない行になる。
     #[test]
     fn tab_blank_menu_items_do_not_depend_on_a_tab() {
-        let layout = tab_menu_layout(3, None);
+        // 閉じたタブの記録を 1 件持たせる——「開き直す」は記録が無いと淡色になるので、
+        // 「余白の項目は押せる」を測るには対象が在る状態で見る（空のときは下の
+        // `reopen_is_grayed_out_without_closed_tabs` が測る）。
+        let layout = tab_menu_layout(3, None, 1);
         assert!(!layout.is_empty(), "余白でもメニューは出す");
-        for (item, separator, enabled) in &layout {
+        for (item, _, enabled) in &layout {
             assert!(
                 !item.effect.needs_tab(),
                 "id={} は押したタブを取る項目。余白には置けない",
@@ -2109,15 +2132,48 @@ mod tests {
                 item.command
             );
             assert!(enabled, "余白の項目は押せる（対象に依らないものだけ）");
-            assert!(!separator, "余白のメニューは区切り線から始まらない");
         }
+        // 区切り線は先頭には置かない。余白では前半（複製・閉じる群）が丸ごと消えるので、
+        // `separator_before` をそのまま流すと「閉じたタブを開き直す」（#1343）の区切り線から
+        // 始まるメニューになる。2 つ目以降（新しいタブ｜開き直す）の区切り線は残る。
+        assert!(!layout[0].1, "余白のメニューは区切り線から始まらない");
 
         // 並べない組み合わせは**安全側（押せない）へ倒す**。掲載側の絞り込みが壊れても、
         // 対象の決まらない「他を閉じる」が押せる状態にはならない。
         assert!(
             !TabMenuEffect::CloseRange(crate::presentation::keyboard::tab_ops::CloseRange::Others)
-                .is_enabled(3, None)
+                .is_enabled(3, None, 1)
         );
+    }
+
+    /// 「閉じたタブを開き直す」（#1343）は**記録が無ければ淡色**で、余白でもタブの上でも
+    /// 同じ条件——実行側 `reopen_closed_tab` が空なら何もしない条件をそのまま写す。
+    /// 押した先の落とし先は**ペインだけ**を運ぶ（「新しいタブ」と同じ）。
+    #[test]
+    fn reopen_is_grayed_out_without_closed_tabs() {
+        use crate::presentation::windows::main_window::app_message::AppMessage;
+
+        let reopen_enabled = |tab_index: Option<usize>, closed_tabs: usize| {
+            tab_menu_layout(3, tab_index, closed_tabs)
+                .into_iter()
+                .find(|(item, _, _)| item.command == menu::IDM_TAB_REOPEN_CLOSED)
+                .map(|(_, _, enabled)| enabled)
+                .expect("「閉じたタブを開き直す」が並んでいない")
+        };
+        for tab_index in [None, Some(1)] {
+            assert!(
+                !reopen_enabled(tab_index, 0),
+                "記録が無ければ淡色（{tab_index:?}）"
+            );
+            assert!(
+                reopen_enabled(tab_index, 1),
+                "記録があれば押せる（{tab_index:?}）"
+            );
+        }
+        assert!(matches!(
+            tab_menu_message(menu::IDM_TAB_REOPEN_CLOSED, 1, None),
+            Some(AppMessage::ReopenClosedTab { pane_index: 1 })
+        ));
     }
 
     /// **淡色化と「実際に閉じる対象」を同じ関数から引く**（#1734）。
@@ -2131,9 +2187,9 @@ mod tests {
 
         for tab_count in 1..=4 {
             for tab_index in 0..tab_count {
-                for (item, _, enabled) in tab_menu_layout(tab_count, Some(tab_index)) {
+                for (item, _, enabled) in tab_menu_layout(tab_count, Some(tab_index), 1) {
                     let TabMenuEffect::CloseRange(range) = item.effect else {
-                        assert!(enabled, "範囲を閉じる項目以外は常に押せる");
+                        assert!(enabled, "範囲を閉じる項目以外は（記録があれば）常に押せる");
                         continue;
                     };
                     assert_eq!(

@@ -219,12 +219,53 @@ pub struct SelectionRestore {
     pub scroll_offset: Option<i32>,
 }
 
-/// タブを複製するときに引き継ぐ状態（#1993）。
+impl SelectionRestore {
+    /// `tab` が**いま見せている表示状態**を採る（カーソル行・マーク・スクロール位置、#1049 /
+    /// #1407 / #1993）。一度も列挙していないタブ（`list_view` が無い）は空のヒントを返す。
+    pub(crate) fn capture(tab: &Tab) -> Self {
+        let Some(lv) = tab.list_view.as_ref() else {
+            return Self::default();
+        };
+        let index = lv.get_focused_item_index();
+        let focused = index.and_then(|i| lv.item_at(i as usize));
+        Self {
+            path: focused.as_ref().map(|i| i.path.clone()),
+            name: focused.map(|i| i.name),
+            index,
+            // `checked_paths` はマークが無ければ走査せず空を返す（通常はこちら）。
+            checked_paths: lv.checked_paths().into_iter().collect(),
+            scroll_offset: Some(lv.scroll_offset()),
+        }
+    }
+}
+
+/// [`TabSeed`] の出どころ（#1343 で複製と復元の 2 つになった）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SeedOrigin {
+    /// タブの複製（#1993）。`source_index` は複製元のタブで、挿入位置（#1994）の基準。
+    Duplicate {
+        /// 複製元のタブの index。**挿入位置（#1994）の基準**で、「アクティブタブの隣」設定では
+        /// このタブの右隣へ複製が入る。
+        ///
+        /// アクティブタブでなく複製元を基準にするのは、右クリックメニュー（#1734）が
+        /// **非アクティブなタブを押せる**ため——アクティブ基準にすると、押した場所から離れた
+        /// ところに複製が生える。場所・履歴・表示状態を複製元 1 つから採るこの型の規約に、
+        /// 挿し先も揃えている。
+        source_index: usize,
+    },
+    /// 閉じたタブの復元（#1343）。`index` は元居た位置で、**設定（#1994）を通さず**そこへ戻す。
+    Reopen {
+        /// 復元先の表示 index。
+        index: usize,
+    },
+}
+
+/// タブの複製、または閉じる前のタブ 1 つから引き継ぐ状態（#1993 / #1343）。
 ///
-/// 複製元のタブ **1 つ**から場所・履歴・表示状態をまとめて採る。ばらばらの引数にしないのは、
-/// 3 つが同じタブのものであることが [`Navigator::adopt_history`] の前提——`history[index]` が
-/// 現在地と同じ——そのものだから。別々に渡せる形にすると、呼び出し側が別のタブから採った履歴を
-/// 渡せてしまい、以後の「戻る」が現在地と無関係な場所へ飛ぶ。
+/// 複製元、または閉じる前のタブ **1 つ**から場所・履歴・表示状態をまとめて採る。ばらばらの
+/// 引数にしないのは、3 つが同じタブのものであることが [`Navigator::adopt_history`] の前提——
+/// `history[index]` が現在地と同じ——そのものだから。別々に渡せる形にすると、呼び出し側が
+/// 別のタブから採った履歴を渡せてしまい、以後の「戻る」が現在地と無関係な場所へ飛ぶ。
 ///
 /// **ツリーの展開状態は入らない。** ツリーはウィンドウに 1 本
 /// （[`WindowState::ui`](super::WindowState) の `tree_view_state`）でタブごとに持たないため、
@@ -233,17 +274,11 @@ pub struct SelectionRestore {
 ///
 /// [`Navigator::adopt_history`]: crate::application::navigator::Navigator::adopt_history
 pub struct TabSeed {
-    /// 複製元のタブの index。**挿入位置（#1994）の基準**で、「アクティブタブの隣」設定では
-    /// このタブの右隣へ複製が入る。
-    ///
-    /// アクティブタブでなく複製元を基準にするのは、右クリックメニュー（#1734）が
-    /// **非アクティブなタブを押せる**ため——アクティブ基準にすると、押した場所から離れた
-    /// ところに複製が生える。場所・履歴・表示状態を複製元 1 つから採るこの型の規約に、
-    /// 挿し先も揃えている。
-    pub source_index: usize,
-    /// 複製元のナビゲーション履歴（スタック）。
+    /// この seed の出どころ。挿入位置の決め方が変わる（[`SeedOrigin`] 参照）。
+    pub origin: SeedOrigin,
+    /// 複製元／閉じる前のナビゲーション履歴（スタック）。
     pub history: Vec<VirtualPath>,
-    /// そのスタック上の現在位置。`history[history_index]` は複製元の現在地と一致する。
+    /// そのスタック上の現在位置。`history[history_index]` は複製元／閉じる前の現在地と一致する。
     pub history_index: usize,
     /// 列挙完了後に戻す表示状態（カーソル行・マーク・スクロール位置）。
     pub selection: SelectionRestore,
