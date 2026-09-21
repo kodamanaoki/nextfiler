@@ -438,7 +438,8 @@ pub unsafe fn handle(
         // **投函**するのは、(1) この同期送信の外側で IPC の腕が `&mut WindowState` を握っている
         // ため（`AppMessage::ToastsFlushRequested` の doc）、(2) このメッセージは表示される
         // **直前**に届くので、この場で `IsWindowVisible` を見ても偽のままのため。
-        // `DefWindowProc` へは流す（`None`）。
+        // `DefWindowProc` へは流す（`None`）。最小化からの復元は `WS_VISIBLE` が変わらず
+        // ここへ来ないので、`layout.rs` の `WM_SIZE` が同じ投函をする（#2206）。
         WM_SHOWWINDOW => {
             if wparam.0 != 0 {
                 use crate::presentation::windows::main_window::app_message::{

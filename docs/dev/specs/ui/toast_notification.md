@@ -55,7 +55,7 @@ pub struct ToastColors {
 | `dpi` | `u32` | 現在の DPI。生成時に `GetDpiForWindow(parent)` から採り、以後は `WM_DPICHANGED` が `update_dpi` で差し替える |
 | `colors` | `ToastColors` | 現在のテーマから導出した配色。`apply_theme` で差し替える |
 | `active_toasts` | `Vec<HWND>` | 表示中のトーストウィンドウハンドル一覧 |
-| `pending` | `Vec<ToastOptions>` | 主窓が非表示の間に来た通知（#2200）。表示へ戻ったときに来た順に出す。§11 |
+| `pending` | `Vec<ToastOptions>` | 主窓が画面に無い間に来た通知。非表示（#2200）と最小化（#2206）の両方。画面へ戻ったときに来た順に出す。§11 |
 | `history` | `NotificationHistory` | 出した通知の控え（#1411）。§10 |
 
 ---
@@ -121,8 +121,9 @@ pub struct ToastColors {
 | `update_dpi(dpi)` | DPI 変更時に呼び出す |
 | `apply_theme(colors)` | テーマ変更時に配色を差し替える（`LayoutController::apply_theme_all` から） |
 | `ToastColors::from_tokens(&ColorTokens)` | カラートークンからトースト配色を導出する |
-| `show(options)` | トーストを表示する。主窓が非表示なら表示を保留する（§11） |
-| `flush_pending()` | 保留した通知を来た順に出す。主窓の `WM_SHOWWINDOW` から `AppMessage::ToastsFlushRequested` 経由で呼ばれる（§11） |
+| `show(options)` | トーストを表示する。主窓が非表示か最小化中なら表示を保留する（§11） |
+| `flush_pending()` | 保留した通知を来た順に出す。主窓の `WM_SHOWWINDOW`（非表示からの復帰）と `WM_SIZE(SIZE_RESTORED\|SIZE_MAXIMIZED)`（最小化からの復帰）から `AppMessage::ToastsFlushRequested` 経由で呼ばれる（§11） |
+| `has_pending()` | 保留中の通知があるか。主窓の `WM_SIZE` の腕が投函する前に見る（§11） |
 | `history()` | 出した通知の履歴を返す（#1411）。§10 |
 | `ToastOptions::info(msg)` | Info トーストのオプションを生成する |
 | `ToastOptions::success(msg)` | Success トーストのオプションを生成する |
@@ -238,16 +239,25 @@ pub struct ToastColors {
 
 ---
 
-## 11. 主窓が非表示のときの保留（#2200）
+## 11. 主窓が画面に無いときの保留（#2200 / #2206）
 
 トレイ格納中（#1441 の `hide_to_tray`）と `--tray` の隠し起動（#2191）では主窓が画面にありません。その間に `show()` を呼ぶと、オーナーが隠れていても owned popup は画面に出る（実測: `IsWindowVisible=1`、画面 DC の `GetPixel` で見える。`start_hidden` で `WS_VISIBLE` を外して建てた場合も、表示後に `SW_HIDE` した場合も同じ）ため、隠れた主窓の `GetWindowRect` を基準にした位置——利用者から見れば何も無い場所——にトーストだけが浮いていました。起動時に積まれる `ResidentApplyFailed` / `ConfigLoadFailed` / `UpdateAvailable` がその典型ですが、格納中に完了した背景ジョブの通知も同じです。
 
 | 事項 | 決め |
 | --- | --- |
-| 判定 | `show()` が `IsWindowVisible(parent)` を見る。偽なら窓を建てず `pending` へ積んで返す（履歴 §10 には積む——格納中でも履歴ダイアログは開ける） |
-| 復帰 | 主窓の `WM_SHOWWINDOW(wParam != 0)` が `AppMessage::ToastsFlushRequested` を**投函**し、その腕が `flush_pending()` を呼ぶ。`flush_pending()` は可視を再確認してから `pending` を来た順に `present()` する（投函から処理までの間に再び隠れていたら持ち続ける） |
-| 合流点 | 主窓を戻す側は `resident::bring_to_front` / `show_hidden_windows` の 2 か所だが、`ShowWindow` / `SetWindowPlacement` / `SWP_SHOWWINDOW` のどれで戻しても `WM_SHOWWINDOW` へ同期に合流するので受け口は 1 つ（`placement::center_window_on_primary` の `SW_RESTORE` は最大化／最小化中だけで、隠れた窓——`showCmd == SW_HIDE`——では通らない） |
+| 判定 | `show()` が `IsWindowVisible(parent) && !IsIconic(parent)` を見る。偽なら窓を建てず `pending` へ積んで返す（履歴 §10 には積む——格納中でも履歴ダイアログは開ける）。`IsIconic` を足すのは最小化（#2206）——トレイ格納が無効（既定）なら `SC_MINIMIZE` は `DefWindowProc` へ落ちて普通に最小化し、最小化中の窓は `WS_VISIBLE` を保ったまま `GetWindowRect` が `(-32000,-32000)` 基準になる。その間に建てた owned popup は可視のまま画面外（実測: `(-31984,-32061)`）に出て、復元後もそこに残る |
+| 復帰 | 主窓の `WM_SHOWWINDOW(wParam != 0)`（非表示からの復帰）と `WM_SIZE(SIZE_RESTORED \| SIZE_MAXIMIZED)`（最小化からの復帰。`has_pending()` が真のときだけ——ドラッグリサイズ中にも毎フレーム届く）が `AppMessage::ToastsFlushRequested` を**投函**し、その腕が `flush_pending()` を呼ぶ。`flush_pending()` は画面にあることを再確認してから `pending` を来た順に `present()` する（投函から処理までの間に再び隠れていたら持ち続ける）。最小化中に `WM_CLOSE` で格納した窓（非表示かつ最小化）は `SW_SHOW` の `WM_SHOWWINDOW` では最小化のままなので持ち続け、続く `SW_RESTORE` の `WM_SIZE` で流れる |
+| 合流点 | 主窓を戻す側は `resident::bring_to_front` / `show_hidden_windows` の 2 か所だが、`ShowWindow` / `SetWindowPlacement` / `SWP_SHOWWINDOW` のどれで戻しても `WM_SHOWWINDOW` へ同期に合流するので受け口は 1 つ（`placement::center_window_on_primary` の `SW_RESTORE` は最大化／最小化中だけで、隠れた窓——`showCmd == SW_HIDE`——では通らない）。最小化からの復元は `WS_VISIBLE` が変わらないので `WM_SHOWWINDOW` は届かない。復元する側はタスクバー／システムメニュー（`SC_RESTORE`）・`ShowWindow(SW_RESTORE)`（`bring_to_front` / `center_window_on_primary`）・`SetWindowPlacement` の 3 系統だが、どれでも `WM_SIZE(SIZE_RESTORED)` へ同期に合流する（下表。`WM_SYSCOMMAND(SC_RESTORE)` はタスクバー経路にしか届かないので、そちらで受けると IPC 経由の復帰を取りこぼす）。`WM_SIZE` が届いた時点で `IsIconic` は偽・矩形は復元済み |
 | 投函にする理由 | (1) `WM_SHOWWINDOW` は `ShowWindow` の中で同期に届き、その `ShowWindow` を呼ぶ `bring_to_front` の呼び手（IPC の腕）は `&mut WindowState` を握っている。腕の中で `state_ptr` から借り直すと借用が重なる（#1940 の族）。(2) このメッセージは表示される**直前**に届くので、その場で `IsWindowVisible` を見ても偽のまま——投函して 1 段外へ出すことで `flush_pending()` の可視再確認が真になる |
 | 上限 | 設けない。表示中の積み上げは 3 秒で自然消滅するが、保留は復帰まで 1 件も減らないので性質は同じでない——N 件溜まれば復帰時に N 枚が同時に縦積みで出て同時に消える（`next_position` は窓の上端を越えても止まらない）。現状のトースト発生源は利用者起点（ジョブ完了・起動時の 3 種）で件数が小さく、履歴（50 件）で後から辿れるため、上限は足していない。格納中に多数の通知が積まれる使い方が出てきたら、そのときに上限か要約を決める |
-| 対象外 | 表示中に出したトーストは主窓を `SW_HIDE` しても連鎖で隠れない（実測）が、数秒で自然消滅するので手当てしない |
+| 対象外 | 表示中に出したトーストは主窓を `SW_HIDE` しても連鎖で隠れない（実測）が、数秒で自然消滅するので手当てしない。表示中に最小化した場合は逆に、システムが owned popup を隠し、復元で再表示する（実測: 最小化で `IsWindowVisible=0`、復元で 1 に戻る）。3 秒タイマーは隠れている間も進むので、復元が遅ければ隠れたまま消え、早ければ残り時間だけ再び見える。どちらも手当てしない |
+
+最小化→復元で主窓に届くメッセージ（Python+ctypes で実測、2026-09-21）:
+
+| 復元経路 | `WM_SHOWWINDOW` | `WM_SYSCOMMAND(SC_RESTORE)` | `WM_SIZE(SIZE_RESTORED)` |
+| --- | --- | --- | --- |
+| タスクバー／システムメニュー（`SC_RESTORE`） | 届かない | 届く | 届く |
+| `ShowWindow(SW_RESTORE)` | 届かない | 届かない | 届く |
+| `SetWindowPlacement(SW_SHOWNORMAL)` | 届かない | 届かない | 届く |
+| `ShowWindow(SW_SHOW)` | 届かない | 届かない | 届かない（最小化のまま） |
 

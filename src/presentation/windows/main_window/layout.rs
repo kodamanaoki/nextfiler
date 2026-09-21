@@ -1,6 +1,7 @@
 use crate::presentation::constants::layout;
 use crate::presentation::glass_buffer::GlassBuffer;
 use crate::presentation::theme::ColorTokens;
+use crate::presentation::windows::main_window::app_message::{AppMessage, post_app_message};
 use crate::presentation::windows::main_window_layout::MainWindowLayout;
 use crate::presentation::windows::window_state::{LayoutController, WindowState};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -8,9 +9,9 @@ use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, FillRect, PAINTSTRUCT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClientRect, MINMAXINFO, SPI_SETCLIENTAREAANIMATION, SPI_SETHIGHCONTRAST, SWP_NOACTIVATE,
-    SWP_NOZORDER, SetWindowPos, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_GETMINMAXINFO, WM_PAINT,
-    WM_SETTINGCHANGE, WM_SIZE, WM_THEMECHANGED,
+    GetClientRect, MINMAXINFO, SIZE_MAXIMIZED, SIZE_RESTORED, SPI_SETCLIENTAREAANIMATION,
+    SPI_SETHIGHCONTRAST, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos, WM_DISPLAYCHANGE,
+    WM_DPICHANGED, WM_GETMINMAXINFO, WM_PAINT, WM_SETTINGCHANGE, WM_SIZE, WM_THEMECHANGED,
 };
 
 /// 親ウィンドウの `WM_PAINT` が下地に対して行う 2 つの塗りの割り振り。
@@ -79,12 +80,35 @@ pub unsafe fn handle(
             // （ペイン数・タブ枚数の変更）は自窓へ `WM_SIZE` を送らず同じ関数を直に呼ぶ
             // （#1896。送ると呼び出し元の `&mut WindowState` とここで作る借用が重なる）。
             if !state_ptr.is_null() {
+                let state = unsafe { &mut *state_ptr };
                 LayoutController::apply_size(
-                    unsafe { &mut *state_ptr },
+                    state,
                     hwnd,
                     (lparam.0 & 0xFFFF) as i32,
                     ((lparam.0 >> 16) & 0xFFFF) as i32,
                 );
+                // 最小化からの復元（#2206）。トレイ格納が無効なら `SC_MINIMIZE` は普通に
+                // 最小化し、その間のトーストは `ToastManager` が保留している。復元は
+                // `WS_VISIBLE` を変えないので `WM_SHOWWINDOW`（#2200 の合図）は届かず、
+                // タスクバー（`SC_RESTORE`）・`ShowWindow(SW_RESTORE)`（`resident::bring_to_front`）・
+                // `SetWindowPlacement` のどれで戻してもここ `WM_SIZE(SIZE_RESTORED)`（最大化中
+                // から最小化していたなら `SIZE_MAXIMIZED`）へ合流する（実測。
+                // `WM_SYSCOMMAND(SC_RESTORE)` はタスクバー経路にしか届かない）。届いた時点で
+                // `IsIconic` は偽・矩形は復元済みなので、この場で `flush_pending` を呼んでも動く。
+                // それでも `WM_SHOWWINDOW` と同じく**投函**するのは、受け口を `ToastsFlushRequested`
+                // の 1 腕に揃えるため（借用を避ける目的ではない——この腕は `apply_size` のために
+                // 既に `&mut *state_ptr` を作っている。#1896 で受容済みの形）。ドラッグリサイズ中
+                // にも毎フレーム届くので、保留が無ければ投函しない。
+                let size_kind = wparam.0 as u32;
+                if (size_kind == SIZE_RESTORED || size_kind == SIZE_MAXIMIZED)
+                    && state
+                        .ui
+                        .toast_manager
+                        .as_ref()
+                        .is_some_and(|toast| toast.has_pending())
+                {
+                    post_app_message(hwnd, AppMessage::ToastsFlushRequested);
+                }
             }
             Some(LRESULT(0))
         }
