@@ -428,9 +428,9 @@ mod tests {
         let arm_body = &handler[arm..];
         let end = arm_body.find("\n            }\n").expect("腕の終わり");
         let arm_body = &arm_body[..end];
-        let recheck = arm_body
-            .find("CloseDisposition::current()")
-            .expect("`HideToTrayRequested` の腕が `CloseDisposition::current()` を引き直していない");
+        let recheck = arm_body.find("CloseDisposition::current()").expect(
+            "`HideToTrayRequested` の腕が `CloseDisposition::current()` を引き直していない",
+        );
         let hide = arm_body
             .find("hide_to_tray(")
             .expect("`HideToTrayRequested` の腕が `hide_to_tray` を呼んでいない");
