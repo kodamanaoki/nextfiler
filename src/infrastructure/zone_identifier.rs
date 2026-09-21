@@ -25,11 +25,12 @@ use crate::domain::error::AppError;
 use crate::domain::file_system::FileType;
 use crate::domain::zone_identifier::ZoneId;
 use crate::infrastructure::local_filesystem::win32_error_codes;
+use crate::infrastructure::win32_handle::OwnedHandle;
 use crate::infrastructure::win32_path;
 use std::path::Path;
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_INVALID_NAME,
-    ERROR_PATH_NOT_FOUND, GENERIC_READ, HANDLE,
+    ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_INVALID_NAME, ERROR_PATH_NOT_FOUND,
+    GENERIC_READ,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, DeleteFileW, FILE_ATTRIBUTE_READONLY, FILE_FLAG_OPEN_REPARSE_POINT,
@@ -39,19 +40,6 @@ use windows::Win32::Storage::FileSystem::{
 use windows::core::PCWSTR;
 
 const STREAM_NAME: &str = "Zone.Identifier";
-
-/// 開いたストリームハンドルを、関数を抜けるどの経路でも必ず閉じるための RAII 包み
-/// （`authenticode.rs` の `FileHandle` と同じ形）。
-struct OwnedHandle(HANDLE);
-
-impl Drop for OwnedHandle {
-    fn drop(&mut self) {
-        // SAFETY: 保持しているのは自分で開いた有効なハンドルで、以後どの経路でも使わない。
-        unsafe {
-            let _ = CloseHandle(self.0);
-        }
-    }
-}
 
 /// `path` の `Zone.Identifier` ストリームを指す、NUL 終端の UTF-16 を組み立てる。
 ///
@@ -90,12 +78,12 @@ pub fn read(path: &Path) -> Option<ZoneId> {
         )
     }
     .ok()?;
-    let handle = OwnedHandle(handle);
+    let handle = OwnedHandle::new(handle);
 
     let mut buf = [0u8; 4096];
     let mut read_len: u32 = 0;
     // SAFETY: `handle` は直前に開いた有効なハンドル、`buf` は有効なバッファ。
-    if unsafe { ReadFile(handle.0, Some(&mut buf), Some(&mut read_len), None) }.is_err() {
+    if unsafe { ReadFile(handle.raw(), Some(&mut buf), Some(&mut read_len), None) }.is_err() {
         return None;
     }
     let text = String::from_utf8_lossy(&buf[..read_len as usize]);
