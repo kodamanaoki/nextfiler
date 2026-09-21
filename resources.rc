@@ -1,4 +1,9 @@
-// SVG Resources
+// アイコンとSVGのリソース
+// 1 = アプリアイコン（#2193）。exe の既定アイコン（RT_GROUP_ICON の最小 ID）になる。
+// 主窓・ダイアログ・トレイは `icon_helper::app_icon` がこの ID で `LoadImageW` する。
+// 原本は `assets/icons/nextfiler.svg`、作り直しは `cargo run --bin gen_app_icon`。
+1 ICON "assets/icons/nextfiler.ico"
+
 // 107-116 はクラウドサービスのブランドロゴ／セクション見出し用。ツールバー 6 個
 // （旧 101-106）は Segoe Fluent Icons グリフ描画（glyph_icon.rs）へ移行済み。
 107 RCDATA "assets/icons/sharepoint.svg"

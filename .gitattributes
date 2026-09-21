@@ -22,5 +22,8 @@
 *.zip binary
 *.zst binary
 
+# アプリアイコン（#2193）。生成物だが差分は取れないので binary と明示する。
+*.ico binary
+
 # `source_of!` が CRLF を LF へ均すことを測るフィクスチャ。CRLF のまま保つ。
 src/tests/fixtures/crlf_sample.txt -text
