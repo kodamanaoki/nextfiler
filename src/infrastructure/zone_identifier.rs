@@ -25,7 +25,6 @@ use crate::domain::error::AppError;
 use crate::domain::file_system::FileType;
 use crate::domain::zone_identifier::ZoneId;
 use crate::infrastructure::local_filesystem::win32_error_codes;
-use crate::infrastructure::win32_handle::OwnedHandle;
 use crate::infrastructure::win32_path;
 use std::path::Path;
 use windows::Win32::Foundation::{
@@ -37,7 +36,7 @@ use windows::Win32::Storage::FileSystem::{
     FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
     GetFileAttributesW, INVALID_FILE_ATTRIBUTES, OPEN_EXISTING, ReadFile, SetFileAttributesW,
 };
-use windows::core::PCWSTR;
+use windows::core::{Owned, PCWSTR};
 
 const STREAM_NAME: &str = "Zone.Identifier";
 
@@ -78,12 +77,14 @@ pub fn read(path: &Path) -> Option<ZoneId> {
         )
     }
     .ok()?;
-    let handle = OwnedHandle::new(handle);
+    // SAFETY: 直前の `CreateFileW` が返した自分だけが持つハンドル。包みに預けて、関数を抜ける
+    // どの経路でも必ず閉じる（#2182）。
+    let handle = unsafe { Owned::new(handle) };
 
     let mut buf = [0u8; 4096];
     let mut read_len: u32 = 0;
     // SAFETY: `handle` は直前に開いた有効なハンドル、`buf` は有効なバッファ。
-    if unsafe { ReadFile(handle.raw(), Some(&mut buf), Some(&mut read_len), None) }.is_err() {
+    if unsafe { ReadFile(*handle, Some(&mut buf), Some(&mut read_len), None) }.is_err() {
         return None;
     }
     let text = String::from_utf8_lossy(&buf[..read_len as usize]);
