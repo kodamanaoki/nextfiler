@@ -4,6 +4,7 @@
 
 pub mod archive_encoding_controller;
 pub mod archive_password_controller;
+pub mod closed_tabs;
 pub mod dir_watcher_controller;
 pub mod directory_listing_controller;
 pub mod disk_space;
@@ -64,6 +65,7 @@ pub mod watch_state;
 
 pub use archive_encoding_controller::ArchiveEncodingController;
 pub use archive_password_controller::ArchivePasswordController;
+pub use closed_tabs::{ClosedTab, ClosedTabHistory};
 pub use dir_watcher_controller::DirWatcherController;
 pub use directory_listing_controller::DirectoryListingController;
 pub use disk_space::DiskSpaceState;
@@ -99,7 +101,7 @@ pub use slideshow_controller::{SlideshowController, SlideshowRun, SlideshowRunId
 pub use startup_tabs::WindowOpen;
 pub use state::{FocusedPane, UIState, WindowNotifiers, WindowServices, WindowState};
 pub use status_ui_controller::StatusUiController;
-pub use tab::{PendingInlineEdit, PendingSelection, SelectionRestore, TabSeed};
+pub use tab::{PendingInlineEdit, PendingSelection, SeedOrigin, SelectionRestore, TabSeed};
 pub use tag_controller::TagController;
 pub use transfer_report_controller::{PendingTransferReport, TransferReportController};
 pub use tree_controller::TreeController;

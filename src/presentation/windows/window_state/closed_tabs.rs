@@ -1,0 +1,128 @@
+//! 閉じたタブの記録（#1343）。
+//!
+//! 置き場所は [`super::pane_manager::PaneManager`]（ウィンドウ単位）で、ペインには持たせない
+//! ——ペインが畳まれる（`set_dual_mode(false)` / 帯クリックで最後のタブを消して 1 枚になる）と
+//! ペインごと消えてしまい、その直前まで開いていたタブが復元できなくなるため。
+
+use super::tab::{SelectionRestore, Tab};
+use crate::domain::virtual_path::VirtualPath;
+
+/// 保持する記録の上限。古いものから落ちる（#1343）。セッション内のみで config へは保存しない。
+pub const CLOSED_TAB_HISTORY_LIMIT: usize = 20;
+
+/// 閉じたタブ 1 枚の記録（#1343）。
+///
+/// 復元は #1993 のタブ複製が使う `TabSeed` → `NavigationController::open_path_in_new_tab` の
+/// 仕組みをそのまま再利用する。ここへ持つのはその材料一式で、複製が引き継ぐ 3 つ（履歴・
+/// 履歴上の現在位置・表示状態）に、復元先を決めるための `pane_index` / `tab_index` を足した形。
+pub struct ClosedTab {
+    /// 閉じたときそのタブが居たペイン。復元先が同じペインなら元の位置へ戻す判断に使う。
+    pub pane_index: usize,
+    /// 閉じたときそのタブが居た表示 index。
+    pub tab_index: usize,
+    /// 閉じたときの場所。
+    pub path: VirtualPath,
+    /// 閉じたときのナビゲーション履歴（スタック）。
+    pub history: Vec<VirtualPath>,
+    /// 履歴スタック上の現在位置。`history[history_index]` は `path` と一致する。
+    pub history_index: usize,
+    /// 再列挙後に戻す表示状態（カーソル・マーク・スクロール位置）。
+    pub selection: SelectionRestore,
+}
+
+impl ClosedTab {
+    /// 閉じる**前**の `tab`（`pane_index` の `tab_index` 番目）から記録を採る。
+    pub fn capture(pane_index: usize, tab_index: usize, tab: &Tab) -> Self {
+        let (history, history_index) = tab.navigator.get_history();
+        Self {
+            pane_index,
+            tab_index,
+            path: tab.navigator.get_current_path().clone(),
+            history: history.to_vec(),
+            history_index,
+            selection: SelectionRestore::capture(tab),
+        }
+    }
+}
+
+/// 閉じたタブの LIFO 履歴（#1343）。直近に閉じたものから復元する。
+#[derive(Default)]
+pub struct ClosedTabHistory {
+    entries: Vec<ClosedTab>,
+}
+
+impl ClosedTabHistory {
+    /// 記録を 1 件積む。上限（[`CLOSED_TAB_HISTORY_LIMIT`]）を超えたら最古（先頭）を落とす。
+    pub fn push(&mut self, tab: ClosedTab) {
+        self.entries.push(tab);
+        if self.entries.len() > CLOSED_TAB_HISTORY_LIMIT {
+            self.entries.remove(0);
+        }
+    }
+
+    /// 直近に閉じた記録を取り出す（LIFO）。
+    pub fn pop(&mut self) -> Option<ClosedTab> {
+        self.entries.pop()
+    }
+
+    /// 記録の件数。
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// 記録が 1 件も無いか。
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    /// テスト用の最小限の記録。`tab_index` だけを目印にして識別する。
+    fn dummy(tab_index: usize) -> ClosedTab {
+        ClosedTab {
+            pane_index: 0,
+            tab_index,
+            path: VirtualPath::from_physical(PathBuf::from(format!("D:\\{tab_index}"))),
+            history: Vec::new(),
+            history_index: 0,
+            selection: SelectionRestore::default(),
+        }
+    }
+
+    /// 上限を超えて積んだら、最古の記録から落ちる。
+    #[test]
+    fn the_history_keeps_only_the_newest_entries() {
+        let mut history = ClosedTabHistory::default();
+        for i in 0..21 {
+            history.push(dummy(i));
+        }
+        assert_eq!(history.len(), CLOSED_TAB_HISTORY_LIMIT);
+
+        let mut popped = Vec::new();
+        for _ in 0..CLOSED_TAB_HISTORY_LIMIT {
+            popped.push(history.pop().unwrap().tab_index);
+        }
+        assert!(
+            !popped.contains(&0),
+            "最初に push した記録（tab_index=0）は上限超過で落ちているべき"
+        );
+    }
+
+    /// 直近に閉じたものから復元される（LIFO）。
+    #[test]
+    fn pop_returns_the_most_recently_closed_first() {
+        let mut history = ClosedTabHistory::default();
+        history.push(dummy(1));
+        history.push(dummy(2));
+        history.push(dummy(3));
+
+        assert_eq!(history.pop().unwrap().tab_index, 3);
+        assert_eq!(history.pop().unwrap().tab_index, 2);
+        assert_eq!(history.pop().unwrap().tab_index, 1);
+        assert!(history.pop().is_none());
+    }
+}

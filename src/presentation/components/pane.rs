@@ -503,6 +503,10 @@ impl Pane {
     /// 丸め込みで履歴を書かないのは、一括クローズが降順で 1 枚ずつ消すため——途中の丸め込みを
     /// 履歴に載せると、**一度も表示していないタブ**が「直前にアクティブだったタブ」の先頭へ
     /// 割り込む。
+    ///
+    /// **本番の呼び出しは
+    /// [`PaneManager::remove_tab`](crate::presentation::windows::window_state::pane_manager::PaneManager::remove_tab)
+    /// を通す**（閉じたタブ履歴 #1343 がそこで記録される）。ここを直接呼ぶ経路は記録されない。
     pub fn remove_tab(&mut self, index: usize) -> bool {
         if self.tabs.len() <= 1 {
             return false;

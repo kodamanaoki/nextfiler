@@ -1,3 +1,4 @@
+use super::closed_tabs::{ClosedTab, ClosedTabHistory};
 use crate::presentation::components::pane::Pane;
 
 pub struct PaneManager {
@@ -11,6 +12,9 @@ pub struct PaneManager {
     /// `LayoutController::apply_theme_all` が配る。「どのペインが非アクティブか」と掛け合わせて
     /// 各ビューへ配るのが [`apply_inactive_dim`](Self::apply_inactive_dim)。
     inactive_dim_alpha: u8,
+    /// 閉じたタブの記録（#1343）。ウィンドウ単位で持つ——ペインに持たせると、ペインが畳まれた
+    /// とき（`set_dual_mode(false)` の `panes.truncate(1)` 等）に一緒に消えてしまう。
+    closed_tabs: ClosedTabHistory,
 }
 
 impl PaneManager {
@@ -19,7 +23,63 @@ impl PaneManager {
             panes: vec![initial_pane],
             active_pane_index: 0,
             inactive_dim_alpha: 0,
+            closed_tabs: ClosedTabHistory::default(),
         }
+    }
+
+    /// 閉じたタブの記録（#1343）。
+    pub fn closed_tabs(&self) -> &ClosedTabHistory {
+        &self.closed_tabs
+    }
+
+    /// 直近に閉じたタブの記録を取り出す（復元用、#1343）。
+    pub fn pop_closed_tab(&mut self) -> Option<ClosedTab> {
+        self.closed_tabs.pop()
+    }
+
+    /// `pane_index` の `tab_index` のタブを閉じ、記録へ積む（#1343）。実際に閉じたら `true`。
+    ///
+    /// **タブを閉じる本番の経路はすべてここを通す**（閉じたタブ履歴 #1343 の記録点）。
+    /// [`Pane::remove_tab`](crate::presentation::components::pane::Pane::remove_tab) を直接呼ぶと
+    /// 記録されない。
+    pub fn remove_tab(&mut self, pane_index: usize, tab_index: usize) -> bool {
+        let Some(pane) = self.panes.get_mut(pane_index) else {
+            return false;
+        };
+        if pane.tabs.len() <= 1 {
+            return false;
+        }
+        let Some(tab) = pane.tabs.get(tab_index) else {
+            return false;
+        };
+        let closed = ClosedTab::capture(pane_index, tab_index, tab);
+        if !pane.remove_tab(tab_index) {
+            return false;
+        }
+        self.closed_tabs.push(closed);
+        true
+    }
+
+    /// `pane_index` のペインを丸ごと閉じ、全タブを記録へ積んでから取り除く（#1343）。
+    ///
+    /// **`set_dual_mode(false)` の `panes.truncate(1)` はここを通らない**——あちらは「閉じる」
+    /// ではなくデュアルペイン⇔単一ペインのモード切替で、切り替えた分だけ記録されると、
+    /// 右ペインの枚数ぶんで左ペインの履歴が押し流されてしまう。
+    ///
+    /// タブは**index 昇順**で積む——復元は LIFO で取り出すため、最後に積んだ（＝末尾の）タブ
+    /// から先に戻り、繰り返せば元の並び順に復元できる。
+    ///
+    /// ロール解決の後始末（`RolesController::cleanup_roles_for_view`）は呼ばない——このメソッドは
+    /// `WindowState` を持たないため、呼び出し側の責務のまま残す。
+    pub fn remove_pane(&mut self, pane_index: usize) {
+        let Some(pane) = self.panes.get(pane_index) else {
+            return;
+        };
+        for (tab_index, tab) in pane.tabs.iter().enumerate() {
+            self.closed_tabs
+                .push(ClosedTab::capture(pane_index, tab_index, tab));
+        }
+        self.panes.remove(pane_index);
     }
 
     /// 操作対象のペイン。

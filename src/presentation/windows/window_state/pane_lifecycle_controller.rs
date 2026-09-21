@@ -174,153 +174,160 @@ impl PaneLifecycleController {
                 .and_then(|index| pane.tabs.get(index).map(|tab| tab.view_id))
             });
 
-        if let Some(pane) = state.ui.pane_manager.panes.get_mut(pane_index) {
-            if pane.tabs.len() > 1 {
-                // RAIIによりTabがドロップされる際にListViewも自動破棄される
-                pane.remove_tab(tab_idx);
-                if let Some(index) = next_active_view_id
+        let Some(pane_has_multiple_tabs) = state
+            .ui
+            .pane_manager
+            .panes
+            .get(pane_index)
+            .map(|pane| pane.tabs.len() > 1)
+        else {
+            return;
+        };
+
+        if pane_has_multiple_tabs {
+            // RAIIによりTabがドロップされる際にListViewも自動破棄される。記録（#1343）は
+            // `PaneManager::remove_tab` が行う。
+            state.ui.pane_manager.remove_tab(pane_index, tab_idx);
+            if let Some(pane) = state.ui.pane_manager.panes.get_mut(pane_index)
+                && let Some(index) = next_active_view_id
                     .and_then(|view_id| pane.tabs.iter().position(|tab| tab.view_id == view_id))
-                {
-                    pane.switch_tab(index);
-                }
-                if let Some(view_id) = removed_view_id {
+            {
+                pane.switch_tab(index);
+            }
+            if let Some(view_id) = removed_view_id {
+                RolesController::cleanup_roles_for_view(state, view_id);
+            }
+
+            // Switch focus to this pane if it wasn't active
+            state.ui.pane_manager.set_active_pane_index(pane_index);
+
+            // Refresh UI
+            let _ = NavigationController::refresh_pane(state, pane_index, None);
+
+            // タブ削除でアクティブタブが変わるため、監視を新タブのフォルダーへ即時張り替える
+            // (#536)。async refresh 完了や in_flight スキップを待たずに stale を防ぐ。
+            DirWatcherController::reattach_watcher(state, window, pane_index);
+
+            // 新しいアクティブタブの可視を確定する。**フォーカス復元より前**に行うこと
+            // （#681）: 次のタブが `home://` なら見せるのはホームビューで、一覧は隠れた
+            // ままにする。ここで一覧だけを可視にすると、下の `restore_active_pane_focus`
+            // が呼ぶ `HomeView::set_focus` が「まだ非表示」で no-op になり、キーボード
+            // フォーカスがどこにも戻らない（refresh は `NavKind::Replace` なので完了時にも
+            // focus を置かない）。
+            HomeController::sync(state, window, pane_index);
+
+            // タブ削除でアクティブタブの URL が変わるため、全 Panel へ通知する。
+            PanelHost::url_changed(state, window);
+
+            // Layout update for new tab button positions
+            use crate::presentation::windows::main_window_layout::MainWindowLayout;
+            unsafe {
+                let mut rect = windows::Win32::Foundation::RECT::default();
+                let _ = windows::Win32::UI::WindowsAndMessaging::GetClientRect(window, &mut rect);
+                MainWindowLayout::layout(
+                    window,
+                    state,
+                    rect.right - rect.left,
+                    rect.bottom - rect.top,
+                );
+            }
+
+            // Restore focus to list view
+            LayoutController::restore_active_pane_focus(state);
+        } else {
+            // Last tab in the pane
+            if state.ui.pane_manager.panes.len() > 1 {
+                // 2-pane mode: Close the targeted pane.
+                // 削除対象ペインの全タブの view_id を回収して RolesUpdater をクリーンアップ。
+                let removed_index = pane_index;
+                let view_ids: Vec<_> = state.ui.pane_manager.panes[removed_index]
+                    .tabs
+                    .iter()
+                    .map(|t| t.view_id)
+                    .collect();
+                for view_id in view_ids {
                     RolesController::cleanup_roles_for_view(state, view_id);
                 }
+                state.ui.pane_manager.remove_pane(removed_index);
 
-                // Switch focus to this pane if it wasn't active
-                state.ui.pane_manager.set_active_pane_index(pane_index);
-
-                // Refresh UI
-                let _ = NavigationController::refresh_pane(state, pane_index, None);
-
-                // タブ削除でアクティブタブが変わるため、監視を新タブのフォルダーへ即時張り替える
-                // (#536)。async refresh 完了や in_flight スキップを待たずに stale を防ぐ。
-                DirWatcherController::reattach_watcher(state, window, pane_index);
-
-                // 新しいアクティブタブの可視を確定する。**フォーカス復元より前**に行うこと
-                // （#681）: 次のタブが `home://` なら見せるのはホームビューで、一覧は隠れた
-                // ままにする。ここで一覧だけを可視にすると、下の `restore_active_pane_focus`
-                // が呼ぶ `HomeView::set_focus` が「まだ非表示」で no-op になり、キーボード
-                // フォーカスがどこにも戻らない（refresh は `NavKind::Replace` なので完了時にも
-                // focus を置かない）。
-                HomeController::sync(state, window, pane_index);
-
-                // タブ削除でアクティブタブの URL が変わるため、全 Panel へ通知する。
-                PanelHost::url_changed(state, window);
-
-                // Layout update for new tab button positions
-                use crate::presentation::windows::main_window_layout::MainWindowLayout;
-                unsafe {
-                    let mut rect = windows::Win32::Foundation::RECT::default();
-                    let _ =
-                        windows::Win32::UI::WindowsAndMessaging::GetClientRect(window, &mut rect);
-                    MainWindowLayout::layout(
-                        window,
-                        state,
-                        rect.right - rect.left,
-                        rect.bottom - rect.top,
-                    );
-                }
-
-                // Restore focus to list view
-                LayoutController::restore_active_pane_focus(state);
-            } else {
-                // Last tab in the pane
-                if state.ui.pane_manager.panes.len() > 1 {
-                    // 2-pane mode: Close the targeted pane.
-                    // 削除対象ペインの全タブの view_id を回収して RolesUpdater をクリーンアップ。
-                    let removed_index = pane_index;
-                    let view_ids: Vec<_> = state.ui.pane_manager.panes[removed_index]
-                        .tabs
-                        .iter()
-                        .map(|t| t.view_id)
-                        .collect();
-                    for view_id in view_ids {
-                        RolesController::cleanup_roles_for_view(state, view_id);
-                    }
-                    state.ui.pane_manager.panes.remove(removed_index);
-
-                    // If we removed the first pane (left), the second pane (right) becomes pane 0.
-                    // We must update its control IDs to match the primary pane IDs.
-                    if removed_index == 0
-                        && let Some(pane) = state.ui.pane_manager.panes.first()
-                    {
-                        unsafe {
-                            use windows::Win32::UI::WindowsAndMessaging::{
-                                GWLP_ID, SetWindowLongPtrW,
-                            };
-                            if let Some(tc) = &pane.tab_control {
+                // If we removed the first pane (left), the second pane (right) becomes pane 0.
+                // We must update its control IDs to match the primary pane IDs.
+                if removed_index == 0
+                    && let Some(pane) = state.ui.pane_manager.panes.first()
+                {
+                    unsafe {
+                        use windows::Win32::UI::WindowsAndMessaging::{GWLP_ID, SetWindowLongPtrW};
+                        if let Some(tc) = &pane.tab_control {
+                            SetWindowLongPtrW(
+                                tc.get_handle(),
+                                GWLP_ID,
+                                crate::presentation::constants::id::TAB_CONTROL_1 as isize,
+                            );
+                        }
+                        // 昇格したペインの「全タブ」の ListView を LIST_VIEW へ採番し直す。
+                        // ItemListView は通知時に GetDlgCtrlID を読むため、active_tab だけ
+                        // 採番すると隠れタブが LIST_VIEW_2 のまま残り、切替後の ILVN_* 通知が
+                        // 削除済みの pane 1 と解釈されて panic する（レビュー指摘 P1）。
+                        for tab in &pane.tabs {
+                            if let Some(lv) = &tab.list_view {
                                 SetWindowLongPtrW(
-                                    tc.get_handle(),
+                                    lv.get_handle(),
                                     GWLP_ID,
-                                    crate::presentation::constants::id::TAB_CONTROL_1 as isize,
-                                );
-                            }
-                            // 昇格したペインの「全タブ」の ListView を LIST_VIEW へ採番し直す。
-                            // ItemListView は通知時に GetDlgCtrlID を読むため、active_tab だけ
-                            // 採番すると隠れタブが LIST_VIEW_2 のまま残り、切替後の ILVN_* 通知が
-                            // 削除済みの pane 1 と解釈されて panic する（レビュー指摘 P1）。
-                            for tab in &pane.tabs {
-                                if let Some(lv) = &tab.list_view {
-                                    SetWindowLongPtrW(
-                                        lv.get_handle(),
-                                        GWLP_ID,
-                                        crate::presentation::constants::id::LIST_VIEW as isize,
-                                    );
-                                }
-                            }
-                            // ホームビュー（#681）も同様に採番し直す。`home_view_notify_handler`
-                            // は ID からペイン番号を引くため、`HOME_VIEW_2` のままだと昇格後の
-                            // カードのクリック／Enter が存在しない pane 1 へ送られて何も開かず、
-                            // フォーカス通知も不正な active index を立てる。
-                            if let Some(hv) = &pane.home_view {
-                                SetWindowLongPtrW(
-                                    hv.handle(),
-                                    GWLP_ID,
-                                    crate::presentation::constants::id::HOME_VIEW_1 as isize,
+                                    crate::presentation::constants::id::LIST_VIEW as isize,
                                 );
                             }
                         }
+                        // ホームビュー（#681）も同様に採番し直す。`home_view_notify_handler`
+                        // は ID からペイン番号を引くため、`HOME_VIEW_2` のままだと昇格後の
+                        // カードのクリック／Enter が存在しない pane 1 へ送られて何も開かず、
+                        // フォーカス通知も不正な active index を立てる。
+                        if let Some(hv) = &pane.home_view {
+                            SetWindowLongPtrW(
+                                hv.handle(),
+                                GWLP_ID,
+                                crate::presentation::constants::id::HOME_VIEW_1 as isize,
+                            );
+                        }
                     }
-
-                    // ホームの読み込み状態（ペイン番号で持つ）は**引き継がずに捨てる**。
-                    //
-                    // 進行中のワーカーは投入時のペイン番号を握ったままなので、右ペインの
-                    // 収集中に左ペインを閉じると、完了通知は昇格後も pane 1 宛てで届く。
-                    // 状態だけを 1→0 へ移すと、その通知は「存在しない pane 1」として捨てられる
-                    // 一方で、移した先の `pending` を消化する契機も、`in_flight` を下ろす契機も
-                    // 失われる。番号を持ち越さず捨てて、昇格後に**必ず読み直す**方が確実。
-                    // 旧ワーカーが握る `in_flight` は捨てた側の `Arc` なので、後から false に
-                    // なっても新しい状態には触れない。
-                    state.ui.home_load.clear();
-
-                    state.ui.pane_manager.set_active_pane_index(0);
-
-                    // レイアウトを強制更新（`set_pane_mode` と同じ合流点を呼ぶ）。
-                    use windows::Win32::Foundation::TRUE;
-                    use windows::Win32::Graphics::Gdi::InvalidateRect;
-                    LayoutController::relayout(state, window);
-                    unsafe {
-                        let _ = InvalidateRect(Some(window), None, TRUE.into());
-                    }
-
-                    // ペイン削除（左ペイン削除時は pane 1 → 0 へ index ずれ）に合わせて
-                    // 全ペインの監視を正しい表示フォルダーへ張り替える (#536)。
-                    DirWatcherController::reattach_all_watchers(state, window);
-
-                    // 昇格したペインのホーム（#681）を可視・中身とも確定させる。上で読み込み
-                    // 状態を捨てているので、ホームならここで必ず読み直しが走る（進行中だった
-                    // 収集の結果は旧ペイン番号宛てで捨てられるため、これが無いと空のまま残る）。
-                    // フォーカス復元より前に置くこと（`HomeView::set_focus` は非表示だと no-op）。
-                    HomeController::sync(state, window, 0);
-
-                    // Focus should already be on pane 0
-                    LayoutController::restore_active_pane_focus(state);
-                } else {
-                    // 1-pane mode: Keep the last tab
-                    // NOP as per requirements, but restore focus to list view
-                    LayoutController::restore_active_pane_focus(state);
                 }
+
+                // ホームの読み込み状態（ペイン番号で持つ）は**引き継がずに捨てる**。
+                //
+                // 進行中のワーカーは投入時のペイン番号を握ったままなので、右ペインの
+                // 収集中に左ペインを閉じると、完了通知は昇格後も pane 1 宛てで届く。
+                // 状態だけを 1→0 へ移すと、その通知は「存在しない pane 1」として捨てられる
+                // 一方で、移した先の `pending` を消化する契機も、`in_flight` を下ろす契機も
+                // 失われる。番号を持ち越さず捨てて、昇格後に**必ず読み直す**方が確実。
+                // 旧ワーカーが握る `in_flight` は捨てた側の `Arc` なので、後から false に
+                // なっても新しい状態には触れない。
+                state.ui.home_load.clear();
+
+                state.ui.pane_manager.set_active_pane_index(0);
+
+                // レイアウトを強制更新（`set_pane_mode` と同じ合流点を呼ぶ）。
+                use windows::Win32::Foundation::TRUE;
+                use windows::Win32::Graphics::Gdi::InvalidateRect;
+                LayoutController::relayout(state, window);
+                unsafe {
+                    let _ = InvalidateRect(Some(window), None, TRUE.into());
+                }
+
+                // ペイン削除（左ペイン削除時は pane 1 → 0 へ index ずれ）に合わせて
+                // 全ペインの監視を正しい表示フォルダーへ張り替える (#536)。
+                DirWatcherController::reattach_all_watchers(state, window);
+
+                // 昇格したペインのホーム（#681）を可視・中身とも確定させる。上で読み込み
+                // 状態を捨てているので、ホームならここで必ず読み直しが走る（進行中だった
+                // 収集の結果は旧ペイン番号宛てで捨てられるため、これが無いと空のまま残る）。
+                // フォーカス復元より前に置くこと（`HomeView::set_focus` は非表示だと no-op）。
+                HomeController::sync(state, window, 0);
+
+                // Focus should already be on pane 0
+                LayoutController::restore_active_pane_focus(state);
+            } else {
+                // 1-pane mode: Keep the last tab
+                // NOP as per requirements, but restore focus to list view
+                LayoutController::restore_active_pane_focus(state);
             }
         }
     }
@@ -462,5 +469,50 @@ mod tests {
             1,
             "番号は 1 つ繰り上がる"
         );
+    }
+
+    /// 帯からタブを閉じても閉じたタブ履歴（#1343）へ記録される。
+    #[test]
+    fn closing_a_tab_from_the_band_records_it() {
+        let mut state = state_with_tabs(2);
+        let path = tab_paths(&state)[0].clone();
+
+        PaneLifecycleController::close_tab(&mut state, HWND(std::ptr::null_mut()), 0, LPARAM(0));
+
+        assert_eq!(state.ui.pane_manager.closed_tabs().len(), 1);
+        let closed = state
+            .ui
+            .pane_manager
+            .pop_closed_tab()
+            .expect("記録されているべき");
+        assert_eq!(closed.path.to_string_lossy(), path);
+        assert_eq!(closed.tab_index, 0);
+        assert_eq!(closed.pane_index, 0);
+    }
+
+    /// ペインの最後の 1 枚を帯から閉じてペインごと畳んでも記録される（#1343）。
+    #[test]
+    fn closing_the_last_tab_of_a_pane_records_it() {
+        use crate::presentation::windows::window_state::pane_test_support::push_second_pane;
+
+        let mut state = state_with_tabs(0);
+        push_second_pane(&mut state);
+        let pane1_path = state.ui.pane_manager.panes[1]
+            .active_tab()
+            .navigator
+            .get_current_path()
+            .clone();
+
+        PaneLifecycleController::close_tab(&mut state, HWND(std::ptr::null_mut()), 1, LPARAM(0));
+
+        assert_eq!(state.ui.pane_manager.panes.len(), 1, "ペインごと畳まれる");
+        assert_eq!(state.ui.pane_manager.closed_tabs().len(), 1);
+        let closed = state
+            .ui
+            .pane_manager
+            .pop_closed_tab()
+            .expect("記録されているべき");
+        assert_eq!(closed.pane_index, 1);
+        assert_eq!(closed.path, pane1_path);
     }
 }

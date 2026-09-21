@@ -6,7 +6,9 @@ use crate::presentation::windows::window_state::{
     DirWatcherController, HomeController, NavigationController, PaneLifecycleController,
     RolesController,
 };
-use crate::presentation::windows::window_state::{LayoutController, TabSeed, WindowState};
+use crate::presentation::windows::window_state::{
+    LayoutController, SeedOrigin, TabSeed, WindowState,
+};
 use windows::Win32::Foundation::{HWND, LRESULT};
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_F4, VK_INSERT, VK_NEXT, VK_PRIOR};
 
@@ -519,14 +521,15 @@ pub unsafe fn close_tabs(
         .filter_map(|&i| pane.tabs.get(i).map(|t| t.view_id))
         .collect();
 
+    // **降順で消す。** 昇順だと 1 枚消すたびに後続の index がずれる。ListView の破棄は
+    // `Tab` の drop に任せる（`ItemListView` の `Drop` が `DestroyWindow` する）——帯の
+    // クリック経路（`PaneLifecycleController::close_tab`）と同じ形。記録（#1343）は
+    // `PaneManager::remove_tab` が行う。
+    for &index in targets.iter().rev() {
+        state.ui.pane_manager.remove_tab(pane_index, index);
+    }
     {
         let pane = &mut state.ui.pane_manager.panes[pane_index];
-        // **降順で消す。** 昇順だと 1 枚消すたびに後続の index がずれる。ListView の破棄は
-        // `Tab` の drop に任せる（`ItemListView` の `Drop` が `DestroyWindow` する）——帯の
-        // クリック経路（`PaneLifecycleController::close_tab`）と同じ形。
-        for &index in targets.iter().rev() {
-            pane.remove_tab(index);
-        }
         let followed = if active_is_closing {
             next_active_view_id
                 .and_then(|view_id| pane.tabs.iter().position(|tab| tab.view_id == view_id))
@@ -748,7 +751,9 @@ pub unsafe fn duplicate_tab(
     let (history, history_index) = tab.navigator.get_history();
     let history = history.to_vec();
     let seed = TabSeed {
-        source_index: tab_index,
+        origin: SeedOrigin::Duplicate {
+            source_index: tab_index,
+        },
         history,
         history_index,
         selection: NavigationController::capture_tab_selection(state, pane_index, tab_index),
@@ -763,6 +768,64 @@ pub unsafe fn duplicate_tab(
             Some(seed),
         );
     }
+}
+
+/// 直近に閉じたタブを `pane_index` へ開き直す（#1343）。履歴が空なら何もしない。
+///
+/// 復元先の位置は #1993 の複製と同じ規約——**同じペインへ戻すなら元の表示 index**（範囲外なら
+/// 末尾へ丸まる）、**別のペインへ戻すなら末尾**。引き継ぐのも複製と同じ 3 つ（ナビゲーション
+/// 履歴・履歴上の現在位置・表示状態）で、[`NavigationController::open_path_in_new_tab`] へ
+/// `SeedOrigin::Reopen` の `TabSeed` を渡すだけで済む——設定 `window.new_tab_position`
+/// （#1994）を通さない分岐はあちら側が持つ。
+///
+/// ペインがもう無ければ何もしない（`pop_closed_tab` で取り出した記録は捨ててよい——復元先が
+/// 無いので戻しようがない）。
+///
+/// # Safety
+/// Win32 window operations for tab management.
+pub unsafe fn reopen_closed_tab(state: &mut WindowState, window: HWND, pane_index: usize) {
+    let Some(closed) = state.ui.pane_manager.pop_closed_tab() else {
+        return;
+    };
+    let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
+        return;
+    };
+    let index = if closed.pane_index == pane_index {
+        closed.tab_index
+    } else {
+        pane.tabs.len()
+    };
+    let seed = TabSeed {
+        origin: SeedOrigin::Reopen { index },
+        history: closed.history,
+        history_index: closed.history_index,
+        selection: closed.selection,
+    };
+    unsafe {
+        NavigationController::open_path_in_new_tab(
+            state,
+            window,
+            pane_index,
+            closed.path,
+            None,
+            Some(seed),
+        );
+    }
+}
+
+/// アクティブペインへ直近に閉じたタブを開き直す（コマンド `reopen-closed-tab` の実体、#1343）。
+///
+/// 同じペインで閉じたタブなら元の位置、別のペインで閉じたタブなら末尾へ入る（詳細は
+/// [`reopen_closed_tab`]）。設定 `window.new_tab_position`（#1994）は通さない——タブ複製
+/// （#1993）と違い「複製元の隣」という基準が無く、元の位置へ戻すことに意味があるため。
+/// 上限は [`ClosedTabHistory`](crate::presentation::windows::window_state::ClosedTabHistory) の
+/// [`CLOSED_TAB_HISTORY_LIMIT`](crate::presentation::windows::window_state::closed_tabs::CLOSED_TAB_HISTORY_LIMIT)。
+///
+/// # Safety
+/// Win32 window operations for tab management.
+pub unsafe fn reopen_closed_tab_in_active_pane(state: &mut WindowState, window: HWND) {
+    let pane_index = state.ui.pane_manager.active_pane_index();
+    unsafe { reopen_closed_tab(state, window, pane_index) };
 }
 
 /// アクティブペインの `tab_index` 番目（0 起点）のタブへ切り替える（#1428）。
@@ -2515,5 +2578,200 @@ mod tests {
             ],
             "複製を挟んでも、後から開いた bg2 が複製より右に来る"
         );
+    }
+
+    // ===== 閉じたタブの復元（#1343）=====
+
+    /// タブを閉じるコマンド（`Ctrl+F4`）は閉じたタブ履歴へ記録する。
+    #[test]
+    fn closing_a_tab_by_command_records_it_for_reopening() {
+        let (mut state, _) = state_with_tabs(1);
+
+        unsafe { close_active_tab(&mut state, null_hwnd()) };
+
+        assert_eq!(state.ui.pane_manager.closed_tabs().len(), 1);
+        let closed = state
+            .ui
+            .pane_manager
+            .pop_closed_tab()
+            .expect("記録されているべき");
+        assert_eq!(closed.path, vpath(r"D:\one"));
+        assert_eq!(closed.tab_index, 1);
+        assert_eq!(closed.pane_index, 0);
+    }
+
+    /// 復元は元の位置へ戻り、戻したタブがアクティブになる。
+    #[test]
+    fn reopening_puts_the_tab_back_where_it_was_and_activates_it() {
+        let (mut state, _) = state_with_tabs(1);
+
+        unsafe { close_active_tab(&mut state, null_hwnd()) };
+        assert_eq!(
+            tab_paths(&state),
+            vec![vpath(r"C:\"), vpath(r"D:\two"), vpath(r"D:\three")],
+            "前提: one が消えた並び"
+        );
+
+        unsafe { reopen_closed_tab_in_active_pane(&mut state, null_hwnd()) };
+
+        assert_eq!(
+            tab_paths(&state),
+            vec![
+                vpath(r"C:\"),
+                vpath(r"D:\one"),
+                vpath(r"D:\two"),
+                vpath(r"D:\three"),
+            ],
+            "元の位置（index 1）へ戻る"
+        );
+        assert_eq!(state.ui.pane_manager.panes[0].active_tab_index(), 1);
+        assert!(state.ui.pane_manager.closed_tabs().is_empty());
+    }
+
+    /// 復元は設定「新規タブの挿入位置」（#1994）を通さない——元居た位置（index 0）へ戻り、
+    /// 「隣」設定が指す位置（アクティブタブの隣）には入らない。
+    #[test]
+    fn reopening_ignores_the_new_tab_position_setting() {
+        let (mut state, _) = state_with_tabs(3);
+        set_new_tab_position(&mut state, NEW_TAB_POSITION_ADJACENT);
+        unsafe { close_tabs(&mut state, null_hwnd(), 0, &[0]) };
+
+        unsafe { reopen_closed_tab_in_active_pane(&mut state, null_hwnd()) };
+
+        assert_eq!(
+            tab_paths(&state),
+            vec![
+                vpath(r"C:\"),
+                vpath(r"D:\one"),
+                vpath(r"D:\two"),
+                vpath(r"D:\three"),
+            ],
+            "隣（index 3）ではなく元の位置（index 0）へ戻る"
+        );
+    }
+
+    /// 復元はナビゲーション履歴と表示状態（カーソル・マーク・スクロール）も引き継ぎ、
+    /// 選択復帰ヒントは投入できたジョブへ紐づく（#1993 と同じ規約）。
+    #[test]
+    fn reopening_carries_the_history_and_binds_the_selection_hint() {
+        use crate::presentation::windows::window_state::pane_test_support::{
+            attach_listing_job_manager, mk_item,
+        };
+
+        let (mut state, _) = state_with_tabs(1);
+        assert!(
+            state.ui.pane_manager.panes[0].tabs[1]
+                .navigator
+                .adopt_history(vec![vpath("D:\\a"), vpath("D:\\one"), vpath("D:\\c")], 1),
+            "history[1] が現在地と一致する規約を満たしているべき"
+        );
+        seed_view_on_tab(&mut state, 1, &["a.txt", "b.txt", "c.txt"], 1, &[0, 2], 3);
+        let _rx = attach_listing_job_manager(&mut state);
+
+        unsafe { close_active_tab(&mut state, null_hwnd()) };
+        unsafe { reopen_closed_tab_in_active_pane(&mut state, null_hwnd()) };
+
+        let restored = &state.ui.pane_manager.panes[0].tabs[1];
+        let (history, index) = restored.navigator.get_history();
+        assert_eq!(
+            history.to_vec(),
+            vec![vpath("D:\\a"), vpath("D:\\one"), vpath("D:\\c")],
+            "履歴のスタックを引き継ぐ"
+        );
+        assert_eq!(index, 1, "位置も引き継ぐ");
+        assert!(
+            restored.navigator.can_go_forward(),
+            "進む先が残っていること"
+        );
+
+        let job = restored
+            .in_flight_listing
+            .expect("初回列挙が投入されているべき");
+        let pending = restored
+            .pending_selection
+            .as_ref()
+            .expect("復帰ヒントが紐づいているべき");
+        assert_eq!(pending.job, job, "同じジョブへ紐づくべき");
+        assert_eq!(pending.restore.path, Some(mk_item("b.txt").path));
+        assert_eq!(
+            pending.restore.checked_paths,
+            [mk_item("a.txt").path, mk_item("c.txt").path]
+                .into_iter()
+                .collect::<std::collections::HashSet<_>>(),
+        );
+        assert_eq!(pending.restore.scroll_offset, Some(3));
+    }
+
+    /// 一括クローズ（他を閉じる）で消えたタブは、復元を繰り返すと元の並び順に戻る。
+    ///
+    /// **降順で消して push するからこそ、pop（LIFO）で昇順に戻る**——この順序が契約。
+    #[test]
+    fn bulk_closed_tabs_reopen_in_their_original_order() {
+        let (mut state, _) = state_with_tabs(1);
+
+        unsafe { close_tabs_around_active(&mut state, null_hwnd(), CloseRange::Others) };
+        assert_eq!(state.ui.pane_manager.closed_tabs().len(), 3);
+
+        for _ in 0..3 {
+            unsafe { reopen_closed_tab_in_active_pane(&mut state, null_hwnd()) };
+        }
+
+        assert_eq!(
+            tab_paths(&state),
+            vec![
+                vpath(r"C:\"),
+                vpath(r"D:\one"),
+                vpath(r"D:\two"),
+                vpath(r"D:\three"),
+            ],
+        );
+    }
+
+    /// 閉じたときと別のペインへ復元すると、元の位置ではなく末尾へ入る。
+    #[test]
+    fn reopening_into_another_pane_appends_at_the_end() {
+        use crate::presentation::windows::window_state::pane_test_support::push_second_pane;
+
+        let (mut state, _) = state_with_tabs(1);
+        push_second_pane(&mut state);
+        state.ui.pane_manager.panes[1].add_tab(vpath("E:\\x"));
+
+        unsafe { close_tabs(&mut state, null_hwnd(), 0, &[1]) };
+        unsafe { reopen_closed_tab(&mut state, null_hwnd(), 1) };
+
+        let pane1_paths: Vec<_> = state.ui.pane_manager.panes[1]
+            .tabs
+            .iter()
+            .map(|t| t.navigator.get_current_path().clone())
+            .collect();
+        assert_eq!(
+            pane1_paths.last(),
+            Some(&vpath(r"D:\one")),
+            "末尾へ入る（元の位置 index 1 ではない）"
+        );
+        assert_eq!(
+            state.ui.pane_manager.panes[1].active_tab_index(),
+            pane1_paths.len() - 1,
+            "復元したタブがアクティブになる"
+        );
+    }
+
+    /// 履歴が空なら何もしない。
+    #[test]
+    fn reopening_with_an_empty_history_does_nothing() {
+        let (mut state, _) = state_with_tabs(1);
+
+        unsafe { reopen_closed_tab_in_active_pane(&mut state, null_hwnd()) };
+
+        assert_eq!(
+            tab_paths(&state),
+            vec![
+                vpath(r"C:\"),
+                vpath(r"D:\one"),
+                vpath(r"D:\two"),
+                vpath(r"D:\three"),
+            ],
+        );
+        assert_eq!(state.ui.pane_manager.panes[0].active_tab_index(), 1);
     }
 }

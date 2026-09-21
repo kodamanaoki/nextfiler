@@ -1,6 +1,6 @@
 use super::WindowState;
 use super::pane_controller::PaneController;
-use super::tab::{PendingSelection, SelectionRestore, TabSeed};
+use super::tab::{PendingSelection, SeedOrigin, SelectionRestore, TabSeed};
 use super::{DirWatcherController, DirectoryListingController};
 use crate::domain::error::AppError;
 use crate::domain::virtual_path::VirtualPath;
@@ -380,6 +380,8 @@ impl NavigationController {
     /// 既定は末尾＝従来どおり。開く**場所**の設定（`window.new_tab_location`, #1261）が
     /// `open_new_tab_in_pane` の経路だけを対象にしているのと違い、**挿入位置は入口を問わず
     /// 一律**——「増えたタブがどこに現れるか」が入口ごとに違うと結果が読めなくなる。
+    /// 例外は閉じたタブの復元（#1343）——元居た位置へ戻すので設定を通さない。起動時の復元
+    /// （`Pane::add_tab`）と同じ理由。
     ///
     /// `seed` は**タブの複製**（#1993）が引き継ぐ状態。`Some` のときは履歴を据えてから列挙を
     /// `NavKind::Replace` で投入し、完了後に複製元の表示状態（カーソル・マーク・スクロール）へ
@@ -419,24 +421,31 @@ impl NavigationController {
             return;
         };
 
-        // タブ生成 + 現アクティブ ListView を隠す。挿し先の基準は**複製元があればそのタブ**
-        // （#1993 の右クリックメニューは非アクティブなタブを押せる）、無ければアクティブタブ。
-        // `TabSeed` の 3 つは同じタブ 1 つから採るのが約束で、`source_index` もその 1 つ。
-        // ここで裏を取っておかないと、取り違えた index は `add_tab_positioned` の丸め込みに
-        // 吸われて**静かに別の場所へ複製が生える**だけになる（セルフレビュー medium）。
-        let anchor = match &seed {
-            Some(seed) => {
-                debug_assert!(
-                    pane.tabs
-                        .get(seed.source_index)
-                        .is_some_and(|tab| tab.navigator.get_current_path() == &path),
-                    "TabSeed の source_index と場所は同じタブ 1 つから採ること"
-                );
-                seed.source_index
+        // タブ生成 + 現アクティブ ListView を隠す。挿し先は `seed.origin` で決まる:
+        // 複製元があればそのタブの隣（#1993 の右クリックメニューは非アクティブなタブを
+        // 押せる）、復元（#1343）なら元居た位置そのもの（設定を通さない）、どちらも無ければ
+        // アクティブタブの隣。`TabSeed` の 3 つは同じタブ 1 つから採るのが約束で、
+        // `Duplicate { source_index }` もその 1 つ。ここで裏を取っておかないと、取り違えた
+        // index は `add_tab_positioned` の丸め込みに吸われて**静かに別の場所へ複製が生える**
+        // だけになる（セルフレビュー medium）。
+        let new_tab_index = match &seed {
+            Some(seed) => match seed.origin {
+                SeedOrigin::Reopen { index } => pane.add_tab_at(path, index),
+                SeedOrigin::Duplicate { source_index } => {
+                    debug_assert!(
+                        pane.tabs
+                            .get(source_index)
+                            .is_some_and(|tab| tab.navigator.get_current_path() == &path),
+                        "TabSeed の source_index と場所は同じタブ 1 つから採ること"
+                    );
+                    pane.add_tab_positioned(path, position, source_index)
+                }
+            },
+            None => {
+                let anchor = pane.active_tab_index();
+                pane.add_tab_positioned(path, position, anchor)
             }
-            None => pane.active_tab_index(),
         };
-        let new_tab_index = pane.add_tab_positioned(path, position, anchor);
         // 複製で持ち越す履歴は**列挙を投入する前**に据える（#1993）。`Tab::new` が作った 1 件
         // だけの履歴を置き換えるだけで、現在地も FS も動かさない（`adopt_history`）。
         if let Some(seed) = &seed {
@@ -861,26 +870,16 @@ impl NavigationController {
         pane_index: usize,
         tab_index: usize,
     ) -> SelectionRestore {
-        let Some(lv) = state
+        let Some(tab) = state
             .ui
             .pane_manager
             .panes
             .get(pane_index)
             .and_then(|pane| pane.tabs.get(tab_index))
-            .and_then(|tab| tab.list_view.as_ref())
         else {
             return SelectionRestore::default();
         };
-        let index = lv.get_focused_item_index();
-        let focused = index.and_then(|i| lv.item_at(i as usize));
-        SelectionRestore {
-            path: focused.as_ref().map(|i| i.path.clone()),
-            name: focused.map(|i| i.name),
-            index,
-            // `checked_paths` はマークが無ければ走査せず空を返す（通常はこちら）。
-            checked_paths: lv.checked_paths().into_iter().collect(),
-            scroll_offset: Some(lv.scroll_offset()),
-        }
+        SelectionRestore::capture(tab)
     }
 
     fn dispatch_prepared(
