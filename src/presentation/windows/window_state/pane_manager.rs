@@ -52,7 +52,7 @@ impl PaneManager {
         let Some(tab) = pane.tabs.get(tab_index) else {
             return false;
         };
-        let closed = ClosedTab::capture(pane_index, tab_index, tab);
+        let closed = ClosedTab::capture(pane.id, tab_index, tab);
         if !pane.remove_tab(tab_index) {
             return false;
         }
@@ -78,9 +78,10 @@ impl PaneManager {
         let Some(pane) = self.panes.get(pane_index) else {
             return;
         };
+        let pane_id = pane.id;
         for (tab_index, tab) in pane.tabs.iter().enumerate().rev() {
             self.closed_tabs
-                .push(ClosedTab::capture(pane_index, tab_index, tab));
+                .push(ClosedTab::capture(pane_id, tab_index, tab));
         }
         self.panes.remove(pane_index);
     }

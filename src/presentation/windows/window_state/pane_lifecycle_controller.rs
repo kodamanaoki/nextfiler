@@ -487,7 +487,7 @@ mod tests {
             .expect("記録されているべき");
         assert_eq!(closed.path.to_string_lossy(), path);
         assert_eq!(closed.tab_index, 0);
-        assert_eq!(closed.pane_index, 0);
+        assert_eq!(closed.pane_id, state.ui.pane_manager.panes[0].id);
     }
 
     /// 2 ペイン → 1 ペインのモード切替で消える右ペインのタブは**記録しない**（#1343）。
@@ -532,6 +532,7 @@ mod tests {
 
         let mut state = state_with_tabs(0);
         push_second_pane(&mut state);
+        let pane1_id = state.ui.pane_manager.panes[1].id;
         let pane1_path = state.ui.pane_manager.panes[1]
             .active_tab()
             .navigator
@@ -547,7 +548,7 @@ mod tests {
             .pane_manager
             .pop_closed_tab()
             .expect("記録されているべき");
-        assert_eq!(closed.pane_index, 1);
+        assert_eq!(closed.pane_id, pane1_id);
         assert_eq!(closed.path, pane1_path);
     }
 }

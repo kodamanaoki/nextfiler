@@ -15,6 +15,7 @@ use crate::presentation::icon_helper;
 use crate::presentation::windows::window_state::tab::Tab;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// 「アクティブタブの隣」で連続して開いたタブの連鎖（#1994）。
 ///
@@ -64,7 +65,23 @@ pub(crate) fn adjacent_insert_index(
     }
 }
 
+/// ペインの同一性（#1343）。ペイン番号
+/// （[`PaneManager::panes`](crate::presentation::windows::window_state::pane_manager::PaneManager::panes)
+/// の index）は左ペインを畳むと右ペインが 0 へ昇格し、1 ペイン→2 ペインで作り直すと同じ 1 番を
+/// 別物が使うので、番号は同一性にならない。生成時に発行し、二度と再利用しない。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PaneId(pub u64);
+
+static NEXT_PANE_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_pane_id() -> PaneId {
+    PaneId(NEXT_PANE_ID.fetch_add(1, Ordering::Relaxed))
+}
+
 pub struct Pane {
+    /// ペインの同一性（#1343）。ペイン番号は左ペインの昇格や作り直しで別物を指しうるため、
+    /// 閉じたタブ履歴（`ClosedTab::pane_id`）の同一性判定にはこちらを使う。
+    pub id: PaneId,
     pub tabs: Vec<Tab>,
     /// 表示中のタブ。**private なのは書き込みを 1 か所へ集めるため**（#1992）。
     /// 読みは [`active_tab_index`](Self::active_tab_index)、書きは
@@ -137,6 +154,7 @@ impl Pane {
         );
         let initial_view_id = initial_tab.view_id;
         Self {
+            id: next_pane_id(),
             tabs: vec![initial_tab],
             active_tab_index: 0,
             activation_history: vec![initial_view_id],

@@ -778,10 +778,8 @@ pub unsafe fn duplicate_tab(
 /// `SeedOrigin::Reopen` の `TabSeed` を渡すだけで済む——設定 `window.new_tab_position`
 /// （#1994）を通さない分岐はあちら側が持つ。
 ///
-/// 「同じペイン」はペイン番号で見る近似。左ペインの最後の 1 枚を閉じると右ペインが 0 番へ昇格
-/// するので、昇格前に閉じた記録は番号どおりに「同じ／別」へ振り分けられ、位置が元とずれうる。
-/// ずれるのは挿す位置だけ（タブ自体は戻る）で、ペインに番号以外の同一性が無いのでこれ以上は
-/// 追わない。
+/// 「同じペイン」は [`PaneId`](crate::presentation::components::pane::PaneId) で見る——
+/// ペイン番号は昇格・作り直しで別物を指す（PR #2213 レビュー P2）。
 ///
 /// ペインがもう無ければ記録に触らず何もしない。
 ///
@@ -791,11 +789,12 @@ pub unsafe fn reopen_closed_tab(state: &mut WindowState, window: HWND, pane_inde
     let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
         return;
     };
+    let pane_id = pane.id;
     let pane_len = pane.tabs.len();
     let Some(closed) = state.ui.pane_manager.pop_closed_tab() else {
         return;
     };
-    let index = if closed.pane_index == pane_index {
+    let index = if closed.pane_id == pane_id {
         closed.tab_index
     } else {
         pane_len
@@ -2602,7 +2601,7 @@ mod tests {
             .expect("記録されているべき");
         assert_eq!(closed.path, vpath(r"D:\one"));
         assert_eq!(closed.tab_index, 1);
-        assert_eq!(closed.pane_index, 0);
+        assert_eq!(closed.pane_id, state.ui.pane_manager.panes[0].id);
     }
 
     /// 復元は元の位置へ戻り、戻したタブがアクティブになる。
@@ -2778,5 +2777,130 @@ mod tests {
             ],
         );
         assert_eq!(state.ui.pane_manager.panes[0].active_tab_index(), 1);
+    }
+
+    /// 左ペインの最後の 1 枚を閉じてペインごと畳むと、右ペインが 0 番へ昇格する。番号だけで
+    /// 「同じペイン」を見ていた旧実装はこれを見分けられず、昇格前に左ペインで閉じたタブの
+    /// 記録を「同じペイン」として元の位置へ挿してしまう（PR #2213 レビュー P2）。
+    #[test]
+    fn reopening_after_the_left_pane_collapsed_treats_the_promoted_pane_as_another_pane() {
+        use crate::presentation::windows::window_state::PaneLifecycleController;
+        use crate::presentation::windows::window_state::pane_test_support::push_second_pane;
+        use windows::Win32::Foundation::LPARAM;
+
+        let (mut state, _) = state_with_tabs(1);
+        push_second_pane(&mut state);
+        state.ui.pane_manager.panes[1].add_tab(vpath(r"E:\x"));
+        state.ui.pane_manager.panes[1].add_tab(vpath(r"E:\y"));
+
+        // 左ペイン（0）の D:\one を index 1 で閉じる → 記録される。
+        unsafe { close_tabs(&mut state, null_hwnd(), 0, &[1]) };
+        assert_eq!(state.ui.pane_manager.closed_tabs().len(), 1);
+
+        // 左ペインの残り 3 枚を帯クリック経路で全部閉じ、ペインごと畳む。
+        // 3 回目で最後の 1 枚が消え、旧ペイン 1 が 0 番へ昇格する。
+        for _ in 0..3 {
+            PaneLifecycleController::close_tab(&mut state, null_hwnd(), 0, LPARAM(0));
+        }
+        assert_eq!(
+            state.ui.pane_manager.panes.len(),
+            1,
+            "前提: 旧ペイン0が畳まれ旧ペイン1が0番へ昇格している"
+        );
+        assert_eq!(
+            state.ui.pane_manager.closed_tabs().len(),
+            4,
+            "前提: D:\\one の記録 + 畳む過程の3枚分が積まれている"
+        );
+
+        // 畳む過程で積まれた 3 件を捨てて、最初の D:\one の記録を先頭へ戻す。
+        for _ in 0..3 {
+            state.ui.pane_manager.pop_closed_tab();
+        }
+        assert_eq!(state.ui.pane_manager.closed_tabs().len(), 1);
+
+        let paths_before_reopen: Vec<_> = state.ui.pane_manager.panes[0]
+            .tabs
+            .iter()
+            .map(|t| t.navigator.get_current_path().clone())
+            .collect();
+        assert_eq!(
+            paths_before_reopen,
+            vec![vpath(r"C:\"), vpath(r"E:\x"), vpath(r"E:\y")],
+            "前提: 昇格した旧ペイン1の並び"
+        );
+
+        unsafe { reopen_closed_tab(&mut state, null_hwnd(), 0) };
+
+        let paths_after_reopen: Vec<_> = state.ui.pane_manager.panes[0]
+            .tabs
+            .iter()
+            .map(|t| t.navigator.get_current_path().clone())
+            .collect();
+        assert_eq!(
+            paths_after_reopen,
+            vec![
+                vpath(r"C:\"),
+                vpath(r"E:\x"),
+                vpath(r"E:\y"),
+                vpath(r"D:\one"),
+            ],
+            "昇格した別物のペインなので末尾へ入る（ペイン番号だけ見る旧実装は index 1 へ挿す）"
+        );
+    }
+
+    /// 右ペインを閉じてから 1 ペイン→2 ペインを作り直すと、新しいペイン 1 は別物になる
+    /// （生成のたびに `Pane::new` が新しい `PaneId` を発行するため）。番号だけで「同じペイン」を
+    /// 見ていた旧実装は元の index へ挿してしまう（PR #2213 レビュー P2）。
+    #[test]
+    fn reopening_into_a_recreated_second_pane_appends_at_the_end() {
+        use crate::presentation::windows::window_state::PaneLifecycleController;
+        use crate::presentation::windows::window_state::pane_test_support::push_second_pane;
+
+        let (mut state, _) = state_with_tabs(1);
+        push_second_pane(&mut state);
+        state.ui.pane_manager.panes[1].add_tab(vpath(r"E:\x"));
+
+        // 右ペイン（1）の先頭（C:\）を index 0 で閉じる → 記録される。
+        unsafe { close_tabs(&mut state, null_hwnd(), 1, &[0]) };
+        assert_eq!(state.ui.pane_manager.closed_tabs().len(), 1);
+
+        let old_pane1_id = state.ui.pane_manager.panes[1].id;
+
+        // 1 ペイン→2 ペインで作り直す。新しいペイン 1 は別物。
+        PaneLifecycleController::set_dual_mode(&mut state, false, null_hwnd());
+        assert_eq!(
+            state.ui.pane_manager.panes.len(),
+            1,
+            "前提: 1 ペインへ畳まれた"
+        );
+        PaneLifecycleController::set_dual_mode(&mut state, true, null_hwnd());
+        assert_eq!(
+            state.ui.pane_manager.panes.len(),
+            2,
+            "前提: 2 ペインへ戻った"
+        );
+        assert_ne!(
+            state.ui.pane_manager.panes[1].id, old_pane1_id,
+            "前提: 作り直したペイン1は別物"
+        );
+
+        state.ui.pane_manager.panes[1].add_tab(vpath(r"E:\z"));
+        let pane_len_before_reopen = state.ui.pane_manager.panes[1].tabs.len();
+        assert_eq!(pane_len_before_reopen, 2, "前提: 作り直したペイン1は2枚");
+
+        unsafe { reopen_closed_tab(&mut state, null_hwnd(), 1) };
+
+        let pane1_paths: Vec<_> = state.ui.pane_manager.panes[1]
+            .tabs
+            .iter()
+            .map(|t| t.navigator.get_current_path().clone())
+            .collect();
+        assert_eq!(pane1_paths.len(), pane_len_before_reopen + 1);
+        assert_eq!(
+            pane1_paths.last(),
+            Some(&vpath(r"C:\")),
+            "末尾へ入る（元の位置 index 0 ではない。別物のペインへ番号で挿す旧実装は先頭へ挿す）"
+        );
     }
 }

@@ -6,6 +6,7 @@
 
 use super::tab::{SelectionRestore, Tab};
 use crate::domain::virtual_path::VirtualPath;
+use crate::presentation::components::pane::PaneId;
 
 /// 保持する記録の上限。古いものから落ちる（#1343）。セッション内のみで config へは保存しない。
 pub const CLOSED_TAB_HISTORY_LIMIT: usize = 20;
@@ -14,10 +15,12 @@ pub const CLOSED_TAB_HISTORY_LIMIT: usize = 20;
 ///
 /// 復元は #1993 のタブ複製が使う `TabSeed` → `NavigationController::open_path_in_new_tab` の
 /// 仕組みをそのまま再利用する。ここへ持つのはその材料一式で、複製が引き継ぐ 3 つ（履歴・
-/// 履歴上の現在位置・表示状態）に、復元先を決めるための `pane_index` / `tab_index` を足した形。
+/// 履歴上の現在位置・表示状態）に、復元先を決めるための `pane_id` / `tab_index` を足した形。
 pub struct ClosedTab {
-    /// 閉じたときそのタブが居たペイン。復元先が同じペインなら元の位置へ戻す判断に使う。
-    pub pane_index: usize,
+    /// 閉じたときそのタブが居たペインの同一性。復元先が同じペインなら元の位置へ戻す判断に使う。
+    /// ペイン番号でないのは、左ペインの最後の 1 枚を閉じると右ペインが 0 番へ昇格し、
+    /// 1 ペイン→2 ペインで作り直すと同じ番号を別物のペインが使うため（[`PaneId`] のドキュメント）。
+    pub pane_id: PaneId,
     /// 閉じたときそのタブが居た表示 index。
     pub tab_index: usize,
     /// 閉じたときの場所。
@@ -31,11 +34,11 @@ pub struct ClosedTab {
 }
 
 impl ClosedTab {
-    /// 閉じる**前**の `tab`（`pane_index` の `tab_index` 番目）から記録を採る。
-    pub fn capture(pane_index: usize, tab_index: usize, tab: &Tab) -> Self {
+    /// 閉じる**前**の `tab`（`pane_id` のペインの `tab_index` 番目）から記録を採る。
+    pub fn capture(pane_id: PaneId, tab_index: usize, tab: &Tab) -> Self {
         let (history, history_index) = tab.navigator.get_history();
         Self {
-            pane_index,
+            pane_id,
             tab_index,
             path: tab.navigator.get_current_path().clone(),
             history: history.to_vec(),
@@ -84,7 +87,7 @@ mod tests {
     /// テスト用の最小限の記録。`tab_index` だけを目印にして識別する。
     fn dummy(tab_index: usize) -> ClosedTab {
         ClosedTab {
-            pane_index: 0,
+            pane_id: PaneId(0),
             tab_index,
             path: VirtualPath::from_physical(PathBuf::from(format!("D:\\{tab_index}"))),
             history: Vec::new(),
