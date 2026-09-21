@@ -768,8 +768,11 @@ mod tests {
     ///
     /// 幅はハイコントラスト（グリフのぶんテキスト領域が狭い）で測る。両方の姿で収まる。
     ///
-    /// **対象を #1487 の 4 本に絞っている**のは、既存のトーストにこの検査を一斉に掛けると
-    /// 今回の変更と無関係な文言まで巻き込むため。次に足す人がここへ 1 行足せる形にしてある。
+    /// **対象を列挙した本数に絞っている**のは、既存のトーストにこの検査を一斉に掛けると
+    /// 無関係な文言まで巻き込むため。次に足す人がここへ 1 行足せる形にしてある。
+    /// #2190 の「名前が特殊な書庫」のトーストは実機で「…パスワードを預けられ…」と
+    /// **否定が切れて**見つかったので足した（同じコマンドの `toast-archive-password-no-target`
+    /// は実画面では 1 行に収まるが、半角 7px の保守的な見積もりでは 2 行になるので載せていない）。
     #[test]
     fn the_pattern_mark_toasts_fit_on_one_line() {
         use crate::presentation::dialogs::layout_constants::{estimated_label_rows, ftl_message};
@@ -780,6 +783,7 @@ mod tests {
             ("toast-mark-preset-none", false),
             ("toast-mark-pattern-unterminated-regex", false),
             ("toast-mark-pattern-invalid-regex", true),
+            ("toast-archive-password-not-keyable", false),
         ];
         let width = TOAST_WIDTH - text_left_padding(true) - TOAST_TEXT_RIGHT_PADDING;
 

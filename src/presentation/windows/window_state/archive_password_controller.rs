@@ -21,6 +21,10 @@ pub enum PasswordBlocked {
     NoTarget,
     /// 対象は決まったが、その形式は鍵を受け付けない（tar / lzh 等。`ArchiveProvider::accepts_password`）。
     Unsupported,
+    /// 書庫の中に居るが、その書庫の名前（ネストの内側の内部パス）が通常成分だけで表せず、
+    /// 同一性を持てない（[`identity_of`](crate::application::archive_password::identity_of) が
+    /// `None`。#1972「表せないものは持てない」）。
+    NotKeyable,
 }
 
 impl ArchivePasswordController {
@@ -33,8 +37,7 @@ impl ArchivePasswordController {
             pane.get_current_path(),
             &pane.get_selected_file_items(),
             &state.services.archive_providers,
-        )
-        .ok_or(PasswordBlocked::NoTarget)?;
+        )?;
         if !Self::accepts_password(&archive, &state.services.archive_providers) {
             return Err(PasswordBlocked::Unsupported);
         }
@@ -45,27 +48,28 @@ impl ArchivePasswordController {
     ///
     /// - 書庫の中に居る（[`VirtualPath::Archive`]）→ その書庫自身（`archive_path`）の同一性
     ///   （[`identity_of`](crate::application::archive_password::identity_of)。最内殻。`None`
-    ///   なら対象なし）。このとき選択は見ない——書庫の中の項目が持つのは書庫内の相対パスで、
-    ///   物理の書庫を指せないため。
+    ///   なら `NotKeyable`（鍵を持てない書庫）。このとき選択は見ない——書庫の中の項目が持つのは
+    ///   書庫内の相対パスで、物理の書庫を指せないため。
     /// - 物理フォルダー（[`VirtualPath::Physical`]）→ 選択がちょうど 1 件で、それがファイルで、
     ///   いずれかの provider の `supports` が真のときだけその 1 件。
-    /// - それ以外（クラウド・検索結果・複数選択・対象なし）→ `None`。
+    /// - それ以外（クラウド・検索結果・複数選択・対象なし）→ `NoTarget`。
     pub(crate) fn target_of(
         current: &VirtualPath,
         selected: &[FileItem],
         providers: &[Arc<dyn ArchiveProvider>],
-    ) -> Option<ArchiveIdentity> {
+    ) -> Result<ArchiveIdentity, PasswordBlocked> {
         match current {
             VirtualPath::Archive { archive_path, .. } => {
                 crate::application::archive_password::identity_of(archive_path)
+                    .ok_or(PasswordBlocked::NotKeyable)
             }
             VirtualPath::Physical(_) => match selected {
                 [only] if !only.is_dir() && providers.iter().any(|p| p.supports(&only.path)) => {
-                    Some(ArchiveIdentity::physical(only.path.clone()))
+                    Ok(ArchiveIdentity::physical(only.path.clone()))
                 }
-                _ => None,
+                _ => Err(PasswordBlocked::NoTarget),
             },
-            _ => None,
+            _ => Err(PasswordBlocked::NoTarget),
         }
     }
 
@@ -332,6 +336,22 @@ mod tests {
         );
     }
 
+    /// 書庫の中に居ても、その書庫の名前が通常成分だけで表せない（`identity_of` が `None`、#1972）
+    /// ときは「対象なし」でなく「鍵を持てない」で弾く（#2190）。同じ `NoTarget` に畳むと
+    /// 「書庫の中で実行してください」と言われる。
+    #[test]
+    fn inside_an_archive_whose_name_cannot_be_keyed_is_blocked_as_not_keyable() {
+        let current = VirtualPath::Archive {
+            archive_path: Box::new(inside(r"C:\work\outer.zip", "../inner.7z")),
+            internal_path: PathBuf::new(),
+        };
+
+        assert!(matches!(
+            ArchivePasswordController::target_of(&current, &[], &[]),
+            Err(PasswordBlocked::NotKeyable)
+        ));
+    }
+
     /// 物理フォルダーでは、鍵を扱える provider が対応する拡張子をちょうど 1 件選んでいるときだけ
     /// 対象が決まる。
     #[test]
@@ -355,14 +375,14 @@ mod tests {
         let current = physical(r"C:\work");
         let providers = vec![rar_provider()];
 
-        assert!(
+        assert!(matches!(
             ArchivePasswordController::target_of(
                 &current,
                 &[dir(r"C:\work\assets.rar")],
                 &providers
-            )
-            .is_none()
-        );
+            ),
+            Err(PasswordBlocked::NoTarget)
+        ));
     }
 
     /// どの provider も対応しない拡張子（`.txt`）は対象にならない。
@@ -371,10 +391,10 @@ mod tests {
         let current = physical(r"C:\work");
         let providers = vec![rar_provider(), tar_provider()];
 
-        assert!(
-            ArchivePasswordController::target_of(&current, &[file(r"C:\work\a.txt")], &providers)
-                .is_none()
-        );
+        assert!(matches!(
+            ArchivePasswordController::target_of(&current, &[file(r"C:\work\a.txt")], &providers),
+            Err(PasswordBlocked::NoTarget)
+        ));
     }
 
     /// 複数選択ではどちらに効かせるか決まらない。
@@ -383,14 +403,14 @@ mod tests {
         let current = physical(r"C:\work");
         let providers = vec![rar_provider()];
 
-        assert!(
+        assert!(matches!(
             ArchivePasswordController::target_of(
                 &current,
                 &[file(r"C:\work\a.rar"), file(r"C:\work\b.rar")],
                 &providers
-            )
-            .is_none()
-        );
+            ),
+            Err(PasswordBlocked::NoTarget)
+        ));
     }
 
     /// クラウド・検索結果など、物理でも書庫でもない場所では対象が決まらない。
@@ -399,9 +419,10 @@ mod tests {
         let current = VirtualPath::from_string("gdrive://root");
         let providers = vec![rar_provider()];
 
-        assert!(
-            ArchivePasswordController::target_of(&current, &[file("a.rar")], &providers).is_none()
-        );
+        assert!(matches!(
+            ArchivePasswordController::target_of(&current, &[file("a.rar")], &providers),
+            Err(PasswordBlocked::NoTarget)
+        ));
     }
 
     /// 鍵を受け付けない形式（`accepts_password() == false`）は、対象は決まっても弾かれる
