@@ -79,7 +79,7 @@ cargo test --test app_icon_test
 | --- | --- |
 | 主窓 | `main_window.rs` の `WNDCLASSEXW.hIcon` / `hIconSm`（システム DPI）。生成直後と `main_window/layout.rs` の `WM_DPICHANGED` で `apply_app_icon` が窓のモニター DPI へ付け直す |
 | ダイアログ | `dialogs/dialog_helper.rs::register_and_create_window` の `WNDCLASSW.hIcon` |
-| トレイ | `windows/resident/host.rs::tray_icon(dpi)` が主モニターの DPI での `SM_CXSMICON` サイズを引く。`WM_DPICHANGED` で `NIM_MODIFY` して差し替える。引けなければ `IDI_APPLICATION` へフォールバックする |
+| トレイ | `windows/resident/host.rs::tray_icon()` が主モニターの実効 DPI（`GetDpiForMonitor`。ホスト窓は表示しないので窓の DPI は使わない）での `SM_CXSMICON` サイズを引く。主モニターの拡大率が変わった後の差し替えは `refresh_tray_icon` の `NIM_MODIFY` で、引き金はホスト窓への `WM_DPICHANGED` と、全トップレベル窓へブロードキャストされる `WM_DISPLAYCHANGE` の 2 つ（一度も表示しない窓へ前者が配達される保証を文書から取れなかったため。実機では `WM_DISPLAYCHANGE` の投函で経路を確認した——OS の拡大率変更そのものは手動確認）。引けなければ `IDI_APPLICATION` へフォールバックする |
 
 `apply_app_icon(hwnd, dpi)` はトップレベル窓のタイトルバー（`ICON_SMALL`）とタスクバー・
 Alt+Tab（`ICON_BIG`）を `WM_SETICON` で付け直す共通ヘルパー。クラス登録時の `hIcon` /
@@ -91,6 +91,8 @@ Alt+Tab（`ICON_BIG`）を `WM_SETICON` で付け直す共通ヘルパー。ク�
 
 ## 依存を更新したとき
 
-`resvg` / `tiny-skia` はピクセル単位のアンチエイリアス結果を保証しない。バージョンを上げて
-ラスタが 1 ビットでも変わると、上記の一致テストが落ちる。そのときは
-`cargo run --bin gen_app_icon` で `.ico` を作り直してコミットし直す。
+`resvg` / `tiny-skia` はピクセル単位のアンチエイリアス結果を保証しない。また 256px の
+エントリは `Pixmap::encode_png` の出力そのものなので、ラスタが同じでも `png` とその deflate
+実装（tiny-skia の `png-format` 経由の推移依存）の更新で圧縮結果が変わりうる。どちらでも
+上記の一致テストが落ちる。そのときは `cargo run --bin gen_app_icon` で `.ico` を作り直して
+コミットし直す（依存更新の PR で落ちたら原因探しをせずに作り直してよい）。

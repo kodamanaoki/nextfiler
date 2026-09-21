@@ -110,8 +110,8 @@ impl DialogHelper {
                 ),
                 // タイトルバーのアプリアイコン（#2193）。`WNDCLASSW` に `hIconSm` は無いが、
                 // `hIcon` がリソース由来（`LR_SHARED`）なら OS が同じリソースから小アイコンを
-                // 探す。クラスは最初のダイアログで 1 回だけ登録されるので、ここは DPI を
-                // 問わずシステム DPI の大きさ（タイトルバーの小アイコンは DWM が拡縮する）。
+                // 探す。クラスは最初のダイアログで 1 回だけ登録されるので、ここはシステム DPI
+                // の大きさ。ダイアログ自身の DPI への付け直しは生成直後の `apply_app_icon`。
                 // 引けなければ NULL＝OS 既定のアプリケーションアイコン。
                 hIcon: crate::presentation::icon_helper::app_icon(GetSystemMetrics(SM_CXICON))
                     .unwrap_or_default(),
@@ -131,7 +131,7 @@ impl DialogHelper {
 
             let title_wide = to_pcwstr(params.title);
 
-            CreateWindowExW(
+            let hwnd = CreateWindowExW(
                 params.ex_style,
                 params.class_name,
                 PCWSTR(title_wide.as_ptr()),
@@ -150,7 +150,16 @@ impl DialogHelper {
                     "error-create-window-failed",
                     message = e.to_string()
                 ))
-            })
+            })?;
+
+            // クラスのアイコンはシステム DPI の大きさ。副モニター（別 DPI）で開くダイアログの
+            // タイトルバーではぼけるので、主窓と同じくダイアログの DPI で付け直す（#2193）。
+            // `dpi == 0` は DPI 非対応の旧経路なのでクラスのアイコンのまま。
+            if params.dpi > 0 {
+                crate::presentation::icon_helper::apply_app_icon(hwnd, params.dpi);
+            }
+
+            Ok(hwnd)
         }
     }
 
