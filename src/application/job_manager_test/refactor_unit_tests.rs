@@ -61,6 +61,7 @@ fn run_job(job: &dyn FileJob) -> Result<(), AppError> {
         progress,
         cancellation_token: &token,
         ui: &ui,
+        archive_password: None,
         transfer_undo: std::cell::RefCell::new(None),
         transfer_report: std::cell::RefCell::new(None),
     };
@@ -84,6 +85,7 @@ fn run_job_capturing_undo(
         progress,
         cancellation_token: &token,
         ui: &ui,
+        archive_password: None,
         transfer_undo: std::cell::RefCell::new(None),
         transfer_report: std::cell::RefCell::new(None),
     };
@@ -719,6 +721,7 @@ fn run_preview_job(cancelled: bool) -> usize {
         progress,
         cancellation_token: &token,
         ui: &ui,
+        archive_password: None,
         transfer_undo: std::cell::RefCell::new(None),
         transfer_report: std::cell::RefCell::new(None),
     };
@@ -791,6 +794,7 @@ fn preview_job_meta_reason(err: AppError) -> crate::application::preview::MetaRe
         progress,
         cancellation_token: &token,
         ui: &ui,
+        archive_password: None,
         transfer_undo: std::cell::RefCell::new(None),
         transfer_report: std::cell::RefCell::new(None),
     };

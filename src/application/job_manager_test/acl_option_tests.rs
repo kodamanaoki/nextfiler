@@ -217,6 +217,7 @@ fn run(
         progress: &progress,
         cancellation_token: &cancel,
         ui: &ui,
+        archive_password: None,
         transfer_undo: std::cell::RefCell::new(None),
         transfer_report: std::cell::RefCell::new(None),
     };
@@ -345,6 +346,7 @@ fn a_duplicate_hands_the_copy_action_and_its_created_items_to_the_filesystem() {
         progress: &progress,
         cancellation_token: &cancel,
         ui: &ui,
+        archive_password: None,
         transfer_undo: std::cell::RefCell::new(None),
         transfer_report: std::cell::RefCell::new(None),
     };

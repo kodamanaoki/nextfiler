@@ -277,6 +277,7 @@ fn stream_copy(
         None,
         &mut conflict,
         false,
+        None,
     );
     result.expect("ストリーミングコピーが失敗した");
 }
@@ -474,6 +475,7 @@ mod file_gates {
             None,
             &mut conflict,
             false,
+            None,
         );
         result.expect("copy failed");
         stamped_calls(dest_inner.get_calls())
@@ -734,6 +736,7 @@ mod writer_lifetime {
             None,
             &mut conflict,
             false,
+            None,
         );
         result.expect("copy failed");
 

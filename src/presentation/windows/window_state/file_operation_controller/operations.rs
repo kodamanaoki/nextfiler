@@ -7215,15 +7215,8 @@ impl FileOperationController {
         initially_checked: bool,
     ) {
         // --- 1. 開く前 ---
-        // 暗号化書庫の鍵の預かり所（#1397）。閲覧側 provider へ配ったのと同じ `Arc` をジョブへ
-        // 渡すので、ここで入れた鍵はそのまま一覧・プレビューにも効く。
-        let Some((ctx, archive_password)) =
-            (unsafe { popup_host::state_of(window) }).map(|state| {
-                (
-                    OperationContext::from_state(state),
-                    state.services.archive_password.clone(),
-                )
-            })
+        let Some(ctx) = (unsafe { popup_host::state_of(window) })
+            .map(|state| OperationContext::from_state(state))
         else {
             return;
         };
@@ -7282,14 +7275,7 @@ impl FileOperationController {
                         ),
                     );
                     Self::with_job_manager(state, |fs| {
-                        fs.request_extract_items(
-                            path,
-                            active_fs,
-                            dest_path,
-                            dest_fs,
-                            archive_password,
-                            options,
-                        )
+                        fs.request_extract_items(path, active_fs, dest_path, dest_fs, options)
                     });
                 }
                 Err(e) => {

@@ -86,6 +86,7 @@ fn copy_from_local(
             None,
             &mut conflict,
             false,
+            None,
         );
         let _ = tx.send(out);
     });

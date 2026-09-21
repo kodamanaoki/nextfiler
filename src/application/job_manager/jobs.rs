@@ -476,6 +476,12 @@ pub struct JobContext<'a> {
     pub cancellation_token: &'a AtomicBool,
     /// 上書き競合などの UI 確認を委譲する先。
     pub ui: &'a dyn JobUiDelegate,
+    /// 暗号化書庫の鍵の預かり所（#1397 / #2187）。閲覧側 provider へ配ったのと同じ `Arc` の
+    /// 中身で、`run_job` が `JobManager` の持つものを載せる。`None` は「この経路は鍵を尋ねない」
+    /// ——テストが `JobContext` を直に組むときの省略用で、本番の `run_job` は常に `Some`。
+    /// ジョブは `ctx.ui` と束ねて [`JobArchivePassword`](crate::application::archive_password::JobArchivePassword)
+    /// を組む（束ねる場所は `JobArchivePassword` の 1 つ。ここで尋ねる判断をしない）。
+    pub archive_password: Option<&'a crate::application::archive_password::ArchivePassword>,
     /// copy/move ジョブが「実際に作られた宛先」を記録して返す出力枠（#560）。
     /// `run_job` が実行後に取り出し、完了通知へ載せる。それ以外のジョブは触らない。
     pub transfer_undo: std::cell::RefCell<Option<super::TransferUndoInfo>>,
@@ -1695,6 +1701,13 @@ impl FileJob for CopyJob {
                 } else {
                     // 異なる FS 間、またはネイティブ転送非対応の同一 FS はストリーミングでコピー。
                     // 名前は cross_fs 側が FileItem から取得するため不要。
+                    //
+                    // 書庫から外へのコピーは利用者が明示的に始めた経路なので鍵を尋ねてよい
+                    // （#2187）。ネイティブ転送腕（上の `use_native_transfer` 側）には渡さない
+                    // ——あちらは `as_writable()` を要求し、書庫はそこを持たないので通らない。
+                    let password_source = ctx.archive_password.map(|store| {
+                        crate::application::archive_password::JobArchivePassword::new(store, ctx.ui)
+                    });
                     let src_fs_for_undo = src_fs.clone();
                     let (outcomes, not_transferred, res) = cross_fs_copy_items(
                         paths,
@@ -1707,6 +1720,9 @@ impl FileJob for CopyJob {
                         Some(ctx.cancellation_token),
                         &mut conflict,
                         self.preserve_dir_timestamps,
+                        password_source
+                            .as_ref()
+                            .map(|s| s as &dyn crate::domain::file_system::ArchivePasswordSource),
                     );
                     undo.add_streaming(&src_fs_for_undo, &outcomes);
                     unfinished.extend(not_transferred);
@@ -1874,6 +1890,12 @@ impl FileJob for MoveJob {
                     // 渡す必要があり、`name_by_path`（順序を持たない）からは組めない。
                     let name_by_path: std::collections::HashMap<PathBuf, String> =
                         paths.iter().cloned().zip(names.iter().cloned()).collect();
+                    // 書庫からの移動は利用者が明示的に始めた経路なので鍵を尋ねてよい（#2187）。
+                    // 今日 UI は書庫からの移動を弾く（`sources_writable_or_warn`）のでここへは
+                    // 到達しないが、Copy と対の同じ行なので揃える。
+                    let password_source = ctx.archive_password.map(|store| {
+                        crate::application::archive_password::JobArchivePassword::new(store, ctx.ui)
+                    });
                     let (outcomes, not_transferred, copy_res) = cross_fs_copy_items(
                         paths,
                         Some(&names),
@@ -1885,6 +1907,9 @@ impl FileJob for MoveJob {
                         Some(ctx.cancellation_token),
                         &mut conflict,
                         self.preserve_dir_timestamps,
+                        password_source
+                            .as_ref()
+                            .map(|s| s as &dyn crate::domain::file_system::ArchivePasswordSource),
                     );
 
                     undo.add_streaming(&src_fs, &outcomes);
@@ -2268,9 +2293,6 @@ pub struct ExtractJob {
     pub src: PathBuf,
     pub src_fs: Arc<dyn FileSystem>,
     pub dest: PathBuf,
-    /// 暗号化書庫の鍵の預かり所（#1397）。閲覧側 provider へ配ったのと**同じ `Arc`** で、
-    /// ここで 1 度入れた鍵はそのまま一覧・プレビューにも効く。
-    pub password_store: Arc<crate::application::archive_password::ArchivePassword>,
     /// 展開ダイアログで選ばれた指定（#1364）。作成側の [`CompressJob::options`] と同じく、
     /// **このジョブ 1 回ぶんの指定**として持つ（記憶するのは設定側の仕事）。
     pub options: crate::domain::archive_format::ExtractOptions,
@@ -2292,11 +2314,13 @@ impl FileJob for ExtractJob {
 
     fn execute(&self, ctx: &JobContext) -> Result<(), AppError> {
         // 展開は**利用者が明示的に始めた経路**なので、ここだけがプロンプトを持つ
-        // （provider 側は預かっている鍵を黙って使うだけ）。
-        let password_source = crate::application::archive_password::JobArchivePassword::new(
-            &self.password_store,
-            ctx.ui,
-        );
+        // （provider 側は預かっている鍵を黙って使うだけ）。鍵の預かり所は
+        // [`JobContext::archive_password`] が運ぶ（#1397 / #2187 で配線を 1 本にした）
+        // ——閲覧側 provider へ配ったのと**同じ `Arc`** で、ここで 1 度入れた鍵はそのまま
+        // 一覧・プレビューにも効く。
+        let password_source = ctx.archive_password.map(|store| {
+            crate::application::archive_password::JobArchivePassword::new(store, ctx.ui)
+        });
         self.src_fs
             .as_compressible()
             .map(|c| {
@@ -2304,7 +2328,9 @@ impl FileJob for ExtractJob {
                     &self.src,
                     &self.dest,
                     None,
-                    Some(&password_source),
+                    password_source
+                        .as_ref()
+                        .map(|s| s as &dyn crate::domain::file_system::ArchivePasswordSource),
                     self.options,
                     Some(ctx.progress),
                     Some(ctx.cancellation_token),
@@ -3384,6 +3410,8 @@ impl SyncApplyJob {
                     // フォルダー同期はコピー / 移動コマンドとは別の操作で、設定
                     // `file_operations.preserve_dir_timestamps`（#1486）の対象外。
                     false,
+                    // フォルダー同期は #2187 の対象外（尋ねない・現状維持）。
+                    None,
                 );
                 res?;
                 done.fetch_add(count, Ordering::Relaxed);

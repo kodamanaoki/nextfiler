@@ -38,6 +38,7 @@ fn run(job: Box<dyn FileJob>, choice: OverwriteChoice) -> (bool, Vec<(PathBuf, U
         progress: &progress,
         cancellation_token: &cancel,
         ui: &ui,
+        archive_password: None,
         transfer_undo: std::cell::RefCell::new(None),
         transfer_report: std::cell::RefCell::new(None),
     };

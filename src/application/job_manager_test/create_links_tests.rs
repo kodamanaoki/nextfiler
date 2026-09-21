@@ -40,6 +40,7 @@ fn manager(choice: OverwriteChoice) -> (JobManager, Arc<CapturingFileOperationNo
         Arc::new(NoopShortcutResolvedNotifier),
         Arc::new(NoopDuplicateNameResolvedNotifier),
         Arc::new(NoopFolderSizeNotifier),
+        Arc::new(crate::application::archive_password::ArchivePassword::new()),
     );
     (mgr, notifier)
 }

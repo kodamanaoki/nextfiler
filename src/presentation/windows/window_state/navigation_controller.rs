@@ -1374,6 +1374,7 @@ mod tests {
             Arc::new(crate::application::job_manager::NoopShortcutResolvedNotifier),
             Arc::new(crate::application::job_manager::NoopDuplicateNameResolvedNotifier),
             Arc::new(crate::application::job_manager::NoopFolderSizeNotifier),
+            state.services.archive_password.clone(),
         );
         state.services.job_manager = Some(jm);
 
@@ -1453,6 +1454,7 @@ mod tests {
             Arc::new(crate::application::job_manager::NoopShortcutResolvedNotifier),
             Arc::new(crate::application::job_manager::NoopDuplicateNameResolvedNotifier),
             Arc::new(crate::application::job_manager::NoopFolderSizeNotifier),
+            state.services.archive_password.clone(),
         );
         state.services.job_manager = Some(jm);
     }
@@ -1553,6 +1555,7 @@ mod tests {
             Arc::new(crate::application::job_manager::NoopShortcutResolvedNotifier),
             Arc::new(crate::application::job_manager::NoopDuplicateNameResolvedNotifier),
             Arc::new(crate::application::job_manager::NoopFolderSizeNotifier),
+            state.services.archive_password.clone(),
         ));
         state.ui.pane_manager.panes[0]
             .active_tab_mut()

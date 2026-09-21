@@ -117,6 +117,56 @@ mod tests {
         );
     }
 
+    /// 尋ねられたら固定の鍵を 1 度だけ返す source。
+    struct FixedKeySource(&'static str);
+
+    impl crate::domain::file_system::ArchivePasswordSource for FixedKeySource {
+        fn password(&self, _archive_path: &Path, _retry: bool) -> Option<String> {
+            Some(self.0.to_string())
+        }
+        fn accept(&self, _archive_path: &Path, _password: &str) {}
+    }
+
+    /// **`archive_wiring` が組み立てる factory は、呼び出し側が渡した `store` と同じ `Arc` を
+    /// `ArchiveFileSystem` へ持たせる**（#2187）。ここで別の `Arc` を持たせると、
+    /// `open_read_with_password` が呼び出し側の預かり所を見ずに毎回尋ね続ける
+    /// （#2151 / #1972 と同型の配線ミス）。
+    ///
+    /// 材料は rar4（`-p`、ヘッダー平文）——一覧までは鍵なしで通り、本文を読む
+    /// `open_read_with_password` だけが鍵を要求するので、この入口が実際に呼び出し側の預かり所を
+    /// 引いていることを固定できる。
+    #[test]
+    fn factory_hands_the_shared_store_to_the_archive_fs() {
+        let store = Arc::new(ArchivePassword::new());
+        let (providers, factory) =
+            archive_wiring(Arc::new(ArchiveEncoding::default()), store.clone());
+        let rar_provider = providers
+            .iter()
+            .find(|p| p.supported_extensions() == ["rar"])
+            .expect("rar の provider が配線に無い")
+            .clone();
+        let archive_path = fixture_path("rar4_encrypted_files.rar");
+
+        let fs = factory.create(archive_path.clone(), rar_provider, Vec::new(), None);
+
+        let source = FixedKeySource("unrar");
+        let mut buf = Vec::new();
+        std::io::Read::read_to_end(
+            &mut fs
+                .open_read_with_password(Path::new(".gitignore"), Some(&source))
+                .expect("鍵を尋ねて読めるはず"),
+            &mut buf,
+        )
+        .expect("read failed");
+
+        assert_eq!(buf, b"target\nCargo.lock\n");
+        assert_eq!(
+            store.password_for_identity(&ArchiveIdentity::physical(archive_path)),
+            Some("unrar".to_string()),
+            "呼び出し側が渡した store へ鍵が預かられていない"
+        );
+    }
+
     /// **鍵の導線（`accepts_password`）を申告する形式の顔ぶれを固定する**（#2177）——
     /// 本番の配線で `ArchivePassword` を受け取っている zip / 7z / rar の 3 つと過不足なく一致
     /// すること。

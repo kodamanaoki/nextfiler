@@ -627,6 +627,7 @@ impl MainWindowInitializer {
             state.services.shortcut_resolved_notifier.clone(),
             state.services.duplicate_name_resolved_notifier.clone(),
             state.services.folder_size_notifier.clone(),
+            state.services.archive_password.clone(),
         );
         // 並列実行（#1475）の初期反映。起動時の 1 回。以後の変更は `on_settings_changed` が流す。
         let startup_config = state

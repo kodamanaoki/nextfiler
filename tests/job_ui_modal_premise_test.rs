@@ -62,6 +62,13 @@ const DOCUMENTED_USERS: [&str; 5] = [
 /// ジョブのトレイト。陽性対照で「4 型の impl が見えている」ことを数えるのに使う。
 const JOB_TRAIT: &str = "FileJob";
 
+/// 製品コードにある `ctx.ui` の参照の**件数**（陽性対照, #1411）。型の集合とは別に固定する。
+///
+/// 1 型 1 件ではない——`CopyJob` / `MoveJob` は `ConflictResolver`（上書き確認）と
+/// `JobArchivePassword`（書庫から外へ運ぶときの鍵の調達先、#2187）の 2 件ずつ持つ。
+/// `ExtractJob` / `SyncApplyJob` / `CreateLinksJob` は 1 件ずつ。
+const KNOWN_USE_COUNT: usize = 7;
+
 /// `ctx.ui` の参照 1 件。
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct UiUse {
@@ -318,8 +325,8 @@ fn the_scan_finds_the_known_uses() {
     let scan = scan_repo();
     assert_eq!(
         scan.ui_uses.len(),
-        DOCUMENTED_USERS.len(),
-        "`ctx.ui` の参照は 5 件のはず: {:?}",
+        KNOWN_USE_COUNT,
+        "`ctx.ui` の参照は {KNOWN_USE_COUNT} 件のはず: {:?}",
         scan.ui_uses
     );
     assert!(

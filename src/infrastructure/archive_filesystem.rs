@@ -32,6 +32,12 @@ pub struct ArchiveFileSystem {
     /// **一時ディレクトリと同じ生存期間で持つ**。provider は `archive_path`（＝一時パス）で
     /// 鍵を引くので、この登録が生きているあいだだけ内側の書庫の鍵が届く。
     _password_alias: Option<crate::application::archive_password::ArchiveAliasGuard>,
+    /// 鍵を一時的に預ける先（#2187）。
+    ///
+    /// [`open_read_with_password`](Self::open_read_with_password) が入力値を provider に届ける
+    /// には預かり所へ載せるしかない——provider は `password_for(archive_path)` でしか鍵を
+    /// 受け取らない。`None` は鍵を尋ねられない FS（テストの直組み等）。
+    password: Option<Arc<crate::application::archive_password::ArchivePassword>>,
 }
 
 impl ArchiveFileSystem {
@@ -41,6 +47,7 @@ impl ArchiveFileSystem {
             provider,
             _temp_guards: Vec::new(),
             _password_alias: None,
+            password: None,
         }
     }
 
@@ -55,6 +62,7 @@ impl ArchiveFileSystem {
             provider,
             _temp_guards: temp_guards,
             _password_alias: None,
+            password: None,
         }
     }
 
@@ -70,7 +78,18 @@ impl ArchiveFileSystem {
             provider,
             _temp_guards: temp_guards,
             _password_alias: Some(alias),
+            password: None,
         }
+    }
+
+    /// 鍵の預かり所を持たせる（#2187）。`open_read_with_password` がここへ入力値を一時的に
+    /// 預けてから provider を開き直す。
+    pub fn with_password_store(
+        mut self,
+        store: Arc<crate::application::archive_password::ArchivePassword>,
+    ) -> Self {
+        self.password = Some(store);
+        self
     }
 }
 
@@ -268,6 +287,100 @@ impl FileSystem for ArchiveFileSystem {
         Ok(Box::new(std::io::Cursor::new(bytes)))
     }
 
+    /// 暗号化書庫の鍵を尋ねながら開く（#2187）。**鍵を尋ねるのはこの入口だけ**——`open_read` /
+    /// `open_read_bounded` は従来どおり黙って失敗する（プレビュー・内容検索・ネスト進入はそちら
+    /// を使うので、利用者が始めていない走査からモーダルは飛び出さない）。
+    ///
+    /// provider は預かり所（`self.password`）からしか鍵を受け取らない（`password_for`）ので、
+    /// `source` から得た入力値は**一時的に預けて開き直す**——展開側 `with_archive_password` が
+    /// 鍵を直接渡すのと違い、ここは預かり所を経由するしかない。通ったら [`ArchivePasswordSource::accept`]
+    /// で確定し、通らなければ捨てる。**通ったと分かっていない鍵を預かりに残すと、その書庫は
+    /// 次の読みも黙って失敗し続ける。** 預けてから読み直すまでの間、同じ書庫を読む別の入口
+    /// （プレビュー・内容検索）が未検証の鍵を使いうるが、ナビゲーション側の「入力値を検証前に
+    /// 預ける」（`open_archive_password`）と同じ窓で、通らなければここで捨てるのも同じ。
+    ///
+    /// # 何を「拒否された」と見るか
+    ///
+    /// 1 周目の `read_entry` は、**他の入口が預けていた鍵があればそれを既に使っている**
+    /// （展開側が 1 周目を必ず鍵なしで試すのと違う）。その周に鍵が使われていたかを
+    /// `key_in_play` で測り、失敗したなら**最初から尋ね直し（`retry = true`）**として扱う——
+    /// `retry = false` で尋ねると調達先（`JobArchivePassword`）は覚えている値をそのまま返すので、
+    /// 同じ鍵での確定的に無駄な 1 周が利用者への尋ね直しの枠を食う（セルフレビュー medium）。
+    ///
+    /// 鍵が使われていた周の `ArchiveError` も拒否と同じに扱う。RAR4 の `-p` は誤鍵を検証値で
+    /// 弾けず復号結果の CRC 不一致（`BadData` → `ArchiveError`）にしかならない（#2151）ので、
+    /// ここで即終了にすると、この経路が「`-p` の rar から中身を取り出す唯一の手段」でありながら
+    /// 打ち間違いが「書庫が壊れている」で終わって尋ね直せない。鍵が使われていない周の
+    /// `ArchiveError`（RAR4 は鍵なしなら `MissingPassword` → `Required` で返る）は本物の失敗
+    /// なので尋ねない。
+    ///
+    /// 尋ねるのは**エントリごとに 2 回まで**（初回 + 尋ね直し 1 回。預かりが拒否された周は
+    /// 初回から尋ね直し）。7z のヘッダー平文と RAR4 は誤鍵と破損を原理的に区別できず（#1397）、
+    /// provider 経路には展開側の「尋ね直した鍵か」フラグが無い。ZIP / rar5 は検証値で確定判定
+    /// できるが、同じ上限で打ち切る——続きはもう一度コピーすればよい。
+    ///
+    /// 中断（`source.password` が `None`）は [`AppError::ArchivePasswordRequired`] で終える
+    /// （展開側と同じ）。`OperationCancelled` にすると何が足りなかったか出せない。
+    fn open_read_with_password(
+        &self,
+        path: &Path,
+        source: crate::domain::file_system::PasswordSource<'_>,
+    ) -> Result<Box<dyn std::io::Read + Send>, AppError> {
+        let (Some(source), Some(store)) = (source, &self.password) else {
+            return self.open_read(path);
+        };
+        let identity = store.identity_for(&self.archive_path);
+        // この関数が預けた鍵（通ったら `accept`、通らなければ捨てる）。
+        let mut tentative: Option<String> = None;
+        let mut asks = 0usize;
+        loop {
+            // この周で provider が使う鍵があるか——自分が預けた `tentative` か、他の入口
+            // （ナビゲーション・明示コマンド・別のコピー）が預けていた鍵。
+            let key_in_play =
+                tentative.is_some() || store.password_for_identity(&identity).is_some();
+            let rejected = match self.provider.read_entry(&self.archive_path, path, None) {
+                Ok(bytes) => {
+                    if let Some(pw) = &tentative {
+                        source.accept(&self.archive_path, pw);
+                    }
+                    return Ok(Box::new(std::io::Cursor::new(bytes)));
+                }
+                Err(
+                    e @ (AppError::ArchivePasswordRequired(_)
+                    | AppError::ArchivePasswordIncorrect(_)),
+                ) => e,
+                // RAR4 の誤鍵は `BadData` → `ArchiveError`（#2151）。鍵を渡していた周なら誤鍵で
+                // ありうるので、拒否と同じ枠で 1 度だけ尋ね直す（上の doc）。
+                Err(e @ AppError::ArchiveError(_)) if key_in_play => e,
+                Err(other) => {
+                    if tentative.take().is_some() {
+                        store.set(&identity, None);
+                    }
+                    return Err(other);
+                }
+            };
+            if tentative.take().is_some() {
+                store.set(&identity, None);
+            }
+            if asks >= 2 {
+                return Err(rejected);
+            }
+            // 鍵が使われて拒否されたなら尋ね直し——調達先に覚えている値を返させず、預かりを
+            // 捨てさせる（`JobArchivePassword::password` の `retry`）。
+            let Some(pw) = source.password(&self.archive_path, key_in_play) else {
+                let name = self
+                    .archive_path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                return Err(AppError::ArchivePasswordRequired(name));
+            };
+            store.set(&identity, Some(pw.clone()));
+            tentative = Some(pw);
+            asks += 1;
+        }
+    }
+
     /// 書庫が載っているボリュームがキー（#1475）。引数の `path`（書庫内パス）は見ない
     /// ——書庫自身がどのボリュームにあるかだけが並列実行の可否を決める。ネストした書庫は
     /// 一時ディレクトリ（`_temp_guards`）に展開されているので、そのボリュームになる。
@@ -291,7 +404,8 @@ impl FileSystem for ArchiveFileSystem {
 /// 一時パスを同一性の別名として登録し、引換券を生成した `FileSystem` に持たせる。
 pub struct ArchiveFileSystemFactoryImpl {
     /// アプリで唯一の [`ArchivePassword`](crate::application::archive_password::ArchivePassword)。
-    /// 別名を張るためだけに持つ（鍵の値はここでは読まない）。
+    /// 別名を張る（#1972）のと、生成した FS へ持たせる（#2187。`open_read_with_password` が
+    /// 入力値を一時的に預ける先）ために持つ。鍵の値をここで読むことはない。
     password: Arc<crate::application::archive_password::ArchivePassword>,
 }
 
@@ -333,18 +447,17 @@ impl ArchiveFileSystemFactory for ArchiveFileSystemFactoryImpl {
                     &identity,
                 )
             });
+        // 預かり所は provider と同じ `Arc`（`archive_wiring`）。ここで持たせないと
+        // `open_read_with_password` が尋ねられず、コピー元が書庫のときだけ鍵を尋ねなくなる。
         match alias {
-            Some(alias) => Arc::new(ArchiveFileSystem::with_password_alias(
-                archive_path,
-                provider,
-                temp_guards,
-                alias,
-            )),
-            None => Arc::new(ArchiveFileSystem::with_temp_guards(
-                archive_path,
-                provider,
-                temp_guards,
-            )),
+            Some(alias) => Arc::new(
+                ArchiveFileSystem::with_password_alias(archive_path, provider, temp_guards, alias)
+                    .with_password_store(self.password.clone()),
+            ),
+            None => Arc::new(
+                ArchiveFileSystem::with_temp_guards(archive_path, provider, temp_guards)
+                    .with_password_store(self.password.clone()),
+            ),
         }
     }
 
@@ -887,6 +1000,451 @@ mod tests {
         assert!(
             !fs.exists(Path::new("a.txt")),
             "exists は失敗を false に畳むべき"
+        );
+    }
+
+    // ─── open_read_with_password（#2187）─────────────────────────────
+
+    use crate::application::archive_password::ArchivePassword;
+    use crate::domain::file_system::ArchivePasswordSource;
+    use std::collections::VecDeque;
+    use std::io::Read;
+    use std::sync::Mutex;
+
+    /// 預かり所の鍵で読める／読めないを模す provider。鍵を見るのは `read_entry` だけ。
+    ///
+    /// 鍵ごとの答え: 無し → `Required`、`good` → 本文、`corrupt` → `ArchiveError`（RAR4 の誤鍵と
+    /// 同型、#2151）、`io` → `Io`（環境側の失敗）、その他 → `Incorrect`。`broken` を立てると
+    /// 鍵に関わらず `ArchiveError`（鍵の要らない壊れた書庫）。
+    struct KeyedProvider {
+        store: Arc<ArchivePassword>,
+        calls: Mutex<usize>,
+        broken: AtomicBool,
+    }
+
+    impl KeyedProvider {
+        fn new(store: Arc<ArchivePassword>) -> Self {
+            Self {
+                store,
+                calls: Mutex::new(0),
+                broken: AtomicBool::new(false),
+            }
+        }
+    }
+
+    impl ArchiveProvider for KeyedProvider {
+        fn supported_extensions(&self) -> &[&str] {
+            &["zip"]
+        }
+        fn list_entries(
+            &self,
+            _: &Path,
+            _: Option<&AtomicBool>,
+        ) -> Result<Vec<crate::domain::ArchiveEntry>, AppError> {
+            Ok(vec![])
+        }
+        fn list_directory(
+            &self,
+            _: &Path,
+            _: &Path,
+            _: Option<&AtomicBool>,
+        ) -> Result<Vec<crate::domain::ArchiveEntry>, AppError> {
+            Ok(vec![])
+        }
+        fn exists(&self, _: &Path, _: &Path, _: Option<&AtomicBool>) -> Result<bool, AppError> {
+            Ok(true)
+        }
+        fn read_entry(
+            &self,
+            archive_path: &Path,
+            _: &Path,
+            _: Option<&AtomicBool>,
+        ) -> Result<Vec<u8>, AppError> {
+            *self.calls.lock().unwrap() += 1;
+            if self.broken.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(AppError::ArchiveError("broken".to_string().into()));
+            }
+            match self.store.password_for(archive_path).as_deref() {
+                None => Err(AppError::ArchivePasswordRequired("a.zip".to_string())),
+                Some("good") => Ok(b"secret".to_vec()),
+                Some("corrupt") => Err(AppError::ArchiveError("bad data".to_string().into())),
+                Some("io") => Err(AppError::Io(std::io::Error::other("network"))),
+                Some(_) => Err(AppError::ArchivePasswordIncorrect("a.zip".to_string())),
+            }
+        }
+    }
+
+    /// 尋ねられた `retry` の履歴を記録し、用意した答えを順に返す source。
+    struct ScriptedSource {
+        answers: Mutex<VecDeque<Option<String>>>,
+        asked: Mutex<Vec<bool>>,
+        accepted: Mutex<Vec<(PathBuf, String)>>,
+    }
+
+    impl ScriptedSource {
+        fn new(answers: Vec<Option<&str>>) -> Self {
+            Self {
+                answers: Mutex::new(
+                    answers
+                        .into_iter()
+                        .map(|a| a.map(|s| s.to_string()))
+                        .collect(),
+                ),
+                asked: Mutex::new(Vec::new()),
+                accepted: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl ArchivePasswordSource for ScriptedSource {
+        fn password(&self, _archive_path: &Path, retry: bool) -> Option<String> {
+            self.asked.lock().unwrap().push(retry);
+            self.answers.lock().unwrap().pop_front().flatten()
+        }
+
+        fn accept(&self, archive_path: &Path, password: &str) {
+            self.accepted
+                .lock()
+                .unwrap()
+                .push((archive_path.to_path_buf(), password.to_string()));
+        }
+    }
+
+    /// **1 度だけ尋ね、通った鍵は預かりに残る。**
+    #[test]
+    fn open_read_with_password_asks_once_and_keeps_the_accepted_key() {
+        let store = Arc::new(ArchivePassword::new());
+        let archive_path = PathBuf::from("a.zip");
+        let provider = Arc::new(KeyedProvider::new(store.clone()));
+        let fs = ArchiveFileSystem::new(archive_path.clone(), provider)
+            .with_password_store(store.clone());
+        let source = ScriptedSource::new(vec![Some("good")]);
+
+        let mut buf = Vec::new();
+        fs.open_read_with_password(Path::new("x.txt"), Some(&source))
+            .expect("読めるはず")
+            .read_to_end(&mut buf)
+            .unwrap();
+
+        assert_eq!(buf, b"secret");
+        assert_eq!(*source.asked.lock().unwrap(), vec![false]);
+        assert_eq!(
+            *source.accepted.lock().unwrap(),
+            vec![(archive_path.clone(), "good".to_string())]
+        );
+        assert_eq!(
+            store.password_for_identity(
+                &crate::domain::archive_identity::ArchiveIdentity::physical(archive_path)
+            ),
+            Some("good".to_string())
+        );
+    }
+
+    /// **誤鍵の後は `retry = true` で尋ね直し、成功すれば正しい鍵が残る。**
+    #[test]
+    fn open_read_with_password_reasks_with_retry_after_incorrect() {
+        let store = Arc::new(ArchivePassword::new());
+        let archive_path = PathBuf::from("a.zip");
+        let provider = Arc::new(KeyedProvider::new(store.clone()));
+        let fs = ArchiveFileSystem::new(archive_path.clone(), provider)
+            .with_password_store(store.clone());
+        let source = ScriptedSource::new(vec![Some("bad"), Some("good")]);
+
+        let mut buf = Vec::new();
+        fs.open_read_with_password(Path::new("x.txt"), Some(&source))
+            .expect("2 回目で読めるはず")
+            .read_to_end(&mut buf)
+            .unwrap();
+
+        assert_eq!(buf, b"secret");
+        assert_eq!(*source.asked.lock().unwrap(), vec![false, true]);
+        assert_eq!(
+            store.password_for(&PathBuf::from("a.zip")),
+            Some("good".to_string())
+        );
+    }
+
+    /// **尋ね直しは 1 度だけ。** 3 回とも誤鍵なら `ArchivePasswordIncorrect` のまま終わり、
+    /// 尋ねた回数は 2 回（初回 + 尋ね直し 1 回）で打ち切る。預かりも残さない。
+    #[test]
+    fn open_read_with_password_stops_after_one_reask() {
+        let store = Arc::new(ArchivePassword::new());
+        let archive_path = PathBuf::from("a.zip");
+        let provider = Arc::new(KeyedProvider::new(store.clone()));
+        let fs = ArchiveFileSystem::new(archive_path.clone(), provider)
+            .with_password_store(store.clone());
+        let source = ScriptedSource::new(vec![Some("bad"), Some("bad"), Some("bad")]);
+
+        let result = fs
+            .open_read_with_password(Path::new("x.txt"), Some(&source))
+            .map(|_| ());
+        assert!(
+            matches!(result, Err(AppError::ArchivePasswordIncorrect(_))),
+            "{result:?}"
+        );
+        assert_eq!(
+            source.asked.lock().unwrap().len(),
+            2,
+            "尋ね直しは 1 度だけのはず"
+        );
+        assert_eq!(
+            store.password_for(&archive_path),
+            None,
+            "預かりが残っている"
+        );
+    }
+
+    /// **中断（`None`）は `ArchivePasswordRequired` で終わり、何も預からない。**
+    #[test]
+    fn open_read_with_password_cancel_ends_with_required_and_keeps_nothing() {
+        let store = Arc::new(ArchivePassword::new());
+        let archive_path = PathBuf::from("a.zip");
+        let provider = Arc::new(KeyedProvider::new(store.clone()));
+        let fs = ArchiveFileSystem::new(archive_path.clone(), provider)
+            .with_password_store(store.clone());
+        let source = ScriptedSource::new(vec![None]);
+
+        let result = fs
+            .open_read_with_password(Path::new("x.txt"), Some(&source))
+            .map(|_| ());
+        assert!(
+            matches!(result, Err(AppError::ArchivePasswordRequired(_))),
+            "{result:?}"
+        );
+        assert_eq!(store.password_for(&archive_path), None);
+        assert!(source.accepted.lock().unwrap().is_empty());
+    }
+
+    /// **鍵以外の失敗（環境側の `Io`）でも、通っていない鍵は捨てる。** 尋ね直しもしない
+    /// （鍵を変えても直らない）。
+    #[test]
+    fn open_read_with_password_drops_tentative_key_on_non_password_failure() {
+        let store = Arc::new(ArchivePassword::new());
+        let archive_path = PathBuf::from("a.zip");
+        let provider = Arc::new(KeyedProvider::new(store.clone()));
+        let fs = ArchiveFileSystem::new(archive_path.clone(), provider)
+            .with_password_store(store.clone());
+        let source = ScriptedSource::new(vec![Some("io"), Some("good")]);
+
+        let result = fs
+            .open_read_with_password(Path::new("x.txt"), Some(&source))
+            .map(|_| ());
+        assert!(matches!(result, Err(AppError::Io(_))), "{result:?}");
+        assert_eq!(source.asked.lock().unwrap().len(), 1, "Io で尋ね直している");
+        assert_eq!(store.password_for(&archive_path), None);
+    }
+
+    /// **鍵を渡していた周の `ArchiveError` は拒否と同じ**（RAR4 の誤鍵は `BadData` →
+    /// `ArchiveError` にしかならない、#2151）——1 度だけ `retry = true` で尋ね直し、通れば
+    /// 正しい鍵が残る。`ArchiveError` を即終了へ戻すと落ちる（セルフレビュー medium）。
+    #[test]
+    fn open_read_with_password_reasks_once_after_archive_error_with_a_key() {
+        let store = Arc::new(ArchivePassword::new());
+        let archive_path = PathBuf::from("a.rar");
+        let provider = Arc::new(KeyedProvider::new(store.clone()));
+        let fs = ArchiveFileSystem::new(archive_path.clone(), provider)
+            .with_password_store(store.clone());
+        let source = ScriptedSource::new(vec![Some("corrupt"), Some("good")]);
+
+        let mut buf = Vec::new();
+        fs.open_read_with_password(Path::new("x.txt"), Some(&source))
+            .expect("尋ね直した鍵で読めるはず")
+            .read_to_end(&mut buf)
+            .unwrap();
+
+        assert_eq!(buf, b"secret");
+        assert_eq!(*source.asked.lock().unwrap(), vec![false, true]);
+        assert_eq!(store.password_for(&archive_path), Some("good".to_string()));
+
+        // 尋ね直した鍵でも同じなら破損として終える（上限は `Incorrect` と共通）。預かりも残さない。
+        let store = Arc::new(ArchivePassword::new());
+        let provider = Arc::new(KeyedProvider::new(store.clone()));
+        let fs = ArchiveFileSystem::new(archive_path.clone(), provider)
+            .with_password_store(store.clone());
+        let source = ScriptedSource::new(vec![Some("corrupt"), Some("corrupt"), Some("corrupt")]);
+        let result = fs
+            .open_read_with_password(Path::new("x.txt"), Some(&source))
+            .map(|_| ());
+        assert!(
+            matches!(result, Err(AppError::ArchiveError(_))),
+            "{result:?}"
+        );
+        assert_eq!(source.asked.lock().unwrap().len(), 2);
+        assert_eq!(store.password_for(&archive_path), None);
+    }
+
+    /// **鍵が使われていない周の `ArchiveError` は本物の失敗**——尋ねずにそのまま返す。
+    /// `key_in_play` の条件を外すと落ちる（壊れた書庫のたびに鍵を尋ねる）。
+    #[test]
+    fn open_read_with_password_does_not_ask_for_archive_error_without_a_key() {
+        let store = Arc::new(ArchivePassword::new());
+        let archive_path = PathBuf::from("a.zip");
+        let provider = Arc::new(KeyedProvider::new(store.clone()));
+        provider
+            .broken
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let fs = ArchiveFileSystem::new(archive_path.clone(), provider)
+            .with_password_store(store.clone());
+        let source = ScriptedSource::new(vec![Some("good")]);
+
+        let result = fs
+            .open_read_with_password(Path::new("x.txt"), Some(&source))
+            .map(|_| ());
+        assert!(
+            matches!(result, Err(AppError::ArchiveError(_))),
+            "{result:?}"
+        );
+        assert!(
+            source.asked.lock().unwrap().is_empty(),
+            "壊れた書庫で尋ねている"
+        );
+    }
+
+    /// 実物の調達先（`JobArchivePassword`）を通す UI の代役。答えを順に返し、`retry` を記録する。
+    struct ScriptedUi {
+        answers: Mutex<VecDeque<Option<String>>>,
+        asked: Mutex<Vec<bool>>,
+    }
+
+    impl ScriptedUi {
+        fn new(answers: Vec<Option<&str>>) -> Self {
+            Self {
+                answers: Mutex::new(
+                    answers
+                        .into_iter()
+                        .map(|a| a.map(|s| s.to_string()))
+                        .collect(),
+                ),
+                asked: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl crate::domain::job_ui::JobUiDelegate for ScriptedUi {
+        fn ask_overwrite(
+            &self,
+            _: &crate::domain::job_ui::ConflictInfo,
+            _: bool,
+        ) -> crate::domain::job_ui::OverwriteChoice {
+            crate::domain::job_ui::OverwriteChoice::Overwrite
+        }
+
+        fn ask_archive_password(&self, _archive_name: &str, retry: bool) -> Option<String> {
+            self.asked.lock().unwrap().push(retry);
+            self.answers.lock().unwrap().pop_front().flatten()
+        }
+    }
+
+    /// **他の入口が預けていた鍵が拒否されたら、最初から尋ね直しとして 2 回尋ねられる。**
+    ///
+    /// 実物の `JobArchivePassword` は `retry = false` だと覚えている値をそのまま返すので、
+    /// 拒否された周を `retry = false` で尋ねると同じ鍵の無駄な 1 周が尋ね直しの枠を食い、
+    /// 利用者へは 1 回しか尋ねられない（セルフレビュー medium）。`key_in_play` を `retry` に
+    /// 渡さない実装（常に `false` から始める）では `asked` が `[true]` だけになって落ちる。
+    #[test]
+    fn open_read_with_password_reasks_twice_when_a_stored_key_is_rejected() {
+        use crate::application::archive_password::JobArchivePassword;
+        use crate::domain::archive_identity::ArchiveIdentity;
+
+        let store = Arc::new(ArchivePassword::new());
+        let archive_path = PathBuf::from("a.zip");
+        // 別の入口（ナビゲーション・明示コマンド）が預けていた、このエントリには通らない鍵。
+        store.set(
+            &ArchiveIdentity::physical(archive_path.clone()),
+            Some("stale".to_string()),
+        );
+        let provider = Arc::new(KeyedProvider::new(store.clone()));
+        let fs = ArchiveFileSystem::new(archive_path.clone(), provider)
+            .with_password_store(store.clone());
+        let ui = ScriptedUi::new(vec![Some("typo"), Some("good")]);
+        let source = JobArchivePassword::new(&store, &ui);
+
+        let mut buf = Vec::new();
+        fs.open_read_with_password(Path::new("x.txt"), Some(&source))
+            .expect("2 回目の入力で読めるはず")
+            .read_to_end(&mut buf)
+            .unwrap();
+
+        assert_eq!(buf, b"secret");
+        assert_eq!(
+            *ui.asked.lock().unwrap(),
+            vec![true, true],
+            "預かりが拒否された周は最初から尋ね直し（Retry 文言）で、利用者へ 2 回尋ねる"
+        );
+        assert_eq!(store.password_for(&archive_path), Some("good".to_string()));
+    }
+
+    /// **`source` が無い、または預かり所が無い FS は尋ねない。**
+    #[test]
+    fn open_read_with_password_without_source_or_store_never_asks() {
+        let store = Arc::new(ArchivePassword::new());
+        let archive_path = PathBuf::from("a.zip");
+
+        // (a) store あり・source が None。
+        let provider = Arc::new(KeyedProvider::new(store.clone()));
+        let fs = ArchiveFileSystem::new(archive_path.clone(), provider).with_password_store(store);
+        let result = fs
+            .open_read_with_password(Path::new("x.txt"), None)
+            .map(|_| ());
+        assert!(
+            matches!(result, Err(AppError::ArchivePasswordRequired(_))),
+            "{result:?}"
+        );
+
+        // (b) 預かり所を持たない FS（`ArchiveFileSystem::new`）・source あり。
+        let store2 = Arc::new(ArchivePassword::new());
+        let provider2 = Arc::new(KeyedProvider::new(store2));
+        let fs2 = ArchiveFileSystem::new(archive_path, provider2);
+        let source = ScriptedSource::new(vec![Some("good")]);
+        let result = fs2
+            .open_read_with_password(Path::new("x.txt"), Some(&source))
+            .map(|_| ());
+        assert!(
+            matches!(result, Err(AppError::ArchivePasswordRequired(_))),
+            "{result:?}"
+        );
+        assert!(
+            source.asked.lock().unwrap().is_empty(),
+            "預かり所の無い FS が尋ねている"
+        );
+    }
+
+    /// **ネストした書庫は一時パスでなく書庫の同一性で鍵を預かる**（#1972 と同じ規律）。
+    #[test]
+    fn open_read_with_password_keys_nested_archive_by_identity_not_temp_path() {
+        use crate::domain::archive_identity::ArchiveIdentity;
+
+        let store = Arc::new(ArchivePassword::new());
+        let temp_path = PathBuf::from(r"C:\Temp\abc123\inner.zip");
+        let nested_identity = ArchiveIdentity::physical(PathBuf::from(r"C:\outer.zip"))
+            .join(std::ffi::OsStr::new("inner.zip"));
+
+        let factory = ArchiveFileSystemFactoryImpl::new(store.clone());
+        let provider = Arc::new(KeyedProvider::new(store.clone()));
+        let fs = factory.create(
+            temp_path.clone(),
+            provider,
+            Vec::new(),
+            Some(nested_identity.clone()),
+        );
+
+        let source = ScriptedSource::new(vec![Some("good")]);
+        let mut buf = Vec::new();
+        fs.open_read_with_password(Path::new("x.txt"), Some(&source))
+            .expect("読めるはず")
+            .read_to_end(&mut buf)
+            .unwrap();
+        assert_eq!(buf, b"secret");
+
+        assert_eq!(
+            store.password_for_identity(&nested_identity),
+            Some("good".to_string()),
+            "書庫の同一性へ鍵が預かられていない"
+        );
+        assert_eq!(
+            store.password_for_identity(&ArchiveIdentity::physical(temp_path)),
+            None,
+            "一時パスそのものへ鍵が固定されている"
         );
     }
 }

@@ -251,6 +251,7 @@ pub(crate) fn attach_listing_job_manager(
             Arc::new(crate::application::job_manager::NoopShortcutResolvedNotifier),
             Arc::new(crate::application::job_manager::NoopDuplicateNameResolvedNotifier),
             Arc::new(crate::application::job_manager::NoopFolderSizeNotifier),
+            state.services.archive_password.clone(),
         ),
     );
     rx
