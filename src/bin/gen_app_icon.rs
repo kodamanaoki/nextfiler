@@ -47,8 +47,25 @@ fn main() -> ExitCode {
         eprintln!("{} を作れない: {why}", parent.display());
         return ExitCode::FAILURE;
     }
-    if let Err(why) = std::fs::write(&ico_path, &ico) {
+    // 同じディレクトリの一時ファイルへ書き切ってから差し替える。`fs::write` は先に既存の
+    // `.ico` を切り詰めるので、途中の I/O エラー（ディスクフル等）で正しい既存資産が空か
+    // 部分ファイルのまま残る。失敗したら既存の `.ico` には触れない。
+    let dir = ico_path.parent().filter(|p| !p.as_os_str().is_empty());
+    let mut tmp = match tempfile::NamedTempFile::new_in(dir.unwrap_or(std::path::Path::new("."))) {
+        Ok(tmp) => tmp,
+        Err(why) => {
+            eprintln!("{} の隣に一時ファイルを作れない: {why}", ico_path.display());
+            return ExitCode::FAILURE;
+        }
+    };
+    if let Err(why) =
+        std::io::Write::write_all(&mut tmp, &ico).and_then(|()| tmp.as_file().sync_all())
+    {
         eprintln!("{} を書けない: {why}", ico_path.display());
+        return ExitCode::FAILURE;
+    }
+    if let Err(why) = tmp.persist(&ico_path) {
+        eprintln!("{} へ差し替えられない: {}", ico_path.display(), why.error);
         return ExitCode::FAILURE;
     }
 
