@@ -41,8 +41,8 @@ use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetWindowPlacement, GetWindowRect, MONITORINFOF_PRIMARY, SW_RESTORE, SW_SHOWMAXIMIZED,
-    SW_SHOWMINIMIZED, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPlacement,
+    GetWindowPlacement, GetWindowRect, MONITORINFOF_PRIMARY, SHOW_WINDOW_CMD, SW_RESTORE,
+    SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPlacement,
     SetWindowPos, ShowWindow, WINDOWPLACEMENT,
 };
 use windows::core::BOOL;
@@ -215,7 +215,18 @@ pub fn query_monitors() -> Option<Monitors> {
 /// 主モニター中央へ置き直す。比較はワークスペース座標どうしなので、ここでも座標系の変換は要らない。
 /// 大きさ（`right` / `bottom`）は比べない——最小サイズ（`WM_GETMINMAXINFO`）で広げられただけの
 /// 場合まで「画面外だった」と読んでしまうため。
-pub fn restore_saved_placement(hwnd: HWND, x: i32, y: i32, width: i32, height: i32) {
+///
+/// `show_cmd` は `SetWindowPlacement` が内部で `ShowWindow` に渡す値。通常起動は
+/// `SW_SHOWNORMAL`、トレイ格納状態で建てる `--tray` 起動（#2191）は `SW_HIDE`——`showCmd` を
+/// 通さない形が無いので、ここで隠したまま矩形だけを戻す。
+pub fn restore_saved_placement(
+    hwnd: HWND,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    show_cmd: SHOW_WINDOW_CMD,
+) {
     let requested = RECT {
         left: x,
         top: y,
@@ -224,7 +235,7 @@ pub fn restore_saved_placement(hwnd: HWND, x: i32, y: i32, width: i32, height: i
     };
     let placement = WINDOWPLACEMENT {
         length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
-        showCmd: SW_SHOWNORMAL.0 as u32,
+        showCmd: show_cmd.0 as u32,
         rcNormalPosition: requested,
         ..Default::default()
     };

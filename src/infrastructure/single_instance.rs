@@ -42,11 +42,21 @@ where
     classify_paths_with(paths, is_dir, LaunchSwitches::default())
 }
 
+/// サインイン時の自動起動が付ける起動スイッチ（#2191）。トレイアイコンが出せたなら最初の窓を
+/// 隠したまま建て、既存インスタンスがあれば何もせず終える。`Run` 値
+/// （[`startup_registration::run_command_line`]）と [`split_switches`] の**単一ソース**——
+/// 別々に書くと登録側だけ改名して起動側が「開けない場所」としてタブにする。
+///
+/// [`startup_registration::run_command_line`]: crate::infrastructure::startup_registration::run_command_line
+pub const TRAY_SWITCH: &str = "--tray";
+
 /// argv から剥がした起動スイッチ（#798）。パスではない引数はここへ集める。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct LaunchSwitches {
     /// `--new-window` / `-n`: 既存ウィンドウのタブではなく新しいウィンドウで開く。
     pub new_window: bool,
+    /// [`TRAY_SWITCH`]: トレイ格納状態で静かに起動する（#2191）。
+    pub tray: bool,
 }
 
 /// argv（実行ファイル名を除く）からスイッチを剥がし、残りを返す。
@@ -63,6 +73,7 @@ where
     for arg in args {
         match arg.to_str() {
             Some("--new-window") | Some("-n") => switches.new_window = true,
+            Some(TRAY_SWITCH) => switches.tray = true,
             _ => rest.push(arg),
         }
     }
@@ -390,10 +401,36 @@ pub fn consume_new_window_for_first_instance(
     }
 }
 
+/// 第 2 インスタンスが既存インスタンスへ転送するコマンド。`None` なら何も送らずに終える。
+///
+/// [`TRAY_SWITCH`] だけ（パス無し）の起動は転送しない（#2191）——サインイン時の自動起動が、
+/// 既に動いている（あるいは同時に立ち上がった）インスタンスの窓を前面へ引き出さない。
+/// パスを添えた起動は `--tray` が付いていても通常どおり転送する（開けと言われた場所は開く）。
+pub fn command_to_forward(command: IpcCommand, switches: LaunchSwitches) -> Option<IpcCommand> {
+    match command {
+        IpcCommand::Activate if switches.tray => None,
+        other => Some(other),
+    }
+}
+
+/// 第 1 インスタンスの最初の窓を隠したまま建てるか（#2191）。
+///
+/// `--tray` が付いていても、**トレイアイコンが実際に出ていなければ隠さない**——config の
+/// `tray = true` で決めると、サインイン直後に `Shell_NotifyIconW(NIM_ADD)` が失敗したとき
+/// 戻す手段の無い窓を作る（#1441 の「格納の可否はアイコンの実在に結ぶ」と同じ規則）。
+/// そのときは通常起動へ倒れる。
+pub fn first_window_starts_hidden(switches: LaunchSwitches, tray_icon_shown: bool) -> bool {
+    switches.tray && tray_icon_shown
+}
+
 /// 実行ファイル名を除いたコマンドライン引数を [`IpcCommand`] へ分類する（本番用）。
-pub fn command_from_args() -> IpcCommand {
+/// 剥がしたスイッチも返す——`--tray` は分類ではなく起動の形（隠すか・転送するか）を変える。
+pub fn command_from_args() -> (IpcCommand, LaunchSwitches) {
     let (switches, args) = split_switches(std::env::args_os().skip(1));
-    classify_paths_with(normalize_args(args), |p| p.is_dir(), switches)
+    (
+        classify_paths_with(normalize_args(args), |p| p.is_dir(), switches),
+        switches,
+    )
 }
 
 /// argv（実行ファイル名を除く）を、[`IpcCommand`] へ載せられるパス列へ正規化する。
@@ -472,7 +509,66 @@ mod tests {
     }
 
     fn switches_new_window() -> LaunchSwitches {
-        LaunchSwitches { new_window: true }
+        LaunchSwitches {
+            new_window: true,
+            ..LaunchSwitches::default()
+        }
+    }
+
+    fn switches_tray() -> LaunchSwitches {
+        LaunchSwitches {
+            tray: true,
+            ..LaunchSwitches::default()
+        }
+    }
+
+    /// `--tray` はパスではない（#2191）。`rest` に残ると `normalize_args` が
+    /// `C:\cwd\--tray` へ変形して「開けない場所」のタブになる（`--new-window` と同じ型）。
+    #[test]
+    fn split_switches_strips_tray() {
+        use std::ffi::OsString;
+        let (switches, rest) =
+            split_switches(vec![OsString::from("--tray"), OsString::from(r"C:")]);
+        assert_eq!(switches, switches_tray());
+        assert_eq!(rest, vec![OsString::from(r"C:")]);
+        // 両方付いていれば両方立つ。
+        let (switches, rest) = split_switches(vec![OsString::from("--tray"), OsString::from("-n")]);
+        assert!(switches.tray && switches.new_window);
+        assert!(rest.is_empty());
+        // 定数と剥がす文字列がずれていない（`Run` 値の単一ソース）。
+        assert_eq!(TRAY_SWITCH, "--tray");
+    }
+
+    /// `--tray` だけの起動は既存インスタンスへ何も送らない（前面化しない）。パスを添えた
+    /// 起動とスイッチ無しの `Activate` は従来どおり転送する。
+    #[test]
+    fn tray_only_launch_is_not_forwarded_to_existing_instance() {
+        assert_eq!(
+            command_to_forward(IpcCommand::Activate, switches_tray()),
+            None
+        );
+        assert_eq!(
+            command_to_forward(IpcCommand::Activate, LaunchSwitches::default()),
+            Some(IpcCommand::Activate)
+        );
+        let show = IpcCommand::ShowFolders(vec![PathBuf::from(r"C:")]);
+        assert_eq!(
+            command_to_forward(show.clone(), switches_tray()),
+            Some(show)
+        );
+    }
+
+    /// 隠すのは `--tray` かつ**アイコンが実際に出ている**ときだけ。出ていないのに隠すと
+    /// 戻す手段の無い窓になり、スイッチ無しで隠れれば通常起動が見えなくなる。
+    #[test]
+    fn first_window_hides_only_when_the_tray_icon_is_shown() {
+        assert!(first_window_starts_hidden(switches_tray(), true));
+        assert!(!first_window_starts_hidden(switches_tray(), false));
+        assert!(!first_window_starts_hidden(LaunchSwitches::default(), true));
+        assert!(!first_window_starts_hidden(
+            LaunchSwitches::default(),
+            false
+        ));
     }
 
     /// 未起動で `--new-window <paths>` を実行したら、既定の窓＋パスの窓の 2 枚ではなく
