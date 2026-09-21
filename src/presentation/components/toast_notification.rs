@@ -20,10 +20,10 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CS_DROPSHADOW, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA,
-    GetClientRect, GetWindowLongPtrW, GetWindowRect, IDC_ARROW, IsWindow, KillTimer, LoadCursorW,
-    RegisterClassW, SW_SHOWNA, SetTimer, SetWindowLongPtrW, ShowWindow, WM_DESTROY, WM_LBUTTONUP,
-    WM_NCCREATE, WM_PAINT, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_POPUP,
+    GetClientRect, GetWindowLongPtrW, GetWindowRect, IDC_ARROW, IsWindow, IsWindowVisible,
+    KillTimer, LoadCursorW, RegisterClassW, SW_SHOWNA, SetTimer, SetWindowLongPtrW, ShowWindow,
+    WM_DESTROY, WM_LBUTTONUP, WM_NCCREATE, WM_PAINT, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
@@ -194,6 +194,9 @@ pub struct ToastManager {
     colors: ToastColors,
     /// 現在表示中のトースト HWND 一覧（下から上へ積み上げ）
     active_toasts: Vec<HWND>,
+    /// 主窓が非表示（トレイ格納・`--tray` 隠し起動）の間に来た通知（#2200）。主窓が表示へ
+    /// 戻ったときに [`flush_pending`](Self::flush_pending) が来た順に出す。
+    pending: Vec<ToastOptions>,
     /// 出した通知の履歴（#1411）。自動消去されたトーストを後から見返すための控え。
     history: NotificationHistory,
 }
@@ -210,6 +213,7 @@ impl ToastManager {
             dpi,
             colors,
             active_toasts: Vec::new(),
+            pending: Vec::new(),
             history: NotificationHistory::new(),
         }
     }
@@ -246,12 +250,47 @@ impl ToastManager {
     }
 
     /// トーストを表示する。同時に複数表示した場合は下から上へ積み上がる。
+    ///
+    /// 主窓が非表示（トレイ格納中・`--tray` の隠し起動、#2200）なら**表示は保留**し、主窓が
+    /// 表示へ戻ったときに [`flush_pending`](Self::flush_pending) が出す。オーナーが隠れて
+    /// いても owned popup は画面に出る（実測: `IsWindowVisible=1`、画面 DC で見える）ので、
+    /// ここで見ないと隠れた主窓の矩形を基準にした位置へトーストだけが浮く。
     pub fn show(&mut self, options: ToastOptions) {
         // 履歴へ控える（#1411）。**ウィンドウの生成可否より前に**記録するのは、ここが
         // 「通知を出す」という動詞の唯一の合流点だから——`CreateWindowExW` が失敗した
         // 通知こそ利用者は一度も見ていないので、成功したものだけ残すのは逆向きになる。
+        // 保留した通知も同じ理由でここで積む（履歴ダイアログは格納中でも開ける）。
         self.history.push(options.kind, options.message.clone());
 
+        if !self.parent_is_visible() {
+            self.pending.push(options);
+            return;
+        }
+        self.present(options);
+    }
+
+    /// 主窓が非表示の間に保留した通知（#2200）を来た順に出す。主窓の `WM_SHOWWINDOW` から
+    /// `AppMessage::ToastsFlushRequested` 経由で呼ばれる。投函から処理までの間に再び隠れて
+    /// いたら出さずに持ち続ける（次の表示でまた呼ばれる）。
+    pub fn flush_pending(&mut self) {
+        if self.pending.is_empty() || !self.parent_is_visible() {
+            return;
+        }
+        for options in std::mem::take(&mut self.pending) {
+            self.present(options);
+        }
+    }
+
+    /// 主窓が画面にあるか。`IsWindowVisible` は `WS_VISIBLE` の有無なので、`--tray` 起動で
+    /// `WS_VISIBLE` を外して建てた窓も `hide_to_tray` の `SW_HIDE` も同じく偽になる。
+    fn parent_is_visible(&self) -> bool {
+        unsafe { IsWindowVisible(self.parent).as_bool() }
+    }
+
+    /// トーストの窓を建てて出す。呼ぶのは [`show`](Self::show)（主窓が表示中）と
+    /// [`flush_pending`](Self::flush_pending)（保留分）の 2 か所だけ。履歴は `show` が積み
+    /// 済みなのでここでは積まない。
+    fn present(&mut self, options: ToastOptions) {
         // 既に閉じられたウィンドウを除去
         self.active_toasts
             .retain(|&hwnd| unsafe { IsWindow(Some(hwnd)).as_bool() });
@@ -602,36 +641,62 @@ mod tests {
         source[..cut].to_string()
     }
 
-    /// `show` の本体（`pub fn show` から次の同インデントの `}` まで）。
-    fn show_body(production: &str) -> &str {
-        let at = production
-            .find("    pub fn show(&mut self, options: ToastOptions) {")
-            .expect("`show` の綴りが変わった。この 2 本の検査が空振りしている");
+    /// `signature` で始まるメソッドの本体（次の同インデントの `}` まで）。
+    fn fn_body<'a>(production: &'a str, signature: &str) -> &'a str {
+        let at = production.find(signature).unwrap_or_else(|| {
+            panic!("`{signature}` の綴りが変わった。配線の検査が空振りしている")
+        });
         let rest = &production[at..];
         let end = rest
             .find("\n    }\n")
-            .expect("`show` の終わりを見つけられない");
+            .unwrap_or_else(|| panic!("`{signature}` の終わりを見つけられない"));
         &rest[..end]
     }
 
-    /// **トーストの窓を建てるのは `show` の中だけ**（#1411）。
+    fn show_body(production: &str) -> &str {
+        fn_body(
+            production,
+            "    pub fn show(&mut self, options: ToastOptions) {",
+        )
+    }
+
+    fn flush_body(production: &str) -> &str {
+        fn_body(production, "    pub fn flush_pending(&mut self) {")
+    }
+
+    /// **トーストの窓を建てるのは `present` の中だけで、`present` を呼ぶのは `show` と
+    /// `flush_pending` だけ**（#1411 / #2200）。
     ///
-    /// 履歴（`NotificationHistory`）は `show` の 1 か所で積んでいる。その前提は
-    /// 「トーストを出す経路が `show` しかない」ことに全面的に乗っているので、別の場所が
-    /// `NextFilerToast` の窓を直に建て始めたら、その通知は**黙って履歴から漏れる**
-    /// （画面には出るので、抜けに気付く手掛かりが無い）。
+    /// 履歴（`NotificationHistory`）は `show` の 1 か所で積んでいる。その前提は「トーストを
+    /// 出す経路が `show` しかない」ことに全面的に乗っているので、別の場所が `NextFilerToast`
+    /// の窓を直に建て始めたら、その通知は**黙って履歴から漏れる**（画面には出るので、抜けに
+    /// 気付く手掛かりが無い）。`flush_pending` が `present` を呼んでよいのは、流すのが
+    /// `show` で積み済みの `pending` だけだから。
     #[test]
-    fn a_toast_window_is_created_only_inside_show() {
+    fn a_toast_window_is_created_only_inside_present() {
         let production = production();
         let total = production.matches("CreateWindowExW(").count();
         assert_eq!(
             total, 1,
-            "`CreateWindowExW` の呼び出しが {total} か所ある。トーストの窓を建てる場所が              増えたなら、履歴（#1411）もそこで積むか、`show` へ合流させること"
+            "`CreateWindowExW` の呼び出しが {total} か所ある。トーストの窓を建てる場所が \
+             増えたなら、履歴（#1411）もそこで積むか、`show` へ合流させること"
         );
         assert!(
-            show_body(&production).contains("CreateWindowExW("),
-            "唯一の `CreateWindowExW` が `show` の外にある"
+            fn_body(
+                &production,
+                "    fn present(&mut self, options: ToastOptions) {"
+            )
+            .contains("CreateWindowExW("),
+            "唯一の `CreateWindowExW` が `present` の外にある"
         );
+        let callers = production.matches("self.present(").count();
+        assert_eq!(
+            callers, 2,
+            "`present` の呼び手が {callers} か所ある（`show` と `flush_pending` の 2 か所の \
+             はず）。増やしたなら、そこへ来る通知が履歴（#1411）へ積まれているか確かめること"
+        );
+        assert!(show_body(&production).contains("self.present("));
+        assert!(flush_body(&production).contains("self.present("));
     }
 
     /// **`show` は履歴へ積む**（#1411）。
@@ -645,6 +710,155 @@ mod tests {
             show_body(&production()).contains("self.history.push("),
             "`show` が履歴へ積んでいない。通知履歴（#1411）が常に空になる"
         );
+    }
+
+    // ---- 主窓が非表示のときの保留（#2200） ----
+    //
+    // 親は画面外（-32000）に置いた `STATIC` 窓。表示へ戻す手順でも画面には何も出ない
+    // （トーストは親の左下＝やはり画面外）。`WS_EX_TOPMOST` の窓を CI の画面で光らせない。
+
+    /// 画面外の親窓。`Drop` で壊す。
+    struct OffscreenParent(HWND);
+
+    impl OffscreenParent {
+        fn hidden() -> Self {
+            use windows::Win32::UI::WindowsAndMessaging::WS_OVERLAPPEDWINDOW;
+            let hwnd = unsafe {
+                CreateWindowExW(
+                    Default::default(),
+                    w!("STATIC"),
+                    w!(""),
+                    WS_OVERLAPPEDWINDOW,
+                    -32000,
+                    -32000,
+                    400,
+                    300,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            }
+            .expect("画面外の親窓を建てられない");
+            Self(hwnd)
+        }
+
+        fn show(&self) {
+            unsafe {
+                let _ = ShowWindow(self.0, SW_SHOWNA);
+            }
+        }
+    }
+
+    impl Drop for OffscreenParent {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = DestroyWindow(self.0);
+            }
+        }
+    }
+
+    fn manager_for(parent: &OffscreenParent) -> ToastManager {
+        ToastManager::new(parent.0, 0, light())
+    }
+
+    /// 主窓が非表示なら窓を建てず保留する。履歴には積む（格納中でも履歴ダイアログは開ける）。
+    #[test]
+    fn show_holds_the_toast_while_the_parent_is_hidden() {
+        let parent = OffscreenParent::hidden();
+        let mut manager = manager_for(&parent);
+        manager.show(ToastOptions::warning("held"));
+        assert!(
+            manager.active_toasts.is_empty(),
+            "主窓が隠れているのにトーストの窓を建てた（隠れた主窓の矩形基準で画面に浮く）"
+        );
+        assert_eq!(manager.pending.len(), 1);
+        assert_eq!(
+            manager.history().newest_first().count(),
+            1,
+            "保留した通知が履歴に無い"
+        );
+    }
+
+    /// 主窓が表示へ戻ったら保留分を来た順に出す。
+    #[test]
+    fn flush_presents_held_toasts_in_order_once_the_parent_is_visible() {
+        let parent = OffscreenParent::hidden();
+        let mut manager = manager_for(&parent);
+        manager.show(ToastOptions::info("first"));
+        manager.show(ToastOptions::error("second"));
+        assert_eq!(manager.pending.len(), 2);
+
+        parent.show();
+        manager.flush_pending();
+        assert!(manager.pending.is_empty(), "流した後も保留が残っている");
+        assert_eq!(manager.active_toasts.len(), 2, "保留分の窓が建っていない");
+        // 下から上へ積むので、先に来たものが下（y が大きい）。
+        let ys: Vec<i32> = manager
+            .active_toasts
+            .iter()
+            .map(|&hwnd| {
+                let mut rect = RECT::default();
+                unsafe {
+                    let _ = GetWindowRect(hwnd, &mut rect);
+                }
+                rect.top
+            })
+            .collect();
+        assert!(ys[0] > ys[1], "保留した順に積まれていない: {ys:?}");
+        // 表示中は保留しない。
+        manager.show(ToastOptions::success("third"));
+        assert!(manager.pending.is_empty());
+        assert_eq!(manager.active_toasts.len(), 3);
+    }
+
+    /// **主窓は表示へ戻るときに保留分を流すよう投函し、その投函先が `flush_pending` を呼ぶ**
+    /// （#2200 の配線）。
+    ///
+    /// どちらかが消えても保留の単体テストは全部通る——`flush_pending` を呼ぶ者が誰も
+    /// いなくなるだけで、症状は「格納中に来た通知が復帰後も永久に出ない」。実機で格納中に
+    /// 通知を起こさないと見えないので、ここで固定する。`WM_SHOWWINDOW` の腕を見るのは、
+    /// 主窓を戻す側（`resident::bring_to_front` / `show_hidden_windows`）が複数あり、
+    /// どれで戻しても同期にこのメッセージへ合流するため（戻す側を数えて回るより 1 か所で受ける）。
+    #[test]
+    fn the_main_window_flushes_held_toasts_when_it_is_shown() {
+        let lifecycle = crate::source_of!("../windows/main_window/lifecycle.rs");
+        let arm = lifecycle
+            .find("        WM_SHOWWINDOW => {")
+            .expect("主窓に `WM_SHOWWINDOW` の腕が無い（保留したトーストを流す合図が出ない）");
+        let arm_body = &lifecycle[arm..];
+        let end = arm_body.find("\n        }\n").expect("腕の終わり");
+        let arm_body = &arm_body[..end];
+        assert!(
+            arm_body.contains("AppMessage::ToastsFlushRequested"),
+            "`WM_SHOWWINDOW` の腕が `ToastsFlushRequested` を投函していない"
+        );
+        assert!(
+            arm_body.contains("wparam.0 != 0"),
+            "隠す側（`wParam == 0`）でも投函している。害は無いが意図と違う"
+        );
+
+        let handler = crate::source_of!("../windows/main_window/app_messages.rs");
+        let arm = handler
+            .find("AppMessage::ToastsFlushRequested =>")
+            .expect("`ToastsFlushRequested` の腕が無い");
+        let arm_body = &handler[arm..];
+        let end = arm_body.find("\n            }\n").expect("腕の終わり");
+        assert!(
+            arm_body[..end].contains(".flush_pending()"),
+            "`ToastsFlushRequested` の腕が `flush_pending` を呼んでいない"
+        );
+    }
+
+    /// 投函から処理までの間に再び隠れていたら、出さずに持ち続ける。
+    #[test]
+    fn flush_keeps_holding_while_the_parent_is_still_hidden() {
+        let parent = OffscreenParent::hidden();
+        let mut manager = manager_for(&parent);
+        manager.show(ToastOptions::info("held"));
+        manager.flush_pending();
+        assert_eq!(manager.pending.len(), 1, "主窓が隠れたままなのに流した");
+        assert!(manager.active_toasts.is_empty());
     }
     use crate::presentation::theme::{AccentColors, SystemColors};
     use windows::Win32::UI::WindowsAndMessaging::GetClassInfoW;

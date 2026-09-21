@@ -674,6 +674,14 @@ pub unsafe fn handle(
                     on_resident_apply_failures(state, failures);
                 }
             }
+            AppMessage::ToastsFlushRequested => {
+                if !state_ptr.is_null() {
+                    let state = unsafe { &mut *state_ptr };
+                    if let Some(toast) = state.ui.toast_manager.as_mut() {
+                        toast.flush_pending();
+                    }
+                }
+            }
 
             // --- 単発 ---
             // ジョブ一覧（#2019）。**モードレスの窓**なので `ShowModalDialog` の系列には

@@ -23,6 +23,7 @@ pub struct ToastManager {
     dpi: u32,
     colors: ToastColors,
     active_toasts: Vec<HWND>,
+    pending: Vec<ToastOptions>,
     history: NotificationHistory,
 }
 
@@ -54,6 +55,7 @@ pub struct ToastColors {
 | `dpi` | `u32` | 現在の DPI。生成時に `GetDpiForWindow(parent)` から採り、以後は `WM_DPICHANGED` が `update_dpi` で差し替える |
 | `colors` | `ToastColors` | 現在のテーマから導出した配色。`apply_theme` で差し替える |
 | `active_toasts` | `Vec<HWND>` | 表示中のトーストウィンドウハンドル一覧 |
+| `pending` | `Vec<ToastOptions>` | 主窓が非表示の間に来た通知（#2200）。表示へ戻ったときに来た順に出す。§11 |
 | `history` | `NotificationHistory` | 出した通知の控え（#1411）。§10 |
 
 ---
@@ -119,7 +121,8 @@ pub struct ToastColors {
 | `update_dpi(dpi)` | DPI 変更時に呼び出す |
 | `apply_theme(colors)` | テーマ変更時に配色を差し替える（`LayoutController::apply_theme_all` から） |
 | `ToastColors::from_tokens(&ColorTokens)` | カラートークンからトースト配色を導出する |
-| `show(options)` | トーストを表示する |
+| `show(options)` | トーストを表示する。主窓が非表示なら表示を保留する（§11） |
+| `flush_pending()` | 保留した通知を来た順に出す。主窓の `WM_SHOWWINDOW` から `AppMessage::ToastsFlushRequested` 経由で呼ばれる（§11） |
 | `history()` | 出した通知の履歴を返す（#1411）。§10 |
 | `ToastOptions::info(msg)` | Info トーストのオプションを生成する |
 | `ToastOptions::success(msg)` | Success トーストのオプションを生成する |
@@ -196,7 +199,7 @@ pub struct ToastColors {
 
 ### 記録点が 1 つで足りる理由
 
-トーストのウィンドウを作るのは `show()` の `CreateWindowExW` だけで、ウィンドウクラス `NextFilerToast` もこのモジュールに閉じています。約 50 か所ある呼び出し元はすべて `show()` を通るため、記録もそこ 1 か所で足ります。入口の数だけ記録を散らすと、次に足された呼び出し元が黙って履歴から漏れます。
+トーストのウィンドウを作るのは private の `present()` の `CreateWindowExW` だけで、ウィンドウクラス `NextFilerToast` もこのモジュールに閉じています。`present()` を呼ぶのは `show()`（主窓が表示中）と `flush_pending()`（§11 の保留分。すべて `show()` が履歴へ積んだうえで `pending` に置いたもの）の 2 か所だけ、約 80 か所ある呼び出し元はすべて `show()` を通るため、記録は `show()` 1 か所で足ります。入口の数だけ記録を散らすと、次に足された呼び出し元が黙って履歴から漏れます。テスト `a_toast_window_is_created_only_inside_present` がこの形を固定しています。
 
 記録は **ウィンドウの生成可否より前** に行います。`CreateWindowExW` が失敗した通知こそ利用者は一度も見ていないので、成功したものだけ残すのは逆向きです。
 
@@ -232,3 +235,19 @@ pub struct ToastColors {
 ### 時刻の書式
 
 `%Y/%m/%d %H:%M:%S`。アプリ全体の日時表示（更新日時の列・プロパティ・プレビュー）は `%Y/%m/%d %H:%M` で揃えてありますが、ここだけ **秒まで** 出します。同じ 1 分の中に複数のトーストが出るのは普通で、分までだと同時刻の行が並んで前後関係が読めなくなるためです。
+
+---
+
+## 11. 主窓が非表示のときの保留（#2200）
+
+トレイ格納中（#1441 の `hide_to_tray`）と `--tray` の隠し起動（#2191）では主窓が画面にありません。その間に `show()` を呼ぶと、オーナーが隠れていても owned popup は画面に出る（実測: `IsWindowVisible=1`、画面 DC の `GetPixel` で見える。`start_hidden` で `WS_VISIBLE` を外して建てた場合も、表示後に `SW_HIDE` した場合も同じ）ため、隠れた主窓の `GetWindowRect` を基準にした位置——利用者から見れば何も無い場所——にトーストだけが浮いていました。起動時に積まれる `ResidentApplyFailed` / `ConfigLoadFailed` / `UpdateAvailable` がその典型ですが、格納中に完了した背景ジョブの通知も同じです。
+
+| 事項 | 決め |
+| --- | --- |
+| 判定 | `show()` が `IsWindowVisible(parent)` を見る。偽なら窓を建てず `pending` へ積んで返す（履歴 §10 には積む——格納中でも履歴ダイアログは開ける） |
+| 復帰 | 主窓の `WM_SHOWWINDOW(wParam != 0)` が `AppMessage::ToastsFlushRequested` を**投函**し、その腕が `flush_pending()` を呼ぶ。`flush_pending()` は可視を再確認してから `pending` を来た順に `present()` する（投函から処理までの間に再び隠れていたら持ち続ける） |
+| 合流点 | 主窓を戻す側は `resident::bring_to_front` / `show_hidden_windows` の 2 か所だが、`ShowWindow` / `SetWindowPlacement` / `SWP_SHOWWINDOW` のどれで戻しても `WM_SHOWWINDOW` へ同期に合流するので受け口は 1 つ（`placement::center_window_on_primary` の `SW_RESTORE` は最大化／最小化中だけで、隠れた窓——`showCmd == SW_HIDE`——では通らない） |
+| 投函にする理由 | (1) `WM_SHOWWINDOW` は `ShowWindow` の中で同期に届き、その `ShowWindow` を呼ぶ `bring_to_front` の呼び手（IPC の腕）は `&mut WindowState` を握っている。腕の中で `state_ptr` から借り直すと借用が重なる（#1940 の族）。(2) このメッセージは表示される**直前**に届くので、その場で `IsWindowVisible` を見ても偽のまま——投函して 1 段外へ出すことで `flush_pending()` の可視再確認が真になる |
+| 上限 | 設けない。表示中の積み上げは 3 秒で自然消滅するが、保留は復帰まで 1 件も減らないので性質は同じでない——N 件溜まれば復帰時に N 枚が同時に縦積みで出て同時に消える（`next_position` は窓の上端を越えても止まらない）。現状のトースト発生源は利用者起点（ジョブ完了・起動時の 3 種）で件数が小さく、履歴（50 件）で後から辿れるため、上限は足していない。格納中に多数の通知が積まれる使い方が出てきたら、そのときに上限か要約を決める |
+| 対象外 | 表示中に出したトーストは主窓を `SW_HIDE` しても連鎖で隠れない（実測）が、数秒で自然消滅するので手当てしない |
+
