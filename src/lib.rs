@@ -1,3 +1,5 @@
+/// アプリアイコン `.ico` の生成と読み取り（#2193）。本体は使わない。
+pub mod app_icon;
 pub mod application;
 pub mod domain;
 pub mod infrastructure;

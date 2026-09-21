@@ -13,17 +13,19 @@ use std::sync::atomic::{AtomicIsize, Ordering};
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::HiDpi::GetSystemMetricsForDpi;
 use windows::Win32::UI::Shell::{
-    NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_SETVERSION, NIN_SELECT,
-    NOTIFYICON_VERSION_4, NOTIFYICONDATAW, Shell_NotifyIconW,
+    NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION,
+    NIN_SELECT, NOTIFYICON_VERSION_4, NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CREATESTRUCTW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
-    DestroyWindow, GWLP_USERDATA, GetWindowLongPtrW, HMENU, IDI_APPLICATION, LoadIconW, MF_POPUP,
-    MF_SEPARATOR, MF_STRING, PostMessageW, RegisterClassW, RegisterWindowMessageW,
-    SetForegroundWindow, SetWindowLongPtrW, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-    TrackPopupMenuEx, WM_APP, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_HOTKEY, WM_NCCREATE,
-    WM_NULL, WNDCLASSW, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
+    DestroyWindow, GWLP_USERDATA, GetWindowLongPtrW, HICON, HMENU, IDI_APPLICATION, LoadIconW,
+    MF_POPUP, MF_SEPARATOR, MF_STRING, PostMessageW, RegisterClassW, RegisterWindowMessageW,
+    SM_CXSMICON, SetForegroundWindow, SetWindowLongPtrW, TPM_NONOTIFY, TPM_RETURNCMD,
+    TPM_RIGHTBUTTON, TrackPopupMenuEx, WM_APP, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY,
+    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_HOTKEY, WM_NCCREATE, WM_NULL, WNDCLASSW, WS_EX_TOOLWINDOW,
+    WS_OVERLAPPED,
 };
 use windows::core::{PCWSTR, w};
 
@@ -170,9 +172,10 @@ fn add_icon_to_shell(hwnd: HWND) -> bool {
     let mut data = notify_data(hwnd);
     data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
     data.uCallbackMessage = WM_TRAY_CALLBACK;
-    // exe にアイコンリソースが無い（`resources.rc` は SVG だけ）ので、主窓・タスクバーと
-    // 同じ既定のアプリケーションアイコンを使う。
-    data.hIcon = unsafe { LoadIconW(None, IDI_APPLICATION) }.unwrap_or_default();
+    // 通知領域の小アイコンの大きさは主モニターの DPI で引く（#2193）。`GetSystemMetrics` は
+    // システム DPI で、サインイン後に主モニターの拡大率を変えるとずれる。変えた後の
+    // 差し替えは `wnd_proc` の `refresh_tray_icon`。
+    data.hIcon = tray_icon();
     for (dst, src) in data
         .szTip
         .iter_mut()
@@ -195,6 +198,59 @@ fn add_icon_to_shell(hwnd: HWND) -> bool {
         }
     }
     true
+}
+
+/// 通知領域がある主モニターの実効 DPI。
+///
+/// ホスト窓は一度も表示しないので、`GetDpiForWindow(host)` は `WM_DPICHANGED` を受け取って
+/// いないと古い値を返しうる。窓の状態に依らずモニターから直接引く。取れなければ 96。
+fn primary_monitor_dpi() -> u32 {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint};
+    use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+
+    let (mut x, mut y) = (0u32, 0u32);
+    unsafe {
+        let monitor = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut x, &mut y).is_err() || x == 0 {
+            return 96;
+        }
+    }
+    x
+}
+
+/// トレイに出す `HICON`。アプリアイコン（#2193）を主モニターの DPI での通知領域の小アイコン
+/// （`SM_CXSMICON`）の大きさで引き、引けなければ従来の OS 既定アプリケーションアイコンへ倒す。
+///
+/// シェルは `NIM_ADD` / `NIM_MODIFY` で複製するので、ここで返す共有ハンドルの寿命は
+/// 気にしなくてよい（`DestroyIcon` もしない）。
+fn tray_icon() -> HICON {
+    let size = unsafe { GetSystemMetricsForDpi(SM_CXSMICON, primary_monitor_dpi()) };
+    crate::presentation::icon_helper::app_icon(size)
+        .unwrap_or_else(|| unsafe { LoadIconW(None, IDI_APPLICATION) }.unwrap_or_default())
+}
+
+/// 主モニター（＝通知領域）の DPI が変わったかもしれない。出ているアイコンを今の大きさで
+/// 出し直す（同じ大きさなら同じ絵を `NIM_MODIFY` するだけで害は無い）。
+///
+/// シェルは登録時の複製を拡縮して出すので、放置すると 144→96 DPI で 24px を 16px へ
+/// 縮めたぼけた絵になる。引き金は 2 つ: 表示中の窓と同じ `WM_DPICHANGED` と、表示の有無に
+/// 依らず全トップレベル窓へブロードキャストされる `WM_DISPLAYCHANGE`。一度も表示しない
+/// ホスト窓に `WM_DPICHANGED` が配達される保証を Win32 の文書から取れなかったので、
+/// 後者にも載せて片方が来れば足りる形にしてある。
+fn refresh_tray_icon(hwnd: HWND, trigger: &str) {
+    let Some(state) = (unsafe { state_of(hwnd) }) else {
+        return;
+    };
+    if !state.tray_added {
+        return;
+    }
+    let mut data = notify_data(hwnd);
+    data.uFlags = NIF_ICON;
+    data.hIcon = tray_icon();
+    if !unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) }.as_bool() {
+        log::warn!("Shell_NotifyIconW(NIM_MODIFY) after {trigger} failed");
+    }
 }
 
 /// トレイアイコンを消す。出ていなければ何もしない。
@@ -292,6 +348,14 @@ unsafe extern "system" fn wnd_proc(
                 // 前面なら格納、そうでなければ前面化（往復、#2192）。ログは `on_hotkey` が出す。
                 super::on_hotkey();
                 LRESULT(0)
+            }
+            WM_DPICHANGED => {
+                refresh_tray_icon(hwnd, "WM_DPICHANGED");
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            WM_DISPLAYCHANGE => {
+                refresh_tray_icon(hwnd, "WM_DISPLAYCHANGE");
+                DefWindowProcW(hwnd, msg, wparam, lparam)
             }
             WM_TRAY_CALLBACK => {
                 // NOTIFYICON_VERSION_4: lParam 下位語 = イベント、wParam = カーソル座標。

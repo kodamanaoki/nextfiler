@@ -202,6 +202,15 @@ pub unsafe extern "system" fn dialog_wnd_proc<T: DialogHandler>(
         dialog_theme::release(window);
     }
 
+    // タイトルバーのアプリアイコンを移動先モニターの DPI の大きさへ付け直す（#2193）。
+    // 生成時（`register_and_create_window`）の 1 回だけだと、150% → 100% のモニターへ
+    // 移したダイアログは 24px を 16px に縮めたぼけた絵のまま残る。状態の借用に依らない
+    // ので、`on_dpi_changed` へ渡す前にここで済ませる。
+    if message == WM_DPICHANGED {
+        let new_dpi = (wparam.0 & 0xFFFF) as u32;
+        unsafe { crate::presentation::icon_helper::apply_app_icon(window, new_dpi) };
+    }
+
     let state_ptr =
         unsafe { GetWindowLongPtrW(window, GWLP_USERDATA) } as *const std::cell::RefCell<T>;
     if !state_ptr.is_null()

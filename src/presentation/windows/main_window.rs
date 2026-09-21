@@ -18,9 +18,9 @@ use std::sync::Arc;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::Controls::DRAWITEMSTRUCT;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, GWLP_USERDATA, GetWindowLongPtrW, RegisterClassW, SW_HIDE, SW_SHOWNORMAL,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLIPBOARDUPDATE, WM_COMMAND, WM_DRAWITEM, WM_NOTIFY,
-    WM_TIMER, WS_CLIPCHILDREN, WS_MAXIMIZE, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    CreateWindowExW, GWLP_USERDATA, GetWindowLongPtrW, SW_HIDE, SW_SHOWNORMAL, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WM_CLIPBOARDUPDATE, WM_COMMAND, WM_DRAWITEM, WM_NOTIFY, WM_TIMER,
+    WS_CLIPCHILDREN, WS_MAXIMIZE, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 use windows::core::{PCWSTR, w};
 
@@ -114,7 +114,11 @@ impl MainWindow {
             let class_name = w!("NextFilerMainWindow");
 
             CLASS_ONCE.call_once(|| {
-                let wnd_class = windows::Win32::UI::WindowsAndMessaging::WNDCLASSW {
+                use windows::Win32::UI::WindowsAndMessaging::{
+                    GetSystemMetrics, RegisterClassExW, SM_CXICON, SM_CXSMICON, WNDCLASSEXW,
+                };
+                let wnd_class = WNDCLASSEXW {
+                    cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
                     lpfnWndProc: Some(Self::wnd_proc),
                     hInstance: instance.into(),
                     lpszClassName: class_name,
@@ -126,10 +130,21 @@ impl MainWindow {
                         log::warn!("LoadCursorW(IDC_ARROW) failed: {e:?}");
                         Default::default()
                     }),
+                    // アプリアイコン（#2193）。`hIcon` はタスクバー・Alt+Tab、`hIconSm` は
+                    // タイトルバー。ここはシステム DPI の大きさで、窓ごとのモニター DPI に
+                    // 合わせた付け直しは生成直後と `WM_DPICHANGED` の `apply_app_icon`。
+                    // 引けなければ NULL のまま＝OS 既定のアプリケーションアイコン。
+                    // `WNDCLASSW` には `hIconSm` が無いので `Ex` で登録する。
+                    hIcon: crate::presentation::icon_helper::app_icon(GetSystemMetrics(SM_CXICON))
+                        .unwrap_or_default(),
+                    hIconSm: crate::presentation::icon_helper::app_icon(GetSystemMetrics(
+                        SM_CXSMICON,
+                    ))
+                    .unwrap_or_default(),
                     ..Default::default()
                 };
-                if RegisterClassW(&wnd_class) == 0 {
-                    log::error!("RegisterClassW(NextFilerMainWindow) failed");
+                if RegisterClassExW(&wnd_class) == 0 {
+                    log::error!("RegisterClassExW(NextFilerMainWindow) failed");
                 }
             });
 
@@ -224,6 +239,10 @@ impl MainWindow {
                 let state = &mut *state_ptr;
                 let dpi = windows::Win32::UI::HiDpi::GetDpiForWindow(handle);
                 if dpi > 0 {
+                    // タイトルバー・タスクバーのアイコンをこの窓のモニター DPI の大きさに
+                    // （#2193）。クラスのアイコンはシステム DPI なので、別 DPI のモニターに
+                    // 復元された窓ではここで付け直さないとぼける。
+                    crate::presentation::icon_helper::apply_app_icon(handle, dpi);
                     state.ui.theme_state.update_dpi(dpi);
                     state.ui.theme_state.h_font =
                         Some(state.ui.theme_state.theme.create_font().unwrap_or_default());

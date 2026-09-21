@@ -33,6 +33,7 @@ NextFiler の設計・実装・開発手順に関する資料の索引です。
 | [キーバインド実装ガイド](development/keybindings_guide.md) | 束縛テーブルとキー追加手順         |
 | [インクリメンタルサーチ](specs/operations/incremental_search.md) | 前方一致ジャンプ・migemo の仕様 |
 | [migemo 辞書の入手](development/migemo_dictionary.md)     | 辞書を同梱しない理由と選び方       |
+| [アプリアイコン](development/app_icon.md)                 | 原本 SVG からの .ico 生成と埋め込み・各窓が引く経路 |
 | [登録フォルダー](specs/operations/registered_folders.md)  | ブックマークの登録・呼び出し       |
 | [設定・構成](specs/operations/configuration.md)           | Config構造・永続化・設定ダイアログ |
 | [設定のマイグレーション](development/config_migration.md) | 設定スキーマ変更時の移行           |

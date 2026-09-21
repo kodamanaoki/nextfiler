@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <!--
+    NextFiler のアプリアイコン（#2193）。`assets/icons/nextfiler.ico` の唯一の原本。
+    直したら生成器 `gen_app_icon`（cargo run の bin）で .ico を作り直す。手順は
+    docs/dev/development/app_icon.md。XML コメントには連続ハイフンを書けないので、
+    コマンド行はそちらにある。
+
+    青（Windows のアクセント系 #0F6CBD）の角丸正方形に白いフォルダー、その上に青い「N」。
+    N は線描きでなく「縦棒 2 本＋平行四辺形」の塗りで組み、3 本の上端（y=88）と下端（y=204）を
+    同じ高さに揃えてある。線描きだと miter の角が左上・右下だけ突き出て高さが揃わない。
+    上下の余白はどちらもフォルダーの縁から 4。
+  -->
+  <rect x="8" y="8" width="240" height="240" rx="52" fill="#0F6CBD"/>
+  <path d="M32 64h72l20 20h100v124H32z" fill="#FFFFFF" fill-opacity="0.92"/>
+  <path d="M32 100h192v108H32z" fill="#FFFFFF"/>
+  <path d="M72 88h32v116H72zM152 88h32v116h-32zM72 88h36l76 116h-36z" fill="#0F6CBD"/>
+</svg>

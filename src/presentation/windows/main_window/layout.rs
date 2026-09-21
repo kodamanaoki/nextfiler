@@ -166,6 +166,10 @@ pub unsafe fn handle(
             // 1. Update state
             state.ui.theme_state.update_dpi(dpi);
 
+            // 1b. タイトルバー・タスクバーのアイコンを新しい DPI の大きさで付け直す（#2193）。
+            // 付け直さないと 144→96 DPI で 24px を 16px へ縮めた（逆なら拡大した）絵になる。
+            unsafe { crate::presentation::icon_helper::apply_app_icon(hwnd, dpi) };
+
             // 2. Re-create fonts
             if let Some(h_font) = state.ui.theme_state.h_font {
                 unsafe {

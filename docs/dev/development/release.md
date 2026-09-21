@@ -104,6 +104,7 @@ git push origin v0.2.0
 windows-latest ランナーで cargo build --release 実行
     ↓
 target/release/nextfiler.exe と gen_third_party_licenses.exe を生成
+（gen_app_icon.exe も作られるが、開発時に .ico を作り直す道具で配布物には入らない）
     ↓
 packaging/package_release.ps1
   ├ packaging/contents.txt のとおりに詰める

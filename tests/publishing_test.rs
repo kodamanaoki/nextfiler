@@ -93,9 +93,6 @@ const FORBIDDEN: &[Forbidden] = &[
     },
 ];
 
-/// テキストとして読めないファイルが置かれてよい唯一の場所（`tests/product_name_test.rs` と同じ）。
-const BINARY_ROOT: &str = "tests/fixtures/";
-
 fn joined(parts: &[&str]) -> String {
     parts.concat().to_ascii_lowercase()
 }
@@ -184,12 +181,13 @@ fn no_personal_identifiers_remain_in_the_tree() {
     );
     let stray: Vec<&String> = skipped
         .iter()
-        .filter(|rel| !rel.starts_with(BINARY_ROOT))
+        .filter(|rel| !common::is_allowed_binary(rel))
         .collect();
     assert!(
         stray.is_empty(),
-        "テキストとして読めないファイルが {BINARY_ROOT} の外にある。\
-         走査しなくてよいものか確かめること:\n{stray:#?}"
+        "テキストとして読めないファイルが {:?} の外にある。\
+         走査しなくてよいものか確かめること:\n{stray:#?}",
+        common::BINARY_PLACES
     );
 
     let mut hit_slot = 0usize;

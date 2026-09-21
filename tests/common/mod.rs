@@ -141,6 +141,28 @@ pub fn line_of(src: &str, byte: usize) -> usize {
     src[..byte.min(src.len())].matches('\n').count() + 1
 }
 
+/// テキストとして読めないファイルが置かれてよい場所（ディレクトリは末尾 `/`、単体は
+/// リポジトリ相対パス）。全ファイル走査の検査（`tests/product_name_test.rs` /
+/// `tests/publishing_test.rs`）が共有する。
+///
+/// - `tests/fixtures/` — 書庫の展開を検証するためのデータ（`.zip` / `.7z` / `.iso` など）。
+/// - `assets/icons/nextfiler.ico` — アプリアイコン（#2193）。`gen_app_icon` が SVG から作る
+///   生成物で、綴りや識別子を持ちうる原本は `nextfiler.svg` のほう（そちらは走査に入る）。
+///
+/// ここ以外に現れたら、それが本当に走査しなくてよいものか人が決める必要がある。
+pub const BINARY_PLACES: &[&str] = &["tests/fixtures/", "assets/icons/nextfiler.ico"];
+
+/// `rel`（[`rel`] の形）が [`BINARY_PLACES`] のどれかに当たるか。
+pub fn is_allowed_binary(rel: &str) -> bool {
+    BINARY_PLACES.iter().any(|place| {
+        if place.ends_with('/') {
+            rel.starts_with(place)
+        } else {
+            rel == *place
+        }
+    })
+}
+
 // ---------------------------------------------------------------------------
 // 字句解析
 // ---------------------------------------------------------------------------
