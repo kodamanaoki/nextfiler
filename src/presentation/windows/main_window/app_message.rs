@@ -318,12 +318,15 @@ pub enum AppMessage {
     /// 失敗は `on_settings_changed` が同じ関数でトーストにするので、この変種は起動時専用。
     ResidentApplyFailed(Vec<crate::presentation::windows::resident::ApplyFailure>),
 
-    /// 主窓が表示へ戻った（#2200）。`ToastManager` が非表示の間に保留した通知を出す合図。
+    /// 主窓が画面へ戻った（#2200 / #2206）。`ToastManager` が画面に無い間に保留した通知を
+    /// 出す合図。
     ///
-    /// 主窓の `WM_SHOWWINDOW(wParam != 0)` から**投函**する。`WM_SHOWWINDOW` は `ShowWindow`
-    /// の中で同期に届き、その `ShowWindow` を呼ぶ `resident::bring_to_front` の呼び手
-    /// （IPC の 4 腕）は `&mut WindowState` を握っているので、そこで `state_ptr` から借り直す
-    /// と借用が重なる（#1940 の族）。投函して 1 段外へ出す。
+    /// 主窓の `WM_SHOWWINDOW(wParam != 0)`（非表示からの復帰）と
+    /// `WM_SIZE(SIZE_RESTORED | SIZE_MAXIMIZED)`（最小化からの復帰。`WS_VISIBLE` が変わらない
+    /// ので `WM_SHOWWINDOW` は来ない）の 2 か所から**投函**する。どちらも `ShowWindow` の中で
+    /// 同期に届き、その `ShowWindow` を呼ぶ `resident::bring_to_front` の呼び手（IPC の 4 腕）は
+    /// `&mut WindowState` を握っているので、そこで `state_ptr` から借り直すと借用が重なる
+    /// （#1940 の族）。投函して 1 段外へ出す。受ける腕は 1 つ。
     ToastsFlushRequested,
 
     /// ジョブ一覧（#2019）を開く。

@@ -20,10 +20,10 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CS_DROPSHADOW, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA,
-    GetClientRect, GetWindowLongPtrW, GetWindowRect, IDC_ARROW, IsWindow, IsWindowVisible,
-    KillTimer, LoadCursorW, RegisterClassW, SW_SHOWNA, SetTimer, SetWindowLongPtrW, ShowWindow,
-    WM_DESTROY, WM_LBUTTONUP, WM_NCCREATE, WM_PAINT, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    GetClientRect, GetWindowLongPtrW, GetWindowRect, IDC_ARROW, IsIconic, IsWindow,
+    IsWindowVisible, KillTimer, LoadCursorW, RegisterClassW, SW_SHOWNA, SetTimer,
+    SetWindowLongPtrW, ShowWindow, WM_DESTROY, WM_LBUTTONUP, WM_NCCREATE, WM_PAINT, WM_TIMER,
+    WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
@@ -194,8 +194,9 @@ pub struct ToastManager {
     colors: ToastColors,
     /// 現在表示中のトースト HWND 一覧（下から上へ積み上げ）
     active_toasts: Vec<HWND>,
-    /// 主窓が非表示（トレイ格納・`--tray` 隠し起動）の間に来た通知（#2200）。主窓が表示へ
-    /// 戻ったときに [`flush_pending`](Self::flush_pending) が来た順に出す。
+    /// 主窓が画面に無い間に来た通知。非表示（トレイ格納・`--tray` 隠し起動、#2200）と
+    /// 最小化（#2206）の両方。主窓が画面へ戻ったときに [`flush_pending`](Self::flush_pending)
+    /// が来た順に出す。
     pending: Vec<ToastOptions>,
     /// 出した通知の履歴（#1411）。自動消去されたトーストを後から見返すための控え。
     history: NotificationHistory,
@@ -251,10 +252,12 @@ impl ToastManager {
 
     /// トーストを表示する。同時に複数表示した場合は下から上へ積み上がる。
     ///
-    /// 主窓が非表示（トレイ格納中・`--tray` の隠し起動、#2200）なら**表示は保留**し、主窓が
-    /// 表示へ戻ったときに [`flush_pending`](Self::flush_pending) が出す。オーナーが隠れて
-    /// いても owned popup は画面に出る（実測: `IsWindowVisible=1`、画面 DC で見える）ので、
-    /// ここで見ないと隠れた主窓の矩形を基準にした位置へトーストだけが浮く。
+    /// 主窓が画面に無い——非表示（トレイ格納中・`--tray` の隠し起動、#2200）か最小化中
+    /// （#2206）——なら**表示は保留**し、主窓が画面へ戻ったときに
+    /// [`flush_pending`](Self::flush_pending) が出す。オーナーが隠れていても最小化されていても
+    /// owned popup は画面に出る（実測: `IsWindowVisible=1`、非表示なら画面 DC で見え、最小化なら
+    /// `GetWindowRect` が `(-32000,-32000)` 基準の画面外に建つ）ので、ここで見ないと利用者から
+    /// 見て何も無い場所へトーストだけが浮く。
     pub fn show(&mut self, options: ToastOptions) {
         // 履歴へ控える（#1411）。**ウィンドウの生成可否より前に**記録するのは、ここが
         // 「通知を出す」という動詞の唯一の合流点だから——`CreateWindowExW` が失敗した
@@ -262,18 +265,21 @@ impl ToastManager {
         // 保留した通知も同じ理由でここで積む（履歴ダイアログは格納中でも開ける）。
         self.history.push(options.kind, options.message.clone());
 
-        if !self.parent_is_visible() {
+        if !self.parent_is_on_screen() {
             self.pending.push(options);
             return;
         }
         self.present(options);
     }
 
-    /// 主窓が非表示の間に保留した通知（#2200）を来た順に出す。主窓の `WM_SHOWWINDOW` から
-    /// `AppMessage::ToastsFlushRequested` 経由で呼ばれる。投函から処理までの間に再び隠れて
-    /// いたら出さずに持ち続ける（次の表示でまた呼ばれる）。
+    /// 主窓が画面に無い間に保留した通知（#2200 / #2206）を来た順に出す。主窓の
+    /// `WM_SHOWWINDOW`（非表示からの復帰）と `WM_SIZE(SIZE_RESTORED|SIZE_MAXIMIZED)`
+    /// （最小化からの復帰）から `AppMessage::ToastsFlushRequested` 経由で呼ばれる。投函から
+    /// 処理までの間に再び画面から消えていたら出さずに持ち続ける（次の合図でまた呼ばれる）。
+    /// 最小化中に `WM_CLOSE` でトレイへ格納した窓（非表示かつ最小化）は `SW_SHOW` の
+    /// `WM_SHOWWINDOW` ではまだ最小化のままなので持ち続け、続く `SW_RESTORE` の `WM_SIZE` で流れる。
     pub fn flush_pending(&mut self) {
-        if self.pending.is_empty() || !self.parent_is_visible() {
+        if self.pending.is_empty() || !self.parent_is_on_screen() {
             return;
         }
         for options in std::mem::take(&mut self.pending) {
@@ -281,10 +287,18 @@ impl ToastManager {
         }
     }
 
+    /// 保留中の通知があるか。主窓の `WM_SIZE` はドラッグリサイズ中にも毎フレーム届くので、
+    /// 復帰の腕はこれを見てから `ToastsFlushRequested` を投函する（#2206）。
+    pub fn has_pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
     /// 主窓が画面にあるか。`IsWindowVisible` は `WS_VISIBLE` の有無なので、`--tray` 起動で
-    /// `WS_VISIBLE` を外して建てた窓も `hide_to_tray` の `SW_HIDE` も同じく偽になる。
-    fn parent_is_visible(&self) -> bool {
-        unsafe { IsWindowVisible(self.parent).as_bool() }
+    /// `WS_VISIBLE` を外して建てた窓も `hide_to_tray` の `SW_HIDE` も同じく偽になる。最小化
+    /// （#2206）は `WS_VISIBLE` を保ったまま `(-32000,-32000)` へ移るだけなので `IsIconic` で
+    /// 別に見る——トレイ格納が無効なら `SC_MINIMIZE` は `DefWindowProc` へ落ちて普通に最小化する。
+    fn parent_is_on_screen(&self) -> bool {
+        unsafe { IsWindowVisible(self.parent).as_bool() && !IsIconic(self.parent).as_bool() }
     }
 
     /// トーストの窓を建てて出す。呼ぶのは [`show`](Self::show)（主窓が表示中）と
@@ -748,6 +762,33 @@ mod tests {
                 let _ = ShowWindow(self.0, SW_SHOWNA);
             }
         }
+
+        /// 表示したうえで最小化する（トレイ格納が無効なときの `SC_MINIMIZE` と同じ結果。
+        /// `WS_VISIBLE` は残り、矩形は `(-32000,-32000)` 基準になる）。
+        fn minimized() -> Self {
+            use windows::Win32::UI::WindowsAndMessaging::SW_MINIMIZE;
+            let parent = Self::hidden();
+            parent.show();
+            unsafe {
+                let _ = ShowWindow(parent.0, SW_MINIMIZE);
+            }
+            parent
+        }
+
+        fn restore(&self) {
+            use windows::Win32::UI::WindowsAndMessaging::SW_RESTORE;
+            unsafe {
+                let _ = ShowWindow(self.0, SW_RESTORE);
+            }
+        }
+
+        fn rect(&self) -> RECT {
+            let mut rect = RECT::default();
+            unsafe {
+                let _ = GetWindowRect(self.0, &mut rect);
+            }
+            rect
+        }
     }
 
     impl Drop for OffscreenParent {
@@ -859,6 +900,103 @@ mod tests {
         manager.flush_pending();
         assert_eq!(manager.pending.len(), 1, "主窓が隠れたままなのに流した");
         assert!(manager.active_toasts.is_empty());
+    }
+
+    // ---- 主窓が最小化中の保留（#2206） ----
+    //
+    // トレイ格納が無効なら `SC_MINIMIZE` は普通に最小化する。最小化中の窓は `WS_VISIBLE` を
+    // 保ったまま `(-32000,-32000)` へ移るので `IsWindowVisible` だけでは保留に入らず、その間に
+    // 建てた owned popup は可視のまま画面外に出る（実測）。
+
+    /// 主窓が最小化中なら窓を建てず保留する。
+    #[test]
+    fn show_holds_the_toast_while_the_parent_is_minimized() {
+        let parent = OffscreenParent::minimized();
+        assert!(
+            unsafe { IsIconic(parent.0).as_bool() },
+            "前提: 親が最小化されていない"
+        );
+        assert!(
+            unsafe { IsWindowVisible(parent.0).as_bool() },
+            "前提: 最小化中は `WS_VISIBLE` が残るはず（残らないなら #2200 の判定で拾えている）"
+        );
+        let mut manager = manager_for(&parent);
+        manager.show(ToastOptions::warning("held"));
+        assert!(
+            manager.active_toasts.is_empty(),
+            "主窓が最小化中なのにトーストの窓を建てた（`(-32000,-32000)` 基準で画面外に出る）"
+        );
+        assert_eq!(manager.pending.len(), 1);
+        assert!(manager.has_pending());
+        assert_eq!(
+            manager.history().newest_first().count(),
+            1,
+            "保留した通知が履歴に無い"
+        );
+    }
+
+    /// 最小化中は流さず持ち続け、復元されたら復元後の矩形を基準に出す。
+    #[test]
+    fn flush_presents_held_toasts_once_the_parent_is_restored() {
+        let parent = OffscreenParent::minimized();
+        let mut manager = manager_for(&parent);
+        manager.show(ToastOptions::info("held"));
+        manager.flush_pending();
+        assert_eq!(
+            manager.pending.len(),
+            1,
+            "主窓が最小化されたままなのに流した"
+        );
+        assert!(manager.active_toasts.is_empty());
+
+        parent.restore();
+        assert!(!unsafe { IsIconic(parent.0).as_bool() });
+        manager.flush_pending();
+        assert!(manager.pending.is_empty(), "復元後も保留が残っている");
+        assert_eq!(manager.active_toasts.len(), 1, "保留分の窓が建っていない");
+        assert!(!manager.has_pending());
+        // 復元後の矩形（400×300）の内側。最小化中の矩形（幅 237×高さ 39 程度）を基準に
+        // 建てると、下端が親の下端より 250px ほど上に来る。
+        let parent_rect = parent.rect();
+        let mut toast = RECT::default();
+        unsafe {
+            let _ = GetWindowRect(manager.active_toasts[0], &mut toast);
+        }
+        assert!(
+            toast.left >= parent_rect.left
+                && toast.top >= parent_rect.top
+                && toast.bottom <= parent_rect.bottom,
+            "トーストが復元後の主窓の内側に無い: toast={toast:?} parent={parent_rect:?}"
+        );
+    }
+
+    /// **主窓は最小化から復元されるときも保留分を流すよう投函する**（#2206 の配線）。
+    ///
+    /// 最小化からの復元は `WS_VISIBLE` が変わらないので `WM_SHOWWINDOW` は届かない。届くのは
+    /// `WM_SIZE(SIZE_RESTORED)`（最大化中から最小化していたなら `SIZE_MAXIMIZED`）で、
+    /// タスクバー（`SC_RESTORE`）・`ShowWindow(SW_RESTORE)`（`resident::bring_to_front`）・
+    /// `SetWindowPlacement` のどれで戻してもここへ合流する（実測）。`WM_SYSCOMMAND(SC_RESTORE)`
+    /// は前者にしか届かないので、そちらで受けると IPC 経由の復帰を取りこぼす。
+    /// `WM_SIZE` はドラッグリサイズ中にも毎フレーム届くので、`has_pending` で門を置く。
+    #[test]
+    fn the_main_window_flushes_held_toasts_when_it_is_restored_from_minimized() {
+        let layout = crate::source_of!("../windows/main_window/layout.rs");
+        let arm = layout.find("        WM_SIZE => {").expect(
+            "主窓に `WM_SIZE` の腕が無い（最小化から復元したときに保留分を流す合図が出ない）",
+        );
+        let arm_body = &layout[arm..];
+        let end = arm_body.find("\n        }\n").expect("腕の終わり");
+        let arm_body = &arm_body[..end];
+        assert!(
+            arm_body.contains("AppMessage::ToastsFlushRequested"),
+            "`WM_SIZE` の腕が `ToastsFlushRequested` を投函していない"
+        );
+        for needle in ["SIZE_RESTORED", "SIZE_MAXIMIZED", "has_pending()"] {
+            assert!(
+                arm_body.contains(needle),
+                "`WM_SIZE` の腕の投函条件に `{needle}` が無い"
+            );
+        }
     }
     use crate::presentation::theme::{AccentColors, SystemColors};
     use windows::Win32::UI::WindowsAndMessaging::GetClassInfoW;
