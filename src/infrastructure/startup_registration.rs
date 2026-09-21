@@ -1,8 +1,12 @@
 //! Windows サインイン時の自動起動（スタートアップ登録、#1441）。
 //!
 //! `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` の値 `NextFiler` に、実行ファイルの
-//! 絶対パスを引用符付きで書く。**config には持たず、このレジストリ値の有無が真実**——
-//! 設定パネル（M3）がここを通じて直接読み書きする。
+//! 絶対パスを引用符付きで書き、[`TRAY_SWITCH`] を添える（#2191。トレイ格納が効く config なら
+//! サインイン時に窓を出さず、既に動いていれば何もしない）。**config には持たず、このレジストリ
+//! 値の有無が真実**——設定パネル（M3）がここを通じて直接読み書きする。
+//!
+//! 登録済みの値は設定パネルの OK のたびに今の実行ファイルで書き直される（#1441）ので、
+//! スイッチを持たない古い値もそこで揃う。
 //!
 //! タスクマネージャーの「スタートアップ アプリ」で無効化された状態（`StartupApproved` 側の
 //! 印）はここでは見ない。値そのものが在るかどうかだけを扱う。
@@ -12,6 +16,7 @@ use std::path::Path;
 use windows::Win32::System::Registry::HKEY_CURRENT_USER;
 
 use super::registry::RegKey;
+use super::single_instance::TRAY_SWITCH;
 
 /// スタートアップ登録の書き込み先（`HKCU` 配下）。
 pub const RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -19,9 +24,10 @@ pub const RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 /// 登録する値の名前。
 pub const VALUE_NAME: &str = "NextFiler";
 
-/// `Run` 値に書き込むコマンドライン。パスに空白を含みうるため引用符で囲む。
+/// `Run` 値に書き込むコマンドライン。パスに空白を含みうるため引用符で囲み、サインイン時の
+/// 起動であることを [`TRAY_SWITCH`] で伝える（#2191）。
 pub fn run_command_line(exe: &Path) -> String {
-    format!("\"{}\"", exe.display())
+    format!("\"{}\" {TRAY_SWITCH}", exe.display())
 }
 
 /// スタートアップ登録の読み書き抽象。設定パネルがテストで差し替えられるようにトレイトへ切る。
@@ -125,12 +131,14 @@ mod tests {
         )
     }
 
+    /// 引用符で囲んだ exe の後に `--tray` が付く（#2191）。スイッチが落ちると、サインインの
+    /// たびに窓が前面へ出る #1441 の形へ戻る。
     #[test]
-    fn run_command_line_quotes_the_exe() {
+    fn run_command_line_quotes_the_exe_and_appends_the_tray_switch() {
         let exe = Path::new(r"C:\Program Files\NextFiler\nextfiler.exe");
         assert_eq!(
             run_command_line(exe),
-            "\"C:\\Program Files\\NextFiler\\nextfiler.exe\""
+            "\"C:\\Program Files\\NextFiler\\nextfiler.exe\" --tray"
         );
     }
 

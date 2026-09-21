@@ -41,8 +41,8 @@ use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetWindowPlacement, GetWindowRect, MONITORINFOF_PRIMARY, SW_RESTORE, SW_SHOWMAXIMIZED,
-    SW_SHOWMINIMIZED, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPlacement,
+    GetWindowPlacement, GetWindowRect, MONITORINFOF_PRIMARY, SHOW_WINDOW_CMD, SW_HIDE, SW_RESTORE,
+    SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPlacement,
     SetWindowPos, ShowWindow, WINDOWPLACEMENT,
 };
 use windows::core::BOOL;
@@ -215,7 +215,22 @@ pub fn query_monitors() -> Option<Monitors> {
 /// 主モニター中央へ置き直す。比較はワークスペース座標どうしなので、ここでも座標系の変換は要らない。
 /// 大きさ（`right` / `bottom`）は比べない——最小サイズ（`WM_GETMINMAXINFO`）で広げられただけの
 /// 場合まで「画面外だった」と読んでしまうため。
-pub fn restore_saved_placement(hwnd: HWND, x: i32, y: i32, width: i32, height: i32) {
+///
+/// `show_cmd` は `SetWindowPlacement` が内部で `ShowWindow` に渡す値。通常起動は
+/// `SW_SHOWNORMAL`、トレイ格納状態で建てる `--tray` 起動（#2191）は `SW_HIDE`——`showCmd` を
+/// 通さない形が無いので、ここで隠したまま矩形だけを戻す。**隠したまま建てる窓では上の
+/// 「主モニター中央へ置き直す」を行わない**——[`center_window_on_primary`] は最大化中なら
+/// `SW_RESTORE`（表示してしまう）し、隠れた最大化窓（`WS_MAXIMIZE` スタイルで建てる。`showCmd`
+/// は `SW_HIDE` を返す）ならスタイルを残したまま通常サイズの矩形へ動かす。OS が寄せた位置は
+/// 既にどこかのモニターに載っているので、そのまま受け入れてログだけ残す。
+pub fn restore_saved_placement(
+    hwnd: HWND,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    show_cmd: SHOW_WINDOW_CMD,
+) {
     let requested = RECT {
         left: x,
         top: y,
@@ -224,7 +239,7 @@ pub fn restore_saved_placement(hwnd: HWND, x: i32, y: i32, width: i32, height: i
     };
     let placement = WINDOWPLACEMENT {
         length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
-        showCmd: SW_SHOWNORMAL.0 as u32,
+        showCmd: show_cmd.0 as u32,
         rcNormalPosition: requested,
         ..Default::default()
     };
@@ -238,6 +253,14 @@ pub fn restore_saved_placement(hwnd: HWND, x: i32, y: i32, width: i32, height: i
     if restored.rcNormalPosition.left == requested.left
         && restored.rcNormalPosition.top == requested.top
     {
+        return;
+    }
+    if show_cmd == SW_HIDE {
+        log::warn!(
+            "保存されたウィンドウ位置がどのモニターにも載っていない。隠したまま建てる窓なので \
+             OS が寄せた位置をそのまま使う: {requested:?} -> {:?}",
+            restored.rcNormalPosition
+        );
         return;
     }
     log::warn!(

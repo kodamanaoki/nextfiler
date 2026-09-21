@@ -82,7 +82,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // かどうかを判定する。既存インスタンスがあれば、そこへコマンドを送って自身は起動せず終了する。
     use nextfiler::infrastructure::single_instance;
     let ipc_pipe_name = single_instance::pipe_name();
-    let startup_command = single_instance::command_from_args();
+    let (startup_command, launch_switches) = single_instance::command_from_args();
     // 第 1 インスタンスならサーバーを保持する。単独起動へフォールバックするのは Undetermined
     // （既存インスタンスの有無が不明）のときだけ。Secondary（既存インスタンス確認済み）は
     // 2 つ目を起動しない（シングルインスタンス保証を守る, #487 P2 再レビュー）。
@@ -94,14 +94,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             single_instance::InstanceRole::Secondary => {
                 // 既存インスタンスへ起動要求を転送する（send_command は内部で数回リトライ）。
-                match single_instance::send_command(&ipc_pipe_name, &startup_command) {
-                    Ok(()) => log::info!("Forwarded command to existing instance; exiting"),
-                    Err(e) => {
-                        // 既存インスタンスは確認済み。ここで単独起動すると 2 つ目が立ち上がり
-                        // シングルインスタンス保証を破るため、フォールバックはしない。要求失敗は
-                        // ダイアログで可視化して終了する。
-                        log::error!("Failed to forward to existing instance: {e}");
-                        show_forward_error();
+                // `--tray` だけの起動（サインイン時の自動起動）は転送しない——既に動いている
+                // 窓を前面へ引き出さない（#2191）。
+                match single_instance::command_to_forward(startup_command, launch_switches) {
+                    None => log::info!("Tray launch while an instance is running; exiting"),
+                    Some(command) => {
+                        match single_instance::send_command(&ipc_pipe_name, &command) {
+                            Ok(()) => log::info!("Forwarded command to existing instance; exiting"),
+                            Err(e) => {
+                                // 既存インスタンスは確認済み。ここで単独起動すると 2 つ目が
+                                // 立ち上がりシングルインスタンス保証を破るため、フォールバックは
+                                // しない。要求失敗はダイアログで可視化して終了する。
+                                log::error!("Failed to forward to existing instance: {e}");
+                                show_forward_error();
+                            }
+                        }
                     }
                 }
                 // 成功・失敗どちらでも 2 つ目のインスタンスは起動しない。
@@ -432,8 +439,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // 常駐運用（#1441）のホスト窓。トレイアイコン・グローバルホットキーの受け口で、窓より
     // 長く（`ResidentGuard` の `Drop` で片付ける）、UI スレッドより短く生きる（宣言順）。
-    // 設定の反映（`resident::apply`）は窓を建てた後・ループの前に行う（下）。
     let _resident = nextfiler::presentation::windows::resident::init(shared.clone());
+
+    // 常駐運用（#1441）の設定を OS へ反映する。ホスト窓は上で建ててあるので、トレイアイコンと
+    // ホットキーの登録はここで済む（主窓には依存しない）。**最初の窓を建てる前**に行うのは、
+    // `--tray` 起動（#2191）が「隠したまま建てるか」を config の `tray = true` ではなく
+    // **アイコンが実際に出たか**で決めるため——サインイン直後にタスクバーが無く `NIM_ADD` が
+    // 失敗したとき、config で隠すと戻す手段の無い窓を作る（#1441 の格納と同じ規則）。
+    // 失敗（他アプリが同じホットキーを握っている・config の手書き値が検証を通らない・アイコンを
+    // 出せない）は窓が建った後にトーストへ積む（下）——ログだけでは「書いたのに効かない」が
+    // 毎回の起動で黙って続く。
+    let resident_failures = nextfiler::presentation::windows::resident::apply(&config);
 
     // `--new-window <paths>` で未起動から起動したなら、そのパス群を**最初の 1 枚**に使う
     // （#798 レビュー）。既定の窓を建ててから `NewWindow` を投函すると 2 枚開く。
@@ -441,6 +457,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // ルーターを組んでから行うので、ここでは書庫を見ない述語で `VirtualPath` にするだけ。
     let (first_window_paths, startup_command) =
         single_instance::consume_new_window_for_first_instance(startup_command);
+
+    // `--tray`（#2191）で隠したまま建てるか。アイコンの実在（上）に加えて、最初の窓に開く
+    // 場所が指定されていないことも条件——`--tray -n C:\foo` はタブ列へ消費されて IPC の
+    // 前面化を通らないので、隠すと開けと言われた場所を持った窓が出てこない。
+    let start_hidden = single_instance::first_window_starts_hidden(
+        launch_switches,
+        nextfiler::presentation::windows::resident::tray_enabled(),
+        first_window_paths.is_some(),
+    );
+    if launch_switches.tray && !start_hidden {
+        if config.tray_enabled() && first_window_paths.is_none() {
+            // 望んだのに出せなかった（`TrayIconFailed` がトーストにもなる）。
+            log::warn!("--tray requested but the tray icon is not shown; starting visible");
+        } else {
+            // 格納無効のままスタートアップ登録している／開く場所が添えられている。正当な形。
+            log::info!("--tray requested but not applicable; starting visible");
+        }
+    }
+
     let first_open = match first_window_paths {
         Some(paths) => nextfiler::presentation::windows::window_state::WindowOpen::Tabs(
             nextfiler::presentation::windows::window_state::startup_tabs::StartupTabs {
@@ -457,7 +492,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         infrastructure::i18n::APP_NAME,
         shared,
         first_open,
-        nextfiler::presentation::windows::main_window::Placement::FromConfig,
+        nextfiler::presentation::windows::main_window::Placement::FromConfig { start_hidden },
     )?;
 
     // IPC 受信スレッドを起動する（背景）。受信コマンドは AppMessage 経由で UI スレッドへ渡す。
@@ -512,11 +547,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
-    // 常駐運用（#1441）の設定を OS へ反映する。ホスト窓は上で建ててあるので、トレイアイコンと
-    // ホットキーの登録はここで済む。失敗（他アプリが同じホットキーを握っている・config の
-    // 手書き値が検証を通らない）は `ConfigLoadFailed` と同じくループ開始前に積んでトーストに
-    // する——ログだけでは「書いたのに効かない」が毎回の起動で黙って続く。
-    let resident_failures = nextfiler::presentation::windows::resident::apply(&config);
+    // 常駐運用（#1441）の反映（上、窓を建てる前）で失敗した項目を `ConfigLoadFailed` と同じく
+    // ループ開始前に積んでトーストにする。
     if !resident_failures.is_empty() {
         for failure in &resident_failures {
             log::warn!("[resident] startup apply failed: {failure:?}");

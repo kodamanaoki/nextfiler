@@ -18,9 +18,9 @@ use std::sync::Arc;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::Controls::DRAWITEMSTRUCT;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, GWLP_USERDATA, GetWindowLongPtrW, RegisterClassW, WINDOW_EX_STYLE,
-    WM_CLIPBOARDUPDATE, WM_COMMAND, WM_DRAWITEM, WM_NOTIFY, WM_TIMER, WS_CLIPCHILDREN,
-    WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    CreateWindowExW, GWLP_USERDATA, GetWindowLongPtrW, RegisterClassW, SW_HIDE, SW_SHOWNORMAL,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLIPBOARDUPDATE, WM_COMMAND, WM_DRAWITEM, WM_NOTIFY,
+    WM_TIMER, WS_CLIPCHILDREN, WS_MAXIMIZE, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 use windows::core::{PCWSTR, w};
 
@@ -60,10 +60,31 @@ pub struct MainWindow {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Placement {
     /// config の `[window]` の矩形・最大化を復元する。プロセスの 1 枚目。
-    FromConfig,
+    ///
+    /// `start_hidden` は `--tray` 起動（#2191）——トレイアイコンが出ている前提で、窓を
+    /// **一度も表示せずに**建てる（`WS_VISIBLE` も `SetWindowPlacement` の `showCmd` も
+    /// 通さない。生成後に `SW_HIDE` すると一瞬映る）。出すのは格納からの復帰と同じ
+    /// `resident::bring_to_front` / `show_hidden_windows`。最大化は `ShowWindow` の代わりに
+    /// `WS_MAXIMIZE` スタイルで持たせる（`save_config` が隠れた窓の最大化を `IsZoomed` で
+    /// 見るのと対称）。
+    FromConfig { start_hidden: bool },
     /// 元の窓から右下へずらして置く（カスケード）。「新しいウィンドウ」と IPC の
     /// `--new-window`。大きさは元の窓と同じ、最大化はしない。
     CascadeFrom(HWND),
+}
+
+/// `CreateWindowExW` に足す表示まわりのスタイル（#2191）。
+///
+/// 隠したまま建てる（`start_hidden`）なら `WS_VISIBLE` を外し、最大化は `MainWindow::new` 末尾の
+/// `ShowWindow(SW_SHOWMAXIMIZED)`（表示してしまう）の代わりに `WS_MAXIMIZE` スタイルで持たせる。
+/// 隠れた窓も `WS_MAXIMIZE` は保つので、復帰の `SW_SHOW` で最大化のまま出る。通常起動は
+/// 従来どおり `WS_VISIBLE`（最大化は末尾の `ShowWindow` が行う）。
+fn initial_visibility_style(start_hidden: bool, maximize: bool) -> WINDOW_STYLE {
+    match (start_hidden, maximize) {
+        (false, _) => WS_VISIBLE,
+        (true, true) => WS_MAXIMIZE,
+        (true, false) => WINDOW_STYLE::default(),
+    }
 }
 
 /// ウィンドウクラスはプロセスで 1 回だけ登録する。2 回目の `RegisterClassW` は
@@ -135,7 +156,7 @@ impl MainWindow {
             // にはそのまま渡さず、下の `restore_saved_placement` で `SetWindowPlacement` に
             // 任せる。元の窓の矩形が取れない（壊れた窓）ときは config の位置へ倒す。
             let (x, y, width, height, maximize) = match placement {
-                Placement::FromConfig => (
+                Placement::FromConfig { .. } => (
                     config.window.x,
                     config.window.y,
                     config.window.width,
@@ -153,6 +174,8 @@ impl MainWindow {
                     ),
                 },
             };
+            let start_hidden = matches!(placement, Placement::FromConfig { start_hidden: true });
+            let visibility = initial_visibility_style(start_hidden, maximize);
 
             let title_wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
             let title_pcwstr = PCWSTR(title_wide.as_ptr());
@@ -161,7 +184,7 @@ impl MainWindow {
                 WINDOW_EX_STYLE::default(),
                 class_name,
                 title_pcwstr,
-                WS_OVERLAPPEDWINDOW | WS_VISIBLE | WS_CLIPCHILDREN,
+                WS_OVERLAPPEDWINDOW | visibility | WS_CLIPCHILDREN,
                 x,
                 y,
                 width,
@@ -179,8 +202,15 @@ impl MainWindow {
             // 復元を `CreateWindowExW` の引数ではなくここで `SetWindowPlacement` に任せるのは、
             // 保存値が `GetWindowPlacement` 由来のワークスペース座標だから（`placement` の
             // 「座標系」節）。上の `CreateWindowExW` へ渡した座標は、この直後に上書きされる
-            // 初期値にすぎない。
-            placement::restore_saved_placement(handle, x, y, width, height);
+            // 初期値にすぎない。隠したまま建てるときは `showCmd` も `SW_HIDE`（#2191）。
+            placement::restore_saved_placement(
+                handle,
+                x,
+                y,
+                width,
+                height,
+                if start_hidden { SW_HIDE } else { SW_SHOWNORMAL },
+            );
             // 前回終了時のモニターが外れている（外部ディスプレイを抜いた等）と、復元した窓は
             // 見えない場所で生き続けて操作できなくなる。判定は `GetWindowRect` の
             // スクリーン座標に対して行うので、設定ファイルの座標系に依存しない。
@@ -289,7 +319,8 @@ impl MainWindow {
                 );
             }
 
-            if maximize {
+            // 隠したまま建てた窓は表示しない（最大化はスタイルで持たせてある、上）。
+            if maximize && !start_hidden {
                 let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
                     handle,
                     windows::Win32::UI::WindowsAndMessaging::SW_SHOWMAXIMIZED,
@@ -480,6 +511,28 @@ impl MainWindow {
                     ),
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 隠したまま建てる窓だけが `WS_VISIBLE` を落とし、その最大化は `WS_MAXIMIZE` スタイルで
+    /// 持つ（#2191）。通常起動が `WS_VISIBLE` を失えば窓が出ず、隠し起動に `WS_VISIBLE` が
+    /// 戻れば `--tray` が一瞬映る。
+    #[test]
+    fn hidden_start_drops_ws_visible_and_keeps_maximize_as_a_style() {
+        assert_eq!(initial_visibility_style(false, false), WS_VISIBLE);
+        assert_eq!(initial_visibility_style(false, true), WS_VISIBLE);
+        assert_eq!(
+            initial_visibility_style(true, false),
+            WINDOW_STYLE::default()
+        );
+        assert_eq!(initial_visibility_style(true, true), WS_MAXIMIZE);
+        for maximize in [false, true] {
+            assert!(!initial_visibility_style(true, maximize).contains(WS_VISIBLE));
         }
     }
 }
