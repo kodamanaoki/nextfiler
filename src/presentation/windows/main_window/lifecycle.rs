@@ -10,7 +10,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetMenuState, GetWindowLongPtrW, MENU_ITEM_FLAGS, MF_BYCOMMAND, MF_DISABLED, MF_ENABLED,
     MF_GRAYED, MF_STRING, ModifyMenuW, PostQuitMessage, SetWindowLongPtrW, WA_ACTIVE,
     WA_CLICKACTIVE, WM_ACTIVATE, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_DEVICECHANGE, WM_ENDSESSION,
-    WM_INITMENUPOPUP, WM_NCCREATE, WM_NCDESTROY, WM_QUERYENDSESSION, WM_SYSCOMMAND,
+    WM_INITMENUPOPUP, WM_NCCREATE, WM_NCDESTROY, WM_QUERYENDSESSION, WM_SHOWWINDOW, WM_SYSCOMMAND,
 };
 
 /// # Safety
@@ -429,6 +429,22 @@ pub unsafe fn handle(
             } else {
                 None
             }
+        }
+        // 主窓が表示へ戻った（#2200）。トレイ格納（`hide_to_tray`）と `--tray` の隠し起動
+        // （#2191）の間にトーストは `ToastManager` が保留しているので、ここで流す。戻す側は
+        // `resident::bring_to_front` / `show_hidden_windows` / `center_window_on_primary` の
+        // `SW_RESTORE` と複数あるが、どれも `ShowWindow` の中でこのメッセージへ合流する。
+        // `wParam == 0` は隠す側（`SW_HIDE`）なので何もしない。ここで `state_ptr` を触らず
+        // **投函**するのは、この同期送信の外側で IPC の腕が `&mut WindowState` を握っているため
+        // （`AppMessage::ToastsFlushRequested` の doc）。`DefWindowProc` へは流す（`None`）。
+        WM_SHOWWINDOW => {
+            if wparam.0 != 0 {
+                use crate::presentation::windows::main_window::app_message::{
+                    AppMessage, post_app_message,
+                };
+                post_app_message(hwnd, AppMessage::ToastsFlushRequested);
+            }
+            None
         }
         WM_DESTROY => {
             let _ = unsafe {
