@@ -2,13 +2,18 @@
 //!
 //! # どこから出るか
 //!
-//! 出るのは**利用者が明示的に始めた 2 経路**だけである。
+//! 出るのは**利用者が明示的に始めた 4 経路**だけである（一覧と預け方の違いは
+//! [`ArchivePassword`](crate::application::archive_password::ArchivePassword) の説明）。
 //!
 //! - 展開コマンド（`ExtractJob` → [`JobUiDelegate::ask_archive_password`]）。ワーカースレッド
 //!   から開くので、上書き確認ダイアログ（#801）と同じくメインウィンドウを親にしたモーダルを
 //!   その場で作る。
+//! - 書庫から外へのコピー／移動（`CopyJob` / `MoveJob` → `open_read_with_password`、#2187）。
+//!   展開と同じ `JobUiDelegate` 経由でワーカースレッドから開く。
 //! - `archive://` を開こうとして「鍵が要る」で失敗したナビゲーション（UI スレッドの
 //!   `DirectoryListingController`）。
+//! - 明示コマンド「書庫のパスワードを入力」（`ArchivePasswordController`、#2177。
+//!   [`ArchivePasswordPrompt::Explicit`]）。
 //!
 //! provider の `read_entry` からは**出さない**。プレビュー・内容検索・ネストした書庫への
 //! 進入がそこを引くため、利用者が始めていない走査からモーダルが飛び出す
