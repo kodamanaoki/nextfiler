@@ -419,8 +419,16 @@ pub fn command_to_forward(command: IpcCommand, switches: LaunchSwitches) -> Opti
 /// `tray = true` で決めると、サインイン直後に `Shell_NotifyIconW(NIM_ADD)` が失敗したとき
 /// 戻す手段の無い窓を作る（#1441 の「格納の可否はアイコンの実在に結ぶ」と同じ規則）。
 /// そのときは通常起動へ倒れる。
-pub fn first_window_starts_hidden(switches: LaunchSwitches, tray_icon_shown: bool) -> bool {
-    switches.tray && tray_icon_shown
+///
+/// `first_window_has_paths` は [`consume_new_window_for_first_instance`] が最初の窓のタブ列へ
+/// 消費したパス群の有無。`--tray -n C:\foo` はこの経路で `Activate` に落ちて IPC の前面化を
+/// 通らないので、隠すと開けと言われた場所を持った窓が出てこない——開く場所があれば隠さない。
+pub fn first_window_starts_hidden(
+    switches: LaunchSwitches,
+    tray_icon_shown: bool,
+    first_window_has_paths: bool,
+) -> bool {
+    switches.tray && tray_icon_shown && !first_window_has_paths
 }
 
 /// 実行ファイル名を除いたコマンドライン引数を [`IpcCommand`] へ分類する（本番用）。
@@ -558,15 +566,22 @@ mod tests {
         );
     }
 
-    /// 隠すのは `--tray` かつ**アイコンが実際に出ている**ときだけ。出ていないのに隠すと
-    /// 戻す手段の無い窓になり、スイッチ無しで隠れれば通常起動が見えなくなる。
+    /// 隠すのは `--tray` かつ**アイコンが実際に出ている**かつ**開く場所が無い**ときだけ。
+    /// 出ていないのに隠すと戻す手段の無い窓になり、スイッチ無しで隠れれば通常起動が見えなくなり、
+    /// `--tray -n C:\foo` で隠すと開けと言われた場所を持った窓が出てこない。
     #[test]
-    fn first_window_hides_only_when_the_tray_icon_is_shown() {
-        assert!(first_window_starts_hidden(switches_tray(), true));
-        assert!(!first_window_starts_hidden(switches_tray(), false));
-        assert!(!first_window_starts_hidden(LaunchSwitches::default(), true));
+    fn first_window_hides_only_when_the_tray_icon_is_shown_and_nothing_to_open() {
+        assert!(first_window_starts_hidden(switches_tray(), true, false));
+        assert!(!first_window_starts_hidden(switches_tray(), false, false));
+        assert!(!first_window_starts_hidden(switches_tray(), true, true));
         assert!(!first_window_starts_hidden(
             LaunchSwitches::default(),
+            true,
+            false
+        ));
+        assert!(!first_window_starts_hidden(
+            LaunchSwitches::default(),
+            false,
             false
         ));
     }

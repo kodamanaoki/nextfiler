@@ -450,13 +450,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 出せない）は窓が建った後にトーストへ積む（下）——ログだけでは「書いたのに効かない」が
     // 毎回の起動で黙って続く。
     let resident_failures = nextfiler::presentation::windows::resident::apply(&config);
-    let start_hidden = single_instance::first_window_starts_hidden(
-        launch_switches,
-        nextfiler::presentation::windows::resident::tray_enabled(),
-    );
-    if launch_switches.tray && !start_hidden {
-        log::warn!("--tray requested but the tray icon is not shown; starting visible");
-    }
 
     // `--new-window <paths>` で未起動から起動したなら、そのパス群を**最初の 1 枚**に使う
     // （#798 レビュー）。既定の窓を建ててから `NewWindow` を投函すると 2 枚開く。
@@ -464,6 +457,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // ルーターを組んでから行うので、ここでは書庫を見ない述語で `VirtualPath` にするだけ。
     let (first_window_paths, startup_command) =
         single_instance::consume_new_window_for_first_instance(startup_command);
+
+    // `--tray`（#2191）で隠したまま建てるか。アイコンの実在（上）に加えて、最初の窓に開く
+    // 場所が指定されていないことも条件——`--tray -n C:\foo` はタブ列へ消費されて IPC の
+    // 前面化を通らないので、隠すと開けと言われた場所を持った窓が出てこない。
+    let start_hidden = single_instance::first_window_starts_hidden(
+        launch_switches,
+        nextfiler::presentation::windows::resident::tray_enabled(),
+        first_window_paths.is_some(),
+    );
+    if launch_switches.tray && !start_hidden {
+        if config.tray_enabled() && first_window_paths.is_none() {
+            // 望んだのに出せなかった（`TrayIconFailed` がトーストにもなる）。
+            log::warn!("--tray requested but the tray icon is not shown; starting visible");
+        } else {
+            // 格納無効のままスタートアップ登録している／開く場所が添えられている。正当な形。
+            log::info!("--tray requested but not applicable; starting visible");
+        }
+    }
+
     let first_open = match first_window_paths {
         Some(paths) => nextfiler::presentation::windows::window_state::WindowOpen::Tabs(
             nextfiler::presentation::windows::window_state::startup_tabs::StartupTabs {

@@ -73,6 +73,20 @@ pub enum Placement {
     CascadeFrom(HWND),
 }
 
+/// `CreateWindowExW` に足す表示まわりのスタイル（#2191）。
+///
+/// 隠したまま建てる（`start_hidden`）なら `WS_VISIBLE` を外し、最大化は `MainWindow::new` 末尾の
+/// `ShowWindow(SW_SHOWMAXIMIZED)`（表示してしまう）の代わりに `WS_MAXIMIZE` スタイルで持たせる。
+/// 隠れた窓も `WS_MAXIMIZE` は保つので、復帰の `SW_SHOW` で最大化のまま出る。通常起動は
+/// 従来どおり `WS_VISIBLE`（最大化は末尾の `ShowWindow` が行う）。
+fn initial_visibility_style(start_hidden: bool, maximize: bool) -> WINDOW_STYLE {
+    match (start_hidden, maximize) {
+        (false, _) => WS_VISIBLE,
+        (true, true) => WS_MAXIMIZE,
+        (true, false) => WINDOW_STYLE::default(),
+    }
+}
+
 /// ウィンドウクラスはプロセスで 1 回だけ登録する。2 回目の `RegisterClassW` は
 /// `ERROR_CLASS_ALREADY_EXISTS` で失敗するだけだが、失敗を「登録済み」と読む形は
 /// 別の失敗を隠すので `Once` にする。
@@ -161,15 +175,7 @@ impl MainWindow {
                 },
             };
             let start_hidden = matches!(placement, Placement::FromConfig { start_hidden: true });
-
-            // 隠したまま建てる（#2191）なら `WS_VISIBLE` を外し、最大化は下の `ShowWindow`
-            // （表示してしまう）の代わりにスタイルで持たせる。隠れた窓も `WS_MAXIMIZE` は
-            // 保つので、復帰の `SW_SHOW` で最大化のまま出る。
-            let visibility: WINDOW_STYLE = match (start_hidden, maximize) {
-                (false, _) => WS_VISIBLE,
-                (true, true) => WS_MAXIMIZE,
-                (true, false) => WINDOW_STYLE::default(),
-            };
+            let visibility = initial_visibility_style(start_hidden, maximize);
 
             let title_wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
             let title_pcwstr = PCWSTR(title_wide.as_ptr());
@@ -505,6 +511,28 @@ impl MainWindow {
                     ),
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 隠したまま建てる窓だけが `WS_VISIBLE` を落とし、その最大化は `WS_MAXIMIZE` スタイルで
+    /// 持つ（#2191）。通常起動が `WS_VISIBLE` を失えば窓が出ず、隠し起動に `WS_VISIBLE` が
+    /// 戻れば `--tray` が一瞬映る。
+    #[test]
+    fn hidden_start_drops_ws_visible_and_keeps_maximize_as_a_style() {
+        assert_eq!(initial_visibility_style(false, false), WS_VISIBLE);
+        assert_eq!(initial_visibility_style(false, true), WS_VISIBLE);
+        assert_eq!(
+            initial_visibility_style(true, false),
+            WINDOW_STYLE::default()
+        );
+        assert_eq!(initial_visibility_style(true, true), WS_MAXIMIZE);
+        for maximize in [false, true] {
+            assert!(!initial_visibility_style(true, maximize).contains(WS_VISIBLE));
         }
     }
 }
