@@ -289,8 +289,8 @@ unsafe extern "system" fn wnd_proc(
                 LRESULT(0)
             }
             WM_HOTKEY => {
-                log::info!("[resident] hotkey pressed; activating");
-                super::activate();
+                // 前面なら格納、そうでなければ前面化（往復、#2192）。ログは `on_hotkey` が出す。
+                super::on_hotkey();
                 LRESULT(0)
             }
             WM_TRAY_CALLBACK => {

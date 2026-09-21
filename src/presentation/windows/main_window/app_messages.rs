@@ -682,6 +682,24 @@ pub unsafe fn handle(
                     }
                 }
             }
+            // ホットキーからの格納（#2192）。投函から配達の間にアイコンが消えていれば
+            // （`Hide` でなければ）隠さない——戻す手段の無い窓を作らない。`WM_CLOSE` の腕と
+            // 同じ判定を、同じ `hide_to_tray`（config 保存つき）で通す。
+            //
+            // モーダルに押さえられている窓（`EnableWindow(FALSE)`）も隠さない。× / 最小化は
+            // 利用者入力なので無効化された窓には届かないが、投函済みの `AppMessage` は届く
+            // （`job_ui_delegate.rs`）。多窓で、前面でない窓が上書き確認や設定ダイアログを
+            // 出したままだと、その窓だけ隠れてダイアログが画面に浮く（`SW_HIDE` は owned popup
+            // へ連鎖しない、#2200）。
+            AppMessage::HideToTrayRequested => {
+                use crate::presentation::windows::resident::CloseDisposition;
+                use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+                if CloseDisposition::current() == CloseDisposition::Hide
+                    && unsafe { IsWindowEnabled(hwnd) }.as_bool()
+                {
+                    unsafe { super::lifecycle::hide_to_tray(hwnd, state_ptr) };
+                }
+            }
 
             // --- 単発 ---
             // ジョブ一覧（#2019）。**モードレスの窓**なので `ShowModalDialog` の系列には
