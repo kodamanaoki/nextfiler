@@ -55,7 +55,7 @@ pub struct ToastColors {
 | `dpi` | `u32` | 現在の DPI。生成時に `GetDpiForWindow(parent)` から採り、以後は `WM_DPICHANGED` が `update_dpi` で差し替える |
 | `colors` | `ToastColors` | 現在のテーマから導出した配色。`apply_theme` で差し替える |
 | `active_toasts` | `Vec<HWND>` | 表示中のトーストウィンドウハンドル一覧 |
-| `pending` | `Vec<ToastOptions>` | 主窓が非表示の間に来た通知（#2200）。表示へ戻ったときに来た順に出す。§11 |
+| `pending` | `Vec<ToastOptions>` | 主窓が画面に無い間に来た通知。非表示（#2200）と最小化（#2206）の両方。画面へ戻ったときに来た順に出す。§11 |
 | `history` | `NotificationHistory` | 出した通知の控え（#1411）。§10 |
 
 ---
@@ -250,7 +250,7 @@ pub struct ToastColors {
 | 合流点 | 主窓を戻す側は `resident::bring_to_front` / `show_hidden_windows` の 2 か所だが、`ShowWindow` / `SetWindowPlacement` / `SWP_SHOWWINDOW` のどれで戻しても `WM_SHOWWINDOW` へ同期に合流するので受け口は 1 つ（`placement::center_window_on_primary` の `SW_RESTORE` は最大化／最小化中だけで、隠れた窓——`showCmd == SW_HIDE`——では通らない）。最小化からの復元は `WS_VISIBLE` が変わらないので `WM_SHOWWINDOW` は届かない。復元する側はタスクバー／システムメニュー（`SC_RESTORE`）・`ShowWindow(SW_RESTORE)`（`bring_to_front` / `center_window_on_primary`）・`SetWindowPlacement` の 3 系統だが、どれでも `WM_SIZE(SIZE_RESTORED)` へ同期に合流する（下表。`WM_SYSCOMMAND(SC_RESTORE)` はタスクバー経路にしか届かないので、そちらで受けると IPC 経由の復帰を取りこぼす）。`WM_SIZE` が届いた時点で `IsIconic` は偽・矩形は復元済み |
 | 投函にする理由 | (1) `WM_SHOWWINDOW` は `ShowWindow` の中で同期に届き、その `ShowWindow` を呼ぶ `bring_to_front` の呼び手（IPC の腕）は `&mut WindowState` を握っている。腕の中で `state_ptr` から借り直すと借用が重なる（#1940 の族）。(2) このメッセージは表示される**直前**に届くので、その場で `IsWindowVisible` を見ても偽のまま——投函して 1 段外へ出すことで `flush_pending()` の可視再確認が真になる |
 | 上限 | 設けない。表示中の積み上げは 3 秒で自然消滅するが、保留は復帰まで 1 件も減らないので性質は同じでない——N 件溜まれば復帰時に N 枚が同時に縦積みで出て同時に消える（`next_position` は窓の上端を越えても止まらない）。現状のトースト発生源は利用者起点（ジョブ完了・起動時の 3 種）で件数が小さく、履歴（50 件）で後から辿れるため、上限は足していない。格納中に多数の通知が積まれる使い方が出てきたら、そのときに上限か要約を決める |
-| 対象外 | 表示中に出したトーストは主窓を `SW_HIDE` しても連鎖で隠れない（実測）が、数秒で自然消滅するので手当てしない。表示中に最小化した場合も同じ |
+| 対象外 | 表示中に出したトーストは主窓を `SW_HIDE` しても連鎖で隠れない（実測）が、数秒で自然消滅するので手当てしない。表示中に最小化した場合は逆に、システムが owned popup を隠し、復元で再表示する（実測: 最小化で `IsWindowVisible=0`、復元で 1 に戻る）。3 秒タイマーは隠れている間も進むので、復元が遅ければ隠れたまま消え、早ければ残り時間だけ再び見える。どちらも手当てしない |
 
 最小化→復元で主窓に届くメッセージ（Python+ctypes で実測、2026-09-21）:
 

@@ -323,10 +323,11 @@ pub enum AppMessage {
     ///
     /// 主窓の `WM_SHOWWINDOW(wParam != 0)`（非表示からの復帰）と
     /// `WM_SIZE(SIZE_RESTORED | SIZE_MAXIMIZED)`（最小化からの復帰。`WS_VISIBLE` が変わらない
-    /// ので `WM_SHOWWINDOW` は来ない）の 2 か所から**投函**する。どちらも `ShowWindow` の中で
-    /// 同期に届き、その `ShowWindow` を呼ぶ `resident::bring_to_front` の呼び手（IPC の 4 腕）は
-    /// `&mut WindowState` を握っているので、そこで `state_ptr` から借り直すと借用が重なる
-    /// （#1940 の族）。投函して 1 段外へ出す。受ける腕は 1 つ。
+    /// ので `WM_SHOWWINDOW` は来ない）の 2 か所から**投函**する。受ける腕は 1 つ。
+    /// `WM_SHOWWINDOW` が投函するのは、`ShowWindow` の中で同期に届き、その `ShowWindow` を呼ぶ
+    /// `resident::bring_to_front` の呼び手（IPC の 4 腕）が `&mut WindowState` を握っている
+    /// ので、そこで `state_ptr` から借り直すと借用が重なる（#1940 の族）ため。`WM_SIZE` の腕は
+    /// 既に `&mut *state_ptr` を作っている（#1896）ので、そちらは受け口を揃えるための投函。
     ToastsFlushRequested,
 
     /// ジョブ一覧（#2019）を開く。

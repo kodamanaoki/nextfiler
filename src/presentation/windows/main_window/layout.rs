@@ -94,9 +94,10 @@ pub unsafe fn handle(
                 // `SetWindowPlacement` のどれで戻してもここ `WM_SIZE(SIZE_RESTORED)`（最大化中
                 // から最小化していたなら `SIZE_MAXIMIZED`）へ合流する（実測。
                 // `WM_SYSCOMMAND(SC_RESTORE)` はタスクバー経路にしか届かない）。届いた時点で
-                // `IsIconic` は偽・矩形は復元済みだが、`WM_SHOWWINDOW` と同じく**投函**して
-                // `ToastsFlushRequested` の 1 腕に流し込む——`bring_to_front` の呼び手（IPC の腕）
-                // が `&mut WindowState` を握ったまま同期に届く経路があるため。ドラッグリサイズ中
+                // `IsIconic` は偽・矩形は復元済みなので、この場で `flush_pending` を呼んでも動く。
+                // それでも `WM_SHOWWINDOW` と同じく**投函**するのは、受け口を `ToastsFlushRequested`
+                // の 1 腕に揃えるため（借用を避ける目的ではない——この腕は `apply_size` のために
+                // 既に `&mut *state_ptr` を作っている。#1896 で受容済みの形）。ドラッグリサイズ中
                 // にも毎フレーム届くので、保留が無ければ投函しない。
                 let size_kind = wparam.0 as u32;
                 if (size_kind == SIZE_RESTORED || size_kind == SIZE_MAXIMIZED)
