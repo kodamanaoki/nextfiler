@@ -8,6 +8,8 @@
 //!   同時に更新し、使い捨ての refresh token を持つサービス（Box）で片方が invalid_grant になる。
 //!
 //! それと **プロセスの終わり**。`PostQuitMessage` は最後の窓が壊れたときだけ呼ぶ。
+//! **セッション終了**（`WM_ENDSESSION`）は窓を壊さずプロセスごと終わるので、primary が受けた
+//! ときに台帳の全窓を [`Registry::end_session_save_order`] の順で保存する（#2194）。
 //!
 //! 台帳の中身は [`Registry`]（Win32 非依存）で、順序の規約はそこに書いてある。静的な実体は
 //! このモジュールの関数からしか触らず、`WM_NCCREATE` / `WM_ACTIVATE` / `WM_DESTROY`
@@ -106,6 +108,17 @@ impl Registry {
         self.order.iter().map(|e| e.hwnd).collect()
     }
 
+    /// セッション終了（`WM_ENDSESSION`）で config を保存する順（#2194）。
+    ///
+    /// `save_config` は読んで重ねて書くので、**後に書いた窓が `[window]` を決める**。
+    /// 「最後に閉じた窓が次回起動の既定」（#798）に合わせ、最後にアクティブだった窓
+    /// （[`most_recent`](Self::most_recent)）を**末尾**に置く＝ [`all`](Self::all) の逆順。
+    /// `WM_ENDSESSION` はどの窓にも届くが、この順で全窓を書くのは primary が受けた 1 回だけ
+    /// （`main_window/lifecycle.rs`）。OS が窓へ届ける順に既定が左右されない。
+    pub fn end_session_save_order(&self) -> Vec<isize> {
+        self.order.iter().rev().map(|e| e.hwnd).collect()
+    }
+
     pub fn len(&self) -> usize {
         self.order.len()
     }
@@ -177,6 +190,15 @@ pub fn all() -> Vec<HWND> {
     with(|r| r.all()).into_iter().map(hwnd_of).collect()
 }
 
+/// セッション終了で config を保存する順（最後にアクティブだった窓が末尾）。
+/// `main_window/lifecycle.rs` の `WM_ENDSESSION` が使う（#2194）。
+pub fn end_session_save_order() -> Vec<HWND> {
+    with(|r| r.end_session_save_order())
+        .into_iter()
+        .map(hwnd_of)
+        .collect()
+}
+
 pub fn count() -> usize {
     with(|r| r.len())
 }
@@ -241,6 +263,41 @@ mod tests {
         assert_eq!(r.alive_or_primary(1), Some(3));
         r.unregister(3);
         assert_eq!(r.alive_or_primary(1), None);
+    }
+
+    /// セッション終了の保存順は**最後にアクティブだった窓が末尾**（#2194）。`save_config` は
+    /// 後に書いた窓が `[window]` を決めるので、`all()` をそのまま返すと IPC の宛先（先頭）が
+    /// 最初に書かれ、最後にアクティブになってから最も時間が経った窓の配置とタブ列が次回起動の
+    /// 既定になる。
+    #[test]
+    fn end_session_save_order_writes_the_most_recent_window_last() {
+        let mut r = Registry::new();
+        assert!(r.end_session_save_order().is_empty(), "窓が無ければ空");
+        r.register(1);
+        r.register(2);
+        r.register(3);
+        r.touch(2);
+        assert_eq!(
+            r.all(),
+            vec![2, 3, 1],
+            "前提: 先頭が最後にアクティブだった窓"
+        );
+        assert_eq!(r.end_session_save_order(), vec![1, 3, 2]);
+        assert_eq!(
+            r.end_session_save_order().last().copied(),
+            r.most_recent(),
+            "末尾は most_recent"
+        );
+        // 閉じた窓は残らず、末尾は昇格した most_recent に追従する。
+        r.unregister(2);
+        assert_eq!(r.end_session_save_order(), vec![1, 3]);
+        assert_eq!(r.end_session_save_order().last().copied(), r.most_recent());
+        // 隠れている窓（トレイ格納中）も台帳にある限り含まれる——台帳は表示状態を持たない。
+        let mut sorted = r.end_session_save_order();
+        sorted.sort_unstable();
+        let mut all = r.all();
+        all.sort_unstable();
+        assert_eq!(sorted, all, "全窓を 1 回ずつ");
     }
 
     /// primary は最初に建った生存窓。閉じたら次に古い窓が引き継ぐ——トークン更新タイマーの

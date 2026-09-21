@@ -7,10 +7,10 @@ use crate::presentation::windows::window_state::{
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, DBT_DEVICEARRIVAL, DBT_DEVICEREMOVECOMPLETE, EnableMenuItem, GWLP_USERDATA,
-    GetMenuState, MENU_ITEM_FLAGS, MF_BYCOMMAND, MF_DISABLED, MF_ENABLED, MF_GRAYED, MF_STRING,
-    ModifyMenuW, PostQuitMessage, SetWindowLongPtrW, WA_ACTIVE, WA_CLICKACTIVE, WM_ACTIVATE,
-    WM_CLOSE, WM_CREATE, WM_DESTROY, WM_DEVICECHANGE, WM_ENDSESSION, WM_INITMENUPOPUP, WM_NCCREATE,
-    WM_NCDESTROY, WM_QUERYENDSESSION, WM_SYSCOMMAND,
+    GetMenuState, GetWindowLongPtrW, MENU_ITEM_FLAGS, MF_BYCOMMAND, MF_DISABLED, MF_ENABLED,
+    MF_GRAYED, MF_STRING, ModifyMenuW, PostQuitMessage, SetWindowLongPtrW, WA_ACTIVE,
+    WA_CLICKACTIVE, WM_ACTIVATE, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_DEVICECHANGE, WM_ENDSESSION,
+    WM_INITMENUPOPUP, WM_NCCREATE, WM_NCDESTROY, WM_QUERYENDSESSION, WM_SYSCOMMAND,
 };
 
 /// # Safety
@@ -451,7 +451,18 @@ pub unsafe fn handle(
             Some(LRESULT(0))
         }
         WM_QUERYENDSESSION => Some(LRESULT(1)),
-        WM_ENDSESSION => Some(LRESULT(0)),
+        // セッション終了（サインアウト／シャットダウン／再起動・Restart Manager の CLOSEAPP）。
+        // この後はシステムがプロセスを終えるので `WM_DESTROY` は来ず、ここで保存しないと
+        // 最後のウィンドウ状態が失われる（#2194）。`wParam == 0` は取り消しなので何もしない。
+        // `lParam`（`ENDSESSION_CLOSEAPP` / `CRITICAL` / `LOGOFF`）は区別しない——どの理由でも
+        // 壊す経路は通らない。保存のバッチを走らせるのは台帳の primary（最古の生存窓）が
+        // 受けたときだけ（`save_all_for_end_session` の doc）。
+        WM_ENDSESSION => {
+            if wparam.0 != 0 && crate::presentation::windows::window_registry::is_primary(hwnd) {
+                unsafe { save_all_for_end_session() };
+            }
+            Some(LRESULT(0))
+        }
         WM_DEVICECHANGE => {
             // ドライブ（ボリューム）の接続/取り外しはトップレベルウィンドウへ自動ブロードキャスト
             // される（RegisterDeviceNotification 不要）。到着/取り外し完了のみを拾い、ツリーの
@@ -480,11 +491,43 @@ pub unsafe fn handle(
     }
 }
 
+/// セッション終了で台帳の全窓ぶん config を保存する（#2194）。
+///
+/// `WM_ENDSESSION` は台帳の窓それぞれに届くが、受けた窓だけを書くと既定（`[window]`）が
+/// OS の配る順で決まる。そこで [`end_session_save_order`] の順（最後にアクティブだった窓が
+/// 末尾）で全窓を書く。ただし窓ごとに走らせると N 窓で N² 回の `load` + `save` になる
+/// （各バッチが `[window]` を書き替えるので無変更スキップも効かず、終了通知の応答時間を
+/// 食う——PR レビュー P2）ので、バッチは**台帳の primary が受けた 1 回だけ**。代表を
+/// primary（最古の生存窓）にするのは、`most_recent` だと配達の合間の `WM_ACTIVATE` で
+/// 代表が移り、どの窓も自分を代表と見ないまま終わる筋があるから（primary は `unregister`
+/// でしか変わらない）。プロセス単位の「保存済み」旗にしないのは、Restart Manager（force
+/// なし）が `WM_ENDSESSION` を送ってもプロセスは生き残るからで、旗を立てると次の本物の
+/// シャットダウンで保存されない。
+///
+/// [`end_session_save_order`]: crate::presentation::windows::window_registry::end_session_save_order
+///
+/// # Safety
+///
+/// UI スレッドから呼ぶこと。台帳の各窓の `GWLP_USERDATA` は `WindowState` か 0 であること。
+unsafe fn save_all_for_end_session() {
+    for hwnd in crate::presentation::windows::window_registry::end_session_save_order() {
+        let state_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut WindowState;
+        if state_ptr.is_null() {
+            continue;
+        }
+        let state = unsafe { &*state_ptr };
+        if state.services.config_repository.is_some() {
+            LayoutController::save_config(state, Some(hwnd));
+        }
+    }
+}
+
 /// 主窓をトレイへ格納する（#1441）。`WM_CLOSE` と `SC_MINIMIZE` の両方がここを通る。
 ///
 /// 利用者にとっては「閉じた」瞬間なので、壊す経路（`WM_DESTROY`）と同じく**隠す前に** config を
-/// 保存する。格納したままシャットダウンされると `WM_DESTROY` は来ない（`WM_ENDSESSION` は
-/// 保存しない）ので、隠すだけだと ×／最小化を押した時点の配置とタブ列が何も残らない。
+/// 保存する。格納したままシャットダウンされても `WM_DESTROY` は来ない（`WM_ENDSESSION` でも
+/// 保存するようになったが（#2194）、それは終了時の状態であって、×／最小化を押した時点の配置と
+/// タブ列を「閉じた」状態として残すのはここ）。
 ///
 /// # Safety
 ///
