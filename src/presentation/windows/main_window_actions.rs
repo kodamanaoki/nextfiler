@@ -2120,7 +2120,7 @@ mod tests {
         // `reopen_is_grayed_out_without_closed_tabs` が測る）。
         let layout = tab_menu_layout(3, None, 1);
         assert!(!layout.is_empty(), "余白でもメニューは出す");
-        for (item, separator, enabled) in &layout {
+        for (item, _, enabled) in &layout {
             assert!(
                 !item.effect.needs_tab(),
                 "id={} は押したタブを取る項目。余白には置けない",
