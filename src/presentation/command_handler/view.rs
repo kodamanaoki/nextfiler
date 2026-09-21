@@ -313,6 +313,9 @@ dispatch_commands! {
                         PasswordBlocked::Unsupported => {
                             crate::fl!("toast-archive-password-unsupported")
                         }
+                        PasswordBlocked::NotKeyable => {
+                            crate::fl!("toast-archive-password-not-keyable")
+                        }
                     }));
                 }
             }

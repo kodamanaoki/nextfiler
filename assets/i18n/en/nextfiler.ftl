@@ -104,6 +104,7 @@ toast-archive-encoding-unsupported = This format stores the encoding of its file
 toast-archive-encoding-applied = Archive file names now read as { $encoding }
 toast-archive-password-no-target = Select one archive, or run this inside an archive
 toast-archive-password-unsupported = This format does not take a password
+toast-archive-password-not-keyable = This archive's name has an unusual form, so a password cannot be stored for it
 toast-archive-password-stored = Password for "{ $name }" stored for this session
 toast-pane-sync-needs-dual = Pane sync requires the dual-pane view
 toast-pane-swap-needs-dual = Swapping panes requires the dual-pane view
