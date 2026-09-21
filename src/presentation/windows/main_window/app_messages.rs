@@ -682,6 +682,15 @@ pub unsafe fn handle(
                     }
                 }
             }
+            // ホットキーからの格納（#2192）。投函から配達の間にアイコンが消えていれば
+            // （`Hide` でなければ）隠さない——戻す手段の無い窓を作らない。`WM_CLOSE` の腕と
+            // 同じ判定を、同じ `hide_to_tray`（config 保存つき）で通す。
+            AppMessage::HideToTrayRequested => {
+                use crate::presentation::windows::resident::CloseDisposition;
+                if CloseDisposition::current() == CloseDisposition::Hide {
+                    unsafe { super::lifecycle::hide_to_tray(hwnd, state_ptr) };
+                }
+            }
 
             // --- 単発 ---
             // ジョブ一覧（#2019）。**モードレスの窓**なので `ShowModalDialog` の系列には

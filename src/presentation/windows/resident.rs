@@ -14,6 +14,10 @@
 //!   `ShowFolders` もそのまま画面に出る。
 //! - **復帰**（ホットキー / トレイのクリック / 「開く」）は「隠れている窓を全部表示して、
 //!   最後にアクティブだった窓を前面化」（[`activate`]）。
+//! - **ホットキーだけはトグル**（#2192）: 主窓が前面にあるときに押すと、格納が効いていれば
+//!   逆に全窓を格納する（[`on_hotkey`]）。トレイのクリック・「開く」は往復させない——クリックは
+//!   前面がタスクバーへ移った後に届き、「開く」は隠れているときに選ぶ物なので、切り替える
+//!   意味が無い。
 //! - **終了**（メニューバーの「終了」/ トレイの「終了」）は [`quit_all`] 1 か所——先に終了の
 //!   印を立ててから全窓へ `WM_CLOSE` を投函する。印が無いと格納が効いている間は全窓が隠れる
 //!   だけでプロセスが終わらない。
@@ -255,6 +259,72 @@ pub fn activate() {
     }
 }
 
+/// グローバルホットキーが押されたときの動き（#2192）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HotkeyAction {
+    /// 隠れている窓を表示して前面化（[`activate`]）。
+    Activate,
+    /// 全窓をトレイへ格納（[`hide_all`]）。
+    Hide,
+}
+
+impl HotkeyAction {
+    /// 主窓が前面にあって、かつ格納が効いている（アイコンが出ている）ときだけ隠す。
+    ///
+    /// 格納が効いていないのに隠すと、戻す手段がホットキーしか無い窓を作る（トレイを off に
+    /// 倒したときに `apply` が全窓を表示するのと同じ理由）。前面でないのに隠すと、他のアプリから
+    /// 呼び出したつもりが消える。
+    pub fn decide(main_window_in_front: bool, tray_enabled: bool) -> Self {
+        if main_window_in_front && tray_enabled {
+            Self::Hide
+        } else {
+            Self::Activate
+        }
+    }
+}
+
+/// `WM_HOTKEY` の入口。主窓が前面なら格納、そうでなければ前面化（往復、#2192）。
+///
+/// 「前面にある」は `GetForegroundWindow()` が**台帳の主窓そのもの**であること。モーダルダイアログや
+/// ジョブ一覧が前面なら前面化側へ倒す——主窓だけ隠れてダイアログが画面に残る形（`SW_HIDE` は
+/// owned popup へ連鎖しない、#2200）を作らない。
+pub fn on_hotkey() {
+    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+    let foreground = unsafe { GetForegroundWindow() };
+    let in_front = super::window_registry::contains(foreground);
+    match HotkeyAction::decide(in_front, tray_enabled()) {
+        HotkeyAction::Activate => {
+            log::info!("[resident] hotkey pressed; activating");
+            activate();
+        }
+        HotkeyAction::Hide => {
+            log::info!("[resident] hotkey pressed while in front; hiding to tray");
+            hide_all();
+        }
+    }
+}
+
+/// 表示中の主窓を全部トレイへ格納する。
+///
+/// 隠すのは主窓自身（`lifecycle.rs` の `hide_to_tray`、config 保存つき）で、ここからは
+/// `AppMessage::HideToTrayRequested` を**投函**する——ホスト窓の wnd_proc は `WindowState` を
+/// 持たず、ポップアップメニューのモーダルループ中に届くこともあるので、同期に主窓の状態を
+/// 触れない（[`quit_all`] と同じ）。受け側が `CloseDisposition` を引き直すので、投函から配達の
+/// 間にアイコンが消えていても（`TaskbarCreated` で出し直せなかった等）隠さない。
+///
+/// 順は [`window_registry::end_session_save_order`](super::window_registry::end_session_save_order)
+/// （最後にアクティブだった窓が末尾）——`save_config` は後に書いた窓が `[window]` を決めるので、
+/// 「最後に閉じた窓が次回起動の既定」（#798）に合わせる。
+fn hide_all() {
+    use super::main_window::app_message::{AppMessage, post_app_message};
+    use windows::Win32::UI::WindowsAndMessaging::IsWindowVisible;
+    for hwnd in super::window_registry::end_session_save_order() {
+        if unsafe { IsWindowVisible(hwnd) }.as_bool() {
+            post_app_message(hwnd, AppMessage::HideToTrayRequested);
+        }
+    }
+}
+
 /// 格納されていた窓を表示する（前面化はしない）。
 fn show_hidden_windows() {
     use windows::Win32::UI::WindowsAndMessaging::{IsWindowVisible, SW_SHOW, ShowWindow};
@@ -313,6 +383,60 @@ mod tests {
         assert_eq!(
             CloseDisposition::decide(false, true),
             CloseDisposition::Destroy
+        );
+    }
+
+    /// ホットキーで隠すのは「主窓が前面」かつ「格納が効いている」ときだけ（#2192）。格納が
+    /// 効いていないのに隠すと戻す手段がホットキーしか無い窓を作り、前面でないのに隠すと
+    /// 他のアプリから呼び出したつもりが消える。
+    #[test]
+    fn hotkey_hides_only_when_a_main_window_is_in_front_and_tray_is_on() {
+        assert_eq!(HotkeyAction::decide(true, true), HotkeyAction::Hide);
+        assert_eq!(HotkeyAction::decide(true, false), HotkeyAction::Activate);
+        assert_eq!(HotkeyAction::decide(false, true), HotkeyAction::Activate);
+        assert_eq!(HotkeyAction::decide(false, false), HotkeyAction::Activate);
+    }
+
+    /// **`WM_HOTKEY` の腕は往復する入口（`on_hotkey`）を呼び、格納の要求を受ける腕は
+    /// `CloseDisposition` を引き直してから隠す**（#2192 の配線）。
+    ///
+    /// 前者が `activate()` へ戻ると往復が消えるだけで単体テストは全部通る。後者が引き直しを
+    /// 落とすと、投函から配達の間にアイコンが消えた（`TaskbarCreated` で出し直せなかった）
+    /// 要求が、戻す手段の無い窓を作る——実機でその隙を作らないと見えないので、ここで固定する。
+    #[test]
+    fn the_hotkey_arm_toggles_and_the_hide_request_rechecks_the_disposition() {
+        let host = crate::source_of!("resident/host.rs");
+        let arm = host
+            .find("            WM_HOTKEY => {")
+            .expect("ホスト窓に `WM_HOTKEY` の腕が無い");
+        let arm_body = &host[arm..];
+        let end = arm_body.find("\n            }\n").expect("腕の終わり");
+        let arm_body = &arm_body[..end];
+        assert!(
+            arm_body.contains("super::on_hotkey()"),
+            "`WM_HOTKEY` の腕が `on_hotkey` を呼んでいない（往復しない）"
+        );
+        assert!(
+            !arm_body.contains("activate()"),
+            "`WM_HOTKEY` の腕が `activate` を直に呼んでいる（前面でも隠れない）"
+        );
+
+        let handler = crate::source_of!("main_window/app_messages.rs");
+        let arm = handler
+            .find("AppMessage::HideToTrayRequested =>")
+            .expect("`HideToTrayRequested` の腕が無い");
+        let arm_body = &handler[arm..];
+        let end = arm_body.find("\n            }\n").expect("腕の終わり");
+        let arm_body = &arm_body[..end];
+        let recheck = arm_body
+            .find("CloseDisposition::current()")
+            .expect("`HideToTrayRequested` の腕が `CloseDisposition::current()` を引き直していない");
+        let hide = arm_body
+            .find("hide_to_tray(")
+            .expect("`HideToTrayRequested` の腕が `hide_to_tray` を呼んでいない");
+        assert!(
+            recheck < hide,
+            "引き直しが `hide_to_tray` より後にある（隠してから見ても遅い）"
         );
     }
 

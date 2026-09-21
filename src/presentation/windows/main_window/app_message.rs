@@ -326,6 +326,20 @@ pub enum AppMessage {
     /// と借用が重なる（#1940 の族）。投函して 1 段外へ出す。
     ToastsFlushRequested,
 
+    /// 主窓をトレイへ格納する要求（#2192）。グローバルホットキーを主窓が前面のときに押した
+    /// （`resident::on_hotkey` → `hide_all`）。
+    ///
+    /// **投函**するのは、ホスト窓（`resident::host`）の wnd_proc が主窓の `WindowState` を持たず、
+    /// `WM_HOTKEY` がポップアップメニューのモーダルループ中に届くこともあるため——同期に主窓へ
+    /// 送ると、そのループを回している腕が握る `&mut WindowState` と重なる（#1940 の族。
+    /// `resident::quit_all` が `WM_CLOSE` を投函するのと同じ理由）。
+    ///
+    /// 受け側は `CloseDisposition::current()` を**引き直してから** `hide_to_tray` を呼び、
+    /// `Hide` でなければ何もしない。投函から配達の間にアイコンが消えていた（`TaskbarCreated` で
+    /// 出し直せなかった等）ときに隠すと、戻す手段の無い窓を作る。`WM_CLOSE` の投函で代用しないのは、
+    /// 同じ隙で `Destroy` へ倒れると**全窓が壊れてプロセスが終わる**から。
+    HideToTrayRequested,
+
     /// ジョブ一覧（#2019）を開く。
     ///
     /// 一覧は**モードレス**（`job_list_dialog` のモジュールコメント）なので開くだけなら

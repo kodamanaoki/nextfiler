@@ -540,7 +540,9 @@ unsafe fn save_all_for_end_session() {
     }
 }
 
-/// 主窓をトレイへ格納する（#1441）。`WM_CLOSE` と `SC_MINIMIZE` の両方がここを通る。
+/// 主窓をトレイへ格納する（#1441）。`WM_CLOSE`・`SC_MINIMIZE`・ホットキーの往復
+/// （`AppMessage::HideToTrayRequested`、#2192）の 3 本がここを通る。主窓に `SW_HIDE` を掛けるのは
+/// ここだけ。
 ///
 /// 利用者にとっては「閉じた」瞬間なので、壊す経路（`WM_DESTROY`）と同じく**隠す前に** config を
 /// 保存する。格納したままシャットダウンされても `WM_DESTROY` は来ない（`WM_ENDSESSION` でも
@@ -550,7 +552,7 @@ unsafe fn save_all_for_end_session() {
 /// # Safety
 ///
 /// `state_ptr` は `hwnd` の `GWLP_USERDATA` か null であること。UI スレッドから呼ぶこと。
-unsafe fn hide_to_tray(hwnd: HWND, state_ptr: *mut WindowState) {
+pub(super) unsafe fn hide_to_tray(hwnd: HWND, state_ptr: *mut WindowState) {
     use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, ShowWindow};
     if !state_ptr.is_null() {
         let state = unsafe { &mut *state_ptr };
