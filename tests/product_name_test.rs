@@ -19,7 +19,7 @@
 //! # 走査の外へ落ちないこと
 //!
 //! 対象は拡張子で絞らない。テキストとして読めなかったファイルだけを外し、その全部が
-//! [`BINARY_ROOT`] の下にあることと、走査数 + 除外数 == 総数を等式で確かめる（#1544 の教訓。
+//! [`common::BINARY_PLACES`] の下にあることと、走査数 + 除外数 == 総数を等式で確かめる（#1544 の教訓。
 //! 除外は *捨てる* 操作なので、間違えると検出漏れ＝黙って通る危険側へ倒れる）。
 
 mod common;
@@ -52,12 +52,6 @@ const ALLOWED: &[(&str, &str)] = &[
         "環境変数名の接頭辞（NEXTFILER_WEBDAV_HOST など）",
     ),
 ];
-
-/// テキストとして読めないファイルが置かれてよい唯一の場所。
-///
-/// 書庫の展開を検証するためのデータ（`.zip` / `.7z` / `.iso` など）。ここ以外に現れたら、
-/// それが本当に走査しなくてよいものか人が決める必要がある。
-const BINARY_ROOT: &str = "tests/fixtures/";
 
 /// リポジトリ内の製品名が [`ALLOWED`] の 3 つのどれかで書かれていること。
 #[test]
@@ -112,12 +106,13 @@ fn the_product_name_is_spelled_one_of_three_ways() {
     );
     let stray: Vec<&String> = skipped
         .iter()
-        .filter(|rel| !rel.starts_with(BINARY_ROOT))
+        .filter(|rel| !common::is_allowed_binary(rel))
         .collect();
     assert!(
         stray.is_empty(),
-        "テキストとして読めないファイルが {BINARY_ROOT} の外にある。\
-         走査しなくてよいものか確かめること:\n{stray:#?}"
+        "テキストとして読めないファイルが {:?} の外にある。\
+         走査しなくてよいものか確かめること:\n{stray:#?}",
+        common::BINARY_PLACES
     );
     for (i, (spelling, why)) in ALLOWED.iter().enumerate() {
         assert!(
