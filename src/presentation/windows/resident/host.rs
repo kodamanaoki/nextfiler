@@ -13,17 +13,18 @@ use std::sync::atomic::{AtomicIsize, Ordering};
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::Shell::{
-    NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_SETVERSION, NIN_SELECT,
-    NOTIFYICON_VERSION_4, NOTIFYICONDATAW, Shell_NotifyIconW,
+    NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION,
+    NIN_SELECT, NOTIFYICON_VERSION_4, NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CREATESTRUCTW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
-    DestroyWindow, GWLP_USERDATA, GetWindowLongPtrW, HMENU, IDI_APPLICATION, LoadIconW, MF_POPUP,
-    MF_SEPARATOR, MF_STRING, PostMessageW, RegisterClassW, RegisterWindowMessageW,
-    SetForegroundWindow, SetWindowLongPtrW, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-    TrackPopupMenuEx, WM_APP, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_HOTKEY, WM_NCCREATE,
-    WM_NULL, WNDCLASSW, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
+    DestroyWindow, GWLP_USERDATA, GetWindowLongPtrW, HICON, HMENU, IDI_APPLICATION, LoadIconW,
+    MF_POPUP, MF_SEPARATOR, MF_STRING, PostMessageW, RegisterClassW, RegisterWindowMessageW,
+    SM_CXSMICON, SetForegroundWindow, SetWindowLongPtrW, TPM_NONOTIFY, TPM_RETURNCMD,
+    TPM_RIGHTBUTTON, TrackPopupMenuEx, WM_APP, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY,
+    WM_DPICHANGED, WM_HOTKEY, WM_NCCREATE, WM_NULL, WNDCLASSW, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
 };
 use windows::core::{PCWSTR, w};
 
@@ -170,9 +171,10 @@ fn add_icon_to_shell(hwnd: HWND) -> bool {
     let mut data = notify_data(hwnd);
     data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
     data.uCallbackMessage = WM_TRAY_CALLBACK;
-    // exe にアイコンリソースが無い（`resources.rc` は SVG だけ）ので、主窓・タスクバーと
-    // 同じ既定のアプリケーションアイコンを使う。
-    data.hIcon = unsafe { LoadIconW(None, IDI_APPLICATION) }.unwrap_or_default();
+    // 通知領域の小アイコンの大きさは、ホスト窓がいる主モニターの DPI で引く（#2193）。
+    // `GetSystemMetrics` はシステム DPI で、サインイン後に主モニターの拡大率を変えると
+    // ずれる。DPI が変わった後の差し替えは `wnd_proc` の `WM_DPICHANGED`。
+    data.hIcon = tray_icon(unsafe { GetDpiForWindow(hwnd) });
     for (dst, src) in data
         .szTip
         .iter_mut()
@@ -195,6 +197,36 @@ fn add_icon_to_shell(hwnd: HWND) -> bool {
         }
     }
     true
+}
+
+/// トレイに出す `HICON`。アプリアイコン（#2193）を `dpi` での通知領域の小アイコン
+/// （`SM_CXSMICON`）の大きさで引き、引けなければ従来の OS 既定アプリケーションアイコンへ倒す。
+///
+/// シェルは `NIM_ADD` / `NIM_MODIFY` で複製するので、ここで返す共有ハンドルの寿命は
+/// 気にしなくてよい（`DestroyIcon` もしない）。
+fn tray_icon(dpi: u32) -> HICON {
+    let size = unsafe { GetSystemMetricsForDpi(SM_CXSMICON, dpi) };
+    crate::presentation::icon_helper::app_icon(size)
+        .unwrap_or_else(|| unsafe { LoadIconW(None, IDI_APPLICATION) }.unwrap_or_default())
+}
+
+/// 主モニター（＝通知領域）の DPI が変わった。出ているアイコンを新しい大きさで差し替える。
+///
+/// シェルは登録時の複製を拡縮して出すので、放置すると 144→96 DPI で 24px を 16px へ
+/// 縮めたぼけた絵になる。ホスト窓は (0,0) にいるので、この通知は主モニターの変化だけ。
+fn on_dpi_changed(hwnd: HWND, dpi: u32) {
+    let Some(state) = (unsafe { state_of(hwnd) }) else {
+        return;
+    };
+    if !state.tray_added {
+        return;
+    }
+    let mut data = notify_data(hwnd);
+    data.uFlags = NIF_ICON;
+    data.hIcon = tray_icon(dpi);
+    if !unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) }.as_bool() {
+        log::warn!("Shell_NotifyIconW(NIM_MODIFY) after WM_DPICHANGED failed");
+    }
 }
 
 /// トレイアイコンを消す。出ていなければ何もしない。
@@ -292,6 +324,10 @@ unsafe extern "system" fn wnd_proc(
                 // 前面なら格納、そうでなければ前面化（往復、#2192）。ログは `on_hotkey` が出す。
                 super::on_hotkey();
                 LRESULT(0)
+            }
+            WM_DPICHANGED => {
+                on_dpi_changed(hwnd, (wparam.0 & 0xFFFF) as u32);
+                DefWindowProcW(hwnd, msg, wparam, lparam)
             }
             WM_TRAY_CALLBACK => {
                 // NOTIFYICON_VERSION_4: lParam 下位語 = イベント、wParam = カーソル座標。

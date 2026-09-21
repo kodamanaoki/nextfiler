@@ -262,3 +262,124 @@ unsafe fn load_stock_icon_copy(siid: SHSTOCKICONID) -> HICON {
 // `placeholder_icon_index`）は #694 で `infrastructure::system_icon` へ移設した。
 // application 層（`item_model` / ロール解決）も参照するため、UI 部品を持たず OS 機能への
 // 接続のみを担うこれらの関数は infrastructure が定義元となる。
+
+// ---------------------------------------------------------------------------
+// アプリアイコン（#2193）
+// ---------------------------------------------------------------------------
+
+/// アプリアイコンのリソース ID（`resources.rc` の `1 ICON "assets/icons/nextfiler.ico"`）。
+///
+/// `RT_GROUP_ICON` の最小 ID なので、Explorer・ジャンプリスト・スタートアップ登録が見る
+/// **exe 自身の既定アイコン**でもある。主窓・ダイアログ・トレイが実行時に引くのも同じ資源。
+pub const APP_ICON_RESOURCE_ID: u16 = 1;
+
+/// アプリアイコンを一辺 `size_px` で引く。**主窓・ダイアログ・トレイの全入口はここから引く**
+/// （`resources.rc` の ID と `LoadImageW` を書く場所はここだけ）。
+///
+/// `LR_SHARED` で読むので (リソース, サイズ) ごとに OS がキャッシュし、呼び出し側は
+/// `DestroyIcon` **しない**（共有ハンドルを壊すと次の呼び出しが壊れる）。`.ico` に無い
+/// サイズを頼むと近いエントリから拡縮されるので、頼む値は `SM_CXSMICON` / `SM_CXICON` を
+/// 対象 DPI で引いたものに限る（100 / 125 / 150% は [`crate::app_icon::SIZES`] に揃えてある）。
+///
+/// 引けないのはリソースが無い（`resources.rc` から `ICON` 行が消えた）ときだけ。`None` を
+/// 返し、呼び出し側は OS 既定のアプリケーションアイコンへ倒す。
+pub fn app_icon(size_px: i32) -> Option<HICON> {
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{IMAGE_ICON, LR_SHARED, LoadImageW};
+
+    unsafe {
+        let instance = GetModuleHandleW(None).ok()?;
+        // `MAKEINTRESOURCE(id)`: 上位語 0 のポインタは ID とみなされる。
+        let name = PCWSTR(APP_ICON_RESOURCE_ID as usize as *const u16);
+        match LoadImageW(
+            Some(instance.into()),
+            name,
+            IMAGE_ICON,
+            size_px,
+            size_px,
+            LR_SHARED,
+        ) {
+            Ok(handle) => Some(HICON(handle.0)),
+            Err(e) => {
+                log::warn!(
+                    "LoadImageW(app icon {APP_ICON_RESOURCE_ID}, {size_px}px) failed: {e:?}"
+                );
+                None
+            }
+        }
+    }
+}
+
+/// トップレベル窓のタイトルバー（`ICON_SMALL`）とタスクバー・Alt+Tab（`ICON_BIG`）の
+/// アイコンを、その窓がいるモニターの `dpi` に合う大きさで付け直す。
+///
+/// クラス登録の `hIcon` / `hIconSm` はシステム DPI の大きさなので、別 DPI のモニターに
+/// 建った窓や `WM_DPICHANGED` で移った窓では拡縮されてぼける。生成直後と `WM_DPICHANGED` の
+/// 2 か所から呼ぶ。引けなければ何もしない（クラスのアイコンのまま）。
+///
+/// # Safety
+/// `hwnd` が生きているトップレベル窓で、UI スレッドから呼ぶこと。
+pub unsafe fn apply_app_icon(hwnd: windows::Win32::Foundation::HWND, dpi: u32) {
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::HiDpi::GetSystemMetricsForDpi;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        ICON_BIG, ICON_SMALL, SM_CXICON, SM_CXSMICON, SendMessageW, WM_SETICON,
+    };
+
+    for (which, metric) in [(ICON_SMALL, SM_CXSMICON), (ICON_BIG, SM_CXICON)] {
+        let size = unsafe { GetSystemMetricsForDpi(metric, dpi) };
+        if let Some(icon) = app_icon(size) {
+            // 戻り値は前のアイコン。共有ハンドルなので破棄しない。
+            unsafe {
+                SendMessageW(
+                    hwnd,
+                    WM_SETICON,
+                    Some(WPARAM(which as usize)),
+                    Some(LPARAM(icon.0 as isize)),
+                )
+            };
+        }
+    }
+}
+
+#[cfg(test)]
+mod app_icon_tests {
+    use super::*;
+    use windows::Win32::Graphics::Gdi::{BITMAP, DeleteObject, GetObjectW};
+    use windows::Win32::UI::WindowsAndMessaging::{GetIconInfo, ICONINFO};
+
+    /// `resources.rc` の `ICON 1` がテストバイナリにも載っていて（`build.rs` の
+    /// `compile_for_everything`）、シェルが要求する全サイズで引けること。
+    ///
+    /// 落ちる条件: `resources.rc` の `ICON` 行が消えた／ID が変わった。`LR_SHARED` は近い
+    /// エントリから拡縮するので、サイズの一致は「そのエントリが `.ico` にある」の検査には
+    /// ならない——そこは `tests/app_icon_test.rs` が `.ico` のディレクトリで守る。
+    #[test]
+    fn the_app_icon_resource_is_loadable_at_every_shell_size() {
+        for &size in crate::app_icon::SIZES.iter() {
+            let icon = app_icon(size as i32)
+                .unwrap_or_else(|| panic!("{size}px のアプリアイコンを引けない"));
+            let mut info = ICONINFO::default();
+            unsafe { GetIconInfo(icon, &mut info) }.expect("GetIconInfo");
+            let mut bmp = BITMAP::default();
+            let got = unsafe {
+                GetObjectW(
+                    info.hbmColor.into(),
+                    std::mem::size_of::<BITMAP>() as i32,
+                    Some(&mut bmp as *mut BITMAP as *mut _),
+                )
+            };
+            // `GetIconInfo` が作るビットマップは呼び出し側が消す（アイコン自体は共有なので消さない）。
+            unsafe {
+                let _ = DeleteObject(info.hbmColor.into());
+                let _ = DeleteObject(info.hbmMask.into());
+            }
+            assert!(got > 0, "{size}px: GetObjectW(hbmColor) が失敗");
+            assert_eq!(
+                (bmp.bmWidth, bmp.bmHeight),
+                (size as i32, size as i32),
+                "{size}px で頼んだアイコンの実寸が違う"
+            );
+        }
+    }
+}

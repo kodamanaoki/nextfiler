@@ -83,7 +83,8 @@ impl DialogHelper {
         use crate::utils::windows::to_pcwstr;
         use windows::Win32::System::LibraryLoader::GetModuleHandleW;
         use windows::Win32::UI::WindowsAndMessaging::{
-            CreateWindowExW, IDC_ARROW, LoadCursorW, RegisterClassW, WNDCLASSW,
+            CreateWindowExW, GetSystemMetrics, IDC_ARROW, LoadCursorW, RegisterClassW, SM_CXICON,
+            WNDCLASSW,
         };
 
         unsafe {
@@ -107,6 +108,13 @@ impl DialogHelper {
                 hbrBackground: windows::Win32::Graphics::Gdi::HBRUSH(
                     (windows::Win32::Graphics::Gdi::COLOR_WINDOW.0 + 1) as *mut core::ffi::c_void,
                 ),
+                // タイトルバーのアプリアイコン（#2193）。`WNDCLASSW` に `hIconSm` は無いが、
+                // `hIcon` がリソース由来（`LR_SHARED`）なら OS が同じリソースから小アイコンを
+                // 探す。クラスは最初のダイアログで 1 回だけ登録されるので、ここは DPI を
+                // 問わずシステム DPI の大きさ（タイトルバーの小アイコンは DWM が拡縮する）。
+                // 引けなければ NULL＝OS 既定のアプリケーションアイコン。
+                hIcon: crate::presentation::icon_helper::app_icon(GetSystemMetrics(SM_CXICON))
+                    .unwrap_or_default(),
                 ..Default::default()
             };
 
