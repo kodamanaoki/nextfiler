@@ -246,8 +246,8 @@ pub struct ToastColors {
 | --- | --- |
 | 判定 | `show()` が `IsWindowVisible(parent)` を見る。偽なら窓を建てず `pending` へ積んで返す（履歴 §10 には積む——格納中でも履歴ダイアログは開ける） |
 | 復帰 | 主窓の `WM_SHOWWINDOW(wParam != 0)` が `AppMessage::ToastsFlushRequested` を**投函**し、その腕が `flush_pending()` を呼ぶ。`flush_pending()` は可視を再確認してから `pending` を来た順に `present()` する（投函から処理までの間に再び隠れていたら持ち続ける） |
-| 合流点 | 主窓を戻す `ShowWindow` は `resident::bring_to_front` / `show_hidden_windows` / `placement::center_window_on_primary` の `SW_RESTORE` と複数あるが、どれも `ShowWindow` の中で `WM_SHOWWINDOW` へ同期に合流するので受け口は 1 つ |
-| 投函にする理由 | `WM_SHOWWINDOW` は `ShowWindow` の中で同期に届き、その `ShowWindow` を呼ぶ `bring_to_front` の呼び手（IPC の腕）は `&mut WindowState` を握っている。腕の中で `state_ptr` から借り直すと借用が重なる（#1940 の族） |
-| 上限 | 設けない（表示中の積み上げも元々無制限。履歴は 50 件で頭打ち） |
+| 合流点 | 主窓を戻す側は `resident::bring_to_front` / `show_hidden_windows` の 2 か所だが、`ShowWindow` / `SetWindowPlacement` / `SWP_SHOWWINDOW` のどれで戻しても `WM_SHOWWINDOW` へ同期に合流するので受け口は 1 つ（`placement::center_window_on_primary` の `SW_RESTORE` は最大化／最小化中だけで、隠れた窓——`showCmd == SW_HIDE`——では通らない） |
+| 投函にする理由 | (1) `WM_SHOWWINDOW` は `ShowWindow` の中で同期に届き、その `ShowWindow` を呼ぶ `bring_to_front` の呼び手（IPC の腕）は `&mut WindowState` を握っている。腕の中で `state_ptr` から借り直すと借用が重なる（#1940 の族）。(2) このメッセージは表示される**直前**に届くので、その場で `IsWindowVisible` を見ても偽のまま——投函して 1 段外へ出すことで `flush_pending()` の可視再確認が真になる |
+| 上限 | 設けない。表示中の積み上げは 3 秒で自然消滅するが、保留は復帰まで 1 件も減らないので性質は同じでない——N 件溜まれば復帰時に N 枚が同時に縦積みで出て同時に消える（`next_position` は窓の上端を越えても止まらない）。現状のトースト発生源は利用者起点（ジョブ完了・起動時の 3 種）で件数が小さく、履歴（50 件）で後から辿れるため、上限は足していない。格納中に多数の通知が積まれる使い方が出てきたら、そのときに上限か要約を決める |
 | 対象外 | 表示中に出したトーストは主窓を `SW_HIDE` しても連鎖で隠れない（実測）が、数秒で自然消滅するので手当てしない |
 

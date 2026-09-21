@@ -818,8 +818,8 @@ mod tests {
     /// どちらかが消えても保留の単体テストは全部通る——`flush_pending` を呼ぶ者が誰も
     /// いなくなるだけで、症状は「格納中に来た通知が復帰後も永久に出ない」。実機で格納中に
     /// 通知を起こさないと見えないので、ここで固定する。`WM_SHOWWINDOW` の腕を見るのは、
-    /// 主窓を戻す `ShowWindow` が複数箇所（`resident` / `placement`）にあり、そのどれもが
-    /// 同期にこのメッセージへ合流するため（戻す側を数えて回るより 1 か所で受ける）。
+    /// 主窓を戻す側（`resident::bring_to_front` / `show_hidden_windows`）が複数あり、
+    /// どれで戻しても同期にこのメッセージへ合流するため（戻す側を数えて回るより 1 か所で受ける）。
     #[test]
     fn the_main_window_flushes_held_toasts_when_it_is_shown() {
         let lifecycle = crate::source_of!("../windows/main_window/lifecycle.rs");

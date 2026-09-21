@@ -432,11 +432,13 @@ pub unsafe fn handle(
         }
         // 主窓が表示へ戻った（#2200）。トレイ格納（`hide_to_tray`）と `--tray` の隠し起動
         // （#2191）の間にトーストは `ToastManager` が保留しているので、ここで流す。戻す側は
-        // `resident::bring_to_front` / `show_hidden_windows` / `center_window_on_primary` の
-        // `SW_RESTORE` と複数あるが、どれも `ShowWindow` の中でこのメッセージへ合流する。
+        // `resident::bring_to_front` と `show_hidden_windows` の 2 か所だが、`ShowWindow` /
+        // `SetWindowPlacement` / `SWP_SHOWWINDOW` のどれで戻してもこのメッセージへ合流する。
         // `wParam == 0` は隠す側（`SW_HIDE`）なので何もしない。ここで `state_ptr` を触らず
-        // **投函**するのは、この同期送信の外側で IPC の腕が `&mut WindowState` を握っているため
-        // （`AppMessage::ToastsFlushRequested` の doc）。`DefWindowProc` へは流す（`None`）。
+        // **投函**するのは、(1) この同期送信の外側で IPC の腕が `&mut WindowState` を握っている
+        // ため（`AppMessage::ToastsFlushRequested` の doc）、(2) このメッセージは表示される
+        // **直前**に届くので、この場で `IsWindowVisible` を見ても偽のままのため。
+        // `DefWindowProc` へは流す（`None`）。
         WM_SHOWWINDOW => {
             if wparam.0 != 0 {
                 use crate::presentation::windows::main_window::app_message::{
