@@ -118,6 +118,12 @@ FS 境界でのパス連結には `fs_boundary_path` の規約を用いる。
 
 `OleInitialize` / `OleUninitialize` は別の API 対で、`RegisterDragDrop`（D&D）の前提でもあるため `ComScope` では表せない。メインウィンドウが対称に扱う。
 
+### 1.10 Win32 ハンドルの寿命
+
+**`CreateFileW` が返した `HANDLE` の寿命を型に預けるときは `windows::core::Owned<HANDLE>` を使う。自前の RAII 包みを書かない。** `Owned::new` は `unsafe` で（所有権が自分にあることを呼び出し側が保証する）、`Drop` が `CloseHandle` を呼び、`Deref` で `*handle` をそのまま API へ渡せる。`authenticode.rs` と `zone_identifier.rs` に同じ形の私的な包みが重複していたのを #2182 で寄せた。
+
+`HANDLE` 以外の資源（`CryptCATAdminAcquireContext2` の文脈など）は解放 API が別で、`Free` 実装があればそれも `Owned<T>` で表せる。無ければそのモジュール内の包み（`CatAdminHandle` 等）のまま。既存の手動 `CloseHandle`（`local_filesystem/crud.rs` / `link.rs` / `directory_watcher.rs`）は挙動不変のため据え置きで、触るときに `Owned` へ寄せる。
+
 ---
 
 ## 2. Git 運用ルール

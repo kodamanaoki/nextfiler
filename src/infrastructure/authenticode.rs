@@ -30,8 +30,8 @@ use std::time::SystemTime;
 use windows::Win32::Foundation::{
     CERT_E_CHAINING, CERT_E_EXPIRED, CERT_E_PURPOSE, CERT_E_REVOKED, CERT_E_UNTRUSTEDROOT,
     CERT_E_UNTRUSTEDTESTROOT, CERT_E_WRONG_USAGE, CRYPT_E_REVOCATION_OFFLINE,
-    CRYPT_E_SECURITY_SETTINGS, CloseHandle, GENERIC_READ, GetLastError, HANDLE, HWND,
-    TRUST_E_BAD_DIGEST, TRUST_E_EXPLICIT_DISTRUST, TRUST_E_NOSIGNATURE, TRUST_E_PROVIDER_UNKNOWN,
+    CRYPT_E_SECURITY_SETTINGS, GENERIC_READ, GetLastError, HANDLE, HWND, TRUST_E_BAD_DIGEST,
+    TRUST_E_EXPLICIT_DISTRUST, TRUST_E_NOSIGNATURE, TRUST_E_PROVIDER_UNKNOWN,
     TRUST_E_SUBJECT_FORM_UNKNOWN, TRUST_E_SUBJECT_NOT_TRUSTED,
 };
 use windows::Win32::Security::Cryptography::Catalog::{
@@ -52,7 +52,7 @@ use windows::Win32::Storage::FileSystem::{
     FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO, FileBasicInfo,
     FileIdInfo, FileStandardInfo, GetFileInformationByHandleEx, OPEN_EXISTING,
 };
-use windows::core::{PCWSTR, w};
+use windows::core::{Owned, PCWSTR, w};
 
 /// `WinVerifyTrust` の `hwnd` に渡す「UI を出さない」印（`INVALID_HANDLE_VALUE`）。
 ///
@@ -130,11 +130,12 @@ unsafe fn file_identity(wide: &[u16]) -> Option<FileIdentity> {
             None,
         )
         .ok()?;
-        let handle = FileHandle(handle);
+        // 所有権を包みに預けて、以後どの経路でも `CloseHandle` を忘れない（#2182）。
+        let handle = Owned::new(handle);
 
         let mut id = FILE_ID_INFO::default();
         GetFileInformationByHandleEx(
-            handle.0,
+            *handle,
             FileIdInfo,
             &mut id as *mut FILE_ID_INFO as *mut core::ffi::c_void,
             std::mem::size_of::<FILE_ID_INFO>() as u32,
@@ -143,7 +144,7 @@ unsafe fn file_identity(wide: &[u16]) -> Option<FileIdentity> {
 
         let mut basic = FILE_BASIC_INFO::default();
         GetFileInformationByHandleEx(
-            handle.0,
+            *handle,
             FileBasicInfo,
             &mut basic as *mut FILE_BASIC_INFO as *mut core::ffi::c_void,
             std::mem::size_of::<FILE_BASIC_INFO>() as u32,
@@ -152,7 +153,7 @@ unsafe fn file_identity(wide: &[u16]) -> Option<FileIdentity> {
 
         let mut standard = FILE_STANDARD_INFO::default();
         GetFileInformationByHandleEx(
-            handle.0,
+            *handle,
             FileStandardInfo,
             &mut standard as *mut FILE_STANDARD_INFO as *mut core::ffi::c_void,
             std::mem::size_of::<FILE_STANDARD_INFO>() as u32,
@@ -306,19 +307,19 @@ unsafe fn verify_catalog(wide: &[u16]) -> Option<SignatureReport> {
             None,
         )
         .ok()?;
-        let file = FileHandle(file);
+        let file = Owned::new(file);
 
         // 1 回目は必要長を得るための呼び出しで、バッファ不足として**失敗が返る**。
         // ここで `?` すると常に諦めることになる。
         let mut hash_len: u32 = 0;
-        let _ = CryptCATAdminCalcHashFromFileHandle2(admin.0, file.0, &mut hash_len, None, None);
+        let _ = CryptCATAdminCalcHashFromFileHandle2(admin.0, *file, &mut hash_len, None, None);
         if hash_len == 0 {
             return None;
         }
         let mut hash = vec![0u8; hash_len as usize];
         CryptCATAdminCalcHashFromFileHandle2(
             admin.0,
-            file.0,
+            *file,
             &mut hash_len,
             Some(hash.as_mut_ptr()),
             None,
@@ -350,7 +351,7 @@ unsafe fn verify_catalog(wide: &[u16]) -> Option<SignatureReport> {
             pcwszCatalogFilePath: PCWSTR(info.wszCatalogFile.as_ptr()),
             pcwszMemberTag: PCWSTR(tag.as_ptr()),
             pcwszMemberFilePath: PCWSTR(wide.as_ptr()),
-            hMemberFile: file.0,
+            hMemberFile: *file,
             pbCalculatedFileHash: hash.as_mut_ptr(),
             cbCalculatedFileHash: hash_len,
             hCatAdmin: admin.0,
@@ -387,17 +388,6 @@ impl Drop for CatalogContext {
     fn drop(&mut self) {
         unsafe {
             let _ = CryptCATAdminReleaseCatalogContext(self.admin, self.context, 0);
-        }
-    }
-}
-
-/// `CreateFileW` のハンドル。
-struct FileHandle(HANDLE);
-
-impl Drop for FileHandle {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = CloseHandle(self.0);
         }
     }
 }
@@ -931,8 +921,8 @@ mod tests {
                 None,
             )
             .unwrap();
-            SetFileTime(handle, None, None, Some(&ft)).unwrap();
-            let _ = CloseHandle(handle);
+            let handle = Owned::new(handle);
+            SetFileTime(*handle, None, None, Some(&ft)).unwrap();
         }
     }
 
