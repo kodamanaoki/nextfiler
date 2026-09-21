@@ -66,8 +66,11 @@ impl PaneManager {
     /// ではなくデュアルペイン⇔単一ペインのモード切替で、切り替えた分だけ記録されると、
     /// 右ペインの枚数ぶんで左ペインの履歴が押し流されてしまう。
     ///
-    /// タブは**index 昇順**で積む——復元は LIFO で取り出すため、最後に積んだ（＝末尾の）タブ
-    /// から先に戻り、繰り返せば元の並び順に復元できる。
+    /// タブは **index 降順**で積む——`tab_ops::close_tabs` の一括クローズと同じ順で、復元は LIFO
+    /// なので先頭のタブから順に戻り、元の位置へ 1 枚ずつ挿すと繰り返しで元の並びに戻る
+    /// （`bulk_closed_tabs_reopen_in_their_original_order` が固定する契約）。昇順に積むと
+    /// 末尾のタブから戻って既存のタブと交互に挟まる。今の呼び出し元は 1 枚のペインだけだが、
+    /// 順序は呼び出し元でなくここの契約にしておく。
     ///
     /// ロール解決の後始末（`RolesController::cleanup_roles_for_view`）は呼ばない——このメソッドは
     /// `WindowState` を持たないため、呼び出し側の責務のまま残す。
@@ -75,7 +78,7 @@ impl PaneManager {
         let Some(pane) = self.panes.get(pane_index) else {
             return;
         };
-        for (tab_index, tab) in pane.tabs.iter().enumerate() {
+        for (tab_index, tab) in pane.tabs.iter().enumerate().rev() {
             self.closed_tabs
                 .push(ClosedTab::capture(pane_index, tab_index, tab));
         }
@@ -230,5 +233,43 @@ mod tests {
         for dim in dims {
             assert_eq!(*dim.lock().unwrap(), 51);
         }
+    }
+
+    /// ペインごと閉じたときの記録は **index 降順**で積む（#1343）——`tab_ops::close_tabs` の
+    /// 一括クローズと同じ順で、LIFO で取り出すと先頭のタブから戻る。今の呼び出し元は 1 枚の
+    /// ペインだけなので、複数枚の順序はここで直接固定する（昇順に積むと末尾から戻る）。
+    #[test]
+    fn remove_pane_records_its_tabs_so_that_the_first_tab_pops_first() {
+        use crate::domain::virtual_path::VirtualPath;
+
+        let mut state = create_test_state();
+        push_second_pane(&mut state);
+        for name in [r"D:\one", r"D:\two"] {
+            state.ui.pane_manager.panes[1]
+                .add_tab(VirtualPath::from_physical(std::path::PathBuf::from(name)));
+        }
+        let expected: Vec<VirtualPath> = state.ui.pane_manager.panes[1]
+            .tabs
+            .iter()
+            .map(|tab| tab.navigator.get_current_path().clone())
+            .collect();
+
+        state.ui.pane_manager.remove_pane(1);
+
+        assert_eq!(state.ui.pane_manager.panes.len(), 1);
+        assert_eq!(state.ui.pane_manager.closed_tabs().len(), 3);
+        let popped: Vec<(usize, VirtualPath)> = std::iter::from_fn(|| {
+            state
+                .ui
+                .pane_manager
+                .pop_closed_tab()
+                .map(|closed| (closed.tab_index, closed.path))
+        })
+        .collect();
+        assert_eq!(
+            popped,
+            expected.into_iter().enumerate().collect::<Vec<_>>(),
+            "先頭のタブ（index 0）から順に取り出せる"
+        );
     }
 }

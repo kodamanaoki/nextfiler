@@ -490,6 +490,41 @@ mod tests {
         assert_eq!(closed.pane_index, 0);
     }
 
+    /// 2 ペイン → 1 ペインのモード切替で消える右ペインのタブは**記録しない**（#1343）。
+    ///
+    /// 「閉じる」ではなくモード切替で、記録すると右ペインの枚数ぶん左ペインの履歴が押し流される
+    /// （`PaneManager::remove_pane` の解説）。`truncate(1)` を `remove_pane` へ寄せる変更が
+    /// この理由ごと退行になるので、ここで固定する。対照は上の帯クリック（記録される）。
+    #[test]
+    fn switching_to_single_pane_does_not_record_the_dropped_tabs() {
+        use crate::presentation::windows::window_state::pane_test_support::push_second_pane;
+
+        let mut state = state_with_tabs(0);
+        push_second_pane(&mut state);
+        state.ui.pane_manager.panes[1].add_tab(
+            crate::domain::virtual_path::VirtualPath::from_physical(std::path::PathBuf::from(
+                "E:\\x",
+            )),
+        );
+        assert_eq!(
+            state.ui.pane_manager.panes[1].tabs.len(),
+            2,
+            "前提: 右ペインに 2 枚"
+        );
+
+        PaneLifecycleController::set_dual_mode(&mut state, false, HWND(std::ptr::null_mut()));
+
+        assert_eq!(
+            state.ui.pane_manager.panes.len(),
+            1,
+            "前提: 1 ペインになった"
+        );
+        assert!(
+            state.ui.pane_manager.closed_tabs().is_empty(),
+            "モード切替で消えたタブは記録しない"
+        );
+    }
+
     /// ペインの最後の 1 枚を帯から閉じてペインごと畳んでも記録される（#1343）。
     #[test]
     fn closing_the_last_tab_of_a_pane_records_it() {

@@ -778,22 +778,27 @@ pub unsafe fn duplicate_tab(
 /// `SeedOrigin::Reopen` の `TabSeed` を渡すだけで済む——設定 `window.new_tab_position`
 /// （#1994）を通さない分岐はあちら側が持つ。
 ///
-/// ペインがもう無ければ何もしない（`pop_closed_tab` で取り出した記録は捨ててよい——復元先が
-/// 無いので戻しようがない）。
+/// 「同じペイン」はペイン番号で見る近似。左ペインの最後の 1 枚を閉じると右ペインが 0 番へ昇格
+/// するので、昇格前に閉じた記録は番号どおりに「同じ／別」へ振り分けられ、位置が元とずれうる。
+/// ずれるのは挿す位置だけ（タブ自体は戻る）で、ペインに番号以外の同一性が無いのでこれ以上は
+/// 追わない。
+///
+/// ペインがもう無ければ記録に触らず何もしない。
 ///
 /// # Safety
 /// Win32 window operations for tab management.
 pub unsafe fn reopen_closed_tab(state: &mut WindowState, window: HWND, pane_index: usize) {
-    let Some(closed) = state.ui.pane_manager.pop_closed_tab() else {
+    let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
         return;
     };
-    let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
+    let pane_len = pane.tabs.len();
+    let Some(closed) = state.ui.pane_manager.pop_closed_tab() else {
         return;
     };
     let index = if closed.pane_index == pane_index {
         closed.tab_index
     } else {
-        pane.tabs.len()
+        pane_len
     };
     let seed = TabSeed {
         origin: SeedOrigin::Reopen { index },

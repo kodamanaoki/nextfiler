@@ -354,6 +354,12 @@ impl DirWatcherController {
     /// タブが消えると画面に何も残らない。名前は [`display_safe`] を通す (#1987)——消えたのが
     /// `photo\u{202E}gnp.exe` のような名前でも、綴りをそのまま出さない。
     ///
+    /// **閉じたタブの記録（#1343）には残さない。** `close_tabs` は 1 枚ぶんを積むが、ここで閉じる
+    /// のは「確かに消えている」と判定した場所——記録に残すと、「閉じたタブを開き直す」がその場所を
+    /// 開いて列挙に失敗し、同じ判定でまた閉じて**同じ記録が先頭へ戻り続ける**（セルフレビュー
+    /// high）。その下にある、利用者が自分で閉じたタブへは二度と届かない。閉じた直後に積まれた
+    /// 1 件を取り出して捨てる。
+    ///
     /// [`tab_ops::close_tabs`]: crate::presentation::keyboard::tab_ops::close_tabs
     /// [`display_safe`]: crate::domain::suspicious_name::display_safe
     fn close_gone_tab(state: &mut WindowState, window: HWND, pane_index: usize) -> bool {
@@ -371,6 +377,9 @@ impl DirWatcherController {
         } {
             return false;
         }
+        // 消えた場所は開き直せない（上の解説）。`close_tabs` が `&[active]` で積むのは
+        // ちょうど 1 件なので、その 1 件を捨てる。
+        let _ = state.ui.pane_manager.pop_closed_tab();
 
         if let Some(toast) = &mut state.ui.toast_manager {
             toast.show(ToastOptions::info(crate::fl!(
@@ -1386,6 +1395,38 @@ mod tests {
             paths[0],
             VirtualPath::from_physical(PathBuf::from("C:\\")),
             "残るのは消えていない側のタブ（閉じたのは `D:\\one` の 1 枚）"
+        );
+    }
+
+    /// 自動で閉じたタブは**閉じたタブの記録（#1343）に残らない**。
+    ///
+    /// 残すと「開き直す」→ 列挙失敗 → 同じ判定でまた閉じる → 同じ記録が先頭へ戻る、の空転に
+    /// なり、その下の記録へ届かない。対照として、同じ足場で利用者が閉じたときは記録される
+    /// ことを先に見る——これが無いと「そもそも記録されない」変異と区別できない。
+    #[test]
+    fn a_tab_closed_because_its_folder_is_gone_is_not_recorded_for_reopening() {
+        use crate::domain::config::WATCH_ON_FOLDER_GONE_CLOSE_TAB;
+
+        let mut by_user = state_with_action(Some(WATCH_ON_FOLDER_GONE_CLOSE_TAB));
+        unsafe {
+            crate::presentation::keyboard::tab_ops::close_active_tab(
+                &mut by_user,
+                HWND(std::ptr::null_mut()),
+            )
+        };
+        assert_eq!(
+            by_user.ui.pane_manager.closed_tabs().len(),
+            1,
+            "対照: 利用者が閉じれば記録される"
+        );
+
+        let mut state = state_with_action(Some(WATCH_ON_FOLDER_GONE_CLOSE_TAB));
+        DirWatcherController::apply_fallback(&mut state, HWND(std::ptr::null_mut()), 0, ancestor);
+
+        assert_eq!(tab_paths(&state).len(), 1, "前提: 自動で閉じている");
+        assert!(
+            state.ui.pane_manager.closed_tabs().is_empty(),
+            "消えた場所は開き直せないので記録に残さない"
         );
     }
 
