@@ -150,6 +150,11 @@ dispatch_commands! {
             )
         };
     }
+    menu::IDM_TAB_REOPEN_CLOSED => {
+        unsafe {
+            crate::presentation::keyboard::tab_ops::reopen_closed_tab_in_active_pane(state, window)
+        };
+    }
     menu::IDM_TAB_MOVE_LEFT => {
         crate::presentation::keyboard::tab_ops::move_active_tab(state, false);
     }

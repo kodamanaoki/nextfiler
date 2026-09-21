@@ -422,6 +422,8 @@ define_menu_ids! {
     IDM_TAB_CLOSE_LEFT;
     /// アクティブタブより右のタブをすべて閉じる（#1428）。
     IDM_TAB_CLOSE_RIGHT;
+    /// 直近に閉じたタブを開き直す（#1343）。履歴（`PaneManager::closed_tabs`）が空なら何もしない。
+    IDM_TAB_REOPEN_CLOSED;
     /// アクティブタブを 1 つ左へ動かす（#1428）。ドラッグ並べ替え（#901）のキーボード版で、
     /// 端では何もしない（巡回しない）。
     IDM_TAB_MOVE_LEFT;
