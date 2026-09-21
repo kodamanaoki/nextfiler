@@ -183,6 +183,18 @@ pub enum AppMessage {
     NewTab {
         pane_index: usize,
     },
+    /// タブバーの右クリックメニューで「閉じたタブを開き直す」が選ばれた（#1343）。
+    /// [`NewTab`](Self::NewTab) と同じく**押したタブに依らずペインだけを運ぶ**——非アクティブ側の
+    /// 帯（余白を含む）を押したときに、アクティブペインへ戻っては困る。受信側は
+    /// [`tab_ops::reopen_closed_tab`] へ流す（コマンド `reopen-closed-tab` はアクティブペイン版の
+    /// [`tab_ops::reopen_closed_tab_in_active_pane`] で同じ関数へ合流する）。
+    ///
+    /// [`tab_ops::reopen_closed_tab`]: crate::presentation::keyboard::tab_ops::reopen_closed_tab
+    /// [`tab_ops::reopen_closed_tab_in_active_pane`]:
+    ///     crate::presentation::keyboard::tab_ops::reopen_closed_tab_in_active_pane
+    ReopenClosedTab {
+        pane_index: usize,
+    },
     /// ファイルドラッグがタブの上で滞留した（#1498）。そのタブへ切り替えて、ドラッグしたまま
     /// 切替先のフォルダーへ落とせるようにする。
     ///

@@ -1649,14 +1649,14 @@ mod tests {
                         (key, label_of(key))
                     })
                     .collect();
-            assert_eq!(tab_menu.len(), 6, "タブの右クリックメニューの項目数");
+            assert_eq!(tab_menu.len(), 7, "タブの右クリックメニューの項目数");
             measured +=
                 collect_duplicates(locale, "タブ（コンテキスト）", &tab_menu, &mut violations);
         }
         // 空回り防止。ロケールごとにメニューバー 8 + 項目 74 + サブメニュー 8 + ツリー余白 3
-        // + タブ 6 を測る。
+        // + タブ 7 を測る。
         assert!(
-            measured >= 184,
+            measured >= 186,
             "アクセスキーを {measured} 件しか測れていない（レイアウトかカタログの読み出しが壊れている）"
         );
         assert!(
