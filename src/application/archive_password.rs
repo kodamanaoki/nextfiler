@@ -11,11 +11,12 @@
 //!
 //! # 尋ねるのは利用者が始めた経路だけ
 //!
-//! ここは**預かるだけで尋ねない**。プロンプトを出すのは
-//! [`ArchivePasswordSource`](crate::domain::file_system::ArchivePasswordSource) を渡された
-//! 経路——展開コマンドと、`archive://` を開こうとして「鍵が要る」で失敗したナビゲーション
-//! ——の 2 つだけである。provider は預かっている鍵を黙って使うだけで、無ければ従来どおり
-//! 失敗する。
+//! ここは**預かるだけで尋ねない**。プロンプトを出すのは利用者が明示的に始めた 4 経路
+//! ——展開コマンドと書庫から外へのコピー／移動（#2187。どちらも
+//! [`ArchivePasswordSource`](crate::domain::file_system::ArchivePasswordSource) を渡される）、
+//! `archive://` を開こうとして「鍵が要る」で失敗したナビゲーション、明示コマンド
+//! 「書庫のパスワードを入力」（#2177）——だけである。provider は預かっている鍵を黙って
+//! 使うだけで、無ければ従来どおり失敗する。経路ごとの預け方は [`ArchivePassword::set`] を参照。
 //!
 //! provider 自身に尋ねさせると、サムネイル生成・内容検索・ネストした書庫への進入といった
 //! **利用者が始めていない走査**からモーダルが飛び出す。どれもワーカースレッドから
@@ -264,9 +265,27 @@ impl ArchivePassword {
     /// 預け先を増やすものではない。一時パスしか持たない呼び出し側は
     /// [`identity_for`](Self::identity_for) で読み替えてから渡す。
     ///
-    /// 預けるのは**実際に通ったことが分かった鍵だけ**にする（`ArchivePasswordSource` の
-    /// `accept`）。入力された時点で預けると、打ち間違いがそのまま次の一覧・プレビューへ
-    /// 引き継がれ、「1 度間違えるとその書庫は開けないまま」になる。
+    /// # 預け方は経路によって 2 通り（#2188）
+    ///
+    /// 守る規律は 1 つ——**通ったと分からない鍵を預かりに残したまま終えない**。入力された値が
+    /// 残ると、打ち間違いがそのまま次の一覧・プレビューへ引き継がれ、「1 度間違えるとその
+    /// 書庫は開けないまま」になる。ただし**いつ預けるか**は、鍵を試す手段が預かり所を通るか
+    /// どうかで分かれる。
+    ///
+    /// - **確かめてから預ける**——展開（`with_archive_password`）。形式へ鍵を直接渡して試せる
+    ///   ので、通った鍵だけを `ArchivePasswordSource::accept` で預ける。拒否された鍵は
+    ///   `JobArchivePassword::password` が `retry` で尋ねる直前に捨てる。
+    /// - **預けてから試す**——provider が預かり所からしか鍵を受け取らない
+    ///   （[`password_for`](Self::password_for)）ため、確かめる手段が「預けてもう 1 度読む」こと
+    ///   そのものである経路。打ち間違いが残らないのは、それぞれが捨てる責務を持つため:
+    ///   - 列挙の失敗から来るプロンプト（`DirectoryListingController::open_archive_password`）は
+    ///     預けて開き直し、次の失敗が `ArchivePasswordIncorrect` で戻ったら**尋ねる直前**に
+    ///     捨てる（#1961。投函時に捨てると、別ペインが先に答えた正しい鍵まで巻き添えになる）。
+    ///   - 書庫から外へのコピー／移動（`ArchiveFileSystem::open_read_with_password`、#2187）は
+    ///     仮に預けて読み直し、通れば `accept` で確定、拒否されれば**同じ関数の中で**捨てる。
+    ///   - 明示コマンド（`ArchivePasswordController::open_entry`、#2177）は預けるだけで自分では
+    ///     捨てない。間違えていれば、一覧なら次の `Incorrect` を列挙側の規律が捨て、プレビュー
+    ///     なら「預かっているパスワードが違います」が出て同じコマンドで上書きする。
     pub fn set(&self, identity: &ArchiveIdentity, password: Option<String>) {
         let Ok(mut entries) = self.entries.write() else {
             return;
