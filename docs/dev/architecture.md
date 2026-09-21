@@ -268,7 +268,7 @@ src/
 │   ├── constants.rs               # 定数定義（レイアウト・タイマー等）
 │   ├── dark_mode.rs               # ダークモード判定・適用
 │   ├── theme.rs                   # テーマ管理（配色。+ color_tokens / typography）
-│   ├── icon_helper.rs             # ファイルアイコン取得
+│   ├── icon_helper.rs             # ファイルアイコン取得・アプリアイコン（#2193）
 │   ├── image_loader.rs            # SVG/画像のロードと描画
 │   ├── glyph_icon.rs              # Segoe Fluent Icons グリフ → HICON
 │   ├── gdiplus.rs                 # GDI+ による角丸のアンチエイリアス描画
@@ -674,7 +674,7 @@ FS はサポートする能力だけを実装し、`FileSystem` 側のアクセ�
 | `keyboard_handler.rs`   | キーボードハンドラー統合       |
 | `theme.rs`              | テーマ管理（配色）。`theme/color_tokens.rs` に Fluent カラートークン、`theme/typography.rs` に Windows 11 タイプランプを分割。詳細: [`specs/ui/theme.md`](specs/ui/theme.md) |
 | `dark_mode.rs`          | ダークモードの判定・適用。詳細: [`specs/ui/theme.md`](specs/ui/theme.md) |
-| `icon_helper.rs`        | ファイルアイコン取得         |
+| `icon_helper.rs`        | ファイルアイコン取得・アプリアイコン（#2193） |
 | `image_loader.rs`       | SVG/画像のロードと描画       |
 | `glyph_icon.rs`         | Segoe Fluent Icons のグリフを `HICON` へ描画する |
 | `gdiplus.rs`            | GDI+ による角丸のアンチエイリアス描画（#675） |
