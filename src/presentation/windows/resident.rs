@@ -26,8 +26,10 @@
 //!
 //! × / `Alt+F4`（`DefWindowProc` → `WM_CLOSE`）、`IDM_FILE_EXIT`（`WM_CLOSE` の投函）、
 //! `Esc` の終了確認（`WM_CLOSE` の送信）、最小化（`WM_SYSCOMMAND` / `SC_MINIMIZE`）はすべて
-//! `lifecycle.rs` で [`CloseDisposition::decide`] を引く。ここ以外で `DestroyWindow` を
-//! 主窓に直接呼ぶ経路を作ると、その経路だけ格納をすり抜ける。
+//! `lifecycle.rs` で [`CloseDisposition::decide`] を引く。ホットキーの往復（#2192）だけは
+//! `app_messages.rs` の `HideToTrayRequested` の腕で同じ判定を引き直して `hide_to_tray` に入る
+//! （壊す側は無い）。ここ以外で `DestroyWindow` を主窓に直接呼ぶ経路を作ると、その経路だけ
+//! 格納をすり抜ける。
 //!
 //! ## 設定の反映
 //!
@@ -287,7 +289,8 @@ impl HotkeyAction {
 ///
 /// 「前面にある」は `GetForegroundWindow()` が**台帳の主窓そのもの**であること。モーダルダイアログや
 /// ジョブ一覧が前面なら前面化側へ倒す——主窓だけ隠れてダイアログが画面に残る形（`SW_HIDE` は
-/// owned popup へ連鎖しない、#2200）を作らない。
+/// owned popup へ連鎖しない、#2200）を作らない。前面でない窓がモーダルを出している（多窓）
+/// 場合は、その窓だけ受け側（`HideToTrayRequested` の腕）が `IsWindowEnabled` で除く。
 pub fn on_hotkey() {
     use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
     let foreground = unsafe { GetForegroundWindow() };
@@ -310,7 +313,9 @@ pub fn on_hotkey() {
 /// `AppMessage::HideToTrayRequested` を**投函**する——ホスト窓の wnd_proc は `WindowState` を
 /// 持たず、ポップアップメニューのモーダルループ中に届くこともあるので、同期に主窓の状態を
 /// 触れない（[`quit_all`] と同じ）。受け側が `CloseDisposition` を引き直すので、投函から配達の
-/// 間にアイコンが消えていても（`TaskbarCreated` で出し直せなかった等）隠さない。
+/// 間にアイコンが消えていても（`TaskbarCreated` で出し直せなかった等）隠さない。モーダルに
+/// 押さえられている窓（`IsWindowEnabled` が偽）も受け側が除く——× / 最小化と違って投函は無効化
+/// された窓にも届くので、そのまま隠すとダイアログだけが画面に浮く。
 ///
 /// 順は [`window_registry::end_session_save_order`](super::window_registry::end_session_save_order)
 /// （最後にアクティブだった窓が末尾）——`save_config` は後に書いた窓が `[window]` を決めるので、
@@ -437,6 +442,15 @@ mod tests {
         assert!(
             recheck < hide,
             "引き直しが `hide_to_tray` より後にある（隠してから見ても遅い）"
+        );
+        // 無効化された窓（モーダルが押さえている）は隠さない。× / 最小化は利用者入力なので
+        // 無効化された窓に届かないが、投函は届く——落とすと多窓でダイアログだけが画面に浮く。
+        let enabled = arm_body
+            .find("IsWindowEnabled(hwnd)")
+            .expect("`HideToTrayRequested` の腕が `IsWindowEnabled` を見ていない");
+        assert!(
+            enabled < hide,
+            "`IsWindowEnabled` の判定が `hide_to_tray` より後にある"
         );
     }
 
