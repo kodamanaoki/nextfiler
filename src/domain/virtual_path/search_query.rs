@@ -398,13 +398,13 @@ impl SearchQuery {
     /// 同じ走査経路へ倒す。内容語があればそちらを送り、名前は後段で絞る（従来どおり）。
     pub fn server_search_needle(&self) -> Option<&str> {
         if !self.content.is_empty() {
-            Some(&self.content)
-        } else if !self.term.trim().is_empty() && !name_matcher::is_mask(&self.term) {
-            // 空白だけの語は名前条件でない（`is_empty` / `NameMatcher::parse` と同じ判定）。
-            Some(&self.term)
-        } else {
-            None
+            return Some(&self.content);
         }
+        // 後段の照合器（`NameMatcher::parse`）と同じ形＝trim した語を送る。元の語のまま送ると
+        // 先頭空白つきの候補が作られ、後段は候補を削ることしかできないので `report.txt` を
+        // 回収できない（PR#2222 レビュー）。空白だけの語は名前条件でない（`is_empty` と同じ判定）。
+        let term = self.term.trim();
+        (!term.is_empty() && !name_matcher::is_mask(term)).then_some(term)
     }
 
     /// 1 回の走査で使い回す照合器を作る。検索語の照合器の構築（小文字化・マスクの正規表現
@@ -942,8 +942,13 @@ mod tests {
             SearchQuery::new("[2024]").server_search_needle(),
             Some("[2024]")
         );
-        // 空白だけの語は名前条件でない（`is_empty` と同じ判定）。
+        // 空白だけの語は名前条件でない（`is_empty` と同じ判定）。前後空白は後段の照合器と
+        // 同じく落として送る（元の語のまま送ると後段が回収できない候補になる）。
         assert_eq!(SearchQuery::new("  ").server_search_needle(), None);
+        assert_eq!(
+            SearchQuery::new(" report ").server_search_needle(),
+            Some("report")
+        );
         assert_eq!(
             SearchQuery::parse_omnibar_text("*.docx content:budget").server_search_needle(),
             Some("budget")
