@@ -1057,8 +1057,8 @@ fn focus_other_pane_keeps_the_filter_bound_to_the_origin_pane() {
 }
 
 /// タブ一覧（#1392）の入力モード中に [`menu::IDM_PANE_FOCUS_OTHER`] を押すと畳んでから移る。
-/// ペインに結びつかないモード（Command / Tabs）は `dismiss_pane_unbound_modes` の列に居るべきで、
-/// 漏れると帯にタブ候補のドロップダウンが残ったままアクティブペインだけが移る（フィルターと
+/// ペインに結びつかないモード（Command / Tabs）は `dismiss_pane_unbound_modes` が「畳む」側に
+/// 分類しているべきで、漏れると帯にタブ候補のドロップダウンが残ったままアクティブペインだけが移る（フィルターと
 /// 違い、起点の一覧に結びついて持ち越す意味が無い）。
 #[test]
 fn focus_other_pane_dismisses_the_tab_list_mode_first() {
