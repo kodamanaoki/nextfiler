@@ -1127,9 +1127,19 @@ impl OmnibarController {
 
     /// 検索モードを抜けてパスモードへ戻す。Omnibar へ現在パスを復元し、リストへフォーカスを戻す。
     pub fn deactivate_search(state: &mut WindowState, window: HWND) {
+        Self::deactivate_search_inner(state, window, true);
+    }
+
+    /// [`deactivate_search`](Self::deactivate_search) の本体。`focus_list` が偽ならフォーカスを
+    /// 動かさない（背景にいる起点の再構築で畳むとき。[`on_model_rebuilt`](Self::on_model_rebuilt)）。
+    fn deactivate_search_inner(state: &mut WindowState, window: HWND, focus_list: bool) {
         Self::set_mode(state, window, OmnibarMode::Breadcrumb);
         state.ui.ui_components.omnibar_origin = None;
-        Self::restore_path_mode(state);
+        if focus_list {
+            Self::restore_path_mode(state);
+        } else {
+            Self::restore_path_display(state);
+        }
     }
 
     // ===== パターン一括マーク（#860 / OmnibarMode::Mark）=====
@@ -1302,9 +1312,19 @@ impl OmnibarController {
 
     /// マークモードを抜けてパンくずモードへ戻す。
     pub fn deactivate_mark(state: &mut WindowState, window: HWND) {
+        Self::deactivate_mark_inner(state, window, true);
+    }
+
+    /// [`deactivate_mark`](Self::deactivate_mark) の本体。`focus_list` の意味は
+    /// [`deactivate_search_inner`](Self::deactivate_search_inner) と同じ。
+    fn deactivate_mark_inner(state: &mut WindowState, window: HWND, focus_list: bool) {
         Self::set_mode(state, window, OmnibarMode::Breadcrumb);
         state.ui.ui_components.omnibar_origin = None;
-        Self::restore_path_mode(state);
+        if focus_list {
+            Self::restore_path_mode(state);
+        } else {
+            Self::restore_path_display(state);
+        }
     }
 
     /// マークモード中なら無条件でパンくずへ戻す（`dismiss_if_active` のマーク版）。
@@ -1432,13 +1452,20 @@ impl OmnibarController {
                         .is_some_and(|o| o.canonical == origin.canonical)
             }
         };
+        // 畳むときにリストへフォーカスを戻すのは、起点がアクティブペインのときだけ（従来の
+        // 「アクティブペインの再構築で畳む」と同じ範囲）。背景にいる起点が別の場所へ移されて
+        // 畳まれる場合（反対側からのパス同期など）、利用者はツリーや反対側の一覧を操作している
+        // 最中なので、そこからフォーカスを奪わない。
+        let focus_list = pane_index == state.ui.pane_manager.active_pane_index();
         match (mode, keep) {
             // 同一ディレクトリ: 未フィルターで再構築された新モデルへ照合語を再適用する。
             (OmnibarMode::Filter, true) => Self::on_query_changed(state),
-            (OmnibarMode::Filter, false) => Self::deactivate(state, window),
+            (OmnibarMode::Filter, false) => Self::deactivate_inner(state, window, focus_list),
             (OmnibarMode::Search, true) | (OmnibarMode::Mark, true) => {}
-            (OmnibarMode::Search, false) => Self::deactivate_search(state, window),
-            (OmnibarMode::Mark, false) => Self::deactivate_mark(state, window),
+            (OmnibarMode::Search, false) => {
+                Self::deactivate_search_inner(state, window, focus_list)
+            }
+            (OmnibarMode::Mark, false) => Self::deactivate_mark_inner(state, window, focus_list),
             _ => {}
         }
     }
@@ -2397,5 +2424,46 @@ mod tests {
             calls[0].lock().unwrap()
         );
         assert!(!received(&calls[1], "mark_by_pattern"));
+    }
+
+    /// 背景にいる起点が別の場所へ移されて畳まれるとき（反対側からのパス同期など）、リストへ
+    /// フォーカスを戻さない——利用者はそのとき反対側やツリーを操作している。起点がアクティブ
+    /// ペインなら従来どおりリストへ戻す。
+    #[test]
+    fn folding_from_a_background_origin_does_not_move_focus() {
+        let (mut state, ab, calls) = state_with_two_panes();
+        begin_filter(&mut state, &ab);
+        state.ui.pane_manager.set_active_pane_index(1);
+        clear_all(&calls);
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .navigator
+            .set_current_path_for_test(VirtualPath::from_physical(PathBuf::from(r"C:\elsewhere")));
+
+        OmnibarController::on_model_rebuilt(&mut state, HWND::default(), 0);
+
+        assert_eq!(state.ui.ui_components.omnibar_mode, OmnibarMode::Breadcrumb);
+        assert!(received(&calls[0], FILTER_NONE), "起点の解除は行う");
+        assert!(
+            !received(&calls[1], "set_focus"),
+            "アクティブ側の一覧へフォーカスを奪ってはいけない: {:?}",
+            calls[1].lock().unwrap()
+        );
+
+        // 起点がアクティブペインのときは、入力欄からリストへフォーカスを戻す（従来どおり）。
+        state.ui.pane_manager.set_active_pane_index(0);
+        begin_filter(&mut state, &ab);
+        clear_all(&calls);
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .navigator
+            .set_current_path_for_test(VirtualPath::from_physical(PathBuf::from(r"C:\work")));
+        OmnibarController::on_model_rebuilt(&mut state, HWND::default(), 0);
+        assert_eq!(state.ui.ui_components.omnibar_mode, OmnibarMode::Breadcrumb);
+        assert!(
+            received(&calls[0], "set_focus"),
+            "{:?}",
+            calls[0].lock().unwrap()
+        );
     }
 }
