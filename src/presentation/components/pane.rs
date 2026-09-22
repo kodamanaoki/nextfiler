@@ -90,7 +90,9 @@ pub struct Pane {
     /// ままだと「履歴に載らない活性化」が静かに生まれる。
     active_tab_index: usize,
     /// このペインでタブがアクティブになった順（[`Tab::view_id`] を古い順に並べ、
-    /// **末尾が現在のアクティブタブ**）。#1992 の「直前にアクティブだったタブ」だけが使う。
+    /// **末尾が現在のアクティブタブ**）。外へ出る口は
+    /// [`activation_history_recent_first`](Self::activation_history_recent_first) だけで、
+    /// 読み手はそちらの doc に列挙してある（閉じたあとの落とし先 #1992 とタブ一覧 #1392）。
     ///
     /// index ではなく view_id で持つのは、並べ替え（[`move_tab`](Self::move_tab)）と
     /// 削除（[`remove_tab`](Self::remove_tab)）で番号が動くため。同じ view_id は 1 度しか
@@ -222,8 +224,16 @@ impl Pane {
         self.activation_history.push(view_id);
     }
 
-    /// 活性化履歴を**新しい順**で返す（先頭が現在のアクティブタブ）。#1992 の
-    /// [`CloseTabFocus::Recent`](crate::domain::config::CloseTabFocus::Recent) だけが使う。
+    /// 活性化履歴を**新しい順**で返す（先頭が現在のアクティブタブ）。
+    ///
+    /// 読み手は 2 用途 3 か所:
+    ///
+    /// - タブを閉じたあとの落とし先
+    ///   [`CloseTabFocus::Recent`](crate::domain::config::CloseTabFocus::Recent)（#1992）。
+    ///   帯のクリックで 1 枚を閉じる `PaneLifecycleController::close_tab` と、それ以外の
+    ///   全経路（コマンド / キー・帯メニューの一括クローズ・#1991 の自動クローズ）が合流する
+    ///   `tab_ops::close_tabs` の 2 経路が、この列を `tab_ops::next_active_after_close` へ渡す。
+    /// - タブ一覧ポップアップ（`window_state::tab_list`、#1392）の「最終アクティブ順」。
     pub fn activation_history_recent_first(&self) -> impl Iterator<Item = ViewId> + '_ {
         self.activation_history.iter().rev().copied()
     }
