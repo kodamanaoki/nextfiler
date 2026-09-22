@@ -997,7 +997,7 @@ fn focus_other_pane_keeps_the_filter_bound_to_the_origin_pane() {
     let window = HWND(std::ptr::null_mut());
 
     OmnibarController::activate(&mut setup.state, window);
-    active_list_view(&setup).set_filter(Some("a"));
+    pane0_list_view(&setup).set_filter(Some("a"));
     assert_eq!(
         setup.state.ui.ui_components.omnibar_mode,
         OmnibarMode::Filter,
@@ -1027,7 +1027,7 @@ fn focus_other_pane_keeps_the_filter_bound_to_the_origin_pane() {
         );
     }
     assert!(
-        active_list_view(&setup).filter_active(),
+        pane0_list_view(&setup).filter_active(),
         "元のペイン（0）の絞り込みは残っているべき"
     );
 
@@ -2715,17 +2715,18 @@ fn setup_filtered_pane(clear_on_go_up: bool) -> (TestSetup, mpsc::Receiver<Virtu
     let requested_paths = setup.attach_job_manager();
 
     OmnibarController::activate(&mut setup.state, HWND(std::ptr::null_mut()));
-    active_list_view(&setup).set_filter(Some("a"));
+    pane0_list_view(&setup).set_filter(Some("a"));
     assert!(
-        active_list_view(&setup).filter_active(),
+        pane0_list_view(&setup).filter_active(),
         "前提: 絞り込み済み"
     );
 
     (setup, requested_paths)
 }
 
-/// アクティブペイン（index 0）の一覧ビュー。
-fn active_list_view(setup: &TestSetup) -> &dyn ListViewOperation {
+/// ペイン 0 の一覧ビュー。アクティブがどちらでもペイン 0 を返す（アクティブを 1 へ移した後に
+/// 「元のペイン」の意味で読むテストがある）。
+fn pane0_list_view(setup: &TestSetup) -> &dyn ListViewOperation {
     setup.state.ui.pane_manager.panes[0]
         .active_tab()
         .list_view
@@ -2779,7 +2780,7 @@ fn backspace_clears_the_filter_first_then_goes_up() {
     send_list_notification(&mut setup, ILVN_BACKSPACE);
 
     assert!(
-        !active_list_view(&setup).filter_active(),
+        !pane0_list_view(&setup).filter_active(),
         "1 回目はフィルターを解除すべき"
     );
     assert!(
@@ -2830,7 +2831,7 @@ fn the_go_up_command_clears_the_filter_first_too() {
 
     ViewHandler::handle(window, &mut setup.state, menu::IDM_NAV_UP as u32);
 
-    assert!(!active_list_view(&setup).filter_active());
+    assert!(!pane0_list_view(&setup).filter_active());
     assert!(!listing_in_flight(&setup), "1 回目は移動しない");
 
     ViewHandler::handle(window, &mut setup.state, menu::IDM_NAV_UP as u32);
@@ -2853,7 +2854,7 @@ fn the_go_up_command_from_the_palette_moves_in_one_press() {
 
     OmnibarController::activate_command(&mut setup.state, window);
     assert!(
-        !active_list_view(&setup).filter_active(),
+        !pane0_list_view(&setup).filter_active(),
         "前提: パレットを開いた時点でフィルターは解除されている"
     );
 
@@ -2880,7 +2881,7 @@ fn go_up_is_not_swallowed_when_the_filter_mode_has_no_query() {
 
     let (mut setup, requested_paths) = setup_filtered_pane(true);
     // 打った照合語を消した状態（モードは `Filter` のまま）。
-    active_list_view(&setup).set_filter(None);
+    pane0_list_view(&setup).set_filter(None);
     assert!(
         OmnibarController::is_active(&setup.state),
         "前提: モードはフィルターのまま"
@@ -2909,12 +2910,12 @@ fn activating_the_parent_dir_row_moves_even_while_filtering() {
 
     let (mut setup, requested_paths) = setup_filtered_pane(true);
     // `..` 行へカーソルを移す。
-    active_list_view(&setup).set_selected_item(0);
+    pane0_list_view(&setup).set_selected_item(0);
 
     send_list_notification(&mut setup, ILVN_ITEM_ACTIVATED);
 
     assert!(
-        active_list_view(&setup).filter_active(),
+        pane0_list_view(&setup).filter_active(),
         "`..` の活性化ではフィルターを解除しない"
     );
     assert!(listing_in_flight(&setup), "そのまま親へ移動すべき");

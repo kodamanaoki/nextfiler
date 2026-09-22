@@ -140,6 +140,25 @@ impl BreadcrumbFlyoutPending {
     }
 }
 
+/// 一時的な入力モードの起点（#2216）。
+///
+/// 「同一ディレクトリの refresh（ファイル操作完了・監視）では維持し、別ディレクトリへの
+/// ナビゲーションで畳む」（#644）の基準に、**どのペインのどのタブか**を足したもの。ペイン番号や
+/// タブ番号は同一性にならない（左ペインを畳むと右が 0 へ昇格する。[`PaneId`] のドキュメント）ので
+/// `PaneId` / `ViewId` で持ち、今の `(pane_index, tab_index)` は
+/// [`tab_list::resolve_open`](super::tab_list::resolve_open) で引き直す。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OmnibarOrigin {
+    /// モードを始めたペイン。
+    pub pane_id: PaneId,
+    /// モードを始めたときそのペインが表示していたタブ。一覧（`list_view`）はタブが持つので、
+    /// 照合語が掛かる先はこのタブの一覧。
+    pub view_id: ViewId,
+    /// 始めたときのディレクトリ（canonical URL）。起点のタブがこれと違う場所を開いたら
+    /// ナビゲーションと見なして畳む。
+    pub canonical: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::BreadcrumbFlyoutPending;
@@ -188,23 +207,4 @@ mod tests {
         assert!(!pending().still_targets(None, Some(&users())));
         assert!(!pending().still_targets(Some(ViewId(1)), None));
     }
-}
-
-/// 一時的な入力モードの起点（#2216）。
-///
-/// 「同一ディレクトリの refresh（ファイル操作完了・監視）では維持し、別ディレクトリへの
-/// ナビゲーションで畳む」（#644）の基準に、**どのペインのどのタブか**を足したもの。ペイン番号や
-/// タブ番号は同一性にならない（左ペインを畳むと右が 0 へ昇格する。[`PaneId`] のドキュメント）ので
-/// `PaneId` / `ViewId` で持ち、今の `(pane_index, tab_index)` は
-/// [`tab_list::resolve_open`](super::tab_list::resolve_open) で引き直す。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct OmnibarOrigin {
-    /// モードを始めたペイン。
-    pub pane_id: PaneId,
-    /// モードを始めたときそのペインが表示していたタブ。一覧（`list_view`）はタブが持つので、
-    /// 照合語が掛かる先はこのタブの一覧。
-    pub view_id: ViewId,
-    /// 始めたときのディレクトリ（canonical URL）。起点のタブがこれと違う場所を開いたら
-    /// ナビゲーションと見なして畳む。
-    pub canonical: String,
 }

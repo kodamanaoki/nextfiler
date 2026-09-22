@@ -660,8 +660,9 @@ impl OmnibarController {
     ///
     /// 解除するのは**起点の一覧**（#2216）。アクティブペインの一覧に掛けると、モード中にペインを
     /// 移ってから `Esc` を押したとき反対側（掛かっていない）を解除して、起点側が帯の表示なしに
-    /// 絞り込まれたまま残る。起点が引けないとき（モードを経ずに絞り込まれた一覧を「上へ」が
-    /// 解除する経路 #1442・起点のタブを閉じた後）はアクティブペインの表示中タブへ掛ける。
+    /// 絞り込まれたまま残る。起点が引けないとき（起点のタブを閉じた直後。テストではモードを経ずに
+    /// 絞り込んだ一覧を「上へ」で解除する #1442 の固定がこれに当たる）はアクティブペインの
+    /// 表示中タブへ掛ける——掛かっていない一覧への解除は無害。
     fn deactivate_inner(state: &mut WindowState, window: HWND, focus_list: bool) {
         let target = Self::resolve_origin(state)
             .map(|o| (o.pane_index, o.tab_index, o.displayed))
@@ -1041,7 +1042,7 @@ impl OmnibarController {
         Self::dismiss_tabs_if_active(state, window);
         let already = Self::is_search_active(state) && Self::origin_is_displayed(state);
         if Self::is_search_active(state) && !already {
-            Self::deactivate_search(state, window);
+            Self::deactivate_search_inner(state, window, false);
         }
         Self::set_mode(state, window, OmnibarMode::Search);
         // 同一ディレクトリ refresh で検索語を維持するための起点を記録する。
@@ -1172,7 +1173,7 @@ impl OmnibarController {
         // 起点が別のペインなら付け替える（[`activate`](Self::activate) と同じ、#2216）。
         let already = Self::is_mark_active(state) && Self::origin_is_displayed(state);
         if Self::is_mark_active(state) && !already {
-            Self::deactivate_mark(state, window);
+            Self::deactivate_mark_inner(state, window, false);
         }
         Self::set_mode(state, window, OmnibarMode::Mark);
         if !already {
@@ -1219,9 +1220,11 @@ impl OmnibarController {
             }
         };
         // 当てる先は**モードを始めた一覧**（#2216）。パターンを打っている途中で反対側のペインを
-        // クリックしても、確定は始めた側に効く。起点のタブが既に無ければ記憶だけ更新する。
-        let target =
-            Self::resolve_origin(state).map(|origin| (origin.pane_index, origin.tab_index));
+        // クリックしても、確定は始めた側に効く。起点のタブが既に無い・隠れている
+        // （`execute_search` と同じ規則）なら一覧には当てず記憶だけ更新する。
+        let target = Self::resolve_origin(state)
+            .filter(|origin| origin.displayed)
+            .map(|origin| (origin.pane_index, origin.tab_index));
         Self::apply_parsed_mark(state, &spec, pattern, target);
         Self::deactivate_mark(state, window);
     }
@@ -1463,12 +1466,36 @@ impl OmnibarController {
         match (mode, keep) {
             // 同一ディレクトリ: 未フィルターで再構築された新モデルへ照合語を再適用する。
             (OmnibarMode::Filter, true) => Self::on_query_changed(state),
-            (OmnibarMode::Filter, false) => Self::deactivate_inner(state, window, focus_list),
             (OmnibarMode::Search, true) | (OmnibarMode::Mark, true) => {}
-            (OmnibarMode::Search, false) => {
-                Self::deactivate_search_inner(state, window, focus_list)
-            }
-            (OmnibarMode::Mark, false) => Self::deactivate_mark_inner(state, window, focus_list),
+            (_, false) => Self::fold_pane_bound_mode(state, window, focus_list),
+            _ => {}
+        }
+    }
+
+    /// 起点の一覧が**再構築を伴わずに**消えたときに呼び、一時モード（Filter / Search / Mark）の
+    /// 起点が引けなくなっていれば畳む（#2216）。
+    ///
+    /// 呼ぶのは最後のタブを閉じてペインごと消す `close_tab`——タブを 1 枚閉じる・デュアルを
+    /// シングルへ戻すといった他の消し方は残った一覧の再構築を伴うので
+    /// [`on_model_rebuilt`](Self::on_model_rebuilt) が同じ判定を行う。フォーカスは動かさない
+    /// （閉じた後のフォーカス復帰は呼び出し側が行う）。
+    pub fn dismiss_if_origin_gone(state: &mut WindowState, window: HWND) {
+        if !matches!(
+            state.ui.ui_components.omnibar_mode,
+            OmnibarMode::Filter | OmnibarMode::Search | OmnibarMode::Mark
+        ) || Self::resolve_origin(state).is_some()
+        {
+            return;
+        }
+        Self::fold_pane_bound_mode(state, window, false);
+    }
+
+    /// 今の一時モード（Filter / Search / Mark）を、そのモードの解除経路で畳む。
+    fn fold_pane_bound_mode(state: &mut WindowState, window: HWND, focus_list: bool) {
+        match state.ui.ui_components.omnibar_mode {
+            OmnibarMode::Filter => Self::deactivate_inner(state, window, focus_list),
+            OmnibarMode::Search => Self::deactivate_search_inner(state, window, focus_list),
+            OmnibarMode::Mark => Self::deactivate_mark_inner(state, window, focus_list),
             _ => {}
         }
     }
@@ -2468,6 +2495,77 @@ mod tests {
         assert!(
             received(&calls[0], "set_focus"),
             "{:?}",
+            calls[0].lock().unwrap()
+        );
+    }
+
+    /// 検索モードのまま反対側へ移って再度開くと付け替え（起点が今のペインへ移り、入力は空）。
+    /// Filter と同じ型を 3 か所に手書きしているので、モードごとに固定する。
+    #[test]
+    fn activating_search_from_another_pane_rebinds_it() {
+        let (mut state, ab, _calls) = state_with_two_panes();
+        OmnibarController::activate_search(&mut state, HWND::default());
+        ab.set_path("report");
+        state.ui.pane_manager.set_active_pane_index(1);
+
+        OmnibarController::activate_search(&mut state, HWND::default());
+
+        assert_eq!(state.ui.ui_components.omnibar_mode, OmnibarMode::Search);
+        assert_eq!(ab.path(), "", "入力は空から始まる");
+        let origin = state
+            .ui
+            .ui_components
+            .omnibar_origin
+            .as_ref()
+            .expect("起点は記録される");
+        assert_eq!(origin.pane_id, state.ui.pane_manager.panes[1].id);
+    }
+
+    /// マークモードも同じ（付け替え後の入力欄は直前パターンの復元で始まる）。
+    #[test]
+    fn activating_mark_from_another_pane_rebinds_it() {
+        let (mut state, ab, _calls) = state_with_two_panes();
+        OmnibarController::activate_mark(&mut state, HWND::default());
+        ab.set_path("*.txt");
+        state.ui.pane_manager.set_active_pane_index(1);
+
+        OmnibarController::activate_mark(&mut state, HWND::default());
+
+        assert_eq!(state.ui.ui_components.omnibar_mode, OmnibarMode::Mark);
+        assert_eq!(ab.path(), "", "確定していないパターンは引き継がない");
+        let origin = state
+            .ui
+            .ui_components
+            .omnibar_origin
+            .as_ref()
+            .expect("起点は記録される");
+        assert_eq!(origin.pane_id, state.ui.pane_manager.panes[1].id);
+    }
+
+    /// 起点のペインが再構築を伴わずに消えた（最後のタブを閉じた）ときは、その場で畳む。
+    /// 起点が残っていれば何もしない。
+    #[test]
+    fn dismiss_if_origin_gone_folds_only_when_the_origin_is_gone() {
+        let (mut state, ab, calls) = state_with_two_panes();
+        state.ui.pane_manager.set_active_pane_index(1);
+        begin_filter(&mut state, &ab);
+        clear_all(&calls);
+
+        OmnibarController::dismiss_if_origin_gone(&mut state, HWND::default());
+        assert_eq!(
+            state.ui.ui_components.omnibar_mode,
+            OmnibarMode::Filter,
+            "起点が残っているなら畳まない"
+        );
+
+        state.ui.pane_manager.panes.truncate(1);
+        state.ui.pane_manager.set_active_pane_index(0);
+        OmnibarController::dismiss_if_origin_gone(&mut state, HWND::default());
+        assert_eq!(state.ui.ui_components.omnibar_mode, OmnibarMode::Breadcrumb);
+        assert!(state.ui.ui_components.omnibar_origin.is_none());
+        assert!(
+            !received(&calls[0], "set_focus"),
+            "フォーカスは動かさない: {:?}",
             calls[0].lock().unwrap()
         );
     }

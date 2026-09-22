@@ -304,6 +304,11 @@ impl PaneLifecycleController {
 
                 state.ui.pane_manager.set_active_pane_index(0);
 
+                // 消したペインが Omnibar の一時モード（即時フィルター / 検索 / マーク）の起点なら
+                // 畳む（#2216）。この経路は残ったペインの再構築を伴わないので、再構築時の判定
+                // （`on_model_rebuilt`）に任せると帯に照合語が残り、パス表示も追随しなくなる。
+                super::OmnibarController::dismiss_if_origin_gone(state, window);
+
                 // レイアウトを強制更新（`set_pane_mode` と同じ合流点を呼ぶ）。
                 use windows::Win32::Foundation::TRUE;
                 use windows::Win32::Graphics::Gdi::InvalidateRect;
