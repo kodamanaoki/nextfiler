@@ -1,6 +1,8 @@
+use crate::application::roles_updater::ViewId;
 use crate::presentation::components::breadcrumb_bar::BreadcrumbBar;
 use crate::presentation::components::cloud_status_icons::CloudStatusIcons;
 use crate::presentation::components::omnibar::OmnibarMode;
+use crate::presentation::components::pane::PaneId;
 use crate::presentation::components::preview_host::PreviewHost;
 use crate::presentation::components::specs::{AddressBarOperation, ToolbarOperation};
 use crate::presentation::components::status_bar::StatusBar;
@@ -18,23 +20,19 @@ pub struct UIComponents {
     pub breadcrumb_bar: Option<BreadcrumbBar>,
     /// Omnibar の現在モード（#644）。`address_bar` の意味・通知・背景更新可否を切り替える。
     pub omnibar_mode: OmnibarMode,
-    /// フィルターモードに入ったときのディレクトリ（canonical URL）。同一ディレクトリの refresh
-    /// （ファイル操作完了・監視）ではフィルターを維持し、別ディレクトリへのナビゲーションでのみ
-    /// 畳むための基準（#644）。
-    pub omnibar_filter_origin: Option<String>,
+    /// 一時的な入力モード（Filter / Search / Mark）を**どの一覧で始めたか**（#644 / #2216）。
+    ///
+    /// モードは窓に 1 つで、[`omnibar_mode`](Self::omnibar_mode) が Filter / Search / Mark の間だけ
+    /// `Some`。照合語の適用・解除・確定・再構築後の維持判定はすべてこの起点の一覧に対して行う
+    /// （そのときのアクティブペインではない）。ペインを移ってから `Esc` を押しても、絞り込みが
+    /// 掛かっている起点側が解除される。Command / Tabs はペインに結びつかないので起点を持たない。
+    pub omnibar_origin: Option<OmnibarOrigin>,
     /// 即時フィルター中の「上へ」でまずフィルターを解除するか（#1442）。`config.toml` の
     /// `[filter] clear_on_go_up` を起動時と `SettingsChanged` で写した実行時の値。
     ///
     /// 打鍵のたびに `ConfigRepository::load`（TOML の読み込みと解析）を通さないためにここへ
     /// 持つ（`services.jump_list_recent_enabled` と同型のキャッシュ）。既定は `false`。
     pub filter_clear_on_go_up: bool,
-    /// 検索モード（#649）に入ったときのディレクトリ（canonical URL）。同一ディレクトリの
-    /// refresh では入力中の検索語を保持し、別ディレクトリへのナビゲーションでのみ畳むための
-    /// 基準（`omnibar_filter_origin` と同型）。
-    pub omnibar_search_origin: Option<String>,
-    /// パターン一括マーク（#860）のモードに入ったときのディレクトリ（canonical URL）。
-    /// `omnibar_filter_origin` と同型で、別ディレクトリへ移ったらモードを畳む。
-    pub omnibar_mark_origin: Option<String>,
     /// 直前に確定したマークパターン（#860）。`mark-pattern-toggle`（トグル）が対象を決めるのに
     /// 使い、`G` でモードへ入るときは入力欄へ復元する（記憶を入力欄という見える場所に置き、
     /// 「今トグルを実行したら何が起きるか」を確認できるようにするため）。
@@ -140,6 +138,25 @@ impl BreadcrumbFlyoutPending {
     ) -> bool {
         view_id == Some(self.view_id) && segment_target == Some(&self.target)
     }
+}
+
+/// 一時的な入力モードの起点（#2216）。
+///
+/// 「同一ディレクトリの refresh（ファイル操作完了・監視）では維持し、別ディレクトリへの
+/// ナビゲーションで畳む」（#644）の基準に、**どのペインのどのタブか**を足したもの。ペイン番号や
+/// タブ番号は同一性にならない（左ペインを畳むと右が 0 へ昇格する。[`PaneId`] のドキュメント）ので
+/// `PaneId` / `ViewId` で持ち、今の `(pane_index, tab_index)` は
+/// [`tab_list::resolve_open`](super::tab_list::resolve_open) で引き直す。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OmnibarOrigin {
+    /// モードを始めたペイン。
+    pub pane_id: PaneId,
+    /// モードを始めたときそのペインが表示していたタブ。一覧（`list_view`）はタブが持つので、
+    /// 照合語が掛かる先はこのタブの一覧。
+    pub view_id: ViewId,
+    /// 始めたときのディレクトリ（canonical URL）。起点のタブがこれと違う場所を開いたら
+    /// ナビゲーションと見なして畳む。
+    pub canonical: String,
 }
 
 #[cfg(test)]

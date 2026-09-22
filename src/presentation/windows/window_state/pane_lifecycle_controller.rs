@@ -98,6 +98,11 @@ impl PaneLifecycleController {
             // 消えたペインのホーム読み込み状態も捨てる（#681）。ペイン番号は残っても
             // 対応するペインはもう無い。
             state.ui.home_load.remove(&1);
+            // 消した右ペインが Omnibar の一時モードの起点なら、下の `refresh_all_panes` を待たず
+            // ここで畳む（#2216）。残った左ペインに列挙が進行中だと `navigate_refresh` は再列挙を
+            // 投入せず返るため、再構築時の判定（`on_model_rebuilt`）に任せると帯の照合語とパス
+            // 表示が列挙完了（失敗経路では次の再構築）まで残る。
+            super::OmnibarController::dismiss_if_origin_gone(state, window);
         }
 
         // Ensure UI update
@@ -303,6 +308,11 @@ impl PaneLifecycleController {
                 state.ui.home_load.clear();
 
                 state.ui.pane_manager.set_active_pane_index(0);
+
+                // 消したペインが Omnibar の一時モード（即時フィルター / 検索 / マーク）の起点なら
+                // 畳む（#2216）。この経路は残ったペインの再構築を伴わないので、再構築時の判定
+                // （`on_model_rebuilt`）に任せると帯に照合語が残り、パス表示も追随しなくなる。
+                super::OmnibarController::dismiss_if_origin_gone(state, window);
 
                 // レイアウトを強制更新（`set_pane_mode` と同じ合流点を呼ぶ）。
                 use windows::Win32::Foundation::TRUE;
@@ -550,5 +560,71 @@ mod tests {
             .expect("記録されているべき");
         assert_eq!(closed.pane_id, pane1_id);
         assert_eq!(closed.path, pane1_path);
+    }
+
+    /// 右ペインを起点に即時フィルターへ入った状態。戻り値はアドレスバーのモック。
+    fn filter_started_on_pane1(state: &mut WindowState) -> crate::tests::mocks::MockAddressBar {
+        use crate::presentation::components::specs::AddressBarOperation;
+        use crate::presentation::windows::window_state::OmnibarController;
+
+        let ab = crate::tests::mocks::MockAddressBar::new();
+        state.ui.ui_components.address_bar = Some(Box::new(ab.clone()));
+        state.ui.pane_manager.set_active_pane_index(1);
+        OmnibarController::activate(state, HWND(std::ptr::null_mut()));
+        ab.set_path("a");
+        OmnibarController::on_query_changed(state);
+        assert_eq!(
+            state
+                .ui
+                .ui_components
+                .omnibar_origin
+                .as_ref()
+                .map(|o| o.pane_id),
+            Some(state.ui.pane_manager.panes[1].id),
+            "前提: 起点は右ペイン"
+        );
+        ab
+    }
+
+    /// デュアル→シングルで起点の右ペインが消えたら、後続の再列挙を待たずその場で畳む（#2216
+    /// PR レビュー P2）。残った左ペインに列挙が進行中だと `refresh_all_panes` は再列挙を投入せず、
+    /// 再構築時の判定に任せると帯の照合語が列挙完了まで残る。ここでは列挙ジョブを据えないので
+    /// 再構築は一切走らず、同期的に畳んでいなければ `Filter` のまま残る。
+    #[test]
+    fn leaving_dual_mode_folds_the_filter_whose_origin_was_the_removed_pane() {
+        use crate::presentation::components::omnibar::OmnibarMode;
+
+        let mut state = create_test_state();
+        let dummy_hwnd = HWND(std::ptr::null_mut());
+        PaneLifecycleController::set_dual_mode(&mut state, true, dummy_hwnd);
+        let _ab = filter_started_on_pane1(&mut state);
+
+        PaneLifecycleController::set_dual_mode(&mut state, false, dummy_hwnd);
+
+        assert_eq!(state.ui.pane_manager.panes.len(), 1);
+        assert_eq!(
+            state.ui.ui_components.omnibar_mode,
+            OmnibarMode::Breadcrumb,
+            "起点が消えたのでその場で畳まれるべき"
+        );
+        assert!(state.ui.ui_components.omnibar_origin.is_none());
+    }
+
+    /// 帯から最後のタブを閉じてペインごと消す経路も同じ（この分岐は残ったペインの再構築を
+    /// まったく伴わない）。
+    #[test]
+    fn closing_the_last_tab_of_the_origin_pane_folds_the_filter() {
+        use crate::presentation::components::omnibar::OmnibarMode;
+        use crate::presentation::windows::window_state::pane_test_support::push_second_pane;
+
+        let mut state = state_with_tabs(0);
+        push_second_pane(&mut state);
+        let _ab = filter_started_on_pane1(&mut state);
+
+        PaneLifecycleController::close_tab(&mut state, HWND(std::ptr::null_mut()), 1, LPARAM(0));
+
+        assert_eq!(state.ui.pane_manager.panes.len(), 1, "ペインごと畳まれる");
+        assert_eq!(state.ui.ui_components.omnibar_mode, OmnibarMode::Breadcrumb);
+        assert!(state.ui.ui_components.omnibar_origin.is_none());
     }
 }

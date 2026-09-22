@@ -301,6 +301,13 @@ impl ListViewOperation for MockListView {
     fn filter_active(&self) -> bool {
         *self.filtered.lock().unwrap()
     }
+    /// パターン一括マーク（#860）。どの一覧に届いたかだけを記録する（行のマークは模さない）。
+    fn mark_by_pattern(&self, _spec: &crate::application::mark_pattern::MarkPatternSpec) {
+        self.calls
+            .lock()
+            .unwrap()
+            .push("mark_by_pattern".to_string());
+    }
     fn for_each_unfiltered_item(&self, f: &mut dyn FnMut(&FileItem)) {
         // 可視分（`model_items`）ではなく `set_model` 時に控えた全項目を返す。フィルター済みの
         // モデルを渡したテストで、両者の食い違いがそのまま観測できる。
