@@ -108,6 +108,7 @@ toast-archive-password-not-keyable = 名前が特殊な書庫には鍵を預け�
 toast-archive-password-stored = 「{ $name }」のパスワードを預かりました（このセッションの間）
 toast-pane-sync-needs-dual = ペインの同期には 2 ペイン表示が必要です
 toast-pane-swap-needs-dual = ペインの交換には 2 ペイン表示が必要です
+toast-pane-focus-needs-dual = ペインの切替には 2 ペイン表示が必要です
 toast-compare-needs-dual = フォルダー比較には 2 ペイン表示が必要です
 toast-compare-marked = 差分 {$count} 件をマークしました
 menu-file-new-window = 新しいウィンドウ(&N)
@@ -493,6 +494,9 @@ cmd-pane-swap = 左右ペインの表示内容を交換
 cmd-view-single-pane = シングルペイン表示
 cmd-view-dual-pane = デュアルペイン表示
 cmd-pane-open-in-other = もう一方のペインで開く
+cmd-pane-focus-other = 反対側のペインへフォーカス
+cmd-pane-focus-left = 左ペインへフォーカス
+cmd-pane-focus-right = 右ペインへフォーカス
 cmd-shortcuts-help = キーボードショートカット一覧
 
 # キーボードでのみ実行するコマンドの表示名（#906）。メニューバー・コマンドパレットには
@@ -552,6 +556,7 @@ accel-nav-forward = Alt+→
 accel-nav-history-list = Alt+↓
 accel-pane-sync-to-other = O
 accel-pane-sync-from-other = Shift+O
+accel-pane-focus-other = F6
 accel-help-shortcuts = F1
 accel-user-commands = Shift+X
 

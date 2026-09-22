@@ -108,6 +108,7 @@ toast-archive-password-not-keyable = Archive name too unusual for a password
 toast-archive-password-stored = Password for "{ $name }" stored for this session
 toast-pane-sync-needs-dual = Pane sync requires the dual-pane view
 toast-pane-swap-needs-dual = Swapping panes requires the dual-pane view
+toast-pane-focus-needs-dual = Switching panes requires the dual-pane view
 toast-compare-needs-dual = Folder comparison requires the dual-pane view
 toast-compare-marked = Marked {$count} differing item(s)
 menu-file-new-window = New Window(&N)
@@ -496,6 +497,9 @@ cmd-pane-swap = Swap Pane Contents
 cmd-view-single-pane = Single pane view
 cmd-view-dual-pane = Dual pane view
 cmd-pane-open-in-other = Open in the Other Pane
+cmd-pane-focus-other = Focus Other Pane
+cmd-pane-focus-left = Focus Left Pane
+cmd-pane-focus-right = Focus Right Pane
 cmd-shortcuts-help = Keyboard shortcuts
 
 # Display names for keyboard-only commands (#906). They are not shown in the menu bar or the
@@ -555,6 +559,7 @@ accel-nav-forward = Alt+→
 accel-nav-history-list = Alt+↓
 accel-pane-sync-to-other = O
 accel-pane-sync-from-other = Shift+O
+accel-pane-focus-other = F6
 accel-help-shortcuts = F1
 accel-user-commands = Shift+X
 

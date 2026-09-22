@@ -94,7 +94,7 @@ mod tests {
     };
     use crate::presentation::windows::window_state::pane_test_support::create_test_state;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        VK_BACK, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F2, VK_F5, VK_F6, VK_HOME, VK_LEFT,
+        VK_BACK, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F2, VK_F5, VK_F7, VK_HOME, VK_LEFT,
         VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB, VK_UP,
     };
 
@@ -304,7 +304,9 @@ mod tests {
                 "4 は #1526 で束縛を手放した。英字ではないので消費もせずリストの既定へ落ちる",
             ),
             (
-                VK_F6.0,
+                // `F6` は #1404 で `focus-other-pane` の既定キーになったので、未束縛の代表は
+                // `F7` に移した。
+                VK_F7.0,
                 false,
                 false,
                 Outcome::PassThrough,

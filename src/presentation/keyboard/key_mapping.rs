@@ -272,10 +272,11 @@ mod tests {
             );
         }
         // Ctrl 束縛を持たない空きキーは Ctrl を押しても横取りしない（英字でないので
-        // インクリメンタルサーチの経路にも乗らない）。
-        use windows::Win32::UI::Input::KeyboardAndMouse::VK_F6;
+        // インクリメンタルサーチの経路にも乗らない）。`F6` は #1404 で `focus-other-pane` の
+        // 既定キーになったので、未束縛の代表は `F7` に移した。
+        use windows::Win32::UI::Input::KeyboardAndMouse::VK_F7;
         assert!(!should_handle_in_list_view(
-            VK_F6.0, true, false, false, false
+            VK_F7.0, true, false, false, false
         ));
     }
 
@@ -401,9 +402,9 @@ mod tests {
             VK_F4.0, false, false, false, false
         ));
         // Shift 束縛を持たない空きキーは Shift を押しても横取りしない。
-        use windows::Win32::UI::Input::KeyboardAndMouse::VK_F6;
+        use windows::Win32::UI::Input::KeyboardAndMouse::VK_F7;
         assert!(!should_handle_in_list_view(
-            VK_F6.0, false, true, false, false
+            VK_F7.0, false, true, false, false
         ));
         // 修飾なしの束縛は Shift 押下でも引く（`Shift+K` → `K` の修飾フォールバック）。
         assert!(should_handle_in_list_view(KEY_K, false, true, true, false));

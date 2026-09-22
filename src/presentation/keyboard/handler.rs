@@ -166,7 +166,7 @@ mod tests {
     use crate::presentation::components::menu;
     use crate::presentation::keyboard::constants::*;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        VK_DELETE, VK_F2, VK_F5, VK_F6, VK_INSERT, VK_SPACE,
+        VK_DELETE, VK_F2, VK_F5, VK_F7, VK_INSERT, VK_SPACE,
     };
 
     /// フォーカス位置 ＋ 修飾から、束縛テーブルが解決する Command ID までを一続きで引く（#895）。
@@ -392,16 +392,17 @@ mod tests {
                 Some(menu::IDM_VIEW_REFRESH),
                 "ツリーフォーカスでも同じコマンド（対象はアクティブペイン）",
             ),
-            // --- 未割当 ---
+            // --- 未割当 --- `F6` は #1404 で `focus-other-pane` の既定キーになったので、
+            // 未束縛の代表は `F7` に移した。
             (
-                VK_F6.0,
+                VK_F7.0,
                 false,
                 false,
                 false,
                 None,
                 "未割当 chord はどのフォーカスでも解決しない",
             ),
-            (VK_F6.0, false, false, true, None, "ツリーでも同様"),
+            (VK_F7.0, false, false, true, None, "ツリーでも同様"),
         ];
 
         for (vkey, ctrl, shift, tree_focused, expected, why) in cases {

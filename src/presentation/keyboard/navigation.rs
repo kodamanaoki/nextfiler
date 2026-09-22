@@ -3,7 +3,6 @@ use crate::application::smb_connection_service::SmbConnectionService;
 use crate::domain::auth::ServiceType;
 use crate::domain::virtual_path::{VirtualPath, trim_url_body_trailing_slashes, url_scheme};
 use crate::infrastructure::smb_filesystem::SmbConnectionManager;
-use crate::presentation::panels::PanelHost;
 use crate::presentation::windows::main_window::app_message::ModalDialogKind;
 use crate::presentation::windows::window_state::NavigationController;
 use crate::presentation::windows::window_state::{LayoutController, WindowState};
@@ -1107,12 +1106,9 @@ impl KeyboardHandler {
                 }
             }
             TabStop::Pane(index) => {
-                state.ui.pane_manager.set_active_pane_index(index);
-                // ペイン切替もアクティブ URL の変更。全 Panel（アドレスバー/ツリー）へ通知する。
-                PanelHost::url_changed(state, window);
-                // 行き先は現在地で決める（`home://` 表示中はホーム、それ以外は一覧）。一覧へ
-                // 直に移すと、ホームを表示しているペインでは**隠れた一覧**へフォーカスが乗る（#1261）。
-                LayoutController::focus_content_view(state, index);
+                // アクティブ化・帯通知・コンテンツビューへのフォーカスをまとめて行う
+                // （#1261 の「隠れた一覧」対策を含め、詳細は `LayoutController::focus_pane` を参照）。
+                LayoutController::focus_pane(state, window, index);
             }
         }
     }

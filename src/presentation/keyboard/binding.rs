@@ -49,8 +49,8 @@ use crate::presentation::command_registry;
 use crate::presentation::components::menu;
 use std::sync::OnceLock;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    VK_DELETE, VK_DOWN, VK_F1, VK_F2, VK_F3, VK_F4, VK_F5, VK_HOME, VK_INSERT, VK_LEFT, VK_NEXT,
-    VK_PRIOR, VK_RIGHT, VK_SPACE,
+    VK_DELETE, VK_DOWN, VK_F1, VK_F2, VK_F3, VK_F4, VK_F5, VK_F6, VK_HOME, VK_INSERT, VK_LEFT,
+    VK_NEXT, VK_PRIOR, VK_RIGHT, VK_SPACE,
 };
 
 /// フォーカス文脈と一覧の見出し。定義はコマンド定義と同居させてある（#1530）ので、
@@ -239,6 +239,13 @@ pub const BINDINGS: &[Binding] = &[
         Chord::shift(VK_F4.0),
         Scope::Any,
         menu::IDM_TOOLS_OPEN_TERMINAL,
+    ),
+    // 対ペインへのフォーカス一発切替（#1404）。`F6` は Windows 共通の「ペイン間移動」キー。
+    // ツリーにフォーカスがあっても同じ挙動（対ペインへ移るだけ）でよいため `Any`。
+    b(
+        Chord::plain(VK_F6.0),
+        Scope::Any,
+        menu::IDM_PANE_FOCUS_OTHER,
     ),
     // ナビゲーション。
     b(Chord::plain(KEY_L), Scope::Any, menu::IDM_NAV_GOTO),
@@ -668,6 +675,14 @@ fn intercept_ctrl_in_view_of(table: &[Binding], vkey: u16) -> bool {
 /// ので、`F11 = "preview-next"` / `"Shift+F11" = "preview-prev"` と書けば「めくり読み」になる。
 /// スライドショーの開始 / 停止（`preview-slideshow`、#2015）も同じ理由で載せる。
 ///
+/// `F6`（#1404）: 対ペインへの移動は「押した人の意図どおりのこと」しか起きず、アドレスバー
+/// 編集中・プレビュー本文から反対側のペインへ一発で移りたい瞬間が使い所。`F5`/`F2` のように
+/// 打鍵中の巻き添えで一覧が動くわけではなく、送り（[`menu::IDM_PREVIEW_NEXT`]）と同じ理由で
+/// ここへ載せる。左右の絶対指定（`focus-left-pane` / `focus-right-pane`）も同じ性質なので
+/// 一緒に載せる——こちらは既定キーを配っていないので、送りと同じく利用者がファンクション
+/// キーへ割り当てたときだけ引かれる。**載せないと「アドレスバーからも効く」が `F6` にだけ
+/// 成り立ち**、`"F7" = "focus-left-pane"` と書いた利用者がパス編集中に押しても無反応になる。
+///
 /// [`KeyEventFilter`]: crate::presentation::key_event_filter
 pub const FOCUS_INDEPENDENT_COMMANDS: &[usize] = &[
     menu::IDM_HELP_SHORTCUTS,
@@ -675,6 +690,9 @@ pub const FOCUS_INDEPENDENT_COMMANDS: &[usize] = &[
     menu::IDM_PREVIEW_NEXT,
     menu::IDM_PREVIEW_PREV,
     menu::IDM_PREVIEW_SLIDESHOW,
+    menu::IDM_PANE_FOCUS_OTHER,
+    menu::IDM_PANE_FOCUS_LEFT,
+    menu::IDM_PANE_FOCUS_RIGHT,
 ];
 
 /// [`FOCUS_INDEPENDENT_COMMANDS`] のうち、**既定の束縛を配っていない**もの（#1408）。
@@ -690,6 +708,8 @@ const FOCUS_INDEPENDENT_WITHOUT_DEFAULT_BINDING: &[usize] = &[
     menu::IDM_PREVIEW_NEXT,
     menu::IDM_PREVIEW_PREV,
     menu::IDM_PREVIEW_SLIDESHOW,
+    menu::IDM_PANE_FOCUS_LEFT,
+    menu::IDM_PANE_FOCUS_RIGHT,
 ];
 
 /// この `chord` が入力欄にフォーカスがあっても横取りしてよいコマンドを引くなら、その
@@ -911,6 +931,56 @@ mod tests {
         assert_eq!(
             command_for(Chord::ctrl(VK_F4.0), Scope::Any),
             Some(menu::IDM_TAB_CLOSE)
+        );
+    }
+
+    /// 対ペインへのフォーカス一発切替（#1404）。`F6` はスコープに依らず引け、入力欄フォーカス中
+    /// （`focus_independent_command_for`）からも横取りできる。`Shift+F6` は修飾フォールバックで
+    /// 同じコマンドへ解決される（このキーには `Shift` 専用の別割当が無いため）。
+    #[test]
+    fn f6_focuses_the_other_pane_from_anywhere() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::VK_F6;
+        for scope in [Scope::Any, Scope::List, Scope::Tree] {
+            assert_eq!(
+                command_for(Chord::plain(VK_F6.0), scope),
+                Some(menu::IDM_PANE_FOCUS_OTHER)
+            );
+        }
+        assert_eq!(
+            focus_independent_command_for(Chord::plain(VK_F6.0)),
+            Some(menu::IDM_PANE_FOCUS_OTHER)
+        );
+        assert_eq!(
+            command_for(Chord::shift(VK_F6.0), Scope::Any),
+            Some(menu::IDM_PANE_FOCUS_OTHER)
+        );
+    }
+
+    /// 左右の絶対指定（#1404）は既定キーを持たないが、利用者がファンクションキーへ割り当てれば
+    /// `F6` と同じく入力欄フォーカス中からも抜ける。許可リストから左右を外す変異を入れると落ちる
+    /// ——外すと commands.md の「アドレスバーから一覧へ戻すキーとして割り当てられる」が偽になる。
+    #[test]
+    fn user_bound_function_keys_reach_the_absolute_pane_focus() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{VK_F7, VK_F8};
+        // 既定では未束縛なので抜けない（意図せず既定キーを配っていない）。
+        for key in [VK_F7.0, VK_F8.0] {
+            assert_eq!(focus_independent_command_for(Chord::plain(key)), None);
+        }
+        let bound = [
+            b(Chord::plain(VK_F7.0), Scope::Any, menu::IDM_PANE_FOCUS_LEFT),
+            b(
+                Chord::plain(VK_F8.0),
+                Scope::Any,
+                menu::IDM_PANE_FOCUS_RIGHT,
+            ),
+        ];
+        assert_eq!(
+            focus_independent_command_for_in(&bound, Chord::plain(VK_F7.0)),
+            Some(menu::IDM_PANE_FOCUS_LEFT)
+        );
+        assert_eq!(
+            focus_independent_command_for_in(&bound, Chord::plain(VK_F8.0)),
+            Some(menu::IDM_PANE_FOCUS_RIGHT)
         );
     }
 
@@ -1549,10 +1619,12 @@ mod tests {
 
     /// 未割当 chord は Command を引かず、横取り対象にもならない（#895）。
     /// 横取りだけして dispatch に処理が無いと、キーが無反応で飲み込まれる（no-op）ことになる。
+    ///
+    /// `F6` は #1404 で `focus-other-pane` の既定キーになったので、未束縛の代表は `F7` に移した。
     #[test]
     fn unbound_chords_fall_through_to_the_control() {
         use windows::Win32::UI::Input::KeyboardAndMouse::{
-            VK_BACK, VK_DOWN, VK_F6, VK_F7, VK_LEFT, VK_RETURN, VK_RIGHT, VK_TAB, VK_UP,
+            VK_BACK, VK_DOWN, VK_F7, VK_LEFT, VK_RETURN, VK_RIGHT, VK_TAB, VK_UP,
         };
         for key in [
             VK_UP.0,
@@ -1562,7 +1634,6 @@ mod tests {
             VK_RETURN.0,
             VK_TAB.0,
             VK_BACK.0,
-            VK_F6.0,
             VK_F7.0,
             KEY_F,
         ] {

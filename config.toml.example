@@ -540,7 +540,8 @@ mode = "system"
 # 既定で空いているキー（利用者向けの説明は docs/user/keyboard.md）:
 #   - 英字        F / H / J / W（Shift 併用も同じ 4 個が空き）
 #   - 数字        0 / 4 / 5 / 6 / 7 / 8 / 9（Shift 併用も）
-#   - ファンクション F4 / F6 / F7 / F8 / F9 / F10 / F11 / F12（Shift 併用も）
+#   - ファンクション F4 / F7 / F8 / F9 / F10 / F11 / F12（Shift 併用も。F6 は反対側のペインへの
+#                 フォーカス移動 focus-other-pane の既定、#1404）
 #   - 編集キー    Insert / End（Shift 併用も）
 #   - 矢印        Left / Right / Up / Down（Shift 併用・Ctrl 併用も）
 #   - ページ      PageUp / PageDown（Shift 併用。Ctrl 併用は既定でタブ切替）
@@ -565,7 +566,7 @@ mode = "system"
 # キー（矢印 / PageUp / PageDown / F10）だけはこの巻き添えが起きません。
 #
 # Ctrl 段はこの巻き添えが起きません。横取りは Ctrl 押下時だけ別レーンで判定するため、
-# "Ctrl+F6" を割り当てても単押しの F6 はコンポーネント既定へ素通しします。
+# "Ctrl+F7" を割り当てても単押しの F7 はコンポーネント既定へ素通しします。
 #
 # 注意: 空いているからといって埋めない、というのが既定側の方針です（#1379）。使用頻度の高い
 # コマンドだけをキーに置き、残りはメニュー / コマンドパレット（:）から実行します。
@@ -593,6 +594,8 @@ mode = "system"
 # "H"           = "toggle-hidden"     # メニュー / パレットにしか入口の無いコマンドも
 # "Shift+R"     = "batch-rename"      #   すべて割り当てられます（#1530）。
 # "Shift+T"     = "open-terminal"     # 既定は Shift+F4（#1494）。別のキーも足せます。
+# "Shift+F7"    = "focus-left-pane"   # 左 / 右ペインへの絶対指定（#1404）は既定キーを
+# "Shift+F8"    = "focus-right-pane"  #   持ちません（相対の F6 = focus-other-pane が既定）。
 # "Shift+A"     = "attributes"        # 既定キーを持つコマンドも別のキーへ追加できます。
 # "Shift+I"     = "information"       #   attributes = A の属性変更、information = I の
 #                                     #   プロパティ（シェルのプロパティシート）です（#1528）。

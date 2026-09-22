@@ -168,6 +168,24 @@ impl TestSetup {
         }
     }
 
+    /// 全ペインへ観測可能な `MockListView` を据え、各ペインの `calls`（#1404 の `focus_pane`
+    /// 検証用）を返す。既存の一覧（`make_dual_panes` が `MockViewFactory` 経由で据えたものを
+    /// 含む）は上書きする——差し替え前のものは `calls` を外から覗けないため。
+    fn attach_focus_probes(&mut self) -> Vec<Arc<Mutex<Vec<String>>>> {
+        self.state
+            .ui
+            .pane_manager
+            .panes
+            .iter_mut()
+            .map(|pane| {
+                let view = crate::tests::mocks::MockListView::new();
+                let calls = view.calls.clone();
+                pane.active_tab_mut().list_view = Some(Box::new(view));
+                calls
+            })
+            .collect()
+    }
+
     /// 列挙ジョブを実行する `JobManager` を据え、投入パスの受信口を返す（#977）。
     ///
     /// `WindowState::new` は `job_manager: None` で始まるため、これが無いと
@@ -896,6 +914,186 @@ fn pane_swap_does_nothing_when_both_panes_are_already_on_the_same_path() {
             .recv_timeout(Duration::from_millis(200))
             .is_err(),
         "同一パスなら列挙要求は飛ばないべき"
+    );
+}
+
+/// [`menu::IDM_PANE_FOCUS_OTHER`] で対ペインがアクティブ化され、コンテンツビューへ
+/// `set_focus` が届くこと（#1404）。往復するので、戻ったときにも元のペインへ届くことまで見る。
+#[test]
+fn focus_other_pane_activates_and_focuses_the_other_pane() {
+    let mut setup = TestSetup::new();
+    setup.make_dual_panes("C:\\test_dir");
+    let calls = setup.attach_focus_probes();
+    let window = HWND(std::ptr::null_mut());
+
+    assert_eq!(setup.state.ui.pane_manager.active_pane_index(), 0);
+
+    let res =
+        NavigationHandler::handle(window, &mut setup.state, menu::IDM_PANE_FOCUS_OTHER as u32);
+    assert_eq!(res, Some(LRESULT(0)), "コマンドはここで消費されるべき");
+    assert_eq!(setup.state.ui.pane_manager.active_pane_index(), 1);
+    assert!(
+        calls[1].lock().unwrap().iter().any(|s| s == "set_focus"),
+        "ペイン 1 の一覧へ set_focus が届いていない"
+    );
+    assert!(
+        !calls[0].lock().unwrap().iter().any(|s| s == "set_focus"),
+        "ペイン 0 の一覧へ set_focus が届いてはいけない"
+    );
+
+    let res =
+        NavigationHandler::handle(window, &mut setup.state, menu::IDM_PANE_FOCUS_OTHER as u32);
+    assert_eq!(res, Some(LRESULT(0)));
+    assert_eq!(
+        setup.state.ui.pane_manager.active_pane_index(),
+        0,
+        "もう一度実行すると元のペインへ戻るべき（往復）"
+    );
+    assert!(
+        calls[0].lock().unwrap().iter().any(|s| s == "set_focus"),
+        "戻ったペイン 0 の一覧へ set_focus が届いていない"
+    );
+}
+
+/// 単一ペイン表示では [`menu::IDM_PANE_FOCUS_OTHER`] は警告トーストで何もしない（#1404）。
+/// `sync-to-other` / `swap-panes` と同じ既定（迷ったら有効にするのでなく、単一ペインで
+/// レイアウトが変わってはいけない側）。
+#[test]
+fn focus_other_pane_in_single_pane_keeps_the_active_pane() {
+    let mut setup = TestSetup::new();
+    let calls = setup.attach_focus_probes();
+    let window = HWND(std::ptr::null_mut());
+
+    let res =
+        NavigationHandler::handle(window, &mut setup.state, menu::IDM_PANE_FOCUS_OTHER as u32);
+    assert_eq!(res, Some(LRESULT(0)));
+    assert_eq!(
+        setup.state.ui.pane_manager.active_pane_index(),
+        0,
+        "単一ペインではアクティブペインは動かないべき"
+    );
+    assert!(
+        !calls[0].lock().unwrap().iter().any(|s| s == "set_focus"),
+        "単一ペインで set_focus が届いてはいけない"
+    );
+}
+
+/// 即時フィルターの入力モード中に [`menu::IDM_PANE_FOCUS_OTHER`] を押すと、**元のペイン**の
+/// フィルターを解いてモードを畳んでから移ること（#1404 セルフレビュー指摘）。
+///
+/// 畳まずに移す実装だと、モードが `Filter` のまま残り、後の `Esc` は**新しいアクティブペイン**
+/// の一覧へ `set_filter(None)` を掛ける——元のペインは帯に何も出ないまま絞り込まれたままになる。
+/// `set_filter(None)` が元のペインへ届いたか（`calls`）とモードが `Breadcrumb` に戻ったかで固定する。
+#[test]
+fn focus_other_pane_dismisses_the_filter_mode_of_the_origin_pane_first() {
+    use crate::presentation::components::omnibar::OmnibarMode;
+    use crate::presentation::windows::window_state::OmnibarController;
+
+    let mut setup = TestSetup::new();
+    setup.make_dual_panes("C:\\test_dir");
+    let calls = setup.attach_focus_probes();
+    let window = HWND(std::ptr::null_mut());
+
+    OmnibarController::activate(&mut setup.state, window);
+    active_list_view(&setup).set_filter(Some("a"));
+    assert_eq!(
+        setup.state.ui.ui_components.omnibar_mode,
+        OmnibarMode::Filter,
+        "前提: フィルター入力モード"
+    );
+    // 前提の `set_filter(Some)` を観測から除く。
+    calls[0].lock().unwrap().clear();
+
+    let res =
+        NavigationHandler::handle(window, &mut setup.state, menu::IDM_PANE_FOCUS_OTHER as u32);
+    assert_eq!(res, Some(LRESULT(0)));
+    assert_eq!(
+        setup.state.ui.ui_components.omnibar_mode,
+        OmnibarMode::Breadcrumb,
+        "移る前にフィルターモードを畳むべき"
+    );
+    assert!(
+        calls[0]
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|s| s == "set_filter(None)"),
+        "元のペイン（0）の一覧へフィルター解除が届くべき: {:?}",
+        calls[0].lock().unwrap()
+    );
+    assert!(
+        !calls[1]
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|s| s == "set_filter(None)"),
+        "移動先のペイン（1）の一覧へフィルター解除が届いてはいけない"
+    );
+    assert_eq!(setup.state.ui.pane_manager.active_pane_index(), 1);
+}
+
+/// [`menu::IDM_PANE_FOCUS_LEFT`] / [`menu::IDM_PANE_FOCUS_RIGHT`] は絶対指定（#1404）。
+/// 右は単一ペイン表示では警告トーストで何もしないが、**左はペイン 0 が常に在るので単一ペインでも
+/// 実行される**——トーストで止まらず `set_focus` まで届くことを見る。
+#[test]
+fn focus_left_and_right_pane_are_absolute() {
+    let mut setup = TestSetup::new();
+    setup.make_dual_panes("C:\\test_dir");
+    let calls = setup.attach_focus_probes();
+    let window = HWND(std::ptr::null_mut());
+
+    setup.state.ui.pane_manager.set_active_pane_index(1);
+
+    let res = NavigationHandler::handle(window, &mut setup.state, menu::IDM_PANE_FOCUS_LEFT as u32);
+    assert_eq!(res, Some(LRESULT(0)));
+    assert_eq!(setup.state.ui.pane_manager.active_pane_index(), 0);
+    assert!(
+        calls[0].lock().unwrap().iter().any(|s| s == "set_focus"),
+        "LEFT はペイン 0 へ set_focus を届けるべき"
+    );
+
+    let res =
+        NavigationHandler::handle(window, &mut setup.state, menu::IDM_PANE_FOCUS_RIGHT as u32);
+    assert_eq!(res, Some(LRESULT(0)));
+    assert_eq!(setup.state.ui.pane_manager.active_pane_index(), 1);
+    assert!(
+        calls[1].lock().unwrap().iter().any(|s| s == "set_focus"),
+        "RIGHT はペイン 1 へ set_focus を届けるべき"
+    );
+
+    // 単一ペイン表示: RIGHT はペイン 1 が無いので警告トーストで何もしない。
+    let mut single = TestSetup::new();
+    let single_calls = single.attach_focus_probes();
+
+    let res =
+        NavigationHandler::handle(window, &mut single.state, menu::IDM_PANE_FOCUS_RIGHT as u32);
+    assert_eq!(res, Some(LRESULT(0)));
+    assert_eq!(
+        single.state.ui.pane_manager.active_pane_index(),
+        0,
+        "単一ペインの RIGHT はアクティブペインを動かさないべき"
+    );
+    assert!(
+        !single_calls[0]
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|s| s == "set_focus"),
+        "単一ペインの RIGHT で set_focus が届いてはいけない"
+    );
+
+    // 単一ペイン表示: LEFT はペイン 0 が常に在るので、トーストではなく実行される。
+    let res =
+        NavigationHandler::handle(window, &mut single.state, menu::IDM_PANE_FOCUS_LEFT as u32);
+    assert_eq!(res, Some(LRESULT(0)));
+    assert_eq!(single.state.ui.pane_manager.active_pane_index(), 0);
+    assert!(
+        single_calls[0]
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|s| s == "set_focus"),
+        "単一ペインでも LEFT はペイン 0 へ set_focus を届けるべき"
     );
 }
 
