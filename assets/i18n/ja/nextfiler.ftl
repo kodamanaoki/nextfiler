@@ -86,13 +86,13 @@ open-with-truncated = ほか { $count } 件は表示していません
 # パターンマークのプリセット（#1487）
 mark-preset-truncated = ほか { $count } 件は表示していません
 # 即時フィルターのプリセット（#1356）。行ラベル。日付は選んだ時点の絶対日付として足される。
+# attr:hidden は置かない（既定の隠しファイル非表示では列挙時点で落ちていて常に 0 件になる）。
 filter-preset-today = 今日更新されたもの
 filter-preset-this-week = 今週更新されたもの（月曜から）
 filter-preset-this-month = 今月更新されたもの
 filter-preset-min-1mb = 1 MB 以上
 filter-preset-min-10mb = 10 MB 以上
 filter-preset-min-100mb = 100 MB 以上
-filter-preset-hidden = 隠しファイル
 toast-preview-encoding-unavailable = 文字コードを指定できるのはテキストを表示しているときだけです
 toast-preview-load-full-unavailable = 続きを読み込めるのは、プレビューにテキストを途中まで表示しているときだけです
 toast-preview-load-full-limit = このファイルは大きすぎるため、これ以上はプレビューに表示できません

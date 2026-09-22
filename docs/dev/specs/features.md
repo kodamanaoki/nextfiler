@@ -125,7 +125,7 @@ NextFiler の機能要件・実行モデルに関する仕様です。
 | `after:`（`modified_since:`） | `&modified_since=` | この日付（`YYYY-MM-DD`）以降に更新された項目のみ |
 | `before:` | `&modified_before=` | この日付（`YYYY-MM-DD`）**より前**に更新された項目のみ（`after:` と組み合わせると範囲になる） |
 | `size:` | `&size=` | ファイルサイズ。`>10MB` / `>=10MB` / `<1KB` / `<=1KB` / `1MB..100MB`（両端含む）/ `0`（その値ちょうど）。単位は `B` / `KB` / `MB` / `GB` / `TB`（1024 進、小数可、単位なしはバイト）。フォルダーには一致しない |
-| `attr:` | `&attr=` | Win32 属性。`hidden` / `readonly` / `system`（カンマ区切りで OR、`attr:` を重ねて AND） |
+| `attr:` | `&attr=` | Win32 属性。`hidden` / `readonly` / `system`（カンマ区切りで OR、`attr:` を重ねて AND）。**ローカルとシェル名前空間（ごみ箱）でのみ効く**——属性を持たないクラウド・書庫・SFTP/FTP の起点では常に 0 件になる。`attr:hidden` は「隠しファイルを表示」が ON のときだけ意味を持つ（OFF では隠し項目が列挙の時点で落ちている） |
 | `content:` | `&content=` | ファイルの内容に指定語を含む項目のみ |
 | `empty:folders` | `&empty=folders` | 実質空のフォルダーのみ |
 

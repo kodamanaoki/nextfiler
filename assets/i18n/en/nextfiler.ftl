@@ -92,7 +92,6 @@ filter-preset-this-month = Modified this month
 filter-preset-min-1mb = 1 MB or larger
 filter-preset-min-10mb = 10 MB or larger
 filter-preset-min-100mb = 100 MB or larger
-filter-preset-hidden = Hidden files
 toast-preview-encoding-unavailable = A text encoding can only be picked while text is shown
 toast-preview-load-full-unavailable = There is more to load only while the preview shows text that was cut short
 toast-preview-load-full-limit = This file is too large to show any further in the preview

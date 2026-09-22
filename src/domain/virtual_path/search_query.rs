@@ -33,6 +33,8 @@ const KEY_MODIFIED_SINCE: &str = "modified_since";
 /// この日付のローカル 00:00 より前に更新された項目のみ（#1356）。URL クエリのキーは
 /// `modified_before`（`after:` の URL キー `modified_since` と対になる形）。
 const KEY_BEFORE: &str = "before";
+/// `before:` の別名。`after:` ↔ `modified_since:` と同じく URL キー名でも通す。
+const KEY_MODIFIED_BEFORE: &str = "modified_before";
 /// ファイルサイズのキー（#1356）。URL クエリのキー名と同一。
 const KEY_SIZE: &str = "size";
 /// Win32 属性のキー（#1356）。URL クエリのキー名と同一。
@@ -320,7 +322,13 @@ pub struct SearchQuery {
     /// （`size` はフォルダーの容量ではない）。
     pub size: Option<SizeFilter>,
     /// Win32 属性の絞り込み（#1356）。外側が **AND**、内側が **OR**（`tag:` と同じ
-    /// 規約）。空なら絞らない。属性を持たない FS（`attributes == 0`）はどの値でも不一致。
+    /// 規約）。空なら絞らない。
+    ///
+    /// 属性を持たない FS（クラウド・書庫・SFTP/FTP は `attributes == 0`）ではどの値でも
+    /// 不一致＝**その起点の検索は 0 件になる**。ごみ箱の `content:` のように起点側で断る
+    /// 経路（`SearchUnsupported`）へは載せていない——属性を供給するかを FS が宣言する手段が
+    /// 無く、クラウドはサーバー検索と再帰走査のどちらへ倒れても結果は同じ 0 件で、断っても
+    /// 走査を省けるだけだからである。制約は利用者向け文書（features.md §3）に書く。
     pub attributes: Vec<Vec<FileAttribute>>,
     /// ファイル内容の部分一致（大文字小文字を区別しない literal）。空なら内容で絞らない（#800）。
     /// 照合には中身の読み取りが必要なため、判定は infrastructure 層が担う。
@@ -413,7 +421,7 @@ impl SearchQuery {
                         query.modified_since = parse_date(value);
                         continue;
                     }
-                    KEY_BEFORE => {
+                    KEY_BEFORE | KEY_MODIFIED_BEFORE => {
                         query.modified_before = parse_date(value);
                         continue;
                     }
@@ -531,8 +539,10 @@ impl SearchMatcher<'_> {
     /// この照合器は基底 FS を持たないため、内容照合は [`Self::content_needle`] が返す
     /// 検索語を使って infrastructure 層が別途行う。
     pub fn matches(&self, item: &FileItem) -> bool {
-        // term が空なら contains("") が常に true になるため、分岐せずそのまま通る。
-        if !item.name.to_lowercase().contains(&self.term_lower) {
+        // term が空なら名前を見ない。`contains("")` は常に真だが、小文字化の割り当てが
+        // 項目ごとに走る——即時フィルター（`ItemCondition` は term を空にした条件でこれを
+        // 組む）は打鍵ごとに全件を通すので、ここで省く（#1356）。
+        if !self.term_lower.is_empty() && !item.name.to_lowercase().contains(&self.term_lower) {
             return false;
         }
         if let Some(filter) = &self.query.file_type

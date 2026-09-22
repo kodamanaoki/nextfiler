@@ -126,28 +126,18 @@ fn normalize_under(under: &str) -> Option<String> {
     Some(url.strip_suffix('/').unwrap_or(&url).to_string())
 }
 
-/// [`parse_condition`] の結果。落としたトークンを添えて返す。
-pub struct ParsedCondition {
-    /// 評価できる条件だけになったクエリ。
-    pub query: SearchQuery,
-    /// 落としたトークンのキー（`content` / `empty` / `tag`）。編集 UI が理由を出すために使う。
-    /// 落とさなかったときは空。
-    pub dropped: Vec<&'static str>,
-}
+/// [`parse_condition`] の結果（[`ItemCondition::parse`] のそれと同じ型。`query` / `dropped` を読む）。
+pub use crate::application::item_condition::ParsedCondition;
 
 /// 条件文字列を解釈し、**評価に I/O や走査が要るトークンを落とす**。
 ///
 /// 黙って落とさずキーを返すのは、編集した利用者に「書いたのに効かない条件」を伝えるため。
 /// 保存されるのは落とした後の形なので、`tags.toml` には評価できる条件しか残らない。
 ///
-/// 分割・落とし方の実体は [`ItemCondition::parse`] が持つ。ここは呼び出し側（ダイアログ）が
-/// 期待する 2 フィールドの形（`query` / `dropped`）へ詰め替えるだけ。
+/// 分割・落とし方の実体は [`ItemCondition::parse`] が持つ。ここはルールの入口としての名前を
+/// 残す薄い委譲。
 pub fn parse_condition(text: &str) -> ParsedCondition {
-    let parsed = ItemCondition::parse(text);
-    ParsedCondition {
-        query: parsed.query,
-        dropped: parsed.dropped,
-    }
+    ItemCondition::parse(text)
 }
 
 /// 前処理済みのルール 1 件。
@@ -201,9 +191,9 @@ impl TagRuleSet {
     /// （確かめられないものは除外する、という更新日時と同じ倒し方）。場所を持たないルールは
     /// `None` でも通常どおり効く。
     ///
-    /// **安い判定から順に当てる**（場所 → 名前 → その他の条件）。最後の
-    /// [`ItemCondition::matcher`] だけは項目ごとに組むことになる（照合器はクエリを借りるので
-    /// ここへ持てない）ので、そこへ届く前に落ちる行が多いほど安く済む。
+    /// **安い判定から順に当てる**（場所 → 名前・その他の条件）。場所で落ちる行は
+    /// [`ItemCondition::matcher`] を組まずに済む（照合器はクエリを借りるのでここへ持てず、
+    /// 項目ごとに組む）。名前とその他の条件は 1 つの照合器の中で名前 → 残りの順に当たる。
     pub fn tags_for(&self, scope: Option<&str>, item: &FileItem) -> Vec<TagId> {
         let mut out: Vec<TagId> = Vec::new();
         // 名前の小文字化は 1 回だけ（[`NameMatcher::matches`] は小文字化済みを前提に取る）。

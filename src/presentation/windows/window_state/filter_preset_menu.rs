@@ -1,7 +1,7 @@
 //! 即時フィルターのプリセットを選ぶポップアップ（#1356）。
 //!
-//! 「今日」「今週」「今月」「1 MB 以上」「隠しファイル」のような**組み込みの固定条件**を
-//! 一覧から選ぶと、対応するトークン（`after:2026-09-22` / `size:>=1MB` / `attr:hidden`）が
+//! 「今日」「今週」「今月」「1 MB 以上」のような**組み込みの固定条件**を
+//! 一覧から選ぶと、対応するトークン（`after:2026-09-22` / `size:>=1MB`）が
 //! 絞り込みの入力欄へ足される（As/R の日付・サイズのプリセットメニューに相当。調査 #1332）。
 //! 打鍵で書ける文法のショートカットにすぎないので、選んだ後の入力欄には**打ったのと同じ
 //! 文字列**が残り、続けて手で足したり削ったりできる。
@@ -19,6 +19,14 @@
 //! 等）は検索の URL・タブ名・保存条件（#1451 / #1455）の意味論を先に決める必要があり、この
 //! ポップアップの都合で文法を増やさない。その場限りの絞り込みなら、選んだ瞬間の日付で足りる。
 //! 「今週」は**月曜起算**（ISO 週）。
+//!
+//! # `attr:hidden` のプリセットは置かない
+//!
+//! 隠し項目は「隠しファイルを表示」（#835）が OFF だと**一覧に載る前に**落ちる
+//! （`StreamingSink` の `VisibilityFilter`）。既定は OFF なので、プリセットで `attr:hidden` を
+//! 足しても既定状態では常に 0 件になり、「隠しファイルが無い」と誤読させる。トグルを裏で
+//! ON にするのはフォルダー単位の設定（`ViewProperties.show_hidden`）を書き換える副作用で、
+//! 絞り込みの操作が持つには重い。`attr:hidden` 自体は打てる（表示を ON にしていれば効く）。
 //!
 //! # 借用の区間割り（#1725）
 //!
@@ -52,20 +60,17 @@ pub enum FilterPreset {
     AtLeast10Mb,
     /// 100 MB 以上（`size:>=100MB`）。
     AtLeast100Mb,
-    /// 隠しファイル（`attr:hidden`）。
-    Hidden,
 }
 
 impl FilterPreset {
     /// 表示順の全件。
-    pub const ALL: [FilterPreset; 7] = [
+    pub const ALL: [FilterPreset; 6] = [
         Self::Today,
         Self::ThisWeek,
         Self::ThisMonth,
         Self::AtLeast1Mb,
         Self::AtLeast10Mb,
         Self::AtLeast100Mb,
-        Self::Hidden,
     ];
 
     /// ポップアップの行ラベルの i18n キー。
@@ -77,7 +82,6 @@ impl FilterPreset {
             Self::AtLeast1Mb => "filter-preset-min-1mb",
             Self::AtLeast10Mb => "filter-preset-min-10mb",
             Self::AtLeast100Mb => "filter-preset-min-100mb",
-            Self::Hidden => "filter-preset-hidden",
         }
     }
 
@@ -99,7 +103,6 @@ impl FilterPreset {
             Self::AtLeast1Mb => "size:>=1MB".to_string(),
             Self::AtLeast10Mb => "size:>=10MB".to_string(),
             Self::AtLeast100Mb => "size:>=100MB".to_string(),
-            Self::Hidden => "attr:hidden".to_string(),
         }
     }
 
@@ -143,7 +146,9 @@ pub unsafe fn open(window: HWND) {
                     let token = preset.token(chrono::Local::now().date_naive());
                     super::OmnibarController::append_filter_token(state, window, &token);
                 }
-                // 絞り込みの適用はモデルの再構築と再描画で、`wnd_proc` へ再入しない。
+                // `activate` の `SetFocus` が同期で `CBN_SETFOCUS` を返す再入は `/` キーの
+                // 経路と同じで、そのハンドラーはモードを読むだけ。絞り込みの適用自体は
+                // モデルの再構築と再描画で、後回しにするものは無い。
                 || {}
             },
         );
@@ -158,8 +163,8 @@ fn build_menu(state: &WindowState) -> Option<MenuBuilder> {
         .with_icon_style(MenuIconStyle::from_tokens(theme.colors(), theme.scale(16)))
         .with_style(MenuPopupStyle::from_theme(theme));
     for (index, preset) in FilterPreset::ALL.iter().enumerate() {
-        // 日付とサイズの間、サイズと属性の間に区切りを入れる（種類ごとの帯）。
-        if matches!(preset, FilterPreset::AtLeast1Mb | FilterPreset::Hidden) {
+        // 日付とサイズの間に区切りを入れる（種類ごとの帯）。
+        if matches!(preset, FilterPreset::AtLeast1Mb) {
             builder = builder.add_separator();
         }
         let label = numbered_label(index, &crate::infrastructure::i18n::tr(preset.label_key()));
@@ -196,14 +201,26 @@ mod tests {
         );
     }
 
-    /// サイズと属性のプリセットは日付に依らない固定トークン。
+    /// サイズのプリセットは日付に依らない固定トークン。
     #[test]
-    fn size_and_attr_presets_are_fixed_tokens() {
+    fn size_presets_are_fixed_tokens() {
         let today = date("2026-09-22");
         assert_eq!(FilterPreset::AtLeast1Mb.token(today), "size:>=1MB");
         assert_eq!(FilterPreset::AtLeast10Mb.token(today), "size:>=10MB");
         assert_eq!(FilterPreset::AtLeast100Mb.token(today), "size:>=100MB");
-        assert_eq!(FilterPreset::Hidden.token(today), "attr:hidden");
+    }
+
+    /// `attr:hidden` のプリセットは置かない（既定の「隠しファイルを表示 OFF」では列挙時点で
+    /// 落ちていて常に 0 件になる）。
+    #[test]
+    fn no_preset_emits_attr_hidden() {
+        let today = date("2026-09-22");
+        assert!(
+            FilterPreset::ALL
+                .iter()
+                .all(|p| !p.token(today).starts_with("attr:")),
+            "attr: のプリセットは表示トグルの副作用が要るので置かない"
+        );
     }
 
     /// 全プリセットのトークンは検索の文法として読めて、条件として残る（黙って落ちない）。
