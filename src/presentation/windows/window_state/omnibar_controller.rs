@@ -588,6 +588,36 @@ impl OmnibarController {
         StatusUiController::update_status_bar(state);
     }
 
+    /// プリセット（#1356）のトークン（`after:2026-09-22` / `size:>=1MB` …）を絞り込みの
+    /// 入力欄へ足し、その場で適用する。
+    ///
+    /// フィルターモードでなければ入る（他の入力モードは先に畳む。`activate_mark` と同じ順）。
+    /// 入力済みの照合語があれば**空白で区切って末尾へ足す**——検索トークン文法は空白区切りの
+    /// AND なので、`*.jpg` に「今月」を足せば「今月の jpg」になる。同じキーを重ねた場合の
+    /// 意味（後勝ち / `attr:` は AND）は文法側（`SearchQuery::parse_omnibar_text`）が決める。
+    ///
+    /// 足した後はキャレットを末尾へ置く。`activate` がフォーカスと同時に全選択しているので、
+    /// そのままだと続けて打った 1 文字で足した分ごと消える。
+    pub fn append_filter_token(state: &mut WindowState, window: HWND, token: &str) {
+        Self::dismiss_command_if_active(state, window);
+        Self::dismiss_search_if_active(state, window);
+        Self::dismiss_mark_if_active(state, window);
+        Self::activate(state, window);
+        let Some(ab) = state.ui.ui_components.address_bar.as_ref() else {
+            return;
+        };
+        let current = ab.get_path();
+        let current = current.trim();
+        let text = if current.is_empty() {
+            token.to_string()
+        } else {
+            format!("{current} {token}")
+        };
+        ab.set_path(&text);
+        ab.set_caret_to_end();
+        Self::on_query_changed(state);
+    }
+
     /// フィルターモードを抜ける（パスモードへ戻る）。フィルターを解除し、Omnibar へ現在パスを
     /// 復元し、リストへフォーカスを戻す。
     pub fn deactivate(state: &mut WindowState, window: HWND) {
@@ -1332,6 +1362,60 @@ mod tests {
             state.ui.ui_components.omnibar_mark_pattern.as_deref(),
             Some("-D *.txt"),
             "前後の空白だけは落として記憶する（`G` の確定と同じ）"
+        );
+    }
+
+    /// 即時フィルターのプリセット（#1356）: フィルターモードでなければ入り、トークンを
+    /// 入力欄へ置いてその場で一覧へ適用する。キャレットは末尾（`activate` の全選択のままだと
+    /// 続けて打った 1 文字で足した分ごと消える）。
+    #[test]
+    fn append_filter_token_enters_filter_mode_when_idle() {
+        let (mut state, ab) = state_with_presets(vec![]);
+        let mock = crate::tests::mocks::MockListView::new();
+        let calls = mock.calls.clone();
+        state.ui.pane_manager.panes[0].active_tab_mut().list_view = Some(Box::new(mock));
+
+        OmnibarController::append_filter_token(&mut state, HWND::default(), "size:>=1MB");
+
+        assert!(
+            OmnibarController::is_active(&state),
+            "フィルターモードへ入る"
+        );
+        assert_eq!(ab.path(), "size:>=1MB");
+        let end = "size:>=1MB".encode_utf16().count();
+        assert_eq!(ab.selection(), (end, end), "キャレットは末尾・選択なし");
+        assert!(
+            calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| c == "set_filter(Some(\"size:>=1MB\"))"),
+            "一覧へその場で適用する: {:?}",
+            calls.lock().unwrap()
+        );
+    }
+
+    /// 入力済みの照合語があれば**空白で区切って末尾へ足す**（AND で重なる）。
+    #[test]
+    fn append_filter_token_appends_with_a_space() {
+        let (mut state, ab) = state_with_presets(vec![]);
+        let mock = crate::tests::mocks::MockListView::new();
+        let calls = mock.calls.clone();
+        state.ui.pane_manager.panes[0].active_tab_mut().list_view = Some(Box::new(mock));
+        OmnibarController::activate(&mut state, HWND::default());
+        ab.set_path("  *.jpg  ");
+
+        OmnibarController::append_filter_token(&mut state, HWND::default(), "after:2026-09-01");
+
+        assert_eq!(ab.path(), "*.jpg after:2026-09-01");
+        assert!(
+            calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| c == "set_filter(Some(\"*.jpg after:2026-09-01\"))"),
+            "{:?}",
+            calls.lock().unwrap()
         );
     }
 

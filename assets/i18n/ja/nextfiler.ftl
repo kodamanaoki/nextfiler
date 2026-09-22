@@ -85,6 +85,14 @@ user-commands-truncated = ほか { $count } 件は表示していません
 open-with-truncated = ほか { $count } 件は表示していません
 # パターンマークのプリセット（#1487）
 mark-preset-truncated = ほか { $count } 件は表示していません
+# 即時フィルターのプリセット（#1356）。行ラベル。日付は選んだ時点の絶対日付として足される。
+filter-preset-today = 今日更新されたもの
+filter-preset-this-week = 今週更新されたもの（月曜から）
+filter-preset-this-month = 今月更新されたもの
+filter-preset-min-1mb = 1 MB 以上
+filter-preset-min-10mb = 10 MB 以上
+filter-preset-min-100mb = 100 MB 以上
+filter-preset-hidden = 隠しファイル
 toast-preview-encoding-unavailable = 文字コードを指定できるのはテキストを表示しているときだけです
 toast-preview-load-full-unavailable = 続きを読み込めるのは、プレビューにテキストを途中まで表示しているときだけです
 toast-preview-load-full-limit = このファイルは大きすぎるため、これ以上はプレビューに表示できません
@@ -197,6 +205,8 @@ menu-view-group-size = サイズでグループ化(&5)
 menu-view-show-hidden = 隠しファイルを表示(&H)
 # 解除している間だけチェックが付く。保存しないので、次の起動ではパターンが効いた状態に戻る（#1457）。
 menu-view-suspend-global-hide = 常時非表示パターンを一時解除(&N)
+# 即時フィルターの組み込みプリセット（#1356）。選ぶとトークンが絞り込みの入力欄へ足される。
+menu-filter-preset = プリセットで絞り込み(&Q)...
 # 列ヘッダー右クリックの列幅オートフィット（#1499）
 menu-view-col-autofit = この列の幅を内容に合わせる(&F)
 menu-view-col-autofit-all = すべての列の幅を内容に合わせる(&A)
@@ -384,6 +394,7 @@ cmd-view-group-created = 作成日時でグループ化
 cmd-view-group-size = サイズでグループ化
 cmd-view-show-hidden = 隠しファイルの表示切替
 cmd-view-suspend-global-hide = 常時非表示パターンの一時解除
+cmd-filter-preset = プリセットで絞り込み
 cmd-view-preview = プレビューの表示切替
 cmd-preview-encoding = プレビューの文字コードを指定
 cmd-preview-load-full = プレビュー本文をすべて読み込む

@@ -2788,6 +2788,23 @@ pub const COMMANDS: &[Command] = &[
         // チェックが付くのは**解除しているとき**（自動更新の一時停止と同じ「既定は OFF」の向き）。
         checked: Some(is_global_hide_suspended),
     },
+    // 即時フィルターのプリセット（#1356）。組み込みの固定候補（今日 / 今週 / 今月 / 1 MB 以上 …）
+    // をポップアップから選び、トークンとして絞り込みの入力欄へ足す。既定キーは割り当てない
+    // （空きがあっても配らない方針 #1381）。一覧が無い場所では絞る対象が無いので `needs_items`。
+    Command {
+        id: menu::IDM_FILTER_PRESET,
+        name: "filter-preset",
+        name_key: "cmd-filter-preset",
+        menu_key: Some("menu-filter-preset"),
+        glyph: None,
+        accel_key: None,
+        aliases: &["quick-filter", "filter-by-preset"],
+        in_palette: true,
+        scope: Scope::List,
+        category: Category::View,
+        enabled: needs_items,
+        checked: None,
+    },
     Command {
         id: menu::IDM_VIEW_PREVIEW,
         name: "toggle-preview",

@@ -229,17 +229,23 @@ fn parse_size_bytes(s: &str) -> Option<u64> {
 /// どの単位でも割り切れなければ（`0` を含む）バイト数のまま書く。[`parse_size_bytes`] で
 /// 元のバイト数へ戻る。
 fn format_size_token(bytes: u64) -> String {
-    if bytes != 0 && bytes % SIZE_UNIT_TB == 0 {
-        format!("{}TB", bytes / SIZE_UNIT_TB)
-    } else if bytes != 0 && bytes % SIZE_UNIT_GB == 0 {
-        format!("{}GB", bytes / SIZE_UNIT_GB)
-    } else if bytes != 0 && bytes % SIZE_UNIT_MB == 0 {
-        format!("{}MB", bytes / SIZE_UNIT_MB)
-    } else if bytes != 0 && bytes % SIZE_UNIT_KB == 0 {
-        format!("{}KB", bytes / SIZE_UNIT_KB)
-    } else {
-        bytes.to_string()
+    const UNITS: [(u64, &str); 4] = [
+        (SIZE_UNIT_TB, "TB"),
+        (SIZE_UNIT_GB, "GB"),
+        (SIZE_UNIT_MB, "MB"),
+        (SIZE_UNIT_KB, "KB"),
+    ];
+    if bytes == 0 {
+        // `0` はどの単位でも割り切れてしまう（`0TB` になる）ので、バイト数のまま。
+        return bytes.to_string();
     }
+    UNITS
+        .iter()
+        .find(|(unit, _)| bytes.is_multiple_of(*unit))
+        .map_or_else(
+            || bytes.to_string(),
+            |(unit, suffix)| format!("{}{suffix}", bytes / unit),
+        )
 }
 
 /// `attr` フィルターの値（#1356）。Win32 の `FILE_ATTRIBUTE_*` のうち、利用者が絞り込みたい

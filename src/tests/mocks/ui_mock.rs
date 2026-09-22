@@ -1224,6 +1224,10 @@ impl AddressBarOperation for MockAddressBar {
     fn get_selected_history(&self) -> Option<String> {
         self.history_selection.lock().unwrap().clone()
     }
+    fn set_caret_to_end(&self) {
+        let end = self.text_len_utf16();
+        *self.selection.lock().unwrap() = (end, end);
+    }
     fn add_history(&self, _: &str) {}
     /// 候補リストの投入は本物と同じく「全部消してから足す」。
     fn clear_items(&self) {

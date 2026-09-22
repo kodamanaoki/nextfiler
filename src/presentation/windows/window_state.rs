@@ -14,6 +14,7 @@ pub mod file_operation_controller;
 pub(crate) mod file_operation_logic;
 pub mod file_ops_properties;
 pub mod file_verify_controller;
+pub mod filter_preset_menu;
 pub mod folder_compare_controller;
 pub mod folder_existence;
 pub mod folder_size_controller;

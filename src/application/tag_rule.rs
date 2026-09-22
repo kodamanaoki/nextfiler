@@ -219,16 +219,13 @@ impl TagRuleSet {
             {
                 continue;
             }
-            let lower = rule
-                .condition
-                .name()
-                .is_some()
-                .then(|| {
-                    name_lower
-                        .get_or_insert_with(|| item.name.to_lowercase())
-                        .as_str()
-                })
-                .unwrap_or_default();
+            let lower = if rule.condition.name().is_some() {
+                name_lower
+                    .get_or_insert_with(|| item.name.to_lowercase())
+                    .as_str()
+            } else {
+                "" // 名前条件が無いルールは名前を見ないので、畳まずに済ませる。
+            };
             if !rule.condition.matcher().matches(item, lower) {
                 continue;
             }

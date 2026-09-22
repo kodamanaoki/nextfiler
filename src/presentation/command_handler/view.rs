@@ -198,6 +198,18 @@ dispatch_commands! {
         );
     }
 
+    menu::IDM_FILTER_PRESET => {
+        // 即時フィルターのプリセット（#1356）。候補は組み込みの固定表なので値は運ばず、
+        // 開く側が日付をその場で解決する。**開くのは投函してから**（#1725）——ここは
+        // `&mut WindowState` を握っている最中で、ポップアップのモーダルループはその借用と重なる。
+        crate::presentation::windows::main_window::app_message::post_app_message(
+            window,
+            crate::presentation::windows::main_window::app_message::AppMessage::ShowPopupMenu(
+                crate::presentation::windows::main_window::app_message::PopupMenuKind::FilterPreset,
+            ),
+        );
+    }
+
     menu::IDM_PREVIEW_LOAD_FULL => {
         // プレビュー本文の続きを読み込む（#2002）。読み取りと復号はワーカーで走るので、
         // ここは要求を投げ直すだけ（ポップアップを開かないので投函は要らない）。
