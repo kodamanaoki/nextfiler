@@ -900,8 +900,8 @@ pub unsafe fn select_last_tab(state: &mut WindowState, window: HWND) {
 /// ペインをまたぐ指定では先にアクティブペインを切り替える——`activate_tab` はペイン内の切替
 /// しか行わないため、逆ペインの**表示中タブ**（`tab_index` がそのペインの `active_tab_index`
 /// と同じ）を指定すると `activate_tab` は「既にアクティブ」として早期 return し、ペイン切替
-/// そのものが素通りしてしまう。その場合だけ `PanelHost::url_changed` /
-/// `LayoutController::focus_content_view` を直接呼んでペイン切替の後始末を行う。
+/// そのものが素通りしてしまう。その場合だけ [`LayoutController::focus_pane`]（アクティブ化＋
+/// 帯通知＋コンテンツビューへのフォーカスを揃える唯一の場所、#1404）でペイン切替の後始末を行う。
 ///
 /// `pane_index` / `tab_index` が範囲外なら何もしない。
 ///
@@ -921,14 +921,13 @@ pub unsafe fn jump_to_tab(
     }
     let active_tab_index = pane.active_tab_index();
     let pane_changed = pane_index != state.ui.pane_manager.active_pane_index();
-    if pane_changed {
-        state.ui.pane_manager.set_active_pane_index(pane_index);
-    }
     if tab_index != active_tab_index {
+        if pane_changed {
+            state.ui.pane_manager.set_active_pane_index(pane_index);
+        }
         unsafe { activate_tab(state, window, pane_index, tab_index, TabFocus::ContentView) };
     } else if pane_changed {
-        PanelHost::url_changed(state, window);
-        LayoutController::focus_content_view(state, pane_index);
+        LayoutController::focus_pane(state, window, pane_index);
     }
 }
 

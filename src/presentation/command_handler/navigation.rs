@@ -285,11 +285,7 @@ impl NavigationHandler {
             }
             return;
         }
-        OmnibarController::dismiss_if_active(state, window);
-        OmnibarController::dismiss_command_if_active(state, window);
-        OmnibarController::dismiss_search_if_active(state, window);
-        OmnibarController::dismiss_mark_if_active(state, window);
-        OmnibarController::dismiss_tabs_if_active(state, window);
+        OmnibarController::dismiss_transient_modes(state, window);
         LayoutController::focus_pane(state, window, pane_index);
     }
 

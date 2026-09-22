@@ -600,9 +600,8 @@ impl OmnibarController {
     /// 足した後はキャレットを末尾へ置く。`activate` がフォーカスと同時に全選択しているので、
     /// そのままだと続けて打った 1 文字で足した分ごと消える。
     pub fn append_filter_token(state: &mut WindowState, window: HWND, token: &str) {
-        Self::dismiss_command_if_active(state, window);
-        Self::dismiss_search_if_active(state, window);
-        Self::dismiss_mark_if_active(state, window);
+        // Filter 自身は畳まない（入力済みの照合語へ足すのがこの関数の仕事）。
+        Self::dismiss_transient_modes_except_filter(state, window);
         Self::activate(state, window);
         let Some(ab) = state.ui.ui_components.address_bar.as_ref() else {
             return;
@@ -704,6 +703,27 @@ impl OmnibarController {
         if Self::is_active(state) {
             Self::deactivate(state, window);
         }
+    }
+
+    /// 一時的な入力モード（Filter / Command / Search / Mark / Tabs）をどれであっても畳む。
+    ///
+    /// **モードの外から「今のモードが何であれ畳んでから進む」入口はここを呼ぶ**（プリセットからの
+    /// フィルター投入 #1356・対ペインへのフォーカス切替 #1404）。`dismiss_*_if_active` を入口ごとに
+    /// 並べる形だと、モードを 1 つ足すたびに列挙漏れが起きる（#1392 で `Tabs` を 2 か所落とした）。
+    /// 各 `activate_*` は自分のモードを除いて畳む必要がある（`already` で入力を保持する）ので、
+    /// そちらはこの関数を使わない。
+    pub fn dismiss_transient_modes(state: &mut WindowState, window: HWND) {
+        Self::dismiss_if_active(state, window);
+        Self::dismiss_transient_modes_except_filter(state, window);
+    }
+
+    /// [`dismiss_transient_modes`](Self::dismiss_transient_modes) の Filter を残す版。
+    /// 入力済みの照合語へ足す [`append_filter_token`](Self::append_filter_token) が使う。
+    pub fn dismiss_transient_modes_except_filter(state: &mut WindowState, window: HWND) {
+        Self::dismiss_command_if_active(state, window);
+        Self::dismiss_search_if_active(state, window);
+        Self::dismiss_mark_if_active(state, window);
+        Self::dismiss_tabs_if_active(state, window);
     }
 
     // ===== コマンドパレット（#42 / OmnibarMode::Command）=====
@@ -1887,6 +1907,33 @@ mod tests {
                 .address_bar_path()
                 .contains("two")),
             "戻ったのは選んだ D:\\two"
+        );
+    }
+
+    /// プリセットからのフィルター投入（#1356 `append_filter_token`）はタブ一覧中でも一覧を畳んで
+    /// から Filter へ入る。メニューバーの「即時フィルターのプリセット」は一覧を開いたままマウスで
+    /// 選べるので、畳まないと COMBOBOX にタブ行が残ったまま Filter になり、後で Edit モードの
+    /// 履歴ドロップダウンにタブ行が並んで「選ぶとそのラベルへナビゲート」する。
+    #[test]
+    fn a_filter_preset_folds_the_tab_list_before_entering_filter_mode() {
+        let (mut state, ab) = state_with_three_tabs();
+        OmnibarController::activate_tabs(&mut state, HWND::default());
+        assert!(!state.ui.ui_components.omnibar_tab_results.is_empty());
+
+        OmnibarController::append_filter_token(&mut state, HWND::default(), "type:image");
+
+        assert!(OmnibarController::is_active(&state), "Filter へ入っている");
+        assert!(
+            state.ui.ui_components.omnibar_tab_results.is_empty()
+                && state.ui.ui_components.omnibar_tab_rows.is_empty(),
+            "タブ一覧の候補列は捨てられる"
+        );
+        assert!(
+            !ab.items()
+                .iter()
+                .any(|i| i.contains(super::super::tab_list::LABEL_SEPARATOR)),
+            "ドロップダウンにタブ行が残らない: {:?}",
+            ab.items()
         );
     }
 
