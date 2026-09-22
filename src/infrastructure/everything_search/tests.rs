@@ -58,8 +58,17 @@ fn search_string_maps_type_and_after() {
 /// 照合するので引き受ける。
 #[test]
 fn supports_query_declines_what_the_index_cannot_express() {
-    assert!(!supports_query(&q("rep*")));
-    assert!(!supports_query(&q("re?ort")));
+    // 単純なマスクは索引で全名一致として表せる（#2217、`NameMatcher` と同じ答え）。
+    assert!(supports_query(&q("rep*")));
+    assert!(supports_query(&q("re?ort")));
+    // `[` はマスクでない語では文字集合の目印にならず、走査もリテラルで部分一致する。
+    assert!(supports_query(&q("[2024]report")));
+    // `;` / `[` を含むマスクは、引用内で両方リテラルになり OR / 文字集合と答えが違う。
+    assert!(!supports_query(&q("*.jpg;*.png")));
+    assert!(!supports_query(&q("img[0-9]*")));
+    // 前後に空白がある語は `NameMatcher::parse` の trim と引用句の読みが食い違う。
+    assert!(!supports_query(&SearchQuery::new(" *.rs")));
+    assert!(!supports_query(&SearchQuery::new("*.rs ")));
     assert!(!supports_query(&SearchQuery::new("say \"hi\"")));
     assert!(!supports_query(&q("x content:needle")));
     assert!(!supports_query(&q("empty:folders")));
@@ -73,6 +82,15 @@ fn supports_query_declines_what_the_index_cannot_express() {
     assert!(!supports_query(&q("type:a:b")));
     assert!(!supports_query(&q("type:a*")));
     assert!(supports_query(&q("type:tar.gz")));
+}
+
+/// マスクも引用のまま渡す（引用内でもワイルドカードが効く。実測）。
+#[test]
+fn search_string_quotes_a_mask_verbatim() {
+    assert_eq!(
+        build_search(Path::new(r"C:\b"), &q("*.docx")),
+        r#""C:\b\" "*.docx""#
+    );
 }
 
 /// `size:` / `before:` / `attr:` は索引へ送らない（後段の `ItemFilter` へ委ねる, #1356）。
@@ -521,6 +539,14 @@ fn live_everything_answers_for_the_repo_source_tree() {
         r"domain\virtual_path"
     );
     assert!(hit.size > 0 && hit.last_modified.is_some());
+
+    // マスク（`*.rs`）は索引から答え、走査と同じ件数になる（#2217）。
+    let mut mask_sink = VecSink::default();
+    index
+        .search(&src, &q("*.rs"), &mut mask_sink, None)
+        .unwrap();
+    assert_eq!(mask_sink.items.len(), count_rs_files(&src));
+
     assert!(ipc::probe_version().is_some());
     let parts = ipc::probe_version_parts(ipc::find_everything_window().unwrap()).unwrap();
     assert!(ipc::is_supported_version(parts), "{parts:?}");
@@ -535,4 +561,19 @@ fn live_everything_answers_for_the_repo_source_tree() {
         command_line.to_ascii_lowercase().contains("everything"),
         "{command_line:?}"
     );
+}
+
+/// `.rs` ファイル数を `std::fs::read_dir` の再帰だけで数える（索引を経由しない独立の答え）。
+fn count_rs_files(dir: &Path) -> usize {
+    let mut count = 0;
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let entry = entry.unwrap();
+        let path = entry.path();
+        if path.is_dir() {
+            count += count_rs_files(&path);
+        } else if path.extension().is_some_and(|ext| ext == "rs") {
+            count += 1;
+        }
+    }
+    count
 }
