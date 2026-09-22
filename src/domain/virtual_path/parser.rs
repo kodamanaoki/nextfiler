@@ -155,7 +155,9 @@ impl VirtualPath {
         }
         if let Some(rest) = path_str.strip_prefix("search://") {
             debug!("[VirtualPath::from_string] → search://");
-            // 形式: search://{base}?q={term}[&type={種類}][&modified_since={YYYY-MM-DD}][&content={内容語}][&empty=folders]
+            // 形式: search://{base}?q={term}[&type={種類}][&modified_since={YYYY-MM-DD}]
+            //       [&modified_before={YYYY-MM-DD}][&size={サイズ}][&attr={属性,...}]
+            //       [&content={内容語}][&empty=folders]
             //       または search://?base={エンコード済み base}&q={term}[&...]（#1026）
             // base は任意の正規 URL / ネイティブパス（再帰的に from_string で復元）。
             // 最初の `?` をクエリ境界とする。ほとんどの base はセグメントがパーセント
@@ -182,6 +184,20 @@ impl VirtualPath {
                     "modified_since" => {
                         query.modified_since =
                             super::search_query::parse_date(&decode_segment(value))
+                    }
+                    "modified_before" => {
+                        query.modified_before =
+                            super::search_query::parse_date(&decode_segment(value))
+                    }
+                    "size" => query.size = super::SizeFilter::parse(&decode_segment(value)),
+                    // 属性（#1356）は tag と同じく**同じキーを繰り返して** AND を表す。
+                    // 群の中はカンマ区切りの OR。
+                    "attr" => {
+                        if let Some(group) =
+                            super::search_query::parse_attr_group(&decode_segment(value))
+                        {
+                            query.attributes.push(group);
+                        }
                     }
                     "content" => query.content = decode_segment(value),
                     "empty" => {

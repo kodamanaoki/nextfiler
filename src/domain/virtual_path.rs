@@ -13,7 +13,7 @@ pub use ops::VirtualPathOps;
 // `FileTypeGroup` の定義は domain 直下（#865 で描画側と共用するため引き上げた）。検索の
 // `type=` フィルターと同じ名前空間から引けるよう、ここから再エクスポートし続ける。
 pub use crate::domain::file_type_group::FileTypeGroup;
-pub use search_query::{SearchMatcher, SearchQuery, TypeFilter};
+pub use search_query::{FileAttribute, SearchMatcher, SearchQuery, SizeFilter, TypeFilter};
 pub use url_normalizer::{
     is_pseudo_root_path, normalize_path_buf, trim_url_body_trailing_slashes, url_scheme,
 };

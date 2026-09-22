@@ -267,6 +267,24 @@ impl VirtualPathDisplay for VirtualPath {
                         super::search_query::format_date(date)
                     ));
                 }
+                if let Some(date) = query.modified_before {
+                    url.push_str(&format!(
+                        "&modified_before={}",
+                        super::search_query::format_date(date)
+                    ));
+                }
+                if let Some(size) = &query.size {
+                    url.push_str(&format!("&size={}", urlencoding::encode(&size.as_value())));
+                }
+                // 属性（#1356）はタグと同じく群ごとに同じキーを繰り返す。
+                for group in &query.attributes {
+                    let value = group
+                        .iter()
+                        .map(super::FileAttribute::as_str)
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    url.push_str(&format!("&attr={}", urlencoding::encode(&value)));
+                }
                 if !query.content.is_empty() {
                     url.push_str(&format!("&content={}", urlencoding::encode(&query.content)));
                 }

@@ -123,8 +123,19 @@ NextFiler の機能要件・実行モデルに関する仕様です。
 | --- | --- | --- |
 | `type:` | `&type=` | 種類。拡張子グループ（`executable` / `image` / `audio` / `video` / `document` / `archive` / `folder` / `file`）または生の拡張子（`pdf`） |
 | `after:`（`modified_since:`） | `&modified_since=` | この日付（`YYYY-MM-DD`）以降に更新された項目のみ |
+| `before:` | `&modified_before=` | この日付（`YYYY-MM-DD`）**より前**に更新された項目のみ（`after:` と組み合わせると範囲になる） |
+| `size:` | `&size=` | ファイルサイズ。`>10MB` / `>=10MB` / `<1KB` / `<=1KB` / `1MB..100MB`（両端含む）/ `0`（その値ちょうど）。単位は `B` / `KB` / `MB` / `GB` / `TB`（1024 進、小数可、単位なしはバイト）。フォルダーには一致しない |
+| `attr:` | `&attr=` | Win32 属性。`hidden` / `readonly` / `system`（カンマ区切りで OR、`attr:` を重ねて AND） |
 | `content:` | `&content=` | ファイルの内容に指定語を含む項目のみ |
 | `empty:folders` | `&empty=folders` | 実質空のフォルダーのみ |
+
+トークン文法の共通規則: 空白区切りの `key:value` で、未知キーのトークンはそのまま検索語（term）
+に残ります。既知キーでも値が読めなければその条件は無いものとして扱われ（トークン自体は消費されま
+す）、同じキーを 2 回書くと後に書いたほうが勝ちます（`size:` / `before:` 等）。`tag:` / `attr:` だ
+けは例外で、カンマ区切りが **OR**、トークンを重ねると **AND** になります。名前部分（`report` のよ
+うな裸の語）の意味は入口によって違い、検索では部分一致、即時フィルター（`/`）とタグの自動付与ルー
+ルでは `*` / `?` によるワイルドカードマスクです。否定（`-` 接頭辞）・`in:` / `exclude:`・引用符に
+よるフレーズ指定は現時点では未対応で、#1400 / #1444 / #1451 で扱います。
 
 詳細仕様: [インクリメンタルサーチ](operations/incremental_search.md) / [検索バックエンド](../development/search_backends.md)
 

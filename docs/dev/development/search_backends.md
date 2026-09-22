@@ -518,6 +518,10 @@ SDK の DLL（`Everything64.dll`）は Everything 本体に同梱されておら
 | `type:folder` / `type:file` | `folder:` / `file:` | |
 | `after:YYYY-MM-DD` | `dm:>=YYYY-MM-DD` | ローカル時刻の 0 時から（`SearchMatcher` と同じ） |
 
+`size:` / `before:` / `attr:`（#1356）は索引へ送らない。索引が返すヒットはサイズ・更新日時・
+属性を既に持っているため、`SearchFileSystem` の後段照合（`ItemFilter`）で `SearchMatcher::matches`
+が絞る——索引には**超集合を返させて、絞り込みは後段に任せる**形（`tag:` と同じ分担）。
+
 ### 引き受けない条件とその理由
 
 `EverythingIndex::supports_query` が偽を返すと、レジストリは次のバックエンド（再帰走査）へ
