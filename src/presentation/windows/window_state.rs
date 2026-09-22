@@ -48,6 +48,7 @@ pub mod startup_tabs;
 mod state;
 pub mod status_ui_controller;
 pub mod tab;
+pub mod tab_list;
 pub mod tag_controller;
 pub mod transfer_report_controller;
 pub mod tree_controller;

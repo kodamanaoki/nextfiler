@@ -277,6 +277,10 @@ omnibar-filter-placeholder = Filter (e.g. *.jpg size:>1MB)
 omnibar-command-placeholder = Command
 omnibar-search-placeholder = Search
 omnibar-mark-placeholder = Pattern to mark (*.txt, -D and m/…/ work too)
+# Tab list popup (#1392): row prefixes for the dual-pane case and for closed-tab entries.
+omnibar-tabs-pane-left = Left
+omnibar-tabs-pane-right = Right
+omnibar-tabs-closed = Closed
 # Pattern mark syntax errors (#1487)
 toast-mark-pattern-missing = No pattern was given to mark with
 toast-mark-preset-none = No presets are registered

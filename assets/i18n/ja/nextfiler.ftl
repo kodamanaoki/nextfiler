@@ -276,6 +276,10 @@ omnibar-filter-placeholder = フィルター (例: *.jpg size:>1MB)
 omnibar-command-placeholder = コマンド
 omnibar-search-placeholder = 検索
 omnibar-mark-placeholder = マークするパターン (*.txt、-D や m/…/ も可)
+# タブ一覧ポップアップ（#1392）: 2 ペイン時の行の接頭辞と、閉じたタブの記録の接頭辞。
+omnibar-tabs-pane-left = 左
+omnibar-tabs-pane-right = 右
+omnibar-tabs-closed = 閉じたタブ
 # パターンマークの書式エラー（#1487）
 toast-mark-pattern-missing = マークするパターンが指定されていません
 toast-mark-preset-none = プリセットが登録されていません
