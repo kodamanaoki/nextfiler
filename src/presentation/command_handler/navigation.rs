@@ -264,7 +264,8 @@ impl NavigationHandler {
     /// 2 ペインの器を作らない**——「もう一方のペインで開く」（#1496）が器を作るのは右クリックと
     /// いう明示的な意図がある場面だからで、フォーカスキーの誤打でレイアウトが変わるのは避ける。
     ///
-    /// 移る前に Omnibar の一時的な入力モード（即時フィルター / コマンドパレット / 検索 / マーク）を
+    /// 移る前に Omnibar の一時的な入力モード（即時フィルター / コマンドパレット / 検索 / マーク /
+    /// タブ一覧 #1392）を
     /// **畳む**。これらのモードは解除時にそのときの**アクティブペイン**の一覧へ `set_filter(None)`
     /// を掛ける（`OmnibarController::deactivate_inner`）ので、モードを残したままアクティブペインを
     /// 移すと、後で `Esc` を押したとき反対側の一覧が解除対象になり、元のペインは帯に何も出ないまま
@@ -288,6 +289,7 @@ impl NavigationHandler {
         OmnibarController::dismiss_command_if_active(state, window);
         OmnibarController::dismiss_search_if_active(state, window);
         OmnibarController::dismiss_mark_if_active(state, window);
+        OmnibarController::dismiss_tabs_if_active(state, window);
         LayoutController::focus_pane(state, window, pane_index);
     }
 
