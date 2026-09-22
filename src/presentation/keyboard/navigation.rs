@@ -2185,8 +2185,9 @@ mod tests {
     ///
     /// 対応表は `OmnibarController::fold_current_mode` の 1 か所で、ここが見張るのは
     /// **`Esc` がその表を通ること**。`Esc` 側にモードごとの `if` を並べる形へ戻して 1 つ落とす
-    /// （#1392 で `Tabs` を落とした型）と、その起点の行が赤くなる。Breadcrumb 起点は終了確認の
-    /// 投函へ進む側なので表に載せない。
+    /// （#1392 で `Tabs` を落とした型）と、その起点の行が赤くなる。モードの**追加**を捕まえるのは
+    /// この配列ではなく、下のループの網羅 `match`（新しい腕を書かないと通らない）。
+    /// Breadcrumb 起点は終了確認の投函へ進む側なので表に載せない。
     #[test]
     fn escape_folds_the_current_omnibar_mode_without_asking_to_exit() {
         use crate::presentation::components::omnibar::OmnibarMode;
