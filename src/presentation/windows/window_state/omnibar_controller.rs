@@ -645,7 +645,16 @@ impl OmnibarController {
         // ない。held が無ければ従来どおり（#1442 の固定はここを通らず後段の判定へ落ちる）。
         // ただし保持語の上から `/` で打ち直している最中（起点がこの一覧の Filter モード）は
         // 従来どおり 1 段目を解除に充てる——解除先は保持語（`deactivate_inner`）。
-        let editing_here = Self::is_active(state) && Self::origin_is_displayed(state);
+        // 保持語をそのまま入れただけ（打ち直していない）なら解除しても画面が変わらないので、
+        // 入力が保持語と違うときだけ「打ち直し中」とみなす。
+        let editing_here = Self::is_active(state)
+            && Self::origin_is_displayed(state)
+            && state
+                .ui
+                .ui_components
+                .address_bar
+                .as_ref()
+                .is_some_and(|ab| Some(ab.get_path().trim()) != Self::active_held_filter(state));
         if Self::active_held_filter(state).is_some() && !editing_here {
             return false;
         }
@@ -657,7 +666,7 @@ impl OmnibarController {
     }
 
     /// 今の照合語を起点タブの保持フィルター（#1347、[`Tab::held_filter`](super::tab::Tab::held_filter)）
-    /// として張り、絞り込みを解いたままモードだけをパンくずへ畳む（`Shift+Enter`）。
+    /// として張り、絞り込みは解かずにモードだけをパンくずへ畳む（`Shift+Enter`）。
     ///
     /// 入力欄が空なら保持を解除する（`Tab::held_filter = None`）。起点タブが引けなければ
     /// 何もしない（Filter モードでなければそもそも呼ばれない・起点のタブが閉じられていれば
@@ -725,27 +734,26 @@ impl OmnibarController {
         true
     }
 
-    /// アクティブペインの表示中タブの保持フィルター（#1347）を張る／外すコントローラー関数。
-    /// コマンド `toggle-held-filter` は M2 で配線する（現時点では未接続）。
+    /// 保持フィルター（#1347）を張る／外す（コマンド `toggle-held-filter`）。
     ///
-    /// 既に保持中なら解除。Filter モードで起点がアクティブ表示中タブなら今の照合語を保持へ
-    /// 移す。それ以外（Filter モードでない）は素直にフィルターモードへ入る——「保持したいが
-    /// まだ何も絞り込んでいない」入口として `activate` を再利用する。
+    /// 判定の順は「入力中 → 保持中 → それ以外」。Filter モードで起点がアクティブ表示中タブなら、
+    /// 保持の有無によらず**今の照合語を保持へ移す**（空なら解除）——保持語の上から打ち直して
+    /// いる最中に保持中だけを見て解除すると、入力欄に照合語を残したまま一覧が全件へ戻る。
+    /// 入力中でなく保持中なら解除。どちらでもなければフィルターモードへ入る（`/` と同じ。
+    /// 続けて `Shift+Enter` で保持する）。
     pub fn toggle_held_filter(state: &mut WindowState, window: HWND) {
-        if Self::active_held_filter(state).is_some() {
-            Self::release_held_filter(state, window);
+        if Self::is_active(state) && Self::origin_is_displayed(state) {
+            Self::hold_current_query(state, window);
             return;
         }
-        if state.ui.ui_components.omnibar_mode == OmnibarMode::Filter
-            && Self::origin_is_displayed(state)
-        {
-            Self::hold_current_query(state, window);
+        if Self::active_held_filter(state).is_some() {
+            Self::release_held_filter(state, window);
             return;
         }
         Self::activate(state, window);
     }
 
-    /// アクティブペインの表示中タブの保持フィルター（#1347）。M2 の状態バー・コマンド判定が使う。
+    /// アクティブペインの表示中タブの保持フィルター（#1347）。状態バーとコマンドのチェック表示が使う。
     pub fn active_held_filter(state: &WindowState) -> Option<&str> {
         let pane_index = state.ui.pane_manager.active_pane_index();
         let pane = state.ui.pane_manager.panes.get(pane_index)?;
@@ -3250,6 +3258,95 @@ mod tests {
             received(&calls[0], FILTER_NONE),
             "{:?}",
             calls[0].lock().unwrap()
+        );
+    }
+
+    /// 保持語の上から打ち直している最中のトグルは「解除」でなく「今の照合語で保持し直す」。
+    /// 保持中かだけを見て解除すると、入力欄に照合語を残したまま一覧が全件へ戻る。
+    #[test]
+    fn toggling_while_retyping_over_a_held_filter_reholds_the_new_query() {
+        let (mut state, ab, calls) = state_with_two_panes();
+        begin_filter(&mut state, &ab);
+        OmnibarController::hold_current_query(&mut state, HWND::default());
+        OmnibarController::activate(&mut state, HWND::default());
+        ab.set_path("ab");
+        OmnibarController::on_query_changed(&mut state);
+        clear_all(&calls);
+
+        OmnibarController::toggle_held_filter(&mut state, HWND::default());
+
+        assert_eq!(
+            state.ui.pane_manager.panes[0]
+                .active_tab()
+                .held_filter
+                .as_deref(),
+            Some("ab")
+        );
+        assert_eq!(state.ui.ui_components.omnibar_mode, OmnibarMode::Breadcrumb);
+        assert_eq!(
+            last_set_filter(&calls[0]),
+            Some("set_filter(Some(\"ab\"))".to_string())
+        );
+    }
+
+    /// 入力中でなく保持中ならトグルは解除、どちらでもなければフィルターモードへ入る。
+    #[test]
+    fn toggling_outside_the_filter_mode_releases_or_starts_filtering() {
+        let (mut state, ab, calls) = state_with_two_panes();
+        begin_filter(&mut state, &ab);
+        OmnibarController::hold_current_query(&mut state, HWND::default());
+        clear_all(&calls);
+
+        OmnibarController::toggle_held_filter(&mut state, HWND::default());
+        assert!(
+            state.ui.pane_manager.panes[0]
+                .active_tab()
+                .held_filter
+                .is_none()
+        );
+        assert!(received(&calls[0], FILTER_NONE));
+
+        OmnibarController::toggle_held_filter(&mut state, HWND::default());
+        assert_eq!(state.ui.ui_components.omnibar_mode, OmnibarMode::Filter);
+        assert!(
+            state.ui.pane_manager.panes[0]
+                .active_tab()
+                .held_filter
+                .is_none()
+        );
+    }
+
+    /// 保持語の上から打ち直している最中の「上へ」は、従来どおり 1 段目を解除（＝保持語へ戻す）に
+    /// 充てる。保持語をそのまま入れただけなら画面が変わらないので飲まない。
+    #[test]
+    fn go_up_while_retyping_over_a_held_filter_falls_back_to_it() {
+        let (mut state, ab, calls) = state_with_two_panes();
+        begin_filter(&mut state, &ab);
+        OmnibarController::hold_current_query(&mut state, HWND::default());
+        OmnibarController::activate(&mut state, HWND::default());
+
+        // 保持語のまま: 飲まない。
+        assert!(!OmnibarController::clear_filter_if_filtering(
+            &mut state,
+            HWND::default()
+        ));
+        assert_eq!(state.ui.ui_components.omnibar_mode, OmnibarMode::Filter);
+
+        // 打ち直した: 1 段目を使い、保持語へ戻る。
+        ab.set_path("ab");
+        OmnibarController::on_query_changed(&mut state);
+        clear_all(&calls);
+        assert!(OmnibarController::clear_filter_if_filtering(
+            &mut state,
+            HWND::default()
+        ));
+        assert_eq!(last_set_filter(&calls[0]), Some(FILTER_A.to_string()));
+        assert_eq!(
+            state.ui.pane_manager.panes[0]
+                .active_tab()
+                .held_filter
+                .as_deref(),
+            Some("a")
         );
     }
 }

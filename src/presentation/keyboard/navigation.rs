@@ -1134,12 +1134,6 @@ impl KeyboardHandler {
             return Some(LRESULT(0));
         }
 
-        // 保持フィルター（#1347）: モードを経ない（＝一覧などにフォーカスがある）Esc は、
-        // 保持中なら解除だけして消費する。終了確認は出さない——「もう一度 Esc」で従来どおり進む。
-        if OmnibarController::release_held_filter(state, window) {
-            return Some(LRESULT(0));
-        }
-
         // 内部 D&D（#587）/ ラバーバンド矩形選択（#838）進行中の Esc はドラッグ中止のみ
         // （終了確認を出さない）。キャプチャを解放すると `WM_CAPTURECHANGED` がそのビューで走り、
         // `cancel_drag` / `rubber_band::cancel` が状態を畳む。**このフィルターはビューの
@@ -1150,6 +1144,13 @@ impl KeyboardHandler {
             unsafe {
                 let _ = windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
             }
+            return Some(LRESULT(0));
+        }
+
+        // 保持フィルター（#1347）: モードを経ない（＝一覧などにフォーカスがある）Esc は、保持中なら
+        // 解除だけして消費する。終了確認は出さない——「もう一度 Esc」で従来どおり進む。ドラッグ /
+        // 矩形選択の中止より後に置く（ドラッグ中に一覧の行を入れ替えない）。
+        if OmnibarController::release_held_filter(state, window) {
             return Some(LRESULT(0));
         }
 
@@ -2253,10 +2254,10 @@ mod tests {
     }
 
     /// 保持フィルター（#1347）: モードを経ない（一覧にフォーカスがある）`Esc` は保持を解除して
-    /// 消費するだけで、終了確認へは進まない。`fold_current_mode` が畳む相手を持たない
-    /// （Breadcrumb）ときの Esc が今回追加した保持解除の分岐だけで止まることを見る——
-    /// `release_held_filter` を呼ばない実装へ戻すと、ここが `None`（未消費・ガードへ進む）に
-    /// なって落ちる。
+    /// 消費する。`fold_current_mode` が畳む相手を持たない（Breadcrumb）ときの Esc で保持が
+    /// 外れることを見る——`release_held_filter` を呼ばない実装へ戻すと `held_filter` が残って
+    /// 落ちる。終了確認の投函も `Some(LRESULT(0))` を返すので、戻り値だけでは「終了確認へ
+    /// 進まない」ことは区別できない（戻り値の assert は消費されたことの確認に留まる）。
     #[test]
     fn escape_releases_a_held_filter_without_asking_to_exit() {
         use crate::presentation::components::omnibar::OmnibarMode;

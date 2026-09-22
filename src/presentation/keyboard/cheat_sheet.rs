@@ -242,7 +242,7 @@ const SPECIAL_KEYS: &[SpecialKey] = &[
         Category::Misc,
         "Shift+Enter",
         "shortcut-special-filter-hold",
-        None,
+        NOTE_ADDRESS_BAR,
         &[g(VK_RETURN.0, false, true)],
     ),
     sk(
