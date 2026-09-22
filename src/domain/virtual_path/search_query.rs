@@ -1,6 +1,6 @@
 //! `search://` の検索条件と、その照合ロジック（#650 / #800 / #1356）。
 //!
-//! 条件は「名前の部分一致（term）」「種類（type）」「更新日時（modified_since / modified_before）」
+//! 条件は「名前（term。部分一致またはワイルドカードマスク）」「種類（type）」「更新日時（modified_since / modified_before）」
 //! 「ファイルサイズ（size）」「Win32 属性（attr）」「内容の部分一致（content）」
 //! 「空フォルダーのみ（empty）」の 7 つ。同じ条件を 2 つの表記で表す:
 //!
@@ -19,6 +19,7 @@
 
 use crate::domain::file_system::FileItem;
 use crate::domain::file_type_group::FileTypeGroup;
+use crate::domain::name_matcher::{self, NameMatcher};
 use chrono::{Local, NaiveDate, TimeZone};
 use std::time::SystemTime;
 
@@ -309,7 +310,13 @@ pub fn parse_attr_group(value: &str) -> Option<Vec<FileAttribute>> {
 /// 全条件が未指定（[`Self::is_empty`]）なら「何にも一致しない」を意味する。
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SearchQuery {
-    /// 検索語（ファイル名の部分一致、大文字小文字を区別しない）。空なら名前で絞らない。
+    /// 検索語（大文字小文字を区別しない）。空（空白のみを含む）なら名前で絞らない。
+    ///
+    /// 読み方は即時フィルター（`/`）・タグ自動付与ルールと同じ [`NameMatcher`]（#2217）:
+    /// `*` / `?` を含めばワイルドカードマスクの**全体一致**で `;` 区切りは OR、含まなければ
+    /// 部分一致（#650 からの従来挙動。`*` / `?` は Windows のファイル名に置けないので、
+    /// マスクへ倒しても既存の検索の意味は変わらない）。文字列表現（URL の `q=` / Omnibar /
+    /// タブ名）は入力のまま往復する。
     pub term: String,
     /// 種類。`None` なら種類で絞らない。
     pub file_type: Option<TypeFilter>,
@@ -346,7 +353,7 @@ pub struct SearchQuery {
 }
 
 impl SearchQuery {
-    /// 名前の部分一致だけの条件。
+    /// 名前だけの条件。
     pub fn new(term: impl Into<String>) -> Self {
         Self {
             term: term.into(),
@@ -357,7 +364,9 @@ impl SearchQuery {
     /// 条件が 1 つも指定されていないか。真なら走査しても意味がない（全件一致になってしまう）
     /// ため、呼び出し側は検索自体を打ち切る。
     pub fn is_empty(&self) -> bool {
-        self.term.is_empty()
+        // 空白だけの検索語は [`NameMatcher::parse`] が `None`（名前条件なし）を返すので、
+        // ここでも条件と数えない（数えると走査が「全件一致」で走る）。
+        self.term.trim().is_empty()
             && self.file_type.is_none()
             && self.modified_since.is_none()
             && self.modified_before.is_none()
@@ -379,22 +388,29 @@ impl SearchQuery {
     /// 語が無い場合（`type:image` だけ、`after:` だけ）に `None` を返すのは、空の検索語を
     /// 受け付けるかどうかがサービスごとに違い、「全件返る」と「エラー」のどちらにも転ぶため。
     /// 呼び出し側（`supports_search`）はこれが `None` なら引き受けず、再帰走査へ譲る。
+    ///
+    /// **検索語がワイルドカードマスク（[`name_matcher::is_mask`]）のときも送らない**（#2217）。
+    /// 各サービスの自由文検索で `*` / `?` がどう読まれるかは仕様に無く（リテラルに読めば
+    /// 0 件、語の区切りに読めば無関係な項目が返る）、`;` の OR は 1 語に畳めない。名前条件は
+    /// 再帰走査の後段（[`SearchMatcher::matches`]）で正確に効くので、`type:` だけの検索と
+    /// 同じ走査経路へ倒す。内容語があればそちらを送り、名前は後段で絞る（従来どおり）。
     pub fn server_search_needle(&self) -> Option<&str> {
         if !self.content.is_empty() {
             Some(&self.content)
-        } else if !self.term.is_empty() {
+        } else if !self.term.is_empty() && !name_matcher::is_mask(&self.term) {
             Some(&self.term)
         } else {
             None
         }
     }
 
-    /// 1 回の走査で使い回す照合器を作る。検索語・内容語の小文字化と日付の絶対時刻への解決を、
-    /// 項目ごとに繰り返さないための前処理。
+    /// 1 回の走査で使い回す照合器を作る。検索語の照合器の構築（小文字化・マスクの正規表現
+    /// コンパイル）・内容語の小文字化・日付の絶対時刻への解決を、項目ごとに繰り返さないための
+    /// 前処理。
     pub fn matcher(&self) -> SearchMatcher<'_> {
         SearchMatcher {
             query: self,
-            term_lower: self.term.to_lowercase(),
+            name: NameMatcher::parse(&self.term),
             modified_since: self.modified_since.and_then(local_start_of_day),
             modified_before: self.modified_before.and_then(local_start_of_day),
             content_lower: self.content.to_lowercase(),
@@ -524,7 +540,8 @@ pub fn parse_tag_group(value: &str) -> Option<Vec<String>> {
 /// 前処理済みの照合器（[`SearchQuery::matcher`] で作る）。
 pub struct SearchMatcher<'a> {
     query: &'a SearchQuery,
-    term_lower: String,
+    /// 名前の照合器（#2217）。`None` なら名前で絞らない（term が空か空白のみ）。
+    name: Option<NameMatcher>,
     modified_since: Option<SystemTime>,
     /// [`SearchQuery::modified_before`] を絶対時刻へ解決したもの（#1356）。
     modified_before: Option<SystemTime>,
@@ -539,10 +556,12 @@ impl SearchMatcher<'_> {
     /// この照合器は基底 FS を持たないため、内容照合は [`Self::content_needle`] が返す
     /// 検索語を使って infrastructure 層が別途行う。
     pub fn matches(&self, item: &FileItem) -> bool {
-        // term が空なら名前を見ない。`contains("")` は常に真だが、小文字化の割り当てが
-        // 項目ごとに走る——即時フィルター（`ItemCondition` は term を空にした条件でこれを
-        // 組む）は打鍵ごとに全件を通すので、ここで省く（#1356）。
-        if !self.term_lower.is_empty() && !item.name.to_lowercase().contains(&self.term_lower) {
+        // 名前条件が無ければ名前を見ない。小文字化の割り当てが項目ごとに走るので、
+        // 即時フィルター（`ItemCondition` は term を空にした条件でこれを組む）が打鍵ごとに
+        // 全件を通すときにここで省く（#1356）。
+        if let Some(name) = &self.name
+            && !name.matches(&item.name.to_lowercase())
+        {
             return false;
         }
         if let Some(filter) = &self.query.file_type
@@ -846,6 +865,85 @@ mod tests {
         let m = q.matcher();
         assert!(m.matches(&file("Report.txt")));
         assert!(!m.matches(&file("notes.txt")));
+    }
+
+    /// `*` / `?` を含む検索語はマスクの全体一致（#2217）。部分一致のままだと `*.docx` は
+    /// 0 件（名前に `*` は置けない）で、`a.docx.bak` の除外も効かない。
+    #[test]
+    fn matcher_wildcard_term_matches_whole_name() {
+        let q = SearchQuery::new("*.DOCX");
+        let m = q.matcher();
+        assert!(m.matches(&file("Report.docx")));
+        assert!(m.matches(&file(".docx")));
+        assert!(!m.matches(&file("Report.docx.bak")));
+        assert!(!m.matches(&file("docx")));
+
+        let q = SearchQuery::new("re?ort.txt");
+        let m = q.matcher();
+        assert!(m.matches(&file("report.txt")));
+        assert!(!m.matches(&file("reeport.txt")));
+        assert!(!m.matches(&file("my_report.txt")));
+
+        // 文字集合はマスクのときだけ効く（`NameMatcher` の規約: 角括弧だけでは切り替えない）。
+        let q = SearchQuery::new("img[0-9]*.png");
+        let m = q.matcher();
+        assert!(m.matches(&file("img3_final.png")));
+        assert!(!m.matches(&file("imgx.png")));
+        let q = SearchQuery::new("[2024]");
+        assert!(q.matcher().matches(&file("x[2024]report.txt")));
+    }
+
+    /// `;` 区切りは OR（即時フィルターと同じ読み方）。
+    #[test]
+    fn matcher_semicolon_ors_masks() {
+        let q = SearchQuery::new("*.jpg;*.png");
+        let m = q.matcher();
+        assert!(m.matches(&file("photo.jpg")));
+        assert!(m.matches(&file("photo.PNG")));
+        assert!(!m.matches(&file("photo.gif")));
+        // マスクでなければ `;` は文字そのもの（`a;b` は Windows で有効な名前）。
+        let q = SearchQuery::new("a;b");
+        let m = q.matcher();
+        assert!(m.matches(&file("xa;b.txt")));
+        assert!(!m.matches(&file("a.txt")));
+    }
+
+    /// 空白だけの検索語は名前条件なし（`NameMatcher::parse` と同じ倒し方）。
+    #[test]
+    fn matcher_blank_term_does_not_filter_by_name() {
+        let q = SearchQuery {
+            term: "  ".into(),
+            file_type: Some(TypeFilter::Group(FileTypeGroup::Image)),
+            ..Default::default()
+        };
+        let m = q.matcher();
+        assert!(m.matches(&file("anything.png")));
+        assert!(!m.matches(&file("anything.txt")));
+        assert!(SearchQuery::new("  ").is_empty());
+    }
+
+    // ===== server_search_needle =====
+
+    /// マスクはサーバーへ送らない（#2217）——自由文検索での `*` / `?` の読みは仕様に無く、
+    /// `;` の OR は 1 語に畳めない。`None` で走査へ倒し、名前は後段の照合器で絞る。
+    /// 内容語があればそちらを送る（名前がマスクでも同じ）。
+    #[test]
+    fn server_search_needle_keeps_mask_terms_off_the_server() {
+        assert_eq!(
+            SearchQuery::new("report").server_search_needle(),
+            Some("report")
+        );
+        assert_eq!(SearchQuery::new("*.docx").server_search_needle(), None);
+        assert_eq!(SearchQuery::new("re?ort").server_search_needle(), None);
+        assert_eq!(
+            SearchQuery::new("[2024]").server_search_needle(),
+            Some("[2024]")
+        );
+        assert_eq!(
+            SearchQuery::parse_omnibar_text("*.docx content:budget").server_search_needle(),
+            Some("budget")
+        );
+        assert_eq!(SearchQuery::default().server_search_needle(), None);
     }
 
     #[test]

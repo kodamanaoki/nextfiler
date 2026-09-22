@@ -4582,6 +4582,24 @@ fn test_search_address_bar_path_roundtrips() {
     assert_eq!(VirtualPath::from_string(&vp.address_bar_path()), vp);
 }
 
+/// ワイルドカードマスク（#2217）の検索語は `q=` にパーセントエンコードされて往復する
+/// （`*` `?` `;` `[` を含む文字列表現は入力のまま）。
+#[test]
+fn test_search_url_round_trips_wildcard_term() {
+    let vp = VirtualPath::Search {
+        base: Box::new(VirtualPath::Physical(PathBuf::from(r"C:\Users\foo"))),
+        query: super::SearchQuery::new("*.docx;re?ort[1]"),
+    };
+    let url = vp.to_canonical_url();
+    // `?` はクエリの区切りとして 1 つだけ。語の中の `*` `?` `;` `[` はエンコードされている。
+    assert_eq!(
+        url,
+        "search://file:///C:/Users/foo?q=%2A.docx%3Bre%3Fort%5B1%5D"
+    );
+    assert_eq!(VirtualPath::from_string(&url), vp);
+    assert_eq!(VirtualPath::from_string(&vp.address_bar_path()), vp);
+}
+
 // ─── 詳細フィルター（type / modified_since, #650） ───────────────────────
 
 #[test]

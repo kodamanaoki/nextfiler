@@ -6,9 +6,9 @@
 //! ツリー同期再読込（`refresh_tree_path`）の 3 か所で、判定はこの 1 関数（[`admits`](VisibilityFilter::admits)）に
 //! 集める（#835 で片方だけ直して漏れた教訓）。
 
-use crate::domain::name_matcher::NameMatcher;
 use crate::domain::FileItem;
 use crate::domain::file_system::FileType;
+use crate::domain::name_matcher::NameMatcher;
 use std::sync::Arc;
 
 /// 列挙フィルタ一式。

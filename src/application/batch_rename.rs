@@ -14,11 +14,11 @@
 //! - [`apply_plan`] は衝突の無い項目のみ順次 rename し、成功済みを逆操作リストへ蓄積する。
 //!   部分失敗時は自動ロールバックせず成功分を残し、まとめて手動 Undo できる状態にする（#544 踏襲）。
 
-use crate::domain::wildcard::wildcard_to_regex;
 use crate::domain::FileSystem;
 use crate::domain::error::AppError;
 use crate::domain::file_name::split_stem_ext;
 use crate::domain::file_system::{ByteProgressScope, NameEquivalence, ProgressInfo};
+use crate::domain::wildcard::wildcard_to_regex;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
