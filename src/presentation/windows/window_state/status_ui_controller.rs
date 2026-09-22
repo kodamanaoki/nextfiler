@@ -64,6 +64,10 @@ enum StatusSegment {
 
 /// Part 0 に出すセグメント列を決める（#680・純粋）。件数は常に先頭、選択は 1 件以上で追加、
 /// フォルダーサイズは計算したときのみ、ディスクは取得できたときのみ追加する。
+///
+/// 引数は各セグメントの材料を並べただけの純粋関数で、束ねる構造体を作っても呼び出し 1 か所と
+/// テストの組み立てが増えるだけなので `too_many_arguments` を許す。
+#[allow(clippy::too_many_arguments)]
 fn build_status_segments(
     visible: usize,
     filtered: bool,
