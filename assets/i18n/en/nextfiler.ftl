@@ -263,7 +263,7 @@ status-folder-size-computing = Folder size calculating... {$size}
 status-disk = Free {$free} / {$total}
 # Drive bar tooltip (#881). $capacity is the already-formatted status-disk text.
 drive-bar-tooltip = {$drive}  —  {$capacity}
-omnibar-filter-placeholder = Filter
+omnibar-filter-placeholder = Filter (e.g. *.jpg size:>1MB)
 omnibar-command-placeholder = Command
 omnibar-search-placeholder = Search
 omnibar-mark-placeholder = Pattern to mark (*.txt, -D and m/…/ work too)

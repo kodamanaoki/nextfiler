@@ -15,7 +15,7 @@ mod grouping;
 
 pub use grouping::{GroupKey, GroupSpan};
 
-use crate::application::name_matcher::NameMatcher;
+use crate::application::item_condition::ItemCondition;
 use crate::application::name_sort;
 use crate::domain::file_system::{FileItem, FileType};
 use std::collections::HashSet;
@@ -624,9 +624,11 @@ pub struct FileItemModel {
     natural: bool,
     /// 展開済みアイテムの source index 集合（ツリー表示時に使用）。
     expanded: HashSet<usize>,
-    /// 即時フィルター（#642 / #859）。`None` はフィルター無効。大文字小文字無視で
-    /// `keys[*].name_lower` と照合する（部分一致 or ワイルドカードマスクの全体一致）。
-    filter: Option<NameMatcher>,
+    /// 即時フィルター（#642 / #859 / #1356）。`None` はフィルター無効。trim 済みの入力と、
+    /// それを解釈した条件（名前部は `NameMatcher` で大文字小文字無視・部分一致 or ワイルドカード
+    /// マスクの全体一致、`type:` / `after:` / `before:` / `size:` / `attr:` はメタデータ条件）を
+    /// 持つ。
+    filter: Option<(String, ItemCondition)>,
     /// 可視アイテムの表示順 source index 列。`None` は射影なし＝`order` をそのまま使う。
     ///
     /// 即時フィルター（#642）とグループ化（#880）の**合成結果**で、
@@ -741,21 +743,32 @@ impl FileItemModel {
         }
     }
 
-    /// 即時フィルターの照合語を設定する（#642）。`query` が空白のみ / `None` のときは解除する。
-    /// 大文字小文字は無視。ソート順（`order`）は保ったまま該当分だけを `view` に集める。
-    /// `..`（ParentDir）は照合語に依らず常に表示する（上位フォルダーへの移動導線を残すため）。
+    /// 即時フィルターの照合語を設定する（#642 / #1356）。`query` が空白のみ / `None` のときは
+    /// 解除する。ソート順（`order`）は保ったまま該当分だけを `view` に集める。`..`（ParentDir）
+    /// は照合語に依らず常に表示する（上位フォルダーへの移動導線を残すため）。
     ///
-    /// `*` / `?` を含む入力はワイルドカードマスクとして**全体一致**で判定する（#859,
-    /// `*.txt` / `*.jpg;*.png`）。含まない入力は従来どおりの部分一致。照合規則は
-    /// パターン一括マーク（#860）と共通の [`NameMatcher`] が持つ。
+    /// 検索と同じトークン文法（`*.jpg size:>1MB type:file after:… before:… attr:hidden`）を
+    /// [`ItemCondition::parse`] で解釈する。名前部は `*` / `?` を含めばワイルドカードマスクの
+    /// **全体一致**（#859, `*.txt` / `*.jpg;*.png`）、含まなければ従来どおりの部分一致——照合
+    /// 規則はパターン一括マーク（#860）と共通の `NameMatcher` が持つ。`content:` / `empty:` /
+    /// `tag:` は評価に I/O や走査が要るため落とす（一覧の描画では読めない）。落とした結果
+    /// 条件が 1 つも残らなければ未フィルター扱いにする（`content:x` だけの入力で全件が消える
+    /// のを避けるため）。
     pub fn set_filter(&mut self, query: Option<&str>) {
-        self.filter = query.and_then(NameMatcher::parse);
+        self.filter = query.and_then(|q| {
+            let trimmed = q.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let condition = ItemCondition::parse(trimmed).condition;
+            (!condition.is_empty()).then_some((trimmed.to_string(), condition))
+        });
         self.rebuild_view();
     }
 
-    /// 現在の照合語（trim + 小文字化済みの入力そのもの）。フィルター無効なら `None`（#642）。
+    /// 現在の照合語（trim 済みの入力そのもの）。フィルター無効なら `None`（#642）。
     pub fn filter_query(&self) -> Option<&str> {
-        self.filter.as_ref().map(NameMatcher::query)
+        self.filter.as_ref().map(|(text, _)| text.as_str())
     }
 
     /// フィルターが有効か（#642）。
@@ -810,11 +823,14 @@ impl FileItemModel {
     /// `order` の並びをそのまま保って該当分だけを残すため、ソート順は維持される。
     fn filtered_order(&self) -> Option<Vec<usize>> {
         let keys = &self.keys;
-        self.filter.as_ref().map(|f| {
+        self.filter.as_ref().map(|(_, cond)| {
+            let m = cond.matcher();
             self.order
                 .iter()
                 .copied()
-                .filter(|&aid| keys[aid].is_parent || f.matches(&keys[aid].name_lower))
+                .filter(|&aid| {
+                    keys[aid].is_parent || m.matches(&self.items[aid], &keys[aid].name_lower)
+                })
                 .collect()
         })
     }
@@ -1003,14 +1019,16 @@ impl FileItemModel {
             self.leading_ungrouped = 0;
             self.view = self.filtered_order();
         }
+        // フィルター有効時に使い回す照合器（#642 / #1356）。ループの外で 1 回だけ組む。
+        let filter_matcher = self.filter.as_ref().map(|(_, cond)| cond.matcher());
         for item in items {
             let arena_id = self.items.len();
             let key = SortKey::from_item(&item, self.natural);
             // フィルター有効時は到着分のうち該当のみ可視ビュー末尾へ追記する（#642）。
             // `order` と同じ到着順を保つため `view` へも末尾追記でよい。
             if let Some(view) = &mut self.view
-                && let Some(f) = &self.filter
-                && (key.is_parent || f.matches(&key.name_lower))
+                && let Some(m) = &filter_matcher
+                && (key.is_parent || m.matches(&item, &key.name_lower))
             {
                 view.push(arena_id);
             }
@@ -2560,6 +2578,64 @@ mod tests {
         assert_eq!(names(&model), vec!["apple.txt", "zebra.txt", "apricot.txt"]);
     }
 
+    /// #1356: 即時フィルターは検索と同じトークン文法を解釈し、名前以外の条件でも絞れる。
+    #[test]
+    fn filter_accepts_tokens_beyond_the_name() {
+        let mut items = vec![
+            item("work", FileType::Directory, 0, 0),
+            item("a.txt", FileType::File, 0, 0),
+        ];
+        sort_in_display_order(&mut items);
+        let mut model = FileItemModel::new(items);
+
+        model.set_filter(Some("type:folder"));
+        assert!(model.is_filtered());
+        assert_eq!(names(&model), vec!["work"]);
+    }
+
+    /// `size:` トークンは `..`（ParentDir）を残したまま小さい項目だけ隠す。
+    #[test]
+    fn filter_size_token_hides_small_files_and_keeps_parent() {
+        let mut items = vec![
+            item("..", FileType::ParentDir, 0, 0),
+            item("small.txt", FileType::File, 100, 0),
+            item("big.txt", FileType::File, 5000, 0),
+        ];
+        sort_in_display_order(&mut items);
+        let mut model = FileItemModel::new(items);
+
+        model.set_filter(Some("size:>1KB"));
+        assert_eq!(names(&model), vec!["..", "big.txt"]);
+    }
+
+    /// `append_items`（列挙中の高速経路）で到着した項目にも同じメタデータ条件が効く。
+    /// 落ちる条件: `append_items` の照合だけが `NameMatcher` のままで `size:` を無視する。
+    #[test]
+    fn append_during_filter_applies_tokens_to_arrivals() {
+        let mut model = FileItemModel::new(vec![item("existing.txt", FileType::File, 5000, 0)]);
+        model.set_filter(Some("size:>1KB"));
+        model.append_items(vec![
+            item("small.txt", FileType::File, 100, 0), // 非該当
+            item("big.txt", FileType::File, 5000, 0),  // 該当
+        ]);
+        assert_eq!(names(&model), vec!["existing.txt", "big.txt"]);
+    }
+
+    /// 落とすトークンだけの入力（`content:x`）は「条件なし」＝未フィルター扱い。
+    #[test]
+    fn filter_with_only_dropped_tokens_is_not_a_filter() {
+        let mut items = vec![
+            item("a.txt", FileType::File, 0, 0),
+            item("b.txt", FileType::File, 0, 0),
+        ];
+        sort_in_display_order(&mut items);
+        let mut model = FileItemModel::new(items);
+
+        model.set_filter(Some("content:x"));
+        assert!(!model.is_filtered());
+        assert_eq!(names(&model), vec!["a.txt", "b.txt"]);
+    }
+
     #[test]
     fn stable_id_and_visible_index_are_view_aware_under_filter() {
         let mut items = vec![
@@ -2741,7 +2817,7 @@ mod tests {
     fn mask_query_is_reported_and_clearable() {
         let mut model = mask_model();
         model.set_filter(Some("  *.TXT  "));
-        assert_eq!(model.filter_query(), Some("*.txt"));
+        assert_eq!(model.filter_query(), Some("*.TXT"));
         model.set_filter(None);
         assert_eq!(model.filter_query(), None);
         assert_eq!(model.count(), 5);

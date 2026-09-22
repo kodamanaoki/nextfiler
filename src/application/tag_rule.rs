@@ -28,9 +28,11 @@
 //!
 //! # 条件は [`SearchQuery`] をそのまま持つ
 //!
-//! 検索のトークン文法（#650 / #800 / #941 / #1319）を流用する。独自の文法を建てないので、
-//! 利用者が検索で覚えた `type:image` や `after:2026-01-01` がそのまま書ける。#1356 が
-//! `size:` / `before:` / `attr:` を [`SearchQuery`] へ足せば、ルール側は何もせず追随する。
+//! 検索のトークン文法（#650 / #800 / #941 / #1319 / #1356）を流用する。独自の文法を建てない
+//! ので、利用者が検索で覚えた `type:image` や `after:2026-01-01` がそのまま書ける。名前部と
+//! メタデータ部の分割・照合は [`ItemCondition`] が持ち（即時フィルター #642 と共用）、ここは
+//! 保存前提の後始末（I/O トークンを落として報告する・場所の限定・重複タグの畳み込み）だけを
+//! 追加で持つ。
 //!
 //! ただし**評価に I/O や走査が要るトークンは読み込み時に落とす**（[`parse_condition`]）。
 //! 行の装飾は可視行ごと・再描画ごとに走るので、そこで中身を読んだり配下を数えたりはできない:
@@ -43,20 +45,11 @@
 //!
 //! # 名前パターン
 //!
-//! 名前条件は [`SearchQuery::term`] に載り、照合は**即時フィルター（#642 / #859）・パターン
-//! 一括マーク（#860）と同じ [`NameMatcher`]** に委ねる。`*` / `?` を含めばワイルドカード
-//! マスクの全体一致、含まなければ部分一致で、`;` 区切りは OR——**読み方をここで再実装しない**。
-//!
-//! 独自に判定を書くと、同じ `[2024]報告` がフィルターでは部分一致、ルールでは文字集合と
-//! 読まれる、という食い違いが生まれる（`NameMatcher` がモード切替の目印を `*` / `?` に
-//! 限っているのはまさにその理由で、角括弧を目印に足すとそういう名前のファイルを部分一致で
-//! 探せなくなる）。
-//!
-//! **[`SearchQuery::matcher`] のほうは触らない。** 検索の `term` は #650 から一貫して部分
-//! 一致で、そちらの意味を変えると既存の検索が黙って別物になる。ルールだけがマスクを読むのは、
-//! 「`*.bak` に印を付ける」がルールの主用途だからである。
+//! 名前条件は [`SearchQuery::term`] に載るが、読み方をここで再実装しない。[`ItemCondition`] が
+//! `NameMatcher` への切り分けを持つので、ルールと即時フィルターで同じ `[2024]報告` の解釈が
+//! 食い違うことはない。
 
-use crate::application::name_matcher::NameMatcher;
+use crate::application::item_condition::ItemCondition;
 use crate::application::navigator::is_key_at_or_under;
 use crate::domain::file_system::FileItem;
 use crate::domain::tag::TagId;
@@ -146,32 +139,22 @@ pub struct ParsedCondition {
 ///
 /// 黙って落とさずキーを返すのは、編集した利用者に「書いたのに効かない条件」を伝えるため。
 /// 保存されるのは落とした後の形なので、`tags.toml` には評価できる条件しか残らない。
+///
+/// 分割・落とし方の実体は [`ItemCondition::parse`] が持つ。ここは呼び出し側（ダイアログ）が
+/// 期待する 2 フィールドの形（`query` / `dropped`）へ詰め替えるだけ。
 pub fn parse_condition(text: &str) -> ParsedCondition {
-    let mut query = SearchQuery::parse_omnibar_text(text);
-    let mut dropped = Vec::new();
-    if !query.content.is_empty() {
-        query.content = String::new();
-        dropped.push("content");
+    let parsed = ItemCondition::parse(text);
+    ParsedCondition {
+        query: parsed.query,
+        dropped: parsed.dropped,
     }
-    if query.empty_folders {
-        query.empty_folders = false;
-        dropped.push("empty");
-    }
-    if !query.tags.is_empty() {
-        query.tags = Vec::new();
-        dropped.push("tag");
-    }
-    ParsedCondition { query, dropped }
 }
 
 /// 前処理済みのルール 1 件。
 struct CompiledRule {
     tag: TagId,
-    /// 名前条件。`None` なら名前で絞らない。読み方は即時フィルターと共通（#859）。
-    name: Option<NameMatcher>,
-    /// 名前条件を抜いた残り（`type:` / `after:` …）。#1356 が足すトークンもここを通る。
-    /// 条件が残っていなければ `None` で、その場合は照合器を組まない。
-    rest: Option<SearchQuery>,
+    /// 名前条件とメタデータ条件の分割・照合。読み方は即時フィルターと共通（[`ItemCondition`]）。
+    condition: ItemCondition,
     under: Option<String>,
 }
 
@@ -195,15 +178,10 @@ impl TagRuleSet {
             rules: rules
                 .iter()
                 .filter(|r| r.enabled && !r.is_unbounded())
-                .map(|r| {
-                    let mut rest = r.query.clone();
-                    rest.term = String::new();
-                    CompiledRule {
-                        tag: r.tag.clone(),
-                        name: NameMatcher::parse(&r.query.term),
-                        rest: (!rest.is_empty()).then_some(rest),
-                        under: r.under.clone(),
-                    }
+                .map(|r| CompiledRule {
+                    tag: r.tag.clone(),
+                    condition: ItemCondition::from_query(&r.query),
+                    under: r.under.clone(),
                 })
                 .collect(),
         }
@@ -224,12 +202,13 @@ impl TagRuleSet {
     /// `None` でも通常どおり効く。
     ///
     /// **安い判定から順に当てる**（場所 → 名前 → その他の条件）。最後の
-    /// [`SearchQuery::matcher`] だけは項目ごとに組むことになる（照合器はクエリを借りるので
+    /// [`ItemCondition::matcher`] だけは項目ごとに組むことになる（照合器はクエリを借りるので
     /// ここへ持てない）ので、そこへ届く前に落ちる行が多いほど安く済む。
     pub fn tags_for(&self, scope: Option<&str>, item: &FileItem) -> Vec<TagId> {
         let mut out: Vec<TagId> = Vec::new();
         // 名前の小文字化は 1 回だけ（[`NameMatcher::matches`] は小文字化済みを前提に取る）。
-        // ルールごとに畳むと、ルールの本数ぶん割り当てが走る。
+        // ルールごとに畳むと、ルールの本数ぶん割り当てが走る。名前条件を持つルールが 1 つも
+        // 無ければ、そもそも畳む必要が無い。
         let mut name_lower: Option<String> = None;
         for rule in &self.rules {
             if out.contains(&rule.tag) {
@@ -240,15 +219,17 @@ impl TagRuleSet {
             {
                 continue;
             }
-            if let Some(name) = &rule.name {
-                let lower = name_lower.get_or_insert_with(|| item.name.to_lowercase());
-                if !name.matches(lower) {
-                    continue;
-                }
-            }
-            if let Some(rest) = &rule.rest
-                && !rest.matcher().matches(item)
-            {
+            let lower = rule
+                .condition
+                .name()
+                .is_some()
+                .then(|| {
+                    name_lower
+                        .get_or_insert_with(|| item.name.to_lowercase())
+                        .as_str()
+                })
+                .unwrap_or_default();
+            if !rule.condition.matcher().matches(item, lower) {
                 continue;
             }
             out.push(rule.tag.clone());
@@ -377,6 +358,26 @@ mod tests {
         assert_eq!(applied(&rules, "report.txt"), vec![tag("t1")]);
         assert!(applied(&rules, "report.png").is_empty());
         assert!(applied(&rules, "notes.txt").is_empty());
+    }
+
+    /// #1356 で足した `size:` / `attr:` もルール側は何もせず追随する（[`ItemCondition`] 経由）。
+    #[test]
+    fn rules_honour_size_and_attr() {
+        let rules = [rule("size:>1KB attr:hidden", "")];
+        let set = TagRuleSet::compile(&rules);
+
+        let mut big_hidden = item("a.txt");
+        big_hidden.size = 5000;
+        big_hidden.attributes = 0x2; // FILE_ATTRIBUTE_HIDDEN
+        assert_eq!(
+            set.tags_for(Some(&key("a.txt")), &big_hidden),
+            vec![tag("t1")]
+        );
+
+        let mut small_hidden = item("a.txt");
+        small_hidden.size = 100;
+        small_hidden.attributes = 0x2;
+        assert!(set.tags_for(Some(&key("a.txt")), &small_hidden).is_empty());
     }
 
     // ---- 落とすトークン ----

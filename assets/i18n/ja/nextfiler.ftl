@@ -261,7 +261,7 @@ status-folder-size-computing = フォルダーサイズ 計算中... {$size}
 status-disk = 空き {$free} / 全体 {$total}
 # ドライブバーのツールチップ（#881）。$capacity は整形済みの status-disk 文字列。
 drive-bar-tooltip = {$drive}  —  {$capacity}
-omnibar-filter-placeholder = フィルター
+omnibar-filter-placeholder = フィルター (例: *.jpg size:>1MB)
 omnibar-command-placeholder = コマンド
 omnibar-search-placeholder = 検索
 omnibar-mark-placeholder = マークするパターン (*.txt、-D や m/…/ も可)
