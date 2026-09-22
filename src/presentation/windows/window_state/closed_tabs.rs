@@ -25,6 +25,9 @@ pub struct ClosedTab {
     pub tab_index: usize,
     /// 閉じたときの場所。
     pub path: VirtualPath,
+    /// 閉じたときのタブ名（[`Tab::get_name`](super::tab::Tab::get_name)）。タブ一覧ポップアップ
+    /// （#1392）が復元前に一覧へ出す表示用で、`Tab` を再構築せずに済ませるためここへ写す。
+    pub name: String,
     /// 閉じたときのナビゲーション履歴（スタック）。
     pub history: Vec<VirtualPath>,
     /// 履歴スタック上の現在位置。`history[history_index]` は `path` と一致する。
@@ -41,6 +44,7 @@ impl ClosedTab {
             pane_id,
             tab_index,
             path: tab.navigator.get_current_path().clone(),
+            name: tab.get_name(),
             history: history.to_vec(),
             history_index,
             selection: SelectionRestore::capture(tab),
@@ -68,6 +72,24 @@ impl ClosedTabHistory {
         self.entries.pop()
     }
 
+    /// 記録を**新しい順**（末尾から）で列挙する（タブ一覧ポップアップ #1392）。返す `usize` は
+    /// `entries` 上の index——[`remove`](Self::remove) や
+    /// [`PaneManager::remove_closed_tab`](super::pane_manager::PaneManager::remove_closed_tab)
+    /// へそのまま渡せる。
+    pub fn iter_recent_first(&self) -> impl Iterator<Item = (usize, &ClosedTab)> {
+        self.entries.iter().enumerate().rev()
+    }
+
+    /// `index` 位置の記録を取り出す（タブ一覧ポップアップから直接指定して開き直す #1392）。
+    /// 範囲外なら `None`。
+    pub fn remove(&mut self, index: usize) -> Option<ClosedTab> {
+        if index < self.entries.len() {
+            Some(self.entries.remove(index))
+        } else {
+            None
+        }
+    }
+
     /// 記録の件数。
     pub fn len(&self) -> usize {
         self.entries.len()
@@ -90,6 +112,7 @@ mod tests {
             pane_id: PaneId(0),
             tab_index,
             path: VirtualPath::from_physical(PathBuf::from(format!("D:\\{tab_index}"))),
+            name: format!("dummy{tab_index}"),
             history: Vec::new(),
             history_index: 0,
             selection: SelectionRestore::default(),
@@ -127,5 +150,45 @@ mod tests {
         assert_eq!(history.pop().unwrap().tab_index, 2);
         assert_eq!(history.pop().unwrap().tab_index, 1);
         assert!(history.pop().is_none());
+    }
+
+    /// `remove` は指定した index の記録だけを取り出し、隣の記録は残る（タブ一覧ポップアップ
+    /// #1392）。`iter_recent_first` の順序（新しい順＝末尾の entries index から）もここで固定する。
+    #[test]
+    fn remove_takes_exactly_that_entry() {
+        let mut history = ClosedTabHistory::default();
+        history.push(dummy(1));
+        history.push(dummy(2));
+        history.push(dummy(3));
+
+        let recent_first: Vec<usize> = history
+            .iter_recent_first()
+            .map(|(_, closed)| closed.tab_index)
+            .collect();
+        assert_eq!(
+            recent_first,
+            vec![3, 2, 1],
+            "新しい順（末尾から）で並ぶべき"
+        );
+
+        // entries は push 順 [dummy(1), dummy(2), dummy(3)] なので index 1 は dummy(2)。
+        let removed = history.remove(1).expect("index 1 は存在するべき");
+        assert_eq!(removed.tab_index, 2, "指定した index の記録が返るべき");
+        assert_eq!(history.len(), 2, "取り出した 1 件だけ減るべき");
+
+        let remaining: Vec<usize> = history
+            .iter_recent_first()
+            .map(|(_, closed)| closed.tab_index)
+            .collect();
+        assert_eq!(
+            remaining,
+            vec![3, 1],
+            "隣の記録（dummy(1) と dummy(3)）は残るべき"
+        );
+
+        assert!(
+            history.remove(5).is_none(),
+            "範囲外の index は None を返すべき"
+        );
     }
 }

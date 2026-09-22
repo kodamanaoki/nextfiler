@@ -1032,6 +1032,41 @@ fn focus_other_pane_dismisses_the_filter_mode_of_the_origin_pane_first() {
     assert_eq!(setup.state.ui.pane_manager.active_pane_index(), 1);
 }
 
+/// タブ一覧（#1392）の入力モード中に [`menu::IDM_PANE_FOCUS_OTHER`] を押しても畳んでから移る。
+/// フィルターと同じ 1 行の列挙漏れ（`focus_pane_command` はモードごとに `dismiss_*` を並べる）を
+/// 固定する——漏れると帯にタブ候補のドロップダウンが残ったままアクティブペインだけが移る。
+#[test]
+fn focus_other_pane_dismisses_the_tab_list_mode_first() {
+    use crate::presentation::components::omnibar::OmnibarMode;
+    use crate::presentation::windows::window_state::OmnibarController;
+
+    let mut setup = TestSetup::new();
+    setup.make_dual_panes("C:\\test_dir");
+    let _calls = setup.attach_focus_probes();
+    let window = HWND(std::ptr::null_mut());
+
+    OmnibarController::activate_tabs(&mut setup.state, window);
+    assert_eq!(
+        setup.state.ui.ui_components.omnibar_mode,
+        OmnibarMode::Tabs,
+        "前提: タブ一覧モード"
+    );
+
+    let res =
+        NavigationHandler::handle(window, &mut setup.state, menu::IDM_PANE_FOCUS_OTHER as u32);
+    assert_eq!(res, Some(LRESULT(0)));
+    assert_eq!(
+        setup.state.ui.ui_components.omnibar_mode,
+        OmnibarMode::Breadcrumb,
+        "移る前にタブ一覧モードを畳むべき"
+    );
+    assert!(
+        setup.state.ui.ui_components.omnibar_tab_results.is_empty(),
+        "畳んだら候補の列も捨てる"
+    );
+    assert_eq!(setup.state.ui.pane_manager.active_pane_index(), 1);
+}
+
 /// [`menu::IDM_PANE_FOCUS_LEFT`] / [`menu::IDM_PANE_FOCUS_RIGHT`] は絶対指定（#1404）。
 /// 右は単一ペイン表示では警告トーストで何もしないが、**左はペイン 0 が常に在るので単一ペインでも
 /// 実行される**——トーストで止まらず `set_focus` まで届くことを見る。

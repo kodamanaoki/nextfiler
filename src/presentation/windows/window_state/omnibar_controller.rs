@@ -86,6 +86,7 @@ impl OmnibarController {
         Self::dismiss_command_if_active(state, window);
         Self::dismiss_search_if_active(state, window);
         Self::dismiss_mark_if_active(state, window);
+        Self::dismiss_tabs_if_active(state, window);
 
         Self::set_mode(state, window, OmnibarMode::Edit);
         // 編集開始時点の現在パスを流し込む（mode==Edit は refresh のパス書き込みを許すモード）。
@@ -599,9 +600,8 @@ impl OmnibarController {
     /// 足した後はキャレットを末尾へ置く。`activate` がフォーカスと同時に全選択しているので、
     /// そのままだと続けて打った 1 文字で足した分ごと消える。
     pub fn append_filter_token(state: &mut WindowState, window: HWND, token: &str) {
-        Self::dismiss_command_if_active(state, window);
-        Self::dismiss_search_if_active(state, window);
-        Self::dismiss_mark_if_active(state, window);
+        // Filter 自身は畳まない（入力済みの照合語へ足すのがこの関数の仕事）。
+        Self::dismiss_transient_modes_except_filter(state, window);
         Self::activate(state, window);
         let Some(ab) = state.ui.ui_components.address_bar.as_ref() else {
             return;
@@ -705,6 +705,27 @@ impl OmnibarController {
         }
     }
 
+    /// 一時的な入力モード（Filter / Command / Search / Mark / Tabs）をどれであっても畳む。
+    ///
+    /// **モードの外から「今のモードが何であれ畳んでから進む」入口はここを呼ぶ**（プリセットからの
+    /// フィルター投入 #1356・対ペインへのフォーカス切替 #1404）。`dismiss_*_if_active` を入口ごとに
+    /// 並べる形だと、モードを 1 つ足すたびに列挙漏れが起きる（#1392 で `Tabs` を 2 か所落とした）。
+    /// 各 `activate_*` は自分のモードを除いて畳む必要がある（`already` で入力を保持する）ので、
+    /// そちらはこの関数を使わない。
+    pub fn dismiss_transient_modes(state: &mut WindowState, window: HWND) {
+        Self::dismiss_if_active(state, window);
+        Self::dismiss_transient_modes_except_filter(state, window);
+    }
+
+    /// [`dismiss_transient_modes`](Self::dismiss_transient_modes) の Filter を残す版。
+    /// 入力済みの照合語へ足す [`append_filter_token`](Self::append_filter_token) が使う。
+    pub fn dismiss_transient_modes_except_filter(state: &mut WindowState, window: HWND) {
+        Self::dismiss_command_if_active(state, window);
+        Self::dismiss_search_if_active(state, window);
+        Self::dismiss_mark_if_active(state, window);
+        Self::dismiss_tabs_if_active(state, window);
+    }
+
     // ===== コマンドパレット（#42 / OmnibarMode::Command）=====
 
     /// コマンドパレットを起動する。Omnibar を空にし、全コマンドを候補としてドロップダウンに出す。
@@ -717,6 +738,7 @@ impl OmnibarController {
             Self::deactivate(state, window);
         }
         Self::dismiss_mark_if_active(state, window);
+        Self::dismiss_tabs_if_active(state, window);
         Self::set_mode(state, window, OmnibarMode::Command);
         if let Some(ab) = state.ui.ui_components.address_bar.as_ref() {
             ab.set_path("");
@@ -828,6 +850,148 @@ impl OmnibarController {
         }
     }
 
+    // ===== タブ一覧（#1392 / OmnibarMode::Tabs）=====
+
+    /// タブ一覧モード（#1392）が有効か。
+    pub fn is_tabs_active(state: &WindowState) -> bool {
+        state.ui.ui_components.omnibar_mode == OmnibarMode::Tabs
+    }
+
+    /// タブ一覧を開く。Omnibar を空にし、開いているタブ（最終アクティブ順・現在のタブを除く）と
+    /// 閉じたタブ（#1343）を候補としてドロップダウンに出す。
+    ///
+    /// 器はコマンドパレット（[`activate_command`](Self::activate_command)）と同じで、
+    /// 他モードから来たときの後始末も同じ順で通す。行の並びと絞り込みは
+    /// [`tab_list`](super::tab_list) が持つ（ここで組み立て直すと、モデルのテストが通っても
+    /// 実機の並びだけが別物になる——#1355 と同じ理由）。
+    pub fn activate_tabs(state: &mut WindowState, window: HWND) {
+        if Self::is_active(state) {
+            Self::deactivate(state, window);
+        }
+        Self::dismiss_command_if_active(state, window);
+        Self::dismiss_search_if_active(state, window);
+        Self::dismiss_mark_if_active(state, window);
+        Self::set_mode(state, window, OmnibarMode::Tabs);
+        if let Some(ab) = state.ui.ui_components.address_bar.as_ref() {
+            ab.set_path("");
+            ab.set_cue_banner(Some(&crate::fl!("omnibar-tabs-placeholder")));
+            ab.set_focus();
+            ab.select_all();
+        }
+        // 行は開いたときに 1 度だけ組む（`omnibar_tab_rows` の doc）。
+        state.ui.ui_components.omnibar_tab_rows =
+            super::tab_list::collect_rows(&state.ui.pane_manager);
+        Self::populate_tab_candidates(state, "");
+        if let Some(ab) = state.ui.ui_components.address_bar.as_ref() {
+            ab.show_dropdown();
+        }
+    }
+
+    /// タブ一覧モードで入力が変わったとき（`CBN_EDITCHANGE`）に呼ぶ。照合語で絞り込んで
+    /// 候補ドロップダウンを更新する。
+    pub fn on_tabs_query_changed(state: &mut WindowState) {
+        let query = state
+            .ui
+            .ui_components
+            .address_bar
+            .as_ref()
+            .map(|ab| ab.get_path())
+            .unwrap_or_default();
+        Self::populate_tab_candidates(state, query.trim());
+        if let Some(ab) = state.ui.ui_components.address_bar.as_ref() {
+            ab.show_dropdown();
+        }
+    }
+
+    /// 現在選択中（未選択なら先頭）の行へ跳ぶ。モードを畳んでから、開いているタブなら
+    /// [`tab_ops::jump_to_tab`]、閉じたタブなら記録を取り出して
+    /// [`tab_ops::reopen_closed_entry`] へ渡す。
+    ///
+    /// 行が持つのは同一性で、**ここで引き直す**——開いている間に届いた `AppMessage`
+    /// （#1991 の自動クローズ等）でそのタブが消えていれば何もしない。閉じたタブも
+    /// `index` の記録が表示したときのパスと違えば取りやめる（表示した行と違う場所を開くより、
+    /// 何もしないほうが正しい。履歴一覧 #1389 と同じ規則）。
+    ///
+    /// 先に畳むのはコマンドパレットと同じ理由——`restore_path_mode` が一覧へフォーカスを
+    /// 戻してから切替に入るので、切替後のフォーカス移動（`TabFocus::ContentView`）が
+    /// 「隠れた一覧にフォーカスが残る」形にならない。
+    ///
+    /// [`tab_ops::jump_to_tab`]: crate::presentation::keyboard::tab_ops::jump_to_tab
+    /// [`tab_ops::reopen_closed_entry`]: crate::presentation::keyboard::tab_ops::reopen_closed_entry
+    pub fn execute_selected_tab(state: &mut WindowState, window: HWND) {
+        use super::tab_list::{TabTarget, resolve_open};
+        use crate::presentation::keyboard::tab_ops;
+
+        let sel = state
+            .ui
+            .ui_components
+            .address_bar
+            .as_ref()
+            .and_then(|ab| ab.get_cur_sel())
+            .unwrap_or(0);
+        let target = state.ui.ui_components.omnibar_tab_results.get(sel).cloned();
+        Self::deactivate_tabs(state, window);
+        match target {
+            Some(TabTarget::Open { pane_id, view_id }) => {
+                if let Some((pane_index, tab_index)) =
+                    resolve_open(&state.ui.pane_manager, pane_id, view_id)
+                {
+                    unsafe { tab_ops::jump_to_tab(state, window, pane_index, tab_index) };
+                }
+            }
+            Some(TabTarget::Closed { index, path }) => {
+                let still_there = state
+                    .ui
+                    .pane_manager
+                    .closed_tabs()
+                    .iter_recent_first()
+                    .any(|(i, closed)| i == index && closed.path == path);
+                if !still_there {
+                    return;
+                }
+                let Some(closed) = state.ui.pane_manager.remove_closed_tab(index) else {
+                    return;
+                };
+                let pane_index = state.ui.pane_manager.active_pane_index();
+                unsafe { tab_ops::reopen_closed_entry(state, window, pane_index, closed) };
+            }
+            None => {}
+        }
+    }
+
+    /// タブ一覧モードを抜けてパンくずへ戻す。候補を消して履歴ドロップダウンを復元し、
+    /// パスを書き戻す（`deactivate_command` と同型）。
+    pub fn deactivate_tabs(state: &mut WindowState, window: HWND) {
+        Self::set_mode(state, window, OmnibarMode::Breadcrumb);
+        state.ui.ui_components.omnibar_tab_results.clear();
+        state.ui.ui_components.omnibar_tab_rows.clear();
+        Self::rebuild_history_items(state);
+        Self::restore_path_mode(state);
+    }
+
+    /// タブ一覧モード中なら無条件でパンくずへ戻す（他モードの activate からの後始末）。
+    pub fn dismiss_tabs_if_active(state: &mut WindowState, window: HWND) {
+        if Self::is_tabs_active(state) {
+            Self::deactivate_tabs(state, window);
+        }
+    }
+
+    /// 開いたときの行（`omnibar_tab_rows`）を絞り込んで COMBOBOX の候補リストを差し替え、
+    /// `omnibar_tab_results` を表示順で同期する。
+    fn populate_tab_candidates(state: &mut WindowState, query: &str) {
+        use super::tab_list::filter_rows;
+
+        let rows = filter_rows(query, &state.ui.ui_components.omnibar_tab_rows);
+        state.ui.ui_components.omnibar_tab_results =
+            rows.iter().map(|r| r.target.clone()).collect();
+        if let Some(ab) = state.ui.ui_components.address_bar.as_ref() {
+            ab.clear_items();
+            for row in &rows {
+                ab.add_plain_item(&row.label);
+            }
+        }
+    }
+
     // ===== 検索（#649 / OmnibarMode::Search）=====
 
     /// 検索モード（#649）が有効か。
@@ -843,6 +1007,7 @@ impl OmnibarController {
         Self::dismiss_if_active(state, window);
         Self::dismiss_command_if_active(state, window);
         Self::dismiss_mark_if_active(state, window);
+        Self::dismiss_tabs_if_active(state, window);
         let already = Self::is_search_active(state);
         Self::set_mode(state, window, OmnibarMode::Search);
         // 同一ディレクトリ refresh で検索語を維持するための基準ディレクトリを記録する。
@@ -946,6 +1111,7 @@ impl OmnibarController {
         Self::dismiss_if_active(state, window);
         Self::dismiss_command_if_active(state, window);
         Self::dismiss_search_if_active(state, window);
+        Self::dismiss_tabs_if_active(state, window);
 
         let already = Self::is_mark_active(state);
         Self::set_mode(state, window, OmnibarMode::Mark);
@@ -1614,6 +1780,193 @@ mod tests {
         assert!(
             !OmnibarController::is_command_active(&state),
             "実行後はコマンドモードが畳まれている"
+        );
+    }
+
+    // ===== タブ一覧（#1392）=====
+
+    /// 3 枚のタブ（先頭が表示中）とアドレスバーのモックを持つ状態。`D:\one` → `D:\two` の順に
+    /// 活性化してから先頭へ戻しておくので、一覧の先頭は「直前にアクティブだった `D:\two`」。
+    fn state_with_three_tabs() -> (WindowState, MockAddressBar) {
+        let (mut state, ab) = state_with_presets(vec![]);
+        let pane = &mut state.ui.pane_manager.panes[0];
+        pane.add_tab(VirtualPath::from_physical(PathBuf::from(r"D:\one")));
+        pane.add_tab(VirtualPath::from_physical(PathBuf::from(r"D:\two")));
+        pane.switch_tab(1);
+        pane.switch_tab(2);
+        pane.switch_tab(0);
+        (state, ab)
+    }
+
+    /// 開くと候補が並び、ドロップダウンが開く。候補は表示中のタブを含まず、`omnibar_tab_results`
+    /// と同じ並び・同じ件数で COMBOBOX に投入される。
+    #[test]
+    fn activating_tabs_lists_the_other_tabs_and_opens_the_dropdown() {
+        let (mut state, ab) = state_with_three_tabs();
+
+        OmnibarController::activate_tabs(&mut state, HWND::default());
+
+        assert!(OmnibarController::is_tabs_active(&state));
+        assert!(ab.dropdown_open(), "候補のドロップダウンが開いているべき");
+        assert_eq!(ab.path(), "", "照合語は空から始まる");
+        let items = ab.items();
+        assert_eq!(items.len(), 2, "表示中のタブは載らない: {items:?}");
+        assert_eq!(
+            state.ui.ui_components.omnibar_tab_results.len(),
+            items.len(),
+            "実行対象の列と COMBOBOX の行数が揃っているべき"
+        );
+        assert!(
+            items[0].contains("two"),
+            "先頭は直前にアクティブだった D:\\two: {items:?}"
+        );
+    }
+
+    /// 確定はモードを畳んでから跳ぶ。未選択（`get_cur_sel` = None）なら先頭行＝直前のタブへ。
+    #[test]
+    fn selecting_a_tab_row_folds_the_mode_before_jumping() {
+        let (mut state, _ab) = state_with_three_tabs();
+        OmnibarController::activate_tabs(&mut state, HWND::default());
+
+        OmnibarController::execute_selected_tab(&mut state, HWND::default());
+
+        assert!(
+            !OmnibarController::is_tabs_active(&state),
+            "実行後はタブ一覧モードが畳まれている"
+        );
+        assert!(
+            state.ui.ui_components.omnibar_tab_results.is_empty(),
+            "候補の列は畳むときに捨てる"
+        );
+        assert_eq!(
+            state.ui.pane_manager.panes[0].active_tab_index(),
+            2,
+            "空のまま Enter で直前にアクティブだった D:\\two（index 2）へ"
+        );
+    }
+
+    /// 開いている間に消えたタブの行を確定しても、別のタブへは跳ばない（同一性で引き直す）。
+    #[test]
+    fn a_row_whose_tab_was_closed_meanwhile_does_nothing() {
+        let (mut state, _ab) = state_with_three_tabs();
+        OmnibarController::activate_tabs(&mut state, HWND::default());
+        // 先頭行（D:\two, index 2）が指すタブを、開いている間に閉じる（#1991 相当）。
+        assert!(state.ui.pane_manager.remove_tab(0, 2));
+        assert_eq!(state.ui.pane_manager.panes[0].tabs.len(), 2);
+
+        OmnibarController::execute_selected_tab(&mut state, HWND::default());
+
+        assert!(!OmnibarController::is_tabs_active(&state));
+        assert_eq!(
+            state.ui.pane_manager.panes[0].active_tab_index(),
+            0,
+            "index で引くと D:\\one（旧 index 1 → 今は末尾）へ跳んでしまう。同一性で引くので動かない"
+        );
+    }
+
+    /// 閉じたタブの行を確定すると、その記録だけが取り出されて開き直される。
+    #[test]
+    fn selecting_a_closed_tab_row_reopens_exactly_that_entry() {
+        use super::super::tab_list::TabTarget;
+
+        let (mut state, _ab) = state_with_three_tabs();
+        // D:\two（index 2）→ D:\one（index 1）の順で閉じる。記録は [two, one]。
+        assert!(state.ui.pane_manager.remove_tab(0, 2));
+        assert!(state.ui.pane_manager.remove_tab(0, 1));
+        assert_eq!(state.ui.pane_manager.closed_tabs().len(), 2);
+        OmnibarController::activate_tabs(&mut state, HWND::default());
+        let results = state.ui.ui_components.omnibar_tab_results.clone();
+        assert_eq!(
+            results.len(),
+            2,
+            "開いているのは表示中の 1 枚だけなので閉じた 2 行のみ"
+        );
+        // 2 行目（古いほう＝ D:\two）を選んだことにする。
+        let TabTarget::Closed { index, .. } = &results[1] else {
+            panic!("2 行目は閉じたタブの行のはず: {results:?}");
+        };
+        assert_eq!(*index, 0, "entries 上で古いほうが index 0");
+        state.ui.ui_components.omnibar_tab_results = vec![results[1].clone()];
+
+        OmnibarController::execute_selected_tab(&mut state, HWND::default());
+
+        assert_eq!(
+            state.ui.pane_manager.closed_tabs().len(),
+            1,
+            "選んだ 1 件だけが記録から消える"
+        );
+        assert_eq!(
+            state.ui.pane_manager.panes[0].tabs.len(),
+            2,
+            "タブが 1 枚戻る"
+        );
+        assert!(
+            state.ui.pane_manager.panes[0].tabs.iter().any(|t| t
+                .navigator
+                .get_current_path()
+                .address_bar_path()
+                .contains("two")),
+            "戻ったのは選んだ D:\\two"
+        );
+    }
+
+    /// プリセットからのフィルター投入（#1356 `append_filter_token`）はタブ一覧中でも一覧を畳んで
+    /// から Filter へ入る。メニューバーの「即時フィルターのプリセット」は一覧を開いたままマウスで
+    /// 選べるので、畳まないと COMBOBOX にタブ行が残ったまま Filter になり、後で Edit モードの
+    /// 履歴ドロップダウンにタブ行が並んで「選ぶとそのラベルへナビゲート」する。
+    #[test]
+    fn a_filter_preset_folds_the_tab_list_before_entering_filter_mode() {
+        let (mut state, ab) = state_with_three_tabs();
+        OmnibarController::activate_tabs(&mut state, HWND::default());
+        assert!(!state.ui.ui_components.omnibar_tab_results.is_empty());
+
+        OmnibarController::append_filter_token(&mut state, HWND::default(), "type:image");
+
+        assert!(OmnibarController::is_active(&state), "Filter へ入っている");
+        assert!(
+            state.ui.ui_components.omnibar_tab_results.is_empty()
+                && state.ui.ui_components.omnibar_tab_rows.is_empty(),
+            "タブ一覧の候補列は捨てられる"
+        );
+        assert!(
+            !ab.items()
+                .iter()
+                .any(|i| i.contains(super::super::tab_list::LABEL_SEPARATOR)),
+            "ドロップダウンにタブ行が残らない: {:?}",
+            ab.items()
+        );
+    }
+
+    /// フィルター中に開くとフィルターの後始末を通し、逆にタブ一覧中に他モードを開くと
+    /// 一覧の候補が捨てられる（モード遷移の後始末漏れの型、#649 / #860 の教訓）。
+    #[test]
+    fn activating_tabs_from_another_mode_cleans_it_up() {
+        let (mut state, ab) = state_with_three_tabs();
+
+        OmnibarController::activate(&mut state, HWND::default());
+        assert!(OmnibarController::is_active(&state));
+        OmnibarController::activate_tabs(&mut state, HWND::default());
+        assert!(
+            !OmnibarController::is_active(&state),
+            "フィルターは畳まれる"
+        );
+        assert!(OmnibarController::is_tabs_active(&state));
+        assert_eq!(ab.items().len(), 2);
+
+        OmnibarController::activate_search(&mut state, HWND::default());
+        assert!(
+            !OmnibarController::is_tabs_active(&state),
+            "検索を開くと一覧は畳まれる"
+        );
+        assert!(
+            state.ui.ui_components.omnibar_tab_results.is_empty(),
+            "一覧の候補列は捨てられる"
+        );
+        assert!(
+            ab.items().is_empty()
+                || !ab.items()[0].contains(super::super::tab_list::LABEL_SEPARATOR),
+            "ドロップダウンはタブ候補のままではない（履歴へ戻す）: {:?}",
+            ab.items()
         );
     }
 }

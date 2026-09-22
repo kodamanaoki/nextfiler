@@ -288,6 +288,24 @@ pub const BINDINGS: &[Binding] = &[
     b(Chord::ctrl(VK_F4.0), Scope::Any, menu::IDM_TAB_CLOSE),
     b(Chord::ctrl(VK_PRIOR.0), Scope::Any, menu::IDM_TAB_PREV),
     b(Chord::ctrl(VK_NEXT.0), Scope::Any, menu::IDM_TAB_NEXT),
+    // タブ一覧ポップアップ（#1392）。履歴の一覧（`Alt+↓`、#1389）と対の位置づけで、こちらは
+    // `Ctrl+↓`。
+    //
+    // `↓` も素通し集合（[`is_pass_through_key`]）なので、この行が効くのは上のドライブ巡回と同じ
+    // **完全一致レーン**（[`intercept_exact_in_view`]、#1575）を通ってのことで、`Ctrl` レーンでは
+    // ない。だから単押しの `↓`・`Shift+↓`（範囲選択）・`Ctrl+Shift+↓` はどれも巻き込まず、
+    // コントロール既定のまま残る。失うのは `Ctrl+↓` 自身の既定だけ——一覧では単押しと同じ
+    // カーソル移動（`Ctrl` を見ていない）、ツリーでは Win32 TreeView の「キャレットを動かさず
+    // 1 行スクロール」。
+    //
+    // `Ctrl` 段を選んだ理由は上のドライブ巡回と同じ: 修飾 + 英字ではないので恒久予約（#1379 原則
+    // 2）に触れず、稀少な単押し / `Shift` 段（原則 1 で配れない帯）も消費しない。空きキー一覧
+    // （英字 4 個・数字 6 個）の定義域はそもそも修飾なし / `Shift` 段だけなので、この割当は
+    // そこを奪っていない。TC の `Ctrl+Shift+A` は `Ctrl+Shift`+英字が修飾 + 英字の恒久予約
+    // （原則 2）に触れるため採れない。
+    //
+    // [`is_pass_through_key`]: crate::presentation::keyboard::key_mapping::is_pass_through_key
+    b(Chord::ctrl(VK_DOWN.0), Scope::Any, menu::IDM_TAB_LIST),
     // ===== リストフォーカス専用（List）=====
     b(
         Chord::plain(VK_SPACE.0),

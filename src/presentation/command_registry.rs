@@ -2300,6 +2300,25 @@ pub const COMMANDS: &[Command] = &[
         enabled: always,
         checked: None,
     },
+    // タブ一覧（#1392）。Omnibar の `Tabs` モードを開く。既定キーは `Ctrl+↓`（履歴の一覧
+    // `Alt+↓` と対。TC の `cm_SrcTabsList` = `Ctrl+Shift+A` は `Ctrl`+英字の恒久予約帯）。
+    // 矢印は素通し集合なので完全一致レーンでだけ横取りされ、単押しの `↓` は一覧のカーソル
+    // 移動のまま。`enabled` は `always`——タブが 1 枚でも閉じた記録があれば行はあるし、
+    // 無ければ空の一覧が開いて Esc で戻るだけ。メニューバーには載せない。
+    Command {
+        id: menu::IDM_TAB_LIST,
+        name: "tab-list",
+        name_key: "cmd-tab-list",
+        menu_key: None,
+        glyph: None,
+        accel_key: None,
+        aliases: &["tabs", "switch-tab"],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::Tab,
+        enabled: always,
+        checked: None,
+    },
     Command {
         id: menu::IDM_TAB_MOVE_LEFT,
         name: "move-tab-left",

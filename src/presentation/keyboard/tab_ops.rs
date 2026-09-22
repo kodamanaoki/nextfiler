@@ -3,7 +3,7 @@ use crate::domain::config::{AppConfig, CloseTabFocus};
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::panels::PanelHost;
 use crate::presentation::windows::window_state::{
-    DirWatcherController, HomeController, NavigationController, PaneLifecycleController,
+    ClosedTab, DirWatcherController, HomeController, NavigationController, PaneLifecycleController,
     RolesController,
 };
 use crate::presentation::windows::window_state::{
@@ -772,6 +772,31 @@ pub unsafe fn duplicate_tab(
 
 /// 直近に閉じたタブを `pane_index` へ開き直す（#1343）。履歴が空なら何もしない。
 ///
+/// **ペインがもう無ければ記録に触らず何もしない**——右クリックメニュー経由は投函
+/// （`AppMessage::ReopenClosedTab`）なので、配達までにそのペインが畳まれていることがある。
+/// 先に `pop` すると、戻す先の無い記録が黙って消える。
+///
+/// 記録の取り出し（LIFO の [`PaneManager::pop_closed_tab`]）と復元本体
+/// （[`reopen_closed_entry`]）を分けてあるのは、タブ一覧ポップアップ（#1392）が index 指定で
+/// 取り出した記録も同じ復元本体へ通すため。
+///
+/// [`PaneManager::pop_closed_tab`]:
+///     crate::presentation::windows::window_state::PaneManager::pop_closed_tab
+///
+/// # Safety
+/// Win32 window operations for tab management.
+pub unsafe fn reopen_closed_tab(state: &mut WindowState, window: HWND, pane_index: usize) {
+    if state.ui.pane_manager.panes.get(pane_index).is_none() {
+        return;
+    }
+    let Some(closed) = state.ui.pane_manager.pop_closed_tab() else {
+        return;
+    };
+    unsafe { reopen_closed_entry(state, window, pane_index, closed) };
+}
+
+/// 閉じたタブの記録 `closed` を `pane_index` へ開き直す（#1343 / #1392）。
+///
 /// 復元先の位置は #1993 の複製と同じ規約——**同じペインへ戻すなら元の表示 index**（範囲外なら
 /// 末尾へ丸まる）、**別のペインへ戻すなら末尾**。引き継ぐのも複製と同じ 3 つ（ナビゲーション
 /// 履歴・履歴上の現在位置・表示状態）で、[`NavigationController::open_path_in_new_tab`] へ
@@ -781,19 +806,23 @@ pub unsafe fn duplicate_tab(
 /// 「同じペイン」は [`PaneId`](crate::presentation::components::pane::PaneId) で見る——
 /// ペイン番号は昇格・作り直しで別物を指す（PR #2213 レビュー P2）。
 ///
-/// ペインがもう無ければ記録に触らず何もしない。
+/// ペインがもう無ければ何もしない。記録は呼び出し側が取り出し済みなので、呼び出し側が
+/// ペインの有無を先に確かめる責任を持つ（[`reopen_closed_tab`] はそうしている。タブ一覧
+/// #1392 は常にアクティブペインへ戻すので不在になりえない）。
 ///
 /// # Safety
 /// Win32 window operations for tab management.
-pub unsafe fn reopen_closed_tab(state: &mut WindowState, window: HWND, pane_index: usize) {
+pub unsafe fn reopen_closed_entry(
+    state: &mut WindowState,
+    window: HWND,
+    pane_index: usize,
+    closed: ClosedTab,
+) {
     let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
         return;
     };
     let pane_id = pane.id;
     let pane_len = pane.tabs.len();
-    let Some(closed) = state.ui.pane_manager.pop_closed_tab() else {
-        return;
-    };
     let index = if closed.pane_id == pane_id {
         closed.tab_index
     } else {
@@ -863,6 +892,43 @@ pub unsafe fn select_last_tab(state: &mut WindowState, window: HWND) {
         return;
     };
     unsafe { activate_tab(state, window, pane_index, last, TabFocus::ContentView) };
+}
+
+/// `pane_index` の `tab_index` 番目のタブへジャンプする（タブ一覧ポップアップ Enter、#1392）。
+///
+/// 帯クリック（`on_tab_selected`）と違い**切替本体は [`activate_tab`] へ合流する**。
+/// ペインをまたぐ指定では先にアクティブペインを切り替える——`activate_tab` はペイン内の切替
+/// しか行わないため、逆ペインの**表示中タブ**（`tab_index` がそのペインの `active_tab_index`
+/// と同じ）を指定すると `activate_tab` は「既にアクティブ」として早期 return し、ペイン切替
+/// そのものが素通りしてしまう。その場合だけ [`LayoutController::focus_pane`]（アクティブ化＋
+/// 帯通知＋コンテンツビューへのフォーカスを揃える唯一の場所、#1404）でペイン切替の後始末を行う。
+///
+/// `pane_index` / `tab_index` が範囲外なら何もしない。
+///
+/// # Safety
+/// Win32 window operations for tab management.
+pub unsafe fn jump_to_tab(
+    state: &mut WindowState,
+    window: HWND,
+    pane_index: usize,
+    tab_index: usize,
+) {
+    let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
+        return;
+    };
+    if tab_index >= pane.tabs.len() {
+        return;
+    }
+    let active_tab_index = pane.active_tab_index();
+    let pane_changed = pane_index != state.ui.pane_manager.active_pane_index();
+    if tab_index != active_tab_index {
+        if pane_changed {
+            state.ui.pane_manager.set_active_pane_index(pane_index);
+        }
+        unsafe { activate_tab(state, window, pane_index, tab_index, TabFocus::ContentView) };
+    } else if pane_changed {
+        LayoutController::focus_pane(state, window, pane_index);
+    }
 }
 
 /// アクティブタブを 1 つ左（`forward=false`）/ 右（`forward=true`）へ動かす（#1428）。動いたら
@@ -2779,6 +2845,29 @@ mod tests {
         assert_eq!(state.ui.pane_manager.panes[0].active_tab_index(), 1);
     }
 
+    /// 戻す先のペインがもう無ければ**記録に触らない**。右クリックメニュー経由は投函なので、
+    /// 配達までにそのペインが畳まれていることがある——先に `pop` する形だと、戻す先の無い
+    /// 記録が黙って消える（セルフレビュー medium）。
+    #[test]
+    fn reopening_into_a_missing_pane_keeps_the_record() {
+        let (mut state, _) = state_with_tabs(1);
+        unsafe { close_active_tab(&mut state, null_hwnd()) };
+        assert_eq!(
+            state.ui.pane_manager.closed_tabs().len(),
+            1,
+            "前提: 1 件記録"
+        );
+
+        unsafe { reopen_closed_tab(&mut state, null_hwnd(), 7) };
+
+        assert_eq!(
+            state.ui.pane_manager.closed_tabs().len(),
+            1,
+            "存在しないペインへは戻さず、記録も消さない"
+        );
+        assert_eq!(tab_paths(&state).len(), 3, "タブも増えない");
+    }
+
     /// 左ペインの最後の 1 枚を閉じてペインごと畳むと、右ペインが 0 番へ昇格する。番号だけで
     /// 「同じペイン」を見ていた旧実装はこれを見分けられず、昇格前に左ペインで閉じたタブの
     /// 記録を「同じペイン」として元の位置へ挿してしまう（PR #2213 レビュー P2）。
@@ -2901,6 +2990,79 @@ mod tests {
             pane1_paths.last(),
             Some(&vpath(r"C:\")),
             "末尾へ入る（元の位置 index 0 ではない。別物のペインへ番号で挿す旧実装は先頭へ挿す）"
+        );
+    }
+
+    // ===== タブ一覧ポップアップ（#1392）のジャンプ =====
+
+    /// 逆ペインの背景タブへ跳ぶと、アクティブペインとそのタブの両方が切り替わる。
+    #[test]
+    fn jumping_to_the_other_pane_switches_the_active_pane() {
+        use crate::presentation::windows::window_state::pane_test_support::{
+            create_test_state, push_second_pane,
+        };
+
+        let mut state = create_test_state();
+        push_second_pane(&mut state);
+        state.ui.pane_manager.set_active_pane_index(0);
+        unsafe {
+            open_path_in_background_tab(&mut state, null_hwnd(), 1, vpath(r"D:\work"));
+        }
+
+        unsafe { jump_to_tab(&mut state, null_hwnd(), 1, 1) };
+
+        assert_eq!(
+            state.ui.pane_manager.active_pane_index(),
+            1,
+            "指定したペインがアクティブになるべき"
+        );
+        assert_eq!(
+            state.ui.pane_manager.panes[1].active_tab_index(),
+            1,
+            "指定したタブがそのペインのアクティブタブになるべき"
+        );
+    }
+
+    /// 逆ペインの**表示中タブ**（`activate_tab` が早期 return する対象）へ跳んでも、
+    /// ペイン切替そのものは素通りしない。
+    #[test]
+    fn jumping_to_the_visible_tab_of_the_other_pane_still_switches_panes() {
+        use crate::presentation::windows::window_state::pane_test_support::{
+            create_test_state, push_second_pane,
+        };
+
+        let mut state = create_test_state();
+        push_second_pane(&mut state);
+        state.ui.pane_manager.set_active_pane_index(0);
+
+        unsafe { jump_to_tab(&mut state, null_hwnd(), 1, 0) };
+
+        assert_eq!(
+            state.ui.pane_manager.active_pane_index(),
+            1,
+            "対象タブが既にそのペインのアクティブタブでも、ペイン切替は起きるべき"
+        );
+    }
+
+    /// 範囲外の `pane_index` / `tab_index` はどちらも何もしない。
+    #[test]
+    fn jumping_out_of_range_does_nothing() {
+        use crate::presentation::windows::window_state::pane_test_support::create_test_state;
+
+        let mut state = create_test_state();
+        let active_pane_before = state.ui.pane_manager.active_pane_index();
+        let active_tab_before = state.ui.pane_manager.panes[0].active_tab_index();
+
+        unsafe { jump_to_tab(&mut state, null_hwnd(), 5, 0) };
+        unsafe { jump_to_tab(&mut state, null_hwnd(), 0, 5) };
+
+        assert_eq!(
+            state.ui.pane_manager.active_pane_index(),
+            active_pane_before
+        );
+        assert_eq!(
+            state.ui.pane_manager.panes[0].active_tab_index(),
+            active_tab_before
         );
     }
 }

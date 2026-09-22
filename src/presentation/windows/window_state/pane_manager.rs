@@ -37,6 +37,12 @@ impl PaneManager {
         self.closed_tabs.pop()
     }
 
+    /// 記録一覧の `index` 位置にある記録を取り出す（タブ一覧ポップアップから直接指定して開き直す
+    /// #1392）。`pop_closed_tab` と違い LIFO の先頭に限らない。
+    pub fn remove_closed_tab(&mut self, index: usize) -> Option<ClosedTab> {
+        self.closed_tabs.remove(index)
+    }
+
     /// `pane_index` の `tab_index` のタブを閉じ、記録へ積む（#1343）。実際に閉じたら `true`。
     ///
     /// **タブを閉じる本番の経路はすべてここを通す**（閉じたタブ履歴 #1343 の記録点）。

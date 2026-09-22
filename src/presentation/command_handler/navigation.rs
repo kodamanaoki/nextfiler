@@ -168,6 +168,11 @@ dispatch_commands! {
             crate::presentation::keyboard::tab_ops::reopen_closed_tab_in_active_pane(state, window)
         };
     }
+    // タブ一覧（#1392）。Omnibar のモード切替は同期でモーダルループを持たないので、
+    // `&mut WindowState` を握ったままここで開いてよい（コマンドパレットの `:` と同じ）。
+    menu::IDM_TAB_LIST => {
+        crate::presentation::windows::window_state::OmnibarController::activate_tabs(state, window);
+    }
     menu::IDM_TAB_MOVE_LEFT => {
         crate::presentation::keyboard::tab_ops::move_active_tab(state, false);
     }
@@ -259,7 +264,8 @@ impl NavigationHandler {
     /// 2 ペインの器を作らない**——「もう一方のペインで開く」（#1496）が器を作るのは右クリックと
     /// いう明示的な意図がある場面だからで、フォーカスキーの誤打でレイアウトが変わるのは避ける。
     ///
-    /// 移る前に Omnibar の一時的な入力モード（即時フィルター / コマンドパレット / 検索 / マーク）を
+    /// 移る前に Omnibar の一時的な入力モード（即時フィルター / コマンドパレット / 検索 / マーク /
+    /// タブ一覧 #1392）を
     /// **畳む**。これらのモードは解除時にそのときの**アクティブペイン**の一覧へ `set_filter(None)`
     /// を掛ける（`OmnibarController::deactivate_inner`）ので、モードを残したままアクティブペインを
     /// 移すと、後で `Esc` を押したとき反対側の一覧が解除対象になり、元のペインは帯に何も出ないまま
@@ -279,10 +285,7 @@ impl NavigationHandler {
             }
             return;
         }
-        OmnibarController::dismiss_if_active(state, window);
-        OmnibarController::dismiss_command_if_active(state, window);
-        OmnibarController::dismiss_search_if_active(state, window);
-        OmnibarController::dismiss_mark_if_active(state, window);
+        OmnibarController::dismiss_transient_modes(state, window);
         LayoutController::focus_pane(state, window, pane_index);
     }
 

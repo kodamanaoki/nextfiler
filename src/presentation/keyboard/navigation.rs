@@ -66,6 +66,11 @@ impl KeyboardHandler {
                     OmnibarController::execute_selected_command(state, window);
                     return Some(LRESULT(0));
                 }
+                // タブ一覧（#1392）: 選択中の行のタブへ切り替える。
+                OmnibarMode::Tabs => {
+                    OmnibarController::execute_selected_tab(state, window);
+                    return Some(LRESULT(0));
+                }
                 // 検索モード（#649）: 入力語で検索を実行する（search:// へナビゲート）。
                 OmnibarMode::Search => {
                     OmnibarController::execute_search(state, window);
@@ -1117,6 +1122,14 @@ impl KeyboardHandler {
         // コマンドパレット中（#42）の Esc はパレット解除（パスモードへ戻る）。終了確認は出さない。
         if crate::presentation::windows::window_state::OmnibarController::is_command_active(state) {
             crate::presentation::windows::window_state::OmnibarController::deactivate_command(
+                state, window,
+            );
+            return Some(LRESULT(0));
+        }
+
+        // タブ一覧中（#1392）の Esc は一覧解除（パンくずへ戻る）。終了確認は出さない。
+        if crate::presentation::windows::window_state::OmnibarController::is_tabs_active(state) {
+            crate::presentation::windows::window_state::OmnibarController::deactivate_tabs(
                 state, window,
             );
             return Some(LRESULT(0));
