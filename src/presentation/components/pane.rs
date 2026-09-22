@@ -230,9 +230,9 @@ impl Pane {
     ///
     /// - タブを閉じたあとの落とし先
     ///   [`CloseTabFocus::Recent`](crate::domain::config::CloseTabFocus::Recent)（#1992）。
-    ///   コマンド / キー（`tab_ops::close_tabs`）と帯のクリック
-    ///   （`PaneLifecycleController::close_tab`）の 2 経路が、この列を
-    ///   `tab_ops::next_active_after_close` へ渡す。
+    ///   帯のクリックで 1 枚を閉じる `PaneLifecycleController::close_tab` と、それ以外の
+    ///   全経路（コマンド / キー・帯メニューの一括クローズ・#1991 の自動クローズ）が合流する
+    ///   `tab_ops::close_tabs` の 2 経路が、この列を `tab_ops::next_active_after_close` へ渡す。
     /// - タブ一覧ポップアップ（`window_state::tab_list`、#1392）の「最終アクティブ順」。
     pub fn activation_history_recent_first(&self) -> impl Iterator<Item = ViewId> + '_ {
         self.activation_history.iter().rev().copied()
