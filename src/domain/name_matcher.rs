@@ -25,11 +25,11 @@ enum Matcher {
 
 /// マスクとして解釈する目印。`*` / `?` のどちらかを含めばマスク（全体一致）、含まなければ
 /// 部分一致。角括弧だけでは切り替えない（理由は [`NameMatcher::new`]）。
-/// 検索側（`SearchQuery::server_search_needle` / Everything の `supports_query`）も
-/// 「マスクかどうか」をこの 1 か所で判断する（#2217）。
-pub const MASK_TRIGGERS: [char; 2] = ['*', '?'];
+const MASK_TRIGGERS: [char; 2] = ['*', '?'];
 
-/// 入力がマスクとして読まれるか（[`MASK_TRIGGERS`] を含むか）。
+/// 入力がマスクとして読まれるか（[`MASK_TRIGGERS`] を含むか）。検索側
+/// （`SearchQuery::server_search_needle` / Everything の `supports_query`）も
+/// 「マスクかどうか」をこの 1 か所で判断する（#2217）。
 pub fn is_mask(input: &str) -> bool {
     input.contains(MASK_TRIGGERS)
 }

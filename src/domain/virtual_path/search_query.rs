@@ -314,9 +314,11 @@ pub struct SearchQuery {
     ///
     /// 読み方は即時フィルター（`/`）・タグ自動付与ルールと同じ [`NameMatcher`]（#2217）:
     /// `*` / `?` を含めばワイルドカードマスクの**全体一致**で `;` 区切りは OR、含まなければ
-    /// 部分一致（#650 からの従来挙動。`*` / `?` は Windows のファイル名に置けないので、
-    /// マスクへ倒しても既存の検索の意味は変わらない）。文字列表現（URL の `q=` / Omnibar /
-    /// タブ名）は入力のまま往復する。
+    /// 部分一致（#650 からの従来挙動）。`*` / `?` は Windows のファイル名に置けないので、
+    /// **ローカル基底では**マスクへ倒しても既存の検索の意味は変わらない（名前に `?` を置ける
+    /// Google Drive の起点では `what?` が「`what` + 1 文字の全体一致」に変わる。即時フィルターと
+    /// 同じ規約に揃える方を取った）。文字列表現（URL の `q=` / Omnibar / タブ名）は入力のまま
+    /// 往復する。
     pub term: String,
     /// 種類。`None` なら種類で絞らない。
     pub file_type: Option<TypeFilter>,
@@ -397,7 +399,8 @@ impl SearchQuery {
     pub fn server_search_needle(&self) -> Option<&str> {
         if !self.content.is_empty() {
             Some(&self.content)
-        } else if !self.term.is_empty() && !name_matcher::is_mask(&self.term) {
+        } else if !self.term.trim().is_empty() && !name_matcher::is_mask(&self.term) {
+            // 空白だけの語は名前条件でない（`is_empty` / `NameMatcher::parse` と同じ判定）。
             Some(&self.term)
         } else {
             None
@@ -939,6 +942,8 @@ mod tests {
             SearchQuery::new("[2024]").server_search_needle(),
             Some("[2024]")
         );
+        // 空白だけの語は名前条件でない（`is_empty` と同じ判定）。
+        assert_eq!(SearchQuery::new("  ").server_search_needle(), None);
         assert_eq!(
             SearchQuery::parse_omnibar_text("*.docx content:budget").server_search_needle(),
             Some("budget")

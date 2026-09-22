@@ -346,7 +346,7 @@ FS は、列挙で返した `FileItem.path` を**そのまま `list_directory` �
   （`is_recycle_bin_root_parsing_name`）。**他のシェル名前空間（PC / ネットワーク /
   コントロールパネル）は引き受けない**——引き受けると、全ドライブをシェル越しに走査する
   検索が黙って走る。**ごみ箱の配下も引き受けない**（下記）。
-- **対応するクエリ条件**: 名前の部分一致と種類（`type:`）のみ。判定は `ShellFileSystem` の
+- **対応するクエリ条件**: 名前（部分一致またはワイルドカードマスク）と種類（`type:`）のみ。判定は `ShellFileSystem` の
   `supports_search` が持つ（バックエンド側に条件の表を書き写さない）。
 - **実装**: `SearchBaseResolver` で `ShellFileSystem` を引き、その
   [サーバーサイド検索](#サーバーサイド検索1301)の枠組み（`SearchFileSystem::with_server_search`）
