@@ -528,11 +528,6 @@ impl OmnibarController {
         state.ui.ui_components.omnibar_mode == OmnibarMode::Filter
     }
 
-    /// コマンドパレット（#42）モードが有効か。
-    pub fn is_command_active(state: &WindowState) -> bool {
-        state.ui.ui_components.omnibar_mode == OmnibarMode::Command
-    }
-
     /// フィルターモードへ入る。Omnibar を空にし、cue banner を出してフォーカスする。
     /// 既にフィルターモードで**起点が今の一覧**なら入力欄へフォーカスを戻すだけ。
     ///
@@ -720,17 +715,11 @@ impl OmnibarController {
     /// Filter / Search / Mark は起点の一覧に結びついている（[`OmnibarOrigin`]）ので、ペインを
     /// 移っても畳まない——絞り込んだ一覧を見ながら反対側を操作できる（#2216）。Command / Tabs は
     /// 候補のドロップダウンで、アクティブペインだけ移すと帯に候補が残ったままになるため畳む。
-    /// `match` は網羅なので、モードを足すと「ペインに結びつくか」をここで決めるまで通らない。
+    /// 分類は [`is_origin_bound`](Self::is_origin_bound) の網羅 `match` なので、モードを足すと
+    /// 「起点に結びつくか」をそこで決めるまで通らない。
     pub fn dismiss_pane_unbound_modes(state: &mut WindowState, window: HWND) {
-        let pane_bound = match state.ui.ui_components.omnibar_mode {
-            OmnibarMode::Breadcrumb
-            | OmnibarMode::Edit
-            | OmnibarMode::Filter
-            | OmnibarMode::Search
-            | OmnibarMode::Mark => true,
-            OmnibarMode::Command | OmnibarMode::Tabs => false,
-        };
-        if !pane_bound {
+        let mode = state.ui.ui_components.omnibar_mode;
+        if Self::is_transient(mode) && !Self::is_origin_bound(mode) {
             Self::fold_current_mode(state, window);
         }
     }
@@ -747,25 +736,79 @@ impl OmnibarController {
     /// （#1392 で `Tabs` を 2 か所落とし、#2219 で `activate_command` の Search 抜けが見つかった）。
     /// 畳み方の対応表は [`fold_current_mode`](Self::fold_current_mode) の網羅 `match` 1 か所で、
     /// モードを足すとそこで決めるまでコンパイルが通らない。
+    ///
+    /// Edit は一時モードでない（`is_transient`）ので `keep` に関係なく畳まない——`deactivate_edit`
+    /// は入力を捨てるだけで、続く `set_mode` と `set_path("")` が同じ後始末をする。加えて
+    /// `deactivate_edit` は `restore_path_mode` で一覧へフォーカスを移すため、通すと直後の
+    /// `activate_*` が帯へ戻す往復が 1 つ増える（逆向きの Filter などから Edit へ入るときは
+    /// 相手側の後始末で同じ往復が起きる。これは従来どおりで、ここでは増やさないだけ）。
     fn dismiss_transient_modes_except(state: &mut WindowState, window: HWND, keep: OmnibarMode) {
-        if state.ui.ui_components.omnibar_mode != keep {
+        let mode = state.ui.ui_components.omnibar_mode;
+        if mode != keep && Self::is_transient(mode) {
             Self::fold_current_mode(state, window);
         }
     }
 
-    /// 今のモードを畳んでパンくずへ戻す。モードごとの後始末（`deactivate_*`）の対応表はここだけ。
+    /// 一時的な入力モード（Filter / Command / Search / Mark / Tabs）か。
     ///
-    /// Breadcrumb は畳む相手が無く、Edit は入力を捨てるだけで後始末を持たない（次の `set_mode`
-    /// が上書きする）ので何もしない。
-    fn fold_current_mode(state: &mut WindowState, window: HWND) {
+    /// Breadcrumb は既定の姿、Edit は「同じ帯のもう 1 つの姿」（[`OmnibarMode`] の doc）で、
+    /// 別モードへ入るときに畳む対象ではない。`match` は網羅なので、モードを足すと
+    /// 「activate 系が畳む相手か」をここで決めるまで通らない。
+    fn is_transient(mode: OmnibarMode) -> bool {
+        match mode {
+            OmnibarMode::Breadcrumb | OmnibarMode::Edit => false,
+            OmnibarMode::Filter
+            | OmnibarMode::Command
+            | OmnibarMode::Search
+            | OmnibarMode::Mark
+            | OmnibarMode::Tabs => true,
+        }
+    }
+
+    /// 起点の一覧（[`OmnibarOrigin`]）に結びつくモードか。
+    ///
+    /// 結びつくのは入力が一覧に作用する Filter / Search / Mark で、これらは**アクティブペインが
+    /// 移っても畳まない**（絞り込んだ一覧を見ながら反対側を操作できる, #2216）代わりに、
+    /// **起点の一覧が消えた・別の場所へ移ったら畳む**（`on_model_rebuilt` /
+    /// `dismiss_if_origin_gone`）。Command / Tabs は候補のドロップダウンで一覧に作用しないため
+    /// 逆——ペインが移れば畳み、起点の再列挙では畳まない。Breadcrumb / Edit はそもそも
+    /// 畳む対象でない（`is_transient`）。
+    ///
+    /// この 3 か所（ペイン切替の分類・起点消失の門番・再列挙の門番）が以前は別々の非網羅
+    /// `matches!` だったため、モードを足しても黙って通った（#1392 で `Tabs` を落とした型）。
+    fn is_origin_bound(mode: OmnibarMode) -> bool {
+        match mode {
+            OmnibarMode::Breadcrumb
+            | OmnibarMode::Edit
+            | OmnibarMode::Command
+            | OmnibarMode::Tabs => false,
+            OmnibarMode::Filter | OmnibarMode::Search | OmnibarMode::Mark => true,
+        }
+    }
+
+    /// 今のモードを畳んでパンくずへ戻す。モードごとの後始末（`deactivate_*`）の対応表はここ
+    /// （#2219 / #2225）。`Esc`（`KeyboardHandler::handle_escape_key`）はこれを 1 回呼ぶだけで、
+    /// activate 系は `dismiss_transient_modes_except`、対ペインへの切替は
+    /// [`dismiss_pane_unbound_modes`](Self::dismiss_pane_unbound_modes) を通ってここへ来る。
+    ///
+    /// 起点の一覧が消えた・移ったときに畳む経路だけは `fold_pane_bound_mode` が別に持つ——
+    /// あちらはフォーカスを一覧へ戻すかを呼び出し側が選ぶ（`focus_list`）ため `deactivate_*_inner`
+    /// を直に呼ぶ。対象は [`is_origin_bound`](Self::is_origin_bound) が `true` のモードに限られ、
+    /// そちらの `match` も網羅。
+    ///
+    /// 畳んだら `true`。Breadcrumb は畳む相手が無いので何もせず `false`——`Esc` はこれで
+    /// 「モード解除で消費した」か「終了確認へ進む」かを分ける。
+    pub fn fold_current_mode(state: &mut WindowState, window: HWND) -> bool {
         match state.ui.ui_components.omnibar_mode {
-            OmnibarMode::Breadcrumb | OmnibarMode::Edit => {}
+            OmnibarMode::Breadcrumb => return false,
+            OmnibarMode::Edit => Self::deactivate_edit(state, window),
             OmnibarMode::Filter => Self::deactivate(state, window),
             OmnibarMode::Command => Self::deactivate_command(state, window),
             OmnibarMode::Search => Self::deactivate_search(state, window),
             OmnibarMode::Mark => Self::deactivate_mark(state, window),
             OmnibarMode::Tabs => Self::deactivate_tabs(state, window),
         }
+        true
     }
 
     // ===== コマンドパレット（#42 / OmnibarMode::Command）=====
@@ -882,11 +925,6 @@ impl OmnibarController {
     }
 
     // ===== タブ一覧（#1392 / OmnibarMode::Tabs）=====
-
-    /// タブ一覧モード（#1392）が有効か。
-    pub fn is_tabs_active(state: &WindowState) -> bool {
-        state.ui.ui_components.omnibar_mode == OmnibarMode::Tabs
-    }
 
     /// タブ一覧を開く。Omnibar を空にし、開いているタブ（最終アクティブ順・現在のタブを除く）と
     /// 閉じたタブ（#1343）を候補としてドロップダウンに出す。
@@ -1414,10 +1452,7 @@ impl OmnibarController {
     /// 保持し、起点側が別の場所へ移った時点で畳まれて現在パスへ戻る）。
     pub fn on_model_rebuilt(state: &mut WindowState, window: HWND, pane_index: usize) {
         let mode = state.ui.ui_components.omnibar_mode;
-        if !matches!(
-            mode,
-            OmnibarMode::Filter | OmnibarMode::Search | OmnibarMode::Mark
-        ) {
+        if !Self::is_origin_bound(mode) {
             return;
         }
         let keep = match Self::resolve_origin(state) {
@@ -1455,23 +1490,29 @@ impl OmnibarController {
     /// [`on_model_rebuilt`](Self::on_model_rebuilt) が同じ判定を行う。フォーカスは動かさない
     /// （閉じた後のフォーカス復帰は呼び出し側が行う）。
     pub fn dismiss_if_origin_gone(state: &mut WindowState, window: HWND) {
-        if !matches!(
-            state.ui.ui_components.omnibar_mode,
-            OmnibarMode::Filter | OmnibarMode::Search | OmnibarMode::Mark
-        ) || Self::resolve_origin(state).is_some()
+        if !Self::is_origin_bound(state.ui.ui_components.omnibar_mode)
+            || Self::resolve_origin(state).is_some()
         {
             return;
         }
         Self::fold_pane_bound_mode(state, window, false);
     }
 
-    /// 今の一時モード（Filter / Search / Mark）を、そのモードの解除経路で畳む。
+    /// 起点に結びつくモード（Filter / Search / Mark）を、フォーカスの扱いを選べる解除経路で畳む。
+    ///
+    /// [`fold_current_mode`](Self::fold_current_mode) と対になる表で、違いは `focus_list` だけ
+    /// （呼び出し元は起点が背景にいるとき一覧へフォーカスを移さない）。`match` は網羅なので、
+    /// モードを足すと「ここでも畳むのか」を決めるまで通らない——それ以外の腕が空なのは
+    /// [`is_origin_bound`](Self::is_origin_bound) の門番で弾かれて到達しないため。
     fn fold_pane_bound_mode(state: &mut WindowState, window: HWND, focus_list: bool) {
         match state.ui.ui_components.omnibar_mode {
             OmnibarMode::Filter => Self::deactivate_inner(state, window, focus_list),
             OmnibarMode::Search => Self::deactivate_search_inner(state, window, focus_list),
             OmnibarMode::Mark => Self::deactivate_mark_inner(state, window, focus_list),
-            _ => {}
+            OmnibarMode::Breadcrumb
+            | OmnibarMode::Edit
+            | OmnibarMode::Command
+            | OmnibarMode::Tabs => {}
         }
     }
 
@@ -1929,7 +1970,7 @@ mod tests {
         state.ui.layout_state.last_focused_pane = FocusedPane::TreeView;
 
         OmnibarController::activate_command(&mut state, HWND::default());
-        assert!(OmnibarController::is_command_active(&state));
+        assert!((state.ui.ui_components.omnibar_mode == OmnibarMode::Command));
         // 候補の先頭（未選択時に確定されるもの）を「すべて選択」に差し替える。
         state.ui.ui_components.omnibar_command_results =
             vec![PaletteTarget::Builtin(menu::IDM_EDIT_SELECT_ALL)];
@@ -1949,7 +1990,7 @@ mod tests {
             "一覧の set_focus はコマンド実行より前でなければならない: {calls:?}"
         );
         assert!(
-            !OmnibarController::is_command_active(&state),
+            !(state.ui.ui_components.omnibar_mode == OmnibarMode::Command),
             "実行後はコマンドモードが畳まれている"
         );
     }
@@ -1977,7 +2018,7 @@ mod tests {
 
         OmnibarController::activate_tabs(&mut state, HWND::default());
 
-        assert!(OmnibarController::is_tabs_active(&state));
+        assert!((state.ui.ui_components.omnibar_mode == OmnibarMode::Tabs));
         assert!(ab.dropdown_open(), "候補のドロップダウンが開いているべき");
         assert_eq!(ab.path(), "", "照合語は空から始まる");
         let items = ab.items();
@@ -2002,7 +2043,7 @@ mod tests {
         OmnibarController::execute_selected_tab(&mut state, HWND::default());
 
         assert!(
-            !OmnibarController::is_tabs_active(&state),
+            !(state.ui.ui_components.omnibar_mode == OmnibarMode::Tabs),
             "実行後はタブ一覧モードが畳まれている"
         );
         assert!(
@@ -2027,7 +2068,7 @@ mod tests {
 
         OmnibarController::execute_selected_tab(&mut state, HWND::default());
 
-        assert!(!OmnibarController::is_tabs_active(&state));
+        assert!(!(state.ui.ui_components.omnibar_mode == OmnibarMode::Tabs));
         assert_eq!(
             state.ui.pane_manager.panes[0].active_tab_index(),
             0,
@@ -2121,12 +2162,12 @@ mod tests {
             !OmnibarController::is_active(&state),
             "フィルターは畳まれる"
         );
-        assert!(OmnibarController::is_tabs_active(&state));
+        assert!((state.ui.ui_components.omnibar_mode == OmnibarMode::Tabs));
         assert_eq!(ab.items().len(), 2);
 
         OmnibarController::activate_search(&mut state, HWND::default());
         assert!(
-            !OmnibarController::is_tabs_active(&state),
+            !(state.ui.ui_components.omnibar_mode == OmnibarMode::Tabs),
             "検索を開くと一覧は畳まれる"
         );
         assert!(
@@ -2693,6 +2734,90 @@ mod tests {
             assert_eq!(
                 state.ui.ui_components.omnibar_mode, expected,
                 "{from:?} から F6: ペインに結びつくモードだけ持ち越す"
+            );
+        }
+    }
+
+    /// `Esc` が通る表（#2225）: 一時モード 5 つと Edit のどれからでも `fold_current_mode` 1 回で
+    /// パンくずへ戻り（`true`）、そのモードの後始末（残骸の除去・一覧へのフォーカス戻し）が走る。
+    /// Breadcrumb は畳む相手が無く `false`（終了確認へ進む側）。
+    ///
+    /// 腕を 1 つ `{}` に戻す（#2225 以前の Edit がそうだった）と、その起点の行が赤くなる。
+    /// モードの**追加**を捕まえるのはこの配列ではなく、`enter_mode_with_residue` /
+    /// `residue_of` / `activate_into` の網羅 `match`（新しい腕を書かないと通らない）。
+    #[test]
+    fn fold_current_mode_folds_every_mode_to_breadcrumb() {
+        let mut failures = Vec::new();
+        for from in TRANSIENT_MODES.into_iter().chain([OmnibarMode::Edit]) {
+            let (mut state, ab, calls) = state_for_mode_table();
+            if from == OmnibarMode::Edit {
+                OmnibarController::activate_edit(&mut state, HWND::default());
+            } else {
+                enter_mode_with_residue(&mut state, &ab, from);
+            }
+            assert_eq!(
+                state.ui.ui_components.omnibar_mode, from,
+                "前提: {from:?} へ入った"
+            );
+            calls.lock().unwrap().clear();
+
+            let folded = OmnibarController::fold_current_mode(&mut state, HWND::default());
+
+            let focused_list = received(&calls, "set_focus");
+            // Edit は「残骸」を持たない（次の `set_mode` が上書きする）ので、一覧へのフォーカス
+            // 戻しだけを後始末の証拠にする。
+            let residue = from != OmnibarMode::Edit && residue_of(&state, from);
+            if !folded
+                || state.ui.ui_components.omnibar_mode != OmnibarMode::Breadcrumb
+                || !focused_list
+                || residue
+            {
+                failures.push(format!(
+                    "{from:?}: folded={folded} mode={:?} focused_list={focused_list} residue={residue}",
+                    state.ui.ui_components.omnibar_mode
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "畳み漏れ:\n{}", failures.join("\n"));
+
+        let (mut state, _ab, calls) = state_for_mode_table();
+        assert!(
+            !OmnibarController::fold_current_mode(&mut state, HWND::default()),
+            "Breadcrumb は畳む相手が無い"
+        );
+        assert!(
+            !received(&calls, "set_focus"),
+            "Breadcrumb で何もしないはずが一覧へ触った: {:?}",
+            calls.lock().unwrap()
+        );
+    }
+
+    /// Edit から別モードへ入るとき（`activate_*`）は Edit を畳まない——`deactivate_edit` が
+    /// 一覧へ移したフォーカスを直後の `activate_*` が帯へ戻す往復を避ける。
+    /// [`fold_current_mode`] に Edit の腕が付いた（#2225）あとも、activate 系がそこを通らない
+    /// ことの見張り。`dismiss_transient_modes_except` が Edit を畳むようになると赤くなる。
+    #[test]
+    fn activate_from_edit_does_not_bounce_focus_through_list() {
+        let targets = [
+            OmnibarMode::Filter,
+            OmnibarMode::Command,
+            OmnibarMode::Search,
+            OmnibarMode::Mark,
+            OmnibarMode::Tabs,
+            OmnibarMode::Edit,
+        ];
+        for to in targets {
+            let (mut state, _ab, calls) = state_for_mode_table();
+            OmnibarController::activate_edit(&mut state, HWND::default());
+            calls.lock().unwrap().clear();
+
+            activate_into(&mut state, to);
+
+            assert_eq!(state.ui.ui_components.omnibar_mode, to, "Edit → {to:?}");
+            assert!(
+                !received(&calls, "set_focus"),
+                "Edit → {to:?}: 一覧へフォーカスを往復させてはいけない: {:?}",
+                calls.lock().unwrap()
             );
         }
     }

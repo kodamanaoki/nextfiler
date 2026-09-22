@@ -5,7 +5,9 @@ use crate::domain::virtual_path::{VirtualPath, trim_url_body_trailing_slashes, u
 use crate::infrastructure::smb_filesystem::SmbConnectionManager;
 use crate::presentation::windows::main_window::app_message::ModalDialogKind;
 use crate::presentation::windows::window_state::NavigationController;
-use crate::presentation::windows::window_state::{LayoutController, WindowState};
+use crate::presentation::windows::window_state::{
+    LayoutController, OmnibarController, WindowState,
+};
 use std::path::PathBuf;
 use windows::Win32::Foundation::{HWND, LRESULT};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -46,7 +48,6 @@ impl KeyboardHandler {
 
     fn handle_return_key(state: &mut WindowState, window: HWND) -> Option<LRESULT> {
         use crate::presentation::components::omnibar::OmnibarMode;
-        use crate::presentation::windows::window_state::OmnibarController;
 
         // Omnibar にフォーカスがあるか（全モード共通の判定。COMBOBOX の EDIT 部は子ウィンドウ）。
         let omnibar_focused = if let Some(ab) = &state.ui.ui_components.address_bar {
@@ -1119,55 +1120,12 @@ impl KeyboardHandler {
     }
 
     fn handle_escape_key(state: &mut WindowState, window: HWND) -> Option<LRESULT> {
-        // コマンドパレット中（#42）の Esc はパレット解除（パスモードへ戻る）。終了確認は出さない。
-        if crate::presentation::windows::window_state::OmnibarController::is_command_active(state) {
-            crate::presentation::windows::window_state::OmnibarController::deactivate_command(
-                state, window,
-            );
-            return Some(LRESULT(0));
-        }
-
-        // タブ一覧中（#1392）の Esc は一覧解除（パンくずへ戻る）。終了確認は出さない。
-        if crate::presentation::windows::window_state::OmnibarController::is_tabs_active(state) {
-            crate::presentation::windows::window_state::OmnibarController::deactivate_tabs(
-                state, window,
-            );
-            return Some(LRESULT(0));
-        }
-
-        // 検索モード中（#649）の Esc は検索モード解除（パスモードへ戻る）。終了確認は出さない。
-        if crate::presentation::windows::window_state::OmnibarController::is_search_active(state) {
-            crate::presentation::windows::window_state::OmnibarController::deactivate_search(
-                state, window,
-            );
-            return Some(LRESULT(0));
-        }
-
-        // マークモード中（#860）の Esc はモード解除（マークは適用しない）。終了確認は出さない。
-        if crate::presentation::windows::window_state::OmnibarController::is_mark_active(state) {
-            crate::presentation::windows::window_state::OmnibarController::deactivate_mark(
-                state, window,
-            );
-            return Some(LRESULT(0));
-        }
-
-        // 即時フィルターモード中（#642 / Omnibar #644）の Esc はフィルター解除（パスモードへ戻る）。終了確認は出さない。
-        if crate::presentation::windows::window_state::OmnibarController::is_active(state) {
-            crate::presentation::windows::window_state::OmnibarController::deactivate(
-                state, window,
-            );
-            return Some(LRESULT(0));
-        }
-
-        // パス編集モード中（#676）の Esc は編集を取り消してパンくずへ戻す。終了確認は出さない。
-        // 他モードより後に置く（Filter/Command/Search も COMBOBOX 可視だが、それぞれの
-        // 解除が優先されるため）。
-        if state.ui.ui_components.omnibar_mode
-            == crate::presentation::components::omnibar::OmnibarMode::Edit
-        {
-            crate::presentation::windows::window_state::OmnibarController::deactivate_edit(
-                state, window,
-            );
+        // Omnibar のモード中（パス編集 #676 / 即時フィルター #642 / コマンドパレット #42 /
+        // 検索 #649 / マーク #860 / タブ一覧 #1392）の Esc はそのモードを畳んでパンくずへ戻す
+        // だけ（マークは適用しない）。終了確認は出さない。モードごとの後始末の対応表は
+        // `fold_current_mode` の網羅 `match` 1 か所（#2225）——ここに `if` を並べる形だと
+        // モードを足したときの取りこぼしがコンパイルで止まらない（#1392 で Tabs を落とした）。
+        if OmnibarController::fold_current_mode(state, window) {
             return Some(LRESULT(0));
         }
 
@@ -2219,6 +2177,67 @@ mod tests {
             )
             .map(|e| e.alias),
             Some("np".to_string())
+        );
+    }
+
+    /// Omnibar のどのモード中でも `Esc` はそのモードを畳んでパンくずへ戻し、消費する
+    /// （`Some(LRESULT(0))`）——終了確認へは進まない（#2225）。
+    ///
+    /// 対応表は `OmnibarController::fold_current_mode` の 1 か所で、ここが見張るのは
+    /// **`Esc` がその表を通ること**。`Esc` 側にモードごとの `if` を並べる形へ戻して 1 つ落とす
+    /// （#1392 で `Tabs` を落とした型）と、その起点の行が赤くなる。モードの**追加**を捕まえるのは
+    /// この配列ではなく、下のループの網羅 `match`（新しい腕を書かないと通らない）。
+    /// Breadcrumb 起点は終了確認の投函へ進む側なので表に載せない。
+    #[test]
+    fn escape_folds_the_current_omnibar_mode_without_asking_to_exit() {
+        use crate::presentation::components::omnibar::OmnibarMode;
+        use crate::presentation::windows::window_state::OmnibarController;
+        use crate::presentation::windows::window_state::pane_test_support::create_test_state;
+        use crate::tests::mocks::{MockAddressBar, MockListView};
+        use windows::Win32::Foundation::{HWND, LRESULT};
+        use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
+
+        let modes = [
+            OmnibarMode::Edit,
+            OmnibarMode::Filter,
+            OmnibarMode::Command,
+            OmnibarMode::Search,
+            OmnibarMode::Mark,
+            OmnibarMode::Tabs,
+        ];
+        let mut failures = Vec::new();
+        for from in modes {
+            let mut state = create_test_state();
+            state.ui.ui_components.address_bar = Some(Box::new(MockAddressBar::new()));
+            state.ui.pane_manager.panes[0].active_tab_mut().list_view =
+                Some(Box::new(MockListView::new()));
+            let window = HWND::default();
+            match from {
+                OmnibarMode::Edit => OmnibarController::activate_edit(&mut state, window),
+                OmnibarMode::Filter => OmnibarController::activate(&mut state, window),
+                OmnibarMode::Command => OmnibarController::activate_command(&mut state, window),
+                OmnibarMode::Search => OmnibarController::activate_search(&mut state, window),
+                OmnibarMode::Mark => OmnibarController::activate_mark(&mut state, window),
+                OmnibarMode::Tabs => OmnibarController::activate_tabs(&mut state, window),
+                OmnibarMode::Breadcrumb => unreachable!("表に載せない"),
+            }
+            assert_eq!(
+                state.ui.ui_components.omnibar_mode, from,
+                "前提: {from:?} へ入った"
+            );
+
+            let consumed =
+                KeyboardHandler::handle_navigation(&mut state, window, VK_ESCAPE.0, false);
+
+            let mode = state.ui.ui_components.omnibar_mode;
+            if consumed != Some(LRESULT(0)) || mode != OmnibarMode::Breadcrumb {
+                failures.push(format!("{from:?}: consumed={consumed:?} mode={mode:?}"));
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "Esc の取りこぼし:\n{}",
+            failures.join("\n")
         );
     }
 }
