@@ -1,15 +1,15 @@
 //! 表示名の照合規則（#642 / #859 / #860）。
 //!
-//! 即時フィルター（#642 / #859）とパターン一括マーク（#860）が共用する。入力に `*` / `?` が
-//! 含まれるかで「ワイルドカードマスクの全体一致」と「部分一致」を自動で切り替え、`;` 区切りの
-//! 複数マスクを OR で判定する。
+//! 即時フィルター（#642 / #859）とパターン一括マーク（#860）、検索の `term`（#2217、
+//! `SearchMatcher` が委ねる）が共用する。入力に `*` / `?` が含まれるかで「ワイルドカードマスクの
+//! 全体一致」と「部分一致」を自動で切り替え、`;` 区切りの複数マスクを OR で判定する。
 //!
 //! フィルターとマークで別々に持つと、同じ `img[0-9]?.txt` が「絞り込みでは残るのにマークは
 //! 付かない」といった食い違いを生む。読み方をこの 1 か所に固定して、利用者から見た
 //! パターンの意味をアプリ全体で 1 つに保つ（個々のワイルドカードの解釈自体は、一括リネーム
 //! （#936）とも共通の [`wildcard_to_regex`] が持つ）。
 
-use crate::application::wildcard::wildcard_to_regex;
+use crate::domain::wildcard::wildcard_to_regex;
 use regex::Regex;
 
 /// 照合方法（#642 / #859）。入力に `*` か `?` が含まれるかで自動的に切り替わる。
@@ -21,6 +21,17 @@ enum Matcher {
     /// `*.jpg;*.png` のようにセミコロンで区切った複数マスクは OR で、いずれかに
     /// 一致すれば該当する。
     Mask(Vec<Regex>),
+}
+
+/// マスクとして解釈する目印。`*` / `?` のどちらかを含めばマスク（全体一致）、含まなければ
+/// 部分一致。角括弧だけでは切り替えない（理由は [`NameMatcher::new`]）。
+/// 検索側（`SearchQuery::server_search_needle` / Everything の `supports_query`）も
+/// 「マスクかどうか」をこの 1 か所で判断する（#2217）。
+pub const MASK_TRIGGERS: [char; 2] = ['*', '?'];
+
+/// 入力がマスクとして読まれるか（[`MASK_TRIGGERS`] を含むか）。
+pub fn is_mask(input: &str) -> bool {
+    input.contains(MASK_TRIGGERS)
 }
 
 /// 表示名に対する照合器（#642 / #859 / #860）。
@@ -46,8 +57,7 @@ impl NameMatcher {
     /// （`[2024]report` 等）を勝手に文字集合と読むと、そういう名前のファイルを部分一致で
     /// 探せなくなるため、モード切替の目印は伝統的ファイラーのマスクと同じ `*` / `?` に限る。
     fn new(query: String) -> Self {
-        let masks = query
-            .contains(['*', '?'])
+        let masks = is_mask(&query)
             .then(|| compile_masks(&query))
             .filter(|masks: &Vec<Regex>| !masks.is_empty());
         let matcher = match masks {
@@ -128,6 +138,15 @@ mod tests {
         NameMatcher::parse(input)
             .expect("空でない入力")
             .matches(name_lower)
+    }
+
+    #[test]
+    fn is_mask_is_the_single_trigger() {
+        assert!(is_mask("*.txt"));
+        assert!(is_mask("a?b"));
+        assert!(!is_mask("[2024]report"));
+        assert!(!is_mask("plain"));
+        assert!(!is_mask(""));
     }
 
     #[test]

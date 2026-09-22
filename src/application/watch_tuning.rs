@@ -10,7 +10,7 @@
 //! ペイン増減・展開/折りたたみ）がいくつあってもガードはこの 2 か所に閉じる。入口ごとに書くと
 //! 入口を足すたびに再発する（#1274）。
 
-use crate::application::wildcard::wildcard_to_regex;
+use crate::domain::wildcard::wildcard_to_regex;
 use crate::domain::config::AppConfig;
 use regex::Regex;
 use std::path::Path;

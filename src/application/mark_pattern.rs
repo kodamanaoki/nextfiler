@@ -33,7 +33,7 @@
 //! 別のものとして返す（[`MarkPatternError`]）。後者は利用者が**何か打った**のに一件も動かない
 //! ので、黙って畳むと打ち間違いに気付けない。
 
-use crate::application::name_matcher::NameMatcher;
+use crate::domain::name_matcher::NameMatcher;
 use regex::{Regex, RegexBuilder};
 
 /// 正規表現指定の前置き（あふw の `m/…/`）。

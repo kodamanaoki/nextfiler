@@ -28,7 +28,7 @@
 //! | `empty:` | 配下の再帰走査が要る |
 //! | `tag:` | 付与表を参照する（ルールの評価がルールの評価を呼ぶ循環になりうる） |
 
-use crate::application::name_matcher::NameMatcher;
+use crate::domain::name_matcher::NameMatcher;
 use crate::domain::file_system::FileItem;
 use crate::domain::virtual_path::{SearchMatcher, SearchQuery};
 

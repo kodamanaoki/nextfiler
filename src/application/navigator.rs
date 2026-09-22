@@ -1490,7 +1490,7 @@ mod tests {
     /// と同型で、隠し属性ではなく常時非表示パターンを検証する。
     #[test]
     fn test_list_for_request_hides_global_patterns_in_batches_and_final_items() {
-        use crate::application::name_matcher::NameMatcher;
+        use crate::domain::name_matcher::NameMatcher;
         use crate::domain::file_system::FileType;
         let mk = |name: &str| {
             FileItem::new(

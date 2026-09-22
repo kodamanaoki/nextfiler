@@ -28,7 +28,7 @@
 //! 選択メニューを出す。「最初に一致した行が勝つ」という評価順は #1358 のまま変えていない
 //! ——理由は [`resolve`](LaunchRules::resolve) の doc に書いた。
 
-use crate::application::name_matcher::NameMatcher;
+use crate::domain::name_matcher::NameMatcher;
 use crate::domain::config::LaunchRuleConfig;
 
 /// 解決済みの振り分け表（#1384 / #1358）。

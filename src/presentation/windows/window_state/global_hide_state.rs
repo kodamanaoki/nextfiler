@@ -14,7 +14,7 @@
 //!
 //! [`DirectoryListingController::resolve_visibility`]: super::DirectoryListingController::resolve_visibility
 
-use crate::application::name_matcher::NameMatcher;
+use crate::domain::name_matcher::NameMatcher;
 use crate::domain::config::AppConfig;
 use std::sync::Arc;
 
