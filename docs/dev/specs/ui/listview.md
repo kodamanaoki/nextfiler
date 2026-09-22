@@ -393,7 +393,8 @@
 | `invert_checks()` | `..` を除く全行のチェックを反転（#860） |
 | `mark_by_compare(other, criteria)` | 逆ペインの索引と突き合わせて該当行をチェック（#861） |
 
-照合規則は即時フィルター（#642）と共通の `NameMatcher` です。
+照合規則は即時フィルター（#642）と共通の `NameMatcher` です。判別順は `m/…/` の正規表現
+（#1444）→ `*` / `?` を含むワイルドカードマスク（#859）→ 部分一致（#642）の 3 段です。
 
 付けたマークは、同じフォルダーを見ている限り一覧の更新で消えません（[更新でカーソル・マーク・スクロールを維持する](#更新でカーソルマークスクロールを維持する1407)）。
 
@@ -514,7 +515,7 @@ List / Grid の**行が無い余白**で左ボタンを押してドラッグす�
 
 `filter_active()` と `total_item_count()`（`..` を除くフィルター無視の全件数）はステータスバーの「N / M」表示に使います。`filter_active()` は「上へ」を 2 段階にするか（#1442、設定 `[filter] clear_on_go_up`）の判定でも読みます——**行が隠れているか**で決めるので、`/` を押しただけで照合語が空の状態は対象外です。フィルター 0 件のプレースホルダーは、コントローラーからの通知ではなくモデルの `is_filtered()` からビュー側で導出します。
 
-`set_filter` は検索と同じトークン文法（`*.jpg size:>1MB type:file after:… before:… attr:hidden`）を `application::item_condition::ItemCondition` で解釈します（#1356）。名前部（トークンに残った語）は `NameMatcher` が担い、`type:` / `after:` / `before:` / `size:` / `attr:` は `SearchMatcher` を通して評価します。`content:` / `empty:` / `tag:` は一覧の再描画では読めない（中身の読み取り・再帰走査・付与表参照が要る）ため落とし、落とした結果条件が 1 つも残らなければ未フィルター扱いにします。照合器は再構築（`set_filter` / `append_items` のバッチ）ごとに**1 回だけ**組み、項目ごとには組み直しません。
+`set_filter` は検索と同じトークン文法（`*.jpg size:>1MB type:file after:… before:… attr:hidden`）を `application::item_condition::ItemCondition` で解釈します（#1356）。名前部（トークンに残った語）は `NameMatcher` が担い（`m/…/` の正規表現・`*` / `?` のマスク・部分一致の 3 段判別、#1444）、`type:` / `after:` / `before:` / `size:` / `attr:` は `SearchMatcher` を通して評価します。`content:` / `empty:` / `tag:` は一覧の再描画では読めない（中身の読み取り・再帰走査・付与表参照が要る）ため落とし、落とした結果条件が 1 つも残らなければ未フィルター扱いにします。照合器は再構築（`set_filter` / `append_items` のバッチ）ごとに**1 回だけ**組み、項目ごとには組み直しません。
 
 ### ダブルクリックの行き先（#1506）
 

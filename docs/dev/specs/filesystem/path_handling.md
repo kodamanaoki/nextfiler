@@ -184,7 +184,7 @@ OAuth ではなく接続プロファイル + 資格情報（DPAPI 暗号化し�
 search://file:///C:/Users/foo?q=report&type=pdf&modified_since=2026-01-01&content=VirtualPath
 ```
 
-- 条件は名前（部分一致またはワイルドカードマスク、#2217）`q` / 種類 `type` / 更新日時
+- 条件は名前（部分一致・ワイルドカードマスク・正規表現 `m/…/`、#2217 / #1444）`q` / 種類 `type` / 更新日時
   `modified_since` / 内容の部分一致 `content` の 4 つ。
   Omnibar のトークン文法（`report type:pdf after:2026-01-01 content:VirtualPath`）と相互変換できる。
 - 読み取り専用のビュー。`parent()` は `base` へ戻り、`join()` した子は `base` 配下の実体を指す。
