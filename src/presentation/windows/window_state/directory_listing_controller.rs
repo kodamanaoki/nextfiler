@@ -953,15 +953,16 @@ impl DirectoryListingController {
             None
         };
 
-        if pane_index == state.ui.pane_manager.active_pane_index() {
-            // モデル再構築後のフィルターモード処理（#644）。同一ディレクトリの refresh（ファイル操作
-            // 完了・監視）なら未フィルターの新モデルへ照合語を再適用して維持し、別ディレクトリへの
-            // ナビゲーションなら畳む。フィルターは現フォルダー内の transient な絞り込み（#642）。
-            crate::presentation::windows::window_state::OmnibarController::on_model_rebuilt(
-                state,
-                windows::Win32::Foundation::HWND(std::ptr::null_mut()),
-            );
-        }
+        // モデル再構築後のフィルターモード処理（#644）。同一ディレクトリの refresh（ファイル操作
+        // 完了・監視）なら未フィルターの新モデルへ照合語を再適用して維持し、別ディレクトリへの
+        // ナビゲーションなら畳む。フィルターは現フォルダー内の transient な絞り込み（#642）。
+        // アクティブペインに限らず呼ぶ——モードは始めたペインに結びついていて（#2216）、
+        // どのペインの再構築が関係するかはコントローラー側が起点で決める。
+        crate::presentation::windows::window_state::OmnibarController::on_model_rebuilt(
+            state,
+            windows::Win32::Foundation::HWND(std::ptr::null_mut()),
+            pane_index,
+        );
 
         // カーソルの復帰は**フィルター再適用後の表示順**で決める（#1049 / #1407）。保存済みソート
         // （#478）は `build_list_model` がモデルへ適用するため、列挙側の items（Name 昇順）で
@@ -2207,21 +2208,23 @@ impl DirectoryListingController {
             RolesController::append_role_items_for_pane(state, pane_idx, from);
         }
 
+        if is_first {
+            // ストリーミング初回バッチは apply_items_to_pane を経ないため、一時モードの処理を
+            // ここでも明示的に通す（#644）。起点の一覧が別ディレクトリへ移ったなら畳んでアドレス
+            // バーを新パスへ同期し、同一ディレクトリの refresh なら照合語を再適用する。どのペインの
+            // 再構築かはコントローラーが起点で決める（#2216）ので、背景ペインでも呼ぶ。
+            crate::presentation::windows::window_state::OmnibarController::on_model_rebuilt(
+                state,
+                windows::Win32::Foundation::HWND(std::ptr::null_mut()),
+                pane_idx,
+            );
+        }
         if pane_idx == state.ui.pane_manager.active_pane_index() {
             if is_first {
-                // ストリーミング初回バッチは apply_items_to_pane を経ないため、フィルターモードの
-                // 処理をここでも明示的に通す（#644）。別ディレクトリへのナビゲーションなら畳んで
-                // アドレスバーを新パスへ同期し、同一ディレクトリの refresh なら照合語を再適用する。
-                // フィルター非アクティブ時のみ、早期確定したアドレスバー表示を遷移先へ同期する
-                // （入力中でも force=true で確実に更新, #557。背景ペインでは active 表示を乱さない）。
-                if crate::presentation::windows::window_state::OmnibarController::is_active(state) {
-                    crate::presentation::windows::window_state::OmnibarController::on_model_rebuilt(
-                        state,
-                        windows::Win32::Foundation::HWND(std::ptr::null_mut()),
-                    );
-                } else {
-                    StatusUiController::refresh_address_drive_bar(state, true);
-                }
+                // 早期確定したアドレスバー表示を遷移先へ同期する（入力中でも force=true で確実に
+                // 更新, #557。背景ペインでは active 表示を乱さない）。一時モードが残っていれば
+                // `allows_path_refresh` が照合語の上書きを止める。
+                StatusUiController::refresh_address_drive_bar(state, true);
                 // 初回バッチで一覧は遷移先のものへ差し替わっている。プレビューもここで追随させる
                 // （#1569）。完了時（`apply_items_to_pane`）だけに任せると、列挙の長いフォルダー
                 // では**その間ずっと遷移元のファイル**が本文と詳細ごと残る。最終的な選択の復帰で

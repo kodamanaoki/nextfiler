@@ -24,7 +24,7 @@
 //! [#531]: 自動 refresh がアドレスバー入力中テキストを上書きする問題。
 
 use super::popup_host::{self, PopupRequest};
-use super::ui_components::BreadcrumbFlyoutPending;
+use super::ui_components::{BreadcrumbFlyoutPending, OmnibarOrigin};
 use super::{LayoutController, WindowState};
 use crate::application::job_manager::ExpansionTarget;
 use crate::application::mark_pattern::{MarkPatternError, MarkPatternSpec};
@@ -545,13 +545,20 @@ impl OmnibarController {
     }
 
     /// フィルターモードへ入る。Omnibar を空にし、cue banner を出してフォーカスする。
-    /// 既にフィルターモードなら入力欄へフォーカスを戻すだけ。
+    /// 既にフィルターモードで**起点が今の一覧**なら入力欄へフォーカスを戻すだけ。
+    ///
+    /// フィルターモードのまま別のペインへ移ってから `/` を押した場合は**付け替え**——起点側の
+    /// 絞り込みを解除してから、今のアクティブペインを起点に空の入力で入り直す（#2216）。
+    /// 反対側の照合語を引き継ぐと、打鍵が反対側の一覧を絞り続ける。
     pub fn activate(state: &mut WindowState, window: HWND) {
-        let already = Self::is_active(state);
+        let already = Self::is_active(state) && Self::origin_is_displayed(state);
+        if Self::is_active(state) && !already {
+            Self::deactivate_inner(state, window, false);
+        }
         Self::set_mode(state, window, OmnibarMode::Filter);
-        // 同一ディレクトリ refresh でフィルターを維持するための基準ディレクトリを記録する。
+        // 同一ディレクトリ refresh でフィルターを維持するための起点を記録する。
         if !already {
-            state.ui.ui_components.omnibar_filter_origin = Self::active_pane_canonical(state);
+            state.ui.ui_components.omnibar_origin = Self::capture_origin(state);
         }
         let Some(ab) = state.ui.ui_components.address_bar.as_ref() else {
             return;
@@ -567,8 +574,8 @@ impl OmnibarController {
         ab.select_all();
     }
 
-    /// 入力テキストが変わったとき（`CBN_EDITCHANGE`）に呼ぶ。アクティブペインのリストへ
-    /// 照合語を適用し、状態バーを更新する。空文字なら解除（全件表示）。
+    /// 入力テキストが変わったとき（`CBN_EDITCHANGE`）に呼ぶ。**起点の一覧**へ照合語を適用し、
+    /// 状態バーを更新する。空文字なら解除（全件表示）。
     pub fn on_query_changed(state: &mut WindowState) {
         let query = state
             .ui
@@ -579,13 +586,17 @@ impl OmnibarController {
             .unwrap_or_default();
         let trimmed = query.trim();
         let arg = (!trimmed.is_empty()).then_some(trimmed);
-        if let Some(lv) = Self::active_list_view(state) {
+        let Some(origin) = Self::resolve_origin(state) else {
+            return;
+        };
+        if let Some(lv) = Self::list_view_at(state, origin.pane_index, origin.tab_index) {
             lv.set_filter(arg);
         }
         // 可視集合が変わったので、絞り込み後の表示リストでロール解決（アイコン）を張り直す。
         // 旧 viewport 前提のままだと、絞り込みで新たに可視化された項目のアイコンが解決されない（#642）。
-        let idx = state.ui.pane_manager.active_pane_index();
-        RolesController::seed_roles_updater_for_pane(state, idx);
+        if origin.displayed {
+            RolesController::seed_roles_updater_for_pane(state, origin.pane_index);
+        }
         StatusUiController::update_status_bar(state);
     }
 
@@ -633,8 +644,13 @@ impl OmnibarController {
     /// 判定は Omnibar のモードではなく**モデルが行を隠しているか**（`filter_active`）で行う。
     /// `/` を押しただけ（照合語が空）でもモードは `Filter` のままなので、モードで判定すると
     /// 画面が何も変わらないまま「上へ」が 1 回飲まれる。
+    ///
+    /// 絞り込みが掛かるのは起点の一覧だけなので、アクティブペインが起点でなければ（反対側から
+    /// 「上へ」を押した）解除せず `false`——反対側の移動を 1 回飲まない（#2216）。
     pub fn clear_filter_if_filtering(state: &mut WindowState, window: HWND) -> bool {
-        if !Self::active_list_view(state).is_some_and(|lv| lv.filter_active()) {
+        if !Self::origin_is_displayed(state)
+            || !Self::active_list_view(state).is_some_and(|lv| lv.filter_active())
+        {
             return false;
         }
         Self::deactivate_inner(state, window, false);
@@ -642,18 +658,25 @@ impl OmnibarController {
     }
 
     /// [`deactivate`](Self::deactivate) の本体。`focus_list` が偽ならフォーカスを動かさない。
+    ///
+    /// 解除するのは**起点の一覧**（#2216）。アクティブペインの一覧に掛けると、モード中にペインを
+    /// 移ってから `Esc` を押したとき反対側（掛かっていない）を解除して、起点側が帯の表示なしに
+    /// 絞り込まれたまま残る。起点のタブが既に閉じられていれば一覧には触らずモードだけ畳む。
     fn deactivate_inner(state: &mut WindowState, window: HWND, focus_list: bool) {
-        // モデルのフィルターを解除（全件表示へ復帰）。
-        if let Some(lv) = Self::active_list_view(state) {
-            lv.set_filter(None);
+        if let Some(origin) = Self::resolve_origin(state) {
+            // モデルのフィルターを解除（全件表示へ復帰）。
+            if let Some(lv) = Self::list_view_at(state, origin.pane_index, origin.tab_index) {
+                lv.set_filter(None);
+            }
+            // 全件表示へ戻ったので、旧フィルター表示リストで seed されたロール解決を全件で張り直す（#642）。
+            if origin.displayed {
+                RolesController::seed_roles_updater_for_pane(state, origin.pane_index);
+            }
         }
-        // 全件表示へ戻ったので、旧フィルター表示リストで seed されたロール解決を全件で張り直す（#642）。
-        let idx = state.ui.pane_manager.active_pane_index();
-        RolesController::seed_roles_updater_for_pane(state, idx);
         // モードを戻してから Omnibar 表示を現在パスへ復元する（mode==Breadcrumb なので
         // refresh のパス上書きガードは効かない）。
         Self::set_mode(state, window, OmnibarMode::Breadcrumb);
-        state.ui.ui_components.omnibar_filter_origin = None;
+        state.ui.ui_components.omnibar_origin = None;
         if focus_list {
             Self::restore_path_mode(state);
         } else {
@@ -705,20 +728,24 @@ impl OmnibarController {
         }
     }
 
-    /// 一時的な入力モード（Filter / Command / Search / Mark / Tabs）をどれであっても畳む。
+    /// ペインに結びつかない一時モード（Command / Tabs）を畳む。
     ///
-    /// **モードの外から「今のモードが何であれ畳んでから進む」入口はここを呼ぶ**（プリセットからの
-    /// フィルター投入 #1356・対ペインへのフォーカス切替 #1404）。`dismiss_*_if_active` を入口ごとに
-    /// 並べる形だと、モードを 1 つ足すたびに列挙漏れが起きる（#1392 で `Tabs` を 2 か所落とした）。
-    /// 各 `activate_*` は自分のモードを除いて畳む必要がある（`already` で入力を保持する）ので、
-    /// そちらはこの関数を使わない。
-    pub fn dismiss_transient_modes(state: &mut WindowState, window: HWND) {
-        Self::dismiss_if_active(state, window);
-        Self::dismiss_transient_modes_except_filter(state, window);
+    /// **アクティブペインを移す入口**（対ペインへのフォーカス切替 #1404）が移る前に呼ぶ。
+    /// Filter / Search / Mark は起点の一覧に結びついている（[`OmnibarOrigin`]）ので、ペインを
+    /// 移っても畳まない——絞り込んだ一覧を見ながら反対側を操作できる（#2216）。Command / Tabs は
+    /// 候補のドロップダウンで、アクティブペインだけ移すと帯に候補が残ったままになるため畳む。
+    /// モードを足したら「ペインに結びつくか」でどちらの列に入るかを決める。
+    pub fn dismiss_pane_unbound_modes(state: &mut WindowState, window: HWND) {
+        Self::dismiss_command_if_active(state, window);
+        Self::dismiss_tabs_if_active(state, window);
     }
 
-    /// [`dismiss_transient_modes`](Self::dismiss_transient_modes) の Filter を残す版。
-    /// 入力済みの照合語へ足す [`append_filter_token`](Self::append_filter_token) が使う。
+    /// 一時的な入力モードのうち Filter を除く全部（Command / Search / Mark / Tabs）を畳む。
+    ///
+    /// **モードの外から「今のモードが何であれ畳んでから進む」入口はここを呼ぶ**（プリセットからの
+    /// フィルター投入 #1356）。`dismiss_*_if_active` を入口ごとに並べる形だと、モードを 1 つ足すたびに
+    /// 列挙漏れが起きる（#1392 で `Tabs` を 2 か所落とした）。各 `activate_*` は自分のモードを除いて
+    /// 畳む必要がある（`already` で入力を保持する）ので、そちらはこの関数を使わない。
     pub fn dismiss_transient_modes_except_filter(state: &mut WindowState, window: HWND) {
         Self::dismiss_command_if_active(state, window);
         Self::dismiss_search_if_active(state, window);
@@ -1000,7 +1027,8 @@ impl OmnibarController {
     }
 
     /// 検索モードを起動する。Omnibar を空にし、cue banner を出してフォーカスする。
-    /// 既に検索モードなら入力欄へフォーカスを戻すだけ（入力中の検索語を保持する）。
+    /// 既に検索モードで起点が今の一覧なら入力欄へフォーカスを戻すだけ（入力中の検索語を保持する）。
+    /// 別のペインへ移ってから押した場合は付け替える（[`activate`](Self::activate) と同じ）。
     pub fn activate_search(state: &mut WindowState, window: HWND) {
         // フィルター/コマンドから遷移する場合は、先に前モードの cleanup を通す
         // （activate_command と同じ理由: フィルター解除やコマンド候補の片付けを飛ばさない）。
@@ -1008,11 +1036,14 @@ impl OmnibarController {
         Self::dismiss_command_if_active(state, window);
         Self::dismiss_mark_if_active(state, window);
         Self::dismiss_tabs_if_active(state, window);
-        let already = Self::is_search_active(state);
+        let already = Self::is_search_active(state) && Self::origin_is_displayed(state);
+        if Self::is_search_active(state) && !already {
+            Self::deactivate_search(state, window);
+        }
         Self::set_mode(state, window, OmnibarMode::Search);
-        // 同一ディレクトリ refresh で検索語を維持するための基準ディレクトリを記録する。
+        // 同一ディレクトリ refresh で検索語を維持するための起点を記録する。
         if !already {
-            state.ui.ui_components.omnibar_search_origin = Self::active_pane_canonical(state);
+            state.ui.ui_components.omnibar_origin = Self::capture_origin(state);
         }
         let Some(ab) = state.ui.ui_components.address_bar.as_ref() else {
             return;
@@ -1028,9 +1059,12 @@ impl OmnibarController {
     }
 
     /// 入力中の検索条件で検索を実行する（Enter 確定）。検索モードを畳んでから
-    /// `search://{現在フォルダー}?q={検索語}...` へナビゲートする（#482 基盤へ合流）。
+    /// `search://{起点フォルダー}?q={検索語}...` へナビゲートする（#482 基盤へ合流）。
     /// 入力は `report type:image after:2026-01-01` のトークン文法で解釈する（#650）。
     /// 条件が 1 つも取れなければ（空白のみ等）解除だけ行う。
+    ///
+    /// 起点も移動先も**モードを始めたペイン**（#2216）。検索語を打っている途中で反対側のペインを
+    /// クリックしても、確定は始めた側で開く。起点のタブが既に無ければ解除だけ行う。
     pub fn execute_search(state: &mut WindowState, window: HWND) {
         let text = state
             .ui
@@ -1044,17 +1078,26 @@ impl OmnibarController {
             Self::deactivate_search(state, window);
             return;
         }
-        let idx = state.ui.pane_manager.active_pane_index();
-        let target = state
-            .ui
-            .pane_manager
-            .panes
-            .get(idx)
-            .map(|p| search_target(p.get_current_path(), query));
+        let target = Self::resolve_origin(state).and_then(|origin| {
+            // 起点のタブが隠れていれば（通常はタブ切替の再構築で畳まれている）開く先が無い。
+            if !origin.displayed {
+                return None;
+            }
+            let current = state
+                .ui
+                .pane_manager
+                .panes
+                .get(origin.pane_index)?
+                .tabs
+                .get(origin.tab_index)?
+                .navigator
+                .get_current_path();
+            Some((origin.pane_index, search_target(current, query)))
+        });
         // 先にモードを畳んでからナビゲートする（execute_selected_command と同方針）。
         Self::deactivate_search(state, window);
-        if let Some(target) = target {
-            NavigationController::navigate_to_path(state, window, idx, target, None);
+        if let Some((pane_index, target)) = target {
+            NavigationController::navigate_to_path(state, window, pane_index, target, None);
         }
     }
 
@@ -1085,7 +1128,7 @@ impl OmnibarController {
     /// 検索モードを抜けてパスモードへ戻す。Omnibar へ現在パスを復元し、リストへフォーカスを戻す。
     pub fn deactivate_search(state: &mut WindowState, window: HWND) {
         Self::set_mode(state, window, OmnibarMode::Breadcrumb);
-        state.ui.ui_components.omnibar_search_origin = None;
+        state.ui.ui_components.omnibar_origin = None;
         Self::restore_path_mode(state);
     }
 
@@ -1113,10 +1156,14 @@ impl OmnibarController {
         Self::dismiss_search_if_active(state, window);
         Self::dismiss_tabs_if_active(state, window);
 
-        let already = Self::is_mark_active(state);
+        // 起点が別のペインなら付け替える（[`activate`](Self::activate) と同じ、#2216）。
+        let already = Self::is_mark_active(state) && Self::origin_is_displayed(state);
+        if Self::is_mark_active(state) && !already {
+            Self::deactivate_mark(state, window);
+        }
         Self::set_mode(state, window, OmnibarMode::Mark);
         if !already {
-            state.ui.ui_components.omnibar_mark_origin = Self::active_pane_canonical(state);
+            state.ui.ui_components.omnibar_origin = Self::capture_origin(state);
         }
         let previous = state.ui.ui_components.omnibar_mark_pattern.clone();
         let Some(ab) = state.ui.ui_components.address_bar.as_ref() else {
@@ -1158,7 +1205,11 @@ impl OmnibarController {
                 return;
             }
         };
-        Self::apply_parsed_mark(state, &spec, pattern);
+        // 当てる先は**モードを始めた一覧**（#2216）。パターンを打っている途中で反対側のペインを
+        // クリックしても、確定は始めた側に効く。起点のタブが既に無ければ記憶だけ更新する。
+        let target =
+            Self::resolve_origin(state).map(|origin| (origin.pane_index, origin.tab_index));
+        Self::apply_parsed_mark(state, &spec, pattern, target);
         Self::deactivate_mark(state, window);
     }
 
@@ -1174,15 +1225,25 @@ impl OmnibarController {
     pub fn apply_mark_pattern(state: &mut WindowState, pattern: &str) {
         let pattern = pattern.trim().to_string();
         match MarkPatternSpec::parse(&pattern) {
-            Ok(spec) => Self::apply_parsed_mark(state, &spec, pattern),
+            // モードを経由しないので当てる先はアクティブペインの表示中タブ。
+            Ok(spec) => {
+                let target = Self::active_tab_location(state);
+                Self::apply_parsed_mark(state, &spec, pattern, target);
+            }
             Err(MarkPatternError::Blank) => {}
             Err(e) => Self::toast_mark_error(state, &e),
         }
     }
 
-    /// 解析済みの `spec` を今の一覧へ当て、`pattern` を直前パターンとして記憶する。
-    fn apply_parsed_mark(state: &mut WindowState, spec: &MarkPatternSpec, pattern: String) {
-        if let Some(lv) = Self::active_list_view(state) {
+    /// 解析済みの `spec` を `target`（`(pane_index, tab_index)`）の一覧へ当て、`pattern` を直前
+    /// パターンとして記憶する。`target` が `None`（起点のタブが閉じられた等）なら記憶だけ更新する。
+    fn apply_parsed_mark(
+        state: &mut WindowState,
+        spec: &MarkPatternSpec,
+        pattern: String,
+        target: Option<(usize, usize)>,
+    ) {
+        if let Some(lv) = target.and_then(|(p, t)| Self::list_view_at(state, p, t)) {
             lv.mark_by_pattern(spec);
         }
         state.ui.ui_components.omnibar_mark_pattern = Some(pattern);
@@ -1242,7 +1303,7 @@ impl OmnibarController {
     /// マークモードを抜けてパンくずモードへ戻す。
     pub fn deactivate_mark(state: &mut WindowState, window: HWND) {
         Self::set_mode(state, window, OmnibarMode::Breadcrumb);
-        state.ui.ui_components.omnibar_mark_origin = None;
+        state.ui.ui_components.omnibar_origin = None;
         Self::restore_path_mode(state);
     }
 
@@ -1331,53 +1392,118 @@ impl OmnibarController {
         }
     }
 
-    /// アクティブペインのモデルが再構築された直後に呼ぶ（#644）。フィルター/検索モード中のとき、
-    /// 再構築が「同一ディレクトリの refresh（ファイル操作完了・ファイル監視）」なら入力
-    /// （フィルターは照合語を新モデルへ再適用、検索は入力中の検索語）を維持し、「別ディレクトリへの
-    /// ナビゲーション」ならモードを畳む（#642 の transient 性）。判定は起動時に記録した
-    /// 基準ディレクトリと現在のディレクトリ（canonical URL）の一致で行う。
-    pub fn on_model_rebuilt(state: &mut WindowState, window: HWND) {
-        // 検索モード（#649）: 同一ディレクトリの refresh なら入力中の検索語を保持し、
-        // 別ディレクトリへのナビゲーション（ツリークリック等）ならモードを畳む。畳まないと
-        // refresh のパス上書きガードが効き続け、アドレスバーが凍結したままになる。
-        if Self::is_search_active(state) {
-            let current = Self::active_pane_canonical(state);
-            if !(current.is_some() && current == state.ui.ui_components.omnibar_search_origin) {
-                Self::deactivate_search(state, window);
+    /// `pane_index` のペインの表示中タブのモデルが再構築された直後に呼ぶ（#644）。
+    /// フィルター / 検索 / マークモード中のとき、再構築が「起点の一覧の同一ディレクトリの refresh
+    /// （ファイル操作完了・ファイル監視）」なら入力（フィルターは照合語を新モデルへ再適用、検索は
+    /// 入力中の検索語、マークは入力中のパターン）を維持し、「起点の一覧の別ディレクトリへの
+    /// ナビゲーション」ならモードを畳む（#642 の transient 性）。
+    ///
+    /// 判定は**起点**（[`OmnibarOrigin`]）に対して行う（#2216）。アクティブペインで判定すると、
+    /// モード中に反対側のペインへ移ってからそちらが再列挙されたとき、別ディレクトリなら畳んで
+    /// 起点側の絞り込みが取り残され、同じディレクトリなら反対側の新モデルへ起点の照合語が
+    /// 再適用される。具体的には:
+    ///
+    /// - 起点のタブがもう無い（タブやペインを閉じた）→ 畳む。
+    /// - 再構築されたのが起点でないペイン → 何もしない（起点の一覧は変わっていない）。
+    /// - 起点のペインだが表示中タブが起点のタブでない（タブを切り替えた）→ 畳む。同じフォルダーを
+    ///   開いていても、別のタブの新モデルへ照合語を持ち越さない。
+    /// - 起点のタブで別ディレクトリ → 畳む。同一ディレクトリ → 維持（Filter は再適用）。
+    ///
+    /// 畳まないとき refresh のパス上書きガードが効き続けるのは従来どおり（アドレスバーは照合語を
+    /// 保持し、起点側が別の場所へ移った時点で畳まれて現在パスへ戻る）。
+    pub fn on_model_rebuilt(state: &mut WindowState, window: HWND, pane_index: usize) {
+        let mode = state.ui.ui_components.omnibar_mode;
+        if !matches!(
+            mode,
+            OmnibarMode::Filter | OmnibarMode::Search | OmnibarMode::Mark
+        ) {
+            return;
+        }
+        let keep = match Self::resolve_origin(state) {
+            None => false,
+            Some(origin) if origin.pane_index != pane_index => return,
+            Some(origin) => {
+                origin.displayed
+                    && state
+                        .ui
+                        .ui_components
+                        .omnibar_origin
+                        .as_ref()
+                        .is_some_and(|o| o.canonical == origin.canonical)
             }
-            return;
-        }
-        // マークモード（#860）: 検索と同じ扱い。同一ディレクトリの refresh なら入力中の
-        // パターンを保持し、別ディレクトリへのナビゲーションなら畳む（確定前のパターンを
-        // 別フォルダーへ持ち越すと、意図しない対象へ適用されかねないため）。
-        if Self::is_mark_active(state) {
-            let current = Self::active_pane_canonical(state);
-            if !(current.is_some() && current == state.ui.ui_components.omnibar_mark_origin) {
-                Self::deactivate_mark(state, window);
-            }
-            return;
-        }
-        if !Self::is_active(state) {
-            return;
-        }
-        let current = Self::active_pane_canonical(state);
-        if current.is_some() && current == state.ui.ui_components.omnibar_filter_origin {
+        };
+        match (mode, keep) {
             // 同一ディレクトリ: 未フィルターで再構築された新モデルへ照合語を再適用する。
-            Self::on_query_changed(state);
-        } else {
-            // 別ディレクトリ（ナビゲーション）: フィルターを畳む。
-            Self::deactivate(state, window);
+            (OmnibarMode::Filter, true) => Self::on_query_changed(state),
+            (OmnibarMode::Filter, false) => Self::deactivate(state, window),
+            (OmnibarMode::Search, true) | (OmnibarMode::Mark, true) => {}
+            (OmnibarMode::Search, false) => Self::deactivate_search(state, window),
+            (OmnibarMode::Mark, false) => Self::deactivate_mark(state, window),
+            _ => {}
         }
     }
 
-    /// アクティブペインの現在ディレクトリの canonical URL。
-    fn active_pane_canonical(state: &WindowState) -> Option<String> {
+    /// アクティブペインの表示中タブを起点として記録する形にする（#2216）。
+    fn capture_origin(state: &WindowState) -> Option<OmnibarOrigin> {
+        let pane = state
+            .ui
+            .pane_manager
+            .panes
+            .get(state.ui.pane_manager.active_pane_index())?;
+        let tab = pane.active_tab();
+        Some(OmnibarOrigin {
+            pane_id: pane.id,
+            view_id: tab.view_id,
+            canonical: tab.navigator.get_current_path().to_canonical_url(),
+        })
+    }
+
+    /// 起点（[`OmnibarOrigin`]）を今の `(pane_index, tab_index)` へ引き直す。タブやペインが
+    /// 既に閉じられていれば `None`。
+    fn resolve_origin(state: &WindowState) -> Option<ResolvedOrigin> {
+        let origin = state.ui.ui_components.omnibar_origin.as_ref()?;
+        let (pane_index, tab_index) =
+            super::tab_list::resolve_open(&state.ui.pane_manager, origin.pane_id, origin.view_id)?;
+        let pane = state.ui.pane_manager.panes.get(pane_index)?;
+        let tab = pane.tabs.get(tab_index)?;
+        Some(ResolvedOrigin {
+            pane_index,
+            tab_index,
+            displayed: pane.active_tab_index() == tab_index,
+            canonical: tab.navigator.get_current_path().to_canonical_url(),
+        })
+    }
+
+    /// 起点がアクティブペインの表示中タブか。モード中に別のペインへ移っていれば偽。
+    fn origin_is_displayed(state: &WindowState) -> bool {
+        Self::resolve_origin(state).is_some_and(|o| {
+            o.displayed && o.pane_index == state.ui.pane_manager.active_pane_index()
+        })
+    }
+
+    /// アクティブペインの表示中タブの `(pane_index, tab_index)`。モードを経由しない入口
+    /// （プリセットからのマーク）が当てる先。
+    fn active_tab_location(state: &WindowState) -> Option<(usize, usize)> {
+        let pane_index = state.ui.pane_manager.active_pane_index();
+        let pane = state.ui.pane_manager.panes.get(pane_index)?;
+        Some((pane_index, pane.active_tab_index()))
+    }
+
+    /// `(pane_index, tab_index)` のタブのリストビュー（隠れているタブも含む）。
+    fn list_view_at(
+        state: &WindowState,
+        pane_index: usize,
+        tab_index: usize,
+    ) -> Option<&dyn crate::presentation::components::specs::ListViewOperation> {
         state
             .ui
             .pane_manager
             .panes
-            .get(state.ui.pane_manager.active_pane_index())
-            .map(|p| p.get_current_path().to_canonical_url())
+            .get(pane_index)?
+            .tabs
+            .get(tab_index)?
+            .list_view
+            .as_deref()
     }
 
     /// アクティブペインのアクティブタブのリストビュー。
@@ -1393,6 +1519,17 @@ impl OmnibarController {
             .list_view
             .as_deref()
     }
+}
+
+/// [`OmnibarOrigin`] を今のペイン番号・タブ番号へ引き直した結果（[`OmnibarController::resolve_origin`]）。
+struct ResolvedOrigin {
+    pane_index: usize,
+    tab_index: usize,
+    /// 起点のタブがそのペインの表示中タブか。隠れているタブの一覧にはロール解決を張り直さない。
+    displayed: bool,
+    /// 起点のタブが**今**開いているディレクトリ（canonical URL）。起点の記録と比べて
+    /// ナビゲーションの有無を決める。
+    canonical: String,
 }
 
 /// 現在地と検索条件から検索先の [`VirtualPath::Search`] を組み立てる（#649）。
@@ -1421,10 +1558,12 @@ mod tests {
     use crate::presentation::components::omnibar::OmnibarMode;
     use crate::presentation::components::specs::AddressBarOperation;
     use crate::presentation::windows::window_state::WindowState;
-    use crate::presentation::windows::window_state::pane_test_support::create_test_state_with_fs;
-    use crate::tests::mocks::{MockAddressBar, MockFileSystem};
+    use crate::presentation::windows::window_state::pane_test_support::{
+        attach_listing_job_manager, create_test_state_with_fs, push_second_pane,
+    };
+    use crate::tests::mocks::{MockAddressBar, MockFileSystem, MockListView};
     use std::path::PathBuf;
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
     use windows::Win32::Foundation::HWND;
 
     /// 固定の `AppConfig` を返す `ConfigStore`（`user_command_controller` のテストと同じ流儀）。
@@ -1968,5 +2107,295 @@ mod tests {
             "ドロップダウンはタブ候補のままではない（履歴へ戻す）: {:?}",
             ab.items()
         );
+    }
+
+    // ===== 一時モードの起点（#2216）=====
+
+    /// 2 ペイン（ペイン 0 = `C:\work`、ペイン 1 = `D:\other`。アクティブは 0）に観測用の一覧を
+    /// 据えた状態。戻り値の `calls` はペイン番号順。
+    fn state_with_two_panes() -> (WindowState, MockAddressBar, Vec<Arc<Mutex<Vec<String>>>>) {
+        let (mut state, ab) = state_with_presets(vec![]);
+        push_second_pane(&mut state);
+        state.ui.pane_manager.panes[1]
+            .active_tab_mut()
+            .navigator
+            .set_current_path_for_test(VirtualPath::from_physical(PathBuf::from(r"D:\other")));
+        let calls = state
+            .ui
+            .pane_manager
+            .panes
+            .iter_mut()
+            .map(|pane| {
+                let lv = MockListView::new();
+                let calls = lv.calls.clone();
+                pane.active_tab_mut().list_view = Some(Box::new(lv));
+                calls
+            })
+            .collect();
+        (state, ab, calls)
+    }
+
+    fn received(calls: &Arc<Mutex<Vec<String>>>, needle: &str) -> bool {
+        calls.lock().unwrap().iter().any(|s| s == needle)
+    }
+
+    fn clear_all(calls: &[Arc<Mutex<Vec<String>>>]) {
+        for c in calls {
+            c.lock().unwrap().clear();
+        }
+    }
+
+    /// アクティブペイン（0）でフィルターモードに入り、照合語 `a` を掛ける。
+    fn begin_filter(state: &mut WindowState, ab: &MockAddressBar) {
+        OmnibarController::activate(state, HWND::default());
+        ab.set_path("a");
+        OmnibarController::on_query_changed(state);
+    }
+
+    const FILTER_A: &str = "set_filter(Some(\"a\"))";
+    const FILTER_NONE: &str = "set_filter(None)";
+
+    /// ペイン 0 で絞り込んでからペイン 1 へ移り `Esc`——解除は**起点のペイン 0** に届き、
+    /// ペイン 1 の一覧には触らない（Issue の症状 1）。
+    #[test]
+    fn esc_after_moving_to_the_other_pane_unfilters_the_origin_pane() {
+        let (mut state, ab, calls) = state_with_two_panes();
+        begin_filter(&mut state, &ab);
+        assert!(
+            received(&calls[0], FILTER_A),
+            "前提: ペイン 0 が絞り込まれている"
+        );
+        state.ui.pane_manager.set_active_pane_index(1);
+
+        OmnibarController::deactivate(&mut state, HWND::default());
+
+        assert_eq!(state.ui.ui_components.omnibar_mode, OmnibarMode::Breadcrumb);
+        assert!(
+            received(&calls[0], FILTER_NONE),
+            "起点のペイン 0 へ解除が届くべき: {:?}",
+            calls[0].lock().unwrap()
+        );
+        assert!(
+            !received(&calls[1], FILTER_NONE),
+            "ペイン 1 の一覧に触ってはいけない: {:?}",
+            calls[1].lock().unwrap()
+        );
+        assert!(state.ui.ui_components.omnibar_origin.is_none());
+    }
+
+    /// 反対側のペインから「上へ」を押しても、起点の絞り込みに 1 回を費やさない（`false`）。
+    #[test]
+    fn go_up_from_the_other_pane_does_not_spend_a_press_on_the_origin_filter() {
+        let (mut state, ab, calls) = state_with_two_panes();
+        begin_filter(&mut state, &ab);
+        state.ui.pane_manager.set_active_pane_index(1);
+        clear_all(&calls);
+
+        assert!(!OmnibarController::clear_filter_if_filtering(
+            &mut state,
+            HWND::default()
+        ));
+        assert_eq!(state.ui.ui_components.omnibar_mode, OmnibarMode::Filter);
+        assert!(!received(&calls[0], FILTER_NONE));
+    }
+
+    /// 起点でないペインの再構築はモードに関係ない——別フォルダーでも同じフォルダーでも、
+    /// 畳まれず、どちらの一覧にも照合語が飛ばない（Issue の症状 2）。
+    #[test]
+    fn a_rebuild_of_the_other_pane_leaves_the_mode_alone() {
+        let (mut state, ab, calls) = state_with_two_panes();
+        begin_filter(&mut state, &ab);
+        state.ui.pane_manager.set_active_pane_index(1);
+        clear_all(&calls);
+
+        // 別フォルダー。
+        OmnibarController::on_model_rebuilt(&mut state, HWND::default(), 1);
+        assert_eq!(state.ui.ui_components.omnibar_mode, OmnibarMode::Filter);
+        assert!(
+            calls[0].lock().unwrap().is_empty(),
+            "{:?}",
+            calls[0].lock().unwrap()
+        );
+        assert!(
+            calls[1].lock().unwrap().is_empty(),
+            "{:?}",
+            calls[1].lock().unwrap()
+        );
+
+        // 同じフォルダーを開いていても、反対側の新モデルへ照合語を再適用しない。
+        state.ui.pane_manager.panes[1]
+            .active_tab_mut()
+            .navigator
+            .set_current_path_for_test(VirtualPath::from_physical(PathBuf::from(r"C:\work")));
+        OmnibarController::on_model_rebuilt(&mut state, HWND::default(), 1);
+        assert_eq!(state.ui.ui_components.omnibar_mode, OmnibarMode::Filter);
+        assert!(
+            !received(&calls[1], FILTER_A),
+            "反対側へ照合語が流れてはいけない: {:?}",
+            calls[1].lock().unwrap()
+        );
+    }
+
+    /// 起点のペインが背景にいるあいだに同じフォルダーで再列挙されたら（監視・`F5`）、
+    /// 照合語は起点の新モデルへ再適用される。
+    #[test]
+    fn a_same_folder_rebuild_of_the_origin_pane_reapplies_the_query_while_inactive() {
+        let (mut state, ab, calls) = state_with_two_panes();
+        begin_filter(&mut state, &ab);
+        state.ui.pane_manager.set_active_pane_index(1);
+        clear_all(&calls);
+
+        OmnibarController::on_model_rebuilt(&mut state, HWND::default(), 0);
+
+        assert_eq!(state.ui.ui_components.omnibar_mode, OmnibarMode::Filter);
+        assert!(
+            received(&calls[0], FILTER_A),
+            "起点のペイン 0 へ再適用されるべき: {:?}",
+            calls[0].lock().unwrap()
+        );
+        // ステータスバーの更新がアクティブ側（1）の件数を読むのは構わない。照合語だけ流れない。
+        assert!(
+            !received(&calls[1], FILTER_A),
+            "アクティブなだけのペイン 1 へ照合語が流れてはいけない: {:?}",
+            calls[1].lock().unwrap()
+        );
+    }
+
+    /// 起点のタブが別のフォルダーへ移ったら畳む（#644 の規約そのまま）。
+    #[test]
+    fn navigating_the_origin_pane_folds_the_filter() {
+        let (mut state, ab, calls) = state_with_two_panes();
+        begin_filter(&mut state, &ab);
+        clear_all(&calls);
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .navigator
+            .set_current_path_for_test(VirtualPath::from_physical(PathBuf::from(r"C:\elsewhere")));
+
+        OmnibarController::on_model_rebuilt(&mut state, HWND::default(), 0);
+
+        assert_eq!(state.ui.ui_components.omnibar_mode, OmnibarMode::Breadcrumb);
+        assert!(received(&calls[0], FILTER_NONE));
+        assert!(state.ui.ui_components.omnibar_origin.is_none());
+    }
+
+    /// 起点のペインでタブを切り替えたら、同じフォルダーを開いていても畳む——別のタブの
+    /// 新モデルへ照合語を持ち越さない。解除は起点のタブ（隠れた側）の一覧に届く。
+    #[test]
+    fn switching_tabs_in_the_origin_pane_folds_the_filter_even_for_the_same_folder() {
+        let (mut state, ab, calls) = state_with_two_panes();
+        begin_filter(&mut state, &ab);
+        clear_all(&calls);
+        let pane = &mut state.ui.pane_manager.panes[0];
+        let new_tab = pane.add_tab(VirtualPath::from_physical(PathBuf::from(r"C:\work")));
+        pane.switch_tab(new_tab);
+
+        OmnibarController::on_model_rebuilt(&mut state, HWND::default(), 0);
+
+        assert_eq!(state.ui.ui_components.omnibar_mode, OmnibarMode::Breadcrumb);
+        assert!(
+            received(&calls[0], FILTER_NONE),
+            "起点のタブの一覧へ解除が届くべき: {:?}",
+            calls[0].lock().unwrap()
+        );
+        assert!(state.ui.ui_components.omnibar_origin.is_none());
+    }
+
+    /// 起点のペインが閉じられた（デュアル→シングル）あとの最初の再構築でモードが畳まれる。
+    #[test]
+    fn closing_the_origin_pane_folds_the_mode_on_the_next_rebuild() {
+        let (mut state, ab, calls) = state_with_two_panes();
+        state.ui.pane_manager.set_active_pane_index(1);
+        begin_filter(&mut state, &ab);
+        assert!(received(&calls[1], FILTER_A), "前提: 起点はペイン 1");
+        state.ui.pane_manager.panes.truncate(1);
+        state.ui.pane_manager.set_active_pane_index(0);
+        clear_all(&calls);
+
+        OmnibarController::on_model_rebuilt(&mut state, HWND::default(), 0);
+
+        assert_eq!(state.ui.ui_components.omnibar_mode, OmnibarMode::Breadcrumb);
+        assert!(state.ui.ui_components.omnibar_origin.is_none());
+        assert!(
+            !received(&calls[0], FILTER_NONE),
+            "残ったペイン 0 の一覧には触らない: {:?}",
+            calls[0].lock().unwrap()
+        );
+    }
+
+    /// フィルターモードのまま反対側へ移って `/` を押すと付け替え——起点側を解除し、今の
+    /// ペインを起点に空の入力で入り直す。以降の打鍵は新しい起点に効く。
+    #[test]
+    fn activating_the_filter_from_another_pane_rebinds_it() {
+        let (mut state, ab, calls) = state_with_two_panes();
+        begin_filter(&mut state, &ab);
+        state.ui.pane_manager.set_active_pane_index(1);
+        clear_all(&calls);
+
+        OmnibarController::activate(&mut state, HWND::default());
+
+        assert_eq!(state.ui.ui_components.omnibar_mode, OmnibarMode::Filter);
+        assert!(received(&calls[0], FILTER_NONE), "前の起点は解除される");
+        assert_eq!(ab.path(), "", "入力は空から始まる");
+        let origin = state
+            .ui
+            .ui_components
+            .omnibar_origin
+            .as_ref()
+            .expect("起点は記録される");
+        assert_eq!(origin.pane_id, state.ui.pane_manager.panes[1].id);
+
+        ab.set_path("b");
+        OmnibarController::on_query_changed(&mut state);
+        assert!(received(&calls[1], "set_filter(Some(\"b\"))"));
+        assert!(!received(&calls[0], "set_filter(Some(\"b\"))"));
+    }
+
+    /// 検索の確定は**モードを始めたペイン**で開く。打っている途中で反対側をクリックしていても、
+    /// 列挙が投入されるのは起点側。
+    #[test]
+    fn search_executes_against_the_origin_pane() {
+        let (mut state, ab, _calls) = state_with_two_panes();
+        let _rx = attach_listing_job_manager(&mut state);
+        OmnibarController::activate_search(&mut state, HWND::default());
+        state.ui.pane_manager.set_active_pane_index(1);
+        ab.set_path("report");
+
+        OmnibarController::execute_search(&mut state, HWND::default());
+
+        assert_eq!(state.ui.ui_components.omnibar_mode, OmnibarMode::Breadcrumb);
+        assert!(
+            state.ui.pane_manager.panes[0]
+                .active_tab()
+                .in_flight_listing
+                .is_some(),
+            "起点のペイン 0 に検索の列挙が投入されるべき"
+        );
+        assert!(
+            state.ui.pane_manager.panes[1]
+                .active_tab()
+                .in_flight_listing
+                .is_none(),
+            "アクティブなだけのペイン 1 には投入されない"
+        );
+    }
+
+    /// マークの確定も起点の一覧に当たる。
+    #[test]
+    fn mark_executes_against_the_origin_pane() {
+        let (mut state, ab, calls) = state_with_two_panes();
+        OmnibarController::activate_mark(&mut state, HWND::default());
+        state.ui.pane_manager.set_active_pane_index(1);
+        ab.set_path("*.txt");
+
+        OmnibarController::execute_mark(&mut state, HWND::default());
+
+        assert_eq!(state.ui.ui_components.omnibar_mode, OmnibarMode::Breadcrumb);
+        assert!(
+            received(&calls[0], "mark_by_pattern"),
+            "起点のペイン 0 に当たるべき: {:?}",
+            calls[0].lock().unwrap()
+        );
+        assert!(!received(&calls[1], "mark_by_pattern"));
     }
 }

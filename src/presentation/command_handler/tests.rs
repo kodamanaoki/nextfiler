@@ -978,14 +978,16 @@ fn focus_other_pane_in_single_pane_keeps_the_active_pane() {
     );
 }
 
-/// 即時フィルターの入力モード中に [`menu::IDM_PANE_FOCUS_OTHER`] を押すと、**元のペイン**の
-/// フィルターを解いてモードを畳んでから移ること（#1404 セルフレビュー指摘）。
+/// 即時フィルターの入力モード中に [`menu::IDM_PANE_FOCUS_OTHER`] を押しても、フィルターは
+/// **元のペインに結びついたまま**持ち越され、あとの `Esc` が元のペインを解除すること（#2216）。
 ///
-/// 畳まずに移す実装だと、モードが `Filter` のまま残り、後の `Esc` は**新しいアクティブペイン**
-/// の一覧へ `set_filter(None)` を掛ける——元のペインは帯に何も出ないまま絞り込まれたままになる。
-/// `set_filter(None)` が元のペインへ届いたか（`calls`）とモードが `Breadcrumb` に戻ったかで固定する。
+/// PR #2214 は `F6` の入口でモードを畳んで塞いでいた（畳まないと、当時の `deactivate` が
+/// **新しいアクティブペイン**の一覧へ `set_filter(None)` を掛け、元のペインが帯に何も出ないまま
+/// 絞り込まれたままになった）。#2216 で解除先が起点の一覧になったので `F6` は畳まず、
+/// 「絞り込んだ一覧を見ながら反対側を操作する」用途を通す。移った直後にどちらの一覧にも
+/// `set_filter(None)` が飛ばないこと、その後の解除が元のペイン（0）にだけ届くことで固定する。
 #[test]
-fn focus_other_pane_dismisses_the_filter_mode_of_the_origin_pane_first() {
+fn focus_other_pane_keeps_the_filter_bound_to_the_origin_pane() {
     use crate::presentation::components::omnibar::OmnibarMode;
     use crate::presentation::windows::window_state::OmnibarController;
 
@@ -1007,10 +1009,33 @@ fn focus_other_pane_dismisses_the_filter_mode_of_the_origin_pane_first() {
     let res =
         NavigationHandler::handle(window, &mut setup.state, menu::IDM_PANE_FOCUS_OTHER as u32);
     assert_eq!(res, Some(LRESULT(0)));
+    assert_eq!(setup.state.ui.pane_manager.active_pane_index(), 1);
     assert_eq!(
         setup.state.ui.ui_components.omnibar_mode,
-        OmnibarMode::Breadcrumb,
-        "移る前にフィルターモードを畳むべき"
+        OmnibarMode::Filter,
+        "フィルターは元のペインに結びついたまま残るべき"
+    );
+    for (i, pane_calls) in calls.iter().enumerate() {
+        assert!(
+            !pane_calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|s| s == "set_filter(None)"),
+            "移った時点でペイン {i} の一覧へフィルター解除が届いてはいけない: {:?}",
+            pane_calls.lock().unwrap()
+        );
+    }
+    assert!(
+        active_list_view(&setup).filter_active(),
+        "元のペイン（0）の絞り込みは残っているべき"
+    );
+
+    // 反対側にいる状態での解除（`Esc`）は起点＝元のペインに届く。
+    OmnibarController::deactivate(&mut setup.state, window);
+    assert_eq!(
+        setup.state.ui.ui_components.omnibar_mode,
+        OmnibarMode::Breadcrumb
     );
     assert!(
         calls[0]
@@ -1029,12 +1054,12 @@ fn focus_other_pane_dismisses_the_filter_mode_of_the_origin_pane_first() {
             .any(|s| s == "set_filter(None)"),
         "移動先のペイン（1）の一覧へフィルター解除が届いてはいけない"
     );
-    assert_eq!(setup.state.ui.pane_manager.active_pane_index(), 1);
 }
 
-/// タブ一覧（#1392）の入力モード中に [`menu::IDM_PANE_FOCUS_OTHER`] を押しても畳んでから移る。
-/// フィルターと同じ 1 行の列挙漏れ（`focus_pane_command` はモードごとに `dismiss_*` を並べる）を
-/// 固定する——漏れると帯にタブ候補のドロップダウンが残ったままアクティブペインだけが移る。
+/// タブ一覧（#1392）の入力モード中に [`menu::IDM_PANE_FOCUS_OTHER`] を押すと畳んでから移る。
+/// ペインに結びつかないモード（Command / Tabs）は `dismiss_pane_unbound_modes` の列に居るべきで、
+/// 漏れると帯にタブ候補のドロップダウンが残ったままアクティブペインだけが移る（フィルターと
+/// 違い、起点の一覧に結びついて持ち越す意味が無い）。
 #[test]
 fn focus_other_pane_dismisses_the_tab_list_mode_first() {
     use crate::presentation::components::omnibar::OmnibarMode;

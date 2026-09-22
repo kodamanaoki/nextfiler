@@ -264,14 +264,13 @@ impl NavigationHandler {
     /// 2 ペインの器を作らない**——「もう一方のペインで開く」（#1496）が器を作るのは右クリックと
     /// いう明示的な意図がある場面だからで、フォーカスキーの誤打でレイアウトが変わるのは避ける。
     ///
-    /// 移る前に Omnibar の一時的な入力モード（即時フィルター / コマンドパレット / 検索 / マーク /
-    /// タブ一覧 #1392）を
-    /// **畳む**。これらのモードは解除時にそのときの**アクティブペイン**の一覧へ `set_filter(None)`
-    /// を掛ける（`OmnibarController::deactivate_inner`）ので、モードを残したままアクティブペインを
-    /// 移すと、後で `Esc` を押したとき反対側の一覧が解除対象になり、元のペインは帯に何も出ないまま
-    /// 絞り込まれたままになる。`Tab` 巡回はこの状況で「呼び出し元のビューへ戻る」だけで巡回しない
-    /// のに対し、`F6` は `GlobalKeyHandler` がモード別ハンドラーより手前で拾うため入力中でも
-    /// 届く——だからここで畳む。パス編集モードは畳まなくてよい（`SetFocus` で `CBN_KILLFOCUS` →
+    /// 移る前に Omnibar の**ペインに結びつかない**入力モード（コマンドパレット / タブ一覧 #1392）を
+    /// 畳む——候補のドロップダウンを帯に残したままアクティブペインだけ移さない。即時フィルター /
+    /// 検索 / マークは**畳まない**（#2216）。これらは始めた一覧に結びついていて（`OmnibarOrigin`）、
+    /// 反対側へ移ったあとの `Esc` も起点側を解除するので、絞り込んだ一覧を見ながら反対側を操作
+    /// できる（`Tab` 巡回やマウスクリックで移ったときと同じ）。`F6` は `GlobalKeyHandler` が
+    /// モード別ハンドラーより手前で拾うため入力中でも届くが、入力欄のフォーカスが一覧へ移るだけで
+    /// 照合語は残る。パス編集モードは畳まなくてよい（`SetFocus` で `CBN_KILLFOCUS` →
     /// `on_edit_focus_lost` がパンくずへ戻す。`Tab` と同じ経路）。
     fn focus_pane_command(state: &mut WindowState, pane_index: usize, window: HWND) {
         use crate::presentation::components::toast_notification::ToastOptions;
@@ -285,7 +284,7 @@ impl NavigationHandler {
             }
             return;
         }
-        OmnibarController::dismiss_transient_modes(state, window);
+        OmnibarController::dismiss_pane_unbound_modes(state, window);
         LayoutController::focus_pane(state, window, pane_index);
     }
 
