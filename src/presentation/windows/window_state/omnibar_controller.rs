@@ -2739,7 +2739,10 @@ mod tests {
             } else {
                 enter_mode_with_residue(&mut state, &ab, from);
             }
-            assert_eq!(state.ui.ui_components.omnibar_mode, from, "前提: {from:?} へ入った");
+            assert_eq!(
+                state.ui.ui_components.omnibar_mode, from,
+                "前提: {from:?} へ入った"
+            );
             calls.lock().unwrap().clear();
 
             let folded = OmnibarController::fold_current_mode(&mut state, HWND::default());
