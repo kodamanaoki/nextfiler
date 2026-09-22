@@ -146,7 +146,10 @@ impl KeyEventFilter {
                     OmnibarMode::Filter | OmnibarMode::Search | OmnibarMode::Mark => {
                         return ActiveControl::FilterInput;
                     }
-                    OmnibarMode::Command => return ActiveControl::CommandInput,
+                    // タブ一覧（#1392）も同じ器・同じ打鍵（↑/↓ で候補選択、Enter/Esc だけ横取り）。
+                    OmnibarMode::Command | OmnibarMode::Tabs => {
+                        return ActiveControl::CommandInput;
+                    }
                     // パンくずモードでは COMBOBOX が隠れておりフォーカスも持たないが、
                     // 万一フォーカスが残っていた場合もパス編集として扱って害はない（#676）。
                     OmnibarMode::Edit | OmnibarMode::Breadcrumb => {

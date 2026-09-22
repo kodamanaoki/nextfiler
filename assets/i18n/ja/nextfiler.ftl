@@ -277,6 +277,7 @@ omnibar-command-placeholder = コマンド
 omnibar-search-placeholder = 検索
 omnibar-mark-placeholder = マークするパターン (*.txt、-D や m/…/ も可)
 # タブ一覧ポップアップ（#1392）: 2 ペイン時の行の接頭辞と、閉じたタブの記録の接頭辞。
+omnibar-tabs-placeholder = タブ
 omnibar-tabs-pane-left = 左
 omnibar-tabs-pane-right = 右
 omnibar-tabs-closed = 閉じたタブ
@@ -532,6 +533,7 @@ cmd-tab-close-others = 他のタブを閉じる
 cmd-tab-close-left = 左のタブをすべて閉じる
 cmd-tab-close-right = 右のタブをすべて閉じる
 cmd-tab-reopen-closed = 閉じたタブを開き直す
+cmd-tab-list = タブの一覧
 cmd-tab-move-left = タブを左へ移動
 cmd-tab-move-right = タブを右へ移動
 cmd-tab-select-1 = 1 番目のタブへ

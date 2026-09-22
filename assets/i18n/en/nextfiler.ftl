@@ -278,6 +278,7 @@ omnibar-command-placeholder = Command
 omnibar-search-placeholder = Search
 omnibar-mark-placeholder = Pattern to mark (*.txt, -D and m/…/ work too)
 # Tab list popup (#1392): row prefixes for the dual-pane case and for closed-tab entries.
+omnibar-tabs-placeholder = Tab
 omnibar-tabs-pane-left = Left
 omnibar-tabs-pane-right = Right
 omnibar-tabs-closed = Closed
@@ -534,6 +535,7 @@ cmd-tab-close-others = Close other tabs
 cmd-tab-close-left = Close tabs to the left
 cmd-tab-close-right = Close tabs to the right
 cmd-tab-reopen-closed = Reopen closed tab
+cmd-tab-list = Tab list
 cmd-tab-move-left = Move tab left
 cmd-tab-move-right = Move tab right
 cmd-tab-select-1 = Select 1st tab

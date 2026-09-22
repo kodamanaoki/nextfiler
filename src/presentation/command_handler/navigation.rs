@@ -168,6 +168,11 @@ dispatch_commands! {
             crate::presentation::keyboard::tab_ops::reopen_closed_tab_in_active_pane(state, window)
         };
     }
+    // タブ一覧（#1392）。Omnibar のモード切替は同期でモーダルループを持たないので、
+    // `&mut WindowState` を握ったままここで開いてよい（コマンドパレットの `:` と同じ）。
+    menu::IDM_TAB_LIST => {
+        crate::presentation::windows::window_state::OmnibarController::activate_tabs(state, window);
+    }
     menu::IDM_TAB_MOVE_LEFT => {
         crate::presentation::keyboard::tab_ops::move_active_tab(state, false);
     }

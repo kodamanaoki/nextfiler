@@ -172,6 +172,7 @@ args = "$D $O"
 | `close-left-tabs` | — | 左のタブをすべて閉じる | ○ |
 | `close-right-tabs` | — | 右のタブをすべて閉じる | ○ |
 | `reopen-closed-tab` | `undo-close-tab` | 閉じたタブを開き直す | ○ |
+| `tab-list` | `tabs` `switch-tab` | タブの一覧 | ○ |
 | `move-tab-left` | — | タブを左へ移動 | ○ |
 | `move-tab-right` | — | タブを右へ移動 | ○ |
 | `focus-address-bar` | `address-bar` `address` | アドレスバーにフォーカス | ○ |
