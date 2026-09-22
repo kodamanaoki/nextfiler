@@ -116,6 +116,18 @@ pub struct Tab {
     /// [`NavigationController::refresh_listing_request`]:
     ///     crate::presentation::windows::window_state::NavigationController::refresh_listing_request
     pub deferred_settle: bool,
+    /// 保持フィルター（#1347）。フォルダーを移動しても維持される照合語。`Some` なら
+    /// [`OmnibarController::on_model_rebuilt`](crate::presentation::windows::window_state::OmnibarController::on_model_rebuilt)
+    /// が再構築のたびにこの一覧へ再適用する。
+    ///
+    /// 新規タブ（[`Tab::new`]）・複製（[`TabSeed`]）・閉じたタブの復元・再起動へは引き継がない
+    /// （このタブ固有の一時状態で、複製/復元は場所・履歴・表示状態だけを引き継ぐ規約
+    /// [`TabSeed`] の対象外）。セットするのは
+    /// [`OmnibarController::hold_current_query`](crate::presentation::windows::window_state::OmnibarController::hold_current_query)、
+    /// 解除するのは
+    /// [`OmnibarController::release_held_filter`](crate::presentation::windows::window_state::OmnibarController::release_held_filter)
+    /// のみ。
+    pub held_filter: Option<String>,
 }
 
 /// 一覧に現れ次第その場編集（#899）を始めたい行の指し方（[`Tab::pending_inline_rename`]）。
@@ -336,6 +348,7 @@ impl Tab {
             pending_inline_rename: None,
             initial_listing_failed: false,
             deferred_settle: false,
+            held_filter: None,
         }
     }
 

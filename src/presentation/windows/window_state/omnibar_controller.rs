@@ -551,8 +551,13 @@ impl OmnibarController {
             return;
         };
         if !already {
-            // パス表示を退け、空の照合語入力にする（空クエリ＝未フィルター）。
-            ab.set_path("");
+            // パス表示を退け、照合語入力にする。保持フィルター（#1347）があれば入力欄へ
+            // 入れて全選択する（一覧は既にこの語で絞られている——`held_filter` を張った時点
+            // （`hold_current_query`）と再構築の再適用（`on_model_rebuilt` →
+            // `apply_held_filter`）でモデル側は常に最新なので、ここで改めて
+            // `on_query_changed` を呼ぶ必要は無い）。無ければ空（空クエリ＝未フィルター）。
+            let held = Self::active_held_filter(state).map(str::to_string);
+            ab.set_path(held.as_deref().unwrap_or(""));
             ab.set_cue_banner(Some(&crate::fl!("omnibar-filter-placeholder")));
             // フィルター中に履歴ドロップダウンが出ていれば閉じる（意味衝突の抑止）。
             ab.close_dropdown();
@@ -635,11 +640,116 @@ impl OmnibarController {
     /// 「上へ」を押した場合は、反対側の一覧が絞り込まれていないため `false`（反対側の移動を
     /// 1 回飲まない、#2216）。
     pub fn clear_filter_if_filtering(state: &mut WindowState, window: HWND) -> bool {
+        // 保持フィルター（#1347）が掛かっている一覧では「上へ」の 1 段目を保持解除に使わない
+        // ——保持はフォルダー移動をまたいで効くのが仕様で、ナビゲーション自体が解除の合図では
+        // ない。held が無ければ従来どおり（#1442 の固定はここを通らず後段の判定へ落ちる）。
+        // ただし保持語の上から `/` で打ち直している最中（起点がこの一覧の Filter モード）は
+        // 従来どおり 1 段目を解除に充てる——解除先は保持語（`deactivate_inner`）。
+        let editing_here = Self::is_active(state) && Self::origin_is_displayed(state);
+        if Self::active_held_filter(state).is_some() && !editing_here {
+            return false;
+        }
         if !Self::active_list_view(state).is_some_and(|lv| lv.filter_active()) {
             return false;
         }
         Self::deactivate_inner(state, window, false);
         true
+    }
+
+    /// 今の照合語を起点タブの保持フィルター（#1347、[`Tab::held_filter`](super::tab::Tab::held_filter)）
+    /// として張り、絞り込みを解いたままモードだけをパンくずへ畳む（`Shift+Enter`）。
+    ///
+    /// 入力欄が空なら保持を解除する（`Tab::held_filter = None`）。起点タブが引けなければ
+    /// 何もしない（Filter モードでなければそもそも呼ばれない・起点のタブが閉じられていれば
+    /// 張る先が無い）。実体は [`deactivate_inner`](Self::deactivate_inner) の再利用——保持を
+    /// 先に張ってから呼ぶので、`set_filter` は保持語（または解除時は `None`）へ戻る。
+    pub fn hold_current_query(state: &mut WindowState, window: HWND) {
+        if state.ui.ui_components.omnibar_mode != OmnibarMode::Filter {
+            return;
+        }
+        let Some(origin) = Self::resolve_origin(state) else {
+            return;
+        };
+        let query = state
+            .ui
+            .ui_components
+            .address_bar
+            .as_ref()
+            .map(|ab| ab.get_path())
+            .unwrap_or_default();
+        let trimmed = query.trim();
+        let held = (!trimmed.is_empty()).then(|| trimmed.to_string());
+        if let Some(tab) = state
+            .ui
+            .pane_manager
+            .panes
+            .get_mut(origin.pane_index)
+            .and_then(|p| p.tabs.get_mut(origin.tab_index))
+        {
+            tab.held_filter = held;
+        }
+        Self::deactivate_inner(state, window, true);
+    }
+
+    /// アクティブペインの表示中タブの保持フィルター（#1347）を解除する。掛かっていれば
+    /// モデルの絞り込みも解いて `true`、掛かっていなければ何もせず `false`。
+    ///
+    /// [`deactivate`](Self::deactivate) と違ってフォーカスは動かさない——`Esc` の 1 段目
+    /// （モードを経ない解除）から呼ぶため、一覧やツリーにあるフォーカスを奪わない。
+    pub fn release_held_filter(state: &mut WindowState, _window: HWND) -> bool {
+        let pane_index = state.ui.pane_manager.active_pane_index();
+        let Some(tab_index) = state
+            .ui
+            .pane_manager
+            .panes
+            .get(pane_index)
+            .map(|p| p.active_tab_index())
+        else {
+            return false;
+        };
+        let had = state
+            .ui
+            .pane_manager
+            .panes
+            .get_mut(pane_index)
+            .and_then(|p| p.tabs.get_mut(tab_index))
+            .is_some_and(|t| t.held_filter.take().is_some());
+        if !had {
+            return false;
+        }
+        if let Some(lv) = Self::list_view_at(state, pane_index, tab_index) {
+            lv.set_filter(None);
+        }
+        RolesController::seed_roles_updater_for_pane(state, pane_index);
+        StatusUiController::update_status_bar(state);
+        true
+    }
+
+    /// アクティブペインの表示中タブの保持フィルター（#1347）を張る／外すコントローラー関数。
+    /// コマンド `toggle-held-filter` は M2 で配線する（現時点では未接続）。
+    ///
+    /// 既に保持中なら解除。Filter モードで起点がアクティブ表示中タブなら今の照合語を保持へ
+    /// 移す。それ以外（Filter モードでない）は素直にフィルターモードへ入る——「保持したいが
+    /// まだ何も絞り込んでいない」入口として `activate` を再利用する。
+    pub fn toggle_held_filter(state: &mut WindowState, window: HWND) {
+        if Self::active_held_filter(state).is_some() {
+            Self::release_held_filter(state, window);
+            return;
+        }
+        if state.ui.ui_components.omnibar_mode == OmnibarMode::Filter
+            && Self::origin_is_displayed(state)
+        {
+            Self::hold_current_query(state, window);
+            return;
+        }
+        Self::activate(state, window);
+    }
+
+    /// アクティブペインの表示中タブの保持フィルター（#1347）。M2 の状態バー・コマンド判定が使う。
+    pub fn active_held_filter(state: &WindowState) -> Option<&str> {
+        let pane_index = state.ui.pane_manager.active_pane_index();
+        let pane = state.ui.pane_manager.panes.get(pane_index)?;
+        pane.active_tab().held_filter.as_deref()
     }
 
     /// [`deactivate`](Self::deactivate) の本体。`focus_list` が偽ならフォーカスを動かさない。
@@ -654,9 +764,17 @@ impl OmnibarController {
             .map(|o| (o.pane_index, o.tab_index, o.displayed))
             .or_else(|| Self::active_tab_location(state).map(|(p, t)| (p, t, true)));
         if let Some((pane_index, tab_index, displayed)) = target {
-            // モデルのフィルターを解除（全件表示へ復帰）。
+            // モデルのフィルターを解除する——ただしそのタブに保持フィルター（#1347）があれば
+            // 全件表示ではなく保持語へ戻す（Esc / 入力を畳んでも保持は解けない）。
+            let held = state
+                .ui
+                .pane_manager
+                .panes
+                .get(pane_index)
+                .and_then(|p| p.tabs.get(tab_index))
+                .and_then(|t| t.held_filter.clone());
             if let Some(lv) = Self::list_view_at(state, pane_index, tab_index) {
-                lv.set_filter(None);
+                lv.set_filter(held.as_deref());
             }
             // 全件表示へ戻ったので、旧フィルター表示リストで seed されたロール解決を全件で張り直す（#642）。
             if displayed {
@@ -1466,6 +1584,39 @@ impl OmnibarController {
         }
     }
 
+    /// 保持フィルター（#1347、[`Tab::held_filter`](super::tab::Tab::held_filter)）が張られた
+    /// タブなら、その表示中一覧へ再適用する。無ければ何もしない（新モデルは未フィルターのまま）。
+    ///
+    /// [`on_model_rebuilt`](Self::on_model_rebuilt) の冒頭から呼ぶ——保持はモードと独立に
+    /// フォルダー移動をまたいで効くため、Filter/Search/Mark の判定（`is_origin_bound`）より
+    /// 前に適用する。
+    pub(crate) fn apply_held_filter(state: &mut WindowState, pane_index: usize) {
+        let Some(tab_index) = state
+            .ui
+            .pane_manager
+            .panes
+            .get(pane_index)
+            .map(|p| p.active_tab_index())
+        else {
+            return;
+        };
+        let Some(held) = state
+            .ui
+            .pane_manager
+            .panes
+            .get(pane_index)
+            .and_then(|p| p.tabs.get(tab_index))
+            .and_then(|t| t.held_filter.clone())
+        else {
+            return;
+        };
+        if let Some(lv) = Self::list_view_at(state, pane_index, tab_index) {
+            lv.set_filter(Some(&held));
+        }
+        RolesController::seed_roles_updater_for_pane(state, pane_index);
+        StatusUiController::update_status_bar(state);
+    }
+
     /// `pane_index` のペインの表示中タブのモデルが再構築された直後に呼ぶ（#644）。
     /// フィルター / 検索 / マークモード中のとき、再構築が「起点の一覧の同一ディレクトリの refresh
     /// （ファイル操作完了・ファイル監視）」なら入力（フィルターは照合語を新モデルへ再適用、検索は
@@ -1486,6 +1637,9 @@ impl OmnibarController {
     /// 畳まないとき refresh のパス上書きガードが効き続けるのは従来どおり（アドレスバーは照合語を
     /// 保持し、起点側が別の場所へ移った時点で畳まれて現在パスへ戻る）。
     pub fn on_model_rebuilt(state: &mut WindowState, window: HWND, pane_index: usize) {
+        // 保持フィルター（#1347）は Omnibar のモードと独立に効く——起点に結びつく一時モード
+        // （Filter/Search/Mark）の判定より前に、そのペインの表示中タブへ毎回再適用する。
+        Self::apply_held_filter(state, pane_index);
         let mode = state.ui.ui_components.omnibar_mode;
         if !Self::is_origin_bound(mode) {
             return;
@@ -2247,6 +2401,19 @@ mod tests {
         calls.lock().unwrap().iter().any(|s| s == needle)
     }
 
+    /// 記録の中から**最後の `set_filter(..)` 呼び出し**だけを取り出す（保持フィルターのテスト用）。
+    /// `focus_list` 付きの解除は同じ一覧へ続けて `set_focus` を積むため、単純な `.last()` では
+    /// 拾えない。
+    fn last_set_filter(calls: &Arc<Mutex<Vec<String>>>) -> Option<String> {
+        calls
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|c| c.starts_with("set_filter("))
+            .cloned()
+    }
+
     fn clear_all(calls: &[Arc<Mutex<Vec<String>>>]) {
         for c in calls {
             c.lock().unwrap().clear();
@@ -2900,5 +3067,186 @@ mod tests {
                 calls.lock().unwrap()
             );
         }
+    }
+
+    // ===== 保持フィルター（#1347）=====
+
+    /// `Shift+Enter`（コントローラー側は [`hold_current_query`]）で今の照合語を保持へ移すと、
+    /// タブへ張られ、絞り込みは解かれず、モードだけがパンくずへ畳まれる。
+    #[test]
+    fn holding_pins_the_query_and_folds_without_unfiltering() {
+        let (mut state, ab, calls) = state_with_two_panes();
+        begin_filter(&mut state, &ab);
+        clear_all(&calls);
+
+        OmnibarController::hold_current_query(&mut state, HWND::default());
+
+        assert_eq!(
+            state.ui.pane_manager.panes[0]
+                .active_tab()
+                .held_filter
+                .as_deref(),
+            Some("a")
+        );
+        assert_eq!(state.ui.ui_components.omnibar_mode, OmnibarMode::Breadcrumb);
+        let last_filter = last_set_filter(&calls[0]);
+        assert_eq!(
+            last_filter,
+            Some(FILTER_A.to_string()),
+            "絞り込みは解かれず保持語のまま残ること: {:?}",
+            calls[0].lock().unwrap()
+        );
+    }
+
+    /// 保持後にフォルダーを移っても、再構築のたびに保持語が新モデルへ再適用される
+    /// （`on_model_rebuilt` の冒頭、モードとは独立）。
+    #[test]
+    fn a_held_filter_is_reapplied_after_navigating() {
+        let (mut state, ab, calls) = state_with_two_panes();
+        begin_filter(&mut state, &ab);
+        OmnibarController::hold_current_query(&mut state, HWND::default());
+        clear_all(&calls);
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .navigator
+            .set_current_path_for_test(VirtualPath::from_physical(PathBuf::from(r"C:\elsewhere")));
+
+        OmnibarController::on_model_rebuilt(&mut state, HWND::default(), 0);
+
+        assert!(
+            received(&calls[0], FILTER_A),
+            "フォルダー移動後も保持語が再適用されること: {:?}",
+            calls[0].lock().unwrap()
+        );
+    }
+
+    /// 保持中にもう一度 `/` で入力を変えても、モードを畳めば絞り込みは保持語へ戻る
+    /// （全件解除にはならない）。
+    #[test]
+    fn esc_in_filter_mode_falls_back_to_the_held_query() {
+        let (mut state, ab, calls) = state_with_two_panes();
+        begin_filter(&mut state, &ab);
+        OmnibarController::hold_current_query(&mut state, HWND::default());
+        OmnibarController::activate(&mut state, HWND::default());
+        ab.set_path("ab");
+        OmnibarController::on_query_changed(&mut state);
+        clear_all(&calls);
+
+        OmnibarController::deactivate(&mut state, HWND::default());
+
+        let last_filter = last_set_filter(&calls[0]);
+        assert_eq!(
+            last_filter,
+            Some(FILTER_A.to_string()),
+            "畳んだあとは保持語（a）へ戻ること。全件解除（None）にならないこと: {:?}",
+            calls[0].lock().unwrap()
+        );
+    }
+
+    /// 保持中に `/` で入るとき、入力欄には保持語が入って全選択される。
+    #[test]
+    fn activate_prefills_the_held_query() {
+        let (mut state, ab, _calls) = state_with_two_panes();
+        begin_filter(&mut state, &ab);
+        OmnibarController::hold_current_query(&mut state, HWND::default());
+
+        OmnibarController::activate(&mut state, HWND::default());
+
+        assert_eq!(ab.path(), "a");
+        let end = "a".encode_utf16().count();
+        assert_eq!(ab.selection(), (0, end));
+    }
+
+    /// 解除はタブの保持とモデルの両方を落とし `true` を返す。保持が無ければ `false`。
+    #[test]
+    fn releasing_clears_the_tab_and_the_model() {
+        let (mut state, ab, calls) = state_with_two_panes();
+        begin_filter(&mut state, &ab);
+        OmnibarController::hold_current_query(&mut state, HWND::default());
+        clear_all(&calls);
+
+        assert!(OmnibarController::release_held_filter(
+            &mut state,
+            HWND::default()
+        ));
+        assert!(
+            state.ui.pane_manager.panes[0]
+                .active_tab()
+                .held_filter
+                .is_none()
+        );
+        assert!(
+            received(&calls[0], FILTER_NONE),
+            "{:?}",
+            calls[0].lock().unwrap()
+        );
+
+        assert!(!OmnibarController::release_held_filter(
+            &mut state,
+            HWND::default()
+        ));
+    }
+
+    /// 保持フィルターが掛かっているとき、「上へ」（`clear_filter_if_filtering`、#1442）は
+    /// それを解除する 1 段に使わない——保持はナビゲーションをまたいで効くのが仕様。
+    #[test]
+    fn go_up_does_not_spend_a_press_on_a_held_filter() {
+        let (mut state, ab, calls) = state_with_two_panes();
+        begin_filter(&mut state, &ab);
+        OmnibarController::hold_current_query(&mut state, HWND::default());
+        clear_all(&calls);
+
+        assert!(!OmnibarController::clear_filter_if_filtering(
+            &mut state,
+            HWND::default()
+        ));
+        assert_eq!(state.ui.ui_components.omnibar_mode, OmnibarMode::Breadcrumb);
+        let recorded = calls[0].lock().unwrap().clone();
+        assert!(recorded.is_empty(), "保持を解除してはいけない: {recorded:?}");
+    }
+
+    /// 保持はタブ単位。同じペインで別のタブが表示中になった再構築では適用されない。
+    #[test]
+    fn a_held_filter_belongs_to_its_tab() {
+        let (mut state, ab, _calls) = state_with_two_panes();
+        begin_filter(&mut state, &ab);
+        OmnibarController::hold_current_query(&mut state, HWND::default());
+        let pane = &mut state.ui.pane_manager.panes[0];
+        let new_tab = pane.add_tab(VirtualPath::from_physical(PathBuf::from(r"C:\other")));
+        pane.switch_tab(new_tab);
+        let mock = MockListView::new();
+        let new_tab_calls = mock.calls.clone();
+        state.ui.pane_manager.panes[0].active_tab_mut().list_view = Some(Box::new(mock));
+
+        OmnibarController::on_model_rebuilt(&mut state, HWND::default(), 0);
+
+        let recorded = new_tab_calls.lock().unwrap().clone();
+        assert!(
+            recorded.is_empty(),
+            "別タブの一覧へ保持語が流れてはいけない: {recorded:?}"
+        );
+    }
+
+    /// 入力が空のまま保持すると、保持が張られるのではなく解除になる。
+    #[test]
+    fn holding_an_empty_query_releases() {
+        let (mut state, ab, calls) = state_with_two_panes();
+        begin_filter(&mut state, &ab);
+        ab.set_path("");
+        clear_all(&calls);
+
+        OmnibarController::hold_current_query(&mut state, HWND::default());
+
+        assert!(
+            state.ui.pane_manager.panes[0]
+                .active_tab()
+                .held_filter
+                .is_none()
+        );
+        assert!(
+            received(&calls[0], FILTER_NONE),
+            "{:?}",
+            calls[0].lock().unwrap()
+        );
     }
 }

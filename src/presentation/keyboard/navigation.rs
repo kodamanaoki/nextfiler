@@ -27,7 +27,7 @@ impl KeyboardHandler {
         shift: bool,
     ) -> Option<LRESULT> {
         match vkey {
-            v if v == VK_RETURN.0 => Self::handle_return_key(state, window),
+            v if v == VK_RETURN.0 => Self::handle_return_key(state, window, shift),
             // Ctrl の有無を問わず親移動。アドレスバーの Ctrl+Backspace（単語削除）は
             // `AddressBarKeyHandler` が完結させるようになったため、ここへは転送されない（#1139）。
             // ListView も `ILVN_BACKSPACE` を Ctrl 非依存で出すので、それに揃える。
@@ -46,7 +46,7 @@ impl KeyboardHandler {
         Some(LRESULT(0))
     }
 
-    fn handle_return_key(state: &mut WindowState, window: HWND) -> Option<LRESULT> {
+    fn handle_return_key(state: &mut WindowState, window: HWND, shift: bool) -> Option<LRESULT> {
         use crate::presentation::components::omnibar::OmnibarMode;
 
         // Omnibar にフォーカスがあるか（全モード共通の判定。COMBOBOX の EDIT 部は子ウィンドウ）。
@@ -84,7 +84,12 @@ impl KeyboardHandler {
                 }
                 // フィルターモード（#642 / Omnibar #644）: フィルターを維持したままリストへ
                 // フォーカスを移し、絞り込み結果をキー操作できるようにする（パスモードへは戻さない）。
+                // Shift+Enter は代わりに今の照合語を保持フィルター（#1347）として一覧へ移す。
                 OmnibarMode::Filter => {
+                    if shift {
+                        OmnibarController::hold_current_query(state, window);
+                        return Some(LRESULT(0));
+                    }
                     if let Some(pane) = state
                         .ui
                         .pane_manager
@@ -1126,6 +1131,12 @@ impl KeyboardHandler {
         // `fold_current_mode` の網羅 `match` 1 か所（#2225）——ここに `if` を並べる形だと
         // モードを足したときの取りこぼしがコンパイルで止まらない（#1392 で Tabs を落とした）。
         if OmnibarController::fold_current_mode(state, window) {
+            return Some(LRESULT(0));
+        }
+
+        // 保持フィルター（#1347）: モードを経ない（＝一覧などにフォーカスがある）Esc は、
+        // 保持中なら解除だけして消費する。終了確認は出さない——「もう一度 Esc」で従来どおり進む。
+        if OmnibarController::release_held_filter(state, window) {
             return Some(LRESULT(0));
         }
 
@@ -2238,6 +2249,58 @@ mod tests {
             failures.is_empty(),
             "Esc の取りこぼし:\n{}",
             failures.join("\n")
+        );
+    }
+
+    /// 保持フィルター（#1347）: モードを経ない（一覧にフォーカスがある）`Esc` は保持を解除して
+    /// 消費するだけで、終了確認へは進まない。`fold_current_mode` が畳む相手を持たない
+    /// （Breadcrumb）ときの Esc が今回追加した保持解除の分岐だけで止まることを見る——
+    /// `release_held_filter` を呼ばない実装へ戻すと、ここが `None`（未消費・ガードへ進む）に
+    /// なって落ちる。
+    #[test]
+    fn escape_releases_a_held_filter_without_asking_to_exit() {
+        use crate::presentation::components::omnibar::OmnibarMode;
+        use crate::presentation::components::specs::AddressBarOperation;
+        use crate::presentation::windows::window_state::OmnibarController;
+        use crate::presentation::windows::window_state::pane_test_support::create_test_state;
+        use crate::tests::mocks::{MockAddressBar, MockListView};
+        use windows::Win32::Foundation::{HWND, LRESULT};
+        use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
+
+        let mut state = create_test_state();
+        let address_bar = MockAddressBar::new();
+        state.ui.ui_components.address_bar = Some(Box::new(address_bar.clone()));
+        state.ui.pane_manager.panes[0].active_tab_mut().list_view =
+            Some(Box::new(MockListView::new()));
+        let window = HWND::default();
+        OmnibarController::activate(&mut state, window);
+        // 照合語 "a" を打ってから保持し、モードをパンくずへ畳む（Shift+Enter 相当）。
+        address_bar.set_path("a");
+        OmnibarController::on_query_changed(&mut state);
+        OmnibarController::hold_current_query(&mut state, window);
+        assert_eq!(state.ui.ui_components.omnibar_mode, OmnibarMode::Breadcrumb);
+        assert_eq!(
+            state.ui.pane_manager.panes[0]
+                .active_tab()
+                .held_filter
+                .as_deref(),
+            Some("a"),
+            "前提: 保持されている"
+        );
+
+        let consumed = KeyboardHandler::handle_navigation(&mut state, window, VK_ESCAPE.0, false);
+
+        assert_eq!(
+            consumed,
+            Some(LRESULT(0)),
+            "保持解除の分岐で消費し、終了確認の投函まで進まないこと"
+        );
+        assert!(
+            state.ui.pane_manager.panes[0]
+                .active_tab()
+                .held_filter
+                .is_none(),
+            "保持は解除される"
         );
     }
 }
