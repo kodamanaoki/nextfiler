@@ -27,7 +27,7 @@ src/presentation/keyboard/
     ├── tree_view.rs
     ├── address_bar.rs
     ├── filter_input.rs    # Omnibar の Filter / Search / Mark モード
-    ├── command_input.rs   # Omnibar の Command モード
+    ├── command_input.rs   # Omnibar の Command / Tabs モード
     └── test_support.rs    # #[cfg(test)]。記録用プロバイダーと Outcome (#895)
 ```
 

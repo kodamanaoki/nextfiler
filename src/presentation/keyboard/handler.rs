@@ -442,6 +442,27 @@ mod tests {
         }
     }
 
+    /// タブ一覧ポップアップ（#1392）。`Ctrl+↓` はリスト / ツリーどちらのフォーカスでも同じ
+    /// コマンドへ解決され、単押しの `↓` は未束縛のまま。`Ctrl+Shift+↓` は `command_for` の
+    /// Shift フォールバック（他の `Ctrl` 専用束縛と同じ規則）で同じコマンドへ落ちる——実際に
+    /// 消費されないのは per-control 側の完全一致レーン（素通し集合はフォールバックを許さない、
+    /// `pass_through_keys_are_stolen_only_on_an_exact_default_binding`）が手前で止めるため。
+    #[test]
+    fn ctrl_down_resolves_to_the_tab_list() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::VK_DOWN;
+        for tree_focused in [false, true] {
+            assert_eq!(
+                resolve(VK_DOWN.0, true, false, tree_focused),
+                Some(menu::IDM_TAB_LIST)
+            );
+            assert_eq!(resolve(VK_DOWN.0, false, false, tree_focused), None);
+            assert_eq!(
+                resolve(VK_DOWN.0, true, true, tree_focused),
+                Some(menu::IDM_TAB_LIST)
+            );
+        }
+    }
+
     /// フォーカス文脈 → scope の対応（表の前提）。
     #[test]
     fn focus_selects_the_binding_scope() {

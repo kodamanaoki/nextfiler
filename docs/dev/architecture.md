@@ -553,6 +553,7 @@ FS はサポートする能力だけを実装し、`FileSystem` 側のアクセ�
 | `pane_manager.rs` / `pane_controller.rs` / `pane_lifecycle_controller.rs` | ペイン（左右パネル）の管理・制御・生成/破棄 |
 | `tab.rs`                         | タブ状態管理                         |
 | `closed_tabs.rs`                 | 閉じたタブの記録（#1343、セッション内・上限 20 件） |
+| `tab_list.rs`                    | タブ一覧ポップアップ（#1392）の並び・絞り込み・同一性からの引き直し |
 | `layout_state.rs` / `layout_controller.rs` | レイアウト状態管理・制御     |
 | `theme_state.rs`                 | テーマ状態管理                       |
 | `ui_components.rs`               | UIコンポーネント参照管理             |

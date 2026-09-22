@@ -12,6 +12,7 @@
 | `Command`（コマンドパレット, #42） | 可視 | `:` | 選択候補（未選択なら先頭）の `WM_COMMAND` を送出 |
 | `Search`（検索, #649） | 可視 | `S` | 入力語を `SearchQuery::parse_omnibar_text` で解釈し `VirtualPath::Search` へナビゲート（#482） |
 | `Mark`（パターン一括マーク, #860） | 可視 | `G` | 該当行をまとめてマーク |
+| `Tabs`（タブの一覧, #1392） | 可視 | `Ctrl+↓` / パレット `tab-list` | 選択候補（未選択なら先頭）のタブへ切り替え／閉じたタブを開き直す |
 
 どちらを可視にするかは `OmnibarMode::uses_edit_control()` が単独で決め、モード遷移は `OmnibarController::set_mode` の 1 箇所を通ります。モードごとの調停ロジックは [`omnibar_controller.rs`](../../../../src/presentation/windows/window_state/omnibar_controller.rs) 側の責務で、本コンポーネントは「COMBOBOX を操作する手段」だけを提供します。
 
@@ -19,7 +20,7 @@
 - **実装ファイル:** [`src/presentation/components/address_bar.rs`](../../../../src/presentation/components/address_bar.rs)
 - **公開インターフェース:** `AddressBarOperation` トレイト（[`src/presentation/components/specs.rs`](../../../../src/presentation/components/specs.rs)）
 
-`CBS_DROPDOWN` により編集フィールドとドロップダウンリストの両方を持ちます（`CBS_DROPDOWNLIST` と異なり直接入力が可能です）。ドロップダウンの中身は普段はパス履歴＋登録フォルダーで、`Command` モードの間だけコマンド候補へ差し替わり、モードを抜けるときに `rebuild_history_items()` で作り直されます。
+`CBS_DROPDOWN` により編集フィールドとドロップダウンリストの両方を持ちます（`CBS_DROPDOWNLIST` と異なり直接入力が可能です）。ドロップダウンの中身は普段はパス履歴＋登録フォルダーで、`Command` / `Tabs` モードの間だけ候補へ差し替わり、モードを抜けるときに `rebuild_history_items()` で作り直されます。
 
 検索モードの確定は `search://{base}?q={語}` の形になりますが、`type:` / `after:` / `before:` / `size:` / `attr:` / `content:` / `empty:` / `tag:` のトークン（#650 / #1356 ほか。一覧は [features.md §3](../features.md#3-検索絞り込み)）も追加のクエリ引数として載ります。`base` は現在フォルダーで、現在地が既に検索結果なら元の `base` を引き継ぎます（`search://` の入れ子回避）。
 
@@ -95,7 +96,7 @@ Windows の EDIT 既定は Ctrl+Backspace を単語削除にしないため、`d
 
 `AddressBarKeyHandler`（`keyboard/handlers/address_bar.rs`）が Ctrl+Backspace を**その場で処理し切ります**。履歴/登録フォルダー循環中ならモードを通常へ戻したうえで `delete_word_backwards()` を呼び、`true` を返してキーを消費します。メインウィンドウへも COMBOBOX の既定処理へも渡しません。
 
-したがってこのキーが届くのは、`KeyEventFilter` が `ActiveControl::AddressBar` と判定するとき＝Omnibar が `Edit` / `Breadcrumb` モードのときだけです（振り分けは [keybindings_guide.md](../../development/keybindings_guide.md) を参照）。`Filter` / `Search` / `Mark` / `Command` の各モードは別ハンドラーへ渡るため、単語削除は起きません。
+したがってこのキーが届くのは、`KeyEventFilter` が `ActiveControl::AddressBar` と判定するとき＝Omnibar が `Edit` / `Breadcrumb` モードのときだけです（振り分けは [keybindings_guide.md](../../development/keybindings_guide.md) を参照）。`Filter` / `Search` / `Mark` / `Command` / `Tabs` の各モードは別ハンドラーへ渡るため、単語削除は起きません。
 
 ### 4.2 削除範囲
 
@@ -167,7 +168,7 @@ Windows の EDIT 既定は Ctrl+Backspace を単語削除にしないため、`d
 
 ## 8. Mica ヘッダー帯上の編集モードとダーク追随（#822 / #833）
 
-`AddressBar`（システム COMBOBOX）は既定のパンくず表示（#676）と同じ矩形に重なり、編集系モード（`Edit` / `Filter` / `Command` / `Search` / `Mark`）でのみ可視になります。ヘッダー帯へ Mica を広げた（#822）ことで、この編集 COMBOBOX に 2 つの課題が生じ、#833 で対処しました。
+`AddressBar`（システム COMBOBOX）は既定のパンくず表示（#676）と同じ矩形に重なり、編集系モード（`Edit` / `Filter` / `Command` / `Search` / `Mark` / `Tabs`）でのみ可視になります。ヘッダー帯へ Mica を広げた（#822）ことで、この編集 COMBOBOX に 2 つの課題が生じ、#833 で対処しました。
 
 ### 8.1 退色（案A：編集中はフレーム延長を 0 に畳む）
 
