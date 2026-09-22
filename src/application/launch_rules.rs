@@ -196,6 +196,16 @@ mod tests {
         assert_eq!(resolved(&masked, "readme.txt"), Some(vec!["tail.exe"]));
     }
 
+    /// `m/…/` は正規表現として照合する（即時フィルターと同じ読み方、`NameMatcher::parse`
+    /// 経由の入口はすべてこれを継承する）。
+    #[test]
+    fn a_regex_pattern_resolves_like_the_quick_filter() {
+        let table = rules(&[(r"m/\.log$/", "tail.exe")]);
+
+        assert_eq!(resolved(&table, "a.log"), Some(vec!["tail.exe"]));
+        assert_eq!(resolved(&table, "a.logx"), None);
+    }
+
     /// 照合器を作れない行（空白のみのパターン）は表から落ちる。
     ///
     /// 前置きだけ欠く行を落とすのは config 側（`viewer_rules()` / `open_rules()`）だが、
