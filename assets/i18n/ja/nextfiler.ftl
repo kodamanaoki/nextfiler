@@ -208,6 +208,9 @@ menu-view-show-hidden = 隠しファイルを表示(&H)
 menu-view-suspend-global-hide = 常時非表示パターンを一時解除(&N)
 # 即時フィルターの組み込みプリセット（#1356）。選ぶとトークンが絞り込みの入力欄へ足される。
 menu-filter-preset = プリセットで絞り込み(&Q)...
+# 即時フィルターの照合語を保持へ移す／解除する（#1347）。保持中はフォルダーを移っても同じ
+# 照合語が再構築のたびに再適用される。
+menu-toggle-held-filter = フィルターを保持(&K)
 # 列ヘッダー右クリックの列幅オートフィット（#1499）
 menu-view-col-autofit = この列の幅を内容に合わせる(&F)
 menu-view-col-autofit-all = すべての列の幅を内容に合わせる(&A)
@@ -261,6 +264,8 @@ status-items = {$count} 項目
 # 自動更新の一時停止中だけ出す（#1375）。一覧が古いまま止まっていることの唯一の常設表示。
 status-auto-update-paused = 自動更新 停止中
 status-items-filtered = {$visible} / {$total} 項目
+# 即時フィルターを保持中だけ出す（#1347）。フォルダーを移っても同じ照合語が効いていることを示す。
+status-held-filter = 保持: {$query}
 status-selection = {$count} 個選択 ({$size})
 status-selection-simple = {$count} 個選択
 # フォルダーサイズ計算（#39）。「選択の合計」ではなく「直前に計算した結果」なので、選択が
@@ -404,6 +409,7 @@ cmd-view-group-size = サイズでグループ化
 cmd-view-show-hidden = 隠しファイルの表示切替
 cmd-view-suspend-global-hide = 常時非表示パターンの一時解除
 cmd-filter-preset = プリセットで絞り込み
+cmd-toggle-held-filter = フィルターの保持を切り替え
 cmd-view-preview = プレビューの表示切替
 cmd-preview-encoding = プレビューの文字コードを指定
 cmd-preview-load-full = プレビュー本文をすべて読み込む
@@ -618,6 +624,7 @@ shortcut-special-preview-find = プレビューの本文内を検索
 shortcut-special-preview-find-step = 次 / 前の候補へ
 shortcut-special-preview-rotate = 画像を左 / 右へ 90 度回転
 shortcut-special-filter = 即時フィルター（現在の一覧を絞り込む）
+shortcut-special-filter-hold = 即時フィルターを保持（フォルダーを移動しても維持。入力中に Shift+Enter）
 shortcut-special-search = 検索モード（search:// の結果一覧へ）
 shortcut-special-palette = コマンドパレット
 shortcut-special-incremental-search = インクリメンタルサーチ（同じ文字で次のマッチへ）

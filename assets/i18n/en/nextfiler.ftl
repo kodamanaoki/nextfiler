@@ -208,6 +208,8 @@ menu-view-show-hidden = Show Hidden Files(&H)
 menu-view-suspend-global-hide = Suspend Always-Hidden Patterns(&N)
 # Built-in presets for the instant filter (#1356). Picking one appends its token to the filter box.
 menu-filter-preset = Filter by Preset(&Q)...
+# Toggle holding the current instant-filter query so it survives folder changes (#1347).
+menu-toggle-held-filter = Hold Filter(&K)
 # Column width autofit on the header context menu (#1499)
 menu-view-col-autofit = Size This Column to Fit(&F)
 menu-view-col-autofit-all = Size All Columns to Fit(&A)
@@ -261,6 +263,8 @@ status-items = {$count} items
 # Shown only while auto update is paused (#1375): the one persistent hint that the list is frozen.
 status-auto-update-paused = Auto update paused
 status-items-filtered = {$visible} / {$total} items
+# Shown only while the instant filter is held (#1347): the query stays applied across folders.
+status-held-filter = Held: {$query}
 status-selection = {$count} selected ({$size})
 status-selection-simple = {$count} selected
 # Folder size calculation (#39). This is "the result of the last calculation", not "the size of
@@ -406,6 +410,7 @@ cmd-view-group-size = Group by Size
 cmd-view-show-hidden = Toggle Hidden Files
 cmd-view-suspend-global-hide = Suspend always-hidden patterns
 cmd-filter-preset = Filter by preset
+cmd-toggle-held-filter = Toggle held filter
 cmd-view-preview = Toggle Preview Pane
 cmd-preview-encoding = Pick Preview Text Encoding
 cmd-preview-load-full = Load the Whole Preview Text
@@ -621,6 +626,7 @@ shortcut-special-preview-find = Find in the preview text
 shortcut-special-preview-find-step = Go to the next / previous match
 shortcut-special-preview-rotate = Rotate the image left / right by 90°
 shortcut-special-filter = Instant filter (narrow down the current listing)
+shortcut-special-filter-hold = Hold the quick filter across folders (Shift+Enter while typing)
 shortcut-special-search = Search mode (go to the search:// results)
 shortcut-special-palette = Command palette
 shortcut-special-incremental-search = Incremental search (same letter jumps to the next match)

@@ -3202,7 +3202,10 @@ mod tests {
         ));
         assert_eq!(state.ui.ui_components.omnibar_mode, OmnibarMode::Breadcrumb);
         let recorded = calls[0].lock().unwrap().clone();
-        assert!(recorded.is_empty(), "保持を解除してはいけない: {recorded:?}");
+        assert!(
+            recorded.is_empty(),
+            "保持を解除してはいけない: {recorded:?}"
+        );
     }
 
     /// 保持はタブ単位。同じペインで別のタブが表示中になった再構築では適用されない。
