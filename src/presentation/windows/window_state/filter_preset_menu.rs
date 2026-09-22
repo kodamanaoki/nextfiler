@@ -1,7 +1,7 @@
 //! 即時フィルターのプリセットを選ぶポップアップ（#1356）。
 //!
 //! 「今日」「今週」「今月」「1 MB 以上」のような**組み込みの固定条件**を
-//! 一覧から選ぶと、対応するトークン（`after:2026-09-22` / `size:>=1MB`）が
+//! 一覧から選ぶと、対応するトークン（`after:2026-09-22 before:2026-09-23` / `size:>=1MB`）が
 //! 絞り込みの入力欄へ足される（As/R の日付・サイズのプリセットメニューに相当。調査 #1332）。
 //! 打鍵で書ける文法のショートカットにすぎないので、選んだ後の入力欄には**打ったのと同じ
 //! 文字列**が残り、続けて手で足したり削ったりできる。
@@ -15,7 +15,7 @@
 //!
 //! # 日付は開いた時点で解決する
 //!
-//! 「今日」は**絶対日付**（`after:YYYY-MM-DD`）として足す。相対日付のトークン（`after:7d`
+//! 「今日」は**絶対日付**（`after:YYYY-MM-DD before:YYYY-MM-DD`）として足す。相対日付のトークン（`after:7d`
 //! 等）は検索の URL・タブ名・保存条件（#1451 / #1455）の意味論を先に決める必要があり、この
 //! ポップアップの都合で文法を増やさない。その場限りの絞り込みなら、選んだ瞬間の日付で足りる。
 //! 「今週」は**月曜起算**（ISO 週）。
@@ -48,11 +48,11 @@ use windows::Win32::Foundation::HWND;
 /// （[`menu::FILTER_PRESET_CMD_FIRST`]）の index もこの順。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FilterPreset {
-    /// 今日更新されたもの（`after:<今日>`）。
+    /// 今日更新されたもの（`after:<今日> before:<翌日>`）。
     Today,
-    /// 今週（月曜起算）更新されたもの（`after:<今週の月曜>`）。
+    /// 今週（月曜起算）更新されたもの（`after:<今週の月曜> before:<次の月曜>`）。
     ThisWeek,
-    /// 今月更新されたもの（`after:<今月 1 日>`）。
+    /// 今月更新されたもの（`after:<今月 1 日> before:<翌月 1 日>`）。
     ThisMonth,
     /// 1 MB 以上（`size:>=1MB`）。
     AtLeast1Mb,
@@ -86,19 +86,35 @@ impl FilterPreset {
     }
 
     /// 入力欄へ足すトークン。日付系は `today` を基準に絶対日付へ解決する。
+    ///
+    /// 日付は **`after:` と `before:` の対**（半開区間 `[開始, 終端)`）で足す。開始だけだと
+    /// 「今日」に未来の更新日時（時計のずれ・書庫から展開した項目）まで一致し、ラベルと
+    /// 食い違う（PR#2215 レビュー）。終端は「今日」なら翌日、「今週」なら次の月曜、
+    /// 「今月」なら翌月 1 日で、`before:` がその日の 00:00 より前を取るので端はちょうど収まる。
     pub fn token(self, today: NaiveDate) -> String {
         use crate::domain::virtual_path::format_date;
+        let range = |start: NaiveDate, end: NaiveDate| {
+            format!("after:{} before:{}", format_date(start), format_date(end))
+        };
         match self {
-            Self::Today => format!("after:{}", format_date(today)),
+            Self::Today => range(today, today + chrono::Days::new(1)),
             Self::ThisWeek => {
                 let monday =
                     today - chrono::Days::new(u64::from(today.weekday().num_days_from_monday()));
-                format!("after:{}", format_date(monday))
+                range(monday, monday + chrono::Days::new(7))
             }
             Self::ThisMonth => {
-                // 1 日は必ず存在するので `with_day(1)` は失敗しない。
+                // 1 日は必ず存在するので `with_day(1)` は失敗しない。翌月 1 日は 12 月だけ年を繰り上げる。
                 let first = today.with_day(1).unwrap_or(today);
-                format!("after:{}", format_date(first))
+                let next_first = if first.month() == 12 {
+                    first
+                        .with_year(first.year() + 1)
+                        .and_then(|d| d.with_month(1))
+                } else {
+                    first.with_month(first.month() + 1)
+                }
+                .unwrap_or(first);
+                range(first, next_first)
             }
             Self::AtLeast1Mb => "size:>=1MB".to_string(),
             Self::AtLeast10Mb => "size:>=10MB".to_string(),
@@ -181,24 +197,78 @@ mod tests {
         NaiveDate::parse_from_str(s, "%Y-%m-%d").expect("test date")
     }
 
-    /// 「今日」はその日の絶対日付、「今週」は月曜起算、「今月」は 1 日。
+    /// 「今日」はその日から翌日、「今週」は月曜起算で次の月曜まで、「今月」は 1 日から翌月 1 日まで
+    /// （いずれも `before:` は含まない半開区間。未来の更新日時は一致しない）。
     #[test]
     fn date_presets_resolve_against_the_given_day() {
         // 2026-09-22 は火曜日。
         let today = date("2026-09-22");
-        assert_eq!(FilterPreset::Today.token(today), "after:2026-09-22");
-        assert_eq!(FilterPreset::ThisWeek.token(today), "after:2026-09-21");
-        assert_eq!(FilterPreset::ThisMonth.token(today), "after:2026-09-01");
-        // 月曜日なら「今週」は今日そのもの。
+        assert_eq!(
+            FilterPreset::Today.token(today),
+            "after:2026-09-22 before:2026-09-23"
+        );
+        assert_eq!(
+            FilterPreset::ThisWeek.token(today),
+            "after:2026-09-21 before:2026-09-28"
+        );
+        assert_eq!(
+            FilterPreset::ThisMonth.token(today),
+            "after:2026-09-01 before:2026-10-01"
+        );
+        // 月曜日なら「今週」は今日から。
         assert_eq!(
             FilterPreset::ThisWeek.token(date("2026-09-21")),
-            "after:2026-09-21"
+            "after:2026-09-21 before:2026-09-28"
         );
-        // 日曜日は前の月曜まで戻る（週をまたぐ・月をまたぐ）。
+        // 日曜日は前の月曜まで戻る（週をまたぐ・月をまたぐ）。終端は翌日。
         assert_eq!(
             FilterPreset::ThisWeek.token(date("2026-11-01")),
-            "after:2026-10-26"
+            "after:2026-10-26 before:2026-11-02"
         );
+        // 年末: 「今日」「今月」の終端は年を繰り上げる。
+        assert_eq!(
+            FilterPreset::Today.token(date("2026-12-31")),
+            "after:2026-12-31 before:2027-01-01"
+        );
+        assert_eq!(
+            FilterPreset::ThisMonth.token(date("2026-12-31")),
+            "after:2026-12-01 before:2027-01-01"
+        );
+    }
+
+    /// 日付プリセットは未来の更新日時を通さない（`before:` が効く）。
+    #[test]
+    fn date_presets_exclude_future_timestamps() {
+        use crate::domain::file_system::{FileItem, FileType};
+        use crate::domain::virtual_path::SearchQuery;
+        let today = date("2026-09-22");
+        let query = SearchQuery::parse_omnibar_text(&FilterPreset::Today.token(today));
+        let matcher = query.matcher();
+        let at = |d: &str| {
+            let naive = date(d).and_hms_opt(12, 0, 0).expect("noon");
+            let local = chrono::TimeZone::from_local_datetime(&chrono::Local, &naive)
+                .earliest()
+                .expect("local noon");
+            std::time::SystemTime::from(local)
+        };
+        let item = |d: &str| {
+            let mut item = FileItem::new(
+                "a.txt".to_string(),
+                std::path::PathBuf::from(r"C:\work\a.txt"),
+                FileType::File,
+                0,
+                None,
+                0,
+            );
+            item.last_modified = Some(at(d));
+            item
+        };
+        assert!(matcher.matches(&item("2026-09-22")));
+        assert!(
+            !matcher.matches(&item("2026-09-23")),
+            "翌日は「今日」ではない"
+        );
+        assert!(!matcher.matches(&item("2026-09-21")));
     }
 
     /// サイズのプリセットは日付に依らない固定トークン。

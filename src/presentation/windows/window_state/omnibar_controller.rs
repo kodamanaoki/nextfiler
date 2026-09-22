@@ -588,7 +588,7 @@ impl OmnibarController {
         StatusUiController::update_status_bar(state);
     }
 
-    /// プリセット（#1356）のトークン（`after:2026-09-22` / `size:>=1MB` …）を絞り込みの
+    /// プリセット（#1356）のトークン（`after:2026-09-22 before:2026-09-23` / `size:>=1MB` …）を絞り込みの
     /// 入力欄へ足し、その場で適用する。
     ///
     /// フィルターモードでなければ入る（他の入力モードは先に畳む。`activate_mark` と同じ順）。
