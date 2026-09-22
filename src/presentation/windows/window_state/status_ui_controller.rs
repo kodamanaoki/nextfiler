@@ -1,4 +1,5 @@
 use super::WindowState;
+use super::omnibar_controller::OmnibarController;
 use super::popup_host::{self, PopupRequest};
 use super::{
     disk_space, file_operation_controller::FileOperationController, state::FocusedPane,
@@ -26,7 +27,7 @@ const STATUS_SEGMENT_SEP: &str = "    ";
 /// 表示テキストへの変換は [`render_segment`] が `fl!` で行い、ここでは「どのセグメントを
 /// 出すか」だけを純粋に決める。`fl!` はローダー未初期化時に message-id をそのまま返すため、
 /// セグメントの取捨選択ロジックはこの型の上でテストする（合成後の文字列では検証できない）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum StatusSegment {
     Items {
         visible: usize,
@@ -55,10 +56,18 @@ enum StatusSegment {
     },
     /// 自動更新を一時停止中（#1375）。停止中だけ出す。
     AutoUpdatePaused,
+    /// 即時フィルターの照合語を保持中（#1347）。保持中だけ、件数の直後に出す。
+    HeldFilter {
+        query: String,
+    },
 }
 
 /// Part 0 に出すセグメント列を決める（#680・純粋）。件数は常に先頭、選択は 1 件以上で追加、
 /// フォルダーサイズは計算したときのみ、ディスクは取得できたときのみ追加する。
+///
+/// 引数は各セグメントの材料を並べただけの純粋関数で、束ねる構造体を作っても呼び出し 1 か所と
+/// テストの組み立てが増えるだけなので `too_many_arguments` を許す。
+#[allow(clippy::too_many_arguments)]
 fn build_status_segments(
     visible: usize,
     filtered: bool,
@@ -67,12 +76,19 @@ fn build_status_segments(
     folder_size: Option<(u64, bool, bool)>,
     disk: Option<(u64, u64)>,
     auto_update_paused: bool,
+    held: Option<&str>,
 ) -> Vec<StatusSegment> {
     let mut segments = vec![if filtered {
         StatusSegment::ItemsFiltered { visible, total }
     } else {
         StatusSegment::Items { visible }
     }];
+    // 保持フィルター（#1347）は件数の直後に置く。保持中だけ出す。
+    if let Some(query) = held {
+        segments.push(StatusSegment::HeldFilter {
+            query: query.to_string(),
+        });
+    }
     if sel.count > 0 {
         segments.push(if sel.has_file {
             StatusSegment::Selection {
@@ -158,6 +174,9 @@ fn render_segment(segment: &StatusSegment) -> String {
         // 文言はドライブバー（#881）と共有する単一ソースから作る。
         StatusSegment::Disk { free, total } => format_disk_free_total(free, total),
         StatusSegment::AutoUpdatePaused => crate::fl!("status-auto-update-paused"),
+        StatusSegment::HeldFilter { ref query } => {
+            crate::fl!("status-held-filter", query = query.clone())
+        }
     }
 }
 
@@ -465,6 +484,8 @@ impl StatusUiController {
         }
 
         let folder_size = folder_size_segment(state);
+        // 保持フィルター（#1347）はタブ単位。アクティブタブが保持していれば件数の直後に出す。
+        let held = OmnibarController::active_held_filter(state);
 
         let segments = build_status_segments(
             visible,
@@ -474,6 +495,7 @@ impl StatusUiController {
             folder_size,
             state.ui.disk_space.value,
             auto_update_paused,
+            held,
         );
         Some(compose_status_text(&segments))
     }
@@ -595,6 +617,7 @@ impl StatusUiController {
             preview_visible: false,
             auto_update_paused: false,
             global_hide_suspended: false,
+            filter_held: false,
         }
     }
 
@@ -638,6 +661,9 @@ impl StatusUiController {
             // 常時非表示パターンの一時解除（#1457）。自動更新の一時停止と同じくウィンドウ全体の
             // 状態で、読み取りに FS も config も触らない。
             global_hide_suspended: state.ui.global_hide.is_suspended(),
+            // 即時フィルターの保持（#1347）。アクティブタブが持つ照合語の有無だけを見るので、
+            // config も FS も触らない。
+            filter_held: OmnibarController::active_held_filter(state).is_some(),
             // ペイン分割（#1496）。ツリー / ツールバーと同じウィンドウ全体の状態で、実体
             // （`PaneManager::panes` の枚数）から引く。`LayoutState` には持たせていないので、
             // 保存値ではなく今のペインそのものを数える。
@@ -1326,16 +1352,73 @@ mod tests {
     /// 非選択・非フィルター・非ディスクなら件数セグメントのみ。
     #[test]
     fn build_segments_items_only_when_nothing_else() {
-        let segs =
-            build_status_segments(5, false, 5, SelectionSummary::default(), None, None, false);
+        let segs = build_status_segments(
+            5,
+            false,
+            5,
+            SelectionSummary::default(),
+            None,
+            None,
+            false,
+            None,
+        );
         assert_eq!(segs, vec![StatusSegment::Items { visible: 5 }]);
+    }
+
+    /// 保持フィルター中（#1347）は件数セグメントの直後に `HeldFilter` を出す。
+    #[test]
+    fn build_segments_adds_held_filter_right_after_items() {
+        let segs = build_status_segments(
+            5,
+            false,
+            5,
+            SelectionSummary::default(),
+            None,
+            None,
+            false,
+            Some("*.txt"),
+        );
+        assert_eq!(
+            segs[1],
+            StatusSegment::HeldFilter {
+                query: "*.txt".to_string()
+            }
+        );
+    }
+
+    /// 保持していないときは `HeldFilter` を出さない。
+    #[test]
+    fn build_segments_omits_held_filter_when_none() {
+        let segs = build_status_segments(
+            5,
+            false,
+            5,
+            SelectionSummary::default(),
+            None,
+            None,
+            false,
+            None,
+        );
+        assert!(
+            !segs
+                .iter()
+                .any(|s| matches!(s, StatusSegment::HeldFilter { .. }))
+        );
     }
 
     /// フィルター中は件数セグメントが「N / M」になる。
     #[test]
     fn build_segments_uses_filtered_count() {
-        let segs =
-            build_status_segments(2, true, 5, SelectionSummary::default(), None, None, false);
+        let segs = build_status_segments(
+            2,
+            true,
+            5,
+            SelectionSummary::default(),
+            None,
+            None,
+            false,
+            None,
+        );
         assert_eq!(
             segs[0],
             StatusSegment::ItemsFiltered {
@@ -1353,7 +1436,7 @@ mod tests {
             size: 2048,
             has_file: true,
         };
-        let segs = build_status_segments(5, false, 5, sel, None, None, false);
+        let segs = build_status_segments(5, false, 5, sel, None, None, false, None);
         assert_eq!(
             segs[1],
             StatusSegment::Selection {
@@ -1371,7 +1454,7 @@ mod tests {
             size: 0,
             has_file: false,
         };
-        let segs = build_status_segments(5, false, 5, sel, None, None, false);
+        let segs = build_status_segments(5, false, 5, sel, None, None, false, None);
         assert_eq!(segs[1], StatusSegment::SelectionSimple { count: 3 });
     }
 
@@ -1449,8 +1532,16 @@ mod tests {
     /// 潰すと中断・不完全な結果が確定値と同じ見た目になる。
     #[test]
     fn build_segments_distinguishes_folder_size_states() {
-        let none =
-            build_status_segments(5, false, 5, SelectionSummary::default(), None, None, false);
+        let none = build_status_segments(
+            5,
+            false,
+            5,
+            SelectionSummary::default(),
+            None,
+            None,
+            false,
+            None,
+        );
         assert!(
             !none
                 .iter()
@@ -1466,6 +1557,7 @@ mod tests {
             Some((1024, true, false)),
             None,
             false,
+            None,
         );
         assert_eq!(
             computing[1],
@@ -1484,6 +1576,7 @@ mod tests {
             Some((1024, false, true)),
             None,
             false,
+            None,
         );
         assert_eq!(
             partial[1],
@@ -1513,6 +1606,7 @@ mod tests {
             Some((4096, false, false)),
             Some((1, 2)),
             false,
+            None,
         );
 
         assert!(matches!(segs[0], StatusSegment::Items { .. }));
@@ -1532,6 +1626,7 @@ mod tests {
             None,
             Some((100, 200)),
             false,
+            None,
         );
         assert_eq!(
             with.last(),
@@ -1541,8 +1636,16 @@ mod tests {
             })
         );
 
-        let without =
-            build_status_segments(5, false, 5, SelectionSummary::default(), None, None, false);
+        let without = build_status_segments(
+            5,
+            false,
+            5,
+            SelectionSummary::default(),
+            None,
+            None,
+            false,
+            None,
+        );
         assert!(
             !without
                 .iter()

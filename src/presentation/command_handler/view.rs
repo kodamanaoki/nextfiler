@@ -205,6 +205,14 @@ dispatch_commands! {
         post_app_message(window, AppMessage::ShowPopupMenu(PopupMenuKind::FilterPreset));
     }
 
+    menu::IDM_FILTER_HOLD => {
+        // 即時フィルターの照合語の保持を切り替える（#1347）。ポップアップを開かないので
+        // 投函は要らない（`IDM_PREVIEW_LOAD_FULL` と同じ理由）。
+        crate::presentation::windows::window_state::OmnibarController::toggle_held_filter(
+            state, window,
+        );
+    }
+
     menu::IDM_PREVIEW_LOAD_FULL => {
         // プレビュー本文の続きを読み込む（#2002）。読み取りと復号はワーカーで走るので、
         // ここは要求を投げ直すだけ（ポップアップを開かないので投函は要らない）。

@@ -236,6 +236,15 @@ const SPECIAL_KEYS: &[SpecialKey] = &[
         None,
         &[g(KEY_SLASH, false, false)],
     ),
+    // 即時フィルターの照合語の保持（#1347）。入力中の Shift+Enter で今の照合語を保持へ移す
+    // （入力を空にして押すと解除）。
+    sk(
+        Category::Misc,
+        "Shift+Enter",
+        "shortcut-special-filter-hold",
+        NOTE_ADDRESS_BAR,
+        &[g(VK_RETURN.0, false, true)],
+    ),
     sk(
         Category::Misc,
         "S",

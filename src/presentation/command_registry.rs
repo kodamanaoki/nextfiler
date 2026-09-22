@@ -285,6 +285,9 @@ pub struct CommandContext {
     /// 常時非表示パターンを一時解除中（`IDM_VIEW_SUSPEND_GLOBAL_HIDE`、#1457）。ウィンドウ全体の
     /// 状態で、セッション限り（config へ保存しない）。
     pub global_hide_suspended: bool,
+    /// アクティブタブの即時フィルターが保持中（`IDM_FILTER_HOLD`、#1347）。タブ単位の状態で、
+    /// セッション限り（config へ保存しない）。
+    pub filter_held: bool,
     /// 2 ペイン表示中（`IDM_VIEW_DUAL_PANE`、#1496）。表示メニューの「1 ペイン表示 /
     /// 2 ペイン表示」はこの 1 つの値からラジオ的に**どちらか一方だけ**チェックする
     /// （2 つの bool にすると、同時にチェックが付く状態を型で許してしまう）。
@@ -512,6 +515,10 @@ fn is_auto_update_paused(ctx: &CommandContext) -> bool {
 /// 常時非表示パターンを一時解除中（`IDM_VIEW_SUSPEND_GLOBAL_HIDE`、#1457）。
 fn is_global_hide_suspended(ctx: &CommandContext) -> bool {
     ctx.global_hide_suspended
+}
+/// 即時フィルターが保持中（`IDM_FILTER_HOLD`、#1347）。
+fn is_filter_held(ctx: &CommandContext) -> bool {
+    ctx.filter_held
 }
 /// プレビューペイン表示中（`IDM_VIEW_PREVIEW`、#795）。
 fn is_preview_visible(ctx: &CommandContext) -> bool {
@@ -2871,6 +2878,24 @@ pub const COMMANDS: &[Command] = &[
         enabled: needs_items,
         checked: None,
     },
+    // 即時フィルターの照合語の保持（#1347）。保持中はフォルダーを移っても同じ照合語が
+    // 再構築のたびに再適用される。保持していなくても押せば入力欄が開いて `/` と同じ状態に
+    // なる（トグルの ON 側は「今の照合語を保持へ移す」操作なので、常時有効でよい）。
+    // 既定キーは割り当てない（空きがあっても配らない方針 #1381）。
+    Command {
+        id: menu::IDM_FILTER_HOLD,
+        name: "toggle-held-filter",
+        name_key: "cmd-toggle-held-filter",
+        menu_key: Some("menu-toggle-held-filter"),
+        glyph: None,
+        accel_key: None,
+        aliases: &["hold-filter", "pin-filter", "sticky-filter"],
+        in_palette: true,
+        scope: Scope::List,
+        category: Category::View,
+        enabled: always,
+        checked: Some(is_filter_held),
+    },
     Command {
         id: menu::IDM_VIEW_PREVIEW,
         name: "toggle-preview",
@@ -3907,6 +3932,7 @@ mod tests {
             preview_visible: true,
             auto_update_paused: true,
             global_hide_suspended: true,
+            filter_held: true,
         }
     }
 
@@ -4647,6 +4673,7 @@ mod tests {
         (menu::IDM_VIEW_SUSPEND_GLOBAL_HIDE, |c| {
             c.global_hide_suspended = true
         }),
+        (menu::IDM_FILTER_HOLD, |c| c.filter_held = true),
     ];
 
     /// 表示メニューの 4 トグルが `checked` 述語を持ち、**自分の状態だけ**を見ていること（#1266）。
