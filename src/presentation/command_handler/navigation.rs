@@ -258,9 +258,18 @@ impl NavigationHandler {
     /// `swap_pane_paths` と同じく警告トーストを出して何もしない。**ここで単一ペイン表示から
     /// 2 ペインの器を作らない**——「もう一方のペインで開く」（#1496）が器を作るのは右クリックと
     /// いう明示的な意図がある場面だからで、フォーカスキーの誤打でレイアウトが変わるのは避ける。
+    ///
+    /// 移る前に Omnibar の一時的な入力モード（即時フィルター / コマンドパレット / 検索 / マーク）を
+    /// **畳む**。これらのモードは解除時にそのときの**アクティブペイン**の一覧へ `set_filter(None)`
+    /// を掛ける（`OmnibarController::deactivate_inner`）ので、モードを残したままアクティブペインを
+    /// 移すと、後で `Esc` を押したとき反対側の一覧が解除対象になり、元のペインは帯に何も出ないまま
+    /// 絞り込まれたままになる。`Tab` 巡回はこの状況で「呼び出し元のビューへ戻る」だけで巡回しない
+    /// のに対し、`F6` は `GlobalKeyHandler` がモード別ハンドラーより手前で拾うため入力中でも
+    /// 届く——だからここで畳む。パス編集モードは畳まなくてよい（`SetFocus` で `CBN_KILLFOCUS` →
+    /// `on_edit_focus_lost` がパンくずへ戻す。`Tab` と同じ経路）。
     fn focus_pane_command(state: &mut WindowState, pane_index: usize, window: HWND) {
         use crate::presentation::components::toast_notification::ToastOptions;
-        use crate::presentation::windows::window_state::LayoutController;
+        use crate::presentation::windows::window_state::{LayoutController, OmnibarController};
 
         if pane_index >= state.ui.pane_manager.panes.len() {
             if let Some(toast) = &mut state.ui.toast_manager {
@@ -270,6 +279,10 @@ impl NavigationHandler {
             }
             return;
         }
+        OmnibarController::dismiss_if_active(state, window);
+        OmnibarController::dismiss_command_if_active(state, window);
+        OmnibarController::dismiss_search_if_active(state, window);
+        OmnibarController::dismiss_mark_if_active(state, window);
         LayoutController::focus_pane(state, window, pane_index);
     }
 

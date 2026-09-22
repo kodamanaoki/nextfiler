@@ -676,8 +676,12 @@ fn intercept_ctrl_in_view_of(table: &[Binding], vkey: u16) -> bool {
 /// スライドショーの開始 / 停止（`preview-slideshow`、#2015）も同じ理由で載せる。
 ///
 /// `F6`（#1404）: 対ペインへの移動は「押した人の意図どおりのこと」しか起きず、アドレスバー
-/// 編集中・プレビュー本文から一発で戻りたい瞬間が使い所。`F5`/`F2` のように打鍵中の巻き添えで
-/// 一覧が動くわけではなく、送り（[`menu::IDM_PREVIEW_NEXT`]）と同じ理由でここへ載せる。
+/// 編集中・プレビュー本文から反対側のペインへ一発で移りたい瞬間が使い所。`F5`/`F2` のように
+/// 打鍵中の巻き添えで一覧が動くわけではなく、送り（[`menu::IDM_PREVIEW_NEXT`]）と同じ理由で
+/// ここへ載せる。左右の絶対指定（`focus-left-pane` / `focus-right-pane`）も同じ性質なので
+/// 一緒に載せる——こちらは既定キーを配っていないので、送りと同じく利用者がファンクション
+/// キーへ割り当てたときだけ引かれる。**載せないと「アドレスバーからも効く」が `F6` にだけ
+/// 成り立ち**、`"F7" = "focus-left-pane"` と書いた利用者がパス編集中に押しても無反応になる。
 ///
 /// [`KeyEventFilter`]: crate::presentation::key_event_filter
 pub const FOCUS_INDEPENDENT_COMMANDS: &[usize] = &[
@@ -687,6 +691,8 @@ pub const FOCUS_INDEPENDENT_COMMANDS: &[usize] = &[
     menu::IDM_PREVIEW_PREV,
     menu::IDM_PREVIEW_SLIDESHOW,
     menu::IDM_PANE_FOCUS_OTHER,
+    menu::IDM_PANE_FOCUS_LEFT,
+    menu::IDM_PANE_FOCUS_RIGHT,
 ];
 
 /// [`FOCUS_INDEPENDENT_COMMANDS`] のうち、**既定の束縛を配っていない**もの（#1408）。
@@ -702,6 +708,8 @@ const FOCUS_INDEPENDENT_WITHOUT_DEFAULT_BINDING: &[usize] = &[
     menu::IDM_PREVIEW_NEXT,
     menu::IDM_PREVIEW_PREV,
     menu::IDM_PREVIEW_SLIDESHOW,
+    menu::IDM_PANE_FOCUS_LEFT,
+    menu::IDM_PANE_FOCUS_RIGHT,
 ];
 
 /// この `chord` が入力欄にフォーカスがあっても横取りしてよいコマンドを引くなら、その
@@ -945,6 +953,34 @@ mod tests {
         assert_eq!(
             command_for(Chord::shift(VK_F6.0), Scope::Any),
             Some(menu::IDM_PANE_FOCUS_OTHER)
+        );
+    }
+
+    /// 左右の絶対指定（#1404）は既定キーを持たないが、利用者がファンクションキーへ割り当てれば
+    /// `F6` と同じく入力欄フォーカス中からも抜ける。許可リストから左右を外す変異を入れると落ちる
+    /// ——外すと commands.md の「アドレスバーから一覧へ戻すキーとして割り当てられる」が偽になる。
+    #[test]
+    fn user_bound_function_keys_reach_the_absolute_pane_focus() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{VK_F7, VK_F8};
+        // 既定では未束縛なので抜けない（意図せず既定キーを配っていない）。
+        for key in [VK_F7.0, VK_F8.0] {
+            assert_eq!(focus_independent_command_for(Chord::plain(key)), None);
+        }
+        let bound = [
+            b(Chord::plain(VK_F7.0), Scope::Any, menu::IDM_PANE_FOCUS_LEFT),
+            b(
+                Chord::plain(VK_F8.0),
+                Scope::Any,
+                menu::IDM_PANE_FOCUS_RIGHT,
+            ),
+        ];
+        assert_eq!(
+            focus_independent_command_for_in(&bound, Chord::plain(VK_F7.0)),
+            Some(menu::IDM_PANE_FOCUS_LEFT)
+        );
+        assert_eq!(
+            focus_independent_command_for_in(&bound, Chord::plain(VK_F8.0)),
+            Some(menu::IDM_PANE_FOCUS_RIGHT)
         );
     }
 

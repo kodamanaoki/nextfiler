@@ -978,6 +978,60 @@ fn focus_other_pane_in_single_pane_keeps_the_active_pane() {
     );
 }
 
+/// 即時フィルターの入力モード中に [`menu::IDM_PANE_FOCUS_OTHER`] を押すと、**元のペイン**の
+/// フィルターを解いてモードを畳んでから移ること（#1404 セルフレビュー指摘）。
+///
+/// 畳まずに移す実装だと、モードが `Filter` のまま残り、後の `Esc` は**新しいアクティブペイン**
+/// の一覧へ `set_filter(None)` を掛ける——元のペインは帯に何も出ないまま絞り込まれたままになる。
+/// `set_filter(None)` が元のペインへ届いたか（`calls`）とモードが `Breadcrumb` に戻ったかで固定する。
+#[test]
+fn focus_other_pane_dismisses_the_filter_mode_of_the_origin_pane_first() {
+    use crate::presentation::components::omnibar::OmnibarMode;
+    use crate::presentation::windows::window_state::OmnibarController;
+
+    let mut setup = TestSetup::new();
+    setup.make_dual_panes("C:\\test_dir");
+    let calls = setup.attach_focus_probes();
+    let window = HWND(std::ptr::null_mut());
+
+    OmnibarController::activate(&mut setup.state, window);
+    active_list_view(&setup).set_filter(Some("a"));
+    assert_eq!(
+        setup.state.ui.ui_components.omnibar_mode,
+        OmnibarMode::Filter,
+        "前提: フィルター入力モード"
+    );
+    // 前提の `set_filter(Some)` を観測から除く。
+    calls[0].lock().unwrap().clear();
+
+    let res =
+        NavigationHandler::handle(window, &mut setup.state, menu::IDM_PANE_FOCUS_OTHER as u32);
+    assert_eq!(res, Some(LRESULT(0)));
+    assert_eq!(
+        setup.state.ui.ui_components.omnibar_mode,
+        OmnibarMode::Breadcrumb,
+        "移る前にフィルターモードを畳むべき"
+    );
+    assert!(
+        calls[0]
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|s| s == "set_filter(None)"),
+        "元のペイン（0）の一覧へフィルター解除が届くべき: {:?}",
+        calls[0].lock().unwrap()
+    );
+    assert!(
+        !calls[1]
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|s| s == "set_filter(None)"),
+        "移動先のペイン（1）の一覧へフィルター解除が届いてはいけない"
+    );
+    assert_eq!(setup.state.ui.pane_manager.active_pane_index(), 1);
+}
+
 /// [`menu::IDM_PANE_FOCUS_LEFT`] / [`menu::IDM_PANE_FOCUS_RIGHT`] は絶対指定（#1404）。
 /// 右は単一ペイン表示では警告トーストで何もしないが、**左はペイン 0 が常に在るので単一ペインでも
 /// 実行される**——トーストで止まらず `set_focus` まで届くことを見る。
