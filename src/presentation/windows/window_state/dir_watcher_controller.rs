@@ -1894,7 +1894,7 @@ mod tests {
     fn hiding(patterns: &str) -> crate::application::visibility_filter::VisibilityFilter {
         crate::application::visibility_filter::VisibilityFilter {
             show_hidden: false,
-            hide: crate::application::name_matcher::NameMatcher::parse_masks(patterns)
+            hide: crate::domain::name_matcher::NameMatcher::parse_masks(patterns)
                 .map(std::sync::Arc::new),
         }
     }

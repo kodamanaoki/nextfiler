@@ -29,6 +29,7 @@ pub mod archive_provider;
 pub mod internet_shortcut;
 pub mod jump_list;
 pub mod link;
+pub mod name_matcher;
 pub mod named_presets;
 pub mod office_uri;
 pub mod onedrive_models;
@@ -48,6 +49,7 @@ pub mod update_check;
 pub mod user_command;
 pub mod virtual_path;
 pub mod watcher;
+pub mod wildcard;
 pub mod zone_identifier;
 
 pub use archive_format::ArchiveFormat;

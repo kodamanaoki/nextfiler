@@ -14,8 +14,8 @@
 //!
 //! [`DirectoryListingController::resolve_visibility`]: super::DirectoryListingController::resolve_visibility
 
-use crate::application::name_matcher::NameMatcher;
 use crate::domain::config::AppConfig;
+use crate::domain::name_matcher::NameMatcher;
 use std::sync::Arc;
 
 /// 常時非表示パターンの照合器と、一時解除の状態。

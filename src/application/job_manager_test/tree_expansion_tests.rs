@@ -130,7 +130,7 @@ fn hidden_folders_follow_the_show_hidden_setting() {
 #[test]
 fn folders_matching_the_global_hide_patterns_are_excluded() {
     // 常時非表示パターン（#1457）は隠し属性フィルターとは独立に効く。
-    let hide = crate::application::name_matcher::NameMatcher::parse_masks("zebra").map(Arc::new);
+    let hide = crate::domain::name_matcher::NameMatcher::parse_masks("zebra").map(Arc::new);
     let (_, names) = run_directory_expansion(
         ExpansionTarget::BreadcrumbFlyout,
         VisibilityFilter {

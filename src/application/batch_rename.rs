@@ -14,11 +14,11 @@
 //! - [`apply_plan`] は衝突の無い項目のみ順次 rename し、成功済みを逆操作リストへ蓄積する。
 //!   部分失敗時は自動ロールバックせず成功分を残し、まとめて手動 Undo できる状態にする（#544 踏襲）。
 
-use crate::application::wildcard::wildcard_to_regex;
 use crate::domain::FileSystem;
 use crate::domain::error::AppError;
 use crate::domain::file_name::split_stem_ext;
 use crate::domain::file_system::{ByteProgressScope, NameEquivalence, ProgressInfo};
+use crate::domain::wildcard::wildcard_to_regex;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -68,7 +68,7 @@ pub enum SearchMode {
     #[default]
     Fixed,
     /// ワイルドカード。`*`（0 文字以上）・`?`（任意 1 文字）・`[...]`（文字集合）を解釈し、
-    /// **対象範囲の全体一致**で判定する。パターンの読み方は [`crate::application::wildcard`]
+    /// **対象範囲の全体一致**で判定する。パターンの読み方は [`crate::domain::wildcard`]
     /// に集約してあり、即時フィルターのファイルマスク（#859）と同一。置換側の `*` / `?` は検索側の `*` / `?` に
     /// 出現順で対応し、一致した実文字列へ差し替わる（DOS の `ren *.txt *.bak` と同じ感覚）。
     /// 一致しない名前は無変換（＝プレビュー上「変更なし」）。

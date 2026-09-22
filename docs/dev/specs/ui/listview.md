@@ -863,7 +863,7 @@ hover で 5 セルを 2 秒なぞる間に 32 コマ発生し、**約 1.0 秒ぶ
 | `application/item_model.rs` | 表示データモデル（`ItemModel` / `ItemRoles` / `IconRef` / `SortRole`） |
 | `application/roles_updater.rs` | 可視範囲の非同期ロール解決（`ViewportRange` / `ThumbBitmap`） |
 | `application/folder_compare.rs` | フォルダー比較マーク（`FolderIndex` / `CompareCriteria`, #861） |
-| `application/name_matcher.rs` | 即時フィルター・パターンマークの照合（#642 / #860） |
+| `domain/name_matcher.rs` | 即時フィルター・パターンマークの照合（#642 / #860） |
 | `application/item_condition.rs` | 即時フィルターのトークン文法の解釈と照合（名前部＋`type:` / `after:` / `before:` / `size:` / `attr:`、#1356） |
 | `components/specs.rs` | ポート定義（`ListViewOperation` / `TreeViewOperation` / `ListDiff` / `PendingDrop`） |
 | `components/info_tip.rs` | hover 滞留のインフォチップ（#896） |

@@ -12,10 +12,11 @@
 //! 限っているのはまさにその理由で、角括弧を目印に足すとそういう名前のファイルを部分一致で
 //! 探せなくなる）。
 //!
-//! **[`SearchQuery::matcher`] のほうは触らない。** 検索の `term` は #650 から一貫して部分
-//! 一致で、そちらの意味を変えると既存の検索が黙って別物になる。ここが `term` を空にした
-//! `SearchQuery` から `rest` の照合器を組むのは、その部分一致をメタデータ条件へ持ち込まない
-//! ため（`rest.matches(item)` は `term_lower` が空文字列で常に真になる）。
+//! 検索の `term` も #2217 から同じ [`NameMatcher`] で読む（[`SearchQuery::matcher`] が
+//! 委ねる）ので、名前の読み方はアプリ全体で 1 つになった。それでもここが名前を `rest` から
+//! 分けて持つのは、呼び出し側（一覧の再描画・ルール評価）が小文字化済みの `name_lower` を
+//! 1 回だけ畳んで渡すためで、`term` を空にした `SearchQuery` から組んだ `rest` の照合器は
+//! 名前を見ない（項目ごとの `to_lowercase` を繰り返さない）。
 //!
 //! # 落とすトークン
 //!
@@ -28,8 +29,8 @@
 //! | `empty:` | 配下の再帰走査が要る |
 //! | `tag:` | 付与表を参照する（ルールの評価がルールの評価を呼ぶ循環になりうる） |
 
-use crate::application::name_matcher::NameMatcher;
 use crate::domain::file_system::FileItem;
+use crate::domain::name_matcher::NameMatcher;
 use crate::domain::virtual_path::{SearchMatcher, SearchQuery};
 
 /// 名前条件とメタデータ条件を分けて持つ。

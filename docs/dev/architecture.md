@@ -74,7 +74,6 @@ src/
 │   ├── job_manager/jobs.rs        # 操作ごとの FileJob 実装
 │   ├── job_manager_test/          # JobManager の各種テスト（クロスFS・競合解決等）
 │   ├── mark_pattern.rs            # パターンマークの入力書式（スイッチ・正規表現）
-│   ├── name_matcher.rs            # 表示名の照合規則（即時フィルター・パターン一括マーク共用）
 │   ├── navigator.rs               # ナビゲーションロジック本体
 │   ├── navigator/                 # filesystem_router / scheme_provider / scheme_registry /
 │   │                              #   path_resolver / cloud_file_systems / ancestry /
@@ -86,8 +85,7 @@ src/
 │   ├── smb_connection_service.rs  # SMB 接続のユースケース
 │   ├── tree_item_model.rs         # ツリービュー用アイテムモデル
 │   ├── unique_name.rs             # 生成物の一意名解決（`New File (2)` 等）
-│   ├── web_open.rs                # クラウド項目を Office / ブラウザーのどちらで開くかの振り分け
-│   └── wildcard.rs                # ワイルドカードパターン → 正規表現の共通変換
+│   └── web_open.rs                # クラウド項目を Office / ブラウザーのどちらで開くかの振り分け
 ├── domain/                         # ドメイン層
 │   ├── archive_provider.rs        # ArchiveProvider トレイト・ArchiveEntry・拡張子判定
 │   ├── auth.rs                    # 認証関連ドメインモデル
@@ -104,6 +102,7 @@ src/
 │   ├── internet_shortcut.rs       # `.url` の解釈（純粋部分）
 │   ├── job_ui.rs                  # ジョブ→UI 通知の抽象
 │   ├── link.rs                    # リンク作成の種別（LinkMode / LinkKind）と相対パス計算
+│   ├── name_matcher.rs            # 表示名の照合規則（即時フィルター・パターン一括マーク・検索の term 共用）
 │   ├── named_presets.rs           # 名前付き登録一覧の作法（一括リネーム・パターンマーク共用）
 │   ├── office_uri.rs              # Office URI スキーム（`ms-excel:` 等）の組み立て
 │   ├── onedrive_models.rs         # OneDrive API モデル
@@ -114,7 +113,8 @@ src/
 │   ├── virtual_path.rs            # 物理/アーカイブ/クラウド統一パス型 本体
 │   ├── virtual_path/              # parser / ops / display / url_normalizer /
 │   │                              #   search_query / wsl / tests
-│   └── watcher.rs                 # 変更監視のケイパビリティ抽象（WatchableFileSystem）
+│   ├── watcher.rs                 # 変更監視のケイパビリティ抽象（WatchableFileSystem）
+│   └── wildcard.rs                # ワイルドカードパターン → 正規表現の共通変換
 ├── infrastructure/                 # インフラストラクチャ層
 │   ├── local_filesystem.rs        # LocalFileSystem 本体
 │   ├── local_filesystem/          # query / crud / transfer / archive / validation /
@@ -323,6 +323,7 @@ src/
 | `job_ui.rs`           | ジョブから UI への通知を抽象化するトレイト                            |
 | `config.rs`           | 設定データのドメインモデル (`WindowConfig` 等)                         |
 | `named_presets.rs`    | 名前付き登録一覧の作法（空名は登録しない・同名はその位置のまま上書き・並び順は保存順）。一括リネーム（#1452）とパターンマーク（#1487）のプリセットが**器は別のまま**共有する |
+| `name_matcher.rs` / `wildcard.rs` | 表示名の照合規則（即時フィルター・パターン一括マーク・検索の term で共用、#2217 で domain へ）とワイルドカード → 正規表現の変換 |
 | `error.rs`            | 統一エラー型 `AppError` と i18n メッセージキーマッピング               |
 
 #### ケイパビリティ・トレイト（能力ベース設計）
@@ -380,7 +381,6 @@ FS はサポートする能力だけを実装し、`FileSystem` 側のアクセ�
 | `preview.rs`                   | プレビュー描画基盤の抽象層（Win32 非依存の型と純粋ロジック、#795）                                                                    |
 | `web_open.rs`                  | クラウド上のファイルをデスクトップ Office とブラウザーのどちらで開くかの振り分け（#857 / #858 / #1063） |
 | `unique_name.rs`               | 生成物の一意名解決（`New File (2)` 等の採番、#541 / #774 / #1079）                                                                   |
-| `name_matcher.rs` / `wildcard.rs` | 表示名の照合規則（即時フィルター・パターン一括マークで共用）とワイルドカード → 正規表現の変換 |
 | `item_condition.rs` | 検索トークン文法を「名前部（`NameMatcher`）＋メタデータ部（`SearchMatcher`）」に分けて照合する（即時フィルター #1356・タグ自動付与ルール #1455 で共用。`content:` / `empty:` / `tag:` は落として報告） |
 | `mark_pattern.rs`              | パターンマーク（`G`）の入力書式（#1487）。スイッチ（`-D` / `-F` / `-U` / `-!` / `--`）と `m/…/` の正規表現を解析し、`NameMatcher` と並ぶ照合器を組む |
 | `registered_folder_manager.rs` | 登録フォルダー（ブックマーク）の管理。詳細: [`specs/operations/registered_folders.md`](specs/operations/registered_folders.md) |
@@ -718,7 +718,7 @@ FS はサポートする能力だけを実装し、`FileSystem` 側のアクセ�
 1. **Domain 層は他のどの層にも依存しない** — Application / Infrastructure / Presentation を
    `use` せず、`windows` クレート（Win32 API）にも触れない。ただし外部クレートを一切使わない
    わけではなく、シリアライズやエラー定義などプラットフォーム非依存のものは使う
-   （`serde` / `thiserror` / `chrono`）
+   （`serde` / `thiserror` / `chrono` / `regex`）
 2. **Application 層は原則として Domain 層のトレイト越しに動く** — 具象の `FileSystem` 実装は
    `Arc<dyn FileSystem>` として受け取り、実装型を知らない
 3. **Infrastructure 層は Domain 層のトレイトを実装**
@@ -745,7 +745,7 @@ Application 層のうち、**FS の生成・配線や OS 機能の実行その�
 | `archive_password.rs`                      | 書庫の同一性判定（`path_identity`）。暗号化書庫の鍵を書庫 1 つ単位で引くキーが `archive_encoding.rs` と同じ規則である必要があるため、同じ比較器を共有する。ネストした書庫の一時パスは `identity_for` で同一性へ読み替える（別名、#1972）——展開ジョブとコピー／移動ジョブが共用する `JobArchivePassword` もこれで引く（#2187）。#1397 |
 
 上記以外の Application モジュール（`batch_rename` / `folder_compare` / `folder_sync` /
-`unique_name` / `name_matcher` / `wildcard` / `preview` / `web_open` / `roles_updater` など）は
+`unique_name` / `preview` / `web_open` / `roles_updater` など）は
 Domain のみに依存し、Win32 にも具象 FS にも触れないため、`MockFileSystem` だけでユニットテスト
 できる。
 

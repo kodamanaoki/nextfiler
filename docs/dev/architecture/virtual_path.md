@@ -178,8 +178,8 @@ HTTP/OAuth ではなく接続プロファイル + 資格情報で認証するサ
 検索結果を 1 つのロケーションとして表す仮想パス (#482)。
 
 - `base` — 検索を開始したフォルダー（任意の `VirtualPath`）。`parent()` はここへ戻る。
-- `query` — 検索条件（`SearchQuery`）。名前の部分一致 `term` / 種類 `type` /
-  更新日時 `modified_since` / 内容の部分一致 `content` の 4 条件を持つ。
+- `query` — 検索条件（`SearchQuery`）。名前（部分一致またはワイルドカードマスク、#2217）`term` /
+  種類 `type` / 更新日時 `modified_since` / 内容の部分一致 `content` の 4 条件を持つ。
 - 読み取り専用のビューであり、`join()` した子は `base` 配下の実体を指す。
 - 正規 URL 表現は `search://` スキームを用いる（後述）。検索の実行側は
   [search_backends.md](../development/search_backends.md) を参照。

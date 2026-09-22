@@ -381,9 +381,9 @@ impl UserCommandController {
     /// 瞬間に登録がどこからも消えて直す手掛かりが無くなる（掲載の可否だけを決める欄なので、
     /// `context_menus` の未知の綴りと同じ寛容さに揃える）。
     ///
-    /// [`NameMatcher`]: crate::application::name_matcher::NameMatcher
+    /// [`NameMatcher`]: crate::domain::name_matcher::NameMatcher
     fn matches_target(entry: &UserCommandConfig, target_name: Option<&str>) -> bool {
-        use crate::application::name_matcher::NameMatcher;
+        use crate::domain::name_matcher::NameMatcher;
 
         let Some(patterns) = entry.patterns() else {
             return true;

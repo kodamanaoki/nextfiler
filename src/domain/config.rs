@@ -1853,7 +1853,7 @@ pub struct PaneConfig {
 /// 利用者もコードも毎回考えることになる。#1358 が扱うのは `X`/Enter 側
 /// （[`AppConfig::open_rules`]）と [`UserCommandConfig`] の絞り込みで、共有するのは器ではなく
 /// **ルールの型と照合器**（[`LaunchRuleConfig`] と
-/// [`NameMatcher`](crate::application::name_matcher::NameMatcher)）。
+/// [`NameMatcher`](crate::domain::name_matcher::NameMatcher)）。
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
 pub struct ViewerConfig {
     /// ビューアーを起動するコマンドラインの**前置き**。`None`/未設定・空白のみは「未登録」で、
@@ -1907,7 +1907,7 @@ pub struct LaunchRuleConfig {
     ///
     /// 読み方は**即時フィルター（`/`）と同一**——`*` / `?` を含めばファイル名全体に対する
     /// マスクで `;` 区切りの複数マスクが OR、含まなければ**書いたとおりの部分一致**になる
-    /// （[`NameMatcher`](crate::application::name_matcher::NameMatcher)）。
+    /// （[`NameMatcher`](crate::domain::name_matcher::NameMatcher)）。
     /// ここだけ別の読み方にすると、同じ `img[0-9]?.txt` が絞り込みと振り分けで違う意味になる。
     ///
     /// **`;` が区切りとして効くのはマスクのときだけ。** `"log;txt"` は「`log` または `txt`」
