@@ -278,24 +278,25 @@ mod tests {
     #[test]
     fn binding_a_ctrl_only_chord_reaches_dispatch_without_swallowing_the_plain_key() {
         use super::super::{intercept_ctrl_in_view_of, intercept_in_view_of};
-        use windows::Win32::UI::Input::KeyboardAndMouse::VK_F6;
-        // 既定では `F6` はどちらのレーンにも載らない空きキー。
-        assert!(!intercept_in_view_of(super::super::BINDINGS, VK_F6.0));
-        assert!(!intercept_ctrl_in_view_of(super::super::BINDINGS, VK_F6.0));
+        use windows::Win32::UI::Input::KeyboardAndMouse::VK_F7;
+        // 既定では `F7` はどちらのレーンにも載らない空きキー。`F6` は #1404 で
+        // `focus-other-pane` の既定キーになったので、未束縛の代表は `F7` に移した。
+        assert!(!intercept_in_view_of(super::super::BINDINGS, VK_F7.0));
+        assert!(!intercept_ctrl_in_view_of(super::super::BINDINGS, VK_F7.0));
 
-        let table = build_effective(&config_with(&[("Ctrl+F6", "toggle-hidden")]));
+        let table = build_effective(&config_with(&[("Ctrl+F7", "toggle-hidden")]));
         // Ctrl 押下時は横取りされ、転送先の dispatch がコマンドを引ける。
-        assert!(intercept_ctrl_in_view_of(&table, VK_F6.0));
+        assert!(intercept_ctrl_in_view_of(&table, VK_F7.0));
         assert_eq!(
-            command_for_in(&table, Chord::ctrl(VK_F6.0), Scope::List),
+            command_for_in(&table, Chord::ctrl(VK_F7.0), Scope::List),
             Some(menu::IDM_VIEW_SHOW_HIDDEN)
         );
-        // 単押しの `F6` は未束縛のままで、横取りもされない（コントロール既定へ素通しする）。
+        // 単押しの `F7` は未束縛のままで、横取りもされない（コントロール既定へ素通しする）。
         assert_eq!(
-            command_for_in(&table, Chord::plain(VK_F6.0), Scope::List),
+            command_for_in(&table, Chord::plain(VK_F7.0), Scope::List),
             None
         );
-        assert!(!intercept_in_view_of(&table, VK_F6.0));
+        assert!(!intercept_in_view_of(&table, VK_F7.0));
     }
 
     /// `F11` を拾い直せること（#1531 の移行手段）。プレビューを `F3` へ一本化した際に `F11` は

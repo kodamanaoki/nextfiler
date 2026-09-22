@@ -516,6 +516,27 @@ impl LayoutController {
         Self::focus_content_view(state, state.ui.pane_manager.active_pane_index());
     }
 
+    /// `pane_index` をアクティブ化し、帯（アドレスバー/ツリー等）への通知まで済ませたうえで
+    /// コンテンツビューへフォーカスを移す。
+    ///
+    /// 入口は `Tab` 巡回（`focus_tab_stop` の `TabStop::Pane`）と `focus-other-pane` 系コマンド
+    /// （#1404）の 2 つ。「アクティブ化＋帯通知＋コンテンツビューへ `SetFocus`」を揃えて行う
+    /// 唯一の場所であり、どちらの入口もこの 3 段のどれか 1 つを省いてはいけない。
+    ///
+    /// 行き先は現在地で決める（`home://` 表示中はホーム、それ以外は一覧）。一覧へ直に移すと、
+    /// ホームを表示しているペインでは**隠れた一覧**へフォーカスが乗る（#1261）。
+    ///
+    /// `pane_index` が範囲外なら何もしない。
+    pub fn focus_pane(state: &mut WindowState, window: HWND, pane_index: usize) {
+        if state.ui.pane_manager.panes.get(pane_index).is_none() {
+            return;
+        }
+        state.ui.pane_manager.set_active_pane_index(pane_index);
+        // ペイン切替もアクティブ URL の変更。全 Panel（アドレスバー/ツリー）へ通知する。
+        crate::presentation::panels::PanelHost::url_changed(state, window);
+        Self::focus_content_view(state, pane_index);
+    }
+
     /// `pane_index` のコンテンツビュー（ホーム表示中はホームビュー、それ以外は一覧）へ
     /// フォーカスを移し、その窓の HWND を返す。
     ///
@@ -907,6 +928,52 @@ mod tests {
                 "ペイン {i} のタブバーへ届いていない"
             );
         }
+    }
+
+    /// `focus_pane` がアクティブ化とコンテンツビューへの `SetFocus` を両方行う（#1404）。
+    ///
+    /// 移動先のペインだけへ `set_focus` が届き、元のペインには届かないことまで見る——
+    /// アクティブ化だけ行って `focus_content_view` を呼び忘れても `active_pane_index()` の
+    /// アサートは通ってしまうため。
+    #[test]
+    fn focus_pane_activates_and_focuses_the_content_view() {
+        use crate::presentation::windows::window_state::pane_test_support::{
+            create_test_state, push_second_pane,
+        };
+        use crate::tests::mocks::ui_mock::MockListView;
+
+        let mut state = create_test_state();
+        push_second_pane(&mut state);
+        assert_eq!(state.ui.pane_manager.panes.len(), 2, "2 ペインで試す");
+
+        let calls: Vec<_> = state
+            .ui
+            .pane_manager
+            .panes
+            .iter_mut()
+            .map(|pane| {
+                let lv = Box::new(MockListView::new());
+                let calls = lv.calls.clone();
+                pane.active_tab_mut().list_view = Some(lv);
+                calls
+            })
+            .collect();
+
+        LayoutController::focus_pane(&mut state, HWND(std::ptr::null_mut()), 1);
+
+        assert_eq!(
+            state.ui.pane_manager.active_pane_index(),
+            1,
+            "ペイン 1 がアクティブになっていない"
+        );
+        assert!(
+            calls[1].lock().unwrap().iter().any(|s| s == "set_focus"),
+            "ペイン 1 の一覧へ set_focus が届いていない"
+        );
+        assert!(
+            !calls[0].lock().unwrap().iter().any(|s| s == "set_focus"),
+            "ペイン 0 の一覧へ set_focus が届いてはいけない"
+        );
     }
 
     /// ツリー幅・ペイン分割比・プレビュー幅が `save_config` で config へ載る（#1420）。

@@ -778,6 +778,53 @@ pub const COMMANDS: &[Command] = &[
         enabled: needs_target,
         checked: None,
     },
+    // 対ペインへのフォーカス一発切替（#1404）。既定キーは `F6`——Windows 共通の「ペイン間
+    // 移動」キーであり、ファンクション段（#1379 の拡張余地）から採れるうえ、フォーカス切替は
+    // パス同期（`O` = [`menu::IDM_PANE_SYNC_TO_OTHER`]）より頻度が高い操作という判断。
+    // 左右絶対指定の 2 件は派生形なので、#1379 の原則 1（使用頻度で選ぶ・空きだから配らない）
+    // により既定キーを配らない。
+    Command {
+        id: menu::IDM_PANE_FOCUS_OTHER,
+        name: "focus-other-pane",
+        name_key: "cmd-pane-focus-other",
+        menu_key: None,
+        glyph: None,
+        accel_key: Some("accel-pane-focus-other"),
+        aliases: &["switch-pane", "other-pane-focus"],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::View,
+        enabled: always,
+        checked: None,
+    },
+    Command {
+        id: menu::IDM_PANE_FOCUS_LEFT,
+        name: "focus-left-pane",
+        name_key: "cmd-pane-focus-left",
+        menu_key: None,
+        glyph: None,
+        accel_key: None,
+        aliases: &["left-pane"],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::View,
+        enabled: always,
+        checked: None,
+    },
+    Command {
+        id: menu::IDM_PANE_FOCUS_RIGHT,
+        name: "focus-right-pane",
+        name_key: "cmd-pane-focus-right",
+        menu_key: None,
+        glyph: None,
+        accel_key: None,
+        aliases: &["right-pane"],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::View,
+        enabled: always,
+        checked: None,
+    },
     Command {
         id: menu::IDM_FILE_NEW_WINDOW,
         name: "new-window",
