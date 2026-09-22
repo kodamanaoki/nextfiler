@@ -747,11 +747,7 @@ impl OmnibarController {
     /// （#1392 で `Tabs` を 2 か所落とし、#2219 で `activate_command` の Search 抜けが見つかった）。
     /// 畳み方の対応表は [`fold_current_mode`](Self::fold_current_mode) の網羅 `match` 1 か所で、
     /// モードを足すとそこで決めるまでコンパイルが通らない。
-    pub fn dismiss_transient_modes_except(
-        state: &mut WindowState,
-        window: HWND,
-        keep: OmnibarMode,
-    ) {
+    fn dismiss_transient_modes_except(state: &mut WindowState, window: HWND, keep: OmnibarMode) {
         if state.ui.ui_components.omnibar_mode != keep {
             Self::fold_current_mode(state, window);
         }
@@ -2561,11 +2557,13 @@ mod tests {
     ];
 
     /// 3 枚のタブ（`Tabs` の候補列が空にならない）と、アクティブなタブに観測用の一覧を据えた状態。
-    fn state_for_mode_table() -> (WindowState, MockAddressBar) {
+    /// 戻り値の `calls` はその一覧への呼び出し記録。
+    fn state_for_mode_table() -> (WindowState, MockAddressBar, Arc<Mutex<Vec<String>>>) {
         let (mut state, ab) = state_with_three_tabs();
-        state.ui.pane_manager.panes[0].active_tab_mut().list_view =
-            Some(Box::new(MockListView::new()));
-        (state, ab)
+        let lv = MockListView::new();
+        let calls = lv.calls.clone();
+        state.ui.pane_manager.panes[0].active_tab_mut().list_view = Some(Box::new(lv));
+        (state, ab, calls)
     }
 
     /// `mode` へ入り、そのモードが後始末で消すはずの残骸を植える。
@@ -2618,10 +2616,16 @@ mod tests {
     /// どの `activate_*` がどのモードを畳むかの表（#2219）。
     ///
     /// 起点の一時モード 5 つ × 入口 6 つ（Filter / Command / Search / Mark / Tabs / Edit）の全組で、
-    /// 入った後のモードが対象で、起点の残骸が消えていることを固定する。例外は 2 種類だけ：
-    /// - 同じモードへの再入は `already` で入力を保持するので残骸（＝入力）が残る。
-    /// - Search / Mark から Filter / Search / Mark へ移ると、対象が同じ起点を捕り直すので
-    ///   `omnibar_origin` は Some のまま（畳んだかどうかは起点の値では見えない）。
+    /// 入った後のモードが対象で、起点を畳んだことと起点の残骸が消えたことを固定する。
+    ///
+    /// 「畳んだ」は、どの `deactivate_*` も通る `restore_path_mode` が一覧へ `set_focus` する
+    /// ことで測る（対象の `activate_*` 自身は一覧へフォーカスを移さない）。残骸のほうは起点ごと
+    /// （Filter: 一覧の絞り込み / Command: 候補列 / Tabs: 行 / Search・Mark: `omnibar_origin`）。
+    /// 残骸が残ってよいのは 2 種類だけ：
+    /// - 同じモードへの再入。Filter / Search / Mark は `already` で入力を保持し、Command / Tabs は
+    ///   候補を組み直すので、どちらも空にならない。
+    /// - Search / Mark から Filter / Search / Mark へ移る組。対象が同じ起点を捕り直すので
+    ///   `omnibar_origin` は Some のまま——畳んだかどうかは `set_focus` の記録だけが見せる。
     ///
     /// 手で `dismiss_*_if_active` を並べる形へ戻して 1 つ落とすと、その組の行がここで赤くなる
     /// （#1392 で `Tabs` を 2 か所落とし、#2219 で `activate_command` の Search 抜けと
@@ -2639,11 +2643,13 @@ mod tests {
         let mut failures = Vec::new();
         for from in TRANSIENT_MODES {
             for to in targets {
-                let (mut state, ab) = state_for_mode_table();
+                let (mut state, ab, calls) = state_for_mode_table();
                 enter_mode_with_residue(&mut state, &ab, from);
+                calls.lock().unwrap().clear();
 
                 activate_into(&mut state, to);
 
+                let folded = received(&calls, "set_focus");
                 let residue = residue_of(&state, from);
                 let rebinds_origin = matches!(
                     (from, to),
@@ -2652,10 +2658,15 @@ mod tests {
                         OmnibarMode::Filter | OmnibarMode::Search | OmnibarMode::Mark
                     )
                 );
+                let expect_folded = from != to;
                 let expect_residue = from == to || rebinds_origin;
-                if state.ui.ui_components.omnibar_mode != to || residue != expect_residue {
+                if state.ui.ui_components.omnibar_mode != to
+                    || folded != expect_folded
+                    || residue != expect_residue
+                {
                     failures.push(format!(
-                        "{from:?} → {to:?}: mode={:?} residue={residue} (expected {expect_residue})",
+                        "{from:?} → {to:?}: mode={:?} folded={folded} (expected {expect_folded}) \
+                         residue={residue} (expected {expect_residue})",
                         state.ui.ui_components.omnibar_mode
                     ));
                 }
@@ -2670,7 +2681,7 @@ mod tests {
     #[test]
     fn focus_other_pane_folds_only_pane_unbound_modes() {
         for from in TRANSIENT_MODES {
-            let (mut state, ab) = state_for_mode_table();
+            let (mut state, ab, _calls) = state_for_mode_table();
             enter_mode_with_residue(&mut state, &ab, from);
 
             OmnibarController::dismiss_pane_unbound_modes(&mut state, HWND::default());
