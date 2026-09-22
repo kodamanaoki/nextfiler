@@ -747,25 +747,52 @@ impl OmnibarController {
     /// （#1392 で `Tabs` を 2 か所落とし、#2219 で `activate_command` の Search 抜けが見つかった）。
     /// 畳み方の対応表は [`fold_current_mode`](Self::fold_current_mode) の網羅 `match` 1 か所で、
     /// モードを足すとそこで決めるまでコンパイルが通らない。
+    ///
+    /// Edit は一時モードでない（[`is_transient`](Self::is_transient)）ので `keep` に関係なく
+    /// 畳まない——次の `set_mode` が上書きするだけで足り、ここで `deactivate_edit` を通すと
+    /// 一覧へ移したフォーカスを直後の `activate_*` が帯へ戻す往復が起きる。
     fn dismiss_transient_modes_except(state: &mut WindowState, window: HWND, keep: OmnibarMode) {
-        if state.ui.ui_components.omnibar_mode != keep {
+        let mode = state.ui.ui_components.omnibar_mode;
+        if mode != keep && Self::is_transient(mode) {
             Self::fold_current_mode(state, window);
         }
     }
 
-    /// 今のモードを畳んでパンくずへ戻す。モードごとの後始末（`deactivate_*`）の対応表はここだけ。
+    /// 一時的な入力モード（Filter / Command / Search / Mark / Tabs）か。
     ///
-    /// Breadcrumb は畳む相手が無く、Edit は入力を捨てるだけで後始末を持たない（次の `set_mode`
-    /// が上書きする）ので何もしない。
-    fn fold_current_mode(state: &mut WindowState, window: HWND) {
+    /// Breadcrumb は既定の姿、Edit は「同じ帯のもう 1 つの姿」（[`OmnibarMode`] の doc）で、
+    /// 別モードへ入るときに畳む対象ではない。`match` は網羅なので、モードを足すと
+    /// 「activate 系が畳む相手か」をここで決めるまで通らない。
+    fn is_transient(mode: OmnibarMode) -> bool {
+        match mode {
+            OmnibarMode::Breadcrumb | OmnibarMode::Edit => false,
+            OmnibarMode::Filter
+            | OmnibarMode::Command
+            | OmnibarMode::Search
+            | OmnibarMode::Mark
+            | OmnibarMode::Tabs => true,
+        }
+    }
+
+    /// 今のモードを畳んでパンくずへ戻す。モードごとの後始末（`deactivate_*`）の対応表はここだけ
+    /// （#2219 / #2225）。`Esc`（`KeyboardHandler::handle_escape_key`）はこれを 1 回呼ぶだけで、
+    /// activate 系は [`dismiss_transient_modes_except`](Self::dismiss_transient_modes_except)、
+    /// 対ペインへの切替は [`dismiss_pane_unbound_modes`](Self::dismiss_pane_unbound_modes) を
+    /// 通ってここへ来る。
+    ///
+    /// 畳んだら `true`。Breadcrumb は畳む相手が無いので何もせず `false`——`Esc` はこれで
+    /// 「モード解除で消費した」か「終了確認へ進む」かを分ける。
+    pub fn fold_current_mode(state: &mut WindowState, window: HWND) -> bool {
         match state.ui.ui_components.omnibar_mode {
-            OmnibarMode::Breadcrumb | OmnibarMode::Edit => {}
+            OmnibarMode::Breadcrumb => return false,
+            OmnibarMode::Edit => Self::deactivate_edit(state, window),
             OmnibarMode::Filter => Self::deactivate(state, window),
             OmnibarMode::Command => Self::deactivate_command(state, window),
             OmnibarMode::Search => Self::deactivate_search(state, window),
             OmnibarMode::Mark => Self::deactivate_mark(state, window),
             OmnibarMode::Tabs => Self::deactivate_tabs(state, window),
         }
+        true
     }
 
     // ===== コマンドパレット（#42 / OmnibarMode::Command）=====
@@ -2693,6 +2720,85 @@ mod tests {
             assert_eq!(
                 state.ui.ui_components.omnibar_mode, expected,
                 "{from:?} から F6: ペインに結びつくモードだけ持ち越す"
+            );
+        }
+    }
+
+    /// `Esc` が通る表（#2225）: 一時モード 5 つと Edit のどれからでも `fold_current_mode` 1 回で
+    /// パンくずへ戻り（`true`）、そのモードの後始末（残骸の除去・一覧へのフォーカス戻し）が走る。
+    /// Breadcrumb は畳む相手が無く `false`（終了確認へ進む側）。
+    ///
+    /// 腕を 1 つ `{}` に戻す（#2219 以前の Edit がそうだった）と、その起点の行が赤くなる。
+    #[test]
+    fn fold_current_mode_folds_every_mode_to_breadcrumb() {
+        let mut failures = Vec::new();
+        for from in TRANSIENT_MODES.into_iter().chain([OmnibarMode::Edit]) {
+            let (mut state, ab, calls) = state_for_mode_table();
+            if from == OmnibarMode::Edit {
+                OmnibarController::activate_edit(&mut state, HWND::default());
+            } else {
+                enter_mode_with_residue(&mut state, &ab, from);
+            }
+            assert_eq!(state.ui.ui_components.omnibar_mode, from, "前提: {from:?} へ入った");
+            calls.lock().unwrap().clear();
+
+            let folded = OmnibarController::fold_current_mode(&mut state, HWND::default());
+
+            let focused_list = received(&calls, "set_focus");
+            // Edit は「残骸」を持たない（次の `set_mode` が上書きする）ので、一覧へのフォーカス
+            // 戻しだけを後始末の証拠にする。
+            let residue = from != OmnibarMode::Edit && residue_of(&state, from);
+            if !folded
+                || state.ui.ui_components.omnibar_mode != OmnibarMode::Breadcrumb
+                || !focused_list
+                || residue
+            {
+                failures.push(format!(
+                    "{from:?}: folded={folded} mode={:?} focused_list={focused_list} residue={residue}",
+                    state.ui.ui_components.omnibar_mode
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "畳み漏れ:\n{}", failures.join("\n"));
+
+        let (mut state, _ab, calls) = state_for_mode_table();
+        assert!(
+            !OmnibarController::fold_current_mode(&mut state, HWND::default()),
+            "Breadcrumb は畳む相手が無い"
+        );
+        assert!(
+            !received(&calls, "set_focus"),
+            "Breadcrumb で何もしないはずが一覧へ触った: {:?}",
+            calls.lock().unwrap()
+        );
+    }
+
+    /// Edit から別モードへ入るとき（`activate_*`）は Edit を畳まない——`deactivate_edit` が
+    /// 一覧へ移したフォーカスを直後の `activate_*` が帯へ戻す往復を避ける。
+    /// [`fold_current_mode`] に Edit の腕が付いた（#2225）あとも、activate 系がそこを通らない
+    /// ことの見張り。`dismiss_transient_modes_except` が Edit を畳むようになると赤くなる。
+    #[test]
+    fn activate_from_edit_does_not_bounce_focus_through_list() {
+        let targets = [
+            OmnibarMode::Filter,
+            OmnibarMode::Command,
+            OmnibarMode::Search,
+            OmnibarMode::Mark,
+            OmnibarMode::Tabs,
+            OmnibarMode::Edit,
+        ];
+        for to in targets {
+            let (mut state, _ab, calls) = state_for_mode_table();
+            OmnibarController::activate_edit(&mut state, HWND::default());
+            calls.lock().unwrap().clear();
+
+            activate_into(&mut state, to);
+
+            assert_eq!(state.ui.ui_components.omnibar_mode, to, "Edit → {to:?}");
+            assert!(
+                !received(&calls, "set_focus"),
+                "Edit → {to:?}: 一覧へフォーカスを往復させてはいけない: {:?}",
+                calls.lock().unwrap()
             );
         }
     }
