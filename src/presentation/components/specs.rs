@@ -737,6 +737,10 @@ pub trait AddressBarOperation {
         self.add_history(nav);
     }
     fn select_all(&self);
+    /// 選択を解いてキャレットを末尾へ置く（#1356）。プリセットのトークンを入力欄へ足した後、
+    /// フォーカスを戻すと COMBOBOX が全選択にするため、続けて打った 1 文字で足した分ごと
+    /// 消えないよう末尾へ寄せる。デフォルトは何もしない（テストモック等の後方互換）。
+    fn set_caret_to_end(&self) {}
     fn apply_font(&self, font: HFONT);
     fn set_item_height(&self, index: i32, height: i32);
     /// 直前のパスセグメントを削除する。Omnibar のパス編集モードで押された Ctrl+Backspace を

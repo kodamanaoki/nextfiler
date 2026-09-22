@@ -2226,6 +2226,17 @@ round_trip_table! {
             ),
             "search://file:///C:/work?q=%E5%A0%B1%E5%91%8A&tag=%E4%BD%9C%E6%A5%AD%E4%B8%AD%2C%E3%81%82%E3%81%A8%E3%81%A7%E8%AA%AD%E3%82%80&tag=%E9%87%8D%E8%A6%81",
         ),
+        // サイズ・更新日時の上限・属性（#1356）。群ごとに同じキーを繰り返して AND、群の中はカンマで OR。
+        rt(
+            "search_size_before_attr",
+            search_of(
+                VirtualPath::Physical(PathBuf::from(r"C:\Users\foo")),
+                super::SearchQuery::parse_omnibar_text(
+                    "report before:2026-02-01 size:>10MB attr:hidden,system attr:readonly",
+                ),
+            ),
+            "search://file:///C:/Users/foo?q=report&modified_before=2026-02-01&size=%3E10MB&attr=hidden%2Csystem&attr=readonly",
+        ),
         // base 自身がクエリを持つ場合は `base=` へ退避して境界の衝突を避ける（#1026）。
         rt(
             "search_sharepoint_sharing_link_base",

@@ -85,6 +85,13 @@ user-commands-truncated = { $count } more not shown
 open-with-truncated = { $count } more not shown
 # Pattern mark presets (#1487)
 mark-preset-truncated = { $count } more not shown
+# Instant-filter presets (#1356). Row labels; dates are appended as absolute dates at the time of choosing.
+filter-preset-today = Modified today
+filter-preset-this-week = Modified this week (from Monday)
+filter-preset-this-month = Modified this month
+filter-preset-min-1mb = 1 MB or larger
+filter-preset-min-10mb = 10 MB or larger
+filter-preset-min-100mb = 100 MB or larger
 toast-preview-encoding-unavailable = A text encoding can only be picked while text is shown
 toast-preview-load-full-unavailable = There is more to load only while the preview shows text that was cut short
 toast-preview-load-full-limit = This file is too large to show any further in the preview
@@ -199,6 +206,8 @@ menu-view-group-size = Group by Size(&5)
 menu-view-show-hidden = Show Hidden Files(&H)
 # Checked only while suspended. Not saved, so the patterns are back in effect on the next launch (#1457).
 menu-view-suspend-global-hide = Suspend Always-Hidden Patterns(&N)
+# Built-in presets for the instant filter (#1356). Picking one appends its token to the filter box.
+menu-filter-preset = Filter by Preset(&Q)...
 # Column width autofit on the header context menu (#1499)
 menu-view-col-autofit = Size This Column to Fit(&F)
 menu-view-col-autofit-all = Size All Columns to Fit(&A)
@@ -264,7 +273,7 @@ status-folder-size-computing = Folder size calculating... {$size}
 status-disk = Free {$free} / {$total}
 # Drive bar tooltip (#881). $capacity is the already-formatted status-disk text.
 drive-bar-tooltip = {$drive}  —  {$capacity}
-omnibar-filter-placeholder = Filter
+omnibar-filter-placeholder = Filter (e.g. *.jpg size:>1MB)
 omnibar-command-placeholder = Command
 omnibar-search-placeholder = Search
 omnibar-mark-placeholder = Pattern to mark (*.txt, -D and m/…/ work too)
@@ -388,6 +397,7 @@ cmd-view-group-created = Group by Date Created
 cmd-view-group-size = Group by Size
 cmd-view-show-hidden = Toggle Hidden Files
 cmd-view-suspend-global-hide = Suspend always-hidden patterns
+cmd-filter-preset = Filter by preset
 cmd-view-preview = Toggle Preview Pane
 cmd-preview-encoding = Pick Preview Text Encoding
 cmd-preview-load-full = Load the Whole Preview Text

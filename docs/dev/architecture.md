@@ -68,6 +68,7 @@ src/
 │   ├── folder_compare.rs          # 2ペイン間のフォルダー比較判定
 │   ├── folder_sync.rs             # フォルダー同期（再帰走査と差分の転送化）
 │   ├── history_manager.rs         # 履歴（前へ/次へ）管理・永続化
+│   ├── item_condition.rs          # 名前＋メタデータ条件の照合（即時フィルター・タグ自動付与ルール共用）
 │   ├── item_model.rs              # リストビュー用アイテムモデル（ItemModel）
 │   ├── job_manager.rs             # ファイル操作ジョブの管理（JobManager）
 │   ├── job_manager/jobs.rs        # 操作ごとの FileJob 実装
@@ -380,6 +381,7 @@ FS はサポートする能力だけを実装し、`FileSystem` 側のアクセ�
 | `web_open.rs`                  | クラウド上のファイルをデスクトップ Office とブラウザーのどちらで開くかの振り分け（#857 / #858 / #1063） |
 | `unique_name.rs`               | 生成物の一意名解決（`New File (2)` 等の採番、#541 / #774 / #1079）                                                                   |
 | `name_matcher.rs` / `wildcard.rs` | 表示名の照合規則（即時フィルター・パターン一括マークで共用）とワイルドカード → 正規表現の変換 |
+| `item_condition.rs` | 検索トークン文法を「名前部（`NameMatcher`）＋メタデータ部（`SearchMatcher`）」に分けて照合する（即時フィルター #1356・タグ自動付与ルール #1455 で共用。`content:` / `empty:` / `tag:` は落として報告） |
 | `mark_pattern.rs`              | パターンマーク（`G`）の入力書式（#1487）。スイッチ（`-D` / `-F` / `-U` / `-!` / `--`）と `m/…/` の正規表現を解析し、`NameMatcher` と並ぶ照合器を組む |
 | `registered_folder_manager.rs` | 登録フォルダー（ブックマーク）の管理。詳細: [`specs/operations/registered_folders.md`](specs/operations/registered_folders.md) |
 | `pinned_folder_manager.rs`     | 左ペイン「ピン留め」セクションのピン一覧の管理（#657。登録フォルダーとは独立）        |

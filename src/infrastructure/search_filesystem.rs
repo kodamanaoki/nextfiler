@@ -1606,6 +1606,27 @@ mod tests {
         );
     }
 
+    #[test]
+    fn walk_applies_size_and_attr() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path();
+        fs::write(base.join("small.txt"), vec![0u8; 100]).unwrap();
+        let big_hidden = base.join("big_hidden.txt");
+        fs::write(&big_hidden, vec![0u8; 5000]).unwrap();
+        set_hidden(&big_hidden);
+
+        assert_eq!(
+            found_names(&make_filtered_fs(base, "size:>1KB")),
+            vec!["big_hidden.txt"]
+        );
+        assert_eq!(
+            found_names(&make_filtered_fs(base, "attr:hidden")),
+            vec!["big_hidden.txt"]
+        );
+        // 隠しファイルは読み取り専用ではないので、AND で 0 件になる。
+        assert!(found_names(&make_filtered_fs(base, "size:>1KB attr:readonly")).is_empty());
+    }
+
     /// ファイルの更新日時を指定日（ローカル 12:00）に設定する。
     fn set_modified(path: &Path, date: &str) {
         let naive = chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d")

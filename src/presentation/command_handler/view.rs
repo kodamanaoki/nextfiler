@@ -2,7 +2,7 @@ use crate::presentation::components::menu;
 use crate::presentation::dialogs::settings_dialog::SettingsDialog;
 use crate::presentation::panels::PanelHost;
 use crate::presentation::windows::main_window::app_message::{
-    AppMessage, ModalDialogKind, post_app_message,
+    AppMessage, ModalDialogKind, PopupMenuKind, post_app_message,
 };
 use crate::presentation::windows::window_state::popup_host;
 use crate::presentation::windows::window_state::{NavigationController, ViewSettingsController};
@@ -196,6 +196,13 @@ dispatch_commands! {
                 crate::presentation::windows::main_window::app_message::PopupMenuKind::PreviewEncoding,
             ),
         );
+    }
+
+    menu::IDM_FILTER_PRESET => {
+        // 即時フィルターのプリセット（#1356）。候補は組み込みの固定表なので値は運ばず、
+        // 開く側が日付をその場で解決する。**開くのは投函してから**（#1725）——ここは
+        // `&mut WindowState` を握っている最中で、ポップアップのモーダルループはその借用と重なる。
+        post_app_message(window, AppMessage::ShowPopupMenu(PopupMenuKind::FilterPreset));
     }
 
     menu::IDM_PREVIEW_LOAD_FULL => {

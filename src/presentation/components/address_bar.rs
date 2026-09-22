@@ -336,6 +336,24 @@ impl crate::presentation::components::specs::AddressBarOperation for AddressBar 
         }
     }
 
+    fn set_caret_to_end(&self) {
+        use windows::Win32::UI::Controls::EM_SETSEL;
+        let Some(edit) = self.edit_child() else {
+            return;
+        };
+        unsafe {
+            // 開始＝終了＝末尾で「選択なし・キャレットは末尾」。`select_all` と同じく EDIT 子へ
+            // 送る（`CB_SETEDITSEL` は LOWORD/HIWORD が 16bit で `-1` の意味が違う, #1547）。
+            let len = GetWindowTextLengthW(edit) as usize;
+            SendMessageW(
+                edit,
+                EM_SETSEL,
+                Some(WPARAM(len)),
+                Some(LPARAM(len as isize)),
+            );
+        }
+    }
+
     fn apply_font(&self, font: windows::Win32::Graphics::Gdi::HFONT) {
         unsafe {
             SendMessageW(

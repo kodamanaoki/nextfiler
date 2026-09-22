@@ -21,7 +21,7 @@
 
 `CBS_DROPDOWN` により編集フィールドとドロップダウンリストの両方を持ちます（`CBS_DROPDOWNLIST` と異なり直接入力が可能です）。ドロップダウンの中身は普段はパス履歴＋登録フォルダーで、`Command` モードの間だけコマンド候補へ差し替わり、モードを抜けるときに `rebuild_history_items()` で作り直されます。
 
-検索モードの確定は `search://{base}?q={語}` の形になりますが、`type:` / `after:` / `content:` / `empty:` のトークン（#650）も追加のクエリ引数として載ります。`base` は現在フォルダーで、現在地が既に検索結果なら元の `base` を引き継ぎます（`search://` の入れ子回避）。
+検索モードの確定は `search://{base}?q={語}` の形になりますが、`type:` / `after:` / `before:` / `size:` / `attr:` / `content:` / `empty:` / `tag:` のトークン（#650 / #1356 ほか。一覧は [features.md §3](../features.md#3-検索絞り込み)）も追加のクエリ引数として載ります。`base` は現在フォルダーで、現在地が既に検索結果なら元の `base` を引き継ぎます（`search://` の入れ子回避）。
 
 ---
 
@@ -56,6 +56,7 @@ Omnibar 化で後から追加されたメソッドには**トレイト側に既�
 | `set_path(path)` | 編集フィールドのテキストを設定する（`SetWindowTextW`）。現在パスの同期は `StatusUiController::refresh_address_drive_bar` が行い、入力中の上書きは `force` 引数で抑止する（#531） |
 | `get_path()` | 編集フィールドの現在テキストを返す（`GetWindowTextW`）。`Filter` / `Command` / `Search` / `Mark` モードでは**パスではなく照合語**が返る |
 | `select_all()` | 編集フィールド内のテキストを全選択する。EDIT 子へ `EM_SETSEL(0, -1)` を送る（§4.3 と同じ送り先。#1547） |
+| `set_caret_to_end()` | 選択を解いてキャレットを末尾へ置く。EDIT 子へ `EM_SETSEL(len, len)` を送る。即時フィルターのプリセット（#1356）がトークンを足した後に呼び、`activate` の全選択のまま次の 1 打で足した分ごと消えないようにする |
 | `delete_word_backwards()` | 直前のパスセグメントを削除する（Ctrl+Backspace、§4） |
 
 ### 3.2 ドロップダウン項目

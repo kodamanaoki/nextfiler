@@ -509,6 +509,9 @@ pub enum PopupMenuKind {
     TagQuickAssign,
     /// ナビゲーション履歴の一覧（#1389）。
     NavHistory,
+    /// 即時フィルターのプリセット（#1356）。組み込みの固定候補なので値で運ぶものは無い
+    /// （日付は開いた時点で解決する）。
+    FilterPreset,
 }
 
 /// [`AppMessage::ShowModalDialog`] で開けるモーダルダイアログ（#1940）。

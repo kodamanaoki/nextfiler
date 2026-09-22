@@ -1,8 +1,8 @@
-//! `search://` の検索条件と、その照合ロジック（#650 / #800）。
+//! `search://` の検索条件と、その照合ロジック（#650 / #800 / #1356）。
 //!
-//! 条件は「名前の部分一致（term）」「種類（type）」「更新日時（modified_since）」
-//! 「内容の部分一致（content）」「空フォルダーのみ（empty）」の 5 つ。同じ条件を 2 つの
-//! 表記で表す:
+//! 条件は「名前の部分一致（term）」「種類（type）」「更新日時（modified_since / modified_before）」
+//! 「ファイルサイズ（size）」「Win32 属性（attr）」「内容の部分一致（content）」
+//! 「空フォルダーのみ（empty）」の 7 つ。同じ条件を 2 つの表記で表す:
 //!
 //! - URL クエリ: `search://{base}?q=report&type=rs&modified_since=2026-01-01&content=VirtualPath`
 //! - Omnibar のトークン文法: `report type:rs after:2026-01-01 content:VirtualPath`
@@ -30,6 +30,15 @@ const KEY_TYPE: &str = "type";
 const KEY_AFTER: &str = "after";
 /// `after:` の別名。URL クエリのキー名をそのまま打っても通るようにする。
 const KEY_MODIFIED_SINCE: &str = "modified_since";
+/// この日付のローカル 00:00 より前に更新された項目のみ（#1356）。URL クエリのキーは
+/// `modified_before`（`after:` の URL キー `modified_since` と対になる形）。
+const KEY_BEFORE: &str = "before";
+/// `before:` の別名。`after:` ↔ `modified_since:` と同じく URL キー名でも通す。
+const KEY_MODIFIED_BEFORE: &str = "modified_before";
+/// ファイルサイズのキー（#1356）。URL クエリのキー名と同一。
+const KEY_SIZE: &str = "size";
+/// Win32 属性のキー（#1356）。URL クエリのキー名と同一。
+const KEY_ATTR: &str = "attr";
 /// 内容検索のキー（#800）。URL クエリのキー名と同一。
 const KEY_CONTENT: &str = "content";
 /// 空フォルダー検索のキー（#941）。URL クエリのキー名と同一。
@@ -105,6 +114,197 @@ fn extension_lower(item: &FileItem) -> Option<String> {
     item.extension_str().map(|e| e.to_lowercase())
 }
 
+/// `size` フィルター（#1356）。演算子つき（`>` `>=` `<` `<=`）・範囲（`a..b`、両端含む）・
+/// 裸の値（その値ちょうど）のいずれか。値はバイト数で保持する。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SizeFilter {
+    /// 裸の値。その値ちょうどに一致（`size:0` 等）。
+    Exact(u64),
+    /// `>`。指定値より大きい。
+    Greater(u64),
+    /// `>=`。指定値以上。
+    AtLeast(u64),
+    /// `<`。指定値より小さい。
+    Less(u64),
+    /// `<=`。指定値以下。
+    AtMost(u64),
+    /// `a..b`（両端含む）。
+    Between(u64, u64),
+}
+
+/// `size` の値に使える単位。1024 進（`KB` = 1024 バイト）。大文字小文字は区別しない。
+const SIZE_UNIT_KB: u64 = 1024;
+const SIZE_UNIT_MB: u64 = SIZE_UNIT_KB * 1024;
+const SIZE_UNIT_GB: u64 = SIZE_UNIT_MB * 1024;
+const SIZE_UNIT_TB: u64 = SIZE_UNIT_GB * 1024;
+
+impl SizeFilter {
+    /// `size` の値を解釈する。`>10MB` / `>=10MB` / `<1KB` / `<=1KB` / `1MB..100MB`（両端含む）/
+    /// `0`（裸＝その値ちょうど）のいずれか。空白は前後だけでなく演算子と数値の間にも許す
+    /// （`>= 1 gb` も読める）。単位は大文字小文字を区別せず、小数も書ける（`1.5MB`）。
+    /// 単位なしはバイト。範囲は下限 > 上限なら `None`。読めない値はすべて `None`（条件なし）。
+    pub fn parse(value: &str) -> Option<Self> {
+        let v = value.trim();
+        if v.is_empty() {
+            return None;
+        }
+        if let Some(rest) = v.strip_prefix(">=") {
+            return parse_size_bytes(rest).map(Self::AtLeast);
+        }
+        if let Some(rest) = v.strip_prefix("<=") {
+            return parse_size_bytes(rest).map(Self::AtMost);
+        }
+        if let Some(rest) = v.strip_prefix('>') {
+            return parse_size_bytes(rest).map(Self::Greater);
+        }
+        if let Some(rest) = v.strip_prefix('<') {
+            return parse_size_bytes(rest).map(Self::Less);
+        }
+        if let Some((lo, hi)) = v.split_once("..") {
+            let lo = parse_size_bytes(lo)?;
+            let hi = parse_size_bytes(hi)?;
+            return (lo <= hi).then_some(Self::Between(lo, hi));
+        }
+        parse_size_bytes(v).map(Self::Exact)
+    }
+
+    /// URL / Omnibar での表記。[`Self::parse`] で元の値へ戻る。
+    pub fn as_value(&self) -> String {
+        match self {
+            Self::Exact(n) => format_size_token(*n),
+            Self::Greater(n) => format!(">{}", format_size_token(*n)),
+            Self::AtLeast(n) => format!(">={}", format_size_token(*n)),
+            Self::Less(n) => format!("<{}", format_size_token(*n)),
+            Self::AtMost(n) => format!("<={}", format_size_token(*n)),
+            Self::Between(lo, hi) => {
+                format!("{}..{}", format_size_token(*lo), format_size_token(*hi))
+            }
+        }
+    }
+
+    /// バイト数 `size` がこの条件を満たすか。フォルダーかどうかはここでは見ない
+    /// （呼び出し側の [`SearchMatcher::matches`] がフォルダーを弾く）。
+    pub fn matches(&self, size: u64) -> bool {
+        match self {
+            Self::Exact(n) => size == *n,
+            Self::Greater(n) => size > *n,
+            Self::AtLeast(n) => size >= *n,
+            Self::Less(n) => size < *n,
+            Self::AtMost(n) => size <= *n,
+            Self::Between(lo, hi) => size >= *lo && size <= *hi,
+        }
+    }
+}
+
+/// `10MB` / `1.5kb` / `1536`（単位なし＝バイト）を解釈する。負値・空・未知の単位は `None`。
+fn parse_size_bytes(s: &str) -> Option<u64> {
+    let s = s.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let split_at = s.find(|c: char| c.is_ascii_alphabetic()).unwrap_or(s.len());
+    let (num_part, unit_part) = s.split_at(split_at);
+    let num_part = num_part.trim();
+    if num_part.is_empty() {
+        return None;
+    }
+    let value: f64 = num_part.parse().ok()?;
+    if !value.is_finite() || value < 0.0 {
+        return None;
+    }
+    let multiplier = match unit_part.trim().to_ascii_uppercase().as_str() {
+        "" | "B" => 1,
+        "KB" => SIZE_UNIT_KB,
+        "MB" => SIZE_UNIT_MB,
+        "GB" => SIZE_UNIT_GB,
+        "TB" => SIZE_UNIT_TB,
+        _ => return None,
+    };
+    let bytes = value * multiplier as f64;
+    if !bytes.is_finite() || bytes < 0.0 {
+        return None;
+    }
+    Some(bytes.round() as u64)
+}
+
+/// バイト数を「割り切れる最大単位」で書く（`10485760` → `10MB`、`1572864` → `1536KB`）。
+/// どの単位でも割り切れなければ（`0` を含む）バイト数のまま書く。[`parse_size_bytes`] で
+/// 元のバイト数へ戻る。
+fn format_size_token(bytes: u64) -> String {
+    const UNITS: [(u64, &str); 4] = [
+        (SIZE_UNIT_TB, "TB"),
+        (SIZE_UNIT_GB, "GB"),
+        (SIZE_UNIT_MB, "MB"),
+        (SIZE_UNIT_KB, "KB"),
+    ];
+    if bytes == 0 {
+        // `0` はどの単位でも割り切れてしまう（`0TB` になる）ので、バイト数のまま。
+        return bytes.to_string();
+    }
+    UNITS
+        .iter()
+        .find(|(unit, _)| bytes.is_multiple_of(*unit))
+        .map_or_else(
+            || bytes.to_string(),
+            |(unit, suffix)| format!("{}{suffix}", bytes / unit),
+        )
+}
+
+/// `attr` フィルターの値（#1356）。Win32 の `FILE_ATTRIBUTE_*` のうち、利用者が絞り込みたい
+/// 3 つだけを表す（`FileItem::attributes` の生ビットを domain 外へそのまま出さない）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileAttribute {
+    /// `FILE_ATTRIBUTE_HIDDEN`（0x2）。
+    Hidden,
+    /// `FILE_ATTRIBUTE_READONLY`（0x1）。
+    ReadOnly,
+    /// `FILE_ATTRIBUTE_SYSTEM`（0x4）。
+    System,
+}
+
+impl FileAttribute {
+    /// `hidden` / `readonly` / `system`（大文字小文字を区別しない）を解釈する。それ以外は `None`。
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "hidden" => Some(Self::Hidden),
+            "readonly" => Some(Self::ReadOnly),
+            "system" => Some(Self::System),
+            _ => None,
+        }
+    }
+
+    /// URL / Omnibar での表記。[`Self::parse`] で元の値へ戻る。
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Hidden => "hidden",
+            Self::ReadOnly => "readonly",
+            Self::System => "system",
+        }
+    }
+
+    /// 対応する `FILE_ATTRIBUTE_*` のビット値。`windows` クレートには依存せず、
+    /// [`FileItem::is_hidden`](crate::domain::file_system::FileItem::is_hidden) と同じく
+    /// 定数を直書きする（domain は `windows` クレートに触れない）。
+    pub fn bit(&self) -> u32 {
+        match self {
+            Self::Hidden => 0x0000_0002,
+            Self::ReadOnly => 0x0000_0001,
+            Self::System => 0x0000_0004,
+        }
+    }
+}
+
+/// `attr:` の値（`hidden,system`）を OR の群へ解釈する（#1356）。[`parse_tag_group`] と同じ形
+/// ——前後の空白を落とし、未知の値は捨て、1 つも残らなければ `None`（条件なし扱い）。
+/// URL クエリ側（`parser`）と共用する。
+pub fn parse_attr_group(value: &str) -> Option<Vec<FileAttribute>> {
+    let attrs: Vec<FileAttribute> = value
+        .split(TAG_OR_SEPARATOR)
+        .filter_map(FileAttribute::parse)
+        .collect();
+    (!attrs.is_empty()).then_some(attrs)
+}
+
 /// 検索条件（`search://` URL のクエリ部）。
 /// 全条件が未指定（[`Self::is_empty`]）なら「何にも一致しない」を意味する。
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -115,6 +315,21 @@ pub struct SearchQuery {
     pub file_type: Option<TypeFilter>,
     /// この日付（ローカルタイムの 00:00）以降に更新された項目のみ。`None` なら日時で絞らない。
     pub modified_since: Option<NaiveDate>,
+    /// この日付（ローカルタイムの 00:00）**より前**に更新された項目のみ（#1356）。`None` なら
+    /// 日時で絞らない。[`modified_since`](Self::modified_since) と組み合わせると範囲になる。
+    pub modified_before: Option<NaiveDate>,
+    /// ファイルサイズ（#1356）。`None` ならサイズで絞らない。フォルダーは常に不一致
+    /// （`size` はフォルダーの容量ではない）。
+    pub size: Option<SizeFilter>,
+    /// Win32 属性の絞り込み（#1356）。外側が **AND**、内側が **OR**（`tag:` と同じ
+    /// 規約）。空なら絞らない。
+    ///
+    /// 属性を持たない FS（クラウド・書庫・SFTP/FTP は `attributes == 0`）ではどの値でも
+    /// 不一致＝**その起点の検索は 0 件になる**。ごみ箱の `content:` のように起点側で断る
+    /// 経路（`SearchUnsupported`）へは載せていない——属性を供給するかを FS が宣言する手段が
+    /// 無く、クラウドはサーバー検索と再帰走査のどちらへ倒れても結果は同じ 0 件で、断っても
+    /// 走査を省けるだけだからである。制約は利用者向け文書（features.md §3）に書く。
+    pub attributes: Vec<Vec<FileAttribute>>,
     /// ファイル内容の部分一致（大文字小文字を区別しない literal）。空なら内容で絞らない（#800）。
     /// 照合には中身の読み取りが必要なため、判定は infrastructure 層が担う。
     pub content: String,
@@ -145,6 +360,9 @@ impl SearchQuery {
         self.term.is_empty()
             && self.file_type.is_none()
             && self.modified_since.is_none()
+            && self.modified_before.is_none()
+            && self.size.is_none()
+            && self.attributes.is_empty()
             && self.content.is_empty()
             && !self.empty_folders
             && self.tags.is_empty()
@@ -178,6 +396,7 @@ impl SearchQuery {
             query: self,
             term_lower: self.term.to_lowercase(),
             modified_since: self.modified_since.and_then(local_start_of_day),
+            modified_before: self.modified_before.and_then(local_start_of_day),
             content_lower: self.content.to_lowercase(),
         }
     }
@@ -200,6 +419,21 @@ impl SearchQuery {
                     }
                     KEY_AFTER | KEY_MODIFIED_SINCE => {
                         query.modified_since = parse_date(value);
+                        continue;
+                    }
+                    KEY_BEFORE | KEY_MODIFIED_BEFORE => {
+                        query.modified_before = parse_date(value);
+                        continue;
+                    }
+                    KEY_SIZE => {
+                        query.size = SizeFilter::parse(value);
+                        continue;
+                    }
+                    KEY_ATTR => {
+                        // 空の値や未知の値だけの群は条件なし扱い（`tag:` と同じ規約）。
+                        if let Some(group) = parse_attr_group(value) {
+                            query.attributes.push(group);
+                        }
                         continue;
                     }
                     KEY_CONTENT => {
@@ -241,6 +475,22 @@ impl SearchQuery {
         if let Some(d) = self.modified_since {
             parts.push(format!("{KEY_AFTER}:{}", format_date(d)));
         }
+        if let Some(d) = self.modified_before {
+            parts.push(format!("{KEY_BEFORE}:{}", format_date(d)));
+        }
+        if let Some(size) = &self.size {
+            parts.push(format!("{KEY_SIZE}:{}", size.as_value()));
+        }
+        for group in &self.attributes {
+            parts.push(format!(
+                "{KEY_ATTR}:{}",
+                group
+                    .iter()
+                    .map(FileAttribute::as_str)
+                    .collect::<Vec<_>>()
+                    .join(&TAG_OR_SEPARATOR.to_string())
+            ));
+        }
         if !self.content.is_empty() {
             parts.push(format!("{KEY_CONTENT}:{}", self.content));
         }
@@ -276,19 +526,23 @@ pub struct SearchMatcher<'a> {
     query: &'a SearchQuery,
     term_lower: String,
     modified_since: Option<SystemTime>,
+    /// [`SearchQuery::modified_before`] を絶対時刻へ解決したもの（#1356）。
+    modified_before: Option<SystemTime>,
     /// 小文字化済みの内容検索語（空なら内容条件なし）。
     content_lower: String,
 }
 
 impl SearchMatcher<'_> {
-    /// 項目が**メタデータ条件**（名前・種類・更新日時）を満たすか。
+    /// 項目が**メタデータ条件**（名前・種類・更新日時・サイズ・属性）を満たすか。
     ///
     /// 内容条件（content）はここでは判定しない。中身の読み取り（I/O）が必要で、
     /// この照合器は基底 FS を持たないため、内容照合は [`Self::content_needle`] が返す
     /// 検索語を使って infrastructure 層が別途行う。
     pub fn matches(&self, item: &FileItem) -> bool {
-        // term が空なら contains("") が常に true になるため、分岐せずそのまま通る。
-        if !item.name.to_lowercase().contains(&self.term_lower) {
+        // term が空なら名前を見ない。`contains("")` は常に真だが、小文字化の割り当てが
+        // 項目ごとに走る——即時フィルター（`ItemCondition` は term を空にした条件でこれを
+        // 組む）は打鍵ごとに全件を通すので、ここで省く（#1356）。
+        if !self.term_lower.is_empty() && !item.name.to_lowercase().contains(&self.term_lower) {
             return false;
         }
         if let Some(filter) = &self.query.file_type
@@ -299,6 +553,28 @@ impl SearchMatcher<'_> {
         if let Some(since) = self.modified_since {
             // 更新日時が取れない項目は条件を満たすと確認できないため除外する。
             if item.last_modified.is_none_or(|m| m < since) {
+                return false;
+            }
+        }
+        if let Some(before) = self.modified_before {
+            // `after:` と同じ倒し方: 更新日時が取れない項目は満たすと確認できないため除外。
+            if item.last_modified.is_none_or(|m| m >= before) {
+                return false;
+            }
+        }
+        if let Some(size) = &self.query.size {
+            // `size` はフォルダーの容量ではないため、フォルダーは常に不一致。
+            if item.is_dir() || !size.matches(item.size) {
+                return false;
+            }
+        }
+        if !self.query.attributes.is_empty() {
+            // 外側 AND・内側 OR（`tag:` と同じ規約）。属性を持たない FS は 0 なので常に不一致。
+            let ok = self.query.attributes.iter().all(|group| {
+                let mask = group.iter().fold(0u32, |acc, a| acc | a.bit());
+                item.attributes & mask != 0
+            });
+            if !ok {
                 return false;
             }
         }
@@ -389,6 +665,16 @@ mod tests {
 
     fn modified(mut item: FileItem, at: SystemTime) -> FileItem {
         item.last_modified = Some(at);
+        item
+    }
+
+    fn sized(mut item: FileItem, size: u64) -> FileItem {
+        item.size = size;
+        item
+    }
+
+    fn with_attrs(mut item: FileItem, bits: u32) -> FileItem {
+        item.attributes = bits;
         item
     }
 
@@ -498,6 +784,60 @@ mod tests {
         assert!(!TypeFilter::parse("pdf").unwrap().matches(&misleading));
     }
 
+    // ===== サイズフィルター（size, #1356） =====
+
+    #[test]
+    fn size_parses_operators_units_and_ranges() {
+        assert_eq!(
+            SizeFilter::parse(">10MB"),
+            Some(SizeFilter::Greater(10 * 1024 * 1024))
+        );
+        assert_eq!(SizeFilter::parse("<=1.5kb"), Some(SizeFilter::AtMost(1536)));
+        assert_eq!(
+            SizeFilter::parse("1MB..100MB"),
+            Some(SizeFilter::Between(1024 * 1024, 100 * 1024 * 1024))
+        );
+        assert_eq!(SizeFilter::parse("0"), Some(SizeFilter::Exact(0)));
+        // 演算子と数値・単位の間、前後の空白は許す。大文字小文字も区別しない。
+        assert_eq!(
+            SizeFilter::parse("  >= 1 gb  "),
+            Some(SizeFilter::AtLeast(1024 * 1024 * 1024))
+        );
+    }
+
+    #[test]
+    fn size_rejects_garbage_and_inverted_ranges() {
+        for s in ["abc", ">", "10MB..1MB", "-1"] {
+            assert_eq!(SizeFilter::parse(s), None, "should reject {s:?}");
+        }
+    }
+
+    #[test]
+    fn size_value_round_trips_through_as_value() {
+        for f in [
+            SizeFilter::Exact(0),
+            SizeFilter::Exact(1536),
+            SizeFilter::Greater(10 * 1024 * 1024),
+            SizeFilter::AtMost(1536),
+            SizeFilter::AtLeast(1024 * 1024 * 1024),
+            SizeFilter::Between(1024 * 1024, 100 * 1024 * 1024),
+        ] {
+            assert_eq!(SizeFilter::parse(&f.as_value()), Some(f), "{f:?}");
+        }
+        assert_eq!(SizeFilter::Greater(1572864).as_value(), ">1536KB");
+    }
+
+    #[test]
+    fn size_never_matches_directories() {
+        let q = SearchQuery {
+            size: Some(SizeFilter::Exact(0)),
+            ..Default::default()
+        };
+        let m = q.matcher();
+        assert!(!m.matches(&sized(dir("empty_dir"), 0)));
+        assert!(m.matches(&sized(file("empty.txt"), 0)));
+    }
+
     // ===== 照合 =====
 
     #[test]
@@ -557,6 +897,74 @@ mod tests {
             ..Default::default()
         };
         assert!(!q.matcher().matches(&file("unknown.txt")));
+    }
+
+    // ===== 更新日時 before（#1356） =====
+
+    #[test]
+    fn before_excludes_that_day_and_unknown_mtime() {
+        let before = date("2026-01-02");
+        let day_start = local_start_of_day(before).expect("local midnight");
+        let q = SearchQuery {
+            modified_before: Some(before),
+            ..Default::default()
+        };
+        let m = q.matcher();
+        // その日の前日 23:59 は含む（より前）。
+        assert!(m.matches(&modified(
+            file("a.txt"),
+            day_start - Duration::from_secs(60)
+        )));
+        // その日 00:00 ちょうどは含まない（境界日は除く）。
+        assert!(!m.matches(&modified(file("b.txt"), day_start)));
+        // 更新日時が取れない項目は条件を満たすと確認できないため除外する。
+        assert!(!m.matches(&file("unknown.txt")));
+    }
+
+    #[test]
+    fn after_and_before_form_a_range() {
+        let q = SearchQuery {
+            modified_since: Some(date("2026-01-01")),
+            modified_before: Some(date("2026-02-01")),
+            ..Default::default()
+        };
+        let m = q.matcher();
+        let jan_15 = local_start_of_day(date("2026-01-15")).expect("local midnight");
+        assert!(m.matches(&modified(file("in_range.txt"), jan_15)));
+        let before_range = local_start_of_day(date("2025-12-31")).expect("local midnight");
+        assert!(!m.matches(&modified(file("too_old.txt"), before_range)));
+        let after_range = local_start_of_day(date("2026-02-01")).expect("local midnight");
+        assert!(!m.matches(&modified(file("too_new.txt"), after_range)));
+    }
+
+    // ===== 属性フィルター（attr, #1356） =====
+
+    #[test]
+    fn attr_groups_are_or_inside_and_between() {
+        // `attr:hidden,system attr:readonly`
+        let q = SearchQuery {
+            attributes: vec![
+                vec![FileAttribute::Hidden, FileAttribute::System],
+                vec![FileAttribute::ReadOnly],
+            ],
+            ..Default::default()
+        };
+        let m = q.matcher();
+        const HIDDEN: u32 = 0x2;
+        const READONLY: u32 = 0x1;
+        assert!(m.matches(&with_attrs(file("a.txt"), HIDDEN | READONLY)));
+        assert!(!m.matches(&with_attrs(file("b.txt"), HIDDEN)));
+        assert!(!m.matches(&with_attrs(file("c.txt"), READONLY)));
+        assert!(!m.matches(&with_attrs(file("d.txt"), 0)));
+    }
+
+    #[test]
+    fn attr_ignores_unknown_values_and_empty_groups() {
+        assert_eq!(parse_attr_group("foo"), None);
+        assert_eq!(
+            parse_attr_group("foo,hidden"),
+            Some(vec![FileAttribute::Hidden])
+        );
     }
 
     // ===== Omnibar トークン文法 =====
@@ -730,6 +1138,17 @@ mod tests {
         }
     }
 
+    #[test]
+    fn omnibar_text_round_trips_size_before_attr() {
+        let text = "report type:pdf after:2026-01-01 before:2026-02-01 size:>10MB attr:hidden,system attr:readonly";
+        let q = SearchQuery::parse_omnibar_text(text);
+        let back = q.to_omnibar_text();
+        assert_eq!(back, text, "round-trip failed for {text:?}");
+        // `size:>10MB` の表記のまま戻ること（割り切れる最大単位に丸めて別表記にならない）。
+        assert!(back.contains("size:>10MB"), "{back:?}");
+        assert_eq!(SearchQuery::parse_omnibar_text(&back), q);
+    }
+
     // ===== タグ絞り込み（#1319） =====
 
     /// カンマ区切りは **OR**、トークンを重ねると **AND**（GitHub の `label:` と同じ規約）。
@@ -806,6 +1225,31 @@ mod tests {
         assert!(
             !SearchQuery {
                 empty_folders: true,
+                ..Default::default()
+            }
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn is_empty_sees_the_new_conditions() {
+        assert!(
+            !SearchQuery {
+                modified_before: Some(date("2026-01-01")),
+                ..Default::default()
+            }
+            .is_empty()
+        );
+        assert!(
+            !SearchQuery {
+                size: Some(SizeFilter::Exact(0)),
+                ..Default::default()
+            }
+            .is_empty()
+        );
+        assert!(
+            !SearchQuery {
+                attributes: vec![vec![FileAttribute::Hidden]],
                 ..Default::default()
             }
             .is_empty()

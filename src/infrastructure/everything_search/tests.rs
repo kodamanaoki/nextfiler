@@ -75,6 +75,19 @@ fn supports_query_declines_what_the_index_cannot_express() {
     assert!(supports_query(&q("type:tar.gz")));
 }
 
+/// `size:` / `before:` / `attr:` は索引へ送らない（後段の `ItemFilter` へ委ねる, #1356）。
+/// クエリ自体は引き受け、写像した検索文字列にこれらの条件が現れないことだけを見る。
+#[test]
+fn size_before_attr_are_left_to_the_post_filter() {
+    let query = q("report size:>10MB before:2026-01-01 attr:hidden");
+    assert!(supports_query(&query));
+    let search = build_search(Path::new(r"C:\b"), &query);
+    assert!(!search.contains("size"), "{search:?}");
+    assert!(!search.contains("before"), "{search:?}");
+    assert!(!search.contains("attr"), "{search:?}");
+    assert!(!search.contains("dm:<"), "{search:?}");
+}
+
 // ─── 被覆（Everything.ini の索引範囲と除外設定）─────────────────────────
 
 use super::coverage::{IndexSettings, config_override, settings_file_for};

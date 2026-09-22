@@ -172,6 +172,10 @@ define_menu_ids! {
     IDM_VIEW_SHOW_HIDDEN;
     /// 常時非表示パターン（#1457）の一時解除。セッション限りで保存しない。
     IDM_VIEW_SUSPEND_GLOBAL_HIDE;
+    /// 即時フィルターのプリセット（#1356）を選ぶポップアップを開く。「今日」「今週」
+    /// 「1 MB 以上」などの組み込み条件をトークンとして入力欄へ足す。既定キーは持たない
+    /// （メニューとコマンドパレットから起動する）。
+    IDM_FILTER_PRESET;
     /// 列ヘッダー右クリックの「表示する列」メニュー項目（#836）。詳細表示の各列の表示/非表示を
     /// トグルし、フォルダー単位で `ViewProperties.visible_columns`（#478 経路）へ永続化する。
     /// Name 列は必須のため無効項目（チェック済・トグル不可）として表示する。掲載するだけで
@@ -909,6 +913,24 @@ pub fn mark_preset_cmd_index(id: usize) -> Option<usize> {
 /// 帯に載せられるプリセットの最大件数（#1487）。
 pub const MARK_PRESET_CMD_CAPACITY: usize = MARK_PRESET_CMD_LAST - MARK_PRESET_CMD_FIRST + 1;
 
+/// 即時フィルターのプリセット選択帯の先頭（#1356）。
+///
+/// 候補は組み込みの固定表（`filter_preset_menu::FilterPreset`）で件数も並びも変わらないが、
+/// 選ぶのは「コマンド」ではなく「入力欄へ足すトークン」なので `IDM_*`（コマンド id）には
+/// しない——`WM_COMMAND` へ流さず、ポップアップを閉じた直後にその場で解決する
+/// （[`MARK_PRESET_CMD_FIRST`] と同じ扱い）。
+pub const FILTER_PRESET_CMD_FIRST: usize = 0x7200;
+/// 即時フィルターのプリセット選択帯の末尾（16 枠）。固定表は 7 件で、余りは将来の
+/// 利用者定義プリセット（#1451）が同じポップアップの下段に載るための余白。
+pub const FILTER_PRESET_CMD_LAST: usize = FILTER_PRESET_CMD_FIRST + 0x0F;
+
+/// コマンド id が即時フィルターのプリセット帯に属するなら、その index を返す（#1356）。
+pub fn filter_preset_cmd_index(id: usize) -> Option<usize> {
+    (FILTER_PRESET_CMD_FIRST..=FILTER_PRESET_CMD_LAST)
+        .contains(&id)
+        .then(|| id - FILTER_PRESET_CMD_FIRST)
+}
+
 /// メニューバー 1 項目のレイアウト要素。ラベルはコマンド id からレジストリ
 /// （[`command_registry`](crate::presentation::command_registry)）の `menu_key` を引く。
 pub enum MenuNode {
@@ -1076,6 +1098,9 @@ const MENUBAR: &[MenuSection] = &[
             MenuNode::Separator,
             MenuNode::Item(IDM_VIEW_SHOW_HIDDEN),
             MenuNode::Item(IDM_VIEW_SUSPEND_GLOBAL_HIDE),
+            // 即時フィルターのプリセット（#1356）。隠しファイル・常時非表示と同じ「どの行を
+            // 見せるか」の帯に置く。候補は組み込みの固定表で、選ぶとトークンが入力欄へ足される。
+            MenuNode::Item(IDM_FILTER_PRESET),
             MenuNode::Item(IDM_VIEW_PREVIEW),
             // 文字コードの指定（#1361）。候補は `MenuNode` にサブメニューが無いので平置きせず、
             // 選ぶと開くポップアップへ載せる（#867 と同じ扱い）。候補 8 件を表示メニューへ
@@ -1323,6 +1348,11 @@ mod tests {
                 "パターンマークのプリセット帯",
                 MARK_PRESET_CMD_FIRST,
                 MARK_PRESET_CMD_LAST,
+            ),
+            (
+                "即時フィルターのプリセット帯",
+                FILTER_PRESET_CMD_FIRST,
+                FILTER_PRESET_CMD_LAST,
             ),
         ];
 
