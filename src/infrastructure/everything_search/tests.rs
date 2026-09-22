@@ -78,6 +78,8 @@ fn supports_query_declines_what_the_index_cannot_express() {
     assert!(supports_query(&q("type:rs")));
     // `ext:` の値は引用で守れない。`;` は複数拡張子の区切りに、その他は演算子に読まれる。
     assert!(!supports_query(&q("type:foo;bar")));
+    // 正規表現の語は方言が別で走査の `regex` クレートと答えが揃わない（#1444）。
+    assert!(!supports_query(&q("m/^report/")));
     assert!(!supports_query(&q("type:a|b")));
     assert!(!supports_query(&q("type:a:b")));
     assert!(!supports_query(&q("type:a*")));

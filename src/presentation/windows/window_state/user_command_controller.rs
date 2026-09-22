@@ -391,7 +391,7 @@ impl UserCommandController {
         let Some(matcher) = NameMatcher::parse(patterns) else {
             return true;
         };
-        target_name.is_some_and(|name| matcher.matches(&name.to_lowercase()))
+        target_name.is_some_and(|name| matcher.matches(name, &name.to_lowercase()))
     }
 
     /// 絞り込みの対象になるアクティブペインのカーソル行の表示名（#1358）。

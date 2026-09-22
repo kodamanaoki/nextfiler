@@ -92,7 +92,7 @@ impl LaunchRules {
         let name_lower = file_name.to_lowercase();
         self.rules
             .iter()
-            .find(|(matcher, _)| matcher.matches(&name_lower))
+            .find(|(matcher, _)| matcher.matches(file_name, &name_lower))
             .map(|(_, commands)| commands.as_slice())
     }
 }

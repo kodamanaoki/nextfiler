@@ -4,8 +4,9 @@
 //! # 名前は [`NameMatcher`] に委ねる
 //!
 //! 名前条件は検索トークン文法の `term` に載るが、照合は即時フィルター（#642 / #859）・
-//! パターン一括マーク（#860）と同じ [`NameMatcher`] に委ねる。`*` / `?` を含めばワイルドカード
-//! マスクの全体一致、含まなければ部分一致で、`;` 区切りは OR——**読み方をここで再実装しない**。
+//! パターン一括マーク（#860）と同じ [`NameMatcher`] に委ねる。`m/…/` の形なら正規表現
+//! （#1444）、`*` / `?` を含めばワイルドカードマスクの全体一致、含まなければ部分一致で、
+//! `;` 区切りは OR——**読み方をここで再実装しない**。
 //!
 //! 独自に判定を書くと、同じ `[2024]報告` がフィルターでは部分一致、ルールでは文字集合と
 //! 読まれる、という食い違いが生まれる（`NameMatcher` がモード切替の目印を `*` / `?` に
@@ -120,7 +121,7 @@ impl ItemConditionMatcher<'_> {
     /// （呼び出し側が 1 回だけ畳んで渡す）。
     pub fn matches(&self, item: &FileItem, name_lower: &str) -> bool {
         if let Some(name) = self.name
-            && !name.matches(name_lower)
+            && !name.matches(&item.name, name_lower)
         {
             return false;
         }
@@ -215,5 +216,20 @@ mod tests {
     fn empty_text_is_empty() {
         assert!(ItemCondition::parse("").condition.is_empty());
         assert!(ItemCondition::parse("content:x").condition.is_empty());
+    }
+
+    #[test]
+    fn a_regex_name_condition_sees_the_original_case() {
+        // `matches` が `name_lower` だけを渡していたら、`(?-i)` と `[A-Z]` の区別が死んで
+        // このテストが落ちる（#1444）。
+        let parsed = ItemCondition::parse("m/(?-i)^R/");
+        assert!(matches(
+            &parsed.condition,
+            &item("Report.txt", FileType::File, 0)
+        ));
+        assert!(!matches(
+            &parsed.condition,
+            &item("report.txt", FileType::File, 0)
+        ));
     }
 }

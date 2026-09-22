@@ -102,8 +102,8 @@ mod tests {
     fn patterns_compile_to_a_whole_name_matcher() {
         let state = GlobalHideState::new(&config_with(vec!["desktop.ini"]));
         let matcher = state.effective().expect("パターンありなら Some");
-        assert!(matcher.matches("desktop.ini"));
-        assert!(!matcher.matches("xdesktop.ini.bak"));
+        assert!(matcher.matches("desktop.ini", "desktop.ini"));
+        assert!(!matcher.matches("xdesktop.ini.bak", "xdesktop.ini.bak"));
     }
 
     /// 一時解除中は照合器が無いのと同じ扱いになり、もう一度トグルすれば戻る。
@@ -123,7 +123,12 @@ mod tests {
         let mut state = GlobalHideState::new(&config_with(vec!["desktop.ini"]));
         assert!(!state.apply_config(&config_with(vec!["desktop.ini"])));
         assert!(state.apply_config(&config_with(vec!["Thumbs.db"])));
-        assert!(state.effective().expect("Some").matches("thumbs.db"));
+        assert!(
+            state
+                .effective()
+                .expect("Some")
+                .matches("thumbs.db", "thumbs.db")
+        );
         assert!(state.apply_config(&config_with(vec![])));
         assert!(state.effective().is_none());
     }
@@ -133,12 +138,12 @@ mod tests {
     fn a_semicolon_inside_an_element_is_not_a_separator() {
         let state = GlobalHideState::new(&config_with(vec!["a;b"]));
         let matcher = state.effective().expect("パターンありなら Some");
-        assert!(matcher.matches("a;b"));
+        assert!(matcher.matches("a;b", "a;b"));
         assert!(
-            !matcher.matches("a"),
+            !matcher.matches("a", "a"),
             "`a;b` を `a` と `b` に分けてはいけない"
         );
-        assert!(!matcher.matches("b"));
+        assert!(!matcher.matches("b", "b"));
     }
 
     /// パターン無しは最初から照合器が無い。
