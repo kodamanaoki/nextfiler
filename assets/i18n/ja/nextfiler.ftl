@@ -272,7 +272,7 @@ status-folder-size-computing = フォルダーサイズ 計算中... {$size}
 status-disk = 空き {$free} / 全体 {$total}
 # ドライブバーのツールチップ（#881）。$capacity は整形済みの status-disk 文字列。
 drive-bar-tooltip = {$drive}  —  {$capacity}
-omnibar-filter-placeholder = フィルター (例: *.jpg size:>1MB)
+omnibar-filter-placeholder = フィルター (例: *.jpg size:>1MB m/…/)
 omnibar-command-placeholder = コマンド
 omnibar-search-placeholder = 検索
 omnibar-mark-placeholder = マークするパターン (*.txt、-D や m/…/ も可)
@@ -284,8 +284,11 @@ omnibar-tabs-closed = 閉じたタブ
 # パターンマークの書式エラー（#1487）
 toast-mark-pattern-missing = マークするパターンが指定されていません
 toast-mark-preset-none = プリセットが登録されていません
-toast-mark-pattern-unterminated-regex = 正規表現を m/…/ で閉じてください
-toast-mark-pattern-invalid-regex = 正規表現の誤り: {$reason}
+# 名前のパターン（m/…/）の書式エラー（#1444）。読み方が 1 つなので、マークの確定（G）と
+# 検索の確定（S）が同じ打ち間違いに同じことを言う。
+toast-name-pattern-unterminated-regex = 正規表現を m/…/ で閉じてください
+toast-name-pattern-empty-regex = 正規表現が空です
+toast-name-pattern-invalid-regex = 正規表現の誤り: {$reason}
 # パンくずのシェブロンから開くフライアウト（#825）。無効項目として並べる 2 つで、
 # 「開いたのに何も無い」「上限で切った」を黙らせないためにある。
 breadcrumb-flyout-empty = サブフォルダーはありません
@@ -710,7 +713,7 @@ dialog-tag-rules-label-tag = 付けるタグ
 dialog-tag-rules-label-condition = 条件（例: *.bak type:txt）
 dialog-tag-rules-label-under = 場所（この配下だけ）
 dialog-tag-rules-check-enabled = このルールを有効にする
-dialog-tag-rules-hint = 名前は * ? があれば全体一致、なければ部分一致（; で複数）。content: / empty: / tag: は不可。
+dialog-tag-rules-hint = 名前は m/…/ で正規表現、* ? があれば全体一致、なければ部分一致（; で複数）。content: / empty: / tag: は不可。
 dialog-tag-rules-btn-add = 追加
 dialog-tag-rules-btn-update = 更新
 dialog-tag-rules-btn-delete = 削除
@@ -1422,7 +1425,7 @@ launch-rule-edit-browse-title = 振り分け先のアプリを選択
 launch-rule-edit-error-required = 対象のファイル名と起動するアプリは必須です
 launch-rule-edit-hint-example = 例: *.log;*.txt
 launch-rule-edit-hint-mask = ワイルドカード * と ? を含む書き方はファイル名全体に対するマスクで、セミコロンで区切って複数書けます。
-launch-rule-edit-hint-substring = 含まない書き方は名前の一部として照合します（区切りは効きません。即時フィルターと同じ書き方です）。
+launch-rule-edit-hint-substring = 含まない書き方は名前の一部として照合します（区切りは効きません。即時フィルターと同じ書き方です）。m/…/ は正規表現です。
 launch-rule-edit-hint-multiple = 起動するアプリは 1 行に 1 つ書きます。2 つ以上書くと、開くときにどれで開くかを選ぶメニューが出ます。
 user-command-edit-title-add = ユーザーコマンドの追加
 user-command-edit-title-edit = ユーザーコマンドの編集
@@ -1551,7 +1554,7 @@ dialog-settings-category-search = 検索
 settings-search-everything-check = ローカルフォルダーの検索に Everything を使う
 settings-search-everything-status-running = 状態: Everything { $version } が起動しています
 settings-search-everything-status-missing = 状態: Everything は起動していません。検索は従来どおりフォルダーを走査します。
-settings-search-everything-description = voidtools Everything が起動していれば、ローカルフォルダー配下の検索はフォルダーを走査せず Everything の索引から答えます（大きなドライブほど速くなります）。結果は同じです。Everything が索引しない場所（ネットワークドライブ・除外フォルダー）や索引で表せない条件（content: / empty:folders / `;` や `[` を含むワイルドカード）は自動的に走査へ切り替わります。
+settings-search-everything-description = voidtools Everything が起動していれば、ローカルフォルダー配下の検索はフォルダーを走査せず Everything の索引から答えます（大きなドライブほど速くなります）。結果は同じです。Everything が索引しない場所（ネットワークドライブ・除外フォルダー）や索引で表せない条件（content: / empty:folders / `;` や `[` を含むワイルドカード / m/…/ の正規表現）は自動的に走査へ切り替わります。
 settings-theme-label = テーマ
 settings-theme-system = システム
 settings-theme-light = ライト

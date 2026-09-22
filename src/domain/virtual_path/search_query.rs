@@ -396,6 +396,11 @@ impl SearchQuery {
     /// 0 件、語の区切りに読めば無関係な項目が返る）、`;` の OR は 1 語に畳めない。名前条件は
     /// 再帰走査の後段（[`SearchMatcher::matches`]）で正確に効くので、`type:` だけの検索と
     /// 同じ走査経路へ倒す。内容語があればそちらを送り、名前は後段で絞る（従来どおり）。
+    ///
+    /// 正規表現の語（[`name_matcher::is_regex`]、`m/…/`）も同じ理由で送らない（#1444）。
+    /// 各サービスの自由文検索に正規表現の語義は無く（`m/^img/` はそのままリテラルとして
+    /// 0 件になる）、Everything の索引も別方言。名前条件は再帰走査の後段
+    /// （`SearchMatcher::matches`）で正確に効くので、マスクと同じ走査経路へ倒す。
     pub fn server_search_needle(&self) -> Option<&str> {
         if !self.content.is_empty() {
             return Some(&self.content);
@@ -404,7 +409,8 @@ impl SearchQuery {
         // 先頭空白つきの候補が作られ、後段は候補を削ることしかできないので `report.txt` を
         // 回収できない（PR#2222 レビュー）。空白だけの語は名前条件でない（`is_empty` と同じ判定）。
         let term = self.term.trim();
-        (!term.is_empty() && !name_matcher::is_mask(term)).then_some(term)
+        (!term.is_empty() && !name_matcher::is_mask(term) && !name_matcher::is_regex(term))
+            .then_some(term)
     }
 
     /// 1 回の走査で使い回す照合器を作る。検索語の照合器の構築（小文字化・マスクの正規表現
@@ -562,10 +568,11 @@ impl SearchMatcher<'_> {
         // 名前条件が無ければ名前を見ない。小文字化の割り当てが項目ごとに走るので、
         // 即時フィルター（`ItemCondition` は term を空にした条件でこれを組む）が打鍵ごとに
         // 全件を通すときにここで省く（#1356）。
-        if let Some(name) = &self.name
-            && !name.matches(&item.name.to_lowercase())
-        {
-            return false;
+        if let Some(name) = &self.name {
+            let lower = item.name.to_lowercase();
+            if !name.matches(&item.name, &lower) {
+                return false;
+            }
         }
         if let Some(filter) = &self.query.file_type
             && !filter.matches(item)
@@ -954,6 +961,13 @@ mod tests {
             Some("budget")
         );
         assert_eq!(SearchQuery::default().server_search_needle(), None);
+    }
+
+    /// 正規表現の語も同じ理由でサーバーへ送らない（#1444）——`m/^r/` は自由文検索でも
+    /// Everything の索引でもリテラルにしか読まれず、走査経路の後段でしか正確に効かない。
+    #[test]
+    fn server_search_needle_keeps_regex_terms_off_the_server() {
+        assert_eq!(SearchQuery::new("m/^r/").server_search_needle(), None);
     }
 
     #[test]

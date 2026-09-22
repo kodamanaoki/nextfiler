@@ -25,11 +25,13 @@
 //!   引用で守れず、`;` は複数拡張子の区切りとして読まれる（`type:foo;bar` → 「`foo` または `bar`」）。
 //! - `content:`。Everything 1.4 の `content:` は索引でなく実読みで、走査と同じ速さにしかならない。
 //! - `empty:folders`。「実質空」は配下の再帰的な構成を見ないと決まらず、索引に無い。
+//! - 正規表現の語（`m/…/`）。Everything にも正規表現モードはあるが方言が別（`regex:` 接頭辞・
+//!   構文が `regex` クレートと一致しない）ので、走査の `regex` クレートと答えが揃わない。
 //!
 //! `tag:` は索引へ送らない。付与表はローカルの `tags.toml` にあり、`SearchFileSystem` が
 //! どの集め方でも同じ述語（`ItemFilter`）で照合する（#1319 の規約）。
 
-use crate::domain::name_matcher::is_mask;
+use crate::domain::name_matcher::{is_mask, is_regex};
 use crate::domain::virtual_path::{FileTypeGroup, SearchQuery, TypeFilter};
 use std::path::Path;
 
@@ -56,6 +58,7 @@ pub fn supports_query(query: &SearchQuery) -> bool {
     !term.contains(QUOTE)
         && term.trim() == term
         && !(is_mask(term) && term.contains(MASK_UNMAPPABLE))
+        && !is_regex(term)
         && query.content.is_empty()
         && !query.empty_folders
         && !matches!(&query.file_type, Some(TypeFilter::Extension(ext)) if ext.contains(EXT_OPERATORS))

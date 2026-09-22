@@ -16,8 +16,9 @@
 //! | `-!` | 該当行のマークを**各々反転する** |
 //! | `--` | スイッチ区間をここで終える（以降は全部パターン） |
 //!
-//! パターンが `m/…/` の形なら正規表現として読む（あふw 由来）。それ以外は即時フィルターと
-//! 共通の [`NameMatcher`] ——`*` / `?` を含めばマスクの全体一致、含まなければ部分一致。
+//! パターンの読み方は即時フィルター・検索の `term` と共通の [`NameMatcher`] に丸ごと委ねる
+//! （#1444）——`m/…/` の形なら正規表現（あふw 由来）、`*` / `?` を含めばマスクの全体一致、
+//! 含まなければ部分一致。
 //!
 //! # スイッチと見分けが付かない名前
 //!
@@ -33,13 +34,8 @@
 //! 別のものとして返す（[`MarkPatternError`]）。後者は利用者が**何か打った**のに一件も動かない
 //! ので、黙って畳むと打ち間違いに気付けない。
 
-use crate::domain::name_matcher::NameMatcher;
-use regex::{Regex, RegexBuilder};
+use crate::domain::name_matcher::{NameMatcher, NamePatternError};
 
-/// 正規表現指定の前置き（あふw の `m/…/`）。
-const REGEX_PREFIX: &str = "m/";
-/// 正規表現指定の閉じ。
-const REGEX_SUFFIX: char = '/';
 /// スイッチ区間の明示終端。
 const SWITCH_TERMINATOR: &str = "--";
 
@@ -82,25 +78,11 @@ pub enum MarkAction {
     Invert,
 }
 
-/// 名前の読み方。
-enum MarkMatcher {
-    /// 即時フィルターと共通の規則（[`NameMatcher`]）。
-    Name(NameMatcher),
-    /// 正規表現（`m/…/`, #1487）。**マークだけが持つ読み方**で、即時フィルターには無い。
-    ///
-    /// [`NameMatcher`] 側へ足さないのは、あちらの `matches` が**小文字化済みの名前**を受け取る
-    /// 規約だから——正規表現を小文字化した名前に当てると `[A-Z]` がどの名前にも当たらず、
-    /// `(?-i)` で大文字小文字を区別させることもできなくなる。即時フィルターのホットパスは
-    /// 小文字化済みの名前を先に持っている（`SortKey::name_lower`）ので、そちらの規約を
-    /// 変えずにこちらだけ元の名前を見る。
-    Regex(Regex),
-}
-
-/// `G` の入力 1 本を解析した結果（#1487）。
+/// `G` の入力 1 本を解析した結果（#1487 / #1444）。
 pub struct MarkPatternSpec {
     scope: KindScope,
     action: MarkAction,
-    matcher: MarkMatcher,
+    matcher: NameMatcher,
 }
 
 /// 入力を照合器にできなかった理由。
@@ -147,10 +129,7 @@ impl MarkPatternSpec {
         if !self.scope.accepts(is_dir) {
             return false;
         }
-        match &self.matcher {
-            MarkMatcher::Name(m) => m.matches(&name.to_lowercase()),
-            MarkMatcher::Regex(r) => r.is_match(name),
-        }
+        self.matcher.matches(name, &name.to_lowercase())
     }
 }
 
@@ -207,48 +186,20 @@ fn switch_action(token: &str) -> Option<MarkAction> {
 }
 
 /// パターン部（スイッチを除いた残り、空でないことは呼び出し側が保証）から照合器を組む。
-fn parse_matcher(pattern: &str) -> Result<MarkMatcher, MarkPatternError> {
-    let Some(body) = pattern.strip_prefix(REGEX_PREFIX) else {
-        // `NameMatcher::parse` が `None` を返すのは空白のみのときだけで、ここには来ない。
-        return NameMatcher::parse(pattern)
-            .map(MarkMatcher::Name)
-            .ok_or(MarkPatternError::MissingPattern);
-    };
-    let Some(body) = body.strip_suffix(REGEX_SUFFIX) else {
-        return Err(MarkPatternError::UnterminatedRegex);
-    };
-    if body.is_empty() {
-        return Err(MarkPatternError::MissingPattern);
+///
+/// 読み方は [`NameMatcher::try_parse`] 1 つに委ねる（#1444）——`m/…/` の正規表現も含めて、
+/// このモジュールでは 2 度目の解析をしない。
+fn parse_matcher(pattern: &str) -> Result<NameMatcher, MarkPatternError> {
+    match NameMatcher::try_parse(pattern) {
+        // `NameMatcher::try_parse` が `Ok(None)` を返すのは空白のみのときだけで、
+        // パターン部は呼び出し側が空でないことを保証しているのでここには来ない。
+        Ok(Some(matcher)) => Ok(matcher),
+        Ok(None) => Err(MarkPatternError::MissingPattern),
+        Err(NamePatternError::UnterminatedRegex) => Err(MarkPatternError::UnterminatedRegex),
+        // `m//` は従来どおり「パターンが無い」として報告する。
+        Err(NamePatternError::EmptyRegex) => Err(MarkPatternError::MissingPattern),
+        Err(NamePatternError::InvalidRegex(reason)) => Err(MarkPatternError::InvalidRegex(reason)),
     }
-    // 既定は大文字小文字を無視する（アプリ全体の名前照合と揃える）。区別させたいときは
-    // 利用者が `(?-i)` を書く。
-    RegexBuilder::new(body)
-        .case_insensitive(true)
-        .build()
-        .map(MarkMatcher::Regex)
-        .map_err(|e| MarkPatternError::InvalidRegex(reason_of(&e.to_string())))
-}
-
-/// regex クレートのエラーから、**利用者に見せる 1 行**を取り出す。
-///
-/// あちらのメッセージは複数行で、肝心の理由は最終行にある:
-///
-/// ```text
-/// regex parse error:
-///     [a-
-///     ^^
-/// error: unclosed character class
-/// ```
-///
-/// これをそのままトーストへ渡すと、固定幅 1 行・末尾省略で描かれるので
-/// `regex parse error:…` で切れ、**理由だけが確実に消える**。行そのものを選び直す。
-fn reason_of(message: &str) -> String {
-    message
-        .lines()
-        .map(str::trim)
-        .rfind(|line| !line.is_empty())
-        .unwrap_or(message)
-        .to_string()
 }
 
 #[cfg(test)]
@@ -409,17 +360,6 @@ mod tests {
         // ——トーストは 1 行・末尾省略で描くので、それでは理由が届かない。
         assert_eq!(message, "error: unclosed character class");
         assert!(!message.contains('\n'), "トーストは 1 行しか描かない");
-    }
-
-    #[test]
-    fn the_reason_is_the_last_line_of_a_multi_line_error() {
-        // regex クレートの書式そのもの（理由は最終行にある）。
-        let raw = "regex parse error:\n    [a-\n    ^^\nerror: unclosed character class\n";
-        assert_eq!(reason_of(raw), "error: unclosed character class");
-        // 1 行しか無いメッセージはそのまま。
-        assert_eq!(reason_of("boom"), "boom");
-        // 空なら元の文字列へ落ちる（理由を失って空文字を出さない）。
-        assert_eq!(reason_of("   "), "   ");
     }
 
     #[test]

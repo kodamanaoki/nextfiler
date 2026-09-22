@@ -29,6 +29,7 @@ use super::{LayoutController, WindowState};
 use crate::application::job_manager::ExpansionTarget;
 use crate::application::mark_pattern::{MarkPatternError, MarkPatternSpec};
 use crate::domain::config::MarkPatternPresetConfig;
+use crate::domain::name_matcher::{NameMatcher, NamePatternError};
 use crate::domain::named_presets;
 use crate::presentation::breadcrumb::{
     FLYOUT_ITEM_LIMIT, FlyoutChildren, FlyoutEntry, flyout_children,
@@ -1105,6 +1106,15 @@ impl OmnibarController {
             Self::deactivate_search(state, window);
             return;
         }
+        // 読めない正規表現（`m/^img` の閉じ忘れ等）はここで止める（#1444）。`NameMatcher::parse`
+        // は部分一致へ倒すので、そのまま進むと基底配下を全部走査した末に 0 件が返るだけで、
+        // 利用者には `/` が足りないという手掛かりが出ない。マークの確定（`execute_mark`）と
+        // 同じく、理由をトーストで知らせてモードを畳まず打ち直させる。**打鍵ごとに評価される
+        // 即時フィルターは対象外**——確定点が無く、隠れる行がその場で見えるので黙って倒す。
+        if let Err(e) = NameMatcher::try_parse(&query.term) {
+            Self::toast_name_pattern_error(state, &e);
+            return;
+        }
         let target = Self::resolve_origin(state).and_then(|origin| {
             // 起点のタブが隠れていれば（通常はタブ切替の再構築で畳まれている）開く先が無い。
             if !origin.displayed {
@@ -1324,11 +1334,36 @@ impl OmnibarController {
             // 呼び出し側が先に畳むので、ここへは来ない。
             MarkPatternError::Blank => return,
             MarkPatternError::MissingPattern => crate::fl!("toast-mark-pattern-missing"),
+            // 正規表現の誤りはマークに固有でないので、文言は検索の確定と共有する（#1444）。
             MarkPatternError::UnterminatedRegex => {
-                crate::fl!("toast-mark-pattern-unterminated-regex")
+                Self::toast_name_pattern_error(state, &NamePatternError::UnterminatedRegex);
+                return;
             }
             MarkPatternError::InvalidRegex(reason) => {
-                crate::fl!("toast-mark-pattern-invalid-regex", reason = reason.clone())
+                Self::toast_name_pattern_error(
+                    state,
+                    &NamePatternError::InvalidRegex(reason.clone()),
+                );
+                return;
+            }
+        };
+        if let Some(toast) = &mut state.ui.toast_manager {
+            toast.show(ToastOptions::warning(message));
+        }
+    }
+
+    /// 名前のパターン（`m/…/`）が読めなかったことを利用者へ知らせる（#1444）。
+    ///
+    /// 読み方は [`NameMatcher`] 1 か所に揃えてあるので、理由の文言も入口で分けない——
+    /// マークの確定（`G`）と検索の確定（`S`）が同じ打ち間違いに同じことを言う。
+    fn toast_name_pattern_error(state: &mut WindowState, error: &NamePatternError) {
+        let message = match error {
+            NamePatternError::UnterminatedRegex => {
+                crate::fl!("toast-name-pattern-unterminated-regex")
+            }
+            NamePatternError::EmptyRegex => crate::fl!("toast-name-pattern-empty-regex"),
+            NamePatternError::InvalidRegex(reason) => {
+                crate::fl!("toast-name-pattern-invalid-regex", reason = reason.clone())
             }
         };
         if let Some(toast) = &mut state.ui.toast_manager {
@@ -2452,6 +2487,51 @@ mod tests {
                 .in_flight_listing
                 .is_none(),
             "アクティブなだけのペイン 1 には投入されない"
+        );
+    }
+
+    /// 読めない正規表現での確定は、走査へ出さずモードも畳まない（#1444）。そのまま進むと
+    /// 基底配下を全部舐めた末に 0 件が返るだけで、`/` の閉じ忘れに気付く材料が画面に無い。
+    #[test]
+    fn a_broken_regex_does_not_start_a_search() {
+        let (mut state, ab, _calls) = state_with_two_panes();
+        let _rx = attach_listing_job_manager(&mut state);
+        OmnibarController::activate_search(&mut state, HWND::default());
+        ab.set_path("m/^img");
+
+        OmnibarController::execute_search(&mut state, HWND::default());
+
+        assert_eq!(
+            state.ui.ui_components.omnibar_mode,
+            OmnibarMode::Search,
+            "打ち直せるよう検索モードのまま留まる"
+        );
+        assert!(
+            state.ui.pane_manager.panes[0]
+                .active_tab()
+                .in_flight_listing
+                .is_none(),
+            "走査を投入しない"
+        );
+    }
+
+    /// 閉じた正規表現はそのまま検索へ進む（上のテストが「正規表現そのもの」を止めていない
+    /// ことを示す対）。
+    #[test]
+    fn a_closed_regex_starts_a_search() {
+        let (mut state, ab, _calls) = state_with_two_panes();
+        let _rx = attach_listing_job_manager(&mut state);
+        OmnibarController::activate_search(&mut state, HWND::default());
+        ab.set_path("m/^img/");
+
+        OmnibarController::execute_search(&mut state, HWND::default());
+
+        assert_eq!(state.ui.ui_components.omnibar_mode, OmnibarMode::Breadcrumb);
+        assert!(
+            state.ui.pane_manager.panes[0]
+                .active_tab()
+                .in_flight_listing
+                .is_some()
         );
     }
 

@@ -73,7 +73,7 @@ src/
 │   ├── job_manager.rs             # ファイル操作ジョブの管理（JobManager）
 │   ├── job_manager/jobs.rs        # 操作ごとの FileJob 実装
 │   ├── job_manager_test/          # JobManager の各種テスト（クロスFS・競合解決等）
-│   ├── mark_pattern.rs            # パターンマークの入力書式（スイッチ・正規表現）
+│   ├── mark_pattern.rs            # パターンマークの入力書式（スイッチ）。正規表現の解析は NameMatcher へ委譲
 │   ├── navigator.rs               # ナビゲーションロジック本体
 │   ├── navigator/                 # filesystem_router / scheme_provider / scheme_registry /
 │   │                              #   path_resolver / cloud_file_systems / ancestry /
@@ -323,7 +323,7 @@ src/
 | `job_ui.rs`           | ジョブから UI への通知を抽象化するトレイト                            |
 | `config.rs`           | 設定データのドメインモデル (`WindowConfig` 等)                         |
 | `named_presets.rs`    | 名前付き登録一覧の作法（空名は登録しない・同名はその位置のまま上書き・並び順は保存順）。一括リネーム（#1452）とパターンマーク（#1487）のプリセットが**器は別のまま**共有する |
-| `name_matcher.rs` / `wildcard.rs` | 表示名の照合規則（即時フィルター・パターン一括マーク・検索の term で共用、#2217 で domain へ）とワイルドカード → 正規表現の変換 |
+| `name_matcher.rs` / `wildcard.rs` | 表示名の照合規則（即時フィルター・パターン一括マーク・検索の term で共用、#2217 で domain へ）とワイルドカード → 正規表現の変換。`m/…/` の正規表現（#1444）の読み手もここ 1 か所 |
 | `error.rs`            | 統一エラー型 `AppError` と i18n メッセージキーマッピング               |
 
 #### ケイパビリティ・トレイト（能力ベース設計）
@@ -382,7 +382,7 @@ FS はサポートする能力だけを実装し、`FileSystem` 側のアクセ�
 | `web_open.rs`                  | クラウド上のファイルをデスクトップ Office とブラウザーのどちらで開くかの振り分け（#857 / #858 / #1063） |
 | `unique_name.rs`               | 生成物の一意名解決（`New File (2)` 等の採番、#541 / #774 / #1079）                                                                   |
 | `item_condition.rs` | 検索トークン文法を「名前部（`NameMatcher`）＋メタデータ部（`SearchMatcher`）」に分けて照合する（即時フィルター #1356・タグ自動付与ルール #1455 で共用。`content:` / `empty:` / `tag:` は落として報告） |
-| `mark_pattern.rs`              | パターンマーク（`G`）の入力書式（#1487）。スイッチ（`-D` / `-F` / `-U` / `-!` / `--`）と `m/…/` の正規表現を解析し、`NameMatcher` と並ぶ照合器を組む |
+| `mark_pattern.rs`              | パターンマーク（`G`）の入力書式（#1487）。スイッチ（`-D` / `-F` / `-U` / `-!` / `--`）を解析し、パターン本体は `NameMatcher`（`m/…/` の正規表現を含む、#1444）へ委譲する |
 | `registered_folder_manager.rs` | 登録フォルダー（ブックマーク）の管理。詳細: [`specs/operations/registered_folders.md`](specs/operations/registered_folders.md) |
 | `pinned_folder_manager.rs`     | 左ペイン「ピン留め」セクションのピン一覧の管理（#657。登録フォルダーとは独立）        |
 | `smb_connection_service.rs`    | SMB 接続のユースケース                                                                                                                |

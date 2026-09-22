@@ -1133,8 +1133,9 @@ mod tests {
         let keys = [
             ("toast-mark-pattern-missing", false),
             ("toast-mark-preset-none", false),
-            ("toast-mark-pattern-unterminated-regex", false),
-            ("toast-mark-pattern-invalid-regex", true),
+            ("toast-name-pattern-unterminated-regex", false),
+            ("toast-name-pattern-empty-regex", false),
+            ("toast-name-pattern-invalid-regex", true),
             ("toast-archive-password-not-keyable", false),
         ];
         let width = TOAST_WIDTH - text_left_padding(true) - TOAST_TEXT_RIGHT_PADDING;

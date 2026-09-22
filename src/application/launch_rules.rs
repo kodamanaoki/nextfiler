@@ -92,7 +92,7 @@ impl LaunchRules {
         let name_lower = file_name.to_lowercase();
         self.rules
             .iter()
-            .find(|(matcher, _)| matcher.matches(&name_lower))
+            .find(|(matcher, _)| matcher.matches(file_name, &name_lower))
             .map(|(_, commands)| commands.as_slice())
     }
 }
@@ -194,6 +194,16 @@ mod tests {
         let masked = rules(&[("*.log;*.txt", "tail.exe")]);
         assert_eq!(resolved(&masked, "app.log"), Some(vec!["tail.exe"]));
         assert_eq!(resolved(&masked, "readme.txt"), Some(vec!["tail.exe"]));
+    }
+
+    /// `m/…/` は正規表現として照合する（即時フィルターと同じ読み方、`NameMatcher::parse`
+    /// 経由の入口はすべてこれを継承する）。
+    #[test]
+    fn a_regex_pattern_resolves_like_the_quick_filter() {
+        let table = rules(&[(r"m/\.log$/", "tail.exe")]);
+
+        assert_eq!(resolved(&table, "a.log"), Some(vec!["tail.exe"]));
+        assert_eq!(resolved(&table, "a.logx"), None);
     }
 
     /// 照合器を作れない行（空白のみのパターン）は表から落ちる。

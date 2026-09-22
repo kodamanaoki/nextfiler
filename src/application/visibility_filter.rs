@@ -30,10 +30,11 @@ impl VisibilityFilter {
         if !self.show_hidden && item.is_hidden() {
             return false;
         }
-        if let Some(m) = &self.hide
-            && m.matches(&item.name.to_lowercase())
-        {
-            return false;
+        if let Some(m) = &self.hide {
+            let lower = item.name.to_lowercase();
+            if m.matches(&item.name, &lower) {
+                return false;
+            }
         }
         true
     }

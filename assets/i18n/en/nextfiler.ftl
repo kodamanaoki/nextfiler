@@ -273,7 +273,7 @@ status-folder-size-computing = Folder size calculating... {$size}
 status-disk = Free {$free} / {$total}
 # Drive bar tooltip (#881). $capacity is the already-formatted status-disk text.
 drive-bar-tooltip = {$drive}  —  {$capacity}
-omnibar-filter-placeholder = Filter (e.g. *.jpg size:>1MB)
+omnibar-filter-placeholder = Filter (e.g. *.jpg size:>1MB m/…/)
 omnibar-command-placeholder = Command
 omnibar-search-placeholder = Search
 omnibar-mark-placeholder = Pattern to mark (*.txt, -D and m/…/ work too)
@@ -285,8 +285,11 @@ omnibar-tabs-closed = Closed
 # Pattern mark syntax errors (#1487)
 toast-mark-pattern-missing = No pattern was given to mark with
 toast-mark-preset-none = No presets are registered
-toast-mark-pattern-unterminated-regex = Close the regular expression with m/…/
-toast-mark-pattern-invalid-regex = Bad regular expression: {$reason}
+# Name pattern (m/…/) syntax errors (#1444). One reading, so marking (G) and searching (S) say
+# the same thing about the same typo.
+toast-name-pattern-unterminated-regex = Close the regular expression with m/…/
+toast-name-pattern-empty-regex = The regular expression is empty
+toast-name-pattern-invalid-regex = Bad regular expression: {$reason}
 # The flyout opened from a breadcrumb chevron (#825). Both are disabled entries, there so that
 # "opened but nothing in it" and "cut off at the cap" are never silent.
 breadcrumb-flyout-empty = No subfolders
@@ -713,7 +716,7 @@ dialog-tag-rules-label-tag = Tag to apply
 dialog-tag-rules-label-condition = Condition (e.g. *.bak type:txt)
 dialog-tag-rules-label-under = Location (this folder and below)
 dialog-tag-rules-check-enabled = Enable this rule
-dialog-tag-rules-hint = With * or ? the name must match in full (use ; for several); otherwise a substring. content: / empty: / tag: cannot be used.
+dialog-tag-rules-hint = Use m/…/ for a regular expression; with * or ? the name must match in full (use ; for several); otherwise a substring. content: / empty: / tag: cannot be used.
 dialog-tag-rules-btn-add = Add
 dialog-tag-rules-btn-update = Update
 dialog-tag-rules-btn-delete = Delete
@@ -1431,7 +1434,7 @@ launch-rule-edit-browse-title = Select the application for this rule
 launch-rule-edit-error-required = Both the file names and the application are required
 launch-rule-edit-hint-example = Example: *.log;*.txt
 launch-rule-edit-hint-mask = Patterns containing * or ? are masks matched against the whole file name, and semicolons separate several of them.
-launch-rule-edit-hint-substring = Patterns without them match any part of the name as written, semicolon included (the same rule as the quick filter).
+launch-rule-edit-hint-substring = Without them, patterns match anywhere, semicolons included; m/…/ is a regular expression, same as the quick filter.
 launch-rule-edit-hint-multiple = Write one application per line. With two or more, a menu asks which one to open the file with.
 user-command-edit-title-add = Add user command
 user-command-edit-title-edit = Edit user command
@@ -1560,7 +1563,7 @@ dialog-settings-category-search = Search
 settings-search-everything-check = Use Everything for searching local folders
 settings-search-everything-status-running = Status: Everything { $version } is running
 settings-search-everything-status-missing = Status: Everything is not running. Searches scan folders as before.
-settings-search-everything-description = When voidtools Everything is running, searches under a local folder are answered from its index instead of scanning the folder tree, which is much faster on large drives. Results are the same; folders Everything does not index (network drives, excluded folders) and conditions it cannot express (content:, empty:folders, wildcards containing `;` or `[`) fall back to scanning automatically.
+settings-search-everything-description = When voidtools Everything is running, searches under a local folder are answered from its index instead of scanning the folder tree, which is much faster on large drives. Results are the same; folders Everything does not index (network drives, excluded folders) and conditions it cannot express (content:, empty:folders, wildcards containing `;` or `[`, m/…/ regular expressions) fall back to scanning automatically.
 settings-theme-label = Theme
 settings-theme-system = System
 settings-theme-light = Light
