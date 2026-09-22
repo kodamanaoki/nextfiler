@@ -273,13 +273,17 @@ mod tests {
             display_path(&vpath(r"C:\")),
             "逆ペインの表示中タブ（C:\\）が先頭であるべき"
         );
-        assert!(
-            other_pane_rows[0].label.starts_with("Right: ")
-                || other_pane_rows[0]
-                    .label
-                    .starts_with("omnibar-tabs-pane-right: "),
-            "2 ペイン時は逆ペイン（1 番＝右）の接頭辞が付くべき: {}",
-            other_pane_rows[0].label
+        // 接頭辞の実値はロケール（`--lib` 全体ではローダーが初期化済み・単独では ID）に
+        // 依るので、テスト側でも同じ `fl!` から引く。
+        let expected = format!(
+            "{}: {}  —  {}",
+            crate::fl!("omnibar-tabs-pane-right"),
+            "C:\\",
+            display_path(&vpath(r"C:\"))
+        );
+        assert_eq!(
+            other_pane_rows[0].label, expected,
+            "2 ペイン時は逆ペイン（1 番＝右）の接頭辞が付くべき"
         );
     }
 
@@ -316,10 +320,10 @@ mod tests {
             "新しい順（後に閉じた D:\\two が先）であるべき: {}",
             closed_rows[0].path_display
         );
+        let prefix = format!("{}: ", crate::fl!("omnibar-tabs-closed"));
         assert!(
-            closed_rows[0].label.starts_with("omnibar-tabs-closed: ")
-                || closed_rows[0].label.starts_with("Closed: "),
-            "閉じたタブの接頭辞が付くべき: {}",
+            closed_rows[0].label.starts_with(&prefix),
+            "閉じたタブの接頭辞 {prefix:?} が付くべき: {}",
             closed_rows[0].label
         );
         assert!(
