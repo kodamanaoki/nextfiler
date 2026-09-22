@@ -645,12 +645,11 @@ impl OmnibarController {
     /// `/` を押しただけ（照合語が空）でもモードは `Filter` のままなので、モードで判定すると
     /// 画面が何も変わらないまま「上へ」が 1 回飲まれる。
     ///
-    /// 絞り込みが掛かるのは起点の一覧だけなので、アクティブペインが起点でなければ（反対側から
-    /// 「上へ」を押した）解除せず `false`——反対側の移動を 1 回飲まない（#2216）。
+    /// 絞り込みが掛かるのは起点の一覧だけなので、モード中に反対側のペインへ移ってからそちらで
+    /// 「上へ」を押した場合は、反対側の一覧が絞り込まれていないため `false`（反対側の移動を
+    /// 1 回飲まない、#2216）。
     pub fn clear_filter_if_filtering(state: &mut WindowState, window: HWND) -> bool {
-        if !Self::origin_is_displayed(state)
-            || !Self::active_list_view(state).is_some_and(|lv| lv.filter_active())
-        {
+        if !Self::active_list_view(state).is_some_and(|lv| lv.filter_active()) {
             return false;
         }
         Self::deactivate_inner(state, window, false);
@@ -661,16 +660,20 @@ impl OmnibarController {
     ///
     /// 解除するのは**起点の一覧**（#2216）。アクティブペインの一覧に掛けると、モード中にペインを
     /// 移ってから `Esc` を押したとき反対側（掛かっていない）を解除して、起点側が帯の表示なしに
-    /// 絞り込まれたまま残る。起点のタブが既に閉じられていれば一覧には触らずモードだけ畳む。
+    /// 絞り込まれたまま残る。起点が引けないとき（モードを経ずに絞り込まれた一覧を「上へ」が
+    /// 解除する経路 #1442・起点のタブを閉じた後）はアクティブペインの表示中タブへ掛ける。
     fn deactivate_inner(state: &mut WindowState, window: HWND, focus_list: bool) {
-        if let Some(origin) = Self::resolve_origin(state) {
+        let target = Self::resolve_origin(state)
+            .map(|o| (o.pane_index, o.tab_index, o.displayed))
+            .or_else(|| Self::active_tab_location(state).map(|(p, t)| (p, t, true)));
+        if let Some((pane_index, tab_index, displayed)) = target {
             // モデルのフィルターを解除（全件表示へ復帰）。
-            if let Some(lv) = Self::list_view_at(state, origin.pane_index, origin.tab_index) {
+            if let Some(lv) = Self::list_view_at(state, pane_index, tab_index) {
                 lv.set_filter(None);
             }
             // 全件表示へ戻ったので、旧フィルター表示リストで seed されたロール解決を全件で張り直す（#642）。
-            if origin.displayed {
-                RolesController::seed_roles_updater_for_pane(state, origin.pane_index);
+            if displayed {
+                RolesController::seed_roles_updater_for_pane(state, pane_index);
             }
         }
         // モードを戻してから Omnibar 表示を現在パスへ復元する（mode==Breadcrumb なので
@@ -2343,9 +2346,11 @@ mod tests {
 
         assert_eq!(state.ui.ui_components.omnibar_mode, OmnibarMode::Breadcrumb);
         assert!(state.ui.ui_components.omnibar_origin.is_none());
+        // 起点が引けないので解除はアクティブ側（残ったペイン 0）へ落ちる。掛かっていない一覧への
+        // `set_filter(None)` なので無害。照合語が流れないことだけを見る。
         assert!(
-            !received(&calls[0], FILTER_NONE),
-            "残ったペイン 0 の一覧には触らない: {:?}",
+            !received(&calls[0], FILTER_A),
+            "残ったペイン 0 へ照合語が流れてはいけない: {:?}",
             calls[0].lock().unwrap()
         );
     }
