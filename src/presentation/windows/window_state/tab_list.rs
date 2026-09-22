@@ -2,8 +2,8 @@
 //!
 //! Omnibar のコマンドパレット（`OmnibarMode::Command`）と同じ器で、開いているタブ＋閉じた
 //! タブ（#1343）を絞り込み可能な候補として並べる。Win32 に依存しない部分（一覧の組み立て・
-//! 絞り込み・同一性からの引き直し）だけをここへ置き、切替の配線は M2 で `OmnibarMode::Tabs` が
-//! 呼び出す。
+//! 絞り込み・同一性からの引き直し）だけをここへ置き、開く・確定する側は
+//! `OmnibarController::activate_tabs` / `on_tabs_query_changed` / `execute_selected_tab` が担う。
 //!
 //! 並び規則:
 //!
@@ -20,6 +20,10 @@ use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::components::pane::{Pane, PaneId};
 use crate::presentation::utils::display_path;
 use std::collections::HashSet;
+
+/// 行の「名前」と「パス」の区切り。コマンドパレットの `palette_label`（`機能名  —  コマンド名`）と
+/// 同じ見た目に揃える。テストもこの定数で行を組み立てる。
+pub const LABEL_SEPARATOR: &str = "  —  ";
 
 /// 一覧の 1 行が指す先。**index ではなく同一性**で持つ（履歴一覧 #1389 の `Shown` と同じ理由:
 /// モードを開いている間に #1991 の自動クローズでタブが消えると index はずれる）。
@@ -78,7 +82,7 @@ pub fn collect_rows(pm: &PaneManager) -> Vec<TabRow> {
     for (index, closed) in pm.closed_tabs().iter_recent_first() {
         let path_display = display_path(&closed.path);
         let label = format!(
-            "{}: {}  —  {}",
+            "{}: {}{LABEL_SEPARATOR}{}",
             crate::fl!("omnibar-tabs-closed"),
             closed.name,
             path_display
@@ -128,14 +132,14 @@ fn ordered_tab_indices(pane: &Pane, drop_current: bool) -> Vec<usize> {
 /// 開いているタブ 1 行のラベル。1 ペイン時は接頭辞無し、2 ペイン時は左右の接頭辞を付ける。
 fn open_row_label(pane_count: usize, pane_index: usize, name: &str, path_display: &str) -> String {
     if pane_count <= 1 {
-        format!("{name}  —  {path_display}")
+        format!("{name}{LABEL_SEPARATOR}{path_display}")
     } else {
         let side = if pane_index == 0 {
             crate::fl!("omnibar-tabs-pane-left")
         } else {
             crate::fl!("omnibar-tabs-pane-right")
         };
-        format!("{side}: {name}  —  {path_display}")
+        format!("{side}: {name}{LABEL_SEPARATOR}{path_display}")
     }
 }
 
@@ -250,7 +254,7 @@ mod tests {
         let rows_single = collect_rows(&state.ui.pane_manager);
         assert_eq!(
             rows_single[0].label,
-            format!("one  —  {}", display_path(&vpath(r"D:\one"))),
+            format!("one{LABEL_SEPARATOR}{}", display_path(&vpath(r"D:\one"))),
             "1 ペイン時は接頭辞が付かないべき: {}",
             rows_single[0].label
         );
@@ -276,7 +280,7 @@ mod tests {
         // 接頭辞の実値はロケール（`--lib` 全体ではローダーが初期化済み・単独では ID）に
         // 依るので、テスト側でも同じ `fl!` から引く。
         let expected = format!(
-            "{}: {}  —  {}",
+            "{}: {}{LABEL_SEPARATOR}{}",
             crate::fl!("omnibar-tabs-pane-right"),
             "C:\\",
             display_path(&vpath(r"C:\"))
@@ -327,7 +331,7 @@ mod tests {
             closed_rows[0].label
         );
         assert!(
-            closed_rows[0].label.contains("  —  "),
+            closed_rows[0].label.contains(LABEL_SEPARATOR),
             "名前とパスの区切りが揃っているべき: {}",
             closed_rows[0].label
         );

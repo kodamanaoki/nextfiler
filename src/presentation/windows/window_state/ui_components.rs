@@ -81,6 +81,13 @@ pub struct UIComponents {
     /// 開いている間に届く `AppMessage`（#1991 の自動クローズ等）でタブが消えても別のタブへ
     /// 跳ばないよう、行は index でなく同一性（`PaneId` / `ViewId`）で持つ。
     pub omnibar_tab_results: Vec<crate::presentation::windows::window_state::tab_list::TabTarget>,
+    /// タブ一覧モード（#1392）を**開いた時点**の全行。打鍵ごとの絞り込みはこの列に掛ける。
+    ///
+    /// 打鍵ごとに組み立て直さないのは、行の名前が `Tab::get_name` → FS の表示名解決
+    /// （シェル FS は COM 呼び出し）を通るため——コマンドパレットがユーザー定義コマンドを
+    /// 開いたときに 1 度だけ解決する（`omnibar_user_commands`）のと同じ作法。行は同一性で
+    /// 持ち確定時に引き直すので、開いている間にタブが増減しても別のタブへは跳ばない。
+    pub omnibar_tab_rows: Vec<crate::presentation::windows::window_state::tab_list::TabRow>,
     /// コマンドバー（#677）。ツリー/リストと同じく trait object で持つ。実装は
     /// [`Toolbar`](crate::presentation::components::toolbar::Toolbar)、テストでは `MockToolbar`。
     /// 具象型のままだと、HWND を必要とする本物しか置けず、フォーカス遷移でボタン可否が

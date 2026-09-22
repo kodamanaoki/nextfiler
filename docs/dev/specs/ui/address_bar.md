@@ -55,7 +55,7 @@ Omnibar 化で後から追加されたメソッドには**トレイト側に既�
 | `get_handle()` | `HWND` を返す。フォーカス判定（`IsChild` で EDIT 子まで含める）や配置に使う |
 | `set_focus()` | フォーカスを移す |
 | `set_path(path)` | 編集フィールドのテキストを設定する（`SetWindowTextW`）。現在パスの同期は `StatusUiController::refresh_address_drive_bar` が行い、入力中の上書きは `force` 引数で抑止する（#531） |
-| `get_path()` | 編集フィールドの現在テキストを返す（`GetWindowTextW`）。`Filter` / `Command` / `Search` / `Mark` モードでは**パスではなく照合語**が返る |
+| `get_path()` | 編集フィールドの現在テキストを返す（`GetWindowTextW`）。`Filter` / `Command` / `Search` / `Mark` / `Tabs` モードでは**パスではなく照合語**が返る |
 | `select_all()` | 編集フィールド内のテキストを全選択する。EDIT 子へ `EM_SETSEL(0, -1)` を送る（§4.3 と同じ送り先。#1547） |
 | `set_caret_to_end()` | 選択を解いてキャレットを末尾へ置く。EDIT 子へ `EM_SETSEL(len, len)` を送る。即時フィルターのプリセット（#1356）がトークンを足した後に呼び、`activate` の全選択のまま次の 1 打で足した分ごと消えないようにする |
 | `delete_word_backwards()` | 直前のパスセグメントを削除する（Ctrl+Backspace、§4） |

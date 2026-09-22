@@ -772,6 +772,10 @@ pub unsafe fn duplicate_tab(
 
 /// 直近に閉じたタブを `pane_index` へ開き直す（#1343）。履歴が空なら何もしない。
 ///
+/// **ペインがもう無ければ記録に触らず何もしない**——右クリックメニュー経由は投函
+/// （`AppMessage::ReopenClosedTab`）なので、配達までにそのペインが畳まれていることがある。
+/// 先に `pop` すると、戻す先の無い記録が黙って消える。
+///
 /// 記録の取り出し（LIFO の [`PaneManager::pop_closed_tab`]）と復元本体
 /// （[`reopen_closed_entry`]）を分けてあるのは、タブ一覧ポップアップ（#1392）が index 指定で
 /// 取り出した記録も同じ復元本体へ通すため。
@@ -782,6 +786,9 @@ pub unsafe fn duplicate_tab(
 /// # Safety
 /// Win32 window operations for tab management.
 pub unsafe fn reopen_closed_tab(state: &mut WindowState, window: HWND, pane_index: usize) {
+    if state.ui.pane_manager.panes.get(pane_index).is_none() {
+        return;
+    }
     let Some(closed) = state.ui.pane_manager.pop_closed_tab() else {
         return;
     };
@@ -799,8 +806,9 @@ pub unsafe fn reopen_closed_tab(state: &mut WindowState, window: HWND, pane_inde
 /// 「同じペイン」は [`PaneId`](crate::presentation::components::pane::PaneId) で見る——
 /// ペイン番号は昇格・作り直しで別物を指す（PR #2213 レビュー P2）。
 ///
-/// ペインがもう無ければ何もしない（記録は呼び出し側が既に取り出し済みなので、ここで捨てても
-/// 戻す先が無いだけ）。
+/// ペインがもう無ければ何もしない。記録は呼び出し側が取り出し済みなので、呼び出し側が
+/// ペインの有無を先に確かめる責任を持つ（[`reopen_closed_tab`] はそうしている。タブ一覧
+/// #1392 は常にアクティブペインへ戻すので不在になりえない）。
 ///
 /// # Safety
 /// Win32 window operations for tab management.
@@ -2836,6 +2844,29 @@ mod tests {
             ],
         );
         assert_eq!(state.ui.pane_manager.panes[0].active_tab_index(), 1);
+    }
+
+    /// 戻す先のペインがもう無ければ**記録に触らない**。右クリックメニュー経由は投函なので、
+    /// 配達までにそのペインが畳まれていることがある——先に `pop` する形だと、戻す先の無い
+    /// 記録が黙って消える（セルフレビュー medium）。
+    #[test]
+    fn reopening_into_a_missing_pane_keeps_the_record() {
+        let (mut state, _) = state_with_tabs(1);
+        unsafe { close_active_tab(&mut state, null_hwnd()) };
+        assert_eq!(
+            state.ui.pane_manager.closed_tabs().len(),
+            1,
+            "前提: 1 件記録"
+        );
+
+        unsafe { reopen_closed_tab(&mut state, null_hwnd(), 7) };
+
+        assert_eq!(
+            state.ui.pane_manager.closed_tabs().len(),
+            1,
+            "存在しないペインへは戻さず、記録も消さない"
+        );
+        assert_eq!(tab_paths(&state).len(), 3, "タブも増えない");
     }
 
     /// 左ペインの最後の 1 枚を閉じてペインごと畳むと、右ペインが 0 番へ昇格する。番号だけで

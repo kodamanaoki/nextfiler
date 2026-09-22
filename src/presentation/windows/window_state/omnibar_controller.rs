@@ -858,6 +858,9 @@ impl OmnibarController {
             ab.set_focus();
             ab.select_all();
         }
+        // 行は開いたときに 1 度だけ組む（`omnibar_tab_rows` の doc）。
+        state.ui.ui_components.omnibar_tab_rows =
+            super::tab_list::collect_rows(&state.ui.pane_manager);
         Self::populate_tab_candidates(state, "");
         if let Some(ab) = state.ui.ui_components.address_bar.as_ref() {
             ab.show_dropdown();
@@ -941,6 +944,7 @@ impl OmnibarController {
     pub fn deactivate_tabs(state: &mut WindowState, window: HWND) {
         Self::set_mode(state, window, OmnibarMode::Breadcrumb);
         state.ui.ui_components.omnibar_tab_results.clear();
+        state.ui.ui_components.omnibar_tab_rows.clear();
         Self::rebuild_history_items(state);
         Self::restore_path_mode(state);
     }
@@ -952,12 +956,12 @@ impl OmnibarController {
         }
     }
 
-    /// タブ一覧を絞り込んで COMBOBOX の候補リストを差し替え、`omnibar_tab_results` を表示順で
-    /// 同期する。
+    /// 開いたときの行（`omnibar_tab_rows`）を絞り込んで COMBOBOX の候補リストを差し替え、
+    /// `omnibar_tab_results` を表示順で同期する。
     fn populate_tab_candidates(state: &mut WindowState, query: &str) {
-        use super::tab_list::{collect_rows, filter_rows};
+        use super::tab_list::filter_rows;
 
-        let rows = filter_rows(query, &collect_rows(&state.ui.pane_manager));
+        let rows = filter_rows(query, &state.ui.ui_components.omnibar_tab_rows);
         state.ui.ui_components.omnibar_tab_results =
             rows.iter().map(|r| r.target.clone()).collect();
         if let Some(ab) = state.ui.ui_components.address_bar.as_ref() {
@@ -1794,7 +1798,7 @@ mod tests {
         );
         assert!(
             items[0].contains("two"),
-            "先頭は直前にアクティブだった D:\two: {items:?}"
+            "先頭は直前にアクティブだった D:\\two: {items:?}"
         );
     }
 
@@ -1817,7 +1821,7 @@ mod tests {
         assert_eq!(
             state.ui.pane_manager.panes[0].active_tab_index(),
             2,
-            "空のまま Enter で直前にアクティブだった D:\two（index 2）へ"
+            "空のまま Enter で直前にアクティブだった D:\\two（index 2）へ"
         );
     }
 
@@ -1882,7 +1886,7 @@ mod tests {
                 .get_current_path()
                 .address_bar_path()
                 .contains("two")),
-            "戻ったのは選んだ D:\two"
+            "戻ったのは選んだ D:\\two"
         );
     }
 
@@ -1912,7 +1916,8 @@ mod tests {
             "一覧の候補列は捨てられる"
         );
         assert!(
-            ab.items().is_empty() || !ab.items()[0].contains("  —  "),
+            ab.items().is_empty()
+                || !ab.items()[0].contains(super::super::tab_list::LABEL_SEPARATOR),
             "ドロップダウンはタブ候補のままではない（履歴へ戻す）: {:?}",
             ab.items()
         );
