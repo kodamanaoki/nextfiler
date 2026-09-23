@@ -139,6 +139,48 @@ impl ChangeLog {
     }
 }
 
+/// チェック集合の変化を**常時**記録する [`ChangeLog`]（#2237）。
+///
+/// [`ChangeLog`] は入力 1 回を [`SelectionManager::track_changes`] で囲った間だけ記録するが、
+/// アクセシビリティ通知はコントローラーの入口を経由しない書き込み（`ItemModel` の差し替え等）
+/// でも取りこぼしたくない。`tracking` を常に `true` で固定するためだけの手書き `Default`。
+#[derive(Debug)]
+struct CheckLog(ChangeLog);
+
+impl Default for CheckLog {
+    fn default() -> Self {
+        Self(ChangeLog {
+            tracking: true,
+            items: BTreeSet::new(),
+            overflow: false,
+        })
+    }
+}
+
+impl CheckLog {
+    /// 項目 `index` のチェックが変わったと記録する。
+    fn mark(&mut self, index: usize) {
+        self.0.mark(index);
+    }
+
+    /// `len` 件の集合をまとめて記録する。
+    fn mark_all(&mut self, len: usize, indices: impl IntoIterator<Item = usize>) {
+        self.0.mark_all(len, indices);
+    }
+
+    /// 全面へ倒す。
+    fn mark_full(&mut self) {
+        self.0.mark_full();
+    }
+
+    /// 記録を取り出し、記録状態は維持したまま終える（常時記録なので囲いが無い）。
+    fn take(&mut self) -> ItemChanges {
+        let changes = self.0.take();
+        self.0.tracking = true;
+        changes
+    }
+}
+
 /// 行の選択・フォーカス・チェック状態を保持する。インデックスは表示順の 0 始まり連番。
 #[derive(Debug, Default)]
 pub struct SelectionManager {
@@ -171,8 +213,25 @@ pub struct SelectionManager {
     /// 件数の比較では足りず、この 2 メソッドを通す規約にしているのは、**並びを変える側に「通知を
     /// 覚える」責務を持たせない**ため。経路が増えても、選択を追従させるためにどのみちここを通る。
     structure_epoch: u64,
+    /// チェック集合が変わるたびに進むカウンタ（#2237）。
+    ///
+    /// [`epoch`](Self::epoch) はハイライト選択の版数で、チェック単独の変化（Space・チェックボックス）
+    /// では進まない（#680）。アクセシビリティ通知はチェック集合の変化を別に知る必要があるため、
+    /// 専用のカウンタを持つ。進めるのは [`Self::checked_mut`]（チェック集合への唯一の可変アクセサ）
+    /// と [`Self::write_checked_for_range`]（`checked_mut` を経由しない範囲チェックの直接書き込み）
+    /// の 2 か所だけ。`checked_mut` は `sel_mut` と同じく触れた時点で常に進める（保守的側に倒す）。
+    /// `write_checked_for_range` は値が実際に変わったときだけ進める（範囲チェックは 1 打鍵で
+    /// 数十行に触れるが、多くは既に望む状態で変わらないため）。
+    ///
+    /// 版数は合流点 `checked_mut` で必ず進むので、`check_log` への記録を書き忘れた経路があっても
+    /// 「版数は進んだがログは `None`」となり、消費側（アクセシビリティ通知, #2237）がフォーカス行
+    /// への縮退通知で拾える＝無音にならない。
+    check_epoch: u64,
     /// 表示が変わった項目の記録（#1695）。[`Self::track_changes`] を呼んだ間だけ集まる。
     changes: ChangeLog,
+    /// チェック集合の変化を常時記録するログ（#2237）。[`Self::track_changes`] の囲いに依存せず、
+    /// 常に記録状態（`tracking: true`）を保つ。上限は [`MAX_CHANGED_ITEMS`] を共用する。
+    check_log: CheckLog,
     /// 範囲チェック（[`Self::extend_checks_over_range`]、#1423 M1）の土台となるチェック集合。
     ///
     /// **範囲開始時点のチェック集合**を控えたもの。範囲操作は「base ∪ (範囲内で protected でない行)」
@@ -215,6 +274,7 @@ impl SelectionManager {
     fn checked_mut(&mut self) -> &mut BTreeSet<usize> {
         self.range_base = None;
         self.range_applied = None;
+        self.check_epoch = self.check_epoch.wrapping_add(1);
         &mut self.checked
     }
 
@@ -240,6 +300,11 @@ impl SelectionManager {
         self.structure_epoch
     }
 
+    /// チェック集合の版数（#2237）。値が同じならチェック集合は変わっていない。
+    pub fn check_epoch(&self) -> u64 {
+        self.check_epoch
+    }
+
     /// 表示が変わった項目の記録を始める（#1695）。それまでの記録は捨てる。
     ///
     /// 入力 1 回ぶんを囲って使う（[`ItemListController`](crate::presentation::itemviews::controller::ItemListController)
@@ -257,6 +322,12 @@ impl SelectionManager {
         self.changes.take()
     }
 
+    /// チェック集合の変化の記録を取り出す（#2237）。[`Self::take_changes`] と違い常時記録なので、
+    /// 取り出したあとも記録状態を維持する（次の呼び出しからの変化をまた拾える）。
+    pub fn take_check_changes(&mut self) -> ItemChanges {
+        self.check_log.take()
+    }
+
     /// 並びが変わったことを記録する。[`Self::set_count`] / [`Self::remap`] から呼ぶ。
     ///
     /// `epoch` と同じく、実際に並びが変わったかは見ずに常に進める（保守的側に倒す）。取りこぼすと
@@ -272,6 +343,7 @@ impl SelectionManager {
     pub fn set_count(&mut self, count: usize) {
         // 並び替え・差し替えは項目の中身ごと変わる（#1695）。index の集合では表せないので全面。
         self.changes.mark_full();
+        self.check_log.mark_full();
         self.bump_structure();
         self.count = count;
         self.current = self.current.filter(|&i| i < count);
@@ -294,6 +366,7 @@ impl SelectionManager {
     ) {
         // 差分適用は index の意味そのものが変わる（#1695）。
         self.changes.mark_full();
+        self.check_log.mark_full();
         self.bump_structure();
         self.count = count;
         *self.sel_mut() = selected.into_iter().filter(|&i| i < count).collect();
@@ -310,6 +383,7 @@ impl SelectionManager {
     /// 一覧の差し替えに伴い全状態を初期化する。
     pub fn reset(&mut self) {
         self.changes.mark_full();
+        self.check_log.mark_full();
         self.current = None;
         self.set_anchor(None);
         self.sel_mut().clear();
@@ -483,6 +557,7 @@ impl SelectionManager {
         let count = self.count;
         // 写しへの巻き戻しは選択もチェックも丸ごと入れ替わる（#1695）。
         self.changes.mark_full();
+        self.check_log.mark_full();
         self.replace_selection(snapshot.selected.iter().copied());
         *self.checked_mut() = snapshot
             .checked
@@ -578,10 +653,13 @@ impl SelectionManager {
             return;
         }
         self.changes.mark(index);
-        if checked {
-            self.checked_mut().insert(index);
+        let changed = if checked {
+            self.checked_mut().insert(index)
         } else {
-            self.checked_mut().remove(&index);
+            self.checked_mut().remove(&index)
+        };
+        if changed {
+            self.check_log.mark(index);
         }
     }
 
@@ -591,6 +669,7 @@ impl SelectionManager {
             return;
         }
         self.changes.mark(index);
+        self.check_log.mark(index);
         if !self.checked_mut().remove(&index) {
             self.checked_mut().insert(index);
         }
@@ -599,6 +678,8 @@ impl SelectionManager {
     /// 全チェックを解除する。
     pub fn clear_checks(&mut self) {
         self.changes
+            .mark_all(self.checked.len(), self.checked.iter().copied());
+        self.check_log
             .mark_all(self.checked.len(), self.checked.iter().copied());
         self.checked_mut().clear();
     }
@@ -643,6 +724,8 @@ impl SelectionManager {
         };
         if changed {
             self.changes.mark(index);
+            self.check_log.mark(index);
+            self.check_epoch = self.check_epoch.wrapping_add(1);
         }
     }
 
@@ -1452,5 +1535,86 @@ mod tests {
             ItemChanges::Items(vec![10, 11, 12, 13]),
             "select_range_to の置き換えマーク＋新規チェック行だけが記録され、遠い行は含まれない"
         );
+    }
+
+    // ─── チェック集合の版数と常時記録（#2237） ─────────────────────────
+
+    #[test]
+    fn check_epoch_advances_on_every_check_write() {
+        let mut m = manager(10);
+
+        let mut prev = m.check_epoch();
+        let mut assert_advanced = |m: &SelectionManager, what: &str| {
+            assert_ne!(m.check_epoch(), prev, "check_epoch must advance on {what}");
+            prev = m.check_epoch();
+        };
+
+        m.set_checked(1, true);
+        assert_advanced(&m, "set_checked");
+        m.toggle_check(2);
+        assert_advanced(&m, "toggle_check");
+        m.clear_checks();
+        assert_advanced(&m, "clear_checks");
+
+        m.select_single(3);
+        m.select_range_to(5);
+        m.extend_checks_over_range(|_| false);
+        assert_advanced(&m, "extend_checks_over_range");
+
+        m.remap(10, [3, 4, 5], [3, 4, 5], Some(3), Some(3));
+        assert_advanced(&m, "remap");
+        m.restore(&SelectionSnapshot::default());
+        assert_advanced(&m, "restore");
+        m.reset();
+        assert_advanced(&m, "reset");
+    }
+
+    #[test]
+    fn check_changes_are_recorded_without_track_changes() {
+        let mut m = manager(10);
+        // `manager()` の `set_count` 自体が全面（#2237）を積むので、まず捨てる。
+        m.take_check_changes();
+        // `track_changes` を呼ばなくてもチェックの変化は常に記録される。
+        m.set_checked(3, true);
+        assert_eq!(m.take_check_changes(), ItemChanges::Items(vec![3]));
+    }
+
+    #[test]
+    fn setting_the_same_check_state_records_nothing() {
+        let mut m = manager(10);
+        m.set_checked(3, true);
+        m.take_check_changes();
+        // 既にチェック済みの行へもう一度 true を立てても値は変わらない。
+        m.set_checked(3, true);
+        assert_eq!(m.take_check_changes(), ItemChanges::None);
+    }
+
+    #[test]
+    fn check_changes_overflow_to_full_past_the_cap() {
+        let mut m = manager(1000);
+        m.take_check_changes(); // `set_count` の全面マークを捨てる（残すと実装に関係なく `Full` で通る）。
+        for index in 0..=MAX_CHANGED_ITEMS {
+            m.set_checked(index, true);
+        }
+        assert_eq!(m.take_check_changes(), ItemChanges::Full);
+
+        let mut m2 = manager(1000);
+        for index in 0..100 {
+            m2.set_checked(index, true);
+        }
+        m2.take_check_changes();
+        m2.clear_checks();
+        assert_eq!(m2.take_check_changes(), ItemChanges::Full);
+    }
+
+    #[test]
+    fn take_check_changes_keeps_recording() {
+        let mut m = manager(10);
+        m.take_check_changes(); // `set_count` の全面マークを捨てる。
+        m.set_checked(3, true);
+        assert_eq!(m.take_check_changes(), ItemChanges::Items(vec![3]));
+        // 取り出したあとも記録状態は続く（`track_changes` の再呼び出しは要らない）。
+        m.toggle_check(5);
+        assert_eq!(m.take_check_changes(), ItemChanges::Items(vec![5]));
     }
 }
