@@ -190,6 +190,7 @@ fn cannot_pump(kind: &ModalDialogKind) -> Option<&'static str> {
         | K::RenameItem { .. }
         | K::BatchRename { .. }
         | K::CreateDir { .. }
+        | K::ExcludeTransfer { .. }
         | K::Compress { .. }
         | K::Extract { .. }
         | K::Split { .. }

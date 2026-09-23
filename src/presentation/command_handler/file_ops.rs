@@ -112,6 +112,17 @@ dispatch_commands! {
         );
     }
 
+    // 除外してコピー / 移動（#1406）。除外パターンを尋ね、一致しないものだけを反対ペインへ
+    // 運ぶ。選択が空でも、ダイアログを開くこと自体は
+    // `FileOperationController::handle_transfer_excluding` の内側で判定する。
+    menu::IDM_EDIT_COPY_EXCLUDING | menu::IDM_EDIT_MOVE_EXCLUDING => {
+        FileOperationController::handle_transfer_excluding(
+            state,
+            window,
+            id_val == menu::IDM_EDIT_MOVE_EXCLUDING,
+        );
+    }
+
     // 条件付き削除（#2240）。保存したフィルターを選ぶポップアップを開き、選ばれた条件で
     // `handle_delete_filtered` へ進む。**開くのは投函してから**（#1725、条件付きコピー / 移動
     // と同じ）。

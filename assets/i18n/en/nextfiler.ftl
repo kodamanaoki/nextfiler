@@ -326,6 +326,9 @@ error-filtered-transfer-no-match = No selected item matches the saved filter
 error-filtered-transfer-unreadable-token = This saved filter has a condition whose value cannot be read: { $tokens }. Fix it in Settings > Saved Filters and try again
 error-filtered-transfer-no-condition = This saved filter has no condition to narrow the target
 error-filtered-transfer-unsupported-token = This saved filter uses { $tokens }, which cannot be used to narrow this operation. Remove it from the condition and try again
+# Copy/Move excluding patterns (#1406).
+error-exclude-pattern-path = This pattern cannot include a path separator (use a name only): { $pattern }
+error-excluded-transfer-all-excluded = All selected items match the exclude pattern, so nothing was transferred
 # Filtered delete (#2240). Recycle Bin listings and the pinned list are not writable file locations.
 error-filtered-delete-unsupported-location = Filtered delete isn't available in the Recycle Bin or the pinned list
 # Lift Folder Contents (#1439) only accepts folders.
@@ -368,6 +371,8 @@ cmd-edit-copy-as = Copy As
 cmd-edit-move-as = Move As
 cmd-edit-copy-filtered = Copy Filtered
 cmd-edit-move-filtered = Move Filtered
+cmd-edit-copy-excluding = Copy excluding patterns…
+cmd-edit-move-excluding = Move excluding patterns…
 cmd-edit-delete-filtered = Delete with Saved Filter
 cmd-edit-lift-contents = Lift Folder Contents
 cmd-clipboard-copy = Copy to Clipboard
@@ -829,6 +834,13 @@ archive-password-prompt = "{$name}" is password protected.
 archive-password-retry-prompt = Incorrect password. Enter the password for "{$name}" again.
 archive-password-entry-prompt = Enter the password for "{$name}".
 archive-password-label = Password
+
+# Exclude pattern dialog for Copy/Move excluding patterns (#1406)
+dialog-exclude-title-copy = Copy excluding patterns
+dialog-exclude-title-move = Move excluding patterns
+dialog-exclude-label = Exclude patterns
+dialog-exclude-hint = Separate multiple patterns with ;. Patterns match against the name with wildcards; add a trailing / to match folders only (example: *.tmp;node_modules/).
+
 op-split-title = Split File
 op-split-size-label = Part size
 # Notes shown in parentheses after a preset part size (e.g. "1440 KB (Floppy disk)").

@@ -680,6 +680,24 @@ history = [\"file:///C:/work\"]
                 assert_eq!(history.history, vec!["file:///C:/work"]);
                 assert_eq!(history.current_index, 0);
                 assert!(history.input_history.is_empty());
+                assert!(
+                    history.exclude_patterns.is_empty(),
+                    "exclude_patterns を省いた設定でも既定の空配列で読める（#1406）"
+                );
+            },
+        },
+        PartialCase {
+            name: "[history] に exclude_patterns が無くても他のキーは保たれる（#1406）",
+            toml: "\
+[history]
+history = [\"file:///C:/work\"]
+input_history = [\"C:\\\\typed\"]
+",
+            check: |config| {
+                let history = config.history.as_ref().expect("history が読めていない");
+                assert_eq!(history.history, vec!["file:///C:/work"]);
+                assert_eq!(history.input_history, vec!["C:\\typed"]);
+                assert!(history.exclude_patterns.is_empty());
             },
         },
         PartialCase {

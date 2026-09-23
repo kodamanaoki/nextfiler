@@ -169,7 +169,8 @@ NextFiler の機能要件・実行モデルに関する仕様です。
 #1400 で扱う予定です。名前付きで条件を保存し呼び出す機能（#1451）はトークンを増やさず、
 `[[saved_filters]]` への保存と[プリセットで絞り込み](operations/commands.md#プリセットで絞り込み) /
 [保存したフィルターで検索](operations/commands.md#保存したフィルターで検索)からの呼び出しで実現
-しました。
+しました。転送そのものの除外パターン（`;` 区切り・名前 1 段・末尾 `/` でフォルダー限定）は、
+検索トークンとは別の入口 `copy-excluding` / `move-excluding`（#1406）で扱います。
 
 詳細仕様: [インクリメンタルサーチ](operations/incremental_search.md) / [検索バックエンド](../development/search_backends.md)
 

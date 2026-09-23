@@ -1918,6 +1918,9 @@ pub(crate) unsafe fn open_modal_dialog(
             Kind::CreateDir { prefer_move } => {
                 FileOperationController::open_create_dir(hwnd, prefer_move)
             }
+            Kind::ExcludeTransfer { is_move } => {
+                FileOperationController::open_transfer_excluding(hwnd, is_move)
+            }
             Kind::AttributeChange { active_fs, items } => {
                 FilePropertiesController::open_attribute_change(hwnd, active_fs, items)
             }

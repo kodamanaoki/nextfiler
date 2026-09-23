@@ -105,6 +105,7 @@ impl HistoryManager {
             history,
             current_index,
             input_history,
+            exclude_patterns: Vec::new(),
         })
     }
 }
@@ -186,6 +187,7 @@ mod tests {
             input_history: vec!["path/1".to_string(), "path/2".to_string()],
             history: vec!["nav/1".to_string()],
             current_index: 0,
+            exclude_patterns: Vec::new(),
         };
 
         manager.load_state(&config).unwrap();
@@ -210,6 +212,7 @@ mod tests {
             input_history: vec!["old/1".to_string(), "old/2".to_string()],
             history: vec!["nav/old".to_string()],
             current_index: 0,
+            exclude_patterns: Vec::new(),
         };
         manager.load_state(&first).unwrap();
 
@@ -217,6 +220,7 @@ mod tests {
             input_history: vec!["new/1".to_string()],
             history: vec!["nav/new".to_string()],
             current_index: 0,
+            exclude_patterns: Vec::new(),
         };
         manager.load_state(&second).unwrap();
 
@@ -237,6 +241,7 @@ mod tests {
             ],
             history: vec![],
             current_index: 0,
+            exclude_patterns: Vec::new(),
         };
         manager.load_state(&config).unwrap();
 

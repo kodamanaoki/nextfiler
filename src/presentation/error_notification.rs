@@ -320,6 +320,17 @@ mod tests {
             Ok(None)
         }
 
+        fn show_exclude_pattern_dialog(
+            &self,
+            _parent: HWND,
+            _is_move: bool,
+            _initial: &str,
+            _history: &[String],
+            _h_font: windows::Win32::Graphics::Gdi::HFONT,
+        ) -> Option<String> {
+            None
+        }
+
         fn show_create_link_dialog(
             &self,
             _parent: HWND,

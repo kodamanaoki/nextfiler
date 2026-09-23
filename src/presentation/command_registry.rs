@@ -1044,6 +1044,38 @@ pub const COMMANDS: &[Command] = &[
         enabled: needs_movable_target,
         checked: None,
     },
+    // 除外してコピー / 移動（#1406）。その場で打った除外パターン（`;` 区切り、末尾 `/` で
+    // フォルダー限定）で、一致しないものだけを反対ペインへ運ぶ。`scope` と `enabled` は
+    // `copy` / `move` に揃える（ツリーのノードも対象になる）。メニューバー無し・既定キー無し
+    // （#1379 以降の方針）。
+    Command {
+        id: menu::IDM_EDIT_COPY_EXCLUDING,
+        name: "copy-excluding",
+        name_key: "cmd-edit-copy-excluding",
+        menu_key: None,
+        glyph: Some(glyph::COPY),
+        accel_key: None,
+        aliases: &["copy-with-exclude"],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::FileOps,
+        enabled: needs_target,
+        checked: None,
+    },
+    Command {
+        id: menu::IDM_EDIT_MOVE_EXCLUDING,
+        name: "move-excluding",
+        name_key: "cmd-edit-move-excluding",
+        menu_key: None,
+        glyph: Some(glyph::MOVE),
+        accel_key: None,
+        aliases: &["move-with-exclude"],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::FileOps,
+        enabled: needs_movable_target,
+        checked: None,
+    },
     // 条件付き削除（#2240。DOpus のフィルター付き削除相当）。保存したフィルター
     // （`[[saved_filters]]`）をポップアップで選び、一致するファイルだけをごみ箱へ送る
     // （フォルダー自体は消さない）。メニューバー無し・既定キー無し（#1379 以降の方針）。

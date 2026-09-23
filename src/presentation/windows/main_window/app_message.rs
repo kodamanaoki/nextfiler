@@ -881,6 +881,11 @@ pub enum ModalDialogKind {
     /// `prefer_move` は「選択項目をこのフォルダーへ移動する」の初期値（専用コマンドから
     /// 開いたときだけ真）。作る先はアクティブペインのカレントで、配送先が取り直す。
     CreateDir { prefer_move: bool },
+    /// 除外してコピー / 移動（#1406, ダイアログの投函は #1725 / #1942）。
+    ///
+    /// 対象はアクティブペインの選択・押した時点のもの。配送先が `WindowState` を取り直して
+    /// 除外パターン入力ダイアログを開き、確定したら反対ペインへ運ぶ。
+    ExcludeTransfer { is_move: bool },
     /// 属性変更（#1620）。対象は押した時点の選択で確定させる。
     AttributeChange {
         active_fs: std::sync::Arc<dyn crate::domain::FileSystem>,

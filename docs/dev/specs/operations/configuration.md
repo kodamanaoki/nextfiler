@@ -130,6 +130,7 @@ TOML へ直接シリアライズ／デシリアライズされる。
 | `history` | `Vec<String>` | 訪問したパスの履歴 |
 | `current_index` | `usize` | 履歴内の現在位置 |
 | `input_history` | `Vec<String>` | アドレスバーへの入力履歴 |
+| `exclude_patterns` | `Vec<String>` | 除外してコピー / 移動（`copy-excluding` / `move-excluding`, #1406）の入力履歴。先頭が最新、最大 20 件 |
 
 #### クラウドストレージ設定
 

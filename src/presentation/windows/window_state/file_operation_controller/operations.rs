@@ -116,6 +116,19 @@ enum SourceScope<'a> {
     Held,
     /// 利用者がその場で選んだ保存フィルターの条件で絞る（条件付きコピー / 移動, #1451）。
     Explicit(&'a str),
+    /// 利用者がその場で打った除外パターンで対象から落とす（除外してコピー / 移動, #1406）。
+    Exclude(&'a crate::domain::exclude_patterns::ExcludePatterns),
+}
+
+/// [`FileOperationController::transfer_paths_inner`] が対象を絞る材料（#1451 / #1406）。
+///
+/// [`SourceScope`] と役目が近いが、こちらは「その場で入力された生の絞り込み材料」を運ぶ
+/// ——[`SourceScope`] への変換は `transfer_paths_inner` の中でだけ行う。
+enum TransferFilter<'a> {
+    /// 条件付きコピー / 移動（#1451）。保存フィルターの条件。
+    Query(&'a str),
+    /// 除外してコピー / 移動（#1406）。その場で打った除外パターン。
+    Exclude(&'a crate::domain::exclude_patterns::ExcludePatterns),
 }
 
 /// 条件付きコピー / 移動（#1451）が保存フィルターの条件を断る理由。
@@ -177,6 +190,29 @@ pub(super) fn filtered_refusal_message(query: &str) -> Option<String> {
             crate::presentation::windows::window_state::OmnibarController::name_pattern_error_message(&e)
         }
     })
+}
+
+/// 除外パターン（#1406）に一致する行を `entries` から落とす。
+///
+/// `excludes(name, is_dir)` はファイル・フォルダーの両方に効きうる——落ちるのはツリー起点でも
+/// 一覧経路でも、直接選んだ項目そのものが一致したとき（フォルダーの配下は投入後にジョブ層
+/// `flatten_descend::expand_excluded` が展開しながら落とす）。
+fn retain_not_excluded(
+    entries: Vec<SelectionEntry>,
+    patterns: &crate::domain::exclude_patterns::ExcludePatterns,
+) -> Vec<SelectionEntry> {
+    entries
+        .into_iter()
+        .filter(|(_, name, _, is_dir)| !patterns.excludes(name, *is_dir))
+        .collect()
+}
+
+/// 除外パターンの入力履歴（#1406）へ `entry` を積む。既に同じ文字列（大小文字区別・完全一致）
+/// があれば先頭へ移し、無ければ先頭に足す。最大 20 件で、溢れた末尾は落とす。
+fn push_exclude_history(history: &mut Vec<String>, entry: &str) {
+    history.retain(|existing| existing != entry);
+    history.insert(0, entry.to_string());
+    history.truncate(20);
 }
 
 /// 新規フォルダー作成ダイアログを開く前（区間 1）に揃えた材料（#1942）。
@@ -3433,6 +3469,22 @@ impl FileOperationController {
         Self::selection_sources_inner(state, placement, true, SourceScope::Explicit(query))
     }
 
+    /// [`Self::selection_transfer_sources_with_tag_keys`] と同じだが、利用者がその場で打った
+    /// 除外パターン（#1406）で対象から落とす——フォルダーの項目には除外パターンをマスクとして
+    /// 付け、一覧・ツリーで直接選んだ項目のうち一致するものは最初から落とす
+    /// （[`retain_not_excluded`]）。
+    ///
+    /// 呼んでよいのは除外してコピー / 移動（`copy-excluding` / `move-excluding`）の入口だけ。
+    /// 保持フィルター・条件付き転送のマスクとは重ねない——ここで効くのは打った除外パターン
+    /// だけである。
+    pub(super) fn selection_transfer_sources_excluded_with_tag_keys(
+        state: &mut WindowState,
+        placement: TransferPlacement,
+        patterns: &crate::domain::exclude_patterns::ExcludePatterns,
+    ) -> Result<(Vec<TransferSource>, TagSourceKeys), SourceResolveFailure> {
+        Self::selection_sources_inner(state, placement, true, SourceScope::Exclude(patterns))
+    }
+
     /// [`Self::selection_transfer_sources`] /
     /// [`Self::selection_transfer_sources_with_tag_keys`] /
     /// [`Self::selection_transfer_sources_scoped_with_tag_keys`] の本体。
@@ -3483,6 +3535,11 @@ impl FileOperationController {
                 if state.ui.layout_state.last_focused_pane != FocusedPane::TreeView =>
             {
                 Self::pane_selection_entries_matching(state, query)
+            }
+            // 除外パターン（#1406）はツリー起点でも一覧経路でも同じ規則で落とす——名前 1 段の
+            // 照合なので、条件付き転送（#1451）のように一覧限定の絞り込みにする理由が無い。
+            SourceScope::Exclude(patterns) => {
+                retain_not_excluded(Self::selection_operation_entries(state), patterns)
             }
             _ => Self::selection_operation_entries(state),
         };
@@ -3545,26 +3602,28 @@ impl FileOperationController {
             _ => crate::domain::file_name::DEFAULT_FLATTEN_SEPARATOR,
         };
         let mut sources = Self::apply_placement(sources, &items, placement, separator);
-        // マスク（#2229 / #1451）は最後に付ける。フォルダーの項目にだけ載せる（トップレベルで
-        // 直接選んだファイルは `TransferSource::subtree` の doc のとおり絞らない——条件付きの転送では
-        // 上で既に落としてある）。
-        let mask = match scope {
+        // 配下を絞る条件（#2229 / #1451 / #1406）は最後に付ける。フォルダーの項目にだけ載せる
+        // （トップレベルで直接選んだファイルは `TransferSource::subtree` の doc のとおり
+        // 絞らない——条件付き転送・除外してコピー / 移動では上で既に落としてある）。
+        let subtree: Option<SubtreeFilter> = match scope {
             SourceScope::Unscoped => None,
             SourceScope::Held if list_scope => {
                 crate::presentation::windows::window_state::OmnibarController::held_scope_mask(
                     state,
                 )
+                .map(SubtreeFilter::Include)
             }
             SourceScope::Held => None,
-            SourceScope::Explicit(query) => Some(query.to_string()),
+            SourceScope::Explicit(query) => Some(SubtreeFilter::Include(query.to_string())),
+            SourceScope::Exclude(patterns) => Some(SubtreeFilter::Exclude(patterns.clone())),
         };
-        if let Some(mask) = mask {
+        if let Some(subtree) = subtree {
             sources = sources
                 .into_iter()
                 .zip(&items)
                 .map(|(source, (_, _, _, is_dir))| {
                     if *is_dir {
-                        source.with_subtree(Some(SubtreeFilter::Include(mask.clone())))
+                        source.with_subtree(Some(subtree.clone()))
                     } else {
                         source
                     }
@@ -3809,7 +3868,98 @@ impl FileOperationController {
             is_move,
             TransferPlacement::Flat,
             false,
-            Some(query),
+            Some(TransferFilter::Query(query)),
+        );
+    }
+
+    /// 除外してコピー / 移動（#1406）。`copy-excluding` / `move-excluding` の入口。
+    ///
+    /// 選択が空なら黙って戻る（`handle_transfer_filtered` と同じ規則）。**ダイアログを開くのは
+    /// 投函してから**（[`Self::open_transfer_excluding`]）——`&mut WindowState` を握ったままでは
+    /// モーダルを開けない（[`Self::confirm_transfer_and_submit`] / `ArchivePasswordController::open_entry`
+    /// と同じ作法、#1725 / #1942）。
+    pub fn handle_transfer_excluding(state: &mut WindowState, window: HWND, is_move: bool) {
+        if Self::selection_operation_items(state).is_empty() {
+            LayoutController::restore_focus(state);
+            return;
+        }
+        Self::post_modal(window, ModalDialogKind::ExcludeTransfer { is_move });
+    }
+
+    /// 除外してコピー / 移動の本体（[`ModalDialogKind::ExcludeTransfer`] の配送先, #1942）。
+    ///
+    /// 借用を「開く前 / モーダル中 / 閉じた後」の 3 区間へ割る（`open_create_dir` と同じ形）。
+    ///
+    /// # Safety
+    ///
+    /// UI スレッドから呼ぶこと。`window` はメインウィンドウであること。
+    pub(crate) unsafe fn open_transfer_excluding(window: HWND, is_move: bool) {
+        use crate::domain::exclude_patterns::{ExcludePatternError, ExcludePatterns};
+
+        // --- 1. 開く前 ---
+        let Some(state) = (unsafe { popup_host::state_of(window) }) else {
+            return;
+        };
+        let dialog_service = state.services.dialog_service.clone();
+        let font = state.ui.theme_state.ui_font.unwrap_or_default();
+        let history = state
+            .services
+            .config_repository
+            .as_ref()
+            .map(|repo| repo.load().history.unwrap_or_default().exclude_patterns)
+            .unwrap_or_default();
+        let initial = history.first().cloned().unwrap_or_default();
+
+        // --- 2. モーダル中: `WindowState` の借用はゼロ ---
+        let input =
+            dialog_service.show_exclude_pattern_dialog(window, is_move, &initial, &history, font);
+
+        // --- 3. 閉じた後: 取り直してから続きをやる ---
+        let Some(state) = (unsafe { popup_host::state_of(window) }) else {
+            return;
+        };
+        let Some(input) = input else {
+            LayoutController::restore_focus(state);
+            return;
+        };
+        let patterns = match ExcludePatterns::parse(&input) {
+            Ok(Some(patterns)) => patterns,
+            // 空入力（`;` だけ等）は絞る材料が無いので何もしない——「押しても何も起きない」
+            // より、空欄で確定させたこと自体が「除外しない」という意思表示になる。
+            Ok(None) => {
+                LayoutController::restore_focus(state);
+                return;
+            }
+            Err(ExcludePatternError::PathSeparator(pattern)) => {
+                crate::presentation::error_notification::ErrorPresenter::post_message(
+                    window,
+                    &crate::fl!("error-title-default"),
+                    &crate::fl!("error-exclude-pattern-path", pattern = pattern),
+                );
+                LayoutController::restore_focus(state);
+                return;
+            }
+        };
+
+        // 読めた入力は履歴へ保存する（#1406）。原文（`patterns.source()`）を先頭へ、重複は
+        // 除去、最大 20 件。
+        if let Some(repo) = state.services.config_repository.as_ref() {
+            let mut config = repo.load();
+            let mut history_config = config.history.clone().unwrap_or_default();
+            push_exclude_history(&mut history_config.exclude_patterns, patterns.source());
+            config.history = Some(history_config);
+            if let Err(e) = repo.save(&config) {
+                log::warn!("除外パターン履歴の保存に失敗: {e}");
+            }
+        }
+
+        Self::transfer_paths_inner(
+            state,
+            window,
+            is_move,
+            TransferPlacement::Flat,
+            false,
+            Some(TransferFilter::Exclude(&patterns)),
         );
     }
 
@@ -3945,7 +4095,7 @@ impl FileOperationController {
         is_move: bool,
         placement: TransferPlacement,
         rename: bool,
-        filter: Option<&str>,
+        filter: Option<TransferFilter<'_>>,
     ) {
         let active_index = state.ui.pane_manager.active_pane_index();
         // 選択が空なら黙って戻る。**ルート判定より前**に置くこと——空の選択に対して
@@ -3989,8 +4139,11 @@ impl FileOperationController {
         // 対象の FS を引けなかった（ツリーならサインアウト・接続断 #1545、合成一覧ならそのピンの
         // サービスを解決できない #1644）ときは合流点（#2115）へ倒す。
         let resolved = match filter {
-            Some(query) => {
+            Some(TransferFilter::Query(query)) => {
                 Self::selection_transfer_sources_filtered_with_tag_keys(state, placement, query)
+            }
+            Some(TransferFilter::Exclude(patterns)) => {
+                Self::selection_transfer_sources_excluded_with_tag_keys(state, placement, patterns)
             }
             None => Self::selection_transfer_sources_scoped_with_tag_keys(state, placement),
         };
@@ -4001,13 +4154,20 @@ impl FileOperationController {
                 return;
             }
         };
-        // 条件付きの転送（#1451）で、直接選んだファイルが全部条件から外れた。選択は空でないので
-        // 黙って戻ると「押しても何も起きない」になる——理由を知らせる。
-        if filter.is_some() && sources.is_empty() {
+        // 条件付きの転送（#1451）/ 除外してコピー・移動（#1406）で、対象が全部条件から外れた
+        // （または除外パターンに一致した）。選択は空でないので黙って戻ると「押しても何も
+        // 起きない」になる——理由を知らせる。断り文言はどちらで絞ったかで変える。
+        if sources.is_empty()
+            && let Some(filter) = &filter
+        {
+            let message = match filter {
+                TransferFilter::Query(_) => crate::fl!("error-filtered-transfer-no-match"),
+                TransferFilter::Exclude(_) => crate::fl!("error-excluded-transfer-all-excluded"),
+            };
             crate::presentation::error_notification::ErrorPresenter::post_message(
                 window,
                 &crate::fl!("error-title-default"),
-                &crate::fl!("error-filtered-transfer-no-match"),
+                &message,
             );
             LayoutController::restore_focus(state);
             return;
@@ -12276,6 +12436,144 @@ mod tests {
             filtered_transfer_refusal("m/^img"),
             Some(FilteredTransferRefusal::BadPattern(_))
         ));
+    }
+
+    /// 除外パターンに一致する行は落ちる（#1406）。落ちる条件: フォルダー `node_modules` が
+    /// 残る、ファイル `b.tmp` が残る、名前が同じでも種別違い（ファイルの `node_modules`）が
+    /// 誤って落ちる。
+    #[test]
+    fn retain_not_excluded_drops_matching_rows() {
+        use crate::domain::exclude_patterns::ExcludePatterns;
+
+        let patterns = ExcludePatterns::parse("*.tmp;node_modules/")
+            .unwrap()
+            .unwrap();
+        let entries: Vec<SelectionEntry> = vec![
+            (
+                PathBuf::from("C:\\proj\\a.txt"),
+                "a.txt".to_string(),
+                None,
+                false,
+            ),
+            (
+                PathBuf::from("C:\\proj\\b.tmp"),
+                "b.tmp".to_string(),
+                None,
+                false,
+            ),
+            (
+                PathBuf::from("C:\\proj\\node_modules"),
+                "node_modules".to_string(),
+                None,
+                true,
+            ),
+            (
+                PathBuf::from("C:\\proj\\node_modules.txt"),
+                "node_modules".to_string(),
+                None,
+                false,
+            ),
+        ];
+
+        let kept = retain_not_excluded(entries, &patterns);
+        let names: Vec<&str> = kept.iter().map(|(_, name, _, _)| name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["a.txt", "node_modules"],
+            "*.tmp のファイルと、フォルダーの node_modules だけが落ち、\
+             同名でもファイルの node_modules は残る（dir_only はフォルダーにだけ効く）"
+        );
+        assert!(
+            kept.iter().any(|(_, _, _, is_dir)| !*is_dir),
+            "残った node_modules はファイル側（is_dir=false）である"
+        );
+    }
+
+    /// 除外パターンで絞ったとき、フォルダーの項目にだけ `SubtreeFilter::Exclude` が付き、
+    /// ファイルには付かない（#1406。保持フィルター・条件付き転送のマスク付与と同型）。
+    #[test]
+    fn exclude_scope_attaches_to_folders_only() {
+        use crate::domain::exclude_patterns::ExcludePatterns;
+        use crate::presentation::windows::window_state::pane_test_support::create_test_state_with_fs;
+        use crate::tests::mocks::{MockFileSystem, MockListView};
+        use std::sync::Arc;
+
+        let mut state = create_test_state_with_fs(Arc::new(MockFileSystem::new(vec![])));
+        state.ui.pane_manager.set_active_pane_index(0);
+        state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
+
+        let items = [("C:\\proj\\src", true), ("C:\\proj\\readme.md", false)];
+        let lv = MockListView::new();
+        for (i, (path, is_dir)) in items.iter().enumerate() {
+            let name = std::path::Path::new(path)
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let file_type = if *is_dir {
+                crate::domain::file_system::FileType::Directory
+            } else {
+                crate::domain::file_system::FileType::File
+            };
+            lv.model_items
+                .lock()
+                .unwrap()
+                .push(crate::domain::file_system::FileItem::new(
+                    name,
+                    PathBuf::from(*path),
+                    file_type,
+                    0,
+                    None,
+                    0,
+                ));
+            lv.checked_indices.lock().unwrap().push(i as i32);
+        }
+        *lv.item_count.lock().unwrap() = items.len() as i32;
+        state.ui.pane_manager.panes[0].active_tab_mut().list_view = Some(Box::new(lv));
+
+        let patterns = ExcludePatterns::parse("*.log").unwrap().unwrap();
+        let (sources, _) =
+            FileOperationController::selection_transfer_sources_excluded_with_tag_keys(
+                &mut state,
+                TransferPlacement::Flat,
+                &patterns,
+            )
+            .expect("通常の一覧は転送元にできる");
+
+        assert_eq!(sources.len(), 2, "一致しない行はどちらも残る");
+        let subtrees: Vec<bool> = sources.iter().map(|s| s.subtree.is_some()).collect();
+        assert_eq!(
+            subtrees,
+            vec![true, false],
+            "フォルダーにだけ SubtreeFilter::Exclude が付き、トップレベルのファイルには付かない"
+        );
+        assert!(matches!(
+            sources[0].subtree,
+            Some(SubtreeFilter::Exclude(_))
+        ));
+    }
+
+    /// 除外パターンの入力履歴（#1406）は、重複を先頭へ移し、最大 20 件で末尾を落とす。
+    /// 落ちる条件: 重複を追加へ回す、21 件目を積んでも 20 件のまま収まらない。
+    #[test]
+    fn push_exclude_history_moves_to_front_dedupes_and_caps() {
+        let mut history: Vec<String> = Vec::new();
+        push_exclude_history(&mut history, "*.tmp");
+        push_exclude_history(&mut history, "node_modules/");
+        assert_eq!(history, vec!["node_modules/", "*.tmp"]);
+
+        // 既にある値を積むと、追加されず先頭へ移る。
+        push_exclude_history(&mut history, "*.tmp");
+        assert_eq!(history, vec!["*.tmp", "node_modules/"]);
+
+        // 21 件目で末尾（最古）が落ちる。
+        let mut history: Vec<String> = (0..20).map(|i| format!("pattern{i}")).collect();
+        push_exclude_history(&mut history, "new-pattern");
+        assert_eq!(history.len(), 20, "20 件を超えない");
+        assert_eq!(history[0], "new-pattern");
+        assert!(
+            !history.contains(&"pattern19".to_string()),
+            "最古（末尾）の pattern19 が落ちる"
+        );
     }
 
     /// 条件付きの転送（#1451）は、フォルダーに条件のマスクを付け、直接選んだファイルは
