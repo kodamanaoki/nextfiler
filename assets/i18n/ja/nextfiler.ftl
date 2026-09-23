@@ -273,6 +273,10 @@ status-selection-simple = {$count} 個選択
 status-folder-size = フォルダーサイズ {$size}
 status-folder-size-partial = フォルダーサイズ {$size}（一部読み取れず）
 status-folder-size-computing = フォルダーサイズ 計算中... {$size}
+# 保持フィルター（#1347）のマスク付きで測ったとき（#2229）。配下は照合語に一致したファイルだけの合計。
+status-folder-size-masked = フォルダーサイズ {$size}（マスク {$mask}）
+status-folder-size-masked-partial = フォルダーサイズ {$size}（マスク {$mask}・一部読み取れず）
+status-folder-size-masked-computing = フォルダーサイズ 計算中... {$size}（マスク {$mask}）
 # ステータスバーとドライブバー（ドロップダウン項目 / ツールチップ）で共有（#680, #881）。
 status-disk = 空き {$free} / 全体 {$total}
 # ドライブバーのツールチップ（#881）。$capacity は整形済みの status-disk 文字列。

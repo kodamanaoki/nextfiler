@@ -125,6 +125,7 @@ fn size_job(
         fs: fs.clone(),
         collected: collected.clone(),
         notifier: notifier.clone(),
+        mask: None,
     };
     (job, notifier, collected)
 }
@@ -241,7 +242,7 @@ fn an_empty_target_list_does_not_create_a_job() {
     ));
     let fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
 
-    let id = jm.request_folder_size(Vec::new(), fs, Arc::new(Mutex::new(Vec::new())));
+    let id = jm.request_folder_size(Vec::new(), fs, Arc::new(Mutex::new(Vec::new())), None);
 
     assert!(id.is_none());
 }

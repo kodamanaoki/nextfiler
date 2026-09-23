@@ -47,6 +47,10 @@ pub struct FolderSizeState {
     pub totals: FolderSizeTotals,
     /// まだ走査中か。ステータスバーが「計算中」と「結果」を出し分けるのに使う。
     pub running: bool,
+    /// 保持フィルター（#1347・#2229）のマスク付きで測ったなら、その照合語。
+    /// `Some` なら [`FolderSizeController::apply_to_size_column`] はサイズ列へ書かない
+    /// （理由は同メソッドのドキュメント）。
+    pub mask: Option<String>,
 }
 
 pub struct FolderSizeController;
@@ -77,12 +81,13 @@ impl FolderSizeController {
         // ステータスバー 1 か所しか無いので、2 本走ると数字が交互に書き換わる）。
         Self::cancel_in_flight(state);
 
+        let mask = Self::scope_mask(state);
         let collected = Arc::new(Mutex::new(Vec::new()));
         let Some(job_id) = state
             .services
             .job_manager
             .as_ref()
-            .and_then(|jm| jm.request_folder_size(targets, fs, collected.clone()))
+            .and_then(|jm| jm.request_folder_size(targets, fs, collected.clone(), mask.clone()))
         else {
             return;
         };
@@ -94,8 +99,17 @@ impl FolderSizeController {
             collected,
             totals: FolderSizeTotals::default(),
             running: true,
+            mask,
         });
         super::StatusUiController::update_status_info(state);
+    }
+
+    /// 保持フィルター（#1347）の照合語を、フォルダーサイズ計算の配下展開にも効かせるかを
+    /// 決める（#2229）。
+    ///
+    /// TODO(#2229 M4): 設定 `[filter] held_scopes_operations` と保持語から組む。
+    fn scope_mask(_state: &WindowState) -> Option<String> {
+        None
     }
 
     /// 走査ジョブからの通知（途中経過・完了・中断）を受ける。
@@ -180,10 +194,18 @@ impl FolderSizeController {
     /// 出し先は**表示（サイズ列のセルテキスト）と比較キー（数値）の 2 つ**で、同じ 1 回の走査から
     /// 両方へ配る。文字列だけでは並べ替えられず、数値だけではフォルダー行の ` <dir>` が残るため、
     /// どちらか片方に寄せることはできない。
+    ///
+    /// **マスク付きで測った結果はサイズ列へ書かない（#2229）。** 保持フィルターを解除した後も、
+    /// マスクで絞った値がそのフォルダーの「サイズ」として一覧に残ってしまう——絞った値は
+    /// マスクという前提込みの数字であって、フォルダーそのものの合計ではない。結果はステータス
+    /// バー（マスク付きの文言）だけで見せる。
     fn apply_to_size_column(state: &mut WindowState) {
         let Some(current) = state.ui.folder_size.as_ref() else {
             return;
         };
+        if current.mask.is_some() {
+            return;
+        }
         let pane_index = current.pane_index;
         let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
             return;
@@ -318,7 +340,20 @@ mod tests {
             collected: Arc::new(Mutex::new(entries)),
             totals: FolderSizeTotals::default(),
             running: true,
+            mask: None,
         });
+        (state, cells)
+    }
+
+    /// [`state_with_measurement`] と同じだが、マスク付き（保持フィルターの照合語で絞った）
+    /// 計算として据える。
+    fn state_with_masked_measurement(
+        items: Vec<FileItem>,
+        entries: Vec<FolderSizeEntry>,
+        mask: &str,
+    ) -> (WindowState, MeasurementHandles) {
+        let (mut state, cells) = state_with_measurement(items, entries);
+        state.ui.folder_size.as_mut().unwrap().mask = Some(mask.to_string());
         (state, cells)
     }
 
@@ -354,6 +389,32 @@ mod tests {
         assert!(
             !cells.contains_key(&(1, columns::SIZE)),
             "測っていない行には書かない: {cells:?}"
+        );
+    }
+
+    /// マスク付き（保持フィルターの照合語で絞った）結果はサイズ列へ書かない（#2229）。
+    /// 保持を解除した後もマスクで絞った値がフォルダーの「サイズ」として残ってしまうため。
+    #[test]
+    fn masked_result_is_not_written_to_the_size_column() {
+        let (mut state, handles) = state_with_masked_measurement(
+            vec![dir_item("sub")],
+            vec![entry("sub", 12_345)],
+            "*.jpg",
+        );
+
+        FolderSizeController::handle_update(&mut state, finished(12_345));
+
+        assert!(
+            handles.cells.lock().unwrap().is_empty(),
+            "マスク付きの結果はサイズ列へ書いてはならない"
+        );
+        assert!(
+            handles.measured.lock().unwrap().is_empty(),
+            "マスク付きの結果は並べ替えの比較キーにも載せてはならない"
+        );
+        assert!(
+            !state.ui.folder_size.as_ref().unwrap().running,
+            "列へ書けなくても計算自体は終わっている"
         );
     }
 
@@ -587,6 +648,7 @@ mod tests {
                 ..Default::default()
             },
             running: true,
+            mask: None,
         });
         (state, job_id)
     }
@@ -721,6 +783,7 @@ mod tests {
             collected: Arc::new(Mutex::new(Vec::new())),
             totals: FolderSizeTotals::default(),
             running: true,
+            mask: None,
         });
         assert!(state.services.job_manager.is_none());
         (state, job_id)

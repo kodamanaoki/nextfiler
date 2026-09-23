@@ -273,6 +273,11 @@ status-selection-simple = {$count} selected
 status-folder-size = Folder size {$size}
 status-folder-size-partial = Folder size {$size} (partly unreadable)
 status-folder-size-computing = Folder size calculating... {$size}
+# Held filter (#1347) mask applied to the scan (#2229). The subtree total only counts files
+# matching the held query.
+status-folder-size-masked = Folder size {$size} (mask {$mask})
+status-folder-size-masked-partial = Folder size {$size} (mask {$mask}, partly unreadable)
+status-folder-size-masked-computing = Folder size calculating... {$size} (mask {$mask})
 # Shared by the status bar and the drive bar (dropdown items / tooltip) (#680, #881).
 status-disk = Free {$free} / {$total}
 # Drive bar tooltip (#881). $capacity is the already-formatted status-disk text.
