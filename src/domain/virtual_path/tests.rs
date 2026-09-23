@@ -2237,6 +2237,18 @@ round_trip_table! {
             ),
             "search://file:///C:/Users/foo?q=report&modified_before=2026-02-01&size=%3E10MB&attr=hidden%2Csystem&attr=readonly",
         ),
+        // 複数フォルダー基点（in）・除外パターン（exclude, #1400）。in は要素ごとに
+        // 同じキーを繰り返す（タグと同じ形）。
+        rt(
+            "search_in_and_exclude",
+            search_of(
+                VirtualPath::Physical(PathBuf::from(r"C:\Users\foo")),
+                super::SearchQuery::parse_omnibar_text(
+                    r"report in:src;D:\data exclude:node_modules/;*.tmp",
+                ),
+            ),
+            "search://file:///C:/Users/foo?q=report&in=src&in=D%3A%5Cdata&exclude=node_modules%2F%3B%2A.tmp",
+        ),
         // base 自身がクエリを持つ場合は `base=` へ退避して境界の衝突を避ける（#1026）。
         rt(
             "search_sharepoint_sharing_link_base",
@@ -4666,6 +4678,45 @@ fn test_from_string_search_ignores_unknown_empty_value() {
         panic!("expected Search");
     };
     assert!(!query.empty_folders);
+    assert_eq!(vp.to_canonical_url(), "search://file:///C:/work?q=a");
+}
+
+// ─── 複数フォルダー基点（in） / 除外パターン（exclude, #1400） ─────────
+
+/// `in` を複数、`exclude` を持つ URL の往復（`round_trip_cases()` の代表ケースの補完）。
+#[test]
+fn search_url_round_trips_in_and_exclude() {
+    let vp = VirtualPath::Search {
+        base: Box::new(VirtualPath::Physical(PathBuf::from(r"C:\Users\foo"))),
+        query: super::SearchQuery::parse_omnibar_text(
+            r"report in:src;D:\data exclude:node_modules/;*.tmp",
+        ),
+    };
+    let url = vp.to_canonical_url();
+    assert_eq!(VirtualPath::from_string(&url), vp);
+}
+
+/// `in` / `exclude` を含まない URL は従来（#482〜#1356）と一字一句同じ。
+#[test]
+fn search_url_without_in_or_exclude_is_unchanged() {
+    let vp = VirtualPath::Search {
+        base: Box::new(VirtualPath::Physical(PathBuf::from(r"C:\Users\foo"))),
+        query: super::SearchQuery::parse_omnibar_text("report type:pdf after:2026-01-01"),
+    };
+    assert_eq!(
+        vp.to_canonical_url(),
+        "search://file:///C:/Users/foo?q=report&type=pdf&modified_since=2026-01-01"
+    );
+}
+
+#[test]
+fn test_from_string_search_ignores_unreadable_exclude_value() {
+    // `/` が末尾以外にある値は不正（#1400 / #1406）。条件なし扱いで URL からも消える。
+    let vp = VirtualPath::from_string("search://file:///C:/work?q=a&exclude=a%2Fb");
+    let super::VirtualPath::Search { query, .. } = &vp else {
+        panic!("expected Search");
+    };
+    assert!(query.exclude.is_empty());
     assert_eq!(vp.to_canonical_url(), "search://file:///C:/work?q=a");
 }
 

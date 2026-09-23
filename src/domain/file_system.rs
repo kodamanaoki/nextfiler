@@ -253,6 +253,9 @@ pub struct RelativeLocation {
     display: Arc<str>,
     /// この所在フォルダーの**正規ロケーション**（#1947）。組めない場所では `None`。
     location: Option<Arc<VirtualPath>>,
+    /// 組み立てに使った区切り文字（#1400）。[`under`](Self::under) が別の所在と連結して
+    /// [`display`](Self::display) を組み直すときに要る。
+    separator: char,
 }
 
 impl RelativeLocation {
@@ -288,6 +291,7 @@ impl RelativeLocation {
             segments: Arc::from(segments),
             display: Arc::from(display),
             location: None,
+            separator,
         })
     }
 
@@ -361,6 +365,30 @@ impl RelativeLocation {
     /// 階層再現（#1645）はこの値を見ない。
     pub fn location(&self) -> Option<&VirtualPath> {
         self.location.as_deref()
+    }
+
+    /// `prefix` の下にこの所在を連結する（複数フォルダー基点検索 #1400）。
+    ///
+    /// `prefix` は基点（`in:` の 1 要素）が検索の宛先から見てどこにあるかを表す所在、
+    /// `self` はその基点を起点にした走査で得た所在。組んだ結果の segments は
+    /// `prefix` のセグメント列に `self` のセグメント列を続けたもの。表示専用の頭
+    /// （[`root`](Self::root)）は `prefix` のものを引き継ぐ——`self` は `prefix` を起点にした
+    /// 走査で作られるため、絶対所在の頭を持つとしても `prefix` 側にしか無い。
+    ///
+    /// [`location`](Self::location) は `self` の方が深い（より正確な）所在なので優先し、
+    /// 持たなければ `prefix` の物を引き継ぐ。
+    pub fn under(&self, prefix: &RelativeLocation) -> RelativeLocation {
+        let mut segments: Vec<Arc<str>> = prefix.segments.to_vec();
+        segments.extend(self.segments.iter().cloned());
+        let separator = self.separator;
+        let display = compose(prefix.root.as_deref(), &segments, separator);
+        RelativeLocation {
+            root: prefix.root.clone(),
+            segments: Arc::from(segments),
+            display: Arc::from(display),
+            location: self.location.clone().or_else(|| prefix.location.clone()),
+            separator,
+        }
     }
 }
 
@@ -2911,6 +2939,45 @@ mod tests {
             Some(VirtualPath::from_string("box://0:Box/1:報告").to_canonical_url())
         );
         assert!(base.location().is_none(), "元の値は変わらない");
+    }
+
+    /// [`RelativeLocation::under`] は `prefix` のセグメント列の下へ `self` を続け、
+    /// 表示は連結し直す（複数フォルダー基点検索 #1400）。
+    #[test]
+    fn relative_location_under_prefixes_segments_and_keeps_location() {
+        let prefix = RelativeLocation::new(vec![Arc::from("Documents")], '\\').expect("空でない");
+        let inner = RelativeLocation::new(vec![Arc::from("sub"), Arc::from("file.txt")], '\\')
+            .expect("空でない");
+        let combined = inner.under(&prefix);
+        assert_eq!(
+            combined.segments(),
+            [
+                Arc::from("Documents"),
+                Arc::from("sub"),
+                Arc::from("file.txt")
+            ]
+        );
+        assert_eq!(combined.display(), "Documents\\sub\\file.txt");
+
+        // self の location があればそちらを優先する。
+        let inner_with_location = inner
+            .clone()
+            .with_location(Some(VirtualPath::from_string(r"C:\work\sub\file.txt")));
+        let combined = inner_with_location.under(&prefix);
+        assert_eq!(
+            combined.location().map(|l| l.to_canonical_url()),
+            Some(VirtualPath::from_string(r"C:\work\sub\file.txt").to_canonical_url())
+        );
+
+        // self に location が無ければ prefix の location を引き継ぐ。
+        let prefix_with_location = prefix
+            .clone()
+            .with_location(Some(VirtualPath::from_string(r"C:\work\Documents")));
+        let combined = inner.under(&prefix_with_location);
+        assert_eq!(
+            combined.location().map(|l| l.to_canonical_url()),
+            Some(VirtualPath::from_string(r"C:\work\Documents").to_canonical_url())
+        );
     }
 
     /// [`RelativeLocation::from_joined`] は連結済みの文字列を割る。**区切りを名前に含められない

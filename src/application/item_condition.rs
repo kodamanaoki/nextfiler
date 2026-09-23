@@ -29,6 +29,8 @@
 //! | `content:` | 中身を読む必要がある |
 //! | `empty:` | 配下の再帰走査が要る |
 //! | `tag:` | 付与表を参照する（ルールの評価がルールの評価を呼ぶ循環になりうる） |
+//! | `in:` | 走査の起点は検索にしか意味が無い（#1400。転送の展開は名前しか見ない） |
+//! | `exclude:` | 配下を除く判定は検索の走査が担う（#1400。転送の展開は名前しか見ない） |
 
 use crate::domain::file_system::FileItem;
 use crate::domain::name_matcher::NameMatcher;
@@ -49,7 +51,8 @@ pub struct ParsedCondition {
     pub condition: ItemCondition,
     /// 落とした後の `SearchQuery`。保存する側（タグ自動付与ルール）が条件文字列へ戻すために持つ。
     pub query: SearchQuery,
-    /// 落としたトークンのキー（`content` / `empty` / `tag`）。落とさなかったときは空。
+    /// 落としたトークンのキー（`content` / `empty` / `tag` / `in` / `exclude`）。落とさなかった
+    /// ときは空。
     pub dropped: Vec<&'static str>,
 }
 
@@ -71,6 +74,14 @@ impl ItemCondition {
         if !query.tags.is_empty() {
             query.tags = Vec::new();
             dropped.push("tag");
+        }
+        if !query.roots.is_empty() {
+            query.roots = Vec::new();
+            dropped.push("in");
+        }
+        if !query.exclude.is_empty() {
+            query.exclude = String::new();
+            dropped.push("exclude");
         }
         let condition = Self::from_query(&query);
         ParsedCondition {
@@ -210,6 +221,16 @@ mod tests {
         let mut small_hidden = item("b.txt", FileType::File, 100);
         small_hidden.attributes = 0x2;
         assert!(!matches(&parsed.condition, &small_hidden));
+    }
+
+    #[test]
+    fn in_and_exclude_are_dropped() {
+        let parsed = ItemCondition::parse("*.bak in:src;other exclude:node_modules/ type:txt");
+        assert_eq!(parsed.dropped, vec!["in", "exclude"]);
+        assert!(parsed.query.roots.is_empty());
+        assert!(parsed.query.exclude.is_empty());
+        assert!(parsed.query.file_type.is_some());
+        assert!(!parsed.condition.is_empty());
     }
 
     #[test]

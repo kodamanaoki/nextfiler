@@ -157,7 +157,7 @@ impl VirtualPath {
             debug!("[VirtualPath::from_string] → search://");
             // 形式: search://{base}?q={term}[&type={種類}][&modified_since={YYYY-MM-DD}]
             //       [&modified_before={YYYY-MM-DD}][&size={サイズ}][&attr={属性,...}]
-            //       [&content={内容語}][&empty=folders]
+            //       [&content={内容語}][&empty=folders][&in={起点}...][&exclude={除外パターン}]
             //       または search://?base={エンコード済み base}&q={term}[&...]（#1026）
             // base は任意の正規 URL / ネイティブパス（再帰的に from_string で復元）。
             // 最初の `?` をクエリ境界とする。ほとんどの base はセグメントがパーセント
@@ -211,6 +211,23 @@ impl VirtualPath {
                             super::search_query::parse_tag_group(&decode_segment(value))
                         {
                             query.tags.push(group);
+                        }
+                    }
+                    // 複数フォルダー基点（#1400）は**同じキーを繰り返して**追加する（tag と同じ形）。
+                    // 空は捨てる。
+                    "in" => {
+                        query
+                            .roots
+                            .extend(super::search_query::parse_root_group(&decode_segment(value)));
+                    }
+                    // 除外パターン（#1400）は 1 つの値（コピー / 移動の exclude と同一文法、#1406）。
+                    // 読めない値（`Err` / 空値の `Ok(None)`）は条件なし扱い。
+                    "exclude" => {
+                        let decoded = decode_segment(value);
+                        if let Ok(Some(_)) =
+                            crate::domain::exclude_patterns::ExcludePatterns::parse(&decoded)
+                        {
+                            query.exclude = decoded;
                         }
                     }
                     "base" if base_str.is_empty() => encoded_base = Some(decode_segment(value)),

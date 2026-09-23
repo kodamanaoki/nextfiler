@@ -17,10 +17,12 @@
 //! [`SearchMatcher::empty_folders_only`] で公開するだけにとどめ、実際の読み取り・判定は
 //! infrastructure 層（`SearchFileSystem`）が行う。
 
+use crate::domain::exclude_patterns::{ExcludePatternError, ExcludePatterns};
 use crate::domain::file_system::FileItem;
 use crate::domain::file_type_group::FileTypeGroup;
 use crate::domain::name_matcher::{self, NameMatcher};
 use chrono::{Local, NaiveDate, TimeZone};
+use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 /// URL クエリと Omnibar トークンで共用する日付書式。
@@ -57,6 +59,12 @@ const TAG_OR_SEPARATOR: char = ',';
 /// [`KEY_EMPTY`] に指定できる唯一の値。将来 `empty:files`（0 バイトファイル）等を足せるよう、
 /// 値を取る形にしておく（値が違えば条件なし扱い）。
 const EMPTY_VALUE_FOLDERS: &str = "folders";
+/// 検索の複数フォルダー基点のキー（#1400）。URL クエリのキー名と同一。値は `;` 区切りの
+/// 複数要素（`in:a;b`）で、要素ごとに走査の起点を追加する。
+const KEY_IN: &str = "in";
+/// 除外パターンのキー（#1400）。URL クエリのキー名と同一。値の文法は
+/// [`ExcludePatterns::parse`] に委ねる（コピー / 移動の `exclude` と同一の文法、#1406）。
+const KEY_EXCLUDE: &str = "exclude";
 
 /// `type` フィルター。拡張子グループ指定と生の拡張子指定のどちらか。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -352,6 +360,14 @@ pub struct SearchQuery {
     /// 照合には付与表（[`TagStore`](crate::domain::tag::TagStore)）が要るため、判定は
     /// infrastructure 層が担う（[`content`](Self::content) と同じ分担）。
     pub tags: Vec<Vec<String>>,
+    /// 複数フォルダー基点（`in:`、#1400）。`in:` の生の綴りを要素ごとに持つ（`;` で割った
+    /// 要素）。空なら基点は検索対象の base 自身のみ。ローカル基底での解決は
+    /// [`Self::resolve_local_roots`] が担う（クラウド等の解決は infrastructure 層）。
+    pub roots: Vec<String>,
+    /// 除外パターン（`exclude:`、#1400）。値の文法はコピー / 移動の除外（#1406）と同一で、
+    /// [`ExcludePatterns::parse`] が判定する。空なら除外しない。繰り返しトークンは `;` で
+    /// 連結する（和集合）。
+    pub exclude: String,
 }
 
 impl SearchQuery {
@@ -365,6 +381,9 @@ impl SearchQuery {
 
     /// 条件が 1 つも指定されていないか。真なら走査しても意味がない（全件一致になってしまう）
     /// ため、呼び出し側は検索自体を打ち切る。
+    ///
+    /// `roots`（`in:`）と `exclude`（`exclude:`）は数えない——どちらも走査の**範囲**を絞るだけで、
+    /// 「何を探すか」を指定しないため、これだけの入力では依然として全件一致になってしまう。
     pub fn is_empty(&self) -> bool {
         // 空白だけの検索語は [`NameMatcher::parse`] が `None`（名前条件なし）を返すので、
         // ここでも条件と数えない（数えると走査が「全件一致」で走る）。
@@ -479,6 +498,28 @@ impl SearchQuery {
                         }
                         continue;
                     }
+                    KEY_IN => {
+                        // 繰り返しは和集合（追記）。空の要素・値が空（`in:` / `in:;`）は
+                        // 何も足さない。
+                        query.roots.extend(parse_root_group(value));
+                        continue;
+                    }
+                    KEY_EXCLUDE => {
+                        // 読めない値（`Err` / 空値の `Ok(None)`）は既存のトークン文法規則と
+                        // 同じく条件なし扱い（`ItemCondition` の `dropped` 網へは
+                        // `unreadable_condition_tokens` 側で報告する）。繰り返しは `;` で連結
+                        // （和集合）。
+                        if let Ok(Some(_)) = ExcludePatterns::parse(value) {
+                            let trimmed = value.trim();
+                            if query.exclude.is_empty() {
+                                query.exclude = trimmed.to_string();
+                            } else {
+                                query.exclude.push(';');
+                                query.exclude.push_str(trimmed);
+                            }
+                        }
+                        continue;
+                    }
                     _ => {}
                 }
             }
@@ -526,6 +567,8 @@ impl SearchQuery {
                                 .split(TAG_OR_SEPARATOR)
                                 .any(|v| FileAttribute::parse(v).is_none())
                     }
+                    KEY_IN => parse_root_group(value).is_empty(),
+                    KEY_EXCLUDE => !matches!(ExcludePatterns::parse(value), Ok(Some(_))),
                     _ => false,
                 }
             })
@@ -573,8 +616,136 @@ impl SearchQuery {
                 group.join(&TAG_OR_SEPARATOR.to_string())
             ));
         }
+        if !self.roots.is_empty() {
+            parts.push(format!("{KEY_IN}:{}", self.roots.join(";")));
+        }
+        if !self.exclude.is_empty() {
+            parts.push(format!("{KEY_EXCLUDE}:{}", self.exclude));
+        }
         parts.join(" ")
     }
+
+    /// `exclude` を解析した [`ExcludePatterns`]（#1400）。空なら `None`。
+    ///
+    /// 格納時点で [`ExcludePatterns::parse`] が通ったものしか `exclude` に入らないため
+    /// （[`Self::parse_omnibar_text`] / URL パーサーの規約）、ここでの `Err` は実質起こらないが、
+    /// 起きても呼び出し側を壊さないよう `None`（除外なし）に倒す。
+    pub fn exclude_patterns(&self) -> Option<ExcludePatterns> {
+        if self.exclude.is_empty() {
+            return None;
+        }
+        ExcludePatterns::parse(&self.exclude).ok().flatten()
+    }
+
+    /// Omnibar 入力テキスト中の `exclude:` トークンで [`ExcludePatterns::parse`] が
+    /// `PathSeparator` を返す最初のパターン文字列を返す（#1400）。検索確定時に、保存できない
+    /// 除外条件をトーストで断るために使う（M3）。読めるトークン・値が空のトークン（条件なし）
+    /// では `None`。
+    pub fn scope_error(text: &str) -> Option<String> {
+        text.split_whitespace().find_map(|token| {
+            let (key, value) = token.split_once(':')?;
+            if key.to_ascii_lowercase() != KEY_EXCLUDE {
+                return None;
+            }
+            match ExcludePatterns::parse(value) {
+                Err(ExcludePatternError::PathSeparator(pattern)) => Some(pattern),
+                _ => None,
+            }
+        })
+    }
+
+    /// `roots`（`in:`）をローカル基底 `base` を起点に解決する（#1400）。純粋関数——I/O はしない。
+    ///
+    /// `roots` が空なら `base` 自身の 1 要素。各要素は次の順で解釈する:
+    /// 1. `://` を含めば [`RootError::NotLocal`]（クラウド等の URL は別途 infrastructure 層が扱う）。
+    /// 2. ドライブ文字＋コロンのみ（`D:`）ならそのドライブのルート（`D:\`）。
+    /// 3. 絶対パス（`C:\...` / UNC `\\server\share\...`）はそのまま。
+    /// 4. それ以外（相対・ルート相対）は `base` からの相対として解決する。
+    ///
+    /// 区切りは `\` に揃え、`.` / `..` を字句的に正規化してから、大文字小文字を無視した
+    /// 成分単位の前方一致で重複・包含を除く（同一または配下なら後に出た側を捨てる）。
+    /// 順序は入力順を保つ。
+    pub fn resolve_local_roots(&self, base: &Path) -> Result<Vec<PathBuf>, RootError> {
+        if self.roots.is_empty() {
+            return Ok(vec![base.to_path_buf()]);
+        }
+        let mut resolved: Vec<PathBuf> = Vec::new();
+        for raw in &self.roots {
+            if raw.contains("://") {
+                return Err(RootError::NotLocal(raw.clone()));
+            }
+            let element = raw.replace('/', "\\");
+            let path = if is_drive_only(&element) {
+                PathBuf::from(format!("{element}\\"))
+            } else {
+                let candidate = Path::new(&element);
+                if candidate.is_absolute() {
+                    candidate.to_path_buf()
+                } else {
+                    base.join(&element)
+                }
+            };
+            resolved.push(normalize_lexically(&path));
+        }
+        let mut result: Vec<PathBuf> = Vec::new();
+        for candidate in resolved {
+            let redundant = result
+                .iter()
+                .any(|kept| path_contains_or_equal(kept, &candidate));
+            if !redundant {
+                result.push(candidate);
+            }
+        }
+        Ok(result)
+    }
+}
+
+/// [`SearchQuery::resolve_local_roots`] の失敗理由。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RootError {
+    /// ローカル基底では解決できない起点（クラウド等の URL）。
+    NotLocal(String),
+}
+
+/// `element` がドライブ文字＋コロンのみ（`D:`）か。
+fn is_drive_only(element: &str) -> bool {
+    let bytes = element.as_bytes();
+    bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+/// `.` を取り除き、`..` は直前の通常成分（`Normal`）を取り除く形で字句的に正規化する
+/// （Prefix / RootDir は越えない）。
+fn normalize_lexically(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out: Vec<Component<'_>> = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.last(), Some(Component::Normal(_))) {
+                    out.pop();
+                } else {
+                    out.push(comp);
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out.into_iter().collect()
+}
+
+/// `ancestor` が `other` と同一、または `other` の祖先か（成分単位の前方一致・大文字小文字を
+/// 無視）。
+fn path_contains_or_equal(ancestor: &Path, other: &Path) -> bool {
+    let a: Vec<String> = ancestor
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
+        .collect();
+    let b: Vec<String> = other
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
+        .collect();
+    b.len() >= a.len() && a.iter().zip(b.iter()).all(|(x, y)| x == y)
 }
 
 /// `tag:` の値（`作業中,あとで読む`）を OR の群へ解釈する（#1319）。
@@ -582,6 +753,16 @@ impl SearchQuery {
 /// 前後の空白を落とし、空の要素は捨てる。1 つも残らなければ `None`（条件なし扱い）——空の群を
 /// 積むと「どのタグにも一致しない」になり、`tag:` と打ち間違えただけで 0 件になる。
 /// URL クエリ側（`parser`）と共用する。
+/// `in:` の値（`src;D:\data`）を `;` で割り、前後の空白を落とした非空要素の列にする（#1400）。
+/// 1 つも残らなければ空の `Vec`（＝条件なし）。URL クエリ側（`parser`）と共用する。
+pub fn parse_root_group(value: &str) -> Vec<String> {
+    value
+        .split(';')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
 pub fn parse_tag_group(value: &str) -> Option<Vec<String>> {
     let names: Vec<String> = value
         .split(TAG_OR_SEPARATOR)
@@ -1455,6 +1636,143 @@ mod tests {
                 r"*.jpg after:2026-01-01 before:2026-02-01 size:>=1MB type:image attr:hidden,system content:x empty:folders tag:a,b C:\work"
             )
             .is_empty()
+        );
+    }
+
+    // ===== 複数フォルダー基点（in） / 除外パターン（exclude, #1400） =====
+
+    #[test]
+    fn in_and_exclude_round_trip_through_omnibar_text() {
+        let text = r"report in:src;D:\data exclude:node_modules/;*.tmp";
+        let q = SearchQuery::parse_omnibar_text(text);
+        assert_eq!(q.term, "report");
+        assert_eq!(q.roots, vec!["src".to_string(), r"D:\data".to_string()]);
+        assert_eq!(q.exclude, "node_modules/;*.tmp");
+        assert_eq!(q.to_omnibar_text(), text);
+        assert_eq!(SearchQuery::parse_omnibar_text(&q.to_omnibar_text()), q);
+    }
+
+    #[test]
+    fn repeated_in_and_exclude_tokens_union() {
+        let q = SearchQuery::parse_omnibar_text("in:a in:b exclude:x exclude:y/");
+        assert_eq!(q.roots, vec!["a".to_string(), "b".to_string()]);
+        assert_eq!(q.exclude, "x;y/");
+        let patterns = q.exclude_patterns().expect("exclude patterns");
+        assert!(patterns.excludes("x", false));
+        assert!(patterns.excludes("y", true));
+        assert!(!patterns.excludes("y", false));
+    }
+
+    #[test]
+    fn in_and_exclude_alone_leave_the_query_empty() {
+        assert!(SearchQuery::parse_omnibar_text("in:a exclude:b").is_empty());
+    }
+
+    #[test]
+    fn unreadable_condition_tokens_lists_bad_in_and_exclude() {
+        assert_eq!(
+            SearchQuery::unreadable_condition_tokens("exclude:a/b in: in:; in:a exclude:*.tmp"),
+            vec!["exclude:a/b", "in:", "in:;"]
+        );
+    }
+
+    #[test]
+    fn unreadable_exclude_value_is_no_condition() {
+        let q = SearchQuery::parse_omnibar_text("x exclude:a/b");
+        assert!(q.exclude.is_empty());
+    }
+
+    #[test]
+    fn scope_error_names_the_path_separator_pattern() {
+        assert_eq!(
+            SearchQuery::scope_error("x exclude:ok;a/b"),
+            Some("a/b".to_string())
+        );
+        assert_eq!(SearchQuery::scope_error("x exclude:ok"), None);
+        assert_eq!(SearchQuery::scope_error("x"), None);
+    }
+
+    #[test]
+    fn resolve_local_roots_defaults_to_base_when_no_in_token() {
+        let base = Path::new(r"C:\work");
+        assert_eq!(
+            SearchQuery::default().resolve_local_roots(base),
+            Ok(vec![base.to_path_buf()])
+        );
+    }
+
+    #[test]
+    fn resolve_local_roots_joins_relative_elements_to_base() {
+        let base = Path::new(r"C:\work");
+        let q = SearchQuery::parse_omnibar_text("in:src");
+        assert_eq!(
+            q.resolve_local_roots(base),
+            Ok(vec![PathBuf::from(r"C:\work\src")])
+        );
+    }
+
+    #[test]
+    fn resolve_local_roots_treats_a_bare_drive_letter_as_its_root() {
+        let base = Path::new(r"C:\work");
+        let q = SearchQuery::parse_omnibar_text("in:D:");
+        assert_eq!(
+            q.resolve_local_roots(base),
+            Ok(vec![PathBuf::from(r"D:\")])
+        );
+    }
+
+    #[test]
+    fn resolve_local_roots_normalizes_dot_dot() {
+        let base = Path::new(r"C:\work\project");
+        let q = SearchQuery::parse_omnibar_text(r"in:..\other");
+        assert_eq!(
+            q.resolve_local_roots(base),
+            Ok(vec![PathBuf::from(r"C:\work\other")])
+        );
+    }
+
+    #[test]
+    fn resolve_local_roots_drops_roots_contained_in_an_earlier_one() {
+        let base = Path::new(r"C:\work");
+        let q = SearchQuery::parse_omnibar_text(r"in:a;a\sub");
+        assert_eq!(
+            q.resolve_local_roots(base),
+            Ok(vec![PathBuf::from(r"C:\work\a")])
+        );
+    }
+
+    #[test]
+    fn resolve_local_roots_drops_case_insensitive_duplicates() {
+        let base = Path::new(r"C:\work");
+        let q = SearchQuery::parse_omnibar_text(r"in:A;a");
+        assert_eq!(
+            q.resolve_local_roots(base),
+            Ok(vec![PathBuf::from(r"C:\work\A")])
+        );
+    }
+
+    #[test]
+    fn resolve_local_roots_rejects_non_local_urls() {
+        let base = Path::new(r"C:\work");
+        let q = SearchQuery::parse_omnibar_text("in:gdrive://x");
+        assert_eq!(
+            q.resolve_local_roots(base),
+            Err(RootError::NotLocal("gdrive://x".to_string()))
+        );
+    }
+
+    #[test]
+    fn resolve_local_roots_keeps_absolute_paths_as_is() {
+        let base = Path::new(r"C:\work");
+        let q = SearchQuery::parse_omnibar_text(r"in:D:\data");
+        assert_eq!(
+            q.resolve_local_roots(base),
+            Ok(vec![PathBuf::from(r"D:\data")])
+        );
+        let q = SearchQuery::parse_omnibar_text(r"in:\\server\share\folder");
+        assert_eq!(
+            q.resolve_local_roots(base),
+            Ok(vec![PathBuf::from(r"\\server\share\folder")])
         );
     }
 

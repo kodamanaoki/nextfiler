@@ -12455,6 +12455,16 @@ mod tests {
         ));
     }
 
+    /// 検索の範囲を決めるトークン（`in:` / `exclude:`、#1400）は転送に運べない条件として断る
+    /// （`ItemCondition::parse` の `dropped` 網、#1451 / #1406 と同じ形）。
+    #[test]
+    fn exclude_token_refuses_a_filtered_transfer() {
+        assert_eq!(
+            filtered_transfer_refusal("*.js exclude:node_modules/"),
+            Some(FilteredTransferRefusal::UnsupportedToken(vec!["exclude"]))
+        );
+    }
+
     /// 除外パターンに一致する行は落ちる（#1406）。落ちる条件: フォルダー `node_modules` が
     /// 残る、ファイル `b.tmp` が残る、名前が同じでも種別違い（ファイルの `node_modules`）が
     /// 誤って落ちる。

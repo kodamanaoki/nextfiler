@@ -14,7 +14,7 @@ pub use ops::VirtualPathOps;
 // `type=` フィルターと同じ名前空間から引けるよう、ここから再エクスポートし続ける。
 pub use crate::domain::file_type_group::FileTypeGroup;
 pub use search_query::{
-    FileAttribute, SearchMatcher, SearchQuery, SizeFilter, TypeFilter, format_date,
+    FileAttribute, RootError, SearchMatcher, SearchQuery, SizeFilter, TypeFilter, format_date,
 };
 pub use url_normalizer::{
     is_pseudo_root_path, normalize_path_buf, trim_url_body_trailing_slashes, url_scheme,
