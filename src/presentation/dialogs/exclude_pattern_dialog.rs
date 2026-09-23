@@ -41,10 +41,14 @@ const BS_DEFPUSHBUTTON: WINDOW_STYLE = WINDOW_STYLE(1);
 const DIALOG_WIDTH: i32 = 460;
 const MARGIN_X: i32 = 16;
 const HINT_Y: i32 = 16;
-/// 例と書式を示す説明文は 2 行ぶん確保する（STATIC は既定で折り返す。#967）。
-const HINT_H: i32 = 34;
+/// 例と書式を示す説明文は 3 行ぶん確保する（STATIC は既定で折り返す。#967）。ja は 2 行に
+/// 収まるが行の高さは 1 行 20px 前後あり、34px では 2 行目の下端が切れた（実機 144/96 DPI で
+/// 実測）。en は ja より長く 3 行になる。
+const HINT_H: i32 = 64;
 const ROW_GAP: i32 = 12;
-const LABEL_W: i32 = 88;
+/// 「除外するパターン」（ja）が 1 行で収まる幅。88px では末尾の 1 文字が切れた（実測で
+/// 96 DPI 換算 96px 要る）。en（Exclude patterns）も同程度。
+const LABEL_W: i32 = 120;
 const LABEL_GAP: i32 = 8;
 /// 閉じているときの見かけの高さ。フォントが実際の高さを決める（COMBOBOX の慣習）。
 const COMBO_CLOSED_H: i32 = 24;
