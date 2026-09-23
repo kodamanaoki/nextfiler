@@ -130,10 +130,14 @@ impl FileOperationController {
         }
     }
 
-    /// 走査ジョブの完了で結果を確かめ、対象があれば確認ダイアログへ進む。呼び出し側
-    /// （`handle_file_op_complete`）が進捗ダイアログを閉じたあとに呼ぶ想定はない
-    /// ——走査自体が非表示の Concurrent ジョブで進捗ダイアログを持たないため、閉じる前後を
-    /// 気にする必要がある重複ファイル検索（#879）とは異なる。
+    /// 走査ジョブの完了で結果を確かめ、対象があれば確認ダイアログへ進む。
+    ///
+    /// 呼び出し側（完了通知の汎用経路）が走査の進捗ダイアログを閉じたあとに呼ぶ——走査は
+    /// `GenericNoRefresh` で進捗ダイアログとキャンセルを持つので、閉じる前に確認を出すと
+    /// 進捗の上に重なる（重複ファイル検索 #879 と同じ）。確認は**開かず投函する**（#1942）。
+    ///
+    /// 確認は削除確認の設定（#1484）を見ずに常に出す。見出しには条件と、走査で確定した
+    /// 実際に消すファイル数を載せる。
     pub fn on_filtered_delete_scan_complete(
         state: &mut WindowState,
         window: HWND,
@@ -161,7 +165,10 @@ impl FileOperationController {
             return;
         }
 
+        // ごみ箱へ送れない異常名（#1706）は確認より前に外す（外した分はトーストで知らせる）。
+        // 件数は外した後で数える——承認した数と実際に消える数をずらさない。
         let Some(files) = Self::split_off_untrashable(window, files) else {
+            LayoutController::restore_focus(state);
             return;
         };
 
