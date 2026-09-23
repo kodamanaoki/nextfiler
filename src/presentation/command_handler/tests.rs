@@ -4136,6 +4136,62 @@ fn filtered_delete_of_a_folder_submits_a_scan() {
     assert_eq!(pending.filter_name, "掃除");
 }
 
+/// 条件付き削除（#2240）で直接選んだファイルは、一覧が載せた所在（再帰検索の
+/// `relative_dir`）を `rel_dir` に連れていく——確認画面は `rel_dir\name` を並べるので、
+/// 別フォルダーにある同名ファイルを見分けられる（PR#2242 レビュー P2）。
+///
+/// 落ちる条件: 転送元の解決を `Flat` のまま呼び、所在が落ちる。
+#[test]
+fn filtered_delete_keeps_the_location_of_directly_selected_files() {
+    use crate::application::job_manager::file_op;
+    use crate::domain::file_system::RelativeLocation;
+    use crate::presentation::windows::window_state::{FileOperationController, FocusedPane};
+
+    // 再帰検索の一覧のように、別フォルダーの同名ファイルが所在付きで並んでいる。
+    let located = |dir: &str| {
+        FileItem::new(
+            "a.log".to_string(),
+            std::path::PathBuf::from(format!(r"C:\test_dir\{dir}\a.log")),
+            FileType::File,
+            5,
+            None,
+            0,
+        )
+        .with_relative_dir(RelativeLocation::new(vec![std::sync::Arc::from(dir)], '\\'))
+    };
+    let mut setup = TestSetup::new();
+    let _dialogs = setup.attach_dialog_service();
+    attach_checked_items(&mut setup, vec![located("x"), located("y")], &[0, 1]);
+    let (notifier, _rx) = setup.attach_job_manager_capturing();
+    setup.state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
+    setup.state.ui.pane_manager.set_active_pane_index(0);
+
+    with_modal_pump(&mut setup.state, |s, w| {
+        FileOperationController::handle_delete_filtered(s, w, "*.log", "cond")
+    });
+
+    let job_id = *setup
+        .state
+        .ui
+        .pending_filtered_delete
+        .keys()
+        .next()
+        .expect("走査が投入されるべき");
+    notifier.wait_for_completion(file_op::COLLECT_FILTERED_DELETE);
+    let scan = setup.state.ui.pending_filtered_delete[&job_id]
+        .collected
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let mut rel_dirs: Vec<Vec<String>> = scan.files.iter().map(|s| s.rel_dir.clone()).collect();
+    rel_dirs.sort();
+    assert_eq!(
+        rel_dirs,
+        vec![vec!["x".to_string()], vec!["y".to_string()]],
+        "直接選んだファイルも一覧の所在を連れていくべき（確認画面で同名を見分けるため）"
+    );
+}
+
 /// 直接選んだ非一致ファイルは走査の対象に含めず、フォルダーはマスク付きで展開される
 /// （収集規則は条件付きコピー / 移動, #1451 と同じ）。
 ///

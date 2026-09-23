@@ -54,6 +54,10 @@ pub enum NoTabStop {
     ReadOnlyList,
     /// バディ（`UDS_AUTOBUDDY`）に従うスピナー。入力欄側が巡回に入っていれば足りる。
     BuddySpinner,
+    /// 読ませるだけの読み取り専用テキスト（長い見出しをスクロールで読ませる複数行 EDIT）。
+    /// 操作対象ではなく、複数行 EDIT がフォーカスを持つと Enter / Esc を既定ボタンへ流さずに
+    /// 食いうるので巡回に入れない（スクロールはマウスで、全文は MSAA でも読める）。
+    ReadOnlyText,
 }
 
 /// 直前のコントロールが始めた群に属することの宣言（＝ `WS_GROUP` を付けない）。
@@ -409,7 +413,11 @@ mod tests {
     fn no_tab_stop_removes_an_interactive_control_from_the_cycle() {
         let host = host();
 
-        for reason in [NoTabStop::ReadOnlyList, NoTabStop::BuddySpinner] {
+        for reason in [
+            NoTabStop::ReadOnlyList,
+            NoTabStop::BuddySpinner,
+            NoTabStop::ReadOnlyText,
+        ] {
             let hwnd = ControlBuilder::new(host, 96)
                 .class(w!("BUTTON"))
                 .no_tab_stop(reason)

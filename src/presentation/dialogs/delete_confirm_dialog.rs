@@ -2,10 +2,10 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{HFONT, InvalidateRect};
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CopyImage, GetDlgItem, HICON, IDI_WARNING, IMAGE_ICON, LB_ADDSTRING, LR_COPYDELETEORG,
-    LR_SHARED, LoadImageW, MoveWindow, SM_CXICON, STM_SETICON, SendMessageW, SetWindowPos,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE, WS_POPUP,
-    WS_SYSMENU, WS_VISIBLE, WS_VSCROLL,
+    CopyImage, ES_AUTOVSCROLL, ES_MULTILINE, ES_READONLY, GetDlgItem, HICON, IDI_WARNING,
+    IMAGE_ICON, LB_ADDSTRING, LR_COPYDELETEORG, LR_SHARED, LoadImageW, MoveWindow, SM_CXICON,
+    STM_SETICON, SendMessageW, SetWindowPos, WINDOW_EX_STYLE, WINDOW_STYLE, WS_BORDER, WS_CAPTION,
+    WS_CHILD, WS_EX_CLIENTEDGE, WS_POPUP, WS_SYSMENU, WS_VISIBLE, WS_VSCROLL,
 };
 use windows::core::w;
 
@@ -178,8 +178,25 @@ impl DialogState {
                 count = items.len()
             ),
         };
-        ControlBuilder::new(window, dpi)
-            .text(&label_text)
+        // 見出し（条件付き削除, #2240）は**読み取り専用の複数行 EDIT**にする。保存したフィルターの
+        // 名前と条件式に長さの上限は無く、固定高の STATIC では後半が静かに切れて条件全体を読め
+        // なくなる（PR#2242 レビュー P2）。EDIT なら溢れた分はスクロールで読め、選んでコピーも
+        // できる。件数は文の頭に置いてあるので、スクロールしなくても必ず見える。
+        let label = ControlBuilder::new(window, dpi).text(&label_text);
+        let label = if has_summary {
+            label
+                .class(w!("EDIT"))
+                .style(
+                    WS_CHILD
+                        | WS_VISIBLE
+                        | WS_VSCROLL
+                        | WINDOW_STYLE((ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL) as u32),
+                )
+                .no_tab_stop(NoTabStop::ReadOnlyText)
+        } else {
+            label
+        };
+        label
             .rect_raw(
                 calc_label_x(icon_size, &scale),
                 calc_label_y(icon_size, permanent, has_summary, &scale),
@@ -424,8 +441,18 @@ impl DialogHandler for DialogState {
         LRESULT(0)
     }
 
+    /// 閉じるのは OK / キャンセル（Esc の `IDCANCEL` を含む）だけ。
+    ///
+    /// 以前は id を見ずにどの `WM_COMMAND` でも閉じていた。STATIC の見出しと `LBS_NOTIFY` の無い
+    /// 一覧しか無かった頃は通知が飛ばず表に出なかったが、条件付き削除（#2240）の見出しは
+    /// スクロールできる EDIT で、スクロール（`EN_VSCROLL`）やクリック（`EN_SETFOCUS`）の通知が
+    /// 届くたびに**キャンセル扱いで閉じていた**（実機で再現）。長い条件を読もうとすると確認が
+    /// 消える。
     fn on_command(&mut self, window: HWND, id: i32, _code: u32) -> LRESULT {
         use crate::presentation::constants::id as const_id;
+        if !is_closing_command(id) {
+            return LRESULT(0);
+        }
         if id == const_id::ID_OK {
             self.result = true;
         }
@@ -442,6 +469,12 @@ impl DialogHandler for DialogState {
             &scale,
         ))
     }
+}
+
+/// この `WM_COMMAND` の id でダイアログを閉じるか（OK / キャンセルだけ）。
+fn is_closing_command(id: i32) -> bool {
+    use crate::presentation::constants::id as const_id;
+    id == const_id::ID_OK || id == const_id::ID_CANCEL
 }
 
 /// ダイアログが抱える表示用の名前（#1987）。双方向制御文字は `<U+202E>` の綴りへ開く。
@@ -561,8 +594,22 @@ impl DeleteConfirmDialog {
 #[cfg(test)]
 mod tests {
     use super::{
-        LISTBOX_ITEM_CAP, calc_label_y, calc_listbox_y, capped_items, display_items, label_height,
+        ID_LABEL, ID_LISTBOX, LISTBOX_ITEM_CAP, calc_label_y, calc_listbox_y, capped_items,
+        display_items, is_closing_command, label_height,
     };
+
+    /// #2240: 閉じるのは OK / キャンセルだけ。見出しの EDIT が送る通知（`EN_VSCROLL` /
+    /// `EN_SETFOCUS`、id は見出し自身）で閉じてはいけない。
+    ///
+    /// 落ちる条件: id を見ずにどの `WM_COMMAND` でも閉じる（スクロールで確認が消える）。
+    #[test]
+    fn only_ok_and_cancel_close_the_dialog() {
+        use crate::presentation::constants::id as const_id;
+        assert!(is_closing_command(const_id::ID_OK));
+        assert!(is_closing_command(const_id::ID_CANCEL));
+        assert!(!is_closing_command(ID_LABEL));
+        assert!(!is_closing_command(ID_LISTBOX));
+    }
     use crate::presentation::dialogs::dialog_helper::scale_to_dpi;
 
     /// #2240: ラベルはクライアント領域の上に出ず、リストボックスへ食い込まない。

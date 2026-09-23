@@ -16,6 +16,7 @@ use crate::application::job_manager::FilteredDeleteScan;
 use crate::application::job_manager::JobId;
 use crate::domain::file_system::TransferPlacement;
 use crate::presentation::windows::main_window::app_message::ModalDialogKind;
+use crate::presentation::windows::window_state::FocusedPane;
 use crate::presentation::windows::window_state::OpLabel;
 use crate::presentation::windows::window_state::layout_controller::LayoutController;
 use crate::presentation::windows::window_state::state::WindowState;
@@ -82,9 +83,18 @@ impl FileOperationController {
             return;
         }
 
+        // 配置は `KeepFolders` で解決する——削除に宛先は無いが、一覧が載せた所在
+        // （再帰検索・検索結果の `FileItem::relative_dir`）を `rel_dir` へ写させるため。確認画面は
+        // `rel_dir\name` を並べるので、別フォルダーにある同名ファイルを直接選んでも見分けられる
+        // （PR#2242 レビュー P2）。`DeleteJob` は `rel_dir` を見ない。
+        let cross_listing = state.ui.layout_state.last_focused_pane != FocusedPane::TreeView
+            && crate::application::navigator::is_cross_fs_listing(
+                state.ui.pane_manager.panes[state.ui.pane_manager.active_pane_index()]
+                    .get_current_path(),
+            );
         let (mut sources, _tag_keys) = match Self::selection_transfer_sources_filtered_with_tag_keys(
             state,
-            TransferPlacement::Flat,
+            TransferPlacement::KeepFolders,
             query,
         ) {
             Ok(sources_and_keys) => sources_and_keys,
@@ -95,6 +105,20 @@ impl FileOperationController {
         };
         // `..`（`ParentDir`）は対象にしない（`delete_paths_inner` と同じガード）。
         sources.retain(|s| s.name != "..");
+        // 横断集約一覧（`tag://{id}` 等）は起点を持たず、配置は必ず `Flat` へ倒れる（所在が
+        // 載らない）。行ごとの親フォルダーを所在の頭として載せ、確認画面ではフルパスで見せる。
+        // 走査の展開はこの `rel_dir` を土台に `[フォルダー名, サブ…]` を積むので、フォルダー配下の
+        // ファイルも同じくフルパスになる。
+        if cross_listing {
+            for source in &mut sources {
+                source.rel_dir = source
+                    .path
+                    .parent()
+                    // ドライブ直下（`C:\`）は区切りを落とす——表示で `\` を足すので二重になる。
+                    .map(|p| vec![p.to_string_lossy().trim_end_matches('\\').to_string()])
+                    .unwrap_or_default();
+            }
+        }
         if sources.is_empty() {
             crate::presentation::error_notification::ErrorPresenter::post_message(
                 window,
