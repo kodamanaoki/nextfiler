@@ -16,12 +16,15 @@
 //! [`input::on_tree_toggle`] を通し（子が未ロードなら遅延ロードが要るため、可視状態だけを変える
 //! `expand_node` では中身が空のまま開く）、実行は Enter と同じ `ILVN_ITEM_ACTIVATED` を親へ送り、
 //! チェックは [`ItemListController::on_toggle_check`] を通す（`SelectionManager` を直接触ると
-//! `..` の保護規約を迂回する）。
+//! `..` の保護規約を迂回する）。選択は [`ItemListController::on_accessible_select`] を通し、
+//! 一覧ではクリックと同じくチェックも連動させる（#2231。直接触るとハイライトだけが動き、
+//! 反転表示されているのに操作対象にならない）。
 //!
 //! 公開した契約と操作も食い違わせない。ツリーはルートが `CanSelectMultiple = false` を返すので、
 //! 他のノードが選ばれている状態の `AddToSelection` は `UIA_E_INVALIDOPERATION` で断る。
 
 use super::*;
+use crate::presentation::itemviews::controller::AccessibleSelect;
 use windows::Win32::Foundation::E_INVALIDARG;
 use windows::Win32::System::Com::SAFEARRAY;
 use windows::Win32::UI::Accessibility::{
@@ -99,6 +102,29 @@ impl RowProvider_Impl {
             }
             f(state)
         })
+    }
+
+    /// 支援技術からの選択要求を、利用者のクリックと同じ
+    /// [`ItemListController::on_accessible_select`] へ流す（#2231）。`SelectionManager` を直接
+    /// 触るとハイライトだけが動き、チェック（操作対象）が連動しない。ツリーはチェックを持たない
+    /// ので連動させない。呼び出し元は [`Self::with_live_row`] で行の生存を確かめていること。
+    fn apply_select(
+        &self,
+        state: &mut ViewState,
+        req: AccessibleSelect,
+    ) -> windows::core::Result<()> {
+        let Some(model) = state.model.as_deref() else {
+            return Err(element_not_available());
+        };
+        let link_checks = state.mode != ViewMode::Tree;
+        ItemListController::on_accessible_select(
+            &mut state.selection,
+            model,
+            self.index,
+            req,
+            link_checks,
+        );
+        Ok(())
     }
 
     /// この行がチェック対象にできない保護行（`..`）か。
@@ -290,18 +316,15 @@ impl IRawElementProviderFragment_Impl for RowProvider_Impl {
 }
 
 impl ISelectionItemProvider_Impl for RowProvider_Impl {
-    /// この行だけを選択する（他は解除）。
+    /// この行だけを選択する（他は解除）。無修飾クリック相当で、チェックは変えない。
     fn Select(&self) -> windows::core::Result<()> {
-        let index = self.index;
-        self.with_live_row(|state| {
-            state.selection.select_single(index);
-            Ok(())
-        })?;
+        self.with_live_row(|state| self.apply_select(state, AccessibleSelect::Take))?;
         self.invalidate();
         Ok(())
     }
 
-    /// 既存の選択を保ったまま加える（Ctrl クリック相当）。
+    /// 既存の選択を保ったまま加える（Ctrl クリック相当）。一覧ではハイライト中の行をすべて
+    /// チェックする（既に選ばれている行なら何も変えない）。
     ///
     /// ツリーは選択が常に 1 つで、ルートの `CanSelectMultiple` も偽を返している。他の項目が
     /// 選ばれている状態でここを素通しすると、公開した契約と食い違う 2 件選択ができてしまうため
@@ -313,24 +336,15 @@ impl ISelectionItemProvider_Impl for RowProvider_Impl {
             if state.mode == ViewMode::Tree && state.selection.selected_iter().any(|i| i != index) {
                 return Err(invalid_operation());
             }
-            // 既に選択済みなら反転させない（`toggle_select` をそのまま呼ぶと選択が外れる）。
-            if state.selection.is_selected(index) {
-                state.selection.set_focus(index);
-            } else {
-                state.selection.toggle_select(index);
-            }
-            Ok(())
+            self.apply_select(state, AccessibleSelect::Add)
         })?;
         self.invalidate();
         Ok(())
     }
 
+    /// 選択から外す（Ctrl クリックでの解除相当）。一覧ではチェックも外す。
     fn RemoveFromSelection(&self) -> windows::core::Result<()> {
-        let index = self.index;
-        self.with_live_row(|state| {
-            state.selection.deselect(index);
-            Ok(())
-        })?;
+        self.with_live_row(|state| self.apply_select(state, AccessibleSelect::Remove))?;
         self.invalidate();
         Ok(())
     }

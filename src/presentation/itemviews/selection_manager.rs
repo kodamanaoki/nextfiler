@@ -423,9 +423,13 @@ impl SelectionManager {
     /// `SELFLAG_ADDSELECTION` / `SELFLAG_REMOVESELECTION` と組み合わせて要求する
     /// 「範囲を選択に加える／から外す」（#802）に対応する。置き換えで代用すると、
     /// **利用者が積み上げた選択を黙って消す**ことになる。
-    pub fn extend_range_to(&mut self, index: usize, remove: bool) {
+    ///
+    /// 動かした区間 `(lo, hi)`（閉区間）を返す。`index` が範囲外なら何もせず `None`。チェックを
+    /// 同じ区間へ連動させる呼び出し側（`ItemListController::on_accessible_select`、#2231）が、
+    /// アンカーの扱いを書き写さずに済むようにするため。
+    pub fn extend_range_to(&mut self, index: usize, remove: bool) -> Option<(usize, usize)> {
         if !self.in_range(index) {
-            return;
+            return None;
         }
         let anchor = self.anchor.unwrap_or(index);
         let (lo, hi) = if anchor <= index {
@@ -446,6 +450,7 @@ impl SelectionManager {
         // `select_range_to` と同じ理由で `set_anchor` は使わない（アンカーを保持する操作）。
         self.anchor = Some(anchor);
         self.current = Some(index);
+        Some((lo, hi))
     }
 
     /// ハイライト選択集合を `indices` で丸ごと置き換える（#838 ラバーバンド）。範囲外は捨てる。

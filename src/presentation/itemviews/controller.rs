@@ -55,6 +55,82 @@ pub(crate) fn is_protected(model: &dyn ItemModel, index: usize) -> bool {
     index == 0 && model.data(0).is_some_and(|r| r.name == "..")
 }
 
+/// Shift クリック相当: アンカー〜`index` のハイライト範囲に合わせてチェックを置き換える
+/// （範囲外の既存チェックはクリアし、ハイライトとチェックを一致させる）。`..` は除外する。
+///
+/// [`ItemListController::on_row_click`] の Shift 分岐と
+/// [`ItemListController::on_accessible_select`] の `Extend`（`link_checks` 時）が共有する。
+fn shift_select_replace_checks(sel: &mut SelectionManager, model: &dyn ItemModel, index: usize) {
+    sel.select_range_to(index);
+    // ハイライト範囲に合わせてチェックを置き換える（.. は除外）。全消しの直後に
+    // 範囲チェックで付けるのは、土台（空）と適用済み範囲を残すため（#1423）。個別に
+    // `set_checked` で付けると土台が捨てられ、続く Shift+矢印がこのクリックのチェックを
+    // 「範囲の外から来たマーク」として取り込むので、縮めても外れない。
+    sel.clear_checks();
+    sel.extend_checks_over_range(|i| is_protected(model, i));
+}
+
+/// Ctrl クリック相当: `index` の選択を反転し、選択 On なら現在ハイライト中の行をすべて
+/// チェックし（`..` は除外、無関係な既存チェックは保持）、選択 Off なら `index` のチェックも外す。
+///
+/// [`ItemListController::on_row_click`] の Ctrl 分岐と
+/// [`ItemListController::on_accessible_select`] の `Add`（`link_checks` 時、未選択から選択へ
+/// 変わった場合のみ）が共有する。
+fn ctrl_toggle_select_sync_checks(sel: &mut SelectionManager, model: &dyn ItemModel, index: usize) {
+    sel.toggle_select(index);
+    if sel.is_selected(index) {
+        // 追加選択: 直前まで単独ハイライトだった行も含め、現在ハイライト中の
+        // 行をすべてチェックする（.. は除外、無関係な既存チェックは保持）。
+        check_all_highlighted(sel, model);
+    } else {
+        // 選択解除した行はチェックも外す。
+        sel.set_checked(index, false);
+    }
+}
+
+/// 現在ハイライト中の行をすべてチェックする（`..` は除外、無関係な既存チェックは保持）。
+///
+/// 選択へ「加える」操作の共通規約。Ctrl クリックの追加（[`ctrl_toggle_select_sync_checks`]）と
+/// 支援技術の範囲の追加（[`AccessibleSelect::ExtendAdd`]）が共有する。加えた行だけをチェック
+/// すると、それ以前から単独でハイライトされていた行（チェック無し）が取り残され、チェックが
+/// 1 件以上あるために操作対象から黙って漏れる。
+fn check_all_highlighted(sel: &mut SelectionManager, model: &dyn ItemModel) {
+    for i in sel.selected_indices() {
+        if !is_protected(model, i) {
+            sel.set_checked(i, true);
+        }
+    }
+}
+
+/// 支援技術（MSAA `accSelect` / UIA `SelectionItemPattern`）からの選択要求。
+///
+/// MSAA の `SELFLAG_*` は `TAKESELECTION` を除き組み合わせ可能だが、実際に使われる組は
+/// 以下の6通りに限られる（`item_list_view::accessible` / `item_list_view::uia` で配線）。
+///
+/// | バリアント     | MSAA SELFLAG                          | UIA SelectionItemPattern       |
+/// |----------------|----------------------------------------|---------------------------------|
+/// | `Take`         | `TAKESELECTION`                         | `Select`（既存選択を単独へ置換） |
+/// | `Extend`       | `EXTENDSELECTION`                       | （UIA には直接の対応なし）       |
+/// | `ExtendAdd`    | `EXTENDSELECTION \| ADDSELECTION`       | （同上）                         |
+/// | `ExtendRemove` | `EXTENDSELECTION \| REMOVESELECTION`    | （同上）                         |
+/// | `Add`          | `ADDSELECTION`                          | `AddToSelection`                 |
+/// | `Remove`       | `REMOVESELECTION`                       | `RemoveFromSelection`            |
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum AccessibleSelect {
+    /// 単独選択へ置き換える（無修飾クリック相当）。
+    Take,
+    /// アンカー〜`index` の範囲で選択を置き換える（Shift クリック相当）。
+    Extend,
+    /// アンカー〜`index` の範囲を、既存の選択を保ったまま選択へ加える（Ctrl+Shift クリック相当）。
+    ExtendAdd,
+    /// アンカー〜`index` の範囲を選択から外す。
+    ExtendRemove,
+    /// `index` を選択に加える（Ctrl クリックで選択 On になる場合相当）。
+    Add,
+    /// `index` を選択から外す。
+    Remove,
+}
+
 /// 入力をまとめて選択状態へ反映する。状態を持たない純粋な変換器。
 pub struct ItemListController;
 
@@ -98,31 +174,84 @@ impl ItemListController {
     ) -> InputOutcome {
         Self::tracked(sel, |sel| {
             if shift {
-                sel.select_range_to(index);
-                // ハイライト範囲に合わせてチェックを置き換える（.. は除外）。全消しの直後に
-                // 範囲チェックで付けるのは、土台（空）と適用済み範囲を残すため（#1423）。個別に
-                // `set_checked` で付けると土台が捨てられ、続く Shift+矢印がこのクリックのチェックを
-                // 「範囲の外から来たマーク」として取り込むので、縮めても外れない。
-                sel.clear_checks();
-                sel.extend_checks_over_range(|i| is_protected(model, i));
+                shift_select_replace_checks(sel, model, index);
             } else if ctrl {
-                sel.toggle_select(index);
-                if sel.is_selected(index) {
-                    // 追加選択: 直前まで単独ハイライトだった行も含め、現在ハイライト中の
-                    // 行をすべてチェックする（.. は除外、無関係な既存チェックは保持）。
-                    for i in sel.selected_indices() {
-                        if !is_protected(model, i) {
-                            sel.set_checked(i, true);
-                        }
-                    }
-                } else {
-                    // 選択解除した行はチェックも外す。
-                    sel.set_checked(index, false);
-                }
+                ctrl_toggle_select_sync_checks(sel, model, index);
             } else {
                 sel.select_single(index);
             }
             Some(index)
+        })
+    }
+
+    /// 支援技術（MSAA `accSelect` / UIA `SelectionItemPattern`）からの選択要求を、利用者操作
+    /// （[`Self::on_row_click`]）と同じ選択・チェック連動規約へ落とし込む（#2231）。
+    ///
+    /// `link_checks` が偽（ツリーモードなど、チェックの概念が無いビュー）ならチェックには
+    /// 一切触れない。真なら以下の規約で連動する。
+    ///
+    /// - [`AccessibleSelect::Take`]: `index` 単独へ置換（無修飾クリック相当）。チェック不変。
+    /// - [`AccessibleSelect::Extend`]: Shift クリックと同じ規約（`link_checks` のときのみ
+    ///   チェックも置換。偽ならハイライトのみ）。
+    /// - [`AccessibleSelect::Add`]: 既に選択済みなら [`SelectionManager::set_focus`] のみ
+    ///   （反転させない、チェックも不変）。未選択なら Ctrl クリックと同じ規約でトグルする。
+    /// - [`AccessibleSelect::Remove`]: [`SelectionManager::deselect`]（`toggle_select` ではなく、
+    ///   フォーカスも落とす）。連動時は `index` のチェックも外す。
+    /// - [`AccessibleSelect::ExtendAdd`] / [`AccessibleSelect::ExtendRemove`]:
+    ///   [`SelectionManager::extend_range_to`]（積み上げ型）。連動時、加えるなら `Add` と同じく
+    ///   ハイライト中の行をすべてチェックし（区間の外で単独ハイライトだった行も含む）、外すなら
+    ///   動かした区間のチェックを外す。[`SelectionManager::extend_checks_over_range`]（置換型）は
+    ///   使わない——範囲を縮めると土台へ戻すので、`extend_range_to` の積み上げ型ハイライトと
+    ///   意味がずれる（範囲を縮めてもハイライトは残るのに、チェックだけ縮んでしまう）。
+    pub fn on_accessible_select(
+        sel: &mut SelectionManager,
+        model: &dyn ItemModel,
+        index: usize,
+        req: AccessibleSelect,
+        link_checks: bool,
+    ) -> InputOutcome {
+        Self::tracked(sel, |sel| {
+            match req {
+                AccessibleSelect::Take => {
+                    sel.select_single(index);
+                }
+                AccessibleSelect::Extend => {
+                    if link_checks {
+                        shift_select_replace_checks(sel, model, index);
+                    } else {
+                        sel.select_range_to(index);
+                    }
+                }
+                AccessibleSelect::Add => {
+                    if sel.is_selected(index) {
+                        sel.set_focus(index);
+                    } else if link_checks {
+                        ctrl_toggle_select_sync_checks(sel, model, index);
+                    } else {
+                        sel.toggle_select(index);
+                    }
+                }
+                AccessibleSelect::Remove => {
+                    sel.deselect(index);
+                    if link_checks {
+                        sel.set_checked(index, false);
+                    }
+                }
+                AccessibleSelect::ExtendAdd | AccessibleSelect::ExtendRemove => {
+                    let remove = req == AccessibleSelect::ExtendRemove;
+                    let moved = sel.extend_range_to(index, remove);
+                    match moved {
+                        Some(_) if link_checks && !remove => check_all_highlighted(sel, model),
+                        Some((lo, hi)) if link_checks => {
+                            for i in lo..=hi {
+                                sel.set_checked(i, false);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            None
         })
     }
 
@@ -649,6 +778,181 @@ mod tests {
         ItemListController::on_row_click(&mut sel, &m, 5, true, false);
         assert_eq!(sel.selected_indices(), vec![2, 5]);
         assert_eq!(sel.checked_indices(), vec![2, 5]);
+    }
+
+    #[test]
+    fn accessible_take_keeps_checks() {
+        let (mut sel, m) = setup(10);
+        sel.set_checked(3, true);
+        ItemListController::on_row_click(&mut sel, &m, 2, false, false);
+        ItemListController::on_accessible_select(&mut sel, &m, 5, AccessibleSelect::Take, true);
+        assert_eq!(sel.selected_indices(), vec![5]);
+        assert_eq!(sel.checked_indices(), vec![3]);
+    }
+
+    #[test]
+    fn accessible_extend_replaces_checks_like_shift_click() {
+        let (mut sel_a, m) = setup(10);
+        ItemListController::on_row_click(&mut sel_a, &m, 2, false, false);
+        ItemListController::on_row_click(&mut sel_a, &m, 7, false, true);
+
+        let (mut sel_b, _) = setup(10);
+        ItemListController::on_row_click(&mut sel_b, &m, 2, false, false);
+        ItemListController::on_accessible_select(&mut sel_b, &m, 7, AccessibleSelect::Extend, true);
+
+        assert_eq!(sel_a.selected_indices(), sel_b.selected_indices());
+        assert_eq!(sel_a.checked_indices(), sel_b.checked_indices());
+
+        // `..`（index 0）は範囲に含めてもチェックされない。
+        let (mut sel_dot, m2) = setup(10);
+        ItemListController::on_accessible_select(
+            &mut sel_dot,
+            &m2,
+            0,
+            AccessibleSelect::Take,
+            true,
+        );
+        ItemListController::on_accessible_select(
+            &mut sel_dot,
+            &m2,
+            3,
+            AccessibleSelect::Extend,
+            true,
+        );
+        assert_eq!(sel_dot.selected_indices(), vec![0, 1, 2, 3]);
+        assert_eq!(sel_dot.checked_indices(), vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn accessible_add_checks_all_highlighted() {
+        let (mut sel, m) = setup(10);
+        ItemListController::on_accessible_select(&mut sel, &m, 2, AccessibleSelect::Take, true);
+        ItemListController::on_accessible_select(&mut sel, &m, 5, AccessibleSelect::Add, true);
+        assert_eq!(sel.selected_indices(), vec![2, 5]);
+        assert_eq!(sel.checked_indices(), vec![2, 5]);
+    }
+
+    #[test]
+    fn accessible_add_on_selected_is_noop() {
+        let (mut sel, m) = setup(10);
+        ItemListController::on_accessible_select(&mut sel, &m, 2, AccessibleSelect::Take, true);
+        ItemListController::on_accessible_select(&mut sel, &m, 2, AccessibleSelect::Add, true);
+        assert_eq!(sel.selected_indices(), vec![2]);
+        assert!(!sel.has_any_checked());
+    }
+
+    #[test]
+    fn accessible_remove_unchecks() {
+        let (mut sel, m) = setup(10);
+        ItemListController::on_accessible_select(&mut sel, &m, 2, AccessibleSelect::Take, true);
+        ItemListController::on_accessible_select(&mut sel, &m, 5, AccessibleSelect::Add, true);
+        ItemListController::on_accessible_select(&mut sel, &m, 5, AccessibleSelect::Remove, true);
+        assert_eq!(sel.selected_indices(), vec![2]);
+        assert_eq!(sel.checked_indices(), vec![2]);
+    }
+
+    #[test]
+    fn accessible_extend_add_then_shrink_keeps_checks() {
+        let (mut sel, m) = setup(15);
+        ItemListController::on_accessible_select(&mut sel, &m, 2, AccessibleSelect::Take, true);
+        ItemListController::on_accessible_select(
+            &mut sel,
+            &m,
+            10,
+            AccessibleSelect::ExtendAdd,
+            true,
+        );
+        ItemListController::on_accessible_select(
+            &mut sel,
+            &m,
+            5,
+            AccessibleSelect::ExtendAdd,
+            true,
+        );
+        let expected: Vec<usize> = (2..=10).collect();
+        assert_eq!(sel.selected_indices(), expected);
+        assert_eq!(sel.checked_indices(), expected);
+    }
+
+    /// 区間の外で単独ハイライトだった行も、範囲を加えた時点でチェックされる（`Add` と同じ
+    /// 加算規約）。区間にだけ付けると、行 2 は反転表示のまま操作対象から黙って漏れる。
+    #[test]
+    fn accessible_extend_add_checks_highlight_outside_the_range() {
+        let (mut sel, m) = setup(15);
+        ItemListController::on_accessible_select(&mut sel, &m, 2, AccessibleSelect::Take, true);
+        // フォーカスだけを動かす（MSAA の SELFLAG_TAKEFOCUS 単独）とアンカーも 7 へ移る。
+        sel.set_focus(7);
+        ItemListController::on_accessible_select(
+            &mut sel,
+            &m,
+            9,
+            AccessibleSelect::ExtendAdd,
+            true,
+        );
+        assert_eq!(sel.selected_indices(), vec![2, 7, 8, 9]);
+        assert_eq!(sel.checked_indices(), vec![2, 7, 8, 9]);
+    }
+
+    /// 範囲を加えても `..`（表示順 0）はチェックしない。
+    #[test]
+    fn accessible_extend_add_skips_parent_entry() {
+        let (mut sel, m) = setup(10);
+        ItemListController::on_accessible_select(&mut sel, &m, 0, AccessibleSelect::Take, true);
+        ItemListController::on_accessible_select(
+            &mut sel,
+            &m,
+            3,
+            AccessibleSelect::ExtendAdd,
+            true,
+        );
+        assert_eq!(sel.selected_indices(), vec![0, 1, 2, 3]);
+        assert_eq!(sel.checked_indices(), vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn accessible_extend_remove_unchecks_range() {
+        let (mut sel, m) = setup(15);
+        ItemListController::on_accessible_select(&mut sel, &m, 2, AccessibleSelect::Take, true);
+        ItemListController::on_accessible_select(
+            &mut sel,
+            &m,
+            10,
+            AccessibleSelect::ExtendAdd,
+            true,
+        );
+        ItemListController::on_accessible_select(
+            &mut sel,
+            &m,
+            10,
+            AccessibleSelect::ExtendRemove,
+            true,
+        );
+        assert!(sel.selected_indices().is_empty());
+        assert!(sel.checked_indices().is_empty());
+    }
+
+    #[test]
+    fn accessible_select_without_link_leaves_checks() {
+        let (mut sel, m) = setup(10);
+        ItemListController::on_accessible_select(&mut sel, &m, 2, AccessibleSelect::Take, false);
+        ItemListController::on_accessible_select(&mut sel, &m, 5, AccessibleSelect::Extend, false);
+        ItemListController::on_accessible_select(&mut sel, &m, 6, AccessibleSelect::Add, false);
+        ItemListController::on_accessible_select(
+            &mut sel,
+            &m,
+            9,
+            AccessibleSelect::ExtendAdd,
+            false,
+        );
+        ItemListController::on_accessible_select(&mut sel, &m, 6, AccessibleSelect::Remove, false);
+        ItemListController::on_accessible_select(
+            &mut sel,
+            &m,
+            9,
+            AccessibleSelect::ExtendRemove,
+            false,
+        );
+        assert!(sel.checked_indices().is_empty());
     }
 
     #[test]
