@@ -301,6 +301,15 @@ impl ListViewOperation for MockListView {
     fn filter_active(&self) -> bool {
         *self.filtered.lock().unwrap()
     }
+    /// 保持フィルター（#1347）用の適用（#2229）。フォルダー免除の効果までは模さず（隠れる行
+    /// そのものは模さない方針に合わせる）、`set_filter` と区別できる記録だけを残す。
+    fn set_held_filter(&self, query: &str) {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("set_held_filter({query:?})"));
+        *self.filtered.lock().unwrap() = !query.trim().is_empty();
+    }
     /// パターン一括マーク（#860）。どの一覧に届いたかだけを記録する（行のマークは模さない）。
     fn mark_by_pattern(&self, _spec: &crate::application::mark_pattern::MarkPatternSpec) {
         self.calls

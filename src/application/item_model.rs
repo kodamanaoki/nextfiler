@@ -626,9 +626,11 @@ pub struct FileItemModel {
     expanded: HashSet<usize>,
     /// 即時フィルター（#642 / #859 / #1356）。`None` はフィルター無効。trim 済みの入力と、
     /// それを解釈した条件（名前部は `NameMatcher` で大文字小文字無視・部分一致 or ワイルドカード
-    /// マスクの全体一致、`type:` / `after:` / `before:` / `size:` / `attr:` はメタデータ条件）を
-    /// 持つ。
-    filter: Option<(String, ItemCondition)>,
+    /// マスクの全体一致、`type:` / `after:` / `before:` / `size:` / `attr:` はメタデータ条件）、
+    /// フォルダーを照合から免除するか（`keep_dirs`）を持つ。`keep_dirs` は保持フィルター
+    /// （#1347）用——保持中は `*.jpg` のようなマスクでもフォルダーを常に表示し、辿り・選ぶ導線を
+    /// 残す（#2229）。入力中の一時的な即時フィルターは `false` のままで従来どおりフォルダーも絞る。
+    filter: Option<(String, ItemCondition, bool)>,
     /// 可視アイテムの表示順 source index 列。`None` は射影なし＝`order` をそのまま使う。
     ///
     /// 即時フィルター（#642）とグループ化（#880）の**合成結果**で、
@@ -755,20 +757,32 @@ impl FileItemModel {
     /// 条件が 1 つも残らなければ未フィルター扱いにする（`content:x` だけの入力で全件が消える
     /// のを避けるため）。
     pub fn set_filter(&mut self, query: Option<&str>) {
+        self.set_filter_impl(query, false);
+    }
+
+    /// [`set_filter`](Self::set_filter) と同じ文法だが、フォルダーを照合から免除して常に表示する
+    /// （#1347 保持フィルター用、#2229）。`query` が空白のみ、または解釈後に条件が 1 つも残らなければ
+    /// [`set_filter`](Self::set_filter)`(None)` と同じく未フィルター扱いにする。
+    pub fn set_filter_keeping_dirs(&mut self, query: &str) {
+        self.set_filter_impl(Some(query), true);
+    }
+
+    /// `set_filter` / `set_filter_keeping_dirs` の共通本体（#2229）。
+    fn set_filter_impl(&mut self, query: Option<&str>, keep_dirs: bool) {
         self.filter = query.and_then(|q| {
             let trimmed = q.trim();
             if trimmed.is_empty() {
                 return None;
             }
             let condition = ItemCondition::parse(trimmed).condition;
-            (!condition.is_empty()).then_some((trimmed.to_string(), condition))
+            (!condition.is_empty()).then_some((trimmed.to_string(), condition, keep_dirs))
         });
         self.rebuild_view();
     }
 
     /// 現在の照合語（trim 済みの入力そのもの）。フィルター無効なら `None`（#642）。
     pub fn filter_query(&self) -> Option<&str> {
-        self.filter.as_ref().map(|(text, _)| text.as_str())
+        self.filter.as_ref().map(|(text, _, _)| text.as_str())
     }
 
     /// フィルターが有効か（#642）。
@@ -823,13 +837,15 @@ impl FileItemModel {
     /// `order` の並びをそのまま保って該当分だけを残すため、ソート順は維持される。
     fn filtered_order(&self) -> Option<Vec<usize>> {
         let keys = &self.keys;
-        self.filter.as_ref().map(|(_, cond)| {
+        self.filter.as_ref().map(|(_, cond, keep_dirs)| {
             let m = cond.matcher();
             self.order
                 .iter()
                 .copied()
                 .filter(|&aid| {
-                    keys[aid].is_parent || m.matches(&self.items[aid], &keys[aid].name_lower)
+                    keys[aid].is_parent
+                        || (*keep_dirs && keys[aid].is_dir)
+                        || m.matches(&self.items[aid], &keys[aid].name_lower)
                 })
                 .collect()
         })
@@ -1020,15 +1036,21 @@ impl FileItemModel {
             self.view = self.filtered_order();
         }
         // フィルター有効時に使い回す照合器（#642 / #1356）。ループの外で 1 回だけ組む。
-        let filter_matcher = self.filter.as_ref().map(|(_, cond)| cond.matcher());
+        let filter_matcher = self
+            .filter
+            .as_ref()
+            .map(|(_, cond, keep_dirs)| (cond.matcher(), *keep_dirs));
         for item in items {
             let arena_id = self.items.len();
             let key = SortKey::from_item(&item, self.natural);
             // フィルター有効時は到着分のうち該当のみ可視ビュー末尾へ追記する（#642）。
-            // `order` と同じ到着順を保つため `view` へも末尾追記でよい。
+            // `order` と同じ到着順を保つため `view` へも末尾追記でよい。保持フィルター
+            // （keep_dirs）はフォルダーを常に免除する（#2229）。
             if let Some(view) = &mut self.view
-                && let Some(m) = &filter_matcher
-                && (key.is_parent || m.matches(&item, &key.name_lower))
+                && let Some((m, keep_dirs)) = &filter_matcher
+                && (key.is_parent
+                    || (*keep_dirs && key.is_dir)
+                    || m.matches(&item, &key.name_lower))
             {
                 view.push(arena_id);
             }
@@ -2477,6 +2499,40 @@ mod tests {
         assert_eq!(model.count(), 2);
     }
 
+    /// #2229: 保持フィルター（`set_filter_keeping_dirs`）はフォルダーを照合から免除して常に表示する
+    /// ——保持中に `*.jpg` を掛けてもフォルダーへ辿り・選ぶ導線を残すため。
+    #[test]
+    fn held_filter_keeps_directories_visible() {
+        let mut items = vec![
+            item("photos", FileType::Directory, 0, 0),
+            item("a.jpg", FileType::File, 0, 0),
+            item("b.txt", FileType::File, 0, 0),
+        ];
+        sort_in_display_order(&mut items);
+        let mut model = FileItemModel::new(items);
+
+        model.set_filter_keeping_dirs("*.jpg");
+
+        assert!(model.is_filtered());
+        assert_eq!(names(&model), vec!["photos", "a.jpg"]);
+    }
+
+    /// 対照: 入力中の一時的な即時フィルター（`set_filter`）はフォルダーも従来どおり絞る（#2229）。
+    #[test]
+    fn transient_filter_still_hides_directories() {
+        let mut items = vec![
+            item("photos", FileType::Directory, 0, 0),
+            item("a.jpg", FileType::File, 0, 0),
+            item("b.txt", FileType::File, 0, 0),
+        ];
+        sort_in_display_order(&mut items);
+        let mut model = FileItemModel::new(items);
+
+        model.set_filter(Some("*.jpg"));
+
+        assert_eq!(names(&model), vec!["a.jpg"]);
+    }
+
     #[test]
     fn filter_is_case_insensitive_substring() {
         let mut items = vec![
@@ -2576,6 +2632,23 @@ mod tests {
         // 解除すれば到着順の全件が見える。
         model.set_filter(None);
         assert_eq!(names(&model), vec!["apple.txt", "zebra.txt", "apricot.txt"]);
+    }
+
+    /// #2229: 保持フィルター中のストリーミング追記でも、到着したフォルダーは免除されて末尾へ載る。
+    /// 落ちる条件: `append_items` の照合が `filter` の `keep_dirs` を見ない。
+    #[test]
+    fn held_filter_keeps_directories_arriving_while_streaming() {
+        // "apple.txt" は既存分——`*.jpg` に非該当かつフォルダーでないため、フィルター適用時点で
+        // 可視から落ちる（保持フィルターがフォルダー**だけ**を免除する対照）。
+        let mut model = FileItemModel::new(vec![item("apple.txt", FileType::File, 0, 0)]);
+        model.set_filter_keeping_dirs("*.jpg");
+        assert!(names(&model).is_empty());
+        model.append_items(vec![
+            item("zebra.txt", FileType::File, 0, 0),  // 非該当
+            item("photos", FileType::Directory, 0, 0), // フォルダー: 免除で常に表示
+            item("a.jpg", FileType::File, 0, 0),      // 該当
+        ]);
+        assert_eq!(names(&model), vec!["photos", "a.jpg"]);
     }
 
     /// #1356: 即時フィルターは検索と同じトークン文法を解釈し、名前以外の条件でも絞れる。

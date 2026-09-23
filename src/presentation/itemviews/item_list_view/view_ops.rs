@@ -534,6 +534,18 @@ impl ItemListView {
     /// 落とすと解除時に復元できない（隠した選択が失われる）。そこでフィルター中は「フィルターが無い
     /// ものとした全選択」を `filter_sel_backup` に安定 ID で保ち、解除時に全件へ復元する。
     pub fn set_filter(&self, query: Option<&str>) {
+        self.set_filter_impl(query, false);
+    }
+
+    /// [`set_filter`](Self::set_filter) と同じだが、フォルダーを照合から免除して常に表示する
+    /// （#1347 保持フィルター用、#2229）。保持中に `*.jpg` のようなマスクを掛けてもフォルダーへ
+    /// 辿り・選ぶ導線を残すため。選択退避・復元は `set_filter` と共通。
+    pub fn set_held_filter(&self, query: &str) {
+        self.set_filter_impl(Some(query), true);
+    }
+
+    /// `set_filter` / `set_held_filter` の共通本体（#2229）。
+    fn set_filter_impl(&self, query: Option<&str>, keep_dirs: bool) {
         // 絞り込みで行が隠れると編集中の表示 index が別項目を指す。畳む（#899）。
         inline_edit::cancel(self.handle);
         let Some(state) = (unsafe { state_mut(self.handle) }) else {
@@ -598,9 +610,12 @@ impl ItemListView {
         // フィルター継続中のみ backup を保持。解除時は破棄（選択は全件へ復元済みになる）。
         state.filter_sel_backup = entering.then(|| backup.clone());
 
-        // フィルターをモデルへ適用。
+        // フィルターをモデルへ適用。keep_dirs（保持フィルター, #2229）ならフォルダーを常に表示する。
         if let Some(flat) = state.model.as_deref_mut().and_then(|m| m.as_flat_mut()) {
-            flat.set_filter(query);
+            match query {
+                Some(q) if keep_dirs => flat.set_filter_keeping_dirs(q),
+                _ => flat.set_filter(query),
+            }
         }
 
         // backup の安定 ID を新しい表示 index へ再マップ（不可視は None で脱落）。解除時は全件が

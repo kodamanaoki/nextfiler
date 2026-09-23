@@ -782,7 +782,12 @@ impl OmnibarController {
                 .and_then(|p| p.tabs.get(tab_index))
                 .and_then(|t| t.held_filter.clone());
             if let Some(lv) = Self::list_view_at(state, pane_index, tab_index) {
-                lv.set_filter(held.as_deref());
+                // 保持中はフォルダーを照合から免除する（#2229）。全件表示（held=None）は
+                // set_filter のままでよい。
+                match held.as_deref() {
+                    Some(q) => lv.set_held_filter(q),
+                    None => lv.set_filter(None),
+                }
             }
             // 全件表示へ戻ったので、旧フィルター表示リストで seed されたロール解決を全件で張り直す（#642）。
             if displayed {
@@ -1619,7 +1624,9 @@ impl OmnibarController {
             return;
         };
         if let Some(lv) = Self::list_view_at(state, pane_index, tab_index) {
-            lv.set_filter(Some(&held));
+            // 保持中はフォルダーを照合から免除する（#2229）。フォルダー選択のコピー/移動へ
+            // マスクを効かせるには、保持中でもフォルダーが辿れ・選べる必要がある。
+            lv.set_held_filter(&held);
         }
         RolesController::seed_roles_updater_for_pane(state, pane_index);
         StatusUiController::update_status_bar(state);
@@ -2418,7 +2425,7 @@ mod tests {
             .unwrap()
             .iter()
             .rev()
-            .find(|c| c.starts_with("set_filter("))
+            .find(|c| c.starts_with("set_filter(") || c.starts_with("set_held_filter("))
             .cloned()
     }
 
@@ -2437,6 +2444,8 @@ mod tests {
 
     const FILTER_A: &str = "set_filter(Some(\"a\"))";
     const FILTER_NONE: &str = "set_filter(None)";
+    /// 保持フィルター（#1347）の適用は `set_filter` でなく `set_held_filter` を通る（#2229）。
+    const HELD_FILTER_A: &str = "set_held_filter(\"a\")";
 
     /// ペイン 0 で絞り込んでからペイン 1 へ移り `Esc`——解除は**起点のペイン 0** に届き、
     /// ペイン 1 の一覧には触らない（Issue の症状 1）。
@@ -3100,8 +3109,8 @@ mod tests {
         let last_filter = last_set_filter(&calls[0]);
         assert_eq!(
             last_filter,
-            Some(FILTER_A.to_string()),
-            "絞り込みは解かれず保持語のまま残ること: {:?}",
+            Some(HELD_FILTER_A.to_string()),
+            "絞り込みは解かれず保持語のまま残ること（フォルダー免除の set_held_filter, #2229): {:?}",
             calls[0].lock().unwrap()
         );
     }
@@ -3122,8 +3131,8 @@ mod tests {
         OmnibarController::on_model_rebuilt(&mut state, HWND::default(), 0);
 
         assert!(
-            received(&calls[0], FILTER_A),
-            "フォルダー移動後も保持語が再適用されること: {:?}",
+            received(&calls[0], HELD_FILTER_A),
+            "フォルダー移動後も保持語が再適用されること（フォルダー免除の set_held_filter, #2229): {:?}",
             calls[0].lock().unwrap()
         );
     }
@@ -3145,8 +3154,8 @@ mod tests {
         let last_filter = last_set_filter(&calls[0]);
         assert_eq!(
             last_filter,
-            Some(FILTER_A.to_string()),
-            "畳んだあとは保持語（a）へ戻ること。全件解除（None）にならないこと: {:?}",
+            Some(HELD_FILTER_A.to_string()),
+            "畳んだあとは保持語（a）へ戻ること。全件解除（None）にならないこと（#2229): {:?}",
             calls[0].lock().unwrap()
         );
     }
@@ -3285,7 +3294,7 @@ mod tests {
         assert_eq!(state.ui.ui_components.omnibar_mode, OmnibarMode::Breadcrumb);
         assert_eq!(
             last_set_filter(&calls[0]),
-            Some("set_filter(Some(\"ab\"))".to_string())
+            Some("set_held_filter(\"ab\")".to_string())
         );
     }
 
@@ -3340,7 +3349,7 @@ mod tests {
             &mut state,
             HWND::default()
         ));
-        assert_eq!(last_set_filter(&calls[0]), Some(FILTER_A.to_string()));
+        assert_eq!(last_set_filter(&calls[0]), Some(HELD_FILTER_A.to_string()));
         assert_eq!(
             state.ui.pane_manager.panes[0]
                 .active_tab()

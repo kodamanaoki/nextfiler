@@ -395,6 +395,10 @@ pub trait ListViewOperation {
     /// 即時フィルター（#642）の照合語を適用する。非該当行を隠し選択は安定 ID で追従する。
     /// `query` が空 / `None` で解除。フラットモデル以外では no-op。既定 no-op。
     fn set_filter(&self, _query: Option<&str>) {}
+    /// [`set_filter`](Self::set_filter) と同じだが、フォルダーを照合から免除して常に表示する
+    /// （保持フィルター #1347 用、#2229）。フォルダー選択を辿り・選ぶ導線として残すため。
+    /// 一時的な入力中の即時フィルターは `set_filter` を使い続けフォルダーも絞る。既定 no-op。
+    fn set_held_filter(&self, _query: &str) {}
     /// パターン一括マーク（#860 / #1487）。`spec` に該当する表示中の行のチェックを、`spec` の
     /// 動作（付与 / 解除 / 反転）どおりに動かす。既定 no-op。
     ///
