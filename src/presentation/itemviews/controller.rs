@@ -81,21 +81,31 @@ fn ctrl_toggle_select_sync_checks(sel: &mut SelectionManager, model: &dyn ItemMo
     if sel.is_selected(index) {
         // 追加選択: 直前まで単独ハイライトだった行も含め、現在ハイライト中の
         // 行をすべてチェックする（.. は除外、無関係な既存チェックは保持）。
-        for i in sel.selected_indices() {
-            if !is_protected(model, i) {
-                sel.set_checked(i, true);
-            }
-        }
+        check_all_highlighted(sel, model);
     } else {
         // 選択解除した行はチェックも外す。
         sel.set_checked(index, false);
     }
 }
 
+/// 現在ハイライト中の行をすべてチェックする（`..` は除外、無関係な既存チェックは保持）。
+///
+/// 選択へ「加える」操作の共通規約。Ctrl クリックの追加（[`ctrl_toggle_select_sync_checks`]）と
+/// 支援技術の範囲の追加（[`AccessibleSelect::ExtendAdd`]）が共有する。加えた行だけをチェック
+/// すると、それ以前から単独でハイライトされていた行（チェック無し）が取り残され、チェックが
+/// 1 件以上あるために操作対象から黙って漏れる。
+fn check_all_highlighted(sel: &mut SelectionManager, model: &dyn ItemModel) {
+    for i in sel.selected_indices() {
+        if !is_protected(model, i) {
+            sel.set_checked(i, true);
+        }
+    }
+}
+
 /// 支援技術（MSAA `accSelect` / UIA `SelectionItemPattern`）からの選択要求。
 ///
 /// MSAA の `SELFLAG_*` は `TAKESELECTION` を除き組み合わせ可能だが、実際に使われる組は
-/// 以下の6通りに限られる（`item_list_view::accessible` で配線, M2）。
+/// 以下の6通りに限られる（`item_list_view::accessible` / `item_list_view::uia` で配線）。
 ///
 /// | バリアント     | MSAA SELFLAG                          | UIA SelectionItemPattern       |
 /// |----------------|----------------------------------------|---------------------------------|
@@ -188,10 +198,10 @@ impl ItemListController {
     /// - [`AccessibleSelect::Remove`]: [`SelectionManager::deselect`]（`toggle_select` ではなく、
     ///   フォーカスも落とす）。連動時は `index` のチェックも外す。
     /// - [`AccessibleSelect::ExtendAdd`] / [`AccessibleSelect::ExtendRemove`]:
-    ///   [`SelectionManager::extend_range_to`]（積み上げ型）。連動時のチェックは
-    ///   [`SelectionManager::extend_checks_over_range`]（置換型）を使わず、呼び出し後の
-    ///   アンカー〜`index` の範囲へ直接 `set_checked` を適用する——`extend_checks_over_range` は
-    ///   範囲を縮めると土台へ戻す置換型で、`extend_range_to` の積み上げ型ハイライトと
+    ///   [`SelectionManager::extend_range_to`]（積み上げ型）。連動時、加えるなら `Add` と同じく
+    ///   ハイライト中の行をすべてチェックし（区間の外で単独ハイライトだった行も含む）、外すなら
+    ///   動かした区間のチェックを外す。[`SelectionManager::extend_checks_over_range`]（置換型）は
+    ///   使わない——範囲を縮めると土台へ戻すので、`extend_range_to` の積み上げ型ハイライトと
     ///   意味がずれる（範囲を縮めてもハイライトは残るのに、チェックだけ縮んでしまう）。
     pub fn on_accessible_select(
         sel: &mut SelectionManager,
@@ -229,21 +239,15 @@ impl ItemListController {
                 }
                 AccessibleSelect::ExtendAdd | AccessibleSelect::ExtendRemove => {
                     let remove = req == AccessibleSelect::ExtendRemove;
-                    sel.extend_range_to(index, remove);
-                    if link_checks {
-                        let anchor = sel.anchor().unwrap_or(index);
-                        let (lo, hi) = if anchor <= index {
-                            (anchor, index)
-                        } else {
-                            (index, anchor)
-                        };
-                        for i in lo..=hi {
-                            if remove {
+                    let moved = sel.extend_range_to(index, remove);
+                    match moved {
+                        Some(_) if link_checks && !remove => check_all_highlighted(sel, model),
+                        Some((lo, hi)) if link_checks => {
+                            for i in lo..=hi {
                                 sel.set_checked(i, false);
-                            } else if !is_protected(model, i) {
-                                sel.set_checked(i, true);
                             }
                         }
+                        _ => {}
                     }
                 }
             }
@@ -868,6 +872,41 @@ mod tests {
         let expected: Vec<usize> = (2..=10).collect();
         assert_eq!(sel.selected_indices(), expected);
         assert_eq!(sel.checked_indices(), expected);
+    }
+
+    /// 区間の外で単独ハイライトだった行も、範囲を加えた時点でチェックされる（`Add` と同じ
+    /// 加算規約）。区間にだけ付けると、行 2 は反転表示のまま操作対象から黙って漏れる。
+    #[test]
+    fn accessible_extend_add_checks_highlight_outside_the_range() {
+        let (mut sel, m) = setup(15);
+        ItemListController::on_accessible_select(&mut sel, &m, 2, AccessibleSelect::Take, true);
+        // フォーカスだけを動かす（MSAA の SELFLAG_TAKEFOCUS 単独）とアンカーも 7 へ移る。
+        sel.set_focus(7);
+        ItemListController::on_accessible_select(
+            &mut sel,
+            &m,
+            9,
+            AccessibleSelect::ExtendAdd,
+            true,
+        );
+        assert_eq!(sel.selected_indices(), vec![2, 7, 8, 9]);
+        assert_eq!(sel.checked_indices(), vec![2, 7, 8, 9]);
+    }
+
+    /// 範囲を加えても `..`（表示順 0）はチェックしない。
+    #[test]
+    fn accessible_extend_add_skips_parent_entry() {
+        let (mut sel, m) = setup(10);
+        ItemListController::on_accessible_select(&mut sel, &m, 0, AccessibleSelect::Take, true);
+        ItemListController::on_accessible_select(
+            &mut sel,
+            &m,
+            3,
+            AccessibleSelect::ExtendAdd,
+            true,
+        );
+        assert_eq!(sel.selected_indices(), vec![0, 1, 2, 3]);
+        assert_eq!(sel.checked_indices(), vec![1, 2, 3]);
     }
 
     #[test]
