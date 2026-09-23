@@ -1028,11 +1028,27 @@ mod tests {
         // 範囲はアンカー起点で読むので、アンカーへの置換範囲は単独・アンカー以外へは 2 件以上。
         sel.set_focus(5);
         assert_eq!(sel.selected_indices(), vec![2]);
-        assert!(accessible_select_keeps_single(&sel, 5, AccessibleSelect::Extend));
-        assert!(!accessible_select_keeps_single(&sel, 7, AccessibleSelect::Extend));
+        assert!(accessible_select_keeps_single(
+            &sel,
+            5,
+            AccessibleSelect::Extend
+        ));
+        assert!(!accessible_select_keeps_single(
+            &sel,
+            7,
+            AccessibleSelect::Extend
+        ));
         // 選ばれている 2 が残るので、アンカー上でも加える要求は断る。
-        assert!(!accessible_select_keeps_single(&sel, 5, AccessibleSelect::ExtendAdd));
-        assert!(!accessible_select_keeps_single(&sel, 5, AccessibleSelect::Add));
+        assert!(!accessible_select_keeps_single(
+            &sel,
+            5,
+            AccessibleSelect::ExtendAdd
+        ));
+        assert!(!accessible_select_keeps_single(
+            &sel,
+            5,
+            AccessibleSelect::Add
+        ));
     }
 
     /// 述語は「実際に適用した結果が 1 件以下か」と一致する（#2238）。ツリーで到達しうる状態
