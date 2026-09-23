@@ -1600,6 +1600,13 @@ settings-mark-presets-btn-save = 保存
 settings-mark-presets-hint = ここで登録したパターンは「プリセットでマーク」で呼び出せます。名前を打って「保存」で追加し、同じ名前なら上書きします。並び順がそのままメニューの並び順です。
 settings-mark-presets-syntax = 書式は [スイッチ] パターン。-D フォルダーのみ / -F ファイルのみ / -U マークを外す / -! マークを反転 / -- スイッチの終わり。m/…/ で正規表現（大文字小文字は無視。区別するには (?-i)）。
 
+# 保存可能フィルター（#1451）
+dialog-settings-category-saved-filters = 保存したフィルター
+settings-saved-filters-name-label = 名前
+settings-saved-filters-query-label = 条件
+settings-saved-filters-hint = ここで登録した条件は「プリセットで絞り込み」「保存したフィルターで検索」「条件付きコピー／移動」から呼び出せます。名前を打って「保存」で追加し、同じ名前なら上書きします。並び順がそのまま一覧の並び順です。
+settings-saved-filters-syntax = 条件式は即時フィルター／検索と同じ書き方です（例: *.jpg size:>=1MB after:2026-01-01）。書式が正しいかは呼び出したときに判定します。
+
 # 常時非表示パターン（#1457）
 dialog-settings-category-global-hide = 常時非表示
 settings-global-hide-description = ここに書いた名前に一致するファイル・フォルダーを、どのフォルダーでも一覧とツリーから外します。名前全体に一致したものだけが対象です（desktop.ini は xdesktop.ini.bak を外しません）。一時的にすべて見たいときは、表示メニューの「常時非表示パターンを一時解除」を使ってください（保存されません）。

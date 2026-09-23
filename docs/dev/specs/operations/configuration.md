@@ -44,6 +44,7 @@ TOML へ直接シリアライズ／デシリアライズされる。
 | `last_extract_skip_single_root` | `Option<bool>` | 展開コマンドで前回チェックが入っていたか（「中身が単一のフォルダーなら、その階層を作らない」）。次回の初期値に使う。未設定は偽＝従来どおり階層を作る。設定ダイアログには出さず、展開を実行して値が変わったときだけ更新される。**剥がせる書庫かどうかの判定は展開側が持つ**ので、ここに入るのは利用者の意思だけである。詳細は [展開コマンド](commands.md#展開) |
 | `batch_rename_presets` | `Option<Vec<BatchRenamePresetConfig>>` | 一括リネームダイアログの名前付きプリセット（配列＝ドロップダウンの並び順＝保存順）。設定ダイアログには出さず、ダイアログで保存・削除したときだけ更新される。詳細は [1.22](#122-一括リネームのプリセットbatch_rename_presets) |
 | `mark_pattern_presets` | `Option<Vec<MarkPatternPresetConfig>>` | パターンでマーク（`G`）の名前付きプリセット（配列＝ポップアップの並び順＝保存順）。詳細は [1.25](#125-パターンマークのプリセットmark_pattern_presets) |
+| `saved_filters` | `Option<Vec<SavedFilterConfig>>` | 保存可能フィルターの名前付きプリセット（配列＝設定パネルの一覧の並び順＝保存順）。詳細は [1.33](#133-保存可能フィルターのプリセットsaved_filters) |
 | `update_check` | `Option<UpdateCheckConfig>` | 起動時の更新チェック（有効/無効と前回チェック時刻）。詳細は [1.4](#14-更新チェックupdate_check) |
 | `jump_list` | `Option<JumpListConfig>` | タスクバーのジャンプリスト。詳細は [1.5](#15-ジャンプリストjump_list) |
 | `editor` | `Option<EditorConfig>` | `E` で開くエディターの明示指定と、複数選択時の扱い。詳細は [1.21](#121-エディターeditor) |
@@ -1828,7 +1829,7 @@ extension_scope = "full-name"
   **畳んだ結果を書き戻すのは利用者が保存・削除したときだけ**で、ダイアログを開いただけでは
   原本に触らない。
 - **[パターンマークのプリセット](#125-パターンマークのプリセットmark_pattern_presets)・
-  [保存可能フィルター](https://github.com/kodamanaoki/nextfiler/issues/1451)とは器を共有しない。**
+  [保存可能フィルターのプリセット](#133-保存可能フィルターのプリセットsaved_filters)とは器を共有しない。**
   3 者に共通するのは「名前」だけで、中身は互いに無関係である。1 つの配列へ混ぜると片方の
   スキーマ変更が他方の読み込みを巻き込む。名前付き一覧の作法（上記の 3 点）だけは揃うので、
   2 つ目の要求（#1487）が来た時点で `domain::named_presets` へ抽出した。
@@ -2311,6 +2312,46 @@ hotkey = "Ctrl+Shift+F9"
 `src/presentation/keyboard/global_hotkey.rs`・
 `src/presentation/dialogs/settings_dialog/category/panel_startup.rs`。
 
+### 1.33 保存可能フィルターのプリセット（saved_filters）
+
+即時フィルター／検索の条件式に名前を付けて登録する器（#1451）。呼び出し側は 3 つ——
+「プリセットで絞り込み」ポップアップの下段（即時フィルター）・`search-saved-filter`（現在の
+フォルダーからの検索）・`copy-filtered` / `move-filtered`（条件に一致するものだけを運ぶ）。
+詳細は [コマンド](commands.md)。
+
+```toml
+[[saved_filters]]
+name = "大きい画像"
+query = "*.jpg size:>=1MB"
+
+[[saved_filters]]
+name = "最近の更新"
+query = "after:2026-01-01"
+```
+
+| キー | 型 | 意味 |
+| --- | --- | --- |
+| `name` | `Option<String>` | 一覧に出す名前。**空欄の登録は一覧に出さない**（選べない項目になるため） |
+| `query` | `Option<String>` | 即時フィルター／検索と同じトークン文法の条件式 1 行（[3. 検索・絞り込み](features.md#3-検索絞り込み)のトークン文法参照） |
+
+**規約**
+
+- **中身は解析結果へ分解せず、生の 1 行で持つ。** [パターンマークのプリセット](#125-パターンマークのプリセットmark_pattern_presets)
+  と同じ理由——書式を足したときに config のスキーマを追いかけずに済み、書式が読めない登録が
+  1 つあっても**一覧そのものは開ける**。書式の妥当性は呼び出して `ItemCondition` /
+  `SearchQuery` が判定したときに確定する。
+- 名前の扱い（並び順＝保存順・同名はその位置のまま上書き・前後の空白を落として大文字小文字は
+  区別する・名前の無い登録と同名の重複は読み込み時に畳む）は
+  [一括リネームのプリセット](#122-一括リネームのプリセットbatch_rename_presets)と**同一**で、
+  実装も `domain::named_presets` を共有する。**器（config の配列）だけが別**である。
+- 登録・削除・並べ替えは**設定ダイアログ**（「一般 > 保存したフィルター」）で行う。即時
+  フィルター／検索の入力欄は Omnibar の 1 行しかなく、登録用の欄を並べる場所が無いため。
+- 畳んだ結果を書き戻すのは利用者が設定ダイアログで OK を押したときだけで、フィルター／検索を
+  実行しただけでは原本に触らない。
+
+実装: `src/domain/config.rs`（`SavedFilterConfig`）・`src/domain/named_presets.rs`・
+`src/presentation/dialogs/settings_dialog/category/panel_saved_filters.rs`（設定 UI）。
+
 ---
 
 ## 2. 永続化フォーマット
@@ -2637,31 +2678,32 @@ OK 押下・DPI 変更・コマンドをすべてこのトレイト越しにイ�
 | タブ (3) | `panel_tab.rs` | ラジオボタン 2 種（新規タブで開く場所: 現在のフォルダー / ホーム）＋ チェックボックス 1 種（同じフォルダーのタブがあれば切り替える）＋ ラジオボタン 2 種（新規タブを追加する位置: 末尾 / アクティブタブの右隣）＋ ラジオボタン 5 種（タブを閉じたあとにアクティブにするタブ: 右 / 左 / 先頭 / 末尾 / 直前にアクティブだったタブ） | `window.new_tab_location` / `window.new_tab_find_existing` / `window.new_tab_position` / `window.close_tab_focus` |
 | 起動 (4) | `panel_startup.rs` | ラジオボタン 3 種（起動時に開く場所: 前回のセッションを復元する / 指定したフォルダーを開く / ホームを開く）＋ フォルダーエディット + 「参照...」ボタン（固定フォルダーを選んでいる間だけ有効）＋ チェックボックス（Windows へのサインイン時に起動する）＋ チェックボックス（閉じる・最小化でタスクトレイに格納する）＋ hotkey コントロール（`msctls_hotkey32`。前面化するグローバルホットキー）+ 状態ラベル | `window.startup_location` / `window.startup_folder` / `resident.tray` / `resident.hotkey` /（レジストリ `Run` 値。`StartupRegistrar` 越し） |
 | パターンマーク (5) | `panel_mark_presets.rs` | リストボックス + 名前エディット + パターンエディット + 保存 / 削除 / 上 / 下ボタン + 説明ラベル（「保存」「削除」は名前欄の内容で有効/無効が変わる） | `mark_pattern_presets` |
-| 常時非表示 (6) | `panel_global_hide.rs` | 説明ラベル + 常時非表示にする名前の複数行エディット（1 行 1 パターン） | `filter.hide_patterns` |
-| ファイル操作 (7) | — （`EmptyPanel`） | （子カテゴリの親ノード。専用コントロールなし） | — |
-| アクセス権 (8) | `panel_file_operations.rs` | 説明ラベル + コピー / 複製先のアクセス権のコンボボックス（運び先フォルダーから継承する / コピー元のアクセス権を保持する）+ 移動先のアクセス権のコンボボックス（移動元のアクセス権を保持する / 移動先フォルダーから継承し直す） | `file_operations.copy_acl` / `file_operations.move_acl` |
-| タイムスタンプ (9) | `panel_timestamps.rs` | 「コピー・移動でフォルダーの更新日時を保持する」チェックボックス + 説明ラベル + 更新日時の許容誤差エディット（`ES_NUMBER`）+ 説明ラベル | `file_operations.preserve_dir_timestamps` / `file_operations.timestamp_tolerance_secs` |
-| 並列実行 (10) | `panel_parallel.rs` | 「関係のないドライブどうしの操作を同時に実行する」チェックボックス + 説明ラベル | `file_operations.parallel_transfers` |
-| 確認と自動化 (11) | — （`EmptyPanel`） | （子カテゴリの親ノード。専用コントロールなし） | — |
-| 操作前の確認 (12) | `panel_confirm_before.rs` | 説明ラベル + 操作種別ごとのチェックボックス 4 種（コピー / 移動 / 削除 / 恒久削除）+ 宛先の確認チェックボックス + 説明ラベル + マークが無いときのコンボボックス（カーソル位置を対象 / マークする / 何もしない）+ 説明ラベル | `confirmations.before_*` / `confirmations.ask_transfer_destination` / `confirmations.unmarked_action` |
-| 無人モード (13) | `panel_unattended.rs` | 説明ラベル + 無人モードのコンボボックス（確認する / 上書き / スキップ / 両方残す / 新しい方を残す）+ 説明ラベル | `file_operations.unattended` |
-| エディター (14) | `panel_editor.rs` | 説明ラベル + コマンドエディット + 「参照…」ボタン + 複数選択時の動作のコンボボックス（カーソル行 1 件 / 1 回で開く / 1 件ずつ開く） + 確認件数エディット（`ES_NUMBER`） | `editor.command` / `editor.multiple` / `editor.confirm_threshold` |
-| 開くアプリ (15) | `panel_open.rs` | 説明ラベル + 振り分けのリストボックス + 追加 / 編集 / 削除 / 上 / 下ボタン（1 件の編集は `launch_rule_edit_dialog.rs`） | `open_rules` |
-| ビューアー (16) | `panel_viewer.rs` | 振り分けのリストボックス + 追加 / 編集 / 削除 / 上 / 下ボタン（1 件の編集は `launch_rule_edit_dialog.rs`）+ フォールバックのコマンドエディット + 「参照…」ボタン | `viewer.rules` / `viewer.command` |
-| ユーザーコマンド (17) | `panel_user_commands.rs` | リストボックス + 追加 / 編集 / 削除 / 上 / 下ボタン + 確認回数エディット（`ES_NUMBER`） | `user_commands` / `user_command.confirm_threshold` |
-| 自動更新 (18) | `panel_watch.rs` | 説明ラベル + デバウンス時間エディット（`ES_NUMBER`）+ 項目数閾値エディット（`ES_NUMBER`）+ チェックボックス（フォルダーがなくなったらタブを閉じる, `BS_MULTILINE`）+ 除外パスの複数行エディット | `watch.debounce_ms` / `watch.max_items` / `watch.on_folder_gone` / `watch.excludes` |
-| アイコン (19) | `panel_icons.rs` | 説明ラベル + 取得方法のコンボボックス（通常 / ネットワークのみ簡易 / 常に簡易）+ タイムアウトエディット（`ES_NUMBER`）+ 簡易にする拡張子の複数行エディット | `icons.mode` / `icons.timeout_ms` / `icons.simple_extensions` |
-| migemo (20) | `panel_migemo.rs` | 説明ラベル + チェックボックス（migemo を使う）＋ 辞書パスエディット + 「参照…」ボタン + 読み込み状態ラベル | `migemo.enabled` / `migemo.dict_path` |
-| 検索 (21) | `panel_search.rs` | チェックボックス（Everything を使う）+ 常駐状態ラベル + 説明ラベル | `search.everything` |
-| 外観 (22) | — （`EmptyPanel`） | （子カテゴリの親ノード。専用コントロールなし） | — |
-| テーマ (23) | `panel_theme.rs` | ラジオボタン 3 種（System / Light / Dark）＋ チェックボックス 2 種（半透明の背景 / アニメーション）＋ 説明ラベル | `theme.mode` / `theme.backdrop` / `theme.animations` |
-| フォント (24) | `panel_font.rs` | フォント名エディット + サイズスピン | `theme.font_family` / `theme.font_size` |
-| 登録フォルダー (25) | `panel_bookmark.rs` | リストボックス + 追加 / 削除 / 上 / 下ボタン | `registered_folders` |
-| クラウド (26) | — （`EmptyPanel`） | （子カテゴリの親ノード。専用コントロールなし） | — |
-| 全般 (27) | `panel_cloud.rs` | チェックボックス 5 種（SharePoint / OneDrive / Google Drive / Dropbox / Box） | 各サービスの `enabled` |
-| Google Drive (28) | `panel_google_drive.rs` | client_id エディット + client_secret エディット（`ES_PASSWORD`）+ 書き出し形式コンボ 4 種（ドキュメント / スプレッドシート / スライド / 図形描画） | `google_drive.client_id` / DPAPI の client_secret / `google_drive.export_*` |
-| Box (29) | `panel_box.rs` | client_id エディット + client_secret エディット（`ES_PASSWORD`） | `box.client_id` / DPAPI の client_secret |
-| 書き出しと読み込み (30) | `panel_settings_transfer.rs` | 説明ラベル + 「書き出し...」「読み込み...」ボタン + 設定ファイルの場所（読み取り専用エディット） | 設定値ではなく操作（[3.4](#34-設定の書き出しと読み込み)） |
+| 保存したフィルター (6) | `panel_saved_filters.rs` | リストボックス + 名前エディット + 条件エディット + 保存 / 削除 / 上 / 下ボタン + 説明ラベル（「保存」「削除」は名前欄の内容で有効/無効が変わる） | `saved_filters` |
+| 常時非表示 (7) | `panel_global_hide.rs` | 説明ラベル + 常時非表示にする名前の複数行エディット（1 行 1 パターン） | `filter.hide_patterns` |
+| ファイル操作 (8) | — （`EmptyPanel`） | （子カテゴリの親ノード。専用コントロールなし） | — |
+| アクセス権 (9) | `panel_file_operations.rs` | 説明ラベル + コピー / 複製先のアクセス権のコンボボックス（運び先フォルダーから継承する / コピー元のアクセス権を保持する）+ 移動先のアクセス権のコンボボックス（移動元のアクセス権を保持する / 移動先フォルダーから継承し直す） | `file_operations.copy_acl` / `file_operations.move_acl` |
+| タイムスタンプ (10) | `panel_timestamps.rs` | 「コピー・移動でフォルダーの更新日時を保持する」チェックボックス + 説明ラベル + 更新日時の許容誤差エディット（`ES_NUMBER`）+ 説明ラベル | `file_operations.preserve_dir_timestamps` / `file_operations.timestamp_tolerance_secs` |
+| 並列実行 (11) | `panel_parallel.rs` | 「関係のないドライブどうしの操作を同時に実行する」チェックボックス + 説明ラベル | `file_operations.parallel_transfers` |
+| 確認と自動化 (12) | — （`EmptyPanel`） | （子カテゴリの親ノード。専用コントロールなし） | — |
+| 操作前の確認 (13) | `panel_confirm_before.rs` | 説明ラベル + 操作種別ごとのチェックボックス 4 種（コピー / 移動 / 削除 / 恒久削除）+ 宛先の確認チェックボックス + 説明ラベル + マークが無いときのコンボボックス（カーソル位置を対象 / マークする / 何もしない）+ 説明ラベル | `confirmations.before_*` / `confirmations.ask_transfer_destination` / `confirmations.unmarked_action` |
+| 無人モード (14) | `panel_unattended.rs` | 説明ラベル + 無人モードのコンボボックス（確認する / 上書き / スキップ / 両方残す / 新しい方を残す）+ 説明ラベル | `file_operations.unattended` |
+| エディター (15) | `panel_editor.rs` | 説明ラベル + コマンドエディット + 「参照…」ボタン + 複数選択時の動作のコンボボックス（カーソル行 1 件 / 1 回で開く / 1 件ずつ開く） + 確認件数エディット（`ES_NUMBER`） | `editor.command` / `editor.multiple` / `editor.confirm_threshold` |
+| 開くアプリ (16) | `panel_open.rs` | 説明ラベル + 振り分けのリストボックス + 追加 / 編集 / 削除 / 上 / 下ボタン（1 件の編集は `launch_rule_edit_dialog.rs`） | `open_rules` |
+| ビューアー (17) | `panel_viewer.rs` | 振り分けのリストボックス + 追加 / 編集 / 削除 / 上 / 下ボタン（1 件の編集は `launch_rule_edit_dialog.rs`）+ フォールバックのコマンドエディット + 「参照…」ボタン | `viewer.rules` / `viewer.command` |
+| ユーザーコマンド (18) | `panel_user_commands.rs` | リストボックス + 追加 / 編集 / 削除 / 上 / 下ボタン + 確認回数エディット（`ES_NUMBER`） | `user_commands` / `user_command.confirm_threshold` |
+| 自動更新 (19) | `panel_watch.rs` | 説明ラベル + デバウンス時間エディット（`ES_NUMBER`）+ 項目数閾値エディット（`ES_NUMBER`）+ チェックボックス（フォルダーがなくなったらタブを閉じる, `BS_MULTILINE`）+ 除外パスの複数行エディット | `watch.debounce_ms` / `watch.max_items` / `watch.on_folder_gone` / `watch.excludes` |
+| アイコン (20) | `panel_icons.rs` | 説明ラベル + 取得方法のコンボボックス（通常 / ネットワークのみ簡易 / 常に簡易）+ タイムアウトエディット（`ES_NUMBER`）+ 簡易にする拡張子の複数行エディット | `icons.mode` / `icons.timeout_ms` / `icons.simple_extensions` |
+| migemo (21) | `panel_migemo.rs` | 説明ラベル + チェックボックス（migemo を使う）＋ 辞書パスエディット + 「参照…」ボタン + 読み込み状態ラベル | `migemo.enabled` / `migemo.dict_path` |
+| 検索 (22) | `panel_search.rs` | チェックボックス（Everything を使う）+ 常駐状態ラベル + 説明ラベル | `search.everything` |
+| 外観 (23) | — （`EmptyPanel`） | （子カテゴリの親ノード。専用コントロールなし） | — |
+| テーマ (24) | `panel_theme.rs` | ラジオボタン 3 種（System / Light / Dark）＋ チェックボックス 2 種（半透明の背景 / アニメーション）＋ 説明ラベル | `theme.mode` / `theme.backdrop` / `theme.animations` |
+| フォント (25) | `panel_font.rs` | フォント名エディット + サイズスピン | `theme.font_family` / `theme.font_size` |
+| 登録フォルダー (26) | `panel_bookmark.rs` | リストボックス + 追加 / 削除 / 上 / 下ボタン | `registered_folders` |
+| クラウド (27) | — （`EmptyPanel`） | （子カテゴリの親ノード。専用コントロールなし） | — |
+| 全般 (28) | `panel_cloud.rs` | チェックボックス 5 種（SharePoint / OneDrive / Google Drive / Dropbox / Box） | 各サービスの `enabled` |
+| Google Drive (29) | `panel_google_drive.rs` | client_id エディット + client_secret エディット（`ES_PASSWORD`）+ 書き出し形式コンボ 4 種（ドキュメント / スプレッドシート / スライド / 図形描画） | `google_drive.client_id` / DPAPI の client_secret / `google_drive.export_*` |
+| Box (30) | `panel_box.rs` | client_id エディット + client_secret エディット（`ES_PASSWORD`） | `box.client_id` / DPAPI の client_secret |
+| 書き出しと読み込み (31) | `panel_settings_transfer.rs` | 説明ラベル + 「書き出し...」「読み込み...」ボタン + 設定ファイルの場所（読み取り専用エディット） | 設定値ではなく操作（[3.4](#34-設定の書き出しと読み込み)） |
 
 > カテゴリ名はツリーに出る表示名（ja カタログの値）をそのまま書く。
 >

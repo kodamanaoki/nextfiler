@@ -361,6 +361,13 @@ pub struct AppConfig {
     /// 設定ダイアログの「パターンマーク」で保存・削除したときだけ更新される。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mark_pattern_presets: Option<Vec<MarkPatternPresetConfig>>,
+    /// 保存可能フィルターの名前付きプリセット（#1451）。`[[saved_filters]]` の配列で、
+    /// **並び順が設定パネルの一覧の並び順**（＝保存順）。
+    ///
+    /// セクションごと無い旧 config は「登録 0 件」として扱う。設定ダイアログの「保存した
+    /// フィルター」で保存・削除したときだけ更新される。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved_filters: Option<Vec<SavedFilterConfig>>,
     /// 起動時の更新チェック（#803）。セクションごと無い旧 config は既定（有効・未チェック）
     /// として扱う。
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2117,7 +2124,7 @@ impl EditorMultiple {
 /// 既定へのフォールバックは、この値を実際に使う一括リネームダイアログ側が持つ——どの綴りが
 /// 有効かはダイアログの選択肢そのものなので、domain 側は文字列を預かるだけにする。
 ///
-/// なお **[`MarkPatternPresetConfig`]（#1487）・#1451（保存可能フィルター）とは器を共有しない。**
+/// なお **[`MarkPatternPresetConfig`]（#1487）・[`SavedFilterConfig`]（#1451）とは器を共有しない。**
 /// 3 者に共通するのは「名前」だけで、中身（この構造体 / パターン文字列＋スイッチ / 検索条件式）
 /// は互いに無関係である。1 つの配列へ混ぜると片方のスキーマ変更が他方の読み込みを巻き込む
 /// （上記 #1446 の面が広がる）。名前付き一覧の作法（空名は登録しない・同名は上書き・
@@ -2218,6 +2225,42 @@ impl MarkPatternPresetConfig {
 }
 
 impl NamedPreset for MarkPatternPresetConfig {
+    fn preset_name(&self) -> &str {
+        self.name.as_deref().unwrap_or_default()
+    }
+    fn set_preset_name(&mut self, name: String) {
+        self.name = Some(name);
+    }
+}
+
+/// 保存可能フィルターの名前付きプリセット 1 件（#1451）。`[[saved_filters]]` の 1 要素。
+///
+/// 中身は即時フィルター／検索と**同じトークン文法の生の 1 行**（`docs/dev/specs/features.md`
+/// §3）。解析結果を分解して持たないのは [`MarkPatternPresetConfig`] と同じ理由——書式を足した
+/// ときに config 側のスキーマを追いかけずに済み、書式が読めない登録が 1 つあっても一覧そのもの
+/// は開ける。書式の妥当性は呼び出したときに `ItemCondition` / `SearchQuery` が判定する。
+///
+/// 器を [`BatchRenamePresetConfig`] / [`MarkPatternPresetConfig`] と共有しない理由は
+/// [`BatchRenamePresetConfig`] の注記を参照。名前の扱い（空名は登録しない・同名は上書き・
+/// 並び順は保存順）だけは [`named_presets`](crate::domain::named_presets) で共通化してある。
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct SavedFilterConfig {
+    /// 一覧に出す名前。空欄の登録は出さない（選べない項目になるため）。
+    pub name: Option<String>,
+    /// 適用する条件式 1 行（`*.jpg size:>=1MB after:2026-01-01` など）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query: Option<String>,
+}
+
+impl SavedFilterConfig {
+    /// 入力欄へ入れる条件式（未設定は空文字）。
+    pub fn query(&self) -> &str {
+        self.query.as_deref().unwrap_or_default()
+    }
+}
+
+impl NamedPreset for SavedFilterConfig {
     fn preset_name(&self) -> &str {
         self.name.as_deref().unwrap_or_default()
     }
@@ -3634,6 +3677,55 @@ show_tree_view = true
         assert_eq!(presets[0].pattern(), "", "書かれていない項目は空文字");
         // 実行できない書式も文字列として素通しする（読めるかを決めるのは実行時）。
         assert_eq!(presets[1].pattern(), "m/^img");
+        assert_eq!(loaded.window.width, 1024, "全体フォールバック禁止");
+    }
+
+    /// 保存可能フィルターのプリセット（#1451）が TOML を往復する。
+    #[test]
+    fn test_saved_filters_roundtrip() {
+        let config = AppConfig {
+            saved_filters: Some(vec![
+                SavedFilterConfig {
+                    name: Some("大きい画像".to_string()),
+                    query: Some("*.jpg size:>=1MB".to_string()),
+                },
+                SavedFilterConfig {
+                    name: Some("最近の更新".to_string()),
+                    query: Some("after:2026-01-01".to_string()),
+                },
+            ]),
+            ..Default::default()
+        };
+        let toml_str = toml::to_string(&config).expect("serialize");
+        let loaded: AppConfig = toml::from_str(&toml_str).expect("deserialize");
+        assert_eq!(
+            loaded.saved_filters, config.saved_filters,
+            "プリセットが TOML を往復しない"
+        );
+    }
+
+    /// 未設定は「登録 0 件」。既存の（`saved_filters` を持たない）設定ファイルが読める。
+    #[test]
+    fn test_saved_filters_tolerate_missing_section() {
+        assert_eq!(
+            AppConfig::default().saved_filters,
+            None,
+            "未設定は None（登録 0 件）"
+        );
+
+        let toml_str = r#"
+[window]
+x = 100
+y = 100
+width = 1024
+height = 768
+is_maximized = false
+is_dual_pane = false
+show_tree_view = true
+"#;
+        let loaded: AppConfig =
+            toml::from_str(toml_str).expect("saved_filters を欠く既存設定が読めるべき");
+        assert_eq!(loaded.saved_filters, None);
         assert_eq!(loaded.window.width, 1024, "全体フォールバック禁止");
     }
 

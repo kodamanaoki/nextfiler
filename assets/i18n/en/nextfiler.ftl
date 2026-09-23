@@ -1606,6 +1606,13 @@ settings-mark-presets-btn-save = Save
 settings-mark-presets-hint = Patterns registered here can be recalled from Mark by Preset. Type a name and press Save to add one; an existing name is replaced. The order here is the order in the menu.
 settings-mark-presets-syntax = The format is [switches] pattern. -D folders only / -F files only / -U clear marks / -! invert marks / -- end of switches. Write m/…/ for a regular expression (case is ignored; use (?-i) to make it matter).
 
+# Saved filter presets (#1451)
+dialog-settings-category-saved-filters = Saved Filters
+settings-saved-filters-name-label = Name
+settings-saved-filters-query-label = Condition
+settings-saved-filters-hint = Conditions registered here can be recalled from Filter by Preset, Search with Saved Filter, and Copy/Move Filtered. Type a name and press Save to add one; an existing name is replaced. The order here is the order in the list.
+settings-saved-filters-syntax = The condition uses the same syntax as instant filter / search (e.g. *.jpg size:>=1MB after:2026-01-01). Whether the format is valid is judged when it is used.
+
 # Always-hidden patterns (#1457)
 dialog-settings-category-global-hide = Always Hidden
 settings-global-hide-description = Files and folders whose names match these patterns are left out of the list and the tree in every folder. Only whole-name matches count (desktop.ini does not hide xdesktop.ini.bak). To see everything for a while, use "Suspend Always-Hidden Patterns" in the View menu (not saved).
