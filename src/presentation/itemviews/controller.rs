@@ -106,8 +106,13 @@ fn check_all_highlighted(sel: &mut SelectionManager, model: &dyn ItemModel) {
 ///
 /// ツリーは選択が常に 1 つという契約を公開している（MSAA のコンテナ状態に `MULTISELECTABLE` を
 /// 立てず、UIA ルートの `CanSelectMultiple` も偽）。MSAA `accSelect` と UIA `SelectionItemPattern`
-/// の両方がこの述語で要求を受けるか決める（#2238）。入口ごとに書くと、片方だけ契約から外れる
-/// （UIA の `AddToSelection` だけが断り、MSAA の `ADDSELECTION` は 2 件選択を作れていた）。
+/// の両方が、モードの判定と合わせた
+/// [`ViewMode::accepts_accessible_select`](crate::presentation::itemviews::item_list_view::ViewMode::accepts_accessible_select)
+/// 経由でこの述語を呼ぶ（#2238）。
+///
+/// **前提: `sel` の選択は 1 件以下**（単独選択ビューの不変条件）。この前提のもとで「適用後に
+/// 1 件以下か」と一致する。`Take` / `Remove` / `ExtendRemove` を無条件に通すのはこの前提による
+/// （選択が 3 件ある一覧で 1 件外しても 2 件残る）ので、複数選択のビューで流用しない。
 ///
 /// 範囲はアンカー〜`index`（アンカーが無ければ `index` だけ）で、
 /// [`SelectionManager::select_range_to`] / [`SelectionManager::extend_range_to`] と同じ意味で読む。

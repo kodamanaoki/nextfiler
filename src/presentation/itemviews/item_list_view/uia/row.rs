@@ -23,12 +23,10 @@
 //! 公開した契約と操作も食い違わせない。ツリーはルートが `CanSelectMultiple = false` を返すので、
 //! 結果が単独選択に収まらない要求（他のノードが選ばれている状態の `AddToSelection`）は
 //! `UIA_E_INVALIDOPERATION` で断る。判定は MSAA `accSelect` と共有する
-//! [`accessible_select_keeps_single`](crate::presentation::itemviews::controller::accessible_select_keeps_single)（#2238）。
+//! [`ViewMode::accepts_accessible_select`]（#2238）。
 
 use super::*;
-use crate::presentation::itemviews::controller::{
-    AccessibleSelect, accessible_select_keeps_single,
-};
+use crate::presentation::itemviews::controller::AccessibleSelect;
 use windows::Win32::Foundation::E_INVALIDARG;
 use windows::Win32::System::Com::SAFEARRAY;
 use windows::Win32::UI::Accessibility::{
@@ -124,8 +122,9 @@ impl RowProvider_Impl {
         let Some(model) = state.model.as_deref() else {
             return Err(element_not_available());
         };
-        if state.mode == ViewMode::Tree
-            && !accessible_select_keeps_single(&state.selection, self.index, req)
+        if !state
+            .mode
+            .accepts_accessible_select(&state.selection, self.index, req)
         {
             return Err(invalid_operation());
         }

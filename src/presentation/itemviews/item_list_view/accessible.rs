@@ -45,9 +45,7 @@
 //! 続く `WM_PAINT` でこのフックに乗る。
 
 use super::*;
-use crate::presentation::itemviews::controller::{
-    AccessibleSelect, accessible_select_keeps_single,
-};
+use crate::presentation::itemviews::controller::AccessibleSelect;
 use std::cell::RefCell;
 use windows::Win32::Foundation::{E_FAIL, E_INVALIDARG, POINT, RECT, S_FALSE};
 use windows::Win32::System::Com::{
@@ -157,8 +155,8 @@ pub(super) fn header_role() -> u32 {
 /// コンテナ自身の状態ビット。
 ///
 /// 一覧は複数選択できる（`MULTISELECTABLE` / `EXTSELECTABLE`）が、ツリーは選択が常に 1 つなので
-/// 立てない（この契約に反する `accSelect` は [`accessible_select_keeps_single`] で断る, #2238）。
-/// ビュー自身がキーボードフォーカスを持っているときだけ `FOCUSED` を立てる。
+/// 立てない（[`ViewMode::selects_multiple`]。この契約に反する `accSelect` は
+/// [`ViewMode::accepts_accessible_select`] で断る, #2238）。ビュー自身がキーボードフォーカスを持っているときだけ `FOCUSED` を立てる。
 pub(super) fn container_state(mode: ViewMode, view_focused: bool, visible: bool) -> u32 {
     let mut state = STATE_SYSTEM_FOCUSABLE.0;
     if view_focused {
@@ -167,7 +165,7 @@ pub(super) fn container_state(mode: ViewMode, view_focused: bool, visible: bool)
     if !visible {
         state |= STATE_SYSTEM_INVISIBLE.0;
     }
-    if mode != ViewMode::Tree {
+    if mode.selects_multiple() {
         state |= STATE_SYSTEM_MULTISELECTABLE | STATE_SYSTEM_EXTSELECTABLE;
     }
     state
@@ -946,11 +944,11 @@ impl IAccessible_Impl for ItemListAccessible_Impl {
             };
             // ツリーは選択が常に 1 つ（`MULTISELECTABLE` を立てていない）。結果が単独選択に
             // 収まらない要求は、フォーカス指定も含めて何も変えずに断る（UIA と同じ述語, #2238）。
-            if state.mode == ViewMode::Tree
-                && request
-                    .change
-                    .is_some_and(|c| !accessible_select_keeps_single(&state.selection, index, c))
-            {
+            if request.change.is_some_and(|c| {
+                !state
+                    .mode
+                    .accepts_accessible_select(&state.selection, index, c)
+            }) {
                 return Err(windows::core::Error::from(E_INVALIDARG));
             }
             // 利用者操作と同じ規約（チェックの連動・`..` の保護）で反映する（#2231）。

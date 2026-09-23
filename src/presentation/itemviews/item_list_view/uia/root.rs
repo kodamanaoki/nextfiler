@@ -241,9 +241,10 @@ impl ISelectionProvider_Impl for RootProvider_Impl {
         provider_array(&providers)
     }
 
-    /// ツリーは選択が常に 1 つ。一覧（List / Grid）は複数選択できる。
+    /// ツリーは選択が常に 1 つ。一覧（List / Grid）は複数選択できる（[`ViewMode::selects_multiple`]。
+    /// この契約に反する選択要求は行側が同じモードの判定で断る, #2238）。
     fn CanSelectMultiple(&self) -> windows::core::Result<windows_core::BOOL> {
-        self.with_state(|state| Ok((state.mode != ViewMode::Tree).into()))
+        self.with_state(|state| Ok(state.mode.selects_multiple().into()))
     }
 
     /// 選択 0 件の状態を取り得る（起動直後・全解除後）。
