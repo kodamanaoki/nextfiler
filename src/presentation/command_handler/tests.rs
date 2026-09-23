@@ -3898,7 +3898,7 @@ fn filtered_transfer_without_a_usable_condition_is_refused() {
     setup.state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
     setup.state.ui.pane_manager.set_active_pane_index(0);
 
-    for query in ["", "content:foo", "m/^img"] {
+    for query in ["", "content:foo", "*.log content:ERROR", "m/^img"] {
         with_modal_pump(&mut setup.state, |s, w| {
             FileOperationController::handle_transfer_filtered(s, w, false, query)
         });

@@ -323,7 +323,8 @@ error-source-rows-unresolvable = Could not open the location of "{$name}" ({$cou
 # Copy As / Move As (#1473) take exactly one item. Wildcard renaming of several items is a later stage.
 error-transfer-as-single-only = Copy As / Move As work on exactly one selected item
 error-filtered-transfer-no-match = No selected item matches the saved filter
-error-filtered-transfer-no-condition = This saved filter has no condition that can narrow a copy or move (content:, empty: and tag: are not used here)
+error-filtered-transfer-no-condition = This saved filter has no condition to narrow a copy or move
+error-filtered-transfer-unsupported-token = This saved filter uses { $tokens }, which cannot narrow a copy or move. Remove it from the condition and try again
 # Lift Folder Contents (#1439) only accepts folders.
 error-lift-folders-only = Lift Folder Contents works only on folders
 

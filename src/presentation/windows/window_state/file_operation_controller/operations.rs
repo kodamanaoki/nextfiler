@@ -117,6 +117,35 @@ enum SourceScope<'a> {
     Explicit(&'a str),
 }
 
+/// 条件付きコピー / 移動（#1451）が保存フィルターの条件を断る理由。
+#[derive(Debug, PartialEq, Eq)]
+enum FilteredTransferRefusal {
+    /// 照合から落ちるトークン（`content` / `empty` / `tag`）を含む。
+    UnsupportedToken(Vec<&'static str>),
+    /// 絞る条件が 1 つも無い。
+    NoCondition,
+    /// 名前部が読めない正規表現。
+    BadPattern(crate::domain::name_matcher::NamePatternError),
+}
+
+/// 条件付きコピー / 移動に `query` を使えるかを判定する。使えるなら `None`。
+///
+/// 理由は [`FileOperationController::handle_transfer_filtered`] の doc。判定の順は
+/// 「落ちるトークン → 条件なし → 読めない名前」——`content:foo` だけの登録は、条件が空に
+/// なる理由（落としたトークン）を名指しして断る。
+fn filtered_transfer_refusal(query: &str) -> Option<FilteredTransferRefusal> {
+    let parsed = crate::application::item_condition::ItemCondition::parse(query);
+    if !parsed.dropped.is_empty() {
+        return Some(FilteredTransferRefusal::UnsupportedToken(parsed.dropped));
+    }
+    if parsed.condition.is_empty() {
+        return Some(FilteredTransferRefusal::NoCondition);
+    }
+    crate::domain::name_matcher::NameMatcher::try_parse(&parsed.query.term)
+        .err()
+        .map(FilteredTransferRefusal::BadPattern)
+}
+
 /// 新規フォルダー作成ダイアログを開く前（区間 1）に揃えた材料（#1942）。
 ///
 /// `WindowState` を借りたものは 1 つも入らない——ここに入れられるのは、モーダルループを
@@ -3698,8 +3727,11 @@ impl FileOperationController {
     ///
     /// 条件として使えない登録は**投入せずに断る**:
     ///
-    /// - 条件が 1 つも残らない（空、または `content:` / `empty:` / `tag:` だけ——これらは
-    ///   一覧の表示と同じく照合から落ちる）。そのまま運ぶと「絞ったつもりで全部運ぶ」になる。
+    /// - 照合から落ちるトークン（`content:` / `empty:` / `tag:`——一覧の表示と同じく
+    ///   [`ItemCondition::parse`] が落とす）を**1 つでも**含む。他の条件と混ざっていても断る
+    ///   ——`*.log content:ERROR` を黙って `*.log` として運ぶと、確認の本文には元の文字列が
+    ///   出るので内容の条件まで効いたと誤読させる（「絞ったつもりで余分に運ぶ」）。
+    /// - 条件が 1 つも残らない（空の登録）。そのまま運ぶと「絞ったつもりで全部運ぶ」になる。
     /// - 名前部が読めない正規表現（`m/…` の閉じ忘れ）。部分一致へ倒すと利用者の意図と違う
     ///   ものが運ばれる。
     pub fn handle_transfer_filtered(
@@ -3708,18 +3740,28 @@ impl FileOperationController {
         is_move: bool,
         query: &str,
     ) {
-        let parsed = crate::application::item_condition::ItemCondition::parse(query);
-        let message = if parsed.condition.is_empty() {
-            Some(crate::fl!("error-filtered-transfer-no-condition"))
-        } else if let Err(e) =
-            crate::domain::name_matcher::NameMatcher::try_parse(&parsed.query.term)
-        {
-            Some(
-                crate::presentation::windows::window_state::OmnibarController::name_pattern_error_message(&e),
-            )
-        } else {
-            None
-        };
+        // 選択が空なら黙って戻る（`transfer_paths_inner` と同じ規則）。条件の検査より前に
+        // 置く——何も選んでいないのに登録の不備を咎めない。
+        if Self::selection_operation_items(state).is_empty() {
+            LayoutController::restore_focus(state);
+            return;
+        }
+        let message = filtered_transfer_refusal(query).map(|refusal| match refusal {
+            FilteredTransferRefusal::UnsupportedToken(tokens) => crate::fl!(
+                "error-filtered-transfer-unsupported-token",
+                tokens = tokens
+                    .iter()
+                    .map(|key| format!("{key}:"))
+                    .collect::<Vec<_>>()
+                    .join(" / ")
+            ),
+            FilteredTransferRefusal::NoCondition => {
+                crate::fl!("error-filtered-transfer-no-condition")
+            }
+            FilteredTransferRefusal::BadPattern(e) => {
+                crate::presentation::windows::window_state::OmnibarController::name_pattern_error_message(&e)
+            }
+        });
         if let Some(message) = message.as_deref() {
             crate::presentation::error_notification::ErrorPresenter::post_message(
                 window,
@@ -12153,6 +12195,32 @@ mod tests {
             sources.iter().all(|s| s.mask.is_none()),
             "ツリー起点の解決ではマスクを付けない"
         );
+    }
+
+    /// 条件付きの転送（#1451）が断る理由は、条件ごとに区別される。
+    ///
+    /// 落ちる条件: 照合から落ちるトークンが他の条件と混ざったとき（`*.log content:ERROR`）に
+    /// 通してしまう（`content:` を黙って捨てて `*.log` 全部を運ぶ）、または断る理由を取り違える。
+    #[test]
+    fn filtered_transfer_refusal_names_the_reason() {
+        assert_eq!(filtered_transfer_refusal("*.jpg"), None);
+        assert_eq!(filtered_transfer_refusal("size:>=1MB"), None);
+        assert_eq!(
+            filtered_transfer_refusal("*.log content:ERROR"),
+            Some(FilteredTransferRefusal::UnsupportedToken(vec!["content"]))
+        );
+        assert_eq!(
+            filtered_transfer_refusal("content:foo"),
+            Some(FilteredTransferRefusal::UnsupportedToken(vec!["content"]))
+        );
+        assert_eq!(
+            filtered_transfer_refusal(""),
+            Some(FilteredTransferRefusal::NoCondition)
+        );
+        assert!(matches!(
+            filtered_transfer_refusal("m/^img"),
+            Some(FilteredTransferRefusal::BadPattern(_))
+        ));
     }
 
     /// 条件付きの転送（#1451）は、フォルダーに条件のマスクを付け、直接選んだファイルは
