@@ -27,7 +27,9 @@ use crate::presentation::components::specs::{
 use crate::presentation::gdiplus::AaCanvas;
 use crate::presentation::icon_helper;
 use crate::presentation::itemviews::columns::{self, ColumnId};
-use crate::presentation::itemviews::controller::{InputOutcome, ItemListController, NavKey};
+use crate::presentation::itemviews::controller::{
+    AccessibleSelect, InputOutcome, ItemListController, NavKey, accessible_select_keeps_single,
+};
 use crate::presentation::itemviews::layouter::{
     ColumnSpec, GridMetrics, GridSpot, GroupLayout, LayoutMetrics, LayoutMode, Layouter, Rect,
     RowKind,
@@ -554,6 +556,28 @@ impl ViewMode {
             "grid" => Some(ViewMode::Grid),
             _ => None,
         }
+    }
+
+    /// 複数選択できるか。ツリーは選択が常に 1 つ、一覧（List / Grid）は複数選択できる。
+    ///
+    /// 支援技術へ公開する契約（MSAA の `MULTISELECTABLE` / UIA の `CanSelectMultiple`）と、
+    /// その契約に沿って要求を断る [`Self::accepts_accessible_select`] の両方がここを読む。
+    pub fn selects_multiple(self) -> bool {
+        self != ViewMode::Tree
+    }
+
+    /// 支援技術（MSAA `accSelect` / UIA `SelectionItemPattern`）からの選択要求を受けるか（#2238）。
+    ///
+    /// 複数選択できないモード（ツリー）では、結果が単独選択に収まらない要求を断る。MSAA と UIA の
+    /// 入口はどちらもこれだけを呼ぶ。モードの判定を入口ごとに書くと、片方だけ契約から外れる
+    /// （#2238 は UIA の `AddToSelection` だけが断り、MSAA の `ADDSELECTION` が 2 件選択を作れた）。
+    pub fn accepts_accessible_select(
+        self,
+        sel: &SelectionManager,
+        index: usize,
+        req: AccessibleSelect,
+    ) -> bool {
+        self.selects_multiple() || accessible_select_keeps_single(sel, index, req)
     }
 }
 
@@ -3897,6 +3921,43 @@ impl ItemListView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #2238: 支援技術の選択要求を断るのは、複数選択できないモード（ツリー）だけ。
+    ///
+    /// MSAA / UIA の入口はモードを自分で見ず [`ViewMode::accepts_accessible_select`] を呼ぶ。
+    /// ここでモードの分岐が崩れると（一覧でも断る／ツリーでも素通す）、両方の入口がそろって
+    /// 公開した契約（`MULTISELECTABLE` / `CanSelectMultiple`）から外れる。
+    #[test]
+    fn accessible_select_is_refused_only_where_selection_is_single() {
+        let mut sel = SelectionManager::new();
+        sel.set_count(10);
+        sel.select_single(2);
+        for mode in [ViewMode::List, ViewMode::Grid] {
+            assert!(mode.selects_multiple(), "{mode:?}");
+            for req in [
+                AccessibleSelect::Add,
+                AccessibleSelect::Extend,
+                AccessibleSelect::ExtendAdd,
+            ] {
+                assert!(
+                    mode.accepts_accessible_select(&sel, 5, req),
+                    "{mode:?} {req:?}"
+                );
+            }
+        }
+        assert!(!ViewMode::Tree.selects_multiple());
+        for req in [
+            AccessibleSelect::Add,
+            AccessibleSelect::Extend,
+            AccessibleSelect::ExtendAdd,
+        ] {
+            assert!(
+                !ViewMode::Tree.accepts_accessible_select(&sel, 5, req),
+                "{req:?}"
+            );
+        }
+        assert!(ViewMode::Tree.accepts_accessible_select(&sel, 5, AccessibleSelect::Take));
+    }
 
     /// #1430: 帯の色を `Theme` から取り込む 2 経路（生成・テーマ再適用）が両方とも生きている。
     ///

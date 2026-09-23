@@ -21,7 +21,9 @@
 //! 反転表示されているのに操作対象にならない）。
 //!
 //! 公開した契約と操作も食い違わせない。ツリーはルートが `CanSelectMultiple = false` を返すので、
-//! 他のノードが選ばれている状態の `AddToSelection` は `UIA_E_INVALIDOPERATION` で断る。
+//! 結果が単独選択に収まらない要求（他のノードが選ばれている状態の `AddToSelection`）は
+//! `UIA_E_INVALIDOPERATION` で断る。判定は MSAA `accSelect` と共有する
+//! [`ViewMode::accepts_accessible_select`]（#2238）。
 
 use super::*;
 use crate::presentation::itemviews::controller::AccessibleSelect;
@@ -108,6 +110,10 @@ impl RowProvider_Impl {
     /// [`ItemListController::on_accessible_select`] へ流す（#2231）。`SelectionManager` を直接
     /// 触るとハイライトだけが動き、チェック（操作対象）が連動しない。ツリーはチェックを持たない
     /// ので連動させない。呼び出し元は [`Self::with_live_row`] で行の生存を確かめていること。
+    ///
+    /// ツリーは選択が常に 1 つ（ルートの `CanSelectMultiple` も偽）なので、結果が単独選択に
+    /// 収まらない要求は `UIA_E_INVALIDOPERATION` で断る。判定は MSAA `accSelect` と同じ述語
+    /// （#2238）。
     fn apply_select(
         &self,
         state: &mut ViewState,
@@ -116,6 +122,12 @@ impl RowProvider_Impl {
         let Some(model) = state.model.as_deref() else {
             return Err(element_not_available());
         };
+        if !state
+            .mode
+            .accepts_accessible_select(&state.selection, self.index, req)
+        {
+            return Err(invalid_operation());
+        }
         let link_checks = state.mode != ViewMode::Tree;
         ItemListController::on_accessible_select(
             &mut state.selection,
@@ -326,18 +338,11 @@ impl ISelectionItemProvider_Impl for RowProvider_Impl {
     /// 既存の選択を保ったまま加える（Ctrl クリック相当）。一覧ではハイライト中の行をすべて
     /// チェックする（既に選ばれている行なら何も変えない）。
     ///
-    /// ツリーは選択が常に 1 つで、ルートの `CanSelectMultiple` も偽を返している。他の項目が
-    /// 選ばれている状態でここを素通しすると、公開した契約と食い違う 2 件選択ができてしまうため
+    /// ツリーでは、他の項目が選ばれている状態なら [`Self::apply_select`] が
     /// `UIA_E_INVALIDOPERATION` で断る（自分だけが選ばれている／何も選ばれていないなら、
     /// 結果が単独選択に一致するので受け付ける）。
     fn AddToSelection(&self) -> windows::core::Result<()> {
-        let index = self.index;
-        self.with_live_row(|state| {
-            if state.mode == ViewMode::Tree && state.selection.selected_iter().any(|i| i != index) {
-                return Err(invalid_operation());
-            }
-            self.apply_select(state, AccessibleSelect::Add)
-        })?;
+        self.with_live_row(|state| self.apply_select(state, AccessibleSelect::Add))?;
         self.invalidate();
         Ok(())
     }

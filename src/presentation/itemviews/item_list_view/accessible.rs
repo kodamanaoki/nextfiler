@@ -155,7 +155,8 @@ pub(super) fn header_role() -> u32 {
 /// コンテナ自身の状態ビット。
 ///
 /// 一覧は複数選択できる（`MULTISELECTABLE` / `EXTSELECTABLE`）が、ツリーは選択が常に 1 つなので
-/// 立てない。ビュー自身がキーボードフォーカスを持っているときだけ `FOCUSED` を立てる。
+/// 立てない（[`ViewMode::selects_multiple`]。この契約に反する `accSelect` は
+/// [`ViewMode::accepts_accessible_select`] で断る, #2238）。ビュー自身がキーボードフォーカスを持っているときだけ `FOCUSED` を立てる。
 pub(super) fn container_state(mode: ViewMode, view_focused: bool, visible: bool) -> u32 {
     let mut state = STATE_SYSTEM_FOCUSABLE.0;
     if view_focused {
@@ -164,7 +165,7 @@ pub(super) fn container_state(mode: ViewMode, view_focused: bool, visible: bool)
     if !visible {
         state |= STATE_SYSTEM_INVISIBLE.0;
     }
-    if mode != ViewMode::Tree {
+    if mode.selects_multiple() {
         state |= STATE_SYSTEM_MULTISELECTABLE | STATE_SYSTEM_EXTSELECTABLE;
     }
     state
@@ -922,6 +923,10 @@ impl IAccessible_Impl for ItemListAccessible_Impl {
     /// グループ見出し（#1292）は選択集合に入らないので、受け付けるのは `SELFLAG_TAKEFOCUS`
     /// だけ。選択フラグ付きの要求は `E_INVALIDARG` にする（黙って無視すると、クライアントは
     /// 「見出しを選択した」と信じたまま進む）。
+    ///
+    /// ツリーでは結果が単独選択に収まらない要求（他のノードが選ばれている状態の
+    /// `ADDSELECTION` や、アンカーと別のノードへの `EXTENDSELECTION`）も `E_INVALIDARG` にする
+    /// （#2238。UIA の `AddToSelection` と同じ述語）。
     fn accSelect(&self, flagsselect: i32, varchild: &VARIANT) -> windows::core::Result<()> {
         let target = self.target(varchild)?;
         if let Target::Header(g) = target {
@@ -937,6 +942,15 @@ impl IAccessible_Impl for ItemListAccessible_Impl {
             let Some(model) = state.model.as_deref().filter(|m| index < m.count()) else {
                 return Err(windows::core::Error::from(E_INVALIDARG));
             };
+            // ツリーは選択が常に 1 つ（`MULTISELECTABLE` を立てていない）。結果が単独選択に
+            // 収まらない要求は、フォーカス指定も含めて何も変えずに断る（UIA と同じ述語, #2238）。
+            if request.change.is_some_and(|c| {
+                !state
+                    .mode
+                    .accepts_accessible_select(&state.selection, index, c)
+            }) {
+                return Err(windows::core::Error::from(E_INVALIDARG));
+            }
             // 利用者操作と同じ規約（チェックの連動・`..` の保護）で反映する（#2231）。
             // ツリーはチェックを持たないので連動させない。
             if let Some(change) = request.change {
