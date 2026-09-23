@@ -199,8 +199,8 @@ impl FileOperationController {
         let duplicates = state.ui.pending_duplicate_scan.remove(&job_id);
 
         // 条件付き削除（#2240）の確認前走査の完了。取り出しはどの結末でも行い、エントリを
-        // 残さない。`is_ok()` の意味は `DuplicateScanJob` と同じ——`Err` はキャンセルか起点が
-        // 読めなかったときだけで、どちらも確認を出す状況ではない。
+        // 残さない。`FilteredDeleteScanJob` が `Err` を返すのはキャンセルだけ（読めなかった
+        // 起点や枝は `unfinished_count` へ数えて `Ok`）で、確認を出す状況ではない。
         let filtered_delete = state.ui.pending_filtered_delete.remove(&job_id);
 
         // ブロックの解除（#1373）が実際に消した件数。取り出しはどの結末でも行い、エントリを

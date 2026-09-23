@@ -1904,6 +1904,29 @@ fn collect_masked_files_counts_unreadable_folders() {
     assert_eq!(unfinished[0].src, PathBuf::from("C:\\proj\\top\\broken"));
 }
 
+/// 起点（選んだフォルダー）がジャンクション / シンボリックリンクなら、削除の走査は降りずに
+/// `unfinished` へ Skipped で載せる——転送は起点のリンクへ 1 回だけ降りるが、削除でそれを
+/// するとリンク先の実ファイルがごみ箱へ行く（通常の削除はリンク自体しか消さない）。
+///
+/// 落ちる条件: 起点の reparse point 判定を見ずに展開する。
+#[test]
+fn collect_masked_files_does_not_descend_into_a_reparse_origin() {
+    let fs = Arc::new(MockFileSystem::new(vec![]).item_attributes(REPARSE));
+    let fs_dyn: Arc<dyn FileSystem> = fs.clone();
+    put_dir(&fs, "C:\\proj\\link", &[("x.log", false)]);
+
+    let (res, unfinished) = collect_masked(vec![masked_dir("C:\\proj\\link", "*.log", &fs_dyn)]);
+    let files = res.expect("走査は成功するべき");
+
+    assert!(
+        files.is_empty(),
+        "リンク先のファイルを対象にしない: {files:?}"
+    );
+    assert_eq!(unfinished.len(), 1, "{unfinished:?}");
+    assert_eq!(unfinished[0].src, PathBuf::from("C:\\proj\\link"));
+    assert!(matches!(unfinished[0].kind, UnfinishedKind::Skipped));
+}
+
 /// `FilteredDeleteScanJob::execute` を最小の `JobContext` で回す。
 fn run_filtered_delete_scan(job: &FilteredDeleteScanJob, cancelled: bool) -> Result<(), AppError> {
     let cancel = AtomicBool::new(cancelled);

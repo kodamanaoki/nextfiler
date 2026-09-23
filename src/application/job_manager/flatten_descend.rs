@@ -534,13 +534,43 @@ pub(super) fn expand_descended(
 /// マスクの無い直接選択のファイルはそのまま通る。**呼び出し側はフォルダーに必ずマスクを付ける
 /// こと**——マスクの無いフォルダーを渡すと [`expand_descended`] はそれをそのまま通すため、
 /// 結果にフォルダーが残ってしまう（削除ではあってはならない）。
+///
+/// # 起点の reparse point へは降りない
+///
+/// 転送の展開（[`expand_masked`]）は、利用者が明示的に選んだ起点なら reparse point でも
+/// 1 回だけ降りる（`copy_one_item` の `top_src` と同じ規約）。削除でそれをすると、
+/// ジャンクション / シンボリックリンクを選んだだけで**リンク先の実ファイル**がごみ箱へ行く
+/// ——通常の削除はリンク自体だけを消し、リンク先には触れない。ここではマスク付きの起点を
+/// 引き直し、reparse point なら展開せず `unfinished` へ [`UnfinishedKind::Skipped`] で載せる。
 pub(super) fn collect_masked_files(
     items: &[TransferSource],
     progress: &(dyn Fn(ProgressInfo) + Send + Sync),
     cancellation_token: &AtomicBool,
     unfinished: &mut Vec<UnfinishedItem>,
 ) -> Result<Vec<TransferSource>, AppError> {
-    let expansion = expand_descended(items, progress, cancellation_token, unfinished)?;
+    let mut descendable: Vec<TransferSource> = Vec::with_capacity(items.len());
+    for item in items {
+        if cancellation_token.load(Ordering::Relaxed) {
+            return Err(AppError::OperationCancelled);
+        }
+        // 引けなかった起点は展開側が `unfinished` へ載せるので、ここでは判定だけに使う。
+        if item.mask.is_some()
+            && let Ok(entry) = item.fs.get_item(&item.path)
+            && entry.is_dir()
+            && entry.is_reparse_point()
+        {
+            unfinished.push(UnfinishedItem {
+                src: item.path.clone(),
+                name: entry.name,
+                top_src: item.path.clone(),
+                rel_dir: Vec::new(),
+                kind: UnfinishedKind::Skipped,
+            });
+            continue;
+        }
+        descendable.push(item.clone());
+    }
+    let expansion = expand_descended(&descendable, progress, cancellation_token, unfinished)?;
     Ok(expansion.items)
 }
 

@@ -4,7 +4,7 @@
 //! 階層を保って集め、直接選んだファイルも一致するものだけを対象にする——収集の規則は
 //! [`FileOperationController::selection_transfer_sources_filtered_with_tag_keys`]（条件付き
 //! コピー / 移動, #1451）と同じ。確認前に対象件数を確定させる走査ジョブ（`FilteredDeleteScanJob`,
-//! #2240 M1）を投げ、完了後に確認ダイアログを出して**ごみ箱送りのみ**を投入する。フォルダー
+//! 読み取りのみ）を投げ、完了後に確認ダイアログを出して**ごみ箱送りのみ**を投入する。フォルダー
 //! 自体は決して消さない。
 //!
 //! 断る理由・文言は [`super::operations::filtered_refusal_message`] を共有する（動詞に依らず
@@ -186,11 +186,13 @@ impl FileOperationController {
         // 条件の名前は利用者入力なので、見出しに出す前に双方向制御文字を開く（#1987 と同じ理由。
         // 消す物を確かめる最後の画面で `<U+202E>` を含む登録名を開かず出すと、混同を招く名前を
         // 見せたまま「はい」を押させてしまう）。
+        // 条件式も利用者入力なので同じく開く。
         let safe_filter_name = crate::domain::suspicious_name::display_safe(&filter_name);
+        let safe_query = crate::domain::suspicious_name::display_safe(&query);
         let summary = crate::fl!(
             "confirmation-delete-filtered",
             name = safe_filter_name.as_ref(),
-            query = query,
+            query = safe_query.as_ref(),
             count = files.len(),
             skipped = scan.unfinished_count
         );

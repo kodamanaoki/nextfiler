@@ -1029,7 +1029,7 @@ confirmation-delete-permanent-multiple = The following {$count} items will be de
 # Filtered delete (#2240). Always asked, regardless of the delete confirmation setting.
 confirmation-delete-filtered = { $count } file(s) matching the saved filter "{ $name }" ({ $query }) will be moved to the Recycle Bin. Folders themselves are not deleted.{ $skipped ->
     [0] {""}
-   *[other] { " " }{ $skipped } location(s) could not be read and are not included.
+   *[other] { " " }{ $skipped } unreadable folder(s) or link(s) are not included.
 }
 # Listbox overflow (#2240). Appended as the last row when the target list is capped.
 confirmation-delete-more = …and {$count} more
@@ -1631,7 +1631,7 @@ settings-mark-presets-syntax = The format is [switches] pattern. -D folders only
 dialog-settings-category-saved-filters = Saved Filters
 settings-saved-filters-name-label = Name
 settings-saved-filters-query-label = Condition
-settings-saved-filters-hint = Conditions registered here can be recalled from Filter by Preset, Search with Saved Filter, and Copy/Move Filtered. Type a name and press Save to add one; an existing name is replaced. The order here is the order in the list.
+settings-saved-filters-hint = Conditions registered here can be recalled from Filter by Preset, Search with Saved Filter, and Copy/Move/Delete Filtered. Type a name and press Save to add one; an existing name is replaced. The order here is the order in the list.
 settings-saved-filters-syntax = The condition uses the same syntax as instant filter / search (e.g. *.jpg size:>=1MB after:2026-01-01). Whether the format is valid is judged when it is used.
 
 # Always-hidden patterns (#1457)
@@ -1849,7 +1849,7 @@ toast-duplicates-none = No duplicate files were found
 # Filtered delete (#2240). Shown instead of a confirmation when nothing matched.
 toast-filtered-delete-none = No files matched the saved filter{ $skipped ->
     [0] {""}
-   *[other] { " " }({ $skipped } location(s) could not be read)
+   *[other] { " " }({ $skipped } unreadable folder(s) or link(s) were not checked)
 }
 duplicate-title = Duplicate Files
 duplicate-root = Searched: {$path}

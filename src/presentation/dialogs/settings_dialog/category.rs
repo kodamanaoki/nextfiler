@@ -155,7 +155,7 @@ pub const CATEGORIES: &[CategorySpec] = &[
     // 保存可能フィルター（#1451）。即時フィルター／検索の条件式に名前を付けて登録する場所。
     // 「パターンマーク」の隣に置くのは、どちらも「呼び出しは他画面・ここは登録だけ」という
     // 同じ形の名前付きプリセットだから。呼び出し側は「プリセットで絞り込み」ポップアップ・
-    // Omnibar の `search-saved-filter`・`copy-filtered` / `move-filtered`。
+    // Omnibar の `search-saved-filter`・`copy-filtered` / `move-filtered` / `delete-filtered`。
     CategorySpec {
         id: "saved-filters",
         i18n_key: "dialog-settings-category-saved-filters",

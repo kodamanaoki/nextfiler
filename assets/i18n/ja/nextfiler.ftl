@@ -1024,9 +1024,9 @@ confirmation-title-delete-permanent = 完全に削除
 confirmation-delete-permanent-single = "{$name}" をごみ箱に移さず完全に削除します。この操作は元に戻せません。
 confirmation-delete-permanent-multiple = 以下の {$count} 件をごみ箱に移さず完全に削除します。この操作は元に戻せません。
 # 条件付き削除（#2240）。削除確認の設定に関わらず常に出す。
-confirmation-delete-filtered = 保存したフィルター「{ $name }」（{ $query }）に一致する { $count } 個のファイルをごみ箱へ移動します。フォルダーは削除しません。{ $skipped ->
+confirmation-delete-filtered = { $count } 個のファイルをごみ箱へ移動します（保存したフィルター「{ $name }」: { $query } に一致）。フォルダーは削除しません。{ $skipped ->
     [0] {""}
-   *[other] { " " }{ $skipped } か所は読み取れなかったため対象に含めていません。
+   *[other] { " " }読み取れなかったフォルダーとリンク { $skipped } か所は対象に含めていません。
 }
 # 一覧の桁あふれ（#2240）。対象一覧を切り詰めたとき、末尾の行として足す。
 confirmation-delete-more = …ほか {$count} 件
@@ -1625,7 +1625,7 @@ settings-mark-presets-syntax = 書式は [スイッチ] パターン。-D フォ
 dialog-settings-category-saved-filters = 保存したフィルター
 settings-saved-filters-name-label = 名前
 settings-saved-filters-query-label = 条件
-settings-saved-filters-hint = ここで登録した条件は「プリセットで絞り込み」「保存したフィルターで検索」「条件付きコピー／移動」から呼び出せます。名前を打って「保存」で追加し、同じ名前なら上書きします。並び順がそのまま一覧の並び順です。
+settings-saved-filters-hint = ここで登録した条件は「プリセットで絞り込み」「保存したフィルターで検索」「条件付きコピー／移動／削除」から呼び出せます。名前を打って「保存」で追加し、同じ名前なら上書きします。並び順がそのまま一覧の並び順です。
 settings-saved-filters-syntax = 条件式は即時フィルター／検索と同じ書き方です（例: *.jpg size:>=1MB after:2026-01-01）。書式が正しいかは呼び出したときに判定します。
 
 # 常時非表示パターン（#1457）
@@ -1842,7 +1842,7 @@ toast-duplicates-none = 重複するファイルは見つかりませんでし�
 # 条件付き削除（#2240）。一致するものが無かったときは確認の代わりにこれを出す。
 toast-filtered-delete-none = 保存したフィルターに一致するファイルはありませんでした{ $skipped ->
     [0] {""}
-   *[other] { " " }（{ $skipped } か所は読み取れませんでした）
+   *[other] { " " }（読み取れなかったフォルダーとリンク { $skipped } か所は調べていません）
 }
 duplicate-title = 重複ファイル
 duplicate-root = 対象: {$path}
