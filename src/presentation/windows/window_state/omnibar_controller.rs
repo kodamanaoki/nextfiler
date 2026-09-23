@@ -760,6 +760,27 @@ impl OmnibarController {
         pane.active_tab().held_filter.as_deref()
     }
 
+    /// 保持フィルター（#1347）の照合語を、フォルダーを選んだコピー/移動とフォルダーサイズの
+    /// 配下計算にも効かせるマスクとして取り出す（#2229）。
+    ///
+    /// 設定 `[filter] held_scopes_operations`（既定オフ）がオンで、かつ保持フィルターが
+    /// 張られているときだけ `Some` を返す。呼び出し側はここで得たマスクを
+    /// [`TransferSource::with_mask`](crate::application::job_manager::TransferSource::with_mask)
+    /// 等へそのまま渡す。
+    pub fn held_scope_mask(state: &WindowState) -> Option<String> {
+        let held = Self::active_held_filter(state)?;
+        let scoped = state
+            .services
+            .config_repository
+            .as_ref()
+            .is_some_and(|repo| repo.load().held_filter_scopes_operations());
+        if scoped {
+            Some(held.to_string())
+        } else {
+            None
+        }
+    }
+
     /// [`deactivate`](Self::deactivate) の本体。`focus_list` が偽ならフォーカスを動かさない。
     ///
     /// 解除するのは**起点の一覧**（#2216）。アクティブペインの一覧に掛けると、モード中にペインを

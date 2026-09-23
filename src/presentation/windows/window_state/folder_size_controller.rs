@@ -107,9 +107,13 @@ impl FolderSizeController {
     /// 保持フィルター（#1347）の照合語を、フォルダーサイズ計算の配下展開にも効かせるかを
     /// 決める（#2229）。
     ///
-    /// TODO(#2229 M4): 設定 `[filter] held_scopes_operations` と保持語から組む。
-    fn scope_mask(_state: &WindowState) -> Option<String> {
-        None
+    /// [`OmnibarController::held_scope_mask`] へそのまま委譲する。`collect_targets` が対象を
+    /// 取るのは常に一覧（[`Pane::get_selected_file_items`]）で、ツリー側の選択は見ない
+    /// （ツリー用の別入口が無い）ため、ツリーにフォーカスがあるかどうかで場合分けする必要は無い。
+    ///
+    /// [`Pane::get_selected_file_items`]: crate::presentation::components::pane::Pane::get_selected_file_items
+    fn scope_mask(state: &WindowState) -> Option<String> {
+        super::OmnibarController::held_scope_mask(state)
     }
 
     /// 走査ジョブからの通知（途中経過・完了・中断）を受ける。
@@ -853,5 +857,65 @@ mod tests {
         FolderSizeController::start(&mut state, 0);
 
         assert!(state.ui.folder_size.is_none());
+    }
+
+    // ---- scope_mask（#2229）----
+
+    /// 固定の `AppConfig` を返す `ConfigStore`（`omnibar_controller` のテストと同じ流儀）。
+    struct FixedConfigStore(crate::domain::config::AppConfig);
+
+    impl crate::domain::config::ConfigStore for FixedConfigStore {
+        fn load(&self) -> crate::domain::config::AppConfig {
+            self.0.clone()
+        }
+        fn save(
+            &self,
+            _config: &crate::domain::config::AppConfig,
+        ) -> Result<(), Box<dyn std::error::Error>> {
+            Ok(())
+        }
+    }
+
+    /// 設定オン＋保持中なら `scope_mask` は `Some`。
+    #[test]
+    fn scope_mask_is_some_when_enabled_and_held() {
+        let pane_fs = Arc::new(crate::tests::mocks::MockFileSystem::new(vec![r"C:\sub"]));
+        let (mut state, _local_fs) = state_with_distinct_local_fs(pane_fs);
+        state.ui.pane_manager.panes[0].active_tab_mut().held_filter = Some("*.txt".to_string());
+        state.services.config_repository = Some(Arc::new(FixedConfigStore(
+            crate::domain::config::AppConfig {
+                filter: Some(crate::domain::config::FilterConfig {
+                    clear_on_go_up: None,
+                    hide_patterns: None,
+                    held_scopes_operations: Some(true),
+                }),
+                ..Default::default()
+            },
+        )));
+
+        assert_eq!(
+            FolderSizeController::scope_mask(&state),
+            Some("*.txt".to_string())
+        );
+    }
+
+    /// 設定オフなら、保持中でも `scope_mask` は `None`。
+    #[test]
+    fn scope_mask_is_none_when_disabled() {
+        let pane_fs = Arc::new(crate::tests::mocks::MockFileSystem::new(vec![r"C:\sub"]));
+        let (mut state, _local_fs) = state_with_distinct_local_fs(pane_fs);
+        state.ui.pane_manager.panes[0].active_tab_mut().held_filter = Some("*.txt".to_string());
+        state.services.config_repository = Some(Arc::new(FixedConfigStore(
+            crate::domain::config::AppConfig {
+                filter: Some(crate::domain::config::FilterConfig {
+                    clear_on_go_up: None,
+                    hide_patterns: None,
+                    held_scopes_operations: Some(false),
+                }),
+                ..Default::default()
+            },
+        )));
+
+        assert_eq!(FolderSizeController::scope_mask(&state), None);
     }
 }

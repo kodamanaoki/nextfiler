@@ -288,6 +288,10 @@ pub struct CommandContext {
     /// アクティブタブの即時フィルターが保持中（`IDM_FILTER_HOLD`、#1347）。タブ単位の状態で、
     /// セッション限り（config へ保存しない）。
     pub filter_held: bool,
+    /// 保持フィルターを操作にも適用する設定（`IDM_FILTER_HOLD_SCOPE`、#2229）。設定
+    /// `[filter] held_scopes_operations` から読む。config へ保存する設定値そのものなので、
+    /// タブや状態を跨いで固定（[`AppConfig::held_filter_scopes_operations`]）。
+    pub held_filter_scoped: bool,
     /// 2 ペイン表示中（`IDM_VIEW_DUAL_PANE`、#1496）。表示メニューの「1 ペイン表示 /
     /// 2 ペイン表示」はこの 1 つの値からラジオ的に**どちらか一方だけ**チェックする
     /// （2 つの bool にすると、同時にチェックが付く状態を型で許してしまう）。
@@ -519,6 +523,10 @@ fn is_global_hide_suspended(ctx: &CommandContext) -> bool {
 /// 即時フィルターが保持中（`IDM_FILTER_HOLD`、#1347）。
 fn is_filter_held(ctx: &CommandContext) -> bool {
     ctx.filter_held
+}
+/// 保持フィルターが操作にも適用される設定（`IDM_FILTER_HOLD_SCOPE`、#2229）。
+fn is_held_filter_scoped(ctx: &CommandContext) -> bool {
+    ctx.held_filter_scoped
 }
 /// プレビューペイン表示中（`IDM_VIEW_PREVIEW`、#795）。
 fn is_preview_visible(ctx: &CommandContext) -> bool {
@@ -2896,6 +2904,23 @@ pub const COMMANDS: &[Command] = &[
         enabled: always,
         checked: Some(is_filter_held),
     },
+    // 保持フィルターを操作にも適用するかの設定トグル（#2229）。config
+    // `[filter] held_scopes_operations` を反転して保存する（既定オフ、オプトイン）。
+    // 既定キーは割り当てない（空きがあっても配らない方針 #1381）。
+    Command {
+        id: menu::IDM_FILTER_HOLD_SCOPE,
+        name: "toggle-held-filter-scope",
+        name_key: "cmd-toggle-held-filter-scope",
+        menu_key: Some("menu-toggle-held-filter-scope"),
+        glyph: None,
+        accel_key: None,
+        aliases: &[],
+        in_palette: true,
+        scope: Scope::List,
+        category: Category::View,
+        enabled: always,
+        checked: Some(is_held_filter_scoped),
+    },
     Command {
         id: menu::IDM_VIEW_PREVIEW,
         name: "toggle-preview",
@@ -3933,6 +3958,7 @@ mod tests {
             auto_update_paused: true,
             global_hide_suspended: true,
             filter_held: true,
+            held_filter_scoped: true,
         }
     }
 
@@ -4674,6 +4700,9 @@ mod tests {
             c.global_hide_suspended = true
         }),
         (menu::IDM_FILTER_HOLD, |c| c.filter_held = true),
+        (menu::IDM_FILTER_HOLD_SCOPE, |c| {
+            c.held_filter_scoped = true
+        }),
     ];
 
     /// 表示メニューの 4 トグルが `checked` 述語を持ち、**自分の状態だけ**を見ていること（#1266）。

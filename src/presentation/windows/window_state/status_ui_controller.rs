@@ -61,6 +61,9 @@ enum StatusSegment {
     /// 即時フィルターの照合語を保持中（#1347）。保持中だけ、件数の直後に出す。
     HeldFilter {
         query: String,
+        /// 保持フィルターを操作にも適用する設定がオンか（#2229）。オンなら別の文言
+        /// （`status-held-filter-scoped`）で表示し、コピー/移動の対象を絞っていることを示す。
+        scoped: bool,
     },
 }
 
@@ -78,7 +81,7 @@ fn build_status_segments(
     folder_size: Option<(u64, bool, bool, Option<String>)>,
     disk: Option<(u64, u64)>,
     auto_update_paused: bool,
-    held: Option<&str>,
+    held: Option<(&str, bool)>,
 ) -> Vec<StatusSegment> {
     let mut segments = vec![if filtered {
         StatusSegment::ItemsFiltered { visible, total }
@@ -86,9 +89,10 @@ fn build_status_segments(
         StatusSegment::Items { visible }
     }];
     // 保持フィルター（#1347）は件数の直後に置く。保持中だけ出す。
-    if let Some(query) = held {
+    if let Some((query, scoped)) = held {
         segments.push(StatusSegment::HeldFilter {
             query: query.to_string(),
+            scoped,
         });
     }
     if sel.count > 0 {
@@ -201,8 +205,12 @@ fn render_segment(segment: &StatusSegment) -> String {
         // 文言はドライブバー（#881）と共有する単一ソースから作る。
         StatusSegment::Disk { free, total } => format_disk_free_total(free, total),
         StatusSegment::AutoUpdatePaused => crate::fl!("status-auto-update-paused"),
-        StatusSegment::HeldFilter { ref query } => {
-            crate::fl!("status-held-filter", query = query.clone())
+        StatusSegment::HeldFilter { ref query, scoped } => {
+            if scoped {
+                crate::fl!("status-held-filter-scoped", query = query.clone())
+            } else {
+                crate::fl!("status-held-filter", query = query.clone())
+            }
         }
     }
 }
@@ -512,7 +520,16 @@ impl StatusUiController {
 
         let folder_size = folder_size_segment(state);
         // 保持フィルター（#1347）はタブ単位。アクティブタブが保持していれば件数の直後に出す。
-        let held = OmnibarController::active_held_filter(state);
+        // 操作にも適用する設定（#2229）は保持中のときだけ読む（保持していなければ出さないので
+        // 払うだけ無駄になる）。
+        let held = OmnibarController::active_held_filter(state).map(|query| {
+            let scoped = state
+                .services
+                .config_repository
+                .as_ref()
+                .is_some_and(|repo| repo.load().held_filter_scopes_operations());
+            (query, scoped)
+        });
 
         let segments = build_status_segments(
             visible,
@@ -645,6 +662,7 @@ impl StatusUiController {
             auto_update_paused: false,
             global_hide_suspended: false,
             filter_held: false,
+            held_filter_scoped: false,
         }
     }
 
@@ -691,6 +709,13 @@ impl StatusUiController {
             // 即時フィルターの保持（#1347）。アクティブタブが持つ照合語の有無だけを見るので、
             // config も FS も触らない。
             filter_held: OmnibarController::active_held_filter(state).is_some(),
+            // 保持フィルターを操作にも適用する設定（#2229）。config から読む
+            // （隠しファイル表示と同じく、メニューを開く頻度なら読み取りコストを払ってよい）。
+            held_filter_scoped: state
+                .services
+                .config_repository
+                .as_ref()
+                .is_some_and(|repo| repo.load().held_filter_scopes_operations()),
             // ペイン分割（#1496）。ツリー / ツールバーと同じウィンドウ全体の状態で、実体
             // （`PaneManager::panes` の枚数）から引く。`LayoutState` には持たせていないので、
             // 保存値ではなく今のペインそのものを数える。
@@ -1403,12 +1428,36 @@ mod tests {
             None,
             None,
             false,
-            Some("*.txt"),
+            Some(("*.txt", false)),
         );
         assert_eq!(
             segs[1],
             StatusSegment::HeldFilter {
-                query: "*.txt".to_string()
+                query: "*.txt".to_string(),
+                scoped: false,
+            }
+        );
+    }
+
+    /// 操作にも適用する設定がオンなら `scoped: true` を運び、専用文言のキーへ回る
+    /// （`status-held-filter-scoped`）。
+    #[test]
+    fn build_segments_held_filter_carries_the_scoped_flag() {
+        let segs = build_status_segments(
+            5,
+            false,
+            5,
+            SelectionSummary::default(),
+            None,
+            None,
+            false,
+            Some(("*.txt", true)),
+        );
+        assert_eq!(
+            segs[1],
+            StatusSegment::HeldFilter {
+                query: "*.txt".to_string(),
+                scoped: true,
             }
         );
     }

@@ -2697,6 +2697,7 @@ fn setup_filtered_pane(clear_on_go_up: bool) -> (TestSetup, mpsc::Receiver<Virtu
         filter: Some(FilterConfig {
             clear_on_go_up: Some(clear_on_go_up),
             hide_patterns: None,
+            held_scopes_operations: None,
         }),
         ..Default::default()
     });
@@ -3752,6 +3753,129 @@ fn the_copy_toggle_does_not_gate_a_move() {
         "移動なのにコピーのトグルで止まった"
     );
     assert!(setup.state.ui.processing_tasks_count > 0);
+}
+
+// ─── 保持フィルターのマスク付き転送（#2229） ──────────────────────────────
+
+/// 保持フィルターのマスク付き転送は、確認設定（`before_copy`）を入れていなくても常に確認し、
+/// 本文にマスクの注記を足す。承諾すれば投入する（引き上げ #1439 と同じ作法）。
+///
+/// 落ちる条件: マスク付きでも既定のまま確認をスキップする、または本文にマスクの注記が無い。
+#[test]
+fn masked_transfer_always_confirms_and_names_the_mask() {
+    use crate::application::job_manager::file_op;
+    use crate::domain::file_system::TransferPlacement;
+    use crate::presentation::windows::window_state::{FileOperationController, FocusedPane};
+
+    let mut setup = TestSetup::new();
+    // `config_repository` は `TestSetup::with_config` に渡した `AppConfig` とは別の
+    // （テンプディレクトリ上の実ファイルを読む）ストアなので、読み出す側を差すには
+    // `write_confirmations` と同じくファイルへ書く（#1420 の注記どおり）。
+    std::fs::write(setup._config_file.path(), "[filter]\nheld_scopes_operations = true\n")
+        .expect("設定ファイルを書けるべき");
+    setup.make_dual_panes("C:\\other_dir");
+    let dialogs = setup.attach_dialog_service();
+    setup.attach_list_views(vec![verify_dir("sub")], vec![]);
+    let (notifier, _rx) = setup.attach_job_manager_capturing();
+    setup.state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
+    setup.state.ui.pane_manager.set_active_pane_index(0);
+    setup.state.ui.pane_manager.panes[0].active_tab_mut().held_filter = Some("*.txt".to_string());
+    dialogs.push_confirm_result(true);
+
+    with_modal_pump(&mut setup.state, |s, w| {
+        FileOperationController::handle_transfer_paths(s, w, false, TransferPlacement::Flat)
+    });
+
+    let calls = dialogs.confirm_calls.lock().unwrap().clone();
+    assert_eq!(
+        calls.len(),
+        1,
+        "既定の確認設定オフでも、マスク付き転送は確認するべき: {calls:?}"
+    );
+    let mask_note = crate::fl!("confirm-transfer-mask-note", mask = "*.txt");
+    assert!(
+        calls[0].1.contains(&mask_note),
+        "本文にマスクの注記が無い: {}",
+        calls[0].1
+    );
+    notifier.wait_for_completion(file_op::COPY_ITEMS);
+    assert!(
+        setup.state.ui.processing_tasks_count > 0,
+        "承諾したのに転送を投入していない"
+    );
+}
+
+/// 保持フィルターを操作にも適用するかの設定トグル（#2229）。押すたびに反転し、
+/// config へ保存される（次に読んだ `AppConfig` に反映される）。
+///
+/// 落ちる条件: 反転しない、または保存されない（読み直しても変わらない）。
+#[test]
+fn toggling_held_filter_scope_flips_and_persists_the_setting() {
+    let mut setup = TestSetup::new();
+    let window = HWND(std::ptr::null_mut());
+
+    assert!(
+        !setup
+            .state
+            .services
+            .config_repository
+            .as_ref()
+            .unwrap()
+            .load()
+            .held_filter_scopes_operations(),
+        "既定はオフであるべき"
+    );
+
+    let res = ViewHandler::handle(window, &mut setup.state, menu::IDM_FILTER_HOLD_SCOPE as u32);
+    assert!(res.is_some(), "ハンドラーへ配線されているべき");
+    assert!(
+        setup
+            .state
+            .services
+            .config_repository
+            .as_ref()
+            .unwrap()
+            .load()
+            .held_filter_scopes_operations(),
+        "1 回目でオンへ反転し、保存されているべき"
+    );
+
+    ViewHandler::handle(window, &mut setup.state, menu::IDM_FILTER_HOLD_SCOPE as u32);
+    assert!(
+        !setup
+            .state
+            .services
+            .config_repository
+            .as_ref()
+            .unwrap()
+            .load()
+            .held_filter_scopes_operations(),
+        "2 回目でオフへ戻るべき"
+    );
+}
+
+/// チェック表示（`checked`）は設定の現在値と連動する（#2229）。
+#[test]
+fn held_filter_scope_menu_checkmark_follows_the_setting() {
+    use crate::presentation::windows::window_state::StatusUiController;
+
+    let mut setup = TestSetup::new();
+    let window = HWND(std::ptr::null_mut());
+
+    let ctx = StatusUiController::menu_command_context(&setup.state);
+    let cmd = crate::presentation::command_registry::by_id(menu::IDM_FILTER_HOLD_SCOPE)
+        .expect("レジストリに登録済みであるべき");
+    assert!(
+        !(cmd.checked.expect("checked 述語を持つべき"))(&ctx),
+        "既定オフではチェックが付かないべき"
+    );
+
+    ViewHandler::handle(window, &mut setup.state, menu::IDM_FILTER_HOLD_SCOPE as u32);
+    let ctx = StatusUiController::menu_command_context(&setup.state);
+    assert!(
+        (cmd.checked.unwrap())(&ctx),
+        "トグル後はチェックが付くべき"
+    );
 }
 
 // ─── 宛先の確認ダイアログ（#1403） ────────────────────────────────────────

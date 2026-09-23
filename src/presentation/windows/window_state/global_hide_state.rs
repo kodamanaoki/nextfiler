@@ -92,6 +92,7 @@ mod tests {
             filter: Some(FilterConfig {
                 clear_on_go_up: None,
                 hide_patterns: Some(patterns.into_iter().map(String::from).collect()),
+                held_scopes_operations: None,
             }),
             ..Default::default()
         }
