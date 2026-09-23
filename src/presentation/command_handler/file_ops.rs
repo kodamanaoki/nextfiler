@@ -96,6 +96,22 @@ dispatch_commands! {
         FileOperationController::handle_transfer_as(state, window, true);
     }
 
+    // 条件付きコピー / 移動（#1451）。保存したフィルターを選ぶポップアップを開き、選ばれた
+    // 条件で `handle_transfer_filtered` へ進む。**開くのは投函してから**（#1725）。
+    menu::IDM_EDIT_COPY_FILTERED | menu::IDM_EDIT_MOVE_FILTERED => {
+        use crate::presentation::windows::main_window::app_message::{
+            AppMessage, PopupMenuKind, post_app_message,
+        };
+        use crate::presentation::windows::window_state::saved_filter_menu::SavedFilterPurpose;
+        let is_move = id_val == menu::IDM_EDIT_MOVE_FILTERED;
+        post_app_message(
+            window,
+            AppMessage::ShowPopupMenu(PopupMenuKind::SavedFilter(SavedFilterPurpose::Transfer {
+                is_move,
+            })),
+        );
+    }
+
     // フォルダーの中身を引き上げ（#1439）。
     menu::IDM_EDIT_LIFT_CONTENTS => {
         FileOperationController::handle_lift_contents(state, window);

@@ -322,6 +322,8 @@ error-source-fs-unavailable = Could not open the source location. Check the conn
 error-source-rows-unresolvable = Could not open the location of "{$name}" ({$count} unresolvable item(s)). Check the connection or sign-in state
 # Copy As / Move As (#1473) take exactly one item. Wildcard renaming of several items is a later stage.
 error-transfer-as-single-only = Copy As / Move As work on exactly one selected item
+error-filtered-transfer-no-match = No selected item matches the saved filter
+error-filtered-transfer-no-condition = This saved filter has no condition that can narrow a copy or move (content:, empty: and tag: are not used here)
 # Lift Folder Contents (#1439) only accepts folders.
 error-lift-folders-only = Lift Folder Contents works only on folders
 
@@ -360,6 +362,8 @@ cmd-edit-copy-flatten = Copy Flattening Folders
 cmd-edit-move-flatten = Move Flattening Folders
 cmd-edit-copy-as = Copy As
 cmd-edit-move-as = Move As
+cmd-edit-copy-filtered = Copy Filtered
+cmd-edit-move-filtered = Move Filtered
 cmd-edit-lift-contents = Lift Folder Contents
 cmd-clipboard-copy = Copy to Clipboard
 cmd-clipboard-cut = Cut to Clipboard

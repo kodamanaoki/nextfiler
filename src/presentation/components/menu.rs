@@ -115,6 +115,10 @@ define_menu_ids! {
     IDM_EDIT_COPY_AS;
     /// 別名で移動（#1473）。[`IDM_EDIT_COPY_AS`] の移動版。
     IDM_EDIT_MOVE_AS;
+    /// 条件付きコピー（#1451）。保存したフィルターを選び、一致するものだけを運ぶ。
+    IDM_EDIT_COPY_FILTERED;
+    /// 条件付き移動（#1451）。[`IDM_EDIT_COPY_FILTERED`] の移動版。
+    IDM_EDIT_MOVE_FILTERED;
     /// フォルダーの中身を引き上げ（#1439）。選択フォルダーの直下の子をカレントへ移動し、
     /// 空になったフォルダーを消す。メニューバーには載せず、コマンドパレット・
     /// コンテキストメニュー・`[keybindings]` から呼ぶ。

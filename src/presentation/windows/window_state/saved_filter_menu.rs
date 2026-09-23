@@ -34,6 +34,11 @@ use windows::Win32::Foundation::HWND;
 pub enum SavedFilterPurpose {
     /// 選んだ条件で検索する（`search-saved-filter`）。
     Search,
+    /// 選んだ条件に一致するものだけをコピー / 移動する（`copy-filtered` / `move-filtered`）。
+    Transfer {
+        /// 移動なら真。
+        is_move: bool,
+    },
 }
 
 /// ラベルに載せる 1 件ぶんの最大文字数（数えるのは文字、バイトで切らない。
@@ -69,10 +74,18 @@ pub unsafe fn open(window: HWND, purpose: SavedFilterPurpose) {
                                 preset.query(),
                             );
                         }
+                        SavedFilterPurpose::Transfer { is_move } => {
+                            super::FileOperationController::handle_transfer_filtered(
+                                state,
+                                window,
+                                is_move,
+                                preset.query(),
+                            );
+                        }
                     }
                 }
                 // どちらの用途も `wnd_proc` へ再入する後始末は持たない
-                // （検索はナビゲーションで、そこで完結する）。
+                // （検索はナビゲーション、転送は投入か断りの通知で、どちらもその場で完結する）。
                 || {}
             },
         );

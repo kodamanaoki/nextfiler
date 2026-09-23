@@ -323,6 +323,8 @@ error-source-fs-unavailable = 転送元の場所を開けませんでした。�
 error-source-rows-unresolvable = 「{$name}」の場所を開けませんでした（解決できない行: {$count} 件）。接続やサインインの状態を確認してください
 # 別名でコピー / 移動（#1473）は 1 件だけを対象にする。複数のワイルドカード変換は第 2 段階。
 error-transfer-as-single-only = 別名でコピー / 移動は 1 件だけ選んで実行してください
+error-filtered-transfer-no-match = 選択した項目に、保存したフィルターの条件に一致するものがありません
+error-filtered-transfer-no-condition = この保存したフィルターには、コピー / 移動の対象を絞れる条件がありません（content: / empty: / tag: はここでは使えません）
 # フォルダーの中身を引き上げ（#1439）はフォルダーだけを対象にする。
 error-lift-folders-only = フォルダーの中身を引き上げるには、フォルダーだけを選んでください
 
@@ -360,6 +362,8 @@ cmd-edit-copy-flatten = 階層を畳んでコピー
 cmd-edit-move-flatten = 階層を畳んで移動
 cmd-edit-copy-as = 別名でコピー
 cmd-edit-move-as = 別名で移動
+cmd-edit-copy-filtered = 条件付きコピー
+cmd-edit-move-filtered = 条件付き移動
 cmd-edit-lift-contents = フォルダーの中身を引き上げ
 cmd-clipboard-copy = クリップボードにコピー
 cmd-clipboard-cut = クリップボードに切り取り

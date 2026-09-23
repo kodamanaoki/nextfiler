@@ -1580,7 +1580,16 @@ impl OmnibarController {
     /// 読み方は [`NameMatcher`] 1 か所に揃えてあるので、理由の文言も入口で分けない——
     /// マークの確定（`G`）と検索の確定（`S`）が同じ打ち間違いに同じことを言う。
     fn toast_name_pattern_error(state: &mut WindowState, error: &NamePatternError) {
-        let message = match error {
+        let message = Self::name_pattern_error_message(error);
+        if let Some(toast) = &mut state.ui.toast_manager {
+            toast.show(ToastOptions::warning(message));
+        }
+    }
+
+    /// 名前パターンが読めなかった理由の文言（#1444）。検索・マークのトーストと、条件付き
+    /// コピー / 移動（#1451）の断りで同じ言い方を使う。
+    pub fn name_pattern_error_message(error: &NamePatternError) -> String {
+        match error {
             NamePatternError::UnterminatedRegex => {
                 crate::fl!("toast-name-pattern-unterminated-regex")
             }
@@ -1588,9 +1597,6 @@ impl OmnibarController {
             NamePatternError::InvalidRegex(reason) => {
                 crate::fl!("toast-name-pattern-invalid-regex", reason = reason.clone())
             }
-        };
-        if let Some(toast) = &mut state.ui.toast_manager {
-            toast.show(ToastOptions::warning(message));
         }
     }
 
