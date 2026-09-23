@@ -700,6 +700,7 @@ op-duplicate-title = Duplicate
 # Operation nouns (error titles and the job history's kind column, #2020). The progressive forms live in progress-operation-*.
 op-apply-viewprops-title = Apply View Settings
 op-find-duplicates-title = Find Duplicates
+op-filtered-delete-scan-title = Checking files for filtered delete
 op-copy-title = Copy to...
 op-move-title = Move to...
 

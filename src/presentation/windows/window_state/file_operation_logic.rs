@@ -27,6 +27,7 @@ impl FileOperationLogic {
             op::SYNC_SCAN | op::SYNC_APPLY => crate::fl!("sync-preview-title"),
             op::HASH_FILES => crate::fl!("file-verify-title"),
             op::FIND_DUPLICATES => crate::fl!("op-find-duplicates-title"),
+            op::COLLECT_FILTERED_DELETE => crate::fl!("op-filtered-delete-scan-title"),
             // 利用者が起こす操作なのに未知へ落ちていた 3 つ（#2020）。ジョブ履歴の種別は
             // ここから引くので、落ちると「操作(12)」のような行になる。
             op::UPDATE_TIMESTAMPS => crate::fl!("dialog-timestamp-title"),
@@ -73,6 +74,7 @@ mod tests {
             (op::SYNC_APPLY, "sync-preview-title"),
             (op::HASH_FILES, "file-verify-title"),
             (op::FIND_DUPLICATES, "op-find-duplicates-title"),
+            (op::COLLECT_FILTERED_DELETE, "op-filtered-delete-scan-title"),
             (op::UPDATE_TIMESTAMPS, "dialog-timestamp-title"),
             (op::CREATE_SHORTCUTS, "cmd-create-shortcut"),
             (op::CREATE_LINKS, "cmd-create-link"),

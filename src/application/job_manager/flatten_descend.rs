@@ -526,6 +526,24 @@ pub(super) fn expand_descended(
     })
 }
 
+/// 条件付き削除（#2240）の走査用。[`expand_descended`] を呼び、展開後の項目列だけを返す薄い
+/// 包み——削除は転送と違って配置（`placements`）も開いたフォルダーの後始末（`opened`）も要らない
+/// （Undo は #541 の通常の削除履歴が担い、この走査は結果を数えるためだけの読み取り）。
+///
+/// マスク付きフォルダーは一致するファイルへ展開され、フォルダー自身は項目にならない。
+/// マスクの無い直接選択のファイルはそのまま通る。**呼び出し側はフォルダーに必ずマスクを付ける
+/// こと**——マスクの無いフォルダーを渡すと [`expand_descended`] はそれをそのまま通すため、
+/// 結果にフォルダーが残ってしまう（削除ではあってはならない）。
+pub(super) fn collect_masked_files(
+    items: &[TransferSource],
+    progress: &(dyn Fn(ProgressInfo) + Send + Sync),
+    cancellation_token: &AtomicBool,
+    unfinished: &mut Vec<UnfinishedItem>,
+) -> Result<Vec<TransferSource>, AppError> {
+    let expansion = expand_descended(items, progress, cancellation_token, unfinished)?;
+    Ok(expansion.items)
+}
+
 /// [`Descend::Lift`] の展開（#1439）。直下の子（ファイルもフォルダーも）をそのまま 1 件 1 項目に
 /// して親（`item.rel_dir`）へ運び、名前は畳まない。列挙は 1 段だけ（非再帰）。
 ///

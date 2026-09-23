@@ -14,7 +14,9 @@
 //! ストリーミング（別 Arc）でも同じ項目列が流れる。既定はネイティブ経路で見て、分母
 //! （#904 / #1234）だけはストリーミング側で見る——`total_items` を持つのはあちらだけ。
 
-use super::super::{CopyJob, FileJob, JobContext, MoveJob};
+use super::super::{
+    CopyJob, FileJob, FilteredDeleteScan, FilteredDeleteScanJob, JobContext, MoveJob,
+};
 use crate::domain::error::AppError;
 use crate::domain::file_system::{
     Descend, FileItem, FileSystem, FileType, ProgressInfo, RelativeLocation, TransferSource,
@@ -1791,5 +1793,192 @@ fn masked_sub_listing_failure_is_recorded_under_the_top() {
         item.rel_dir,
         vec!["a".to_string()],
         "サブフォルダーの列挙失敗は器の名前を接頭辞に持つ"
+    );
+}
+
+// ---- 条件付き削除の走査（#2240） ----
+
+/// `collect_masked_files` を直接呼ぶ（進捗は捨て、キャンセル無し）。
+fn collect_masked(
+    items: Vec<TransferSource>,
+) -> (Result<Vec<TransferSource>, AppError>, Vec<UnfinishedItem>) {
+    let cancel = AtomicBool::new(false);
+    let mut unfinished = Vec::new();
+    let res = super::super::flatten_descend::collect_masked_files(
+        &items,
+        &|_| {},
+        &cancel,
+        &mut unfinished,
+    );
+    (res, unfinished)
+}
+
+/// マスク付きフォルダーは一致ファイルへ展開され、フォルダー自身と不一致ファイルは結果に
+/// 残らない。マスクの無い直接選択のファイルはそのまま通る。
+///
+/// 落ちる条件: 不一致ファイルかフォルダー自身が結果へ混ざる。
+#[test]
+fn collect_masked_files_returns_only_matching_files_and_no_folders() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let fs_dyn: Arc<dyn FileSystem> = fs.clone();
+    put_dir(
+        &fs,
+        "C:\\proj\\top",
+        &[
+            ("a.log", false),
+            ("b.txt", false),
+            ("sub", true),
+            ("empty", true),
+        ],
+    );
+    put_dir(
+        &fs,
+        "C:\\proj\\top\\sub",
+        &[("c.log", false), ("d.txt", false)],
+    );
+    put_dir(&fs, "C:\\proj\\top\\empty", &[]);
+    fs.set_read_data(PathBuf::from("C:\\proj\\direct.log"), b"x".to_vec());
+
+    let direct = TransferSource::all_from(
+        vec![PathBuf::from("C:\\proj\\direct.log")],
+        vec!["direct.log".to_string()],
+        &fs_dyn,
+    )
+    .remove(0);
+
+    let (res, unfinished) =
+        collect_masked(vec![masked_dir("C:\\proj\\top", "*.log", &fs_dyn), direct]);
+    let files = res.expect("走査は成功するべき");
+    assert!(
+        unfinished.is_empty(),
+        "列挙は全て成功するはず: {unfinished:?}"
+    );
+
+    let mut names: Vec<String> = files.iter().map(|f| f.name.clone()).collect();
+    names.sort();
+    assert_eq!(
+        names,
+        vec![
+            "a.log".to_string(),
+            "c.log".to_string(),
+            "direct.log".to_string()
+        ],
+        "一致したファイルと直接選択のファイルだけが残ること（フォルダー・不一致は含まない）"
+    );
+
+    let c_log = files
+        .iter()
+        .find(|f| f.name == "c.log")
+        .expect("sub 配下の一致ファイルが結果に無い");
+    assert_eq!(
+        c_log.rel_dir,
+        vec!["top".to_string(), "sub".to_string()],
+        "rel_dir は item.rel_dir + [base] + sub_dirs"
+    );
+}
+
+/// 配下の列挙に失敗したフォルダーは `unfinished` に載り、他の一致ファイルは返る。
+///
+/// 落ちる条件: 列挙失敗を握り潰す／失敗で走査全体を諦める。
+#[test]
+fn collect_masked_files_counts_unreadable_folders() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let fs_dyn: Arc<dyn FileSystem> = fs.clone();
+    put_dir(&fs, "C:\\proj\\top", &[("a.log", false), ("broken", true)]);
+    // `broken` はディレクトリとして列挙結果に現れるが、その中身は登録しない
+    // （＝`list_directory` が `PathNotFound` で失敗する）。
+
+    let (res, unfinished) = collect_masked(vec![masked_dir("C:\\proj\\top", "*.log", &fs_dyn)]);
+    let files = res.expect("走査は成功するべき（列挙失敗は握り潰さず記録する）");
+
+    assert_eq!(
+        files.iter().map(|f| f.name.clone()).collect::<Vec<_>>(),
+        vec!["a.log".to_string()],
+        "読めた一致ファイルは返る"
+    );
+    assert_eq!(
+        unfinished.len(),
+        1,
+        "列挙できなかったフォルダーが記録される: {unfinished:?}"
+    );
+    assert_eq!(unfinished[0].src, PathBuf::from("C:\\proj\\top\\broken"));
+}
+
+/// `FilteredDeleteScanJob::execute` を最小の `JobContext` で回す。
+fn run_filtered_delete_scan(job: &FilteredDeleteScanJob, cancelled: bool) -> Result<(), AppError> {
+    let cancel = AtomicBool::new(cancelled);
+    let ui = FixedChoiceDelegate(OverwriteChoice::Overwrite);
+    let ctx = JobContext {
+        job_id: crate::application::job_manager::JobId::from_raw(0),
+        progress: &|_| {},
+        cancellation_token: &cancel,
+        ui: &ui as &dyn JobUiDelegate,
+        archive_password: None,
+        transfer_undo: std::cell::RefCell::new(None),
+        transfer_report: std::cell::RefCell::new(None),
+    };
+    job.execute(&ctx)
+}
+
+/// キャンセル済みトークンで走らせると `Err(OperationCancelled)` を返し、`collected` は
+/// 既定値のまま書かれない。
+///
+/// 落ちる条件: キャンセルでも `collected` へ部分結果を書いてしまう
+/// （確認ダイアログが未走査の枝を見落としたまま件数を見せることになる）。
+#[test]
+fn filtered_delete_scan_job_writes_nothing_when_cancelled() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let fs_dyn: Arc<dyn FileSystem> = fs.clone();
+    put_dir(&fs, "C:\\proj\\top", &[("a.log", false)]);
+
+    let collected = Arc::new(std::sync::Mutex::new(FilteredDeleteScan::default()));
+    let job = FilteredDeleteScanJob {
+        items: vec![masked_dir("C:\\proj\\top", "*.log", &fs_dyn)],
+        collected: collected.clone(),
+    };
+
+    let res = run_filtered_delete_scan(&job, true);
+    assert!(
+        matches!(res, Err(AppError::OperationCancelled)),
+        "中断として返る: {res:?}"
+    );
+    let scan = collected.lock().unwrap();
+    assert!(
+        scan.files.is_empty(),
+        "キャンセル時は結果を書かない: {:?}",
+        scan.files
+    );
+    assert_eq!(scan.unfinished_count, 0);
+}
+
+/// 成功時は `collected` にファイル列と `unfinished_count` が書かれる。
+///
+/// 落ちる条件: 成功しても `collected` を更新しない／件数が食い違う。
+#[test]
+fn filtered_delete_scan_job_records_files_and_unfinished_count() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let fs_dyn: Arc<dyn FileSystem> = fs.clone();
+    put_dir(&fs, "C:\\proj\\top", &[("a.log", false), ("broken", true)]);
+
+    let collected = Arc::new(std::sync::Mutex::new(FilteredDeleteScan::default()));
+    let job = FilteredDeleteScanJob {
+        items: vec![masked_dir("C:\\proj\\top", "*.log", &fs_dyn)],
+        collected: collected.clone(),
+    };
+
+    run_filtered_delete_scan(&job, false).expect("走査は成功するべき");
+
+    let scan = collected.lock().unwrap();
+    assert_eq!(
+        scan.files
+            .iter()
+            .map(|f| f.name.clone())
+            .collect::<Vec<_>>(),
+        vec!["a.log".to_string()],
+        "一致ファイルが書き込まれる"
+    );
+    assert_eq!(
+        scan.unfinished_count, 1,
+        "列挙できなかったフォルダーの件数が書き込まれる"
     );
 }

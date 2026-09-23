@@ -699,6 +699,7 @@ op-duplicate-title = 複製
 # 操作の名詞（エラーの題名・ジョブ履歴の種別。#2020）。進行形は progress-operation-* が持つ。
 op-apply-viewprops-title = 表示設定の適用
 op-find-duplicates-title = 重複ファイルの検索
+op-filtered-delete-scan-title = 条件付き削除の対象の確認
 op-copy-title = コピー先...
 op-move-title = 移動先...
 
