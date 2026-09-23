@@ -39,6 +39,8 @@ pub enum SavedFilterPurpose {
         /// 移動なら真。
         is_move: bool,
     },
+    /// 選んだ条件に一致するファイルだけをごみ箱へ送る（`delete-filtered`, #2240）。
+    Delete,
 }
 
 /// ラベルに載せる 1 件ぶんの最大文字数（数えるのは文字、バイトで切らない。
@@ -80,6 +82,14 @@ pub unsafe fn open(window: HWND, purpose: SavedFilterPurpose) {
                                 window,
                                 is_move,
                                 preset.query(),
+                            );
+                        }
+                        SavedFilterPurpose::Delete => {
+                            super::FileOperationController::handle_delete_filtered(
+                                state,
+                                window,
+                                preset.query(),
+                                preset.preset_name(),
                             );
                         }
                     }

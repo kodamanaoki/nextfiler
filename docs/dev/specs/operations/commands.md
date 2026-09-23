@@ -196,6 +196,7 @@ args = "$D $O"
 | `lift-contents` | `lift` `move-content-up` `unnest` | フォルダーの中身を引き上げ | ○ |
 | `delete` | `del` `rm` `remove` `trash` | 削除 | ○ |
 | `delete-permanent` | `wipe` `shred` | 完全に削除 | ○ |
+| `delete-filtered` | `delete-with-filter` | 条件付き削除（保存したフィルター） | ○ |
 | `rename` | `ren` | 名前の変更 | ○ |
 | `batch-rename` | `bulk-rename` `bulk` | 一括リネーム | ○ |
 | `clipboard-copy` | `clip-copy` `os-copy` | クリップボードにコピー | ○ |

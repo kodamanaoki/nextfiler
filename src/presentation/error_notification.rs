@@ -428,6 +428,7 @@ mod tests {
             _items: &[String],
             _h_font: windows::Win32::Graphics::Gdi::HFONT,
             _permanent: bool,
+            _summary: Option<&str>,
         ) -> bool {
             false
         }

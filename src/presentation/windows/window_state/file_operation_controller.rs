@@ -1,8 +1,12 @@
 mod context;
+pub(super) mod filtered_delete;
 mod folder_registration;
 mod operations;
 mod pin;
 
+/// 条件付き削除（#2240）の走査待ち情報。`WindowState` のフィールド型として外からも見える
+/// 必要がある。
+pub use filtered_delete::PendingFilteredDelete;
 /// ダイアログを開く前に確定させた材料（#1942）。`AppMessage::ShowModalDialog` が運ぶので、
 /// `operations` の外からも見える必要がある。
 pub use operations::{
@@ -194,6 +198,11 @@ impl FileOperationController {
         // 重複ファイル検索（#879）の走査完了。同上。
         let duplicates = state.ui.pending_duplicate_scan.remove(&job_id);
 
+        // 条件付き削除（#2240）の確認前走査の完了。取り出しはどの結末でも行い、エントリを
+        // 残さない。`is_ok()` の意味は `DuplicateScanJob` と同じ——`Err` はキャンセルか起点が
+        // 読めなかったときだけで、どちらも確認を出す状況ではない。
+        let filtered_delete = state.ui.pending_filtered_delete.remove(&job_id);
+
         // ブロックの解除（#1373）が実際に消した件数。取り出しはどの結末でも行い、エントリを
         // 残さない。トーストは進捗ダイアログを閉じた後（この関数の末尾）。
         let unblocked = state.ui.pending_unblock.remove(&job_id);
@@ -360,6 +369,14 @@ impl FileOperationController {
             && result.is_ok()
         {
             super::DuplicateFinderController::on_scan_complete(window, pending);
+        }
+
+        // 条件付き削除（#2240）の走査が終わっていれば対象を確かめ、確認ダイアログへ進む。
+        // `is_ok()` の意味は重複ファイル検索と同じ。
+        if let Some(pending) = filtered_delete
+            && result.is_ok()
+        {
+            Self::on_filtered_delete_scan_complete(state, window, pending);
         }
 
         // 作成に成功したときだけ、控えておいた選択項目をその中へ移動する（#1412）。失敗・
@@ -1139,6 +1156,7 @@ mod tests {
             archive_prompt: Default::default(),
             folder_size: None,
             pending_duplicate_scan: Default::default(),
+            pending_filtered_delete: Default::default(),
             pending_paste_move: Default::default(),
             pending_paste_temp: Default::default(),
             pending_move_into_new_dir: Default::default(),

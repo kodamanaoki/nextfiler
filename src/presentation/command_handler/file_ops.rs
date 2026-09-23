@@ -112,6 +112,20 @@ dispatch_commands! {
         );
     }
 
+    // 条件付き削除（#2240）。保存したフィルターを選ぶポップアップを開き、選ばれた条件で
+    // `handle_delete_filtered` へ進む。**開くのは投函してから**（#1725、条件付きコピー / 移動
+    // と同じ）。
+    menu::IDM_EDIT_DELETE_FILTERED => {
+        use crate::presentation::windows::main_window::app_message::{
+            AppMessage, PopupMenuKind, post_app_message,
+        };
+        use crate::presentation::windows::window_state::saved_filter_menu::SavedFilterPurpose;
+        post_app_message(
+            window,
+            AppMessage::ShowPopupMenu(PopupMenuKind::SavedFilter(SavedFilterPurpose::Delete)),
+        );
+    }
+
     // フォルダーの中身を引き上げ（#1439）。
     menu::IDM_EDIT_LIFT_CONTENTS => {
         FileOperationController::handle_lift_contents(state, window);

@@ -1,0 +1,202 @@
+//! 条件付き削除（#2240）のコマンド本体。
+//!
+//! 保存したフィルター（`[[saved_filters]]`）を選び、フォルダーの配下は一致するファイルだけを
+//! 階層を保って集め、直接選んだファイルも一致するものだけを対象にする——収集の規則は
+//! [`FileOperationController::selection_transfer_sources_filtered_with_tag_keys`]（条件付き
+//! コピー / 移動, #1451）と同じ。確認前に対象件数を確定させる走査ジョブ（`FilteredDeleteScanJob`,
+//! #2240 M1）を投げ、完了後に確認ダイアログを出して**ごみ箱送りのみ**を投入する。フォルダー
+//! 自体は決して消さない。
+//!
+//! 断る理由・文言は [`super::operations::filtered_refusal_message`] を共有する（動詞に依らず
+//! 同じ規則）。
+
+use super::FileOperationController;
+use super::operations::filtered_refusal_message;
+use crate::application::job_manager::FilteredDeleteScan;
+use crate::application::job_manager::JobId;
+use crate::domain::file_system::TransferPlacement;
+use crate::presentation::windows::main_window::app_message::ModalDialogKind;
+use crate::presentation::windows::window_state::OpLabel;
+use crate::presentation::windows::window_state::layout_controller::LayoutController;
+use crate::presentation::windows::window_state::state::WindowState;
+use windows::Win32::Foundation::HWND;
+
+/// 走査ジョブの完了で引く情報。
+///
+/// 登録名・条件は確認ダイアログの見出しに出す（[`FileOperationController::on_filtered_delete_scan_complete`]）。
+pub struct PendingFilteredDelete {
+    pub collected: std::sync::Arc<std::sync::Mutex<FilteredDeleteScan>>,
+    /// 選んだ保存フィルターの登録名。
+    pub filter_name: String,
+    /// 選んだ保存フィルターの条件式。
+    pub query: String,
+}
+
+impl FileOperationController {
+    /// `delete-filtered` の入口。選んだ保存フィルターの条件 `query` で対象を絞り、確認前走査
+    /// ジョブを投入する。実際の削除は走査完了後、確認ダイアログを経て投入する
+    /// （[`Self::on_filtered_delete_scan_complete`]）。
+    pub fn handle_delete_filtered(
+        state: &mut WindowState,
+        window: HWND,
+        query: &str,
+        filter_name: &str,
+    ) {
+        // 選択が空なら黙って戻る（`handle_transfer_filtered` と同じ規則）。
+        if Self::selection_operation_items(state).is_empty() {
+            LayoutController::restore_focus(state);
+            return;
+        }
+
+        // ごみ箱の一覧・ピンのレコードは条件付き削除の対象にならない（`handle_delete_selection`
+        // と同じ判定だが、文言は条件付き削除専用——「削除できません」ではなく「使えません」で、
+        // 通常削除へ倒れないことを伝える）。
+        if Self::is_recycle_bin_list_selection(state) || Self::pin_record_selection(state).is_some()
+        {
+            crate::presentation::error_notification::ErrorPresenter::post_message(
+                window,
+                &crate::fl!("error-title-default"),
+                &crate::fl!("error-filtered-delete-unsupported-location"),
+            );
+            LayoutController::restore_focus(state);
+            return;
+        }
+
+        if let Some(message) = filtered_refusal_message(query) {
+            crate::presentation::error_notification::ErrorPresenter::post_message(
+                window,
+                &crate::fl!("error-title-default"),
+                &message,
+            );
+            LayoutController::restore_focus(state);
+            return;
+        }
+
+        if Self::selection_contains_root(state) {
+            crate::presentation::error_notification::ErrorPresenter::post_message(
+                window,
+                &crate::fl!("error-title-default"),
+                &crate::fl!("error-root-not-deletable"),
+            );
+            LayoutController::restore_focus(state);
+            return;
+        }
+
+        let (mut sources, _tag_keys) = match Self::selection_transfer_sources_filtered_with_tag_keys(
+            state,
+            TransferPlacement::Flat,
+            query,
+        ) {
+            Ok(sources_and_keys) => sources_and_keys,
+            Err(failure) => {
+                Self::notify_source_resolve_failure(state, window, &failure);
+                return;
+            }
+        };
+        // `..`（`ParentDir`）は対象にしない（`delete_paths_inner` と同じガード）。
+        sources.retain(|s| s.name != "..");
+        if sources.is_empty() {
+            crate::presentation::error_notification::ErrorPresenter::post_message(
+                window,
+                &crate::fl!("error-title-default"),
+                &crate::fl!("error-filtered-transfer-no-match"),
+            );
+            LayoutController::restore_focus(state);
+            return;
+        }
+
+        if !Self::sources_writable_or_warn(state, &sources) {
+            return;
+        }
+
+        let pending = PendingFilteredDelete {
+            collected: std::sync::Arc::new(std::sync::Mutex::new(FilteredDeleteScan::default())),
+            filter_name: filter_name.to_string(),
+            query: query.to_string(),
+        };
+        let collected = pending.collected.clone();
+
+        state.ui.current_op_label = Some(OpLabel::new(crate::fl!(
+            "progress-operation-filtered-delete-scan"
+        )));
+        let mut submitted: Option<JobId> = None;
+        Self::with_job_manager_history(state, None, |jm| {
+            let id = jm.request_filtered_delete_scan(sources, collected);
+            submitted = Some(id);
+            Some(id)
+        });
+        if let Some(id) = submitted {
+            state.ui.pending_filtered_delete.insert(id, pending);
+        }
+    }
+
+    /// 走査ジョブの完了で結果を確かめ、対象があれば確認ダイアログへ進む。呼び出し側
+    /// （`handle_file_op_complete`）が進捗ダイアログを閉じたあとに呼ぶ想定はない
+    /// ——走査自体が非表示の Concurrent ジョブで進捗ダイアログを持たないため、閉じる前後を
+    /// 気にする必要がある重複ファイル検索（#879）とは異なる。
+    pub fn on_filtered_delete_scan_complete(
+        state: &mut WindowState,
+        window: HWND,
+        pending: PendingFilteredDelete,
+    ) {
+        let PendingFilteredDelete {
+            collected,
+            filter_name,
+            query,
+        } = pending;
+        let scan = collected.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let mut files = scan.files;
+        files.retain(|s| s.name != "..");
+
+        if files.is_empty() {
+            if let Some(toast) = &mut state.ui.toast_manager {
+                use crate::presentation::components::toast_notification::ToastOptions;
+                let message = crate::fl!(
+                    "toast-filtered-delete-none",
+                    skipped = scan.unfinished_count
+                );
+                toast.show(ToastOptions::info(message));
+            }
+            LayoutController::restore_focus(state);
+            return;
+        }
+
+        let Some(files) = Self::split_off_untrashable(window, files) else {
+            return;
+        };
+
+        let names: Vec<String> = files
+            .iter()
+            .map(|s| {
+                if s.rel_dir.is_empty() {
+                    s.name.clone()
+                } else {
+                    format!("{}\\{}", s.rel_dir.join("\\"), s.name)
+                }
+            })
+            .collect();
+
+        // 条件の名前は利用者入力なので、見出しに出す前に双方向制御文字を開く（#1987 と同じ理由。
+        // 消す物を確かめる最後の画面で `<U+202E>` を含む登録名を開かず出すと、混同を招く名前を
+        // 見せたまま「はい」を押させてしまう）。
+        let safe_filter_name = crate::domain::suspicious_name::display_safe(&filter_name);
+        let summary = crate::fl!(
+            "confirmation-delete-filtered",
+            name = safe_filter_name.as_ref(),
+            query = query,
+            count = files.len(),
+            skipped = scan.unfinished_count
+        );
+
+        Self::post_modal(
+            window,
+            ModalDialogKind::DeleteConfirm {
+                sources: files,
+                names,
+                permanent: false,
+                tag_keys: crate::application::tag_follow::TagSourceKeys::default(),
+                summary: Some(summary),
+            },
+        );
+    }
+}

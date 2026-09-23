@@ -325,8 +325,10 @@ error-source-rows-unresolvable = 「{$name}」の場所を開けませんでし�
 error-transfer-as-single-only = 別名でコピー / 移動は 1 件だけ選んで実行してください
 error-filtered-transfer-no-match = 選択した項目に、保存したフィルターの条件に一致するものがありません
 error-filtered-transfer-unreadable-token = この保存したフィルターには値を読めない条件があります: { $tokens }。設定の「保存したフィルター」で直してから実行してください
-error-filtered-transfer-no-condition = この保存したフィルターには、コピー / 移動の対象を絞る条件がありません
-error-filtered-transfer-unsupported-token = この保存したフィルターの { $tokens } はコピー / 移動の絞り込みには使えません。条件から外してから実行してください
+error-filtered-transfer-no-condition = この保存したフィルターには、対象を絞る条件がありません
+error-filtered-transfer-unsupported-token = この保存したフィルターの { $tokens } は条件付きの操作には使えません。条件から外してから実行してください
+# 条件付き削除（#2240）。ごみ箱の一覧やピン留めの一覧は書き込み可能な実体の場所ではない。
+error-filtered-delete-unsupported-location = ごみ箱やピン留めの一覧では条件付き削除を使えません
 # フォルダーの中身を引き上げ（#1439）はフォルダーだけを対象にする。
 error-lift-folders-only = フォルダーの中身を引き上げるには、フォルダーだけを選んでください
 
@@ -366,6 +368,7 @@ cmd-edit-copy-as = 別名でコピー
 cmd-edit-move-as = 別名で移動
 cmd-edit-copy-filtered = 条件付きコピー
 cmd-edit-move-filtered = 条件付き移動
+cmd-edit-delete-filtered = 条件付き削除（保存したフィルター）
 cmd-edit-lift-contents = フォルダーの中身を引き上げ
 cmd-clipboard-copy = クリップボードにコピー
 cmd-clipboard-cut = クリップボードに切り取り
@@ -1020,6 +1023,13 @@ confirmation-delete-multiple = 以下の {$count} 件を削除してもよろし
 confirmation-title-delete-permanent = 完全に削除
 confirmation-delete-permanent-single = "{$name}" をごみ箱に移さず完全に削除します。この操作は元に戻せません。
 confirmation-delete-permanent-multiple = 以下の {$count} 件をごみ箱に移さず完全に削除します。この操作は元に戻せません。
+# 条件付き削除（#2240）。削除確認の設定に関わらず常に出す。
+confirmation-delete-filtered = 保存したフィルター「{ $name }」（{ $query }）に一致する { $count } 個のファイルをごみ箱へ移動します。フォルダーは削除しません。{ $skipped ->
+    [0] {""}
+   *[other] { " " }{ $skipped } か所は読み取れなかったため対象に含めていません。
+}
+# 一覧の桁あふれ（#2240）。対象一覧を切り詰めたとき、末尾の行として足す。
+confirmation-delete-more = …ほか {$count} 件
 confirmation-overwrite-title = 上書き確認
 confirmation-overwrite-message =
     コピー先には "{$name}" が既に存在します。
@@ -1058,6 +1068,7 @@ progress-operation-masked = {$operation}（マスク {$mask}）
 progress-operation-lift = 引き上げ中...
 progress-operation-delete = 削除中...
 progress-operation-delete-permanent = 完全に削除中...
+progress-operation-filtered-delete-scan = 削除の対象を確認中...
 progress-operation-shortcut = ショートカット作成中...
 progress-operation-link = リンクを作成中...
 progress-operation-unblock = ブロックを解除中...
@@ -1828,6 +1839,11 @@ file-verify-copy-all = すべてコピー(&A)
 progress-operation-find-duplicates = 重複ファイルを探しています...
 duplicate-scan-progress = {$count} 個のファイルを調べています...
 toast-duplicates-none = 重複するファイルは見つかりませんでした
+# 条件付き削除（#2240）。一致するものが無かったときは確認の代わりにこれを出す。
+toast-filtered-delete-none = 保存したフィルターに一致するファイルはありませんでした{ $skipped ->
+    [0] {""}
+   *[other] { " " }（{ $skipped } か所は読み取れませんでした）
+}
 duplicate-title = 重複ファイル
 duplicate-root = 対象: {$path}
 duplicate-col-group = 組

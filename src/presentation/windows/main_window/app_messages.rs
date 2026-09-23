@@ -1884,9 +1884,10 @@ pub(crate) unsafe fn open_modal_dialog(
                 names,
                 permanent,
                 tag_keys,
-            } => {
-                FileOperationController::open_delete_confirm(hwnd, sources, names, permanent, tag_keys)
-            }
+                summary,
+            } => FileOperationController::open_delete_confirm(
+                hwnd, sources, names, permanent, tag_keys, summary,
+            ),
             Kind::RegisteredFolders => FileOpsHandler::open_registered_folders(hwnd),
             Kind::TransferToRegisteredFolder {
                 is_move,

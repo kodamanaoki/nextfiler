@@ -38,18 +38,27 @@ fn calc_label_x(icon_size: i32, scale: &impl Fn(i32) -> i32) -> i32 {
 }
 
 /// ラベルの高さ（96 DPI 基準）。恒久削除（#862）は「元に戻せません」の警告を足すぶん
-/// 文が長く 1 行に収まらないため 2 行分確保する（STATIC は既定で折り返す）。
-fn label_height(permanent: bool) -> i32 {
-    if permanent {
+/// 文が長く 1 行に収まらないため 2 行分確保する（STATIC は既定で折り返す）。条件付き削除
+/// （#2240）の見出し（`summary`）はさらに長く、対象件数・条件・注記を 1 文に収めるため
+/// 3 行分確保する。
+fn label_height(permanent: bool, has_summary: bool) -> i32 {
+    if has_summary {
+        LABEL_HEIGHT * 3
+    } else if permanent {
         LABEL_HEIGHT * 2
     } else {
         LABEL_HEIGHT
     }
 }
 
-fn calc_label_y(icon_size: i32, permanent: bool, scale: &impl Fn(i32) -> i32) -> i32 {
+fn calc_label_y(
+    icon_size: i32,
+    permanent: bool,
+    has_summary: bool,
+    scale: &impl Fn(i32) -> i32,
+) -> i32 {
     // アイコンとラベルを垂直センター揃え
-    scale(ICON_Y) + icon_size / 2 - scale(label_height(permanent)) / 2
+    scale(ICON_Y) + icon_size / 2 - scale(label_height(permanent, has_summary)) / 2
 }
 
 fn calc_label_width(icon_size: i32, scale: &impl Fn(i32) -> i32) -> i32 {
@@ -58,6 +67,13 @@ fn calc_label_width(icon_size: i32, scale: &impl Fn(i32) -> i32) -> i32 {
 
 fn calc_listbox_y(icon_size: i32, scale: &impl Fn(i32) -> i32) -> i32 {
     scale(ICON_Y) + icon_size + scale(ICON_LISTBOX_MARGIN)
+}
+
+/// リストボックスを見せるか。既定は複数件のときだけだが、条件付き削除（#2240）の見出し
+/// （`summary` が `Some`）が付いているときは 1 件でも見せる——見出しの件数と食い違わないよう、
+/// 相対表記（`rel_dir\name`）を並べて示す。
+fn show_listbox(item_count: usize, has_summary: bool) -> bool {
+    has_summary || item_count > 1
 }
 
 fn calc_button_area_top(icon_size: i32, multi: bool, scale: &impl Fn(i32) -> i32) -> i32 {
@@ -93,6 +109,8 @@ struct DialogState {
     items: Vec<String>,
     /// ごみ箱を経由しない恒久削除か（#862）。警告文言とラベル高さを切り替える。
     permanent: bool,
+    /// 条件付き削除（#2240）の見出し。`Some` なら既定の見出しの代わりに出す。
+    summary: Option<String>,
     h_font: HFONT,
     owned_font: Option<HFONT>, // DPI変更時に自前で生成したフォント（on_destroyで解放）
     icon_size: i32,
@@ -105,23 +123,31 @@ impl DialogState {
         window: HWND,
         items: &[String],
         permanent: bool,
+        summary: Option<&str>,
         h_font: HFONT,
         dpi: u32,
     ) -> anyhow::Result<(i32, HWND)> {
         let scale = |v: i32| scale_to_dpi(v, dpi);
+        let has_summary = summary.is_some();
 
         // 警告アイコン（アイコンサイズは GetSystemMetricsForDpi(SM_CXICON, dpi) に基づく）
         let (icon_ctrl, icon_size) = DialogHelper::create_icon_control(window, IDI_WARNING, dpi)?;
 
-        // ラベル（アイコンと垂直センター揃え）
-        let label_text = match (permanent, items.len() == 1) {
-            (false, true) => crate::fl!("confirmation-delete-single", name = items[0].as_str()),
-            (false, false) => crate::fl!("confirmation-delete-multiple", count = items.len()),
-            (true, true) => crate::fl!(
+        // ラベル（アイコンと垂直センター揃え）。`summary` があれば既定の見出しより優先する
+        // （条件付き削除, #2240）。
+        let label_text = match (summary, permanent, items.len() == 1) {
+            (Some(summary), _, _) => summary.to_string(),
+            (None, false, true) => {
+                crate::fl!("confirmation-delete-single", name = items[0].as_str())
+            }
+            (None, false, false) => {
+                crate::fl!("confirmation-delete-multiple", count = items.len())
+            }
+            (None, true, true) => crate::fl!(
                 "confirmation-delete-permanent-single",
                 name = items[0].as_str()
             ),
-            (true, false) => crate::fl!(
+            (None, true, false) => crate::fl!(
                 "confirmation-delete-permanent-multiple",
                 count = items.len()
             ),
@@ -130,15 +156,16 @@ impl DialogState {
             .text(&label_text)
             .rect_raw(
                 calc_label_x(icon_size, &scale),
-                calc_label_y(icon_size, permanent, &scale),
+                calc_label_y(icon_size, permanent, has_summary, &scale),
                 calc_label_width(icon_size, &scale),
-                scale(label_height(permanent)),
+                scale(label_height(permanent, has_summary)),
             )
             .id(ID_LABEL)
             .build()?;
 
-        // リストボックス（複数件のみ表示: 1件の場合は WS_VISIBLE を付けない / LBS_NOSEL=0x4000）
-        let listbox_style = if items.len() > 1 {
+        // リストボックス（[`show_listbox`] のときだけ表示: それ以外は WS_VISIBLE を付けない /
+        // LBS_NOSEL=0x4000）
+        let listbox_style = if show_listbox(items.len(), has_summary) {
             WS_CHILD | WS_VISIBLE | WS_VSCROLL | WINDOW_STYLE(0x4000)
         } else {
             WS_CHILD | WS_VSCROLL | WINDOW_STYLE(0x4000)
@@ -157,8 +184,8 @@ impl DialogState {
             .id(ID_LISTBOX)
             .build()?;
 
-        // リストボックスへ項目を追加
-        for item in items {
+        // リストボックスへ項目を追加（[`LISTBOX_ITEM_CAP`] を超えたら末尾を「ほか N 件」に）
+        for item in &capped_items(items, LISTBOX_ITEM_CAP) {
             let wide: Vec<u16> = item.encode_utf16().chain(std::iter::once(0)).collect();
             unsafe {
                 let _ = SendMessageW(
@@ -188,7 +215,8 @@ impl DialogState {
         }
 
         // OK / Cancel ボタン（右揃え）
-        let button_area_top = calc_button_area_top(icon_size, items.len() > 1, &scale);
+        let button_area_top =
+            calc_button_area_top(icon_size, show_listbox(items.len(), has_summary), &scale);
         let x_positions = DialogHelper::calc_right_aligned_buttons(scale(DIALOG_WIDTH), 2, dpi);
         let button_y = button_area_top + scale(BUTTON_TOP_MARGIN);
         DialogHelper::create_ok_cancel_buttons(
@@ -208,7 +236,17 @@ impl DialogState {
 impl DialogHandler for DialogState {
     fn on_create(&mut self, window: HWND) -> LRESULT {
         let (items, h_font, dpi) = (self.items.clone(), self.h_font, self.dpi);
-        match unsafe { Self::create_controls(window, &items, self.permanent, h_font, dpi) } {
+        let summary = self.summary.clone();
+        match unsafe {
+            Self::create_controls(
+                window,
+                &items,
+                self.permanent,
+                summary.as_deref(),
+                h_font,
+                dpi,
+            )
+        } {
             Ok((icon_size, icon_hwnd)) => {
                 self.icon_size = icon_size;
                 self.icon_hwnd = icon_hwnd;
@@ -295,9 +333,14 @@ impl DialogHandler for DialogState {
                 let _ = MoveWindow(
                     label,
                     calc_label_x(new_icon_size, &scale),
-                    calc_label_y(new_icon_size, self.permanent, &scale),
+                    calc_label_y(
+                        new_icon_size,
+                        self.permanent,
+                        self.summary.is_some(),
+                        &scale,
+                    ),
                     calc_label_width(new_icon_size, &scale),
-                    scale(label_height(self.permanent)),
+                    scale(label_height(self.permanent, self.summary.is_some())),
                     true,
                 );
             }
@@ -315,7 +358,7 @@ impl DialogHandler for DialogState {
             }
 
             // OK / Cancel ボタンを再配置
-            let multi = self.items.len() > 1;
+            let multi = show_listbox(self.items.len(), self.summary.is_some());
             let button_area_top = calc_button_area_top(new_icon_size, multi, &scale);
             let x_positions =
                 DialogHelper::calc_right_aligned_buttons(scale(DIALOG_WIDTH), 2, new_dpi);
@@ -356,7 +399,7 @@ impl DialogHandler for DialogState {
         let scale = |v: i32| scale_to_dpi(v, self.dpi);
         Some(calc_button_area_top(
             self.icon_size,
-            self.items.len() > 1,
+            show_listbox(self.items.len(), self.summary.is_some()),
             &scale,
         ))
     }
@@ -376,12 +419,36 @@ fn display_items(items: &[String]) -> Vec<String> {
         .collect()
 }
 
+/// リストボックスに並べる行を `cap` 件までに抑える（条件付き削除, #2240）。
+///
+/// 条件付き削除は対象がフォルダー配下の全ファイルに及びうるため、件数に上限を置かないと
+/// リストボックスへ数万行を積むことになる。超えた分は最後の行を「…ほか N 件」に差し替えて
+/// 件数だけ伝える——超過分の名前は確認の役に立たない。
+fn capped_items(items: &[String], cap: usize) -> Vec<String> {
+    if items.len() <= cap {
+        return items.to_vec();
+    }
+    let mut shown: Vec<String> = items[..cap].to_vec();
+    let remaining = items.len() - cap;
+    shown.push(crate::fl!("confirmation-delete-more", count = remaining));
+    shown
+}
+
+/// リストボックスへ並べる行の上限件数。
+const LISTBOX_ITEM_CAP: usize = 500;
+
 impl DeleteConfirmDialog {
     pub fn new(parent: HWND) -> Self {
         Self { parent }
     }
 
-    pub fn show(&self, items: &[String], h_font: HFONT, permanent: bool) -> bool {
+    pub fn show(
+        &self,
+        items: &[String],
+        h_font: HFONT,
+        permanent: bool,
+        summary: Option<&str>,
+    ) -> bool {
         let class_name = w!("NextFilerDeleteConfirmDialog");
 
         let dpi = unsafe {
@@ -390,12 +457,17 @@ impl DeleteConfirmDialog {
         };
         let scale = |v: i32| scale_to_dpi(v, dpi);
         let icon_size = unsafe { GetSystemMetricsForDpi(SM_CXICON, dpi) };
-        let dialog_height = calc_dialog_height(icon_size, items.len() > 1, &scale);
+        let dialog_height = calc_dialog_height(
+            icon_size,
+            show_listbox(items.len(), summary.is_some()),
+            &scale,
+        );
 
         let state = Rc::new(RefCell::new(DialogState {
             result: false,
             items: display_items(items),
             permanent,
+            summary: summary.map(str::to_string),
             h_font,
             owned_font: None,
             icon_size: 0,               // on_create で更新される
@@ -448,7 +520,7 @@ impl DeleteConfirmDialog {
 
 #[cfg(test)]
 mod tests {
-    use super::display_items;
+    use super::{LISTBOX_ITEM_CAP, capped_items, display_items};
 
     /// #1987: 消す物を確かめる画面で双方向制御文字を開く。
     ///
@@ -459,5 +531,33 @@ mod tests {
     fn the_names_shown_before_deleting_open_bidi_controls() {
         let shown = display_items(&["photo\u{202E}gnp.exe".to_string(), "notes.txt".to_string()]);
         assert_eq!(shown, vec!["photo<U+202E>gnp.exe", "notes.txt"]);
+    }
+
+    /// 上限以下なら 1 件も削らない（#2240）。
+    #[test]
+    fn capped_items_leaves_short_lists_untouched() {
+        let items: Vec<String> = (0..10).map(|i| format!("f{i}")).collect();
+        assert_eq!(capped_items(&items, 500), items);
+    }
+
+    /// 上限を超えたら 500 行＋「ほか N 件」の 1 行に収める（#2240）。
+    ///
+    /// 落ちる条件: 行数が 501 でない、または超過分の名前がそのまま残る。
+    #[test]
+    fn capped_items_caps_long_lists_with_a_summary_row() {
+        let items: Vec<String> = (0..(LISTBOX_ITEM_CAP + 37))
+            .map(|i| format!("f{i}"))
+            .collect();
+        let shown = capped_items(&items, LISTBOX_ITEM_CAP);
+        assert_eq!(
+            shown.len(),
+            LISTBOX_ITEM_CAP + 1,
+            "500 行＋案内の 1 行のはず"
+        );
+        assert_eq!(&shown[..LISTBOX_ITEM_CAP], &items[..LISTBOX_ITEM_CAP]);
+        assert!(
+            !shown[LISTBOX_ITEM_CAP].is_empty(),
+            "末尾は「ほか N 件」の案内行のはず"
+        );
     }
 }
