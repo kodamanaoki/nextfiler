@@ -65,7 +65,7 @@ MSAA の `IAccessible` は、子を **整数 ID（child id）** だけで表せ�
 - **状態**: 選択 / フォーカス / チェック / 展開・折りたたみ / 画面外 / 非表示。
   グループ見出しは `FOCUSABLE` と `EXPANDED` / `COLLAPSED` を持ち、**`SELECTABLE` は持たない**
   （選択集合に入らないので、立てると支援技術が「選べる」と誤解する）。
-- **操作**: `accSelect`（フォーカス・選択の変更）、`accDoDefaultAction`（Enter 相当の「開く」／
+- **操作**: `accSelect`（フォーカス・選択の変更。一覧ではチェックも連動、#2231）、`accDoDefaultAction`（Enter 相当の「開く」／
   グループ見出しは折りたたみ状態の反転）。
 
 **グループ見出しは行の兄弟**（#1292）。MSAA の単純要素（child id で表す子）は自分の子を持てないので、
@@ -141,7 +141,9 @@ Root (List / Tree)
   詳細表示では同じ値がセルとしても並ぶので、載せると二重に読み上げられる。
 - **操作は利用者の操作と同じ経路へ流す**。展開はキー操作と同じ `input::on_tree_toggle`（子が未
   ロードなら遅延ロードが要るため、可視状態だけを変える `expand_node` では中身が空のまま開く）、
-  実行は Enter と同じ `ILVN_ITEM_ACTIVATED`、チェックは `ItemListController::on_toggle_check`。
+  実行は Enter と同じ `ILVN_ITEM_ACTIVATED`、チェックは `ItemListController::on_toggle_check`、
+  選択（MSAA の `accSelect` も同じ）はクリックと同じ規約でチェックを連動させる
+  `ItemListController::on_accessible_select`（#2231。対応表は listview.md「支援技術からの選択」）。
   支援技術専用の実行経路は持たない。とくにチェックは、`SelectionManager` を直接触ると
   `..`（親フォルダー）の保護規約（`controller::is_protected`）を迂回して、支援技術からだけ
   親フォルダーを操作対象にできてしまう。

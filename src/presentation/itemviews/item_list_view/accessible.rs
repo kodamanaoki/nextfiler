@@ -45,6 +45,7 @@
 //! 続く `WM_PAINT` でこのフックに乗る。
 
 use super::*;
+use crate::presentation::itemviews::controller::AccessibleSelect;
 use std::cell::RefCell;
 use windows::Win32::Foundation::{E_FAIL, E_INVALIDARG, POINT, RECT, S_FALSE};
 use windows::Win32::System::Com::{
@@ -275,30 +276,13 @@ pub(super) fn join_details(parts: &[&str], separator: &str) -> String {
         .join(separator)
 }
 
-/// `accSelect` が要求する選択の変更内容。[`SelectRequest`] の一部。
-#[derive(Copy, Clone, PartialEq, Eq, Debug)]
-pub(super) enum SelectChange {
-    /// この行だけを選択する（他は解除）。
-    Take,
-    /// アンカーからこの行までを範囲選択する（既存の選択は置き換える）。
-    Extend,
-    /// アンカーからこの行までの範囲を、既存の選択を保ったまま加える。
-    ExtendAdd,
-    /// アンカーからこの行までの範囲を、既存の選択から外す。
-    ExtendRemove,
-    /// この行を選択に加える（既存の選択は残す）。
-    Add,
-    /// この行を選択から外す。
-    Remove,
-}
-
 /// `accSelect` の `flagsSelect` を解釈した結果。
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub(super) struct SelectRequest {
     /// キーボードフォーカスをこの行へ移すか（`SELFLAG_TAKEFOCUS`）。
     pub take_focus: bool,
     /// 選択集合の変更。`None` は「フォーカスだけ動かす」。
-    pub change: Option<SelectChange>,
+    pub change: Option<AccessibleSelect>,
 }
 
 /// `accSelect` のフラグを [`SelectRequest`] へ解釈する。不正な組み合わせは `None`。
@@ -317,12 +301,12 @@ pub(super) fn resolve_select(flags: u32) -> Option<SelectRequest> {
         return None;
     }
     let change = match (take, extend, add, remove) {
-        (true, ..) => Some(SelectChange::Take),
-        (_, true, true, _) => Some(SelectChange::ExtendAdd),
-        (_, true, _, true) => Some(SelectChange::ExtendRemove),
-        (_, true, ..) => Some(SelectChange::Extend),
-        (_, _, true, _) => Some(SelectChange::Add),
-        (.., true) => Some(SelectChange::Remove),
+        (true, ..) => Some(AccessibleSelect::Take),
+        (_, true, true, _) => Some(AccessibleSelect::ExtendAdd),
+        (_, true, _, true) => Some(AccessibleSelect::ExtendRemove),
+        (_, true, ..) => Some(AccessibleSelect::Extend),
+        (_, _, true, _) => Some(AccessibleSelect::Add),
+        (.., true) => Some(AccessibleSelect::Remove),
         _ => None,
     };
     let take_focus = flags & SELFLAG_TAKEFOCUS != 0;
@@ -865,7 +849,9 @@ impl IAccessible_Impl for ItemListAccessible_Impl {
         }
     }
 
-    /// 支援技術からの選択操作。`SelectionManager` の語彙へ写す。
+    /// 支援技術からの選択操作。利用者のクリックと同じ
+    /// [`ItemListController::on_accessible_select`] へ流し、チェック（操作対象）も同じ規約で
+    /// 連動させる（#2231。直接 `SelectionManager` を触ると反転表示だけが動き、操作対象にならない）。
     ///
     /// グループ見出し（#1292）は選択集合に入らないので、受け付けるのは `SELFLAG_TAKEFOCUS`
     /// だけ。選択フラグ付きの要求は `E_INVALIDARG` にする（黙って無視すると、クライアントは
@@ -882,26 +868,20 @@ impl IAccessible_Impl for ItemListAccessible_Impl {
             .ok_or_else(|| windows::core::Error::from(E_INVALIDARG))?;
         let hwnd = self.hwnd;
         self.with_state_mut(|state| {
-            let count = state.model.as_deref().map_or(0, |m| m.count());
-            if index >= count {
+            let Some(model) = state.model.as_deref().filter(|m| index < m.count()) else {
                 return Err(windows::core::Error::from(E_INVALIDARG));
-            }
-            match request.change {
-                Some(SelectChange::Take) => state.selection.select_single(index),
-                Some(SelectChange::Extend) => state.selection.select_range_to(index),
-                Some(SelectChange::ExtendAdd) => state.selection.extend_range_to(index, false),
-                Some(SelectChange::ExtendRemove) => state.selection.extend_range_to(index, true),
-                // 「加える」は Ctrl クリック相当。既に選択済みなら反転させない
-                // （`toggle_select` をそのまま呼ぶと選択が外れてしまう）。
-                Some(SelectChange::Add) => {
-                    if state.selection.is_selected(index) {
-                        state.selection.set_focus(index);
-                    } else {
-                        state.selection.toggle_select(index);
-                    }
-                }
-                Some(SelectChange::Remove) => state.selection.deselect(index),
-                None => {}
+            };
+            // 利用者操作と同じ規約（チェックの連動・`..` の保護）で反映する（#2231）。
+            // ツリーはチェックを持たないので連動させない。
+            if let Some(change) = request.change {
+                let link_checks = state.mode != ViewMode::Tree;
+                ItemListController::on_accessible_select(
+                    &mut state.selection,
+                    model,
+                    index,
+                    change,
+                    link_checks,
+                );
             }
             // フォーカス指定は選択変更のあと。`deselect` はフォーカスも落とすので、
             // 順序を逆にすると「外してフォーカスも当てる」要求で当たらなくなる。
@@ -1481,24 +1461,24 @@ mod tests {
     #[test]
     fn select_flags_map_to_one_operation() {
         let take = resolve_select(SELFLAG_TAKESELECTION).unwrap();
-        assert_eq!(take.change, Some(SelectChange::Take));
+        assert_eq!(take.change, Some(AccessibleSelect::Take));
         assert!(!take.take_focus);
 
         let focus_and_take = resolve_select(SELFLAG_TAKESELECTION | SELFLAG_TAKEFOCUS).unwrap();
-        assert_eq!(focus_and_take.change, Some(SelectChange::Take));
+        assert_eq!(focus_and_take.change, Some(AccessibleSelect::Take));
         assert!(focus_and_take.take_focus);
 
         assert_eq!(
             resolve_select(SELFLAG_ADDSELECTION).unwrap().change,
-            Some(SelectChange::Add)
+            Some(AccessibleSelect::Add)
         );
         assert_eq!(
             resolve_select(SELFLAG_REMOVESELECTION).unwrap().change,
-            Some(SelectChange::Remove)
+            Some(AccessibleSelect::Remove)
         );
         assert_eq!(
             resolve_select(SELFLAG_EXTENDSELECTION).unwrap().change,
-            Some(SelectChange::Extend)
+            Some(AccessibleSelect::Extend)
         );
     }
 
@@ -1509,19 +1489,19 @@ mod tests {
             resolve_select(SELFLAG_EXTENDSELECTION | SELFLAG_ADDSELECTION)
                 .unwrap()
                 .change,
-            Some(SelectChange::ExtendAdd)
+            Some(AccessibleSelect::ExtendAdd)
         );
         assert_eq!(
             resolve_select(SELFLAG_EXTENDSELECTION | SELFLAG_REMOVESELECTION)
                 .unwrap()
                 .change,
-            Some(SelectChange::ExtendRemove)
+            Some(AccessibleSelect::ExtendRemove)
         );
         // フォーカス指定が乗っても操作の種類は変わらない。
         let with_focus =
             resolve_select(SELFLAG_EXTENDSELECTION | SELFLAG_ADDSELECTION | SELFLAG_TAKEFOCUS)
                 .unwrap();
-        assert_eq!(with_focus.change, Some(SelectChange::ExtendAdd));
+        assert_eq!(with_focus.change, Some(AccessibleSelect::ExtendAdd));
         assert!(with_focus.take_focus);
     }
 
