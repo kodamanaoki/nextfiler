@@ -173,6 +173,20 @@ pub struct SelectionManager {
     structure_epoch: u64,
     /// 表示が変わった項目の記録（#1695）。[`Self::track_changes`] を呼んだ間だけ集まる。
     changes: ChangeLog,
+    /// 範囲チェック（[`Self::extend_checks_over_range`]、#1423 M1）の土台となるチェック集合。
+    ///
+    /// **範囲開始時点のチェック集合**を控えたもの。範囲操作は「base ∪ (範囲内で protected でない行)」
+    /// を結果とし、範囲から外れた行は base の状態へ戻る。`None` は「未確定（次の範囲操作で
+    /// 現在のチェック集合から取り直す）」を表す。
+    ///
+    /// **失効規則**: [`Self::checked_mut`]（範囲操作以外でチェックを書く経路）と
+    /// [`Self::set_anchor`]（アンカーを動かす経路）を通ると `None` に戻す。
+    /// [`select_range_to`](Self::select_range_to) / [`extend_range_to`](Self::extend_range_to) は
+    /// アンカーを保持する操作なので、ここでは失効させない（コメント参照）。
+    range_base: Option<BTreeSet<usize>>,
+    /// 直前に [`Self::extend_checks_over_range`] を適用した範囲 `(lo, hi)`。[`Self::range_base`] と
+    /// 同じ規則で失効する。前回範囲との差分だけを動かすための記憶。
+    range_applied: Option<(usize, usize)>,
 }
 
 impl SelectionManager {
@@ -193,6 +207,27 @@ impl SelectionManager {
     fn sel_mut(&mut self) -> &mut BTreeSet<usize> {
         self.epoch = self.epoch.wrapping_add(1);
         &mut self.selected_set
+    }
+
+    /// チェック集合の書き込み。触れた時点で範囲チェックの土台（[`Self::range_base`] /
+    /// [`Self::range_applied`]）を失効させる（範囲操作以外の経路でチェックが動いたので、次の
+    /// 範囲操作は現在のチェック集合から取り直す）。
+    fn checked_mut(&mut self) -> &mut BTreeSet<usize> {
+        self.range_base = None;
+        self.range_applied = None;
+        &mut self.checked
+    }
+
+    /// アンカーを設定する。触れた時点で範囲チェックの土台を失効させる（[`Self::checked_mut`]
+    /// と同じ理由。アンカーが動けば「範囲」の意味自体が変わるため）。
+    ///
+    /// [`select_range_to`](Self::select_range_to) / [`extend_range_to`](Self::extend_range_to) は
+    /// アンカーを保持する操作なので、これらからは呼ばない（直書きのまま）。ここを経由すると、
+    /// Shift 範囲選択に連動したチェック（M2）が毎打鍵で base をリセットしてしまい壊れる。
+    fn set_anchor(&mut self, anchor: Option<usize>) {
+        self.anchor = anchor;
+        self.range_base = None;
+        self.range_applied = None;
     }
 
     /// ハイライト選択集合の版数（#680）。値が同じなら選択集合は変わっていない。
@@ -240,9 +275,9 @@ impl SelectionManager {
         self.bump_structure();
         self.count = count;
         self.current = self.current.filter(|&i| i < count);
-        self.anchor = self.anchor.filter(|&i| i < count);
+        self.set_anchor(self.anchor.filter(|&i| i < count));
         self.sel_mut().retain(|&i| i < count);
-        self.checked.retain(|&i| i < count);
+        self.checked_mut().retain(|&i| i < count);
     }
 
     /// 差分適用（#548）に伴う再マップ。件数と、ハイライト選択・チェック集合・フォーカス・
@@ -262,9 +297,9 @@ impl SelectionManager {
         self.bump_structure();
         self.count = count;
         *self.sel_mut() = selected.into_iter().filter(|&i| i < count).collect();
-        self.checked = checked.into_iter().filter(|&i| i < count).collect();
+        *self.checked_mut() = checked.into_iter().filter(|&i| i < count).collect();
         self.current = current.filter(|&i| i < count);
-        self.anchor = anchor.filter(|&i| i < count);
+        self.set_anchor(anchor.filter(|&i| i < count));
     }
 
     /// Shift 範囲選択の起点（アンカー）。差分再マップで安定 ID 退避に使う。
@@ -276,9 +311,9 @@ impl SelectionManager {
     pub fn reset(&mut self) {
         self.changes.mark_full();
         self.current = None;
-        self.anchor = None;
+        self.set_anchor(None);
         self.sel_mut().clear();
-        self.checked.clear();
+        self.checked_mut().clear();
     }
 
     /// アイテム総数。
@@ -334,7 +369,7 @@ impl SelectionManager {
         self.sel_mut().clear();
         self.sel_mut().insert(index);
         self.current = Some(index);
-        self.anchor = Some(index);
+        self.set_anchor(Some(index));
     }
 
     /// Ctrl クリック相当: `index` の選択を反転し、フォーカスとアンカーを `index` に置く。
@@ -348,7 +383,7 @@ impl SelectionManager {
             self.sel_mut().insert(index);
         }
         self.current = Some(index);
-        self.anchor = Some(index);
+        self.set_anchor(Some(index));
     }
 
     /// Shift クリック相当: アンカーから `index` までの範囲を選択する。
@@ -374,6 +409,8 @@ impl SelectionManager {
         for i in lo..=hi {
             self.sel_mut().insert(i);
         }
+        // `set_anchor` は使わない: この操作はアンカーを保持する（値が変わるのは未設定だった場合の
+        // 確定だけ）。ここを経由すると範囲チェック（M2）の土台が毎打鍵で失効してしまう。
         self.anchor = Some(anchor);
         self.current = Some(index);
     }
@@ -406,6 +443,7 @@ impl SelectionManager {
                 set.insert(i);
             }
         }
+        // `select_range_to` と同じ理由で `set_anchor` は使わない（アンカーを保持する操作）。
         self.anchor = Some(anchor);
         self.current = Some(index);
     }
@@ -441,14 +479,14 @@ impl SelectionManager {
         // 写しへの巻き戻しは選択もチェックも丸ごと入れ替わる（#1695）。
         self.changes.mark_full();
         self.replace_selection(snapshot.selected.iter().copied());
-        self.checked = snapshot
+        *self.checked_mut() = snapshot
             .checked
             .iter()
             .copied()
             .filter(|&i| i < count)
             .collect();
         self.current = snapshot.current.filter(|&i| i < count);
-        self.anchor = snapshot.anchor.filter(|&i| i < count);
+        self.set_anchor(snapshot.anchor.filter(|&i| i < count));
     }
 
     /// 矢印・Home・End によるフォーカス移動。
@@ -471,7 +509,7 @@ impl SelectionManager {
         self.changes.mark_opt(self.current);
         self.changes.mark(index);
         self.current = Some(index);
-        self.anchor = Some(index);
+        self.set_anchor(Some(index));
     }
 
     /// ハイライト選択とフォーカス・アンカーをすべて解除する（チェックは保持）。
@@ -481,7 +519,7 @@ impl SelectionManager {
         self.changes.mark_opt(self.current);
         self.sel_mut().clear();
         self.current = None;
-        self.anchor = None;
+        self.set_anchor(None);
     }
 
     /// `index` 単独をハイライト選択から外す（チェックは保持）。
@@ -496,7 +534,7 @@ impl SelectionManager {
             self.current = None;
         }
         if self.anchor == Some(index) {
-            self.anchor = None;
+            self.set_anchor(None);
         }
     }
 
@@ -536,9 +574,9 @@ impl SelectionManager {
         }
         self.changes.mark(index);
         if checked {
-            self.checked.insert(index);
+            self.checked_mut().insert(index);
         } else {
-            self.checked.remove(&index);
+            self.checked_mut().remove(&index);
         }
     }
 
@@ -548,8 +586,8 @@ impl SelectionManager {
             return;
         }
         self.changes.mark(index);
-        if !self.checked.remove(&index) {
-            self.checked.insert(index);
+        if !self.checked_mut().remove(&index) {
+            self.checked_mut().insert(index);
         }
     }
 
@@ -557,7 +595,102 @@ impl SelectionManager {
     pub fn clear_checks(&mut self) {
         self.changes
             .mark_all(self.checked.len(), self.checked.iter().copied());
-        self.checked.clear();
+        self.checked_mut().clear();
+    }
+
+    // ---- 範囲チェック（#1423 M1: Shift 範囲選択にチェックを連動させる土台） ----
+
+    /// `range` のうち `other` に含まれない部分区間（最大 2 つ、`lo <= hi` の閉区間）。
+    ///
+    /// [`Self::extend_checks_over_range`] が「前回範囲との差分だけ」を扱うための下請け。
+    /// アンカーは範囲操作の間ずっと固定なので、実際には `range` と `other` は必ず一方の端
+    /// （アンカー）を共有し、差分は高々どちらか一方の残り端になるが、ここでは一般の区間差分
+    /// として実装する。
+    fn subtract_range(range: (usize, usize), other: Option<(usize, usize)>) -> Vec<(usize, usize)> {
+        let (lo, hi) = range;
+        let Some((olo, ohi)) = other else {
+            return vec![(lo, hi)];
+        };
+        if ohi < lo || olo > hi {
+            // 重ならない。
+            return vec![(lo, hi)];
+        }
+        let mut parts = Vec::new();
+        if lo < olo {
+            parts.push((lo, olo - 1));
+        }
+        if hi > ohi {
+            parts.push((ohi + 1, hi));
+        }
+        parts
+    }
+
+    /// [`Self::extend_checks_over_range`] 専用のチェック書き込み。
+    ///
+    /// [`Self::checked_mut`] は経由しない（範囲チェック自身の書き込みで土台を失効させないため）。
+    /// 実際に値が変わった行だけ [`ChangeLog::mark`] へ記録する（#1695。既に望む状態の行を
+    /// 素通りさせて、無駄な再描画マークを積まないため）。
+    fn write_checked_for_range(&mut self, index: usize, checked: bool) {
+        let changed = if checked {
+            self.checked.insert(index)
+        } else {
+            self.checked.remove(&index)
+        };
+        if changed {
+            self.changes.mark(index);
+        }
+    }
+
+    /// アンカー〜フォーカスの範囲を、範囲開始時点のチェック集合（base）へ足し込む
+    /// （Shift 範囲選択にチェックを連動させる土台、#1423 M1）。
+    ///
+    /// 呼び出し前に [`select_range_to`](Self::select_range_to) 等でハイライトがアンカー〜現在行の
+    /// 範囲になっていること。アンカーかフォーカスが未確定（`None`）なら何もしない。
+    ///
+    /// 結果のチェック集合は「base ∪ (範囲内で `protected` が偽の行)」。引き返して範囲から外れた
+    /// 行は base の状態（base に居ればチェック、居なければ非チェック）へ戻る。base は最初の
+    /// 呼び出しで現在のチェック集合から取り、以後の呼び出しでは使い回す
+    /// （[`Self::checked_mut`] / [`Self::set_anchor`] を通る操作で失効する）。
+    ///
+    /// **前回範囲との差分だけを動かす**（[`Self::subtract_range`]）。10 万件の一覧で Shift+↓ を
+    /// 連打しても 1 打鍵あたり O(範囲の変化量) で済ませるため、区間全体を毎回作り直さない。
+    pub fn extend_checks_over_range(&mut self, protected: impl Fn(usize) -> bool) {
+        let (Some(anchor), Some(current)) = (self.anchor, self.current) else {
+            return;
+        };
+        let range = if anchor <= current {
+            (anchor, current)
+        } else {
+            (current, anchor)
+        };
+
+        // base を一時的に取り出す（`self.checked` を並行して書き換えるため、`&self.range_base` を
+        // 借りたままにはできない）。呼び出しの最後に必ず書き戻す。
+        let base = self
+            .range_base
+            .take()
+            .unwrap_or_else(|| self.checked.clone());
+        let prev = self.range_applied;
+
+        // 前回の範囲にあって今回無い行: base の状態へ戻す。
+        if let Some(prev) = prev {
+            for (lo, hi) in Self::subtract_range(prev, Some(range)) {
+                for i in lo..=hi {
+                    let should_check = base.contains(&i);
+                    self.write_checked_for_range(i, should_check);
+                }
+            }
+        }
+        // 今回の範囲にあって前回無い行: base ∪ (protected でない行)。
+        for (lo, hi) in Self::subtract_range(range, prev) {
+            for i in lo..=hi {
+                let should_check = base.contains(&i) || !protected(i);
+                self.write_checked_for_range(i, should_check);
+            }
+        }
+
+        self.range_base = Some(base);
+        self.range_applied = Some(range);
     }
 }
 
@@ -934,7 +1067,7 @@ mod tests {
     fn random_op(m: &mut SelectionManager, rng: &mut Rng, count: usize) -> String {
         // `count` 自身（範囲外）も混ぜて、範囲ガードで抜ける経路も踏む。
         let index = rng.below(count + 1);
-        match rng.below(11) {
+        match rng.below(12) {
             0 => {
                 m.select_single(index);
                 format!("select_single({index})")
@@ -978,6 +1111,11 @@ mod tests {
                 m.toggle_check(index);
                 format!("toggle_check({index})")
             }
+            // 範囲チェック（#1423）。0 を `..` 相当の保護行として扱う。
+            10 => {
+                m.extend_checks_over_range(|i| i == 0);
+                "extend_checks_over_range(protect 0)".into()
+            }
             _ => {
                 m.clear_checks();
                 "clear_checks()".into()
@@ -1017,6 +1155,50 @@ mod tests {
                         );
                     }
                 }
+            }
+        }
+    }
+
+    /// 範囲チェックの差分適用（#1423）は、一から計算した「土台 ∪ (範囲 − 保護行)」と常に一致する。
+    ///
+    /// 差分適用が正しいのは「アンカーを動かす経路とチェックを書く経路が必ず土台を捨てる」前提の
+    /// 上だけ。その前提を破る書き込み（例: `set_anchor` を通さずにアンカーを付け替える
+    /// `remap`）が入ると、適用済み範囲がアンカーを共有しなくなり、次の差分が無関係な行を
+    /// 付け外しする。ここでは総当たりの操作列に一覧の再マップ（アンカーのずれ）を混ぜ、
+    /// 適用のたびに一から計算した結果と比べる。あわせて「適用済み範囲の片端は常にアンカー」を見る
+    /// ——これが崩れた時点で前提が破れている。
+    #[test]
+    fn range_checks_agree_with_the_from_scratch_formula() {
+        const COUNT: usize = 12;
+        let mut m = manager(COUNT);
+        let mut rng = Rng(0x1423);
+        for step in 0..5000 {
+            let op = if rng.below(40) == 0 {
+                // 挿入/削除でアンカーごと index がずれた再マップ（チェックとフォーカスは据え置き）。
+                let shifted = m.anchor.map(|a| (a + 1) % COUNT);
+                let (selected, checked, current) =
+                    (m.selected_indices(), m.checked_indices(), m.current());
+                m.remap(COUNT, selected, checked, current, shifted);
+                format!("remap(anchor -> {shifted:?})")
+            } else {
+                random_op(&mut m, &mut rng, COUNT)
+            };
+            if let Some((lo, hi)) = m.range_applied {
+                assert!(
+                    m.anchor == Some(lo) || m.anchor == Some(hi),
+                    "step {step} {op}: 適用済み範囲 ({lo}, {hi}) がアンカー {:?} を共有しない",
+                    m.anchor
+                );
+            }
+            if op.starts_with("extend_checks_over_range")
+                && let (Some(base), Some((lo, hi))) = (&m.range_base, m.range_applied)
+            {
+                let expected: BTreeSet<usize> = base
+                    .iter()
+                    .copied()
+                    .chain((lo..=hi).filter(|&i| i != 0))
+                    .collect();
+                assert_eq!(m.checked, expected, "step {step} {op}");
             }
         }
     }
@@ -1134,5 +1316,136 @@ mod tests {
         m.select_single(99);
         m.toggle_check(99);
         assert_eq!(m.take_changes(), ItemChanges::None);
+    }
+
+    // ─── 範囲チェック（#1423 M1: Shift 範囲選択にチェックを連動させる土台） ───────────
+
+    #[test]
+    fn range_checks_add_the_span_to_the_base() {
+        let mut m = manager(10);
+        m.set_checked(8, true);
+        m.select_single(2); // アンカー = フォーカス = 2
+        m.select_range_to(4); // ハイライトは 2..=4
+        m.extend_checks_over_range(|_| false);
+        assert_eq!(m.checked_indices(), vec![2, 3, 4, 8]);
+    }
+
+    #[test]
+    fn retracting_a_range_restores_the_base_state() {
+        // base が 4 を含む場合: 縮めても 4 はチェックのまま残る。
+        let mut m = manager(10);
+        m.set_checked(4, true);
+        m.select_single(2);
+        m.select_range_to(4);
+        m.extend_checks_over_range(|_| false);
+        assert_eq!(m.checked_indices(), vec![2, 3, 4]);
+        m.select_range_to(3);
+        m.extend_checks_over_range(|_| false);
+        assert_eq!(
+            m.checked_indices(),
+            vec![2, 3, 4],
+            "base に居た 4 はチェックのまま戻る"
+        );
+
+        // base が 4 を含まない場合: 縮めると 4 のチェックは外れる。
+        let mut m2 = manager(10);
+        m2.select_single(2);
+        m2.select_range_to(4);
+        m2.extend_checks_over_range(|_| false);
+        assert_eq!(m2.checked_indices(), vec![2, 3, 4]);
+        m2.select_range_to(3);
+        m2.extend_checks_over_range(|_| false);
+        assert_eq!(
+            m2.checked_indices(),
+            vec![2, 3],
+            "base に居なかった 4 はチェックが外れる"
+        );
+    }
+
+    #[test]
+    fn a_range_crossing_the_anchor_flips_cleanly() {
+        let mut m = manager(10);
+        m.select_single(5); // アンカー = 5
+        m.select_range_to(7);
+        m.extend_checks_over_range(|_| false);
+        assert_eq!(m.checked_indices(), vec![5, 6, 7]);
+
+        m.select_range_to(3); // アンカーを跨いで反対側へ
+        m.extend_checks_over_range(|_| false);
+        assert_eq!(
+            m.checked_indices(),
+            vec![3, 4, 5],
+            "旧範囲の 6,7 は base(空) へ戻り、新範囲の 3,4 が加わる"
+        );
+    }
+
+    #[test]
+    fn protected_rows_are_never_checked_by_a_range() {
+        let mut m = manager(10);
+        m.select_single(2);
+        m.select_range_to(0); // ハイライトは 0..=2
+        m.extend_checks_over_range(|i| i == 0);
+        assert!(!m.is_checked(0), "protected な行はチェックされない");
+        assert!(m.is_checked(1));
+        assert!(m.is_checked(2));
+    }
+
+    #[test]
+    fn a_check_written_elsewhere_resets_the_base() {
+        let mut m = manager(10);
+        m.select_single(2);
+        m.select_range_to(4);
+        // 3 は protected → base(空) ∪ {2,4}（3 は除かれる）。
+        m.extend_checks_over_range(|i| i == 3);
+        assert_eq!(m.checked_indices(), vec![2, 4]);
+
+        // 範囲操作以外の経路（Space 等）で 3 を直接チェックする。
+        m.set_checked(3, true);
+        assert_eq!(m.checked_indices(), vec![2, 3, 4]);
+
+        // 同じアンカーのまま範囲を広げる。base を取り直していれば、直書きした 3 は新しい
+        // base に焼き込まれているので、protected でも消えない。
+        m.select_range_to(6);
+        m.extend_checks_over_range(|i| i == 3);
+        assert!(
+            m.is_checked(3),
+            "set_checked が base を失効させていなければ、古い base(空) が使われ \
+             3 が protected として消える"
+        );
+    }
+
+    #[test]
+    fn moving_the_anchor_resets_the_base() {
+        let mut m = manager(10);
+        m.select_single(2);
+        m.select_range_to(4);
+        m.extend_checks_over_range(|_| false);
+        assert_eq!(m.checked_indices(), vec![2, 3, 4]);
+
+        m.select_single(6); // アンカー移動 → base を取り直す
+        m.select_range_to(7);
+        m.extend_checks_over_range(|_| false);
+        assert_eq!(
+            m.checked_indices(),
+            vec![2, 3, 4, 6, 7],
+            "前回範囲のチェックは新しい base に取り込まれて残る"
+        );
+    }
+
+    #[test]
+    fn range_extension_records_only_rows_whose_check_changed() {
+        let mut m = manager(100);
+        m.select_single(10);
+        m.select_range_to(12);
+        m.extend_checks_over_range(|_| false); // 10..=12 をチェック
+
+        m.track_changes();
+        m.select_range_to(13); // ハイライトを 1 行だけ伸ばす
+        m.extend_checks_over_range(|_| false); // チェックも 13 だけ新規に加わる
+        assert_eq!(
+            m.take_changes(),
+            ItemChanges::Items(vec![10, 11, 12, 13]),
+            "select_range_to の置き換えマーク＋新規チェック行だけが記録され、遠い行は含まれない"
+        );
     }
 }

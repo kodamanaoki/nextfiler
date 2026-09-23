@@ -241,7 +241,12 @@ pub(super) fn handle_keydown(hwnd: HWND, state: &mut ViewState, vk: u16) {
         } else {
             1
         };
-        ItemListController::on_nav(&mut state.selection, nav, shift, page, columns)
+        match state.model.as_deref() {
+            Some(model) => {
+                ItemListController::on_nav(&mut state.selection, model, nav, shift, page, columns)
+            }
+            None => return,
+        }
     } else {
         return;
     };
@@ -265,7 +270,12 @@ fn grid_group_nav(hwnd: HWND, state: &mut ViewState, nav: NavKey, shift: bool, p
     let last = count - 1;
     // フォーカス未確定（empty クリック後など）は既存の規約どおり先頭/末尾へ向かわせる。
     let Some(index) = state.selection.current() else {
-        let outcome = ItemListController::on_nav(&mut state.selection, nav, shift, page, 1);
+        let outcome = match state.model.as_deref() {
+            Some(model) => {
+                ItemListController::on_nav(&mut state.selection, model, nav, shift, page, 1)
+            }
+            None => return,
+        };
         apply_outcome(hwnd, state, outcome);
         return;
     };
@@ -303,7 +313,12 @@ fn grid_group_nav(hwnd: HWND, state: &mut ViewState, nav: NavKey, shift: bool, p
     };
     match target {
         Some(GridSpot::Item(target)) => {
-            let outcome = ItemListController::on_move_to(&mut state.selection, target, shift);
+            let outcome = match state.model.as_deref() {
+                Some(model) => {
+                    ItemListController::on_move_to(&mut state.selection, model, target, shift)
+                }
+                None => return,
+            };
             apply_outcome(hwnd, state, outcome);
         }
         Some(GridSpot::Header(g)) => group_focus::move_to_header(hwnd, state, g),
@@ -327,12 +342,26 @@ fn handle_tree_keydown(hwnd: HWND, state: &mut ViewState, vk: u16) {
         tree_expand_or_child(hwnd, state);
     } else if vk == VK_HOME.0 {
         // ツリーでは Home は先頭ノードへ（List の全チェックトグルとは異なる）。
-        let outcome =
-            ItemListController::on_nav(&mut state.selection, NavKey::Home, false, page, 1);
+        let outcome = match state.model.as_deref() {
+            Some(model) => ItemListController::on_nav(
+                &mut state.selection,
+                model,
+                NavKey::Home,
+                false,
+                page,
+                1,
+            ),
+            None => return,
+        };
         apply_outcome(hwnd, state, outcome);
     } else if let Some(nav) = nav_from_vk(vk, false) {
         // ツリーは単独選択・単一列のため Shift 拡張・列数刻みは使わない。
-        let outcome = ItemListController::on_nav(&mut state.selection, nav, false, page, 1);
+        let outcome = match state.model.as_deref() {
+            Some(model) => {
+                ItemListController::on_nav(&mut state.selection, model, nav, false, page, 1)
+            }
+            None => return,
+        };
         apply_outcome(hwnd, state, outcome);
     }
 }
