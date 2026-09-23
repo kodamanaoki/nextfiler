@@ -202,7 +202,8 @@ const PROGRESS_EVERY: usize = 64;
 /// （展開後の項目はファイルばかりなので、転送側は降りなかったリンクの存在を知らない）。
 ///
 /// 置き場所（[`UnfinishedItem::rel_dir`]）には**その枝の畳み済み接頭辞**を入れる
-/// （[`folded_prefix`]）。集中複写は宛先の下にサブフォルダーを切らないので、一覧から再試行
+/// （[`folded_prefix`]。起点自身が列挙できなかった行だけは空——[`failed_listing_prefix`]）。
+/// 集中複写は宛先の下にサブフォルダーを切らないので、一覧から再試行
 /// した項目の着地点は宛先の直下だが、**名前の頭に付く接頭辞は残さないと失われる**
 /// ——`img/a/broken` を再試行して `broken_x.png` になると、別フォルダーの同名ファイルとの
 /// 衝突をこの機能が防げない。読み替えは `transfer_report_controller::retry_sources` が
@@ -400,16 +401,11 @@ pub(super) fn expand_descended(
                 Err(e) if matches!(e, AppError::OperationCancelled) => return Err(e),
                 Err(e) => {
                     log::warn!("降下集約の列挙に失敗したため配下を諦める {dir:?}: {e}");
-                    // 置き場所は**この枝の畳み済み接頭辞**（下のコメント）。自分の名前は
-                    // `sub_dirs` の末尾なので、そこを落とした列が接頭辞になる。
                     unfinished.push(UnfinishedItem {
                         src: dir,
                         name: dir_name,
                         top_src: item.path.clone(),
-                        rel_dir: folded_prefix(
-                            &base,
-                            &sub_dirs[..sub_dirs.len().saturating_sub(1)],
-                        ),
+                        rel_dir: failed_listing_prefix(&base, &sub_dirs),
                         kind: UnfinishedKind::Failed {
                             detail: FailureDetail::of(&e),
                         },
@@ -701,17 +697,7 @@ fn expand_masked(
                     src: dir,
                     name: dir_name,
                     top_src: item.path.clone(),
-                    // `sub_dirs` が空＝起点自身の列挙が失敗した場合は `get_item` 失敗分岐
-                    // （本関数呼び出し元）と同じく空にする——再試行（`retry_sources` の既定
-                    // 分岐）は `owner.rel_dir + item.rel_dir` にマスクを付けて再投入し、
-                    // 再展開する `expand_masked` が改めて `[base]` を積むため、ここで
-                    // `[base]` を持たせると宛先階層が二重になる（起点の再試行はサブフォルダー
-                    // を切らない集中複写と同じ形になる想定）。
-                    rel_dir: if sub_dirs.is_empty() {
-                        Vec::new()
-                    } else {
-                        folded_prefix(&base, &sub_dirs[..sub_dirs.len() - 1])
-                    },
+                    rel_dir: failed_listing_prefix(&base, &sub_dirs),
                     kind: UnfinishedKind::Failed {
                         detail: FailureDetail::of(&e),
                     },
@@ -867,6 +853,21 @@ fn folded_prefix(base: &str, sub_dirs: &[String]) -> Vec<String> {
     prefix.push(base.to_string());
     prefix.extend(sub_dirs.iter().cloned());
     prefix
+}
+
+/// 列挙に失敗したフォルダーの行が持つ [`UnfinishedItem::rel_dir`]（集中複写 #1984 と保持
+/// フィルター #2229 の展開で共通）。
+///
+/// サブフォルダーなら**自分の名前（`sub_dirs` の末尾）を落とした** [`folded_prefix`]。
+/// **起点自身（`sub_dirs` が空）なら空にする**（#2233）——`get_item` が失敗した起点の行と
+/// 同じ形。再試行はこの行を再び展開させ、展開が改めて `base` を頭に積むので、ここで
+/// `[base]` を持たせると二重になる。集中複写では `descended_retry` が `[img]` と自分の名前
+/// `img` を畳んで `img_img_x.png` を作り、保持フィルターでは宛先に `img/img/` を切る。
+fn failed_listing_prefix(base: &str, sub_dirs: &[String]) -> Vec<String> {
+    match sub_dirs.split_last() {
+        Some((_own_name, parents)) => folded_prefix(base, parents),
+        None => Vec::new(),
+    }
 }
 
 /// 1 ディレクトリを列挙する。**中断トークンを FS まで渡す**（PR#2027 レビュー P2）。

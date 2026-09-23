@@ -555,6 +555,47 @@ fn a_skipped_row_carries_the_folded_prefix_of_its_branch() {
     );
 }
 
+/// マークしたフォルダー**自身**の列挙が失敗したら、一覧の行は接頭辞を持たない（#2233）。
+///
+/// 再試行（`transfer_report_controller::descended_retry`）は `rel_dir` が空の行を「起点
+/// そのもの」として読み、器の宛先名を投入時のもの（`owner.dest_name`）から採る。ここで
+/// `[img]` を持たせると `img` + 自分の名前 `img` を畳んだ `img_img` が器の宛先名になり、
+/// 再展開したファイルが `img_img_x.png` で置かれる。一覧が所在を載せていた起点
+/// （`proj_img`）でも同じく `proj_img_img` になる。`get_item` 失敗の行と同じ形にそろえる。
+///
+/// 落ちる条件: 起点自身の列挙失敗でも `rel_dir` に `[base]` を積んでしまう。
+#[test]
+fn flatten_root_listing_failure_is_recorded_without_a_prefix() {
+    for joined in ["", "proj"] {
+        let fs = Arc::new(MockFileSystem::new(vec![]));
+        let fs_dyn: Arc<dyn FileSystem> = fs.clone();
+        fs.mark_as_dir(PathBuf::from("C:\\proj\\img"));
+        // 列挙だけを失敗させる（`get_item` は `mark_as_dir` で成功する）。
+        fs.set_error(PathBuf::from("C:\\proj\\img"), "boom".to_string());
+
+        let (res, unfinished) = run_job_unfinished(copy_job(
+            vec![marked_dir("C:\\proj\\img", joined, &fs_dyn)],
+            &fs_dyn,
+        ));
+        res.expect("他に運ぶものが無くてもジョブは成功するべき");
+
+        let item = unfinished
+            .first()
+            .expect("一覧が空（列挙失敗が消えている）");
+        assert_eq!(item.src, PathBuf::from("C:\\proj\\img"));
+        assert!(
+            matches!(item.kind, UnfinishedKind::Failed { .. }),
+            "列挙できなかった起点は「運ぶつもりで運べなかった」: {:?}",
+            item.kind
+        );
+        assert_eq!(
+            item.rel_dir,
+            Vec::<String>::new(),
+            "起点自身の列挙失敗は接頭辞を持たない（所在 {joined:?}）"
+        );
+    }
+}
+
 /// 列挙には**中断トークンを FS まで渡す**（PR#2027 レビュー P2）。
 ///
 /// `collect_directory` は `list_directory(.., None)` を呼ぶので、トークンは 1 ディレクトリの
