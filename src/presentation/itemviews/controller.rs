@@ -102,7 +102,33 @@ fn check_all_highlighted(sel: &mut SelectionManager, model: &dyn ItemModel) {
     }
 }
 
+/// 支援技術からの選択要求 `req` を `index` へ適用した結果が、単独選択（0 件か 1 件）に収まるか。
+///
+/// ツリーは選択が常に 1 つという契約を公開している（MSAA のコンテナ状態に `MULTISELECTABLE` を
+/// 立てず、UIA ルートの `CanSelectMultiple` も偽）。MSAA `accSelect` と UIA `SelectionItemPattern`
+/// の両方がこの述語で要求を受けるか決める（#2238）。入口ごとに書くと、片方だけ契約から外れる
+/// （UIA の `AddToSelection` だけが断り、MSAA の `ADDSELECTION` は 2 件選択を作れていた）。
+///
+/// 範囲はアンカー〜`index`（アンカーが無ければ `index` だけ）で、
+/// [`SelectionManager::select_range_to`] / [`SelectionManager::extend_range_to`] と同じ意味で読む。
+pub fn accessible_select_keeps_single(
+    sel: &SelectionManager,
+    index: usize,
+    req: AccessibleSelect,
+) -> bool {
+    let others_selected = sel.selected_iter().any(|i| i != index);
+    let range_is_self = sel.anchor().is_none_or(|a| a == index);
+    match req {
+        AccessibleSelect::Take | AccessibleSelect::Remove | AccessibleSelect::ExtendRemove => true,
+        AccessibleSelect::Add => !others_selected,
+        AccessibleSelect::Extend => range_is_self,
+        AccessibleSelect::ExtendAdd => range_is_self && !others_selected,
+    }
+}
+
 /// 支援技術（MSAA `accSelect` / UIA `SelectionItemPattern`）からの選択要求。
+///
+/// 単独選択のビュー（ツリー）では、適用前に [`accessible_select_keeps_single`] で断る（#2238）。
 ///
 /// MSAA の `SELFLAG_*` は `TAKESELECTION` を除き組み合わせ可能だが、実際に使われる組は
 /// 以下の6通りに限られる（`item_list_view::accessible` / `item_list_view::uia` で配線）。
@@ -953,6 +979,103 @@ mod tests {
             false,
         );
         assert!(sel.checked_indices().is_empty());
+    }
+
+    const ALL_ACCESSIBLE_SELECTS: [AccessibleSelect; 6] = [
+        AccessibleSelect::Take,
+        AccessibleSelect::Extend,
+        AccessibleSelect::ExtendAdd,
+        AccessibleSelect::ExtendRemove,
+        AccessibleSelect::Add,
+        AccessibleSelect::Remove,
+    ];
+
+    #[test]
+    fn accessible_keeps_single_allows_requests_that_end_single() {
+        // 何も選ばれていない（アンカーも無い）状態からは、どの要求も 1 件以下に収まる。
+        let (sel, _) = setup(10);
+        for req in ALL_ACCESSIBLE_SELECTS {
+            assert!(accessible_select_keeps_single(&sel, 4, req), "{req:?}");
+        }
+        // 自分だけが選ばれている（アンカーも自分）なら、加える・広げるも単独のまま。
+        let (mut sel, _) = setup(10);
+        sel.select_single(4);
+        for req in ALL_ACCESSIBLE_SELECTS {
+            assert!(accessible_select_keeps_single(&sel, 4, req), "{req:?}");
+        }
+        // 他のノードが選ばれていても、置き換え・外す要求は受ける。
+        for req in [
+            AccessibleSelect::Take,
+            AccessibleSelect::Remove,
+            AccessibleSelect::ExtendRemove,
+        ] {
+            assert!(accessible_select_keeps_single(&sel, 7, req), "{req:?}");
+        }
+    }
+
+    #[test]
+    fn accessible_keeps_single_rejects_requests_that_grow_the_selection() {
+        let (mut sel, _) = setup(10);
+        sel.select_single(2);
+        for req in [
+            AccessibleSelect::Add,
+            AccessibleSelect::Extend,
+            AccessibleSelect::ExtendAdd,
+        ] {
+            assert!(!accessible_select_keeps_single(&sel, 5, req), "{req:?}");
+        }
+        // フォーカスだけを動かす（`SELFLAG_TAKEFOCUS` 単独）とアンカーも移り、選択(2)と離れる。
+        // 範囲はアンカー起点で読むので、アンカーへの置換範囲は単独・アンカー以外へは 2 件以上。
+        sel.set_focus(5);
+        assert_eq!(sel.selected_indices(), vec![2]);
+        assert!(accessible_select_keeps_single(&sel, 5, AccessibleSelect::Extend));
+        assert!(!accessible_select_keeps_single(&sel, 7, AccessibleSelect::Extend));
+        // 選ばれている 2 が残るので、アンカー上でも加える要求は断る。
+        assert!(!accessible_select_keeps_single(&sel, 5, AccessibleSelect::ExtendAdd));
+        assert!(!accessible_select_keeps_single(&sel, 5, AccessibleSelect::Add));
+    }
+
+    /// 述語は「実際に適用した結果が 1 件以下か」と一致する（#2238）。ツリーで到達しうる状態
+    /// （空・単独選択・選択を外した後・フォーカスだけ動かした後）と全要求・全行で突き合わせる。
+    #[test]
+    fn accessible_keeps_single_matches_the_applied_result() {
+        const N: usize = 4;
+        let mut starts: Vec<(String, SelectionManager)> = Vec::new();
+        starts.push(("fresh".into(), setup(N).0));
+        for s in 0..N {
+            let (mut sel, _) = setup(N);
+            sel.select_single(s);
+            starts.push((format!("single({s})"), sel));
+            let (mut sel, _) = setup(N);
+            sel.select_single(s);
+            sel.deselect(s);
+            starts.push((format!("deselected({s})"), sel));
+            for f in 0..N {
+                let (mut sel, _) = setup(N);
+                sel.select_single(s);
+                sel.set_focus(f);
+                starts.push((format!("single({s})+focus({f})"), sel));
+            }
+        }
+        let m = TestModel { count: N };
+        for (label, start) in &starts {
+            for req in ALL_ACCESSIBLE_SELECTS {
+                for index in 0..N {
+                    let expected = accessible_select_keeps_single(start, index, req);
+                    // SelectionManager は Clone できないので、同じ手順を snapshot から戻して適用する。
+                    let mut sel = SelectionManager::new();
+                    sel.set_count(N);
+                    sel.restore(&start.snapshot());
+                    ItemListController::on_accessible_select(&mut sel, &m, index, req, false);
+                    assert_eq!(
+                        expected,
+                        sel.selected_count() <= 1,
+                        "{label} / {req:?} → {index}: 適用後 {:?}",
+                        sel.selected_indices()
+                    );
+                }
+            }
+        }
     }
 
     #[test]
