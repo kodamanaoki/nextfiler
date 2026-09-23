@@ -19,6 +19,7 @@
 //! 「このジャンクションの中身は何バイトか」と尋ねられて 0 と答えるのは答えになっていない。
 //! 起点の中で出会う reparse point は上の規則どおり飛ばすので、循環には入らない。
 
+use crate::application::item_condition::ItemCondition;
 use crate::domain::error::AppError;
 use crate::domain::file_system::{FileSystem, FileType, VecSink};
 use crate::domain::virtual_path::VirtualPath;
@@ -93,6 +94,11 @@ pub struct FolderSizeEntry {
 ///   走査を続ける（読めた分の合計は返す価値がある）。
 /// - `progress` にはフォルダーを 1 つ読み終えるたびに、その時点の累計を渡す。呼び出し側が
 ///   間引く前提で、ここでは間引かない。
+/// - `mask` は保持フィルター（#1347・#2229）の照合語。`Some` でトークンが残っていれば、
+///   **ファイルだけ**一致したものに絞って `files` / `bytes` へ足す。フォルダーは絞らず必ず
+///   辿る（`dirs` の数え方は変えない）——「配下の一致しないファイルまで含めた総量」ではなく
+///   「マスクに合う分だけ」を答えるための絞り込みであって、木の形そのものを刈るわけではない。
+///   `mask` が `None`、または `ItemCondition::is_empty()` なら絞らない。
 ///
 /// 再帰ではなく明示スタックで持つのは、深い階層でネイティブスタックを溢れさせないため
 /// （アーカイブやクラウドのパスは Windows のパス長制限に縛られない）。
@@ -101,7 +107,12 @@ pub fn measure_tree(
     root: &VirtualPath,
     cancel: Option<&AtomicBool>,
     progress: &dyn Fn(FolderSizeTotals),
+    mask: Option<&ItemCondition>,
 ) -> Result<FolderSizeTotals, AppError> {
+    // 1 回だけ組んで走査全体で使い回す（項目ごとに組むと小文字化やタイムゾーン解決が
+    // 項目数ぶん繰り返される。`ItemCondition::matcher` のドキュメントと同じ理由）。
+    let matcher = mask.filter(|c| !c.is_empty()).map(ItemCondition::matcher);
+
     let mut totals = FolderSizeTotals::default();
     let mut pending = vec![root.clone()];
     // 起点だけは扱いが違う（列挙失敗が `Err`）。最初に取り出す 1 つがそれ。
@@ -137,6 +148,14 @@ pub fn measure_tree(
                 // 子の導出はダブルクリック・ナビゲートと同一（`ApplyViewPropsJob` と同じ単一ソース）。
                 pending.push(dir.child_for_listing_item(&item.path.to_string_lossy(), &item.name));
             } else {
+                if let Some(matcher) = &matcher {
+                    let name_lower = item.name.to_lowercase();
+                    if !matcher.matches(&item, &name_lower) {
+                        // 一致しないファイルは黙って飛ばす（読めなかったわけではないので
+                        // `unreadable` には数えない）。
+                        continue;
+                    }
+                }
                 totals.files += 1;
                 totals.bytes = totals.bytes.saturating_add(item.size);
             }
@@ -151,11 +170,16 @@ pub fn measure_tree(
 ///
 /// ファイルを混ぜて選べるのは「選択したものの合計は何バイトか」に答えるため。ファイル側で
 /// 改めて `get_item` を叩かないのは、一覧の値で足りるうえ、クラウドでは 1 件 1 往復になるため。
+///
+/// `mask` はフォルダー対象の配下だけに効く。**トップレベルの対象がファイルなら、`mask` に
+/// 関わらず必ず数える**——利用者が選択で明示的に指した 1 件を、保持フィルターの照合語だけで
+/// 黙って除くのは筋が通らない。
 pub fn measure_target(
     fs: &dyn FileSystem,
     target: &FolderSizeTarget,
     cancel: Option<&AtomicBool>,
     progress: &dyn Fn(FolderSizeTotals),
+    mask: Option<&ItemCondition>,
 ) -> Result<FolderSizeTotals, AppError> {
     if !target.is_dir {
         return Ok(FolderSizeTotals {
@@ -164,7 +188,7 @@ pub fn measure_target(
             ..Default::default()
         });
     }
-    measure_tree(fs, &target.path, cancel, progress)
+    measure_tree(fs, &target.path, cancel, progress, mask)
 }
 
 #[cfg(test)]
@@ -209,7 +233,7 @@ mod tests {
     }
 
     fn measure(fs: &MockFileSystem, root: &str) -> Result<FolderSizeTotals, AppError> {
-        measure_tree(fs, &vpath(root), None, &|_| {})
+        measure_tree(fs, &vpath(root), None, &|_| {}, None)
     }
 
     /// 配下を再帰的に足し合わせること。深さ 2 まで降り、途中のフォルダー自身は 0 のまま
@@ -345,7 +369,7 @@ mod tests {
             size: 0,
             is_dir: true,
         };
-        let totals = measure_target(&fs, &target, None, &|_| {}).unwrap();
+        let totals = measure_target(&fs, &target, None, &|_| {}, None).unwrap();
         assert_eq!(totals.bytes, 42);
     }
 
@@ -360,7 +384,7 @@ mod tests {
             is_dir: false,
         };
 
-        let totals = measure_target(&fs, &target, None, &|_| {}).unwrap();
+        let totals = measure_target(&fs, &target, None, &|_| {}, None).unwrap();
         assert_eq!(totals.bytes, 123);
         assert_eq!(totals.files, 1);
         assert!(
@@ -380,7 +404,7 @@ mod tests {
         );
         let cancel = AtomicBool::new(true);
 
-        let err = measure_tree(&fs, &vpath(r"C:\root"), Some(&cancel), &|_| {}).unwrap_err();
+        let err = measure_tree(&fs, &vpath(r"C:\root"), Some(&cancel), &|_| {}, None).unwrap_err();
         assert!(matches!(err, AppError::OperationCancelled));
         assert!(fs.get_calls().is_empty(), "キャンセル時は列挙しない");
     }
@@ -400,9 +424,15 @@ mod tests {
         );
         let cancel = AtomicBool::new(false);
 
-        let err = measure_tree(&fs, &vpath(r"C:\root"), Some(&cancel), &|_| {
-            cancel.store(true, Ordering::Relaxed);
-        })
+        let err = measure_tree(
+            &fs,
+            &vpath(r"C:\root"),
+            Some(&cancel),
+            &|_| {
+                cancel.store(true, Ordering::Relaxed);
+            },
+            None,
+        )
         .unwrap_err();
 
         assert!(matches!(err, AppError::OperationCancelled));
@@ -429,9 +459,13 @@ mod tests {
         );
 
         let seen = Mutex::new(Vec::new());
-        let totals = measure_tree(&fs, &vpath(r"C:\root"), None, &|t| {
-            seen.lock().unwrap().push(t.bytes)
-        })
+        let totals = measure_tree(
+            &fs,
+            &vpath(r"C:\root"),
+            None,
+            &|t| seen.lock().unwrap().push(t.bytes),
+            None,
+        )
         .unwrap();
 
         let seen = seen.into_inner().unwrap();
@@ -461,5 +495,66 @@ mod tests {
         assert_eq!(sum.dirs, 1);
         assert_eq!(sum.unreadable, 1);
         assert!(sum.is_partial(), "1 つでも不完全なら総計も不完全");
+    }
+
+    // ─── 保持フィルターのマスク（#1347・#2229） ─────────────────────────────────
+
+    /// マスクに一致するファイルだけを足す。フォルダーは絞らず必ず辿る（`dirs` の数え方は
+    /// マスク無しと変わらない）。
+    #[test]
+    fn masked_measure_counts_matching_files_only() {
+        let fs = MockFileSystem::new(vec![]);
+        fs.set_directory_listing(
+            PathBuf::from(r"C:\root"),
+            vec![
+                file("x.jpg", r"C:\root", 10),
+                file("y.txt", r"C:\root", 20),
+                dir("sub", r"C:\root"),
+            ],
+        );
+        fs.set_directory_listing(
+            PathBuf::from(r"C:\root\sub"),
+            vec![file("z.jpg", r"C:\root\sub", 5)],
+        );
+
+        let parsed = ItemCondition::parse("*.jpg");
+        let totals = measure_tree(
+            &fs,
+            &vpath(r"C:\root"),
+            None,
+            &|_| {},
+            Some(&parsed.condition),
+        )
+        .unwrap();
+
+        assert_eq!(totals.bytes, 15, "*.jpg に一致するファイルだけを足すべき");
+        assert_eq!(totals.files, 2);
+        assert_eq!(totals.dirs, 1, "マスクがあってもフォルダーは必ず辿る");
+
+        // 対照: マスクを外すと `y.txt` の分も足されて 35 になる。
+        let unmasked = measure_tree(&fs, &vpath(r"C:\root"), None, &|_| {}, None).unwrap();
+        assert_eq!(unmasked.bytes, 35);
+    }
+
+    /// トップレベルの対象がファイルなら、マスクに関わらず必ず数える（利用者が明示的に
+    /// 選んだ 1 件を、保持フィルターの照合語だけで黙って除くのは筋が通らない）。
+    #[test]
+    fn masked_measure_still_counts_a_selected_file() {
+        let fs = MockFileSystem::new(vec![]);
+        let target = FolderSizeTarget {
+            path: vpath(r"C:\root\a.txt"),
+            name: "a.txt".to_string(),
+            size: 123,
+            is_dir: false,
+        };
+        let parsed = ItemCondition::parse("*.jpg");
+
+        let totals = measure_target(&fs, &target, None, &|_| {}, Some(&parsed.condition)).unwrap();
+
+        assert_eq!(
+            totals.bytes, 123,
+            "名前が一致しなくても、選んだファイルそのものは従来どおり数えるべき"
+        );
+        assert_eq!(totals.files, 1);
     }
 }

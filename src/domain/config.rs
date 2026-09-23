@@ -601,6 +601,15 @@ impl AppConfig {
             .unwrap_or(false)
     }
 
+    /// 保持フィルター（#1347）の照合語を、フォルダーを選んだコピー/移動とフォルダーサイズの
+    /// 配下計算にも効かせるか（#2229）。**未設定は無効**。
+    pub fn held_filter_scopes_operations(&self) -> bool {
+        self.filter
+            .as_ref()
+            .and_then(|c| c.held_scopes_operations)
+            .unwrap_or(false)
+    }
+
     /// 全フォルダー共通の常時非表示パターン（#1457）。1 要素 1 パターンで、`None`/未設定は
     /// 空スライス（＝無効）へ畳む。照合器への組み立ては
     /// [`GlobalHideState`](crate::presentation::windows::window_state::GlobalHideState) が担う。
@@ -2420,6 +2429,15 @@ pub struct FilterConfig {
     /// 大小文字は無視する。`None`/空は無効（既定オフ＝DOpus の global filters と同じ既定）。
     #[serde(default)]
     pub hide_patterns: Option<Vec<String>>,
+
+    /// 保持フィルター（#1347）の照合語を、フォルダーを選んだコピー/移動とフォルダーサイズの
+    /// 配下計算にも効かせるか（#2229）。`None`/未設定は**無効**。
+    ///
+    /// **既定はオフ**。on にすると、保持フィルターが張られたまま行うコピー/移動は
+    /// フォルダーの配下から照合語に一致しないファイルを黙って除外する——気付かないうちに
+    /// 一部だけが運ばれると、利用者はそれをデータ欠落と誤認しうるため、オプトインにしてある。
+    #[serde(default)]
+    pub held_scopes_operations: Option<bool>,
 }
 
 /// マウス・カーソルによる移動の既定動作（#1506）。`[navigation]` セクション。
@@ -4841,6 +4859,7 @@ auto_fit = true
             filter: Some(FilterConfig {
                 clear_on_go_up: Some(true),
                 hide_patterns: None,
+                held_scopes_operations: None,
             }),
             ..Default::default()
         };
@@ -4859,6 +4878,7 @@ auto_fit = true
             filter: Some(FilterConfig {
                 clear_on_go_up: None,
                 hide_patterns: Some(vec!["desktop.ini".to_string(), "*.tmp".to_string()]),
+                held_scopes_operations: None,
             }),
             ..Default::default()
         };

@@ -24,6 +24,7 @@ toast-pinned-removed = ピン留めを解除しました
 toast-pinned-removed-count = { $count } 件のピン留めを解除しました
 toast-no-registered-folders = 登録フォルダーがありません
 toast-readonly-location = この場所は読み取り専用です
+toast-transfer-masked-into-self = マスクを適用したフォルダーは、そのフォルダー自身やその中へは転送できません
 toast-rename-pinned = ピン留めは改名できません
 toast-rename-scattered = 別の接続先の項目は一緒に改名できません
 toast-move-into-new-folder-failed = 選択項目を移動できませんでした
@@ -211,6 +212,10 @@ menu-filter-preset = プリセットで絞り込み(&Q)...
 # 即時フィルターの照合語を保持へ移す／解除する（#1347）。保持中はフォルダーを移っても同じ
 # 照合語が再構築のたびに再適用される。
 menu-toggle-held-filter = フィルターを保持(&K)
+# 保持フィルターの照合語を、フォルダーを選んだコピー/移動とフォルダーサイズの配下計算にも
+# 効かせるかを切り替える（#2229）。既定オフ。アクセラレーターは表示メニュー内で唯一
+# 未使用の &F（&O は menu-view-toolbar が既に使用）。
+menu-toggle-held-filter-scope = 保持フィルターを操作にも適用(&F)
 # 列ヘッダー右クリックの列幅オートフィット（#1499）
 menu-view-col-autofit = この列の幅を内容に合わせる(&F)
 menu-view-col-autofit-all = すべての列の幅を内容に合わせる(&A)
@@ -266,6 +271,8 @@ status-auto-update-paused = 自動更新 停止中
 status-items-filtered = {$visible} / {$total} 項目
 # 即時フィルターを保持中だけ出す（#1347）。フォルダーを移っても同じ照合語が効いていることを示す。
 status-held-filter = 保持: {$query}
+# 保持フィルターが操作にも効いている設定（#2229）のときだけ出す（`status-held-filter` の代わり）。
+status-held-filter-scoped = 保持: {$query}（操作にも適用）
 status-selection = {$count} 個選択 ({$size})
 status-selection-simple = {$count} 個選択
 # フォルダーサイズ計算（#39）。「選択の合計」ではなく「直前に計算した結果」なので、選択が
@@ -273,6 +280,10 @@ status-selection-simple = {$count} 個選択
 status-folder-size = フォルダーサイズ {$size}
 status-folder-size-partial = フォルダーサイズ {$size}（一部読み取れず）
 status-folder-size-computing = フォルダーサイズ 計算中... {$size}
+# 保持フィルター（#1347）のマスク付きで測ったとき（#2229）。配下は照合語に一致したファイルだけの合計。
+status-folder-size-masked = フォルダーサイズ {$size}（マスク {$mask}）
+status-folder-size-masked-partial = フォルダーサイズ {$size}（マスク {$mask}・一部読み取れず）
+status-folder-size-masked-computing = フォルダーサイズ 計算中... {$size}（マスク {$mask}）
 # ステータスバーとドライブバー（ドロップダウン項目 / ツールチップ）で共有（#680, #881）。
 status-disk = 空き {$free} / 全体 {$total}
 # ドライブバーのツールチップ（#881）。$capacity は整形済みの status-disk 文字列。
@@ -320,6 +331,9 @@ confirm-transfer-copy-one = 「{ $name }」を「{ $dest }」へコピーしま�
 confirm-transfer-move-one = 「{ $name }」を「{ $dest }」へ移動します。よろしいですか？
 confirm-transfer-copy = { $count } 件を「{ $dest }」へコピーします。よろしいですか？
 confirm-transfer-move = { $count } 件を「{ $dest }」へ移動します。よろしいですか？
+
+# 保持フィルターのマスク付き転送の確認本文の末尾に足す注記（#2229）。
+confirm-transfer-mask-note = フォルダーの中は、マスク「{$mask}」に一致するファイルだけが対象です。一致しないファイルとファイルの無いフォルダーは運ばれません。
 
 # フォルダーの中身を引き上げの実行前確認（#1439）。設定に関わらず常に出す（破壊的操作）。
 confirm-lift-title = 引き上げの確認
@@ -410,6 +424,7 @@ cmd-view-show-hidden = 隠しファイルの表示切替
 cmd-view-suspend-global-hide = 常時非表示パターンの一時解除
 cmd-filter-preset = プリセットで絞り込み
 cmd-toggle-held-filter = フィルターの保持を切り替え
+cmd-toggle-held-filter-scope = 保持フィルターを操作にも適用するかを切り替え
 cmd-view-preview = プレビューの表示切替
 cmd-preview-encoding = プレビューの文字コードを指定
 cmd-preview-load-full = プレビュー本文をすべて読み込む
@@ -1028,6 +1043,8 @@ duration-seconds = 約 {$seconds} 秒
 progress-calculating-size = サイズを計算中...
 progress-operation-copy = コピー中...
 progress-operation-move = 移動中...
+# 保持フィルターのマスク付き転送（#2229）。進捗ダイアログの動詞（`$operation`）にマスクを添える。
+progress-operation-masked = {$operation}（マスク {$mask}）
 progress-operation-lift = 引き上げ中...
 progress-operation-delete = 削除中...
 progress-operation-delete-permanent = 完全に削除中...

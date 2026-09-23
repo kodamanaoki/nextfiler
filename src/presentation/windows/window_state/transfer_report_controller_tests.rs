@@ -14,6 +14,7 @@ fn top(path: &str) -> TransferSource {
     TransferSource {
         dest_name: None,
         descend: None,
+        mask: None,
         name: path.file_name().unwrap().to_string_lossy().into_owned(),
         path,
         fs: fs(),
@@ -308,6 +309,56 @@ fn the_submitted_relative_dir_is_carried_over() {
     let item = descendant(r"C:\src\box", &["box"], r"C:\src\box\a.txt");
     let out = retry(&[src], &[item]);
     assert_eq!(out[0].rel_dir, vec!["group".to_string(), "box".to_string()]);
+}
+
+/// 保持フィルター（#2229）のマスクは、器の配下で失敗した行を再試行するときも引き継ぐ。
+/// 落とすと、再試行だけがマスクの無い展開になり、除外していたファイルまで運ばれる。
+///
+/// 落ちる条件: `retry_sources` のデフォルト分岐が `mask: None` を組む。
+#[test]
+fn retry_keeps_the_mask() {
+    let mut src = top(r"C:\src\box");
+    src.mask = Some("*.jpg".to_string());
+    let item = descendant(r"C:\src\box", &["box"], r"C:\src\box\broken.jpg");
+    let out = retry(&[src], &[item]);
+    assert_eq!(out.len(), 1);
+    assert_eq!(
+        out[0].mask.as_deref(),
+        Some("*.jpg"),
+        "器のマスクを再試行の行へ引き継ぐこと"
+    );
+}
+
+/// マスク付き最上位フォルダー**自身**の列挙失敗（`rel_dir` 空・`src == top_src`）を再試行
+/// すると、着地先は投入時と同じ器の下（`rel_dir` は `owner.rel_dir` のまま）。
+///
+/// 落ちる条件: 起点自身の失敗行の再試行が器の名前を接頭辞として積み、`expand_masked` の
+/// 再展開と合わせて宛先階層に器の名前が二重に現れる
+/// （`flatten_descend::masked_root_listing_failure_is_recorded_without_a_prefix` と対）。
+#[test]
+fn retrying_a_masked_top_folder_does_not_double_its_name() {
+    let mut src = top(r"C:\src\A");
+    src.mask = Some("*.jpg".to_string());
+    let item = UnfinishedItem {
+        src: PathBuf::from(r"C:\src\A"),
+        name: "A".to_string(),
+        top_src: PathBuf::from(r"C:\src\A"),
+        rel_dir: Vec::new(),
+        kind: UnfinishedKind::Skipped,
+    };
+    let out = retry(&[src], &[item]);
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].path, PathBuf::from(r"C:\src\A"));
+    assert!(
+        out[0].rel_dir.is_empty(),
+        "起点自身の再試行は器の名前を接頭辞に積まないこと: {:?}",
+        out[0].rel_dir
+    );
+    assert_eq!(
+        out[0].mask.as_deref(),
+        Some("*.jpg"),
+        "器のマスクを引き継ぐこと"
+    );
 }
 
 // ─── 降下集約（#1984）の再試行 ──────────────────────────────────────────

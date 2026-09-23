@@ -213,6 +213,23 @@ dispatch_commands! {
         );
     }
 
+    menu::IDM_FILTER_HOLD_SCOPE => {
+        // 保持フィルターを操作にも適用するかの設定を切り替える（#2229）。ポップアップを
+        // 開かないので投函は要らない（`IDM_FILTER_HOLD` と同じ理由）。
+        // `config_repository` 未設定（テスト）なら no-op（`persist_view_mode_for_pane` と
+        // 同じ規約）。
+        if let Some(repo) = &state.services.config_repository {
+            let mut config = repo.load();
+            let current = config.held_filter_scopes_operations();
+            config
+                .filter
+                .get_or_insert_with(Default::default)
+                .held_scopes_operations = Some(!current);
+            let _ = repo.save(&config);
+        }
+        crate::presentation::windows::window_state::StatusUiController::update_status_info(state);
+    }
+
     menu::IDM_PREVIEW_LOAD_FULL => {
         // プレビュー本文の続きを読み込む（#2002）。読み取りと復号はワーカーで走るので、
         // ここは要求を投げ直すだけ（ポップアップを開かないので投函は要らない）。

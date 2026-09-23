@@ -24,6 +24,7 @@ toast-pinned-removed = Pin removed
 toast-pinned-removed-count = Removed { $count } pins
 toast-no-registered-folders = No registered folders
 toast-readonly-location = This location is read-only
+toast-transfer-masked-into-self = A folder with the held filter applied cannot be transferred into itself or its subfolders
 toast-rename-pinned = Pinned items cannot be renamed
 toast-rename-scattered = Items on different services or connections cannot be renamed together
 toast-move-into-new-folder-failed = Could not move the selected items
@@ -210,6 +211,10 @@ menu-view-suspend-global-hide = Suspend Always-Hidden Patterns(&N)
 menu-filter-preset = Filter by Preset(&Q)...
 # Toggle holding the current instant-filter query so it survives folder changes (#1347).
 menu-toggle-held-filter = Hold Filter(&K)
+# Toggle whether the held filter query also scopes copy/move and folder size to matching files
+# (#2229). Default off. Accelerator &F is the only unused letter in the View menu (&O is taken
+# by menu-view-toolbar).
+menu-toggle-held-filter-scope = Apply Held Filter to Operations(&F)
 # Column width autofit on the header context menu (#1499)
 menu-view-col-autofit = Size This Column to Fit(&F)
 menu-view-col-autofit-all = Size All Columns to Fit(&A)
@@ -265,6 +270,7 @@ status-auto-update-paused = Auto update paused
 status-items-filtered = {$visible} / {$total} items
 # Shown only while the instant filter is held (#1347): the query stays applied across folders.
 status-held-filter = Held: {$query}
+status-held-filter-scoped = Held: {$query} (applies to operations)
 status-selection = {$count} selected ({$size})
 status-selection-simple = {$count} selected
 # Folder size calculation (#39). This is "the result of the last calculation", not "the size of
@@ -273,6 +279,11 @@ status-selection-simple = {$count} selected
 status-folder-size = Folder size {$size}
 status-folder-size-partial = Folder size {$size} (partly unreadable)
 status-folder-size-computing = Folder size calculating... {$size}
+# Held filter (#1347) mask applied to the scan (#2229). The subtree total only counts files
+# matching the held query.
+status-folder-size-masked = Folder size {$size} (mask {$mask})
+status-folder-size-masked-partial = Folder size {$size} (mask {$mask}, partly unreadable)
+status-folder-size-masked-computing = Folder size calculating... {$size} (mask {$mask})
 # Shared by the status bar and the drive bar (dropdown items / tooltip) (#680, #881).
 status-disk = Free {$free} / {$total}
 # Drive bar tooltip (#881). $capacity is the already-formatted status-disk text.
@@ -319,6 +330,8 @@ confirm-transfer-copy-one = Copy "{ $name }" to "{ $dest }"?
 confirm-transfer-move-one = Move "{ $name }" to "{ $dest }"?
 confirm-transfer-copy = Copy { $count } item(s) to "{ $dest }"?
 confirm-transfer-move = Move { $count } item(s) to "{ $dest }"?
+
+confirm-transfer-mask-note = Inside folders, only files matching the mask "{$mask}" are included. Non-matching files and folders without matching files are not transferred.
 
 # Confirmation shown before lifting folder contents (#1439). Always shown regardless of settings
 # (destructive operation).
@@ -411,6 +424,7 @@ cmd-view-show-hidden = Toggle Hidden Files
 cmd-view-suspend-global-hide = Suspend always-hidden patterns
 cmd-filter-preset = Filter by preset
 cmd-toggle-held-filter = Toggle held filter
+cmd-toggle-held-filter-scope = Toggle applying the held filter to operations
 cmd-view-preview = Toggle Preview Pane
 cmd-preview-encoding = Pick Preview Text Encoding
 cmd-preview-load-full = Load the Whole Preview Text
@@ -1033,6 +1047,7 @@ duration-seconds = about {$seconds} sec
 progress-calculating-size = Calculating size...
 progress-operation-copy = Copying...
 progress-operation-move = Moving...
+progress-operation-masked = {$operation} (mask {$mask})
 progress-operation-lift = Lifting...
 progress-operation-delete = Deleting...
 progress-operation-delete-permanent = Deleting permanently...

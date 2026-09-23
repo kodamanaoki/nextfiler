@@ -45,10 +45,12 @@ enum StatusSegment {
     },
     /// フォルダーサイズ計算（#39）の途中経過・結果。`computing` が真なら走査中。
     /// `partial` は読めなかった枝や辿らなかったリンクがあったことの但し書き。
+    /// `mask` は保持フィルター（#1347・#2229）のマスク付きで測ったなら、その照合語。
     FolderSize {
         size: u64,
         computing: bool,
         partial: bool,
+        mask: Option<String>,
     },
     Disk {
         free: u64,
@@ -59,6 +61,9 @@ enum StatusSegment {
     /// 即時フィルターの照合語を保持中（#1347）。保持中だけ、件数の直後に出す。
     HeldFilter {
         query: String,
+        /// 保持フィルターを操作にも適用する設定がオンか（#2229）。オンなら別の文言
+        /// （`status-held-filter-scoped`）で表示し、コピー/移動の対象を絞っていることを示す。
+        scoped: bool,
     },
 }
 
@@ -73,10 +78,10 @@ fn build_status_segments(
     filtered: bool,
     total: usize,
     sel: SelectionSummary,
-    folder_size: Option<(u64, bool, bool)>,
+    folder_size: Option<(u64, bool, bool, Option<String>)>,
     disk: Option<(u64, u64)>,
     auto_update_paused: bool,
-    held: Option<&str>,
+    held: Option<(&str, bool)>,
 ) -> Vec<StatusSegment> {
     let mut segments = vec![if filtered {
         StatusSegment::ItemsFiltered { visible, total }
@@ -84,9 +89,10 @@ fn build_status_segments(
         StatusSegment::Items { visible }
     }];
     // 保持フィルター（#1347）は件数の直後に置く。保持中だけ出す。
-    if let Some(query) = held {
+    if let Some((query, scoped)) = held {
         segments.push(StatusSegment::HeldFilter {
             query: query.to_string(),
+            scoped,
         });
     }
     if sel.count > 0 {
@@ -101,11 +107,12 @@ fn build_status_segments(
     }
     // フォルダーサイズ（#39）は選択セグメントの隣に置く。選択の「合計サイズ」がファイルぶん
     // しか数えていないのに対し、こちらは配下まで数えた値なので、並べて見えるほうが違いが分かる。
-    if let Some((size, computing, partial)) = folder_size {
+    if let Some((size, computing, partial, mask)) = folder_size {
         segments.push(StatusSegment::FolderSize {
             size,
             computing,
             partial,
+            mask,
         });
     }
     if let Some((free, total)) = disk {
@@ -131,7 +138,7 @@ fn build_status_segments(
 /// そのタブのサイズ列に残っており、合計だけ消えると辻褄が合わない。タブ切替は
 /// `active_tab_index` を変えて `refresh_pane`（`NavKind::Replace`）するだけなので、
 /// ナビゲーション側の破棄（`moves_elsewhere`）には掛からない。
-fn folder_size_segment(state: &WindowState) -> Option<(u64, bool, bool)> {
+fn folder_size_segment(state: &WindowState) -> Option<(u64, bool, bool, Option<String>)> {
     let f = state.ui.folder_size.as_ref()?;
     if f.pane_index != state.ui.pane_manager.active_pane_index() {
         return None;
@@ -140,7 +147,12 @@ fn folder_size_segment(state: &WindowState) -> Option<(u64, bool, bool)> {
     if pane.active_tab().view_id != f.view_id {
         return None;
     }
-    Some((f.totals.bytes, f.running, f.totals.is_partial()))
+    Some((
+        f.totals.bytes,
+        f.running,
+        f.totals.is_partial(),
+        f.mask.clone(),
+    ))
 }
 
 /// セグメント 1 個をローカライズ文字列へ変換する（#680）。
@@ -163,19 +175,42 @@ fn render_segment(segment: &StatusSegment) -> String {
             size,
             computing,
             partial,
+            ref mask,
         } => {
             let size = format_size(size);
-            match (computing, partial) {
-                (true, _) => crate::fl!("status-folder-size-computing", size = size),
-                (false, true) => crate::fl!("status-folder-size-partial", size = size),
-                (false, false) => crate::fl!("status-folder-size", size = size),
+            match (mask, computing, partial) {
+                // マスク付きは但し書きより優先する専用文言（#2229）。「一部読み取れず」は
+                // マスク付きの文言のほうへ添える——両方成立するとき、マスクの事実を落として
+                // はならない（一部読み取れなかった分もマスクの絞り込みを通した上での話）。
+                (Some(mask), true, _) => crate::fl!(
+                    "status-folder-size-masked-computing",
+                    size = size,
+                    mask = crate::domain::suspicious_name::display_safe(mask).into_owned()
+                ),
+                (Some(mask), false, true) => crate::fl!(
+                    "status-folder-size-masked-partial",
+                    size = size,
+                    mask = crate::domain::suspicious_name::display_safe(mask).into_owned()
+                ),
+                (Some(mask), false, false) => crate::fl!(
+                    "status-folder-size-masked",
+                    size = size,
+                    mask = crate::domain::suspicious_name::display_safe(mask).into_owned()
+                ),
+                (None, true, _) => crate::fl!("status-folder-size-computing", size = size),
+                (None, false, true) => crate::fl!("status-folder-size-partial", size = size),
+                (None, false, false) => crate::fl!("status-folder-size", size = size),
             }
         }
         // 文言はドライブバー（#881）と共有する単一ソースから作る。
         StatusSegment::Disk { free, total } => format_disk_free_total(free, total),
         StatusSegment::AutoUpdatePaused => crate::fl!("status-auto-update-paused"),
-        StatusSegment::HeldFilter { ref query } => {
-            crate::fl!("status-held-filter", query = query.clone())
+        StatusSegment::HeldFilter { ref query, scoped } => {
+            if scoped {
+                crate::fl!("status-held-filter-scoped", query = query.clone())
+            } else {
+                crate::fl!("status-held-filter", query = query.clone())
+            }
         }
     }
 }
@@ -485,7 +520,12 @@ impl StatusUiController {
 
         let folder_size = folder_size_segment(state);
         // 保持フィルター（#1347）はタブ単位。アクティブタブが保持していれば件数の直後に出す。
-        let held = OmnibarController::active_held_filter(state);
+        // 「操作にも適用」（#2229）は**実際に操作へ渡るマスクがあるか**で出す——設定値だけで
+        // 判定すると、`content:` だけのように条件が残らない保持語（`held_scope_mask` が `None`
+        // へ落とす）でも印が出て、マスク無しで動く操作の範囲を誤認させる。判定は転送・フォルダー
+        // サイズと同じ `held_scope_mask` を共有する。保持中のときだけ読む（設定の load を払う）。
+        let held = OmnibarController::active_held_filter(state)
+            .map(|query| (query, OmnibarController::held_scope_mask(state).is_some()));
 
         let segments = build_status_segments(
             visible,
@@ -618,6 +658,7 @@ impl StatusUiController {
             auto_update_paused: false,
             global_hide_suspended: false,
             filter_held: false,
+            held_filter_scoped: false,
         }
     }
 
@@ -664,6 +705,13 @@ impl StatusUiController {
             // 即時フィルターの保持（#1347）。アクティブタブが持つ照合語の有無だけを見るので、
             // config も FS も触らない。
             filter_held: OmnibarController::active_held_filter(state).is_some(),
+            // 保持フィルターを操作にも適用する設定（#2229）。config から読む
+            // （隠しファイル表示と同じく、メニューを開く頻度なら読み取りコストを払ってよい）。
+            held_filter_scoped: state
+                .services
+                .config_repository
+                .as_ref()
+                .is_some_and(|repo| repo.load().held_filter_scopes_operations()),
             // ペイン分割（#1496）。ツリー / ツールバーと同じウィンドウ全体の状態で、実体
             // （`PaneManager::panes` の枚数）から引く。`LayoutState` には持たせていないので、
             // 保存値ではなく今のペインそのものを数える。
@@ -1376,12 +1424,92 @@ mod tests {
             None,
             None,
             false,
-            Some("*.txt"),
+            Some(("*.txt", false)),
         );
         assert_eq!(
             segs[1],
             StatusSegment::HeldFilter {
-                query: "*.txt".to_string()
+                query: "*.txt".to_string(),
+                scoped: false,
+            }
+        );
+    }
+
+    /// 設定がオンでも、保持語が操作へ渡るマスクにならない（`content:` だけで条件が残らない）
+    /// なら「操作にも適用」を出さない（PR#2232 レビュー P2）。転送・フォルダーサイズは
+    /// `held_scope_mask` が `None` を返してマスク無しで動くので、印だけ出ると範囲を誤認させる。
+    ///
+    /// 落ちる条件: 状態バーが設定値だけで `scoped` を立てる。
+    #[test]
+    fn the_scoped_mark_follows_the_mask_actually_applied_to_operations() {
+        use crate::domain::config::{AppConfig, FilterConfig};
+        use crate::presentation::windows::window_state::pane_test_support::FixedConfigStore;
+
+        let scoped_on = || {
+            Some(Arc::new(FixedConfigStore(AppConfig {
+                filter: Some(FilterConfig {
+                    clear_on_go_up: None,
+                    hide_patterns: None,
+                    held_scopes_operations: Some(true),
+                }),
+                ..Default::default()
+            }))
+                as Arc<dyn crate::domain::config::ConfigStore>)
+        };
+
+        let mut state = create_test_state();
+        state.services.config_repository = scoped_on();
+        state.ui.pane_manager.panes[0].active_tab_mut().held_filter =
+            Some("content:foo".to_string());
+        let text = StatusUiController::status_part0_text(&state).unwrap_or_default();
+        assert!(
+            !text.contains(&crate::fl!(
+                "status-held-filter-scoped",
+                query = "content:foo".to_string()
+            )),
+            "マスクにならない保持語で「操作にも適用」を出してはならない: {text}"
+        );
+        assert!(
+            text.contains(&crate::fl!(
+                "status-held-filter",
+                query = "content:foo".to_string()
+            )),
+            "保持そのものは出す: {text}"
+        );
+
+        // 対照: マスクになる保持語なら印を出す。
+        let mut state = create_test_state();
+        state.services.config_repository = scoped_on();
+        state.ui.pane_manager.panes[0].active_tab_mut().held_filter = Some("*.jpg".to_string());
+        let text = StatusUiController::status_part0_text(&state).unwrap_or_default();
+        assert!(
+            text.contains(&crate::fl!(
+                "status-held-filter-scoped",
+                query = "*.jpg".to_string()
+            )),
+            "マスクになる保持語では「操作にも適用」を出す: {text}"
+        );
+    }
+
+    /// 操作にも適用する設定がオンなら `scoped: true` を運び、専用文言のキーへ回る
+    /// （`status-held-filter-scoped`）。
+    #[test]
+    fn build_segments_held_filter_carries_the_scoped_flag() {
+        let segs = build_status_segments(
+            5,
+            false,
+            5,
+            SelectionSummary::default(),
+            None,
+            None,
+            false,
+            Some(("*.txt", true)),
+        );
+        assert_eq!(
+            segs[1],
+            StatusSegment::HeldFilter {
+                query: "*.txt".to_string(),
+                scoped: true,
             }
         );
     }
@@ -1476,6 +1604,7 @@ mod tests {
                 ..Default::default()
             },
             running: false,
+            mask: None,
         });
     }
 
@@ -1486,7 +1615,10 @@ mod tests {
         let view_id = state.ui.pane_manager.panes[0].active_tab().view_id;
         with_measurement(&mut state, 0, view_id);
 
-        assert_eq!(folder_size_segment(&state), Some((4_096, false, false)));
+        assert_eq!(
+            folder_size_segment(&state),
+            Some((4_096, false, false, None))
+        );
     }
 
     /// 別ペインをアクティブにしたら出さない。件数・選択・空き容量は右ペインの値なのに
@@ -1524,7 +1656,10 @@ mod tests {
 
         // 戻れば同じ場所の話に戻るので、また出る（破棄ではなく非表示であることの担保）。
         state.ui.pane_manager.panes[0].set_active_tab_index(0);
-        assert_eq!(folder_size_segment(&state), Some((4_096, false, false)));
+        assert_eq!(
+            folder_size_segment(&state),
+            Some((4_096, false, false, None))
+        );
     }
 
     /// フォルダーサイズ（#39）は計算したときだけ出る。走査中と結果、そして但し書きの要否が
@@ -1554,7 +1689,7 @@ mod tests {
             false,
             5,
             SelectionSummary::default(),
-            Some((1024, true, false)),
+            Some((1024, true, false, None)),
             None,
             false,
             None,
@@ -1564,7 +1699,8 @@ mod tests {
             StatusSegment::FolderSize {
                 size: 1024,
                 computing: true,
-                partial: false
+                partial: false,
+                mask: None,
             }
         );
 
@@ -1573,7 +1709,7 @@ mod tests {
             false,
             5,
             SelectionSummary::default(),
-            Some((1024, false, true)),
+            Some((1024, false, true, None)),
             None,
             false,
             None,
@@ -1583,8 +1719,56 @@ mod tests {
             StatusSegment::FolderSize {
                 size: 1024,
                 computing: false,
-                partial: true
+                partial: true,
+                mask: None,
             }
+        );
+    }
+
+    /// マスク付き（保持フィルターの照合語で絞った）計算は、通常の文言ではなくマスクを含む
+    /// 専用の文言になる（#2229）。マスク無しと取り違えると、絞った値が「フォルダー全体の
+    /// サイズ」の顔で出てしまう。
+    #[test]
+    fn build_segments_uses_the_masked_wording_when_a_mask_was_applied() {
+        let masked = build_status_segments(
+            5,
+            false,
+            5,
+            SelectionSummary::default(),
+            Some((1024, false, false, Some("*.jpg".to_string()))),
+            None,
+            false,
+            None,
+        );
+        assert_eq!(
+            masked[1],
+            StatusSegment::FolderSize {
+                size: 1024,
+                computing: false,
+                partial: false,
+                mask: Some("*.jpg".to_string()),
+            }
+        );
+
+        // 期待値も `fl!` で組む（ローダーの初期化有無に関わらず同じ値になる）。
+        let rendered = render_segment(&masked[1]);
+        assert_eq!(
+            rendered,
+            crate::fl!(
+                "status-folder-size-masked",
+                size = format_size(1024),
+                mask = "*.jpg".to_string()
+            )
+        );
+        assert_ne!(
+            rendered,
+            render_segment(&StatusSegment::FolderSize {
+                size: 1024,
+                computing: false,
+                partial: false,
+                mask: None,
+            }),
+            "マスク付きは通常の文言（status-folder-size）と区別されるべき"
         );
     }
 
@@ -1603,7 +1787,7 @@ mod tests {
             false,
             5,
             sel,
-            Some((4096, false, false)),
+            Some((4096, false, false, None)),
             Some((1, 2)),
             false,
             None,

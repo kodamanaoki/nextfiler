@@ -874,6 +874,7 @@ mod tests {
             filter: Some(FilterConfig {
                 clear_on_go_up: Some(true),
                 hide_patterns: None,
+                held_scopes_operations: None,
             }),
             ..Default::default()
         };

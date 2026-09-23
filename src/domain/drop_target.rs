@@ -141,15 +141,37 @@ pub fn evaluate_drop(
 
     // move では自分自身/子孫フォルダーを宛先にできない。パスの包含関係でしか判定できないため
     // 宛先と同一 FS の項目についてのみ評価する（`starts_with` は宛先＝source 自身のケースも含む）。
-    if is_move
-        && sources
-            .iter()
-            .any(|s| is_same_filesystem(s.fs.as_ref(), dest_fs) && target_dir.starts_with(&s.path))
-    {
+    //
+    // **マスク付き項目（保持フィルター、#2229）は copy でも同じ制約を掛ける**
+    // （[`masked_into_self`] で判定を共有する）。マスクなしの copy は「フォルダーそのもの」を
+    // 運ぶので、シェル/FS 側が「宛先が出所のサブフォルダー」を拒否する（子孫を無限に作る）。
+    // マスク付きはフォルダーを作らずファイルへ分解して運ぶため、その保護が働かず
+    // `A\A\…` を黙って作ってしまう——自分自身へのマスク付き転送だけを特別扱いで許すと
+    // 壊れた形になるので、マスク付きの項目は `is_move` と同じ扱いに揃える。
+    if sources.iter().any(|s| {
+        is_same_filesystem(s.fs.as_ref(), dest_fs)
+            && target_dir.starts_with(&s.path)
+            && (is_move || s.mask.is_some())
+    }) {
         return DropEligibility::IntoSelfOrChild;
     }
 
     DropEligibility::Eligible
+}
+
+/// マスク付き（保持フィルター、#2229）項目のうち、宛先が自分自身または自分の子孫フォルダーに
+/// 当たるものがあるか。転送の投入前（確認より前）に断るための判定——[`evaluate_drop`] の
+/// 自己/子孫判定と同じ規則を共有する。
+pub fn masked_into_self(
+    sources: &[TransferSource],
+    target_dir: &Path,
+    dest_fs: &dyn FileSystem,
+) -> bool {
+    sources.iter().any(|s| {
+        s.mask.is_some()
+            && is_same_filesystem(s.fs.as_ref(), dest_fs)
+            && target_dir.starts_with(&s.path)
+    })
 }
 
 #[cfg(test)]
@@ -189,6 +211,7 @@ mod tests {
                 fs: (*fs).clone(),
                 rel_dir: Vec::new(),
                 descend: None,
+                mask: None,
             })
             .collect()
     }
@@ -614,6 +637,28 @@ mod tests {
                 fs.as_ref()
             ),
             DropEligibility::Eligible
+        );
+    }
+
+    /// マスク付き（保持フィルター、#2229）の copy は、`copy_into_self_is_eligible` と違って
+    /// 自己/子孫への転送を拒否する——マスクなしの copy はシェル/FS 側が「宛先が出所の
+    /// サブフォルダー」を拒むが、マスク付きはフォルダーを作らずファイルへ分解するので
+    /// その保護が働かず `A\A\…` を作ってしまう。
+    ///
+    /// 落ちる条件: マスク付きでも copy を無条件に `Eligible` にする。
+    #[test]
+    fn masked_copy_into_self_is_rejected() {
+        let fs = mock_fs();
+        let mut sources = srcs(&["C:\\foo\\sub"], &fs);
+        sources[0].mask = Some("*.jpg".to_string());
+        assert_eq!(
+            evaluate_drop(
+                false,
+                &sources,
+                Path::new("C:\\foo\\sub\\deep"),
+                fs.as_ref()
+            ),
+            DropEligibility::IntoSelfOrChild
         );
     }
 }

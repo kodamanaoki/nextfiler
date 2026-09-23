@@ -1037,11 +1037,13 @@ natural = true
 | --- | --- | --- |
 | `clear_on_go_up` | `Option<bool>` | 即時フィルターが掛かっているあいだの「上へ」を、まずフィルター解除に充てるか。未設定は**無効**（オプトイン）。保持フィルター（#1347）の保持語だけが掛かっているときは対象外（1 回で移動する） |
 | `hide_patterns` | `Option<Vec<String>>` | 全フォルダー共通の常時非表示パターン（#1457）。1 要素 1 パターン。`None`/空は無効 |
+| `held_scopes_operations` | `Option<bool>` | 保持フィルター（#1347）の照合語を、フォルダーを選んだコピー/移動とフォルダーサイズ（#39）の配下計算にも効かせるか（#2229）。未設定は**無効**（オプトイン） |
 
 ```toml
 [filter]
 clear_on_go_up = true
 hide_patterns = ['desktop.ini', 'Thumbs.db', '*.tmp']
+held_scopes_operations = true
 ```
 
 - **既定はオフ。** 「上へ」を押した回数と移動した階層が 1 対 1 でなくなる方向の変更なので、
@@ -1072,6 +1074,12 @@ hide_patterns = ['desktop.ini', 'Thumbs.db', '*.tmp']
   各ペインの現在フォルダーのツリーノードの取り直しまで込みで反映になります（`GlobalHideState::apply_config`）。他の展開中ノードは次に畳んで開いたときに新しいフィルターを通ります（可視ノード全部を取り直すとツリーが最上位まで畳まれる）。
 - **一時解除はセッション限りで保存しません**（`GlobalHideState::suspended`）。トグルする
   コマンドは [commands.md](commands.md) を参照してください。
+- **`held_scopes_operations` は既定オフ。** 保持フィルターの照合語を、フォルダーを選んだ
+  コピー/移動とフォルダーサイズの配下計算にも効かせるオプトインです（#2229）。オンにすると、
+  保持フィルターが張られたままの転送で、フォルダーの配下から照合語に一致しないファイルを
+  黙って除外します——気付かないうちに一部だけ運ばれるとデータ欠落と誤認されうるため、
+  既定では効きません。詳細は [features.md の「検索・絞り込み」](../features.md#3-検索絞り込み)
+  を参照。トグルは `toggle-held-filter-scope`（[commands.md](commands.md)）。
 
 実装: `src/presentation/windows/window_state/navigation_controller.rs`（`navigate_go_up` の
 ガードと、ガードを通さない `navigate_go_up_ignoring_filter`）・

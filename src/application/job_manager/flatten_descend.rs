@@ -56,15 +56,45 @@
 //! ——直下の子は展開しないので、これより深い `OpenedSource` は積まない。
 //!
 //! [`WritableFileSystem`]: crate::domain::file_system::WritableFileSystem
+//!
+//! # #2229 マスクによる範囲指定
+//!
+//! 保持フィルター（#1347）の照合語を、フォルダーを選んだコピー / 移動の「配下の列挙」にも
+//! 効かせる（[`TransferSource::mask`]）。ここで（`copy_one_item` の中や FS 実装の中でなく）
+//! 展開する理由は [`Descend`] と同じ——**ネイティブ転送（`IFileOperation`）もこの絞り込みを
+//! 通る**必要があるので、`group_transfer_items` より前で個々のファイル項目へ分解しておくしか
+//! ない。
+//!
+//! マスクは `descend` と独立に付く（フォルダーをマークしただけで平坦化も引き上げも指示しない
+//! 通常のコピー / 移動でも効く）。決めたこと:
+//!
+//! - **フォルダーは必ず辿り、ファイルは一致したものだけを項目化する。** 空の展開（1 件も
+//!   一致しない）はエラーにしない——利用者は「その照合語に合う配下だけ」を期待しているので、
+//!   0 件は正しい答えでありうる。
+//! - **一致ゼロで終わったフォルダーには宛先で空の器を作らない。** 器を作ってから空チェックで
+//!   消す形は、途中で消えたはずの器が中断や失敗で残る競争を生む。展開の時点で「運ぶファイルが
+//!   1 件もない」と分かっているなら、そもそも項目化しない。
+//! - **move の後始末（#2029 `opened`）は「運び出した」フォルダーだけに絞る。** マスクなしの
+//!   降下集約は配下を空にする前提（全部運ぶ）なので、開いたフォルダーは無条件に後始末の対象
+//!   にしてよかった。マスク付きでは「元から空だった」「一致ゼロで空のまま残った」フォルダーが
+//!   混ざるので、それらまで `remove_emptied_sources` に渡すと、**利用者が意図的に残したはずの
+//!   ファイルが無い枝を、たまたま空だったからと消してしまう**——運ばなかった枝は元のまま
+//!   残るのが正しい。
+//! - **コピーの Undo は宛先に作ったフォルダーを残す（既知の限界）。** Undo が扱うのは展開後の
+//!   ファイル（生成物をごみ箱へ送る）だけで、`ensure_dest_subdir` が宛先に作ったサブフォルダーは
+//!   記録に載らない——階層再現（#1645）と同じ。
+//! - [`Descend::Lift`] はマスクを無視する。引き上げは「器の直下の子を 1 段上へ」運ぶ操作で、
+//!   配下を列挙する操作ではない。
 
+use crate::application::item_condition::ItemCondition;
 use crate::domain::error::AppError;
 use crate::domain::file_system::{
     ByteProgressScope, Descend, DescendOrigin, DescendedPlacement, EmptyDirRemoval, FailureDetail,
-    FileType, ProgressInfo, TransferSource, UnfinishedItem, UnfinishedKind, VecSink,
+    FileItem, FileType, ProgressInfo, TransferSource, UnfinishedItem, UnfinishedKind, VecSink,
     descended_flatten_name,
 };
 use std::cmp::Reverse;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -183,9 +213,12 @@ pub(super) fn expand_descended(
     cancellation_token: &AtomicBool,
     unfinished: &mut Vec<UnfinishedItem>,
 ) -> Result<DescendExpansion, AppError> {
-    // 降下の指示が 1 つも無ければ、従来の転送と 1 バイトも違わない道を通す
+    // 降下の指示もマスクも 1 つも無ければ、従来の転送と 1 バイトも違わない道を通す
     // （`get_item` の往復も 1 回払わない）。
-    if items.iter().all(|item| item.descend.is_none()) {
+    if items
+        .iter()
+        .all(|item| item.descend.is_none() && item.mask.is_none())
+    {
         return Ok(DescendExpansion {
             items: items.to_vec(),
             placements: HashMap::new(),
@@ -201,16 +234,68 @@ pub(super) fn expand_descended(
     for item in items {
         let descend = match item.descend {
             None => {
-                placements.insert(
-                    item.path.clone(),
-                    DescendedPlacement {
-                        dest_name: item.dest_name.clone(),
-                        dest_rel_dir: item.rel_dir.clone(),
-                        origin: origin_of(&[], &item.name, item.dest_name.is_some()),
-                        top_src: item.path.clone(),
-                    },
-                );
-                expanded.push(item.clone());
+                // 保持フィルター（#2229）。`descend` の指示は無いが `mask` だけ付いている
+                // ——通常のコピー / 移動でフォルダーを選んだが、配下は照合語で絞りたい場合。
+                let Some(mask) = item.mask.as_deref() else {
+                    placements.insert(
+                        item.path.clone(),
+                        DescendedPlacement {
+                            dest_name: item.dest_name.clone(),
+                            dest_rel_dir: item.rel_dir.clone(),
+                            origin: origin_of(&[], &item.name, item.dest_name.is_some()),
+                            top_src: item.path.clone(),
+                        },
+                    );
+                    expanded.push(item.clone());
+                    continue;
+                };
+                // マスクありは `Descend::Flatten` と同じ理由でここで一度実体を引き直す
+                // （投入までの間に消えている / 別物になっていることがあるため）。
+                let entry = match item.fs.get_item(&item.path) {
+                    Ok(entry) => entry,
+                    Err(e) => {
+                        log::warn!(
+                            "保持フィルターの対象 {:?} を引けないため運ばない: {e}",
+                            item.path
+                        );
+                        unfinished.push(UnfinishedItem {
+                            src: item.path.clone(),
+                            name: item.name.clone(),
+                            top_src: item.path.clone(),
+                            rel_dir: Vec::new(),
+                            kind: UnfinishedKind::Failed {
+                                detail: FailureDetail::of(&e),
+                            },
+                        });
+                        continue;
+                    }
+                };
+                if !entry.is_dir() {
+                    // ファイルそのものに付いたマスクは絞らない（利用者が明示的に選んだ）。
+                    placements.insert(
+                        item.path.clone(),
+                        DescendedPlacement {
+                            dest_name: item.dest_name.clone(),
+                            dest_rel_dir: item.rel_dir.clone(),
+                            origin: origin_of(&[], &entry.name, item.dest_name.is_some()),
+                            top_src: item.path.clone(),
+                        },
+                    );
+                    expanded.push(item.clone());
+                    continue;
+                }
+                expand_masked(
+                    item,
+                    entry,
+                    mask,
+                    progress,
+                    cancellation_token,
+                    unfinished,
+                    &mut placements,
+                    &mut opened,
+                    &mut expanded,
+                    &mut found,
+                )?;
                 continue;
             }
             Some(d) => d,
@@ -285,6 +370,18 @@ pub(super) fn expand_descended(
         let top_name = entry.name.clone();
         let base = item.dest_name.clone().unwrap_or(entry.name);
 
+        // 保持フィルター（#2229）。マスクが付いていれば、集中複写でもファイルは一致した
+        // ものだけへ絞る。1 回だけ組んで while ループ全体で使い回す。
+        let mask_condition = item.mask.as_deref().map(ItemCondition::parse);
+        let mask_matcher = mask_condition.as_ref().map(|p| p.condition.matcher());
+        let mask_matches_all = mask_condition
+            .as_ref()
+            .map(|p| p.condition.is_empty())
+            .unwrap_or(true);
+        // opened の絞り込み（マスクがある場合だけ。無ければ従来どおり無条件で積む）。
+        let mut masked_opened_candidates: Vec<(Vec<String>, PathBuf, usize)> = Vec::new();
+        let mut masked_carried: HashSet<Vec<String>> = HashSet::new();
+
         // 幅優先（`pop_front`）。列挙が返した順のまま、浅い側から並ぶ。3 つめは**そのフォルダー
         // 自身の名前**——列挙に失敗したときの一覧の名前欄に使う。`dir` から導かないのは、
         // フラット id 系では `file_name()` が id を返すから（`UnfinishedItem::name` の規約）。
@@ -324,11 +421,17 @@ pub(super) fn expand_descended(
             // ——列挙に失敗したフォルダーはこの match で既に `continue` しているので、ここに
             // 来る時点で「列挙に成功したフォルダー」に絞れている。
             if !(sub_dirs.is_empty() && origin_is_reparse) {
-                opened.push(OpenedSource {
-                    fs: item.fs.clone(),
-                    path: dir,
-                    depth: sub_dirs.len(),
-                });
+                if item.mask.is_some() {
+                    // マスクありは「運び出した」フォルダーだけに絞るので、いったん候補として
+                    // 控えるだけにする（下の for ループ末で確定させる）。
+                    masked_opened_candidates.push((sub_dirs.clone(), dir, sub_dirs.len()));
+                } else {
+                    opened.push(OpenedSource {
+                        fs: item.fs.clone(),
+                        path: dir,
+                        depth: sub_dirs.len(),
+                    });
+                }
             }
             for child in children {
                 if cancellation_token.load(Ordering::Relaxed) {
@@ -357,6 +460,15 @@ pub(super) fn expand_descended(
                     queue.push_back((child.path, deeper, child.name));
                     continue;
                 }
+                if let Some(matcher) = &mask_matcher
+                    && !mask_matches_all
+                {
+                    let name_lower = child.name.to_lowercase();
+                    if !matcher.matches(&child, &name_lower) {
+                        // 一致しないファイルは黙って飛ばす（unfinished に載せない）。
+                        continue;
+                    }
+                }
                 let dest_name = descended_flatten_name(&base, &sub_dirs, &child.name, separator);
                 // 出所での居場所。`top_name` を先頭に置いて `sub_dirs` を続けた列——`base`
                 // （畳んだ名前。一覧が所在を載せていると `src_img` のような合成名になる）
@@ -384,11 +496,27 @@ pub(super) fn expand_descended(
                     rel_dir: item.rel_dir.clone(),
                     // 展開し終えた項目はファイル。二度目の降下は起きない。
                     descend: None,
+                    mask: None,
                 });
                 found += 1;
                 if found.is_multiple_of(PROGRESS_EVERY) {
                     progress(collecting(found, &top_name));
                 }
+                if item.mask.is_some() {
+                    for i in 0..=sub_dirs.len() {
+                        masked_carried.insert(sub_dirs[..i].to_vec());
+                    }
+                }
+            }
+        }
+
+        for (sub_dirs, path, depth) in masked_opened_candidates {
+            if masked_carried.contains(&sub_dirs) {
+                opened.push(OpenedSource {
+                    fs: item.fs.clone(),
+                    path,
+                    depth,
+                });
             }
         }
     }
@@ -498,10 +626,187 @@ fn expand_lifted(
             rel_dir: item.rel_dir.clone(),
             dest_name: None,
             descend: None,
+            // 引き上げはマスクを無視する（#2229）。
+            mask: None,
         });
         *found += 1;
         if found.is_multiple_of(PROGRESS_EVERY) {
             progress(collecting(*found, &entry.name));
+        }
+    }
+
+    Ok(())
+}
+
+/// 保持フィルター（#2229）の展開。フォルダーの配下を幅優先で辿り、フォルダーは必ず項目化せず
+/// 通過し、ファイルは `mask`（検索トークン文法の照合語）に一致したものだけを 1 件 1 項目へ
+/// 展開する。名前は畳まない（[`Descend::Flatten`] と違い `dest_name` は付けない）ので、
+/// 宛先の階層は出所と同じ形になる——[`TransferSource::rel_dir`] に `item.rel_dir` を土台として
+/// `[base] + sub_dirs` を積む。
+///
+/// `entry` は呼び出し元が `get_item` で引き直した実体（フォルダーであることは確認済み）。
+///
+/// # opened は「運び出した」フォルダーだけ（#2229）
+///
+/// [`OpenedSource`] は move の後始末（#2029）が空フォルダーを消す材料。マスクなしの展開と違い、
+/// **一致ゼロで終わった枝のフォルダーを積んではいけない**——元から空だった、または一致する
+/// ファイルが 1 件も無かった枝は、利用者がマスクで意図的に除いた場所であって、運び終えて
+/// 空になったわけではない。開いた候補は `(sub_dirs, path, depth)` で控えておき、一致ファイルを
+/// 1 件項目化するたびにその祖先（`sub_dirs` の全接頭辞、空列＝起点を含む）を「運び出した」
+/// 集合へ入れ、最後にその集合に含まれる候補だけ [`OpenedSource`] として積む。
+#[allow(clippy::too_many_arguments)]
+fn expand_masked(
+    item: &TransferSource,
+    entry: FileItem,
+    mask: &str,
+    progress: &(dyn Fn(ProgressInfo) + Send + Sync),
+    cancellation_token: &AtomicBool,
+    unfinished: &mut Vec<UnfinishedItem>,
+    placements: &mut HashMap<PathBuf, DescendedPlacement>,
+    opened: &mut Vec<OpenedSource>,
+    expanded: &mut Vec<TransferSource>,
+    found: &mut usize,
+) -> Result<(), AppError> {
+    // 評価に I/O が要るトークン（`content:` / `empty:` / `tag:`）は `ItemCondition::parse` が
+    // 落とす（一覧の表示と同じ読み方）。条件が 1 つも残らなければ絞らない（全ファイル一致）。
+    let parsed = ItemCondition::parse(mask);
+    let matcher = parsed.condition.matcher();
+    let match_all = parsed.condition.is_empty();
+
+    // 起点が reparse point なら、配下のファイルは降りて運ぶが（`copy_one_item` の `top_src`
+    // と同じ規約）、後始末（#2029）の対象にはしない。
+    let origin_is_reparse = entry.is_reparse_point();
+    let top_name = entry.name.clone();
+    let base = item.dest_name.clone().unwrap_or(entry.name);
+
+    // 幅優先（`pop_front`）。3 つめは列挙に失敗したときの一覧の名前欄用。
+    let mut queue: VecDeque<(PathBuf, Vec<String>, String)> = VecDeque::new();
+    queue.push_back((item.path.clone(), Vec::new(), top_name.clone()));
+
+    // 開いた候補と、実際にファイルを運び出した接頭辞の集合（空列 ＝ 起点自身を含む）。
+    let mut opened_candidates: Vec<(Vec<String>, PathBuf, usize)> = Vec::new();
+    let mut carried: HashSet<Vec<String>> = HashSet::new();
+
+    while let Some((dir, sub_dirs, dir_name)) = queue.pop_front() {
+        if cancellation_token.load(Ordering::Relaxed) {
+            return Err(AppError::OperationCancelled);
+        }
+        let children = match list_children(item.fs.as_ref(), &dir, cancellation_token) {
+            Ok(children) => children,
+            // 中断は「運べなかった項目」ではない。
+            Err(e) if matches!(e, AppError::OperationCancelled) => return Err(e),
+            Err(e) => {
+                log::warn!("保持フィルターの展開で列挙に失敗したため配下を諦める {dir:?}: {e}");
+                unfinished.push(UnfinishedItem {
+                    src: dir,
+                    name: dir_name,
+                    top_src: item.path.clone(),
+                    // `sub_dirs` が空＝起点自身の列挙が失敗した場合は `get_item` 失敗分岐
+                    // （本関数呼び出し元）と同じく空にする——再試行（`retry_sources` の既定
+                    // 分岐）は `owner.rel_dir + item.rel_dir` にマスクを付けて再投入し、
+                    // 再展開する `expand_masked` が改めて `[base]` を積むため、ここで
+                    // `[base]` を持たせると宛先階層が二重になる（起点の再試行はサブフォルダー
+                    // を切らない集中複写と同じ形になる想定）。
+                    rel_dir: if sub_dirs.is_empty() {
+                        Vec::new()
+                    } else {
+                        folded_prefix(&base, &sub_dirs[..sub_dirs.len() - 1])
+                    },
+                    kind: UnfinishedKind::Failed {
+                        detail: FailureDetail::of(&e),
+                    },
+                });
+                continue;
+            }
+        };
+        if !(sub_dirs.is_empty() && origin_is_reparse) {
+            opened_candidates.push((sub_dirs.clone(), dir, sub_dirs.len()));
+        }
+        for child in children {
+            if cancellation_token.load(Ordering::Relaxed) {
+                return Err(AppError::OperationCancelled);
+            }
+            if child.file_type == FileType::ParentDir {
+                continue;
+            }
+            if child.is_reparse_point() {
+                log::warn!(
+                    "保持フィルターの展開は起点より下の reparse point へ降りない（#1516）: {:?}",
+                    child.path
+                );
+                unfinished.push(UnfinishedItem {
+                    src: child.path,
+                    name: child.name,
+                    top_src: item.path.clone(),
+                    rel_dir: folded_prefix(&base, &sub_dirs),
+                    kind: UnfinishedKind::Skipped,
+                });
+                continue;
+            }
+            if child.is_dir() {
+                let mut deeper = sub_dirs.clone();
+                deeper.push(child.name.clone());
+                queue.push_back((child.path, deeper, child.name));
+                continue;
+            }
+            if !match_all {
+                let name_lower = child.name.to_lowercase();
+                if !matcher.matches(&child, &name_lower) {
+                    // 一致しないファイルは黙って飛ばす（unfinished に載せない）。
+                    continue;
+                }
+            }
+
+            let mut rel_dir = item.rel_dir.clone();
+            rel_dir.push(base.clone());
+            rel_dir.extend(sub_dirs.iter().cloned());
+
+            // 出所での居場所。`top_name`（FS が返した実名）を先頭に置いて `sub_dirs` を
+            // 続けた列——`base` はトップ項目の宛先名（別名コピーで変わりうる）で、居場所には
+            // 使わない。folded は `false`——ここで組む origin の `rel_dir` / `name` は常に
+            // 実名から導けており（`base` の畳み方や別名コピーの有無に関わらない）、戻し先
+            // `src_parent` は投入時に捕捉した実ディレクトリなので、別名コピーであっても
+            // `src_parent / origin.rel_dir / origin.name` は元の実位置を指す
+            // （[`origin_of`] の folded は「一覧が所在を載せた合成一覧」を締め出すためのもので、
+            // ここではその状況が起きない）。
+            let mut origin_rel = Vec::with_capacity(sub_dirs.len() + 1);
+            origin_rel.push(top_name.clone());
+            origin_rel.extend(sub_dirs.iter().cloned());
+            placements.insert(
+                child.path.clone(),
+                DescendedPlacement {
+                    dest_name: None,
+                    dest_rel_dir: rel_dir.clone(),
+                    origin: origin_of(&origin_rel, &child.name, false),
+                    top_src: item.path.clone(),
+                },
+            );
+            expanded.push(TransferSource {
+                path: child.path,
+                name: child.name,
+                fs: item.fs.clone(),
+                rel_dir,
+                dest_name: None,
+                descend: None,
+                mask: None,
+            });
+            *found += 1;
+            if found.is_multiple_of(PROGRESS_EVERY) {
+                progress(collecting(*found, &top_name));
+            }
+            for i in 0..=sub_dirs.len() {
+                carried.insert(sub_dirs[..i].to_vec());
+            }
+        }
+    }
+
+    for (sub_dirs, path, depth) in opened_candidates {
+        if carried.contains(&sub_dirs) {
+            opened.push(OpenedSource {
+                fs: item.fs.clone(),
+                path,
+                depth,
+            });
         }
     }
 

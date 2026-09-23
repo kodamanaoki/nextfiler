@@ -808,6 +808,19 @@ impl FileOperationController {
         policy: super::TransferPolicy,
         paste_follow_up: PasteFollowUp,
     ) -> Option<crate::application::job_manager::JobId> {
+        // マスク付き（保持フィルター、#2229）の項目が自分自身・配下フォルダーへ向かう転送は
+        // 確認より前に断る。マスクなしならシェル/FS 側が「宛先が出所のサブフォルダー」を
+        // 拒否するが、マスク付きはフォルダーを作らずファイルへ分解して運ぶためその保護が
+        // 働かず、素通りすると `A\A\…` を黙って作ってしまう（`evaluate_drop` の
+        // `IntoSelfOrChild` と同じ判定を共有する）。
+        if crate::domain::drop_target::masked_into_self(
+            &sources,
+            &dest.fs_boundary_path(),
+            dest_fs.as_ref(),
+        ) {
+            Self::warn_and_restore(state, crate::fl!("toast-transfer-masked-into-self"));
+            return None;
+        }
         // 操作前の確認（#1484）。**利用者が起こすコピー / 移動の合流点はここ**——メニュー /
         // キーのコピー・移動、内部 / 外部 D&D、クリップボードの貼り付け、登録フォルダーへの
         // 転送、選択を新しいフォルダーへ移す（#1412）、そして完了一覧からの再試行（#1904）が
@@ -848,7 +861,15 @@ impl FileOperationController {
         // 操作で、Files の Flatten と同じく破壊的操作として扱う。`before_move` が on でも
         // 文言は引き上げ専用の 1 回だけ（`transfer_confirm_text` が `lifts_contents` を
         // 先に見る）。
-        if Self::transfer_needs_confirm(state, is_move) || Self::lifts_contents(&sources) {
+        //
+        // **保持フィルターのマスク付き転送（#2229）も、引き上げと同じく設定に関わらず
+        // 確認する。** フォルダーの配下から一部だけを黙って運ぶ操作で、利用者がそれを承知
+        // してから始めるようにする（気付かないうちに一部だけがコピーされると、データ欠落と
+        // 誤認されうる）。
+        if Self::transfer_needs_confirm(state, is_move)
+            || Self::lifts_contents(&sources)
+            || Self::masks_scope(&sources).is_some()
+        {
             // **ラベルも降ろす。** `current_op_label` を消費するのは
             // [`with_job_manager_history`](Self::with_job_manager_history) の `take()` だけで、
             // 呼び出し側はどれもここへ来る直前に「コピー」「移動」を立てている。ここは
@@ -914,6 +935,17 @@ impl FileOperationController {
         if let Some(label) = state.ui.current_op_label.as_mut() {
             let names: Vec<String> = sources.iter().map(|s| s.name.clone()).collect();
             label.target = Some(summarize_targets(&names, Some(&dest.address_bar_path())));
+            // 保持フィルターのマスク付き転送（#2229）は動詞を書き換える。進捗ダイアログは
+            // `operation` だけを出す（[`OpLabel`] の doc）ので、マスクが付いていることを
+            // 伝える場所はここしか無い。
+            if let Some(mask) = Self::masks_scope(&sources) {
+                let mask_label = crate::domain::suspicious_name::display_safe(mask).into_owned();
+                label.operation = crate::fl!(
+                    "progress-operation-masked",
+                    operation = label.operation.clone(),
+                    mask = mask_label.as_str()
+                );
+            }
         }
         let target_dir = dest.fs_boundary_path();
         // 完了時の一覧（#1904）で使う素性を控える。**完了通知は「どこへ向かう転送だったか」を
@@ -1095,7 +1127,7 @@ impl FileOperationController {
                 },
             );
         }
-        if is_move {
+        let (title, mut message) = if is_move {
             (
                 crate::fl!("confirm-transfer-move-title"),
                 match sources {
@@ -1127,7 +1159,18 @@ impl FileOperationController {
                     ),
                 },
             )
+        };
+        // 保持フィルターのマスク（#2229）が付いているなら、本文の末尾に注記を足す
+        // （引き上げは併用しても `mask` を見ないので、上の分岐で先に返っている）。
+        if let Some(mask) = Self::masks_scope(sources) {
+            let mask_label = crate::domain::suspicious_name::display_safe(mask).into_owned();
+            message.push_str("\n\n");
+            message.push_str(&crate::fl!(
+                "confirm-transfer-mask-note",
+                mask = mask_label.as_str()
+            ));
         }
+        (title, message)
     }
 
     /// 転送のタグ追従計画（#1319）。タグが 1 件も付いていなければ組まない。
@@ -3264,7 +3307,7 @@ impl FileOperationController {
         state: &mut WindowState,
         placement: TransferPlacement,
     ) -> Result<Vec<TransferSource>, SourceResolveFailure> {
-        Self::selection_sources_inner(state, placement, false).map(|(sources, _)| sources)
+        Self::selection_sources_inner(state, placement, false, false).map(|(sources, _)| sources)
     }
 
     /// [`Self::selection_transfer_sources`] と同じだが、境界形へ落とす**前**の出所キー表
@@ -3276,21 +3319,65 @@ impl FileOperationController {
         state: &mut WindowState,
         placement: TransferPlacement,
     ) -> Result<(Vec<TransferSource>, TagSourceKeys), SourceResolveFailure> {
-        Self::selection_sources_inner(state, placement, true)
+        Self::selection_sources_inner(state, placement, true, false)
     }
 
-    /// [`Self::selection_transfer_sources`] / [`Self::selection_transfer_sources_with_tag_keys`]
-    /// の本体。
+    /// [`Self::selection_transfer_sources_with_tag_keys`] と同じだが、保持フィルター
+    /// （#1347）の照合語をフォルダーの項目へ付ける（#2229）。
+    ///
+    /// **この入口を通してよいのはコピー / 移動の実入口だけ。** 呼び分けは
+    /// [`Self::selection_sources_inner`] の doc にまとめてある。
+    pub(super) fn selection_transfer_sources_scoped_with_tag_keys(
+        state: &mut WindowState,
+        placement: TransferPlacement,
+    ) -> Result<(Vec<TransferSource>, TagSourceKeys), SourceResolveFailure> {
+        Self::selection_sources_inner(state, placement, true, true)
+    }
+
+    /// [`Self::selection_transfer_sources`] /
+    /// [`Self::selection_transfer_sources_with_tag_keys`] /
+    /// [`Self::selection_transfer_sources_scoped_with_tag_keys`] の本体。
+    ///
+    /// `held_scope` が真のときは、保持フィルター（#1347）が張られ設定
+    /// `[filter] held_scopes_operations` がオンなら
+    /// （[`OmnibarController::held_scope_mask`]）、**一覧の通常経路（ツリーにフォーカスが無く、
+    /// かつ横断集約一覧でない）で解決したフォルダーの項目**にだけ
+    /// [`TransferSource::with_mask`] を付ける。
+    ///
+    /// # どの入口が `held_scope = true` か（#2229）
+    ///
+    /// 保持フィルターは「今画面に見えているものだけを対象にする」という利用者の意図表明
+    /// なので、**利用者がコピー / 移動として選ぶ入口**（メニュー・キー・内部 D&D・登録
+    /// フォルダーへの転送）にだけ付ける。他の動詞へは付けない——理由は動詞ごとに違う。
+    ///
+    /// - **削除**は運ぶ量を絞る操作ではなく、絞ったつもりで消し残すほうが被害が大きい
+    ///   （別 Issue で扱う）。
+    /// - **リンク作成**はショートカット / シンボリックリンクを 1 つ作るだけで、配下の展開が
+    ///   関わらない。
+    /// - **新規フォルダーへ移動**（[`Self::plan_move_into_new_dir`]）は「作った直後の空フォル
+    ///   ダーへ一式を移す」操作で、マスクで一部だけ移すと空にならない前提が崩れる。
+    /// - **引き上げ**（`Descend::Lift`）はフォルダーの配下を列挙する操作ではなく、`mask` は
+    ///   `Descend::Lift` と併用しても無視される（[`TransferSource::mask`] の doc）。
+    /// - **クリップボード**は出所タブの素性（保持フィルターの照合語）が OS クリップボードの
+    ///   境界を越えて運べない——コピーした瞬間のタブが後で閉じても、貼り付け時点でその文字列を
+    ///   引ける保証が無い。
+    ///
+    /// [`OmnibarController::held_scope_mask`]: crate::presentation::windows::window_state::OmnibarController::held_scope_mask
     fn selection_sources_inner(
         state: &mut WindowState,
         placement: TransferPlacement,
         with_tag_keys: bool,
+        held_scope: bool,
     ) -> Result<(Vec<TransferSource>, TagSourceKeys), SourceResolveFailure> {
         let items = Self::selection_operation_entries(state);
         if items.is_empty() {
             return Ok((Vec::new(), TagSourceKeys::default()));
         }
         let mut placement = placement;
+        // 保持フィルターのマスク（#2229）を付けてよいのは、ツリーが起点でなく横断集約一覧でも
+        // ない通常の一覧経路だけ。フラグは下の分岐でしか確定しないので、ここで確定させて
+        // `apply_placement` の後で読む。
+        let mut list_scope = false;
         let sources = if state.ui.layout_state.last_focused_pane == FocusedPane::TreeView {
             let vpath = TreeController::get_tree_selected_vpath(state)
                 .ok_or(SourceResolveFailure::TreeNode)?;
@@ -3310,6 +3397,7 @@ impl FileOperationController {
                 placement = TransferPlacement::Flat;
                 Self::cross_fs_listing_sources(state, &items)?
             } else {
+                list_scope = true;
                 let fs = state.ui.pane_manager.panes[active_index].get_current_fs();
                 Self::same_fs_sources(&items, &fs)
             }
@@ -3340,10 +3428,29 @@ impl FileOperationController {
             TransferPlacement::Flatten => super::flatten_separator(state),
             _ => crate::domain::file_name::DEFAULT_FLATTEN_SEPARATOR,
         };
-        Ok((
-            Self::apply_placement(sources, &items, placement, separator),
-            tag_keys,
-        ))
+        let mut sources = Self::apply_placement(sources, &items, placement, separator);
+        // 保持フィルターのマスク（#2229）は最後に付ける。フォルダーの項目にだけ載せる
+        // （トップレベルで直接選んだファイルは常に対象、`TransferSource::mask` の doc）。
+        if held_scope
+            && list_scope
+            && let Some(mask) =
+                crate::presentation::windows::window_state::OmnibarController::held_scope_mask(
+                    state,
+                )
+        {
+            sources = sources
+                .into_iter()
+                .zip(&items)
+                .map(|(source, (_, _, _, is_dir))| {
+                    if *is_dir {
+                        source.with_mask(Some(mask.clone()))
+                    } else {
+                        source
+                    }
+                })
+                .collect();
+        }
+        Ok((sources, tag_keys))
     }
 
     /// 全項目が同一 FS の選択を項目列へ組み立てる。配置は [`Self::apply_placement`] が後から載せる。
@@ -3438,6 +3545,7 @@ impl FileOperationController {
                 // 配置は `apply_placement` が後から載せる（この経路は必ず `Flat` へ倒れる）。
                 dest_name: None,
                 descend: None,
+                mask: None,
             });
         }
         if let Some(first_name) = first_unresolved_name {
@@ -3623,6 +3731,15 @@ impl FileOperationController {
         sources.iter().any(|s| s.descend == Some(Descend::Lift))
     }
 
+    /// 保持フィルターのマスク（#2229）が付いた項目が 1 件でもあれば、その照合語を返す。
+    ///
+    /// 複数件でマスクが食い違うことは無い——付けるのは
+    /// [`Self::selection_sources_inner`] が同じ 1 回の呼び出しで全項目に同じ値を配るだけ
+    /// なので、最初に見つかった 1 件を返せば足りる。
+    pub(super) fn masks_scope(sources: &[TransferSource]) -> Option<&str> {
+        sources.iter().find_map(|s| s.mask.as_deref())
+    }
+
     /// コピー / 移動の入口の本体。`rename` が真なら別名でコピー / 移動（#1473）。
     fn transfer_paths_inner(
         state: &mut WindowState,
@@ -3673,7 +3790,7 @@ impl FileOperationController {
         // 対象の FS を引けなかった（ツリーならサインアウト・接続断 #1545、合成一覧ならそのピンの
         // サービスを解決できない #1644）ときは合流点（#2115）へ倒す。
         let (sources, tag_keys) =
-            match Self::selection_transfer_sources_with_tag_keys(state, placement) {
+            match Self::selection_transfer_sources_scoped_with_tag_keys(state, placement) {
                 Ok(sources_and_keys) => sources_and_keys,
                 Err(failure) => {
                     Self::notify_source_resolve_failure(state, window, &failure);
@@ -4017,8 +4134,11 @@ impl FileOperationController {
         let (sources, live_tag_keys) = match &frozen {
             Some(f) => (f.sources.clone(), TagSourceKeys::default()),
             None => {
-                match Self::selection_transfer_sources_with_tag_keys(state, TransferPlacement::Flat)
-                    .ok()
+                match Self::selection_transfer_sources_scoped_with_tag_keys(
+                    state,
+                    TransferPlacement::Flat,
+                )
+                .ok()
                 {
                     Some((s, k)) => (Some(s), k),
                     None => (None, TagSourceKeys::default()),
@@ -4554,7 +4674,8 @@ impl FileOperationController {
         // D&D は解決失敗を伝えない——可否はカーソル（`drop_effect_at`）が示す方針（合流点
         // #2115 の対象外）。
         let sources_and_keys =
-            Self::selection_transfer_sources_with_tag_keys(state, TransferPlacement::Flat).ok();
+            Self::selection_transfer_sources_scoped_with_tag_keys(state, TransferPlacement::Flat)
+                .ok();
         // 選択が空なら凍結しない（凍結しないときと同じく、ドロップ側が選択を読んで空振りする）。
         if sources_and_keys.as_ref().is_some_and(|(s, _)| s.is_empty()) {
             return;
@@ -6110,14 +6231,16 @@ impl FileOperationController {
         // 配置は常に `Flat`（階層再現・集中複写はこの入口に無い）。
         // 対象の FS を引けなかった（ツリーならサインアウト・接続断 #1545、合成一覧ならその行の
         // サービスを解決できない #1644）ときは合流点（#2115）へ倒す。
-        let (sources, tag_keys) =
-            match Self::selection_transfer_sources_with_tag_keys(state, TransferPlacement::Flat) {
-                Ok(sources_and_keys) => sources_and_keys,
-                Err(failure) => {
-                    Self::notify_source_resolve_failure(state, window, &failure);
-                    return;
-                }
-            };
+        let (sources, tag_keys) = match Self::selection_transfer_sources_scoped_with_tag_keys(
+            state,
+            TransferPlacement::Flat,
+        ) {
+            Ok(sources_and_keys) => sources_and_keys,
+            Err(failure) => {
+                Self::notify_source_resolve_failure(state, window, &failure);
+                return;
+            }
+        };
         let active_index = state.ui.pane_manager.active_pane_index();
         Self::post_modal(
             window,
@@ -11735,6 +11858,179 @@ mod tests {
         *lv.item_count.lock().unwrap() = items.len() as i32;
         state.ui.pane_manager.panes[0].active_tab_mut().list_view = Some(Box::new(lv));
         state
+    }
+
+    /// 固定の `AppConfig` を返す `ConfigStore`（保持フィルターのマスク付与テスト #2229 用。
+    /// `omnibar_controller` のテストと同じ流儀）。
+    struct FixedConfigStore(crate::domain::config::AppConfig);
+
+    impl crate::domain::config::ConfigStore for FixedConfigStore {
+        fn load(&self) -> crate::domain::config::AppConfig {
+            self.0.clone()
+        }
+        fn save(
+            &self,
+            _config: &crate::domain::config::AppConfig,
+        ) -> Result<(), Box<dyn std::error::Error>> {
+            Ok(())
+        }
+    }
+
+    /// 保持フィルターのマスク付与テスト（#2229）用の一覧選択状態。全項目を選択済みにし、
+    /// `is_dir` で file/folder を混在させられる。設定 `held_scopes_operations` と、アクティブ
+    /// タブの保持フィルター（`held`）を差す。
+    fn scoped_selection_state(
+        items: &[(&str, bool)],
+        held: Option<&str>,
+        held_scopes_operations: bool,
+    ) -> WindowState {
+        use crate::domain::file_system::{FileItem, FileType};
+        use crate::presentation::windows::window_state::pane_test_support::create_test_state_with_fs;
+        use crate::tests::mocks::{MockFileSystem, MockListView};
+        use std::sync::Arc;
+
+        let mut state = create_test_state_with_fs(Arc::new(MockFileSystem::new(vec![])));
+        state.ui.pane_manager.set_active_pane_index(0);
+        state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
+
+        let lv = MockListView::new();
+        for (i, (path, is_dir)) in items.iter().enumerate() {
+            let name = std::path::Path::new(path)
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let file_type = if *is_dir {
+                FileType::Directory
+            } else {
+                FileType::File
+            };
+            lv.model_items.lock().unwrap().push(FileItem::new(
+                name,
+                PathBuf::from(*path),
+                file_type,
+                0,
+                None,
+                0,
+            ));
+            lv.checked_indices.lock().unwrap().push(i as i32);
+        }
+        *lv.item_count.lock().unwrap() = items.len() as i32;
+        state.ui.pane_manager.panes[0].active_tab_mut().list_view = Some(Box::new(lv));
+        state.ui.pane_manager.panes[0].active_tab_mut().held_filter = held.map(str::to_string);
+        state.services.config_repository = Some(Arc::new(FixedConfigStore(
+            crate::domain::config::AppConfig {
+                filter: Some(crate::domain::config::FilterConfig {
+                    clear_on_go_up: None,
+                    hide_patterns: None,
+                    held_scopes_operations: Some(held_scopes_operations),
+                }),
+                ..Default::default()
+            },
+        )));
+        state
+    }
+
+    /// 設定オン＋保持中なら、フォルダーの項目にだけマスクが付く（ファイルには付かない）。
+    #[test]
+    fn scoped_sources_attach_mask_only_to_folders_when_enabled() {
+        let items = [("C:\\proj\\src", true), ("C:\\proj\\readme.md", false)];
+        let mut state = scoped_selection_state(&items, Some("*.txt"), true);
+
+        let (sources, _) =
+            FileOperationController::selection_transfer_sources_scoped_with_tag_keys(
+                &mut state,
+                TransferPlacement::Flat,
+            )
+            .expect("通常の一覧は転送元にできる");
+
+        let masks: Vec<Option<&str>> = sources.iter().map(|s| s.mask.as_deref()).collect();
+        assert_eq!(
+            masks,
+            vec![Some("*.txt"), None],
+            "フォルダーにだけマスクが付き、トップレベルのファイルには付かない"
+        );
+    }
+
+    /// 設定オフなら、保持中でもマスクは付かない。
+    #[test]
+    fn scoped_sources_carry_no_mask_when_disabled() {
+        let items = [("C:\\proj\\src", true)];
+        let mut state = scoped_selection_state(&items, Some("*.txt"), false);
+
+        let (sources, _) =
+            FileOperationController::selection_transfer_sources_scoped_with_tag_keys(
+                &mut state,
+                TransferPlacement::Flat,
+            )
+            .expect("通常の一覧は転送元にできる");
+
+        assert!(
+            sources.iter().all(|s| s.mask.is_none()),
+            "設定オフなら保持中でもマスクを付けない"
+        );
+    }
+
+    /// ツリーにフォーカスがあるときはマスクを付けない——`held_scope` は一覧経路専用
+    /// （[`FileOperationController::selection_sources_inner`] の doc）。
+    ///
+    /// **実際にツリーノードを選ばせて解決を通す**——対象が 0 件（`Err`）で通す形にすると、
+    /// ツリー分岐で誤って `list_scope = true` にする退行が緑のまま残る（#1274 と同じ罠）。
+    #[test]
+    fn scoped_sources_carry_no_mask_from_the_tree() {
+        use crate::domain::file_system::{FileItem, FileType};
+        use crate::presentation::components::specs::TreeViewOperation;
+        use crate::tests::mocks::MockTreeView;
+
+        let items = [("C:\\proj\\src", true)];
+        let mut state = scoped_selection_state(&items, Some("*.txt"), true);
+        // ツリーへ実際にノードを選ばせる（`select_tree_node` と同じ形。この mod からは
+        // `copy_path_text_tests` 側の private ヘルパーへ届かない）。
+        let tree_path = "C:\\proj\\src";
+        let vpath = VirtualPath::from_string(tree_path);
+        let tv = MockTreeView::new(vec![FileItem::new(
+            "src".to_string(),
+            vpath.to_path_buf(),
+            FileType::Directory,
+            0,
+            None,
+            0,
+        )]);
+        TreeViewOperation::select_node(&tv, 0);
+        state.ui.tree_view_state.view = Some(Box::new(tv));
+        state.ui.tree_view_state.item_map.insert(0, vpath);
+        state.ui.layout_state.last_focused_pane = FocusedPane::TreeView;
+
+        let (sources, _) =
+            FileOperationController::selection_transfer_sources_scoped_with_tag_keys(
+                &mut state,
+                TransferPlacement::Flat,
+            )
+            .expect("ツリーで選んだフォルダーも転送元にできる");
+
+        assert!(!sources.is_empty(), "ツリーの選択ノードが対象になるべき");
+        assert!(
+            sources.iter().all(|s| s.mask.is_none()),
+            "ツリー起点の解決ではマスクを付けない"
+        );
+    }
+
+    /// 削除等が使う `selection_transfer_sources_with_tag_keys`（`held_scope=false`）は、
+    /// 設定オン＋保持中でもマスクを付けない。
+    #[test]
+    fn unscoped_entries_never_carry_a_mask() {
+        let items = [("C:\\proj\\src", true)];
+        let mut state = scoped_selection_state(&items, Some("*.txt"), true);
+
+        let (sources, _) = FileOperationController::selection_transfer_sources_with_tag_keys(
+            &mut state,
+            TransferPlacement::Flat,
+        )
+        .expect("通常の一覧は転送元にできる");
+
+        assert!(
+            sources.iter().all(|s| s.mask.is_none()),
+            "held_scope=false の入口はマスクを付けない"
+        );
     }
 
     /// 階層再現（#1645）の相対階層は**一覧が載せた所在**から来る。

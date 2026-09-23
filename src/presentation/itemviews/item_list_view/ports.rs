@@ -266,6 +266,9 @@ impl crate::presentation::components::specs::ListViewOperation for ItemListView 
     fn set_filter(&self, query: Option<&str>) {
         self.set_filter(query);
     }
+    fn set_held_filter(&self, query: &str) {
+        self.set_held_filter(query);
+    }
     fn set_placeholder(&self, placeholder: ViewPlaceholder) {
         self.set_placeholder(placeholder);
     }

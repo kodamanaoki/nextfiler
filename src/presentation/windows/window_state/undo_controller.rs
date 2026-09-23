@@ -362,7 +362,9 @@ pub struct PendingTransfer {
     /// **Redo だけが黙って平坦化する**（別フォルダーの同名ファイルが 1 つの宛先で衝突する
     /// ＝この機能が防ぐはずのもの）。
     pub placements: ItemPlacements,
-    /// 降下集約（#1984）の指示を含む転送か。引き上げ（#1439）も含む。
+    /// 降下集約（#1984）の指示を含む転送か。引き上げ（#1439）も含む。**保持フィルターの
+    /// マスク（#2229）も同じ扱い**——展開すると項目が `src_dir` の直下ではなく階層の奥に
+    /// 居るようになる点は降下集約と同じなので、`descend` の有無だけでなく `mask` の有無も見る。
     ///
     /// move の Undo は**項目ごとの戻し先**を要する（#2030）——降下した転送の項目は
     /// `src_dir` の直下ではなく階層の奥に居て、宛先では畳んだ名前を名乗っているため。印を
@@ -393,7 +395,9 @@ impl PendingTransfer {
             dest_dir,
             src_dir,
             placements: ItemPlacements::of_sources(sources),
-            descended: sources.iter().any(|s| s.descend.is_some()),
+            descended: sources
+                .iter()
+                .any(|s| s.descend.is_some() || s.mask.is_some()),
         }
     }
 }
@@ -2124,6 +2128,7 @@ impl UndoController {
                             rel_dir: Vec::new(),
                             dest_name: Some(link_name),
                             descend: None,
+                            mask: None,
                         }
                     })
                     .collect();
@@ -2687,6 +2692,7 @@ mod tests {
             rel_dir: Vec::new(),
             dest_name: None,
             descend: None,
+            mask: None,
         };
 
         let single = PendingDelete::from_sources(&[
@@ -3506,6 +3512,7 @@ mod tests {
                 rel_dir: Vec::new(),
                 dest_name: None,
                 descend: None,
+                mask: None,
             }
             .with_rel_dir(
                 crate::domain::file_system::RelativeLocation::from_joined("src\\a", '\\').as_ref(),
@@ -3517,6 +3524,7 @@ mod tests {
                 rel_dir: Vec::new(),
                 dest_name: None,
                 descend: None,
+                mask: None,
             },
         ];
         let pt = PendingTransfer::from_sources(
@@ -3774,6 +3782,32 @@ mod tests {
             Some(PathBuf::from("C:\\proj")),
         );
         assert!(!plain.descended, "普通の転送に印は立たない");
+    }
+
+    /// 保持フィルターのマスク（#2229）だけが付いた転送も、降下集約と同じ印が立つ——
+    /// `descend` は無いが `mask` が展開を起こすので、項目ごとの戻し先を要する点は同じ。
+    ///
+    /// 落ちる条件: `descend` の有無だけを見て `mask` を見ない（マスク付き転送の move が
+    /// `src_parent` 直下へ誤って畳んだ名前で戻る）。
+    #[test]
+    fn a_masked_transfer_is_marked_descended() {
+        let fs = local_fs();
+        let masked = TransferSource::all_from(
+            vec![PathBuf::from("C:\\proj\\img")],
+            vec!["img".to_string()],
+            &fs,
+        )
+        .remove(0)
+        .with_mask(Some("*.jpg".to_string()));
+
+        let masked = PendingTransfer::from_sources(
+            true,
+            &[masked],
+            fs.clone(),
+            PathBuf::from("C:\\dst"),
+            Some(PathBuf::from("C:\\proj")),
+        );
+        assert!(masked.descended, "マスクだけの転送にも印が立つ");
     }
 
     /// 降下集約の move は、**項目ごとの戻し先**を持って可逆になる（#2030）。

@@ -760,6 +760,38 @@ impl OmnibarController {
         pane.active_tab().held_filter.as_deref()
     }
 
+    /// 保持フィルター（#1347）の照合語を、フォルダーを選んだコピー/移動とフォルダーサイズの
+    /// 配下計算にも効かせるマスクとして取り出す（#2229）。
+    ///
+    /// 設定 `[filter] held_scopes_operations`（既定オフ）がオンで、かつ保持フィルターが
+    /// 張られているときだけ `Some` を返す。呼び出し側はここで得たマスクを
+    /// [`TransferSource::with_mask`](crate::application::job_manager::TransferSource::with_mask)
+    /// 等へそのまま渡す。
+    ///
+    /// 保持語が `content:` / `tag:` など I/O が要るトークンだけで名前に効く条件が 1 つも
+    /// 残らない（[`ItemCondition::parse`](crate::application::item_condition::ItemCondition::parse)
+    /// が全部落とす）なら、一覧側は絞らずに全件表示している——それでもマスクとして返すと、
+    /// 一覧に何の効果も無い保持語のせいで操作対象だけが空になる。一覧の
+    /// [`set_filter_impl`](crate::application::item_model::ItemModel) と同じ判定。
+    pub fn held_scope_mask(state: &WindowState) -> Option<String> {
+        let held = Self::active_held_filter(state)?;
+        let scoped = state
+            .services
+            .config_repository
+            .as_ref()
+            .is_some_and(|repo| repo.load().held_filter_scopes_operations());
+        if !scoped {
+            return None;
+        }
+        if crate::application::item_condition::ItemCondition::parse(held)
+            .condition
+            .is_empty()
+        {
+            return None;
+        }
+        Some(held.to_string())
+    }
+
     /// [`deactivate`](Self::deactivate) の本体。`focus_list` が偽ならフォーカスを動かさない。
     ///
     /// 解除するのは**起点の一覧**（#2216）。アクティブペインの一覧に掛けると、モード中にペインを
@@ -782,7 +814,12 @@ impl OmnibarController {
                 .and_then(|p| p.tabs.get(tab_index))
                 .and_then(|t| t.held_filter.clone());
             if let Some(lv) = Self::list_view_at(state, pane_index, tab_index) {
-                lv.set_filter(held.as_deref());
+                // 保持中はフォルダーを照合から免除する（#2229）。全件表示（held=None）は
+                // set_filter のままでよい。
+                match held.as_deref() {
+                    Some(q) => lv.set_held_filter(q),
+                    None => lv.set_filter(None),
+                }
             }
             // 全件表示へ戻ったので、旧フィルター表示リストで seed されたロール解決を全件で張り直す（#642）。
             if displayed {
@@ -1619,7 +1656,9 @@ impl OmnibarController {
             return;
         };
         if let Some(lv) = Self::list_view_at(state, pane_index, tab_index) {
-            lv.set_filter(Some(&held));
+            // 保持中はフォルダーを照合から免除する（#2229）。フォルダー選択のコピー/移動へ
+            // マスクを効かせるには、保持中でもフォルダーが辿れ・選べる必要がある。
+            lv.set_held_filter(&held);
         }
         RolesController::seed_roles_updater_for_pane(state, pane_index);
         StatusUiController::update_status_bar(state);
@@ -2418,7 +2457,7 @@ mod tests {
             .unwrap()
             .iter()
             .rev()
-            .find(|c| c.starts_with("set_filter("))
+            .find(|c| c.starts_with("set_filter(") || c.starts_with("set_held_filter("))
             .cloned()
     }
 
@@ -2437,6 +2476,8 @@ mod tests {
 
     const FILTER_A: &str = "set_filter(Some(\"a\"))";
     const FILTER_NONE: &str = "set_filter(None)";
+    /// 保持フィルター（#1347）の適用は `set_filter` でなく `set_held_filter` を通る（#2229）。
+    const HELD_FILTER_A: &str = "set_held_filter(\"a\")";
 
     /// ペイン 0 で絞り込んでからペイン 1 へ移り `Esc`——解除は**起点のペイン 0** に届き、
     /// ペイン 1 の一覧には触らない（Issue の症状 1）。
@@ -3100,8 +3141,8 @@ mod tests {
         let last_filter = last_set_filter(&calls[0]);
         assert_eq!(
             last_filter,
-            Some(FILTER_A.to_string()),
-            "絞り込みは解かれず保持語のまま残ること: {:?}",
+            Some(HELD_FILTER_A.to_string()),
+            "絞り込みは解かれず保持語のまま残ること（フォルダー免除の set_held_filter, #2229): {:?}",
             calls[0].lock().unwrap()
         );
     }
@@ -3122,8 +3163,8 @@ mod tests {
         OmnibarController::on_model_rebuilt(&mut state, HWND::default(), 0);
 
         assert!(
-            received(&calls[0], FILTER_A),
-            "フォルダー移動後も保持語が再適用されること: {:?}",
+            received(&calls[0], HELD_FILTER_A),
+            "フォルダー移動後も保持語が再適用されること（フォルダー免除の set_held_filter, #2229): {:?}",
             calls[0].lock().unwrap()
         );
     }
@@ -3145,8 +3186,8 @@ mod tests {
         let last_filter = last_set_filter(&calls[0]);
         assert_eq!(
             last_filter,
-            Some(FILTER_A.to_string()),
-            "畳んだあとは保持語（a）へ戻ること。全件解除（None）にならないこと: {:?}",
+            Some(HELD_FILTER_A.to_string()),
+            "畳んだあとは保持語（a）へ戻ること。全件解除（None）にならないこと（#2229): {:?}",
             calls[0].lock().unwrap()
         );
     }
@@ -3285,7 +3326,7 @@ mod tests {
         assert_eq!(state.ui.ui_components.omnibar_mode, OmnibarMode::Breadcrumb);
         assert_eq!(
             last_set_filter(&calls[0]),
-            Some("set_filter(Some(\"ab\"))".to_string())
+            Some("set_held_filter(\"ab\")".to_string())
         );
     }
 
@@ -3340,7 +3381,7 @@ mod tests {
             &mut state,
             HWND::default()
         ));
-        assert_eq!(last_set_filter(&calls[0]), Some(FILTER_A.to_string()));
+        assert_eq!(last_set_filter(&calls[0]), Some(HELD_FILTER_A.to_string()));
         assert_eq!(
             state.ui.pane_manager.panes[0]
                 .active_tab()
@@ -3348,5 +3389,27 @@ mod tests {
                 .as_deref(),
             Some("a")
         );
+    }
+
+    /// 保持語が名前に効く条件を 1 つも持たない（`content:` のような I/O 前提のトークンだけ）
+    /// なら、設定がオンでも `held_scope_mask` は `None`。一覧側は絞っておらず全件表示のままな
+    /// ので、マスクとして返すと一覧に効いていない語のせいで操作対象だけが空になる。
+    ///
+    /// 落ちる条件: 設定オンだけで無条件に `Some` を返す。
+    #[test]
+    fn held_scope_mask_is_none_when_the_held_query_filters_nothing() {
+        let mut state = create_test_state_with_fs(Arc::new(MockFileSystem::new(vec![])));
+        state.ui.pane_manager.panes[0].active_tab_mut().held_filter =
+            Some("content:foo".to_string());
+        state.services.config_repository = Some(Arc::new(FixedConfigStore(AppConfig {
+            filter: Some(crate::domain::config::FilterConfig {
+                clear_on_go_up: None,
+                hide_patterns: None,
+                held_scopes_operations: Some(true),
+            }),
+            ..Default::default()
+        })));
+
+        assert_eq!(OmnibarController::held_scope_mask(&state), None);
     }
 }

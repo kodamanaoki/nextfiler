@@ -1503,6 +1503,13 @@ pub struct TransferSource {
     /// だけ。ファイルへ載せないのは、`is_redundant_transfer` が降下対象を「決して冗長でない」
     /// と扱うため——ファイルにも載せると、出所の親を宛先にした素の転送が門番を素通りする。
     pub descend: Option<Descend>,
+    /// 保持フィルターの照合語（#2229）。`Some` ならフォルダーの配下をこの条件に一致する
+    /// ファイルだけへ絞って展開する。
+    ///
+    /// トップレベルでファイルそのものに付いていても絞らない——利用者が明示的に選んだ項目は
+    /// マスクの有無に関わらず運ぶ。載せるのはフォルダーの項目だけ（UI 側の規約）。
+    /// [`Descend::Lift`] と併用しても無視される（引き上げは配下を列挙する操作ではない）。
+    pub mask: Option<String>,
 }
 
 impl TransferSource {
@@ -1534,6 +1541,7 @@ impl TransferSource {
                     rel_dir: Vec::new(),
                     dest_name: None,
                     descend: None,
+                    mask: None,
                 }
             })
             .collect()
@@ -1610,6 +1618,12 @@ impl TransferSource {
     /// ——区切りの綴りは `AppConfig::flatten_separator` が 1 か所で解いた後の値が来る。
     pub fn with_descend(mut self, descend: Option<Descend>) -> Self {
         self.descend = descend;
+        self
+    }
+
+    /// 保持フィルターの照合語を載せる（#2229）。`None` なら絞らない（従来）。
+    pub fn with_mask(mut self, mask: Option<String>) -> Self {
+        self.mask = mask;
         self
     }
 

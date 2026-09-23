@@ -2795,6 +2795,7 @@ mod tests {
                 filter: Some(FilterConfig {
                     clear_on_go_up: None,
                     hide_patterns: Some(vec!["thumbs.db".to_string()]),
+                    held_scopes_operations: None,
                 }),
                 ..Default::default()
             });

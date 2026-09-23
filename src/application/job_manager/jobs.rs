@@ -3669,6 +3669,9 @@ pub struct FolderSizeJob {
     /// 対象ごとの結果。UI スレッドが完了通知（[`FolderSizePhase::Finished`]）で読み出す。
     pub collected: Arc<Mutex<Vec<FolderSizeEntry>>>,
     pub notifier: Arc<dyn super::FolderSizeNotifier>,
+    /// 保持フィルター（#1347・#2229）の照合語。フォルダー対象の配下だけを絞る
+    /// （トップレベルの対象がファイルなら関わらず数える。`measure_target` の規約）。
+    pub mask: Option<String>,
 }
 
 /// 走査中の通知を間引く間隔。
@@ -3709,6 +3712,12 @@ impl FileJob for FolderSizeJob {
         // （途中経過を確定側へ書き戻すと、失敗した対象の分が最終結果に混ざる）。
         let mut done = FolderSizeTotals::default();
         let last_sent = std::cell::Cell::new(std::time::Instant::now());
+        // 1 回だけ組んで全対象で使い回す（`ItemCondition::matcher` と同じ理由）。
+        let mask = self
+            .mask
+            .as_deref()
+            .map(crate::application::item_condition::ItemCondition::parse)
+            .map(|p| p.condition);
 
         for target in &self.targets {
             if ctx.cancellation_token.load(Ordering::Relaxed) {
@@ -3732,6 +3741,7 @@ impl FileJob for FolderSizeJob {
                 target,
                 Some(ctx.cancellation_token),
                 &report,
+                mask.as_ref(),
             ) {
                 // キャンセルはこの 1 件の失敗ではなくジョブ全体の中断。エントリに畳むと
                 // 「読めなかったフォルダー」として残り、ユーザーが自分で止めたことが失敗に見える。
