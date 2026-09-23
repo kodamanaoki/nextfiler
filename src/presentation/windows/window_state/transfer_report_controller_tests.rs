@@ -373,6 +373,10 @@ fn marked_folder(path: &str, dest_name: Option<&str>) -> TransferSource {
 
 /// 降りられなかった**起点そのもの**を再試行すると、降下の指示ごと戻る。
 ///
+/// 起点の行の `rel_dir` は空（`get_item` 失敗でも列挙失敗でも。生成側の対は
+/// `flatten_descend_tests::flatten_root_listing_failure_is_recorded_without_a_prefix`）。
+/// `[img]` を持って来ると自分の名前と畳んで `img_img` になる（#2233）。
+///
 /// 落ちる条件: `descend` を落とす——再試行でだけフォルダーが階層付きで運ばれる。
 /// 利用者が頼んだのは平坦化なので、これは「今回避けた不正動作が再試行に残る」形になる
 /// （PR#2027 の再レビュー）。
