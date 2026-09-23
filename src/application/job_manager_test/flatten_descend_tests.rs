@@ -562,8 +562,11 @@ fn a_skipped_row_carries_the_folded_prefix_of_its_branch() {
 /// `[img]` を持たせると `img` + 自分の名前 `img` を畳んだ `img_img` が器の宛先名になり、
 /// 再展開したファイルが `img_img_x.png` で置かれる。一覧が所在を載せていた起点
 /// （`proj_img`）でも同じく `proj_img_img` になる。`get_item` 失敗の行と同じ形にそろえる。
+/// 読み手側の対は `transfer_report_controller_tests::a_descending_origin_retries_with_the_descent_intact`
+/// / `a_descending_origin_keeps_the_folded_container_name`（空の `rel_dir` を前提に組む）。
 ///
-/// 落ちる条件: 起点自身の列挙失敗でも `rel_dir` に `[base]` を積んでしまう。
+/// 落ちる条件: 起点自身の列挙失敗でも `rel_dir` に `[base]` を積んでしまう／起点の失敗を
+/// 2 行以上積む。
 #[test]
 fn flatten_root_listing_failure_is_recorded_without_a_prefix() {
     for joined in ["", "proj"] {
@@ -579,9 +582,8 @@ fn flatten_root_listing_failure_is_recorded_without_a_prefix() {
         ));
         res.expect("他に運ぶものが無くてもジョブは成功するべき");
 
-        let item = unfinished
-            .first()
-            .expect("一覧が空（列挙失敗が消えている）");
+        assert_eq!(unfinished.len(), 1, "起点の失敗は 1 行: {unfinished:?}");
+        let item = &unfinished[0];
         assert_eq!(item.src, PathBuf::from("C:\\proj\\img"));
         assert!(
             matches!(item.kind, UnfinishedKind::Failed { .. }),
