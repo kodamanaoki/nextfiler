@@ -69,7 +69,7 @@ const TRANSFER_REQUESTS: [&str; 4] = [
 /// どちらかへ分類しないと通らない**——4 つの綴りを決め打ちしただけでは、新しい転送系ジョブが
 /// 生えたときに投入地点の検査が黙って素通りする（それでは「4 本目が生えたら赤になる」という
 /// この検査の触れ込みが嘘になる）。
-const NON_TRANSFER_REQUESTS: [&str; 32] = [
+const NON_TRANSFER_REQUESTS: [&str; 33] = [
     // 読み取り・解決だけで、何も作らない。
     "request_cancel",
     "request_list_directory",
@@ -82,6 +82,8 @@ const NON_TRANSFER_REQUESTS: [&str; 32] = [
     "request_file_hashes",
     "request_folder_size",
     "request_duplicate_scan",
+    // 条件付き削除（#2240）の確認前走査。読み取りのみで何も運ばない。
+    "request_filtered_delete_scan",
     "request_resolve_shortcut",
     "request_resolve_duplicate_name",
     "request_sync_scan",
