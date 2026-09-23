@@ -118,6 +118,10 @@ pub struct Tag {
     pub name: String,
     /// パレット上の色。
     pub color: TagColor,
+    /// 一時タグか（#1769）。真なら使い捨ての作業セットで、`tags.toml` へは**保存されず**、
+    /// プロセス終了で自然に消える。永続化される定義・付与・自動付与ルールから除く扱いは
+    /// [`TagManager::snapshot`](crate::application::tag_manager::TagManager::snapshot) 側で行う。
+    pub temporary: bool,
 }
 
 /// タグ定義と「アイテム → タグ」の付与を保持・問い合わせする口。

@@ -316,6 +316,10 @@ nav-history-truncated = {$count} more not shown
 search-result-name = Search: {$term}
 # Tab / breadcrumb name for a tag aggregate view (tag://{id}, #1318).
 tag-view-name = Tag: {$name}
+# Auto-generated name for a new temporary tag (#1769), n is a session-local counter.
+tag-temporary-default-name = Work set { $n }
+# Label for a temporary tag where it is shown as a location/choice (tree, tab, breadcrumb; #1769).
+tag-temporary-label = { $name } (temporary)
 error-transfer-into-view = Cannot copy or move items into search results or tag views
 error-root-not-transferable = Drives and cloud service roots cannot be copied or moved
 error-root-not-deletable = Drives and cloud service roots cannot be deleted

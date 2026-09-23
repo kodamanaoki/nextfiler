@@ -316,6 +316,10 @@ nav-history-truncated = 他 {$count} 件は表示していません
 search-result-name = 検索: {$term}
 # タグ集約ビュー（tag://{id}, #1318）のタブ名／パンくず表示。
 tag-view-name = タグ: {$name}
+# 一時タグ（#1769）の自動採番名。n はセッション内カウンター。
+tag-temporary-default-name = 作業セット { $n }
+# 一時タグを場所・選択肢として出すときの表示名（ツリー・タブ・パンくず, #1769）。
+tag-temporary-label = { $name }（一時）
 error-transfer-into-view = 検索結果やタグの一覧へはコピー/移動できません
 error-root-not-transferable = ドライブやクラウドサービスのルートはコピーまたは移動できません
 error-root-not-deletable = ドライブやクラウドサービスのルートは削除できません

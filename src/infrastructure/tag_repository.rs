@@ -272,6 +272,9 @@ impl TagFile {
                         log::warn!("Unknown tag color {:?}, falling back to gray", e.color);
                         TagColor::Gray
                     }),
+                    // `tags.toml` には一時タグを書かない（`TagManager::snapshot` が除く）ので、
+                    // ここで読み込むものはすべて通常タグ。
+                    temporary: false,
                 })
                 .collect(),
             assignments: self
@@ -331,6 +334,28 @@ mod tests {
         assert_eq!(failure, None);
         // `TagManager` を通さない生の読み出しで一致すること（正規化に助けられていない）。
         assert_eq!(loaded, original);
+    }
+
+    /// 一時タグ（#1769）は `TagManager::snapshot` の時点で既に落ちているはずだが、実際に
+    /// save → load を往復させても復活しないことを固定する。
+    #[test]
+    fn temporary_tag_is_absent_after_save_and_load() {
+        let (_dir, repo) = temp_repo();
+        let mgr = TagManager::new();
+        let temp = mgr
+            .create_temporary(&["file:///C:/work/a.txt".to_string()])
+            .unwrap();
+        repo.save(&mgr.snapshot()).expect("保存できるはず");
+
+        let (loaded, failure) = repo.load();
+        assert_eq!(failure, None);
+        assert!(loaded.tags.iter().all(|t| t.id != temp.id));
+        assert!(
+            loaded
+                .assignments
+                .values()
+                .all(|ids| !ids.contains(&temp.id))
+        );
     }
 
     /// ファイルが無いのは初回起動の正常系。失敗として扱うと、起動のたびに空の

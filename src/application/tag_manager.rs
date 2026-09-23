@@ -64,6 +64,9 @@ pub struct TagManager {
     /// 正規表現のコンパイルを行の描画ごとに繰り返さないために分けて持つ。読み手は `Arc` を
     /// 複製してロックを離してから評価できるので、装飾のあいだ付け外しが待たされない。
     compiled: Mutex<Arc<TagRuleSet>>,
+    /// 一時タグ（#1769）の自動採番名に使うセッション内カウンター。1 始まり・永続化しない
+    /// （`TagSnapshot`/`load_state` を通らない）。再起動すれば 1 から数え直す。
+    temporary_name_counter: Mutex<u32>,
 }
 
 impl std::fmt::Debug for TagManager {
@@ -200,8 +203,36 @@ impl TagManager {
     }
 
     /// 永続化のために現在値を複製して返す。
+    ///
+    /// **一時タグ（#1769）は乗せない。** 定義そのものを落とし、付与表からもそのタグの ID を
+    /// 抜き（結果としてキーが空になった項目はキーごと落とす）、そのタグを指すルールも除く。
+    /// プロセスの寿命だけで使い捨てる作業セットを `tags.toml` に残さないためで、これが
+    /// 一時タグの「保存されない」を実現する唯一の関門になる——保存はここを通る 1 呼び出し
+    /// （`tag_controller.rs` の `repo.save(&store.snapshot())`）だけなので、ここで除けば
+    /// 呼び出し側は一時かどうかを意識しなくてよい。
+    ///
+    /// `next_id` は一時タグ分もそのまま残す。除いてしまうと、一時タグが使った番号を
+    /// 次回起動後の通常タグが再利用し、タブや履歴に残った `tag://t7` のような古い参照が
+    /// 別の（無関係な）タグを指してしまう事故になる。
     pub fn snapshot(&self) -> TagSnapshot {
-        self.lock().clone()
+        let guard = self.lock();
+        let temporary_ids: Vec<TagId> = guard
+            .tags
+            .iter()
+            .filter(|t| t.temporary)
+            .map(|t| t.id.clone())
+            .collect();
+        if temporary_ids.is_empty() {
+            return guard.clone();
+        }
+        let mut snapshot = guard.clone();
+        snapshot.tags.retain(|t| !t.temporary);
+        for ids in snapshot.assignments.values_mut() {
+            ids.retain(|id| !temporary_ids.contains(id));
+        }
+        snapshot.assignments.retain(|_, ids| !ids.is_empty());
+        snapshot.rules.retain(|r| !temporary_ids.contains(&r.tag));
+        snapshot
     }
 
     /// タグを新規作成し、その定義を返す。名前は前後の空白を落とす。
@@ -209,6 +240,11 @@ impl TagManager {
     /// 同名のタグを禁止しない。名前は表示のためだけの属性で、ID が別なら別のタグとして
     /// 一貫して動く——同名を弾くと、改名の途中経過（入れ替え）が通らなくなるほうが困る。
     pub fn create(&self, name: &str, color: TagColor) -> Tag {
+        self.create_with(name, color, false)
+    }
+
+    /// [`create`](Self::create) の本体。`temporary` を明示できる版（#1769）。
+    pub fn create_with(&self, name: &str, color: TagColor, temporary: bool) -> Tag {
         let mut guard = self.lock();
         // 空の状態（`load_state` を通っていない）でも 1 から始まるように繰り上げる。
         let highest = guard.tags.iter().filter_map(id_number).max().unwrap_or(0);
@@ -218,9 +254,49 @@ impl TagManager {
             id: TagId::new(format!("t{next}")),
             name: name.trim().to_string(),
             color,
+            temporary,
         };
         guard.tags.push(tag.clone());
         tag
+    }
+
+    /// 一時タグ（#1769）を作り、`keys` のすべてへ付与して返す。`keys` が空なら何も作らず
+    /// `None`（採番カウンターも進めない——使われない作業セットのために番号を消費しない）。
+    ///
+    /// 自動採番名は `tag-temporary-default-name`（セッション内カウンター、1 始まり・
+    /// 永続化しない）。色は常に Gray。
+    pub fn create_temporary(&self, keys: &[String]) -> Option<Tag> {
+        if keys.is_empty() {
+            return None;
+        }
+        let n = {
+            let mut counter = self
+                .temporary_name_counter
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *counter += 1;
+            *counter
+        };
+        let name = crate::fl!("tag-temporary-default-name", n = n);
+        let tag = self.create_with(&name, TagColor::Gray, true);
+        for key in keys {
+            self.assign(key, &tag.id);
+        }
+        Some(tag)
+    }
+
+    /// タグの一時／通常を切り替える。該当 ID が無ければ `false`。
+    ///
+    /// 現在値と同じ値を渡しても `true`（「切り替わったか」ではなく「反映できたか」を返す）。
+    /// `false` へ渡す（＝一時タグを通常へ昇格する）と、次回の保存で定義・付与・自動付与
+    /// ルールが `tags.toml` に載るようになる。
+    pub fn set_temporary(&self, id: &TagId, temporary: bool) -> bool {
+        let mut guard = self.lock();
+        let Some(tag) = guard.tags.iter_mut().find(|t| &t.id == id) else {
+            return false;
+        };
+        tag.temporary = temporary;
+        true
     }
 
     /// 表示名と色を差し替える。該当 ID が無ければ `false`。
@@ -601,6 +677,7 @@ mod tests {
             id: TagId::new("t1"),
             name: "作業中".to_string(),
             color: TagColor::Red,
+            temporary: false,
         };
         let mut assignments = HashMap::new();
         assignments.insert(r"C:\work\a.txt".to_string(), vec![TagId::new("t1")]);
@@ -627,6 +704,7 @@ mod tests {
                 id: TagId::new("t1"),
                 name: "a".to_string(),
                 color: TagColor::Red,
+                temporary: false,
             }],
             assignments,
             ..Default::default()
@@ -661,11 +739,13 @@ mod tests {
                     id: TagId::new("t1"),
                     name: "先".to_string(),
                     color: TagColor::Red,
+                    temporary: false,
                 },
                 Tag {
                     id: TagId::new("t1"),
                     name: "後".to_string(),
                     color: TagColor::Blue,
+                    temporary: false,
                 },
             ],
             assignments: HashMap::new(),
@@ -685,6 +765,7 @@ mod tests {
                 id: TagId::new("t7"),
                 name: "a".to_string(),
                 color: TagColor::Red,
+                temporary: false,
             }],
             assignments: HashMap::new(),
             ..Default::default()
@@ -770,6 +851,7 @@ mod tests {
                 id: TagId::new("t1"),
                 name: "作業中".to_string(),
                 color: TagColor::Red,
+                temporary: false,
             }],
             assignments: HashMap::new(),
             next_id: 2,
@@ -829,5 +911,82 @@ mod tests {
         let (mgr, red, _blue) = manager_with_two_tags();
         mgr.set_rules(vec![rule(&red, "*.txt")]);
         assert_eq!(mgr.snapshot().rules.len(), 1);
+    }
+
+    // ---- 一時タグ（#1769）----
+
+    /// 一時タグの定義・その付与・そのタグを指すルールは、保存用の `snapshot` から漏れない。
+    /// 同じキーに通常タグと一時タグの両方が付いていれば、通常タグだけが残る。
+    #[test]
+    fn snapshot_omits_temporary_tags_assignments_and_rules() {
+        let (mgr, red, _blue) = manager_with_two_tags();
+        mgr.assign(KEY, &red);
+        let temp = mgr.create_temporary(&[KEY.to_string()]).unwrap();
+        assert!(temp.temporary);
+        mgr.set_rules(vec![rule(&temp.id, "*.txt")]);
+
+        let snap = mgr.snapshot();
+        assert!(
+            snap.tags.iter().all(|t| t.id != temp.id),
+            "一時タグの定義は保存へ乗らない"
+        );
+        let assigned = snap.assignments.get(KEY).cloned().unwrap_or_default();
+        assert_eq!(assigned, vec![red], "通常タグの付与だけ残る");
+        assert!(
+            snap.rules.iter().all(|r| r.tag != temp.id),
+            "一時タグを指すルールは保存へ乗らない"
+        );
+    }
+
+    /// 一時タグが使った番号は、保存 → 再読み込みの後も再利用されない。再利用すると、
+    /// タブや履歴に残った `tag://t7` のような古い参照が別のタグを指してしまう。
+    #[test]
+    fn temporary_tag_number_is_not_reused_after_reload() {
+        let mgr = TagManager::new();
+        let temp = mgr.create_temporary(&[KEY.to_string()]).unwrap();
+
+        let reloaded = TagManager::new();
+        reloaded.load_state(mgr.snapshot());
+        let created = reloaded.create("通常", TagColor::Blue).id;
+        assert_ne!(created, temp.id);
+    }
+
+    /// キーが空なら何も作らない（カウンターも進めない）。
+    #[test]
+    fn create_temporary_with_no_keys_creates_nothing() {
+        let mgr = TagManager::new();
+        assert!(mgr.create_temporary(&[]).is_none());
+        assert!(mgr.tags().is_empty());
+    }
+
+    /// 作るたびに別の一時タグになる（自動採番名の番号そのものは `fl!` 越しなので下記の理由で見ない）。
+    ///
+    /// `fl!` は `LOADER` 未初期化のテスト環境ではキー名（引数展開前）を返すので、名前の
+    /// 完全一致では固定できない。ID が別で、どちらも一時タグであることを確認する。
+    #[test]
+    fn each_temporary_set_is_a_distinct_tag() {
+        let mgr = TagManager::new();
+        let first = mgr.create_temporary(&[KEY.to_string()]).unwrap();
+        let second = mgr
+            .create_temporary(&["file:///C:/work/b.txt".to_string()])
+            .unwrap();
+        assert_ne!(first.id, second.id, "別のタグとして作られる");
+        assert!(first.temporary);
+        assert!(second.temporary);
+    }
+
+    /// `set_temporary(false)` で通常タグへ昇格すると、以後の `snapshot` に定義と付与が出る。
+    #[test]
+    fn promoting_a_temporary_tag_persists_it() {
+        let mgr = TagManager::new();
+        let temp = mgr.create_temporary(&[KEY.to_string()]).unwrap();
+        assert!(mgr.set_temporary(&temp.id, false));
+
+        let snap = mgr.snapshot();
+        assert!(snap.tags.iter().any(|t| t.id == temp.id));
+        assert_eq!(
+            snap.assignments.get(KEY).cloned().unwrap_or_default(),
+            vec![temp.id]
+        );
     }
 }
