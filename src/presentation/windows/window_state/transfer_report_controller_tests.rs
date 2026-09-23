@@ -14,6 +14,7 @@ fn top(path: &str) -> TransferSource {
     TransferSource {
         dest_name: None,
         descend: None,
+        mask: None,
         name: path.file_name().unwrap().to_string_lossy().into_owned(),
         path,
         fs: fs(),
@@ -308,6 +309,24 @@ fn the_submitted_relative_dir_is_carried_over() {
     let item = descendant(r"C:\src\box", &["box"], r"C:\src\box\a.txt");
     let out = retry(&[src], &[item]);
     assert_eq!(out[0].rel_dir, vec!["group".to_string(), "box".to_string()]);
+}
+
+/// 保持フィルター（#2229）のマスクは、器の配下で失敗した行を再試行するときも引き継ぐ。
+/// 落とすと、再試行だけがマスクの無い展開になり、除外していたファイルまで運ばれる。
+///
+/// 落ちる条件: `retry_sources` のデフォルト分岐が `mask: None` を組む。
+#[test]
+fn retry_keeps_the_mask() {
+    let mut src = top(r"C:\src\box");
+    src.mask = Some("*.jpg".to_string());
+    let item = descendant(r"C:\src\box", &["box"], r"C:\src\box\broken.jpg");
+    let out = retry(&[src], &[item]);
+    assert_eq!(out.len(), 1);
+    assert_eq!(
+        out[0].mask.as_deref(),
+        Some("*.jpg"),
+        "器のマスクを再試行の行へ引き継ぐこと"
+    );
 }
 
 // ─── 降下集約（#1984）の再試行 ──────────────────────────────────────────

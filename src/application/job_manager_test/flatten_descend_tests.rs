@@ -64,6 +64,24 @@ fn marked_file(path: &str, joined: &str, fs: &Arc<dyn FileSystem>) -> TransferSo
         .with_flattened_name(rel(joined).as_ref(), &name, SEP)
 }
 
+/// 保持フィルター（#2229）のマスク付きフォルダー 1 件。`descend` は付けない
+/// （普通のコピー / 移動でフォルダーを選び、配下だけ照合語で絞る形）。
+fn masked_dir(path: &str, mask: &str, fs: &Arc<dyn FileSystem>) -> TransferSource {
+    let name = leaf(path);
+    TransferSource::all_from(vec![PathBuf::from(path)], vec![name], fs)
+        .remove(0)
+        .with_mask(Some(mask.to_string()))
+}
+
+/// マスク付き集中複写 / 集中移動のフォルダー 1 件（`descend` と `mask` を両方付ける）。
+fn masked_flatten_dir(path: &str, mask: &str, fs: &Arc<dyn FileSystem>) -> TransferSource {
+    let name = leaf(path);
+    TransferSource::all_from(vec![PathBuf::from(path)], vec![name], fs)
+        .remove(0)
+        .with_descend(Some(Descend::Flatten { separator: SEP }))
+        .with_mask(Some(mask.to_string()))
+}
+
 /// 引き上げ（#1439）を指示したフォルダー 1 件。名前は畳まない。
 fn lifted_dir(path: &str, fs: &Arc<dyn FileSystem>) -> TransferSource {
     let name = leaf(path);
@@ -1409,5 +1427,257 @@ fn lift_leaves_a_container_whose_listing_failed() {
     assert!(
         matches!(kind, UnfinishedKind::Failed { .. }),
         "列挙できなかった器は「運ぶつもりで運べなかった」: {kind:?}"
+    );
+}
+
+// ---- 保持フィルターによる範囲指定（#2229） ----
+
+/// **本 Issue の中核。** `descend` の指示は無い普通のコピーでも、マスクが付いていれば
+/// フォルダーは必ず辿り、ファイルは一致したものだけへ絞って運ぶ。階層は維持する
+/// （集中複写と違って名前は畳まない）。
+///
+/// 落ちる条件: マスクを無視して全部運ぶ／照合を外して一致しないファイルも運ぶ／階層を
+/// 畳んでしまう（名前へ折り込む）。
+#[test]
+fn masked_folder_keeps_hierarchy_with_matching_files_only() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let fs_dyn: Arc<dyn FileSystem> = fs.clone();
+    put_dir(
+        &fs,
+        "C:\\proj\\a",
+        &[("x.jpg", false), ("y.txt", false), ("sub", true)],
+    );
+    put_dir(&fs, "C:\\proj\\a\\sub", &[("z.jpg", false)]);
+
+    run_job(copy_job(
+        vec![masked_dir("C:\\proj\\a", "*.jpg", &fs_dyn)],
+        &fs_dyn,
+    ))
+    .expect("コピーは成功するべき");
+
+    let mut groups = copied(&fs);
+    groups.sort_by(|a, b| a.1.cmp(&b.1));
+    assert_eq!(
+        groups,
+        vec![
+            (
+                vec![PathBuf::from("C:\\proj\\a\\x.jpg")],
+                PathBuf::from("D:\\out\\a"),
+            ),
+            (
+                vec![PathBuf::from("C:\\proj\\a\\sub\\z.jpg")],
+                PathBuf::from("D:\\out\\a\\sub"),
+            ),
+        ],
+        "y.txt は運ばれず、階層はそのまま宛先へ再現される"
+    );
+}
+
+/// 一致するファイルが 1 件も無いフォルダー（元から空、または一致ゼロの枝）は、宛先に
+/// 空の器を作らせない（項目ゼロ）。エラーにもしない。
+///
+/// 落ちる条件: 一致ゼロの枝でも器を作る／展開が `Err` を返す。
+#[test]
+fn masked_folder_does_not_create_folders_without_matches() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let fs_dyn: Arc<dyn FileSystem> = fs.clone();
+    put_dir(
+        &fs,
+        "C:\\proj\\a",
+        &[("empty", true), ("other", true)],
+    );
+    put_dir(&fs, "C:\\proj\\a\\empty", &[]);
+    put_dir(&fs, "C:\\proj\\a\\other", &[("w.txt", false)]);
+
+    let res = run_job(copy_job(
+        vec![masked_dir("C:\\proj\\a", "*.jpg", &fs_dyn)],
+        &fs_dyn,
+    ));
+    res.expect("一致ゼロでもジョブは成功するべき");
+
+    assert!(
+        copied(&fs).is_empty(),
+        "1 件も一致しないので何も転送しない: {:?}",
+        copied(&fs)
+    );
+}
+
+/// move の後始末（#2029）は、**実際にファイルを運び出したフォルダーだけ**を消す。元から
+/// 空だった枝や、一致ゼロで空のまま残った枝は消さない——利用者がマスクで意図的に除いた
+/// 場所を、たまたま空だったからと後始末で消してはいけない。
+///
+/// 落ちる条件: マスクなしの降下集約と同じく無条件に消す（`empty` / `other` まで消える）。
+#[test]
+fn masked_move_removes_only_folders_it_emptied() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let fs_dyn: Arc<dyn FileSystem> = fs.clone();
+    put_dir(
+        &fs,
+        "C:\\proj\\a",
+        &[("x.jpg", false), ("empty", true), ("other", true)],
+    );
+    put_dir(&fs, "C:\\proj\\a\\empty", &[]);
+    put_dir(&fs, "C:\\proj\\a\\other", &[("w.txt", false)]);
+
+    run_job(move_job(
+        vec![masked_dir("C:\\proj\\a", "*.jpg", &fs_dyn)],
+        &fs_dyn,
+    ))
+    .expect("移動は成功するべき");
+
+    assert_eq!(
+        removed(&fs),
+        vec![PathBuf::from("C:\\proj\\a")],
+        "一致ファイルを運び出したフォルダーだけを消す（empty / other は残す）"
+    );
+}
+
+/// マスクで絞った子の配置は、通常の降下と同じ規約で出所の実位置を積む（#2033）。Undo が
+/// 戻す先はこの `origin`。
+///
+/// 落ちる条件: 配置を積まない／`origin` を導けないことにする（別名コピーでない通常の
+/// マスク付き転送で Undo が丸ごと非可逆へ落ちる）。
+#[test]
+fn masked_placements_carry_origin_for_undo() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let fs_dyn: Arc<dyn FileSystem> = fs.clone();
+    put_dir(&fs, "C:\\proj\\a", &[("sub", true)]);
+    put_dir(&fs, "C:\\proj\\a\\sub", &[("z.jpg", false)]);
+
+    let info = run_job_undo(move_job(
+        vec![masked_dir("C:\\proj\\a", "*.jpg", &fs_dyn)],
+        &fs_dyn,
+    ));
+
+    assert_eq!(
+        origin_of_src(&info, "C:\\proj\\a\\sub\\z.jpg"),
+        Some((
+            vec!["a".to_string(), "sub".to_string()],
+            "z.jpg".to_string()
+        )),
+        "出所での居場所は実名の階層列"
+    );
+}
+
+/// [`Descend::Flatten`]（集中複写 / 集中移動）にマスクを付けると、名前は畳んだままファイルを
+/// 絞る。
+///
+/// 落ちる条件: マスクを無視して `y.txt` も畳んで運ぶ。
+#[test]
+fn flatten_with_mask_skips_non_matching() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let fs_dyn: Arc<dyn FileSystem> = fs.clone();
+    put_dir(&fs, "C:\\proj\\a", &[("x.jpg", false), ("y.txt", false)]);
+
+    run_job(copy_job(
+        vec![masked_flatten_dir("C:\\proj\\a", "*.jpg", &fs_dyn)],
+        &fs_dyn,
+    ))
+    .expect("コピーは成功するべき");
+
+    assert_eq!(
+        copied(&fs),
+        vec![(
+            vec![PathBuf::from("C:\\proj\\a\\x.jpg")],
+            PathBuf::from("D:\\out"),
+        )],
+        "y.txt は畳まれず運ばれもしない"
+    );
+    assert_eq!(dest_names(&fs), vec![vec![Some("a_x.jpg".to_string())]]);
+}
+
+/// マスクがファイルそのものに付いていても絞らない——利用者が明示的に選んだ項目は、名前が
+/// マスクに一致しなくてもそのまま運ぶ。
+///
+/// 落ちる条件: トップレベルのファイルにも照合をかけて落としてしまう。
+#[test]
+fn mask_on_a_top_level_file_passes_it_through() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let fs_dyn: Arc<dyn FileSystem> = fs.clone();
+    fs.set_read_data(PathBuf::from("C:\\proj\\note.txt"), b"x".to_vec());
+
+    let item = TransferSource::all_from(
+        vec![PathBuf::from("C:\\proj\\note.txt")],
+        vec!["note.txt".to_string()],
+        &fs_dyn,
+    )
+    .remove(0)
+    .with_mask(Some("*.jpg".to_string()));
+
+    run_job(copy_job(vec![item], &fs_dyn)).expect("コピーは成功するべき");
+
+    assert_eq!(
+        copied(&fs),
+        vec![(
+            vec![PathBuf::from("C:\\proj\\note.txt")],
+            PathBuf::from("D:\\out"),
+        )],
+        "マスクに一致しない名前でも、選んだファイルそのものは運ぶ"
+    );
+}
+
+/// [`Descend::Lift`]（引き上げ）はマスクを無視する（#2229 M1）。直下の子は一致に関わらず
+/// 全部運ぶ。
+///
+/// 落ちる条件: 引き上げでも一致しない子を落としてしまう。
+#[test]
+fn lift_ignores_mask() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let fs_dyn: Arc<dyn FileSystem> = fs.clone();
+    put_dir(&fs, "C:\\p\\sub", &[("a.txt", false), ("b.jpg", false)]);
+
+    let item = TransferSource::all_from(
+        vec![PathBuf::from("C:\\p\\sub")],
+        vec!["sub".to_string()],
+        &fs_dyn,
+    )
+    .remove(0)
+    .with_descend(Some(Descend::Lift))
+    .with_mask(Some("*.jpg".to_string()));
+
+    run_job(move_job(vec![item], &fs_dyn)).expect("移動は成功するべき");
+
+    assert_eq!(
+        moved(&fs),
+        vec![(
+            vec![
+                PathBuf::from("C:\\p\\sub\\a.txt"),
+                PathBuf::from("C:\\p\\sub\\b.jpg"),
+            ],
+            PathBuf::from("D:\\out"),
+        )],
+        "マスクに関わらず直下の子を全部運ぶ"
+    );
+}
+
+/// 別名コピー / 移動（トップの `dest_name` が別名）でも、マスクで絞った配下の宛先階層は
+/// **その別名**を土台にする——出所の実名 `a` ではなく、利用者が名指しした `b` の下に置く。
+///
+/// 落ちる条件: 宛先階層の頭に出所の実名を使ってしまう（利用者が指定した別名が反映されない）。
+#[test]
+fn masked_rel_dir_follows_the_renamed_top() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let fs_dyn: Arc<dyn FileSystem> = fs.clone();
+    put_dir(&fs, "C:\\proj\\a", &[("x.jpg", false)]);
+
+    let item = TransferSource::all_from(
+        vec![PathBuf::from("C:\\proj\\a")],
+        vec!["a".to_string()],
+        &fs_dyn,
+    )
+    .remove(0)
+    .with_new_name("b")
+    .expect("`b` は生成可能な名前")
+    .with_mask(Some("*.jpg".to_string()));
+
+    run_job(copy_job(vec![item], &fs_dyn)).expect("コピーは成功するべき");
+
+    assert_eq!(
+        copied(&fs),
+        vec![(
+            vec![PathBuf::from("C:\\proj\\a\\x.jpg")],
+            PathBuf::from("D:\\out\\b"),
+        )],
+        "宛先の階層は別名 `b` の下に切られる"
     );
 }

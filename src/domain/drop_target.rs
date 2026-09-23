@@ -189,6 +189,7 @@ mod tests {
                 fs: (*fs).clone(),
                 rel_dir: Vec::new(),
                 descend: None,
+                mask: None,
             })
             .collect()
     }

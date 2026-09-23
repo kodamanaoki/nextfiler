@@ -3438,6 +3438,7 @@ impl FileOperationController {
                 // 配置は `apply_placement` が後から載せる（この経路は必ず `Flat` へ倒れる）。
                 dest_name: None,
                 descend: None,
+                mask: None,
             });
         }
         if let Some(first_name) = first_unresolved_name {

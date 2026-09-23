@@ -4876,6 +4876,7 @@ mod tests {
             let sources = vec![TransferSource {
                 dest_name: None,
                 descend: None,
+                mask: None,
                 path: std::path::PathBuf::from("C:\\src\\a.txt"),
                 name: "a.txt".to_string(),
                 fs: fs.clone(),
@@ -4972,6 +4973,7 @@ mod tests {
         let sources = vec![TransferSource {
             dest_name: None,
             descend: None,
+            mask: None,
             path: std::path::PathBuf::from("C:\\src\\a.txt"),
             name: "a.txt".to_string(),
             fs: fs.clone(),
