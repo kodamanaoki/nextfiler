@@ -1089,6 +1089,25 @@ pub struct UnfinishedItem {
     /// **トップレベル項目の名前から始まる。** `box` を運んで `box/inner/b.txt` が残ったなら
     /// `["box", "inner"]`——再試行の着地点が `宛先/box/inner/b.txt` になる。空 ＝ 宛先直下
     /// （トップレベル項目そのもの）。
+    ///
+    /// # 読み方は投入した項目の `descend` が決める
+    ///
+    /// 列の形は同じでも、**意味は行ではなく投入時トップレベル項目（[`top_src`](Self::top_src)
+    /// で引き当てる `TransferSource`）の `descend` で決まる**。上の「サブフォルダー」は
+    /// `descend` が [`Descend::Flatten`] 以外のとき。
+    ///
+    /// 集中複写 / 集中移動（[`Descend::Flatten`]、#1984）の行では、同じ列が
+    /// **畳み済み接頭辞**になる。先頭は器の宛先名、続きは降りた枝のフォルダー名で、宛先に
+    /// サブフォルダーは切らずに**名前の頭へ畳む**——`["img", "broken"]` の `x.png` は
+    /// `宛先/img_broken_x.png` へ戻る（サブフォルダーとして読んで `宛先/img/broken/` を
+    /// 作ると、この機能が避けている形になる）。空は**起点そのもの**（降りる前に引けなかった
+    /// フォルダー, #2233）で、器の宛先名は投入時のものを採る。
+    ///
+    /// - 読み替える箇所: `transfer_report_controller::retry_sources` が `descend` で分岐し、
+    ///   畳む側は `descended_retry`。
+    /// - 記録する箇所: `flatten_descend::folded_prefix` / `failed_listing_prefix`。
+    ///   名前に反して集中複写専用ではなく、保持フィルター（#2229）と除外（#1406）の展開も
+    ///   同じ関数で積む——そちらは `descend` を持たないので、サブフォルダーとして読まれる。
     pub rel_dir: Vec<String>,
     pub kind: UnfinishedKind,
 }
