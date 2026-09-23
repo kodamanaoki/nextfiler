@@ -8,8 +8,11 @@
 //! ワイルドカードの読み方自体は一括リネーム・フィルター・検索と共通の
 //! [`wildcard_to_regex`] に委ねる（アプリ全体で 1 つに保つ）。
 //!
-//! M1（#1406 の土台）ではこの型と [`TransferSource::subtree`](crate::domain::file_system::TransferSource::subtree)
-//! への昇格までを行い、除外の展開そのもの（`flatten_descend` での実際の絞り込み）は M2 で足す。
+//! 照合は**名前 1 段**だけ（パスの階層は書けない）。転送では
+//! [`SubtreeFilter::Exclude`](crate::domain::file_system::SubtreeFilter::Exclude) として
+//! [`TransferSource::subtree`](crate::domain::file_system::TransferSource::subtree) に載り、
+//! 展開は `flatten_descend::expand_excluded` が行う。検索の `exclude:` トークン（#1400）も
+//! この型を値の解析に使える形にしてある。
 
 use regex::RegexBuilder;
 

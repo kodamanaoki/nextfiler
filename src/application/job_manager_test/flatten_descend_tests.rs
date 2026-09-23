@@ -2005,3 +2005,254 @@ fn filtered_delete_scan_job_records_files_and_unfinished_count() {
         "列挙できなかったフォルダーの件数が書き込まれる"
     );
 }
+
+// ---- 除外パターン（#1406） ----
+
+/// 除外パターン付きのフォルダー 1 件（`descend` は付けない。普通のコピー / 移動の形）。
+fn excluded_dir(path: &str, patterns: &str, fs: &Arc<dyn FileSystem>) -> TransferSource {
+    let name = leaf(path);
+    let patterns = crate::domain::exclude_patterns::ExcludePatterns::parse(patterns)
+        .expect("読めるパターン")
+        .expect("空でないパターン");
+    TransferSource::all_from(vec![PathBuf::from(path)], vec![name], fs)
+        .remove(0)
+        .with_subtree(Some(SubtreeFilter::Exclude(patterns)))
+}
+
+/// 宛先に作ったフォルダー（`(親, 名前)`）。
+fn created_dirs(fs: &MockFileSystem) -> Vec<(PathBuf, String)> {
+    fs.calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|c| match c {
+            CallLog::CreateDir(parent, name) => Some((parent.clone(), name.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// 運んだ出所パスを平らに並べる（呼び出しの区切りは見ない）。
+fn copied_srcs(fs: &MockFileSystem) -> Vec<PathBuf> {
+    let mut srcs: Vec<PathBuf> = copied(fs).into_iter().flat_map(|(s, _)| s).collect();
+    srcs.sort();
+    srcs
+}
+
+/// 典型形: `src/{a.txt, b.tmp, empty/, node_modules/x.js, sub/c.tmp, keep/d.txt}`。
+fn put_typical_tree(fs: &MockFileSystem) {
+    put_dir(
+        fs,
+        "C:\\p\\src",
+        &[
+            ("a.txt", false),
+            ("b.tmp", false),
+            ("empty", true),
+            ("node_modules", true),
+            ("sub", true),
+            ("keep", true),
+        ],
+    );
+    put_dir(fs, "C:\\p\\src\\empty", &[]);
+    put_dir(fs, "C:\\p\\src\\node_modules", &[("x.js", false)]);
+    put_dir(fs, "C:\\p\\src\\sub", &[("c.tmp", false)]);
+    put_dir(fs, "C:\\p\\src\\keep", &[("d.txt", false)]);
+}
+
+/// 除外に当たるフォルダーへは降りない（列挙すらしない）。
+///
+/// 落ちる条件: 除外フォルダーも辿ってから中身を捨てる形（`node_modules` の巨大な木を
+/// 丸ごと列挙する）。
+#[test]
+fn excluded_dir_is_not_descended() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let fs_dyn: Arc<dyn FileSystem> = fs.clone();
+    put_typical_tree(&fs);
+
+    run_job(copy_job(
+        vec![excluded_dir("C:\\p\\src", "*.tmp;node_modules/", &fs_dyn)],
+        &fs_dyn,
+    ))
+    .expect("ジョブは成功するべき");
+
+    assert!(
+        !listed(&fs).contains(&PathBuf::from("C:\\p\\src\\node_modules")),
+        "除外フォルダーを列挙した: {:?}",
+        listed(&fs)
+    );
+    let srcs = copied_srcs(&fs);
+    for gone in [
+        "C:\\p\\src\\b.tmp",
+        "C:\\p\\src\\node_modules",
+        "C:\\p\\src\\sub\\c.tmp",
+    ] {
+        assert!(
+            !srcs.contains(&PathBuf::from(gone)),
+            "{gone} は除外されるべき: {srcs:?}"
+        );
+    }
+}
+
+/// 除外に当たるものを含まない枝はフォルダーのまま 1 項目で運ぶ（空のフォルダーも残る）。
+///
+/// 落ちる条件: 全部ファイルへ分解する（`keep` が `keep\d.txt` に、空の `empty` が消える）。
+#[test]
+fn untainted_subtree_stays_one_item() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let fs_dyn: Arc<dyn FileSystem> = fs.clone();
+    put_typical_tree(&fs);
+
+    run_job(copy_job(
+        vec![excluded_dir("C:\\p\\src", "*.tmp;node_modules/", &fs_dyn)],
+        &fs_dyn,
+    ))
+    .expect("ジョブは成功するべき");
+
+    assert_eq!(
+        copied_srcs(&fs),
+        vec![
+            PathBuf::from("C:\\p\\src\\a.txt"),
+            PathBuf::from("C:\\p\\src\\empty"),
+            PathBuf::from("C:\\p\\src\\keep"),
+        ],
+        "汚れていない枝はフォルダー 1 項目、汚れた `sub` は除外物しか持たない"
+    );
+    // 起点の直下の項目は宛先 `D:\out\src` へ（階層を保つ）。
+    for (_, dest) in copied(&fs) {
+        assert_eq!(dest, PathBuf::from("D:\\out\\src"));
+    }
+}
+
+/// 中身が全部除外されたフォルダーも、宛先には空で作る（「除外分だけ欠けた複製」）。
+///
+/// 落ちる条件: 運ぶ項目の無いフォルダーは器ごと消える（`ensure_dirs` を作らない）。
+#[test]
+fn emptied_dir_is_ensured() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let fs_dyn: Arc<dyn FileSystem> = fs.clone();
+    put_typical_tree(&fs);
+
+    run_job(copy_job(
+        vec![excluded_dir("C:\\p\\src", "*.tmp;node_modules/", &fs_dyn)],
+        &fs_dyn,
+    ))
+    .expect("ジョブは成功するべき");
+
+    let created = created_dirs(&fs);
+    assert!(
+        created.contains(&(PathBuf::from("D:\\out\\src"), "sub".to_string())),
+        "中身が全部除外された `sub` を宛先に作るべき: {created:?}"
+    );
+    assert!(
+        !created.iter().any(|(_, name)| name == "node_modules"),
+        "除外したフォルダーは作らない: {created:?}"
+    );
+}
+
+/// 除外が 1 件も当たらなければ、起点は絞り込みなしのフォルダー 1 項目のまま（従来の転送と同じ形）。
+///
+/// 落ちる条件: 当たらなくても分解する／絞り込みを付けたまま流して二度展開する。
+#[test]
+fn nothing_excluded_keeps_the_folder_whole() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let fs_dyn: Arc<dyn FileSystem> = fs.clone();
+    put_dir(&fs, "C:\\p\\src", &[("a.txt", false), ("keep", true)]);
+    put_dir(&fs, "C:\\p\\src\\keep", &[("d.txt", false)]);
+
+    run_job(copy_job(
+        vec![excluded_dir("C:\\p\\src", "*.tmp", &fs_dyn)],
+        &fs_dyn,
+    ))
+    .expect("ジョブは成功するべき");
+
+    assert_eq!(
+        copied(&fs),
+        vec![(vec![PathBuf::from("C:\\p\\src")], PathBuf::from("D:\\out"))]
+    );
+    assert!(created_dirs(&fs).is_empty(), "器を別に作らない");
+}
+
+/// 移動は除外物を出所に残し、後始末（#2029）で出所フォルダーを消しに行かない。
+///
+/// 落ちる条件: 降りたフォルダーを `opened` へ積む（除外物ごと消す試みが走る）。
+#[test]
+fn excluded_move_pushes_no_opened() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let fs_dyn: Arc<dyn FileSystem> = fs.clone();
+    put_typical_tree(&fs);
+
+    run_job(move_job(
+        vec![excluded_dir("C:\\p\\src", "*.tmp;node_modules/", &fs_dyn)],
+        &fs_dyn,
+    ))
+    .expect("ジョブは成功するべき");
+
+    let mut srcs: Vec<PathBuf> = moved(&fs).into_iter().flat_map(|(s, _)| s).collect();
+    srcs.sort();
+    assert_eq!(
+        srcs,
+        vec![
+            PathBuf::from("C:\\p\\src\\a.txt"),
+            PathBuf::from("C:\\p\\src\\empty"),
+            PathBuf::from("C:\\p\\src\\keep"),
+        ]
+    );
+    assert!(
+        removed(&fs).is_empty(),
+        "後始末を呼ばない: {:?}",
+        removed(&fs)
+    );
+}
+
+/// 運んだ項目（ファイルもフォルダーのままの枝も）には出所での居場所が積まれる（Undo 用）。
+///
+/// 落ちる条件: フォルダーのまま運んだ枝の配置が欠ける（移動の Undo が非可逆へ倒れる）。
+#[test]
+fn excluded_placements_cover_dir_items() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let fs_dyn: Arc<dyn FileSystem> = fs.clone();
+    put_typical_tree(&fs);
+    put_dir(&fs, "C:\\p\\src\\sub", &[("c.tmp", false), ("inner", true)]);
+    put_dir(&fs, "C:\\p\\src\\sub\\inner", &[("e.txt", false)]);
+
+    let info = run_job_undo(move_job(
+        vec![excluded_dir("C:\\p\\src", "*.tmp;node_modules/", &fs_dyn)],
+        &fs_dyn,
+    ));
+
+    assert_eq!(
+        origin_of_src(&info, "C:\\p\\src\\keep"),
+        Some((vec!["src".to_string()], "keep".to_string()))
+    );
+    assert_eq!(
+        origin_of_src(&info, "C:\\p\\src\\sub\\inner"),
+        Some((
+            vec!["src".to_string(), "sub".to_string()],
+            "inner".to_string()
+        ))
+    );
+}
+
+/// 列挙に失敗した枝は運ばず一覧へ載せる（中を読めないので除外を保証できない）。
+///
+/// 落ちる条件: 読めなかった枝をフォルダーのまま運ぶ（除外物を素通しで運びうる）。
+#[test]
+fn excluded_listing_failure_is_reported_not_carried() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let fs_dyn: Arc<dyn FileSystem> = fs.clone();
+    // `locked` は一覧に現れるが中身を登録しない（＝`list_directory` が失敗する）。
+    put_dir(&fs, "C:\\p\\src", &[("a.txt", false), ("locked", true)]);
+
+    let (res, unfinished) = run_job_unfinished(copy_job(
+        vec![excluded_dir("C:\\p\\src", "*.tmp", &fs_dyn)],
+        &fs_dyn,
+    ));
+    res.expect("ジョブは成功するべき");
+
+    assert_eq!(copied_srcs(&fs), vec![PathBuf::from("C:\\p\\src\\a.txt")]);
+    let row = unfinished
+        .iter()
+        .find(|u| u.src == Path::new("C:\\p\\src\\locked"))
+        .expect("読めなかった枝は一覧に載る");
+    assert_eq!(row.rel_dir, vec!["src".to_string()]);
+}

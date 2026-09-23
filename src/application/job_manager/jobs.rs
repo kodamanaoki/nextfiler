@@ -1600,6 +1600,7 @@ impl FileJob for CopyJob {
             items,
             placements,
             opened: _,
+            ensure_dirs,
         } = expansion;
 
         // ジョブ全体で 1 つの ConflictResolver を共有し、「すべて上書き/スキップ」を全グループへ及ぼす。
@@ -1629,6 +1630,11 @@ impl FileJob for CopyJob {
         // `undo.finish()` を通す（#544）。`?` で早期 return すると finish を飛ばして部分成果を
         // 失うため、可変借用を閉じたクロージャでループを実行し、結果を捕捉してから finish する。
         let result = (|| -> Result<(), AppError> {
+            // 除外の展開（#1406）で中身が全部除外されたフォルダーは運ぶ項目を持たないので、
+            // グループより先に宛先へ器だけ作る（作成先はグループと同じキャッシュで共有する）。
+            for rel_dir in &ensure_dirs {
+                ensure_dest_subdir(self.dest_fs.as_ref(), &self.dest, rel_dir, &mut dir_cache)?;
+            }
             for group in groups {
                 let src_fs = group.fs.clone();
                 let rel_dir = group.rel_dir.clone();
@@ -1801,6 +1807,7 @@ impl FileJob for MoveJob {
             items,
             placements,
             opened,
+            ensure_dirs,
         } = expansion;
 
         // ジョブ全体で 1 つの ConflictResolver を共有する（Copy と同様。件数は展開後）。
@@ -1822,6 +1829,11 @@ impl FileJob for MoveJob {
         // Copy と同様、途中失敗しても完了済みの宛先を Undo 基盤へ運べるよう、結果に関わらず
         // 最後に `undo.finish()` を通す（#544）。可変借用を閉じたクロージャでループを実行する。
         let result = (|| -> Result<(), AppError> {
+            // 除外の展開（#1406）で中身が全部除外されたフォルダーは運ぶ項目を持たないので、
+            // グループより先に宛先へ器だけ作る（作成先はグループと同じキャッシュで共有する）。
+            for rel_dir in &ensure_dirs {
+                ensure_dest_subdir(self.dest_fs.as_ref(), &self.dest, rel_dir, &mut dir_cache)?;
+            }
             for group in groups {
                 let src_fs = group.fs.clone();
                 let rel_dir = group.rel_dir.clone();

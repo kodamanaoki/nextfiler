@@ -330,6 +330,26 @@ fn retry_keeps_the_mask() {
     );
 }
 
+/// 除外パターン（#1406）付きの器から出た行（列挙に失敗した枝）を再試行しても、除外は残る。
+///
+/// 落ちる条件: 再試行が包含マスクだけを引き継ぎ、除外を落とす（読めなかった枝の再試行で
+/// `node_modules` ごと運ぶ）。
+#[test]
+fn retry_inherits_exclude() {
+    let patterns = crate::domain::exclude_patterns::ExcludePatterns::parse("node_modules/")
+        .unwrap()
+        .unwrap();
+    let mut src = top(r"C:\src\box");
+    src.subtree = Some(SubtreeFilter::Exclude(patterns.clone()));
+    let item = descendant(r"C:\src\box", &["box"], r"C:\src\box\locked");
+    let out = retry(&[src], &[item]);
+    assert_eq!(out.len(), 1);
+    match &out[0].subtree {
+        Some(SubtreeFilter::Exclude(p)) => assert_eq!(p, &patterns),
+        other => panic!("除外を再試行の行へ引き継ぐこと: {other:?}"),
+    }
+}
+
 /// マスク付き最上位フォルダー**自身**の列挙失敗（`rel_dir` 空・`src == top_src`）を再試行
 /// すると、着地先は投入時と同じ器の下（`rel_dir` は `owner.rel_dir` のまま）。
 ///
