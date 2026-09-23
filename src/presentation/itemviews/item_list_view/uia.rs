@@ -538,6 +538,12 @@ fn toggle_state_variant(checked: bool) -> VARIANT {
 /// はその外で呼ぶ（[`uia`](self) モジュール冒頭「寿命と再入」と同じ理由）。**Toggle パターンを
 /// 名乗らない行には送らない**——ツリー（チェックを持たない）と保護行（`..`。
 /// `controller::is_protected`、[`row`](super::row) の `GetPatternProvider` と同じ判定）。
+///
+/// [`accessible::CheckEvents::Rows`] の各 index は `take_check_changes` を採った時点では存在した
+/// 行でも、この関数を呼ぶまでの間にグループが折りたたまれて表示順から消えていることがある
+/// （`accessible::child_id_of` が `None` を返す＝MSAA 側の `notify_changes` が `check_children` を
+/// 絞るのと同じ判定）。揃えておかないと、UIA 側だけが存在しない行へプロバイダーを作ろうとして
+/// 空振りする。
 fn notify_check_changes(hwnd: HWND, checks: &accessible::CheckEvents) {
     struct Change {
         index: usize,
@@ -554,9 +560,12 @@ fn notify_check_changes(hwnd: HWND, checks: &accessible::CheckEvents) {
         let Some(model) = state.model.as_deref() else {
             return;
         };
+        let groups = state.layouter.group_layout();
         let rows: Vec<(usize, bool)> = match checks {
             accessible::CheckEvents::None => Vec::new(),
-            // `Rows` の記録は実際に変わった行だけなので、旧値は新値の反転で確実に正しい。
+            // `SelectionManager::take_check_changes` は「区間の開始時点から現在値まで実際に
+            // 反転した行」だけを `Items` として返す（差し引き済み）。よって `Rows` に載る行は
+            // 必ず反転しており、旧値は新値の反転で確実に正しい。
             accessible::CheckEvents::Rows(rows) => rows.iter().map(|&i| (i, false)).collect(),
             // `FocusRow` は縮退通知（何が変わったか特定できない）なので旧値は「不明」。
             accessible::CheckEvents::FocusRow(index) => vec![(*index, true)],
@@ -564,6 +573,7 @@ fn notify_check_changes(hwnd: HWND, checks: &accessible::CheckEvents) {
         rows.into_iter()
             .filter(|&(index, _)| {
                 index < model.count()
+                    && accessible::child_id_of(accessible::Target::Item(index), groups).is_some()
                     && !crate::presentation::itemviews::controller::is_protected(model, index)
             })
             .map(|(index, unknown_old)| {

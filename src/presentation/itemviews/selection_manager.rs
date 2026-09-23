@@ -13,7 +13,7 @@
 //! - **チェック集合**（state image 相当）— Space・全選択・チェックボックスが操作する、ファイル
 //!   操作の対象集合。
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// 選択状態一式の写し（#838）。
 ///
@@ -139,45 +139,85 @@ impl ChangeLog {
     }
 }
 
-/// チェック集合の変化を**常時**記録する [`ChangeLog`]（#2237）。
+/// チェック集合の変化を**常時**記録するログ（#2237）。
 ///
-/// [`ChangeLog`] は入力 1 回を [`SelectionManager::track_changes`] で囲った間だけ記録するが、
-/// アクセシビリティ通知はコントローラーの入口を経由しない書き込み（`ItemModel` の差し替え等）
-/// でも取りこぼしたくない。`tracking` を常に `true` で固定するためだけの手書き `Default`。
-#[derive(Debug)]
-struct CheckLog(ChangeLog);
-
-impl Default for CheckLog {
-    fn default() -> Self {
-        Self(ChangeLog {
-            tracking: true,
-            items: BTreeSet::new(),
-            overflow: false,
-        })
-    }
+/// [`ChangeLog`] は「触れた行」をそのまま記録として使う（触れたが最終的に変わっていない行は
+/// [`ChangeLog::mark`] 側で弾かない）。チェックの通知は「実際に反転した行」でなければならない
+/// ——ラバーバンド（`clear_checks` → `set_checked` を毎マウス移動で繰り返す）や Shift 範囲選択の
+/// 張り直し（`clear_checks` → `extend_checks_over_range`）は、同じ行へ何度も触れた末に最終的な
+/// 値が変わっていないことが普通に起きる。そこで、[`Self::mark`] では**行ごとに最初に触れた時点の
+/// 値**だけを控え、[`Self::take`] で現在値と差し引いた行だけを返す。
+///
+/// [`ChangeLog`] と違い `track_changes` の囲いを持たない（常に記録する）。アクセシビリティ通知は
+/// コントローラーの入口を経由しない書き込み（`ItemModel` の差し替え等）でも取りこぼしたくないため。
+#[derive(Debug, Default)]
+struct CheckLog {
+    /// 行ごとに最初に触れた時点のチェック値。既に記録済みの行は上書きしない
+    /// （`entry().or_insert`）。同じ行に何度触れても、比較対象は常に「この記録区間が始まった
+    /// 時点の値」のまま——最終的な現在値との差し引きで、往復した行は自然に消える。
+    before: BTreeMap<usize, bool>,
+    /// 上限を超えた（＝全面へ倒す）。
+    overflow: bool,
 }
 
 impl CheckLog {
-    /// 項目 `index` のチェックが変わったと記録する。
-    fn mark(&mut self, index: usize) {
-        self.0.mark(index);
+    /// 項目 `index` に触れたと記録する。`before` は**書き込む直前**のチェック値。
+    fn mark(&mut self, index: usize, before: bool) {
+        if self.overflow {
+            return;
+        }
+        self.before.entry(index).or_insert(before);
+        if self.before.len() > MAX_CHANGED_ITEMS {
+            self.mark_full();
+        }
     }
 
-    /// `len` 件の集合をまとめて記録する。
-    fn mark_all(&mut self, len: usize, indices: impl IntoIterator<Item = usize>) {
-        self.0.mark_all(len, indices);
+    /// `len` 件の集合をまとめて記録する（各要素は `(index, 書き込み直前の値)`）。
+    ///
+    /// **件数を先に見て倒す**（[`ChangeLog::mark_all`] と同じ理由）。10 万件を全チェックした
+    /// 状態からの `clear_checks` のように、記録する側が上限を大きく超えることは普通に起きる。
+    /// `mark` の中で気付く形だと、そこまでの走査が積まれてしまう。
+    fn mark_all(&mut self, len: usize, indices: impl IntoIterator<Item = (usize, bool)>) {
+        if self.overflow {
+            return;
+        }
+        if len > MAX_CHANGED_ITEMS {
+            self.mark_full();
+            return;
+        }
+        for (index, before) in indices {
+            self.mark(index, before);
+        }
     }
 
-    /// 全面へ倒す。
+    /// 全面へ倒す。以後の記録は積まない（積んでも使わないため捨てる）。
     fn mark_full(&mut self) {
-        self.0.mark_full();
+        self.overflow = true;
+        self.before.clear();
     }
 
-    /// 記録を取り出し、記録状態は維持したまま終える（常時記録なので囲いが無い）。
-    fn take(&mut self) -> ItemChanges {
-        let changes = self.0.take();
-        self.0.tracking = true;
-        changes
+    /// 記録を、現在のチェック集合 `checked` と差し引いた [`ItemChanges`] として取り出す。
+    /// 記録状態は取り出し後も維持する（常時記録なので囲いが無い）。
+    ///
+    /// **1 メッセージ内の全消し→付け直しを差し引く**。`before` に載る行は「区間の開始時点」の
+    /// 値なので、現在値と一致する行（触れたが最終的に変わっていない）は結果に含めない。
+    /// `Items` に載る行は必ず、区間の開始時点から反転している。
+    fn take(&mut self, checked: &BTreeSet<usize>) -> ItemChanges {
+        let log = std::mem::take(self);
+        if log.overflow {
+            return ItemChanges::Full;
+        }
+        let items: Vec<usize> = log
+            .before
+            .into_iter()
+            .filter(|&(index, before)| checked.contains(&index) != before)
+            .map(|(index, _)| index)
+            .collect();
+        if items.is_empty() {
+            ItemChanges::None
+        } else {
+            ItemChanges::Items(items)
+        }
     }
 }
 
@@ -213,24 +253,12 @@ pub struct SelectionManager {
     /// 件数の比較では足りず、この 2 メソッドを通す規約にしているのは、**並びを変える側に「通知を
     /// 覚える」責務を持たせない**ため。経路が増えても、選択を追従させるためにどのみちここを通る。
     structure_epoch: u64,
-    /// チェック集合が変わるたびに進むカウンタ（#2237）。
-    ///
-    /// [`epoch`](Self::epoch) はハイライト選択の版数で、チェック単独の変化（Space・チェックボックス）
-    /// では進まない（#680）。アクセシビリティ通知はチェック集合の変化を別に知る必要があるため、
-    /// 専用のカウンタを持つ。進めるのは [`Self::checked_mut`]（チェック集合への唯一の可変アクセサ）
-    /// と [`Self::write_checked_for_range`]（`checked_mut` を経由しない範囲チェックの直接書き込み）
-    /// の 2 か所だけ。`checked_mut` は `sel_mut` と同じく触れた時点で常に進める（保守的側に倒す）。
-    /// `write_checked_for_range` は値が実際に変わったときだけ進める（範囲チェックは 1 打鍵で
-    /// 数十行に触れるが、多くは既に望む状態で変わらないため）。
-    ///
-    /// 版数は合流点 `checked_mut` で必ず進むので、`check_log` への記録を書き忘れた経路があっても
-    /// 「版数は進んだがログは `None`」となり、消費側（アクセシビリティ通知, #2237）がフォーカス行
-    /// への縮退通知で拾える＝無音にならない。
-    check_epoch: u64,
     /// 表示が変わった項目の記録（#1695）。[`Self::track_changes`] を呼んだ間だけ集まる。
     changes: ChangeLog,
     /// チェック集合の変化を常時記録するログ（#2237）。[`Self::track_changes`] の囲いに依存せず、
-    /// 常に記録状態（`tracking: true`）を保つ。上限は [`MAX_CHANGED_ITEMS`] を共用する。
+    /// 常に記録する。記録漏れを版数の縮退へ頼らず、[`CheckLog`] 自身が「最初に触れた値との
+    /// 差し引き」で正確な変化行を返す（構造的に記録漏れが起きない設計。詳細は [`CheckLog`]）。
+    /// 上限は [`MAX_CHANGED_ITEMS`] を共用する。
     check_log: CheckLog,
     /// 範囲チェック（[`Self::extend_checks_over_range`]、#1423 M1）の土台となるチェック集合。
     ///
@@ -274,7 +302,6 @@ impl SelectionManager {
     fn checked_mut(&mut self) -> &mut BTreeSet<usize> {
         self.range_base = None;
         self.range_applied = None;
-        self.check_epoch = self.check_epoch.wrapping_add(1);
         &mut self.checked
     }
 
@@ -300,11 +327,6 @@ impl SelectionManager {
         self.structure_epoch
     }
 
-    /// チェック集合の版数（#2237）。値が同じならチェック集合は変わっていない。
-    pub fn check_epoch(&self) -> u64 {
-        self.check_epoch
-    }
-
     /// 表示が変わった項目の記録を始める（#1695）。それまでの記録は捨てる。
     ///
     /// 入力 1 回ぶんを囲って使う（[`ItemListController`](crate::presentation::itemviews::controller::ItemListController)
@@ -325,7 +347,7 @@ impl SelectionManager {
     /// チェック集合の変化の記録を取り出す（#2237）。[`Self::take_changes`] と違い常時記録なので、
     /// 取り出したあとも記録状態を維持する（次の呼び出しからの変化をまた拾える）。
     pub fn take_check_changes(&mut self) -> ItemChanges {
-        self.check_log.take()
+        self.check_log.take(&self.checked)
     }
 
     /// 並びが変わったことを記録する。[`Self::set_count`] / [`Self::remap`] から呼ぶ。
@@ -653,14 +675,17 @@ impl SelectionManager {
             return;
         }
         self.changes.mark(index);
-        let changed = if checked {
-            self.checked_mut().insert(index)
-        } else {
-            self.checked_mut().remove(&index)
-        };
-        if changed {
-            self.check_log.mark(index);
+        // 実際に反転する行だけを、書き込む直前の値で記録する。同値の書き込みを積むと、
+        // 結果は差し引きで消えても上限の枠を食って `Full` へ早く倒れる。
+        let before = self.checked.contains(&index);
+        if before != checked {
+            self.check_log.mark(index, before);
         }
+        if checked {
+            self.checked_mut().insert(index);
+        } else {
+            self.checked_mut().remove(&index);
+        };
     }
 
     /// `index` のチェックを反転する。
@@ -669,7 +694,7 @@ impl SelectionManager {
             return;
         }
         self.changes.mark(index);
-        self.check_log.mark(index);
+        self.check_log.mark(index, self.checked.contains(&index));
         if !self.checked_mut().remove(&index) {
             self.checked_mut().insert(index);
         }
@@ -679,8 +704,9 @@ impl SelectionManager {
     pub fn clear_checks(&mut self) {
         self.changes
             .mark_all(self.checked.len(), self.checked.iter().copied());
+        // 消える前は全員チェックされていた。
         self.check_log
-            .mark_all(self.checked.len(), self.checked.iter().copied());
+            .mark_all(self.checked.len(), self.checked.iter().map(|&i| (i, true)));
         self.checked_mut().clear();
     }
 
@@ -715,8 +741,13 @@ impl SelectionManager {
     ///
     /// [`Self::checked_mut`] は経由しない（範囲チェック自身の書き込みで土台を失効させないため）。
     /// 実際に値が変わった行だけ [`ChangeLog::mark`] へ記録する（#1695。既に望む状態の行を
-    /// 素通りさせて、無駄な再描画マークを積まないため）。
+    /// 素通りさせて、無駄な再描画マークを積まないため）。[`CheckLog`]（#2237）も同じく、反転する行
+    /// だけを書き込み直前の値で記録する（同値の行は上限の枠を食うだけで結果に残らない）。
     fn write_checked_for_range(&mut self, index: usize, checked: bool) {
+        let before = self.checked.contains(&index);
+        if before != checked {
+            self.check_log.mark(index, before);
+        }
         let changed = if checked {
             self.checked.insert(index)
         } else {
@@ -724,8 +755,6 @@ impl SelectionManager {
         };
         if changed {
             self.changes.mark(index);
-            self.check_log.mark(index);
-            self.check_epoch = self.check_epoch.wrapping_add(1);
         }
     }
 
@@ -1537,37 +1566,7 @@ mod tests {
         );
     }
 
-    // ─── チェック集合の版数と常時記録（#2237） ─────────────────────────
-
-    #[test]
-    fn check_epoch_advances_on_every_check_write() {
-        let mut m = manager(10);
-
-        let mut prev = m.check_epoch();
-        let mut assert_advanced = |m: &SelectionManager, what: &str| {
-            assert_ne!(m.check_epoch(), prev, "check_epoch must advance on {what}");
-            prev = m.check_epoch();
-        };
-
-        m.set_checked(1, true);
-        assert_advanced(&m, "set_checked");
-        m.toggle_check(2);
-        assert_advanced(&m, "toggle_check");
-        m.clear_checks();
-        assert_advanced(&m, "clear_checks");
-
-        m.select_single(3);
-        m.select_range_to(5);
-        m.extend_checks_over_range(|_| false);
-        assert_advanced(&m, "extend_checks_over_range");
-
-        m.remap(10, [3, 4, 5], [3, 4, 5], Some(3), Some(3));
-        assert_advanced(&m, "remap");
-        m.restore(&SelectionSnapshot::default());
-        assert_advanced(&m, "restore");
-        m.reset();
-        assert_advanced(&m, "reset");
-    }
+    // ─── チェック集合の常時記録（#2237） ─────────────────────────────────
 
     #[test]
     fn check_changes_are_recorded_without_track_changes() {
@@ -1616,5 +1615,58 @@ mod tests {
         // 取り出したあとも記録状態は続く（`track_changes` の再呼び出しは要らない）。
         m.toggle_check(5);
         assert_eq!(m.take_check_changes(), ItemChanges::Items(vec![5]));
+    }
+
+    /// ラバーバンドの再現: 毎マウス移動で `clear_checks` → `set_checked(true)` をやり直しても、
+    /// 最終的に元と同じチェック状態へ戻れば通知は無い（差し引きで消える）。
+    #[test]
+    fn check_changes_net_out_clear_and_recheck() {
+        let mut m = manager(10);
+        m.set_checked(2, true);
+        m.set_checked(3, true);
+        m.take_check_changes(); // 基準を確定させる。
+
+        // Shift 範囲選択の張り直し（`clear_checks` → `extend_checks_over_range` 相当）も同型。
+        m.clear_checks();
+        m.set_checked(2, true);
+        m.set_checked(3, true);
+        assert_eq!(
+            m.take_check_changes(),
+            ItemChanges::None,
+            "触れただけで最終的に変わっていない行は通知しない"
+        );
+    }
+
+    /// **記録は、実際にチェックが反転した行と過不足なく一致する**（#2237）。
+    ///
+    /// `tracked_changes_cover_every_item_whose_look_changed`（#1695）は「記録が差分を必ず含む」
+    /// （記録漏れが無い）ことしか縛らないが、チェックの常時ログは行が触れただけでは記録に残らない
+    /// 設計（[`CheckLog`]）なので、記録漏れと同じくらい「過剰な記録」も壊れうる。ここでは
+    /// `Items` を「触れた行の集合」ではなく「差分の行集合そのもの」と突き合わせる。
+    #[test]
+    fn check_changes_are_exact_under_random_ops() {
+        const COUNT: usize = 12;
+        let mut m = manager(COUNT);
+        m.take_check_changes(); // `manager()` 由来の `Full` を捨てる。
+        let mut rng = Rng(0x2237);
+        for step in 0..3000 {
+            let before: Vec<bool> = (0..COUNT).map(|i| m.is_checked(i)).collect();
+            let op = random_op(&mut m, &mut rng, COUNT);
+            let log = m.take_check_changes();
+            let after: Vec<bool> = (0..COUNT).map(|i| m.is_checked(i)).collect();
+            let differing: Vec<usize> = (0..COUNT).filter(|&i| before[i] != after[i]).collect();
+            match &log {
+                // 上限超過はどんな差分も覆ってよい。
+                ItemChanges::Full => {}
+                ItemChanges::None => assert!(
+                    differing.is_empty(),
+                    "step {step} {op}: 変化 {differing:?} があるのに記録が空"
+                ),
+                ItemChanges::Items(items) => assert_eq!(
+                    items, &differing,
+                    "step {step} {op}: 記録 {items:?} が実際の差分 {differing:?} と一致しない"
+                ),
+            }
+        }
     }
 }
