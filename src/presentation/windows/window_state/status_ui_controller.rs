@@ -520,16 +520,12 @@ impl StatusUiController {
 
         let folder_size = folder_size_segment(state);
         // 保持フィルター（#1347）はタブ単位。アクティブタブが保持していれば件数の直後に出す。
-        // 操作にも適用する設定（#2229）は保持中のときだけ読む（保持していなければ出さないので
-        // 払うだけ無駄になる）。
-        let held = OmnibarController::active_held_filter(state).map(|query| {
-            let scoped = state
-                .services
-                .config_repository
-                .as_ref()
-                .is_some_and(|repo| repo.load().held_filter_scopes_operations());
-            (query, scoped)
-        });
+        // 「操作にも適用」（#2229）は**実際に操作へ渡るマスクがあるか**で出す——設定値だけで
+        // 判定すると、`content:` だけのように条件が残らない保持語（`held_scope_mask` が `None`
+        // へ落とす）でも印が出て、マスク無しで動く操作の範囲を誤認させる。判定は転送・フォルダー
+        // サイズと同じ `held_scope_mask` を共有する。保持中のときだけ読む（設定の load を払う）。
+        let held = OmnibarController::active_held_filter(state)
+            .map(|query| (query, OmnibarController::held_scope_mask(state).is_some()));
 
         let segments = build_status_segments(
             visible,
@@ -1436,6 +1432,62 @@ mod tests {
                 query: "*.txt".to_string(),
                 scoped: false,
             }
+        );
+    }
+
+    /// 設定がオンでも、保持語が操作へ渡るマスクにならない（`content:` だけで条件が残らない）
+    /// なら「操作にも適用」を出さない（PR#2232 レビュー P2）。転送・フォルダーサイズは
+    /// `held_scope_mask` が `None` を返してマスク無しで動くので、印だけ出ると範囲を誤認させる。
+    ///
+    /// 落ちる条件: 状態バーが設定値だけで `scoped` を立てる。
+    #[test]
+    fn the_scoped_mark_follows_the_mask_actually_applied_to_operations() {
+        use crate::domain::config::{AppConfig, FilterConfig};
+        use crate::presentation::windows::window_state::pane_test_support::FixedConfigStore;
+
+        let scoped_on = || {
+            Some(Arc::new(FixedConfigStore(AppConfig {
+                filter: Some(FilterConfig {
+                    clear_on_go_up: None,
+                    hide_patterns: None,
+                    held_scopes_operations: Some(true),
+                }),
+                ..Default::default()
+            }))
+                as Arc<dyn crate::domain::config::ConfigStore>)
+        };
+
+        let mut state = create_test_state();
+        state.services.config_repository = scoped_on();
+        state.ui.pane_manager.panes[0].active_tab_mut().held_filter =
+            Some("content:foo".to_string());
+        let text = StatusUiController::status_part0_text(&state).unwrap_or_default();
+        assert!(
+            !text.contains(&crate::fl!(
+                "status-held-filter-scoped",
+                query = "content:foo".to_string()
+            )),
+            "マスクにならない保持語で「操作にも適用」を出してはならない: {text}"
+        );
+        assert!(
+            text.contains(&crate::fl!(
+                "status-held-filter",
+                query = "content:foo".to_string()
+            )),
+            "保持そのものは出す: {text}"
+        );
+
+        // 対照: マスクになる保持語なら印を出す。
+        let mut state = create_test_state();
+        state.services.config_repository = scoped_on();
+        state.ui.pane_manager.panes[0].active_tab_mut().held_filter = Some("*.jpg".to_string());
+        let text = StatusUiController::status_part0_text(&state).unwrap_or_default();
+        assert!(
+            text.contains(&crate::fl!(
+                "status-held-filter-scoped",
+                query = "*.jpg".to_string()
+            )),
+            "マスクになる保持語では「操作にも適用」を出す: {text}"
         );
     }
 
