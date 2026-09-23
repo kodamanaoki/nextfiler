@@ -3582,7 +3582,10 @@ impl FileOperationController {
     /// （[`Self::handle_transfer_filtered`]）が先に断るので、ここへは来ない。
     ///
     /// [`ItemCondition`]: crate::application::item_condition::ItemCondition
-    fn pane_selection_entries_matching(state: &WindowState, query: &str) -> Vec<SelectionEntry> {
+    pub(super) fn pane_selection_entries_matching(
+        state: &WindowState,
+        query: &str,
+    ) -> Vec<SelectionEntry> {
         let parsed = crate::application::item_condition::ItemCondition::parse(query);
         let matcher = parsed.condition.matcher();
         state.ui.pane_manager.panes[state.ui.pane_manager.active_pane_index()]

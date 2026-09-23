@@ -14,7 +14,7 @@ use super::FileOperationController;
 use super::operations::filtered_refusal_message;
 use crate::application::job_manager::FilteredDeleteScan;
 use crate::application::job_manager::JobId;
-use crate::domain::file_system::TransferPlacement;
+use crate::domain::file_system::{RelativeLocation, TransferPlacement, TransferSource};
 use crate::presentation::windows::main_window::app_message::ModalDialogKind;
 use crate::presentation::windows::window_state::FocusedPane;
 use crate::presentation::windows::window_state::OpLabel;
@@ -31,6 +31,32 @@ pub struct PendingFilteredDelete {
     pub filter_name: String,
     /// 選んだ保存フィルターの条件式。
     pub query: String,
+}
+
+/// 横断集約一覧の行の所在（[`RelativeLocation::display`]）を、確認画面に出す所在の頭として
+/// `sources[i].rel_dir` に載せる。`locations` は `sources` と同順・同数であること。
+///
+/// 境界形のパス（`TransferSource::path`）は使わない——Google Drive / Box では末尾のファイル
+/// ID だけで、親を割り出せない（PR#2242 再レビュー）。数が揃わない、または所在の無い行は
+/// 何も載せない（確認画面では名前だけになる）。
+fn put_absolute_locations(sources: &mut [TransferSource], locations: &[Option<RelativeLocation>]) {
+    if locations.len() != sources.len() {
+        log::warn!(
+            "条件付き削除: 横断集約一覧の行数 {} と転送元 {} が揃わないため所在を載せない",
+            locations.len(),
+            sources.len()
+        );
+        return;
+    }
+    for (source, location) in sources.iter_mut().zip(locations) {
+        // ドライブ直下（`C:\`）の区切りは落とす——確認画面で `\` を足すので二重になる。
+        source.rel_dir = location
+            .as_ref()
+            .map(|r| r.display().trim_end_matches(['\\', '/']).to_string())
+            .filter(|head| !head.is_empty())
+            .map(|head| vec![head])
+            .unwrap_or_default();
+    }
 }
 
 impl FileOperationController {
@@ -103,22 +129,26 @@ impl FileOperationController {
                 return;
             }
         };
+        // 横断集約一覧（`tag://{id}` 等）は起点を持たず、配置は必ず `Flat` へ倒れる（所在が
+        // `rel_dir` に載らない——`placement_segments` は絶対所在を捨てる）。一覧の行が持つ
+        // **絶対所在の表示**（`RelativeLocation::display`, #1772。「場所」列と同じ文字列）を
+        // 所在の頭として載せ、確認画面ではフルパスで見せる。走査の展開はこの `rel_dir` を土台に
+        // `[フォルダー名, サブ…]` を積むので、フォルダー配下のファイルも同じ形になる。
+        //
+        // 境界形のパス（`source.path`）から親を割り出してはいけない——Google Drive / Box の
+        // 境界形は末尾のファイル ID だけで、親を復元できない（PR#2242 再レビュー）。
+        //
+        // 行は `selection_sources_inner` が条件付きの転送元として選んだのと同じ関数・同じ順で
+        // 引き直す（横断集約一覧は解決できない行が 1 つでもあれば全体を `Err` にするので、
+        // 数も揃う）。揃わなければ所在を載せない側へ倒す。
+        if cross_listing {
+            let entries = Self::pane_selection_entries_matching(state, query);
+            let locations: Vec<Option<RelativeLocation>> =
+                entries.into_iter().map(|(_, _, rel, _)| rel).collect();
+            put_absolute_locations(&mut sources, &locations);
+        }
         // `..`（`ParentDir`）は対象にしない（`delete_paths_inner` と同じガード）。
         sources.retain(|s| s.name != "..");
-        // 横断集約一覧（`tag://{id}` 等）は起点を持たず、配置は必ず `Flat` へ倒れる（所在が
-        // 載らない）。行ごとの親フォルダーを所在の頭として載せ、確認画面ではフルパスで見せる。
-        // 走査の展開はこの `rel_dir` を土台に `[フォルダー名, サブ…]` を積むので、フォルダー配下の
-        // ファイルも同じくフルパスになる。
-        if cross_listing {
-            for source in &mut sources {
-                source.rel_dir = source
-                    .path
-                    .parent()
-                    // ドライブ直下（`C:\`）は区切りを落とす——表示で `\` を足すので二重になる。
-                    .map(|p| vec![p.to_string_lossy().trim_end_matches('\\').to_string()])
-                    .unwrap_or_default();
-            }
-        }
         if sources.is_empty() {
             crate::presentation::error_notification::ErrorPresenter::post_message(
                 window,
@@ -231,5 +261,62 @@ impl FileOperationController {
                 summary: Some(summary),
             },
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::put_absolute_locations;
+    use crate::domain::FileSystem;
+    use crate::domain::file_system::{RelativeLocation, TransferSource};
+    use crate::tests::mocks::MockFileSystem;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    /// 横断集約一覧の同名ファイルは、行の絶対所在で見分ける（PR#2242 再レビュー）。
+    ///
+    /// Google Drive / Box の境界形パスは末尾のファイル ID だけなので、`path.parent()` から
+    /// 所在を割り出す形だと空になって `\a.log` が 2 行並ぶ。所在の表示を使えば区別できる。
+    ///
+    /// 落ちる条件: 境界形のパスから親を割り出す（ID 形のパスで所在が空になる）。
+    #[test]
+    fn cross_listing_rows_use_the_location_display_not_the_boundary_path() {
+        let fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        let mut sources = TransferSource::all_from(
+            vec![PathBuf::from("1AbCdEf"), PathBuf::from("C:\\a.log")],
+            vec!["a.log".to_string(), "a.log".to_string()],
+            &fs,
+        );
+        let locations = vec![
+            RelativeLocation::absolute(
+                "gdrive://",
+                vec![Arc::from("Projects"), Arc::from("2026")],
+                '/',
+            ),
+            // ドライブ直下は区切りを二重にしない。
+            RelativeLocation::absolute("C:\\", vec![], '\\'),
+        ];
+
+        put_absolute_locations(&mut sources, &locations);
+
+        let heads: Vec<Vec<String>> = sources.iter().map(|s| s.rel_dir.clone()).collect();
+        assert!(
+            heads[0].len() == 1 && heads[0][0].ends_with("Projects/2026"),
+            "ID 形のパスでも所在の表示が載る: {heads:?}"
+        );
+        assert_eq!(heads[1], vec!["C:".to_string()]);
+    }
+
+    /// 行数が揃わなければ何も載せない（別の行の所在を取り違えない）。
+    #[test]
+    fn mismatched_rows_leave_the_location_empty() {
+        let fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        let mut sources = TransferSource::all_from(
+            vec![PathBuf::from("C:\\x\\a.log")],
+            vec!["a.log".to_string()],
+            &fs,
+        );
+        put_absolute_locations(&mut sources, &[]);
+        assert!(sources[0].rel_dir.is_empty());
     }
 }
