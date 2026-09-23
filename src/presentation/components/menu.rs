@@ -115,6 +115,10 @@ define_menu_ids! {
     IDM_EDIT_COPY_AS;
     /// 別名で移動（#1473）。[`IDM_EDIT_COPY_AS`] の移動版。
     IDM_EDIT_MOVE_AS;
+    /// 条件付きコピー（#1451）。保存したフィルターを選び、一致するものだけを運ぶ。
+    IDM_EDIT_COPY_FILTERED;
+    /// 条件付き移動（#1451）。[`IDM_EDIT_COPY_FILTERED`] の移動版。
+    IDM_EDIT_MOVE_FILTERED;
     /// フォルダーの中身を引き上げ（#1439）。選択フォルダーの直下の子をカレントへ移動し、
     /// 空になったフォルダーを消す。メニューバーには載せず、コマンドパレット・
     /// コンテキストメニュー・`[keybindings]` から呼ぶ。
@@ -267,6 +271,10 @@ define_menu_ids! {
     IDM_NAV_UP;
     /// Omnibar 検索モード起動（#649）。メニューバーには載せず、コマンドパレット（#42）から呼ぶ。
     IDM_OMNIBAR_SEARCH;
+    /// 保存したフィルターを選んで検索する（#1451）。メニューバーには載せず、コマンドパレットから
+    /// 呼ぶ。開くポップアップは
+    /// [`saved_filter_menu`](crate::presentation::windows::window_state::saved_filter_menu)。
+    IDM_SEARCH_SAVED_FILTER;
     IDM_SETTINGS_OPEN;
     /// 設定一式をアーカイブへ書き出す（#1504）。設定ダイアログの「書き出しと読み込み」
     /// パネルと同じ流れを、メニュー / コマンドパレット / キー割当から直接呼ぶ。
@@ -931,9 +939,11 @@ pub const MARK_PRESET_CMD_CAPACITY: usize = MARK_PRESET_CMD_LAST - MARK_PRESET_C
 /// しない——`WM_COMMAND` へ流さず、ポップアップを閉じた直後にその場で解決する
 /// （[`MARK_PRESET_CMD_FIRST`] と同じ扱い）。
 pub const FILTER_PRESET_CMD_FIRST: usize = 0x7200;
-/// 即時フィルターのプリセット選択帯の末尾（16 枠）。固定表は 7 件で、余りは将来の
-/// 利用者定義プリセット（#1451）が同じポップアップの下段に載るための余白。
-pub const FILTER_PRESET_CMD_LAST: usize = FILTER_PRESET_CMD_FIRST + 0x0F;
+/// 即時フィルターのプリセット選択帯の末尾（64 枠）。固定表は 6 件で、残りは利用者定義の
+/// 保存したフィルター（#1451）が同じポップアップの下段に載るための枠——固定表と保存段の
+/// 両方を 1 本の帯へ通しで振る（`filter_preset_menu::PresetChoice`）ので、他の帯と同じ広さに
+/// してある。
+pub const FILTER_PRESET_CMD_LAST: usize = FILTER_PRESET_CMD_FIRST + 0x3F;
 
 /// コマンド id が即時フィルターのプリセット帯に属するなら、その index を返す（#1356）。
 pub fn filter_preset_cmd_index(id: usize) -> Option<usize> {
@@ -941,6 +951,25 @@ pub fn filter_preset_cmd_index(id: usize) -> Option<usize> {
         .contains(&id)
         .then(|| id - FILTER_PRESET_CMD_FIRST)
 }
+
+/// 保存したフィルター（#1451）だけを出すポップアップの選択帯の先頭。
+///
+/// `[[saved_filters]]` に登録した条件を名前で呼び出す。件数も並びも設定で変わるため固定 id を
+/// 振れない。[`MARK_PRESET_CMD_FIRST`] と同じ扱いで、この帯の id は `WM_COMMAND` へ流さず
+/// ポップアップを閉じた直後にその場で解決する（候補は活性化した瞬間に値で運ぶ）。
+pub const SAVED_FILTER_CMD_FIRST: usize = 0x7300;
+/// 保存したフィルター選択帯の末尾（64 枠）。他の帯と同じ広さ。
+pub const SAVED_FILTER_CMD_LAST: usize = SAVED_FILTER_CMD_FIRST + 0x3F;
+
+/// コマンド id が保存したフィルター帯に属するなら、その index を返す（#1451）。
+pub fn saved_filter_cmd_index(id: usize) -> Option<usize> {
+    (SAVED_FILTER_CMD_FIRST..=SAVED_FILTER_CMD_LAST)
+        .contains(&id)
+        .then(|| id - SAVED_FILTER_CMD_FIRST)
+}
+
+/// 帯に載せられる保存したフィルターの最大件数（#1451）。
+pub const SAVED_FILTER_CMD_CAPACITY: usize = SAVED_FILTER_CMD_LAST - SAVED_FILTER_CMD_FIRST + 1;
 
 /// メニューバー 1 項目のレイアウト要素。ラベルはコマンド id からレジストリ
 /// （[`command_registry`](crate::presentation::command_registry)）の `menu_key` を引く。
@@ -1368,6 +1397,11 @@ mod tests {
                 "即時フィルターのプリセット帯",
                 FILTER_PRESET_CMD_FIRST,
                 FILTER_PRESET_CMD_LAST,
+            ),
+            (
+                "保存したフィルター帯",
+                SAVED_FILTER_CMD_FIRST,
+                SAVED_FILTER_CMD_LAST,
             ),
         ];
 

@@ -103,6 +103,56 @@ pub(super) type SelectionEntry = (
     bool,
 );
 
+/// 転送元の解決で、対象をどの条件で絞るか（#2229 / #1451）。
+///
+/// 呼び分けは [`FileOperationController::selection_sources_inner`] の doc にまとめてある。
+#[derive(Debug, Clone, Copy)]
+enum SourceScope<'a> {
+    /// 絞らない（削除・リンク・クリップボード等、コピー / 移動以外の入口）。
+    Unscoped,
+    /// 保持フィルター（#1347）が操作に効く設定なら、その照合語で一覧経路のフォルダーを絞る
+    /// （#2229）。
+    Held,
+    /// 利用者がその場で選んだ保存フィルターの条件で絞る（条件付きコピー / 移動, #1451）。
+    Explicit(&'a str),
+}
+
+/// 条件付きコピー / 移動（#1451）が保存フィルターの条件を断る理由。
+#[derive(Debug, PartialEq, Eq)]
+enum FilteredTransferRefusal {
+    /// 既知キーなのに値が読めないトークン（`after:tomorrow` 等、入力の綴りのまま）。
+    UnreadableToken(Vec<String>),
+    /// 照合から落ちるトークン（`content` / `empty` / `tag`）を含む。
+    UnsupportedToken(Vec<&'static str>),
+    /// 絞る条件が 1 つも無い。
+    NoCondition,
+    /// 名前部が読めない正規表現。
+    BadPattern(crate::domain::name_matcher::NamePatternError),
+}
+
+/// 条件付きコピー / 移動に `query` を使えるかを判定する。使えるなら `None`。
+///
+/// 理由は [`FileOperationController::handle_transfer_filtered`] の doc。判定の順は
+/// 「読めない値 → 落ちるトークン → 条件なし → 読めない名前」——どれも、条件が黙って
+/// 消えた理由を名指しして断る（`content:foo` だけの登録も「条件なし」ではなく
+/// `content:` を名指しする）。
+fn filtered_transfer_refusal(query: &str) -> Option<FilteredTransferRefusal> {
+    let unreadable = crate::domain::virtual_path::SearchQuery::unreadable_condition_tokens(query);
+    if !unreadable.is_empty() {
+        return Some(FilteredTransferRefusal::UnreadableToken(unreadable));
+    }
+    let parsed = crate::application::item_condition::ItemCondition::parse(query);
+    if !parsed.dropped.is_empty() {
+        return Some(FilteredTransferRefusal::UnsupportedToken(parsed.dropped));
+    }
+    if parsed.condition.is_empty() {
+        return Some(FilteredTransferRefusal::NoCondition);
+    }
+    crate::domain::name_matcher::NameMatcher::try_parse(&parsed.query.term)
+        .err()
+        .map(FilteredTransferRefusal::BadPattern)
+}
+
 /// 新規フォルダー作成ダイアログを開く前（区間 1）に揃えた材料（#1942）。
 ///
 /// `WindowState` を借りたものは 1 つも入らない——ここに入れられるのは、モーダルループを
@@ -3307,7 +3357,8 @@ impl FileOperationController {
         state: &mut WindowState,
         placement: TransferPlacement,
     ) -> Result<Vec<TransferSource>, SourceResolveFailure> {
-        Self::selection_sources_inner(state, placement, false, false).map(|(sources, _)| sources)
+        Self::selection_sources_inner(state, placement, false, SourceScope::Unscoped)
+            .map(|(sources, _)| sources)
     }
 
     /// [`Self::selection_transfer_sources`] と同じだが、境界形へ落とす**前**の出所キー表
@@ -3319,7 +3370,7 @@ impl FileOperationController {
         state: &mut WindowState,
         placement: TransferPlacement,
     ) -> Result<(Vec<TransferSource>, TagSourceKeys), SourceResolveFailure> {
-        Self::selection_sources_inner(state, placement, true, false)
+        Self::selection_sources_inner(state, placement, true, SourceScope::Unscoped)
     }
 
     /// [`Self::selection_transfer_sources_with_tag_keys`] と同じだが、保持フィルター
@@ -3331,20 +3382,41 @@ impl FileOperationController {
         state: &mut WindowState,
         placement: TransferPlacement,
     ) -> Result<(Vec<TransferSource>, TagSourceKeys), SourceResolveFailure> {
-        Self::selection_sources_inner(state, placement, true, true)
+        Self::selection_sources_inner(state, placement, true, SourceScope::Held)
+    }
+
+    /// [`Self::selection_transfer_sources_with_tag_keys`] と同じだが、利用者が選んだ保存フィルター
+    /// （#1451）の条件 `query` で対象を絞る——フォルダーの項目には `query` をマスクとして付け、
+    /// 一覧で直接選んだファイルは条件に一致するものだけを残す。
+    ///
+    /// 呼んでよいのは条件付きコピー / 移動（`copy-filtered` / `move-filtered`）の入口だけ。
+    /// 保持フィルターのマスク（[`Self::selection_transfer_sources_scoped_with_tag_keys`]）とは
+    /// 重ねない——ここで効くのは選んだ条件だけである。
+    pub(super) fn selection_transfer_sources_filtered_with_tag_keys(
+        state: &mut WindowState,
+        placement: TransferPlacement,
+        query: &str,
+    ) -> Result<(Vec<TransferSource>, TagSourceKeys), SourceResolveFailure> {
+        Self::selection_sources_inner(state, placement, true, SourceScope::Explicit(query))
     }
 
     /// [`Self::selection_transfer_sources`] /
     /// [`Self::selection_transfer_sources_with_tag_keys`] /
     /// [`Self::selection_transfer_sources_scoped_with_tag_keys`] の本体。
     ///
-    /// `held_scope` が真のときは、保持フィルター（#1347）が張られ設定
+    /// `scope` が [`SourceScope::Held`] のときは、保持フィルター（#1347）が張られ設定
     /// `[filter] held_scopes_operations` がオンなら
     /// （[`OmnibarController::held_scope_mask`]）、**一覧の通常経路（ツリーにフォーカスが無く、
     /// かつ横断集約一覧でない）で解決したフォルダーの項目**にだけ
     /// [`TransferSource::with_mask`] を付ける。
     ///
-    /// # どの入口が `held_scope = true` か（#2229）
+    /// `scope` が [`SourceScope::Explicit`] のとき（条件付きコピー / 移動, #1451）は、経路を
+    /// 問わず**フォルダーの項目すべて**にその条件をマスクとして付け、一覧で直接選んだファイルは
+    /// 条件に一致するものだけを残す（[`Self::pane_selection_entries_matching`]）。ツリーの
+    /// ノードは常にフォルダーなので落とす行が無い。保持フィルターと違って利用者がその場で
+    /// 条件を名指ししているので、「見えているものだけ」という一覧経路の限定は要らない。
+    ///
+    /// # どの入口が [`SourceScope::Held`] か（#2229）
     ///
     /// 保持フィルターは「今画面に見えているものだけを対象にする」という利用者の意図表明
     /// なので、**利用者がコピー / 移動として選ぶ入口**（メニュー・キー・内部 D&D・登録
@@ -3367,9 +3439,19 @@ impl FileOperationController {
         state: &mut WindowState,
         placement: TransferPlacement,
         with_tag_keys: bool,
-        held_scope: bool,
+        scope: SourceScope<'_>,
     ) -> Result<(Vec<TransferSource>, TagSourceKeys), SourceResolveFailure> {
-        let items = Self::selection_operation_entries(state);
+        // 条件付きの転送（#1451）は、一覧で直接選んだファイルを条件で落としてから始める。
+        // 以降の組み立て（タグの出所キー・配置）は残った行だけを見るので、落とした行が
+        // どこかへ紛れ込む経路が無い。
+        let items = match scope {
+            SourceScope::Explicit(query)
+                if state.ui.layout_state.last_focused_pane != FocusedPane::TreeView =>
+            {
+                Self::pane_selection_entries_matching(state, query)
+            }
+            _ => Self::selection_operation_entries(state),
+        };
         if items.is_empty() {
             return Ok((Vec::new(), TagSourceKeys::default()));
         }
@@ -3429,15 +3511,20 @@ impl FileOperationController {
             _ => crate::domain::file_name::DEFAULT_FLATTEN_SEPARATOR,
         };
         let mut sources = Self::apply_placement(sources, &items, placement, separator);
-        // 保持フィルターのマスク（#2229）は最後に付ける。フォルダーの項目にだけ載せる
-        // （トップレベルで直接選んだファイルは常に対象、`TransferSource::mask` の doc）。
-        if held_scope
-            && list_scope
-            && let Some(mask) =
+        // マスク（#2229 / #1451）は最後に付ける。フォルダーの項目にだけ載せる（トップレベルで
+        // 直接選んだファイルは `TransferSource::mask` の doc のとおり絞らない——条件付きの転送では
+        // 上で既に落としてある）。
+        let mask = match scope {
+            SourceScope::Unscoped => None,
+            SourceScope::Held if list_scope => {
                 crate::presentation::windows::window_state::OmnibarController::held_scope_mask(
                     state,
                 )
-        {
+            }
+            SourceScope::Held => None,
+            SourceScope::Explicit(query) => Some(query.to_string()),
+        };
+        if let Some(mask) = mask {
             sources = sources
                 .into_iter()
                 .zip(&items)
@@ -3451,6 +3538,29 @@ impl FileOperationController {
                 .collect();
         }
         Ok((sources, tag_keys))
+    }
+
+    /// アクティブペインの一覧の選択のうち、フォルダーと、条件 `query` に一致するファイルだけを
+    /// 項目列にする（条件付きコピー / 移動, #1451）。
+    ///
+    /// 照合はジョブ側の展開（`flatten_descend::expand_masked`）と同じ [`ItemCondition`] で行う
+    /// ——一覧で直接選んだファイルとフォルダーの配下で、同じ条件の読み方が食い違わないように。
+    /// 条件が 1 つも残らない（`content:` だけ等）ときは入口
+    /// （[`Self::handle_transfer_filtered`]）が先に断るので、ここへは来ない。
+    ///
+    /// [`ItemCondition`]: crate::application::item_condition::ItemCondition
+    fn pane_selection_entries_matching(state: &WindowState, query: &str) -> Vec<SelectionEntry> {
+        let parsed = crate::application::item_condition::ItemCondition::parse(query);
+        let matcher = parsed.condition.matcher();
+        state.ui.pane_manager.panes[state.ui.pane_manager.active_pane_index()]
+            .get_selected_file_items()
+            .into_iter()
+            .filter(|item| item.is_dir() || matcher.matches(item, &item.name.to_lowercase()))
+            .map(|item| {
+                let is_dir = item.is_dir();
+                (item.path, item.name, item.relative_dir, is_dir)
+            })
+            .collect()
     }
 
     /// 全項目が同一 FS の選択を項目列へ組み立てる。配置は [`Self::apply_placement`] が後から載せる。
@@ -3612,7 +3722,77 @@ impl FileOperationController {
         is_move: bool,
         placement: TransferPlacement,
     ) {
-        Self::transfer_paths_inner(state, window, is_move, placement, false);
+        Self::transfer_paths_inner(state, window, is_move, placement, false, None);
+    }
+
+    /// 条件付きコピー / 移動（#1451）。`copy-filtered` / `move-filtered` のポップアップで
+    /// 選んだ保存フィルターの条件 `query` で対象を絞り、反対ペインへ運ぶ。
+    ///
+    /// 絞り方は [`Self::selection_transfer_sources_filtered_with_tag_keys`]——フォルダーの配下は
+    /// 条件に一致するファイルだけを階層を保って運び（#2229 と同じ展開）、直接選んだファイルは
+    /// 一致するものだけを運ぶ。宛先の決め方・門番は [`Self::handle_transfer_paths`] と同じ。
+    ///
+    /// 条件として使えない登録は**投入せずに断る**:
+    ///
+    /// - 既知キーなのに値が読めないトークン（`after:tomorrow` / `size:big` 等）。即時フィルター
+    ///   は入力途中に優しくするため黙って条件なしへ倒すが、運ぶ入口でそれを許すと、日付や
+    ///   サイズで外すつもりだったものまで運ぶ。
+    /// - 照合から落ちるトークン（`content:` / `empty:` / `tag:`——一覧の表示と同じく
+    ///   [`ItemCondition::parse`] が落とす）を**1 つでも**含む。他の条件と混ざっていても断る
+    ///   ——`*.log content:ERROR` を黙って `*.log` として運ぶと、確認の本文には元の文字列が
+    ///   出るので内容の条件まで効いたと誤読させる（「絞ったつもりで余分に運ぶ」）。
+    /// - 条件が 1 つも残らない（空の登録）。そのまま運ぶと「絞ったつもりで全部運ぶ」になる。
+    /// - 名前部が読めない正規表現（`m/…` の閉じ忘れ）。部分一致へ倒すと利用者の意図と違う
+    ///   ものが運ばれる。
+    pub fn handle_transfer_filtered(
+        state: &mut WindowState,
+        window: HWND,
+        is_move: bool,
+        query: &str,
+    ) {
+        // 選択が空なら黙って戻る（`transfer_paths_inner` と同じ規則）。条件の検査より前に
+        // 置く——何も選んでいないのに登録の不備を咎めない。
+        if Self::selection_operation_items(state).is_empty() {
+            LayoutController::restore_focus(state);
+            return;
+        }
+        let message = filtered_transfer_refusal(query).map(|refusal| match refusal {
+            FilteredTransferRefusal::UnreadableToken(tokens) => crate::fl!(
+                "error-filtered-transfer-unreadable-token",
+                tokens = tokens.join(" / ")
+            ),
+            FilteredTransferRefusal::UnsupportedToken(tokens) => crate::fl!(
+                "error-filtered-transfer-unsupported-token",
+                tokens = tokens
+                    .iter()
+                    .map(|key| format!("{key}:"))
+                    .collect::<Vec<_>>()
+                    .join(" / ")
+            ),
+            FilteredTransferRefusal::NoCondition => {
+                crate::fl!("error-filtered-transfer-no-condition")
+            }
+            FilteredTransferRefusal::BadPattern(e) => {
+                crate::presentation::windows::window_state::OmnibarController::name_pattern_error_message(&e)
+            }
+        });
+        if let Some(message) = message.as_deref() {
+            crate::presentation::error_notification::ErrorPresenter::post_message(
+                window,
+                &crate::fl!("error-title-default"),
+                message,
+            );
+            LayoutController::restore_focus(state);
+            return;
+        }
+        Self::transfer_paths_inner(
+            state,
+            window,
+            is_move,
+            TransferPlacement::Flat,
+            false,
+            Some(query),
+        );
     }
 
     /// 別名でコピー / 移動（#1473 第 1 段階）。`copy-as` / `move-as` の入口。
@@ -3622,7 +3802,7 @@ impl FileOperationController {
     /// 依らず**開き、宛先の下に「名前」の行（初期値＝出所の項目名）を出す。それ以外の門番
     /// （ルート・出所 FS・読み取り専用）と投入の経路は [`Self::handle_transfer_paths`] と同じ。
     pub fn handle_transfer_as(state: &mut WindowState, window: HWND, is_move: bool) {
-        Self::transfer_paths_inner(state, window, is_move, TransferPlacement::Flat, true);
+        Self::transfer_paths_inner(state, window, is_move, TransferPlacement::Flat, true, None);
     }
 
     /// フォルダーの中身を引き上げ（#1439）。一覧で選んだフォルダー（複数可）の直下の子を
@@ -3747,6 +3927,7 @@ impl FileOperationController {
         is_move: bool,
         placement: TransferPlacement,
         rename: bool,
+        filter: Option<&str>,
     ) {
         let active_index = state.ui.pane_manager.active_pane_index();
         // 選択が空なら黙って戻る。**ルート判定より前**に置くこと——空の選択に対して
@@ -3789,14 +3970,30 @@ impl FileOperationController {
         // ので、どのみち弾く対象のためにそれを起こさない。
         // 対象の FS を引けなかった（ツリーならサインアウト・接続断 #1545、合成一覧ならそのピンの
         // サービスを解決できない #1644）ときは合流点（#2115）へ倒す。
-        let (sources, tag_keys) =
-            match Self::selection_transfer_sources_scoped_with_tag_keys(state, placement) {
-                Ok(sources_and_keys) => sources_and_keys,
-                Err(failure) => {
-                    Self::notify_source_resolve_failure(state, window, &failure);
-                    return;
-                }
-            };
+        let resolved = match filter {
+            Some(query) => {
+                Self::selection_transfer_sources_filtered_with_tag_keys(state, placement, query)
+            }
+            None => Self::selection_transfer_sources_scoped_with_tag_keys(state, placement),
+        };
+        let (sources, tag_keys) = match resolved {
+            Ok(sources_and_keys) => sources_and_keys,
+            Err(failure) => {
+                Self::notify_source_resolve_failure(state, window, &failure);
+                return;
+            }
+        };
+        // 条件付きの転送（#1451）で、直接選んだファイルが全部条件から外れた。選択は空でないので
+        // 黙って戻ると「押しても何も起きない」になる——理由を知らせる。
+        if filter.is_some() && sources.is_empty() {
+            crate::presentation::error_notification::ErrorPresenter::post_message(
+                window,
+                &crate::fl!("error-title-default"),
+                &crate::fl!("error-filtered-transfer-no-match"),
+            );
+            LayoutController::restore_focus(state);
+            return;
+        }
         // 移動は出所の削除を伴うので、読み取り専用の場所（アーカイブ等）からは行えない（#1328）。
         // コピーは同じ状況でも正当（書庫の中身を外へ取り出す）ため、`is_move` のときだけ見る。
         // **1 つでも**書き込み不可があれば止める——消せない項目が混ざった選択は、選択全体
@@ -12011,6 +12208,146 @@ mod tests {
         assert!(
             sources.iter().all(|s| s.mask.is_none()),
             "ツリー起点の解決ではマスクを付けない"
+        );
+    }
+
+    /// 条件付きの転送（#1451）が断る理由は、条件ごとに区別される。
+    ///
+    /// 落ちる条件: 照合から落ちるトークンが他の条件と混ざったとき（`*.log content:ERROR`）に
+    /// 通してしまう（`content:` を黙って捨てて `*.log` 全部を運ぶ）、または断る理由を取り違える。
+    #[test]
+    fn filtered_transfer_refusal_names_the_reason() {
+        assert_eq!(filtered_transfer_refusal("*.jpg"), None);
+        assert_eq!(filtered_transfer_refusal("size:>=1MB"), None);
+        assert_eq!(
+            filtered_transfer_refusal("*.log content:ERROR"),
+            Some(FilteredTransferRefusal::UnsupportedToken(vec!["content"]))
+        );
+        assert_eq!(
+            filtered_transfer_refusal("content:foo"),
+            Some(FilteredTransferRefusal::UnsupportedToken(vec!["content"]))
+        );
+        assert_eq!(
+            filtered_transfer_refusal(""),
+            Some(FilteredTransferRefusal::NoCondition)
+        );
+        // 既知キーの読めない値は、名前部が残っていても断る（PR#2239 レビュー P1）。
+        assert_eq!(
+            filtered_transfer_refusal("*.log after:tomorrow"),
+            Some(FilteredTransferRefusal::UnreadableToken(vec![
+                "after:tomorrow".to_string()
+            ]))
+        );
+        // 評価に I/O が要るキーの読めない値も断る（`dropped` にも載らない、PR#2239 再レビュー）。
+        assert_eq!(
+            filtered_transfer_refusal("*.log empty:bogus"),
+            Some(FilteredTransferRefusal::UnreadableToken(vec![
+                "empty:bogus".to_string()
+            ]))
+        );
+        assert_eq!(
+            filtered_transfer_refusal("*.log size:big"),
+            Some(FilteredTransferRefusal::UnreadableToken(vec![
+                "size:big".to_string()
+            ]))
+        );
+        assert!(matches!(
+            filtered_transfer_refusal("m/^img"),
+            Some(FilteredTransferRefusal::BadPattern(_))
+        ));
+    }
+
+    /// 条件付きの転送（#1451）は、フォルダーに条件のマスクを付け、直接選んだファイルは
+    /// 一致するものだけを残す。
+    ///
+    /// 落ちる条件: 一致しないファイル（`b.txt`）が残る、一致するファイルにマスクが付く、
+    /// またはフォルダーにマスクが付かない。
+    #[test]
+    fn filtered_sources_mask_folders_and_drop_unmatched_files() {
+        let items = [
+            (r"C:\proj\src", true),
+            (r"C:\proj\a.jpg", false),
+            (r"C:\proj\b.txt", false),
+        ];
+        let mut state = scoped_selection_state(&items, None, false);
+
+        let (sources, _) =
+            FileOperationController::selection_transfer_sources_filtered_with_tag_keys(
+                &mut state,
+                TransferPlacement::Flat,
+                "*.jpg",
+            )
+            .expect("通常の一覧は転送元にできる");
+
+        let got: Vec<(&str, Option<&str>)> = sources
+            .iter()
+            .map(|s| (s.name.as_str(), s.mask.as_deref()))
+            .collect();
+        assert_eq!(
+            got,
+            vec![("src", Some("*.jpg")), ("a.jpg", None)],
+            "フォルダーには条件のマスク、ファイルは一致するものだけ"
+        );
+    }
+
+    /// 条件付きの転送は保持フィルターと重ねない——保持中・操作にも適用の設定オンでも、
+    /// 付くのは選んだ条件だけ。
+    #[test]
+    fn filtered_sources_ignore_the_held_filter() {
+        let items = [(r"C:\proj\src", true)];
+        let mut state = scoped_selection_state(&items, Some("*.txt"), true);
+
+        let (sources, _) =
+            FileOperationController::selection_transfer_sources_filtered_with_tag_keys(
+                &mut state,
+                TransferPlacement::Flat,
+                "*.jpg",
+            )
+            .expect("通常の一覧は転送元にできる");
+
+        let masks: Vec<Option<&str>> = sources.iter().map(|s| s.mask.as_deref()).collect();
+        assert_eq!(masks, vec![Some("*.jpg")]);
+    }
+
+    /// 条件付きの転送は、ツリーで選んだフォルダーにもマスクを付ける（保持フィルターと違い
+    /// 利用者がその場で条件を名指ししているので、一覧経路に限らない）。
+    ///
+    /// 実際にツリーノードを選ばせて解決を通す（`scoped_sources_carry_no_mask_from_the_tree`
+    /// と同じ理由）。
+    #[test]
+    fn filtered_sources_mask_the_tree_node_too() {
+        use crate::domain::file_system::{FileItem, FileType};
+        use crate::presentation::components::specs::TreeViewOperation;
+        use crate::tests::mocks::MockTreeView;
+
+        let items = [(r"C:\proj\src", true)];
+        let mut state = scoped_selection_state(&items, None, false);
+        let vpath = VirtualPath::from_string(r"C:\proj\src");
+        let tv = MockTreeView::new(vec![FileItem::new(
+            "src".to_string(),
+            vpath.to_path_buf(),
+            FileType::Directory,
+            0,
+            None,
+            0,
+        )]);
+        TreeViewOperation::select_node(&tv, 0);
+        state.ui.tree_view_state.view = Some(Box::new(tv));
+        state.ui.tree_view_state.item_map.insert(0, vpath);
+        state.ui.layout_state.last_focused_pane = FocusedPane::TreeView;
+
+        let (sources, _) =
+            FileOperationController::selection_transfer_sources_filtered_with_tag_keys(
+                &mut state,
+                TransferPlacement::Flat,
+                "*.jpg",
+            )
+            .expect("ツリーで選んだフォルダーも転送元にできる");
+
+        assert!(!sources.is_empty(), "ツリーの選択ノードが対象になるべき");
+        assert!(
+            sources.iter().all(|s| s.mask.as_deref() == Some("*.jpg")),
+            "ツリー起点でも条件のマスクが付くべき"
         );
     }
 

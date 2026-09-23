@@ -94,6 +94,8 @@ filter-preset-this-month = 今月更新されたもの
 filter-preset-min-1mb = 1 MB 以上
 filter-preset-min-10mb = 10 MB 以上
 filter-preset-min-100mb = 100 MB 以上
+# 保存したフィルター（#1451）
+saved-filter-menu-empty = 保存したフィルターはありません（設定の「保存したフィルター」で登録）
 toast-preview-encoding-unavailable = 文字コードを指定できるのはテキストを表示しているときだけです
 toast-preview-load-full-unavailable = 続きを読み込めるのは、プレビューにテキストを途中まで表示しているときだけです
 toast-preview-load-full-limit = このファイルは大きすぎるため、これ以上はプレビューに表示できません
@@ -321,6 +323,10 @@ error-source-fs-unavailable = 転送元の場所を開けませんでした。�
 error-source-rows-unresolvable = 「{$name}」の場所を開けませんでした（解決できない行: {$count} 件）。接続やサインインの状態を確認してください
 # 別名でコピー / 移動（#1473）は 1 件だけを対象にする。複数のワイルドカード変換は第 2 段階。
 error-transfer-as-single-only = 別名でコピー / 移動は 1 件だけ選んで実行してください
+error-filtered-transfer-no-match = 選択した項目に、保存したフィルターの条件に一致するものがありません
+error-filtered-transfer-unreadable-token = この保存したフィルターには値を読めない条件があります: { $tokens }。設定の「保存したフィルター」で直してから実行してください
+error-filtered-transfer-no-condition = この保存したフィルターには、コピー / 移動の対象を絞る条件がありません
+error-filtered-transfer-unsupported-token = この保存したフィルターの { $tokens } はコピー / 移動の絞り込みには使えません。条件から外してから実行してください
 # フォルダーの中身を引き上げ（#1439）はフォルダーだけを対象にする。
 error-lift-folders-only = フォルダーの中身を引き上げるには、フォルダーだけを選んでください
 
@@ -358,6 +364,8 @@ cmd-edit-copy-flatten = 階層を畳んでコピー
 cmd-edit-move-flatten = 階層を畳んで移動
 cmd-edit-copy-as = 別名でコピー
 cmd-edit-move-as = 別名で移動
+cmd-edit-copy-filtered = 条件付きコピー
+cmd-edit-move-filtered = 条件付き移動
 cmd-edit-lift-contents = フォルダーの中身を引き上げ
 cmd-clipboard-copy = クリップボードにコピー
 cmd-clipboard-cut = クリップボードに切り取り
@@ -517,6 +525,7 @@ cmd-mark-invert = マークを反転
 cmd-compare-mark = フォルダー比較でマーク
 cmd-folder-sync = フォルダーの同期
 cmd-find-empty-folders = 空フォルダーを検索
+cmd-search-saved-filter = 保存したフィルターで検索
 cmd-folder-size = フォルダーサイズを計算（配下を合計）
 cmd-file-type-summary = ファイルタイプサマリー（拡張子別の件数・サイズ）
 cmd-file-verify = ファイルの検証（ハッシュ計算・照合・デジタル署名）
@@ -1599,6 +1608,13 @@ settings-mark-presets-pattern-label = パターン
 settings-mark-presets-btn-save = 保存
 settings-mark-presets-hint = ここで登録したパターンは「プリセットでマーク」で呼び出せます。名前を打って「保存」で追加し、同じ名前なら上書きします。並び順がそのままメニューの並び順です。
 settings-mark-presets-syntax = 書式は [スイッチ] パターン。-D フォルダーのみ / -F ファイルのみ / -U マークを外す / -! マークを反転 / -- スイッチの終わり。m/…/ で正規表現（大文字小文字は無視。区別するには (?-i)）。
+
+# 保存可能フィルター（#1451）
+dialog-settings-category-saved-filters = 保存したフィルター
+settings-saved-filters-name-label = 名前
+settings-saved-filters-query-label = 条件
+settings-saved-filters-hint = ここで登録した条件は「プリセットで絞り込み」「保存したフィルターで検索」「条件付きコピー／移動」から呼び出せます。名前を打って「保存」で追加し、同じ名前なら上書きします。並び順がそのまま一覧の並び順です。
+settings-saved-filters-syntax = 条件式は即時フィルター／検索と同じ書き方です（例: *.jpg size:>=1MB after:2026-01-01）。書式が正しいかは呼び出したときに判定します。
 
 # 常時非表示パターン（#1457）
 dialog-settings-category-global-hide = 常時非表示

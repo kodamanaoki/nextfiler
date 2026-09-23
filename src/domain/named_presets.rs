@@ -1,9 +1,10 @@
-//! 名前付き登録一覧の作法（#1452 / #1487）。
+//! 名前付き登録一覧の作法（#1452 / #1487 / #1451）。
 //!
 //! 一括リネームのプリセット（[`BatchRenamePresetConfig`]）とパターンマークのプリセット
-//! （[`MarkPatternPresetConfig`]）は**器（config の配列）を共有しない**——中身は互いに
-//! 無関係で、1 つの配列へ混ぜると片方のスキーマ変更が他方の読み込みを巻き込む（#1446 の面が
-//! 広がる）。共通なのは「名前」の扱いだけなので、そこだけをここへ抽出する。
+//! （[`MarkPatternPresetConfig`]）、保存可能フィルターのプリセット（[`SavedFilterConfig`]）は
+//! **器（config の配列）を共有しない**——中身は互いに無関係で、1 つの配列へ混ぜると片方の
+//! スキーマ変更が他方の読み込みを巻き込む（#1446 の面が広がる）。共通なのは「名前」の扱い
+//! だけなので、そこだけをここへ抽出する。
 //!
 //! - 名前は前後の空白を落とす。**大文字小文字は区別する**（利用者が付けた表示名なので、
 //!   `Photos` と `photos` を同じ名前とは決めない）。
@@ -12,6 +13,7 @@
 //!
 //! [`BatchRenamePresetConfig`]: crate::domain::config::BatchRenamePresetConfig
 //! [`MarkPatternPresetConfig`]: crate::domain::config::MarkPatternPresetConfig
+//! [`SavedFilterConfig`]: crate::domain::config::SavedFilterConfig
 
 /// 名前で引ける登録。config の型がこれを実装すると、上の作法をそのまま共有できる。
 pub trait NamedPreset {

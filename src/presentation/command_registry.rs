@@ -1011,6 +1011,39 @@ pub const COMMANDS: &[Command] = &[
         enabled: needs_movable_target,
         checked: None,
     },
+    // 条件付きコピー / 移動（#1451。DOpus のフィルター付き操作相当）。保存したフィルター
+    // （`[[saved_filters]]`）をポップアップで選び、フォルダーの配下は一致するファイルだけを
+    // 階層を保って、直接選んだファイルは一致するものだけを反対ペインへ運ぶ。`scope` と
+    // `enabled` は `copy` / `move` に揃える（ツリーのノードも対象になる）。メニューバー無し・
+    // 既定キー無し（#1379 以降の方針）。
+    Command {
+        id: menu::IDM_EDIT_COPY_FILTERED,
+        name: "copy-filtered",
+        name_key: "cmd-edit-copy-filtered",
+        menu_key: None,
+        glyph: Some(glyph::COPY),
+        accel_key: None,
+        aliases: &["copy-with-filter"],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::FileOps,
+        enabled: needs_target,
+        checked: None,
+    },
+    Command {
+        id: menu::IDM_EDIT_MOVE_FILTERED,
+        name: "move-filtered",
+        name_key: "cmd-edit-move-filtered",
+        menu_key: None,
+        glyph: Some(glyph::MOVE),
+        accel_key: None,
+        aliases: &["move-with-filter"],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::FileOps,
+        enabled: needs_movable_target,
+        checked: None,
+    },
     // フォルダーの中身を引き上げ（#1439）。対象は**一覧の選択だけ**（ツリーのノードは対象に
     // しない）で、宛先はカレントなので `needs_writable_and_list_target`（#1412 と同じ）。
     Command {
@@ -1447,6 +1480,23 @@ pub const COMMANDS: &[Command] = &[
         glyph: None,
         accel_key: None,
         aliases: &["empty", "cleanup"],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::FileOps,
+        enabled: always,
+        checked: None,
+    },
+    // 保存したフィルターで検索する（#1451）。ポップアップから選んだ条件でその場から
+    // `search://` へ移動する。メニューには載せず（`menu_key: None`）、コマンドパレットと
+    // `[keybindings]` から呼ぶ——`find-empty-folders` と同じく既定キーは割り当てない。
+    Command {
+        id: menu::IDM_SEARCH_SAVED_FILTER,
+        name: "search-saved-filter",
+        name_key: "cmd-search-saved-filter",
+        menu_key: None,
+        glyph: None,
+        accel_key: None,
+        aliases: &["saved-search", "find-preset"],
         in_palette: true,
         scope: Scope::Any,
         category: Category::FileOps,

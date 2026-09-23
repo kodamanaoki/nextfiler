@@ -93,6 +93,8 @@ filter-preset-this-month = Modified this month
 filter-preset-min-1mb = 1 MB or larger
 filter-preset-min-10mb = 10 MB or larger
 filter-preset-min-100mb = 100 MB or larger
+# Saved filters (#1451)
+saved-filter-menu-empty = No saved filters (add one in Settings > Saved Filters)
 toast-preview-encoding-unavailable = A text encoding can only be picked while text is shown
 toast-preview-load-full-unavailable = There is more to load only while the preview shows text that was cut short
 toast-preview-load-full-limit = This file is too large to show any further in the preview
@@ -320,6 +322,10 @@ error-source-fs-unavailable = Could not open the source location. Check the conn
 error-source-rows-unresolvable = Could not open the location of "{$name}" ({$count} unresolvable item(s)). Check the connection or sign-in state
 # Copy As / Move As (#1473) take exactly one item. Wildcard renaming of several items is a later stage.
 error-transfer-as-single-only = Copy As / Move As work on exactly one selected item
+error-filtered-transfer-no-match = No selected item matches the saved filter
+error-filtered-transfer-unreadable-token = This saved filter has a condition whose value cannot be read: { $tokens }. Fix it in Settings > Saved Filters and try again
+error-filtered-transfer-no-condition = This saved filter has no condition to narrow a copy or move
+error-filtered-transfer-unsupported-token = This saved filter uses { $tokens }, which cannot narrow a copy or move. Remove it from the condition and try again
 # Lift Folder Contents (#1439) only accepts folders.
 error-lift-folders-only = Lift Folder Contents works only on folders
 
@@ -358,6 +364,8 @@ cmd-edit-copy-flatten = Copy Flattening Folders
 cmd-edit-move-flatten = Move Flattening Folders
 cmd-edit-copy-as = Copy As
 cmd-edit-move-as = Move As
+cmd-edit-copy-filtered = Copy Filtered
+cmd-edit-move-filtered = Move Filtered
 cmd-edit-lift-contents = Lift Folder Contents
 cmd-clipboard-copy = Copy to Clipboard
 cmd-clipboard-cut = Cut to Clipboard
@@ -517,6 +525,7 @@ cmd-mark-invert = Invert marks
 cmd-compare-mark = Mark by folder comparison
 cmd-folder-sync = Synchronize folders
 cmd-find-empty-folders = Find empty folders
+cmd-search-saved-filter = Search with Saved Filter
 cmd-folder-size = Calculate folder size (sum of contents)
 cmd-file-type-summary = File type summary (count and size by extension)
 cmd-file-verify = Verify files (hashes and digital signatures)
@@ -1605,6 +1614,13 @@ settings-mark-presets-pattern-label = Pattern
 settings-mark-presets-btn-save = Save
 settings-mark-presets-hint = Patterns registered here can be recalled from Mark by Preset. Type a name and press Save to add one; an existing name is replaced. The order here is the order in the menu.
 settings-mark-presets-syntax = The format is [switches] pattern. -D folders only / -F files only / -U clear marks / -! invert marks / -- end of switches. Write m/…/ for a regular expression (case is ignored; use (?-i) to make it matter).
+
+# Saved filter presets (#1451)
+dialog-settings-category-saved-filters = Saved Filters
+settings-saved-filters-name-label = Name
+settings-saved-filters-query-label = Condition
+settings-saved-filters-hint = Conditions registered here can be recalled from Filter by Preset, Search with Saved Filter, and Copy/Move Filtered. Type a name and press Save to add one; an existing name is replaced. The order here is the order in the list.
+settings-saved-filters-syntax = The condition uses the same syntax as instant filter / search (e.g. *.jpg size:>=1MB after:2026-01-01). Whether the format is valid is judged when it is used.
 
 # Always-hidden patterns (#1457)
 dialog-settings-category-global-hide = Always Hidden

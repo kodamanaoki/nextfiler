@@ -205,6 +205,16 @@ dispatch_commands! {
         post_app_message(window, AppMessage::ShowPopupMenu(PopupMenuKind::FilterPreset));
     }
 
+    menu::IDM_SEARCH_SAVED_FILTER => {
+        // 保存したフィルターで検索する（#1451）。候補は設定次第なので、開く側で読んで値で
+        // 運ぶ。**開くのは投函してから**（#1725、`IDM_FILTER_PRESET` と同じ理由）。
+        use crate::presentation::windows::window_state::saved_filter_menu::SavedFilterPurpose;
+        post_app_message(
+            window,
+            AppMessage::ShowPopupMenu(PopupMenuKind::SavedFilter(SavedFilterPurpose::Search)),
+        );
+    }
+
     menu::IDM_FILTER_HOLD => {
         // 即時フィルターの照合語の保持を切り替える（#1347）。ポップアップを開かないので
         // 投函は要らない（`IDM_PREVIEW_LOAD_FULL` と同じ理由）。

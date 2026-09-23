@@ -620,6 +620,23 @@ impl OmnibarController {
         Self::on_query_changed(state);
     }
 
+    /// 保存したフィルター（#1451）の照合語で入力欄を**置き換える**。
+    ///
+    /// [`append_filter_token`](Self::append_filter_token) と違って足さずに置き換えるのは、保存
+    /// したフィルターの名前が指すのは条件**全体**だからである。残っている照合語へ単純に足すと、
+    /// 選んだ名前（例えば「大きい画像」）と実際に効いている条件（元の照合語 AND 保存条件）が
+    /// 食い違う。
+    pub fn replace_filter_query(state: &mut WindowState, window: HWND, query: &str) {
+        // Filter 自身は畳まれない（`append_filter_token` と同じ）。
+        Self::activate(state, window);
+        let Some(ab) = state.ui.ui_components.address_bar.as_ref() else {
+            return;
+        };
+        ab.set_path(query);
+        ab.set_caret_to_end();
+        Self::on_query_changed(state);
+    }
+
     /// フィルターモードを抜ける（パスモードへ戻る）。フィルターを解除し、Omnibar へ現在パスを
     /// 復元し、リストへフォーカスを戻す。
     pub fn deactivate(state: &mut WindowState, window: HWND) {
@@ -1325,6 +1342,35 @@ impl OmnibarController {
         NavigationController::navigate_to_path(state, window, idx, target, None);
     }
 
+    /// 保存したフィルター（#1451）の条件で検索する。Omnibar モードには入らず、アクティブ
+    /// ペインの現在地から直接 `search://` へ移動する（[`search_empty_folders`](Self::search_empty_folders)
+    /// と同じ形——固定条件を打ち込む余地がないため）。
+    ///
+    /// 条件が 1 つも取れなければ（空文字・空白のみの登録）何もしない。読めない名前パターン
+    /// （`m/…/` の閉じ忘れ等）は [`execute_search`](Self::execute_search) と同じくトーストで
+    /// 知らせて移動しない。
+    pub fn search_with_query(state: &mut WindowState, window: HWND, text: &str) {
+        let query = crate::domain::virtual_path::SearchQuery::parse_omnibar_text(text);
+        if query.is_empty() {
+            return;
+        }
+        if let Err(e) = NameMatcher::try_parse(&query.term) {
+            Self::toast_name_pattern_error(state, &e);
+            return;
+        }
+        let idx = state.ui.pane_manager.active_pane_index();
+        let Some(target) = state
+            .ui
+            .pane_manager
+            .panes
+            .get(idx)
+            .map(|p| search_target(p.get_current_path(), query))
+        else {
+            return;
+        };
+        NavigationController::navigate_to_path(state, window, idx, target, None);
+    }
+
     /// 検索モードを抜けてパスモードへ戻す。Omnibar へ現在パスを復元し、リストへフォーカスを戻す。
     pub fn deactivate_search(state: &mut WindowState, window: HWND) {
         Self::deactivate_search_inner(state, window, true);
@@ -1491,6 +1537,20 @@ impl OmnibarController {
         named_presets::sanitize(repo.load().mark_pattern_presets.unwrap_or_default())
     }
 
+    /// 設定から保存したフィルター（#1451）を読み、一覧に出せる形へ整える。
+    ///
+    /// [`resolve_mark_presets`](Self::resolve_mark_presets) と同型——**ポップアップを開く直前に
+    /// 1 度だけ**呼ぶ（`ConfigRepository::load` はキャッシュを持たない）。整えた結果を設定へ
+    /// 書き戻すことはしない。
+    pub fn resolve_saved_filters(
+        state: &WindowState,
+    ) -> Vec<crate::domain::config::SavedFilterConfig> {
+        let Some(repo) = state.services.config_repository.as_ref() else {
+            return Vec::new();
+        };
+        named_presets::sanitize(repo.load().saved_filters.unwrap_or_default())
+    }
+
     /// 書式が読めなかったことを利用者へ知らせる（#1487）。
     fn toast_mark_error(state: &mut WindowState, error: &MarkPatternError) {
         let message = match error {
@@ -1520,7 +1580,16 @@ impl OmnibarController {
     /// 読み方は [`NameMatcher`] 1 か所に揃えてあるので、理由の文言も入口で分けない——
     /// マークの確定（`G`）と検索の確定（`S`）が同じ打ち間違いに同じことを言う。
     fn toast_name_pattern_error(state: &mut WindowState, error: &NamePatternError) {
-        let message = match error {
+        let message = Self::name_pattern_error_message(error);
+        if let Some(toast) = &mut state.ui.toast_manager {
+            toast.show(ToastOptions::warning(message));
+        }
+    }
+
+    /// 名前パターンが読めなかった理由の文言（#1444）。検索・マークのトーストと、条件付き
+    /// コピー / 移動（#1451）の断りで同じ言い方を使う。
+    pub fn name_pattern_error_message(error: &NamePatternError) -> String {
+        match error {
             NamePatternError::UnterminatedRegex => {
                 crate::fl!("toast-name-pattern-unterminated-regex")
             }
@@ -1528,9 +1597,6 @@ impl OmnibarController {
             NamePatternError::InvalidRegex(reason) => {
                 crate::fl!("toast-name-pattern-invalid-regex", reason = reason.clone())
             }
-        };
-        if let Some(toast) = &mut state.ui.toast_manager {
-            toast.show(ToastOptions::warning(message));
         }
     }
 
@@ -2028,6 +2094,32 @@ mod tests {
                 .unwrap()
                 .iter()
                 .any(|c| c == "set_filter(Some(\"*.jpg after:2026-09-01\"))"),
+            "{:?}",
+            calls.lock().unwrap()
+        );
+    }
+
+    /// 保存したフィルター（#1451）は入力欄を**置き換える**——足すと名前と中身が食い違うため。
+    #[test]
+    fn replace_filter_query_replaces_existing_text() {
+        let (mut state, ab) = state_with_presets(vec![]);
+        let mock = crate::tests::mocks::MockListView::new();
+        let calls = mock.calls.clone();
+        state.ui.pane_manager.panes[0].active_tab_mut().list_view = Some(Box::new(mock));
+        OmnibarController::activate(&mut state, HWND::default());
+        ab.set_path("*.jpg");
+
+        OmnibarController::replace_filter_query(&mut state, HWND::default(), "size:>=1MB");
+
+        assert_eq!(ab.path(), "size:>=1MB", "残っていた照合語は残らない");
+        let end = "size:>=1MB".encode_utf16().count();
+        assert_eq!(ab.selection(), (end, end), "キャレットは末尾・選択なし");
+        assert!(
+            calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| c == "set_filter(Some(\"size:>=1MB\"))"),
             "{:?}",
             calls.lock().unwrap()
         );
@@ -2703,6 +2795,58 @@ mod tests {
                 .in_flight_listing
                 .is_none(),
             "アクティブなだけのペイン 1 には投入されない"
+        );
+    }
+
+    /// 保存したフィルター（#1451）の呼び出しは Omnibar モードに入らず、アクティブペインの
+    /// 現在地からそのまま検索の列挙が投入される。
+    #[test]
+    fn search_with_query_navigates_the_active_pane() {
+        let (mut state, _ab) = state_with_presets(vec![]);
+        let _rx = attach_listing_job_manager(&mut state);
+
+        OmnibarController::search_with_query(&mut state, HWND::default(), "size:>=1MB");
+
+        assert!(
+            state.ui.pane_manager.panes[0]
+                .active_tab()
+                .in_flight_listing
+                .is_some(),
+            "検索の列挙が投入されるべき"
+        );
+    }
+
+    /// 条件が 1 つも取れない（空文字・空白のみ）保存したフィルターは移動しない。
+    #[test]
+    fn search_with_query_does_nothing_when_the_condition_is_empty() {
+        let (mut state, _ab) = state_with_presets(vec![]);
+        let _rx = attach_listing_job_manager(&mut state);
+
+        OmnibarController::search_with_query(&mut state, HWND::default(), "   ");
+
+        assert!(
+            state.ui.pane_manager.panes[0]
+                .active_tab()
+                .in_flight_listing
+                .is_none(),
+            "空条件では移動しない"
+        );
+    }
+
+    /// 読めない名前パターンはトーストで知らせ、移動しない（`execute_search` と同じ扱い）。
+    #[test]
+    fn search_with_query_does_not_navigate_on_broken_regex() {
+        let (mut state, _ab) = state_with_presets(vec![]);
+        let _rx = attach_listing_job_manager(&mut state);
+
+        OmnibarController::search_with_query(&mut state, HWND::default(), "m/^img");
+
+        assert!(
+            state.ui.pane_manager.panes[0]
+                .active_tab()
+                .in_flight_listing
+                .is_none(),
+            "読めない正規表現では移動しない"
         );
     }
 

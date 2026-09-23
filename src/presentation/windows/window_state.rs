@@ -42,6 +42,7 @@ pub mod popup_host;
 pub mod preview_advance_controller;
 pub mod preview_controller;
 pub mod roles_controller;
+pub mod saved_filter_menu;
 pub mod search_controller;
 pub mod slideshow_controller;
 pub mod startup_tabs;

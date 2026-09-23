@@ -488,6 +488,51 @@ impl SearchQuery {
         query
     }
 
+    /// [`Self::parse_omnibar_text`] が**既知キーなのに値を読めず黙って捨てる**トークン
+    /// （`after:tomorrow` / `size:big` / 値が空の `type:` / `attr:bogus` 等）を、入力の綴りのまま返す。
+    ///
+    /// 即時フィルターは打鍵ごとに評価するので、入力途中の読めない値を条件なしへ倒すのが正しい
+    /// （#1356）。一方、保存した条件でファイルを運ぶ入口（#1451 の条件付きコピー / 移動）では、
+    /// 捨てた条件のぶん**利用者の意図より多く**運ぶことになるので、この一覧で先に断る。
+    ///
+    /// 判定は `parse_omnibar_text` と**同じパーサー**を 1 トークンずつ当てる。`attr:` は群の中の
+    /// 値が 1 つでも未知なら読めないとする（`parse_attr_group` は未知の値を捨てて残りで OR を
+    /// 組むので、綴りを間違えた値が黙って消える）。
+    ///
+    /// `content:` / `empty:` / `tag:` も**値が読めないときだけ**ここで返す（空の `content:`・
+    /// `folders` 以外の `empty:`・区切りだけの `tag:,`）。値が読めるときは条件として残り、
+    /// 評価に I/O が要るという別の理由で `ItemCondition::parse` が `dropped` に報告する——
+    /// 値が読めないと条件が残らないので `dropped` にも載らず、どちらの網も素通りする
+    /// （PR#2239 再レビュー: `*.log empty:bogus` が `*.log` として通った）。**既知キーは全部
+    /// ここに腕を持つ**こと。キーを足したら、この関数にも同じ腕を足す。
+    pub fn unreadable_condition_tokens(text: &str) -> Vec<String> {
+        text.split_whitespace()
+            .filter(|token| {
+                let Some((key, value)) = token.split_once(':') else {
+                    return false;
+                };
+                match key.to_ascii_lowercase().as_str() {
+                    KEY_TYPE => TypeFilter::parse(value).is_none(),
+                    KEY_AFTER | KEY_MODIFIED_SINCE | KEY_BEFORE | KEY_MODIFIED_BEFORE => {
+                        parse_date(value).is_none()
+                    }
+                    KEY_SIZE => SizeFilter::parse(value).is_none(),
+                    KEY_CONTENT => value.is_empty(),
+                    KEY_EMPTY => !parse_empty(value),
+                    KEY_TAG => parse_tag_group(value).is_none(),
+                    KEY_ATTR => {
+                        value.trim().is_empty()
+                            || value
+                                .split(TAG_OR_SEPARATOR)
+                                .any(|v| FileAttribute::parse(v).is_none())
+                    }
+                    _ => false,
+                }
+            })
+            .map(str::to_string)
+            .collect()
+    }
+
     /// Omnibar のトークン文法での表記。[`Self::parse_omnibar_text`] で元の条件へ戻る。
     pub fn to_omnibar_text(&self) -> String {
         let mut parts: Vec<String> = Vec::new();
@@ -1384,6 +1429,33 @@ mod tests {
     fn date_roundtrips() {
         assert_eq!(format_date(date("2026-01-01")), "2026-01-01");
         assert_eq!(parse_date("2026-12-31"), Some(date("2026-12-31")));
+    }
+
+    /// 既知キーで値が読めないトークンだけを入力の綴りのまま返す（#1451）。読めるトークン・
+    /// 未知キー・`content:` 等は返さない。
+    #[test]
+    fn unreadable_condition_tokens_lists_known_keys_with_bad_values() {
+        assert_eq!(
+            SearchQuery::unreadable_condition_tokens(
+                "*.log after:tomorrow size:big type: attr:hidden,bogus Before:2026-13-01 empty:bogus content: tag:,"
+            ),
+            vec![
+                "after:tomorrow",
+                "size:big",
+                "type:",
+                "attr:hidden,bogus",
+                "Before:2026-13-01",
+                "empty:bogus",
+                "content:",
+                "tag:,"
+            ]
+        );
+        assert!(
+            SearchQuery::unreadable_condition_tokens(
+                r"*.jpg after:2026-01-01 before:2026-02-01 size:>=1MB type:image attr:hidden,system content:x empty:folders tag:a,b C:\work"
+            )
+            .is_empty()
+        );
     }
 
     #[test]

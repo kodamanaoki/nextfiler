@@ -3855,6 +3855,108 @@ fn masked_transfer_into_its_own_subfolder_is_refused() {
     );
 }
 
+/// 条件付きコピー（#1451）は、直接選んだファイルが 1 件も条件に一致しなければ、確認へ
+/// 進まず投入もしない（選択は空でないので、黙って戻らず理由を知らせる）。
+///
+/// 落ちる条件: 条件から外れた選択で確認へ進む、または投入してしまう。
+#[test]
+fn filtered_transfer_with_no_matching_item_queues_nothing() {
+    use crate::presentation::windows::window_state::{FileOperationController, FocusedPane};
+
+    let mut setup = TestSetup::new();
+    setup.make_dual_panes(r"C:\other_dir");
+    let dialogs = setup.attach_dialog_service();
+    setup.attach_list_views(vec![verify_file("a.txt", 10)], vec![]);
+    let (_notifier, _rx) = setup.attach_job_manager_capturing();
+    setup.state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
+    setup.state.ui.pane_manager.set_active_pane_index(0);
+
+    with_modal_pump(&mut setup.state, |s, w| {
+        FileOperationController::handle_transfer_filtered(s, w, false, "*.jpg")
+    });
+
+    assert!(
+        dialogs.confirm_calls.lock().unwrap().is_empty(),
+        "一致しない選択で確認へ進まないべき"
+    );
+    assert_eq!(setup.state.ui.processing_tasks_count, 0, "投入しないべき");
+}
+
+/// 条件付きコピー（#1451）は、絞れる条件が 1 つも残らない登録（`content:` だけ等）を断る
+/// ——そのまま運ぶと「絞ったつもりで全部運ぶ」になる。
+///
+/// 落ちる条件: 条件なしのまま確認へ進む、または投入してしまう。
+#[test]
+fn filtered_transfer_without_a_usable_condition_is_refused() {
+    use crate::presentation::windows::window_state::{FileOperationController, FocusedPane};
+
+    let mut setup = TestSetup::new();
+    setup.make_dual_panes(r"C:\other_dir");
+    let dialogs = setup.attach_dialog_service();
+    setup.attach_list_views(vec![verify_dir("sub")], vec![]);
+    let (_notifier, _rx) = setup.attach_job_manager_capturing();
+    setup.state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
+    setup.state.ui.pane_manager.set_active_pane_index(0);
+
+    for query in [
+        "",
+        "content:foo",
+        "*.log content:ERROR",
+        "*.log after:tomorrow",
+        "*.log empty:bogus",
+        "m/^img",
+    ] {
+        with_modal_pump(&mut setup.state, |s, w| {
+            FileOperationController::handle_transfer_filtered(s, w, false, query)
+        });
+        assert!(
+            dialogs.confirm_calls.lock().unwrap().is_empty(),
+            "{query:?} で確認へ進まないべき"
+        );
+        assert_eq!(
+            setup.state.ui.processing_tasks_count, 0,
+            "{query:?} で投入しないべき"
+        );
+    }
+}
+
+/// 条件付きコピー（#1451）でフォルダーを選ぶと、保持フィルターと同じくマスク付きの転送として
+/// 常に確認し、本文に条件を示す。承諾すれば投入する。
+///
+/// 落ちる条件: 確認をスキップする、本文に条件が無い、または承諾しても投入しない。
+#[test]
+fn filtered_transfer_of_a_folder_confirms_with_the_condition() {
+    use crate::application::job_manager::file_op;
+    use crate::presentation::windows::window_state::{FileOperationController, FocusedPane};
+
+    let mut setup = TestSetup::new();
+    setup.make_dual_panes(r"C:\other_dir");
+    let dialogs = setup.attach_dialog_service();
+    setup.attach_list_views(vec![verify_dir("sub")], vec![]);
+    let (notifier, _rx) = setup.attach_job_manager_capturing();
+    setup.state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
+    setup.state.ui.pane_manager.set_active_pane_index(0);
+    dialogs.push_confirm_result(true);
+
+    with_modal_pump(&mut setup.state, |s, w| {
+        FileOperationController::handle_transfer_filtered(s, w, false, "*.jpg")
+    });
+
+    let calls = dialogs.confirm_calls.lock().unwrap().clone();
+    assert_eq!(calls.len(), 1, "マスク付き転送は確認するべき: {calls:?}");
+    let mask_note = crate::fl!("confirm-transfer-mask-note", mask = "*.jpg");
+    assert!(
+        calls[0].1.contains(&mask_note),
+        "本文に条件の注記が無い: {}",
+        calls[0].1
+    );
+    notifier.wait_for_completion(file_op::COPY_ITEMS);
+    assert!(
+        setup.state.ui.processing_tasks_count > 0,
+        "承諾したのに転送を投入していない"
+    );
+}
+
 /// 保持フィルターを操作にも適用するかの設定トグル（#2229）。押すたびに反転し、
 /// config へ保存される（次に読んだ `AppConfig` に反映される）。
 ///

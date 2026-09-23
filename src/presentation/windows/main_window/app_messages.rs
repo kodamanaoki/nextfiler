@@ -587,6 +587,9 @@ pub unsafe fn handle(
                     PopupMenuKind::FilterPreset => {
                         crate::presentation::windows::window_state::filter_preset_menu::open(hwnd)
                     }
+                    PopupMenuKind::SavedFilter(purpose) => {
+                        crate::presentation::windows::window_state::saved_filter_menu::open(hwnd, purpose)
+                    }
                 }
             },
             AppMessage::ShowOpenWithMenu(request) => unsafe {

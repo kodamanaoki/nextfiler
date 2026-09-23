@@ -49,6 +49,7 @@ pub mod panel_mark_presets;
 pub mod panel_migemo;
 pub mod panel_open;
 pub mod panel_parallel;
+pub mod panel_saved_filters;
 pub mod panel_search;
 pub mod panel_settings_transfer;
 pub mod panel_startup;
@@ -149,6 +150,18 @@ pub const CATEGORIES: &[CategorySpec] = &[
         parent: Some("general"),
         make_panel: Some(|hwnd, font, dpi, deps| {
             panel_mark_presets::create(hwnd, font, dpi, deps.config)
+        }),
+    },
+    // 保存可能フィルター（#1451）。即時フィルター／検索の条件式に名前を付けて登録する場所。
+    // 「パターンマーク」の隣に置くのは、どちらも「呼び出しは他画面・ここは登録だけ」という
+    // 同じ形の名前付きプリセットだから。呼び出し側は「プリセットで絞り込み」ポップアップ・
+    // Omnibar の `search-saved-filter`・`copy-filtered` / `move-filtered`。
+    CategorySpec {
+        id: "saved-filters",
+        i18n_key: "dialog-settings-category-saved-filters",
+        parent: Some("general"),
+        make_panel: Some(|hwnd, font, dpi, deps| {
+            panel_saved_filters::create(hwnd, font, dpi, deps.config)
         }),
     },
     // 常時非表示パターン（#1457）。全フォルダー共通で一覧とツリーから外す名前の登録先。
