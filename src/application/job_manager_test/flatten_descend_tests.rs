@@ -19,8 +19,8 @@ use super::super::{
 };
 use crate::domain::error::AppError;
 use crate::domain::file_system::{
-    Descend, FileItem, FileSystem, FileType, ProgressInfo, RelativeLocation, TransferSource,
-    UnfinishedItem, UnfinishedKind,
+    Descend, FileItem, FileSystem, FileType, ProgressInfo, RelativeLocation, SubtreeFilter,
+    TransferSource, UnfinishedItem, UnfinishedKind,
 };
 use crate::domain::job_ui::{JobUiDelegate, OverwriteChoice};
 use crate::tests::mocks::{CallLog, FixedChoiceDelegate, MockFileSystem};
@@ -72,7 +72,7 @@ fn masked_dir(path: &str, mask: &str, fs: &Arc<dyn FileSystem>) -> TransferSourc
     let name = leaf(path);
     TransferSource::all_from(vec![PathBuf::from(path)], vec![name], fs)
         .remove(0)
-        .with_mask(Some(mask.to_string()))
+        .with_subtree(Some(SubtreeFilter::Include(mask.to_string())))
 }
 
 /// マスク付き集中複写 / 集中移動のフォルダー 1 件（`descend` と `mask` を両方付ける）。
@@ -81,7 +81,7 @@ fn masked_flatten_dir(path: &str, mask: &str, fs: &Arc<dyn FileSystem>) -> Trans
     TransferSource::all_from(vec![PathBuf::from(path)], vec![name], fs)
         .remove(0)
         .with_descend(Some(Descend::Flatten { separator: SEP }))
-        .with_mask(Some(mask.to_string()))
+        .with_subtree(Some(SubtreeFilter::Include(mask.to_string())))
 }
 
 /// 引き上げ（#1439）を指示したフォルダー 1 件。名前は畳まない。
@@ -1643,7 +1643,7 @@ fn mask_on_a_top_level_file_passes_it_through() {
         &fs_dyn,
     )
     .remove(0)
-    .with_mask(Some("*.jpg".to_string()));
+    .with_subtree(Some(SubtreeFilter::Include("*.jpg".to_string())));
 
     run_job(copy_job(vec![item], &fs_dyn)).expect("コピーは成功するべき");
 
@@ -1674,7 +1674,7 @@ fn lift_ignores_mask() {
     )
     .remove(0)
     .with_descend(Some(Descend::Lift))
-    .with_mask(Some("*.jpg".to_string()));
+    .with_subtree(Some(SubtreeFilter::Include("*.jpg".to_string())));
 
     run_job(move_job(vec![item], &fs_dyn)).expect("移動は成功するべき");
 
@@ -1709,7 +1709,7 @@ fn masked_rel_dir_follows_the_renamed_top() {
     .remove(0)
     .with_new_name("b")
     .expect("`b` は生成可能な名前")
-    .with_mask(Some("*.jpg".to_string()));
+    .with_subtree(Some(SubtreeFilter::Include("*.jpg".to_string())));
 
     run_job(copy_job(vec![item], &fs_dyn)).expect("コピーは成功するべき");
 

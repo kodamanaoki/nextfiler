@@ -142,16 +142,17 @@ pub fn evaluate_drop(
     // move では自分自身/子孫フォルダーを宛先にできない。パスの包含関係でしか判定できないため
     // 宛先と同一 FS の項目についてのみ評価する（`starts_with` は宛先＝source 自身のケースも含む）。
     //
-    // **マスク付き項目（保持フィルター、#2229）は copy でも同じ制約を掛ける**
-    // （[`masked_into_self`] で判定を共有する）。マスクなしの copy は「フォルダーそのもの」を
-    // 運ぶので、シェル/FS 側が「宛先が出所のサブフォルダー」を拒否する（子孫を無限に作る）。
-    // マスク付きはフォルダーを作らずファイルへ分解して運ぶため、その保護が働かず
-    // `A\A\…` を黙って作ってしまう——自分自身へのマスク付き転送だけを特別扱いで許すと
-    // 壊れた形になるので、マスク付きの項目は `is_move` と同じ扱いに揃える。
+    // **配下の絞り込み付き項目（包含マスク #2229 / 除外パターン #1406）は copy でも同じ
+    // 制約を掛ける**（[`masked_into_self`] で判定を共有する）。絞り込みなしの copy は
+    // 「フォルダーそのもの」を運ぶので、シェル/FS 側が「宛先が出所のサブフォルダー」を
+    // 拒否する（子孫を無限に作る）。絞り込み付きはフォルダーを作らずファイルへ分解して
+    // 運ぶため、その保護が働かず `A\A\…` を黙って作ってしまう——自分自身への絞り込み付き
+    // 転送だけを特別扱いで許すと壊れた形になるので、`subtree` が付いた項目は `is_move` と
+    // 同じ扱いに揃える。
     if sources.iter().any(|s| {
         is_same_filesystem(s.fs.as_ref(), dest_fs)
             && target_dir.starts_with(&s.path)
-            && (is_move || s.mask.is_some())
+            && (is_move || s.subtree.is_some())
     }) {
         return DropEligibility::IntoSelfOrChild;
     }
@@ -159,16 +160,16 @@ pub fn evaluate_drop(
     DropEligibility::Eligible
 }
 
-/// マスク付き（保持フィルター、#2229）項目のうち、宛先が自分自身または自分の子孫フォルダーに
-/// 当たるものがあるか。転送の投入前（確認より前）に断るための判定——[`evaluate_drop`] の
-/// 自己/子孫判定と同じ規則を共有する。
+/// 配下の絞り込み付き（包含マスク #2229 / 除外パターン #1406）項目のうち、宛先が自分自身
+/// または自分の子孫フォルダーに当たるものがあるか。転送の投入前（確認より前）に断るための
+/// 判定——[`evaluate_drop`] の自己/子孫判定と同じ規則を共有する。
 pub fn masked_into_self(
     sources: &[TransferSource],
     target_dir: &Path,
     dest_fs: &dyn FileSystem,
 ) -> bool {
     sources.iter().any(|s| {
-        s.mask.is_some()
+        s.subtree.is_some()
             && is_same_filesystem(s.fs.as_ref(), dest_fs)
             && target_dir.starts_with(&s.path)
     })
@@ -211,7 +212,7 @@ mod tests {
                 fs: (*fs).clone(),
                 rel_dir: Vec::new(),
                 descend: None,
-                mask: None,
+                subtree: None,
             })
             .collect()
     }
@@ -650,7 +651,9 @@ mod tests {
     fn masked_copy_into_self_is_rejected() {
         let fs = mock_fs();
         let mut sources = srcs(&["C:\\foo\\sub"], &fs);
-        sources[0].mask = Some("*.jpg".to_string());
+        sources[0].subtree = Some(crate::domain::file_system::SubtreeFilter::Include(
+            "*.jpg".to_string(),
+        ));
         assert_eq!(
             evaluate_drop(
                 false,
@@ -660,5 +663,35 @@ mod tests {
             ),
             DropEligibility::IntoSelfOrChild
         );
+    }
+
+    /// 除外パターン（#1406）付きの copy も、包含マスクと同じ理由で自己/子孫への転送を拒否する
+    /// ——除外もフォルダーを作らずファイルへ分解して運ぶため。
+    ///
+    /// 落ちる条件: `SubtreeFilter::Exclude` を `s.subtree.is_some()` の判定から漏らし、
+    /// 無条件に `Eligible` にする。
+    #[test]
+    fn excluded_into_self_is_refused() {
+        let fs = mock_fs();
+        let mut sources = srcs(&["C:\\foo\\sub"], &fs);
+        sources[0].subtree = Some(crate::domain::file_system::SubtreeFilter::Exclude(
+            crate::domain::exclude_patterns::ExcludePatterns::parse("*.tmp")
+                .unwrap()
+                .unwrap(),
+        ));
+        assert_eq!(
+            evaluate_drop(
+                false,
+                &sources,
+                Path::new("C:\\foo\\sub\\deep"),
+                fs.as_ref()
+            ),
+            DropEligibility::IntoSelfOrChild
+        );
+        assert!(masked_into_self(
+            &sources,
+            Path::new("C:\\foo\\sub\\deep"),
+            fs.as_ref()
+        ));
     }
 }

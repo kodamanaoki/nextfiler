@@ -39,7 +39,7 @@ fn srcs(items: &[(&str, &str)], fs: &Arc<dyn FileSystem>) -> Vec<TransferSource>
             TransferSource {
                 dest_name: None,
                 descend: None,
-                mask: None,
+                subtree: None,
                 path: PathBuf::from(path),
                 name,
                 fs: fs.clone(),

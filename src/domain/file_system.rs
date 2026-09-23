@@ -1443,6 +1443,16 @@ pub enum Descend {
     Lift,
 }
 
+/// フォルダーの配下を絞る条件（#2229 / #1451 / #1406）。[`TransferSource::subtree`] に載る。
+#[derive(Clone, Debug)]
+pub enum SubtreeFilter {
+    /// 保持フィルター（#2229）/ 条件付きコピー・移動（#1451）の包含マスク。照合語に
+    /// **一致するものだけ**を配下から運ぶ。
+    Include(String),
+    /// 除外パターン（#1406）。配下のうち一致する項目を運ばない。
+    Exclude(crate::domain::exclude_patterns::ExcludePatterns),
+}
+
 /// コピー/移動の対象 1 件（#1644）。
 ///
 /// `path` は**その項目を持つ FS の境界形**、`name` は進捗ダイアログ用の表示名（#467。
@@ -1503,13 +1513,15 @@ pub struct TransferSource {
     /// だけ。ファイルへ載せないのは、`is_redundant_transfer` が降下対象を「決して冗長でない」
     /// と扱うため——ファイルにも載せると、出所の親を宛先にした素の転送が門番を素通りする。
     pub descend: Option<Descend>,
-    /// 保持フィルターの照合語（#2229）。`Some` ならフォルダーの配下をこの条件に一致する
-    /// ファイルだけへ絞って展開する。
+    /// フォルダーの配下を絞る条件（[`SubtreeFilter`]）。`Some` ならこの条件で配下を絞って
+    /// 展開する——[`SubtreeFilter::Include`] は保持フィルター（#2229）/ 条件付きコピー・
+    /// 移動（#1451）の照合語、[`SubtreeFilter::Exclude`] は除外パターン（#1406。配下で
+    /// 一致する項目を運ばない。展開は `flatten_descend` が行う）。
     ///
     /// トップレベルでファイルそのものに付いていても絞らない——利用者が明示的に選んだ項目は
-    /// マスクの有無に関わらず運ぶ。載せるのはフォルダーの項目だけ（UI 側の規約）。
+    /// 条件の有無に関わらず運ぶ。載せるのはフォルダーの項目だけ（UI 側の規約）。
     /// [`Descend::Lift`] と併用しても無視される（引き上げは配下を列挙する操作ではない）。
-    pub mask: Option<String>,
+    pub subtree: Option<SubtreeFilter>,
 }
 
 impl TransferSource {
@@ -1541,7 +1553,7 @@ impl TransferSource {
                     rel_dir: Vec::new(),
                     dest_name: None,
                     descend: None,
-                    mask: None,
+                    subtree: None,
                 }
             })
             .collect()
@@ -1621,10 +1633,20 @@ impl TransferSource {
         self
     }
 
-    /// 保持フィルターの照合語を載せる（#2229）。`None` なら絞らない（従来）。
-    pub fn with_mask(mut self, mask: Option<String>) -> Self {
-        self.mask = mask;
+    /// フォルダーの配下を絞る条件を載せる（[`SubtreeFilter`]、#2229 / #1451 / #1406）。
+    /// `None` なら絞らない（従来）。
+    pub fn with_subtree(mut self, subtree: Option<SubtreeFilter>) -> Self {
+        self.subtree = subtree;
         self
+    }
+
+    /// 保持フィルター（#2229）/ 条件付きコピー・移動（#1451）の照合語。[`SubtreeFilter::Include`]
+    /// のときだけ `Some`（[`SubtreeFilter::Exclude`] や未設定なら `None`）。
+    pub fn include_mask(&self) -> Option<&str> {
+        match &self.subtree {
+            Some(SubtreeFilter::Include(mask)) => Some(mask.as_str()),
+            _ => None,
+        }
     }
 
     /// 項目列からパスだけを取り出す（宛先判定・進捗表示など、FS を要さない用途）。

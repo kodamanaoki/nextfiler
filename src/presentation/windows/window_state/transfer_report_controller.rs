@@ -183,8 +183,8 @@ pub fn retry_sources(
                         rel_dir: Vec::new(),
                         dest_name: None,
                         descend: Some(Descend::Lift),
-                        // 引き上げはマスクを無視する（#2229）。
-                        mask: None,
+                        // 引き上げは配下の絞り込みを無視する（#2229）。
+                        subtree: None,
                     });
                 }
                 _ => {}
@@ -205,9 +205,9 @@ pub fn retry_sources(
                 rel_dir,
                 dest_name,
                 descend: None,
-                // 保持フィルター（#2229）。行の器を再投入する経路なので、器に付いていた
-                // マスクをそのまま引き継ぐ——落とすと再試行だけがマスクの無い展開になる。
-                mask: owner.mask.clone(),
+                // 配下の絞り込み（#2229 / #1406）。行の器を再投入する経路なので、器に付いていた
+                // 条件をそのまま引き継ぐ——落とすと再試行だけが絞り込みの無い展開になる。
+                subtree: owner.subtree.clone(),
             })
         })
         .collect()
@@ -239,8 +239,8 @@ fn descended_retry(
         // フォルダーなら再び降りる。**利用者が名指しで再試行した起点**なので、それ自体が
         // reparse point でも 1 回は降りる（`copy_one_item` の `top_src` と同じ規約）。
         descend: Some(Descend::Flatten { separator }),
-        // 保持フィルター（#2229）。器のマスクを引き継ぐ。
-        mask: owner.mask.clone(),
+        // 配下の絞り込み（#2229 / #1406）。器の条件を引き継ぐ。
+        subtree: owner.subtree.clone(),
     }
 }
 

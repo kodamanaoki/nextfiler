@@ -60,7 +60,7 @@
 //! # #2229 マスクによる範囲指定
 //!
 //! 保持フィルター（#1347）の照合語を、フォルダーを選んだコピー / 移動の「配下の列挙」にも
-//! 効かせる（[`TransferSource::mask`]）。ここで（`copy_one_item` の中や FS 実装の中でなく）
+//! 効かせる（[`TransferSource::subtree`]）。ここで（`copy_one_item` の中や FS 実装の中でなく）
 //! 展開する理由は [`Descend`] と同じ——**ネイティブ転送（`IFileOperation`）もこの絞り込みを
 //! 通る**必要があるので、`group_transfer_items` より前で個々のファイル項目へ分解しておくしか
 //! ない。
@@ -218,7 +218,7 @@ pub(super) fn expand_descended(
     // （`get_item` の往復も 1 回払わない）。
     if items
         .iter()
-        .all(|item| item.descend.is_none() && item.mask.is_none())
+        .all(|item| item.descend.is_none() && item.subtree.is_none())
     {
         return Ok(DescendExpansion {
             items: items.to_vec(),
@@ -235,9 +235,12 @@ pub(super) fn expand_descended(
     for item in items {
         let descend = match item.descend {
             None => {
-                // 保持フィルター（#2229）。`descend` の指示は無いが `mask` だけ付いている
-                // ——通常のコピー / 移動でフォルダーを選んだが、配下は照合語で絞りたい場合。
-                let Some(mask) = item.mask.as_deref() else {
+                // 保持フィルター（#2229）。`descend` の指示は無いが包含マスク（`include_mask`）
+                // だけ付いている——通常のコピー / 移動でフォルダーを選んだが、配下は照合語で
+                // 絞りたい場合。除外パターン（`SubtreeFilter::Exclude`、#1406）はここでは
+                // `include_mask` が `None` を返すので、マスク無しと同じ素通し（下の分岐）に
+                // なる——除外の展開は M2 で足す。
+                let Some(mask) = item.include_mask() else {
                     placements.insert(
                         item.path.clone(),
                         DescendedPlacement {
@@ -373,7 +376,7 @@ pub(super) fn expand_descended(
 
         // 保持フィルター（#2229）。マスクが付いていれば、集中複写でもファイルは一致した
         // ものだけへ絞る。1 回だけ組んで while ループ全体で使い回す。
-        let mask_condition = item.mask.as_deref().map(ItemCondition::parse);
+        let mask_condition = item.include_mask().map(ItemCondition::parse);
         let mask_matcher = mask_condition.as_ref().map(|p| p.condition.matcher());
         let mask_matches_all = mask_condition
             .as_ref()
@@ -417,7 +420,7 @@ pub(super) fn expand_descended(
             // ——列挙に失敗したフォルダーはこの match で既に `continue` しているので、ここに
             // 来る時点で「列挙に成功したフォルダー」に絞れている。
             if !(sub_dirs.is_empty() && origin_is_reparse) {
-                if item.mask.is_some() {
+                if item.include_mask().is_some() {
                     // マスクありは「運び出した」フォルダーだけに絞るので、いったん候補として
                     // 控えるだけにする（下の for ループ末で確定させる）。
                     masked_opened_candidates.push((sub_dirs.clone(), dir, sub_dirs.len()));
@@ -492,13 +495,13 @@ pub(super) fn expand_descended(
                     rel_dir: item.rel_dir.clone(),
                     // 展開し終えた項目はファイル。二度目の降下は起きない。
                     descend: None,
-                    mask: None,
+                    subtree: None,
                 });
                 found += 1;
                 if found.is_multiple_of(PROGRESS_EVERY) {
                     progress(collecting(found, &top_name));
                 }
-                if item.mask.is_some() {
+                if item.include_mask().is_some() {
                     for i in 0..=sub_dirs.len() {
                         masked_carried.insert(sub_dirs[..i].to_vec());
                     }
@@ -554,7 +557,7 @@ pub(super) fn collect_masked_files(
             return Err(AppError::OperationCancelled);
         }
         // 引けなかった起点は展開側が `unfinished` へ載せるので、ここでは判定だけに使う。
-        if item.mask.is_some()
+        if item.include_mask().is_some()
             && let Ok(entry) = item.fs.get_item(&item.path)
             && entry.is_dir()
             && entry.is_reparse_point()
@@ -671,7 +674,7 @@ fn expand_lifted(
             dest_name: None,
             descend: None,
             // 引き上げはマスクを無視する（#2229）。
-            mask: None,
+            subtree: None,
         });
         *found += 1;
         if found.is_multiple_of(PROGRESS_EVERY) {
@@ -822,7 +825,7 @@ fn expand_masked(
                 rel_dir,
                 dest_name: None,
                 descend: None,
-                mask: None,
+                subtree: None,
             });
             *found += 1;
             if found.is_multiple_of(PROGRESS_EVERY) {

@@ -9,7 +9,8 @@ use crate::domain::drop_target::{
     DropEligibility, all_same_filesystem, evaluate_drop, is_redundant_transfer,
 };
 use crate::domain::file_system::{
-    Descend, TransferPlacement, TransferSource, is_same_filesystem, is_same_shell_backend,
+    Descend, SubtreeFilter, TransferPlacement, TransferSource, is_same_filesystem,
+    is_same_shell_backend,
 };
 use crate::domain::fs_boundary_path::join_child;
 use crate::domain::virtual_path::VirtualPath;
@@ -3440,7 +3441,7 @@ impl FileOperationController {
     /// `[filter] held_scopes_operations` がオンなら
     /// （[`OmnibarController::held_scope_mask`]）、**一覧の通常経路（ツリーにフォーカスが無く、
     /// かつ横断集約一覧でない）で解決したフォルダーの項目**にだけ
-    /// [`TransferSource::with_mask`] を付ける。
+    /// [`TransferSource::with_subtree`] を付ける。
     ///
     /// `scope` が [`SourceScope::Explicit`] のとき（条件付きコピー / 移動, #1451）は、経路を
     /// 問わず**フォルダーの項目すべて**にその条件をマスクとして付け、一覧で直接選んだファイルは
@@ -3462,7 +3463,7 @@ impl FileOperationController {
     /// - **新規フォルダーへ移動**（[`Self::plan_move_into_new_dir`]）は「作った直後の空フォル
     ///   ダーへ一式を移す」操作で、マスクで一部だけ移すと空にならない前提が崩れる。
     /// - **引き上げ**（`Descend::Lift`）はフォルダーの配下を列挙する操作ではなく、`mask` は
-    ///   `Descend::Lift` と併用しても無視される（[`TransferSource::mask`] の doc）。
+    ///   `Descend::Lift` と併用しても無視される（[`TransferSource::subtree`] の doc）。
     /// - **クリップボード**は出所タブの素性（保持フィルターの照合語）が OS クリップボードの
     ///   境界を越えて運べない——コピーした瞬間のタブが後で閉じても、貼り付け時点でその文字列を
     ///   引ける保証が無い。
@@ -3545,7 +3546,7 @@ impl FileOperationController {
         };
         let mut sources = Self::apply_placement(sources, &items, placement, separator);
         // マスク（#2229 / #1451）は最後に付ける。フォルダーの項目にだけ載せる（トップレベルで
-        // 直接選んだファイルは `TransferSource::mask` の doc のとおり絞らない——条件付きの転送では
+        // 直接選んだファイルは `TransferSource::subtree` の doc のとおり絞らない——条件付きの転送では
         // 上で既に落としてある）。
         let mask = match scope {
             SourceScope::Unscoped => None,
@@ -3563,7 +3564,7 @@ impl FileOperationController {
                 .zip(&items)
                 .map(|(source, (_, _, _, is_dir))| {
                     if *is_dir {
-                        source.with_mask(Some(mask.clone()))
+                        source.with_subtree(Some(SubtreeFilter::Include(mask.clone())))
                     } else {
                         source
                     }
@@ -3691,7 +3692,7 @@ impl FileOperationController {
                 // 配置は `apply_placement` が後から載せる（この経路は必ず `Flat` へ倒れる）。
                 dest_name: None,
                 descend: None,
-                mask: None,
+                subtree: None,
             });
         }
         if let Some(first_name) = first_unresolved_name {
@@ -3934,7 +3935,7 @@ impl FileOperationController {
     /// [`Self::selection_sources_inner`] が同じ 1 回の呼び出しで全項目に同じ値を配るだけ
     /// なので、最初に見つかった 1 件を返せば足りる。
     pub(super) fn masks_scope(sources: &[TransferSource]) -> Option<&str> {
-        sources.iter().find_map(|s| s.mask.as_deref())
+        sources.iter().find_map(|s| s.include_mask())
     }
 
     /// コピー / 移動の入口の本体。`rename` が真なら別名でコピー / 移動（#1473）。
@@ -12160,7 +12161,7 @@ mod tests {
             )
             .expect("通常の一覧は転送元にできる");
 
-        let masks: Vec<Option<&str>> = sources.iter().map(|s| s.mask.as_deref()).collect();
+        let masks: Vec<Option<&str>> = sources.iter().map(|s| s.include_mask()).collect();
         assert_eq!(
             masks,
             vec![Some("*.txt"), None],
@@ -12182,7 +12183,7 @@ mod tests {
             .expect("通常の一覧は転送元にできる");
 
         assert!(
-            sources.iter().all(|s| s.mask.is_none()),
+            sources.iter().all(|s| s.subtree.is_none()),
             "設定オフなら保持中でもマスクを付けない"
         );
     }
@@ -12226,7 +12227,7 @@ mod tests {
 
         assert!(!sources.is_empty(), "ツリーの選択ノードが対象になるべき");
         assert!(
-            sources.iter().all(|s| s.mask.is_none()),
+            sources.iter().all(|s| s.subtree.is_none()),
             "ツリー起点の解決ではマスクを付けない"
         );
     }
@@ -12301,7 +12302,7 @@ mod tests {
 
         let got: Vec<(&str, Option<&str>)> = sources
             .iter()
-            .map(|s| (s.name.as_str(), s.mask.as_deref()))
+            .map(|s| (s.name.as_str(), s.include_mask()))
             .collect();
         assert_eq!(
             got,
@@ -12325,7 +12326,7 @@ mod tests {
             )
             .expect("通常の一覧は転送元にできる");
 
-        let masks: Vec<Option<&str>> = sources.iter().map(|s| s.mask.as_deref()).collect();
+        let masks: Vec<Option<&str>> = sources.iter().map(|s| s.include_mask()).collect();
         assert_eq!(masks, vec![Some("*.jpg")]);
     }
 
@@ -12366,7 +12367,7 @@ mod tests {
 
         assert!(!sources.is_empty(), "ツリーの選択ノードが対象になるべき");
         assert!(
-            sources.iter().all(|s| s.mask.as_deref() == Some("*.jpg")),
+            sources.iter().all(|s| s.include_mask() == Some("*.jpg")),
             "ツリー起点でも条件のマスクが付くべき"
         );
     }
@@ -12385,7 +12386,7 @@ mod tests {
         .expect("通常の一覧は転送元にできる");
 
         assert!(
-            sources.iter().all(|s| s.mask.is_none()),
+            sources.iter().all(|s| s.subtree.is_none()),
             "held_scope=false の入口はマスクを付けない"
         );
     }

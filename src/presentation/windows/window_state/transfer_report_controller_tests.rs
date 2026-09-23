@@ -3,6 +3,7 @@
 //! どちらも Win32 のコントロールもジョブも組まずに測れる純粋関数として切ってある。
 
 use super::*;
+use crate::domain::file_system::SubtreeFilter;
 use crate::infrastructure::local_filesystem::LocalFileSystem;
 
 fn fs() -> Arc<dyn FileSystem> {
@@ -14,7 +15,7 @@ fn top(path: &str) -> TransferSource {
     TransferSource {
         dest_name: None,
         descend: None,
-        mask: None,
+        subtree: None,
         name: path.file_name().unwrap().to_string_lossy().into_owned(),
         path,
         fs: fs(),
@@ -318,12 +319,12 @@ fn the_submitted_relative_dir_is_carried_over() {
 #[test]
 fn retry_keeps_the_mask() {
     let mut src = top(r"C:\src\box");
-    src.mask = Some("*.jpg".to_string());
+    src.subtree = Some(SubtreeFilter::Include("*.jpg".to_string()));
     let item = descendant(r"C:\src\box", &["box"], r"C:\src\box\broken.jpg");
     let out = retry(&[src], &[item]);
     assert_eq!(out.len(), 1);
     assert_eq!(
-        out[0].mask.as_deref(),
+        out[0].include_mask(),
         Some("*.jpg"),
         "器のマスクを再試行の行へ引き継ぐこと"
     );
@@ -338,7 +339,7 @@ fn retry_keeps_the_mask() {
 #[test]
 fn retrying_a_masked_top_folder_does_not_double_its_name() {
     let mut src = top(r"C:\src\A");
-    src.mask = Some("*.jpg".to_string());
+    src.subtree = Some(SubtreeFilter::Include("*.jpg".to_string()));
     let item = UnfinishedItem {
         src: PathBuf::from(r"C:\src\A"),
         name: "A".to_string(),
@@ -355,7 +356,7 @@ fn retrying_a_masked_top_folder_does_not_double_its_name() {
         out[0].rel_dir
     );
     assert_eq!(
-        out[0].mask.as_deref(),
+        out[0].include_mask(),
         Some("*.jpg"),
         "器のマスクを引き継ぐこと"
     );
