@@ -813,6 +813,8 @@ pub enum ModalDialogKind {
         permanent: bool,
         /// 転送追従の出所キー表。投函時に確定させて連れていく（#2069）。
         tag_keys: crate::application::tag_follow::TagSourceKeys,
+        /// 条件付き削除（#2240）の見出し。`Some` なら既定の見出しの代わりに出す。
+        summary: Option<String>,
     },
     /// 登録フォルダーの一覧（移動先として開く。ダイアログの投函は #1942）。
     ///

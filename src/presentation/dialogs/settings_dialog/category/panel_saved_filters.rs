@@ -1,7 +1,8 @@
 //! 保存可能フィルターのプリセット（#1451）を登録・削除・並べ替えるパネル。
 //!
 //! 呼び出し側は「プリセットで絞り込み」のポップアップ（`filter_preset_menu` の下段）・
-//! Omnibar の `search-saved-filter`・`copy-filtered` / `move-filtered` で、ここは
+//! Omnibar の `search-saved-filter`・`copy-filtered` / `move-filtered` / `delete-filtered`
+//! （#2240）で、ここは
 //! **登録側**だけを持つ。パターンマークのプリセット（#1487, [`panel_mark_presets`]）と同じ形を
 //! 採る——即時フィルター／検索の入力欄は Omnibar の 1 行しかなく、登録用の欄を並べる場所が
 //! 無いためである。

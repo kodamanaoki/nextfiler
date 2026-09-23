@@ -376,6 +376,10 @@ pub struct UIState {
     /// と同じ理由——完了時にペインから読み直すと、別の FS で削除しにいく）。
     pub pending_duplicate_scan:
         HashMap<JobId, crate::presentation::windows::window_state::PendingDuplicateScan>,
+    /// 実行中の条件付き削除（#2240）の確認前走査ジョブごとの収集先と登録名・条件。完了通知
+    /// （`op_type = COLLECT_FILTERED_DELETE`）でこのエントリを引き、確認ダイアログを出す。
+    pub pending_filtered_delete:
+        HashMap<JobId, crate::presentation::windows::window_state::file_operation_controller::PendingFilteredDelete>,
     /// クリップボードからの貼り付け（#873）で投入した **move ジョブ**ごとの申告待ち情報。
     /// 完了通知で「全トップレベル項目が実際に move された」ことを確認してから
     /// `CFSTR_PERFORMEDDROPEFFECT` を書き戻すために保持する。投入時点で申告してしまうと、

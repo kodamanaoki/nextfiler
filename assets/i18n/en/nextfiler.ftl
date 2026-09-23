@@ -324,8 +324,10 @@ error-source-rows-unresolvable = Could not open the location of "{$name}" ({$cou
 error-transfer-as-single-only = Copy As / Move As work on exactly one selected item
 error-filtered-transfer-no-match = No selected item matches the saved filter
 error-filtered-transfer-unreadable-token = This saved filter has a condition whose value cannot be read: { $tokens }. Fix it in Settings > Saved Filters and try again
-error-filtered-transfer-no-condition = This saved filter has no condition to narrow a copy or move
-error-filtered-transfer-unsupported-token = This saved filter uses { $tokens }, which cannot narrow a copy or move. Remove it from the condition and try again
+error-filtered-transfer-no-condition = This saved filter has no condition to narrow the target
+error-filtered-transfer-unsupported-token = This saved filter uses { $tokens }, which cannot be used to narrow this operation. Remove it from the condition and try again
+# Filtered delete (#2240). Recycle Bin listings and the pinned list are not writable file locations.
+error-filtered-delete-unsupported-location = Filtered delete isn't available in the Recycle Bin or the pinned list
 # Lift Folder Contents (#1439) only accepts folders.
 error-lift-folders-only = Lift Folder Contents works only on folders
 
@@ -366,6 +368,7 @@ cmd-edit-copy-as = Copy As
 cmd-edit-move-as = Move As
 cmd-edit-copy-filtered = Copy Filtered
 cmd-edit-move-filtered = Move Filtered
+cmd-edit-delete-filtered = Delete with Saved Filter
 cmd-edit-lift-contents = Lift Folder Contents
 cmd-clipboard-copy = Copy to Clipboard
 cmd-clipboard-cut = Cut to Clipboard
@@ -700,6 +703,7 @@ op-duplicate-title = Duplicate
 # Operation nouns (error titles and the job history's kind column, #2020). The progressive forms live in progress-operation-*.
 op-apply-viewprops-title = Apply View Settings
 op-find-duplicates-title = Find Duplicates
+op-filtered-delete-scan-title = Checking files for filtered delete
 op-copy-title = Copy to...
 op-move-title = Move to...
 
@@ -1022,6 +1026,13 @@ confirmation-delete-multiple = Are you sure you want to delete the following {$c
 confirmation-title-delete-permanent = Delete Permanently
 confirmation-delete-permanent-single = "{$name}" will be deleted permanently without going to the Recycle Bin. This cannot be undone.
 confirmation-delete-permanent-multiple = The following {$count} items will be deleted permanently without going to the Recycle Bin. This cannot be undone.
+# Filtered delete (#2240). Always asked, regardless of the delete confirmation setting.
+confirmation-delete-filtered = { $count } file(s) matching the saved filter "{ $name }" ({ $query }) will be moved to the Recycle Bin. Folders themselves are not deleted.{ $skipped ->
+    [0] {""}
+   *[other] { " " }{ $skipped } unreadable folder(s) or link(s) are not included.
+}
+# Listbox overflow (#2240). Appended as the last row when the target list is capped.
+confirmation-delete-more = …and {$count} more
 confirmation-overwrite-title = Confirm Overwrite
 confirmation-overwrite-message =
     "{$name}" already exists at the destination.
@@ -1060,6 +1071,7 @@ progress-operation-masked = {$operation} (mask {$mask})
 progress-operation-lift = Lifting...
 progress-operation-delete = Deleting...
 progress-operation-delete-permanent = Deleting permanently...
+progress-operation-filtered-delete-scan = Checking files to delete...
 progress-operation-shortcut = Creating shortcut...
 progress-operation-link = Creating link...
 progress-operation-unblock = Unblocking...
@@ -1619,7 +1631,7 @@ settings-mark-presets-syntax = The format is [switches] pattern. -D folders only
 dialog-settings-category-saved-filters = Saved Filters
 settings-saved-filters-name-label = Name
 settings-saved-filters-query-label = Condition
-settings-saved-filters-hint = Conditions registered here can be recalled from Filter by Preset, Search with Saved Filter, and Copy/Move Filtered. Type a name and press Save to add one; an existing name is replaced. The order here is the order in the list.
+settings-saved-filters-hint = Conditions registered here can be recalled from Filter by Preset, Search with Saved Filter, and Copy/Move/Delete Filtered. Type a name and press Save to add one; an existing name is replaced. The order here is the order in the list.
 settings-saved-filters-syntax = The condition uses the same syntax as instant filter / search (e.g. *.jpg size:>=1MB after:2026-01-01). Whether the format is valid is judged when it is used.
 
 # Always-hidden patterns (#1457)
@@ -1834,6 +1846,11 @@ file-verify-copy-all = Copy &All
 progress-operation-find-duplicates = Looking for duplicate files...
 duplicate-scan-progress = Examined {$count} file(s)...
 toast-duplicates-none = No duplicate files were found
+# Filtered delete (#2240). Shown instead of a confirmation when nothing matched.
+toast-filtered-delete-none = No files matched the saved filter{ $skipped ->
+    [0] {""}
+   *[other] { " " }({ $skipped } unreadable folder(s) or link(s) were not checked)
+}
 duplicate-title = Duplicate Files
 duplicate-root = Searched: {$path}
 duplicate-col-group = Set

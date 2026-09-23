@@ -526,6 +526,54 @@ pub(super) fn expand_descended(
     })
 }
 
+/// 条件付き削除（#2240）の走査用。[`expand_descended`] を呼び、展開後の項目列だけを返す薄い
+/// 包み——削除は転送と違って配置（`placements`）も開いたフォルダーの後始末（`opened`）も要らない
+/// （Undo は #541 の通常の削除履歴が担い、この走査は結果を数えるためだけの読み取り）。
+///
+/// マスク付きフォルダーは一致するファイルへ展開され、フォルダー自身は項目にならない。
+/// マスクの無い直接選択のファイルはそのまま通る。**呼び出し側はフォルダーに必ずマスクを付ける
+/// こと**——マスクの無いフォルダーを渡すと [`expand_descended`] はそれをそのまま通すため、
+/// 結果にフォルダーが残ってしまう（削除ではあってはならない）。
+///
+/// # 起点の reparse point へは降りない
+///
+/// 転送の展開（[`expand_masked`]）は、利用者が明示的に選んだ起点なら reparse point でも
+/// 1 回だけ降りる（`copy_one_item` の `top_src` と同じ規約）。削除でそれをすると、
+/// ジャンクション / シンボリックリンクを選んだだけで**リンク先の実ファイル**がごみ箱へ行く
+/// ——通常の削除はリンク自体だけを消し、リンク先には触れない。ここではマスク付きの起点を
+/// 引き直し、reparse point なら展開せず `unfinished` へ [`UnfinishedKind::Skipped`] で載せる。
+pub(super) fn collect_masked_files(
+    items: &[TransferSource],
+    progress: &(dyn Fn(ProgressInfo) + Send + Sync),
+    cancellation_token: &AtomicBool,
+    unfinished: &mut Vec<UnfinishedItem>,
+) -> Result<Vec<TransferSource>, AppError> {
+    let mut descendable: Vec<TransferSource> = Vec::with_capacity(items.len());
+    for item in items {
+        if cancellation_token.load(Ordering::Relaxed) {
+            return Err(AppError::OperationCancelled);
+        }
+        // 引けなかった起点は展開側が `unfinished` へ載せるので、ここでは判定だけに使う。
+        if item.mask.is_some()
+            && let Ok(entry) = item.fs.get_item(&item.path)
+            && entry.is_dir()
+            && entry.is_reparse_point()
+        {
+            unfinished.push(UnfinishedItem {
+                src: item.path.clone(),
+                name: entry.name,
+                top_src: item.path.clone(),
+                rel_dir: Vec::new(),
+                kind: UnfinishedKind::Skipped,
+            });
+            continue;
+        }
+        descendable.push(item.clone());
+    }
+    let expansion = expand_descended(&descendable, progress, cancellation_token, unfinished)?;
+    Ok(expansion.items)
+}
+
 /// [`Descend::Lift`] の展開（#1439）。直下の子（ファイルもフォルダーも）をそのまま 1 件 1 項目に
 /// して親（`item.rel_dir`）へ運び、名前は畳まない。列挙は 1 段だけ（非再帰）。
 ///

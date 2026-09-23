@@ -153,6 +153,31 @@ fn filtered_transfer_refusal(query: &str) -> Option<FilteredTransferRefusal> {
         .map(FilteredTransferRefusal::BadPattern)
 }
 
+/// [`filtered_transfer_refusal`] の理由を、利用者へ見せる文言に変える。条件付きコピー / 移動
+/// （#1451）と条件付き削除（#2240）が共有する——断る理由も文言も動詞に依らず同じであるため。
+pub(super) fn filtered_refusal_message(query: &str) -> Option<String> {
+    filtered_transfer_refusal(query).map(|refusal| match refusal {
+        FilteredTransferRefusal::UnreadableToken(tokens) => crate::fl!(
+            "error-filtered-transfer-unreadable-token",
+            tokens = tokens.join(" / ")
+        ),
+        FilteredTransferRefusal::UnsupportedToken(tokens) => crate::fl!(
+            "error-filtered-transfer-unsupported-token",
+            tokens = tokens
+                .iter()
+                .map(|key| format!("{key}:"))
+                .collect::<Vec<_>>()
+                .join(" / ")
+        ),
+        FilteredTransferRefusal::NoCondition => {
+            crate::fl!("error-filtered-transfer-no-condition")
+        }
+        FilteredTransferRefusal::BadPattern(e) => {
+            crate::presentation::windows::window_state::OmnibarController::name_pattern_error_message(&e)
+        }
+    })
+}
+
 /// 新規フォルダー作成ダイアログを開く前（区間 1）に揃えた材料（#1942）。
 ///
 /// `WindowState` を借りたものは 1 つも入らない——ここに入れられるのは、モーダルループを
@@ -1416,7 +1441,7 @@ impl FileOperationController {
     /// [`Self::get_selected_items`] との違いはツリー側のパス形だけで、こちらは FS へ渡せる形
     /// （#1545 / #963）。FS は必ず [`Self::selection_operation_target`] か
     /// [`Self::transfer_source_fs`] と対で決めること——単独で使うと本 Issue の不整合が戻る。
-    fn selection_operation_items(state: &WindowState) -> Vec<(PathBuf, String)> {
+    pub(super) fn selection_operation_items(state: &WindowState) -> Vec<(PathBuf, String)> {
         Self::selection_operation_entries(state)
             .into_iter()
             .map(|(path, name, _, _)| (path, name))
@@ -2162,7 +2187,7 @@ impl FileOperationController {
     ///
     /// ツリーにフォーカスがあるときは偽にする。そのときの対象はツリーのノード（ごみ箱ノード
     /// そのもの）で、ごみ箱の中の項目ではない。通常経路へ落として実行時ガードに任せる。
-    fn is_recycle_bin_list_selection(state: &WindowState) -> bool {
+    pub(super) fn is_recycle_bin_list_selection(state: &WindowState) -> bool {
         state.ui.layout_state.last_focused_pane == FocusedPane::ListView
             && state.ui.pane_manager.panes[state.ui.pane_manager.active_pane_index()]
                 .get_current_path()
@@ -2201,7 +2226,7 @@ impl FileOperationController {
     /// FS 横断削除の器（#1757）のほう。
     ///
     /// [`is_cross_fs_listing`]: crate::application::navigator::is_cross_fs_listing
-    fn pin_record_selection(state: &WindowState) -> Option<Vec<String>> {
+    pub(super) fn pin_record_selection(state: &WindowState) -> Option<Vec<String>> {
         match state.ui.layout_state.last_focused_pane {
             FocusedPane::ListView => {
                 let idx = state.ui.pane_manager.active_pane_index();
@@ -2403,6 +2428,7 @@ impl FileOperationController {
                     names,
                     permanent,
                     tag_keys,
+                    summary: None,
                 },
             );
             return;
@@ -2426,6 +2452,7 @@ impl FileOperationController {
         names: Vec<String>,
         permanent: bool,
         tag_keys: TagSourceKeys,
+        summary: Option<String>,
     ) {
         // --- 1. 開く前 ---
         let Some((h_font, dialog_service)) =
@@ -2439,8 +2466,13 @@ impl FileOperationController {
             return;
         };
         // --- 2. モーダル中: 借用ゼロ ---
-        let confirmed =
-            dialog_service.show_delete_confirm_dialog(window, &names, h_font, permanent);
+        let confirmed = dialog_service.show_delete_confirm_dialog(
+            window,
+            &names,
+            h_font,
+            permanent,
+            summary.as_deref(),
+        );
         // --- 3. 閉じた後 ---
         let Some(state) = (unsafe { popup_host::state_of(window) }) else {
             return;
@@ -2483,7 +2515,7 @@ impl FileOperationController {
     /// 代表 1 つで判定すると、横断集約一覧の選択で別 FS の項目が誤って外れる／通る。
     /// 書き込み能力を持たない FS の項目はここでは触らない（手前の
     /// [`Self::sources_writable_or_warn`] が既に弾いている）。
-    fn split_off_untrashable(
+    pub(super) fn split_off_untrashable(
         window: HWND,
         sources: Vec<TransferSource>,
     ) -> Option<Vec<TransferSource>> {
@@ -3423,7 +3455,8 @@ impl FileOperationController {
     /// フォルダーへの転送）にだけ付ける。他の動詞へは付けない——理由は動詞ごとに違う。
     ///
     /// - **削除**は運ぶ量を絞る操作ではなく、絞ったつもりで消し残すほうが被害が大きい
-    ///   （別 Issue で扱う）。
+    ///   （保持フィルターは効かせない。条件で絞る削除は、条件を名指しして毎回確認する
+    ///   `delete-filtered` が別に受け持つ, #2240）。
     /// - **リンク作成**はショートカット / シンボリックリンクを 1 つ作るだけで、配下の展開が
     ///   関わらない。
     /// - **新規フォルダーへ移動**（[`Self::plan_move_into_new_dir`]）は「作った直後の空フォル
@@ -3549,7 +3582,10 @@ impl FileOperationController {
     /// （[`Self::handle_transfer_filtered`]）が先に断るので、ここへは来ない。
     ///
     /// [`ItemCondition`]: crate::application::item_condition::ItemCondition
-    fn pane_selection_entries_matching(state: &WindowState, query: &str) -> Vec<SelectionEntry> {
+    pub(super) fn pane_selection_entries_matching(
+        state: &WindowState,
+        query: &str,
+    ) -> Vec<SelectionEntry> {
         let parsed = crate::application::item_condition::ItemCondition::parse(query);
         let matcher = parsed.condition.matcher();
         state.ui.pane_manager.panes[state.ui.pane_manager.active_pane_index()]
@@ -3694,7 +3730,7 @@ impl FileOperationController {
 
     /// 転送元にルート（ドライブ／クラウドサービスのルート／セクション見出し）が混ざっているか
     /// （#1164）。真なら投入せずに拒否する。
-    fn selection_contains_root(state: &WindowState) -> bool {
+    pub(super) fn selection_contains_root(state: &WindowState) -> bool {
         Self::selected_source_vpaths(state)
             .iter()
             .any(|vp| vp.is_root_location())
@@ -3756,26 +3792,7 @@ impl FileOperationController {
             LayoutController::restore_focus(state);
             return;
         }
-        let message = filtered_transfer_refusal(query).map(|refusal| match refusal {
-            FilteredTransferRefusal::UnreadableToken(tokens) => crate::fl!(
-                "error-filtered-transfer-unreadable-token",
-                tokens = tokens.join(" / ")
-            ),
-            FilteredTransferRefusal::UnsupportedToken(tokens) => crate::fl!(
-                "error-filtered-transfer-unsupported-token",
-                tokens = tokens
-                    .iter()
-                    .map(|key| format!("{key}:"))
-                    .collect::<Vec<_>>()
-                    .join(" / ")
-            ),
-            FilteredTransferRefusal::NoCondition => {
-                crate::fl!("error-filtered-transfer-no-condition")
-            }
-            FilteredTransferRefusal::BadPattern(e) => {
-                crate::presentation::windows::window_state::OmnibarController::name_pattern_error_message(&e)
-            }
-        });
+        let message = filtered_refusal_message(query);
         if let Some(message) = message.as_deref() {
             crate::presentation::error_notification::ErrorPresenter::post_message(
                 window,
@@ -7775,7 +7792,10 @@ impl FileOperationController {
     /// 項目が 1 件混ざっていればその選択の move は成立しない（`evaluate_drop` の `SrcReadOnly`
     /// と同じ規則）。「書き込み可の項目だけ動かす」にはしない——利用者が選んだ集合と実際に
     /// 動くものがずれる。
-    fn sources_writable_or_warn(state: &mut WindowState, sources: &[TransferSource]) -> bool {
+    pub(super) fn sources_writable_or_warn(
+        state: &mut WindowState,
+        sources: &[TransferSource],
+    ) -> bool {
         if sources.iter().all(|s| s.fs.as_writable().is_some()) {
             return true;
         }
@@ -7799,7 +7819,7 @@ impl FileOperationController {
     /// モーダルにしているのは転送（#1545）が元から使っている見せ方で、単体テストからも
     /// `with_modal_pump` 越しに観測できるため。D&D は対象外——可否はカーソル（`drop_effect_at`）
     /// が示し、投入側は Eligible 以外を黙殺する方針。
-    fn notify_source_resolve_failure(
+    pub(super) fn notify_source_resolve_failure(
         state: &mut WindowState,
         window: HWND,
         failure: &SourceResolveFailure,

@@ -39,6 +39,8 @@ pub enum SavedFilterPurpose {
         /// 移動なら真。
         is_move: bool,
     },
+    /// 選んだ条件に一致するファイルだけをごみ箱へ送る（`delete-filtered`, #2240）。
+    Delete,
 }
 
 /// ラベルに載せる 1 件ぶんの最大文字数（数えるのは文字、バイトで切らない。
@@ -82,10 +84,19 @@ pub unsafe fn open(window: HWND, purpose: SavedFilterPurpose) {
                                 preset.query(),
                             );
                         }
+                        SavedFilterPurpose::Delete => {
+                            super::FileOperationController::handle_delete_filtered(
+                                state,
+                                window,
+                                preset.query(),
+                                preset.preset_name(),
+                            );
+                        }
                     }
                 }
-                // どちらの用途も `wnd_proc` へ再入する後始末は持たない
-                // （検索はナビゲーション、転送は投入か断りの通知で、どちらもその場で完結する）。
+                // どの用途も `wnd_proc` へ再入する後始末は持たない（検索はナビゲーション、
+                // 転送と削除は投入か断りの通知で、どれもその場で完結する——削除の確認は走査の
+                // 完了後に投函で開く）。
                 || {}
             },
         );

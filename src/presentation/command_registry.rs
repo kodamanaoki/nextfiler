@@ -1044,6 +1044,23 @@ pub const COMMANDS: &[Command] = &[
         enabled: needs_movable_target,
         checked: None,
     },
+    // 条件付き削除（#2240。DOpus のフィルター付き削除相当）。保存したフィルター
+    // （`[[saved_filters]]`）をポップアップで選び、一致するファイルだけをごみ箱へ送る
+    // （フォルダー自体は消さない）。メニューバー無し・既定キー無し（#1379 以降の方針）。
+    Command {
+        id: menu::IDM_EDIT_DELETE_FILTERED,
+        name: "delete-filtered",
+        name_key: "cmd-edit-delete-filtered",
+        menu_key: None,
+        glyph: Some(glyph::DELETE),
+        accel_key: None,
+        aliases: &["delete-with-filter"],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::FileOps,
+        enabled: needs_deletable_target,
+        checked: None,
+    },
     // フォルダーの中身を引き上げ（#1439）。対象は**一覧の選択だけ**（ツリーのノードは対象に
     // しない）で、宛先はカレントなので `needs_writable_and_list_target`（#1412 と同じ）。
     Command {

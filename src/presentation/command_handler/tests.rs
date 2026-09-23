@@ -3957,6 +3957,469 @@ fn filtered_transfer_of_a_folder_confirms_with_the_condition() {
     );
 }
 
+// ---- 条件付き削除（#2240） ----
+
+/// 条件付き削除は、絞れる条件が 1 つも残らない登録を断り、走査ジョブを投入しない
+/// （`handle_transfer_filtered` と共有する規則, #1451）。
+///
+/// 落ちる条件: 走査ジョブが投入される、または `pending_filtered_delete` に載る。
+#[test]
+fn filtered_delete_refuses_unusable_conditions() {
+    use crate::presentation::windows::window_state::{FileOperationController, FocusedPane};
+
+    let mut setup = TestSetup::new();
+    setup.make_dual_panes(r"C:\other_dir");
+    let dialogs = setup.attach_dialog_service();
+    setup.attach_list_views(vec![verify_dir("sub")], vec![]);
+    let (_notifier, _rx) = setup.attach_job_manager_capturing();
+    setup.state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
+    setup.state.ui.pane_manager.set_active_pane_index(0);
+
+    for query in [
+        "",
+        "content:foo",
+        "*.log content:ERROR",
+        "*.log empty:bogus",
+        "m/^img",
+    ] {
+        with_modal_pump(&mut setup.state, |s, w| {
+            FileOperationController::handle_delete_filtered(s, w, query, "cond")
+        });
+        assert!(
+            dialogs.delete_confirm_names.lock().unwrap().is_empty(),
+            "{query:?} で確認へ進まないべき"
+        );
+        assert_eq!(
+            setup.state.ui.processing_tasks_count, 0,
+            "{query:?} で走査を投入しないべき"
+        );
+        assert!(
+            setup.state.ui.pending_filtered_delete.is_empty(),
+            "{query:?} で走査待ちが登録されないべき"
+        );
+    }
+}
+
+/// 選択が空なら黙って戻る（`handle_transfer_filtered` と同じ規則）。
+#[test]
+fn filtered_delete_on_empty_selection_is_silent() {
+    use crate::presentation::windows::window_state::{FileOperationController, FocusedPane};
+
+    let mut setup = TestSetup::new();
+    setup.make_dual_panes(r"C:\other_dir");
+    let dialogs = setup.attach_dialog_service();
+    setup.attach_list_views(vec![], vec![]);
+    let (_notifier, _rx) = setup.attach_job_manager_capturing();
+    setup.state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
+    setup.state.ui.pane_manager.set_active_pane_index(0);
+
+    with_modal_pump(&mut setup.state, |s, w| {
+        FileOperationController::handle_delete_filtered(s, w, "*.log", "cond")
+    });
+
+    assert!(dialogs.error_calls.lock().unwrap().is_empty());
+    assert!(setup.state.ui.pending_filtered_delete.is_empty());
+    assert_eq!(setup.state.ui.processing_tasks_count, 0);
+}
+
+/// ルート（ドライブ等）を選んでいると、走査すら投入せずに断る（削除と同じ門番）。
+#[test]
+fn filtered_delete_refuses_root() {
+    use crate::domain::virtual_path::VirtualPath;
+    use crate::presentation::components::specs::TreeViewOperation;
+    use crate::presentation::windows::window_state::{FileOperationController, FocusedPane};
+    use crate::tests::mocks::MockTreeView;
+
+    let mut setup = TestSetup::new();
+    let dialogs = setup.attach_dialog_service();
+    let (_notifier, _rx) = setup.attach_job_manager_capturing();
+
+    let root_node = verify_dir("C:\\");
+    let tv = MockTreeView::new(vec![root_node]);
+    TreeViewOperation::select_node(&tv, 0);
+    setup.state.ui.tree_view_state.view = Some(Box::new(tv));
+    setup
+        .state
+        .ui
+        .tree_view_state
+        .item_map
+        .insert(0, VirtualPath::Physical(std::path::PathBuf::from(r"C:\")));
+    setup.state.ui.layout_state.last_focused_pane = FocusedPane::TreeView;
+
+    with_modal_pump(&mut setup.state, |s, w| {
+        FileOperationController::handle_delete_filtered(s, w, "*.log", "cond")
+    });
+
+    assert!(
+        dialogs
+            .error_calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, msg)| msg == &crate::fl!("error-root-not-deletable")),
+        "ルートは削除できない旨を知らせるべき: {:?}",
+        dialogs.error_calls.lock().unwrap()
+    );
+    assert!(setup.state.ui.pending_filtered_delete.is_empty());
+    assert_eq!(setup.state.ui.processing_tasks_count, 0);
+}
+
+/// ごみ箱の一覧の選択は条件付き削除の対象にならない（通常削除へは倒れず、使えない旨を知らせる）。
+#[test]
+fn filtered_delete_refuses_recycle_bin_listing() {
+    use crate::domain::virtual_path::VirtualPath;
+    use crate::presentation::windows::window_state::{FileOperationController, FocusedPane};
+
+    let mut setup = TestSetup::new();
+    setup.make_dual_panes(r"C:\other_dir");
+    let dialogs = setup.attach_dialog_service();
+    let (_notifier, _rx) = setup.attach_job_manager_capturing();
+    setup.attach_list_views(vec![verify_file("report.txt", 10)], vec![]);
+    setup.state.ui.pane_manager.panes[0]
+        .active_tab_mut()
+        .navigator
+        .set_current_path_for_test(VirtualPath::Shell(
+            crate::domain::virtual_path::RECYCLE_BIN_PARSING_NAME.to_string(),
+        ));
+    setup.state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
+    setup.state.ui.pane_manager.set_active_pane_index(0);
+
+    with_modal_pump(&mut setup.state, |s, w| {
+        FileOperationController::handle_delete_filtered(s, w, "*.log", "cond")
+    });
+
+    assert!(
+        dialogs
+            .error_calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, msg)| msg == &crate::fl!("error-filtered-delete-unsupported-location")),
+        "ごみ箱では使えない旨を知らせるべき: {:?}",
+        dialogs.error_calls.lock().unwrap()
+    );
+    assert!(setup.state.ui.pending_filtered_delete.is_empty());
+    assert_eq!(setup.state.ui.processing_tasks_count, 0);
+}
+
+/// フォルダーを選んで条件付き削除を呼ぶと、確認前の走査ジョブが 1 件投入され、登録名と条件が
+/// 待ち情報に載る。
+#[test]
+fn filtered_delete_of_a_folder_submits_a_scan() {
+    use crate::presentation::windows::window_state::{FileOperationController, FocusedPane};
+
+    let mut setup = TestSetup::new();
+    setup.make_dual_panes(r"C:\other_dir");
+    let _dialogs = setup.attach_dialog_service();
+    setup.attach_list_views(vec![verify_dir("sub")], vec![]);
+    let (_notifier, _rx) = setup.attach_job_manager_capturing();
+    setup.state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
+    setup.state.ui.pane_manager.set_active_pane_index(0);
+
+    with_modal_pump(&mut setup.state, |s, w| {
+        FileOperationController::handle_delete_filtered(s, w, "*.log", "掃除")
+    });
+
+    assert_eq!(
+        setup.state.ui.pending_filtered_delete.len(),
+        1,
+        "走査ジョブの待ち情報が 1 件登録されるべき"
+    );
+    let pending = setup
+        .state
+        .ui
+        .pending_filtered_delete
+        .values()
+        .next()
+        .expect("登録されるべき");
+    assert_eq!(pending.query, "*.log");
+    assert_eq!(pending.filter_name, "掃除");
+}
+
+/// 条件付き削除（#2240）で直接選んだファイルは、一覧が載せた所在（再帰検索の
+/// `relative_dir`）を `rel_dir` に連れていく——確認画面は `rel_dir\name` を並べるので、
+/// 別フォルダーにある同名ファイルを見分けられる（PR#2242 レビュー P2）。
+///
+/// 落ちる条件: 転送元の解決を `Flat` のまま呼び、所在が落ちる。
+#[test]
+fn filtered_delete_keeps_the_location_of_directly_selected_files() {
+    use crate::application::job_manager::file_op;
+    use crate::domain::file_system::RelativeLocation;
+    use crate::presentation::windows::window_state::{FileOperationController, FocusedPane};
+
+    // 再帰検索の一覧のように、別フォルダーの同名ファイルが所在付きで並んでいる。
+    let located = |dir: &str| {
+        FileItem::new(
+            "a.log".to_string(),
+            std::path::PathBuf::from(format!(r"C:\test_dir\{dir}\a.log")),
+            FileType::File,
+            5,
+            None,
+            0,
+        )
+        .with_relative_dir(RelativeLocation::new(vec![std::sync::Arc::from(dir)], '\\'))
+    };
+    let mut setup = TestSetup::new();
+    let _dialogs = setup.attach_dialog_service();
+    attach_checked_items(&mut setup, vec![located("x"), located("y")], &[0, 1]);
+    let (notifier, _rx) = setup.attach_job_manager_capturing();
+    setup.state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
+    setup.state.ui.pane_manager.set_active_pane_index(0);
+
+    with_modal_pump(&mut setup.state, |s, w| {
+        FileOperationController::handle_delete_filtered(s, w, "*.log", "cond")
+    });
+
+    let job_id = *setup
+        .state
+        .ui
+        .pending_filtered_delete
+        .keys()
+        .next()
+        .expect("走査が投入されるべき");
+    notifier.wait_for_completion(file_op::COLLECT_FILTERED_DELETE);
+    let scan = setup.state.ui.pending_filtered_delete[&job_id]
+        .collected
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let mut rel_dirs: Vec<Vec<String>> = scan.files.iter().map(|s| s.rel_dir.clone()).collect();
+    rel_dirs.sort();
+    assert_eq!(
+        rel_dirs,
+        vec![vec!["x".to_string()], vec!["y".to_string()]],
+        "直接選んだファイルも一覧の所在を連れていくべき（確認画面で同名を見分けるため）"
+    );
+}
+
+/// 直接選んだ非一致ファイルは走査の対象に含めず、フォルダーはマスク付きで展開される
+/// （収集規則は条件付きコピー / 移動, #1451 と同じ）。
+///
+/// 落ちる条件: 走査結果 (`collected.files`) に `a.txt` が残る、またはフォルダー配下の
+/// 一致ファイルが出てこない。
+#[test]
+fn filtered_delete_does_not_keep_directly_selected_nonmatching_file() {
+    use crate::application::job_manager::file_op;
+    use crate::presentation::windows::window_state::{FileOperationController, FocusedPane};
+
+    let mut setup = TestSetup::new();
+    let _dialogs = setup.attach_dialog_service();
+    setup
+        .fs
+        .mark_as_dir(std::path::PathBuf::from(r"C:\test_dir\sub"));
+    setup.fs.set_directory_listing(
+        std::path::PathBuf::from(r"C:\test_dir\sub"),
+        vec![verify_file("x.log", 5), verify_file("y.txt", 5)],
+    );
+    attach_checked_items(
+        &mut setup,
+        vec![verify_file("a.txt", 10), verify_dir("sub")],
+        &[0, 1],
+    );
+    let (notifier, _rx) = setup.attach_job_manager_capturing();
+    setup.state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
+    setup.state.ui.pane_manager.set_active_pane_index(0);
+
+    with_modal_pump(&mut setup.state, |s, w| {
+        FileOperationController::handle_delete_filtered(s, w, "*.log", "cond")
+    });
+
+    let job_id = *setup
+        .state
+        .ui
+        .pending_filtered_delete
+        .keys()
+        .next()
+        .expect("走査が投入されるべき");
+    notifier.wait_for_completion(file_op::COLLECT_FILTERED_DELETE);
+
+    let pending = &setup.state.ui.pending_filtered_delete[&job_id];
+    let scan = pending
+        .collected
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+
+    assert!(
+        !scan.files.iter().any(|s| s.name == "a.txt"),
+        "直接選んだ非一致ファイルは対象に含めないべき: {:?}",
+        scan.files.iter().map(|s| &s.name).collect::<Vec<_>>()
+    );
+    assert!(
+        scan.files
+            .iter()
+            .any(|s| s.name == "x.log" && s.rel_dir == vec!["sub".to_string()]),
+        "フォルダー配下の一致ファイルが出てこない: {:?}",
+        scan.files
+            .iter()
+            .map(|s| (&s.name, &s.rel_dir))
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        !scan.files.iter().any(|s| s.name == "y.txt"),
+        "フォルダー配下の非一致ファイルは対象に含めないべき"
+    );
+}
+
+/// 走査結果が空なら、削除確認の設定に関わらずダイアログを出さない。トーストで知らせるだけ。
+#[test]
+fn filtered_delete_with_zero_matches_shows_no_confirm() {
+    use crate::application::job_manager::FilteredDeleteScan;
+    use crate::presentation::windows::window_state::FileOperationController;
+    use crate::presentation::windows::window_state::file_operation_controller::PendingFilteredDelete;
+
+    let mut setup = TestSetup::new();
+    let dialogs = setup.attach_dialog_service();
+    setup.attach_job_manager();
+    let window = HWND(std::ptr::null_mut());
+
+    let pending = PendingFilteredDelete {
+        collected: Arc::new(Mutex::new(FilteredDeleteScan::default())),
+        filter_name: "cond".to_string(),
+        query: "*.log".to_string(),
+    };
+
+    with_modal_pump(&mut setup.state, |s, w| {
+        FileOperationController::on_filtered_delete_scan_complete(s, w, pending)
+    });
+    let _ = window;
+
+    assert!(
+        dialogs.delete_confirm_names.lock().unwrap().is_empty(),
+        "対象 0 件で確認を出してはならない"
+    );
+    assert_eq!(setup.state.ui.processing_tasks_count, 0);
+}
+
+/// 削除確認の設定をオフにしていても、条件付き削除は必ず確認する（設計）。本文には対象件数と
+/// 条件名が入る。
+#[test]
+fn filtered_delete_confirms_even_when_confirmation_is_off() {
+    use crate::application::job_manager::FilteredDeleteScan;
+    use crate::domain::file_system::TransferSource;
+    use crate::presentation::windows::window_state::FileOperationController;
+    use crate::presentation::windows::window_state::file_operation_controller::PendingFilteredDelete;
+
+    let mut setup = TestSetup::new();
+    write_confirmations(&setup, "before_delete = false\n");
+    let dialogs = setup.attach_dialog_service();
+    setup.attach_job_manager();
+
+    let sources = TransferSource::all_from(
+        vec![
+            std::path::PathBuf::from(r"C:\test_dir\a.log"),
+            std::path::PathBuf::from(r"C:\test_dir\b.log"),
+        ],
+        vec!["a.log".to_string(), "b.log".to_string()],
+        &(setup.fs.clone() as std::sync::Arc<dyn crate::domain::FileSystem>),
+    );
+    let pending = PendingFilteredDelete {
+        collected: Arc::new(Mutex::new(FilteredDeleteScan {
+            files: sources,
+            unfinished_count: 0,
+        })),
+        filter_name: "cond".to_string(),
+        query: "*.log".to_string(),
+    };
+
+    with_modal_pump(&mut setup.state, |s, w| {
+        FileOperationController::on_filtered_delete_scan_complete(s, w, pending)
+    });
+
+    let summary = dialogs
+        .delete_confirm_summary
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("設定に関わらず確認するべき（summary が載るべき）");
+    let expected = crate::fl!(
+        "confirmation-delete-filtered",
+        name = "cond",
+        query = "*.log",
+        count = 2usize,
+        skipped = 0usize
+    );
+    assert_eq!(summary, expected, "本文に条件名・件数が入るべき");
+}
+
+/// 承諾すれば、走査で得たファイルだけを削除ジョブへ渡し、Undo の ForwardDelete 文脈も
+/// 同じ対象で組む。
+#[test]
+fn filtered_delete_submits_only_scanned_files_with_undo_context() {
+    use crate::application::job_manager::FilteredDeleteScan;
+    use crate::application::job_manager::file_op;
+    use crate::domain::file_system::TransferSource;
+    use crate::presentation::windows::window_state::FileOperationController;
+    use crate::presentation::windows::window_state::file_operation_controller::PendingFilteredDelete;
+
+    let mut setup = TestSetup::new();
+    let dialogs = setup.attach_dialog_service();
+    let (notifier, _rx) = setup.attach_job_manager_capturing();
+    dialogs.push_delete_confirm_result(true);
+
+    let expected_paths = vec![
+        std::path::PathBuf::from(r"C:\test_dir\a.log"),
+        std::path::PathBuf::from(r"C:\test_dir\b.log"),
+    ];
+    let sources = TransferSource::all_from(
+        expected_paths.clone(),
+        vec!["a.log".to_string(), "b.log".to_string()],
+        &(setup.fs.clone() as std::sync::Arc<dyn crate::domain::FileSystem>),
+    );
+    let pending = PendingFilteredDelete {
+        collected: Arc::new(Mutex::new(FilteredDeleteScan {
+            files: sources,
+            unfinished_count: 0,
+        })),
+        filter_name: "cond".to_string(),
+        query: "*.log".to_string(),
+    };
+
+    with_modal_pump(&mut setup.state, |s, w| {
+        FileOperationController::on_filtered_delete_scan_complete(s, w, pending)
+    });
+    notifier.wait_for_completion(file_op::DELETE_ITEMS);
+
+    assert!(
+        setup.fs.get_calls().iter().any(|c| matches!(
+            c,
+            CallLog::DeleteItems(paths) if {
+                let mut got = paths.clone();
+                let mut want = expected_paths.clone();
+                got.sort();
+                want.sort();
+                got == want
+            }
+        )),
+        "走査で得たファイルだけを削除すべき: {:?}",
+        setup.fs.get_calls()
+    );
+
+    // `notifier` は完了を観測するだけで `handle_file_op_complete`（Undo スタックへの確定）を
+    // 駆動しない（`CapturingFileOperationNotifier` は捕捉専用）。投入時に登録する
+    // `ForwardDelete` 文脈（`state.ui.undo.pending`）を見れば、確定前でも「何を Undo の対象に
+    // 登録したか」を検査できる。
+    use crate::presentation::windows::window_state::undo_controller::JobHistoryContext;
+    let pending_ctx = setup
+        .state
+        .ui
+        .undo
+        .pending
+        .values()
+        .next()
+        .expect("ForwardDelete 文脈が登録されるべき");
+    match pending_ctx {
+        JobHistoryContext::ForwardDelete(pd) => {
+            let mut got = pd.paths.clone();
+            let mut want = expected_paths.clone();
+            got.sort();
+            want.sort();
+            assert_eq!(got, want, "Undo の対象は走査結果と一致するべき");
+        }
+        _ => panic!("ForwardDelete 文脈であるべき"),
+    }
+}
+
 /// 保持フィルターを操作にも適用するかの設定トグル（#2229）。押すたびに反転し、
 /// config へ保存される（次に読んだ `AppConfig` に反映される）。
 ///

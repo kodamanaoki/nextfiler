@@ -4245,3 +4245,56 @@ impl FileJob for DuplicateScanJob {
         Ok(())
     }
 }
+
+// ============================================================================
+// 条件付き削除の走査（#2240）
+// ============================================================================
+
+/// [`FilteredDeleteScanJob`] の結果。確認ダイアログが「実際に消すファイル数」を出すための材料。
+#[derive(Clone, Default)]
+pub struct FilteredDeleteScan {
+    /// マスク展開後、実際に消す対象になるファイルの列。
+    pub files: Vec<TransferSource>,
+    /// 走査中に読めなかった／列挙できなかった項目の数（`UnfinishedItem` の件数）。
+    pub unfinished_count: usize,
+}
+
+/// 条件付き削除（#2240）の確認前走査。読み取りのみ——**何も消さない**。フォルダーに付いた
+/// マスクを配下のファイルへ展開し、確認ダイアログに出す対象件数を集めるだけのジョブ。削除は
+/// UI が確認後に別途 `DELETE_ITEMS` を投入して行う（[`DuplicateScanJob`] と同じ役割分担）。
+pub struct FilteredDeleteScanJob {
+    /// 走査の対象。フォルダーには呼び出し側が必ずマスクを付けていること
+    /// （[`super::flatten_descend::collect_masked_files`] の前提）。
+    pub items: Vec<TransferSource>,
+    /// 収集先。UI スレッドが完了時に読み出す。
+    pub collected: Arc<Mutex<FilteredDeleteScan>>,
+}
+
+impl FileJob for FilteredDeleteScanJob {
+    fn op_type(&self) -> usize {
+        file_op::COLLECT_FILTERED_DELETE
+    }
+
+    /// 読み取りのみで、他のファイル操作をブロックすべきでない（`DuplicateScanJob` と同じ理由）。
+    fn lane(&self) -> JobLane {
+        JobLane::Concurrent
+    }
+
+    fn execute(&self, ctx: &JobContext) -> Result<(), AppError> {
+        let mut unfinished = Vec::new();
+        let files = super::flatten_descend::collect_masked_files(
+            &self.items,
+            ctx.progress,
+            ctx.cancellation_token,
+            &mut unfinished,
+        )?;
+        // キャンセルやエラーでは `?` で早期に抜けるので、ここに来るのは成功時だけ——
+        // 中断された走査を「対象件数」として確認ダイアログへ出すと、実際より少ない数を
+        // 見せてしまう（[`DuplicateScanJob::execute`] と同じ理由）。
+        *self.collected.lock().unwrap_or_else(|e| e.into_inner()) = FilteredDeleteScan {
+            files,
+            unfinished_count: unfinished.len(),
+        };
+        Ok(())
+    }
+}

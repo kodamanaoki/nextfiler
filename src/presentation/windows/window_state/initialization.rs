@@ -333,6 +333,7 @@ impl WindowState {
             archive_prompt: Default::default(),
             folder_size: None,
             pending_duplicate_scan: Default::default(),
+            pending_filtered_delete: Default::default(),
             pending_paste_move: Default::default(),
             pending_paste_temp: Default::default(),
             pending_move_into_new_dir: Default::default(),

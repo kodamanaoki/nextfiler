@@ -24,11 +24,11 @@ pub use jobs::{
     ApplyViewPropsJob, BatchRenameJob, ChangeAttributesJob, CompressJob, CopyJob, CreateDirJob,
     CreateFileJob, CreateFromTemplateJob, CreateLinksJob, CreateShortcutsJob, DeleteJob,
     DuplicateJob, DuplicateNameResolveJob, DuplicateNameResolveRequest, DuplicateScanJob,
-    ExtractJob, FileHashJob, FileJob, FolderSizeJob, JobContext, JobLane, JoinFilesJob,
-    ListDirectoryJob, MoveJob, PreviewJob, RenameJob, RestoreAllItemsJob, RestoreItemsJob,
-    RoleResolveJob, ShortcutResolveJob, ShortcutResolveRequest, SortJob, SplitFileJob,
-    SyncApplyJob, SyncScanJob, TreeExpansionJob, TreeExpansionProducer, UnblockJob,
-    UpdateTimestampsJob,
+    ExtractJob, FileHashJob, FileJob, FilteredDeleteScan, FilteredDeleteScanJob, FolderSizeJob,
+    JobContext, JobLane, JoinFilesJob, ListDirectoryJob, MoveJob, PreviewJob, RenameJob,
+    RestoreAllItemsJob, RestoreItemsJob, RoleResolveJob, ShortcutResolveJob,
+    ShortcutResolveRequest, SortJob, SplitFileJob, SyncApplyJob, SyncScanJob, TreeExpansionJob,
+    TreeExpansionProducer, UnblockJob, UpdateTimestampsJob,
 };
 
 /// ウィンドウハンドルの application 境界表現。presentation 層の `HWND`（windows crate 型）を
@@ -194,6 +194,11 @@ pub mod file_op {
         /// リンク（シンボリックリンク / ハードリンク / ジャンクション）の作成ジョブ（#1342）。
         /// 実際に作ったリンクは `TransferUndoInfo` で UI へ返し、そこで Undo レコードが確定する。
         CREATE_LINKS => Generic;
+        /// 条件付き削除（#2240）の確認前走査ジョブ（Concurrent レーン）。マスク付きフォルダーを
+        /// 配下のファイルへ展開して件数を集めるだけで、**何も削除しない**——`FIND_DUPLICATES` と
+        /// 同じ理由で `GenericNoRefresh`。削除はこのジョブではなく、確認ダイアログで承認された
+        /// 対象に対して別途 `DELETE_ITEMS` を投入する（そちらは当然再列挙する）。
+        COLLECT_FILTERED_DELETE => GenericNoRefresh;
     }
 }
 
@@ -1729,6 +1734,19 @@ impl JobManager {
             fs,
             collected,
         }))
+    }
+
+    /// 条件付き削除（#2240）の確認前走査を Concurrent レーンに投入する。
+    ///
+    /// 読み取りのみ——何も削除しない。マスク付きフォルダーを配下のファイルへ展開して
+    /// `collected` へ集め、確認ダイアログが「実際に消すファイル数」を出すために使う
+    /// （`op_type = COLLECT_FILTERED_DELETE`）。削除の実行は別途 `DELETE_ITEMS` を投入する。
+    pub fn request_filtered_delete_scan(
+        &self,
+        items: Vec<TransferSource>,
+        collected: Arc<std::sync::Mutex<FilteredDeleteScan>>,
+    ) -> JobId {
+        self.submit(Box::new(FilteredDeleteScanJob { items, collected }))
     }
 
     /// 選択ファイルのプレビュー生成を Concurrent レーンに投入する（#795）。
