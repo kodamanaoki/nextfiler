@@ -12238,6 +12238,13 @@ mod tests {
                 "after:tomorrow".to_string()
             ]))
         );
+        // 評価に I/O が要るキーの読めない値も断る（`dropped` にも載らない、PR#2239 再レビュー）。
+        assert_eq!(
+            filtered_transfer_refusal("*.log empty:bogus"),
+            Some(FilteredTransferRefusal::UnreadableToken(vec![
+                "empty:bogus".to_string()
+            ]))
+        );
         assert_eq!(
             filtered_transfer_refusal("*.log size:big"),
             Some(FilteredTransferRefusal::UnreadableToken(vec![

@@ -3903,6 +3903,7 @@ fn filtered_transfer_without_a_usable_condition_is_refused() {
         "content:foo",
         "*.log content:ERROR",
         "*.log after:tomorrow",
+        "*.log empty:bogus",
         "m/^img",
     ] {
         with_modal_pump(&mut setup.state, |s, w| {

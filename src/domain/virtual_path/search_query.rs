@@ -497,9 +497,14 @@ impl SearchQuery {
     ///
     /// 判定は `parse_omnibar_text` と**同じパーサー**を 1 トークンずつ当てる。`attr:` は群の中の
     /// 値が 1 つでも未知なら読めないとする（`parse_attr_group` は未知の値を捨てて残りで OR を
-    /// 組むので、綴りを間違えた値が黙って消える）。`content:` / `empty:` / `tag:` はここでは
-    /// 見ない——値の読み方ではなく評価の可否の問題で、`ItemCondition::parse` が `dropped` で
-    /// 報告する。キーを足したら、この関数にも同じ腕を足すこと。
+    /// 組むので、綴りを間違えた値が黙って消える）。
+    ///
+    /// `content:` / `empty:` / `tag:` も**値が読めないときだけ**ここで返す（空の `content:`・
+    /// `folders` 以外の `empty:`・区切りだけの `tag:,`）。値が読めるときは条件として残り、
+    /// 評価に I/O が要るという別の理由で `ItemCondition::parse` が `dropped` に報告する——
+    /// 値が読めないと条件が残らないので `dropped` にも載らず、どちらの網も素通りする
+    /// （PR#2239 再レビュー: `*.log empty:bogus` が `*.log` として通った）。**既知キーは全部
+    /// ここに腕を持つ**こと。キーを足したら、この関数にも同じ腕を足す。
     pub fn unreadable_condition_tokens(text: &str) -> Vec<String> {
         text.split_whitespace()
             .filter(|token| {
@@ -512,6 +517,9 @@ impl SearchQuery {
                         parse_date(value).is_none()
                     }
                     KEY_SIZE => SizeFilter::parse(value).is_none(),
+                    KEY_CONTENT => value.is_empty(),
+                    KEY_EMPTY => !parse_empty(value),
+                    KEY_TAG => parse_tag_group(value).is_none(),
                     KEY_ATTR => {
                         value.trim().is_empty()
                             || value
@@ -1429,19 +1437,22 @@ mod tests {
     fn unreadable_condition_tokens_lists_known_keys_with_bad_values() {
         assert_eq!(
             SearchQuery::unreadable_condition_tokens(
-                "*.log after:tomorrow size:big type: attr:hidden,bogus Before:2026-13-01"
+                "*.log after:tomorrow size:big type: attr:hidden,bogus Before:2026-13-01 empty:bogus content: tag:,"
             ),
             vec![
                 "after:tomorrow",
                 "size:big",
                 "type:",
                 "attr:hidden,bogus",
-                "Before:2026-13-01"
+                "Before:2026-13-01",
+                "empty:bogus",
+                "content:",
+                "tag:,"
             ]
         );
         assert!(
             SearchQuery::unreadable_condition_tokens(
-                r"*.jpg after:2026-01-01 before:2026-02-01 size:>=1MB type:image attr:hidden,system content:x C:\work"
+                r"*.jpg after:2026-01-01 before:2026-02-01 size:>=1MB type:image attr:hidden,system content:x empty:folders tag:a,b C:\work"
             )
             .is_empty()
         );
