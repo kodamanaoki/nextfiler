@@ -6,9 +6,16 @@ use crate::domain::error::{AppError, ErrorDetail};
 
 const MAX_HISTORY: usize = 10;
 
+/// 除外パターンの入力履歴（#1406）の上限。パスの入力履歴より長いのは、除外セットが
+/// 用途ごとに少数を使い回す形になりやすいため（保存機能の代わりを兼ねる）。
+const MAX_EXCLUDE_HISTORY: usize = 20;
+
 pub struct HistoryManager {
     input_history: Mutex<VecDeque<String>>, // Past entries for input (e.g. dialogs)
     navigation_history: Mutex<(Vec<String>, usize)>, // Navigation stack for main window
+    /// 除外してコピー / 移動（#1406）の入力履歴。パスの入力履歴とは混ぜない（↑↓ で
+    /// パスを選ぶ欄に `*.tmp` が出てくると邪魔になる）。先頭が最新。
+    exclude_patterns: Mutex<Vec<String>>,
 }
 
 impl Default for HistoryManager {
@@ -22,6 +29,7 @@ impl HistoryManager {
         Self {
             input_history: Mutex::new(VecDeque::new()),
             navigation_history: Mutex::new((Vec::new(), 0)),
+            exclude_patterns: Mutex::new(Vec::new()),
         }
     }
 
@@ -63,6 +71,32 @@ impl HistoryManager {
         self.with_input_lock(|hist| hist.iter().cloned().collect())
     }
 
+    /// 除外パターンの履歴（#1406）へ `entry` を積む。同じ文字列（大小文字区別・完全一致）が
+    /// あれば先頭へ移し、無ければ先頭に足す。上限を超えた末尾は落とす。
+    pub fn add_exclude_pattern(&self, entry: &str) -> Result<(), AppError> {
+        self.with_exclude_lock(|hist| {
+            hist.retain(|existing| existing != entry);
+            hist.insert(0, entry.to_string());
+            hist.truncate(MAX_EXCLUDE_HISTORY);
+        })
+    }
+
+    /// 除外パターンの履歴（#1406）。先頭が最新。
+    pub fn get_exclude_patterns(&self) -> Result<Vec<String>, AppError> {
+        self.with_exclude_lock(|hist| hist.clone())
+    }
+
+    fn with_exclude_lock<F, R>(&self, f: F) -> Result<R, AppError>
+    where
+        F: FnOnce(&mut Vec<String>) -> R,
+    {
+        let mut hist = self
+            .exclude_patterns
+            .lock()
+            .map_err(|_| AppError::InternalError(ErrorDetail::key("error-mutex-poison-history")))?;
+        Ok(f(&mut hist))
+    }
+
     pub fn save_navigation_history(
         &self,
         history: Vec<String>,
@@ -93,6 +127,11 @@ impl HistoryManager {
             *nav = (config.history.clone(), config.current_index);
         })?;
 
+        self.with_exclude_lock(|hist| {
+            *hist = config.exclude_patterns.clone();
+            hist.truncate(MAX_EXCLUDE_HISTORY);
+        })?;
+
         Ok(())
     }
 
@@ -100,12 +139,13 @@ impl HistoryManager {
         let input_history =
             self.with_input_lock(|hist| hist.iter().cloned().collect::<Vec<_>>())?;
         let (history, current_index) = self.with_nav_lock(|nav| nav.clone())?;
+        let exclude_patterns = self.get_exclude_patterns()?;
 
         Ok(HistoryConfig {
             history,
             current_index,
             input_history,
-            exclude_patterns: Vec::new(),
+            exclude_patterns,
         })
     }
 }
@@ -266,5 +306,44 @@ mod tests {
         let config = manager.to_config().unwrap();
         assert_eq!(config.history, nav);
         assert_eq!(config.current_index, 2);
+    }
+
+    /// 除外パターンの履歴（#1406）は `load_state` → `to_config` で往復する。
+    ///
+    /// 落ちる条件: `to_config` が除外履歴を持たずに空で返す——終了時の `save_config` が
+    /// `[history]` を丸ごと差し替えるので、確定した履歴が毎回消える（セルフレビュー high）。
+    #[test]
+    fn exclude_patterns_round_trip_through_config() {
+        let manager = HistoryManager::new();
+        manager
+            .load_state(&HistoryConfig {
+                exclude_patterns: vec!["*.tmp".to_string()],
+                ..Default::default()
+            })
+            .unwrap();
+        manager.add_exclude_pattern("node_modules/").unwrap();
+
+        assert_eq!(
+            manager.to_config().unwrap().exclude_patterns,
+            vec!["node_modules/".to_string(), "*.tmp".to_string()]
+        );
+    }
+
+    /// 同じ入力は先頭へ移り、上限（20 件）を超えた末尾は落ちる。
+    ///
+    /// 落ちる条件: 重複が 2 行になる／上限なしで伸び続ける。
+    #[test]
+    fn exclude_patterns_move_to_front_dedupe_and_cap() {
+        let manager = HistoryManager::new();
+        for i in 0..21 {
+            manager.add_exclude_pattern(&format!("p{i}")).unwrap();
+        }
+        manager.add_exclude_pattern("p5").unwrap();
+
+        let hist = manager.get_exclude_patterns().unwrap();
+        assert_eq!(hist.len(), MAX_EXCLUDE_HISTORY);
+        assert_eq!(hist[0], "p5");
+        assert_eq!(hist.iter().filter(|p| *p == "p5").count(), 1);
+        assert!(!hist.contains(&"p0".to_string()), "最古は落ちる");
     }
 }

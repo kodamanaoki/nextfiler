@@ -25,6 +25,7 @@ toast-pinned-removed-count = { $count } 件のピン留めを解除しました
 toast-no-registered-folders = 登録フォルダーがありません
 toast-readonly-location = この場所は読み取り専用です
 toast-transfer-masked-into-self = マスクを適用したフォルダーは、そのフォルダー自身やその中へは転送できません
+toast-transfer-excluded-into-self = 除外パターンを付けたフォルダーは、そのフォルダー自身やその中へは転送できません
 toast-rename-pinned = ピン留めは改名できません
 toast-rename-scattered = 別の接続先の項目は一緒に改名できません
 toast-move-into-new-folder-failed = 選択項目を移動できませんでした
@@ -329,7 +330,7 @@ error-filtered-transfer-no-condition = この保存したフィルターには�
 error-filtered-transfer-unsupported-token = この保存したフィルターの { $tokens } は条件付きの操作には使えません。条件から外してから実行してください
 # 除外してコピー / 移動（#1406）。
 error-exclude-pattern-path = パスの区切りを含むパターンは使えません（名前だけを指定してください）: { $pattern }
-error-excluded-transfer-all-excluded = 選んだ項目はすべて除外パターンに一致したため、何も転送しません。
+error-excluded-transfer-all-excluded = 選んだ項目はすべて除外パターンに一致したため、何も転送しません
 # 条件付き削除（#2240）。ごみ箱の一覧やピン留めの一覧は書き込み可能な実体の場所ではない。
 error-filtered-delete-unsupported-location = ごみ箱やピン留めの一覧では条件付き削除を使えません
 # フォルダーの中身を引き上げ（#1439）はフォルダーだけを対象にする。

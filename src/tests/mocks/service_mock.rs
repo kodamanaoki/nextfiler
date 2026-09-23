@@ -337,11 +337,6 @@ pub struct MockDialogService {
     /// リンク作成の宛先入力ダイアログに渡された `(タイトル, 初期値, 初期モード)` の記録。
     /// **初期モードまで記録する**のは、呼び出し側が渡した初期値がコンボへ届くことを見るため。
     pub create_link_calls: Arc<Mutex<Vec<(String, String, crate::domain::link::LinkMode)>>>,
-    /// 除外パターン入力ダイアログ（#1406）の戻り値。`None` を積むとキャンセル相当。
-    pub exclude_pattern_results: Arc<Mutex<VecDeque<Option<String>>>>,
-    /// 除外パターン入力ダイアログに渡された `(移動か, 初期値, 履歴)` の記録。
-    #[allow(clippy::type_complexity)]
-    pub exclude_pattern_calls: Arc<Mutex<Vec<(bool, String, Vec<String>)>>>,
 }
 
 impl MockDialogService {
@@ -393,17 +388,7 @@ impl MockDialogService {
             transfer_dest_calls: Arc::new(Mutex::new(Vec::new())),
             create_link_results: Arc::new(Mutex::new(VecDeque::new())),
             create_link_calls: Arc::new(Mutex::new(Vec::new())),
-            exclude_pattern_results: Arc::new(Mutex::new(VecDeque::new())),
-            exclude_pattern_calls: Arc::new(Mutex::new(Vec::new())),
         }
-    }
-
-    /// 除外パターン入力ダイアログの戻り値を積む（#1406）。`None` はキャンセル相当。
-    pub fn push_exclude_pattern_result(&self, result: Option<&str>) {
-        self.exclude_pattern_results
-            .lock()
-            .unwrap()
-            .push_back(result.map(str::to_string));
     }
 
     pub fn push_input_result(&self, result: Option<String>) {
@@ -831,21 +816,14 @@ impl DialogService for MockDialogService {
     fn show_exclude_pattern_dialog(
         &self,
         _parent: HWND,
-        is_move: bool,
-        initial: &str,
-        history: &[String],
+        _is_move: bool,
+        _initial: &str,
+        _history: &[String],
         _h_font: windows::Win32::Graphics::Gdi::HFONT,
     ) -> Option<String> {
-        self.exclude_pattern_calls.lock().unwrap().push((
-            is_move,
-            initial.to_string(),
-            history.to_vec(),
-        ));
-        self.exclude_pattern_results
-            .lock()
-            .unwrap()
-            .pop_front()
-            .flatten()
+        // 閉じた後の処理は `finish_transfer_excluding` を直接呼んで検査する（ダイアログは
+        // 投函先の 3 区間でしか開かれず、テストからは通らない）。
+        None
     }
 
     fn show_split_dialog(

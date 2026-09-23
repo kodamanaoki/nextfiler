@@ -207,14 +207,6 @@ fn retain_not_excluded(
         .collect()
 }
 
-/// 除外パターンの入力履歴（#1406）へ `entry` を積む。既に同じ文字列（大小文字区別・完全一致）
-/// があれば先頭へ移し、無ければ先頭に足す。最大 20 件で、溢れた末尾は落とす。
-fn push_exclude_history(history: &mut Vec<String>, entry: &str) {
-    history.retain(|existing| existing != entry);
-    history.insert(0, entry.to_string());
-    history.truncate(20);
-}
-
 /// 新規フォルダー作成ダイアログを開く前（区間 1）に揃えた材料（#1942）。
 ///
 /// `WindowState` を借りたものは 1 つも入らない——ここに入れられるのは、モーダルループを
@@ -930,7 +922,17 @@ impl FileOperationController {
             &dest.fs_boundary_path(),
             dest_fs.as_ref(),
         ) {
-            Self::warn_and_restore(state, crate::fl!("toast-transfer-masked-into-self"));
+            // 除外パターン（#1406）でも同じ理由で断るが、「マスク」は利用者が付けたものでは
+            // ないので文言を分ける。
+            let excluded = sources
+                .iter()
+                .any(|s| matches!(s.subtree, Some(SubtreeFilter::Exclude(_))));
+            let message = if excluded {
+                crate::fl!("toast-transfer-excluded-into-self")
+            } else {
+                crate::fl!("toast-transfer-masked-into-self")
+            };
+            Self::warn_and_restore(state, message);
             return None;
         }
         // 操作前の確認（#1484）。**利用者が起こすコピー / 移動の合流点はここ**——メニュー /
@@ -3894,19 +3896,18 @@ impl FileOperationController {
     ///
     /// UI スレッドから呼ぶこと。`window` はメインウィンドウであること。
     pub(crate) unsafe fn open_transfer_excluding(window: HWND, is_move: bool) {
-        use crate::domain::exclude_patterns::{ExcludePatternError, ExcludePatterns};
-
         // --- 1. 開く前 ---
         let Some(state) = (unsafe { popup_host::state_of(window) }) else {
             return;
         };
         let dialog_service = state.services.dialog_service.clone();
         let font = state.ui.theme_state.ui_font.unwrap_or_default();
+        // 履歴は `HistoryManager` が持ち、終了時の `save_config` が `[history]` ごと書き出す
+        // （入力履歴と同じ経路。設定ファイルを直接書くと、終了時の丸ごと差し替えで消える）。
         let history = state
             .services
-            .config_repository
-            .as_ref()
-            .map(|repo| repo.load().history.unwrap_or_default().exclude_patterns)
+            .history_manager
+            .get_exclude_patterns()
             .unwrap_or_default();
         let initial = history.first().cloned().unwrap_or_default();
 
@@ -3918,14 +3919,28 @@ impl FileOperationController {
         let Some(state) = (unsafe { popup_host::state_of(window) }) else {
             return;
         };
+        Self::finish_transfer_excluding(state, window, is_move, input);
+    }
+
+    /// 除外パターンのダイアログを閉じた後（[`Self::open_transfer_excluding`] の 3 区間目）。
+    ///
+    /// `input` が `None`（キャンセル）または空欄（`;` だけ等）なら何も転送しない——空欄の確定は
+    /// キャンセルと同じ扱い（「除外なしのコピー」は通常のコピーの入口がある）。読めない
+    /// パターンは理由を知らせて転送しない。読めたら履歴へ積み、除外付きで転送へ進む。
+    pub(super) fn finish_transfer_excluding(
+        state: &mut WindowState,
+        window: HWND,
+        is_move: bool,
+        input: Option<String>,
+    ) {
+        use crate::domain::exclude_patterns::{ExcludePatternError, ExcludePatterns};
+
         let Some(input) = input else {
             LayoutController::restore_focus(state);
             return;
         };
         let patterns = match ExcludePatterns::parse(&input) {
             Ok(Some(patterns)) => patterns,
-            // 空入力（`;` だけ等）は絞る材料が無いので何もしない——「押しても何も起きない」
-            // より、空欄で確定させたこと自体が「除外しない」という意思表示になる。
             Ok(None) => {
                 LayoutController::restore_focus(state);
                 return;
@@ -3941,16 +3956,13 @@ impl FileOperationController {
             }
         };
 
-        // 読めた入力は履歴へ保存する（#1406）。原文（`patterns.source()`）を先頭へ、重複は
-        // 除去、最大 20 件。
-        if let Some(repo) = state.services.config_repository.as_ref() {
-            let mut config = repo.load();
-            let mut history_config = config.history.clone().unwrap_or_default();
-            push_exclude_history(&mut history_config.exclude_patterns, patterns.source());
-            config.history = Some(history_config);
-            if let Err(e) = repo.save(&config) {
-                log::warn!("除外パターン履歴の保存に失敗: {e}");
-            }
+        // 読めた入力は履歴へ積む（#1406）。原文（`patterns.source()`）を先頭へ、重複は除去。
+        if let Err(e) = state
+            .services
+            .history_manager
+            .add_exclude_pattern(patterns.source())
+        {
+            log::warn!("除外パターン履歴の更新に失敗: {e}");
         }
 
         Self::transfer_paths_inner(
@@ -4084,6 +4096,11 @@ impl FileOperationController {
     /// 複数件でマスクが食い違うことは無い——付けるのは
     /// [`Self::selection_sources_inner`] が同じ 1 回の呼び出しで全項目に同じ値を配るだけ
     /// なので、最初に見つかった 1 件を返せば足りる。
+    ///
+    /// **除外パターン（#1406）はここに載せない**——強制確認・確認の注記・進捗の動詞の書き換えは
+    /// 「画面に見えている保持フィルターが、利用者の意識の外で転送を絞る」ことへの手当てで、
+    /// 除外は利用者が直前のダイアログで打ち込んで確定した条件なので、同じ知らせを重ねない
+    /// （確認の要否は通常のコピー / 移動の設定に従う）。
     pub(super) fn masks_scope(sources: &[TransferSource]) -> Option<&str> {
         sources.iter().find_map(|s| s.include_mask())
     }
@@ -12552,27 +12569,61 @@ mod tests {
         ));
     }
 
-    /// 除外パターンの入力履歴（#1406）は、重複を先頭へ移し、最大 20 件で末尾を落とす。
-    /// 落ちる条件: 重複を追加へ回す、21 件目を積んでも 20 件のまま収まらない。
+    /// ダイアログを閉じた後（#1406）: 読めたパターンは `HistoryManager` の除外履歴へ積む
+    /// （終了時の `save_config` がそこから書き出す）。
+    ///
+    /// 落ちる条件: 設定ファイルへ直接書く形に戻す（終了時の `[history]` 差し替えで消える）／
+    /// 履歴へ積まない。
     #[test]
-    fn push_exclude_history_moves_to_front_dedupes_and_caps() {
-        let mut history: Vec<String> = Vec::new();
-        push_exclude_history(&mut history, "*.tmp");
-        push_exclude_history(&mut history, "node_modules/");
-        assert_eq!(history, vec!["node_modules/", "*.tmp"]);
+    fn finishing_with_readable_patterns_records_history() {
+        use crate::presentation::windows::window_state::pane_test_support::create_test_state_with_fs;
+        use crate::tests::mocks::MockFileSystem;
+        use std::sync::Arc;
 
-        // 既にある値を積むと、追加されず先頭へ移る。
-        push_exclude_history(&mut history, "*.tmp");
-        assert_eq!(history, vec!["*.tmp", "node_modules/"]);
+        let mut state = create_test_state_with_fs(Arc::new(MockFileSystem::new(vec![])));
+        FileOperationController::finish_transfer_excluding(
+            &mut state,
+            HWND::default(),
+            false,
+            Some("*.tmp;node_modules/".to_string()),
+        );
 
-        // 21 件目で末尾（最古）が落ちる。
-        let mut history: Vec<String> = (0..20).map(|i| format!("pattern{i}")).collect();
-        push_exclude_history(&mut history, "new-pattern");
-        assert_eq!(history.len(), 20, "20 件を超えない");
-        assert_eq!(history[0], "new-pattern");
+        assert_eq!(
+            state
+                .services
+                .history_manager
+                .get_exclude_patterns()
+                .unwrap(),
+            vec!["*.tmp;node_modules/".to_string()]
+        );
+    }
+
+    /// キャンセル・空欄・読めないパターンは履歴へ積まない（何も転送しない）。
+    ///
+    /// 落ちる条件: 空欄や `a/b` まで履歴に残り、次回の初期値が読めない入力になる。
+    #[test]
+    fn finishing_without_readable_patterns_records_nothing() {
+        use crate::presentation::windows::window_state::pane_test_support::create_test_state_with_fs;
+        use crate::tests::mocks::MockFileSystem;
+        use std::sync::Arc;
+
+        let mut state = create_test_state_with_fs(Arc::new(MockFileSystem::new(vec![])));
+        for input in [None, Some(" ; ".to_string()), Some("a/b".to_string())] {
+            FileOperationController::finish_transfer_excluding(
+                &mut state,
+                HWND::default(),
+                false,
+                input,
+            );
+        }
+
         assert!(
-            !history.contains(&"pattern19".to_string()),
-            "最古（末尾）の pattern19 が落ちる"
+            state
+                .services
+                .history_manager
+                .get_exclude_patterns()
+                .unwrap()
+                .is_empty()
         );
     }
 

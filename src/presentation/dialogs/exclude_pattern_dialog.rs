@@ -207,6 +207,17 @@ impl DialogHandler for DialogState {
         LRESULT(0)
     }
 
+    fn on_destroy(&mut self, _window: HWND) -> LRESULT {
+        // DPI 変更（`on_dpi_changed`）で作ったフォントの後始末。`show` が消すのは最初の
+        // フォントだけなので、ここで消さないとモニターを跨ぐたびに 1 個ずつ漏れる。
+        if let Some(font) = self.owned_font.take() {
+            unsafe {
+                let _ = DeleteObject(font.into());
+            }
+        }
+        LRESULT(0)
+    }
+
     fn button_area_top(&self) -> Option<i32> {
         Some(s(BUTTON_AREA_TOP, self.dpi))
     }
