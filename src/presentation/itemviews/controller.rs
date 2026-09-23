@@ -214,8 +214,17 @@ impl ItemListController {
     /// 行ベース（details/tree）は 1、グリッド（#535）は列数を渡す。上下は `columns` 刻み、左右は 1
     /// 刻みで移動する（`columns == 1` の行ベースでは上下＝±1 で従来と一致し、左右は使わない）。
     /// `shift` 併用で範囲を広げる。
+    ///
+    /// Shift 併用時はチェック（＝ファイル操作の対象）も連動させる（#1423 M2、#600 Shift クリック・
+    /// #838 ラバーバンドと同じ理由——連動させないと反転表示されているのに操作対象にならない）。
+    /// ただし Shift クリック（[`Self::on_row_click`]）と異なり範囲外の既存チェックは**消さない**
+    /// （[`SelectionManager::extend_checks_over_range`] が範囲開始時点のチェックへ加算する）。
+    /// キーボードでの範囲選択は Space と併用して個々の行のマークを足し引きする使い方を想定して
+    /// いるため、Shift で伸ばしただけで無関係なマークが消えると Space での積み上げが壊れる。
+    /// 無修飾（`shift == false`）はマークに一切触れない——カーソルを動かすだけ。
     pub fn on_nav(
         sel: &mut SelectionManager,
+        model: &dyn ItemModel,
         key: NavKey,
         shift: bool,
         page_rows: usize,
@@ -242,6 +251,9 @@ impl ItemListController {
                 NavKey::PageDown => sel.current().map_or(0, |c| (c + page * cols).min(last)),
             };
             sel.move_to(target, shift);
+            if shift {
+                sel.extend_checks_over_range(|i| is_protected(model, i));
+            }
             Some(target)
         })
     }
@@ -252,9 +264,19 @@ impl ItemListController {
     /// （`Layouter`）が解いた `target` をそのまま適用する。**選択状態を変える経路を
     /// コントローラーへ寄せるため**にここへ置く——ビュー側で `SelectionManager` を直接
     /// 触ると [`Self::tracked`] の囲いから外れ、変更の記録が漏れる（#1695）。
-    pub fn on_move_to(sel: &mut SelectionManager, target: usize, shift: bool) -> InputOutcome {
+    ///
+    /// Shift 併用時のチェック連動は [`Self::on_nav`] と同じ（#1423 M2）。
+    pub fn on_move_to(
+        sel: &mut SelectionManager,
+        model: &dyn ItemModel,
+        target: usize,
+        shift: bool,
+    ) -> InputOutcome {
         Self::tracked(sel, |sel| {
             sel.move_to(target, shift);
+            if shift {
+                sel.extend_checks_over_range(|i| is_protected(model, i));
+            }
             Some(target)
         })
     }
@@ -703,85 +725,155 @@ mod tests {
 
     #[test]
     fn nav_moves_focus_and_clamps() {
-        let (mut sel, _m) = setup(5);
+        let (mut sel, m) = setup(5);
         sel.select_single(0);
-        let out = ItemListController::on_nav(&mut sel, NavKey::Down, false, 3, 1);
+        let out = ItemListController::on_nav(&mut sel, &m, NavKey::Down, false, 3, 1);
         assert_eq!(sel.current(), Some(1));
         assert_eq!(out.ensure_visible, Some(1));
         // End → 末尾。
-        ItemListController::on_nav(&mut sel, NavKey::End, false, 3, 1);
+        ItemListController::on_nav(&mut sel, &m, NavKey::End, false, 3, 1);
         assert_eq!(sel.current(), Some(4));
         // Down は末尾で止まる。
-        ItemListController::on_nav(&mut sel, NavKey::Down, false, 3, 1);
+        ItemListController::on_nav(&mut sel, &m, NavKey::Down, false, 3, 1);
         assert_eq!(sel.current(), Some(4));
         // Home → 先頭。
-        ItemListController::on_nav(&mut sel, NavKey::Home, false, 3, 1);
+        ItemListController::on_nav(&mut sel, &m, NavKey::Home, false, 3, 1);
         assert_eq!(sel.current(), Some(0));
         // PageDown は page_rows ぶん進み末尾で止まる。
-        ItemListController::on_nav(&mut sel, NavKey::PageDown, false, 3, 1);
+        ItemListController::on_nav(&mut sel, &m, NavKey::PageDown, false, 3, 1);
         assert_eq!(sel.current(), Some(3));
     }
 
     #[test]
     fn nav_from_no_focus_lands_on_edge() {
         // フォーカス未確定（empty クリック後など）からの最初の方向キー。
-        let (mut sel, _m) = setup(5);
-        ItemListController::on_nav(&mut sel, NavKey::Down, false, 3, 1);
+        let (mut sel, m) = setup(5);
+        ItemListController::on_nav(&mut sel, &m, NavKey::Down, false, 3, 1);
         assert_eq!(sel.current(), Some(0)); // 1 ではなく先頭。
 
         sel.clear_selection();
-        ItemListController::on_nav(&mut sel, NavKey::Up, false, 3, 1);
+        ItemListController::on_nav(&mut sel, &m, NavKey::Up, false, 3, 1);
         assert_eq!(sel.current(), Some(0));
 
         sel.clear_selection();
-        ItemListController::on_nav(&mut sel, NavKey::End, false, 3, 1);
+        ItemListController::on_nav(&mut sel, &m, NavKey::End, false, 3, 1);
         assert_eq!(sel.current(), Some(4)); // End は末尾。
 
         sel.clear_selection();
-        ItemListController::on_nav(&mut sel, NavKey::PageDown, false, 3, 1);
+        ItemListController::on_nav(&mut sel, &m, NavKey::PageDown, false, 3, 1);
         assert_eq!(sel.current(), Some(0));
     }
 
     #[test]
     fn nav_with_shift_extends_range() {
-        let (mut sel, _m) = setup(10);
+        let (mut sel, m) = setup(10);
         sel.select_single(2);
-        ItemListController::on_nav(&mut sel, NavKey::Down, true, 3, 1);
-        ItemListController::on_nav(&mut sel, NavKey::Down, true, 3, 1);
+        ItemListController::on_nav(&mut sel, &m, NavKey::Down, true, 3, 1);
+        ItemListController::on_nav(&mut sel, &m, NavKey::Down, true, 3, 1);
         assert_eq!(sel.selected_indices(), vec![2, 3, 4]);
+    }
+
+    /// Shift+↓ で伸びたハイライトは、チェック（＝操作対象）にも連動する（#1423 M2）。
+    /// `extend_checks_over_range` の呼び出しを外すと checked が空のまま落ちる。
+    #[test]
+    fn shift_nav_marks_the_passed_range() {
+        let (mut sel, m) = setup(10);
+        sel.select_single(2);
+        ItemListController::on_nav(&mut sel, &m, NavKey::Down, true, 3, 1);
+        ItemListController::on_nav(&mut sel, &m, NavKey::Down, true, 3, 1);
+        assert_eq!(sel.checked_indices(), vec![2, 3, 4]);
+    }
+
+    /// 範囲の外で先に付いていたチェックは、キーボードでの範囲選択では消えない
+    /// （Shift クリックの「範囲外を消す」とは異なる。Space との併用を壊さないため）。
+    #[test]
+    fn shift_nav_keeps_marks_made_before_the_range() {
+        let (mut sel, m) = setup(10);
+        sel.set_checked(8, true);
+        sel.select_single(2);
+        ItemListController::on_nav(&mut sel, &m, NavKey::Down, true, 3, 1);
+        ItemListController::on_nav(&mut sel, &m, NavKey::Down, true, 3, 1);
+        assert_eq!(sel.checked_indices(), vec![2, 3, 4, 8]);
+    }
+
+    /// 範囲を縮めると、[`SelectionManager::extend_checks_over_range`] の差分適用により
+    /// 縮めた側のチェックが土台（範囲開始時点の状態）へ戻る。
+    #[test]
+    fn shift_nav_retracting_restores_the_base_state() {
+        let (mut sel, m) = setup(10);
+        sel.select_single(2);
+        ItemListController::on_nav(&mut sel, &m, NavKey::Down, true, 3, 1);
+        ItemListController::on_nav(&mut sel, &m, NavKey::Down, true, 3, 1);
+        ItemListController::on_nav(&mut sel, &m, NavKey::Up, true, 3, 1);
+        assert_eq!(sel.checked_indices(), vec![2, 3]);
+    }
+
+    /// `..`（親フォルダー）はハイライト範囲には入るが、チェック連動では常に除外される。
+    #[test]
+    fn shift_nav_never_marks_parent_dir() {
+        let (mut sel, m) = setup(10);
+        sel.select_single(2);
+        ItemListController::on_nav(&mut sel, &m, NavKey::Up, true, 3, 1);
+        ItemListController::on_nav(&mut sel, &m, NavKey::Up, true, 3, 1);
+        assert_eq!(sel.selected_indices(), vec![0, 1, 2]);
+        assert!(!sel.checked_indices().contains(&0));
+    }
+
+    /// 範囲選択の後、修飾なしの矢印キーはカーソルを動かすだけでマークには触れない。
+    #[test]
+    fn plain_nav_after_a_range_keeps_the_marks() {
+        let (mut sel, m) = setup(10);
+        sel.select_single(2);
+        ItemListController::on_nav(&mut sel, &m, NavKey::Down, true, 3, 1);
+        ItemListController::on_nav(&mut sel, &m, NavKey::Down, true, 3, 1);
+        ItemListController::on_nav(&mut sel, &m, NavKey::Down, false, 3, 1);
+        assert_eq!(sel.selected_indices(), vec![5]);
+        assert_eq!(sel.checked_indices(), vec![2, 3, 4]);
+    }
+
+    /// Shift での範囲拡張の合間に付けた個別のマーク（Space 相当）は、次の Shift+↓ で
+    /// 上書きされない（キーボードの範囲選択は加算的で、Shift クリックの置換とは違う）。
+    #[test]
+    fn a_mark_between_shift_steps_is_not_overwritten() {
+        let (mut sel, m) = setup(10);
+        sel.select_single(2);
+        ItemListController::on_nav(&mut sel, &m, NavKey::Down, true, 3, 1);
+        sel.set_checked(9, true);
+        ItemListController::on_nav(&mut sel, &m, NavKey::Down, true, 3, 1);
+        assert!(sel.checked_indices().contains(&9));
     }
 
     #[test]
     fn grid_nav_moves_by_columns_and_ones() {
         // 3 列グリッド（columns=3）を模す。10 件。
-        let (mut sel, _m) = setup(10);
+        let (mut sel, m) = setup(10);
         sel.select_single(0);
         // → は 1 刻み。
-        ItemListController::on_nav(&mut sel, NavKey::Right, false, 2, 3);
+        ItemListController::on_nav(&mut sel, &m, NavKey::Right, false, 2, 3);
         assert_eq!(sel.current(), Some(1));
         // ↓ は列数（3）刻み。1 → 4。
-        ItemListController::on_nav(&mut sel, NavKey::Down, false, 2, 3);
+        ItemListController::on_nav(&mut sel, &m, NavKey::Down, false, 2, 3);
         assert_eq!(sel.current(), Some(4));
         // ← は 1 刻み。4 → 3。
-        ItemListController::on_nav(&mut sel, NavKey::Left, false, 2, 3);
+        ItemListController::on_nav(&mut sel, &m, NavKey::Left, false, 2, 3);
         assert_eq!(sel.current(), Some(3));
         // ↑ は列数刻み。3 → 0。
-        ItemListController::on_nav(&mut sel, NavKey::Up, false, 2, 3);
+        ItemListController::on_nav(&mut sel, &m, NavKey::Up, false, 2, 3);
         assert_eq!(sel.current(), Some(0));
         // ← は先頭で 0 に留まる（飽和）。
-        ItemListController::on_nav(&mut sel, NavKey::Left, false, 2, 3);
+        ItemListController::on_nav(&mut sel, &m, NavKey::Left, false, 2, 3);
         assert_eq!(sel.current(), Some(0));
     }
 
     #[test]
     fn grid_nav_down_clamps_to_last_on_partial_row() {
         // 10 件・3 列 → 最終行は index 9 のみ。index 8 から ↓ は末尾 9 で止まる。
-        let (mut sel, _m) = setup(10);
+        let (mut sel, m) = setup(10);
         sel.select_single(8);
-        ItemListController::on_nav(&mut sel, NavKey::Down, false, 2, 3);
+        ItemListController::on_nav(&mut sel, &m, NavKey::Down, false, 2, 3);
         assert_eq!(sel.current(), Some(9));
         // PageDown は page_rows(2)*cols(3)=6 刻み。9 のまま（末尾）。
-        ItemListController::on_nav(&mut sel, NavKey::PageDown, false, 2, 3);
+        ItemListController::on_nav(&mut sel, &m, NavKey::PageDown, false, 2, 3);
         assert_eq!(sel.current(), Some(9));
     }
 
@@ -1381,36 +1473,47 @@ mod tests {
 
     #[test]
     fn nav_repaints_only_the_two_rows_involved() {
-        let (mut sel, _m) = setup(200);
+        let (mut sel, m) = setup(200);
         sel.select_single(10);
-        let out = ItemListController::on_nav(&mut sel, NavKey::Down, false, 3, 1);
+        let out = ItemListController::on_nav(&mut sel, &m, NavKey::Down, false, 3, 1);
         // 矢印キー 1 打鍵で描き直すのは移動元と移動先だけ。
         assert_eq!(out.repaint, ItemChanges::Items(vec![10, 11]));
     }
 
     #[test]
     fn grid_group_nav_repaints_only_the_two_cells_involved() {
-        let (mut sel, _m) = setup(200);
+        let (mut sel, m) = setup(200);
         sel.select_single(10);
         // 行き先を幾何から解いて渡す経路（#1291）も同じ器に載る。
-        let out = ItemListController::on_move_to(&mut sel, 16, false);
+        let out = ItemListController::on_move_to(&mut sel, &m, 16, false);
         assert_eq!(out.repaint, ItemChanges::Items(vec![10, 16]));
+    }
+
+    /// グリッドのグループ表示（#1291）で見出しを跨ぐ経路 `on_move_to` でも、Shift 併用は
+    /// チェック連動を伴う（#1423 M2、`on_nav` と同じ規則）。
+    #[test]
+    fn grid_group_shift_move_marks_too() {
+        let (mut sel, m) = setup(10);
+        sel.select_single(2);
+        ItemListController::on_move_to(&mut sel, &m, 4, true);
+        assert_eq!(sel.selected_indices(), vec![2, 3, 4]);
+        assert_eq!(sel.checked_indices(), vec![2, 3, 4]);
     }
 
     #[test]
     fn a_wide_shift_range_repaints_everything() {
-        let (mut sel, _m) = setup(500);
+        let (mut sel, m) = setup(500);
         sel.select_single(0);
-        let out = ItemListController::on_nav(&mut sel, NavKey::End, true, 3, 1);
+        let out = ItemListController::on_nav(&mut sel, &m, NavKey::End, true, 3, 1);
         // 上限を超える範囲拡張は全面へ倒す（判定は `SelectionManager` の記録器 1 か所）。
         assert_eq!(out.repaint, ItemChanges::Full);
     }
 
     #[test]
     fn a_narrow_shift_range_still_repaints_only_that_range() {
-        let (mut sel, _m) = setup(500);
+        let (mut sel, m) = setup(500);
         sel.select_single(0);
-        let out = ItemListController::on_nav(&mut sel, NavKey::Down, true, 3, 1);
+        let out = ItemListController::on_nav(&mut sel, &m, NavKey::Down, true, 3, 1);
         assert_eq!(out.repaint, ItemChanges::Items(vec![0, 1]));
     }
 
@@ -1431,7 +1534,7 @@ mod tests {
         assert_eq!(out.ensure_visible, None);
         // 空の一覧での矢印キーも同じ。
         let (mut empty, _m) = setup(0);
-        let out = ItemListController::on_nav(&mut empty, NavKey::Down, false, 3, 1);
+        let out = ItemListController::on_nav(&mut empty, &m, NavKey::Down, false, 3, 1);
         assert_eq!(out.repaint, ItemChanges::None);
     }
 

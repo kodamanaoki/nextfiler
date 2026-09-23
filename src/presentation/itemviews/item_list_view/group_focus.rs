@@ -36,6 +36,7 @@
 
 use super::*;
 use crate::application::item_model::GroupSpan;
+use crate::presentation::itemviews::controller::ItemListController;
 use crate::presentation::itemviews::layouter::GroupLayout;
 
 // ============================================================
@@ -365,7 +366,13 @@ fn extend_to_item(hwnd: HWND, index: usize) {
         invalidate(hwnd);
         return;
     }
-    state.selection.move_to(index, true);
+    // controller 経由にする（チェック連動・変更記録を素通りさせないため、#1423 M2）。model が
+    // 無ければ従来どおり何もしない。`InputOutcome` は捨ててよい: 以下の `reveal` がスクロールと
+    // 再描画を常に行うので、`ensure_visible`／`repaint` の情報を別途使う必要が無い。
+    let Some(model) = state.model.as_deref() else {
+        return;
+    };
+    ItemListController::on_move_to(&mut state.selection, model, index, true);
     let offset = Some(state.layouter.offset_to_reveal(index));
     reveal(hwnd, state, offset);
 }

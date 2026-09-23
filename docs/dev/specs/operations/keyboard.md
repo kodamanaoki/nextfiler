@@ -435,7 +435,7 @@ FD / あふ系のマーク操作体系を芯として残す判断（#1379）に�
 | 編集キー | `Insert` / `End` | `End` は末尾へ移動（コントロール既定）。`Insert` は素通ししますが、既定が無いので何も起きません（#1576 まで飲み込まれていました） |
 | `Shift`+編集キー | `Shift+Insert` / `Shift+End` | 同上 |
 | 矢印 | `Left` / `Right` / `Up` / `Down` | コントロール既定（カーソル移動・グリッドの水平移動・ツリーの展開/折りたたみ・グループ見出しの折りたたみ）。**詳細表示では `←` / `→` は元々無反応** |
-| `Shift`+矢印 | `Shift+Left` / `Shift+Right` / `Shift+Up` / `Shift+Down` | 範囲選択（`Shift+↑` / `Shift+↓`） |
+| `Shift`+矢印 | `Shift+Left` / `Shift+Right` / `Shift+Up` / `Shift+Down` | 範囲選択（`Shift+↑` / `Shift+↓`。グリッドでは `Shift+←` / `Shift+→` も）。ハイライトと同時にチェック（操作対象）も通過区間へ連動する（#1423。規約は [一覧仕様 6 章](../ui/listview.md#キーボードでの範囲選択1423)） |
 | ページ | `PageUp` / `PageDown` / `Shift+PageUp` / `Shift+PageDown` | 1 ページ分のフォーカス移動（コントロール既定。#878） |
 
 <!-- /free-keys:free -->
