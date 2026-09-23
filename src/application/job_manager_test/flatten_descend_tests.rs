@@ -1677,3 +1677,76 @@ fn masked_rel_dir_follows_the_renamed_top() {
         "宛先の階層は別名 `b` の下に切られる"
     );
 }
+
+/// マスク付き最上位フォルダー**自身**の列挙が失敗したら、一覧の行は接頭辞を持たない
+/// （起点そのものが降りられなかったので、まだ何のサブフォルダーも切っていない）。
+///
+/// 再試行（`retry_sources`）はこの行を `owner.rel_dir + item.rel_dir` にマスクを付けて
+/// 再投入し、`expand_masked` が改めて `[base]` を積む。ここで `[base]` を持たせると、
+/// 再試行のたびに宛先階層へ器の名前が二重に積まれる。
+///
+/// 落ちる条件: 起点自身の列挙失敗でも `rel_dir` に `[base]` を積んでしまう。
+#[test]
+fn masked_root_listing_failure_is_recorded_without_a_prefix() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let fs_dyn: Arc<dyn FileSystem> = fs.clone();
+    fs.mark_as_dir(PathBuf::from("C:\\proj\\a"));
+    // 列挙だけを失敗させる（`get_item` は `mark_as_dir` で成功する）。
+    fs.set_error(PathBuf::from("C:\\proj\\a"), "boom".to_string());
+
+    let (res, unfinished) = run_job_unfinished(copy_job(
+        vec![masked_dir("C:\\proj\\a", "*.jpg", &fs_dyn)],
+        &fs_dyn,
+    ));
+    res.expect("他に運ぶものが無くてもジョブは成功するべき");
+
+    let item = unfinished
+        .first()
+        .expect("一覧が空（列挙失敗が消えている）");
+    assert_eq!(item.src, PathBuf::from("C:\\proj\\a"));
+    assert!(
+        matches!(item.kind, UnfinishedKind::Failed { .. }),
+        "列挙できなかった起点は「運ぶつもりで運べなかった」: {:?}",
+        item.kind
+    );
+    assert_eq!(
+        item.rel_dir,
+        Vec::<String>::new(),
+        "起点自身の列挙失敗は接頭辞を持たない（再試行が二重に積むのを防ぐ）"
+    );
+}
+
+/// マスク付き最上位フォルダーの配下の**サブフォルダー**の列挙が失敗したら、一覧の行は
+/// 「器の名前まで」を接頭辞に持つ（[`a_skipped_row_carries_the_folded_prefix_of_its_branch`]
+/// と同じ規約）。
+///
+/// 落ちる条件: サブフォルダーの列挙失敗でも接頭辞を持たない（起点自身と同じ扱いにしてしまう）。
+#[test]
+fn masked_sub_listing_failure_is_recorded_under_the_top() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let fs_dyn: Arc<dyn FileSystem> = fs.clone();
+    put_dir(&fs, "C:\\proj\\a", &[("sub", true)]);
+    // `sub` はディレクトリとして列挙結果に現れるが、その中身は登録しない
+    // （＝`list_directory` が `PathNotFound` で失敗する）。
+
+    let (res, unfinished) = run_job_unfinished(copy_job(
+        vec![masked_dir("C:\\proj\\a", "*.jpg", &fs_dyn)],
+        &fs_dyn,
+    ));
+    res.expect("他に運ぶものが無くてもジョブは成功するべき");
+
+    let item = unfinished
+        .first()
+        .expect("一覧が空（列挙失敗が消えている）");
+    assert_eq!(item.src, PathBuf::from("C:\\proj\\a\\sub"));
+    assert!(
+        matches!(item.kind, UnfinishedKind::Failed { .. }),
+        "列挙できなかったサブフォルダーは「運ぶつもりで運べなかった」: {:?}",
+        item.kind
+    );
+    assert_eq!(
+        item.rel_dir,
+        vec!["a".to_string()],
+        "サブフォルダーの列挙失敗は器の名前を接頭辞に持つ"
+    );
+}

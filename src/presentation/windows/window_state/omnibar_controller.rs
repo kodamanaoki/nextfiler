@@ -767,6 +767,12 @@ impl OmnibarController {
     /// 張られているときだけ `Some` を返す。呼び出し側はここで得たマスクを
     /// [`TransferSource::with_mask`](crate::application::job_manager::TransferSource::with_mask)
     /// 等へそのまま渡す。
+    ///
+    /// 保持語が `content:` / `tag:` など I/O が要るトークンだけで名前に効く条件が 1 つも
+    /// 残らない（[`ItemCondition::parse`](crate::application::item_condition::ItemCondition::parse)
+    /// が全部落とす）なら、一覧側は絞らずに全件表示している——それでもマスクとして返すと、
+    /// 一覧に何の効果も無い保持語のせいで操作対象だけが空になる。一覧の
+    /// [`set_filter_impl`](crate::application::item_model::ItemModel) と同じ判定。
     pub fn held_scope_mask(state: &WindowState) -> Option<String> {
         let held = Self::active_held_filter(state)?;
         let scoped = state
@@ -774,7 +780,16 @@ impl OmnibarController {
             .config_repository
             .as_ref()
             .is_some_and(|repo| repo.load().held_filter_scopes_operations());
-        if scoped { Some(held.to_string()) } else { None }
+        if !scoped {
+            return None;
+        }
+        if crate::application::item_condition::ItemCondition::parse(held)
+            .condition
+            .is_empty()
+        {
+            return None;
+        }
+        Some(held.to_string())
     }
 
     /// [`deactivate`](Self::deactivate) の本体。`focus_list` が偽ならフォーカスを動かさない。
@@ -3374,5 +3389,27 @@ mod tests {
                 .as_deref(),
             Some("a")
         );
+    }
+
+    /// 保持語が名前に効く条件を 1 つも持たない（`content:` のような I/O 前提のトークンだけ）
+    /// なら、設定がオンでも `held_scope_mask` は `None`。一覧側は絞っておらず全件表示のままな
+    /// ので、マスクとして返すと一覧に効いていない語のせいで操作対象だけが空になる。
+    ///
+    /// 落ちる条件: 設定オンだけで無条件に `Some` を返す。
+    #[test]
+    fn held_scope_mask_is_none_when_the_held_query_filters_nothing() {
+        let mut state = create_test_state_with_fs(Arc::new(MockFileSystem::new(vec![])));
+        state.ui.pane_manager.panes[0].active_tab_mut().held_filter =
+            Some("content:foo".to_string());
+        state.services.config_repository = Some(Arc::new(FixedConfigStore(AppConfig {
+            filter: Some(crate::domain::config::FilterConfig {
+                clear_on_go_up: None,
+                hide_patterns: None,
+                held_scopes_operations: Some(true),
+            }),
+            ..Default::default()
+        })));
+
+        assert_eq!(OmnibarController::held_scope_mask(&state), None);
     }
 }

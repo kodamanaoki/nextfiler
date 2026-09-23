@@ -329,6 +329,38 @@ fn retry_keeps_the_mask() {
     );
 }
 
+/// マスク付き最上位フォルダー**自身**の列挙失敗（`rel_dir` 空・`src == top_src`）を再試行
+/// すると、着地先は投入時と同じ器の下（`rel_dir` は `owner.rel_dir` のまま）。
+///
+/// 落ちる条件: 起点自身の失敗行の再試行が器の名前を接頭辞として積み、`expand_masked` の
+/// 再展開と合わせて宛先階層に器の名前が二重に現れる
+/// （`flatten_descend::masked_root_listing_failure_is_recorded_without_a_prefix` と対）。
+#[test]
+fn retrying_a_masked_top_folder_does_not_double_its_name() {
+    let mut src = top(r"C:\src\A");
+    src.mask = Some("*.jpg".to_string());
+    let item = UnfinishedItem {
+        src: PathBuf::from(r"C:\src\A"),
+        name: "A".to_string(),
+        top_src: PathBuf::from(r"C:\src\A"),
+        rel_dir: Vec::new(),
+        kind: UnfinishedKind::Skipped,
+    };
+    let out = retry(&[src], &[item]);
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].path, PathBuf::from(r"C:\src\A"));
+    assert!(
+        out[0].rel_dir.is_empty(),
+        "起点自身の再試行は器の名前を接頭辞に積まないこと: {:?}",
+        out[0].rel_dir
+    );
+    assert_eq!(
+        out[0].mask.as_deref(),
+        Some("*.jpg"),
+        "器のマスクを引き継ぐこと"
+    );
+}
+
 // ─── 降下集約（#1984）の再試行 ──────────────────────────────────────────
 
 /// 降下の指示が付いたフォルダー 1 件（`apply_placement` が `Flatten` で組む形）。

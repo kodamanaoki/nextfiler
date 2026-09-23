@@ -808,6 +808,19 @@ impl FileOperationController {
         policy: super::TransferPolicy,
         paste_follow_up: PasteFollowUp,
     ) -> Option<crate::application::job_manager::JobId> {
+        // マスク付き（保持フィルター、#2229）の項目が自分自身・配下フォルダーへ向かう転送は
+        // 確認より前に断る。マスクなしならシェル/FS 側が「宛先が出所のサブフォルダー」を
+        // 拒否するが、マスク付きはフォルダーを作らずファイルへ分解して運ぶためその保護が
+        // 働かず、素通りすると `A\A\…` を黙って作ってしまう（`evaluate_drop` の
+        // `IntoSelfOrChild` と同じ判定を共有する）。
+        if crate::domain::drop_target::masked_into_self(
+            &sources,
+            &dest.fs_boundary_path(),
+            dest_fs.as_ref(),
+        ) {
+            Self::warn_and_restore(state, crate::fl!("toast-transfer-masked-into-self"));
+            return None;
+        }
         // 操作前の確認（#1484）。**利用者が起こすコピー / 移動の合流点はここ**——メニュー /
         // キーのコピー・移動、内部 / 外部 D&D、クリップボードの貼り付け、登録フォルダーへの
         // 転送、選択を新しいフォルダーへ移す（#1412）、そして完了一覧からの再試行（#1904）が
@@ -11959,23 +11972,44 @@ mod tests {
 
     /// ツリーにフォーカスがあるときはマスクを付けない——`held_scope` は一覧経路専用
     /// （[`FileOperationController::selection_sources_inner`] の doc）。
+    ///
+    /// **実際にツリーノードを選ばせて解決を通す**——対象が 0 件（`Err`）で通す形にすると、
+    /// ツリー分岐で誤って `list_scope = true` にする退行が緑のまま残る（#1274 と同じ罠）。
     #[test]
     fn scoped_sources_carry_no_mask_from_the_tree() {
+        use crate::domain::file_system::{FileItem, FileType};
+        use crate::presentation::components::specs::TreeViewOperation;
+        use crate::tests::mocks::MockTreeView;
+
         let items = [("C:\\proj\\src", true)];
         let mut state = scoped_selection_state(&items, Some("*.txt"), true);
+        // ツリーへ実際にノードを選ばせる（`select_tree_node` と同じ形。この mod からは
+        // `copy_path_text_tests` 側の private ヘルパーへ届かない）。
+        let tree_path = "C:\\proj\\src";
+        let vpath = VirtualPath::from_string(tree_path);
+        let tv = MockTreeView::new(vec![FileItem::new(
+            "src".to_string(),
+            vpath.to_path_buf(),
+            FileType::Directory,
+            0,
+            None,
+            0,
+        )]);
+        TreeViewOperation::select_node(&tv, 0);
+        state.ui.tree_view_state.view = Some(Box::new(tv));
+        state.ui.tree_view_state.item_map.insert(0, vpath);
         state.ui.layout_state.last_focused_pane = FocusedPane::TreeView;
 
-        let result = FileOperationController::selection_transfer_sources_scoped_with_tag_keys(
-            &mut state,
-            TransferPlacement::Flat,
-        );
-        // ツリーは `get_tree_selected_vpath` を経由するため、ツリー未構築のテスト環境では
-        // 解決に失敗する（対象なし）。マスクの検証はここでは行わず、フォルダー経路のみを
-        // 通す通常テストと対にして、この経路が `held_scope` を素通ししないことを別途固定する
-        // ——`selection_sources_inner` は `list_scope` が偽なら `held_scope` の値に関わらず
-        // マスクを付けないので、ツリー分岐に到達した時点で目的は満たされている。
+        let (sources, _) =
+            FileOperationController::selection_transfer_sources_scoped_with_tag_keys(
+                &mut state,
+                TransferPlacement::Flat,
+            )
+            .expect("ツリーで選んだフォルダーも転送元にできる");
+
+        assert!(!sources.is_empty(), "ツリーの選択ノードが対象になるべき");
         assert!(
-            result.is_err() || result.unwrap().0.iter().all(|s| s.mask.is_none()),
+            sources.iter().all(|s| s.mask.is_none()),
             "ツリー起点の解決ではマスクを付けない"
         );
     }

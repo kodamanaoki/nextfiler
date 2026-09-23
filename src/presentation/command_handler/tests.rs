@@ -3810,6 +3810,51 @@ fn masked_transfer_always_confirms_and_names_the_mask() {
     );
 }
 
+/// マスク付き転送が自分自身の配下フォルダーへ向かうと、確認へ進む前に断り、投入もしない
+/// （#2229）。マスクなしならシェル/FS 側が「宛先が出所のサブフォルダー」を拒否するが、
+/// マスク付きはフォルダーを作らずファイルへ分解して運ぶため、その保護が働かず
+/// `sub\sub\…` のような入れ子を黙って作ってしまう。
+///
+/// 落ちる条件: 確認へ進む、または投入してしまう。
+#[test]
+fn masked_transfer_into_its_own_subfolder_is_refused() {
+    use crate::domain::file_system::TransferPlacement;
+    use crate::presentation::windows::window_state::{FileOperationController, FocusedPane};
+
+    let mut setup = TestSetup::new();
+    std::fs::write(
+        setup._config_file.path(),
+        "[filter]\nheld_scopes_operations = true\n",
+    )
+    .expect("設定ファイルを書けるべき");
+    // 逆ペインを、マスク付きで選ぶフォルダー（`sub`）自身の配下へ寄せる。
+    setup
+        .fs
+        .set_directory_listing(std::path::PathBuf::from(r"C:\test_dir\sub\deeper"), vec![]);
+    setup.make_dual_panes(r"C:\test_dir\sub\deeper");
+    let dialogs = setup.attach_dialog_service();
+    setup.attach_list_views(vec![verify_dir("sub")], vec![]);
+    let (_notifier, _rx) = setup.attach_job_manager_capturing();
+    setup.state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
+    setup.state.ui.pane_manager.set_active_pane_index(0);
+    setup.state.ui.pane_manager.panes[0]
+        .active_tab_mut()
+        .held_filter = Some("*.txt".to_string());
+
+    with_modal_pump(&mut setup.state, |s, w| {
+        FileOperationController::handle_transfer_paths(s, w, false, TransferPlacement::Flat)
+    });
+
+    assert!(
+        dialogs.confirm_calls.lock().unwrap().is_empty(),
+        "自分自身の配下への転送は確認へ進まないべき"
+    );
+    assert_eq!(
+        setup.state.ui.processing_tasks_count, 0,
+        "自分自身の配下への転送は投入されないべき"
+    );
+}
+
 /// 保持フィルターを操作にも適用するかの設定トグル（#2229）。押すたびに反転し、
 /// config へ保存される（次に読んだ `AppConfig` に反映される）。
 ///

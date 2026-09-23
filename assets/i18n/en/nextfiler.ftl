@@ -24,6 +24,7 @@ toast-pinned-removed = Pin removed
 toast-pinned-removed-count = Removed { $count } pins
 toast-no-registered-folders = No registered folders
 toast-readonly-location = This location is read-only
+toast-transfer-masked-into-self = A folder with the held filter applied cannot be transferred into itself or its subfolders
 toast-rename-pinned = Pinned items cannot be renamed
 toast-rename-scattered = Items on different services or connections cannot be renamed together
 toast-move-into-new-folder-failed = Could not move the selected items

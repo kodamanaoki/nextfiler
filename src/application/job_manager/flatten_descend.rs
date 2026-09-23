@@ -701,7 +701,17 @@ fn expand_masked(
                     src: dir,
                     name: dir_name,
                     top_src: item.path.clone(),
-                    rel_dir: folded_prefix(&base, &sub_dirs[..sub_dirs.len().saturating_sub(1)]),
+                    // `sub_dirs` が空＝起点自身の列挙が失敗した場合は `get_item` 失敗分岐
+                    // （本関数呼び出し元）と同じく空にする——再試行（`retry_sources` の既定
+                    // 分岐）は `owner.rel_dir + item.rel_dir` にマスクを付けて再投入し、
+                    // 再展開する `expand_masked` が改めて `[base]` を積むため、ここで
+                    // `[base]` を持たせると宛先階層が二重になる（起点の再試行はサブフォルダー
+                    // を切らない集中複写と同じ形になる想定）。
+                    rel_dir: if sub_dirs.is_empty() {
+                        Vec::new()
+                    } else {
+                        folded_prefix(&base, &sub_dirs[..sub_dirs.len() - 1])
+                    },
                     kind: UnfinishedKind::Failed {
                         detail: FailureDetail::of(&e),
                     },
