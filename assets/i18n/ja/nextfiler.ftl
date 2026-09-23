@@ -324,6 +324,7 @@ error-source-rows-unresolvable = 「{$name}」の場所を開けませんでし�
 # 別名でコピー / 移動（#1473）は 1 件だけを対象にする。複数のワイルドカード変換は第 2 段階。
 error-transfer-as-single-only = 別名でコピー / 移動は 1 件だけ選んで実行してください
 error-filtered-transfer-no-match = 選択した項目に、保存したフィルターの条件に一致するものがありません
+error-filtered-transfer-unreadable-token = この保存したフィルターには値を読めない条件があります: { $tokens }。設定の「保存したフィルター」で直してから実行してください
 error-filtered-transfer-no-condition = この保存したフィルターには、コピー / 移動の対象を絞る条件がありません
 error-filtered-transfer-unsupported-token = この保存したフィルターの { $tokens } はコピー / 移動の絞り込みには使えません。条件から外してから実行してください
 # フォルダーの中身を引き上げ（#1439）はフォルダーだけを対象にする。

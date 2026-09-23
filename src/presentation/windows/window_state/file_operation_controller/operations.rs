@@ -120,6 +120,8 @@ enum SourceScope<'a> {
 /// 条件付きコピー / 移動（#1451）が保存フィルターの条件を断る理由。
 #[derive(Debug, PartialEq, Eq)]
 enum FilteredTransferRefusal {
+    /// 既知キーなのに値が読めないトークン（`after:tomorrow` 等、入力の綴りのまま）。
+    UnreadableToken(Vec<String>),
     /// 照合から落ちるトークン（`content` / `empty` / `tag`）を含む。
     UnsupportedToken(Vec<&'static str>),
     /// 絞る条件が 1 つも無い。
@@ -131,9 +133,14 @@ enum FilteredTransferRefusal {
 /// 条件付きコピー / 移動に `query` を使えるかを判定する。使えるなら `None`。
 ///
 /// 理由は [`FileOperationController::handle_transfer_filtered`] の doc。判定の順は
-/// 「落ちるトークン → 条件なし → 読めない名前」——`content:foo` だけの登録は、条件が空に
-/// なる理由（落としたトークン）を名指しして断る。
+/// 「読めない値 → 落ちるトークン → 条件なし → 読めない名前」——どれも、条件が黙って
+/// 消えた理由を名指しして断る（`content:foo` だけの登録も「条件なし」ではなく
+/// `content:` を名指しする）。
 fn filtered_transfer_refusal(query: &str) -> Option<FilteredTransferRefusal> {
+    let unreadable = crate::domain::virtual_path::SearchQuery::unreadable_condition_tokens(query);
+    if !unreadable.is_empty() {
+        return Some(FilteredTransferRefusal::UnreadableToken(unreadable));
+    }
     let parsed = crate::application::item_condition::ItemCondition::parse(query);
     if !parsed.dropped.is_empty() {
         return Some(FilteredTransferRefusal::UnsupportedToken(parsed.dropped));
@@ -3727,6 +3734,9 @@ impl FileOperationController {
     ///
     /// 条件として使えない登録は**投入せずに断る**:
     ///
+    /// - 既知キーなのに値が読めないトークン（`after:tomorrow` / `size:big` 等）。即時フィルター
+    ///   は入力途中に優しくするため黙って条件なしへ倒すが、運ぶ入口でそれを許すと、日付や
+    ///   サイズで外すつもりだったものまで運ぶ。
     /// - 照合から落ちるトークン（`content:` / `empty:` / `tag:`——一覧の表示と同じく
     ///   [`ItemCondition::parse`] が落とす）を**1 つでも**含む。他の条件と混ざっていても断る
     ///   ——`*.log content:ERROR` を黙って `*.log` として運ぶと、確認の本文には元の文字列が
@@ -3747,6 +3757,10 @@ impl FileOperationController {
             return;
         }
         let message = filtered_transfer_refusal(query).map(|refusal| match refusal {
+            FilteredTransferRefusal::UnreadableToken(tokens) => crate::fl!(
+                "error-filtered-transfer-unreadable-token",
+                tokens = tokens.join(" / ")
+            ),
             FilteredTransferRefusal::UnsupportedToken(tokens) => crate::fl!(
                 "error-filtered-transfer-unsupported-token",
                 tokens = tokens
@@ -12216,6 +12230,19 @@ mod tests {
         assert_eq!(
             filtered_transfer_refusal(""),
             Some(FilteredTransferRefusal::NoCondition)
+        );
+        // 既知キーの読めない値は、名前部が残っていても断る（PR#2239 レビュー P1）。
+        assert_eq!(
+            filtered_transfer_refusal("*.log after:tomorrow"),
+            Some(FilteredTransferRefusal::UnreadableToken(vec![
+                "after:tomorrow".to_string()
+            ]))
+        );
+        assert_eq!(
+            filtered_transfer_refusal("*.log size:big"),
+            Some(FilteredTransferRefusal::UnreadableToken(vec![
+                "size:big".to_string()
+            ]))
         );
         assert!(matches!(
             filtered_transfer_refusal("m/^img"),
