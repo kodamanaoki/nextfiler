@@ -782,7 +782,7 @@ impl OmnibarController {
     ///
     /// 設定 `[filter] held_scopes_operations`（既定オフ）がオンで、かつ保持フィルターが
     /// 張られているときだけ `Some` を返す。呼び出し側はここで得たマスクを
-    /// [`TransferSource::with_mask`](crate::application::job_manager::TransferSource::with_mask)
+    /// [`TransferSource::with_subtree`](crate::application::job_manager::TransferSource::with_subtree)
     /// 等へそのまま渡す。
     ///
     /// 保持語が `content:` / `tag:` など I/O が要るトークンだけで名前に効く条件が 1 つも

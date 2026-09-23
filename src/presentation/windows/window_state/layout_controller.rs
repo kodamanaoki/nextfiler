@@ -1122,6 +1122,7 @@ mod tests {
                 history: Vec::new(),
                 current_index: 0,
                 input_history: vec!["old-input".to_string()],
+                exclude_patterns: Vec::new(),
             })
             .unwrap();
 
@@ -1133,6 +1134,7 @@ mod tests {
                 history: Vec::new(),
                 current_index: 0,
                 input_history: vec!["imported-input".to_string()],
+                exclude_patterns: Vec::new(),
             }),
             ..Default::default()
         };

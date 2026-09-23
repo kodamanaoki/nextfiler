@@ -60,7 +60,7 @@
 //! # #2229 マスクによる範囲指定
 //!
 //! 保持フィルター（#1347）の照合語を、フォルダーを選んだコピー / 移動の「配下の列挙」にも
-//! 効かせる（[`TransferSource::mask`]）。ここで（`copy_one_item` の中や FS 実装の中でなく）
+//! 効かせる（[`TransferSource::subtree`]）。ここで（`copy_one_item` の中や FS 実装の中でなく）
 //! 展開する理由は [`Descend`] と同じ——**ネイティブ転送（`IFileOperation`）もこの絞り込みを
 //! 通る**必要があるので、`group_transfer_items` より前で個々のファイル項目へ分解しておくしか
 //! ない。
@@ -85,13 +85,25 @@
 //!   記録に載らない——階層再現（#1645）と同じ。
 //! - [`Descend::Lift`] はマスクを無視する。引き上げは「器の直下の子を 1 段上へ」運ぶ操作で、
 //!   配下を列挙する操作ではない。
+//!
+//! # #1406 除外パターン
+//!
+//! 包含マスクの裏返し（[`SubtreeFilter::Exclude`]）。同じ入口で展開する理由も同じだが、
+//! 形は違う——包含マスクは「一致したファイルだけ」を運ぶのでファイルへ分解するしかないのに
+//! 対し、除外は「除外に当たらない残り全部」を運ぶので、**除外物を 1 つも含まない枝は
+//! フォルダーのまま運べる**。分解は除外物を含む枝（汚れた枝）にだけ限る（詳細は
+//! [`expand_excluded`]）。空のフォルダーも「中身が全部除外されたフォルダー」も宛先に現れる
+//! （後者は [`DescendExpansion::ensure_dirs`] で器だけ作る）。[`Descend::Flatten`] /
+//! [`Descend::Lift`] とは併用しない（除外付きの転送は通常の配置でしか投入されない）ので、
+//! 両者の腕では除外を見ない。
 
 use crate::application::item_condition::ItemCondition;
 use crate::domain::error::AppError;
+use crate::domain::exclude_patterns::ExcludePatterns;
 use crate::domain::file_system::{
     ByteProgressScope, Descend, DescendOrigin, DescendedPlacement, EmptyDirRemoval, FailureDetail,
-    FileItem, FileType, ProgressInfo, TransferSource, UnfinishedItem, UnfinishedKind, VecSink,
-    descended_flatten_name,
+    FileItem, FileType, ProgressInfo, SubtreeFilter, TransferSource, UnfinishedItem,
+    UnfinishedKind, VecSink, descended_flatten_name,
 };
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -109,6 +121,10 @@ pub(super) struct DescendExpansion {
     /// 降下で開いた出所フォルダー（#2029）。移動が運び終えたあとに深い順で消しに行く材料。
     /// 降下の指示が無ければ空。
     pub opened: Vec<OpenedSource>,
+    /// 宛先に**空で**作るサブフォルダーの相対階層（#1406）。除外の展開で「中身が全部除外された」
+    /// フォルダーは運ぶ項目を 1 件も持たないので、グループの `ensure_dest_subdir` が作らない
+    /// ——ジョブはグループの転送より前にこれらを作る。除外の指示が無ければ空。
+    pub ensure_dirs: Vec<Vec<String>>,
 }
 
 /// 降下で開いた出所フォルダー（#2029）。
@@ -218,26 +234,29 @@ pub(super) fn expand_descended(
     // （`get_item` の往復も 1 回払わない）。
     if items
         .iter()
-        .all(|item| item.descend.is_none() && item.mask.is_none())
+        .all(|item| item.descend.is_none() && item.subtree.is_none())
     {
         return Ok(DescendExpansion {
             items: items.to_vec(),
             placements: HashMap::new(),
             opened: Vec::new(),
+            ensure_dirs: Vec::new(),
         });
     }
 
     let mut expanded: Vec<TransferSource> = Vec::with_capacity(items.len());
     let mut placements: HashMap<PathBuf, DescendedPlacement> = HashMap::new();
     let mut opened: Vec<OpenedSource> = Vec::new();
+    let mut ensure_dirs: Vec<Vec<String>> = Vec::new();
     let mut found = 0usize;
 
     for item in items {
         let descend = match item.descend {
             None => {
-                // 保持フィルター（#2229）。`descend` の指示は無いが `mask` だけ付いている
-                // ——通常のコピー / 移動でフォルダーを選んだが、配下は照合語で絞りたい場合。
-                let Some(mask) = item.mask.as_deref() else {
+                // `descend` の指示は無いが配下の絞り込みだけ付いている——通常のコピー / 移動で
+                // フォルダーを選んだが、配下は照合語（保持フィルター #2229 / 条件付き転送
+                // #1451）で絞りたい、または除外パターン（#1406）で間引きたい場合。
+                let Some(filter) = item.subtree.as_ref() else {
                     placements.insert(
                         item.path.clone(),
                         DescendedPlacement {
@@ -250,15 +269,12 @@ pub(super) fn expand_descended(
                     expanded.push(item.clone());
                     continue;
                 };
-                // マスクありは `Descend::Flatten` と同じ理由でここで一度実体を引き直す
+                // 絞り込みありは `Descend::Flatten` と同じ理由でここで一度実体を引き直す
                 // （投入までの間に消えている / 別物になっていることがあるため）。
                 let entry = match item.fs.get_item(&item.path) {
                     Ok(entry) => entry,
                     Err(e) => {
-                        log::warn!(
-                            "保持フィルターの対象 {:?} を引けないため運ばない: {e}",
-                            item.path
-                        );
+                        log::warn!("配下を絞る対象 {:?} を引けないため運ばない: {e}", item.path);
                         unfinished.push(UnfinishedItem {
                             src: item.path.clone(),
                             name: item.name.clone(),
@@ -272,7 +288,9 @@ pub(super) fn expand_descended(
                     }
                 };
                 if !entry.is_dir() {
-                    // ファイルそのものに付いたマスクは絞らない（利用者が明示的に選んだ）。
+                    // ファイルそのものに付いた絞り込みは効かせない（利用者が明示的に選んだ）。
+                    // 除外パターンに当たる直接選択のファイルは投入側（`selection_sources_inner`）
+                    // が落としている。
                     placements.insert(
                         item.path.clone(),
                         DescendedPlacement {
@@ -285,18 +303,36 @@ pub(super) fn expand_descended(
                     expanded.push(item.clone());
                     continue;
                 }
-                expand_masked(
-                    item,
-                    entry,
-                    mask,
-                    progress,
-                    cancellation_token,
-                    unfinished,
-                    &mut placements,
-                    &mut opened,
-                    &mut expanded,
-                    &mut found,
-                )?;
+                match filter {
+                    SubtreeFilter::Include(mask) => expand_masked(
+                        item,
+                        entry,
+                        mask,
+                        progress,
+                        cancellation_token,
+                        unfinished,
+                        &mut placements,
+                        &mut opened,
+                        &mut expanded,
+                        &mut found,
+                    )?,
+                    // 除外は「運び出して空にした」フォルダーを作らない——降りたフォルダーには
+                    // 必ず除外物が残るので、移動の後始末（`opened`）は積まない。
+                    SubtreeFilter::Exclude(patterns) => expand_excluded(
+                        item,
+                        entry,
+                        patterns,
+                        progress,
+                        cancellation_token,
+                        &mut ExcludeOut {
+                            unfinished,
+                            placements: &mut placements,
+                            expanded: &mut expanded,
+                            ensure_dirs: &mut ensure_dirs,
+                            found: &mut found,
+                        },
+                    )?,
+                }
                 continue;
             }
             Some(d) => d,
@@ -373,7 +409,7 @@ pub(super) fn expand_descended(
 
         // 保持フィルター（#2229）。マスクが付いていれば、集中複写でもファイルは一致した
         // ものだけへ絞る。1 回だけ組んで while ループ全体で使い回す。
-        let mask_condition = item.mask.as_deref().map(ItemCondition::parse);
+        let mask_condition = item.include_mask().map(ItemCondition::parse);
         let mask_matcher = mask_condition.as_ref().map(|p| p.condition.matcher());
         let mask_matches_all = mask_condition
             .as_ref()
@@ -417,7 +453,7 @@ pub(super) fn expand_descended(
             // ——列挙に失敗したフォルダーはこの match で既に `continue` しているので、ここに
             // 来る時点で「列挙に成功したフォルダー」に絞れている。
             if !(sub_dirs.is_empty() && origin_is_reparse) {
-                if item.mask.is_some() {
+                if item.include_mask().is_some() {
                     // マスクありは「運び出した」フォルダーだけに絞るので、いったん候補として
                     // 控えるだけにする（下の for ループ末で確定させる）。
                     masked_opened_candidates.push((sub_dirs.clone(), dir, sub_dirs.len()));
@@ -492,13 +528,13 @@ pub(super) fn expand_descended(
                     rel_dir: item.rel_dir.clone(),
                     // 展開し終えた項目はファイル。二度目の降下は起きない。
                     descend: None,
-                    mask: None,
+                    subtree: None,
                 });
                 found += 1;
                 if found.is_multiple_of(PROGRESS_EVERY) {
                     progress(collecting(found, &top_name));
                 }
-                if item.mask.is_some() {
+                if item.include_mask().is_some() {
                     for i in 0..=sub_dirs.len() {
                         masked_carried.insert(sub_dirs[..i].to_vec());
                     }
@@ -523,6 +559,7 @@ pub(super) fn expand_descended(
         items: expanded,
         placements,
         opened,
+        ensure_dirs,
     })
 }
 
@@ -554,7 +591,7 @@ pub(super) fn collect_masked_files(
             return Err(AppError::OperationCancelled);
         }
         // 引けなかった起点は展開側が `unfinished` へ載せるので、ここでは判定だけに使う。
-        if item.mask.is_some()
+        if item.include_mask().is_some()
             && let Ok(entry) = item.fs.get_item(&item.path)
             && entry.is_dir()
             && entry.is_reparse_point()
@@ -671,7 +708,7 @@ fn expand_lifted(
             dest_name: None,
             descend: None,
             // 引き上げはマスクを無視する（#2229）。
-            mask: None,
+            subtree: None,
         });
         *found += 1;
         if found.is_multiple_of(PROGRESS_EVERY) {
@@ -822,7 +859,7 @@ fn expand_masked(
                 rel_dir,
                 dest_name: None,
                 descend: None,
-                mask: None,
+                subtree: None,
             });
             *found += 1;
             if found.is_multiple_of(PROGRESS_EVERY) {
@@ -844,6 +881,239 @@ fn expand_masked(
         }
     }
 
+    Ok(())
+}
+
+/// [`expand_excluded`] の出力先（引数の数を抑えるための束）。
+struct ExcludeOut<'a> {
+    unfinished: &'a mut Vec<UnfinishedItem>,
+    placements: &'a mut HashMap<PathBuf, DescendedPlacement>,
+    expanded: &'a mut Vec<TransferSource>,
+    ensure_dirs: &'a mut Vec<Vec<String>>,
+    found: &'a mut usize,
+}
+
+/// [`expand_excluded`] の走査で見たフォルダー 1 つ。
+struct ExcludeNode {
+    path: PathBuf,
+    /// 起点からこのフォルダーまでに通ったサブフォルダーの名前（起点自身は空）。
+    sub_dirs: Vec<String>,
+    /// 親ノードの添字（起点は `None`）。幅優先で積むので親は必ず自分より前にいる。
+    parent: Option<usize>,
+    /// 除外に当たらず運ぶファイル（reparse point のファイルを含む）。
+    files: Vec<FileItem>,
+    /// 除外に当たらず、降りたサブフォルダー（ノードの添字と実体）。
+    dirs: Vec<(usize, FileItem)>,
+    /// 降りない reparse point のフォルダー（#1516）。汚れたノードでだけ「運ばなかった」と報告する。
+    reparse_dirs: Vec<FileItem>,
+    /// 自分か配下に「フォルダーのままでは運べない」理由がある——除外に当たる子、列挙の失敗。
+    tainted: bool,
+    /// 列挙に失敗した（`unfinished` へ載せ済み）。宛先に器を作らない。
+    failed: bool,
+}
+
+impl ExcludeNode {
+    fn new(path: PathBuf, sub_dirs: Vec<String>, parent: Option<usize>) -> Self {
+        Self {
+            path,
+            sub_dirs,
+            parent,
+            files: Vec::new(),
+            dirs: Vec::new(),
+            reparse_dirs: Vec::new(),
+            tainted: false,
+            failed: false,
+        }
+    }
+}
+
+/// 除外パターン（#1406）付きのフォルダー 1 件を展開する。
+///
+/// **2 パス**で動く。まず配下を全部辿って（除外に当たるフォルダーへは降りない）、フォルダーごとに
+/// 「除外に当たる子を自分か配下に持つか」（汚れ）を決め、次に起点から項目を積む:
+///
+/// - **汚れていないフォルダーはフォルダーのまま 1 項目**にする。ネイティブ転送の速さ・空の
+///   サブフォルダー・フォルダー単位の移動（名前の付け替え）がそのまま生きる。起点が汚れて
+///   いなければ、起点自身が絞り込みなしの 1 項目になる（除外が 1 件も当たらなかった転送は
+///   従来と同じ形）。
+/// - **汚れたフォルダーは中へ降りる**——除外に当たらないファイルを 1 件 1 項目、サブフォルダーは
+///   再び同じ判定。宛先の器は [`DescendExpansion::ensure_dirs`] に積んでおく（中身が全部除外
+///   されたフォルダーも「除外分だけ欠けた複製」として空で現れる）。
+/// - **列挙に失敗したフォルダーは汚れとして扱い**、自分は `unfinished` へ載せて運ばない。
+///   中を読めない以上「除外物を含まない」とは言えず、フォルダーのまま運ぶと除外を素通りしうる。
+/// - 汚れたフォルダーの直下の reparse point のフォルダーは降りずに Skipped で報告する（#1516。
+///   [`expand_masked`] と同じ）。汚れていないフォルダーの中のものは、フォルダーごとの転送が
+///   普段どおり扱う。**reparse point のファイルは運ぶ**——クラウド同期のプレースホルダー
+///   （OneDrive 等）はこの属性を持つ普通のファイルで、落とすと同期フォルダーを運べなくなる。
+///
+/// 移動の後始末（#2029 `opened`）は積まない。降りたフォルダーは除外物か失敗を抱えているので
+/// 空にならない。
+///
+/// 配置（[`DescendedPlacement`]）は項目ごとに実名で組む（[`expand_masked`] と同じ形。Undo 用）。
+fn expand_excluded(
+    item: &TransferSource,
+    entry: FileItem,
+    patterns: &ExcludePatterns,
+    progress: &(dyn Fn(ProgressInfo) + Send + Sync),
+    cancellation_token: &AtomicBool,
+    out: &mut ExcludeOut<'_>,
+) -> Result<(), AppError> {
+    let top_name = entry.name.clone();
+    let base = item.dest_name.clone().unwrap_or_else(|| entry.name.clone());
+
+    // ---- 1 パス目: 走査して汚れを決める（幅優先。`nodes` 自体を待ち行列に使う） ----
+    let mut nodes: Vec<ExcludeNode> = vec![ExcludeNode::new(item.path.clone(), Vec::new(), None)];
+    let mut scanned = 0usize;
+    let mut next = 0usize;
+    while next < nodes.len() {
+        if cancellation_token.load(Ordering::Relaxed) {
+            return Err(AppError::OperationCancelled);
+        }
+        let index = next;
+        next += 1;
+        let dir = nodes[index].path.clone();
+        let children = match list_children(item.fs.as_ref(), &dir, cancellation_token) {
+            Ok(children) => children,
+            // 中断は「運べなかった項目」ではない。
+            Err(e) if matches!(e, AppError::OperationCancelled) => return Err(e),
+            Err(e) => {
+                log::warn!("除外パターンの展開で列挙に失敗したため配下を諦める {dir:?}: {e}");
+                let sub_dirs = &nodes[index].sub_dirs;
+                let name = sub_dirs.last().cloned().unwrap_or_else(|| top_name.clone());
+                out.unfinished.push(UnfinishedItem {
+                    src: dir,
+                    name,
+                    top_src: item.path.clone(),
+                    rel_dir: failed_listing_prefix(&base, sub_dirs),
+                    kind: UnfinishedKind::Failed {
+                        detail: FailureDetail::of(&e),
+                    },
+                });
+                nodes[index].failed = true;
+                nodes[index].tainted = true;
+                continue;
+            }
+        };
+        for child in children {
+            if cancellation_token.load(Ordering::Relaxed) {
+                return Err(AppError::OperationCancelled);
+            }
+            if child.file_type == FileType::ParentDir {
+                continue;
+            }
+            scanned += 1;
+            if scanned.is_multiple_of(PROGRESS_EVERY) {
+                progress(collecting(scanned, &top_name));
+            }
+            if patterns.excludes(&child.name, child.is_dir()) {
+                // 除外に当たる子は黙って飛ばす（利用者が頼んだ結果で、運べなかった項目ではない）。
+                nodes[index].tainted = true;
+                continue;
+            }
+            if child.is_dir() {
+                if child.is_reparse_point() {
+                    nodes[index].reparse_dirs.push(child);
+                    continue;
+                }
+                let mut sub_dirs = nodes[index].sub_dirs.clone();
+                sub_dirs.push(child.name.clone());
+                let child_index = nodes.len();
+                nodes.push(ExcludeNode::new(child.path.clone(), sub_dirs, Some(index)));
+                nodes[index].dirs.push((child_index, child));
+            } else {
+                nodes[index].files.push(child);
+            }
+        }
+    }
+    // 子は親より後ろに積まれているので、後ろから親へ汚れを伝えれば 1 周で決まる。
+    for index in (1..nodes.len()).rev() {
+        if nodes[index].tainted
+            && let Some(parent) = nodes[index].parent
+        {
+            nodes[parent].tainted = true;
+        }
+    }
+
+    // ---- 2 パス目: 項目を積む ----
+    if !nodes[0].tainted {
+        // 1 件も当たらなかった。起点を絞り込みなしのフォルダー 1 項目として運ぶ。
+        out.placements.insert(
+            item.path.clone(),
+            DescendedPlacement {
+                dest_name: item.dest_name.clone(),
+                dest_rel_dir: item.rel_dir.clone(),
+                origin: origin_of(&[], &entry.name, item.dest_name.is_some()),
+                top_src: item.path.clone(),
+            },
+        );
+        let mut whole = item.clone();
+        whole.subtree = None;
+        out.expanded.push(whole);
+        *out.found += 1;
+        return Ok(());
+    }
+
+    let mut stack = vec![0usize];
+    while let Some(index) = stack.pop() {
+        let node = &nodes[index];
+        if node.failed {
+            continue;
+        }
+        let mut rel_dir = item.rel_dir.clone();
+        rel_dir.push(base.clone());
+        rel_dir.extend(node.sub_dirs.iter().cloned());
+        out.ensure_dirs.push(rel_dir.clone());
+
+        // 出所での居場所（`top_name` ＝ FS が返した実名から。理由は `expand_masked` と同じ）。
+        let mut origin_rel = Vec::with_capacity(node.sub_dirs.len() + 1);
+        origin_rel.push(top_name.clone());
+        origin_rel.extend(node.sub_dirs.iter().cloned());
+
+        let whole_dirs = node
+            .dirs
+            .iter()
+            .filter(|(child_index, _)| !nodes[*child_index].tainted)
+            .map(|(_, child)| child);
+        for child in node.files.iter().chain(whole_dirs) {
+            out.placements.insert(
+                child.path.clone(),
+                DescendedPlacement {
+                    dest_name: None,
+                    dest_rel_dir: rel_dir.clone(),
+                    origin: origin_of(&origin_rel, &child.name, false),
+                    top_src: item.path.clone(),
+                },
+            );
+            out.expanded.push(TransferSource {
+                path: child.path.clone(),
+                name: child.name.clone(),
+                fs: item.fs.clone(),
+                rel_dir: rel_dir.clone(),
+                dest_name: None,
+                descend: None,
+                subtree: None,
+            });
+            *out.found += 1;
+        }
+        for child in &node.reparse_dirs {
+            log::warn!(
+                "除外パターンの展開は起点より下の reparse point へ降りない（#1516）: {:?}",
+                child.path
+            );
+            out.unfinished.push(UnfinishedItem {
+                src: child.path.clone(),
+                name: child.name.clone(),
+                top_src: item.path.clone(),
+                rel_dir: folded_prefix(&base, &node.sub_dirs),
+                kind: UnfinishedKind::Skipped,
+            });
+        }
+        for (child_index, _) in node.dirs.iter().rev() {
+            if nodes[*child_index].tainted {
+                stack.push(*child_index);
+            }
+        }
+    }
     Ok(())
 }
 

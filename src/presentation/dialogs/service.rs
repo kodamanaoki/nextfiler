@@ -184,6 +184,22 @@ pub trait DialogService: Send + Sync {
         h_font: windows::Win32::Graphics::Gdi::HFONT,
     ) -> Option<String>;
 
+    /// 除外してコピー / 移動の除外パターンを尋ねる（#1406）。`None` は中断（キャンセル・閉じる）。
+    ///
+    /// エディット部は編集可能な COMBOBOX——`history` を上から並べ、`initial` を初期値にする。
+    /// 戻り値はエディット部の文字列そのもの（trim しない）。解析（[`ExcludePatterns::parse`]）
+    /// と履歴への保存は呼び出し側が行う。
+    ///
+    /// [`ExcludePatterns::parse`]: crate::domain::exclude_patterns::ExcludePatterns::parse
+    fn show_exclude_pattern_dialog(
+        &self,
+        parent: HWND,
+        is_move: bool,
+        initial: &str,
+        history: &[String],
+        h_font: windows::Win32::Graphics::Gdi::HFONT,
+    ) -> Option<String>;
+
     /// 分割ダイアログを表示する（#868）。パートの基底名の入力欄に加えて分割サイズの
     /// **編集可能な**コンボを持つ。
     ///
@@ -535,6 +551,18 @@ impl DialogService for WindowsDialogService {
     ) -> Option<String> {
         crate::presentation::dialogs::archive_password_dialog::ArchivePasswordDialog::new(parent)
             .show(archive_name, prompt, h_font)
+    }
+
+    fn show_exclude_pattern_dialog(
+        &self,
+        parent: HWND,
+        is_move: bool,
+        initial: &str,
+        history: &[String],
+        h_font: windows::Win32::Graphics::Gdi::HFONT,
+    ) -> Option<String> {
+        crate::presentation::dialogs::exclude_pattern_dialog::ExcludePatternDialog::new(parent)
+            .show(is_move, initial, history, h_font)
     }
 
     fn show_split_dialog(

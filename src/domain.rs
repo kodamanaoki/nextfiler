@@ -9,6 +9,7 @@ pub mod connection_registry;
 pub mod credential;
 pub mod drop_target;
 pub mod error;
+pub mod exclude_patterns;
 pub mod fs_boundary_path;
 pub mod fs_resolver;
 

@@ -3,6 +3,7 @@
 //! どちらも Win32 のコントロールもジョブも組まずに測れる純粋関数として切ってある。
 
 use super::*;
+use crate::domain::file_system::SubtreeFilter;
 use crate::infrastructure::local_filesystem::LocalFileSystem;
 
 fn fs() -> Arc<dyn FileSystem> {
@@ -14,7 +15,7 @@ fn top(path: &str) -> TransferSource {
     TransferSource {
         dest_name: None,
         descend: None,
-        mask: None,
+        subtree: None,
         name: path.file_name().unwrap().to_string_lossy().into_owned(),
         path,
         fs: fs(),
@@ -318,15 +319,35 @@ fn the_submitted_relative_dir_is_carried_over() {
 #[test]
 fn retry_keeps_the_mask() {
     let mut src = top(r"C:\src\box");
-    src.mask = Some("*.jpg".to_string());
+    src.subtree = Some(SubtreeFilter::Include("*.jpg".to_string()));
     let item = descendant(r"C:\src\box", &["box"], r"C:\src\box\broken.jpg");
     let out = retry(&[src], &[item]);
     assert_eq!(out.len(), 1);
     assert_eq!(
-        out[0].mask.as_deref(),
+        out[0].include_mask(),
         Some("*.jpg"),
         "器のマスクを再試行の行へ引き継ぐこと"
     );
+}
+
+/// 除外パターン（#1406）付きの器から出た行（列挙に失敗した枝）を再試行しても、除外は残る。
+///
+/// 落ちる条件: 再試行が包含マスクだけを引き継ぎ、除外を落とす（読めなかった枝の再試行で
+/// `node_modules` ごと運ぶ）。
+#[test]
+fn retry_inherits_exclude() {
+    let patterns = crate::domain::exclude_patterns::ExcludePatterns::parse("node_modules/")
+        .unwrap()
+        .unwrap();
+    let mut src = top(r"C:\src\box");
+    src.subtree = Some(SubtreeFilter::Exclude(patterns.clone()));
+    let item = descendant(r"C:\src\box", &["box"], r"C:\src\box\locked");
+    let out = retry(&[src], &[item]);
+    assert_eq!(out.len(), 1);
+    match &out[0].subtree {
+        Some(SubtreeFilter::Exclude(p)) => assert_eq!(p, &patterns),
+        other => panic!("除外を再試行の行へ引き継ぐこと: {other:?}"),
+    }
 }
 
 /// マスク付き最上位フォルダー**自身**の列挙失敗（`rel_dir` 空・`src == top_src`）を再試行
@@ -338,7 +359,7 @@ fn retry_keeps_the_mask() {
 #[test]
 fn retrying_a_masked_top_folder_does_not_double_its_name() {
     let mut src = top(r"C:\src\A");
-    src.mask = Some("*.jpg".to_string());
+    src.subtree = Some(SubtreeFilter::Include("*.jpg".to_string()));
     let item = UnfinishedItem {
         src: PathBuf::from(r"C:\src\A"),
         name: "A".to_string(),
@@ -355,7 +376,7 @@ fn retrying_a_masked_top_folder_does_not_double_its_name() {
         out[0].rel_dir
     );
     assert_eq!(
-        out[0].mask.as_deref(),
+        out[0].include_mask(),
         Some("*.jpg"),
         "器のマスクを引き継ぐこと"
     );

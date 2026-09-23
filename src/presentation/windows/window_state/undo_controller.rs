@@ -397,7 +397,7 @@ impl PendingTransfer {
             placements: ItemPlacements::of_sources(sources),
             descended: sources
                 .iter()
-                .any(|s| s.descend.is_some() || s.mask.is_some()),
+                .any(|s| s.descend.is_some() || s.subtree.is_some()),
         }
     }
 }
@@ -2128,7 +2128,7 @@ impl UndoController {
                             rel_dir: Vec::new(),
                             dest_name: Some(link_name),
                             descend: None,
-                            mask: None,
+                            subtree: None,
                         }
                     })
                     .collect();
@@ -2692,7 +2692,7 @@ mod tests {
             rel_dir: Vec::new(),
             dest_name: None,
             descend: None,
-            mask: None,
+            subtree: None,
         };
 
         let single = PendingDelete::from_sources(&[
@@ -3512,7 +3512,7 @@ mod tests {
                 rel_dir: Vec::new(),
                 dest_name: None,
                 descend: None,
-                mask: None,
+                subtree: None,
             }
             .with_rel_dir(
                 crate::domain::file_system::RelativeLocation::from_joined("src\\a", '\\').as_ref(),
@@ -3524,7 +3524,7 @@ mod tests {
                 rel_dir: Vec::new(),
                 dest_name: None,
                 descend: None,
-                mask: None,
+                subtree: None,
             },
         ];
         let pt = PendingTransfer::from_sources(
@@ -3798,7 +3798,9 @@ mod tests {
             &fs,
         )
         .remove(0)
-        .with_mask(Some("*.jpg".to_string()));
+        .with_subtree(Some(crate::domain::file_system::SubtreeFilter::Include(
+            "*.jpg".to_string(),
+        )));
 
         let masked = PendingTransfer::from_sources(
             true,

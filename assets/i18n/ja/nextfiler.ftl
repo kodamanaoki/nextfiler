@@ -25,6 +25,7 @@ toast-pinned-removed-count = { $count } 件のピン留めを解除しました
 toast-no-registered-folders = 登録フォルダーがありません
 toast-readonly-location = この場所は読み取り専用です
 toast-transfer-masked-into-self = マスクを適用したフォルダーは、そのフォルダー自身やその中へは転送できません
+toast-transfer-excluded-into-self = 除外パターンを付けたフォルダーは、そのフォルダー自身やその中へは転送できません
 toast-rename-pinned = ピン留めは改名できません
 toast-rename-scattered = 別の接続先の項目は一緒に改名できません
 toast-move-into-new-folder-failed = 選択項目を移動できませんでした
@@ -327,6 +328,9 @@ error-filtered-transfer-no-match = 選択した項目に、保存したフィル
 error-filtered-transfer-unreadable-token = この保存したフィルターには値を読めない条件があります: { $tokens }。設定の「保存したフィルター」で直してから実行してください
 error-filtered-transfer-no-condition = この保存したフィルターには、対象を絞る条件がありません
 error-filtered-transfer-unsupported-token = この保存したフィルターの { $tokens } は条件付きの操作には使えません。条件から外してから実行してください
+# 除外してコピー / 移動（#1406）。
+error-exclude-pattern-path = パスの区切りを含むパターンは使えません（名前だけを指定してください）: { $pattern }
+error-excluded-transfer-all-excluded = 選んだ項目はすべて除外パターンに一致したため、何も転送しません
 # 条件付き削除（#2240）。ごみ箱の一覧やピン留めの一覧は書き込み可能な実体の場所ではない。
 error-filtered-delete-unsupported-location = ごみ箱やピン留めの一覧では条件付き削除を使えません
 # フォルダーの中身を引き上げ（#1439）はフォルダーだけを対象にする。
@@ -368,6 +372,8 @@ cmd-edit-copy-as = 別名でコピー
 cmd-edit-move-as = 別名で移動
 cmd-edit-copy-filtered = 条件付きコピー
 cmd-edit-move-filtered = 条件付き移動
+cmd-edit-copy-excluding = 除外してコピー
+cmd-edit-move-excluding = 除外して移動
 cmd-edit-delete-filtered = 条件付き削除（保存したフィルター）
 cmd-edit-lift-contents = フォルダーの中身を引き上げ
 cmd-clipboard-copy = クリップボードにコピー
@@ -829,6 +835,13 @@ archive-password-prompt = 「{$name}」はパスワードで保護されてい�
 archive-password-retry-prompt = パスワードが違います。「{$name}」のパスワードを入力し直してください。
 archive-password-entry-prompt = 「{$name}」のパスワードを入力してください。
 archive-password-label = パスワード
+
+# 除外してコピー / 移動の入力ダイアログ（#1406）
+dialog-exclude-title-copy = 除外してコピー
+dialog-exclude-title-move = 除外して移動
+dialog-exclude-label = 除外するパターン
+dialog-exclude-hint = ; で区切って複数指定。名前にワイルドカードで一致し、末尾に / を付けるとフォルダーだけに一致します（例: *.tmp;node_modules/）。
+
 op-split-title = ファイルの分割
 op-split-size-label = 分割サイズ
 # プリセットの分割サイズに括弧付きで添える注記（例: 「1440 KB (フロッピー)」）。

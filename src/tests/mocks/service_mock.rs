@@ -813,6 +813,19 @@ impl DialogService for MockDialogService {
         answer
     }
 
+    fn show_exclude_pattern_dialog(
+        &self,
+        _parent: HWND,
+        _is_move: bool,
+        _initial: &str,
+        _history: &[String],
+        _h_font: windows::Win32::Graphics::Gdi::HFONT,
+    ) -> Option<String> {
+        // 閉じた後の処理は `finish_transfer_excluding` を直接呼んで検査する（ダイアログは
+        // 投函先の 3 区間でしか開かれず、テストからは通らない）。
+        None
+    }
+
     fn show_split_dialog(
         &self,
         _parent: HWND,

@@ -1509,6 +1509,9 @@ pub struct HistoryConfig {
     pub history: Vec<String>,
     pub current_index: usize,
     pub input_history: Vec<String>,
+    /// 除外してコピー / 移動（#1406）の入力履歴。先頭が最新、最大 20 件
+    /// （`FileOperationController::push_exclude_history`）。
+    pub exclude_patterns: Vec<String>,
 }
 
 /// 配色とフォントの設定（`[theme]` セクション）。
@@ -4109,6 +4112,7 @@ alternating_row_light = "#F0F0F0"
             history: vec!["C:\\test1".to_string(), "C:\\test2".to_string()],
             current_index: 1,
             input_history: vec!["C:\\input".to_string()],
+            exclude_patterns: Vec::new(),
         };
         config.history = Some(history_config);
         config.registered_folders = Some(vec![RegisteredFolder::new("D:\\data".to_string())]);
