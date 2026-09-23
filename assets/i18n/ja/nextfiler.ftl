@@ -94,6 +94,8 @@ filter-preset-this-month = 今月更新されたもの
 filter-preset-min-1mb = 1 MB 以上
 filter-preset-min-10mb = 10 MB 以上
 filter-preset-min-100mb = 100 MB 以上
+# 保存したフィルター（#1451）
+saved-filter-menu-empty = 保存したフィルターはありません（設定の「保存したフィルター」で登録）
 toast-preview-encoding-unavailable = 文字コードを指定できるのはテキストを表示しているときだけです
 toast-preview-load-full-unavailable = 続きを読み込めるのは、プレビューにテキストを途中まで表示しているときだけです
 toast-preview-load-full-limit = このファイルは大きすぎるため、これ以上はプレビューに表示できません
@@ -517,6 +519,7 @@ cmd-mark-invert = マークを反転
 cmd-compare-mark = フォルダー比較でマーク
 cmd-folder-sync = フォルダーの同期
 cmd-find-empty-folders = 空フォルダーを検索
+cmd-search-saved-filter = 保存したフィルターで検索
 cmd-folder-size = フォルダーサイズを計算（配下を合計）
 cmd-file-type-summary = ファイルタイプサマリー（拡張子別の件数・サイズ）
 cmd-file-verify = ファイルの検証（ハッシュ計算・照合・デジタル署名）

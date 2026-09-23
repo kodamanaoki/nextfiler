@@ -1453,6 +1453,23 @@ pub const COMMANDS: &[Command] = &[
         enabled: always,
         checked: None,
     },
+    // 保存したフィルターで検索する（#1451）。ポップアップから選んだ条件でその場から
+    // `search://` へ移動する。メニューには載せず（`menu_key: None`）、コマンドパレットと
+    // `[keybindings]` から呼ぶ——`find-empty-folders` と同じく既定キーは割り当てない。
+    Command {
+        id: menu::IDM_SEARCH_SAVED_FILTER,
+        name: "search-saved-filter",
+        name_key: "cmd-search-saved-filter",
+        menu_key: None,
+        glyph: None,
+        accel_key: None,
+        aliases: &["saved-search", "find-preset"],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::FileOps,
+        enabled: always,
+        checked: None,
+    },
     // ファイル検証（#643）。選択ファイルが対象なので `needs_target`。FS の別（ローカル /
     // アーカイブ内 / クラウド / 接続型）では絞らない——`open_read` はどれも実装しており、
     // 読めない FS はディレクトリしか持たないので実行時に「対象のファイルが無い」で落ちる。

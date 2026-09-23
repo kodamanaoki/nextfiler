@@ -28,16 +28,31 @@
 //! ON にするのはフォルダー単位の設定（`ViewProperties.show_hidden`）を書き換える副作用で、
 //! 絞り込みの操作が持つには重い。`attr:hidden` 自体は打てる（表示を ON にしていれば効く）。
 //!
+//! # 保存したフィルター（#1451）は同じポップアップの下段
+//!
+//! 固定表の下に、`[[saved_filters]]` に登録した利用者定義の条件を「名前 — 条件」の見出しで
+//! 続けて並べる（[`mark_preset_menu`] のラベル流儀に揃えてある）。帯（[`menu::FILTER_PRESET_CMD_FIRST`]）
+//! は固定表・保存段を通しで振り、選択の解決は [`PresetChoice`] が担う。呼び出しは
+//! [`OmnibarController::replace_filter_query`] で、[`OmnibarController::append_filter_token`]
+//! と違って**入力欄を置き換える**——保存したフィルターの名前は条件全体を指すので、残っている
+//! 照合語へ単純に足すと名前と中身が食い違う。
+//!
 //! # 借用の区間割り（#1725）
 //!
 //! 開くのはコマンドの投函先（[`AppMessage::ShowPopupMenu`]）で、[`popup_host::with_state`] が
-//! メニューのモーダルループを跨いで借用を「開く前 / メニュー中 / 閉じた後」に割る。候補は
-//! 固定表なので値で運ぶものは無く、選ばれた id は [`FilterPreset::from_cmd`] で表へ引き直す。
+//! メニューのモーダルループを跨いで借用を「開く前 / メニュー中 / 閉じた後」に割る。固定表は
+//! 値で運ぶものが無いが、保存したフィルターは件数・中身が設定次第なので
+//! [`OmnibarController::resolve_saved_filters`] で読んだ結果を値で運ぶ（`PopupRequest::with_data`）。
 //!
 //! [`AppMessage::ShowPopupMenu`]: crate::presentation::windows::main_window::app_message::AppMessage::ShowPopupMenu
+//! [`OmnibarController::replace_filter_query`]: super::OmnibarController::replace_filter_query
+//! [`OmnibarController::append_filter_token`]: super::OmnibarController::append_filter_token
+//! [`OmnibarController::resolve_saved_filters`]: super::OmnibarController::resolve_saved_filters
+//! [`mark_preset_menu`]: super::mark_preset_menu
 
 use super::WindowState;
 use super::popup_host::{self, PopupRequest};
+use crate::domain::config::SavedFilterConfig;
 use crate::presentation::components::menu;
 use crate::presentation::components::menu_builder::{MenuBuilder, MenuIconStyle, numbered_label};
 use crate::presentation::components::popup_menu::MenuPopupStyle;
@@ -139,7 +154,36 @@ impl FilterPreset {
     }
 }
 
-/// プリセットのポップアップを開き、選ばれたトークンを絞り込みの入力欄へ足す（#1356）。
+/// 選ばれたコマンド id の解決結果。固定表（[`FilterPreset`]）か、保存したフィルターの段
+/// （`saved` 配列の index）かを区別する。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PresetChoice {
+    /// 組み込みの固定プリセット。
+    Builtin(FilterPreset),
+    /// 保存したフィルター段の index（`resolve_choice` を呼んだときの一覧の中でだけ意味を持つ）。
+    Saved(usize),
+}
+
+/// 帯の総容量（固定表 + 保存段）。
+const CMD_CAPACITY: usize = menu::FILTER_PRESET_CMD_LAST - menu::FILTER_PRESET_CMD_FIRST + 1;
+
+/// 保存したフィルター段に載せられる最大件数（固定表の分を引いた残り）。
+const SAVED_SLOT_CAPACITY: usize = CMD_CAPACITY - FilterPreset::ALL.len();
+
+/// 選ばれたコマンド id を [`PresetChoice`] へ解決する。`saved_len` は開いた時点で読んだ
+/// 保存したフィルターの件数——帯に収まらない index（`saved_len` 以上）は `None`。
+/// 帯の外（0 = 未選択・他のコマンド）も `None`。
+fn resolve_choice(cmd: usize, saved_len: usize) -> Option<PresetChoice> {
+    let index = menu::filter_preset_cmd_index(cmd)?;
+    if let Some(preset) = FilterPreset::ALL.get(index) {
+        return Some(PresetChoice::Builtin(*preset));
+    }
+    let saved_index = index - FilterPreset::ALL.len();
+    let shown = saved_len.min(SAVED_SLOT_CAPACITY);
+    (saved_index < shown).then_some(PresetChoice::Saved(saved_index))
+}
+
+/// プリセットのポップアップを開き、選ばれたトークンを絞り込みの入力欄へ足す（#1356 / #1451）。
 ///
 /// # Safety
 ///
@@ -151,16 +195,29 @@ pub unsafe fn open(window: HWND) {
             window,
             move |state| {
                 let anchor = popup_host::active_list_anchor(state, window);
-                let Some(builder) = build_menu(state) else {
+                let saved = super::OmnibarController::resolve_saved_filters(state);
+                let Some(builder) = build_menu(state, &saved) else {
                     log::warn!("即時フィルターのプリセットのポップアップを作れなかった");
                     return None;
                 };
-                Some(PopupRequest::new(builder, window, anchor))
+                Some(PopupRequest::new(builder, window, anchor).with_data(saved))
             },
-            |state, cmd, ()| {
-                if let Some(preset) = FilterPreset::from_cmd(cmd) {
-                    let token = preset.token(chrono::Local::now().date_naive());
-                    super::OmnibarController::append_filter_token(state, window, &token);
+            |state, cmd, saved: Vec<SavedFilterConfig>| {
+                match resolve_choice(cmd, saved.len()) {
+                    Some(PresetChoice::Builtin(preset)) => {
+                        let token = preset.token(chrono::Local::now().date_naive());
+                        super::OmnibarController::append_filter_token(state, window, &token);
+                    }
+                    Some(PresetChoice::Saved(index)) => {
+                        if let Some(preset) = saved.get(index) {
+                            super::OmnibarController::replace_filter_query(
+                                state,
+                                window,
+                                preset.query(),
+                            );
+                        }
+                    }
+                    None => {}
                 }
                 // `activate` の `SetFocus` が同期で `CBN_SETFOCUS` を返す再入は `/` キーの
                 // 経路と同じで、そのハンドラーはモードを読むだけ。絞り込みの適用自体は
@@ -171,8 +228,9 @@ pub unsafe fn open(window: HWND) {
     }
 }
 
-/// 候補をポップアップへ積む。
-fn build_menu(state: &WindowState) -> Option<MenuBuilder> {
+/// 候補をポップアップへ積む。固定表の後に、1 件以上あれば区切りを入れて保存したフィルターを
+/// 続ける。
+fn build_menu(state: &WindowState, saved: &[SavedFilterConfig]) -> Option<MenuBuilder> {
     let theme = &state.ui.theme_state.theme;
     let mut builder = MenuBuilder::new_popup()
         .ok()?
@@ -186,7 +244,39 @@ fn build_menu(state: &WindowState) -> Option<MenuBuilder> {
         let label = numbered_label(index, &crate::infrastructure::i18n::tr(preset.label_key()));
         builder = builder.add_item(preset.cmd_id(), &label);
     }
+
+    let (items, dropped) = saved_menu_items(saved);
+    if !items.is_empty() || dropped > 0 {
+        builder = builder.add_separator();
+    }
+    for (id, label) in &items {
+        builder = builder.add_item(*id, label);
+    }
+    if dropped > 0 {
+        builder = builder
+            .add_separator()
+            // 無効項目の id は「何も選ばれなかった」と同じ 0 にする（`mark_preset_menu` と同型）。
+            .add_disabled_item(0, &crate::fl!("mark-preset-truncated", count = dropped));
+    }
     Some(builder)
+}
+
+/// 保存したフィルターから (コマンド id, ラベル) の並びと、**帯に載りきらず落とした件数**を作る。
+/// 番号付けは固定表から通しで続ける（`FilterPreset::ALL.len()` から始まる）。
+fn saved_menu_items(saved: &[SavedFilterConfig]) -> (Vec<(usize, String)>, usize) {
+    let shown = saved.len().min(SAVED_SLOT_CAPACITY);
+    let items = saved[..shown]
+        .iter()
+        .enumerate()
+        .map(|(i, preset)| {
+            let index = FilterPreset::ALL.len() + i;
+            (
+                menu::FILTER_PRESET_CMD_FIRST + index,
+                numbered_label(index, &super::saved_filter_menu::display_label(preset)),
+            )
+        })
+        .collect();
+    (items, saved.len() - shown)
 }
 
 #[cfg(test)]
@@ -322,5 +412,61 @@ mod tests {
             FilterPreset::ALL.len()
                 <= menu::FILTER_PRESET_CMD_LAST - menu::FILTER_PRESET_CMD_FIRST + 1
         );
+    }
+
+    fn saved(name: &str, query: &str) -> SavedFilterConfig {
+        SavedFilterConfig {
+            name: Some(name.to_string()),
+            query: Some(query.to_string()),
+        }
+    }
+
+    /// 固定表の index は `Builtin`、それ以降は `Saved(i)` に解決する。`saved_len` を超える
+    /// index・帯の外は `None`（落ちる＝固定表と保存段の境界ずれ）。
+    #[test]
+    fn resolve_choice_splits_builtin_and_saved() {
+        assert_eq!(
+            resolve_choice(FilterPreset::Today.cmd_id(), 2),
+            Some(PresetChoice::Builtin(FilterPreset::Today))
+        );
+        assert_eq!(
+            resolve_choice(FilterPreset::AtLeast100Mb.cmd_id(), 2),
+            Some(PresetChoice::Builtin(FilterPreset::AtLeast100Mb))
+        );
+        let saved_first = menu::FILTER_PRESET_CMD_FIRST + FilterPreset::ALL.len();
+        assert_eq!(resolve_choice(saved_first, 2), Some(PresetChoice::Saved(0)));
+        assert_eq!(
+            resolve_choice(saved_first + 1, 2),
+            Some(PresetChoice::Saved(1))
+        );
+        // saved_len を超える index は帯の中でも None。
+        assert_eq!(resolve_choice(saved_first + 2, 2), None);
+        // 帯の外・未選択。
+        assert_eq!(resolve_choice(0, 2), None);
+        assert_eq!(resolve_choice(menu::MARK_PRESET_CMD_FIRST, 2), None);
+        assert_eq!(resolve_choice(menu::FILTER_PRESET_CMD_LAST + 1, 2), None);
+    }
+
+    /// 保存したフィルターは固定表から通し番号で続き、帯の容量を超えた分は落とす。
+    #[test]
+    fn saved_menu_items_continue_numbering_and_drop_overflow() {
+        let (items, dropped) = saved_menu_items(&[saved("大きい画像", "*.jpg size:>=1MB")]);
+        assert_eq!(dropped, 0);
+        let expected_index = FilterPreset::ALL.len();
+        assert_eq!(
+            items,
+            vec![(
+                menu::FILTER_PRESET_CMD_FIRST + expected_index,
+                format!("&{} 大きい画像 — *.jpg size:>=1MB", expected_index + 1)
+            )]
+        );
+
+        let many: Vec<SavedFilterConfig> = (0..SAVED_SLOT_CAPACITY + 3)
+            .map(|i| saved(&format!("p{i}"), "*"))
+            .collect();
+        let (items, dropped) = saved_menu_items(&many);
+        assert_eq!(items.len(), SAVED_SLOT_CAPACITY);
+        assert_eq!(dropped, 3);
+        assert_eq!(items.last().expect("末尾").0, menu::FILTER_PRESET_CMD_LAST);
     }
 }
