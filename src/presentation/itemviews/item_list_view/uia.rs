@@ -69,13 +69,14 @@ use windows::Win32::System::Variant::{VARIANT, VT_BOOL, VT_BSTR, VT_I4, VT_UNKNO
 use windows::Win32::UI::Accessibility::{
     IRawElementProviderFragment, IRawElementProviderFragmentRoot, IRawElementProviderSimple,
     ProviderOptions, ProviderOptions_ServerSideProvider, ProviderOptions_UseComThreading,
-    StructureChangeType_ChildrenInvalidated, UIA_AutomationFocusChangedEventId,
-    UIA_ControlTypePropertyId, UIA_E_ELEMENTNOTAVAILABLE, UIA_HasKeyboardFocusPropertyId,
-    UIA_IsContentElementPropertyId, UIA_IsControlElementPropertyId, UIA_IsEnabledPropertyId,
-    UIA_IsKeyboardFocusablePropertyId, UIA_IsOffscreenPropertyId, UIA_PROPERTY_ID,
-    UIA_Selection_InvalidatedEventId, UIA_SelectionItem_ElementSelectedEventId,
-    UiaClientsAreListening, UiaDisconnectProvider, UiaHostProviderFromHwnd,
-    UiaRaiseAutomationEvent, UiaRaiseStructureChangedEvent, UiaRect, UiaReturnRawElementProvider,
+    StructureChangeType_ChildrenInvalidated, ToggleState_Off, ToggleState_On,
+    UIA_AutomationFocusChangedEventId, UIA_ControlTypePropertyId, UIA_E_ELEMENTNOTAVAILABLE,
+    UIA_HasKeyboardFocusPropertyId, UIA_IsContentElementPropertyId, UIA_IsControlElementPropertyId,
+    UIA_IsEnabledPropertyId, UIA_IsKeyboardFocusablePropertyId, UIA_IsOffscreenPropertyId,
+    UIA_PROPERTY_ID, UIA_Selection_InvalidatedEventId, UIA_SelectionItem_ElementSelectedEventId,
+    UIA_ToggleToggleStatePropertyId, UiaClientsAreListening, UiaDisconnectProvider,
+    UiaHostProviderFromHwnd, UiaRaiseAutomationEvent, UiaRaiseAutomationPropertyChangedEvent,
+    UiaRaiseStructureChangedEvent, UiaRect, UiaReturnRawElementProvider,
 };
 use windows::Win32::UI::WindowsAndMessaging::IsWindowVisible;
 use windows::core::{BSTR, Interface};
@@ -474,7 +475,7 @@ fn cached_root(hwnd: HWND) -> Option<IRawElementProviderSimple> {
 ///
 /// 誰も聞いていないときはプロバイダーを作らずに帰る。行が数万件あるビューでは、毎メッセージごとに
 /// COM オブジェクトを作る費用が無視できない。
-pub(super) fn notify_changes(hwnd: HWND, events: accessible::PendingEvents) {
+pub(super) fn notify_changes(hwnd: HWND, events: &accessible::PendingEvents) {
     if !events.any() || !unsafe { UiaClientsAreListening() }.as_bool() {
         return;
     }
@@ -498,22 +499,106 @@ pub(super) fn notify_changes(hwnd: HWND, events: accessible::PendingEvents) {
             // 「選択が無効になった」を送るのが UIA の規約どおりの表明。
             let _ = UiaRaiseAutomationEvent(&root, UIA_Selection_InvalidatedEventId);
         }
-        let Some(target) = events.focus else {
-            return;
-        };
-        let element = match target {
-            accessible::Target::Container => Element::Root,
-            accessible::Target::Item(index) => Element::Row(index),
-            accessible::Target::Header(g) => Element::GroupHeader(g),
-        };
-        let Ok(provider) = simple_for(hwnd, element) else {
-            return;
-        };
+    }
+    notify_check_changes(hwnd, &events.checks);
+    let Some(target) = events.focus else {
+        return;
+    };
+    let element = match target {
+        accessible::Target::Container => Element::Root,
+        accessible::Target::Item(index) => Element::Row(index),
+        accessible::Target::Header(g) => Element::GroupHeader(g),
+    };
+    let Ok(provider) = simple_for(hwnd, element) else {
+        return;
+    };
+    unsafe {
         let _ = UiaRaiseAutomationEvent(&provider, UIA_AutomationFocusChangedEventId);
         // フォーカス行は Explorer と同じく選択の起点でもある。MSAA 側が
         // `EVENT_OBJECT_SELECTION` を添えるのと同じ意図で、行なら選択イベントも送る。
         if matches!(element, Element::Row(_)) {
             let _ = UiaRaiseAutomationEvent(&provider, UIA_SelectionItem_ElementSelectedEventId);
+        }
+    }
+}
+
+/// `ToggleState` を `VT_I4` の `VARIANT` へ。
+fn toggle_state_variant(checked: bool) -> VARIANT {
+    variant_i4(if checked {
+        ToggleState_On.0
+    } else {
+        ToggleState_Off.0
+    })
+}
+
+/// チェック（操作対象）集合の変化を `Toggle` パターンの `UIA_ToggleToggleStatePropertyId` として
+/// 送る（#2237）。
+///
+/// 状態の読み出し（`ViewState` の借用）は先にまとめて終え、`UiaRaiseAutomationPropertyChangedEvent`
+/// はその外で呼ぶ（[`uia`](self) モジュール冒頭「寿命と再入」と同じ理由）。**Toggle パターンを
+/// 名乗らない行には送らない**——ツリー（チェックを持たない）と保護行（`..`。
+/// `controller::is_protected`、[`row`](super::row) の `GetPatternProvider` と同じ判定）。
+///
+/// [`accessible::CheckEvents::Rows`] の各 index は `take_check_changes` を採った時点では存在した
+/// 行でも、この関数を呼ぶまでの間にグループが折りたたまれて表示順から消えていることがある
+/// （`accessible::child_id_of` が `None` を返す＝MSAA 側の `notify_changes` が `check_children` を
+/// 絞るのと同じ判定）。揃えておかないと、UIA 側だけが存在しない行へプロバイダーを作ろうとして
+/// 空振りする。
+fn notify_check_changes(hwnd: HWND, checks: &accessible::CheckEvents) {
+    struct Change {
+        index: usize,
+        old: VARIANT,
+        new: VARIANT,
+    }
+    let changes: Vec<Change> = {
+        let Ok(state) = (unsafe { live_state(hwnd) }) else {
+            return;
+        };
+        if state.mode == ViewMode::Tree {
+            return;
+        }
+        let Some(model) = state.model.as_deref() else {
+            return;
+        };
+        let groups = state.layouter.group_layout();
+        let rows: Vec<(usize, bool)> = match checks {
+            accessible::CheckEvents::None => Vec::new(),
+            // `SelectionManager::take_check_changes` は「区間の開始時点から現在値まで実際に
+            // 反転した行」だけを `Items` として返す（差し引き済み）。よって `Rows` に載る行は
+            // 必ず反転しており、旧値は新値の反転で確実に正しい。
+            accessible::CheckEvents::Rows(rows) => rows.iter().map(|&i| (i, false)).collect(),
+            // `FocusRow` は縮退通知（何が変わったか特定できない）なので旧値は「不明」。
+            accessible::CheckEvents::FocusRow(index) => vec![(*index, true)],
+        };
+        rows.into_iter()
+            .filter(|&(index, _)| {
+                index < model.count()
+                    && accessible::child_id_of(accessible::Target::Item(index), groups).is_some()
+                    && !crate::presentation::itemviews::controller::is_protected(model, index)
+            })
+            .map(|(index, unknown_old)| {
+                let checked = state.selection.is_checked(index);
+                let new = toggle_state_variant(checked);
+                let old = if unknown_old {
+                    variant_empty()
+                } else {
+                    toggle_state_variant(!checked)
+                };
+                Change { index, old, new }
+            })
+            .collect()
+    };
+    for change in changes {
+        let Ok(provider) = simple_for(hwnd, Element::Row(change.index)) else {
+            continue;
+        };
+        unsafe {
+            let _ = UiaRaiseAutomationPropertyChangedEvent(
+                &provider,
+                UIA_ToggleToggleStatePropertyId,
+                &change.old,
+                &change.new,
+            );
         }
     }
 }

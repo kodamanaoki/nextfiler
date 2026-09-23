@@ -222,6 +222,7 @@ child id にするとウィンドウ幅を変えただけで支援技術のキ�
 | 並び（差し替え・並べ替え・フィルター・ツリー構造／バーの項目列） | `EVENT_OBJECT_REORDER` | `StructureChanged(ChildrenInvalidated)` |
 | 列構成（可視カラムの切替・「場所」列の増減・表示モード切替） | —（MSAA は列を公開しない） | `StructureChanged(ChildrenInvalidated)` |
 | 選択集合（行） | `EVENT_OBJECT_SELECTIONWITHIN` | `Selection_Invalidated` |
+| チェック（一覧の行の操作対象, #2237） | 変わった行ごとに `EVENT_OBJECT_STATECHANGE` | 変わった行ごとに `ToggleState` のプロパティ変化 |
 | 選択（タブ・ドライブ） | `EVENT_OBJECT_SELECTION` | —（バーは MSAA のみ） |
 | 項目の可否（コマンドバーのボタン、パンくずのシェブロン） | `EVENT_OBJECT_STATECHANGE` | 同上 |
 | フォーカス行／項目、またはコントロールがフォーカスを得た | `EVENT_OBJECT_FOCUS`（行はさらに `EVENT_OBJECT_SELECTION`） | `AutomationFocusChanged`（行はさらに `SelectionItem_ElementSelected`） |
@@ -242,6 +243,27 @@ UIA 側は `UiaClientsAreListening()` が偽なら何も作らずに帰る。行
 スクリーンリーダーには古い「押せる／押せない」が残る。どの項目が変わったかまでは持たず、変化時に
 全項目へ送る——特定するには版数をビットマスクにして「項目は 64 個まで」という前提を作ることに
 なり、バーの項目数（高々 20 個程度）に対して割に合わない。
+
+一覧のチェックは選択と別の集合なので、`SELECTIONWITHIN` では伝わらない。**行の状態**
+（`STATE_SYSTEM_CHECKED` / `ToggleState`）が変わったので、行を指して送る（#2237）。判定は
+変わった行を**常時記録するログ**（`SelectionManager::take_check_changes`、上限は #1695 と同じ
+64 件）を使う（`accessible::check_events`）。
+
+ログは「触れた行」ではなく「**実際に反転した行**」だけを返す。行ごとに**最初に触れた時点の値**
+を控えておき、取り出し時に現在値と差し引く——毎マウス移動で `clear_checks` → `set_checked` を
+やり直すラバーバンドや、`clear_checks` → `extend_checks_over_range` で張り直す Shift 範囲選択の
+ように、同じメッセージ内で何度も触れた末に最終的な値が変わっていない行を、誤って通知しない
+ための設計（版数による縮退には頼らない。記録漏れが構造的に起きないことを、総当たりの操作列と
+突き合わせるテスト `check_changes_are_exact_under_random_ops` で縛っている）。
+
+- 並びも変わったときは送らない（`REORDER` / `ChildrenInvalidated` で木ごと引き直させる）。
+- ログに行が載っていれば、`..` のような保護行を除いてその行ごとに送る。UIA の旧値は新値の反転
+  （ログに載る行は必ず反転している）。
+- 上限を超えた（全チェック・パターンマーク・丸ごとの置き換え）ときだけ、**フォーカス行 1 行**
+  （保護行なら送らない）へ縮退する。UIA の旧値は `VT_EMPTY`（不明）。数万件を全チェックしても
+  行ごとのイベントを大量に送らずに済む。
+- UIA は Toggle パターンを名乗らない行（ツリー・`..`）へは送らない。グループ表示で折りたたまれて
+  表示順から消えた行（`accessible::child_id_of` が `None`）も、MSAA 側の絞り込みと揃えて飛ばす。
 
 **変化させた側に通知を覚えさせない**のが要点。経路が増えるたびに送出漏れが生まれるのを構造的に
 防ぐ。ビューの外から状態を変える経路（`set_model` 等）も再描画のため `invalidate()` を通るので、

@@ -33,8 +33,8 @@
 //!
 //! # イベント通知
 //!
-//! フォーカス行・選択集合・**並び**の変化は [`pending_events`] が **毎メッセージ後に導出して
-//! 前回と比べる**方式で採る（`ILVN_COMMAND_TARGET_CHANGED` と同型）。変化させた側が通知を
+//! フォーカス行・選択集合・チェック（#2237）・**並び**の変化は [`pending_events`] が
+//! **毎メッセージ後に導出して前回と比べる**方式で採る（`ILVN_COMMAND_TARGET_CHANGED` と同型）。変化させた側が通知を
 //! 覚える方式だと経路が増えるたびに漏れるが、この方式なら送出側に状態を持たせずに済む。
 //! 差分（[`PendingEvents`]）は MSAA（[`notify_changes`]）と UIA
 //! （[`uia::notify_changes`](super::uia::notify_changes)）の両方へ配る——「何が変わったか」の
@@ -68,10 +68,10 @@ use windows::Win32::UI::Controls::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CHILDID_SELF, EVENT_OBJECT_FOCUS, EVENT_OBJECT_REORDER, EVENT_OBJECT_SELECTION,
-    EVENT_OBJECT_SELECTIONWITHIN, IsWindowVisible, OBJID_CLIENT, STATE_SYSTEM_CHECKED,
-    STATE_SYSTEM_COLLAPSED, STATE_SYSTEM_EXPANDED, STATE_SYSTEM_EXTSELECTABLE,
-    STATE_SYSTEM_FOCUSED, STATE_SYSTEM_MULTISELECTABLE, STATE_SYSTEM_READONLY,
-    STATE_SYSTEM_SELECTABLE, STATE_SYSTEM_SELECTED,
+    EVENT_OBJECT_SELECTIONWITHIN, EVENT_OBJECT_STATECHANGE, IsWindowVisible, OBJID_CLIENT,
+    STATE_SYSTEM_CHECKED, STATE_SYSTEM_COLLAPSED, STATE_SYSTEM_EXPANDED,
+    STATE_SYSTEM_EXTSELECTABLE, STATE_SYSTEM_FOCUSED, STATE_SYSTEM_MULTISELECTABLE,
+    STATE_SYSTEM_READONLY, STATE_SYSTEM_SELECTABLE, STATE_SYSTEM_SELECTED,
 };
 use windows::core::{BSTR, GUID, HRESULT, Interface, PCWSTR, implement};
 
@@ -342,12 +342,69 @@ pub(super) struct Snapshot {
     pub view_focused: bool,
 }
 
+/// チェック（操作対象）集合の変化を、支援技術へ送るべき単位に絞ったもの（#2237）。
+///
+/// [`SelectionManager::take_check_changes`](crate::presentation::itemviews::selection_manager::SelectionManager::take_check_changes)
+/// の記録は「区間の開始時点から実際に反転した行」の常時ログ（差し引き済み。上限は #1695 と
+/// 同じ）だが、そのまま行ごとのイベントに翻訳すると、数万件の全チェック操作で大量の
+/// `NotifyWinEvent` / `UiaRaiseAutomationPropertyChangedEvent` を送ることになる。ここでは
+/// 「行ごとに送れる」場合と「送れないので縮退する」場合を分ける——**上限超過は無音にしない**
+/// （フォーカス行だけでも送る）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) enum CheckEvents {
+    /// 送るべきものはない。
+    #[default]
+    None,
+    /// これらの表示順 index の行が変わった（記録が確かな反転、`protected` な行は除く）。
+    Rows(Vec<usize>),
+    /// どの行が変わったか特定できない（上限超過）。フォーカス行だけを縮退通知する。
+    /// フォーカスが行を指していない・`protected` なら何も送れない（[`CheckEvents::None`]）。
+    FocusRow(usize),
+}
+
+/// [`CheckEvents`] を求める純粋関数。
+///
+/// - `reorder` が真なら木ごと引き直させるので行ごとの通知は不要（送らない）。`..` のような
+///   保護行は状態自体が変わらないので、送らなくても支援技術のキャッシュは腐らない。
+/// - [`ItemChanges::Items`] は `SelectionManager::take_check_changes` が「最初に触れた値」と
+///   現在値を差し引いた結果なので、記録が確かな反転だけを含む。そのまま行ごとに送れる——ただし
+///   `protected` な行（フォルダーに入った直後の `..` 等）は除く。除いた結果 0 件なら `None`。
+/// - [`ItemChanges::Full`]（上限超過。書き忘れによる縮退はもう起きない設計、詳細は
+///   `SelectionManager::CheckLog`）は**無音にしない**。フォーカスが `protected` でない行を
+///   指していればそこだけ縮退通知し、見出し・フォーカス無し・コンテナ・保護行へは送らない。
+/// - [`ItemChanges::None`] はそもそも変化が無かったので送らない。
+pub(super) fn check_events(
+    reorder: bool,
+    log: ItemChanges,
+    focus: Option<Target>,
+    protected: impl Fn(usize) -> bool,
+) -> CheckEvents {
+    if reorder {
+        return CheckEvents::None;
+    }
+    match log {
+        ItemChanges::Items(items) => {
+            let rows: Vec<usize> = items.into_iter().filter(|&i| !protected(i)).collect();
+            if rows.is_empty() {
+                CheckEvents::None
+            } else {
+                CheckEvents::Rows(rows)
+            }
+        }
+        ItemChanges::Full => match focus {
+            Some(Target::Item(index)) if !protected(index) => CheckEvents::FocusRow(index),
+            _ => CheckEvents::None,
+        },
+        ItemChanges::None => CheckEvents::None,
+    }
+}
+
 /// 前回の通知以降に起きた変化。
 ///
 /// **何が変わったかの記述であって、送出手段には依らない**。MSAA（WinEvent, [`notify_changes`]）と
 /// UIA（[`uia::notify_changes`](super::uia::notify_changes)）の両方がこれを受け取り、それぞれの
 /// 語彙へ翻訳する。差分は 1 度だけ採って両方へ配る（[`pending_events`]）。
-#[derive(Copy, Clone, PartialEq, Eq, Debug, Default)]
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub(super) struct PendingEvents {
     /// 並びが変わった＝要素と項目の対応が変わった。
     pub reorder: bool,
@@ -359,12 +416,18 @@ pub(super) struct PendingEvents {
     pub selection: bool,
     /// フォーカス行が動いた、またはビューがフォーカスを得た。値は通知対象の要素。
     pub focus: Option<Target>,
+    /// チェック集合の変化（#2237）。
+    pub checks: CheckEvents,
 }
 
 impl PendingEvents {
     /// 送るべきものが 1 つでもあるか。
     pub(super) fn any(&self) -> bool {
-        self.reorder || self.columns || self.selection || self.focus.is_some()
+        self.reorder
+            || self.columns
+            || self.selection
+            || self.focus.is_some()
+            || self.checks != CheckEvents::None
     }
 }
 
@@ -391,6 +454,9 @@ impl Snapshot {
             columns,
             selection,
             focus,
+            // `checks` は `pending_events` がこの結果を受け取った後、チェックのログを見て
+            // 別に埋める（`events_since` は `Snapshot` の比較だけを担い、ログを持たない）。
+            checks: CheckEvents::None,
         }
     }
 }
@@ -1112,6 +1178,21 @@ pub(super) fn on_get_object(hwnd: HWND, wparam: WPARAM) -> LRESULT {
     unsafe { LresultFromObject(&IAccessible::IID, wparam, &accessible) }
 }
 
+/// [`SelectionManager`] からチェックの変化ログを取り出し、[`check_events`] へ渡す。
+///
+/// HWND に依存しない（単体テストで [`SelectionManager`] を直接組み立てて呼べる）。
+/// **`reorder` のときも必ずログを取り出す**——取り出さずに置くと、並びが変わらなくなった
+/// 次のメッセージのログへ前回ぶんの記録が持ち越されてしまう（上限を超えて早期に `Full` へ倒れる）。
+fn take_check_events(
+    selection: &mut SelectionManager,
+    reorder: bool,
+    focus: Option<Target>,
+    protected: impl Fn(usize) -> bool,
+) -> CheckEvents {
+    let log = selection.take_check_changes();
+    check_events(reorder, log, focus, protected)
+}
+
 /// 前回通知時のスナップショットと現在値を比べ、変化を取り出す（スナップショットも更新する）。
 ///
 /// 毎メッセージ後に 1 度だけ呼ぶ前提（モジュール冒頭「イベント通知」）。差分方式なので余分に
@@ -1128,7 +1209,11 @@ pub(super) fn pending_events(hwnd: HWND) -> PendingEvents {
         column_signature: column_signature(state),
         view_focused: view_has_focus(hwnd),
     };
-    let events = current.events_since(&state.last_a11y);
+    let mut events = current.events_since(&state.last_a11y);
+    let model = state.model.as_deref();
+    events.checks = take_check_events(&mut state.selection, events.reorder, current.focus, |i| {
+        model.is_some_and(|m| crate::presentation::itemviews::controller::is_protected(m, i))
+    });
     state.last_a11y = current;
     events
 }
@@ -1137,7 +1222,7 @@ pub(super) fn pending_events(hwnd: HWND) -> PendingEvents {
 ///
 /// `ViewState` の借用を手放してから呼ぶこと。WinEvent フックはインプロセスで同期的に走り得るため、
 /// クライアントがこのビューを読み返しても `ViewState` を二重借用しないようにする。
-pub(super) fn notify_changes(hwnd: HWND, events: PendingEvents) {
+pub(super) fn notify_changes(hwnd: HWND, events: &PendingEvents) {
     let client = OBJID_CLIENT.0;
     // child id は行番号ベース（#1292）なので、フォーカス先の解決に現在のグループ行構成が要る。
     // 借用はこの式の中で閉じ、`NotifyWinEvent` の同期フックへは持ち込まない。
@@ -1145,6 +1230,24 @@ pub(super) fn notify_changes(hwnd: HWND, events: PendingEvents) {
         let state = unsafe { state_mut(hwnd) }?;
         child_id_of(target, state.layouter.group_layout())
     });
+    // チェック変化の child id も同じ理由で借用をここに閉じ込めて Vec に集める（#2237）。
+    let check_children: Vec<i32> = {
+        let rows: &[usize] = match &events.checks {
+            CheckEvents::None => &[],
+            CheckEvents::Rows(rows) => rows.as_slice(),
+            CheckEvents::FocusRow(index) => std::slice::from_ref(index),
+        };
+        match unsafe { state_mut(hwnd) } {
+            Some(state) => {
+                let groups = state.layouter.group_layout();
+                rows.iter()
+                    // 折りたたみ等で行が今は存在しなければ飛ばす（`None`）。
+                    .filter_map(|&index| child_id_of(Target::Item(index), groups))
+                    .collect()
+            }
+            None => Vec::new(),
+        }
+    };
     unsafe {
         if events.reorder {
             NotifyWinEvent(EVENT_OBJECT_REORDER, hwnd, client, CHILDID_SELF as i32);
@@ -1165,6 +1268,12 @@ pub(super) fn notify_changes(hwnd: HWND, events: PendingEvents) {
             if matches!(events.focus, Some(Target::Item(_))) {
                 NotifyWinEvent(EVENT_OBJECT_SELECTION, hwnd, client, child);
             }
+        }
+        // `CHILDID_SELF` では送らない（モジュール冒頭「通知」）。コンテナの `get_accState` には
+        // 子の可否・状態が入っておらず、`idChild` はイベント元（読み直す先）を指すだけなので、
+        // コンテナへ送ってもキャッシュ済みの子の状態は古いまま残る。
+        for child in check_children {
+            NotifyWinEvent(EVENT_OBJECT_STATECHANGE, hwnd, client, child);
         }
     }
 }
@@ -1641,5 +1750,112 @@ mod tests {
         ] {
             assert!(events.any(), "{events:?}");
         }
+    }
+
+    /// `checks` だけが立っていても `any()` は真になる（#2237）。
+    #[test]
+    fn any_is_true_when_only_checks_changed() {
+        let events = PendingEvents {
+            checks: CheckEvents::Rows(vec![3]),
+            ..Default::default()
+        };
+        assert!(events.any());
+    }
+
+    #[test]
+    fn check_rows_emit_per_row() {
+        let events = check_events(
+            false,
+            ItemChanges::Items(vec![2, 5]),
+            Some(Target::Item(0)),
+            |_| false,
+        );
+        assert_eq!(events, CheckEvents::Rows(vec![2, 5]));
+    }
+
+    /// 上限超過（`Full`）は無音にせず、フォーカス行へ縮退する。
+    #[test]
+    fn overflow_falls_back_to_the_focus_row() {
+        let events = check_events(false, ItemChanges::Full, Some(Target::Item(3)), |_| false);
+        assert_eq!(events, CheckEvents::FocusRow(3));
+    }
+
+    #[test]
+    fn no_change_emits_no_check_events() {
+        let events = check_events(false, ItemChanges::None, Some(Target::Item(3)), |_| false);
+        assert_eq!(events, CheckEvents::None);
+    }
+
+    #[test]
+    fn reorder_suppresses_check_events() {
+        let events = check_events(
+            true,
+            ItemChanges::Items(vec![1, 2]),
+            Some(Target::Item(0)),
+            |_| false,
+        );
+        assert_eq!(events, CheckEvents::None);
+    }
+
+    #[test]
+    fn fallback_without_a_focused_item_emits_nothing() {
+        for focus in [Some(Target::Header(0)), None, Some(Target::Container)] {
+            let events = check_events(false, ItemChanges::Full, focus, |_| false);
+            assert_eq!(events, CheckEvents::None, "{focus:?}");
+        }
+    }
+
+    /// 保護行（`..`）はフォーカス行としての縮退通知にも使わない（#2237 セルフレビュー）。
+    #[test]
+    fn fallback_skips_a_protected_focus_row() {
+        let events = check_events(false, ItemChanges::Full, Some(Target::Item(0)), |i| i == 0);
+        assert_eq!(events, CheckEvents::None);
+    }
+
+    /// `Items` からも保護行は除く。除いた結果が空なら `None`。
+    #[test]
+    fn rows_exclude_protected_indices() {
+        let events = check_events(
+            false,
+            ItemChanges::Items(vec![0, 3]),
+            Some(Target::Item(0)),
+            |i| i == 0,
+        );
+        assert_eq!(events, CheckEvents::Rows(vec![3]));
+
+        let all_protected = check_events(
+            false,
+            ItemChanges::Items(vec![0]),
+            Some(Target::Item(0)),
+            |i| i == 0,
+        );
+        assert_eq!(all_protected, CheckEvents::None);
+    }
+
+    /// `reorder` のときも `take_check_events` は必ずログを取り出す。取り出さずに置くと、次の
+    /// 呼び出し（並びが変わらなくなった後）のログへ前回ぶんが持ち越されてしまう。
+    #[test]
+    fn reorder_still_drains_the_check_log() {
+        let mut m = SelectionManager::new();
+        m.set_count(10);
+        m.take_check_changes(); // `set_count` 由来の `Full` を捨てる。
+        m.set_checked(3, true);
+
+        let events = take_check_events(&mut m, true, Some(Target::Item(3)), |_| false);
+        assert_eq!(events, CheckEvents::None, "reorder 中は送らない");
+        // ログは既に空になっているはず（持ち越されていない）。
+        let events = take_check_events(&mut m, false, Some(Target::Item(3)), |_| false);
+        assert_eq!(events, CheckEvents::None, "前回ぶんが持ち越されていない");
+    }
+
+    #[test]
+    fn check_events_come_from_the_log() {
+        let mut m = SelectionManager::new();
+        m.set_count(10);
+        m.take_check_changes(); // `set_count` 由来の `Full` を捨てる。
+        m.set_checked(3, true);
+
+        let events = take_check_events(&mut m, false, Some(Target::Item(3)), |_| false);
+        assert_eq!(events, CheckEvents::Rows(vec![3]));
     }
 }
