@@ -68,10 +68,10 @@ use windows::Win32::UI::Controls::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CHILDID_SELF, EVENT_OBJECT_FOCUS, EVENT_OBJECT_REORDER, EVENT_OBJECT_SELECTION,
-    EVENT_OBJECT_SELECTIONWITHIN, IsWindowVisible, OBJID_CLIENT, STATE_SYSTEM_CHECKED,
-    STATE_SYSTEM_COLLAPSED, STATE_SYSTEM_EXPANDED, STATE_SYSTEM_EXTSELECTABLE,
-    STATE_SYSTEM_FOCUSED, STATE_SYSTEM_MULTISELECTABLE, STATE_SYSTEM_READONLY,
-    STATE_SYSTEM_SELECTABLE, STATE_SYSTEM_SELECTED,
+    EVENT_OBJECT_SELECTIONWITHIN, EVENT_OBJECT_STATECHANGE, IsWindowVisible, OBJID_CLIENT,
+    STATE_SYSTEM_CHECKED, STATE_SYSTEM_COLLAPSED, STATE_SYSTEM_EXPANDED,
+    STATE_SYSTEM_EXTSELECTABLE, STATE_SYSTEM_FOCUSED, STATE_SYSTEM_MULTISELECTABLE,
+    STATE_SYSTEM_READONLY, STATE_SYSTEM_SELECTABLE, STATE_SYSTEM_SELECTED,
 };
 use windows::core::{BSTR, GUID, HRESULT, Interface, PCWSTR, implement};
 
@@ -340,6 +340,57 @@ pub(super) struct Snapshot {
     pub column_signature: u64,
     /// ビュー自身がキーボードフォーカスを持っているか。
     pub view_focused: bool,
+    /// チェック集合の版数（`SelectionManager::check_epoch`, #2237）。
+    ///
+    /// 選択・フォーカスと違い、チェックは**常時記録されたログ**（`take_check_changes`）と
+    /// 組み合わせて使う（[`check_events`]）。ここでは「版数が進んだか」だけを見る。
+    pub check_epoch: u64,
+}
+
+/// チェック（操作対象）集合の変化を、支援技術へ送るべき単位に絞ったもの（#2237）。
+///
+/// [`SelectionManager::take_check_changes`](crate::presentation::itemviews::selection_manager::SelectionManager::take_check_changes)
+/// の記録は「表示が変わった行」の常時ログ（#1695 と同じ上限つき記録）だが、そのまま行ごとの
+/// イベントに翻訳すると、数万件の全チェック操作で大量の `NotifyWinEvent` /
+/// `UiaRaiseAutomationPropertyChangedEvent` を送ることになる。ここでは「行ごとに送れる」場合と
+/// 「送れないので縮退する」場合を分ける——**記録漏れは無音にしない**（フォーカス行だけでも送る）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) enum CheckEvents {
+    /// 送るべきものはない。
+    #[default]
+    None,
+    /// これらの表示順 index の行が変わった（記録が確かな反転）。
+    Rows(Vec<usize>),
+    /// どの行が変わったか特定できない（上限超過・記録の書き忘れ）。フォーカス行だけを
+    /// 縮退通知する。フォーカスが行を指していなければ何も送れない（[`CheckEvents::None`]）。
+    FocusRow(usize),
+}
+
+/// [`CheckEvents`] を求める純粋関数。
+///
+/// - `reorder` が真なら木ごと引き直させるので行ごとの通知は不要。
+/// - `check_changed`（[`Snapshot::check_epoch`] の版数が前回から進んだか）が偽ならログは読み捨てる
+///   （版数が動いていないのに記録だけ残っている＝古いログ）。
+/// - [`ItemChanges::Items`] は記録が確かなので、そのまま行ごとに送れる。
+/// - [`ItemChanges::Full`]、または版数は進んだのに `ItemChanges::None` だった（記録を書き忘れた
+///   経路・同値書き込み）場合は**無音にしない**。フォーカスが行を指していればそこだけ縮退通知し、
+///   見出し・フォーカス無し・コンテナへは送らない（行として存在しないため）。
+pub(super) fn check_events(
+    check_changed: bool,
+    reorder: bool,
+    log: ItemChanges,
+    focus: Option<Target>,
+) -> CheckEvents {
+    if reorder || !check_changed {
+        return CheckEvents::None;
+    }
+    match log {
+        ItemChanges::Items(items) => CheckEvents::Rows(items),
+        ItemChanges::Full | ItemChanges::None => match focus {
+            Some(Target::Item(index)) => CheckEvents::FocusRow(index),
+            _ => CheckEvents::None,
+        },
+    }
 }
 
 /// 前回の通知以降に起きた変化。
@@ -347,7 +398,7 @@ pub(super) struct Snapshot {
 /// **何が変わったかの記述であって、送出手段には依らない**。MSAA（WinEvent, [`notify_changes`]）と
 /// UIA（[`uia::notify_changes`](super::uia::notify_changes)）の両方がこれを受け取り、それぞれの
 /// 語彙へ翻訳する。差分は 1 度だけ採って両方へ配る（[`pending_events`]）。
-#[derive(Copy, Clone, PartialEq, Eq, Debug, Default)]
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub(super) struct PendingEvents {
     /// 並びが変わった＝要素と項目の対応が変わった。
     pub reorder: bool,
@@ -359,12 +410,18 @@ pub(super) struct PendingEvents {
     pub selection: bool,
     /// フォーカス行が動いた、またはビューがフォーカスを得た。値は通知対象の要素。
     pub focus: Option<Target>,
+    /// チェック集合の変化（#2237）。
+    pub checks: CheckEvents,
 }
 
 impl PendingEvents {
     /// 送るべきものが 1 つでもあるか。
     pub(super) fn any(&self) -> bool {
-        self.reorder || self.columns || self.selection || self.focus.is_some()
+        self.reorder
+            || self.columns
+            || self.selection
+            || self.focus.is_some()
+            || self.checks != CheckEvents::None
     }
 }
 
@@ -391,6 +448,9 @@ impl Snapshot {
             columns,
             selection,
             focus,
+            // `checks` は `pending_events` がこの結果を受け取った後、チェックのログを見て
+            // 別に埋める（`events_since` は `Snapshot` の比較だけを担い、ログを持たない）。
+            checks: CheckEvents::None,
         }
     }
 }
@@ -1127,8 +1187,14 @@ pub(super) fn pending_events(hwnd: HWND) -> PendingEvents {
         structure_epoch: state.selection.structure_epoch(),
         column_signature: column_signature(state),
         view_focused: view_has_focus(hwnd),
+        check_epoch: state.selection.check_epoch(),
     };
-    let events = current.events_since(&state.last_a11y);
+    let mut events = current.events_since(&state.last_a11y);
+    let check_changed = current.check_epoch != state.last_a11y.check_epoch;
+    // 版数が不変でも**毎回**取り出す。取り出さずに置くと、次に版数が進んだときのログへ
+    // 前回ぶんの記録が持ち越されてしまう（上限を超えて早期に `Full` へ倒れる）。
+    let log = state.selection.take_check_changes();
+    events.checks = check_events(check_changed, events.reorder, log, current.focus);
     state.last_a11y = current;
     events
 }
@@ -1137,7 +1203,7 @@ pub(super) fn pending_events(hwnd: HWND) -> PendingEvents {
 ///
 /// `ViewState` の借用を手放してから呼ぶこと。WinEvent フックはインプロセスで同期的に走り得るため、
 /// クライアントがこのビューを読み返しても `ViewState` を二重借用しないようにする。
-pub(super) fn notify_changes(hwnd: HWND, events: PendingEvents) {
+pub(super) fn notify_changes(hwnd: HWND, events: &PendingEvents) {
     let client = OBJID_CLIENT.0;
     // child id は行番号ベース（#1292）なので、フォーカス先の解決に現在のグループ行構成が要る。
     // 借用はこの式の中で閉じ、`NotifyWinEvent` の同期フックへは持ち込まない。
@@ -1145,6 +1211,24 @@ pub(super) fn notify_changes(hwnd: HWND, events: PendingEvents) {
         let state = unsafe { state_mut(hwnd) }?;
         child_id_of(target, state.layouter.group_layout())
     });
+    // チェック変化の child id も同じ理由で借用をここに閉じ込めて Vec に集める（#2237）。
+    let check_children: Vec<i32> = {
+        let rows: &[usize] = match &events.checks {
+            CheckEvents::None => &[],
+            CheckEvents::Rows(rows) => rows.as_slice(),
+            CheckEvents::FocusRow(index) => std::slice::from_ref(index),
+        };
+        match unsafe { state_mut(hwnd) } {
+            Some(state) => {
+                let groups = state.layouter.group_layout();
+                rows.iter()
+                    // 折りたたみ等で行が今は存在しなければ飛ばす（`None`）。
+                    .filter_map(|&index| child_id_of(Target::Item(index), groups))
+                    .collect()
+            }
+            None => Vec::new(),
+        }
+    };
     unsafe {
         if events.reorder {
             NotifyWinEvent(EVENT_OBJECT_REORDER, hwnd, client, CHILDID_SELF as i32);
@@ -1165,6 +1249,12 @@ pub(super) fn notify_changes(hwnd: HWND, events: PendingEvents) {
             if matches!(events.focus, Some(Target::Item(_))) {
                 NotifyWinEvent(EVENT_OBJECT_SELECTION, hwnd, client, child);
             }
+        }
+        // `CHILDID_SELF` では送らない（モジュール冒頭「通知」）。コンテナの `get_accState` には
+        // 子の可否・状態が入っておらず、`idChild` はイベント元（読み直す先）を指すだけなので、
+        // コンテナへ送ってもキャッシュ済みの子の状態は古いまま残る。
+        for child in check_children {
+            NotifyWinEvent(EVENT_OBJECT_STATECHANGE, hwnd, client, child);
         }
     }
 }
@@ -1541,13 +1631,15 @@ mod tests {
         assert_eq!(join_details(&["Text", "12 KB"], "、"), "Text、12 KB");
     }
 
-    /// テスト用のスナップショット。第 3 引数は並びの版数、第 4 引数は列構成の版数。
+    /// テスト用のスナップショット。第 3 引数は並びの版数、第 4 引数は列構成の版数、
+    /// 第 6 引数はチェック集合の版数（#2237）。
     fn snap(
         focus: Option<Target>,
         epoch: u64,
         structure: u64,
         columns: u64,
         view_focused: bool,
+        check_epoch: u64,
     ) -> Snapshot {
         Snapshot {
             focus,
@@ -1555,19 +1647,20 @@ mod tests {
             structure_epoch: structure,
             column_signature: columns,
             view_focused,
+            check_epoch,
         }
     }
 
     #[test]
     fn no_change_emits_nothing() {
-        let s = snap(Some(Target::Item(3)), 7, 100, 0, true);
+        let s = snap(Some(Target::Item(3)), 7, 100, 0, true, 0);
         assert_eq!(s.events_since(&s), PendingEvents::default());
     }
 
     #[test]
     fn moving_the_focus_row_emits_focus_for_that_row() {
-        let prev = snap(Some(Target::Item(3)), 7, 100, 0, true);
-        let next = snap(Some(Target::Item(4)), 7, 100, 0, true);
+        let prev = snap(Some(Target::Item(3)), 7, 100, 0, true, 0);
+        let next = snap(Some(Target::Item(4)), 7, 100, 0, true, 0);
         let events = next.events_since(&prev);
         assert_eq!(events.focus, Some(Target::Item(4)));
         assert!(!events.reorder && !events.selection);
@@ -1576,29 +1669,29 @@ mod tests {
     #[test]
     fn gaining_focus_emits_even_when_the_row_did_not_move() {
         // ペイン切替は行が同じままフォーカスだけ移る。行の差分だけを見ていると無音になる。
-        let prev = snap(Some(Target::Item(3)), 7, 100, 0, false);
-        let next = snap(Some(Target::Item(3)), 7, 100, 0, true);
+        let prev = snap(Some(Target::Item(3)), 7, 100, 0, false, 0);
+        let next = snap(Some(Target::Item(3)), 7, 100, 0, true, 0);
         assert_eq!(next.events_since(&prev).focus, Some(Target::Item(3)));
     }
 
     #[test]
     fn losing_focus_emits_nothing() {
         // フォーカス先のコントロールが自分で送るため、失った側は黙る。
-        let prev = snap(Some(Target::Item(3)), 7, 100, 0, true);
-        let next = snap(Some(Target::Item(3)), 7, 100, 0, false);
+        let prev = snap(Some(Target::Item(3)), 7, 100, 0, true, 0);
+        let next = snap(Some(Target::Item(3)), 7, 100, 0, false, 0);
         assert_eq!(next.events_since(&prev).focus, None);
     }
 
     #[test]
     fn selection_and_structure_map_to_their_own_events() {
-        let prev = snap(Some(Target::Item(0)), 7, 100, 0, true);
-        let selection_changed = snap(Some(Target::Item(0)), 8, 100, 0, true);
+        let prev = snap(Some(Target::Item(0)), 7, 100, 0, true, 0);
+        let selection_changed = snap(Some(Target::Item(0)), 8, 100, 0, true, 0);
         let events = selection_changed.events_since(&prev);
         assert!(events.selection && !events.reorder);
 
         // 並びの版数だけが進む＝件数も選択も同じまま順序が変わった（並べ替え・同件数の移動）。
         // 件数を見ていた頃はこれを取りこぼしていた。
-        let reordered = snap(Some(Target::Item(0)), 7, 101, 0, true);
+        let reordered = snap(Some(Target::Item(0)), 7, 101, 0, true, 0);
         let events = reordered.events_since(&prev);
         assert!(events.reorder && !events.selection);
     }
@@ -1607,8 +1700,8 @@ mod tests {
     fn a_column_change_is_its_own_event() {
         // 可視カラムの切替（#836）や「場所」列（#653）の増減は行の並びを変えない。並びの版数だけを
         // 見ていると、列番号と実際の列の対応が変わったことを支援技術へ伝えられない。
-        let prev = snap(Some(Target::Item(0)), 7, 100, 0x12, true);
-        let columns_changed = snap(Some(Target::Item(0)), 7, 100, 0x13, true);
+        let prev = snap(Some(Target::Item(0)), 7, 100, 0x12, true, 0);
+        let columns_changed = snap(Some(Target::Item(0)), 7, 100, 0x13, true, 0);
         let events = columns_changed.events_since(&prev);
         assert!(events.columns);
         assert!(!events.reorder && !events.selection);
@@ -1617,8 +1710,8 @@ mod tests {
 
     #[test]
     fn focus_falls_back_to_the_container_when_no_row_is_current() {
-        let prev = snap(Some(Target::Item(3)), 7, 100, 0, false);
-        let next = snap(None, 7, 100, 0, true);
+        let prev = snap(Some(Target::Item(3)), 7, 100, 0, false, 0);
+        let next = snap(None, 7, 100, 0, true, 0);
         assert_eq!(next.events_since(&prev).focus, Some(Target::Container));
     }
 
@@ -1641,5 +1734,65 @@ mod tests {
         ] {
             assert!(events.any(), "{events:?}");
         }
+    }
+
+    /// `checks` だけが立っていても `any()` は真になる（#2237）。
+    #[test]
+    fn any_is_true_when_only_checks_changed() {
+        let events = PendingEvents {
+            checks: CheckEvents::Rows(vec![3]),
+            ..Default::default()
+        };
+        assert!(events.any());
+    }
+
+    #[test]
+    fn check_rows_emit_per_row() {
+        let events = check_events(
+            true,
+            false,
+            ItemChanges::Items(vec![2, 5]),
+            Some(Target::Item(0)),
+        );
+        assert_eq!(events, CheckEvents::Rows(vec![2, 5]));
+    }
+
+    /// 記録漏れ（`Full`／版数は進んだのに `None`）は無音にせず、フォーカス行へ縮退する。
+    #[test]
+    fn unrecorded_check_change_falls_back_to_the_focus_row() {
+        for log in [ItemChanges::Full, ItemChanges::None] {
+            let events = check_events(true, false, log.clone(), Some(Target::Item(3)));
+            assert_eq!(events, CheckEvents::FocusRow(3), "{log:?}");
+        }
+    }
+
+    #[test]
+    fn reorder_suppresses_check_events() {
+        let events = check_events(
+            true,
+            true,
+            ItemChanges::Items(vec![1, 2]),
+            Some(Target::Item(0)),
+        );
+        assert_eq!(events, CheckEvents::None);
+    }
+
+    #[test]
+    fn fallback_without_a_focused_item_emits_nothing() {
+        for focus in [Some(Target::Header(0)), None, Some(Target::Container)] {
+            let events = check_events(true, false, ItemChanges::Full, focus);
+            assert_eq!(events, CheckEvents::None, "{focus:?}");
+        }
+    }
+
+    #[test]
+    fn stale_log_is_ignored_when_the_check_epoch_did_not_move() {
+        let events = check_events(
+            false,
+            false,
+            ItemChanges::Items(vec![1]),
+            Some(Target::Item(0)),
+        );
+        assert_eq!(events, CheckEvents::None);
     }
 }

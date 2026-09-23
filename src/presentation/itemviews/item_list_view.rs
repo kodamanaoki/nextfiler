@@ -2250,8 +2250,8 @@ unsafe extern "system" fn wnd_proc(
     // 差分は 1 度だけ採り、MSAA（WinEvent）と UIA の両方へ配る（2 度採ると 2 度目は空になる）。
     let a11y = accessible::pending_events(hwnd);
     if a11y.any() {
-        accessible::notify_changes(hwnd, a11y);
-        uia::notify_changes(hwnd, a11y);
+        accessible::notify_changes(hwnd, &a11y);
+        uia::notify_changes(hwnd, &a11y);
     }
     result
 }
