@@ -1563,7 +1563,10 @@ mod tests {
         let view_id = state.ui.pane_manager.panes[0].active_tab().view_id;
         with_measurement(&mut state, 0, view_id);
 
-        assert_eq!(folder_size_segment(&state), Some((4_096, false, false, None)));
+        assert_eq!(
+            folder_size_segment(&state),
+            Some((4_096, false, false, None))
+        );
     }
 
     /// 別ペインをアクティブにしたら出さない。件数・選択・空き容量は右ペインの値なのに
@@ -1601,7 +1604,10 @@ mod tests {
 
         // 戻れば同じ場所の話に戻るので、また出る（破棄ではなく非表示であることの担保）。
         state.ui.pane_manager.panes[0].set_active_tab_index(0);
-        assert_eq!(folder_size_segment(&state), Some((4_096, false, false, None)));
+        assert_eq!(
+            folder_size_segment(&state),
+            Some((4_096, false, false, None))
+        );
     }
 
     /// フォルダーサイズ（#39）は計算したときだけ出る。走査中と結果、そして但し書きの要否が
@@ -1692,10 +1698,16 @@ mod tests {
             }
         );
 
-        // `fl!` はローダー未初期化時に message-id をそのまま返す（このファイルの他のテストと
-        // 同じ理由で文言の値ではなく message-id の選択だけを見る）。
+        // 期待値も `fl!` で組む（ローダーの初期化有無に関わらず同じ値になる）。
         let rendered = render_segment(&masked[1]);
-        assert_eq!(rendered, "status-folder-size-masked");
+        assert_eq!(
+            rendered,
+            crate::fl!(
+                "status-folder-size-masked",
+                size = format_size(1024),
+                mask = "*.jpg".to_string()
+            )
+        );
         assert_ne!(
             rendered,
             render_segment(&StatusSegment::FolderSize {

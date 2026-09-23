@@ -83,11 +83,10 @@ impl FolderSizeController {
 
         let mask = Self::scope_mask(state);
         let collected = Arc::new(Mutex::new(Vec::new()));
-        let Some(job_id) = state
-            .services
-            .job_manager
-            .as_ref()
-            .and_then(|jm| jm.request_folder_size(targets, fs, collected.clone(), mask.clone()))
+        let Some(job_id) =
+            state.services.job_manager.as_ref().and_then(|jm| {
+                jm.request_folder_size(targets, fs, collected.clone(), mask.clone())
+            })
         else {
             return;
         };

@@ -2644,9 +2644,9 @@ mod tests {
         model.set_filter_keeping_dirs("*.jpg");
         assert!(names(&model).is_empty());
         model.append_items(vec![
-            item("zebra.txt", FileType::File, 0, 0),  // 非該当
+            item("zebra.txt", FileType::File, 0, 0),   // 非該当
             item("photos", FileType::Directory, 0, 0), // フォルダー: 免除で常に表示
-            item("a.jpg", FileType::File, 0, 0),      // 該当
+            item("a.jpg", FileType::File, 0, 0),       // 該当
         ]);
         assert_eq!(names(&model), vec!["photos", "a.jpg"]);
     }

@@ -254,7 +254,10 @@ pub(super) fn expand_descended(
                 let entry = match item.fs.get_item(&item.path) {
                     Ok(entry) => entry,
                     Err(e) => {
-                        log::warn!("保持フィルターの対象 {:?} を引けないため運ばない: {e}", item.path);
+                        log::warn!(
+                            "保持フィルターの対象 {:?} を引けないため運ばない: {e}",
+                            item.path
+                        );
                         unfinished.push(UnfinishedItem {
                             src: item.path.clone(),
                             name: item.name.clone(),

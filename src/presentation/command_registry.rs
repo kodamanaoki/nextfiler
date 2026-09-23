@@ -4700,9 +4700,7 @@ mod tests {
             c.global_hide_suspended = true
         }),
         (menu::IDM_FILTER_HOLD, |c| c.filter_held = true),
-        (menu::IDM_FILTER_HOLD_SCOPE, |c| {
-            c.held_filter_scoped = true
-        }),
+        (menu::IDM_FILTER_HOLD_SCOPE, |c| c.held_filter_scoped = true),
     ];
 
     /// 表示メニューの 4 トグルが `checked` 述語を持ち、**自分の状態だけ**を見ていること（#1266）。

@@ -1481,11 +1481,7 @@ fn masked_folder_keeps_hierarchy_with_matching_files_only() {
 fn masked_folder_does_not_create_folders_without_matches() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
     let fs_dyn: Arc<dyn FileSystem> = fs.clone();
-    put_dir(
-        &fs,
-        "C:\\proj\\a",
-        &[("empty", true), ("other", true)],
-    );
+    put_dir(&fs, "C:\\proj\\a", &[("empty", true), ("other", true)]);
     put_dir(&fs, "C:\\proj\\a\\empty", &[]);
     put_dir(&fs, "C:\\proj\\a\\other", &[("w.txt", false)]);
 

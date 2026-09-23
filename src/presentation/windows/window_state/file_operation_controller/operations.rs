@@ -6218,17 +6218,16 @@ impl FileOperationController {
         // 配置は常に `Flat`（階層再現・集中複写はこの入口に無い）。
         // 対象の FS を引けなかった（ツリーならサインアウト・接続断 #1545、合成一覧ならその行の
         // サービスを解決できない #1644）ときは合流点（#2115）へ倒す。
-        let (sources, tag_keys) =
-            match Self::selection_transfer_sources_scoped_with_tag_keys(
-                state,
-                TransferPlacement::Flat,
-            ) {
-                Ok(sources_and_keys) => sources_and_keys,
-                Err(failure) => {
-                    Self::notify_source_resolve_failure(state, window, &failure);
-                    return;
-                }
-            };
+        let (sources, tag_keys) = match Self::selection_transfer_sources_scoped_with_tag_keys(
+            state,
+            TransferPlacement::Flat,
+        ) {
+            Ok(sources_and_keys) => sources_and_keys,
+            Err(failure) => {
+                Self::notify_source_resolve_failure(state, window, &failure);
+                return;
+            }
+        };
         let active_index = state.ui.pane_manager.active_pane_index();
         Self::post_modal(
             window,
@@ -11924,11 +11923,12 @@ mod tests {
         let items = [("C:\\proj\\src", true), ("C:\\proj\\readme.md", false)];
         let mut state = scoped_selection_state(&items, Some("*.txt"), true);
 
-        let (sources, _) = FileOperationController::selection_transfer_sources_scoped_with_tag_keys(
-            &mut state,
-            TransferPlacement::Flat,
-        )
-        .expect("通常の一覧は転送元にできる");
+        let (sources, _) =
+            FileOperationController::selection_transfer_sources_scoped_with_tag_keys(
+                &mut state,
+                TransferPlacement::Flat,
+            )
+            .expect("通常の一覧は転送元にできる");
 
         let masks: Vec<Option<&str>> = sources.iter().map(|s| s.mask.as_deref()).collect();
         assert_eq!(
@@ -11944,11 +11944,12 @@ mod tests {
         let items = [("C:\\proj\\src", true)];
         let mut state = scoped_selection_state(&items, Some("*.txt"), false);
 
-        let (sources, _) = FileOperationController::selection_transfer_sources_scoped_with_tag_keys(
-            &mut state,
-            TransferPlacement::Flat,
-        )
-        .expect("通常の一覧は転送元にできる");
+        let (sources, _) =
+            FileOperationController::selection_transfer_sources_scoped_with_tag_keys(
+                &mut state,
+                TransferPlacement::Flat,
+            )
+            .expect("通常の一覧は転送元にできる");
 
         assert!(
             sources.iter().all(|s| s.mask.is_none()),

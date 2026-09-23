@@ -774,11 +774,7 @@ impl OmnibarController {
             .config_repository
             .as_ref()
             .is_some_and(|repo| repo.load().held_filter_scopes_operations());
-        if scoped {
-            Some(held.to_string())
-        } else {
-            None
-        }
+        if scoped { Some(held.to_string()) } else { None }
     }
 
     /// [`deactivate`](Self::deactivate) の本体。`focus_list` が偽ならフォーカスを動かさない。

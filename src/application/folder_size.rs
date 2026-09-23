@@ -404,8 +404,7 @@ mod tests {
         );
         let cancel = AtomicBool::new(true);
 
-        let err =
-            measure_tree(&fs, &vpath(r"C:\root"), Some(&cancel), &|_| {}, None).unwrap_err();
+        let err = measure_tree(&fs, &vpath(r"C:\root"), Some(&cancel), &|_| {}, None).unwrap_err();
         assert!(matches!(err, AppError::OperationCancelled));
         assert!(fs.get_calls().is_empty(), "キャンセル時は列挙しない");
     }

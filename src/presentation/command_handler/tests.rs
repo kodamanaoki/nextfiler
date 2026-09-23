@@ -3771,15 +3771,20 @@ fn masked_transfer_always_confirms_and_names_the_mask() {
     // `config_repository` は `TestSetup::with_config` に渡した `AppConfig` とは別の
     // （テンプディレクトリ上の実ファイルを読む）ストアなので、読み出す側を差すには
     // `write_confirmations` と同じくファイルへ書く（#1420 の注記どおり）。
-    std::fs::write(setup._config_file.path(), "[filter]\nheld_scopes_operations = true\n")
-        .expect("設定ファイルを書けるべき");
+    std::fs::write(
+        setup._config_file.path(),
+        "[filter]\nheld_scopes_operations = true\n",
+    )
+    .expect("設定ファイルを書けるべき");
     setup.make_dual_panes("C:\\other_dir");
     let dialogs = setup.attach_dialog_service();
     setup.attach_list_views(vec![verify_dir("sub")], vec![]);
     let (notifier, _rx) = setup.attach_job_manager_capturing();
     setup.state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
     setup.state.ui.pane_manager.set_active_pane_index(0);
-    setup.state.ui.pane_manager.panes[0].active_tab_mut().held_filter = Some("*.txt".to_string());
+    setup.state.ui.pane_manager.panes[0]
+        .active_tab_mut()
+        .held_filter = Some("*.txt".to_string());
     dialogs.push_confirm_result(true);
 
     with_modal_pump(&mut setup.state, |s, w| {
@@ -3872,10 +3877,7 @@ fn held_filter_scope_menu_checkmark_follows_the_setting() {
 
     ViewHandler::handle(window, &mut setup.state, menu::IDM_FILTER_HOLD_SCOPE as u32);
     let ctx = StatusUiController::menu_command_context(&setup.state);
-    assert!(
-        (cmd.checked.unwrap())(&ctx),
-        "トグル後はチェックが付くべき"
-    );
+    assert!((cmd.checked.unwrap())(&ctx), "トグル後はチェックが付くべき");
 }
 
 // ─── 宛先の確認ダイアログ（#1403） ────────────────────────────────────────
