@@ -275,7 +275,7 @@ impl SelectionManager {
         self.bump_structure();
         self.count = count;
         self.current = self.current.filter(|&i| i < count);
-        self.anchor = self.anchor.filter(|&i| i < count);
+        self.set_anchor(self.anchor.filter(|&i| i < count));
         self.sel_mut().retain(|&i| i < count);
         self.checked_mut().retain(|&i| i < count);
     }
@@ -299,7 +299,7 @@ impl SelectionManager {
         *self.sel_mut() = selected.into_iter().filter(|&i| i < count).collect();
         *self.checked_mut() = checked.into_iter().filter(|&i| i < count).collect();
         self.current = current.filter(|&i| i < count);
-        self.anchor = anchor.filter(|&i| i < count);
+        self.set_anchor(anchor.filter(|&i| i < count));
     }
 
     /// Shift 範囲選択の起点（アンカー）。差分再マップで安定 ID 退避に使う。
@@ -311,7 +311,7 @@ impl SelectionManager {
     pub fn reset(&mut self) {
         self.changes.mark_full();
         self.current = None;
-        self.anchor = None;
+        self.set_anchor(None);
         self.sel_mut().clear();
         self.checked_mut().clear();
     }
@@ -486,7 +486,7 @@ impl SelectionManager {
             .filter(|&i| i < count)
             .collect();
         self.current = snapshot.current.filter(|&i| i < count);
-        self.anchor = snapshot.anchor.filter(|&i| i < count);
+        self.set_anchor(snapshot.anchor.filter(|&i| i < count));
     }
 
     /// 矢印・Home・End によるフォーカス移動。
@@ -1067,7 +1067,7 @@ mod tests {
     fn random_op(m: &mut SelectionManager, rng: &mut Rng, count: usize) -> String {
         // `count` 自身（範囲外）も混ぜて、範囲ガードで抜ける経路も踏む。
         let index = rng.below(count + 1);
-        match rng.below(11) {
+        match rng.below(12) {
             0 => {
                 m.select_single(index);
                 format!("select_single({index})")
@@ -1111,6 +1111,11 @@ mod tests {
                 m.toggle_check(index);
                 format!("toggle_check({index})")
             }
+            // 範囲チェック（#1423）。0 を `..` 相当の保護行として扱う。
+            10 => {
+                m.extend_checks_over_range(|i| i == 0);
+                "extend_checks_over_range(protect 0)".into()
+            }
             _ => {
                 m.clear_checks();
                 "clear_checks()".into()
@@ -1150,6 +1155,50 @@ mod tests {
                         );
                     }
                 }
+            }
+        }
+    }
+
+    /// 範囲チェックの差分適用（#1423）は、一から計算した「土台 ∪ (範囲 − 保護行)」と常に一致する。
+    ///
+    /// 差分適用が正しいのは「アンカーを動かす経路とチェックを書く経路が必ず土台を捨てる」前提の
+    /// 上だけ。その前提を破る書き込み（例: `set_anchor` を通さずにアンカーを付け替える
+    /// `remap`）が入ると、適用済み範囲がアンカーを共有しなくなり、次の差分が無関係な行を
+    /// 付け外しする。ここでは総当たりの操作列に一覧の再マップ（アンカーのずれ）を混ぜ、
+    /// 適用のたびに一から計算した結果と比べる。あわせて「適用済み範囲の片端は常にアンカー」を見る
+    /// ——これが崩れた時点で前提が破れている。
+    #[test]
+    fn range_checks_agree_with_the_from_scratch_formula() {
+        const COUNT: usize = 12;
+        let mut m = manager(COUNT);
+        let mut rng = Rng(0x1423);
+        for step in 0..5000 {
+            let op = if rng.below(40) == 0 {
+                // 挿入/削除でアンカーごと index がずれた再マップ（チェックとフォーカスは据え置き）。
+                let shifted = m.anchor.map(|a| (a + 1) % COUNT);
+                let (selected, checked, current) =
+                    (m.selected_indices(), m.checked_indices(), m.current());
+                m.remap(COUNT, selected, checked, current, shifted);
+                format!("remap(anchor -> {shifted:?})")
+            } else {
+                random_op(&mut m, &mut rng, COUNT)
+            };
+            if let Some((lo, hi)) = m.range_applied {
+                assert!(
+                    m.anchor == Some(lo) || m.anchor == Some(hi),
+                    "step {step} {op}: 適用済み範囲 ({lo}, {hi}) がアンカー {:?} を共有しない",
+                    m.anchor
+                );
+            }
+            if op.starts_with("extend_checks_over_range")
+                && let (Some(base), Some((lo, hi))) = (&m.range_base, m.range_applied)
+            {
+                let expected: BTreeSet<usize> = base
+                    .iter()
+                    .copied()
+                    .chain((lo..=hi).filter(|&i| i != 0))
+                    .collect();
+                assert_eq!(m.checked, expected, "step {step} {op}");
             }
         }
     }

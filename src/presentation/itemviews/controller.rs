@@ -99,13 +99,12 @@ impl ItemListController {
         Self::tracked(sel, |sel| {
             if shift {
                 sel.select_range_to(index);
-                // ハイライト範囲に合わせてチェックを置き換える（.. は除外）。
+                // ハイライト範囲に合わせてチェックを置き換える（.. は除外）。全消しの直後に
+                // 範囲チェックで付けるのは、土台（空）と適用済み範囲を残すため（#1423）。個別に
+                // `set_checked` で付けると土台が捨てられ、続く Shift+矢印がこのクリックのチェックを
+                // 「範囲の外から来たマーク」として取り込むので、縮めても外れない。
                 sel.clear_checks();
-                for i in sel.selected_indices() {
-                    if !is_protected(model, i) {
-                        sel.set_checked(i, true);
-                    }
-                }
+                sel.extend_checks_over_range(|i| is_protected(model, i));
             } else if ctrl {
                 sel.toggle_select(index);
                 if sel.is_selected(index) {
@@ -683,6 +682,21 @@ mod tests {
         assert_eq!(sel.selected_indices(), vec![3, 4, 5, 6]);
         // チェックはハイライト範囲に置き換わり、範囲外の既存チェックは消える。
         assert_eq!(sel.checked_indices(), vec![3, 4, 5, 6]);
+    }
+
+    /// Shift クリックで作った範囲を Shift+↑ で縮めると、外れた行のチェックも外れる（#1423）。
+    ///
+    /// Shift クリックがチェックを範囲チェック以外の経路で付けると土台が捨てられ、続く Shift+↑ は
+    /// クリックで付けた 6 を土台として取り込む——反転表示から外れた行が操作対象に残る。
+    #[test]
+    fn shift_nav_shrinks_a_range_made_by_shift_click() {
+        let (mut sel, m) = setup(10);
+        ItemListController::on_row_click(&mut sel, &m, 2, false, false);
+        ItemListController::on_row_click(&mut sel, &m, 6, false, true);
+        assert_eq!(sel.checked_indices(), vec![2, 3, 4, 5, 6]);
+        ItemListController::on_nav(&mut sel, &m, NavKey::Up, true, 3, 1);
+        assert_eq!(sel.selected_indices(), vec![2, 3, 4, 5]);
+        assert_eq!(sel.checked_indices(), vec![2, 3, 4, 5]);
     }
 
     #[test]
