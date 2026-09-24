@@ -6698,6 +6698,18 @@ impl FileOperationController {
         };
 
         let vp = crate::domain::virtual_path::VirtualPath::from_string(&dest_path_str);
+        // 実体を持たない合成ビュー（検索 #482 / タグ集約 #1318）は宛先にできない。判定は
+        // `handle_transfer_paths` / 部分展開（`open_partial_extract`）と同じ 1 か所から引く
+        // （#2256）。
+        if vp.is_synthetic_view() {
+            crate::presentation::error_notification::ErrorPresenter::post_message(
+                window,
+                &crate::fl!("error-title-default"),
+                &crate::fl!("error-transfer-into-view"),
+            );
+            LayoutController::restore_focus(state);
+            return;
+        }
         let dest_fs_result = state.ui.pane_manager.panes[active_index]
             .active_tab_mut()
             .navigator
@@ -7776,6 +7788,18 @@ impl FileOperationController {
             }
             let options = crate::domain::archive_format::ExtractOptions { skip_single_root };
             let vp = crate::domain::virtual_path::VirtualPath::from_string(&dest_path_str);
+            // 実体を持たない合成ビュー（検索 #482 / タグ集約 #1318）は宛先にできない。判定は
+            // `handle_transfer_paths` / 部分展開（`open_partial_extract`）と同じ 1 か所から引く
+            // （#2256）。
+            if vp.is_synthetic_view() {
+                crate::presentation::error_notification::ErrorPresenter::post_message(
+                    window,
+                    &crate::fl!("error-title-default"),
+                    &crate::fl!("error-transfer-into-view"),
+                );
+                LayoutController::restore_focus(state);
+                return;
+            }
             let dest_fs_result = state.ui.pane_manager.panes[active_idx]
                 .active_tab_mut()
                 .navigator

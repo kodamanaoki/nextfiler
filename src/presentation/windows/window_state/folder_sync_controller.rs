@@ -59,6 +59,25 @@ impl FolderSyncController {
         let source = &state.ui.pane_manager.panes[active_index];
         let target = &state.ui.pane_manager.panes[other_index];
 
+        // 実体を持たない合成ビュー（検索結果 `search://` / タグ集約 `tag://`、
+        // `VirtualPath::is_synthetic_view()`）はどちら側にも据えられない（#2256）。
+        //
+        // 相手が検索ビューだと `target_root` が `search://…` になり、走査結果に「右にしか
+        // 無い」が積まれてミラーの削除側（実行は削除が先）まで進みうる。同期元が検索ビューの
+        // ときは、走査が引く相対パスが検索結果の並び順に対する相対でしかなく、ミラー先の
+        // 木構造として意味を持たない。メニューは常に有効なので、片側で検索しているだけで
+        // ここへ来る。
+        if source.get_current_path().is_synthetic_view()
+            || target.get_current_path().is_synthetic_view()
+        {
+            if let Some(toast) = &mut state.ui.toast_manager {
+                toast.show(ToastOptions::warning(crate::fl!(
+                    "toast-sync-synthetic-view"
+                )));
+            }
+            return;
+        }
+
         // 同じ場所・入れ子になっている組み合わせは走査すら始めない。ミラーは「右にしか
         // 無い」項目を消すので、先が元の親だと**同期元そのものをごみ箱へ送って**しまう
         // （実行は削除が先）。判定は同一 FS のときだけ意味を持つ（別 FS ならパスが一致
@@ -234,5 +253,106 @@ impl FolderSyncController {
                 pending.timestamp_tolerance,
             )
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::application::navigator::{NavCommit, NavKind};
+    use crate::domain::virtual_path::SearchQuery;
+    use crate::infrastructure::search_filesystem::SearchFileSystem;
+    use crate::presentation::windows::window_state::pane_test_support::{
+        create_test_state_with_fs, push_second_pane,
+    };
+    use crate::tests::mocks::MockFileSystem;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    /// 2 ペインを用意し、`state.services.job_manager` を実物に差し替える。走査ジョブの
+    /// 投入可否を [`PendingSync`] の登録で観測するため、`with_job_manager_history` が
+    /// 素通りする `None` のままだと「ガードで断った」と「job_manager が無いから何も
+    /// 起きなかった」が区別できない。
+    fn dual_pane_state() -> WindowState {
+        let base = Arc::new(MockFileSystem::new(vec!["C:\\a", "C:\\b"]));
+        let mut state = create_test_state_with_fs(base);
+        push_second_pane(&mut state);
+        state.services.job_manager = Some(crate::application::job_manager::JobManager::new(
+            state.services.file_operation_notifier.clone(),
+        ));
+        state
+    }
+
+    /// 指定ペインのカレントを検索結果ロケーション（合成ビュー）へ進める。
+    fn navigate_pane_to_search(state: &mut WindowState, pane_index: usize) {
+        let base_fs = state.services.file_system.clone();
+        let query = SearchQuery::new("a");
+        let search_fs = Arc::new(SearchFileSystem::new(
+            base_fs,
+            VirtualPath::from_physical(PathBuf::from("C:\\")),
+            query.clone(),
+        ));
+        state.ui.pane_manager.panes[pane_index]
+            .active_tab_mut()
+            .navigator
+            .begin_navigation(NavCommit {
+                path: VirtualPath::Search {
+                    base: Box::new(VirtualPath::from_physical(PathBuf::from("C:\\"))),
+                    query: Box::new(query),
+                },
+                fs: search_fs,
+                kind: NavKind::Push,
+                target_name: None,
+            });
+    }
+
+    /// 対照実験: 合成ビューが絡まない通常の 2 ペイン（別フォルダー同士）なら走査ジョブが
+    /// 投入され、`pending_folder_sync` に登録される。ガードの効果を測る土台。
+    #[test]
+    fn sync_starts_scan_when_neither_side_is_a_synthetic_view() {
+        let mut state = dual_pane_state();
+        // 両ペインとも兄弟フォルダー（`C:\a` / `C:\b`）へ進め、重なり判定に引っかからない
+        // 組み合わせにする（片方が `C:\` のままだと、もう片方の祖先になって重なる）。
+        for (index, dir) in [(0usize, "C:\\a"), (1usize, "C:\\b")] {
+            state.ui.pane_manager.panes[index]
+                .active_tab_mut()
+                .navigator
+                .begin_navigation(NavCommit {
+                    path: VirtualPath::from_physical(PathBuf::from(dir)),
+                    fs: state.services.file_system.clone(),
+                    kind: NavKind::Push,
+                    target_name: None,
+                });
+        }
+
+        FolderSyncController::start(&mut state);
+
+        assert_eq!(
+            state.ui.pending_folder_sync.len(),
+            1,
+            "合成ビューが絡まなければ走査ジョブが投入されるはず"
+        );
+    }
+
+    /// 相手ペイン（逆ペイン）のカレントが検索結果なら、走査ジョブを投入せず断る（#2256）。
+    #[test]
+    fn sync_refuses_a_synthetic_view_on_either_side() {
+        // (a) 相手ペイン（逆ペイン）が検索結果
+        let mut state = dual_pane_state();
+        navigate_pane_to_search(&mut state, 1);
+        FolderSyncController::start(&mut state);
+        assert!(
+            state.ui.pending_folder_sync.is_empty(),
+            "相手ペインが検索結果のときは走査ジョブを投入してはいけない"
+        );
+
+        // (b) 自ペイン（アクティブペイン）が検索結果
+        let mut state = dual_pane_state();
+        navigate_pane_to_search(&mut state, 0);
+        FolderSyncController::start(&mut state);
+        assert!(
+            state.ui.pending_folder_sync.is_empty(),
+            "自ペインが検索結果のときは走査ジョブを投入してはいけない"
+        );
     }
 }
