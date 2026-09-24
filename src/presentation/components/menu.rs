@@ -687,6 +687,10 @@ define_menu_ids! {
     /// タグ帯のトグルと同じ「アクティブペインの選択」。1 つも付いていなければ何も起きない。
     IDM_TAGS_CLEAR;
 
+    /// 選択項目を新しい一時タグにまとめる（#1769）。自動採番の名前で作られ、`tags.toml` へは
+    /// 保存されずプロセス終了で消える使い捨ての作業セット。既定キーは持たない。
+    IDM_TAGS_NEW_TEMPORARY;
+
     /// タグの自動付与ルール（#1455）。名前パターンや条件（`type:` / `after:` …）に一致した
     /// 項目へ、手で付けたのと同じタグを**その場で**足すルールを編集するダイアログを開く。
     ///
@@ -1448,6 +1452,7 @@ mod tests {
         assert_eq!(tag_cmd_index(TAG_CMD_FIRST - 1), None);
         assert_eq!(tag_cmd_index(TAG_CMD_LAST + 1), None);
         assert_eq!(tag_cmd_index(IDM_TAGS_MANAGE), None);
+        assert_eq!(tag_cmd_index(IDM_TAGS_NEW_TEMPORARY), None);
         assert_eq!(tag_cmd_index(USER_CMD_FIRST), None);
         assert_eq!(tag_cmd_index(SHELLNEW_CMD_FIRST), None);
     }

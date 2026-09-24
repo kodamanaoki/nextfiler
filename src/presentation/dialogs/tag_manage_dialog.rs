@@ -9,6 +9,13 @@
 //!
 //! 削除はそのタグの付与も落とすため、確認を挟む。付いている件数を文面に出すのは、
 //! 「1 個も付いていないタグを消す」のと「50 件から外す」のとで判断が変わるため。
+//!
+//! 「一時タグ（終了時に破棄）」チェックボックス（#1769）——作成時にチェックしておくと
+//! `TagManager::create_with` で一時タグとして作る。既存タグを選び、チェックを外して
+//! 「更新」すると `TagManager::set_temporary` で通常タグへ昇格する（逆に、通常タグの
+//! チェックを入れて一時へ降格することもできる）。保存はここでは行わず、呼び出し側が
+//! ダイアログを閉じた後にまとめて行う。`TagManager::snapshot` は一時タグを除くので、
+//! 昇格しない限りそのタグは `tags.toml` に載らない。
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -19,21 +26,25 @@ use windows::Win32::Graphics::Gdi::HFONT;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{SetFocus, VK_ESCAPE};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, GetDlgItem, GetWindowTextLengthW, GetWindowTextW,
-    LB_ADDSTRING, LB_GETCURSEL, LB_RESETCONTENT, LB_SETCURSEL, LBN_SELCHANGE, MB_ICONWARNING,
-    MB_YESNO, MESSAGEBOX_RESULT, MessageBoxW, SendMessageW, SetWindowTextW, WINDOW_EX_STYLE,
-    WINDOW_STYLE, WM_KEYDOWN, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE, WS_POPUP,
-    WS_SYSMENU, WS_VISIBLE, WS_VSCROLL,
+    BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL,
+    GetDlgItem, GetWindowTextLengthW, GetWindowTextW, LB_ADDSTRING, LB_GETCURSEL, LB_RESETCONTENT,
+    LB_SETCURSEL, LBN_SELCHANGE, MB_ICONWARNING, MB_YESNO, MESSAGEBOX_RESULT, MessageBoxW,
+    SendMessageW, SetWindowTextW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_KEYDOWN, WS_BORDER, WS_CAPTION,
+    WS_CHILD, WS_EX_CLIENTEDGE, WS_POPUP, WS_SYSMENU, WS_VISIBLE, WS_VSCROLL,
 };
 use windows::core::{HSTRING, w};
 
 use crate::application::tag_manager::TagManager;
 use crate::domain::tag::{TagColor, TagId, TagStore};
+use crate::infrastructure::tag_aggregate_filesystem::tag_label;
 use crate::presentation::dialogs::control_builder::{
     ControlBuilder, GroupMember, LIST_BOX_SELECTABLE,
 };
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 use crate::presentation::dialogs::handler::{DialogHandler, dialog_wnd_proc};
+
+/// `BM_GETCHECK` / `BM_SETCHECK` の値（他のダイアログの前例と同じくローカル定数, #1769）。
+const BST_CHECKED: usize = 1;
 
 const ID_LISTBOX: i32 = 101;
 const ID_LABEL_NAME: i32 = 102;
@@ -44,6 +55,7 @@ const ID_BTN_ADD: i32 = 106;
 const ID_BTN_UPDATE: i32 = 107;
 const ID_BTN_DELETE: i32 = 108;
 const ID_BTN_CLOSE: i32 = 109;
+const ID_CHECK_TEMPORARY: i32 = 110;
 
 const ALL_CONTROL_IDS: &[i32] = &[
     ID_LISTBOX,
@@ -51,6 +63,7 @@ const ALL_CONTROL_IDS: &[i32] = &[
     ID_EDIT_NAME,
     ID_LABEL_COLOR,
     ID_COMBO_COLOR,
+    ID_CHECK_TEMPORARY,
     ID_BTN_ADD,
     ID_BTN_UPDATE,
     ID_BTN_DELETE,
@@ -73,10 +86,12 @@ const COLOR_LABEL_Y: i32 = NAME_EDIT_Y + EDIT_H + 8; // 64
 const COLOR_COMBO_Y: i32 = COLOR_LABEL_Y + LABEL_H + 2; // 84
 /// ドロップダウンを開いたときの高さも含めた指定（COMBOBOX の作成規約）。
 const COLOR_COMBO_DROPPED_H: i32 = 200;
+const CHECK_Y: i32 = COLOR_COMBO_Y + EDIT_H + 8; // 116
+const CHECK_H: i32 = 20;
 const SMALL_BTN_GAP: i32 = 4;
 const SMALL_BTN_W: i32 = (FIELD_W - SMALL_BTN_GAP * 2) / 3; // 60
 const SMALL_BTN_H: i32 = 28;
-const SMALL_BTN_Y: i32 = COLOR_COMBO_Y + EDIT_H + 12; // 120
+const SMALL_BTN_Y: i32 = CHECK_Y + CHECK_H + 8; // 144
 const DIALOG_CLIENT_W: i32 = FIELD_X + FIELD_W + MARGIN; // 484
 const BUTTON_AREA_TOP: i32 = LIST_Y + LIST_H + MARGIN; // 224
 const BTN_W: i32 = 96;
@@ -203,6 +218,16 @@ impl DialogState {
             let _ = SendMessageW(combo, CB_SETCURSEL, Some(WPARAM(0)), None);
         }
 
+        ControlBuilder::new(window, dpi)
+            .class(w!("BUTTON"))
+            .text(&crate::fl!("dialog-tags-temporary"))
+            .style(WINDOW_STYLE(
+                WS_CHILD.0 | WS_VISIBLE.0 | BS_AUTOCHECKBOX as u32,
+            ))
+            .rect(FIELD_X, CHECK_Y, FIELD_W, CHECK_H)
+            .id(ID_CHECK_TEMPORARY)
+            .build()?;
+
         for (index, (id, label_key, x)) in [
             (ID_BTN_ADD, "dialog-tags-btn-add", FIELD_X),
             (
@@ -258,7 +283,7 @@ impl DialogState {
             add_string(
                 listbox,
                 LB_ADDSTRING,
-                &format!("{}  ({})", tag.name, color_label(tag.color)),
+                &format!("{}  ({})", tag_label(tag), color_label(tag.color)),
             );
         }
         // 削除で末尾が消えた場合は 1 つ手前へ寄せる。範囲外を渡すと選択なしになり、
@@ -271,6 +296,14 @@ impl DialogState {
                 let _ = SendMessageW(listbox, LB_SETCURSEL, Some(WPARAM(index)), None);
             }
             self.load_fields(window, index);
+        } else if tags.is_empty() {
+            // 最後の 1 件を削除した直後。選択が無い状態で「一時タグ」だけ前の選択の値を
+            // 残すと、次に押す「追加」へ意図せず引き継がれる（#1769）。
+            if let Ok(check) = unsafe { GetDlgItem(Some(window), ID_CHECK_TEMPORARY) } {
+                unsafe {
+                    let _ = SendMessageW(check, BM_SETCHECK, Some(WPARAM(0)), None);
+                }
+            }
         }
     }
 
@@ -292,6 +325,12 @@ impl DialogState {
                 .unwrap_or(0);
             unsafe {
                 let _ = SendMessageW(combo, CB_SETCURSEL, Some(WPARAM(pos)), None);
+            }
+        }
+        if let Ok(check) = unsafe { GetDlgItem(Some(window), ID_CHECK_TEMPORARY) } {
+            let state = if tag.temporary { BST_CHECKED } else { 0 };
+            unsafe {
+                let _ = SendMessageW(check, BM_SETCHECK, Some(WPARAM(state)), None);
             }
         }
     }
@@ -331,6 +370,14 @@ impl DialogState {
             .ok()
             .and_then(|i| TagColor::ALL.get(i).copied())
             .unwrap_or(TagColor::Gray)
+    }
+
+    /// 「一時タグ」チェックボックスの状態（#1769）。
+    fn temporary_checked(window: HWND) -> bool {
+        let Ok(check) = (unsafe { GetDlgItem(Some(window), ID_CHECK_TEMPORARY) }) else {
+            return false;
+        };
+        unsafe { SendMessageW(check, BM_GETCHECK, None, None).0 as usize == BST_CHECKED }
     }
 }
 
@@ -385,7 +432,11 @@ impl DialogHandler for DialogState {
             ID_BTN_ADD => {
                 // 名前が空のままの「追加」は無視する。名前の無いタグは一覧で見分けが付かない。
                 if let Some(name) = Self::entered_name(window) {
-                    self.store.create(&name, Self::selected_color(window));
+                    self.store.create_with(
+                        &name,
+                        Self::selected_color(window),
+                        Self::temporary_checked(window),
+                    );
                     self.changed = true;
                     let last = self.store.tags().len().saturating_sub(1);
                     self.populate(window, Some(last));
@@ -396,7 +447,33 @@ impl DialogHandler for DialogState {
                     (self.selected_tag_id(window), Self::entered_name(window))
                 {
                     let index = Self::selected_index(window);
-                    if self.store.update(&tag, &name, Self::selected_color(window)) {
+                    let make_temporary = Self::temporary_checked(window);
+                    let currently_temporary = self
+                        .store
+                        .tags()
+                        .iter()
+                        .find(|t| t.id == tag)
+                        .map(|t| t.temporary)
+                        .unwrap_or(false);
+                    // 降格（通常 → 一時）だけ確認を挟む。一時タグはディスクへ保存されず、
+                    // 終了時に付与ごと消えるため——削除の確認と同じ理由（#1769）。
+                    //
+                    // **確認はどの変更よりも先に取り、断られたら「更新」全体を取り消す。**
+                    // 名前・色だけ先に反映すると、キャンセルした操作の一部が `changed` 経由で
+                    // 閉じたときに保存される（PR#2248 レビュー P2）。入力欄は選択中のタグの
+                    // 現在値へ戻し、何が反映されなかったかを画面から読めるようにする。
+                    if !currently_temporary
+                        && make_temporary
+                        && !confirm_demote(window, &name, self.store.items_with(&tag).len())
+                    {
+                        if let Some(index) = index {
+                            self.load_fields(window, index);
+                        }
+                        return LRESULT(0);
+                    }
+                    let updated = self.store.update(&tag, &name, Self::selected_color(window));
+                    let temporary_changed = self.store.set_temporary(&tag, make_temporary);
+                    if updated || temporary_changed {
                         self.changed = true;
                         self.populate(window, index);
                     }
@@ -487,7 +564,7 @@ impl DialogHandler for DialogState {
 
 /// 各コントロールの 96dpi 基準の矩形。生成と DPI 変更時の再配置が**同じ表**を読む
 /// （別々に書くと、DPI を変えたときだけレイアウトが崩れる）。
-fn control_rects() -> [(i32, i32, i32, i32, i32); 9] {
+fn control_rects() -> [(i32, i32, i32, i32, i32); 10] {
     [
         (ID_LISTBOX, LIST_X, LIST_Y, LIST_W, LIST_H),
         (ID_LABEL_NAME, FIELD_X, NAME_LABEL_Y, FIELD_W, LABEL_H),
@@ -500,6 +577,7 @@ fn control_rects() -> [(i32, i32, i32, i32, i32); 9] {
             FIELD_W,
             COLOR_COMBO_DROPPED_H,
         ),
+        (ID_CHECK_TEMPORARY, FIELD_X, CHECK_Y, FIELD_W, CHECK_H),
         (ID_BTN_ADD, FIELD_X, SMALL_BTN_Y, SMALL_BTN_W, SMALL_BTN_H),
         (
             ID_BTN_UPDATE,
@@ -535,6 +613,26 @@ fn add_string(control: HWND, message: u32, text: &str) {
             Some(LPARAM(wide.as_ptr() as isize)),
         );
     }
+}
+
+/// 通常 → 一時への降格の確認（#1769）。降格すると `tags.toml` から即座に消え、終了時には
+/// 付与ごと破棄される——削除の確認と同じ理由で、付与件数を文面に出す。
+fn confirm_demote(window: HWND, name: &str, assigned: usize) -> bool {
+    let text = crate::fl!(
+        "dialog-tags-confirm-demote",
+        name = name,
+        count = assigned.to_string()
+    );
+    let title = crate::fl!("dialog-tags-confirm-demote-title");
+    let result = unsafe {
+        MessageBoxW(
+            Some(window),
+            &HSTRING::from(text),
+            &HSTRING::from(title),
+            MB_YESNO | MB_ICONWARNING,
+        )
+    };
+    result == MESSAGEBOX_RESULT(6) // IDYES
 }
 
 /// 削除の確認。付与件数を出すのは、0 件のタグを消すのと 50 件から外すのとで判断が変わるため。
@@ -582,5 +680,36 @@ mod tests {
             }
             assert!(y >= 0 && y + h <= DIALOG_CLIENT_H, "id={id} が縦にはみ出す");
         }
+    }
+
+    /// 「一時タグ」チェックボックスは色コンボ（閉じた高さ）の下、小ボタン帯の上に収まり、
+    /// どちらとも重ならないこと（#1769。詰め直したときの重なりで落ちる）。
+    #[test]
+    fn temporary_checkbox_sits_between_color_and_buttons() {
+        let rects: Vec<(i32, i32, i32, i32, i32)> = control_rects().to_vec();
+        let check = rects
+            .iter()
+            .find(|r| r.0 == ID_CHECK_TEMPORARY)
+            .expect("ID_CHECK_TEMPORARY の矩形が無い");
+        let (_, check_x, check_y, check_w, check_h) = *check;
+
+        // 色コンボは開いたときの高さで宣言されているので、閉じたときの高さ（EDIT_H）で見る。
+        let color_combo_bottom_closed = COLOR_COMBO_Y + EDIT_H;
+        assert!(
+            check_y >= color_combo_bottom_closed,
+            "チェックボックスが色コンボと重なる"
+        );
+
+        let small_btn_top = rects
+            .iter()
+            .find(|r| r.0 == ID_BTN_ADD)
+            .map(|r| r.2)
+            .expect("ID_BTN_ADD の矩形が無い");
+        assert!(
+            check_y + check_h <= small_btn_top,
+            "チェックボックスが小ボタン帯と重なる"
+        );
+
+        assert!(check_x >= 0 && check_x + check_w <= DIALOG_CLIENT_W);
     }
 }

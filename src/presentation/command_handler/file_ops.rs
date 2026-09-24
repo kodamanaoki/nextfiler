@@ -496,6 +496,11 @@ dispatch_commands! {
         TagController::handle_clear_tags(state);
     }
 
+    // 選択項目を新しい一時タグにまとめる（#1769）。
+    menu::IDM_TAGS_NEW_TEMPORARY => {
+        TagController::handle_new_temporary_tag(state);
+    }
+
     menu::IDM_UNPIN => {
         FileOperationController::handle_unpin_tree_node(state, window);
     }

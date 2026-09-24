@@ -147,16 +147,19 @@ fn tags_submenu(
         for (index, tag) in tags[..shown].iter().enumerate() {
             // チェックと可否はクイック付与ポップアップと同じ判定を通す（#1455）。
             let shape = TagController::menu_state(state, &targets, &tag.id);
+            let label = crate::infrastructure::tag_aggregate_filesystem::tag_label(tag);
             builder = builder.add_check_item(
                 menu::TAG_CMD_FIRST + index,
-                &TagController::menu_label(index, &tag.name),
+                &TagController::menu_label(index, &label),
                 shape.checked,
                 shape.enabled,
             );
         }
     }
-    // 「すべてのタグを外す」の可否はクイック付与ポップアップと同じ判定を通す（#1410）。
-    let builder = TagController::add_clear_item(builder.add_separator(), state, &targets);
+    // 「新しい一時タグにまとめる」/「すべてのタグを外す」の可否はクイック付与ポップアップと
+    // 同じ判定を通す（#1769 / #1410）。
+    let builder = TagController::add_temporary_item(builder.add_separator(), &targets);
+    let builder = TagController::add_clear_item(builder, state, &targets);
     Some(
         builder
             .add_item(menu::IDM_TAGS_MANAGE, &crate::fl!("menu-tags-manage"))

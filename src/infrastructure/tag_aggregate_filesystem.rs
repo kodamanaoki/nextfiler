@@ -48,7 +48,7 @@ use crate::application::tag_manager::TagManager;
 use crate::domain::error::AppError;
 use crate::domain::file_system::{FileItem, FileSystem, FileType, ListingSink, RelativeLocation};
 use crate::domain::fs_resolver::{LocationFileSystemResolver, ScopedLocationResolver};
-use crate::domain::tag::{TagId, TagStore};
+use crate::domain::tag::{Tag, TagId, TagStore};
 use crate::domain::virtual_path::{TAG_URL_PREFIX, VirtualPath, is_pseudo_root_path};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -77,8 +77,9 @@ pub fn build_tag_children(store: &Option<Arc<TagManager>>) -> Vec<FileItem> {
         .tags()
         .into_iter()
         .map(|tag| {
+            let label = tag_label(&tag);
             FileItem::new(
-                tag.name,
+                label,
                 PathBuf::from(tag_location(&tag.id)),
                 FileType::Directory,
                 0,
@@ -94,6 +95,23 @@ fn tag_location(id: &TagId) -> String {
     format!("{TAG_URL_PREFIX}{id}")
 }
 
+/// タグを**場所・選択肢として出す面**の表示名（#1769）。一時タグなら
+/// `tag-temporary-label`（`{ $name }（一時）`）を、そうでなければ素の名前を返す。
+///
+/// 通す面は [`build_tag_children`]（ツリーの「タグ」直下）と [`tag_display_name`]
+/// （タブ名・パンくず経由）——タグを場所や選択肢として選ばせる箇所。**項目側の表示**
+/// （バッジ・「タグ」列・インフォチップ、いずれも [`TagStore::tags_for`] /
+/// [`TagStore::tags_for_item`] が返す [`Tag`] の `name` を直接使う）と `tag:` 検索
+/// （`TagRule` の条件照合）は素の名前のまま——項目に何十個も並ぶ場所で毎回「（一時）」を
+/// 付けると読みづらく、検索条件の一致にも一時かどうかは関係ないため。
+pub fn tag_label(tag: &Tag) -> String {
+    if tag.temporary {
+        crate::fl!("tag-temporary-label", name = tag.name.as_str())
+    } else {
+        tag.name.clone()
+    }
+}
+
 /// タグの**名前**を定義表から引く（#1318）。`tag://{id}` の URL は安定 ID しか持たないので、
 /// 名前はここを通さないと出せない。
 ///
@@ -103,10 +121,12 @@ fn tag_location(id: &TagId) -> String {
 ///
 /// 定義が見つからなければ ID へフォールバックする。開いたままタグを削除した場合に通る経路で、
 /// 空文字を返さないのが要点（名前の無い項目は描画側で扱いに困る, #487）。
+///
+/// 一時タグ（#1769）は [`tag_label`] を通した表示名（`… （一時）`）を返す。
 pub fn tag_display_name(store: Option<&TagManager>, id: &TagId) -> String {
     store
         .and_then(|s| s.tags().into_iter().find(|t| &t.id == id))
-        .map(|t| t.name)
+        .map(|t| tag_label(&t))
         .filter(|n| !n.is_empty())
         .unwrap_or_else(|| id.to_string())
 }
@@ -696,6 +716,34 @@ mod tests {
     #[test]
     fn tag_children_are_empty_without_a_store() {
         assert!(build_tag_children(&None).is_empty());
+    }
+
+    /// 一時タグ（#1769）は「タグ」直下の項目名にも `tag_display_name` の戻り値にも
+    /// `tag-temporary-label` が掛かる。場所・選択肢として出す面のラベルが揃うことを見る。
+    #[test]
+    fn temporary_tags_are_labelled_in_children_and_display_name() {
+        let store = Arc::new(TagManager::new());
+        let temp = store
+            .create_temporary(&["file:///C:/work/a.txt".to_string()])
+            .unwrap();
+
+        let items = build_tag_children(&Some(store.clone()));
+        let expected = crate::fl!("tag-temporary-label", name = temp.name.as_str());
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].name, expected);
+
+        assert_eq!(tag_display_name(Some(&store), &temp.id), expected);
+    }
+
+    /// 通常タグは素の名前のまま——`tag-temporary-label` を掛けるのは一時タグだけ。
+    #[test]
+    fn plain_tags_keep_their_name() {
+        let store = Arc::new(TagManager::new());
+        let plain = store.create("作業中", TagColor::Red).id;
+
+        let items = build_tag_children(&Some(store.clone()));
+        assert_eq!(items[0].name, "作業中");
+        assert_eq!(tag_display_name(Some(&store), &plain), "作業中");
     }
 
     // ─── 集約の列挙 ─────────────────────────────────────────────────────────
