@@ -296,6 +296,14 @@ impl DialogState {
                 let _ = SendMessageW(listbox, LB_SETCURSEL, Some(WPARAM(index)), None);
             }
             self.load_fields(window, index);
+        } else if tags.is_empty() {
+            // 最後の 1 件を削除した直後。選択が無い状態で「一時タグ」だけ前の選択の値を
+            // 残すと、次に押す「追加」へ意図せず引き継がれる（#1769）。
+            if let Ok(check) = unsafe { GetDlgItem(Some(window), ID_CHECK_TEMPORARY) } {
+                unsafe {
+                    let _ = SendMessageW(check, BM_SETCHECK, Some(WPARAM(0)), None);
+                }
+            }
         }
     }
 
@@ -440,9 +448,28 @@ impl DialogHandler for DialogState {
                 {
                     let index = Self::selected_index(window);
                     let updated = self.store.update(&tag, &name, Self::selected_color(window));
-                    let temporary_changed = self
+                    let mut make_temporary = Self::temporary_checked(window);
+                    let currently_temporary = self
                         .store
-                        .set_temporary(&tag, Self::temporary_checked(window));
+                        .tags()
+                        .iter()
+                        .find(|t| t.id == tag)
+                        .map(|t| t.temporary)
+                        .unwrap_or(false);
+                    // 降格（通常 → 一時）だけ確認を挟む。一時タグはディスクへ保存されず、
+                    // 終了時に付与ごと消えるため——削除の確認と同じ理由（#1769）。
+                    if !currently_temporary
+                        && make_temporary
+                        && !confirm_demote(window, &name, self.store.items_with(&tag).len())
+                    {
+                        make_temporary = false;
+                        if let Ok(check) = unsafe { GetDlgItem(Some(window), ID_CHECK_TEMPORARY) } {
+                            unsafe {
+                                let _ = SendMessageW(check, BM_SETCHECK, Some(WPARAM(0)), None);
+                            }
+                        }
+                    }
+                    let temporary_changed = self.store.set_temporary(&tag, make_temporary);
                     if updated || temporary_changed {
                         self.changed = true;
                         self.populate(window, index);
@@ -583,6 +610,26 @@ fn add_string(control: HWND, message: u32, text: &str) {
             Some(LPARAM(wide.as_ptr() as isize)),
         );
     }
+}
+
+/// 通常 → 一時への降格の確認（#1769）。降格すると `tags.toml` から即座に消え、終了時には
+/// 付与ごと破棄される——削除の確認と同じ理由で、付与件数を文面に出す。
+fn confirm_demote(window: HWND, name: &str, assigned: usize) -> bool {
+    let text = crate::fl!(
+        "dialog-tags-confirm-demote",
+        name = name,
+        count = assigned.to_string()
+    );
+    let title = crate::fl!("dialog-tags-confirm-demote-title");
+    let result = unsafe {
+        MessageBoxW(
+            Some(window),
+            &HSTRING::from(text),
+            &HSTRING::from(title),
+            MB_YESNO | MB_ICONWARNING,
+        )
+    };
+    result == MESSAGEBOX_RESULT(6) // IDYES
 }
 
 /// 削除の確認。付与件数を出すのは、0 件のタグを消すのと 50 件から外すのとで判断が変わるため。

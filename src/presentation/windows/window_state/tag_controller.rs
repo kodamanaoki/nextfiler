@@ -330,8 +330,12 @@ impl TagController {
 
     /// クイック付与ポップアップの項目を積む。
     ///
-    /// 並びとチェックの規則は右クリックの「タグ」サブメニューと同じ（`tags_submenu`）。
-    /// 違うのはラベルの番号と、末尾に「すべてのタグを外す」を置くことだけ。
+    /// 並びとチェックの規則は右クリックの「タグ」サブメニュー（`tags_submenu`）と同じ。
+    /// 「新しい一時タグにまとめる」（[`add_temporary_item`](Self::add_temporary_item)）と
+    /// 「すべてのタグを外す」（[`add_clear_item`](Self::add_clear_item)）は両方が共通に持つ。
+    /// 違うのは、タグ項目のラベルに数字の番号が付くことと、末尾に「見つからない付与の掃除」
+    /// （`IDM_TAGS_SWEEP`）が**無い**ことの 2 点だけ——あちらは走査を伴う手入れ操作なので、
+    /// クイック付与のような一発操作の並びには置かない。
     /// **対象は呼び出し側が 1 回だけ求めたものを渡す**（[`selected_targets`](Self::selected_targets)
     /// の doc）。ここで求め直すと、可否判定のぶんと合わせて 1 回開くごとに 2 度導出することになる。
     fn build_quick_menu(
@@ -1398,5 +1402,77 @@ mod tests {
     fn new_temporary_item_is_disabled_without_targets() {
         assert!(!TagController::temporary_item_enabled(&[]));
         assert!(TagController::temporary_item_enabled(&[target("a")]));
+    }
+
+    /// `handle_new_temporary_tag` は `persist_and_refresh` を通すので、`next_id`（採番
+    /// カウンター）は保存されるが、一時タグ自身は `snapshot()` が除くので `tags.toml` に
+    /// 載らない（#1769）。
+    ///
+    /// 消して走らせたら (b) が落ちることを確かめてから戻した
+    /// （`Self::persist_and_refresh(state);` を消し、テストは red → 元へ戻す）。
+    #[test]
+    fn new_temporary_tag_saves_the_id_counter_but_not_the_tag() {
+        use crate::domain::config::AppConfig;
+        use crate::domain::file_system::FileType;
+        use crate::infrastructure::tag_repository::TagRepository;
+        use crate::presentation::itemviews::tag_badges::TagState;
+        use crate::presentation::theme::color_tokens::{AccentColors, ColorTokens};
+        use crate::presentation::windows::window_state::pane_test_support::create_test_state_with_fs;
+        use crate::tests::mocks::MockListView;
+
+        let fs = crate::tests::mocks::MockFileSystem::new(Vec::new());
+        let mut state = create_test_state_with_fs(Arc::new(fs));
+
+        let store = Arc::new(TagManager::new());
+        state.ui.tags = TagState::new(store.clone());
+        state.ui.tags.refresh_colors(
+            &ColorTokens::new(false, AccentColors::DEFAULT),
+            &AppConfig::default(),
+        );
+
+        let dir = tempfile::tempdir().expect("一時ディレクトリを作れるはず");
+        let repo = Arc::new(TagRepository::new(dir.path().join("tags.toml")));
+        state.services.tag_repository = Some(repo.clone());
+
+        // アクティブペインの一覧に 1 件だけ置いて選択する。
+        let item = FileItem::new(
+            "a.txt".to_string(),
+            PathBuf::from(r"C:\a.txt"),
+            FileType::File,
+            0,
+            None,
+            0,
+        );
+        let lv = MockListView::new();
+        *lv.model_items.lock().unwrap() = vec![item];
+        *lv.item_count.lock().unwrap() = 1;
+        lv.checked_indices.lock().unwrap().push(0);
+        state.ui.pane_manager.panes[0].active_tab_mut().list_view = Some(Box::new(lv));
+
+        TagController::handle_new_temporary_tag(&mut state);
+
+        let (loaded, failure) = repo.load();
+        assert!(
+            failure.is_none(),
+            "保存した tags.toml が読めない: {failure:?}"
+        );
+        assert!(
+            loaded.tags.is_empty(),
+            "一時タグは tags.toml に載らない: {:?}",
+            loaded.tags
+        );
+        // 作った一時タグの番号（`t{n}`）を越えていること。越えていなければ、次回起動で
+        // 作った通常タグが同じ番号を再利用する。
+        let temp_number: u32 = store.tags()[0]
+            .id
+            .as_str()
+            .trim_start_matches('t')
+            .parse()
+            .expect("一時タグは t{n} の形で採番される");
+        assert!(
+            loaded.next_id > temp_number,
+            "next_id（採番カウンター）は一時タグの番号を越えて保存される: {} <= {temp_number}",
+            loaded.next_id
+        );
     }
 }
