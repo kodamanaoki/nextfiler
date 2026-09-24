@@ -972,6 +972,61 @@ fn unattended_skip_keeps_the_source_of_what_it_did_not_move() {
     assert!(dest_dir.join("fresh.txt").exists());
 }
 
+/// **別名で運んだフォルダーの配下の行は、別名の下を指す**（#2246）。
+///
+/// 別名でコピー（#1473）はフォルダーにも効く。宛先に既に在る別名の器 `dest\renamed` へ
+/// 無人モードのスキップでマージし、その中で衝突した `hit.txt` を外すと、一覧に 1 行残る。その行の
+/// `rel_dir` が実名 `box` から始まると、再試行は別名で作った `dest\renamed\` ではなく
+/// 存在しない `dest\box\` を作ってそこへ落ちる。
+#[test]
+fn renamed_folder_skip_rows_are_placed_under_the_dest_name() {
+    use crate::domain::job_ui::UnattendedPolicy;
+
+    let _com = ComScope::new();
+    let temp_dir = TempDir::new().expect("temp dir");
+    let src_box = temp_dir.path().join("source").join("box");
+    let dest_dir = temp_dir.path().join("dest");
+    let dest_renamed = dest_dir.join("renamed");
+    std::fs::create_dir_all(&src_box).expect("source box");
+    std::fs::create_dir_all(&dest_renamed).expect("dest renamed");
+    let hit = src_box.join("hit.txt");
+    std::fs::write(&hit, b"NEW").expect("write hit");
+    std::fs::write(src_box.join("fresh.txt"), b"NEW").expect("write fresh");
+    std::fs::write(dest_renamed.join("hit.txt"), b"OLD").expect("write dest hit");
+
+    let (outcome, result) = transfer::copy_items_partial(
+        std::slice::from_ref(&src_box),
+        Some(&[Some("renamed".to_string())]),
+        &dest_dir,
+        None,
+        None,
+        None,
+        transfer::ConflictHandling::unattended(UnattendedPolicy::Skip),
+    );
+    result.expect("スキップした項目は取りこぼしとして報告しない");
+
+    // 前提: 別名の器へマージされ、実名の器は作られていない。
+    assert!(dest_renamed.join("fresh.txt").exists());
+    assert!(!dest_dir.join("box").exists(), "実名の器を作っている");
+
+    let row = outcome
+        .unfinished
+        .iter()
+        .find(|u| u.name == "hit.txt")
+        .unwrap_or_else(|| {
+            panic!(
+                "スキップした hit.txt が一覧に無い: {:?}",
+                outcome.unfinished
+            )
+        });
+    assert_eq!(row.top_src, src_box, "owner は投入したフォルダー");
+    assert_eq!(
+        row.rel_dir,
+        vec!["renamed".to_string()],
+        "置き場所の先頭は器が宛先で名乗る名前"
+    );
+}
+
 /// 既存フォルダーへ**移動**したとき、空になった出所フォルダーが残らない（PR#1909 の P2）。
 ///
 /// マージのために降りたフォルダーは子だけが `MoveItem` に積まれ、フォルダー自身は移動され

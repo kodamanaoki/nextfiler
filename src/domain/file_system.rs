@@ -1116,9 +1116,16 @@ pub struct UnfinishedItem {
     pub top_src: PathBuf,
     /// 宛先の下に切るサブフォルダーのセグメント列（[`TransferSource::rel_dir`] と同じ意味）。
     ///
-    /// **トップレベル項目の名前から始まる。** `box` を運んで `box/inner/b.txt` が残ったなら
-    /// `["box", "inner"]`——再試行の着地点が `宛先/box/inner/b.txt` になる。空 ＝ 宛先直下
-    /// （トップレベル項目そのもの）。
+    /// **トップレベル項目が宛先で名乗る名前から始まる**——`dest_name` があればそれ、無ければ
+    /// 実名。`box` を運んで `box/inner/b.txt` が残ったなら `["box", "inner"]`——再試行の
+    /// 着地点が `宛先/box/inner/b.txt` になる。`box` を別名 `renamed`（#1473）で運んだなら
+    /// `["renamed", "inner"]`（実名を積むと、別名で作った器ではなく存在しない `宛先/box/` へ
+    /// 落ちる。#2246）。空 ＝ 宛先直下（トップレベル項目そのもの）。
+    ///
+    /// 記録する経路はこの規約でそろえてある: ストリーミング転送の `copy_one_item`
+    /// （`placed_name`）、ローカル同士のネイティブ転送の `attribute_to_top_level`
+    /// （投入時の `dest_names` と対にしたトップレベル列）、集中複写 / 保持フィルター /
+    /// 除外の分解を行う `flatten_descend`（`base`）。
     ///
     /// # 読み方は引き当てた owner の `descend` が決める
     ///
