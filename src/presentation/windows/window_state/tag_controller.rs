@@ -342,33 +342,17 @@ impl TagController {
         state: &WindowState,
         targets: &[TagTarget],
     ) -> Option<crate::presentation::components::menu_builder::MenuBuilder> {
-        use crate::presentation::components::menu::{TAG_CMD_CAPACITY, TAG_CMD_FIRST};
         use crate::presentation::components::menu_builder::{MenuBuilder, MenuIconStyle};
         use crate::presentation::components::popup_menu::MenuPopupStyle;
 
         let theme = &state.ui.theme_state.theme;
-        let mut builder = MenuBuilder::new_popup()
+        let builder = MenuBuilder::new_popup()
             .ok()?
             .with_icon_style(MenuIconStyle::from_tokens(theme.colors(), theme.scale(16)))
             .with_style(MenuPopupStyle::from_theme(theme));
 
-        let tags = Self::tags(state);
-        let shown = tags.len().min(TAG_CMD_CAPACITY);
-        if shown == 0 {
-            // 0 件でも開く。「タグの管理...」が同じポップアップにあるので、ここから作れる。
-            builder = builder.add_disabled_item(0, &crate::fl!("menu-tags-empty"));
-        } else {
-            for (index, tag) in tags[..shown].iter().enumerate() {
-                let shape = Self::menu_state(state, targets, &tag.id);
-                let label = crate::infrastructure::tag_aggregate_filesystem::tag_label(tag);
-                builder = builder.add_check_item(
-                    TAG_CMD_FIRST + index,
-                    &Self::menu_label(index, &label),
-                    shape.checked,
-                    shape.enabled,
-                );
-            }
-        }
+        // 0 件でも開く。「タグの管理...」が同じポップアップにあるので、ここから作れる。
+        let builder = Self::add_tag_items(builder, state, targets);
         let builder = Self::add_temporary_item(builder.add_separator(), targets);
         let builder = Self::add_clear_item(builder, state, targets);
         Some(
@@ -382,6 +366,50 @@ impl TagController {
                     &crate::fl!("menu-tags-rules"),
                 ),
         )
+    }
+
+    /// タグ項目を帯（`TAG_CMD_FIRST + index`）で積む（#1317 / #1410 / #2251）。
+    ///
+    /// 右クリックの「タグ」サブメニューとクイック付与ポップアップの**両方**がここを通る。
+    /// 並び・チェック・可否・番号付け・溢れの扱いを 2 か所に書くと、片方だけ上限や表示が
+    /// ずれる。
+    ///
+    /// - 0 件なら「タグがありません」を無効項目で出す（空のメニューは理由が分からない）。
+    /// - 帯（[`TAG_CMD_CAPACITY`](crate::presentation::components::menu::TAG_CMD_CAPACITY)）に
+    ///   載りきらない分は載せず、件数を無効項目で示す（[`band_split`]）。黙って落とすと、
+    ///   作ったはずのタグ（とりわけ作成順で末尾に来る一時タグ #1769）がどこにも見当たらない。
+    ///
+    /// **対象は呼び出し側が 1 回だけ求めたものを渡す**（[`selected_targets`](Self::selected_targets)
+    /// の doc）。
+    pub fn add_tag_items(
+        mut builder: crate::presentation::components::menu_builder::MenuBuilder,
+        state: &WindowState,
+        targets: &[TagTarget],
+    ) -> crate::presentation::components::menu_builder::MenuBuilder {
+        use crate::presentation::components::menu::TAG_CMD_FIRST;
+
+        let (shown, dropped) = band_split(Self::tags(state));
+        if shown.is_empty() {
+            return builder.add_disabled_item(0, &crate::fl!("menu-tags-empty"));
+        }
+        for (index, tag) in shown.iter().enumerate() {
+            // チェックと可否はどちらのメニューでも同じ判定を通す（#1455）。
+            let shape = Self::menu_state(state, targets, &tag.id);
+            let label = crate::infrastructure::tag_aggregate_filesystem::tag_label(tag);
+            builder = builder.add_check_item(
+                TAG_CMD_FIRST + index,
+                &Self::menu_label(index, &label),
+                shape.checked,
+                shape.enabled,
+            );
+        }
+        if dropped > 0 {
+            // 無効項目の id は「何も選ばれなかった」と同じ 0 にする（ユーザーコマンドの
+            // ランチャー #867 と同じ作法）。
+            builder =
+                builder.add_disabled_item(0, &crate::fl!("menu-tags-truncated", count = dropped));
+        }
+        builder
     }
 
     /// [`add_temporary_item`](Self::add_temporary_item) の可否判定（#1769）。対象が 1 件も
@@ -971,10 +999,25 @@ fn confirm_sweep(window: HWND, count: usize) -> bool {
     result == MESSAGEBOX_RESULT(6) // IDYES
 }
 
+/// タグ一覧を帯（[`TAG_CMD_CAPACITY`](crate::presentation::components::menu::TAG_CMD_CAPACITY)）
+/// に載る分と、載りきらなかった件数に分ける（#2251）。
+///
+/// 載る分は**先頭から**取る。帯 id は並び順 index なので、受信側
+/// （[`TagController::handle_toggle_tag`]）が引き直す [`TagController::tags`] の先頭部分と
+/// 一致していなければならない——途中を間引いたり並べ替えたりすると、選んだのと別のタグが付く。
+fn band_split(mut tags: Vec<Tag>) -> (Vec<Tag>, usize) {
+    use crate::presentation::components::menu::TAG_CMD_CAPACITY;
+
+    let dropped = tags.len().saturating_sub(TAG_CMD_CAPACITY);
+    tags.truncate(TAG_CMD_CAPACITY);
+    (tags, dropped)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        TagController, TagTarget, collect_missing_keys, is_confirmed_missing, menu_state_for,
+        TagController, TagTarget, band_split, collect_missing_keys, is_confirmed_missing,
+        menu_state_for,
     };
     use crate::application::tag_manager::TagManager;
     use crate::application::tag_rule::TagRule;
@@ -1474,5 +1517,53 @@ mod tests {
             "next_id（採番カウンター）は一時タグの番号を越えて保存される: {} <= {temp_number}",
             loaded.next_id
         );
+    }
+
+    /// `n` 件のタグ（作成順）。
+    fn tags_of(n: usize) -> Vec<crate::domain::tag::Tag> {
+        let store = TagManager::new();
+        for i in 0..n {
+            store.create(&format!("tag{i}"), TagColor::Red);
+        }
+        store.tags()
+    }
+
+    /// 旧来の 64 枠を超えた 65 件目も帯に載ること（#2251）。
+    ///
+    /// 64 枠のままだと 65 件目——作ったばかりの一時タグ（#1769）は作成順で必ずここに来る——が
+    /// 右クリックの「タグ」からもクイック付与からも付け外しできない。
+    #[test]
+    fn band_split_keeps_65th_tag() {
+        let tags = tags_of(65);
+        let last = tags.last().map(|t| t.id.clone());
+        let (shown, dropped) = band_split(tags);
+        assert_eq!(shown.len(), 65);
+        assert_eq!(dropped, 0);
+        assert_eq!(shown.last().map(|t| t.id.clone()), last);
+    }
+
+    /// 帯に載りきらない分は**先頭から**載せ、溢れた件数を返すこと（#2251）。
+    ///
+    /// 帯 id は並び順 index なので、載せる分は受信側が引き直す一覧の先頭部分と一致して
+    /// いなければならない。末尾の載った項目は帯の末尾 id に当たる。
+    #[test]
+    fn band_split_reports_overflow_beyond_capacity() {
+        use crate::presentation::components::menu::{
+            TAG_CMD_CAPACITY, TAG_CMD_FIRST, TAG_CMD_LAST,
+        };
+
+        let tags = tags_of(TAG_CMD_CAPACITY + 3);
+        let head: Vec<TagId> = tags[..TAG_CMD_CAPACITY]
+            .iter()
+            .map(|t| t.id.clone())
+            .collect();
+        let (shown, dropped) = band_split(tags);
+        assert_eq!(dropped, 3);
+        assert_eq!(
+            shown.iter().map(|t| t.id.clone()).collect::<Vec<_>>(),
+            head,
+            "載せる分は一覧の先頭部分そのもの"
+        );
+        assert_eq!(TAG_CMD_FIRST + shown.len() - 1, TAG_CMD_LAST);
     }
 }
