@@ -5065,6 +5065,32 @@ fn child_for_listing_item_of_a_search_hit_is_the_row_location() {
     );
 }
 
+/// 検索ビューの `join` は**名前を基点の直下に置く**だけで、行の所在は組まない（#2249）。
+///
+/// 前者は移動先ダイアログの相対名・新規フォルダーの予定パスが頼る契約（`parent()` が基点を
+/// 返すのと対）。後者を取り違えて `current.join(&item.name)` で行を開くと、基点より深い行が
+/// 基点直下に化ける（#1715）。行は `child_for_listing_item` を通すこと——その値は
+/// `child_for_listing_item_of_a_search_hit_is_the_row_location` が縛る。
+#[test]
+fn joining_under_a_search_places_the_name_directly_under_the_base() {
+    let base = VirtualPath::Physical(PathBuf::from(r"C:\Work"));
+    let search = VirtualPath::Search {
+        base: Box::new(base.clone()),
+        query: Box::new(SearchQuery::new("Hit")),
+    };
+
+    assert_eq!(
+        search.expect_join("Hit"),
+        base.expect_join("Hit"),
+        "基点直下の名前になる"
+    );
+    assert_eq!(
+        search.expect_parent("検索の親"),
+        base,
+        "親も基点（join と対）"
+    );
+}
+
 /// 検索結果の行を**開く**とき、基底 FS の境界パスからロケーションを復元する（#1774）。
 ///
 /// SFTP / FTP / WebDAV / S3 / アーカイブの行が持つのはスキームを含まない境界パスなので、
