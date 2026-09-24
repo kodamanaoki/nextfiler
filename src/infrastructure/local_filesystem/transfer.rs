@@ -1106,6 +1106,9 @@ struct ShellPlacements<'a> {
     /// 出所 → 実宛先。同じ出所が複数あるのは入れ子の選択（`box` と `box\inner` を同時に
     /// 運ぶと `inner` が `宛先\box\inner` と `宛先\inner` の 2 か所へ写る）。
     by_src: std::collections::HashMap<&'a Path, Vec<&'a Path>>,
+    /// `dest` の照合キー（[`match_key`]）。表記がそろっていれば引かずに済むので、要る
+    /// ときまで作らない（1 回ごとに `GetLongPathNameW` を呼ぶ。#2042）。
+    dest_key: std::cell::OnceCell<Vec<u16>>,
 }
 
 impl<'a> ShellPlacements<'a> {
@@ -1118,7 +1121,35 @@ impl<'a> ShellPlacements<'a> {
                 .or_default()
                 .push(placed.as_path());
         }
-        Self { dest, by_src }
+        Self {
+            dest,
+            by_src,
+            dest_key: std::cell::OnceCell::new(),
+        }
+    }
+
+    /// 実宛先 `placed` が宛先フォルダーから `depth` 段下にあるなら、その `depth` 段の名前。
+    ///
+    /// **宛先フォルダーとの一致は [`match_key`] で見る。** シェルは長形・実際の大文字小文字で
+    /// 報告するが、`dest` は利用者が渡した表記のまま（8.3 短縮名や大文字小文字違いがありうる。
+    /// `match_key` の doc）。表記どおりの `strip_prefix` では外れて要求名へ倒れ、直したはずの
+    /// 「既存の `宛先\box\` へ混ざる」が黙って戻る（PR のセルフレビュー）。名前そのものは
+    /// `placed` の末尾から採るので、シェルが名乗った綴りのまま残る。
+    fn segments_below_dest(&self, placed: &Path, depth: usize) -> Option<Vec<String>> {
+        let mut segments: Vec<String> = placed
+            .components()
+            .rev()
+            .take(depth)
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect();
+        if segments.len() != depth {
+            return None;
+        }
+        segments.reverse();
+        let parent = placed.ancestors().nth(depth)?;
+        let same = parent == self.dest
+            || match_key(parent) == *self.dest_key.get_or_init(|| match_key(self.dest));
+        same.then_some(segments)
     }
 
     /// `top` を器として運んだ `src` の置き場所を、**`src` のいちばん深い捕捉済み祖先**の
@@ -1131,8 +1162,9 @@ impl<'a> ShellPlacements<'a> {
     /// 写しの実宛先は `top` の親から見た出所と同じ段数を持つ。入れ子の選択で `宛先\box\inner`
     /// と `宛先\inner` が並んだとき、`top = box\inner` の行が採るのは段数 1 の後者だけ。
     ///
-    /// 捕捉した実宛先が宛先フォルダーの下に無い（表記の違いで `strip_prefix` できない）ときも
-    /// 採らない。どちらも `None` を返し、呼び出し側は要求どおりの名前へ倒す。
+    /// 捕捉した実宛先が宛先フォルダーの下に無いときも採らない（表記の違いは
+    /// [`Self::segments_below_dest`] が吸収する）。どちらも `None` を返し、呼び出し側は
+    /// 要求どおりの名前へ倒す。
     fn placed_dir(&self, top: &Path, src: &Path) -> Option<Vec<String>> {
         let top_parent = top.parent()?;
         let rel: Vec<String> = src
@@ -1148,15 +1180,10 @@ impl<'a> ShellPlacements<'a> {
             }
             let depth = rel.len() - depth_from_src;
             let Some(placed) = self.by_src.get(ancestor).and_then(|placed| {
-                placed.iter().rev().find_map(|p| {
-                    let segments: Vec<String> = p
-                        .strip_prefix(self.dest)
-                        .ok()?
-                        .components()
-                        .map(|c| c.as_os_str().to_string_lossy().into_owned())
-                        .collect();
-                    (segments.len() == depth).then_some(segments)
-                })
+                placed
+                    .iter()
+                    .rev()
+                    .find_map(|p| self.segments_below_dest(p, depth))
             }) else {
                 continue;
             };
@@ -2097,6 +2124,24 @@ mod tests {
         );
         assert_eq!(item.top_src, PathBuf::from("C:\\src\\box\\inner"));
         assert_eq!(item.rel_dir, segs(&["inner - コピー"]));
+    }
+
+    /// **宛先フォルダーの表記違いでは要求名へ倒れない。** 利用者が渡した宛先（8.3 短縮名や
+    /// 大文字小文字違い）とシェルが報告する長形がずれても、[`match_key`] で同じフォルダーと
+    /// 見る。表記どおりに比べると `["box", …]` へ黙って戻り、既存の `dest\box\` へ混ざる。
+    /// 名前はシェルが名乗った綴りのまま採る。
+    #[test]
+    fn a_differently_spelled_destination_still_matches_the_capture() {
+        let tops = unnamed(&["C:\\src\\box"]);
+        let captured = caps(&[("C:\\src\\box", "C:\\Dest\\box - コピー")]);
+        let placements = ShellPlacements::new(Path::new("c:\\DEST"), &captured);
+        let item = attribute_to_top_level(
+            &tops,
+            &placements,
+            PathBuf::from("C:\\src\\box\\a.txt"),
+            UnfinishedKind::Skipped,
+        );
+        assert_eq!(item.rel_dir, segs(&["box - コピー"]));
     }
 
     /// **器の外の写しは見ない。** トップレベル項目自身の行（`src == top`）は、捕捉が
