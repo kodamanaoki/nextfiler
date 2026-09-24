@@ -123,7 +123,7 @@ fn new_item_submenu(
 ///
 /// id は [`TagController::tags`] の並び順から `TAG_CMD_FIRST + index` で振る。**実行側も同じ
 /// 関数を index で引く**ので、対応表をどこかへ控える必要はない（#884 / #867 と同じ作法）。
-/// 帯（64 枠）に収まらない分は載せない。
+/// 帯（1024 枠）に収まらない分は載せず、件数を無効項目で示す（#2251）。
 ///
 /// `HMENU` の確保に失敗したときは `None`（呼び出し側はサブメニューごと省く）。
 fn tags_submenu(
@@ -133,29 +133,13 @@ fn tags_submenu(
     use crate::presentation::components::menu_builder::MenuBuilder;
     use crate::presentation::windows::window_state::TagController;
 
-    let mut builder = MenuBuilder::new_popup().ok()?.with_icon_style(icon_style);
-    let tags = TagController::tags(state);
-    let shown = tags.len().min(menu::TAG_CMD_CAPACITY);
+    let builder = MenuBuilder::new_popup().ok()?.with_icon_style(icon_style);
     // 選択項目のキーは**ここで 1 回だけ**求める。タグごとに求め直すと選択数 × タグ数の
     // 導出になり、大きなフォルダーで全選択して右クリックすると体感で止まる。
     let targets = TagController::selected_targets(state);
-    if shown == 0 {
-        // 「タグがありません」を無効項目として出す。空のサブメニューは、開いても何も無い
-        // 理由が分からない。
-        builder = builder.add_disabled_item(0, &crate::fl!("menu-tags-empty"));
-    } else {
-        for (index, tag) in tags[..shown].iter().enumerate() {
-            // チェックと可否はクイック付与ポップアップと同じ判定を通す（#1455）。
-            let shape = TagController::menu_state(state, &targets, &tag.id);
-            let label = crate::infrastructure::tag_aggregate_filesystem::tag_label(tag);
-            builder = builder.add_check_item(
-                menu::TAG_CMD_FIRST + index,
-                &TagController::menu_label(index, &label),
-                shape.checked,
-                shape.enabled,
-            );
-        }
-    }
+    // タグ項目（0 件・帯から溢れた分の表示を含む）はクイック付与ポップアップと同じ関数で
+    // 積む（#1455 / #2251）。
+    let builder = TagController::add_tag_items(builder, state, &targets);
     // 「新しい一時タグにまとめる」/「すべてのタグを外す」の可否はクイック付与ポップアップと
     // 同じ判定を通す（#1769 / #1410）。
     let builder = TagController::add_temporary_item(builder.add_separator(), &targets);

@@ -784,9 +784,18 @@ pub const USER_CMD_CAPACITY: usize = USER_CMD_LAST - USER_CMD_FIRST + 1;
 ///
 /// 帯は他のどの帯とも重ならない位置に置く（`command_bands_are_mutually_disjoint`）。
 pub const TAG_CMD_FIRST: usize = 0x3000;
-/// ファイルタグ帯の末尾（64 枠）。タグは 1 つのポップアップに並べて選ぶものなので、
-/// ユーザー定義コマンド帯と同じ広さで足りる。溢れた分はメニューに載せない。
-pub const TAG_CMD_LAST: usize = TAG_CMD_FIRST + 0x3F;
+/// ファイルタグ帯の末尾（1024 枠, #2251）。
+///
+/// タグは利用者が作った数だけあり、一時タグ（#1769）は作成順で常に末尾に来る。以前の 64 枠では
+/// 65 件目以降——とりわけ**作ったばかりの一時タグ**——がメニューからもクイック付与からも
+/// 付け外しできなかった。ポップアップは作業領域を超えればスクロールするので、1024 枠まで
+/// 広げた（`0x3400..`[`USER_ALIAS_CMD_FIRST`] は空けてある）。それでも溢れた分は載せず、
+/// 件数を無効項目で示す（`TagController::add_tag_items`）。
+///
+/// メニューはタグ 1 件ごとに可否を判定しながら右クリックのたびに組むので、組み立ての手間は
+/// 載せるタグ数に比例する。上限を上げたのはタグの多い利用者の右クリックを重くしうる判断でも
+/// あり、さらに広げるなら組み立てのコストを先に測ること。
+pub const TAG_CMD_LAST: usize = TAG_CMD_FIRST + 0x3FF;
 
 /// コマンド id がファイルタグ帯に属するなら、その index を返す（#1317）。
 pub fn tag_cmd_index(id: usize) -> Option<usize> {
