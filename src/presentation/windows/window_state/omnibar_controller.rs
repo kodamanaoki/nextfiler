@@ -1385,7 +1385,9 @@ impl OmnibarController {
     /// 読めない正規表現（#1444）と同じく確定点で知らせる。文言は「除外してコピー / 移動」
     /// （#1406）と同じ文法の同じ誤りなので共有する。
     fn refuse_unreadable_exclude(state: &mut WindowState, text: &str) -> bool {
-        let Some(pattern) = crate::domain::virtual_path::SearchQuery::scope_error(text) else {
+        let Some(pattern) =
+            crate::domain::virtual_path::SearchQuery::unreadable_exclude_pattern(text)
+        else {
             return false;
         };
         if let Some(toast) = &mut state.ui.toast_manager {

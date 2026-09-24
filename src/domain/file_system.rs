@@ -375,8 +375,10 @@ impl RelativeLocation {
     /// （[`root`](Self::root)）は `prefix` のものを引き継ぐ——`self` は `prefix` を起点にした
     /// 走査で作られるため、絶対所在の頭を持つとしても `prefix` 側にしか無い。
     ///
-    /// [`location`](Self::location) は `self` の方が深い（より正確な）所在なので優先し、
-    /// 持たなければ `prefix` の物を引き継ぐ。
+    /// [`location`](Self::location) は `self` のものだけを使う。`self` が持たないときに
+    /// `prefix`（起点フォルダー）の値へ落とすと、`self` の段数ぶん浅い所在を名乗ることになる
+    /// ——[`child`](Self::child) が親の値を引き継がないのと同じ理由で、深い項目を場所の限定
+    /// （#1455）の内側だと誤って言う。導出できなかったことは `None` のまま伝える。
     pub fn under(&self, prefix: &RelativeLocation) -> RelativeLocation {
         let mut segments: Vec<Arc<str>> = prefix.segments.to_vec();
         segments.extend(self.segments.iter().cloned());
@@ -386,7 +388,7 @@ impl RelativeLocation {
             root: prefix.root.clone(),
             segments: Arc::from(segments),
             display: Arc::from(display),
-            location: self.location.clone().or_else(|| prefix.location.clone()),
+            location: self.location.clone(),
             separator,
         }
     }
@@ -2969,14 +2971,15 @@ mod tests {
             Some(VirtualPath::from_string(r"C:\work\sub\file.txt").to_canonical_url())
         );
 
-        // self に location が無ければ prefix の location を引き継ぐ。
+        // self に location が無ければ None のまま。prefix（起点）の値へ落とすと、`sub` の段ぶん
+        // 浅い所在を名乗り、場所の限定（#1455）を誤って満たす。
         let prefix_with_location = prefix
             .clone()
             .with_location(Some(VirtualPath::from_string(r"C:\work\Documents")));
         let combined = inner.under(&prefix_with_location);
-        assert_eq!(
-            combined.location().map(|l| l.to_canonical_url()),
-            Some(VirtualPath::from_string(r"C:\work\Documents").to_canonical_url())
+        assert!(
+            combined.location().is_none(),
+            "導出できなかった所在は起点へ落とさない"
         );
     }
 

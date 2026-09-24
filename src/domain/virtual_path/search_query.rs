@@ -637,19 +637,22 @@ impl SearchQuery {
         ExcludePatterns::parse(&self.exclude).ok().flatten()
     }
 
-    /// Omnibar 入力テキスト中の `exclude:` トークンで [`ExcludePatterns::parse`] が
-    /// `PathSeparator` を返す最初のパターン文字列を返す（#1400）。検索確定時に、保存できない
-    /// 除外条件をトーストで断るために使う（M3）。読めるトークン・値が空のトークン（条件なし）
-    /// では `None`。
-    pub fn scope_error(text: &str) -> Option<String> {
+    /// Omnibar 入力テキスト中の `exclude:` トークンのうち、[`ExcludePatterns::parse`] が読めない
+    /// と答えた最初のパターン（途中に区切りを含む要素）を返す（#1400）。検索の確定時に、読めない
+    /// 除外条件をトーストで断るために使う——[`Self::parse_omnibar_text`] はそれを条件なしへ倒す
+    /// ので、黙って進むと除外したつもりの配下が結果に並ぶ。読めるトークン・値が空のトークン
+    /// （条件なし）では `None`。
+    pub fn unreadable_exclude_pattern(text: &str) -> Option<String> {
         text.split_whitespace().find_map(|token| {
             let (key, value) = token.split_once(':')?;
             if key.to_ascii_lowercase() != KEY_EXCLUDE {
                 return None;
             }
+            // 失敗の種類を足したら、ここで断るかどうかを決め直す（網羅的に書いて黙って
+            // 素通しさせない）。
             match ExcludePatterns::parse(value) {
+                Ok(_) => None,
                 Err(ExcludePatternError::PathSeparator(pattern)) => Some(pattern),
-                _ => None,
             }
         })
     }
@@ -662,9 +665,14 @@ impl SearchQuery {
     /// 3. 絶対パス（`C:\...` / UNC `\\server\share\...`）はそのまま。
     /// 4. それ以外（相対・ルート相対）は `base` からの相対として解決する。
     ///
+    /// 解決した結果がドライブ（`C:\`）か UNC（`\\server\share`）の絶対パスにならなければ
+    /// [`RootError::NotLocal`]。ドライブ相対（`D:foo`。プロセスが持つ D: の作業フォルダー基準で
+    /// 決まる）や `\\?\Volume{…}` のような頭は、「場所」列の段にも起点の同一性にも落とせない。
+    ///
     /// 区切りは `\` に揃え、`.` / `..` を字句的に正規化してから、大文字小文字を無視した
-    /// 成分単位の前方一致で重複・包含を除く（同一または配下なら後に出た側を捨てる）。
-    /// 順序は入力順を保つ。
+    /// 成分単位の前方一致で重複・包含を除く。**向きに依らない**——後に書いた起点が既に残した
+    /// 起点の親（`in:a\sub;a`）なら、残した方を取り除いて親を足す（親の走査が子の配下を
+    /// もう一度拾い、同じ行が 2 回並ぶのを防ぐ）。順序は残った起点の入力順。
     pub fn resolve_local_roots(&self, base: &Path) -> Result<Vec<PathBuf>, RootError> {
         if self.roots.is_empty() {
             return Ok(vec![base.to_path_buf()]);
@@ -685,19 +693,38 @@ impl SearchQuery {
                     base.join(&element)
                 }
             };
-            resolved.push(normalize_lexically(&path));
+            let path = normalize_lexically(&path);
+            if !is_drive_or_unc_absolute(&path) {
+                return Err(RootError::NotLocal(raw.clone()));
+            }
+            resolved.push(path);
         }
         let mut result: Vec<PathBuf> = Vec::new();
         for candidate in resolved {
-            let redundant = result
+            if result
                 .iter()
-                .any(|kept| path_contains_or_equal(kept, &candidate));
-            if !redundant {
-                result.push(candidate);
+                .any(|kept| path_contains_or_equal(kept, &candidate))
+            {
+                continue;
             }
+            result.retain(|kept| !path_contains_or_equal(&candidate, kept));
+            result.push(candidate);
         }
         Ok(result)
     }
+}
+
+/// `path` がドライブ（`C:\…`）か UNC（`\\server\share\…`）の絶対パスか。
+fn is_drive_or_unc_absolute(path: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    let mut components = path.components();
+    let Some(Component::Prefix(prefix)) = components.next() else {
+        return false;
+    };
+    matches!(
+        prefix.kind(),
+        Prefix::Disk(_) | Prefix::VerbatimDisk(_) | Prefix::UNC(..) | Prefix::VerbatimUNC(..)
+    ) && path.is_absolute()
 }
 
 /// [`SearchQuery::resolve_local_roots`] の失敗理由。
@@ -735,8 +762,9 @@ fn normalize_lexically(path: &Path) -> PathBuf {
 }
 
 /// `ancestor` が `other` と同一、または `other` の祖先か（成分単位の前方一致・大文字小文字を
-/// 無視）。
-fn path_contains_or_equal(ancestor: &Path, other: &Path) -> bool {
+/// 無視）。起点の「場所」の前置きを組む側（`search_filesystem::local_root_prefix`）も同じ比較を
+/// 使う——比較規則が食い違うと、ここで同じと判定した起点を向こうが「基点の外」と扱う。
+pub fn path_contains_or_equal(ancestor: &Path, other: &Path) -> bool {
     let a: Vec<String> = ancestor
         .components()
         .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
@@ -748,11 +776,6 @@ fn path_contains_or_equal(ancestor: &Path, other: &Path) -> bool {
     b.len() >= a.len() && a.iter().zip(b.iter()).all(|(x, y)| x == y)
 }
 
-/// `tag:` の値（`作業中,あとで読む`）を OR の群へ解釈する（#1319）。
-///
-/// 前後の空白を落とし、空の要素は捨てる。1 つも残らなければ `None`（条件なし扱い）——空の群を
-/// 積むと「どのタグにも一致しない」になり、`tag:` と打ち間違えただけで 0 件になる。
-/// URL クエリ側（`parser`）と共用する。
 /// `in:` の値（`src;D:\data`）を `;` で割り、前後の空白を落とした非空要素の列にする（#1400）。
 /// 1 つも残らなければ空の `Vec`（＝条件なし）。URL クエリ側（`parser`）と共用する。
 pub fn parse_root_group(value: &str) -> Vec<String> {
@@ -763,6 +786,11 @@ pub fn parse_root_group(value: &str) -> Vec<String> {
         .collect()
 }
 
+/// `tag:` の値（`作業中,あとで読む`）を OR の群へ解釈する（#1319）。
+///
+/// 前後の空白を落とし、空の要素は捨てる。1 つも残らなければ `None`（条件なし扱い）——空の群を
+/// 積むと「どのタグにも一致しない」になり、`tag:` と打ち間違えただけで 0 件になる。
+/// URL クエリ側（`parser`）と共用する。
 pub fn parse_tag_group(value: &str) -> Option<Vec<String>> {
     let names: Vec<String> = value
         .split(TAG_OR_SEPARATOR)
@@ -1683,13 +1711,16 @@ mod tests {
     }
 
     #[test]
-    fn scope_error_names_the_path_separator_pattern() {
+    fn unreadable_exclude_pattern_names_the_path_separator_pattern() {
         assert_eq!(
-            SearchQuery::scope_error("x exclude:ok;a/b"),
+            SearchQuery::unreadable_exclude_pattern("x exclude:ok;a/b"),
             Some("a/b".to_string())
         );
-        assert_eq!(SearchQuery::scope_error("x exclude:ok"), None);
-        assert_eq!(SearchQuery::scope_error("x"), None);
+        assert_eq!(
+            SearchQuery::unreadable_exclude_pattern("x exclude:ok"),
+            None
+        );
+        assert_eq!(SearchQuery::unreadable_exclude_pattern("x"), None);
     }
 
     #[test]
@@ -1736,6 +1767,47 @@ mod tests {
             q.resolve_local_roots(base),
             Ok(vec![PathBuf::from(r"C:\work\a")])
         );
+    }
+
+    /// 重なりの除去は向きに依らない（セルフレビュー high）。後に書いた起点が親なら、先に残した
+    /// 子を取り除く——残すと親の走査が子の配下をもう一度拾い、同じ行が 2 回並ぶ。
+    #[test]
+    fn resolve_local_roots_drops_an_earlier_root_contained_in_a_later_one() {
+        let base = Path::new(r"C:\work");
+        let q = SearchQuery::parse_omnibar_text(r"in:b;a\sub;a\sub\deep;a");
+        assert_eq!(
+            q.resolve_local_roots(base),
+            Ok(vec![
+                PathBuf::from(r"C:\work\b"),
+                PathBuf::from(r"C:\work\a")
+            ])
+        );
+        let q = SearchQuery::parse_omnibar_text(r"in:sub;.");
+        assert_eq!(
+            q.resolve_local_roots(base),
+            Ok(vec![PathBuf::from(r"C:\work")])
+        );
+    }
+
+    /// ドライブ相対（`D:foo`）とドライブ・UNC 以外の頭（`\\?\Volume{…}`）は起点にしない。前者は
+    /// プロセスが持つ作業フォルダーで行き先が変わり、後者は「場所」列の段に落とせない。
+    #[test]
+    fn resolve_local_roots_rejects_drive_relative_and_volume_paths() {
+        let base = Path::new(r"C:\work");
+        for raw in [
+            r"D:foo",
+            r"\\?\Volume{0b1c2d3e-0000-0000-0000-000000000000}\data",
+        ] {
+            let q = SearchQuery {
+                roots: vec![raw.to_string()],
+                ..Default::default()
+            };
+            assert_eq!(
+                q.resolve_local_roots(base),
+                Err(RootError::NotLocal(raw.to_string())),
+                "{raw}"
+            );
+        }
     }
 
     #[test]

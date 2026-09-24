@@ -375,10 +375,11 @@ fn path_components_equal(a: &Path, b: &Path) -> bool {
             .all(|(x, y)| component_eq_ignore_case(x, y))
 }
 
+/// 成分の比較は起点の重複除去（`search_query::path_contains_or_equal`）と**同じ規則**——Unicode の
+/// 小文字化で比べる。ASCII だけで比べると、向こうが同じと見た `C:\Äbc` と `C:\äbc\x` を
+/// こちらが「基点の外」と扱い、「場所」列が `C\äbc\x` になる。
 fn component_eq_ignore_case(a: &std::path::Component<'_>, b: &std::path::Component<'_>) -> bool {
-    a.as_os_str()
-        .to_string_lossy()
-        .eq_ignore_ascii_case(&b.as_os_str().to_string_lossy())
+    a.as_os_str().to_string_lossy().to_lowercase() == b.as_os_str().to_string_lossy().to_lowercase()
 }
 
 /// `root` が `base` の配下なら、`base` より下の成分名を返す。配下でなければ `None`。
@@ -4325,12 +4326,31 @@ mod tests {
         fs::write(base.join("a").join("item1.txt"), b"x").unwrap();
         fs::write(base.join("a").join("sub").join("item2.txt"), b"x").unwrap();
 
-        let fs_in = make_multi_root_fs(base, r"item in:a;a\sub");
-        assert_eq!(
-            found_names(&fs_in),
-            vec!["item1.txt", "item2.txt"],
-            "重なる起点は 1 つに畳まれ、配下の項目が重複して出てはいけない"
-        );
+        // 親を後に書いても（セルフレビュー high）同じ——子を先に残すと親の走査が
+        // `a\sub` 配下をもう一度拾う。
+        for text in [r"item in:a;a\sub", r"item in:a\sub;a"] {
+            let fs_in = make_multi_root_fs(base, text);
+            assert_eq!(
+                found_names(&fs_in),
+                vec!["item1.txt", "item2.txt"],
+                "重なる起点は 1 つに畳まれ、配下の項目が重複して出てはいけない: {text}"
+            );
+        }
+    }
+
+    /// UNC の起点は頭を `server` と `share` の 2 段に置き換える（`\\` や `:` を段に入れない）。
+    #[test]
+    fn a_unc_root_is_prefixed_by_server_and_share() {
+        let base = VirtualPath::Physical(PathBuf::from(r"C:\work"));
+        let query = SearchQuery::parse_omnibar_text(r"x in:\\nas\share\docs");
+        let roots = local_search_roots(&base, &query).expect("UNC はローカル起点");
+        assert_eq!(roots.len(), 1);
+        let prefix = roots[0]
+            .prefix
+            .as_ref()
+            .expect("基点の外なので前置きを持つ");
+        let segments: Vec<&str> = prefix.segments().iter().map(|s| s.as_ref()).collect();
+        assert_eq!(segments, vec!["nas", "share", "docs"]);
     }
 
     #[test]
