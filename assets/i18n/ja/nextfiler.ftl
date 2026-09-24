@@ -748,6 +748,7 @@ dialog-attr-target-multiple = {$count} 個の項目
 dialog-tags-title = タグの管理
 dialog-tags-label-name = 名前
 dialog-tags-label-color = 色
+dialog-tags-temporary = 一時タグ（終了時に破棄）
 dialog-tags-btn-add = 追加
 dialog-tags-btn-update = 更新
 dialog-tags-btn-delete = 削除

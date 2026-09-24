@@ -749,6 +749,7 @@ dialog-attr-target-multiple = {$count} items
 dialog-tags-title = Manage Tags
 dialog-tags-label-name = Name
 dialog-tags-label-color = Color
+dialog-tags-temporary = Temporary (discarded on exit)
 dialog-tags-btn-add = Add
 dialog-tags-btn-update = Update
 dialog-tags-btn-delete = Delete
