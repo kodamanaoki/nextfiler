@@ -1088,17 +1088,37 @@ impl TopLevels {
     ///
     /// 段数で返すのは、`src` と owner の表記が違っても置き場所を `src` の末尾の名前から
     /// 組めるようにするため——名前はシェルが報告した長形・実際の綴りのまま残る。
+    ///
+    /// **文字どおりに一致した候補があっても、それより深い項目はキーで比べる**（PR#2259 の
+    /// レビュー）。入れ子の選択で `C:\src\box` と `C:\SRC\BOX\inner` を投入し、行が
+    /// `C:\src\box\inner\b.txt` で届くと、文字どおりには浅い `box` しか一致しない。そこで
+    /// 止めると owner が `box` になり、再試行は `dest\inner\` でなく `dest\box\inner\` へ
+    /// 落ちる。より深い項目が 1 つも無ければ（単独の選択はすべてこれ）キーは作らない。
     fn owner_of(&self, src: &Path) -> Option<(&NamedSrc, usize)> {
         // 表記がそろっていれば文字どおりの包含で足りる（システムコール無し）。
-        if let Some(top) = self
+        let literal = self
             .items
             .iter()
             .filter(|(top, _)| src.starts_with(top))
-            .max_by_key(|(top, _)| top.components().count())
-        {
+            .max_by_key(|(top, _)| top.components().count());
+        let literal_depth = literal.map_or(0, |(top, _)| top.components().count());
+        let deeper_unmatched = self
+            .items
+            .iter()
+            .any(|(top, _)| top.components().count() > literal_depth);
+        let literal = literal.and_then(|top| {
             let below = src.strip_prefix(&top.0).ok()?.components().count();
-            return Some((top, below + 1));
+            Some((top, below + 1))
+        });
+        if !deeper_unmatched {
+            return literal;
         }
+        self.owner_by_key(src).or(literal)
+    }
+
+    /// [`Self::owner_of`] の表記違いを吸収する側。文字どおりに一致する項目もキーで一致する
+    /// （同じ長形へ揃う）ので、ここだけで「いちばん深い」が決まる。
+    fn owner_by_key(&self, src: &Path) -> Option<(&NamedSrc, usize)> {
         const SEP: u16 = b'\\' as u16;
         let keys = self
             .keys
@@ -2252,6 +2272,22 @@ mod tests {
             PathBuf::from("C:\\src\\box2\\a.txt"),
             "名前の接頭辞が同じだけの兄弟を配下とみなしている"
         );
+    }
+
+    /// **入れ子の選択で、浅い項目だけが行と同じ表記でも、深い項目を owner にする**
+    /// （PR#2259 のレビュー）。文字どおりに一致した浅い `box` で止めると、再試行は
+    /// `dest\inner\` ではなく `dest\box\inner\` へ落ちる。
+    #[test]
+    fn a_deeper_owner_spelled_differently_wins_over_a_literal_shallow_one() {
+        let tops = unnamed(&["C:\\src\\box", "C:\\SRC\\BOX\\inner"]);
+        let item = attribute_to_top_level(
+            &tops,
+            &nothing_captured(),
+            PathBuf::from("C:\\src\\box\\inner\\b.txt"),
+            UnfinishedKind::Skipped,
+        );
+        assert_eq!(item.top_src, PathBuf::from("C:\\SRC\\BOX\\inner"));
+        assert_eq!(item.rel_dir, segs(&["inner"]));
     }
 
     /// **器の外の写しは見ない。** トップレベル項目自身の行（`src == top`）は、捕捉が
