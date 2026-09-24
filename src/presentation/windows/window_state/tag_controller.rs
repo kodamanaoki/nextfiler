@@ -407,7 +407,7 @@ impl TagController {
             // 無効項目の id は「何も選ばれなかった」と同じ 0 にする（ユーザーコマンドの
             // ランチャー #867 と同じ作法）。
             builder =
-                builder.add_disabled_item(0, &crate::fl!("menu-tags-truncated", count = dropped));
+                builder.add_disabled_item(0, &crate::fl!("tags-menu-truncated", count = dropped));
         }
         builder
     }
