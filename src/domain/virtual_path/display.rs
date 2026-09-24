@@ -296,6 +296,13 @@ impl VirtualPathDisplay for VirtualPath {
                 for group in &query.tags {
                     url.push_str(&format!("&tag={}", urlencoding::encode(&group.join(","))));
                 }
+                // 複数フォルダー基点（#1400）は要素ごとに同じキーを繰り返す（タグと同じ形）。
+                for root in &query.roots {
+                    url.push_str(&format!("&in={}", urlencoding::encode(root)));
+                }
+                if !query.exclude.is_empty() {
+                    url.push_str(&format!("&exclude={}", urlencoding::encode(&query.exclude)));
+                }
                 url
             }
             // タグ集約（#1318）。id は `t1` 形式の ASCII なのでエンコードは要らないが、

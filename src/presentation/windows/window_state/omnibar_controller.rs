@@ -1295,6 +1295,9 @@ impl OmnibarController {
             Self::toast_name_pattern_error(state, &e);
             return;
         }
+        if Self::refuse_unreadable_exclude(state, &text) {
+            return;
+        }
         let target = Self::resolve_origin(state).and_then(|origin| {
             // 起点のタブが隠れていれば（通常はタブ切替の再構築で畳まれている）開く先が無い。
             if !origin.displayed {
@@ -1358,6 +1361,9 @@ impl OmnibarController {
             Self::toast_name_pattern_error(state, &e);
             return;
         }
+        if Self::refuse_unreadable_exclude(state, text) {
+            return;
+        }
         let idx = state.ui.pane_manager.active_pane_index();
         let Some(target) = state
             .ui
@@ -1369,6 +1375,28 @@ impl OmnibarController {
             return;
         };
         NavigationController::navigate_to_path(state, window, idx, target, None);
+    }
+
+    /// 読めない除外パターン（`exclude:a/b` のように途中に区切りがある、#1400）での確定を
+    /// トーストで断る。断ったら真。
+    ///
+    /// トークン文法の規約どおり `parse_omnibar_text` は読めない値を条件なしへ倒すので、その
+    /// まま進むと除外したつもりの配下が結果に並び、利用者には除外が効いていない理由が見えない。
+    /// 読めない正規表現（#1444）と同じく確定点で知らせる。文言は「除外してコピー / 移動」
+    /// （#1406）と同じ文法の同じ誤りなので共有する。
+    fn refuse_unreadable_exclude(state: &mut WindowState, text: &str) -> bool {
+        let Some(pattern) =
+            crate::domain::virtual_path::SearchQuery::unreadable_exclude_pattern(text)
+        else {
+            return false;
+        };
+        if let Some(toast) = &mut state.ui.toast_manager {
+            toast.show(ToastOptions::warning(crate::fl!(
+                "error-exclude-pattern-path",
+                pattern = pattern
+            )));
+        }
+        true
     }
 
     /// 検索モードを抜けてパスモードへ戻す。Omnibar へ現在パスを復元し、リストへフォーカスを戻す。
@@ -1921,7 +1949,7 @@ fn search_target(
     };
     VirtualPath::Search {
         base: Box::new(base),
-        query,
+        query: Box::new(query),
     }
 }
 
@@ -2233,7 +2261,7 @@ mod tests {
             target,
             VirtualPath::Search {
                 base: Box::new(current),
-                query: SearchQuery::new("report"),
+                query: Box::new(SearchQuery::new("report")),
             }
         );
         assert_eq!(
@@ -2248,14 +2276,14 @@ mod tests {
         let base = VirtualPath::from_physical(PathBuf::from(r"C:\work"));
         let current = VirtualPath::Search {
             base: Box::new(base.clone()),
-            query: SearchQuery::new("old"),
+            query: Box::new(SearchQuery::new("old")),
         };
         let target = search_target(&current, SearchQuery::new("new"));
         assert_eq!(
             target,
             VirtualPath::Search {
                 base: Box::new(base),
-                query: SearchQuery::new("new"),
+                query: Box::new(SearchQuery::new("new")),
             }
         );
     }
@@ -2872,6 +2900,67 @@ mod tests {
                 .in_flight_listing
                 .is_none(),
             "走査を投入しない"
+        );
+    }
+
+    /// 読めない除外パターン（途中に区切りがある、#1400）での確定は走査へ出さず、モードも
+    /// 畳まない。条件なしへ倒して進むと、除外したつもりの配下が黙って結果に並ぶ。
+    #[test]
+    fn an_unreadable_exclude_does_not_start_a_search() {
+        let (mut state, ab, _calls) = state_with_two_panes();
+        let _rx = attach_listing_job_manager(&mut state);
+        OmnibarController::activate_search(&mut state, HWND::default());
+        ab.set_path("report exclude:build/out");
+
+        OmnibarController::execute_search(&mut state, HWND::default());
+
+        assert_eq!(
+            state.ui.ui_components.omnibar_mode,
+            OmnibarMode::Search,
+            "打ち直せるよう検索モードのまま留まる"
+        );
+        assert!(
+            state.ui.pane_manager.panes[0]
+                .active_tab()
+                .in_flight_listing
+                .is_none(),
+            "走査を投入しない"
+        );
+    }
+
+    /// 読める除外パターンはそのまま検索へ進む（上のテストの対）。
+    #[test]
+    fn a_readable_exclude_starts_a_search() {
+        let (mut state, ab, _calls) = state_with_two_panes();
+        let _rx = attach_listing_job_manager(&mut state);
+        OmnibarController::activate_search(&mut state, HWND::default());
+        ab.set_path("report exclude:node_modules/;*.tmp");
+
+        OmnibarController::execute_search(&mut state, HWND::default());
+
+        assert_eq!(state.ui.ui_components.omnibar_mode, OmnibarMode::Breadcrumb);
+        assert!(
+            state.ui.pane_manager.panes[0]
+                .active_tab()
+                .in_flight_listing
+                .is_some()
+        );
+    }
+
+    /// 保存したフィルターからの検索も同じ除外パターンの誤りで止まる。
+    #[test]
+    fn search_with_query_does_not_navigate_on_unreadable_exclude() {
+        let (mut state, _ab) = state_with_presets(vec![]);
+        let _rx = attach_listing_job_manager(&mut state);
+
+        OmnibarController::search_with_query(&mut state, HWND::default(), "x exclude:a/b");
+
+        assert!(
+            state.ui.pane_manager.panes[0]
+                .active_tab()
+                .in_flight_listing
+                .is_none(),
+            "読めない除外パターンでは移動しない"
         );
     }
 

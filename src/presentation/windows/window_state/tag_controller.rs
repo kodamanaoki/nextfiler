@@ -1000,7 +1000,7 @@ mod tests {
         };
         let location = VirtualPath::Search {
             base: Box::new(VirtualPath::from_string(r"C:\work")),
-            query,
+            query: Box::new(query),
         };
         assert!(super::is_tag_filtered_search(&location));
     }
@@ -1011,7 +1011,7 @@ mod tests {
     fn a_plain_search_is_not_refreshed() {
         let location = VirtualPath::Search {
             base: Box::new(VirtualPath::from_string(r"C:\work")),
-            query: crate::domain::virtual_path::SearchQuery::new("報告"),
+            query: Box::new(crate::domain::virtual_path::SearchQuery::new("報告")),
         };
         assert!(!super::is_tag_filtered_search(&location));
     }

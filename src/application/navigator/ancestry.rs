@@ -288,7 +288,7 @@ mod tests {
         let base = VirtualPath::from_string(r"C:\Users\test");
         let search = VirtualPath::Search {
             base: Box::new(base.clone()),
-            query: SearchQuery::new("report"),
+            query: Box::new(SearchQuery::new("report")),
         };
 
         let chain = ancestor_chain(&search);

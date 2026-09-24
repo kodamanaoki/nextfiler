@@ -765,7 +765,7 @@ dialog-tag-rules-list-item-disabled = { $rule } (disabled)
 dialog-tag-rules-under-suffix = @{ $under }
 dialog-tag-rules-need-a-tag = Create a tag first (Manage Tags...).
 dialog-tag-rules-needs-a-condition = Neither a condition nor a location is set. As it stands, this rule would match every item.
-dialog-tag-rules-dropped-tokens = These conditions cannot be used in an auto-tagging rule and will be removed: { $tokens }. (Conditions that need to read file contents or walk subfolders, and conditions that refer to tags themselves, are not available.)
+dialog-tag-rules-dropped-tokens = These conditions cannot be used in an auto-tagging rule and will be removed: { $tokens }. (Conditions that need to read file contents or walk subfolders, conditions that refer to tags themselves, and conditions that set the search scope (in: / exclude:) are not available.)
 tag-color-red = Red
 tag-color-orange = Orange
 tag-color-yellow = Yellow
@@ -974,6 +974,12 @@ search-unsupported-cloud-content = Content search is unavailable here
 search-unsupported-recycle-condition = Cannot use this condition in the Recycle Bin
 search-everything-no-reply = Everything did not respond. The search was not completed; try again, or turn off Everything under Settings > General > Search.
 search-unsupported-base = Cannot search from this location
+# Locations that do not support multi-folder search bases (`in:`, #1400): cloud and the Recycle Bin.
+search-unsupported-in-location = Search folders (in:) cannot be specified for this location
+# An `in:` element was a URL (cloud, etc.) (`resolve_local_roots`'s `RootError::NotLocal`).
+search-unsupported-in-not-local = Only local folders can be specified as search folders (in:): { $root }
+# Exclude (`exclude:`) combined with content search in the cloud (#1400).
+search-unsupported-cloud-exclude-content = Exclude patterns (exclude:) cannot be combined with content search in the cloud
 error-overwrite-unsupported = Cannot overwrite { $name } because the destination does not support overwriting. Copy or move it under a different name, or delete the destination item first.
 # A shell namespace item that does not support enumeration (#1572). Toasts end-ellipsize, so the
 # item name goes last — the reason must stay readable when the text is truncated.

@@ -345,6 +345,7 @@ impl SearchBackendProvider for EverythingSearchBackend {
                 .into(),
             ));
         }
+        let roots = crate::infrastructure::search_filesystem::local_search_roots(base, query)?;
         Ok(Arc::new(
             SearchFileSystem::with_index(
                 self.local_fs.clone(),
@@ -353,7 +354,8 @@ impl SearchBackendProvider for EverythingSearchBackend {
                 self.index.clone(),
                 self.toggle.clone(),
             )
-            .with_tag_store(self.tags.tag_store()),
+            .with_tag_store(self.tags.tag_store())
+            .with_roots(roots),
         ))
     }
 }

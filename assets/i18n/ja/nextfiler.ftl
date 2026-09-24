@@ -764,7 +764,7 @@ dialog-tag-rules-list-item-disabled = { $rule }（無効）
 dialog-tag-rules-under-suffix = @{ $under }
 dialog-tag-rules-need-a-tag = 先にタグを作成してください（「タグの管理...」）。
 dialog-tag-rules-needs-a-condition = 条件も場所も指定されていません。このままではすべての項目に一致します。
-dialog-tag-rules-dropped-tokens = 次の条件は自動付与ルールでは使えないため取り除きます: { $tokens }。（ファイルの中身や配下の走査が必要な条件と、タグ自身を参照する条件は使えません。）
+dialog-tag-rules-dropped-tokens = 次の条件は自動付与ルールでは使えないため取り除きます: { $tokens }。（ファイルの中身や配下の走査が必要な条件、タグ自身を参照する条件、検索の範囲を決める条件（in: / exclude:）は使えません。）
 tag-color-red = 赤
 tag-color-orange = オレンジ
 tag-color-yellow = 黄
@@ -971,6 +971,12 @@ search-unsupported-cloud-content = クラウドでは内容検索を使えませ
 search-unsupported-recycle-condition = ごみ箱ではこの条件で検索できません
 search-everything-no-reply = Everything が応答しませんでした。検索は完了していません。もう一度実行するか、設定 > 一般 > 検索 で Everything をオフにしてください。
 search-unsupported-base = この場所では検索できません
+# 複数フォルダー基点検索（`in:`、#1400）を引き受けない場所（クラウド・ごみ箱）。
+search-unsupported-in-location = この場所では検索フォルダー（in:）を指定できません
+# `in:` の要素がクラウド等の URL だった（`resolve_local_roots` の `RootError::NotLocal`）。
+search-unsupported-in-not-local = 検索フォルダー（in:）にはローカルのフォルダーだけを指定できます: { $root }
+# クラウドで除外（`exclude:`）と内容検索を同時に指定した（#1400）。
+search-unsupported-cloud-exclude-content = クラウドでは除外パターン（exclude:）と内容検索を同時に使えません
 error-overwrite-unsupported = 保存先が上書きに対応していないため、{$name} を上書きできません。別名でコピー／移動するか、宛先の項目を先に削除してください。
 # 列挙に対応しないシェル名前空間の項目（#1572）。トーストは末尾省略なので、省略で消えてよい
 # 項目名を後ろに置く（理由が先に読めるようにする）。

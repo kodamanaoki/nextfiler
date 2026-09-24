@@ -14,7 +14,7 @@ pub use ops::VirtualPathOps;
 // `type=` フィルターと同じ名前空間から引けるよう、ここから再エクスポートし続ける。
 pub use crate::domain::file_type_group::FileTypeGroup;
 pub use search_query::{
-    FileAttribute, SearchMatcher, SearchQuery, SizeFilter, TypeFilter, format_date,
+    FileAttribute, RootError, SearchMatcher, SearchQuery, SizeFilter, TypeFilter, format_date,
 };
 pub use url_normalizer::{
     is_pseudo_root_path, normalize_path_buf, trim_url_body_trailing_slashes, url_scheme,
@@ -297,9 +297,14 @@ pub enum VirtualPath {
     /// 指定した場合のみ `&type={種類}` / `&modified_since={YYYY-MM-DD}` / `&content={内容語}` /
     /// `&empty=folders` が続く。base の正規 URL 自身がクエリを持つとき（共有リンク等）のみ
     /// `search://?base={エンコード済み base}&q={term}` 形式になる（#1026）。
+    ///
+    /// `query` を箱に入れるのは、条件のフィールドが増えるたびに `VirtualPath` 全体が膨らむのを
+    /// 止めるため（#1400 で `in:` / `exclude:` を足した時点で 216 バイトになり、`VirtualPath` を
+    /// 素で持つ enum が軒並み `large_enum_variant` に掛かった）。パスは至る所で複製されるので、
+    /// 検索でないパスが検索条件ぶんの大きさを払わないようにする。
     Search {
         base: Box<VirtualPath>,
-        query: SearchQuery,
+        query: Box<SearchQuery>,
     },
     /// タグの横断集約ロケーション（#1318）。`id` は [`TagId`](crate::domain::tag::TagId) の
     /// 文字列（`t1` / `t2` …）。正規 URL 形式は `tag://{id}`。

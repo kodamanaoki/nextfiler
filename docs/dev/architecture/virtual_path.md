@@ -47,7 +47,7 @@ pub enum VirtualPath {
     Sftp { host: String, port: u16, user: String, path: String },
     Ftp { host: String, port: u16, user: String, path: String, secure: bool },
     WebDav { host: String, port: u16, user: String, path: String, secure: bool },
-    Search { base: Box<VirtualPath>, query: SearchQuery },
+    Search { base: Box<VirtualPath>, query: Box<SearchQuery> },
 }
 ```
 
@@ -181,6 +181,9 @@ HTTP/OAuth ではなく接続プロファイル + 資格情報で認証するサ
 - `query` — 検索条件（`SearchQuery`）。名前（部分一致・ワイルドカードマスク・正規表現 `m/…/`、
   #2217 / #1444）`term` /
   種類 `type` / 更新日時 `modified_since` / 内容の部分一致 `content` の 4 条件を持つ。
+- 走査の起点は既定では `base` 自身だが、`query.roots`（`in:`, #1400）があればそちらに差し替わる
+  （ローカル基底のみ）。`base` は「上へ」の戻り先と「場所」列の基準として残る。除外パターン
+  `query.exclude`（`exclude:`）も同じく走査の範囲を決める。
 - 読み取り専用のビューであり、`join()` した子は `base` 配下の実体を指す。
 - 正規 URL 表現は `search://` スキームを用いる（後述）。検索の実行側は
   [search_backends.md](../development/search_backends.md) を参照。
@@ -237,7 +240,7 @@ HTTP/OAuth ではなく接続プロファイル + 資格情報で認証するサ
 |---------|------|
 | `box://{id}:{name}/{id}:{name}/...` | `/` でセグメント分割し、`id:name`（`name` はパーセントデコード）または `id` のみとして解釈する。空（`box://`）はルート `[("0", "Box")]`。`:` を含まない後方互換形式では ID が `"0"` のときだけ表示名を `"Box"` に補う |
 | `sftp://` / `ftp://` / `ftps://` / `webdav://` / `davs://` | 最初の `/` までを authority、以降を path とする。authority は**最後の** `@` で `user` を、**最後の** `:` で `port` を切る（ユーザー名中の `@`・IPv6 の角括弧表記は非対応）。`user@` / `:port` / `/path` はいずれも省略可（省略時は空ユーザー・スキーム既定ポート・ルート `/`）。port が数値でなければ既定ポートに落とす。path の各セグメントはパーセントデコードして格納する |
-| `search://{base}?q={term}[&type=..][&modified_since=..][&content=..]` | **最初の** `?` をクエリ境界とし、base を再帰的に `from_string()` で復元する。未知のキーと不正な値（解釈できない日付など）は黙って捨てる（手打ち URL でも解決を止めない） |
+| `search://{base}?q={term}[&type=..][&modified_since=..][&content=..][&in=..][&exclude=..]` | **最初の** `?` をクエリ境界とし、base を再帰的に `from_string()` で復元する。未知のキーと不正な値（解釈できない日付など）は黙って捨てる（手打ち URL でも解決を止めない） |
 | `search://?base={エンコード済み base}&q={term}[&...]` | base 自身がクエリを持つ場合の退避形式（#1026）。**位置指定の base が空のときだけ** `base=` を base として採用し、パーセントデコードしてから再帰的に `from_string()` で復元する。base が非空なら `base=` は未知キーとして捨てる（手打ち URL が乗っ取られない） |
 
 > [!NOTE]
@@ -449,6 +452,8 @@ URL バリアントの `parent()` は decode → セグメント除去 → encod
 - SharePoint / OneDrive / Dropbox は `https://`（https も正当なスキーム）であり、現状の URL をそのまま正規形とする。3 者とも `from_string()` がパスセグメントを decode→encode の冪等変換にかけて格納するため（共有リンクは除く）、**エンコード済み・未エンコードのどちらを打っても同じ値**へ落ちる。表示側（`address_bar_path()`）がデコードした綴りを出す以上、この正規化と対でないと同じ場所が別物になる（#1779）。
 - `Sftp` / `Ftp` / `WebDav` は `path` の各セグメントをパーセントエンコードし、ポートは既定値でも省略せず常に出力する。ユーザーが空のとき（匿名接続の入口）は 3 者とも `user@` を省く（`sftp://example.com:22/`）。`from_string()` は `user@` の有無どちらも受理するため往復は保たれる。`Sftp` だけは以前 `@` を残しており（`sftp://@example.com:22/`）、正規 URL を文字列キーにする永続データは config の v1→v2 migration で書き換える（#1232。[config_migration.md](../development/config_migration.md)）。
 - `Search` は未指定のフィルターをキーごと省く。条件が `term` だけなら #482 当時の URL と一字一句同じになり、保存済みの `search://` がそのまま通る。base の正規 URL が `?` を含むときだけ `base=` への退避形式に切り替える（#1026。上記の NOTE）。
+- `Search` の検索起点（`in:`, #1400）は起点ごとに `&in=` を繰り返し、除外パターン（`exclude:`）は 1 つの `&exclude=` にまとめる（`search://file:///C:/work?q=report&in=src&in=D%3A%5Cdata&exclude=node_modules%2F`）。`in=` の値は読み込み時に `;` でも割る（Omnibar の `in:a;b` と同じ読み方）ので、`;` を名前に含む起点は表せない。読めない `exclude=`（途中に区切りを含む等）は捨てる。起点は URL に**書いたままの綴り**で持ち、相対パスの解決は検索の実行時に base から行う。
+- `Search` の `query` は `Box<SearchQuery>`。条件のフィールドが増えても `VirtualPath` 全体の大きさを押し上げないため（#1400 で 216 バイトに達し、`VirtualPath` を素で持つ enum が `large_enum_variant` に掛かった）。
 - `to_canonical_url()` → `from_string()` の往復変換で元と同じ `VirtualPath` が復元できることが保証される。
 
 ### `address_bar_path()` — アドレスバー表示用

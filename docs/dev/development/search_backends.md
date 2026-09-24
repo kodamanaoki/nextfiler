@@ -95,6 +95,33 @@ Application
 - **対応するクエリ条件**: 全種別（名前（部分一致・ワイルドカードマスク・正規表現 `m/…/`、#1444） / 種類 / 更新日時 / 内容）。対応可否は基底だけで決まる。
 - **実装**: `SearchFileSystem` を生成し、base 配下を深さ優先で再帰走査する。
 
+#### 複数起点（`in:`）と除外（`exclude:`, #1400）
+
+`VirtualPath::Search { base }` は 1 つのまま、起点をクエリ（`SearchQuery::roots`）に載せた。
+`base` は「上へ」の戻り先と「場所」列の基準として残り、走査の起点だけが `in:` で差し替わる。
+
+- **起点の解決はローカル基底だけ**。`local_search_roots`（`search_filesystem.rs`）が
+  `SearchQuery::resolve_local_roots` で相対・`D:`・`..` を字句的に解決し、配下の重複を除いて
+  `SearchRoot { path, prefix }` を組む。`RecursiveWalkSearchBackend` と `EverythingSearchBackend`
+  の `create` がこれを呼ぶ。`CloudSearchBackend` / `RecycleBinSearchBackend` は `in:` を
+  `search-unsupported-in-location` で断る。起点がすべてローカルなら行の所在は行のパスから復元でき
+  （`child_location_of` は `base.sibling_from_fs_path`）、「検索結果の項目の FS は基底 1 つ」という
+  前提（`is_cross_fs_listing` の doc）も崩れない。
+- **所在の前置き**。起点ごとの走査・索引の結果は起点から見た所在を持つので、`prefix`
+  （base から見た起点の所在）を前に連結する（`RelativeLocation::under`）。base の外の起点は
+  頭を `D:` → `D`、UNC → `server`, `share` の段に置き換える——`:` を含む段を作ると階層再現
+  コピー（#1645）の宛先フォルダー名にできない。
+- **除外の判定は 2 か所**。走査（`walk`）は名前で一致した項目を出さず降りもしない（祖先は
+  降りないことで除ける）。索引・サーバー検索の行は祖先を辿らずに届くので、`FilteringSink` が
+  名前と `relative_dir` の各段を見る。`FilteringSink` は前置きの**前**（`PrefixSink` の外側）に
+  置く——前置きした段に掛けると、起点までの道のりの名前に誤一致する。クラウドのサーバー検索は
+  祖先を確かめられない行を返しうるので、`exclude:` があれば再帰走査へ倒す。
+- **除外した中身は「空」の根拠にしない**。`empty:folders` の後順判定では、除外した項目を
+  非空のブロッカーとして数える（削除候補に出したフォルダーの中に見えていない中身があると困る）。
+- **`ItemCondition::parse` は両方を `dropped` に落とす**。転送の展開（`expand_masked`）は名前しか
+  見ないので、`exclude:` を効かせたつもりの配下が黙って運ばれる。条件付き操作は既存の断り
+  （`filtered_transfer_refusal`）で止まる。
+
 #### 内容検索（content, #800）
 
 内容検索は**別バックエンドではなく、このバックエンドの追加クエリ条件**として実装した。
