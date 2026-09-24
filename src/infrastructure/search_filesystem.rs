@@ -32,6 +32,7 @@
 
 use crate::application::navigator::child_location_of;
 use crate::domain::error::{AppError, ErrorDetail};
+use crate::domain::exclude_patterns::ExcludePatterns;
 use crate::domain::file_system::{
     CompressibleFileSystem, FileItem, FileSystem, FileType, ListingSink, NameEquivalence,
     RelativeLocation, ShellActionFileSystem, VecSink, WritableFileSystem,
@@ -40,7 +41,7 @@ use crate::domain::fs_resolver::LocationFileSystemResolver;
 use crate::domain::search_backend::{SearchBackendProvider, SearchIndex, SearchIndexToggle};
 use crate::domain::tag::{TagStore, TagStoreSource};
 use crate::domain::virtual_path::{
-    SearchMatcher, SearchQuery, VirtualPath, is_recycle_bin_root_parsing_name,
+    RootError, SearchMatcher, SearchQuery, VirtualPath, is_recycle_bin_root_parsing_name,
 };
 use crate::infrastructure::everything_search::{EverythingIndex, EverythingSearchBackend};
 use std::io::Read;
@@ -124,11 +125,45 @@ impl ListingSink for FilteringSink<'_, '_> {
     fn push_batch(&mut self, items: Vec<FileItem>) {
         let kept: Vec<FileItem> = items
             .into_iter()
-            .filter(|item| item.file_type != FileType::ParentDir && self.filter.matches(item))
+            .filter(|item| {
+                item.file_type != FileType::ParentDir
+                    && self.filter.matches(item)
+                    && !self.filter.excluded_with_ancestors(item)
+            })
             .collect();
         if !kept.is_empty() {
             self.sink.push_batch(kept);
         }
+    }
+}
+
+/// 起点の走査結果に、起点の前置き所在（[`SearchRoot::prefix`]、#1400）を連結する中継。
+///
+/// 起点が `base` 自身（`prefix` が `None`）なら素通しする——現行（単一起点）の挙動を変えない。
+/// [`FilteringSink`] は条件・除外を**起点から見た所在**（前置き前）で判定する必要があるため、
+/// 連結はその外側（後）で行う。
+struct PrefixSink<'a> {
+    prefix: Option<&'a RelativeLocation>,
+    sink: &'a mut dyn ListingSink,
+}
+
+impl ListingSink for PrefixSink<'_> {
+    fn push_batch(&mut self, items: Vec<FileItem>) {
+        let Some(prefix) = self.prefix else {
+            self.sink.push_batch(items);
+            return;
+        };
+        let items: Vec<FileItem> = items
+            .into_iter()
+            .map(|item| {
+                let rel = match item.relative_dir.as_ref() {
+                    Some(rel) => rel.under(prefix),
+                    None => prefix.clone(),
+                };
+                item.with_relative_dir(Some(rel))
+            })
+            .collect();
+        self.sink.push_batch(items);
     }
 }
 
@@ -200,6 +235,8 @@ struct ItemFilter<'a, 'm> {
     /// 条件を黙って落とすと、絞ったつもりの一覧に全件が並ぶ——「確かめられないものは
     /// 除外する」という更新日時の扱い（`matches`）と同じ倒し方。
     unverifiable: bool,
+    /// 除外パターン（`exclude:`、#1400）。無指定なら `None`。
+    exclude: Option<ExcludePatterns>,
 }
 
 impl<'a, 'm> ItemFilter<'a, 'm> {
@@ -207,6 +244,7 @@ impl<'a, 'm> ItemFilter<'a, 'm> {
         matcher: &'a SearchMatcher<'m>,
         store: Option<&Arc<dyn TagStore>>,
         listing: &VirtualPath,
+        exclude: Option<ExcludePatterns>,
     ) -> Self {
         let groups = matcher.required_tags();
         match (groups.is_empty(), store) {
@@ -214,16 +252,19 @@ impl<'a, 'm> ItemFilter<'a, 'm> {
                 matcher,
                 tags: None,
                 unverifiable: false,
+                exclude,
             },
             (false, Some(store)) => Self {
                 matcher,
                 tags: Some(TagCondition::new(store.clone(), groups, listing.clone())),
                 unverifiable: false,
+                exclude,
             },
             (false, None) => Self {
                 matcher,
                 tags: None,
                 unverifiable: true,
+                exclude,
             },
         }
     }
@@ -241,6 +282,152 @@ impl<'a, 'm> ItemFilter<'a, 'm> {
     fn content_needle(&self) -> Option<&str> {
         self.matcher.content_needle()
     }
+
+    /// `item` の名前だけで除外パターンに一致するか（#1400）。[`Self::walk`] が名前で
+    /// 再帰を止めるために使う——項目自身が除外対象なら、その配下も出さない。
+    fn excluded_by_name(&self, item: &FileItem) -> bool {
+        self.exclude
+            .as_ref()
+            .is_some_and(|e| e.excludes(&item.name, item.is_dir()))
+    }
+
+    /// `item` の名前、またはその祖先（[`FileItem::relative_dir`] の各セグメント）が除外
+    /// パターンに一致するか（#1400）。サーバーサイド検索・索引の結果は祖先を辿らずに
+    /// 直接得られるため、名前だけの判定（[`Self::excluded_by_name`]）では、除外した
+    /// フォルダーの配下がそのまま漏れ出る——ここで祖先まで確かめて塞ぐ。
+    fn excluded_with_ancestors(&self, item: &FileItem) -> bool {
+        let Some(exclude) = self.exclude.as_ref() else {
+            return false;
+        };
+        if exclude.excludes(&item.name, item.is_dir()) {
+            return true;
+        }
+        item.relative_dir
+            .as_ref()
+            .is_some_and(|rel| rel.segments().iter().any(|seg| exclude.excludes(seg, true)))
+    }
+}
+
+/// 複数フォルダー基点検索（`in:`、#1400）の 1 起点。
+///
+/// `path` は `base_fs` がそのまま読める形（ローカルは実体の絶対パス）。`prefix` は、この起点
+/// 配下の走査で得た所在（[`RelativeLocation`]）の**前に連結する**所在——`base` から見て
+/// この起点がどこにあるかを表す。起点が `base` 自身と同一なら `None`（＝現行と同じ、素通し）。
+///
+/// 組み立ては [`local_search_roots`] に集約する。
+#[derive(Clone)]
+pub(crate) struct SearchRoot {
+    path: PathBuf,
+    prefix: Option<RelativeLocation>,
+}
+
+/// `query.roots`（`in:`）をローカル基底 `base` から解決し、[`SearchRoot`] の列へ組む
+/// （#1400）。[`RecursiveWalkSearchBackend`] と [`EverythingSearchBackend`] の `create` から
+/// 呼ぶ——両者ともローカル基底限定のため、非ローカル起点（クラウド URL）はここで拒否できる。
+///
+/// 各起点の `prefix` は [`SearchQuery::resolve_local_roots`] が返した絶対パスと `base` の
+/// 位置関係から組む:
+/// - `base` 自身と同一（大文字小文字無視の成分単位）なら `None`。
+/// - `base` の配下なら、`base` から見た残りの成分をそのままセグメントにする。
+/// - `base` の外なら、頭の成分を「ドライブ `D:` → `D`」「UNC `\\server\share` → `server`,
+///   `share`」に置き換え、以降の通常成分を続ける。
+pub(crate) fn local_search_roots(
+    base: &VirtualPath,
+    query: &SearchQuery,
+) -> Result<Vec<SearchRoot>, AppError> {
+    let base_path = base.to_fs_path();
+    let resolved = query
+        .resolve_local_roots(&base_path)
+        .map_err(|RootError::NotLocal(raw)| {
+            AppError::SearchUnsupported(ErrorDetail::key_with(
+                "search-unsupported-in-not-local",
+                vec![("root", raw)],
+            ))
+        })?;
+    Ok(resolved
+        .into_iter()
+        .map(|root| SearchRoot {
+            prefix: local_root_prefix(&base_path, &root),
+            path: root,
+        })
+        .collect())
+}
+
+/// 起点 `root` が基底 `base` から見てどこにあるかを表す所在。`local_search_roots` の実体。
+fn local_root_prefix(base_path: &Path, root: &Path) -> Option<RelativeLocation> {
+    if path_components_equal(base_path, root) {
+        return None;
+    }
+    let segments =
+        strip_base_components(base_path, root).unwrap_or_else(|| outside_root_segments(root));
+    RelativeLocation::new(segments, LOCAL_LOCATION_SEPARATOR)
+        .map(|r| r.with_location(Some(VirtualPath::Physical(root.to_path_buf()))))
+}
+
+/// `a` と `b` が同じ成分列（大文字小文字無視）か。
+fn path_components_equal(a: &Path, b: &Path) -> bool {
+    let ac: Vec<_> = a.components().collect();
+    let bc: Vec<_> = b.components().collect();
+    ac.len() == bc.len()
+        && ac
+            .iter()
+            .zip(bc.iter())
+            .all(|(x, y)| component_eq_ignore_case(x, y))
+}
+
+fn component_eq_ignore_case(a: &std::path::Component<'_>, b: &std::path::Component<'_>) -> bool {
+    a.as_os_str()
+        .to_string_lossy()
+        .eq_ignore_ascii_case(&b.as_os_str().to_string_lossy())
+}
+
+/// `root` が `base` の配下なら、`base` より下の成分名を返す。配下でなければ `None`。
+fn strip_base_components(base: &Path, root: &Path) -> Option<Vec<Arc<str>>> {
+    let bc: Vec<_> = base.components().collect();
+    let rc: Vec<_> = root.components().collect();
+    if rc.len() <= bc.len() {
+        return None;
+    }
+    if !bc
+        .iter()
+        .zip(rc.iter())
+        .all(|(x, y)| component_eq_ignore_case(x, y))
+    {
+        return None;
+    }
+    Some(
+        rc[bc.len()..]
+            .iter()
+            .map(|c| Arc::from(c.as_os_str().to_string_lossy().into_owned()))
+            .collect(),
+    )
+}
+
+/// `base` の外にある起点の頭を、表示専用の頭（ドライブ文字・UNC サーバー／共有）を通常の
+/// セグメントへ置き換えて表す（#1400）。`:` を含むセグメントを作らない——階層再現コピー
+/// （#1645）の宛先フォルダー名になるため。
+fn outside_root_segments(root: &Path) -> Vec<Arc<str>> {
+    use std::path::{Component, Prefix};
+    let mut segments = Vec::new();
+    for comp in root.components() {
+        match comp {
+            Component::Prefix(p) => match p.kind() {
+                Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => {
+                    segments.push(Arc::from((letter as char).to_string()));
+                }
+                Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => {
+                    segments.push(Arc::from(server.to_string_lossy().into_owned()));
+                    segments.push(Arc::from(share.to_string_lossy().into_owned()));
+                }
+                _ => {}
+            },
+            Component::RootDir | Component::CurDir | Component::ParentDir => {}
+            Component::Normal(name) => {
+                segments.push(Arc::from(name.to_string_lossy().into_owned()));
+            }
+        }
+    }
+    segments
 }
 
 pub struct SearchFileSystem {
@@ -255,6 +442,9 @@ pub struct SearchFileSystem {
     /// 検索対象のルートフォルダーを `base_fs` が読める形で表したもの（ローカルは実体の
     /// 絶対パス、クラウドは URL または裸の id）。[`base`](Self::base) の写し。
     base_path: PathBuf,
+    /// 複数フォルダー基点（`in:`、#1400）の走査対象。既定は `base_path` 自身の 1 要素
+    /// （`prefix: None`）＝現行と同一の挙動。[`with_roots`](Self::with_roots) で差し替える。
+    roots: Vec<SearchRoot>,
     /// 検索条件
     query: SearchQuery,
     /// 「場所」列（#1303）が階層を区切る文字。基底の種別で決まる（[`location_separator`]）。
@@ -268,8 +458,13 @@ pub struct SearchFileSystem {
 impl SearchFileSystem {
     /// 基底 FS を再帰走査する検索 FS。
     pub fn new(base_fs: Arc<dyn FileSystem>, base: VirtualPath, query: SearchQuery) -> Self {
+        let base_path = base.to_fs_path();
         Self {
-            base_path: base.to_fs_path(),
+            roots: vec![SearchRoot {
+                path: base_path.clone(),
+                prefix: None,
+            }],
+            base_path,
             separator: location_separator(&base),
             base_fs,
             base,
@@ -293,8 +488,13 @@ impl SearchFileSystem {
         base: VirtualPath,
         query: SearchQuery,
     ) -> Self {
+        let base_path = base.to_fs_path();
         Self {
-            base_path: base.to_fs_path(),
+            roots: vec![SearchRoot {
+                path: base_path.clone(),
+                prefix: None,
+            }],
+            base_path,
             separator: location_separator(&base),
             base_fs,
             base,
@@ -318,8 +518,13 @@ impl SearchFileSystem {
         index: Arc<dyn SearchIndex>,
         toggle: SearchIndexToggle,
     ) -> Self {
+        let base_path = base.to_fs_path();
         Self {
-            base_path: base.to_fs_path(),
+            roots: vec![SearchRoot {
+                path: base_path.clone(),
+                prefix: None,
+            }],
+            base_path,
             separator: location_separator(&base),
             base_fs,
             base,
@@ -335,6 +540,16 @@ impl SearchFileSystem {
     /// 検索は**全件不一致**になる——条件を黙って落とすと、絞ったつもりの一覧に全件が並ぶ。
     pub fn with_tag_store(mut self, tags: Option<Arc<dyn TagStore>>) -> Self {
         self.tags = tags;
+        self
+    }
+
+    /// 複数フォルダー基点（`in:`、#1400）の走査対象を差し替える。
+    ///
+    /// 呼び出し元（[`local_search_roots`]）が `query.roots` から解決した起点を渡す。空の
+    /// `Vec` は渡してはならない（列挙対象が無くなる）——`in:` 無指定は「`base` 自身の 1 要素」
+    /// のままコンストラクタの既定を使う。
+    pub(crate) fn with_roots(mut self, roots: Vec<SearchRoot>) -> Self {
+        self.roots = roots;
         self
     }
 
@@ -426,6 +641,14 @@ impl SearchFileSystem {
             // 結果にも再帰にも回る前に所在を載せる。`subdirs` 経由で後から出る空フォルダー
             // （#941）も、出す主体はこのフレームなので同じ所在でよい。
             let item = item.with_relative_dir(rel_arc.clone());
+            // 除外パターン（`exclude:`、#1400）に名前が一致するなら、結果にも再帰にも出さない
+            // ——配下を辿らないので、除外したフォルダーの中身は最初から候補に上がらない。
+            // 空フォルダー判定（#941）では「除外した中身がある」フォルダーを空と言わない
+            // 安全側の扱いにするため、非空のブロッカーとして数える。
+            if filter.excluded_by_name(&item) {
+                has_blocker = true;
+                continue;
+            }
             // reparse point（directory junction / symlink / mount point）は再帰しない。
             // LocalFileSystem は junction も FileType::Directory として返すため、属性で
             // 判定しないと junction cycle（例: C:\Users\...\Application Data）や volume
@@ -625,13 +848,37 @@ impl FileSystem for SearchFileSystem {
             return Ok(());
         }
         let matcher = self.query.matcher();
-        let filter = ItemFilter::new(&matcher, self.tags.as_ref(), &self.listing());
+        let filter = ItemFilter::new(
+            &matcher,
+            self.tags.as_ref(),
+            &self.listing(),
+            self.query.exclude_patterns(),
+        );
         match &self.strategy {
-            SearchStrategy::Server => self.search_via_server(&filter, sink, cancel),
-            // 戻り値（base 自身が実質空か）は起点の判定であり、列挙対象ではないため捨てる。
-            // 起点の所在は空＝base 直下の項目は「場所」列が空欄になる（#653）。
+            // 複数起点（`in:`、#1400）はサーバーサイド検索の経路には来ない——
+            // `CloudSearchBackend::create` が `!query.roots.is_empty()` を事前に拒否するため、
+            // `self.roots` は常に `base` 自身の 1 要素のまま。
+            SearchStrategy::Server => {
+                debug_assert_eq!(
+                    self.roots.len(),
+                    1,
+                    "server-side search does not support multiple in: roots"
+                );
+                self.search_via_server(&filter, sink, cancel)
+            }
+            // 戻り値（起点が実質空か）は起点の判定であり、列挙対象ではないため捨てる。
+            // 起点の所在は空＝起点直下の項目は「場所」列が空欄になる（#653）。
             SearchStrategy::Walk => {
-                self.walk(&self.base_path, None, &filter, sink, cancel, true)?;
+                for root in &self.roots {
+                    self.walk(
+                        &root.path,
+                        root.prefix.as_ref(),
+                        &filter,
+                        sink,
+                        cancel,
+                        true,
+                    )?;
+                }
                 Ok(())
             }
             SearchStrategy::Index { index, toggle } => {
@@ -640,19 +887,41 @@ impl FileSystem for SearchFileSystem {
                         "search(everything): base={} disabled by settings → recursive walk",
                         self.base_path.display()
                     );
-                    self.walk(&self.base_path, None, &filter, sink, cancel, true)?;
+                    for root in &self.roots {
+                        self.walk(
+                            &root.path,
+                            root.prefix.as_ref(),
+                            &filter,
+                            sink,
+                            cancel,
+                            true,
+                        )?;
+                    }
                     return Ok(());
                 }
-                if index.covers(&self.base_path, cancel) {
-                    let mut filtered = FilteringSink {
-                        filter: &filter,
-                        sink,
-                    };
-                    index.search(&self.base_path, &self.query, &mut filtered, cancel)
-                } else {
-                    self.walk(&self.base_path, None, &filter, sink, cancel, true)?;
-                    Ok(())
+                for root in &self.roots {
+                    if index.covers(&root.path, cancel) {
+                        let mut prefixed = PrefixSink {
+                            prefix: root.prefix.as_ref(),
+                            sink,
+                        };
+                        let mut filtered = FilteringSink {
+                            filter: &filter,
+                            sink: &mut prefixed,
+                        };
+                        index.search(&root.path, &self.query, &mut filtered, cancel)?;
+                    } else {
+                        self.walk(
+                            &root.path,
+                            root.prefix.as_ref(),
+                            &filter,
+                            sink,
+                            cancel,
+                            true,
+                        )?;
+                    }
                 }
+                Ok(())
             }
         }
     }
@@ -833,9 +1102,11 @@ impl SearchBackendProvider for RecursiveWalkSearchBackend {
                 .into(),
             ));
         }
+        let roots = local_search_roots(base, query)?;
         Ok(Arc::new(
             SearchFileSystem::new(self.local_fs.clone(), base.clone(), query.clone())
-                .with_tag_store(self.tags.tag_store()),
+                .with_tag_store(self.tags.tag_store())
+                .with_roots(roots),
         ))
     }
 }
@@ -896,6 +1167,14 @@ impl SearchBackendProvider for CloudSearchBackend {
                 .into(),
             ));
         }
+        // 複数起点（`in:`）はクラウド基底では引き受けない（#1400）。クラウド基底には
+        // ローカル FS のような単一 `Path` の親子関係が無く、`local_search_roots` の前置き
+        // 組み立てが使えない。
+        if !query.roots.is_empty() {
+            return Err(AppError::SearchUnsupported(ErrorDetail::key(
+                "search-unsupported-in-location",
+            )));
+        }
         // 未ログイン・未設定ならここで、そのフォルダーへ直接ナビゲートしたときと同じ
         // エラーが返る（認証誘導の見え方を既存経路に合わせる）。
         let base_fs = self.resolver.resolve_location(base)?;
@@ -903,15 +1182,28 @@ impl SearchBackendProvider for CloudSearchBackend {
         // サーバーサイド検索でも、基底 FS が読める形はこの 1 つ。ここを正規 URL にすると
         // 実在しない id を引くことになり、型は通るのに結果が静かに 0 件になる。
         let base_path = base.to_fs_path();
-        let server_capable = base_fs
-            .as_searchable()
-            .is_some_and(|s| s.supports_search(&base_path, query));
+        // 除外（`exclude:`、#1400）があるときはサーバーサイド検索を使わない——サーバーが
+        // 返す行は祖先フォルダーを持たず、除外した祖先の配下かどうかを確かめられない
+        // （`ItemFilter::excluded_with_ancestors` は `relative_dir` を要る）。
+        let has_exclude = !query.exclude.is_empty();
+        let server_capable = !has_exclude
+            && base_fs
+                .as_searchable()
+                .is_some_and(|s| s.supports_search(&base_path, query));
 
         if server_capable {
             return Ok(Arc::new(
                 SearchFileSystem::with_server_search(base_fs, base.clone(), query.clone())
                     .with_tag_store(self.tags.tag_store()),
             ));
+        }
+        // 除外と内容検索の併用は走査でも引き受けられない——内容検索は本来サーバーサイド
+        // 検索の経路でしか成立せず（下の `content` チェック）、除外がその経路を塞いだ以上
+        // 理由を取り違えないよう、こちらを先に判定する。
+        if has_exclude && !query.content.is_empty() {
+            return Err(AppError::SearchUnsupported(ErrorDetail::key(
+                "search-unsupported-cloud-exclude-content",
+            )));
         }
         // 走査へ落ちるなら内容検索は引き受けられない。再帰走査での内容照合は「名前・種類・
         // 更新日時の条件を通った全ファイルを 1 件ずつダウンロードする」ことを意味し、条件
@@ -1000,6 +1292,13 @@ impl SearchBackendProvider for RecycleBinSearchBackend {
                 )
                 .into(),
             ));
+        }
+        // 複数起点（`in:`）はごみ箱では引き受けない（#1400）——ごみ箱はシェル越しの 1 段
+        // 列挙で、`local_search_roots` が前提とするローカル FS の親子関係を持たない。
+        if !query.roots.is_empty() {
+            return Err(AppError::SearchUnsupported(ErrorDetail::key(
+                "search-unsupported-in-location",
+            )));
         }
         let base_fs = self.resolver.resolve_location(base)?;
         // シェルの解析名（`::{645FF040-…}`）。ごみ箱は URL 化せずこの形のまま
@@ -1090,6 +1389,17 @@ mod tests {
             VirtualPath::Physical(base.to_path_buf()),
             SearchQuery::parse_omnibar_text(omnibar_text),
         )
+    }
+
+    /// [`make_filtered_fs`] に加え、`in:` トークンを [`local_search_roots`] で解決して
+    /// 走査対象へ反映する（#1400）。バックエンドの `create` を経由しない直接構築
+    /// （[`SearchFileSystem::new`]）は既定で `roots` が `base` 自身の 1 要素のままなので、
+    /// `in:` の効果を見るテストはこちらを使う。
+    fn make_multi_root_fs(base: &Path, omnibar_text: &str) -> SearchFileSystem {
+        let base_vp = VirtualPath::Physical(base.to_path_buf());
+        let query = SearchQuery::parse_omnibar_text(omnibar_text);
+        let roots = local_search_roots(&base_vp, &query).expect("ローカル起点は解決できるはず");
+        SearchFileSystem::new(Arc::new(LocalFileSystem::new()), base_vp, query).with_roots(roots)
     }
 
     /// `base` 配下の項目名を昇順で集める。
@@ -3941,6 +4251,277 @@ mod tests {
         assert!(
             sink.items.is_empty(),
             "エラーになったときは走査へ落とさず、行を二重に出してはいけない"
+        );
+    }
+
+    // ─── 複数フォルダー基点検索（`in:`, #1400）─────────────────────────────
+
+    #[test]
+    fn multiple_roots_find_items_in_each_root() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path();
+        for sub in ["a", "b", "c"] {
+            fs::create_dir(base.join(sub)).unwrap();
+            fs::write(base.join(sub).join("x.txt"), b"x").unwrap();
+        }
+        fs::write(base.join("x.txt"), b"x").unwrap();
+
+        let fs_multi = make_multi_root_fs(base, "x in:a;b");
+        assert_eq!(
+            found_locations(&fs_multi),
+            vec![
+                ("x.txt".to_string(), Some("a".to_string())),
+                ("x.txt".to_string(), Some("b".to_string())),
+            ],
+            "a と b だけが起点になり、c と base 直下は出ないべき"
+        );
+    }
+
+    #[test]
+    fn roots_under_the_base_carry_the_relative_location() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path();
+        fs::create_dir_all(base.join("a").join("sub")).unwrap();
+        fs::write(base.join("a").join("sub").join("report.txt"), b"x").unwrap();
+
+        let fs_in = make_multi_root_fs(base, r"report in:a\sub");
+        let items = collect_directory(&fs_in, &search_url()).unwrap();
+        assert_eq!(items.len(), 1);
+        let loc = items[0].relative_dir.as_ref().expect("所在を持つ");
+        assert_eq!(loc.display(), r"a\sub");
+    }
+
+    #[test]
+    fn a_root_outside_the_base_is_prefixed_by_drive_and_folders() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path();
+        let outside = tempfile::tempdir().unwrap();
+        fs::write(outside.path().join("report.txt"), b"x").unwrap();
+
+        let text = format!("report in:{}", outside.path().display());
+        let fs_in = make_multi_root_fs(base, &text);
+        let items = collect_directory(&fs_in, &search_url()).unwrap();
+        assert_eq!(items.len(), 1);
+        let loc = items[0].relative_dir.as_ref().expect("所在を持つ");
+        let first_seg = loc.segments().first().expect("先頭セグメントがあるべき");
+        assert_eq!(
+            first_seg.len(),
+            1,
+            "先頭はドライブ文字 1 字であるべき（`:` を含まない）: {first_seg}"
+        );
+        assert!(!first_seg.contains(':'));
+        assert_eq!(
+            loc.location().map(|l| l.to_fs_path()),
+            Some(outside.path().to_path_buf()),
+            "所在の正規ロケーションは起点そのもの"
+        );
+    }
+
+    #[test]
+    fn overlapping_roots_do_not_duplicate() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path();
+        fs::create_dir_all(base.join("a").join("sub")).unwrap();
+        fs::write(base.join("a").join("item1.txt"), b"x").unwrap();
+        fs::write(base.join("a").join("sub").join("item2.txt"), b"x").unwrap();
+
+        let fs_in = make_multi_root_fs(base, r"item in:a;a\sub");
+        assert_eq!(
+            found_names(&fs_in),
+            vec!["item1.txt", "item2.txt"],
+            "重なる起点は 1 つに畳まれ、配下の項目が重複して出てはいけない"
+        );
+    }
+
+    #[test]
+    fn a_missing_root_is_an_error() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path();
+        let fs_in = make_multi_root_fs(base, "report in:missing");
+        let mut sink = VecSink::default();
+        let result = fs_in.list_directory(&search_url(), &mut sink, None);
+        assert!(
+            result.is_err(),
+            "存在しない起点の列挙失敗は 0 件と区別して伝播するべき"
+        );
+    }
+
+    #[test]
+    fn local_search_roots_rejects_urls() {
+        let base = VirtualPath::Physical(PathBuf::from(r"C:\work"));
+        let query = SearchQuery::parse_omnibar_text("report in:gdrive://x");
+        let result = local_search_roots(&base, &query);
+        assert!(
+            matches!(result, Err(AppError::SearchUnsupported(_))),
+            "got {:?}",
+            result.err()
+        );
+    }
+
+    // ─── 除外パターン（`exclude:`, #1400）───────────────────────────────
+
+    #[test]
+    fn excluded_folder_is_not_descended() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path();
+        fs::create_dir_all(base.join("proj").join("node_modules")).unwrap();
+        fs::write(base.join("proj").join("node_modules").join("lib.js"), b"x").unwrap();
+        fs::create_dir(base.join("other")).unwrap();
+        // ファイル（拡張子無し）の node_modules。dir_only の除外は効かず、結果に残るべき。
+        fs::write(base.join("other").join("node_modules"), b"x").unwrap();
+
+        let fs_ex = make_filtered_fs(base, "node_modules exclude:node_modules/");
+        assert_eq!(
+            found_names(&fs_ex),
+            vec!["node_modules"],
+            "フォルダーは除外されその配下も出ない。同名のファイルは出る"
+        );
+    }
+
+    #[test]
+    fn excluded_file_names_are_not_listed() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path();
+        fs::write(base.join("report.txt"), b"x").unwrap();
+        fs::write(base.join("report.tmp"), b"x").unwrap();
+
+        let fs_ex = make_filtered_fs(base, "report exclude:*.tmp");
+        assert_eq!(found_names(&fs_ex), vec!["report.txt"]);
+    }
+
+    #[test]
+    fn excluded_content_keeps_a_folder_non_empty() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path();
+        fs::create_dir(base.join("cache")).unwrap();
+        fs::write(base.join("cache").join("x.tmp"), b"x").unwrap();
+
+        let fs_ex = make_filtered_fs(base, "empty:folders exclude:*.tmp");
+        assert!(
+            found_names(&fs_ex).is_empty(),
+            "除外した中身を持つフォルダーは、除外後は空でも「空フォルダー」に出してはいけない \
+             （安全側: 削除候補に挙げない）"
+        );
+    }
+
+    #[test]
+    fn index_results_are_excluded_by_ancestor_segments_and_prefixed() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path();
+        let root_a = base.join("a");
+        fs::create_dir_all(&root_a).unwrap();
+
+        let prefix = RelativeLocation::new(vec![Arc::from("a")], LOCAL_LOCATION_SEPARATOR)
+            .unwrap()
+            .with_location(Some(VirtualPath::Physical(root_a.clone())));
+
+        let kept = cloud_item(
+            "item-keep.txt",
+            root_a.join("item-keep.txt").to_string_lossy().as_ref(),
+            false,
+        );
+        let mut dropped = cloud_item(
+            "item-drop.txt",
+            root_a
+                .join("node_modules")
+                .join("item-drop.txt")
+                .to_string_lossy()
+                .as_ref(),
+            false,
+        );
+        dropped.relative_dir =
+            RelativeLocation::new(vec![Arc::from("node_modules")], LOCAL_LOCATION_SEPARATOR);
+
+        let index = Arc::new(FakeIndex {
+            covers: true,
+            hits: vec![kept, dropped],
+            fail: false,
+            searched: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        });
+        let search_fs = SearchFileSystem::with_index(
+            Arc::new(LocalFileSystem::new()),
+            VirtualPath::Physical(base.to_path_buf()),
+            SearchQuery::parse_omnibar_text("item exclude:node_modules/"),
+            index,
+            SearchIndexToggle::default(),
+        )
+        .with_roots(vec![SearchRoot {
+            path: root_a,
+            prefix: Some(prefix),
+        }]);
+
+        assert_eq!(
+            found_locations(&search_fs),
+            vec![("item-keep.txt".to_string(), Some("a".to_string()))],
+            "祖先セグメントに一致する行は落ち、残った行の所在は起点の prefix の下になる"
+        );
+    }
+
+    // ─── クラウド／ごみ箱バックエンドと in: / exclude:（#1400）───────────────
+
+    #[test]
+    fn cloud_backend_refuses_in() {
+        let backend = CloudSearchBackend::new(stub_resolver(None), no_tags());
+        let result = backend.create(
+            &dropbox_base(),
+            &SearchQuery::parse_omnibar_text("report in:sub"),
+        );
+        assert!(
+            matches!(result, Err(AppError::SearchUnsupported(_))),
+            "got {:?}",
+            result.err()
+        );
+    }
+
+    #[test]
+    fn cloud_backend_does_not_use_server_search_with_exclude() {
+        let mock = SearchableMock::new(
+            true,
+            vec![cloud_item(
+                "report.txt",
+                "https://www.dropbox.com/home/Work/report.txt",
+                false,
+            )],
+        );
+        let backend = CloudSearchBackend::new(stub_resolver(Some(mock.clone())), no_tags());
+        let query = SearchQuery::parse_omnibar_text("report exclude:*.tmp");
+        let search_fs = backend.create(&dropbox_base(), &query).unwrap();
+        collect_directory(search_fs.as_ref(), &search_url()).unwrap();
+        assert!(
+            mock.searched.lock().unwrap().is_empty(),
+            "exclude: 併用ではサーバーサイド検索を使ってはいけない（祖先を確かめられない）"
+        );
+    }
+
+    #[test]
+    fn cloud_backend_refuses_exclude_with_content() {
+        let mock = SearchableMock::walkable(vec![]);
+        let backend = CloudSearchBackend::new(stub_resolver(Some(mock)), no_tags());
+        let result = backend.create(
+            &dropbox_base(),
+            &SearchQuery::parse_omnibar_text("report exclude:*.tmp content:needle"),
+        );
+        let expected = ErrorDetail::key("search-unsupported-cloud-exclude-content");
+        match result {
+            Err(AppError::SearchUnsupported(detail)) => assert_eq!(
+                detail, expected,
+                "exclude と content の併用は専用の理由で断るべき（cloud-content と取り違えない）"
+            ),
+            other => panic!("got {:?}", other.err()),
+        }
+    }
+
+    #[test]
+    fn recycle_backend_refuses_in() {
+        let backend = RecycleBinSearchBackend::new(stub_resolver(None), no_tags());
+        let result = backend.create(
+            &recycle_bin_base(),
+            &SearchQuery::parse_omnibar_text("report in:sub"),
+        );
+        assert!(
+            matches!(result, Err(AppError::SearchUnsupported(_))),
+            "got {:?}",
+            result.err()
         );
     }
 }
