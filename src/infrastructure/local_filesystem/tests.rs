@@ -1030,9 +1030,13 @@ fn renamed_folder_skip_rows_are_placed_under_the_dest_name() {
 /// 「両方残す」で**シェルが器ごと別名で作った**フォルダーを運び、配下の 1 件を失敗させる
 /// （#2257）。`prepare` が衝突の形（宛先側の既存物・出所の作り）を決める。
 ///
+/// `spell` は投入する出所の表記（実体は同じ `box`）。シェルが報告する表記と違う綴りで
+/// 渡しても owner が引けることを見るのに使う。
+///
 /// 返すのは `(宛先フォルダー, 実宛先の名前, 失敗行の rel_dir)`。改名の綴りは OS とロケールが
 /// 決めるので、実宛先の名前は `dests`（捕捉）から採って比べる。
 fn keep_both_renamed_box_with_a_failed_descendant(
+    spell: impl FnOnce(&Path) -> PathBuf,
     prepare: impl FnOnce(&Path, &Path, &Path),
 ) -> (TempDir, PathBuf, String, Vec<String>) {
     use crate::domain::job_ui::UnattendedPolicy;
@@ -1056,8 +1060,9 @@ fn keep_both_renamed_box_with_a_failed_descendant(
         .open(src_box.join("inner").join("locked.txt"))
         .expect("lock");
 
+    let submitted = spell(&src_box);
     let (outcome, result) = transfer::copy_items_partial(
-        std::slice::from_ref(&src_box),
+        std::slice::from_ref(&submitted),
         None,
         &dest_dir,
         None,
@@ -1071,7 +1076,7 @@ fn keep_both_renamed_box_with_a_failed_descendant(
     let placed = outcome
         .dests
         .iter()
-        .find(|d| d.src == src_box)
+        .find(|d| d.src == submitted)
         .unwrap_or_else(|| panic!("器の実宛先を捕捉していない: {:?}", outcome.dests));
     let placed_name = placed
         .dest
@@ -1090,7 +1095,7 @@ fn keep_both_renamed_box_with_a_failed_descendant(
         .iter()
         .find(|u| u.name == "locked.txt")
         .unwrap_or_else(|| panic!("失敗した locked.txt が一覧に無い: {:?}", outcome.unfinished));
-    assert_eq!(row.top_src, src_box, "owner は投入したフォルダー");
+    assert_eq!(row.top_src, submitted, "owner は投入したフォルダー");
     let rel_dir = row.rel_dir.clone();
     (temp_dir, dest_dir, placed_name, rel_dir)
 }
@@ -1100,13 +1105,38 @@ fn keep_both_renamed_box_with_a_failed_descendant(
 /// 再試行は宛先の**ファイル** `box` の下を掘ろうとして失敗する。
 #[test]
 fn keep_both_rows_under_a_folder_renamed_past_a_file_use_the_real_name() {
-    let (_tmp, dest_dir, placed_name, rel_dir) =
-        keep_both_renamed_box_with_a_failed_descendant(|content, src_box, dest_dir| {
+    let (_tmp, dest_dir, placed_name, rel_dir) = keep_both_renamed_box_with_a_failed_descendant(
+        Path::to_path_buf,
+        |content, src_box, dest_dir| {
             std::fs::rename(content, src_box).expect("move content into box");
             std::fs::write(dest_dir.join("box"), b"FILE").expect("dest file");
-        });
+        },
+    );
     assert_eq!(rel_dir, vec![placed_name.clone(), "inner".to_string()]);
     assert!(dest_dir.join(&placed_name).join("inner").is_dir());
+}
+
+/// 上と同じ形を、**出所を実体と違う大文字小文字で渡して**運ぶ（PR#2259 のレビュー）。
+/// シェルが報告する失敗行は実際の綴り（`...\source\box\inner\locked.txt`）で届くので、
+/// 投入した `...\SOURCE\BOX` との文字どおりの包含では owner が見つからない。`match_key` で
+/// 引けないと `top_src` が投入した項目と食い違い、再試行がこの行を捨てる。
+#[test]
+fn keep_both_rows_find_their_owner_when_the_source_is_spelled_differently() {
+    let (_tmp, _dest_dir, placed_name, rel_dir) = keep_both_renamed_box_with_a_failed_descendant(
+        // `<temp>\source\box` → `<temp>\SOURCE\BOX`（実体は同じ）。
+        |src_box| {
+            src_box
+                .parent()
+                .unwrap()
+                .with_file_name("SOURCE")
+                .join("BOX")
+        },
+        |content, src_box, dest_dir| {
+            std::fs::rename(content, src_box).expect("move content into box");
+            std::fs::write(dest_dir.join("box"), b"FILE").expect("dest file");
+        },
+    );
+    assert_eq!(rel_dir, vec![placed_name, "inner".to_string()]);
 }
 
 /// **出所がジャンクション × 宛先に同名フォルダー**の衝突（#2257）。reparse point には
@@ -1114,12 +1144,14 @@ fn keep_both_rows_under_a_folder_renamed_past_a_file_use_the_real_name() {
 /// 始まると、再試行は**利用者の既存 `dest\box\` へ黙って混ざる**——いちばん害の大きい形。
 #[test]
 fn keep_both_rows_under_a_renamed_junction_do_not_point_into_the_existing_folder() {
-    let (_tmp, dest_dir, placed_name, rel_dir) =
-        keep_both_renamed_box_with_a_failed_descendant(|content, src_box, dest_dir| {
+    let (_tmp, dest_dir, placed_name, rel_dir) = keep_both_renamed_box_with_a_failed_descendant(
+        Path::to_path_buf,
+        |content, src_box, dest_dir| {
             crate::tests::links::make_junction(src_box, content);
             std::fs::create_dir(dest_dir.join("box")).expect("dest box");
             std::fs::write(dest_dir.join("box").join("mine.txt"), b"MINE").expect("mine");
-        });
+        },
+    );
     assert_eq!(rel_dir, vec![placed_name.clone(), "inner".to_string()]);
     assert!(
         !dest_dir.join("box").join("inner").exists(),
