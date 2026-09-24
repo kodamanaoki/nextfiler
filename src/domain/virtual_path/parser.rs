@@ -218,7 +218,9 @@ impl VirtualPath {
                     "in" => {
                         query
                             .roots
-                            .extend(super::search_query::parse_root_group(&decode_segment(value)));
+                            .extend(super::search_query::parse_root_group(&decode_segment(
+                                value,
+                            )));
                     }
                     // 除外パターン（#1400）は 1 つの値（コピー / 移動の exclude と同一文法、#1406）。
                     // 読めない値（`Err` / 空値の `Ok(None)`）は条件なし扱い。
@@ -237,7 +239,7 @@ impl VirtualPath {
             let base = encoded_base.as_deref().unwrap_or(base_str);
             return Self::Search {
                 base: Box::new(Self::from_string(base)),
-                query,
+                query: Box::new(query),
             };
         }
         // `/home` 配下（とルートの別綴り）だけが Dropbox の場所（#1800）。共有リンクや

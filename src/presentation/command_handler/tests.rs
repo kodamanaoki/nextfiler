@@ -3098,7 +3098,7 @@ fn opening_a_cloud_search_hit_navigates_to_the_row_location() {
         .navigator
         .set_current_path_for_test(VirtualPath::Search {
             base: Box::new(base.clone()),
-            query: SearchQuery::new("Hit"),
+            query: Box::new(SearchQuery::new("Hit")),
         });
     let mock = MockListView::new();
     *mock.item_count.lock().unwrap() = 1;

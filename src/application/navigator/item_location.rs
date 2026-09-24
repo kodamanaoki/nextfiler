@@ -448,7 +448,7 @@ mod tests {
     fn a_witness_in_a_search_over_a_hierarchical_fs_stays_on_the_item() {
         let current = VirtualPath::Search {
             base: Box::new(VirtualPath::from_string(r"C:\work")),
-            query: crate::domain::virtual_path::SearchQuery::new("a"),
+            query: Box::new(crate::domain::virtual_path::SearchQuery::new("a")),
         };
         let row = item("a.txt", r"C:\work\docs\a.txt");
         assert_eq!(
@@ -490,7 +490,7 @@ mod tests {
     fn search_over(base: &VirtualPath) -> VirtualPath {
         VirtualPath::Search {
             base: Box::new(base.clone()),
-            query: crate::domain::virtual_path::SearchQuery::new("a"),
+            query: Box::new(crate::domain::virtual_path::SearchQuery::new("a")),
         }
     }
 

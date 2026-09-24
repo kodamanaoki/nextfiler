@@ -2428,7 +2428,7 @@ mod tests {
 
         let search_over_bin = VirtualPath::Search {
             base: Box::new(recycle_bin),
-            query: SearchQuery::new("report"),
+            query: Box::new(SearchQuery::new("report")),
         };
         assert!(
             is_rooted_in_shell_namespace(&search_over_bin),
@@ -2437,7 +2437,7 @@ mod tests {
 
         let search_over_local = VirtualPath::Search {
             base: Box::new(VirtualPath::from_string("C:\\work")),
-            query: SearchQuery::new("report"),
+            query: Box::new(SearchQuery::new("report")),
         };
         assert!(!is_rooted_in_shell_namespace(&search_over_local));
 
@@ -2550,7 +2550,7 @@ mod tests {
             VirtualPath::Shell("::{645FF040-5081-101B-9F08-00AA002F954E}".to_string());
         let search_over_bin = VirtualPath::Search {
             base: Box::new(recycle_bin.clone()),
-            query: SearchQuery::new("report"),
+            query: Box::new(SearchQuery::new("report")),
         };
         for place in [recycle_bin, search_over_bin] {
             let mut state = create_test_state();

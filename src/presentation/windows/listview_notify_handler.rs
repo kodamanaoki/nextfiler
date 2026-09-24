@@ -1076,7 +1076,7 @@ mod tests {
             &mut state,
             VirtualPath::Search {
                 base: Box::new(base.clone()),
-                query: SearchQuery::new("Hit"),
+                query: Box::new(SearchQuery::new("Hit")),
             },
             "Hit",
             "https://www.dropbox.com/home/Work/Sub/Hit",
@@ -1112,7 +1112,7 @@ mod tests {
             &mut state,
             VirtualPath::Search {
                 base: Box::new(VirtualPath::from_physical(PathBuf::from(r"C:\Work"))),
-                query: SearchQuery::new("Hit"),
+                query: Box::new(SearchQuery::new("Hit")),
             },
             "Hit",
             r"C:\Work\Sub\Hit",
@@ -1140,7 +1140,7 @@ mod tests {
             state,
             VirtualPath::Search {
                 base: Box::new(base),
-                query: SearchQuery::new("Hit"),
+                query: Box::new(SearchQuery::new("Hit")),
             },
             "Hit",
             path,

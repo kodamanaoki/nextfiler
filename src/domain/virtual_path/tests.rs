@@ -734,7 +734,7 @@ fn is_recycle_bin_internal_passes_a_search_over_the_bin_but_not_its_results() {
         base: Box::new(VirtualPath::from_shell(
             RECYCLE_BIN_PARSING_NAME.to_string(),
         )),
-        query: SearchQuery::new("report"),
+        query: Box::new(SearchQuery::new("report")),
     };
     assert!(!over_bin.is_recycle_bin_internal(), "検索の一覧は開ける");
     assert!(
@@ -791,7 +791,7 @@ fn the_context_predicate_differs_from_the_parsing_name_one_only_in_search_transp
     // 透過しない——`to_fs_path()` が返すのは解析名ではなく `search://…` の URL。
     let over_bin = VirtualPath::Search {
         base: Box::new(VirtualPath::from_shell(root.to_string())),
-        query: SearchQuery::new("report"),
+        query: Box::new(SearchQuery::new("report")),
     };
     assert!(over_bin.is_recycle_bin());
     assert!(!is_recycle_bin_root_parsing_name(
@@ -811,7 +811,7 @@ fn is_recycle_bin_sees_through_a_search_over_the_bin() {
         base: Box::new(VirtualPath::from_shell(
             RECYCLE_BIN_PARSING_NAME.to_string(),
         )),
-        query: query.clone(),
+        query: Box::new(query.clone()),
     };
     assert!(
         over_bin.is_recycle_bin(),
@@ -822,7 +822,7 @@ fn is_recycle_bin_sees_through_a_search_over_the_bin() {
     // 復元がパレットに載る（#1326 が潰した症状の再来）。
     let over_folder = VirtualPath::Search {
         base: Box::new(VirtualPath::from_physical(PathBuf::from(r"C:\work"))),
-        query: query.clone(),
+        query: Box::new(query.clone()),
     };
     assert!(!over_folder.is_recycle_bin());
 
@@ -831,7 +831,7 @@ fn is_recycle_bin_sees_through_a_search_over_the_bin() {
         base: Box::new(VirtualPath::from_shell(
             "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}".to_string(),
         )),
-        query,
+        query: Box::new(query),
     };
     assert!(!over_pc.is_recycle_bin());
 }
@@ -844,7 +844,7 @@ fn search_over_the_recycle_bin_round_trips_through_its_url() {
         base: Box::new(VirtualPath::from_shell(
             RECYCLE_BIN_PARSING_NAME.to_string(),
         )),
-        query: SearchQuery::new("report"),
+        query: Box::new(SearchQuery::new("report")),
     };
     let url = original.to_canonical_url();
     assert_eq!(
@@ -2321,7 +2321,7 @@ round_trip_table! {
 fn search_of(base: VirtualPath, query: super::SearchQuery) -> VirtualPath {
     VirtualPath::Search {
         base: Box::new(base),
-        query,
+        query: Box::new(query),
     }
 }
 
@@ -4185,7 +4185,7 @@ fn a_sharing_link_has_no_children() {
         // 偽）走査へ倒れるため、この `Search { base: 共有リンク }` は実際に作られる。
         let searched = VirtualPath::Search {
             base: Box::new(vp.clone()),
-            query: SearchQuery::new("report"),
+            query: Box::new(SearchQuery::new("report")),
         };
         assert_eq!(searched.join("a.txt"), None, "検索の基点越しでも: {url}");
     }
@@ -4526,7 +4526,7 @@ fn test_from_string_search_native_base_path() {
         vp,
         VirtualPath::Search {
             base: Box::new(VirtualPath::Physical(PathBuf::from("C:\\Users\\foo"))),
-            query: super::SearchQuery::new("report"),
+            query: Box::new(super::SearchQuery::new("report")),
         }
     );
 }
@@ -4539,7 +4539,7 @@ fn test_from_string_search_without_query() {
         vp,
         VirtualPath::Search {
             base: Box::new(VirtualPath::Physical(PathBuf::from("C:\\Users\\foo"))),
-            query: super::SearchQuery::default(),
+            query: Box::new(super::SearchQuery::default()),
         }
     );
 }
@@ -4549,7 +4549,7 @@ fn test_search_parent_is_base() {
     let base = VirtualPath::Physical(PathBuf::from("C:\\Users\\foo"));
     let vp = VirtualPath::Search {
         base: Box::new(base.clone()),
-        query: super::SearchQuery::new("report"),
+        query: Box::new(super::SearchQuery::new("report")),
     };
     assert_eq!(vp.parent(), Some(base));
 }
@@ -4558,7 +4558,7 @@ fn test_search_parent_is_base() {
 fn test_search_file_name_is_term() {
     let vp = VirtualPath::Search {
         base: Box::new(VirtualPath::Physical(PathBuf::from("C:\\Users\\foo"))),
-        query: super::SearchQuery::new("report"),
+        query: Box::new(super::SearchQuery::new("report")),
     };
     assert_eq!(vp.file_name().as_deref(), Some("report"));
 }
@@ -4578,7 +4578,7 @@ fn test_search_normalize_normalizes_base() {
         normalized,
         VirtualPath::Search {
             base: Box::new(VirtualPath::Physical(PathBuf::from("C:\\Users\\bar"))),
-            query: super::SearchQuery::new("x"),
+            query: Box::new(super::SearchQuery::new("x")),
         }
     );
 }
@@ -4588,7 +4588,7 @@ fn test_search_address_bar_path_roundtrips() {
     // アドレスバー表示は正規 URL そのもの（Enter で同じ検索を再実行できる）
     let vp = VirtualPath::Search {
         base: Box::new(VirtualPath::Physical(PathBuf::from("C:\\Users\\foo"))),
-        query: super::SearchQuery::new("report"),
+        query: Box::new(super::SearchQuery::new("report")),
     };
     assert_eq!(vp.address_bar_path(), vp.to_canonical_url());
     assert_eq!(VirtualPath::from_string(&vp.address_bar_path()), vp);
@@ -4600,7 +4600,7 @@ fn test_search_address_bar_path_roundtrips() {
 fn test_search_url_round_trips_wildcard_term() {
     let vp = VirtualPath::Search {
         base: Box::new(VirtualPath::Physical(PathBuf::from(r"C:\Users\foo"))),
-        query: super::SearchQuery::new("*.docx;re?ort[1]"),
+        query: Box::new(super::SearchQuery::new("*.docx;re?ort[1]")),
     };
     let url = vp.to_canonical_url();
     // `?` はクエリの区切りとして 1 つだけ。語の中の `*` `?` `;` `[` はエンコードされている。
@@ -4619,7 +4619,7 @@ fn test_search_url_omits_unset_filters() {
     // 未指定のフィルターはキーごと省くため、term だけの URL は #482 当時と同一のまま。
     let vp = VirtualPath::Search {
         base: Box::new(VirtualPath::Physical(PathBuf::from("C:\\Users\\foo"))),
-        query: super::SearchQuery::new("report"),
+        query: Box::new(super::SearchQuery::new("report")),
     };
     assert_eq!(
         vp.to_canonical_url(),
@@ -4647,7 +4647,7 @@ fn test_from_string_search_ignores_unknown_and_invalid_query_keys() {
         vp,
         VirtualPath::Search {
             base: Box::new(VirtualPath::Physical(PathBuf::from("C:\\foo"))),
-            query: super::SearchQuery::new("a"),
+            query: Box::new(super::SearchQuery::new("a")),
         }
     );
 }
@@ -4688,9 +4688,9 @@ fn test_from_string_search_ignores_unknown_empty_value() {
 fn search_url_round_trips_in_and_exclude() {
     let vp = VirtualPath::Search {
         base: Box::new(VirtualPath::Physical(PathBuf::from(r"C:\Users\foo"))),
-        query: super::SearchQuery::parse_omnibar_text(
+        query: Box::new(super::SearchQuery::parse_omnibar_text(
             r"report in:src;D:\data exclude:node_modules/;*.tmp",
-        ),
+        )),
     };
     let url = vp.to_canonical_url();
     assert_eq!(VirtualPath::from_string(&url), vp);
@@ -4701,7 +4701,9 @@ fn search_url_round_trips_in_and_exclude() {
 fn search_url_without_in_or_exclude_is_unchanged() {
     let vp = VirtualPath::Search {
         base: Box::new(VirtualPath::Physical(PathBuf::from(r"C:\Users\foo"))),
-        query: super::SearchQuery::parse_omnibar_text("report type:pdf after:2026-01-01"),
+        query: Box::new(super::SearchQuery::parse_omnibar_text(
+            "report type:pdf after:2026-01-01",
+        )),
     };
     assert_eq!(
         vp.to_canonical_url(),
@@ -4745,7 +4747,7 @@ fn test_search_base_with_own_query_is_escaped_into_base_param() {
         base: Box::new(VirtualPath::from_string(
             "https://contoso.sharepoint.com/:f:/s/Team/XXXX?e=abcd",
         )),
-        query: super::SearchQuery::new("report"),
+        query: Box::new(super::SearchQuery::new("report")),
     };
     let url = vp.to_canonical_url();
     assert_eq!(
@@ -4761,7 +4763,7 @@ fn test_search_url_keeps_positional_form_for_query_free_base() {
     // base にクエリが無ければ従来の位置指定形式のまま（#482 当時の URL と一字一句同じ）。
     let vp = VirtualPath::Search {
         base: Box::new(VirtualPath::Physical(PathBuf::from("C:\\Users\\foo"))),
-        query: super::SearchQuery::parse_omnibar_text("report type:pdf"),
+        query: Box::new(super::SearchQuery::parse_omnibar_text("report type:pdf")),
     };
     let url = vp.to_canonical_url();
     assert_eq!(url, "search://file:///C:/Users/foo?q=report&type=pdf");
@@ -4777,7 +4779,7 @@ fn test_from_string_search_ignores_base_key_when_positional_base_present() {
         vp,
         VirtualPath::Search {
             base: Box::new(VirtualPath::Physical(PathBuf::from("C:\\foo"))),
-            query: super::SearchQuery::new("a"),
+            query: Box::new(super::SearchQuery::new("a")),
         }
     );
 }
@@ -5032,7 +5034,7 @@ fn test_child_for_listing_item_shell_parsing_name() {
 fn child_for_listing_item_of_a_search_hit_is_the_row_location() {
     let search_over = |base: VirtualPath| VirtualPath::Search {
         base: Box::new(base),
-        query: SearchQuery::new("Hit"),
+        query: Box::new(SearchQuery::new("Hit")),
     };
 
     // URL 形式のクラウド（Dropbox / OneDrive / SharePoint）。
@@ -5072,7 +5074,7 @@ fn child_for_listing_item_of_a_search_hit_is_the_row_location() {
 fn child_for_listing_item_of_a_search_hit_restores_the_scheme_from_the_base() {
     let search_over = |base: VirtualPath| VirtualPath::Search {
         base: Box::new(base),
-        query: SearchQuery::new("Hit"),
+        query: Box::new(SearchQuery::new("Hit")),
     };
 
     // 接続型 FS。境界は `/home/alice/Sub/Hit` というサーバー上の絶対パス。

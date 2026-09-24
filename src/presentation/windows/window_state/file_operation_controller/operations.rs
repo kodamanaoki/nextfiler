@@ -9408,7 +9408,7 @@ mod tests {
             VirtualPath::Shell(crate::domain::virtual_path::RECYCLE_BIN_PARSING_NAME.to_string());
         let (mut state, _dialogs, fs) = recycle_bin_list_state(VirtualPath::Search {
             base: Box::new(base),
-            query: crate::domain::virtual_path::SearchQuery::new("report"),
+            query: Box::new(crate::domain::virtual_path::SearchQuery::new("report")),
         });
 
         with_modal_pump(&mut state, |s, w| {
@@ -14616,7 +14616,7 @@ mod paste_into_folder_tests {
             .navigator
             .set_current_path_for_test(VirtualPath::Search {
                 base: Box::new(base),
-                query: SearchQuery::new("sub"),
+                query: Box::new(SearchQuery::new("sub")),
             });
         show_rows(&mut state, vec![dir_row("sub", "C:\\work\\deep\\sub")], 0);
 

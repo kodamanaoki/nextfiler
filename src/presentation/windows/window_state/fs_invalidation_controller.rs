@@ -511,13 +511,13 @@ mod tests {
         let invalidation = FsInvalidation::Endpoints(vec![sftp_profile("nas.local", 22)]);
         let search = VirtualPath::Search {
             base: Box::new(sftp("nas.local", 22)),
-            query: SearchQuery::new("report"),
+            query: Box::new(SearchQuery::new("report")),
         };
         assert!(invalidation.matches(&search));
 
         let elsewhere = VirtualPath::Search {
             base: Box::new(sftp("other.local", 22)),
-            query: SearchQuery::new("report"),
+            query: Box::new(SearchQuery::new("report")),
         };
         assert!(!invalidation.matches(&elsewhere));
     }

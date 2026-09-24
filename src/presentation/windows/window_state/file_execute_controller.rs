@@ -2944,7 +2944,7 @@ mod tests {
             .begin_navigation(NavCommit {
                 path: VirtualPath::Search {
                     base: Box::new(VirtualPath::from_physical(PathBuf::from("C:\\"))),
-                    query,
+                    query: Box::new(query),
                 },
                 fs: search_fs,
                 kind: NavKind::Push,

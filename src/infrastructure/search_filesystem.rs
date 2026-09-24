@@ -819,7 +819,7 @@ impl SearchFileSystem {
     fn listing(&self) -> VirtualPath {
         VirtualPath::Search {
             base: Box::new(self.base.clone()),
-            query: self.query.clone(),
+            query: Box::new(self.query.clone()),
         }
     }
 
@@ -3888,7 +3888,7 @@ mod tests {
         let backend = RecycleBinSearchBackend::new(stub_resolver(None), no_tags());
         let nested = VirtualPath::Search {
             base: Box::new(recycle_bin_base()),
-            query: SearchQuery::new("inner"),
+            query: Box::new(SearchQuery::new("inner")),
         };
         assert!(
             nested.is_recycle_bin(),

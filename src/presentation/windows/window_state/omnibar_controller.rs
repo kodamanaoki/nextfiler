@@ -1921,7 +1921,7 @@ fn search_target(
     };
     VirtualPath::Search {
         base: Box::new(base),
-        query,
+        query: Box::new(query),
     }
 }
 
@@ -2233,7 +2233,7 @@ mod tests {
             target,
             VirtualPath::Search {
                 base: Box::new(current),
-                query: SearchQuery::new("report"),
+                query: Box::new(SearchQuery::new("report")),
             }
         );
         assert_eq!(
@@ -2248,14 +2248,14 @@ mod tests {
         let base = VirtualPath::from_physical(PathBuf::from(r"C:\work"));
         let current = VirtualPath::Search {
             base: Box::new(base.clone()),
-            query: SearchQuery::new("old"),
+            query: Box::new(SearchQuery::new("old")),
         };
         let target = search_target(&current, SearchQuery::new("new"));
         assert_eq!(
             target,
             VirtualPath::Search {
                 base: Box::new(base),
-                query: SearchQuery::new("new"),
+                query: Box::new(SearchQuery::new("new")),
             }
         );
     }

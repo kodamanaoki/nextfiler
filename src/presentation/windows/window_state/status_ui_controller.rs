@@ -1012,7 +1012,7 @@ mod tests {
             .navigator
             .set_current_path_for_test(VirtualPath::Search {
                 base: Box::new(bin),
-                query: crate::domain::virtual_path::SearchQuery::new("report"),
+                query: Box::new(crate::domain::virtual_path::SearchQuery::new("report")),
             });
 
         assert!(StatusUiController::command_context(&state).in_recycle_bin);
@@ -1026,7 +1026,7 @@ mod tests {
                 base: Box::new(VirtualPath::from_physical(std::path::PathBuf::from(
                     r"C:\work",
                 ))),
-                query: crate::domain::virtual_path::SearchQuery::new("report"),
+                query: Box::new(crate::domain::virtual_path::SearchQuery::new("report")),
             });
         assert!(!StatusUiController::command_context(&state).in_recycle_bin);
     }

@@ -1042,7 +1042,7 @@ mod tests {
             base: Box::new(VirtualPath::SharePoint {
                 url: base_url.to_string(),
             }),
-            query: SearchQuery::new("report"),
+            query: Box::new(SearchQuery::new("report")),
         };
         let search_fs = router
             .resolve(&path, &local, &dummy_physical())
@@ -1074,7 +1074,7 @@ mod tests {
 
         let path = VirtualPath::Search {
             base: Box::new(base),
-            query: SearchQuery::new("report"),
+            query: Box::new(SearchQuery::new("report")),
         };
         let via_search = router
             .resolve(&path, &local, &dummy_physical())
@@ -1104,7 +1104,7 @@ mod tests {
             base: Box::new(VirtualPath::SharePoint {
                 url: "https://contoso.sharepoint.com/sites/Team".to_string(),
             }),
-            query: SearchQuery::parse_omnibar_text("content:needle"),
+            query: Box::new(SearchQuery::parse_omnibar_text("content:needle")),
         };
         let err = router
             .resolve(&path, &local, &dummy_physical())
@@ -1126,7 +1126,7 @@ mod tests {
         let local = router.local_fs();
         let path = VirtualPath::Search {
             base: Box::new(VirtualPath::Physical(PathBuf::from(r"work\sub"))),
-            query: SearchQuery::new("report"),
+            query: Box::new(SearchQuery::new("report")),
         };
         let err = router
             .resolve(&path, &local, &dummy_physical())

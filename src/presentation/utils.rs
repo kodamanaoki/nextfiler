@@ -1042,7 +1042,7 @@ mod tests {
         // 検索結果（一時ビュー）は対象外。
         let search = VirtualPath::Search {
             base: Box::new(VirtualPath::from_physical(PathBuf::from(r"C:\data"))),
-            query: SearchQuery::new("report"),
+            query: Box::new(SearchQuery::new("report")),
         };
         assert!(!supports_apply_view_props(&search));
         // ごみ箱（Shell の RecycleBin GUID）は対象外。

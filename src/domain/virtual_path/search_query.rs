@@ -1715,10 +1715,7 @@ mod tests {
     fn resolve_local_roots_treats_a_bare_drive_letter_as_its_root() {
         let base = Path::new(r"C:\work");
         let q = SearchQuery::parse_omnibar_text("in:D:");
-        assert_eq!(
-            q.resolve_local_roots(base),
-            Ok(vec![PathBuf::from(r"D:\")])
-        );
+        assert_eq!(q.resolve_local_roots(base), Ok(vec![PathBuf::from(r"D:\")]));
     }
 
     #[test]
