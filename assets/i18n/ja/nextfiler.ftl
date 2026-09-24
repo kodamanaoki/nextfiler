@@ -27,6 +27,7 @@ toast-pinned-removed = ピン留めを解除しました
 toast-pinned-removed-count = { $count } 件のピン留めを解除しました
 toast-no-registered-folders = 登録フォルダーがありません
 toast-readonly-location = この場所は読み取り専用です
+toast-synthetic-view-not-writable = 検索結果やタグの一覧には作成・複製できません
 toast-transfer-masked-into-self = マスクを適用したフォルダーは、そのフォルダー自身やその中へは転送できません
 toast-transfer-excluded-into-self = 除外パターンを付けたフォルダーは、そのフォルダー自身やその中へは転送できません
 toast-rename-pinned = ピン留めは改名できません

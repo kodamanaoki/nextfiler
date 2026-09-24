@@ -1589,11 +1589,12 @@ impl FileOperationController {
 
     /// 新規フォルダー作成の**開く前**（区間 1）。ダイアログの材料を値で揃える。
     ///
-    /// 読み取り専用の場所（アーカイブ等）には作れない（#1328）。メニュー・パレットは
-    /// `needs_writable` でグレーになるが、`[keybindings]` のキーはそこを通らない。
+    /// 読み取り専用の場所（アーカイブ等）や検索結果などの合成ビューには作れない
+    /// （#1328 / #2256）。メニュー・パレットは `needs_writable_real_dest` でグレーになるが、
+    /// `[keybindings]` のキーはそこを通らない。
     fn create_dir_request(state: &mut WindowState, prefer_move: bool) -> Option<CreateDirRequest> {
         let ctx = OperationContext::from_state(state);
-        if !Self::writable_or_warn(state, &ctx.active_fs) {
+        if !Self::real_dest_or_warn(state, &ctx.active_fs) {
             return None;
         }
         let active_idx = state.ui.pane_manager.active_pane_index();
@@ -1938,8 +1939,9 @@ impl FileOperationController {
         // FS 境界のパスを渡す（接続型で正規 URL になるのを避ける。`handle_create_dir` 参照）。
         let current_path = pane.get_current_path().fs_boundary_path();
         let active_fs = pane.get_current_fs();
-        // 読み取り専用の場所には作れない（#1328。`handle_create_dir` と同じ理由）。
-        if !Self::writable_or_warn(state, &active_fs) {
+        // 読み取り専用の場所や検索結果などの合成ビューには作れない
+        // （#1328 / #2256。`handle_create_dir` と同じ理由）。
+        if !Self::real_dest_or_warn(state, &active_fs) {
             return;
         }
         let pending = PendingCreateFile {
@@ -6801,7 +6803,10 @@ impl FileOperationController {
         let (view_id, fs) = (pane.active_tab().view_id, pane.get_current_fs());
         // 複製先が読み取り専用（アーカイブ等）なら作れない（#1328）。一意名の解決ジョブを投げる
         // **前**に弾く——通すと名前を訊くダイアログまで開いてから失敗する。
-        if !Self::writable_or_warn(state, &fs) {
+        //
+        // 検索結果などの合成ビューも同じく弾く（#2256）。検索結果からの複製は各項目の親へ組む
+        // 必要があり、その解決は別 Issue とする。
+        if !Self::real_dest_or_warn(state, &fs) {
             return;
         }
         let Some(jm) = state.services.job_manager.as_ref() else {
@@ -7964,6 +7969,36 @@ impl FileOperationController {
         false
     }
 
+    /// 作成・複製の「最後の砦」。[`Self::writable_or_warn`] に**加えて**、アクティブペインの
+    /// カレントが合成ビュー（検索結果・タグ集約など、`VirtualPath::is_synthetic_view()`）なら
+    /// 警告トーストを出して偽を返す（#2256）。
+    ///
+    /// **`writable_or_warn` だけでは足りない。** 検索結果ロケーション（`search://`）の
+    /// `SearchFileSystem::as_writable()` は基底 FS へ委譲するので真を返すが、そこは複数の
+    /// 実フォルダーの寄せ集めで書き込み先になる実体を持たない——通せば `search://…/<名前>` と
+    /// いう無効な正規 URL が基底 FS へそのまま渡る。判断は [`Self::can_write_to_current`]
+    /// （分割・結合向け）と同じ。
+    ///
+    /// メニュー側も `command_registry` の `needs_writable_real_dest` / `needs_writable_real_dest_target`
+    /// でグレーにするが、`[keybindings]` のキーは `WM_COMMAND` を直接投げるためそこを通らない。
+    fn real_dest_or_warn(
+        state: &mut WindowState,
+        fs: &std::sync::Arc<dyn crate::domain::FileSystem>,
+    ) -> bool {
+        if !Self::writable_or_warn(state, fs) {
+            return false;
+        }
+        let active_idx = state.ui.pane_manager.active_pane_index();
+        if state.ui.pane_manager.panes[active_idx]
+            .get_current_path()
+            .is_synthetic_view()
+        {
+            Self::warn_and_restore(state, crate::fl!("toast-synthetic-view-not-writable"));
+            return false;
+        }
+        true
+    }
+
     /// 項目ごとに出所 FS を持つ選択に対する [`Self::writable_or_warn`]（#1644）。
     ///
     /// **1 つでも**書き込み不可があれば警告して偽を返す。move は出所の削除を伴うので、消せない
@@ -8816,6 +8851,130 @@ mod tests {
             panic!("Create レコードで記録すること");
         };
         assert_eq!(created.to_string_lossy(), "C:\\dir\\新しいフォルダー");
+    }
+
+    /// 検索結果（`search://`, #482）のペインを模した状態を作る（#2256）。
+    ///
+    /// ペインの FS は**実物の `SearchFileSystem`** を据える。`as_writable()` の基底への委譲
+    /// こそが「`writable_or_warn` だけでは検索結果を弾けない」根拠なので、そこをスタブで
+    /// 模すと委譲が壊れても緑のままになる（`file_execute_controller.rs` の `search_state` と
+    /// 同じ作法）。カレントも本番同様 `VirtualPath::Search` へ進める。
+    fn search_state(base_fs: std::sync::Arc<crate::tests::mocks::MockFileSystem>) -> WindowState {
+        use crate::application::navigator::{NavCommit, NavKind};
+        use crate::domain::virtual_path::SearchQuery;
+        use crate::infrastructure::search_filesystem::SearchFileSystem;
+        use crate::presentation::windows::window_state::pane_test_support::create_test_state_with_fs;
+
+        let mut state = create_test_state_with_fs(base_fs.clone());
+        let query = SearchQuery::new("a");
+        let search_fs = std::sync::Arc::new(SearchFileSystem::new(
+            base_fs,
+            VirtualPath::from_physical(PathBuf::from("C:\\")),
+            query.clone(),
+        ));
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .navigator
+            .begin_navigation(NavCommit {
+                path: VirtualPath::Search {
+                    base: Box::new(VirtualPath::from_physical(PathBuf::from("C:\\"))),
+                    query: Box::new(query),
+                },
+                fs: search_fs,
+                kind: NavKind::Push,
+                target_name: None,
+            });
+        state
+    }
+
+    /// 検索結果ロケーションでは新規フォルダーを作れない（#2256）。
+    ///
+    /// `SearchFileSystem::as_writable()` は基底 FS へ委譲するので `writable_or_warn` だけでは
+    /// 真になり、`search://…` という無効な正規 URL がそのまま基底へ渡ってしまう。
+    #[test]
+    fn create_dir_request_refuses_a_search_view() {
+        use crate::tests::mocks::MockFileSystem;
+        use std::sync::Arc;
+
+        let base = Arc::new(MockFileSystem::new(vec!["C:\\"]));
+        let mut state = search_state(base);
+
+        assert!(
+            FileOperationController::create_dir_request(&mut state, false).is_none(),
+            "検索結果ロケーションでは新規フォルダーを作れないこと"
+        );
+    }
+
+    /// 検索結果ロケーションでは新規ファイルの作成ジョブが投入されない（#2256）。
+    #[test]
+    fn create_file_in_a_search_view_submits_nothing() {
+        use crate::application::job_manager::JobManager;
+        use crate::tests::mocks::MockFileSystem;
+        use crate::tests::mocks::service_mock::CapturingFileOperationNotifier;
+        use std::sync::Arc;
+
+        let base = Arc::new(MockFileSystem::new(vec!["C:\\"]));
+        let mut state = search_state(base.clone());
+        let notifier = Arc::new(CapturingFileOperationNotifier::new());
+        state.services.file_operation_notifier = notifier.clone();
+        state.services.job_manager = Some(JobManager::new(notifier));
+
+        FileOperationController::handle_create_file(&mut state, 0);
+
+        assert!(
+            state.ui.undo.pending.is_empty(),
+            "検索結果ロケーションではジョブが投入されないこと（投入されれば Undo へ登録される）"
+        );
+        assert!(
+            base.get_calls().is_empty(),
+            "基底 FS へ作成要求が届いてはいけない: {:?}",
+            base.get_calls()
+        );
+    }
+
+    /// 検索結果ロケーションでは複製が投入されない（#2256）。
+    ///
+    /// 検索結果からの複製は各項目の親へ組む必要があり、その解決は別 Issue とする。
+    #[test]
+    fn duplicate_in_a_search_view_submits_nothing() {
+        use crate::application::job_manager::JobManager;
+        use crate::tests::mocks::MockFileSystem;
+        use crate::tests::mocks::MockListView;
+        use crate::tests::mocks::service_mock::CapturingFileOperationNotifier;
+        use std::sync::Arc;
+
+        let base = Arc::new(MockFileSystem::new(vec!["C:\\"]));
+        let mut state = search_state(base.clone());
+        let notifier = Arc::new(CapturingFileOperationNotifier::new());
+        state.services.file_operation_notifier = notifier.clone();
+        state.services.job_manager = Some(JobManager::new(notifier));
+
+        let lv = MockListView::new();
+        lv.model_items
+            .lock()
+            .unwrap()
+            .push(crate::domain::FileItem::new(
+                "a.txt".to_string(),
+                PathBuf::from(r"C:\docs\a.txt"),
+                crate::domain::FileType::File,
+                0,
+                None,
+                0,
+            ));
+        *lv.selected_index.lock().unwrap() = Some(0);
+        state.ui.pane_manager.panes[0].active_tab_mut().list_view = Some(Box::new(lv));
+
+        FileOperationController::handle_duplicate_file(&mut state, 0);
+
+        assert!(
+            state.ui.in_flight_duplicate_name.is_none(),
+            "検索結果ロケーションでは複製の名前解決ジョブが投入されないこと"
+        );
+        assert!(
+            base.get_calls().is_empty(),
+            "基底 FS へ複製の解決要求が届いてはいけない: {:?}",
+            base.get_calls()
+        );
     }
 
     /// 新規ファイル作成の投入では UI スレッドから FS を一切叩かないこと（#1079）。
