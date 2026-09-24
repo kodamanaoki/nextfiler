@@ -447,8 +447,7 @@ impl DialogHandler for DialogState {
                     (self.selected_tag_id(window), Self::entered_name(window))
                 {
                     let index = Self::selected_index(window);
-                    let updated = self.store.update(&tag, &name, Self::selected_color(window));
-                    let mut make_temporary = Self::temporary_checked(window);
+                    let make_temporary = Self::temporary_checked(window);
                     let currently_temporary = self
                         .store
                         .tags()
@@ -458,17 +457,21 @@ impl DialogHandler for DialogState {
                         .unwrap_or(false);
                     // 降格（通常 → 一時）だけ確認を挟む。一時タグはディスクへ保存されず、
                     // 終了時に付与ごと消えるため——削除の確認と同じ理由（#1769）。
+                    //
+                    // **確認はどの変更よりも先に取り、断られたら「更新」全体を取り消す。**
+                    // 名前・色だけ先に反映すると、キャンセルした操作の一部が `changed` 経由で
+                    // 閉じたときに保存される（PR#2248 レビュー P2）。入力欄は選択中のタグの
+                    // 現在値へ戻し、何が反映されなかったかを画面から読めるようにする。
                     if !currently_temporary
                         && make_temporary
                         && !confirm_demote(window, &name, self.store.items_with(&tag).len())
                     {
-                        make_temporary = false;
-                        if let Ok(check) = unsafe { GetDlgItem(Some(window), ID_CHECK_TEMPORARY) } {
-                            unsafe {
-                                let _ = SendMessageW(check, BM_SETCHECK, Some(WPARAM(0)), None);
-                            }
+                        if let Some(index) = index {
+                            self.load_fields(window, index);
                         }
+                        return LRESULT(0);
                     }
+                    let updated = self.store.update(&tag, &name, Self::selected_color(window));
                     let temporary_changed = self.store.set_temporary(&tag, make_temporary);
                     if updated || temporary_changed {
                         self.changed = true;
