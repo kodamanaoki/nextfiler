@@ -5069,7 +5069,8 @@ fn child_for_listing_item_of_a_search_hit_is_the_row_location() {
 ///
 /// 前者は移動先ダイアログの相対名・新規フォルダーの予定パスが頼る契約（`parent()` が基点を
 /// 返すのと対）。後者を取り違えて `current.join(&item.name)` で行を開くと、基点より深い行が
-/// 基点直下に化ける（#1715）。行は `child_for_listing_item` を通すこと。
+/// 基点直下に化ける（#1715）。行は `child_for_listing_item` を通すこと——その値は
+/// `child_for_listing_item_of_a_search_hit_is_the_row_location` が縛る。
 #[test]
 fn joining_under_a_search_places_the_name_directly_under_the_base() {
     let base = VirtualPath::Physical(PathBuf::from(r"C:\Work"));
@@ -5078,15 +5079,16 @@ fn joining_under_a_search_places_the_name_directly_under_the_base() {
         query: Box::new(SearchQuery::new("Hit")),
     };
 
-    let joined = search.expect_join("Hit");
-    assert_eq!(joined, base.expect_join("Hit"), "基点直下の名前になる");
-    assert_eq!(search.expect_parent("検索の親"), base, "親も基点（join と対）");
-
-    // 深い階層の行の所在は `join` と別物。ここが一致したら、行を `join` で組んでも
-    // 気付けなくなる。
-    let row = search.child_for_listing_item(r"C:\Work\Sub\Hit", "Hit");
-    assert_eq!(row, VirtualPath::Physical(PathBuf::from(r"C:\Work\Sub\Hit")));
-    assert_ne!(row, joined, "行の所在を `join` で組んではならない");
+    assert_eq!(
+        search.expect_join("Hit"),
+        base.expect_join("Hit"),
+        "基点直下の名前になる"
+    );
+    assert_eq!(
+        search.expect_parent("検索の親"),
+        base,
+        "親も基点（join と対）"
+    );
 }
 
 /// 検索結果の行を**開く**とき、基底 FS の境界パスからロケーションを復元する（#1774）。
