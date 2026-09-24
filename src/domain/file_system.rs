@@ -1124,8 +1124,8 @@ pub struct UnfinishedItem {
     ///
     /// 記録する経路はこの規約でそろえてある: ストリーミング転送の `copy_one_item`
     /// （`placed_name`）、ローカル同士のネイティブ転送の `attribute_to_top_level`
-    /// （投入時の `dest_names` と対にしたトップレベル列）、展開の `flatten_descend`
-    /// （`base`）。
+    /// （投入時の `dest_names` と対にしたトップレベル列）、集中複写 / 保持フィルター /
+    /// 除外の分解を行う `flatten_descend`（`base`）。
     ///
     /// # 読み方は引き当てた owner の `descend` が決める
     ///
