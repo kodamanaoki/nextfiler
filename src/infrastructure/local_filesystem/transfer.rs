@@ -582,7 +582,7 @@ fn transfer_items(
     //
     // 宛先で名乗る名前も**対のまま**控える（#2246）。配下の行の置き場所は器が宛先で名乗る
     // 名前から始まるので、別名で運んだフォルダーの配下を実名で積むと再試行が別の場所へ落ちる。
-    let top_levels: Vec<NamedSrc> = named_srcs.clone();
+    let top_levels = TopLevels::new(named_srcs.clone());
 
     // シェルで指せない名前は**渡す前に**外す（渡すと隣の項目を掴む。関数のドキュメント参照）。
     let (addressable, unaddressable): (Vec<NamedSrc>, Vec<NamedSrc>) = named_srcs
@@ -894,6 +894,9 @@ fn transfer_items(
     // 900 件スキップした転送で 2 度組むとそのぶん往復が増える。
     let folded = fold_verdicts(&verdicts.borrow());
     let sink_unfinished = unfinished_from_verdicts(&folded);
+    // 置き場所は**シェルが実際に作った宛先**から導く（#2257。[`ShellPlacements`]）。
+    let captured = captured.borrow();
+    let placements = ShellPlacements::new(&dest, &captured);
     // ローカルは実パス系なので、名前も投入時トップレベルとの関係もパスから導ける
     // （[`attribute_to_top_level`]）。フラット id 系はこの経路を通らない。
     let mut unfinished: Vec<UnfinishedItem> = unresolved
@@ -901,6 +904,7 @@ fn transfer_items(
         .map(|src| {
             attribute_to_top_level(
                 &top_levels,
+                &placements,
                 src.clone(),
                 UnfinishedKind::Failed {
                     // **理由を空にしない**。ここへ来る項目は「シェルで指せない名前」か
@@ -912,16 +916,14 @@ fn transfer_items(
                 },
             )
         })
-        .chain(
-            policy_skipped
-                .into_iter()
-                .map(|src| attribute_to_top_level(&top_levels, src, UnfinishedKind::Skipped)),
-        )
+        .chain(policy_skipped.into_iter().map(|src| {
+            attribute_to_top_level(&top_levels, &placements, src, UnfinishedKind::Skipped)
+        }))
         .collect();
     unfinished.extend(
         sink_unfinished
             .into_iter()
-            .map(|item| attribute_to_top_level(&top_levels, item.src, item.kind)),
+            .map(|item| attribute_to_top_level(&top_levels, &placements, item.src, item.kind)),
     );
 
     let failure = failure
@@ -956,7 +958,6 @@ fn transfer_items(
         remove_emptied_sources(opened_sources);
     }
 
-    let captured = captured.borrow();
     let (dests, result) = match failure {
         Some(e) => (
             build_outcomes(intended, &captured, Uncaptured::Drop),
@@ -1017,6 +1018,14 @@ fn fold_verdicts(raw: &[(PathBuf, PostItemVerdict, u32)]) -> Vec<(PathBuf, PostI
 /// `box` を別名 `renamed` で運んだなら `["renamed","inner"]`——実名を積むと、再試行が
 /// 別名で作った `宛先\renamed\` ではなく存在しない `宛先\box\` を作ってそこへ落ちる。
 ///
+/// **ただしシェルが器を別名で作ったなら、その名前が勝つ**（#2257）。無人モードの「両方残す」で
+/// 降りられない衝突（出所フォルダー×宛先ファイル、出所がジャンクション）は
+/// `FOF_RENAMEONCOLLISION` が器ごと `box - コピー` として作る。要求した名前を積むと、再試行が
+/// 宛先のファイルの下を掘ろうとして失敗するか、**利用者の既存の `宛先\box\` へ黙って混ざる**。
+/// 実際の名前は `placements`（捕捉した実宛先）が知っている——[`ShellPlacements::placed_dir`]。
+/// 捕捉が無い器（マージのために降りた・シェルへ渡す前に落ちた）は要求どおりの名前で宛先に
+/// 在るので、従来の [`relative_dir_segments`] で足りる。
+///
 /// **いちばん深いトップレベル項目に付ける。** 入れ子の選択（`box` と `box\inner` を同時に
 /// 運んだ）では両方が祖先になりうるが、浅いほうに付けると相対階層が深くなり、元の転送とは
 /// 違う場所へ着地する。
@@ -1028,18 +1037,17 @@ fn fold_verdicts(raw: &[(PathBuf, PostItemVerdict, u32)]) -> Vec<(PathBuf, PostI
 /// [`retry_sources`]:
 ///     crate::presentation::windows::window_state::transfer_report_controller::retry_sources
 fn attribute_to_top_level(
-    top_levels: &[NamedSrc],
+    top_levels: &TopLevels,
+    placements: &ShellPlacements,
     src: PathBuf,
     kind: UnfinishedKind,
 ) -> UnfinishedItem {
-    let Some((top, dest_name)) = top_levels
-        .iter()
-        .filter(|(top, _)| src == *top || src.starts_with(top))
-        .max_by_key(|(top, _)| top.components().count())
-    else {
+    let Some(((top, dest_name), depth)) = top_levels.owner_of(&src) else {
         return UnfinishedItem::from_path(src, kind);
     };
-    let rel_dir = relative_dir_segments(top, dest_name.as_deref(), &src);
+    let rel_dir = placements
+        .placed_dir(&src, depth)
+        .unwrap_or_else(|| relative_dir_segments(&src, depth, dest_name.as_deref()));
     UnfinishedItem {
         name: src
             .file_name()
@@ -1053,26 +1061,107 @@ fn attribute_to_top_level(
     }
 }
 
-/// `top` の**親から見た** `src` の置き場所（`src` 自身の名前は含まない）。
+/// 投入時のトップレベル項目の列（#1904）と、その照合キー。
 ///
-/// `top` 自身なら空。`top = C:\src\box`・`src = C:\src\box\inner\b.txt` なら
+/// **owner は表記でなく同一性で引く**（PR#2259 のレビュー）。シェルから届く行の `src` は
+/// `SIGDN_FILESYSPATH`（長形・実際の大文字小文字）だが、投入時の項目は利用者が渡した表記の
+/// まま（8.3 短縮名や大文字小文字違いがありうる）。文字どおりの包含だけで引くと owner が
+/// 見つからず `from_path` へ落ち、`top_src` が投入した項目と食い違って**再試行が行を捨てる**。
+/// [`build_outcomes`] がこの差を [`match_key`] で吸収しているのと同じ同一性に揃える。
+struct TopLevels {
+    items: Vec<NamedSrc>,
+    /// `items` と同順の照合キー。表記がそろっていれば引かずに済むので、要るときまで作らない
+    /// （1 件ごとに `GetLongPathNameW` を呼ぶ。#2042）。
+    keys: std::cell::OnceCell<Vec<Vec<u16>>>,
+}
+
+impl TopLevels {
+    fn new(items: Vec<NamedSrc>) -> Self {
+        Self {
+            items,
+            keys: std::cell::OnceCell::new(),
+        }
+    }
+
+    /// `src` の owner（**いちばん深い**トップレベル項目）と、`src` が owner の親から数えて
+    /// 何段目か（owner 自身なら 1）。
+    ///
+    /// 段数で返すのは、`src` と owner の表記が違っても置き場所を `src` の末尾の名前から
+    /// 組めるようにするため——名前はシェルが報告した長形・実際の綴りのまま残る。
+    ///
+    /// **文字どおりに一致した候補があっても、それより深い項目はキーで比べる**（PR#2259 の
+    /// レビュー）。入れ子の選択で `C:\src\box` と `C:\SRC\BOX\inner` を投入し、行が
+    /// `C:\src\box\inner\b.txt` で届くと、文字どおりには浅い `box` しか一致しない。そこで
+    /// 止めると owner が `box` になり、再試行は `dest\inner\` でなく `dest\box\inner\` へ
+    /// 落ちる。より深い項目が 1 つも無ければ（単独の選択はすべてこれ）キーは作らない。
+    fn owner_of(&self, src: &Path) -> Option<(&NamedSrc, usize)> {
+        // 表記がそろっていれば文字どおりの包含で足りる（システムコール無し）。
+        let literal = self
+            .items
+            .iter()
+            .filter(|(top, _)| src.starts_with(top))
+            .max_by_key(|(top, _)| top.components().count());
+        let literal_depth = literal.map_or(0, |(top, _)| top.components().count());
+        let deeper_unmatched = self
+            .items
+            .iter()
+            .any(|(top, _)| top.components().count() > literal_depth);
+        let literal = literal.and_then(|top| {
+            let below = src.strip_prefix(&top.0).ok()?.components().count();
+            Some((top, below + 1))
+        });
+        if !deeper_unmatched {
+            return literal;
+        }
+        self.owner_by_key(src).or(literal)
+    }
+
+    /// [`Self::owner_of`] の表記違いを吸収する側。文字どおりに一致する項目もキーで一致する
+    /// （同じ長形へ揃う）ので、ここだけで「いちばん深い」が決まる。
+    fn owner_by_key(&self, src: &Path) -> Option<(&NamedSrc, usize)> {
+        const SEP: u16 = b'\\' as u16;
+        let keys = self
+            .keys
+            .get_or_init(|| self.items.iter().map(|(top, _)| match_key(top)).collect());
+        let src_key = match_key(src);
+        self.items
+            .iter()
+            .zip(keys)
+            .filter_map(|(top, key)| {
+                let rest = src_key.strip_prefix(key.as_slice())?;
+                // `box` が `box2\a.txt` を拾わないよう、区切りの位置でだけ一致とみなす。
+                if rest.first().is_some_and(|&c| c != SEP) {
+                    return None;
+                }
+                let below = rest.split(|&c| c == SEP).filter(|s| !s.is_empty()).count();
+                Some((top, key.len(), below + 1))
+            })
+            .max_by_key(|(_, len, _)| *len)
+            .map(|(top, _, depth)| (top, depth))
+    }
+}
+
+/// `src` の末尾 `depth` 段の名前（owner の名前から `src` 自身の名前まで）。
+fn tail_names(src: &Path, depth: usize) -> Vec<String> {
+    let mut names: Vec<String> = src
+        .components()
+        .rev()
+        .take(depth)
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    names.reverse();
+    names
+}
+
+/// owner の**親から見た** `src` の置き場所（`src` 自身の名前は含まない）。`depth` は
+/// [`TopLevels::owner_of`] の段数。
+///
+/// owner 自身（`depth == 1`）なら空。`top = C:\src\box`・`src = C:\src\box\inner\b.txt` なら
 /// `["box", "inner"]`——`box` が入るのは、宛先に作られるのが `dest\box\…` だから。
 /// 同じ理由で、`top` を別名（`dest_name`）で運んだなら先頭はその名前になる
 /// （宛先に作られるのは `dest\<別名>\…`。#2246）。
-fn relative_dir_segments(top: &Path, dest_name: Option<&str>, src: &Path) -> Vec<String> {
-    if top == src {
-        return Vec::new();
-    }
-    let Some(top_parent) = top.parent() else {
-        return Vec::new();
-    };
-    let Ok(rel) = src.strip_prefix(top_parent) else {
-        return Vec::new();
-    };
-    let mut segments: Vec<String> = rel
-        .components()
-        .map(|c| c.as_os_str().to_string_lossy().into_owned())
-        .collect();
+fn relative_dir_segments(src: &Path, depth: usize, dest_name: Option<&str>) -> Vec<String> {
+    let mut segments = tail_names(src, depth);
     // 末尾はその項目自身の名前なので落とす（残すと自分の名前のフォルダーの中へ入る）。
     segments.pop();
     // 先頭は `top` 自身の実名。器が宛先で別の名前を名乗っているならそちらへ差し替える。
@@ -1080,6 +1169,108 @@ fn relative_dir_segments(top: &Path, dest_name: Option<&str>, src: &Path) -> Vec
         *head = name.to_string();
     }
     segments
+}
+
+/// シェルが**実際に作った**宛先の索引（#2257）。捕捉（`captured`）の `(出所, 実宛先)` を
+/// 出所で引けるようにしたもの。
+///
+/// 捕捉にはトップレベルだけでなく**配下のイベントも混ざる**（実測）。そのおかげで、トップ
+/// レベルの器に限らず、途中の段でシェルが別名を付けた器（マージした `box` の中の、ジャンクション
+/// の `sub` が `sub - コピー` になった等）も同じ 1 本で拾える。
+struct ShellPlacements<'a> {
+    /// 転送の宛先フォルダー。実宛先をここからの相対セグメントへ直す。
+    dest: &'a Path,
+    /// 出所 → 実宛先。同じ出所が複数あるのは入れ子の選択（`box` と `box\inner` を同時に
+    /// 運ぶと `inner` が `宛先\box\inner` と `宛先\inner` の 2 か所へ写る）。
+    by_src: std::collections::HashMap<&'a Path, Vec<&'a Path>>,
+    /// `dest` の照合キー（[`match_key`]）。表記がそろっていれば引かずに済むので、要る
+    /// ときまで作らない（1 回ごとに `GetLongPathNameW` を呼ぶ。#2042）。
+    dest_key: std::cell::OnceCell<Vec<u16>>,
+}
+
+impl<'a> ShellPlacements<'a> {
+    fn new(dest: &'a Path, captured: &'a [(PathBuf, PathBuf)]) -> Self {
+        let mut by_src: std::collections::HashMap<&Path, Vec<&Path>> =
+            std::collections::HashMap::new();
+        for (src, placed) in captured {
+            by_src
+                .entry(src.as_path())
+                .or_default()
+                .push(placed.as_path());
+        }
+        Self {
+            dest,
+            by_src,
+            dest_key: std::cell::OnceCell::new(),
+        }
+    }
+
+    /// 実宛先 `placed` が宛先フォルダーから `depth` 段下にあるなら、その `depth` 段の名前。
+    ///
+    /// **宛先フォルダーとの一致は [`match_key`] で見る。** シェルは長形・実際の大文字小文字で
+    /// 報告するが、`dest` は利用者が渡した表記のまま（8.3 短縮名や大文字小文字違いがありうる。
+    /// `match_key` の doc）。表記どおりの `strip_prefix` では外れて要求名へ倒れ、直したはずの
+    /// 「既存の `宛先\box\` へ混ざる」が黙って戻る（PR のセルフレビュー）。名前そのものは
+    /// `placed` の末尾から採るので、シェルが名乗った綴りのまま残る。
+    fn segments_below_dest(&self, placed: &Path, depth: usize) -> Option<Vec<String>> {
+        let mut segments: Vec<String> = placed
+            .components()
+            .rev()
+            .take(depth)
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect();
+        if segments.len() != depth {
+            return None;
+        }
+        segments.reverse();
+        let parent = placed.ancestors().nth(depth)?;
+        let same = parent == self.dest
+            || match_key(parent) == *self.dest_key.get_or_init(|| match_key(self.dest));
+        same.then_some(segments)
+    }
+
+    /// `top` を器として運んだ `src` の置き場所を、**`src` のいちばん深い捕捉済み祖先**の
+    /// 実宛先から組む（`src` 自身の名前は含まない。[`relative_dir_segments`] と同じ形）。
+    ///
+    /// `top` の外（`top` より浅い祖先）は見ない——置き場所は `top` を起点に組むのが
+    /// [`UnfinishedItem::rel_dir`] の規約で、浅い祖先の写しは別の器の中の話。
+    ///
+    /// **深さの合わない写しは採らない。** 改名は名前を変えるだけで段数を変えないので、正しい
+    /// 写しの実宛先は `top` の親から見た出所と同じ段数を持つ。入れ子の選択で `宛先\box\inner`
+    /// と `宛先\inner` が並んだとき、`top = box\inner` の行が採るのは段数 1 の後者だけ。
+    ///
+    /// 捕捉した実宛先が宛先フォルダーの下に無いときも採らない（表記の違いは
+    /// [`Self::segments_below_dest`] が吸収する）。どちらも `None` を返し、呼び出し側は
+    /// 要求どおりの名前へ倒す。
+    ///
+    /// `depth` は [`TopLevels::owner_of`] の段数。祖先は `src` 側の表記のまま辿る——捕捉の
+    /// 出所もシェルが報告した表記なので、シェルから届いた行とは文字どおりに一致する。
+    /// 表記が揃わないのは実行前に外した行（`unresolved` / 方針どおりのスキップ）だけで、
+    /// その祖先は降りたために**シェルへ渡していない**フォルダーなので、もともと捕捉に無い。
+    fn placed_dir(&self, src: &Path, depth: usize) -> Option<Vec<String>> {
+        let rel = tail_names(src, depth);
+        if rel.len() != depth {
+            return None;
+        }
+        // 祖先を深いほうから owner まで辿る。`src` 自身は置き場所に関わらないので飛ばす。
+        for (depth_from_src, ancestor) in src.ancestors().enumerate().take(depth).skip(1) {
+            let depth = depth - depth_from_src;
+            let Some(placed) = self.by_src.get(ancestor).and_then(|placed| {
+                placed
+                    .iter()
+                    .rev()
+                    .find_map(|p| self.segments_below_dest(p, depth))
+            }) else {
+                continue;
+            };
+            let mut segments = placed;
+            // 祖先より下は出所の名前のまま（そこはシェルが改名していない——改名していれば
+            // もっと深い祖先の写しが先に見つかる）。末尾は `src` 自身の名前なので落とす。
+            segments.extend(rel[depth..rel.len() - 1].iter().cloned());
+            return Some(segments);
+        }
+        None
+    }
 }
 
 /// 畳んだ顛末から、届かなかった項目の列を組む（#1904）。
@@ -1812,8 +2003,13 @@ mod tests {
     // ─── 投入時トップレベルとの関係づけ（#1904）──────────────────────────
 
     /// 別名なしのトップレベル列（宛先で出所の名前のまま名乗る）。
-    fn unnamed(paths: &[&str]) -> Vec<NamedSrc> {
-        paths.iter().map(|p| (PathBuf::from(p), None)).collect()
+    fn unnamed(paths: &[&str]) -> TopLevels {
+        TopLevels::new(paths.iter().map(|p| (PathBuf::from(p), None)).collect())
+    }
+
+    /// 何も捕捉していない（シェルが器を作らなかった / 要求どおりの名前で作った）。
+    fn nothing_captured() -> ShellPlacements<'static> {
+        ShellPlacements::new(Path::new("C:\\dest"), &[])
     }
 
     /// トップレベル項目そのものは自分が owner で、宛先直下（相対階層は空）。
@@ -1822,6 +2018,7 @@ mod tests {
         let tops = unnamed(&["C:\\src\\file.txt"]);
         let item = attribute_to_top_level(
             &tops,
+            &nothing_captured(),
             PathBuf::from("C:\\src\\file.txt"),
             UnfinishedKind::Skipped,
         );
@@ -1837,6 +2034,7 @@ mod tests {
         let tops = unnamed(&["C:\\src\\box"]);
         let item = attribute_to_top_level(
             &tops,
+            &nothing_captured(),
             PathBuf::from("C:\\src\\box\\inner\\b.txt"),
             UnfinishedKind::Skipped,
         );
@@ -1850,6 +2048,7 @@ mod tests {
         let tops = unnamed(&["C:\\src\\box"]);
         let item = attribute_to_top_level(
             &tops,
+            &nothing_captured(),
             PathBuf::from("C:\\src\\box\\a.txt"),
             UnfinishedKind::Skipped,
         );
@@ -1864,6 +2063,7 @@ mod tests {
         let tops = unnamed(&["C:\\src\\box", "C:\\src\\box\\inner"]);
         let item = attribute_to_top_level(
             &tops,
+            &nothing_captured(),
             PathBuf::from("C:\\src\\box\\inner\\b.txt"),
             UnfinishedKind::Skipped,
         );
@@ -1879,6 +2079,7 @@ mod tests {
         let tops = unnamed(&["C:\\src\\box"]);
         let item = attribute_to_top_level(
             &tops,
+            &nothing_captured(),
             PathBuf::from("C:\\src\\box2\\a.txt"),
             UnfinishedKind::Skipped,
         );
@@ -1899,9 +2100,13 @@ mod tests {
     /// 再試行が存在しない `dest\box\inner\` を作ってそこへ落ちる。
     #[test]
     fn a_renamed_top_level_heads_its_descendants_with_the_dest_name() {
-        let tops = vec![(PathBuf::from("C:\\src\\box"), Some("renamed".to_string()))];
+        let tops = TopLevels::new(vec![(
+            PathBuf::from("C:\\src\\box"),
+            Some("renamed".to_string()),
+        )]);
         let item = attribute_to_top_level(
             &tops,
+            &nothing_captured(),
             PathBuf::from("C:\\src\\box\\inner\\b.txt"),
             UnfinishedKind::Skipped,
         );
@@ -1917,13 +2122,199 @@ mod tests {
     /// `dest_name` から引き継ぐので、ここへ積むと `dest\renamed\renamed` になる。
     #[test]
     fn a_renamed_top_level_itself_keeps_an_empty_rel_dir() {
-        let tops = vec![(PathBuf::from("C:\\src\\box"), Some("renamed".to_string()))];
+        let tops = TopLevels::new(vec![(
+            PathBuf::from("C:\\src\\box"),
+            Some("renamed".to_string()),
+        )]);
         let item = attribute_to_top_level(
             &tops,
+            &nothing_captured(),
             PathBuf::from("C:\\src\\box"),
             UnfinishedKind::Skipped,
         );
         assert!(item.rel_dir.is_empty(), "{:?}", item.rel_dir);
+    }
+
+    /// `(出所, 実宛先)` の捕捉列を作る近道。
+    fn caps(pairs: &[(&str, &str)]) -> Vec<(PathBuf, PathBuf)> {
+        pairs
+            .iter()
+            .map(|(s, d)| (PathBuf::from(s), PathBuf::from(d)))
+            .collect()
+    }
+
+    fn segs(names: &[&str]) -> Vec<String> {
+        names.iter().map(|n| n.to_string()).collect()
+    }
+
+    /// **シェルが器を別名で作ったなら、配下の行はその名前から始まる**（#2257）。
+    /// 「両方残す」の `FOF_RENAMEONCOLLISION` が `box` を `box - コピー` として作ったのに
+    /// `box` を積むと、再試行が利用者の既存 `dest\box\` へ混ざる。要求した別名よりも勝つ。
+    #[test]
+    fn a_top_level_the_shell_renamed_heads_its_descendants_with_the_real_name() {
+        let tops = TopLevels::new(vec![(
+            PathBuf::from("C:\\src\\box"),
+            Some("renamed".to_string()),
+        )]);
+        let captured = caps(&[
+            ("C:\\src\\box", "C:\\dest\\renamed - コピー"),
+            ("C:\\src\\box\\inner", "C:\\dest\\renamed - コピー\\inner"),
+        ]);
+        let placements = ShellPlacements::new(Path::new("C:\\dest"), &captured);
+        let item = attribute_to_top_level(
+            &tops,
+            &placements,
+            PathBuf::from("C:\\src\\box\\inner\\b.txt"),
+            UnfinishedKind::Skipped,
+        );
+        assert_eq!(item.top_src, PathBuf::from("C:\\src\\box"));
+        assert_eq!(item.rel_dir, segs(&["renamed - コピー", "inner"]));
+    }
+
+    /// **途中の段の改名も拾う。** マージのために降りた `box`（捕捉されない）の中で、
+    /// ジャンクションの `sub` をシェルが `sub - コピー` として作った形。先頭は要求どおりの
+    /// `box` のまま、改名された段だけが実名になる。
+    #[test]
+    fn a_renamed_folder_below_a_merged_top_level_keeps_the_merged_head() {
+        let tops = unnamed(&["C:\\src\\box"]);
+        let captured = caps(&[("C:\\src\\box\\sub", "C:\\dest\\box\\sub - コピー")]);
+        let placements = ShellPlacements::new(Path::new("C:\\dest"), &captured);
+        let item = attribute_to_top_level(
+            &tops,
+            &placements,
+            PathBuf::from("C:\\src\\box\\sub\\deep\\b.txt"),
+            UnfinishedKind::Skipped,
+        );
+        assert_eq!(item.rel_dir, segs(&["box", "sub - コピー", "deep"]));
+    }
+
+    /// **入れ子の選択では段数の合う写しだけを採る。** `box` と `box\inner` を同時に運ぶと
+    /// `inner` は `dest\box\inner` と `dest\inner` の 2 か所へ写る。owner は深いほうの
+    /// `box\inner` なので置き場所は `["inner"]`——`box` の中の写しを採ると `["box","inner"]`
+    /// になり、owner（宛先直下の `inner`）と食い違う。
+    #[test]
+    fn a_copy_at_the_wrong_depth_is_not_taken() {
+        let tops = unnamed(&["C:\\src\\box", "C:\\src\\box\\inner"]);
+        // 深さの合わない写しを後ろに置く（後勝ちで拾う実装を落とすため）。
+        let captured = caps(&[
+            ("C:\\src\\box\\inner", "C:\\dest\\inner - コピー"),
+            ("C:\\src\\box\\inner", "C:\\dest\\box\\inner"),
+        ]);
+        let placements = ShellPlacements::new(Path::new("C:\\dest"), &captured);
+        let item = attribute_to_top_level(
+            &tops,
+            &placements,
+            PathBuf::from("C:\\src\\box\\inner\\b.txt"),
+            UnfinishedKind::Skipped,
+        );
+        assert_eq!(item.top_src, PathBuf::from("C:\\src\\box\\inner"));
+        assert_eq!(item.rel_dir, segs(&["inner - コピー"]));
+    }
+
+    /// **宛先フォルダーの表記違いでは要求名へ倒れない。** 利用者が渡した宛先（8.3 短縮名や
+    /// 大文字小文字違い）とシェルが報告する長形がずれても、[`match_key`] で同じフォルダーと
+    /// 見る。表記どおりに比べると `["box", …]` へ黙って戻り、既存の `dest\box\` へ混ざる。
+    /// 名前はシェルが名乗った綴りのまま採る。
+    #[test]
+    fn a_differently_spelled_destination_still_matches_the_capture() {
+        let tops = unnamed(&["C:\\src\\box"]);
+        let captured = caps(&[("C:\\src\\box", "C:\\Dest\\box - コピー")]);
+        let placements = ShellPlacements::new(Path::new("c:\\DEST"), &captured);
+        let item = attribute_to_top_level(
+            &tops,
+            &placements,
+            PathBuf::from("C:\\src\\box\\a.txt"),
+            UnfinishedKind::Skipped,
+        );
+        assert_eq!(item.rel_dir, segs(&["box - コピー"]));
+    }
+
+    /// **owner は表記違いでも引く**（PR#2259 のレビュー）。投入した項目の表記（8.3 短縮名・
+    /// 大文字小文字違い）とシェルが報告する行の表記がずれても、[`match_key`] で同じ項目と
+    /// 見る。文字どおりの包含だけだと `from_path` へ落ち、`top_src` が投入した項目と食い違って
+    /// 再試行が行を捨てる。置き場所の名前は行の `src`（シェルの綴り）から採り、捕捉の出所と
+    /// 文字どおりに一致する祖先の改名も拾う。区切りでない位置の一致（`box` と `box2`）は拾わない。
+    #[test]
+    fn an_owner_spelled_differently_from_the_row_is_still_found() {
+        let tops = unnamed(&["C:\\SRC\\Box", "C:\\SRC\\Box2x"]);
+        let captured = caps(&[("C:\\src\\box\\sub", "C:\\dest\\Box\\sub - コピー")]);
+        let placements = ShellPlacements::new(Path::new("C:\\dest"), &captured);
+        let item = attribute_to_top_level(
+            &tops,
+            &placements,
+            PathBuf::from("C:\\src\\box\\sub\\deep\\b.txt"),
+            UnfinishedKind::Skipped,
+        );
+        assert_eq!(
+            item.top_src,
+            PathBuf::from("C:\\SRC\\Box"),
+            "owner は投入した項目"
+        );
+        assert_eq!(item.rel_dir, segs(&["Box", "sub - コピー", "deep"]));
+
+        let plain = attribute_to_top_level(
+            &tops,
+            &nothing_captured(),
+            PathBuf::from("C:\\src\\box\\a.txt"),
+            UnfinishedKind::Skipped,
+        );
+        assert_eq!(plain.top_src, PathBuf::from("C:\\SRC\\Box"));
+        assert_eq!(plain.rel_dir, segs(&["box"]), "名前は行の綴りから採る");
+
+        let sibling = attribute_to_top_level(
+            &tops,
+            &nothing_captured(),
+            PathBuf::from("C:\\src\\box2\\a.txt"),
+            UnfinishedKind::Skipped,
+        );
+        assert_eq!(
+            sibling.top_src,
+            PathBuf::from("C:\\src\\box2\\a.txt"),
+            "名前の接頭辞が同じだけの兄弟を配下とみなしている"
+        );
+    }
+
+    /// **入れ子の選択で、浅い項目だけが行と同じ表記でも、深い項目を owner にする**
+    /// （PR#2259 のレビュー）。文字どおりに一致した浅い `box` で止めると、再試行は
+    /// `dest\inner\` ではなく `dest\box\inner\` へ落ちる。
+    #[test]
+    fn a_deeper_owner_spelled_differently_wins_over_a_literal_shallow_one() {
+        let tops = unnamed(&["C:\\src\\box", "C:\\SRC\\BOX\\inner"]);
+        let item = attribute_to_top_level(
+            &tops,
+            &nothing_captured(),
+            PathBuf::from("C:\\src\\box\\inner\\b.txt"),
+            UnfinishedKind::Skipped,
+        );
+        assert_eq!(item.top_src, PathBuf::from("C:\\SRC\\BOX\\inner"));
+        assert_eq!(item.rel_dir, segs(&["inner"]));
+    }
+
+    /// **器の外の写しは見ない。** トップレベル項目自身の行（`src == top`）は、捕捉が
+    /// あっても空のまま——別名は再試行が owner から引き継ぐ。宛先フォルダーの外を指す写しも
+    /// 採らず、要求どおりの名前へ倒す。
+    #[test]
+    fn captures_outside_the_top_level_or_the_destination_are_ignored() {
+        let tops = unnamed(&["C:\\src\\box"]);
+        let captured = caps(&[
+            ("C:\\src", "C:\\dest\\src"),
+            ("C:\\src\\box", "D:\\elsewhere\\box - コピー"),
+        ]);
+        let placements = ShellPlacements::new(Path::new("C:\\dest"), &captured);
+        let top_row = attribute_to_top_level(
+            &tops,
+            &placements,
+            PathBuf::from("C:\\src\\box"),
+            UnfinishedKind::Skipped,
+        );
+        assert!(top_row.rel_dir.is_empty(), "{:?}", top_row.rel_dir);
+        let child = attribute_to_top_level(
+            &tops,
+            &placements,
+            PathBuf::from("C:\\src\\box\\a.txt"),
+            UnfinishedKind::Skipped,
+        );
+        assert_eq!(child.rel_dir, segs(&["box"]));
     }
 
     // ─── Post イベントの畳み込みと中断の解釈（#1904）────────────────────────
