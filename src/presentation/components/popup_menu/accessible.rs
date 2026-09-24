@@ -21,7 +21,7 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::UI::Accessibility::{
     ROLE_SYSTEM_MENUITEM, ROLE_SYSTEM_MENUPOPUP, ROLE_SYSTEM_SEPARATOR, STATE_SYSTEM_HASPOPUP,
 };
-use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, STATE_SYSTEM_CHECKED};
 
 /// このポップアップの実装を共通プロバイダーへ渡す口。
 const ACCESS: BarAccess = BarAccess {
@@ -117,6 +117,13 @@ fn expose_item(
         STATE_SYSTEM_HASPOPUP
     } else {
         0
+    } | if item.checked {
+        // 描画のチェックマーク（標準メニューの `MF_CHECKED`）と同じ意味。`TrackPopupMenu` なら
+        // OS が公開していたもので、立てないとタグの付け外しなどの現状が読み上げられない。
+        // 可否とは独立で、無効のまま立つこともある（外せない必須列, #836）。
+        STATE_SYSTEM_CHECKED
+    } else {
+        0
     };
     let action = item.selectable().then(|| {
         if item.has_submenu {
@@ -157,7 +164,9 @@ pub(super) fn notify_changes(hwnd: HWND) {
         let current = BarSignature {
             // 項目の並びは開いている間は変わらないが、規約どおり並びから取る。
             structure: bar::digest(state.items.iter().map(|item| item.label.as_str())),
-            states: bar::digest(state.items.iter().map(|item| item.enabled)),
+            // 読み上げに影響する状態＝可否とチェック。開いている間は変わらないが、`expose_item`
+            // が公開する状態ビットの出どころと揃えておく。
+            states: bar::digest(state.items.iter().map(|item| (item.enabled, item.checked))),
             item_count: state.items.len(),
             focused: state.selected.get(),
             // メニュー項目に「選択」の概念は無い（フォーカスがそのまま強調になる）。
@@ -189,6 +198,34 @@ mod tests {
         }
     }
 
+    /// `add_check_item` でチェック済みにした項目。
+    fn checked_item(label: &str, enabled: bool) -> RenderItem {
+        RenderItem {
+            checked: true,
+            ..item(label, enabled, false, false)
+        }
+    }
+
+    #[test]
+    fn checked_items_expose_state_system_checked() {
+        // 描画のチェックマークと同じ判断を支援技術へも出す（#2255）。立てないと、タグの
+        // サブメニューで付与済みと未付与が同じ状態に読まれる。
+        let (checked, checked_action) = expose_item(&checked_item("仕事", true), false, true, true);
+        let (unchecked, unchecked_action) =
+            expose_item(&item("仕事", true, false, false), false, true, true);
+        assert_ne!(checked & STATE_SYSTEM_CHECKED, 0);
+        assert_eq!(unchecked & STATE_SYSTEM_CHECKED, 0);
+        // チェックは可否・既定アクションを汚さない（違うのは CHECKED の 1 ビットだけ）。
+        assert_eq!(checked & !STATE_SYSTEM_CHECKED, unchecked);
+        assert_eq!(checked_action, unchecked_action);
+
+        // 無効のままチェック済み（外せない必須列）は両方を言う。
+        let (locked, locked_action) = expose_item(&checked_item("名前", false), false, true, true);
+        assert_ne!(locked & STATE_SYSTEM_CHECKED, 0);
+        assert_ne!(locked & STATE_SYSTEM_UNAVAILABLE.0, 0);
+        assert!(locked_action.is_none());
+    }
+
     #[test]
     fn exposure_matches_invoke_availability() {
         // 「淡色にする（`UNAVAILABLE`）」「既定アクションを公開する」「実際に実行を受ける
@@ -199,6 +236,7 @@ mod tests {
             item("貼り付け", false, false, false), // add_disabled_item
             item("", false, true, false),          // 区切り線
             item("パスのコピー", true, false, true), // サブメニュー
+            checked_item("名前", false),           // 外せない必須列（#836）
         ] {
             let (state, action) = expose_item(&spec, false, true, true);
             assert_eq!(
