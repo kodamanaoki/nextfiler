@@ -233,6 +233,7 @@ args = "$D $O"
 | `user-commands` | `launcher` `external` `tools` | ユーザーコマンド | ○ |
 | `tag-items` | `quick-tag` | タグを付ける（数字キーで選ぶ） | ○ |
 | `clear-tags` | `untag` `remove-tags` | タグをすべて外す | ○ |
+| `new-temporary-tag` | `temp-tag` `work-set` | 新しい一時タグにまとめる | ○ |
 | `restore` | `undelete` | 復元 | ○ |
 | `restore-all` | `undelete-all` | すべて復元 | ○ |
 | `empty-recycle-bin` | `empty-trash` `empty-bin` | ごみ箱を空にする | ○ |

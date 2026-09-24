@@ -211,6 +211,7 @@ NextFiler はキーボードだけで操作できるように作られていま�
 | ジョブ一覧を開く（実行中・待機中のジョブを見て止める） | `jobs` |
 | タグを付ける（数字キーで選ぶポップアップ） | `tag-items` |
 | タグをすべて外す | `clear-tags` |
+| 新しい一時タグにまとめる | `new-temporary-tag` |
 | ツリーをいま開いているフォルダーまで展開 | `tree-reveal-current` |
 | ツリーをすべて折りたたむ | `tree-collapse-all` |
 | ツリーを現在のフォルダー以外折りたたむ | `tree-collapse-others` |

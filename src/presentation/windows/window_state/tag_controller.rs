@@ -356,15 +356,17 @@ impl TagController {
         } else {
             for (index, tag) in tags[..shown].iter().enumerate() {
                 let shape = Self::menu_state(state, targets, &tag.id);
+                let label = crate::infrastructure::tag_aggregate_filesystem::tag_label(tag);
                 builder = builder.add_check_item(
                     TAG_CMD_FIRST + index,
-                    &Self::menu_label(index, &tag.name),
+                    &Self::menu_label(index, &label),
                     shape.checked,
                     shape.enabled,
                 );
             }
         }
-        let builder = Self::add_clear_item(builder.add_separator(), state, targets);
+        let builder = Self::add_temporary_item(builder.add_separator(), targets);
+        let builder = Self::add_clear_item(builder, state, targets);
         Some(
             builder
                 .add_item(
@@ -376,6 +378,30 @@ impl TagController {
                     &crate::fl!("menu-tags-rules"),
                 ),
         )
+    }
+
+    /// [`add_temporary_item`](Self::add_temporary_item) の可否判定（#1769）。対象が 1 件も
+    /// 無ければ無効——`MenuBuilder` を介さずに単体でテストできるよう、判定だけを切り出す。
+    fn temporary_item_enabled(targets: &[TagTarget]) -> bool {
+        !targets.is_empty()
+    }
+
+    /// 「新しい一時タグにまとめる」を積む（#1769）。対象が 1 件も無ければ無効項目。
+    ///
+    /// クイック付与ポップアップと右クリックの「タグ」サブメニューの**両方**がここを通る。
+    /// 可否の判定を 2 か所に書くと、片方だけ押せる状態が生まれる。
+    pub fn add_temporary_item(
+        builder: crate::presentation::components::menu_builder::MenuBuilder,
+        targets: &[TagTarget],
+    ) -> crate::presentation::components::menu_builder::MenuBuilder {
+        use crate::presentation::components::menu::IDM_TAGS_NEW_TEMPORARY;
+
+        let label = crate::fl!("menu-tags-new-temporary");
+        if Self::temporary_item_enabled(targets) {
+            builder.add_item(IDM_TAGS_NEW_TEMPORARY, &label)
+        } else {
+            builder.add_disabled_item(IDM_TAGS_NEW_TEMPORARY, &label)
+        }
     }
 
     /// 「すべてのタグを外す」を積む（#1410）。付いているタグが 1 つも無ければ無効項目。
@@ -423,6 +449,38 @@ impl TagController {
         if changed {
             Self::persist_and_refresh(state);
         }
+    }
+
+    /// 選択項目を新しい一時タグにまとめる（#1769）。
+    ///
+    /// 保存は [`persist_and_refresh`](Self::persist_and_refresh) を通すが、`snapshot()` が
+    /// 一時タグを除くので `tags.toml` には載らない——それでも通すのは `next_id`（採番
+    /// カウンター）の保存と、ツリー/集約ビューを新しいタグへ追従させるため。
+    pub fn handle_new_temporary_tag(state: &mut WindowState) {
+        let Some(store) = state.ui.tags.store().cloned() else {
+            return;
+        };
+        let targets = match Self::targets(state) {
+            Ok(targets) => targets,
+            Err(reason) => {
+                Self::warn(state, reason);
+                return;
+            }
+        };
+        let keys: Vec<String> = targets.into_iter().map(|t| t.key).collect();
+        let Some(tag) = store.create_temporary(&keys) else {
+            return;
+        };
+        Self::persist_and_refresh(state);
+        let name = crate::infrastructure::tag_aggregate_filesystem::tag_label(&tag);
+        Self::toast(
+            state,
+            ToastOptions::info(crate::fl!(
+                "toast-tag-temporary-created",
+                name = name,
+                count = keys.len().to_string()
+            )),
+        );
     }
 
     /// 付け外しの対象キー。できないときは理由を返す（#1410）。
@@ -1333,5 +1391,12 @@ mod tests {
             4,
             "同じ書庫の 2 キーは 1 回だけ解決し、他の 3 キーはそれぞれ 1 回"
         );
+    }
+
+    /// 「新しい一時タグにまとめる」の可否は対象の空/非空だけで決まる（#1769）。
+    #[test]
+    fn new_temporary_item_is_disabled_without_targets() {
+        assert!(!TagController::temporary_item_enabled(&[]));
+        assert!(TagController::temporary_item_enabled(&[target("a")]));
     }
 }

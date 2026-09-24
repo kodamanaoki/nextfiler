@@ -249,7 +249,11 @@ impl DialogState {
             .id(ID_COMBO_TAG)
             .build()?;
         for tag in &self.tags {
-            add_string(combo, CB_ADDSTRING, &tag.name);
+            add_string(
+                combo,
+                CB_ADDSTRING,
+                &crate::infrastructure::tag_aggregate_filesystem::tag_label(tag),
+            );
         }
         if !self.tags.is_empty() {
             unsafe {
@@ -365,7 +369,7 @@ impl DialogState {
             .tags
             .iter()
             .find(|t| t.id == rule.tag)
-            .map(|t| t.name.as_str())
+            .map(crate::infrastructure::tag_aggregate_filesystem::tag_label)
             .unwrap_or_default();
         let mut condition = rule.condition_text();
         if let Some(under) = &rule.under {

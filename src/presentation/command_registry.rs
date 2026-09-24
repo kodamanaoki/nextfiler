@@ -1736,6 +1736,23 @@ pub const COMMANDS: &[Command] = &[
         enabled: needs_target,
         checked: None,
     },
+    // 選択項目を新しい一時タグにまとめる（#1769）。作られるのは自動採番の名前を持つ
+    // 使い捨ての作業セットで、`tags.toml` へは保存されずプロセス終了で消える。
+    // こちらも既定キーは持たない（#1379 の原則 1）。
+    Command {
+        id: menu::IDM_TAGS_NEW_TEMPORARY,
+        name: "new-temporary-tag",
+        name_key: "cmd-new-temporary-tag",
+        menu_key: Some("menu-tags-new-temporary"),
+        glyph: None,
+        accel_key: None,
+        aliases: &["temp-tag", "work-set"],
+        in_palette: true,
+        scope: Scope::List,
+        category: Category::FileOps,
+        enabled: needs_target,
+        checked: None,
+    },
     // ===== ごみ箱（#1326）=====
     Command {
         id: menu::IDM_EDIT_RESTORE,
