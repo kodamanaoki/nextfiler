@@ -1027,6 +1027,106 @@ fn renamed_folder_skip_rows_are_placed_under_the_dest_name() {
     );
 }
 
+/// 「両方残す」で**シェルが器ごと別名で作った**フォルダーを運び、配下の 1 件を失敗させる
+/// （#2257）。`prepare` が衝突の形（宛先側の既存物・出所の作り）を決める。
+///
+/// 返すのは `(宛先フォルダー, 実宛先の名前, 失敗行の rel_dir)`。改名の綴りは OS とロケールが
+/// 決めるので、実宛先の名前は `dests`（捕捉）から採って比べる。
+fn keep_both_renamed_box_with_a_failed_descendant(
+    prepare: impl FnOnce(&Path, &Path, &Path),
+) -> (TempDir, PathBuf, String, Vec<String>) {
+    use crate::domain::job_ui::UnattendedPolicy;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let _com = ComScope::new();
+    let temp_dir = TempDir::new().expect("temp dir");
+    let content = temp_dir.path().join("content");
+    let src_box = temp_dir.path().join("source").join("box");
+    let dest_dir = temp_dir.path().join("dest");
+    std::fs::create_dir_all(content.join("inner")).expect("content");
+    std::fs::create_dir_all(src_box.parent().unwrap()).expect("source");
+    std::fs::create_dir_all(&dest_dir).expect("dest");
+    std::fs::write(content.join("ok.txt"), b"x").expect("write ok");
+    std::fs::write(content.join("inner").join("locked.txt"), b"x").expect("write locked");
+    prepare(&content, &src_box, &dest_dir);
+    // 共有を一切許さない handle を開いたままにする＝シェルは読めずに失敗する。
+    let _hold = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(src_box.join("inner").join("locked.txt"))
+        .expect("lock");
+
+    let (outcome, result) = transfer::copy_items_partial(
+        std::slice::from_ref(&src_box),
+        None,
+        &dest_dir,
+        None,
+        None,
+        None,
+        transfer::ConflictHandling::unattended(UnattendedPolicy::KeepBoth),
+    );
+    assert!(result.is_err(), "前提: ロックした 1 件が失敗として返る");
+
+    // 前提: シェルが器を別名で作った（捕捉した実宛先が要求した `box` でない）。
+    let placed = outcome
+        .dests
+        .iter()
+        .find(|d| d.src == src_box)
+        .unwrap_or_else(|| panic!("器の実宛先を捕捉していない: {:?}", outcome.dests));
+    let placed_name = placed
+        .dest
+        .file_name()
+        .expect("実宛先の名前")
+        .to_string_lossy()
+        .into_owned();
+    assert_ne!(placed_name, "box", "前提: シェルが器を別名で作っていない");
+    assert!(
+        dest_dir.join(&placed_name).join("ok.txt").exists(),
+        "前提: 運べた側は別名の器の中にある"
+    );
+
+    let row = outcome
+        .unfinished
+        .iter()
+        .find(|u| u.name == "locked.txt")
+        .unwrap_or_else(|| panic!("失敗した locked.txt が一覧に無い: {:?}", outcome.unfinished));
+    assert_eq!(row.top_src, src_box, "owner は投入したフォルダー");
+    let rel_dir = row.rel_dir.clone();
+    (temp_dir, dest_dir, placed_name, rel_dir)
+}
+
+/// **出所フォルダー × 宛先ファイル**の衝突（#2257）。両側がフォルダーでないので
+/// `expand_colliding_folders` は降りず、シェルが器を別名で作る。行が `box` から始まると、
+/// 再試行は宛先の**ファイル** `box` の下を掘ろうとして失敗する。
+#[test]
+fn keep_both_rows_under_a_folder_renamed_past_a_file_use_the_real_name() {
+    let (_tmp, dest_dir, placed_name, rel_dir) =
+        keep_both_renamed_box_with_a_failed_descendant(|content, src_box, dest_dir| {
+            std::fs::rename(content, src_box).expect("move content into box");
+            std::fs::write(dest_dir.join("box"), b"FILE").expect("dest file");
+        });
+    assert_eq!(rel_dir, vec![placed_name.clone(), "inner".to_string()]);
+    assert!(dest_dir.join(&placed_name).join("inner").is_dir());
+}
+
+/// **出所がジャンクション × 宛先に同名フォルダー**の衝突（#2257）。reparse point には
+/// 降りない（#1516）のでマージされず、シェルが器を別名で作って中身を写す。行が `box` から
+/// 始まると、再試行は**利用者の既存 `dest\box\` へ黙って混ざる**——いちばん害の大きい形。
+#[test]
+fn keep_both_rows_under_a_renamed_junction_do_not_point_into_the_existing_folder() {
+    let (_tmp, dest_dir, placed_name, rel_dir) =
+        keep_both_renamed_box_with_a_failed_descendant(|content, src_box, dest_dir| {
+            crate::tests::links::make_junction(src_box, content);
+            std::fs::create_dir(dest_dir.join("box")).expect("dest box");
+            std::fs::write(dest_dir.join("box").join("mine.txt"), b"MINE").expect("mine");
+        });
+    assert_eq!(rel_dir, vec![placed_name.clone(), "inner".to_string()]);
+    assert!(
+        !dest_dir.join("box").join("inner").exists(),
+        "前提: 既存の box には何も足していない"
+    );
+}
+
 /// 既存フォルダーへ**移動**したとき、空になった出所フォルダーが残らない（PR#1909 の P2）。
 ///
 /// マージのために降りたフォルダーは子だけが `MoveItem` に積まれ、フォルダー自身は移動され
