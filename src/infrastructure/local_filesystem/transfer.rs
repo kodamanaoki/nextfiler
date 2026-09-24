@@ -575,17 +575,20 @@ fn transfer_items(
         })
         .collect();
 
+    // **投入時のトップレベル項目**（#1904）。`expand_colliding_folders` が降りたあとの
+    // `intended` は葉に置き換わっているので、一覧の項目をどのトップレベルへ結び付けるかは
+    // ここで控えた元の列から導く（[`attribute_to_top_level`]）。渡せなかった異常名も含める
+    // ——利用者が選んだのはその項目なので、再試行の単位もそれ。
+    //
+    // 宛先で名乗る名前も**対のまま**控える（#2246）。配下の行の置き場所は器が宛先で名乗る
+    // 名前から始まるので、別名で運んだフォルダーの配下を実名で積むと再試行が別の場所へ落ちる。
+    let top_levels: Vec<NamedSrc> = named_srcs.clone();
+
     // シェルで指せない名前は**渡す前に**外す（渡すと隣の項目を掴む。関数のドキュメント参照）。
     let (addressable, unaddressable): (Vec<NamedSrc>, Vec<NamedSrc>) = named_srcs
         .into_iter()
         .partition(|(p, _)| !win32_path::has_shell_unaddressable_component(p));
     let unaddressable: Vec<PathBuf> = unaddressable.into_iter().map(|(p, _)| p).collect();
-
-    // **投入時のトップレベル項目**（#1904）。`expand_colliding_folders` が降りたあとの
-    // `intended` は葉に置き換わっているので、一覧の項目をどのトップレベルへ結び付けるかは
-    // ここで控えた元の列から導く（[`attribute_to_top_level`]）。渡せなかった異常名も含める
-    // ——利用者が選んだのはその項目なので、再試行の単位もそれ。
-    let top_levels: Vec<PathBuf> = srcs.clone();
 
     // 転送できなかった src。名前の形で分かるものは最初から入っている。
     let mut unresolved: Vec<PathBuf> = unaddressable;
@@ -1010,6 +1013,10 @@ fn fold_verdicts(raw: &[(PathBuf, PostItemVerdict, u32)]) -> Vec<(PathBuf, PostI
 /// `C:\src\box\inner\b.txt` が残ったなら `(top_src = C:\src\box, rel_dir = ["box","inner"])`。
 /// 再試行はこの 2 つだけを見て着地点を決める（[`retry_sources`] はパスの算術をしない）。
 ///
+/// **`rel_dir` の先頭は器が宛先で名乗る名前**（#2246。[`UnfinishedItem::rel_dir`] の規約）。
+/// `box` を別名 `renamed` で運んだなら `["renamed","inner"]`——実名を積むと、再試行が
+/// 別名で作った `宛先\renamed\` ではなく存在しない `宛先\box\` を作ってそこへ落ちる。
+///
 /// **いちばん深いトップレベル項目に付ける。** 入れ子の選択（`box` と `box\inner` を同時に
 /// 運んだ）では両方が祖先になりうるが、浅いほうに付けると相対階層が深くなり、元の転送とは
 /// 違う場所へ着地する。
@@ -1021,18 +1028,18 @@ fn fold_verdicts(raw: &[(PathBuf, PostItemVerdict, u32)]) -> Vec<(PathBuf, PostI
 /// [`retry_sources`]:
 ///     crate::presentation::windows::window_state::transfer_report_controller::retry_sources
 fn attribute_to_top_level(
-    top_levels: &[PathBuf],
+    top_levels: &[NamedSrc],
     src: PathBuf,
     kind: UnfinishedKind,
 ) -> UnfinishedItem {
-    let Some(top) = top_levels
+    let Some((top, dest_name)) = top_levels
         .iter()
-        .filter(|top| src == **top || src.starts_with(top))
-        .max_by_key(|top| top.components().count())
+        .filter(|(top, _)| src == *top || src.starts_with(top))
+        .max_by_key(|(top, _)| top.components().count())
     else {
         return UnfinishedItem::from_path(src, kind);
     };
-    let rel_dir = relative_dir_segments(top, &src);
+    let rel_dir = relative_dir_segments(top, dest_name.as_deref(), &src);
     UnfinishedItem {
         name: src
             .file_name()
@@ -1050,7 +1057,9 @@ fn attribute_to_top_level(
 ///
 /// `top` 自身なら空。`top = C:\src\box`・`src = C:\src\box\inner\b.txt` なら
 /// `["box", "inner"]`——`box` が入るのは、宛先に作られるのが `dest\box\…` だから。
-fn relative_dir_segments(top: &Path, src: &Path) -> Vec<String> {
+/// 同じ理由で、`top` を別名（`dest_name`）で運んだなら先頭はその名前になる
+/// （宛先に作られるのは `dest\<別名>\…`。#2246）。
+fn relative_dir_segments(top: &Path, dest_name: Option<&str>, src: &Path) -> Vec<String> {
     if top == src {
         return Vec::new();
     }
@@ -1066,6 +1075,10 @@ fn relative_dir_segments(top: &Path, src: &Path) -> Vec<String> {
         .collect();
     // 末尾はその項目自身の名前なので落とす（残すと自分の名前のフォルダーの中へ入る）。
     segments.pop();
+    // 先頭は `top` 自身の実名。器が宛先で別の名前を名乗っているならそちらへ差し替える。
+    if let (Some(head), Some(name)) = (segments.first_mut(), dest_name) {
+        *head = name.to_string();
+    }
     segments
 }
 
@@ -1798,10 +1811,15 @@ mod tests {
 
     // ─── 投入時トップレベルとの関係づけ（#1904）──────────────────────────
 
+    /// 別名なしのトップレベル列（宛先で出所の名前のまま名乗る）。
+    fn unnamed(paths: &[&str]) -> Vec<NamedSrc> {
+        paths.iter().map(|p| (PathBuf::from(p), None)).collect()
+    }
+
     /// トップレベル項目そのものは自分が owner で、宛先直下（相対階層は空）。
     #[test]
     fn a_top_level_item_owns_itself() {
-        let tops = vec![PathBuf::from("C:\\src\\file.txt")];
+        let tops = unnamed(&["C:\\src\\file.txt"]);
         let item = attribute_to_top_level(
             &tops,
             PathBuf::from("C:\\src\\file.txt"),
@@ -1816,7 +1834,7 @@ mod tests {
     /// ここが空だと、再試行が宛先直下へ落ちて階層が潰れる。
     #[test]
     fn a_descendant_gets_its_place_under_the_top_level() {
-        let tops = vec![PathBuf::from("C:\\src\\box")];
+        let tops = unnamed(&["C:\\src\\box"]);
         let item = attribute_to_top_level(
             &tops,
             PathBuf::from("C:\\src\\box\\inner\\b.txt"),
@@ -1829,7 +1847,7 @@ mod tests {
     /// トップレベル直下のファイルは、トップレベルの名前だけを階層に持つ。
     #[test]
     fn a_direct_child_gets_only_the_top_level_name() {
-        let tops = vec![PathBuf::from("C:\\src\\box")];
+        let tops = unnamed(&["C:\\src\\box"]);
         let item = attribute_to_top_level(
             &tops,
             PathBuf::from("C:\\src\\box\\a.txt"),
@@ -1843,10 +1861,7 @@ mod tests {
     /// 運ばれている。浅いほうを選ぶと、宛先に無い `dest\box\inner\` を作ってしまう。
     #[test]
     fn the_deepest_matching_top_level_item_wins() {
-        let tops = vec![
-            PathBuf::from("C:\\src\\box"),
-            PathBuf::from("C:\\src\\box\\inner"),
-        ];
+        let tops = unnamed(&["C:\\src\\box", "C:\\src\\box\\inner"]);
         let item = attribute_to_top_level(
             &tops,
             PathBuf::from("C:\\src\\box\\inner\\b.txt"),
@@ -1861,7 +1876,7 @@ mod tests {
     /// セグメント単位なので拾わない——その性質に乗っていることをここで固定する）。
     #[test]
     fn a_sibling_sharing_a_name_prefix_is_not_a_descendant() {
-        let tops = vec![PathBuf::from("C:\\src\\box")];
+        let tops = unnamed(&["C:\\src\\box"]);
         let item = attribute_to_top_level(
             &tops,
             PathBuf::from("C:\\src\\box2\\a.txt"),
@@ -1877,6 +1892,38 @@ mod tests {
             PathBuf::from("C:\\src\\box2\\a.txt"),
             "属さない項目は自分自身を owner にする"
         );
+    }
+
+    /// **別名で運んだ器の配下は、器が宛先で名乗る名前から始まる**（#2246）。`box` を
+    /// `renamed` として運んだなら宛先に在るのは `dest\renamed\inner\`——実名 `box` を積むと、
+    /// 再試行が存在しない `dest\box\inner\` を作ってそこへ落ちる。
+    #[test]
+    fn a_renamed_top_level_heads_its_descendants_with_the_dest_name() {
+        let tops = vec![(PathBuf::from("C:\\src\\box"), Some("renamed".to_string()))];
+        let item = attribute_to_top_level(
+            &tops,
+            PathBuf::from("C:\\src\\box\\inner\\b.txt"),
+            UnfinishedKind::Skipped,
+        );
+        assert_eq!(item.top_src, PathBuf::from("C:\\src\\box"));
+        assert_eq!(item.name, "b.txt", "葉は出所の名前のまま");
+        assert_eq!(
+            item.rel_dir,
+            vec!["renamed".to_string(), "inner".to_string()]
+        );
+    }
+
+    /// 別名で運んだ器**そのもの**の行は宛先直下のまま（空）。別名は再試行が owner の
+    /// `dest_name` から引き継ぐので、ここへ積むと `dest\renamed\renamed` になる。
+    #[test]
+    fn a_renamed_top_level_itself_keeps_an_empty_rel_dir() {
+        let tops = vec![(PathBuf::from("C:\\src\\box"), Some("renamed".to_string()))];
+        let item = attribute_to_top_level(
+            &tops,
+            PathBuf::from("C:\\src\\box"),
+            UnfinishedKind::Skipped,
+        );
+        assert!(item.rel_dir.is_empty(), "{:?}", item.rel_dir);
     }
 
     // ─── Post イベントの畳み込みと中断の解釈（#1904）────────────────────────

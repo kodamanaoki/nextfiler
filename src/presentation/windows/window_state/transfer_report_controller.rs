@@ -193,8 +193,9 @@ pub fn retry_sources(
             rel_dir.extend(item.rel_dir.iter().cloned());
             // 集中複写 / 集中移動（#1479）で畳んだ名前を引き継ぐのは**トップレベル項目
             // 自身の再試行だけ**。配下の項目は自分の名前のままで、畳んだ器の名前は既に
-            // `item.rel_dir` の先頭に入っている（`copy_one_item` が積むのは器が宛先で
-            // 名乗っている名前）——ここでも名前を畳むと二重に付く。
+            // `item.rel_dir` の先頭に入っている（`copy_one_item` もローカルのネイティブ転送の
+            // `attribute_to_top_level` も、積むのは器が宛先で名乗っている名前。#2246）
+            // ——ここでも名前を畳むと二重に付く。
             let dest_name = (item.src == item.top_src)
                 .then(|| owner.dest_name.clone())
                 .flatten();
