@@ -9,6 +9,8 @@
 //! コントロールも `HKCOMB_NONE | HKCOMB_S` で同じ 2 形を拒む）。加えて、chord は config に
 //! **書けて読み戻せる**名前を持たなければならない——hotkey コントロールはテンキーや OEM 記号
 //! も受けるが、`format_chord` がそれらを `VK_0x..` と書き、`parse_chord` はその形を受けない。
+//! 例外は `VK_OEM_PLUS` で、#1529 で `=` という名前を持ったので通る（JIS 配列では `;` キーを
+//! 押しても config には `=` と書かれる。名前が US 刻印なのは `parse` 冒頭の注記のとおり）。
 //!
 //! 入口は 2 つ——config の手書き値（`[resident] hotkey`、起動時と設定変更時に
 //! [`parse_global_hotkey`]）と、設定パネルの hotkey コントロール（`msctls_hotkey32`、
@@ -142,8 +144,8 @@ mod tests {
     /// 登録しない——書いても次の起動で読めない。
     #[test]
     fn keys_without_a_config_name_are_rejected() {
-        use windows::Win32::UI::Input::KeyboardAndMouse::{VK_NUMPAD0, VK_OEM_PLUS};
-        for vk in [VK_NUMPAD0.0, VK_OEM_PLUS.0] {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{VK_NUMPAD0, VK_OEM_MINUS};
+        for vk in [VK_NUMPAD0.0, VK_OEM_MINUS.0] {
             let chord = Chord {
                 key: vk,
                 ctrl: true,

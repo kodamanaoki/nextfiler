@@ -64,6 +64,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 1 行では利用者に届かず、「書いたのに効かない」が実装のバグと区別できないため。
     // 原本の退避はファイルを書き換えるので、single-instance の判定が済むまで行わない（後述）。
     let (mut config, config_load_failure) = config_repo.load_reporting();
+    // 既定キーバインドの配列差（#1529）。未確定なら実際の配列を判定して埋め、以後は保存値に
+    // 従う（キーボードを差し替えても書き換えない）。束縛表の確定より前に埋める必要があるが、
+    // 保存はファイルを書き換えるので single-instance の判定と原本の退避より後——下の
+    // `zip_filename_encoding` と同じ場所で行う（#1290）。
+    let keyboard_layout_detected = config.keyboard_layout.is_none();
+    if keyboard_layout_detected {
+        let layout = infrastructure::keyboard_layout::detect();
+        config.keyboard_layout = Some(layout.as_config_value().to_string());
+    }
     // キーバインディングのカスタマイズ（#41）を反映する。config の `[keybindings]` を
     // 既定表へ重ねた実効束縛表を確定する（不正エントリは warn してフォールバック）。
     nextfiler::presentation::keyboard::binding::init_from_config(&config);
@@ -150,16 +159,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // ZIP ファイル名復号用のコードページ初期値を確定する。
     // 初回起動時はシステムの ANSI コードページ (`GetACP()`) を取得し、設定として保存する。
     // 以後は保存済みの値を使うため、閲覧者の OS ロケールに暗黙依存しない。
+    let mut first_run_values_filled = keyboard_layout_detected;
     if config.zip_filename_encoding.is_none() {
         let acp = unsafe { windows::Win32::Globalization::GetACP() };
         config.zip_filename_encoding = Some(acp);
-        if let Err(e) = config_repo.save(&config) {
-            log::warn!(
-                "Failed to persist initial zip_filename_encoding ({}) to config: {:?}",
-                acp,
-                e
-            );
-        }
+        first_run_values_filled = true;
+    }
+    // 初回に判定した値（`keyboard_layout` #1529 / `zip_filename_encoding`）をまとめて保存する。
+    if first_run_values_filled && let Err(e) = config_repo.save(&config) {
+        log::warn!(
+            "Failed to persist initial keyboard_layout ({:?}) / zip_filename_encoding ({:?}) to config: {:?}",
+            config.keyboard_layout,
+            config.zip_filename_encoding,
+            e
+        );
     }
 
     // ダークモード対応: uxtheme.dll の非公開 API でアプリ全体のモードを設定する
