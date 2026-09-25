@@ -388,6 +388,38 @@ impl ItemListView {
         (all, selected)
     }
 
+    /// 一覧エクスポート（#1366）の対象。**チェック集合**に `..` 以外が 1 件でもあればそれを、
+    /// 無ければ**表示中の全行**を表示順で返す。2 つ目の値は前者（チェックから取った）か。
+    ///
+    /// ハイライトではなくチェックを見るのは [`file_type_summaries`](Self::file_type_summaries)
+    /// と同じ理由（ハイライトは実質カーソル行で、常に 1 件立っている）。`..` はどちらでも
+    /// 落とす——path が親フォルダー自身なので、書き出すとカレントの外の行が混ざる。
+    /// 全行はフィルター適用後の**見えている行**（画面と同じものを書き出す）。
+    pub fn export_targets(&self) -> (Vec<crate::domain::FileItem>, bool) {
+        use crate::domain::file_system::FileType;
+
+        let Some(state) = (unsafe { state_mut(self.handle) }) else {
+            return (Vec::new(), false);
+        };
+        let mut checked = state.selection.checked_indices();
+        checked.sort_unstable();
+        let Some(model) = state.model.as_deref() else {
+            return (Vec::new(), false);
+        };
+        let pick = |indices: &mut dyn Iterator<Item = usize>| -> Vec<crate::domain::FileItem> {
+            indices
+                .filter_map(|i| model.item_at(i))
+                .filter(|item| item.file_type != FileType::ParentDir)
+                .cloned()
+                .collect()
+        };
+        let from_checked = pick(&mut checked.into_iter());
+        if !from_checked.is_empty() {
+            return (from_checked, true);
+        }
+        (pick(&mut (0..model.count())), false)
+    }
+
     /// 表示順を変える共通処理（#540 Phase 2）。スクロール offset を保ち、選択・チェック・フォーカス・
     /// アンカーを **安定 ID** で再マップして「同じアイテム」へ追従させる（[`apply_diff`](Self::apply_diff)
     /// と同じ作法）。`mutate` がモデルの表示順を変える。`mutate` が `false` を返した場合

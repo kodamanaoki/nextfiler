@@ -1,0 +1,351 @@
+//! 一覧の CSV/TSV エクスポート（#1366）ジョブとしての振る舞い。
+//!
+//! 書式化そのものは `application::list_export` のユニットテストが押さえているので、ここは
+//! **ジョブとしての振る舞い**——再帰が親の行の直後に子を並べること、reparse point へ降りない
+//! こと、読めない枝があっても書き出しは完了すること、キャンセル、出力ファイルの中身——を見る。
+
+use super::super::*;
+use crate::application::list_export::{ExportColumn, ExportOptions, ExportRow, render};
+use crate::domain::file_system::{FileItem, FileType};
+use crate::tests::mocks::MockFileSystem;
+use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
+
+const ROOT: &str = r"C:\work";
+
+/// reparse point（シンボリックリンク / ジャンクション）の属性ビット。
+const REPARSE: u32 = 0x0000_0400;
+
+fn path(rel: &str) -> PathBuf {
+    PathBuf::from(format!(r"{ROOT}\{rel}"))
+}
+
+fn file_item(rel: &str, size: u64, attributes: u32) -> FileItem {
+    let p = path(rel);
+    let name = p.file_name().unwrap().to_string_lossy().into_owned();
+    FileItem::new(name, p, FileType::File, size, None, attributes)
+}
+
+fn dir_item(rel: &str, attributes: u32) -> FileItem {
+    let p = path(rel);
+    let name = p.file_name().unwrap().to_string_lossy().into_owned();
+    FileItem::new(name, p, FileType::Directory, 0, None, attributes)
+}
+
+fn target_for(fs: &Arc<MockFileSystem>, item: FileItem) -> ExportTarget {
+    let source = if item.is_dir() {
+        Some((fs.clone() as Arc<dyn FileSystem>, item.path.clone()))
+    } else {
+        None
+    };
+    ExportTarget { item, source }
+}
+
+/// 「パス」列の作り方。印（`@`）を付けて、**項目の `path` からこの関数で作った**ことが
+/// 出力で見分けられるようにする（親の表示パスへ名前を継ぐ実装ではこの形にならない）。
+fn marked_display_path() -> crate::application::list_export::DisplayPathFn {
+    Arc::new(|item: &FileItem| format!("@{}", item.path.to_string_lossy()))
+}
+
+/// ジョブを単体で（ワーカースレッドを介さず）実行する。
+fn run(job: &dyn FileJob, token: &AtomicBool) -> Result<(), AppError> {
+    let record = |_info: ProgressInfo| {};
+    let progress: &(dyn Fn(ProgressInfo) + Send + Sync) = &record;
+    let ui = crate::domain::job_ui::NoopJobUiDelegate;
+    let ctx = JobContext {
+        job_id: JobId::from_raw(0),
+        progress,
+        cancellation_token: token,
+        ui: &ui,
+        archive_password: None,
+        transfer_undo: std::cell::RefCell::new(None),
+        transfer_report: std::cell::RefCell::new(None),
+    };
+    job.execute(&ctx)
+}
+
+fn export_job(
+    targets: Vec<ExportTarget>,
+    dest: PathBuf,
+    outcome: &Arc<Mutex<ExportOutcome>>,
+    recursive: bool,
+) -> ExportListJob {
+    ExportListJob {
+        targets,
+        options: ExportOptions {
+            recursive,
+            // 行単位で比べるので BOM は外す（BOM の有無は `list_export` 側のテストが見る）。
+            bom: false,
+            columns: vec![ExportColumn::Name, ExportColumn::Path],
+            ..ExportOptions::default()
+        },
+        display_path: marked_display_path(),
+        dest,
+        outcome: outcome.clone(),
+    }
+}
+
+/// 再帰オンでは子孫が親の行の直後に並び、パス列は各項目から作られる。
+#[test]
+fn recursive_children_are_interleaved_after_their_parent() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    fs.set_directory_listing(
+        PathBuf::from(ROOT),
+        vec![file_item("top.txt", 1, 0), dir_item("sub", 0)],
+    );
+    fs.set_directory_listing(path("sub"), vec![file_item(r"sub\deep.txt", 2, 0)]);
+
+    let targets = vec![
+        target_for(&fs, file_item("top.txt", 1, 0)),
+        target_for(&fs, dir_item("sub", 0)),
+    ];
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let dest = dir.path().join("out.csv");
+    let outcome = Arc::new(Mutex::new(ExportOutcome::default()));
+    let job = export_job(targets, dest.clone(), &outcome, true);
+    assert_eq!(job.op_type(), file_op::EXPORT_LIST);
+    assert_eq!(job.lane(), JobLane::Concurrent);
+    assert!(run(&job, &AtomicBool::new(false)).is_ok());
+
+    let written = std::fs::read(&dest).expect("出力ファイルが書かれているはず");
+    let text = String::from_utf8(written).expect("UTF-8 のはず");
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(
+        lines,
+        vec![
+            format!(
+                "{},{}",
+                ExportColumn::Name.header_label(),
+                ExportColumn::Path.header_label()
+            )
+            .as_str(),
+            r"top.txt,@C:\work\top.txt",
+            r"sub,@C:\work\sub",
+            r"deep.txt,@C:\work\sub\deep.txt",
+        ],
+        "子は親（sub）の直後に並ぶべき: {lines:?}"
+    );
+    assert_eq!(outcome.lock().unwrap().rows, 3);
+}
+
+/// **配下の行のパスは、親の表示パスへ名前を継がず、FS が返した子の項目から作る。**
+///
+/// Google Drive / Box の子は `gdrive://{id}` のような ID で返り、表示パスは ID の URL に
+/// なる。親の表示パス（`…open?id=PARENT`）へ `/report.pdf` を継ぐと、どこも指さない
+/// 文字列になる（PR レビュー指摘）。
+#[test]
+fn child_path_comes_from_the_child_item_not_the_parent_display_path() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let parent = FileItem::new(
+        "folder".to_string(),
+        PathBuf::from("gdrive://PARENT"),
+        FileType::Directory,
+        0,
+        None,
+        0,
+    );
+    let child = FileItem::new(
+        "report.pdf".to_string(),
+        PathBuf::from("gdrive://CHILD"),
+        FileType::File,
+        1,
+        None,
+        0,
+    );
+    fs.set_directory_listing(PathBuf::from("gdrive://PARENT"), vec![child]);
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let dest = dir.path().join("out.csv");
+    let outcome = Arc::new(Mutex::new(ExportOutcome::default()));
+    let job = export_job(vec![target_for(&fs, parent)], dest.clone(), &outcome, true);
+    assert!(run(&job, &AtomicBool::new(false)).is_ok());
+
+    let text = std::fs::read_to_string(&dest).unwrap();
+    let rows: Vec<&str> = text.lines().skip(1).collect();
+    assert_eq!(
+        rows,
+        vec!["folder,@gdrive://PARENT", "report.pdf,@gdrive://CHILD"],
+        "子のパスは子の項目から作るべき"
+    );
+}
+
+/// 再帰オフでは配下は出ない（トップレベルの行だけ）。
+#[test]
+fn non_recursive_does_not_descend() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    fs.set_directory_listing(PathBuf::from(ROOT), vec![file_item("top.txt", 1, 0)]);
+    let targets = vec![target_for(&fs, dir_item("sub", 0))];
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let dest = dir.path().join("out.csv");
+    let outcome = Arc::new(Mutex::new(ExportOutcome::default()));
+    let job = export_job(targets, dest.clone(), &outcome, false);
+    assert!(run(&job, &AtomicBool::new(false)).is_ok());
+
+    let text = std::fs::read_to_string(&dest).unwrap();
+    assert_eq!(
+        text.lines().count(),
+        2,
+        "見出し + トップレベル 1 行のみ: {text:?}"
+    );
+    assert_eq!(outcome.lock().unwrap().rows, 1);
+}
+
+/// reparse point のフォルダーへは降りない。
+#[test]
+fn reparse_point_directories_are_not_descended_into() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    // 列挙を設定しない＝もし降りようとしたら列挙失敗で unreadable が増えてしまう。設定しない
+    // ことで「呼ばれていない」ことを間接的に確かめる。
+    let junction = dir_item("junction", REPARSE);
+    let targets = vec![target_for(&fs, junction)];
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let dest = dir.path().join("out.csv");
+    let outcome = Arc::new(Mutex::new(ExportOutcome::default()));
+    let job = export_job(targets, dest.clone(), &outcome, true);
+    assert!(run(&job, &AtomicBool::new(false)).is_ok());
+
+    let text = std::fs::read_to_string(&dest).unwrap();
+    assert_eq!(
+        text.lines().count(),
+        2,
+        "reparse point 自身の行だけで、配下は無いはず: {text:?}"
+    );
+    let out = outcome.lock().unwrap();
+    assert_eq!(out.rows, 1);
+    assert_eq!(out.unreadable, 0, "降りていないので列挙失敗も起きないはず");
+}
+
+/// 読めない枝があっても書き出しは完了し、`unreadable` が数えられる。
+#[test]
+fn unreadable_branch_is_counted_but_export_still_completes() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    fs.set_directory_listing(
+        PathBuf::from(ROOT),
+        vec![file_item("top.txt", 1, 0), dir_item("locked", 0)],
+    );
+    // "locked" は listing を設定しない＝列挙が失敗する。
+
+    let targets = vec![
+        target_for(&fs, file_item("top.txt", 1, 0)),
+        target_for(&fs, dir_item("locked", 0)),
+    ];
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let dest = dir.path().join("out.csv");
+    let outcome = Arc::new(Mutex::new(ExportOutcome::default()));
+    let job = export_job(targets, dest.clone(), &outcome, true);
+    assert!(
+        run(&job, &AtomicBool::new(false)).is_ok(),
+        "1 枝が読めないだけでジョブ全体を失敗にしない"
+    );
+
+    let out = outcome.lock().unwrap();
+    assert_eq!(out.rows, 2, "top.txt と locked（自身）の 2 行");
+    assert_eq!(out.unreadable, 1);
+    assert!(dest.exists(), "読めた分の出力は書かれるべき");
+}
+
+/// キャンセル済みトークンでは `Err(OperationCancelled)` を返し、`dest` は作られない。
+#[test]
+fn cancelled_token_aborts_without_writing_the_destination() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let targets = vec![target_for(&fs, file_item("top.txt", 1, 0))];
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let dest = dir.path().join("out.csv");
+    let outcome = Arc::new(Mutex::new(ExportOutcome::default()));
+    let job = export_job(targets, dest.clone(), &outcome, false);
+    let result = run(&job, &AtomicBool::new(true));
+
+    assert!(matches!(result, Err(AppError::OperationCancelled)));
+    assert!(
+        !dest.exists(),
+        "キャンセル時は出力ファイルを残してはならない"
+    );
+}
+
+/// **書き出しの途中でキャンセルされたら、残りを書かずに止まり、宛先も一時ファイルも残さない。**
+///
+/// 以前は整形と書き込みの間にキャンセルを見ておらず、止めても最後まで走って宛先を置き換え、
+/// 成功扱いになっていた（PR レビュー指摘）。2 行目の「パス」を作る瞬間にトークンを立て、
+/// 3 行目以降が作られないこと・出力フォルダーが空のままであることを見る。
+#[test]
+fn cancellation_during_writing_stops_and_leaves_nothing_behind() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let targets = vec![
+        target_for(&fs, file_item("a.txt", 1, 0)),
+        target_for(&fs, file_item("b.txt", 1, 0)),
+        target_for(&fs, file_item("c.txt", 1, 0)),
+    ];
+    let token = Arc::new(AtomicBool::new(false));
+    let made = Arc::new(AtomicUsize::new(0));
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let dest = dir.path().join("out.csv");
+    let outcome = Arc::new(Mutex::new(ExportOutcome::default()));
+    let mut job = export_job(targets, dest.clone(), &outcome, false);
+    job.display_path = {
+        let token = token.clone();
+        let made = made.clone();
+        Arc::new(move |item: &FileItem| {
+            if made.fetch_add(1, Ordering::SeqCst) == 1 {
+                token.store(true, Ordering::SeqCst);
+            }
+            item.name.clone()
+        })
+    };
+
+    let result = run(&job, &token);
+
+    assert!(matches!(result, Err(AppError::OperationCancelled)));
+    assert_eq!(
+        made.load(Ordering::SeqCst),
+        2,
+        "キャンセル後の行まで作ってはならない"
+    );
+    let left: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert!(
+        left.is_empty(),
+        "宛先も一時ファイルも残してはならない: {left:?}"
+    );
+}
+
+/// 出力ファイルの中身は `render` の結果と一致する。
+#[test]
+fn output_file_matches_render_result() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let item = file_item("top.txt", 1, 0);
+    let targets = vec![target_for(&fs, item.clone())];
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let dest = dir.path().join("out.csv");
+    let outcome = Arc::new(Mutex::new(ExportOutcome::default()));
+    let job = export_job(targets, dest.clone(), &outcome, false);
+    assert!(run(&job, &AtomicBool::new(false)).is_ok());
+
+    let expected = render(
+        &[ExportRow::from_item(&item, (job.display_path)(&item))],
+        &job.options,
+    );
+    let actual = std::fs::read(&dest).unwrap();
+    assert_eq!(actual, expected);
+}
+
+/// 完了経路は `GenericNoRefresh`（走査して新しい 1 ファイルを作るだけで既存の実体は変えない
+/// ので、再列挙する理由が無い）。
+#[test]
+fn completion_route_uses_the_progress_dialog_without_relisting() {
+    assert_eq!(
+        file_op::completion_route(file_op::EXPORT_LIST),
+        file_op::CompletionRoute::GenericNoRefresh
+    );
+}

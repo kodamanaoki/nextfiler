@@ -129,6 +129,9 @@ impl crate::presentation::components::specs::ListViewOperation for ItemListView 
     ) {
         self.file_type_summaries()
     }
+    fn export_targets(&self) -> (Vec<crate::domain::FileItem>, bool) {
+        self.export_targets()
+    }
     fn ensure_visible(&self, index: i32) {
         if index >= 0 {
             self.ensure_visible(index as usize);

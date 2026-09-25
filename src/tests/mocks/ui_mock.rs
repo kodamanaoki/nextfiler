@@ -712,6 +712,33 @@ impl ListViewOperation for MockListView {
         let selected = (!selected.is_empty()).then_some(selected);
         (all, selected)
     }
+    /// 一覧エクスポート（#1366）の対象。実ビューと同じく**チェック集合**（`checked_indices`）
+    /// を見て、空なら可視分（`model_items`）の全行。ハイライト（`selected_index`）は見ない
+    /// ——見ると「カーソル 1 行だけを書き出す」実装がモック越しのテストを通ってしまう。
+    fn export_targets(&self) -> (Vec<crate::domain::FileItem>, bool) {
+        use crate::domain::file_system::FileType;
+
+        let items = self.model_items.lock().unwrap();
+        let mut checked: Vec<usize> = self
+            .checked_indices
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|i| usize::try_from(*i).ok())
+            .collect();
+        checked.sort_unstable();
+        let keep = |item: &&crate::domain::FileItem| item.file_type != FileType::ParentDir;
+        let from_checked: Vec<_> = checked
+            .iter()
+            .filter_map(|i| items.get(*i))
+            .filter(keep)
+            .cloned()
+            .collect();
+        if !from_checked.is_empty() {
+            return (from_checked, true);
+        }
+        (items.iter().filter(keep).cloned().collect(), false)
+    }
     fn apply_theme(&self, _: &Theme, _: HFONT) {}
     fn set_inactive_dim(&self, alpha: u8) {
         *self.inactive_dim.lock().unwrap() = alpha;

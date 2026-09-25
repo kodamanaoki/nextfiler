@@ -1914,6 +1914,11 @@ pub(crate) unsafe fn open_modal_dialog(
             Kind::DuplicateResult { pending } => {
                 DuplicateFinderController::open_result(hwnd, *pending)
             }
+            Kind::ExportList { request } => {
+                crate::presentation::windows::window_state::ListExportController::open(
+                    hwnd, *request,
+                )
+            }
             Kind::FolderCompare => FolderCompareController::open_compare_dialog(hwnd),
             Kind::CreateDir { prefer_move } => {
                 FileOperationController::open_create_dir(hwnd, prefer_move)

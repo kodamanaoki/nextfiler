@@ -4310,3 +4310,222 @@ impl FileJob for FilteredDeleteScanJob {
         Ok(())
     }
 }
+
+// ============================================================================
+// 一覧の CSV/TSV エクスポート（#1366）
+// ============================================================================
+
+/// [`ExportListJob`] へ渡す対象 1 件。
+pub struct ExportTarget {
+    /// 出力する行の材料。
+    pub item: FileItem,
+    /// 再帰で配下へ降りるための `(FS, その FS 上のパス)`。`None` なら降りない
+    /// ——合成一覧などで出所 FS を引けない対象がこれにあたる。
+    pub source: Option<(Arc<dyn FileSystem>, PathBuf)>,
+}
+
+/// [`ExportListJob`] の結果。UI スレッドが完了時に読み出して完了トーストへ出す。
+#[derive(Clone, Debug, Default)]
+pub struct ExportOutcome {
+    /// 書き出したデータ行数（見出し行は含まない）。
+    pub rows: usize,
+    /// 走査中に読めなかった／列挙できなかった枝の数。
+    pub unreadable: usize,
+}
+
+/// 一覧のチェック行（または表示中全行）を CSV/TSV へ書き出すジョブ。
+///
+/// 読み取り（走査）と、宛先への書き込みの両方を行うが、**選択された既存の実体は変えない**
+/// ——新しく作るのは出力ファイル 1 つだけなので、`FIND_DUPLICATES` /
+/// `COLLECT_FILTERED_DELETE` と同じ理由で `GenericNoRefresh`（一覧は何も変わらないので
+/// 再列挙しない）。
+pub struct ExportListJob {
+    pub targets: Vec<ExportTarget>,
+    pub options: crate::application::list_export::ExportOptions,
+    /// 「パス」列の作り方。トップレベルの行も配下の行も**項目そのもの**からこれで作る
+    /// （[`DisplayPathFn`](crate::application::list_export::DisplayPathFn) の doc）。
+    pub display_path: crate::application::list_export::DisplayPathFn,
+    /// 出力先。保存ダイアログが `SIGDN_FILESYSPATH` で返す物理パスだけが来るので、
+    /// `VirtualPath` ではなく `PathBuf` で持ち、書き出しも `std::fs` で行う。
+    pub dest: PathBuf,
+    /// 結果。UI スレッドが完了時に読み出す。
+    pub outcome: Arc<Mutex<ExportOutcome>>,
+}
+
+/// 書き出しの途中経過。行は溜めずに 1 行ずつ一時ファイルへ書く（大きな一覧を全件メモリに
+/// 積まないため——PR レビュー指摘）。
+struct ExportSink<'a, W: std::io::Write> {
+    out: W,
+    options: &'a crate::application::list_export::ExportOptions,
+    rows: usize,
+    unreadable: usize,
+}
+
+/// 進捗の報告は `PROGRESS_EVERY` 行ごと（1 行ごとに文言を組むと、数百万行で無視できない）。
+const EXPORT_PROGRESS_EVERY: usize = 256;
+
+impl ExportListJob {
+    /// 1 行を書く。**書く前にキャンセルを確かめる**——整形・書き込みの途中でも止められる。
+    fn emit<W: std::io::Write>(
+        &self,
+        item: &FileItem,
+        ctx: &JobContext,
+        sink: &mut ExportSink<'_, W>,
+    ) -> Result<(), AppError> {
+        if ctx.cancellation_token.load(Ordering::Relaxed) {
+            return Err(AppError::OperationCancelled);
+        }
+        let row =
+            crate::application::list_export::ExportRow::from_item(item, (self.display_path)(item));
+        sink.out
+            .write_all(&crate::application::list_export::render_row(
+                &row,
+                sink.options,
+            ))?;
+        sink.rows += 1;
+        if sink.rows % EXPORT_PROGRESS_EVERY == 1 {
+            Self::report_collecting(ctx, sink.rows);
+        }
+        Ok(())
+    }
+
+    /// 対象 1 件ぶんの行を書き、`options.recursive` なら配下を深さ優先で続ける
+    /// （親の行の直後に子が並ぶ）。
+    fn append_target<W: std::io::Write>(
+        &self,
+        target: &ExportTarget,
+        ctx: &JobContext,
+        sink: &mut ExportSink<'_, W>,
+    ) -> Result<(), AppError> {
+        self.emit(&target.item, ctx, sink)?;
+        if !self.options.recursive || !target.item.is_dir() || target.item.is_reparse_point() {
+            return Ok(());
+        }
+        let Some((fs, path)) = &target.source else {
+            return Ok(());
+        };
+        self.walk_children(fs.as_ref(), path, ctx, sink)
+    }
+
+    /// `dir` 配下を深さ優先で列挙し、名前の大文字小文字を無視した順で書く。
+    ///
+    /// 子の FS 上のパスは列挙が返した `item.path` をそのまま使う（
+    /// [`super::flatten_descend::list_children`] と同じ形——`path.join` のような自前の連結を
+    /// しない。フラット id のクラウド FS（Google Drive / Box）では `path` を組み立てる手段が
+    /// 無く、FS が返した値だけが次の階層へ降りる材料になる）。
+    ///
+    /// 列挙に失敗した枝は `unreadable` を増やして飛ばし、走査は続ける（`DuplicateScanJob::walk`
+    /// と同じ——1 枝の失敗でエクスポート全体を諦めない）。
+    fn walk_children<W: std::io::Write>(
+        &self,
+        fs: &dyn FileSystem,
+        dir: &Path,
+        ctx: &JobContext,
+        sink: &mut ExportSink<'_, W>,
+    ) -> Result<(), AppError> {
+        if ctx.cancellation_token.load(Ordering::Relaxed) {
+            return Err(AppError::OperationCancelled);
+        }
+        let mut listing = VecSink::default();
+        match fs.list_directory(dir, &mut listing, Some(ctx.cancellation_token)) {
+            Ok(()) => {}
+            Err(AppError::OperationCancelled) => return Err(AppError::OperationCancelled),
+            Err(e) => {
+                log::warn!("エクスポートの列挙に失敗（この枝は飛ばす）: {dir:?}: {e}");
+                sink.unreadable += 1;
+                return Ok(());
+            }
+        }
+
+        let mut children: Vec<FileItem> = listing
+            .items
+            .into_iter()
+            .filter(|item| item.file_type != FileType::ParentDir)
+            .collect();
+        children.sort_by_key(|item| item.name.to_lowercase());
+
+        for item in children {
+            self.emit(&item, ctx, sink)?;
+            if item.is_dir() && !item.is_reparse_point() {
+                self.walk_children(fs, &item.path, ctx, sink)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// 総数は走査が終わるまで分からないので、「見つけた件数」を分母として報告する
+    /// （`UnblockJob::walk` と同じ形。`total_items=1` / `processed_items` を件数として扱う）。
+    fn report_collecting(ctx: &JobContext, found: usize) {
+        (ctx.progress)(ProgressInfo {
+            total_items: 1,
+            processed_items: found,
+            total_bytes: 0,
+            processed_bytes: 0,
+            current_item_name: crate::fl!("export-list-progress-collecting", count = found),
+            byte_scope: ByteProgressScope::Item,
+        });
+    }
+}
+
+impl FileJob for ExportListJob {
+    fn op_type(&self) -> usize {
+        file_op::EXPORT_LIST
+    }
+
+    /// 走査と出力ファイルの作成のみで、既存の実体を書き換えないので他のファイル操作を
+    /// ブロックすべきでない（`DuplicateScanJob` / `FilteredDeleteScanJob` と同じ理由）。
+    fn lane(&self) -> JobLane {
+        JobLane::Concurrent
+    }
+
+    /// 一時ファイルへ 1 行ずつ書いてから `dest` へ差し替える。**中断・失敗時は `dest` に
+    /// 何も残さない**——途中で `?` で抜けると `NamedTempFile` の drop が一時ファイルを消す。
+    /// 書き込みの途中経過を見せると、壊れた（あるいは古い）出力を正しい結果と誤認する。
+    fn execute(&self, ctx: &JobContext) -> Result<(), AppError> {
+        use std::io::Write;
+
+        if ctx.cancellation_token.load(Ordering::Relaxed) {
+            return Err(AppError::OperationCancelled);
+        }
+        // 一時ファイルは必ず `dest` と同じフォルダーに作る——別のボリュームだと `persist`
+        // （rename）が跨げない。親の無い相対名は今のフォルダーが置き場所になる。
+        let parent = self
+            .dest
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+        let (rows, unreadable) = {
+            let mut sink = ExportSink {
+                out: std::io::BufWriter::new(tmp.as_file_mut()),
+                options: &self.options,
+                rows: 0,
+                unreadable: 0,
+            };
+            sink.out
+                .write_all(&crate::application::list_export::render_header(
+                    &self.options,
+                ))?;
+            for target in &self.targets {
+                self.append_target(target, ctx, &mut sink)?;
+            }
+            sink.out.flush()?;
+            (sink.rows, sink.unreadable)
+        };
+        Self::report_collecting(ctx, rows);
+        // 同期の前後でも確かめる（遅い NAS では `sync_all` が長い）。確定（`persist`）の前に
+        // 止められたなら、一時ファイルを捨てて宛先には触れない。
+        if ctx.cancellation_token.load(Ordering::Relaxed) {
+            return Err(AppError::OperationCancelled);
+        }
+        tmp.as_file().sync_all()?;
+        if ctx.cancellation_token.load(Ordering::Relaxed) {
+            return Err(AppError::OperationCancelled);
+        }
+        tmp.persist(&self.dest).map_err(|e| AppError::Io(e.error))?;
+
+        *self.outcome.lock().unwrap_or_else(|e| e.into_inner()) =
+            ExportOutcome { rows, unreadable };
+        Ok(())
+    }
+}

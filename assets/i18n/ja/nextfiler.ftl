@@ -248,6 +248,7 @@ menu-find-empty-folders = 空フォルダーを検索(&E)
 menu-folder-size = フォルダーサイズを計算(&Z)
 # ファイルタイプサマリー（#1467）。ツールメニューで空いているニーモニックは Y。
 menu-file-type-summary = ファイルタイプサマリー(&Y)...
+menu-export-list = ファイル一覧をエクスポート(&L)...
 menu-file-verify = ファイルの検証(&V)...
 menu-find-duplicates = 重複ファイルを検索(&D)...
 menu-open-terminal = ターミナルをここで開く(&T)
@@ -545,6 +546,7 @@ cmd-find-empty-folders = 空フォルダーを検索
 cmd-search-saved-filter = 保存したフィルターで検索
 cmd-folder-size = フォルダーサイズを計算（配下を合計）
 cmd-file-type-summary = ファイルタイプサマリー（拡張子別の件数・サイズ）
+cmd-export-list = ファイル一覧をエクスポート（CSV / TSV）
 cmd-file-verify = ファイルの検証（ハッシュ計算・照合・デジタル署名）
 cmd-find-duplicates = 重複ファイルを検索（内容の一致で判定）
 cmd-open-terminal = ターミナルをここで開く
@@ -1804,6 +1806,9 @@ toast-folder-size-no-target = サイズを計算する項目が選択されて�
 # ファイルタイプサマリー（#1467）。空の表を閉じるだけの操作にしないため、
 # 数えるものが無いときはダイアログを出さずにこれで返す。
 toast-file-type-summary-none = 集計できる項目がありません
+toast-export-list-none = 書き出せる項目がありません
+toast-export-list-done = { $count } 件を { $file } に書き出しました
+toast-export-list-partial = { $count } 件を { $file } に書き出しました（読めなかったフォルダーが { $unreadable } 個あり、その中身は含まれていません）
 
 # ファイル検証（#643 / 署名は #1240）
 progress-operation-hash-files = ファイルを検証しています...
@@ -1989,6 +1994,30 @@ transfer-report-summary = { $count } 件が運ばれませんでした。再試�
 transfer-report-retry = 再試行(&R)
 # シェルへ渡す前に外した／渡せなかった項目の理由。
 transfer-report-detail-not-queued = 転送を開始できませんでした
+
+# 一覧の CSV/TSV エクスポート（#1366）。
+op-export-list-title = ファイル一覧のエクスポート
+progress-operation-export-list = ファイル一覧をエクスポート
+export-list-progress-collecting = 集めています... ({$count} 件)
+export-list-col-name = 名前
+export-list-col-path = パス
+export-list-col-extension = 拡張子
+export-list-col-size = サイズ
+export-list-col-modified = 更新日時
+export-list-col-created = 作成日時
+export-list-col-attributes = 属性
+export-list-title = ファイル一覧のエクスポート
+export-list-target-checked = 対象: チェックした { $count } 項目
+export-list-target-all = 対象: 表示中の { $count } 項目
+export-list-format-label = 形式:
+export-list-bom = UTF-8 の BOM を付ける（Excel で開く場合）
+export-list-columns-label = 出力する列:
+export-list-recursive = サブフォルダーの中身も含める
+export-list-recursive-unavailable = この一覧ではフォルダーの中を辿れない項目があります
+export-list-recursive-search = 検索結果ではサブフォルダーの中身を含められません（ヒットした項目と重複するため）
+export-list-save-title = ファイル一覧の保存先
+export-list-filter-csv = CSV ファイル
+export-list-filter-tsv = TSV ファイル
 
 # ファイルタイプサマリー（#1467）。今の一覧（または選択項目）の拡張子別の内訳。
 file-type-summary-title = ファイルタイプサマリー

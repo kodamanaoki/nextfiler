@@ -207,6 +207,10 @@ impl FileOperationController {
         // 残さない。トーストは進捗ダイアログを閉じた後（この関数の末尾）。
         let unblocked = state.ui.pending_unblock.remove(&job_id);
 
+        // 一覧エクスポート（#1366）の書き出しの完了。取り出しはどの結末でも行い、エントリを
+        // 残さない。トーストは進捗ダイアログを閉じた後（この関数の末尾）。
+        let exported = state.ui.pending_export_list.remove(&job_id);
+
         // 新規フォルダー作成に続く move（#1412）。**実際に作られた場所**が要るので、
         // 完了通知が運ぶ生成物のパスをここで取り出す（`transfer_undo` は下の
         // `UndoController::handle_completion` へ渡すときに消費されるため、その前に読む）。
@@ -323,6 +327,12 @@ impl FileOperationController {
                     count = count
                 )));
             }
+        }
+
+        // 一覧エクスポート（#1366）が書き出した件数を知らせる。成功のときだけ（判断は
+        // `on_complete` の doc）。
+        if let Some(pending) = exported {
+            super::ListExportController::on_complete(state, pending, &result);
         }
 
         // 同期の走査が終わっていればプレビューを出し、承認されたら実行を投入する（#940）。
@@ -1156,6 +1166,7 @@ mod tests {
             archive_prompt: Default::default(),
             folder_size: None,
             pending_duplicate_scan: Default::default(),
+            pending_export_list: Default::default(),
             pending_filtered_delete: Default::default(),
             pending_paste_move: Default::default(),
             pending_paste_temp: Default::default(),

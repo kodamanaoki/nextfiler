@@ -285,6 +285,17 @@ pub struct MockDialogService {
     /// 圧縮ダイアログに渡された `(初期名, 初期選択形式, 初期選択レベル)` の記録。
     /// **初期選択まで記録する**のは、前回選択の復元が効いていることをテストで確かめるため。
     pub compress_calls: Arc<Mutex<Vec<CompressDialogCall>>>,
+    /// 一覧エクスポートのオプションダイアログ（#1366）の戻り値。`None` を積むとキャンセル相当。
+    /// 積んでいなければ `None`（開いても何も書き出さない）。
+    pub export_list_results:
+        Arc<Mutex<VecDeque<Option<crate::application::list_export::ExportOptions>>>>,
+    /// オプションダイアログへ渡された対象の素性の記録（開いたかどうかと、件数・再帰の可否）。
+    pub export_list_calls:
+        Arc<Mutex<Vec<crate::presentation::dialogs::export_list_dialog::ExportDialogRequest>>>,
+    /// 保存先の選択（#1366）の戻り値。`None` を積むとキャンセル相当。
+    pub export_path_results: Arc<Mutex<VecDeque<Option<std::path::PathBuf>>>>,
+    /// 保存先の選択に渡された形式の記録。
+    pub export_path_calls: Arc<Mutex<Vec<crate::application::list_export::ExportFormat>>>,
     /// パスワード入力ダイアログ（#1397）の戻り値。`None` を積むとキャンセル相当。
     pub archive_password_results: Arc<Mutex<VecDeque<Option<String>>>>,
     /// パスワード入力ダイアログに渡された `(書庫名, 文言の種類)` の記録。**種類まで記録する**
@@ -375,6 +386,10 @@ impl MockDialogService {
             progress_events: Arc::new(Mutex::new(Vec::new())),
             compress_results: Arc::new(Mutex::new(VecDeque::new())),
             compress_calls: Arc::new(Mutex::new(Vec::new())),
+            export_list_results: Arc::new(Mutex::new(VecDeque::new())),
+            export_list_calls: Arc::new(Mutex::new(Vec::new())),
+            export_path_results: Arc::new(Mutex::new(VecDeque::new())),
+            export_path_calls: Arc::new(Mutex::new(Vec::new())),
             archive_password_results: Arc::new(Mutex::new(VecDeque::new())),
             archive_password_calls: Arc::new(Mutex::new(Vec::new())),
             archive_password_on_show: Arc::new(Mutex::new(None)),
@@ -824,6 +839,34 @@ impl DialogService for MockDialogService {
         // 閉じた後の処理は `finish_transfer_excluding` を直接呼んで検査する（ダイアログは
         // 投函先の 3 区間でしか開かれず、テストからは通らない）。
         None
+    }
+
+    fn show_export_list_dialog(
+        &self,
+        _parent: HWND,
+        request: &crate::presentation::dialogs::export_list_dialog::ExportDialogRequest,
+        _initial: &crate::application::list_export::ExportOptions,
+        _h_font: windows::Win32::Graphics::Gdi::HFONT,
+    ) -> Option<crate::application::list_export::ExportOptions> {
+        self.export_list_calls.lock().unwrap().push(request.clone());
+        self.export_list_results
+            .lock()
+            .unwrap()
+            .pop_front()
+            .flatten()
+    }
+
+    fn choose_export_list_path(
+        &self,
+        _parent: HWND,
+        format: crate::application::list_export::ExportFormat,
+    ) -> Option<std::path::PathBuf> {
+        self.export_path_calls.lock().unwrap().push(format);
+        self.export_path_results
+            .lock()
+            .unwrap()
+            .pop_front()
+            .flatten()
     }
 
     fn show_split_dialog(

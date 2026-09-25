@@ -331,6 +331,24 @@ mod tests {
             None
         }
 
+        fn show_export_list_dialog(
+            &self,
+            _parent: HWND,
+            _request: &crate::presentation::dialogs::export_list_dialog::ExportDialogRequest,
+            _initial: &crate::application::list_export::ExportOptions,
+            _h_font: windows::Win32::Graphics::Gdi::HFONT,
+        ) -> Option<crate::application::list_export::ExportOptions> {
+            None
+        }
+
+        fn choose_export_list_path(
+            &self,
+            _parent: HWND,
+            _format: crate::application::list_export::ExportFormat,
+        ) -> Option<std::path::PathBuf> {
+            None
+        }
+
         fn show_create_link_dialog(
             &self,
             _parent: HWND,

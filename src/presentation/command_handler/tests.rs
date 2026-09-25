@@ -2314,6 +2314,323 @@ fn file_type_summary_is_reached_from_the_command_id() {
     assert_eq!(res, Some(LRESULT(0)), "コマンドはここで消費されるべき");
 }
 
+/// 一覧エクスポート（#1366）の投函材料から、対象の行と素性を取り出す。
+fn export_request_of(
+    kind: ModalDialogKind,
+) -> crate::presentation::windows::window_state::list_export_controller::ExportRequest {
+    match kind {
+        ModalDialogKind::ExportList { request } => *request,
+        _ => panic!("ExportList 以外が組まれた"),
+    }
+}
+
+fn export_names(
+    request: &crate::presentation::windows::window_state::list_export_controller::ExportRequest,
+) -> Vec<&str> {
+    request
+        .targets
+        .iter()
+        .map(|t| t.item.name.as_str())
+        .collect()
+}
+
+/// **チェックが無ければ表示中の全行を書き出す。ハイライト（＝カーソル行）は選択に数えない。**
+///
+/// モックは実ビューと同じく、一覧を差し替えた時点でハイライトを先頭行へ置く。ハイライトを
+/// 見る実装では、何も選ばずに押したときの既定がカーソル 1 行だけのファイルになる（#1467 と
+/// 同じ罠）。
+#[test]
+fn export_list_takes_every_row_when_nothing_is_checked() {
+    use crate::presentation::windows::window_state::ListExportController;
+
+    let mut setup = TestSetup::new();
+    attach_checked_items(
+        &mut setup,
+        vec![
+            verify_dir("sub"),
+            verify_file("a.txt", 10),
+            verify_file("b.txt", 20),
+        ],
+        &[],
+    );
+
+    let request = export_request_of(
+        ListExportController::export_modal(&mut setup.state, 0).expect("材料は組まれる"),
+    );
+
+    assert_eq!(export_names(&request), vec!["sub", "a.txt", "b.txt"]);
+    assert!(
+        !request.dialog.from_checked,
+        "全行はチェック由来と名乗らない"
+    );
+    assert_eq!(request.dialog.item_count, 3);
+}
+
+/// チェックがあれば、チェックした行だけを表示順で書き出す。
+#[test]
+fn export_list_takes_only_the_checked_rows() {
+    use crate::presentation::windows::window_state::ListExportController;
+
+    let mut setup = TestSetup::new();
+    attach_checked_items(
+        &mut setup,
+        vec![
+            verify_file("a.txt", 10),
+            verify_file("b.txt", 20),
+            verify_file("c.txt", 30),
+        ],
+        // 付けた順ではなく表示順で並ぶこと。
+        &[2, 0],
+    );
+
+    let request = export_request_of(
+        ListExportController::export_modal(&mut setup.state, 0).expect("材料は組まれる"),
+    );
+
+    assert_eq!(export_names(&request), vec!["a.txt", "c.txt"]);
+    assert!(request.dialog.from_checked);
+}
+
+/// `..` はどちらの取り方でも書き出さない。`..` だけの一覧は「書き出すものが無い」側。
+#[test]
+fn export_list_never_writes_the_parent_dir_entry() {
+    use crate::presentation::windows::window_state::ListExportController;
+
+    let parent = FileItem::new(
+        "..".to_string(),
+        std::path::PathBuf::from("C:\\"),
+        FileType::ParentDir,
+        0,
+        None,
+        0,
+    );
+    let mut setup = TestSetup::new();
+    attach_checked_items(&mut setup, vec![parent.clone()], &[0]);
+    assert!(
+        ListExportController::export_modal(&mut setup.state, 0).is_none(),
+        "`..` だけでは書き出すものが無い"
+    );
+
+    let mut setup = TestSetup::new();
+    attach_checked_items(&mut setup, vec![parent, verify_file("a.txt", 1)], &[]);
+    let request = export_request_of(
+        ListExportController::export_modal(&mut setup.state, 0).expect("材料は組まれる"),
+    );
+    assert_eq!(export_names(&request), vec!["a.txt"]);
+}
+
+/// 空の一覧では材料を組まない（＝開かずにトーストで返す）。
+#[test]
+fn export_list_opens_nothing_for_an_empty_listing() {
+    use crate::presentation::windows::window_state::ListExportController;
+
+    let mut setup = TestSetup::new();
+    attach_checked_items(&mut setup, vec![], &[]);
+
+    assert!(ListExportController::export_modal(&mut setup.state, 0).is_none());
+}
+
+/// 通常の一覧では、フォルダーにだけ降りる手段（ペインの FS とその項目のパス）が付き、
+/// パス列は項目の実パスになる。
+#[test]
+fn export_list_gives_folders_a_descent_source_in_a_normal_listing() {
+    use crate::presentation::windows::window_state::ListExportController;
+
+    let mut setup = TestSetup::new();
+    attach_checked_items(
+        &mut setup,
+        vec![verify_dir("sub"), verify_file("a.txt", 10)],
+        &[],
+    );
+
+    let request = export_request_of(
+        ListExportController::export_modal(&mut setup.state, 0).expect("材料は組まれる"),
+    );
+
+    assert!(request.dialog.has_dirs);
+    assert_eq!(
+        request.dialog.recursion,
+        crate::presentation::dialogs::export_list_dialog::Recursion::Available
+    );
+    let dir = &request.targets[0];
+    assert_eq!(
+        dir.source.as_ref().map(|(_, p)| p.clone()),
+        Some(std::path::PathBuf::from(r"C:\test_dir\sub")),
+        "フォルダーには降りる手段が付くべき"
+    );
+    assert!(request.targets[1].source.is_none(), "ファイルには付けない");
+    assert_eq!(
+        crate::presentation::windows::window_state::list_export_controller::display_path(&dir.item),
+        r"C:\test_dir\sub",
+        "パス列はクリップボードへのパスのコピーと同じ実パス"
+    );
+}
+
+/// 配送先: オプションを閉じたら保存先の選択へ進まず、何も投入しない。
+#[test]
+fn export_list_cancelled_options_neither_asks_for_a_path_nor_submits() {
+    let mut setup = TestSetup::new();
+    let dialogs = setup.attach_dialog_service();
+    attach_checked_items(&mut setup, vec![verify_file("a.txt", 10)], &[]);
+    dialogs.export_list_results.lock().unwrap().push_back(None);
+
+    with_modal_pump(&mut setup.state, |s, w| {
+        FileOpsHandler::handle(w, s, menu::IDM_TOOLS_EXPORT_LIST as u32)
+    });
+
+    assert_eq!(
+        dialogs.export_list_calls.lock().unwrap().len(),
+        1,
+        "オプションダイアログは開くべき"
+    );
+    assert!(
+        dialogs.export_path_calls.lock().unwrap().is_empty(),
+        "閉じたのに保存先を尋ねてはならない"
+    );
+    assert!(setup.state.ui.pending_export_list.is_empty());
+}
+
+/// 配送先: 保存先の選択を閉じたら投入しない。保存先は選んだ形式で尋ねる。
+#[test]
+fn export_list_cancelled_save_dialog_submits_nothing() {
+    let mut setup = TestSetup::new();
+    let dialogs = setup.attach_dialog_service();
+    attach_checked_items(&mut setup, vec![verify_file("a.txt", 10)], &[]);
+    let tsv = crate::application::list_export::ExportOptions {
+        format: crate::application::list_export::ExportFormat::Tsv,
+        ..Default::default()
+    };
+    dialogs
+        .export_list_results
+        .lock()
+        .unwrap()
+        .push_back(Some(tsv));
+    dialogs.export_path_results.lock().unwrap().push_back(None);
+
+    with_modal_pump(&mut setup.state, |s, w| {
+        FileOpsHandler::handle(w, s, menu::IDM_TOOLS_EXPORT_LIST as u32)
+    });
+
+    assert_eq!(
+        *dialogs.export_path_calls.lock().unwrap(),
+        vec![crate::application::list_export::ExportFormat::Tsv],
+        "保存先は選んだ形式で尋ねるべき"
+    );
+    assert!(setup.state.ui.pending_export_list.is_empty());
+}
+
+/// 配送先: 両方を確定すると、押した時点の対象で書き出しが投入される。
+#[test]
+fn export_list_confirmed_dialogs_submit_the_job() {
+    let mut setup = TestSetup::new();
+    let dialogs = setup.attach_dialog_service();
+    attach_checked_items(
+        &mut setup,
+        vec![verify_file("a.txt", 10), verify_file("b.txt", 20)],
+        &[1],
+    );
+    let (notifier, _rx) = setup.attach_job_manager_capturing();
+    let dir = tempfile::tempdir().expect("temp dir");
+    let dest = dir.path().join("out.csv");
+    dialogs.export_list_results.lock().unwrap().push_back(Some(
+        crate::application::list_export::ExportOptions::default(),
+    ));
+    dialogs
+        .export_path_results
+        .lock()
+        .unwrap()
+        .push_back(Some(dest.clone()));
+
+    with_modal_pump(&mut setup.state, |s, w| {
+        FileOpsHandler::handle(w, s, menu::IDM_TOOLS_EXPORT_LIST as u32)
+    });
+
+    let calls = dialogs.export_list_calls.lock().unwrap().clone();
+    assert_eq!(calls.len(), 1);
+    assert!(calls[0].from_checked);
+    assert_eq!(calls[0].item_count, 1, "チェックした 1 件だけが対象");
+    assert_eq!(
+        setup.state.ui.pending_export_list.len(),
+        1,
+        "完了で引く受け皿が控えられるべき"
+    );
+    notifier.wait_for_completion(crate::application::job_manager::file_op::EXPORT_LIST);
+    let text = std::fs::read_to_string(&dest).expect("書き出されているはず");
+    assert!(
+        text.contains("b.txt") && !text.contains("a.txt"),
+        "{text:?}"
+    );
+}
+
+/// フォルダーが無い対象では `has_dirs` が倒れる（ダイアログは再帰を選べなくする）。
+#[test]
+fn export_list_reports_no_folders_when_only_files_are_targeted() {
+    use crate::presentation::windows::window_state::ListExportController;
+
+    let mut setup = TestSetup::new();
+    attach_checked_items(
+        &mut setup,
+        vec![verify_dir("sub"), verify_file("a.txt", 10)],
+        &[1],
+    );
+
+    let request = export_request_of(
+        ListExportController::export_modal(&mut setup.state, 0).expect("材料は組まれる"),
+    );
+
+    assert!(!request.dialog.has_dirs);
+}
+
+/// メニュー / パレットの id がこの入口へ届き、消費される。
+#[test]
+fn export_list_is_reached_from_the_command_id() {
+    let mut setup = TestSetup::new();
+    attach_checked_items(&mut setup, vec![verify_file("a.txt", 10)], &[]);
+    let window = HWND(std::ptr::null_mut());
+
+    let res = FileOpsHandler::handle(window, &mut setup.state, menu::IDM_TOOLS_EXPORT_LIST as u32);
+
+    assert_eq!(res, Some(LRESULT(0)), "コマンドはここで消費されるべき");
+}
+
+/// 確定した設定で投入すると、ジョブが走って書き出し先にファイルができ、完了で引く受け皿が
+/// 控えられる。
+#[test]
+fn export_list_submit_runs_the_job_and_writes_the_file() {
+    use crate::application::list_export::{ExportColumn, ExportOptions};
+    use crate::presentation::windows::window_state::ListExportController;
+
+    let mut setup = TestSetup::new();
+    attach_checked_items(
+        &mut setup,
+        vec![verify_file("a.txt", 10), verify_file("b.txt", 20)],
+        &[],
+    );
+    let (notifier, _rx) = setup.attach_job_manager_capturing();
+    let request = export_request_of(
+        ListExportController::export_modal(&mut setup.state, 0).expect("材料は組まれる"),
+    );
+    let dir = tempfile::tempdir().expect("temp dir");
+    let dest = dir.path().join("out.csv");
+    let options = ExportOptions {
+        bom: false,
+        columns: vec![ExportColumn::Name, ExportColumn::Size],
+        ..ExportOptions::default()
+    };
+
+    let id = ListExportController::submit(&mut setup.state, request, options, dest.clone())
+        .expect("投入されるべき");
+    assert!(
+        setup.state.ui.pending_export_list.contains_key(&id),
+        "完了で引く受け皿が控えられるべき"
+    );
+    notifier.wait_for_completion(crate::application::job_manager::file_op::EXPORT_LIST);
+
+    let text = std::fs::read_to_string(&dest).expect("書き出されているはず");
+    let rows: Vec<&str> = text.split("\r\n").skip(1).collect();
+    assert_eq!(rows, vec!["a.txt,10", "b.txt,20", ""]);
+}
+
 /// id ディスパッチからジョブが実際に走り、重複が集まる。
 #[test]
 fn find_duplicates_runs_the_scan_and_collects_groups() {

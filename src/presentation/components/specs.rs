@@ -462,6 +462,13 @@ pub trait ListViewOperation {
             None,
         )
     }
+    /// 一覧エクスポート（#1366）の対象。チェック集合（`..` を除く）が空でなければそれ、
+    /// 空なら表示中の全行（`..` を除く）。2 つ目はチェックから取ったか。既定は空。
+    ///
+    /// チェックを見る理由は [`file_type_summaries`](Self::file_type_summaries) と同じ。
+    fn export_targets(&self) -> (Vec<crate::domain::FileItem>, bool) {
+        (Vec::new(), false)
+    }
     /// 支援技術向けの名前（#802）を現在のロケールで載せ直す（#1667）。既定 no-op。
     ///
     /// 名前は `SetWindowTextW` で**一度置いてくる**ため、言語を変えても書き戻らない。

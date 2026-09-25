@@ -200,6 +200,26 @@ pub trait DialogService: Send + Sync {
         h_font: windows::Win32::Graphics::Gdi::HFONT,
     ) -> Option<String>;
 
+    /// 一覧エクスポート（#1366）の設定を尋ねる。`None` は中断（キャンセル・閉じる）。
+    ///
+    /// `request` は押した時点で確定した対象の素性（件数・フォルダーの有無・再帰の可否）で、
+    /// `initial` を初期状態にする。
+    fn show_export_list_dialog(
+        &self,
+        parent: HWND,
+        request: &crate::presentation::dialogs::export_list_dialog::ExportDialogRequest,
+        initial: &crate::application::list_export::ExportOptions,
+        h_font: windows::Win32::Graphics::Gdi::HFONT,
+    ) -> Option<crate::application::list_export::ExportOptions>;
+
+    /// 一覧エクスポート（#1366）の書き出し先を選ばせる（`IFileSaveDialog`）。`None` は中断。
+    /// 既存ファイルの上書き確認はこの中で済む。
+    fn choose_export_list_path(
+        &self,
+        parent: HWND,
+        format: crate::application::list_export::ExportFormat,
+    ) -> Option<std::path::PathBuf>;
+
     /// 分割ダイアログを表示する（#868）。パートの基底名の入力欄に加えて分割サイズの
     /// **編集可能な**コンボを持つ。
     ///
@@ -563,6 +583,25 @@ impl DialogService for WindowsDialogService {
     ) -> Option<String> {
         crate::presentation::dialogs::exclude_pattern_dialog::ExcludePatternDialog::new(parent)
             .show(is_move, initial, history, h_font)
+    }
+
+    fn show_export_list_dialog(
+        &self,
+        parent: HWND,
+        request: &crate::presentation::dialogs::export_list_dialog::ExportDialogRequest,
+        initial: &crate::application::list_export::ExportOptions,
+        h_font: windows::Win32::Graphics::Gdi::HFONT,
+    ) -> Option<crate::application::list_export::ExportOptions> {
+        crate::presentation::dialogs::export_list_dialog::ExportListDialog::new(parent)
+            .show(request, initial, h_font)
+    }
+
+    fn choose_export_list_path(
+        &self,
+        parent: HWND,
+        format: crate::application::list_export::ExportFormat,
+    ) -> Option<std::path::PathBuf> {
+        crate::presentation::dialogs::export_list_dialog::choose_export_path(parent, format)
     }
 
     fn show_split_dialog(
