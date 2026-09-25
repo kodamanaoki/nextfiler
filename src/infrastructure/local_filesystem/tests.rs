@@ -2766,6 +2766,85 @@ fn test_get_long_path_name_keeps_lone_surrogate() {
     }
 }
 
+// 8.3 に収まらない名前も実表記へ直ること（#2264）。`GetLongPathNameW` は短い名前として一致した
+// 構成要素しか直さないので、長い名前を大小違いで渡すと入力どおりの表記が返っていた。
+// 現在パスがその表記で確定し、`folder_views` のフォルダー別設定が引けなかった。
+#[test]
+fn real_case_path_fixes_long_names_typed_in_other_case() {
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let root = query::real_case_path(temp_dir.path());
+    std::fs::create_dir_all(root.join("NfLongParent").join("ChildFolderName"))
+        .expect("Failed to create dirs");
+
+    let typed = root.join("nflongparent").join("CHILDFOLDERNAME");
+    assert_eq!(
+        query::real_case_path(&typed),
+        root.join("NfLongParent").join("ChildFolderName")
+    );
+    // ドライブのルートは構成要素を引かず、ドライブレターだけ揃える。
+    assert_eq!(
+        query::real_case_path(Path::new(r"c:\")),
+        PathBuf::from(r"C:\")
+    );
+}
+
+// ジャンクションを経由するパスはリンクの位置のまま実表記へ直ること（#2264）。リンク先へ
+// 解決すると、利用者が入ったフォルダーとは別の場所が現在パスになる。
+#[test]
+fn real_case_path_keeps_the_junction_position() {
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let root = query::real_case_path(temp_dir.path());
+    let target = root.join("NfTargetDir");
+    std::fs::create_dir_all(target.join("ChildFolderName")).expect("Failed to create dirs");
+    let link = root.join("NfJunctionName");
+    crate::tests::links::make_junction(&link, &target);
+
+    let typed = root.join("nfjunctionname").join("childfoldername");
+    assert_eq!(
+        query::real_case_path(&typed),
+        link.join("ChildFolderName"),
+        "リンクの名前のまま実表記へ直ること（リンク先へ飛ばない）"
+    );
+}
+
+// ワイルドカードを含む入力を、パターンに当たった実在の別フォルダーへすり替えないこと。
+// 構成要素は `FindFirstFileW` へパターンとして渡るので、存在確認（`GetLongPathNameW`）より
+// 先に引く形へ変えるとここが落ちる。
+#[test]
+fn real_case_path_does_not_expand_wildcards() {
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let root = query::real_case_path(temp_dir.path());
+    std::fs::create_dir(root.join("Alpha123456")).expect("Failed to create dir");
+
+    for pattern in ["alph*", "alpha12345?", "alph<"] {
+        let typed = root.join(pattern);
+        assert_eq!(query::real_case_path(&typed), typed, "{pattern}");
+    }
+}
+
+// 存在しないパスは入力のまま返ること（`GetLongPathNameW` の失敗時と同じ契約）。
+#[test]
+fn real_case_path_returns_missing_paths_unchanged() {
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let typed = temp_dir.path().join("no_such_dir_2264").join("child");
+    assert_eq!(query::real_case_path(&typed), typed);
+}
+
+// 未対サロゲートを含む名前も落とさずに実表記へ直ること（#1563 の契約）。
+#[test]
+fn real_case_path_keeps_lone_surrogate() {
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let root = query::real_case_path(temp_dir.path());
+    create_lone_surrogate_file(&root, "MixedCaseName.txt");
+
+    let got = query::real_case_path(&root.join(lone_surrogate_name("mixedcasename.TXT")));
+    assert_eq!(
+        got.file_name().map(wide_of),
+        Some(wide_of(&lone_surrogate_name("MixedCaseName.txt"))),
+        "{got:?}"
+    );
+}
+
 // コピー（`IFileOperation`）が同じ名前で通り、Undo 用の実宛先まで捕捉できること。
 #[test]
 fn test_copy_lone_surrogate_item() {

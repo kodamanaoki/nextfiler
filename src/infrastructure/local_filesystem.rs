@@ -141,7 +141,7 @@ impl FileSystem for LocalFileSystem {
     }
 
     fn canonicalize_path(&self, path: &Path) -> PathBuf {
-        query::get_long_path_name(path)
+        query::real_case_path(path)
     }
 
     fn get_display_name(&self, path: &Path) -> Option<String> {

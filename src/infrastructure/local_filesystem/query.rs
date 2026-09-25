@@ -18,10 +18,13 @@ use windows::Win32::Storage::FileSystem::{
 };
 use windows::core::PCWSTR;
 
-/// Win32 の GetLongPathNameW を使ってファイルシステム上の実際のパス表記に正規化する。
-/// GetLongPathNameW はフォルダー名のケーシングを実際のファイルシステム情報で正規化するが、
-/// ドライブレターのケーシングは変更しない仕様のため、別途大文字化する。
+/// Win32 の GetLongPathNameW で 8.3 短縮名を長い名前へ展開する。ドライブレターは大文字へ揃える。
 /// パスが存在しない場合など失敗時は入力をそのまま返す。
+///
+/// **大文字小文字の実表記化ではない**（#2264）。`GetLongPathNameW` が実表記へ置き換えるのは
+/// **短い名前として一致した構成要素だけ**で、長い名前として一致した構成要素は入力の表記のまま
+/// 返す（実測: `c:\tmp\nfcase2260` → `c:\tmp\nfcase2260`、`C:\TMP\NFCASE2260` →
+/// `C:\tmp\NFCASE2260`）。実表記が要るなら [`real_case_path`] を使う。
 ///
 /// **戻り値から `\\?\` を剥がす**（#1327）。verbatim を渡すと `GetLongPathNameW` は verbatim の
 /// まま返してくる（実測: 300 文字のディレクトリで戻り値 304 文字）。この関数の戻り値は
@@ -49,6 +52,81 @@ pub fn get_long_path_name(path: &Path) -> PathBuf {
     // "X:\" 形式のパス先頭を大文字に正規化する。
     uppercase_drive_letter(&mut result);
     PathBuf::from(OsString::from_wide(&result))
+}
+
+/// パスをファイルシステム上の実際の表記（大文字小文字・8.3 短縮名の展開）へ直す（#2264）。
+///
+/// [`get_long_path_name`] で 8.3 を展開したうえで、名前の構成要素を 1 つずつ `FindFirstFileW` で
+/// 引き、ディレクトリエントリに記録された名前（`cFileName`）へ差し替える。
+///
+/// - **リンクの位置を保つ**。`FindFirstFileW` はリンクそのもののエントリを返すので、ジャンクション
+///   やシンボリックリンクを経由するパスはリンクの名前のまま残る。`GetFinalPathNameByHandleW` を
+///   使わないのはこのため（あちらは途中のリンクまで解決し、リンク先のパスを返す）。
+/// - 構成要素を `FindFirstFileW` へ**パターンとして**渡すことになるが、ワイルドカード
+///   （`*` `?` `<` `>` `"`）を含む入力はここまで来ない。先の `GetLongPathNameW` が成功した時点で
+///   全構成要素が実在する名前だと確定しており、それらの文字はファイル名に現れない（失敗すれば
+///   入力をそのまま返す）。そのうえで、差し替えるのは返った名前が元の名前と**大文字小文字を
+///   除いて一致したときだけ**にしてあり、別の項目の名前へすり替えることはない。
+/// - 引けなかった構成要素（権限不足など）は元の表記のまま残して先へ進む。UNC のサーバー名・共有名と
+///   ドライブのルートには触らない。
+///
+/// 構成要素ごとに問い合わせるので、**UI スレッドで呼ばない**（SMB では 1 構成要素ごとに往復する）。
+pub fn real_case_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+
+    let long = get_long_path_name(path);
+    let mut components = long.components().peekable();
+    let mut rebuilt = PathBuf::new();
+    // 先頭の Prefix / RootDir はそのまま積む（ドライブのルートや `\\server\share` は引けない）。
+    while let Some(c) =
+        components.next_if(|c| matches!(c, Component::Prefix(_) | Component::RootDir))
+    {
+        rebuilt.push(c.as_os_str());
+    }
+    let names: Vec<&std::ffi::OsStr> = match components
+        .map(|c| match c {
+            Component::Normal(name) => Some(name),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()
+    {
+        Some(names) => names,
+        // `.` / `..` が残っているパスは組み直さない（何を指すかをここで決めない）。
+        None => return long,
+    };
+    for name in names {
+        use std::os::windows::ffi::OsStrExt;
+        rebuilt.push(name);
+        let original: Vec<u16> = name.encode_wide().collect();
+        if let Some(actual) = find_entry_name(&rebuilt)
+            && actual != original
+            && crate::infrastructure::path_identity::same_wide(&actual, &original)
+        {
+            rebuilt.set_file_name(OsString::from_wide(&actual));
+        }
+    }
+    rebuilt
+}
+
+/// `path` の末尾の項目がディレクトリエントリに記録されている名前（UTF-16 のまま）。
+fn find_entry_name(path: &Path) -> Option<Vec<u16>> {
+    // `get_item` と同じく、異常名は名前そのものを指す形で引く（#1706 / #1719）。
+    let path_wide = win32_path::existing_item_wide(path);
+    let mut find_data = WIN32_FIND_DATAW::default();
+    // SAFETY: `path_wide` は null 終端済みの UTF-16 列で、`find_data` は有効な書き込み先。
+    unsafe {
+        let handle = FindFirstFileW(PCWSTR(path_wide.as_ptr()), &mut find_data).ok()?;
+        if handle == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        let _ = FindClose(handle);
+    }
+    let len = find_data
+        .cFileName
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(find_data.cFileName.len());
+    Some(find_data.cFileName[..len].to_vec())
 }
 
 /// `X:\…` 形式のドライブレターを大文字へ揃える（UTF-16 のまま先頭 1 要素だけ触る）。
