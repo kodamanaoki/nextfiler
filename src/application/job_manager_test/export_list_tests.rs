@@ -33,17 +33,19 @@ fn dir_item(rel: &str, attributes: u32) -> FileItem {
     FileItem::new(name, p, FileType::Directory, 0, None, attributes)
 }
 
-fn target_for(fs: &Arc<MockFileSystem>, item: FileItem, display_path: &str) -> ExportTarget {
+fn target_for(fs: &Arc<MockFileSystem>, item: FileItem) -> ExportTarget {
     let source = if item.is_dir() {
         Some((fs.clone() as Arc<dyn FileSystem>, item.path.clone()))
     } else {
         None
     };
-    ExportTarget {
-        item,
-        item_display_path: display_path.to_string(),
-        source,
-    }
+    ExportTarget { item, source }
+}
+
+/// 「パス」列の作り方。印（`@`）を付けて、**項目の `path` からこの関数で作った**ことが
+/// 出力で見分けられるようにする（親の表示パスへ名前を継ぐ実装ではこの形にならない）。
+fn marked_display_path() -> crate::application::list_export::DisplayPathFn {
+    Arc::new(|item: &FileItem| format!("@{}", item.path.to_string_lossy()))
 }
 
 /// ジョブを単体で（ワーカースレッドを介さず）実行する。
@@ -78,14 +80,15 @@ fn export_job(
             columns: vec![ExportColumn::Name, ExportColumn::Path],
             ..ExportOptions::default()
         },
+        display_path: marked_display_path(),
         dest,
         outcome: outcome.clone(),
     }
 }
 
-/// 再帰オンでは子孫が親の行の直後に、`join_display_path` で継いだパスで出る。
+/// 再帰オンでは子孫が親の行の直後に並び、パス列は各項目から作られる。
 #[test]
-fn recursive_children_are_interleaved_after_their_parent_with_joined_paths() {
+fn recursive_children_are_interleaved_after_their_parent() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
     fs.set_directory_listing(
         PathBuf::from(ROOT),
@@ -94,8 +97,8 @@ fn recursive_children_are_interleaved_after_their_parent_with_joined_paths() {
     fs.set_directory_listing(path("sub"), vec![file_item(r"sub\deep.txt", 2, 0)]);
 
     let targets = vec![
-        target_for(&fs, file_item("top.txt", 1, 0), "top.txt"),
-        target_for(&fs, dir_item("sub", 0), "sub"),
+        target_for(&fs, file_item("top.txt", 1, 0)),
+        target_for(&fs, dir_item("sub", 0)),
     ];
 
     let dir = tempfile::tempdir().expect("temp dir");
@@ -118,13 +121,54 @@ fn recursive_children_are_interleaved_after_their_parent_with_joined_paths() {
                 ExportColumn::Path.header_label()
             )
             .as_str(),
-            "top.txt,top.txt",
-            "sub,sub",
-            "deep.txt,sub\\deep.txt",
+            r"top.txt,@C:\work\top.txt",
+            r"sub,@C:\work\sub",
+            r"deep.txt,@C:\work\sub\deep.txt",
         ],
-        "子は親（sub）の直後に、sub からの結合パスで並ぶべき: {lines:?}"
+        "子は親（sub）の直後に並ぶべき: {lines:?}"
     );
     assert_eq!(outcome.lock().unwrap().rows, 3);
+}
+
+/// **配下の行のパスは、親の表示パスへ名前を継がず、FS が返した子の項目から作る。**
+///
+/// Google Drive / Box の子は `gdrive://{id}` のような ID で返り、表示パスは ID の URL に
+/// なる。親の表示パス（`…open?id=PARENT`）へ `/report.pdf` を継ぐと、どこも指さない
+/// 文字列になる（PR レビュー指摘）。
+#[test]
+fn child_path_comes_from_the_child_item_not_the_parent_display_path() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let parent = FileItem::new(
+        "folder".to_string(),
+        PathBuf::from("gdrive://PARENT"),
+        FileType::Directory,
+        0,
+        None,
+        0,
+    );
+    let child = FileItem::new(
+        "report.pdf".to_string(),
+        PathBuf::from("gdrive://CHILD"),
+        FileType::File,
+        1,
+        None,
+        0,
+    );
+    fs.set_directory_listing(PathBuf::from("gdrive://PARENT"), vec![child]);
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let dest = dir.path().join("out.csv");
+    let outcome = Arc::new(Mutex::new(ExportOutcome::default()));
+    let job = export_job(vec![target_for(&fs, parent)], dest.clone(), &outcome, true);
+    assert!(run(&job, &AtomicBool::new(false)).is_ok());
+
+    let text = std::fs::read_to_string(&dest).unwrap();
+    let rows: Vec<&str> = text.lines().skip(1).collect();
+    assert_eq!(
+        rows,
+        vec!["folder,@gdrive://PARENT", "report.pdf,@gdrive://CHILD"],
+        "子のパスは子の項目から作るべき"
+    );
 }
 
 /// 再帰オフでは配下は出ない（トップレベルの行だけ）。
@@ -132,7 +176,7 @@ fn recursive_children_are_interleaved_after_their_parent_with_joined_paths() {
 fn non_recursive_does_not_descend() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
     fs.set_directory_listing(PathBuf::from(ROOT), vec![file_item("top.txt", 1, 0)]);
-    let targets = vec![target_for(&fs, dir_item("sub", 0), "sub")];
+    let targets = vec![target_for(&fs, dir_item("sub", 0))];
 
     let dir = tempfile::tempdir().expect("temp dir");
     let dest = dir.path().join("out.csv");
@@ -156,7 +200,7 @@ fn reparse_point_directories_are_not_descended_into() {
     // 列挙を設定しない＝もし降りようとしたら列挙失敗で unreadable が増えてしまう。設定しない
     // ことで「呼ばれていない」ことを間接的に確かめる。
     let junction = dir_item("junction", REPARSE);
-    let targets = vec![target_for(&fs, junction, "junction")];
+    let targets = vec![target_for(&fs, junction)];
 
     let dir = tempfile::tempdir().expect("temp dir");
     let dest = dir.path().join("out.csv");
@@ -186,8 +230,8 @@ fn unreadable_branch_is_counted_but_export_still_completes() {
     // "locked" は listing を設定しない＝列挙が失敗する。
 
     let targets = vec![
-        target_for(&fs, file_item("top.txt", 1, 0), "top.txt"),
-        target_for(&fs, dir_item("locked", 0), "locked"),
+        target_for(&fs, file_item("top.txt", 1, 0)),
+        target_for(&fs, dir_item("locked", 0)),
     ];
 
     let dir = tempfile::tempdir().expect("temp dir");
@@ -209,7 +253,7 @@ fn unreadable_branch_is_counted_but_export_still_completes() {
 #[test]
 fn cancelled_token_aborts_without_writing_the_destination() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
-    let targets = vec![target_for(&fs, file_item("top.txt", 1, 0), "top.txt")];
+    let targets = vec![target_for(&fs, file_item("top.txt", 1, 0))];
 
     let dir = tempfile::tempdir().expect("temp dir");
     let dest = dir.path().join("out.csv");
@@ -229,7 +273,7 @@ fn cancelled_token_aborts_without_writing_the_destination() {
 fn output_file_matches_render_result() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
     let item = file_item("top.txt", 1, 0);
-    let targets = vec![target_for(&fs, item.clone(), "top.txt")];
+    let targets = vec![target_for(&fs, item.clone())];
 
     let dir = tempfile::tempdir().expect("temp dir");
     let dest = dir.path().join("out.csv");
@@ -238,7 +282,7 @@ fn output_file_matches_render_result() {
     assert!(run(&job, &AtomicBool::new(false)).is_ok());
 
     let expected = render(
-        &[ExportRow::from_item(&item, "top.txt".to_string())],
+        &[ExportRow::from_item(&item, (job.display_path)(&item))],
         &job.options,
     );
     let actual = std::fs::read(&dest).unwrap();

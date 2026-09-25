@@ -16,10 +16,12 @@
 use super::{FileOperationController, OpLabel, WindowState, popup_host};
 use crate::application::job_manager::{ExportOutcome, ExportTarget, JobId};
 use crate::application::list_export::ExportOptions;
+use crate::domain::FileSystem;
 use crate::domain::error::AppError;
+use crate::domain::file_system::FileItem;
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::components::toast_notification::ToastOptions;
-use crate::presentation::dialogs::export_list_dialog::ExportDialogRequest;
+use crate::presentation::dialogs::export_list_dialog::{ExportDialogRequest, Recursion};
 use crate::presentation::windows::main_window::app_message::{
     AppMessage, ModalDialogKind, post_app_message,
 };
@@ -30,8 +32,8 @@ use windows::Win32::Foundation::HWND;
 
 /// 押した時点で確定した対象（[`ModalDialogKind::ExportList`] が運ぶ）。
 pub struct ExportRequest {
-    /// 書き出す行（表示順）。フォルダーの `source` は再帰で降りる手段で、引けないときは
-    /// 全行 `None`（その場合 `dialog.recursion_available` が `false`）。
+    /// 書き出す行（表示順）。フォルダーの `source` は再帰で降りる手段で、降りられないときは
+    /// 全行 `None`（その場合 `dialog.recursion` がその理由）。
     pub targets: Vec<ExportTarget>,
     /// ダイアログに出す対象の素性。
     pub dialog: ExportDialogRequest,
@@ -68,13 +70,8 @@ impl ListExportController {
     /// 投函する材料を組む。書き出すものが無ければ `None`。
     ///
     /// 配送先は `DialogService` 越しにしか開かないので足場から回せるが、対象の決め方（チェック
-    /// か全行か・`..` を落とす・再帰の手段）はここで閉じているので、入口のテストはここを叩く。
-    ///
-    /// 再帰で降りる手段（FS とその FS 上のパス）はフォルダーにだけ付ける。通常の一覧と検索結果は
-    /// ペインの現在 FS（検索結果は基底 FS が 1 つ——`selection_transfer_sources` と同じ扱い）、
-    /// 横断集約一覧（`pinned://` / `tag://`）は項目ごとに `Navigator::resolve_fs` で引く。
-    /// **1 件でも引けなければ再帰そのものを無効にする**——引けた分だけ降りると、利用者が選んだ
-    /// うちの一部のフォルダーだけが黙って中身抜きになる。
+    /// か全行か・`..` を落とす）はここで閉じているので、入口のテストはここを叩く。降りる手段の
+    /// 決め方は [`build_targets`] が持つ。
     pub(crate) fn export_modal(
         state: &mut WindowState,
         pane_index: usize,
@@ -84,53 +81,15 @@ impl ListExportController {
         if items.is_empty() {
             return None;
         }
-        let current = pane.get_current_path().clone();
-        let cross_fs = crate::application::navigator::is_cross_fs_listing(&current);
-        let pane_fs = pane.get_current_fs();
-
-        let mut recursion_available = true;
-        let mut targets = Vec::with_capacity(items.len());
-        for item in items {
-            let vpath = VirtualPath::from_string(&item.path.to_string_lossy());
-            let display_path = crate::presentation::itemviews::clipboard::path_text::path_text(
-                &vpath,
-                item.is_dir(),
-                item.subkind,
-            );
-            let source = if !item.is_dir() {
-                None
-            } else if cross_fs {
-                match pane.active_tab_mut().navigator.resolve_fs(&vpath) {
-                    Ok(fs) => Some((fs, vpath.fs_boundary_path())),
-                    Err(e) => {
-                        log::warn!(
-                            "一覧エクスポート: 横断集約一覧の項目 {} の FS を解決できない: {e}",
-                            item.name
-                        );
-                        recursion_available = false;
-                        None
-                    }
-                }
-            } else {
-                Some((pane_fs.clone(), item.path.clone()))
-            };
-            targets.push(ExportTarget {
-                item,
-                item_display_path: display_path,
-                source,
-            });
-        }
-        if !recursion_available {
-            for target in &mut targets {
-                target.source = None;
-            }
-        }
+        let mode = DescentMode::of(pane.get_current_path(), pane.get_current_fs());
+        let navigator = &mut pane.active_tab_mut().navigator;
+        let (targets, recursion) = build_targets(items, mode, |vpath| navigator.resolve_fs(vpath));
         let has_dirs = targets.iter().any(|t| t.item.is_dir());
         let dialog = ExportDialogRequest {
             item_count: targets.len(),
             from_checked,
             has_dirs,
-            recursion_available,
+            recursion,
         };
         Some(ModalDialogKind::ExportList {
             request: Box::new(ExportRequest { targets, dialog }),
@@ -194,7 +153,13 @@ impl ListExportController {
         let dest_for_job = dest.clone();
         // Undo 文脈は登録しない（既存の実体は変えず、書き出したファイルは利用者が選んだ成果物）。
         let job_id = FileOperationController::with_job_manager_history(state, None, |jm| {
-            Some(jm.request_export_list(request.targets, options, dest_for_job, outcome_for_job))
+            Some(jm.request_export_list(
+                request.targets,
+                options,
+                Arc::new(display_path),
+                dest_for_job,
+                outcome_for_job,
+            ))
         });
         if let Some(id) = job_id {
             state
@@ -215,35 +180,238 @@ impl ListExportController {
         pending: PendingExportList,
         result: &Result<(), AppError>,
     ) {
-        if result.is_err() {
-            return;
-        }
-        let outcome = pending
-            .outcome
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        let file = pending
-            .dest
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let toast = if outcome.unreadable > 0 {
-            ToastOptions::warning(crate::fl!(
-                "toast-export-list-partial",
-                count = outcome.rows,
-                file = file,
-                unreadable = outcome.unreadable
-            ))
-        } else {
-            ToastOptions::info(crate::fl!(
-                "toast-export-list-done",
-                count = outcome.rows,
-                file = file
-            ))
-        };
-        if let Some(manager) = &mut state.ui.toast_manager {
+        if let Some(toast) = completion_toast(&pending, result)
+            && let Some(manager) = &mut state.ui.toast_manager
+        {
             manager.show(toast);
         }
+    }
+}
+
+/// 完了の知らせ（[`ListExportController::on_complete`] の判断部分）。出さないなら `None`。
+pub(crate) fn completion_toast(
+    pending: &PendingExportList,
+    result: &Result<(), AppError>,
+) -> Option<ToastOptions> {
+    if result.is_err() {
+        return None;
+    }
+    let outcome = pending
+        .outcome
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let file = pending
+        .dest
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    Some(if outcome.unreadable > 0 {
+        ToastOptions::warning(crate::fl!(
+            "toast-export-list-partial",
+            count = outcome.rows,
+            file = file,
+            unreadable = outcome.unreadable
+        ))
+    } else {
+        ToastOptions::info(crate::fl!(
+            "toast-export-list-done",
+            count = outcome.rows,
+            file = file
+        ))
+    })
+}
+
+/// 「パス」列の文字列。クリップボードへのパスのコピー（`path_text`）と同じ規則で、
+/// ローカルは実パス、アーカイブ内・クラウドは正規 URL / webUrl になる。
+///
+/// ジョブのスレッドから呼ばれる（配下の行もこれで作る）。`path_text` は `VirtualPath` を
+/// 文字列にするだけで UI の状態に触れない。
+pub(crate) fn display_path(item: &FileItem) -> String {
+    crate::presentation::itemviews::clipboard::path_text::path_text(
+        &VirtualPath::from_string(&item.path.to_string_lossy()),
+        item.is_dir(),
+        item.subkind,
+    )
+}
+
+/// フォルダーの配下へ降りる手段の決め方（一覧の種類で決まる）。
+pub(crate) enum DescentMode {
+    /// 通常の一覧。ペインの現在 FS で、項目のパスのまま降りる。
+    PaneFs(Arc<dyn FileSystem>),
+    /// 項目ごとに FS を引く一覧——横断集約一覧（`pinned://` / `tag://{id}`）とセクション
+    /// 見出しの一覧（`drives://` / `cloud://` / `wsl://` 等）。後者のペイン FS は自分の
+    /// ルート以外を列挙しない（#660 の無限再帰よけ）ので、ペイン FS では必ず失敗する。
+    PerItem,
+    /// 検索結果。降りない（[`Recursion::SearchResults`]）。
+    Search,
+}
+
+impl DescentMode {
+    pub(crate) fn of(current: &VirtualPath, pane_fs: Arc<dyn FileSystem>) -> Self {
+        if current.is_search() {
+            return Self::Search;
+        }
+        let section = matches!(current, VirtualPath::Physical(p)
+            if crate::application::navigator::is_section_root(&p.to_string_lossy()));
+        if section || crate::application::navigator::is_cross_fs_listing(current) {
+            Self::PerItem
+        } else {
+            Self::PaneFs(pane_fs)
+        }
+    }
+}
+
+/// 対象の行に、フォルダーなら配下へ降りる手段（FS とその FS 上のパス）を付ける。
+///
+/// **項目ごとに引く一覧で 1 件でも引けなければ、再帰そのものを無効にする**（全行の手段を
+/// 外す）——引けた分だけ降りると、利用者が選んだうちの一部のフォルダーだけが黙って中身抜きに
+/// なる。`resolve` は `Navigator::resolve_fs`（テストでは差し替える）。
+pub(crate) fn build_targets(
+    items: Vec<FileItem>,
+    mode: DescentMode,
+    mut resolve: impl FnMut(&VirtualPath) -> Result<Arc<dyn FileSystem>, AppError>,
+) -> (Vec<ExportTarget>, Recursion) {
+    let mut recursion = match mode {
+        DescentMode::Search => Recursion::SearchResults,
+        _ => Recursion::Available,
+    };
+    let mut targets = Vec::with_capacity(items.len());
+    for item in items {
+        let source = match &mode {
+            _ if !item.is_dir() => None,
+            DescentMode::Search => None,
+            DescentMode::PaneFs(fs) => Some((fs.clone(), item.path.clone())),
+            DescentMode::PerItem => {
+                let vpath = VirtualPath::from_string(&item.path.to_string_lossy());
+                match resolve(&vpath) {
+                    Ok(fs) => Some((fs, vpath.fs_boundary_path())),
+                    Err(e) => {
+                        log::warn!(
+                            "一覧エクスポート: 項目 {} の FS を解決できない: {e}",
+                            item.name
+                        );
+                        recursion = Recursion::Unresolvable;
+                        None
+                    }
+                }
+            }
+        };
+        targets.push(ExportTarget { item, source });
+    }
+    if recursion != Recursion::Available {
+        for target in &mut targets {
+            target.source = None;
+        }
+    }
+    (targets, recursion)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::file_system::FileType;
+    use crate::tests::mocks::MockFileSystem;
+
+    fn item(path: &str, file_type: FileType) -> FileItem {
+        let name = path.rsplit(['\\', '/']).next().unwrap_or(path).to_string();
+        FileItem::new(name, PathBuf::from(path), file_type, 1, None, 0)
+    }
+
+    fn mock_fs() -> Arc<dyn FileSystem> {
+        Arc::new(MockFileSystem::new(vec![]))
+    }
+
+    /// 項目ごとに引く一覧で 1 件でも引けなければ、引けた行の手段も外して再帰を無効にする。
+    #[test]
+    fn one_unresolvable_folder_disables_recursion_for_every_row() {
+        let (targets, recursion) = build_targets(
+            vec![
+                item(r"C:\ok", FileType::Directory),
+                item("gdrive://zzz:missing", FileType::Directory),
+            ],
+            DescentMode::PerItem,
+            |vpath| {
+                if vpath.to_canonical_url().starts_with("gdrive") {
+                    Err(AppError::PathNotFound("unresolvable".to_string()))
+                } else {
+                    Ok(mock_fs())
+                }
+            },
+        );
+        assert_eq!(recursion, Recursion::Unresolvable);
+        assert!(
+            targets.iter().all(|t| t.source.is_none()),
+            "引けた行だけ降りると一部のフォルダーが黙って中身抜きになる"
+        );
+    }
+
+    /// 項目ごとに引く一覧で全部引ければ、フォルダーにだけ手段が付く。ファイルは引かない。
+    #[test]
+    fn per_item_listing_resolves_only_folders() {
+        let mut asked = Vec::new();
+        let (targets, recursion) = build_targets(
+            vec![
+                item(r"C:\dir", FileType::Directory),
+                item(r"C:\a.txt", FileType::File),
+            ],
+            DescentMode::PerItem,
+            |vpath| {
+                asked.push(vpath.to_canonical_url());
+                Ok(mock_fs())
+            },
+        );
+        assert_eq!(recursion, Recursion::Available);
+        assert_eq!(asked.len(), 1, "ファイルの FS は引かない: {asked:?}");
+        assert!(targets[0].source.is_some());
+        assert!(targets[1].source.is_none());
+    }
+
+    /// 検索結果では降りない（ヒットした配下の行と重複するため）。
+    #[test]
+    fn search_results_never_descend() {
+        let (targets, recursion) = build_targets(
+            vec![item(r"C:\dir", FileType::Directory)],
+            DescentMode::Search,
+            |_| panic!("検索結果で FS を引いてはならない"),
+        );
+        assert_eq!(recursion, Recursion::SearchResults);
+        assert!(targets[0].source.is_none());
+    }
+
+    /// セクション見出しの一覧（`drives://`）は項目ごとに引く側へ入る。ペイン FS
+    /// （`SectionRootFileSystem`）は自分のルート以外を列挙しないので、そのまま降りると
+    /// 全行が「読めなかった」になる。
+    #[test]
+    fn section_listing_resolves_per_item() {
+        let drives = VirtualPath::from_string("drives://");
+        assert!(matches!(
+            DescentMode::of(&drives, mock_fs()),
+            DescentMode::PerItem
+        ));
+        let local = VirtualPath::from_string(r"C:\work");
+        assert!(matches!(
+            DescentMode::of(&local, mock_fs()),
+            DescentMode::PaneFs(_)
+        ));
+    }
+
+    /// 完了の知らせ: 成功は info、読めない枝があれば warning、失敗・キャンセルは出さない。
+    #[test]
+    fn completion_toast_reflects_the_outcome() {
+        use crate::presentation::components::toast_notification::ToastKind;
+
+        let pending = |rows, unreadable| PendingExportList {
+            outcome: Arc::new(Mutex::new(ExportOutcome { rows, unreadable })),
+            dest: PathBuf::from(r"C:\out\list.csv"),
+        };
+        let ok = completion_toast(&pending(3, 0), &Ok(())).expect("成功は知らせる");
+        assert!(matches!(ok.kind, ToastKind::Info));
+        let partial = completion_toast(&pending(3, 2), &Ok(())).expect("部分成功も知らせる");
+        assert!(
+            matches!(partial.kind, ToastKind::Warning),
+            "読めなかったフォルダーがあるのに成功と言ってはならない"
+        );
+        assert!(completion_toast(&pending(3, 0), &Err(AppError::OperationCancelled)).is_none());
     }
 }

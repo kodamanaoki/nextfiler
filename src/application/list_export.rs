@@ -100,7 +100,7 @@ impl Default for ExportOptions {
 #[derive(Clone, Debug)]
 pub struct ExportRow {
     pub name: String,
-    /// 表示用のパス（[`join_display_path`] で親の表示パスと名前から組む）。
+    /// 表示用のパス（[`DisplayPathFn`] が項目から組む）。
     pub path: String,
     /// 拡張子（先頭のドットを含まない）。フォルダーは空文字。
     pub extension: String,
@@ -132,21 +132,13 @@ impl ExportRow {
     }
 }
 
-/// 子の表示用パスを、親の表示用パスと名前から組む。
+/// 項目 1 つを「パス」列の文字列にする関数。presentation 側（クリップボードへのパスのコピーと
+/// 同じ規則）が組んでジョブへ渡す。
 ///
-/// `parent` が `://` を含む（クラウド／接続型 URL）なら `/`、それ以外（ローカルパス）なら
-/// `\` で継ぐ。`parent` が既にその区切りで終わっていれば二重にしない。
-pub fn join_display_path(parent: &str, name: &str) -> String {
-    if parent.is_empty() {
-        return name.to_string();
-    }
-    let separator = if parent.contains("://") { '/' } else { '\\' };
-    if parent.ends_with(separator) {
-        format!("{parent}{name}")
-    } else {
-        format!("{parent}{separator}{name}")
-    }
-}
+/// **子の行も親の表示パスへ名前を継がず、この関数で項目そのものから作る。** 表示パスは FS で
+/// 形が違い（Google Drive / Box は `…open?id={id}` のような ID の URL、OneDrive は
+/// エンコード済みの webUrl）、名前を継ぐとどこも指さない文字列になる（PR レビュー指摘）。
+pub type DisplayPathFn = std::sync::Arc<dyn Fn(&FileItem) -> String + Send + Sync>;
 
 /// `FILE_ATTRIBUTE_READONLY` / `HIDDEN` / `SYSTEM` / `ARCHIVE` の順に立っているものを
 /// `R`/`H`/`S`/`A` で連結する。domain 層と同じく、`windows` クレートへ依存させないため
@@ -432,26 +424,6 @@ mod tests {
             "RHSA"
         );
         assert_eq!(attribute_letters(HIDDEN | ARCHIVE), "HA");
-    }
-
-    /// 子の表示パスは URL なら `/`、それ以外は `\` で継ぎ、二重にしない。
-    #[test]
-    fn join_display_path_uses_url_separator_and_avoids_double() {
-        assert_eq!(join_display_path(r"C:\work", "a.txt"), r"C:\work\a.txt");
-        assert_eq!(
-            join_display_path(r"C:\work\", "a.txt"),
-            r"C:\work\a.txt",
-            "末尾が区切りなら二重にしない"
-        );
-        assert_eq!(
-            join_display_path("gdrive://root", "a.txt"),
-            "gdrive://root/a.txt"
-        );
-        assert_eq!(
-            join_display_path("gdrive://root/", "a.txt"),
-            "gdrive://root/a.txt",
-            "末尾が区切りなら二重にしない"
-        );
     }
 
     /// 時刻の書式化そのもの（ローカル時刻・秒単位）。

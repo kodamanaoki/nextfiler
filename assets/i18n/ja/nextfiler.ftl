@@ -2012,6 +2012,7 @@ export-list-bom = UTF-8 の BOM を付ける（Excel で開く場合）
 export-list-columns-label = 出力する列:
 export-list-recursive = サブフォルダーの中身も含める
 export-list-recursive-unavailable = この一覧ではフォルダーの中を辿れない項目があります
+export-list-recursive-search = 検索結果ではサブフォルダーの中身を含められません（ヒットした項目と重複するため）
 export-list-save-title = ファイル一覧の保存先
 export-list-filter-csv = CSV ファイル
 export-list-filter-tsv = TSV ファイル

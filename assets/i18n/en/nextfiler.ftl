@@ -2019,6 +2019,7 @@ export-list-bom = Add a UTF-8 BOM (for opening in Excel)
 export-list-columns-label = Columns:
 export-list-recursive = Include the contents of subfolders
 export-list-recursive-unavailable = Some items in this list cannot be descended into
+export-list-recursive-search = Search results cannot include subfolder contents (they would duplicate the matches)
 export-list-save-title = Save File List As
 export-list-filter-csv = CSV files
 export-list-filter-tsv = TSV files

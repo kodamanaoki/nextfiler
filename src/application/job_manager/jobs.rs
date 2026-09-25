@@ -4319,9 +4319,6 @@ impl FileJob for FilteredDeleteScanJob {
 pub struct ExportTarget {
     /// 出力する行の材料。
     pub item: FileItem,
-    /// 出力の「パス」列と、配下を再帰したときの子の表示パスの組み立てに使う表示用パス
-    /// （[`crate::application::list_export::join_display_path`] で継ぐ）。
-    pub item_display_path: String,
     /// 再帰で配下へ降りるための `(FS, その FS 上のパス)`。`None` なら降りない
     /// ——合成一覧などで出所 FS を引けない対象がこれにあたる。
     pub source: Option<(Arc<dyn FileSystem>, PathBuf)>,
@@ -4345,7 +4342,11 @@ pub struct ExportOutcome {
 pub struct ExportListJob {
     pub targets: Vec<ExportTarget>,
     pub options: crate::application::list_export::ExportOptions,
-    /// 出力先（ローカルパス）。保存ダイアログが決める。
+    /// 「パス」列の作り方。トップレベルの行も配下の行も**項目そのもの**からこれで作る
+    /// （[`DisplayPathFn`](crate::application::list_export::DisplayPathFn) の doc）。
+    pub display_path: crate::application::list_export::DisplayPathFn,
+    /// 出力先。保存ダイアログが `SIGDN_FILESYSPATH` で返す物理パスだけが来るので、
+    /// `VirtualPath` ではなく `PathBuf` で持ち、書き出しも `std::fs` で行う。
     pub dest: PathBuf,
     /// 結果。UI スレッドが完了時に読み出す。
     pub outcome: Arc<Mutex<ExportOutcome>>,
@@ -4366,7 +4367,7 @@ impl ExportListJob {
         }
         rows.push(crate::application::list_export::ExportRow::from_item(
             &target.item,
-            target.item_display_path.clone(),
+            (self.display_path)(&target.item),
         ));
         Self::report_collecting(ctx, rows.len());
 
@@ -4376,14 +4377,7 @@ impl ExportListJob {
         let Some((fs, path)) = &target.source else {
             return Ok(());
         };
-        self.walk_children(
-            fs.as_ref(),
-            path,
-            &target.item_display_path,
-            ctx,
-            rows,
-            unreadable,
-        )
+        self.walk_children(fs.as_ref(), path, ctx, rows, unreadable)
     }
 
     /// `dir` 配下を深さ優先で列挙し、名前の大文字小文字を無視した順で `rows` へ積む。
@@ -4399,7 +4393,6 @@ impl ExportListJob {
         &self,
         fs: &dyn FileSystem,
         dir: &Path,
-        parent_display_path: &str,
         ctx: &JobContext,
         rows: &mut Vec<crate::application::list_export::ExportRow>,
         unreadable: &mut usize,
@@ -4429,18 +4422,13 @@ impl ExportListJob {
             if ctx.cancellation_token.load(Ordering::Relaxed) {
                 return Err(AppError::OperationCancelled);
             }
-            let display_path =
-                crate::application::list_export::join_display_path(parent_display_path, &item.name);
-            let is_dir = item.is_dir();
-            let is_reparse = item.is_reparse_point();
-            let child_path = item.path.clone();
             rows.push(crate::application::list_export::ExportRow::from_item(
                 &item,
-                display_path.clone(),
+                (self.display_path)(&item),
             ));
             Self::report_collecting(ctx, rows.len());
-            if is_dir && !is_reparse {
-                self.walk_children(fs, &child_path, &display_path, ctx, rows, unreadable)?;
+            if item.is_dir() && !item.is_reparse_point() {
+                self.walk_children(fs, &item.path, ctx, rows, unreadable)?;
             }
         }
         Ok(())

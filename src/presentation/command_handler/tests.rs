@@ -2448,7 +2448,10 @@ fn export_list_gives_folders_a_descent_source_in_a_normal_listing() {
     );
 
     assert!(request.dialog.has_dirs);
-    assert!(request.dialog.recursion_available);
+    assert_eq!(
+        request.dialog.recursion,
+        crate::presentation::dialogs::export_list_dialog::Recursion::Available
+    );
     let dir = &request.targets[0];
     assert_eq!(
         dir.source.as_ref().map(|(_, p)| p.clone()),
@@ -2456,7 +2459,107 @@ fn export_list_gives_folders_a_descent_source_in_a_normal_listing() {
         "フォルダーには降りる手段が付くべき"
     );
     assert!(request.targets[1].source.is_none(), "ファイルには付けない");
-    assert_eq!(dir.item_display_path, r"C:\test_dir\sub");
+    assert_eq!(
+        crate::presentation::windows::window_state::list_export_controller::display_path(&dir.item),
+        r"C:\test_dir\sub",
+        "パス列はクリップボードへのパスのコピーと同じ実パス"
+    );
+}
+
+/// 配送先: オプションを閉じたら保存先の選択へ進まず、何も投入しない。
+#[test]
+fn export_list_cancelled_options_neither_asks_for_a_path_nor_submits() {
+    let mut setup = TestSetup::new();
+    let dialogs = setup.attach_dialog_service();
+    attach_checked_items(&mut setup, vec![verify_file("a.txt", 10)], &[]);
+    dialogs.export_list_results.lock().unwrap().push_back(None);
+
+    with_modal_pump(&mut setup.state, |s, w| {
+        FileOpsHandler::handle(w, s, menu::IDM_TOOLS_EXPORT_LIST as u32)
+    });
+
+    assert_eq!(
+        dialogs.export_list_calls.lock().unwrap().len(),
+        1,
+        "オプションダイアログは開くべき"
+    );
+    assert!(
+        dialogs.export_path_calls.lock().unwrap().is_empty(),
+        "閉じたのに保存先を尋ねてはならない"
+    );
+    assert!(setup.state.ui.pending_export_list.is_empty());
+}
+
+/// 配送先: 保存先の選択を閉じたら投入しない。保存先は選んだ形式で尋ねる。
+#[test]
+fn export_list_cancelled_save_dialog_submits_nothing() {
+    let mut setup = TestSetup::new();
+    let dialogs = setup.attach_dialog_service();
+    attach_checked_items(&mut setup, vec![verify_file("a.txt", 10)], &[]);
+    let tsv = crate::application::list_export::ExportOptions {
+        format: crate::application::list_export::ExportFormat::Tsv,
+        ..Default::default()
+    };
+    dialogs
+        .export_list_results
+        .lock()
+        .unwrap()
+        .push_back(Some(tsv));
+    dialogs.export_path_results.lock().unwrap().push_back(None);
+
+    with_modal_pump(&mut setup.state, |s, w| {
+        FileOpsHandler::handle(w, s, menu::IDM_TOOLS_EXPORT_LIST as u32)
+    });
+
+    assert_eq!(
+        *dialogs.export_path_calls.lock().unwrap(),
+        vec![crate::application::list_export::ExportFormat::Tsv],
+        "保存先は選んだ形式で尋ねるべき"
+    );
+    assert!(setup.state.ui.pending_export_list.is_empty());
+}
+
+/// 配送先: 両方を確定すると、押した時点の対象で書き出しが投入される。
+#[test]
+fn export_list_confirmed_dialogs_submit_the_job() {
+    let mut setup = TestSetup::new();
+    let dialogs = setup.attach_dialog_service();
+    attach_checked_items(
+        &mut setup,
+        vec![verify_file("a.txt", 10), verify_file("b.txt", 20)],
+        &[1],
+    );
+    let (notifier, _rx) = setup.attach_job_manager_capturing();
+    let dir = tempfile::tempdir().expect("temp dir");
+    let dest = dir.path().join("out.csv");
+    dialogs.export_list_results.lock().unwrap().push_back(Some(
+        crate::application::list_export::ExportOptions::default(),
+    ));
+    dialogs
+        .export_path_results
+        .lock()
+        .unwrap()
+        .push_back(Some(dest.clone()));
+
+    with_modal_pump(&mut setup.state, |s, w| {
+        FileOpsHandler::handle(w, s, menu::IDM_TOOLS_EXPORT_LIST as u32)
+    });
+
+    let calls = dialogs.export_list_calls.lock().unwrap().clone();
+    assert_eq!(calls.len(), 1);
+    assert!(calls[0].from_checked);
+    assert_eq!(calls[0].item_count, 1, "チェックした 1 件だけが対象");
+    assert_eq!(
+        setup.state.ui.pending_export_list.len(),
+        1,
+        "完了で引く受け皿が控えられるべき"
+    );
+    notifier.wait_for_completion(crate::application::job_manager::file_op::EXPORT_LIST);
+    let text = std::fs::read_to_string(&dest).expect("書き出されているはず");
+    assert!(
+        text.contains("b.txt") && !text.contains("a.txt"),
+        "{text:?}"
+    );
 }
 
 /// フォルダーが無い対象では `has_dirs` が倒れる（ダイアログは再帰を選べなくする）。

@@ -1764,12 +1764,14 @@ impl JobManager {
         &self,
         targets: Vec<ExportTarget>,
         options: crate::application::list_export::ExportOptions,
+        display_path: crate::application::list_export::DisplayPathFn,
         dest: PathBuf,
         outcome: Arc<std::sync::Mutex<ExportOutcome>>,
     ) -> JobId {
         self.submit(Box::new(ExportListJob {
             targets,
             options,
+            display_path,
             dest,
             outcome,
         }))

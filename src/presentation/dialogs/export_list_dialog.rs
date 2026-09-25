@@ -41,9 +41,20 @@ pub struct ExportDialogRequest {
     /// 対象にフォルダーが含まれるか。含まれなければ「サブフォルダーも含める」は意味が無いので
     /// 無効にする。
     pub has_dirs: bool,
-    /// フォルダーの配下へ降りる手段（FS）を全行ぶん引けたか。引けなければ「サブフォルダーも
-    /// 含める」を無効にし、理由を添える（横断集約一覧で解決できない行がある場合）。
-    pub recursion_available: bool,
+    /// 「サブフォルダーも含める」を選べるか。選べないなら理由。
+    pub recursion: Recursion,
+}
+
+/// 「サブフォルダーも含める」を選べるか（フォルダーがある前提で）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Recursion {
+    Available,
+    /// 降りる先の FS を 1 行でも解決できなかった（横断集約一覧・セクション見出しの一覧）。
+    /// 解決できた分だけ降りると、一部のフォルダーだけが黙って中身抜きになる。
+    Unresolvable,
+    /// 検索結果の一覧。行はもともと配下を再帰走査して当たったものの集まりで、フォルダーの
+    /// 配下にも当たった行が並んでいる——降りると同じ項目が 2 回出る（PR レビュー指摘）。
+    SearchResults,
 }
 
 const ID_TARGET: i32 = 101;
@@ -79,7 +90,9 @@ const COLUMN_W: i32 = CONTENT_W / 2;
 const COLUMN_ROWS: i32 = (ExportColumn::ALL.len() as i32 + 1) / 2;
 const RECURSIVE_Y: i32 = COLUMNS_Y + COLUMN_ROWS * ROW_STEP + 8;
 const RECURSIVE_NOTE_Y: i32 = RECURSIVE_Y + ROW_STEP;
-const BUTTON_AREA_TOP: i32 = RECURSIVE_NOTE_Y + ROW_STEP;
+/// 注記は ja で 2 行に折り返しうるので 2 行ぶん確保する（STATIC は既定で折り返す。#967）。
+const RECURSIVE_NOTE_H: i32 = ROW_H * 2;
+const BUTTON_AREA_TOP: i32 = RECURSIVE_NOTE_Y + RECURSIVE_NOTE_H + 4;
 const BUTTON_Y: i32 = BUTTON_AREA_TOP + BUTTON_AREA_TOP_MARGIN;
 const DIALOG_HEIGHT: i32 = BUTTON_Y + BUTTON_HEIGHT + 12;
 
@@ -135,7 +148,12 @@ fn placements() -> Vec<(i32, (i32, i32, i32, i32))> {
     places.push((ID_RECURSIVE, (MARGIN_X, RECURSIVE_Y, CONTENT_W, ROW_H)));
     places.push((
         ID_RECURSIVE_NOTE,
-        (MARGIN_X + 18, RECURSIVE_NOTE_Y, CONTENT_W - 18, ROW_H),
+        (
+            MARGIN_X + 18,
+            RECURSIVE_NOTE_Y,
+            CONTENT_W - 18,
+            RECURSIVE_NOTE_H,
+        ),
     ));
     places
 }
@@ -183,7 +201,16 @@ fn recursion_note(request: &ExportDialogRequest) -> Option<String> {
     if !request.has_dirs {
         return None;
     }
-    (!request.recursion_available).then(|| crate::fl!("export-list-recursive-unavailable"))
+    match request.recursion {
+        Recursion::Available => None,
+        Recursion::Unresolvable => Some(crate::fl!("export-list-recursive-unavailable")),
+        Recursion::SearchResults => Some(crate::fl!("export-list-recursive-search")),
+    }
+}
+
+/// 「サブフォルダーも含める」を選べるか。
+fn can_recurse(request: &ExportDialogRequest) -> bool {
+    request.has_dirs && request.recursion == Recursion::Available
 }
 
 struct DialogState {
@@ -356,7 +383,7 @@ impl DialogHandler for DialogState {
         for (index, column) in ExportColumn::ALL.iter().enumerate() {
             set_checked(window, column_id(index), initial.columns.contains(column));
         }
-        let can_recurse = self.request.has_dirs && self.request.recursion_available;
+        let can_recurse = can_recurse(&self.request);
         set_checked(window, ID_RECURSIVE, can_recurse && initial.recursive);
         set_enabled(window, ID_RECURSIVE, can_recurse);
         DialogState::update_ok(window);
@@ -369,7 +396,7 @@ impl DialogHandler for DialogState {
             ID_OK => {
                 let mut options = Self::read_options(window);
                 // 無効にしたチェックが残っていても降りない（初期値で立てない作りだが念のため）。
-                options.recursive &= self.request.has_dirs && self.request.recursion_available;
+                options.recursive &= can_recurse(&self.request);
                 if options.columns.is_empty() {
                     return LRESULT(0);
                 }
@@ -571,7 +598,9 @@ pub fn choose_export_path(parent: HWND, format: ExportFormat) -> Option<PathBuf>
     use crate::infrastructure::com_scope::ComScope;
     use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
     use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
-    use windows::Win32::UI::Shell::{FileSaveDialog, IFileSaveDialog, SIGDN_FILESYSPATH};
+    use windows::Win32::UI::Shell::{
+        FOS_FORCEFILESYSTEM, FileSaveDialog, IFileSaveDialog, SIGDN_FILESYSPATH,
+    };
     use windows::core::PCWSTR;
 
     let wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
@@ -596,6 +625,11 @@ pub fn choose_export_path(parent: HWND, format: ExportFormat) -> Option<PathBuf>
         (|| -> Option<PathBuf> {
             let dialog: IFileSaveDialog =
                 CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+            // 実パスの無い場所（ライブラリ・ネットワークの仮想フォルダー等）は選ばせない。
+            // 選べてしまうと `SIGDN_FILESYSPATH` が失敗し、黙ってキャンセル扱いになる。
+            if let Ok(options) = dialog.GetOptions() {
+                let _ = dialog.SetOptions(options | FOS_FORCEFILESYSTEM);
+            }
             let _ = dialog.SetTitle(PCWSTR(title.as_ptr()));
             let _ = dialog.SetFileTypes(&filters);
             // 拡張子を省いて入力されたときに補う。
@@ -615,22 +649,36 @@ pub fn choose_export_path(parent: HWND, format: ExportFormat) -> Option<PathBuf>
 mod tests {
     use super::*;
 
-    fn request(has_dirs: bool, recursion_available: bool) -> ExportDialogRequest {
+    fn request(has_dirs: bool, recursion: Recursion) -> ExportDialogRequest {
         ExportDialogRequest {
             item_count: 3,
             from_checked: false,
             has_dirs,
-            recursion_available,
+            recursion,
         }
     }
 
-    /// 注記は「フォルダーがあるのに降りられない」ときだけ出る。フォルダーが無いときに
-    /// 出すと、選べない理由を取り違える（降りる先が無いのであって手段が無いのではない）。
+    /// 注記は「フォルダーがあるのに降りられない」ときだけ出て、理由ごとに文言が違う。
+    /// フォルダーが無いときに出すと、選べない理由を取り違える（降りる先が無いのであって
+    /// 手段が無いのではない）。
     #[test]
     fn recursion_note_only_when_dirs_exist_but_cannot_descend() {
-        assert!(recursion_note(&request(true, false)).is_some());
-        assert!(recursion_note(&request(true, true)).is_none());
-        assert!(recursion_note(&request(false, false)).is_none());
+        let unresolvable = recursion_note(&request(true, Recursion::Unresolvable));
+        let search = recursion_note(&request(true, Recursion::SearchResults));
+        assert!(unresolvable.is_some());
+        assert!(search.is_some());
+        assert_ne!(unresolvable, search, "理由ごとに文言を分けるべき");
+        assert!(recursion_note(&request(true, Recursion::Available)).is_none());
+        assert!(recursion_note(&request(false, Recursion::Unresolvable)).is_none());
+    }
+
+    /// 再帰を選べるのはフォルダーがあり、かつ降りられるときだけ。
+    #[test]
+    fn recursion_is_selectable_only_when_available_with_folders() {
+        assert!(can_recurse(&request(true, Recursion::Available)));
+        assert!(!can_recurse(&request(false, Recursion::Available)));
+        assert!(!can_recurse(&request(true, Recursion::Unresolvable)));
+        assert!(!can_recurse(&request(true, Recursion::SearchResults)));
     }
 
     /// 列のチェックボックスは id が重ならず、他の部品の id とも衝突しない。
