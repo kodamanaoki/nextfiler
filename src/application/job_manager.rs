@@ -24,11 +24,12 @@ pub use jobs::{
     ApplyViewPropsJob, BatchRenameJob, ChangeAttributesJob, CompressJob, CopyJob, CreateDirJob,
     CreateFileJob, CreateFromTemplateJob, CreateLinksJob, CreateShortcutsJob, DeleteJob,
     DuplicateJob, DuplicateNameResolveJob, DuplicateNameResolveRequest, DuplicateScanJob,
-    ExtractJob, FileHashJob, FileJob, FilteredDeleteScan, FilteredDeleteScanJob, FolderSizeJob,
-    JobContext, JobLane, JoinFilesJob, ListDirectoryJob, MoveJob, PreviewJob, RenameJob,
-    RestoreAllItemsJob, RestoreItemsJob, RoleResolveJob, ShortcutResolveJob,
-    ShortcutResolveRequest, SortJob, SplitFileJob, SyncApplyJob, SyncScanJob, TreeExpansionJob,
-    TreeExpansionProducer, UnblockJob, UpdateTimestampsJob,
+    ExportListJob, ExportOutcome, ExportTarget, ExtractJob, FileHashJob, FileJob,
+    FilteredDeleteScan, FilteredDeleteScanJob, FolderSizeJob, JobContext, JobLane, JoinFilesJob,
+    ListDirectoryJob, MoveJob, PreviewJob, RenameJob, RestoreAllItemsJob, RestoreItemsJob,
+    RoleResolveJob, ShortcutResolveJob, ShortcutResolveRequest, SortJob, SplitFileJob,
+    SyncApplyJob, SyncScanJob, TreeExpansionJob, TreeExpansionProducer, UnblockJob,
+    UpdateTimestampsJob,
 };
 
 /// ウィンドウハンドルの application 境界表現。presentation 層の `HWND`（windows crate 型）を
@@ -199,6 +200,11 @@ pub mod file_op {
         /// 同じ理由で `GenericNoRefresh`。削除はこのジョブではなく、確認ダイアログで承認された
         /// 対象に対して別途 `DELETE_ITEMS` を投入する（そちらは当然再列挙する）。
         COLLECT_FILTERED_DELETE => GenericNoRefresh;
+        /// 一覧の CSV/TSV エクスポート（#1366。Concurrent レーン）。走査して新しい出力ファイルを
+        /// 1 つ作るだけで、**既存の実体は変えない**ので `FIND_DUPLICATES` と同じ理由で
+        /// `GenericNoRefresh`。結果（書き出した行数など）は汎用経路の受信側が進捗ダイアログを
+        /// 閉じた後に完了トーストへ出す。
+        EXPORT_LIST => GenericNoRefresh;
     }
 }
 
@@ -1747,6 +1753,26 @@ impl JobManager {
         collected: Arc<std::sync::Mutex<FilteredDeleteScan>>,
     ) -> JobId {
         self.submit(Box::new(FilteredDeleteScanJob { items, collected }))
+    }
+
+    /// 一覧の CSV/TSV エクスポート（#1366）を Concurrent レーンに投入する。
+    ///
+    /// `targets` を走査して `dest` へ 1 ファイルを書き出すだけで、既存の実体は変えない
+    /// （`op_type = EXPORT_LIST`）。UI スレッドは完了時に `outcome` を読み出して完了トーストを
+    /// 出す。
+    pub fn request_export_list(
+        &self,
+        targets: Vec<ExportTarget>,
+        options: crate::application::list_export::ExportOptions,
+        dest: PathBuf,
+        outcome: Arc<std::sync::Mutex<ExportOutcome>>,
+    ) -> JobId {
+        self.submit(Box::new(ExportListJob {
+            targets,
+            options,
+            dest,
+            outcome,
+        }))
     }
 
     /// 選択ファイルのプレビュー生成を Concurrent レーンに投入する（#795）。

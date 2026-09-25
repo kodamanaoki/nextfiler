@@ -1988,6 +1988,18 @@ transfer-report-retry = 再試行(&R)
 # シェルへ渡す前に外した／渡せなかった項目の理由。
 transfer-report-detail-not-queued = 転送を開始できませんでした
 
+# 一覧の CSV/TSV エクスポート（#1366）。
+op-export-list-title = ファイル一覧のエクスポート
+progress-operation-export-list = ファイル一覧をエクスポート
+export-list-progress-collecting = 集めています... ({$count} 件)
+export-list-col-name = 名前
+export-list-col-path = パス
+export-list-col-extension = 拡張子
+export-list-col-size = サイズ
+export-list-col-modified = 更新日時
+export-list-col-created = 作成日時
+export-list-col-attributes = 属性
+
 # ファイルタイプサマリー（#1467）。今の一覧（または選択項目）の拡張子別の内訳。
 file-type-summary-title = ファイルタイプサマリー
 file-type-summary-col-kind = 種類

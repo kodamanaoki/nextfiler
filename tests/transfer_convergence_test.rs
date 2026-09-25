@@ -69,7 +69,7 @@ const TRANSFER_REQUESTS: [&str; 4] = [
 /// どちらかへ分類しないと通らない**——4 つの綴りを決め打ちしただけでは、新しい転送系ジョブが
 /// 生えたときに投入地点の検査が黙って素通りする（それでは「4 本目が生えたら赤になる」という
 /// この検査の触れ込みが嘘になる）。
-const NON_TRANSFER_REQUESTS: [&str; 33] = [
+const NON_TRANSFER_REQUESTS: [&str; 34] = [
     // 読み取り・解決だけで、何も作らない。
     "request_cancel",
     "request_list_directory",
@@ -115,6 +115,10 @@ const NON_TRANSFER_REQUESTS: [&str; 33] = [
     "request_extract_items",
     "request_split_file",
     "request_join_files",
+    // 出力先は保存ダイアログで利用者が明示的に選ぶ、実行前の入力を兼ねる（#1366）。走査対象は
+    // 既存の実体だが、書き出すのは新しい 1 ファイルだけで、選択した実体そのものを別の場所へ
+    // 運ぶわけではない（圧縮 / 展開と同じ判断）。
+    "request_export_list",
 ];
 
 /// 転送を投入してよい `(ファイル, 囲っている関数, メソッド)` の全体。

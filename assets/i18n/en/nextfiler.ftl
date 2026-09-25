@@ -1995,6 +1995,18 @@ transfer-report-retry = &Retry
 # Reason for items dropped before, or rejected when, handing them to the shell.
 transfer-report-detail-not-queued = Could not start the transfer
 
+# CSV/TSV export of the listing (#1366).
+op-export-list-title = Export File List
+progress-operation-export-list = Export file list
+export-list-progress-collecting = Collecting... ({$count})
+export-list-col-name = Name
+export-list-col-path = Path
+export-list-col-extension = Extension
+export-list-col-size = Size
+export-list-col-modified = Modified
+export-list-col-created = Created
+export-list-col-attributes = Attributes
+
 # File type summary (#1467). The breakdown of the current listing (or the checked items).
 file-type-summary-title = File Type Summary
 file-type-summary-col-kind = Type

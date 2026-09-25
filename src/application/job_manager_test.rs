@@ -14,6 +14,8 @@ mod cross_fs_reparse_tests;
 mod duplicate_finder_tests;
 #[path = "job_manager_test/duplicate_name_resolve_tests.rs"]
 mod duplicate_name_resolve_tests;
+#[path = "job_manager_test/export_list_tests.rs"]
+mod export_list_tests;
 #[path = "job_manager_test/file_hash_tests.rs"]
 mod file_hash_tests;
 #[path = "job_manager_test/flatten_descend_tests.rs"]
