@@ -321,12 +321,16 @@ pub fn always(_: &CommandContext) -> bool {
 fn needs_target(ctx: &CommandContext) -> bool {
     ctx.has_target
 }
-/// カレントが書き込み可能なときだけ有効（新規フォルダー / 新規ファイル）。
+/// カレントが書き込み可能で、かつ**実体のある宛先**を持つときだけ有効
+/// （新規フォルダー / 新規ファイル, #2256）。
 ///
 /// 対象ではなく**カレント**へ書くコマンド用。対象を書き換えるコマンドは
-/// [`needs_writable_target`] を使う（見るフィールドが違う）。
-fn needs_writable(ctx: &CommandContext) -> bool {
-    ctx.writable
+/// [`needs_writable_target`] を使う（見るフィールドが違う）。`has_real_dest` まで見るのは
+/// 検索結果ロケーション（`search://`）のため——`SearchFileSystem::as_writable()` は基底 FS へ
+/// 委譲するので `writable` だけでは真になり、押せば基底 FS へ無効な正規 URL が渡って実行時に
+/// 必ず失敗する（[`needs_real_dest_target`] と同じ理由）。
+fn needs_writable_real_dest(ctx: &CommandContext) -> bool {
+    ctx.writable && ctx.has_real_dest
 }
 /// 操作対象があり、かつその対象を書き換えられるときだけ有効
 /// （削除 / 完全削除 / 名前の変更 / 一括リネーム / 複製 / タイムスタンプ / 移動、#1328）。
@@ -384,14 +388,14 @@ fn needs_deletable_target(ctx: &CommandContext) -> bool {
         || needs_recycle_bin_target(ctx)
         || (ctx.has_target && ctx.cross_fs_listing)
 }
-/// カレントが書き込み可能で、**一覧の**操作対象があるときだけ有効
-/// （選択項目をまとめて新しいフォルダーへ, #1412）。
+/// カレントが書き込み可能で実体のある宛先を持ち、**一覧の**操作対象があるときだけ有効
+/// （選択項目をまとめて新しいフォルダーへ, #1412 / #2256）。
 ///
-/// [`needs_writable`]（作成先はカレント）に「一覧の選択がある」を足したもの。実行側の
+/// [`needs_writable_real_dest`]（作成先はカレント）に「一覧の選択がある」を足したもの。実行側の
 /// `FileOperationController::can_offer_move_into_new_dir` と**同じ規則**にしてある——
 /// ずれると、押せるのにチェックボックスの出ないダイアログが開く（＝素の作成と同じ結末）。
 fn needs_writable_and_list_target(ctx: &CommandContext) -> bool {
-    ctx.writable && ctx.has_target && ctx.list_focused
+    ctx.writable && ctx.has_target && ctx.list_focused && ctx.has_real_dest
 }
 /// 親フォルダーがあるときだけ有効（上へ）。
 fn needs_parent(ctx: &CommandContext) -> bool {
@@ -406,7 +410,7 @@ fn needs_items(ctx: &CommandContext) -> bool {
 ///
 /// 貼り付け先は座標ではなく常にアクティブペインのカレントなので、ここでの `writable` /
 /// `has_real_dest` は実際の宛先とずれない（コピー / 移動 / 削除で書き込み可否を見ない理由は
-/// [`needs_writable`] のコメントを参照）。`has_real_dest` まで見るのは、検索結果ロケーションが
+/// [`needs_writable_real_dest`] のコメントを参照）。`has_real_dest` まで見るのは、検索結果ロケーションが
 /// `writable == true` になりつつ実行時には必ず拒否されるため（有効なのに押すと警告、を防ぐ）。
 fn needs_paste(ctx: &CommandContext) -> bool {
     ctx.clipboard_has_files && ctx.writable && ctx.has_real_dest
@@ -455,6 +459,14 @@ fn needs_local_folder(ctx: &CommandContext) -> bool {
 /// で、こちらは汎用の読み書きしか使わないぶん自前で見る必要がある）。
 fn needs_real_dest_target(ctx: &CommandContext) -> bool {
     ctx.has_target && ctx.has_real_dest
+}
+/// 操作対象があり、それを書き換えられ（[`needs_writable_target`]）、かつ実体のある宛先を
+/// 持つときだけ有効（複製, #2256）。
+///
+/// 複製先は対象と同じフォルダー（アクティブペインのカレント）なので、`has_real_dest` まで
+/// 見るのは検索結果ロケーション（`search://`）のため——[`needs_writable_real_dest`] と同じ理由。
+fn needs_writable_real_dest_target(ctx: &CommandContext) -> bool {
+    needs_writable_target(ctx) && ctx.has_real_dest
 }
 /// ごみ箱を開いていて、かつ操作対象があるときだけ有効（復元, #1326）。
 ///
@@ -1858,7 +1870,7 @@ pub const COMMANDS: &[Command] = &[
         in_palette: true,
         scope: Scope::Any,
         category: Category::FileOps,
-        enabled: needs_writable,
+        enabled: needs_writable_real_dest,
         checked: None,
     },
     Command {
@@ -1920,7 +1932,7 @@ pub const COMMANDS: &[Command] = &[
         in_palette: true,
         scope: Scope::Any,
         category: Category::FileOps,
-        enabled: needs_writable,
+        enabled: needs_writable_real_dest,
         checked: None,
     },
     Command {
@@ -1969,12 +1981,13 @@ pub const COMMANDS: &[Command] = &[
         menu_key: None,
         glyph: None,
         accel_key: None,
-        // 複製先は対象と同じフォルダーなので、対象を書ける場所かどうかがそのまま可否になる（#1328）。
+        // 複製先は対象と同じフォルダーなので、対象を書ける場所かどうかがそのまま可否になる
+        // （#1328）。検索結果などの合成ビューは実体のある宛先を持たないので追加で弾く（#2256）。
         aliases: &["dup", "clone"],
         in_palette: true,
         scope: Scope::Any,
         category: Category::FileOps,
-        enabled: needs_writable_target,
+        enabled: needs_writable_real_dest_target,
         checked: None,
     },
     Command {
@@ -4685,9 +4698,10 @@ mod tests {
     }
 
     #[test]
-    fn paste_needs_a_real_destination() {
+    fn writing_into_the_current_folder_needs_a_real_destination() {
         // 検索結果ロケーション（#482）は base FS 由来で writable == true になるが、書き込み先の
-        // 実体を持たない。実行時は必ず拒否されるので、メニュー側でも無効にする（#873 レビュー P2）。
+        // 実体を持たない。実行時は必ず拒否されるので、メニュー側でも無効にする
+        // （#873 レビュー P2 / #2256）。
         let ctx = CommandContext {
             has_real_dest: false,
             ..full()
@@ -4696,8 +4710,13 @@ mod tests {
         // 分割・結合も出力先はアクティブペインのカレントなので同じ条件で無効にする（#868）。
         assert!(!enabled(menu::IDM_FILE_SPLIT, &ctx));
         assert!(!enabled(menu::IDM_FILE_JOIN, &ctx));
-        // 実体のある宛先を要求するのはそれらだけ。他は影響を受けない。
-        assert!(enabled(menu::IDM_DIR_NEW, &ctx));
+        // 新規フォルダー / 新規ファイル / 選択項目をまとめて新規フォルダーへ / 複製も
+        // カレント（またはそれと同じ場所）が宛先なので同じ条件で無効にする（#2256）。
+        assert!(!enabled(menu::IDM_DIR_NEW, &ctx));
+        assert!(!enabled(menu::IDM_DIR_NEW_WITH_SELECTION, &ctx));
+        assert!(!enabled(menu::IDM_FILE_NEW, &ctx));
+        assert!(!enabled(menu::IDM_FILE_DUPLICATE, &ctx));
+        // 実体のある宛先を要求しないコピー・圧縮は影響を受けない。
         assert!(enabled(menu::IDM_CLIPBOARD_COPY, &ctx));
         assert!(enabled(menu::IDM_FILE_COMPRESS, &ctx));
     }

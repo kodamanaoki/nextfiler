@@ -1562,8 +1562,8 @@ mod tests {
 
     /// 新規フォルダーも、**名前を訊くダイアログを出す前**に弾くこと（#1328）。
     ///
-    /// メニュー・コマンドバーは `needs_writable` でグレーになるが、`[keybindings]` で割り当てた
-    /// キーは `WM_COMMAND` を直接投げてここへ来る。
+    /// メニュー・コマンドバーは `needs_writable_real_dest` でグレーになるが、`[keybindings]` で
+    /// 割り当てたキーは `WM_COMMAND` を直接投げてここへ来る。
     #[test]
     fn read_only_fs_blocks_new_folder_before_the_input_dialog() {
         let (mut state, dialog_service) = read_only_pane_with_selection();

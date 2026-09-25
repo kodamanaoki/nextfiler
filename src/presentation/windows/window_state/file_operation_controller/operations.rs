@@ -1589,14 +1589,15 @@ impl FileOperationController {
 
     /// 新規フォルダー作成の**開く前**（区間 1）。ダイアログの材料を値で揃える。
     ///
-    /// 読み取り専用の場所（アーカイブ等）には作れない（#1328）。メニュー・パレットは
-    /// `needs_writable` でグレーになるが、`[keybindings]` のキーはそこを通らない。
+    /// 読み取り専用の場所（アーカイブ等）や検索結果などの合成ビューには作れない
+    /// （#1328 / #2256）。メニュー・パレットは `needs_writable_real_dest` でグレーになるが、
+    /// `[keybindings]` のキーはそこを通らない。
     fn create_dir_request(state: &mut WindowState, prefer_move: bool) -> Option<CreateDirRequest> {
         let ctx = OperationContext::from_state(state);
-        if !Self::writable_or_warn(state, &ctx.active_fs) {
+        let active_idx = state.ui.pane_manager.active_pane_index();
+        if !Self::real_dest_or_warn(state, active_idx, &ctx.active_fs) {
             return None;
         }
-        let active_idx = state.ui.pane_manager.active_pane_index();
         let current = state.ui.pane_manager.panes[active_idx]
             .get_current_path()
             .clone();
@@ -1938,8 +1939,9 @@ impl FileOperationController {
         // FS 境界のパスを渡す（接続型で正規 URL になるのを避ける。`handle_create_dir` 参照）。
         let current_path = pane.get_current_path().fs_boundary_path();
         let active_fs = pane.get_current_fs();
-        // 読み取り専用の場所には作れない（#1328。`handle_create_dir` と同じ理由）。
-        if !Self::writable_or_warn(state, &active_fs) {
+        // 読み取り専用の場所や検索結果などの合成ビューには作れない
+        // （#1328 / #2256。`handle_create_dir` と同じ理由）。
+        if !Self::real_dest_or_warn(state, active_idx, &active_fs) {
             return;
         }
         let pending = PendingCreateFile {
@@ -6696,6 +6698,18 @@ impl FileOperationController {
         };
 
         let vp = crate::domain::virtual_path::VirtualPath::from_string(&dest_path_str);
+        // 実体を持たない合成ビュー（検索 #482 / タグ集約 #1318）は宛先にできない。判定は
+        // `handle_transfer_paths` / 部分展開（`open_partial_extract`）と同じ 1 か所から引く
+        // （#2256）。
+        if vp.is_synthetic_view() {
+            crate::presentation::error_notification::ErrorPresenter::post_message(
+                window,
+                &crate::fl!("error-title-default"),
+                &crate::fl!("error-transfer-into-view"),
+            );
+            LayoutController::restore_focus(state);
+            return;
+        }
         let dest_fs_result = state.ui.pane_manager.panes[active_index]
             .active_tab_mut()
             .navigator
@@ -6801,7 +6815,10 @@ impl FileOperationController {
         let (view_id, fs) = (pane.active_tab().view_id, pane.get_current_fs());
         // 複製先が読み取り専用（アーカイブ等）なら作れない（#1328）。一意名の解決ジョブを投げる
         // **前**に弾く——通すと名前を訊くダイアログまで開いてから失敗する。
-        if !Self::writable_or_warn(state, &fs) {
+        //
+        // 検索結果などの合成ビューも同じく弾く（#2256）。検索結果からの複製は各項目の親へ組む
+        // 必要があり、その解決は別 Issue とする。
+        if !Self::real_dest_or_warn(state, active_idx, &fs) {
             return;
         }
         let Some(jm) = state.services.job_manager.as_ref() else {
@@ -7771,6 +7788,18 @@ impl FileOperationController {
             }
             let options = crate::domain::archive_format::ExtractOptions { skip_single_root };
             let vp = crate::domain::virtual_path::VirtualPath::from_string(&dest_path_str);
+            // 実体を持たない合成ビュー（検索 #482 / タグ集約 #1318）は宛先にできない。判定は
+            // `handle_transfer_paths` / 部分展開（`open_partial_extract`）と同じ 1 か所から引く
+            // （#2256）。
+            if vp.is_synthetic_view() {
+                crate::presentation::error_notification::ErrorPresenter::post_message(
+                    window,
+                    &crate::fl!("error-title-default"),
+                    &crate::fl!("error-transfer-into-view"),
+                );
+                LayoutController::restore_focus(state);
+                return;
+            }
             let dest_fs_result = state.ui.pane_manager.panes[active_idx]
                 .active_tab_mut()
                 .navigator
@@ -7947,8 +7976,9 @@ impl FileOperationController {
     /// `unsupported_write_err` まで行ってから I/O エラーで落ちていた。
     ///
     /// メニュー・コマンドバー・パレットは `command_registry` の `needs_writable_target` /
-    /// `needs_writable` で先にグレーにするが、`[keybindings]` で割り当てたキーは `WM_COMMAND` を
-    /// 直接投げるためそこを通らない（分割・結合の [`Self::can_write_to_current`] と同じ関係）。
+    /// `needs_writable_real_dest` で先にグレーにするが、`[keybindings]` で割り当てたキーは
+    /// `WM_COMMAND` を直接投げるためそこを通らない（分割・結合の [`Self::can_write_to_current`]
+    /// と同じ関係）。
     ///
     /// 判定は `as_writable()` の有無だけで、「アーカイブかどうか」は**見ない**。書庫への直接
     /// 書き込み（#1477）が入って `ArchiveFileSystem::as_writable()` が `Some` を返すようになれば、
@@ -7962,6 +7992,41 @@ impl FileOperationController {
         }
         Self::warn_and_restore(state, crate::fl!("toast-readonly-location"));
         false
+    }
+
+    /// 作成・複製の「最後の砦」。`pane_index` のペインのカレントが合成ビュー（検索結果・タグ
+    /// 集約など、`VirtualPath::is_synthetic_view()`）なら警告トーストを出して偽を返す。合成
+    /// ビューでなければ [`Self::writable_or_warn`] で読み取り専用（アーカイブ等）かを見る
+    /// （#2256）。
+    ///
+    /// **合成ビューの判定を先にする。** タグ集約（`tag://{id}`）の `as_writable()` は `None`
+    /// を返すため、`writable_or_warn` を先に呼ぶと「読み取り専用です」が出てしまい、合成
+    /// ビュー向けの文言（`toast-synthetic-view-not-writable`）が出ない。検索結果
+    /// （`search://`）の `SearchFileSystem::as_writable()` は基底 FS へ委譲して真を返す——
+    /// そこは複数の実フォルダーの寄せ集めで書き込み先になる実体を持たない——ので、こちらも
+    /// `writable_or_warn` だけでは足りない。通せば `search://…/<名前>` / `tag://…` という
+    /// 無効な正規 URL がそのまま基底 FS へ渡る。判断は [`Self::can_write_to_current`]
+    /// （分割・結合向け）と同じ。
+    ///
+    /// **`pane_index` は呼び出し元が対象にするペインを渡す。** アクティブペインを内部で
+    /// 引き直すと、`handle_create_file` / `handle_duplicate_file` のように呼び出し元が
+    /// `active_idx` 引数で対象ペインを受け取っている入口で、判定対象がずれる。
+    ///
+    /// メニュー側も `command_registry` の `needs_writable_real_dest` / `needs_writable_real_dest_target`
+    /// でグレーにするが、`[keybindings]` のキーは `WM_COMMAND` を直接投げるためそこを通らない。
+    fn real_dest_or_warn(
+        state: &mut WindowState,
+        pane_index: usize,
+        fs: &std::sync::Arc<dyn crate::domain::FileSystem>,
+    ) -> bool {
+        if state.ui.pane_manager.panes[pane_index]
+            .get_current_path()
+            .is_synthetic_view()
+        {
+            Self::warn_and_restore(state, crate::fl!("toast-synthetic-view-not-writable"));
+            return false;
+        }
+        Self::writable_or_warn(state, fs)
     }
 
     /// 項目ごとに出所 FS を持つ選択に対する [`Self::writable_or_warn`]（#1644）。
@@ -8816,6 +8881,282 @@ mod tests {
             panic!("Create レコードで記録すること");
         };
         assert_eq!(created.to_string_lossy(), "C:\\dir\\新しいフォルダー");
+    }
+
+    /// 検索結果（`search://`, #482）のペインを模した状態を作る（#2256）。
+    ///
+    /// ペインの FS は**実物の `SearchFileSystem`** を据える。`as_writable()` の基底への委譲
+    /// こそが「`writable_or_warn` だけでは検索結果を弾けない」根拠なので、そこをスタブで
+    /// 模すと委譲が壊れても緑のままになる（`file_execute_controller.rs` の `search_state` と
+    /// 同じ作法）。カレントも本番同様 `VirtualPath::Search` へ進める。
+    fn search_state(base_fs: std::sync::Arc<crate::tests::mocks::MockFileSystem>) -> WindowState {
+        use crate::application::navigator::{NavCommit, NavKind};
+        use crate::domain::virtual_path::SearchQuery;
+        use crate::infrastructure::search_filesystem::SearchFileSystem;
+        use crate::presentation::windows::window_state::pane_test_support::create_test_state_with_fs;
+
+        let mut state = create_test_state_with_fs(base_fs.clone());
+        let query = SearchQuery::new("a");
+        let search_fs = std::sync::Arc::new(SearchFileSystem::new(
+            base_fs,
+            VirtualPath::from_physical(PathBuf::from("C:\\")),
+            query.clone(),
+        ));
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .navigator
+            .begin_navigation(NavCommit {
+                path: VirtualPath::Search {
+                    base: Box::new(VirtualPath::from_physical(PathBuf::from("C:\\"))),
+                    query: Box::new(query),
+                },
+                fs: search_fs,
+                kind: NavKind::Push,
+                target_name: None,
+            });
+        state
+    }
+
+    /// 検索結果ロケーションでは新規フォルダーを作れない（#2256）。
+    ///
+    /// `SearchFileSystem::as_writable()` は基底 FS へ委譲するので `writable_or_warn` だけでは
+    /// 真になり、`search://…` という無効な正規 URL がそのまま基底へ渡ってしまう。
+    #[test]
+    fn create_dir_request_refuses_a_search_view() {
+        use crate::tests::mocks::MockFileSystem;
+        use std::sync::Arc;
+
+        let base = Arc::new(MockFileSystem::new(vec!["C:\\"]));
+        let mut state = search_state(base);
+
+        assert!(
+            FileOperationController::create_dir_request(&mut state, false).is_none(),
+            "検索結果ロケーションでは新規フォルダーを作れないこと"
+        );
+    }
+
+    /// タグの横断集約ロケーション（`tag://{id}`, #1318）では新規フォルダーを作れない（#2256）。
+    ///
+    /// `TagAggregateFileSystem::as_writable()` は `None` なので `writable_or_warn` だけでも
+    /// 弾ける——`real_dest_or_warn` が合成ビューの判定を先にしても壊れていないことの回帰。
+    /// 合成ビューの判定を先にする理由（トーストの文言）は `create_dir_request_refuses_a_search_view`
+    /// と対で読む。
+    #[test]
+    fn create_dir_request_refuses_a_tag_aggregate_view() {
+        use crate::application::navigator::{NavCommit, NavKind};
+        use crate::application::tag_manager::TagManager;
+        use crate::domain::tag::TagColor;
+        use crate::infrastructure::tag_aggregate_filesystem::TagAggregateFileSystem;
+        use crate::presentation::itemviews::tag_badges::TagState;
+        use crate::presentation::windows::window_state::pane_test_support::create_test_state_with_fs;
+        use crate::tests::mocks::MockFileSystem;
+        use std::sync::Arc;
+
+        let base = Arc::new(MockFileSystem::new(vec!["C:\\"]));
+        let mut state = create_test_state_with_fs(base);
+        let store = Arc::new(TagManager::new());
+        let tag = store.create("作業中", TagColor::Red).id;
+        state.ui.tags = TagState::new(store.clone());
+
+        let resolver = state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .navigator
+            .location_resolver();
+        let tag_fs = Arc::new(TagAggregateFileSystem::new(store, tag.clone(), resolver));
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .navigator
+            .begin_navigation(NavCommit {
+                path: VirtualPath::TagQuery {
+                    id: tag.as_str().to_string(),
+                },
+                fs: tag_fs,
+                kind: NavKind::Push,
+                target_name: None,
+            });
+
+        assert!(
+            FileOperationController::create_dir_request(&mut state, false).is_none(),
+            "タグ集約ロケーションでは新規フォルダーを作れないこと"
+        );
+    }
+
+    /// 検索結果ロケーションでは新規ファイルの作成ジョブが投入されない（#2256）。
+    #[test]
+    fn create_file_in_a_search_view_submits_nothing() {
+        use crate::application::job_manager::JobManager;
+        use crate::tests::mocks::MockFileSystem;
+        use crate::tests::mocks::service_mock::CapturingFileOperationNotifier;
+        use std::sync::Arc;
+
+        let base = Arc::new(MockFileSystem::new(vec!["C:\\"]));
+        let mut state = search_state(base.clone());
+        let notifier = Arc::new(CapturingFileOperationNotifier::new());
+        state.services.file_operation_notifier = notifier.clone();
+        state.services.job_manager = Some(JobManager::new(notifier));
+
+        FileOperationController::handle_create_file(&mut state, 0);
+
+        assert!(
+            state.ui.undo.pending.is_empty(),
+            "検索結果ロケーションではジョブが投入されないこと（投入されれば Undo へ登録される）"
+        );
+        assert!(
+            base.get_calls().is_empty(),
+            "基底 FS へ作成要求が届いてはいけない: {:?}",
+            base.get_calls()
+        );
+    }
+
+    /// 検索結果ロケーションでは複製が投入されない（#2256）。
+    ///
+    /// 検索結果からの複製は各項目の親へ組む必要があり、その解決は別 Issue とする。
+    #[test]
+    fn duplicate_in_a_search_view_submits_nothing() {
+        use crate::application::job_manager::JobManager;
+        use crate::tests::mocks::MockFileSystem;
+        use crate::tests::mocks::MockListView;
+        use crate::tests::mocks::service_mock::CapturingFileOperationNotifier;
+        use std::sync::Arc;
+
+        let base = Arc::new(MockFileSystem::new(vec!["C:\\"]));
+        let mut state = search_state(base.clone());
+        let notifier = Arc::new(CapturingFileOperationNotifier::new());
+        state.services.file_operation_notifier = notifier.clone();
+        state.services.job_manager = Some(JobManager::new(notifier));
+
+        let lv = MockListView::new();
+        lv.model_items
+            .lock()
+            .unwrap()
+            .push(crate::domain::FileItem::new(
+                "a.txt".to_string(),
+                PathBuf::from(r"C:\docs\a.txt"),
+                crate::domain::FileType::File,
+                0,
+                None,
+                0,
+            ));
+        *lv.selected_index.lock().unwrap() = Some(0);
+        state.ui.pane_manager.panes[0].active_tab_mut().list_view = Some(Box::new(lv));
+
+        FileOperationController::handle_duplicate_file(&mut state, 0);
+
+        assert!(
+            state.ui.in_flight_duplicate_name.is_none(),
+            "検索結果ロケーションでは複製の名前解決ジョブが投入されないこと"
+        );
+        assert!(
+            base.get_calls().is_empty(),
+            "基底 FS へ複製の解決要求が届いてはいけない: {:?}",
+            base.get_calls()
+        );
+    }
+
+    /// 登録フォルダーへの転送は、ダイアログが検索結果ロケーションを返しても投入しない
+    /// （#2256）。`open_transfer_to_registered_folder` の `vp.is_synthetic_view()` ガードが
+    /// 落ちていれば、`search://…` という無効な正規 URL が宛先 FS の解決へそのまま渡る。
+    #[test]
+    fn registered_folder_transfer_refuses_a_search_destination() {
+        use crate::domain::file_system::{FileItem, FileType};
+        use crate::domain::virtual_path::SearchQuery;
+        use crate::presentation::windows::window_state::pane_test_support::{
+            attach_listing_job_manager, create_test_state_observing_dialogs,
+        };
+        use crate::tests::mocks::{MockFileSystem, MockListView};
+        use std::sync::Arc;
+
+        let local = Arc::new(MockFileSystem::new(vec![]));
+        let (mut state, dialogs) = create_test_state_observing_dialogs(local.clone());
+        state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
+        let _rx = attach_listing_job_manager(&mut state);
+
+        let lv = MockListView::new();
+        lv.model_items.lock().unwrap().push(FileItem::new(
+            "a.txt".to_string(),
+            PathBuf::from(r"C:\a.txt"),
+            FileType::File,
+            0,
+            None,
+            0,
+        ));
+        lv.checked_indices.lock().unwrap().push(0);
+        *lv.item_count.lock().unwrap() = 1;
+        let active_idx = state.ui.pane_manager.active_pane_index();
+        state.ui.pane_manager.panes[active_idx]
+            .active_tab_mut()
+            .list_view = Some(Box::new(lv));
+
+        state
+            .services
+            .registered_folder_manager
+            .add(r"D:\dest".to_string());
+        let search_dest = VirtualPath::Search {
+            base: Box::new(VirtualPath::from_physical(PathBuf::from(r"C:\x"))),
+            query: Box::new(SearchQuery::new("a")),
+        }
+        .to_canonical_url();
+        dialogs.push_registered_folder_result((Some(search_dest), false));
+
+        with_modal_pump(&mut state, |s, w| {
+            FileOperationController::handle_transfer_to_registered_folder(s, w, false)
+        });
+
+        assert!(
+            state.ui.undo.pending.is_empty(),
+            "検索結果ロケーションは宛先にできず、転送ジョブが投入されないこと"
+        );
+        assert!(
+            local.get_calls().is_empty(),
+            "出所 FS へ転送の解決要求が届いてはいけない: {:?}",
+            local.get_calls()
+        );
+    }
+
+    /// 書庫まるごと展開は、ダイアログが検索結果ロケーションを返しても投入しない（#2256）。
+    /// `open_whole_archive_extract` の `vp.is_synthetic_view()` ガードが落ちていれば、
+    /// `search://…` という無効な正規 URL が宛先 FS の解決へそのまま渡る。
+    #[test]
+    fn whole_archive_extract_refuses_a_search_destination() {
+        use crate::application::job_manager::JobManager;
+        use crate::domain::virtual_path::SearchQuery;
+        use crate::tests::mocks::MockFileSystem;
+        use crate::tests::mocks::service_mock::CapturingFileOperationNotifier;
+        use std::sync::Arc;
+
+        const ARCHIVE_ROW: &str = "C:\\pinned\\data.zip";
+        let local = Arc::new(MockFileSystem::new(vec![]));
+        let (mut state, dialogs) = cross_fs_source_state_observing_dialogs(
+            local.clone(),
+            VirtualPath::from_string("tag://t1"),
+            &[],
+            None,
+        );
+        select_single_archive_row(&mut state, "data.zip", ARCHIVE_ROW);
+        let notifier = Arc::new(CapturingFileOperationNotifier::new());
+        state.services.file_operation_notifier = notifier.clone();
+        state.services.job_manager = Some(JobManager::new(notifier));
+
+        let search_dest = VirtualPath::Search {
+            base: Box::new(VirtualPath::from_physical(PathBuf::from(r"C:\x"))),
+            query: Box::new(SearchQuery::new("a")),
+        }
+        .to_canonical_url();
+        dialogs.push_extract_result(Some((search_dest.as_str(), false)));
+
+        with_modal_pump(&mut state, |s, w| {
+            FileOperationController::handle_extract_paths(s, w)
+        });
+
+        // 展開は Undo に載らないので `undo.pending` では見えない。`current_op_label` はジョブ
+        // 投入と同時に `with_job_manager_history` の `take()` で消費されるため、投入の有無に
+        // 関わらず最終的に `None` になり見分けが付かない。投入だけが同期的に増やす
+        // `processing_tasks_count`（[`Self::record_job_submission`]）で見る——ジョブの完了を
+        // 待つと、正しくガードされている側は締切まで固まる（#2113 と同じ理由）。
+        assert_eq!(
+            state.ui.processing_tasks_count, 0,
+            "検索結果ロケーションは宛先にできず、展開ジョブが投入されないこと"
+        );
     }
 
     /// 新規ファイル作成の投入では UI スレッドから FS を一切叩かないこと（#1079）。
