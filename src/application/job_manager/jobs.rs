@@ -4423,7 +4423,7 @@ impl ExportListJob {
             .into_iter()
             .filter(|item| item.file_type != FileType::ParentDir)
             .collect();
-        children.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        children.sort_by_key(|item| item.name.to_lowercase());
 
         for item in children.drain(..) {
             if ctx.cancellation_token.load(Ordering::Relaxed) {
