@@ -1263,6 +1263,10 @@ impl FileSystem for PerTopSegmentVolumeFs {
         self.0.get_item(path)
     }
     fn resource_key(&self, path: &Path) -> Option<ResourceKey> {
+        // ボリュームを解決できない場所（subst・ジャンクション先など）の代役。
+        if path.starts_with("C:\\unresolved") {
+            return Some(ResourceKey::All);
+        }
         let top: Vec<u16> = path
             .components()
             .take(3)
@@ -1308,6 +1312,29 @@ fn resource_keys_cover_every_destination() {
         keys.iter()
             .any(|k| crate::application::job_manager::scheduler::conflicts(k, &expected_b)),
         "C:\\b 宛のキーが無い: {keys:?}"
+    );
+}
+
+/// #2261: 宛先の 1 つでもボリュームを解決できなければ（`All`）、ジョブ全体が `All` になる
+/// こと。`conflicts` で重複を判定すると `All` は何とでも競合するので、**先に別のキーが入って
+/// いると `All` のほうが捨てられ**、解決できなかった宛先を使う別のジョブと並走する
+/// （`transfer_keys` が 2026-09-13 に実機で踏んだ形）。`All` を 2 件目以降に置くのが要点。
+#[test]
+fn resource_keys_fall_back_to_all_when_a_later_destination_is_unresolved() {
+    let fs: Arc<dyn FileSystem> = Arc::new(PerTopSegmentVolumeFs(MockFileSystem::new(vec![])));
+    let job = DuplicateJob {
+        items: vec![
+            dup_item_to("C:\\a\\x.txt", "x~1.txt", "C:\\a"),
+            dup_item_to("C:\\unresolved\\y.txt", "y~1.txt", "C:\\unresolved"),
+        ],
+        fs,
+        hwnd: None,
+        acl: Default::default(),
+    };
+    let keys = job.resource_keys();
+    assert!(
+        matches!(keys.as_slice(), [ResourceKey::All]),
+        "解決できない宛先が 1 つでもあればジョブ全体を All にすること: {keys:?}"
     );
 }
 

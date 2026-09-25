@@ -155,10 +155,16 @@ pub fn scope_witness(current: &VirtualPath, item: &FileItem) -> Option<String> {
 /// - **フラット ID のクラウド**（Google Drive / Box）は行の `path` に祖先が無く
 ///   （`gdrive://{id}`）、`sibling_from_fs_path` では親を復元できない。[`scope_witness`] と
 ///   同じ理由で**列挙が運んだ所在ロケーション**（[`RelativeLocation::location`]）を読む。
-///   `relative_dir` が `None`（＝基点直下、`scope_witness` と同じ既存の契約——Box のサーバー
-///   サイド検索では `path_collection` を欠いても `None` になりうる曖昧さを含めて踏襲する）
-///   なら基点そのもの。運ばれていれば `location()` の値、運ばれていても組めなかった
-///   （`location()` が `None`）なら `None` のまま伝える。
+///   `relative_dir` が `None` なら基点直下（`scope_witness` と同じ既存の契約）として基点
+///   そのもの。運ばれていれば `location()` の値、運ばれていても組めなかった（`location()` が
+///   `None`）なら `None` のまま伝える。
+///
+///   **例外: Box のサーバーサイド検索で `path_collection` を欠いた応答の項目は、基点へ
+///   複製される。** `search_relative_dir` はその応答でも基点直下と同じ `None` を返し、ここ
+///   では区別できない。`scope_witness` ではこの曖昧さが結果を変えない（用途が
+///   `is_key_at_or_under` だけ）が、書き込み先では変える。`path_collection` を要求して
+///   返らないのは Box の想定外応答（`ancestor_folder_ids` の検索では通常載る）なので、
+///   producer 側で区別できるようにするまではこの例外を契約として明記する。
 /// - **それ以外**（階層パスの FS）は行の `item.path` そのものから親が確実に出せる
 ///   （Graph / Dropbox のサーバー検索は所在ロケーションを載せないことがあるが、階層パスは
 ///   `split_child` で親境界パスが求まるので、そちらに頼らずに済む）。[`split_child`] で

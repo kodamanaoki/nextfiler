@@ -2025,10 +2025,17 @@ impl FileJob for DuplicateJob {
 
     /// 出所も宛先も `fs` の中（同じ FS）なので、項目ごとの宛先だけで足りる（#2261）。
     /// 同じフォルダーへ複製する項目が複数あっても、宛先キーは 1 つに畳む。
+    ///
+    /// **`All` は畳まれる側ではなく全体を飲み込む**（[`transfer_keys`] と同じ規約）。
+    /// `conflicts` は `All` に対して常に真なので、先に別のキーが入っていると `All` のほうが
+    /// 「既にある」として捨てられ、解決できなかった宛先を使う別のジョブと並走する。
     fn resource_keys(&self) -> Vec<ResourceKey> {
         let mut keys: Vec<ResourceKey> = Vec::new();
         for item in &self.items {
             let key = resource_key_of(self.fs.as_ref(), &item.dest_dir.fs_boundary_path());
+            if matches!(key, ResourceKey::All) {
+                return vec![ResourceKey::All];
+            }
             if !keys.iter().any(|k| super::scheduler::conflicts(k, &key)) {
                 keys.push(key);
             }

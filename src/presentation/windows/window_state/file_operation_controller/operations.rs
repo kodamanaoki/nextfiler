@@ -6828,16 +6828,19 @@ impl FileOperationController {
                 // 検索結果ビュー: 複製先は各項目の親フォルダー（#2261）。1 件でも決められなければ
                 // 何も投入せず中止する——一部だけ違うフォルダーへ黙って複製すると、選んだ集合と
                 // 実際に複製されたものがずれる（`sources_writable_or_warn` と同じ「全部か無しか」）。
-                let Ok(items) = Self::search_duplicate_targets(&current, file_items) else {
-                    Self::warn_and_restore(state, crate::fl!("toast-duplicate-parent-unknown"));
-                    return;
-                };
-                // 複製先が読み取り専用（アーカイブ基点の検索等）なら作れない（#1328）。
-                // `real_dest_or_warn` ではなくこちらを直接使う——あちらは合成ビュー
-                // （`is_synthetic_view()`）を先に弾くため、検索結果は常にここで止まってしまう。
+                //
+                // 読み取り専用（アーカイブ基点の検索等, #1328）の判定を**先に**行う。書庫直下の
+                // 項目は境界パスに親が無く宛先を決められないので、順を逆にすると本当の理由
+                // （読み取り専用）より先に「親を特定できない」が出る。`real_dest_or_warn` では
+                // なくこちらを直接使うのは、あちらが合成ビュー（`is_synthetic_view()`）を先に
+                // 弾くため——検索結果は常にそこで止まってしまう。
                 if !Self::writable_or_warn(state, &fs) {
                     return;
                 }
+                let Some(items) = Self::search_duplicate_targets(&current, file_items) else {
+                    Self::warn_and_restore(state, crate::fl!("toast-duplicate-parent-unknown"));
+                    return;
+                };
                 items
             } else {
                 // 複製先が読み取り専用（アーカイブ等）なら作れない（#1328）。一意名の解決ジョブを
@@ -6867,18 +6870,17 @@ impl FileOperationController {
 
     /// 検索結果ビューでの複製先を、選択項目ごとに組む（#2261）。宛先の導出そのものは
     /// [`search_hit_parent`](crate::application::navigator::search_hit_parent) に任せ、
-    /// ここでは**1 件でも決められなければ全体を諦める**規則だけを持つ——単体テストで宛先組み
-    /// 立てを直接検証できるよう、`handle_duplicate_file` から切り出した純関数。
+    /// ここでは**1 件でも決められなければ全体を諦める**（`None`）規則だけを持つ——単体テスト
+    /// で宛先組み立てを直接検証できるよう、`handle_duplicate_file` から切り出した純関数。
     fn search_duplicate_targets(
         current: &VirtualPath,
         items: Vec<crate::domain::FileItem>,
-    ) -> Result<Vec<(PathBuf, String, VirtualPath)>, ()> {
+    ) -> Option<Vec<(PathBuf, String, VirtualPath)>> {
         items
             .into_iter()
             .map(|item| {
                 crate::application::navigator::search_hit_parent(current, &item)
                     .map(|dest| (item.path, item.name, dest))
-                    .ok_or(())
             })
             .collect()
     }
@@ -7140,8 +7142,8 @@ impl FileOperationController {
             };
         // 複製はコピーなので、生成物にも出所のタグを付ける（#1319）。
         //
-        // 宛先はペインの**現在地**を読んでよい。`view_id` はタブごとの id でナビゲーションでは
-        // 変わらないが、投入元ペインが移動した時点で `NavigationController` が
+        // 宛先は項目ごとの `dest_dir`（#2261）。出所キーを組む一覧はペインの**現在地**を読んで
+        // よい。`view_id` はタブごとの id でナビゲーションでは変わらないが、投入元ペインが移動した時点で `NavigationController` が
         // `in_flight_duplicate_name` を捨てて解決ジョブをキャンセルするので、冒頭の `job_id`
         // 照合を通った時点で「投入時と同じ場所」が確定している。
         let follow = Self::duplicate_tag_follow(state, pane_index, &fs, &items);
@@ -8056,7 +8058,7 @@ impl FileOperationController {
     /// にならないため——`writable_or_warn` だけを直接呼ぶ。合成ビューを常に弾くのは新規作成
     /// （宛先がカレントそのもの）だけの規則。
     ///
-    /// メニュー側も `command_registry` の `needs_writable_real_dest` / `needs_writable_real_dest_target`
+    /// メニュー側も `command_registry` の `needs_writable_real_dest` / `needs_duplicatable_target`
     /// でグレーにするが、`[keybindings]` のキーは `WM_COMMAND` を直接投げるためそこを通らない。
     fn real_dest_or_warn(
         state: &mut WindowState,
@@ -9054,6 +9056,7 @@ mod tests {
 
     /// 検索結果ロケーションでは、各項目の元の親フォルダーを複製先にして名前解決ジョブが
     /// 投入される（#2261）。宛先組み立てそのものの正確さは
+    /// `search_duplicate_targets_resolve_each_item_under_its_own_parent` と
     /// [`crate::application::navigator::item_location`] の `search_hit_parent_*` が単体で
     /// 検証するので、ここでは実行が通ること（拒否されないこと）を見る。
     #[test]
@@ -9102,6 +9105,68 @@ mod tests {
         assert!(
             state.ui.in_flight_duplicate_name.is_some(),
             "検索結果ロケーションでも、各項目の親が決まる限り複製を投入すること"
+        );
+    }
+
+    /// 検索結果ビューの複製先は**各項目の親**で、カレント（`search://…`）ではない（#2261）。
+    /// 1 件でも親を決められなければ全体を `None` にする。
+    ///
+    /// 投入の配線は上のテストが見るが、あちらは `in_flight` しか観測できない——検索の枝で
+    /// カレントをそのまま宛先に渡す退行（この Issue が直した形そのもの）は、ここでしか落ちない。
+    #[test]
+    fn search_duplicate_targets_resolve_each_item_under_its_own_parent() {
+        use crate::domain::virtual_path::SearchQuery;
+
+        let file = |name: &str, path: &str| {
+            crate::domain::FileItem::new(
+                name.to_string(),
+                PathBuf::from(path),
+                crate::domain::FileType::File,
+                0,
+                None,
+                0,
+            )
+        };
+        let search_over = |base: VirtualPath| VirtualPath::Search {
+            base: Box::new(base),
+            query: Box::new(SearchQuery::new("a")),
+        };
+
+        let current = search_over(VirtualPath::Physical(PathBuf::from(r"C:\")));
+        let targets = FileOperationController::search_duplicate_targets(
+            &current,
+            vec![
+                file("a.txt", r"C:\docs\a.txt"),
+                file("a.txt", r"C:\other\a.txt"),
+            ],
+        )
+        .expect("ローカル基点では両方の親が決まる");
+        assert_eq!(
+            targets,
+            vec![
+                (
+                    PathBuf::from(r"C:\docs\a.txt"),
+                    "a.txt".to_string(),
+                    VirtualPath::Physical(PathBuf::from(r"C:\docs")),
+                ),
+                (
+                    PathBuf::from(r"C:\other\a.txt"),
+                    "a.txt".to_string(),
+                    VirtualPath::Physical(PathBuf::from(r"C:\other")),
+                ),
+            ]
+        );
+
+        // ごみ箱基点の検索は宛先を組まない（`search_hit_parent` が `None`）ので、全体が `None`。
+        let bin = search_over(VirtualPath::Shell(
+            crate::domain::virtual_path::RECYCLE_BIN_PARSING_NAME.to_string(),
+        ));
+        assert_eq!(
+            FileOperationController::search_duplicate_targets(
+                &bin,
+                vec![file("a.txt", r"C:\$Recycle.Bin\S-1-5-21\$Ra.txt")],
+            ),
+            None
         );
     }
 
