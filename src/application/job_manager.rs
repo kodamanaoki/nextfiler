@@ -610,13 +610,18 @@ pub struct DuplicateItem {
     pub display_name: String,
     /// 解決した一意名。単一複製では入力ダイアログの初期値になり、複数複製ではそのまま生成名。
     pub new_name: String,
+    /// 複製先フォルダー。**項目ごとに持つ**——検索結果からの複製は項目ごとに親フォルダーが
+    /// 違うため（#2261）。通常ビューではバッチ内の全項目が同じ値（ペインのカレント）を持つ。
+    /// FS へ渡すときは [`VirtualPath::fs_boundary_path`] で境界形へ落とす。
+    pub dest_dir: crate::domain::virtual_path::VirtualPath,
 }
 
 /// 複製の一意名解決結果のペイロード（#1087）。
 ///
 /// 陳腐化判定は `.lnk` の解決（[`ShortcutResolvedPayload`]）と同じ 2 段（`job_id` / `view_id`）。
-/// 解決に使った `fs` と `dest_dir` をそのまま運ぶのは、完了時点でアクティブペインが別へ移って
-/// いても、**投入元の場所へ**複製を投げるため（受信側で引き直すと別の FS へ投げうる）。
+/// 解決に使った `fs` をそのまま運ぶのは、完了時点でアクティブペインが別へ移っていても、
+/// **投入元の場所へ**複製を投げるため（受信側で引き直すと別の FS へ投げうる）。複製先は
+/// 項目ごとに `DuplicateItem::dest_dir` が持つ（#2261）。
 pub struct DuplicateNameResolvedPayload {
     pub job_id: JobId,
     pub pane_index: usize,
@@ -624,9 +629,7 @@ pub struct DuplicateNameResolvedPayload {
     pub view_id: crate::application::roles_updater::ViewId,
     /// 複製する項目と解決した名前。要求と同順・同数（#1427）。
     pub items: Vec<DuplicateItem>,
-    /// 複製先フォルダー（FS 境界形）。
-    pub dest_dir: PathBuf,
-    /// 複製元と `dest_dir` が属する FS。
+    /// 複製元と各項目の `dest_dir` が属する FS。
     pub fs: Arc<dyn FileSystem>,
 }
 
@@ -1364,7 +1367,6 @@ impl JobManager {
     pub fn request_duplicate_items(
         &self,
         items: Vec<DuplicateItem>,
-        dest_dir: PathBuf,
         fs: Arc<dyn FileSystem>,
         hwnd: Option<WindowHandle>,
         acl: crate::domain::acl::AclAction,
@@ -1374,7 +1376,6 @@ impl JobManager {
         }
         Some(self.submit(Box::new(DuplicateJob {
             items,
-            dest_dir,
             fs,
             hwnd: hwnd.map(|h| h.0),
             acl,

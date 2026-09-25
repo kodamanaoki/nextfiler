@@ -193,8 +193,8 @@ pub enum OperationRecord {
     /// 同じ理由で不誠実になる。
     Duplicate {
         fs: Arc<dyn FileSystem>,
-        /// 複製先フォルダー（FS 境界形）。Redo の投入先。
-        dest_dir: PathBuf,
+        /// 複製先フォルダーは `items` の各 `item.dest_dir` が項目ごとに持つ（#2261）。Redo の
+        /// 投入先もそこから引く。
         items: Vec<DuplicateRecordItem>,
     },
     /// ショートカット（`.lnk`）作成（#590）。`items` は `(リンク先, 生成した .lnk)` の対。
@@ -467,9 +467,8 @@ pub struct PendingCreateFile {
 /// パスを消しに行き、`Z` は「対象がありません」で 1 段だけ進む。
 pub struct PendingDuplicate {
     pub fs: Arc<dyn FileSystem>,
-    /// 複製先フォルダー（FS 境界形）。Redo の投入先。
-    pub dest_dir: PathBuf,
-    /// 投入した項目。実績と `source` で突き合わせる。
+    /// 投入した項目。実績と `source` で突き合わせる。複製先は各項目の `dest_dir` が持つ
+    /// （#2261）。
     pub items: Vec<crate::application::job_manager::DuplicateItem>,
 }
 
@@ -503,11 +502,7 @@ fn build_duplicate_record(
     if items.is_empty() {
         return None;
     }
-    Some(OperationRecord::Duplicate {
-        fs: pd.fs,
-        dest_dir: pd.dest_dir,
-        items,
-    })
+    Some(OperationRecord::Duplicate { fs: pd.fs, items })
 }
 
 /// リンク作成の投入時に保持し、完了通知の `TransferUndoInfo`（実際に作れた `(出所, 生成した
@@ -2053,13 +2048,8 @@ impl UndoController {
             // 複製の Redo: 記録した項目を同じ名前で作り直す（#1427）。名前は解決済みのものを
             // そのまま使う——Undo でごみ箱へ送った後なので空いており、採番し直すと Redo の
             // 結果が元と別名になる。
-            OperationRecord::Duplicate {
-                fs,
-                dest_dir,
-                items,
-            } => jm.request_duplicate_items(
+            OperationRecord::Duplicate { fs, items } => jm.request_duplicate_items(
                 items.iter().map(|i| i.item.clone()).collect(),
-                dest_dir.clone(),
                 fs.clone(),
                 hwnd,
                 copy_acl,
@@ -5038,16 +5028,18 @@ mod tests {
 
     // ─── 複製（#1427）───────────────────────────────────────────────────────
 
-    /// `(複製元, 生成する名前)` から投入項目を組む。
+    /// `(複製元, 生成する名前)` から投入項目を組む。複製先は複製元の親フォルダー（このテスト
+    /// 群はすべて同じ親を持つ通常ビューの形なので、ここから導いてよい）。
     fn dup_item(source: &str, new_name: &str) -> crate::application::job_manager::DuplicateItem {
+        let source = PathBuf::from(source);
+        let dest_dir = crate::domain::virtual_path::VirtualPath::from_physical(
+            source.parent().unwrap().to_path_buf(),
+        );
         crate::application::job_manager::DuplicateItem {
-            source: PathBuf::from(source),
-            display_name: PathBuf::from(source)
-                .file_name()
-                .unwrap()
-                .to_string_lossy()
-                .into_owned(),
+            display_name: source.file_name().unwrap().to_string_lossy().into_owned(),
+            source,
             new_name: new_name.to_string(),
+            dest_dir,
         }
     }
 
@@ -5059,7 +5051,6 @@ mod tests {
     fn duplicate_record_keeps_only_the_items_that_were_created() {
         let pending = PendingDuplicate {
             fs: local_with(vec![]),
-            dest_dir: PathBuf::from("C:\\dir"),
             items: vec![
                 dup_item("C:\\dir\\a.txt", "a~1.txt"),
                 dup_item("C:\\dir\\b.txt", "b~1.txt"),
@@ -5103,7 +5094,6 @@ mod tests {
     fn duplicate_record_is_absent_when_nothing_was_created() {
         let pending = PendingDuplicate {
             fs: local_with(vec![]),
-            dest_dir: PathBuf::from("C:\\dir"),
             items: vec![dup_item("C:\\dir\\a.txt", "a~1.txt")],
         };
         assert!(build_duplicate_record(pending, None).is_none());
@@ -5118,21 +5108,18 @@ mod tests {
         }];
         let local = OperationRecord::Duplicate {
             fs: local_with(vec![]),
-            dest_dir: PathBuf::from("C:\\dir"),
             items: items.clone(),
         };
         assert!(local.is_undoable());
         // クラウド（ごみ箱能力なし）は Undo の削除が恒久削除になるため不可。
         let cloud = OperationRecord::Duplicate {
             fs: Arc::new(MockFileSystem::new(vec![])),
-            dest_dir: PathBuf::from("C:\\dir"),
             items,
         };
         assert!(!cloud.is_undoable());
         // 実績が空なら消す対象が無い。
         let empty = OperationRecord::Duplicate {
             fs: local_with(vec![]),
-            dest_dir: PathBuf::from("C:\\dir"),
             items: vec![],
         };
         assert!(!empty.is_undoable());
@@ -5154,7 +5141,6 @@ mod tests {
         ];
         let rec = |fs| OperationRecord::Duplicate {
             fs,
-            dest_dir: PathBuf::from("C:\\dir"),
             items: items.clone(),
         };
         let created = vec!["C:\\dir\\a~1.txt", "C:\\dir\\b~1.txt"];
@@ -5176,6 +5162,80 @@ mod tests {
             &rec(local_with(vec![sources[0]])),
             HistoryDirection::Redo
         ));
+    }
+
+    /// #2261: 複製の Redo は**項目ごとの** `dest_dir` を保って再投入すること。バッチの
+    /// `dest_dir` を 1 つだけ持ち回っていた頃の形へ戻す変異では、2 件目が 1 件目の宛先へ
+    /// 再投入されて赤になる。
+    #[test]
+    fn redo_of_duplicate_resubmits_each_items_dest_dir() {
+        let (mut state, _cfg) = make_window_state();
+        let window = HWND(std::ptr::null_mut());
+        state.services.job_manager = Some(JobManager::new(
+            state.services.file_operation_notifier.clone(),
+        ));
+        let fs =
+            Arc::new(MockFileSystem::new(vec!["C:\\a\\x.txt", "C:\\b\\y.txt"]).shell_actionable());
+        state.ui.undo.redo_stack.push(
+            OperationRecord::Duplicate {
+                fs: fs.clone(),
+                items: vec![
+                    DuplicateRecordItem {
+                        item: dup_item("C:\\a\\x.txt", "x~1.txt"),
+                        created: PathBuf::from("C:\\a\\x~1.txt"),
+                    },
+                    DuplicateRecordItem {
+                        item: dup_item("C:\\b\\y.txt", "y~1.txt"),
+                        created: PathBuf::from("C:\\b\\y~1.txt"),
+                    },
+                ],
+            }
+            .into(),
+        );
+
+        UndoController::perform_redo(&mut state, window);
+
+        crate::tests::wait::until(
+            || {
+                fs.get_calls()
+                    .iter()
+                    .filter(|c| {
+                        matches!(
+                            c,
+                            crate::tests::mocks::file_system_mock::CallLog::DuplicateItem(..)
+                        )
+                    })
+                    .count()
+                    >= 2
+            },
+            "複製の Redo による再作成ジョブ（2 件）",
+        );
+        let calls: Vec<(PathBuf, PathBuf, String)> = fs
+            .get_calls()
+            .into_iter()
+            .filter_map(|c| match c {
+                crate::tests::mocks::file_system_mock::CallLog::DuplicateItem(src, dest, name) => {
+                    Some((src, dest, name))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            calls,
+            vec![
+                (
+                    PathBuf::from("C:\\a\\x.txt"),
+                    PathBuf::from("C:\\a"),
+                    "x~1.txt".to_string()
+                ),
+                (
+                    PathBuf::from("C:\\b\\y.txt"),
+                    PathBuf::from("C:\\b"),
+                    "y~1.txt".to_string()
+                ),
+            ],
+            "各項目が自分の dest_dir へ再投入されること"
+        );
     }
 
     // ─── リンク（#1342）───────────────────────────────────────────────────────
@@ -5569,7 +5629,6 @@ mod tests {
         state.ui.undo.undo_stack.push(
             OperationRecord::Duplicate {
                 fs: fs.clone(),
-                dest_dir: PathBuf::from("C:\\dir"),
                 items: vec![
                     DuplicateRecordItem {
                         item: dup_item("C:\\dir\\a.txt", "a~1.txt"),

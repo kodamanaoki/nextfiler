@@ -44,11 +44,28 @@ fn run_job(
 }
 
 /// 呼び出し側が用意したキャンセルトークンでジョブを実行する（解決の**途中で**キャンセルされる
-/// 状況を作るため）。対象は複数渡せる（#1427）。
+/// 状況を作るため）。対象は複数渡せる（#1427）。全項目が同じ `dest_dir` を持つ場合の薄い包み。
 fn run_job_with_token(
     fs: Arc<dyn crate::domain::FileSystem>,
     dest_dir: &str,
     display_names: &[&str],
+    token: &AtomicBool,
+) -> Vec<DuplicateNameResolvedPayload> {
+    run_job_multi_dest(
+        fs,
+        &display_names
+            .iter()
+            .map(|name| (dest_dir, *name))
+            .collect::<Vec<_>>(),
+        token,
+    )
+}
+
+/// 項目ごとに違う `dest_dir` を持たせてジョブを実行する（#2261）。`items` は
+/// `(複製先, 表示名)`。
+fn run_job_multi_dest(
+    fs: Arc<dyn crate::domain::FileSystem>,
+    items: &[(&str, &str)],
     token: &AtomicBool,
 ) -> Vec<DuplicateNameResolvedPayload> {
     let notifier = Arc::new(CapturingNotifier::default());
@@ -56,11 +73,18 @@ fn run_job_with_token(
         request: DuplicateNameResolveRequest {
             pane_index: 0,
             view_id: ViewId(1),
-            items: display_names
+            items: items
                 .iter()
-                .map(|name| (PathBuf::from(dest_dir).join(name), name.to_string()))
+                .map(|(dest_dir, name)| {
+                    (
+                        PathBuf::from(dest_dir).join(name),
+                        name.to_string(),
+                        crate::domain::virtual_path::VirtualPath::from_physical(PathBuf::from(
+                            dest_dir,
+                        )),
+                    )
+                })
                 .collect(),
-            dest_dir: PathBuf::from(dest_dir),
             fs,
         },
         duplicate_name_notifier: notifier.clone(),
@@ -101,7 +125,10 @@ fn resolves_next_free_name_on_hierarchical_fs() {
     // 投入元の識別子と複製先はそのまま運ぶ（受信側の陳腐化判定と投入に要る）。
     assert_eq!(payloads[0].job_id, JobId::from_raw(7));
     assert_eq!(payloads[0].view_id, ViewId(1));
-    assert_eq!(payloads[0].dest_dir, PathBuf::from("C:\\dir"));
+    assert_eq!(
+        payloads[0].items[0].dest_dir,
+        crate::domain::virtual_path::VirtualPath::from_physical(PathBuf::from("C:\\dir"))
+    );
     assert_eq!(payloads[0].items[0].display_name, "foo.txt");
     assert_eq!(
         payloads[0].items[0].source,
@@ -252,5 +279,57 @@ fn resolution_runs_on_the_job_not_the_caller() {
     assert!(
         fs.get_calls().len() > calls_before,
         "一意名の判定は FS への問い合わせを伴うべき"
+    );
+}
+
+/// #2261: 宛先が違う項目どうしは**別々に**予約集合を持つこと。1 つの予約集合で畳むと、
+/// 別フォルダーの同名どうしが互いを避け合って片方が余計に採番されてしまう
+/// （`a.txt` が両方とも `a~1.txt` のはずが、片方だけ `a~2.txt` になる）。
+#[test]
+fn names_are_resolved_per_destination() {
+    let fs = Arc::new(MockFileSystem::new(vec![
+        "C:\\dir1\\a.txt",
+        "C:\\dir2\\a.txt",
+    ]));
+    let token = AtomicBool::new(false);
+    let payloads = run_job_multi_dest(fs, &[("C:\\dir1", "a.txt"), ("C:\\dir2", "a.txt")], &token);
+
+    assert_eq!(payloads.len(), 1);
+    let names: Vec<&str> = payloads[0]
+        .items
+        .iter()
+        .map(|i| i.new_name.as_str())
+        .collect();
+    assert_eq!(
+        names,
+        vec!["a~1.txt", "a~1.txt"],
+        "別の宛先どうしは互いの採番を避け合わないこと"
+    );
+}
+
+/// #2261: 既存名の判定（`name_exists`）は**その項目自身の**複製先に対して行うこと。他の項目
+/// の宛先を使って判定すると、まだ何も無い側の宛先にまで既存物の採番がにじむ。
+#[test]
+fn existence_is_asked_against_each_items_own_parent() {
+    // dir1 には `a.txt` と `a~1.txt` が既にある（次は `a~2.txt`）。
+    // dir2 には `a.txt` しかない（次は `a~1.txt`）。
+    let fs = Arc::new(MockFileSystem::new(vec![
+        "C:\\dir1\\a.txt",
+        "C:\\dir1\\a~1.txt",
+        "C:\\dir2\\a.txt",
+    ]));
+    let token = AtomicBool::new(false);
+    let payloads = run_job_multi_dest(fs, &[("C:\\dir1", "a.txt"), ("C:\\dir2", "a.txt")], &token);
+
+    assert_eq!(payloads.len(), 1);
+    let names: Vec<&str> = payloads[0]
+        .items
+        .iter()
+        .map(|i| i.new_name.as_str())
+        .collect();
+    assert_eq!(
+        names,
+        vec!["a~2.txt", "a~1.txt"],
+        "各項目は自分の複製先だけを見て採番すること"
     );
 }

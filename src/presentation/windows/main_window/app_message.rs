@@ -702,9 +702,8 @@ pub enum ModalDialogKind {
     /// 対象が 1 件のときだけ出る（複数件は解決済みの名前をそのまま使う）。この入力が
     /// **承認を兼ねる**ので、`before_copy` の確認は重ねない。
     DuplicateName {
+        /// 複製先（＝対象と同じフォルダー）は `item.dest_dir` が持つ（#2261）。
         item: Box<crate::application::job_manager::DuplicateItem>,
-        /// 複製先（＝対象と同じフォルダー）。
-        dest_dir: std::path::PathBuf,
         fs: std::sync::Arc<dyn crate::domain::FileSystem>,
         /// 投入元のペイン。タグ追従（#1319）の出所をここから引く。
         pane_index: usize,
@@ -715,8 +714,8 @@ pub enum ModalDialogKind {
     /// 来るのは複数件だけ。承認を出す場所は `FileOperationController::confirm_duplicate` の
     /// 1 か所のままで、**モーダルを回す枝だけ**が投函へ回る。
     DuplicateConfirm {
+        /// 複製先（項目ごと）は各要素の `dest_dir` が持つ（#2261）。
         items: Vec<crate::application::job_manager::DuplicateItem>,
-        dest_dir: std::path::PathBuf,
         fs: std::sync::Arc<dyn crate::domain::FileSystem>,
         pane_index: usize,
     },

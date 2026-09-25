@@ -257,6 +257,15 @@ pub enum TagFollowPlan {
         /// 消えた項目の `(FS, FS 境界パス)` → その項目の同一性キー。
         sources: TagSourceKeys,
     },
+    /// 複製（#1319 / #2261）。コピーと同じく実績の `(出所, 生成物)` 対から宛先キーを組むが、
+    /// **宛先が項目ごとに違いうる**点が [`Transfer`](Self::Transfer) と異なる——検索結果からの
+    /// 複製は項目ごとに親フォルダーが違うため。階層再現（`rel_dir`）は複製に無い。
+    Duplicate {
+        /// 出所の `(FS, 境界パス)` → その項目の同一性キー。
+        sources: TagSourceKeys,
+        /// 出所の境界パス（`DuplicateItem::source`）→ その項目の複製先ロケーション。
+        dest_dirs: HashMap<PathBuf, VirtualPath>,
+    },
 }
 
 impl TagFollowPlan {
@@ -288,7 +297,9 @@ impl TagFollowPlan {
     /// 計画が 1 件も対象を持たないか。空なら登録しない（完了時の突き合わせが無駄になる）。
     pub fn is_empty(&self) -> bool {
         match self {
-            Self::Transfer { sources, .. } | Self::Forget { sources } => sources.is_empty(),
+            Self::Transfer { sources, .. }
+            | Self::Forget { sources }
+            | Self::Duplicate { sources, .. } => sources.is_empty(),
             Self::BatchRename { sources } => sources.is_empty(),
             Self::Rename { key, .. } => key.is_empty(),
         }
@@ -338,36 +349,20 @@ impl TagFollowPlan {
                 let Some(info) = info else {
                     return Vec::new();
                 };
-                if info.item_src_fs.len() != info.items.len() {
-                    log::error!(
-                        "タグ追従: 実績の出所 FS の列（{}）が項目数（{}）と合わないため追従しない",
-                        info.item_src_fs.len(),
-                        info.items.len()
-                    );
-                    return Vec::new();
-                }
-                let mut changes = Vec::new();
-                for ((src, dest), fs) in info.items.iter().zip(&info.item_src_fs) {
-                    let from = match sources.get(fs.0.as_ref(), src) {
-                        Some(from) => from.clone(),
-                        // 展開（#1984 / #1439）で子へ分かれた項目。配置から出所キーを組み直す。
-                        None => match descended_source_key(
-                            sources,
-                            fs.0.as_ref(),
-                            &info.descended_placements,
-                            src,
-                        ) {
-                            Some(key) => key,
-                            None => continue, // 導けない（一覧が所在を載せていた等）は対象外。
-                        },
-                    };
+                resolve_transfer_like(store, &keys, info, sources, *is_move, |src| {
                     let rel = rel_dirs.get(src).map(Vec::as_slice).unwrap_or(&[]);
-                    let Some(to) = transferred_identity_key(dest_dir, rel, dest) else {
-                        continue; // 宛先の同一性キーを導けない（フラット ID のクラウド）。
-                    };
-                    changes.extend(subtree_changes(store, &keys, &from, &to, *is_move));
-                }
-                changes
+                    Some((dest_dir, rel))
+                })
+            }
+            Self::Duplicate { sources, dest_dirs } => {
+                let Some(info) = info else {
+                    return Vec::new();
+                };
+                // 複製はコピー（`is_move: false`）で、階層再現（`rel_dir`）を持たない。宛先は
+                // 項目ごと（`dest_dirs`）——検索結果からの複製は項目ごとに親が違いうる（#2261）。
+                resolve_transfer_like(store, &keys, info, sources, false, |src| {
+                    dest_dirs.get(src).map(|dest_dir| (dest_dir, &[][..]))
+                })
             }
             Self::Rename { key, new_name } => {
                 let Some(to) = renamed_identity_key(key, new_name) else {
@@ -424,6 +419,57 @@ impl TagFollowPlan {
             }
         }
     }
+}
+
+/// [`TagFollowPlan::Transfer`] / [`TagFollowPlan::Duplicate`] が共有する、実績の
+/// `(出所, 生成物)` 対から宛先キーを組んで移動 / 複写する変更列を作るループ（#2261）。
+///
+/// 両者の違いは**宛先の引き方だけ**——`Transfer` は全項目が同じ `dest_dir` を使い、
+/// `Duplicate` は項目（出所の境界パス）ごとに違う宛先を持ちうる。ここへ切り出す前は同じ
+/// ループが 2 か所に複製されていて、`item_src_fs` の長さ検査・展開の出所キー復元
+/// （[`descended_source_key`]）・`transferred_identity_key` の呼び出しが 1 つ増えるたびに
+/// 2 度直す必要があった。
+///
+/// `dest_dir_for` は出所の境界パスから `(宛先ロケーション, rel_dir セグメント列)` を返す。
+/// `None` を返した項目は宛先を導けないので対象外（複製で `dest_dirs` に無い項目など）。
+fn resolve_transfer_like<'a>(
+    store: &TagManager,
+    keys: &[String],
+    info: &crate::application::job_manager::TransferUndoInfo,
+    sources: &TagSourceKeys,
+    is_move: bool,
+    dest_dir_for: impl Fn(&Path) -> Option<(&'a VirtualPath, &'a [String])>,
+) -> Vec<TagKeyChange> {
+    if info.item_src_fs.len() != info.items.len() {
+        log::error!(
+            "タグ追従: 実績の出所 FS の列（{}）が項目数（{}）と合わないため追従しない",
+            info.item_src_fs.len(),
+            info.items.len()
+        );
+        return Vec::new();
+    }
+    let mut changes = Vec::new();
+    for ((src, dest), fs) in info.items.iter().zip(&info.item_src_fs) {
+        let from = match sources.get(fs.0.as_ref(), src) {
+            Some(from) => from.clone(),
+            // 展開（#1984 / #1439）で子へ分かれた項目。配置から出所キーを組み直す。
+            None => {
+                match descended_source_key(sources, fs.0.as_ref(), &info.descended_placements, src)
+                {
+                    Some(key) => key,
+                    None => continue, // 導けない（一覧が所在を載せていた等）は対象外。
+                }
+            }
+        };
+        let Some((dest_dir, rel)) = dest_dir_for(src) else {
+            continue; // 宛先を導けない項目（複製で `dest_dirs` に無い等）は対象外。
+        };
+        let Some(to) = transferred_identity_key(dest_dir, rel, dest) else {
+            continue; // 宛先の同一性キーを導けない（フラット ID のクラウド）。
+        };
+        changes.extend(subtree_changes(store, keys, &from, &to, is_move));
+    }
+    changes
 }
 
 /// 展開（`Descend::Flatten` / `Descend::Lift`）で子へ分かれた項目の出所キーを、投入時の表
@@ -715,6 +761,70 @@ mod tests {
             vec![red.clone()]
         );
         assert_eq!(store.assigned_ids(&url(r"D:\dst\a.txt")), vec![red]);
+    }
+
+    /// #2261: 複製は出所ごとに違う宛先を追従できること。検索結果からの複製は項目ごとに親
+    /// フォルダーが違うため、1 つの `dest_dir` を全項目へ使い回す `Transfer` の形では表せない。
+    #[test]
+    fn duplicate_plan_uses_each_sources_own_destination() {
+        let (store, red, _) = store_with(&[&url(r"C:\dir1\a.txt"), &url(r"C:\dir2\b.txt")]);
+        let fs = mock_fs();
+        let plan = TagFollowPlan::Duplicate {
+            sources: TagSourceKeys::single_fs(
+                fs.clone(),
+                [
+                    (PathBuf::from(r"C:\dir1\a.txt"), url(r"C:\dir1\a.txt")),
+                    (PathBuf::from(r"C:\dir2\b.txt"), url(r"C:\dir2\b.txt")),
+                ]
+                .into_iter()
+                .collect(),
+            ),
+            dest_dirs: [
+                (PathBuf::from(r"C:\dir1\a.txt"), physical(r"C:\dir1")),
+                (PathBuf::from(r"C:\dir2\b.txt"), physical(r"C:\dir2")),
+            ]
+            .into_iter()
+            .collect(),
+        };
+
+        let changes = plan.resolve(
+            &store,
+            true,
+            Some(&info(
+                vec![
+                    (
+                        PathBuf::from(r"C:\dir1\a.txt"),
+                        PathBuf::from(r"C:\dir1\a~1.txt"),
+                    ),
+                    (
+                        PathBuf::from(r"C:\dir2\b.txt"),
+                        PathBuf::from(r"C:\dir2\b~1.txt"),
+                    ),
+                ],
+                vec![SourceFs(fs.clone()), SourceFs(fs.clone())],
+                Vec::new(),
+                Vec::new(),
+                HashMap::new(),
+            )),
+        );
+        assert!(apply_all(&store, &changes));
+
+        // 出所のタグは残ったまま（複製はコピー）、それぞれ**自分の**宛先にも付くこと。
+        // 全項目を 1 つの宛先へまとめる変異では、b~1.txt が dir1 の下（誤ったキー）へ付いて
+        // ここが赤になる。
+        assert_eq!(
+            store.assigned_ids(&url(r"C:\dir1\a.txt")),
+            vec![red.clone()]
+        );
+        assert_eq!(
+            store.assigned_ids(&url(r"C:\dir1\a~1.txt")),
+            vec![red.clone()]
+        );
+        assert_eq!(
+            store.assigned_ids(&url(r"C:\dir2\b.txt")),
+            vec![red.clone()]
+        );
+        assert_eq!(store.assigned_ids(&url(r"C:\dir2\b~1.txt")), vec![red]);
     }
 
     /// 宛先の名前は**実績**から取る。一意名の解決（`a (2).txt`）はワーカー側で起きるので、

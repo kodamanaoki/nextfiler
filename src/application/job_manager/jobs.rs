@@ -2008,9 +2008,9 @@ impl FileJob for MoveJob {
 
 pub struct DuplicateJob {
     /// 複製する項目。1 件でも複数でも同じ形（#1427）。名前は投入前に
-    /// [`DuplicateNameResolveJob`] が解決済みで、バッチ内で重複しないことが保証されている。
+    /// [`DuplicateNameResolveJob`] が解決済みで、宛先ごとに重複しないことが保証されている
+    /// （#2261 で宛先が項目ごとになった）。
     pub items: Vec<super::DuplicateItem>,
-    pub dest_dir: PathBuf,
     pub fs: Arc<dyn FileSystem>,
     pub hwnd: Option<isize>,
     /// 複製先のアクセス権へ加える調整（#1583）。**コピーと同じ設定**（`copy_acl`）から来る
@@ -2023,9 +2023,17 @@ impl FileJob for DuplicateJob {
         file_op::DUPLICATE_ITEM
     }
 
-    /// 複製は出所も宛先も `dest_dir` の FS（同じ場所）なので、宛先だけで足りる。
+    /// 出所も宛先も `fs` の中（同じ FS）なので、項目ごとの宛先だけで足りる（#2261）。
+    /// 同じフォルダーへ複製する項目が複数あっても、宛先キーは 1 つに畳む。
     fn resource_keys(&self) -> Vec<ResourceKey> {
-        vec![resource_key_of(self.fs.as_ref(), &self.dest_dir)]
+        let mut keys: Vec<ResourceKey> = Vec::new();
+        for item in &self.items {
+            let key = resource_key_of(self.fs.as_ref(), &item.dest_dir.fs_boundary_path());
+            if !keys.iter().any(|k| super::scheduler::conflicts(k, &key)) {
+                keys.push(key);
+            }
+        }
+        keys
     }
 
     /// 各項目を順に複製し、**実際に作れた分**を Undo 基盤へ運ぶ（#1427）。
@@ -2077,9 +2085,10 @@ impl FileJob for DuplicateJob {
                 break;
             }
             report_named_item_progress(ctx, total, i, item.display_name.clone());
+            let dest_dir = item.dest_dir.fs_boundary_path();
             let (made, res) = w.duplicate_item(
                 &item.source,
-                &self.dest_dir,
+                &dest_dir,
                 &item.new_name,
                 self.hwnd,
                 Some(ctx.cancellation_token),
@@ -2095,7 +2104,7 @@ impl FileJob for DuplicateJob {
                 );
                 created.push((
                     item.source.clone(),
-                    crate::domain::fs_boundary_path::join_child(&self.dest_dir, &item.new_name),
+                    crate::domain::fs_boundary_path::join_child(&dest_dir, &item.new_name),
                 ));
             }
             match res {
@@ -2168,15 +2177,16 @@ pub struct DuplicateNameResolveRequest {
     pub pane_index: usize,
     /// 投入元のタブ。受信側が現在の active tab と照合して陳腐化を判定する。
     pub view_id: crate::application::roles_updater::ViewId,
-    /// 複製する項目の `(パス（FS 境界形）, 表示名)`。一意名は表示名を基底に作る。パス由来の
-    /// `file_name()` を使わないのは、Google Drive / Box では既定名が file_id になるため
-    /// （#1087 以前からの規約）。複数選択（#1427）でも 1 要求にまとめる——1 件ごとに要求を
-    /// 分けると、UI 側が待ちを 1 つしか持たない設計（連打の破棄）と噛み合わない。
-    pub items: Vec<(PathBuf, String)>,
-    /// 複製先フォルダー（FS 境界形）。階層パスの FS なら `source.parent()` と一致するが、
-    /// フラット ID の FS では導出できないので明示的に運ぶ。
-    pub dest_dir: PathBuf,
-    /// 複製元と `dest_dir` が属する FS。
+    /// 複製する項目の `(パス（FS 境界形）, 表示名, 複製先フォルダー)`。一意名は表示名を基底に
+    /// 作る。パス由来の `file_name()` を使わないのは、Google Drive / Box では既定名が file_id
+    /// になるため（#1087 以前からの規約）。複数選択（#1427）でも 1 要求にまとめる——1 件ごとに
+    /// 要求を分けると、UI 側が待ちを 1 つしか持たない設計（連打の破棄）と噛み合わない。
+    ///
+    /// 複製先は**項目ごと**に持つ（#2261）。検索結果からの複製は項目ごとに親フォルダーが違い、
+    /// 通常ビューでは全項目が同じ値（ペインのカレント）を持つ。階層パスの FS なら
+    /// `source.parent()` と一致するが、フラット ID の FS では導出できないので明示的に運ぶ。
+    pub items: Vec<(PathBuf, String, crate::domain::virtual_path::VirtualPath)>,
+    /// 複製元と各項目の複製先が属する FS。
     pub fs: Arc<dyn FileSystem>,
 }
 
@@ -2222,11 +2232,45 @@ impl FileJob for DuplicateNameResolveJob {
         // 確保済みの名前は FS の名前同値規則で畳む（PR#1744 レビュー P2）。既存名の判定
         // （`name_exists`）が畳むのに確保集合だけ生の文字列で比べると、Box で `foo~2.txt` と
         // `FOO~2.txt` を別物と見なして同じ名前を 2 つ投入する。
-        let display_names: Vec<String> = req.items.iter().map(|(_, name)| name.clone()).collect();
-        let unique_names =
-            resolve_duplicate_names(&display_names, req.fs.name_equivalence(), |n| {
-                !cancelled() && name_exists(req.fs.as_ref(), &req.dest_dir, n)
-            });
+        //
+        // **予約集合は宛先ごとに独立させる**（#2261）。検索結果からの複製は項目ごとに親が
+        // 違いうるので、1 つの予約集合で畳むと別フォルダーの同名どうしが互いを避け合い、
+        // 片方が余計に採番されてしまう。宛先（`VirtualPath` の等値）でグループ化し、
+        // グループごとに `resolve_duplicate_names` を呼ぶ——出現順は元の並びを保つ。
+        struct DestGroup {
+            dest_dir: crate::domain::virtual_path::VirtualPath,
+            boundary: PathBuf,
+            indices: Vec<usize>,
+            display_names: Vec<String>,
+        }
+        let mut groups: Vec<DestGroup> = Vec::new();
+        for (idx, (_, name, dest_dir)) in req.items.iter().enumerate() {
+            match groups.iter_mut().find(|g| &g.dest_dir == dest_dir) {
+                Some(g) => {
+                    g.indices.push(idx);
+                    g.display_names.push(name.clone());
+                }
+                None => groups.push(DestGroup {
+                    dest_dir: dest_dir.clone(),
+                    boundary: dest_dir.fs_boundary_path(),
+                    indices: vec![idx],
+                    display_names: vec![name.clone()],
+                }),
+            }
+        }
+        let mut resolved_names: Vec<Option<String>> = vec![None; req.items.len()];
+        for group in &groups {
+            if cancelled() {
+                break;
+            }
+            let unique_names =
+                resolve_duplicate_names(&group.display_names, req.fs.name_equivalence(), |n| {
+                    !cancelled() && name_exists(req.fs.as_ref(), &group.boundary, n)
+                });
+            for (idx, name) in group.indices.iter().zip(unique_names) {
+                resolved_names[*idx] = Some(name);
+            }
+        }
         // 解決後の確認。応答しない FS で長く待った後の結果は、その間にユーザーが移動していれば
         // 捨てる（通知すると今いる場所と無関係な複製ダイアログが突然開く）。打ち切った探索の
         // 中途半端な名前を通知しないのも、この確認の役目。
@@ -2241,14 +2285,16 @@ impl FileJob for DuplicateNameResolveJob {
                 items: req
                     .items
                     .iter()
-                    .zip(unique_names)
-                    .map(|((source, display_name), new_name)| super::DuplicateItem {
-                        source: source.clone(),
-                        display_name: display_name.clone(),
-                        new_name,
-                    })
+                    .zip(resolved_names)
+                    .map(
+                        |((source, display_name, dest_dir), new_name)| super::DuplicateItem {
+                            source: source.clone(),
+                            display_name: display_name.clone(),
+                            new_name: new_name.unwrap_or_default(),
+                            dest_dir: dest_dir.clone(),
+                        },
+                    )
                     .collect(),
-                dest_dir: req.dest_dir.clone(),
                 fs: req.fs.clone(),
             },
         );

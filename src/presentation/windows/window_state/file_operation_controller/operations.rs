@@ -6809,9 +6809,10 @@ impl FileOperationController {
             return;
         }
         // 複製先は「いま開いているフォルダー」。GD のフラット ID パス (`gdrive://{id}`) では
-        // `src.parent()` が複製先を導けないため、現在ディレクトリを明示的に渡す。複製先も
-        // FS 境界のパスで渡す（接続型で正規 URL になるのを避ける）。
-        let dest_dir = pane.get_current_path().fs_boundary_path();
+        // `src.parent()` が複製先を導けないため、現在ディレクトリを明示的に渡す。項目ごとに
+        // 持つのは、検索結果からの複製が項目ごとに親フォルダーを違えるため（#2261）——通常
+        // ビューでは全項目が同じ値になる。
+        let dest_dir = pane.get_current_path().clone();
         let (view_id, fs) = (pane.active_tab().view_id, pane.get_current_fs());
         // 複製先が読み取り専用（アーカイブ等）なら作れない（#1328）。一意名の解決ジョブを投げる
         // **前**に弾く——通すと名前を訊くダイアログまで開いてから失敗する。
@@ -6828,8 +6829,10 @@ impl FileOperationController {
         let job_id = jm.request_resolve_duplicate_name(DuplicateNameResolveRequest {
             pane_index: active_idx,
             view_id,
-            items,
-            dest_dir,
+            items: items
+                .into_iter()
+                .map(|(path, name)| (path, name, dest_dir.clone()))
+                .collect(),
             fs,
         });
         state.ui.in_flight_duplicate_name = Some((active_idx, job_id));
@@ -6872,21 +6875,15 @@ impl FileOperationController {
         }
 
         match Self::confirm_duplicate(state, payload.items) {
-            DuplicateApproval::Approved(items) => Self::submit_duplicate(
-                state,
-                window,
-                items,
-                payload.dest_dir,
-                payload.fs,
-                payload.pane_index,
-            ),
+            DuplicateApproval::Approved(items) => {
+                Self::submit_duplicate(state, window, items, payload.fs, payload.pane_index)
+            }
             // 複数件の確認（#1924）。`MessageBoxW` も OS の中で `AppMessage` を配送するので、
             // 名前入力と同じく投函する（#1957）。
             DuplicateApproval::AskConfirm(items) => Self::post_modal(
                 window,
                 ModalDialogKind::DuplicateConfirm {
                     items,
-                    dest_dir: payload.dest_dir,
                     fs: payload.fs,
                     pane_index: payload.pane_index,
                 },
@@ -6897,7 +6894,6 @@ impl FileOperationController {
                 window,
                 ModalDialogKind::DuplicateName {
                     item: Box::new(item),
-                    dest_dir: payload.dest_dir,
                     fs: payload.fs,
                     pane_index: payload.pane_index,
                 },
@@ -6906,8 +6902,9 @@ impl FileOperationController {
         }
     }
 
-    /// 複製のタグ追従計画（#1319）。複製元と複製先は同じフォルダーなので、宛先も出所も
-    /// 投入元ペインの現在地。
+    /// 複製のタグ追従計画（#1319）。通常ビューでは複製元と複製先は同じフォルダー（投入元
+    /// ペインの現在地）だが、宛先は**項目ごと**に持つ（#2261）——検索結果からの複製は項目ごとに
+    /// 親フォルダーが違うため。
     ///
     /// `fs` は**ジョブへ渡すのと同じ** FS（#2073）。実績（`TransferUndoInfo::item_src_fs`）は
     /// `DuplicateJob::fs` で返るので、表の鍵もそれと同じ値から組む——ペインから引き直すと、
@@ -6928,9 +6925,7 @@ impl FileOperationController {
             .panes
             .get(pane_index)?
             .get_current_path();
-        Some(crate::application::tag_follow::TagFollowPlan::Transfer {
-            is_move: false,
-            dest_dir: listing.clone(),
+        Some(crate::application::tag_follow::TagFollowPlan::Duplicate {
             sources: crate::application::tag_follow::TagSourceKeys::single_fs(
                 fs.clone(),
                 crate::application::tag_follow::source_keys(
@@ -6940,7 +6935,10 @@ impl FileOperationController {
                         .map(|i| (i.source.as_path(), i.display_name.as_str())),
                 ),
             ),
-            rel_dirs: std::collections::HashMap::new(),
+            dest_dirs: items
+                .iter()
+                .map(|i| (i.source.clone(), i.dest_dir.clone()))
+                .collect(),
         })
     }
 
@@ -6995,7 +6993,6 @@ impl FileOperationController {
     pub(crate) unsafe fn confirm_duplicate_and_submit(
         window: HWND,
         items: Vec<crate::application::job_manager::DuplicateItem>,
-        dest_dir: PathBuf,
         fs: std::sync::Arc<dyn crate::domain::FileSystem>,
         pane_index: usize,
     ) {
@@ -7019,7 +7016,7 @@ impl FileOperationController {
             LayoutController::restore_focus(state);
             return;
         }
-        Self::submit_duplicate(state, window, items, dest_dir, fs, pane_index);
+        Self::submit_duplicate(state, window, items, fs, pane_index);
     }
 
     /// 複製名の入力ダイアログを開く（[`ModalDialogKind::DuplicateName`] の配送先, #1942）。
@@ -7033,7 +7030,6 @@ impl FileOperationController {
     pub(crate) unsafe fn open_duplicate_name(
         window: HWND,
         item: crate::application::job_manager::DuplicateItem,
-        dest_dir: PathBuf,
         fs: std::sync::Arc<dyn crate::domain::FileSystem>,
         pane_index: usize,
     ) {
@@ -7069,7 +7065,7 @@ impl FileOperationController {
             return;
         };
         let items = vec![crate::application::job_manager::DuplicateItem { new_name, ..item }];
-        Self::submit_duplicate(state, window, items, dest_dir, fs, pane_index);
+        Self::submit_duplicate(state, window, items, fs, pane_index);
     }
 
     /// 承認済みの複製を投入する（#1427）。
@@ -7077,7 +7073,6 @@ impl FileOperationController {
         state: &mut WindowState,
         window: HWND,
         items: Vec<crate::application::job_manager::DuplicateItem>,
-        dest_dir: PathBuf,
         fs: std::sync::Arc<dyn crate::domain::FileSystem>,
         pane_index: usize,
     ) {
@@ -7096,7 +7091,6 @@ impl FileOperationController {
         let pending =
             crate::presentation::windows::window_state::undo_controller::PendingDuplicate {
                 fs: fs.clone(),
-                dest_dir: dest_dir.clone(),
                 items: items.clone(),
             };
         // 複製はコピーなので、生成物にも出所のタグを付ける（#1319）。
@@ -7122,7 +7116,7 @@ impl FileOperationController {
         let job_id = Self::with_job_manager_history(
             state,
             Some(JobHistoryContext::ForwardDuplicate(pending)),
-            |jm| jm.request_duplicate_items(items, dest_dir, fs, Some(window.into()), copy_acl),
+            |jm| jm.request_duplicate_items(items, fs, Some(window.into()), copy_acl),
         );
         if let (Some(id), Some(plan)) = (job_id, follow) {
             UndoController::register_tag_follow(state, id, plan);

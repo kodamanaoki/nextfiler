@@ -224,7 +224,9 @@ pub enum CallLog {
     RemoveEmptyDir(PathBuf),
     CopyItems(Vec<PathBuf>, PathBuf),
     MoveItems(Vec<PathBuf>, PathBuf),
-    DuplicateItem(PathBuf, String),
+    /// `WritableFileSystem::duplicate_item`。`(複製元, 複製先ディレクトリ, 生成する名前)`。
+    /// 宛先まで記録する（#2261）のは、項目ごとに違う宛先が実際に FS へ届いたことを見るため。
+    DuplicateItem(PathBuf, PathBuf, String),
     /// `WritableFileSystem::create_link`（#1342）。`(宛先ディレクトリ, 名前, リンク先, 種別)`。
     /// **種別まで記録する**のは、`LinkMode` → `LinkKind` の落とし方がジョブを通って FS まで
     /// 届いたことをテストで突き合わせるため。
@@ -1482,6 +1484,7 @@ impl WritableFileSystem for MockFileSystem {
     ) -> (Option<PathBuf>, Result<(), AppError>) {
         self.calls.lock().unwrap().push(CallLog::DuplicateItem(
             src.to_path_buf(),
+            dest_dir.to_path_buf(),
             new_name.to_string(),
         ));
 

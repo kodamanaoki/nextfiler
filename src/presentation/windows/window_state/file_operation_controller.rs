@@ -2857,9 +2857,11 @@ mod tests {
                         name.rsplit_once('.').unwrap().0,
                         name.rsplit_once('.').unwrap().1
                     ),
+                    dest_dir: crate::domain::virtual_path::VirtualPath::from_physical(
+                        PathBuf::from(CLOUD_DIR),
+                    ),
                 })
                 .collect(),
-            dest_dir: PathBuf::from(CLOUD_DIR),
             fs,
         }
     }

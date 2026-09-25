@@ -355,8 +355,10 @@ fn a_duplicate_hands_the_copy_action_and_its_created_items_to_the_filesystem() {
             source: PathBuf::from("C:\\dir\\a.txt"),
             new_name: "a~1.txt".to_string(),
             display_name: "a.txt".to_string(),
+            dest_dir: crate::domain::virtual_path::VirtualPath::from_physical(PathBuf::from(
+                "C:\\dir",
+            )),
         }],
-        dest_dir: PathBuf::from("C:\\dir"),
         fs,
         hwnd: None,
         acl: AclAction::PreserveFromSource,

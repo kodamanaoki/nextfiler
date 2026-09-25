@@ -1746,12 +1746,9 @@ pub(crate) unsafe fn open_modal_dialog(
             }
             Kind::DuplicateConfirm {
                 items,
-                dest_dir,
                 fs,
                 pane_index,
-            } => FileOperationController::confirm_duplicate_and_submit(
-                hwnd, items, dest_dir, fs, pane_index,
-            ),
+            } => FileOperationController::confirm_duplicate_and_submit(hwnd, items, fs, pane_index),
             Kind::TagSweepConfirm { changes } => TagController::confirm_sweep_and_apply(hwnd, changes),
             Kind::TagManage => TagController::open_manage(hwnd),
             Kind::TagRules => TagController::open_rules(hwnd),
@@ -1841,12 +1838,9 @@ pub(crate) unsafe fn open_modal_dialog(
             }
             Kind::DuplicateName {
                 item,
-                dest_dir,
                 fs,
                 pane_index,
-            } => {
-                FileOperationController::open_duplicate_name(hwnd, *item, dest_dir, fs, pane_index)
-            }
+            } => FileOperationController::open_duplicate_name(hwnd, *item, fs, pane_index),
             Kind::TransferDestination {
                 is_move,
                 dest_pane_index,
