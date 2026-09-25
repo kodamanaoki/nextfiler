@@ -268,6 +268,57 @@ fn cancelled_token_aborts_without_writing_the_destination() {
     );
 }
 
+/// **書き出しの途中でキャンセルされたら、残りを書かずに止まり、宛先も一時ファイルも残さない。**
+///
+/// 以前は整形と書き込みの間にキャンセルを見ておらず、止めても最後まで走って宛先を置き換え、
+/// 成功扱いになっていた（PR レビュー指摘）。2 行目の「パス」を作る瞬間にトークンを立て、
+/// 3 行目以降が作られないこと・出力フォルダーが空のままであることを見る。
+#[test]
+fn cancellation_during_writing_stops_and_leaves_nothing_behind() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let targets = vec![
+        target_for(&fs, file_item("a.txt", 1, 0)),
+        target_for(&fs, file_item("b.txt", 1, 0)),
+        target_for(&fs, file_item("c.txt", 1, 0)),
+    ];
+    let token = Arc::new(AtomicBool::new(false));
+    let made = Arc::new(AtomicUsize::new(0));
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let dest = dir.path().join("out.csv");
+    let outcome = Arc::new(Mutex::new(ExportOutcome::default()));
+    let mut job = export_job(targets, dest.clone(), &outcome, false);
+    job.display_path = {
+        let token = token.clone();
+        let made = made.clone();
+        Arc::new(move |item: &FileItem| {
+            if made.fetch_add(1, Ordering::SeqCst) == 1 {
+                token.store(true, Ordering::SeqCst);
+            }
+            item.name.clone()
+        })
+    };
+
+    let result = run(&job, &token);
+
+    assert!(matches!(result, Err(AppError::OperationCancelled)));
+    assert_eq!(
+        made.load(Ordering::SeqCst),
+        2,
+        "キャンセル後の行まで作ってはならない"
+    );
+    let left: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert!(
+        left.is_empty(),
+        "宛先も一時ファイルも残してはならない: {left:?}"
+    );
+}
+
 /// 出力ファイルの中身は `render` の結果と一致する。
 #[test]
 fn output_file_matches_render_result() {

@@ -213,29 +213,44 @@ fn write_row(out: &mut Vec<u8>, values: &[String], separator: u8) {
 /// 先頭に BOM（`options.bom` のとき `EF BB BF`）→ 見出し行 → 各データ行の順。値の書き換え
 /// （数式化対策など）はしない——それをするなら Excel 側の設定で防ぐべきもので、ここで
 /// 利用者のデータを黙って変えると別の問題（先頭に `'` が付いたまま検索に混ざる等）になる。
+///
+/// ジョブは全体を 1 度に組まず、[`render_header`] と [`render_row`] で 1 行ずつ書き出す
+/// （大きな一覧を全件メモリに積まないため）。`render` はその 2 つを繋いだものと常に一致する。
 pub fn render(rows: &[ExportRow], options: &ExportOptions) -> Vec<u8> {
-    let separator: u8 = match options.format {
+    let mut out = render_header(options);
+    for row in rows {
+        out.extend_from_slice(&render_row(row, options));
+    }
+    out
+}
+
+fn separator_of(options: &ExportOptions) -> u8 {
+    match options.format {
         ExportFormat::Csv => b',',
         ExportFormat::Tsv => b'\t',
-    };
+    }
+}
 
+/// ファイルの先頭——BOM（`options.bom` のとき）と見出し行。
+pub fn render_header(options: &ExportOptions) -> Vec<u8> {
     let mut out = Vec::new();
     if options.bom {
         out.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
     }
-
     let headers: Vec<String> = options.columns.iter().map(|c| c.header_label()).collect();
-    write_row(&mut out, &headers, separator);
+    write_row(&mut out, &headers, separator_of(options));
+    out
+}
 
-    for row in rows {
-        let values: Vec<String> = options
-            .columns
-            .iter()
-            .map(|&c| field_value(row, c))
-            .collect();
-        write_row(&mut out, &values, separator);
-    }
-
+/// データ 1 行（CRLF 終端）。
+pub fn render_row(row: &ExportRow, options: &ExportOptions) -> Vec<u8> {
+    let values: Vec<String> = options
+        .columns
+        .iter()
+        .map(|&c| field_value(row, c))
+        .collect();
+    let mut out = Vec::new();
+    write_row(&mut out, &values, separator_of(options));
     out
 }
 

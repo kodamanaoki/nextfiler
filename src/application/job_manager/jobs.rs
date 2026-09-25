@@ -4352,35 +4352,62 @@ pub struct ExportListJob {
     pub outcome: Arc<Mutex<ExportOutcome>>,
 }
 
+/// 書き出しの途中経過。行は溜めずに 1 行ずつ一時ファイルへ書く（大きな一覧を全件メモリに
+/// 積まないため——PR レビュー指摘）。
+struct ExportSink<'a, W: std::io::Write> {
+    out: W,
+    options: &'a crate::application::list_export::ExportOptions,
+    rows: usize,
+    unreadable: usize,
+}
+
+/// 進捗の報告は `PROGRESS_EVERY` 行ごと（1 行ごとに文言を組むと、数百万行で無視できない）。
+const EXPORT_PROGRESS_EVERY: usize = 256;
+
 impl ExportListJob {
-    /// 対象 1 件ぶんの行を積み、`options.recursive` なら配下を深さ優先で追加する
-    /// （親の行の直後に子が並ぶ）。
-    fn append_target(
+    /// 1 行を書く。**書く前にキャンセルを確かめる**——整形・書き込みの途中でも止められる。
+    fn emit<W: std::io::Write>(
         &self,
-        target: &ExportTarget,
+        item: &FileItem,
         ctx: &JobContext,
-        rows: &mut Vec<crate::application::list_export::ExportRow>,
-        unreadable: &mut usize,
+        sink: &mut ExportSink<'_, W>,
     ) -> Result<(), AppError> {
         if ctx.cancellation_token.load(Ordering::Relaxed) {
             return Err(AppError::OperationCancelled);
         }
-        rows.push(crate::application::list_export::ExportRow::from_item(
-            &target.item,
-            (self.display_path)(&target.item),
-        ));
-        Self::report_collecting(ctx, rows.len());
+        let row =
+            crate::application::list_export::ExportRow::from_item(item, (self.display_path)(item));
+        sink.out
+            .write_all(&crate::application::list_export::render_row(
+                &row,
+                sink.options,
+            ))?;
+        sink.rows += 1;
+        if sink.rows % EXPORT_PROGRESS_EVERY == 1 {
+            Self::report_collecting(ctx, sink.rows);
+        }
+        Ok(())
+    }
 
+    /// 対象 1 件ぶんの行を書き、`options.recursive` なら配下を深さ優先で続ける
+    /// （親の行の直後に子が並ぶ）。
+    fn append_target<W: std::io::Write>(
+        &self,
+        target: &ExportTarget,
+        ctx: &JobContext,
+        sink: &mut ExportSink<'_, W>,
+    ) -> Result<(), AppError> {
+        self.emit(&target.item, ctx, sink)?;
         if !self.options.recursive || !target.item.is_dir() || target.item.is_reparse_point() {
             return Ok(());
         }
         let Some((fs, path)) = &target.source else {
             return Ok(());
         };
-        self.walk_children(fs.as_ref(), path, ctx, rows, unreadable)
+        self.walk_children(fs.as_ref(), path, ctx, sink)
     }
 
-    /// `dir` 配下を深さ優先で列挙し、名前の大文字小文字を無視した順で `rows` へ積む。
+    /// `dir` 配下を深さ優先で列挙し、名前の大文字小文字を無視した順で書く。
     ///
     /// 子の FS 上のパスは列挙が返した `item.path` をそのまま使う（
     /// [`super::flatten_descend::list_children`] と同じ形——`path.join` のような自前の連結を
@@ -4389,46 +4416,38 @@ impl ExportListJob {
     ///
     /// 列挙に失敗した枝は `unreadable` を増やして飛ばし、走査は続ける（`DuplicateScanJob::walk`
     /// と同じ——1 枝の失敗でエクスポート全体を諦めない）。
-    fn walk_children(
+    fn walk_children<W: std::io::Write>(
         &self,
         fs: &dyn FileSystem,
         dir: &Path,
         ctx: &JobContext,
-        rows: &mut Vec<crate::application::list_export::ExportRow>,
-        unreadable: &mut usize,
+        sink: &mut ExportSink<'_, W>,
     ) -> Result<(), AppError> {
         if ctx.cancellation_token.load(Ordering::Relaxed) {
             return Err(AppError::OperationCancelled);
         }
-        let mut sink = VecSink::default();
-        match fs.list_directory(dir, &mut sink, Some(ctx.cancellation_token)) {
+        let mut listing = VecSink::default();
+        match fs.list_directory(dir, &mut listing, Some(ctx.cancellation_token)) {
             Ok(()) => {}
             Err(AppError::OperationCancelled) => return Err(AppError::OperationCancelled),
             Err(e) => {
                 log::warn!("エクスポートの列挙に失敗（この枝は飛ばす）: {dir:?}: {e}");
-                *unreadable += 1;
+                sink.unreadable += 1;
                 return Ok(());
             }
         }
 
-        let mut children: Vec<FileItem> = sink
+        let mut children: Vec<FileItem> = listing
             .items
             .into_iter()
             .filter(|item| item.file_type != FileType::ParentDir)
             .collect();
         children.sort_by_key(|item| item.name.to_lowercase());
 
-        for item in children.drain(..) {
-            if ctx.cancellation_token.load(Ordering::Relaxed) {
-                return Err(AppError::OperationCancelled);
-            }
-            rows.push(crate::application::list_export::ExportRow::from_item(
-                &item,
-                (self.display_path)(&item),
-            ));
-            Self::report_collecting(ctx, rows.len());
+        for item in children {
+            self.emit(&item, ctx, sink)?;
             if item.is_dir() && !item.is_reparse_point() {
-                self.walk_children(fs, &item.path, ctx, rows, unreadable)?;
+                self.walk_children(fs, &item.path, ctx, sink)?;
             }
         }
         Ok(())
@@ -4446,25 +4465,6 @@ impl ExportListJob {
             byte_scope: ByteProgressScope::Item,
         });
     }
-
-    /// 一時ファイルへ書いてから `dest` へ差し替える。**中断・失敗時は `dest` に何も残さない**
-    /// ——書き込みの途中経過を見せると、壊れた（あるいは古い）出力を正しい結果と誤認する。
-    fn write_output(dest: &Path, data: &[u8]) -> Result<(), AppError> {
-        // 一時ファイルは必ず `dest` と同じフォルダーに作る——別のボリュームだと `persist`
-        // （rename）が跨げない。親の無い相対名は今のフォルダーが置き場所になる。
-        let parent = dest
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
-        {
-            use std::io::Write;
-            tmp.write_all(data)?;
-            tmp.as_file().sync_all()?;
-        }
-        tmp.persist(dest).map_err(|e| AppError::Io(e.error))?;
-        Ok(())
-    }
 }
 
 impl FileJob for ExportListJob {
@@ -4478,25 +4478,54 @@ impl FileJob for ExportListJob {
         JobLane::Concurrent
     }
 
+    /// 一時ファイルへ 1 行ずつ書いてから `dest` へ差し替える。**中断・失敗時は `dest` に
+    /// 何も残さない**——途中で `?` で抜けると `NamedTempFile` の drop が一時ファイルを消す。
+    /// 書き込みの途中経過を見せると、壊れた（あるいは古い）出力を正しい結果と誤認する。
     fn execute(&self, ctx: &JobContext) -> Result<(), AppError> {
-        let mut rows = Vec::new();
-        let mut unreadable = 0usize;
-        for target in &self.targets {
-            self.append_target(target, ctx, &mut rows, &mut unreadable)?;
-        }
+        use std::io::Write;
 
-        let data = crate::application::list_export::render(&rows, &self.options);
-
-        // 書き込みの直前にもキャンセルを確認する。ここで抜ければ一時ファイルすら作らない。
         if ctx.cancellation_token.load(Ordering::Relaxed) {
             return Err(AppError::OperationCancelled);
         }
-        Self::write_output(&self.dest, &data)?;
-
-        *self.outcome.lock().unwrap_or_else(|e| e.into_inner()) = ExportOutcome {
-            rows: rows.len(),
-            unreadable,
+        // 一時ファイルは必ず `dest` と同じフォルダーに作る——別のボリュームだと `persist`
+        // （rename）が跨げない。親の無い相対名は今のフォルダーが置き場所になる。
+        let parent = self
+            .dest
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+        let (rows, unreadable) = {
+            let mut sink = ExportSink {
+                out: std::io::BufWriter::new(tmp.as_file_mut()),
+                options: &self.options,
+                rows: 0,
+                unreadable: 0,
+            };
+            sink.out
+                .write_all(&crate::application::list_export::render_header(
+                    &self.options,
+                ))?;
+            for target in &self.targets {
+                self.append_target(target, ctx, &mut sink)?;
+            }
+            sink.out.flush()?;
+            (sink.rows, sink.unreadable)
         };
+        Self::report_collecting(ctx, rows);
+        // 同期の前後でも確かめる（遅い NAS では `sync_all` が長い）。確定（`persist`）の前に
+        // 止められたなら、一時ファイルを捨てて宛先には触れない。
+        if ctx.cancellation_token.load(Ordering::Relaxed) {
+            return Err(AppError::OperationCancelled);
+        }
+        tmp.as_file().sync_all()?;
+        if ctx.cancellation_token.load(Ordering::Relaxed) {
+            return Err(AppError::OperationCancelled);
+        }
+        tmp.persist(&self.dest).map_err(|e| AppError::Io(e.error))?;
+
+        *self.outcome.lock().unwrap_or_else(|e| e.into_inner()) =
+            ExportOutcome { rows, unreadable };
         Ok(())
     }
 }
