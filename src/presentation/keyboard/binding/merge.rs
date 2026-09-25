@@ -767,6 +767,16 @@ mod tests {
         }
         assert!(intercept_in_view_of(&table, KEY_EQUAL));
         assert!(!intercept_in_view_of(&table, KEY_CARET));
+        // `Shift` 段も載せ替え先へ付いていく（keyboard.md の「US では `Shift+=` が埋まり
+        // `Shift+^` が空く」の根拠）。
+        assert_eq!(
+            command_for_in(&table, Chord::shift(KEY_EQUAL), Scope::List),
+            Some(menu::IDM_PIN_FOLDER)
+        );
+        assert_eq!(
+            command_for_in(&table, Chord::shift(KEY_CARET), Scope::List),
+            None
+        );
         // 載せ替えはピン留めの 1 行だけ。他の束縛は既定表と同じ。
         let jis = as_tuples(super::super::BINDINGS);
         let us = as_tuples(&table);
