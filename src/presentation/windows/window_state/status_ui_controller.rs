@@ -625,6 +625,12 @@ impl StatusUiController {
             // 復元・全復元（#1326）はごみ箱を開いているときだけ意味を持つ。パスの形だけを
             // 見る判定なので、選択が動くたびに通るここへ入れても FS には触らない。
             in_recycle_bin: pane.get_current_path().is_recycle_bin(),
+            // 検索結果からの複製（#2261）。ごみ箱を基点にした検索は除く——複製先が導けず
+            // （`search_hit_parent` が `None`）、有効にしても実行側のトースト止まりになる。
+            // 判定はパスの形だけを見る（`VirtualPath::Search` / `is_recycle_bin`）ので、
+            // 選択が動くたびに通るここへ入れても FS には触らない。
+            in_search_view: matches!(pane.get_current_path(), VirtualPath::Search { .. })
+                && !pane.get_current_path().is_recycle_bin(),
             // ショートカット作成（#882）の生成先になれるのはローカルの実体フォルダーだけ。
             // 判定は実行時・コンテキストメニューと同じ 1 か所（`local_physical_dest_ok`）へ委ねる。
             local_dest: FileOperationController::local_physical_dest_ok(
@@ -1029,6 +1035,45 @@ mod tests {
                 query: Box::new(crate::domain::virtual_path::SearchQuery::new("report")),
             });
         assert!(!StatusUiController::command_context(&state).in_recycle_bin);
+    }
+
+    /// 検索結果（`VirtualPath::Search`）では複製を有効化する材料が立つが、ごみ箱を基点に
+    /// した検索では立たない（#2261）——複製先が導けない（`search_hit_parent` が `None`）ため。
+    #[test]
+    fn command_context_reports_in_search_view_except_over_the_recycle_bin() {
+        let mut state = create_test_state();
+
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .navigator
+            .set_current_path_for_test(VirtualPath::Search {
+                base: Box::new(VirtualPath::from_physical(std::path::PathBuf::from(
+                    r"C:\work",
+                ))),
+                query: Box::new(crate::domain::virtual_path::SearchQuery::new("report")),
+            });
+        assert!(StatusUiController::command_context(&state).in_search_view);
+
+        let bin = VirtualPath::from_shell(
+            crate::domain::virtual_path::RECYCLE_BIN_PARSING_NAME.to_string(),
+        );
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .navigator
+            .set_current_path_for_test(VirtualPath::Search {
+                base: Box::new(bin),
+                query: Box::new(crate::domain::virtual_path::SearchQuery::new("report")),
+            });
+        assert!(!StatusUiController::command_context(&state).in_search_view);
+
+        // 検索結果でない普通のフォルダーでは偽のまま。
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .navigator
+            .set_current_path_for_test(VirtualPath::from_physical(std::path::PathBuf::from(
+                r"C:\work",
+            )));
+        assert!(!StatusUiController::command_context(&state).in_search_view);
     }
 
     /// 読み取り専用 FS（アーカイブ等）を開いているとき、対象を書き換えるコマンドの可否は

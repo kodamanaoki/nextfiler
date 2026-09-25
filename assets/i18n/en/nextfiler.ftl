@@ -28,6 +28,7 @@ toast-pinned-removed-count = Removed { $count } pins
 toast-no-registered-folders = No registered folders
 toast-readonly-location = This location is read-only
 toast-synthetic-view-not-writable = Cannot create or duplicate items in search results or tag views
+toast-duplicate-parent-unknown = Cannot duplicate: the parent folder of some items could not be determined
 toast-transfer-masked-into-self = A folder with the held filter applied cannot be transferred into itself or its subfolders
 toast-transfer-excluded-into-self = A folder cannot be copied or moved with exclusions into itself or its subfolders
 toast-rename-pinned = Pinned items cannot be renamed
