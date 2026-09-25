@@ -2808,8 +2808,8 @@ fn real_case_path_keeps_the_junction_position() {
 }
 
 // ワイルドカードを含む入力を、パターンに当たった実在の別フォルダーへすり替えないこと。
-// 構成要素は `FindFirstFileW` へパターンとして渡るので、存在確認（`GetLongPathNameW`）より
-// 先に引く形へ変えるとここが落ちる。
+// 構成要素は `FindFirstFileW` へパターンとして渡る。守っているのは 2 段——存在確認
+// （`GetLongPathNameW` の失敗で打ち切る）と、大小を除いた一致の判定——で、両方を外すとここが落ちる。
 #[test]
 fn real_case_path_does_not_expand_wildcards() {
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
@@ -2822,12 +2822,36 @@ fn real_case_path_does_not_expand_wildcards() {
     }
 }
 
-// 存在しないパスは入力のまま返ること（`GetLongPathNameW` の失敗時と同じ契約）。
+// 存在しないパスは入力のまま返ること（`GetLongPathNameW` の失敗時と同じ契約）。途中まで実在する
+// パスでも、実在する前半を大小違いで書いた部分を直さない——直すなら構成要素を引いたということで、
+// 届かない共有では構成要素の数だけ待ちが重なる（`GetLongPathNameW` の失敗で打ち切っていない）。
 #[test]
 fn real_case_path_returns_missing_paths_unchanged() {
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
-    let typed = temp_dir.path().join("no_such_dir_2264").join("child");
+    let root = query::real_case_path(temp_dir.path());
+    std::fs::create_dir(root.join("NfExistingDir")).expect("Failed to create dir");
+
+    let typed = root.join("nfexistingdir").join("no_such_dir_2264");
     assert_eq!(query::real_case_path(&typed), typed);
+}
+
+// 8.3 短縮名で渡したパスも長い名前の実表記へ直ること（`canonicalize_path` の実体が
+// `real_case_path` に替わっても 8.3 展開を落とさない）。
+#[test]
+fn real_case_path_expands_short_names() {
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let root = query::real_case_path(temp_dir.path());
+    let long = root.join("NfShortNameExpand");
+    std::fs::create_dir(&long).expect("Failed to create dir");
+    let Some(short) = crate::infrastructure::win32_path::short_path(&long) else {
+        eprintln!("skip: 8.3 短縮名が生成されないボリューム");
+        return;
+    };
+    if short == long {
+        eprintln!("skip: 8.3 短縮名が生成されないボリューム");
+        return;
+    }
+    assert_eq!(query::real_case_path(&short), long, "{short:?}");
 }
 
 // 未対サロゲートを含む名前も落とさずに実表記へ直ること（#1563 の契約）。

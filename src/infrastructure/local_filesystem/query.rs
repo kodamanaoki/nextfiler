@@ -31,6 +31,11 @@ use windows::core::PCWSTR;
 /// `FileItem.path` や表示パスとしてアプリの中を流れるので、そこに接頭辞を混ぜると
 /// **同じフォルダーが経路によって別の文字列になる**。
 pub fn get_long_path_name(path: &Path) -> PathBuf {
+    try_long_path_name(path).unwrap_or_else(|| path.to_path_buf())
+}
+
+/// [`get_long_path_name`] の本体。`GetLongPathNameW` が失敗したら `None`（＝パスが無い・届かない）。
+fn try_long_path_name(path: &Path) -> Option<PathBuf> {
     // 相手は「アプリが手にしている実在の項目」なので `existing_item_wide`（#1719）。既定の
     // 変換だと `C:\dir\dotdir.` が隣の `dotdir` に解決され、**別のフォルダーの表記**を返す。
     let path_wide = win32_path::existing_item_wide(path);
@@ -38,12 +43,12 @@ pub fn get_long_path_name(path: &Path) -> PathBuf {
         // None を渡すと必要なバッファサイズ（null 終端含む）を返す
         let needed = GetLongPathNameW(PCWSTR(path_wide.as_ptr()), None);
         if needed == 0 {
-            return path.to_path_buf();
+            return None;
         }
         let mut buf = vec![0u16; needed as usize];
         let written = GetLongPathNameW(PCWSTR(path_wide.as_ptr()), Some(&mut buf));
         if written == 0 || written >= needed {
-            return path.to_path_buf();
+            return None;
         }
         buf.truncate(written as usize);
         win32_path::strip_verbatim_prefix(&buf)
@@ -51,7 +56,7 @@ pub fn get_long_path_name(path: &Path) -> PathBuf {
     // GetLongPathNameW はドライブレターのケーシングを変更しないため、
     // "X:\" 形式のパス先頭を大文字に正規化する。
     uppercase_drive_letter(&mut result);
-    PathBuf::from(OsString::from_wide(&result))
+    Some(PathBuf::from(OsString::from_wide(&result)))
 }
 
 /// パスをファイルシステム上の実際の表記（大文字小文字・8.3 短縮名の展開）へ直す（#2264）。
@@ -62,11 +67,15 @@ pub fn get_long_path_name(path: &Path) -> PathBuf {
 /// - **リンクの位置を保つ**。`FindFirstFileW` はリンクそのもののエントリを返すので、ジャンクション
 ///   やシンボリックリンクを経由するパスはリンクの名前のまま残る。`GetFinalPathNameByHandleW` を
 ///   使わないのはこのため（あちらは途中のリンクまで解決し、リンク先のパスを返す）。
-/// - 構成要素を `FindFirstFileW` へ**パターンとして**渡すことになるが、ワイルドカード
-///   （`*` `?` `<` `>` `"`）を含む入力はここまで来ない。先の `GetLongPathNameW` が成功した時点で
-///   全構成要素が実在する名前だと確定しており、それらの文字はファイル名に現れない（失敗すれば
-///   入力をそのまま返す）。そのうえで、差し替えるのは返った名前が元の名前と**大文字小文字を
-///   除いて一致したときだけ**にしてあり、別の項目の名前へすり替えることはない。
+/// - **`GetLongPathNameW` が失敗したら入力をそのまま返し、構成要素は引かない**。無いパスや
+///   届かない共有で構成要素の数だけ問い合わせを重ねない（不達の NAS では 1 回ごとに数十秒
+///   待つ）。途中まで実在するパスの前半だけを直すこともしない。
+/// - 構成要素は `FindFirstFileW` へ**パターンとして**渡るが、ワイルドカード（`*` `?` `<` `>` `"`）を
+///   含む入力はここまで来ない。`GetLongPathNameW` が成功した時点で全構成要素が実在する名前だと
+///   確定しており、それらの文字はファイル名に現れない。そのうえで、差し替えるのは返った名前が
+///   元の名前と**大文字小文字を除いて一致したときだけ**にしてある。
+/// - 大文字小文字を区別するディレクトリ（`fsutil file setCaseSensitiveInfo`）に大小違いの同名が
+///   並ぶ場合の答えは未実測（作成に管理者権限が要り測れていない）。
 /// - 引けなかった構成要素（権限不足など）は元の表記のまま残して先へ進む。UNC のサーバー名・共有名と
 ///   ドライブのルートには触らない。
 ///
@@ -74,7 +83,9 @@ pub fn get_long_path_name(path: &Path) -> PathBuf {
 pub fn real_case_path(path: &Path) -> PathBuf {
     use std::path::Component;
 
-    let long = get_long_path_name(path);
+    let Some(long) = try_long_path_name(path) else {
+        return path.to_path_buf();
+    };
     let mut components = long.components().peekable();
     let mut rebuilt = PathBuf::new();
     // 先頭の Prefix / RootDir はそのまま積む（ドライブのルートや `\\server\share` は引けない）。
