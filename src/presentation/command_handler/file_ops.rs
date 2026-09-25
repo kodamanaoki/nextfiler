@@ -221,6 +221,13 @@ dispatch_commands! {
         Self::open_file_type_summary(state, window, active_idx);
     }
 
+    // ファイル一覧のエクスポート（#1366）。対象はここで確定させ、ダイアログは投函してから
+    // 開く（#1957。オプションも保存先の選択もモーダルループを回す）。
+    menu::IDM_TOOLS_EXPORT_LIST => {
+        use crate::presentation::windows::window_state::ListExportController;
+        ListExportController::start(state, window, active_idx);
+    }
+
     // 重複ファイルの検索（#879）。走査ジョブを投げ、完了通知で結果ダイアログ → 削除へ繋ぐ。
     menu::IDM_TOOLS_FIND_DUPLICATES => {
         use crate::presentation::windows::window_state::DuplicateFinderController;

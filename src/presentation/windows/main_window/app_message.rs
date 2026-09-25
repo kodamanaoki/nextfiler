@@ -872,6 +872,15 @@ pub enum ModalDialogKind {
             crate::presentation::windows::window_state::duplicate_finder_controller::PendingDuplicateScan,
         >,
     },
+    /// 一覧の CSV/TSV エクスポート（#1366）。オプションダイアログ → 保存先の選択 → 投入。
+    ///
+    /// **対象は投函する側で確定させて値で運ぶ**（`FileTypeSummary` と同じ作法）。配送までに
+    /// 列挙の完了が挟まってモデルが入れ替わっても、書き出すのは押したときの一覧・チェック。
+    ExportList {
+        request: Box<
+            crate::presentation::windows::window_state::list_export_controller::ExportRequest,
+        >,
+    },
     /// フォルダー比較マークの条件選択（#861, ダイアログの投函は #1942）。
     ///
     /// 比較する 2 ペインも畳む索引も配送先が取り直す。

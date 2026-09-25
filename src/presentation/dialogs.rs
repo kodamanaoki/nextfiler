@@ -12,6 +12,7 @@ pub mod dialog_helper;
 pub mod dialog_theme;
 pub mod duplicate_dialog;
 pub mod exclude_pattern_dialog;
+pub mod export_list_dialog;
 pub mod file_operation_dialog;
 pub mod file_progress_dialog;
 pub mod file_type_summary_dialog;

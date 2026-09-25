@@ -246,6 +246,7 @@ menu-find-empty-folders = Find Empty Folders(&E)
 menu-folder-size = Calculate Folder Size(&Z)
 # File type summary (#1467). Y is the free mnemonic in the Tools menu.
 menu-file-type-summary = File Type Summary(&Y)...
+menu-export-list = Export File List(&L)...
 menu-file-verify = Verify Files(&V)...
 menu-find-duplicates = Find Duplicate Files(&D)...
 menu-open-terminal = Open Terminal Here(&T)
@@ -544,6 +545,7 @@ cmd-find-empty-folders = Find empty folders
 cmd-search-saved-filter = Search with Saved Filter
 cmd-folder-size = Calculate folder size (sum of contents)
 cmd-file-type-summary = File type summary (count and size by extension)
+cmd-export-list = Export file list (CSV / TSV)
 cmd-file-verify = Verify files (hashes and digital signatures)
 cmd-find-duplicates = Find duplicate files (matched by content)
 cmd-open-terminal = Open terminal here
@@ -1808,6 +1810,9 @@ toast-folder-size-no-target = No items selected to measure
 # File type summary (#1467). Nothing to count means no dialog: an empty table would only
 # ask the user to close it again.
 toast-file-type-summary-none = There is nothing to summarize
+toast-export-list-none = There is nothing to export
+toast-export-list-done = Exported { $count } items to { $file }
+toast-export-list-partial = Exported { $count } items to { $file } ({ $unreadable } folders could not be read; their contents are not included)
 
 # File verification (#643; signatures in #1240)
 progress-operation-hash-files = Verifying files...
@@ -2006,6 +2011,17 @@ export-list-col-size = Size
 export-list-col-modified = Modified
 export-list-col-created = Created
 export-list-col-attributes = Attributes
+export-list-title = Export File List
+export-list-target-checked = Target: { $count } checked items
+export-list-target-all = Target: { $count } items in the list
+export-list-format-label = Format:
+export-list-bom = Add a UTF-8 BOM (for opening in Excel)
+export-list-columns-label = Columns:
+export-list-recursive = Include the contents of subfolders
+export-list-recursive-unavailable = Some items in this list cannot be descended into
+export-list-save-title = Save File List As
+export-list-filter-csv = CSV files
+export-list-filter-tsv = TSV files
 
 # File type summary (#1467). The breakdown of the current listing (or the checked items).
 file-type-summary-title = File Type Summary

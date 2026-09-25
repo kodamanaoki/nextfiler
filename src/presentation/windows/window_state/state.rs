@@ -376,6 +376,10 @@ pub struct UIState {
     /// と同じ理由——完了時にペインから読み直すと、別の FS で削除しにいく）。
     pub pending_duplicate_scan:
         HashMap<JobId, crate::presentation::windows::window_state::PendingDuplicateScan>,
+    /// 実行中の一覧エクスポート（#1366）の書き出しジョブごとの結果の受け皿と書き出し先。
+    /// 完了通知（`op_type = EXPORT_LIST`）でこのエントリを引き、件数をトーストに出す。
+    pub pending_export_list:
+        HashMap<JobId, crate::presentation::windows::window_state::PendingExportList>,
     /// 実行中の条件付き削除（#2240）の確認前走査ジョブごとの収集先と登録名・条件。完了通知
     /// （`op_type = COLLECT_FILTERED_DELETE`）でこのエントリを引き、確認ダイアログを出す。
     pub pending_filtered_delete:

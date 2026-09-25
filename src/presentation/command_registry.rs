@@ -1605,6 +1605,23 @@ pub const COMMANDS: &[Command] = &[
         enabled: always,
         checked: None,
     },
+    // ファイル一覧のエクスポート（#1366）。ファイルタイプサマリーと同じく**チェックが無ければ
+    // 今の一覧全体**を対象にするので `always`。列挙済みの項目を書き出すので FS の別でも絞らない
+    // （再帰で降りられない一覧ではダイアログ側で再帰だけを無効にする）。
+    Command {
+        id: menu::IDM_TOOLS_EXPORT_LIST,
+        name: "export-list",
+        name_key: "cmd-export-list",
+        menu_key: Some("menu-export-list"),
+        glyph: None,
+        accel_key: None,
+        aliases: &["csv", "tsv", "export"],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::FileOps,
+        enabled: always,
+        checked: None,
+    },
     // 重複ファイルの検索（#879）。**選択が無くても現在フォルダー配下を探す**ので `always`
     // （選択フォルダーがあればそれを起点にするだけで、選択は必須ではない）。FS の別では
     // 絞らない——`list_directory` と `open_read` があれば通り、持たない疑似 FS では走査の
