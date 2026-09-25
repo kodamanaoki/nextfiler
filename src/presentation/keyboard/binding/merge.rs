@@ -727,7 +727,10 @@ mod tests {
     }
 
     fn as_tuples(table: &[Binding]) -> Vec<(Chord, Scope, usize)> {
-        table.iter().map(|b| (b.chord, b.scope, b.command)).collect()
+        table
+            .iter()
+            .map(|b| (b.chord, b.scope, b.command))
+            .collect()
     }
 
     /// JIS・未設定・未知の値は既定表そのもの（載せ替えなし）。JIS 以外の配列で既定を
