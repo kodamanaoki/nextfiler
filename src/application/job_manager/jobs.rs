@@ -4462,11 +4462,13 @@ impl ExportListJob {
     /// 一時ファイルへ書いてから `dest` へ差し替える。**中断・失敗時は `dest` に何も残さない**
     /// ——書き込みの途中経過を見せると、壊れた（あるいは古い）出力を正しい結果と誤認する。
     fn write_output(dest: &Path, data: &[u8]) -> Result<(), AppError> {
-        let parent = dest.parent().filter(|p| !p.as_os_str().is_empty());
-        let mut tmp = match parent {
-            Some(dir) => tempfile::NamedTempFile::new_in(dir)?,
-            None => tempfile::NamedTempFile::new()?,
-        };
+        // 一時ファイルは必ず `dest` と同じフォルダーに作る——別のボリュームだと `persist`
+        // （rename）が跨げない。親の無い相対名は今のフォルダーが置き場所になる。
+        let parent = dest
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
         {
             use std::io::Write;
             tmp.write_all(data)?;

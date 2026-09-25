@@ -195,6 +195,7 @@ fn every_job_submission_path_sets_an_operation_label() {
         "src/presentation/windows/window_state/duplicate_finder_controller.rs";
     const FILTERED_DELETE: &str =
         "src/presentation/windows/window_state/file_operation_controller/filtered_delete.rs";
+    const LIST_EXPORT: &str = "src/presentation/windows/window_state/list_export_controller.rs";
 
     let found = collect_operation_label_assignments();
     let locations: BTreeSet<(String, String)> = found.into_iter().collect();
@@ -236,6 +237,8 @@ fn every_job_submission_path_sets_an_operation_label() {
         (DUPLICATE_FINDER, "start"),
         // 条件付き削除（#2240）の確認前走査。削除そのものは確認後に `submit_confirmed_delete`。
         (FILTERED_DELETE, "handle_delete_filtered"),
+        // 一覧エクスポート（#1366）。オプションと保存先を選んだ配送先がここへ合流して投入する。
+        (LIST_EXPORT, "submit"),
     ]
     .into_iter()
     .map(|(file, function)| (file.to_string(), function.to_string()))
