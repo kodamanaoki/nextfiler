@@ -171,6 +171,21 @@ fn unresolved_fs(cause: AppError) -> Arc<dyn FileSystem> {
     Arc::new(UnresolvedFileSystem::new(cause))
 }
 
+/// Physical パスをファイルシステム上の実際の表記（大文字小文字・8.3 短縮名の展開）へ直す。
+/// 例: 利用者が `c:\home` と入力しても `C:\home` になる。Physical 以外はそのまま返す。
+///
+/// **列挙より前に**呼び、直したパスで列挙する（#2260）。項目のパスは列挙に渡したディレクトリの
+/// `join(name)` で組まれるので、現在パスだけを直して列挙を入力どおりの表記で行うと、
+/// その 1 回の一覧だけ項目と現在パスの表記が食い違う。`VirtualPath::Physical` の等値は
+/// 大文字小文字を区別するため、F5 のマーク復元（`SelectionRestore::checked_paths`）が
+/// 全件外れてマークが黙って消えた（実機で確認）。
+fn canonical_physical(fs: &dyn FileSystem, path: VirtualPath) -> VirtualPath {
+    match path {
+        VirtualPath::Physical(p) => VirtualPath::Physical(fs.canonicalize_path(&p)),
+        other => other,
+    }
+}
+
 impl Navigator {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -292,19 +307,14 @@ impl Navigator {
             .router
             .resolve(&path, &self.current_fs, &self.current_path)?;
 
+        // Physical パスを実表記へ直してから列挙する（#2260。理由は `canonical_physical`）。
+        let path = canonical_physical(next_fs.as_ref(), path);
+
         // そのパスでリスト取得ができるか試みる
         let items = collect_directory(next_fs.as_ref(), &path.to_fs_path())?;
 
         // 成功した場合のみ状態を更新
         self.current_fs = next_fs;
-
-        // Physical パスをファイルシステム上の実際の表記（大文字小文字含む）に正規化する。
-        // 例: ユーザーが "c:\home" と入力しても "C:\home" として格納される。
-        let mut path = path;
-        if let VirtualPath::Physical(p) = &path {
-            let normalized = self.current_fs.canonicalize_path(p);
-            path = VirtualPath::Physical(normalized);
-        }
 
         // 共有リンク（/:f:/s/、/:f:/g/ 等）でナビゲートした場合、解決済みの正規 URL に差し替える。
         // 共有リンクのまま current_path に格納すると parent() が誤解析してしまうため。
@@ -498,7 +508,7 @@ impl Navigator {
         on_batch: Option<&dyn Fn(Vec<FileItem>, Option<NavCommit>)>,
     ) -> Result<PreparedListing, AppError> {
         // 確定パスの正規化を列挙の前に済ませ、初回バッチへ同梱する確定情報を組み立てる
-        // (#557)。列挙自体は従来どおり `req.path.to_fs_path()` を使うため挙動は不変。
+        // (#557)。列挙は実表記へ直したパス（`listing_path`）で行う（#2260）。
         // Push と Settle（新規タブの初回列挙, #2013）のみ set_path と同じパス正規化を行う。
         // Back/Forward/Replace は履歴/現在の正規化済みパスをそのまま使う（既存の apply_path /
         // list_current 挙動）。
@@ -509,15 +519,19 @@ impl Navigator {
         // `NavCommit.path` は `StreamingSink::push_batch` で、完了時の `PreparedListing.path`
         // は列挙後にそれぞれ解決する（canonicalize / resolve_virtual_path は Physical /
         // GoogleDrive 専用でキャッシュ非依存のため従来どおり列挙前に済ませる）。
-        let path = if matches!(req.kind, NavKind::Push | NavKind::Settle) {
-            let mut path = req.path.clone();
-            if let VirtualPath::Physical(p) = &path {
-                let normalized = req.fs.canonicalize_path(p);
-                path = VirtualPath::Physical(normalized);
-            }
-            req.fs.resolve_virtual_path(path)
+        //
+        // `listing_path` に `resolve_virtual_path` を掛けないのは、GoogleDrive の親補完が
+        // 列挙に渡すパスの形まで変えてしまうため。列挙へ持ち込むのは実表記の補正だけにする。
+        let settles = matches!(req.kind, NavKind::Push | NavKind::Settle);
+        let listing_path = if settles {
+            canonical_physical(req.fs.as_ref(), req.path.clone())
         } else {
             req.path.clone()
+        };
+        let path = if settles {
+            req.fs.resolve_virtual_path(listing_path.clone())
+        } else {
+            listing_path.clone()
         };
         let commit = NavCommit {
             path: path.clone(),
@@ -534,7 +548,7 @@ impl Navigator {
             visibility: req.visibility.clone(),
         };
         req.fs
-            .list_directory(&req.path.to_fs_path(), &mut sink, cancel)?;
+            .list_directory(&listing_path.to_fs_path(), &mut sink, cancel)?;
         // 共有リンクを正規 URL へ解決する（`list_directory` がキャッシュを埋めた後）。
         // 非共有パスでは no-op。初回バッチ commit と同一 fs・同一キャッシュで解決するため
         // `begin_navigation` と `commit_navigation` で同一値になる (#772 / #557)。
@@ -1240,6 +1254,142 @@ mod tests {
             first_commit.path, canonical,
             "初回バッチの確定パスが正規化前のまま"
         );
+    }
+
+    /// 実表記が `C:\tmp\Src` の 1 フォルダーだけを持つ FS（#2260）。`canonicalize_path` は
+    /// 大文字小文字を問わずこのフォルダーを実表記へ直し、`list_directory` は**渡されたパスを
+    /// 記録して**、実 FS と同じく `dir.join(name)` で項目のパスを組む。
+    struct ActualCaseFs {
+        listed: std::sync::Mutex<Vec<PathBuf>>,
+    }
+    impl ActualCaseFs {
+        const ACTUAL: &'static str = r"C:\tmp\Src";
+        fn new() -> Self {
+            Self {
+                listed: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+        fn listed(&self) -> Vec<PathBuf> {
+            self.listed.lock().unwrap().clone()
+        }
+    }
+    impl FileSystem for ActualCaseFs {
+        fn list_directory(
+            &self,
+            path: &std::path::Path,
+            sink: &mut dyn ListingSink,
+            _cancel: Option<&AtomicBool>,
+        ) -> Result<(), AppError> {
+            self.listed.lock().unwrap().push(path.to_path_buf());
+            sink.push_batch(vec![FileItem::new(
+                "a.txt".into(),
+                path.join("a.txt"),
+                crate::domain::file_system::FileType::File,
+                0,
+                None,
+                0,
+            )]);
+            Ok(())
+        }
+        fn canonicalize_path(&self, path: &std::path::Path) -> PathBuf {
+            if path.to_string_lossy().eq_ignore_ascii_case(Self::ACTUAL) {
+                PathBuf::from(Self::ACTUAL)
+            } else {
+                path.to_path_buf()
+            }
+        }
+        fn exists(&self, _: &std::path::Path) -> bool {
+            true
+        }
+        fn list_drives(&self) -> Result<Vec<String>, AppError> {
+            Ok(vec![])
+        }
+        fn get_item(&self, _: &std::path::Path) -> Result<FileItem, AppError> {
+            unimplemented!()
+        }
+    }
+
+    /// Push / Settle は**実表記へ直したパスで列挙する**（#2260）。入力どおりの表記で列挙すると、
+    /// その 1 回の一覧だけ項目のパスが現在パスと大文字小文字で食い違い、F5 のマーク復元が
+    /// 全件外れる（実機で確認）。
+    ///
+    /// 落ちる条件: 列挙に `req.path`（入力どおり）を渡す退行。項目の親と確定パスが一致しない。
+    #[test]
+    fn push_and_settle_list_with_the_canonical_path() {
+        let typed = VirtualPath::from_physical(PathBuf::from(r"C:\TMP\SRC"));
+        let actual = PathBuf::from(ActualCaseFs::ACTUAL);
+        for kind in [NavKind::Push, NavKind::Settle] {
+            let fs = Arc::new(ActualCaseFs::new());
+            let req = NavigationRequest {
+                path: typed.clone(),
+                fs: fs.clone(),
+                kind,
+                target_name: None,
+                visibility: VisibilityFilter::default(),
+            };
+            let captured: std::cell::RefCell<Vec<(Vec<FileItem>, Option<NavCommit>)>> =
+                std::cell::RefCell::new(Vec::new());
+            let on_batch = |items: Vec<FileItem>, commit: Option<NavCommit>| {
+                captured.borrow_mut().push((items, commit))
+            };
+            let prepared = Navigator::list_for_request(&req, None, Some(&on_batch)).unwrap();
+
+            assert_eq!(
+                fs.listed(),
+                vec![actual.clone()],
+                "{kind:?}: 列挙が入力どおりの表記"
+            );
+            assert_eq!(prepared.path, VirtualPath::Physical(actual.clone()));
+            for item in &prepared.items {
+                assert_eq!(
+                    item.path.parent(),
+                    Some(actual.as_path()),
+                    "{kind:?}: 完了時の項目のパスが現在パスと食い違う"
+                );
+            }
+            // 逐次表示の初回バッチも同じ表記（こちらが先に一覧へ出る）。
+            let (first_items, first_commit) = captured.into_inner().into_iter().next().unwrap();
+            assert_eq!(
+                first_commit.expect("初回バッチに NavCommit が無い").path,
+                VirtualPath::Physical(actual.clone())
+            );
+            assert_eq!(first_items[0].path, actual.join("a.txt"), "{kind:?}");
+        }
+
+        // 対照: Replace は現在パス（正規化済みが前提）をそのまま列挙する。
+        let fs = Arc::new(ActualCaseFs::new());
+        let req = NavigationRequest {
+            path: typed.clone(),
+            fs: fs.clone(),
+            kind: NavKind::Replace,
+            target_name: None,
+            visibility: VisibilityFilter::default(),
+        };
+        Navigator::list_for_request(&req, None, None).unwrap();
+        assert_eq!(
+            fs.listed(),
+            vec![PathBuf::from(r"C:\TMP\SRC")],
+            "対照が成立していない（Replace が正規化した）"
+        );
+    }
+
+    /// 同期の `set_path` も実表記へ直したパスで列挙する（#2260）。落ちる条件は上と同じ。
+    #[test]
+    fn set_path_lists_with_the_canonical_path() {
+        let fs = Arc::new(ActualCaseFs::new());
+        let mut nav = make_navigator(fs.clone(), r"C:\tmp", vec![]);
+        let actual = PathBuf::from(ActualCaseFs::ACTUAL);
+
+        let items = nav
+            .set_path(VirtualPath::from_physical(PathBuf::from(r"C:\TMP\SRC")))
+            .unwrap();
+
+        assert_eq!(fs.listed(), vec![actual.clone()], "列挙が入力どおりの表記");
+        assert_eq!(
+            nav.get_current_path(),
+            &VirtualPath::Physical(actual.clone())
+        );
+        assert_eq!(items[0].path, actual.join("a.txt"));
     }
 
     /// 列挙スキャンの途中で `cancel` が立った場合、`list_for_request` は確定結果
