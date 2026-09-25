@@ -306,6 +306,16 @@ pub struct AppConfig {
     /// 取りこぼすため）、`BTreeMap<String, String>` で「chord → コマンド名」として持つ。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keybindings: Option<BTreeMap<String, String>>,
+    /// 既定キーバインドを選ぶキーボード配列（#1529）。[`KeyboardLayout::as_config_value`] の
+    /// 文字列（`"jis"` / `"us"`）で保存する。
+    ///
+    /// `None` の場合、初回起動時に実際のキーボード配列を判定してこのフィールドに保存する
+    /// （[`zip_filename_encoding`](Self::zip_filename_encoding) と同じ形）。以後は保存値に従い、
+    /// キーボードを差し替えても勝手に書き換えない。`[keybindings]` の明示指定はこの上に重なる。
+    /// 未知の値は JIS 扱い（[`KeyboardLayout::from_config_value`]）。enum ではなく文字列で持つ
+    /// のは、綴り違い 1 つで `AppConfig` 全体のデシリアライズを落とさないため（#1446）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keyboard_layout: Option<String>,
     /// ZIP のエントリ名復号に使う Windows コードページ番号。
     ///
     /// ZIP 仕様は UTF-8 フラグ未設定時のファイル名エンコーディングを規定しておらず、
@@ -2110,6 +2120,39 @@ impl EditorMultiple {
             Self::Focused => "focused",
             Self::Together => "together",
             Self::Separate => "separate",
+        }
+    }
+}
+
+/// 既定キーバインドの配列差を選ぶキーボード配列（#1529）。[`AppConfig::keyboard_layout`] の
+/// 解釈済みの形。
+///
+/// 束縛テーブルは仮想キーコードで持つので、配列で変わるのは記号キーの刻印と位置だけ。
+/// 既定表（`binding::BINDINGS`）は JIS 前提で、US ではその差分だけを載せ替える。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum KeyboardLayout {
+    /// 日本語（JIS）配列。既定表そのもの。JIS でも US でもない配列もここへ寄せる
+    /// （既定表の挙動を変えない）。
+    #[default]
+    Jis,
+    /// 英語（US / ANSI）配列。
+    Us,
+}
+
+impl KeyboardLayout {
+    /// `keyboard_layout` の文字列を解釈する。未知の値・未設定は [`Jis`](Self::Jis)。
+    pub fn from_config_value(value: Option<&str>) -> Self {
+        match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+            Some("us") => Self::Us,
+            _ => Self::Jis,
+        }
+    }
+
+    /// config へ書き出す文字列。[`from_config_value`](Self::from_config_value) の逆。
+    pub fn as_config_value(self) -> &'static str {
+        match self {
+            Self::Jis => "jis",
+            Self::Us => "us",
         }
     }
 }
@@ -5687,6 +5730,39 @@ nonexistent-group = "#FFFFFF"
         // None（未設定）なら skip_serializing_if で書き出されない。
         let empty_toml = toml::to_string(&AppConfig::default()).expect("serialize");
         assert!(!empty_toml.contains("keybindings"), "{empty_toml}");
+    }
+
+    #[test]
+    fn test_keyboard_layout_roundtrip_and_unknown_falls_back_to_jis() {
+        // #1529: 判定結果は文字列で保存され、読み戻して同じ配列になる。
+        for layout in [KeyboardLayout::Jis, KeyboardLayout::Us] {
+            let config = AppConfig {
+                keyboard_layout: Some(layout.as_config_value().to_string()),
+                ..Default::default()
+            };
+            let toml_str = toml::to_string(&config).expect("serialize");
+            let back: AppConfig = toml::from_str(&toml_str).expect("deserialize");
+            assert_eq!(
+                KeyboardLayout::from_config_value(back.keyboard_layout.as_deref()),
+                layout,
+                "{toml_str}"
+            );
+        }
+        // 未記載は None（＝初回判定の対象）で、書き出しもしない。
+        let empty: AppConfig = toml::from_str("").expect("deserialize");
+        assert_eq!(empty.keyboard_layout, None);
+        let empty_toml = toml::to_string(&AppConfig::default()).expect("serialize");
+        assert!(!empty_toml.contains("keyboard_layout"), "{empty_toml}");
+        // 大小は無視し、未知の値は設定全体を落とさず JIS 扱い。
+        assert_eq!(
+            KeyboardLayout::from_config_value(Some(" US ")),
+            KeyboardLayout::Us
+        );
+        let typo: AppConfig = toml::from_str("keyboard_layout = \"usa\"").expect("deserialize");
+        assert_eq!(
+            KeyboardLayout::from_config_value(typo.keyboard_layout.as_deref()),
+            KeyboardLayout::Jis
+        );
     }
 
     #[test]
