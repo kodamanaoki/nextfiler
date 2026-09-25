@@ -38,13 +38,23 @@
 //! 仮想キーコード（`VK_OEM_*`）で表現しており、JIS 物理配列前提の刻印（`:` / `^`）を持つ。
 //! 同じ `VK_OEM_1` は ANSI 配列では `;` の物理キーに対応するため、#41 のキーカスタマイズ UI で
 //! ユーザーへ提示する際は「仮想キーコード」と「物理配列に依存する刻印」を分けて扱う必要がある
-//! （本テーブルが持つのは仮想キーコード）。
+//! （本テーブルが持つのは仮想キーコード）。刻印だけでなく**物理位置もずれる**:
+//! `VK_OEM_7` は JIS では上段の `^`、US ではホーム段の `'` である。
+//!
+//! ## 配列別の既定（#1529）
+//!
+//! [`BINDINGS`] は JIS 前提の既定。配列で差が出るキーだけを [`layout_moves`] の差分表で
+//! 載せ替える（既定表を配列ごとに丸ごと 2 本持たない）。配列は初回起動時に判定して
+//! `config.toml` の `keyboard_layout` へ保存され、[`merge::build_effective`] が
+//! `[keybindings]` を重ねる**前**に差分を当てる（利用者の明示指定が最後に勝つ）。
+//! 差が出るのは実質 `^`（ピン留め）だけで、`:` は特殊段が `Shift` を見ないので US でも
+//! `;` / `:` のどちらでも届き、`/` と `\` は US でも同じ刻印。
 
 pub mod merge;
 pub mod parse;
 
 use super::constants::*;
-use crate::domain::config::AppConfig;
+use crate::domain::config::{AppConfig, KeyboardLayout};
 use crate::presentation::command_registry;
 use crate::presentation::components::menu;
 use std::sync::OnceLock;
@@ -415,6 +425,22 @@ pub fn command_for_name(name: &str) -> Option<&'static command_registry::Command
             .find(|(old, _)| command_registry::normalize_word(old) == q)
             .and_then(|&(_, id)| command_registry::by_id(id))
     })
+}
+
+/// US 配列での既定の載せ替え（#1529）。`(JIS 既定の chord, US での chord)`。
+///
+/// JIS の `^` キー（`VK_OEM_7`）は US ではホーム段の `'` になり、「修飾なし単独で押せる
+/// `^`」という設計意図（#657）が崩れる。載せ替え先は JIS の `^` キーと**同じ物理位置**の
+/// `=`（`VK_OEM_PLUS`、スキャンコード 0x0D）で、手の覚えがそのまま移る。載せ替え元の
+/// `VK_OEM_7` は US では空く（1 コマンドに 2 キーを占めさせない）。
+const US_MOVES: &[(Chord, Chord)] = &[(Chord::plain(KEY_CARET), Chord::plain(KEY_EQUAL))];
+
+/// 配列ごとの既定の載せ替え表（#1529）。JIS（と判定できなかった配列）は既定表そのもの。
+pub fn layout_moves(layout: KeyboardLayout) -> &'static [(Chord, Chord)] {
+    match layout {
+        KeyboardLayout::Jis => &[],
+        KeyboardLayout::Us => US_MOVES,
+    }
 }
 
 /// 実効束縛表。[`init_from_config`] が起動時に 1 度だけ設定する。未設定時は [`BINDINGS`]
@@ -1998,8 +2024,9 @@ mod tests {
                     VK_ESCAPE.0,
                     VK_BACK.0,
                 ])
-                // chord に書ける記号はこの 4 種だけ（`parse::key_to_vk`）。
-                .chain([KEY_BACKSLASH, KEY_COLON, KEY_CARET, KEY_SLASH]);
+                // chord に書ける記号はこの 5 種だけ（`parse::key_to_vk`）。`=` は US 配列の
+                // ピン留めの既定を書き表すために #1529 で加えた。
+                .chain([KEY_BACKSLASH, KEY_COLON, KEY_CARET, KEY_SLASH, KEY_EQUAL]);
             keys.flat_map(|k| [Chord::plain(k), Chord::shift(k)])
                 .collect()
         }

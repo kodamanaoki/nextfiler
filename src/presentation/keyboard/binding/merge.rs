@@ -34,7 +34,7 @@
 
 use super::parse;
 use super::{Binding, Chord, Scope};
-use crate::domain::config::AppConfig;
+use crate::domain::config::{AppConfig, KeyboardLayout};
 use crate::presentation::command_registry::user_entries;
 use crate::presentation::components::menu;
 
@@ -49,9 +49,18 @@ pub struct Effective {
 
 /// 既定表を `config.toml` の `[keybindings]` で上書きした実効束縛表を作る。
 ///
-/// 設定が無ければ既定（[`BINDINGS`](super::BINDINGS)）のクローンをそのまま返す。
+/// 既定は [`BINDINGS`](super::BINDINGS) に `keyboard_layout` の載せ替え
+/// （[`layout_moves`](super::layout_moves)、#1529）を当てたもの。`[keybindings]` が無ければ
+/// それをそのまま返す。
 pub fn build_effective(config: &AppConfig) -> Effective {
     let mut table: Vec<Binding> = super::BINDINGS.to_vec();
+    // 配列別の既定（#1529）。`[keybindings]` より先に当てるので、利用者の明示指定が勝つ。
+    let layout = KeyboardLayout::from_config_value(config.keyboard_layout.as_deref());
+    for &(from, to) in super::layout_moves(layout) {
+        for b in table.iter_mut().filter(|b| b.chord == from) {
+            b.chord = to;
+        }
+    }
     let mut user_aliases: Vec<String> = Vec::new();
     let Some(overrides) = config.keybindings.as_ref() else {
         return Effective {
@@ -703,6 +712,108 @@ mod tests {
         );
         assert_eq!(
             command_for_in(&table, Chord::plain(KEY_I), Scope::Tree),
+            Some(menu::IDM_EDIT_COPY)
+        );
+    }
+
+    // --- 配列別の既定（#1529） ---
+
+    fn config_with_layout(layout: Option<&str>, pairs: &[(&str, &str)]) -> AppConfig {
+        AppConfig {
+            keyboard_layout: layout.map(str::to_string),
+            keybindings: (!pairs.is_empty()).then(|| keybindings(pairs)),
+            ..Default::default()
+        }
+    }
+
+    fn as_tuples(table: &[Binding]) -> Vec<(Chord, Scope, usize)> {
+        table.iter().map(|b| (b.chord, b.scope, b.command)).collect()
+    }
+
+    /// JIS・未設定・未知の値は既定表そのもの（載せ替えなし）。JIS 以外の配列で既定を
+    /// 黙って変えないことを固定する。
+    #[test]
+    fn jis_unset_and_unknown_layouts_keep_the_default_table() {
+        for layout in [None, Some("jis"), Some("de")] {
+            let table = build_effective(&config_with_layout(layout, &[]));
+            assert_eq!(
+                as_tuples(&table),
+                as_tuples(super::super::BINDINGS),
+                "{layout:?}"
+            );
+        }
+    }
+
+    /// US ではピン留めが `^`（`VK_OEM_7`＝US の `'`）から `=`（JIS の `^` と同じ物理位置）へ
+    /// 移り、`VK_OEM_7` は空く。横取りも載せ替え後の表から導出される。
+    #[test]
+    fn us_layout_moves_pin_folder_to_equal() {
+        use super::super::intercept_in_view_of;
+        let table = build_effective(&config_with_layout(Some("us"), &[]));
+        for scope in [Scope::List, Scope::Tree] {
+            assert_eq!(
+                command_for_in(&table, Chord::plain(KEY_EQUAL), scope),
+                Some(menu::IDM_PIN_FOLDER),
+                "{scope:?}"
+            );
+            assert_eq!(
+                command_for_in(&table, Chord::plain(KEY_CARET), scope),
+                None,
+                "{scope:?}"
+            );
+        }
+        assert!(intercept_in_view_of(&table, KEY_EQUAL));
+        assert!(!intercept_in_view_of(&table, KEY_CARET));
+        // 載せ替えはピン留めの 1 行だけ。他の束縛は既定表と同じ。
+        let jis = as_tuples(super::super::BINDINGS);
+        let us = as_tuples(&table);
+        assert_eq!(jis.len(), us.len());
+        let changed: Vec<_> = jis.iter().zip(&us).filter(|(a, b)| a != b).collect();
+        assert_eq!(changed.len(), 1, "{changed:?}");
+    }
+
+    /// 載せ替え先は、既定表でどの修飾でも使われておらず、予約キーでもないこと。
+    /// 将来 `=` に既定を足すと、US で 2 つのコマンドが同じキーを取り合う前にここが落ちる。
+    #[test]
+    fn layout_move_targets_are_unused_in_the_default_table() {
+        use super::super::{BINDINGS, intercept_in_view_of, layout_moves, parse};
+        use crate::domain::config::KeyboardLayout;
+        for layout in [KeyboardLayout::Jis, KeyboardLayout::Us] {
+            for &(from, to) in layout_moves(layout) {
+                assert!(
+                    BINDINGS.iter().any(|b| b.chord == from),
+                    "{layout:?}: 載せ替え元 {from:?} が既定表に無い"
+                );
+                assert!(
+                    !BINDINGS.iter().any(|b| b.chord.key == to.key),
+                    "{layout:?}: 載せ替え先 {to:?} の仮想キーが既定表で使われている"
+                );
+                assert!(!intercept_in_view_of(BINDINGS, to.key), "{layout:?}");
+                assert!(!parse::is_reserved(to), "{layout:?}: {to:?} は予約キー");
+            }
+        }
+    }
+
+    /// `[keybindings]` の明示指定は載せ替えの後に重なるので、利用者の指定が勝つ。
+    #[test]
+    fn user_keybindings_win_over_the_layout_move() {
+        // `=` を無効化すれば US でもピン留めのキーは無くなる。
+        let table = build_effective(&config_with_layout(Some("us"), &[("=", "")]));
+        assert!(
+            !table.iter().any(|b| b.command == menu::IDM_PIN_FOLDER),
+            "{:?}",
+            as_tuples(&table)
+        );
+        // `^`（VK_OEM_7）へ書き戻せば、そのキーでも引ける。
+        let table = build_effective(&config_with_layout(Some("us"), &[("^", "pin-folder")]));
+        assert_eq!(
+            command_for_in(&table, Chord::plain(KEY_CARET), Scope::List),
+            Some(menu::IDM_PIN_FOLDER)
+        );
+        // `=` を別のコマンドへ割り当てれば、そちらが勝つ。
+        let table = build_effective(&config_with_layout(Some("us"), &[("=", "copy")]));
+        assert_eq!(
+            command_for_in(&table, Chord::plain(KEY_EQUAL), Scope::List),
             Some(menu::IDM_EDIT_COPY)
         );
     }

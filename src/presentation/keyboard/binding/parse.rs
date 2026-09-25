@@ -11,6 +11,10 @@
 //! `\`（[`KEY_BACKSLASH`] = `VK_OEM_5`）は **JIS 物理配列前提の刻印**。同じ仮想キーコードは
 //! ANSI 配列では別の刻印（例 `VK_OEM_1` は ANSI で `;`）になるため、ここで受け付ける記号は
 //! 「仮想キーコードに対応する JIS 刻印」であることに注意（[`binding`](super) 冒頭の設計メモ参照）。
+//!
+//! 例外は `=`（[`KEY_EQUAL`] = `VK_OEM_PLUS`）で、これは **US 刻印**で名付けている。US 配列の
+//! ピン留めの既定（#1529）を書き表すために加えたキーで、JIS では同じ仮想キーが `;` キーになる
+//! （JIS の `;` と書くと ANSI の `VK_OEM_1` の刻印と紛らわしいため `=` を名前にした）。
 
 use super::Chord;
 use crate::presentation::keyboard::constants::*;
@@ -48,6 +52,8 @@ const NAMED_KEYS: &[(&str, u16)] = &[
     ("colon", KEY_COLON),
     ("caret", KEY_CARET),
     ("slash", KEY_SLASH),
+    ("equal", KEY_EQUAL),
+    ("equals", KEY_EQUAL),
 ];
 
 /// キートークン（修飾子を除いた末尾セグメント）→ 仮想キーコード。
@@ -68,6 +74,7 @@ fn key_to_vk(token: &str) -> Option<u16> {
             ':' => Some(KEY_COLON),
             '^' => Some(KEY_CARET),
             '/' => Some(KEY_SLASH),
+            '=' => Some(KEY_EQUAL),
             _ => None,
         };
     }
@@ -95,8 +102,9 @@ pub fn parse_chord(s: &str) -> Result<Chord, String> {
     let mut shift = false;
     let mut alt = false;
     // 注意: `+` を区切りにして「修飾子 + キー」を分離する。現行の対応キー集合（英数字・
-    // F1-24・named/symbol キー `\` `:` `^` `/`）は `+` を含まないため安全だが、将来 `+`
-    // （`VK_OEM_PLUS`）や `;`（ANSI 配列での `VK_OEM_1` 刻印）のように `+` を含む／紛らわしい
+    // F1-24・named/symbol キー `\` `:` `^` `/` `=`）は `+` を含まないため安全だが、将来 `+`
+    // （`VK_OEM_PLUS` の Shift 刻印。同じキーはいま `=` と書く）や `;`（ANSI 配列での
+    // `VK_OEM_1` 刻印）のように `+` を含む／紛らわしい
     // 記号キーを対応表へ加える場合は、このトークン化（末尾セグメント＝キー）の見直しが必要。
     let parts: Vec<&str> = s.split('+').collect();
     // 末尾セグメントがキー、それ以外が修飾子。
@@ -143,6 +151,7 @@ fn vk_to_name(vk: u16) -> String {
         KEY_COLON => ":".into(),
         KEY_CARET => "^".into(),
         KEY_SLASH => "/".into(),
+        KEY_EQUAL => "=".into(),
         x if x == VK_SPACE.0 => "Space".into(),
         x if x == VK_DELETE.0 => "Delete".into(),
         x if x == VK_INSERT.0 => "Insert".into(),
@@ -321,6 +330,18 @@ mod tests {
         assert_eq!(
             parse_chord("Backslash").unwrap(),
             Chord::plain(KEY_BACKSLASH)
+        );
+        // #1529: US 配列のピン留めの既定キー。名前でも書ける。
+        assert_eq!(parse_chord("=").unwrap(), Chord::plain(KEY_EQUAL));
+        assert_eq!(parse_chord("Equal").unwrap(), Chord::plain(KEY_EQUAL));
+        assert_eq!(
+            parse_chord("Shift+=").unwrap(),
+            Chord {
+                key: KEY_EQUAL,
+                ctrl: false,
+                shift: true,
+                alt: false
+            }
         );
     }
 

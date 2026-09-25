@@ -142,8 +142,8 @@ mod tests {
     /// 登録しない——書いても次の起動で読めない。
     #[test]
     fn keys_without_a_config_name_are_rejected() {
-        use windows::Win32::UI::Input::KeyboardAndMouse::{VK_NUMPAD0, VK_OEM_PLUS};
-        for vk in [VK_NUMPAD0.0, VK_OEM_PLUS.0] {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{VK_NUMPAD0, VK_OEM_MINUS};
+        for vk in [VK_NUMPAD0.0, VK_OEM_MINUS.0] {
             let chord = Chord {
                 key: vk,
                 ctrl: true,
