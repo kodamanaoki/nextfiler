@@ -134,6 +134,25 @@ pub struct ListStatResult {
     pub ticket: StatTicket,
 }
 
+/// 検索結果一覧（`search://`）の追従 (#2250) 1 バッチ分の再照合結果。`AppMessage::SearchEventsRematched`
+/// のペイロード。
+///
+/// `listing` / `view_id` / `sort_generation` は [`ListStatResult`] と同じ理由で照合に使う——
+/// stat の代わりに背景で `rematch` する点が違うだけで、間に列挙・タブ切替・移動が挟まっていないか
+/// を見る規約は一覧の通常の差分適用と同じ。
+pub struct SearchRematchResult {
+    pub pane_index: usize,
+    pub listing: crate::domain::virtual_path::VirtualPath,
+    pub view_id: crate::application::roles_updater::ViewId,
+    pub sort_generation: u64,
+    pub changes: Vec<crate::domain::live_search::LiveSearchChange>,
+    /// どれかの起点の再照合が失敗した（`rematch` が `Err`）ので、`changes` を当てず全体を
+    /// 再列挙すべきという印。
+    pub needs_refresh: bool,
+    /// [`ListStatResult::ticket`] と同じ扱い。受信側が適用を終えてから落とす。
+    pub ticket: StatTicket,
+}
+
 /// ツリーの背景 stat（#1206）で、1 つの親ディレクトリへ当てるドレイン済みイベント列。
 pub struct TreeStatBatch {
     pub dir: PathBuf,

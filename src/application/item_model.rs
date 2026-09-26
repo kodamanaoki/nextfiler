@@ -418,6 +418,12 @@ pub trait ItemModel {
     fn as_flat_mut(&mut self) -> Option<&mut FileItemModel> {
         None
     }
+
+    /// フラットモデルなら `&FileItemModel` を返す（ツリーモデルは `None`）。
+    /// [`paths_under`](FileItemModel::paths_under) など読み取り専用の down-cast 用（#2250）。
+    fn as_flat(&self) -> Option<&FileItemModel> {
+        None
+    }
 }
 
 /// 1 アイテムの事前計算済みソートキー。比較ごとに `name.to_lowercase()` や
@@ -502,6 +508,36 @@ impl SortKey {
 }
 
 /// 2 つの事前計算済みキーを `sort` ロールで比較する。`order` のソートと、差分挿入時の
+/// `path` が `prefix` 自身か、区切り境界つきでその配下（完全な段の子孫）にあたるか（#2250）。
+///
+/// [`FileItemModel::paths_under`] の照合本体。パス成分単位で比較するため、`a\b` は `a\bc` に
+/// 当たらない（文字列の `starts_with` だと当たってしまう）。比較は
+/// [`path_identity::same_path`] と同じ序数・大文字小文字非区別。
+///
+/// [`path_identity::same_path`]: crate::infrastructure::path_identity::same_path
+fn is_path_prefix_or_self(
+    prefix_components: &[std::path::Component<'_>],
+    prefix: &std::path::Path,
+    path: &std::path::Path,
+) -> bool {
+    if crate::infrastructure::path_identity::same_path(path, prefix) {
+        return true;
+    }
+    let path_components: Vec<_> = path.components().collect();
+    if path_components.len() <= prefix_components.len() {
+        return false;
+    }
+    prefix_components
+        .iter()
+        .zip(path_components.iter())
+        .all(|(p, c)| {
+            crate::infrastructure::path_identity::same_path(
+                std::path::Path::new(p.as_os_str()),
+                std::path::Path::new(c.as_os_str()),
+            )
+        })
+}
+
 /// 二分探索による挿入点決定で共用する。`..`（`ParentDir`）を常に先頭、ディレクトリを
 /// ファイルより前に置き、同値は名前（小文字）で安定化する。`descending` が真のときは
 /// ロール比較＋名前タイブレークの並びだけを反転する（`..` 先頭・ディレクトリ優先の
@@ -1007,6 +1043,41 @@ impl FileItemModel {
             .and_then(|pos| self.order.get(pos).copied())
     }
 
+    /// 表示順 `path` のアイテムを `order` 内で線形探索し、その表示インデックスを返す（#2250）。
+    ///
+    /// 検索結果一覧（`search://`）は同名の行が複数並び得る（別フォルダーの同名ファイル）ため、
+    /// [`position_by_name`](Self::position_by_name) の名前キーでは指す行が一意に決まらない。
+    /// 比較は [`path_identity::same_path`] と同じ序数・大文字小文字非区別
+    /// （`docs/dev/development/guide.md` の同一性の規約）。
+    ///
+    /// [`path_identity::same_path`]: crate::infrastructure::path_identity::same_path
+    fn position_by_path(&self, path: &std::path::Path) -> Option<usize> {
+        self.order.iter().position(|&aid| {
+            crate::infrastructure::path_identity::same_path(&self.items[aid].path, path)
+        })
+    }
+
+    /// `path` のアイテムの安定 ID（source index）を返す（#2250）。
+    pub fn source_id_of_path(&self, path: &std::path::Path) -> Option<usize> {
+        self.position_by_path(path)
+            .and_then(|pos| self.order.get(pos).copied())
+    }
+
+    /// `order` 内で `prefix` 自身、または `prefix` の下の完全な段を持つ子孫にあたる行の path を
+    /// 集める（#2250）。区切り境界つきの比較なので `a\b` は `a\bc` に当たらない。
+    ///
+    /// 検索結果一覧の `Remove { subtree: true }`（フォルダーごと消えた／別名になった）を、
+    /// パスをキーに一覧から除くための窓口。
+    pub fn paths_under(&self, prefix: &std::path::Path) -> Vec<std::path::PathBuf> {
+        let prefix_components: Vec<_> = prefix.components().collect();
+        self.order
+            .iter()
+            .map(|&aid| &self.items[aid].path)
+            .filter(|path| is_path_prefix_or_self(&prefix_components, prefix, path))
+            .cloned()
+            .collect()
+    }
+
     /// `order` 内の位置 `order_pos`（[`insert_item`](Self::insert_item) 等の戻り値）に対応する
     /// 安定 ID（source index）を返す。`view`（フィルター）を無視して `order` から直接引く（#642）。
     /// フィルター有効時に表示順 index と `order` index が食い違うため、差分適用が `insert_item` の
@@ -1077,10 +1148,24 @@ impl FileItemModel {
     /// `items` のエントリは tombstone として残し、source index を安定に保つ（#538）。
     pub fn remove_item(&mut self, name: &str) -> Option<usize> {
         let pos = self.position_by_name(name)?;
+        self.remove_at(pos);
+        Some(pos)
+    }
+
+    /// `path` のアイテムを 1 件除去する。除去前の表示インデックスを返す（無ければ `None`）。
+    /// 名前キーでは同名複数行（検索結果）を撃ち分けられないための path 版（#2250）。
+    pub fn remove_item_by_path(&mut self, path: &std::path::Path) -> Option<usize> {
+        let pos = self.position_by_path(path)?;
+        self.remove_at(pos);
+        Some(pos)
+    }
+
+    /// `order` 位置 `pos` の 1 件を除去する（[`remove_item`](Self::remove_item) /
+    /// [`remove_item_by_path`](Self::remove_item_by_path) の共有本体）。
+    fn remove_at(&mut self, pos: usize) {
         self.order.remove(pos);
         // フィルター有効時は可視ビューからも取り除く（#642）。
         self.rebuild_view();
-        Some(pos)
     }
 
     /// 名前 `lookup_name` のアイテムを `new_item` で置換し、`self.sort` 順に再配置する。
@@ -1091,6 +1176,23 @@ impl FileItemModel {
         new_item: FileItem,
     ) -> Option<(usize, usize)> {
         let old_pos = self.position_by_name(lookup_name)?;
+        Some(self.replace_at(old_pos, new_item))
+    }
+
+    /// `path` のアイテムを `new_item` で置換し、`self.sort` 順に再配置する（#2250）。
+    /// `(置換前の表示インデックス, 置換後の表示インデックス)` を返す。
+    fn replace_and_reposition_by_path(
+        &mut self,
+        lookup_path: &std::path::Path,
+        new_item: FileItem,
+    ) -> Option<(usize, usize)> {
+        let old_pos = self.position_by_path(lookup_path)?;
+        Some(self.replace_at(old_pos, new_item))
+    }
+
+    /// `order` 位置 `old_pos` の 1 件を `new_item` で置換し再配置する（[`replace_and_reposition`]
+    /// / [`replace_and_reposition_by_path`] の共有本体）。
+    fn replace_at(&mut self, old_pos: usize, new_item: FileItem) -> (usize, usize) {
         let arena_id = self.order[old_pos];
         Arc::make_mut(&mut self.keys)[arena_id] = SortKey::from_item(&new_item, self.natural);
         self.items[arena_id] = new_item;
@@ -1099,13 +1201,23 @@ impl FileItemModel {
         self.order.insert(new_pos, arena_id);
         // 名前/ソートキーの変化で該当判定が変わり得るため可視ビューを作り直す（#642）。
         self.rebuild_view();
-        Some((old_pos, new_pos))
+        (old_pos, new_pos)
     }
 
     /// 名前 `name`（不変）のアイテムの内容を `new_item` へ更新し、必要なら再配置する（#538）。
     /// サイズ / 更新日時の変更（`FILE_ACTION_MODIFIED`）で、ソートロールが該当する場合の並び替えに使う。
     pub fn update_item(&mut self, name: &str, new_item: FileItem) -> Option<(usize, usize)> {
         self.replace_and_reposition(name, new_item)
+    }
+
+    /// `path`（不変）のアイテムの内容を `new_item` へ更新し、必要なら再配置する（#2250）。
+    /// 検索結果一覧は同名複数行を持ち得るため、名前キーでは指す行が一意に決まらない。
+    pub fn update_item_by_path(
+        &mut self,
+        path: &std::path::Path,
+        new_item: FileItem,
+    ) -> Option<(usize, usize)> {
+        self.replace_and_reposition_by_path(path, new_item)
     }
 
     /// `old_name` のアイテムを `new_item`（新しい名前 / パス）へリネームし、名前順に再配置する（#538）。
@@ -1308,6 +1420,10 @@ impl ItemModel for FileItemModel {
     }
 
     fn as_flat_mut(&mut self) -> Option<&mut FileItemModel> {
+        Some(self)
+    }
+
+    fn as_flat(&self) -> Option<&FileItemModel> {
         Some(self)
     }
 
@@ -1895,6 +2011,120 @@ mod tests {
         assert_eq!(names(&model), vec!["a.txt", "c.txt"]);
         // 存在しない名前は None。
         assert_eq!(model.remove_item("zzz"), None);
+    }
+
+    /// path キーの差分は**同じ path の行だけ**を触る（#2250）。検索結果一覧は別フォルダーの
+    /// 同名ファイルが並び得るため、名前キー（`remove_item` / `update_item`）では 2 行のどちらを
+    /// 指しているか区別できない——path キーならそれぞれの行を独立に更新・除去できることを固定する。
+    #[test]
+    fn path_keyed_diff_touches_only_the_same_path_among_same_names() {
+        let path1 = PathBuf::from(r"C:\dir1\a.txt");
+        let path2 = PathBuf::from(r"C:\dir2\a.txt");
+        let item1 = FileItem::new(
+            "a.txt".to_string(),
+            path1.clone(),
+            FileType::File,
+            10,
+            None,
+            0,
+        );
+        let item2 = FileItem::new(
+            "a.txt".to_string(),
+            path2.clone(),
+            FileType::File,
+            20,
+            None,
+            0,
+        );
+        let mut model = FileItemModel::new(vec![item1, item2]);
+
+        // path2 だけ内容更新。path1 は触られない。
+        let updated2 = FileItem::new(
+            "a.txt".to_string(),
+            path2.clone(),
+            FileType::File,
+            999,
+            None,
+            0,
+        );
+        let moved = model.update_item_by_path(&path2, updated2);
+        assert!(moved.is_some(), "path2 は一覧にあるので更新できるはず");
+
+        let idx1 = model
+            .visible_index_of(model.source_id_of_path(&path1).unwrap())
+            .unwrap();
+        let idx2 = model
+            .visible_index_of(model.source_id_of_path(&path2).unwrap())
+            .unwrap();
+        assert_eq!(
+            model.data(idx1).unwrap().size_text,
+            format_with_commas(10),
+            "path1 の内容は更新されないべき"
+        );
+        assert_eq!(
+            model.data(idx2).unwrap().size_text,
+            format_with_commas(999),
+            "path2 だけ内容が更新されるべき"
+        );
+
+        // path1 だけ除去。path2 は残る。
+        let removed = model.remove_item_by_path(&path1);
+        assert!(removed.is_some());
+        assert_eq!(model.count(), 1, "path1 の 1 行だけが除かれるべき");
+        assert!(
+            model.source_id_of_path(&path2).is_some(),
+            "path2 の行は残るべき"
+        );
+        assert!(model.source_id_of_path(&path1).is_none());
+    }
+
+    /// [`FileItemModel::paths_under`] は序数・大文字小文字非区別で照合し、区切り境界のない
+    /// 兄弟（`a\b` に対する `a\bc`）は当てない（#2250）。
+    #[test]
+    fn paths_under_matches_case_insensitively_and_not_siblings() {
+        let prefix = PathBuf::from(r"C:\Root\A");
+        let under1 = prefix.join("x.txt");
+        let under2 = prefix.join("sub").join("y.txt");
+        let sibling = PathBuf::from(r"C:\Root\Ax\z.txt"); // "A" の兄弟 "Ax"（区切り境界なし）
+        let self_path = PathBuf::from(r"C:\ROOT\a"); // 自身（大文字小文字違い）
+
+        let items = vec![
+            FileItem::new(
+                "x.txt".to_string(),
+                under1.clone(),
+                FileType::File,
+                0,
+                None,
+                0,
+            ),
+            FileItem::new(
+                "y.txt".to_string(),
+                under2.clone(),
+                FileType::File,
+                0,
+                None,
+                0,
+            ),
+            FileItem::new("z.txt".to_string(), sibling, FileType::File, 0, None, 0),
+            FileItem::new(
+                "a".to_string(),
+                self_path.clone(),
+                FileType::Directory,
+                0,
+                None,
+                0,
+            ),
+        ];
+        let model = FileItemModel::new(items);
+
+        let mut got = model.paths_under(&prefix);
+        got.sort();
+        let mut expected = vec![under1, under2, self_path];
+        expected.sort();
+        assert_eq!(
+            got, expected,
+            "prefix 自身と配下のみ当たり、区切り境界のない兄弟 `Ax` は当たらないべき"
+        );
     }
 
     #[test]

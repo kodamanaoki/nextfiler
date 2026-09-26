@@ -140,6 +140,137 @@ impl DirWatcherController {
                 *slot = None;
             }
         }
+
+        // 検索結果一覧（`search://`）の追従 (#2250)。監視を張る入口はここ 1 か所に閉じる。
+        DirWatcherController::reattach_search_watcher(state, window, pane_index);
+    }
+
+    /// 検索結果一覧（`search://`）の起点ごとの再帰監視を張り替える (#2250)。
+    ///
+    /// 張る条件は次のすべて:
+    /// - ペインのカレントが `VirtualPath::Search { .. }`
+    /// - 自動更新が一時停止中でない
+    /// - `navigator.get_current_fs().as_live_search()` が `Some`（Walk/Index 戦略のローカル
+    ///   検索のみ。空フォルダー条件・サーバーサイド検索は対象外）
+    ///
+    /// 起点は [`LiveSearchFileSystem::watch_roots`] のうち `state.ui.watch.allows` が真のものだけ。
+    /// **項目数の閾値は適用しない**——再帰監視の負荷は結果件数ではなく起点配下の規模で決まり、
+    /// それは走査しないと分からない。分からなければ張る側へ倒す
+    /// （`docs/dev/architecture/directory_watcher.md` と同じ非対称）。起点が 1 つも残らなければ
+    /// 張らない。
+    ///
+    /// 監視は `state.services.file_system.as_watchable()`（ローカル FS。ペインの
+    /// `navigator.get_current_fs()` は `SearchFileSystem` そのもので `as_watchable()` は持たない）
+    /// を通す——ローカルフォルダー監視 (#536) と同じ経路。
+    ///
+    /// [`LiveSearchFileSystem::watch_roots`]: crate::domain::live_search::LiveSearchFileSystem::watch_roots
+    fn reattach_search_watcher(state: &mut WindowState, window: HWND, pane_index: usize) {
+        let pane_count = state.ui.pane_manager.panes.len();
+        state.ui.search_watchers.resize_with(pane_count, || None);
+
+        fn clear(state: &mut WindowState, pane_index: usize) {
+            if let Some(slot) = state.ui.search_watchers.get_mut(pane_index) {
+                *slot = None;
+            }
+        }
+
+        let Some((listing, fs)) = state.ui.pane_manager.panes.get(pane_index).map(|p| {
+            (
+                p.active_tab().navigator.get_current_path().clone(),
+                p.active_tab().navigator.get_current_fs(),
+            )
+        }) else {
+            clear(state, pane_index);
+            return;
+        };
+        // 自動更新の一時停止中は張らない（`allows` の中でも見られるが、起点解決や FS ケイパビリティ
+        // 問い合わせ自体を省くためここでも明示的に見る）。
+        if !matches!(listing, VirtualPath::Search { .. }) || state.ui.watch.is_paused() {
+            clear(state, pane_index);
+            return;
+        }
+
+        let Some(live) = fs.as_live_search() else {
+            clear(state, pane_index);
+            return;
+        };
+        let roots: Vec<std::path::PathBuf> = live
+            .watch_roots()
+            .into_iter()
+            .filter(|root| state.ui.watch.allows(root, None))
+            .collect();
+        if roots.is_empty() {
+            clear(state, pane_index);
+            return;
+        }
+
+        // 同一 listing かつ同一起点列なら何もしない。
+        if let Some(Some(active)) = state.ui.search_watchers.get(pane_index)
+            && active.listing == listing
+            && active.roots.len() == roots.len()
+            && active
+                .roots
+                .iter()
+                .zip(roots.iter())
+                .all(|(rw, r)| &rw.root == r)
+        {
+            return;
+        }
+
+        // 旧監視を停止してから新規装着する。
+        clear(state, pane_index);
+
+        let watch_fs = state.services.file_system.clone();
+        let hwnd_raw = window.0 as isize;
+        let debounce = state.ui.watch.debounce();
+        let mut root_watches = Vec::new();
+        for root in roots {
+            let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let on_fs_changed = move || {
+                crate::presentation::windows::main_window::app_message::post_app_message(
+                    windows::Win32::Foundation::HWND(hwnd_raw as *mut _),
+                    crate::presentation::windows::main_window::app_message::AppMessage::FsChanged {
+                        pane_index,
+                    },
+                );
+            };
+            let watch_result = watch_fs.as_watchable().map(|w| {
+                w.watch_subtree(
+                    &root,
+                    Box::new(on_fs_changed),
+                    Some(events.clone()),
+                    debounce,
+                )
+            });
+            match watch_result {
+                Some(Ok(watcher)) => {
+                    root_watches.push(
+                        crate::presentation::windows::window_state::state::SearchRootWatch {
+                            root,
+                            watcher,
+                            events,
+                        },
+                    );
+                }
+                Some(Err(e)) => {
+                    log::warn!("Failed to watch search root {:?}: {}", root, e);
+                }
+                None => {
+                    log::warn!("File system is not watchable for search root {:?}", root);
+                }
+            }
+        }
+        if root_watches.is_empty() {
+            return;
+        }
+        if let Some(slot) = state.ui.search_watchers.get_mut(pane_index) {
+            *slot = Some(
+                crate::presentation::windows::window_state::state::ActiveSearchWatch {
+                    listing,
+                    roots: root_watches,
+                },
+            );
+        }
     }
 
     /// 自動更新（ディレクトリ監視）の一時停止をトグルする (#1375)。切り替え**後**に停止中なら
@@ -167,6 +298,7 @@ impl DirWatcherController {
     /// 利用者の明示的な操作なので、張り直しのコストは問題にならない。
     pub fn reapply_watch_policy(state: &mut WindowState, window: HWND) {
         state.ui.dir_watchers.clear();
+        state.ui.search_watchers.clear();
         state.ui.tree_watch.watchers.clear();
         Self::reattach_all_watchers(state, window);
         TreeController::reconcile_tree_watchers(state, window);
@@ -190,6 +322,7 @@ impl DirWatcherController {
     pub fn reattach_all_watchers(state: &mut WindowState, window: HWND) {
         let pane_count = state.ui.pane_manager.panes.len();
         state.ui.dir_watchers.resize_with(pane_count, || None);
+        state.ui.search_watchers.resize_with(pane_count, || None);
         for pane_index in 0..pane_count {
             DirWatcherController::reattach_watcher(state, window, pane_index);
         }
@@ -717,6 +850,20 @@ impl DirWatcherController {
             return;
         };
 
+        // 検索結果一覧（`search://`）の追従 (#2250) はここで分岐する。ローカルフォルダー監視
+        // （`dir_watchers`）は検索ペインでは `None`（`as_physical_path` が `None` のため）なので、
+        // ここで振り分けないと下のドレインがそのまま空振りして戻ってしまい、検索側の
+        // `search_watchers` のイベントが一切ドレインされない。
+        if state
+            .ui
+            .search_watchers
+            .get(pane_index)
+            .is_some_and(Option::is_some)
+        {
+            DirWatcherController::apply_search_fs_events(state, window, pane_index, ticket);
+            return;
+        }
+
         // 監視スレッドが蓄積したイベントをドレインする。
         let events = {
             let Some(Some(w)) = state.ui.dir_watchers.get(pane_index) else {
@@ -1024,7 +1171,9 @@ impl DirWatcherController {
                 path: it.path.clone(),
                 file_type: it.file_type,
                 name: it.name.clone(),
-                is_virtual: false, // ローカル監視のみ（#548 スコープ）。
+                // ローカル監視 (#548) と検索結果一覧の追従 (#2250) のみ。どちらも実ローカル
+                // パスなので常に偽（`resolves_as_virtual` はクラウド URL 等のみ真）。
+                is_virtual: false,
                 // 差分で増えた行にも既存行と同じ要求サイズを載せる（#883）。ここを既定のままに
                 // すると、大/特大表示中に追加されたファイルだけ低解像度のサムネイルになる。
                 thumb_size: super::roles_controller::thumb_size_for_pane(state, pane_index),
@@ -1033,6 +1182,253 @@ impl DirWatcherController {
                 .ui
                 .roles_updater
                 .insert_role_item(view_id, new, role_item);
+        }
+    }
+
+    /// `AppMessage::FsChanged` 受信時、このペインが検索結果一覧（`search://`）の追従 (#2250) を
+    /// 持つ場合にドレイン・背景再照合へ回す。[`Self::apply_fs_events`] からのみ呼ぶ
+    /// （in-flight ガードと引換券の取得は呼び出し元と共用する）。
+    ///
+    /// `get_item` の代わりに
+    /// [`LiveSearchFileSystem::rematch`](crate::domain::live_search::LiveSearchFileSystem::rematch)
+    /// を背景スレッドで回す点以外は [`Self::apply_fs_events`] と同じ形（ドレイン・overflow・
+    /// スレッド生成失敗の扱い）。
+    fn apply_search_fs_events(
+        state: &mut WindowState,
+        window: HWND,
+        pane_index: usize,
+        ticket: crate::presentation::windows::window_state::fs_event_stat::StatTicket,
+    ) {
+        use crate::domain::watcher::FsEvent;
+        use crate::presentation::windows::main_window::app_message::{
+            AppMessage, post_app_message,
+        };
+
+        let Some(Some(watch)) = state.ui.search_watchers.get(pane_index) else {
+            return;
+        };
+        let mut per_root: Vec<(std::path::PathBuf, Vec<FsEvent>)> = Vec::new();
+        for rw in &watch.roots {
+            let drained = {
+                let Ok(mut g) = rw.events.lock() else {
+                    continue;
+                };
+                std::mem::take(&mut *g)
+            };
+            if !drained.is_empty() {
+                per_root.push((rw.root.clone(), drained));
+            }
+        }
+        if per_root.is_empty() {
+            return; // ticket はここで drop されて印が下りる。
+        }
+
+        let overflow = per_root
+            .iter()
+            .any(|(_, evs)| evs.iter().any(|e| matches!(e, FsEvent::Overflow)));
+        if overflow {
+            let _ = NavigationController::refresh_pane(state, pane_index, None);
+            return;
+        }
+
+        let (view_id, sort_generation, listing) = {
+            let tab = state.ui.pane_manager.panes[pane_index].active_tab();
+            (
+                tab.view_id,
+                tab.sort_generation,
+                tab.navigator.get_current_path().clone(),
+            )
+        };
+        let fs = state.ui.pane_manager.panes[pane_index]
+            .active_tab()
+            .navigator
+            .get_current_fs();
+        let hwnd_raw = window.0 as isize;
+        let spawned = std::thread::Builder::new()
+            .name("nf-search-rematch".to_string())
+            .spawn(move || {
+                let mut changes = Vec::new();
+                let mut needs_refresh = false;
+                for (root, events) in per_root {
+                    match fs.as_live_search() {
+                        Some(live) => match live.rematch(&root, &events, None) {
+                            Ok(mut cs) => changes.append(&mut cs),
+                            Err(e) => {
+                                log::warn!("Failed to rematch search root {:?}: {}", root, e);
+                                needs_refresh = true;
+                            }
+                        },
+                        None => needs_refresh = true,
+                    }
+                }
+                if hwnd_raw != 0 {
+                    post_app_message(
+                        HWND(hwnd_raw as *mut _),
+                        AppMessage::SearchEventsRematched(
+                            crate::presentation::windows::window_state::fs_event_stat::SearchRematchResult {
+                                pane_index,
+                                listing,
+                                view_id,
+                                sort_generation,
+                                changes,
+                                needs_refresh,
+                                ticket,
+                            },
+                        ),
+                    );
+                }
+            });
+        if let Err(e) = spawned {
+            log::warn!("Failed to spawn search rematch worker: {e}");
+            let _ = NavigationController::refresh_pane(state, pane_index, None);
+        }
+    }
+
+    /// [`AppMessage::SearchEventsRematched`] の受信ハンドラー。[`Self::handle_fs_events_statted`]
+    /// と同じ形——現在性を確認できたときだけ適用し、可否によらず保留分のドレインへ進む。
+    pub fn handle_search_events_rematched(
+        state: &mut WindowState,
+        window: HWND,
+        result: crate::presentation::windows::window_state::fs_event_stat::SearchRematchResult,
+    ) {
+        let crate::presentation::windows::window_state::fs_event_stat::SearchRematchResult {
+            pane_index,
+            listing,
+            view_id,
+            sort_generation,
+            changes,
+            needs_refresh,
+            ticket,
+        } = result;
+
+        if DirWatcherController::search_batch_is_current(
+            state,
+            pane_index,
+            &listing,
+            view_id,
+            sort_generation,
+        ) {
+            if needs_refresh {
+                let _ = NavigationController::refresh_pane(state, pane_index, None);
+            } else {
+                DirWatcherController::apply_search_changes(
+                    state, pane_index, view_id, &listing, changes,
+                );
+            }
+        }
+        // このバッチを当て終えてから印を下ろす。
+        drop(ticket);
+        // 結果待ちの間に溜まった保留分をここでドレインする。
+        DirWatcherController::apply_fs_events(state, window, pane_index);
+    }
+
+    /// 背景再照合の結果を今の表示へ当ててよいか (#2250)。[`Self::statted_batch_is_current`] の
+    /// 検索版——場所・タブ・世代の照合に加え、`search_watchers[pane]` が同じ `listing` を
+    /// 監視中であることまで見る（監視の張り替え途中に届いた結果を当てない）。
+    fn search_batch_is_current(
+        state: &WindowState,
+        pane_index: usize,
+        listing: &VirtualPath,
+        view_id: crate::application::roles_updater::ViewId,
+        sort_generation: u64,
+    ) -> bool {
+        let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
+            return false;
+        };
+        let tab = pane.active_tab();
+        if tab.in_flight_listing.is_some() {
+            return false;
+        }
+        if tab.view_id != view_id {
+            return false;
+        }
+        if tab.sort_generation != sort_generation {
+            return false;
+        }
+        if tab.navigator.get_current_path() != listing {
+            return false;
+        }
+        state
+            .ui
+            .search_watchers
+            .get(pane_index)
+            .and_then(|s| s.as_ref())
+            .is_some_and(|w| &w.listing == listing)
+    }
+
+    /// [`LiveSearchChange`](crate::domain::live_search::LiveSearchChange) の列を検索結果一覧へ
+    /// 適用する (#2250)。[`Self::apply_list_events`] と同様、列挙フィルタ（#835 / #1457）は
+    /// バッチにつき 1 回解決し、1 件ずつ [`Self::apply_one_list_diff`] を通して roles_updater の
+    /// 増分更新・sort_generation の更新を共有する。
+    fn apply_search_changes(
+        state: &mut WindowState,
+        pane_index: usize,
+        view_id: crate::application::roles_updater::ViewId,
+        listing: &VirtualPath,
+        changes: Vec<crate::domain::live_search::LiveSearchChange>,
+    ) {
+        use crate::domain::live_search::LiveSearchChange;
+
+        let visibility = super::DirectoryListingController::resolve_visibility(state, listing);
+
+        for change in changes {
+            match change {
+                LiveSearchChange::Remove { path, subtree } => {
+                    let paths = if subtree {
+                        let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
+                            continue;
+                        };
+                        let Some(lv) = pane.active_tab().list_view.as_ref() else {
+                            continue;
+                        };
+                        lv.paths_under(&path)
+                    } else {
+                        vec![path]
+                    };
+                    for p in paths {
+                        DirWatcherController::apply_one_list_diff(
+                            state,
+                            pane_index,
+                            view_id,
+                            ListDiff::RemovePath(p),
+                            None,
+                        );
+                    }
+                }
+                LiveSearchChange::Upsert(item) => {
+                    if visibility.admits(&item) {
+                        DirWatcherController::apply_one_list_diff(
+                            state,
+                            pane_index,
+                            view_id,
+                            ListDiff::UpsertPath(item.clone()),
+                            Some(item),
+                        );
+                    } else {
+                        DirWatcherController::apply_one_list_diff(
+                            state,
+                            pane_index,
+                            view_id,
+                            ListDiff::RemovePath(item.path.clone()),
+                            None,
+                        );
+                    }
+                }
+            }
+        }
+
+        // 新規に可視となったアイテムのロール解決を投入する（既存の解決済みは安定キーで保持）。
+        let viewport = state.ui.pane_manager.panes[pane_index]
+            .active_tab()
+            .list_view
+            .as_ref()
+            .map(|lv| lv.viewport_range())
+            .unwrap_or_default();
+        RolesController::submit_role_jobs(state, view_id, None, viewport);
+
+        if pane_index == state.ui.pane_manager.active_pane_index() {
+            StatusUiController::update_ui_state(state);
+            StatusUiController::update_status_bar(state);
         }
     }
 }
@@ -2730,5 +3126,380 @@ mod tests {
             "拾い直しの確認を起こさない（印を落とすだけ）"
         );
         drop(held);
+    }
+
+    // ---- 検索結果一覧（`search://`）の追従 (#2250 M3) ---------------------------------
+
+    /// ペイン 0 のカレントを検索結果一覧にする。`base_fs` を基底にした `SearchFileSystem` を
+    /// 組み、`omnibar_text` の `in:` トークンを [`local_search_roots`] で解決して起点へ反映する
+    /// （#1400 と同じ組み立て）。返り値は据えた `listing`（`VirtualPath::Search`）。
+    fn show_search_listing(
+        state: &mut WindowState,
+        base_fs: std::sync::Arc<crate::tests::mocks::MockFileSystem>,
+        base: PathBuf,
+        omnibar_text: &str,
+    ) -> VirtualPath {
+        use crate::domain::virtual_path::SearchQuery;
+        use crate::infrastructure::search_filesystem::{SearchFileSystem, local_search_roots};
+
+        let base_vp = VirtualPath::Physical(base);
+        let query = SearchQuery::parse_omnibar_text(omnibar_text);
+        let roots =
+            local_search_roots(&base_vp, &query).expect("ローカル起点は解決できるはず（前提）");
+        let search_fs: std::sync::Arc<dyn crate::domain::FileSystem> = std::sync::Arc::new(
+            SearchFileSystem::new(base_fs, base_vp.clone(), query.clone()).with_roots(roots),
+        );
+        let listing = VirtualPath::Search {
+            base: Box::new(base_vp),
+            query: Box::new(query),
+        };
+        let nav = &mut state.ui.pane_manager.panes[0].active_tab_mut().navigator;
+        nav.set_current_path_for_test(listing.clone());
+        nav.set_current_fs_for_test(search_fs);
+        listing
+    }
+
+    /// `in:` で 2 起点を持つ検索結果一覧を張ると、起点ごとに 1 回ずつ `watch_subtree` が
+    /// 要求される（#2250）。
+    #[test]
+    fn search_listing_gets_one_subtree_watch_per_root() {
+        let (mut state, fs) = watchable_state();
+        let window = HWND(std::ptr::null_mut());
+
+        show_search_listing(
+            &mut state,
+            fs.clone(),
+            PathBuf::from(r"C:\base"),
+            r"x in:C:\root1 in:C:\root2",
+        );
+
+        DirWatcherController::reattach_watcher(&mut state, window, 0);
+
+        let mut requested: Vec<PathBuf> = fs
+            .watch_subtree_requests()
+            .into_iter()
+            .map(|(p, _)| p)
+            .collect();
+        requested.sort();
+        let mut expected = vec![PathBuf::from(r"C:\root1"), PathBuf::from(r"C:\root2")];
+        expected.sort();
+        assert_eq!(
+            requested, expected,
+            "in: の 2 起点それぞれへ再帰監視が要求されるべき"
+        );
+        assert!(
+            state.ui.search_watchers[0].is_some(),
+            "スロットへ検索監視が据わるべき"
+        );
+    }
+
+    /// 一時停止中は張らない。除外パターンに掛かる起点も同じ扱い（#2250）。
+    #[test]
+    fn search_watch_is_not_attached_while_paused_or_for_excluded_root() {
+        let (mut state, fs) = watchable_state();
+        let window = HWND(std::ptr::null_mut());
+
+        show_search_listing(
+            &mut state,
+            fs.clone(),
+            PathBuf::from(r"C:\base"),
+            r"x in:C:\root1 in:C:\root2",
+        );
+
+        // 一時停止中は張らない。
+        state.ui.watch.toggle_paused();
+        DirWatcherController::reattach_watcher(&mut state, window, 0);
+        assert!(
+            state.ui.search_watchers[0].is_none(),
+            "一時停止中は検索監視も張らないべき"
+        );
+        assert!(fs.watch_subtree_requests().is_empty());
+        state.ui.watch.toggle_paused();
+
+        // 除外パターンに掛かる起点は除いた残りだけへ張る。
+        let config = crate::domain::config::AppConfig {
+            watch: Some(crate::domain::config::WatchConfig {
+                excludes: Some(vec![r"C:\root1".to_string()]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(state.ui.watch.apply_config(&config));
+        DirWatcherController::reattach_watcher(&mut state, window, 0);
+
+        let requested: Vec<PathBuf> = fs
+            .watch_subtree_requests()
+            .into_iter()
+            .map(|(p, _)| p)
+            .collect();
+        assert!(
+            requested.iter().all(|p| p != &PathBuf::from(r"C:\root1")),
+            "除外された起点は監視要求に現れないべき: {requested:?}"
+        );
+        assert!(
+            requested.iter().any(|p| p == &PathBuf::from(r"C:\root2")),
+            "除外されていない起点は監視されるべき: {requested:?}"
+        );
+    }
+
+    /// 検索結果から離れる（別の場所へ移る）と監視は落ちる（#2250）。
+    #[test]
+    fn search_watch_is_dropped_when_leaving_the_search() {
+        let (mut state, fs) = watchable_state();
+        let window = HWND(std::ptr::null_mut());
+
+        show_search_listing(
+            &mut state,
+            fs.clone(),
+            PathBuf::from(r"C:\base"),
+            r"x in:C:\root1",
+        );
+        DirWatcherController::reattach_watcher(&mut state, window, 0);
+        assert!(
+            state.ui.search_watchers[0].is_some(),
+            "前提: 検索監視が張られている"
+        );
+
+        // 通常のローカルフォルダーへ戻る。
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .navigator
+            .set_current_path_for_test(VirtualPath::from_physical(PathBuf::from(r"C:\")));
+        DirWatcherController::reattach_watcher(&mut state, window, 0);
+
+        assert!(
+            state.ui.search_watchers[0].is_none(),
+            "検索結果を離れたら検索監視は落ちるべき"
+        );
+    }
+
+    /// ペイン 0 へ実 `ItemListView`（ホスト窓つき）を据え、`items` を初期モデルとして載せる。
+    /// `MockListView` は `apply_diff` / `paths_under` が既定 no-op で反映を観測できないため、
+    /// 実際にモデルへ反映されるかを見るテストではこちらを使う。返り値のホスト窓は
+    /// テスト終端で `DestroyWindow` すること。
+    fn attach_real_list_view(state: &mut WindowState, items: Vec<crate::domain::FileItem>) -> HWND {
+        use crate::presentation::itemviews::item_list_view::ItemListView;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, WINDOW_EX_STYLE, WS_CLIPCHILDREN, WS_POPUP,
+        };
+        use windows::core::{PCWSTR, w};
+
+        let host = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                PCWSTR::null(),
+                WS_POPUP | WS_CLIPCHILDREN,
+                0,
+                0,
+                600,
+                400,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("検証用ウィンドウを作れない");
+        let view =
+            ItemListView::new(host, 1, &state.ui.theme_state.theme).expect("一覧ビューを作れない");
+        view.set_model(Box::new(
+            crate::application::item_model::FileItemModel::with_location(items, true),
+        ));
+        state.ui.pane_manager.panes[0].active_tab_mut().list_view = Some(Box::new(view));
+        host
+    }
+
+    /// ペイン 0 へ `changes` を再照合結果として届ける [`SearchRematchResult`] を組む。
+    fn search_rematch_result(
+        state: &WindowState,
+        listing: VirtualPath,
+        changes: Vec<crate::domain::live_search::LiveSearchChange>,
+    ) -> crate::presentation::windows::window_state::fs_event_stat::SearchRematchResult {
+        use crate::presentation::windows::window_state::fs_event_stat::{self, StatKey};
+        let tab = state.ui.pane_manager.panes[0].active_tab();
+        crate::presentation::windows::window_state::fs_event_stat::SearchRematchResult {
+            pane_index: 0,
+            listing,
+            view_id: tab.view_id,
+            sort_generation: tab.sort_generation,
+            changes,
+            needs_refresh: false,
+            ticket: fs_event_stat::begin_stat(&state.ui.fs_event_stat, StatKey::List(0))
+                .expect("stat が進行中でない状態なら取れる"),
+        }
+    }
+
+    /// 間に列挙が挟まった（`sort_generation` 不一致）バッチは捨てる（#2250）。
+    ///
+    /// 空モデルへ `Upsert` を当てるので、適用されれば件数が 1 へ増える——「常に適用する」
+    /// mutant はこの増加で赤くなる。
+    #[test]
+    fn rematched_batch_is_dropped_when_listing_intervened() {
+        use crate::domain::live_search::LiveSearchChange;
+        use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
+
+        let (mut state, fs) = watchable_state();
+        let window = HWND(std::ptr::null_mut());
+        let listing = show_search_listing(
+            &mut state,
+            fs.clone(),
+            PathBuf::from(r"C:\base"),
+            r"x in:C:\root1",
+        );
+        DirWatcherController::reattach_watcher(&mut state, window, 0);
+        let host = attach_real_list_view(&mut state, Vec::new());
+        let item =
+            crate::presentation::windows::window_state::pane_test_support::mk_item("new.txt");
+
+        let mut result =
+            search_rematch_result(&state, listing, vec![LiveSearchChange::Upsert(item)]);
+        // 間に列挙が挟まった体で世代をずらす。
+        result.sort_generation = result.sort_generation.wrapping_add(1);
+
+        DirWatcherController::handle_search_events_rematched(&mut state, window, result);
+
+        let lv = state.ui.pane_manager.panes[0]
+            .active_tab()
+            .list_view
+            .as_ref()
+            .unwrap();
+        assert_eq!(
+            lv.total_item_count(),
+            0,
+            "世代が食い違うバッチは適用されないべき"
+        );
+        unsafe {
+            let _ = DestroyWindow(host);
+        }
+    }
+
+    /// stat 中にペインが別の場所へ移っていればバッチは捨てる（#2250）。
+    #[test]
+    fn rematched_batch_is_dropped_when_pane_moved_away() {
+        use crate::domain::live_search::LiveSearchChange;
+        use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
+
+        let (mut state, fs) = watchable_state();
+        let window = HWND(std::ptr::null_mut());
+        let listing = show_search_listing(
+            &mut state,
+            fs.clone(),
+            PathBuf::from(r"C:\base"),
+            r"x in:C:\root1",
+        );
+        DirWatcherController::reattach_watcher(&mut state, window, 0);
+        let host = attach_real_list_view(&mut state, Vec::new());
+        let item =
+            crate::presentation::windows::window_state::pane_test_support::mk_item("new.txt");
+
+        let result = search_rematch_result(&state, listing, vec![LiveSearchChange::Upsert(item)]);
+
+        // stat 中に別の場所（`C:\`）へ移った。
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .navigator
+            .set_current_path_for_test(VirtualPath::from_physical(PathBuf::from(r"C:\")));
+
+        DirWatcherController::handle_search_events_rematched(&mut state, window, result);
+
+        let lv = state.ui.pane_manager.panes[0]
+            .active_tab()
+            .list_view
+            .as_ref()
+            .unwrap();
+        assert_eq!(
+            lv.total_item_count(),
+            0,
+            "移動後に届いたバッチは適用されないべき"
+        );
+        unsafe {
+            let _ = DestroyWindow(host);
+        }
+    }
+
+    /// `Remove { subtree: false }` と `Upsert` を、同名の 2 行があるモデルに当てると、
+    /// **path で指した方だけ**が変わる（#2250）。名前キーだと落ちるテスト。
+    ///
+    /// 実際に一覧モデルへ反映されることまで見るため、`MockListView`（`apply_diff` は既定 no-op）
+    /// ではなく実 `ItemListView`（ホスト窓つき）を据える。
+    #[test]
+    fn rematched_changes_upsert_and_remove_by_path() {
+        use crate::domain::FileItem;
+        use crate::domain::file_system::FileType;
+        use crate::domain::live_search::LiveSearchChange;
+        use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
+
+        let (mut state, fs) = watchable_state();
+        let window = HWND(std::ptr::null_mut());
+        let listing = show_search_listing(
+            &mut state,
+            fs.clone(),
+            PathBuf::from(r"C:\base"),
+            r"x in:C:\root1",
+        );
+        DirWatcherController::reattach_watcher(&mut state, window, 0);
+
+        // 同名 "a.txt" が別フォルダーに 2 行。
+        let path1 = PathBuf::from(r"C:\root1\dir1\a.txt");
+        let path2 = PathBuf::from(r"C:\root1\dir2\a.txt");
+        let item1 = FileItem::new(
+            "a.txt".to_string(),
+            path1.clone(),
+            FileType::File,
+            1,
+            None,
+            0,
+        );
+        let item2 = FileItem::new(
+            "a.txt".to_string(),
+            path2.clone(),
+            FileType::File,
+            2,
+            None,
+            0,
+        );
+        let host = attach_real_list_view(&mut state, vec![item1, item2]);
+
+        // path1 を消し、path2 を更新する。
+        let updated2 = FileItem::new(
+            "a.txt".to_string(),
+            path2.clone(),
+            FileType::File,
+            999,
+            None,
+            0,
+        );
+        let changes = vec![
+            LiveSearchChange::Remove {
+                path: path1.clone(),
+                subtree: false,
+            },
+            LiveSearchChange::Upsert(updated2),
+        ];
+        let result = search_rematch_result(&state, listing, changes);
+
+        DirWatcherController::handle_search_events_rematched(&mut state, window, result);
+
+        let lv = state.ui.pane_manager.panes[0]
+            .active_tab()
+            .list_view
+            .as_ref()
+            .unwrap();
+        assert_eq!(
+            lv.total_item_count(),
+            1,
+            "path1 の行は除かれ、path2 の行だけが残るべき"
+        );
+        let remaining = lv.item_at(0).expect("残った 1 行が読めるはず");
+        assert_eq!(remaining.path, path2, "残る行は path2 であるべき");
+        assert_eq!(
+            remaining.size, 999,
+            "path2 の行は Upsert の内容で更新されるべき"
+        );
+
+        unsafe {
+            let _ = DestroyWindow(host);
+        }
     }
 }

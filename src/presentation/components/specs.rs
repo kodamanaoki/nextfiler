@@ -32,6 +32,13 @@ pub enum ListDiff {
     Update { name: String, item: FileItem },
     /// リネーム（`old_name` を `item`(新名/パス) へ）。
     Rename { old_name: String, item: FileItem },
+    /// 追加/更新を `item.path` で特定する（#2250）。既に同じ path の行があれば置換して
+    /// 再配置し、無ければソート順を保って挿入する。検索結果一覧は同名の行が複数並び得るため、
+    /// 名前キー（[`Insert`](Self::Insert) / [`Update`](Self::Update)）では指す行が一意に
+    /// 決まらない。
+    UpsertPath(FileItem),
+    /// `path` の行を 1 件除く（#2250）。名前キー（[`Remove`](Self::Remove)）の path 版。
+    RemovePath(std::path::PathBuf),
 }
 
 /// [`ListViewOperation::apply_diff`] の結果。受信側が `roles_updater` を増分更新するための表示
@@ -141,6 +148,11 @@ pub trait ListViewOperation {
     /// フラットモデル以外や対象不在なら `None`。既定は no-op。
     fn apply_diff(&self, _diff: ListDiff) -> Option<ListDiffApplied> {
         None
+    }
+    /// `prefix` 自身、またはその配下（区切り境界つき）にあたる行の path 一覧（#2250）。
+    /// フラットモデル以外（ツリー）や未対応ビューでは空。既定は no-op。
+    fn paths_under(&self, _prefix: &std::path::Path) -> Vec<std::path::PathBuf> {
+        Vec::new()
     }
     /// 現在の可視範囲（ロール解決の viewport 起動に使う）。
     fn viewport_range(&self) -> ViewportRange {

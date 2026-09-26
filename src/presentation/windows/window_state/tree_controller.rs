@@ -3368,6 +3368,7 @@ mod tests {
                 roles_updater: crate::application::roles_updater::ViewportRolesUpdater::new(),
                 panels: Vec::new(),
                 dir_watchers: Vec::new(),
+                search_watchers: Vec::new(),
                 watch: Default::default(),
                 global_hide: Default::default(),
                 icons: Default::default(),

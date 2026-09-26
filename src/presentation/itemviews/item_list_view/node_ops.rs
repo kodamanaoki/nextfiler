@@ -68,6 +68,42 @@ fn insert_or_update(
     }
 }
 
+/// `UpsertPath` の本体（[`ItemListView::apply_diff`]）。`insert_or_update` の path 版（#2250）。
+/// 既に同じ `path` の行があれば内容更新として扱い、無ければ挿入する。
+fn insert_or_update_by_path(
+    flat: &mut crate::application::item_model::FileItemModel,
+    item: FileItem,
+) -> Option<(ListDiffApplied, bool, bool)> {
+    let path = item.path.clone();
+    if let Some(source_id) = flat.source_id_of_path(&path) {
+        let old_disp = flat.visible_index_of(source_id);
+        flat.update_item_by_path(&path, item)?;
+        let new_disp = flat.visible_index_of(source_id);
+        Some((
+            ListDiffApplied {
+                old_pos: old_disp,
+                new_pos: new_disp,
+                source_id,
+            },
+            false,
+            true,
+        ))
+    } else {
+        let pos = flat.insert_item(item);
+        let source_id = flat.source_id_at_order(pos)?;
+        let new_disp = flat.visible_index_of(source_id);
+        Some((
+            ListDiffApplied {
+                old_pos: None,
+                new_pos: new_disp,
+                source_id,
+            },
+            false,
+            false,
+        ))
+    }
+}
+
 impl ItemListView {
     /// ルートノードのハンドル列（表示順）。`set_model` 直後に呼び root→VirtualPath を登録する。
     pub fn root_nodes(&self) -> Vec<usize> {
@@ -665,6 +701,22 @@ impl ItemListView {
                     // `None` を返すと、フィルタから外れたファイルが次の再列挙まで現れない。
                     None => insert_or_update(flat, item)?,
                 },
+                ListDiff::UpsertPath(item) => insert_or_update_by_path(flat, item)?,
+                ListDiff::RemovePath(path) => {
+                    let source_id = flat.source_id_of_path(&path)?;
+                    let old_disp = flat.visible_index_of(source_id);
+                    flat.remove_item_by_path(&path)?;
+                    // 削除アイテムの解決済みアイコン・サムネイルを破棄。
+                    (
+                        ListDiffApplied {
+                            old_pos: old_disp,
+                            new_pos: None,
+                            source_id,
+                        },
+                        true,
+                        true,
+                    )
+                }
             }
         };
 

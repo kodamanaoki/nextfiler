@@ -308,6 +308,22 @@ impl ItemListView {
             .cloned()
     }
 
+    /// `prefix` 自身、またはその配下（区切り境界つき）にあたる行の path 一覧（#2250）。
+    ///
+    /// フラットモデル以外（ツリー）では空。検索結果一覧の `LiveSearchChange::Remove { subtree:
+    /// true, .. }` を、一覧からパスで除くための窓口。
+    pub fn paths_under(&self, prefix: &std::path::Path) -> Vec<std::path::PathBuf> {
+        let Some(state) = (unsafe { state_mut(self.handle) }) else {
+            return Vec::new();
+        };
+        state
+            .model
+            .as_deref()
+            .and_then(|m| m.as_flat())
+            .map(|flat| flat.paths_under(prefix))
+            .unwrap_or_default()
+    }
+
     /// 全アイテムを表示順に走査し、各 `(表示 index, 安定 ID, &FileItem)` を `f` へ渡す
     /// （#625 単一ソース化）。全件複製を避けて反復消費（roles 登録・名前解決・件数集計）する
     /// ための入口。`f` 内で再度ビューを触ると `state_mut` の二重借用になるため、roles 登録に
