@@ -9,7 +9,7 @@
 
 use crate::domain::file_system::LockHolder;
 use crate::infrastructure::network_path::is_network_path;
-use std::os::windows::ffi::OsStrExt;
+use crate::infrastructure::win32_path;
 use std::path::{Path, PathBuf};
 use windows::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_LOCK_VIOLATION, ERROR_MORE_DATA, ERROR_SHARING_VIOLATION,
@@ -109,11 +109,9 @@ impl RmSession {
     }
 
     fn register(&self, path: &Path) -> Result<(), String> {
-        let wide: Vec<u16> = path
-            .as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
+        // 異常名（末尾ピリオド / スペース）は通常形式のまま渡すと RM 内部の名前解決で
+        // 隣の `dot` へ丸められ、保持者ゼロで返る（M3 の実測）。項目そのものを指す入口を通す。
+        let wide = win32_path::existing_item_wide(path);
         let filenames = [PCWSTR(wide.as_ptr())];
         // SAFETY: `filenames` は 1 件、要素は NUL 終端の生存中バッファを指す。
         let result = unsafe { RmRegisterResources(self.handle, Some(&filenames), None, None) };
@@ -270,6 +268,31 @@ mod tests {
             .unwrap();
 
         let holders = locking_processes(&path);
+        assert!(
+            holders.iter().any(|h| h.pid == std::process::id()),
+            "自プロセスが保持者に含まれるはず: {holders:?}"
+        );
+    }
+
+    /// 異常名（末尾ピリオド）のファイルでも保持者を引けること。通常形式で渡すと RM は
+    /// `dot.` を `dot` へ丸めて空を返す——異常名の削除・改名（`delete_without_shell` /
+    /// `rename_without_shell`）が名指しできなくなる。
+    #[test]
+    fn finds_the_holder_of_a_trailing_dot_name() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("dot.");
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .share_mode(0)
+            .open(win32_path::exact_path(&path))
+            .unwrap();
+
+        let holders = locking_processes(&path);
+        // 異常名は `TempDir` の後始末（通常形式）では消せないので、ここで exact 形で消す。
+        drop(file);
+        let _ = std::fs::remove_file(win32_path::exact_path(&path));
         assert!(
             holders.iter().any(|h| h.pid == std::process::id()),
             "自プロセスが保持者に含まれるはず: {holders:?}"
