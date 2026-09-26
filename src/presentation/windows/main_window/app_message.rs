@@ -526,6 +526,8 @@ pub enum PopupMenuKind {
     FilterPreset,
     /// 保存したフィルター（#1451）だけを出すポップアップ。呼び出し元ごとの用途を運ぶ。
     SavedFilter(crate::presentation::windows::window_state::saved_filter_menu::SavedFilterPurpose),
+    /// 保存したタブセット（#1396）だけを出すポップアップ。呼び出し元ごとの用途を運ぶ。
+    TabSet(crate::presentation::windows::window_state::tab_set_menu::TabSetPurpose),
 }
 
 /// [`AppMessage::ShowModalDialog`] で開けるモーダルダイアログ（#1940）。
@@ -917,6 +919,14 @@ pub enum ModalDialogKind {
         items: Vec<crate::domain::FileItem>,
         focused: Option<crate::domain::FileItem>,
     },
+    /// タブセットの保存（#1396）。名前入力・上書き確認・保存までを配送先が行う。対象の
+    /// タブ構成は開いた時点の `WindowState` から取り直す（`DuplicateName` と違い、押した時点で
+    /// 確定させる値が無い）。
+    TabSetSave,
+    /// タブセットの削除確認（#1396）。`name` は保存済みタブセットのポップアップで選んだ時点の
+    /// もの——確認を投函してから閉じた後に読み直すファイルの中身が変わっていても、削除するのは
+    /// 選んだ名前で一貫させる。
+    TabSetDelete(String),
 }
 
 /// `AppMessage` を `Box` 化して `PostMessageW`（非同期）で UI スレッドへ送る。

@@ -293,6 +293,13 @@ enum TabMenuEffect {
     /// 直近に閉じたタブをそのペインへ開き直す（#1343）。「新しいタブ」と同じく**押したタブに
     /// 依らない**ので余白のメニューにも並ぶ。
     ReopenClosed,
+    /// 今の両ペインのタブ構成をタブセットとして保存する（#1396）。**押したタブに依らない**
+    /// ので余白のメニューにも並ぶ——保存する対象は窓全体のタブ構成であって、押した 1 枚では
+    /// ない。
+    SaveTabSet,
+    /// 保存したタブセットを選んで開く（**置き換え**、#1396）。「保存」と同じく押したタブに
+    /// 依らない。
+    OpenTabSet,
 }
 
 impl TabMenuEffect {
@@ -301,7 +308,13 @@ impl TabMenuEffect {
     /// 食い違いうる（ツリー余白 #1752 は不変条件を検査で見張っているが、ここは表を引く側が
     /// 述語そのものを使うので違反を作れない）。
     fn needs_tab(self) -> bool {
-        !matches!(self, TabMenuEffect::NewTab | TabMenuEffect::ReopenClosed)
+        !matches!(
+            self,
+            TabMenuEffect::NewTab
+                | TabMenuEffect::ReopenClosed
+                | TabMenuEffect::SaveTabSet
+                | TabMenuEffect::OpenTabSet
+        )
     }
 
     /// この項目を押せるか。**淡色化の判定と実際に閉じる対象を同じ関数から引く**
@@ -362,7 +375,10 @@ impl TabMenuEffect {
         pane_index: usize,
         tab_index: Option<usize>,
     ) -> Option<crate::presentation::windows::main_window::app_message::AppMessage> {
-        use crate::presentation::windows::main_window::app_message::{AppMessage, TabMenuAction};
+        use crate::presentation::windows::main_window::app_message::{
+            AppMessage, ModalDialogKind, PopupMenuKind, TabMenuAction,
+        };
+        use crate::presentation::windows::window_state::tab_set_menu::TabSetPurpose;
 
         match self {
             TabMenuEffect::NewTab => Some(AppMessage::NewTab { pane_index }),
@@ -386,6 +402,12 @@ impl TabMenuEffect {
                 action: TabMenuAction::ToggleLock,
             }),
             TabMenuEffect::ReopenClosed => Some(AppMessage::ReopenClosedTab { pane_index }),
+            TabMenuEffect::SaveTabSet => {
+                Some(AppMessage::ShowModalDialog(ModalDialogKind::TabSetSave))
+            }
+            TabMenuEffect::OpenTabSet => Some(AppMessage::ShowPopupMenu(PopupMenuKind::TabSet(
+                TabSetPurpose::Open,
+            ))),
         }
     }
 }
@@ -454,6 +476,17 @@ pub(crate) const TAB_MENU_ITEMS: &[TabMenuItem] = &[
         command: menu::IDM_TAB_REOPEN_CLOSED,
         effect: TabMenuEffect::ReopenClosed,
         separator_before: true,
+    },
+    // タブセット（#1396）。既存の閉じる/開き直す群と区切る。
+    TabMenuItem {
+        command: menu::IDM_TAB_SET_SAVE,
+        effect: TabMenuEffect::SaveTabSet,
+        separator_before: true,
+    },
+    TabMenuItem {
+        command: menu::IDM_TAB_SET_OPEN,
+        effect: TabMenuEffect::OpenTabSet,
+        separator_before: false,
     },
 ];
 

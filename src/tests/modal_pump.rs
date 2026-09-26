@@ -201,7 +201,10 @@ fn cannot_pump(kind: &ModalDialogKind) -> Option<&'static str> {
         | K::ArchivePasswordEntry { .. }
         | K::SyncPreview { .. }
         | K::FileVerify { .. }
-        | K::FolderCompare => None,
+        | K::FolderCompare
+        // タブセットの保存（入力+上書き確認）・削除確認（#1396）も `DialogService` 越し。
+        | K::TabSetSave
+        | K::TabSetDelete(_) => None,
 
         // --- 生の `MessageBoxW`（#1957 で投函へ倒した 2 つ）。---
         K::CloudLoginConfirm(_) => Some("CloudLoginConfirm"),

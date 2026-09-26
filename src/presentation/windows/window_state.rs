@@ -53,6 +53,7 @@ pub mod status_ui_controller;
 pub mod tab;
 pub mod tab_list;
 pub mod tab_set_controller;
+pub mod tab_set_menu;
 pub mod tag_controller;
 pub mod transfer_report_controller;
 pub mod tree_controller;

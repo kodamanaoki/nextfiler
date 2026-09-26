@@ -230,6 +230,200 @@ impl TabSetController {
     }
 }
 
+impl TabSetController {
+    /// タブセットの保存を要求する（[`ModalDialogKind::TabSetSave`] の配送先, #1396）。
+    ///
+    /// 借用は 3 区間（`popup_host` と同じ形）:
+    ///
+    /// 1. **開く前**——保存できるタブが無い、またはリポジトリが未配線なら開かず終わる
+    ///    （警告トーストは即時トースト経路のみなので、モーダルの外で出す）。開けるなら
+    ///    既存名一覧とダイアログに要る `Arc` 類を値で取る。
+    /// 2. **モーダル中**——借用ゼロ。名前を入力させ、既存名と完全一致すれば上書き確認を挟む。
+    /// 3. **閉じた後**——`capture` を**取り直して**もう一度呼ぶ（モーダル中にタブ構成が
+    ///    変わりうるため）。読めなかった原本があれば `preserve_if_unreadable` を先に呼んでから
+    ///    `upsert` して保存する。
+    ///
+    /// [`ModalDialogKind::TabSetSave`]: crate::presentation::windows::main_window::app_message::ModalDialogKind::TabSetSave
+    ///
+    /// # Safety
+    ///
+    /// `window` はメインウィンドウで、UI スレッドから呼ぶこと。
+    pub unsafe fn handle_save(window: HWND) {
+        use super::popup_host;
+        use crate::presentation::components::toast_notification::ToastOptions;
+
+        // --- 1. 開く前 ---
+        struct SavePrep {
+            existing_names: Vec<String>,
+            font: windows::Win32::Graphics::Gdi::HFONT,
+            dialog_service:
+                std::sync::Arc<dyn crate::presentation::dialogs::service::DialogService>,
+            history_manager: std::sync::Arc<crate::application::history_manager::HistoryManager>,
+            registered_folder_manager: std::sync::Arc<
+                crate::application::registered_folder_manager::RegisteredFolderManager,
+            >,
+        }
+
+        let Some(state) = (unsafe { popup_host::state_of(window) }) else {
+            return;
+        };
+        let Some(repo) = state.services.tab_set_repository.clone() else {
+            return;
+        };
+        if capture(state, "").is_none() {
+            if let Some(toast) = &mut state.ui.toast_manager {
+                toast.show(ToastOptions::warning(crate::fl!(
+                    "toast-tab-set-nothing-to-save"
+                )));
+            }
+            return;
+        }
+        let prep = SavePrep {
+            existing_names: repo.load().0.into_iter().map(|s| s.name).collect(),
+            font: state.ui.theme_state.ui_font.unwrap_or_default(),
+            dialog_service: state.services.dialog_service.clone(),
+            history_manager: state.services.history_manager.clone(),
+            registered_folder_manager: state.services.registered_folder_manager.clone(),
+        };
+
+        // --- 2. モーダル中: 借用ゼロ ---
+        let name = prep
+            .dialog_service
+            .show_input_dialog(
+                window,
+                crate::fl!("tab-set-save-title").as_str(),
+                "",
+                prep.existing_names.clone(),
+                prep.font,
+                prep.history_manager,
+                prep.registered_folder_manager,
+            )
+            .unwrap_or_else(|e| {
+                log::error!("show_input_dialog failed: {e}");
+                None
+            })
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let Some(name) = name else {
+            return;
+        };
+        if prep.existing_names.iter().any(|existing| existing == &name) {
+            let confirmed = prep.dialog_service.show_confirm_dialog(
+                Some(window),
+                &crate::fl!("confirmation-title"),
+                &crate::fl!("tab-set-overwrite-confirm", name = name.clone()),
+            );
+            if !confirmed {
+                return;
+            }
+        }
+
+        // --- 3. 閉じた後 ---
+        let Some(state) = (unsafe { popup_host::state_of(window) }) else {
+            return;
+        };
+        let Some(captured) = capture(state, &name) else {
+            if let Some(toast) = &mut state.ui.toast_manager {
+                toast.show(ToastOptions::warning(crate::fl!(
+                    "toast-tab-set-nothing-to-save"
+                )));
+            }
+            return;
+        };
+        let (mut sets, failure) = repo.load();
+        if failure.is_some() && repo.preserve_if_unreadable(failure).is_none() {
+            if let Some(toast) = &mut state.ui.toast_manager {
+                toast.show(ToastOptions::error(crate::fl!("toast-tab-set-save-failed")));
+            }
+            return;
+        }
+        crate::infrastructure::tab_set_repository::upsert(&mut sets, captured.set);
+        match repo.save(&sets) {
+            Ok(()) => {
+                if let Some(toast) = &mut state.ui.toast_manager {
+                    let message = if captured.excluded == 0 {
+                        crate::fl!("toast-tab-set-saved", name = name.clone())
+                    } else {
+                        crate::fl!(
+                            "toast-tab-set-saved-excluded",
+                            name = name.clone(),
+                            count = captured.excluded.to_string()
+                        )
+                    };
+                    toast.show(ToastOptions::success(message));
+                }
+            }
+            Err(e) => {
+                log::error!("Failed to save tab set: {e:?}");
+                if let Some(toast) = &mut state.ui.toast_manager {
+                    toast.show(ToastOptions::error(crate::fl!("toast-tab-set-save-failed")));
+                }
+            }
+        }
+    }
+
+    /// タブセットの削除を確認して実行する（[`ModalDialogKind::TabSetDelete`] の配送先, #1396）。
+    ///
+    /// 借用は 2 区間——確認だけなので「閉じた後」に取り直して読み書きする 1 回で済む。
+    ///
+    /// [`ModalDialogKind::TabSetDelete`]: crate::presentation::windows::main_window::app_message::ModalDialogKind::TabSetDelete
+    ///
+    /// # Safety
+    ///
+    /// `window` はメインウィンドウで、UI スレッドから呼ぶこと。
+    pub unsafe fn handle_delete(window: HWND, name: String) {
+        use super::popup_host;
+        use crate::presentation::components::toast_notification::ToastOptions;
+
+        let Some(state) = (unsafe { popup_host::state_of(window) }) else {
+            return;
+        };
+        let Some(repo) = state.services.tab_set_repository.clone() else {
+            return;
+        };
+        let dialog_service = state.services.dialog_service.clone();
+
+        // --- モーダル中: 借用ゼロ ---
+        let confirmed = dialog_service.show_confirm_dialog(
+            Some(window),
+            &crate::fl!("confirmation-title"),
+            &crate::fl!("tab-set-delete-confirm", name = name.clone()),
+        );
+        if !confirmed {
+            return;
+        }
+
+        // --- 閉じた後 ---
+        let Some(state) = (unsafe { popup_host::state_of(window) }) else {
+            return;
+        };
+        let (mut sets, failure) = repo.load();
+        if failure.is_some() && repo.preserve_if_unreadable(failure).is_none() {
+            if let Some(toast) = &mut state.ui.toast_manager {
+                toast.show(ToastOptions::error(crate::fl!("toast-tab-set-save-failed")));
+            }
+            return;
+        }
+        crate::infrastructure::tab_set_repository::remove(&mut sets, &name);
+        match repo.save(&sets) {
+            Ok(()) => {
+                if let Some(toast) = &mut state.ui.toast_manager {
+                    toast.show(ToastOptions::success(crate::fl!(
+                        "toast-tab-set-deleted",
+                        name = name.clone()
+                    )));
+                }
+            }
+            Err(e) => {
+                log::error!("Failed to delete tab set: {e:?}");
+                if let Some(toast) = &mut state.ui.toast_manager {
+                    toast.show(ToastOptions::error(crate::fl!("toast-tab-set-save-failed")));
+                }
+            }
+        }
+    }
+}
+
 fn tab_count(state: &WindowState, pane_index: usize) -> usize {
     state
         .ui

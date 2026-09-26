@@ -1,5 +1,8 @@
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::components::menu;
+use crate::presentation::windows::main_window::app_message::{
+    AppMessage, ModalDialogKind, PopupMenuKind, post_app_message,
+};
 use crate::presentation::windows::window_state::NavigationController;
 use crate::presentation::windows::window_state::{
     WindowState, file_execute_controller::FileExecuteController,
@@ -219,6 +222,25 @@ dispatch_commands! {
         {
             crate::presentation::keyboard::tab_ops::toggle_tab_lock(state, pane_index, tab_index);
         }
+    }
+
+    // ===== タブセット（#1396）=====
+    // どの腕もダイアログ・ポップアップをここで直接開かない（#1940 / #1725）——
+    // `&mut WindowState` を握っている最中で、モーダルループはその借用と重なる。
+    menu::IDM_TAB_SET_SAVE => {
+        post_app_message(window, AppMessage::ShowModalDialog(ModalDialogKind::TabSetSave));
+    }
+    menu::IDM_TAB_SET_OPEN => {
+        use crate::presentation::windows::window_state::tab_set_menu::TabSetPurpose;
+        post_app_message(window, AppMessage::ShowPopupMenu(PopupMenuKind::TabSet(TabSetPurpose::Open)));
+    }
+    menu::IDM_TAB_SET_APPEND => {
+        use crate::presentation::windows::window_state::tab_set_menu::TabSetPurpose;
+        post_app_message(window, AppMessage::ShowPopupMenu(PopupMenuKind::TabSet(TabSetPurpose::Append)));
+    }
+    menu::IDM_TAB_SET_DELETE => {
+        use crate::presentation::windows::window_state::tab_set_menu::TabSetPurpose;
+        post_app_message(window, AppMessage::ShowPopupMenu(PopupMenuKind::TabSet(TabSetPurpose::Delete)));
     }
 
     menu::IDM_FILE_OPEN => {
