@@ -67,6 +67,12 @@ impl crate::presentation::components::specs::ListViewOperation for ItemListView 
     fn apply_diff(&self, diff: ListDiff) -> Option<ListDiffApplied> {
         self.apply_diff(diff)
     }
+    fn paths_under_any(
+        &self,
+        prefixes: &std::collections::HashSet<std::path::PathBuf>,
+    ) -> Vec<std::path::PathBuf> {
+        self.paths_under_any(prefixes)
+    }
     fn viewport_range(&self) -> ViewportRange {
         self.viewport_range()
     }

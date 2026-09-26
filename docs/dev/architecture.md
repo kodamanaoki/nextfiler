@@ -739,7 +739,7 @@ Application 層のうち、**FS の生成・配線や OS 機能の実行その�
 | `job_manager.rs`                           | ワーカースレッドの COM 初期化（`ComScope`）                          |
 | `job_manager/jobs.rs`                      | ジョブ本体が OS 機能を直接呼ぶ箇所（`shell_new::create_from_template` / `shortcut::create_shortcut`） |
 | `job_manager/scheduler.rs`                 | 資源キーの同一性判定（`path_identity::same_wide`。ボリューム GUID と `\\server\share` は大文字小文字を区別せずに比べる Win32 の序数比較）。#1475 |
-| `item_model.rs`                            | アイコン未解決時のプレースホルダー索引（`system_icon::placeholder_icon_index`） |
+| `item_model.rs`                            | アイコン未解決時のプレースホルダー索引（`system_icon::placeholder_icon_index`）と、行の同一性判定（`path_identity`。検索結果のパスをキーにした差分で、Everything 経路の行と監視イベントの綴りの大小違いを同じ行とみなす、#2250） |
 | `smb_connection_service.rs`                | SMB 接続の実行（`SmbConnectionManager`）と接続情報の永続化           |
 | `archive_encoding.rs`                      | ZIP エントリ名の既定コードページ（`zip_utils::CP_UTF8`。閲覧側・展開側と同じ 1 つの定数を共有する）と、書庫の同一性判定（`path_identity`。Windows の序数・大文字小文字非区別の比較が Win32 の呼び出し）。#1283 / #1502 |
 | `archive_password.rs`                      | 書庫の同一性判定（`path_identity`）。暗号化書庫の鍵を書庫 1 つ単位で引くキーが `archive_encoding.rs` と同じ規則である必要があるため、同じ比較器を共有する。ネストした書庫の一時パスは `identity_for` で同一性へ読み替える（別名、#1972）——展開ジョブとコピー／移動ジョブが共用する `JobArchivePassword` もこれで引く（#2187）。#1397 |

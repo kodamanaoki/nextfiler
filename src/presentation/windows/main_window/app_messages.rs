@@ -424,6 +424,13 @@ pub unsafe fn handle(
                     DirWatcherController::handle_fs_events_statted(state, hwnd, result);
                 }
             }
+            // 検索結果一覧の追従（#2250）の背景再照合完了。
+            AppMessage::SearchEventsRematched(result) => {
+                if !state_ptr.is_null() {
+                    let state = unsafe { &mut *state_ptr };
+                    DirWatcherController::handle_search_events_rematched(state, hwnd, result);
+                }
+            }
             // 表示中フォルダーの背景存在確認（#1198）の完了。消えていた場合だけ祖先へ移る。
             AppMessage::FolderExistenceProbed {
                 pane_index,

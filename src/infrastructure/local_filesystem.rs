@@ -214,11 +214,34 @@ impl WatchableFileSystem for LocalFileSystem {
         debounce: std::time::Duration,
     ) -> Result<Box<dyn DirectoryWatch>, AppError> {
         let watcher = crate::infrastructure::directory_watcher::DirectoryWatcher::new(
-            path, on_change, events, debounce,
+            path, on_change, events, debounce, false,
         )
         .map_err(|e| {
             AppError::Io(std::io::Error::other(format!(
                 "failed to watch directory {path:?}: {e}"
+            )))
+        })?;
+        Ok(Box::new(watcher))
+    }
+
+    /// ローカルフォルダーの再帰監視を `ReadDirectoryChangesW`（`bWatchSubtree=TRUE`,
+    /// [`DirectoryWatcher`]）で開始する（#2250 M1）。契約・失敗の現れ方は
+    /// [`watch`](Self::watch) と同じで、`subtree=true` で張る点のみが違う。
+    ///
+    /// [`DirectoryWatcher`]: crate::infrastructure::directory_watcher::DirectoryWatcher
+    fn watch_subtree(
+        &self,
+        path: &Path,
+        on_change: Box<dyn Fn() + Send + 'static>,
+        events: Option<Arc<Mutex<Vec<FsEvent>>>>,
+        debounce: std::time::Duration,
+    ) -> Result<Box<dyn DirectoryWatch>, AppError> {
+        let watcher = crate::infrastructure::directory_watcher::DirectoryWatcher::new(
+            path, on_change, events, debounce, true,
+        )
+        .map_err(|e| {
+            AppError::Io(std::io::Error::other(format!(
+                "failed to watch directory subtree {path:?}: {e}"
             )))
         })?;
         Ok(Box::new(watcher))

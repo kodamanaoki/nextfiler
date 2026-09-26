@@ -1024,6 +1024,17 @@ pub trait FileSystem: Send + Sync {
         None
     }
 
+    /// 検索結果一覧を起点フォルダーの監視イベントで追従させられる FS を返す（#2250）。既定
+    /// `None`（＝この検索は追従不可。呼び出し側は監視なし＝手動 F5 へフォールバックする）。
+    ///
+    /// `Some` を返すのは `SearchFileSystem` のうち、走査（再帰 walk・外部索引）で結果を
+    /// 集めており、かつ基底 FS が [`as_watchable`](Self::as_watchable) を持つ場合のみ。
+    /// サーバーサイド検索（`Server` 戦略）や空フォルダー条件（`empty=folders`）の検索は
+    /// 対象外（各実装の doc を参照）。
+    fn as_live_search(&self) -> Option<&dyn crate::domain::live_search::LiveSearchFileSystem> {
+        None
+    }
+
     /// VirtualPath を補完して返す。デフォルトはそのまま返す。
     /// Google Drive など、パスに親情報が必要な FS がオーバーライドする。
     fn resolve_virtual_path(&self, path: VirtualPath) -> VirtualPath {

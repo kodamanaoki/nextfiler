@@ -133,6 +133,14 @@ pub enum AppMessage {
     /// 隙間に次のバッチの stat が始まり、そちらが先に完了するとイベント順序が入れ替わる。
     FsEventsStatted(crate::presentation::windows::window_state::fs_event_stat::ListStatResult),
 
+    /// 検索結果一覧（`search://`）の追従 (#2250) の背景再照合完了。`get_item` の代わりに
+    /// [`LiveSearchFileSystem::rematch`](crate::domain::live_search::LiveSearchFileSystem::rematch)
+    /// を背景スレッドで回し、判定ロジック（当ててよいか・全体再列挙が要るか）だけを UI スレッドで
+    /// 回す（[`FsEventsStatted`](Self::FsEventsStatted) と同じ形）。
+    SearchEventsRematched(
+        crate::presentation::windows::window_state::fs_event_stat::SearchRematchResult,
+    ),
+
     /// ツリーへ差分適用する監視イベント（#549）の per-item stat 完了（#1206）。
     /// [`AppMessage::FsEventsStatted`] のツリー版で、`batches` は親ディレクトリごとのイベント列。
     ///

@@ -15,10 +15,14 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-/// 監視ルート直下の変更を表す正規化済みファイルシステムイベント。監視ルート直下の **基底名**
-/// （非再帰監視なので相対名 = 直下の子の名前）を運ぶ。`Renamed` は監視実装側で OLD/NEW を
-/// ペアリングして 1 件に合成したもの。`Overflow` は情報欠落（バッファ溢れ / カーソルリセット等）で、
-/// 受信側はフル再列挙へフォールバックする。
+/// 監視ルート直下の変更を表す正規化済みファイルシステムイベント。非再帰監視（[`watch`]）では
+/// 監視ルート直下の **基底名**（直下の子の名前）を運ぶ。再帰監視（[`watch_subtree`]）では
+/// **監視ルートからの相対パス**（Windows の `\` 区切り。直下の子なら基底名と同じ）を運ぶ。
+/// `Renamed` は監視実装側で OLD/NEW をペアリングして 1 件に合成したもの。`Overflow` は情報欠落
+/// （バッファ溢れ / カーソルリセット等）で、受信側はフル再列挙へフォールバックする。
+///
+/// [`watch`]: WatchableFileSystem::watch
+/// [`watch_subtree`]: WatchableFileSystem::watch_subtree
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FsEvent {
     /// エントリ追加。
@@ -64,6 +68,16 @@ pub trait DirectoryWatch: Send {
     /// 監視要求の発行が同期的に完結する（`watch()` の復帰時点で既に張られている）実装は、待たずに
     /// `true` を返してよい。
     fn wait_until_armed(&self, timeout: Duration) -> bool;
+
+    /// 監視がまだ動いているか（#2250）。
+    ///
+    /// ローカル実装は監視中のフォルダー自身が消えると監視を畳んで終わる（#572）。表示フォルダーの
+    /// 監視ならペインが祖先へ移る（#552）ので問題にならないが、検索の起点にはその仕組みが無く、
+    /// 「同じ起点なら張り替えない」ガードが**止まった監視を持ち続ける**。張り替えの判定はここで
+    /// 生死を見て、止まっていれば張り直す。既定は `true`（止まり方を持たない実装）。
+    fn is_alive(&self) -> bool {
+        true
+    }
 }
 
 /// フォルダーの外部変更を監視できる `FileSystem` の能力（#693）。
@@ -103,4 +117,24 @@ pub trait WatchableFileSystem: Send + Sync {
         events: Option<Arc<Mutex<Vec<FsEvent>>>>,
         debounce: Duration,
     ) -> Result<Box<dyn DirectoryWatch>, AppError>;
+
+    /// `path` フォルダーの**再帰**監視（`bWatchSubtree` 相当）を開始する。サブツリー配下（子孫の
+    /// 深さを問わない）の変更を検知する点を除き、契約は [`watch`](Self::watch) と同じ:
+    /// 非ブロッキング（#1214）・オープン失敗は `wait_until_armed` の `false` として現れる・
+    /// 一時的な失敗からの回復は実装側の責務・`debounce` の意味も同じ。
+    ///
+    /// 違うのは `events` に積まれる [`FsEvent`] が運ぶ名前だけで、**監視ルートからの相対パス**
+    /// （Windows の `\` 区切り）になる（直下の子なら基底名と同じ）。
+    ///
+    /// 監視を開始できないことがその場で判る場合（未対応 FS・資源枯渇等）のみ `Err` を返す。
+    /// 既定実装は未対応として常に `Err(AppError::Unsupported)` を返す。
+    fn watch_subtree(
+        &self,
+        _path: &Path,
+        _on_change: Box<dyn Fn() + Send + 'static>,
+        _events: Option<Arc<Mutex<Vec<FsEvent>>>>,
+        _debounce: Duration,
+    ) -> Result<Box<dyn DirectoryWatch>, AppError> {
+        Err(AppError::Unsupported)
+    }
 }

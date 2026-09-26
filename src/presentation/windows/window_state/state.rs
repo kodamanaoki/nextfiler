@@ -424,6 +424,12 @@ pub struct UIState {
     /// `Drop` で確実に停止するため、アプリ終了時の解放も RAII に委ねる。
     pub dir_watchers: Vec<Option<ActiveDirWatcher>>,
 
+    /// 各ペインの検索結果一覧（`search://`）の追従 (#2250)。表示中タブが検索結果で、追従対象
+    /// （[`FileSystem::as_live_search`](crate::domain::file_system::FileSystem::as_live_search)
+    /// が `Some`）のときだけ張り、非該当・一時停止中・非検索表示時は `None`。`dir_watchers` と
+    /// 同じくペイン数に追従して伸縮し、縮んだ要素は `Drop` でスレッドが停止する。
+    pub search_watchers: Vec<Option<ActiveSearchWatch>>,
+
     /// 自動更新（ディレクトリ監視）の効き方 (#1375)。一時停止の状態と、設定から解決した
     /// チューニング（デバウンス窓・項目数閾値・除外パターン）を持つ。監視を張る 2 か所
     /// （[`DirWatcherController::reattach_watcher`] と `TreeController::desired_tree_watch_paths`）が
@@ -603,6 +609,38 @@ pub struct ActiveDirWatcher {
     /// 表示フォルダーの存在を確認し、消えていれば最寄りの祖先へフォールバックする。親が無い
     /// （ドライブルート）場合や生成失敗時は `None`。
     pub parent_watcher: Option<Box<dyn crate::domain::watcher::DirectoryWatch>>,
+}
+
+/// 1 ペインに装着中の検索結果一覧の追従 (#2250)。表示中の `listing`（`VirtualPath::Search` 等）と
+/// 起点ごとの再帰監視を持ち、同じ `listing` かつ同じ起点列への再装着を無駄に張り替えないための
+/// 判定に使う（[`ActiveDirWatcher`] と同じ形）。
+pub struct ActiveSearchWatch {
+    pub listing: crate::domain::virtual_path::VirtualPath,
+    pub roots: Vec<SearchRootWatch>,
+    /// 背景の再照合（`nf-search-rematch`）へ渡す取り消し印。この追従が外れる（張り替え・解除・
+    /// ペイン削除）と `Drop` で立つ。再照合は持ち込まれたフォルダーの配下走査や `content:` の
+    /// 読み取りで長く走りうり、その間は同じペインの差分適用の引換券（`StatKey::List`）を
+    /// 握っている——取り消さないと、ペインが通常のフォルダーへ移っても移動先の自動更新が
+    /// 再照合の終わりまで止まる（セルフレビュー medium）。
+    pub cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Drop for ActiveSearchWatch {
+    fn drop(&mut self) {
+        self.cancel
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// [`ActiveSearchWatch`] の起点 1 件ぶんの再帰監視。
+pub struct SearchRootWatch {
+    pub root: std::path::PathBuf,
+    pub watcher: Box<dyn crate::domain::watcher::DirectoryWatch>,
+    /// 監視スレッドが蓄積する正規化済み [`FsEvent`](crate::domain::watcher::FsEvent) 列 (#2250)。
+    /// `AppMessage::FsChanged` 受信時に受信側がドレインし、
+    /// [`LiveSearchFileSystem::rematch`](crate::domain::live_search::LiveSearchFileSystem::rematch)
+    /// で検索結果一覧への変更へ変える（`Overflow` ならフル再列挙へフォールバック）。
+    pub events: std::sync::Arc<std::sync::Mutex<Vec<crate::domain::watcher::FsEvent>>>,
 }
 
 /// ツリーに張る非再帰監視群 (#537 / #549)。展開中のローカルディレクトリごとに watcher を持ち、
