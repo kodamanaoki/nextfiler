@@ -87,6 +87,7 @@ use windows::core::{PCWSTR, w};
 mod accessible;
 mod autofit;
 mod dnd;
+mod gesture;
 mod group_focus;
 mod inline_edit;
 mod input;
@@ -918,6 +919,9 @@ struct ViewState {
     /// 内部/外部 D&D（#587/#588/#590）の進行状態（ドラッグ元・ドロップ先の両役割）。
     /// 定義は [`dnd::DndState`]。
     dnd: dnd::DndState,
+    /// マウスジェスチャ（#1436）の追跡状態。右ボタン押下中だけ `Some`。定義は
+    /// [`gesture::Pending`]。行の上の右押下は既定で [`dnd::DndState::rdrag`] 側へ分かれる。
+    gesture: Option<gesture::Pending>,
     /// 余白ドラッグによる矩形（ラバーバンド）選択の進行状態（#838）。定義は
     /// [`rubber_band::RubberBand`]。押下位置が行なら D&D、余白ならこちらへ分かれる。
     rubber: rubber_band::RubberBand,
@@ -1659,7 +1663,8 @@ impl ItemListView {
             visible_columns: None,
             tree: TreeUiState::default(),
             dnd: dnd::DndState::default(),
-            rubber: rubber_band::RubberBand::default(),
+            gesture: None,
+            rubber:rubber_band::RubberBand::default(),
             sort: SortRequest::default(),
             pending_middle_click: None,
             pending_modifier_click: None,
@@ -2536,6 +2541,10 @@ unsafe extern "system" fn dispatch(
                     let y = ((lparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
                     rubber_band::on_mouse_move(hwnd, x, y);
                     LRESULT(0)
+                } else if state_mut(hwnd).is_some_and(|s| s.gesture.is_some()) {
+                    // マウスジェスチャ（#1436）の追跡中は方向列を積む。hover 追跡はしない。
+                    gesture::on_move(hwnd);
+                    LRESULT(0)
                 } else if state_mut(hwnd).is_some_and(|s| s.dnd.rdrag.is_some()) {
                     // 右ボタンドラッグ（#590）: 閾値超えの移動で右ドラッグを開始する。
                     dnd::maybe_begin_right_drag(hwnd);
@@ -2603,6 +2612,8 @@ unsafe extern "system" fn dispatch(
                 if let Some(state) = state_mut(hwnd) {
                     state.dnd.rdrag = None;
                     state.columns.resize = None;
+                    // マウスジェスチャ（#1436）の追跡も捨てる（離す前に奪われた＝実行しない）。
+                    gesture::cancel(state);
                 }
                 dnd::cancel_drag(hwnd);
                 // ラバーバンド（#838）も中断し、開始時点の選択へ戻す。
@@ -2841,10 +2852,19 @@ unsafe extern "system" fn dispatch(
                 // 右ボタンドラッグ（#590）: ドラッグ候補行で押されたら保留状態にして移動を待つ
                 // （DragDetect は左ボタン専用のため自前で閾値検出する）。閾値未満のまま離されたら
                 // 通常の右クリック（コンテキストメニュー）へ落とす（WM_RBUTTONUP で処理）。
+                //
+                // マウスジェスチャ（#1436）が有効なら、ドラッグ候補でない押下（と、`on_items =
+                // "gesture"` のときは候補行の押下も）はジェスチャの追跡へ回す。1 画も成立せずに
+                // 離されたら、ここで分かれなかった場合と同じ右クリックへ落とす（`gesture::finish`）。
                 let grabbed = state_mut(hwnd).and_then(|s| dnd::drag_candidate_index(s, x, y));
+                let gestures = gesture::enabled();
+                let mut start = POINT { x, y };
+                let _ = ClientToScreen(hwnd, &mut start);
                 if let Some(grabbed) = grabbed {
-                    let mut start = POINT { x, y };
-                    let _ = ClientToScreen(hwnd, &mut start);
+                    if gestures && gesture::on_items() {
+                        gesture::arm(hwnd, start, Some(grabbed));
+                        return LRESULT(0);
+                    }
                     if let Some(state) = state_mut(hwnd) {
                         state.dnd.rdrag = Some((start, grabbed));
                     }
@@ -2859,9 +2879,25 @@ unsafe extern "system" fn dispatch(
                     state.selection.select_single(index);
                     let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
                 }
+                if gestures {
+                    gesture::arm(hwnd, start, None);
+                    return LRESULT(0);
+                }
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
             WM_RBUTTONUP => {
+                // マウスジェスチャ（#1436）の追跡中なら、それを終わらせる。1 画も成立していなければ
+                // 通常の右クリック（下の右ドラッグ保留と同じく押下点でメニュー）。
+                if let Some(release) = gesture::finish(hwnd) {
+                    match release {
+                        gesture::Release::Command(id) => gesture::run_command(hwnd, id),
+                        gesture::Release::Unassigned => {}
+                        gesture::Release::Click { start, grabbed } => {
+                            open_context_menu_at_press(hwnd, start, grabbed);
+                        }
+                    }
+                    return LRESULT(0);
+                }
                 // 右ボタンドラッグの保留が閾値未満のまま離された＝通常の右クリック。キャプチャを解放し、
                 // 押下行を単独選択してコンテキストメニュー（WM_CONTEXTMENU）を手動発火する
                 // （保留中はキャプチャで WM_RBUTTONUP を受けており、DefWindowProc では出ないため）。
@@ -2877,18 +2913,7 @@ unsafe extern "system" fn dispatch(
                 let pending = state_mut(hwnd).and_then(|s| s.dnd.rdrag.take());
                 if let Some((start, grabbed)) = pending {
                     let _ = ReleaseCapture();
-                    if let Some(state) = state_mut(hwnd) {
-                        state.selection.select_single(grabbed);
-                        let _ =
-                            windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
-                    }
-                    notify_tree_select_if_changed(hwnd);
-                    SendMessageW(
-                        hwnd,
-                        WM_CONTEXTMENU,
-                        Some(WPARAM(hwnd.0 as usize)),
-                        Some(LPARAM(dnd::pack_point(start.x, start.y))),
-                    );
+                    open_context_menu_at_press(hwnd, start, Some(grabbed));
                     return LRESULT(0);
                 }
                 DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -3352,6 +3377,30 @@ fn apply_hot(hwnd: HWND, state: &mut ViewState, hot: Option<usize>) {
         }
     }
     set_hover_target(hwnd, state, hot);
+}
+
+/// 右ボタンの押下を保留した（右ドラッグ #590 / マウスジェスチャ #1436）まま動かさずに離されたとき、
+/// 通常の右クリックとしてコンテキストメニューを出す。キャプチャは呼び出し側が放しておく。
+///
+/// `grabbed`（押下行）があれば単独選択する。載せる座標は押下点 `start`（スクリーン座標。
+/// 理由は `WM_RBUTTONUP` の #1742 の注記）。保留中はキャプチャで `WM_RBUTTONUP` を受けており
+/// `DefWindowProc` では出ないので、`WM_CONTEXTMENU` を自分へ送る（既定処理で親へ上がる）。
+fn open_context_menu_at_press(hwnd: HWND, start: POINT, grabbed: Option<usize>) {
+    if let Some(grabbed) = grabbed {
+        if let Some(state) = unsafe { state_mut(hwnd) } {
+            state.selection.select_single(grabbed);
+            let _ = unsafe { windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false) };
+        }
+        notify_tree_select_if_changed(hwnd);
+    }
+    unsafe {
+        SendMessageW(
+            hwnd,
+            WM_CONTEXTMENU,
+            Some(WPARAM(hwnd.0 as usize)),
+            Some(LPARAM(dnd::pack_point(start.x, start.y))),
+        );
+    }
 }
 
 /// インフォチップ（#896）を畳み、表示待ち・自動消灯タイマーも止める。

@@ -1265,6 +1265,10 @@ zone-internet = Internet
 zone-restricted = Restricted sites
 zone-unknown = Unknown zone
 
+# Mouse gesture trail tip (#1436). Label for the assigned command, and the value when nothing is assigned.
+gesture-tip-command = Command
+gesture-tip-unassigned = (Not assigned)
+
 # Item state overlays (#479). Info-tip heading and the meaning of one badge.
 overlay-tip-label = State
 overlay-state-modified = Modified
