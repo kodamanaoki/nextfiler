@@ -18,6 +18,12 @@ pub(crate) struct TabItem {
     /// [`items`](TabState::items) ごと動いてほしいため。別の Vec に持つと `move_tab` の
     /// たびに同じ追随を書く羽目になる。
     pub(crate) loading: bool,
+    /// タブロック（#1395）の表示状態。`loading` と同じ理由で**項目に持たせる**——
+    /// 別の Vec に持つと挿入・削除・並べ替えのたびに追随を書く羽目になる。値の出どころは
+    /// `Tab::attrs.locked` で、
+    /// [`set_tab_locked`](crate::presentation::components::specs::TabControlOperation::set_tab_locked)
+    /// が押し込む。
+    pub(crate) locked: bool,
 }
 
 /// 帯の上で hover し得るもの（#682）。× ボタンだけは

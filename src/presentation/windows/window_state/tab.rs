@@ -128,6 +128,23 @@ pub struct Tab {
     /// [`OmnibarController::release_held_filter`](crate::presentation::windows::window_state::OmnibarController::release_held_filter)
     /// のみ。
     pub held_filter: Option<String>,
+    /// タブ単位の属性の器（#1395）。#1396 タブセット・#1417 ペイン間移動はこの構造体ごと
+    /// 運ぶ。複製（[`TabSeed`]）へは引き継がない——ロックは「このタブを閉じ間違えない」
+    /// ための印であって、複製された別タブへ同じ意味を持たせる理由が無い。
+    pub attrs: TabAttributes,
+}
+
+/// タブ単位の属性の器（#1395）。
+///
+/// `Tab` 本体（ナビゲーション状態・ジョブ紐付け）から分けてあるのは、タブバー
+/// （[`TabItem`](crate::presentation::components::tab_control::state::TabItem)）・config
+/// （[`WindowConfig`](crate::domain::config::WindowConfig) の `left_locked_tabs` /
+/// `right_locked_tabs`）・起動時復元（[`StartupTab`](super::startup_tabs::StartupTab)）の
+/// 3 か所が同じ形をそのまま運ぶため。フィールドが増えても運ぶ側は構造体ごと受け渡すだけで済む。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TabAttributes {
+    /// タブロック（#1395 M1 時点では器のみ。閉じる拒否・遷移迂回・トグル UI は後続マイルストーン）。
+    pub locked: bool,
 }
 
 /// 一覧に現れ次第その場編集（#899）を始めたい行の指し方（[`Tab::pending_inline_rename`]）。
@@ -349,6 +366,7 @@ impl Tab {
             initial_listing_failed: false,
             deferred_settle: false,
             held_filter: None,
+            attrs: TabAttributes::default(),
         }
     }
 

@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 
 use crate::domain::config::{AppConfig, StartupLocation};
 use crate::domain::virtual_path::{VirtualPath, is_pseudo_root_path};
+use crate::presentation::windows::window_state::tab::TabAttributes;
 
 /// 窓を建てるときにどのタブ列で始めるか（#798）。
 ///
@@ -41,17 +42,37 @@ pub enum PaneSide {
 }
 
 /// 1 ペインぶんの起動時タブ列。`tabs` は**必ず 1 件以上**。
+///
+/// #1396 のタブセット読み込みも、同じ形（[`StartupTab`] の列）で `make_pane` へ渡す想定。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StartupTabs {
-    pub tabs: Vec<VirtualPath>,
+    pub tabs: Vec<StartupTab>,
     pub active_index: usize,
 }
 
+/// [`StartupTabs`] の 1 枚ぶん。場所と、タブ単位の属性（#1395 のロック等）の組。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartupTab {
+    pub path: VirtualPath,
+    pub attrs: TabAttributes,
+}
+
+impl StartupTab {
+    /// 属性を持たない（未ロックの）タブ。復元以外の入口（新規ウィンドウ・argv・IPC）は
+    /// 常にこちらを使う——ロックはそのタブ固有の状態で、開き直しでは引き継がない。
+    pub fn unlocked(path: VirtualPath) -> Self {
+        Self {
+            path,
+            attrs: TabAttributes::default(),
+        }
+    }
+}
+
 impl StartupTabs {
-    /// タブ 1 枚ぶん。固定フォルダーとホームはこの形になる。
+    /// タブ 1 枚ぶん（未ロック）。固定フォルダーとホームはこの形になる。
     pub fn single(path: VirtualPath) -> Self {
         Self {
-            tabs: vec![path],
+            tabs: vec![StartupTab::unlocked(path)],
             active_index: 0,
         }
     }
@@ -115,23 +136,38 @@ pub fn resolve_startup_folder(
 /// しか書かないうえ、ここで全タブを突いたら起動が遅くなる。
 fn restore_tabs(config: &AppConfig, side: PaneSide, exists: &dyn Fn(&Path) -> bool) -> StartupTabs {
     let window = &config.window;
-    let (tabs, active_index, pane_path) = match side {
+    let (tabs, active_index, pane_path, locked_tabs) = match side {
         PaneSide::Left => (
             &window.left_tabs,
             window.left_active_tab_index,
             &window.left_pane_path,
+            &window.left_locked_tabs,
         ),
         PaneSide::Right => (
             &window.right_tabs,
             window.right_active_tab_index,
             &window.right_pane_path,
+            &window.right_locked_tabs,
         ),
     };
 
     if let Some(tabs) = tabs
         && !tabs.is_empty()
     {
-        let tabs: Vec<VirtualPath> = tabs.iter().map(|p| VirtualPath::from_string(p)).collect();
+        let mut tabs: Vec<StartupTab> = tabs
+            .iter()
+            .map(|p| StartupTab::unlocked(VirtualPath::from_string(p)))
+            .collect();
+        // ロック index を適用する（#1395）。範囲外の index は無視する——手で編集された
+        // config や、保存後にタブ数が変わった古い値が残っていても panic せず、他のタブへも
+        // 波及しない。
+        if let Some(locked_tabs) = locked_tabs {
+            for &i in locked_tabs {
+                if let Some(tab) = tabs.get_mut(i) {
+                    tab.attrs.locked = true;
+                }
+            }
+        }
         // 範囲外の index は 0 へ倒す（config を手で編集された場合と、保存時の絞り込みで
         // タブが減った場合の両方がありうる）。
         let active_index = active_index.filter(|&i| i < tabs.len()).unwrap_or(0);
@@ -202,6 +238,11 @@ mod tests {
         VirtualPath::Physical(PathBuf::from(path))
     }
 
+    /// 未ロックの `StartupTab`。既存の `physical(...)` 比較を `StartupTab` へ薄く包む。
+    fn unlocked_tab(path: &str) -> StartupTab {
+        StartupTab::unlocked(physical(path))
+    }
+
     /// 既定（未設定）は前回のセッションを復元する＝#1472 以前とまったく同じ行き先。
     #[test]
     fn restores_the_previous_session_by_default() {
@@ -210,12 +251,12 @@ mod tests {
         let left = startup_tabs(&config, PaneSide::Left, &all_exist);
         assert_eq!(
             left.tabs,
-            vec![physical("C:\\left-a"), physical("C:\\left-b")]
+            vec![unlocked_tab("C:\\left-a"), unlocked_tab("C:\\left-b")]
         );
         assert_eq!(left.active_index, 1);
 
         let right = startup_tabs(&config, PaneSide::Right, &all_exist);
-        assert_eq!(right.tabs, vec![physical("D:\\right-a")]);
+        assert_eq!(right.tabs, vec![unlocked_tab("D:\\right-a")]);
         assert_eq!(right.active_index, 0);
     }
 
@@ -230,11 +271,11 @@ mod tests {
 
         assert_eq!(
             startup_tabs(&config, PaneSide::Left, &all_exist).tabs,
-            vec![physical("C:\\only-pane-path")]
+            vec![unlocked_tab("C:\\only-pane-path")]
         );
         assert_eq!(
             startup_tabs(&config, PaneSide::Right, &all_exist).tabs,
-            vec![physical(FALLBACK_START_PATH)]
+            vec![unlocked_tab(FALLBACK_START_PATH)]
         );
     }
 
@@ -247,7 +288,7 @@ mod tests {
         });
         assert_eq!(
             startup_tabs(&missing_pane_path, PaneSide::Left, &none_exist).tabs,
-            vec![physical(FALLBACK_START_PATH)]
+            vec![unlocked_tab(FALLBACK_START_PATH)]
         );
 
         // タブ列があるときは 1 件も突かず、そのまま開く。プローブが呼ばれていないことまで
@@ -262,6 +303,45 @@ mod tests {
         let left = startup_tabs(&with_tabs, PaneSide::Left, &recording);
         assert_eq!(left.tabs.len(), 2);
         assert_eq!(probed.get(), 0, "復元タブの実在は突かない");
+    }
+
+    /// `*_locked_tabs` が無い（旧 config／ロックを一度も使っていない）とき、全タブ未ロックで
+    /// 復元される（#1395）。
+    #[test]
+    fn config_without_locked_tabs_loads_unlocked() {
+        let config = config_with(restored_session());
+        let left = startup_tabs(&config, PaneSide::Left, &all_exist);
+        assert!(
+            left.tabs.iter().all(|t| !t.attrs.locked),
+            "left_locked_tabs が無いのにロックされたタブがある"
+        );
+    }
+
+    /// `*_locked_tabs` に指定した index だけがロックされて復元される（#1395）。
+    #[test]
+    fn startup_tabs_restore_lock_attrs() {
+        let config = config_with(WindowConfig {
+            left_locked_tabs: Some(vec![1]),
+            ..restored_session()
+        });
+        let left = startup_tabs(&config, PaneSide::Left, &all_exist);
+        assert!(!left.tabs[0].attrs.locked, "index 0 はロックしていない");
+        assert!(left.tabs[1].attrs.locked, "index 1 はロックしている");
+    }
+
+    /// 範囲外の index が `*_locked_tabs` に残っていても panic せず、他のタブへも波及しない
+    /// （#1395。手編集や、保存後にタブ数が減った古い値を想定）。
+    #[test]
+    fn out_of_range_locked_index_is_ignored() {
+        let config = config_with(WindowConfig {
+            left_locked_tabs: Some(vec![99]),
+            ..restored_session()
+        });
+        let left = startup_tabs(&config, PaneSide::Left, &all_exist);
+        assert!(
+            left.tabs.iter().all(|t| !t.attrs.locked),
+            "範囲外の index が他のタブへロックを波及させた"
+        );
     }
 
     /// 保存済みの index が範囲外なら先頭タブへ倒す。
@@ -318,11 +398,11 @@ mod tests {
 
         for side in [PaneSide::Left, PaneSide::Right] {
             let result = startup_tabs(&config, side, &all_exist);
-            assert_eq!(result.tabs, vec![physical(HOME_ROOT_PATH)], "{side:?}");
+            assert_eq!(result.tabs, vec![unlocked_tab(HOME_ROOT_PATH)], "{side:?}");
             assert_eq!(result.active_index, 0, "{side:?}");
             // 一覧をホームビューへ入れ替える述語が真になる形であること（#681）。
             assert!(
-                super::super::HomeController::is_home(&result.tabs[0]),
+                super::super::HomeController::is_home(&result.tabs[0].path),
                 "{side:?}"
             );
         }
@@ -339,7 +419,7 @@ mod tests {
 
         for side in [PaneSide::Left, PaneSide::Right] {
             let result = startup_tabs(&config, side, &all_exist);
-            assert_eq!(result.tabs, vec![physical("E:\\fixed")], "{side:?}");
+            assert_eq!(result.tabs, vec![unlocked_tab("E:\\fixed")], "{side:?}");
         }
     }
 
@@ -356,7 +436,7 @@ mod tests {
         });
         assert_eq!(
             startup_tabs(&config, PaneSide::Left, &none_exist).tabs,
-            vec![physical(FALLBACK_START_PATH)]
+            vec![unlocked_tab(FALLBACK_START_PATH)]
         );
     }
 
@@ -376,7 +456,7 @@ mod tests {
             });
             assert_eq!(
                 startup_tabs(&config, PaneSide::Left, &none_exist).tabs,
-                vec![physical(pseudo)],
+                vec![unlocked_tab(pseudo)],
                 "{pseudo} should be opened as written"
             );
         }

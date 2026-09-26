@@ -1647,14 +1647,14 @@ pub unsafe fn handle(
     /// 起動時の判断（[`WindowOpen::Startup`]）。パスの解釈は `ShowFolders` と同じ
     /// [`arg_to_vpath`]（`https://` / `gdrive://` も同じ口から入る）。
     fn ipc_new_window_open(state: &WindowState, paths: &[std::path::PathBuf]) -> WindowOpen {
-        use crate::presentation::windows::window_state::startup_tabs::StartupTabs;
+        use crate::presentation::windows::window_state::startup_tabs::{StartupTab, StartupTabs};
         if paths.is_empty() {
             return WindowOpen::Startup;
         }
         let pane_index = state.ui.pane_manager.active_pane_index();
         let tabs: Vec<_> = paths
             .iter()
-            .map(|path| arg_to_vpath(state, pane_index, path))
+            .map(|path| StartupTab::unlocked(arg_to_vpath(state, pane_index, path)))
             .collect();
         WindowOpen::Tabs(StartupTabs {
             tabs,

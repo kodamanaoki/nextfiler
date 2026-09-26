@@ -2894,8 +2894,18 @@ pub struct WindowConfig {
     pub right_pane_path: Option<String>,
     pub left_tabs: Option<Vec<String>>,
     pub left_active_tab_index: Option<usize>,
+    /// ロックされている左ペインのタブの index（`left_tabs` の並びに対する index、#1395）。
+    /// `left_tabs` の要素を `{path, locked}` のような表形式へ変えないのは、旧ビルドがその形を
+    /// デシリアライズできず**コンテナ属性の `#[serde(default)]` が発動して config 全体が
+    /// 既定へ落ちる**ため（未知フィールドは読み飛ばされるだけの `Vec<usize>` と違う）。
+    /// ロックが無ければ書かない（`None`、`Some(vec![])` は使わない）。
+    #[serde(default)]
+    pub left_locked_tabs: Option<Vec<usize>>,
     pub right_tabs: Option<Vec<String>>,
     pub right_active_tab_index: Option<usize>,
+    /// [`left_locked_tabs`](Self::left_locked_tabs) と同じ規約の右ペイン版。
+    #[serde(default)]
+    pub right_locked_tabs: Option<Vec<usize>>,
     /// プレビュー/詳細情報ペイン（#796）の表示状態。再起動後に復元する。既定 OFF。
     /// 旧 config（フィールド無し）は `serde(default)` で `false` になる。
     #[serde(default)]
@@ -3093,8 +3103,10 @@ impl Default for WindowConfig {
             right_pane_path: None,
             left_tabs: None,
             left_active_tab_index: None,
+            left_locked_tabs: None,
             right_tabs: None,
             right_active_tab_index: None,
+            right_locked_tabs: None,
             preview_visible: false,
             preview_width: None,
             collapsed_tree_sections: None,

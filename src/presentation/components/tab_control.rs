@@ -434,6 +434,9 @@ impl TabControlOperation for TabControl {
                 icon,
                 // 列挙はタブを作ったあとに投入される。立てるのは `set_tab_loading` の仕事。
                 loading: false,
+                // 新規タブは常に未ロック。復元・複製で既存のロックを持ち込む経路は
+                // `set_tab_locked` を後から呼ぶ（`Pane::sync_tab_locks` 参照）。
+                locked: false,
             },
         );
         if let Some(sel) = self.state.selected_index
@@ -551,6 +554,19 @@ impl TabControlOperation for TabControl {
         item.loading = loading;
         self.sync_spinner_timer();
         // 幅は変わらない（スピナーはアイコンと同じ矩形を使う）ので再配置は要らない。
+        self.invalidate();
+    }
+
+    fn set_tab_locked(&mut self, tab_index: usize, locked: bool) {
+        let Some(item) = self.state.items.get_mut(tab_index) else {
+            return;
+        };
+        if item.locked == locked {
+            return;
+        }
+        item.locked = locked;
+        // 幅は変わらない（M1 時点では帯の描画も変えない）ので再配置は要らないが、
+        // 値の変化は再描画対象にしておく（M2 の描画反映の先取り）。
         self.invalidate();
     }
 

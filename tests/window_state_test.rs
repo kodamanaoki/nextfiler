@@ -839,12 +839,12 @@ fn two_windows_share_one_tag_manager_and_cloud_fs() {
 fn window_open_tabs_seeds_left_pane_with_given_paths() {
     use nextfiler::domain::virtual_path::VirtualPath;
     use nextfiler::presentation::windows::window_state::WindowOpen;
-    use nextfiler::presentation::windows::window_state::startup_tabs::StartupTabs;
+    use nextfiler::presentation::windows::window_state::startup_tabs::{StartupTab, StartupTabs};
     let (shared, config, _temp_config) = setup_shared();
     let tabs = StartupTabs {
         tabs: vec![
-            VirtualPath::from_physical(PathBuf::from("C:\\test")),
-            VirtualPath::from_physical(PathBuf::from("C:\\")),
+            StartupTab::unlocked(VirtualPath::from_physical(PathBuf::from("C:\\test"))),
+            StartupTab::unlocked(VirtualPath::from_physical(PathBuf::from("C:\\"))),
         ],
         active_index: 1,
     };

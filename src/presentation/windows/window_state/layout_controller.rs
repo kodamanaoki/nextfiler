@@ -1,4 +1,5 @@
 use super::WindowState;
+use super::tab::TabAttributes;
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::components::specs::BreadcrumbBarOperation;
 use crate::presentation::windows::window_state::{FocusedPane, TreeController};
@@ -631,10 +632,10 @@ impl LayoutController {
             if !state.ui.pane_manager.panes.is_empty() {
                 let panes = &state.ui.pane_manager.panes;
 
-                let left_all = panes[0].get_tab_paths();
-                let right_all: Option<(Vec<String>, usize)> = panes
+                let left_all = panes[0].get_tab_paths_with_attrs();
+                let right_all: Option<(Vec<(String, TabAttributes)>, usize)> = panes
                     .get(1)
-                    .map(|p| (p.get_tab_paths(), p.active_tab_index()));
+                    .map(|p| (p.get_tab_paths_with_attrs(), p.active_tab_index()));
 
                 let fields = compute_pane_save_fields(
                     &left_all,
@@ -647,9 +648,11 @@ impl LayoutController {
                 config.window.left_pane_path = fields.left_pane_path;
                 config.window.left_tabs = fields.left_tabs;
                 config.window.left_active_tab_index = fields.left_active_tab_index;
+                config.window.left_locked_tabs = fields.left_locked_tabs;
                 config.window.right_pane_path = fields.right_pane_path;
                 config.window.right_tabs = fields.right_tabs;
                 config.window.right_active_tab_index = fields.right_active_tab_index;
+                config.window.right_locked_tabs = fields.right_locked_tabs;
                 config.window.is_dual_pane = fields.is_dual_pane;
             }
 
@@ -756,10 +759,15 @@ impl LayoutController {
 /// 開き直したときにタグが消えていれば空の一覧になるだけで、実害は無い。
 ///
 /// Archive パスは get_tab_paths() 側で親ディレクトリに変換済みのため、ここでは Physical として扱われる。
-fn filter_local_tabs(tab_paths: &[String]) -> Vec<String> {
+///
+/// `(パス, 属性)` の組で処理する（#1395）——ロック（`TabAttributes::locked`）は保存後の並びに
+/// 対する index で `left_locked_tabs`/`right_locked_tabs` へ書くため、**フィルターで除外された
+/// タブの分だけ詰まった並び**を属性ごと運ぶ必要がある。パスだけを先にフィルターしてから index を
+/// 後付けすると、除外されたタブと詰め直しの対応がここと保存側の 2 か所に分散する。
+fn filter_local_tabs(tab_paths: &[(String, TabAttributes)]) -> Vec<(String, TabAttributes)> {
     tab_paths
         .iter()
-        .filter(|p| {
+        .filter(|(p, _)| {
             let vp = VirtualPath::from_string(p);
             matches!(vp, VirtualPath::Physical(_) | VirtualPath::TagQuery { .. }) && !vp.is_smb()
         })
@@ -771,23 +779,27 @@ fn filter_local_tabs(tab_paths: &[String]) -> Vec<String> {
 /// - 元のアクティブタブがフィルター後も残っていれば、そのインデックスを返す。
 /// - 除外されていれば 0 を返す。
 fn compute_new_active_index(
-    all_tabs: &[String],
+    all_tabs: &[(String, TabAttributes)],
     active_index: usize,
-    local_tabs: &[String],
+    local_tabs: &[(String, TabAttributes)],
 ) -> usize {
     if local_tabs.is_empty() {
         return 0;
     }
-    let active_path = all_tabs.get(active_index).map(String::as_str).unwrap_or("");
+    let active_path = all_tabs
+        .get(active_index)
+        .map(|(p, _)| p.as_str())
+        .unwrap_or("");
     local_tabs
         .iter()
-        .position(|p| p == active_path)
+        .position(|(p, _)| p == active_path)
         .unwrap_or(0)
 }
 
-/// `save_config` が書き出す `WindowConfig` のペイン関連 7 フィールド。
+/// `save_config` が書き出す `WindowConfig` のペイン関連フィールド（パス・アクティブ index・
+/// ロック（#1395）の左右 3 種 + `is_dual_pane`）。
 ///
-/// `is_dual_pane = false` のときは右側 3 フィールドを必ず `None` に落とす。復元側
+/// `is_dual_pane = false` のときは右側フィールドを必ず `None` に落とす。復元側
 /// （`initialization.rs`）は `is_dual_pane` だけを見るため、右側の値が残っていると
 /// 設定ファイルにだけ古い右ペインが残留し、次にデュアルペインへ戻した瞬間に蘇る。
 #[derive(Debug, PartialEq)]
@@ -795,10 +807,31 @@ struct PaneSaveFields {
     left_pane_path: Option<String>,
     left_tabs: Option<Vec<String>>,
     left_active_tab_index: Option<usize>,
+    /// ロックされているタブの index（保存後、フィルターで詰まった `left_tabs` に対する
+    /// index）。1 つも無ければ `None`（#1395。ロックが無ければファイルに現れない）。
+    left_locked_tabs: Option<Vec<usize>>,
     right_pane_path: Option<String>,
     right_tabs: Option<Vec<String>>,
     right_active_tab_index: Option<usize>,
+    /// [`left_locked_tabs`](Self::left_locked_tabs) と同じ規約の右ペイン版。
+    right_locked_tabs: Option<Vec<usize>>,
     is_dual_pane: bool,
+}
+
+/// フィルター後の `(パス, 属性)` 列からロック index の集合を取り出す。1 つも無ければ
+/// `None`（#1395。config へ書くのは「ロックがある」ときだけにするため）。
+fn locked_indices(pairs: &[(String, TabAttributes)]) -> Option<Vec<usize>> {
+    let indices: Vec<usize> = pairs
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, attrs))| attrs.locked)
+        .map(|(i, _)| i)
+        .collect();
+    (!indices.is_empty()).then_some(indices)
+}
+
+fn paths_only(pairs: &[(String, TabAttributes)]) -> Vec<String> {
+    pairs.iter().map(|(p, _)| p.clone()).collect()
 }
 
 /// ペインごとの全タブとアクティブインデックスから、保存するペイン構成を決める。
@@ -806,21 +839,22 @@ struct PaneSaveFields {
 /// 各ペインを [`filter_local_tabs`] でローカルタブへ絞り、その有無で 4 分岐する:
 /// - 両ペインにあり: デュアルペインを維持
 /// - 左のみ: 左を保存してシングルペインへ縮退
-/// - 右のみ: 右の情報を**左として**保存してシングルペインへ縮退（ペインが入れ替わる）
+/// - 右のみ: 右の情報を**左として**保存してシングルペインへ縮退（ペインが入れ替わる。
+///   ロック（#1395）も左のフィールドへ一緒に移す）
 /// - どちらも無し: パスを保存せず、次回起動は既定 (`C:\`)
 ///
 /// `right` は右ペインの (全タブ, アクティブインデックス)。右ペイン自体が無い場合は
 /// `None` を渡す。「右ペインはあるがローカルタブが 0 件」と同じ扱い（シングルへ縮退）に
 /// なり、両者を区別する必要はない。
 fn compute_pane_save_fields(
-    left_all: &[String],
+    left_all: &[(String, TabAttributes)],
     left_active_index: usize,
-    right: Option<(&[String], usize)>,
+    right: Option<(&[(String, TabAttributes)], usize)>,
 ) -> PaneSaveFields {
     let left_local = filter_local_tabs(left_all);
     let left_new_idx = compute_new_active_index(left_all, left_active_index, &left_local);
 
-    let right_saved: Option<(Vec<String>, usize)> =
+    let right_saved: Option<(Vec<(String, TabAttributes)>, usize)> =
         right.and_then(|(right_all, right_active_index)| {
             let right_local = filter_local_tabs(right_all);
             if right_local.is_empty() {
@@ -834,39 +868,47 @@ fn compute_pane_save_fields(
 
     match (!left_local.is_empty(), right_saved) {
         (true, Some((right_local, right_new_idx))) => PaneSaveFields {
-            left_pane_path: left_local.first().cloned(),
-            left_tabs: Some(left_local),
+            left_pane_path: left_local.first().map(|(p, _)| p.clone()),
+            left_locked_tabs: locked_indices(&left_local),
+            left_tabs: Some(paths_only(&left_local)),
             left_active_tab_index: Some(left_new_idx),
-            right_pane_path: right_local.first().cloned(),
-            right_tabs: Some(right_local),
+            right_pane_path: right_local.first().map(|(p, _)| p.clone()),
+            right_locked_tabs: locked_indices(&right_local),
+            right_tabs: Some(paths_only(&right_local)),
             right_active_tab_index: Some(right_new_idx),
             is_dual_pane: true,
         },
         (true, None) => PaneSaveFields {
-            left_pane_path: left_local.first().cloned(),
-            left_tabs: Some(left_local),
+            left_pane_path: left_local.first().map(|(p, _)| p.clone()),
+            left_locked_tabs: locked_indices(&left_local),
+            left_tabs: Some(paths_only(&left_local)),
             left_active_tab_index: Some(left_new_idx),
             right_pane_path: None,
             right_tabs: None,
             right_active_tab_index: None,
+            right_locked_tabs: None,
             is_dual_pane: false,
         },
         (false, Some((right_local, right_new_idx))) => PaneSaveFields {
-            left_pane_path: right_local.first().cloned(),
-            left_tabs: Some(right_local),
+            left_pane_path: right_local.first().map(|(p, _)| p.clone()),
+            left_locked_tabs: locked_indices(&right_local),
+            left_tabs: Some(paths_only(&right_local)),
             left_active_tab_index: Some(right_new_idx),
             right_pane_path: None,
             right_tabs: None,
             right_active_tab_index: None,
+            right_locked_tabs: None,
             is_dual_pane: false,
         },
         (false, None) => PaneSaveFields {
             left_pane_path: None,
             left_tabs: None,
             left_active_tab_index: None,
+            left_locked_tabs: None,
             right_pane_path: None,
             right_tabs: None,
             right_active_tab_index: None,
+            right_locked_tabs: None,
             is_dual_pane: false,
         },
     }
@@ -887,6 +929,30 @@ mod tests {
 
     fn strings(paths: &[&str]) -> Vec<String> {
         paths.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// `filter_local_tabs` 系の入力材料。全タブ未ロックの `(パス, 属性)` 列（#1395）。
+    fn unlocked(paths: &[&str]) -> Vec<(String, TabAttributes)> {
+        paths
+            .iter()
+            .map(|s| (s.to_string(), TabAttributes::default()))
+            .collect()
+    }
+
+    /// `unlocked` に加え、`locked_at` に挙げた index のタブだけロック済みにする（#1395）。
+    fn with_locks(paths: &[&str], locked_at: &[usize]) -> Vec<(String, TabAttributes)> {
+        paths
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                (
+                    s.to_string(),
+                    TabAttributes {
+                        locked: locked_at.contains(&i),
+                    },
+                )
+            })
+            .collect()
     }
 
     /// アニメーション設定の変更は**全ペイン**のタブバーへ届く（#679）。
@@ -1168,7 +1234,7 @@ mod tests {
 
     /// 単一パスが保存対象として残るか。
     fn is_kept(path: &str) -> bool {
-        !filter_local_tabs(&strings(&[path])).is_empty()
+        !filter_local_tabs(&unlocked(&[path])).is_empty()
     }
 
     // ─── filter_local_tabs ────────────────────────────────────────────────
@@ -1312,7 +1378,7 @@ mod tests {
     /// （復元側 `VirtualPath::from_string` が同じ文字列を読み直す前提）。
     #[test]
     fn test_filter_preserves_order_and_strings_verbatim() {
-        let all = strings(&[
+        let all = unlocked(&[
             "file:///C:/b",
             "https://www.dropbox.com/home/Work",
             "file:///C:/a",
@@ -1324,7 +1390,7 @@ mod tests {
 
         assert_eq!(
             local,
-            strings(&[
+            unlocked(&[
                 "file:///C:/b",
                 "file:///C:/a",
                 "file:///C:/Users/My%20Docs",
@@ -1343,14 +1409,14 @@ mod tests {
     /// アクティブタブが残っていれば、除外で前へ詰まった後のインデックスを指す。
     #[test]
     fn test_active_index_follows_surviving_tab() {
-        let all = strings(&[
+        let all = unlocked(&[
             "https://www.dropbox.com/home/Work",
             "file:///C:/a",
             "gdrive://root:Google%20Drive",
             "file:///C:/b",
         ]);
         let local = filter_local_tabs(&all);
-        assert_eq!(local, strings(&["file:///C:/a", "file:///C:/b"]));
+        assert_eq!(local, unlocked(&["file:///C:/a", "file:///C:/b"]));
 
         assert_eq!(compute_new_active_index(&all, 1, &local), 0);
         assert_eq!(compute_new_active_index(&all, 3, &local), 1);
@@ -1359,7 +1425,7 @@ mod tests {
     /// アクティブタブ自身が除外された場合は先頭へ落とす。
     #[test]
     fn test_active_index_falls_back_to_first_when_active_excluded() {
-        let all = strings(&[
+        let all = unlocked(&[
             "file:///C:/a",
             "https://contoso.sharepoint.com/sites/Team/Docs",
             "file:///C:/b",
@@ -1373,7 +1439,7 @@ mod tests {
     /// この 0 は使われないが、`local_tabs` が空のまま `position` を引かないことを押さえる。
     #[test]
     fn test_active_index_zero_when_nothing_survives() {
-        let all = strings(&["https://www.dropbox.com/home/Work", "sftp://host/srv"]);
+        let all = unlocked(&["https://www.dropbox.com/home/Work", "sftp://host/srv"]);
         let local = filter_local_tabs(&all);
         assert!(local.is_empty());
 
@@ -1387,7 +1453,7 @@ mod tests {
     /// `active_index` が範囲外でも panic せず 0（`get` が None → 一致無し）。
     #[test]
     fn test_active_index_out_of_range_falls_back_to_first() {
-        let all = strings(&["file:///C:/a", "file:///C:/b"]);
+        let all = unlocked(&["file:///C:/a", "file:///C:/b"]);
         let local = filter_local_tabs(&all);
 
         assert_eq!(compute_new_active_index(&all, 2, &local), 0);
@@ -1398,7 +1464,7 @@ mod tests {
     /// 復元後に開かれる場所は同じなので実害は無い。
     #[test]
     fn test_active_index_duplicate_paths_collapse_to_first() {
-        let all = strings(&["file:///C:/a", "file:///C:/a"]);
+        let all = unlocked(&["file:///C:/a", "file:///C:/a"]);
         let local = filter_local_tabs(&all);
 
         assert_eq!(compute_new_active_index(&all, 1, &local), 0);
@@ -1434,7 +1500,7 @@ mod tests {
         ];
 
         for tabs in cases {
-            let all = strings(tabs);
+            let all = unlocked(tabs);
             let local = filter_local_tabs(&all);
 
             for active in 0..all.len() + 2 {
@@ -1473,11 +1539,11 @@ mod tests {
     /// 「右ペインが無い」入力パターン。`panes.len() == 1` 相当の `None` と、
     /// 「右ペインはあるがローカルタブ 0 件」の 2 通り。どちらも同じ出力になる
     /// （区別しない）ことをテスト側でも固定する。
-    fn no_local_right_variants() -> [Option<(Vec<String>, usize)>; 2] {
+    fn no_local_right_variants() -> [Option<(Vec<(String, TabAttributes)>, usize)>; 2] {
         [
             None,
             Some((
-                strings(&["gdrive://root:Google%20Drive", "shell:RecycleBinFolder"]),
+                unlocked(&["gdrive://root:Google%20Drive", "shell:RecycleBinFolder"]),
                 1,
             )),
         ]
@@ -1487,12 +1553,12 @@ mod tests {
     /// インデックスがそれぞれの側に載る。
     #[test]
     fn test_pane_save_both_local_keeps_dual_pane() {
-        let left_all = strings(&[
+        let left_all = unlocked(&[
             "gdrive://root:Google%20Drive",
             "file:///C:/left-a",
             "file:///C:/left-b",
         ]);
-        let right_all = strings(&[
+        let right_all = unlocked(&[
             "file:///D:/right-a",
             "https://www.dropbox.com/home/Work",
             "file:///D:/right-b",
@@ -1508,9 +1574,11 @@ mod tests {
                 left_pane_path: Some("file:///C:/left-a".to_string()),
                 left_tabs: Some(strings(&["file:///C:/left-a", "file:///C:/left-b"])),
                 left_active_tab_index: Some(0),
+                left_locked_tabs: None,
                 right_pane_path: Some("file:///D:/right-a".to_string()),
                 right_tabs: Some(strings(&["file:///D:/right-a", "file:///D:/right-b"])),
                 right_active_tab_index: Some(1),
+                right_locked_tabs: None,
                 is_dual_pane: true,
             }
         );
@@ -1520,7 +1588,7 @@ mod tests {
     /// ローカル 0 件のどちらでも同じ。
     #[test]
     fn test_pane_save_left_only_collapses_to_single() {
-        let left_all = strings(&["file:///C:/left-a", "file:///C:/left-b"]);
+        let left_all = unlocked(&["file:///C:/left-a", "file:///C:/left-b"]);
 
         for right in no_local_right_variants() {
             let fields = compute_pane_save_fields(
@@ -1535,9 +1603,11 @@ mod tests {
                     left_pane_path: Some("file:///C:/left-a".to_string()),
                     left_tabs: Some(strings(&["file:///C:/left-a", "file:///C:/left-b"])),
                     left_active_tab_index: Some(1),
+                    left_locked_tabs: None,
                     right_pane_path: None,
                     right_tabs: None,
                     right_active_tab_index: None,
+                    right_locked_tabs: None,
                     is_dual_pane: false,
                 },
                 "right={right:?}"
@@ -1551,11 +1621,11 @@ mod tests {
     #[test]
     fn test_pane_save_right_only_saves_right_as_left() {
         // 左はタブ無し／全て非ローカルの 2 通り。どちらも左は捨てられる。
-        let left_variants: [Vec<String>; 2] = [
+        let left_variants: [Vec<(String, TabAttributes)>; 2] = [
             vec![],
-            strings(&["https://contoso.sharepoint.com/sites/Team/Docs"]),
+            unlocked(&["https://contoso.sharepoint.com/sites/Team/Docs"]),
         ];
-        let right_all = strings(&["box://0:Box", "file:///D:/right-a", "file:///D:/right-b"]);
+        let right_all = unlocked(&["box://0:Box", "file:///D:/right-a", "file:///D:/right-b"]);
 
         for left_all in left_variants {
             let fields = compute_pane_save_fields(&left_all, 0, Some((&right_all, 2)));
@@ -1567,9 +1637,11 @@ mod tests {
                     left_pane_path: Some("file:///D:/right-a".to_string()),
                     left_tabs: Some(strings(&["file:///D:/right-a", "file:///D:/right-b"])),
                     left_active_tab_index: Some(1),
+                    left_locked_tabs: None,
                     right_pane_path: None,
                     right_tabs: None,
                     right_active_tab_index: None,
+                    right_locked_tabs: None,
                     is_dual_pane: false,
                 },
                 "left_all={left_all:?}"
@@ -1577,12 +1649,35 @@ mod tests {
         }
     }
 
-    /// どちらにもローカル無し: 7 フィールドすべて既定へ落ち、次回起動は既定の `C:\`。
+    /// 右のみローカルあり、かつ右にロックがある場合、ロックも**左のフィールドへ**移る
+    /// （#1395。ペインが入れ替わるので、ロックの index もペインの入れ替えに追随する必要がある）。
+    #[test]
+    fn test_pane_save_right_only_carries_locks_to_left() {
+        let left_all: Vec<(String, TabAttributes)> = vec![];
+        let right_all = with_locks(
+            &["box://0:Box", "file:///D:/right-a", "file:///D:/right-b"],
+            &[2],
+        );
+
+        let fields = compute_pane_save_fields(&left_all, 0, Some((&right_all, 2)));
+
+        assert_eq!(
+            fields.left_tabs,
+            Some(strings(&["file:///D:/right-a", "file:///D:/right-b"]))
+        );
+        // 右の生インデックス 2（right-b）はフィルターで前に詰まり、左としての
+        // インデックス 1 になる。
+        assert_eq!(fields.left_locked_tabs, Some(vec![1]));
+        assert_eq!(fields.right_locked_tabs, None);
+        assert!(!fields.is_dual_pane);
+    }
+
+    /// どちらにもローカル無し: フィールドすべて既定へ落ち、次回起動は既定の `C:\`。
     #[test]
     fn test_pane_save_no_local_clears_all_pane_fields() {
-        let left_variants: [Vec<String>; 2] = [
+        let left_variants: [Vec<(String, TabAttributes)>; 2] = [
             vec![],
-            strings(&["https://contoso.sharepoint.com/sites/Team/Docs"]),
+            unlocked(&["https://contoso.sharepoint.com/sites/Team/Docs"]),
         ];
 
         for left_all in left_variants {
@@ -1599,14 +1694,42 @@ mod tests {
                         left_pane_path: None,
                         left_tabs: None,
                         left_active_tab_index: None,
+                        left_locked_tabs: None,
                         right_pane_path: None,
                         right_tabs: None,
                         right_active_tab_index: None,
+                        right_locked_tabs: None,
                         is_dual_pane: false,
                     },
                     "left_all={left_all:?} right={right:?}"
                 );
             }
         }
+    }
+
+    /// 保存されたロック index が、SMB/非ローカルタブの除外で詰まった並びに対して正しいこと
+    /// （#1395）。除外されたタブより後ろのロックは index がずれる。
+    #[test]
+    fn saved_locks_follow_filtered_tab_order() {
+        // index: 0=SMB(除外) 1=ロック無し 2=ロック有り 3=非ローカル(除外) 4=ロック有り
+        let left_all = with_locks(
+            &[
+                "\\\\server\\share",
+                "file:///C:/a",
+                "file:///C:/b",
+                "https://www.dropbox.com/home/Work",
+                "file:///C:/c",
+            ],
+            &[2, 4],
+        );
+
+        let fields = compute_pane_save_fields(&left_all, 0, None);
+
+        assert_eq!(
+            fields.left_tabs,
+            Some(strings(&["file:///C:/a", "file:///C:/b", "file:///C:/c"]))
+        );
+        // フィルター後の並びは [a, b, c] なので、元の index 2→1, 4→2 に詰まる。
+        assert_eq!(fields.left_locked_tabs, Some(vec![1, 2]));
     }
 }

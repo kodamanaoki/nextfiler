@@ -753,6 +753,9 @@ pub struct MockTabControl {
     /// タブごとの「読み込み中」（#679）。本物と同じく**項目に紐づく**ので、挿入・削除・
     /// 並べ替えでキャプションと一緒に動く。
     pub loading: Arc<Mutex<Vec<bool>>>,
+    /// タブロック（#1395）。`loading` と同じく**項目に紐づく**ので、挿入・削除・並べ替えで
+    /// キャプションと一緒に動く。
+    pub locked: Arc<Mutex<Vec<bool>>>,
     /// 右クリックメニューが対象にしているタブ（#1734）。開く前に立ち、閉じた後に倒れる。
     pub menu_target: Arc<Mutex<Option<usize>>>,
 }
@@ -765,6 +768,7 @@ impl MockTabControl {
             tabs: Arc::new(Mutex::new(Vec::new())),
             current_sel: Arc::new(Mutex::new(0)),
             loading: Arc::new(Mutex::new(Vec::new())),
+            locked: Arc::new(Mutex::new(Vec::new())),
             menu_target: Arc::new(Mutex::new(None)),
         }
     }
@@ -799,6 +803,7 @@ impl TabControlOperation for MockTabControl {
             .push(format!("insert_tab({}, {})", index, text));
         self.tabs.lock().unwrap().insert(index, text.to_string());
         self.loading.lock().unwrap().insert(index, false);
+        self.locked.lock().unwrap().insert(index, false);
         // 本物（`TabControl::insert_tab`）と同じく、選択と右クリックメニューの対象は
         // **挿し込みより後ろなら 1 つずれる**。末尾へ足すだけだった頃は差が出なかったが、
         // 任意位置への挿入（#1994）が入ってからは、ここを写さないとモックのほうが
@@ -837,6 +842,20 @@ impl TabControlOperation for MockTabControl {
             .unwrap()
             .push(format!("set_tab_loading({}, {})", tab_index, loading));
     }
+    fn set_tab_locked(&mut self, tab_index: usize, locked: bool) {
+        let mut flags = self.locked.lock().unwrap();
+        let Some(slot) = flags.get_mut(tab_index) else {
+            return;
+        };
+        if *slot == locked {
+            return;
+        }
+        *slot = locked;
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("set_tab_locked({}, {})", tab_index, locked));
+    }
     fn refresh_animation_setting(&mut self) {
         self.calls
             .lock()
@@ -852,6 +871,7 @@ impl TabControlOperation for MockTabControl {
         if index < tabs.len() {
             tabs.remove(index);
             self.loading.lock().unwrap().remove(index);
+            self.locked.lock().unwrap().remove(index);
         }
     }
     fn move_tab(&mut self, from: usize, to: usize) {
@@ -867,6 +887,11 @@ impl TabControlOperation for MockTabControl {
         tabs.insert(to, tab);
         {
             let mut flags = self.loading.lock().unwrap();
+            let flag = flags.remove(from);
+            flags.insert(to, flag);
+        }
+        {
+            let mut flags = self.locked.lock().unwrap();
             let flag = flags.remove(from);
             flags.insert(to, flag);
         }
