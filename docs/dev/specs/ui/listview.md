@@ -583,6 +583,8 @@ List / Grid のダブルクリックは、**ヒットテストの結果で 2 つ
 
 `DropEffectKind::Default`（修飾なし）は宛先解決後に親が「同一ボリュームなら move・別ボリュームなら copy」へ確定します。`Ctrl+Shift`（`Link`）はローカル宛先限定です。ドラッグ中はビュー端ホバーでの自動スクロール（80ms 間隔）が働きます（#590）。
 
+**右ボタンドラッグ（#590）とマウスジェスチャ（#1436）は排他**です。押下位置がドラッグ候補の行なら、既定（`[mouse_gestures] on_items = "drag"`）は従来どおり `dnd::DndState::rdrag` へ入り右ドラッグを優先します。`on_items = "gesture"` にすると行の上の押下も `item_list_view/gesture.rs` の追跡へ回り、その代わり行の上からの右ドラッグはできなくなります。余白の押下は元々ドラッグ候補が無いため、ジェスチャが有効な限り常にこちらです。分岐点は `WM_RBUTTONDOWN` の 1 か所（`gesture::enabled()` / `gesture::on_items()`）で、閾値未満のまま離されたときの通常の右クリックへの合流（`open_context_menu_at_press`）は両者で共有します。詳細は[設定仕様 1.34](../operations/configuration.md#134-マウスジェスチャmouse_gestures)。
+
 #### 宛先の指し方（`DropDestination`, #1730）
 
 宛先は「ビュー上の点」か「ペインのタブ」のどちらかで、`FileOperationController::resolve_drop_target` がそれを `ResolvedDrop`（転送 `Transfer(target_dir, dest_fs)` ／ ピン留めセクション内の並べ替え `PinnedReorder`、#1899 ／ ツリーのタグノードへの付与 `TagAssign`、#1770）へ解決します。これを引くのは `drop_effect_at` / `handle_internal_drop` / `external_drop_effect_at` / `handle_external_drop` の 4 か所で、**可否カーソルも投入も必ずここを通ります**（別々に宛先を導くと、禁止カーソルのまま転送が走る／許可を出した後に無反応、のどちらかになります）。
@@ -646,6 +648,8 @@ FS が混在する選択では、門番（`evaluate_drop`）も項目ごとに�
 **キーボード由来を実カーソルで代用できません**（#1753）。押した場所が無いので、カーソルを引くと**打鍵したときにマウスがどこにあったか**でメニューの種類が決まります——ヘッダー帯の上なら列メニュー、一覧の外なら余白メニュー、たまたま行の上ならフォーカス行とは限らないその行のメニュー、という具合です。フォーカス行を対象にするのは実行側とも揃います（選択が空なら `Pane::get_selected_file_items` がフォーカス行 1 件へフォールバックする, #1274）。
 
 対象を決めるのはツリーと共有の `context_menu_target`、ヘッダー帯の判定は `context_menu_on_header` の各 1 か所です。規則が同型なので割っていません（[treeview 仕様](treeview.md#右クリックメニュー)）。
+
+**マウスジェスチャ（#1436）が有効なら、`WM_CONTEXTMENU` へ落ちる前に `WM_RBUTTONUP` の側で分かれます。** 1 画も成立せずに離されたときだけ、右ドラッグ保留（#590）が閾値未満で終わったときと同じ `open_context_menu_at_press` を経てここへ合流します（押下点が `lparam` に載るのはそのため）。1 画以上動いて割り当てられたコマンドがあれば `WM_COMMAND` の投函だけで終わり、この節の分岐は通りません。1 画以上動いたのに割り当てが無ければ何も起きず、メニューも出ません。詳細は[設定仕様 1.34](../operations/configuration.md#134-マウスジェスチャmouse_gestures)。
 
 ### ユーザーコマンドの掲載（#1440）
 
