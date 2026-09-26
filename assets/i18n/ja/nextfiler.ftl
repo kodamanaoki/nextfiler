@@ -1610,6 +1610,7 @@ settings-tab-close-focus-left = 左のタブ
 settings-tab-close-focus-first = 先頭のタブ
 settings-tab-close-focus-last = 末尾のタブ
 settings-tab-close-focus-recent = 直前にアクティブだったタブ
+settings-tab-remember-drive-dirs = ドライブを切り替えたとき、前回そのドライブで開いていたフォルダーへ戻る
 
 dialog-settings-category-startup = 起動
 settings-startup-label = 起動時に開く場所

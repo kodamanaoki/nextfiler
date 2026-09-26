@@ -1202,6 +1202,7 @@ mod tests {
             navigation: Some(crate::domain::config::NavigationConfig {
                 blank_double_click_go_up: None,
                 double_click: Some(keybindings(pairs)),
+                remember_drive_dirs: None,
             }),
             ..Default::default()
         }
@@ -1217,6 +1218,7 @@ mod tests {
                     ("Alt+Shift", "properties"),
                     ("shift+alt", "winmerge"),
                 ])),
+                remember_drive_dirs: None,
             }),
             keybindings: Some(keybindings(&[("B", "winmerge")])),
             user_commands: Some(vec![UserCommandConfig {

@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Mutex;
 
 use crate::domain::config::HistoryConfig;
@@ -16,6 +16,8 @@ pub struct HistoryManager {
     /// 除外してコピー / 移動（#1406）の入力履歴。パスの入力履歴とは混ぜない（↑↓ で
     /// パスを選ぶ欄に `*.tmp` が出てくると邪魔になる）。先頭が最新。
     exclude_patterns: Mutex<Vec<String>>,
+    /// ドライブごとの最終訪問ディレクトリ（#1350）。キーは大文字化したドライブ文字。
+    drive_dirs: Mutex<BTreeMap<char, String>>,
 }
 
 impl Default for HistoryManager {
@@ -30,6 +32,7 @@ impl HistoryManager {
             input_history: Mutex::new(VecDeque::new()),
             navigation_history: Mutex::new((Vec::new(), 0)),
             exclude_patterns: Mutex::new(Vec::new()),
+            drive_dirs: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -115,6 +118,52 @@ impl HistoryManager {
     // We might need an iterator-like state, but usually the UI handles the index.
     // The manager just provides the data.
 
+    fn with_drive_dirs_lock<F, R>(&self, f: F) -> Result<R, AppError>
+    where
+        F: FnOnce(&mut BTreeMap<char, String>) -> R,
+    {
+        let mut dirs = self
+            .drive_dirs
+            .lock()
+            .map_err(|_| AppError::InternalError(ErrorDetail::key("error-mutex-poison-history")))?;
+        Ok(f(&mut dirs))
+    }
+
+    /// ドライブ `drive`（大小文字は区別しない）の最終訪問ディレクトリを記録する（#1350）。
+    pub fn record_drive_dir(&self, drive: char, path: String) -> Result<(), AppError> {
+        let key = drive.to_ascii_uppercase();
+        self.with_drive_dirs_lock(|dirs| {
+            dirs.insert(key, path);
+        })
+    }
+
+    /// ドライブ `drive`（大小文字は区別しない）の最終訪問ディレクトリ（#1350）。
+    pub fn drive_dir(&self, drive: char) -> Option<String> {
+        let key = drive.to_ascii_uppercase();
+        self.with_drive_dirs_lock(|dirs| dirs.get(&key).cloned())
+            .ok()
+            .flatten()
+    }
+
+    /// ドライブ `drive`（大小文字は区別しない）の記録が**まだ `expected` のときだけ**消す
+    /// （#1350）。消したら `true`。
+    ///
+    /// 失敗した入場（`expected` へ向かった列挙）を片付ける側はこちらを使う。列挙の最中に
+    /// 別のタブが同じドライブの別の場所へ移って記録を更新していることがあり、無条件に消すと
+    /// その新しい有効な記録まで失う。比較と消去は同じロックの中で行う。
+    pub fn forget_drive_dir_if(&self, drive: char, expected: &str) -> bool {
+        let key = drive.to_ascii_uppercase();
+        self.with_drive_dirs_lock(|dirs| {
+            if dirs.get(&key).is_some_and(|current| current == expected) {
+                dirs.remove(&key);
+                true
+            } else {
+                false
+            }
+        })
+        .unwrap_or(false)
+    }
+
     pub fn load_state(&self, config: &HistoryConfig) -> Result<(), AppError> {
         self.with_input_lock(|hist| {
             hist.clear();
@@ -132,6 +181,22 @@ impl HistoryManager {
             hist.truncate(MAX_EXCLUDE_HISTORY);
         })?;
 
+        // キーは大文字1文字のドライブ文字のみ有効。それ以外（不正な設定ファイルの手編集等）
+        // は読み捨てる（#1350）。
+        self.with_drive_dirs_lock(|dirs| {
+            dirs.clear();
+            for (key, path) in &config.drive_last_dirs {
+                let mut chars = key.chars();
+                let (Some(c), None) = (chars.next(), chars.next()) else {
+                    continue;
+                };
+                if !c.is_ascii_alphabetic() {
+                    continue;
+                }
+                dirs.insert(c.to_ascii_uppercase(), path.clone());
+            }
+        })?;
+
         Ok(())
     }
 
@@ -141,11 +206,18 @@ impl HistoryManager {
         let (history, current_index) = self.with_nav_lock(|nav| nav.clone())?;
         let exclude_patterns = self.get_exclude_patterns()?;
 
+        let drive_last_dirs = self.with_drive_dirs_lock(|dirs| {
+            dirs.iter()
+                .map(|(drive, path)| (drive.to_string(), path.clone()))
+                .collect()
+        })?;
+
         Ok(HistoryConfig {
             history,
             current_index,
             input_history,
             exclude_patterns,
+            drive_last_dirs,
         })
     }
 }
@@ -228,6 +300,7 @@ mod tests {
             history: vec!["nav/1".to_string()],
             current_index: 0,
             exclude_patterns: Vec::new(),
+            drive_last_dirs: Default::default(),
         };
 
         manager.load_state(&config).unwrap();
@@ -253,6 +326,7 @@ mod tests {
             history: vec!["nav/old".to_string()],
             current_index: 0,
             exclude_patterns: Vec::new(),
+            drive_last_dirs: Default::default(),
         };
         manager.load_state(&first).unwrap();
 
@@ -261,6 +335,7 @@ mod tests {
             history: vec!["nav/new".to_string()],
             current_index: 0,
             exclude_patterns: Vec::new(),
+            drive_last_dirs: Default::default(),
         };
         manager.load_state(&second).unwrap();
 
@@ -282,6 +357,7 @@ mod tests {
             history: vec![],
             current_index: 0,
             exclude_patterns: Vec::new(),
+            drive_last_dirs: Default::default(),
         };
         manager.load_state(&config).unwrap();
 
@@ -345,5 +421,100 @@ mod tests {
         assert_eq!(hist[0], "p5");
         assert_eq!(hist.iter().filter(|p| *p == "p5").count(), 1);
         assert!(!hist.contains(&"p0".to_string()), "最古は落ちる");
+    }
+
+    /// ドライブごとの最終訪問ディレクトリ（#1350）の記録と取得。
+    #[test]
+    fn drive_dir_records_and_returns() {
+        let manager = HistoryManager::new();
+        manager
+            .record_drive_dir('C', "C:\\Windows".to_string())
+            .unwrap();
+
+        assert_eq!(manager.drive_dir('C'), Some("C:\\Windows".to_string()));
+    }
+
+    /// キーは大小文字を区別しない——`c` で記録しても `C` で引ける。
+    #[test]
+    fn drive_dir_is_case_insensitive() {
+        let manager = HistoryManager::new();
+        manager
+            .record_drive_dir('c', "C:\\Windows".to_string())
+            .unwrap();
+
+        assert_eq!(manager.drive_dir('C'), Some("C:\\Windows".to_string()));
+        assert_eq!(manager.drive_dir('c'), Some("C:\\Windows".to_string()));
+    }
+
+    /// 記録が期待した値のときだけ消す。別の値へ更新済みなら残す（PR#2287 P2——失敗した
+    /// 古い入場の片付けが、別のタブが記録した新しい有効な値を消さない）。
+    #[test]
+    fn drive_dir_forget_if_removes_only_the_expected_value() {
+        let manager = HistoryManager::new();
+        manager
+            .record_drive_dir('D', "D:\\Projects".to_string())
+            .unwrap();
+
+        assert!(!manager.forget_drive_dir_if('d', "D:\\Old"));
+        assert_eq!(manager.drive_dir('D'), Some("D:\\Projects".to_string()));
+
+        assert!(manager.forget_drive_dir_if('d', "D:\\Projects"));
+        assert_eq!(manager.drive_dir('D'), None);
+    }
+
+    /// 未記録のドライブは `None`。
+    #[test]
+    fn drive_dir_unset_returns_none() {
+        let manager = HistoryManager::new();
+        assert_eq!(manager.drive_dir('Z'), None);
+    }
+
+    /// `to_config` → `load_state` の往復で `drive_last_dirs` が残る。
+    ///
+    /// 落ちる条件: `to_config` が `drive_last_dirs` を運ばず終了時の保存で記録が消える。
+    #[test]
+    fn drive_last_dirs_round_trip_through_config() {
+        let manager = HistoryManager::new();
+        manager
+            .record_drive_dir('C', "C:\\Windows".to_string())
+            .unwrap();
+        manager
+            .record_drive_dir('D', "D:\\Projects".to_string())
+            .unwrap();
+
+        let config = manager.to_config().unwrap();
+        assert_eq!(
+            config.drive_last_dirs.get("C"),
+            Some(&"C:\\Windows".to_string())
+        );
+        assert_eq!(
+            config.drive_last_dirs.get("D"),
+            Some(&"D:\\Projects".to_string())
+        );
+
+        let manager2 = HistoryManager::new();
+        manager2.load_state(&config).unwrap();
+        assert_eq!(manager2.drive_dir('C'), Some("C:\\Windows".to_string()));
+        assert_eq!(manager2.drive_dir('D'), Some("D:\\Projects".to_string()));
+    }
+
+    /// 1 文字・ASCII 英字でないキー（手編集で壊れた設定）は読み捨てる。
+    #[test]
+    fn drive_last_dirs_discards_invalid_keys_on_load() {
+        let manager = HistoryManager::new();
+        let mut drive_last_dirs = std::collections::BTreeMap::new();
+        drive_last_dirs.insert("CD".to_string(), "C:\\Bogus".to_string());
+        drive_last_dirs.insert("1".to_string(), "C:\\Bogus2".to_string());
+        drive_last_dirs.insert("E".to_string(), "E:\\Data".to_string());
+
+        manager
+            .load_state(&HistoryConfig {
+                drive_last_dirs,
+                ..Default::default()
+            })
+            .unwrap();
+
+        assert_eq!(manager.drive_dir('C'), None);
+        assert_eq!(manager.drive_dir('E'), Some("E:\\Data".to_string()));
     }
 }

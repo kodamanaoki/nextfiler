@@ -52,6 +52,7 @@ pub const ID_RADIO_CLOSE_FOCUS_RECENT: i32 = 2409;
 pub const ID_LABEL_NEW_TAB_POSITION: i32 = 2410;
 pub const ID_RADIO_NEW_TAB_POSITION_END: i32 = 2411;
 pub const ID_RADIO_NEW_TAB_POSITION_ADJACENT: i32 = 2412;
+pub const ID_CHECK_REMEMBER_DRIVE_DIRS: i32 = 2413;
 
 // 行の矩形（96dpi 換算・`(x, y, width, height)`）。**`create` と `reposition` はこの表だけを
 // 見る**（`panel_display.rs` / `panel_startup.rs` と同じ流儀。座標を両方へ書くと、行を足した
@@ -71,10 +72,14 @@ const ROW_CLOSE_FOCUS_LEFT: (i32, i32, i32, i32) = (16, 284, 440, 24);
 const ROW_CLOSE_FOCUS_FIRST: (i32, i32, i32, i32) = (16, 312, 440, 24);
 const ROW_CLOSE_FOCUS_LAST: (i32, i32, i32, i32) = (16, 340, 440, 24);
 const ROW_CLOSE_FOCUS_RECENT: (i32, i32, i32, i32) = (16, 368, 440, 24);
+// ドライブ記憶（#1350）。見出しなしの単独チェックボックス。他の群と同じ 16px 空けで
+// 「タブを閉じたあと」の群の直後へ置く（368 + 24 + 16 = 408）。下端 432 は
+// `BUTTON_AREA_TOP`（446）に収まる。
+const ROW_REMEMBER_DRIVE_DIRS: (i32, i32, i32, i32) = (16, 408, 440, 24);
 
 /// 生成順に並べた行の矩形。`reposition` が [`TabPanel::controls_in_row_order`] と
 /// **同じ長さの配列**として対にするので、片方だけ増やすとコンパイルが通らない。
-const ROWS: [(i32, i32, i32, i32); 13] = [
+const ROWS: [(i32, i32, i32, i32); 14] = [
     ROW_NEW_TAB_LABEL,
     ROW_NEW_TAB_CURRENT,
     ROW_NEW_TAB_HOME,
@@ -88,6 +93,7 @@ const ROWS: [(i32, i32, i32, i32); 13] = [
     ROW_CLOSE_FOCUS_FIRST,
     ROW_CLOSE_FOCUS_LAST,
     ROW_CLOSE_FOCUS_RECENT,
+    ROW_REMEMBER_DRIVE_DIRS,
 ];
 
 /// フォント適用の対象。ラベルも含める（含めないとダイアログのフォントが当たらず、
@@ -106,6 +112,7 @@ const TAB_IDS: [i32; ROWS.len()] = [
     ID_RADIO_CLOSE_FOCUS_FIRST,
     ID_RADIO_CLOSE_FOCUS_LAST,
     ID_RADIO_CLOSE_FOCUS_RECENT,
+    ID_CHECK_REMEMBER_DRIVE_DIRS,
 ];
 
 const BS_AUTOCHECKBOX: u32 = 0x0003;
@@ -113,7 +120,9 @@ const BS_AUTORADIOBUTTON: u32 = 0x0009;
 const BST_CHECKED: usize = 1;
 const BST_UNCHECKED: usize = 0;
 
-/// タブカテゴリのパネル。
+/// タブカテゴリのパネル。ドライブごとの最終訪問ディレクトリの記憶（#1350）も、タブ切替と
+/// 縁が近いのでここに置く（「表示」パネルは #1829 の時点で空きが 2px しか無く、
+/// 足す場所が無かった——`panel_display.rs` の行表のコメント）。
 pub struct TabPanel {
     container: HWND,
     new_tab_label: HWND,
@@ -129,6 +138,7 @@ pub struct TabPanel {
     close_focus_first: HWND,
     close_focus_last: HWND,
     close_focus_recent: HWND,
+    remember_drive_dirs: HWND,
 }
 
 /// タブパネルのコントロールを生成する。
@@ -320,6 +330,22 @@ pub fn create(
         .id(ID_RADIO_CLOSE_FOCUS_RECENT)
         .build()?;
 
+    // ドライブごとの最終訪問ディレクトリの記憶（#1350）。見出しなしの単独チェックボックス
+    // なので、ラジオの群はここへ入らず「タブを閉じたあと」の群のまま閉じている
+    // （`ControlBuilder` の既定 `WS_GROUP` に任せる。#1697）。
+    let remember_drive_dirs = ControlBuilder::new(parent, dpi)
+        .class(w!("BUTTON"))
+        .text(&crate::fl!("settings-tab-remember-drive-dirs"))
+        .style(WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_AUTOCHECKBOX))
+        .rect(
+            ROW_REMEMBER_DRIVE_DIRS.0,
+            ROW_REMEMBER_DRIVE_DIRS.1,
+            ROW_REMEMBER_DRIVE_DIRS.2,
+            ROW_REMEMBER_DRIVE_DIRS.3,
+        )
+        .id(ID_CHECK_REMEMBER_DRIVE_DIRS)
+        .build()?;
+
     unsafe {
         // 未設定・未知の値はどちらも既定（カレントパス）側を選ぶ (#1261)。
         let home = config.new_tab_opens_home();
@@ -385,6 +411,19 @@ pub fn create(
             };
             SendMessageW(hwnd, BM_SETCHECK, Some(WPARAM(check)), Some(LPARAM(0)));
         }
+
+        // #1350: 既定はオン。`[navigation]` セクションが無い旧 config もチェック付きで開く。
+        let remember_drive_dirs_check = if config.remember_drive_dirs() {
+            BST_CHECKED
+        } else {
+            BST_UNCHECKED
+        };
+        SendMessageW(
+            remember_drive_dirs,
+            BM_SETCHECK,
+            Some(WPARAM(remember_drive_dirs_check)),
+            Some(LPARAM(0)),
+        );
     }
 
     DialogHelper::apply_font_to_controls(parent, &TAB_IDS, h_font);
@@ -404,6 +443,7 @@ pub fn create(
         close_focus_first,
         close_focus_last,
         close_focus_recent,
+        remember_drive_dirs,
     }))
 }
 
@@ -437,6 +477,18 @@ pub(crate) fn close_tab_focus_value(focus: CloseTabFocus) -> &'static str {
     }
 }
 
+/// ドライブごとの最終訪問ディレクトリの記憶（#1350）のチェック状態を config へ書き出す。
+///
+/// 余白のダブルクリック（#1506, `panel_display.rs` の `write_blank_dblclick_go_up`）と同じく
+/// **既定側（オン）も明示的に書く**。書かないと、一度オフにしてから戻したときに
+/// `remember_drive_dirs = false` が残り、設定で戻したのに記憶が働かないままになる。
+fn write_remember_drive_dirs(config: &mut Config, checked: bool) {
+    config
+        .navigation
+        .get_or_insert_with(Default::default)
+        .remember_drive_dirs = Some(checked);
+}
+
 impl TabPanel {
     /// `ROWS` と 1:1 で対応する、生成順のコントロール。
     ///
@@ -457,6 +509,7 @@ impl TabPanel {
             self.close_focus_first,
             self.close_focus_last,
             self.close_focus_recent,
+            self.remember_drive_dirs,
         ]
     }
 
@@ -520,6 +573,7 @@ impl SettingsPanel for TabPanel {
         // 既定（右のタブ）も明示的に書き出す（#1992。#1261 / #1712 と同じ理由）。
         config.window.close_tab_focus =
             Some(close_tab_focus_value(self.selected_close_focus()).to_string());
+        write_remember_drive_dirs(config, Self::is_checked(self.remember_drive_dirs));
     }
 
     fn reposition(&self, dpi: u32) {
@@ -855,5 +909,43 @@ mod tests {
                 "id={id}: 既定側でもキーを消してはいけない"
             );
         }
+    }
+
+    /// #1350: オフへ戻した設定は `Some(false)` として書き出す。キーごと消すと旧 `true` が
+    /// 生き残り、設定で切ったのにドライブの記憶が働き続ける（`panel_display.rs` の
+    /// `write_blank_dblclick_go_up` と同じ形）。
+    #[test]
+    fn turning_the_remember_drive_dirs_off_writes_false_instead_of_dropping_the_key() {
+        let mut config = Config {
+            navigation: Some(crate::domain::config::NavigationConfig {
+                blank_double_click_go_up: None,
+                remember_drive_dirs: Some(true),
+                double_click: None,
+            }),
+            ..Default::default()
+        };
+
+        write_remember_drive_dirs(&mut config, false);
+
+        assert_eq!(
+            config
+                .navigation
+                .as_ref()
+                .expect("[navigation] は残る")
+                .remember_drive_dirs,
+            Some(false)
+        );
+        assert!(!config.remember_drive_dirs());
+    }
+
+    /// #1350: `[navigation]` セクションが無い旧 config でも、オンにすればセクションごと
+    /// 作られる。
+    #[test]
+    fn turning_the_remember_drive_dirs_on_creates_the_section() {
+        let mut config = Config::default();
+
+        write_remember_drive_dirs(&mut config, true);
+
+        assert!(config.remember_drive_dirs());
     }
 }

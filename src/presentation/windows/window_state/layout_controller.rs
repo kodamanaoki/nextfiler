@@ -1199,6 +1199,7 @@ mod tests {
                 current_index: 0,
                 input_history: vec!["old-input".to_string()],
                 exclude_patterns: Vec::new(),
+                drive_last_dirs: Default::default(),
             })
             .unwrap();
 
@@ -1211,6 +1212,7 @@ mod tests {
                 current_index: 0,
                 input_history: vec!["imported-input".to_string()],
                 exclude_patterns: Vec::new(),
+                drive_last_dirs: Default::default(),
             }),
             ..Default::default()
         };
