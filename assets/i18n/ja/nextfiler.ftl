@@ -183,6 +183,9 @@ menu-mark-pattern-preset = プリセットでマーク(&Q)...
 menu-mark-pattern-toggle = 直前パターンのマークを切り替え(&O)
 menu-mark-invert = マークを反転(&I)
 menu-mark-restore = マークを復元(&X)
+menu-mark-to-end = カーソル以降をマーク(&1)
+menu-mark-to-start = カーソル以前をマーク(&2)
+menu-mark-range-from-last = 直前のマーク位置から範囲マーク(&3)
 menu-compare-mark = フォルダー比較でマーク(&W)...
 menu-folder-sync = フォルダーの同期(&H)...
 menu-view = 表示(&V)
@@ -311,6 +314,7 @@ omnibar-tabs-closed = 閉じたタブ
 toast-mark-pattern-missing = マークするパターンが指定されていません
 toast-mark-preset-none = プリセットが登録されていません
 toast-mark-restore-none = 復元できるマークがありません
+toast-mark-range-no-anchor = 範囲の起点になるマーク位置がありません
 # 名前のパターン（m/…/）の書式エラー（#1444）。読み方が 1 つなので、マークの確定（G）と
 # 検索の確定（S）が同じ打ち間違いに同じことを言う。
 toast-name-pattern-unterminated-regex = 正規表現を m/…/ で閉じてください
@@ -544,6 +548,9 @@ cmd-mark-pattern-preset = プリセットでマーク
 cmd-mark-pattern-toggle = 直前パターンのマークを切り替え
 cmd-mark-invert = マークを反転
 cmd-mark-restore = マークを復元
+cmd-mark-to-end = カーソル以降をマーク
+cmd-mark-to-start = カーソル以前をマーク
+cmd-mark-range-from-last = 直前のマーク位置から範囲マーク
 cmd-compare-mark = フォルダー比較でマーク
 cmd-folder-sync = フォルダーの同期
 cmd-find-empty-folders = 空フォルダーを検索

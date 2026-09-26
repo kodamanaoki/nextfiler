@@ -1776,8 +1776,14 @@ mod tests {
 
         // サイズ順に並べ替え: b(10) < c(30) < a(50) → 新しい並びは .., b, c, a。
         m.set_sort_role(SortRole::Size);
-        let b_index = m.visible_index_of(anchor_id).expect("並べ替え後も解決できる");
-        assert_eq!(m.data(b_index).unwrap().name, "b.txt", "起点は同じ項目を指す");
+        let b_index = m
+            .visible_index_of(anchor_id)
+            .expect("並べ替え後も解決できる");
+        assert_eq!(
+            m.data(b_index).unwrap().name,
+            "b.txt",
+            "起点は同じ項目を指す"
+        );
 
         // カーソルを並べ替え後の a.txt の位置へ置き、起点(b)〜カーソル(a) を範囲マークする。
         let a_index = (0..m.count())

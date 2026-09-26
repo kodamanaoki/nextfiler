@@ -290,6 +290,15 @@ impl crate::presentation::components::specs::ListViewOperation for ItemListView 
     fn invert_checks(&self) {
         self.invert_checks();
     }
+    fn mark_to_end(&self) {
+        self.mark_to_end();
+    }
+    fn mark_to_start(&self) {
+        self.mark_to_start();
+    }
+    fn mark_range_from_anchor(&self) -> bool {
+        self.mark_range_from_anchor()
+    }
     fn mark_by_compare(&self, other: &FolderIndex, criteria: CompareCriteria) {
         self.mark_by_compare(other, criteria);
     }
