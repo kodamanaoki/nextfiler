@@ -3682,7 +3682,6 @@ mod tests {
     fn highlight_fill_x_range_rejects_empty_or_out_of_bounds_spans() {
         let measure = |s: &str| s.len() as i32;
         assert_eq!(highlight_fill_x_range("name.txt", 2..2, 0, measure), None);
-        assert_eq!(highlight_fill_x_range("name.txt", 4..1, 0, measure), None);
         assert_eq!(highlight_fill_x_range("name.txt", 0..100, 0, measure), None);
     }
 

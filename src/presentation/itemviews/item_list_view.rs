@@ -2052,14 +2052,6 @@ impl ItemListView {
         self.invalidate();
     }
 
-    /// 現在設定されているハイライト照合器（テスト用）。
-    #[cfg(test)]
-    pub(crate) fn search_highlight(
-        &self,
-    ) -> Option<std::sync::Arc<crate::application::incremental_matcher::IncrementalMatcher>> {
-        unsafe { state_mut(self.handle) }.and_then(|s| s.search_highlight.clone())
-    }
-
     /// 現在の表示モード（#535）。ビュー未初期化なら `None`。
     pub fn view_mode(&self) -> Option<ViewMode> {
         unsafe { state_mut(self.handle) }.map(|s| s.mode)
