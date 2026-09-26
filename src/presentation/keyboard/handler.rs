@@ -73,6 +73,14 @@ impl KeyEventContext {
     }
 }
 
+/// インクリメンタルサーチを終えたキーを、そこで消費するか（#2276）。
+///
+/// `Esc` だけが `true`——検索の取消しそのものなので、後段（終了確認）へ渡さない。
+/// それ以外（`Enter` / `Backspace` / コマンドキー等）は検索を終えてから本来の処理へ進む。
+fn consumed_by_search_end(vkey: u16) -> bool {
+    vkey == windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE.0
+}
+
 /// キーボードイベントハンドラー構造体
 pub struct KeyboardHandler;
 
@@ -119,6 +127,11 @@ impl KeyboardHandler {
         } else if state.ui.search_state.is_searching {
             SearchController::end_search(state, window);
             StatusUiController::update_ui_state(state);
+            // Esc は検索の取消しだけで消費する（#2276）。段 2 へ落とすと同じ打鍵で終了確認まで
+            // 開く。Enter / Backspace / コマンドキーは「検索を終えてからそのキーを処理」が意図。
+            if consumed_by_search_end(ctx.vkey) {
+                return LRESULT(0);
+            }
         }
 
         // 1b. 検索モード起動（'S'）。list/tree フォーカス時のみここへ届く（#649 / Omnibar #644）。
@@ -192,6 +205,28 @@ mod tests {
             is_tree_focused: tree_focused,
         }
         .command()
+    }
+
+    /// 検索を終えたキーのうち、そこで消費するのは `Esc` だけ（#2276）。
+    /// `Esc` が落ちると同じ打鍵で終了確認が開き、他のキーまで消費すると「検索を終えてから
+    /// コマンドを実行する」（incremental_search.md）が壊れる。
+    #[test]
+    fn only_escape_is_consumed_by_search_end() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{
+            VK_BACK, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_TAB,
+        };
+        assert!(consumed_by_search_end(VK_ESCAPE.0), "Esc は検索終了だけで消費");
+        for (vk, name) in [
+            (VK_RETURN.0, "Enter"),
+            (VK_BACK.0, "Backspace"),
+            (VK_TAB.0, "Tab"),
+            (VK_DELETE.0, "Delete"),
+            (VK_F5.0, "F5"),
+            (VK_SPACE.0, "Space"),
+            (VK_DOWN.0, "Down"),
+        ] {
+            assert!(!consumed_by_search_end(vk), "{name} は検索終了後に本来の処理へ進む");
+        }
     }
 
     /// 表の 1 行: `(vkey, ctrl, shift, ツリーフォーカス, 期待する Command ID, 説明)`。
