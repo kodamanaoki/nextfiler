@@ -31,6 +31,7 @@ pub mod internet_shortcut;
 pub mod jump_list;
 pub mod link;
 pub mod live_search;
+pub mod mouse_gesture;
 pub mod name_matcher;
 pub mod named_presets;
 pub mod office_uri;

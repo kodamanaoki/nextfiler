@@ -32,10 +32,19 @@
 //! - 名指し帯（[`menu::USER_ALIAS_CMD_CAPACITY`]）に載らない数のユーザー定義コマンド割当
 //!
 //! 値が空文字列のエントリはその chord を無効化する（既定束縛を除去する）。
+//!
+//! ## マウスジェスチャ（#1436）
+//!
+//! `config.toml` の `[mouse_gestures]` も同じ関数（[`build_effective`]）で解決する。
+//! [`crate::domain::mouse_gesture::DEFAULT_GESTURE_BINDINGS`] を土台に `bindings` を重ね、
+//! コマンド名の解決は [`resolve_target`] を共有する——ユーザー定義コマンドのエイリアス表
+//! （[`Effective::user_aliases`]）は `[keybindings]` と同じ slot を使う。`mouse_gestures.enabled`
+//! が偽なら [`Effective::gestures`] は空になる。
 
 use super::parse;
 use super::{Binding, Chord, IncrementalSearchKeys, Scope};
 use crate::domain::config::{AppConfig, KeyboardLayout};
+use crate::domain::mouse_gesture::{DEFAULT_GESTURE_BINDINGS, Gesture};
 use crate::presentation::command_registry::user_entries;
 use crate::presentation::components::menu;
 
@@ -46,6 +55,8 @@ pub struct Effective {
     pub table: Vec<Binding>,
     /// [`menu::USER_ALIAS_CMD_FIRST`] 帯の slot 順に並んだエイリアス。押下時の解決に使う。
     pub user_aliases: Vec<String>,
+    /// ジェスチャ → コマンド id の実効表（#1436）。同一ジェスチャは後勝ちで 1 件。
+    pub gestures: Vec<(Gesture, usize)>,
 }
 
 /// 既定表を `config.toml` の `[keybindings]` で上書きした実効束縛表を作る。
@@ -83,66 +94,133 @@ pub fn build_effective(config: &AppConfig) -> Effective {
     });
 
     let mut user_aliases: Vec<String> = Vec::new();
-    let Some(overrides) = config.keybindings.as_ref() else {
-        return Effective {
-            table,
-            user_aliases,
-        };
-    };
 
-    // BTreeMap なのでキー順は決定的。
-    let mut seen: Vec<Chord> = Vec::new();
-    for (chord_str, command_name) in overrides {
-        let chord = match parse::parse_chord(chord_str) {
-            Ok(c) => c,
-            Err(msg) => {
-                log::warn!("keybindings: {msg} をパースできません。このエントリを無視します。");
+    if let Some(overrides) = config.keybindings.as_ref() {
+        // BTreeMap なのでキー順は決定的。
+        let mut seen: Vec<Chord> = Vec::new();
+        for (chord_str, command_name) in overrides {
+            let chord = match parse::parse_chord(chord_str) {
+                Ok(c) => c,
+                Err(msg) => {
+                    log::warn!(
+                        "keybindings: {msg} をパースできません。このエントリを無視します。"
+                    );
+                    continue;
+                }
+            };
+
+            if seen.contains(&chord) {
+                log::warn!(
+                    "keybindings: chord '{chord_str}' は既出の chord と重複します。後の指定で上書きします。"
+                );
+            }
+            seen.push(chord);
+
+            let name = command_name.trim();
+            if name.is_empty() {
+                // 無効化: この chord の束縛を全 scope 除去する。
+                table.retain(|b| b.chord != chord);
                 continue;
             }
-        };
 
-        if seen.contains(&chord) {
-            log::warn!(
-                "keybindings: chord '{chord_str}' は既出の chord と重複します。後の指定で上書きします。"
-            );
-        }
-        seen.push(chord);
+            // 内蔵コマンド名 → ユーザー定義コマンドのエイリアス（#1344）の順で引く。内蔵が先なのは
+            // 語空間の衝突検査（`user_entries::resolve`）が内蔵を勝たせるのと同じ順序にするため。
+            let Some((scope, command)) = resolve_target(config, name, &mut user_aliases) else {
+                log::warn!(
+                    "keybindings: 不明なコマンド名 '{name}'（chord '{chord_str}'）。既定へフォールバックします。"
+                );
+                continue;
+            };
 
-        let name = command_name.trim();
-        if name.is_empty() {
-            // 無効化: この chord の束縛を全 scope 除去する。
+            if parse::is_reserved_with(chord, isearch_keys) {
+                log::warn!(
+                    "keybindings: chord '{chord_str}' は予約キーのため割当は反映されません。無視します。"
+                );
+                continue;
+            }
+
+            // 有効な上書き: この chord の既定束縛を全 scope 除去してから、固有 scope で 1 件追加。
             table.retain(|b| b.chord != chord);
-            continue;
+            table.push(Binding {
+                chord,
+                scope,
+                command,
+            });
         }
-
-        // 内蔵コマンド名 → ユーザー定義コマンドのエイリアス（#1344）の順で引く。内蔵が先なのは
-        // 語空間の衝突検査（`user_entries::resolve`）が内蔵を勝たせるのと同じ順序にするため。
-        let Some((scope, command)) = resolve_target(config, name, &mut user_aliases) else {
-            log::warn!(
-                "keybindings: 不明なコマンド名 '{name}'（chord '{chord_str}'）。既定へフォールバックします。"
-            );
-            continue;
-        };
-
-        if parse::is_reserved_with(chord, isearch_keys) {
-            log::warn!(
-                "keybindings: chord '{chord_str}' は予約キーのため割当は反映されません。無視します。"
-            );
-            continue;
-        }
-
-        // 有効な上書き: この chord の既定束縛を全 scope 除去してから、固有 scope で 1 件追加。
-        table.retain(|b| b.chord != chord);
-        table.push(Binding {
-            chord,
-            scope,
-            command,
-        });
     }
+
+    let gestures = resolve_gestures(config, &mut user_aliases);
 
     Effective {
         table,
         user_aliases,
+        gestures,
+    }
+}
+
+/// `config.toml` の `[mouse_gestures]` を既定へ重ねたジェスチャ実効表（#1436）。
+///
+/// 無効化（`mouse_gestures_enabled() == false`）なら空表。既定表
+/// （[`DEFAULT_GESTURE_BINDINGS`]）へ `bindings` を重ねる。値が空白のみのエントリはその
+/// ジェスチャの割当を除去し、コマンド名の解決は `[keybindings]` と共通の [`resolve_target`] を
+/// 使う（同じユーザー定義コマンドのエイリアスは同じ slot になる）。
+fn resolve_gestures(config: &AppConfig, aliases: &mut Vec<String>) -> Vec<(Gesture, usize)> {
+    if !config.mouse_gestures_enabled() {
+        return Vec::new();
+    }
+
+    let mut resolved: Vec<(Gesture, usize)> = Vec::new();
+
+    for &(notation, command_name) in DEFAULT_GESTURE_BINDINGS {
+        let gesture = Gesture::parse(notation).expect("既定のジェスチャ表記は常に妥当");
+        let Some((_, command)) = resolve_target(config, command_name, aliases) else {
+            continue;
+        };
+        upsert_gesture(&mut resolved, gesture, command);
+    }
+
+    if let Some(overrides) = config
+        .mouse_gestures
+        .as_ref()
+        .and_then(|c| c.bindings.as_ref())
+    {
+        for (notation, command_name) in overrides {
+            let gesture = match Gesture::parse(notation) {
+                Ok(g) => g,
+                Err(msg) => {
+                    log::warn!(
+                        "mouse_gestures: '{notation}' をパースできません（{msg}）。このエントリを無視します。"
+                    );
+                    continue;
+                }
+            };
+
+            let name = command_name.trim();
+            if name.is_empty() {
+                resolved.retain(|(g, _)| *g != gesture);
+                continue;
+            }
+
+            let Some((_, command)) = resolve_target(config, name, aliases) else {
+                log::warn!(
+                    "mouse_gestures: 不明なコマンド名 '{name}'（ジェスチャ '{notation}'）。無視します。"
+                );
+                continue;
+            };
+            upsert_gesture(&mut resolved, gesture, command);
+        }
+    }
+
+    resolved
+}
+
+/// `resolved` の中の同一ジェスチャを 1 件に保ちながら (gesture, command) を反映する。
+/// 既出なら値を置き換え（後勝ち）、無ければ追加する。
+fn upsert_gesture(resolved: &mut Vec<(Gesture, usize)>, gesture: Gesture, command: usize) {
+    if let Some(slot) = resolved.iter().position(|(g, _)| *g == gesture) {
+        resolved[slot].1 = command;
+    } else {
+        resolved.push((gesture, command));
     }
 }
 
@@ -865,6 +943,19 @@ mod tests {
         }
     }
 
+    // ===== マウスジェスチャ（#1436）=====
+
+    fn config_with_gestures(pairs: &[(&str, &str)]) -> AppConfig {
+        AppConfig {
+            mouse_gestures: Some(crate::domain::config::MouseGestureConfig {
+                enabled: None,
+                on_items: None,
+                bindings: Some(keybindings(pairs)),
+            }),
+            ..Default::default()
+        }
+    }
+
     /// `forward = "Shift"` にすると、既定の `Shift`+英字束縛（`Shift+C/D/L/M/O/X`）が実効表から
     /// 消える（Shift 単独+英字がインクリメンタルサーチの予約帯に入るため）。英字以外の
     /// `Shift+F4` / `Shift+Delete` や単独 `C` は巻き添えにしない。加えて `Ctrl` が予約帯から
@@ -910,5 +1001,119 @@ mod tests {
             command_for_in(&table, Chord::ctrl(KEY_K), Scope::List),
             Some(menu::IDM_FILE_NEW)
         );
+    }
+
+    fn gesture_id(effective: &super::Effective, notation: &str) -> Option<usize> {
+        let gesture = crate::domain::mouse_gesture::Gesture::parse(notation).unwrap();
+        effective
+            .gestures
+            .iter()
+            .find(|(g, _)| *g == gesture)
+            .map(|(_, id)| *id)
+    }
+
+    #[test]
+    fn gestures_default_resolves_three() {
+        let effective = super::build_effective(&AppConfig::default());
+        assert_eq!(effective.gestures.len(), 3);
+        assert_eq!(
+            gesture_id(&effective, "L"),
+            crate::presentation::command_registry::by_name("go-back").map(|c| c.id)
+        );
+        assert_eq!(
+            gesture_id(&effective, "R"),
+            crate::presentation::command_registry::by_name("go-forward").map(|c| c.id)
+        );
+        assert_eq!(
+            gesture_id(&effective, "U"),
+            crate::presentation::command_registry::by_name("go-up").map(|c| c.id)
+        );
+    }
+
+    #[test]
+    fn gestures_override_and_add() {
+        let effective =
+            super::build_effective(&config_with_gestures(&[("L", "refresh"), ("UD", "refresh")]));
+        assert_eq!(effective.gestures.len(), 4);
+        assert_eq!(gesture_id(&effective, "L"), Some(menu::IDM_VIEW_REFRESH));
+        assert_eq!(gesture_id(&effective, "UD"), Some(menu::IDM_VIEW_REFRESH));
+        // 既定の R / U は無傷。
+        assert_eq!(
+            gesture_id(&effective, "R"),
+            crate::presentation::command_registry::by_name("go-forward").map(|c| c.id)
+        );
+        assert_eq!(
+            gesture_id(&effective, "U"),
+            crate::presentation::command_registry::by_name("go-up").map(|c| c.id)
+        );
+    }
+
+    #[test]
+    fn gestures_empty_value_removes_default() {
+        let effective = super::build_effective(&config_with_gestures(&[("U", "")]));
+        assert_eq!(effective.gestures.len(), 2);
+        assert_eq!(gesture_id(&effective, "U"), None);
+    }
+
+    #[test]
+    fn gestures_disabled_yields_empty() {
+        let config = AppConfig {
+            mouse_gestures: Some(crate::domain::config::MouseGestureConfig {
+                enabled: Some(false),
+                on_items: None,
+                bindings: None,
+            }),
+            ..Default::default()
+        };
+        let effective = super::build_effective(&config);
+        assert!(effective.gestures.is_empty());
+    }
+
+    #[test]
+    fn gestures_invalid_entry_skipped_others_kept() {
+        let effective =
+            super::build_effective(&config_with_gestures(&[("LX", "go-back"), ("D", "refresh")]));
+        // 既定 3 件はそのまま残り、"D" が追加される。"LX" はパース不能なので無視。
+        assert_eq!(effective.gestures.len(), 4);
+        assert_eq!(gesture_id(&effective, "D"), Some(menu::IDM_VIEW_REFRESH));
+        assert_eq!(
+            gesture_id(&effective, "L"),
+            crate::presentation::command_registry::by_name("go-back").map(|c| c.id)
+        );
+    }
+
+    #[test]
+    fn gestures_share_user_alias_slot_with_keybindings() {
+        let config = AppConfig {
+            keybindings: Some(keybindings(&[("B", "winmerge")])),
+            mouse_gestures: Some(crate::domain::config::MouseGestureConfig {
+                enabled: None,
+                on_items: None,
+                bindings: Some(keybindings(&[("D", "winmerge")])),
+            }),
+            user_commands: Some(vec![UserCommandConfig {
+                name: Some("差分".to_string()),
+                alias: Some("winmerge".to_string()),
+                program: Some("tool.exe".to_string()),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        };
+        let effective = super::build_effective(&config);
+        assert_eq!(effective.user_aliases, vec!["winmerge".to_string()]);
+        let keybinding_id = command_for_in(&effective.table, Chord::plain(KEY_B), Scope::List);
+        assert_eq!(keybinding_id, Some(menu::USER_ALIAS_CMD_FIRST));
+        assert_eq!(gesture_id(&effective, "D"), keybinding_id);
+    }
+
+    #[test]
+    fn gestures_resolved_without_keybindings_section() {
+        // `[keybindings]` が無くても（early return しない）既定ジェスチャは解決される。
+        let config = AppConfig {
+            keybindings: None,
+            ..Default::default()
+        };
+        let effective = super::build_effective(&config);
+        assert_eq!(effective.gestures.len(), 3);
     }
 }
