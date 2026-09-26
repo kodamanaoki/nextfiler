@@ -45,19 +45,46 @@ const ROW_COUNT: usize = 6;
 const CHK_IDS: [i32; ROW_COUNT] = [101, 102, 103, 104, 105, 106];
 const LABEL_ID: i32 = 100;
 
+type RowLabel = fn() -> String;
 type CriteriaGetter = fn(&CompareCriteria) -> bool;
 type CriteriaSetter = fn(&mut CompareCriteria, bool);
 
-/// 行ごとの条件アクセサ。順序は [`CHK_IDS`] と同じ（チェックボックスの表示順）。
-/// `chk_label` / `initial_for` / `read_criteria` はいずれもここ（または対になる
-/// [`chk_labels`]）から表引きするだけにし、行を増やすときの対応漏れを型で防ぐ。
-const ROWS: [(CriteriaGetter, CriteriaSetter); ROW_COUNT] = [
-    (|c| c.missing, |c, v| c.missing = v),
-    (|c| c.newer, |c, v| c.newer = v),
-    (|c| c.size_differs, |c, v| c.size_differs = v),
-    (|c| c.exists, |c, v| c.exists = v),
-    (|c| c.same_name_size, |c, v| c.same_name_size = v),
-    (|c| c.content_equal, |c, v| c.content_equal = v),
+/// 行ごとのラベルと条件アクセサ。順序は [`CHK_IDS`] と同じ（チェックボックスの表示順）。
+///
+/// **ラベルとアクセサを同じ要素に置く。** 別々の表にすると、どちらかの順序を入れ替えても
+/// 型は通り、「同名で同サイズ」のチェックが「内容が一致」を選ぶといった取り違えが黙って
+/// 生まれる。`chk_label` / `initial_for` / `read_criteria` はここを表引きするだけにする。
+const ROWS: [(RowLabel, CriteriaGetter, CriteriaSetter); ROW_COUNT] = [
+    (
+        || crate::fl!("dialog-compare-missing"),
+        |c| c.missing,
+        |c, v| c.missing = v,
+    ),
+    (
+        || crate::fl!("dialog-compare-newer"),
+        |c| c.newer,
+        |c, v| c.newer = v,
+    ),
+    (
+        || crate::fl!("dialog-compare-size-differs"),
+        |c| c.size_differs,
+        |c, v| c.size_differs = v,
+    ),
+    (
+        || crate::fl!("dialog-compare-exists"),
+        |c| c.exists,
+        |c, v| c.exists = v,
+    ),
+    (
+        || crate::fl!("dialog-compare-same-name-size"),
+        |c| c.same_name_size,
+        |c, v| c.same_name_size = v,
+    ),
+    (
+        || crate::fl!("dialog-compare-content-equal"),
+        |c| c.content_equal,
+        |c, v| c.content_equal = v,
+    ),
 ];
 
 /// `SS_PATHELLIPSIS`。長いパスを途中で省略し、末尾（どのフォルダーかを判別しやすい部分）を
@@ -72,26 +99,13 @@ fn row_y(idx: usize) -> i32 {
     ROW0_Y + ROW_SPACING * idx as i32
 }
 
-/// 全行ぶんのラベル。`fl!` はメッセージ ID をリテラルでしか受け付けないため、行の追加は
-/// この配列に 1 要素足す形になる（要素数は [`ROW_COUNT`] と一致させる）。
-fn chk_labels() -> [String; ROW_COUNT] {
-    [
-        crate::fl!("dialog-compare-missing"),
-        crate::fl!("dialog-compare-newer"),
-        crate::fl!("dialog-compare-size-differs"),
-        crate::fl!("dialog-compare-exists"),
-        crate::fl!("dialog-compare-same-name-size"),
-        crate::fl!("dialog-compare-content-equal"),
-    ]
-}
-
 fn chk_label(idx: usize) -> String {
-    chk_labels()[idx].clone()
+    ROWS[idx].0()
 }
 
 /// 行インデックスに対応する条件の初期値を取り出す。
 fn initial_for(criteria: CompareCriteria, idx: usize) -> bool {
-    ROWS[idx].0(&criteria)
+    ROWS[idx].1(&criteria)
 }
 
 fn is_checked(hwnd: HWND) -> bool {
@@ -170,7 +184,7 @@ impl DialogState {
             same_name_size: false,
             content_equal: false,
         };
-        for (idx, &(_, set)) in ROWS.iter().enumerate() {
+        for (idx, &(_, _, set)) in ROWS.iter().enumerate() {
             set(&mut criteria, is_checked(self.chk[idx]));
         }
         criteria

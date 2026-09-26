@@ -103,7 +103,7 @@ fn equal_contents_are_reported() {
     assert!(run(&job, &AtomicBool::new(false)).0.is_ok());
 
     let result = collected.lock().unwrap().clone();
-    assert_eq!(result.equal, vec!["a.txt".to_string()]);
+    assert_eq!(result.equal, vec![own.join("a.txt")]);
     assert_eq!(result.unreadable, 0);
 }
 
@@ -159,7 +159,7 @@ fn small_files_decided_without_whole_pass() {
     assert!(run(&job, &AtomicBool::new(false)).0.is_ok());
 
     let result = collected.lock().unwrap().clone();
-    assert_eq!(result.equal, vec!["equal.txt".to_string()]);
+    assert_eq!(result.equal, vec![own.join("equal.txt")]);
     assert_eq!(result.unreadable, 0);
 }
 
@@ -186,7 +186,7 @@ fn unreadable_pair_is_counted_and_not_equal() {
 
     let result = collected.lock().unwrap().clone();
     assert_eq!(result.unreadable, 1);
-    assert_eq!(result.equal, vec!["ok.txt".to_string()]);
+    assert_eq!(result.equal, vec![own.join("ok.txt")]);
 }
 
 /// 事前にキャンセルトークンを立てると `Err(OperationCancelled)` を返し、`collected` は

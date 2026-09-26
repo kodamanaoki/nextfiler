@@ -1597,6 +1597,64 @@ fn compare_mark_by_content_marks_only_identical_files_after_the_job() {
     );
 }
 
+/// 自ペインに同名・同サイズの行が 2 つ並ぶ（検索結果）とき、内容が一致した行だけをマークする。
+///
+/// 判定を名前で記録すると、y の readme.txt（中身が違う）まで x の判定に引きずられてマーク
+/// され、重複の削除に使えば重複でないものまで消える。
+#[test]
+fn compare_mark_by_content_does_not_spread_to_same_named_rows() {
+    let mut setup = TestSetup::new();
+    setup.make_dual_panes("C:\\test_dir");
+    let dialogs = setup.attach_dialog_service();
+    let file_at = |setup: &TestSetup, path: &str, data: &[u8]| {
+        let path = std::path::PathBuf::from(path);
+        setup.fs.set_read_data(path.clone(), data.to_vec());
+        FileItem::new(
+            "readme.txt".to_string(),
+            path,
+            FileType::File,
+            data.len() as u64,
+            None,
+            0,
+        )
+    };
+    let active = vec![
+        parent_dir_item(),
+        file_at(&setup, r"C:\found\x\readme.txt", b"abc"),
+        file_at(&setup, r"C:\found\y\readme.txt", b"abd"),
+    ];
+    let other = vec![
+        parent_dir_item(),
+        file_at(&setup, r"C:\right\readme.txt", b"abc"),
+    ];
+    setup.attach_list_views(active, other);
+    let (notifier, _rx) = setup.attach_job_manager_capturing();
+    dialogs.push_compare_result(Some(criteria_only(|c| c.content_equal = true)));
+
+    with_modal_pump(&mut setup.state, |s, w| {
+        FileOpsHandler::handle(w, s, menu::IDM_COMPARE_MARK as u32)
+    });
+    let id = *setup
+        .state
+        .ui
+        .pending_compare_mark
+        .keys()
+        .next()
+        .expect("内容比較ジョブの待ち情報が登録されるべき");
+    notifier.wait_for_completion(crate::application::job_manager::file_op::COMPARE_CONTENT);
+    let pending = setup.state.ui.pending_compare_mark.remove(&id).unwrap();
+    FolderCompareController::on_content_compare_complete(&mut setup.state, pending, &Ok(()));
+
+    assert!(
+        is_checked(&setup, 0, 1),
+        "内容が一致する x はマークされるべき"
+    );
+    assert!(
+        !is_checked(&setup, 0, 2),
+        "中身の違う同名の y はマークしないべき"
+    );
+}
+
 /// 同名・同サイズの組が 1 つも無ければ、読むものが無いのでジョブを投げずに済ませる。
 #[test]
 fn compare_mark_by_content_without_pairs_does_not_submit_a_job() {
@@ -1637,7 +1695,7 @@ fn pending_compare_mark(
         .for_each_unfiltered_item(&mut |item| index.add(item));
     crate::presentation::windows::window_state::PendingCompareMark {
         collected: Arc::new(Mutex::new(ContentCompareResult {
-            equal: equal.iter().map(|s| s.to_string()).collect(),
+            equal: equal.iter().map(std::path::PathBuf::from).collect(),
             unreadable: 0,
         })),
         index,
@@ -1654,7 +1712,7 @@ fn pending_compare_mark(
 fn compare_mark_by_content_skips_marking_when_the_view_moved() {
     let (mut setup, _dialogs) = setup_content_compare_panes();
     let elsewhere = VirtualPath::from_physical(std::path::PathBuf::from(r"C:\elsewhere"));
-    let pending = pending_compare_mark(&setup, elsewhere, &["a.txt"]);
+    let pending = pending_compare_mark(&setup, elsewhere, &[r"C:\left\a.txt"]);
 
     FolderCompareController::on_content_compare_complete(&mut setup.state, pending, &Ok(()));
 
@@ -1673,7 +1731,7 @@ fn compare_mark_by_content_does_not_mark_when_cancelled() {
         .get_current_path()
         .clone();
 
-    let pending = pending_compare_mark(&setup, here.clone(), &["a.txt"]);
+    let pending = pending_compare_mark(&setup, here.clone(), &[r"C:\left\a.txt"]);
     FolderCompareController::on_content_compare_complete(
         &mut setup.state,
         pending,
@@ -1681,7 +1739,7 @@ fn compare_mark_by_content_does_not_mark_when_cancelled() {
     );
     assert!(!is_checked(&setup, 0, 1), "中止したらマークしないべき");
 
-    let pending = pending_compare_mark(&setup, here, &["a.txt"]);
+    let pending = pending_compare_mark(&setup, here, &[r"C:\left\a.txt"]);
     FolderCompareController::on_content_compare_complete(&mut setup.state, pending, &Ok(()));
     assert!(
         is_checked(&setup, 0, 1),

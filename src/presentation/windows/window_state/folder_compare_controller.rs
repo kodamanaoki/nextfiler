@@ -66,9 +66,9 @@ struct CompareRequest {
     initial: CompareCriteria,
     font: HFONT,
     dialog_service: Arc<dyn DialogService>,
-    /// 内容比較（#1349）で両側を開く FS。**索引を畳んだのと同じ時点**で取る——モーダル中に
-    /// ペインが動いても、比べる相手は索引の中身と食い違わない。
-    own_fs: Arc<dyn FileSystem>,
+    /// 内容比較（#1349）で逆ペイン側を開く FS。**索引を畳んだのと同じ時点**で取る——相手の
+    /// パスは索引から出るので、モーダル中にペインが動いても索引の中身と食い違わない。
+    /// 自ペイン側の FS は組（行）を集めるのと同じ時点で取る（`start_content_compare`）。
     other_fs: Arc<dyn FileSystem>,
 }
 
@@ -141,7 +141,6 @@ impl FolderCompareController {
             initial: state.ui.ui_components.compare_criteria.unwrap_or_default(),
             font: state.ui.theme_state.ui_font.unwrap_or_default(),
             dialog_service: state.services.dialog_service.clone(),
-            own_fs: state.ui.pane_manager.panes[active_index].get_current_fs(),
             other_fs: other_pane.get_current_fs(),
         })
     }
@@ -171,7 +170,6 @@ impl FolderCompareController {
             initial,
             font,
             dialog_service,
-            own_fs,
             other_fs,
         } = request;
 
@@ -199,7 +197,6 @@ impl FolderCompareController {
                     active_index,
                     index,
                     criteria,
-                    own_fs,
                     other_fs,
                 },
             ) {
@@ -228,12 +225,15 @@ impl FolderCompareController {
             active_index,
             index,
             criteria,
-            own_fs,
             other_fs,
         } = start;
         let Some(pane) = state.ui.pane_manager.panes.get(active_index) else {
             return Err(index);
         };
+        // 自ペイン側の FS は**行を集めるのと同じ時点**で取る。ダイアログを開く前に取ると、
+        // モーダル中に終わった遷移（ローカル → クラウド・書庫の中）で行は新しい一覧から、
+        // FS は古いものから来て、全組が「読めない」に落ちる。
+        let own_fs = pane.get_current_fs();
         let tab = pane.active_tab();
         let Some(view) = tab.list_view.as_ref() else {
             return Err(index);
@@ -332,8 +332,10 @@ impl FolderCompareController {
             return;
         }
         let outcome = std::mem::take(&mut *collected.lock().unwrap_or_else(|e| e.into_inner()));
-        for name in &outcome.equal {
-            index.record_content_equal(name);
+        // 行（自ペイン側の実パス）で記録する。名前で記録すると、検索結果の同名の別の行へ
+        // 判定が乗り移る（`FolderIndex::record_content_equal`）。
+        for own_path in &outcome.equal {
+            index.record_content_equal(own_path);
         }
         Self::apply_marks(state, active_index, &index, criteria, outcome.unreadable);
     }
@@ -393,7 +395,6 @@ struct ContentCompareStart {
     active_index: usize,
     index: FolderIndex,
     criteria: CompareCriteria,
-    own_fs: Arc<dyn FileSystem>,
     other_fs: Arc<dyn FileSystem>,
 }
 

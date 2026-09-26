@@ -4693,9 +4693,21 @@ impl ContentCompareJob {
         let own_outcome = Self::hash_one(&self.own_fs, &pair.own_path, None, ctx, &|n| {
             p.report(n.saturating_sub(head), &pair.name)
         });
-        if let Err(AppError::OperationCancelled) = own_outcome {
-            return Err(AppError::OperationCancelled);
-        }
+        let own_outcome = match own_outcome {
+            Ok(o) => o,
+            Err(AppError::OperationCancelled) => return Err(AppError::OperationCancelled),
+            // 自側が読めなければ結論は「比較できない」で決まる。相手を全量読むのは無駄で、
+            // クラウドなら丸ごと転送することになる。記帳は相手の残りぶんまで済ませる。
+            Err(e) => {
+                log::warn!(
+                    "内容比較の全体ハッシュに失敗: {}: {e}",
+                    pair.own_path.display()
+                );
+                result.unreadable += 1;
+                p.credit(pair.size.saturating_sub(head).saturating_mul(2));
+                return Ok(());
+            }
+        };
         p.credit(pair.size.saturating_sub(head));
 
         let other_outcome = Self::hash_one(&self.other_fs, &pair.other_path, None, ctx, &|n| {
@@ -4706,16 +4718,15 @@ impl ContentCompareJob {
         }
         p.credit(pair.size.saturating_sub(head));
 
-        match (own_outcome, other_outcome) {
-            (Ok(o), Ok(t)) => {
-                if o.get(DUPLICATE_HASH) == t.get(DUPLICATE_HASH) {
-                    result.equal.push(pair.name.clone());
+        match other_outcome {
+            Ok(t) => {
+                if own_outcome.get(DUPLICATE_HASH) == t.get(DUPLICATE_HASH) {
+                    result.equal.push(pair.own_path.clone());
                 }
             }
-            _ => {
+            Err(e) => {
                 log::warn!(
-                    "内容比較の全体ハッシュに失敗: {} / {}",
-                    pair.own_path.display(),
+                    "内容比較の全体ハッシュに失敗: {}: {e}",
                     pair.other_path.display()
                 );
                 result.unreadable += 1;
@@ -4804,7 +4815,7 @@ impl ContentCompareJob {
             }
             (Some(own), Some(other)) if !own.truncated && !other.truncated => {
                 // 両側とも打ち切らずに読み切った＝先頭ハッシュが既に全体ハッシュ。
-                result.equal.push(pair.name.clone());
+                result.equal.push(pair.own_path.clone());
             }
             _ => {
                 // 先頭が同じだけ（打ち切りあり）か、どちらかが「先頭だけ読めない」対象。

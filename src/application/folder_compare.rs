@@ -18,6 +18,12 @@
 //! バックグラウンドジョブ（`ContentCompareJob`）が判定する。このモジュールは「記録された結果を運ぶ」
 //! 器（[`FolderIndex::record_content_equal`]）だけを持ち、判定の分岐は
 //! [`FolderIndex::diff_of`] の 1 か所に保つ。
+//!
+//! 内容一致の結果は**名前ではなく自ペイン側の実パス（行）**で記録する。ほかの条件は
+//! 相手を名前で引いても行ごとの自分のサイズ・日時で判定するが、内容一致は判定そのものが
+//! 記録なので、名前で持つと同名の別の行（検索結果の `x\readme.txt` と `y\readme.txt`）に
+//! 他人の判定が乗り移る——中身の違うファイルが「一致」でマークされ、重複の削除に使えば
+//! 重複でないものまで消える。
 
 use crate::domain::file_system::{FileItem, FileType, NameEquivalence};
 use crate::domain::timestamp_tolerance::TimestampTolerance;
@@ -25,15 +31,15 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-/// マーク対象にする差分の種類（複数選べ、いずれかに該当すればマークする）。
 /// [`ContentCompareJob`](crate::application::job_manager::ContentCompareJob) へ渡す 1 組（#1349）。
 ///
 /// `own_path` / `other_path` は出所 FS が異なりうる（ローカル×クラウド等）ので、ジョブ側は
 /// それぞれ `own_fs` / `other_fs` で開く。
 #[derive(Clone, Debug)]
 pub struct ContentComparePair {
-    /// 自ペイン側の名前。結果（[`ContentCompareResult::equal`]）はこの名前で返る。
+    /// 自ペイン側の名前（進捗表示とログ用）。
     pub name: String,
+    /// 自ペイン側の実パス。結果（[`ContentCompareResult::equal`]）はこのパスで返る。
     pub own_path: PathBuf,
     pub other_path: PathBuf,
     /// 両側で一致しているサイズ（呼び出し側が `same_name_size` で確かめ済み）。
@@ -46,8 +52,8 @@ pub struct ContentComparePair {
 /// へ流し込んでからマーク経路を通す。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ContentCompareResult {
-    /// 内容が一致した自ペイン側の名前（入力順）。
-    pub equal: Vec<String>,
+    /// 内容が一致した組の自ペイン側の実パス（入力順）。名前で返さない理由はモジュール doc。
+    pub equal: Vec<PathBuf>,
     /// 読めずに比較できなかった組の数。
     pub unreadable: usize,
 }
@@ -71,7 +77,7 @@ pub struct CompareCriteria {
 
 impl Default for CompareCriteria {
     /// 既定は「逆ペインへコピーすべきもの」＝ 欠落 + 新しい。バックアップ確認・差分コピーが
-    /// 主用途のため、この 2 つを最初から入れておく。サイズ相違・新しい 3 条件は
+    /// 主用途のため、この 2 つを最初から入れておく。サイズ相違と #1349 で足した 3 条件は
     /// 明示的に選んだときだけ入れる。
     fn default() -> Self {
         Self {
@@ -174,11 +180,12 @@ pub struct FolderIndex {
     /// （＝どちらも立たない / 両方立つ）状態を作れてしまう。
     tolerance: TimestampTolerance,
     by_name: HashMap<String, Facts>,
-    /// 内容比較ジョブ（#1349）が「内容一致」と判定した項目の照合キー。
+    /// 内容比較ジョブ（#1349）が「内容一致」と判定した**自ペイン側の実パス**（名前で持たない
+    /// 理由はモジュール doc）。
     ///
     /// 判定の分岐を [`diff_of`](Self::diff_of) の 1 か所に保つため、ジョブの結果はここへ
     /// 入れてから通常のマーク経路（`matches`）を通す形にしてある。
-    content_equal: HashSet<String>,
+    content_equal: HashSet<PathBuf>,
 }
 
 impl FolderIndex {
@@ -219,11 +226,15 @@ impl FolderIndex {
         );
     }
 
-    /// 内容比較ジョブ（#1349）の結果を自ペイン側の名前で記録する。判定の分岐を
-    /// [`diff_of`](Self::diff_of) の 1 か所に保つため、結果は索引へ入れてから通常のマーク
-    /// 経路を通す。
-    pub fn record_content_equal(&mut self, name: &str) {
-        self.content_equal.insert(self.key_of(name));
+    /// 内容比較ジョブ（#1349）の結果を自ペイン側の実パス（`FileItem::path`）で記録する。
+    /// 判定の分岐を [`diff_of`](Self::diff_of) の 1 か所に保つため、結果は索引へ入れてから
+    /// 通常のマーク経路を通す。
+    ///
+    /// パスは一覧の `FileItem::path` をそのまま照合する（正規化しない）。記録するのは
+    /// その一覧から組を作ったときの値そのものなので、同じ行なら一致し、別の行は同名でも
+    /// 一致しない。
+    pub fn record_content_equal(&mut self, own_path: &Path) {
+        self.content_equal.insert(own_path.to_path_buf());
     }
 
     /// `item` が内容比較ジョブ（#1349）の対象になりうるとき、突き合わされる相手を返す。
@@ -288,7 +299,7 @@ impl FolderIndex {
             };
         }
         let same_name_size = item.size == other.size;
-        let content_equal = same_name_size && self.content_equal.contains(&self.key_of(&item.name));
+        let content_equal = same_name_size && self.content_equal.contains(&item.path);
         ItemDiff {
             missing: false,
             newer: self.tolerance.is_newer(item.last_modified, other.modified),
@@ -709,7 +720,7 @@ mod tests {
         let mut other = index(&[file("a.txt", 10, 100)]);
         // 記録前は立たない。
         assert!(!other.diff_of(&file("a.txt", 10, 100)).content_equal);
-        other.record_content_equal("a.txt");
+        other.record_content_equal(Path::new("a.txt"));
         assert!(other.diff_of(&file("a.txt", 10, 100)).content_equal);
         // 記録しても相手とサイズが違うなら立たない。
         assert!(!other.diff_of(&file("a.txt", 20, 100)).content_equal);
@@ -741,24 +752,25 @@ mod tests {
         assert!(!found.is_dir);
     }
 
+    /// 内容一致の記録は行（実パス）に付き、同名の別の行へは乗り移らない。
+    ///
+    /// 検索結果のペインでは別フォルダーの同名ファイルが並ぶ。名前で記録すると、片方が
+    /// 一致しただけで中身の違うもう片方まで「一致」になり、重複の削除で消される。
     #[test]
-    fn record_uses_name_equivalence() {
-        // 大小非区別の索引: 大文字表記で記録すれば小文字表記の item でも一致する。
-        let mut ignore_case = index(&[file("A.TXT", 10, 100)]);
-        ignore_case.record_content_equal("A.TXT");
-        assert!(ignore_case.diff_of(&file("a.txt", 10, 100)).content_equal);
+    fn content_equal_is_recorded_per_row_not_per_name() {
+        let mut other = index(&[file("readme.txt", 10, 100)]);
+        let mut x = file("readme.txt", 10, 100);
+        x.path = PathBuf::from(r"C:\found\x\readme.txt");
+        let mut y = file("readme.txt", 10, 100);
+        y.path = PathBuf::from(r"C:\found\y\readme.txt");
 
-        // 大小区別の索引では大小違いは別名として扱われ、立たない。
-        let mut exact = index_with(
-            NameEquivalence::Exact,
-            &[file("README", 10, 100), file("readme", 10, 100)],
-        );
-        exact.record_content_equal("README");
+        other.record_content_equal(&x.path);
+
+        assert!(other.diff_of(&x).content_equal);
         assert!(
-            !exact.diff_of(&file("readme", 10, 100)).content_equal,
-            "Exact では README への記録が readme へ及んではならない"
+            !other.diff_of(&y).content_equal,
+            "同名の別の行へ判定が乗り移ってはならない"
         );
-        assert!(exact.diff_of(&file("README", 10, 100)).content_equal);
     }
 
     #[test]
