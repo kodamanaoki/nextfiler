@@ -546,6 +546,14 @@ mod tests {
 
     /// 2 ペインのロック・アクティブ・アクティブペインを落とさず取り出す。
     #[test]
+    fn capture_keeps_the_active_position_among_duplicate_paths() {
+        // 同じ場所を 2 枚開いて 2 枚目（ロック中）を選んで保存 → 開き直すと 2 枚目が選ばれる。
+        let left = saved(&["C:\\work", "C:\\work"], &[1]);
+        let got = capture_from("A", &left, 1, None, 0).unwrap();
+        assert_eq!(got.set.panes[0].active, 1);
+    }
+
+    #[test]
     fn capture_keeps_tabs_locks_active_and_dual() {
         let left = saved(&["C:\\a", "C:\\b", "C:\\c"], &[1]);
         let right = saved(&["D:\\x", "D:\\y"], &[]);
