@@ -496,7 +496,7 @@ hover の面・警告色への寄せは出しません——押しても閉じ�
 | `AppMessage::TabDroppedOnPane` | `{ from_pane, tab_index, to_pane, target }` | タブが反対ペインの帯の上で離された（#1417。`target` は + なら複製、スロットならそこへの移動） |
 | `AppMessage::NewTab` | `{ pane_index }` | + ボタンが押された（#679） |
 | `AppMessage::TabDragHoverSwitch` | `{ pane_index, tab_index }` | ファイルドラッグがタブの上に 700ms 留まった（#1498） |
-| `AppMessage::TabMenuCommand` | `{ pane_index, tab_index, action }` | 右クリックメニューで複製 / 範囲クローズが選ばれた（#1734） |
+| `AppMessage::TabMenuCommand` | `{ pane_index, tab_index, action }` | 右クリックメニューで複製 / 範囲クローズ / ロック / 反対ペインへの移動・複製（#1417）が選ばれた（#1734） |
 | `AppMessage::ReopenClosedTab` | `{ pane_index }` | 右クリックメニューで「閉じたタブを開き直す」が選ばれた（#1343） |
 
 - `pane_index`: ペインのインデックス（0 = 左/単独, 1 = 右）

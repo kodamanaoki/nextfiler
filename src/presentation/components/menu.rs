@@ -442,13 +442,17 @@ define_menu_ids! {
     /// [`IDM_TAB_NEW`] との違いは**設定「新規タブで開く場所」（#1261）を見ない**こと。
     /// あちらはホーム設定なら `home://` を開くため、複製にならない。
     IDM_TAB_DUPLICATE;
-    /// アクティブタブをもう一方のペインへ移動する（#1417）。単一ペイン・元ペインが 1 枚だけ
-    /// のときは実行不可（[`tab_ops::transfer_availability`]）。
+    /// アクティブタブをもう一方のペインへ移動する（#1417）。コマンド自体は単一ペインで
+    /// 淡色（`is_dual_pane`）。元ペインが 1 枚だけのときはここでは絞らず、実行側が
+    /// `toast-tab-move-last` で説明する。右クリックメニュー（`TAB_MENU_ITEMS`）側の淡色化は
+    /// 両方の条件を持つ [`tab_ops::transfer_availability`] を使う。
     ///
     /// [`tab_ops::transfer_availability`]:
     ///     crate::presentation::keyboard::tab_ops::transfer_availability
     IDM_TAB_MOVE_TO_OTHER_PANE;
-    /// アクティブタブをもう一方のペインへ複製する（#1417）。単一ペインでは実行不可。
+    /// アクティブタブをもう一方のペインへ複製する（#1417）。コマンド自体は単一ペインで
+    /// 淡色（`is_dual_pane`）。右クリックメニュー側の淡色化は
+    /// [`tab_ops::transfer_availability`] を使う（複製に元ペインの枚数条件は無い）。
     IDM_TAB_COPY_TO_OTHER_PANE;
     /// アクティブタブ以外をすべて閉じる（#1428）。
     IDM_TAB_CLOSE_OTHERS;

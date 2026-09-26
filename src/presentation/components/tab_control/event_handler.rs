@@ -635,12 +635,19 @@ pub(crate) fn abandon_cross_drag(state: &mut TabState) {
 
 /// 反対ペインから掴まれたタブが `pt`（この帯のクライアント座標）の上にあるときの落とし先
 /// （#1417）。+ ボタンの上なら複製、それ以外の帯の上なら移動先のスロット。
+///
+/// **シェブロン（横スクロールの左右ボタン、#1257）の上は `None`。** シェブロンはタブが
+/// 収まらない帯の `viewport_left..viewport_right` の外に立つので、ここで弾かないと
+/// 見えていないタブの手前・奥へ挿す位置が計算されてしまう。
 pub(crate) fn cross_drop_target(state: &TabState, pt: POINT) -> Option<TabDropTarget> {
     if pt.x < 0 || pt.x >= state.client_width {
         return None;
     }
     if hits_new_tab_button(state, pt) {
         return Some(TabDropTarget::NewTab);
+    }
+    if pt.x < state.geometry.viewport_left || pt.x >= state.geometry.viewport_right {
+        return None;
     }
     Some(TabDropTarget::Slot(drag::cross_drop_slot(
         &state.layouts,

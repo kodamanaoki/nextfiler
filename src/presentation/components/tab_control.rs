@@ -2093,6 +2093,15 @@ mod tests {
         assert_eq!(event_handler::cross_drop_target(&tc.state, outside), None);
     }
 
+    /// シェブロン（横スクロールの左右ボタン、#1257）の上は落とせない——見えていないタブの
+    /// 位置へ挿すことになるため。
+    #[test]
+    fn cross_drop_target_rejects_the_scroll_chevrons() {
+        let tc = overflowing_bar();
+        let chevron = scroll_button_center(&tc, scroll::ScrollDir::Left);
+        assert_eq!(event_handler::cross_drop_target(&tc.state, chevron), None);
+    }
+
     /// 符号化は `LRESULT(0)`（処理しなかった）を有効な答えに使わない。
     #[test]
     fn cross_drop_encoding_round_trips() {

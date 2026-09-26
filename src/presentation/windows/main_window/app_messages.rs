@@ -581,16 +581,12 @@ pub unsafe fn handle(
                 target,
             } => {
                 if !state_ptr.is_null() {
-                    use crate::presentation::components::tab_control::TabDropTarget;
-                    use crate::presentation::keyboard::tab_ops::{self, TransferMode};
-                    // 行き先は `transfer_tab` が「もう一方のペイン」に決め打つので、帯が
-                    // 答えたペインが食い違うなら（同じペイン・3 枚目の帯）何もしない。
-                    if to_pane != from_pane && to_pane < 2 && from_pane < 2 {
-                        let (mode, insert_at) = match target {
-                            TabDropTarget::Slot(slot) => (TransferMode::Move, Some(slot)),
-                            // + は「新しいタブ」なので、挿す位置は新規タブと同じ設定に従う。
-                            TabDropTarget::NewTab => (TransferMode::Copy, None),
-                        };
+                    use crate::presentation::keyboard::tab_ops;
+                    // 対応づけ（行き先の検証・落とし先→`TransferMode`/挿入位置）は純関数
+                    // `drop_transfer` に切り出してある（掲載側と答えを揃えるため）。
+                    if let Some((mode, insert_at)) =
+                        tab_ops::drop_transfer(from_pane, to_pane, target)
+                    {
                         unsafe {
                             tab_ops::transfer_tab(
                                 &mut *state_ptr,

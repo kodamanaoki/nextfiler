@@ -176,6 +176,8 @@ pub struct TabAttributes {
     /// dir watcher の自動クローズ）を拒否し、タブバーは × の位置に錠の絵を描く。利用者が
     /// その場で起こした移動は新規タブへ逃がす（`NavigationController::navigate_to_path` /
     /// `dispatch_prepared`）。書き込み口は `tab_ops::set_tab_locked`（起動時の復元を除く）。
+    /// `tab_ops::transfer_tab`（#1417。ペイン間の移動）も書き込む——移動は属性の器ごと
+    /// 運ぶが、複製は運ばない。
     pub locked: bool,
 }
 

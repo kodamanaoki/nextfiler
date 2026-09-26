@@ -2462,6 +2462,11 @@ pub const COMMANDS: &[Command] = &[
     // （1 枚しかない・端にいる）は実行側が no-op になる。タブ枚数を `CommandContext` へ
     // 足して厳密に絞ることもできるが、`Default` の `0` が候補を丸ごと消す罠（`tree_visible`
     // のコメント参照）を作るうえ、レジストリの「迷ったら有効にする」方針にも反する。
+    //
+    // ただし移動／複製（#1417）の 2 つだけは `is_dual_pane` を使う——単一ペインでは
+    // どちらも実行不可なのが自明なため。元ペインの枚数（「移動は 1 枚だけの元ペインを拒否」）
+    // は `CommandContext` に持たせない——`Default` の `0` が候補を丸ごと消す罠は同じくここにも
+    // 当てはまるため。この条件は `enabled` では絞らず、実行側の `toast-tab-move-last` で説明する。
     Command {
         id: menu::IDM_TAB_DUPLICATE,
         name: "duplicate-tab",
@@ -2487,7 +2492,7 @@ pub const COMMANDS: &[Command] = &[
         in_palette: true,
         scope: Scope::Any,
         category: Category::Tab,
-        enabled: always,
+        enabled: is_dual_pane,
         checked: None,
     },
     Command {
@@ -2501,7 +2506,7 @@ pub const COMMANDS: &[Command] = &[
         in_palette: true,
         scope: Scope::Any,
         category: Category::Tab,
-        enabled: always,
+        enabled: is_dual_pane,
         checked: None,
     },
     Command {
