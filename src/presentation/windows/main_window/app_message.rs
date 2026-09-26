@@ -495,6 +495,10 @@ pub enum TabMenuAction {
     ///
     /// [`tab_ops::toggle_tab_lock`]: crate::presentation::keyboard::tab_ops::toggle_tab_lock
     ToggleLock,
+    /// そのタブをもう一方のペインへ移動／複製する（[`tab_ops::transfer_tab`]、#1417）。
+    ///
+    /// [`tab_ops::transfer_tab`]: crate::presentation::keyboard::tab_ops::transfer_tab
+    Transfer(crate::presentation::keyboard::tab_ops::TransferMode),
 }
 
 /// [`AppMessage::ShowPopupMenu`] で開けるポップアップ（#1725）。

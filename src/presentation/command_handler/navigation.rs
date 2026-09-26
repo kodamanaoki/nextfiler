@@ -140,6 +140,24 @@ dispatch_commands! {
     menu::IDM_TAB_DUPLICATE => {
         unsafe { crate::presentation::keyboard::tab_ops::duplicate_active_tab(state, window) };
     }
+    menu::IDM_TAB_MOVE_TO_OTHER_PANE => {
+        unsafe {
+            crate::presentation::keyboard::tab_ops::transfer_active_tab(
+                state,
+                window,
+                crate::presentation::keyboard::tab_ops::TransferMode::Move,
+            )
+        };
+    }
+    menu::IDM_TAB_COPY_TO_OTHER_PANE => {
+        unsafe {
+            crate::presentation::keyboard::tab_ops::transfer_active_tab(
+                state,
+                window,
+                crate::presentation::keyboard::tab_ops::TransferMode::Copy,
+            )
+        };
+    }
     menu::IDM_TAB_CLOSE_OTHERS => {
         unsafe {
             crate::presentation::keyboard::tab_ops::close_tabs_around_active(

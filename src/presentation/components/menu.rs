@@ -442,6 +442,14 @@ define_menu_ids! {
     /// [`IDM_TAB_NEW`] との違いは**設定「新規タブで開く場所」（#1261）を見ない**こと。
     /// あちらはホーム設定なら `home://` を開くため、複製にならない。
     IDM_TAB_DUPLICATE;
+    /// アクティブタブをもう一方のペインへ移動する（#1417）。単一ペイン・元ペインが 1 枚だけ
+    /// のときは実行不可（[`tab_ops::transfer_availability`]）。
+    ///
+    /// [`tab_ops::transfer_availability`]:
+    ///     crate::presentation::keyboard::tab_ops::transfer_availability
+    IDM_TAB_MOVE_TO_OTHER_PANE;
+    /// アクティブタブをもう一方のペインへ複製する（#1417）。単一ペインでは実行不可。
+    IDM_TAB_COPY_TO_OTHER_PANE;
     /// アクティブタブ以外をすべて閉じる（#1428）。
     IDM_TAB_CLOSE_OTHERS;
     /// アクティブタブより左のタブをすべて閉じる（#1428）。

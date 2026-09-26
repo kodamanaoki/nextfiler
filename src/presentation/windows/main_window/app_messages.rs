@@ -514,6 +514,9 @@ pub unsafe fn handle(
                         TabMenuAction::ToggleLock => {
                             tab_ops::toggle_tab_lock(state, pane_index, tab_index);
                         }
+                        TabMenuAction::Transfer(mode) => unsafe {
+                            tab_ops::transfer_tab(state, hwnd, pane_index, tab_index, mode, None);
+                        },
                     }
                 }
             }

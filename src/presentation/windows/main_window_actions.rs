@@ -300,6 +300,10 @@ enum TabMenuEffect {
     /// 保存したタブセットを選んで開く（**置き換え**、#1396）。「保存」と同じく押したタブに
     /// 依らない。
     OpenTabSet,
+    /// 押したタブをもう一方のペインへ移動／複製する（[`tab_ops::transfer_tab`]、#1417）。
+    ///
+    /// [`tab_ops::transfer_tab`]: crate::presentation::keyboard::tab_ops::transfer_tab
+    Transfer(crate::presentation::keyboard::tab_ops::TransferMode),
 }
 
 impl TabMenuEffect {
@@ -331,13 +335,19 @@ impl TabMenuEffect {
     ///
     /// `locked` は表示 index ごとのロック状態（[`close_range_targets`] と同じ形）。
     ///
+    /// **`Transfer`（#1417）の淡色化は [`tab_ops::transfer_availability`] へ委ねる**——
+    /// 単一ペイン・元ペインが 1 枚だけの移動を弾く条件は掲載側と実行側で 1 つの関数から
+    /// 引かないと、淡色でないのに押しても何も起きない（またはその逆）が静かに生まれる。
+    ///
     /// [`close_range_targets`]: crate::presentation::keyboard::tab_ops::close_range_targets
+    /// [`tab_ops::transfer_availability`]: crate::presentation::keyboard::tab_ops::transfer_availability
     fn is_enabled(
         self,
         tab_count: usize,
         tab_index: Option<usize>,
         closed_tabs: usize,
         locked: &[bool],
+        pane_count: usize,
     ) -> bool {
         match (self, tab_index) {
             (TabMenuEffect::Close, Some(index)) => !locked.get(index).copied().unwrap_or(false),
@@ -349,6 +359,12 @@ impl TabMenuEffect {
             }
             (TabMenuEffect::CloseRange(_), None) => false,
             (TabMenuEffect::ReopenClosed, _) => closed_tabs > 0,
+            (TabMenuEffect::Transfer(mode), Some(_)) => {
+                crate::presentation::keyboard::tab_ops::transfer_availability(
+                    pane_count, tab_count, mode,
+                )
+            }
+            (TabMenuEffect::Transfer(_), None) => false,
             _ => true,
         }
     }
@@ -408,6 +424,11 @@ impl TabMenuEffect {
             TabMenuEffect::OpenTabSet => Some(AppMessage::ShowPopupMenu(PopupMenuKind::TabSet(
                 TabSetPurpose::Open,
             ))),
+            TabMenuEffect::Transfer(mode) => Some(AppMessage::TabMenuCommand {
+                pane_index,
+                tab_index: tab_index?,
+                action: TabMenuAction::Transfer(mode),
+            }),
         }
     }
 }
@@ -439,6 +460,17 @@ pub(crate) const TAB_MENU_ITEMS: &[TabMenuItem] = &[
     TabMenuItem {
         command: menu::IDM_TAB_DUPLICATE,
         effect: TabMenuEffect::Duplicate,
+        separator_before: false,
+    },
+    // ペイン間移動／複製（#1417）。単一ペイン・最後の 1 枚の移動は淡色（`transfer_availability`）。
+    TabMenuItem {
+        command: menu::IDM_TAB_MOVE_TO_OTHER_PANE,
+        effect: TabMenuEffect::Transfer(crate::presentation::keyboard::tab_ops::TransferMode::Move),
+        separator_before: false,
+    },
+    TabMenuItem {
+        command: menu::IDM_TAB_COPY_TO_OTHER_PANE,
+        effect: TabMenuEffect::Transfer(crate::presentation::keyboard::tab_ops::TransferMode::Copy),
         separator_before: false,
     },
     TabMenuItem {
@@ -504,11 +536,15 @@ pub(crate) const TAB_MENU_ITEMS: &[TabMenuItem] = &[
 ///
 /// `locked` は表示 index ごとのロック状態（#1395）。「閉じる」「他/左/右を閉じる」の淡色化と、
 /// 「タブをロック」のチェック状態に使う。
+///
+/// `pane_count` はウィンドウ全体のペイン数（#1417）。ペイン間移動／複製の淡色化
+/// （[`TabMenuEffect::Transfer`]）にだけ使う。
 fn tab_menu_layout(
     tab_count: usize,
     tab_index: Option<usize>,
     closed_tabs: usize,
     locked: &[bool],
+    pane_count: usize,
 ) -> Vec<(&'static TabMenuItem, bool, bool, Option<bool>)> {
     let mut placed = false;
     TAB_MENU_ITEMS
@@ -521,7 +557,7 @@ fn tab_menu_layout(
                 item,
                 separator,
                 item.effect
-                    .is_enabled(tab_count, tab_index, closed_tabs, locked),
+                    .is_enabled(tab_count, tab_index, closed_tabs, locked, pane_count),
                 item.effect.is_checked(tab_index, locked),
             )
         })
@@ -1602,13 +1638,14 @@ impl MainWindowActions {
                         .and_then(|index| pane.tabs.get(index))
                         .map(|tab| tab.view_id);
                     let locked: Vec<bool> = pane.tabs.iter().map(|tab| tab.attrs.locked).collect();
+                    let pane_count = state.ui.pane_manager.panes.len();
                     let screen_pt = origin.popup_point();
 
                     let mut builder = MenuBuilder::new_popup()
                         .ok()?
                         .with_style(MenuPopupStyle::from_theme(&state.ui.theme_state.theme));
                     for (item, separator, enabled, checked) in
-                        tab_menu_layout(tab_count, tab_index, closed_tabs, &locked)
+                        tab_menu_layout(tab_count, tab_index, closed_tabs, &locked, pane_count)
                     {
                         if separator {
                             builder = builder.add_separator();
@@ -2196,7 +2233,7 @@ mod tests {
         // 閉じたタブの記録を 1 件持たせる——「開き直す」は記録が無いと淡色になるので、
         // 「余白の項目は押せる」を測るには対象が在る状態で見る（空のときは下の
         // `reopen_is_grayed_out_without_closed_tabs` が測る）。
-        let layout = tab_menu_layout(3, None, 1, &[false; 3]);
+        let layout = tab_menu_layout(3, None, 1, &[false; 3], 2);
         assert!(!layout.is_empty(), "余白でもメニューは出す");
         for (item, _, enabled, _) in &layout {
             assert!(
@@ -2220,7 +2257,7 @@ mod tests {
         // 対象の決まらない「他を閉じる」が押せる状態にはならない。
         assert!(
             !TabMenuEffect::CloseRange(crate::presentation::keyboard::tab_ops::CloseRange::Others)
-                .is_enabled(3, None, 1, &[false; 3])
+                .is_enabled(3, None, 1, &[false; 3], 2)
         );
     }
 
@@ -2232,7 +2269,7 @@ mod tests {
         use crate::presentation::windows::main_window::app_message::AppMessage;
 
         let reopen_enabled = |tab_index: Option<usize>, closed_tabs: usize| {
-            tab_menu_layout(3, tab_index, closed_tabs, &[false; 3])
+            tab_menu_layout(3, tab_index, closed_tabs, &[false; 3], 2)
                 .into_iter()
                 .find(|(item, _, _, _)| item.command == menu::IDM_TAB_REOPEN_CLOSED)
                 .map(|(_, _, enabled, _)| enabled)
@@ -2266,17 +2303,33 @@ mod tests {
         for tab_count in 1..=4 {
             let locked = vec![false; tab_count];
             for tab_index in 0..tab_count {
-                for (item, _, enabled, _) in tab_menu_layout(tab_count, Some(tab_index), 1, &locked)
+                for (item, _, enabled, _) in tab_menu_layout(tab_count, Some(tab_index), 1, &locked, 2)
                 {
-                    let TabMenuEffect::CloseRange(range) = item.effect else {
-                        assert!(enabled, "範囲を閉じる項目以外は（記録があれば）常に押せる");
-                        continue;
-                    };
-                    assert_eq!(
-                        enabled,
-                        !close_range_targets(range, tab_count, tab_index, &locked).is_empty(),
-                        "{range:?} / {tab_count} 枚 / 押したのは {tab_index} 番目"
-                    );
+                    match item.effect {
+                        TabMenuEffect::CloseRange(range) => {
+                            assert_eq!(
+                                enabled,
+                                !close_range_targets(range, tab_count, tab_index, &locked)
+                                    .is_empty(),
+                                "{range:?} / {tab_count} 枚 / 押したのは {tab_index} 番目"
+                            );
+                        }
+                        // ペイン間移動／複製（#1417）の淡色化は別関数（`transfer_availability`）
+                        // が持つので、ここは別に確かめる（`tab_menu_grays_move_for_the_last_tab`
+                        // ほか）。この汎用テストは「常に押せる」前提を崩さないよう別扱いにする。
+                        TabMenuEffect::Transfer(mode) => {
+                            assert_eq!(
+                                enabled,
+                                crate::presentation::keyboard::tab_ops::transfer_availability(
+                                    2, tab_count, mode,
+                                ),
+                                "{mode:?} / {tab_count} 枚 / 押したのは {tab_index} 番目"
+                            );
+                        }
+                        _ => {
+                            assert!(enabled, "範囲を閉じる項目以外は（記録があれば）常に押せる");
+                        }
+                    }
                 }
             }
         }
@@ -2287,7 +2340,7 @@ mod tests {
     #[test]
     fn tab_menu_close_disabled_for_locked() {
         let locked = vec![false, true, false];
-        let layout = tab_menu_layout(3, Some(1), 0, &locked);
+        let layout = tab_menu_layout(3, Some(1), 0, &locked, 2);
         let (_, _, close_enabled, _) = layout
             .iter()
             .find(|(item, _, _, _)| item.effect == TabMenuEffect::Close)
@@ -2295,12 +2348,110 @@ mod tests {
         assert!(!close_enabled, "ロック中のタブでは淡色");
 
         // 対照: ロックされていないタブでは押せる。
-        let layout = tab_menu_layout(3, Some(0), 0, &locked);
+        let layout = tab_menu_layout(3, Some(0), 0, &locked, 2);
         let (_, _, close_enabled, _) = layout
             .iter()
             .find(|(item, _, _, _)| item.effect == TabMenuEffect::Close)
             .expect("「閉じる」が並んでいない");
         assert!(close_enabled, "ロックされていないタブでは押せる");
+    }
+
+    /// ペイン間移動／複製（#1417）は**単一ペインでは両方とも淡色**（`transfer_availability`）。
+    #[test]
+    fn tab_menu_grays_transfer_in_single_pane() {
+        let locked = vec![false, false, false];
+        let layout = tab_menu_layout(3, Some(1), 0, &locked, 1);
+        let move_enabled = layout
+            .iter()
+            .find(|(item, _, _, _)| {
+                item.effect
+                    == TabMenuEffect::Transfer(
+                        crate::presentation::keyboard::tab_ops::TransferMode::Move,
+                    )
+            })
+            .map(|(_, _, enabled, _)| *enabled)
+            .expect("「移動」が並んでいない");
+        let copy_enabled = layout
+            .iter()
+            .find(|(item, _, _, _)| {
+                item.effect
+                    == TabMenuEffect::Transfer(
+                        crate::presentation::keyboard::tab_ops::TransferMode::Copy,
+                    )
+            })
+            .map(|(_, _, enabled, _)| *enabled)
+            .expect("「複製」が並んでいない");
+        assert!(!move_enabled, "単一ペインでは移動は淡色");
+        assert!(!copy_enabled, "単一ペインでは複製も淡色");
+    }
+
+    /// ペインが 2 つあっても、元ペインが 1 枚だけなら**移動だけ**淡色（最後の 1 枚は移動できない）。
+    /// 複製は 1 枚でも実行できる。
+    #[test]
+    fn tab_menu_grays_move_for_the_last_tab() {
+        let locked = vec![false];
+        let layout = tab_menu_layout(1, Some(0), 0, &locked, 2);
+        let move_enabled = layout
+            .iter()
+            .find(|(item, _, _, _)| {
+                item.effect
+                    == TabMenuEffect::Transfer(
+                        crate::presentation::keyboard::tab_ops::TransferMode::Move,
+                    )
+            })
+            .map(|(_, _, enabled, _)| *enabled)
+            .expect("「移動」が並んでいない");
+        let copy_enabled = layout
+            .iter()
+            .find(|(item, _, _, _)| {
+                item.effect
+                    == TabMenuEffect::Transfer(
+                        crate::presentation::keyboard::tab_ops::TransferMode::Copy,
+                    )
+            })
+            .map(|(_, _, enabled, _)| *enabled)
+            .expect("「複製」が並んでいない");
+        assert!(!move_enabled, "元ペインが 1 枚だけなら移動は淡色");
+        assert!(copy_enabled, "複製は 1 枚でも押せる");
+    }
+
+    /// ペイン間移動／複製の 2 項目は「タブを複製」の直後に並ぶ（並び順の固定）。
+    #[test]
+    fn tab_menu_transfer_items_follow_duplicate() {
+        use crate::presentation::keyboard::tab_ops::TransferMode;
+
+        let positions: Vec<TabMenuEffect> = TAB_MENU_ITEMS.iter().map(|item| item.effect).collect();
+        let duplicate_pos = positions
+            .iter()
+            .position(|effect| *effect == TabMenuEffect::Duplicate)
+            .expect("「複製」が無い");
+        assert_eq!(
+            positions[duplicate_pos + 1],
+            TabMenuEffect::Transfer(TransferMode::Move),
+            "複製の直後は移動"
+        );
+        assert_eq!(
+            positions[duplicate_pos + 2],
+            TabMenuEffect::Transfer(TransferMode::Copy),
+            "移動の直後は複製"
+        );
+    }
+
+    /// メニュー id `IDM_TAB_MOVE_TO_OTHER_PANE` は `TabMenuAction::Transfer(Move)` へ落ちる
+    /// （#1417）。
+    #[test]
+    fn tab_menu_move_to_other_pane_message() {
+        use crate::presentation::keyboard::tab_ops::TransferMode;
+        use crate::presentation::windows::main_window::app_message::{AppMessage, TabMenuAction};
+
+        assert!(matches!(
+            tab_menu_message(menu::IDM_TAB_MOVE_TO_OTHER_PANE, 1, Some(2)),
+            Some(AppMessage::TabMenuCommand {
+                pane_index: 1,
+                tab_index: 2,
+                action: TabMenuAction::Transfer(TransferMode::Move)
+            })
+        ));
     }
 
     /// **落とし先は押したタブを運ぶ**（#1734）。`WM_COMMAND` へ流すと id しか運べず、受信側は
@@ -2434,14 +2585,14 @@ mod tests {
     fn tab_menu_lock_item_checked_state() {
         let locked = vec![false, true, false];
 
-        let layout = tab_menu_layout(3, Some(1), 0, &locked);
+        let layout = tab_menu_layout(3, Some(1), 0, &locked, 2);
         let (_, _, _, checked) = layout
             .iter()
             .find(|(item, _, _, _)| item.effect == TabMenuEffect::ToggleLock)
             .expect("「タブをロック」が並んでいない");
         assert_eq!(*checked, Some(true), "ロック中のタブではチェック済み");
 
-        let layout = tab_menu_layout(3, Some(0), 0, &locked);
+        let layout = tab_menu_layout(3, Some(0), 0, &locked, 2);
         let (_, _, _, checked) = layout
             .iter()
             .find(|(item, _, _, _)| item.effect == TabMenuEffect::ToggleLock)
@@ -2452,7 +2603,7 @@ mod tests {
             "ロックされていないタブではチェック無し"
         );
 
-        let blank_layout = tab_menu_layout(3, None, 0, &locked);
+        let blank_layout = tab_menu_layout(3, None, 0, &locked, 2);
         assert!(
             !blank_layout
                 .iter()
