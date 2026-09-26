@@ -199,6 +199,15 @@ type TransferDestDialogCall = (String, String, Option<UnattendedPolicy>, Option<
 /// リンク作成の宛先入力ダイアログ（#1342）の戻り値 ＝ (入力された宛先, 選ばれた種類)。
 type CreateLinkDialogResult = (String, crate::domain::link::LinkMode);
 
+/// フォルダー比較ダイアログが開いている間に走らせる処理（#2283）。
+type CompareDuringModal = Arc<
+    Mutex<
+        Option<
+            Box<dyn FnOnce(&mut crate::presentation::windows::window_state::WindowState) + Send>,
+        >,
+    >,
+>;
+
 pub struct MockDialogService {
     pub error_calls: Arc<Mutex<Vec<(String, String)>>>,
     pub confirm_results: Arc<Mutex<VecDeque<bool>>>,
@@ -253,6 +262,11 @@ pub struct MockDialogService {
         Arc<Mutex<VecDeque<Option<crate::application::folder_compare::CompareCriteria>>>>,
     /// 直近のフォルダー比較ダイアログに渡された逆ペインのパス（比較相手の検証用）。
     pub compare_other_path: Arc<Mutex<Option<String>>>,
+    /// フォルダー比較ダイアログが「開いている間」に 1 度だけ走らせる処理（#2283）。
+    ///
+    /// モーダル中に非同期のペイン遷移が完了する状況を再現する。`with_modal_pump` が載せた
+    /// `WindowState` を受け取る（製品側はモーダル中に `WindowState` を借りていない, #1942）。
+    pub compare_during_modal: CompareDuringModal,
     /// 同期プレビュー（#940）の戻り値。`None` を積むとキャンセル相当。
     pub sync_preview_results:
         Arc<Mutex<VecDeque<Option<crate::application::folder_sync::SyncPlan>>>>,
@@ -373,6 +387,7 @@ impl MockDialogService {
             batch_rename_presets_out: Arc::new(Mutex::new(None)),
             compare_results: Arc::new(Mutex::new(VecDeque::new())),
             compare_other_path: Arc::new(Mutex::new(None)),
+            compare_during_modal: Arc::new(Mutex::new(None)),
             sync_preview_results: Arc::new(Mutex::new(VecDeque::new())),
             sync_preview_scan: Arc::new(Mutex::new(None)),
             sync_preview_paths: Arc::new(Mutex::new(None)),
@@ -524,6 +539,14 @@ impl MockDialogService {
         result: Option<crate::application::folder_compare::CompareCriteria>,
     ) {
         self.compare_results.lock().unwrap().push_back(result);
+    }
+
+    /// 比較ダイアログが開いている間に走らせる処理を積む（#2283）。
+    pub fn run_during_compare_dialog(
+        &self,
+        f: impl FnOnce(&mut crate::presentation::windows::window_state::WindowState) + Send + 'static,
+    ) {
+        *self.compare_during_modal.lock().unwrap() = Some(Box::new(f));
     }
 
     pub fn push_sync_preview_result(
@@ -956,6 +979,13 @@ impl DialogService for MockDialogService {
         _h_font: windows::Win32::Graphics::Gdi::HFONT,
     ) -> Option<crate::application::folder_compare::CompareCriteria> {
         *self.compare_other_path.lock().unwrap() = Some(other_path.to_string());
+        let during = self.compare_during_modal.lock().unwrap().take();
+        if let Some(during) = during {
+            let ptr = crate::tests::modal_pump::installed_state()
+                .expect("モーダル中の処理は `with_modal_pump` の中で使う");
+            // SAFETY: 製品側はモーダル中に `WindowState` を借りていない（#1942 の 3 区間）。
+            during(unsafe { &mut *ptr });
+        }
         self.compare_results.lock().unwrap().pop_front().flatten()
     }
 

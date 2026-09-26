@@ -100,6 +100,8 @@ struct CompareRequest {
     other_fs: Arc<dyn FileSystem>,
     /// 索引を畳んだ時点の逆ペインの一覧。内容比較の完了時に、まだ同じものが出ているかを見る。
     other_listing: ShownListing,
+    /// ダイアログを開く時点の自ペインの一覧。閉じた後にまだ同じものが出ているかを見る（#2283）。
+    own_listing: ShownListing,
 }
 
 impl FolderCompareController {
@@ -146,6 +148,28 @@ impl FolderCompareController {
         let active_index = state.ui.pane_manager.active_pane_index();
         let other_index = if active_index == 0 { 1 } else { 0 };
 
+        // 実体を持たない合成ビュー（検索結果 `search://` / タグ集約 `tag://`、
+        // `VirtualPath::is_synthetic_view()`）はどちら側でも比較しない（#2283）。
+        //
+        // 比較は逆ペインの相手を**名前**で引く。自ペインが合成ビューだと、別フォルダーの同名
+        // ファイル（`x\readme.txt` と `y\readme.txt`）がすべて逆ペインの同じ 1 件と突き合わされる。
+        // 逆ペインが合成ビューだと、同名が索引で後勝ちに 1 件へ畳まれる。フォルダーの同期
+        // （#2256）と同じ述語で断り、両者の対象を揃える。
+        if state.ui.pane_manager.panes[active_index]
+            .get_current_path()
+            .is_synthetic_view()
+            || state.ui.pane_manager.panes[other_index]
+                .get_current_path()
+                .is_synthetic_view()
+        {
+            if let Some(toast) = &mut state.ui.toast_manager {
+                toast.show(ToastOptions::warning(crate::fl!(
+                    "toast-compare-synthetic-view"
+                )));
+            }
+            return None;
+        }
+
         // 逆ペインの一覧を索引へ畳む。走査はモデル上の参照を渡すため、大きなフォルダーでも
         // `FileItem` の全件クローンは起きない。畳んだ [`FolderIndex`] は `WindowState` を
         // **借りていない**ので、そのままモーダルを跨いで持てる。
@@ -164,6 +188,7 @@ impl FolderCompareController {
         // ＝操作対象が画面から読み取れる状態を保つ）。
         other_view.for_each_unfiltered_item(&mut |item| index.add(item));
         let other_listing = ShownListing::capture(state, other_index)?;
+        let own_listing = ShownListing::capture(state, active_index)?;
 
         Some(CompareRequest {
             active_index,
@@ -174,6 +199,7 @@ impl FolderCompareController {
             dialog_service: state.services.dialog_service.clone(),
             other_fs: other_pane.get_current_fs(),
             other_listing,
+            own_listing,
         })
     }
 
@@ -204,6 +230,7 @@ impl FolderCompareController {
             dialog_service,
             other_fs,
             other_listing,
+            own_listing,
         } = request;
 
         // --- 2. モーダル中: `WindowState` の借用はゼロ ---
@@ -219,6 +246,18 @@ impl FolderCompareController {
         };
         // 選んだ条件は次回の初期値として覚える（同じ条件で別フォルダーを見ていく用途が主）。
         state.ui.ui_components.compare_criteria = Some(criteria);
+
+        // モーダル中に非同期のペイン遷移が完了していたら付けない（#2283）。開く前の判定
+        // （合成ビューでない・索引は逆ペインのもの）は開いた時点の一覧についてのもので、
+        // 自ペインが検索結果へ変わっていれば同名の別ファイルへ、逆ペインが変わっていれば
+        // 旧索引との比較でマークが付く。理由は内容比較の完了時（[`PendingCompareMark`]）と同じ。
+        if !(own_listing.is_still_shown(state) && other_listing.is_still_shown(state)) {
+            Self::toast(
+                state,
+                ToastOptions::warning(crate::fl!("toast-compare-view-changed")),
+            );
+            return;
+        }
 
         // 「内容が一致」は比べる組が 1 つでもあればジョブへ回し、マークは完了時にまとめて
         // 付ける（同期の条件だけ先に付けると、件数のトーストが 2 回に割れ、途中で中止したときに
@@ -265,9 +304,9 @@ impl FolderCompareController {
         let Some(pane) = state.ui.pane_manager.panes.get(active_index) else {
             return Err(index);
         };
-        // 自ペイン側の FS は**行を集めるのと同じ時点**で取る。ダイアログを開く前に取ると、
-        // モーダル中に終わった遷移（ローカル → クラウド・書庫の中）で行は新しい一覧から、
-        // FS は古いものから来て、全組が「読めない」に落ちる。
+        // 自ペイン側の FS は**行を集めるのと同じ時点**で取る。モーダル中に一覧が変わった場合は
+        // 呼び出し側が先に断っている（#2283）が、行と FS の出どころを同じ時点に揃えておけば、
+        // 片方だけ古い（行は新しい一覧・FS は旧フォルダー）組み合わせにはならない。
         let own_fs = pane.get_current_fs();
         let tab = pane.active_tab();
         let Some(view) = tab.list_view.as_ref() else {
