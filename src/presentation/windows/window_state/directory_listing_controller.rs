@@ -488,32 +488,31 @@ impl DirectoryListingController {
         crate::presentation::itemviews::item_list_view::IconSize::from_config_str(&size_str)
     }
 
-    /// このフォルダー `path` の保存済み「隠しファイル表示」を解決する（#835）。フォルダー個別 →
-    /// グローバル既定の順にフォールバックし、どちらにも無ければ（または `config_repository`
-    /// 未設定なら）ハードコード既定＝非表示 `false`。`request_navigation` が列挙前にこれを
-    /// `NavigationRequest.show_hidden` へ載せ、`StreamingSink` が隠し項目を除外する。
-    /// フォルダーツリー側（`TreeController`）も同じ per-folder 値で隠しディレクトリを除外するため
-    /// `pub(crate)`。
-    pub(crate) fn resolve_saved_show_hidden(state: &WindowState, path: &VirtualPath) -> bool {
-        let Some(repo) = state.services.config_repository.as_ref() else {
-            return false;
-        };
-        let config = repo.load();
-        config
-            .resolved_show_hidden(&path.to_canonical_url())
-            .unwrap_or(false)
-    }
-
-    /// 列挙フィルタ一式（#835 隠し属性 + #1457 常時非表示パターン）を解決する。リストペイン・
-    /// ツリー・パンくずフライアウト・プレビュー送りの全経路がここを通る（解決点は 1 本）。
+    /// 列挙フィルタ一式（#835 隠し属性 + #1457 常時非表示パターン）を `path` で解決する。
+    /// ツリー・パンくずフライアウト・プレビュー送り・監視由来の差分がここを通る。タブの一時上書きは
+    /// 見ない（一覧のペイン以外には無い）。
     pub(crate) fn resolve_visibility(state: &WindowState, path: &VirtualPath) -> VisibilityFilter {
         Self::visibility_source(state, None).resolve(path)
     }
 
-    /// 列挙フィルタを**まだ引かずに**材料だけ集める（#2265）。一覧のナビゲーション
-    /// （`request_navigation`）は確定パスが列挙の直前まで決まらないので、これを要求へ載せて
-    /// ワーカー側で引く。`show_hidden_override` はタブの一時上書き（キーの URL ごと）。
-    pub(crate) fn visibility_source(
+    /// ペイン `pane_index` のアクティブタブを一覧するときの材料（タブの一時上書きを含む）を
+    /// **まだ引かずに**集める（#2265）。一覧のナビゲーション（`request_navigation`）は確定パスが
+    /// 列挙の直前まで決まらないので、これを要求へ載せてワーカー側で引く。メニューのチェック表示
+    /// （`ViewSettingsController::current_show_hidden`）も同じ材料から引く。
+    pub(crate) fn tab_visibility_source(
+        state: &WindowState,
+        pane_index: usize,
+    ) -> VisibilitySource {
+        let show_hidden_override = state
+            .ui
+            .pane_manager
+            .panes
+            .get(pane_index)
+            .and_then(|p| p.active_tab().show_hidden_override.clone());
+        Self::visibility_source(state, show_hidden_override)
+    }
+
+    fn visibility_source(
         state: &WindowState,
         show_hidden_override: Option<(String, bool)>,
     ) -> VisibilitySource {
@@ -4382,6 +4381,34 @@ mod tests {
             "判定不能では表示中フォルダーから動かさない"
         );
         drop(held);
+    }
+
+    /// 一覧のナビゲーションが要求へ載せる材料（#2265）は、設定とアクティブタブの一時上書きの
+    /// **両方**を運ぶ。落ちる条件: 上書きを落とす（検索結果の「隠しファイルを表示」トグルが
+    /// 再列挙で効かなくなる）／設定を落とす（フォルダー別の設定が一覧に効かなくなる）。
+    #[test]
+    fn tab_visibility_source_carries_config_and_tab_override() {
+        let mut state = create_test_state();
+        let folder = VirtualPath::from_physical(PathBuf::from(r"C:\pics"));
+        let mut config = crate::domain::config::AppConfig::default();
+        config.set_folder_show_hidden(folder.to_canonical_url(), true);
+        state.services.config_repository = Some(Arc::new(FixedConfigStore(config)));
+
+        let search = VirtualPath::from_string("search://file:///C:/pics?q=report");
+        let pane = &mut state.ui.pane_manager.panes[0];
+        let idx = pane.add_tab(search.clone());
+        pane.set_active_tab_index(idx);
+        pane.active_tab_mut().show_hidden_override = Some((search.to_canonical_url(), true));
+
+        let source = DirectoryListingController::tab_visibility_source(&state, 0);
+        assert!(
+            source.resolve(&search).show_hidden,
+            "アクティブタブの一時上書きが材料に載っていない"
+        );
+        assert!(
+            source.resolve(&folder).show_hidden,
+            "フォルダー別の設定が材料に載っていない"
+        );
     }
 
     #[test]

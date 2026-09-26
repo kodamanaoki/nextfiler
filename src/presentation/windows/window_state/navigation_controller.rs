@@ -918,13 +918,7 @@ impl NavigationController {
         // 実表記へ直すまで分からず、`req.path` は入力どおりの表記のまま。`folder_views` は
         // 大文字小文字を区別するので、ここで引くと大小違いの入力でその 1 回の一覧だけ
         // フォルダー別の設定が外れる。補正は SMB で止まりうるので UI スレッドでは行えない。
-        let show_hidden_override = state
-            .ui
-            .pane_manager
-            .panes
-            .get(pane_index)
-            .and_then(|p| p.active_tab().show_hidden_override.clone());
-        req.visibility = DirectoryListingController::visibility_source(state, show_hidden_override);
+        req.visibility = DirectoryListingController::tab_visibility_source(state, pane_index);
         // 「別の場所へ移る列挙か」。`Replace`（＝手動更新・ファイル操作後の refresh・監視由来）は
         // 同一パスの再列挙なので false。以降の 3 つの分岐がこの区別を共有する。要求は下で move
         // されるため先に控える。
