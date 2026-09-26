@@ -144,8 +144,9 @@ pub struct Tab {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TabAttributes {
     /// タブロック（#1395）。立っていると閉じる操作（明示クローズ・範囲クローズ・
-    /// dir watcher の自動クローズ）を拒否し、タブバーは × の位置に錠の絵を描く。
-    /// 遷移の迂回・トグル UI（メニュー / コマンド）は後続マイルストーン。
+    /// dir watcher の自動クローズ）を拒否し、タブバーは × の位置に錠の絵を描く。利用者が
+    /// その場で起こした移動は新規タブへ逃がす（`NavigationController::navigate_to_path` /
+    /// `dispatch_prepared`）。書き込み口は `tab_ops::set_tab_locked`（起動時の復元を除く）。
     pub locked: bool,
 }
 

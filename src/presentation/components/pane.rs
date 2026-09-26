@@ -356,6 +356,10 @@ impl Pane {
             for (i, tab) in self.tabs.iter().enumerate() {
                 let icon = icon_helper::get_tab_icon(tab.navigator.get_current_path());
                 tc.insert_tab(i, &tab.get_name(), Some(icon));
+                // `insert_tab` は常に未ロックで挿す。帯を後から付ける起動時の経路
+                // （`main_window_initializer` / 2 ペイン化）では、復元済みのロック（#1395）を
+                // 渡せるのはここしか無い。
+                tc.set_tab_locked(i, tab.attrs.locked);
             }
             tc.set_current_sel(self.active_tab_index);
         }
@@ -383,9 +387,10 @@ impl Pane {
     /// （変化した 1 枚だけを渡す形は index を持ち回る必要があり、増減・並べ替えと食い違う余地が
     /// できる）。バー側は値が変わったときだけ再描画するので空振りは安い。
     ///
-    /// 呼ぶのは起動時の復元（属性を持つタブを作った直後）。新規タブは常に未ロックで作られ、
-    /// タブバー側の初期値も未ロックなので、通常の `add_tab`/`add_tab_at` はこれを呼ばなくても
-    /// 一致している。
+    /// 呼ぶのはロックの書き込み口（`tab_ops::set_tab_locked`）。起動時の復元は帯がまだ無い
+    /// うちにタブを作るので、ここではなく帯を付けたときの [`sync_tabs`](Self::sync_tabs) が
+    /// 属性ごと押し込む。新規タブは常に未ロックで作られ、タブバー側の初期値も未ロックなので、
+    /// 通常の `add_tab`/`add_tab_at` はこれを呼ばなくても一致している。
     pub fn sync_tab_locks(&mut self) {
         if let Some(tc) = self.tab_control.as_mut() {
             for (i, tab) in self.tabs.iter().enumerate() {
@@ -1179,6 +1184,23 @@ mod tests {
         assert_eq!(pane.get_current_path().address_bar_path(), "D:\\");
         assert_eq!(*bar.tabs.lock().unwrap(), vec!["E", "C", "D"]);
         assert_eq!(*bar.selected.lock().unwrap(), 2);
+    }
+
+    /// 起動時の復元（#1395）は帯を付ける前にタブへロックを載せる。帯を後から付けたときの
+    /// `sync_tabs` がそのロックを帯へ届けないと、錠が出ず × が押せそうに見えたまま、押すと
+    /// 「ロック中」で拒否される（`insert_tab` は常に未ロックで挿すため）。
+    #[test]
+    fn sync_tabs_pushes_restored_locks_to_the_bar() {
+        let mut pane = create_dummy_pane(); // 初期タブは C:\
+        pane.add_tab(VirtualPath::from_physical(PathBuf::from("D:\\")));
+        pane.tabs[1].attrs.locked = true;
+
+        let mock_tc = Box::new(MockTabControl::new());
+        let locked = mock_tc.locked.clone();
+        pane.tab_control = Some(mock_tc);
+        pane.sync_tabs();
+
+        assert_eq!(*locked.lock().unwrap(), vec![false, true]);
     }
 
     /// 並べ替えでロック印（#1395）が別のタブへ移らない。`Tab::attrs`（モデル側）と

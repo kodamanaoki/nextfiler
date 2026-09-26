@@ -339,7 +339,8 @@ fn new_tab_path(config: &AppConfig, current_path: VirtualPath) -> VirtualPath {
 /// `pane_index` の `tab_index` のタブのロック状態を書き換える（#1395）。
 ///
 /// **`Tab::attrs` の `locked` を書き換えるのはここだけにする**（起動時の復元
-/// （`startup_tabs`）とテストを除く）。タブバーの錠表示は同じ呼び出しの中で
+/// ——`startup_tabs` が読んだ属性を `initialization.rs` の `make_pane` がタブへ載せる——と
+/// テストを除く）。タブバーの錠表示は同じ呼び出しの中で
 /// [`Pane::sync_tab_locks`] へ反映し、器とバーが食い違う瞬間を作らない。
 ///
 /// メニュー・コマンド・右クリックメニューの「タブをロック」は全てここへ合流する。

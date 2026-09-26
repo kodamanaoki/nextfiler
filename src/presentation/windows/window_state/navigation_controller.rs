@@ -110,35 +110,57 @@ impl NavigationController {
         path: VirtualPath,
         target_name: Option<String>,
     ) {
-        // 行き先が今いる場所そのもの（パンくずの現在セグメント・今のドライブのボタン等）なら
-        // 迂回しない。現在地は動かないので守るものが無く、逃がすと同じ場所のタブが増えるだけ。
-        let diverts = NavigationController::active_tab_locked(state, pane_index)
-            && state
-                .ui
-                .pane_manager
-                .panes
-                .get(pane_index)
-                .is_some_and(|pane| pane.active_tab().navigator.get_current_path() != &path);
-        if diverts {
-            unsafe {
-                NavigationController::open_diverted_tab(
-                    state,
-                    window,
-                    pane_index,
-                    path,
-                    target_name,
-                    None,
-                );
-            }
+        if !NavigationController::active_tab_locked(state, pane_index) {
+            NavigationController::navigate_to_path_as_fallback(
+                state,
+                window,
+                pane_index,
+                path,
+                target_name,
+            );
             return;
         }
-        NavigationController::navigate_to_path_as_fallback(
-            state,
-            window,
-            pane_index,
-            path,
-            target_name,
-        );
+        // 迂回するかを決める前に、**ロック中のタブを基準に**要求を組む。入力はそのタブから見た
+        // 表記（`\Windows` のようなルート相対はそのタブのドライブで補う）で、解決できない行き先
+        // （開けないごみ箱の項目・解決できない FS）はここでエラーにして何も開かない——生の入力を
+        // 新規タブへ渡すと、補う基準が新規タブ自身になり、失敗しても開けないタブが 1 枚残る。
+        // `prepare_set_path` は navigator を変更しないので、迂回してもロック中のタブは動かない。
+        let result = {
+            let Some(pane) = state.ui.pane_manager.panes.get_mut(pane_index) else {
+                return;
+            };
+            pane.active_tab_mut().navigator.prepare_set_path(path)
+        };
+        let mut req = match result {
+            Ok(req) => req,
+            Err(e) => {
+                NavigationController::show_navigation_error(window, &e);
+                return;
+            }
+        };
+        req.target_name = target_name;
+        // 行き先が今いる場所そのもの（パンくずの現在セグメント・今のドライブのボタン等）なら
+        // 迂回しない。現在地は動かないので守るものが無く、逃がすと同じ場所のタブが増えるだけ。
+        let here = state
+            .ui
+            .pane_manager
+            .panes
+            .get(pane_index)
+            .is_some_and(|pane| pane.active_tab().navigator.get_current_path() == &req.path);
+        if here {
+            NavigationController::request_navigation(state, pane_index, req);
+            return;
+        }
+        unsafe {
+            NavigationController::open_diverted_tab(
+                state,
+                window,
+                pane_index,
+                req.path,
+                req.target_name,
+                None,
+            );
+        }
     }
 
     /// [`navigate_to_path`](Self::navigate_to_path) の本体。**ロック（#1395）を見ずに必ずその場で
@@ -2298,6 +2320,90 @@ mod tests {
 
         fn target() -> VirtualPath {
             VirtualPath::from_physical(PathBuf::from("D:\\target"))
+        }
+
+        /// `divert_plan` の全分岐（#1395）。Forward / Jump の履歴位置、境界外と
+        /// Replace / Settle の素通しを表で見る。Push と Back は下の結合テストでも通る。
+        #[test]
+        fn divert_plan_covers_every_nav_kind() {
+            use crate::application::navigator::NavigationRequest;
+
+            let p = |s: &str| VirtualPath::from_physical(PathBuf::from(s));
+            let history = vec![p("C:\\a"), p("C:\\b"), p("C:\\c")];
+            let req = |kind: NavKind, path: &str| NavigationRequest {
+                path: p(path),
+                fs: Arc::new(MockFileSystem::new(vec![])),
+                kind,
+                target_name: None,
+                visibility: Default::default(),
+            };
+            // (種別, 行き先, 現在位置, 期待: None=素通し / Some(None)=履歴なし迂回 / Some(Some(i))=履歴位置 i で迂回)
+            let cases: [(NavKind, &str, usize, Option<Option<usize>>); 8] = [
+                (NavKind::Push, "C:\\x", 1, Some(None)),
+                (NavKind::Back, "C:\\a", 1, Some(Some(0))),
+                (NavKind::Back, "C:\\a", 0, None),
+                (NavKind::Forward, "C:\\c", 1, Some(Some(2))),
+                (NavKind::Forward, "C:\\c", 2, None),
+                (NavKind::Jump(2), "C:\\c", 0, Some(Some(2))),
+                (NavKind::Replace, "C:\\b", 1, None),
+                (NavKind::Settle, "C:\\b", 1, None),
+            ];
+            for (kind, path, current, expected) in cases {
+                let label = format!("{kind:?} @ {current}");
+                let got = match NavigationController::divert_plan(
+                    req(kind, path),
+                    &history,
+                    current,
+                    7,
+                ) {
+                    PreparedDispatch::Normal(_) => None,
+                    PreparedDispatch::Diverted { path: to, seed, .. } => {
+                        assert_eq!(to, p(path), "{label}: 行き先");
+                        Some(seed.map(|s| {
+                            assert!(
+                                matches!(s.origin, SeedOrigin::Divert { source_index: 7 }),
+                                "{label}: 元タブの隣へ挿す"
+                            );
+                            assert_eq!(s.history, history, "{label}: 履歴をそのまま持ち越す");
+                            s.history_index
+                        }))
+                    }
+                };
+                assert_eq!(got, expected, "{label}");
+            }
+        }
+
+        /// 迂回する行き先は**ロック中のタブを基準に**組む。ルート相対の入力（`\Windows`）は
+        /// そのタブのドライブで補われ、新規タブへ生の入力が渡らない。
+        #[test]
+        fn diverted_root_relative_input_resolves_against_the_locked_tab() {
+            let mut state = create_test_state();
+            {
+                let tab = state.ui.pane_manager.panes[0].active_tab_mut();
+                tab.navigator
+                    .relocate_without_listing(VirtualPath::from_physical(PathBuf::from(
+                        "D:\\data",
+                    )));
+                tab.attrs.locked = true;
+            }
+
+            NavigationController::navigate_to_path(
+                &mut state,
+                HWND(std::ptr::null_mut()),
+                0,
+                VirtualPath::from_physical(PathBuf::from("\\Windows")),
+                None,
+            );
+
+            assert_eq!(state.ui.pane_manager.panes[0].tabs.len(), 2);
+            assert_eq!(
+                state.ui.pane_manager.panes[0]
+                    .active_tab()
+                    .navigator
+                    .get_current_path(),
+                &VirtualPath::from_physical(PathBuf::from("D:\\Windows")),
+                "ルート相対はロック中タブのドライブで補う"
+            );
         }
 
         /// ロック中タブへの Push（フォルダーを開く等）は、そのタブを動かさず新規タブへ開く。
