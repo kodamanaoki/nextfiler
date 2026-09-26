@@ -26,6 +26,33 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 /// マーク対象にする差分の種類（複数選べ、いずれかに該当すればマークする）。
+/// [`ContentCompareJob`](crate::application::job_manager::ContentCompareJob) へ渡す 1 組（#1349）。
+///
+/// `own_path` / `other_path` は出所 FS が異なりうる（ローカル×クラウド等）ので、ジョブ側は
+/// それぞれ `own_fs` / `other_fs` で開く。
+#[derive(Clone, Debug)]
+pub struct ContentComparePair {
+    /// 自ペイン側の名前。結果（[`ContentCompareResult::equal`]）はこの名前で返る。
+    pub name: String,
+    pub own_path: PathBuf,
+    pub other_path: PathBuf,
+    /// 両側で一致しているサイズ（呼び出し側が `same_name_size` で確かめ済み）。
+    pub size: u64,
+}
+
+/// [`ContentCompareJob`](crate::application::job_manager::ContentCompareJob) の結果（#1349）。
+///
+/// UI スレッドが完了通知（`op_type = COMPARE_CONTENT`）で読み出し、[`FolderIndex::record_content_equal`]
+/// へ流し込んでからマーク経路を通す。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ContentCompareResult {
+    /// 内容が一致した自ペイン側の名前（入力順）。
+    pub equal: Vec<String>,
+    /// 読めずに比較できなかった組の数。
+    pub unreadable: usize,
+}
+
+/// マーク対象にする差分の種類（複数選べ、いずれかに該当すればマークする）。
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct CompareCriteria {
     /// 逆ペインに同名の相手が居ない項目。
