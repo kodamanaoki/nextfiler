@@ -6,7 +6,7 @@ use super::tab::SelectionRestore;
 use super::{DirWatcherController, RolesController, StatusUiController};
 use super::{SlideshowController, StopReason};
 use crate::application::item_model::{FileItemModel, ItemModel, SortRole};
-use crate::application::visibility_filter::VisibilityFilter;
+use crate::application::visibility_filter::{VisibilityFilter, VisibilitySource};
 use crate::domain::FileItem;
 use crate::domain::config::ConfigStore;
 use crate::domain::error::AppError;
@@ -507,8 +507,23 @@ impl DirectoryListingController {
     /// 列挙フィルタ一式（#835 隠し属性 + #1457 常時非表示パターン）を解決する。リストペイン・
     /// ツリー・パンくずフライアウト・プレビュー送りの全経路がここを通る（解決点は 1 本）。
     pub(crate) fn resolve_visibility(state: &WindowState, path: &VirtualPath) -> VisibilityFilter {
-        VisibilityFilter {
-            show_hidden: Self::resolve_saved_show_hidden(state, path),
+        Self::visibility_source(state, None).resolve(path)
+    }
+
+    /// 列挙フィルタを**まだ引かずに**材料だけ集める（#2265）。一覧のナビゲーション
+    /// （`request_navigation`）は確定パスが列挙の直前まで決まらないので、これを要求へ載せて
+    /// ワーカー側で引く。`show_hidden_override` はタブの一時上書き（キーの URL ごと）。
+    pub(crate) fn visibility_source(
+        state: &WindowState,
+        show_hidden_override: Option<(String, bool)>,
+    ) -> VisibilitySource {
+        VisibilitySource {
+            config: state
+                .services
+                .config_repository
+                .as_ref()
+                .map(|repo| std::sync::Arc::new(repo.load())),
+            show_hidden_override,
             hide: state.ui.global_hide.effective(),
         }
     }

@@ -7,9 +7,52 @@
 //! 集める（#835 で片方だけ直して漏れた教訓）。
 
 use crate::domain::FileItem;
+use crate::domain::config::AppConfig;
 use crate::domain::file_system::FileType;
 use crate::domain::name_matcher::NameMatcher;
+use crate::domain::virtual_path::VirtualPath;
 use std::sync::Arc;
+
+/// 列挙フィルタを**どのパスで**引くかを後に残した、解決の材料（#2265）。
+///
+/// フォルダー別の「隠しファイルを表示」は確定パスの canonical URL で引く（`folder_views` は
+/// 大文字小文字を区別する）。ところが Push / Settle の確定パスは、ワーカー側の
+/// `list_for_request` が列挙の直前に実表記へ直すまで分からない。UI スレッドで補正する
+/// （`canonicalize_path`）と SMB で数十秒止まりうるので、UI スレッドでは材料だけを集め、
+/// 引き当ては列挙するパスが決まった側で [`resolve`](Self::resolve) する。
+///
+/// UI スレッドで入力どおりの表記のまま引いていた頃は、`C:\TMP\NFCS60` と打つと表記は
+/// `C:\tmp\NfCs60` に直って確定するのに、その 1 回の一覧だけフォルダー別の設定が外れていた。
+#[derive(Clone, Default)]
+pub struct VisibilitySource {
+    /// フォルダー個別 → グローバル既定の順で `show_hidden` を引く設定。`None` は設定が
+    /// 配線されていない（テスト等）＝ `false`。
+    pub config: Option<Arc<AppConfig>>,
+    /// タブの一時的な上書き（検索結果の隠しファイル表示トグル）。キーの canonical URL が
+    /// 引くパスと一致するときだけ、`show_hidden` だけに効く。
+    pub show_hidden_override: Option<(String, bool)>,
+    /// 常時非表示パターン（#1457）。フォルダー別ではないのでそのまま運ぶ。
+    pub hide: Option<Arc<NameMatcher>>,
+}
+
+impl VisibilitySource {
+    /// `path` を一覧するときのフィルタを確定する。列挙フィルタの解決はここ 1 本。
+    pub fn resolve(&self, path: &VirtualPath) -> VisibilityFilter {
+        let url = path.to_canonical_url();
+        let show_hidden = match &self.show_hidden_override {
+            Some((key, value)) if *key == url => *value,
+            _ => self
+                .config
+                .as_ref()
+                .and_then(|c| c.resolved_show_hidden(&url))
+                .unwrap_or(false),
+        };
+        VisibilityFilter {
+            show_hidden,
+            hide: self.hide.clone(),
+        }
+    }
+}
 
 /// 列挙フィルタ一式。
 #[derive(Clone, Default)]
@@ -56,6 +99,43 @@ mod tests {
             None,
             attrs,
         )
+    }
+
+    /// タブの一時上書きは URL が一致するときだけ設定より優先され、一致しなければ設定
+    /// （無ければ `false`）へ落ちる。落ちる条件: URL を見ずに上書きを当てる／上書きが設定に負ける。
+    #[test]
+    fn source_override_applies_only_to_matching_url() {
+        let dir = VirtualPath::from_physical(PathBuf::from(r"C:\dir"));
+        let url = dir.to_canonical_url();
+        let mut config = AppConfig::default();
+        config.set_folder_show_hidden(url.clone(), true);
+
+        let none = VisibilitySource::default();
+        assert!(!none.resolve(&dir).show_hidden, "設定なしは false");
+
+        let saved = VisibilitySource {
+            config: Some(Arc::new(config)),
+            ..Default::default()
+        };
+        assert!(saved.resolve(&dir).show_hidden, "フォルダー別の設定を引く");
+
+        let overridden = VisibilitySource {
+            show_hidden_override: Some((url, false)),
+            ..saved.clone()
+        };
+        assert!(
+            !overridden.resolve(&dir).show_hidden,
+            "URL 一致の上書きは設定より優先する"
+        );
+
+        let stale = VisibilitySource {
+            show_hidden_override: Some(("search://other?q=x".to_string(), false)),
+            ..saved
+        };
+        assert!(
+            stale.resolve(&dir).show_hidden,
+            "URL の違う上書きは無視する"
+        );
     }
 
     #[test]

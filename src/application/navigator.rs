@@ -28,7 +28,7 @@ pub use scheme_registry::{
 pub use sharing_url_resolver::SharingUrlResolver;
 
 use crate::application::auth_services::AuthServices;
-use crate::application::visibility_filter::VisibilityFilter;
+use crate::application::visibility_filter::{VisibilityFilter, VisibilitySource};
 use crate::domain::archive_provider::{ArchiveFileSystemFactory, ArchiveProvider};
 use crate::domain::error::AppError;
 use crate::domain::file_system::{ListingSink, collect_directory};
@@ -77,9 +77,10 @@ pub struct NavigationRequest {
     pub kind: NavKind,
     /// 列挙完了後にフォーカスする項目名（`go_up` で元のフォルダー名等）。
     pub target_name: Option<String>,
-    /// 隠しファイル表示（#835）と常時非表示パターン（#1457）。UI 側（`request_navigation`）が
-    /// `DirectoryListingController::resolve_visibility` で解決してセットする。
-    pub visibility: VisibilityFilter,
+    /// 隠しファイル表示（#835）と常時非表示パターン（#1457）を引く材料。UI 側
+    /// （`request_navigation`）が集めてセットし、[`Navigator::list_for_request`] が**列挙する
+    /// パス**（Push / Settle なら実表記へ直した後）で確定する（#2265）。
+    pub visibility: VisibilitySource,
 }
 
 /// 列挙成功後に navigator 状態を確定するための情報（`PreparedListing` から items を
@@ -367,7 +368,7 @@ impl Navigator {
             target_name: None,
             // 既定は非表示・パターン無し。UI 側 request_navigation が遷移先フォルダーの
             // 設定で上書きする（#835 / #1457）。
-            visibility: VisibilityFilter::default(),
+            visibility: VisibilitySource::default(),
         })
     }
 
@@ -410,7 +411,7 @@ impl Navigator {
                 fs,
                 kind: NavKind::Back,
                 target_name: None,
-                visibility: VisibilityFilter::default(),
+                visibility: VisibilitySource::default(),
             })
         } else {
             Ok(self.prepare_refresh())
@@ -429,7 +430,7 @@ impl Navigator {
                 fs,
                 kind: NavKind::Forward,
                 target_name: None,
-                visibility: VisibilityFilter::default(),
+                visibility: VisibilitySource::default(),
             })
         } else {
             Ok(self.prepare_refresh())
@@ -453,7 +454,7 @@ impl Navigator {
                 fs,
                 kind: NavKind::Jump(index),
                 target_name: None,
-                visibility: VisibilityFilter::default(),
+                visibility: VisibilitySource::default(),
             });
         }
         Ok(self.prepare_refresh())
@@ -490,7 +491,7 @@ impl Navigator {
             fs,
             kind: NavKind::Replace,
             target_name: None,
-            visibility: VisibilityFilter::default(),
+            visibility: VisibilitySource::default(),
         }
     }
 
@@ -546,7 +547,9 @@ impl Navigator {
             on_batch,
             commit: Some(commit),
             fs: &req.fs,
-            visibility: req.visibility.clone(),
+            // フォルダー別の設定は列挙するパスで引く（#2265）。補正前の入力表記で引くと、
+            // 大文字小文字違いの入力でその 1 回の一覧だけフォルダー別の設定が外れる。
+            visibility: req.visibility.resolve(&listing_path),
         };
         req.fs
             .list_directory(&listing_path.to_fs_path(), &mut sink, cancel)?;
@@ -1227,7 +1230,7 @@ mod tests {
             fs: fs.clone(),
             kind,
             target_name: None,
-            visibility: VisibilityFilter::default(),
+            visibility: VisibilitySource::default(),
         };
 
         // 対照: Replace は正規化しない。
@@ -1259,7 +1262,8 @@ mod tests {
 
     /// 実表記が `C:\tmp\Src` の 1 フォルダーだけを持つ FS（#2260）。`canonicalize_path` は
     /// 大文字小文字を問わずこのフォルダーを実表記へ直し、`list_directory` は**渡されたパスを
-    /// 記録して**、実 FS と同じく `dir.join(name)` で項目のパスを組む。
+    /// 記録して**、実 FS と同じく `dir.join(name)` で項目のパスを組む。中身は通常の `a.txt` と
+    /// 隠し属性の `h.txt`（#2265）。
     struct ActualCaseFs {
         listed: std::sync::Mutex<Vec<PathBuf>>,
     }
@@ -1282,14 +1286,18 @@ mod tests {
             _cancel: Option<&AtomicBool>,
         ) -> Result<(), AppError> {
             self.listed.lock().unwrap().push(path.to_path_buf());
-            sink.push_batch(vec![FileItem::new(
-                "a.txt".into(),
-                path.join("a.txt"),
-                crate::domain::file_system::FileType::File,
-                0,
-                None,
-                0,
-            )]);
+            let item = |name: &str, attrs: u32| {
+                FileItem::new(
+                    name.into(),
+                    path.join(name),
+                    crate::domain::file_system::FileType::File,
+                    0,
+                    None,
+                    attrs,
+                )
+            };
+            // 0x2 = FILE_ATTRIBUTE_HIDDEN
+            sink.push_batch(vec![item("a.txt", 0), item("h.txt", 0x2)]);
             Ok(())
         }
         fn canonicalize_path(&self, path: &std::path::Path) -> PathBuf {
@@ -1326,7 +1334,7 @@ mod tests {
                 fs: fs.clone(),
                 kind,
                 target_name: None,
-                visibility: VisibilityFilter::default(),
+                visibility: VisibilitySource::default(),
             };
             let captured: std::cell::RefCell<Vec<(Vec<FileItem>, Option<NavCommit>)>> =
                 std::cell::RefCell::new(Vec::new());
@@ -1364,13 +1372,84 @@ mod tests {
             fs: fs.clone(),
             kind: NavKind::Replace,
             target_name: None,
-            visibility: VisibilityFilter::default(),
+            visibility: VisibilitySource::default(),
         };
         Navigator::list_for_request(&req, None, None).unwrap();
         assert_eq!(
             fs.listed(),
             vec![PathBuf::from(r"C:\TMP\SRC")],
             "対照が成立していない（Replace が正規化した）"
+        );
+    }
+
+    /// `folder_views` の `show_hidden = true` を `url` のフォルダーにだけ持つ設定。
+    fn config_showing_hidden_in(url: &str) -> Arc<crate::domain::config::AppConfig> {
+        let mut config = crate::domain::config::AppConfig::default();
+        config.set_folder_show_hidden(url.to_string(), true);
+        Arc::new(config)
+    }
+
+    /// Push / Settle はフォルダー別の「隠しファイルを表示」を**実表記へ直したパスで**引く
+    /// （#2265）。`folder_views` のキーは大文字小文字を区別するので、入力どおりの表記で引くと
+    /// 表記は直って確定するのにその 1 回の一覧だけ設定が外れる（実機で `C:\TMP\NFCS60` →
+    /// 1 項目・F5 で 2 項目）。
+    ///
+    /// 落ちる条件: フィルタを `req.path`（入力どおり）で確定する退行。最終 `items` と逐次
+    /// バッチの両方を見る（逐次バッチが先に一覧へ出る）。
+    #[test]
+    fn push_and_settle_resolve_folder_show_hidden_with_the_canonical_path() {
+        let typed = VirtualPath::from_physical(PathBuf::from(r"C:\TMP\SRC"));
+        let actual_url =
+            VirtualPath::from_physical(PathBuf::from(ActualCaseFs::ACTUAL)).to_canonical_url();
+        assert_ne!(
+            typed.to_canonical_url(),
+            actual_url,
+            "前提: 入力表記の URL では設定が引けない"
+        );
+        let source = VisibilitySource {
+            config: Some(config_showing_hidden_in(&actual_url)),
+            ..Default::default()
+        };
+        let names = |items: &[FileItem]| items.iter().map(|i| i.name.clone()).collect::<Vec<_>>();
+
+        for kind in [NavKind::Push, NavKind::Settle] {
+            let req = NavigationRequest {
+                path: typed.clone(),
+                fs: Arc::new(ActualCaseFs::new()),
+                kind,
+                target_name: None,
+                visibility: source.clone(),
+            };
+            let streamed: std::cell::RefCell<Vec<String>> = std::cell::RefCell::new(Vec::new());
+            let on_batch = |items: Vec<FileItem>, _c: Option<NavCommit>| {
+                streamed.borrow_mut().extend(names(&items));
+            };
+            let prepared = Navigator::list_for_request(&req, None, Some(&on_batch)).unwrap();
+            assert_eq!(
+                names(&prepared.items),
+                vec!["a.txt", "h.txt"],
+                "{kind:?}: 完了時の一覧でフォルダー別の設定が外れた"
+            );
+            assert_eq!(
+                streamed.into_inner(),
+                vec!["a.txt", "h.txt"],
+                "{kind:?}: 逐次バッチでフォルダー別の設定が外れた"
+            );
+        }
+
+        // 対照: Replace は表記を直さないので、入力どおりの表記では設定が引けない。
+        let req = NavigationRequest {
+            path: typed.clone(),
+            fs: Arc::new(ActualCaseFs::new()),
+            kind: NavKind::Replace,
+            target_name: None,
+            visibility: source,
+        };
+        let prepared = Navigator::list_for_request(&req, None, None).unwrap();
+        assert_eq!(
+            names(&prepared.items),
+            vec!["a.txt"],
+            "対照が成立していない（Replace で設定が引けた）"
         );
     }
 
@@ -1455,7 +1534,7 @@ mod tests {
             fs: fs.clone(),
             kind: NavKind::Replace,
             target_name: None,
-            visibility: VisibilityFilter::default(),
+            visibility: VisibilitySource::default(),
         };
 
         // 列挙開始前からキャンセル済み（新ナビゲーションで旧ジョブがキャンセルされた状況）。
@@ -1565,7 +1644,7 @@ mod tests {
         }
     }
 
-    /// `NavigationRequest.visibility.show_hidden` を反映して `StreamingSink` が隠しファイル
+    /// `NavigationRequest.visibility` のフォルダー別 `show_hidden` を反映して `StreamingSink` が隠しファイル
     /// （`FILE_ATTRIBUTE_HIDDEN == 0x2`）を除外/表示すること（#835）。最終 `items` と
     /// ストリーミング逐次バッチの双方でフィルターが一致することも確認する。
     #[test]
@@ -1591,13 +1670,12 @@ mod tests {
             fs
         };
 
-        // show_hidden = false: 隠し項目は最終 items からも逐次バッチからも落ちる。
+        // 設定なし（show_hidden = false）: 隠し項目は最終 items からも逐次バッチからも落ちる。
         {
             let mut nav = make_navigator(make_fs(), "C:\\dir", vec![]);
-            let mut req = nav
+            let req = nav
                 .prepare_set_path(VirtualPath::from_physical(PathBuf::from("C:\\dir")))
                 .unwrap();
-            req.visibility.show_hidden = false;
             let streamed: std::cell::RefCell<Vec<String>> = std::cell::RefCell::new(Vec::new());
             let on_batch = |items: Vec<FileItem>, _c: Option<NavCommit>| {
                 streamed
@@ -1619,13 +1697,14 @@ mod tests {
             );
         }
 
-        // show_hidden = true: 隠し項目も表示する。
+        // フォルダー別 show_hidden = true: 隠し項目も表示する。
         {
             let mut nav = make_navigator(make_fs(), "C:\\dir", vec![]);
             let mut req = nav
                 .prepare_set_path(VirtualPath::from_physical(PathBuf::from("C:\\dir")))
                 .unwrap();
-            req.visibility.show_hidden = true;
+            let url = VirtualPath::from_physical(PathBuf::from("C:\\dir")).to_canonical_url();
+            req.visibility.config = Some(config_showing_hidden_in(&url));
             let prepared = Navigator::list_for_request(&req, None, None).unwrap();
             let names: Vec<_> = prepared.items.iter().map(|i| i.name.clone()).collect();
             assert!(names.contains(&"visible.txt".to_string()));
@@ -1747,7 +1826,7 @@ mod tests {
             fs: fs.clone(),
             kind: NavKind::Push,
             target_name: None,
-            visibility: VisibilityFilter::default(),
+            visibility: VisibilitySource::default(),
         };
 
         // 初回バッチの NavCommit を捕捉する。
