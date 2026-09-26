@@ -613,6 +613,7 @@ mod tests {
                 incremental_search: Some(IncrementalSearchConfig {
                     forward: forward.map(str::to_string),
                     backward: backward.map(str::to_string),
+                    match_mode: None,
                 }),
                 ..Default::default()
             }

@@ -40,6 +40,52 @@ pub fn normalize_for_match(s: &str) -> String {
     }
 }
 
+/// [`normalize_for_match`] 済みのキー上のバイト範囲 `key_range` を、元の `name` の
+/// バイト範囲（char 境界）へ写す（#1469）。
+///
+/// ハイライト表示は元の表示名の上に描くので、正規化キー上で見つけた一致範囲を
+/// そのままでは使えない——分解済みの結合文字（`か` + U+3099 → `が`）は合成でバイト長が
+/// 縮み、`İ` のような `to_lowercase()` で長さが変わる文字もあるため、キー上の位置と
+/// 元の位置は単純な 1 対 1 ではない。
+///
+/// `name` が ASCII だけなら `to_lowercase()` は長さを変えないため恒等写像でよい。
+/// それ以外は、元の各 char 境界 `i` について `normalize_for_match(&name[..i])` の
+/// バイト長（`keylen(i)`）を求め、`start` は `keylen(i) <= key_range.start` となる
+/// 最大の境界、`end` は `keylen(j) >= key_range.end` となる最小の境界（無ければ
+/// `name.len()`）とする。
+pub fn source_span(name: &str, key_range: std::ops::Range<usize>) -> std::ops::Range<usize> {
+    if name.is_ascii() {
+        return key_range;
+    }
+
+    let mut boundaries: Vec<usize> = name.char_indices().map(|(i, _)| i).collect();
+    boundaries.push(name.len());
+
+    let mut start = name.len();
+    for &i in &boundaries {
+        if normalize_for_match(&name[..i]).len() <= key_range.start {
+            start = i;
+        } else {
+            break;
+        }
+    }
+
+    let mut end = name.len();
+    for &j in boundaries.iter().rev() {
+        if normalize_for_match(&name[..j]).len() >= key_range.end {
+            end = j;
+        } else {
+            break;
+        }
+    }
+
+    if end < start {
+        start..start
+    } else {
+        start..end
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -58,5 +104,45 @@ mod tests {
             "ｒｅｐｏｒｔ",
             "全角英数は半角へ畳まない（NFC であって NFKC ではない）"
         );
+    }
+
+    #[test]
+    fn source_span_is_identity_for_ascii() {
+        assert_eq!(source_span("README.md", 0..2), 0..2);
+        assert_eq!(source_span("report.txt", 2..6), 2..6);
+    }
+
+    #[test]
+    fn source_span_maps_through_decomposed_marks() {
+        // "か\u{3099}っこう.txt" のキーは合成済み "がっこう.txt"。
+        // キー上の 0..12（「がっこう」全体、4 文字 × 3 バイト）は、元の
+        // "か\u{3099}っこう"（分解済みなので 5 文字ぶん、14 バイト）全体に戻らないと
+        // 「が」の後半だけがハイライトから漏れる。
+        let name = "か\u{3099}っこう.txt";
+        let key = normalize_for_match(name);
+        assert_eq!(key, "がっこう.txt");
+        let gakkou_len = "がっこう".len();
+        assert_eq!(
+            source_span(name, 0..gakkou_len),
+            0..(name.len() - ".txt".len())
+        );
+    }
+
+    #[test]
+    fn source_span_maps_multi_char_lowercase() {
+        // "İ"（U+0130, LATIN CAPITAL LETTER I WITH DOT ABOVE）は to_lowercase() で
+        // "i\u{307}"（2 文字）へ展開され、正規化後のキーは元の名前よりバイト長が伸びる。
+        let name = "İstanbul.txt";
+        let key = normalize_for_match(name);
+        assert!(
+            key.len() > name.len(),
+            "前提: 小文字化でバイト長が伸びる: {key:?}"
+        );
+
+        // キー上で "istanbul" 全体に当たる範囲は、元の名前の "İstanbul" 全体（先頭 char の
+        // バイト長は "İ" の 2 バイト）に戻らないといけない。
+        let istanbul_key_len = normalize_for_match("İstanbul").len();
+        let istanbul_name_len = "İstanbul".len();
+        assert_eq!(source_span(name, 0..istanbul_key_len), 0..istanbul_name_len);
     }
 }

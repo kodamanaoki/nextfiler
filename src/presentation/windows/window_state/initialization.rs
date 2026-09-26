@@ -298,7 +298,12 @@ impl WindowState {
             filter_clear_on_go_up: config.filter_clear_on_go_up(),
             ..Default::default()
         };
-        let search_state = SearchState::default();
+        let mut search_state = SearchState::default();
+        search_state.set_match_mode(
+            crate::application::incremental_matcher::IncrementalMatchMode::from_config(
+                config.incremental_search.as_ref(),
+            ),
+        );
 
         // migemo 辞書（#864）。読み込みは背景スレッドなのでここでは戻りを待たない。
         // 読み終わるまでインクリメンタルサーチは従来の ASCII 前方一致で動く。

@@ -1870,6 +1870,13 @@ pub struct IncrementalSearchConfig {
     /// 逆方向（前候補）の起動修飾。`None`/未設定は既定 `Ctrl+Shift`。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backward: Option<String>,
+    /// 該当判定の方式（#1469）。`"prefix"`（既定、前方一致）か `"substring"`（部分一致）。
+    /// **enum ではなく文字列で持つ**——理由は [`forward`](Self::forward) と同じ。
+    /// 解釈は
+    /// [`IncrementalMatchMode::from_config`](crate::application::incremental_matcher::IncrementalMatchMode::from_config)
+    /// が行う。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub match_mode: Option<String>,
 }
 
 /// `search://` の実行（#651）。`[search]` セクション。
@@ -5919,6 +5926,7 @@ nonexistent-group = "#FFFFFF"
             incremental_search: Some(IncrementalSearchConfig {
                 forward: Some("Alt".to_string()),
                 backward: Some("Alt+Shift".to_string()),
+                match_mode: Some("substring".to_string()),
             }),
             ..Default::default()
         };
@@ -5929,6 +5937,7 @@ nonexistent-group = "#FFFFFF"
         let isearch = cfg.incremental_search.expect("incremental_search present");
         assert_eq!(isearch.forward, Some("Alt".to_string()));
         assert_eq!(isearch.backward, Some("Alt+Shift".to_string()));
+        assert_eq!(isearch.match_mode, Some("substring".to_string()));
 
         // 未設定なら skip_serializing_if で書き出されない。
         let empty_toml = toml::to_string(&AppConfig::default()).expect("serialize");

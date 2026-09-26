@@ -35,15 +35,26 @@ impl CandidateSet {
     /// `name_key` は [`normalize_for_match`] を通した形であること（候補側も同じ形で
     /// 持っているため、片方だけ生のまま渡すと分解済みの濁点が当たらない）。
     pub fn matches_prefix(&self, name_key: &str) -> bool {
-        for (count, (idx, ch)) in name_key.char_indices().enumerate() {
+        self.longest_at(name_key, 0).is_some()
+    }
+
+    /// `name_key[start..]` の先頭から、候補に含まれる最長の接頭辞の終端バイト位置を返す
+    /// （#1469）。部分一致モードで途中位置からの一致長を測るのに使う。
+    ///
+    /// `start` は `name_key` の char 境界であること。[`max_chars`](Self::max_chars) 文字を
+    /// 超えては切り出さない（[`matches_prefix`](Self::matches_prefix) と同じ制約）。
+    pub fn longest_at(&self, name_key: &str, start: usize) -> Option<usize> {
+        let mut longest = None;
+        for (count, (idx, ch)) in name_key[start..].char_indices().enumerate() {
             if count >= self.max_chars {
                 break;
             }
-            if self.words.contains(&name_key[..idx + ch.len_utf8()]) {
-                return true;
+            let end = start + idx + ch.len_utf8();
+            if self.words.contains(&name_key[start..end]) {
+                longest = Some(end);
             }
         }
-        false
+        longest
     }
 
     /// 候補の件数（テストと診断用）。

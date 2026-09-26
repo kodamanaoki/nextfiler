@@ -1011,6 +1011,7 @@ mod tests {
             incremental_search: Some(crate::domain::config::IncrementalSearchConfig {
                 forward: Some(forward.to_string()),
                 backward: None,
+                match_mode: None,
             }),
             keybindings: (!pairs.is_empty()).then(|| keybindings(pairs)),
             ..Default::default()
