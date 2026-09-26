@@ -1267,3 +1267,67 @@ fn read_timestamps_reads_the_abnormal_item_not_the_neighbour() {
         );
     }
 }
+
+/// 異常名（末尾ピリオド）の恒久削除がロック中でも Restart Manager で保持者を名指しできること
+/// （#1348 self-review M3）。自前 Win32 経路（`delete_without_shell`）はシェルの
+/// `IFileOperationProgressSink` を経由しないため、`crud::in_use_error` が独立に動いている
+/// ことをここで確かめる。
+#[test]
+fn permanently_deleting_a_locked_trailing_dot_file_names_the_holder() {
+    use crate::domain::error::AppError;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let tmp = TempDir::new().expect("temp dir");
+    let dot = fixture::create_file(tmp.path(), "dot.");
+    let _hold = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(win32_path::exact_path(&dot))
+        .expect("Failed to lock file");
+
+    let fs = LocalFileSystem::new();
+    let err = fs
+        .delete_items_permanently(std::slice::from_ref(&dot), None, None, None, None)
+        .expect_err("ロック中の異常名の恒久削除は失敗するはず");
+
+    let AppError::FileInUse { name, apps } = &err else {
+        panic!("使用中として名指しで失敗するはず: {err:?}");
+    };
+    assert_eq!(name, "dot.");
+    assert!(
+        apps.contains(&format!("PID {}", std::process::id())),
+        "自プロセスが保持者として名指しされるはず: apps={apps}"
+    );
+    assert!(fixture::exists(&dot), "ロックされた項目は残る");
+}
+
+/// 異常名（末尾ピリオド）の改名がロック中でも Restart Manager で保持者を名指しできること
+/// （#1348 self-review M3）。自前 Win32 経路（`rename_without_shell`）向けの検査。
+#[test]
+fn renaming_a_locked_trailing_dot_file_names_the_holder() {
+    use crate::domain::error::AppError;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let tmp = TempDir::new().expect("temp dir");
+    let dot = fixture::create_file(tmp.path(), "dot.");
+    let _hold = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(win32_path::exact_path(&dot))
+        .expect("Failed to lock file");
+
+    let fs = LocalFileSystem::new();
+    let err = fs
+        .rename(&dot, "dot_fixed.txt", None)
+        .expect_err("ロック中の異常名の改名は失敗するはず");
+
+    let AppError::FileInUse { name, apps } = &err else {
+        panic!("使用中として名指しで失敗するはず: {err:?}");
+    };
+    assert_eq!(name, "dot.");
+    assert!(
+        apps.contains(&format!("PID {}", std::process::id())),
+        "自プロセスが保持者として名指しされるはず: apps={apps}"
+    );
+    assert!(fixture::exists(&dot), "ロックされた項目は残る");
+}

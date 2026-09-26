@@ -40,6 +40,8 @@ windows = { version = "0.62.2", features = [
     "Win32_UI_Shell_PropertiesSystem",
     "Win32_System_Ole",
     "Win32_System_Registry",
+    # 削除・上書き失敗時に使用中プロセスを問い合わせる Restart Manager（#1348）。
+    "Win32_System_RestartManager",
     "Win32_Security",
     # コピー / 移動で ACL・所有者がどうなるかの検証（#1476）。`GetNamedSecurityInfoW` で
     # DACL と所有者を読み、`ConvertSidToStringSidW` で SID を文字列にして突き合わせる

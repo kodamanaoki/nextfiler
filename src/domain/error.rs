@@ -226,6 +226,38 @@ pub enum AppError {
     #[error("Some items were not deleted: {0}")]
     ItemsNotDeleted(String),
 
+    /// [`AppError::ItemsNotDeleted`] と同じ「消えなかった」欠陥のうち、Restart Manager が
+    /// **誰が掴んでいるかを名指しできた**場合（#1348）。`names` は消えなかった項目名
+    /// （[`summarize_names`]）、`apps` は「ファイル名: 保持者一覧」を項目ごとに改行で
+    /// 連結した文字列（[`crate::domain::file_system::format_lock_holders`] で 1 項目分を畳む）。
+    ///
+    /// 名指しできなければ（照会失敗・対応コードでない・保持者ゼロ）この型は使わず、従来どおり
+    /// [`AppError::ItemsNotDeleted`] へ落ちる——原因を言えないのに専用の文言だけ出すと、
+    /// 「使用中のはずのアプリ名」が空欄のまま来て逆に不親切になる。
+    #[error("Some items were not deleted because they are in use: {names}")]
+    ItemsNotDeletedInUse { names: String, apps: String },
+
+    /// 自前 Win32 経路（`LocalFileSystem::open_write` / `rename_without_shell` /
+    /// `delete_without_shell`）で、単一の項目の作成・改名・削除が**共有違反**コードで失敗し、
+    /// Restart Manager が保持者を名指しできた場合（#1348）。`name` は対象の名前、`apps` は
+    /// 保持者一覧（[`crate::domain::file_system::format_lock_holders`] で畳んだもの）。
+    ///
+    /// [`AppError::ItemsNotDeletedInUse`] は**複数項目・シェル経由**の削除に対する型
+    /// （`names` は複数名の要約、判定は共有違反とアクセス拒否の両方を含む広義の使用中）
+    /// なのに対し、[`AppError::FileInUse`] は**単一項目・シェルを通らない**経路（異常名の
+    /// 削除・改名、`std::fs::File::create` での上書き）に対する型で、判定は共有違反だけに
+    /// 絞る（`restart_manager::is_sharing_code`）——アクセス拒否は ACL 起因のこともあり、
+    /// 保持者が見つかっても「このアプリが原因」と断定できないため（#1348 self-review M2）。
+    /// 名指しできなければ（共有違反でない・照会失敗・保持者ゼロ）この型は使わず、従来どおり
+    /// [`AppError::Io`] へ落ちる。
+    ///
+    /// # severity は [`AppError::Io`] と同じ（`Blocking`。明示の分岐ではなく既定へ委譲）
+    ///
+    /// 置き換え元がそのまま `AppError::Io` だった経路なので、深刻度の分類を変える理由が無い
+    /// ——単一項目の I/O エラーは利用者の確認/対応を要する（`ErrorSeverity` の定義）。
+    #[error("{name} is in use: {apps}")]
+    FileInUse { name: String, apps: String },
+
     /// コピー / 移動 / 複製で、**転送できなかった項目**がある（#1720）。`0` は対象の名前
     /// （[`summarize_names`] で組む）。
     ///
@@ -688,6 +720,8 @@ impl AppError {
             AppError::InvalidFileName(_) => "error-invalid-file-name",
             AppError::UntrashableName(_) => "error-untrashable-name",
             AppError::ItemsNotDeleted(_) => "error-items-not-deleted",
+            AppError::ItemsNotDeletedInUse { .. } => "error-items-not-deleted-in-use",
+            AppError::FileInUse { .. } => "error-file-in-use",
             AppError::ItemsNotTransferred(_) => "error-items-not-transferred",
             AppError::AclNotAdjusted(_) => "error-acl-not-adjusted",
             AppError::UnaddressableDestination(_) => "error-unaddressable-destination",
@@ -779,6 +813,15 @@ impl AppError {
             AppError::InvalidFileName(n) => vec![("name", n.clone().into())],
             AppError::UntrashableName(names) => vec![("names", names.clone().into())],
             AppError::ItemsNotDeleted(names) => vec![("names", names.clone().into())],
+            AppError::ItemsNotDeletedInUse { names, apps } => {
+                vec![
+                    ("names", names.clone().into()),
+                    ("apps", apps.clone().into()),
+                ]
+            }
+            AppError::FileInUse { name, apps } => {
+                vec![("name", name.clone().into()), ("apps", apps.clone().into())]
+            }
             AppError::ItemsNotTransferred(names) => vec![("names", names.clone().into())],
             AppError::AclNotAdjusted(names) => vec![("names", names.clone().into())],
             AppError::UnaddressableDestination(name) => vec![("name", name.clone().into())],

@@ -997,6 +997,18 @@ error-untrashable-name = 次の項目はごみ箱へ送れません: {$names}
 # 削除を要求したのに残った項目（#1706）。原因は 1 つに決まらないので「消えていない」だけを言う。
 error-items-not-deleted = 次の項目は削除されませんでした: {$names}
     既に削除されているか、ほかのアプリが使用中の可能性があります。
+# 削除できなかった項目を開いているアプリを Restart Manager が名指しできた場合（#1348）。
+# Restart Manager が返すのは「開いているプロセス」であって削除できない原因そのものではない
+# （アクセス拒否はACL起因のこともある。#1348 self-review M2）ので、原因を断定しない言い方にする。
+error-items-not-deleted-in-use = 次の項目は削除されませんでした: {$names}
+    次のアプリが開いています:
+    {$apps}
+    アプリを閉じると削除できる場合があります。
+# 自前 Win32 経路（異常名の削除・改名、上書き用の作成）が共有違反コードで失敗し、Restart
+# Manager が保持者を名指しできた場合（#1348）。アクセス拒否は原因を断定できないので対象外
+# （`restart_manager::is_sharing_code`。#1348 self-review M2）。
+error-file-in-use = {$name} はほかのアプリが使用中です: {$apps}
+    アプリを閉じてから、もう一度実行してください。
 # コピー / 移動 / 複製で転送できなかった項目（#1720）。動詞はタイトルが持っているので本文では
 # 名乗らない（同じ型を 3 つの入口が返す）。名前が原因のときは次の一手が確定するので示す。
 error-items-not-transferred = 次の項目は転送できませんでした: {$names}
@@ -2039,6 +2051,8 @@ transfer-report-summary = { $count } 件が運ばれませんでした。再試�
 transfer-report-retry = 再試行(&R)
 # シェルへ渡す前に外した／渡せなかった項目の理由。
 transfer-report-detail-not-queued = 転送を開始できませんでした
+# 使用中コードの失敗で、Restart Manager が保持者を名指しできた場合（#1348）。
+transfer-report-detail-in-use = {$reason}（開いているアプリ: {$apps}）
 
 # 一覧の CSV/TSV エクスポート（#1366）。
 op-export-list-title = ファイル一覧のエクスポート

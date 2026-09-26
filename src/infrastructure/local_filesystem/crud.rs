@@ -5,7 +5,9 @@ use crate::infrastructure::local_filesystem::display_names;
 use crate::infrastructure::local_filesystem::progress_sink::ProgressSink;
 use crate::infrastructure::local_filesystem::validation;
 use crate::infrastructure::local_filesystem::win32_error_codes;
+use crate::infrastructure::local_filesystem::win32_error_codes::PostItemVerdict;
 use crate::infrastructure::process_launch::to_wide;
+use crate::infrastructure::restart_manager;
 use crate::infrastructure::win32_path;
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -245,6 +247,39 @@ pub fn rename(target: &Path, new_name: &str, owner: Option<isize>) -> Result<(),
     Ok(())
 }
 
+/// `code`（Win32/HRESULT のエラーコード）が**共有違反**（他プロセスが排他的に開いている）を
+/// 意味し、かつ Restart Manager が `path` の保持者を実際に名指しできたら
+/// [`AppError::FileInUse`] を返す（#1348）。
+///
+/// 自前 Win32 経路（`open_write` / `rename_without_shell` / `delete_without_shell`）の共通
+/// ヘルパーとしてここに置く——3 箇所が個別に判定を書くと、コードの取り出し方や保持者の
+/// 畳み方が揃わなくなる。名指しできない場合（コードが対応外・照会失敗・保持者ゼロ）は
+/// [`None`] を返し、呼び出し側は従来どおり [`AppError::Io`] を使う。
+///
+/// `restart_manager::is_in_use_code`（アクセス拒否も含む広義の判定）ではなく
+/// [`restart_manager::is_sharing_code`] を使うのは、`FileInUse` が「このアプリが原因」と
+/// 断定する文言だから——アクセス拒否は ACL 起因のこともあり、保持者が見つかっても原因と
+/// 決めつけられない。アクセス拒否は従来どおり呼び出し側の `AppError::Io` に残す
+/// （#1348 self-review M2）。
+pub(crate) fn in_use_error(code: Option<u32>, path: &Path) -> Option<AppError> {
+    let code = code?;
+    if !restart_manager::is_sharing_code(code) {
+        return None;
+    }
+    let holders = restart_manager::locking_processes(path);
+    if holders.is_empty() {
+        return None;
+    }
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string());
+    Some(AppError::FileInUse {
+        name,
+        apps: crate::domain::file_system::format_lock_holders(&holders),
+    })
+}
+
 /// シェルで指せない名前の項目を `MoveFileExW` で改名する（#1706）。
 ///
 /// # 上書きしない
@@ -283,11 +318,13 @@ fn rename_without_shell(target: &Path, new_name: &str) -> Result<(), AppError> {
         // Win32 コードの取り出しは [`win32_error_codes::win32_code`] の 1 本に集約されている。
         // ここで `code().0 as u32 & 0xFFFF` と自前に剥くと、FACILITY_WIN32 でない HRESULT の
         // 下位 16 ビットがたまたま 183 / 80 になったときに「既に存在します」と誤って名乗る。
-        match win32_error_codes::win32_code(&e) {
+        let code = win32_error_codes::win32_code(&e);
+        match code {
             Some(code) if code == ERROR_ALREADY_EXISTS.0 || code == ERROR_FILE_EXISTS.0 => {
                 AppError::AlreadyExists(new_name.to_string())
             }
-            _ => AppError::Io(e.into()),
+            // 使用中で名指しできれば専用の型（#1348）、できなければ従来どおり生の Io。
+            _ => in_use_error(code, target).unwrap_or_else(|| AppError::Io(e.into())),
         }
     })?;
     Ok(())
@@ -565,14 +602,21 @@ fn run_delete_into(
     // シェルへ 1 件でも積めたか。積めていなければ**この削除は何も起こしていない**。
     let mut queued = 0usize;
 
+    // 削除失敗時のロック保持者照会に使う顛末バッファ（#1348）。
+    let delete_verdicts: Rc<RefCell<Vec<(PathBuf, PostItemVerdict, u32)>>> =
+        Rc::new(RefCell::new(Vec::new()));
+    // queue（`DeleteItem`）に成功したトップレベルパス（#1348）。実行時の失敗（`verdicts` の
+    // `Failed`）と突き合わせて、取りこぼしの一因が「使用中」かどうかを判定する材料にする。
+    let mut queued_paths: Vec<PathBuf> = Vec::new();
+
     // シェルへ渡すものが 1 件も無いなら `IFileOperation` は組み立てない。空のまま
     // `PerformOperations()` を呼ぶと `E_UNEXPECTED`(0x8000FFFF) になる（実測）。
     if !shell_paths.is_empty() {
         let delete_capture = Some(TransferCapture {
             captured: captured.clone(),
-            // 削除は `capture_delete` 経由で、届かなかった項目の顛末（#1904）を使わない。
-            // 削除の取りこぼしは「まだ在るか」で判定する（`run_delete` の末尾）。
-            verdicts: Rc::new(RefCell::new(Vec::new())),
+            // 削除の取りこぼし判定自体は「まだ在るか」（`run_delete` の末尾）で行うが、
+            // 実行時に失敗した項目のコードは Restart Manager への照会に使う（#1348）。
+            verdicts: delete_verdicts.clone(),
         });
 
         let owner_hwnd = owner
@@ -625,6 +669,7 @@ fn run_delete_into(
                     Ok(shell_item) => match file_op.DeleteItem(&shell_item, None) {
                         Ok(()) => {
                             queued += 1;
+                            queued_paths.push(path.clone());
                             None
                         }
                         Err(e) => Some(("queue できない", e.code())),
@@ -693,20 +738,61 @@ fn run_delete_into(
     // - 一部は積めた: 積めなかった理由の大半は**削除するまでの間に実体が消えた**ことで、
     //   そのときは利用者が望んだ状態が既に成立している。[`still_present`] で実際に残った
     //   ものだけへ絞る（一覧と実体がずれただけの日常的な競合で毎回モーダルを出さない）。
+    let delete_failures: Vec<(PathBuf, u32)> = delete_verdicts
+        .borrow()
+        .iter()
+        .filter(|(_, verdict, _)| *verdict == PostItemVerdict::Failed)
+        .map(|(path, _, code)| (path.clone(), *code))
+        .collect();
+
     let survived = if queued == 0 {
         unresolved
+    } else if !delete_failures.is_empty() {
+        // queue はできたが実行時に失敗した項目がある（#1348）。`unresolved`（queue できな
+        // かった対象）だけでなく、queue できたトップレベルパスも合わせて「まだ在るか」で
+        // 確かめる——実行時失敗は queue できたパスそのものについて起きるため。
+        let mut candidates = unresolved;
+        candidates.extend(queued_paths.iter().cloned());
+        still_present(candidates)
     } else {
         still_present(unresolved)
     };
     if !survived.is_empty() {
-        // 取りこぼしがあっても**残り全部は消えている**。`Advise` が通らず 1 件も捕捉できて
-        // いない場合に備え、要求と残存の差で印を立てる（捕捉に依らない証拠）。どれが消えたかは
-        // ここからは言えない——`survived` は「積めなかったうえに残ったもの」であって、
-        // 積んだうえで実行時に失敗したものを含まないので、差を実績として名指しできない。
-        if survived.len() < paths.len() {
+        // 取りこぼしがあっても**残り全部は消えている**とは限らない。要求と残存の差で印を
+        // 立てる（`Advise` が通らず 1 件も捕捉できていない場合に備えた、捕捉に依らない証拠）
+        // ほか、`captured` に 1 件でも積めていれば実績があるとみなす——`survived` には
+        // 「積めたうえで実行時に失敗したトップレベルパス」も含まれるため（#1348）、フォルダー
+        // 配下だけが消えてフォルダー自身がロックで残るケースでは `survived.len()` が
+        // `paths.len()` と一致し、差だけでは配下の実績を見落とす。どれが消えたかは
+        // `captured` からは言えない——ここでは「何か実績があった」の印だけを立てる。
+        if survived.len() < paths.len() || !captured.borrow().is_empty() {
             report.destroyed_without_identity = true;
         }
-        return Err(AppError::ItemsNotDeleted(display_names(&survived)));
+
+        // Restart Manager へ照会できた分は保持者を名指しする（#1348）。取れなければ従来の
+        // 一般的な文言（`ItemsNotDeleted`）へ落ちる。
+        let holders = restart_manager::holders_for_failures(&delete_failures);
+        if holders.is_empty() {
+            return Err(AppError::ItemsNotDeleted(display_names(&survived)));
+        }
+        let apps = holders
+            .iter()
+            .map(|(path, holders)| {
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.display().to_string());
+                format!(
+                    "{name}: {}",
+                    crate::domain::file_system::format_lock_holders(holders)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        return Err(AppError::ItemsNotDeletedInUse {
+            names: display_names(&survived),
+            apps,
+        });
     }
 
     Ok(())
@@ -775,7 +861,10 @@ fn delete_without_shell(
             std::fs::remove_file(&exact)
         };
         if let Err(e) = removed {
-            return (deleted, Err(AppError::Io(e)));
+            // 使用中で名指しできれば専用の型（#1348）、できなければ従来どおり生の Io。
+            let code = e.raw_os_error().map(|c| c as u32);
+            let err = in_use_error(code, path).unwrap_or(AppError::Io(e));
+            return (deleted, Err(err));
         }
         deleted.push(path.clone());
     }

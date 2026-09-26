@@ -578,7 +578,12 @@ impl WritableFileSystem for LocalFileSystem {
         // 読み側（`open_read`）と同じ入口を通す（#1727 / #1728）。通常形式のままだと、宛先が
         // `dot.` のとき**隣の `dot` を truncate して書く**——書いた先が違うので転送は成功に
         // 見えるのに、利用者のファイルが 1 つ壊れる。
-        let file = std::fs::File::create(crud::resolved_item_path(path)).map_err(AppError::Io)?;
+        let resolved = crud::resolved_item_path(path);
+        let file = std::fs::File::create(&resolved).map_err(|e| {
+            // 使用中で名指しできれば専用の型（#1348）、できなければ従来どおり生の Io。
+            let code = e.raw_os_error().map(|c| c as u32);
+            crud::in_use_error(code, &resolved).unwrap_or(AppError::Io(e))
+        })?;
         Ok(Box::new(file))
     }
 }

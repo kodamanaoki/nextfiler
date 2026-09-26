@@ -686,6 +686,150 @@ fn unattended_policies_land_their_own_result_without_a_dialog() {
     );
 }
 
+/// 無人モードの上書きで**宛先**がロックされていると、取りこぼしの行が保持者を名指しする
+/// （#1348）。
+///
+/// `COPYENGINE_E_SHARING_VIOLATION_DEST` は Post イベントに `src` しか運んで来ないので、
+/// 保持者の照会先は `expected_dest` が組む想定宛先——ここでは自プロセス自身が保持者になる
+/// （`share_mode(0)` で開いたまま保持する）。
+#[test]
+fn unattended_copy_onto_a_locked_dest_names_the_holder() {
+    use crate::domain::file_system::{FailureDetail, UnfinishedKind};
+    use crate::domain::job_ui::UnattendedPolicy;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let _com = ComScope::new();
+    let temp_dir = TempDir::new().expect("temp dir");
+    let source_dir = temp_dir.path().join("source");
+    let dest_dir = temp_dir.path().join("dest");
+    std::fs::create_dir(&source_dir).expect("source dir");
+    std::fs::create_dir(&dest_dir).expect("dest dir");
+    let src = source_dir.join("dup.txt");
+    let dest = dest_dir.join("dup.txt");
+    std::fs::write(&src, b"NEW").expect("write src");
+    std::fs::write(&dest, b"OLD").expect("write dest");
+    let _hold = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&dest)
+        .expect("lock dest");
+
+    let (outcome, _result) = transfer::copy_items_partial(
+        std::slice::from_ref(&src),
+        None,
+        &dest_dir,
+        None,
+        None,
+        None,
+        transfer::ConflictHandling::unattended(UnattendedPolicy::Overwrite),
+    );
+
+    assert_eq!(
+        outcome.unfinished.len(),
+        1,
+        "ロックした宛先が取りこぼしとして残るはず: {:?}",
+        outcome.unfinished
+    );
+    let item = &outcome.unfinished[0];
+    assert_eq!(item.src, src);
+    let UnfinishedKind::Failed { detail } = &item.kind else {
+        panic!(
+            "ロックされた宛先は Failed として報告されるはず: {:?}",
+            item.kind
+        );
+    };
+    let FailureDetail::Localized { key, args } = detail else {
+        panic!("使用中の詳細は Localized のはず: {detail:?}");
+    };
+    assert_eq!(*key, transfer::TRANSFER_REPORT_DETAIL_IN_USE_KEY);
+    let apps = args
+        .iter()
+        .find(|(name, _)| *name == "apps")
+        .map(|(_, value)| value.clone())
+        .expect("apps 引数があるはず");
+    let expected_pid = format!("PID {}", std::process::id());
+    match apps {
+        crate::domain::error::ErrorDetail::Raw(text) => {
+            assert!(
+                text.contains(&expected_pid),
+                "自プロセスが保持者として名指しされるはず: {text}"
+            );
+        }
+        other => panic!("apps は Raw のはず: {other:?}"),
+    }
+}
+
+/// 無人モードの移動で**転送元**がロックされていると、取りこぼしの行が保持者を名指しする
+/// （#1348）。
+///
+/// `COPYENGINE_E_SHARING_VIOLATION_SRC`（またはそれに相当する in-use コード）は `src` を
+/// そのまま照会する経路。
+#[test]
+fn unattended_move_of_a_locked_source_names_the_holder() {
+    use crate::domain::file_system::{FailureDetail, UnfinishedKind};
+    use crate::domain::job_ui::UnattendedPolicy;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let _com = ComScope::new();
+    let temp_dir = TempDir::new().expect("temp dir");
+    let source_dir = temp_dir.path().join("source");
+    let dest_dir = temp_dir.path().join("dest");
+    std::fs::create_dir(&source_dir).expect("source dir");
+    std::fs::create_dir(&dest_dir).expect("dest dir");
+    let src = source_dir.join("locked.txt");
+    std::fs::write(&src, b"NEW").expect("write src");
+    let _hold = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&src)
+        .expect("lock src");
+
+    let (outcome, _result) = transfer::move_items_partial(
+        std::slice::from_ref(&src),
+        None,
+        &dest_dir,
+        None,
+        None,
+        None,
+        transfer::ConflictHandling::unattended(UnattendedPolicy::Overwrite),
+    );
+
+    assert_eq!(
+        outcome.unfinished.len(),
+        1,
+        "ロックした転送元が取りこぼしとして残るはず: {:?}",
+        outcome.unfinished
+    );
+    let item = &outcome.unfinished[0];
+    assert_eq!(item.src, src);
+    let UnfinishedKind::Failed { detail } = &item.kind else {
+        panic!(
+            "ロックされた転送元は Failed として報告されるはず: {:?}",
+            item.kind
+        );
+    };
+    let FailureDetail::Localized { key, args } = detail else {
+        panic!("実測した hr が使用中コードとして扱われなかった（Raw のまま届いた）: {detail:?}");
+    };
+    assert_eq!(*key, transfer::TRANSFER_REPORT_DETAIL_IN_USE_KEY);
+    let apps = args
+        .iter()
+        .find(|(name, _)| *name == "apps")
+        .map(|(_, value)| value.clone())
+        .expect("apps 引数があるはず");
+    let expected_pid = format!("PID {}", std::process::id());
+    match apps {
+        crate::domain::error::ErrorDetail::Raw(text) => {
+            assert!(
+                text.contains(&expected_pid),
+                "自プロセスが保持者として名指しされるはず: {text}"
+            );
+        }
+        other => panic!("apps は Raw のはず: {other:?}"),
+    }
+    assert!(src.exists(), "ロックされた転送元は残る");
+}
+
 /// 「新しい方を残す」で**出所のほうが古ければ既存が残る**（#1448）。
 ///
 /// 上の順方向（出所が新しい）と対にして初めて `FOFX_KEEPNEWERFILE` が日時を見ていると言える
@@ -1560,6 +1704,39 @@ fn test_delete_items_permanently() {
     assert!(!sub_dir.exists());
 }
 
+/// 恒久削除で 1 件だけをロック中に消そうとすると `ItemsNotDeletedInUse` で失敗し、
+/// ファイルは残る（#1348）。
+#[test]
+fn permanently_deleting_a_single_locked_item_is_not_ok() {
+    use crate::domain::error::AppError;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let _com = ComScope::new();
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let temp_path = temp_dir.path();
+
+    let locked = temp_path.join("locked.txt");
+    std::fs::write(&locked, "bye").expect("Failed to create file");
+    let _hold = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&locked)
+        .expect("Failed to lock file");
+
+    let fs = LocalFileSystem::new();
+    let result = fs.delete_items_permanently(std::slice::from_ref(&locked), None, None, None, None);
+
+    let Err(AppError::ItemsNotDeletedInUse { names, apps }) = &result else {
+        panic!("ロック中の恒久削除は使用中として名指しで失敗するはず: {result:?}");
+    };
+    assert!(names.contains("locked.txt"), "names={names}");
+    assert!(
+        apps.contains(&format!("PID {}", std::process::id())),
+        "apps={apps}"
+    );
+    assert!(locked.exists(), "ロックされた項目は残る");
+}
+
 #[test]
 fn test_update_last_modified() {
     let _com = ComScope::new();
@@ -2344,8 +2521,14 @@ fn test_delete_items_continues_after_nonexistent_path() {
 ///
 /// ロックは `share_mode(0)` で作る——`File::open` の既定は `FILE_SHARE_DELETE` を含むので
 /// 削除を止められない。
+///
+/// **#1348 以降は黙って成功にしない。** かつては `FOF_NOERRORUI` の下で 1 件でも積めれば
+/// `PerformOperations` が成功を返すのを `result.is_ok()` として固定していたが、それは
+/// 「ロックされたファイルが削除されなかった」ことを利用者に伝えない欠陥だった。今は Restart
+/// Manager が保持者（このテストプロセス自身）を名指しできるので `ItemsNotDeletedInUse` で返る。
 #[test]
 fn delete_items_partial_returns_what_it_trashed_when_one_item_is_locked() {
+    use crate::domain::error::AppError;
     use std::os::windows::fs::OpenOptionsExt;
 
     let _com = ComScope::new();
@@ -2368,9 +2551,14 @@ fn delete_items_partial_returns_what_it_trashed_when_one_item_is_locked() {
     // 入った側をガードが握れる（`send` は `Err` のとき材料を受け取れない）。
     let (_trash, outcome, result) = Recycled::send_partial(&fs, &[gone.clone(), locked.clone()]);
 
+    let Err(AppError::ItemsNotDeletedInUse { names, apps }) = &result else {
+        panic!("ロック中の項目は使用中として名指しで失敗するはず: {result:?}");
+    };
+    assert!(names.contains("locked.txt"), "names={names}");
+    assert!(!names.contains("gone.txt"), "names={names}");
     assert!(
-        result.is_ok(),
-        "1 件でも積めればシェルの削除は成功する（ロックは個別項目の失敗）: {result:?}"
+        apps.contains(&format!("PID {}", std::process::id())),
+        "自プロセスが保持者として名指しされるはず: apps={apps}"
     );
     assert!(!gone.exists(), "ロックされていない側は消える");
     assert!(locked.exists(), "前提: ロックした側は残る");
@@ -2384,6 +2572,171 @@ fn delete_items_partial_returns_what_it_trashed_when_one_item_is_locked() {
         "消えた側のごみ箱内パスだけが復元の材料として返る"
     );
     assert!(outcome.deleted_any, "実体は変わっている");
+}
+
+/// ごみ箱送りでフォルダー配下にロックされた項目があると、**フォルダーごと丸ごと**失敗し、
+/// 配下の消せる項目も含めて何も変わらないこと（#1348 self-review H1 の裏取りで判明した実挙動）。
+///
+/// H1 のレビュー指摘は「配下だけが消えてフォルダー自身が残るケースで `deleted_any` が
+/// 偽になる」だったが、**ごみ箱送り（`FOF_ALLOWUNDO`）でこれを実機で確かめると、シェルは
+/// フォルダーを 1 つの単位として扱い、配下にロックされた項目が 1 つでもあると `a.txt` の
+/// ような消せるはずの項目にも一切手を付けない**（実測。`captured` が空のまま）。恒久削除
+/// （[`permanently_deleting_a_folder_with_a_locked_child_reports_the_partial_change`]）は
+/// 逆に配下を 1 件ずつ処理するため部分実績が残る——同じ「フォルダー配下がロック」という
+/// 状況でも、モードでシェルの挙動そのものが違う。
+///
+/// ここでは「何も変わっていないときに `deleted_any` を誤って立てないこと」（H1 の修正が
+/// 副作用で退行させていないこと）を確かめる。
+#[test]
+fn deleting_a_folder_with_a_locked_child_via_trash_changes_nothing() {
+    use crate::domain::error::AppError;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let _com = ComScope::new();
+    let temp_dir = recycle_bin::temp_dir();
+    let temp_path = temp_dir.path();
+
+    let box_dir = temp_path.join("box");
+    std::fs::create_dir(&box_dir).expect("Failed to create box dir");
+    let a = box_dir.join("a.txt");
+    File::create(&a).expect("Failed to create a.txt");
+    let locked = box_dir.join("locked.txt");
+    File::create(&locked).expect("Failed to create locked.txt");
+    let _hold = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&locked)
+        .expect("Failed to lock file");
+
+    let fs = LocalFileSystem::new();
+    let (_trash, outcome, result) = Recycled::send_partial(&fs, std::slice::from_ref(&box_dir));
+
+    let Err(AppError::ItemsNotDeleted(names)) = &result else {
+        panic!("フォルダーごと消せなかったことを名指しで失敗するはず: {result:?}");
+    };
+    assert!(names.contains("box"), "names={names}");
+    assert!(a.exists(), "配下も含めて何も消えていない（実測の挙動）");
+    assert!(locked.exists(), "ロックされた配下は残る");
+    assert!(box_dir.exists(), "フォルダー自身も残る");
+    assert!(
+        !outcome.deleted_any,
+        "何も変わっていないので deleted_any は立たないこと"
+    );
+    assert!(outcome.trashed.is_empty(), "捕捉できた項目は無い");
+}
+
+/// 恒久削除版（#1348 self-review H1）。ごみ箱を経由しない分、消えた配下は復元できないが
+/// `deleted_any` は立つべきという点は変わらない。
+#[test]
+fn permanently_deleting_a_folder_with_a_locked_child_reports_the_partial_change() {
+    use crate::domain::error::AppError;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let _com = ComScope::new();
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let temp_path = temp_dir.path();
+
+    let box_dir = temp_path.join("box");
+    std::fs::create_dir(&box_dir).expect("Failed to create box dir");
+    let a = box_dir.join("a.txt");
+    std::fs::write(&a, "hi").expect("Failed to create a.txt");
+    let locked = box_dir.join("locked.txt");
+    std::fs::write(&locked, "bye").expect("Failed to create locked.txt");
+    let _hold = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&locked)
+        .expect("Failed to lock file");
+
+    let fs = LocalFileSystem::new();
+    let (outcome, result) =
+        fs.delete_items_permanently_partial(std::slice::from_ref(&box_dir), None, None, None, None);
+
+    let Err(AppError::ItemsNotDeletedInUse { names, apps }) = &result else {
+        panic!(
+            "ロック中の子を持つフォルダーの恒久削除は使用中として名指しで失敗するはず: {result:?}"
+        );
+    };
+    assert!(names.contains("box"), "names={names}");
+    assert!(
+        apps.contains(&format!("PID {}", std::process::id())),
+        "apps={apps}"
+    );
+    assert!(!a.exists(), "ロックされていない配下は消える");
+    assert!(locked.exists(), "ロックされた配下は残る");
+    assert!(
+        box_dir.exists(),
+        "前提: 空にならなかったフォルダー自身は残る"
+    );
+    assert!(
+        outcome.deleted_any,
+        "配下だけでも消えたなら実体は変わっているはず"
+    );
+}
+
+/// 1 件だけをごみ箱送りで削除し、それがロック中なら `ItemsNotDeletedInUse` で失敗し、
+/// ファイルは残る（#1348）。
+#[test]
+fn deleting_a_single_locked_item_is_not_ok() {
+    use crate::domain::error::AppError;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let _com = ComScope::new();
+    let temp_dir = recycle_bin::temp_dir();
+    let temp_path = temp_dir.path();
+
+    let locked = temp_path.join("locked.txt");
+    File::create(&locked).expect("Failed to create file");
+    let _hold = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&locked)
+        .expect("Failed to lock file");
+
+    let fs = LocalFileSystem::new();
+    let (_trash, result) = Recycled::send(&fs, std::slice::from_ref(&locked));
+
+    let Err(AppError::ItemsNotDeletedInUse { names, apps }) = &result else {
+        panic!("ロック中の単体削除は使用中として名指しで失敗するはず: {result:?}");
+    };
+    assert!(names.contains("locked.txt"), "names={names}");
+    assert!(
+        apps.contains(&format!("PID {}", std::process::id())),
+        "apps={apps}"
+    );
+    assert!(locked.exists(), "ロックされた項目は残る");
+}
+
+/// `open_write` がロックされた既存ファイルへ書こうとすると、Restart Manager が保持者を
+/// 名指しした `AppError::FileInUse` で失敗すること（#1348）。
+///
+/// `File::create` は `share_mode(0)` で開いたファイルに対して `ERROR_SHARING_VIOLATION` を
+/// 返す。従来はここが生の `AppError::Io` に潰れていた。
+#[test]
+fn open_write_on_a_locked_file_is_file_in_use() {
+    use crate::domain::error::AppError;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let temp_dir = TempDir::new().expect("temp dir");
+    let path = temp_dir.path().join("locked.txt");
+    std::fs::write(&path, b"x").expect("write");
+    let _hold = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&path)
+        .expect("lock file");
+
+    let fs = LocalFileSystem::new();
+    let result = fs.open_write(&path, None, None, None);
+
+    let Err(AppError::FileInUse { name, apps }) = result else {
+        panic!("ロックされたファイルへの書き込みは使用中として失敗するはず");
+    };
+    assert_eq!(name, "locked.txt");
+    assert!(
+        apps.contains(&format!("PID {}", std::process::id())),
+        "apps={apps}"
+    );
 }
 
 #[test]

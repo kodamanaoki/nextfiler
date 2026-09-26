@@ -210,6 +210,10 @@ op 種別が元の操作と同じなので「取り消し」とは出ない—�
 **運ばれなかった項目の名前と出所は `display_safe` を通す**（#1987）。`UnfinishedItem::name` は未加工の
 表示名で、`U+202E` を含むと EDIT の中で後続の理由まで逆順に見え、エラーを確かめる画面で偽装が成立する。
 
+**使用中で失敗した項目の理由は、保持者つきの訳せる文言になる**（#1348）。ローカル転送の失敗は
+OS の文言をそのまま出す（`FailureDetail::Raw`）が、Restart Manager が保持者を引けた行だけは
+`FailureDetail::Localized`（`transfer-report-detail-in-use`。OS の文言＋「アプリ名 (PID n)」）で運ぶ。
+
 **文言は記録時のロケールで凍る。** 種別・対象・エラー本文はすべて解決済みの文字列（エラー本文は
 モーダルが出す `ErrorPresenter::localize` と同じもの）。結末の 4 値だけは `JobOutcome` のまま持ち、
 一覧を組むたびに `fl!` で解決する（通知履歴の `ToastKind` と同じ扱い）。

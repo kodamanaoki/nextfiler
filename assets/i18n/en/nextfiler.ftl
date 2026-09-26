@@ -1000,6 +1000,19 @@ error-untrashable-name = These items cannot be moved to the recycle bin: {$names
 # that they were not deleted.
 error-items-not-deleted = These items were not deleted: {$names}
     They may already be gone, or another app may be using them.
+# Items that were not deleted, naming the apps Restart Manager found holding them open (#1348).
+# Restart Manager reports who has the file open, not necessarily the reason it could not be
+# deleted (access denied can also be an ACL issue), so the wording does not assert the cause.
+error-items-not-deleted-in-use = These items were not deleted: {$names}
+    They are open in:
+    {$apps}
+    Closing the app may let you delete them.
+# The non-shell Win32 path (deleting/renaming an abnormal name, creating for an overwrite) failed
+# with a sharing-violation code and Restart Manager could name who holds it (#1348). Access
+# denied is excluded — it can also be an ACL issue, so the cause cannot be asserted
+# (`restart_manager::is_sharing_code`. #1348 self-review M2).
+error-file-in-use = {$name} is in use by: {$apps}
+    Close the app and try again.
 # Items a copy/move/duplicate could not transfer (#1720). The body does not name the verb —
 # the title already carries it, and all three entry points return this one error.
 error-items-not-transferred = These items were not transferred: {$names}
@@ -2046,6 +2059,8 @@ transfer-report-summary = { $count } item(s) were not transferred. Check the one
 transfer-report-retry = &Retry
 # Reason for items dropped before, or rejected when, handing them to the shell.
 transfer-report-detail-not-queued = Could not start the transfer
+# An in-use failure for which Restart Manager could name who holds it (#1348).
+transfer-report-detail-in-use = {$reason} (open in: {$apps})
 
 # CSV/TSV export of the listing (#1366).
 op-export-list-title = Export File List

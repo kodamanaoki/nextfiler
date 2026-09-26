@@ -10,6 +10,7 @@ use crate::infrastructure::local_filesystem::validation;
 use crate::infrastructure::local_filesystem::win32_error_codes;
 use crate::infrastructure::local_filesystem::win32_error_codes::PostItemVerdict;
 use crate::infrastructure::process_launch::to_wide;
+use crate::infrastructure::restart_manager;
 use crate::infrastructure::win32_path;
 use std::cell::RefCell;
 use std::os::windows::ffi::OsStrExt;
@@ -893,7 +894,7 @@ fn transfer_items(
     // **畳むのは 1 回だけ**。`match_key` は 1 件ごとに `GetLongPathNameW` を呼ぶので、
     // 900 件スキップした転送で 2 度組むとそのぶん往復が増える。
     let folded = fold_verdicts(&verdicts.borrow());
-    let sink_unfinished = unfinished_from_verdicts(&folded);
+    let sink_unfinished = unfinished_from_verdicts(&folded, &top_levels, &dest);
     // 置き場所は**シェルが実際に作った宛先**から導く（#2257。[`ShellPlacements`]）。
     let captured = captured.borrow();
     let placements = ShellPlacements::new(&dest, &captured);
@@ -1153,6 +1154,39 @@ fn tail_names(src: &Path, depth: usize) -> Vec<String> {
     names
 }
 
+/// `src` が転送先で作られるはずのパスを、投入時トップレベル項目から組み立てる（#1348）。
+///
+/// # なぜ組む必要があるのか
+///
+/// `IFileOperationProgressSink` の Post イベントは常に**転送元**（`src`）しか運ばない
+/// （実測。[`hresult_detail`] の呼び出し元と同じ顛末バッファを見ている）。ところが
+/// `COPYENGINE_E_SHARING_VIOLATION_DEST` / `COPYENGINE_E_ACCESS_DENIED_DEST` が握っている
+/// ロックは**宛先**側にあるため、`src` を Restart Manager へ照会しても何も引っかからない。
+/// 宛先はシェルへ渡す前に決まっている情報（投入時トップレベル項目とその宛先フォルダー）から
+/// 機械的に再構成できるので、ここで組む。
+///
+/// [`TopLevels::owner_of`] と同じ同一性判定（表記違いを [`match_key`] で吸収）で owner を
+/// 引き当て、宛先直下での名前（owner が指定名（`copy_name`。[`intended_dest`] と同じ規則）を
+/// 持っていればそれ、無ければ `src` 側（シェルが通知した長形）の**実名**）を `dest_dir` の下へ足し、owner から
+/// `src` までの中間セグメントをそのまま積む。
+///
+/// `src` がどの投入時トップレベル項目にも属さなければ [`None`]（本来起こらないが、起きたときに
+/// 他人の配下を推測で指すよりは何も照会しない側を選ぶ）。
+fn expected_dest(top_levels: &TopLevels, dest_dir: &Path, src: &Path) -> Option<PathBuf> {
+    let (top, depth) = top_levels.owner_of(src)?;
+    let mut names = tail_names(src, depth).into_iter();
+    // owner の名前は `src` 側（シェルが通知した長形の実名）から取る。`top.0` は選択時の表記の
+    // ままで、8.3 短縮名（`LONGFI~1.TXT`）や大文字小文字違いがありうる——そこから組むと
+    // シェルが実際に扱う宛先とは別のパスを照会する（PR#2286 のレビュー指摘 P2）。
+    let real_top_name = names.next()?;
+    let top_name = top.1.clone().unwrap_or(real_top_name);
+    let mut dest = dest_dir.join(top_name);
+    for seg in names {
+        dest = dest.join(seg);
+    }
+    Some(dest)
+}
+
 /// owner の**親から見た** `src` の置き場所（`src` 自身の名前は含まない）。`depth` は
 /// [`TopLevels::owner_of`] の段数。
 ///
@@ -1273,23 +1307,92 @@ impl<'a> ShellPlacements<'a> {
     }
 }
 
-/// 畳んだ顛末から、届かなかった項目の列を組む（#1904）。
+/// 使用中コードの失敗で保持者を名指しできたときの i18n キー（#1348）。
+///
+/// テスト側もこの定数越しに比較する——`assert_eq!` の期待値に生のキー文字列を直書きすると
+/// i18n の走査ガード（`i18n_key_expectation_test`）に引っかかる（`fl!` はローダー未初期化の
+/// ときだけキーを返すため、期待値も生成側と同じソースから取る規約）。
+pub(crate) const TRANSFER_REPORT_DETAIL_IN_USE_KEY: &str = "transfer-report-detail-in-use";
+
+/// 1 回の転送で Restart Manager へ照会するパスの上限（#1348）。
+///
+/// [`restart_manager::holders_for_failures`] の上限と同じ考え方——一括転送は数百件になり
+/// 得るが、利用者へ見せられるのは一言に収まる数件で、照会自体はプロセス列挙を伴う相応に
+/// 重い呼び出し。ここでは 1 項目につき最大 2 パス（src と想定宛先）照会しうるので、上限は
+/// パスの延べ本数（項目数ではない）で数える。
+const MAX_LOCK_QUERIES: usize = 10;
+
+/// 畳んだ顛末から、届かなかった項目の列を組む（#1904 / #1348）。
 ///
 /// **[`PostItemVerdict::Transferred`] はここで落とす。** sink は運べた項目も顛末バッファへ
 /// 入れる——入れないと `COPYENGINE_S_PENDING`（確認 UI の表示中）が最後のイベントとして
 /// 残り、**運べた項目が理由「不明」で一覧に並ぶ**（PR#1915 の実機検証で発覚）。
 /// 除外は「最後のイベントで確定させた後」でなければ意味を持たない。
-fn unfinished_from_verdicts(folded: &[(PathBuf, PostItemVerdict, u32)]) -> Vec<UnfinishedItem> {
+///
+/// # 使用中コードは Restart Manager で保持者を名指しする（#1348）
+///
+/// `hr` が [`restart_manager::is_in_use_code`] に当たる失敗だけ、以下の順で照会先を選ぶ:
+///
+/// - `COPYENGINE_E_*_DEST`（宛先が排他ロック / アクセス拒否）: [`expected_dest`] で組んだ
+///   想定宛先**だけ**。Post イベントは `src` しか運ばないが、握られているのは宛先側。
+/// - `COPYENGINE_E_*_SRC`（転送元が排他ロック / アクセス拒否）: `src` だけ。
+/// - それ以外（Win32 生コード 32/33/5 とその HRESULT 形）: どちらが握っているか分からない
+///   ので `src` → 想定宛先の順に照会し、最初に保持者が取れたほうを採る。
+///
+/// 保持者が 1 件も取れなければ（照会失敗・対応コードでない・owner を特定できない・誰も
+/// 掴んでいない）従来どおり [`FailureDetail::Raw`]（生の HRESULT 文言）へ落ちる。
+fn unfinished_from_verdicts(
+    folded: &[(PathBuf, PostItemVerdict, u32)],
+    top_levels: &TopLevels,
+    dest_dir: &Path,
+) -> Vec<UnfinishedItem> {
+    use crate::infrastructure::local_filesystem::win32_error_codes::{
+        COPYENGINE_E_ACCESS_DENIED_DEST, COPYENGINE_E_ACCESS_DENIED_SRC,
+        COPYENGINE_E_SHARING_VIOLATION_DEST, COPYENGINE_E_SHARING_VIOLATION_SRC,
+    };
+
+    let mut queries_left = MAX_LOCK_QUERIES;
     folded
         .iter()
         .filter_map(|(src, verdict, hr)| {
             let kind = match verdict {
                 PostItemVerdict::Transferred => return None,
                 PostItemVerdict::Skipped => UnfinishedKind::Skipped,
-                PostItemVerdict::Failed => UnfinishedKind::Failed {
-                    // OS が名乗った文言はそのまま出す（訳せない）。
-                    detail: FailureDetail::Raw(hresult_detail(*hr)),
-                },
+                PostItemVerdict::Failed => {
+                    let holders = if restart_manager::is_in_use_code(*hr) {
+                        let dest_only = *hr == COPYENGINE_E_SHARING_VIOLATION_DEST
+                            || *hr == COPYENGINE_E_ACCESS_DENIED_DEST;
+                        let src_only = *hr == COPYENGINE_E_SHARING_VIOLATION_SRC
+                            || *hr == COPYENGINE_E_ACCESS_DENIED_SRC;
+                        let mut candidates: Vec<PathBuf> = Vec::new();
+                        if !dest_only {
+                            candidates.push(src.clone());
+                        }
+                        if dest_only || !src_only {
+                            candidates.extend(expected_dest(top_levels, dest_dir, src));
+                        }
+                        query_lock_holders(&mut queries_left, &candidates)
+                    } else {
+                        Vec::new()
+                    };
+                    let detail = if holders.is_empty() {
+                        // OS が名乗った文言はそのまま出す（訳せない）。
+                        FailureDetail::Raw(hresult_detail(*hr))
+                    } else {
+                        FailureDetail::Localized {
+                            key: TRANSFER_REPORT_DETAIL_IN_USE_KEY,
+                            args: vec![
+                                ("reason", hresult_detail(*hr).into()),
+                                (
+                                    "apps",
+                                    crate::domain::file_system::format_lock_holders(&holders)
+                                        .into(),
+                                ),
+                            ],
+                        }
+                    };
+                    UnfinishedKind::Failed { detail }
+                }
                 // 保留のまま結末が来なかった項目。**「運べた」へ倒さない**——
                 // 在ること≠届くこと（#1659 と同じ規約）。
                 PostItemVerdict::Pending => UnfinishedKind::Unknown,
@@ -1297,6 +1400,28 @@ fn unfinished_from_verdicts(folded: &[(PathBuf, PostItemVerdict, u32)]) -> Vec<U
             Some(UnfinishedItem::from_path(src.clone(), kind))
         })
         .collect()
+}
+
+/// `candidates` を順に Restart Manager へ照会し、最初に保持者が取れたものを返す。
+///
+/// `queries_left` は呼び出し元が持つ残り照会回数（[`MAX_LOCK_QUERIES`]）で、1 パス照会する
+/// たびに減らす。尽きたら以降は照会せず空を返す——複数の失敗項目にまたがる上限なので、
+/// 呼び出し元が同じカウンタを使い回す。
+fn query_lock_holders(
+    queries_left: &mut usize,
+    candidates: &[PathBuf],
+) -> Vec<crate::domain::file_system::LockHolder> {
+    for path in candidates {
+        if *queries_left == 0 {
+            break;
+        }
+        *queries_left -= 1;
+        let holders = restart_manager::locking_processes(path);
+        if !holders.is_empty() {
+            return holders;
+        }
+    }
+    Vec::new()
 }
 
 /// `PerformOperations` が成功したのに中断の印だけが立っていたとき、それをどう報告するか
@@ -2027,6 +2152,82 @@ mod tests {
         assert!(item.rel_dir.is_empty(), "{:?}", item.rel_dir);
     }
 
+    // ─── 想定宛先の組み立て（#1348）──────────────────────────────────────
+
+    /// トップレベル項目自身なら、想定宛先は宛先フォルダー直下のその名前。
+    #[test]
+    fn expected_dest_of_a_top_level_item_is_directly_under_dest() {
+        let tops = unnamed(&["C:\\src\\file.txt"]);
+        let dest = expected_dest(&tops, Path::new("C:\\dest"), Path::new("C:\\src\\file.txt"));
+        assert_eq!(dest, Some(PathBuf::from("C:\\dest\\file.txt")));
+    }
+
+    /// トップレベル項目の配下は、宛先の下にトップレベルの名前を挟んだ場所。
+    #[test]
+    fn expected_dest_of_a_descendant_is_under_the_top_level_name() {
+        let tops = unnamed(&["C:\\src\\box"]);
+        let dest = expected_dest(
+            &tops,
+            Path::new("C:\\dest"),
+            Path::new("C:\\src\\box\\inner\\b.txt"),
+        );
+        assert_eq!(dest, Some(PathBuf::from("C:\\dest\\box\\inner\\b.txt")));
+    }
+
+    /// 指定名が無いとき、宛先直下の名前は**選択時の表記ではなくシェルが通知した `src` 側の
+    /// 実名**から取る（PR#2286 のレビュー指摘 P2）。選択時の表記は 8.3 短縮名や大文字小文字
+    /// 違いでありうる——ここでは大文字小文字違いで、表記どおりに組むと別のパスを照会する。
+    #[test]
+    fn expected_dest_takes_the_top_level_name_from_the_notified_src() {
+        let tops = unnamed(&["C:\\src\\LONGFI~1.TXT"]);
+        let dest = expected_dest(
+            &tops,
+            Path::new("C:\\dest"),
+            Path::new("C:\\src\\longfi~1.txt"),
+        );
+        assert_eq!(dest, Some(PathBuf::from("C:\\dest\\longfi~1.txt")));
+    }
+
+    /// どのトップレベル項目にも属さない `src` は組めない。他人の配下を推測で指すより、
+    /// 何も照会しない側を選ぶ。
+    #[test]
+    fn expected_dest_of_an_unrelated_path_is_none() {
+        let tops = unnamed(&["C:\\src\\box"]);
+        let dest = expected_dest(&tops, Path::new("C:\\dest"), Path::new("C:\\other\\a.txt"));
+        assert_eq!(dest, None);
+    }
+
+    /// 指定名（`copy_name`。#1479）で運んだトップレベル項目は、宛先直下でその指定名を名乗る
+    /// ——出所の実名のままでは、宛先で名前が変わる転送（別名コピー等）で組んだ想定宛先が
+    /// 実際にシェルが使う名前と食い違う（#1348 self-review M1）。
+    #[test]
+    fn expected_dest_uses_the_copy_name_when_given() {
+        let tops = TopLevels::new(vec![(
+            PathBuf::from("C:\\src\\a.txt"),
+            Some("a_1.txt".to_string()),
+        )]);
+        let dest = expected_dest(&tops, Path::new("C:\\dest"), Path::new("C:\\src\\a.txt"));
+        assert_eq!(dest, Some(PathBuf::from("C:\\dest\\a_1.txt")));
+    }
+
+    /// 指定名を持つトップレベル項目の配下も、指定名を挟んだ場所になる。
+    #[test]
+    fn expected_dest_of_a_descendant_uses_the_copy_name_of_its_top_level() {
+        let tops = TopLevels::new(vec![(
+            PathBuf::from("C:\\src\\box"),
+            Some("box_renamed".to_string()),
+        )]);
+        let dest = expected_dest(
+            &tops,
+            Path::new("C:\\dest"),
+            Path::new("C:\\src\\box\\inner\\b.txt"),
+        );
+        assert_eq!(
+            dest,
+            Some(PathBuf::from("C:\\dest\\box_renamed\\inner\\b.txt"))
+        );
+    }
+
     /// 配下の葉は、**トップレベルの親から見た置き場所**を持つ（自分の名前は含まない）。
     /// ここが空だと、再試行が宛先直下へ落ちて階層が潰れる。
     #[test]
@@ -2352,10 +2553,12 @@ mod tests {
         ];
         let folded = fold_verdicts(&raw);
         assert_eq!(folded[0].1, PostItemVerdict::Transferred, "最後が結末");
+        let tops = TopLevels::new(Vec::new());
+        let dest = Path::new("C:\\dest");
         assert!(
-            unfinished_from_verdicts(&folded).is_empty(),
+            unfinished_from_verdicts(&folded, &tops, dest).is_empty(),
             "運べた項目が一覧に残っている: {:?}",
-            unfinished_from_verdicts(&folded)
+            unfinished_from_verdicts(&folded, &tops, dest)
         );
     }
 
@@ -2388,7 +2591,8 @@ mod tests {
             // 運べた項目はここには来ない（sink が `captured` へ回す）が、写像としても落とす。
             ev("C:\\s\\ok.txt", PostItemVerdict::Transferred, 0),
         ];
-        let out = unfinished_from_verdicts(&folded);
+        let tops = TopLevels::new(Vec::new());
+        let out = unfinished_from_verdicts(&folded, &tops, Path::new("C:\\dest"));
         let kinds: Vec<_> = out
             .iter()
             .map(|u| (u.src.clone(), std::mem::discriminant(&u.kind)))

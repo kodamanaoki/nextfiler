@@ -1251,6 +1251,44 @@ impl FailureDetail {
     }
 }
 
+/// 削除・上書き失敗の原因になり得る、ファイルを掴んでいるプロセス 1 件（#1348）。
+///
+/// infrastructure の Restart Manager 照会が引く。名前が取れないケース（サービス等）もある
+/// ため `name` は空になり得る——表示側は [`format_lock_holders`] で `"PID n"` に落とす。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LockHolder {
+    pub pid: u32,
+    pub name: String,
+}
+
+/// [`LockHolder`] の一覧を、利用者への一言で表示できる形へ畳む。
+///
+/// 各要素は `"名前 (PID n)"`。名前が空（前後の空白を落として空）なら `"PID n"` だけにする
+/// ——Restart Manager がサービスやシステムプロセスに空文字列を返すことがあるため。
+/// 5 件を超えたら先頭 5 件までにして `", …"` を付ける。ロックしているプロセスは Explorer の
+/// 複数タブや常駐ツールで簡単に 2 桁になり得るので、一言に収まらない一覧をそのまま並べると
+/// 本来伝えたい「開いているものを閉じてほしい」が読めなくなる。
+pub fn format_lock_holders(holders: &[LockHolder]) -> String {
+    const MAX_SHOWN: usize = 5;
+    let truncated = holders.len() > MAX_SHOWN;
+    let shown = &holders[..holders.len().min(MAX_SHOWN)];
+    let mut parts: Vec<String> = shown
+        .iter()
+        .map(|h| {
+            let name = h.name.trim();
+            if name.is_empty() {
+                format!("PID {}", h.pid)
+            } else {
+                format!("{} (PID {})", name, h.pid)
+            }
+        })
+        .collect();
+    if truncated {
+        parts.push("…".to_string());
+    }
+    parts.join(", ")
+}
+
 /// ネイティブコピー 1 回ぶんの実績（#1720 / #1854 / #1904）。
 ///
 /// [`WritableFileSystem::copy_items_partial`] が返す。**方針は載せない**——ここに在るのは
@@ -3507,5 +3545,39 @@ mod tests {
             (ResourceKey::Instance(a), ResourceKey::Instance(b)) => assert_ne!(a, b),
             other => panic!("Instance キーが得られるはず: {other:?}"),
         }
+    }
+
+    // ---- format_lock_holders（#1348）----
+
+    fn holder(pid: u32, name: &str) -> LockHolder {
+        LockHolder {
+            pid,
+            name: name.to_string(),
+        }
+    }
+
+    #[test]
+    fn format_lock_holders_shows_one_holder() {
+        assert_eq!(
+            format_lock_holders(&[holder(1234, "explorer.exe")]),
+            "explorer.exe (PID 1234)"
+        );
+    }
+
+    /// 名前が空（空白のみ含む）なら PID だけにする。
+    #[test]
+    fn format_lock_holders_falls_back_to_pid_when_name_is_empty() {
+        assert_eq!(format_lock_holders(&[holder(42, "")]), "PID 42");
+        assert_eq!(format_lock_holders(&[holder(42, "   ")]), "PID 42");
+    }
+
+    /// 5 件を超えたら先頭 5 件までにして打ち切りを示す。
+    #[test]
+    fn format_lock_holders_truncates_after_five() {
+        let holders: Vec<LockHolder> = (1..=6).map(|i| holder(i, &format!("proc{i}"))).collect();
+        assert_eq!(
+            format_lock_holders(&holders),
+            "proc1 (PID 1), proc2 (PID 2), proc3 (PID 3), proc4 (PID 4), proc5 (PID 5), …"
+        );
     }
 }

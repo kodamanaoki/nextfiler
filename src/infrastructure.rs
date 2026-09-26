@@ -63,6 +63,7 @@ pub mod rest_cloud_filesystem;
 /// フラット id 系 REST provider（Box / Google Drive）共通の契約テストハーネス（#711）。
 #[cfg(test)]
 pub mod rest_cloud_test_support;
+pub mod restart_manager;
 pub mod s3_filesystem;
 pub mod search_filesystem;
 pub mod section_root_filesystem;

@@ -3,6 +3,15 @@ pub const HRESULT_SHELL_CANCELLED: u32 = 0x80270000;
 /// ERROR_CANCELLED をHRESULTでラップした値
 pub const HRESULT_USER_CANCELLED: u32 = 0x800704C7;
 
+/// `IFileOperationProgressSink` の Post イベントが握る、共有違反・アクセス拒否の
+/// 転送元・転送先を示す `COPYENGINE_E_*`（#1348）。[`crate::infrastructure::restart_manager`]
+/// と [`crate::infrastructure::local_filesystem::transfer`] の両方が同じ意味で使うので、
+/// ここへ 1 か所だけ置く（重複すると片方だけ直しても検査が緑になる）。
+pub const COPYENGINE_E_SHARING_VIOLATION_SRC: u32 = 0x8027_0027;
+pub const COPYENGINE_E_SHARING_VIOLATION_DEST: u32 = 0x8027_0028;
+pub const COPYENGINE_E_ACCESS_DENIED_SRC: u32 = 0x8027_0021;
+pub const COPYENGINE_E_ACCESS_DENIED_DEST: u32 = 0x8027_0022;
+
 /// HRESULTがユーザーによるキャンセル操作を示すか判定する
 pub fn is_cancelled(code: u32) -> bool {
     code == HRESULT_SHELL_CANCELLED || code == HRESULT_USER_CANCELLED
