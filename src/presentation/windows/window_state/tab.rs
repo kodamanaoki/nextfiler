@@ -138,7 +138,7 @@ pub struct Tab {
     /// 投入したときだけ立てる。[`pending_advance_landing`](Self::pending_advance_landing) と
     /// 同じく job で照合し、別ジョブの完了では捨てる。
     /// [`DirectoryListingController::handle_list_dir_complete`] の `Err` 腕がこれを消費し、
-    /// 記憶を [`HistoryManager::forget_drive_dir`](crate::application::history_manager::HistoryManager::forget_drive_dir)
+    /// 記憶がまだ試した値なら [`HistoryManager::forget_drive_dir_if`](crate::application::history_manager::HistoryManager::forget_drive_dir_if)
     /// で消してから `root` へ退避する。
     ///
     /// [`NavigationController::navigate_to_drive`]:
@@ -155,8 +155,12 @@ pub struct PendingDriveFallback {
     pub job: JobId,
     /// 退避先のドライブルート。
     pub root: VirtualPath,
-    /// 対象のドライブ文字（`history_manager.forget_drive_dir` へ渡す）。
+    /// 対象のドライブ文字（`history_manager.forget_drive_dir_if` へ渡す）。
     pub drive: char,
+    /// この入場で使った記録の値（`HistoryManager::drive_dir` の戻り値そのまま）。失敗時は
+    /// 記録がまだこの値のときだけ消す——列挙中に別のタブが同じドライブで記録を更新して
+    /// いれば、それは新しい有効な記録なので残す。
+    pub remembered: String,
 }
 
 /// タブ単位の属性の器（#1395）。

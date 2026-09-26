@@ -597,11 +597,9 @@ impl NavigationController {
             );
             return;
         };
-        let remembered = state
-            .services
-            .history_manager
-            .drive_dir(drive)
-            .map(|s| VirtualPath::from_string(&s));
+        // 記録の値は退避印へそのまま載せる（失敗時に「まだこの値か」で照合して消すため）。
+        let remembered_raw = state.services.history_manager.drive_dir(drive);
+        let remembered = remembered_raw.as_deref().map(VirtualPath::from_string);
         let enabled = state
             .services
             .config_repository
@@ -643,7 +641,12 @@ impl NavigationController {
             if let Some(job) = tab.in_flight_listing
                 && Some(job) != before
             {
-                tab.pending_drive_fallback = Some(PendingDriveFallback { job, root, drive });
+                tab.pending_drive_fallback = Some(PendingDriveFallback {
+                    job,
+                    root,
+                    drive,
+                    remembered: remembered_raw.unwrap_or_default(),
+                });
             }
         }
     }
@@ -1783,6 +1786,10 @@ mod tests {
             assert_eq!(fallback.job, job);
             assert_eq!(fallback.root, physical(r"D:\"));
             assert_eq!(fallback.drive, 'D');
+            assert_eq!(
+                fallback.remembered, "D:\\Projects",
+                "失敗時に照合するため、使った記録の値を載せる"
+            );
         }
 
         /// 同じドライブを選び直したとき（#972）はルートへ行き、退避印は付かない

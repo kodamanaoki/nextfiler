@@ -145,13 +145,23 @@ impl HistoryManager {
             .flatten()
     }
 
-    /// ドライブ `drive`（大小文字は区別しない）の記録を消す（#1350）。取り外し・切断など、
-    /// 記録先が信用できなくなったときに呼ぶ。
-    pub fn forget_drive_dir(&self, drive: char) {
+    /// ドライブ `drive`（大小文字は区別しない）の記録が**まだ `expected` のときだけ**消す
+    /// （#1350）。消したら `true`。
+    ///
+    /// 失敗した入場（`expected` へ向かった列挙）を片付ける側はこちらを使う。列挙の最中に
+    /// 別のタブが同じドライブの別の場所へ移って記録を更新していることがあり、無条件に消すと
+    /// その新しい有効な記録まで失う。比較と消去は同じロックの中で行う。
+    pub fn forget_drive_dir_if(&self, drive: char, expected: &str) -> bool {
         let key = drive.to_ascii_uppercase();
-        let _ = self.with_drive_dirs_lock(|dirs| {
-            dirs.remove(&key);
-        });
+        self.with_drive_dirs_lock(|dirs| {
+            if dirs.get(&key).is_some_and(|current| current == expected) {
+                dirs.remove(&key);
+                true
+            } else {
+                false
+            }
+        })
+        .unwrap_or(false)
     }
 
     pub fn load_state(&self, config: &HistoryConfig) -> Result<(), AppError> {
@@ -436,14 +446,19 @@ mod tests {
         assert_eq!(manager.drive_dir('c'), Some("C:\\Windows".to_string()));
     }
 
+    /// 記録が期待した値のときだけ消す。別の値へ更新済みなら残す（PR#2287 P2——失敗した
+    /// 古い入場の片付けが、別のタブが記録した新しい有効な値を消さない）。
     #[test]
-    fn drive_dir_forget_removes_the_entry() {
+    fn drive_dir_forget_if_removes_only_the_expected_value() {
         let manager = HistoryManager::new();
         manager
             .record_drive_dir('D', "D:\\Projects".to_string())
             .unwrap();
-        manager.forget_drive_dir('d');
 
+        assert!(!manager.forget_drive_dir_if('d', "D:\\Old"));
+        assert_eq!(manager.drive_dir('D'), Some("D:\\Projects".to_string()));
+
+        assert!(manager.forget_drive_dir_if('d', "D:\\Projects"));
         assert_eq!(manager.drive_dir('D'), None);
     }
 

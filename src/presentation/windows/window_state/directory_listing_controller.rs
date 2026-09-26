@@ -1746,11 +1746,14 @@ impl DirectoryListingController {
                     let missing =
                         crate::presentation::utils::presence_from_app_error(&e).is_missing();
                     let denied = matches!(e.root_cause(), AppError::PermissionDenied(_));
+                    // 消すのは記録が**まだこの入場で使った値のとき**だけ。列挙の最中に別のタブが
+                    // 同じドライブの別の場所へ移って記録を更新していれば、それは新しい有効な
+                    // 記録なので残す（比較と消去は `forget_drive_dir_if` のロック内で行う）。
                     if missing || denied {
                         state
                             .services
                             .history_manager
-                            .forget_drive_dir(fallback.drive);
+                            .forget_drive_dir_if(fallback.drive, &fallback.remembered);
                     }
                     let tab = &state.ui.pane_manager.panes[pane_idx].tabs[tab_idx];
                     let active_tab_idx = state.ui.pane_manager.panes[pane_idx].active_tab_index();
@@ -5153,6 +5156,7 @@ mod tests {
                     job,
                     root: root.clone(),
                     drive: 'C',
+                    remembered: "C:\\gone".to_string(),
                 },
             );
         }
@@ -5195,11 +5199,13 @@ mod tests {
 
     /// 退避印の付いた記憶先（`L:\share`）の列挙を `err` で失敗させ、(記憶の残り, 退避の
     /// 列挙が投入されたか) を返す。`hidden` なら印の付いたタブを隠れたタブにし、`locked` なら
-    /// そのタブをロック（#1395）しておく。
+    /// そのタブをロック（#1395）しておく。`memory_now` は失敗が届いた時点の記録の値で、
+    /// `L:\share` 以外なら列挙の最中に別のタブが記録を更新した状況になる。
     fn fail_marked_drive_listing(
         err: AppError,
         hidden: bool,
         locked: bool,
+        memory_now: &str,
     ) -> (Option<String>, bool) {
         let mut state = create_test_state();
         let _rx = crate::presentation::windows::window_state::pane_test_support::attach_listing_job_manager(&mut state);
@@ -5207,7 +5213,7 @@ mod tests {
         state
             .services
             .history_manager
-            .record_drive_dir('L', r"L:\share".to_string())
+            .record_drive_dir('L', memory_now.to_string())
             .unwrap();
         let tab_idx = if hidden {
             state.ui.pane_manager.panes[0]
@@ -5225,6 +5231,7 @@ mod tests {
                     job,
                     root: VirtualPath::from_physical(PathBuf::from(r"L:\")),
                     drive: 'L',
+                    remembered: r"L:\share".to_string(),
                 },
             );
         }
@@ -5252,15 +5259,20 @@ mod tests {
     /// ときだけ。記憶を消すのは「確かに無い」と「権限が無い」（恒久的に入れない記憶先に
     /// 閉じ込められないため）。通信断など確かに無いと言えない失敗では、ルートの列挙でもう一度
     /// タイムアウトを待たせないよう退避せず、一時的な断で記憶も失わない。
+    ///
+    /// 消すのは記録が**まだ試した値のとき**だけ。列挙の最中に別のタブが同じドライブで記録を
+    /// 更新していれば（「別タブが更新済み」）、それは新しい有効な記録なので残す（PR#2287 P2）。
     #[test]
     fn failed_drive_memory_listing_falls_back_only_when_missing_active_and_unlocked() {
         let not_found = || AppError::PathNotFound(r"L:\share".to_string());
+        let tried = r"L:\share";
         let cases = [
             (
                 "通信断",
                 AppError::Io(std::io::Error::other("network name is no longer available")),
                 false,
                 false,
+                tried,
                 Some(r"L:\share".to_string()),
                 false,
             ),
@@ -5269,15 +5281,26 @@ mod tests {
                 AppError::PermissionDenied(r"L:\share".to_string()),
                 false,
                 false,
+                tried,
                 None,
                 false,
             ),
-            ("隠れたタブ", not_found(), true, false, None, false),
-            ("ロック中", not_found(), false, true, None, false),
-            ("確かに無い", not_found(), false, false, None, true),
+            ("隠れたタブ", not_found(), true, false, tried, None, false),
+            ("ロック中", not_found(), false, true, tried, None, false),
+            ("確かに無い", not_found(), false, false, tried, None, true),
+            (
+                "別タブが更新済み",
+                not_found(),
+                false,
+                false,
+                r"L:\new",
+                Some(r"L:\new".to_string()),
+                true,
+            ),
         ];
-        for (label, err, hidden, locked, memory, fell_back) in cases {
-            let (actual_memory, actual_fell_back) = fail_marked_drive_listing(err, hidden, locked);
+        for (label, err, hidden, locked, memory_now, memory, fell_back) in cases {
+            let (actual_memory, actual_fell_back) =
+                fail_marked_drive_listing(err, hidden, locked, memory_now);
             assert_eq!(actual_memory, memory, "{label}: 記憶");
             assert_eq!(actual_fell_back, fell_back, "{label}: ルートへの退避");
         }
