@@ -574,6 +574,37 @@ pub unsafe fn handle(
                 }
             }
 
+            AppMessage::TabDroppedOnPane {
+                from_pane,
+                tab_index,
+                to_pane,
+                target,
+            } => {
+                if !state_ptr.is_null() {
+                    use crate::presentation::components::tab_control::TabDropTarget;
+                    use crate::presentation::keyboard::tab_ops::{self, TransferMode};
+                    // 行き先は `transfer_tab` が「もう一方のペイン」に決め打つので、帯が
+                    // 答えたペインが食い違うなら（同じペイン・3 枚目の帯）何もしない。
+                    if to_pane != from_pane && to_pane < 2 && from_pane < 2 {
+                        let (mode, insert_at) = match target {
+                            TabDropTarget::Slot(slot) => (TransferMode::Move, Some(slot)),
+                            // + は「新しいタブ」なので、挿す位置は新規タブと同じ設定に従う。
+                            TabDropTarget::NewTab => (TransferMode::Copy, None),
+                        };
+                        unsafe {
+                            tab_ops::transfer_tab(
+                                &mut *state_ptr,
+                                hwnd,
+                                from_pane,
+                                tab_index,
+                                mode,
+                                insert_at,
+                            );
+                        }
+                    }
+                }
+            }
+
             // ポップアップを開くアームは `&mut *state_ptr` を渡さない（#1725）。ハンドラーは
             // モーダルループを回し、その間に別の `AppMessage` が同じ `state_ptr` から
             // `&mut WindowState` を作って再入する。借用の区間割りは `popup_host` が持つ。

@@ -2303,7 +2303,8 @@ mod tests {
         for tab_count in 1..=4 {
             let locked = vec![false; tab_count];
             for tab_index in 0..tab_count {
-                for (item, _, enabled, _) in tab_menu_layout(tab_count, Some(tab_index), 1, &locked, 2)
+                for (item, _, enabled, _) in
+                    tab_menu_layout(tab_count, Some(tab_index), 1, &locked, 2)
                 {
                     match item.effect {
                         TabMenuEffect::CloseRange(range) => {

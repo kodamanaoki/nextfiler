@@ -27,6 +27,7 @@ mod scroll;
 mod spinner;
 mod state;
 
+pub use state::TabDropTarget;
 use state::{TabItem, TabState};
 
 /// ウィンドウクラス名。登録・生成・[`accessible`] のクラス照合の単一の定義元。
@@ -69,6 +70,86 @@ const DRAG_SWITCH_TIMER_ID: usize = 5;
 pub(crate) const NFTB_DRAG_OVER: u32 = WM_USER + 0x100;
 /// ファイルドラッグが帯から外れた / 終わった。滞留と hover を畳む。
 pub(crate) const NFTB_DRAG_LEAVE: u32 = WM_USER + 0x101;
+
+// ---- タブのペイン間ドラッグ（#1417）でバー同士がやり取りする private メッセージ ----
+//
+// 掴んだ側の帯がキャプチャを持ったまま、ポインタの下にある**反対ペインの帯**へ直接 Send する。
+// 相手の当たり判定（+ ボタンか、どのスロットか）は相手の帯が持つ——ファイルドラッグの
+// [`NFTB_DRAG_OVER`] と同じ分け方で、掴んだ側は相手の矩形も並びも知らない。親（メイン
+// ウィンドウ）を経由しないのは、ドラッグ中の目印は帯同士の見た目の話で `WindowState` を
+// 触る理由が無いため。確定（落とした）ときだけ親へ `AppMessage::TabDroppedOnPane` を送る。
+
+/// 反対ペインから掴まれたタブが帯の上を通過中。`lparam` は**受け側の**クライアント座標。
+///
+/// 戻り値は落とし先を [`encode_cross_drop`] で符号化したもの。受け側は目印（挿入位置の縦線 /
+/// + ボタンの hover）を出す。
+pub(crate) const NFTB_TAB_DRAG_OVER: u32 = WM_USER + 0x102;
+/// 反対ペインから掴まれたタブが帯から外れた / ドラッグが終わった。目印を畳む。
+pub(crate) const NFTB_TAB_DRAG_LEAVE: u32 = WM_USER + 0x103;
+
+/// [`NFTB_TAB_DRAG_OVER`] の戻り値の符号化。`0` は「落とせない」、`1` は + ボタン、
+/// スロット `i` は `i + 2`。[`encode_drag_hit`] と同じく `LRESULT(0)`（処理しなかった）を
+/// 有効な答えに使わない。
+fn encode_cross_drop(target: Option<TabDropTarget>) -> isize {
+    match target {
+        None => 0,
+        Some(TabDropTarget::NewTab) => 1,
+        Some(TabDropTarget::Slot(i)) => i as isize + 2,
+    }
+}
+
+/// [`encode_cross_drop`] の逆。
+fn decode_cross_drop(value: isize) -> Option<TabDropTarget> {
+    match value {
+        v if v <= 0 => None,
+        1 => Some(TabDropTarget::NewTab),
+        v => Some(TabDropTarget::Slot(v as usize - 2)),
+    }
+}
+
+/// スクリーン座標 `screen_pt` の下にある、`own` と**同じ親を持つ別の**タブバー（#1417）。
+///
+/// クラス名だけで判定すると、別プロセスの NextFiler（`new-window`）の帯まで拾う——
+/// そちらのペインへは `AppMessage` が届かない。親の一致で同じウィンドウの反対ペインに絞る。
+pub(crate) fn other_tab_bar_at(own: HWND, screen_pt: POINT) -> Option<HWND> {
+    use windows::Win32::UI::WindowsAndMessaging::GetParent;
+    let under = unsafe { WindowFromPoint(screen_pt) };
+    if under.0.is_null()
+        || under == own
+        || !crate::presentation::accessibility::bar::is_class(under, CLASS_NAME)
+    {
+        return None;
+    }
+    let parent_of = |hwnd| unsafe { GetParent(hwnd) }.ok();
+    (parent_of(under).is_some() && parent_of(under) == parent_of(own)).then_some(under)
+}
+
+/// 反対ペインの帯 `bar` に、スクリーン座標 `screen_pt` へ落としたときの行き先を尋ねる
+/// （[`NFTB_TAB_DRAG_OVER`]）。副作用として `bar` は目印を出す。
+pub(crate) fn query_cross_drop(bar: HWND, screen_pt: POINT) -> Option<TabDropTarget> {
+    use windows::Win32::Graphics::Gdi::ScreenToClient;
+    let mut pt = screen_pt;
+    unsafe {
+        let _ = ScreenToClient(bar, &mut pt);
+    }
+    let packed = ((pt.y as u16 as u32) << 16) | (pt.x as u16 as u32);
+    let answer = unsafe {
+        windows::Win32::UI::WindowsAndMessaging::SendMessageW(
+            bar,
+            NFTB_TAB_DRAG_OVER,
+            Some(WPARAM(0)),
+            Some(LPARAM(packed as i32 as isize)),
+        )
+    };
+    decode_cross_drop(answer.0)
+}
+
+/// 反対ペインの帯 `bar` の目印を畳ませる（[`NFTB_TAB_DRAG_LEAVE`]）。
+pub(crate) fn send_cross_leave(bar: HWND) {
+    unsafe {
+        windows::Win32::UI::WindowsAndMessaging::SendMessageW(bar, NFTB_TAB_DRAG_LEAVE, None, None);
+    }
+}
 
 /// [`NFTB_DRAG_OVER`] の戻り値の符号化（#1730）。`None`＝タブではない（+ ボタン・シェブロン・
 /// 窓の外）を `0`、タブ `i` を `i + 1` で表す。`LRESULT(0)` は「処理しなかった」とも読める値
@@ -277,6 +358,16 @@ impl TabControl {
                     event_handler::on_drag_leave(&mut *state_ptr, window);
                     LRESULT(0)
                 }
+                // 反対ペインから掴まれたタブの通過（#1417）。座標はこの帯のクライアント座標。
+                NFTB_TAB_DRAG_OVER => {
+                    let pt = event_handler::lparam_to_point(lparam);
+                    let target = event_handler::on_cross_drag_over(&mut *state_ptr, window, pt);
+                    LRESULT(encode_cross_drop(target))
+                }
+                NFTB_TAB_DRAG_LEAVE => {
+                    event_handler::on_cross_drag_leave(&mut *state_ptr, window);
+                    LRESULT(0)
+                }
                 WM_LBUTTONDOWN => {
                     event_handler::handle_lbutton_down(&mut *state_ptr, window, lparam)
                 }
@@ -348,6 +439,8 @@ impl TabControl {
     /// タブへ切り替える**ので、持ち越すと並びが変わった先の別のタブが表に出る。次の
     /// `NFTB_DRAG_OVER` で滞留を数え直させる。
     fn forget_press(&mut self) {
+        // 反対ペインへ運んでいる途中なら、相手の目印も畳ませる（#1417）。
+        event_handler::abandon_cross_drag(&mut self.state);
         self.state.drag = None;
         self.state.pressed_tab_index = None;
         self.state.press_origin = None;
@@ -1105,6 +1198,7 @@ mod tests {
             origin_x: 5,
             dx: 60,
             pointer_x: 65,
+            cross: None,
         });
 
         event_handler::handle_capture_changed(&mut tc.state, HWND(std::ptr::null_mut()));
@@ -1148,6 +1242,7 @@ mod tests {
                 origin_x: 5,
                 dx: 60,
                 pointer_x: 65,
+                cross: None,
             });
 
             match change {
@@ -1174,6 +1269,7 @@ mod tests {
             origin_x: 5,
             dx: 200,
             pointer_x: 205,
+            cross: None,
         });
 
         tc.move_tab(0, 2);
@@ -1914,6 +2010,194 @@ mod tests {
             encode_drag_hit(Some(0)),
             0,
             "先頭タブは「タブではない」と区別できなければならない"
+        );
+    }
+
+    // ===== タブのペイン間ドラッグ（#1417）=====
+
+    /// 挿入位置は「x より右に中心があるタブの手前」。幅がまちまちでも両端のスロットへ届く
+    /// （並べ替えの #901 で等幅だけのテストが端の欠陥を見逃した教訓）。
+    #[test]
+    fn cross_drop_slot_splits_each_tab_at_its_center_even_with_uneven_widths() {
+        let mut tc = wide_bar_with_abc();
+        tc.set_item_text(1, "a much longer caption here");
+        let layouts = &tc.state.layouts;
+        let widths: Vec<i32> = layouts
+            .iter()
+            .map(|l| l.tab_rect.right - l.tab_rect.left)
+            .collect();
+        assert!(
+            widths[1] > widths[0],
+            "幅が揃っていると境目の検証にならない"
+        );
+
+        let first = layouts[0].tab_rect;
+        let wide = layouts[1].tab_rect;
+        let last = layouts[2].tab_rect;
+        assert_eq!(
+            drag::cross_drop_slot(layouts, first.left),
+            0,
+            "先頭の左半分"
+        );
+        assert_eq!(
+            drag::cross_drop_slot(layouts, first.right - 1),
+            1,
+            "先頭の右半分"
+        );
+        assert_eq!(
+            drag::cross_drop_slot(layouts, wide.left + 1),
+            1,
+            "広いタブの左端"
+        );
+        assert_eq!(
+            drag::cross_drop_slot(layouts, wide.right - 1),
+            2,
+            "広いタブの右端"
+        );
+        assert_eq!(
+            drag::cross_drop_slot(layouts, last.right - 1),
+            3,
+            "末尾の右半分"
+        );
+        assert_eq!(
+            drag::cross_drop_slot(layouts, last.right + 50),
+            3,
+            "タブ列の右の余白"
+        );
+        assert_eq!(drag::cross_drop_slot(&[], 10), 0, "タブが無い帯");
+    }
+
+    /// + ボタンの上は複製、帯のそれ以外は移動のスロット、窓の外は落とせない。
+    #[test]
+    fn cross_drop_target_distinguishes_the_new_tab_button() {
+        let tc = wide_bar_with_abc();
+        let plus = center(new_tab_button::rect_for(
+            &tc.state.layouts,
+            &tc.state.geometry,
+            tc.state.client_width,
+            tc.state.dpi,
+        ));
+        assert_eq!(
+            event_handler::cross_drop_target(&tc.state, plus),
+            Some(TabDropTarget::NewTab)
+        );
+        let on_b = center(tc.state.layouts[1].tab_rect);
+        assert!(matches!(
+            event_handler::cross_drop_target(&tc.state, on_b),
+            Some(TabDropTarget::Slot(1 | 2))
+        ));
+        let outside = POINT {
+            x: tc.state.client_width + 5,
+            y: on_b.y,
+        };
+        assert_eq!(event_handler::cross_drop_target(&tc.state, outside), None);
+    }
+
+    /// 符号化は `LRESULT(0)`（処理しなかった）を有効な答えに使わない。
+    #[test]
+    fn cross_drop_encoding_round_trips() {
+        for target in [
+            None,
+            Some(TabDropTarget::NewTab),
+            Some(TabDropTarget::Slot(0)),
+            Some(TabDropTarget::Slot(7)),
+        ] {
+            assert_eq!(decode_cross_drop(encode_cross_drop(target)), target);
+        }
+        assert_ne!(encode_cross_drop(Some(TabDropTarget::Slot(0))), 0);
+    }
+
+    /// 受け側の目印は OVER で立ち LEAVE で倒れる。
+    #[test]
+    fn cross_drag_over_sets_and_leave_clears_the_hint() {
+        let mut tc = wide_bar_with_abc();
+        let on_a = center(tc.state.layouts[0].tab_rect);
+        let target = event_handler::on_cross_drag_over(&mut tc.state, tc.handle, on_a);
+        assert!(target.is_some());
+        assert_eq!(tc.state.cross_drop_hint, target);
+        event_handler::on_cross_drag_leave(&mut tc.state, tc.handle);
+        assert_eq!(tc.state.cross_drop_hint, None);
+    }
+
+    /// 反対ペインの帯の上へ運んでいる間は、窓の外に居ても端送りしない。
+    #[test]
+    fn edge_scrolling_stops_while_over_the_other_pane() {
+        let mut tc = overflowing_bar();
+        tc.state.drag = Some(state::TabDrag {
+            index: 0,
+            origin_x: 5,
+            dx: 400,
+            pointer_x: tc.state.geometry.viewport_right + 20,
+            cross: None,
+        });
+        event_handler::sync_drag_scroll_timer(&mut tc.state, tc.handle);
+        assert!(tc.state.drag_scroll_timer, "前提: 窓の外なら送る");
+
+        tc.state.drag.as_mut().unwrap().cross = Some(state::CrossDrag {
+            bar: HWND(std::ptr::null_mut()),
+            target: TabDropTarget::Slot(0),
+        });
+        event_handler::sync_drag_scroll_timer(&mut tc.state, tc.handle);
+        assert!(!tc.state.drag_scroll_timer, "反対ペインの上で送りが残った");
+        let before = tc.state.scroll_x;
+        event_handler::on_drag_scroll_tick(&mut tc.state, tc.handle);
+        assert_eq!(tc.state.scroll_x, before, "反対ペインの上で帯が送られた");
+    }
+
+    /// ドラッグが終わる経路（キャプチャ喪失・タブの増減）では相手への運搬も畳む。
+    #[test]
+    fn ending_the_drag_abandons_the_cross_pane_target() {
+        for cancel in ["capture", "delete"] {
+            let mut tc = tab_control_with_abc();
+            tc.state.pressed_tab_index = Some(1);
+            tc.state.drag = Some(state::TabDrag {
+                index: 1,
+                origin_x: 5,
+                dx: 60,
+                pointer_x: 65,
+                cross: Some(state::CrossDrag {
+                    bar: HWND(std::ptr::null_mut()),
+                    target: TabDropTarget::NewTab,
+                }),
+            });
+            match cancel {
+                "capture" => {
+                    event_handler::handle_capture_changed(&mut tc.state, tc.handle);
+                }
+                _ => tc.delete_tab(0),
+            }
+            assert!(tc.state.drag.is_none(), "{cancel} でドラッグが残った");
+        }
+        // 運搬中のドラッグだけを捨てる経路の単体。
+        let mut state = TabState::default();
+        state.drag = Some(state::TabDrag {
+            index: 0,
+            origin_x: 0,
+            dx: 0,
+            pointer_x: 0,
+            cross: Some(state::CrossDrag {
+                bar: HWND(std::ptr::null_mut()),
+                target: TabDropTarget::Slot(2),
+            }),
+        });
+        event_handler::abandon_cross_drag(&mut state);
+        assert!(
+            state.drag.as_ref().unwrap().cross.is_none(),
+            "運搬先が残った"
+        );
+    }
+
+    /// 末尾スロットの縦線は最後のタブの右端に引く。
+    #[test]
+    fn the_last_slot_line_sits_on_the_right_edge_of_the_last_tab() {
+        let tc = wide_bar_with_abc();
+        assert_eq!(
+            renderer::cross_drop_line_x(&tc.state, 3),
+            Some(tc.state.layouts[2].tab_rect.right)
+        );
+        assert_eq!(
+            renderer::cross_drop_line_x(&tc.state, 1),
+            Some(tc.state.layouts[1].tab_rect.left)
         );
     }
 }

@@ -223,6 +223,18 @@ pub enum AppMessage {
         from_index: usize,
         to_index: usize,
     },
+    /// タブバーのタブが**反対ペインの帯**の上で離された（#1417）。
+    ///
+    /// `target` は相手の帯が自分の当たり判定から答えた落とし先で、+ ボタンなら複製、
+    /// スロットならそこへの移動。実体は [`tab_ops::transfer_tab`] が行う。
+    ///
+    /// [`tab_ops::transfer_tab`]: crate::presentation::keyboard::tab_ops::transfer_tab
+    TabDroppedOnPane {
+        from_pane: usize,
+        tab_index: usize,
+        to_pane: usize,
+        target: crate::presentation::components::tab_control::TabDropTarget,
+    },
     /// コマンドバーの「…」が押された（#677）。`(x, y)` はメニューを出す画面座標。
     /// メニューの構築には i18n とコマンド可否が要るため、バーではなく親側で組み立てる。
     ShowCommandOverflow {
@@ -978,6 +990,7 @@ pub fn try_post_app_message(hwnd: HWND, msg: AppMessage) -> Result<(), AppMessag
 ///
 /// 同期配送のため受信 wnd_proc が単一の `from_lparam` で回収する。宛先（親ウィンドウ）が常に
 /// 有効な子ウィンドウ起点の同期メッセージ（CloseTab / TabSelected / NewTab / TabReordered /
+/// TabDroppedOnPane /
 /// TabDragHoverSwitch /
 /// ShowCommandOverflow / BreadcrumbSegmentClicked / BreadcrumbEditRequested）専用。
 /// パンくずの `BreadcrumbFlyoutRequested`（#825）と `BreadcrumbContextMenuRequested`（#1714）は
