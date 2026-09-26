@@ -437,6 +437,10 @@ pub struct AppConfig {
     /// 「辞書未設定」として扱う（従来どおりの ASCII 前方一致）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub migemo: Option<MigemoConfig>,
+    /// インクリメンタルサーチの起動修飾キー（#1380）。セクションごと無い旧 config は
+    /// 既定（正方向 `Ctrl` / 逆方向 `Ctrl+Shift`）として扱う。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incremental_search: Option<IncrementalSearchConfig>,
     /// `search://` の実行（#651）。セクションごと無い旧 config は既定（Everything を使う）
     /// として扱う。
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1807,6 +1811,26 @@ impl MigemoConfig {
     pub fn is_enabled(&self) -> bool {
         self.enabled.unwrap_or(true)
     }
+}
+
+/// インクリメンタルサーチの起動修飾キー（#1380）。`[incremental_search]` セクション。
+///
+/// 値は `Ctrl`/`Alt`/`Shift` の非空組み合わせ（大小無視・順不同・`Control` 別名可、
+/// `[keybindings]` の chord 文字列と同じ修飾子トークン）か、割り当てなしを表す
+/// `"none"`/`""`。**enum ではなく文字列で持つ**——綴りを間違えても、その値だけが既定へ
+/// 落ちるだけで `AppConfig` 全体のデシリアライズを道連れにしない（#1446 と同じ理由）。
+/// 解釈は
+/// [`IncrementalSearchKeys::from_config`](crate::presentation::keyboard::binding::IncrementalSearchKeys::from_config)
+/// が行う。
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct IncrementalSearchConfig {
+    /// 正方向（次候補）の起動修飾。`None`/未設定は既定 `Ctrl`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forward: Option<String>,
+    /// 逆方向（前候補）の起動修飾。`None`/未設定は既定 `Ctrl+Shift`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backward: Option<String>,
 }
 
 /// `search://` の実行（#651）。`[search]` セクション。
@@ -5730,6 +5754,29 @@ nonexistent-group = "#FFFFFF"
         // None（未設定）なら skip_serializing_if で書き出されない。
         let empty_toml = toml::to_string(&AppConfig::default()).expect("serialize");
         assert!(!empty_toml.contains("keybindings"), "{empty_toml}");
+    }
+
+    /// #1380: `[incremental_search]` の toml → struct → toml 往復。未設定なら書き出されない。
+    #[test]
+    fn test_incremental_search_config_toml_roundtrip() {
+        let config = AppConfig {
+            incremental_search: Some(IncrementalSearchConfig {
+                forward: Some("Alt".to_string()),
+                backward: Some("Alt+Shift".to_string()),
+            }),
+            ..Default::default()
+        };
+        let toml_str = toml::to_string(&config).expect("serialize");
+        assert!(toml_str.contains("[incremental_search]"), "{toml_str}");
+        let value: toml::Value = toml::from_str(&toml_str).expect("parse to Value");
+        let cfg: AppConfig = value.try_into().expect("try_into AppConfig");
+        let isearch = cfg.incremental_search.expect("incremental_search present");
+        assert_eq!(isearch.forward, Some("Alt".to_string()));
+        assert_eq!(isearch.backward, Some("Alt+Shift".to_string()));
+
+        // 未設定なら skip_serializing_if で書き出されない。
+        let empty_toml = toml::to_string(&AppConfig::default()).expect("serialize");
+        assert!(!empty_toml.contains("incremental_search"), "{empty_toml}");
     }
 
     #[test]

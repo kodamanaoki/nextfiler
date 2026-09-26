@@ -26,14 +26,15 @@
 //!   無いコマンド名 → その chord は既定のまま（引き当ては
 //!   [`command_for_name`](super::command_for_name)。区切り `-` / `_` と大文字小文字は無視し、
 //!   #1355 以前の旧名も受け付ける）
-//! - 予約キー（[`parse::is_reserved`]）への割当（特殊段が先に消費するため効かない）
+//! - 予約キー（[`parse::is_reserved_with`]。インクリメンタルサーチの起動修飾（#1380）を含む）
+//!   への割当（特殊段が先に消費するため効かない）
 //! - 別表記で同一 chord への重複指定（後の指定が勝つ）
 //! - 名指し帯（[`menu::USER_ALIAS_CMD_CAPACITY`]）に載らない数のユーザー定義コマンド割当
 //!
 //! 値が空文字列のエントリはその chord を無効化する（既定束縛を除去する）。
 
 use super::parse;
-use super::{Binding, Chord, Scope};
+use super::{Binding, Chord, IncrementalSearchKeys, Scope};
 use crate::domain::config::{AppConfig, KeyboardLayout};
 use crate::presentation::command_registry::user_entries;
 use crate::presentation::components::menu;
@@ -61,6 +62,26 @@ pub fn build_effective(config: &AppConfig) -> Effective {
             b.chord = to;
         }
     }
+
+    // インクリメンタルサーチの起動修飾（#1380）を config から直接作る。ここではグローバル
+    // [`super::isearch_keys`] を読まない——`init_from_config` はこの関数の戻り値を確定させて
+    // からグローバルへ格納するため、読むと初期化前は常に既定値になる（テストからも
+    // `build_effective` はグローバル無しで直接呼ばれる）。
+    let isearch_keys = IncrementalSearchKeys::from_config(config);
+    // 予約範囲（起動修飾 + A〜Z、Ctrl+Alt 帯を含む）に入った既定束縛を外す。設定次第で既定表の
+    // Shift+英字束縛（例: forward="Shift" のときの Shift+C/D/L/M/O/X）が丸ごと届かなくなるため。
+    table.retain(|b| {
+        if parse::is_reserved_with(b.chord, isearch_keys) {
+            log::info!(
+                "incremental_search: 既定束縛 {:?} が起動修飾の予約範囲に入ったため外します。",
+                b.chord
+            );
+            false
+        } else {
+            true
+        }
+    });
+
     let mut user_aliases: Vec<String> = Vec::new();
     let Some(overrides) = config.keybindings.as_ref() else {
         return Effective {
@@ -103,7 +124,7 @@ pub fn build_effective(config: &AppConfig) -> Effective {
             continue;
         };
 
-        if parse::is_reserved(chord) {
+        if parse::is_reserved_with(chord, isearch_keys) {
             log::warn!(
                 "keybindings: chord '{chord_str}' は予約キーのため割当は反映されません。無視します。"
             );
@@ -828,6 +849,66 @@ mod tests {
         assert_eq!(
             command_for_in(&table, Chord::plain(KEY_EQUAL), Scope::List),
             Some(menu::IDM_EDIT_COPY)
+        );
+    }
+
+    // ===== インクリメンタルサーチの起動修飾（#1380） =====
+
+    fn config_with_isearch_forward(forward: &str, pairs: &[(&str, &str)]) -> AppConfig {
+        AppConfig {
+            incremental_search: Some(crate::domain::config::IncrementalSearchConfig {
+                forward: Some(forward.to_string()),
+                backward: None,
+            }),
+            keybindings: (!pairs.is_empty()).then(|| keybindings(pairs)),
+            ..Default::default()
+        }
+    }
+
+    /// `forward = "Shift"` にすると、既定の `Shift`+英字束縛（`Shift+C/D/L/M/O/X`）が実効表から
+    /// 消える（Shift 単独+英字がインクリメンタルサーチの予約帯に入るため）。英字以外の
+    /// `Shift+F4` / `Shift+Delete` や単独 `C` は巻き添えにしない。加えて `Ctrl` が予約帯から
+    /// 外れるので `[keybindings]` の `Ctrl+K` 割当が実効表へ入ることも確かめる。
+    #[test]
+    fn shift_isearch_drops_default_shift_letter_bindings() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{VK_DELETE, VK_F4};
+
+        let table = build_effective(&config_with_isearch_forward(
+            "Shift",
+            &[("Ctrl+K", "new_file")],
+        ));
+
+        for key in [KEY_C, KEY_D, KEY_L, KEY_M, KEY_O, KEY_X] {
+            assert!(
+                !table.iter().any(|b| b.chord == Chord::shift(key)),
+                "Shift+{} が残っている（予約帯から外れているべき）",
+                char::from(key as u8)
+            );
+        }
+
+        // 英字以外の Shift 束縛は巻き添えにしない。
+        assert!(
+            table.iter().any(|b| b.chord == Chord::shift(VK_F4.0)),
+            "Shift+F4 が巻き添えで消えている"
+        );
+        assert!(
+            table.iter().any(|b| b.chord == Chord::shift(VK_DELETE.0)),
+            "Shift+Delete が巻き添えで消えている"
+        );
+
+        // 単独の英字束縛（Shift を伴わない）は無傷。
+        for key in [KEY_C, KEY_D, KEY_L, KEY_M, KEY_O, KEY_X] {
+            assert!(
+                table.iter().any(|b| b.chord == Chord::plain(key)),
+                "単独 {} が巻き添えで消えている",
+                char::from(key as u8)
+            );
+        }
+
+        // Ctrl は予約帯から外れたので、`[keybindings]` の Ctrl+K 割当が通る。
+        assert_eq!(
+            command_for_in(&table, Chord::ctrl(KEY_K), Scope::List),
+            Some(menu::IDM_FILE_NEW)
         );
     }
 }
