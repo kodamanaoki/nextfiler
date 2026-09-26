@@ -38,7 +38,7 @@ TOML へ直接シリアライズ／デシリアライズされる。
 | `view_defaults` | `Option<ViewProperties>` | ビュー設定のグローバル既定（`folder_views` の一段上のフォールバック）。詳細は [1.2](#12-サブ構造体) |
 | `keybindings` | `Option<BTreeMap<String, String>>` | キーバインディングのカスタマイズ。`"chord" = "コマンド名"` のマップで既定の割当を上書きする。詳細は [キーボード操作仕様](keyboard.md) |
 | `keyboard_layout` | `Option<String>` | 既定キーバインドの配列差を選ぶ配列（`"jis"` / `"us"`、未知の値は JIS）。`None` なら初回起動時に判定して保存し、以後は保存値に従う（#1529）。詳細は [keyboard.md § キーバインディングのカスタマイズ](keyboard.md#キーバインディングのカスタマイズ41) |
-| `incremental_search` | `Option<IncrementalSearchConfig>` | インクリメンタルサーチの起動修飾キー（`[incremental_search]` の `forward` / `backward`。`Ctrl`/`Alt`/`Shift` の組み合わせか `"none"`。未設定は `Ctrl` / `Ctrl+Shift`）。予約帯もこれに追随する（#1380）。詳細は [incremental_search.md § 起動修飾キーの設定](incremental_search.md#起動修飾キーの設定1380) |
+| `incremental_search` | `Option<IncrementalSearchConfig>` | インクリメンタルサーチの起動修飾キー（`[incremental_search]` の `forward` / `backward`。`Ctrl`/`Alt`/`Shift` の組み合わせか `"none"`。未設定は `Ctrl` / `Ctrl+Shift`）。予約帯もこれに追随する（#1380）。詳細は [incremental_search.md § 起動修飾キーの設定](incremental_search.md#起動修飾キーの設定1380)。同じセクションの `match_mode` で一致方式（`"prefix"` 前方一致・既定 / `"substring"` 部分一致）を選ぶ（#1469、[§ 一致方式の設定](incremental_search.md#一致方式の設定1469)） |
 | `zip_filename_encoding` | `Option<u32>` | 書庫のエントリ名復号に使う Windows コードページ番号（形式が自分の既定を申告していなければこれが既定）。詳細は [1.3](#13-zip_filename_encoding-の初回確定) |
 | `last_compress_format` | `Option<String>` | 圧縮コマンドで前回選んだアーカイブ形式（`"zip"` / `"7z"` / `"tar"` / `"tar.gz"` / `"tar.bz2"` / `"tar.xz"` / `"tar.zst"`）。次回の初期選択に使う。未設定・未知の値は ZIP 扱い。設定ダイアログには出さず、圧縮を実行するたびに更新される。詳細は [圧縮コマンド](commands.md#圧縮) |
 | `last_compress_level` | `Option<String>` | 圧縮コマンドで前回選んだ圧縮レベル（`"store"` / `"fastest"` / `"fast"` / `"normal"` / `"good"` / `"best"`）。次回の初期選択に使う。未設定・未知の値は「標準」扱い。形式ごとに別々には覚えない。設定ダイアログには出さず、レベルを出す形式で圧縮を実行するたびに更新される。詳細は [圧縮コマンド](commands.md#圧縮) |
@@ -970,7 +970,8 @@ dict_path = 'C:\tools\migemo\migemo-dict'
 
 - パスは**リテラル文字列（`'…'`）で書く**。`"…"` だと `\t` 等がエスケープとして解釈され、
   TOML として壊れて設定全体が既定へ戻る。
-- **辞書が無い間は従来どおり**の ASCII 前方一致で動く。辞書があるときも ASCII 前方一致は
+- **辞書が無い間は従来どおり**の ASCII 一致（既定は前方一致。`[incremental_search] match_mode`
+  で部分一致にでき、候補一致にも同じ方式が効く）で動く。辞書があるときも ASCII 一致は
   生きており、migemo の候補一致が**加わる**だけなので、これまで当たっていた名前が
   当たらなくなることはない。
 - 辞書の読み込みは**背景スレッド**で行う。実測で 2.6MB / 89,177 エントリに 180ms（debug
