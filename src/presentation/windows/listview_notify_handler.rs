@@ -400,13 +400,22 @@ fn navigate_into_directory_item(
         .navigator
         .get_current_path();
     let target_path = current.child_for_listing_item(&item.path.to_string_lossy(), &item.name);
-    NavigationController::navigate_to_path(
-        state,
-        window,
-        pane_index,
-        target_path,
-        Some(String::new()),
-    );
+    // ドライブ一覧（`drives://`）の行がドライブのルートそのものを指すときはドライブへの
+    // 入場（#1350）。記憶先の有無で行き先を差し替える。それ以外の通常の子フォルダーは
+    // 従来どおり。
+    if NavigationController::drive_memory_key(&target_path).is_some()
+        && target_path.is_root_location()
+    {
+        NavigationController::navigate_to_drive(state, window, pane_index, target_path);
+    } else {
+        NavigationController::navigate_to_path(
+            state,
+            window,
+            pane_index,
+            target_path,
+            Some(String::new()),
+        );
+    }
 }
 
 /// ドラッグ滞留によるスプリング遷移（`ILVN_SPRING_NAVIGATE`、#902）。通知元ペインのビューから
@@ -725,7 +734,19 @@ pub(crate) fn open_pinned_listing_item(
         return;
     }
     let target = VirtualPath::from_string(item_path);
-    NavigationController::navigate_to_path(state, window, pane_index, target, Some(String::new()));
+    // ピン留めされたドライブのルート（#1350）も同じ入場経路へ。それ以外のピン項目は
+    // 従来どおり実体のロケーションへそのまま遷移する。
+    if NavigationController::drive_memory_key(&target).is_some() && target.is_root_location() {
+        NavigationController::navigate_to_drive(state, window, pane_index, target);
+    } else {
+        NavigationController::navigate_to_path(
+            state,
+            window,
+            pane_index,
+            target,
+            Some(String::new()),
+        );
+    }
 }
 
 fn handle_cloud_root_child_activated(

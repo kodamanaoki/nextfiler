@@ -1691,6 +1691,11 @@ impl DirectoryListingController {
             if !matches!(&tab.pending_advance_landing, Some(p) if p.job == job_id) {
                 tab.pending_advance_landing = None;
             }
+            // ドライブ記憶（#1350）の退避印も同じ規則で捨てる。別ジョブの完了（このタブへ
+            // 先に別の遷移が投入された等）が紐づいたジョブでなければ陳腐化として捨てる。
+            if !matches!(&tab.pending_drive_fallback, Some(p) if p.job == job_id) {
+                tab.pending_drive_fallback = None;
+            }
         }
 
         // 列挙が**成功しなかった**（失敗・取消・鍵の問い合わせ）なら、越境の着地点（#1408）は
@@ -1713,8 +1718,43 @@ impl DirectoryListingController {
 
         let prepared = match result {
             Ok(p) => p,
-            Err(AppError::OperationCancelled) => return,
+            Err(AppError::OperationCancelled) => {
+                // ドライブ記憶（#1350）の退避印は、取消では使わずただ捨てる（次のジョブへ
+                // 引き継がない。上の照合ブロックは別ジョブしか落とさないため、このジョブの
+                // ぶんはここで明示的に落とす）。
+                state.ui.pane_manager.panes[pane_idx].tabs[tab_idx].pending_drive_fallback = None;
+                return;
+            }
             Err(e) => {
+                // ドライブ記憶（#1350）: 記憶先へ入場した列挙が失敗したら、記憶を消して
+                // ルートへ退避する。パスワードプロンプト（#1397）より前に判定する——記憶先の
+                // 壊れた記録を先に片付けてよく、退避後にそのルート配下がまた鍵を要求するなら
+                // 通常の経路でまた尋ねられる。
+                if let Some(fallback) = state.ui.pane_manager.panes[pane_idx].tabs[tab_idx]
+                    .pending_drive_fallback
+                    .take()
+                    && fallback.job == job_id
+                {
+                    state
+                        .services
+                        .history_manager
+                        .forget_drive_dir(fallback.drive);
+                    let active_tab_idx = state.ui.pane_manager.panes[pane_idx].active_tab_index();
+                    if tab_idx == active_tab_idx {
+                        use crate::presentation::windows::window_state::NavigationController;
+                        // `navigate_to_path_as_fallback` はアクティブタブにしか効かない
+                        // （`prepare_set_path` を呼ぶのは `pane.active_tab_mut()`）。隠れた
+                        // タブでの失敗はここへ倒せないので、下の通常のエラー通知へ進む。
+                        NavigationController::navigate_to_path_as_fallback(
+                            state,
+                            window,
+                            pane_idx,
+                            fallback.root,
+                            Some(String::new()),
+                        );
+                        return;
+                    }
+                }
                 // 暗号化書庫を鍵なし（または違う鍵）で開こうとした（#1397）。**ここは利用者が
                 // 開こうとした結果が届く唯一の合流点**なので、プロンプトを出して開き直す。
                 // provider 側で尋ねないのはこの経路があるからで、あちらで尋ねるとプレビューや
@@ -1795,6 +1835,24 @@ impl DirectoryListingController {
         // return する。印（`deferred_settle`）は上で落ちているので、そこで登録しないと二度と
         // 登録されない。
         Self::register_visited_location(state, pane_idx, tab_idx, kind);
+
+        // ドライブ記憶（#1350）。成功したのでこのジョブの退避印はもう使わない
+        // （記憶先へたどり着けたので `root` へ戻す必要が無い）。
+        state.ui.pane_manager.panes[pane_idx].tabs[tab_idx].pending_drive_fallback = None;
+        // 記録は**設定がオフでも行う**——安価で、後で設定をオンへ戻したときにすぐ使える。
+        // 同一パスの再列挙（`Replace`）では記録しない: 記憶したいのは「そのドライブへ入って
+        // 辿り着いた場所」であって、既にそこに居続けているだけの再列挙で上書きし続ける意味が
+        // 無い（起動時の復元がここを通っても余計な書き込みをしない）。
+        if kind != crate::application::navigator::NavKind::Replace {
+            use crate::presentation::windows::window_state::NavigationController;
+            let current_path = state.ui.pane_manager.panes[pane_idx].tabs[tab_idx]
+                .navigator
+                .get_current_path();
+            if let Some(c) = NavigationController::drive_memory_key(current_path) {
+                let recorded = current_path.address_bar_path();
+                let _ = state.services.history_manager.record_drive_dir(c, recorded);
+            }
+        }
 
         let active_tab_idx = state.ui.pane_manager.panes[pane_idx].active_tab_index();
         let is_active_tab_in_pane = tab_idx == active_tab_idx;
@@ -4885,6 +4943,217 @@ mod tests {
             0,
             "Settle は開いた時点／活性化時点のフォーカス（KeepUnlessHidden）を上書きしない"
         );
+    }
+
+    // ─── ドライブ記憶（#1350） ────────────────────────────────────────────
+
+    /// 通常のナビゲーション（`Push`）が確定したら、そのタブの現在パスのドライブへ記録すること。
+    #[test]
+    fn ok_completion_records_drive_dir() {
+        let mut state = create_test_state();
+        let fs = state.services.file_system.clone();
+        let window = HWND(std::ptr::null_mut());
+
+        let job = JobId::from_raw(1);
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .in_flight_listing = Some(job);
+        let path = VirtualPath::from_physical(PathBuf::from("C:\\foo"));
+
+        DirectoryListingController::handle_list_dir_complete(
+            &mut state,
+            window,
+            ListDirCompletion {
+                job_id: job,
+                pane_index: 0,
+                path: path.clone(),
+                result: Ok(PreparedListing {
+                    path,
+                    fs,
+                    items: vec![],
+                    kind: NavKind::Push,
+                    target_name: None,
+                    sorted_natural: Some(true),
+                }),
+            },
+        );
+
+        assert_eq!(
+            state.services.history_manager.drive_dir('C'),
+            Some("C:\\foo".to_string())
+        );
+    }
+
+    /// 隠れたタブへ届いた完了でも、そのタブの場所のドライブへ記録すること
+    /// （[`register_visited_location`] が可視・不可視を問わないのと同じ規約）。
+    #[test]
+    fn ok_completion_records_drive_dir_for_hidden_tab() {
+        let mut state = create_test_state();
+        let fs = state.services.file_system.clone();
+        let window = HWND(std::ptr::null_mut());
+
+        let hidden_path = VirtualPath::from_physical(PathBuf::from("C:\\hidden"));
+        let hidden = state.ui.pane_manager.panes[0].add_tab(hidden_path.clone());
+        let job = JobId::from_raw(1);
+        state.ui.pane_manager.panes[0].tabs[hidden].in_flight_listing = Some(job);
+
+        DirectoryListingController::handle_list_dir_complete(
+            &mut state,
+            window,
+            ListDirCompletion {
+                job_id: job,
+                pane_index: 0,
+                path: hidden_path.clone(),
+                result: Ok(PreparedListing {
+                    path: hidden_path,
+                    fs,
+                    items: vec![],
+                    kind: NavKind::Settle,
+                    target_name: None,
+                    sorted_natural: Some(true),
+                }),
+            },
+        );
+
+        assert_eq!(
+            state.services.history_manager.drive_dir('C'),
+            Some("C:\\hidden".to_string())
+        );
+    }
+
+    /// 同一パスの再列挙（`Replace`）では記録しない。既に記録済みの値を再列挙のたびに
+    /// なぞるだけで、意味のある更新が無い。
+    #[test]
+    fn replace_completion_does_not_record() {
+        let mut state = create_test_state();
+        let fs = state.services.file_system.clone();
+        let window = HWND(std::ptr::null_mut());
+
+        let job = JobId::from_raw(1);
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .in_flight_listing = Some(job);
+        let path = VirtualPath::from_physical(PathBuf::from("C:\\"));
+
+        DirectoryListingController::handle_list_dir_complete(
+            &mut state,
+            window,
+            ListDirCompletion {
+                job_id: job,
+                pane_index: 0,
+                path: path.clone(),
+                result: Ok(PreparedListing {
+                    path,
+                    fs,
+                    items: vec![],
+                    kind: NavKind::Replace,
+                    target_name: None,
+                    sorted_natural: Some(true),
+                }),
+            },
+        );
+
+        assert_eq!(state.services.history_manager.drive_dir('C'), None);
+    }
+
+    /// 印つきジョブの失敗は記憶を消し、アクティブタブをルートへ退避させる（エラー通知は
+    /// 出ない）。退避も非同期ナビゲーションなので、確かめられるのは新しい `in_flight_listing`
+    /// が立つこと（＝ルートへの列挙要求が投入されたこと）。
+    #[test]
+    fn failed_drive_memory_listing_falls_back_to_root() {
+        let mut state = create_test_state();
+        let _rx = crate::presentation::windows::window_state::pane_test_support::attach_listing_job_manager(&mut state);
+        let window = HWND(std::ptr::null_mut());
+
+        state
+            .services
+            .history_manager
+            .record_drive_dir('C', "C:\\gone".to_string())
+            .unwrap();
+
+        let job = JobId::from_raw(1);
+        let root = VirtualPath::from_physical(PathBuf::from("C:\\"));
+        {
+            let tab = state.ui.pane_manager.panes[0].active_tab_mut();
+            tab.in_flight_listing = Some(job);
+            tab.pending_drive_fallback = Some(
+                crate::presentation::windows::window_state::tab::PendingDriveFallback {
+                    job,
+                    root: root.clone(),
+                    drive: 'C',
+                },
+            );
+        }
+
+        DirectoryListingController::handle_list_dir_complete(
+            &mut state,
+            window,
+            ListDirCompletion {
+                job_id: job,
+                pane_index: 0,
+                path: VirtualPath::from_physical(PathBuf::from("C:\\gone")),
+                result: Err(AppError::PathNotFound("C:\\gone".to_string())),
+            },
+        );
+
+        assert_eq!(
+            state.services.history_manager.drive_dir('C'),
+            None,
+            "壊れた記憶は消える"
+        );
+        assert!(
+            state.ui.pane_manager.panes[0]
+                .active_tab()
+                .in_flight_listing
+                .is_some(),
+            "ルートへの退避ナビゲーションが投入される（エラー表示に落ちない）"
+        );
+        assert!(
+            state.ui.pane_manager.panes[0]
+                .active_tab()
+                .pending_drive_fallback
+                .is_none(),
+            "印は消費済み"
+        );
+    }
+
+    /// 印の無い失敗は退避せず、従来どおりエラー通知の経路（列挙を再投入しない）に進む。
+    #[test]
+    fn failed_listing_without_marker_reports_as_before() {
+        let mut state = create_test_state();
+        let (_items, placeholder) = attach_mock_list_view_observed(&mut state);
+        let window = HWND(std::ptr::null_mut());
+
+        let job = JobId::from_raw(1);
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .in_flight_listing = Some(job);
+
+        // 失敗した列挙が**表示中パス自身**のものでないと `report_listing_failure` は
+        // エラー表示に倒れない（別の場所へ移ろうとして失敗しただけなら、表示中の一覧は
+        // 健在なので重ねない）。既定のタブは `C:\` を表示中なのでそこ宛の失敗にする。
+        DirectoryListingController::handle_list_dir_complete(
+            &mut state,
+            window,
+            ListDirCompletion {
+                job_id: job,
+                pane_index: 0,
+                path: VirtualPath::from_physical(PathBuf::from("C:\\")),
+                result: Err(AppError::PermissionDenied("C:\\".to_string())),
+            },
+        );
+
+        assert!(
+            state.ui.pane_manager.panes[0]
+                .active_tab()
+                .in_flight_listing
+                .is_none(),
+            "退避しないので新しい列挙は投入されない"
+        );
+        match &*placeholder.lock().unwrap() {
+            ViewPlaceholder::Error { .. } => {}
+            other => panic!("expected Error placeholder, got {other:?}"),
+        }
     }
 
     // ─── 選択復帰（#1049） ────────────────────────────────────────────────

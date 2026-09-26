@@ -1,6 +1,6 @@
 use super::WindowState;
 use super::pane_controller::PaneController;
-use super::tab::{PendingSelection, SeedOrigin, SelectionRestore, TabSeed};
+use super::tab::{PendingDriveFallback, PendingSelection, SeedOrigin, SelectionRestore, TabSeed};
 use super::{DirWatcherController, DirectoryListingController};
 use crate::domain::error::AppError;
 use crate::domain::virtual_path::VirtualPath;
@@ -457,13 +457,9 @@ impl NavigationController {
         if state.ui.search_state.is_searching {
             SearchController::end_search(state, window);
         }
-        NavigationController::navigate_to_path(
-            state,
-            window,
-            active_index,
-            target,
-            Some(String::new()),
-        );
+        // ドライブの巡回もドライブへの入場（#1350）。行き先は記憶の有無で
+        // `navigate_to_drive` が決め直す。
+        NavigationController::navigate_to_drive(state, window, active_index, target);
     }
 
     /// [`cycle_drive`](Self::cycle_drive) の行き先を `drives` 内のインデックスで返す（#1491）。
@@ -546,6 +542,77 @@ impl NavigationController {
             return root.clone();
         }
         remembered
+    }
+
+    /// ドライブへの入場（ドライブバー選択・`Ctrl+→/←` の巡回・ホームのドライブカード）の
+    /// 単一経路（#1350）。`root` はそのドライブのルート（`C:\` 等）。
+    ///
+    /// 行き先は [`drive_entry_target`](Self::drive_entry_target) が決める——記憶が有効
+    /// （`[navigation] remember_drive_dirs`）で、記憶先が壊れていなければそこへ、そうでなければ
+    /// `root` へ。実際の遷移は常に [`navigate_to_path`](Self::navigate_to_path) を通す（ロック中
+    /// タブの迂回もそのまま効く）。
+    ///
+    /// **記憶先へ投入したときだけ**、そのペインのアクティブタブに立った
+    /// [`in_flight_listing`](super::tab::Tab::in_flight_listing) を照合して
+    /// [`pending_drive_fallback`](super::tab::Tab::pending_drive_fallback) を付ける——記憶先の
+    /// 列挙が失敗したら `root` へ退避するための印。ロック中タブから迂回した場合も、
+    /// [`open_diverted_tab`](Self::open_diverted_tab) が開いた新規タブは（呼び出し元と同じペインを
+    /// 動かす限り）そのままアクティブに残るため、`active_tab_mut()` で同じように拾える。
+    /// `navigate_to_path` が投入前に弾いた場合（FS 解決失敗等）は `in_flight_listing` が立たず、
+    /// 印も付かない——退避されずエラー表示のまま終わる。
+    pub fn navigate_to_drive(
+        state: &mut WindowState,
+        window: HWND,
+        pane_index: usize,
+        root: VirtualPath,
+    ) {
+        let Some(drive) = Self::drive_memory_key(&root) else {
+            NavigationController::navigate_to_path(
+                state,
+                window,
+                pane_index,
+                root,
+                Some(String::new()),
+            );
+            return;
+        };
+        let remembered = state
+            .services
+            .history_manager
+            .drive_dir(drive)
+            .map(|s| VirtualPath::from_string(&s));
+        let enabled = state
+            .services
+            .config_repository
+            .as_ref()
+            .map(|repo| repo.load())
+            .unwrap_or_default()
+            .remember_drive_dirs();
+        let Some(current) = state
+            .ui
+            .pane_manager
+            .panes
+            .get(pane_index)
+            .map(|pane| pane.active_tab().navigator.get_current_path().clone())
+        else {
+            return;
+        };
+        let target = Self::drive_entry_target(&root, &current, remembered, enabled);
+        NavigationController::navigate_to_path(
+            state,
+            window,
+            pane_index,
+            target.clone(),
+            Some(String::new()),
+        );
+        if target != root
+            && let Some(pane) = state.ui.pane_manager.panes.get_mut(pane_index)
+        {
+            let tab = pane.active_tab_mut();
+            if let Some(job) = tab.in_flight_listing {
+                tab.pending_drive_fallback = Some(PendingDriveFallback { job, root, drive });
+            }
+        }
     }
 
     /// 指定パスを新規タブで開く。タブ生成 → ListView 生成 → アクティブ化 → 監視張り替え →
@@ -1607,6 +1674,134 @@ mod tests {
             assert_eq!(
                 NavigationController::drive_entry_target(&root, &current, remembered, true),
                 root
+            );
+        }
+    }
+
+    /// [`NavigationController::navigate_to_drive`] の配線テスト（#1350）。行き先の決め方自体は
+    /// [`drive_entry_target`] のテストが押さえているので、ここで見るのは「実際に要求される
+    /// パス」と「退避印が付くかどうか」——`drive_entry_target` を単体で呼んでも配線の
+    /// 取りこぼし（印を付け忘れる／記憶を照会し忘れる）は分からない。
+    mod navigate_to_drive {
+        use super::*;
+        use crate::presentation::windows::window_state::pane_test_support::attach_listing_job_manager;
+
+        fn physical(path: &str) -> VirtualPath {
+            VirtualPath::from_physical(PathBuf::from(path))
+        }
+
+        /// 記憶先が有効なら、そこへ列挙を要求し、退避印を付ける。
+        #[test]
+        fn remembered_dir_is_requested_and_marks_fallback() {
+            let fs = Arc::new(
+                MockFileSystem::new(vec!["C:\\", "C:\\Windows", "D:\\", "D:\\Projects"])
+                    .with_drives(vec!["C:\\", "D:\\"]),
+            );
+            let mut state = create_test_state_with_fs(fs);
+            let window = HWND(std::ptr::null_mut());
+            NavigationController::set_path(&mut state, 0, physical(r"C:\Windows"))
+                .expect("前提のパスへ寄せられるべき");
+            state
+                .services
+                .history_manager
+                .record_drive_dir('D', "D:\\Projects".to_string())
+                .unwrap();
+            let requested = attach_listing_job_manager(&mut state);
+
+            NavigationController::navigate_to_drive(&mut state, window, 0, physical(r"D:\"));
+
+            let path = requested
+                .recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT)
+                .expect("記憶先への列挙が投入されるべき");
+            assert_eq!(path, physical(r"D:\Projects"));
+            let job = state.ui.pane_manager.panes[0]
+                .active_tab()
+                .in_flight_listing
+                .expect("投入されたジョブが立っているはず");
+            let fallback = state.ui.pane_manager.panes[0]
+                .active_tab()
+                .pending_drive_fallback
+                .clone()
+                .expect("記憶先へ入場したので退避印が付く");
+            assert_eq!(fallback.job, job);
+            assert_eq!(fallback.root, physical(r"D:\"));
+            assert_eq!(fallback.drive, 'D');
+        }
+
+        /// 同じドライブを選び直したとき（#972）はルートへ行き、退避印は付かない
+        /// （行き先が `root` そのものなので、失敗しても退避先が無い）。
+        #[test]
+        fn reselecting_the_same_drive_goes_to_root_without_a_marker() {
+            let fs = Arc::new(
+                MockFileSystem::new(vec!["D:\\", "D:\\Videos", "D:\\Projects"])
+                    .with_drives(vec!["D:\\"]),
+            );
+            let mut state = create_test_state_with_fs(fs);
+            let window = HWND(std::ptr::null_mut());
+            NavigationController::set_path(&mut state, 0, physical(r"D:\Videos"))
+                .expect("前提のパスへ寄せられるべき");
+            state
+                .services
+                .history_manager
+                .record_drive_dir('D', "D:\\Projects".to_string())
+                .unwrap();
+            let requested = attach_listing_job_manager(&mut state);
+
+            NavigationController::navigate_to_drive(&mut state, window, 0, physical(r"D:\"));
+
+            let path = requested
+                .recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT)
+                .expect("ルートへの列挙が投入されるべき");
+            assert_eq!(path, physical(r"D:\"));
+            assert!(
+                state.ui.pane_manager.panes[0]
+                    .active_tab()
+                    .pending_drive_fallback
+                    .is_none(),
+                "行き先が root と同じなので退避印は付かない"
+            );
+        }
+
+        /// 設定でオフのときはルートへ行き、退避印も付かない。
+        #[test]
+        fn disabled_setting_goes_to_root_without_a_marker() {
+            use crate::domain::config::{AppConfig, NavigationConfig};
+            use crate::presentation::windows::window_state::pane_test_support::FixedConfigStore;
+
+            let fs = Arc::new(
+                MockFileSystem::new(vec!["C:\\", "C:\\Windows", "D:\\", "D:\\Projects"])
+                    .with_drives(vec!["C:\\", "D:\\"]),
+            );
+            let mut state = create_test_state_with_fs(fs);
+            let window = HWND(std::ptr::null_mut());
+            NavigationController::set_path(&mut state, 0, physical(r"C:\Windows"))
+                .expect("前提のパスへ寄せられるべき");
+            state
+                .services
+                .history_manager
+                .record_drive_dir('D', "D:\\Projects".to_string())
+                .unwrap();
+            state.services.config_repository = Some(Arc::new(FixedConfigStore(AppConfig {
+                navigation: Some(NavigationConfig {
+                    blank_double_click_go_up: None,
+                    remember_drive_dirs: Some(false),
+                }),
+                ..Default::default()
+            })));
+            let requested = attach_listing_job_manager(&mut state);
+
+            NavigationController::navigate_to_drive(&mut state, window, 0, physical(r"D:\"));
+
+            let path = requested
+                .recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT)
+                .expect("ルートへの列挙が投入されるべき");
+            assert_eq!(path, physical(r"D:\"));
+            assert!(
+                state.ui.pane_manager.panes[0]
+                    .active_tab()
+                    .pending_drive_fallback
+                    .is_none(),
+                "設定オフでは記憶を使わないので退避印も付かない"
             );
         }
     }

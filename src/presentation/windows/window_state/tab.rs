@@ -132,6 +132,31 @@ pub struct Tab {
     /// 運ぶ。複製（[`TabSeed`]）へは引き継がない——ロックは「このタブを閉じ間違えない」
     /// ための印であって、複製された別タブへ同じ意味を持たせる理由が無い。
     pub attrs: TabAttributes,
+    /// ドライブ記憶（#1350）で記憶先へ入場した列挙が失敗したときの、ルートへの退避先の印。
+    ///
+    /// [`NavigationController::navigate_to_drive`] が記憶先（`root` と異なる場所）へ要求を
+    /// 投入したときだけ立てる。[`pending_advance_landing`](Self::pending_advance_landing) と
+    /// 同じく job で照合し、別ジョブの完了では捨てる。
+    /// [`DirectoryListingController::handle_list_dir_complete`] の `Err` 腕がこれを消費し、
+    /// 記憶を [`HistoryManager::forget_drive_dir`](crate::application::history_manager::HistoryManager::forget_drive_dir)
+    /// で消してから `root` へ退避する。
+    ///
+    /// [`NavigationController::navigate_to_drive`]:
+    ///     crate::presentation::windows::window_state::NavigationController::navigate_to_drive
+    /// [`DirectoryListingController::handle_list_dir_complete`]:
+    ///     crate::presentation::windows::window_state::DirectoryListingController::handle_list_dir_complete
+    pub pending_drive_fallback: Option<PendingDriveFallback>,
+}
+
+/// [`Tab::pending_drive_fallback`] の内容（#1350）。
+#[derive(Debug, Clone)]
+pub struct PendingDriveFallback {
+    /// この印を載せた列挙ジョブ。完了通知の `job_id` と一致しなければ陳腐化として捨てる。
+    pub job: JobId,
+    /// 退避先のドライブルート。
+    pub root: VirtualPath,
+    /// 対象のドライブ文字（`history_manager.forget_drive_dir` へ渡す）。
+    pub drive: char,
 }
 
 /// タブ単位の属性の器（#1395）。
@@ -377,6 +402,7 @@ impl Tab {
             deferred_settle: false,
             held_filter: None,
             attrs: TabAttributes::default(),
+            pending_drive_fallback: None,
         }
     }
 

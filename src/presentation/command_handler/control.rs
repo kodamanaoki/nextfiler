@@ -28,13 +28,9 @@ impl ControlEventHandler {
                 if state.ui.search_state.is_searching {
                     SearchController::end_search(state, window);
                 }
-                NavigationController::navigate_to_path(
-                    state,
-                    window,
-                    active_idx,
-                    vpath,
-                    Some(String::new()),
-                );
+                // ドライブバーでの選択はドライブへの入場（#1350）。記憶の照会・退避印の付与は
+                // `navigate_to_drive` に一本化する。
+                NavigationController::navigate_to_drive(state, window, active_idx, vpath);
             }
             return Some(LRESULT(0));
         }
