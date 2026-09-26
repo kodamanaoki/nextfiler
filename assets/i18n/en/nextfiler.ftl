@@ -183,6 +183,9 @@ menu-mark-pattern-preset = Mark by Preset(&Q)...
 menu-mark-pattern-toggle = Toggle Last Pattern Mark(&O)
 menu-mark-invert = Invert Marks(&I)
 menu-mark-restore = Restore Marks(&X)
+menu-mark-to-end = Mark from Cursor to End(&1)
+menu-mark-to-start = Mark from Start to Cursor(&2)
+menu-mark-range-from-last = Mark Range from Last Mark(&3)
 menu-compare-mark = Mark by Folder Comparison(&W)...
 menu-folder-sync = Synchronize Folders(&H)...
 menu-view = View(&V)
@@ -312,6 +315,7 @@ omnibar-tabs-closed = Closed
 toast-mark-pattern-missing = No pattern was given to mark with
 toast-mark-preset-none = No presets are registered
 toast-mark-restore-none = No marks to restore
+toast-mark-range-no-anchor = Range start mark not found
 # Name pattern (m/…/) syntax errors (#1444). One reading, so marking (G) and searching (S) say
 # the same thing about the same typo.
 toast-name-pattern-unterminated-regex = Close the regular expression with m/…/
@@ -545,6 +549,9 @@ cmd-mark-pattern-preset = Mark by preset
 cmd-mark-pattern-toggle = Toggle last pattern mark
 cmd-mark-invert = Invert marks
 cmd-mark-restore = Restore marks
+cmd-mark-to-end = Mark from cursor to end
+cmd-mark-to-start = Mark from start to cursor
+cmd-mark-range-from-last = Mark range from last mark
 cmd-compare-mark = Mark by folder comparison
 cmd-folder-sync = Synchronize folders
 cmd-find-empty-folders = Find empty folders

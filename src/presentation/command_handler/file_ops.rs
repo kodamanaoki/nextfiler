@@ -428,6 +428,39 @@ dispatch_commands! {
         MarkMemoryController::restore(state);
         StatusUiController::update_status_bar(state);
     }
+    menu::IDM_MARK_TO_END => {
+        if let Some(pane) = state.ui.pane_manager.panes.get(active_idx)
+            && let Some(lv) = &pane.active_tab().list_view
+        {
+            lv.mark_to_end();
+        }
+        StatusUiController::update_status_bar(state);
+    }
+    menu::IDM_MARK_TO_START => {
+        if let Some(pane) = state.ui.pane_manager.panes.get(active_idx)
+            && let Some(lv) = &pane.active_tab().list_view
+        {
+            lv.mark_to_start();
+        }
+        StatusUiController::update_status_bar(state);
+    }
+    menu::IDM_MARK_RANGE_FROM_LAST => {
+        let applied = state
+            .ui
+            .pane_manager
+            .panes
+            .get(active_idx)
+            .and_then(|pane| pane.active_tab().list_view.as_ref())
+            .map(|lv| lv.mark_range_from_anchor())
+            .unwrap_or(false);
+        if !applied {
+            use crate::presentation::components::toast_notification::ToastOptions;
+            if let Some(toast) = &mut state.ui.toast_manager {
+                toast.show(ToastOptions::info(crate::fl!("toast-mark-range-no-anchor")));
+            }
+        }
+        StatusUiController::update_status_bar(state);
+    }
 
     menu::IDM_EDIT_RENAME => {
         FileOperationController::handle_rename_path(state, window);

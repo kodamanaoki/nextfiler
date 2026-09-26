@@ -197,6 +197,46 @@ impl ItemListView {
         self.invalidate();
     }
 
+    /// カーソル以降をマーク（#1346）。表示中の行のうちカーソル行から末尾までを加算でマーク
+    /// する（`..` を除く）。既存のマークは保持する。
+    pub fn mark_to_end(&self) {
+        let Some(state) = (unsafe { state_mut(self.handle) }) else {
+            return;
+        };
+        let Some(model) = state.model.as_deref() else {
+            return;
+        };
+        ItemListController::on_mark_to_end(&mut state.selection, model);
+        self.invalidate();
+    }
+
+    /// カーソル以前をマーク（#1346）。[`Self::mark_to_end`] と逆方向。
+    pub fn mark_to_start(&self) {
+        let Some(state) = (unsafe { state_mut(self.handle) }) else {
+            return;
+        };
+        let Some(model) = state.model.as_deref() else {
+            return;
+        };
+        ItemListController::on_mark_to_start(&mut state.selection, model);
+        self.invalidate();
+    }
+
+    /// 直前のマーク位置からの範囲マーク（#1346）。起点が無ければ何もせず `false` を返す。
+    pub fn mark_range_from_anchor(&self) -> bool {
+        let Some(state) = (unsafe { state_mut(self.handle) }) else {
+            return false;
+        };
+        let Some(model) = state.model.as_deref() else {
+            return false;
+        };
+        let applied = ItemListController::on_mark_range_from_anchor(&mut state.selection, model);
+        if applied {
+            self.invalidate();
+        }
+        applied
+    }
+
     /// `index` のチェックを反転する（選択は伴わない）。`..` は反転しない。
     pub fn toggle_selection(&self, index: usize) {
         let Some(state) = (unsafe { state_mut(self.handle) }) else {

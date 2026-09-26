@@ -425,6 +425,17 @@ pub trait ListViewOperation {
     fn toggle_mark_by_pattern(&self, _spec: &MarkPatternSpec) {}
     /// チェック反転（#860）。`..` を除く全行のチェックを各々反転する。既定 no-op。
     fn invert_checks(&self) {}
+    /// カーソル以降をマーク（#1346）。表示中の行のうちカーソル行から末尾までを加算でマークする
+    /// （`..` を除く）。既存のマークは保持する。既定 no-op。
+    fn mark_to_end(&self) {}
+    /// カーソル以前をマーク（#1346）。[`Self::mark_to_end`] と逆方向。既定 no-op。
+    fn mark_to_start(&self) {}
+    /// 直前のマーク位置からの範囲マーク（#1346）。起点からカーソル行までを加算でマークし、
+    /// 適用できたら起点をカーソル行へ更新する。起点が無ければ何もせず `false` を返す。
+    /// 既定 no-op（`false`）。
+    fn mark_range_from_anchor(&self) -> bool {
+        false
+    }
     /// フォルダー比較マーク（#861）。逆ペインの索引 `other` と突き合わせ、`criteria` に該当する
     /// 表示中の行をまとめてチェックする（既存のチェックは保持）。既定 no-op。
     fn mark_by_compare(

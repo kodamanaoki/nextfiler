@@ -576,6 +576,18 @@ define_menu_ids! {
     /// 表示中のときだけ復元する。既定キーは持たない（#1379 原則1「空いているからといって
     /// 配らない」）。
     IDM_MARK_RESTORE;
+    /// カーソル以降をマーク（#1346）。表示中の行のうちカーソル行から末尾まで（`..` を除く）
+    /// を加算でマークする。既存のマークは保持する。フィルターで隠れた行はマークしない。
+    /// 実行後は範囲マークの起点をカーソル行へ移す。既定キーは持たない。編集メニューは英字 26 字を使い切っているため数字を割る
+    /// （表示メニューの `menu-view-group-name` と同じ扱い）。
+    IDM_MARK_TO_END;
+    /// カーソル以前をマーク（#1346）。[`IDM_MARK_TO_END`] と逆方向で、表示中の行のうち先頭
+    /// からカーソル行までを加算でマークし、範囲マークの起点をカーソル行へ移す。既定キーは持たない。
+    IDM_MARK_TO_START;
+    /// 直前のマーク位置からの範囲マーク（#1346）。直前にマークした行からカーソル行までを
+    /// 加算でマークし、実行後は起点をカーソル行へ更新する。起点が無い・フィルターで
+    /// 隠れているときは何もせず `toast-mark-range-no-anchor` を出す。既定キーは持たない。
+    IDM_MARK_RANGE_FROM_LAST;
     /// フォルダー比較マーク（#861）。逆ペインと突き合わせ、条件ダイアログで選んだ差分
     /// （欠落 / 新しい / サイズ相違）に該当する行をまとめてマークする。既存のマークは保持する。
     /// 2 ペイン表示時のみ有効。既定キーは持たない（#1525 で `W` を手放した）。
@@ -1130,6 +1142,9 @@ const MENUBAR: &[MenuSection] = &[
             MenuNode::Item(IDM_MARK_PATTERN_TOGGLE),
             MenuNode::Item(IDM_MARK_INVERT),
             MenuNode::Item(IDM_MARK_RESTORE),
+            MenuNode::Item(IDM_MARK_TO_END),
+            MenuNode::Item(IDM_MARK_TO_START),
+            MenuNode::Item(IDM_MARK_RANGE_FROM_LAST),
             MenuNode::Item(IDM_COMPARE_MARK),
             MenuNode::Separator,
             MenuNode::Item(IDM_FOLDER_SYNC),

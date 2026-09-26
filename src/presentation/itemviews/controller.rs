@@ -301,6 +301,7 @@ impl ItemListController {
             }
             sel.select_single(index);
             sel.toggle_check(index);
+            sel.set_mark_anchor(model.stable_id(index));
             Some(index)
         })
     }
@@ -450,6 +451,7 @@ impl ItemListController {
                 return None;
             }
             sel.toggle_check(index);
+            sel.set_mark_anchor(model.stable_id(index));
             let next = index + 1;
             if next < sel.count() {
                 sel.select_single(next);
@@ -493,6 +495,59 @@ impl ItemListController {
             return;
         }
         sel.toggle_check(index);
+        sel.set_mark_anchor(model.stable_id(index));
+    }
+
+    /// `lo..=hi`（両端含む）の表示行をまとめてマークする（加算・`..` は除外）。範囲マーク
+    /// 3 関数（#1346 M1）の共通部。
+    fn mark_range(sel: &mut SelectionManager, model: &dyn ItemModel, lo: usize, hi: usize) {
+        for index in lo..=hi {
+            if !is_protected(model, index) {
+                sel.set_checked(index, true);
+            }
+        }
+    }
+
+    /// カーソル以降をマーク（#1346 M1）。カーソル行〜末尾（両端含む・`..` は除外）を既存マークへ
+    /// 加算し、起点をカーソル行へ更新する。カーソルが無ければ何もしない。
+    pub fn on_mark_to_end(sel: &mut SelectionManager, model: &dyn ItemModel) {
+        let Some(cursor) = sel.current() else {
+            return;
+        };
+        Self::mark_range(sel, model, cursor, sel.count() - 1);
+        sel.set_mark_anchor(model.stable_id(cursor));
+    }
+
+    /// カーソル以前をマーク（#1346 M1）。先頭〜カーソル行（両端含む・`..` は除外）を既存マークへ
+    /// 加算し、起点をカーソル行へ更新する。カーソルが無ければ何もしない。
+    pub fn on_mark_to_start(sel: &mut SelectionManager, model: &dyn ItemModel) {
+        let Some(cursor) = sel.current() else {
+            return;
+        };
+        Self::mark_range(sel, model, 0, cursor);
+        sel.set_mark_anchor(model.stable_id(cursor));
+    }
+
+    /// 直前マーク位置（起点）からカーソル行までを範囲マーク（#1346 M1、どちら向きでも両端含む・
+    /// `..` は除外）。起点は安定 ID で持つため（[`SelectionManager::mark_anchor`]）、
+    /// [`ItemModel::visible_index_of`] で解決できない（未記録・フィルターで隠れた等）場合は
+    /// 起点なし扱いで何もせず `false` を返す。カーソルが無い場合も同様。適用したら起点を
+    /// カーソル行へ更新して `true` を返す。
+    pub fn on_mark_range_from_anchor(sel: &mut SelectionManager, model: &dyn ItemModel) -> bool {
+        let Some(cursor) = sel.current() else {
+            return false;
+        };
+        let Some(anchor_index) = sel.mark_anchor().and_then(|id| model.visible_index_of(id)) else {
+            return false;
+        };
+        let (lo, hi) = if anchor_index <= cursor {
+            (anchor_index, cursor)
+        } else {
+            (cursor, anchor_index)
+        };
+        Self::mark_range(sel, model, lo, hi);
+        sel.set_mark_anchor(model.stable_id(cursor));
+        true
     }
 
     /// パターン一括マーク（#860、`G` の確定）。該当行のチェックを `spec` の動作どおりに動かす。
@@ -691,6 +746,11 @@ mod tests {
             false
         }
         fn set_expanded(&mut self, _index: usize, _expanded: bool) {}
+        // `stable_id` は既定（恒等）のまま。範囲マーク（#1346 M1）のテストが起点を解決できる
+        // よう、既定で `None` を返す `visible_index_of` だけ恒等に合わせて上書きする。
+        fn visible_index_of(&self, id: usize) -> Option<usize> {
+            (id < self.count).then_some(id)
+        }
     }
 
     fn setup(count: usize) -> (SelectionManager, TestModel) {
@@ -1174,6 +1234,92 @@ mod tests {
         assert!(!sel.has_any_checked());
     }
 
+    /// カーソル以降をマーク（#1346 M1）。既存マーク（カーソルより上）は保持し、カーソルより
+    /// 上の未マーク行は増えない。
+    #[test]
+    fn mark_to_end_adds_from_cursor_keeps_existing() {
+        let (mut sel, m) = setup(10);
+        sel.set_checked(1, true);
+        sel.select_single(5);
+        ItemListController::on_mark_to_end(&mut sel, &m);
+        assert_eq!(sel.checked_indices(), vec![1, 5, 6, 7, 8, 9]);
+    }
+
+    /// カーソル以前をマーク（#1346 M1）。`..`（index 0）はマークされず 1..=cursor が付く。
+    #[test]
+    fn mark_to_start_skips_parent_dir() {
+        let (mut sel, m) = setup(10);
+        sel.select_single(4);
+        ItemListController::on_mark_to_start(&mut sel, &m);
+        assert_eq!(sel.checked_indices(), vec![1, 2, 3, 4]);
+    }
+
+    /// 直前マーク位置から範囲マーク（#1346 M1）。on_space で起点を記録したあとカーソルを動かし、
+    /// 範囲マークで両端含む区間がマークされる。逆方向（カーソルが起点より上）も同様。
+    #[test]
+    fn mark_range_from_anchor_after_space() {
+        let (mut sel, m) = setup(10);
+        sel.select_single(2);
+        ItemListController::on_space(&mut sel, &m); // 2 をトグル、起点=2、カーソル→3。
+        assert_eq!(sel.checked_indices(), vec![2]);
+        sel.select_single(6);
+        let applied = ItemListController::on_mark_range_from_anchor(&mut sel, &m);
+        assert!(applied);
+        assert_eq!(sel.checked_indices(), vec![2, 3, 4, 5, 6]);
+
+        // 逆方向: 起点(6) からカーソル(1) へ。
+        sel.select_single(1);
+        let applied = ItemListController::on_mark_range_from_anchor(&mut sel, &m);
+        assert!(applied);
+        assert_eq!(sel.checked_indices(), vec![1, 2, 3, 4, 5, 6]);
+    }
+
+    /// 起点が無ければ範囲マークは何もしない（`false`・チェック不変）。
+    #[test]
+    fn mark_range_without_anchor_is_noop() {
+        let (mut sel, m) = setup(10);
+        sel.select_single(3);
+        sel.set_checked(5, true);
+        let applied = ItemListController::on_mark_range_from_anchor(&mut sel, &m);
+        assert!(!applied);
+        assert_eq!(sel.checked_indices(), vec![5]);
+    }
+
+    /// on_checkbox_click / on_toggle_check は起点を記録するが、`..` への操作では記録しない
+    /// （#1346 M1）。
+    #[test]
+    fn checkbox_click_and_toggle_check_set_anchor() {
+        let (mut sel, m) = setup(10);
+        assert_eq!(sel.mark_anchor(), None);
+        ItemListController::on_checkbox_click(&mut sel, &m, 0);
+        assert_eq!(sel.mark_anchor(), None, "`..` では起点を記録しない");
+        ItemListController::on_checkbox_click(&mut sel, &m, 3);
+        assert_eq!(sel.mark_anchor(), Some(3));
+
+        sel.set_mark_anchor(None);
+        ItemListController::on_toggle_check(&mut sel, &m, 0);
+        assert_eq!(sel.mark_anchor(), None, "`..` では起点を記録しない");
+        ItemListController::on_toggle_check(&mut sel, &m, 4);
+        assert_eq!(sel.mark_anchor(), Some(4));
+    }
+
+    /// 3 つの範囲マーク操作は、実行後に起点をカーソル行の安定 ID へ更新する（#1346 M1）。
+    #[test]
+    fn range_commands_move_anchor_to_cursor() {
+        let (mut sel, m) = setup(10);
+        sel.select_single(2);
+        ItemListController::on_mark_to_end(&mut sel, &m);
+        assert_eq!(sel.mark_anchor(), Some(2));
+
+        sel.select_single(3);
+        ItemListController::on_mark_to_start(&mut sel, &m);
+        assert_eq!(sel.mark_anchor(), Some(3));
+
+        sel.select_single(6);
+        assert!(ItemListController::on_mark_range_from_anchor(&mut sel, &m));
+        assert_eq!(sel.mark_anchor(), Some(6));
+    }
+
     #[test]
     fn empty_click_clears_all() {
         let (mut sel, _m) = setup(5);
@@ -1611,6 +1757,71 @@ mod tests {
     /// 既定条件（欠落＋新しい）。
     fn default_criteria() -> CompareCriteria {
         CompareCriteria::default()
+    }
+
+    /// 範囲マークの起点（安定 ID）は並べ替えを挟んでも同じ項目を指し続け（#1346 M1）、
+    /// `on_mark_range_from_anchor` はその項目からカーソルまでを正しくマークする。
+    #[test]
+    fn mark_anchor_follows_sort_by_stable_id() {
+        // 名前順の初期配置: .. , a.txt(50,100), b.txt(10,300), c.txt(30,200)
+        let (mut sel, mut m) = setup_compare(&[
+            cmp_file("a.txt", 50, 100),
+            cmp_file("b.txt", 10, 300),
+            cmp_file("c.txt", 30, 200),
+        ]);
+        // 起点を b.txt（表示 index 2）に記録する。
+        sel.select_single(2);
+        sel.set_mark_anchor(m.stable_id(2));
+        let anchor_id = sel.mark_anchor().expect("起点を記録済み");
+
+        // サイズ順に並べ替え: b(10) < c(30) < a(50) → 新しい並びは .., b, c, a。
+        m.set_sort_role(SortRole::Size);
+        let b_index = m
+            .visible_index_of(anchor_id)
+            .expect("並べ替え後も解決できる");
+        assert_eq!(
+            m.data(b_index).unwrap().name,
+            "b.txt",
+            "起点は同じ項目を指す"
+        );
+
+        // カーソルを並べ替え後の a.txt の位置へ置き、起点(b)〜カーソル(a) を範囲マークする。
+        let a_index = (0..m.count())
+            .find(|&i| m.data(i).unwrap().name == "a.txt")
+            .expect("a.txt を探す");
+        sel.select_single(a_index);
+        assert!(ItemListController::on_mark_range_from_anchor(&mut sel, &m));
+
+        let (lo, hi) = (b_index.min(a_index), b_index.max(a_index));
+        assert_eq!(sel.checked_indices(), (lo..=hi).collect::<Vec<_>>());
+        assert_eq!(sel.mark_anchor(), m.stable_id(a_index));
+    }
+
+    /// 起点の項目が即時フィルターで隠れていれば範囲マークは起点なし扱い（#1346）。
+    /// `false` を返し、マークは 1 つも増えない——隠れた起点を最寄りの行へ読み替えると、
+    /// 利用者に見えていない位置から範囲が伸びる。
+    #[test]
+    fn mark_range_with_filtered_out_anchor_is_noop() {
+        let (mut sel, mut m) = setup_compare(&[
+            cmp_file("apple.txt", 1, 1),
+            cmp_file("banana.txt", 1, 1),
+            cmp_file("cherry.txt", 1, 1),
+        ]);
+        // 起点を banana.txt に記録する。
+        let banana = (0..m.count())
+            .find(|&i| m.data(i).unwrap().name == "banana.txt")
+            .unwrap();
+        sel.set_mark_anchor(m.stable_id(banana));
+
+        m.set_filter(Some("apple"));
+        sel.set_count(m.count());
+        let apple = (0..m.count())
+            .find(|&i| m.data(i).unwrap().name == "apple.txt")
+            .expect("apple.txt は表示中");
+        sel.select_single(apple);
+
+        assert!(!ItemListController::on_mark_range_from_anchor(&mut sel, &m));
+        assert!(!sel.has_any_checked());
     }
 
     #[test]
