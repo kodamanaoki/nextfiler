@@ -372,7 +372,7 @@ impl ArchiveEncodingController {
             }
 
             if hits.contains(&active_index) {
-                NavigationController::navigate_to_path(
+                NavigationController::navigate_to_path_as_fallback(
                     state,
                     window,
                     pane_index,

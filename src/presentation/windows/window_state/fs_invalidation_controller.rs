@@ -100,7 +100,7 @@ impl FsInvalidationController {
 
             if hits.contains(&active_index) {
                 log::info!("pane {pane_index} was open on an invalidated file system; going home");
-                NavigationController::navigate_to_path(
+                NavigationController::navigate_to_path_as_fallback(
                     state,
                     window,
                     pane_index,

@@ -289,6 +289,13 @@ pub enum SeedOrigin {
         /// 復元先の表示 index。
         index: usize,
     },
+    /// ロック中タブ（#1395）から逃がした遷移。**複製と同じく元タブの隣**（`new_tab_position`,
+    /// #1994）に従って挿すが、場所は元タブと違う——複製の「`source_index` のタブと同じ場所」
+    /// という前提（`open_path_in_new_tab` の debug_assert）はここには掛けない。
+    Divert {
+        /// 逃がした元＝ロック中タブの index。挿入位置の基準にする。
+        source_index: usize,
+    },
 }
 
 /// タブの複製、または閉じる前のタブ 1 つから引き継ぐ状態（#1993 / #1343）。

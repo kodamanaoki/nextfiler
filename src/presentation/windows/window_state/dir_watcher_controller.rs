@@ -473,7 +473,9 @@ impl DirWatcherController {
         if closes_tab && DirWatcherController::close_gone_tab(state, window, pane_index) {
             return;
         }
-        NavigationController::navigate_to_path(state, window, pane_index, ancestor, None);
+        NavigationController::navigate_to_path_as_fallback(
+            state, window, pane_index, ancestor, None,
+        );
     }
 
     /// 消えたフォルダーを表示していたタブを閉じる (#1991)。実際に閉じたら `true`。

@@ -1277,7 +1277,13 @@ impl DirectoryListingController {
                 requested_path,
                 ..
             } = request;
-            NavigationController::navigate_to_path(state, window, pane_idx, requested_path, None);
+            NavigationController::navigate_to_path_as_fallback(
+                state,
+                window,
+                pane_idx,
+                requested_path,
+                None,
+            );
             return;
         }
 
@@ -1356,7 +1362,13 @@ impl DirectoryListingController {
         // する**前**——投入し直したジョブは新しい鍵で走るので、失敗したなら本当に尋ねるしかない。
         Self::mark_settled_for(state, &archive, PromptOutcome::Answered);
         if matches!(lookup, TabLookup::Active(_)) {
-            NavigationController::navigate_to_path(state, window, pane_idx, requested_path, None);
+            NavigationController::navigate_to_path_as_fallback(
+                state,
+                window,
+                pane_idx,
+                requested_path,
+                None,
+            );
         }
         for follower in waiting {
             Self::settle_waiting(state, window, follower, true);
@@ -1458,7 +1470,7 @@ impl DirectoryListingController {
         let tab_idx = match Self::active_tab_by_view_id(state, pane_idx, view_id) {
             TabLookup::Active(tab_idx) => {
                 if answered {
-                    NavigationController::navigate_to_path(
+                    NavigationController::navigate_to_path_as_fallback(
                         state,
                         window,
                         pane_idx,
