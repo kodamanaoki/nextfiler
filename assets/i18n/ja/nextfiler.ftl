@@ -1002,6 +1002,10 @@ error-items-not-deleted-in-use = 次の項目は削除されませんでした: 
     ほかのアプリが使用中です:
     {$apps}
     アプリを閉じてから、もう一度削除してください。
+# 自前 Win32 経路（異常名の削除・改名、上書き用の作成）が使用中コードで失敗し、Restart
+# Manager が保持者を名指しできた場合（#1348）。
+error-file-in-use = {$name} はほかのアプリが使用中です: {$apps}
+    アプリを閉じてから、もう一度実行してください。
 # コピー / 移動 / 複製で転送できなかった項目（#1720）。動詞はタイトルが持っているので本文では
 # 名乗らない（同じ型を 3 つの入口が返す）。名前が原因のときは次の一手が確定するので示す。
 error-items-not-transferred = 次の項目は転送できませんでした: {$names}
@@ -2044,6 +2048,8 @@ transfer-report-summary = { $count } 件が運ばれませんでした。再試�
 transfer-report-retry = 再試行(&R)
 # シェルへ渡す前に外した／渡せなかった項目の理由。
 transfer-report-detail-not-queued = 転送を開始できませんでした
+# 使用中コードの失敗で、Restart Manager が保持者を名指しできた場合（#1348）。
+transfer-report-detail-in-use = {$reason}（使用中: {$apps}）
 
 # 一覧の CSV/TSV エクスポート（#1366）。
 op-export-list-title = ファイル一覧のエクスポート

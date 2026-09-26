@@ -686,6 +686,150 @@ fn unattended_policies_land_their_own_result_without_a_dialog() {
     );
 }
 
+/// 無人モードの上書きで**宛先**がロックされていると、取りこぼしの行が保持者を名指しする
+/// （#1348）。
+///
+/// `COPYENGINE_E_SHARING_VIOLATION_DEST` は Post イベントに `src` しか運んで来ないので、
+/// 保持者の照会先は `expected_dest` が組む想定宛先——ここでは自プロセス自身が保持者になる
+/// （`share_mode(0)` で開いたまま保持する）。
+#[test]
+fn unattended_copy_onto_a_locked_dest_names_the_holder() {
+    use crate::domain::file_system::{FailureDetail, UnfinishedKind};
+    use crate::domain::job_ui::UnattendedPolicy;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let _com = ComScope::new();
+    let temp_dir = TempDir::new().expect("temp dir");
+    let source_dir = temp_dir.path().join("source");
+    let dest_dir = temp_dir.path().join("dest");
+    std::fs::create_dir(&source_dir).expect("source dir");
+    std::fs::create_dir(&dest_dir).expect("dest dir");
+    let src = source_dir.join("dup.txt");
+    let dest = dest_dir.join("dup.txt");
+    std::fs::write(&src, b"NEW").expect("write src");
+    std::fs::write(&dest, b"OLD").expect("write dest");
+    let _hold = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&dest)
+        .expect("lock dest");
+
+    let (outcome, _result) = transfer::copy_items_partial(
+        std::slice::from_ref(&src),
+        None,
+        &dest_dir,
+        None,
+        None,
+        None,
+        transfer::ConflictHandling::unattended(UnattendedPolicy::Overwrite),
+    );
+
+    assert_eq!(
+        outcome.unfinished.len(),
+        1,
+        "ロックした宛先が取りこぼしとして残るはず: {:?}",
+        outcome.unfinished
+    );
+    let item = &outcome.unfinished[0];
+    assert_eq!(item.src, src);
+    let UnfinishedKind::Failed { detail } = &item.kind else {
+        panic!(
+            "ロックされた宛先は Failed として報告されるはず: {:?}",
+            item.kind
+        );
+    };
+    let FailureDetail::Localized { key, args } = detail else {
+        panic!("使用中の詳細は Localized のはず: {detail:?}");
+    };
+    assert_eq!(*key, transfer::TRANSFER_REPORT_DETAIL_IN_USE_KEY);
+    let apps = args
+        .iter()
+        .find(|(name, _)| *name == "apps")
+        .map(|(_, value)| value.clone())
+        .expect("apps 引数があるはず");
+    let expected_pid = format!("PID {}", std::process::id());
+    match apps {
+        crate::domain::error::ErrorDetail::Raw(text) => {
+            assert!(
+                text.contains(&expected_pid),
+                "自プロセスが保持者として名指しされるはず: {text}"
+            );
+        }
+        other => panic!("apps は Raw のはず: {other:?}"),
+    }
+}
+
+/// 無人モードの移動で**転送元**がロックされていると、取りこぼしの行が保持者を名指しする
+/// （#1348）。
+///
+/// `COPYENGINE_E_SHARING_VIOLATION_SRC`（またはそれに相当する in-use コード）は `src` を
+/// そのまま照会する経路。
+#[test]
+fn unattended_move_of_a_locked_source_names_the_holder() {
+    use crate::domain::file_system::{FailureDetail, UnfinishedKind};
+    use crate::domain::job_ui::UnattendedPolicy;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let _com = ComScope::new();
+    let temp_dir = TempDir::new().expect("temp dir");
+    let source_dir = temp_dir.path().join("source");
+    let dest_dir = temp_dir.path().join("dest");
+    std::fs::create_dir(&source_dir).expect("source dir");
+    std::fs::create_dir(&dest_dir).expect("dest dir");
+    let src = source_dir.join("locked.txt");
+    std::fs::write(&src, b"NEW").expect("write src");
+    let _hold = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&src)
+        .expect("lock src");
+
+    let (outcome, _result) = transfer::move_items_partial(
+        std::slice::from_ref(&src),
+        None,
+        &dest_dir,
+        None,
+        None,
+        None,
+        transfer::ConflictHandling::unattended(UnattendedPolicy::Overwrite),
+    );
+
+    assert_eq!(
+        outcome.unfinished.len(),
+        1,
+        "ロックした転送元が取りこぼしとして残るはず: {:?}",
+        outcome.unfinished
+    );
+    let item = &outcome.unfinished[0];
+    assert_eq!(item.src, src);
+    let UnfinishedKind::Failed { detail } = &item.kind else {
+        panic!(
+            "ロックされた転送元は Failed として報告されるはず: {:?}",
+            item.kind
+        );
+    };
+    let FailureDetail::Localized { key, args } = detail else {
+        panic!("実測した hr が使用中コードとして扱われなかった（Raw のまま届いた）: {detail:?}");
+    };
+    assert_eq!(*key, transfer::TRANSFER_REPORT_DETAIL_IN_USE_KEY);
+    let apps = args
+        .iter()
+        .find(|(name, _)| *name == "apps")
+        .map(|(_, value)| value.clone())
+        .expect("apps 引数があるはず");
+    let expected_pid = format!("PID {}", std::process::id());
+    match apps {
+        crate::domain::error::ErrorDetail::Raw(text) => {
+            assert!(
+                text.contains(&expected_pid),
+                "自プロセスが保持者として名指しされるはず: {text}"
+            );
+        }
+        other => panic!("apps は Raw のはず: {other:?}"),
+    }
+    assert!(src.exists(), "ロックされた転送元は残る");
+}
+
 /// 「新しい方を残す」で**出所のほうが古ければ既存が残る**（#1448）。
 ///
 /// 上の順方向（出所が新しい）と対にして初めて `FOFX_KEEPNEWERFILE` が日時を見ていると言える
@@ -2461,6 +2605,38 @@ fn deleting_a_single_locked_item_is_not_ok() {
         "apps={apps}"
     );
     assert!(locked.exists(), "ロックされた項目は残る");
+}
+
+/// `open_write` がロックされた既存ファイルへ書こうとすると、Restart Manager が保持者を
+/// 名指しした `AppError::FileInUse` で失敗すること（#1348）。
+///
+/// `File::create` は `share_mode(0)` で開いたファイルに対して `ERROR_SHARING_VIOLATION` を
+/// 返す。従来はここが生の `AppError::Io` に潰れていた。
+#[test]
+fn open_write_on_a_locked_file_is_file_in_use() {
+    use crate::domain::error::AppError;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let temp_dir = TempDir::new().expect("temp dir");
+    let path = temp_dir.path().join("locked.txt");
+    std::fs::write(&path, b"x").expect("write");
+    let _hold = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&path)
+        .expect("lock file");
+
+    let fs = LocalFileSystem::new();
+    let result = fs.open_write(&path, None, None, None);
+
+    let Err(AppError::FileInUse { name, apps }) = result else {
+        panic!("ロックされたファイルへの書き込みは使用中として失敗するはず");
+    };
+    assert_eq!(name, "locked.txt");
+    assert!(
+        apps.contains(&format!("PID {}", std::process::id())),
+        "apps={apps}"
+    );
 }
 
 #[test]

@@ -237,6 +237,24 @@ pub enum AppError {
     #[error("Some items were not deleted because they are in use: {names}")]
     ItemsNotDeletedInUse { names: String, apps: String },
 
+    /// 自前 Win32 経路（`crud::open_write` / `rename_without_shell` / `delete_without_shell`）で、
+    /// 単一の項目の作成・改名・削除が「使用中」コードで失敗し、Restart Manager が保持者を
+    /// 名指しできた場合（#1348）。`name` は対象の名前、`apps` は保持者一覧
+    /// （[`crate::domain::file_system::format_lock_holders`] で畳んだもの）。
+    ///
+    /// [`AppError::ItemsNotDeletedInUse`] と分けるのは、こちらが**複数項目・シェル経由**の
+    /// 削除に対する型（`names` は複数名の要約）なのに対し、こちらは**単一項目・シェルを
+    /// 通らない**経路（異常名の削除・改名、`std::fs::File::create` での上書き）に対する型
+    /// だから。名指しできなければ（照会失敗・対応コードでない・保持者ゼロ）この型は使わず、
+    /// 従来どおり [`AppError::Io`] へ落ちる。
+    ///
+    /// # severity は [`AppError::Io`] と同じ（`Blocking`。明示の分岐ではなく既定へ委譲）
+    ///
+    /// 置き換え元がそのまま `AppError::Io` だった経路なので、深刻度の分類を変える理由が無い
+    /// ——単一項目の I/O エラーは利用者の確認/対応を要する（`ErrorSeverity` の定義）。
+    #[error("{name} is in use: {apps}")]
+    FileInUse { name: String, apps: String },
+
     /// コピー / 移動 / 複製で、**転送できなかった項目**がある（#1720）。`0` は対象の名前
     /// （[`summarize_names`] で組む）。
     ///
@@ -700,6 +718,7 @@ impl AppError {
             AppError::UntrashableName(_) => "error-untrashable-name",
             AppError::ItemsNotDeleted(_) => "error-items-not-deleted",
             AppError::ItemsNotDeletedInUse { .. } => "error-items-not-deleted-in-use",
+            AppError::FileInUse { .. } => "error-file-in-use",
             AppError::ItemsNotTransferred(_) => "error-items-not-transferred",
             AppError::AclNotAdjusted(_) => "error-acl-not-adjusted",
             AppError::UnaddressableDestination(_) => "error-unaddressable-destination",
@@ -796,6 +815,9 @@ impl AppError {
                     ("names", names.clone().into()),
                     ("apps", apps.clone().into()),
                 ]
+            }
+            AppError::FileInUse { name, apps } => {
+                vec![("name", name.clone().into()), ("apps", apps.clone().into())]
             }
             AppError::ItemsNotTransferred(names) => vec![("names", names.clone().into())],
             AppError::AclNotAdjusted(names) => vec![("names", names.clone().into())],

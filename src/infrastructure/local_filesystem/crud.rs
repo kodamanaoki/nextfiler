@@ -247,6 +247,32 @@ pub fn rename(target: &Path, new_name: &str, owner: Option<isize>) -> Result<(),
     Ok(())
 }
 
+/// `code`（Win32/HRESULT のエラーコード）が「使用中」を意味し、かつ Restart Manager が
+/// `path` の保持者を実際に名指しできたら [`AppError::FileInUse`] を返す（#1348）。
+///
+/// 自前 Win32 経路（`open_write` / `rename_without_shell` / `delete_without_shell`）の共通
+/// ヘルパーとしてここに置く——3 箇所が個別に判定を書くと、コードの取り出し方や保持者の
+/// 畳み方が揃わなくなる。名指しできない場合（コードが対応外・照会失敗・保持者ゼロ）は
+/// [`None`] を返し、呼び出し側は従来どおり [`AppError::Io`] を使う。
+pub(crate) fn in_use_error(code: Option<u32>, path: &Path) -> Option<AppError> {
+    let code = code?;
+    if !restart_manager::is_in_use_code(code) {
+        return None;
+    }
+    let holders = restart_manager::locking_processes(path);
+    if holders.is_empty() {
+        return None;
+    }
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string());
+    Some(AppError::FileInUse {
+        name,
+        apps: crate::domain::file_system::format_lock_holders(&holders),
+    })
+}
+
 /// シェルで指せない名前の項目を `MoveFileExW` で改名する（#1706）。
 ///
 /// # 上書きしない
@@ -285,11 +311,13 @@ fn rename_without_shell(target: &Path, new_name: &str) -> Result<(), AppError> {
         // Win32 コードの取り出しは [`win32_error_codes::win32_code`] の 1 本に集約されている。
         // ここで `code().0 as u32 & 0xFFFF` と自前に剥くと、FACILITY_WIN32 でない HRESULT の
         // 下位 16 ビットがたまたま 183 / 80 になったときに「既に存在します」と誤って名乗る。
-        match win32_error_codes::win32_code(&e) {
+        let code = win32_error_codes::win32_code(&e);
+        match code {
             Some(code) if code == ERROR_ALREADY_EXISTS.0 || code == ERROR_FILE_EXISTS.0 => {
                 AppError::AlreadyExists(new_name.to_string())
             }
-            _ => AppError::Io(e.into()),
+            // 使用中で名指しできれば専用の型（#1348）、できなければ従来どおり生の Io。
+            _ => in_use_error(code, target).unwrap_or_else(|| AppError::Io(e.into())),
         }
     })?;
     Ok(())
@@ -823,7 +851,10 @@ fn delete_without_shell(
             std::fs::remove_file(&exact)
         };
         if let Err(e) = removed {
-            return (deleted, Err(AppError::Io(e)));
+            // 使用中で名指しできれば専用の型（#1348）、できなければ従来どおり生の Io。
+            let code = e.raw_os_error().map(|c| c as u32);
+            let err = in_use_error(code, path).unwrap_or(AppError::Io(e));
+            return (deleted, Err(err));
         }
         deleted.push(path.clone());
     }
