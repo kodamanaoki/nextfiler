@@ -1272,10 +1272,15 @@ timeout_ms = 800
 | フィールド | 型 | 意味 |
 | --- | --- | --- |
 | `blank_double_click_go_up` | `Option<bool>` | 一覧の余白（行のない領域）のダブルクリックで親フォルダーへ移動するか。未設定は**無効**（オプトイン） |
+| `double_click` | `Option<BTreeMap<String, String>>` | 一覧の**行の上**のダブルクリック時、押されている修飾キー（Ctrl/Shift/Altの組）→ コマンド名の実効表（#1737）。未設定・割り当ての無い組は**無効**（従来どおり `ILVN_ITEM_ACTIVATED` で開く） |
 
 ```toml
 [navigation]
 blank_double_click_go_up = true
+
+[navigation.double_click]
+"Alt" = "properties"
+"Ctrl" = "open-in-new-tab"
 ```
 
 - **既定はオフ。** 余白は選択解除のために押す場所でもあり、素早く 2 回押しただけで場所が変わる
@@ -1296,8 +1301,19 @@ blank_double_click_go_up = true
   持たず、設定ダイアログで変えた直後の 1 回目から効きます（`window.new_tab_find_existing` と
   同じ規約）。
 
-実装: `src/presentation/itemviews/item_list_view/input.rs`（`dblclick_notification`＝行の上と余白の
-振り分け）・`src/presentation/windows/listview_notify_handler.rs`（`handle_blank_dblclick`＝設定の
+- **`double_click`（#1737）は行の上だけに効き、余白・列ヘッダー帯・フォルダーツリーには効きません。**
+  修飾キーが 1 つも押されていないダブルクリックは表を引かず、従来どおり `ILVN_ITEM_ACTIVATED` を
+  送ります。修飾キーが押されていても表に割り当てが無ければ同様に活性化へフォールバックします。
+  完全一致（Ctrl/Shift/Alt 3 つとも一致）でのみ引くので、`"Ctrl"` の割り当ては `Ctrl+Shift` には
+  効きません。コマンドの対象は**ダブルクリックした行 1 件**です——1 打目の `WM_LBUTTONDOWN` で
+  Ctrl は選択トグル・Shift は範囲選択が既に効いているため、割り当てが見つかった時点で当該行を
+  `select_single` してから実行し、キー操作のコマンドと対象の揃え方を合わせます。ツリー専用
+  コマンドは `binding::double_click_command` の解決時点で除外済みです。
+
+実装: `src/presentation/itemviews/item_list_view/input.rs`（`dblclick_action`＝行の上と余白の
+振り分け、修飾キーと実効表からコマンド実行を分ける）・
+`src/presentation/keyboard/binding.rs`（`double_click_command`＝実効表の解決）・
+`src/presentation/windows/listview_notify_handler.rs`（`handle_blank_dblclick`＝設定の
 判定と「上へ」の呼び出し）。
 
 ### 1.18 コピー / 移動の振る舞い（file_operations）

@@ -552,19 +552,21 @@ List / Grid の**行が無い余白**で左ボタンを押してドラッグす�
 
 ### ダブルクリックの行き先（#1506）
 
-List / Grid のダブルクリックは、**ヒットテストの結果で 2 つに分かれます**。振り分けは `input::dblclick_notification` 1 か所で、送出側は `ViewState` の他の状態を見ません。
+List / Grid のダブルクリックは、**ヒットテストの結果で 2 つに分かれます**。振り分けは `input::dblclick_action` 1 か所で、送出側は `ViewState` の他の状態を見ません。
 
-| 押した場所 | 送る通知 | 親の動作 |
+| 押した場所 | 修飾キー | 動作 |
 | --- | --- | --- |
-| 行の上 | `ILVN_ITEM_ACTIVATED` | フォーカス行の進入・実行 |
-| 一覧の余白 | `ILVN_BLANK_DBLCLK` | 設定 `[navigation] blank_double_click_go_up` が on なら「上へ」（既定オフ＝何もしない） |
-| 列ヘッダー帯 | なし | ソートできる列は `header_click_to_pending_sort` が先に捌く（`ILVN_HEADER_CLICK`） |
-| グループ見出し帯 | なし | 折りたたみ/展開が先に捌く（`ILVN_GROUP_CHANGED`） |
+| 行の上 | なし、または割り当ての無い組 | `ILVN_ITEM_ACTIVATED` を送る（フォーカス行の進入・実行） |
+| 行の上 | `[navigation.double_click]` に割り当てのある組（#1737） | 当該行を `select_single` してから割り当てコマンドを実行（通知は送らない） |
+| 一覧の余白 | 見ない | `ILVN_BLANK_DBLCLK` を送る（設定 `[navigation] blank_double_click_go_up` が on なら「上へ」。既定オフ＝何もしない） |
+| 列ヘッダー帯 | 見ない | 送らない。ソートできる列は `header_click_to_pending_sort` が先に捌く（`ILVN_HEADER_CLICK`） |
+| グループ見出し帯 | 見ない | 送らない。折りたたみ/展開が先に捌く（`ILVN_GROUP_CHANGED`） |
 
 - 「余白」の判定は `Layouter::hit_test` に委ねるので、[矩形選択](#矩形ラバーバンド選択838)の開始点や余白クリックの選択解除と**同じ範囲**になります。詳細表示の列幅より右の余りもここに含まれます。
 - **列ヘッダー帯だけは明示的に除きます。** `hit_test` はヘッダー帯でも `None` を返し、`header_click_to_pending_sort` はソート非対応の列（場所列 #653・状態列 #1105）と最終列より右で `false` を返して素通しするため、除かないとヘッダーの空き部分をダブルクリックしただけで親フォルダーへ飛びます。
 - 親が呼ぶのは `..` 行の活性化と違い**フィルターを見る `navigate_go_up`** です（[commands.md](../operations/commands.md#親ディレクトリへ移動)）。余白は目で見て選んだ対象ではないためで、`[filter] clear_on_go_up` が on なら絞り込み中の 1 回目は解除に充てられます。
 - #1506 以前は List / Grid のダブルクリックがヒットテストに関係なく `ILVN_ITEM_ACTIVATED` を送っていました。余白で害が出なかったのは先行する `WM_LBUTTONDOWN` が `on_empty_click` でフォーカス行を消しているからで、親側で空振りしていただけです。
+- **行の上の修飾キー別コマンド（#1737）は、Ctrl/Shift/Alt が 1 つ以上押されていて `binding::double_click_command` に完全一致の割り当てがあるときだけ発動します。** 修飾なしのときは表を引きません。対象は「1 打目の `WM_LBUTTONDOWN` で Ctrl/Shift が既に動かした選択」を無視し、ダブルクリックした行 1 件へ揃え直します（チェック状態は変えません）。実行は `gesture::run_command`（root へ `WM_COMMAND` を Post）と共用します。詳細は[設定仕様 1.17](../operations/configuration.md#117-移動の既定動作navigation)。
 
 ### インラインリネーム（#899 / #1050）
 

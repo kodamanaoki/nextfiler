@@ -35,6 +35,7 @@ use crate::presentation::itemviews::layouter::{
     RowKind,
 };
 use crate::presentation::itemviews::selection_manager::{ItemChanges, SelectionManager};
+use crate::presentation::keyboard::binding;
 use crate::presentation::motion::{self, FadeClock, HoverFade};
 use crate::presentation::theme::{ColorTokens, Theme, ThemeMode};
 use crate::presentation::windows::window_state::{
@@ -367,7 +368,7 @@ pub(crate) fn modifier_click_action(ctrl: bool, alt: bool) -> Option<ModifierCli
 /// `[navigation] blank_double_click_go_up` が on のときだけ親フォルダーへ移動する。
 ///
 /// [`ILVN_ITEM_ACTIVATED`] と**排他**で、どちらを送るかは
-/// [`input::dblclick_notification`] が 1 か所で決める。余白かどうかの判定は
+/// [`input::dblclick_action`] が 1 か所で決める。余白かどうかの判定は
 /// [`Layouter::hit_test`](crate::presentation::itemviews::layouter::Layouter::hit_test) に
 /// 委ねるので、列合計幅より右の余白・グリッドの末尾セル以降といった「押しても行が選ばれない
 /// 場所」の定義は選択操作と自動的に一致する。
@@ -2961,18 +2962,28 @@ unsafe extern "system" fn dispatch(
                     return LRESULT(0);
                 }
                 // コンテンツペイン（List/Grid, #535）のダブルクリックは、行の上なら活性化、
-                // 余白なら「上へ」（#1506）を親へ通知する。振り分けは
-                // `input::dblclick_notification` が 1 か所で決め、ここは結果を運ぶだけ。
+                // 余白なら「上へ」（#1506）を親へ通知する。**修飾キー（Ctrl/Shift/Alt）が押されて
+                // いて `[navigation.double_click]` に割り当てがあれば、活性化の代わりにそのコマンド
+                // を実行する（#1737）**。1 打目の `WM_LBUTTONDOWN` で Ctrl は選択トグル・Shift は
+                // 範囲選択が既に効いているため、対象はダブルクリックした行 1 件に揃え直す（チェック
+                // 状態は触らない）。Enter（VK_RETURN）経路・UIA Invoke はここを通らないので対象外。
+                // 振り分けは `input::dblclick_action` が 1 か所で決め、ここは結果を運ぶだけ。
                 //
                 // 通知の送出は `ViewState` の借用を手放した後（親ハンドラーが再借用する）。
                 // 判定を先に済ませておくのは、下の `handle_dblclick` が**ツリーでは**展開に
                 // 伴って表示 index を動かすため——今は index を運ばないので結果は変わらないが、
                 // 「判定はクリック時点の状態で行う」という順序をここで固定しておく。
-                let notification = state_mut(hwnd).and_then(|s| {
-                    input::dblclick_notification(
+                let ctrl = wparam.0 & MK_CONTROL_BIT != 0;
+                let shift = wparam.0 & MK_SHIFT_BIT != 0;
+                let alt = (GetKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0;
+                let mods = binding::Modifiers { ctrl, shift, alt };
+                let action = state_mut(hwnd).and_then(|s| {
+                    input::dblclick_action(
                         s.mode,
                         input::in_column_header(s, y),
                         s.layouter.hit_test(x, y),
+                        mods,
+                        binding::double_click_command,
                     )
                 });
                 if let Some(state) = state_mut(hwnd) {
@@ -2982,8 +2993,23 @@ unsafe extern "system" fn dispatch(
                 notify_tree_expansion_changed_if_pending(hwnd);
                 notify_tree_select_if_changed(hwnd);
                 notify_viewport_changed(hwnd);
-                if let Some(code) = notification {
-                    notify_parent(hwnd, ctrl_id_of(hwnd), code);
+                match action {
+                    Some(input::DblClickAction::Notify(code)) => {
+                        notify_parent(hwnd, ctrl_id_of(hwnd), code);
+                    }
+                    Some(input::DblClickAction::Command { index, id }) => {
+                        // 対象を行 1 件へ揃える（チェック状態には触れない）。選択変更の親通知
+                        // （`ILVN_COMMAND_TARGET_CHANGED`）は `wnd_proc` 出口の
+                        // `notify_command_target_if_changed` が差分を見て送るので、ここでは
+                        // 選択と再描画までを行う。
+                        if let Some(state) = state_mut(hwnd) {
+                            state.selection.select_single(index);
+                        }
+                        let _ =
+                            windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
+                        gesture::run_command(hwnd, id);
+                    }
+                    None => {}
                 }
                 LRESULT(0)
             }
