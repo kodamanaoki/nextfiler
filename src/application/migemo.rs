@@ -49,48 +49,63 @@ pub fn normalize_for_match(s: &str) -> String {
 /// 元の位置は単純な 1 対 1 ではない。
 ///
 /// `name` が ASCII だけなら `to_lowercase()` は長さを変えないため恒等写像でよい。
-/// それ以外は、元の各 char 境界 `i` について `normalize_for_match(&name[..i])` の
-/// バイト長（`keylen(i)`）を求め、`start` は `keylen(i) <= key_range.start` となる
-/// 最大の境界、`end` は `keylen(j) >= key_range.end` となる最小の境界（無ければ
-/// `name.len()`）とする。
+/// それ以外は [`match_clusters`] で名前を「正規化しても前後と混ざらない塊」に割り、塊の境界
+/// だけで位置を対応させる。`start` は塊の境界のうちキー長が `key_range.start` 以下の最大、
+/// `end` はキー長が `key_range.end` 以上の最小。塊の途中では切らないので、一致の終端に続く
+/// 結合文字（`か` + U+3099 の U+3099）も範囲に入る。
+///
+/// 描画中に可視行ごとに呼ばれるため、走査は 1 回（PR#2291 レビュー）。接頭辞を境界ごとに
+/// 正規化し直すと 1 行あたり O(n²) の正規化と割り当てになる。
 pub fn source_span(name: &str, key_range: std::ops::Range<usize>) -> std::ops::Range<usize> {
     if name.is_ascii() {
         return key_range;
     }
+    let bounds = match_clusters(name);
+    let start = bounds
+        .iter()
+        .take_while(|&&(_, key)| key <= key_range.start)
+        .last()
+        .map_or(0, |&(src, _)| src);
+    let end = bounds
+        .iter()
+        .find(|&&(_, key)| key >= key_range.end)
+        .map_or(name.len(), |&(src, _)| src);
+    start..end.max(start)
+}
 
-    let mut boundaries: Vec<usize> = name.char_indices().map(|(i, _)| i).collect();
-    boundaries.push(name.len());
-
-    let mut start = name.len();
-    for &i in &boundaries {
-        if normalize_for_match(&name[..i]).len() <= key_range.start {
-            start = i;
-        } else {
-            break;
+/// `name` を、[`normalize_for_match`] を塊ごとに掛けて連結した結果が全体へ掛けた結果と一致する
+/// 塊に割り、各塊の境界を `(元のバイト位置, キー上のバイト位置)` で返す（先頭 `(0, 0)` と
+/// 末尾 `(name.len(), キー長)` を含む）。
+///
+/// 塊を切るのは、次の文字が結合クラス 0（先行文字と並べ替わらない）で、かつ直前の塊と
+/// 合成されない（塊＋その文字を正規化した結果が、それぞれの正規化の連結と等しい）ときだけ。
+/// 結合文字（U+3099 など結合クラス ≠ 0）やハングルの字母（結合クラス 0 だが前と合成される）は
+/// 前の塊へ付く。塊はふつう 1〜数文字なので、正規化の回数は名前の長さに比例する。
+fn match_clusters(name: &str) -> Vec<(usize, usize)> {
+    let ccc = icu_normalizer::properties::CanonicalCombiningClassMapBorrowed::new();
+    let mut bounds = vec![(0, 0)];
+    let mut cluster_start = 0;
+    let mut key_len = 0;
+    let mut buf = [0u8; 4];
+    for (i, c) in name.char_indices().skip(1) {
+        if ccc.get_u8(c) != 0 {
+            continue;
+        }
+        let cluster = normalize_for_match(&name[cluster_start..i]);
+        let joined = normalize_for_match(&name[cluster_start..i + c.len_utf8()]);
+        let alone = normalize_for_match(c.encode_utf8(&mut buf));
+        if joined.len() == cluster.len() + alone.len()
+            && joined.starts_with(&cluster)
+            && joined.ends_with(&alone)
+        {
+            key_len += cluster.len();
+            bounds.push((i, key_len));
+            cluster_start = i;
         }
     }
-
-    let keylens: Vec<usize> = boundaries
-        .iter()
-        .map(|&j| normalize_for_match(&name[..j]).len())
-        .collect();
-    let mut end_idx = keylens
-        .iter()
-        .position(|&len| len >= key_range.end)
-        .unwrap_or(boundaries.len() - 1);
-    // 一致の終端の直後に続く結合文字（加えてもキー長が伸びない＝前の文字へ合成される文字）は
-    // 範囲に含める。`か` + U+3099 の「が」で一致が終わるとき、`か` の直後で切ると結合濁点が
-    // 範囲から漏れる（`normalize_for_match("か")` も「が」も 3 バイトなので長さでは区別できない）。
-    while end_idx + 1 < keylens.len() && keylens[end_idx + 1] == keylens[end_idx] {
-        end_idx += 1;
-    }
-    let end = boundaries[end_idx];
-
-    if end < start {
-        start..start
-    } else {
-        start..end
-    }
+    key_len += normalize_for_match(&name[cluster_start..]).len();
+    bounds.push((name.len(), key_len));
+    bounds
 }
 
 #[cfg(test)]
@@ -151,6 +166,30 @@ mod tests {
         let istanbul_key_len = normalize_for_match("İstanbul").len();
         let istanbul_name_len = "İstanbul".len();
         assert_eq!(source_span(name, 0..istanbul_key_len), 0..istanbul_name_len);
+    }
+
+    #[test]
+    fn source_span_keeps_decomposed_hangul_together() {
+        // ハングルの字母（結合クラス 0 だが前と合成される）で書かれた「한」は、キー上では
+        // 合成済みの 1 文字。字母の途中で切らずに 3 字母ぶんへ戻る。
+        let name = "\u{1112}\u{1161}\u{11AB}a.txt";
+        assert_eq!(normalize_for_match(name), "한a.txt");
+        assert_eq!(
+            source_span(name, 0.."한".len()),
+            0.."\u{1112}\u{1161}\u{11AB}".len()
+        );
+        // 後ろの ASCII は塊の境界で位置がそろう。
+        let a_key = "한".len();
+        let a_src = "\u{1112}\u{1161}\u{11AB}".len();
+        assert_eq!(source_span(name, a_key..a_key + 1), a_src..a_src + 1);
+    }
+
+    #[test]
+    fn match_clusters_cuts_between_plain_characters() {
+        // 合成も並べ替えも起きない文字の並びは 1 文字ずつの塊になる（位置の対応が文字単位で取れる）。
+        let bounds = match_clusters("決算資料");
+        assert_eq!(bounds.len(), 5, "{bounds:?}");
+        assert_eq!(bounds.last(), Some(&("決算資料".len(), "決算資料".len())));
     }
 
     #[test]
