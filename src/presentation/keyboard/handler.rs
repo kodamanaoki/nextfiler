@@ -73,6 +73,17 @@ impl KeyEventContext {
     }
 }
 
+/// インクリメンタルサーチを終えたキーを、そこで消費するか（#2276）。
+///
+/// `Esc` だけが `true`——検索の取消しそのものなので、後段（終了確認）へ渡さない。
+/// それ以外（`Enter` / `Tab` / コマンドキー等）は検索を終えてから本来の処理へ進む。
+/// ただし内部 D&D・矩形選択の進行中（`pointer_capture_active`）は `Esc` も後段へ渡す——
+/// 検索はマウス操作では終わらないので両者は同居しうる。キャプチャを握ったままのドラッグを
+/// 残すより、従来どおり同じ打鍵で中止する方を優先する。
+fn consumed_by_search_end(vkey: u16, pointer_capture_active: bool) -> bool {
+    vkey == windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE.0 && !pointer_capture_active
+}
+
 /// キーボードイベントハンドラー構造体
 pub struct KeyboardHandler;
 
@@ -119,6 +130,17 @@ impl KeyboardHandler {
         } else if state.ui.search_state.is_searching {
             SearchController::end_search(state, window);
             StatusUiController::update_ui_state(state);
+            // Esc は検索の取消しだけで消費する（#2276）。段 2 へ落とすと同じ打鍵で終了確認まで
+            // 開く。Enter / Tab / コマンドキーは「検索を終えてからそのキーを処理」が意図。
+            use crate::presentation::itemviews::item_list_view::{
+                is_drag_in_progress, is_rubber_band_in_progress,
+            };
+            if consumed_by_search_end(
+                ctx.vkey,
+                is_drag_in_progress() || is_rubber_band_in_progress(),
+            ) {
+                return LRESULT(0);
+            }
         }
 
         // 1b. 検索モード起動（'S'）。list/tree フォーカス時のみここへ届く（#649 / Omnibar #644）。
@@ -192,6 +214,80 @@ mod tests {
             is_tree_focused: tree_focused,
         }
         .command()
+    }
+
+    /// 検索を終えたキーのうち、そこで消費するのは `Esc` だけ（#2276）。
+    /// `Esc` が落ちると同じ打鍵で終了確認が開き、他のキーまで消費すると「検索を終えてから
+    /// コマンドを実行する」（incremental_search.md）が壊れる。
+    #[test]
+    fn only_escape_is_consumed_by_search_end() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{
+            VK_BACK, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_TAB,
+        };
+        assert!(
+            consumed_by_search_end(VK_ESCAPE.0, false),
+            "Esc は検索終了だけで消費"
+        );
+        assert!(
+            !consumed_by_search_end(VK_ESCAPE.0, true),
+            "D&D・矩形選択の進行中は Esc も段 2 へ渡してドラッグを中止する"
+        );
+        for (vk, name) in [
+            (VK_RETURN.0, "Enter"),
+            (VK_BACK.0, "Backspace（ツールバー「↑」の合成キー）"),
+            (VK_TAB.0, "Tab"),
+            (VK_DELETE.0, "Delete"),
+            (VK_F5.0, "F5"),
+            (VK_SPACE.0, "Space"),
+            (VK_DOWN.0, "Down"),
+        ] {
+            assert!(
+                !consumed_by_search_end(vk, false),
+                "{name} は検索終了後に本来の処理へ進む"
+            );
+        }
+    }
+
+    /// 検索中の Esc は `dispatch` の段 1 で検索を終えて消費し、段 2（`handle_escape_key`）へ
+    /// 進まない（#2276）。終了確認は投函なので戻り値では区別できない——段 2 が保持フィルター
+    /// （#1347）を解除することを観測点にする。段 1 の早期 return を消すと保持が外れて落ちる。
+    /// 対照として、検索していない Esc は段 2 まで届いて保持を解除することも見る。
+    #[test]
+    fn escape_during_search_ends_search_without_reaching_the_exit_cascade() {
+        use crate::presentation::windows::window_state::pane_test_support::create_test_state;
+        use crate::tests::mocks::MockListView;
+        use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
+
+        let mut state = create_test_state();
+        state.ui.pane_manager.panes[0].active_tab_mut().list_view =
+            Some(Box::new(MockListView::new()));
+        state.ui.pane_manager.panes[0].active_tab_mut().held_filter = Some("a".into());
+        let window = HWND::default();
+        let esc = KeyEventContext {
+            vkey: VK_ESCAPE.0,
+            ctrl_pressed: false,
+            shift_pressed: false,
+            alt_pressed: false,
+            is_tree_focused: false,
+        };
+        let held = |state: &WindowState| {
+            state.ui.pane_manager.panes[0]
+                .active_tab()
+                .held_filter
+                .clone()
+        };
+
+        state.ui.search_state.is_searching = true;
+        KeyboardHandler::dispatch(&mut state, window, &esc);
+        assert!(!state.ui.search_state.is_searching, "検索は終わる");
+        assert_eq!(
+            held(&state).as_deref(),
+            Some("a"),
+            "検索の取消しだけで消費し、段 2（保持解除・終了確認）へ進まない"
+        );
+
+        KeyboardHandler::dispatch(&mut state, window, &esc);
+        assert_eq!(held(&state), None, "検索していない Esc は段 2 まで届く");
     }
 
     /// 表の 1 行: `(vkey, ctrl, shift, ツリーフォーカス, 期待する Command ID, 説明)`。
