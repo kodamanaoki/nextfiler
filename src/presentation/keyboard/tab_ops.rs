@@ -342,16 +342,22 @@ fn new_tab_path(config: &AppConfig, current_path: VirtualPath) -> VirtualPath {
 /// # Safety
 /// Win32 window operations for tab management.
 pub unsafe fn close_active_tab(state: &mut WindowState, window: HWND) {
+    use crate::presentation::components::toast_notification::ToastOptions;
+
     let pane_idx = state.ui.pane_manager.active_pane_index();
-    let Some(active) = state
-        .ui
-        .pane_manager
-        .panes
-        .get(pane_idx)
-        .map(|p| p.active_tab_index())
-    else {
+    let Some(pane) = state.ui.pane_manager.panes.get(pane_idx) else {
         return;
     };
+    let active = pane.active_tab_index();
+    // ロック中のタブ（#1395）は明示のクローズを拒否する。範囲クローズ・自動クローズ
+    // （`close_tabs`）は黙って除外するだけだが、単独クローズは「押したのに何も起きない」を
+    // 説明する警告を出す。
+    if pane.tabs.get(active).is_some_and(|tab| tab.attrs.locked) {
+        if let Some(toast) = &mut state.ui.toast_manager {
+            toast.show(ToastOptions::warning(crate::fl!("toast-tab-locked")));
+        }
+        return;
+    }
     unsafe { close_tabs(state, window, pane_idx, &[active]) };
 }
 
@@ -479,7 +485,13 @@ pub unsafe fn close_tabs(
     };
     let tab_count = pane.tabs.len();
 
-    let mut targets: Vec<usize> = indices.iter().copied().filter(|&i| i < tab_count).collect();
+    // ロック中のタブ（#1395）は対象から取り除く。トーストは出さない——ここは自動クローズ
+    // （dir watcher）からも呼ばれる合流点で、利用者の操作ではない経路にも警告が出てしまう。
+    let mut targets: Vec<usize> = indices
+        .iter()
+        .copied()
+        .filter(|&i| i < tab_count && !pane.tabs[i].attrs.locked)
+        .collect();
     targets.sort_unstable();
     targets.dedup();
     if targets.is_empty() || targets.len() >= tab_count {
@@ -613,14 +625,27 @@ pub enum CloseRange {
 ///
 /// [`MainWindowActions::show_tab_context_menu`]:
 ///     crate::presentation::windows::main_window_actions::MainWindowActions
-pub fn close_range_targets(range: CloseRange, tab_count: usize, anchor: usize) -> Vec<usize> {
+///
+/// `locked` はロック中のタブ（#1395）を表示 index で示す（`true` の index は対象から除く）。
+/// 長さが `tab_count` に足りない index は「ロックされていない」とみなす。**除外は静かに行う**
+/// ——右クリックメニューの淡色化（[`MainWindowActions::show_tab_context_menu`]）もここを引くので、
+/// 全部ロックなら空を返し、その項目が淡色になる。
+pub fn close_range_targets(
+    range: CloseRange,
+    tab_count: usize,
+    anchor: usize,
+    locked: &[bool],
+) -> Vec<usize> {
     if anchor >= tab_count {
         return Vec::new();
     }
+    let is_locked = |i: &usize| locked.get(*i).copied().unwrap_or(false);
     match range {
-        CloseRange::Others => (0..tab_count).filter(|&i| i != anchor).collect(),
-        CloseRange::Left => (0..anchor).collect(),
-        CloseRange::Right => (anchor + 1..tab_count).collect(),
+        CloseRange::Others => (0..tab_count)
+            .filter(|&i| i != anchor && !is_locked(&i))
+            .collect(),
+        CloseRange::Left => (0..anchor).filter(|i| !is_locked(i)).collect(),
+        CloseRange::Right => (anchor + 1..tab_count).filter(|i| !is_locked(i)).collect(),
     }
 }
 
@@ -641,7 +666,8 @@ pub unsafe fn close_tabs_in_range(
     let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
         return;
     };
-    let targets = close_range_targets(range, pane.tabs.len(), anchor);
+    let locked: Vec<bool> = pane.tabs.iter().map(|tab| tab.attrs.locked).collect();
+    let targets = close_range_targets(range, pane.tabs.len(), anchor, &locked);
     unsafe { close_tabs(state, window, pane_index, &targets) };
 }
 
@@ -1940,11 +1966,42 @@ mod tests {
         ];
         for (range, count, anchor, expected) in cases {
             assert_eq!(
-                close_range_targets(range, count, anchor),
+                close_range_targets(range, count, anchor, &vec![false; count]),
                 expected,
                 "{range:?} / {count} 枚 / 基準 {anchor}"
             );
         }
+    }
+
+    /// ロック中のタブ（#1395）は範囲クローズの対象から静かに除外される。全部ロックなら空
+    /// （＝メニューでは淡色。判定を共有する [`TabMenuEffect::is_enabled`] の前提）。
+    #[test]
+    fn close_range_targets_skip_locked() {
+        // `[locked, plain, locked, plain]`。基準は index 1（plain）。
+        let locked = vec![true, false, true, false];
+        assert_eq!(
+            close_range_targets(CloseRange::Others, 4, 1, &locked),
+            vec![3],
+            "他を閉じる: ロック中の 0・2 は残る"
+        );
+        assert_eq!(
+            close_range_targets(CloseRange::Left, 4, 1, &locked),
+            Vec::<usize>::new(),
+            "左を閉じる: 唯一の左（0）がロック中なので空"
+        );
+        assert_eq!(
+            close_range_targets(CloseRange::Right, 4, 1, &locked),
+            vec![3],
+            "右を閉じる: 2 はロック中なので除外、3 だけ残る"
+        );
+
+        // 基準以外の全部がロック中なら空。
+        let all_locked = vec![false, true, true, true];
+        assert_eq!(
+            close_range_targets(CloseRange::Others, 4, 0, &all_locked),
+            Vec::<usize>::new(),
+            "他が全部ロック中なら空"
+        );
     }
 
     /// **基準はアクティブタブではなく引数で決まる**（#1734）。非アクティブなタブを基準に
@@ -2183,6 +2240,26 @@ mod tests {
             tab_paths(&state)[1],
             vpath("D:\\two"),
             "閉じたのは `D:\\\\one` の 1 枚だけ"
+        );
+    }
+
+    /// ロック中のタブ（#1395）は `close_tabs` へ渡っても消えない。呼び出し元は dir watcher
+    /// も含むので、ここは黙って除外するだけ（トーストは出さない）。
+    #[test]
+    fn close_tabs_leaves_locked_target() {
+        let (mut state, _) = state_with_tabs(0);
+        state.ui.pane_manager.panes[0].tabs[1].attrs.locked = true;
+        let before = tab_paths(&state)[1].clone();
+
+        assert!(
+            unsafe { close_tabs(&mut state, null_hwnd(), 0, &[1, 2]) },
+            "ロックされていない 2 は閉じられる"
+        );
+
+        assert_eq!(tab_paths(&state).len(), 3, "ロック中の 1 枚は残る");
+        assert!(
+            tab_paths(&state).contains(&before),
+            "ロック中のタブがまだ存在する"
         );
     }
 

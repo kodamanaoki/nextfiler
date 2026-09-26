@@ -326,10 +326,31 @@ pub(crate) unsafe fn draw_tab(
         } else {
             colors.tab_close_normal_color
         };
-        // hover の濃さで警告色へ寄せる（#682）。ハイコントラストではフェードが止まっていて
-        // `close_alpha` は 0 か 1 しか取らないので、補間しても従来の 2 色のままになる。
-        let close_color = motion::lerp_color(close_base, colors.tab_close_hover_color, close_alpha);
-        draw_close_button(hdc, &layout.close_btn_rect, close_color, dpi);
+        if item.locked {
+            // ロック中（#1395）は閉じられないので × の代わりに錠を描く。押しても閉じない
+            // ため、hover による面（バックプレート）も警告色への寄せも出さない——通常時の
+            // × と同じ色で、常に静止して見える。
+            let size =
+                glyph_icon::round_size(layout.close_btn_rect.right - layout.close_btn_rect.left);
+            let font = glyph_icon::icon_font(size);
+            let old = SelectObject(hdc, font.into());
+            let _ = SetTextColor(hdc, close_base);
+            let glyph = String::from_utf16_lossy(&[glyph_icon::glyph::LOCK]);
+            let mut rect = layout.close_btn_rect;
+            let _ = crate::presentation::text_draw::draw_text(
+                hdc,
+                &glyph,
+                &mut rect,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+            SelectObject(hdc, old);
+        } else {
+            // hover の濃さで警告色へ寄せる（#682）。ハイコントラストではフェードが止まっていて
+            // `close_alpha` は 0 か 1 しか取らないので、補間しても従来の 2 色のままになる。
+            let close_color =
+                motion::lerp_color(close_base, colors.tab_close_hover_color, close_alpha);
+            draw_close_button(hdc, &layout.close_btn_rect, close_color, dpi);
+        }
     }
 }
 

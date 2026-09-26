@@ -306,17 +306,28 @@ impl TabMenuEffect {
     /// （またはその逆）が静かに生まれる。このメニューは `WM_INITMENUPOPUP` を通らないので
     /// 淡色化はここで確定させるしかない。
     ///
-    /// 「閉じる」は 1 枚しか無くても押せる（ペインごと畳む）。「複製」「新しいタブ」も常に
-    /// 押せる。「閉じたタブを開き直す」（#1343）は閉じたタブの記録（`closed_tabs`＝
-    /// `PaneManager::closed_tabs().len()`）が 1 件も無ければ淡色——実行側（`reopen_closed_tab`）
-    /// が空なら何もしないのと同じ条件で、押せるのに何も起きない行を出さない。
+    /// 「閉じる」は 1 枚しか無くても押せる（ペインごと畳む）が、**押したタブがロック中
+    /// （#1395）なら淡色**——実行しても `PaneLifecycleController::close_tab` が拒否するだけの
+    /// 行を出さない。「複製」「新しいタブ」は常に押せる。「閉じたタブを開き直す」（#1343）は
+    /// 閉じたタブの記録（`closed_tabs`＝`PaneManager::closed_tabs().len()`）が 1 件も無ければ
+    /// 淡色——実行側（`reopen_closed_tab`）が空なら何もしないのと同じ条件で、押せるのに
+    /// 何も起きない行を出さない。
+    ///
+    /// `locked` は表示 index ごとのロック状態（[`close_range_targets`] と同じ形）。
     ///
     /// [`close_range_targets`]: crate::presentation::keyboard::tab_ops::close_range_targets
-    fn is_enabled(self, tab_count: usize, tab_index: Option<usize>, closed_tabs: usize) -> bool {
+    fn is_enabled(
+        self,
+        tab_count: usize,
+        tab_index: Option<usize>,
+        closed_tabs: usize,
+        locked: &[bool],
+    ) -> bool {
         match (self, tab_index) {
+            (TabMenuEffect::Close, Some(index)) => !locked.get(index).copied().unwrap_or(false),
             (TabMenuEffect::CloseRange(range), Some(index)) => {
                 !crate::presentation::keyboard::tab_ops::close_range_targets(
-                    range, tab_count, index,
+                    range, tab_count, index, locked,
                 )
                 .is_empty()
             }
@@ -429,10 +440,13 @@ pub(crate) const TAB_MENU_ITEMS: &[TabMenuItem] = &[
 /// `separator_before` をそのまま流すと区切り線から始まるメニューになる。
 ///
 /// `closed_tabs` は閉じたタブの記録の件数（#1343）。「閉じたタブを開き直す」の淡色化にだけ使う。
+///
+/// `locked` は表示 index ごとのロック状態（#1395）。「閉じる」「他/左/右を閉じる」の淡色化に使う。
 fn tab_menu_layout(
     tab_count: usize,
     tab_index: Option<usize>,
     closed_tabs: usize,
+    locked: &[bool],
 ) -> Vec<(&'static TabMenuItem, bool, bool)> {
     let mut placed = false;
     TAB_MENU_ITEMS
@@ -444,7 +458,8 @@ fn tab_menu_layout(
             (
                 item,
                 separator,
-                item.effect.is_enabled(tab_count, tab_index, closed_tabs),
+                item.effect
+                    .is_enabled(tab_count, tab_index, closed_tabs, locked),
             )
         })
         .collect()
@@ -1515,13 +1530,14 @@ impl MainWindowActions {
                     let tab_view_id = tab_index
                         .and_then(|index| pane.tabs.get(index))
                         .map(|tab| tab.view_id);
+                    let locked: Vec<bool> = pane.tabs.iter().map(|tab| tab.attrs.locked).collect();
                     let screen_pt = origin.popup_point();
 
                     let mut builder = MenuBuilder::new_popup()
                         .ok()?
                         .with_style(MenuPopupStyle::from_theme(&state.ui.theme_state.theme));
                     for (item, separator, enabled) in
-                        tab_menu_layout(tab_count, tab_index, closed_tabs)
+                        tab_menu_layout(tab_count, tab_index, closed_tabs, &locked)
                     {
                         if separator {
                             builder = builder.add_separator();
@@ -2105,7 +2121,7 @@ mod tests {
         // 閉じたタブの記録を 1 件持たせる——「開き直す」は記録が無いと淡色になるので、
         // 「余白の項目は押せる」を測るには対象が在る状態で見る（空のときは下の
         // `reopen_is_grayed_out_without_closed_tabs` が測る）。
-        let layout = tab_menu_layout(3, None, 1);
+        let layout = tab_menu_layout(3, None, 1, &[false; 3]);
         assert!(!layout.is_empty(), "余白でもメニューは出す");
         for (item, _, enabled) in &layout {
             assert!(
@@ -2129,7 +2145,7 @@ mod tests {
         // 対象の決まらない「他を閉じる」が押せる状態にはならない。
         assert!(
             !TabMenuEffect::CloseRange(crate::presentation::keyboard::tab_ops::CloseRange::Others)
-                .is_enabled(3, None, 1)
+                .is_enabled(3, None, 1, &[false; 3])
         );
     }
 
@@ -2141,7 +2157,7 @@ mod tests {
         use crate::presentation::windows::main_window::app_message::AppMessage;
 
         let reopen_enabled = |tab_index: Option<usize>, closed_tabs: usize| {
-            tab_menu_layout(3, tab_index, closed_tabs)
+            tab_menu_layout(3, tab_index, closed_tabs, &[false; 3])
                 .into_iter()
                 .find(|(item, _, _)| item.command == menu::IDM_TAB_REOPEN_CLOSED)
                 .map(|(_, _, enabled)| enabled)
@@ -2173,20 +2189,42 @@ mod tests {
         use crate::presentation::keyboard::tab_ops::close_range_targets;
 
         for tab_count in 1..=4 {
+            let locked = vec![false; tab_count];
             for tab_index in 0..tab_count {
-                for (item, _, enabled) in tab_menu_layout(tab_count, Some(tab_index), 1) {
+                for (item, _, enabled) in tab_menu_layout(tab_count, Some(tab_index), 1, &locked) {
                     let TabMenuEffect::CloseRange(range) = item.effect else {
                         assert!(enabled, "範囲を閉じる項目以外は（記録があれば）常に押せる");
                         continue;
                     };
                     assert_eq!(
                         enabled,
-                        !close_range_targets(range, tab_count, tab_index).is_empty(),
+                        !close_range_targets(range, tab_count, tab_index, &locked).is_empty(),
                         "{range:?} / {tab_count} 枚 / 押したのは {tab_index} 番目"
                     );
                 }
             }
         }
+    }
+
+    /// ロック中のタブ（#1395）は右クリックメニューの「タブを閉じる」が淡色になる。
+    /// 実行側（`PaneLifecycleController::close_tab`）が拒否するだけの行を出さないため。
+    #[test]
+    fn tab_menu_close_disabled_for_locked() {
+        let locked = vec![false, true, false];
+        let layout = tab_menu_layout(3, Some(1), 0, &locked);
+        let (_, _, close_enabled) = layout
+            .iter()
+            .find(|(item, _, _)| item.effect == TabMenuEffect::Close)
+            .expect("「閉じる」が並んでいない");
+        assert!(!close_enabled, "ロック中のタブでは淡色");
+
+        // 対照: ロックされていないタブでは押せる。
+        let layout = tab_menu_layout(3, Some(0), 0, &locked);
+        let (_, _, close_enabled) = layout
+            .iter()
+            .find(|(item, _, _)| item.effect == TabMenuEffect::Close)
+            .expect("「閉じる」が並んでいない");
+        assert!(close_enabled, "ロックされていないタブでは押せる");
     }
 
     /// **落とし先は押したタブを運ぶ**（#1734）。`WM_COMMAND` へ流すと id しか運べず、受信側は

@@ -1542,6 +1542,7 @@ settings-watch-max-items-label = この項目数以上のフォルダーでは�
 settings-watch-excludes-label = 監視しないフォルダー（1 行に 1 つ。* と ? が使えます。書いたフォルダーとその配下すべてが対象外になります）
 settings-watch-close-tab-label = 表示中のフォルダーがなくなったら、そのタブを閉じる（オフのときは最寄りの親フォルダーへ移動します）
 toast-tab-closed-folder-gone = { $name } がなくなったため、タブを閉じました
+toast-tab-locked = このタブはロックされているため閉じられません。
 
 dialog-settings-category-tab = タブ
 settings-tab-new-tab-label = 新規タブで開く場所

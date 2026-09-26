@@ -1548,6 +1548,7 @@ settings-watch-max-items-label = Stop auto update in folders with at least this 
 settings-watch-excludes-label = Folders to leave unwatched (one per line; * and ? are allowed; a folder and everything under it)
 settings-watch-close-tab-label = Close the tab when the folder it shows is gone (off: move to the nearest existing parent folder)
 toast-tab-closed-folder-gone = Closed the tab because { $name } is gone
+toast-tab-locked = This tab is locked and can't be closed.
 
 dialog-settings-category-tab = Tabs
 settings-tab-new-tab-label = New tabs open at
