@@ -146,6 +146,28 @@ impl FolderCompareController {
         let active_index = state.ui.pane_manager.active_pane_index();
         let other_index = if active_index == 0 { 1 } else { 0 };
 
+        // 実体を持たない合成ビュー（検索結果 `search://` / タグ集約 `tag://`、
+        // `VirtualPath::is_synthetic_view()`）はどちら側でも比較しない（#2283）。
+        //
+        // 比較は逆ペインの相手を**名前**で引く。自ペインが合成ビューだと、別フォルダーの同名
+        // ファイル（`x\readme.txt` と `y\readme.txt`）がすべて逆ペインの同じ 1 件と突き合わされる。
+        // 逆ペインが合成ビューだと、同名が索引で後勝ちに 1 件へ畳まれる。フォルダーの同期
+        // （#2256）と同じ述語で断り、両者の対象を揃える。
+        if state.ui.pane_manager.panes[active_index]
+            .get_current_path()
+            .is_synthetic_view()
+            || state.ui.pane_manager.panes[other_index]
+                .get_current_path()
+                .is_synthetic_view()
+        {
+            if let Some(toast) = &mut state.ui.toast_manager {
+                toast.show(ToastOptions::warning(crate::fl!(
+                    "toast-compare-synthetic-view"
+                )));
+            }
+            return None;
+        }
+
         // 逆ペインの一覧を索引へ畳む。走査はモデル上の参照を渡すため、大きなフォルダーでも
         // `FileItem` の全件クローンは起きない。畳んだ [`FolderIndex`] は `WindowState` を
         // **借りていない**ので、そのままモーダルを跨いで持てる。

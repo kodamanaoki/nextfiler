@@ -138,6 +138,7 @@ toast-pane-sync-needs-dual = ペインの同期には 2 ペイン表示が必要
 toast-pane-swap-needs-dual = ペインの交換には 2 ペイン表示が必要です
 toast-pane-focus-needs-dual = ペインの切替には 2 ペイン表示が必要です
 toast-compare-needs-dual = フォルダー比較には 2 ペイン表示が必要です
+toast-compare-synthetic-view = 検索結果やタグの一覧はフォルダー比較できません
 toast-compare-marked = 条件に該当する {$count} 件をマークしました
 toast-compare-unreadable = {$count} 件は読み取れず内容を比較できませんでした
 toast-compare-view-changed = 比較中に表示が変わったためマークしませんでした

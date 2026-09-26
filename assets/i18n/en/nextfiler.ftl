@@ -137,6 +137,7 @@ toast-pane-sync-needs-dual = Pane sync requires the dual-pane view
 toast-pane-swap-needs-dual = Swapping panes requires the dual-pane view
 toast-pane-focus-needs-dual = Switching panes requires the dual-pane view
 toast-compare-needs-dual = Folder comparison requires the dual-pane view
+toast-compare-synthetic-view = Search results and tag views cannot be compared
 toast-compare-marked = Marked {$count} matching item(s)
 toast-compare-unreadable = Could not read {$count} file(s) to compare contents
 toast-compare-view-changed = The view changed during the comparison, so nothing was marked
