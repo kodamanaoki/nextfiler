@@ -51,6 +51,8 @@ const ID_WORKDIR_EDIT: i32 = 109;
 const ID_MACRO_LEGEND: i32 = 110;
 const ID_PATTERNS_LABEL: i32 = 114;
 const ID_PATTERNS_EDIT: i32 = 115;
+const ID_WHEN_LABEL: i32 = 117;
+const ID_WHEN_EDIT: i32 = 118;
 const ID_PER_ITEM_CHECK: i32 = 116;
 const ID_SCOPE_LABEL: i32 = 113;
 /// 右クリックメニューのスコープ（#1440）のチェックボックス id の先頭。
@@ -86,7 +88,9 @@ const WORKDIR_LABEL_Y: i32 = ARGS_EDIT_Y + EDIT_H + FIELD_GAP;
 const WORKDIR_EDIT_Y: i32 = WORKDIR_LABEL_Y + LABEL_H + LABEL_EDIT_GAP;
 const PATTERNS_LABEL_Y: i32 = WORKDIR_EDIT_Y + EDIT_H + FIELD_GAP;
 const PATTERNS_EDIT_Y: i32 = PATTERNS_LABEL_Y + LABEL_H + LABEL_EDIT_GAP;
-const PER_ITEM_CHECK_Y: i32 = PATTERNS_EDIT_Y + EDIT_H + FIELD_GAP;
+const WHEN_LABEL_Y: i32 = PATTERNS_EDIT_Y + EDIT_H + FIELD_GAP;
+const WHEN_EDIT_Y: i32 = WHEN_LABEL_Y + LABEL_H + LABEL_EDIT_GAP;
+const PER_ITEM_CHECK_Y: i32 = WHEN_EDIT_Y + EDIT_H + FIELD_GAP;
 const SCOPE_LABEL_Y: i32 = PER_ITEM_CHECK_Y + CHECK_H + FIELD_GAP;
 const SCOPE_FIRST_Y: i32 = SCOPE_LABEL_Y + LABEL_H + LABEL_EDIT_GAP;
 /// チェックボックス 1 行の高さ。
@@ -175,6 +179,8 @@ const FIELD_LAYOUT: &[(i32, i32, i32, i32, i32)] = &[
         LABEL_H,
     ),
     (ID_PATTERNS_EDIT, FIELD_X, PATTERNS_EDIT_Y, FIELD_W, EDIT_H),
+    (ID_WHEN_LABEL, FIELD_X, WHEN_LABEL_Y, FIELD_W, LABEL_H),
+    (ID_WHEN_EDIT, FIELD_X, WHEN_EDIT_Y, FIELD_W, EDIT_H),
     // 反復実行（#1345）は見出しを持たない単独の選択肢なので、スコープのチェックボックス
     // （見出しの下へぶら下がる）と違って字下げしない。
     (
@@ -241,6 +247,7 @@ impl DialogState {
                 ID_ARGS_LABEL => crate::fl!("user-command-edit-label-args"),
                 ID_WORKDIR_LABEL => crate::fl!("user-command-edit-label-workdir"),
                 ID_PATTERNS_LABEL => crate::fl!("user-command-edit-label-patterns"),
+                ID_WHEN_LABEL => crate::fl!("user-command-edit-label-when"),
                 ID_PER_ITEM_CHECK => crate::fl!("user-command-edit-label-per-item"),
                 ID_SCOPE_LABEL => crate::fl!("user-command-edit-label-context-menus"),
                 ID_MACRO_LEGEND => macro_legend(),
@@ -254,7 +261,7 @@ impl DialogState {
                 .id(ctrl_id);
             builder = match ctrl_id {
                 ID_NAME_EDIT | ID_ALIAS_EDIT | ID_PROGRAM_EDIT | ID_ARGS_EDIT | ID_WORKDIR_EDIT
-                | ID_PATTERNS_EDIT => builder
+                | ID_PATTERNS_EDIT | ID_WHEN_EDIT => builder
                     .class(w!("EDIT"))
                     .ex_style(WINDOW_EX_STYLE(WS_EX_CLIENTEDGE.0))
                     .style(edit_style),
@@ -378,6 +385,10 @@ impl DialogState {
         // ここで止めると規約の解釈が入力側と実行側の 2 か所に割れる。
         let patterns = Self::get_text(window, ID_PATTERNS_EDIT).trim().to_string();
 
+        // 掲載を絞る条件（#1736）。空欄は `None` にして config へ書かない（未設定＝
+        // 常に掲載、と同じ意味なので無い状態を保つ）。落とすトークンの確認は末尾で行う。
+        let when = Self::get_text(window, ID_WHEN_EDIT).trim().to_string();
+
         // 右クリックメニューのスコープ（#1440）。1 つも選ばれていなければ `None` にして
         // config へ書かない（未設定＝どこにも出さない、と同じ意味なので無い状態を保つ）。
         let context_menus: Vec<String> = ContextMenuScope::ALL
@@ -394,6 +405,7 @@ impl DialogState {
             args: (!args.is_empty()).then_some(args),
             working_dir: (!working_dir.is_empty()).then_some(working_dir),
             patterns: (!patterns.is_empty()).then_some(patterns),
+            when: (!when.is_empty()).then_some(when),
             context_menus: (!context_menus.is_empty()).then_some(context_menus),
             // 外していれば `None`（＝未設定）にして config へ書かない。`Some(false)` を
             // 書くと、既定と同じ意味の行が全登録へ増えるだけになる。
@@ -410,7 +422,44 @@ impl DialogState {
             );
             return None;
         }
+
+        // `when`（#1736）の検査は**拒否する検証を全部通してから**行う——確認を先に出すと
+        // 「はい」の直後に別の理由で弾かれる。
+        //
+        // 保存する値は利用者が入力した文字列そのもの（落としたトークンを取り除いて
+        // 書き戻さない。掲載時の判定が同じ `parse` を通すので書き戻しは不要で、
+        // 利用者の記述を勝手に書き換えない）。
+        match check_when(candidate.when()) {
+            WhenCheck::Ok => {}
+            WhenCheck::Unreadable(tokens) => {
+                self.reject(
+                    window,
+                    ID_WHEN_EDIT,
+                    &crate::fl!("user-command-edit-unreadable-tokens", tokens = tokens),
+                );
+                return None;
+            }
+            WhenCheck::Dropped(tokens) => {
+                if !DialogHelper::confirm_yes_no(
+                    window,
+                    &crate::fl!("user-command-edit-title-edit"),
+                    &crate::fl!("user-command-edit-dropped-tokens", tokens = tokens),
+                ) {
+                    Self::focus(window, ID_WHEN_EDIT);
+                    return None;
+                }
+            }
+        }
         Some(candidate)
+    }
+
+    /// 当該の欄へフォーカスを戻す。
+    fn focus(window: HWND, ctrl_id: i32) {
+        unsafe {
+            if let Ok(ctrl) = GetDlgItem(Some(window), ctrl_id) {
+                let _ = SetFocus(Some(ctrl));
+            }
+        }
     }
 
     /// 入力を拒み、理由を出して当該の欄へフォーカスを戻す。
@@ -420,12 +469,46 @@ impl DialogState {
             &crate::fl!("user-command-edit-title-edit"),
             message,
         );
-        unsafe {
-            if let Ok(ctrl) = GetDlgItem(Some(window), ctrl_id) {
-                let _ = SetFocus(Some(ctrl));
-            }
-        }
+        Self::focus(window, ctrl_id);
     }
+}
+
+/// `when` 欄（#1736）の保存前検査の結果。
+#[derive(Debug, PartialEq, Eq)]
+enum WhenCheck {
+    /// そのまま保存してよい（空欄を含む）。
+    Ok,
+    /// 値を読めないトークン（`size:big` / `after:tomorrow` / 空の `type:` など）。
+    /// 検索トークンのパーサーは読めない値を**黙って捨てる**ので、保存すると利用者の意図より
+    /// 広い条件で掲載される。拒否して直してもらう（条件付き転送 #1451 と同じ網）。
+    Unreadable(String),
+    /// 掲載判定では使えないので落とすトークン（`content:` / `empty:` / `tag:` / `in:` /
+    /// `exclude:`）。値は読めているので、確認のうえで保存は許す（タグ自動付与ルールと同じ）。
+    Dropped(String),
+}
+
+/// `when` 欄の文字列を検査する。読めない値を先に見る——読めない値は条件として残らないので
+/// `dropped` にも載らず、後段だけでは素通りする（PR#2239 再レビューと同じ理由）。
+fn check_when(when: Option<&str>) -> WhenCheck {
+    let Some(when) = when else {
+        return WhenCheck::Ok;
+    };
+    let unreadable = crate::domain::virtual_path::SearchQuery::unreadable_condition_tokens(when);
+    if !unreadable.is_empty() {
+        return WhenCheck::Unreadable(unreadable.join(" "));
+    }
+    let parsed = crate::application::item_condition::ItemCondition::parse(when);
+    if !parsed.dropped.is_empty() {
+        return WhenCheck::Dropped(
+            parsed
+                .dropped
+                .iter()
+                .map(|k| format!("{k}:"))
+                .collect::<Vec<_>>()
+                .join(" "),
+        );
+    }
+    WhenCheck::Ok
 }
 
 impl DialogHandler for DialogState {
@@ -457,6 +540,7 @@ impl DialogHandler for DialogState {
             ID_PATTERNS_EDIT,
             initial.patterns.as_deref().unwrap_or(""),
         );
+        Self::set_text(window, ID_WHEN_EDIT, initial.when.as_deref().unwrap_or(""));
         Self::set_text(
             window,
             ID_WORKDIR_EDIT,
@@ -713,6 +797,29 @@ impl UserCommandEditDialog {
 mod tests {
     use super::*;
 
+    /// `when` 欄（#1736）の保存前検査。読めない値は拒否、落とすトークンは確認、それ以外は通す。
+    ///
+    /// `unreadable_condition_tokens` を外すと `size:big type:image` が `Ok` になり、保存した
+    /// 条件が黙って `type:image` だけに広がる。順を逆にすると `size:big content:x` が
+    /// 「確認」止まりになる。
+    #[test]
+    fn check_when_rejects_unreadable_values_and_confirms_dropped_tokens() {
+        assert_eq!(check_when(None), WhenCheck::Ok);
+        assert_eq!(check_when(Some("type:image size:<10MB")), WhenCheck::Ok);
+        assert_eq!(
+            check_when(Some("size:big type:image")),
+            WhenCheck::Unreadable("size:big".to_string())
+        );
+        assert_eq!(
+            check_when(Some("size:big content:x")),
+            WhenCheck::Unreadable("size:big".to_string())
+        );
+        assert_eq!(
+            check_when(Some("type:image content:x tag:a")),
+            WhenCheck::Dropped("content: tag:".to_string())
+        );
+    }
+
     /// 凡例はマクロ表から組み立てる（手書きの写しを置かない）。
     ///
     /// マクロを足したときにここが追随しないと、「効かないマクロが説明に載っている」あるいは
@@ -796,13 +903,14 @@ mod tests {
         }
     }
 
-    /// 反復実行のチェックボックス（#1345）は、パターン欄とスコープ見出しのあいだに収まる。
+    /// `when` 欄（#1736）と反復実行のチェックボックス（#1345）は、パターン欄と
+    /// スコープ見出しのあいだに、重ならず順番に並ぶ。
     ///
     /// 欄を 1 つ挟むと**それより下の全部が動く**（`SCOPE_LABEL_Y` 以降は加算で導出している）。
     /// 位置を定数で書き直したり、挟む場所を間違えたりすると、隣の欄と重なって片方が
     /// 押せなくなる——96 DPI では 1〜2px の重なりが見えないので目視では気付けない。
     #[test]
-    fn the_per_item_checkbox_sits_between_the_patterns_field_and_the_scopes() {
+    fn the_when_field_sits_between_the_patterns_field_and_the_per_item_checkbox() {
         let row = |wanted: i32| {
             *field_layout()
                 .iter()
@@ -811,11 +919,21 @@ mod tests {
         };
 
         let (_, _, patterns_y, _, patterns_h) = row(ID_PATTERNS_EDIT);
+        let (_, _, when_label_y, _, when_label_h) = row(ID_WHEN_LABEL);
+        let (_, _, when_edit_y, _, when_edit_h) = row(ID_WHEN_EDIT);
         let (_, _, per_item_y, _, per_item_h) = row(ID_PER_ITEM_CHECK);
         let (_, _, scope_label_y, ..) = row(ID_SCOPE_LABEL);
         assert!(
-            patterns_y + patterns_h <= per_item_y,
-            "パターン欄と重なっている"
+            patterns_y + patterns_h <= when_label_y,
+            "when 見出しがパターン欄と重なっている"
+        );
+        assert!(
+            when_label_y + when_label_h <= when_edit_y,
+            "when 欄が見出しと重なっている"
+        );
+        assert!(
+            when_edit_y + when_edit_h <= per_item_y,
+            "反復実行のチェックが when 欄と重なっている"
         );
         assert!(
             per_item_y + per_item_h <= scope_label_y,

@@ -42,10 +42,13 @@
 
 use super::popup_host::{self, PopupRequest};
 use super::{NavigationController, WindowState};
+use crate::application::item_condition::ItemCondition;
 use crate::domain::config::UserCommandConfig;
+use crate::domain::file_system::{FileItem, FileType};
 use crate::domain::user_command::CommandMacro;
 use crate::infrastructure::user_command_launch::{MacroValues, UserCommandError};
 use crate::presentation::components::menu;
+use std::cell::OnceCell;
 use windows::Win32::Foundation::HWND;
 
 /// ランチャー（`Shift+X`）を押したときに実際に何が起きるか。
@@ -58,6 +61,61 @@ enum LauncherAction {
     Show(MenuEntries),
     /// 開けない理由をトーストで知らせる。
     Warn(UserCommandBlocked),
+}
+
+/// メニューへ並べる候補を絞り込む対象（`patterns`, #1358 / `when`, #1736）。
+///
+/// **呼び出し側が必ず明示する**（既定値を置かない）。省略できると、次に足す呼び出し側が
+/// 「対象を持たない」を選んだつもりで実は `ActivePane` 相当に倒れる、という取り違えが
+/// [`MacroTarget`] と同じ理由で起きる。
+pub struct MenuTarget<'a> {
+    /// `patterns` が照合する表示名。対象が決まらない場所（一覧の余白）では `None`。
+    name: Option<String>,
+    /// `when` が照合する対象そのもの。
+    condition: ConditionTarget<'a>,
+}
+
+/// [`MenuTarget`] のうち `when` の照合方法を分ける部分。
+enum ConditionTarget<'a> {
+    /// 対象が決まらない場所（一覧の余白）。`when` を書いた登録は出さない。
+    None,
+    /// 一覧の項目（[`Pane::get_selected_file_items`] 相当）。**呼ぶたびに取り直すと重い**ので、
+    /// 実際に `when` を持つ候補があるときだけ 1 回呼ぶ遅延クロージャで持つ。
+    ///
+    /// [`Pane::get_selected_file_items`]: crate::presentation::components::pane::Pane::get_selected_file_items
+    Selection(&'a dyn Fn() -> Vec<FileItem>),
+    /// ツリーのノード・タブが指す「場所」。名前と種類（フォルダー）以外の実体を持たない。
+    Place { name: Option<String> },
+}
+
+impl<'a> MenuTarget<'a> {
+    /// 対象が決まらない場所（一覧の余白）。
+    pub fn none() -> Self {
+        Self {
+            name: None,
+            condition: ConditionTarget::None,
+        }
+    }
+
+    /// 一覧の項目が対象（`Shift+X` のランチャー / 一覧の右クリック）。エイリアスやキー割当で
+    /// 名指しした起動は絞り込まないので、ここを通らない。
+    ///
+    /// `name` は `patterns` が照合する表示名（押した行のカーソル項目）。`selected` は
+    /// `when` を持つ候補があるときだけ呼ばれる、選択集合を取るクロージャ。
+    pub fn selection(name: Option<String>, selected: &'a dyn Fn() -> Vec<FileItem>) -> Self {
+        Self {
+            name,
+            condition: ConditionTarget::Selection(selected),
+        }
+    }
+
+    /// ツリーのノード・タブが指す場所が対象（#1735 / #1734）。
+    pub fn place(name: Option<String>) -> Self {
+        Self {
+            name: name.clone(),
+            condition: ConditionTarget::Place { name },
+        }
+    }
 }
 
 /// ポップアップへ並べた登録と、その並びに割り当てた帯 id（#867 / #1440 / #1358）。
@@ -90,33 +148,34 @@ pub struct MenuEntries {
 
 impl MenuEntries {
     /// `Shift+X` のランチャーに並べる登録（実行できる登録すべてが候補）。
-    pub fn for_launcher(
-        config: &crate::domain::config::AppConfig,
-        target_name: Option<&str>,
-    ) -> Self {
-        Self::collect(config, target_name, |_| true)
+    pub fn for_launcher(config: &crate::domain::config::AppConfig, target: &MenuTarget) -> Self {
+        Self::collect(config, target, |_| true)
     }
 
     /// 右クリックメニュー（#1440 / #1735）に並べる登録（`scope` を書いた登録だけが候補）。
     pub fn for_context_menu(
         config: &crate::domain::config::AppConfig,
         scope: crate::domain::user_command::ContextMenuScope,
-        target_name: Option<&str>,
+        target: &MenuTarget,
     ) -> Self {
-        Self::collect(config, target_name, |entry| entry.shows_in(scope))
+        Self::collect(config, target, |entry| entry.shows_in(scope))
     }
 
     /// 候補を絞り、**絞った後の並び**へ帯の上限を当てる。
     fn collect(
         config: &crate::domain::config::AppConfig,
-        target_name: Option<&str>,
+        target: &MenuTarget,
         keep: impl Fn(&UserCommandConfig) -> bool,
     ) -> Self {
+        // `when`（#1736）を持つ候補があるときだけ選択集合を取る。項目ごとの小文字名は
+        // 1 回だけ作って登録間で共有する（`ItemCondition::matcher` は登録ごとに 1 回組む）。
+        let selection: OnceCell<Vec<(FileItem, String)>> = OnceCell::new();
         let matching: Vec<UserCommandConfig> = config
             .user_commands()
             .into_iter()
             .filter(|entry| keep(entry))
-            .filter(|entry| UserCommandController::matches_target(entry, target_name))
+            .filter(|entry| UserCommandController::matches_target(entry, target.name.as_deref()))
+            .filter(|entry| UserCommandController::matches_condition(entry, target, &selection))
             .cloned()
             .collect();
         let dropped = matching.len().saturating_sub(menu::USER_CMD_CAPACITY);
@@ -216,11 +275,12 @@ impl LaunchPlan {
 enum UserCommandBlocked {
     /// 設定に外部コマンドが 1 件も登録されていない。
     NotConfigured,
-    /// 登録はあるが、`patterns`（#1358）がどれもカーソル行の名前に一致しなかった。
+    /// 登録はあるが、どれも `patterns`（#1358、カーソル行の名前）か `when`（#1736、選択項目の
+    /// 全件）に一致しなかった。
     ///
     /// **[`NotConfigured`](Self::NotConfigured) へ畳まない。** 絞り込みを書いている利用者に
-    /// 「登録されていません」と出すのは事実と違い、直しに行く先（登録を足すのか、`patterns`
-    /// を直すのか）も変わる（`V` の `NoRuleMatched` と同じ理由）。
+    /// 「登録されていません」と出すのは事実と違い、直しに行く先（登録を足すのか、`patterns` /
+    /// `when` を直すのか）も変わる（`V` の `NoRuleMatched` と同じ理由）。
     NoneForTarget,
     /// `[keybindings]` が名指ししたエイリアスの登録がもう無い（#1344）。
     ///
@@ -292,8 +352,12 @@ impl UserCommandController {
                 window,
                 |state| {
                     let config = Self::config(state);
-                    let target = Self::active_pane_target_name(state);
-                    let entries = match Self::launcher_action(&config, target.as_deref()) {
+                    let target_name = Self::active_pane_target_name(state);
+                    let active_index = state.ui.pane_manager.active_pane_index();
+                    let get_selected =
+                        || state.ui.pane_manager.panes[active_index].get_selected_file_items();
+                    let target = MenuTarget::selection(target_name, &get_selected);
+                    let entries = match Self::launcher_action(&config, &target) {
                         LauncherAction::Show(entries) => entries,
                         LauncherAction::Warn(reason) => {
                             Self::warn(state, reason);
@@ -324,16 +388,16 @@ impl UserCommandController {
     /// ため（[`open_launcher`](Self::open_launcher) の doc を参照）。
     fn launcher_action(
         config: &crate::domain::config::AppConfig,
-        target_name: Option<&str>,
+        target: &MenuTarget,
     ) -> LauncherAction {
         let runnable = config.user_commands();
         if runnable.is_empty() {
             return LauncherAction::Warn(UserCommandBlocked::NotConfigured);
         }
 
-        let entries = MenuEntries::for_launcher(config, target_name);
+        let entries = MenuEntries::for_launcher(config, target);
         if entries.is_empty() {
-            // 登録はあるのに 1 件も残らなかった＝どれも対象の名前に一致しなかった。
+            // 登録はあるのに 1 件も残らなかった＝どれも対象に一致しなかった（`patterns` / `when`）。
             // 「未登録」へ畳まない——直しに行く先（登録を足すのか、`patterns` を直すのか）が
             // 違うので、畳むと事実と違う案内になる（`V` の `NoRuleMatched` と同じ）。
             //
@@ -358,17 +422,17 @@ impl UserCommandController {
     /// なので、`scope` にも `target_name` にも一致する登録が上限より後ろにあるという理由で
     /// 黙って消えることはない（PR #1923 レビュー P3）。
     ///
-    /// `target_name` は押した対象の表示名（#1358）。`patterns` を書いた登録はこれに一致した
-    /// ときだけ載る。対象が決まらない場所（一覧の余白）では `None` を渡すこと。
+    /// `target` は押した対象（#1358 の `patterns` と #1736 の `when` の両方が見る）。対象が
+    /// 決まらない場所（一覧の余白）では [`MenuTarget::none`] を渡すこと。
     ///
     /// [`AliasProblem::OutOfBand`]:
     ///     crate::presentation::command_registry::user_entries::AliasProblem::OutOfBand
     pub fn context_menu_entries(
         config: &crate::domain::config::AppConfig,
         scope: crate::domain::user_command::ContextMenuScope,
-        target_name: Option<&str>,
+        target: &MenuTarget,
     ) -> MenuEntries {
-        MenuEntries::for_context_menu(config, scope, target_name)
+        MenuEntries::for_context_menu(config, scope, target)
     }
 
     /// この登録を `target_name` の上で掲載するか（#1358）。
@@ -392,6 +456,74 @@ impl UserCommandController {
             return true;
         };
         target_name.is_some_and(|name| matcher.matches(name, &name.to_lowercase()))
+    }
+
+    /// この登録を `target` の上で掲載するか（#1736、`when`）。[`matches_target`](Self::matches_target)
+    /// （`patterns`）とは別欄で **AND**。
+    ///
+    /// `when` を書いていない登録・解析結果が空（`content:` 等しか書いていない）登録は
+    /// **常に載る**（`patterns` と同じ寛容さ、#1446）。
+    fn matches_condition(
+        entry: &UserCommandConfig,
+        target: &MenuTarget,
+        selection: &OnceCell<Vec<(FileItem, String)>>,
+    ) -> bool {
+        let Some(when) = entry.when() else {
+            return true;
+        };
+        let parsed = ItemCondition::parse(when);
+        if parsed.condition.is_empty() {
+            return true;
+        }
+        let matcher = parsed.condition.matcher();
+        match &target.condition {
+            ConditionTarget::None => false,
+            ConditionTarget::Selection(get_selected) => {
+                let items = selection.get_or_init(|| {
+                    get_selected()
+                        .into_iter()
+                        .map(|item| {
+                            let lower = item.name.to_lowercase();
+                            (item, lower)
+                        })
+                        .collect()
+                });
+                if items.is_empty() {
+                    return false;
+                }
+                items
+                    .iter()
+                    .all(|(item, lower)| matcher.matches(item, lower))
+            }
+            ConditionTarget::Place { name } => {
+                // size/日付/attr は実体を要求するので、実体を持たない「場所」を合成
+                // `FileItem` で照合すると常に不一致になり掲載が黙って消える。
+                if !parsed.condition.reads_only_name_and_kind() {
+                    return false;
+                }
+                // 名前が取れない対象（ドライブルート等）に名前条件を掛けても判定できない。
+                if name.is_none() && parsed.condition.name().is_some() {
+                    return false;
+                }
+                let synthetic = Self::synthetic_place_item(name.as_deref().unwrap_or(""));
+                let lower = synthetic.name.to_lowercase();
+                matcher.matches(&synthetic, &lower)
+            }
+        }
+    }
+
+    /// `when` の場所照合のために合成する `FileItem`（#1736）。名前＋種類（フォルダー）以外は
+    /// 実体を持たない——size 0・attributes 0・modified None で、`reads_only_name_and_kind`
+    /// が真の条件でしか使わない。
+    fn synthetic_place_item(name: &str) -> FileItem {
+        FileItem::new(
+            name.to_string(),
+            std::path::PathBuf::from(name),
+            FileType::Directory,
+            0,
+            None,
+            0,
+        )
     }
 
     /// 絞り込みの対象になるアクティブペインのカーソル行の表示名（#1358）。
@@ -964,9 +1096,27 @@ mod tests {
             args: (!args.is_empty()).then(|| args.to_string()),
             working_dir: None,
             patterns: None,
+            when: None,
             context_menus: None,
             per_item: None,
         }
+    }
+
+    /// `when` を指定した登録 1 件（#1736）。
+    fn conditioned(name: &str, when: &str) -> UserCommandConfig {
+        UserCommandConfig {
+            when: Some(when.to_string()),
+            ..entry(name, "tool.exe", "")
+        }
+    }
+
+    /// 選択集合を取らない、`patterns`（#1358）だけの絞り込みを見るテスト向けの
+    /// [`MenuTarget`]。`when` を持つ登録が無いことを前提に、取得クロージャは呼ばれない。
+    fn named(name: Option<&str>) -> MenuTarget<'static> {
+        fn no_selection() -> Vec<FileItem> {
+            panic!("`when` を持たない候補しかないので選択集合は取られないはず");
+        }
+        MenuTarget::selection(name.map(str::to_string), &no_selection)
     }
 
     fn set_user_commands(state: &mut WindowState, entries: Vec<UserCommandConfig>) {
@@ -1100,7 +1250,7 @@ mod tests {
     fn the_launcher_reports_when_nothing_is_registered() {
         let state = local_state();
         assert_eq!(
-            UserCommandController::launcher_action(&cfg(&state), Some("a.txt")),
+            UserCommandController::launcher_action(&cfg(&state), &named(Some("a.txt"))),
             LauncherAction::Warn(UserCommandBlocked::NotConfigured),
             "config に user_commands が無ければ未登録"
         );
@@ -1108,7 +1258,7 @@ mod tests {
         let mut state = local_state();
         set_user_commands(&mut state, vec![]);
         assert_eq!(
-            UserCommandController::launcher_action(&cfg(&state), Some("a.txt")),
+            UserCommandController::launcher_action(&cfg(&state), &named(Some("a.txt"))),
             LauncherAction::Warn(UserCommandBlocked::NotConfigured),
             "空の配列も未登録"
         );
@@ -1126,7 +1276,7 @@ mod tests {
             ],
         );
         assert_eq!(
-            UserCommandController::launcher_action(&cfg(&state), Some("a.txt")),
+            UserCommandController::launcher_action(&cfg(&state), &named(Some("a.txt"))),
             LauncherAction::Warn(UserCommandBlocked::NotConfigured),
             "実行できない登録だけならランチャーは開かない"
         );
@@ -1151,7 +1301,7 @@ mod tests {
         assert_eq!(
             shown(UserCommandController::launcher_action(
                 &cfg(&state),
-                Some("a.txt")
+                &named(Some("a.txt"))
             )),
             Some((
                 vec![
@@ -1193,7 +1343,7 @@ mod tests {
     }
 
     fn entries(config: &AppConfig, scope: ContextMenuScope) -> MenuEntries {
-        UserCommandController::context_menu_entries(config, scope, Some("a.txt"))
+        UserCommandController::context_menu_entries(config, scope, &named(Some("a.txt")))
     }
 
     fn items(config: &AppConfig, scope: ContextMenuScope) -> Vec<(usize, String)> {
@@ -1612,6 +1762,7 @@ mod tests {
                 args: None,
                 working_dir: Some("$D".to_string()),
                 patterns: None,
+                when: None,
                 context_menus: None,
                 per_item: None,
             }],
@@ -1682,6 +1833,7 @@ mod tests {
                 args: None,
                 working_dir: Some(r"C:\work".to_string()),
                 patterns: None,
+                when: None,
                 context_menus: None,
                 per_item: None,
             }],
@@ -2273,7 +2425,10 @@ mod tests {
 
         for target in [Some("a.txt"), Some("b.png"), None] {
             assert_eq!(
-                shown(UserCommandController::launcher_action(&cfg(&state), target)),
+                shown(UserCommandController::launcher_action(
+                    &cfg(&state),
+                    &named(target)
+                )),
                 Some((vec![(menu::USER_CMD_FIRST, "いつでも".to_string())], 0)),
                 "target = {target:?}"
             );
@@ -2289,17 +2444,17 @@ mod tests {
         assert_eq!(
             shown(UserCommandController::launcher_action(
                 &cfg(&state),
-                Some("photo.png")
+                &named(Some("photo.png"))
             )),
             Some((vec![(menu::USER_CMD_FIRST, "画像".to_string())], 0))
         );
         assert_eq!(
-            UserCommandController::launcher_action(&cfg(&state), Some("a.txt")),
+            UserCommandController::launcher_action(&cfg(&state), &named(Some("a.txt"))),
             LauncherAction::Warn(UserCommandBlocked::NoneForTarget),
             "一致しなければ「未登録」ではなく「一致しない」で断る"
         );
         assert_eq!(
-            UserCommandController::launcher_action(&cfg(&state), None),
+            UserCommandController::launcher_action(&cfg(&state), &named(None)),
             LauncherAction::Warn(UserCommandBlocked::NoneForTarget),
             "カーソル行が無ければ絞り込みつきの登録は出ない"
         );
@@ -2314,14 +2469,14 @@ mod tests {
         let mut empty = local_state();
         set_user_commands(&mut empty, vec![]);
         assert_eq!(
-            UserCommandController::launcher_action(&cfg(&empty), Some("a.txt")),
+            UserCommandController::launcher_action(&cfg(&empty), &named(Some("a.txt"))),
             LauncherAction::Warn(UserCommandBlocked::NotConfigured)
         );
 
         let mut filtered_out = local_state();
         set_user_commands(&mut filtered_out, vec![filtered("画像", "*.png")]);
         assert_eq!(
-            UserCommandController::launcher_action(&cfg(&filtered_out), Some("a.txt")),
+            UserCommandController::launcher_action(&cfg(&filtered_out), &named(Some("a.txt"))),
             LauncherAction::Warn(UserCommandBlocked::NoneForTarget)
         );
     }
@@ -2345,7 +2500,7 @@ mod tests {
         );
 
         let LauncherAction::Show(entries) =
-            UserCommandController::launcher_action(&cfg(&state), Some("a.txt"))
+            UserCommandController::launcher_action(&cfg(&state), &named(Some("a.txt")))
         else {
             panic!("絞り込みを通る登録があるので出るはず");
         };
@@ -2379,7 +2534,7 @@ mod tests {
         set_user_commands(&mut state, registrations);
 
         let LauncherAction::Show(entries) =
-            UserCommandController::launcher_action(&cfg(&state), Some("a.txt"))
+            UserCommandController::launcher_action(&cfg(&state), &named(Some("a.txt")))
         else {
             panic!("一致する登録が 1 件あるので出るはず");
         };
@@ -2412,7 +2567,7 @@ mod tests {
         set_user_commands(&mut state, registrations);
 
         let LauncherAction::Show(entries) =
-            UserCommandController::launcher_action(&cfg(&state), Some("photo.png"))
+            UserCommandController::launcher_action(&cfg(&state), &named(Some("photo.png")))
         else {
             panic!("一致する登録があるので出るはず");
         };
@@ -2421,7 +2576,7 @@ mod tests {
 
         // 一致しない 64 件は「載りきらなかった」に数えない。
         let LauncherAction::Show(text) =
-            UserCommandController::launcher_action(&cfg(&state), Some("a.txt"))
+            UserCommandController::launcher_action(&cfg(&state), &named(Some("a.txt")))
         else {
             panic!("テキスト向けの登録があるので出るはず");
         };
@@ -2439,12 +2594,16 @@ mod tests {
             scoped("いつでも", &["item"]),
         ]);
 
-        let names = |target| {
-            UserCommandController::context_menu_entries(&config, ContextMenuScope::Item, target)
-                .items()
-                .into_iter()
-                .map(|(_, name)| name)
-                .collect::<Vec<_>>()
+        let names = |target: Option<&str>| {
+            UserCommandController::context_menu_entries(
+                &config,
+                ContextMenuScope::Item,
+                &named(target),
+            )
+            .items()
+            .into_iter()
+            .map(|(_, name)| name)
+            .collect::<Vec<_>>()
         };
         assert_eq!(names(Some("photo.png")), vec!["画像", "いつでも"]);
         assert_eq!(names(Some("a.txt")), vec!["いつでも"]);
@@ -2466,9 +2625,254 @@ mod tests {
         assert_eq!(
             shown(UserCommandController::launcher_action(
                 &cfg(&state),
-                Some("a.txt")
+                &named(Some("a.txt"))
             )),
             Some((vec![(menu::USER_CMD_FIRST, "空白のみ".to_string())], 0))
         );
+    }
+
+    // ===== 項目のメタデータ条件による絞り込み（#1736、`when`）=====
+
+    fn sized_item(name: &str, size: u64) -> crate::domain::FileItem {
+        crate::domain::FileItem::new(
+            name.to_string(),
+            PathBuf::from(format!("C:\\{name}")),
+            crate::domain::FileType::File,
+            size,
+            None,
+            0,
+        )
+    }
+
+    /// `when` を持つ登録は**選択項目の全件**が一致したときだけ出る（1 件でも不一致なら出ない）。
+    #[test]
+    fn when_filters_on_every_selected_item() {
+        let mut state = local_state();
+        set_user_commands(&mut state, vec![conditioned("画像だけ", "type:image")]);
+
+        check_items(&mut state, &["a.png", "b.txt"]);
+        let get_selected = || state.ui.pane_manager.panes[0].get_selected_file_items();
+        let target = MenuTarget::selection(None, &get_selected);
+        assert!(
+            shown(UserCommandController::launcher_action(
+                &cfg(&state),
+                &target
+            ))
+            .is_none(),
+            "混在なら 1 件でも不一致なので出ないはず"
+        );
+
+        check_items(&mut state, &["a.png", "c.png"]);
+        let get_selected = || state.ui.pane_manager.panes[0].get_selected_file_items();
+        let target = MenuTarget::selection(None, &get_selected);
+        assert!(
+            shown(UserCommandController::launcher_action(
+                &cfg(&state),
+                &target
+            ))
+            .is_some(),
+            "全件一致なら出るはず"
+        );
+    }
+
+    /// `patterns`（表示名）と `when`（メタデータ）は別欄で **AND**。
+    #[test]
+    fn when_and_patterns_both_apply() {
+        let mut state = local_state();
+        set_user_commands(
+            &mut state,
+            vec![UserCommandConfig {
+                patterns: Some("*.png".to_string()),
+                when: Some("size:>1KB".to_string()),
+                ..entry("組み合わせ", "tool.exe", "")
+            }],
+        );
+
+        // 名前は一致するがサイズが不一致。
+        check_items(&mut state, &["a.png"]);
+        state.ui.pane_manager.panes[0].active_tab_mut().list_view = Some(Box::new({
+            let mock = crate::tests::mocks::MockListView::new();
+            mock.model_items
+                .lock()
+                .unwrap()
+                .push(sized_item("a.png", 10));
+            *mock.item_count.lock().unwrap() = 1;
+            *mock.checked_indices.lock().unwrap() = vec![0];
+            mock
+        }));
+        let get_selected = || state.ui.pane_manager.panes[0].get_selected_file_items();
+        let target = MenuTarget::selection(Some("a.png".to_string()), &get_selected);
+        assert!(
+            shown(UserCommandController::launcher_action(
+                &cfg(&state),
+                &target
+            ))
+            .is_none(),
+            "名前は一致してもサイズが不一致なら出ない"
+        );
+
+        // 名前が不一致だがサイズは一致。
+        state.ui.pane_manager.panes[0].active_tab_mut().list_view = Some(Box::new({
+            let mock = crate::tests::mocks::MockListView::new();
+            mock.model_items
+                .lock()
+                .unwrap()
+                .push(sized_item("a.txt", 5000));
+            *mock.item_count.lock().unwrap() = 1;
+            *mock.checked_indices.lock().unwrap() = vec![0];
+            mock
+        }));
+        let get_selected = || state.ui.pane_manager.panes[0].get_selected_file_items();
+        let target = MenuTarget::selection(Some("a.txt".to_string()), &get_selected);
+        assert!(
+            shown(UserCommandController::launcher_action(
+                &cfg(&state),
+                &target
+            ))
+            .is_none(),
+            "サイズは一致しても名前が不一致なら出ない"
+        );
+
+        // 両方一致。
+        state.ui.pane_manager.panes[0].active_tab_mut().list_view = Some(Box::new({
+            let mock = crate::tests::mocks::MockListView::new();
+            mock.model_items
+                .lock()
+                .unwrap()
+                .push(sized_item("a.png", 5000));
+            *mock.item_count.lock().unwrap() = 1;
+            *mock.checked_indices.lock().unwrap() = vec![0];
+            mock
+        }));
+        let get_selected = || state.ui.pane_manager.panes[0].get_selected_file_items();
+        let target = MenuTarget::selection(Some("a.png".to_string()), &get_selected);
+        assert!(
+            shown(UserCommandController::launcher_action(
+                &cfg(&state),
+                &target
+            ))
+            .is_some(),
+            "両方一致すれば出る"
+        );
+    }
+
+    /// 対象が無ければ `when` を持つ登録は出ない。`when` を持たない登録は影響を受けない。
+    #[test]
+    fn when_hides_entry_without_items() {
+        let mut state = local_state();
+        set_user_commands(
+            &mut state,
+            vec![
+                conditioned("条件あり", "type:file"),
+                entry("いつでも", "tool.exe", ""),
+            ],
+        );
+
+        // 対象そのものが無い（余白）。
+        assert_eq!(
+            shown(UserCommandController::launcher_action(
+                &cfg(&state),
+                &MenuTarget::none()
+            )),
+            Some((vec![(menu::USER_CMD_FIRST, "いつでも".to_string())], 0)),
+            "条件を持つ登録だけ出ない"
+        );
+
+        // 選択集合が空。
+        let empty = || Vec::new();
+        let target = MenuTarget::selection(None, &empty);
+        assert_eq!(
+            shown(UserCommandController::launcher_action(
+                &cfg(&state),
+                &target
+            )),
+            Some((vec![(menu::USER_CMD_FIRST, "いつでも".to_string())], 0)),
+            "選択が空でも条件を持つ登録だけ出ない"
+        );
+    }
+
+    /// I/O トークンだけの `when`（`content:` 等）は解析結果が空になり、絞り込みなしとして扱う。
+    #[test]
+    fn when_with_only_dropped_tokens_is_no_filter() {
+        let mut state = local_state();
+        set_user_commands(&mut state, vec![conditioned("落ちるだけ", "content:x")]);
+
+        assert_eq!(
+            shown(UserCommandController::launcher_action(
+                &cfg(&state),
+                &MenuTarget::none()
+            )),
+            Some((vec![(menu::USER_CMD_FIRST, "落ちるだけ".to_string())], 0)),
+            "対象が無くても絞り込みなしとして出る"
+        );
+    }
+
+    /// ツリー・タブが指す「場所」は名前と種類（フォルダー）だけで照合する。
+    #[test]
+    fn place_target_evaluates_name_and_kind_only() {
+        let scoped_when = |when: &str| UserCommandConfig {
+            when: Some(when.to_string()),
+            ..scoped("対象", &["tree"])
+        };
+
+        let shows = |when: &str, name: Option<&str>| {
+            let config = with(vec![scoped_when(when)]);
+            !UserCommandController::context_menu_entries(
+                &config,
+                ContextMenuScope::Tree,
+                &MenuTarget::place(name.map(str::to_string)),
+            )
+            .is_empty()
+        };
+
+        assert!(shows("type:folder", Some("docs")), "種類だけの条件は出る");
+        assert!(!shows("size:>1KB", Some("docs")), "size を含む条件は出ない");
+        assert!(
+            !shows("type:image", Some("docs")),
+            "場所は常にフォルダーとして合成するので type:image には一致しない"
+        );
+        assert!(
+            !shows("*.x", None),
+            "名前が取れない対象に名前条件があると出ない"
+        );
+        assert!(
+            shows("type:folder", None),
+            "名前条件が無ければ名前が取れなくても出る"
+        );
+    }
+
+    /// `when` を持つ候補が無ければ選択集合を取るクロージャは 1 度も呼ばれない。
+    /// 持つ候補が複数あっても、取得は 1 回だけ（`OnceCell` で共有）。
+    #[test]
+    fn selection_is_not_collected_without_when() {
+        let calls = std::cell::Cell::new(0usize);
+        let get_selected = || {
+            calls.set(calls.get() + 1);
+            Vec::new()
+        };
+
+        let config = with(vec![
+            scoped("いつでも1", &["item"]),
+            scoped("いつでも2", &["item"]),
+        ]);
+        let target = MenuTarget::selection(None, &get_selected);
+        let _ =
+            UserCommandController::context_menu_entries(&config, ContextMenuScope::Item, &target);
+        assert_eq!(calls.get(), 0, "when を持つ候補が無ければ呼ばれないはず");
+
+        let config = with(vec![
+            UserCommandConfig {
+                when: Some("type:file".to_string()),
+                ..scoped("条件1", &["item"])
+            },
+            UserCommandConfig {
+                when: Some("type:file".to_string()),
+                ..scoped("条件2", &["item"])
+            },
+        ]);
+        let target = MenuTarget::selection(None, &get_selected);
+        let _ =
+            UserCommandController::context_menu_entries(&config, ContextMenuScope::Item, &target);
+        assert_eq!(calls.get(), 1, "候補が複数でも取得は 1 回だけのはず");
     }
 }

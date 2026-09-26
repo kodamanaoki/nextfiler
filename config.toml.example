@@ -151,6 +151,7 @@ mode = "system"
 # working_dir = "$D"          # 省略可（既定は NextFiler と同じ）
 # context_menus = ["item", "tree"]  # 一覧の項目とツリーの右クリックから
 # patterns = "*.txt;*.md"    # 省略可 = 常に並ぶ
+# when = "size:<10MB"         # 省略可。印を付けた項目が全部この条件に合うときだけ並ぶ
 #
 # [[user_commands]]
 # name = "画像を変換"

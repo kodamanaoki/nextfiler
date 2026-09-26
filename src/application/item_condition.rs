@@ -111,6 +111,20 @@ impl ItemCondition {
         self.name.as_ref()
     }
 
+    /// 名前と種類（[`SearchQuery::file_type`]）だけで判定できるか。
+    ///
+    /// サイズ・日付・属性は実体（実サイズ・実際の更新日時・Win32 属性）を要求するので、
+    /// 実体が無い対象（ツリーのノード・タブが指す「場所」）を合成 `FileItem` で照合すると
+    /// 常に不一致になり、掲載が黙って消える。呼び出し側はこれが偽なら照合自体をやめる。
+    pub fn reads_only_name_and_kind(&self) -> bool {
+        let Some(rest) = &self.rest else {
+            return true;
+        };
+        let mut without_kind = rest.clone();
+        without_kind.file_type = None;
+        without_kind.is_empty()
+    }
+
     /// 1 回の走査で使い回す照合器を組む。項目ごとに組むと、`SearchMatcher` が行う小文字化と
     /// 日付のタイムゾーン解決が項目数ぶん繰り返される。
     pub fn matcher(&self) -> ItemConditionMatcher<'_> {
@@ -252,5 +266,39 @@ mod tests {
             &parsed.condition,
             &item("report.txt", FileType::File, 0)
         ));
+    }
+
+    #[test]
+    fn reads_only_name_and_kind_distinguishes_metadata() {
+        assert!(
+            ItemCondition::parse("*.png type:image")
+                .condition
+                .reads_only_name_and_kind(),
+            "名前 + 種類だけの条件は真であるべき"
+        );
+        assert!(
+            ItemCondition::parse("")
+                .condition
+                .reads_only_name_and_kind(),
+            "空条件は真であるべき"
+        );
+        assert!(
+            !ItemCondition::parse("size:>1")
+                .condition
+                .reads_only_name_and_kind(),
+            "size を含むと偽であるべき"
+        );
+        assert!(
+            !ItemCondition::parse("attr:hidden")
+                .condition
+                .reads_only_name_and_kind(),
+            "attr を含むと偽であるべき"
+        );
+        assert!(
+            !ItemCondition::parse("after:2026-01-01")
+                .condition
+                .reads_only_name_and_kind(),
+            "日付を含むと偽であるべき"
+        );
     }
 }

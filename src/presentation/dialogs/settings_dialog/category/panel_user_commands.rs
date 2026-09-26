@@ -420,6 +420,7 @@ mod tests {
             args: None,
             working_dir: None,
             patterns: None,
+            when: None,
             context_menus: None,
             per_item: None,
         }
