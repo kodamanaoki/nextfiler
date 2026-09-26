@@ -145,7 +145,8 @@ pub(super) enum DblClickAction {
 ///
 /// - 行の上（`Some(index)`）かつ **修飾キーが 1 つ以上押されていて** `lookup(mods)` に割り当てが
 ///   あれば → [`DblClickAction::Command`]（#1737。1 打目の `WM_LBUTTONDOWN` で Ctrl は選択トグル・
-///   Shift は範囲選択が既に効いているため、対象をダブルクリックした行 1 件に揃え直す）
+///   Shift は範囲選択が既に効いているため、対象は
+///   [`ItemListController::on_modifier_dblclick_command`] が揃え直す）
 /// - 行の上で修飾キーが無い、または割り当てが無ければ → `Notify(ILVN_ITEM_ACTIVATED)`（フォルダー
 ///   進入・実行。従来どおり）
 /// - 一覧の余白（`None`）→ `Notify(ILVN_BLANK_DBLCLK)`（親フォルダーへ移動 #1506。可否は親が設定で

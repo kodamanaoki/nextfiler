@@ -223,10 +223,19 @@ impl ItemListController {
     /// アンカーからの範囲まで巻き込み、既にチェック済みの行を Ctrl でダブルクリックすると
     /// その行だけが対象から外れる。
     ///
-    /// そこで `before`（1 打目の直前に控えた状態）へ戻してから `index` を単独ハイライトする。
-    /// 結果の対象はキー操作でコマンドを起動したときと同じ規則になる: クリック前にチェックが
-    /// 無ければダブルクリックした行 1 件、あればそのチェック集合。`before` が無い（控えられ
-    /// なかった・並びが変わって無効）ときは単独ハイライトだけ行う。
+    /// そこで `before`（1 打目の直前に控えた状態）へ戻してから対象を決める:
+    ///
+    /// - ダブルクリックした行が**クリック前にチェック済み**なら、そのチェック集合が対象
+    ///   （チェックは残し、行を単独ハイライトするだけ）。
+    /// - チェックの**外**の行なら、チェックを外してその行 1 件を対象にする。
+    ///
+    /// 対象は必ず「指した行を含む」。キー操作と同じく「チェックがあればチェックが対象」にすると、
+    /// 対象の取り方がコマンドで違う（新しいタブで開く等はフォーカス、プロパティ・削除等は
+    /// チェック）ため、B・C を Ctrl クリックで選んでから D を Ctrl＋ダブルクリックしたとき、
+    /// 開くのは D なのに削除されるのは B・C、という割れ方をする（実機確認で判明）。
+    ///
+    /// `before` が無い（控えられなかった・並びが変わって無効）ときは、今のチェック状態で
+    /// 同じ判定をする。
     pub fn on_modifier_dblclick_command(
         sel: &mut SelectionManager,
         before: Option<&SelectionSnapshot>,
@@ -235,6 +244,9 @@ impl ItemListController {
         Self::tracked(sel, |sel| {
             if let Some(before) = before {
                 sel.restore(before);
+            }
+            if !sel.is_checked(index) {
+                sel.clear_checks();
             }
             sel.select_single(index);
             Some(index)
@@ -1936,8 +1948,8 @@ mod tests {
         assert_eq!(sel.current(), Some(4));
     }
 
-    /// 既にチェック済みの行を Ctrl でダブルクリックしても、その行が対象から外れない
-    /// （チェックがあればキー操作と同じくチェック集合が対象）。
+    /// 既にチェック済みの行を Ctrl でダブルクリックすると、その行を含むチェック集合が対象
+    /// （1 打目のトグルでその行だけが外れない）。
     #[test]
     fn ctrl_dblclick_on_a_checked_row_keeps_the_checks() {
         let (mut sel, m) = setup(6);
@@ -1963,14 +1975,34 @@ mod tests {
         assert_eq!(sel.anchor(), Some(4));
     }
 
-    /// 控えが無いときは単独ハイライトだけ（チェックには触れない）。
+    /// チェックの外の行を Ctrl でダブルクリックすると、既存のチェックを外してその行 1 件が
+    /// 対象（実機確認で判明: チェックを残すと、プロパティ・削除など対象をチェックから取る
+    /// コマンドが指していない B・C に効く）。
     #[test]
-    fn modifier_dblclick_without_snapshot_only_selects_the_row() {
+    fn ctrl_dblclick_outside_the_checks_targets_only_the_clicked_row() {
+        let (mut sel, m) = setup(6);
+        ItemListController::on_row_click(&mut sel, &m, 1, false, false);
+        ItemListController::on_row_click(&mut sel, &m, 2, true, false);
+        assert_eq!(sel.checked_indices(), vec![1, 2]);
+        modifier_dblclick(&mut sel, &m, 4, true, false);
+        assert_eq!(sel.checked_indices(), Vec::<usize>::new());
+        assert_eq!(sel.selected_indices(), vec![4]);
+        assert_eq!(sel.current(), Some(4));
+    }
+
+    /// 控えが無いときは今のチェック状態で判定する。チェック外の行ならチェックを外す。
+    #[test]
+    fn modifier_dblclick_without_snapshot_judges_by_current_checks() {
         let (mut sel, _m) = setup(6);
         sel.set_checked(0, true);
         ItemListController::on_modifier_dblclick_command(&mut sel, None, 3);
-        assert_eq!(sel.checked_indices(), vec![0]);
+        assert_eq!(sel.checked_indices(), Vec::<usize>::new());
         assert_eq!(sel.selected_indices(), vec![3]);
+
+        sel.set_checked(0, true);
+        sel.set_checked(3, true);
+        ItemListController::on_modifier_dblclick_command(&mut sel, None, 3);
+        assert_eq!(sel.checked_indices(), vec![0, 3]);
     }
 
     // ─── ラバーバンド矩形選択（#838） ───────────────────────────────

@@ -2995,8 +2995,8 @@ unsafe extern "system" fn dispatch(
                 // 余白なら「上へ」（#1506）を親へ通知する。**修飾キー（Ctrl/Shift/Alt）が押されて
                 // いて `[navigation.double_click]` に割り当てがあれば、活性化の代わりにそのコマンド
                 // を実行する（#1737）**。1 打目の `WM_LBUTTONDOWN` で Ctrl は選択トグル・Shift は
-                // 範囲選択が既に効いているため、対象はダブルクリックした行 1 件に揃え直す（チェック
-                // 状態は触らない）。Enter（VK_RETURN）経路・UIA Invoke はここを通らないので対象外。
+                // 範囲選択がチェックまで書き換えているため、対象を揃え直す（規則は
+                // `ItemListController::on_modifier_dblclick_command`）。Enter（VK_RETURN）経路・UIA Invoke はここを通らないので対象外。
                 // 振り分けは `input::dblclick_action` が 1 か所で決め、ここは結果を運ぶだけ。
                 //
                 // 通知の送出は `ViewState` の借用を手放した後（親ハンドラーが再借用する）。

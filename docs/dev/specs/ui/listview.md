@@ -566,7 +566,7 @@ List / Grid のダブルクリックは、**ヒットテストの結果で 2 つ
 - **列ヘッダー帯だけは明示的に除きます。** `hit_test` はヘッダー帯でも `None` を返し、`header_click_to_pending_sort` はソート非対応の列（場所列 #653・状態列 #1105）と最終列より右で `false` を返して素通しするため、除かないとヘッダーの空き部分をダブルクリックしただけで親フォルダーへ飛びます。
 - 親が呼ぶのは `..` 行の活性化と違い**フィルターを見る `navigate_go_up`** です（[commands.md](../operations/commands.md#親ディレクトリへ移動)）。余白は目で見て選んだ対象ではないためで、`[filter] clear_on_go_up` が on なら絞り込み中の 1 回目は解除に充てられます。
 - #1506 以前は List / Grid のダブルクリックがヒットテストに関係なく `ILVN_ITEM_ACTIVATED` を送っていました。余白で害が出なかったのは先行する `WM_LBUTTONDOWN` が `on_empty_click` でフォーカス行を消しているからで、親側で空振りしていただけです。
-- **行の上の修飾キー別コマンド（#1737）は、Ctrl/Shift/Alt が 1 つ以上押されていて `binding::double_click_command` に完全一致の割り当てがあるときだけ発動します。** 修飾なしのときは表を引きません。対象は、1 打目の `WM_LBUTTONDOWN` で Ctrl/Shift が書き換えた選択とチェック（#600）を、押下の直前に控えた状態（`pre_modifier_click`）へ戻したうえでダブルクリックした行を単独ハイライトした状態です。クリック前にチェックが無ければその行 1 件、あればキー操作と同じくチェック集合が対象になります。実行は `gesture::run_command`（root へ `WM_COMMAND` を Post）と共用します。詳細は[設定仕様 1.17](../operations/configuration.md#117-移動の既定動作navigation)。
+- **行の上の修飾キー別コマンド（#1737）は、Ctrl/Shift/Alt が 1 つ以上押されていて `binding::double_click_command` に完全一致の割り当てがあるときだけ発動します。** 修飾なしのときは表を引きません。対象は、1 打目の `WM_LBUTTONDOWN` で Ctrl/Shift が書き換えた選択とチェック（#600）を、押下の直前に控えた状態（`pre_modifier_click`）へ戻したうえでダブルクリックした行を単独ハイライトした状態です。その行がクリック前にチェック済みならチェック集合、チェックの外ならチェックを外してその行 1 件が対象です（対象は必ず指した行を含む）。実行は `gesture::run_command`（root へ `WM_COMMAND` を Post）と共用します。詳細は[設定仕様 1.17](../operations/configuration.md#117-移動の既定動作navigation)。
 
 ### インラインリネーム（#899 / #1050）
 
