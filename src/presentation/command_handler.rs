@@ -45,7 +45,7 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 ///
 /// [`UnmarkedAction`]: crate::domain::confirm_policy::UnmarkedAction
 pub const MARK_CONSUMING_COMMANDS: &[(usize, MarkTarget)] = &[
-    // 転送（ペイン間・階層再現・登録フォルダー・新しいフォルダーへ移す）
+    // 転送（ペイン間・階層再現・集中・別名・条件付き・除外・登録フォルダー・新しいフォルダーへ移す）
     (menu::IDM_EDIT_COPY, MarkTarget::FollowsFocus),
     (menu::IDM_EDIT_MOVE, MarkTarget::FollowsFocus),
     (menu::IDM_EDIT_CUT, MarkTarget::FollowsFocus),

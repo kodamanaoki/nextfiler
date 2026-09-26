@@ -5845,13 +5845,14 @@ fn derived_transfer_and_delete_commands_follow_focus() {
     }
 }
 
-/// 名前が `IDM_EDIT_COPY` / `IDM_EDIT_MOVE` / `IDM_EDIT_DELETE` / `IDM_EDIT_CUT` で始まる id は
-/// **全部**表に載っていること（#2271）。
+/// 名前が `IDM_EDIT_COPY` / `IDM_EDIT_MOVE` / `IDM_EDIT_DELETE` / `IDM_EDIT_CUT` /
+/// `IDM_TRANSFER_` で始まる id は**全部**表に載っていること（#2271）。
 ///
 /// #2271 は、転送・削除の派生（集中複写・別名・条件付き・除外）を後から足したときに表へ
 /// 載せ忘れた形だった。この接頭辞の id は今のところ例外なく「マーク集合を運ぶ / 消す」動詞
-/// なので、次の派生を足したときに載せ忘れればここで落ちる。載せない派生を足すなら、
-/// その理由を書いたうえでここに除外を足すこと。
+/// なので、**この接頭辞で名付けた**派生を足して載せ忘れればここで落ちる。別の接頭辞
+/// （`IDM_FILE_*` / `IDM_DIR_*` 等）で足した操作は見張らない——そちらは足した人が表へ載せる。
+/// 載せない派生をこの接頭辞で足すなら、その理由を書いたうえでここに除外を足すこと。
 #[test]
 fn every_edit_transfer_and_delete_id_is_gated() {
     let gated: std::collections::HashSet<usize> = super::MARK_CONSUMING_COMMANDS
@@ -5865,6 +5866,7 @@ fn every_edit_transfer_and_delete_id_is_gated() {
             "IDM_EDIT_MOVE",
             "IDM_EDIT_DELETE",
             "IDM_EDIT_CUT",
+            "IDM_TRANSFER_",
         ]
         .iter()
         .any(|prefix| name.starts_with(prefix))
@@ -5878,7 +5880,7 @@ fn every_edit_transfer_and_delete_id_is_gated() {
     }
     // 接頭辞の照合が空振りすると何も検査せずに緑になる（`ALL_MENU_IDS` の名前の形が変わった等）。
     assert!(
-        seen >= 15,
+        seen >= 18,
         "接頭辞に一致した id が {seen} 件しかない（照合が空振りしている）"
     );
 }
