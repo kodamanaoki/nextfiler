@@ -957,6 +957,7 @@ mod tests {
         let config = AppConfig {
             navigation: Some(NavigationConfig {
                 blank_double_click_go_up: Some(on),
+                double_click: None,
             }),
             ..Default::default()
         };

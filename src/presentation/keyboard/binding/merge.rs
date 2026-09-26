@@ -42,7 +42,7 @@
 //! が偽なら [`Effective::gestures`] は空になる。
 
 use super::parse;
-use super::{Binding, Chord, IncrementalSearchKeys, Scope};
+use super::{Binding, Chord, IncrementalSearchKeys, Modifiers, Scope};
 use crate::domain::config::{AppConfig, KeyboardLayout};
 use crate::domain::mouse_gesture::{DEFAULT_GESTURE_BINDINGS, Gesture};
 use crate::presentation::command_registry::user_entries;
@@ -57,6 +57,9 @@ pub struct Effective {
     pub user_aliases: Vec<String>,
     /// ジェスチャ → コマンド id の実効表（#1436）。同一ジェスチャは後勝ちで 1 件。
     pub gestures: Vec<(Gesture, usize)>,
+    /// ダブルクリック時の修飾キー → コマンド id の実効表（#1737）。同一修飾は 1 件に保つ（別表記で
+    /// 重なったときは表記の辞書順で後ろのものが残る。書いた順ではない——警告を出す）。
+    pub double_clicks: Vec<(Modifiers, usize)>,
 }
 
 /// 既定表を `config.toml` の `[keybindings]` で上書きした実効束縛表を作る。
@@ -148,11 +151,13 @@ pub fn build_effective(config: &AppConfig) -> Effective {
     }
 
     let gestures = resolve_gestures(config, &mut user_aliases);
+    let double_clicks = resolve_double_clicks(config, &mut user_aliases);
 
     Effective {
         table,
         user_aliases,
         gestures,
+        double_clicks,
     }
 }
 
@@ -222,6 +227,77 @@ fn upsert_gesture(resolved: &mut Vec<(Gesture, usize)>, gesture: Gesture, comman
     }
 }
 
+/// `config.toml` の `[navigation.double_click]` を解決したダブルクリック実効表（#1737）。
+///
+/// 「修飾キー表記 → コマンド名」を [`parse::parse_modifiers`] とコマンド名解決
+/// （[`resolve_target`]、`[keybindings]` / `[mouse_gestures]` と共通）で解決する。修飾なし
+/// （`"none"`/空文字列。[`parse::parse_modifiers`] が `Ok(None)`）は「割当なし」であって
+/// 「割当を無効化する」ではない——項目上のダブルクリックは修飾なしでは開く/移動が既定活性の
+/// ままで、この設定はそこへ**追加で**修飾キー別の割当を足すだけだから、割り当てる先が無い。
+/// 解決結果の scope が [`Scope::Tree`] のコマンドは無視する（ダブルクリックは一覧専用の入口で、
+/// ツリー専用コマンドは絶対に効かないため）。
+fn resolve_double_clicks(config: &AppConfig, aliases: &mut Vec<String>) -> Vec<(Modifiers, usize)> {
+    let mut resolved: Vec<(Modifiers, usize)> = Vec::new();
+
+    let Some(overrides) = config
+        .navigation
+        .as_ref()
+        .and_then(|c| c.double_click.as_ref())
+    else {
+        return resolved;
+    };
+
+    for (notation, command_name) in overrides {
+        let mods = match parse::parse_modifiers(notation) {
+            Ok(Some(m)) => m,
+            Ok(None) => {
+                log::warn!(
+                    "navigation.double_click: '{notation}' は修飾なしのため割当を反映できません。無視します。"
+                );
+                continue;
+            }
+            Err(msg) => {
+                log::warn!(
+                    "navigation.double_click: '{notation}' をパースできません（{msg}）。このエントリを無視します。"
+                );
+                continue;
+            }
+        };
+
+        let name = command_name.trim();
+        if name.is_empty() {
+            continue;
+        }
+
+        let Some((scope, command)) = resolve_target(config, name, aliases) else {
+            log::warn!(
+                "navigation.double_click: 不明なコマンド名 '{name}'（修飾 '{notation}'）。無視します。"
+            );
+            continue;
+        };
+
+        if scope == Scope::Tree {
+            log::warn!(
+                "navigation.double_click: '{name}' はツリー専用コマンドのため一覧のダブルクリックには割り当てられません（修飾 '{notation}'）。無視します。"
+            );
+            continue;
+        }
+
+        if let Some(slot) = resolved.iter().position(|(m, _)| *m == mods) {
+            // 表は `BTreeMap` なので巡回は表記の辞書順で、書いた順ではない。どちらが残るかを
+            // 利用者が予想できないので、黙って上書きせず知らせる。
+            log::warn!(
+                "navigation.double_click: '{notation}' は別の表記と同じ修飾キーの組です。'{name}' で上書きします。"
+            );
+            resolved[slot].1 = command;
+        } else {
+            resolved.push((mods, command));
+        }
+    }
+
+    resolved
+}
+
 /// コマンド名から (scope, コマンド id) を決める。引けなければ `None`。
 ///
 /// ユーザー定義コマンド（#1344）に当たった場合は `aliases` へ登録して、その slot の
@@ -258,7 +334,7 @@ fn resolve_target(
 
 #[cfg(test)]
 mod tests {
-    use super::super::{Binding, Chord, Scope, command_for_in};
+    use super::super::{Binding, Chord, Modifiers, Scope, command_for_in};
     use crate::domain::config::{AppConfig, UserCommandConfig};
     use crate::presentation::components::menu;
     use crate::presentation::keyboard::constants::*;
@@ -1117,5 +1193,102 @@ mod tests {
         };
         let effective = super::build_effective(&config);
         assert_eq!(effective.gestures.len(), 3);
+    }
+
+    // ===== ダブルクリックの修飾キー別コマンド割当（#1737）=====
+
+    fn config_with_double_clicks(pairs: &[(&str, &str)]) -> AppConfig {
+        AppConfig {
+            navigation: Some(crate::domain::config::NavigationConfig {
+                blank_double_click_go_up: None,
+                double_click: Some(keybindings(pairs)),
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn double_click_resolves_names_and_aliases() {
+        let config = AppConfig {
+            navigation: Some(crate::domain::config::NavigationConfig {
+                blank_double_click_go_up: None,
+                double_click: Some(keybindings(&[
+                    ("Ctrl", "open-in-new-tab"),
+                    ("Alt+Shift", "properties"),
+                    ("shift+alt", "winmerge"),
+                ])),
+            }),
+            keybindings: Some(keybindings(&[("B", "winmerge")])),
+            user_commands: Some(vec![UserCommandConfig {
+                name: Some("差分".to_string()),
+                alias: Some("winmerge".to_string()),
+                program: Some("tool.exe".to_string()),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        };
+        let effective = super::build_effective(&config);
+
+        let ctrl = Modifiers {
+            ctrl: true,
+            shift: false,
+            alt: false,
+        };
+        let alt_shift = Modifiers {
+            ctrl: false,
+            shift: true,
+            alt: true,
+        };
+
+        assert_eq!(
+            effective
+                .double_clicks
+                .iter()
+                .find(|(m, _)| *m == ctrl)
+                .map(|(_, id)| *id),
+            crate::presentation::command_registry::by_name("open-in-new-tab").map(|c| c.id)
+        );
+
+        // "Alt+Shift" と "shift+alt"（表記違い）は同じ修飾なので 1 件に畳まれ、表記の辞書順で
+        // 後ろの "shift+alt"（小文字は大文字より後）が残る。
+        let alt_shift_id = effective
+            .double_clicks
+            .iter()
+            .find(|(m, _)| *m == alt_shift)
+            .map(|(_, id)| *id);
+        assert_eq!(alt_shift_id, Some(menu::USER_ALIAS_CMD_FIRST));
+        // ユーザーコマンドのエイリアスは `[keybindings]` と同じ slot を共有する。
+        let keybinding_id = command_for_in(&effective.table, Chord::plain(KEY_B), Scope::List);
+        assert_eq!(keybinding_id, Some(menu::USER_ALIAS_CMD_FIRST));
+        assert_eq!(effective.user_aliases, vec!["winmerge".to_string()]);
+    }
+
+    #[test]
+    fn double_click_skips_unknown_invalid_and_tree_only() {
+        // ツリー専用コマンドを command_registry から動的に探す。
+        let tree_only_name = crate::presentation::command_registry::COMMANDS
+            .iter()
+            .find(|c| c.scope == Scope::Tree)
+            .map(|c| c.name)
+            .expect("Scope::Tree のコマンドが1つも無い");
+
+        let effective = super::build_effective(&config_with_double_clicks(&[
+            ("Ctrl", "no-such-command"),
+            ("Win", "properties"),
+            ("none", "properties"),
+            ("Alt", tree_only_name),
+        ]));
+
+        assert!(
+            effective.double_clicks.is_empty(),
+            "{:?}",
+            effective.double_clicks
+        );
+    }
+
+    #[test]
+    fn double_click_empty_by_default() {
+        let effective = super::build_effective(&AppConfig::default());
+        assert!(effective.double_clicks.is_empty());
     }
 }

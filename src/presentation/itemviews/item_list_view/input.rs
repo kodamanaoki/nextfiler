@@ -7,6 +7,7 @@
 //! `notify_*` が送る。
 
 use super::*;
+use crate::presentation::keyboard::binding::Modifiers;
 
 /// 左クリックを選択操作へ変換する。チェックボックス領域・行・余白を判別する。
 pub(super) fn handle_click(
@@ -127,31 +128,61 @@ pub(super) fn in_column_header(state: &ViewState, y: i32) -> bool {
     header_h > 0 && y >= 0 && y < header_h
 }
 
-/// ダブルクリックで親へ送る通知を決める。`hit` は
+/// ダブルクリックに対して取るべき行動。[`dblclick_action`] の戻り値。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum DblClickAction {
+    /// 親へ `ILVN_*` 通知を送るだけ（従来どおり）。
+    Notify(u32),
+    /// 行 `index` を単独選択してからコマンド `id` を実行する（#1737）。
+    Command { index: usize, id: usize },
+}
+
+/// ダブルクリックに対して取るべき行動を決める。`hit` は
 /// [`Layouter::hit_test`](crate::presentation::itemviews::layouter::Layouter::hit_test) の結果で、
-/// `in_column_header` は [`in_column_header`] の結果。
+/// `in_column_header` は [`in_column_header`] の結果、`mods` は押されている修飾キー、`lookup` は
+/// [`binding::double_click_command`](crate::presentation::keyboard::binding::double_click_command)
+/// 相当（テストでは差し替える）。
 ///
-/// - 行の上（`Some`）→ [`ILVN_ITEM_ACTIVATED`]（フォルダー進入・実行）
-/// - 一覧の余白（`None`）→ [`ILVN_BLANK_DBLCLK`]（親フォルダーへ移動 #1506。可否は親が設定で決める）
+/// - 行の上（`Some(index)`）かつ **修飾キーが 1 つ以上押されていて** `lookup(mods)` に割り当てが
+///   あれば → [`DblClickAction::Command`]（#1737。1 打目の `WM_LBUTTONDOWN` で Ctrl は選択トグル・
+///   Shift は範囲選択が既に効いているため、対象は
+///   [`ItemListController::on_modifier_dblclick_command`] が揃え直す）
+/// - 行の上で修飾キーが無い、または割り当てが無ければ → `Notify(ILVN_ITEM_ACTIVATED)`（フォルダー
+///   進入・実行。従来どおり）
+/// - 一覧の余白（`None`）→ `Notify(ILVN_BLANK_DBLCLK)`（親フォルダーへ移動 #1506。可否は親が設定で
+///   決める）。修飾キーは見ない。
 /// - 列ヘッダー帯 → `None`（ソートは呼び出し側が先に捌く。**ここまで来るのはソート非対応の列と
 ///   最終列より右**で、そこは一覧の余白ではないので「上へ」の対象にしない）
-/// - ツリー → `None`（進入はノード選択が担う。展開は [`handle_dblclick`] の領分）
+/// - ツリー → `None`（進入はノード選択が担う。展開は [`handle_dblclick`] の領分。ツリー専用コマンドは
+///   `lookup` 側で既に除外されている前提だが、ツリーはそもそも `lookup` を呼ばない）
+///
+/// 修飾キーが 1 つも押されていないときは `lookup` を呼ばない——修飾なしの表引きは意味を持たず、
+/// 無割り当てを装った空振りと区別が付かない。
 ///
 /// **ヒットテストの結果で二分するのはここだけ。** #1506 以前は List/Grid のダブルクリックが
 /// ヒットテストに関係なく `ILVN_ITEM_ACTIVATED` を送っており、余白でも害が出なかったのは
 /// 先行する `WM_LBUTTONDOWN` が `on_empty_click` でフォーカス行を消しているから——親側で
 /// 空振りしていただけで、規則としては書かれていなかった。余白に意味を持たせる以上、
 /// 「どちらを送るか」を状態に依存しない 1 つの式へ落とす。
-pub(super) fn dblclick_notification(
+pub(super) fn dblclick_action(
     mode: ViewMode,
     in_column_header: bool,
     hit: Option<usize>,
-) -> Option<u32> {
+    mods: Modifiers,
+    lookup: impl Fn(Modifiers) -> Option<usize>,
+) -> Option<DblClickAction> {
     match mode {
         ViewMode::List | ViewMode::Grid => match hit {
-            Some(_) => Some(ILVN_ITEM_ACTIVATED),
+            Some(index) => {
+                let has_modifier = mods.ctrl || mods.shift || mods.alt;
+                if has_modifier && let Some(id) = lookup(mods) {
+                    Some(DblClickAction::Command { index, id })
+                } else {
+                    Some(DblClickAction::Notify(ILVN_ITEM_ACTIVATED))
+                }
+            }
             None if in_column_header => None,
-            None => Some(ILVN_BLANK_DBLCLK),
+            None => Some(DblClickAction::Notify(ILVN_BLANK_DBLCLK)),
         },
         ViewMode::Tree => None,
     }
@@ -498,7 +529,17 @@ mod tests {
         assert_eq!(nav_from_vk(VK_UP.0, true), Some(NavKey::Up));
     }
 
-    /// コンテンツペインのダブルクリックは、行の上なら活性化・余白なら「上へ」（#1506）。
+    /// 修飾なしを表す。
+    fn no_mods() -> Modifiers {
+        Modifiers {
+            ctrl: false,
+            shift: false,
+            alt: false,
+        }
+    }
+
+    /// コンテンツペインのダブルクリックは、行の上（修飾なし）なら活性化・余白なら「上へ」
+    /// （#1506）。
     ///
     /// **ヒットテストを見ない実装へ戻すと落ちる。** #1506 以前は List/Grid で常に
     /// `ILVN_ITEM_ACTIVATED` を送っており、余白の意味が規則として書かれていなかった。
@@ -506,13 +547,13 @@ mod tests {
     fn a_content_dblclick_splits_into_activation_and_go_up() {
         for mode in [ViewMode::List, ViewMode::Grid] {
             assert_eq!(
-                dblclick_notification(mode, false, Some(3)),
-                Some(ILVN_ITEM_ACTIVATED),
+                dblclick_action(mode, false, Some(3), no_mods(), |_| None),
+                Some(DblClickAction::Notify(ILVN_ITEM_ACTIVATED)),
                 "{mode:?}: 行の上は活性化"
             );
             assert_eq!(
-                dblclick_notification(mode, false, None),
-                Some(ILVN_BLANK_DBLCLK),
+                dblclick_action(mode, false, None, no_mods(), |_| None),
+                Some(DblClickAction::Notify(ILVN_BLANK_DBLCLK)),
                 "{mode:?}: 余白は「上へ」"
             );
         }
@@ -526,14 +567,101 @@ mod tests {
     /// ダブルクリックしただけで親フォルダーへ飛ぶ。
     #[test]
     fn the_column_header_band_is_not_blank_space() {
-        assert_eq!(dblclick_notification(ViewMode::List, true, None), None);
+        assert_eq!(
+            dblclick_action(ViewMode::List, true, None, no_mods(), |_| None),
+            None
+        );
     }
 
     /// ツリーは対象外。進入はノード選択（`ILVN_TREE_SELECTION_CHANGED`）が担い、
     /// ダブルクリックは展開トグル（`handle_dblclick`）の領分。
     #[test]
     fn a_tree_dblclick_notifies_nothing() {
-        assert_eq!(dblclick_notification(ViewMode::Tree, false, Some(0)), None);
-        assert_eq!(dblclick_notification(ViewMode::Tree, false, None), None);
+        assert_eq!(
+            dblclick_action(ViewMode::Tree, false, Some(0), no_mods(), |_| None),
+            None
+        );
+        assert_eq!(
+            dblclick_action(ViewMode::Tree, false, None, no_mods(), |_| None),
+            None
+        );
+    }
+
+    /// 割り当てがある修飾キー付きダブルクリックは、行 1 件を対象にコマンドを実行する（#1737）。
+    ///
+    /// **落ちる条件**: 割り当てがあるのに `Notify(ILVN_ITEM_ACTIVATED)` を返す（＝修飾を無視して
+    /// 従来どおり活性化してしまう）。
+    #[test]
+    fn modifier_dblclick_on_row_runs_assigned_command() {
+        let ctrl = Modifiers {
+            ctrl: true,
+            shift: false,
+            alt: false,
+        };
+        for mode in [ViewMode::List, ViewMode::Grid] {
+            assert_eq!(
+                dblclick_action(mode, false, Some(5), ctrl, |m| (m == ctrl).then_some(42)),
+                Some(DblClickAction::Command { index: 5, id: 42 }),
+                "{mode:?}: 割り当てがあればコマンド実行"
+            );
+        }
+    }
+
+    /// 修飾キーは押されているが表に割り当てが無ければ、従来どおり活性化する（#1737）。
+    ///
+    /// **落ちる条件**: 未割当なのに `Command` を返す、または `None` を返す。
+    #[test]
+    fn unassigned_modifier_falls_back_to_activation() {
+        let alt = Modifiers {
+            ctrl: false,
+            shift: false,
+            alt: true,
+        };
+        assert_eq!(
+            dblclick_action(ViewMode::List, false, Some(1), alt, |_| None),
+            Some(DblClickAction::Notify(ILVN_ITEM_ACTIVATED))
+        );
+    }
+
+    /// 修飾キーが 1 つも押されていないときは `lookup` を呼ばない（#1737）。
+    ///
+    /// **落ちる条件**: 修飾なしでも表を引いてしまう（呼ばれたら panic する `lookup` で検出）。
+    #[test]
+    fn no_modifier_ignores_lookup() {
+        assert_eq!(
+            dblclick_action(ViewMode::List, false, Some(1), no_mods(), |_| panic!(
+                "修飾なしで lookup を呼んではいけない"
+            )),
+            Some(DblClickAction::Notify(ILVN_ITEM_ACTIVATED))
+        );
+    }
+
+    /// 修飾キーが押されていても、余白・列ヘッダー帯・ツリーの結果は変わらない（#1737）。
+    ///
+    /// **落ちる条件**: 常に割り当てを返す `lookup` を渡したときに、余白やヘッダーやツリーで
+    /// `Command` が返ってしまう（修飾キー判定が行以外にも波及している）。
+    #[test]
+    fn modifier_on_blank_or_header_or_tree_unchanged() {
+        let ctrl = Modifiers {
+            ctrl: true,
+            shift: false,
+            alt: false,
+        };
+        let always_some = |_: Modifiers| Some(99);
+        assert_eq!(
+            dblclick_action(ViewMode::List, false, None, ctrl, always_some),
+            Some(DblClickAction::Notify(ILVN_BLANK_DBLCLK)),
+            "余白は修飾があっても「上へ」のまま"
+        );
+        assert_eq!(
+            dblclick_action(ViewMode::List, true, None, ctrl, always_some),
+            None,
+            "列ヘッダー帯は修飾があっても None のまま"
+        );
+        assert_eq!(
+            dblclick_action(ViewMode::Tree, false, Some(0), ctrl, always_some),
+            None,
+            "ツリーは修飾があっても None のまま"
+        );
     }
 }
