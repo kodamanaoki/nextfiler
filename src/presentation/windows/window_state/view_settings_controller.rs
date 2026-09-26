@@ -151,24 +151,20 @@ impl ViewSettingsController {
     /// （URL 一致時のみ有効）を優先し、それ以外は config 解決（フォルダー個別 → グローバル既定 →
     /// false）を返す。[`toggle_show_hidden`](Self::toggle_show_hidden) の反転元とメニューの
     /// チェック表示（#1266）はここを共有する。ペイン不在（テスト）では `false`。
+    ///
+    /// 判定は一覧の列挙と同じ [`VisibilitySource::resolve`] に任せる（#2265）。別に持つと、
+    /// 片方だけ直したときにメニューのチェックと実際の一覧が食い違う（#835 と同型）。
+    ///
+    /// [`VisibilitySource::resolve`]: crate::application::visibility_filter::VisibilitySource::resolve
     pub fn current_show_hidden(state: &WindowState) -> bool {
         let pane_index = state.ui.pane_manager.active_pane_index();
         let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
             return false;
         };
         let path = pane.active_tab().navigator.get_current_path();
-        if path.search_base().is_some() {
-            let url = path.to_canonical_url();
-            if let Some((_, v)) = pane
-                .active_tab()
-                .show_hidden_override
-                .as_ref()
-                .filter(|(k, _)| *k == url)
-            {
-                return *v;
-            }
-        }
-        DirectoryListingController::resolve_saved_show_hidden(state, path)
+        DirectoryListingController::tab_visibility_source(state, pane_index)
+            .resolve(path)
+            .show_hidden
     }
 
     /// アクティブペインのコンテンツビューが現在使っているアイコンサイズ段（#883）。

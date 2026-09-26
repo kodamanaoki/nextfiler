@@ -908,25 +908,17 @@ impl NavigationController {
         pane_index: usize,
         mut req: crate::application::navigator::NavigationRequest,
     ) {
-        // #835 / #1457: 遷移先フォルダーの列挙フィルタ（隠しファイル表示 + 常時非表示パターン）を
-        // 解決して要求へ載せる。全ナビ（Push/Back/Forward/Replace/refresh）はここへ集約されるため、
-        // 単一箇所で列挙前に確定できる。まずタブの transient オーバーライド（検索結果の
-        // 隠しファイル表示トグル値）を、現在パスの canonical URL が一致するときだけ `show_hidden`
-        // だけに適用する。一致しなければ config 解決（フォルダー個別→グローバル既定→false）。
-        // ワーカー側 StreamingSink がこの値で対象項目を除外する。
-        let url = req.path.to_canonical_url();
-        let override_val = state
-            .ui
-            .pane_manager
-            .panes
-            .get(pane_index)
-            .and_then(|p| p.active_tab().show_hidden_override.clone())
-            .filter(|(k, _)| *k == url)
-            .map(|(_, v)| v);
-        req.visibility = DirectoryListingController::resolve_visibility(state, &req.path);
-        if let Some(v) = override_val {
-            req.visibility.show_hidden = v;
-        }
+        // #835 / #1457: 遷移先フォルダーの列挙フィルタ（隠しファイル表示 + 常時非表示パターン）の
+        // 材料を要求へ載せる。全ナビ（Push/Back/Forward/Replace/refresh）はここへ集約される。
+        // タブの transient オーバーライド（検索結果の隠しファイル表示トグル値）はキーの URL ごと
+        // 渡し、一致するときだけ `show_hidden` に効く。一致しなければ config 解決（フォルダー個別
+        // →グローバル既定→false）。
+        //
+        // **ここでは引かない**（#2265）。Push / Settle の確定パスはワーカー側が列挙の直前に
+        // 実表記へ直すまで分からず、`req.path` は入力どおりの表記のまま。`folder_views` は
+        // 大文字小文字を区別するので、ここで引くと大小違いの入力でその 1 回の一覧だけ
+        // フォルダー別の設定が外れる。補正は SMB で止まりうるので UI スレッドでは行えない。
+        req.visibility = DirectoryListingController::tab_visibility_source(state, pane_index);
         // 「別の場所へ移る列挙か」。`Replace`（＝手動更新・ファイル操作後の refresh・監視由来）は
         // 同一パスの再列挙なので false。以降の 3 つの分岐がこの区別を共有する。要求は下で move
         // されるため先に控える。
