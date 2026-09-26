@@ -6994,7 +6994,9 @@ nonexistent-group = "#FFFFFF"
             ..Default::default()
         };
         let loaded = roundtrip(config);
-        let mg = loaded.mouse_gestures.expect("mouse_gestures should be present");
+        let mg = loaded
+            .mouse_gestures
+            .expect("mouse_gestures should be present");
         assert_eq!(mg.enabled, Some(false));
         assert_eq!(mg.on_items.as_deref(), Some("gesture"));
         assert_eq!(mg.bindings, Some(bindings));

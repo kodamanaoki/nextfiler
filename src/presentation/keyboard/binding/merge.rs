@@ -102,9 +102,7 @@ pub fn build_effective(config: &AppConfig) -> Effective {
             let chord = match parse::parse_chord(chord_str) {
                 Ok(c) => c,
                 Err(msg) => {
-                    log::warn!(
-                        "keybindings: {msg} をパースできません。このエントリを無視します。"
-                    );
+                    log::warn!("keybindings: {msg} をパースできません。このエントリを無視します。");
                     continue;
                 }
             };
@@ -1032,8 +1030,10 @@ mod tests {
 
     #[test]
     fn gestures_override_and_add() {
-        let effective =
-            super::build_effective(&config_with_gestures(&[("L", "refresh"), ("UD", "refresh")]));
+        let effective = super::build_effective(&config_with_gestures(&[
+            ("L", "refresh"),
+            ("UD", "refresh"),
+        ]));
         assert_eq!(effective.gestures.len(), 4);
         assert_eq!(gesture_id(&effective, "L"), Some(menu::IDM_VIEW_REFRESH));
         assert_eq!(gesture_id(&effective, "UD"), Some(menu::IDM_VIEW_REFRESH));
@@ -1071,8 +1071,10 @@ mod tests {
 
     #[test]
     fn gestures_invalid_entry_skipped_others_kept() {
-        let effective =
-            super::build_effective(&config_with_gestures(&[("LX", "go-back"), ("D", "refresh")]));
+        let effective = super::build_effective(&config_with_gestures(&[
+            ("LX", "go-back"),
+            ("D", "refresh"),
+        ]));
         // 既定 3 件はそのまま残り、"D" が追加される。"LX" はパース不能なので無視。
         assert_eq!(effective.gestures.len(), 4);
         assert_eq!(gesture_id(&effective, "D"), Some(menu::IDM_VIEW_REFRESH));

@@ -40,7 +40,10 @@ pub(super) enum Release {
     /// 方向列はあるが割り当てが無い。何もしない（メニューも出さない）。
     Unassigned,
     /// 1 画も成立していない。通常の右クリックとして扱う。
-    Click { start: POINT, grabbed: Option<usize> },
+    Click {
+        start: POINT,
+        grabbed: Option<usize>,
+    },
 }
 
 /// 離した時点の方向列から、することを決める。`lookup` は方向列 → コマンド id。

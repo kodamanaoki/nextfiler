@@ -1664,7 +1664,7 @@ impl ItemListView {
             tree: TreeUiState::default(),
             dnd: dnd::DndState::default(),
             gesture: None,
-            rubber:rubber_band::RubberBand::default(),
+            rubber: rubber_band::RubberBand::default(),
             sort: SortRequest::default(),
             pending_middle_click: None,
             pending_modifier_click: None,
@@ -3389,7 +3389,8 @@ fn open_context_menu_at_press(hwnd: HWND, start: POINT, grabbed: Option<usize>) 
     if let Some(grabbed) = grabbed {
         if let Some(state) = unsafe { state_mut(hwnd) } {
             state.selection.select_single(grabbed);
-            let _ = unsafe { windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false) };
+            let _ =
+                unsafe { windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false) };
         }
         notify_tree_select_if_changed(hwnd);
     }
