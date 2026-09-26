@@ -501,6 +501,53 @@ impl NavigationController {
         })
     }
 
+    /// `path` がドライブ文字で始まる物理パスなら、記憶キーとして使う大文字1文字のドライブ文字を
+    /// 返す（#1350）。UNC・`\\?\` 接頭辞・書庫内・クラウド・ホーム・セクション見出し等は
+    /// `None`（記憶の対象外）。
+    pub(crate) fn drive_memory_key(path: &VirtualPath) -> Option<char> {
+        let VirtualPath::Physical(p) = path else {
+            return None;
+        };
+        let mut components = p.components();
+        let std::path::Component::Prefix(prefix) = components.next()? else {
+            return None;
+        };
+        let std::path::Prefix::Disk(disk_byte) = prefix.kind() else {
+            return None;
+        };
+        Some((disk_byte as char).to_ascii_uppercase())
+    }
+
+    /// [`cycle_drive`](Self::cycle_drive) やドライブバーのクリックがドライブへ入場するときの
+    /// 行き先（#1350）。
+    ///
+    /// `enabled` が偽、記憶が無い（`remembered: None`）、記憶先のドライブが `root` と食い違う
+    /// （壊れた記録）ときは `root` を返す。**同じドライブを選び直したとき
+    /// （`drive_memory_key(current) == drive_memory_key(root)`）も `root` を返す**——これは
+    /// #972 と同じ意味論で、ドライブバーで現在のドライブを明示的に選び直した操作を「記憶した
+    /// 場所へ戻す」より優先させるため（そうしないとルートへ戻す手段が無くなる）。それ以外は
+    /// 記憶先 `remembered` を返す。
+    pub(crate) fn drive_entry_target(
+        root: &VirtualPath,
+        current: &VirtualPath,
+        remembered: Option<VirtualPath>,
+        enabled: bool,
+    ) -> VirtualPath {
+        if !enabled {
+            return root.clone();
+        }
+        let Some(remembered) = remembered else {
+            return root.clone();
+        };
+        if Self::drive_memory_key(current) == Self::drive_memory_key(root) {
+            return root.clone();
+        }
+        if Self::drive_memory_key(&remembered) != Self::drive_memory_key(root) {
+            return root.clone();
+        }
+        remembered
+    }
+
     /// 指定パスを新規タブで開く。タブ生成 → ListView 生成 → アクティブ化 → 監視張り替え →
     /// 全 Panel 通知 → レイアウト再計算までを 1 本にまとめる。`target_name` は
     /// [`navigate_settle`](Self::navigate_settle)（`seed` が無いとき）または
@@ -1440,6 +1487,126 @@ mod tests {
             assert_eq!(
                 NavigationController::cycle_drive_target(&[], r"C:\", None, true),
                 None
+            );
+        }
+    }
+
+    /// ドライブ記憶（#1350）の記憶キーの抽出規則。
+    mod drive_memory_key {
+        use super::*;
+
+        fn physical(path: &str) -> VirtualPath {
+            VirtualPath::from_physical(PathBuf::from(path))
+        }
+
+        #[test]
+        fn drive_memory_key_extracts_uppercase_letter() {
+            assert_eq!(
+                NavigationController::drive_memory_key(&physical(r"C:\Windows")),
+                Some('C')
+            );
+        }
+
+        /// 小文字のドライブ文字も大文字化して返す。
+        #[test]
+        fn drive_memory_key_normalizes_lowercase() {
+            assert_eq!(
+                NavigationController::drive_memory_key(&physical(r"d:\x")),
+                Some('D')
+            );
+        }
+
+        #[test]
+        fn drive_memory_key_accepts_drive_root() {
+            assert_eq!(
+                NavigationController::drive_memory_key(&physical(r"C:\")),
+                Some('C')
+            );
+        }
+
+        /// UNC パスはドライブ文字を持たないので記憶の対象外。
+        #[test]
+        fn drive_memory_key_rejects_unc_path() {
+            assert_eq!(
+                NavigationController::drive_memory_key(&physical(r"\\server\share")),
+                None
+            );
+        }
+
+        /// 書庫内・ホーム等の非物理パスも対象外。
+        #[test]
+        fn drive_memory_key_rejects_non_physical_paths() {
+            assert_eq!(
+                NavigationController::drive_memory_key(&VirtualPath::Shell("home://".to_string())),
+                None
+            );
+        }
+    }
+
+    /// ドライブ記憶（#1350）の入場先を決める規則。
+    mod drive_entry_target {
+        use super::*;
+
+        fn physical(path: &str) -> VirtualPath {
+            VirtualPath::from_physical(PathBuf::from(path))
+        }
+
+        /// 設定でオフのときは記憶を無視して常にルート。
+        #[test]
+        fn disabled_returns_root() {
+            let root = physical(r"D:\");
+            let current = physical(r"C:\Windows");
+            let remembered = Some(physical(r"D:\Projects"));
+            assert_eq!(
+                NavigationController::drive_entry_target(&root, &current, remembered, false),
+                root
+            );
+        }
+
+        /// 記憶が無いときはルート。
+        #[test]
+        fn no_memory_returns_root() {
+            let root = physical(r"D:\");
+            let current = physical(r"C:\Windows");
+            assert_eq!(
+                NavigationController::drive_entry_target(&root, &current, None, true),
+                root
+            );
+        }
+
+        /// 同じドライブを選び直したとき（#972）は記憶より優先してルートへ戻す。
+        #[test]
+        fn reselecting_the_same_drive_returns_root() {
+            let root = physical(r"D:\");
+            let current = physical(r"D:\Videos"); // 既に D: に居る状態で D: を選び直す
+            let remembered = Some(physical(r"D:\Projects"));
+            assert_eq!(
+                NavigationController::drive_entry_target(&root, &current, remembered, true),
+                root
+            );
+        }
+
+        /// 別ドライブへ入場するときは記憶先へ行く。
+        #[test]
+        fn different_drive_returns_remembered() {
+            let root = physical(r"D:\");
+            let current = physical(r"C:\Windows");
+            let remembered = Some(physical(r"D:\Projects"));
+            assert_eq!(
+                NavigationController::drive_entry_target(&root, &current, remembered.clone(), true),
+                remembered.unwrap()
+            );
+        }
+
+        /// 記憶先のドライブが `root` と食い違う（壊れた記録）ときはルートへ落とす。
+        #[test]
+        fn mismatched_remembered_drive_returns_root() {
+            let root = physical(r"D:\");
+            let current = physical(r"C:\Windows");
+            let remembered = Some(physical(r"E:\Somewhere"));
+            assert_eq!(
+                NavigationController::drive_entry_target(&root, &current, remembered, true),
+                root
             );
         }
     }

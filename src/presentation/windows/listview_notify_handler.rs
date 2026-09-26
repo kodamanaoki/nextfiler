@@ -958,6 +958,7 @@ mod tests {
             navigation: Some(NavigationConfig {
                 blank_double_click_go_up: Some(on),
                 double_click: None,
+                remember_drive_dirs: None,
             }),
             ..Default::default()
         };

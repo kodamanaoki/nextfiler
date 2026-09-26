@@ -662,6 +662,14 @@ impl AppConfig {
             .unwrap_or(false)
     }
 
+    /// ドライブごとの最終訪問ディレクトリ（#1350）を記憶するか。**未設定は有効**。
+    pub fn remember_drive_dirs(&self) -> bool {
+        self.navigation
+            .as_ref()
+            .and_then(|c| c.remember_drive_dirs)
+            .unwrap_or(true)
+    }
+
     /// マウスジェスチャ（#1436）を有効にするか。**未設定は有効**。
     pub fn mouse_gestures_enabled(&self) -> bool {
         self.mouse_gestures
@@ -1553,6 +1561,10 @@ pub struct HistoryConfig {
     /// 除外してコピー / 移動（#1406）の入力履歴。先頭が最新、最大 20 件
     /// （`FileOperationController::push_exclude_history`）。
     pub exclude_patterns: Vec<String>,
+    /// ドライブごとの最終訪問ディレクトリ（#1350）。キーは大文字1文字のドライブ文字
+    /// （例: `"C"`）、値は表示形パス（例: `"C:\\Windows"`）。ドライブバーからの入場
+    /// （`drive_entry_target`）がここを参照し、末尾に訪れた場所へ戻す。
+    pub drive_last_dirs: std::collections::BTreeMap<String, String>,
 }
 
 /// 配色とフォントの設定（`[theme]` セクション）。
@@ -2628,6 +2640,10 @@ pub struct NavigationConfig {
     /// `[mouse_gestures]` と共通（#1344 のユーザーコマンドのエイリアスも同じ枠で解決する）。
     #[serde(default)]
     pub double_click: Option<BTreeMap<String, String>>,
+    /// ドライブごとの最終訪問ディレクトリ（#1350）を記憶し、ドライブバーから入場するときに
+    /// そこへ戻すか。`None`/未設定は**有効**（既定オン）。
+    #[serde(default)]
+    pub remember_drive_dirs: Option<bool>,
 }
 
 /// マウスジェスチャ（#1436）。`[mouse_gestures]` セクション。
@@ -4282,6 +4298,7 @@ alternating_row_light = "#F0F0F0"
             current_index: 1,
             input_history: vec!["C:\\input".to_string()],
             exclude_patterns: Vec::new(),
+            drive_last_dirs: Default::default(),
         };
         config.history = Some(history_config);
         config.registered_folders = Some(vec![RegisteredFolder::new("D:\\data".to_string())]);
@@ -7076,6 +7093,7 @@ nonexistent-group = "#FFFFFF"
             navigation: Some(NavigationConfig {
                 blank_double_click_go_up: Some(true),
                 double_click: Some(double_click.clone()),
+                remember_drive_dirs: None,
             }),
             ..Default::default()
         };
@@ -7145,5 +7163,36 @@ nonexistent-group = "#FFFFFF"
             ..Default::default()
         };
         assert!(!config.mouse_gestures_enabled());
+    }
+
+    /// ドライブごとの最終訪問ディレクトリ記憶（#1350）の既定は有効。
+    #[test]
+    fn remember_drive_dirs_defaults_true() {
+        assert!(AppConfig::default().remember_drive_dirs());
+        let config = AppConfig {
+            navigation: Some(NavigationConfig {
+                blank_double_click_go_up: None,
+                remember_drive_dirs: Some(false),
+                double_click: None,
+            }),
+            ..Default::default()
+        };
+        assert!(!config.remember_drive_dirs());
+    }
+
+    /// `drive_last_dirs` が無い旧 `[history]` セクションも読める（#1289 と同じ規約）。
+    #[test]
+    fn test_history_without_drive_last_dirs_falls_back_to_empty() {
+        let toml_str = r#"
+[history]
+history = ["C:\\old"]
+current_index = 0
+input_history = []
+"#;
+        let loaded: AppConfig =
+            toml::from_str(toml_str).expect("drive_last_dirs を欠く既存設定が読めるべき");
+        let history = loaded.history.expect("history should be present");
+        assert_eq!(history.history, vec!["C:\\old".to_string()]);
+        assert!(history.drive_last_dirs.is_empty());
     }
 }
