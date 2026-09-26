@@ -236,6 +236,16 @@ macro_rules! command_chain {
                 let id = (wparam.0 as u32) & 0xFFFF;
                 let code = ((wparam.0 >> 16) as u32) & 0xFFFF;
 
+                // 直前のマークの控え（#1394）。門番と同じ表・同じフォーカス判定で「この操作が
+                // 一覧のマークを消費するか」を決める——別の表を持つと片方だけ直される。門番より
+                // **前**に置くのは、門番がカーソル行をマークへ読み替えた後に控えると、利用者が
+                // 付けていないマークを「直前のマーク」として覚えてしまうため。
+                if Self::consumes_list_marks(state, id as usize) {
+                    crate::presentation::windows::window_state::MarkMemoryController::capture(
+                        state,
+                    );
+                }
+
                 // マーク無しで操作コマンドが来たときの門番（#1484）。**チェーンより前**に置く
                 // ——各ハンドラーの中で見ると、載せ忘れたハンドラーだけが素通りする。
                 if !Self::passes_unmarked_gate(state, id as usize) {
@@ -313,18 +323,27 @@ impl CommandHandler {
             .is_some_and(|pane| pane.get_current_path().is_in_archive())
     }
 
-    fn passes_unmarked_gate(state: &mut WindowState, id: usize) -> bool {
-        use crate::domain::confirm_policy::UnmarkedAction;
-
+    /// `id` が**今の文脈で**アクティブペインの一覧のマーク集合を対象に取るか。
+    ///
+    /// [`MARK_CONSUMING_COMMANDS`] に載っていて、かつフォーカスに追随するコマンドならフォーカスが
+    /// 一覧にあるとき（ツリーにあれば対象はツリーのノード）。門番（#1484）とマークの控え（#1394）が
+    /// 共有する——判定が 2 つあると、片方だけがツリー越しの操作を一覧の操作と取り違える。
+    fn consumes_list_marks(state: &WindowState, id: usize) -> bool {
         let Some((_, target)) = MARK_CONSUMING_COMMANDS.iter().find(|(cmd, _)| *cmd == id) else {
-            return true;
+            return false;
         };
         let follows_focus = match target {
             MarkTarget::FollowsFocus => true,
             MarkTarget::ListOnly => false,
             MarkTarget::ListOnlyInArchive => !Self::active_pane_is_in_archive(state),
         };
-        if follows_focus && state.ui.layout_state.last_focused_pane != FocusedPane::ListView {
+        !(follows_focus && state.ui.layout_state.last_focused_pane != FocusedPane::ListView)
+    }
+
+    fn passes_unmarked_gate(state: &mut WindowState, id: usize) -> bool {
+        use crate::domain::confirm_policy::UnmarkedAction;
+
+        if !Self::consumes_list_marks(state, id) {
             return true;
         }
         let active_idx = state.ui.pane_manager.active_pane_index();

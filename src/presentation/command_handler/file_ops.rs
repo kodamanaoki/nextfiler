@@ -14,47 +14,6 @@ use windows::Win32::Foundation::{HWND, LRESULT};
 
 pub struct FileOpsHandler;
 
-/// 一覧のマークを対象に取るファイル操作。実行の入口で直前のマークを控える（#1394）。
-///
-/// ここに載っていない id（ナビゲーション・表示切替・マークそのものの操作など）は対象を
-/// 変えないので、控える必要が無い。
-const MARK_CAPTURING_OPS: &[usize] = &[
-    menu::IDM_EDIT_COPY,
-    menu::IDM_EDIT_MOVE,
-    menu::IDM_EDIT_CUT,
-    menu::IDM_EDIT_COPY_KEEP_FOLDERS,
-    menu::IDM_EDIT_MOVE_KEEP_FOLDERS,
-    menu::IDM_EDIT_COPY_FLATTEN,
-    menu::IDM_EDIT_MOVE_FLATTEN,
-    menu::IDM_EDIT_COPY_AS,
-    menu::IDM_EDIT_MOVE_AS,
-    menu::IDM_EDIT_COPY_FILTERED,
-    menu::IDM_EDIT_MOVE_FILTERED,
-    menu::IDM_EDIT_COPY_EXCLUDING,
-    menu::IDM_EDIT_MOVE_EXCLUDING,
-    menu::IDM_EDIT_DELETE_FILTERED,
-    menu::IDM_EDIT_LIFT_CONTENTS,
-    menu::IDM_CLIPBOARD_COPY,
-    menu::IDM_CLIPBOARD_CUT,
-    menu::IDM_EDIT_DELETE,
-    menu::IDM_EDIT_DELETE_PERMANENT,
-    menu::IDM_FILE_DUPLICATE,
-    menu::IDM_FILE_COMPRESS,
-    menu::IDM_FILE_EXTRACT,
-    menu::IDM_FILE_SPLIT,
-    menu::IDM_FILE_JOIN,
-    menu::IDM_FILE_TIMESTAMP,
-    menu::IDM_FILE_UNBLOCK,
-    menu::IDM_FILE_CREATE_SHORTCUT,
-    menu::IDM_FILE_CREATE_LINK,
-    menu::IDM_DIR_NEW_WITH_SELECTION,
-    menu::IDM_EDIT_RENAME,
-    menu::IDM_EDIT_RENAME_INLINE,
-    menu::IDM_BATCH_RENAME,
-    menu::IDM_TRANSFER_REGISTERED_COPY,
-    menu::IDM_TRANSFER_REGISTERED_MOVE,
-];
-
 dispatch_commands! {
     /// ファイル操作・選択・マーク・Undo/Redo。
     ///
@@ -93,10 +52,6 @@ dispatch_commands! {
         if let Some(index) = menu::tag_cmd_index(id_val) {
             TagController::handle_toggle_tag(state, index);
             return Some(LRESULT(0));
-        }
-        // 直前のマーク状態の記憶（#1394）。マークを対象に取る操作の入口で控える。
-        if MARK_CAPTURING_OPS.contains(&id_val) {
-            MarkMemoryController::capture(state);
         }
         let active_idx = state.ui.pane_manager.active_pane_index();
     }
@@ -812,34 +767,5 @@ mod tests {
             icon_role_submitted(&state, 24),
             "送りで可視範囲へ入った行にもロール解決が投入される（#1116）"
         );
-    }
-
-    /// `MARK_CAPTURING_OPS` の各 id が、コマンドレジストリに登録済みで、かつ実際に
-    /// `FileOpsHandler` が捌く id（`HANDLED_IDS`）に含まれること（#1394）。
-    ///
-    /// どちらか片方から漏れると、マーク記憶の対象を広げたつもりが実際には効かない
-    /// （レジストリ未登録＝コマンドパレット等から呼べない）か、そもそも実行されない
-    /// （`HANDLED_IDS` 未登録＝別ハンドラーが処理して、この入口の capture を素通りする）
-    /// id を挙げることになる。
-    ///
-    /// **`IDM_EDIT_CUT` はレジストリ未登録**（`command_registry::ids_are_unique` の doc
-    /// コメントに明記された既知の穴で、#1394 の対象外。ここで直すと契約外の変更になる）ため、
-    /// レジストリ検査だけ免除する。実行されること（`HANDLED_IDS`）は他と同じく検査する。
-    #[test]
-    fn every_capturing_op_is_a_file_ops_command() {
-        for &id in MARK_CAPTURING_OPS {
-            if id != menu::IDM_EDIT_CUT {
-                assert!(
-                    crate::presentation::command_registry::COMMANDS
-                        .iter()
-                        .any(|c| c.id == id),
-                    "id {id} はコマンドレジストリに未登録"
-                );
-            }
-            assert!(
-                FileOpsHandler::HANDLED_IDS.contains(&id),
-                "id {id} は FileOpsHandler が処理しない"
-            );
-        }
     }
 }

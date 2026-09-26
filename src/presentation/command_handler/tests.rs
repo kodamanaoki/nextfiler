@@ -6239,3 +6239,34 @@ fn a_command_outside_the_table_is_never_gated() {
         );
     }
 }
+
+/// マークの控え（#1394）は門番と同じ判定で「一覧のマークを消費するか」を決める。
+///
+/// ツリーにフォーカスがあるときのフォーカス追随コマンドは対象がツリーのノードなので、控えると
+/// マークを使っていない操作が前の世代を潰す。逆に一覧固定のコマンドはツリーにフォーカスが
+/// あっても一覧のマークを消費する。表に無い id は消費しない。
+#[test]
+fn only_commands_consuming_the_list_marks_capture_them() {
+    use crate::presentation::windows::window_state::FocusedPane;
+    let mut setup = TestSetup::new();
+    seed_list_for_gate(&mut setup, two_files(), 0, &[]);
+
+    assert!(super::CommandHandler::consumes_list_marks(
+        &setup.state,
+        menu::IDM_EDIT_DELETE
+    ));
+    assert!(!super::CommandHandler::consumes_list_marks(
+        &setup.state,
+        menu::IDM_MARK_INVERT
+    ));
+
+    setup.state.ui.layout_state.last_focused_pane = FocusedPane::TreeView;
+    assert!(
+        !super::CommandHandler::consumes_list_marks(&setup.state, menu::IDM_EDIT_DELETE),
+        "ツリーにフォーカスがあるときの削除はツリーのノードが対象"
+    );
+    assert!(
+        super::CommandHandler::consumes_list_marks(&setup.state, menu::IDM_FILE_DUPLICATE),
+        "複製はフォーカスに依らず一覧のマークを消費する"
+    );
+}

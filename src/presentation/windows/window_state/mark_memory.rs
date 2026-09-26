@@ -222,4 +222,39 @@ mod tests {
             "残っている行だけがマークされること"
         );
     }
+
+    #[test]
+    fn restore_with_no_match_keeps_the_current_marks() {
+        let mut state = create_test_state();
+        seed_items(&mut state, &["a.txt", "b.txt", "c.txt"]);
+        mark_by_name(&state, &["a.txt"]);
+
+        MarkMemoryController::capture(&mut state);
+
+        // a.txt が消え、利用者は c.txt をマークし直している。
+        seed_items(&mut state, &["b.txt", "c.txt"]);
+        mark_by_name(&state, &["c.txt"]);
+
+        MarkMemoryController::restore(&mut state);
+
+        assert_eq!(
+            checked_paths(&state),
+            [mk_item("c.txt").path].into_iter().collect::<HashSet<_>>(),
+            "一致 0 件の復元は今のマークを消さないこと"
+        );
+    }
+
+    #[test]
+    fn restore_without_a_saved_generation_changes_nothing() {
+        let mut state = create_test_state();
+        seed_items(&mut state, &["a.txt", "b.txt"]);
+        mark_by_name(&state, &["b.txt"]);
+
+        MarkMemoryController::restore(&mut state);
+
+        assert_eq!(
+            checked_paths(&state),
+            [mk_item("b.txt").path].into_iter().collect::<HashSet<_>>(),
+        );
+    }
 }
