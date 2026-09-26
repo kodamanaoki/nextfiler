@@ -514,12 +514,33 @@ impl NavigationController {
         Some((disk_byte as char).to_ascii_uppercase())
     }
 
+    /// `path` を表示しているとき「今いるドライブ」とみなすドライブ文字（#1350）。
+    ///
+    /// 記憶キー（[`drive_memory_key`](Self::drive_memory_key)）と違い、**書庫の中も基底の
+    /// ドライブに数える**。導出はドライブバーのハイライトと `cycle_drive` の基点
+    /// （`drive_index_for_path(address_bar_path)`）と同じ——ここだけ規則が違うと、
+    /// `D:\x.zip\inner` でドライブバーは D: を選んで見えるのに、D: を選び直すと（#972 の
+    /// ルートでなく）記憶先へ行く。
+    fn displayed_drive_letter(path: &VirtualPath) -> Option<char> {
+        let shown = path.address_bar_path();
+        let std::path::Component::Prefix(prefix) =
+            std::path::Path::new(&shown).components().next()?
+        else {
+            return None;
+        };
+        let std::path::Prefix::Disk(disk_byte) = prefix.kind() else {
+            return None;
+        };
+        Some((disk_byte as char).to_ascii_uppercase())
+    }
+
     /// [`cycle_drive`](Self::cycle_drive) やドライブバーのクリックがドライブへ入場するときの
     /// 行き先（#1350）。
     ///
     /// `enabled` が偽、記憶が無い（`remembered: None`）、記憶先のドライブが `root` と食い違う
     /// （壊れた記録）ときは `root` を返す。**同じドライブを選び直したとき
-    /// （`drive_memory_key(current) == drive_memory_key(root)`）も `root` を返す**——これは
+    /// （[`displayed_drive_letter`](Self::displayed_drive_letter)`(current)` が `root` のドライブ）も
+    /// `root` を返す**——これは
     /// #972 と同じ意味論で、ドライブバーで現在のドライブを明示的に選び直した操作を「記憶した
     /// 場所へ戻す」より優先させるため（そうしないとルートへ戻す手段が無くなる）。それ以外は
     /// 記憶先 `remembered` を返す。
@@ -535,7 +556,7 @@ impl NavigationController {
         let Some(remembered) = remembered else {
             return root.clone();
         };
-        if Self::drive_memory_key(current) == Self::drive_memory_key(root) {
+        if Self::displayed_drive_letter(current) == Self::drive_memory_key(root) {
             return root.clone();
         }
         if Self::drive_memory_key(&remembered) != Self::drive_memory_key(root) {
@@ -1679,6 +1700,25 @@ mod tests {
                     true
                 ),
                 remembered
+            );
+        }
+
+        /// 書庫の中（`D:\x.zip\inner`）も「今いるドライブ」は D:。ドライブバーのハイライトと
+        /// 同じ導出なので、D: を選び直すとルートへ行く（#972）。記憶キーは書庫を対象外にして
+        /// いるので、それで同一ドライブを判定すると記憶先へ行ってしまう。
+        #[test]
+        fn reselecting_the_drive_from_inside_an_archive_returns_root() {
+            let root = physical(r"D:\");
+            let current =
+                VirtualPath::from_archive(PathBuf::from(r"D:\x.zip"), PathBuf::from("inner"));
+            assert_eq!(
+                NavigationController::drive_entry_target(
+                    &root,
+                    &current,
+                    Some(physical(r"D:\Projects")),
+                    true
+                ),
+                root
             );
         }
 

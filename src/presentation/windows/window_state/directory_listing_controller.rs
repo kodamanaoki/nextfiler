@@ -1733,22 +1733,36 @@ impl DirectoryListingController {
                 // 退避すると、ルートの列挙でもう一度タイムアウトを待たせたうえ（最悪 47 秒×2）、
                 // 一時的な断で記憶まで失う。それらは印を捨てて下の通常のエラー通知へ進み、
                 // 記憶は残す。
+                //
+                // ただし `PermissionDenied` は**記憶だけ消す**（退避はせず通常のエラー通知）。
+                // ACL の変更で恒久的に入れなくなった記憶先を残すと、ドライブバー・巡回・カード
+                // からの入場が毎回そこで失敗し、別ドライブからは抜け出す手段が無い。消しても
+                // 失うのは「次の入場がルートになる」だけで、入れない場所を覚え続けるより軽い。
                 if let Some(fallback) = state.ui.pane_manager.panes[pane_idx].tabs[tab_idx]
                     .pending_drive_fallback
                     .take()
                     && fallback.job == job_id
-                    && crate::presentation::utils::presence_from_app_error(&e).is_missing()
                 {
-                    state
-                        .services
-                        .history_manager
-                        .forget_drive_dir(fallback.drive);
+                    let missing =
+                        crate::presentation::utils::presence_from_app_error(&e).is_missing();
+                    let denied = matches!(e.root_cause(), AppError::PermissionDenied(_));
+                    if missing || denied {
+                        state
+                            .services
+                            .history_manager
+                            .forget_drive_dir(fallback.drive);
+                    }
+                    let tab = &state.ui.pane_manager.panes[pane_idx].tabs[tab_idx];
                     let active_tab_idx = state.ui.pane_manager.panes[pane_idx].active_tab_index();
-                    if tab_idx == active_tab_idx {
+                    // `navigate_to_path_as_fallback` はアクティブタブにしか効かない
+                    // （`prepare_set_path` を呼ぶのは `pane.active_tab_mut()`）。隠れたタブでの
+                    // 失敗はここへ倒せないので、下の通常のエラー通知へ進む。
+                    //
+                    // ロック中（#1395）も退避しない。列挙中にロックされたタブはまだ元の場所に
+                    // 居る（記憶先はコミット前）ので、ロックを越えて動かす理由が無い——
+                    // `navigate_to_path_as_fallback` はロックを見ない。
+                    if missing && tab_idx == active_tab_idx && !tab.attrs.locked {
                         use crate::presentation::windows::window_state::NavigationController;
-                        // `navigate_to_path_as_fallback` はアクティブタブにしか効かない
-                        // （`prepare_set_path` を呼ぶのは `pane.active_tab_mut()`）。隠れた
-                        // タブでの失敗はここへ倒せないので、下の通常のエラー通知へ進む。
                         NavigationController::navigate_to_path_as_fallback(
                             state,
                             window,
@@ -1806,6 +1820,10 @@ impl DirectoryListingController {
         // （NAS 障害・権限エラー）で上の `Err` 腕へ抜けた後の再列挙が `Replace` になり、
         // `Push | Settle` に限った履歴登録を永久に通らない（PR#2058 レビュー P2）。種別は問わない
         // ——このタブが一度でも列挙を確定したなら「まだ一度も列挙していない」ではない。
+        // 落とす前に控えておく: 遅延初回（タブ復元・タブセット・背景タブを初めて表示した）の
+        // 完了はドライブ記憶（#1350）に数えない（下の記録を参照）。
+        let deferred_first_listing =
+            state.ui.pane_manager.panes[pane_idx].tabs[tab_idx].deferred_settle;
         state.ui.pane_manager.panes[pane_idx].tabs[tab_idx].deferred_settle = false;
         // ワーカーが整列してからここへ届くまでの間に、設定ダイアログで自然順（#1357）が
         // 切り替わっていることがある。`None`（固定配置の合成リスティング）は元から名前順では
@@ -1847,8 +1865,10 @@ impl DirectoryListingController {
         // 同一パスの再列挙（`Replace`）では記録しない: 記憶したいのは「そのドライブへ入って
         // 辿り着いた場所」であって、既にそこに居続けているだけの再列挙で上書きし続ける意味が
         // 無い。タブの切り替え（`refresh_pane` の再列挙）もこれに当たるので、切り替えて眺めた
-        // だけのタブは「最後に訪れた」に数えない。
-        if kind != crate::application::navigator::NavKind::Replace {
+        // だけのタブは「最後に訪れた」に数えない。背景タブを**初めて**表示したときの遅延初回
+        // （`deferred_settle` の `Settle`）も同じく切り替えて眺めただけなので数えない——数えると
+        // 同じタブで初回の切り替えだけが記憶を上書きする非対称になる。
+        if kind != crate::application::navigator::NavKind::Replace && !deferred_first_listing {
             use crate::presentation::windows::window_state::NavigationController;
             let current_path = state.ui.pane_manager.panes[pane_idx].tabs[tab_idx]
                 .navigator
@@ -5026,6 +5046,53 @@ mod tests {
         );
     }
 
+    /// 背景タブの遅延初回（タブ復元・タブセット・背景で開いたタブを初めて表示した
+    /// `deferred_settle` の `Settle`）は記録しない。切り替えて眺めただけで、同じタブの 2 回目
+    /// 以降の切り替え（`Replace`）と扱いを揃える。
+    #[test]
+    fn deferred_first_listing_does_not_record_drive_dir() {
+        let mut state = create_test_state();
+        let fs = state.services.file_system.clone();
+        let window = HWND(std::ptr::null_mut());
+        state
+            .services
+            .history_manager
+            .record_drive_dir('C', r"C:\Work".to_string())
+            .unwrap();
+
+        let path = VirtualPath::from_physical(PathBuf::from(r"C:\Old"));
+        let job = JobId::from_raw(1);
+        {
+            let tab = state.ui.pane_manager.panes[0].active_tab_mut();
+            tab.in_flight_listing = Some(job);
+            tab.deferred_settle = true;
+        }
+
+        DirectoryListingController::handle_list_dir_complete(
+            &mut state,
+            window,
+            ListDirCompletion {
+                job_id: job,
+                pane_index: 0,
+                path: path.clone(),
+                result: Ok(PreparedListing {
+                    path,
+                    fs,
+                    items: vec![],
+                    kind: NavKind::Settle,
+                    target_name: None,
+                    sorted_natural: Some(true),
+                }),
+            },
+        );
+
+        assert_eq!(
+            state.services.history_manager.drive_dir('C'),
+            Some(r"C:\Work".to_string()),
+            "遅延初回は記憶を上書きしない"
+        );
+    }
+
     /// 同一パスの再列挙（`Replace`）では記録しない。既に記録済みの値を再列挙のたびに
     /// なぞるだけで、意味のある更新が無い。
     #[test]
@@ -5126,55 +5193,93 @@ mod tests {
         );
     }
 
-    /// 印つきジョブでも「確かに無い」以外の失敗（切断・権限・通信断）では退避せず、記憶も残す。
-    /// 退避すると到達できないドライブのルートでもう一度タイムアウトを待たせ、一時的な断で
-    /// 記憶まで失う。
-    #[test]
-    fn failed_drive_memory_listing_keeps_memory_unless_the_folder_is_missing() {
-        for err in [
-            AppError::PermissionDenied("L:\\share".to_string()),
-            AppError::Io(std::io::Error::other("network name is no longer available")),
-        ] {
-            let mut state = create_test_state();
-            let _rx = crate::presentation::windows::window_state::pane_test_support::attach_listing_job_manager(&mut state);
-            let window = HWND(std::ptr::null_mut());
-            state
-                .services
-                .history_manager
-                .record_drive_dir('L', "L:\\share".to_string())
-                .unwrap();
-            let job = JobId::from_raw(1);
-            {
-                let tab = state.ui.pane_manager.panes[0].active_tab_mut();
-                tab.in_flight_listing = Some(job);
-                tab.pending_drive_fallback = Some(
-                    crate::presentation::windows::window_state::tab::PendingDriveFallback {
-                        job,
-                        root: VirtualPath::from_physical(PathBuf::from("L:\\")),
-                        drive: 'L',
-                    },
-                );
-            }
-
-            DirectoryListingController::handle_list_dir_complete(
-                &mut state,
-                window,
-                ListDirCompletion {
-                    job_id: job,
-                    pane_index: 0,
-                    path: VirtualPath::from_physical(PathBuf::from("L:\\share")),
-                    result: Err(err),
+    /// 退避印の付いた記憶先（`L:\share`）の列挙を `err` で失敗させ、(記憶の残り, 退避の
+    /// 列挙が投入されたか) を返す。`hidden` なら印の付いたタブを隠れたタブにし、`locked` なら
+    /// そのタブをロック（#1395）しておく。
+    fn fail_marked_drive_listing(
+        err: AppError,
+        hidden: bool,
+        locked: bool,
+    ) -> (Option<String>, bool) {
+        let mut state = create_test_state();
+        let _rx = crate::presentation::windows::window_state::pane_test_support::attach_listing_job_manager(&mut state);
+        let window = HWND(std::ptr::null_mut());
+        state
+            .services
+            .history_manager
+            .record_drive_dir('L', r"L:\share".to_string())
+            .unwrap();
+        let tab_idx = if hidden {
+            state.ui.pane_manager.panes[0]
+                .add_tab(VirtualPath::from_physical(PathBuf::from(r"C:\")))
+        } else {
+            state.ui.pane_manager.panes[0].active_tab_index()
+        };
+        let job = JobId::from_raw(1);
+        {
+            let tab = &mut state.ui.pane_manager.panes[0].tabs[tab_idx];
+            tab.in_flight_listing = Some(job);
+            tab.attrs.locked = locked;
+            tab.pending_drive_fallback = Some(
+                crate::presentation::windows::window_state::tab::PendingDriveFallback {
+                    job,
+                    root: VirtualPath::from_physical(PathBuf::from(r"L:\")),
+                    drive: 'L',
                 },
             );
+        }
 
-            assert_eq!(
-                state.services.history_manager.drive_dir('L'),
-                Some("L:\\share".to_string()),
-                "確かに無いとは言えない失敗では記憶を残す"
-            );
-            let tab = state.ui.pane_manager.panes[0].active_tab();
-            assert!(tab.in_flight_listing.is_none(), "ルートへ退避しない");
-            assert!(tab.pending_drive_fallback.is_none(), "印は捨てる");
+        DirectoryListingController::handle_list_dir_complete(
+            &mut state,
+            window,
+            ListDirCompletion {
+                job_id: job,
+                pane_index: 0,
+                path: VirtualPath::from_physical(PathBuf::from(r"L:\share")),
+                result: Err(err),
+            },
+        );
+
+        let tab = &state.ui.pane_manager.panes[0].tabs[tab_idx];
+        assert!(tab.pending_drive_fallback.is_none(), "印は消費される");
+        (
+            state.services.history_manager.drive_dir('L'),
+            tab.in_flight_listing.is_some(),
+        )
+    }
+
+    /// 退避の条件の表。退避（ルートへの再列挙）は「確かに無い・アクティブ・ロックされていない」
+    /// ときだけ。記憶を消すのは「確かに無い」と「権限が無い」（恒久的に入れない記憶先に
+    /// 閉じ込められないため）。通信断など確かに無いと言えない失敗では、ルートの列挙でもう一度
+    /// タイムアウトを待たせないよう退避せず、一時的な断で記憶も失わない。
+    #[test]
+    fn failed_drive_memory_listing_falls_back_only_when_missing_active_and_unlocked() {
+        let not_found = || AppError::PathNotFound(r"L:\share".to_string());
+        let cases = [
+            (
+                "通信断",
+                AppError::Io(std::io::Error::other("network name is no longer available")),
+                false,
+                false,
+                Some(r"L:\share".to_string()),
+                false,
+            ),
+            (
+                "権限なし",
+                AppError::PermissionDenied(r"L:\share".to_string()),
+                false,
+                false,
+                None,
+                false,
+            ),
+            ("隠れたタブ", not_found(), true, false, None, false),
+            ("ロック中", not_found(), false, true, None, false),
+            ("確かに無い", not_found(), false, false, None, true),
+        ];
+        for (label, err, hidden, locked, memory, fell_back) in cases {
+            let (actual_memory, actual_fell_back) = fail_marked_drive_listing(err, hidden, locked);
+            assert_eq!(actual_memory, memory, "{label}: 記憶");
+            assert_eq!(actual_fell_back, fell_back, "{label}: ルートへの退避");
         }
     }
 
