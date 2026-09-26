@@ -3800,10 +3800,33 @@ pub fn display_name(id: usize) -> String {
         return String::new();
     };
     let name = tr(c.name_key);
-    match c.accel_key {
-        Some(key) => format!("{name}\t{}", tr(key)),
+    match accel_label(c) {
+        Some(accel) => format!("{name}\t{accel}"),
         None => name,
     }
+}
+
+/// コマンドのショートカット表記（`accel_key` の i18n 解決済み）。表記が無い、または
+/// **インクリメンタルサーチの起動キーに食われて効かなくなった**なら `None`（#1380）。
+///
+/// `accel-*` は既定表の手書き表記なので、`[incremental_search]` で `Shift` を起動修飾に
+/// すると `Shift+D`（完全削除）のような表記が、押すとサーチが始まるキーを指したまま残る。
+/// 表記を chord として読めたときだけ判定し、読めない表記（`Alt+←` など記号入り）は残す。
+pub fn accel_label(c: &Command) -> Option<String> {
+    let text = crate::infrastructure::i18n::tr(c.accel_key?);
+    let keys = crate::presentation::keyboard::binding::isearch_keys();
+    (!accel_lost_to_isearch(&text, keys)).then_some(text)
+}
+
+/// 表記 `text` が起動修飾 `keys` のインクリメンタルサーチ起動キーを指すか（[`accel_label`] の
+/// 判定部。グローバルの起動修飾も i18n もテストから差し替えられないので、表記を受け取る形で
+/// 切り出してある）。
+fn accel_lost_to_isearch(
+    text: &str,
+    keys: crate::presentation::keyboard::binding::IncrementalSearchKeys,
+) -> bool {
+    crate::presentation::keyboard::binding::parse::parse_chord(text)
+        .is_ok_and(|chord| keys.direction(chord).is_some())
 }
 
 /// メニューバーのポップアップ `hmenu` に対して、コマンドの有効/無効を現在の文脈で反映する
@@ -4304,6 +4327,54 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// インクリメンタルサーチの起動キーに食われた表記は出さない（#1380）。
+    ///
+    /// 既定の起動修飾（`Ctrl` / `Ctrl+Shift`）では `accel-*` のどれも消えず、`Shift` を起動修飾に
+    /// すると `Shift`+英字の表記（完全削除 `Shift+D` ほか）だけが消える。記号入りの表記
+    /// （`Alt+←`）や英字以外（`Shift+Delete`）は巻き添えにしない。
+    #[test]
+    fn accel_hidden_when_lost_to_isearch() {
+        use crate::presentation::keyboard::binding::{IncrementalSearchKeys, Modifiers};
+
+        let shift_keys = IncrementalSearchKeys {
+            forward: Some(Modifiers {
+                ctrl: false,
+                shift: true,
+                alt: false,
+            }),
+            backward: None,
+        };
+        let mut lost_under_shift: Vec<&str> = Vec::new();
+        for c in COMMANDS {
+            let Some(key) = c.accel_key else { continue };
+            for (lang, src) in accel_catalogs() {
+                let Some(text) = ftl_value(src, key) else {
+                    continue;
+                };
+                assert!(
+                    !accel_lost_to_isearch(text, IncrementalSearchKeys::default()),
+                    "既定の起動修飾で {lang} の '{key} = {text}' が消えた"
+                );
+                if accel_lost_to_isearch(text, shift_keys) {
+                    lost_under_shift.push(key);
+                }
+            }
+        }
+        lost_under_shift.sort_unstable();
+        lost_under_shift.dedup();
+        assert_eq!(
+            lost_under_shift,
+            [
+                "accel-edit-delete-permanent",
+                "accel-pane-sync-from-other",
+                "accel-user-commands",
+            ],
+            "Shift 起動修飾で消えるのは Shift+英字の表記だけ"
+        );
+        assert!(!accel_lost_to_isearch("Shift+Delete", shift_keys));
+        assert!(!accel_lost_to_isearch("Alt+←", shift_keys));
     }
 
     /// 許可リストが古くならない（#1288）。

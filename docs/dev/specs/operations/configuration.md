@@ -38,6 +38,7 @@ TOML へ直接シリアライズ／デシリアライズされる。
 | `view_defaults` | `Option<ViewProperties>` | ビュー設定のグローバル既定（`folder_views` の一段上のフォールバック）。詳細は [1.2](#12-サブ構造体) |
 | `keybindings` | `Option<BTreeMap<String, String>>` | キーバインディングのカスタマイズ。`"chord" = "コマンド名"` のマップで既定の割当を上書きする。詳細は [キーボード操作仕様](keyboard.md) |
 | `keyboard_layout` | `Option<String>` | 既定キーバインドの配列差を選ぶ配列（`"jis"` / `"us"`、未知の値は JIS）。`None` なら初回起動時に判定して保存し、以後は保存値に従う（#1529）。詳細は [keyboard.md § キーバインディングのカスタマイズ](keyboard.md#キーバインディングのカスタマイズ41) |
+| `incremental_search` | `Option<IncrementalSearchConfig>` | インクリメンタルサーチの起動修飾キー（`[incremental_search]` の `forward` / `backward`。`Ctrl`/`Alt`/`Shift` の組み合わせか `"none"`。未設定は `Ctrl` / `Ctrl+Shift`）。予約帯もこれに追随する（#1380）。詳細は [incremental_search.md § 起動修飾キーの設定](incremental_search.md#起動修飾キーの設定1380) |
 | `zip_filename_encoding` | `Option<u32>` | 書庫のエントリ名復号に使う Windows コードページ番号（形式が自分の既定を申告していなければこれが既定）。詳細は [1.3](#13-zip_filename_encoding-の初回確定) |
 | `last_compress_format` | `Option<String>` | 圧縮コマンドで前回選んだアーカイブ形式（`"zip"` / `"7z"` / `"tar"` / `"tar.gz"` / `"tar.bz2"` / `"tar.xz"` / `"tar.zst"`）。次回の初期選択に使う。未設定・未知の値は ZIP 扱い。設定ダイアログには出さず、圧縮を実行するたびに更新される。詳細は [圧縮コマンド](commands.md#圧縮) |
 | `last_compress_level` | `Option<String>` | 圧縮コマンドで前回選んだ圧縮レベル（`"store"` / `"fastest"` / `"fast"` / `"normal"` / `"good"` / `"best"`）。次回の初期選択に使う。未設定・未知の値は「標準」扱い。形式ごとに別々には覚えない。設定ダイアログには出さず、レベルを出す形式で圧縮を実行するたびに更新される。詳細は [圧縮コマンド](commands.md#圧縮) |
@@ -927,7 +928,7 @@ enabled = true
 
 ### 1.10 migemo（migemo）
 
-`Ctrl+[A-Z]` で始まる[インクリメンタルサーチ](incremental_search.md)を、ローマ字入力のまま
+`Ctrl+[A-Z]`（起動修飾は `[incremental_search]` で変えられる）で始まる[インクリメンタルサーチ](incremental_search.md)を、ローマ字入力のまま
 日本語ファイル名へ当てられるようにする（#864）。`kessan` と打つと「決算資料.xlsx」へ飛ぶ。
 
 **辞書は同梱していない。** C/Migemo の標準辞書は SKK 辞書から生成された GPL であり、
@@ -2289,7 +2290,7 @@ hotkey = "Ctrl+Shift+F9"
   アイコンのクリックとトレイメニューの「開く」は往復させず、常に前面化です。判定は
   `resident::HotkeyAction::decide`。
 - `hotkey` は `RegisterHotKey` で OS に登録するため、アプリのどの窓より手前で奪われます。
-  検証は `[keybindings]` と同じパーサと予約述語（`Ctrl`+英字・`Alt+F4` 等は不可）に加えて
+  検証は `[keybindings]` と同じパーサと予約述語（インクリメンタルサーチの修飾キー+英字——既定は `Ctrl`+英字——・`Alt+F4` 等は不可）に加えて
   「`Ctrl` か `Alt` を含む」ことを要求し（`Shift` だけの chord は OS 全体から大文字・記号の
   入力を奪うので不可。設定パネルの hotkey コントロールも `HKCOMB_NONE | HKCOMB_S` で同じ
   2 形を拒む）、config に書ける名前を持たないキー（テンキー・OEM 記号）も通しません。既定値は

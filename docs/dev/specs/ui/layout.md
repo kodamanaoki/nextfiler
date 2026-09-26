@@ -225,8 +225,8 @@ NextFiler のウィンドウ構成・レイアウト・デザインに関する�
   1 段ずつ、両端でクランプ）で、段もフォルダー単位で保存されます
   （`folder_view_properties.icon_size` ＝ `"medium"` / `"large"` / `"extra-large"`）。
   段の詳細は [listview.md](listview.md) を参照。
-- 単独の英字キーではインクリメンタルサーチは始まりません。開始は `Ctrl+英字` です
-  （[インクリメンタルサーチ](../operations/incremental_search.md)）。
+- 単独の英字キーではインクリメンタルサーチは始まりません。開始は `Ctrl+英字` です（修飾キーは
+  `[incremental_search]` で変えられる。[インクリメンタルサーチ](../operations/incremental_search.md)）。
 - プレビューペインは `PreviewHost` を埋め込んだ子ウィンドウで、`F3` で開閉します。プレビューの
   表示先はこのペインだけです（かつては Quick Look ポップアップ（#40）が別トップレベルウィンドウで
   同じホストを敷いていましたが、#1531 でこちらへ一本化しました）。

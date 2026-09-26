@@ -495,8 +495,8 @@ fn tooltip_text(index: usize, primary_count: usize) -> String {
         return String::new();
     };
     let name = tr(c.name_key);
-    match c.accel_key {
-        Some(key) => format!("{name} ({})", tr(key)),
+    match crate::presentation::command_registry::accel_label(c) {
+        Some(accel) => format!("{name} ({accel})"),
         None => name,
     }
 }

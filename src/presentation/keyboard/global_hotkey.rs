@@ -37,16 +37,17 @@ pub enum HotkeyRejection {
     /// `Ctrl` も `Alt` も無い。OS 全体からその素のキー（`Shift` だけなら大文字や記号）を
     /// 奪うことになる。
     NoModifier,
-    /// `[keybindings]` でも予約されている chord（`Ctrl`+英字＝インクリメンタルサーチ、
-    /// `Alt+F4` / `Alt+Space` など）。
+    /// `[keybindings]` でも予約されている chord（インクリメンタルサーチの起動修飾+英字＝既定は
+    /// `Ctrl`+英字、`Alt+F4` / `Alt+Space` など）。
     Reserved,
 }
 
 /// chord がグローバルホットキーとして登録できるか。
 ///
 /// 予約の判定は `[keybindings]` の [`is_reserved`] をそのまま使う。**ここで独自の集合を
-/// 持たない**——`Ctrl`+英字の予約帯（#1379 原則 2）が `[keybindings]` 側で広がったり
-/// 狭まったりしたとき、こちらだけ古い集合を見続けないため。
+/// 持たない**——修飾+英字の予約帯（#1379 原則 2）が `[keybindings]` 側で広がったり
+/// 狭まったり、起動修飾の設定（`[incremental_search]`、#1380）で動いたりしたとき、こちらだけ
+/// 古い集合を見続けないため。
 pub fn validate_global_hotkey(chord: Chord) -> Result<(), HotkeyRejection> {
     if !(chord.ctrl || chord.alt) {
         return Err(HotkeyRejection::NoModifier);
@@ -163,7 +164,8 @@ mod tests {
     }
 
     /// 予約の集合は `[keybindings]` の `is_reserved` と同一で、独自に持たない。
-    /// `Ctrl`+英字（インクリメンタルサーチ）は `Alt` / `Shift` を足しても予約のまま。
+    /// 既定の起動修飾では `Ctrl`+英字・`Ctrl+Shift`+英字（インクリメンタルサーチ）と
+    /// `Ctrl+Alt`+英字（AltGr、設定に依らず予約）が予約になる。
     #[test]
     fn reserved_chords_are_rejected_with_the_same_predicate_as_keybindings() {
         for text in [
