@@ -544,8 +544,8 @@ impl NavigationController {
         remembered
     }
 
-    /// ドライブへの入場（ドライブバー選択・`Ctrl+→/←` の巡回・ホームのドライブカード）の
-    /// 単一経路（#1350）。`root` はそのドライブのルート（`C:\` 等）。
+    /// ドライブへの入場（ドライブバー選択・`Ctrl+→/←` の巡回・ホームのドライブカードと
+    /// ピン留め項目・ドライブ一覧の行の活性化）の単一経路（#1350）。`root` はそのドライブのルート（`C:\` 等）。
     ///
     /// 行き先は [`drive_entry_target`](Self::drive_entry_target) が決める——記憶が有効
     /// （`[navigation] remember_drive_dirs`）で、記憶先が壊れていなければそこへ、そうでなければ
@@ -558,7 +558,7 @@ impl NavigationController {
     /// 列挙が失敗したら `root` へ退避するための印。ロック中タブから迂回した場合も、
     /// [`open_diverted_tab`](Self::open_diverted_tab) が開いた新規タブは（呼び出し元と同じペインを
     /// 動かす限り）そのままアクティブに残るため、`active_tab_mut()` で同じように拾える。
-    /// `navigate_to_path` が投入前に弾いた場合（FS 解決失敗等）は `in_flight_listing` が立たず、
+    /// `navigate_to_path` が投入前に弾いた場合（FS 解決失敗等）は新しいジョブが立たないので
     /// 印も付かない——退避されずエラー表示のまま終わる。
     pub fn navigate_to_drive(
         state: &mut WindowState,
@@ -598,6 +598,16 @@ impl NavigationController {
             return;
         };
         let target = Self::drive_entry_target(&root, &current, remembered, enabled);
+        // 投入前のジョブを控え、**この呼び出しで立ったジョブにだけ**印を付ける。投入前に弾かれた
+        // 場合（FS 解決失敗・迂回タブの生成失敗）はタブの前のジョブが生き残っており、それへ
+        // 印を付けると無関係なフォルダーの失敗で記憶が消え、このドライブのルートへ飛ばされる。
+        // ジョブ ID は一意なので、迂回で別タブがアクティブになっても値の比較で足りる。
+        let before = state
+            .ui
+            .pane_manager
+            .panes
+            .get(pane_index)
+            .and_then(|pane| pane.active_tab().in_flight_listing);
         NavigationController::navigate_to_path(
             state,
             window,
@@ -609,7 +619,9 @@ impl NavigationController {
             && let Some(pane) = state.ui.pane_manager.panes.get_mut(pane_index)
         {
             let tab = pane.active_tab_mut();
-            if let Some(job) = tab.in_flight_listing {
+            if let Some(job) = tab.in_flight_listing
+                && Some(job) != before
+            {
                 tab.pending_drive_fallback = Some(PendingDriveFallback { job, root, drive });
             }
         }
@@ -1808,6 +1820,41 @@ mod tests {
                     .pending_drive_fallback
                     .is_none(),
                 "設定オフでは記憶を使わないので退避印も付かない"
+            );
+        }
+
+        /// 投入されなかったとき、**タブに残っていた前のジョブ**へ退避印を付けない。付けると
+        /// 無関係なフォルダーの失敗で記憶が消え、このドライブのルートへ飛ばされる。
+        /// ジョブマネージャーを据えないと `request_navigation` は投入せずに戻るので、それで
+        /// 「投入されなかった」を作る。
+        #[test]
+        fn no_marker_is_attached_to_a_job_this_call_did_not_start() {
+            let fs = Arc::new(
+                MockFileSystem::new(vec!["C:\\", "C:\\Windows", "D:\\", "D:\\Projects"])
+                    .with_drives(vec!["C:\\", "D:\\"]),
+            );
+            let mut state = create_test_state_with_fs(fs);
+            let window = HWND(std::ptr::null_mut());
+            NavigationController::set_path(&mut state, 0, physical(r"C:\Windows"))
+                .expect("前提のパスへ寄せられるべき");
+            state
+                .services
+                .history_manager
+                .record_drive_dir('D', "D:\\Projects".to_string())
+                .unwrap();
+            state.services.job_manager = None;
+            let old = crate::application::job_manager::JobId::from_raw(77);
+            state.ui.pane_manager.panes[0]
+                .active_tab_mut()
+                .in_flight_listing = Some(old);
+
+            NavigationController::navigate_to_drive(&mut state, window, 0, physical(r"D:\"));
+
+            let tab = state.ui.pane_manager.panes[0].active_tab();
+            assert_eq!(tab.in_flight_listing, Some(old), "前提: 投入されていない");
+            assert!(
+                tab.pending_drive_fallback.is_none(),
+                "前のジョブへ退避印を付けない"
             );
         }
     }

@@ -389,11 +389,16 @@ fn synthetic_listing(state: &WindowState, pane_index: usize) -> Option<Synthetic
 /// そのまま、ID ベースのクラウド（GDrive/Box）は file_id チェーン、それ以外は表示名で join。
 /// 導出規則は `VirtualPath` 側に一本化（サブツリー一括適用 #485 の走査と同一キーを得るための
 /// 単一ソース）。描画・履歴登録・ツリー同期は `handle_list_dir_complete` に集約。
+///
+/// `drive_entry` は行がドライブのルートを指すときにドライブ記憶（#1350）を効かせるか。
+/// 活性化は `true`、スプリング遷移は `false`——ドラッグ中の滞留で開くのはドロップ先を探す
+/// 操作で、行が指す場所（ルート）とは別のフォルダーへ開くとドロップ先を取り違える。
 fn navigate_into_directory_item(
     state: &mut WindowState,
     window: HWND,
     pane_index: usize,
     item: &crate::domain::FileItem,
+    drive_entry: bool,
 ) {
     let current = state.ui.pane_manager.panes[pane_index]
         .active_tab()
@@ -403,7 +408,8 @@ fn navigate_into_directory_item(
     // ドライブ一覧（`drives://`）の行がドライブのルートそのものを指すときはドライブへの
     // 入場（#1350）。記憶先の有無で行き先を差し替える。それ以外の通常の子フォルダーは
     // 従来どおり。
-    if NavigationController::drive_memory_key(&target_path).is_some()
+    if drive_entry
+        && NavigationController::drive_memory_key(&target_path).is_some()
         && target_path.is_root_location()
     {
         NavigationController::navigate_to_drive(state, window, pane_index, target_path);
@@ -466,7 +472,7 @@ fn handle_spring_navigate(state: &mut WindowState, window: HWND, pane_index: usi
             NavigationController::navigate_go_up_ignoring_filter(state, window, pane_index);
         }
         crate::domain::FileType::Directory => {
-            navigate_into_directory_item(state, window, pane_index, &item);
+            navigate_into_directory_item(state, window, pane_index, &item, false);
         }
         // ビュー側が `is_dir` の行しか候補にしないのでここには来ない。
         _ => {}
@@ -678,7 +684,7 @@ pub(crate) fn open_directory_listing_item(
                 Some(String::new()),
             );
         }
-        None => navigate_into_directory_item(state, window, pane_index, item),
+        None => navigate_into_directory_item(state, window, pane_index, item, true),
     }
 }
 
@@ -1181,6 +1187,112 @@ mod tests {
         requested
             .recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT)
             .expect("活性化した行の列挙要求が投入されるべき")
+    }
+
+    // ===== ドライブ記憶（#1350）の入口 =====
+
+    /// ドライブ記憶に `D:\Projects` を載せ、`drives://` に `D:` の 1 行を据える。戻り値は投入された
+    /// 列挙要求の受け口。
+    fn setup_drives_listing(state: &mut WindowState) -> std::sync::mpsc::Receiver<VirtualPath> {
+        state
+            .services
+            .history_manager
+            .record_drive_dir('D', r"D:\Projects".to_string())
+            .unwrap();
+        let requested =
+            crate::presentation::windows::window_state::pane_test_support::attach_listing_job_manager(
+                state,
+            );
+        attach_listing_at(
+            state,
+            VirtualPath::from_physical(PathBuf::from(
+                crate::infrastructure::drives_root_filesystem::DRIVES_ROOT_PATH,
+            )),
+            "D:",
+            r"D:\",
+        );
+        state.ui.pane_manager.panes[0]
+            .active_tab()
+            .list_view
+            .as_deref()
+            .expect("一覧ビューは据えてある")
+            .set_selected_item(0);
+        requested
+    }
+
+    /// **ドライブ一覧（`drives://`）の行を活性化すると記憶先へ入る**（#1350）。
+    ///
+    /// 振り分け（行がドライブのルートなら `navigate_to_drive`）が外れて `navigate_to_path` へ
+    /// 戻ると、ルートへ入る従来動作のまま他のテストはすべて緑になる。
+    #[test]
+    fn activating_a_drive_row_enters_the_remembered_folder() {
+        let mut state = create_test_state();
+        let requested = setup_drives_listing(&mut state);
+
+        send(&mut state, ILVN_ITEM_ACTIVATED);
+
+        let path = requested
+            .recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT)
+            .expect("記憶先への列挙要求が投入されるべき");
+        assert_eq!(
+            path,
+            VirtualPath::from_physical(PathBuf::from(r"D:\Projects"))
+        );
+    }
+
+    /// **スプリング遷移（#902）では記憶を使わずルートへ入る**（#1350）。ドラッグ中の滞留は
+    /// ドロップ先を探す操作で、行が指す場所と別のフォルダーが開くとドロップ先を取り違える。
+    ///
+    /// `ILVN_SPRING_NAVIGATE` は実ビューの滞留状態（`take_pending_spring`）が要るので、同じ
+    /// 経路の合流点を `drive_entry = false` で直接呼ぶ。
+    #[test]
+    fn spring_navigation_onto_a_drive_row_enters_the_root() {
+        let mut state = create_test_state();
+        let requested = setup_drives_listing(&mut state);
+        let row = FileItem::new(
+            "D:".to_string(),
+            PathBuf::from(r"D:\"),
+            FileType::Directory,
+            0,
+            None,
+            0,
+        );
+
+        navigate_into_directory_item(&mut state, HWND(std::ptr::null_mut()), 0, &row, false);
+
+        let path = requested
+            .recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT)
+            .expect("ルートへの列挙要求が投入されるべき");
+        assert_eq!(path, VirtualPath::from_physical(PathBuf::from(r"D:\")));
+    }
+
+    /// **ピン留め・ホームのドライブカード（ドライブのルート）も記憶先へ入る**（#1350）。
+    /// ルート以外のピン項目は従来どおりその場所へ入る。
+    #[test]
+    fn opening_a_pinned_drive_root_enters_the_remembered_folder() {
+        for (pinned, expected) in [(r"D:\", r"D:\Projects"), (r"D:\Music", r"D:\Music")] {
+            let mut state = create_test_state();
+            state
+                .services
+                .history_manager
+                .record_drive_dir('D', r"D:\Projects".to_string())
+                .unwrap();
+            let requested =
+                crate::presentation::windows::window_state::pane_test_support::attach_listing_job_manager(
+                    &mut state,
+                );
+
+            open_pinned_listing_item(&mut state, HWND(std::ptr::null_mut()), 0, pinned);
+
+            let path = requested
+                .recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT)
+                .expect("列挙要求が投入されるべき");
+            assert_eq!(
+                path,
+                VirtualPath::from_physical(PathBuf::from(expected)),
+                "{pinned}"
+            );
+        }
     }
 
     /// **クラウド基底の検索結果（#652）を活性化すると行の実体を開く**（#1715）。

@@ -1726,14 +1726,18 @@ impl DirectoryListingController {
                 return;
             }
             Err(e) => {
-                // ドライブ記憶（#1350）: 記憶先へ入場した列挙が失敗したら、記憶を消して
-                // ルートへ退避する。パスワードプロンプト（#1397）より前に判定する——記憶先の
-                // 壊れた記録を先に片付けてよく、退避後にそのルート配下がまた鍵を要求するなら
-                // 通常の経路でまた尋ねられる。
+                // ドライブ記憶（#1350）: 記憶先が**確かに無い**（`PathNotFound`）なら、記憶を
+                // 消してルートへ退避する。パスワードプロンプト（#1397）より前に判定する。
+                //
+                // 退避するのは「確かに無い」ときだけ。切断された NAS・一時的な権限エラー等で
+                // 退避すると、ルートの列挙でもう一度タイムアウトを待たせたうえ（最悪 47 秒×2）、
+                // 一時的な断で記憶まで失う。それらは印を捨てて下の通常のエラー通知へ進み、
+                // 記憶は残す。
                 if let Some(fallback) = state.ui.pane_manager.panes[pane_idx].tabs[tab_idx]
                     .pending_drive_fallback
                     .take()
                     && fallback.job == job_id
+                    && crate::presentation::utils::presence_from_app_error(&e).is_missing()
                 {
                     state
                         .services
@@ -1842,7 +1846,8 @@ impl DirectoryListingController {
         // 記録は**設定がオフでも行う**——安価で、後で設定をオンへ戻したときにすぐ使える。
         // 同一パスの再列挙（`Replace`）では記録しない: 記憶したいのは「そのドライブへ入って
         // 辿り着いた場所」であって、既にそこに居続けているだけの再列挙で上書きし続ける意味が
-        // 無い（起動時の復元がここを通っても余計な書き込みをしない）。
+        // 無い。タブの切り替え（`refresh_pane` の再列挙）もこれに当たるので、切り替えて眺めた
+        // だけのタブは「最後に訪れた」に数えない。
         if kind != crate::application::navigator::NavKind::Replace {
             use crate::presentation::windows::window_state::NavigationController;
             let current_path = state.ui.pane_manager.panes[pane_idx].tabs[tab_idx]
@@ -5056,13 +5061,13 @@ mod tests {
         assert_eq!(state.services.history_manager.drive_dir('C'), None);
     }
 
-    /// 印つきジョブの失敗は記憶を消し、アクティブタブをルートへ退避させる（エラー通知は
-    /// 出ない）。退避も非同期ナビゲーションなので、確かめられるのは新しい `in_flight_listing`
-    /// が立つこと（＝ルートへの列挙要求が投入されたこと）。
+    /// 印つきジョブが `PathNotFound` で失敗したら記憶を消し、アクティブタブをルートへ退避させる
+    /// （エラー通知は出ない）。退避先は投入された列挙要求のパスで確かめる——「何かが投入された」
+    /// だけでは、記憶先へもう一度向かう退行を見逃す。
     #[test]
     fn failed_drive_memory_listing_falls_back_to_root() {
         let mut state = create_test_state();
-        let _rx = crate::presentation::windows::window_state::pane_test_support::attach_listing_job_manager(&mut state);
+        let requested = crate::presentation::windows::window_state::pane_test_support::attach_listing_job_manager(&mut state);
         let window = HWND(std::ptr::null_mut());
 
         state
@@ -5108,6 +5113,10 @@ mod tests {
                 .is_some(),
             "ルートへの退避ナビゲーションが投入される（エラー表示に落ちない）"
         );
+        let path = requested
+            .recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT)
+            .expect("退避の列挙が投入されるべき");
+        assert_eq!(path, root, "退避先はドライブのルート");
         assert!(
             state.ui.pane_manager.panes[0]
                 .active_tab()
@@ -5115,6 +5124,58 @@ mod tests {
                 .is_none(),
             "印は消費済み"
         );
+    }
+
+    /// 印つきジョブでも「確かに無い」以外の失敗（切断・権限・通信断）では退避せず、記憶も残す。
+    /// 退避すると到達できないドライブのルートでもう一度タイムアウトを待たせ、一時的な断で
+    /// 記憶まで失う。
+    #[test]
+    fn failed_drive_memory_listing_keeps_memory_unless_the_folder_is_missing() {
+        for err in [
+            AppError::PermissionDenied("L:\\share".to_string()),
+            AppError::Io(std::io::Error::other("network name is no longer available")),
+        ] {
+            let mut state = create_test_state();
+            let _rx = crate::presentation::windows::window_state::pane_test_support::attach_listing_job_manager(&mut state);
+            let window = HWND(std::ptr::null_mut());
+            state
+                .services
+                .history_manager
+                .record_drive_dir('L', "L:\\share".to_string())
+                .unwrap();
+            let job = JobId::from_raw(1);
+            {
+                let tab = state.ui.pane_manager.panes[0].active_tab_mut();
+                tab.in_flight_listing = Some(job);
+                tab.pending_drive_fallback = Some(
+                    crate::presentation::windows::window_state::tab::PendingDriveFallback {
+                        job,
+                        root: VirtualPath::from_physical(PathBuf::from("L:\\")),
+                        drive: 'L',
+                    },
+                );
+            }
+
+            DirectoryListingController::handle_list_dir_complete(
+                &mut state,
+                window,
+                ListDirCompletion {
+                    job_id: job,
+                    pane_index: 0,
+                    path: VirtualPath::from_physical(PathBuf::from("L:\\share")),
+                    result: Err(err),
+                },
+            );
+
+            assert_eq!(
+                state.services.history_manager.drive_dir('L'),
+                Some("L:\\share".to_string()),
+                "確かに無いとは言えない失敗では記憶を残す"
+            );
+            let tab = state.ui.pane_manager.panes[0].active_tab();
+            assert!(tab.in_flight_listing.is_none(), "ルートへ退避しない");
+            assert!(tab.pending_drive_fallback.is_none(), "印は捨てる");
+        }
     }
 
     /// 印の無い失敗は退避せず、従来どおりエラー通知の経路（列挙を再投入しない）に進む。
