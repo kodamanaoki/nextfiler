@@ -1658,10 +1658,15 @@ mod tests {
         fn different_drive_returns_remembered() {
             let root = physical(r"D:\");
             let current = physical(r"C:\Windows");
-            let remembered = Some(physical(r"D:\Projects"));
+            let remembered = physical(r"D:\Projects");
             assert_eq!(
-                NavigationController::drive_entry_target(&root, &current, remembered.clone(), true),
-                remembered.unwrap()
+                NavigationController::drive_entry_target(
+                    &root,
+                    &current,
+                    Some(remembered.clone()),
+                    true
+                ),
+                remembered
             );
         }
 
