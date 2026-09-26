@@ -397,6 +397,41 @@ HRESULT の比較を誤っていて `AppError::Io` ＝ `Unknown` にしか落ち
   列挙完了の時点で始めても遅れて届く差分に踏み潰される。`handle_fs_events_statted` が差分適用の**後**に
   呼び直す。
 
+### 4.4 検索結果一覧の追従（#2250）
+
+`search://` の一覧は表示フォルダーを持たない（`as_physical_path` が `None`）ので、上の監視には
+乗らない。代わりに**起点ごとの再帰監視**（`WatchableFileSystem::watch_subtree`、
+`bWatchSubtree=TRUE`）を張り、変わったパスだけを検索条件で再照合して足し引きする——丸ごとの
+再走査はしない。
+
+| 段 | 担い手 |
+| --- | --- |
+| 張る/外す | `DirWatcherController::reattach_search_watcher`（`reattach_watcher` の末尾。入口は一覧と共有） |
+| 起点と再照合 | `FileSystem::as_live_search()` → `LiveSearchFileSystem::{watch_roots, rematch}`（`SearchFileSystem` が実装） |
+| 受け口 | `FsChanged` → `apply_fs_events`（in-flight ガードと引換券を共用）→ `apply_search_fs_events` |
+| 再照合 | 背景スレッド `nf-search-rematch` → `AppMessage::SearchEventsRematched` |
+| 適用 | `search_batch_is_current` → `apply_search_changes`（`ListDiff::{UpsertPath, RemovePath}`） |
+
+- **対象はローカル起点を走査・索引で追う検索だけ。** サーバーサイド検索（クラウド・ごみ箱基点）は
+  再照合が API 往復になるため対象外。**空フォルダー条件（`empty:folders`）も対象外**——「最外殻の
+  空フォルダー」はファイル 1 つの増減で祖先のどこが該当するかが変わり、差分では組めない。
+  再列挙に倒すと忙しいツリーで再走査が続くので、F5 のままにしてある。
+- **再帰監視のイベント名は起点からの相対パス**（`a\b.txt`）。別サブフォルダーへの移動は
+  `Renamed` ではなく `Removed` + `Added` で届く（実測。`RENAMED_OLD/NEW` は同一フォルダー内の
+  改名だけ）。受信バッファは 64 KiB（非再帰は 4 KiB。ネットワーク共有越しは 64 KiB が上限）。
+- **変換規則**（`rematch`）: 削除 → そのパスと配下の行を除く（stat しない）／追加・改名後・更新 →
+  stat して条件（名前・種類・日時・タグ・`exclude:`・`content:`）で再照合し、合えば足し・合わなければ
+  除く。**追加されたフォルダーだけ配下を走査する**——外から持ち込んだフォルダーは配下のイベントが
+  来ない。更新（Modified）では降りない（配下の変更でもフォルダーに Modified が来るため）。所在
+  （`relative_dir`）は走査（`walk`）と同じ導出で組む。
+- **差分は名前でなくパスで当てる。** 検索結果には同名の行が並ぶ（`a\x.txt` と `b\x.txt`）ので、
+  #548 の名前キーの `ListDiff` をそのまま使うと別の行を消す。
+- **Overflow・再照合の失敗は全体を再列挙する**（その検索の再走査になる）。
+- **#1375 の方針**: 一時停止中は張らず、除外パスは起点ごとに判定する。**項目数の閾値は適用しない**
+  ——再帰監視の負荷は結果件数ではなく起点配下の規模で決まり、それは走査しないと分からない
+  （ツリーと同じ「分からないときは張る」）。
+- **タグの付け外しは追従しない**（FS イベントが来ない）。`tag:` 条件の一覧は F5 で取り直す。
+
 ---
 
 ## 5. チューニング（一時停止・デバウンス・閾値・除外）
@@ -411,7 +446,7 @@ HRESULT の比較を誤っていて `AppError::Io` ＝ `Unknown` にしか落ち
 | --- | --- | --- |
 | 一時停止 | `WatchState`（セッション限り・保存しない） | 一覧・親・ツリーの全監視 ＋ 存在確認タイマー |
 | デバウンス窓 | `WatchTuning`（`[watch] debounce_ms`） | 監視スレッド（生成時に渡し切り） |
-| 項目数の閾値 | `WatchTuning`（`[watch] max_items`） | 一覧のみ |
+| 項目数の閾値 | `WatchTuning`（`[watch] max_items`） | 一覧のみ（検索結果の追従には効かない、4.4） |
 | 除外パターン | `WatchTuning`（`[watch] excludes`） | 一覧・親・ツリーの全監視 |
 
 - **設定の解決は `application::watch_tuning::WatchTuning` が単独で持つ**（既定値・クランプ・
