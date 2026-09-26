@@ -135,6 +135,7 @@ TOML へ直接シリアライズ／デシリアライズされる。
 | `current_index` | `usize` | 履歴内の現在位置 |
 | `input_history` | `Vec<String>` | アドレスバーへの入力履歴 |
 | `exclude_patterns` | `Vec<String>` | 除外してコピー / 移動（`copy-excluding` / `move-excluding`, #1406）の入力履歴。先頭が最新、最大 20 件 |
+| `drive_last_dirs` | `BTreeMap<String, String>` | ドライブごとの最終訪問ディレクトリ（#1350）。キーは大文字 1 文字のドライブ文字（例: `"C"`）、値は表示形パス（例: `"C:\\Windows"`）。`HistoryManager` が実行中保持し、終了時に config へ保存する。詳細は [1.17](#117-移動の既定動作navigation) |
 
 #### クラウドストレージ設定
 
@@ -1273,10 +1274,12 @@ timeout_ms = 800
 | --- | --- | --- |
 | `blank_double_click_go_up` | `Option<bool>` | 一覧の余白（行のない領域）のダブルクリックで親フォルダーへ移動するか。未設定は**無効**（オプトイン） |
 | `double_click` | `Option<BTreeMap<String, String>>` | 一覧の**行の上**のダブルクリック時、押されている修飾キー（Ctrl/Shift/Altの組）→ コマンド名の実効表（#1737）。未設定・割り当ての無い組は**無効**（従来どおり `ILVN_ITEM_ACTIVATED` で開く） |
+| `remember_drive_dirs` | `Option<bool>` | ドライブごとの最終訪問ディレクトリ（#1350、`[history] drive_last_dirs`）を**使う**か。未設定は**有効** |
 
 ```toml
 [navigation]
 blank_double_click_go_up = true
+remember_drive_dirs = true
 
 [navigation.double_click]
 "Alt" = "properties"
@@ -1320,6 +1323,21 @@ blank_double_click_go_up = true
 `src/presentation/keyboard/binding.rs`（`double_click_command`＝実効表の解決）・
 `src/presentation/windows/listview_notify_handler.rs`（`handle_blank_dblclick`＝設定の
 判定と「上へ」の呼び出し）。
+
+`remember_drive_dirs`（#1350）はドライブごとの最終訪問ディレクトリの記憶を使うかで、
+記憶そのもの（`[history] drive_last_dirs`）とは分けてある。実ディスクのドライブ文字パスへの
+列挙が成功するたび（同一パスへの再列挙＝ Replace を除く。隠れたタブも含む）にドライブ文字ごとの
+最終ディレクトリを更新し、設定がオフでも記録は続ける。
+
+- **既定はオン。**
+- **使う入口**はドライブバーでのドライブ選択・`Ctrl+←`/`Ctrl+→` によるドライブの巡回・
+  ホームのドライブカード・ドライブ一覧（`drives://`）の行。**今いるドライブと同じドライブを
+  選んだときはルートへ**移動する（#972 の従来動作）。
+- **使わない入口**（常にルートへ入る）は `\`（ルートへ移動）・ツリーのドライブノード・
+  パンくず・アドレス入力。
+- 記憶先のフォルダーの列挙に失敗したら（取り外された等）記憶を消してルートへ退避し、
+  エラーは出さない。
+- 設定ダイアログの「タブ」に ON/OFF のチェックボックスがある（`panel_tab.rs`）。
 
 ### 1.18 コピー / 移動の振る舞い（file_operations）
 
@@ -2828,7 +2846,7 @@ OK 押下・DPI 変更・コマンドをすべてこのトレイト越しにイ�
 | 一般 (0) | — （`EmptyPanel`） | （子カテゴリの親ノード。専用コントロールなし） | — |
 | 言語 (1) | `panel_language.rs` | コンボボックス（日本語 / 英語） | `language` |
 | 表示 (2) | `panel_display.rs` | チェックボックス 10 種（2 画面分割 / ツリービュー / ツールバー / ステータスバー / 非アクティブペインの減光 / 交互行色 / 連番を数値として比較 / 即時フィルター中の「上へ」でまず解除 / 余白のダブルクリックで親フォルダーへ / 全列を常に内容の幅に合わせる） | `window.is_dual_pane` / `window.show_tree_view` / `window.show_toolbar` / `window.show_status_bar` / `panes.dim_inactive` / `theme.alternating_rows` / `sort.natural` / `filter.clear_on_go_up` / `navigation.blank_double_click_go_up` / `columns.auto_fit` |
-| タブ (3) | `panel_tab.rs` | ラジオボタン 2 種（新規タブで開く場所: 現在のフォルダー / ホーム）＋ チェックボックス 1 種（同じフォルダーのタブがあれば切り替える）＋ ラジオボタン 2 種（新規タブを追加する位置: 末尾 / アクティブタブの右隣）＋ ラジオボタン 5 種（タブを閉じたあとにアクティブにするタブ: 右 / 左 / 先頭 / 末尾 / 直前にアクティブだったタブ） | `window.new_tab_location` / `window.new_tab_find_existing` / `window.new_tab_position` / `window.close_tab_focus` |
+| タブ (3) | `panel_tab.rs` | ラジオボタン 2 種（新規タブで開く場所: 現在のフォルダー / ホーム）＋ チェックボックス 1 種（同じフォルダーのタブがあれば切り替える）＋ ラジオボタン 2 種（新規タブを追加する位置: 末尾 / アクティブタブの右隣）＋ ラジオボタン 5 種（タブを閉じたあとにアクティブにするタブ: 右 / 左 / 先頭 / 末尾 / 直前にアクティブだったタブ）＋ チェックボックス 1 種（ドライブを切り替えたとき前回のフォルダーに戻る） | `window.new_tab_location` / `window.new_tab_find_existing` / `window.new_tab_position` / `window.close_tab_focus` / `navigation.remember_drive_dirs` |
 | 起動 (4) | `panel_startup.rs` | ラジオボタン 3 種（起動時に開く場所: 前回のセッションを復元する / 指定したフォルダーを開く / ホームを開く）＋ フォルダーエディット + 「参照...」ボタン（固定フォルダーを選んでいる間だけ有効）＋ チェックボックス（Windows へのサインイン時に起動する）＋ チェックボックス（閉じる・最小化でタスクトレイに格納する）＋ hotkey コントロール（`msctls_hotkey32`。前面化するグローバルホットキー）+ 状態ラベル | `window.startup_location` / `window.startup_folder` / `resident.tray` / `resident.hotkey` /（レジストリ `Run` 値。`StartupRegistrar` 越し） |
 | パターンマーク (5) | `panel_mark_presets.rs` | リストボックス + 名前エディット + パターンエディット + 保存 / 削除 / 上 / 下ボタン + 説明ラベル（「保存」「削除」は名前欄の内容で有効/無効が変わる） | `mark_pattern_presets` |
 | 保存したフィルター (6) | `panel_saved_filters.rs` | リストボックス + 名前エディット + 条件エディット + 保存 / 削除 / 上 / 下ボタン + 説明ラベル（「保存」「削除」は名前欄の内容で有効/無効が変わる） | `saved_filters` |

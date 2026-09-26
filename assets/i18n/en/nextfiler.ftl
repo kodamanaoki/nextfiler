@@ -1617,6 +1617,7 @@ settings-tab-close-focus-left = The tab on the left
 settings-tab-close-focus-first = The first tab
 settings-tab-close-focus-last = The last tab
 settings-tab-close-focus-recent = The most recently active tab
+settings-tab-remember-drive-dirs = When switching drives, return to the folder last open on that drive
 
 dialog-settings-category-startup = Startup
 settings-startup-label = Where to open on startup
