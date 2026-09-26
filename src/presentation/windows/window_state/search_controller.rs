@@ -54,8 +54,9 @@ impl SearchController {
     /// が変化時だけ再描画へ落とすので、状態が動いていなくても全ビューへ毎回配ってよい。
     ///
     /// 呼び出しは perform_search_and_jump（前方/後方）・end_search・
-    /// on_migemo_dictionary_loaded の fallback 分岐の 4 か所に限る（クエリ変更後の走査は
-    /// 必ずこのどちらかを通る）。
+    /// on_migemo_dictionary_loaded の fallback 分岐の 4 か所と、設定の再適用で一致方式を
+    /// 変えたとき（照合器が組み直る）に限る。クエリ変更後の走査は必ず前方/後方の走査 2 本の
+    /// どちらかを通り、検索の終了はすべて end_search を通る。
     pub fn sync_highlight(state: &mut WindowState) {
         let active_pane = state.ui.pane_manager.active_pane_index();
         let is_searching = state.ui.search_state.is_searching;

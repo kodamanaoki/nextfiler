@@ -70,14 +70,21 @@ pub fn source_span(name: &str, key_range: std::ops::Range<usize>) -> std::ops::R
         }
     }
 
-    let mut end = name.len();
-    for &j in boundaries.iter().rev() {
-        if normalize_for_match(&name[..j]).len() >= key_range.end {
-            end = j;
-        } else {
-            break;
-        }
+    let keylens: Vec<usize> = boundaries
+        .iter()
+        .map(|&j| normalize_for_match(&name[..j]).len())
+        .collect();
+    let mut end_idx = keylens
+        .iter()
+        .position(|&len| len >= key_range.end)
+        .unwrap_or(boundaries.len() - 1);
+    // 一致の終端の直後に続く結合文字（加えてもキー長が伸びない＝前の文字へ合成される文字）は
+    // 範囲に含める。`か` + U+3099 の「が」で一致が終わるとき、`か` の直後で切ると結合濁点が
+    // 範囲から漏れる（`normalize_for_match("か")` も「が」も 3 バイトなので長さでは区別できない）。
+    while end_idx + 1 < keylens.len() && keylens[end_idx + 1] == keylens[end_idx] {
+        end_idx += 1;
     }
+    let end = boundaries[end_idx];
 
     if end < start {
         start..start
@@ -144,5 +151,14 @@ mod tests {
         let istanbul_key_len = normalize_for_match("İstanbul").len();
         let istanbul_name_len = "İstanbul".len();
         assert_eq!(source_span(name, 0..istanbul_key_len), 0..istanbul_name_len);
+    }
+
+    #[test]
+    fn source_span_keeps_a_trailing_combining_mark() {
+        // 一致がキー上の「が」で終わり、元の名前ではその「が」が `か` + U+3099 に分解されている
+        // とき、結合濁点まで範囲に含める（`か` の直後で切ると「が」の後半が漏れる）。
+        let name = "か\u{3099}いど.txt";
+        assert_eq!(normalize_for_match(name), "がいど.txt");
+        assert_eq!(source_span(name, 0.."が".len()), 0.."か\u{3099}".len());
     }
 }
