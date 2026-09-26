@@ -314,7 +314,7 @@ omnibar-tabs-closed = Closed
 toast-mark-pattern-missing = No pattern was given to mark with
 toast-mark-preset-none = No presets are registered
 toast-mark-restore-none = No marks to restore
-toast-mark-range-no-anchor = No mark to start the range from
+toast-mark-range-no-anchor = Range start mark not found
 # Name pattern (m/…/) syntax errors (#1444). One reading, so marking (G) and searching (S) say
 # the same thing about the same typo.
 toast-name-pattern-unterminated-regex = Close the regular expression with m/…/

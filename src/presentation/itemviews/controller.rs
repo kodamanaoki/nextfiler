@@ -1797,6 +1797,33 @@ mod tests {
         assert_eq!(sel.mark_anchor(), m.stable_id(a_index));
     }
 
+    /// 起点の項目が即時フィルターで隠れていれば範囲マークは起点なし扱い（#1346）。
+    /// `false` を返し、マークは 1 つも増えない——隠れた起点を最寄りの行へ読み替えると、
+    /// 利用者に見えていない位置から範囲が伸びる。
+    #[test]
+    fn mark_range_with_filtered_out_anchor_is_noop() {
+        let (mut sel, mut m) = setup_compare(&[
+            cmp_file("apple.txt", 1, 1),
+            cmp_file("banana.txt", 1, 1),
+            cmp_file("cherry.txt", 1, 1),
+        ]);
+        // 起点を banana.txt に記録する。
+        let banana = (0..m.count())
+            .find(|&i| m.data(i).unwrap().name == "banana.txt")
+            .unwrap();
+        sel.set_mark_anchor(m.stable_id(banana));
+
+        m.set_filter(Some("apple"));
+        sel.set_count(m.count());
+        let apple = (0..m.count())
+            .find(|&i| m.data(i).unwrap().name == "apple.txt")
+            .expect("apple.txt は表示中");
+        sel.select_single(apple);
+
+        assert!(!ItemListController::on_mark_range_from_anchor(&mut sel, &m));
+        assert!(!sel.has_any_checked());
+    }
+
     #[test]
     fn compare_marks_missing_and_newer_items() {
         // 1: only.txt（逆側に無い）/ 2: new.txt（逆側より新しい）/ 3: same.txt（同一）

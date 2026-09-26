@@ -314,7 +314,7 @@ omnibar-tabs-closed = 閉じたタブ
 toast-mark-pattern-missing = マークするパターンが指定されていません
 toast-mark-preset-none = プリセットが登録されていません
 toast-mark-restore-none = 復元できるマークがありません
-toast-mark-range-no-anchor = 範囲の起点になるマーク位置がありません
+toast-mark-range-no-anchor = 範囲の起点のマークが見つかりません
 # 名前のパターン（m/…/）の書式エラー（#1444）。読み方が 1 つなので、マークの確定（G）と
 # 検索の確定（S）が同じ打ち間違いに同じことを言う。
 toast-name-pattern-unterminated-regex = 正規表現を m/…/ で閉じてください
