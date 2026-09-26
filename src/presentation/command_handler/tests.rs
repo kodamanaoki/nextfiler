@@ -5860,9 +5860,14 @@ fn every_edit_transfer_and_delete_id_is_gated() {
         .collect();
     let mut seen = 0;
     for &(name, id) in menu::ALL_MENU_IDS {
-        if ["IDM_EDIT_COPY", "IDM_EDIT_MOVE", "IDM_EDIT_DELETE", "IDM_EDIT_CUT"]
-            .iter()
-            .any(|prefix| name.starts_with(prefix))
+        if [
+            "IDM_EDIT_COPY",
+            "IDM_EDIT_MOVE",
+            "IDM_EDIT_DELETE",
+            "IDM_EDIT_CUT",
+        ]
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
         {
             seen += 1;
             assert!(
