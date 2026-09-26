@@ -2658,6 +2658,40 @@ save のたびに回転させると、設定が既定へ落ちた起動でまさ
 
 ---
 
+### 2.4 タブセット（tab_sets.toml）
+
+名前付きのタブ構成（[コマンド仕様](commands.md#タブセット)、#1396）は `config.toml` とは別の
+`tab_sets.toml`（exe の隣、`app_paths::tab_sets_file()`）に置く。設定は終了時に全体を書き戻す
+ので、同じファイルに同居させると設定が既定へ落ちた保存でタブセットまで消える——`tags.toml` と
+同じ理由。
+
+```toml
+version = 1
+
+[[sets]]
+name = "作業用"
+dual = true
+active_pane = 0
+
+[[sets.panes]]
+tabs = ['C:\work', 'C:\work\reports']
+active = 0
+locked = [1]      # ロック中のタブの index（無ければキーごと省く）
+
+[[sets.panes]]
+tabs = ['D:\tmp']
+active = 0
+```
+
+- 読み書きは `TabSetRepository`（`infrastructure/tab_set_repository.rs`）。**メモリ上に持たず
+  操作のたびに読む**ので、設定の読み込み（インポート）で置き換わっても再読込は要らない。
+- 書き込みは一時ファイルへ書き切ってから置き換える（`tags.toml` と同じ）。
+- 読めなかった原本は起動時と保存・削除の直前に `tab_sets.toml.invalid` へ複製してから書き直す。
+  複製に失敗したらそのセッションでは保存しない（`tags.toml` と同じ規約）。
+- 手で編集された値に寛容に読む: ロック index の範囲外は無視、アクティブ index の範囲外は 0、
+  タブが 1 枚も無いペインは読み飛ばす（規則は起動時のタブ復元と共通の `startup_tabs::saved_tabs`）。
+- 最大件数の制限は無いが、一覧のポップアップに出るのは先頭 64 件まで（溢れた件数を末尾に出す）。
+
 ## 3. 設定ダイアログ
 
 `src/presentation/dialogs/settings_dialog/`。左にカテゴリツリー、右に選択カテゴリのパネルを
@@ -2843,7 +2877,7 @@ OK ボタン押下時（`on_command` の `ID_OK`）の処理:
 
 #### 対象と形式
 
-対象は `app_paths::data_dir()`（exe の隣）の `config.toml` と `tags.toml` の 2 つで、一覧は
+対象は `app_paths::data_dir()`（exe の隣）の `config.toml` と `tags.toml`、`tab_sets.toml`（#1396）の 3 つで、一覧は
 `infrastructure/settings_archive.rs` の `ARCHIVED_FILES` が唯一のソース。キーバインドは
 `config.toml` の `[keybindings]` なので別ファイルとしては現れない。
 
@@ -2857,6 +2891,7 @@ OK ボタン押下時（`on_command` の `ID_OK`）の処理:
 nextfiler-settings.toml   ← マニフェスト（format_version / app_version / exported_at / files）
 config.toml
 tags.toml                 ← 無い環境では入らない
+tab_sets.toml             ← 無い環境では入らない
 ```
 
 読み込み側はマニフェストが無い zip を受け付けない（`config.toml` を含むだけの無関係な zip を
@@ -2869,7 +2904,7 @@ zip ツールで開いて保存し直すだけで変わるので、そこで弾�
 大きさだけを見て置き換えると、壊れた `config.toml` を持つアーカイブが成功メッセージのまま通り、
 直後に `ConfigRepository::load` が既定値へ潰し（起動時と違って読めなかった原本の退避も通らない）、
 次の保存が持ち込んだ内容を既定値で上書きする。検証は `toml` を叩き直すのではなく、一時ファイルへ
-書いて `ConfigRepository` / `TagRepository` にそのまま食わせる——移行もスキーマも本番と同じ経路を
+書いて `ConfigRepository` / `TagRepository` / `TabSetRepository` にそのまま食わせる——移行もスキーマも本番と同じ経路を
 通るので、片方だけが緩む余地が無い。
 
 **書き出し先が保全対象そのものなら、読む前に断る**（`reject_protected_destination`）。出力は
@@ -2900,7 +2935,7 @@ zip ツールで開いて保存し直すだけで変わるので、そこで弾�
 設定ダイアログから実行した場合は**その場でダイアログを閉じる**——各パネルは開いた時点の値を
 コントロールに持っており、読み込みの後に OK を押されると読み込む前の値が上から書き戻るため。
 
-書き出しはディスク上の `config.toml` / `tags.toml` をそのまま読む。設定ダイアログで変更して
+書き出しはディスク上の `config.toml` / `tags.toml` / `tab_sets.toml` をそのまま読む。設定ダイアログで変更して
 まだ OK していない内容は入らない（パネルの説明文にそう書いてある）。
 
 ---
