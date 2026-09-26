@@ -198,8 +198,10 @@ impl DirectoryWatcher {
                     on_change,
                     events,
                     armed_worker,
-                    debounce_timeout_ms(debounce),
-                    subtree,
+                    LoopSettings {
+                        debounce_ms: debounce_timeout_ms(debounce),
+                        subtree,
+                    },
                 );
             });
         let thread = match thread {
@@ -259,6 +261,15 @@ impl Drop for DirectoryWatcher {
     }
 }
 
+/// ワーカーへ渡し切る監視の設定（#1375 のデバウンス窓・#2250 の再帰指定）。
+#[derive(Clone, Copy)]
+struct LoopSettings {
+    /// デバウンス窓（ミリ秒、[`debounce_timeout_ms`] で飽和変換済み）。
+    debounce_ms: u32,
+    /// `bWatchSubtree`（再帰監視）か。受信バッファ長もこれで決まる。
+    subtree: bool,
+}
+
 /// ワーカースレッド本体。監視ハンドルを自分で開いて所有し、終了時に IO イベントと共に解放する。
 fn watch_loop(
     wide: Vec<u16>,
@@ -267,9 +278,12 @@ fn watch_loop(
     on_change: Box<dyn Fn() + Send + 'static>,
     events: Option<Arc<Mutex<Vec<FsEvent>>>>,
     armed: ArmState,
-    debounce_ms: u32,
-    subtree: bool,
+    settings: LoopSettings,
 ) {
+    let LoopSettings {
+        debounce_ms,
+        subtree,
+    } = settings;
     let stop_event = HANDLE(stop_raw as *mut _);
 
     // ディレクトリハンドルは overlapped + BACKUP_SEMANTICS（ディレクトリを開くのに必須）。

@@ -43,6 +43,7 @@ use crate::domain::tag::{TagStore, TagStoreSource};
 use crate::domain::virtual_path::{
     RootError, SearchMatcher, SearchQuery, VirtualPath, is_recycle_bin_root_parsing_name,
 };
+use crate::domain::watcher::FsEvent;
 use crate::infrastructure::everything_search::{EverythingIndex, EverythingSearchBackend};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -289,6 +290,15 @@ impl<'a, 'm> ItemFilter<'a, 'm> {
         self.exclude
             .as_ref()
             .is_some_and(|e| e.excludes(&item.name, item.is_dir()))
+    }
+
+    /// 監視イベントの相対パス（[`SearchFileSystem::rematch`]）を段ごとに検証するときの、
+    /// **親の段**の除外判定（#2250）。フォルダーだと分かっている名前 1 段が除外パターンに
+    /// 掛かるか——親は常にフォルダーなので `is_dir = true` 固定で判定する。
+    fn excluded_ancestor_segment(&self, name: &str) -> bool {
+        self.exclude
+            .as_ref()
+            .is_some_and(|e| e.excludes(name, true))
     }
 
     /// `item` の名前、またはその祖先（[`FileItem::relative_dir`] の各セグメント）が除外
@@ -813,6 +823,117 @@ impl SearchFileSystem {
             .contains(needle_lower))
     }
 
+    /// 監視イベント（`Added` / `Modified` / `Renamed` の new_name）1 件を検索条件で再照合し、
+    /// `changes` へ積む（#2250、[`LiveSearchFileSystem::rematch`] の中核）。
+    ///
+    /// `rel` は起点 `root` からの相対パス（`\` 区切り）。所在（[`RelativeLocation`]）は
+    /// [`Self::walk`] と**同じ導出**で組む——起点の `root.prefix` から始め、親の段ごとに
+    /// `child_location_of` → `RelativeLocation::child` を積む。
+    ///
+    /// `descend_into_added_folder` が真（`Added`）のときだけ、一致したフォルダーの配下を
+    /// [`Self::walk`] で辿って `Upsert` を追加で積む。`Modified` では降りない。
+    fn rematch_added_or_modified(
+        &self,
+        root: &SearchRoot,
+        rel: &str,
+        filter: &ItemFilter<'_, '_>,
+        descend_into_added_folder: bool,
+        changes: &mut Vec<crate::domain::live_search::LiveSearchChange>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<(), AppError> {
+        use crate::domain::live_search::LiveSearchChange;
+
+        let segments: Vec<&str> = rel
+            .split(self.separator)
+            .filter(|s| !s.is_empty())
+            .collect();
+        let Some((&last, parents)) = segments.split_last() else {
+            return Ok(());
+        };
+        let path = root.path.join(rel);
+
+        // 起点の前置き所在から出発し、親の段ごとに 1 段ずつ [`Self::walk`] と同じ手順で
+        // 所在を組む。
+        let mut cur_rel: Option<RelativeLocation> = root.prefix.clone();
+        let mut cur_location: Option<VirtualPath> = match &root.prefix {
+            Some(p) => p.location().cloned(),
+            None => Some(self.base.clone()),
+        };
+        let mut cur_path = root.path.clone();
+        for seg in parents {
+            if filter.excluded_ancestor_segment(seg) {
+                changes.push(LiveSearchChange::Remove {
+                    path,
+                    subtree: true,
+                });
+                return Ok(());
+            }
+            cur_path.push(seg);
+            let child_location = cur_location
+                .as_ref()
+                .and_then(|dir| child_location_of(dir, seg, &cur_path));
+            cur_rel = RelativeLocation::child(
+                cur_rel.as_ref(),
+                seg,
+                self.separator,
+                child_location.clone(),
+            );
+            cur_location = child_location;
+        }
+
+        match self.base_fs.get_item(&path) {
+            Err(AppError::OperationCancelled) => Err(AppError::OperationCancelled),
+            Err(_) => {
+                // 既に消えている（取得エラー＝アクセス不可も含め安全側で「消えた」扱い）。
+                changes.push(LiveSearchChange::Remove {
+                    path,
+                    subtree: true,
+                });
+                Ok(())
+            }
+            Ok(item) => {
+                let item = item.with_relative_dir(cur_rel.clone());
+                if filter.excluded_by_name(&item) {
+                    changes.push(LiveSearchChange::Remove {
+                        path,
+                        subtree: true,
+                    });
+                    return Ok(());
+                }
+                let hit = filter.matches(&item)
+                    && match filter.content_needle() {
+                        Some(needle) => self.content_matches(&item, needle, cancel)?,
+                        None => true,
+                    };
+                if hit {
+                    changes.push(LiveSearchChange::Upsert(item.clone()));
+                } else {
+                    changes.push(LiveSearchChange::Remove {
+                        path: path.clone(),
+                        subtree: false,
+                    });
+                }
+                if descend_into_added_folder && item.is_dir() && !item.is_reparse_point() {
+                    let child_location = cur_location
+                        .as_ref()
+                        .and_then(|dir| child_location_of(dir, last, &path));
+                    let child_rel = RelativeLocation::child(
+                        cur_rel.as_ref(),
+                        last,
+                        self.separator,
+                        child_location,
+                    );
+                    let mut sink = VecSink::default();
+                    self.walk(&path, child_rel.as_ref(), filter, &mut sink, cancel, false)?;
+                    for found in sink.items {
+                        changes.push(LiveSearchChange::Upsert(found));
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
     /// この検索結果ロケーション自身（`search://{base}?…`）＝ペインが表示している一覧の場所。
     ///
     /// 行 → 同一性キーの導出（#1774）は基点を要るので、`base` と条件から組み直す。ペインの
@@ -1061,6 +1182,105 @@ impl FileSystem for SearchFileSystem {
     /// 見たのと同じ形。
     fn as_exportable(&self) -> Option<&dyn crate::domain::file_system::ExportableFileSystem> {
         self.base_fs.as_exportable()
+    }
+
+    /// 走査（`Walk` / `Index`）でローカル基底を追いかける検索だけを追従対象にする（#2250）。
+    ///
+    /// - `Server` 戦略は不可——サーバーサイド検索の再照合は API 呼び出しであり、監視イベント
+    ///   単発から安価に答えられない。
+    /// - 基底 FS が [`as_watchable`](FileSystem::as_watchable) を持たなければ不可
+    ///   （張る監視が無い）。
+    /// - 条件が空（`self.query.is_empty()`）なら不可——`list_directory` 自体が即 0 件で
+    ///   終える特殊経路であり、追従の意味がない。
+    /// - **空フォルダー条件（`empty=folders`）は対象外。** 実質空の判定は祖先を含む配下
+    ///   全体を見終えるまで決まらず、「最外殻の空フォルダーだけを出す」後順の規約
+    ///   （[`Self::walk`] の doc）が単発イベントの差分では組めない——1 ファイルの増減で
+    ///   祖先チェーンのどこが最外殻かが変わり得るため。
+    fn as_live_search(&self) -> Option<&dyn crate::domain::live_search::LiveSearchFileSystem> {
+        let live = matches!(
+            self.strategy,
+            SearchStrategy::Walk | SearchStrategy::Index { .. }
+        ) && self.base_fs.as_watchable().is_some()
+            && !self.query.is_empty()
+            && !self.query.matcher().empty_folders_only();
+        live.then_some(self as &dyn crate::domain::live_search::LiveSearchFileSystem)
+    }
+}
+
+impl crate::domain::live_search::LiveSearchFileSystem for SearchFileSystem {
+    fn watch_roots(&self) -> Vec<PathBuf> {
+        self.roots.iter().map(|r| r.path.clone()).collect()
+    }
+
+    fn rematch(
+        &self,
+        root: &Path,
+        events: &[FsEvent],
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Vec<crate::domain::live_search::LiveSearchChange>, AppError> {
+        use crate::domain::live_search::LiveSearchChange;
+
+        let Some(search_root) = self
+            .roots
+            .iter()
+            .find(|r| path_components_equal(&r.path, root))
+        else {
+            return Ok(Vec::new());
+        };
+        let matcher = self.query.matcher();
+        let filter = ItemFilter::new(
+            &matcher,
+            self.tags.as_ref(),
+            &self.listing(),
+            self.query.exclude_patterns(),
+        );
+        let mut changes = Vec::new();
+        for event in events {
+            match event {
+                FsEvent::Overflow => {}
+                FsEvent::Removed(rel) => {
+                    changes.push(LiveSearchChange::Remove {
+                        path: search_root.path.join(rel),
+                        subtree: true,
+                    });
+                }
+                FsEvent::Renamed { old_name, new_name } => {
+                    changes.push(LiveSearchChange::Remove {
+                        path: search_root.path.join(old_name),
+                        subtree: true,
+                    });
+                    self.rematch_added_or_modified(
+                        search_root,
+                        new_name,
+                        &filter,
+                        true,
+                        &mut changes,
+                        cancel,
+                    )?;
+                }
+                FsEvent::Added(rel) => {
+                    self.rematch_added_or_modified(
+                        search_root,
+                        rel,
+                        &filter,
+                        true,
+                        &mut changes,
+                        cancel,
+                    )?;
+                }
+                FsEvent::Modified(rel) => {
+                    self.rematch_added_or_modified(
+                        search_root,
+                        rel,
+                        &filter,
+                        false,
+                        &mut changes,
+                        cancel,
+                    )?;
+                }
+            }
+        }
+        Ok(changes)
     }
 }
 
@@ -4543,5 +4763,272 @@ mod tests {
             "got {:?}",
             result.err()
         );
+    }
+
+    // ─── ライブ検索の追従（`rematch`, #2250 M2）─────────────────────────────
+
+    use crate::domain::live_search::LiveSearchChange;
+
+    #[test]
+    fn rematch_adds_a_matching_file_with_its_location() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path();
+        fs::create_dir(base.join("sub")).unwrap();
+        fs::write(base.join("sub").join("x.txt"), b"hi").unwrap();
+
+        let search_fs = make_filtered_fs(base, "x");
+        let live = search_fs
+            .as_live_search()
+            .expect("ローカル走査検索は追従対象");
+
+        let changes = live
+            .rematch(base, &[FsEvent::Added("sub\\x.txt".to_string())], None)
+            .unwrap();
+        assert_eq!(changes.len(), 1);
+        let LiveSearchChange::Upsert(item) = &changes[0] else {
+            panic!("got {:?}", changes);
+        };
+        assert_eq!(item.path, base.join("sub").join("x.txt"));
+
+        // walk と同じ所在（`relative_dir`）を導出すること。
+        let listed = collect_directory(&search_fs, &search_url()).unwrap();
+        let expected = listed
+            .iter()
+            .find(|i| i.name == "x.txt")
+            .unwrap()
+            .relative_dir
+            .as_ref()
+            .unwrap();
+        let got = item.relative_dir.as_ref().unwrap();
+        assert_eq!(got.display(), expected.display());
+        assert_eq!(
+            got.location().map(|l| l.to_fs_path()),
+            expected.location().map(|l| l.to_fs_path())
+        );
+    }
+
+    #[test]
+    fn rematch_drops_a_file_that_stops_matching() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path();
+        // ".txt" 拡張子は "x" を含んでしまうため、条件外を作るには拡張子ごと変える。
+        fs::write(base.join("z.dat"), b"hi").unwrap();
+
+        let search_fs = make_filtered_fs(base, "x");
+        let live = search_fs.as_live_search().unwrap();
+        let changes = live
+            .rematch(base, &[FsEvent::Modified("z.dat".to_string())], None)
+            .unwrap();
+        assert_eq!(changes.len(), 1);
+        match &changes[0] {
+            LiveSearchChange::Remove { path, subtree } => {
+                assert_eq!(path, &base.join("z.dat"));
+                assert!(!subtree, "項目自身の不一致は subtree を巻き込まない");
+            }
+            other => panic!("got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn rematch_removes_a_gone_path_with_its_subtree() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path();
+
+        let search_fs = make_filtered_fs(base, "x");
+        let live = search_fs.as_live_search().unwrap();
+        let changes = live
+            .rematch(
+                base,
+                &[
+                    FsEvent::Added("gone-x.txt".to_string()),
+                    FsEvent::Removed("also-gone.txt".to_string()),
+                ],
+                None,
+            )
+            .unwrap();
+        assert_eq!(changes.len(), 2);
+        for change in &changes {
+            match change {
+                LiveSearchChange::Remove { subtree, .. } => {
+                    assert!(subtree, "消えたパスは配下ごと除くべき")
+                }
+                other => panic!("got {:?}", other),
+            }
+        }
+    }
+
+    #[test]
+    fn rematch_walks_a_moved_in_folder() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path();
+        fs::create_dir_all(base.join("d").join("e")).unwrap();
+        fs::write(base.join("d").join("e").join("x.txt"), b"hi").unwrap();
+
+        let search_fs = make_filtered_fs(base, "x");
+        let live = search_fs.as_live_search().unwrap();
+        let changes = live
+            .rematch(base, &[FsEvent::Added("d".to_string())], None)
+            .unwrap();
+
+        let upserted: Vec<&FileItem> = changes
+            .iter()
+            .filter_map(|c| match c {
+                LiveSearchChange::Upsert(item) => Some(item),
+                _ => None,
+            })
+            .collect();
+        let found = upserted
+            .iter()
+            .find(|i| i.name == "x.txt")
+            .expect("配下の x.txt が Upsert されるべき");
+        assert_eq!(
+            found.relative_dir.as_ref().map(|r| r.display()),
+            Some("d\\e")
+        );
+    }
+
+    #[test]
+    fn rematch_does_not_descend_on_modified_folder() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path();
+        fs::create_dir_all(base.join("d").join("e")).unwrap();
+        fs::write(base.join("d").join("e").join("x.txt"), b"hi").unwrap();
+
+        let search_fs = make_filtered_fs(base, "x");
+        let live = search_fs.as_live_search().unwrap();
+        let changes = live
+            .rematch(base, &[FsEvent::Modified("d".to_string())], None)
+            .unwrap();
+
+        assert!(
+            !changes
+                .iter()
+                .any(|c| matches!(c, LiveSearchChange::Upsert(item) if item.name == "x.txt")),
+            "Modified ではフォルダーの配下へ降りてはいけない: {:?}",
+            changes
+        );
+    }
+
+    #[test]
+    fn rematch_ignores_paths_under_excluded_ancestors() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path();
+        fs::create_dir(base.join("skip")).unwrap();
+        fs::write(base.join("skip").join("x.txt"), b"hi").unwrap();
+
+        let search_fs = make_filtered_fs(base, "x exclude:skip/");
+        let live = search_fs.as_live_search().unwrap();
+        let changes = live
+            .rematch(base, &[FsEvent::Added("skip\\x.txt".to_string())], None)
+            .unwrap();
+        assert_eq!(changes.len(), 1);
+        match &changes[0] {
+            LiveSearchChange::Remove { path, subtree } => {
+                assert_eq!(path, &base.join("skip").join("x.txt"));
+                assert!(subtree);
+            }
+            other => panic!("got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn rematch_prefixes_an_in_root_outside_the_base() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path();
+        let outside = tempfile::tempdir().unwrap();
+        fs::write(outside.path().join("report-existing.txt"), b"x").unwrap();
+        fs::write(outside.path().join("report-new.txt"), b"x").unwrap();
+
+        let text = format!("report in:{}", outside.path().display());
+        let search_fs = make_multi_root_fs(base, &text);
+        let live = search_fs
+            .as_live_search()
+            .expect("ローカル基点 + 走査は追従対象");
+        assert_eq!(live.watch_roots(), vec![outside.path().to_path_buf()]);
+
+        let changes = live
+            .rematch(
+                outside.path(),
+                &[FsEvent::Added("report-new.txt".to_string())],
+                None,
+            )
+            .unwrap();
+        let LiveSearchChange::Upsert(item) = &changes[0] else {
+            panic!("got {:?}", changes);
+        };
+
+        // 既存項目の list_directory 結果の所在（prefix 付き）と一致すること。
+        let listed = collect_directory(&search_fs, &search_url()).unwrap();
+        let expected = listed[0].relative_dir.as_ref().unwrap();
+        assert_eq!(
+            item.relative_dir.as_ref().unwrap().display(),
+            expected.display()
+        );
+    }
+
+    #[test]
+    fn rematch_renamed_removes_old_and_matches_new() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path();
+        fs::write(base.join("new-x.txt"), b"hi").unwrap();
+
+        let search_fs = make_filtered_fs(base, "x");
+        let live = search_fs.as_live_search().unwrap();
+        let changes = live
+            .rematch(
+                base,
+                &[FsEvent::Renamed {
+                    old_name: "old-x.txt".to_string(),
+                    new_name: "new-x.txt".to_string(),
+                }],
+                None,
+            )
+            .unwrap();
+        assert_eq!(changes.len(), 2);
+        match &changes[0] {
+            LiveSearchChange::Remove { path, subtree } => {
+                assert_eq!(path, &base.join("old-x.txt"));
+                assert!(subtree);
+            }
+            other => panic!("got {:?}", other),
+        }
+        match &changes[1] {
+            LiveSearchChange::Upsert(item) => assert_eq!(item.path, base.join("new-x.txt")),
+            other => panic!("got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn empty_folder_search_is_not_live() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path();
+        let search_fs = make_filtered_fs(base, "empty:folders");
+        assert!(search_fs.as_live_search().is_none());
+    }
+
+    #[test]
+    fn server_search_is_not_live() {
+        let mock = SearchableMock::new(true, vec![]);
+        let search_fs =
+            SearchFileSystem::with_server_search(mock, dropbox_base(), SearchQuery::new("x"));
+        assert!(search_fs.as_live_search().is_none());
+    }
+
+    #[test]
+    fn walk_search_over_local_fs_is_live_with_its_roots() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path();
+        fs::create_dir_all(base.join("a")).unwrap();
+        fs::create_dir_all(base.join("b")).unwrap();
+
+        let search_fs = make_multi_root_fs(base, "x in:a;b");
+        let live = search_fs
+            .as_live_search()
+            .expect("ローカル走査 + in: は追従対象");
+        let mut roots = live.watch_roots();
+        roots.sort();
+        let mut expected = vec![base.join("a"), base.join("b")];
+        expected.sort();
+        assert_eq!(roots, expected);
     }
 }
