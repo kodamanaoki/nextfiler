@@ -25,7 +25,7 @@ use super::startup_tabs::{StartupTabs, saved_tabs};
 use super::{LayoutController, WindowState};
 use crate::infrastructure::tab_set_repository::{TabSet, TabSetPane};
 use crate::presentation::keyboard::tab_ops::{
-    TabFocus, activate_tab, append_tab_with_attrs, close_tabs,
+    TabFocus, activate_tab, append_tab_with_attrs, close_tabs, close_tabs_unrecorded,
 };
 use windows::Win32::Foundation::HWND;
 
@@ -217,13 +217,21 @@ impl TabSetController {
                         first + active,
                         TabFocus::KeepUnlessHidden,
                     );
-                    let closed =
-                        close_tabs(state, window, pane_index, &(0..old).collect::<Vec<_>>());
                     // いま作った右ペインの 1 枚目は利用者が開いたタブではないので、閉じたタブの
-                    // 記録（#1343）からも消す——残すと「閉じたタブを開き直す」がそれを返す。
-                    // `close_tabs` はこの 1 枚（未ロック）だけを閉じて 1 件積むので、先頭がそれ。
-                    if closed && change_mode && want_dual && pane_index == 1 {
-                        state.ui.pane_manager.pop_closed_tab();
+                    // 記録（#1343）には残さない——残すと「閉じたタブを開き直す」がそれを返す。
+                    // 一度 `close_tabs` で積んでから `pop_closed_tab` で取り除くと、履歴が上限
+                    // （`CLOSED_TAB_HISTORY_LIMIT`）に達しているとき最古の本物の記録を押し出して
+                    // しまうため、`close_tabs_unrecorded` で最初から記録しない（#1417 のタブ移動と
+                    // 同じ理由）。
+                    if change_mode && want_dual && pane_index == 1 {
+                        close_tabs_unrecorded(
+                            state,
+                            window,
+                            pane_index,
+                            &(0..old).collect::<Vec<_>>(),
+                        );
+                    } else {
+                        close_tabs(state, window, pane_index, &(0..old).collect::<Vec<_>>());
                     }
                 }
             }

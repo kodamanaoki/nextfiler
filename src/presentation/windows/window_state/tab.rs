@@ -176,6 +176,8 @@ pub struct TabAttributes {
     /// dir watcher の自動クローズ）を拒否し、タブバーは × の位置に錠の絵を描く。利用者が
     /// その場で起こした移動は新規タブへ逃がす（`NavigationController::navigate_to_path` /
     /// `dispatch_prepared`）。書き込み口は `tab_ops::set_tab_locked`（起動時の復元を除く）。
+    /// `tab_ops::transfer_tab`（#1417。ペイン間の移動）も書き込む——移動は属性の器ごと
+    /// 運ぶが、複製は運ばない。
     pub locked: bool,
 }
 
@@ -325,6 +327,15 @@ pub enum SeedOrigin {
     Divert {
         /// 逃がした元＝ロック中タブの index。挿入位置の基準にする。
         source_index: usize,
+    },
+    /// ペイン間のタブ移動／複製（#1417）。`index` が `Some` なら**設定を通さずそこへそのまま
+    /// 挿す**（ドロップ先スロット指定）。`None` なら複製・逃がしと同じ「相手ペインのアクティブ
+    /// タブの隣」（`new_tab_position`, #1994）に従う——挿し先の基準は常に相手ペインのアクティブ
+    /// タブで、`Duplicate`/`Divert` と違い**元タブ自身は基準にしない**（ペインをまたぐので
+    /// 「隣」の意味が元ペインではなく相手ペイン側になる）。
+    Transfer {
+        /// ドロップ先の表示 index。`None` は設定に従う。
+        index: Option<usize>,
     },
 }
 

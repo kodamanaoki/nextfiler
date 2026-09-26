@@ -729,6 +729,15 @@ impl NavigationController {
                 SeedOrigin::Divert { source_index } => {
                     pane.add_tab_positioned(path, position, source_index)
                 }
+                // ペイン間のタブ移動／複製（#1417）。ドロップ先スロット指定（`Some`）は設定を
+                // 通さずそこへそのまま挿す（`Reopen` と同じ形）。`None` は相手ペインの
+                // アクティブタブを基準に設定へ従う——複製・逃がしと違い基準は「押したタブ」では
+                // なく「相手ペインのいま表示中のタブ」（ペインをまたぐので元タブは基準になれない）。
+                SeedOrigin::Transfer { index: Some(index) } => pane.add_tab_at(path, index),
+                SeedOrigin::Transfer { index: None } => {
+                    let anchor = pane.active_tab_index();
+                    pane.add_tab_positioned(path, position, anchor)
+                }
             },
             None => {
                 let anchor = pane.active_tab_index();

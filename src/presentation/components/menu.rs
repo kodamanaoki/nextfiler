@@ -442,6 +442,18 @@ define_menu_ids! {
     /// [`IDM_TAB_NEW`] との違いは**設定「新規タブで開く場所」（#1261）を見ない**こと。
     /// あちらはホーム設定なら `home://` を開くため、複製にならない。
     IDM_TAB_DUPLICATE;
+    /// アクティブタブをもう一方のペインへ移動する（#1417）。コマンド自体は単一ペインで
+    /// 淡色（`is_dual_pane`）。元ペインが 1 枚だけのときはここでは絞らず、実行側が
+    /// `toast-tab-move-last` で説明する。右クリックメニュー（`TAB_MENU_ITEMS`）側の淡色化は
+    /// 両方の条件を持つ [`tab_ops::transfer_availability`] を使う。
+    ///
+    /// [`tab_ops::transfer_availability`]:
+    ///     crate::presentation::keyboard::tab_ops::transfer_availability
+    IDM_TAB_MOVE_TO_OTHER_PANE;
+    /// アクティブタブをもう一方のペインへ複製する（#1417）。コマンド自体は単一ペインで
+    /// 淡色（`is_dual_pane`）。右クリックメニュー側の淡色化は
+    /// [`tab_ops::transfer_availability`] を使う（複製に元ペインの枚数条件は無い）。
+    IDM_TAB_COPY_TO_OTHER_PANE;
     /// アクティブタブ以外をすべて閉じる（#1428）。
     IDM_TAB_CLOSE_OTHERS;
     /// アクティブタブより左のタブをすべて閉じる（#1428）。
@@ -1820,14 +1832,14 @@ mod tests {
                         (key, label_of(key))
                     })
                     .collect();
-            assert_eq!(tab_menu.len(), 10, "タブの右クリックメニューの項目数");
+            assert_eq!(tab_menu.len(), 12, "タブの右クリックメニューの項目数");
             measured +=
                 collect_duplicates(locale, "タブ（コンテキスト）", &tab_menu, &mut violations);
         }
         // 空回り防止。ロケールごとにメニューバー 8 + 項目 74 + サブメニュー 8 + ツリー余白 3
-        // + タブ 10 を測る。
+        // + タブ 12（#1417 で 2 増）を測る。
         assert!(
-            measured >= 189,
+            measured >= 191,
             "アクセスキーを {measured} 件しか測れていない（レイアウトかカタログの読み出しが壊れている）"
         );
         assert!(

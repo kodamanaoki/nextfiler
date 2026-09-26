@@ -1,5 +1,5 @@
 use super::scroll::{self, ScrollDir};
-use super::state::{TabDrag, TabHoverTarget, TabState};
+use super::state::{CrossDrag, TabDrag, TabDropTarget, TabHoverTarget, TabState};
 use super::{DRAG_SCROLL_TIMER_ID, drag, new_tab_button};
 use crate::presentation::constants::layout::TAB_DRAG_SCROLL_INTERVAL_MS;
 use crate::presentation::windows::main_window::app_message::{AppMessage, send_app_message};
@@ -85,6 +85,7 @@ fn update_drag(state: &mut TabState, window: HWND, pt: POINT, wparam: WPARAM) ->
     // ボタンが離れているのに移動が来た ＝ ドロップの通知を取りこぼしている。掴んだ状態を
     // 持ち越すと、浮いたままのタブが残り、次の押下でそこから続きを掴んだように見える。
     if wparam.0 as u32 & MK_LBUTTON.0 == 0 {
+        abandon_cross_drag(state);
         if state.drag.take().is_some() {
             unsafe {
                 let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(window), None, false);
@@ -115,9 +116,12 @@ fn update_drag(state: &mut TabState, window: HWND, pt: POINT, wparam: WPARAM) ->
                 origin_x: origin.x + state.scroll_x,
                 dx: pt.x - origin.x,
                 pointer_x: pt.x,
+                cross: None,
             });
         }
     }
+    // 反対ペインの帯の上に居るか（#1417）。居る間は端送りを止める（下の同期が見る）。
+    track_cross_drag(state, window, pt);
     // 窓の外まで運んでいる間は帯を送り続ける（#1257）。
     sync_drag_scroll_timer(state, window);
     unsafe {
@@ -131,9 +135,12 @@ fn update_drag(state: &mut TabState, window: HWND, pt: POINT, wparam: WPARAM) ->
 /// **ドラッグの状態やポインタ位置が変わる経路すべてで呼ぶ。** 張りっぱなしにすると、掴んでいない
 /// のに帯が動き続ける。
 pub(crate) fn sync_drag_scroll_timer(state: &mut TabState, window: HWND) {
+    // 反対ペインの帯の上に居る間（#1417）は送らない——そこは「もっと先へ落としたい」ではなく
+    // 帯の外へ運び出している最中で、送ると自分の帯が勝手に流れ続ける。
     let want = state.drag.as_ref().is_some_and(|d| {
-        scroll::drag_scroll_dir(&state.geometry, d.pointer_x)
-            .is_some_and(|dir| scroll::can_scroll(&state.geometry, state.scroll_x, dir))
+        d.cross.is_none()
+            && scroll::drag_scroll_dir(&state.geometry, d.pointer_x)
+                .is_some_and(|dir| scroll::can_scroll(&state.geometry, state.scroll_x, dir))
     });
     if want == state.drag_scroll_timer {
         return;
@@ -164,6 +171,7 @@ pub(crate) fn on_drag_scroll_tick(state: &mut TabState, window: HWND) {
     let Some(dir) = state
         .drag
         .as_ref()
+        .filter(|d| d.cross.is_none())
         .and_then(|d| scroll::drag_scroll_dir(&state.geometry, d.pointer_x))
     else {
         sync_drag_scroll_timer(state, window);
@@ -408,6 +416,8 @@ fn exceeds_drag_threshold(origin: POINT, pt: POINT) -> bool {
 /// 自分から解放したときもこのハンドラーは同期で呼ばれるが、[`handle_lbutton_up`] が
 /// `ReleaseCapture` の**前に**必要な値をすべて回収するので、そのときここは素通りになる。
 pub(crate) fn handle_capture_changed(state: &mut TabState, window: HWND) -> LRESULT {
+    // 反対ペインへ運んでいる途中なら相手の目印も畳ませる（#1417）。
+    abandon_cross_drag(state);
     let had_drag = state.drag.take().is_some();
     state.pressed_tab_index = None;
     state.press_origin = None;
@@ -514,6 +524,13 @@ pub(crate) unsafe fn handle_lbutton_up(
         }
 
         if let Some(drag) = dragged {
+            // 反対ペインの帯の上で離したらペイン間移動／複製（#1417）。落とし先は離した点で
+            // 引き直す——最後の `WM_MOUSEMOVE` から動いていることがある。
+            if let Some(message) = finish_cross_drag(window, &drag, pt) {
+                let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(window), None, false);
+                send_to_parent(window, message);
+                return LRESULT(0);
+            }
             if let Some(message) = finish_drag(state, window, drag) {
                 // 借用を手放してから送る（親はこの通知の中でこのバーの並びを書き換える）。
                 send_to_parent(window, message);
@@ -546,6 +563,123 @@ pub(crate) unsafe fn handle_lbutton_up(
             }
         }
         LRESULT(0)
+    }
+}
+
+/// 反対ペインの帯の上で離したなら、親へ送るペイン間移動／複製の通知を返す（#1417）。
+///
+/// 目印は**ここで必ず畳ませる**（運んでいた相手と、離した点で引き直した相手の両方）。
+/// 引き直しの問い合わせ自体が相手に目印を立てるので、通知の前に倒しておかないと
+/// タブが増えた帯に縦線が残る。
+fn finish_cross_drag(window: HWND, drag: &TabDrag, pt: POINT) -> Option<AppMessage> {
+    if window.0.is_null() {
+        return None;
+    }
+    let mut screen_pt = pt;
+    unsafe {
+        let _ = windows::Win32::Graphics::Gdi::ClientToScreen(window, &mut screen_pt);
+    }
+    let bar = super::other_tab_bar_at(window, screen_pt);
+    let target = bar.and_then(|bar| super::query_cross_drop(bar, screen_pt));
+    if let Some(cross) = drag.cross {
+        super::send_cross_leave(cross.bar);
+    }
+    if let Some(bar) = bar {
+        super::send_cross_leave(bar);
+    }
+    let (bar, target) = (bar?, target?);
+    Some(AppMessage::TabDroppedOnPane {
+        from_pane: pane_index_of(window),
+        tab_index: drag.index,
+        to_pane: pane_index_of(bar),
+        target,
+    })
+}
+
+/// ドラッグ中のポインタが反対ペインの帯の上にあるかを追い、相手へ目印を出させる（#1417）。
+///
+/// 帯が変わった・外れたときは、前の相手へ `NFTB_TAB_DRAG_LEAVE` を送る。HWND を持たない
+/// ダミー（単体テスト）では何もしない。
+fn track_cross_drag(state: &mut TabState, window: HWND, pt: POINT) {
+    if window.0.is_null() {
+        return;
+    }
+    let Some(drag) = state.drag.as_mut() else {
+        return;
+    };
+    let mut screen_pt = pt;
+    unsafe {
+        let _ = windows::Win32::Graphics::Gdi::ClientToScreen(window, &mut screen_pt);
+    }
+    let next = super::other_tab_bar_at(window, screen_pt).and_then(|bar| {
+        super::query_cross_drop(bar, screen_pt).map(|target| CrossDrag { bar, target })
+    });
+    if let Some(prev) = drag.cross
+        && next.is_none_or(|n| n.bar != prev.bar)
+    {
+        super::send_cross_leave(prev.bar);
+    }
+    drag.cross = next;
+}
+
+/// 反対ペインへ運んでいる途中のドラッグをやめる（#1417）。相手の目印を畳ませ、
+/// [`TabDrag::cross`] を倒す。ドラッグそのものは呼び出し側が捨てる。
+///
+/// **ドラッグが終わる全経路（離した・キャプチャを奪われた・ボタンが離れていた・
+/// タブの増減）から呼ぶ。** 1 つでも漏れると、相手の帯に挿入位置の縦線が居座る。
+pub(crate) fn abandon_cross_drag(state: &mut TabState) {
+    if let Some(cross) = state.drag.as_mut().and_then(|d| d.cross.take()) {
+        super::send_cross_leave(cross.bar);
+    }
+}
+
+/// 反対ペインから掴まれたタブが `pt`（この帯のクライアント座標）の上にあるときの落とし先
+/// （#1417）。+ ボタンの上なら複製、それ以外の帯の上なら移動先のスロット。
+///
+/// **シェブロン（横スクロールの左右ボタン、#1257）の上は `None`。** シェブロンはタブが
+/// 収まらない帯の `viewport_left..viewport_right` の外に立つので、ここで弾かないと
+/// 見えていないタブの手前・奥へ挿す位置が計算されてしまう。
+pub(crate) fn cross_drop_target(state: &TabState, pt: POINT) -> Option<TabDropTarget> {
+    if pt.x < 0 || pt.x >= state.client_width {
+        return None;
+    }
+    if hits_new_tab_button(state, pt) {
+        return Some(TabDropTarget::NewTab);
+    }
+    if pt.x < state.geometry.viewport_left || pt.x >= state.geometry.viewport_right {
+        return None;
+    }
+    Some(TabDropTarget::Slot(drag::cross_drop_slot(
+        &state.layouts,
+        pt.x,
+    )))
+}
+
+/// `NFTB_TAB_DRAG_OVER`（#1417）。落とし先を求め、変わったときだけ目印を描き直す。
+pub(crate) fn on_cross_drag_over(
+    state: &mut TabState,
+    window: HWND,
+    pt: POINT,
+) -> Option<TabDropTarget> {
+    let target = cross_drop_target(state, pt);
+    set_cross_drop_hint(state, window, target);
+    target
+}
+
+/// `NFTB_TAB_DRAG_LEAVE`（#1417）。目印を畳む。
+pub(crate) fn on_cross_drag_leave(state: &mut TabState, window: HWND) {
+    set_cross_drop_hint(state, window, None);
+}
+
+fn set_cross_drop_hint(state: &mut TabState, window: HWND, hint: Option<TabDropTarget>) {
+    if state.cross_drop_hint == hint {
+        return;
+    }
+    state.cross_drop_hint = hint;
+    if !window.0.is_null() {
+        unsafe {
+            let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(window), None, false);
+        }
     }
 }
 

@@ -514,6 +514,9 @@ pub unsafe fn handle(
                         TabMenuAction::ToggleLock => {
                             tab_ops::toggle_tab_lock(state, pane_index, tab_index);
                         }
+                        TabMenuAction::Transfer(mode) => unsafe {
+                            tab_ops::transfer_tab(state, hwnd, pane_index, tab_index, mode, None);
+                        },
                     }
                 }
             }
@@ -567,6 +570,33 @@ pub unsafe fn handle(
                             from_index,
                             to_index,
                         );
+                    }
+                }
+            }
+
+            AppMessage::TabDroppedOnPane {
+                from_pane,
+                tab_index,
+                to_pane,
+                target,
+            } => {
+                if !state_ptr.is_null() {
+                    use crate::presentation::keyboard::tab_ops;
+                    // 対応づけ（行き先の検証・落とし先→`TransferMode`/挿入位置）は純関数
+                    // `drop_transfer` に切り出してある（掲載側と答えを揃えるため）。
+                    if let Some((mode, insert_at)) =
+                        tab_ops::drop_transfer(from_pane, to_pane, target)
+                    {
+                        unsafe {
+                            tab_ops::transfer_tab(
+                                &mut *state_ptr,
+                                hwnd,
+                                from_pane,
+                                tab_index,
+                                mode,
+                                insert_at,
+                            );
+                        }
                     }
                 }
             }

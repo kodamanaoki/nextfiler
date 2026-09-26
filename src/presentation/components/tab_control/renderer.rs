@@ -1,5 +1,5 @@
 use super::scroll::{self, ScrollDir};
-use super::state::{TabHoverTarget, TabItem, TabLayout, TabState};
+use super::state::{TabDropTarget, TabHoverTarget, TabItem, TabLayout, TabState};
 use super::{drag, new_tab_button, spinner};
 use crate::presentation::constants::layout::{
     TAB_CORNER_RADIUS, TAB_NEW_BUTTON_GLYPH_SIZE, TAB_SCROLL_GLYPH_SIZE,
@@ -103,6 +103,7 @@ unsafe fn paint_into(hdc: HDC, state: &TabState, client: RECT) {
             client.bottom,
         );
         paint_tabs(hdc, state);
+        paint_cross_drop_slot(hdc, state, client);
         let _ = RestoreDC(hdc, saved);
 
         // 帯の付属物（シェブロン #1257 / + ボタン #679）はクリップの外側。
@@ -128,9 +129,53 @@ unsafe fn paint_into(hdc: HDC, state: &TabState, client: RECT) {
                 state.client_width,
                 state.dpi,
             ),
-            state.hover.alpha(TabHoverTarget::NewTab),
+            // 反対ペインのタブを + へ運んでいる間（#1417 の複製）は hover と同じ見た目で示す。
+            if state.cross_drop_hint == Some(TabDropTarget::NewTab) {
+                1.0
+            } else {
+                state.hover.alpha(TabHoverTarget::NewTab)
+            },
             &ctx,
         );
+    }
+}
+
+/// 反対ペインから運ばれてきたタブの挿入位置に縦線を引く（#1417）。
+///
+/// 並べ替え（#901）でインジケーターを引かないのは掴んだタブが線の上に重なるからで、
+/// ペイン間では掴んだタブはこの帯に居ないので線がそのまま見える。
+unsafe fn paint_cross_drop_slot(hdc: HDC, state: &TabState, client: RECT) {
+    let Some(TabDropTarget::Slot(slot)) = state.cross_drop_hint else {
+        return;
+    };
+    let Some(x) = cross_drop_line_x(state, slot) else {
+        return;
+    };
+    let width = super::layout::scale(2, state.dpi).max(1);
+    let rect = RECT {
+        left: x - width / 2,
+        top: client.top,
+        right: x - width / 2 + width,
+        bottom: client.bottom,
+    };
+    unsafe {
+        let brush = CreateSolidBrush(state.colors.tab_selected_text_color);
+        let _ = FillRect(hdc, &rect, brush);
+        let _ = DeleteObject(brush.into());
+    }
+}
+
+/// スロット `slot` の縦線の x（クライアント座標）。末尾なら最後のタブの右端、タブが無ければ
+/// 見えている範囲の左端。
+pub(crate) fn cross_drop_line_x(state: &TabState, slot: usize) -> Option<i32> {
+    match state.layouts.get(slot) {
+        Some(layout) => Some(layout.tab_rect.left),
+        None => Some(
+            state
+                .layouts
+                .last()
+                .map_or(state.geometry.viewport_left, |l| l.tab_rect.right),
+        ),
     }
 }
 
@@ -143,7 +188,9 @@ unsafe fn paint_tabs(hdc: HDC, state: &TabState) {
 
         // ドラッグ並べ替え中（#901）は、掴んでいないタブを「落とした後の並び」で詰め直し、
         // 掴んだタブだけをポインタに追従させて最後に（他タブの上へ）描く。
-        let dragging = state.drag.as_ref().map(|d| {
+        // 反対ペインの帯の上へ運んでいる間（#1417）は並べ替えではないので、掴んだタブは元の
+        // 位置へ戻して描く（自分の帯に落とし先があるように見せない）。
+        let dragging = state.drag.as_ref().filter(|d| d.cross.is_none()).map(|d| {
             let target = drag::drop_index(&state.layouts, d.index, d.dx, &state.geometry);
             (
                 d.index,

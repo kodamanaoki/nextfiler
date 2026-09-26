@@ -389,7 +389,8 @@ fn new_tab_path(config: &AppConfig, current_path: VirtualPath) -> VirtualPath {
 ///
 /// **`Tab::attrs` の `locked` を書き換えるのはここだけにする**（起動時の復元
 /// ——`startup_tabs` が読んだ属性を `initialization.rs` の `make_pane` がタブへ載せる——と、
-/// タブセット（#1396）が属性ごとタブを作る [`append_tab_with_attrs`]、およびテストを除く）。タブバーの錠表示は同じ呼び出しの中で
+/// タブセット（#1396）が属性ごとタブを作る [`append_tab_with_attrs`]、ペイン間移動（#1417）の
+/// [`transfer_tab`]、およびテストを除く）。タブバーの錠表示は同じ呼び出しの中で
 /// [`Pane::sync_tab_locks`] へ反映し、器とバーが食い違う瞬間を作らない。
 ///
 /// メニュー・コマンド・右クリックメニューの「タブをロック」は全てここへ合流する。
@@ -569,6 +570,37 @@ pub unsafe fn close_tabs(
     pane_index: usize,
     indices: &[usize],
 ) -> bool {
+    unsafe { close_tabs_inner(state, window, pane_index, indices, true) }
+}
+
+/// [`close_tabs`] と同じ手順だが、閉じたタブ履歴（#1343）へ**残さない**。
+///
+/// 「閉じた」のではなく居場所を変えただけの削除向け——移動（`transfer_tab`、#1417）・
+/// タブセットの自動タブ置き換え（`TabSetController`、#1396）に使う。一度 `close_tabs` で
+/// 積んでから `pop_closed_tab` で取り除くやり方は、履歴が上限に達していると最古の本物の
+/// 記録を押し出してしまうため使わない（[`PaneManager::remove_tab_unrecorded`] と同じ理由）。
+///
+/// [`PaneManager::remove_tab_unrecorded`]:
+///     crate::presentation::windows::window_state::PaneManager::remove_tab_unrecorded
+///
+/// # Safety
+/// Win32 window operations for tab management.
+pub(crate) unsafe fn close_tabs_unrecorded(
+    state: &mut WindowState,
+    window: HWND,
+    pane_index: usize,
+    indices: &[usize],
+) -> bool {
+    unsafe { close_tabs_inner(state, window, pane_index, indices, false) }
+}
+
+unsafe fn close_tabs_inner(
+    state: &mut WindowState,
+    window: HWND,
+    pane_index: usize,
+    indices: &[usize],
+    record: bool,
+) -> bool {
     let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
         return false;
     };
@@ -625,9 +657,17 @@ pub unsafe fn close_tabs(
     // **降順で消す。** 昇順だと 1 枚消すたびに後続の index がずれる。ListView の破棄は
     // `Tab` の drop に任せる（`ItemListView` の `Drop` が `DestroyWindow` する）——帯の
     // クリック経路（`PaneLifecycleController::close_tab`）と同じ形。記録（#1343）は
-    // `PaneManager::remove_tab` が行う。
+    // `record` が真のときだけ `PaneManager::remove_tab` が行う（偽なら
+    // `PaneManager::remove_tab_unrecorded` で記録に残さず取り除く）。
     for &index in targets.iter().rev() {
-        state.ui.pane_manager.remove_tab(pane_index, index);
+        if record {
+            state.ui.pane_manager.remove_tab(pane_index, index);
+        } else {
+            state
+                .ui
+                .pane_manager
+                .remove_tab_unrecorded(pane_index, index);
+        }
     }
     {
         let pane = &mut state.ui.pane_manager.panes[pane_index];
@@ -882,6 +922,246 @@ pub unsafe fn duplicate_tab(
             None,
             Some(seed),
         );
+    }
+}
+
+/// ペイン間のタブ移動／複製（#1417）の種別。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransferMode {
+    /// 移動。元タブは閉じる（ロックも運ぶ）。
+    Move,
+    /// 複製。元タブはそのまま残り、属性は運ばない（既存の [`duplicate_tab`] と同じ規約）。
+    Copy,
+}
+
+/// ペイン間のタブ移動／複製が実行できるか（#1417）。**右クリックメニューの掲載（淡色化）と
+/// 実行可否の唯一の源。** Win32 も `WindowState` も要らない純関数にしてあるのは、右クリック
+/// メニュー側の掲載と実行で答えが食い違わないことを保証するため——別々に書くと「淡色でない
+/// のに押しても何も起きない」が静かに生まれる（[`close_range_targets`] と同じ設計）。
+///
+/// **コマンドパレット／メニューバーの `move-tab-to-other-pane` / `copy-tab-to-other-pane`
+/// の `enabled` はここを使わない**（`command_registry.rs` の `is_dual_pane`）。単一ペインの
+/// 判定だけを見て、元ペインの枚数条件はコマンド側では絞らない——`CommandContext` に元ペイン
+/// の枚数が無いため（`Default` の `0` が候補を消す罠）。その条件は実行側の
+/// `toast-tab-move-last` で説明する。
+///
+/// - 単一ペイン（`pane_count < 2`）ならどちらも不可。
+/// - 移動は元ペインに 2 枚以上（1 枚だけの移動は「ペインが空になる」ため拒否）。
+/// - 複製は元ペインに 1 枚あれば足りる。
+///
+/// **「最後の 1 枚の移動」を拒否する判定はここにある一方、利用者へのトースト
+/// （`toast-tab-move-last`）は [`transfer_tab`] 側が出す**——ここは純粋な bool を返すだけで、
+/// 「単一ペインだから不可」と「最後の 1 枚だから不可」を区別しない。呼び出し側（`transfer_tab`）
+/// はその 2 つを別の入力（`pane_count` と `source_tab_count`）から見分けてトーストの要否を選ぶ。
+pub fn transfer_availability(
+    pane_count: usize,
+    source_tab_count: usize,
+    mode: TransferMode,
+) -> bool {
+    if pane_count < 2 {
+        return false;
+    }
+    match mode {
+        TransferMode::Move => source_tab_count >= 2,
+        TransferMode::Copy => source_tab_count >= 1,
+    }
+}
+
+/// ドラッグ＆ドロップ（#1417）の落とし先から [`transfer_tab`] への引数を組む純関数。
+///
+/// 掲載側（帯のドラッグ表示）と実行側で答えが食い違わないよう、`AppMessage::TabDroppedOnPane`
+/// のハンドラーはこの関数だけを見て決める。
+///
+/// - `to_pane` が `transfer_tab` の決め打つ「もう一方のペイン」と食い違う（同じペイン・
+///   2 ペイン前提から外れた番号）なら `None`——帯が答えたペインは信用の外に置く。
+/// - [`TabDropTarget::Slot`] は移動でその index へ挿す。
+/// - [`TabDropTarget::NewTab`]（+ ボタン）は複製で、挿す位置は新規タブと同じ既定に従う
+///   （`insert_at` は `None`）。
+pub fn drop_transfer(
+    from_pane: usize,
+    to_pane: usize,
+    target: crate::presentation::components::tab_control::TabDropTarget,
+) -> Option<(TransferMode, Option<usize>)> {
+    use crate::presentation::components::tab_control::TabDropTarget;
+
+    if to_pane == from_pane || to_pane >= 2 || from_pane >= 2 {
+        return None;
+    }
+    Some(match target {
+        TabDropTarget::Slot(slot) => (TransferMode::Move, Some(slot)),
+        TabDropTarget::NewTab => (TransferMode::Copy, None),
+    })
+}
+
+/// アクティブペインのアクティブタブを、もう一方のペインへ移動／複製する（#1417）。
+///
+/// 入口（コマンド／右クリックメニュー／ドラッグ）はすべて [`transfer_tab`] へ合流する。
+///
+/// # Safety
+/// Win32 window operations for tab management.
+pub unsafe fn transfer_active_tab(state: &mut WindowState, window: HWND, mode: TransferMode) {
+    let from_pane = state.ui.pane_manager.active_pane_index();
+    let Some(pane) = state.ui.pane_manager.panes.get(from_pane) else {
+        return;
+    };
+    let tab_index = pane.active_tab_index();
+    unsafe { transfer_tab(state, window, from_pane, tab_index, mode, None) };
+}
+
+/// `from_pane` の `tab_index` のタブを、もう一方のペイン（2 ペイン前提の `1 - from_pane`）へ
+/// 移動／複製する（#1417）。
+///
+/// コマンド 2・右クリックメニュー 2・ドラッグ 1 の**全入口の合流点**。手順は次の順で、
+/// 順序そのものが規約:
+///
+/// 1. **先に相手ペインへ新タブを作ってから、元タブを閉じる。** 逆にすると、相手ペイン側の
+///    生成が何らかの理由で失敗したとき（新タブ数が増えていない）、既に閉じた元タブを失う。
+///    このタブ数の増減チェックは `duplicate_tab` には無い比較で、移動は「必ずどこかに 1 枚残る」
+///    という保証がある分だけ慎重にする。
+/// 2. **移動のときだけ、閉じたタブの記録（#1343）から取り除く。** `close_tabs` は「閉じた」と
+///    しか知らないので必ず記録へ積むが、移動は閉じたのではなく居場所を変えただけなので、
+///    「閉じたタブを開き直す」メニューに移動した分が並ぶのはおかしい（#1396 のタブセット置き換えが
+///    `pop_closed_tab` で同じことをしている前例）。
+/// 3. **ロックはタブ属性の器 `TabAttributes` ごと運ぶ。** 複製は運ばない（`duplicate_tab` と同じ
+///    規約——ロックは「このタブを閉じ間違えない」印であって、複製された別タブへ同じ意味を
+///    持たせる理由が無い）。
+///
+/// 単一ペイン（`panes.len() < 2`）では何もしない（トーストなし）。元ペインに 1 枚しかない
+/// タブの移動は拒否し、`toast-tab-move-last` を警告で出す（複製はこの制約を受けない）。
+/// 判定は [`transfer_availability`] を参照。
+///
+/// # Safety
+/// Win32 window operations for tab management.
+pub unsafe fn transfer_tab(
+    state: &mut WindowState,
+    window: HWND,
+    from_pane: usize,
+    tab_index: usize,
+    mode: TransferMode,
+    insert_at: Option<usize>,
+) {
+    use crate::presentation::components::toast_notification::ToastOptions;
+
+    let pane_count = state.ui.pane_manager.panes.len();
+    let Some(source_pane) = state.ui.pane_manager.panes.get(from_pane) else {
+        return;
+    };
+    if tab_index >= source_pane.tabs.len() {
+        return;
+    }
+    let source_tab_count = source_pane.tabs.len();
+
+    if pane_count < 2 {
+        // 単一ペインでは移動も複製も何もしない。押し間違いを説明する材料が無いので
+        // トーストも出さない（呼び出し元は淡色化で防ぐのが本筋）。
+        return;
+    }
+    if !transfer_availability(pane_count, source_tab_count, mode) {
+        // ここへ来るのは「移動」かつ「元ペインが 1 枚だけ」の場合だけ（単一ペインは上で
+        // 弾いてあり、複製は常に許可されるため）。
+        if let Some(toast) = &mut state.ui.toast_manager {
+            toast.show(ToastOptions::warning(crate::fl!("toast-tab-move-last")));
+        }
+        return;
+    }
+
+    // 2 ペイン前提を明示する。`pane_count >= 2` は上で確かめてあるが、`from_pane` 自体が
+    // 2 以上（3 ペイン以降が増えたときの取り違え等）なら `1 - from_pane` が来ないインデックス
+    // を指すので、ここで弾く。
+    if from_pane >= 2 {
+        return;
+    }
+    let to_pane = 1 - from_pane;
+    if to_pane >= state.ui.pane_manager.panes.len() {
+        return;
+    }
+
+    // 場所・履歴・表示状態は複製と同じ 1 つのタブから採る（#1993 の規約と同じ）。
+    let Some(tab) = state
+        .ui
+        .pane_manager
+        .panes
+        .get(from_pane)
+        .and_then(|pane| pane.tabs.get(tab_index))
+    else {
+        return;
+    };
+    let path = tab.navigator.get_current_path().clone();
+    let (history, history_index) = tab.navigator.get_history();
+    let history = history.to_vec();
+    let selection = NavigationController::capture_tab_selection(state, from_pane, tab_index);
+    let attrs = tab.attrs;
+    let seed = TabSeed {
+        origin: SeedOrigin::Transfer { index: insert_at },
+        history,
+        history_index,
+        selection,
+    };
+
+    // 生成された新タブの特定は `active_tab_index()` に頼らない——`open_path_in_new_tab` が
+    // 新タブをアクティブにするのはあくまで実装の現状で、その前提が崩れても壊れないように、
+    // 生成前の相手ペインの `view_id` 集合に無いタブを探す形にする。
+    let before_view_ids: Vec<ViewId> = state
+        .ui
+        .pane_manager
+        .panes
+        .get(to_pane)
+        .map(|pane| pane.tabs.iter().map(|tab| tab.view_id).collect())
+        .unwrap_or_default();
+
+    unsafe {
+        NavigationController::open_path_in_new_tab(state, window, to_pane, path, None, Some(seed));
+    }
+
+    let Some(to_pane_ref) = state.ui.pane_manager.panes.get(to_pane) else {
+        return;
+    };
+    let Some(new_tab_index) = to_pane_ref
+        .tabs
+        .iter()
+        .position(|tab| !before_view_ids.contains(&tab.view_id))
+    else {
+        // ペインが無い等で相手ペインへ挿さらなかった（`open_path_in_new_tab` はペインが
+        // あれば必ずタブを挿すので、ここへ来るのはその防衛）。元タブはまだ閉じていないので
+        // 何もせず抜ける——失う先が無い。
+        return;
+    };
+
+    if mode == TransferMode::Move {
+        // 新タブへロックを載せる。既定値でなければ帯へ反映する
+        // （`append_tab_with_attrs` と同じ規約）。
+        if attrs != TabAttributes::default()
+            && let Some(to_pane_mut) = state.ui.pane_manager.panes.get_mut(to_pane)
+        {
+            if let Some(new_tab) = to_pane_mut.tabs.get_mut(new_tab_index) {
+                new_tab.attrs = attrs;
+            }
+            to_pane_mut.sync_tab_locks();
+        }
+
+        // 元タブのロックを外してから閉じる（`close_tabs` はロック中のタブを対象から除くため、
+        // ロックを運んだ移動では外さないと元タブが閉じ残る）。
+        if let Some(source_pane_mut) = state.ui.pane_manager.panes.get_mut(from_pane)
+            && let Some(source_tab) = source_pane_mut.tabs.get_mut(tab_index)
+        {
+            source_tab.attrs.locked = false;
+        }
+        // 「閉じた」のではなく居場所を変えただけなので、閉じたタブ履歴（#1343）には残さない
+        // （#1396 のタブセット置き換えと同じ扱い、`close_tabs_unrecorded` の doc 参照）。
+        if !unsafe { close_tabs_unrecorded(state, window, from_pane, &[tab_index]) }
+            && let Some(source_pane_mut) = state.ui.pane_manager.panes.get_mut(from_pane)
+            && let Some(source_tab) = source_pane_mut.tabs.get_mut(tab_index)
+        {
+            // 閉じられなかった元タブはロックを戻す（外したまま残すと、利用者が付けた
+            // ロックが移動の失敗で黙って消える）。
+            //
+            // ここは事前条件（元 2 枚以上・直前でロックを外した）から到達しない防衛
+            // ——`close_tabs_unrecorded` の失敗は「対象が空」（ロック中、または最後の
+            // 1 枚）でしか起きず、直前に外したロックとこの `transfer_availability` の
+            // チェックでどちらも排除済みのため。もし到達したら、元タブがロック無しで
+            // 残ったまま相手ペインにロック付きの写しができる（重複した状態）。
+            source_tab.attrs.locked = attrs.locked;
+        }
     }
 }
 
@@ -3296,6 +3576,356 @@ mod tests {
         assert_eq!(
             state.ui.pane_manager.panes[0].active_tab_index(),
             active_tab_before
+        );
+    }
+
+    // ===== ペイン間のタブ移動／複製（#1417）=====
+
+    /// `state_with_tabs` の 1 ペイン状態へもう 1 つペインを足す。相手ペインは `push_second_pane`
+    /// の既定どおり `C:\` の 1 枚だけ（「元ペインに 1 枚しかない」テストの前提と揃える）。
+    fn state_with_tabs_and_second_pane(
+        active: usize,
+    ) -> (WindowState, std::sync::Arc<std::sync::Mutex<usize>>) {
+        use crate::presentation::windows::window_state::pane_test_support::push_second_pane;
+
+        let (mut state, selected) = state_with_tabs(active);
+        push_second_pane(&mut state);
+        (state, selected)
+    }
+
+    /// 閉じたタブ履歴（#1343）が上限まで埋まっているときにタブを移動しても、既存の記録は
+    /// 1 件も押し出されない。移動は「閉じた」のではなく居場所を変えただけなので、履歴へ
+    /// 積んでから取り除く実装（push→pop）だと、履歴が上限に達している間は積んだ拍子に
+    /// 最古の本物の記録が `remove(0)` で落ちてしまう——`close_tabs_unrecorded` で最初から
+    /// 記録しない実装ならそれが起きない。
+    #[test]
+    fn moving_a_tab_keeps_existing_closed_tab_records_even_when_full() {
+        use crate::presentation::windows::window_state::closed_tabs::CLOSED_TAB_HISTORY_LIMIT;
+
+        let (mut state, _) = state_with_tabs_and_second_pane(1);
+
+        // pane 0 の履歴を上限まで埋める：タブを足してすぐ閉じる、を繰り返す。
+        for i in 0..CLOSED_TAB_HISTORY_LIMIT {
+            let index = state.ui.pane_manager.panes[0].add_tab(vpath(&format!("D:\\filler{i}")));
+            assert!(state.ui.pane_manager.remove_tab(0, index));
+        }
+        assert_eq!(
+            state.ui.pane_manager.closed_tabs().len(),
+            CLOSED_TAB_HISTORY_LIMIT,
+            "前提: 履歴が上限まで埋まっている"
+        );
+        let before: Vec<_> = state
+            .ui
+            .pane_manager
+            .closed_tabs()
+            .iter_recent_first()
+            .map(|(_, closed)| closed.path.clone())
+            .collect();
+
+        unsafe { transfer_tab(&mut state, null_hwnd(), 0, 1, TransferMode::Move, None) };
+
+        assert_eq!(
+            state.ui.pane_manager.closed_tabs().len(),
+            CLOSED_TAB_HISTORY_LIMIT,
+            "移動は「閉じた」扱いにならないので件数は変わらない"
+        );
+        let after: Vec<_> = state
+            .ui
+            .pane_manager
+            .closed_tabs()
+            .iter_recent_first()
+            .map(|(_, closed)| closed.path.clone())
+            .collect();
+        assert_eq!(
+            before, after,
+            "最古・最新を含め、既存の記録が 1 件も入れ替わっていないべき"
+        );
+    }
+
+    /// 移動は相手ペインの新タブへ、複製元と同じ履歴・カーソル・マーク・スクロール位置を運ぶ
+    /// （#1993 の複製と同じ運び方）。
+    #[test]
+    fn moving_a_tab_carries_history_and_cursor_to_the_other_pane() {
+        use crate::presentation::windows::window_state::pane_test_support::mk_item;
+
+        let (mut state, _) = state_with_tabs_and_second_pane(1);
+        seed_view_on_tab(&mut state, 1, &["a.txt", "b.txt", "c.txt"], 1, &[0, 2], 3);
+        assert!(
+            state.ui.pane_manager.panes[0].tabs[1]
+                .navigator
+                .adopt_history(vec![vpath("D:\\a"), vpath("D:\\one"), vpath("D:\\c")], 1,)
+        );
+        state.services.job_manager = Some(crate::application::job_manager::JobManager::new(
+            state.services.file_operation_notifier.clone(),
+        ));
+
+        unsafe { transfer_tab(&mut state, null_hwnd(), 0, 1, TransferMode::Move, None) };
+
+        assert_eq!(
+            state.ui.pane_manager.active_pane_index(),
+            1,
+            "相手ペインがアクティブになる"
+        );
+        let new_tab = state.ui.pane_manager.panes[1].active_tab();
+        assert_eq!(
+            new_tab.navigator.get_current_path(),
+            &vpath("D:\\one"),
+            "移動元の場所であるべき"
+        );
+        let (history, index) = new_tab.navigator.get_history();
+        assert_eq!(
+            (history.to_vec(), index),
+            (vec![vpath("D:\\a"), vpath("D:\\one"), vpath("D:\\c")], 1),
+            "履歴を引き継ぐべき"
+        );
+        let job = new_tab
+            .in_flight_listing
+            .expect("初回列挙が投入されているべき");
+        let pending = new_tab
+            .pending_selection
+            .as_ref()
+            .expect("選択ヒントが紐づいているべき");
+        assert_eq!(pending.job, job);
+        assert_eq!(
+            pending.restore.name,
+            Some("b.txt".to_string()),
+            "カーソル行を引き継ぐべき"
+        );
+        assert_eq!(
+            pending.restore.checked_paths,
+            [mk_item("a.txt").path, mk_item("c.txt").path]
+                .into_iter()
+                .collect::<std::collections::HashSet<_>>(),
+            "マークを引き継ぐべき"
+        );
+        assert_eq!(
+            pending.restore.scroll_offset,
+            Some(3),
+            "スクロール位置を引き継ぐべき"
+        );
+    }
+
+    /// 移動すると元ペインからそのタブが消える（枚数が 1 減る）。
+    #[test]
+    fn moving_a_tab_removes_it_from_the_source_pane() {
+        let (mut state, _) = state_with_tabs_and_second_pane(1);
+        let before = state.ui.pane_manager.panes[0].tabs.len();
+
+        unsafe { transfer_tab(&mut state, null_hwnd(), 0, 1, TransferMode::Move, None) };
+
+        assert_eq!(
+            state.ui.pane_manager.panes[0].tabs.len(),
+            before - 1,
+            "元ペインのタブが 1 枚減るべき"
+        );
+    }
+
+    /// 複製は元のタブをそのまま残し、相手ペインだけ増える。
+    #[test]
+    fn copying_a_tab_keeps_the_source() {
+        let (mut state, _) = state_with_tabs_and_second_pane(1);
+        let before_source = state.ui.pane_manager.panes[0].tabs.len();
+        let before_target = state.ui.pane_manager.panes[1].tabs.len();
+
+        unsafe { transfer_tab(&mut state, null_hwnd(), 0, 1, TransferMode::Copy, None) };
+
+        assert_eq!(
+            state.ui.pane_manager.panes[0].tabs.len(),
+            before_source,
+            "複製元は枚数が変わらないべき"
+        );
+        assert_eq!(
+            state.ui.pane_manager.panes[1].tabs.len(),
+            before_target + 1,
+            "相手ペインは 1 枚増えるべき"
+        );
+    }
+
+    /// 移動は「閉じた」のではなく居場所を変えただけなので、閉じたタブ履歴（#1343）へは
+    /// 残さない（#1396 のタブセット置き換えと同じ扱い）。
+    #[test]
+    fn moving_a_tab_does_not_record_a_closed_tab() {
+        let (mut state, _) = state_with_tabs_and_second_pane(1);
+
+        unsafe { transfer_tab(&mut state, null_hwnd(), 0, 1, TransferMode::Move, None) };
+
+        assert_eq!(
+            state.ui.pane_manager.closed_tabs().len(),
+            0,
+            "移動は閉じたタブ履歴に残らないべき"
+        );
+    }
+
+    /// 移動はロック（`TabAttributes` 全体）を運ぶ。
+    #[test]
+    fn moving_a_locked_tab_carries_the_lock() {
+        let (mut state, _) = state_with_tabs_and_second_pane(1);
+        set_tab_locked(&mut state, 0, 1, true);
+
+        unsafe { transfer_tab(&mut state, null_hwnd(), 0, 1, TransferMode::Move, None) };
+
+        assert!(
+            state.ui.pane_manager.panes[1].active_tab().attrs.locked,
+            "移動先のタブがロックされているべき"
+        );
+    }
+
+    /// 複製はロックを運ばない（既存の `duplicate_tab` と同じ規約）。
+    #[test]
+    fn copying_does_not_carry_the_lock() {
+        let (mut state, _) = state_with_tabs_and_second_pane(1);
+        set_tab_locked(&mut state, 0, 1, true);
+
+        unsafe { transfer_tab(&mut state, null_hwnd(), 0, 1, TransferMode::Copy, None) };
+
+        assert!(
+            !state.ui.pane_manager.panes[1].active_tab().attrs.locked,
+            "複製先のタブはロックされていないべき"
+        );
+        assert!(
+            state.ui.pane_manager.panes[0].tabs[1].attrs.locked,
+            "複製元のロックはそのまま残るべき"
+        );
+    }
+
+    /// 元ペインに 1 枚しかないタブの移動は拒否し、両ペインの枚数は変わらない。
+    #[test]
+    fn moving_the_last_tab_of_a_pane_is_refused() {
+        let (mut state, _) = state_with_tabs_and_second_pane(1);
+        // 相手ペイン（1）は `push_second_pane` で 1 枚だけ。そちらを動かそうとする。
+        let before_source = state.ui.pane_manager.panes[1].tabs.len();
+        let before_target = state.ui.pane_manager.panes[0].tabs.len();
+        assert_eq!(before_source, 1, "前提: 相手ペインは 1 枚だけ");
+
+        unsafe { transfer_tab(&mut state, null_hwnd(), 1, 0, TransferMode::Move, None) };
+
+        assert_eq!(
+            state.ui.pane_manager.panes[1].tabs.len(),
+            before_source,
+            "拒否されるので枚数は変わらないべき"
+        );
+        assert_eq!(
+            state.ui.pane_manager.panes[0].tabs.len(),
+            before_target,
+            "相手側も増えないべき"
+        );
+    }
+
+    /// 単一ペインでは移動も複製も何もしない。
+    #[test]
+    fn transfer_does_nothing_in_single_pane_mode() {
+        for mode in [TransferMode::Move, TransferMode::Copy] {
+            let (mut state, _) = state_with_tabs(1);
+            let before = state.ui.pane_manager.panes[0].tabs.len();
+
+            unsafe { transfer_active_tab(&mut state, null_hwnd(), mode) };
+
+            assert_eq!(
+                state.ui.pane_manager.panes[0].tabs.len(),
+                before,
+                "{mode:?}: 単一ペインでは何も起きないべき"
+            );
+        }
+    }
+
+    /// `insert_at: Some(0)` は設定を通さずそのスロットへ挿す（ドロップ先指定）。
+    #[test]
+    fn a_dropped_tab_lands_at_the_given_slot() {
+        let (mut state, _) = state_with_tabs_and_second_pane(1);
+        set_new_tab_position(&mut state, NEW_TAB_POSITION_ADJACENT);
+        state.ui.pane_manager.panes[1].add_tab(vpath("E:\\x"));
+
+        unsafe { transfer_tab(&mut state, null_hwnd(), 0, 1, TransferMode::Copy, Some(0)) };
+
+        assert_eq!(
+            state.ui.pane_manager.panes[1].tabs[0]
+                .navigator
+                .get_current_path(),
+            &vpath("D:\\one"),
+            "指定したスロット（0 番）へ入るべき（設定 Adjacent を無視する）"
+        );
+    }
+
+    /// アクティブタブを移動すると、元ペインは既定の落とし先（#1992 の `Right`）に従う。
+    #[test]
+    fn moving_the_active_tab_activates_the_next_per_close_tab_focus() {
+        let (mut state, _) = state_with_tabs_and_second_pane(1);
+
+        unsafe { transfer_tab(&mut state, null_hwnd(), 0, 1, TransferMode::Move, None) };
+
+        assert_eq!(
+            state.ui.pane_manager.panes[0].get_current_path(),
+            &vpath("D:\\two"),
+            "既定（Right）は消えたタブの右隣を選ぶべき"
+        );
+        assert_eq!(state.ui.pane_manager.panes[0].active_tab_index(), 1);
+    }
+
+    /// [`transfer_availability`] は単一ペイン・元の枚数・種別の組み合わせで判定する。
+    #[test]
+    fn test_transfer_availability() {
+        assert!(
+            !transfer_availability(1, 5, TransferMode::Move),
+            "単一ペインは移動不可"
+        );
+        assert!(
+            !transfer_availability(1, 5, TransferMode::Copy),
+            "単一ペインは複製も不可"
+        );
+        assert!(
+            !transfer_availability(2, 1, TransferMode::Move),
+            "元ペインが 1 枚だけの移動は不可"
+        );
+        assert!(
+            transfer_availability(2, 1, TransferMode::Copy),
+            "元ペインが 1 枚でも複製は可"
+        );
+        assert!(
+            transfer_availability(2, 2, TransferMode::Move),
+            "元ペインが 2 枚以上あれば移動可"
+        );
+    }
+
+    /// [`drop_transfer`] は同じペインへの落下・範囲外のペイン番号を `None` で弾く。
+    #[test]
+    fn drop_transfer_rejects_same_or_out_of_range_pane() {
+        use crate::presentation::components::tab_control::TabDropTarget;
+
+        assert_eq!(
+            drop_transfer(0, 0, TabDropTarget::Slot(0)),
+            None,
+            "同じペイン"
+        );
+        assert_eq!(
+            drop_transfer(1, 1, TabDropTarget::NewTab),
+            None,
+            "同じペイン"
+        );
+        assert_eq!(
+            drop_transfer(0, 2, TabDropTarget::Slot(0)),
+            None,
+            "2 ペイン前提から外れた行き先"
+        );
+        assert_eq!(
+            drop_transfer(2, 0, TabDropTarget::Slot(0)),
+            None,
+            "2 ペイン前提から外れた元ペイン"
+        );
+    }
+
+    /// [`drop_transfer`] は [`TabDropTarget::Slot`] を移動＋その index、
+    /// [`TabDropTarget::NewTab`] を複製＋既定位置へ対応づける。
+    #[test]
+    fn drop_transfer_maps_target_to_mode_and_insert_at() {
+        use crate::presentation::components::tab_control::TabDropTarget;
+
+        assert_eq!(
+            drop_transfer(0, 1, TabDropTarget::Slot(3)),
+            Some((TransferMode::Move, Some(3)))
+        );
+        assert_eq!(
+            drop_transfer(1, 0, TabDropTarget::NewTab),
+            Some((TransferMode::Copy, None))
         );
     }
 }

@@ -65,6 +65,34 @@ pub(crate) struct TabDrag {
     /// 直近のカーソル x（クライアント座標）。端での送り（#1257）は `WM_TIMER` で進むので、
     /// ポインタが止まったままでも位置が要る。
     pub(crate) pointer_x: i32,
+    /// ポインタが**反対ペインのタブバー**の上にあるとき、その帯と落とし先（#1417）。
+    ///
+    /// 立っている間は並べ替えではなくペイン間移動の途中なので、端送り（#1257）を止め、掴んだ
+    /// タブは元の位置へ戻して描く（自分の帯の中に落とし先があるように見せない）。帯が
+    /// 変わったとき・外れたとき・ドラッグが終わる全経路で、相手の帯へ
+    /// [`NFTB_TAB_DRAG_LEAVE`](super::NFTB_TAB_DRAG_LEAVE) を送って目印を畳ませる。
+    pub(crate) cross: Option<CrossDrag>,
+}
+
+/// ペインをまたぐタブドラッグの相手（#1417）。[`TabDrag::cross`] を参照。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CrossDrag {
+    /// ポインタの下にある反対ペインのタブバー。
+    pub(crate) bar: windows::Win32::Foundation::HWND,
+    /// その帯が答えた落とし先。
+    pub(crate) target: TabDropTarget,
+}
+
+/// ペインをまたいで落としたタブの行き先（#1417）。
+///
+/// 相手の帯が自分の当たり判定から答える（[`NFTB_TAB_DRAG_OVER`](super::NFTB_TAB_DRAG_OVER)）。
+/// + ボタン（#679）の上なら複製、それ以外の帯の上なら移動（One Commander と同じ規則）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TabDropTarget {
+    /// 相手の帯の表示 index `0..=len` の位置へ挿す（移動）。
+    Slot(usize),
+    /// 相手の帯の + ボタンの上（複製）。
+    NewTab,
 }
 
 /// `wnd_proc` から参照するタブバーの状態。
@@ -140,6 +168,9 @@ pub(crate) struct TabState {
     ///
     /// [`MainWindowActions`]: crate::presentation::windows::main_window_actions::MainWindowActions
     pub(crate) menu_target: Option<usize>,
+    /// 反対ペインから運ばれてきたタブの落とし先の目印（#1417）。`NFTB_TAB_DRAG_OVER` で立ち、
+    /// `NFTB_TAB_DRAG_LEAVE` で倒れる。スロットなら挿入位置に縦線を、+ ボタンならその hover を描く。
+    pub(crate) cross_drop_hint: Option<TabDropTarget>,
     /// スピナーのコマ番号（#679）。`WM_TIMER` ごとに 1 増える。剰余は
     /// [`spinner::arc_start_degrees`](super::spinner::arc_start_degrees) が畳む。
     pub(crate) spinner_phase: u32,
@@ -179,6 +210,7 @@ impl Default for TabState {
             drag_hover_pt: POINT::default(),
             pressed_new_tab: false,
             menu_target: None,
+            cross_drop_hint: None,
             spinner_phase: 0,
             spinner_timer: false,
             font: HFONT::default(),

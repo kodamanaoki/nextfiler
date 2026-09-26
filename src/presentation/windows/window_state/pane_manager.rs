@@ -53,6 +53,25 @@ impl PaneManager {
     /// `PaneLifecycleController::close_tab`）も個別に弾いているが、ここは記録点でもある
     /// 最後の防衛線——弾かずに `ClosedTab::capture` へ進むと、閉じていないのに履歴へ積んでしまう。
     pub fn remove_tab(&mut self, pane_index: usize, tab_index: usize) -> bool {
+        self.remove_tab_inner(pane_index, tab_index, true)
+    }
+
+    /// `pane_index` の `tab_index` のタブを、閉じたタブ履歴（#1343）へ**残さず**取り除く。
+    ///
+    /// 「閉じた」のではなく居場所を変えただけの削除向け——移動（`tab_ops::transfer_tab`、
+    /// #1417）・タブセットの自動タブ置き換え（`TabSetController`、#1396）のように、利用者が
+    /// 「閉じた」と思っていない削除に使う。一度 [`remove_tab`](Self::remove_tab) で積んでから
+    /// [`pop_closed_tab`](Self::pop_closed_tab) で取り除くやり方は、履歴が上限
+    /// （[`CLOSED_TAB_HISTORY_LIMIT`](super::closed_tabs::CLOSED_TAB_HISTORY_LIMIT)）に達している
+    /// と最古の本物の記録を押し出してしまうため使わない。
+    ///
+    /// ロック中のタブ（#1395）は閉じない・最後の 1 枚は閉じない、という規約は
+    /// [`remove_tab`](Self::remove_tab) と共通。
+    pub fn remove_tab_unrecorded(&mut self, pane_index: usize, tab_index: usize) -> bool {
+        self.remove_tab_inner(pane_index, tab_index, false)
+    }
+
+    fn remove_tab_inner(&mut self, pane_index: usize, tab_index: usize, record: bool) -> bool {
         let Some(pane) = self.panes.get_mut(pane_index) else {
             return false;
         };
@@ -65,11 +84,13 @@ impl PaneManager {
         if tab.attrs.locked {
             return false;
         }
-        let closed = ClosedTab::capture(pane.id, tab_index, tab);
+        let closed = record.then(|| ClosedTab::capture(pane.id, tab_index, tab));
         if !pane.remove_tab(tab_index) {
             return false;
         }
-        self.closed_tabs.push(closed);
+        if let Some(closed) = closed {
+            self.closed_tabs.push(closed);
+        }
         true
     }
 
@@ -310,6 +331,38 @@ mod tests {
         assert!(
             state.ui.pane_manager.closed_tabs().is_empty(),
             "閉じていないので履歴にも積まれない"
+        );
+    }
+
+    /// [`super::PaneManager::remove_tab_unrecorded`] は `remove_tab` と同じ規約
+    /// （ロック中は拒否・最後の 1 枚は拒否）を守ったうえで、履歴には積まない。
+    #[test]
+    fn remove_tab_unrecorded_keeps_the_same_guards_but_does_not_record() {
+        use crate::domain::virtual_path::VirtualPath;
+
+        let mut state = create_test_state();
+        state.ui.pane_manager.panes[0].add_tab(VirtualPath::from_physical(
+            std::path::PathBuf::from(r"D:\one"),
+        ));
+        state.ui.pane_manager.panes[0].tabs[1].attrs.locked = true;
+
+        assert!(
+            !state.ui.pane_manager.remove_tab_unrecorded(0, 1),
+            "ロック中のタブは消えない"
+        );
+        state.ui.pane_manager.panes[0].tabs[1].attrs.locked = false;
+
+        // 残り 1 枚まで減らして「最後の 1 枚は拒否」を確かめる。
+        assert_eq!(state.ui.pane_manager.panes[0].tabs.len(), 2);
+        state.ui.pane_manager.remove_tab_unrecorded(0, 1);
+        assert_eq!(state.ui.pane_manager.panes[0].tabs.len(), 1);
+        assert!(
+            !state.ui.pane_manager.remove_tab_unrecorded(0, 0),
+            "最後の 1 枚は消えない"
+        );
+        assert!(
+            state.ui.pane_manager.closed_tabs().is_empty(),
+            "どちらの削除も履歴には積まれていない"
         );
     }
 }
