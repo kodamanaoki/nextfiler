@@ -476,6 +476,10 @@ define_menu_ids! {
     IDM_TAB_SELECT_8;
     /// 最後のタブへ切り替える（#1428）。タブ枚数に依らず末尾を指す。
     IDM_TAB_SELECT_LAST;
+    /// アクティブタブのロックをトグルする（#1395）。既定キーは持たない
+    /// （コマンドパレット・`[keybindings]`・タブの右クリックメニューから起動する。メニューバーには
+    /// 載らない）。
+    IDM_TAB_TOGGLE_LOCK;
 
     /// 選択項目の一括リネームダイアログを開く（#935、親 #43）。単一/複数で分岐する
     /// [`IDM_EDIT_RENAME`]（`R`）とは別に、メニュー・コマンドパレットから常に
@@ -1771,14 +1775,14 @@ mod tests {
                         (key, label_of(key))
                     })
                     .collect();
-            assert_eq!(tab_menu.len(), 7, "タブの右クリックメニューの項目数");
+            assert_eq!(tab_menu.len(), 8, "タブの右クリックメニューの項目数");
             measured +=
                 collect_duplicates(locale, "タブ（コンテキスト）", &tab_menu, &mut violations);
         }
         // 空回り防止。ロケールごとにメニューバー 8 + 項目 74 + サブメニュー 8 + ツリー余白 3
-        // + タブ 7 を測る。
+        // + タブ 8 を測る。
         assert!(
-            measured >= 186,
+            measured >= 187,
             "アクセスキーを {measured} 件しか測れていない（レイアウトかカタログの読み出しが壊れている）"
         );
         assert!(

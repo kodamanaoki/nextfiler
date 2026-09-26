@@ -336,6 +336,45 @@ fn new_tab_path(config: &AppConfig, current_path: VirtualPath) -> VirtualPath {
     }
 }
 
+/// `pane_index` の `tab_index` のタブのロック状態を書き換える（#1395）。
+///
+/// **`Tab::attrs` の `locked` を書き換えるのはここだけにする**（起動時の復元
+/// （`startup_tabs`）とテストを除く）。タブバーの錠表示は同じ呼び出しの中で
+/// [`Pane::sync_tab_locks`] へ反映し、器とバーが食い違う瞬間を作らない。
+///
+/// メニュー・コマンド・右クリックメニューの「タブをロック」は全てここへ合流する。
+/// 範囲外の index では何もしない。
+///
+/// [`Pane::sync_tab_locks`]: crate::presentation::components::pane::Pane::sync_tab_locks
+pub fn set_tab_locked(state: &mut WindowState, pane_index: usize, tab_index: usize, locked: bool) {
+    let Some(pane) = state.ui.pane_manager.panes.get_mut(pane_index) else {
+        return;
+    };
+    let Some(tab) = pane.tabs.get_mut(tab_index) else {
+        return;
+    };
+    tab.attrs.locked = locked;
+    pane.sync_tab_locks();
+}
+
+/// `pane_index` の `tab_index` のタブのロック状態をトグルする（#1395）。
+///
+/// 現在値の反転を [`set_tab_locked`] へ委ねるだけで、書き込み口は 1 つのまま保たれる。
+/// 範囲外の index では何もしない。
+pub fn toggle_tab_lock(state: &mut WindowState, pane_index: usize, tab_index: usize) {
+    let Some(locked) = state
+        .ui
+        .pane_manager
+        .panes
+        .get(pane_index)
+        .and_then(|pane| pane.tabs.get(tab_index))
+        .map(|tab| tab.attrs.locked)
+    else {
+        return;
+    };
+    set_tab_locked(state, pane_index, tab_index, !locked);
+}
+
 /// `Ctrl+F4`（[`menu::IDM_TAB_CLOSE`](crate::presentation::components::menu::IDM_TAB_CLOSE)）:
 /// アクティブタブを閉じる。
 ///
@@ -1296,6 +1335,73 @@ mod tests {
 
     fn vpath(path: &str) -> VirtualPath {
         VirtualPath::from_physical(std::path::PathBuf::from(path))
+    }
+
+    /// [`set_tab_locked`] は `Tab::attrs.locked` とタブバーの錠表示の両方を書き換える（#1395）。
+    /// どちらかしか変わらなければ、器とバーが食い違う瞬間ができてしまう。
+    #[test]
+    fn set_tab_locked_updates_tab_and_bar() {
+        use crate::presentation::components::specs::TabControlOperation;
+        use crate::presentation::windows::window_state::pane_test_support::create_test_state;
+        use crate::tests::mocks::MockTabControl;
+
+        let mut state = create_test_state();
+        state.ui.pane_manager.panes[0].add_tab(vpath("D:\\work"));
+
+        let mut mock_tc = Box::new(MockTabControl::new());
+        mock_tc.insert_tab(0, "C", None);
+        mock_tc.insert_tab(1, "D", None);
+        let locked_bar = mock_tc.locked.clone();
+        state.ui.pane_manager.panes[0].tab_control = Some(mock_tc);
+
+        set_tab_locked(&mut state, 0, 1, true);
+
+        assert!(
+            state.ui.pane_manager.panes[0].tabs[1].attrs.locked,
+            "モデル側の locked が立つべき"
+        );
+        assert!(
+            !state.ui.pane_manager.panes[0].tabs[0].attrs.locked,
+            "他のタブへ波及してはいけない"
+        );
+        assert_eq!(
+            *locked_bar.lock().unwrap(),
+            vec![false, true],
+            "タブバーの錠表示も反映されるべき"
+        );
+
+        set_tab_locked(&mut state, 0, 1, false);
+        assert!(
+            !state.ui.pane_manager.panes[0].tabs[1].attrs.locked,
+            "解除も反映されるべき"
+        );
+        assert_eq!(*locked_bar.lock().unwrap(), vec![false, false]);
+    }
+
+    /// 範囲外の index では何も起きない（パニックしない）。
+    #[test]
+    fn set_tab_locked_ignores_out_of_range_index() {
+        use crate::presentation::windows::window_state::pane_test_support::create_test_state;
+
+        let mut state = create_test_state();
+        set_tab_locked(&mut state, 0, 5, true);
+        set_tab_locked(&mut state, 5, 0, true);
+        assert!(!state.ui.pane_manager.panes[0].tabs[0].attrs.locked);
+    }
+
+    /// [`toggle_tab_lock`] は現在値を反転させ、書き込み口（[`set_tab_locked`]）へ委ねる。
+    #[test]
+    fn toggle_tab_lock_flips_current_value() {
+        use crate::presentation::windows::window_state::pane_test_support::create_test_state;
+
+        let mut state = create_test_state();
+        assert!(!state.ui.pane_manager.panes[0].tabs[0].attrs.locked);
+
+        toggle_tab_lock(&mut state, 0, 0);
+        assert!(state.ui.pane_manager.panes[0].tabs[0].attrs.locked);
+
+        toggle_tab_lock(&mut state, 0, 0);
+        assert!(!state.ui.pane_manager.panes[0].tabs[0].attrs.locked);
     }
 
     /// 合流 ON で同じ場所を開くと、タブは増えず**そのタブへ切り替わる**（#1712）。

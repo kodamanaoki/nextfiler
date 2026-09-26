@@ -511,6 +511,9 @@ pub unsafe fn handle(
                         TabMenuAction::Close(range) => unsafe {
                             tab_ops::close_tabs_in_range(state, hwnd, pane_index, tab_index, range);
                         },
+                        TabMenuAction::ToggleLock => {
+                            tab_ops::toggle_tab_lock(state, pane_index, tab_index);
+                        }
                     }
                 }
             }

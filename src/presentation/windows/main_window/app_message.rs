@@ -491,6 +491,10 @@ pub enum TabMenuAction {
     ///
     /// [`tab_ops::close_tabs_in_range`]: crate::presentation::keyboard::tab_ops::close_tabs_in_range
     Close(crate::presentation::keyboard::tab_ops::CloseRange),
+    /// そのタブのロックをトグルする（[`tab_ops::toggle_tab_lock`]、#1395）。
+    ///
+    /// [`tab_ops::toggle_tab_lock`]: crate::presentation::keyboard::tab_ops::toggle_tab_lock
+    ToggleLock,
 }
 
 /// [`AppMessage::ShowPopupMenu`] で開けるポップアップ（#1725）。

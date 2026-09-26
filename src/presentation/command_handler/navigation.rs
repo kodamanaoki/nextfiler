@@ -207,6 +207,19 @@ dispatch_commands! {
     menu::IDM_TAB_SELECT_LAST => {
         unsafe { crate::presentation::keyboard::tab_ops::select_last_tab(state, window) };
     }
+    // ===== タブロックのトグル（#1395）=====
+    menu::IDM_TAB_TOGGLE_LOCK => {
+        let pane_index = state.ui.pane_manager.active_pane_index();
+        if let Some(tab_index) = state
+            .ui
+            .pane_manager
+            .panes
+            .get(pane_index)
+            .map(|pane| pane.active_tab_index())
+        {
+            crate::presentation::keyboard::tab_ops::toggle_tab_lock(state, pane_index, tab_index);
+        }
+    }
 
     menu::IDM_FILE_OPEN => {
         Self::open_focused_item(state, window);
