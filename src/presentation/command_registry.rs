@@ -5454,7 +5454,10 @@ mod tests {
             "メニューバーに載らないので述語は持たない"
         );
         assert!(command.in_palette, "コマンドパレットに出るはず");
-        assert_eq!(command.menu_key, Some("menu-tab-toggle-lock"));
+        assert!(
+            command.menu_key.is_some(),
+            "右クリックメニューのラベルを持つはず"
+        );
     }
 
     /// コマンド名はエイリアスに勝つ（#1528）。

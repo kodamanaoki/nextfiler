@@ -612,7 +612,7 @@ impl Pane {
     }
 
     pub fn get_tab_paths(&self) -> Vec<String> {
-        self.tabs.iter().map(|t| Self::tab_path_string(t)).collect()
+        self.tabs.iter().map(Self::tab_path_string).collect()
     }
 
     /// [`get_tab_paths`](Self::get_tab_paths) と同じ変換に、各タブの

@@ -633,7 +633,7 @@ impl LayoutController {
                 let panes = &state.ui.pane_manager.panes;
 
                 let left_all = panes[0].get_tab_paths_with_attrs();
-                let right_all: Option<(Vec<(String, TabAttributes)>, usize)> = panes
+                let right_all: Option<(Vec<SavedTab>, usize)> = panes
                     .get(1)
                     .map(|p| (p.get_tab_paths_with_attrs(), p.active_tab_index()));
 
@@ -739,6 +739,9 @@ impl LayoutController {
     }
 }
 
+/// 保存に回すタブ 1 枚ぶん（`Pane::get_tab_paths_with_attrs` の要素、#1395）。パスと属性の組。
+type SavedTab = (String, TabAttributes);
+
 /// ローカル (Physical) パスのみを残すフィルター。
 ///
 /// 除外されるのは「`Physical` に解決されないもの」と「UNC（SMB）」:
@@ -764,7 +767,7 @@ impl LayoutController {
 /// 対する index で `left_locked_tabs`/`right_locked_tabs` へ書くため、**フィルターで除外された
 /// タブの分だけ詰まった並び**を属性ごと運ぶ必要がある。パスだけを先にフィルターしてから index を
 /// 後付けすると、除外されたタブと詰め直しの対応がここと保存側の 2 か所に分散する。
-fn filter_local_tabs(tab_paths: &[(String, TabAttributes)]) -> Vec<(String, TabAttributes)> {
+fn filter_local_tabs(tab_paths: &[SavedTab]) -> Vec<SavedTab> {
     tab_paths
         .iter()
         .filter(|(p, _)| {
@@ -779,9 +782,9 @@ fn filter_local_tabs(tab_paths: &[(String, TabAttributes)]) -> Vec<(String, TabA
 /// - 元のアクティブタブがフィルター後も残っていれば、そのインデックスを返す。
 /// - 除外されていれば 0 を返す。
 fn compute_new_active_index(
-    all_tabs: &[(String, TabAttributes)],
+    all_tabs: &[SavedTab],
     active_index: usize,
-    local_tabs: &[(String, TabAttributes)],
+    local_tabs: &[SavedTab],
 ) -> usize {
     if local_tabs.is_empty() {
         return 0;
@@ -820,7 +823,7 @@ struct PaneSaveFields {
 
 /// フィルター後の `(パス, 属性)` 列からロック index の集合を取り出す。1 つも無ければ
 /// `None`（#1395。config へ書くのは「ロックがある」ときだけにするため）。
-fn locked_indices(pairs: &[(String, TabAttributes)]) -> Option<Vec<usize>> {
+fn locked_indices(pairs: &[SavedTab]) -> Option<Vec<usize>> {
     let indices: Vec<usize> = pairs
         .iter()
         .enumerate()
@@ -830,7 +833,7 @@ fn locked_indices(pairs: &[(String, TabAttributes)]) -> Option<Vec<usize>> {
     (!indices.is_empty()).then_some(indices)
 }
 
-fn paths_only(pairs: &[(String, TabAttributes)]) -> Vec<String> {
+fn paths_only(pairs: &[SavedTab]) -> Vec<String> {
     pairs.iter().map(|(p, _)| p.clone()).collect()
 }
 
@@ -847,14 +850,14 @@ fn paths_only(pairs: &[(String, TabAttributes)]) -> Vec<String> {
 /// `None` を渡す。「右ペインはあるがローカルタブが 0 件」と同じ扱い（シングルへ縮退）に
 /// なり、両者を区別する必要はない。
 fn compute_pane_save_fields(
-    left_all: &[(String, TabAttributes)],
+    left_all: &[SavedTab],
     left_active_index: usize,
-    right: Option<(&[(String, TabAttributes)], usize)>,
+    right: Option<(&[SavedTab], usize)>,
 ) -> PaneSaveFields {
     let left_local = filter_local_tabs(left_all);
     let left_new_idx = compute_new_active_index(left_all, left_active_index, &left_local);
 
-    let right_saved: Option<(Vec<(String, TabAttributes)>, usize)> =
+    let right_saved: Option<(Vec<SavedTab>, usize)> =
         right.and_then(|(right_all, right_active_index)| {
             let right_local = filter_local_tabs(right_all);
             if right_local.is_empty() {
@@ -932,7 +935,7 @@ mod tests {
     }
 
     /// `filter_local_tabs` 系の入力材料。全タブ未ロックの `(パス, 属性)` 列（#1395）。
-    fn unlocked(paths: &[&str]) -> Vec<(String, TabAttributes)> {
+    fn unlocked(paths: &[&str]) -> Vec<SavedTab> {
         paths
             .iter()
             .map(|s| (s.to_string(), TabAttributes::default()))
@@ -940,7 +943,7 @@ mod tests {
     }
 
     /// `unlocked` に加え、`locked_at` に挙げた index のタブだけロック済みにする（#1395）。
-    fn with_locks(paths: &[&str], locked_at: &[usize]) -> Vec<(String, TabAttributes)> {
+    fn with_locks(paths: &[&str], locked_at: &[usize]) -> Vec<SavedTab> {
         paths
             .iter()
             .enumerate()
@@ -1539,7 +1542,7 @@ mod tests {
     /// 「右ペインが無い」入力パターン。`panes.len() == 1` 相当の `None` と、
     /// 「右ペインはあるがローカルタブ 0 件」の 2 通り。どちらも同じ出力になる
     /// （区別しない）ことをテスト側でも固定する。
-    fn no_local_right_variants() -> [Option<(Vec<(String, TabAttributes)>, usize)>; 2] {
+    fn no_local_right_variants() -> [Option<(Vec<SavedTab>, usize)>; 2] {
         [
             None,
             Some((
@@ -1621,7 +1624,7 @@ mod tests {
     #[test]
     fn test_pane_save_right_only_saves_right_as_left() {
         // 左はタブ無し／全て非ローカルの 2 通り。どちらも左は捨てられる。
-        let left_variants: [Vec<(String, TabAttributes)>; 2] = [
+        let left_variants: [Vec<SavedTab>; 2] = [
             vec![],
             unlocked(&["https://contoso.sharepoint.com/sites/Team/Docs"]),
         ];
@@ -1653,7 +1656,7 @@ mod tests {
     /// （#1395。ペインが入れ替わるので、ロックの index もペインの入れ替えに追随する必要がある）。
     #[test]
     fn test_pane_save_right_only_carries_locks_to_left() {
-        let left_all: Vec<(String, TabAttributes)> = vec![];
+        let left_all: Vec<SavedTab> = vec![];
         let right_all = with_locks(
             &["box://0:Box", "file:///D:/right-a", "file:///D:/right-b"],
             &[2],
@@ -1675,7 +1678,7 @@ mod tests {
     /// どちらにもローカル無し: フィールドすべて既定へ落ち、次回起動は既定の `C:\`。
     #[test]
     fn test_pane_save_no_local_clears_all_pane_fields() {
-        let left_variants: [Vec<(String, TabAttributes)>; 2] = [
+        let left_variants: [Vec<SavedTab>; 2] = [
             vec![],
             unlocked(&["https://contoso.sharepoint.com/sites/Team/Docs"]),
         ];
