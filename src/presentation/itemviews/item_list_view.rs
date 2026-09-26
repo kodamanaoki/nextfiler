@@ -37,7 +37,9 @@ use crate::presentation::itemviews::layouter::{
 use crate::presentation::itemviews::selection_manager::{ItemChanges, SelectionManager};
 use crate::presentation::motion::{self, FadeClock, HoverFade};
 use crate::presentation::theme::{ColorTokens, Theme, ThemeMode};
-use crate::presentation::windows::window_state::{FileOperationController, WindowState};
+use crate::presentation::windows::window_state::{
+    FileOperationController, MarkMemoryController, WindowState,
+};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::PathBuf;

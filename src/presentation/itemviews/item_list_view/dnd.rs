@@ -105,6 +105,8 @@ fn with_window_state<R>(view: HWND, f: impl FnOnce(HWND, &mut WindowState) -> R)
 /// 「押せるのに何も起きない項目」を見せないためにジェスチャーごと従来の転送に残す。
 fn begin_drag_source(view: HWND, allow_pinned_reorder: bool) {
     with_window_state(view, |_parent, state| {
+        // ドラッグもマークを対象に取る操作なので、直前のマークを控える（#1394）。
+        MarkMemoryController::capture(state);
         FileOperationController::clear_drag_source(state);
         if allow_pinned_reorder {
             FileOperationController::arm_pinned_drag(state, view);

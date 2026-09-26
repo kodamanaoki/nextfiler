@@ -568,6 +568,10 @@ define_menu_ids! {
     /// `Shift+Home`: マーク反転（#860）。`..` を除く全行のマークを各々反転する。
     /// 全マークトグルの [`IDM_SELECT_ALL_TOGGLE`]（`Home`）と対になる。
     IDM_MARK_INVERT;
+    /// マーク復元（#1394）。直前のファイル操作の実行前にマークしていた行を、同じ場所に
+    /// 表示中のときだけ復元する。既定キーは持たない（#1379 原則1「空いているからといって
+    /// 配らない」）。
+    IDM_MARK_RESTORE;
     /// フォルダー比較マーク（#861）。逆ペインと突き合わせ、条件ダイアログで選んだ差分
     /// （欠落 / 新しい / サイズ相違）に該当する行をまとめてマークする。既存のマークは保持する。
     /// 2 ペイン表示時のみ有効。既定キーは持たない（#1525 で `W` を手放した）。
@@ -1121,6 +1125,7 @@ const MENUBAR: &[MenuSection] = &[
             MenuNode::Item(IDM_MARK_PATTERN_PRESET),
             MenuNode::Item(IDM_MARK_PATTERN_TOGGLE),
             MenuNode::Item(IDM_MARK_INVERT),
+            MenuNode::Item(IDM_MARK_RESTORE),
             MenuNode::Item(IDM_COMPARE_MARK),
             MenuNode::Separator,
             MenuNode::Item(IDM_FOLDER_SYNC),

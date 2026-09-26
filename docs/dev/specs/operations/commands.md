@@ -220,6 +220,7 @@ args = "$D $O"
 | `mark-pattern-preset` | `preset` | プリセットでマーク | ○ |
 | `mark-pattern-toggle` | `remark` | 直前パターンのマークを切り替え | ○ |
 | `mark-invert` | `invert` | マークを反転 | ○ |
+| `mark-restore` | `restore-selection` `reselect` | マークを復元（#1394。直前のファイル操作前のマーク状態に、同じ場所に表示中のときだけ戻す） | ○ |
 | `compare-mark` | `diff` `compare-folders` | フォルダー比較でマーク | ○ |
 | `sync-folders` | `mirror` | フォルダーの同期 | ○ |
 | `find-empty-folders` | `empty` `cleanup` | 空フォルダーを検索 | ○ |

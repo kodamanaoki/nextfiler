@@ -549,6 +549,10 @@ pub struct UIState {
     /// [`FileOperationController::arm_pinned_drag`]:
     ///     crate::presentation::windows::window_state::FileOperationController::arm_pinned_drag
     pub pinned_drag_source: Option<PinnedDragSource>,
+
+    /// 直前のファイル操作前にマークしていた実体パスの控え（#1394）。ウィンドウに 1 スロットで
+    /// 直前 1 世代のみ。永続化しない。詳細は [`mark_memory`](super::mark_memory)。
+    pub mark_memory: Option<super::mark_memory::SavedMarks>,
 }
 
 /// ツリーのピンノードを掴んだドラッグ（#1899）。
