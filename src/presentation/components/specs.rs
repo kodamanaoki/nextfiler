@@ -516,6 +516,12 @@ pub trait TabControlOperation {
     /// で、[`Pane::sync_tab_loading`](crate::presentation::components::pane::Pane::sync_tab_loading)
     /// がまとめて押し込む。
     fn set_tab_loading(&mut self, tab_index: usize, loading: bool);
+    /// タブロック（#1395）の表示状態を設定する。値の出どころは
+    /// [`Tab::attrs`](crate::presentation::windows::window_state::Tab::attrs) の `locked` で、
+    /// [`Pane::sync_tab_locks`](crate::presentation::components::pane::Pane::sync_tab_locks)
+    /// と [`Pane::sync_tabs`](crate::presentation::components::pane::Pane::sync_tabs) が押し込む。
+    /// 立っているタブは × の代わりに錠を描き、× の当たり判定を立てない。
+    fn set_tab_locked(&mut self, tab_index: usize, locked: bool);
     /// アニメーション設定（`SPI_GETCLIENTAREAANIMATION`）を読み直してスピナーの回転を
     /// 合わせ直す（#679）。読み込み状態は変えない。
     ///

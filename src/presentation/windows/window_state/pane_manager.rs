@@ -48,6 +48,10 @@ impl PaneManager {
     /// **タブを閉じる本番の経路はすべてここを通す**（閉じたタブ履歴 #1343 の記録点）。
     /// [`Pane::remove_tab`](crate::presentation::components::pane::Pane::remove_tab) を直接呼ぶと
     /// 記録されない。
+    ///
+    /// **ロック中のタブ（#1395）は閉じない。** 上位の各入口（`close_tabs` / `close_active_tab` /
+    /// `PaneLifecycleController::close_tab`）も個別に弾いているが、ここは記録点でもある
+    /// 最後の防衛線——弾かずに `ClosedTab::capture` へ進むと、閉じていないのに履歴へ積んでしまう。
     pub fn remove_tab(&mut self, pane_index: usize, tab_index: usize) -> bool {
         let Some(pane) = self.panes.get_mut(pane_index) else {
             return false;
@@ -58,6 +62,9 @@ impl PaneManager {
         let Some(tab) = pane.tabs.get(tab_index) else {
             return false;
         };
+        if tab.attrs.locked {
+            return false;
+        }
         let closed = ClosedTab::capture(pane.id, tab_index, tab);
         if !pane.remove_tab(tab_index) {
             return false;
@@ -277,6 +284,32 @@ mod tests {
             popped,
             expected.into_iter().enumerate().collect::<Vec<_>>(),
             "先頭のタブ（index 0）から順に取り出せる"
+        );
+    }
+
+    /// ロック中のタブ（#1395）は `remove_tab` で消えない。閉じたタブ履歴にも積まれない
+    /// ——最後の防衛線として、ここで拒否されたときは記録もされていないはずのため。
+    #[test]
+    fn remove_tab_refuses_locked_tab() {
+        use crate::domain::virtual_path::VirtualPath;
+
+        let mut state = create_test_state();
+        state.ui.pane_manager.panes[0].add_tab(VirtualPath::from_physical(
+            std::path::PathBuf::from(r"D:\one"),
+        ));
+        state.ui.pane_manager.panes[0].tabs[1].attrs.locked = true;
+
+        let removed = state.ui.pane_manager.remove_tab(0, 1);
+
+        assert!(!removed, "ロック中のタブは消えない");
+        assert_eq!(
+            state.ui.pane_manager.panes[0].tabs.len(),
+            2,
+            "枚数は変わらない"
+        );
+        assert!(
+            state.ui.pane_manager.closed_tabs().is_empty(),
+            "閉じていないので履歴にも積まれない"
         );
     }
 }

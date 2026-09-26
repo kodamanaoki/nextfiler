@@ -136,6 +136,27 @@ impl PaneLifecycleController {
         pane_index: usize,
         tab_identifier: LPARAM,
     ) {
+        // ロック中のタブ（#1395）は明示のクローズ（×・中クリック・右クリック「タブを閉じる」）を
+        // 拒否する。2 ペインで最後の 1 枚のケース（下の `else` 枝）も含めて、ここで先に弾く——
+        // 弾かずに進むと、最後の 1 枚ならペインごと畳んでしまう。
+        {
+            let tab_idx = tab_identifier.0 as usize;
+            let locked = state
+                .ui
+                .pane_manager
+                .panes
+                .get(pane_index)
+                .and_then(|p| p.tabs.get(tab_idx))
+                .is_some_and(|tab| tab.attrs.locked);
+            if locked {
+                use crate::presentation::components::toast_notification::ToastOptions;
+                if let Some(toast) = &mut state.ui.toast_manager {
+                    toast.show(ToastOptions::warning(crate::fl!("toast-tab-locked")));
+                }
+                return;
+            }
+        }
+
         // 削除対象タブの view_id を先に回収する (`pane.remove_tab` 後はインデックスが
         // ずれるため事前に拾う)。タブ/ペイン削除の各経路で `cleanup_roles_for_view` を呼んで
         // 解決状態と in-flight ジョブを破棄する (#477 PR レビュー指摘 2)。
@@ -626,5 +647,39 @@ mod tests {
         assert_eq!(state.ui.pane_manager.panes.len(), 1, "ペインごと畳まれる");
         assert_eq!(state.ui.ui_components.omnibar_mode, OmnibarMode::Breadcrumb);
         assert!(state.ui.ui_components.omnibar_origin.is_none());
+    }
+
+    /// ロック中のタブ（#1395）は帯からの明示クローズ（×・中クリック・右クリック）を拒否する。
+    /// 複数枚のうちの 1 枚を狙った、いちばん普通のケース。
+    #[test]
+    fn close_tab_refuses_locked_tab() {
+        let mut state = state_with_tabs(2);
+        state.ui.pane_manager.panes[0].tabs[0].attrs.locked = true;
+        let before = tab_paths(&state);
+
+        PaneLifecycleController::close_tab(&mut state, HWND(std::ptr::null_mut()), 0, LPARAM(0));
+
+        assert_eq!(tab_paths(&state), before, "ロック中のタブは消えない");
+    }
+
+    /// 2 ペインで、対象ペインに残る最後の 1 枚がロック中でも拒否する。
+    ///
+    /// この分岐（`else` 側）は「ペインごと畳む」別の処理を持つので、上のケースと分けて
+    /// 確かめる——弾き方を上の 1 か所へ足しただけでは、この枝には効いていないことがある。
+    #[test]
+    fn close_tab_refuses_locked_last_tab_in_dual_pane() {
+        use crate::presentation::windows::window_state::pane_test_support::push_second_pane;
+
+        let mut state = create_test_state();
+        push_second_pane(&mut state);
+        state.ui.pane_manager.panes[1].tabs[0].attrs.locked = true;
+
+        PaneLifecycleController::close_tab(&mut state, HWND(std::ptr::null_mut()), 1, LPARAM(0));
+
+        assert_eq!(
+            state.ui.pane_manager.panes.len(),
+            2,
+            "ロック中の最後の 1 枚ではペインを畳まない"
+        );
     }
 }

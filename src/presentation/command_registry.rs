@@ -2668,6 +2668,25 @@ pub const COMMANDS: &[Command] = &[
         enabled: always,
         checked: None,
     },
+    // アクティブタブのロックのトグル（#1395）。**既定キーは持たない**——タブ操作の拡充
+    // （#1428）と同じ理由で、`Ctrl`+英字の恒久予約帯を避けパレットと `[keybindings]` へ委ねる。
+    // `checked` を持たないのは、`IDM_TAB_*` がメニューバーに 1 つも載らず（#1734）、述語の
+    // 読み手（`apply_menu_check`）が居ないため。チェック表示はタブの右クリックメニューが
+    // **押したタブ**のロックから直接引く（`TabMenuEffect::is_checked`）。
+    Command {
+        id: menu::IDM_TAB_TOGGLE_LOCK,
+        name: "toggle-tab-lock",
+        name_key: "cmd-tab-toggle-lock",
+        menu_key: Some("menu-tab-toggle-lock"),
+        glyph: None,
+        accel_key: None,
+        aliases: &[],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::Tab,
+        enabled: always,
+        checked: None,
+    },
     // ツリーフォーカス版（リストの `I` / `A` / `T` とは別コマンド）。
     Command {
         id: menu::IDM_TREE_INFO,
@@ -5492,6 +5511,25 @@ mod tests {
         let by_alias = by_name("undo-close-tab").map(|c| c.id);
         assert_eq!(by_display_name, Some(menu::IDM_TAB_REOPEN_CLOSED));
         assert_eq!(by_alias, Some(menu::IDM_TAB_REOPEN_CLOSED));
+    }
+
+    /// 「タブをロック」（`toggle-tab-lock`、#1395）は**既定キーを持たず**、パレットに出る。
+    /// `checked` は持たない（`IDM_TAB_*` はメニューバーに載らない。チェックはタブの右クリック
+    /// メニューが押したタブから引く）。
+    #[test]
+    fn toggle_tab_lock_command_is_registered() {
+        let command = by_name("toggle-tab-lock").expect("'toggle-tab-lock' が登録されていない");
+        assert_eq!(command.id, menu::IDM_TAB_TOGGLE_LOCK);
+        assert!(command.accel_key.is_none(), "既定キーを持たないはず");
+        assert!(
+            command.checked.is_none(),
+            "メニューバーに載らないので述語は持たない"
+        );
+        assert!(command.in_palette, "コマンドパレットに出るはず");
+        assert!(
+            command.menu_key.is_some(),
+            "右クリックメニューのラベルを持つはず"
+        );
     }
 
     /// コマンド名はエイリアスに勝つ（#1528）。

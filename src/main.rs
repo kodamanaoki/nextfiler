@@ -494,7 +494,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             nextfiler::presentation::windows::window_state::startup_tabs::StartupTabs {
                 tabs: paths
                     .iter()
-                    .map(|p| single_instance::virtual_path_from_arg(p, |_| false))
+                    .map(|p| {
+                        nextfiler::presentation::windows::window_state::startup_tabs::StartupTab::unlocked(
+                            single_instance::virtual_path_from_arg(p, |_| false),
+                        )
+                    })
                     .collect(),
                 active_index: 0,
             },

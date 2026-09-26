@@ -10,6 +10,18 @@ use windows::Win32::Foundation::HWND;
 
 pub struct NavigationController;
 
+/// `dispatch_prepared` が要求を投入する代わりに迂回すると決めたときの行き先（#1395）。
+enum PreparedDispatch {
+    /// そのまま投入する（ロック無し、または Replace/Settle）。
+    Normal(crate::application::navigator::NavigationRequest),
+    /// ロック中タブから逃がす。`seed` は履歴を持ち越す Back/Forward/Jump のときだけ `Some`。
+    Diverted {
+        path: VirtualPath,
+        target_name: Option<String>,
+        seed: Option<TabSeed>,
+    },
+}
+
 impl NavigationController {
     pub fn go_up(
         state: &mut WindowState,
@@ -85,7 +97,80 @@ impl NavigationController {
     /// `prepare_set_path` で FS 解決まで行い、列挙を Concurrent レーンに投入する。
     /// 失敗時はエラーダイアログを表示する。`target_name` は完了後にフォーカスする項目名で、
     /// `Some(String::new())` なら先頭を選択する。
+    ///
+    /// **ロック中タブ（#1395）の遷移はここで迂回する。** アクティブタブがロック中なら、その場を
+    /// 動かさず [`open_diverted_tab`](Self::open_diverted_tab) で移動先を新規タブへ開く（TC 方式）。
+    /// システム由来の退避（消えたフォルダーの祖先・FS 無効化でホーム・書庫エンコーディング掃き
+    /// 出し・パスワード入力後の再遷移）は利用者がその場で起こした移動ではないので、代わりに
+    /// [`navigate_to_path_as_fallback`](Self::navigate_to_path_as_fallback) を呼ぶこと。
     pub fn navigate_to_path(
+        state: &mut WindowState,
+        window: HWND,
+        pane_index: usize,
+        path: VirtualPath,
+        target_name: Option<String>,
+    ) {
+        if !NavigationController::active_tab_locked(state, pane_index) {
+            NavigationController::navigate_to_path_as_fallback(
+                state,
+                window,
+                pane_index,
+                path,
+                target_name,
+            );
+            return;
+        }
+        // 迂回するかを決める前に、**ロック中のタブを基準に**要求を組む。入力はそのタブから見た
+        // 表記（`\Windows` のようなルート相対はそのタブのドライブで補う）で、解決できない行き先
+        // （開けないごみ箱の項目・解決できない FS）はここでエラーにして何も開かない——生の入力を
+        // 新規タブへ渡すと、補う基準が新規タブ自身になり、失敗しても開けないタブが 1 枚残る。
+        // `prepare_set_path` は navigator を変更しないので、迂回してもロック中のタブは動かない。
+        let result = {
+            let Some(pane) = state.ui.pane_manager.panes.get_mut(pane_index) else {
+                return;
+            };
+            pane.active_tab_mut().navigator.prepare_set_path(path)
+        };
+        let mut req = match result {
+            Ok(req) => req,
+            Err(e) => {
+                NavigationController::show_navigation_error(window, &e);
+                return;
+            }
+        };
+        req.target_name = target_name;
+        // 行き先が今いる場所そのもの（パンくずの現在セグメント・今のドライブのボタン等）なら
+        // 迂回しない。現在地は動かないので守るものが無く、逃がすと同じ場所のタブが増えるだけ。
+        let here = state
+            .ui
+            .pane_manager
+            .panes
+            .get(pane_index)
+            .is_some_and(|pane| pane.active_tab().navigator.get_current_path() == &req.path);
+        if here {
+            NavigationController::request_navigation(state, pane_index, req);
+            return;
+        }
+        unsafe {
+            NavigationController::open_diverted_tab(
+                state,
+                window,
+                pane_index,
+                req.path,
+                req.target_name,
+                None,
+            );
+        }
+    }
+
+    /// [`navigate_to_path`](Self::navigate_to_path) の本体。**ロック（#1395）を見ずに必ずその場で
+    /// 移動する。**
+    ///
+    /// 呼んでよいのは、消えたフォルダーの祖先へのフォールバック（#552）・無効化された FS からの
+    /// ホームへの退避・書庫のファイル名エンコーディング掃き出し・暗号化書庫のパスワード入力後の
+    /// 再遷移など、**利用者が起こしたのではないシステム由来の退避専用**。ロック中のタブでも
+    /// 現在地を動かす——動かさないと、存在しない場所や無効化された FS に居座ることになる。
+    pub fn navigate_to_path_as_fallback(
         state: &mut WindowState,
         window: HWND,
         pane_index: usize,
@@ -104,6 +189,55 @@ impl NavigationController {
                 NavigationController::request_navigation(state, pane_index, req);
             }
             Err(e) => NavigationController::show_navigation_error(window, &e),
+        }
+    }
+
+    /// `pane_index` のアクティブタブがロック中（#1395）か。
+    fn active_tab_locked(state: &WindowState, pane_index: usize) -> bool {
+        state
+            .ui
+            .pane_manager
+            .panes
+            .get(pane_index)
+            .is_some_and(|pane| pane.active_tab().attrs.locked)
+    }
+
+    /// ロック中タブから逃がした遷移（#1395）を新規タブで開く。開いた後、`pane_index` が元の
+    /// アクティブペインでなければアクティブペインとフォーカスを元へ戻す。
+    ///
+    /// **戻す必要がある理由**: `open_path_in_new_tab` は開いたペインを無条件でアクティブにする。
+    /// 反対ペイン同期（`sync_pane_path` / `open_path_in_other_pane` / `swap_pane_paths` /
+    /// `cycle_drive`）が反対ペインのロック中タブへ当たったとき、それを素通りさせると操作対象
+    /// でないペインへアクティブが入れ替わってしまう。
+    ///
+    /// # Safety
+    /// `open_path_in_new_tab` を呼ぶため。
+    unsafe fn open_diverted_tab(
+        state: &mut WindowState,
+        window: HWND,
+        pane_index: usize,
+        path: VirtualPath,
+        target_name: Option<String>,
+        seed: Option<TabSeed>,
+    ) {
+        let original_active_pane = state.ui.pane_manager.active_pane_index();
+        unsafe {
+            NavigationController::open_path_in_new_tab(
+                state,
+                window,
+                pane_index,
+                path,
+                target_name,
+                seed,
+            );
+        }
+        if pane_index != original_active_pane {
+            state
+                .ui
+                .pane_manager
+                .set_active_pane_index(original_active_pane);
+            super::LayoutController::focus_content_view(state, original_active_pane);
+            PanelHost::url_changed(state, window);
         }
     }
 
@@ -438,6 +572,11 @@ impl NavigationController {
                             .is_some_and(|tab| tab.navigator.get_current_path() == &path),
                         "TabSeed の source_index と場所は同じタブ 1 つから採ること"
                     );
+                    pane.add_tab_positioned(path, position, source_index)
+                }
+                // ロック中タブから逃がした遷移（#1395）。挿入位置は複製と同じ規則（元タブの隣）
+                // だが、逃がした先は元タブと違う場所なので `Duplicate` の debug_assert はかけない。
+                SeedOrigin::Divert { source_index } => {
                     pane.add_tab_positioned(path, position, source_index)
                 }
             },
@@ -882,6 +1021,58 @@ impl NavigationController {
         SelectionRestore::capture(tab)
     }
 
+    /// 「上へ」/「戻る」/「進む」/履歴ジャンプの要求を、ロック中タブなら迂回する行き先へ翻訳する
+    /// 純関数（#1395）。**`req` を消費するだけで navigator を見ない**——迂回するかどうかの決定に
+    /// 必要な履歴と現在位置は呼び出し側が渡す。
+    ///
+    /// - `Push`（`prepare_go_up` の要求）はその場所を新規タブへそのまま開く。
+    /// - `Back`/`Forward`/`Jump(_)` は履歴ごと持ち越す。行き先の履歴上の位置は `req.kind` か、
+    ///   `current_index` の前後（`checked_sub`/`+1`）から求める。求まらなければ（境界外）迂回せず
+    ///   そのまま投入する——`prepare_go_back`/`prepare_go_forward` は境界で `prepare_refresh`
+    ///   （`Replace`）へ落ちるため実際には起こらない防御的な分岐。
+    /// - `Replace`/`Settle` は迂回しない。
+    fn divert_plan(
+        req: crate::application::navigator::NavigationRequest,
+        history: &[VirtualPath],
+        current_index: usize,
+        source_index: usize,
+    ) -> PreparedDispatch {
+        use crate::application::navigator::NavKind;
+
+        let target_index = match req.kind {
+            NavKind::Push => {
+                return PreparedDispatch::Diverted {
+                    path: req.path,
+                    target_name: req.target_name,
+                    seed: None,
+                };
+            }
+            NavKind::Back => match current_index.checked_sub(1) {
+                Some(i) => i,
+                None => return PreparedDispatch::Normal(req),
+            },
+            NavKind::Forward => {
+                let i = current_index + 1;
+                if i >= history.len() {
+                    return PreparedDispatch::Normal(req);
+                }
+                i
+            }
+            NavKind::Jump(i) => i,
+            NavKind::Replace | NavKind::Settle => return PreparedDispatch::Normal(req),
+        };
+        PreparedDispatch::Diverted {
+            path: req.path,
+            target_name: req.target_name,
+            seed: Some(TabSeed {
+                origin: SeedOrigin::Divert { source_index },
+                history: history.to_vec(),
+                history_index: target_index,
+                selection: SelectionRestore::default(),
+            }),
+        }
+    }
+
     fn dispatch_prepared(
         state: &mut WindowState,
         window: HWND,
@@ -889,7 +1080,38 @@ impl NavigationController {
         result: Result<crate::application::navigator::NavigationRequest, AppError>,
     ) {
         match result {
-            Ok(req) => NavigationController::request_navigation(state, pane_index, req),
+            Ok(req) => {
+                let dispatch = if NavigationController::active_tab_locked(state, pane_index) {
+                    let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
+                        return;
+                    };
+                    let (history, current_index) = pane.active_tab().navigator.get_history();
+                    let history = history.to_vec();
+                    let source_index = pane.active_tab_index();
+                    NavigationController::divert_plan(req, &history, current_index, source_index)
+                } else {
+                    PreparedDispatch::Normal(req)
+                };
+                match dispatch {
+                    PreparedDispatch::Normal(req) => {
+                        NavigationController::request_navigation(state, pane_index, req)
+                    }
+                    PreparedDispatch::Diverted {
+                        path,
+                        target_name,
+                        seed,
+                    } => unsafe {
+                        NavigationController::open_diverted_tab(
+                            state,
+                            window,
+                            pane_index,
+                            path,
+                            target_name,
+                            seed,
+                        );
+                    },
+                }
+            }
             Err(e) => NavigationController::show_navigation_error(window, &e),
         }
     }
@@ -2085,6 +2307,325 @@ mod tests {
                     .in_flight_listing
                     .is_none(),
                 "アクティブペイン自身は動かないべき"
+            );
+        }
+    }
+
+    /// ロック中タブの遷移の迂回（#1395 M3）。
+    mod locked_tab_diversion {
+        use super::*;
+        use crate::presentation::windows::window_state::pane_test_support::{
+            attach_listing_job_manager, push_second_pane,
+        };
+
+        fn target() -> VirtualPath {
+            VirtualPath::from_physical(PathBuf::from("D:\\target"))
+        }
+
+        /// `divert_plan` の全分岐（#1395）。Forward / Jump の履歴位置、境界外と
+        /// Replace / Settle の素通しを表で見る。Push と Back は下の結合テストでも通る。
+        #[test]
+        fn divert_plan_covers_every_nav_kind() {
+            use crate::application::navigator::NavigationRequest;
+
+            let p = |s: &str| VirtualPath::from_physical(PathBuf::from(s));
+            let history = vec![p("C:\\a"), p("C:\\b"), p("C:\\c")];
+            let req = |kind: NavKind, path: &str| NavigationRequest {
+                path: p(path),
+                fs: Arc::new(MockFileSystem::new(vec![])),
+                kind,
+                target_name: None,
+                visibility: Default::default(),
+            };
+            // (種別, 行き先, 現在位置, 期待: None=素通し / Some(None)=履歴なし迂回 / Some(Some(i))=履歴位置 i で迂回)
+            let cases: [(NavKind, &str, usize, Option<Option<usize>>); 8] = [
+                (NavKind::Push, "C:\\x", 1, Some(None)),
+                (NavKind::Back, "C:\\a", 1, Some(Some(0))),
+                (NavKind::Back, "C:\\a", 0, None),
+                (NavKind::Forward, "C:\\c", 1, Some(Some(2))),
+                (NavKind::Forward, "C:\\c", 2, None),
+                (NavKind::Jump(2), "C:\\c", 0, Some(Some(2))),
+                (NavKind::Replace, "C:\\b", 1, None),
+                (NavKind::Settle, "C:\\b", 1, None),
+            ];
+            for (kind, path, current, expected) in cases {
+                let label = format!("{kind:?} @ {current}");
+                let got = match NavigationController::divert_plan(
+                    req(kind, path),
+                    &history,
+                    current,
+                    7,
+                ) {
+                    PreparedDispatch::Normal(_) => None,
+                    PreparedDispatch::Diverted { path: to, seed, .. } => {
+                        assert_eq!(to, p(path), "{label}: 行き先");
+                        Some(seed.map(|s| {
+                            assert!(
+                                matches!(s.origin, SeedOrigin::Divert { source_index: 7 }),
+                                "{label}: 元タブの隣へ挿す"
+                            );
+                            assert_eq!(s.history, history, "{label}: 履歴をそのまま持ち越す");
+                            s.history_index
+                        }))
+                    }
+                };
+                assert_eq!(got, expected, "{label}");
+            }
+        }
+
+        /// 迂回する行き先は**ロック中のタブを基準に**組む。ルート相対の入力（`\Windows`）は
+        /// そのタブのドライブで補われ、新規タブへ生の入力が渡らない。
+        #[test]
+        fn diverted_root_relative_input_resolves_against_the_locked_tab() {
+            let mut state = create_test_state();
+            {
+                let tab = state.ui.pane_manager.panes[0].active_tab_mut();
+                tab.navigator
+                    .relocate_without_listing(VirtualPath::from_physical(PathBuf::from(
+                        "D:\\data",
+                    )));
+                tab.attrs.locked = true;
+            }
+
+            NavigationController::navigate_to_path(
+                &mut state,
+                HWND(std::ptr::null_mut()),
+                0,
+                VirtualPath::from_physical(PathBuf::from("\\Windows")),
+                None,
+            );
+
+            assert_eq!(state.ui.pane_manager.panes[0].tabs.len(), 2);
+            assert_eq!(
+                state.ui.pane_manager.panes[0]
+                    .active_tab()
+                    .navigator
+                    .get_current_path(),
+                &VirtualPath::from_physical(PathBuf::from("D:\\Windows")),
+                "ルート相対はロック中タブのドライブで補う"
+            );
+        }
+
+        /// ロック中タブへの Push（フォルダーを開く等）は、そのタブを動かさず新規タブへ開く。
+        #[test]
+        fn push_on_locked_tab_diverts_to_new_tab() {
+            let mut state = create_test_state();
+            state.ui.pane_manager.panes[0].active_tab_mut().attrs.locked = true;
+            let locked_path = state.ui.pane_manager.panes[0].get_current_path().clone();
+            let (locked_history_before, locked_index_before) = {
+                let nav = &state.ui.pane_manager.panes[0].active_tab().navigator;
+                let (h, i) = nav.get_history();
+                (h.to_vec(), i)
+            };
+
+            NavigationController::navigate_to_path(
+                &mut state,
+                HWND(std::ptr::null_mut()),
+                0,
+                target(),
+                None,
+            );
+
+            assert_eq!(
+                state.ui.pane_manager.panes[0].tabs.len(),
+                2,
+                "移動先は新規タブとして増えるべき"
+            );
+            assert_eq!(
+                state.ui.pane_manager.panes[0].active_tab_index(),
+                1,
+                "増えた新規タブがアクティブになるべき"
+            );
+            assert_eq!(
+                state.ui.pane_manager.panes[0]
+                    .active_tab()
+                    .navigator
+                    .get_current_path(),
+                &target(),
+                "新規タブは行き先を指すべき"
+            );
+            assert!(
+                !state.ui.pane_manager.panes[0].active_tab().attrs.locked,
+                "新規タブはロックされないべき"
+            );
+
+            let locked_tab = &state.ui.pane_manager.panes[0].tabs[0];
+            assert!(locked_tab.attrs.locked, "元のロック中タブはロックのまま");
+            assert_eq!(
+                locked_tab.navigator.get_current_path(),
+                &locked_path,
+                "ロック中タブの現在地は動かさない"
+            );
+            let (locked_history_after, locked_index_after) = locked_tab.navigator.get_history();
+            assert_eq!(locked_history_after, locked_history_before.as_slice());
+            assert_eq!(
+                locked_index_after, locked_index_before,
+                "ロック中タブの履歴も動かさない"
+            );
+        }
+
+        /// ロック中タブでの「戻る」は、履歴ごと新規タブへ持ち越して開き、元のタブの履歴位置は
+        /// 動かさない。
+        #[test]
+        fn back_on_locked_tab_diverts_with_history() {
+            let mut state = create_test_state();
+            {
+                let tab = state.ui.pane_manager.panes[0].active_tab_mut();
+                tab.navigator
+                    .relocate_without_listing(VirtualPath::from_physical(PathBuf::from("C:\\a")));
+                tab.navigator
+                    .relocate_without_listing(VirtualPath::from_physical(PathBuf::from("C:\\b")));
+                tab.attrs.locked = true;
+            }
+            let (history_before, index_before) = {
+                let nav = &state.ui.pane_manager.panes[0].active_tab().navigator;
+                let (h, i) = nav.get_history();
+                (h.to_vec(), i)
+            };
+            assert!(index_before >= 1, "戻れる履歴が要る");
+
+            NavigationController::navigate_go_back(&mut state, HWND(std::ptr::null_mut()), 0);
+
+            assert_eq!(
+                state.ui.pane_manager.panes[0].tabs.len(),
+                2,
+                "戻る先は新規タブとして増えるべき"
+            );
+            let new_tab = &state.ui.pane_manager.panes[0].tabs[1];
+            let (new_history, new_index) = new_tab.navigator.get_history();
+            assert_eq!(
+                new_history,
+                history_before.as_slice(),
+                "新規タブは元の履歴をそのまま持つ"
+            );
+            assert_eq!(new_index, index_before - 1, "新規タブの現在位置は戻り先");
+            assert_eq!(
+                new_tab.navigator.get_current_path(),
+                &history_before[index_before - 1]
+            );
+
+            let locked_tab = &state.ui.pane_manager.panes[0].tabs[0];
+            let (locked_history_after, locked_index_after) = locked_tab.navigator.get_history();
+            assert_eq!(locked_history_after, history_before.as_slice());
+            assert_eq!(
+                locked_index_after, index_before,
+                "ロック中タブの history index は不変"
+            );
+        }
+
+        /// 同一パスの再列挙（refresh）はロックを見ずに従来どおりそのタブで行う——迂回しない。
+        #[test]
+        fn refresh_on_locked_tab_is_not_diverted() {
+            let mut state = create_test_state();
+            state.ui.pane_manager.panes[0].active_tab_mut().attrs.locked = true;
+
+            NavigationController::navigate_refresh(&mut state, 0, None);
+
+            assert_eq!(
+                state.ui.pane_manager.panes[0].tabs.len(),
+                1,
+                "refresh はタブを増やさない"
+            );
+        }
+
+        /// システム由来の退避専用 `navigate_to_path_as_fallback` は、ロック中タブでもそのタブ
+        /// 自身へ要求を投入する（迂回しない）。
+        #[test]
+        fn fallback_navigation_bypasses_lock() {
+            let mut state = create_test_state();
+            state.ui.pane_manager.panes[0].active_tab_mut().attrs.locked = true;
+            let _rx = attach_listing_job_manager(&mut state);
+
+            NavigationController::navigate_to_path_as_fallback(
+                &mut state,
+                HWND(std::ptr::null_mut()),
+                0,
+                target(),
+                None,
+            );
+
+            assert_eq!(
+                state.ui.pane_manager.panes[0].tabs.len(),
+                1,
+                "システム由来の退避は新規タブを作らない"
+            );
+            assert!(
+                state.ui.pane_manager.panes[0]
+                    .active_tab()
+                    .in_flight_listing
+                    .is_some(),
+                "そのタブ自身へ列挙を投入するべき"
+            );
+        }
+
+        /// 非アクティブペインのロック中タブへの遷移を迂回しても、アクティブペインは動かさない。
+        #[test]
+        fn divert_into_inactive_pane_keeps_active_pane() {
+            let mut state = create_test_state();
+            push_second_pane(&mut state);
+            state.ui.pane_manager.set_active_pane_index(0);
+            state.ui.pane_manager.panes[1].active_tab_mut().attrs.locked = true;
+
+            NavigationController::navigate_to_path(
+                &mut state,
+                HWND(std::ptr::null_mut()),
+                1,
+                target(),
+                None,
+            );
+
+            assert_eq!(
+                state.ui.pane_manager.panes[1].tabs.len(),
+                2,
+                "対象ペインにタブが増える"
+            );
+            assert_eq!(
+                state.ui.pane_manager.active_pane_index(),
+                0,
+                "アクティブペインは動かさない"
+            );
+        }
+
+        /// ロック中タブでも、行き先が今いる場所そのものなら新規タブを作らない（同じ場所のタブが
+        /// 増えるだけになるため）。
+        #[test]
+        fn navigating_to_current_path_on_locked_tab_is_not_diverted() {
+            let mut state = create_test_state();
+            state.ui.pane_manager.panes[0].active_tab_mut().attrs.locked = true;
+            let here = state.ui.pane_manager.panes[0].get_current_path().clone();
+
+            NavigationController::navigate_to_path(
+                &mut state,
+                HWND(std::ptr::null_mut()),
+                0,
+                here,
+                None,
+            );
+
+            assert_eq!(
+                state.ui.pane_manager.panes[0].tabs.len(),
+                1,
+                "現在地への移動では新規タブを作らない"
+            );
+        }
+
+        /// 対照: ロック無しのタブは通常どおりその場で移動する（迂回しない）。
+        #[test]
+        fn unlocked_tab_navigates_in_place() {
+            let mut state = create_test_state();
+
+            NavigationController::navigate_to_path(
+                &mut state,
+                HWND(std::ptr::null_mut()),
+                0,
+                target(),
+                None,
+            );
+
+            assert_eq!(
+                state.ui.pane_manager.panes[0].tabs.len(),
+                1,
+                "ロック無しでは新規タブを作らない"
             );
         }
     }

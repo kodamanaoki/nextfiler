@@ -40,9 +40,8 @@ pub(crate) unsafe fn handle_mouse_move(
         // ホバー中タブを特定
         let new_tab = tab_at(state, pt);
 
-        // ×ボタン上にカーソルがあるか確認
-        let new_close =
-            new_tab.filter(|&i| PtInRect(&state.layouts[i].close_btn_rect, pt).as_bool());
+        // ×ボタン上にカーソルがあるか確認（ロック中のタブには × が無いので出さない、#1395）。
+        let new_close = new_tab.filter(|&i| hits_close_button(state, i, pt));
 
         // 付属物 → タブ本体の優先順で 1 つに畳む（3 者は幾何的に排他だが、順序を明示して
         // おけば当たり判定が将来重なっても 2 か所が同時に光ることはない）。
@@ -379,6 +378,21 @@ pub(crate) fn hits_scroll_button(state: &TabState, pt: POINT) -> Option<ScrollDi
         })
 }
 
+/// `pt` が `index` のタブの × ボタンの上か（#1395）。
+///
+/// **ロック中のタブは常に `false`。** × を出していない（[`draw_tab`](super::renderer::draw_tab)）
+/// ので、矩形だけ見ると素通りしてしまう——hover のホバー判定（[`handle_mouse_move`]）と
+/// 実際のクローズ判定（[`handle_lbutton_up`]）の両方がここを通るので、判定を 1 か所に閉じる。
+pub(crate) fn hits_close_button(state: &TabState, index: usize, pt: POINT) -> bool {
+    if state.items.get(index).is_some_and(|item| item.locked) {
+        return false;
+    }
+    let Some(layout) = state.layouts.get(index) else {
+        return false;
+    };
+    unsafe { PtInRect(&layout.close_btn_rect, pt).as_bool() }
+}
+
 /// 押下点からの移動がドラッグ開始と見なせるか。
 fn exceeds_drag_threshold(origin: POINT, pt: POINT) -> bool {
     let (cx, cy) = unsafe { (GetSystemMetrics(SM_CXDRAG), GetSystemMetrics(SM_CYDRAG)) };
@@ -512,7 +526,7 @@ pub(crate) unsafe fn handle_lbutton_up(
         if let (Some(pressed), Some(released)) = (pressed, released_on)
             && pressed == released
         {
-            if PtInRect(&state.layouts[pressed].close_btn_rect, pt).as_bool() {
+            if hits_close_button(state, pressed, pt) {
                 // ×ボタンクリック → 親に閉じるメッセージを送信
                 if let Ok(parent) = GetParent(window) {
                     let ctrl_id = GetWindowLongPtrW(window, GWLP_ID) as i32;
@@ -687,6 +701,14 @@ mod tests {
         TabState {
             client_width: 400,
             layouts,
+            items: (0..3)
+                .map(|_| super::super::state::TabItem {
+                    caption: String::new(),
+                    icon: None,
+                    loading: false,
+                    locked: false,
+                })
+                .collect(),
             geometry: super::super::scroll::StripGeometry {
                 viewport_left: 0,
                 viewport_right: 400,
@@ -700,6 +722,26 @@ mod tests {
 
     fn pt(x: i32) -> POINT {
         POINT { x, y: 16 }
+    }
+
+    /// ロック中のタブ（#1395）の × 矩形は当たらない。× を出していない
+    /// （[`draw_tab`](super::renderer::draw_tab)）ので、素の矩形判定のままだと見えていない
+    /// × を押した扱いになる。
+    #[test]
+    fn locked_tab_close_button_not_hit() {
+        let mut state = strip_of_three(0);
+        // タブ 1（[100,200)）をロック中にする。
+        state.items[1].locked = true;
+
+        let close_rect_center = pt(150);
+        assert!(
+            !hits_close_button(&state, 1, close_rect_center),
+            "ロック中のタブでは × に当たらない"
+        );
+        assert!(
+            hits_close_button(&state, 0, pt(50)),
+            "対照: ロックされていないタブの × には当たる"
+        );
     }
 
     /// 別のタブの上でだけ切り替わる。**選択中のタブは対象外**——切り替える先が無いのに加えて、

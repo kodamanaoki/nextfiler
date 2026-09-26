@@ -473,7 +473,9 @@ impl DirWatcherController {
         if closes_tab && DirWatcherController::close_gone_tab(state, window, pane_index) {
             return;
         }
-        NavigationController::navigate_to_path(state, window, pane_index, ancestor, None);
+        NavigationController::navigate_to_path_as_fallback(
+            state, window, pane_index, ancestor, None,
+        );
     }
 
     /// 消えたフォルダーを表示していたタブを閉じる (#1991)。実際に閉じたら `true`。
@@ -1867,6 +1869,33 @@ mod tests {
             paths[0],
             VirtualPath::from_physical(PathBuf::from("C:\\")),
             "残るのは消えていない側のタブ（閉じたのは `D:\\one` の 1 枚）"
+        );
+    }
+
+    /// **ロック中のタブ（#1395）は自動でも閉じない。** `close_tabs` がロック中の対象を除外して
+    /// 空になり `false` を返すので、`close_gone_tab` も `false` を返し、呼び出し元
+    /// （`apply_fallback`）は「閉じられなかった」場合の分岐——祖先への移動——へ流れる。
+    #[test]
+    fn gone_folder_on_locked_tab_falls_back_to_ancestor() {
+        use crate::domain::config::WATCH_ON_FOLDER_GONE_CLOSE_TAB;
+
+        let mut state = state_with_action(Some(WATCH_ON_FOLDER_GONE_CLOSE_TAB));
+        // アクティブタブ（消えた `D:\one`）をロックする。
+        state.ui.pane_manager.panes[0].tabs[1].attrs.locked = true;
+
+        DirWatcherController::apply_fallback(&mut state, HWND(std::ptr::null_mut()), 0, ancestor);
+
+        assert_eq!(
+            tab_paths(&state).len(),
+            2,
+            "ロック中のタブは閉じられないので枚数は変わらない"
+        );
+        assert!(
+            state.ui.pane_manager.panes[0]
+                .active_tab()
+                .in_flight_listing
+                .is_some(),
+            "閉じられないぶん、祖先への列挙が投入される"
         );
     }
 

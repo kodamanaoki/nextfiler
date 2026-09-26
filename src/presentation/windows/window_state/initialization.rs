@@ -2,7 +2,7 @@ use super::layout_state::{LayoutState, sanitize_splitter_pos};
 use super::pane_manager::PaneManager;
 use super::search_state::SearchState;
 use super::startup_tabs::{
-    PaneSide, StartupTabs, WindowOpen, resolve_startup_folder, startup_tabs,
+    PaneSide, StartupTab, StartupTabs, WindowOpen, resolve_startup_folder, startup_tabs,
 };
 use super::state::{UIState, WindowNotifiers, WindowServices, WindowState};
 use super::theme_state::ThemeState;
@@ -165,7 +165,7 @@ impl WindowState {
         // `CreateFileW` が数十秒返らず、ウィンドウが出るまで固まる）はそちらに書いてある。
         let make_pane = |start: &StartupTabs| {
             let mut p = Pane::new(
-                start.tabs[0].clone(),
+                start.tabs[0].path.clone(),
                 fs.clone(),
                 shell_fs.clone(),
                 cloud_fs.clone(),
@@ -177,9 +177,15 @@ impl WindowState {
                 factory.clone_box(),
                 providers.clone(),
             );
-            for path in start.tabs.iter().skip(1) {
-                p.add_tab(path.clone());
+            p.active_tab_mut().attrs = start.tabs[0].attrs;
+            for tab in start.tabs.iter().skip(1) {
+                let index = p.add_tab(tab.path.clone());
+                if let Some(t) = p.tabs.get_mut(index) {
+                    t.attrs = tab.attrs;
+                }
             }
+            // 帯（タブバー）はこの時点でまだ無い。ロック（#1395）は帯を付けたときの
+            // `Pane::sync_tabs` が属性ごと押し込む（`main_window_initializer`）。
             // `startup_tabs` が範囲内へ丸め済み（タブ数はここで変わらない）。
             // **`set_active_tab_index` ではなく復元用を使う**（#1992）。`Pane::new` が
             // 先頭タブを履歴に積むが、ここでは先頭タブは画面に出ないまま差し替わるので、
@@ -204,10 +210,10 @@ impl WindowState {
                 return pane;
             }
             let raw = &start.tabs[0];
-            let resolved = resolve_startup_folder(raw.clone(), |p| {
+            let resolved = resolve_startup_folder(raw.path.clone(), |p| {
                 pane.active_tab().navigator.is_archive_file(p)
             });
-            if &resolved == raw {
+            if resolved == raw.path {
                 return pane;
             }
             make_pane(&StartupTabs::single(resolved))
@@ -227,9 +233,13 @@ impl WindowState {
                     .tabs
                     .iter()
                     .map(|raw| {
-                        resolve_startup_folder(raw.clone(), |p| {
+                        let path = resolve_startup_folder(raw.path.clone(), |p| {
                             pane.active_tab().navigator.is_archive_file(p)
-                        })
+                        });
+                        StartupTab {
+                            path,
+                            attrs: raw.attrs,
+                        }
                     })
                     .collect();
                 if resolved == tabs.tabs {

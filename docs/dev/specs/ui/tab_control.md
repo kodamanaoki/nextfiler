@@ -66,10 +66,11 @@ OS 標準の `SysTabControl32` は使用せず、GDI で全描画します。
 | `caption` | `String` | タブに表示するテキスト |
 | `icon` | `Option<HICON>` | タブアイコン（省略可） |
 | `loading` | `bool` | ディレクトリ列挙中か（#679）。立っている間はアイコンの代わりにスピナーを描く |
+| `locked` | `bool` | タブがロック中か（#1395）。× の代わりに錠を描き、× の当たり判定を立てない |
 
 アイコンの所有権は `TabControl` が保持します。タブ削除時・アイコン差し替え時・`Drop` 時に `DestroyIcon` が呼ばれます。
 
-`loading` は index ではなく**項目**に持たせます。タブの増減・並べ替え（#901）で `items` ごと動くため、追随の規則を別途書かずに済みます。
+`loading` と `locked` は index ではなく**項目**に持たせます。タブの増減・並べ替え（#901）で `items` ごと動くため、追随の規則を別途書かずに済みます。
 
 ---
 
@@ -243,6 +244,13 @@ OS 標準の `SysTabControl32` は使用せず、GDI で全描画します。
 
 ペン幅: `(dpi × 2 / 96).max(2)` px（96dpi で 2px）
 
+**ロック中のタブ（`TabItem::locked`, #1395）は × を描かず、同じ矩形に錠のグリフ**
+（Segoe Fluent Icons `U+E72E`、`glyph_icon::icon_font`）を通常色（`tab_close_normal_color`）で描きます。
+hover の面・警告色への寄せは出しません——押しても閉じないので、押せそうに見せないためです。
+当たり判定も同じ規則で、`event_handler::hits_close_button` がロック中のタブでは常に偽を返します
+（hover の追跡と `WM_LBUTTONUP` の両方がここを通る）。錠の上で左クリックするとタブの選択になります。
+値の出どころは `Tab::attrs.locked` で、`Pane::sync_tab_locks` / `TabControlOperation::set_tab_locked` が押し込みます。
+
 ### 6.6.1 ドラッグ中の描画（#901）
 
 ドラッグ並べ替えの進行中は `layouts` を作り直さず、描画時に平行移動して見せます。
@@ -345,6 +353,9 @@ OS 標準の `SysTabControl32` は使用せず、GDI で全描画します。
 
 `WM_MBUTTONUP` でカーソル下のタブに `AppMessage::CloseTab` を送信します。判定は 8.0 の `tab_at` なので、帯の付属物の上や窓の外では何も閉じません。
 
+ロック中のタブ（#1395）でも帯は `CloseTab` を送ります。拒否と警告トーストは受信側（`PaneLifecycleController::close_tab`）の仕事で、
+`Ctrl+F4` と右クリックメニューも同じ規則に揃えるためです（[コマンド仕様](../operations/commands.md#タブをロック)）。
+
 ### 8.3 ホバー
 
 `WM_MOUSEMOVE` でホバー中タブ・クローズボタン・+ ボタン・シェブロンを特定し、変化があれば再描画します。
@@ -434,7 +445,7 @@ OS 標準の `SysTabControl32` は使用せず、GDI で全描画します。
 
 ### 8.9 右クリックメニュー（#1734）
 
-タブを右クリックすると、**押したタブ**を対象にしたメニューが出ます。中身は「新しいタブ / タブを複製 / タブを閉じる / 他のタブを閉じる / 左のタブをすべて閉じる / 右のタブをすべて閉じる / 閉じたタブを開き直す（#1343）」で、末尾に `context_menus = ["tab"]` を書いたユーザーコマンド（#1440）が並びます。「閉じたタブを開き直す」は閉じたタブの記録（`PaneManager::closed_tabs`）が空なら淡色で、押すと**押したバーのペイン**へ開きます（[コマンド仕様](../operations/commands.md#閉じたタブを開き直す)）。
+タブを右クリックすると、**押したタブ**を対象にしたメニューが出ます。中身は「新しいタブ / タブを複製 / タブをロック（#1395。押したタブのロックをチェックで示す）/ タブを閉じる / 他のタブを閉じる / 左のタブをすべて閉じる / 右のタブをすべて閉じる / 閉じたタブを開き直す（#1343）」で、末尾に `context_menus = ["tab"]` を書いたユーザーコマンド（#1440）が並びます。「閉じたタブを開き直す」は閉じたタブの記録（`PaneManager::closed_tabs`）が空なら淡色で、押すと**押したバーのペイン**へ開きます（[コマンド仕様](../operations/commands.md#閉じたタブを開き直す)）。
 
 **この帯は `WM_RBUTTONDOWN` も `WM_CONTEXTMENU` も自分では扱いません。** 既定処理（`DefWindowProc`）が `WM_RBUTTONUP` から `WM_CONTEXTMENU` を生み、それを親へ転送します。帯はメインウィンドウの直接の子（`main_window_initializer`）なので、一覧・ツリー・列ヘッダーと**同じ入口**（`MainWindowActions::handle_wm_context_menu`）に `hwnd_target` = 帯で届きます。組み立ては `main_window_actions::show_tab_context_menu` です。
 
