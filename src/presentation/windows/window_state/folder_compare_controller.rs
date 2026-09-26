@@ -6,19 +6,50 @@
 //!
 //! 判定は [`folder_compare`](crate::application::folder_compare) が持ち、ここは
 //! 「どのペインを比較相手にするか」「ダイアログをどう挟むか」だけを担う。
+//!
+//! 「内容が一致」（#1349）を選んだときだけは読み取りを伴うので、同名・同サイズの組を
+//! `ContentCompareJob` へ投げて戻り、完了通知（`op_type = COMPARE_CONTENT`）で続きをやる
+//! （[`FolderCompareController::on_content_compare_complete`]）。結果は索引へ記録してから
+//! 同期の条件と同じ 1 本のマーク経路（[`FolderCompareController::apply_marks`]）を通す。
 
-use super::{StatusUiController, WindowState, popup_host};
-use crate::application::folder_compare::{CompareCriteria, FolderIndex};
+use super::{FileOperationController, OpLabel, StatusUiController, WindowState, popup_host};
+use crate::application::folder_compare::{
+    CompareCriteria, ContentComparePair, ContentCompareResult, FolderIndex,
+};
+use crate::application::roles_updater::ViewId;
+use crate::domain::FileSystem;
+use crate::domain::error::AppError;
 use crate::domain::file_system::FileType;
+use crate::domain::virtual_path::VirtualPath;
+use crate::presentation::components::toast_notification::ToastOptions;
 use crate::presentation::dialogs::service::DialogService;
 use crate::presentation::windows::main_window::app_message::{
     AppMessage, ModalDialogKind, post_app_message,
 };
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Gdi::HFONT;
 
 pub struct FolderCompareController;
+
+/// 内容比較ジョブ（#1349）の完了で引く情報。
+///
+/// マークは**投入した時点の一覧**に付けるものなので、その一覧を指し示す材料（ペイン・タブの
+/// `view_id`・パス）を抱えておき、完了時に照合する。比較中に別のフォルダーへ移っていたら、
+/// 同じ名前の別物へマークを付けることになるため付けない。
+pub struct PendingCompareMark {
+    /// ジョブの収集先（内容が一致した自ペイン側の名前と、読めなかった組の数）。
+    pub collected: Arc<Mutex<ContentCompareResult>>,
+    /// 逆ペインを畳んだ索引。完了時に一致した名前を記録してからマークに使う。
+    pub index: FolderIndex,
+    pub criteria: CompareCriteria,
+    /// マークを付ける側のペイン。
+    pub active_index: usize,
+    /// 投入時のアクティブタブ。
+    pub view_id: ViewId,
+    /// 投入時の自ペインのパス。
+    pub path: VirtualPath,
+}
 
 /// 条件ダイアログを開く前（区間 1）に揃えた材料（#1942）。
 ///
@@ -35,6 +66,10 @@ struct CompareRequest {
     initial: CompareCriteria,
     font: HFONT,
     dialog_service: Arc<dyn DialogService>,
+    /// 内容比較（#1349）で両側を開く FS。**索引を畳んだのと同じ時点**で取る——モーダル中に
+    /// ペインが動いても、比べる相手は索引の中身と食い違わない。
+    own_fs: Arc<dyn FileSystem>,
+    other_fs: Arc<dyn FileSystem>,
 }
 
 impl FolderCompareController {
@@ -70,8 +105,6 @@ impl FolderCompareController {
     ///
     /// 2 ペイン表示でなければ toast で知らせて `None`（比較相手が無いため）。
     fn compare_request(state: &mut WindowState) -> Option<CompareRequest> {
-        use crate::presentation::components::toast_notification::ToastOptions;
-
         if state.ui.pane_manager.panes.len() < 2 {
             if let Some(toast) = &mut state.ui.toast_manager {
                 toast.show(ToastOptions::warning(crate::fl!(
@@ -108,6 +141,8 @@ impl FolderCompareController {
             initial: state.ui.ui_components.compare_criteria.unwrap_or_default(),
             font: state.ui.theme_state.ui_font.unwrap_or_default(),
             dialog_service: state.services.dialog_service.clone(),
+            own_fs: state.ui.pane_manager.panes[active_index].get_current_fs(),
+            other_fs: other_pane.get_current_fs(),
         })
     }
 
@@ -123,8 +158,6 @@ impl FolderCompareController {
     ///
     /// UI スレッドから呼ぶこと。`window` はメインウィンドウであること。
     pub(crate) unsafe fn open_compare_dialog(window: HWND) {
-        use crate::presentation::components::toast_notification::ToastOptions;
-
         // --- 1. 開く前: 必要な値を取り出して借用を閉じる ---
         let Some(request) =
             (unsafe { popup_host::state_of(window) }).and_then(Self::compare_request)
@@ -138,6 +171,8 @@ impl FolderCompareController {
             initial,
             font,
             dialog_service,
+            own_fs,
+            other_fs,
         } = request;
 
         // --- 2. モーダル中: `WindowState` の借用はゼロ ---
@@ -154,6 +189,167 @@ impl FolderCompareController {
         // 選んだ条件は次回の初期値として覚える（同じ条件で別フォルダーを見ていく用途が主）。
         state.ui.ui_components.compare_criteria = Some(criteria);
 
+        // 「内容が一致」は比べる組が 1 つでもあればジョブへ回し、マークは完了時にまとめて
+        // 付ける（同期の条件だけ先に付けると、件数のトーストが 2 回に割れ、途中で中止したときに
+        // 半分だけマークされた状態が残る）。組が無ければ読むものが無いので、この場で付ける。
+        let index = if criteria.content_equal {
+            match Self::start_content_compare(
+                state,
+                ContentCompareStart {
+                    active_index,
+                    index,
+                    criteria,
+                    own_fs,
+                    other_fs,
+                },
+            ) {
+                Ok(()) => return,
+                Err(index) => index,
+            }
+        } else {
+            index
+        };
+        Self::apply_marks(state, active_index, &index, criteria, 0);
+    }
+
+    /// 内容比較（#1349）の組を集めてジョブを投入する。
+    ///
+    /// 組は**自ペインで見えている行**のうち、逆ペインに同名・同サイズのファイルがあるもの
+    /// （[`FolderIndex::content_counterpart`]）。マークと同じく即時フィルターで隠れた行は
+    /// 対象にしない——読まずに済むものを読まない。
+    ///
+    /// 投入したら `Ok(())`。組が 0 件・ビューが無い・投入できなかったときは索引を返し
+    /// （`Err(index)`）、呼び出し側がその場でマークする。
+    fn start_content_compare(
+        state: &mut WindowState,
+        start: ContentCompareStart,
+    ) -> Result<(), FolderIndex> {
+        let ContentCompareStart {
+            active_index,
+            index,
+            criteria,
+            own_fs,
+            other_fs,
+        } = start;
+        let Some(pane) = state.ui.pane_manager.panes.get(active_index) else {
+            return Err(index);
+        };
+        let tab = pane.active_tab();
+        let Some(view) = tab.list_view.as_ref() else {
+            return Err(index);
+        };
+        let mut pairs = Vec::new();
+        view.for_each_item(&mut |_, _, item| {
+            if let Some(other) = index.content_counterpart(item) {
+                pairs.push(ContentComparePair {
+                    name: item.name.clone(),
+                    own_path: item.path.clone(),
+                    other_path: other.path.to_path_buf(),
+                    size: item.size,
+                });
+            }
+        });
+        if pairs.is_empty() {
+            return Err(index);
+        }
+        let view_id = tab.view_id;
+        let path = pane.get_current_path().clone();
+
+        let collected = Arc::new(Mutex::new(ContentCompareResult::default()));
+        let job_collected = collected.clone();
+        state.ui.current_op_label = Some(OpLabel::new(crate::fl!("op-compare-content-title")));
+        // 採番された JobId に待ち情報を紐付けるため、投入したものをクロージャの外へ持ち出す
+        // （重複ファイル検索と同じ）。Undo 文脈は登録しない（読むだけで何も変えない）。
+        let mut submitted = None;
+        FileOperationController::with_job_manager_history(state, None, |jm| {
+            let id = jm.request_content_compare(pairs, own_fs, other_fs, job_collected);
+            submitted = Some(id);
+            Some(id)
+        });
+        let Some(id) = submitted else {
+            return Err(index);
+        };
+        state.ui.pending_compare_mark.insert(
+            id,
+            PendingCompareMark {
+                collected,
+                index,
+                criteria,
+                active_index,
+                view_id,
+                path,
+            },
+        );
+        Ok(())
+    }
+
+    /// 内容比較ジョブ（#1349）の完了で、一致した組を索引へ記録してからマークする。
+    ///
+    /// 呼び出し側（`FileOperationController`）が進捗ダイアログを閉じたあとに呼ぶ。
+    ///
+    /// - **中止**: 何もマークしない（トーストで知らせる）。途中までの結果で付けると、調べて
+    ///   いない組が「一致しない」側に紛れる。
+    /// - **その他の失敗**: エラー通知は汎用経路が出すので、ここは何もしない。
+    /// - **投入後に一覧が変わった**（別のペイン配置・タブ・フォルダー）: 付けない。名前で
+    ///   付けるので、別のフォルダーの同名ファイルへマークが飛ぶ。
+    pub fn on_content_compare_complete(
+        state: &mut WindowState,
+        pending: PendingCompareMark,
+        result: &Result<(), AppError>,
+    ) {
+        match result {
+            Ok(()) => {}
+            Err(AppError::OperationCancelled) => {
+                Self::toast(
+                    state,
+                    ToastOptions::info(crate::fl!("toast-compare-cancelled")),
+                );
+                return;
+            }
+            Err(_) => return,
+        }
+        let PendingCompareMark {
+            collected,
+            mut index,
+            criteria,
+            active_index,
+            view_id,
+            path,
+        } = pending;
+        let unchanged = state
+            .ui
+            .pane_manager
+            .panes
+            .get(active_index)
+            .is_some_and(|pane| {
+                pane.active_tab().view_id == view_id && *pane.get_current_path() == path
+            });
+        if !unchanged {
+            Self::toast(
+                state,
+                ToastOptions::warning(crate::fl!("toast-compare-view-changed")),
+            );
+            return;
+        }
+        let outcome = std::mem::take(&mut *collected.lock().unwrap_or_else(|e| e.into_inner()));
+        for name in &outcome.equal {
+            index.record_content_equal(name);
+        }
+        Self::apply_marks(state, active_index, &index, criteria, outcome.unreadable);
+    }
+
+    /// 条件に該当する行をマークし、件数を知らせる。同期の条件だけのときも、内容比較の完了後も
+    /// ここを通る（判定の分岐を 1 本に保つ）。
+    ///
+    /// `unreadable` は内容比較で読めなかった組の数。0 でなければ別のトーストで知らせる——
+    /// それらは「一致しない」と確かめたのではなく、確かめられなかっただけなので。
+    fn apply_marks(
+        state: &mut WindowState,
+        active_index: usize,
+        index: &FolderIndex,
+        criteria: CompareCriteria,
+        unreadable: usize,
+    ) {
         let Some(active_view) = state
             .ui
             .pane_manager
@@ -163,7 +359,7 @@ impl FolderCompareController {
         else {
             return;
         };
-        active_view.mark_by_compare(&index, criteria);
+        active_view.mark_by_compare(index, criteria);
 
         // 該当 0 件のときは画面が何も変わらず「効いていない」ように見えるため、件数を必ず出す。
         let mut matched = 0usize;
@@ -172,14 +368,33 @@ impl FolderCompareController {
                 matched += 1;
             }
         });
-        if let Some(toast) = &mut state.ui.toast_manager {
-            toast.show(ToastOptions::info(crate::fl!(
-                "toast-compare-marked",
-                count = matched
-            )));
+        Self::toast(
+            state,
+            ToastOptions::info(crate::fl!("toast-compare-marked", count = matched)),
+        );
+        if unreadable > 0 {
+            Self::toast(
+                state,
+                ToastOptions::warning(crate::fl!("toast-compare-unreadable", count = unreadable)),
+            );
         }
         StatusUiController::update_status_bar(state);
     }
+
+    fn toast(state: &mut WindowState, options: ToastOptions) {
+        if let Some(toast) = &mut state.ui.toast_manager {
+            toast.show(options);
+        }
+    }
+}
+
+/// [`FolderCompareController::start_content_compare`] の材料。
+struct ContentCompareStart {
+    active_index: usize,
+    index: FolderIndex,
+    criteria: CompareCriteria,
+    own_fs: Arc<dyn FileSystem>,
+    other_fs: Arc<dyn FileSystem>,
 }
 
 #[cfg(test)]

@@ -12,7 +12,9 @@ use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::components::menu;
 use crate::presentation::components::specs::{DriveBarOperation, ListViewOperation};
 
-use crate::presentation::windows::window_state::{FolderSyncController, PendingSync, WindowState};
+use crate::presentation::windows::window_state::{
+    FolderCompareController, FolderSyncController, PendingSync, WindowState,
+};
 use crate::tests::mocks::{
     CallLog, CapturingListNotifier, MockDialogService, MockFactory, MockFileSystem, MockToolbar,
     PaneCapturingListNotifier,
@@ -1484,6 +1486,206 @@ fn compare_mark_is_inert_in_single_pane_view() {
     assert!(
         dialogs.compare_other_path.lock().unwrap().is_none(),
         "シングルペインでは条件ダイアログを出さないべき"
+    );
+}
+
+// ---- フォルダー比較マークの条件拡充（#1349）----
+
+fn criteria_only(set: impl FnOnce(&mut CompareCriteria)) -> CompareCriteria {
+    let mut c = CompareCriteria {
+        missing: false,
+        newer: false,
+        size_differs: false,
+        exists: false,
+        same_name_size: false,
+        content_equal: false,
+    };
+    set(&mut c);
+    c
+}
+
+/// 読まない条件だけならジョブを投げず、その場でマークする。
+#[test]
+fn compare_mark_without_content_condition_marks_at_once() {
+    let (mut setup, dialogs) = setup_compare_panes();
+    dialogs.push_compare_result(Some(criteria_only(|c| c.exists = true)));
+
+    with_modal_pump(&mut setup.state, |s, w| {
+        FileOpsHandler::handle(w, s, menu::IDM_COMPARE_MARK as u32)
+    });
+
+    assert!(
+        !is_checked(&setup, 0, 1),
+        "逆ペインに無い項目は「ある」に該当しないべき"
+    );
+    assert!(is_checked(&setup, 0, 2), "両方にある項目はマークされるべき");
+    assert!(is_checked(&setup, 0, 3), "両方にある項目はマークされるべき");
+    assert!(setup.state.ui.pending_compare_mark.is_empty());
+}
+
+/// 左右で実体の違う同名ファイルを並べる。a.txt は内容一致、b.txt は同サイズで内容違い、
+/// c.txt はサイズ違い（内容比較の対象外）。
+fn setup_content_compare_panes() -> (TestSetup, Arc<MockDialogService>) {
+    let mut setup = TestSetup::new();
+    setup.make_dual_panes("C:\\test_dir");
+    let dialogs = setup.attach_dialog_service();
+    let file_at = |setup: &TestSetup, dir: &str, name: &str, data: &[u8]| {
+        let path = std::path::PathBuf::from(dir).join(name);
+        setup.fs.set_read_data(path.clone(), data.to_vec());
+        FileItem::new(
+            name.to_string(),
+            path,
+            FileType::File,
+            data.len() as u64,
+            None,
+            0,
+        )
+    };
+    let active = vec![
+        parent_dir_item(),
+        file_at(&setup, r"C:\left", "a.txt", b"abc"),
+        file_at(&setup, r"C:\left", "b.txt", b"abc"),
+        file_at(&setup, r"C:\left", "c.txt", b"abc"),
+    ];
+    let other = vec![
+        parent_dir_item(),
+        file_at(&setup, r"C:\right", "a.txt", b"abc"),
+        file_at(&setup, r"C:\right", "b.txt", b"abd"),
+        file_at(&setup, r"C:\right", "c.txt", b"abcd"),
+    ];
+    setup.attach_list_views(active, other);
+    (setup, dialogs)
+}
+
+/// 「内容が一致」は同名・同サイズの組だけをジョブで比べ、完了後に一致したものだけをマークする。
+///
+/// 左右のパスを別にしてあるので、比較の相手を取り違える（自分自身と比べる）と b.txt まで
+/// 一致に見えて落ちる。
+#[test]
+fn compare_mark_by_content_marks_only_identical_files_after_the_job() {
+    let (mut setup, dialogs) = setup_content_compare_panes();
+    let (notifier, _rx) = setup.attach_job_manager_capturing();
+    dialogs.push_compare_result(Some(criteria_only(|c| c.content_equal = true)));
+
+    with_modal_pump(&mut setup.state, |s, w| {
+        FileOpsHandler::handle(w, s, menu::IDM_COMPARE_MARK as u32)
+    });
+    // ジョブが終わるまではマークしない。
+    assert!(!is_checked(&setup, 0, 1));
+    let id = *setup
+        .state
+        .ui
+        .pending_compare_mark
+        .keys()
+        .next()
+        .expect("内容比較ジョブの待ち情報が登録されるべき");
+    notifier.wait_for_completion(crate::application::job_manager::file_op::COMPARE_CONTENT);
+    let pending = setup.state.ui.pending_compare_mark.remove(&id).unwrap();
+    FolderCompareController::on_content_compare_complete(&mut setup.state, pending, &Ok(()));
+
+    assert!(
+        is_checked(&setup, 0, 1),
+        "内容が一致する a.txt はマークされるべき"
+    );
+    assert!(
+        !is_checked(&setup, 0, 2),
+        "内容の違う b.txt はマークしないべき"
+    );
+    assert!(
+        !is_checked(&setup, 0, 3),
+        "サイズの違う c.txt はマークしないべき"
+    );
+}
+
+/// 同名・同サイズの組が 1 つも無ければ、読むものが無いのでジョブを投げずに済ませる。
+#[test]
+fn compare_mark_by_content_without_pairs_does_not_submit_a_job() {
+    let (mut setup, dialogs) = setup_compare_panes();
+    // `..` 以外の全行が逆ペインに無い名前。
+    setup.attach_list_views(
+        vec![parent_dir_item(), compare_item("only.txt", 10, 100)],
+        vec![parent_dir_item(), compare_item("other.txt", 10, 100)],
+    );
+    dialogs.push_compare_result(Some(criteria_only(|c| {
+        c.content_equal = true;
+        c.missing = true;
+    })));
+
+    with_modal_pump(&mut setup.state, |s, w| {
+        FileOpsHandler::handle(w, s, menu::IDM_COMPARE_MARK as u32)
+    });
+
+    assert!(setup.state.ui.pending_compare_mark.is_empty());
+    assert!(is_checked(&setup, 0, 1), "ほかの条件はその場で効くべき");
+}
+
+/// 完了時の待ち情報を手で組む（`view_id` とパスは引数で上書きする）。
+fn pending_compare_mark(
+    setup: &TestSetup,
+    path: VirtualPath,
+    equal: &[&str],
+) -> crate::presentation::windows::window_state::PendingCompareMark {
+    use crate::application::folder_compare::{ContentCompareResult, FolderIndex};
+    use crate::domain::file_system::NameEquivalence;
+    use crate::domain::timestamp_tolerance::TimestampTolerance;
+    let mut index = FolderIndex::new(NameEquivalence::IgnoreCase, TimestampTolerance::default());
+    setup.state.ui.pane_manager.panes[1]
+        .active_tab()
+        .list_view
+        .as_ref()
+        .unwrap()
+        .for_each_unfiltered_item(&mut |item| index.add(item));
+    crate::presentation::windows::window_state::PendingCompareMark {
+        collected: Arc::new(Mutex::new(ContentCompareResult {
+            equal: equal.iter().map(|s| s.to_string()).collect(),
+            unreadable: 0,
+        })),
+        index,
+        criteria: criteria_only(|c| c.content_equal = true),
+        active_index: 0,
+        view_id: setup.state.ui.pane_manager.panes[0].active_tab().view_id,
+        path,
+    }
+}
+
+/// 比較中に一覧が別のフォルダーへ移っていたら付けない。名前で付けるので、移った先の同名
+/// ファイルへマークが飛ぶ。
+#[test]
+fn compare_mark_by_content_skips_marking_when_the_view_moved() {
+    let (mut setup, _dialogs) = setup_content_compare_panes();
+    let elsewhere = VirtualPath::from_physical(std::path::PathBuf::from(r"C:\elsewhere"));
+    let pending = pending_compare_mark(&setup, elsewhere, &["a.txt"]);
+
+    FolderCompareController::on_content_compare_complete(&mut setup.state, pending, &Ok(()));
+
+    assert!(
+        !is_checked(&setup, 0, 1),
+        "一覧が変わっていたらマークしないべき"
+    );
+}
+
+/// 中止したジョブの結果ではマークしない（調べていない組が「一致しない」側に紛れる）。
+/// 同じ待ち情報で `Ok` なら付くことも確かめ、照合の材料が正しいことを担保する。
+#[test]
+fn compare_mark_by_content_does_not_mark_when_cancelled() {
+    let (mut setup, _dialogs) = setup_content_compare_panes();
+    let here = setup.state.ui.pane_manager.panes[0]
+        .get_current_path()
+        .clone();
+
+    let pending = pending_compare_mark(&setup, here.clone(), &["a.txt"]);
+    FolderCompareController::on_content_compare_complete(
+        &mut setup.state,
+        pending,
+        &Err(crate::domain::error::AppError::OperationCancelled),
+    );
+    assert!(!is_checked(&setup, 0, 1), "中止したらマークしないべき");
+
+    let pending = pending_compare_mark(&setup, here, &["a.txt"]);
+    FolderCompareController::on_content_compare_complete(&mut setup.state, pending, &Ok(()));
+    assert!(
+        is_checked(&setup, 0, 1),
+        "同じ材料で完了すればマークされるべき"
     );
 }
 
