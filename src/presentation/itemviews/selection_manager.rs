@@ -274,6 +274,12 @@ pub struct SelectionManager {
     /// 直前に [`Self::extend_checks_over_range`] を適用した範囲 `(lo, hi)`。[`Self::range_base`] と
     /// 同じ規則で失効する。前回範囲との差分だけを動かすための記憶。
     range_applied: Option<(usize, usize)>,
+    /// 範囲マーク（#1346）の起点。**中身は安定 ID**（[`ItemModel::stable_id`](crate::application::item_model::ItemModel::stable_id)
+    /// の戻り値）であって表示 index ではない——並べ替え・差分適用を挟んでも同じ項目を指し続ける
+    /// ため。解決は呼び出し側が [`ItemModel::visible_index_of`](crate::application::item_model::ItemModel::visible_index_of)
+    /// で行う（引けなければ起点なし扱い）。[`Self::reset`] で消す。[`Self::set_count`] /
+    /// [`Self::remap`] では触らない（安定 ID なので並びが変わっても失効させる理由がない）。
+    mark_anchor: Option<usize>,
 }
 
 impl SelectionManager {
@@ -410,6 +416,17 @@ impl SelectionManager {
         self.set_anchor(None);
         self.sel_mut().clear();
         self.checked_mut().clear();
+        self.mark_anchor = None;
+    }
+
+    /// 範囲マーク（#1346）の起点を設定する。`id` は安定 ID（表示 index ではない）。
+    pub fn set_mark_anchor(&mut self, id: Option<usize>) {
+        self.mark_anchor = id;
+    }
+
+    /// 範囲マーク（#1346）の起点（安定 ID）。
+    pub fn mark_anchor(&self) -> Option<usize> {
+        self.mark_anchor
     }
 
     /// アイテム総数。
@@ -917,6 +934,16 @@ mod tests {
         assert_eq!(m.checked_indices(), vec![3]);
         m.clear_checks();
         assert!(!m.has_any_checked());
+    }
+
+    /// `reset()`（一覧差し替え）は範囲マーク（#1346）の起点も消す。
+    #[test]
+    fn reset_clears_mark_anchor() {
+        let mut m = manager(10);
+        m.set_mark_anchor(Some(3));
+        assert_eq!(m.mark_anchor(), Some(3));
+        m.reset();
+        assert_eq!(m.mark_anchor(), None);
     }
 
     #[test]
