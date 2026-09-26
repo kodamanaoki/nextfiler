@@ -1167,19 +1167,21 @@ fn tail_names(src: &Path, depth: usize) -> Vec<String> {
 ///
 /// [`TopLevels::owner_of`] と同じ同一性判定（表記違いを [`match_key`] で吸収）で owner を
 /// 引き当て、宛先直下での名前（owner が指定名（`copy_name`。[`intended_dest`] と同じ規則）を
-/// 持っていればそれ、無ければ**実名** `file_name()`）を `dest_dir` の下へ足し、owner から
+/// 持っていればそれ、無ければ `src` 側（シェルが通知した長形）の**実名**）を `dest_dir` の下へ足し、owner から
 /// `src` までの中間セグメントをそのまま積む。
 ///
 /// `src` がどの投入時トップレベル項目にも属さなければ [`None`]（本来起こらないが、起きたときに
 /// 他人の配下を推測で指すよりは何も照会しない側を選ぶ）。
 fn expected_dest(top_levels: &TopLevels, dest_dir: &Path, src: &Path) -> Option<PathBuf> {
     let (top, depth) = top_levels.owner_of(src)?;
-    let top_name = match &top.1 {
-        Some(name) => std::ffi::OsStr::new(name.as_str()),
-        None => top.0.file_name()?,
-    };
+    let mut names = tail_names(src, depth).into_iter();
+    // owner の名前は `src` 側（シェルが通知した長形の実名）から取る。`top.0` は選択時の表記の
+    // ままで、8.3 短縮名（`LONGFI~1.TXT`）や大文字小文字違いがありうる——そこから組むと
+    // シェルが実際に扱う宛先とは別のパスを照会する（PR#2286 のレビュー指摘 P2）。
+    let real_top_name = names.next()?;
+    let top_name = top.1.clone().unwrap_or(real_top_name);
     let mut dest = dest_dir.join(top_name);
-    for seg in tail_names(src, depth).into_iter().skip(1) {
+    for seg in names {
         dest = dest.join(seg);
     }
     Some(dest)
@@ -2170,6 +2172,20 @@ mod tests {
             Path::new("C:\\src\\box\\inner\\b.txt"),
         );
         assert_eq!(dest, Some(PathBuf::from("C:\\dest\\box\\inner\\b.txt")));
+    }
+
+    /// 指定名が無いとき、宛先直下の名前は**選択時の表記ではなくシェルが通知した `src` 側の
+    /// 実名**から取る（PR#2286 のレビュー指摘 P2）。選択時の表記は 8.3 短縮名や大文字小文字
+    /// 違いでありうる——ここでは大文字小文字違いで、表記どおりに組むと別のパスを照会する。
+    #[test]
+    fn expected_dest_takes_the_top_level_name_from_the_notified_src() {
+        let tops = unnamed(&["C:\\src\\LONGFI~1.TXT"]);
+        let dest = expected_dest(
+            &tops,
+            Path::new("C:\\dest"),
+            Path::new("C:\\src\\longfi~1.txt"),
+        );
+        assert_eq!(dest, Some(PathBuf::from("C:\\dest\\longfi~1.txt")));
     }
 
     /// どのトップレベル項目にも属さない `src` は組めない。他人の配下を推測で指すより、
