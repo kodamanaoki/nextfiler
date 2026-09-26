@@ -4582,3 +4582,290 @@ impl FileJob for ExportListJob {
         Ok(())
     }
 }
+
+// ============================================================================
+// 内容比較（#1349）
+// ============================================================================
+
+use crate::application::folder_compare::{ContentComparePair, ContentCompareResult};
+
+/// 逆ペインにも同名・同サイズの相手が居るファイルの組を受け取り、内容が一致するかを
+/// バックグラウンドで調べるジョブ（#1349）。
+///
+/// マーク条件の 3 つ目（「内容が一致」）の判定は読み取りを伴うため、他の 2 条件
+/// （`exists` / `same_name_size`。`FolderIndex::diff_of` が索引の材料だけで判定する）とは違い
+/// ジョブに切り出してある。判定結果は [`FolderIndex::record_content_equal`] へ流し込んでから
+/// 通常のマーク経路を通す（UI からの呼び出し・完了処理は presentation 層の担当）。
+///
+/// 読み取りしかしないので `Concurrent` レーン（`DuplicateScanJob` と同じ理由——ファイル操作を
+/// ブロックすべきでない）。比較は `DuplicateScanJob` と同じ SHA-256（[`DUPLICATE_HASH`]）の
+/// 段階比較（先頭 [`PARTIAL_HASH_BYTES`] バイト → 必要なら全体）で、1 組ごとに完結する
+/// （`DuplicateScanJob` のようなサイズ群へのグループ化は無い——組は既に呼び出し側が
+/// 同名・同サイズへ絞り込んで渡してくる）。
+///
+/// **1 件の失敗でバッチを捨てない。** 読めなかった組は `unreadable` へ数えて続行し、
+/// キャンセルのときだけ中断する（中断時は `collected` へ何も書かない——途中結果を
+/// マークに使わせない）。
+pub struct ContentCompareJob {
+    pub pairs: Vec<ContentComparePair>,
+    /// 自ペイン側の出所 FS。
+    pub own_fs: Arc<dyn FileSystem>,
+    /// 逆ペイン側の出所 FS（自ペインと異なりうる。ローカル×クラウド等）。
+    pub other_fs: Arc<dyn FileSystem>,
+    /// 収集先。UI スレッドが完了時に読み出す。
+    pub collected: Arc<Mutex<ContentCompareResult>>,
+}
+
+/// 進捗の記帳（[`ContentCompareJob`] 専用）。`DuplicateProgress` と同じ考え方——各組につき
+/// 「両側のサイズの合計（= `size * 2`）」ぶんを生涯で 1 回だけ積む。先頭段で読んだぶんを
+/// 全体段で読み直しても記帳は 1 回きりなので、割合は単調増加のまま総量へ到達する。
+///
+/// 読めなかった組は記帳が総量に届かないことがあるため、ジョブの最後で総量へ強制的に
+/// 合わせて 1 回報告する（[`ContentCompareJob::execute`]）。
+struct ContentCompareProgress<'a, 'b> {
+    ctx: &'a JobContext<'b>,
+    total_items: usize,
+    total_bytes: u64,
+    /// 記帳済みバイト数。
+    done: AtomicU64,
+    /// 運命が確定した組の数。
+    settled: AtomicUsize,
+}
+
+impl ContentCompareProgress<'_, '_> {
+    /// 現在の記帳量に「読み出し中の組の進み」を足して報告する。
+    fn report(&self, in_flight: u64, name: &str) {
+        (self.ctx.progress)(ProgressInfo {
+            total_items: self.total_items,
+            processed_items: self.settled.load(Ordering::Relaxed),
+            total_bytes: self.total_bytes,
+            processed_bytes: (self.done.load(Ordering::Relaxed) + in_flight).min(self.total_bytes),
+            current_item_name: name.to_string(),
+            byte_scope: ByteProgressScope::Job,
+        });
+    }
+
+    fn credit(&self, bytes: u64) {
+        self.done.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    /// 組 1 件を「調べ終えた」と数え、その場で報告する。
+    fn note_item(&self, name: &str) {
+        self.settled.fetch_add(1, Ordering::Relaxed);
+        self.report(0, name);
+    }
+}
+
+impl ContentCompareJob {
+    /// 1 ファイルを（`limit` があれば先頭だけ）ハッシュする。`DuplicateScanJob::hash_file` と
+    /// 同じ形だが、自ペイン・逆ペインで出所 FS が異なりうるため `fs` を引数で受ける。
+    fn hash_one(
+        fs: &Arc<dyn FileSystem>,
+        path: &Path,
+        limit: Option<u64>,
+        ctx: &JobContext,
+        progress: &dyn Fn(u64),
+    ) -> Result<HashOutcome, AppError> {
+        let mut reader = match limit {
+            Some(l) => fs.open_read_bounded(path, l, Some(ctx.cancellation_token))?,
+            None => fs.open_read(path)?,
+        };
+        hash_stream(
+            reader.as_mut(),
+            &[DUPLICATE_HASH],
+            limit,
+            Some(ctx.cancellation_token),
+            progress,
+        )
+    }
+
+    /// 第 2 段（全体ハッシュ）で 1 組を確定する。先頭ぶんは呼び出し側が既に記帳済みなので、
+    /// ここでは残り（`size - head`）だけを両側ぶん記帳する。
+    fn compare_whole(
+        &self,
+        pair: &ContentComparePair,
+        ctx: &JobContext,
+        p: &ContentCompareProgress,
+        result: &mut ContentCompareResult,
+    ) -> Result<(), AppError> {
+        let head = pair.size.min(PARTIAL_HASH_BYTES);
+
+        let own_outcome = Self::hash_one(&self.own_fs, &pair.own_path, None, ctx, &|n| {
+            p.report(n.saturating_sub(head), &pair.name)
+        });
+        let own_outcome = match own_outcome {
+            Ok(o) => o,
+            Err(AppError::OperationCancelled) => return Err(AppError::OperationCancelled),
+            // 自側が読めなければ結論は「比較できない」で決まる。相手を全量読むのは無駄で、
+            // クラウドなら丸ごと転送することになる。記帳は相手の残りぶんまで済ませる。
+            Err(e) => {
+                log::warn!(
+                    "内容比較の全体ハッシュに失敗: {}: {e}",
+                    pair.own_path.display()
+                );
+                result.unreadable += 1;
+                p.credit(pair.size.saturating_sub(head).saturating_mul(2));
+                return Ok(());
+            }
+        };
+        p.credit(pair.size.saturating_sub(head));
+
+        let other_outcome = Self::hash_one(&self.other_fs, &pair.other_path, None, ctx, &|n| {
+            p.report(n.saturating_sub(head), &pair.name)
+        });
+        if let Err(AppError::OperationCancelled) = other_outcome {
+            return Err(AppError::OperationCancelled);
+        }
+        p.credit(pair.size.saturating_sub(head));
+
+        match other_outcome {
+            Ok(t) => {
+                if own_outcome.get(DUPLICATE_HASH) == t.get(DUPLICATE_HASH) {
+                    result.equal.push(pair.own_path.clone());
+                }
+            }
+            Err(e) => {
+                log::warn!(
+                    "内容比較の全体ハッシュに失敗: {}: {e}",
+                    pair.other_path.display()
+                );
+                result.unreadable += 1;
+            }
+        }
+        Ok(())
+    }
+
+    /// 1 組を段階比較で判定する。`Err(OperationCancelled)` はそのまま呼び出し側へ返す
+    /// （途中結果を `collected` へ書かせないため、ここでは何も積まない）。
+    fn compare_pair(
+        &self,
+        pair: &ContentComparePair,
+        ctx: &JobContext,
+        p: &ContentCompareProgress,
+        result: &mut ContentCompareResult,
+    ) -> Result<(), AppError> {
+        let head = pair.size.min(PARTIAL_HASH_BYTES);
+        p.report(0, &pair.name);
+
+        let own_head = Self::hash_one(
+            &self.own_fs,
+            &pair.own_path,
+            Some(PARTIAL_HASH_BYTES),
+            ctx,
+            &|n| p.report(n.min(head), &pair.name),
+        );
+        let own_outcome = match own_head {
+            Ok(o) => {
+                p.credit(head);
+                Some(o)
+            }
+            Err(AppError::OperationCancelled) => return Err(AppError::OperationCancelled),
+            // 「先頭だけ読めない」形式（RAR。#1094）は読み取り失敗ではない。先頭比較を
+            // 諦めて全体で比べる（下の `None` 分岐）。先頭ぶんはこの後の全体ハッシュで
+            // 必ず読む分なので、ここで記帳しておく（`DuplicateScanJob::hash_heads` と同じ）。
+            Err(AppError::ArchiveEntryTooLarge(_)) => {
+                p.credit(head);
+                None
+            }
+            Err(e) => {
+                log::warn!(
+                    "内容比較の先頭ハッシュに失敗: {}: {e}",
+                    pair.own_path.display()
+                );
+                result.unreadable += 1;
+                p.note_item(&pair.name);
+                return Ok(());
+            }
+        };
+
+        let other_head = Self::hash_one(
+            &self.other_fs,
+            &pair.other_path,
+            Some(PARTIAL_HASH_BYTES),
+            ctx,
+            &|n| p.report(n.min(head), &pair.name),
+        );
+        let other_outcome = match other_head {
+            Ok(o) => {
+                p.credit(head);
+                Some(o)
+            }
+            Err(AppError::OperationCancelled) => return Err(AppError::OperationCancelled),
+            Err(AppError::ArchiveEntryTooLarge(_)) => {
+                p.credit(head);
+                None
+            }
+            Err(e) => {
+                log::warn!(
+                    "内容比較の先頭ハッシュに失敗: {}: {e}",
+                    pair.other_path.display()
+                );
+                result.unreadable += 1;
+                p.note_item(&pair.name);
+                return Ok(());
+            }
+        };
+
+        match (own_outcome, other_outcome) {
+            (Some(own), Some(other)) if own.get(DUPLICATE_HASH) != other.get(DUPLICATE_HASH) => {
+                // 先頭からして違う。全体を読むまでもなく不一致。読まずに済んだ残りも
+                // ここで記帳する——積み残すと、先頭で決着する組が続く間バーが進まず、
+                // 最後の帳尻合わせで一気に跳ねる。
+                p.credit(pair.size.saturating_sub(head).saturating_mul(2));
+            }
+            (Some(own), Some(other)) if !own.truncated && !other.truncated => {
+                // 両側とも打ち切らずに読み切った＝先頭ハッシュが既に全体ハッシュ。
+                result.equal.push(pair.own_path.clone());
+            }
+            _ => {
+                // 先頭が同じだけ（打ち切りあり）か、どちらかが「先頭だけ読めない」対象。
+                // 全体を読んで確かめる。
+                self.compare_whole(pair, ctx, p, result)?;
+            }
+        }
+        p.note_item(&pair.name);
+        Ok(())
+    }
+}
+
+impl FileJob for ContentCompareJob {
+    fn op_type(&self) -> usize {
+        file_op::COMPARE_CONTENT
+    }
+
+    /// 読み取りのみで、他のファイル操作をブロックすべきでない（`DuplicateScanJob` と同じ理由）。
+    fn lane(&self) -> JobLane {
+        JobLane::Concurrent
+    }
+
+    fn execute(&self, ctx: &JobContext) -> Result<(), AppError> {
+        let p = ContentCompareProgress {
+            ctx,
+            total_items: self.pairs.len(),
+            total_bytes: self
+                .pairs
+                .iter()
+                .map(|pair| pair.size.saturating_mul(2))
+                .sum(),
+            done: AtomicU64::new(0),
+            settled: AtomicUsize::new(0),
+        };
+
+        let mut result = ContentCompareResult::default();
+        for pair in &self.pairs {
+            if ctx.cancellation_token.load(Ordering::Relaxed) {
+                return Err(AppError::OperationCancelled);
+            }
+            self.compare_pair(pair, ctx, &p, &mut result)?;
+        }
+
+        // 読めなかった組があると個々の記帳だけでは総量に届かないことがあるため、
+        // 完了の最後に総量へ合わせて報告し直す（`DuplicateProgress::sync_to` と同じ理由）。
+        p.done.store(p.total_bytes, Ordering::Relaxed);
+        p.settled.store(p.total_items, Ordering::Relaxed);
+        p.report(0, "");
+
+        *self.collected.lock().unwrap_or_else(|e| e.into_inner()) = result;
+        Ok(())
+    }
+}

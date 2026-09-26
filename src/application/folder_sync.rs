@@ -157,7 +157,7 @@ pub fn classify_level(
             ));
             continue;
         }
-        if diff == ItemDiff::default() {
+        if diff.is_identical() {
             // 両側に在って同一のファイル。転送する理由が無い。
             continue;
         }

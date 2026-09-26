@@ -211,6 +211,10 @@ impl FileOperationController {
         // 残さない。トーストは進捗ダイアログを閉じた後（この関数の末尾）。
         let exported = state.ui.pending_export_list.remove(&job_id);
 
+        // フォルダー比較の内容比較（#1349）の完了。取り出しはどの結末でも行い、エントリを
+        // 残さない。マークは進捗ダイアログを閉じた後（この関数の末尾）。
+        let compared = state.ui.pending_compare_mark.remove(&job_id);
+
         // 新規フォルダー作成に続く move（#1412）。**実際に作られた場所**が要るので、
         // 完了通知が運ぶ生成物のパスをここで取り出す（`transfer_undo` は下の
         // `UndoController::handle_completion` へ渡すときに消費されるため、その前に読む）。
@@ -333,6 +337,12 @@ impl FileOperationController {
         // `on_complete` の doc）。
         if let Some(pending) = exported {
             super::ListExportController::on_complete(state, pending, &result);
+        }
+
+        // 内容比較（#1349）が終わっていればマークする。中止・一覧の変化の扱いは
+        // `on_content_compare_complete` が決める（どちらもマークせずトーストで知らせる）。
+        if let Some(pending) = compared {
+            super::FolderCompareController::on_content_compare_complete(state, pending, &result);
         }
 
         // 同期の走査が終わっていればプレビューを出し、承認されたら実行を投入する（#940）。
@@ -1168,6 +1178,7 @@ mod tests {
             folder_size: None,
             pending_duplicate_scan: Default::default(),
             pending_export_list: Default::default(),
+            pending_compare_mark: Default::default(),
             pending_filtered_delete: Default::default(),
             pending_paste_move: Default::default(),
             pending_paste_temp: Default::default(),

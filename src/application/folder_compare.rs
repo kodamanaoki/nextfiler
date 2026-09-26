@@ -12,12 +12,51 @@
 //! 更新日時の新旧は [`TimestampTolerance`] を超えた差だけで付ける（#1485）。以前はこの
 //! モジュールが 2 秒をハードコードしていたが、**FAT / クラウド往復の粒度は環境で違う**ので
 //! 設定から来る値を索引が持つ形にした。既定は同じ 2 秒なので、設定を触らなければ判定は変わらない。
+//!
+//! #1349 で条件を 3 つ足した（`exists` / `same_name_size` / `content_equal`）。前者2つは
+//! 既存の索引の材料だけで判定できるが、`content_equal`（内容の一致）は読み取りを伴うため
+//! バックグラウンドジョブ（`ContentCompareJob`）が判定する。このモジュールは「記録された結果を運ぶ」
+//! 器（[`FolderIndex::record_content_equal`]）だけを持ち、判定の分岐は
+//! [`FolderIndex::diff_of`] の 1 か所に保つ。
+//!
+//! 内容一致の結果は**名前ではなく自ペイン側の実パス（行）**で記録する。ほかの条件は
+//! 相手を名前で引いても行ごとの自分のサイズ・日時で判定するが、内容一致は判定そのものが
+//! 記録なので、名前で持つと同名の別の行（検索結果の `x\readme.txt` と `y\readme.txt`）に
+//! 他人の判定が乗り移る——中身の違うファイルが「一致」でマークされ、重複の削除に使えば
+//! 重複でないものまで消える。
 
 use crate::domain::file_system::{FileItem, FileType, NameEquivalence};
 use crate::domain::timestamp_tolerance::TimestampTolerance;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
+
+/// [`ContentCompareJob`](crate::application::job_manager::ContentCompareJob) へ渡す 1 組（#1349）。
+///
+/// `own_path` / `other_path` は出所 FS が異なりうる（ローカル×クラウド等）ので、ジョブ側は
+/// それぞれ `own_fs` / `other_fs` で開く。
+#[derive(Clone, Debug)]
+pub struct ContentComparePair {
+    /// 自ペイン側の名前（進捗表示とログ用）。
+    pub name: String,
+    /// 自ペイン側の実パス。結果（[`ContentCompareResult::equal`]）はこのパスで返る。
+    pub own_path: PathBuf,
+    pub other_path: PathBuf,
+    /// 両側で一致しているサイズ（呼び出し側が `same_name_size` で確かめ済み）。
+    pub size: u64,
+}
+
+/// [`ContentCompareJob`](crate::application::job_manager::ContentCompareJob) の結果（#1349）。
+///
+/// UI スレッドが完了通知（`op_type = COMPARE_CONTENT`）で読み出し、[`FolderIndex::record_content_equal`]
+/// へ流し込んでからマーク経路を通す。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ContentCompareResult {
+    /// 内容が一致した組の自ペイン側の実パス（入力順）。名前で返さない理由はモジュール doc。
+    pub equal: Vec<PathBuf>,
+    /// 読めずに比較できなかった組の数。
+    pub unreadable: usize,
+}
 
 /// マーク対象にする差分の種類（複数選べ、いずれかに該当すればマークする）。
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -28,17 +67,26 @@ pub struct CompareCriteria {
     pub newer: bool,
     /// 同名の相手とサイズが異なるファイル。
     pub size_differs: bool,
+    /// 逆ペインにも同名の相手が居る（種別も一致する）項目。
+    pub exists: bool,
+    /// 同名で、かつ同サイズのファイル。
+    pub same_name_size: bool,
+    /// 同名・同サイズで、かつ内容が一致するファイル。
+    pub content_equal: bool,
 }
 
 impl Default for CompareCriteria {
     /// 既定は「逆ペインへコピーすべきもの」＝ 欠落 + 新しい。バックアップ確認・差分コピーが
-    /// 主用途のため、この 2 つを最初から入れておく。サイズ相違は同時刻で内容だけ違う稀な
-    /// ケース向けなので既定では外す。
+    /// 主用途のため、この 2 つを最初から入れておく。サイズ相違と #1349 で足した 3 条件は
+    /// 明示的に選んだときだけ入れる。
     fn default() -> Self {
         Self {
             missing: true,
             newer: true,
             size_differs: false,
+            exists: false,
+            same_name_size: false,
+            content_equal: false,
         }
     }
 }
@@ -60,14 +108,34 @@ pub struct ItemDiff {
     pub older: bool,
     /// 相手とサイズが異なる。
     pub size_differs: bool,
+    /// 逆ペインにも同名の相手が居る（種別も一致する）。
+    pub exists: bool,
+    /// 同名で、かつ同サイズのファイル。
+    pub same_name_size: bool,
+    /// 同名・同サイズで、かつ内容が一致することが記録されている
+    /// （[`FolderIndex::record_content_equal`]）。
+    pub content_equal: bool,
 }
 
 impl ItemDiff {
+    /// 相手と同一か（欠落・新旧・サイズのどの差も無い）。フォルダー同期（#940）が「転送する
+    /// 理由が無い」の判定に使う。
+    ///
+    /// **`== ItemDiff::default()` で代用しない。** #1349 で足した `exists` / `same_name_size` /
+    /// `content_equal` は「一致していること」を表すフラグで、同一の項目ほど立つ。既定値との
+    /// 比較だと同一のファイルが差分ありに化け、同期プレビューへ載る。
+    pub fn is_identical(self) -> bool {
+        !(self.missing || self.newer || self.older || self.size_differs)
+    }
+
     /// `criteria` で選ばれた差分のいずれかに該当するか。
     pub fn matches(self, criteria: CompareCriteria) -> bool {
         (self.missing && criteria.missing)
             || (self.newer && criteria.newer)
             || (self.size_differs && criteria.size_differs)
+            || (self.exists && criteria.exists)
+            || (self.same_name_size && criteria.same_name_size)
+            || (self.content_equal && criteria.content_equal)
     }
 }
 
@@ -112,6 +180,12 @@ pub struct FolderIndex {
     /// （＝どちらも立たない / 両方立つ）状態を作れてしまう。
     tolerance: TimestampTolerance,
     by_name: HashMap<String, Facts>,
+    /// 内容比較ジョブ（#1349）が「内容一致」と判定した**自ペイン側の実パス**（名前で持たない
+    /// 理由はモジュール doc）。
+    ///
+    /// 判定の分岐を [`diff_of`](Self::diff_of) の 1 か所に保つため、ジョブの結果はここへ
+    /// 入れてから通常のマーク経路（`matches`）を通す形にしてある。
+    content_equal: HashSet<PathBuf>,
 }
 
 impl FolderIndex {
@@ -124,6 +198,7 @@ impl FolderIndex {
             case,
             tolerance,
             by_name: HashMap::new(),
+            content_equal: HashSet::new(),
         }
     }
 
@@ -149,6 +224,36 @@ impl FolderIndex {
                 path: item.path.clone(),
             },
         );
+    }
+
+    /// 内容比較ジョブ（#1349）の結果を自ペイン側の実パス（`FileItem::path`）で記録する。
+    /// 判定の分岐を [`diff_of`](Self::diff_of) の 1 か所に保つため、結果は索引へ入れてから
+    /// 通常のマーク経路を通す。
+    ///
+    /// パスは一覧の `FileItem::path` をそのまま照合する（正規化しない）。記録するのは
+    /// その一覧から組を作ったときの値そのものなので、同じ行なら一致し、別の行は同名でも
+    /// 一致しない。
+    pub fn record_content_equal(&mut self, own_path: &Path) {
+        self.content_equal.insert(own_path.to_path_buf());
+    }
+
+    /// `item` が内容比較ジョブ（#1349）の対象になりうるとき、突き合わされる相手を返す。
+    ///
+    /// ファイル同士・同サイズのときだけ `Some`。ディレクトリや `..`、サイズ違い・種別違い・
+    /// 相手不在は `None`（内容を比較する意味がない）。
+    pub fn content_counterpart(&self, item: &FileItem) -> Option<Counterpart<'_>> {
+        if item.file_type.is_dir() || item.file_type == FileType::ParentDir {
+            return None;
+        }
+        let facts = self.by_name.get(&self.key_of(&item.name))?;
+        if facts.is_dir || facts.size != item.size {
+            return None;
+        }
+        Some(Counterpart {
+            name: &facts.name,
+            path: &facts.path,
+            is_dir: facts.is_dir,
+        })
     }
 
     /// `name` と突き合わされる相手を返す（#940）。同名が無ければ `None`。
@@ -188,13 +293,21 @@ impl FolderIndex {
             };
         }
         if is_dir {
-            return ItemDiff::default();
+            return ItemDiff {
+                exists: true,
+                ..ItemDiff::default()
+            };
         }
+        let same_name_size = item.size == other.size;
+        let content_equal = same_name_size && self.content_equal.contains(&item.path);
         ItemDiff {
             missing: false,
             newer: self.tolerance.is_newer(item.last_modified, other.modified),
             older: self.tolerance.is_newer(other.modified, item.last_modified),
-            size_differs: item.size != other.size,
+            size_differs: !same_name_size,
+            exists: true,
+            same_name_size,
+            content_equal,
         }
     }
 }
@@ -274,7 +387,30 @@ mod tests {
     #[test]
     fn identical_item_has_no_diff() {
         let other = index(&[file("a.txt", 10, 100)]);
-        assert_eq!(other.diff_of(&file("a.txt", 10, 100)), ItemDiff::default());
+        // 同名・同サイズのファイル同士は `exists` と `same_name_size` が立つ（#1349）。
+        assert_eq!(
+            other.diff_of(&file("a.txt", 10, 100)),
+            ItemDiff {
+                exists: true,
+                same_name_size: true,
+                ..ItemDiff::default()
+            }
+        );
+    }
+
+    /// 同一の判定は「一致」を表すフラグ（#1349）に左右されない。
+    ///
+    /// 同期（#940）はこれで「転送する理由が無い」を決める。`== ItemDiff::default()` に戻すと、
+    /// 同一のファイルほど立つ `exists` / `same_name_size` で差分ありに化けてここが落ちる。
+    #[test]
+    fn identical_ignores_the_agreement_flags() {
+        let other = index(&[file("a.txt", 10, 100), dir("sub")]);
+        assert!(other.diff_of(&file("a.txt", 10, 100)).is_identical());
+        assert!(other.diff_of(&dir("sub")).is_identical());
+        assert!(!other.diff_of(&file("a.txt", 20, 100)).is_identical());
+        assert!(!other.diff_of(&file("a.txt", 10, 200)).is_identical());
+        assert!(!other.diff_of(&file("a.txt", 10, 50)).is_identical());
+        assert!(!other.diff_of(&file("b.txt", 10, 100)).is_identical());
     }
 
     #[test]
@@ -283,7 +419,11 @@ mod tests {
         let other = index(&[file("ReadMe.TXT", 10, 100)]);
         assert_eq!(
             other.diff_of(&file("readme.txt", 10, 100)),
-            ItemDiff::default()
+            ItemDiff {
+                exists: true,
+                same_name_size: true,
+                ..ItemDiff::default()
+            }
         );
     }
 
@@ -295,7 +435,14 @@ mod tests {
             NameEquivalence::Exact,
             &[file("README", 10, 100), file("readme", 999, 100)],
         );
-        assert_eq!(other.diff_of(&file("README", 10, 100)), ItemDiff::default());
+        assert_eq!(
+            other.diff_of(&file("README", 10, 100)),
+            ItemDiff {
+                exists: true,
+                same_name_size: true,
+                ..ItemDiff::default()
+            }
+        );
         assert!(other.diff_of(&file("readme", 10, 100)).size_differs);
         // 逆側に無い大小違いは欠落として見える。
         assert!(other.diff_of(&file("ReadMe", 10, 100)).missing);
@@ -352,7 +499,10 @@ mod tests {
         assert!(!diff.matches(CompareCriteria {
             missing: true,
             newer: true,
-            size_differs: true
+            size_differs: true,
+            exists: false,
+            same_name_size: false,
+            content_equal: false
         }));
     }
 
@@ -404,7 +554,11 @@ mod tests {
         let loose = index_tolerating(3600, &[file("a.txt", 10, 10_000)]);
         assert_eq!(
             loose.diff_of(&file("a.txt", 10, 13_600)),
-            ItemDiff::default(),
+            ItemDiff {
+                exists: true,
+                same_name_size: true,
+                ..ItemDiff::default()
+            },
             "ちょうど 1 時間差は同時刻"
         );
         assert!(loose.diff_of(&file("a.txt", 10, 13_601)).newer);
@@ -447,9 +601,13 @@ mod tests {
         // ディレクトリのサイズ 0・更新日時は中身の新しさを表さないため、存在の有無だけを見る。
         let mut newer_dir = dir("sub");
         newer_dir.last_modified = Some(UNIX_EPOCH + Duration::from_secs(9999));
+        // ディレクトリ同士は `exists` だけが立つ（`same_name_size` はファイル限定、#1349）。
         assert_eq!(
             index(&[dir("sub")]).diff_of(&newer_dir),
-            ItemDiff::default()
+            ItemDiff {
+                exists: true,
+                ..ItemDiff::default()
+            }
         );
         assert!(index(&[dir("other")]).diff_of(&dir("sub")).missing);
     }
@@ -501,6 +659,9 @@ mod tests {
             missing: true,
             newer: false,
             size_differs: false,
+            exists: false,
+            same_name_size: false,
+            content_equal: false,
         };
         assert!(only_missing.matches(criteria));
         assert!(!only_size.matches(criteria));
@@ -509,14 +670,160 @@ mod tests {
             missing: false,
             newer: false,
             size_differs: false,
+            exists: false,
+            same_name_size: false,
+            content_equal: false,
         };
         assert!(!only_missing.matches(none));
         // 差分なしはどの条件でも該当しない。
         assert!(!ItemDiff::default().matches(CompareCriteria {
             missing: true,
             newer: true,
-            size_differs: true
+            size_differs: true,
+            exists: false,
+            same_name_size: false,
+            content_equal: false
         }));
+    }
+
+    #[test]
+    fn exists_matches_both_files_and_dirs_but_not_kind_mismatch() {
+        // ファイルもディレクトリも同名の相手が居れば `exists` が立つ。種別違いは `missing`
+        // 扱いのままで `exists` は立たない（#1349）。
+        let other = index(&[file("a.txt", 10, 100), dir("sub")]);
+        assert!(other.diff_of(&file("a.txt", 20, 200)).exists);
+        assert!(other.diff_of(&dir("sub")).exists);
+        assert!(
+            !other.diff_of(&file("sub", 10, 100)).exists,
+            "種別違いでは exists は立たない"
+        );
+        assert!(other.diff_of(&file("sub", 10, 100)).missing);
+    }
+
+    #[test]
+    fn same_name_size_is_files_only() {
+        // ファイル同士でサイズが一致するときだけ立つ。ディレクトリ同士は常に立たない。
+        let other = index(&[file("a.txt", 10, 100), dir("sub")]);
+        assert!(other.diff_of(&file("a.txt", 10, 999)).same_name_size);
+        assert!(
+            !other.diff_of(&file("a.txt", 20, 100)).same_name_size,
+            "サイズ違いでは立たない"
+        );
+        assert!(
+            !other.diff_of(&dir("sub")).same_name_size,
+            "ディレクトリ同士では立たない"
+        );
+    }
+
+    #[test]
+    fn content_equal_only_after_recorded() {
+        let mut other = index(&[file("a.txt", 10, 100)]);
+        // 記録前は立たない。
+        assert!(!other.diff_of(&file("a.txt", 10, 100)).content_equal);
+        other.record_content_equal(Path::new("a.txt"));
+        assert!(other.diff_of(&file("a.txt", 10, 100)).content_equal);
+        // 記録しても相手とサイズが違うなら立たない。
+        assert!(!other.diff_of(&file("a.txt", 20, 100)).content_equal);
+    }
+
+    #[test]
+    fn content_counterpart_requires_same_size_files() {
+        let other = index(&[file("a.txt", 10, 100), file("b.txt", 20, 100), dir("sub")]);
+        // サイズ違い。
+        assert!(other.content_counterpart(&file("b.txt", 10, 100)).is_none());
+        // 相手が種別違い（同名だがディレクトリ）。
+        assert!(other.content_counterpart(&file("sub", 0, 100)).is_none());
+        // 自分がディレクトリ。
+        assert!(other.content_counterpart(&dir("sub")).is_none());
+        // 相手が居ない。
+        assert!(
+            other
+                .content_counterpart(&file("absent.txt", 10, 100))
+                .is_none()
+        );
+        // 同サイズのファイル同士は相手の実パスを返す。
+        let mut counterpart_item = file("a.txt", 10, 100);
+        counterpart_item.path = PathBuf::from(r"D:\dst\a.txt");
+        let idx = index(std::slice::from_ref(&counterpart_item));
+        let found = idx
+            .content_counterpart(&file("a.txt", 10, 100))
+            .expect("同サイズの相手が居る");
+        assert_eq!(found.path, Path::new(r"D:\dst\a.txt"));
+        assert!(!found.is_dir);
+    }
+
+    /// 内容一致の記録は行（実パス）に付き、同名の別の行へは乗り移らない。
+    ///
+    /// 検索結果のペインでは別フォルダーの同名ファイルが並ぶ。名前で記録すると、片方が
+    /// 一致しただけで中身の違うもう片方まで「一致」になり、重複の削除で消される。
+    #[test]
+    fn content_equal_is_recorded_per_row_not_per_name() {
+        let mut other = index(&[file("readme.txt", 10, 100)]);
+        let mut x = file("readme.txt", 10, 100);
+        x.path = PathBuf::from(r"C:\found\x\readme.txt");
+        let mut y = file("readme.txt", 10, 100);
+        y.path = PathBuf::from(r"C:\found\y\readme.txt");
+
+        other.record_content_equal(&x.path);
+
+        assert!(other.diff_of(&x).content_equal);
+        assert!(
+            !other.diff_of(&y).content_equal,
+            "同名の別の行へ判定が乗り移ってはならない"
+        );
+    }
+
+    #[test]
+    fn matches_ors_the_new_criteria() {
+        let only_exists = ItemDiff {
+            exists: true,
+            ..ItemDiff::default()
+        };
+        let only_same_name_size = ItemDiff {
+            same_name_size: true,
+            ..ItemDiff::default()
+        };
+        let only_content_equal = ItemDiff {
+            content_equal: true,
+            ..ItemDiff::default()
+        };
+
+        let exists_only_criteria = CompareCriteria {
+            missing: false,
+            newer: false,
+            size_differs: false,
+            exists: true,
+            same_name_size: false,
+            content_equal: false,
+        };
+        let same_name_size_only_criteria = CompareCriteria {
+            missing: false,
+            newer: false,
+            size_differs: false,
+            exists: false,
+            same_name_size: true,
+            content_equal: false,
+        };
+        let content_equal_only_criteria = CompareCriteria {
+            missing: false,
+            newer: false,
+            size_differs: false,
+            exists: false,
+            same_name_size: false,
+            content_equal: true,
+        };
+
+        assert!(only_exists.matches(exists_only_criteria));
+        assert!(!only_exists.matches(same_name_size_only_criteria));
+        assert!(!only_exists.matches(content_equal_only_criteria));
+
+        assert!(only_same_name_size.matches(same_name_size_only_criteria));
+        assert!(!only_same_name_size.matches(exists_only_criteria));
+        assert!(!only_same_name_size.matches(content_equal_only_criteria));
+
+        assert!(only_content_equal.matches(content_equal_only_criteria));
+        assert!(!only_content_equal.matches(exists_only_criteria));
+        assert!(!only_content_equal.matches(same_name_size_only_criteria));
     }
 
     #[test]
@@ -527,7 +834,10 @@ mod tests {
             CompareCriteria {
                 missing: true,
                 newer: true,
-                size_differs: false
+                size_differs: false,
+                exists: false,
+                same_name_size: false,
+                content_equal: false
             }
         );
     }

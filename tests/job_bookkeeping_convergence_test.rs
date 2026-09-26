@@ -196,6 +196,8 @@ fn every_job_submission_path_sets_an_operation_label() {
     const FILTERED_DELETE: &str =
         "src/presentation/windows/window_state/file_operation_controller/filtered_delete.rs";
     const LIST_EXPORT: &str = "src/presentation/windows/window_state/list_export_controller.rs";
+    const FOLDER_COMPARE: &str =
+        "src/presentation/windows/window_state/folder_compare_controller.rs";
 
     let found = collect_operation_label_assignments();
     let locations: BTreeSet<(String, String)> = found.into_iter().collect();
@@ -239,6 +241,8 @@ fn every_job_submission_path_sets_an_operation_label() {
         (FILTERED_DELETE, "handle_delete_filtered"),
         // 一覧エクスポート（#1366）。オプションと保存先を選んだ配送先がここへ合流して投入する。
         (LIST_EXPORT, "submit"),
+        // フォルダー比較マークの内容比較（#1349）。「内容が一致」を選んで組があるときだけ投入する。
+        (FOLDER_COMPARE, "start_content_compare"),
     ]
     .into_iter()
     .map(|(file, function)| (file.to_string(), function.to_string()))

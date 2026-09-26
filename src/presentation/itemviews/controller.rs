@@ -1913,6 +1913,9 @@ mod tests {
                 missing: false,
                 newer: false,
                 size_differs: true,
+                exists: false,
+                same_name_size: false,
+                content_equal: false,
             },
         );
         assert_eq!(sel.checked_indices(), vec![2]);

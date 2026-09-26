@@ -81,7 +81,7 @@ pub use file_execute_controller::FileExecuteController;
 pub use file_operation_controller::FileOperationController;
 pub use file_ops_properties::FilePropertiesController;
 pub use file_verify_controller::{FileVerifyController, PendingVerify};
-pub use folder_compare_controller::FolderCompareController;
+pub use folder_compare_controller::{FolderCompareController, PendingCompareMark, ShownListing};
 pub use folder_existence::FolderExistenceState;
 pub use folder_size_controller::{FolderSizeController, FolderSizeState};
 pub use folder_sync_controller::{FolderSyncController, PendingSync};

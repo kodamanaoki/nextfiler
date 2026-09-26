@@ -384,6 +384,10 @@ pub struct UIState {
     /// 完了通知（`op_type = EXPORT_LIST`）でこのエントリを引き、件数をトーストに出す。
     pub pending_export_list:
         HashMap<JobId, crate::presentation::windows::window_state::PendingExportList>,
+    /// 実行中のフォルダー比較の内容比較ジョブ（#1349）ごとの索引・条件・投入時の一覧。完了通知
+    /// （`op_type = COMPARE_CONTENT`）でこのエントリを引き、一致した組を記録してマークする。
+    pub pending_compare_mark:
+        HashMap<JobId, crate::presentation::windows::window_state::PendingCompareMark>,
     /// 実行中の条件付き削除（#2240）の確認前走査ジョブごとの収集先と登録名・条件。完了通知
     /// （`op_type = COLLECT_FILTERED_DELETE`）でこのエントリを引き、確認ダイアログを出す。
     pub pending_filtered_delete:

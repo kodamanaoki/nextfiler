@@ -21,15 +21,15 @@ mod jobs;
 mod scheduler;
 mod transfer_timestamps;
 pub use jobs::{
-    ApplyViewPropsJob, BatchRenameJob, ChangeAttributesJob, CompressJob, CopyJob, CreateDirJob,
-    CreateFileJob, CreateFromTemplateJob, CreateLinksJob, CreateShortcutsJob, DeleteJob,
-    DuplicateJob, DuplicateNameResolveJob, DuplicateNameResolveRequest, DuplicateScanJob,
-    ExportListJob, ExportOutcome, ExportTarget, ExtractJob, FileHashJob, FileJob,
-    FilteredDeleteScan, FilteredDeleteScanJob, FolderSizeJob, JobContext, JobLane, JoinFilesJob,
-    ListDirectoryJob, MoveJob, PreviewJob, RenameJob, RestoreAllItemsJob, RestoreItemsJob,
-    RoleResolveJob, ShortcutResolveJob, ShortcutResolveRequest, SortJob, SplitFileJob,
-    SyncApplyJob, SyncScanJob, TreeExpansionJob, TreeExpansionProducer, UnblockJob,
-    UpdateTimestampsJob,
+    ApplyViewPropsJob, BatchRenameJob, ChangeAttributesJob, CompressJob, ContentCompareJob,
+    CopyJob, CreateDirJob, CreateFileJob, CreateFromTemplateJob, CreateLinksJob,
+    CreateShortcutsJob, DeleteJob, DuplicateJob, DuplicateNameResolveJob,
+    DuplicateNameResolveRequest, DuplicateScanJob, ExportListJob, ExportOutcome, ExportTarget,
+    ExtractJob, FileHashJob, FileJob, FilteredDeleteScan, FilteredDeleteScanJob, FolderSizeJob,
+    JobContext, JobLane, JoinFilesJob, ListDirectoryJob, MoveJob, PreviewJob, RenameJob,
+    RestoreAllItemsJob, RestoreItemsJob, RoleResolveJob, ShortcutResolveJob,
+    ShortcutResolveRequest, SortJob, SplitFileJob, SyncApplyJob, SyncScanJob, TreeExpansionJob,
+    TreeExpansionProducer, UnblockJob, UpdateTimestampsJob,
 };
 
 /// ウィンドウハンドルの application 境界表現。presentation 層の `HWND`（windows crate 型）を
@@ -205,6 +205,10 @@ pub mod file_op {
         /// `GenericNoRefresh`。結果（書き出した行数など）は汎用経路の受信側が進捗ダイアログを
         /// 閉じた後に完了トーストへ出す。
         EXPORT_LIST => GenericNoRefresh;
+        /// フォルダー比較マークの内容比較ジョブ（#1349。Concurrent レーン）。同名・同サイズの
+        /// ファイルの組が内容まで一致するかを段階比較で調べるだけで、**何も変えない**——
+        /// `FIND_DUPLICATES` と同じ理由で `GenericNoRefresh`。結果は完了後に UI がマークへ使う。
+        COMPARE_CONTENT => GenericNoRefresh;
     }
 }
 
@@ -1775,6 +1779,27 @@ impl JobManager {
             display_path,
             dest,
             outcome,
+        }))
+    }
+
+    /// フォルダー比較マークの内容比較（#1349）を Concurrent レーンに投入する。
+    ///
+    /// `pairs` は同名・同サイズまで絞り込み済みの組（判定は `FolderIndex::content_counterpart`）。
+    /// 読み取りのみで何も変えない（`op_type = COMPARE_CONTENT`）。UI スレッドは完了時に
+    /// `collected` を読み出し、[`crate::application::folder_compare::FolderIndex::record_content_equal`]
+    /// へ流し込んでからマークを打ち直す。
+    pub fn request_content_compare(
+        &self,
+        pairs: Vec<crate::application::folder_compare::ContentComparePair>,
+        own_fs: Arc<dyn FileSystem>,
+        other_fs: Arc<dyn FileSystem>,
+        collected: Arc<std::sync::Mutex<crate::application::folder_compare::ContentCompareResult>>,
+    ) -> JobId {
+        self.submit(Box::new(ContentCompareJob {
+            pairs,
+            own_fs,
+            other_fs,
+            collected,
         }))
     }
 
