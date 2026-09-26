@@ -17,7 +17,7 @@
 
 use super::*;
 use crate::domain::mouse_gesture::{DEFAULT_STROKE_PX_96DPI, Gesture, GestureTracker};
-use crate::presentation::command_registry;
+use crate::presentation::command_registry::{self, Scope};
 use crate::presentation::components::info_tip::InfoTipContent;
 use crate::presentation::keyboard::binding;
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_COMMAND};
@@ -30,6 +30,14 @@ pub(super) struct Pending {
     /// 押下位置のドラッグ候補行（`on_items = "gesture"` で行の上を押したときだけ `Some`）。
     /// 1 画も成立しなかったときは、右ドラッグ保留の解放と同じくこの行を単独選択する。
     grabbed: Option<usize>,
+}
+
+#[cfg(test)]
+impl Pending {
+    /// これまでに確定した方向列（テスト用）。
+    pub(super) fn gesture_for_test(&self) -> &Gesture {
+        self.tracker.gesture()
+    }
 }
 
 /// 離したときに何をするか。
@@ -60,14 +68,38 @@ fn classify(pending: &Pending, lookup: impl Fn(&Gesture) -> Option<usize>) -> Re
     }
 }
 
-/// ジェスチャを有効にして押下を追えるか（割り当てが 1 件でもあるか）。
-pub(super) fn enabled() -> bool {
-    binding::gestures_enabled()
+/// 右ボタンの押下をどこへ回すか。
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Press {
+    /// ジェスチャの追跡を始める。
+    Gesture,
+    /// 右ドラッグ（#590）の保留へ入る。
+    RightDrag,
+    /// どちらも始めない（従来どおり `DefWindowProc` が右クリックメニューを出す）。
+    Plain,
 }
 
-/// 行の上での押下をジェスチャに回すか（`on_items = "gesture"`）。
-pub(super) fn on_items() -> bool {
-    binding::gesture_on_items() == crate::domain::config::GestureOnItems::Gesture
+/// 押下の振り分け。`candidate` は押下位置がドラッグ候補の行か、`enabled` はジェスチャに
+/// 割り当てが 1 件でもあるか、`on_items` は `on_items = "gesture"` か。
+///
+/// **行の上は既定で右ドラッグ**。ジェスチャを優先するのは `on_items = "gesture"` のときだけで、
+/// ここが崩れると既定設定のまま行の上の右ドラッグ（コピー/移動）が使えなくなる。
+pub(super) fn route_press(candidate: bool, enabled: bool, on_items: bool) -> Press {
+    match (candidate, enabled) {
+        (true, true) if on_items => Press::Gesture,
+        (true, _) => Press::RightDrag,
+        (false, true) => Press::Gesture,
+        (false, false) => Press::Plain,
+    }
+}
+
+/// 設定から振り分けを決める（[`route_press`] の実引数を束縛表から引く）。
+pub(super) fn route_press_from_config(candidate: bool) -> Press {
+    route_press(
+        candidate,
+        binding::gestures_enabled(),
+        binding::gesture_on_items() == crate::domain::config::GestureOnItems::Gesture,
+    )
 }
 
 /// 押下を受けて追跡を始める。`start` はスクリーン座標。
@@ -79,6 +111,8 @@ pub(super) fn arm(hwnd: HWND, start: POINT, grabbed: Option<usize>) {
         SetCapture(hwnd);
     }
     if let Some(state) = unsafe { state_mut(hwnd) } {
+        // 行の上のインフォチップ（#896）は軌跡チップと同じ窓なので、表示待ちも含めて畳んでおく。
+        cancel_info_tip(hwnd, state);
         let stroke = DEFAULT_STROKE_PX_96DPI * state.dpi as i32 / 96;
         state.gesture = Some(Pending {
             tracker: GestureTracker::new((start.x, start.y), stroke),
@@ -88,12 +122,14 @@ pub(super) fn arm(hwnd: HWND, start: POINT, grabbed: Option<usize>) {
     }
 }
 
-/// 追跡中の移動。方向が 1 つ増えたら軌跡チップを更新する。
-pub(super) fn on_move(hwnd: HWND) {
-    let mut cur = POINT::default();
-    if unsafe { GetCursorPos(&mut cur) }.is_err() {
-        return;
-    }
+/// 追跡中の移動。`(x, y)` は `WM_MOUSEMOVE` のクライアント座標。方向が 1 つ増えたら軌跡チップを
+/// 更新する。
+///
+/// 座標は `GetCursorPos` でなくメッセージから取る。押下点（`arm` の `start`）も同じくメッセージ
+/// 由来なので座標系が揃い、テストから `WM_MOUSEMOVE` を送って駆動できる。
+pub(super) fn on_move(hwnd: HWND, x: i32, y: i32) {
+    let mut cur = POINT { x, y };
+    let _ = unsafe { ClientToScreen(hwnd, &mut cur) };
     let Some(state) = (unsafe { state_mut(hwnd) }) else {
         return;
     };
@@ -103,7 +139,7 @@ pub(super) fn on_move(hwnd: HWND) {
     if !pending.tracker.feed((cur.x, cur.y)) {
         return;
     }
-    let content = tip_content(pending.tracker.gesture());
+    let content = tip_content(pending.tracker.gesture(), state.mode == ViewMode::Tree);
     // ポップアップのオーナーはトップレベルウィンドウでなければならない（このビューは子窓）。
     let owner = unsafe { GetAncestor(hwnd, GA_ROOT) };
     let (palette, dpi) = (state.tip_palette, state.dpi);
@@ -111,13 +147,30 @@ pub(super) fn on_move(hwnd: HWND) {
 }
 
 /// 軌跡チップの内容。1 行目に方向列（矢印）、2 行目に割り当てられたコマンド名。
-fn tip_content(gesture: &Gesture) -> InfoTipContent {
-    let command = binding::gesture_command(gesture)
+fn tip_content(gesture: &Gesture, tree: bool) -> InfoTipContent {
+    let command = gesture_command_for(gesture, tree)
         .and_then(command_label)
         .unwrap_or_else(|| crate::fl!("gesture-tip-unassigned"));
     InfoTipContent {
         name: gesture.to_string(),
         details: vec![(crate::fl!("gesture-tip-command"), command)],
+    }
+}
+
+/// `gesture` に割り当てられたコマンドのうち、このビュー（ツリーか一覧か）で効くもの。
+///
+/// `[keybindings]` と同じく、一覧専用（[`Scope::List`]）のコマンドはツリーでは、ツリー専用は
+/// 一覧では引かない（キー操作で「一覧専用の操作はツリーでは何も起きない」のと揃える）。
+fn gesture_command_for(gesture: &Gesture, tree: bool) -> Option<usize> {
+    binding::gesture_command(gesture).filter(|&id| applies_in(id, tree))
+}
+
+/// コマンド `id` がこのビューで効くか。登録に無い id（ユーザー定義コマンドの名指し帯）は常に効く。
+fn applies_in(id: usize, tree: bool) -> bool {
+    match command_registry::by_id(id).map(|c| c.scope) {
+        Some(Scope::List) => !tree,
+        Some(Scope::Tree) => tree,
+        _ => true,
     }
 }
 
@@ -138,10 +191,14 @@ pub(super) fn finish(hwnd: HWND) -> Option<Release> {
     unsafe {
         let _ = ReleaseCapture();
     }
-    if let Some(state) = unsafe { state_mut(hwnd) } {
-        state.info_tip.hide();
-    }
-    Some(classify(&pending, binding::gesture_command))
+    let tree = match unsafe { state_mut(hwnd) } {
+        Some(state) => {
+            state.info_tip.hide();
+            state.mode == ViewMode::Tree
+        }
+        None => false,
+    };
+    Some(classify(&pending, |g| gesture_command_for(g, tree)))
 }
 
 /// キャプチャを失った等で追跡を捨てる。追跡していたときだけ軌跡チップを隠す。
@@ -177,6 +234,36 @@ mod tests {
             start: POINT { x: 0, y: 0 },
             grabbed,
         }
+    }
+
+    #[test]
+    fn press_on_row_defaults_to_right_drag() {
+        // 既定（on_items = "drag"）では行の上は右ドラッグ。ジェスチャが有効でも奪わない。
+        assert_eq!(route_press(true, true, false), Press::RightDrag);
+        assert_eq!(route_press(true, false, false), Press::RightDrag);
+        // 割り当てが 1 件も無ければ on_items = "gesture" でも右ドラッグのまま。
+        assert_eq!(route_press(true, false, true), Press::RightDrag);
+        assert_eq!(route_press(true, true, true), Press::Gesture);
+    }
+
+    #[test]
+    fn press_on_blank_follows_enabled() {
+        assert_eq!(route_press(false, true, false), Press::Gesture);
+        assert_eq!(route_press(false, true, true), Press::Gesture);
+        assert_eq!(route_press(false, false, false), Press::Plain);
+    }
+
+    #[test]
+    fn list_only_command_does_not_apply_in_tree() {
+        let list_only = command_registry::COMMANDS
+            .iter()
+            .find(|c| c.scope == Scope::List)
+            .expect("一覧専用コマンドが 1 つも無い");
+        assert!(applies_in(list_only.id, false));
+        assert!(!applies_in(list_only.id, true));
+        // 名指し帯（登録に無い id）はどちらでも効く。
+        let alias = crate::presentation::components::menu::USER_ALIAS_CMD_FIRST;
+        assert!(applies_in(alias, true));
     }
 
     #[test]

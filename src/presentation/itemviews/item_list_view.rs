@@ -78,9 +78,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WINDOW_EX_STYLE, WINDOW_STYLE, WM_CAPTURECHANGED, WM_CONTEXTMENU, WM_CTLCOLOREDIT, WM_DESTROY,
     WM_ERASEBKGND, WM_GETOBJECT, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_NOTIFY, WM_PAINT,
-    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SIZE, WM_TIMER, WM_USER,
-    WM_VSCROLL, WS_BORDER, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_VISIBLE, WS_VSCROLL,
-    WindowFromPoint,
+    WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SIZE, WM_TIMER,
+    WM_USER, WM_VSCROLL, WS_BORDER, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_VISIBLE,
+    WS_VSCROLL, WindowFromPoint,
 };
 use windows::core::{PCWSTR, w};
 
@@ -2322,6 +2322,7 @@ unsafe extern "system" fn dispatch(
             WM_LBUTTONDOWN
                 | WM_LBUTTONDBLCLK
                 | WM_RBUTTONDOWN
+                | WM_RBUTTONDBLCLK
                 | WM_MBUTTONUP
                 | WM_KEYDOWN
                 | WM_MOUSEWHEEL
@@ -2341,8 +2342,10 @@ unsafe extern "system" fn dispatch(
         // **外したらここで再描画も要求する。** 後続の処理が必ず invalidate するとは限らない
         // ——行に当たらない右クリックは `DefWindowProcW` へ抜けるだけ、右ドラッグ候補は capture を
         // 取って早期 return する。状態だけ先に外れると、画面に旧見出しのフォーカス枠が残る。
-        if matches!(msg, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN)
-            && let Some(state) = state_mut(hwnd)
+        if matches!(
+            msg,
+            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN | WM_RBUTTONDBLCLK
+        ) && let Some(state) = state_mut(hwnd)
             && group_focus::clear(state)
         {
             let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
@@ -2543,7 +2546,9 @@ unsafe extern "system" fn dispatch(
                     LRESULT(0)
                 } else if state_mut(hwnd).is_some_and(|s| s.gesture.is_some()) {
                     // マウスジェスチャ（#1436）の追跡中は方向列を積む。hover 追跡はしない。
-                    gesture::on_move(hwnd);
+                    let x = (lparam.0 & 0xFFFF) as u16 as i16 as i32;
+                    let y = ((lparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
+                    gesture::on_move(hwnd, x, y);
                     LRESULT(0)
                 } else if state_mut(hwnd).is_some_and(|s| s.dnd.rdrag.is_some()) {
                     // 右ボタンドラッグ（#590）: 閾値超えの移動で右ドラッグを開始する。
@@ -2845,7 +2850,11 @@ unsafe extern "system" fn dispatch(
                 }
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
-            WM_RBUTTONDOWN => {
+            // **ダブルクリック（`WM_RBUTTONDBLCLK`）も押下として同じに扱う**（#1436）。クラスに
+            // `CS_DBLCLKS` が付いている（ツリーのダブルクリック展開のため）ので、ジェスチャを続けて
+            // 素早く描くと 2 回目の押下はこちらで届く。既定処理へ流すと追跡が始まらず、離した位置で
+            // 右クリックメニューが開いてしまう。
+            WM_RBUTTONDOWN | WM_RBUTTONDBLCLK => {
                 let _ = SetFocus(Some(hwnd));
                 let x = (lparam.0 & 0xFFFF) as u16 as i16 as i32;
                 let y = ((lparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
@@ -2856,12 +2865,13 @@ unsafe extern "system" fn dispatch(
                 // マウスジェスチャ（#1436）が有効なら、ドラッグ候補でない押下（と、`on_items =
                 // "gesture"` のときは候補行の押下も）はジェスチャの追跡へ回す。1 画も成立せずに
                 // 離されたら、ここで分かれなかった場合と同じ右クリックへ落とす（`gesture::finish`）。
+                // 振り分けの規則は `gesture::route_press` の 1 か所。
                 let grabbed = state_mut(hwnd).and_then(|s| dnd::drag_candidate_index(s, x, y));
-                let gestures = gesture::enabled();
                 let mut start = POINT { x, y };
                 let _ = ClientToScreen(hwnd, &mut start);
+                let route = gesture::route_press_from_config(grabbed.is_some());
                 if let Some(grabbed) = grabbed {
-                    if gestures && gesture::on_items() {
+                    if route == gesture::Press::Gesture {
                         gesture::arm(hwnd, start, Some(grabbed));
                         return LRESULT(0);
                     }
@@ -2879,7 +2889,7 @@ unsafe extern "system" fn dispatch(
                     state.selection.select_single(index);
                     let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
                 }
-                if gestures {
+                if route == gesture::Press::Gesture {
                     gesture::arm(hwnd, start, None);
                     return LRESULT(0);
                 }
@@ -3424,6 +3434,11 @@ fn show_info_tip(hwnd: HWND) {
     let Some(state) = (unsafe { state_mut(hwnd) }) else {
         return;
     };
+    // マウスジェスチャ（#1436）の追跡中は軌跡チップが同じ窓を使っている。追跡中に一覧が
+    // 更新されると hover の張り直しで表示待ちが起きうるので、ここで出さない。
+    if state.gesture.is_some() {
+        return;
+    }
     let Some(index) = cursor_hot_index(hwnd, state) else {
         return;
     };
@@ -4430,6 +4445,131 @@ mod tests {
         assert!(
             after_cell,
             "非同期セルの着地で印が立たない（`apply_resolved_cell_text` の `mark_dirty` が消えている）。             「状態」列（#1105）が解決しても幅が合わない"
+        );
+    }
+
+    /// 右ボタンの押下の振り分け（#1436）を実物のビューへ送って固定する。
+    ///
+    /// 既定設定では**行の上は右ドラッグの保留**（#590）、余白はジェスチャの追跡。ダブルクリック
+    /// （`CS_DBLCLKS` の下で素早く押し直した 2 回目）も押下と同じに扱う。追跡中の
+    /// `WM_MOUSEMOVE` はメッセージの座標で方向を積む。
+    #[test]
+    fn right_press_routes_rows_to_drag_and_blank_to_gesture() {
+        use crate::application::item_model::FileItemModel;
+        use crate::domain::file_system::{FileItem, FileType};
+        use crate::domain::mouse_gesture::Gesture;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, SWP_NOZORDER, SendMessageW, SetWindowPos,
+            WINDOW_EX_STYLE, WM_CAPTURECHANGED, WS_CLIPCHILDREN, WS_POPUP,
+        };
+        use windows::core::{PCWSTR, w};
+
+        let host = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                PCWSTR::null(),
+                WS_POPUP | WS_CLIPCHILDREN,
+                0,
+                0,
+                800,
+                600,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("検証用ウィンドウを作れない");
+        let theme = Theme::new(&None);
+        let view = ItemListView::new(host, 1, &theme).expect("一覧ビューを作れない");
+        unsafe {
+            let _ = SetWindowPos(view.handle, None, 0, 0, 800, 600, SWP_NOZORDER);
+        }
+        let item = FileItem::new(
+            "a.txt".to_string(),
+            std::path::PathBuf::from("a.txt"),
+            FileType::File,
+            1,
+            None,
+            0,
+        );
+        view.set_model(Box::new(FileItemModel::new(vec![item])));
+
+        let hwnd = view.handle;
+        let pack = |x: i32, y: i32| LPARAM(dnd::pack_point(x, y));
+        // ドラッグ候補の点（行の上）と、行にもヘッダーにも当たらない余白の点を探す。
+        let (row_pt, blank_pt) = {
+            let state = unsafe { state_mut(hwnd) }.expect("状態が無い");
+            let row = (0..600)
+                .step_by(2)
+                .flat_map(|y| (0..400).step_by(10).map(move |x| (x, y)))
+                .find(|&(x, y)| dnd::drag_candidate_index(state, x, y).is_some())
+                .expect("行の上の点が見つからない");
+            let blank = (300, 560);
+            assert!(
+                state.layouter.hit_test(blank.0, blank.1).is_none(),
+                "前提が崩れている: 余白のつもりの点が行に当たる"
+            );
+            (row, blank)
+        };
+        let routed = |msg: u32, (x, y): (i32, i32)| -> (bool, bool) {
+            unsafe {
+                SendMessageW(hwnd, msg, Some(WPARAM(0)), Some(pack(x, y)));
+            }
+            let state = unsafe { state_mut(hwnd) }.expect("状態が無い");
+            let r = (state.gesture.is_some(), state.dnd.rdrag.is_some());
+            unsafe {
+                SendMessageW(hwnd, WM_CAPTURECHANGED, Some(WPARAM(0)), Some(LPARAM(0)));
+            }
+            r
+        };
+
+        let on_row = routed(WM_RBUTTONDOWN, row_pt);
+        let on_blank = routed(WM_RBUTTONDOWN, blank_pt);
+        let dbl_on_blank = routed(WM_RBUTTONDBLCLK, blank_pt);
+
+        // 余白で押して左へ 1 画ぶん動かすと、`L` が積まれる。
+        unsafe {
+            SendMessageW(
+                hwnd,
+                WM_RBUTTONDOWN,
+                Some(WPARAM(0)),
+                Some(pack(blank_pt.0, blank_pt.1)),
+            );
+            SendMessageW(
+                hwnd,
+                WM_MOUSEMOVE,
+                Some(WPARAM(0)),
+                Some(pack(blank_pt.0 - 100, blank_pt.1)),
+            );
+        }
+        let traced = unsafe { state_mut(hwnd) }
+            .and_then(|s| s.gesture.as_ref().map(|p| p.gesture_for_test().clone()));
+        unsafe {
+            SendMessageW(hwnd, WM_CAPTURECHANGED, Some(WPARAM(0)), Some(LPARAM(0)));
+            let _ = DestroyWindow(host);
+        }
+
+        assert_eq!(
+            on_row,
+            (false, true),
+            "既定設定で行の上の右押下が右ドラッグの保留に入らない（右ドラッグのコピー/移動が死ぬ）"
+        );
+        assert_eq!(
+            on_blank,
+            (true, false),
+            "余白の右押下でジェスチャが始まらない"
+        );
+        assert_eq!(
+            dbl_on_blank,
+            (true, false),
+            "素早い押し直し（WM_RBUTTONDBLCLK）でジェスチャが始まらない（離した位置でメニューが開く）"
+        );
+        assert_eq!(
+            traced,
+            Some(Gesture::parse("L").unwrap()),
+            "WM_MOUSEMOVE の座標で方向が積まれない"
         );
     }
 
