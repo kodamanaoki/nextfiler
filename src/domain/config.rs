@@ -2621,6 +2621,13 @@ pub struct NavigationConfig {
     /// 場所が変わるのは現行の操作感を変える方向なので、オプトインにしてある。
     #[serde(default)]
     pub blank_double_click_go_up: Option<bool>,
+
+    /// 項目上でのダブルクリック時、押されている修飾キー（`"Ctrl"` / `"Alt+Shift"` 等の表記）に
+    /// 応じて実行するコマンド名を割り当てる（#1737）。`None`/未設定は**空**（既定は従来どおり
+    /// 開く/移動のみで、修飾キー別の割当は無い）。コマンド名の語彙は `[keybindings]` /
+    /// `[mouse_gestures]` と共通（#1344 のユーザーコマンドのエイリアスも同じ枠で解決する）。
+    #[serde(default)]
+    pub double_click: Option<BTreeMap<String, String>>,
 }
 
 /// マウスジェスチャ（#1436）。`[mouse_gestures]` セクション。
@@ -7056,6 +7063,26 @@ nonexistent-group = "#FFFFFF"
                 "{value:?}"
             );
         }
+    }
+
+    // ===== ダブルクリックの修飾キー別コマンド割当（#1737）=====
+
+    #[test]
+    fn navigation_double_click_roundtrip() {
+        let mut double_click = BTreeMap::new();
+        double_click.insert("Ctrl".to_string(), "open-in-new-tab".to_string());
+        double_click.insert("Alt+Shift".to_string(), "properties".to_string());
+        let config = AppConfig {
+            navigation: Some(NavigationConfig {
+                blank_double_click_go_up: Some(true),
+                double_click: Some(double_click.clone()),
+            }),
+            ..Default::default()
+        };
+        let loaded = roundtrip(config);
+        let nav = loaded.navigation.expect("navigation should be present");
+        assert_eq!(nav.blank_double_click_go_up, Some(true));
+        assert_eq!(nav.double_click, Some(double_click));
     }
 
     // ===== マウスジェスチャ（#1436）=====

@@ -909,6 +909,7 @@ mod tests {
         let mut config = Config {
             navigation: Some(NavigationConfig {
                 blank_double_click_go_up: Some(true),
+                double_click: None,
             }),
             ..Default::default()
         };

@@ -496,12 +496,14 @@ pub fn init_from_config(config: &AppConfig) {
         table,
         user_aliases,
         gestures,
+        double_clicks,
     } = merge::build_effective(config);
     let _ = RESOLVED.set(table);
     let _ = USER_ALIASES.set(user_aliases);
     let _ = ISEARCH.set(IncrementalSearchKeys::from_config(config));
     let _ = GESTURES.set(gestures);
     let _ = GESTURE_ON_ITEMS.set(config.gesture_on_items());
+    let _ = DOUBLE_CLICKS.set(double_clicks);
 }
 
 /// インクリメンタルサーチの起動方向（#1380）。
@@ -629,6 +631,27 @@ fn gesture_table() -> std::borrow::Cow<'static, [(crate::domain::mouse_gesture::
         return std::borrow::Cow::Borrowed(table.as_slice());
     }
     std::borrow::Cow::Owned(merge::build_effective(&AppConfig::default()).gestures)
+}
+
+/// 項目上のダブルクリック時の修飾キー別コマンド実効表（#1737）。[`init_from_config`] が起動時に
+/// 1 度だけ設定する。
+static DOUBLE_CLICKS: OnceLock<Vec<(Modifiers, usize)>> = OnceLock::new();
+
+/// ダブルクリック実効表を引く。[`DOUBLE_CLICKS`] が未初期化なら、既定 [`AppConfig::default`]
+/// から解決した表を都度計算する（[`gesture_table`] と同じ形。既定は空）。
+fn double_click_table() -> std::borrow::Cow<'static, [(Modifiers, usize)]> {
+    if let Some(table) = DOUBLE_CLICKS.get() {
+        return std::borrow::Cow::Borrowed(table.as_slice());
+    }
+    std::borrow::Cow::Owned(merge::build_effective(&AppConfig::default()).double_clicks)
+}
+
+/// `mods` に割り当てられたコマンド id（#1737）。完全一致のみ。未割当なら `None`。
+pub fn double_click_command(mods: Modifiers) -> Option<usize> {
+    double_click_table()
+        .iter()
+        .find(|(m, _)| *m == mods)
+        .map(|(_, command)| *command)
 }
 
 /// `g` に割り当てられたコマンド id。未割当なら `None`。
