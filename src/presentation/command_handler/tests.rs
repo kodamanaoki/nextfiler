@@ -1531,6 +1531,42 @@ fn compare_mark_refuses_a_synthetic_view_on_either_side() {
     }
 }
 
+/// セクション見出し（`pinned://` / `drives://`）がどちら側にあっても、条件ダイアログを出さずに
+/// 断る（#2289）。並んでいるのは別々の場所にあるフォルダーで、その名前を実フォルダーの名前と
+/// 突き合わせる意味が無い。判定はフォルダーの同期と同じ `is_non_folder_listing`。対照は
+/// `compare_mark_checks_items_missing_or_newer_than_the_other_pane`。
+#[test]
+fn compare_mark_refuses_a_section_listing_on_either_side() {
+    for section in [
+        crate::infrastructure::pinned_root_filesystem::PINNED_ROOT_PATH,
+        crate::infrastructure::drives_root_filesystem::DRIVES_ROOT_PATH,
+    ] {
+        for pane in [0usize, 1usize] {
+            let (mut setup, dialogs) = setup_compare_panes();
+            dialogs.push_compare_result(Some(CompareCriteria::default()));
+            setup.state.ui.pane_manager.panes[pane]
+                .active_tab_mut()
+                .navigator
+                .set_current_path_for_test(VirtualPath::from_string(section));
+
+            let res = with_modal_pump(&mut setup.state, |s, w| {
+                FileOpsHandler::handle(w, s, menu::IDM_COMPARE_MARK as u32)
+            });
+            assert_eq!(res, Some(LRESULT(0)), "コマンドはここで消費されるべき");
+            assert!(
+                dialogs.compare_other_path.lock().unwrap().is_none(),
+                "{section} がペイン {pane} にあるときは条件ダイアログを出さないべき"
+            );
+            for index in 0..4 {
+                assert!(
+                    !is_checked(&setup, 0, index),
+                    "{section} がペイン {pane} にあるときはマークしないべき"
+                );
+            }
+        }
+    }
+}
+
 /// 条件ダイアログを開いている間にどちらかのペインの一覧が変わったら、確定してもマークしない
 /// （#2283）。開く前の合成ビュー判定と索引は開いた時点の一覧のもので、自ペインが検索結果へ
 /// 変われば同名の別ファイルへ、逆ペインが変われば旧索引との比較でマークが付いてしまう。

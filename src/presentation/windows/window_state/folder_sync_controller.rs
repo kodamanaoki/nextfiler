@@ -18,6 +18,7 @@ use crate::domain::FileSystem;
 use crate::domain::file_system::is_same_filesystem;
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::components::toast_notification::ToastOptions;
+use crate::presentation::utils::is_non_folder_listing;
 use crate::presentation::windows::main_window::app_message::{
     AppMessage, ModalDialogKind, post_app_message,
 };
@@ -59,16 +60,18 @@ impl FolderSyncController {
         let source = &state.ui.pane_manager.panes[active_index];
         let target = &state.ui.pane_manager.panes[other_index];
 
-        // 実体を持たない合成ビュー（検索結果 `search://` / タグ集約 `tag://`、
-        // `VirtualPath::is_synthetic_view()`）はどちら側にも据えられない（#2256）。
+        // 実体のフォルダーでない一覧（合成ビュー `search://` / `tag://{id}`・セクション見出し
+        // `pinned://` 等・合成ルート・ごみ箱、`is_non_folder_listing`）はどちら側にも据えられない
+        // （#2256 / #2289）。
         //
         // 相手が検索ビューだと `target_root` が `search://…` になり、走査結果に「右にしか
         // 無い」が積まれてミラーの削除側（実行は削除が先）まで進みうる。同期元が検索ビューの
         // ときは、走査が引く相対パスが検索結果の並び順に対する相対でしかなく、ミラー先の
-        // 木構造として意味を持たない。メニューは常に有効なので、片側で検索しているだけで
-        // ここへ来る。
-        if source.get_current_path().is_synthetic_view()
-            || target.get_current_path().is_synthetic_view()
+        // 木構造として意味を持たない。同期元がセクション見出しだと、配下を同じ FS で列挙
+        // できないのでコピーは必ず失敗するのに、ミラーの削除だけは同期先で成立する
+        // （`pinned://` で実測）。メニューは常に有効なので、片側で検索しているだけでここへ来る。
+        if is_non_folder_listing(source.get_current_path())
+            || is_non_folder_listing(target.get_current_path())
         {
             if let Some(toast) = &mut state.ui.toast_manager {
                 toast.show(ToastOptions::warning(crate::fl!(
@@ -354,5 +357,45 @@ mod tests {
             state.ui.pending_folder_sync.is_empty(),
             "自ペインが検索結果のときは走査ジョブを投入してはいけない"
         );
+    }
+
+    /// セクション見出し（`pinned://` / `drives://`）がどちら側にあっても走査ジョブを投入せず
+    /// 断る（#2289）。同期元がピン留めの一覧だと、配下を列挙できずコピーは必ず失敗するのに
+    /// ミラーの削除だけが同期先で成立していた。もう片側は実フォルダー（`C:\b`）なので、
+    /// 断ったのは重なり判定ではなくこのガード。対照は
+    /// `sync_starts_scan_when_neither_side_is_a_synthetic_view`。
+    #[test]
+    fn sync_refuses_a_section_listing_on_either_side() {
+        for section in [
+            crate::infrastructure::pinned_root_filesystem::PINNED_ROOT_PATH,
+            crate::infrastructure::drives_root_filesystem::DRIVES_ROOT_PATH,
+        ] {
+            for section_pane in [0usize, 1usize] {
+                let mut state = dual_pane_state();
+                for index in [0usize, 1usize] {
+                    let dir = if index == section_pane {
+                        section
+                    } else {
+                        "C:\\b"
+                    };
+                    state.ui.pane_manager.panes[index]
+                        .active_tab_mut()
+                        .navigator
+                        .begin_navigation(NavCommit {
+                            path: VirtualPath::from_physical(PathBuf::from(dir)),
+                            fs: state.services.file_system.clone(),
+                            kind: NavKind::Push,
+                            target_name: None,
+                        });
+                }
+
+                FolderSyncController::start(&mut state);
+
+                assert!(
+                    state.ui.pending_folder_sync.is_empty(),
+                    "{section} がペイン {section_pane} にあるときは走査ジョブを投入してはいけない"
+                );
+            }
+        }
     }
 }

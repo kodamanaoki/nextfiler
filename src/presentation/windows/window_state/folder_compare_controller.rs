@@ -23,6 +23,7 @@ use crate::domain::file_system::FileType;
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::components::toast_notification::ToastOptions;
 use crate::presentation::dialogs::service::DialogService;
+use crate::presentation::utils::is_non_folder_listing;
 use crate::presentation::windows::main_window::app_message::{
     AppMessage, ModalDialogKind, post_app_message,
 };
@@ -148,19 +149,17 @@ impl FolderCompareController {
         let active_index = state.ui.pane_manager.active_pane_index();
         let other_index = if active_index == 0 { 1 } else { 0 };
 
-        // 実体を持たない合成ビュー（検索結果 `search://` / タグ集約 `tag://`、
-        // `VirtualPath::is_synthetic_view()`）はどちら側でも比較しない（#2283）。
+        // 実体のフォルダーでない一覧（合成ビュー `search://` / `tag://{id}`・セクション見出し
+        // `pinned://` 等・合成ルート・ごみ箱、`is_non_folder_listing`）はどちら側でも比較しない
+        // （#2283 / #2289）。
         //
         // 比較は逆ペインの相手を**名前**で引く。自ペインが合成ビューだと、別フォルダーの同名
         // ファイル（`x\readme.txt` と `y\readme.txt`）がすべて逆ペインの同じ 1 件と突き合わされる。
-        // 逆ペインが合成ビューだと、同名が索引で後勝ちに 1 件へ畳まれる。フォルダーの同期
-        // （#2256）と同じ述語で断り、両者の対象を揃える。
-        if state.ui.pane_manager.panes[active_index]
-            .get_current_path()
-            .is_synthetic_view()
-            || state.ui.pane_manager.panes[other_index]
-                .get_current_path()
-                .is_synthetic_view()
+        // 逆ペインが合成ビューだと、同名が索引で後勝ちに 1 件へ畳まれる。セクション見出しは
+        // 別々の場所にあるフォルダーを並べただけで、その名前を実フォルダーの名前と突き合わせる
+        // 意味が無い。フォルダーの同期（#2256）と同じ述語で断り、両者の対象を揃える。
+        if is_non_folder_listing(state.ui.pane_manager.panes[active_index].get_current_path())
+            || is_non_folder_listing(state.ui.pane_manager.panes[other_index].get_current_path())
         {
             if let Some(toast) = &mut state.ui.toast_manager {
                 toast.show(ToastOptions::warning(crate::fl!(
