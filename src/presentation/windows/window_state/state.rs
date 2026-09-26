@@ -613,6 +613,19 @@ pub struct ActiveDirWatcher {
 pub struct ActiveSearchWatch {
     pub listing: crate::domain::virtual_path::VirtualPath,
     pub roots: Vec<SearchRootWatch>,
+    /// 背景の再照合（`nf-search-rematch`）へ渡す取り消し印。この追従が外れる（張り替え・解除・
+    /// ペイン削除）と `Drop` で立つ。再照合は持ち込まれたフォルダーの配下走査や `content:` の
+    /// 読み取りで長く走りうり、その間は同じペインの差分適用の引換券（`StatKey::List`）を
+    /// 握っている——取り消さないと、ペインが通常のフォルダーへ移っても移動先の自動更新が
+    /// 再照合の終わりまで止まる（セルフレビュー medium）。
+    pub cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Drop for ActiveSearchWatch {
+    fn drop(&mut self) {
+        self.cancel
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 /// [`ActiveSearchWatch`] の起点 1 件ぶんの再帰監視。

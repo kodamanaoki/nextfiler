@@ -204,7 +204,9 @@ impl DirWatcherController {
             return;
         }
 
-        // 同一 listing かつ同一起点列なら何もしない。
+        // 同一 listing かつ同一起点列で、どの監視もまだ動いているなら何もしない。起点フォルダーが
+        // 消えると監視は黙って終わる（#572）ので、生死まで見ないと F5 でも張り直されない
+        // （セルフレビュー medium）。張り直した監視は起点が戻るまでオープンを再試行する（#1214）。
         if let Some(Some(active)) = state.ui.search_watchers.get(pane_index)
             && active.listing == listing
             && active.roots.len() == roots.len()
@@ -212,7 +214,7 @@ impl DirWatcherController {
                 .roots
                 .iter()
                 .zip(roots.iter())
-                .all(|(rw, r)| &rw.root == r)
+                .all(|(rw, r)| &rw.root == r && rw.watcher.is_alive())
         {
             return;
         }
@@ -268,6 +270,7 @@ impl DirWatcherController {
                 crate::presentation::windows::window_state::state::ActiveSearchWatch {
                     listing,
                     roots: root_watches,
+                    cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 },
             );
         }
@@ -1207,6 +1210,7 @@ impl DirWatcherController {
         let Some(Some(watch)) = state.ui.search_watchers.get(pane_index) else {
             return;
         };
+        let cancel = watch.cancel.clone();
         let mut per_root: Vec<(std::path::PathBuf, Vec<FsEvent>)> = Vec::new();
         for rw in &watch.roots {
             let drained = {
@@ -1215,6 +1219,12 @@ impl DirWatcherController {
                 };
                 std::mem::take(&mut *g)
             };
+            // 監視しないフォルダー（#1375 の `[watch] excludes`）は起点だけでなく配下のイベントにも
+            // 効かせる。起点を `C:\` にした検索でも、除外した騒がしい場所の変更は拾わない。
+            let drained: Vec<FsEvent> = drained
+                .into_iter()
+                .filter(|ev| search_event_is_watched(&state.ui.watch, &rw.root, ev))
+                .collect();
             if !drained.is_empty() {
                 per_root.push((rw.root.clone(), drained));
             }
@@ -1223,9 +1233,13 @@ impl DirWatcherController {
             return; // ticket はここで drop されて印が下りる。
         }
 
+        // Overflow（情報欠落）と、差分で当てるには多すぎるバッチは全体の再列挙へ倒す。イベント数で
+        // 先に切るのは、多すぎると分かっているバッチに再照合（stat・内容の読み取り）を払わないため。
         let overflow = per_root
             .iter()
-            .any(|(_, evs)| evs.iter().any(|e| matches!(e, FsEvent::Overflow)));
+            .any(|(_, evs)| evs.iter().any(|e| matches!(e, FsEvent::Overflow)))
+            || per_root.iter().map(|(_, evs)| evs.len()).sum::<usize>()
+                > MAX_SEARCH_CHANGES_PER_BATCH;
         if overflow {
             let _ = NavigationController::refresh_pane(state, pane_index, None);
             return;
@@ -1250,8 +1264,12 @@ impl DirWatcherController {
                 let mut changes = Vec::new();
                 let mut needs_refresh = false;
                 for (root, events) in per_root {
+                    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                        needs_refresh = true;
+                        break;
+                    }
                     match fs.as_live_search() {
-                        Some(live) => match live.rematch(&root, &events, None) {
+                        Some(live) => match live.rematch(&root, &events, Some(&cancel)) {
                             Ok(mut cs) => changes.append(&mut cs),
                             Err(e) => {
                                 log::warn!("Failed to rematch search root {:?}: {}", root, e);
@@ -1260,6 +1278,13 @@ impl DirWatcherController {
                         },
                         None => needs_refresh = true,
                     }
+                }
+                // 1 件ずつの差分適用は UI スレッドで件数に比例する固定費（選択の退避・再配置・
+                // レイアウト同期）を払う。大きなバッチ（大きなフォルダーの持ち込み・一括削除）は
+                // 全体の再列挙のほうが速く、UI も止めない（列挙は背景で逐次表示される）。
+                if changes.len() > MAX_SEARCH_CHANGES_PER_BATCH {
+                    needs_refresh = true;
+                    changes.clear();
                 }
                 if hwnd_raw != 0 {
                     post_app_message(
@@ -1369,23 +1394,40 @@ impl DirWatcherController {
     ) {
         use crate::domain::live_search::LiveSearchChange;
 
-        let visibility = super::DirectoryListingController::resolve_visibility(state, listing);
+        // 列挙と同じ材料（タブの一時上書き `show_hidden_override` を含む, #2265）で解決する。
+        // 上書きを見ない `resolve_visibility` だと、タブで隠しファイルを出している一覧へ
+        // 差分で入る行だけが既定の規則で弾かれる。
+        let visibility =
+            super::DirectoryListingController::tab_visibility_source(state, pane_index)
+                .resolve(listing);
 
-        for change in changes {
-            match change {
-                LiveSearchChange::Remove { path, subtree } => {
-                    let paths = if subtree {
-                        let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
-                            continue;
-                        };
-                        let Some(lv) = pane.active_tab().list_view.as_ref() else {
-                            continue;
-                        };
-                        lv.paths_under(&path)
-                    } else {
-                        vec![path]
-                    };
-                    for p in paths {
+        // 連続する `Remove` はまとめて 1 回の走査で配下を引く（`paths_under_any`）。フォルダーの
+        // 一括削除は配下 1 件ごとに `Removed` が来るので、1 件ずつ全行を走査すると UI スレッドが
+        // 「件数 × 行数」回まわる。`Upsert` が挟まったら順序を守るためそこで吐き出す。
+        let mut exact: Vec<std::path::PathBuf> = Vec::new();
+        let mut subtrees: std::collections::HashSet<std::path::PathBuf> =
+            std::collections::HashSet::new();
+        let flush =
+            |state: &mut WindowState,
+             exact: &mut Vec<std::path::PathBuf>,
+             subtrees: &mut std::collections::HashSet<std::path::PathBuf>| {
+                let mut targets = std::mem::take(exact);
+                if !subtrees.is_empty() {
+                    if let Some(lv) = state
+                        .ui
+                        .pane_manager
+                        .panes
+                        .get(pane_index)
+                        .and_then(|p| p.active_tab().list_view.as_ref())
+                    {
+                        targets.extend(lv.paths_under_any(subtrees));
+                    }
+                    subtrees.clear();
+                }
+                // 同じ行を 2 度除こうとしても 2 度目は空振りするだけだが、無駄な差分を当てない。
+                let mut seen = std::collections::HashSet::new();
+                for p in targets {
+                    if seen.insert(p.clone()) {
                         DirWatcherController::apply_one_list_diff(
                             state,
                             pane_index,
@@ -1395,7 +1437,19 @@ impl DirWatcherController {
                         );
                     }
                 }
+            };
+
+        for change in changes {
+            match change {
+                LiveSearchChange::Remove { path, subtree } => {
+                    if subtree {
+                        subtrees.insert(path);
+                    } else {
+                        exact.push(path);
+                    }
+                }
                 LiveSearchChange::Upsert(item) => {
+                    flush(state, &mut exact, &mut subtrees);
                     if visibility.admits(&item) {
                         DirWatcherController::apply_one_list_diff(
                             state,
@@ -1416,6 +1470,7 @@ impl DirWatcherController {
                 }
             }
         }
+        flush(state, &mut exact, &mut subtrees);
 
         // 新規に可視となったアイテムのロール解決を投入する（既存の解決済みは安定キーで保持）。
         let viewport = state.ui.pane_manager.panes[pane_index]
@@ -1430,6 +1485,27 @@ impl DirWatcherController {
             StatusUiController::update_ui_state(state);
             StatusUiController::update_status_bar(state);
         }
+    }
+}
+
+/// 検索結果一覧の追従（#2250）で、1 バッチを差分として当てる上限。これを超える変更は全体の
+/// 再列挙へ倒す（[`DirWatcherController::apply_search_fs_events`] の注記）。
+const MAX_SEARCH_CHANGES_PER_BATCH: usize = 512;
+
+/// 検索の起点 `root` で観測したイベントのうち、監視しないフォルダー（#1375 の除外）の外にある
+/// パスを 1 つでも含むか（#2250）。改名は旧名・新名のどちらかが外にあれば残す——除外の内側から
+/// 外へ出たファイルは追う必要がある。
+fn search_event_is_watched(
+    watch: &super::watch_state::WatchState,
+    root: &std::path::Path,
+    ev: &crate::domain::watcher::FsEvent,
+) -> bool {
+    use crate::domain::watcher::FsEvent;
+    let allows = |rel: &str| watch.allows(&root.join(rel), None);
+    match ev {
+        FsEvent::Overflow => true,
+        FsEvent::Added(rel) | FsEvent::Removed(rel) | FsEvent::Modified(rel) => allows(rel),
+        FsEvent::Renamed { old_name, new_name } => allows(old_name) || allows(new_name),
     }
 }
 
@@ -3501,5 +3577,289 @@ mod tests {
         unsafe {
             let _ = DestroyWindow(host);
         }
+    }
+
+    /// 起点ごとの監視に溜まったイベントを、`FsChanged` の受け口（`apply_fs_events`）が
+    /// 検索側へ振り分けてドレインする（#2250）。振り分けが無いと、検索ペインでは通常の
+    /// フォルダー監視が `None` なのでドレインされずに溜まり続ける。
+    #[test]
+    fn fs_changed_on_a_search_pane_drains_the_root_events() {
+        let (mut state, fs) = watchable_state();
+        let window = HWND(std::ptr::null_mut());
+        show_search_listing(&mut state, fs, PathBuf::from(r"C:\base"), r"x in:C:\root1");
+        DirWatcherController::reattach_watcher(&mut state, window, 0);
+        let events = state.ui.search_watchers[0].as_ref().unwrap().roots[0]
+            .events
+            .clone();
+        events
+            .lock()
+            .unwrap()
+            .push(FsEvent::Removed("a.txt".into()));
+
+        DirWatcherController::apply_fs_events(&mut state, window, 0);
+
+        assert!(
+            events.lock().unwrap().is_empty(),
+            "検索ペインのイベントは FsChanged の受け口でドレインされるべき"
+        );
+    }
+
+    /// 起点の監視が情報を落とした（Overflow）バッチ、および差分で当てるには大きすぎるバッチは
+    /// 全体の再列挙へ倒す（#2250）。
+    #[test]
+    fn search_overflow_and_oversized_batches_fall_back_to_a_full_relisting() {
+        for events in [
+            vec![FsEvent::Overflow],
+            (0..=MAX_SEARCH_CHANGES_PER_BATCH)
+                .map(|i| FsEvent::Added(format!("f{i}.txt")))
+                .collect(),
+        ] {
+            let (mut state, fs) = watchable_state();
+            enable_role_resolve_jobs(&mut state);
+            let window = HWND(std::ptr::null_mut());
+            show_search_listing(&mut state, fs, PathBuf::from(r"C:\base"), r"x in:C:\root1");
+            DirWatcherController::reattach_watcher(&mut state, window, 0);
+            let len = events.len();
+            state.ui.search_watchers[0].as_ref().unwrap().roots[0]
+                .events
+                .lock()
+                .unwrap()
+                .extend(events);
+
+            DirWatcherController::apply_fs_events(&mut state, window, 0);
+
+            assert!(
+                in_flight_listing(&state),
+                "{len} 件のバッチ（Overflow を含む／上限超え）はフル再列挙へ倒すべき"
+            );
+        }
+    }
+
+    /// 再照合が失敗した（`needs_refresh`）結果は全体の再列挙へ倒す（#2250）。
+    #[test]
+    fn a_rematch_that_needs_refresh_relists_the_search() {
+        let (mut state, fs) = watchable_state();
+        enable_role_resolve_jobs(&mut state);
+        let window = HWND(std::ptr::null_mut());
+        let listing =
+            show_search_listing(&mut state, fs, PathBuf::from(r"C:\base"), r"x in:C:\root1");
+        DirWatcherController::reattach_watcher(&mut state, window, 0);
+        let mut result = search_rematch_result(&state, listing, Vec::new());
+        result.needs_refresh = true;
+
+        DirWatcherController::handle_search_events_rematched(&mut state, window, result);
+
+        assert!(
+            in_flight_listing(&state),
+            "needs_refresh はフル再列挙へ倒すべき"
+        );
+        assert!(!stat_in_flight(&state), "適用を終えたら印は下りるべき");
+    }
+
+    /// `Remove { subtree: true }` はそのフォルダーの配下の行をすべて除き、区切り境界の無い
+    /// 兄弟（`d` に対する `dx`）は残す（#2250）。
+    #[test]
+    fn a_subtree_removal_drops_descendants_and_keeps_siblings() {
+        use crate::domain::FileItem;
+        use crate::domain::file_system::FileType;
+        use crate::domain::live_search::LiveSearchChange;
+        use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
+
+        let (mut state, fs) = watchable_state();
+        let window = HWND(std::ptr::null_mut());
+        let listing =
+            show_search_listing(&mut state, fs, PathBuf::from(r"C:\base"), r"x in:C:\root1");
+        DirWatcherController::reattach_watcher(&mut state, window, 0);
+        let file = |p: &str| {
+            let path = PathBuf::from(p);
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            FileItem::new(name, path, FileType::File, 0, None, 0)
+        };
+        let host = attach_real_list_view(
+            &mut state,
+            vec![
+                file(r"C:\root1\d\x.txt"),
+                file(r"C:\root1\d\e\x2.txt"),
+                file(r"C:\root1\dx\x3.txt"),
+            ],
+        );
+        let changes = vec![LiveSearchChange::Remove {
+            path: PathBuf::from(r"C:\root1\d"),
+            subtree: true,
+        }];
+        let result = search_rematch_result(&state, listing, changes);
+
+        DirWatcherController::handle_search_events_rematched(&mut state, window, result);
+
+        let lv = state.ui.pane_manager.panes[0]
+            .active_tab()
+            .list_view
+            .as_ref()
+            .unwrap();
+        assert_eq!(lv.total_item_count(), 1, "d の配下 2 行が除かれるべき");
+        assert_eq!(
+            lv.item_at(0).unwrap().path,
+            PathBuf::from(r"C:\root1\dx\x3.txt"),
+            "兄弟 dx の行は残るべき"
+        );
+        unsafe {
+            let _ = DestroyWindow(host);
+        }
+    }
+
+    /// 列挙で見せない項目（隠し属性）になった行は、`Upsert` でも挿入・更新せず一覧から除く
+    /// （#2250。列挙フィルタ #835 と同じ規則）。
+    #[test]
+    fn an_upsert_the_listing_would_hide_removes_the_row() {
+        use crate::domain::FileItem;
+        use crate::domain::file_system::FileType;
+        use crate::domain::live_search::LiveSearchChange;
+        use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_HIDDEN;
+        use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
+
+        let (mut state, fs) = watchable_state();
+        let window = HWND(std::ptr::null_mut());
+        let listing =
+            show_search_listing(&mut state, fs, PathBuf::from(r"C:\base"), r"x in:C:\root1");
+        DirWatcherController::reattach_watcher(&mut state, window, 0);
+        let path = PathBuf::from(r"C:\root1\x.txt");
+        let host = attach_real_list_view(
+            &mut state,
+            vec![FileItem::new(
+                "x.txt".into(),
+                path.clone(),
+                FileType::File,
+                0,
+                None,
+                0,
+            )],
+        );
+        let hidden = FileItem::new(
+            "x.txt".into(),
+            path,
+            FileType::File,
+            0,
+            None,
+            FILE_ATTRIBUTE_HIDDEN.0,
+        );
+        let result = search_rematch_result(&state, listing, vec![LiveSearchChange::Upsert(hidden)]);
+
+        DirWatcherController::handle_search_events_rematched(&mut state, window, result);
+
+        let lv = state.ui.pane_manager.panes[0]
+            .active_tab()
+            .list_view
+            .as_ref()
+            .unwrap();
+        assert_eq!(
+            lv.total_item_count(),
+            0,
+            "隠し属性になった行は一覧から除かれるべき"
+        );
+        unsafe {
+            let _ = DestroyWindow(host);
+        }
+    }
+
+    /// 止まった監視（起点フォルダーが消えると監視は終わる, #572）は、同じ検索・同じ起点でも
+    /// 張り直す（#2250）。生死を見ないと F5 でも二度と追従しない。
+    #[test]
+    fn a_dead_search_watch_is_attached_again() {
+        struct DeadWatch;
+        impl crate::domain::watcher::DirectoryWatch for DeadWatch {
+            fn wait_until_armed(&self, _timeout: std::time::Duration) -> bool {
+                false
+            }
+            fn is_alive(&self) -> bool {
+                false
+            }
+        }
+
+        let (mut state, fs) = watchable_state();
+        let window = HWND(std::ptr::null_mut());
+        show_search_listing(
+            &mut state,
+            fs.clone(),
+            PathBuf::from(r"C:\base"),
+            r"x in:C:\root1",
+        );
+        DirWatcherController::reattach_watcher(&mut state, window, 0);
+        assert_eq!(fs.watch_subtree_requests().len(), 1);
+
+        // 生きている間は張り替えない。
+        DirWatcherController::reattach_watcher(&mut state, window, 0);
+        assert_eq!(
+            fs.watch_subtree_requests().len(),
+            1,
+            "同じ検索・同じ起点で監視が生きていれば張り替えないべき"
+        );
+
+        state.ui.search_watchers[0].as_mut().unwrap().roots[0].watcher = Box::new(DeadWatch);
+        DirWatcherController::reattach_watcher(&mut state, window, 0);
+
+        assert_eq!(
+            fs.watch_subtree_requests().len(),
+            2,
+            "止まった監視は張り直されるべき"
+        );
+    }
+
+    /// 検索を離れると、走っている再照合へ取り消しが届く（#2250）。再照合は同じペインの差分適用の
+    /// 引換券を握っているので、取り消さないと移動先の自動更新が再照合の終わりまで止まる。
+    #[test]
+    fn leaving_the_search_cancels_its_rematch() {
+        let (mut state, fs) = watchable_state();
+        let window = HWND(std::ptr::null_mut());
+        show_search_listing(&mut state, fs, PathBuf::from(r"C:\base"), r"x in:C:\root1");
+        DirWatcherController::reattach_watcher(&mut state, window, 0);
+        let cancel = state.ui.search_watchers[0].as_ref().unwrap().cancel.clone();
+        assert!(!cancel.load(std::sync::atomic::Ordering::Relaxed));
+
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .navigator
+            .set_current_path_for_test(VirtualPath::from_physical(PathBuf::from(r"C:\")));
+        DirWatcherController::reattach_watcher(&mut state, window, 0);
+
+        assert!(
+            cancel.load(std::sync::atomic::Ordering::Relaxed),
+            "検索監視が外れたら再照合の取り消し印が立つべき"
+        );
+    }
+
+    /// 監視しないフォルダー（`[watch] excludes`）の配下のイベントは、起点が除外されていなくても
+    /// 再照合へ回さない（#2250）。改名は外へ出た側を追うため残す。
+    #[test]
+    fn search_events_under_an_excluded_folder_are_ignored() {
+        let (mut state, _fs) = watchable_state();
+        let config = crate::domain::config::AppConfig {
+            watch: Some(crate::domain::config::WatchConfig {
+                excludes: Some(vec![r"C:\root1\noisy".to_string()]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(state.ui.watch.apply_config(&config));
+        let root = std::path::Path::new(r"C:\root1");
+        let w = &state.ui.watch;
+
+        assert!(!search_event_is_watched(
+            w,
+            root,
+            &FsEvent::Added(r"noisy\a.txt".into())
+        ));
+        assert!(search_event_is_watched(
+            w,
+            root,
+            &FsEvent::Added(r"quiet\a.txt".into())
+        ));
+        assert!(search_event_is_watched(
+            w,
+            root,
+            &FsEvent::Renamed {
+                old_name: r"noisy\a.txt".into(),
+                new_name: r"quiet\a.txt".into(),
+            }
+        ));
     }
 }

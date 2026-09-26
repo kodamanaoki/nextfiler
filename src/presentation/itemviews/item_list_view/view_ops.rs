@@ -312,7 +312,10 @@ impl ItemListView {
     ///
     /// フラットモデル以外（ツリー）では空。検索結果一覧の `LiveSearchChange::Remove { subtree:
     /// true, .. }` を、一覧からパスで除くための窓口。
-    pub fn paths_under(&self, prefix: &std::path::Path) -> Vec<std::path::PathBuf> {
+    pub fn paths_under_any(
+        &self,
+        prefixes: &std::collections::HashSet<std::path::PathBuf>,
+    ) -> Vec<std::path::PathBuf> {
         let Some(state) = (unsafe { state_mut(self.handle) }) else {
             return Vec::new();
         };
@@ -320,7 +323,7 @@ impl ItemListView {
             .model
             .as_deref()
             .and_then(|m| m.as_flat())
-            .map(|flat| flat.paths_under(prefix))
+            .map(|flat| flat.paths_under_any(prefixes))
             .unwrap_or_default()
     }
 

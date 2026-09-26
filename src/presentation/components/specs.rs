@@ -149,9 +149,12 @@ pub trait ListViewOperation {
     fn apply_diff(&self, _diff: ListDiff) -> Option<ListDiffApplied> {
         None
     }
-    /// `prefix` 自身、またはその配下（区切り境界つき）にあたる行の path 一覧（#2250）。
+    /// `prefixes` のどれか自身、またはその配下（区切り境界つき）にあたる行の path 一覧（#2250）。
     /// フラットモデル以外（ツリー）や未対応ビューでは空。既定は no-op。
-    fn paths_under(&self, _prefix: &std::path::Path) -> Vec<std::path::PathBuf> {
+    fn paths_under_any(
+        &self,
+        _prefixes: &std::collections::HashSet<std::path::PathBuf>,
+    ) -> Vec<std::path::PathBuf> {
         Vec::new()
     }
     /// 現在の可視範囲（ロール解決の viewport 起動に使う）。

@@ -122,6 +122,12 @@ pub struct DirectoryWatcher {
 
 // 稼働ハンドルとしてケイパビリティ抽象へ接続する（#693）。停止処理は `Drop` が担う。
 impl DirectoryWatch for DirectoryWatcher {
+    /// ワーカースレッドが終わっていなければ生きている（#2250）。監視中のフォルダーが消えると
+    /// ワーカーはループを抜けて終わる（#572）。オープンのリトライ中（#1214）は生きている扱い。
+    fn is_alive(&self) -> bool {
+        self.thread.as_ref().is_some_and(|t| !t.is_finished())
+    }
+
     /// ワーカースレッドが `ReadDirectoryChangesW` を発行し終える（= arming 完了）まで待つ (#1155)。
     ///
     /// `new()` はスレッドを起こした時点で復帰するため、復帰直後に起こした変更は発行前に落ちて

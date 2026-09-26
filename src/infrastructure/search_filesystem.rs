@@ -1236,6 +1236,11 @@ impl crate::domain::live_search::LiveSearchFileSystem for SearchFileSystem {
         );
         let mut changes = Vec::new();
         for event in events {
+            // stat は 1 件ごとに I/O なので、イベントの境目でも取り消しを見る（配下走査と
+            // 内容の読み取りは `cancel` を自前で見る）。
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return Err(AppError::OperationCancelled);
+            }
             match event {
                 FsEvent::Overflow => {}
                 FsEvent::Removed(rel) => {
@@ -5030,5 +5035,24 @@ mod tests {
         let mut expected = vec![base.join("a"), base.join("b")];
         expected.sort();
         assert_eq!(roots, expected);
+    }
+
+    /// 取り消し印が立っていれば、イベントを 1 件も stat せずに取り消しで返る（#2250）。
+    /// 再照合は同じペインの差分適用の引換券を握っているので、検索を離れたら止まる必要がある。
+    #[test]
+    fn rematch_stops_when_cancelled() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path();
+        fs::write(base.join("x.txt"), b"hi").unwrap();
+        let search_fs = make_filtered_fs(base, "x");
+        let live = search_fs.as_live_search().unwrap();
+        let cancel = AtomicBool::new(true);
+
+        let result = live.rematch(base, &[FsEvent::Added("x.txt".to_string())], Some(&cancel));
+
+        assert!(
+            matches!(result, Err(AppError::OperationCancelled)),
+            "取り消し済みの再照合は OperationCancelled で返るべき"
+        );
     }
 }

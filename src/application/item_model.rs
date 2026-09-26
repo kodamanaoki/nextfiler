@@ -508,36 +508,6 @@ impl SortKey {
 }
 
 /// 2 つの事前計算済みキーを `sort` ロールで比較する。`order` のソートと、差分挿入時の
-/// `path` が `prefix` 自身か、区切り境界つきでその配下（完全な段の子孫）にあたるか（#2250）。
-///
-/// [`FileItemModel::paths_under`] の照合本体。パス成分単位で比較するため、`a\b` は `a\bc` に
-/// 当たらない（文字列の `starts_with` だと当たってしまう）。比較は
-/// [`path_identity::same_path`] と同じ序数・大文字小文字非区別。
-///
-/// [`path_identity::same_path`]: crate::infrastructure::path_identity::same_path
-fn is_path_prefix_or_self(
-    prefix_components: &[std::path::Component<'_>],
-    prefix: &std::path::Path,
-    path: &std::path::Path,
-) -> bool {
-    if crate::infrastructure::path_identity::same_path(path, prefix) {
-        return true;
-    }
-    let path_components: Vec<_> = path.components().collect();
-    if path_components.len() <= prefix_components.len() {
-        return false;
-    }
-    prefix_components
-        .iter()
-        .zip(path_components.iter())
-        .all(|(p, c)| {
-            crate::infrastructure::path_identity::same_path(
-                std::path::Path::new(p.as_os_str()),
-                std::path::Path::new(c.as_os_str()),
-            )
-        })
-}
-
 /// 二分探索による挿入点決定で共用する。`..`（`ParentDir`）を常に先頭、ディレクトリを
 /// ファイルより前に置き、同値は名前（小文字）で安定化する。`descending` が真のときは
 /// ロール比較＋名前タイブレークの並びだけを反転する（`..` 先頭・ディレクトリ優先の
@@ -698,6 +668,17 @@ pub struct FileItemModel {
     /// 単一スロットでなく列なのは、装飾の軸（色・薄表示・オーバーレイ）が互いに独立で、
     /// 同時に 2 つ以上効かせたいため。1 つしか差せないと後から来た装飾が先客を追い出す。
     decorators: Vec<Arc<dyn RowDecorator>>,
+    /// パスをキーにした差分（#2250）の索引。`path` → `items` の source index（`order` に
+    /// 生存しているものだけ）。**初めて引かれたときに作り**、以後は所属を変える操作
+    /// （追記・挿入・除去・置換）が保つ。`None` のままのモデル（通常のフォルダー一覧）は
+    /// 何も払わない。
+    ///
+    /// 照合は**完全一致**で、大文字小文字を畳まない。検索結果の行（走査の `root.join(名前)`）と
+    /// 監視イベント（`root.join(相対パス)`）は同じ起点の綴りと OS が返した名前から組まれるので、
+    /// 同じファイルは同じ綴りになる。畳んだキーで引く形は `path_identity` の方針
+    /// （大文字へ畳んだ列の一致は保証でない）に反し、1 比較ごとの `CompareStringOrdinal` は
+    /// 大きな一覧で UI スレッドを止める（セルフレビュー medium）。
+    path_index: Option<std::collections::HashMap<std::path::PathBuf, usize>>,
 }
 
 impl FileItemModel {
@@ -739,6 +720,7 @@ impl FileItemModel {
             leading_ungrouped: 0,
             show_location,
             decorators: Vec::new(),
+            path_index: None,
         }
     }
 
@@ -1043,37 +1025,72 @@ impl FileItemModel {
             .and_then(|pos| self.order.get(pos).copied())
     }
 
-    /// 表示順 `path` のアイテムを `order` 内で線形探索し、その表示インデックスを返す（#2250）。
+    /// `path` のアイテムの表示インデックス（`order` 内の位置）を返す（#2250）。
     ///
     /// 検索結果一覧（`search://`）は同名の行が複数並び得る（別フォルダーの同名ファイル）ため、
     /// [`position_by_name`](Self::position_by_name) の名前キーでは指す行が一意に決まらない。
-    /// 比較は [`path_identity::same_path`] と同じ序数・大文字小文字非区別
-    /// （`docs/dev/development/guide.md` の同一性の規約）。
-    ///
-    /// [`path_identity::same_path`]: crate::infrastructure::path_identity::same_path
-    fn position_by_path(&self, path: &std::path::Path) -> Option<usize> {
-        self.order.iter().position(|&aid| {
-            crate::infrastructure::path_identity::same_path(&self.items[aid].path, path)
+    /// 行は索引（[`Self::path_index`] フィールド、完全一致）で引き、位置だけを `order` の
+    /// 整数比較で求める。
+    fn position_by_path(&mut self, path: &std::path::Path) -> Option<usize> {
+        let arena_id = *self.path_index().get(path)?;
+        self.order.iter().position(|&aid| aid == arena_id)
+    }
+
+    /// パス索引（[`Self::path_index`] フィールド）を返す。無ければ `order` から作る。
+    fn path_index(&mut self) -> &std::collections::HashMap<std::path::PathBuf, usize> {
+        let items = &self.items;
+        let order = &self.order;
+        self.path_index.get_or_insert_with(|| {
+            order
+                .iter()
+                .map(|&aid| (items[aid].path.clone(), aid))
+                .collect()
         })
     }
 
+    /// 索引を持っていれば、`arena_id` の行が生存集合へ入ったことを反映する。
+    fn index_insert(&mut self, arena_id: usize) {
+        if let Some(index) = &mut self.path_index {
+            index.insert(self.items[arena_id].path.clone(), arena_id);
+        }
+    }
+
+    /// 索引を持っていれば、`arena_id` の行が生存集合から外れたことを反映する。同じパスの
+    /// 別の行を指している項目は消さない。
+    fn index_remove(&mut self, arena_id: usize) {
+        if let Some(index) = &mut self.path_index
+            && index.get(&self.items[arena_id].path) == Some(&arena_id)
+        {
+            index.remove(&self.items[arena_id].path);
+        }
+    }
+
     /// `path` のアイテムの安定 ID（source index）を返す（#2250）。
-    pub fn source_id_of_path(&self, path: &std::path::Path) -> Option<usize> {
+    pub fn source_id_of_path(&mut self, path: &std::path::Path) -> Option<usize> {
         self.position_by_path(path)
             .and_then(|pos| self.order.get(pos).copied())
     }
 
-    /// `order` 内で `prefix` 自身、または `prefix` の下の完全な段を持つ子孫にあたる行の path を
+    /// `order` 内で `prefixes` のどれか自身、またはその下の完全な段を持つ子孫にあたる行の path を
     /// 集める（#2250）。区切り境界つきの比較なので `a\b` は `a\bc` に当たらない。
     ///
     /// 検索結果一覧の `Remove { subtree: true }`（フォルダーごと消えた／別名になった）を、
-    /// パスをキーに一覧から除くための窓口。
-    pub fn paths_under(&self, prefix: &std::path::Path) -> Vec<std::path::PathBuf> {
-        let prefix_components: Vec<_> = prefix.components().collect();
+    /// パスをキーに一覧から除くための窓口。**複数の prefix を 1 回の走査で引く**——各行の祖先を
+    /// 辿って集合を引くので、費用は「行数 × 深さ」で prefix の数に依らない。prefix ごとに全行を
+    /// 走査すると、フォルダーの一括削除（配下 1 件ごとに `Removed` が来る）で UI スレッドが
+    /// 「件数 × 行数」回まわる（セルフレビュー medium）。照合を完全一致にする理由は
+    /// [`Self::path_index`] フィールドの注記と同じ。
+    pub fn paths_under_any(
+        &self,
+        prefixes: &std::collections::HashSet<std::path::PathBuf>,
+    ) -> Vec<std::path::PathBuf> {
+        if prefixes.is_empty() {
+            return Vec::new();
+        }
         self.order
             .iter()
             .map(|&aid| &self.items[aid].path)
-            .filter(|path| is_path_prefix_or_self(&prefix_components, prefix, path))
+            .filter(|path| path.ancestors().any(|a| prefixes.contains(a)))
             .cloned()
             .collect()
     }
@@ -1129,6 +1146,11 @@ impl FileItemModel {
             Arc::make_mut(&mut self.keys).push(key);
             self.items.push(item);
             self.order.push(arena_id);
+            // `filter_matcher` が `self.filter` を借りているので、`index_insert`（`&mut self`）は
+            // 呼べない。フィールド単位で同じことをする。
+            if let Some(index) = &mut self.path_index {
+                index.insert(self.items[arena_id].path.clone(), arena_id);
+            }
         }
     }
 
@@ -1139,6 +1161,7 @@ impl FileItemModel {
         self.items.push(item);
         let pos = self.insertion_point(arena_id);
         self.order.insert(pos, arena_id);
+        self.index_insert(arena_id);
         // フィルター有効時は可視ビューへも反映する（該当しなければ含まれない, #642）。
         self.rebuild_view();
         pos
@@ -1163,7 +1186,8 @@ impl FileItemModel {
     /// `order` 位置 `pos` の 1 件を除去する（[`remove_item`](Self::remove_item) /
     /// [`remove_item_by_path`](Self::remove_item_by_path) の共有本体）。
     fn remove_at(&mut self, pos: usize) {
-        self.order.remove(pos);
+        let arena_id = self.order.remove(pos);
+        self.index_remove(arena_id);
         // フィルター有効時は可視ビューからも取り除く（#642）。
         self.rebuild_view();
     }
@@ -1194,8 +1218,10 @@ impl FileItemModel {
     /// / [`replace_and_reposition_by_path`] の共有本体）。
     fn replace_at(&mut self, old_pos: usize, new_item: FileItem) -> (usize, usize) {
         let arena_id = self.order[old_pos];
+        self.index_remove(arena_id);
         Arc::make_mut(&mut self.keys)[arena_id] = SortKey::from_item(&new_item, self.natural);
         self.items[arena_id] = new_item;
+        self.index_insert(arena_id);
         self.order.remove(old_pos);
         let new_pos = self.insertion_point(arena_id);
         self.order.insert(new_pos, arena_id);
@@ -2050,12 +2076,10 @@ mod tests {
         let moved = model.update_item_by_path(&path2, updated2);
         assert!(moved.is_some(), "path2 は一覧にあるので更新できるはず");
 
-        let idx1 = model
-            .visible_index_of(model.source_id_of_path(&path1).unwrap())
-            .unwrap();
-        let idx2 = model
-            .visible_index_of(model.source_id_of_path(&path2).unwrap())
-            .unwrap();
+        let sid1 = model.source_id_of_path(&path1).unwrap();
+        let idx1 = model.visible_index_of(sid1).unwrap();
+        let sid2 = model.source_id_of_path(&path2).unwrap();
+        let idx2 = model.visible_index_of(sid2).unwrap();
         assert_eq!(
             model.data(idx1).unwrap().size_text,
             format_with_commas(10),
@@ -2078,15 +2102,15 @@ mod tests {
         assert!(model.source_id_of_path(&path1).is_none());
     }
 
-    /// [`FileItemModel::paths_under`] は序数・大文字小文字非区別で照合し、区切り境界のない
-    /// 兄弟（`a\b` に対する `a\bc`）は当てない（#2250）。
+    /// [`FileItemModel::paths_under`] は prefix 自身と区切り境界つきの配下だけを当て、
+    /// 区切り境界のない兄弟（`a\b` に対する `a\bc`）は当てない（#2250）。
     #[test]
-    fn paths_under_matches_case_insensitively_and_not_siblings() {
+    fn paths_under_matches_self_and_descendants_but_not_siblings() {
         let prefix = PathBuf::from(r"C:\Root\A");
         let under1 = prefix.join("x.txt");
         let under2 = prefix.join("sub").join("y.txt");
         let sibling = PathBuf::from(r"C:\Root\Ax\z.txt"); // "A" の兄弟 "Ax"（区切り境界なし）
-        let self_path = PathBuf::from(r"C:\ROOT\a"); // 自身（大文字小文字違い）
+        let self_path = PathBuf::from(r"C:\Root\A"); // 自身
 
         let items = vec![
             FileItem::new(
@@ -2117,7 +2141,7 @@ mod tests {
         ];
         let model = FileItemModel::new(items);
 
-        let mut got = model.paths_under(&prefix);
+        let mut got = model.paths_under_any(&std::iter::once(prefix.clone()).collect());
         got.sort();
         let mut expected = vec![under1, under2, self_path];
         expected.sort();
@@ -2125,6 +2149,48 @@ mod tests {
             got, expected,
             "prefix 自身と配下のみ当たり、区切り境界のない兄弟 `Ax` は当たらないべき"
         );
+    }
+
+    /// パス索引（#2250）は、索引を作った**後**の名前キーの挿入・除去にも追従する。索引を
+    /// 作った時点の写しのまま残すと、差分で増えた行をパスで引けず、消えた行を引いてしまう。
+    #[test]
+    fn path_index_follows_mutations_made_after_it_was_built() {
+        let a = PathBuf::from(r"C:\r\a\x.txt");
+        let b = PathBuf::from(r"C:\r\b\x.txt");
+        let file =
+            |p: &PathBuf| FileItem::new("x.txt".to_string(), p.clone(), FileType::File, 0, None, 0);
+        let mut model = FileItemModel::new(vec![file(&a)]);
+        // 索引を作る。
+        assert!(model.source_id_of_path(&a).is_some());
+        assert!(model.source_id_of_path(&b).is_none());
+
+        model.insert_item(file(&b));
+        assert!(
+            model.source_id_of_path(&b).is_some(),
+            "索引作成後に挿入した行もパスで引ける"
+        );
+
+        // 名前キーの除去（同名の先頭 1 行）で消えた行は索引からも消える。
+        let removed_sid = model.source_id_of("x.txt").unwrap();
+        model.remove_item("x.txt").unwrap();
+        let remaining: Vec<_> = [&a, &b]
+            .into_iter()
+            .filter(|p| model.source_id_of_path(p).is_some())
+            .collect();
+        assert_eq!(remaining.len(), 1, "除去した 1 行だけが索引から外れる");
+        assert_ne!(model.source_id_of_path(remaining[0]), Some(removed_sid));
+
+        // パスを変える置換（改名）は旧パスを外して新パスを載せる。
+        let c = PathBuf::from(r"C:\r\c\y.txt");
+        let remaining = remaining[0].clone();
+        model
+            .update_item_by_path(
+                &remaining,
+                FileItem::new("y.txt".to_string(), c.clone(), FileType::File, 0, None, 0),
+            )
+            .unwrap();
+        assert!(model.source_id_of_path(&remaining).is_none());
+        assert!(model.source_id_of_path(&c).is_some());
     }
 
     #[test]
