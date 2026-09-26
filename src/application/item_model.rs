@@ -507,6 +507,44 @@ impl SortKey {
     }
 }
 
+/// パス索引（#2250）の候補キー。**パス同一性で等しい 2 つのパスは必ず同じキーになる**
+/// （逆は成り立たない——同じキーの候補は `same_path` で確かめる）。
+///
+/// 大文字へ畳んだ列はキーにしない（`path_identity` の方針：大文字化 API の一致はファイル名の
+/// 同一性の保証でない）。代わりに、**大文字小文字を持ちうるコードユニットをすべて同じ埋め草に
+/// 潰し**、大文字小文字を持たない ASCII（数字・区切り・記号）だけを残す。序数の大文字小文字
+/// 非区別の比較はコードユニットごとの対応なので長さは保たれ、大文字小文字を持たない ASCII は
+/// 他のどの文字とも同一視されない。英字と非 ASCII（`ı` → `I` のように ASCII の英字と同一視
+/// されうるものを含む）は区別しないので、キーが割れることはない。
+fn path_candidate_key(path: &std::path::Path) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    path.as_os_str()
+        .encode_wide()
+        .map(|u| {
+            if u < 0x80 && !(u as u8).is_ascii_alphabetic() {
+                u
+            } else {
+                0
+            }
+        })
+        .collect()
+}
+
+/// 索引（あれば）へ `arena_id` の行を足す。`append_items` がフィールド単位の借用で呼べるよう、
+/// `&mut self` を取らない形で置く。
+fn index_insert_into(
+    index: &mut Option<std::collections::HashMap<Vec<u16>, Vec<usize>>>,
+    items: &[FileItem],
+    arena_id: usize,
+) {
+    if let Some(index) = index {
+        index
+            .entry(path_candidate_key(&items[arena_id].path))
+            .or_default()
+            .push(arena_id);
+    }
+}
+
 /// 2 つの事前計算済みキーを `sort` ロールで比較する。`order` のソートと、差分挿入時の
 /// 二分探索による挿入点決定で共用する。`..`（`ParentDir`）を常に先頭、ディレクトリを
 /// ファイルより前に置き、同値は名前（小文字）で安定化する。`descending` が真のときは
@@ -668,17 +706,20 @@ pub struct FileItemModel {
     /// 単一スロットでなく列なのは、装飾の軸（色・薄表示・オーバーレイ）が互いに独立で、
     /// 同時に 2 つ以上効かせたいため。1 つしか差せないと後から来た装飾が先客を追い出す。
     decorators: Vec<Arc<dyn RowDecorator>>,
-    /// パスをキーにした差分（#2250）の索引。`path` → `items` の source index（`order` に
-    /// 生存しているものだけ）。**初めて引かれたときに作り**、以後は所属を変える操作
-    /// （追記・挿入・除去・置換）が保つ。`None` のままのモデル（通常のフォルダー一覧）は
-    /// 何も払わない。
+    /// パスをキーにした差分（#2250）の索引。[`path_candidate_key`] → その鍵を持つ行の
+    /// source index 列（`order` に生存しているものだけ）。**初めて引かれたときに作り**、以後は
+    /// 所属を変える操作（追記・挿入・除去・置換）が保つ。`None` のままのモデル（通常のフォルダー
+    /// 一覧）は何も払わない。
     ///
-    /// 照合は**完全一致**で、大文字小文字を畳まない。検索結果の行（走査の `root.join(名前)`）と
-    /// 監視イベント（`root.join(相対パス)`）は同じ起点の綴りと OS が返した名前から組まれるので、
-    /// 同じファイルは同じ綴りになる。畳んだキーで引く形は `path_identity` の方針
-    /// （大文字へ畳んだ列の一致は保証でない）に反し、1 比較ごとの `CompareStringOrdinal` は
-    /// 大きな一覧で UI スレッドを止める（セルフレビュー medium）。
-    path_index: Option<std::collections::HashMap<std::path::PathBuf, usize>>,
+    /// **同一かどうかは Windows のパス同一性（[`path_identity::same_path`]、序数・大文字小文字
+    /// 非区別）で決め、索引は候補を絞るだけ。** 行と監視イベントが同じ綴りとは限らない——
+    /// Everything 経路の行はディスク上の綴り（`C:\Foo\a.txt`）、監視イベントは利用者が打った
+    /// 起点の綴り（`in:C:\foo` → `C:\foo\a.txt`）から組まれる（PR#2274 レビュー P2）。完全一致の
+    /// 索引ではこの 2 つを引き当てられず、削除が古い行を残し、更新が別の行を足す。逆に全行を
+    /// `same_path` で走査すると大きな一覧で UI スレッドを止める（セルフレビュー medium）。
+    ///
+    /// [`path_identity::same_path`]: crate::infrastructure::path_identity::same_path
+    path_index: Option<std::collections::HashMap<Vec<u16>, Vec<usize>>>,
 }
 
 impl FileItemModel {
@@ -1029,39 +1070,59 @@ impl FileItemModel {
     ///
     /// 検索結果一覧（`search://`）は同名の行が複数並び得る（別フォルダーの同名ファイル）ため、
     /// [`position_by_name`](Self::position_by_name) の名前キーでは指す行が一意に決まらない。
-    /// 行は索引（[`Self::path_index`] フィールド、完全一致）で引き、位置だけを `order` の
-    /// 整数比較で求める。
+    /// 行は索引（[`Self::path_index`] フィールド）で候補を絞って `same_path` で確かめ、位置だけを
+    /// `order` の整数比較で求める。
     fn position_by_path(&mut self, path: &std::path::Path) -> Option<usize> {
-        let arena_id = *self.path_index().get(path)?;
+        let target = crate::infrastructure::path_identity::wide(path);
+        let key = path_candidate_key(path);
+        self.ensure_path_index();
+        let items = &self.items;
+        let arena_id = self
+            .path_index
+            .as_ref()?
+            .get(&key)?
+            .iter()
+            .copied()
+            .find(|&aid| {
+                crate::infrastructure::path_identity::same_wide(
+                    &target,
+                    &crate::infrastructure::path_identity::wide(&items[aid].path),
+                )
+            })?;
         self.order.iter().position(|&aid| aid == arena_id)
     }
 
-    /// パス索引（[`Self::path_index`] フィールド）を返す。無ければ `order` から作る。
-    fn path_index(&mut self) -> &std::collections::HashMap<std::path::PathBuf, usize> {
-        let items = &self.items;
-        let order = &self.order;
-        self.path_index.get_or_insert_with(|| {
-            order
-                .iter()
-                .map(|&aid| (items[aid].path.clone(), aid))
-                .collect()
-        })
+    /// パス索引（[`Self::path_index`] フィールド）が無ければ `order` から作る。
+    fn ensure_path_index(&mut self) {
+        if self.path_index.is_some() {
+            return;
+        }
+        let mut index: std::collections::HashMap<Vec<u16>, Vec<usize>> =
+            std::collections::HashMap::new();
+        for &aid in &self.order {
+            index
+                .entry(path_candidate_key(&self.items[aid].path))
+                .or_default()
+                .push(aid);
+        }
+        self.path_index = Some(index);
     }
 
     /// 索引を持っていれば、`arena_id` の行が生存集合へ入ったことを反映する。
     fn index_insert(&mut self, arena_id: usize) {
-        if let Some(index) = &mut self.path_index {
-            index.insert(self.items[arena_id].path.clone(), arena_id);
-        }
+        index_insert_into(&mut self.path_index, &self.items, arena_id);
     }
 
-    /// 索引を持っていれば、`arena_id` の行が生存集合から外れたことを反映する。同じパスの
-    /// 別の行を指している項目は消さない。
+    /// 索引を持っていれば、`arena_id` の行が生存集合から外れたことを反映する。
     fn index_remove(&mut self, arena_id: usize) {
-        if let Some(index) = &mut self.path_index
-            && index.get(&self.items[arena_id].path) == Some(&arena_id)
-        {
-            index.remove(&self.items[arena_id].path);
+        if let Some(index) = &mut self.path_index {
+            let key = path_candidate_key(&self.items[arena_id].path);
+            if let Some(bucket) = index.get_mut(&key) {
+                bucket.retain(|&aid| aid != arena_id);
+                if bucket.is_empty() {
+                    index.remove(&key);
+                }
+            }
         }
     }
 
@@ -1078,19 +1139,36 @@ impl FileItemModel {
     /// パスをキーに一覧から除くための窓口。**複数の prefix を 1 回の走査で引く**——各行の祖先を
     /// 辿って集合を引くので、費用は「行数 × 深さ」で prefix の数に依らない。prefix ごとに全行を
     /// 走査すると、フォルダーの一括削除（配下 1 件ごとに `Removed` が来る）で UI スレッドが
-    /// 「件数 × 行数」回まわる（セルフレビュー medium）。照合を完全一致にする理由は
+    /// 「件数 × 行数」回まわる（セルフレビュー medium）。照合は索引と同じく、[`path_candidate_key`]
+    /// で候補を絞ってからパス同一性（序数・大文字小文字非区別）で確かめる——理由は
     /// [`Self::path_index`] フィールドの注記と同じ。
     pub fn paths_under_any(
         &self,
         prefixes: &std::collections::HashSet<std::path::PathBuf>,
     ) -> Vec<std::path::PathBuf> {
+        use crate::infrastructure::path_identity::{same_wide, wide};
         if prefixes.is_empty() {
             return Vec::new();
+        }
+        let mut by_key: std::collections::HashMap<Vec<u16>, Vec<Vec<u16>>> =
+            std::collections::HashMap::new();
+        for prefix in prefixes {
+            by_key
+                .entry(path_candidate_key(prefix))
+                .or_default()
+                .push(wide(prefix));
         }
         self.order
             .iter()
             .map(|&aid| &self.items[aid].path)
-            .filter(|path| path.ancestors().any(|a| prefixes.contains(a)))
+            .filter(|path| {
+                path.ancestors().any(|a| {
+                    by_key.get(&path_candidate_key(a)).is_some_and(|cands| {
+                        let a = wide(a);
+                        cands.iter().any(|c| same_wide(c, &a))
+                    })
+                })
+            })
             .cloned()
             .collect()
     }
@@ -1148,9 +1226,7 @@ impl FileItemModel {
             self.order.push(arena_id);
             // `filter_matcher` が `self.filter` を借りているので、`index_insert`（`&mut self`）は
             // 呼べない。フィールド単位で同じことをする。
-            if let Some(index) = &mut self.path_index {
-                index.insert(self.items[arena_id].path.clone(), arena_id);
-            }
+            index_insert_into(&mut self.path_index, &self.items, arena_id);
         }
     }
 
@@ -2149,6 +2225,36 @@ mod tests {
             got, expected,
             "prefix 自身と配下のみ当たり、区切り境界のない兄弟 `Ax` は当たらないべき"
         );
+    }
+
+    /// パスの照合は Windows のパス同一性（大文字小文字非区別）で行う（PR#2274 レビュー P2）。
+    /// Everything 経路の行はディスク上の綴り、監視イベントは利用者が打った起点の綴りで届くので、
+    /// 綴りの大小が違っても同じ行を指さなければならない。配下の除去も同じ。
+    #[test]
+    fn path_keyed_lookups_ignore_case_like_windows_paths() {
+        let row = PathBuf::from(r"C:\Foo\Sub\a.txt");
+        let sibling = PathBuf::from(r"C:\Foo\Subx\b.txt");
+        let file = |p: &PathBuf, name: &str| {
+            FileItem::new(name.to_string(), p.clone(), FileType::File, 0, None, 0)
+        };
+        let mut model = FileItemModel::new(vec![file(&row, "a.txt"), file(&sibling, "b.txt")]);
+
+        assert!(
+            model
+                .source_id_of_path(std::path::Path::new(r"c:\foo\sub\A.TXT"))
+                .is_some(),
+            "大小違いの綴りでも同じ行を引けるべき"
+        );
+        let prefixes = std::iter::once(PathBuf::from(r"C:\foo\sub")).collect();
+        assert_eq!(
+            model.paths_under_any(&prefixes),
+            vec![row.clone()],
+            "大小違いの prefix でも配下を引き、区切り境界の無い兄弟は引かないべき"
+        );
+        model
+            .remove_item_by_path(std::path::Path::new(r"C:\FOO\SUB\A.txt"))
+            .expect("大小違いの綴りで除けるべき");
+        assert!(model.source_id_of_path(&row).is_none());
     }
 
     /// パス索引（#2250）は、索引を作った**後**の名前キーの挿入・除去にも追従する。索引を
