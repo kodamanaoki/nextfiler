@@ -20,6 +20,7 @@ use crate::domain::config::{AppConfig, ConfigStore};
 use crate::infrastructure::ftp_filesystem::FtpConnections;
 use crate::infrastructure::s3_filesystem::S3Connections;
 use crate::infrastructure::sftp_filesystem::SftpConnections;
+use crate::infrastructure::tab_set_repository::TabSetRepository;
 use crate::infrastructure::tag_repository::TagRepository;
 use crate::infrastructure::webdav_filesystem::WebDavConnections;
 use std::sync::Arc;
@@ -45,6 +46,8 @@ pub struct SharedServices {
     pub cloud_fs: Arc<CloudFileSystems>,
     /// タグ（#1317）の永続化先（`tags.toml`）。
     pub tag_repository: Arc<TagRepository>,
+    /// タブセット（#1396）の永続化先（`tab_sets.toml`）。
+    pub tab_set_repository: Arc<TabSetRepository>,
     pub sftp_connections: Arc<SftpConnections>,
     pub ftp_connections: Arc<FtpConnections>,
     pub webdav_connections: Arc<WebDavConnections>,
@@ -128,6 +131,14 @@ impl SharedServices {
         // ように共有ホルダーへ投入する。各窓の表示側（`TagState`）はここから受け取る。
         cloud_fs.set_tag_manager(tag_manager);
 
+        // タブセット（#1396）。タグと同じく別ファイルで、読めなかった原本は最初の保存より前に
+        // 退避する。中身はここで読み捨てる——リポジトリは操作のたびに読み直す。
+        let tab_set_repository = Arc::new(TabSetRepository::new(
+            crate::infrastructure::app_paths::tab_sets_file(),
+        ));
+        let (_, tab_set_failure) = tab_set_repository.load();
+        tab_set_repository.preserve_if_unreadable(tab_set_failure);
+
         // SFTP（sftp://）接続の共有ホルダー。専用 tokio ランタイム・known_hosts・接続キャッシュを
         // 全窓・全ペイン/タブで共有する（クラウドの cloud_fs に相当）。ランタイムは初回の sftp://
         // 使用時に遅延生成されるため、sftp を使わない起動ではスレッドを立てない。
@@ -145,6 +156,7 @@ impl SharedServices {
             shell_fs,
             cloud_fs,
             tag_repository,
+            tab_set_repository,
             sftp_connections,
             ftp_connections,
             webdav_connections,

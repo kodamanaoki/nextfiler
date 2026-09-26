@@ -43,7 +43,7 @@ pub enum PaneSide {
 
 /// 1 ペインぶんの起動時タブ列。`tabs` は**必ず 1 件以上**。
 ///
-/// #1396 のタブセット読み込みも、同じ形（[`StartupTab`] の列）で `make_pane` へ渡す想定。
+/// #1396 のタブセットも同じ形で読む（[`saved_tabs`]。適用は実行時の `TabSetController::apply`）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StartupTabs {
     pub tabs: Vec<StartupTab>,
@@ -152,32 +152,52 @@ fn restore_tabs(config: &AppConfig, side: PaneSide, exists: &dyn Fn(&Path) -> bo
     };
 
     if let Some(tabs) = tabs
-        && !tabs.is_empty()
+        && let Some(saved) = saved_tabs(
+            tabs,
+            locked_tabs.as_deref().unwrap_or_default(),
+            active_index,
+        )
     {
-        let mut tabs: Vec<StartupTab> = tabs
-            .iter()
-            .map(|p| StartupTab::unlocked(VirtualPath::from_string(p)))
-            .collect();
-        // ロック index を適用する（#1395）。範囲外の index は無視する——手で編集された
-        // config や、保存後にタブ数が変わった古い値が残っていても panic せず、他のタブへも
-        // 波及しない。
-        if let Some(locked_tabs) = locked_tabs {
-            for &i in locked_tabs {
-                if let Some(tab) = tabs.get_mut(i) {
-                    tab.attrs.locked = true;
-                }
-            }
-        }
-        // 範囲外の index は 0 へ倒す（config を手で編集された場合と、保存時の絞り込みで
-        // タブが減った場合の両方がありうる）。
-        let active_index = active_index.filter(|&i| i < tabs.len()).unwrap_or(0);
-        return StartupTabs { tabs, active_index };
+        return saved;
     }
 
     StartupTabs::single(match pane_path {
         Some(path) => guarded_start_path(path, exists),
         None => VirtualPath::from_string(FALLBACK_START_PATH),
     })
+}
+
+/// 保存されたタブ列（パス文字列・ロック index・アクティブ index）を [`StartupTabs`] へ組む。
+/// タブが 1 枚も無ければ `None`。
+///
+/// 起動時の復元（`left_tabs` 系）とタブセット（#1396, `tab_sets.toml`）が**同じ規則**で
+/// 読むための 1 か所。どちらも手で編集されうるファイルなので、壊れた index で panic しない:
+///
+/// - ロック index（#1395）の範囲外は無視する——保存後にタブ数が変わった古い値が残っていても、
+///   他のタブへ波及しない。
+/// - アクティブ index の範囲外は 0 へ倒す（手編集と、保存時の絞り込みでタブが減った場合の両方）。
+///
+/// **実在は確かめない**（[`restore_tabs`] の doc と同じ理由。保存側が `filter_local_tabs` の
+/// 基準で絞ってある）。
+pub fn saved_tabs(
+    paths: &[String],
+    locked: &[usize],
+    active_index: Option<usize>,
+) -> Option<StartupTabs> {
+    if paths.is_empty() {
+        return None;
+    }
+    let mut tabs: Vec<StartupTab> = paths
+        .iter()
+        .map(|p| StartupTab::unlocked(VirtualPath::from_string(p)))
+        .collect();
+    for &i in locked {
+        if let Some(tab) = tabs.get_mut(i) {
+            tab.attrs.locked = true;
+        }
+    }
+    let active_index = active_index.filter(|&i| i < tabs.len()).unwrap_or(0);
+    Some(StartupTabs { tabs, active_index })
 }
 
 /// 実在しない物理パスを [`FALLBACK_START_PATH`] へ倒す。

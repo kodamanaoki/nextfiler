@@ -132,6 +132,7 @@ pub(crate) fn create_test_state_observing_dialogs(
             ),
             config_repository: None,
             tag_repository: None,
+            tab_set_repository: None,
             file_system: fs.clone(),
             shell_fs: fs,
             cloud_fs: cloud_fs.clone(),

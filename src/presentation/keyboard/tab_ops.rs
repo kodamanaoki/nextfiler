@@ -2,6 +2,8 @@ use crate::application::roles_updater::ViewId;
 use crate::domain::config::{AppConfig, CloseTabFocus};
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::panels::PanelHost;
+use crate::presentation::windows::window_state::startup_tabs::StartupTab;
+use crate::presentation::windows::window_state::tab::TabAttributes;
 use crate::presentation::windows::window_state::{
     ClosedTab, DirWatcherController, HomeController, NavigationController, PaneLifecycleController,
     RolesController,
@@ -130,10 +132,6 @@ pub unsafe fn open_path_in_background_tab(
     pane_index: usize,
     path: VirtualPath,
 ) {
-    use crate::presentation::components::specs::ListViewOperation;
-    use crate::presentation::constants::id;
-    use crate::presentation::itemviews::item_list_view::{ItemListView, ViewPlaceholder};
-
     // 既存タブへの合流（#1712）。設定は開くたびに読む（`open_new_tab_in_pane` と同じ規約で、
     // 設定ダイアログで変えた直後の 1 回目から効かせるため）。
     let config = state
@@ -160,8 +158,59 @@ pub unsafe fn open_path_in_background_tab(
     // 連打したぶんはこのタブの右へ開いた順に積み上がる。
     let anchor = pane.active_tab_index();
     let new_tab_index = pane.add_tab_positioned(path, config.new_tab_position(), anchor);
+    settle_background_tab(state, window, pane_index, new_tab_index);
+}
+
+/// タブセットの 1 枚（`StartupTab`）を `pane_index` のペインの**末尾**へ背景タブとして足し、
+/// 入った位置を返す（#1396）。ペインが無ければ `None`。
+///
+/// [`open_path_in_background_tab`] と同じく列挙は遅延させ ListView は隠して作るが、
+/// 2 つの設定を**適用しない**:
+///
+/// - **既存タブへの合流（`new_tab_finds_existing`, #1712）。** タブセットの置き換えは
+///   「足してから旧タブを閉じる」順で動くので、同じ場所の旧タブへ合流すると、その旧タブが
+///   直後に閉じられてセットのタブが欠ける。
+/// - **挿入位置（`new_tab_position`, #1994）。** セットは保存した並びを再現するもので、
+///   アクティブタブの隣へ挿すと並びが崩れる（#1994 で「復元はこの設定の影響を受けさせない」と
+///   決めてある）。
+///
+/// 属性（#1395 のロック）はタブへ載せたうえで [`Pane::sync_tab_locks`] で帯へ反映する。
+/// `Tab::attrs` の書き込み口は [`set_tab_locked`] とここ（とテスト・起動時の復元）だけ。
+///
+/// [`Pane::sync_tab_locks`]: crate::presentation::components::pane::Pane::sync_tab_locks
+///
+/// # Safety
+/// Win32 window operations for tab management.
+pub unsafe fn append_tab_with_attrs(
+    state: &mut WindowState,
+    window: HWND,
+    pane_index: usize,
+    tab: StartupTab,
+) -> Option<usize> {
+    let pane = state.ui.pane_manager.panes.get_mut(pane_index)?;
+    let new_tab_index = pane.add_tab(tab.path);
+    pane.tabs[new_tab_index].attrs = tab.attrs;
+    if tab.attrs != TabAttributes::default() {
+        pane.sync_tab_locks();
+    }
+    settle_background_tab(state, window, pane_index, new_tab_index);
+    Some(new_tab_index)
+}
+
+/// 作ったばかりの背景タブに、初回列挙の遅延（#2054）の印と隠した ListView を持たせる。
+/// [`open_path_in_background_tab`] と [`append_tab_with_attrs`] が共有する（理由は前者の doc）。
+fn settle_background_tab(
+    state: &mut WindowState,
+    window: HWND,
+    pane_index: usize,
+    new_tab_index: usize,
+) {
+    use crate::presentation::components::specs::ListViewOperation;
+    use crate::presentation::constants::id;
+    use crate::presentation::itemviews::item_list_view::{ItemListView, ViewPlaceholder};
+
     // 初回列挙を Settle にする印。#2054
-    pane.tabs[new_tab_index].deferred_settle = true;
+    state.ui.pane_manager.panes[pane_index].tabs[new_tab_index].deferred_settle = true;
     let listview_id = if pane_index == 0 {
         id::LIST_VIEW
     } else {
@@ -339,8 +388,8 @@ fn new_tab_path(config: &AppConfig, current_path: VirtualPath) -> VirtualPath {
 /// `pane_index` の `tab_index` のタブのロック状態を書き換える（#1395）。
 ///
 /// **`Tab::attrs` の `locked` を書き換えるのはここだけにする**（起動時の復元
-/// ——`startup_tabs` が読んだ属性を `initialization.rs` の `make_pane` がタブへ載せる——と
-/// テストを除く）。タブバーの錠表示は同じ呼び出しの中で
+/// ——`startup_tabs` が読んだ属性を `initialization.rs` の `make_pane` がタブへ載せる——と、
+/// タブセット（#1396）が属性ごとタブを作る [`append_tab_with_attrs`]、およびテストを除く）。タブバーの錠表示は同じ呼び出しの中で
 /// [`Pane::sync_tab_locks`] へ反映し、器とバーが食い違う瞬間を作らない。
 ///
 /// メニュー・コマンド・右クリックメニューの「タブをロック」は全てここへ合流する。

@@ -740,7 +740,7 @@ impl LayoutController {
 }
 
 /// 保存に回すタブ 1 枚ぶん（`Pane::get_tab_paths_with_attrs` の要素、#1395）。パスと属性の組。
-type SavedTab = (String, TabAttributes);
+pub(super) type SavedTab = (String, TabAttributes);
 
 /// ローカル (Physical) パスのみを残すフィルター。
 ///
@@ -806,19 +806,19 @@ fn compute_new_active_index(
 /// （`initialization.rs`）は `is_dual_pane` だけを見るため、右側の値が残っていると
 /// 設定ファイルにだけ古い右ペインが残留し、次にデュアルペインへ戻した瞬間に蘇る。
 #[derive(Debug, PartialEq)]
-struct PaneSaveFields {
-    left_pane_path: Option<String>,
-    left_tabs: Option<Vec<String>>,
-    left_active_tab_index: Option<usize>,
+pub(super) struct PaneSaveFields {
+    pub(super) left_pane_path: Option<String>,
+    pub(super) left_tabs: Option<Vec<String>>,
+    pub(super) left_active_tab_index: Option<usize>,
     /// ロックされているタブの index（保存後、フィルターで詰まった `left_tabs` に対する
     /// index）。1 つも無ければ `None`（#1395。ロックが無ければファイルに現れない）。
-    left_locked_tabs: Option<Vec<usize>>,
-    right_pane_path: Option<String>,
-    right_tabs: Option<Vec<String>>,
-    right_active_tab_index: Option<usize>,
+    pub(super) left_locked_tabs: Option<Vec<usize>>,
+    pub(super) right_pane_path: Option<String>,
+    pub(super) right_tabs: Option<Vec<String>>,
+    pub(super) right_active_tab_index: Option<usize>,
     /// [`left_locked_tabs`](Self::left_locked_tabs) と同じ規約の右ペイン版。
-    right_locked_tabs: Option<Vec<usize>>,
-    is_dual_pane: bool,
+    pub(super) right_locked_tabs: Option<Vec<usize>>,
+    pub(super) is_dual_pane: bool,
 }
 
 /// フィルター後の `(パス, 属性)` 列からロック index の集合を取り出す。1 つも無ければ
@@ -849,7 +849,7 @@ fn paths_only(pairs: &[SavedTab]) -> Vec<String> {
 /// `right` は右ペインの (全タブ, アクティブインデックス)。右ペイン自体が無い場合は
 /// `None` を渡す。「右ペインはあるがローカルタブが 0 件」と同じ扱い（シングルへ縮退）に
 /// なり、両者を区別する必要はない。
-fn compute_pane_save_fields(
+pub(super) fn compute_pane_save_fields(
     left_all: &[SavedTab],
     left_active_index: usize,
     right: Option<(&[SavedTab], usize)>,
