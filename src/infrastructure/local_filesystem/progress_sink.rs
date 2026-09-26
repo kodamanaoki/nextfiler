@@ -134,6 +134,11 @@ impl ProgressSink {
     /// `psinewlycreated` が来ないので 2 要素目は空パスになる——「復元の材料」は無いが
     /// 「実体が消えた」という印は要る（戻せない削除ほど履歴から落としてはいけない）。
     /// 材料として使えないものを落とすのは受け取り側（`build_trashed_items`）の仕事。
+    ///
+    /// **失敗も記録する（#1348）**。`FOF_NOERRORUI` は 1 件でも運べれば
+    /// `PerformOperations` を成功で返すため、ここで失敗を捨てると呼び出し側は
+    /// 「ロック中のファイルが黙って削除されなかった」ことに気付けない。キャンセルは
+    /// 別の経路（`check_cancel` / 呼び出し側の判定）で扱うのでここでは除く。
     fn capture_delete(
         &self,
         src_item: windows::core::Result<&IShellItem>,
@@ -142,6 +147,16 @@ impl ProgressSink {
     ) {
         let Some(cap) = &self.capture else { return };
         if hr.is_err() {
+            if !win32_error_codes::is_cancelled(hr.0 as u32) {
+                let src_path = Self::get_item_path(src_item);
+                if !src_path.is_empty() {
+                    cap.verdicts.borrow_mut().push((
+                        PathBuf::from(src_path),
+                        PostItemVerdict::Failed,
+                        hr.0 as u32,
+                    ));
+                }
+            }
             return;
         }
         let src_path = Self::get_item_path(src_item);

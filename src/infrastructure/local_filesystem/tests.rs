@@ -1560,6 +1560,39 @@ fn test_delete_items_permanently() {
     assert!(!sub_dir.exists());
 }
 
+/// 恒久削除で 1 件だけをロック中に消そうとすると `ItemsNotDeletedInUse` で失敗し、
+/// ファイルは残る（#1348）。
+#[test]
+fn permanently_deleting_a_single_locked_item_is_not_ok() {
+    use crate::domain::error::AppError;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let _com = ComScope::new();
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let temp_path = temp_dir.path();
+
+    let locked = temp_path.join("locked.txt");
+    std::fs::write(&locked, "bye").expect("Failed to create file");
+    let _hold = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&locked)
+        .expect("Failed to lock file");
+
+    let fs = LocalFileSystem::new();
+    let result = fs.delete_items_permanently(std::slice::from_ref(&locked), None, None, None, None);
+
+    let Err(AppError::ItemsNotDeletedInUse { names, apps }) = &result else {
+        panic!("ロック中の恒久削除は使用中として名指しで失敗するはず: {result:?}");
+    };
+    assert!(names.contains("locked.txt"), "names={names}");
+    assert!(
+        apps.contains(&format!("PID {}", std::process::id())),
+        "apps={apps}"
+    );
+    assert!(locked.exists(), "ロックされた項目は残る");
+}
+
 #[test]
 fn test_update_last_modified() {
     let _com = ComScope::new();
@@ -2344,8 +2377,14 @@ fn test_delete_items_continues_after_nonexistent_path() {
 ///
 /// ロックは `share_mode(0)` で作る——`File::open` の既定は `FILE_SHARE_DELETE` を含むので
 /// 削除を止められない。
+///
+/// **#1348 以降は黙って成功にしない。** かつては `FOF_NOERRORUI` の下で 1 件でも積めれば
+/// `PerformOperations` が成功を返すのを `result.is_ok()` として固定していたが、それは
+/// 「ロックされたファイルが削除されなかった」ことを利用者に伝えない欠陥だった。今は Restart
+/// Manager が保持者（このテストプロセス自身）を名指しできるので `ItemsNotDeletedInUse` で返る。
 #[test]
 fn delete_items_partial_returns_what_it_trashed_when_one_item_is_locked() {
+    use crate::domain::error::AppError;
     use std::os::windows::fs::OpenOptionsExt;
 
     let _com = ComScope::new();
@@ -2368,9 +2407,14 @@ fn delete_items_partial_returns_what_it_trashed_when_one_item_is_locked() {
     // 入った側をガードが握れる（`send` は `Err` のとき材料を受け取れない）。
     let (_trash, outcome, result) = Recycled::send_partial(&fs, &[gone.clone(), locked.clone()]);
 
+    let Err(AppError::ItemsNotDeletedInUse { names, apps }) = &result else {
+        panic!("ロック中の項目は使用中として名指しで失敗するはず: {result:?}");
+    };
+    assert!(names.contains("locked.txt"), "names={names}");
+    assert!(!names.contains("gone.txt"), "names={names}");
     assert!(
-        result.is_ok(),
-        "1 件でも積めればシェルの削除は成功する（ロックは個別項目の失敗）: {result:?}"
+        apps.contains(&format!("PID {}", std::process::id())),
+        "自プロセスが保持者として名指しされるはず: apps={apps}"
     );
     assert!(!gone.exists(), "ロックされていない側は消える");
     assert!(locked.exists(), "前提: ロックした側は残る");
@@ -2384,6 +2428,39 @@ fn delete_items_partial_returns_what_it_trashed_when_one_item_is_locked() {
         "消えた側のごみ箱内パスだけが復元の材料として返る"
     );
     assert!(outcome.deleted_any, "実体は変わっている");
+}
+
+/// 1 件だけをごみ箱送りで削除し、それがロック中なら `ItemsNotDeletedInUse` で失敗し、
+/// ファイルは残る（#1348）。
+#[test]
+fn deleting_a_single_locked_item_is_not_ok() {
+    use crate::domain::error::AppError;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let _com = ComScope::new();
+    let temp_dir = recycle_bin::temp_dir();
+    let temp_path = temp_dir.path();
+
+    let locked = temp_path.join("locked.txt");
+    File::create(&locked).expect("Failed to create file");
+    let _hold = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&locked)
+        .expect("Failed to lock file");
+
+    let fs = LocalFileSystem::new();
+    let (_trash, result) = Recycled::send(&fs, std::slice::from_ref(&locked));
+
+    let Err(AppError::ItemsNotDeletedInUse { names, apps }) = &result else {
+        panic!("ロック中の単体削除は使用中として名指しで失敗するはず: {result:?}");
+    };
+    assert!(names.contains("locked.txt"), "names={names}");
+    assert!(
+        apps.contains(&format!("PID {}", std::process::id())),
+        "apps={apps}"
+    );
+    assert!(locked.exists(), "ロックされた項目は残る");
 }
 
 #[test]

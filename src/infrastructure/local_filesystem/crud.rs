@@ -5,7 +5,9 @@ use crate::infrastructure::local_filesystem::display_names;
 use crate::infrastructure::local_filesystem::progress_sink::ProgressSink;
 use crate::infrastructure::local_filesystem::validation;
 use crate::infrastructure::local_filesystem::win32_error_codes;
+use crate::infrastructure::local_filesystem::win32_error_codes::PostItemVerdict;
 use crate::infrastructure::process_launch::to_wide;
+use crate::infrastructure::restart_manager;
 use crate::infrastructure::win32_path;
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -565,14 +567,21 @@ fn run_delete_into(
     // シェルへ 1 件でも積めたか。積めていなければ**この削除は何も起こしていない**。
     let mut queued = 0usize;
 
+    // 削除失敗時のロック保持者照会に使う顛末バッファ（#1348）。
+    let delete_verdicts: Rc<RefCell<Vec<(PathBuf, PostItemVerdict, u32)>>> =
+        Rc::new(RefCell::new(Vec::new()));
+    // queue（`DeleteItem`）に成功したトップレベルパス（#1348）。実行時の失敗（`verdicts` の
+    // `Failed`）と突き合わせて、取りこぼしの一因が「使用中」かどうかを判定する材料にする。
+    let mut queued_paths: Vec<PathBuf> = Vec::new();
+
     // シェルへ渡すものが 1 件も無いなら `IFileOperation` は組み立てない。空のまま
     // `PerformOperations()` を呼ぶと `E_UNEXPECTED`(0x8000FFFF) になる（実測）。
     if !shell_paths.is_empty() {
         let delete_capture = Some(TransferCapture {
             captured: captured.clone(),
-            // 削除は `capture_delete` 経由で、届かなかった項目の顛末（#1904）を使わない。
-            // 削除の取りこぼしは「まだ在るか」で判定する（`run_delete` の末尾）。
-            verdicts: Rc::new(RefCell::new(Vec::new())),
+            // 削除の取りこぼし判定自体は「まだ在るか」（`run_delete` の末尾）で行うが、
+            // 実行時に失敗した項目のコードは Restart Manager への照会に使う（#1348）。
+            verdicts: delete_verdicts.clone(),
         });
 
         let owner_hwnd = owner
@@ -625,6 +634,7 @@ fn run_delete_into(
                     Ok(shell_item) => match file_op.DeleteItem(&shell_item, None) {
                         Ok(()) => {
                             queued += 1;
+                            queued_paths.push(path.clone());
                             None
                         }
                         Err(e) => Some(("queue できない", e.code())),
@@ -693,8 +703,22 @@ fn run_delete_into(
     // - 一部は積めた: 積めなかった理由の大半は**削除するまでの間に実体が消えた**ことで、
     //   そのときは利用者が望んだ状態が既に成立している。[`still_present`] で実際に残った
     //   ものだけへ絞る（一覧と実体がずれただけの日常的な競合で毎回モーダルを出さない）。
+    let delete_failures: Vec<(PathBuf, u32)> = delete_verdicts
+        .borrow()
+        .iter()
+        .filter(|(_, verdict, _)| *verdict == PostItemVerdict::Failed)
+        .map(|(path, _, code)| (path.clone(), *code))
+        .collect();
+
     let survived = if queued == 0 {
         unresolved
+    } else if !delete_failures.is_empty() {
+        // queue はできたが実行時に失敗した項目がある（#1348）。`unresolved`（queue できな
+        // かった対象）だけでなく、queue できたトップレベルパスも合わせて「まだ在るか」で
+        // 確かめる——実行時失敗は queue できたパスそのものについて起きるため。
+        let mut candidates = unresolved;
+        candidates.extend(queued_paths.iter().cloned());
+        still_present(candidates)
     } else {
         still_present(unresolved)
     };
@@ -706,7 +730,31 @@ fn run_delete_into(
         if survived.len() < paths.len() {
             report.destroyed_without_identity = true;
         }
-        return Err(AppError::ItemsNotDeleted(display_names(&survived)));
+
+        // Restart Manager へ照会できた分は保持者を名指しする（#1348）。取れなければ従来の
+        // 一般的な文言（`ItemsNotDeleted`）へ落ちる。
+        let holders = restart_manager::holders_for_failures(&delete_failures);
+        if holders.is_empty() {
+            return Err(AppError::ItemsNotDeleted(display_names(&survived)));
+        }
+        let apps = holders
+            .iter()
+            .map(|(path, holders)| {
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.display().to_string());
+                format!(
+                    "{name}: {}",
+                    crate::domain::file_system::format_lock_holders(holders)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        return Err(AppError::ItemsNotDeletedInUse {
+            names: display_names(&survived),
+            apps,
+        });
     }
 
     Ok(())

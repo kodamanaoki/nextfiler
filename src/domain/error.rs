@@ -226,6 +226,17 @@ pub enum AppError {
     #[error("Some items were not deleted: {0}")]
     ItemsNotDeleted(String),
 
+    /// [`AppError::ItemsNotDeleted`] と同じ「消えなかった」欠陥のうち、Restart Manager が
+    /// **誰が掴んでいるかを名指しできた**場合（#1348）。`names` は消えなかった項目名
+    /// （[`summarize_names`]）、`apps` は「ファイル名: 保持者一覧」を項目ごとに改行で
+    /// 連結した文字列（[`crate::domain::file_system::format_lock_holders`] で 1 項目分を畳む）。
+    ///
+    /// 名指しできなければ（照会失敗・対応コードでない・保持者ゼロ）この型は使わず、従来どおり
+    /// [`AppError::ItemsNotDeleted`] へ落ちる——原因を言えないのに専用の文言だけ出すと、
+    /// 「使用中のはずのアプリ名」が空欄のまま来て逆に不親切になる。
+    #[error("Some items were not deleted because they are in use: {names}")]
+    ItemsNotDeletedInUse { names: String, apps: String },
+
     /// コピー / 移動 / 複製で、**転送できなかった項目**がある（#1720）。`0` は対象の名前
     /// （[`summarize_names`] で組む）。
     ///
@@ -688,6 +699,7 @@ impl AppError {
             AppError::InvalidFileName(_) => "error-invalid-file-name",
             AppError::UntrashableName(_) => "error-untrashable-name",
             AppError::ItemsNotDeleted(_) => "error-items-not-deleted",
+            AppError::ItemsNotDeletedInUse { .. } => "error-items-not-deleted-in-use",
             AppError::ItemsNotTransferred(_) => "error-items-not-transferred",
             AppError::AclNotAdjusted(_) => "error-acl-not-adjusted",
             AppError::UnaddressableDestination(_) => "error-unaddressable-destination",
@@ -779,6 +791,12 @@ impl AppError {
             AppError::InvalidFileName(n) => vec![("name", n.clone().into())],
             AppError::UntrashableName(names) => vec![("names", names.clone().into())],
             AppError::ItemsNotDeleted(names) => vec![("names", names.clone().into())],
+            AppError::ItemsNotDeletedInUse { names, apps } => {
+                vec![
+                    ("names", names.clone().into()),
+                    ("apps", apps.clone().into()),
+                ]
+            }
             AppError::ItemsNotTransferred(names) => vec![("names", names.clone().into())],
             AppError::AclNotAdjusted(names) => vec![("names", names.clone().into())],
             AppError::UnaddressableDestination(name) => vec![("name", name.clone().into())],

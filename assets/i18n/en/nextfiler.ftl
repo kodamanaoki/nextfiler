@@ -1000,6 +1000,11 @@ error-untrashable-name = These items cannot be moved to the recycle bin: {$names
 # that they were not deleted.
 error-items-not-deleted = These items were not deleted: {$names}
     They may already be gone, or another app may be using them.
+# Items that were not deleted because Restart Manager could name who is using them (#1348).
+error-items-not-deleted-in-use = These items were not deleted: {$names}
+    They are in use by:
+    {$apps}
+    Close the app and try deleting again.
 # Items a copy/move/duplicate could not transfer (#1720). The body does not name the verb —
 # the title already carries it, and all three entry points return this one error.
 error-items-not-transferred = These items were not transferred: {$names}
