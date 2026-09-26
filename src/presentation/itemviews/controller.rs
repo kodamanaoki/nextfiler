@@ -215,6 +215,32 @@ impl ItemListController {
         })
     }
 
+    /// 修飾キー付きダブルクリックでコマンドを実行する直前に、対象を揃え直す（#1737）。
+    ///
+    /// 1 打目の `WM_LBUTTONDOWN` は [`Self::on_row_click`] を通っており、Ctrl はトグル・Shift は
+    /// 範囲で**チェックまで**書き換えている（#600）。ファイル操作の対象はチェック集合なので、
+    /// ハイライトだけ単独にしても対象は変わらない——Ctrl なら直前の単独ハイライト行、Shift なら
+    /// アンカーからの範囲まで巻き込み、既にチェック済みの行を Ctrl でダブルクリックすると
+    /// その行だけが対象から外れる。
+    ///
+    /// そこで `before`（1 打目の直前に控えた状態）へ戻してから `index` を単独ハイライトする。
+    /// 結果の対象はキー操作でコマンドを起動したときと同じ規則になる: クリック前にチェックが
+    /// 無ければダブルクリックした行 1 件、あればそのチェック集合。`before` が無い（控えられ
+    /// なかった・並びが変わって無効）ときは単独ハイライトだけ行う。
+    pub fn on_modifier_dblclick_command(
+        sel: &mut SelectionManager,
+        before: Option<&SelectionSnapshot>,
+        index: usize,
+    ) -> InputOutcome {
+        Self::tracked(sel, |sel| {
+            if let Some(before) = before {
+                sel.restore(before);
+            }
+            sel.select_single(index);
+            Some(index)
+        })
+    }
+
     /// 支援技術（MSAA `accSelect` / UIA `SelectionItemPattern`）からの選択要求を、利用者操作
     /// （[`Self::on_row_click`]）と同じ選択・チェック連動規約へ落とし込む（#2231）。
     ///
@@ -1878,6 +1904,73 @@ mod tests {
             },
         );
         assert_eq!(sel.checked_indices(), vec![2]);
+    }
+
+    // ─── 修飾キー付きダブルクリックの対象（#1737） ─────────────────────
+    //
+    // 1 打目の修飾クリックはチェックまで書き換える（#600）。コマンドの直前に控えへ戻さないと、
+    // 対象（＝チェック集合）がダブルクリックした行とずれる。
+
+    /// 行 `index` を修飾付きで 1 打クリックし、そのダブルクリックでコマンドを起動したときの
+    /// 選択状態を作る（控え → 1 打目 → 揃え直し）。
+    fn modifier_dblclick(
+        sel: &mut SelectionManager,
+        m: &TestModel,
+        index: usize,
+        ctrl: bool,
+        shift: bool,
+    ) {
+        let before = sel.snapshot();
+        ItemListController::on_row_click(sel, m, index, ctrl, shift);
+        ItemListController::on_modifier_dblclick_command(sel, Some(&before), index);
+    }
+
+    /// 直前に単独ハイライトしていた行が、Ctrl の 1 打目でチェックされて対象に混ざらない。
+    #[test]
+    fn ctrl_dblclick_command_targets_only_the_clicked_row() {
+        let (mut sel, m) = setup(6);
+        ItemListController::on_row_click(&mut sel, &m, 1, false, false);
+        modifier_dblclick(&mut sel, &m, 4, true, false);
+        assert_eq!(sel.checked_indices(), Vec::<usize>::new());
+        assert_eq!(sel.selected_indices(), vec![4]);
+        assert_eq!(sel.current(), Some(4));
+    }
+
+    /// 既にチェック済みの行を Ctrl でダブルクリックしても、その行が対象から外れない
+    /// （チェックがあればキー操作と同じくチェック集合が対象）。
+    #[test]
+    fn ctrl_dblclick_on_a_checked_row_keeps_the_checks() {
+        let (mut sel, m) = setup(6);
+        // Ctrl クリックで 1〜3 をハイライト＋チェック（#600）。この状態で 2 を Ctrl で押すと、
+        // 1 打目のトグルで 2 のハイライトとチェックが外れる。
+        ItemListController::on_row_click(&mut sel, &m, 1, false, false);
+        ItemListController::on_row_click(&mut sel, &m, 2, true, false);
+        ItemListController::on_row_click(&mut sel, &m, 3, true, false);
+        assert_eq!(sel.checked_indices(), vec![1, 2, 3]);
+        modifier_dblclick(&mut sel, &m, 2, true, false);
+        assert_eq!(sel.checked_indices(), vec![1, 2, 3]);
+        assert_eq!(sel.current(), Some(2));
+    }
+
+    /// Shift の 1 打目が作った範囲（ハイライトもチェックも）が対象に残らない。
+    #[test]
+    fn shift_dblclick_command_does_not_target_the_range() {
+        let (mut sel, m) = setup(6);
+        ItemListController::on_row_click(&mut sel, &m, 1, false, false);
+        modifier_dblclick(&mut sel, &m, 4, false, true);
+        assert_eq!(sel.checked_indices(), Vec::<usize>::new());
+        assert_eq!(sel.selected_indices(), vec![4]);
+        assert_eq!(sel.anchor(), Some(4));
+    }
+
+    /// 控えが無いときは単独ハイライトだけ（チェックには触れない）。
+    #[test]
+    fn modifier_dblclick_without_snapshot_only_selects_the_row() {
+        let (mut sel, _m) = setup(6);
+        sel.set_checked(0, true);
+        ItemListController::on_modifier_dblclick_command(&mut sel, None, 3);
+        assert_eq!(sel.checked_indices(), vec![0]);
+        assert_eq!(sel.selected_indices(), vec![3]);
     }
 
     // ─── ラバーバンド矩形選択（#838） ───────────────────────────────

@@ -1305,9 +1305,12 @@ blank_double_click_go_up = true
   修飾キーが 1 つも押されていないダブルクリックは表を引かず、従来どおり `ILVN_ITEM_ACTIVATED` を
   送ります。修飾キーが押されていても表に割り当てが無ければ同様に活性化へフォールバックします。
   完全一致（Ctrl/Shift/Alt 3 つとも一致）でのみ引くので、`"Ctrl"` の割り当ては `Ctrl+Shift` には
-  効きません。コマンドの対象は**ダブルクリックした行 1 件**です——1 打目の `WM_LBUTTONDOWN` で
-  Ctrl は選択トグル・Shift は範囲選択が既に効いているため、割り当てが見つかった時点で当該行を
-  `select_single` してから実行し、キー操作のコマンドと対象の揃え方を合わせます。ツリー専用
+  効きません。コマンドの対象はキー操作でコマンドを起動したときと同じ規則で、クリック前に
+  チェックが無ければ**ダブルクリックした行 1 件**、あればそのチェック集合です——1 打目の
+  `WM_LBUTTONDOWN` で Ctrl は選択トグル・Shift は範囲選択が**チェックまで**書き換えている（#600）
+  ため、割り当てがある修飾の組では 1 打目の直前に選択状態を控え（`pre_modifier_click`）、2 打目で
+  そこへ戻してから当該行を単独ハイライトします（`ItemListController::on_modifier_dblclick_command`）。
+  同じ修飾の組を別表記で重ねた場合は表記の辞書順で後ろが残り、警告を出します。ツリー専用
   コマンドは `binding::double_click_command` の解決時点で除外済みです。
 
 実装: `src/presentation/itemviews/item_list_view/input.rs`（`dblclick_action`＝行の上と余白の

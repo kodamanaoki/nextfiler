@@ -34,7 +34,9 @@ use crate::presentation::itemviews::layouter::{
     ColumnSpec, GridMetrics, GridSpot, GroupLayout, LayoutMetrics, LayoutMode, Layouter, Rect,
     RowKind,
 };
-use crate::presentation::itemviews::selection_manager::{ItemChanges, SelectionManager};
+use crate::presentation::itemviews::selection_manager::{
+    ItemChanges, SelectionManager, SelectionSnapshot,
+};
 use crate::presentation::keyboard::binding;
 use crate::presentation::motion::{self, FadeClock, HoverFade};
 use crate::presentation::theme::{ColorTokens, Theme, ThemeMode};
@@ -944,6 +946,15 @@ struct ViewState {
     ///
     /// [`pending_middle_click`]: Self::pending_middle_click
     pending_modifier_click: Option<(usize, ModifierClickAction)>,
+    /// 修飾キー付きの行クリックの直前に控えた選択状態と、そのときの並びの版数
+    /// （[`SelectionManager::structure_epoch`]）（#1737）。
+    ///
+    /// その修飾の組に `[navigation.double_click]` の割り当てがあるときだけ `WM_LBUTTONDOWN` が
+    /// 立て、続く `WM_LBUTTONDBLCLK` が取り出す（次の押下でも捨てる）。1 打目の修飾クリックは
+    /// チェックまで書き換える（#600）ので、コマンドへ進むならここへ戻してから対象を揃える
+    /// （[`ItemListController::on_modifier_dblclick_command`]）。並びの版数が変わっていたら
+    /// index が別の項目を指すので使わない。
+    pre_modifier_click: Option<(SelectionSnapshot, u64)>,
     /// 即時フィルター（#642）セッション中の選択バックアップ（安定 ID 空間）。フィルターで隠れた選択も
     /// 失わないよう、フィルター中は「フィルターが無いものとした全選択」を安定 ID で保持し、解除時に
     /// 全件へ復元する。フィルター無効時は `None`。
@@ -1669,6 +1680,7 @@ impl ItemListView {
             sort: SortRequest::default(),
             pending_middle_click: None,
             pending_modifier_click: None,
+            pre_modifier_click: None,
             filter_sel_backup: None,
             hover: HoverState::default(),
             info_tip: InfoTip::default(),
@@ -2656,6 +2668,11 @@ unsafe extern "system" fn dispatch(
                 let _ = SetFocus(Some(hwnd));
                 let x = (lparam.0 & 0xFFFF) as u16 as i16 as i32;
                 let y = ((lparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
+                // 前の押下の控え（#1737）は、この押下がダブルクリックの 1 打目でなければ用済み。
+                // 控え直すのは下の `handle_click` の直前だけ。
+                if let Some(state) = state_mut(hwnd) {
+                    state.pre_modifier_click = None;
+                }
                 // 列ヘッダー境界のグリップを掴んだら列リサイズを開始する（#834）。ソート判定より
                 // 先に見て、境界上ではソートせずリサイズを優先する。
                 if let Some(col) = state_mut(hwnd).and_then(|s| resize_target_at(s, x, y)) {
@@ -2785,6 +2802,19 @@ unsafe extern "system" fn dispatch(
                     }
                 }
                 if let Some(state) = state_mut(hwnd) {
+                    // 修飾クリックはチェックまで書き換える（#600）。この修飾の組にダブルクリックの
+                    // 割り当てがあるなら、2 打目でコマンドへ進んだときに戻せるよう控えておく
+                    // （#1737）。割り当てが無ければ 2 打目は従来どおりの活性化なので控えない。
+                    if state.mode != ViewMode::Tree && (ctrl || shift) {
+                        let alt = (GetKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0;
+                        let mods = binding::Modifiers { ctrl, shift, alt };
+                        if binding::double_click_command(mods).is_some() {
+                            state.pre_modifier_click = Some((
+                                state.selection.snapshot(),
+                                state.selection.structure_epoch(),
+                            ));
+                        }
+                    }
                     input::handle_click(hwnd, state, x, y, ctrl, shift);
                 }
                 // 借用を手放してからツリー展開要求（遅延 populate）を親へ通知する。
@@ -2998,12 +3028,23 @@ unsafe extern "system" fn dispatch(
                         notify_parent(hwnd, ctrl_id_of(hwnd), code);
                     }
                     Some(input::DblClickAction::Command { index, id }) => {
-                        // 対象を行 1 件へ揃える（チェック状態には触れない）。選択変更の親通知
+                        // 1 打目が書き換えた選択・チェックを控えへ戻してから、行を単独ハイライト
+                        // する（`on_modifier_dblclick_command`）。選択変更の親通知
                         // （`ILVN_COMMAND_TARGET_CHANGED`）は `wnd_proc` 出口の
-                        // `notify_command_target_if_changed` が差分を見て送るので、ここでは
-                        // 選択と再描画までを行う。
+                        // `notify_command_target_if_changed` が差分を見て送る——投函した
+                        // `WM_COMMAND` より先に届くので、コマンドは揃え直した対象で走る。
                         if let Some(state) = state_mut(hwnd) {
-                            state.selection.select_single(index);
+                            let epoch = state.selection.structure_epoch();
+                            let before = state
+                                .pre_modifier_click
+                                .take()
+                                .filter(|(_, e)| *e == epoch)
+                                .map(|(snapshot, _)| snapshot);
+                            let _ = ItemListController::on_modifier_dblclick_command(
+                                &mut state.selection,
+                                before.as_ref(),
+                                index,
+                            );
                         }
                         let _ =
                             windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);

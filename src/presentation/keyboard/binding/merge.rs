@@ -57,7 +57,8 @@ pub struct Effective {
     pub user_aliases: Vec<String>,
     /// ジェスチャ → コマンド id の実効表（#1436）。同一ジェスチャは後勝ちで 1 件。
     pub gestures: Vec<(Gesture, usize)>,
-    /// ダブルクリック時の修飾キー → コマンド id の実効表（#1737）。同一修飾は後勝ちで 1 件。
+    /// ダブルクリック時の修飾キー → コマンド id の実効表（#1737）。同一修飾は 1 件に保つ（別表記で
+    /// 重なったときは表記の辞書順で後ろのものが残る。書いた順ではない——警告を出す）。
     pub double_clicks: Vec<(Modifiers, usize)>,
 }
 
@@ -283,6 +284,11 @@ fn resolve_double_clicks(config: &AppConfig, aliases: &mut Vec<String>) -> Vec<(
         }
 
         if let Some(slot) = resolved.iter().position(|(m, _)| *m == mods) {
+            // 表は `BTreeMap` なので巡回は表記の辞書順で、書いた順ではない。どちらが残るかを
+            // 利用者が予想できないので、黙って上書きせず知らせる。
+            log::warn!(
+                "navigation.double_click: '{notation}' は別の表記と同じ修飾キーの組です。'{name}' で上書きします。"
+            );
             resolved[slot].1 = command;
         } else {
             resolved.push((mods, command));
@@ -1243,7 +1249,8 @@ mod tests {
             crate::presentation::command_registry::by_name("open-in-new-tab").map(|c| c.id)
         );
 
-        // "Alt+Shift" と "shift+alt"（表記違い）は同じ修飾なので後の指定が勝つ。
+        // "Alt+Shift" と "shift+alt"（表記違い）は同じ修飾なので 1 件に畳まれ、表記の辞書順で
+        // 後ろの "shift+alt"（小文字は大文字より後）が残る。
         let alt_shift_id = effective
             .double_clicks
             .iter()
