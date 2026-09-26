@@ -131,13 +131,11 @@ impl SharedServices {
         // ように共有ホルダーへ投入する。各窓の表示側（`TagState`）はここから受け取る。
         cloud_fs.set_tag_manager(tag_manager);
 
-        // タブセット（#1396）。タグと同じく別ファイルで、読めなかった原本は最初の保存より前に
-        // 退避する。中身はここで読み捨てる——リポジトリは操作のたびに読み直す。
+        // タブセット（#1396）。タグと同じく別ファイル。起動時には読まない——リポジトリは操作の
+        // たびに読み、壊れた原本の退避も書き換える直前に判断する（`load_for_update`）。
         let tab_set_repository = Arc::new(TabSetRepository::new(
             crate::infrastructure::app_paths::tab_sets_file(),
         ));
-        let (_, tab_set_failure) = tab_set_repository.load();
-        tab_set_repository.preserve_if_unreadable(tab_set_failure);
 
         // SFTP（sftp://）接続の共有ホルダー。専用 tokio ランタイム・known_hosts・接続キャッシュを
         // 全窓・全ペイン/タブで共有する（クラウドの cloud_fs に相当）。ランタイムは初回の sftp://

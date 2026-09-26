@@ -217,7 +217,14 @@ impl TabSetController {
                         first + active,
                         TabFocus::KeepUnlessHidden,
                     );
-                    close_tabs(state, window, pane_index, &(0..old).collect::<Vec<_>>());
+                    let closed =
+                        close_tabs(state, window, pane_index, &(0..old).collect::<Vec<_>>());
+                    // いま作った右ペインの 1 枚目は利用者が開いたタブではないので、閉じたタブの
+                    // 記録（#1343）からも消す——残すと「閉じたタブを開き直す」がそれを返す。
+                    // `close_tabs` はこの 1 枚（未ロック）だけを閉じて 1 件積むので、先頭がそれ。
+                    if closed && change_mode && want_dual && pane_index == 1 {
+                        state.ui.pane_manager.pop_closed_tab();
+                    }
                 }
             }
         }
@@ -240,8 +247,7 @@ impl TabSetController {
     ///    既存名一覧とダイアログに要る `Arc` 類を値で取る。
     /// 2. **モーダル中**——借用ゼロ。名前を入力させ、既存名と完全一致すれば上書き確認を挟む。
     /// 3. **閉じた後**——`capture` を**取り直して**もう一度呼ぶ（モーダル中にタブ構成が
-    ///    変わりうるため）。読めなかった原本があれば `preserve_if_unreadable` を先に呼んでから
-    ///    `upsert` して保存する。
+    ///    変わりうるため）。書き込みは [`commit_save`]（読み直し・壊れた原本の扱い・件数の上限）。
     ///
     /// [`ModalDialogKind::TabSetSave`]: crate::presentation::windows::main_window::app_message::ModalDialogKind::TabSetSave
     ///
@@ -322,43 +328,25 @@ impl TabSetController {
         let Some(state) = (unsafe { popup_host::state_of(window) }) else {
             return;
         };
-        let Some(captured) = capture(state, &name) else {
-            if let Some(toast) = &mut state.ui.toast_manager {
-                toast.show(ToastOptions::warning(crate::fl!(
-                    "toast-tab-set-nothing-to-save"
-                )));
+        let toast = match commit_save(&repo, capture(state, &name)) {
+            SaveOutcome::Saved { excluded: 0 } => {
+                ToastOptions::success(crate::fl!("toast-tab-set-saved", name = name.clone()))
             }
-            return;
+            SaveOutcome::Saved { excluded } => ToastOptions::success(crate::fl!(
+                "toast-tab-set-saved-excluded",
+                name = name.clone(),
+                count = excluded
+            )),
+            SaveOutcome::NothingToSave => {
+                ToastOptions::warning(crate::fl!("toast-tab-set-nothing-to-save"))
+            }
+            SaveOutcome::LimitReached => {
+                ToastOptions::warning(crate::fl!("toast-tab-set-limit", count = TAB_SET_LIMIT))
+            }
+            SaveOutcome::Failed => ToastOptions::error(crate::fl!("toast-tab-set-save-failed")),
         };
-        let (mut sets, failure) = repo.load();
-        if failure.is_some() && repo.preserve_if_unreadable(failure).is_none() {
-            if let Some(toast) = &mut state.ui.toast_manager {
-                toast.show(ToastOptions::error(crate::fl!("toast-tab-set-save-failed")));
-            }
-            return;
-        }
-        crate::infrastructure::tab_set_repository::upsert(&mut sets, captured.set);
-        match repo.save(&sets) {
-            Ok(()) => {
-                if let Some(toast) = &mut state.ui.toast_manager {
-                    let message = if captured.excluded == 0 {
-                        crate::fl!("toast-tab-set-saved", name = name.clone())
-                    } else {
-                        crate::fl!(
-                            "toast-tab-set-saved-excluded",
-                            name = name.clone(),
-                            count = captured.excluded.to_string()
-                        )
-                    };
-                    toast.show(ToastOptions::success(message));
-                }
-            }
-            Err(e) => {
-                log::error!("Failed to save tab set: {e:?}");
-                if let Some(toast) = &mut state.ui.toast_manager {
-                    toast.show(ToastOptions::error(crate::fl!("toast-tab-set-save-failed")));
-                }
-            }
+        if let Some(manager) = &mut state.ui.toast_manager {
+            manager.show(toast);
         }
     }
 
@@ -397,29 +385,79 @@ impl TabSetController {
         let Some(state) = (unsafe { popup_host::state_of(window) }) else {
             return;
         };
-        let (mut sets, failure) = repo.load();
-        if failure.is_some() && repo.preserve_if_unreadable(failure).is_none() {
-            if let Some(toast) = &mut state.ui.toast_manager {
-                toast.show(ToastOptions::error(crate::fl!("toast-tab-set-save-failed")));
-            }
-            return;
+        let toast = if commit_delete(&repo, &name) {
+            ToastOptions::success(crate::fl!("toast-tab-set-deleted", name = name.clone()))
+        } else {
+            ToastOptions::error(crate::fl!("toast-tab-set-save-failed"))
+        };
+        if let Some(manager) = &mut state.ui.toast_manager {
+            manager.show(toast);
         }
-        crate::infrastructure::tab_set_repository::remove(&mut sets, &name);
-        match repo.save(&sets) {
-            Ok(()) => {
-                if let Some(toast) = &mut state.ui.toast_manager {
-                    toast.show(ToastOptions::success(crate::fl!(
-                        "toast-tab-set-deleted",
-                        name = name.clone()
-                    )));
-                }
-            }
-            Err(e) => {
-                log::error!("Failed to delete tab set: {e:?}");
-                if let Some(toast) = &mut state.ui.toast_manager {
-                    toast.show(ToastOptions::error(crate::fl!("toast-tab-set-save-failed")));
-                }
-            }
+    }
+}
+
+/// 保存できるタブセットの最大件数。一覧のポップアップの帯（`TAB_SET_CMD_CAPACITY`）に
+/// 載る数に合わせる——超えて保存できると、溢れた分は開くことも削除することもできない
+/// （`upsert` は新しい名前を末尾へ足すので、溢れるのは常に新しく保存したもの）。
+pub const TAB_SET_LIMIT: usize = crate::presentation::components::menu::TAB_SET_CMD_CAPACITY;
+
+/// [`commit_save`] の結果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SaveOutcome {
+    Saved {
+        excluded: usize,
+    },
+    /// 保存できるタブが 1 枚も無い（ダイアログ中にタブが変わった場合も含む）。
+    NothingToSave,
+    /// 新しい名前で、既に [`TAB_SET_LIMIT`] 件ある。同名の上書きは件数が増えないので通す。
+    LimitReached,
+    /// 読めない・壊れた原本を退避できない・書き込みに失敗した。ファイルは書き換えていない。
+    Failed,
+}
+
+/// 保存の後半（ダイアログを閉じた後）。読み直し → 件数の上限 → 上書き or 追加 → 書き込み。
+fn commit_save(
+    repo: &crate::infrastructure::tab_set_repository::TabSetRepository,
+    captured: Option<Captured>,
+) -> SaveOutcome {
+    use crate::infrastructure::tab_set_repository::{find, upsert};
+
+    let Some(captured) = captured else {
+        return SaveOutcome::NothingToSave;
+    };
+    let Ok(mut sets) = repo.load_for_update() else {
+        return SaveOutcome::Failed;
+    };
+    if find(&sets, &captured.set.name).is_none() && sets.len() >= TAB_SET_LIMIT {
+        return SaveOutcome::LimitReached;
+    }
+    upsert(&mut sets, captured.set);
+    match repo.save(&sets) {
+        Ok(()) => SaveOutcome::Saved {
+            excluded: captured.excluded,
+        },
+        Err(e) => {
+            log::error!("Failed to save tab set: {e:?}");
+            SaveOutcome::Failed
+        }
+    }
+}
+
+/// 削除の後半（確認を閉じた後）。書き換えられたら `true`（名前が既に無くても一覧は正しい
+/// 状態なので `true`）。
+fn commit_delete(
+    repo: &crate::infrastructure::tab_set_repository::TabSetRepository,
+    name: &str,
+) -> bool {
+    let Ok(mut sets) = repo.load_for_update() else {
+        return false;
+    };
+    crate::infrastructure::tab_set_repository::remove(&mut sets, name);
+    match repo.save(&sets) {
+        Ok(()) => true,
+        Err(e) => {
+            log::error!("Failed to delete tab set: {e:?}");
+            false
         }
     }
 }
@@ -676,6 +714,11 @@ mod tests {
         assert_eq!(paths_of(&state, 1), vps(&["G:\\x", "G:\\y"]));
         assert_eq!(state.ui.pane_manager.panes[1].active_tab_index(), 1);
         assert_eq!(state.ui.pane_manager.active_pane_index(), 1);
+        assert_eq!(
+            state.ui.pane_manager.closed_tabs().len(),
+            1,
+            "記録に入るのは左の旧タブだけ（右に自動でできた 1 枚は利用者が開いたタブではない）"
+        );
     }
 
     /// 追記でも、2 ペイン化で右にできた 1 枚目は利用者が開いたタブではないので閉じる。
@@ -690,6 +733,10 @@ mod tests {
         TabSetController::apply(&mut state, null_hwnd(), &s, TabSetMode::Append);
         assert_eq!(paths_of(&state, 0), vps(&["C:\\", "F:\\a"]));
         assert_eq!(paths_of(&state, 1), vps(&["G:\\x"]));
+        assert!(
+            state.ui.pane_manager.closed_tabs().is_empty(),
+            "自動でできた 1 枚は閉じたタブの記録にも残さない"
+        );
     }
 
     /// 1 ペインのセットで置き換えると 2 ペインの窓は 1 ペインへ畳む。
@@ -701,6 +748,177 @@ mod tests {
         TabSetController::apply(&mut state, null_hwnd(), &s, TabSetMode::Replace);
         assert_eq!(state.ui.pane_manager.panes.len(), 1);
         assert_eq!(paths_of(&state, 0), vps(&["F:\\a"]));
+    }
+
+    // ---- 保存と削除（ダイアログを挟む経路）----
+
+    use crate::infrastructure::tab_set_repository::TabSetRepository;
+    use crate::presentation::windows::window_state::pane_test_support::create_test_state_observing_dialogs;
+    use crate::tests::mocks::{MockDialogService, MockFileSystem};
+    use crate::tests::modal_pump::with_modal_pump;
+
+    /// 一時ディレクトリの `tab_sets.toml` を配線した状態と、ダイアログのモックを返す。
+    fn state_with_repo() -> (
+        tempfile::TempDir,
+        Arc<TabSetRepository>,
+        WindowState,
+        Arc<MockDialogService>,
+    ) {
+        let dir = tempfile::tempdir().expect("一時ディレクトリを作れるはず");
+        let repo = Arc::new(TabSetRepository::new(dir.path().join("tab_sets.toml")));
+        let (mut state, dialogs) =
+            create_test_state_observing_dialogs(Arc::new(MockFileSystem::new(vec![])));
+        state.services.tab_set_repository = Some(repo.clone());
+        (dir, repo, state, dialogs)
+    }
+
+    fn names(repo: &TabSetRepository) -> Vec<String> {
+        repo.load().0.into_iter().map(|s| s.name).collect()
+    }
+
+    fn run_save(state: &mut WindowState) {
+        with_modal_pump(state, |_, w| unsafe { TabSetController::handle_save(w) });
+    }
+
+    fn run_delete(state: &mut WindowState, name: &str) {
+        let name = name.to_string();
+        with_modal_pump(state, |_, w| unsafe {
+            TabSetController::handle_delete(w, name)
+        });
+    }
+
+    /// 名前の前後の空白は落として保存する。保存されるのは今のタブ構成。
+    #[test]
+    fn save_trims_the_name_and_writes_the_current_tabs() {
+        let (_dir, repo, mut state, dialogs) = state_with_repo();
+        dialogs.push_input_result(Some("  作業  ".to_string()));
+        run_save(&mut state);
+
+        let (sets, _) = repo.load();
+        assert_eq!(sets.len(), 1);
+        assert_eq!(sets[0].name, "作業");
+        assert_eq!(sets[0].panes.len(), 1);
+        assert!(
+            dialogs.confirm_calls.lock().unwrap().is_empty(),
+            "新しい名前は確認しない"
+        );
+    }
+
+    /// 空白だけの名前・キャンセルでは何も書かない。
+    #[test]
+    fn save_with_a_blank_name_or_cancel_writes_nothing() {
+        let (dir, _repo, mut state, dialogs) = state_with_repo();
+        dialogs.push_input_result(Some("   ".to_string()));
+        run_save(&mut state);
+        dialogs.push_input_result(None);
+        run_save(&mut state);
+        assert!(!dir.path().join("tab_sets.toml").exists());
+    }
+
+    /// 既存の名前と**完全一致**したときだけ上書きを確認し、断られたら書かない。大文字小文字が
+    /// 違うだけの名前は別のタブセット。
+    #[test]
+    fn save_confirms_only_on_an_exact_name_match() {
+        let (_dir, repo, mut state, dialogs) = state_with_repo();
+        dialogs.push_input_result(Some("Work".to_string()));
+        run_save(&mut state);
+        let before = std::fs::read_to_string(_dir.path().join("tab_sets.toml")).unwrap();
+
+        // 同名 → 確認 → 断る: ファイルは変わらない。
+        state.ui.pane_manager.panes[0].add_tab(VirtualPath::from_string("E:\\other"));
+        dialogs.push_input_result(Some("Work".to_string()));
+        dialogs.confirm_results.lock().unwrap().push_back(false);
+        run_save(&mut state);
+        assert_eq!(dialogs.confirm_calls.lock().unwrap().len(), 1);
+        assert_eq!(
+            std::fs::read_to_string(_dir.path().join("tab_sets.toml")).unwrap(),
+            before
+        );
+
+        // 同名 → 確認 → 承諾: その場で置き換わる（件数は増えない）。
+        dialogs.push_input_result(Some("Work".to_string()));
+        dialogs.confirm_results.lock().unwrap().push_back(true);
+        run_save(&mut state);
+        let (sets, _) = repo.load();
+        assert_eq!(names(&repo), vec!["Work"]);
+        assert_eq!(sets[0].panes[0].tabs.len(), 2);
+
+        // 大文字小文字違いは別の名前: 確認せず追加する。
+        dialogs.push_input_result(Some("work".to_string()));
+        run_save(&mut state);
+        assert_eq!(dialogs.confirm_calls.lock().unwrap().len(), 2);
+        assert_eq!(names(&repo), vec!["Work", "work"]);
+    }
+
+    /// 削除は確認を承諾したときだけ、その名前の 1 件だけを消す。
+    #[test]
+    fn delete_removes_only_the_confirmed_set() {
+        let (_dir, repo, mut state, dialogs) = state_with_repo();
+        for name in ["A", "B"] {
+            dialogs.push_input_result(Some(name.to_string()));
+            run_save(&mut state);
+        }
+
+        dialogs.confirm_results.lock().unwrap().push_back(false);
+        run_delete(&mut state, "A");
+        assert_eq!(names(&repo), vec!["A", "B"], "断ったら消さない");
+
+        dialogs.confirm_results.lock().unwrap().push_back(true);
+        run_delete(&mut state, "A");
+        assert_eq!(names(&repo), vec!["B"]);
+    }
+
+    fn captured_named(name: &str) -> Option<Captured> {
+        Some(Captured {
+            set: set(false, 0, vec![pane(&["C:\\"], 0, &[])]).with_name(name),
+            excluded: 0,
+        })
+    }
+
+    impl TabSet {
+        fn with_name(mut self, name: &str) -> Self {
+            self.name = name.to_string();
+            self
+        }
+    }
+
+    /// 上限（ポップアップの帯に載る数）を超える**新しい名前**は保存しない——超えて保存できると
+    /// 溢れた分は開くことも削除することもできない。同名の上書きは件数が増えないので通す。
+    #[test]
+    fn save_beyond_the_limit_is_refused_but_overwrite_passes() {
+        let (_dir, repo, _state, _dialogs) = state_with_repo();
+        let full: Vec<TabSet> = (0..TAB_SET_LIMIT)
+            .map(|i| captured_named(&format!("s{i}")).unwrap().set)
+            .collect();
+        repo.save(&full).unwrap();
+
+        assert_eq!(
+            commit_save(&repo, captured_named("new")),
+            SaveOutcome::LimitReached
+        );
+        assert_eq!(names(&repo).len(), TAB_SET_LIMIT);
+        assert_eq!(
+            commit_save(&repo, captured_named("s0")),
+            SaveOutcome::Saved { excluded: 0 }
+        );
+    }
+
+    /// 読めないファイルには書かない（空の一覧から書き直すと他のタブセットが消える）。
+    #[test]
+    fn save_and_delete_refuse_to_write_over_an_unreadable_file() {
+        let (dir, repo, _state, _dialogs) = state_with_repo();
+        std::fs::create_dir(dir.path().join("tab_sets.toml")).unwrap();
+        assert_eq!(commit_save(&repo, captured_named("A")), SaveOutcome::Failed);
+        assert!(!commit_delete(&repo, "A"));
+        assert!(dir.path().join("tab_sets.toml").is_dir(), "原本に触らない");
+    }
+
+    /// 保存できるタブが残っていなければ（ダイアログ中にタブが変わった場合も）書かない。
+    #[test]
+    fn save_with_nothing_capturable_writes_nothing() {
+        let (dir, repo, _state, _dialogs) = state_with_repo();
+        assert_eq!(commit_save(&repo, None), SaveOutcome::NothingToSave);
+        assert!(!dir.path().join("tab_sets.toml").exists());
     }
 
     /// 開けるタブが無いセットでは何もしない。

@@ -4,6 +4,7 @@ use crate::presentation::windows::main_window::app_message::{
     AppMessage, ModalDialogKind, PopupMenuKind, post_app_message,
 };
 use crate::presentation::windows::window_state::NavigationController;
+use crate::presentation::windows::window_state::tab_set_menu::TabSetPurpose;
 use crate::presentation::windows::window_state::{
     WindowState, file_execute_controller::FileExecuteController,
     search_controller::SearchController,
@@ -231,15 +232,12 @@ dispatch_commands! {
         post_app_message(window, AppMessage::ShowModalDialog(ModalDialogKind::TabSetSave));
     }
     menu::IDM_TAB_SET_OPEN => {
-        use crate::presentation::windows::window_state::tab_set_menu::TabSetPurpose;
         post_app_message(window, AppMessage::ShowPopupMenu(PopupMenuKind::TabSet(TabSetPurpose::Open)));
     }
     menu::IDM_TAB_SET_APPEND => {
-        use crate::presentation::windows::window_state::tab_set_menu::TabSetPurpose;
         post_app_message(window, AppMessage::ShowPopupMenu(PopupMenuKind::TabSet(TabSetPurpose::Append)));
     }
     menu::IDM_TAB_SET_DELETE => {
-        use crate::presentation::windows::window_state::tab_set_menu::TabSetPurpose;
         post_app_message(window, AppMessage::ShowPopupMenu(PopupMenuKind::TabSet(TabSetPurpose::Delete)));
     }
 

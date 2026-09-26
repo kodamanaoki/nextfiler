@@ -14,8 +14,14 @@
 //!
 //! # 壊れていた原本の扱い
 //!
-//! [`TagRepository`](super::tag_repository::TagRepository) と同じ規約——読めなかった原本は
-//! `tab_sets.toml.invalid` へ**複製**して残し、退避できなかったときは以降の保存を止める。
+//! 書き換える操作（保存・削除）は必ず [`TabSetRepository::load_for_update`] で読み直してから
+//! 書く。**判断は書く直前に毎回行う**（起動時に 1 回だけ決めて覚えておかない）:
+//!
+//! - TOML として解釈できない原本は `tab_sets.toml.invalid` へ**複製**してから書き直す
+//!   （[`TagRepository`](super::tag_repository::TagRepository) と同じ）。複製できなければ書かない。
+//! - **読めなかった**（共有違反・ACL 等の I/O エラー）ときは書かない。同期フォルダーや
+//!   ウイルス対策が一瞬掴んでいるだけのことがあり、ここで空の一覧から書き直すと他のタブセットが
+//!   消える。次の操作でもう一度読みに行けばよいので、禁止を覚えておく必要も無い。
 //!
 //! # ファイル形式
 //!
@@ -43,7 +49,6 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 
 /// `tab_sets.toml` のスキーマ版。読み込み側は将来の移行のために記録するだけで、現状は 1 のみ。
 const CURRENT_TAB_SETS_VERSION: u32 = 1;
@@ -87,8 +92,6 @@ pub struct TabSetPane {
 /// `tab_sets.toml` の読み書き。
 pub struct TabSetRepository {
     file_path: PathBuf,
-    /// 読めなかった原本を退避できていない。真のあいだ [`save`](Self::save) は書き込みを拒否する。
-    save_blocked: AtomicBool,
 }
 
 impl TabSetRepository {
@@ -96,7 +99,6 @@ impl TabSetRepository {
     pub fn new(file_path: impl AsRef<Path>) -> Self {
         Self {
             file_path: file_path.as_ref().to_path_buf(),
-            save_blocked: AtomicBool::new(false),
         }
     }
 
@@ -125,19 +127,32 @@ impl TabSetRepository {
         }
     }
 
-    /// 書き込む。読めなかった原本を退避できていないあいだは拒否する。
+    /// 書き換える前に読む。返した一覧を変更して [`save`](Self::save) へ渡す。
+    ///
+    /// `Err` のときは**書いてはいけない**（モジュール doc「壊れていた原本の扱い」）:
+    ///
+    /// - [`TabSetLoadFailure::Read`] — 読めなかった。原本には触らない。
+    /// - [`TabSetLoadFailure::Parse`] — 解釈できず、`.invalid` への複製にも失敗した。
+    ///
+    /// 解釈できなかったが複製できたときは空の一覧を返す（原本は `.invalid` に残っている）。
+    pub fn load_for_update(&self) -> Result<Vec<TabSet>, TabSetLoadFailure> {
+        match self.load() {
+            (sets, None) => Ok(sets),
+            (_, Some(TabSetLoadFailure::Read)) => Err(TabSetLoadFailure::Read),
+            (_, Some(TabSetLoadFailure::Parse)) => self
+                .preserve_unparsable()
+                .map(|_| Vec::new())
+                .ok_or(TabSetLoadFailure::Parse),
+        }
+    }
+
+    /// 書き込む。書き換える操作は [`load_for_update`](Self::load_for_update) が `Ok` を返した
+    /// ときだけここへ来ること。
     ///
     /// 既存ファイルを直接 truncate して書き直さず、同じディレクトリの一時ファイルへ**書き切って
     /// `sync_all` まで済ませてから**置き換える（[`TagRepository::save`](super::tag_repository::TagRepository::save)
     /// と同じ手順・同じ理由）。
     pub fn save(&self, sets: &[TabSet]) -> Result<(), Box<dyn std::error::Error>> {
-        if self.save_blocked.load(Ordering::Relaxed) {
-            return Err(format!(
-                "refusing to overwrite {} with an empty tab set list: the unreadable original could not be preserved",
-                self.file_path.display()
-            )
-            .into());
-        }
         let file = TabSetFile {
             version: CURRENT_TAB_SETS_VERSION,
             sets: sets.to_vec(),
@@ -151,13 +166,10 @@ impl TabSetRepository {
         Ok(())
     }
 
-    /// 読めなかった `tab_sets.toml` を `tab_sets.toml.invalid` へ退避し、その保存先を返す。
-    ///
-    /// 引数は [`load`](Self::load) が返した失敗で、`None`（読めた／ファイルが無い）なら
-    /// 何もしない。`rename` ではなく `copy` なのは、退避に失敗しても原本をその場に残すため。
-    /// 退避できなかったときは以降の [`save`](Self::save) を止める。
-    pub fn preserve_if_unreadable(&self, failure: Option<TabSetLoadFailure>) -> Option<PathBuf> {
-        failure?;
+    /// 解釈できなかった `tab_sets.toml` を `tab_sets.toml.invalid` へ複製し、その保存先を返す。
+    /// 失敗したら `None`。`rename` ではなく `copy` なのは、退避に失敗しても原本をその場に
+    /// 残すため。
+    fn preserve_unparsable(&self) -> Option<PathBuf> {
         let mut name = self.file_path.clone().into_os_string();
         name.push(".invalid");
         let backup = PathBuf::from(name);
@@ -170,9 +182,8 @@ impl TabSetRepository {
                 Some(backup)
             }
             Err(e) => {
-                self.save_blocked.store(true, Ordering::Relaxed);
                 log::error!(
-                    "Failed to preserve unreadable tab sets file to {}: {e:?}. Tab set saving is disabled for this session to keep the original intact",
+                    "Failed to preserve unreadable tab sets file to {}: {e:?}. Not overwriting it",
                     backup.display()
                 );
                 None
@@ -271,45 +282,59 @@ mod tests {
         assert_eq!(failure, None);
     }
 
-    /// 壊れたファイルは退避してから空で続行し、退避できないと保存が拒否される。
+    /// 解釈できない原本は `.invalid` へ複製してから、空の一覧として書き換えを許す。
     #[test]
-    fn unparsable_file_is_preserved_and_blocks_save() {
+    fn unparsable_file_is_preserved_before_update() {
         let (dir, repo) = temp_repo();
         let path = dir.path().join("tab_sets.toml");
         fs::write(&path, "this is not toml [[[").expect("書けるはず");
 
-        let (loaded, failure) = repo.load();
-        assert!(loaded.is_empty());
-        assert_eq!(failure, Some(TabSetLoadFailure::Parse));
+        assert_eq!(repo.load().1, Some(TabSetLoadFailure::Parse));
+        let sets = repo
+            .load_for_update()
+            .expect("退避できたので書き換えてよい");
+        assert!(sets.is_empty());
 
-        let backup = repo
-            .preserve_if_unreadable(failure)
-            .expect("退避できるはず");
-        assert_eq!(backup, dir.path().join("tab_sets.toml.invalid"));
-        assert_eq!(fs::read_to_string(&backup).unwrap(), "this is not toml [[[",);
+        let backup = dir.path().join("tab_sets.toml.invalid");
+        assert_eq!(fs::read_to_string(&backup).unwrap(), "this is not toml [[[");
         assert!(path.exists(), "原本もその場に残る（rename ではなく copy）");
-        assert!(repo.save(&[]).is_ok(), "退避できたので保存は止まらない");
     }
 
-    /// 退避できなかったら保存を止める。止めないと、空の一覧が唯一残っている原本を消す。
+    /// 複製できなければ書き換えを許さない。許すと、空の一覧が唯一残っている原本を消す。
     #[test]
-    fn saving_is_blocked_when_the_broken_original_cannot_be_preserved() {
+    fn update_is_refused_when_the_broken_original_cannot_be_preserved() {
         let (dir, repo) = temp_repo();
         fs::write(dir.path().join("tab_sets.toml"), "not toml [[[").expect("書けるはず");
         // 退避先をディレクトリにしておくと `fs::copy` が失敗する。
         fs::create_dir(dir.path().join("tab_sets.toml.invalid")).expect("作れるはず");
 
-        let (_, failure) = repo.load();
-        assert_eq!(repo.preserve_if_unreadable(failure), None);
+        assert_eq!(repo.load_for_update(), Err(TabSetLoadFailure::Parse));
+    }
 
-        let err = repo
-            .save(&[])
-            .expect_err("退避できていないので保存は拒否される");
-        assert!(err.to_string().contains("refusing to overwrite"));
-        assert_eq!(
-            fs::read_to_string(dir.path().join("tab_sets.toml")).unwrap(),
-            "not toml [[["
-        );
+    /// 禁止は覚えない: 退避先の障害が取り除かれれば、次の書き換えは通る（起動し直さなくてよい）。
+    #[test]
+    fn a_refused_update_does_not_stick() {
+        let (dir, repo) = temp_repo();
+        fs::write(dir.path().join("tab_sets.toml"), "not toml [[[").expect("書けるはず");
+        let blocker = dir.path().join("tab_sets.toml.invalid");
+        fs::create_dir(&blocker).expect("作れるはず");
+        assert!(repo.load_for_update().is_err());
+
+        fs::remove_dir(&blocker).expect("消せるはず");
+        assert_eq!(repo.load_for_update(), Ok(Vec::new()));
+    }
+
+    /// **読めなかった**（I/O エラー）ときは書き換えを許さず、原本にも `.invalid` にも触らない。
+    /// 同期フォルダー等が一瞬掴んでいるだけでも、空の一覧から書き直すと他のタブセットが消える。
+    #[test]
+    fn unreadable_file_refuses_update_without_touching_it() {
+        let (dir, repo) = temp_repo();
+        // パスをディレクトリにすると `read_to_string` が NotFound 以外で失敗する。
+        fs::create_dir(dir.path().join("tab_sets.toml")).expect("作れるはず");
+
+        assert_eq!(repo.load().1, Some(TabSetLoadFailure::Read));
+        assert_eq!(repo.load_for_update(), Err(TabSetLoadFailure::Read));
+        assert!(!dir.path().join("tab_sets.toml.invalid").exists());
     }
 
     /// 名前が一致する 2 件目を upsert すると、件数を変えずその位置で内容が置き換わる。
