@@ -1268,6 +1268,10 @@ zone-internet = インターネット
 zone-restricted = 制限付きサイト
 zone-unknown = 不明なゾーン
 
+# マウスジェスチャの軌跡チップ（#1436）。割り当てコマンドの見出しと、未割り当てのときの値。
+gesture-tip-command = コマンド
+gesture-tip-unassigned = （未割り当て）
+
 # アイテム状態オーバーレイ（#479）。インフォチップの見出しと、バッジ 1 個ぶんの意味。
 overlay-tip-label = 状態
 overlay-state-modified = 変更あり

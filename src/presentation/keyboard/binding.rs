@@ -495,10 +495,13 @@ pub fn init_from_config(config: &AppConfig) {
     let merge::Effective {
         table,
         user_aliases,
+        gestures,
     } = merge::build_effective(config);
     let _ = RESOLVED.set(table);
     let _ = USER_ALIASES.set(user_aliases);
     let _ = ISEARCH.set(IncrementalSearchKeys::from_config(config));
+    let _ = GESTURES.set(gestures);
+    let _ = GESTURE_ON_ITEMS.set(config.gesture_on_items());
 }
 
 /// インクリメンタルサーチの起動方向（#1380）。
@@ -611,6 +614,43 @@ pub fn isearch_keys() -> IncrementalSearchKeys {
 /// [`IncrementalSearchKeys::direction`]）。
 pub fn isearch_direction(chord: Chord) -> Option<SearchDirection> {
     isearch_keys().direction(chord)
+}
+
+/// マウスジェスチャの実効表（#1436）。[`init_from_config`] が起動時に 1 度だけ設定する。
+static GESTURES: OnceLock<Vec<(crate::domain::mouse_gesture::Gesture, usize)>> = OnceLock::new();
+
+/// 一覧の項目上で右ボタンを押したときの既定動作（#1436）。[`init_from_config`] が設定する。
+static GESTURE_ON_ITEMS: OnceLock<crate::domain::config::GestureOnItems> = OnceLock::new();
+
+/// ジェスチャ実効表を引く。[`GESTURES`] が未初期化なら、既定 [`AppConfig::default`] から
+/// 解決した表を都度計算する（テストや設定なし起動でも既定ジェスチャが効くように）。
+fn gesture_table() -> std::borrow::Cow<'static, [(crate::domain::mouse_gesture::Gesture, usize)]> {
+    if let Some(table) = GESTURES.get() {
+        return std::borrow::Cow::Borrowed(table.as_slice());
+    }
+    std::borrow::Cow::Owned(merge::build_effective(&AppConfig::default()).gestures)
+}
+
+/// `g` に割り当てられたコマンド id。未割当なら `None`。
+pub fn gesture_command(g: &crate::domain::mouse_gesture::Gesture) -> Option<usize> {
+    gesture_table()
+        .iter()
+        .find(|(gesture, _)| gesture == g)
+        .map(|(_, command)| *command)
+}
+
+/// マウスジェスチャが（1 件でも）有効か。
+pub fn gestures_enabled() -> bool {
+    !gesture_table().is_empty()
+}
+
+/// 一覧の項目上で右ボタンを押したときの既定動作（#1436）。未初期化時は
+/// [`GestureOnItems::Drag`](crate::domain::config::GestureOnItems::Drag)。
+pub fn gesture_on_items() -> crate::domain::config::GestureOnItems {
+    GESTURE_ON_ITEMS
+        .get()
+        .copied()
+        .unwrap_or(crate::domain::config::GestureOnItems::Drag)
 }
 
 /// 名指し帯（[`menu::USER_ALIAS_CMD_FIRST`]）の id から、`[keybindings]` に書かれていた

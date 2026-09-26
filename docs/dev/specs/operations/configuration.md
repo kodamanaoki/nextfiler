@@ -62,6 +62,7 @@ TOML へ直接シリアライズ／デシリアライズされる。
 | `filter` | `Option<FilterConfig>` | 即時フィルターの共通設定（「上へ」でまず解除するか）と、全フォルダー共通の常時非表示パターン。詳細は [1.13](#113-即時フィルターと常時非表示filter) |
 | `columns` | `Option<ColumnsConfig>` | 詳細表示の列の共通設定（常時オートフィット）。詳細は [1.26](#126-詳細表示の列columns) |
 | `navigation` | `Option<NavigationConfig>` | マウス・カーソルによる移動の既定動作（余白のダブルクリックで「上へ」）。詳細は [1.17](#117-移動の既定動作navigation) |
+| `mouse_gestures` | `Option<MouseGestureConfig>` | 一覧・ツリーの右ドラッグによるマウスジェスチャ（有効/無効・行の上での既定動作・方向列とコマンドの割当）。詳細は [1.34](#134-マウスジェスチャmouse_gestures) |
 | `preview` | `Option<PreviewConfig>` | プレビューのファイル送りで、フォルダーの端まで送ったとき隣のフォルダーへ続けて閲覧するか（オプトイン）と、スライドショーの間隔。詳細は [1.30](#130-プレビューのファイル送りとスライドショーpreview) |
 | `file_operations` | `Option<FileOperationsConfig>` | コピー / 移動の振る舞い（アクセス権・フォルダーの更新日時・無人モード）。詳細は [1.18](#118-コピー--移動の振る舞いfile_operations) |
 | `confirmations` | `Option<ConfirmationsConfig>` | 操作前に確認を出すか（種別ごと）と、コピー / 移動の宛先を確認するか、マークが無いまま操作を起こしたときの既定動作。詳細は [1.19](#119-操作確認ポリシーconfirmations) |
@@ -2356,6 +2357,70 @@ query = "after:2026-01-01"
 
 実装: `src/domain/config.rs`（`SavedFilterConfig`）・`src/domain/named_presets.rs`・
 `src/presentation/dialogs/settings_dialog/category/panel_saved_filters.rs`（設定 UI）。
+
+---
+
+### 1.34 マウスジェスチャ（mouse_gestures）
+
+一覧・ツリー（`ItemListView`）の余白（既定。`on_items = "gesture"` なら行の上も）で右ボタンを
+押したまま上下左右へ動かした方向列に、コマンドを割り当てます（#1436）。セクションごと無い
+設定ファイルは既定（有効・L/R/U の既定割当・行の上は右ドラッグ優先）として扱います。
+
+| フィールド | 型 | 意味 |
+| --- | --- | --- |
+| `enabled` | `Option<bool>` | マウスジェスチャを有効にするか。未設定は**有効** |
+| `on_items` | `Option<String>` | 行の上で右ボタンを押したときの既定動作。`"drag"`（既定・従来どおり右ドラッグ D&D）／`"gesture"`（行の上もジェスチャにする。その場合、行の上からの右ドラッグ D&D はできない）。未設定・未知の値は `"drag"` |
+| `bindings` | `Option<BTreeMap<String, String>>` | ジェスチャ表記（`"L"` / `"UD"` 等、`U`/`D`/`L`/`R` の並び）→ コマンド名のマップ。既定の割当へ重ねる |
+
+```toml
+[mouse_gestures]
+enabled = true
+on_items = "drag"
+
+[mouse_gestures.bindings]
+"L" = "go-back"
+"R" = "go-forward"
+"U" = "go-up"
+"LR" = "refresh"
+```
+
+- **既定の割当は `L` = 戻る（`go-back`）・`R` = 進む（`go-forward`）・`U` = 上へ（`go-up`）の
+  1 画ずつ**です。`bindings` は既定へ**重ねます**——同じジェスチャ表記を書けば上書き、値を
+  空文字列にすればその既定を外せます。書いていないジェスチャは既定のまま。
+- **ジェスチャ表記は `U`/`D`/`L`/`R` の並びで、同じ向きの連続（`"LL"`）は書けません**——認識器
+  （[`GestureTracker`](../../../../src/domain/mouse_gesture.rs)）が同方向の続きを 1 画にまとめる
+  ため、その形は絶対に生成されず、手打ちの誤りとみなして無視します。空文字列・`U`/`D`/`L`/`R`
+  以外の文字を含む表記も同様です。
+- **コマンド名の解決は [`[keybindings]`](keyboard.md) と共通**です
+  （内蔵コマンド名・エイリアス・旧名の順で引き、無ければ `[[user_commands]]` のエイリアスとして
+  解決します）。解決できないコマンド名・パースできないジェスチャ表記は、そのエントリだけを
+  `log::warn!` して無視し、起動を妨げません。
+- **判定距離は 96DPI で 24px**（`domain::mouse_gesture::DEFAULT_STROKE_PX_96DPI`、DPI に比例して拡大）で、大きい軸の
+  向きを 1 画として採ります。**1 画も成立せずに離すと通常の右クリック**（押下点でコンテキスト
+  メニュー）、**1 画以上あって割当が無ければ何もしません**（メニューも出しません）。
+- **押下位置がドラッグ候補の行（チェックボックス・展開 glyph・`..` 以外の行）なら、既定
+  （`on_items = "drag"`）では右ドラッグ（D&D）を優先し、ジェスチャは始まりません。**
+  `on_items = "gesture"` にすると行の上の押下もジェスチャへ回り、その代わり行の上からの右ドラッグ
+  D&D ができなくなります（余白からの右ドラッグはどちらの設定でも元々ありません）。
+- **割当が 1 件も残らなければ（既定を全部空文字列で外した場合も）、`enabled = true` のままでも
+  ジェスチャは始まらず**、右ボタンは従来の経路（行の上は右ドラッグ、余白は既定処理のメニュー）に
+  戻ります。
+- **一覧専用（`Scope::List`）のコマンドはツリーでは、ツリー専用（`Scope::Tree`）は一覧では引きません**
+  （`[keybindings]` で「一覧専用の操作はツリーでは何も起きない」のと揃える）。その場合は割当が
+  無いのと同じく何も起きず、軌跡チップにも「（未割り当て）」と出ます。ユーザー定義コマンドは
+  どちらでも効きます。
+- 素早く押し直した 2 回目（`CS_DBLCLKS` の下での `WM_RBUTTONDBLCLK`）も押下と同じに扱います。
+- **途中で取り消すキー（Esc 等）はありません**。割当のある向きへ動いてしまったら、割当の無い
+  向きへさらに動かしてから離せば何も起きません。
+- 追跡中はインフォチップと同じ窓（軌跡チップ）に、確定した方向列（矢印）と割り当てコマンド名
+  （無ければ「（未割り当て）」）を出します。
+- タブバー・パンくず等はこの機能の対象外です（一覧・ツリーの `ItemListView` だけ）。
+- 設定は**起動時に 1 度だけ**読みます（`[keybindings]` と同じ規約）。設定ダイアログで変更しても
+  次回起動まで反映されません。
+
+実装: `src/domain/mouse_gesture.rs`（`Gesture` / `GestureTracker`、Win32 非依存の認識器）・
+`src/presentation/keyboard/binding/merge.rs`（`resolve_gestures`＝既定へ `bindings` を重ねる解決）・
+`src/presentation/itemviews/item_list_view/gesture.rs`（右ボタン押下の追跡・軌跡チップ・実行の投函）。
 
 ---
 

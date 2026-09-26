@@ -463,6 +463,10 @@ pub struct AppConfig {
     /// （余白のダブルクリックでは移動しない＝従来どおり）として扱う。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub navigation: Option<NavigationConfig>,
+    /// マウスジェスチャ（#1436）。セクションごと無い旧 config は既定（有効・L/R/U の既定割当・
+    /// 行の上は右ドラッグ優先）として扱う。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mouse_gestures: Option<MouseGestureConfig>,
     /// プレビューのファイル送り（#1408）。セクションごと無い旧 config は既定
     /// （フォルダーの端で止まる＝**現行挙動**）として扱う。
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -656,6 +660,29 @@ impl AppConfig {
             .as_ref()
             .and_then(|c| c.blank_double_click_go_up)
             .unwrap_or(false)
+    }
+
+    /// マウスジェスチャ（#1436）を有効にするか。**未設定は有効**。
+    pub fn mouse_gestures_enabled(&self) -> bool {
+        self.mouse_gestures
+            .as_ref()
+            .and_then(|c| c.enabled)
+            .unwrap_or(true)
+    }
+
+    /// 一覧の項目上で右ボタンを押したときの既定動作（#1436）。**未設定・未知の値は
+    /// [`GestureOnItems::Drag`]**（従来どおり右ドラッグを優先）。
+    pub fn gesture_on_items(&self) -> GestureOnItems {
+        match self
+            .mouse_gestures
+            .as_ref()
+            .and_then(|c| c.on_items.as_deref())
+            .map(|s| s.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("gesture") => GestureOnItems::Gesture,
+            _ => GestureOnItems::Drag,
+        }
     }
 
     /// プレビューのファイル送り（#1408）でフォルダーの端まで送ったとき、隣のフォルダーへ
@@ -2564,6 +2591,32 @@ pub struct NavigationConfig {
     /// 場所が変わるのは現行の操作感を変える方向なので、オプトインにしてある。
     #[serde(default)]
     pub blank_double_click_go_up: Option<bool>,
+}
+
+/// マウスジェスチャ（#1436）。`[mouse_gestures]` セクション。
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+pub struct MouseGestureConfig {
+    /// マウスジェスチャを有効にするか。`None`/未設定は**有効**。
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    /// 行の上で右ボタンを押したときの既定動作（`"drag"` / `"gesture"`）。`None`/未設定・未知の
+    /// 値は `"drag"`（従来どおり右ドラッグ）扱い。
+    #[serde(default)]
+    pub on_items: Option<String>,
+    /// ジェスチャ表記（`"L"` / `"UD"` 等）→ コマンド名のマップ。既定の割当
+    /// （[`crate::domain::mouse_gesture::DEFAULT_GESTURE_BINDINGS`]）に重ねる。値が空文字列の
+    /// エントリはその方向列の割当を除去する。
+    #[serde(default)]
+    pub bindings: Option<BTreeMap<String, String>>,
+}
+
+/// 一覧の項目上で右ボタンを押したときの既定動作（[`AppConfig::gesture_on_items`]）。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum GestureOnItems {
+    /// 従来どおり右ドラッグ（コピー/移動）を優先する。
+    Drag,
+    /// ジェスチャを優先する。
+    Gesture,
 }
 
 /// [`PreviewConfig::slideshow_interval_secs`] の既定値（秒）。
@@ -6936,5 +6989,67 @@ nonexistent-group = "#FFFFFF"
                 "{value:?}"
             );
         }
+    }
+
+    // ===== マウスジェスチャ（#1436）=====
+
+    #[test]
+    fn mouse_gestures_roundtrip() {
+        let mut bindings = BTreeMap::new();
+        bindings.insert("UD".to_string(), "refresh".to_string());
+        let config = AppConfig {
+            mouse_gestures: Some(MouseGestureConfig {
+                enabled: Some(false),
+                on_items: Some("gesture".to_string()),
+                bindings: Some(bindings.clone()),
+            }),
+            ..Default::default()
+        };
+        let loaded = roundtrip(config);
+        let mg = loaded
+            .mouse_gestures
+            .expect("mouse_gestures should be present");
+        assert_eq!(mg.enabled, Some(false));
+        assert_eq!(mg.on_items.as_deref(), Some("gesture"));
+        assert_eq!(mg.bindings, Some(bindings));
+    }
+
+    #[test]
+    fn gesture_on_items_unknown_falls_back_to_drag() {
+        for value in [None, Some(""), Some("nope"), Some("DRAG")] {
+            let config = AppConfig {
+                mouse_gestures: Some(MouseGestureConfig {
+                    enabled: None,
+                    on_items: value.map(str::to_string),
+                    bindings: None,
+                }),
+                ..Default::default()
+            };
+            assert_eq!(config.gesture_on_items(), GestureOnItems::Drag, "{value:?}");
+        }
+        // "gesture"（大文字小文字無視）だけが Gesture。
+        let config = AppConfig {
+            mouse_gestures: Some(MouseGestureConfig {
+                enabled: None,
+                on_items: Some("Gesture".to_string()),
+                bindings: None,
+            }),
+            ..Default::default()
+        };
+        assert_eq!(config.gesture_on_items(), GestureOnItems::Gesture);
+    }
+
+    #[test]
+    fn mouse_gestures_enabled_defaults_true() {
+        assert!(AppConfig::default().mouse_gestures_enabled());
+        let config = AppConfig {
+            mouse_gestures: Some(MouseGestureConfig {
+                enabled: Some(false),
+                on_items: None,
+                bindings: None,
+            }),
+            ..Default::default()
+        };
+        assert!(!config.mouse_gestures_enabled());
     }
 }
