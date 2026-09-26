@@ -34,21 +34,49 @@ pub struct FolderCompareController;
 
 /// 内容比較ジョブ（#1349）の完了で引く情報。
 ///
-/// マークは**投入した時点の一覧**に付けるものなので、その一覧を指し示す材料（ペイン・タブの
-/// `view_id`・パス）を抱えておき、完了時に照合する。比較中に別のフォルダーへ移っていたら、
-/// 同じ名前の別物へマークを付けることになるため付けない。
+/// マークは**投入した時点の 2 つの一覧**を見比べた結果なので、両方の一覧を指し示す材料を
+/// 抱えておき、完了時に照合する（[`ShownListing`]）。
+///
+/// - 自ペインが別のフォルダーへ移っていたら、同じ名前の別物へマークが付く。
+/// - 逆ペインだけが移っていても、`index`（と比べた中身）は旧フォルダーのもので、いま画面に
+///   出ている相手とは違う。両ペインを見比べる操作なので、どちらが変わっても付けない。
 pub struct PendingCompareMark {
-    /// ジョブの収集先（内容が一致した自ペイン側の名前と、読めなかった組の数）。
+    /// ジョブの収集先（内容が一致した自ペイン側の実パスと、読めなかった組の数）。
     pub collected: Arc<Mutex<ContentCompareResult>>,
-    /// 逆ペインを畳んだ索引。完了時に一致した名前を記録してからマークに使う。
+    /// 逆ペインを畳んだ索引。完了時に一致した行を記録してからマークに使う。
     pub index: FolderIndex,
     pub criteria: CompareCriteria,
-    /// マークを付ける側のペイン。
-    pub active_index: usize,
-    /// 投入時のアクティブタブ。
+    /// マークを付ける側（自ペイン）の一覧。組を集めた時点のもの。
+    pub own: ShownListing,
+    /// 比較相手（逆ペイン）の一覧。索引を畳んだ時点のもの。
+    pub other: ShownListing,
+}
+
+/// ある時点でペインに表示されていた一覧の同一性（#1349）。
+///
+/// タブの `view_id` とパスの組で見る。タブを切り替えれば `view_id` が、同じタブで別の
+/// フォルダーへ移ればパスが変わる。
+#[derive(Clone, Debug, PartialEq)]
+pub struct ShownListing {
+    pub pane: usize,
     pub view_id: ViewId,
-    /// 投入時の自ペインのパス。
     pub path: VirtualPath,
+}
+
+impl ShownListing {
+    fn capture(state: &WindowState, pane: usize) -> Option<Self> {
+        let p = state.ui.pane_manager.panes.get(pane)?;
+        Some(Self {
+            pane,
+            view_id: p.active_tab().view_id,
+            path: p.get_current_path().clone(),
+        })
+    }
+
+    /// いまも同じ一覧がそのペインに出ているか。
+    fn is_still_shown(&self, state: &WindowState) -> bool {
+        Self::capture(state, self.pane).as_ref() == Some(self)
+    }
 }
 
 /// 条件ダイアログを開く前（区間 1）に揃えた材料（#1942）。
@@ -70,6 +98,8 @@ struct CompareRequest {
     /// パスは索引から出るので、モーダル中にペインが動いても索引の中身と食い違わない。
     /// 自ペイン側の FS は組（行）を集めるのと同じ時点で取る（`start_content_compare`）。
     other_fs: Arc<dyn FileSystem>,
+    /// 索引を畳んだ時点の逆ペインの一覧。内容比較の完了時に、まだ同じものが出ているかを見る。
+    other_listing: ShownListing,
 }
 
 impl FolderCompareController {
@@ -133,6 +163,7 @@ impl FolderCompareController {
         // そのまま差分コピーへ進んでしまうため（自ペイン側は逆に、見えている行だけをマークする
         // ＝操作対象が画面から読み取れる状態を保つ）。
         other_view.for_each_unfiltered_item(&mut |item| index.add(item));
+        let other_listing = ShownListing::capture(state, other_index)?;
 
         Some(CompareRequest {
             active_index,
@@ -142,6 +173,7 @@ impl FolderCompareController {
             font: state.ui.theme_state.ui_font.unwrap_or_default(),
             dialog_service: state.services.dialog_service.clone(),
             other_fs: other_pane.get_current_fs(),
+            other_listing,
         })
     }
 
@@ -171,6 +203,7 @@ impl FolderCompareController {
             font,
             dialog_service,
             other_fs,
+            other_listing,
         } = request;
 
         // --- 2. モーダル中: `WindowState` の借用はゼロ ---
@@ -198,6 +231,7 @@ impl FolderCompareController {
                     index,
                     criteria,
                     other_fs,
+                    other_listing,
                 },
             ) {
                 Ok(()) => return,
@@ -226,6 +260,7 @@ impl FolderCompareController {
             index,
             criteria,
             other_fs,
+            other_listing,
         } = start;
         let Some(pane) = state.ui.pane_manager.panes.get(active_index) else {
             return Err(index);
@@ -252,8 +287,9 @@ impl FolderCompareController {
         if pairs.is_empty() {
             return Err(index);
         }
-        let view_id = tab.view_id;
-        let path = pane.get_current_path().clone();
+        let Some(own_listing) = ShownListing::capture(state, active_index) else {
+            return Err(index);
+        };
 
         let collected = Arc::new(Mutex::new(ContentCompareResult::default()));
         let job_collected = collected.clone();
@@ -275,9 +311,8 @@ impl FolderCompareController {
                 collected,
                 index,
                 criteria,
-                active_index,
-                view_id,
-                path,
+                own: own_listing,
+                other: other_listing,
             },
         );
         Ok(())
@@ -290,8 +325,8 @@ impl FolderCompareController {
     /// - **中止**: 何もマークしない（トーストで知らせる）。途中までの結果で付けると、調べて
     ///   いない組が「一致しない」側に紛れる。
     /// - **その他の失敗**: エラー通知は汎用経路が出すので、ここは何もしない。
-    /// - **投入後に一覧が変わった**（別のペイン配置・タブ・フォルダー）: 付けない。名前で
-    ///   付けるので、別のフォルダーの同名ファイルへマークが飛ぶ。
+    /// - **投入後にどちらかのペインの一覧が変わった**（タブ・フォルダー）: 付けない。理由は
+    ///   [`PendingCompareMark`]。
     pub fn on_content_compare_complete(
         state: &mut WindowState,
         pending: PendingCompareMark,
@@ -312,19 +347,10 @@ impl FolderCompareController {
             collected,
             mut index,
             criteria,
-            active_index,
-            view_id,
-            path,
+            own,
+            other,
         } = pending;
-        let unchanged = state
-            .ui
-            .pane_manager
-            .panes
-            .get(active_index)
-            .is_some_and(|pane| {
-                pane.active_tab().view_id == view_id && *pane.get_current_path() == path
-            });
-        if !unchanged {
+        if !(own.is_still_shown(state) && other.is_still_shown(state)) {
             Self::toast(
                 state,
                 ToastOptions::warning(crate::fl!("toast-compare-view-changed")),
@@ -337,7 +363,7 @@ impl FolderCompareController {
         for own_path in &outcome.equal {
             index.record_content_equal(own_path);
         }
-        Self::apply_marks(state, active_index, &index, criteria, outcome.unreadable);
+        Self::apply_marks(state, own.pane, &index, criteria, outcome.unreadable);
     }
 
     /// 条件に該当する行をマークし、件数を知らせる。同期の条件だけのときも、内容比較の完了後も
@@ -396,6 +422,7 @@ struct ContentCompareStart {
     index: FolderIndex,
     criteria: CompareCriteria,
     other_fs: Arc<dyn FileSystem>,
+    other_listing: ShownListing,
 }
 
 #[cfg(test)]

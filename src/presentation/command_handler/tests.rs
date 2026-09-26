@@ -1677,10 +1677,33 @@ fn compare_mark_by_content_without_pairs_does_not_submit_a_job() {
     assert!(is_checked(&setup, 0, 1), "ほかの条件はその場で効くべき");
 }
 
-/// 完了時の待ち情報を手で組む（`view_id` とパスは引数で上書きする）。
+/// 投入時にペインへ出ていた一覧を、パスだけ差し替えて組む（タブは現在のもの）。
+fn shown_listing(
+    setup: &TestSetup,
+    pane: usize,
+    path: VirtualPath,
+) -> crate::presentation::windows::window_state::ShownListing {
+    crate::presentation::windows::window_state::ShownListing {
+        pane,
+        view_id: setup.state.ui.pane_manager.panes[pane].active_tab().view_id,
+        path,
+    }
+}
+
+/// 両ペインの現在のパス。
+fn current_paths(setup: &TestSetup) -> (VirtualPath, VirtualPath) {
+    let panes = &setup.state.ui.pane_manager.panes;
+    (
+        panes[0].get_current_path().clone(),
+        panes[1].get_current_path().clone(),
+    )
+}
+
+/// 完了時の待ち情報を手で組む（投入時の自ペイン・逆ペインのパスは引数で与える）。
 fn pending_compare_mark(
     setup: &TestSetup,
-    path: VirtualPath,
+    own_path: VirtualPath,
+    other_path: VirtualPath,
     equal: &[&str],
 ) -> crate::presentation::windows::window_state::PendingCompareMark {
     use crate::application::folder_compare::{ContentCompareResult, FolderIndex};
@@ -1700,9 +1723,8 @@ fn pending_compare_mark(
         })),
         index,
         criteria: criteria_only(|c| c.content_equal = true),
-        active_index: 0,
-        view_id: setup.state.ui.pane_manager.panes[0].active_tab().view_id,
-        path,
+        own: shown_listing(setup, 0, own_path),
+        other: shown_listing(setup, 1, other_path),
     }
 }
 
@@ -1712,7 +1734,8 @@ fn pending_compare_mark(
 fn compare_mark_by_content_skips_marking_when_the_view_moved() {
     let (mut setup, _dialogs) = setup_content_compare_panes();
     let elsewhere = VirtualPath::from_physical(std::path::PathBuf::from(r"C:\elsewhere"));
-    let pending = pending_compare_mark(&setup, elsewhere, &[r"C:\left\a.txt"]);
+    let (_, other_now) = current_paths(&setup);
+    let pending = pending_compare_mark(&setup, elsewhere, other_now, &[r"C:\left\a.txt"]);
 
     FolderCompareController::on_content_compare_complete(&mut setup.state, pending, &Ok(()));
 
@@ -1722,16 +1745,36 @@ fn compare_mark_by_content_skips_marking_when_the_view_moved() {
     );
 }
 
+/// 比較中に**逆ペインだけ**が別のフォルダーへ移っていても付けない。索引と比べた中身は
+/// 旧フォルダーのもので、いま画面に出ている相手と見比べた結果ではない（PR#2282 レビュー P2）。
+#[test]
+fn compare_mark_by_content_skips_marking_when_the_other_pane_moved() {
+    let (mut setup, _dialogs) = setup_content_compare_panes();
+    let elsewhere = VirtualPath::from_physical(std::path::PathBuf::from(r"C:\elsewhere"));
+    let (own_now, _) = current_paths(&setup);
+    let pending = pending_compare_mark(&setup, own_now, elsewhere, &[r"C:\left\a.txt"]);
+
+    FolderCompareController::on_content_compare_complete(&mut setup.state, pending, &Ok(()));
+
+    assert!(
+        !is_checked(&setup, 0, 1),
+        "逆ペインの一覧が変わっていたらマークしないべき"
+    );
+}
+
 /// 中止したジョブの結果ではマークしない（調べていない組が「一致しない」側に紛れる）。
 /// 同じ待ち情報で `Ok` なら付くことも確かめ、照合の材料が正しいことを担保する。
 #[test]
 fn compare_mark_by_content_does_not_mark_when_cancelled() {
     let (mut setup, _dialogs) = setup_content_compare_panes();
-    let here = setup.state.ui.pane_manager.panes[0]
-        .get_current_path()
-        .clone();
+    let (own_now, other_now) = current_paths(&setup);
 
-    let pending = pending_compare_mark(&setup, here.clone(), &[r"C:\left\a.txt"]);
+    let pending = pending_compare_mark(
+        &setup,
+        own_now.clone(),
+        other_now.clone(),
+        &[r"C:\left\a.txt"],
+    );
     FolderCompareController::on_content_compare_complete(
         &mut setup.state,
         pending,
@@ -1739,7 +1782,7 @@ fn compare_mark_by_content_does_not_mark_when_cancelled() {
     );
     assert!(!is_checked(&setup, 0, 1), "中止したらマークしないべき");
 
-    let pending = pending_compare_mark(&setup, here, &[r"C:\left\a.txt"]);
+    let pending = pending_compare_mark(&setup, own_now, other_now, &[r"C:\left\a.txt"]);
     FolderCompareController::on_content_compare_complete(&mut setup.state, pending, &Ok(()));
     assert!(
         is_checked(&setup, 0, 1),
