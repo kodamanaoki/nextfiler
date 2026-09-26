@@ -1,6 +1,6 @@
 //! 設定一式の書き出し / 読み込み（#1504）。
 //!
-//! 対象は `app_paths::data_dir()`（exe の隣）に置かれる [`ARCHIVED_FILES`] の 2 ファイル。
+//! 対象は `app_paths::data_dir()`（exe の隣）に置かれる [`ARCHIVED_FILES`] のファイル群。
 //! キーバインドは `config.toml` の `[keybindings]` なので、別ファイルとしては現れない。
 //!
 //! # なぜ `%APPDATA%\nextfiler\` を入れないか
@@ -19,6 +19,7 @@
 //! nextfiler-settings.toml   ← マニフェスト（形式バージョン・書き出し元・収録ファイル）
 //! config.toml
 //! tags.toml                 ← 無い環境では入らない
+//! tab_sets.toml             ← 無い環境では入らない
 //! ```
 //!
 //! マニフェストが無い zip は受け付けない。「設定アーカイブのつもりで選んだ zip」だけを
@@ -56,7 +57,7 @@ use crate::infrastructure::local_filesystem::archive_source::{
 /// アーカイブに載せるファイル名。`app_paths::data_dir()` 直下の名前で、順序はこの並び。
 ///
 /// **展開時に受理するエントリ名の集合でもある。** 対象を増やすときはここだけを触る。
-pub const ARCHIVED_FILES: &[&str] = &["config.toml", "tags.toml"];
+pub const ARCHIVED_FILES: &[&str] = &["config.toml", "tags.toml", "tab_sets.toml"];
 
 /// マニフェストのエントリ名。[`ARCHIVED_FILES`] と衝突しない名前にする。
 pub const MANIFEST_NAME: &str = "nextfiler-settings.toml";
@@ -446,6 +447,11 @@ fn ensure_readable(name: &str, bytes: &[u8]) -> Result<()> {
             let (_, failure) = repo.load();
             failure.is_some()
         }
+        "tab_sets.toml" => {
+            let repo = super::tab_set_repository::TabSetRepository::new(&probe);
+            let (_, failure) = repo.load();
+            failure.is_some()
+        }
         // `ARCHIVED_FILES` を増やしたのに読み手を書き忘れたら、そこだけ無検証で通ってしまう。
         // 素通しせず落とす（`every_archived_file_has_a_reader` が先に落とす）。
         other => {
@@ -544,6 +550,39 @@ mod tests {
             "version = 3\nlanguage = \"ja\"\n"
         );
         assert_eq!(read(dst.path(), "tags.toml"), "version = 1\n");
+    }
+
+    /// `tab_sets.toml` を含む 3 ファイルすべてが書き出し→読み込みで往復する。
+    #[test]
+    fn round_trip_restores_all_three_files_including_tab_sets() {
+        let src = tempfile::tempdir().unwrap();
+        write(
+            src.path(),
+            "config.toml",
+            "version = 3\nlanguage = \"ja\"\n",
+        );
+        write(src.path(), "tags.toml", "version = 1\n");
+        write(src.path(), "tab_sets.toml", "version = 1\n");
+        let archive = src.path().join("out.zip");
+
+        let summary = export(src.path(), &archive, "9.9.9", "2026-09-26T00:00:00+09:00").unwrap();
+        assert_eq!(
+            summary.files,
+            vec!["config.toml", "tags.toml", "tab_sets.toml"]
+        );
+
+        let dst = tempfile::tempdir().unwrap();
+        let imported = import(&archive, dst.path()).unwrap();
+        assert_eq!(
+            imported.files,
+            vec!["config.toml", "tags.toml", "tab_sets.toml"]
+        );
+        assert_eq!(
+            read(dst.path(), "config.toml"),
+            "version = 3\nlanguage = \"ja\"\n"
+        );
+        assert_eq!(read(dst.path(), "tags.toml"), "version = 1\n");
+        assert_eq!(read(dst.path(), "tab_sets.toml"), "version = 1\n");
     }
 
     /// マニフェストは形式バージョン・アプリバージョン・日時・収録一覧を持つ。
@@ -1039,10 +1078,14 @@ mod tests {
     #[test]
     fn archived_files_match_app_paths() {
         use crate::infrastructure::app_paths;
-        let names: Vec<String> = [app_paths::config_file(), app_paths::tags_file()]
-            .iter()
-            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
-            .collect();
+        let names: Vec<String> = [
+            app_paths::config_file(),
+            app_paths::tags_file(),
+            app_paths::tab_sets_file(),
+        ]
+        .iter()
+        .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+        .collect();
         assert_eq!(names, ARCHIVED_FILES);
     }
 
