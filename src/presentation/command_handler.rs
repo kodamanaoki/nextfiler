@@ -51,6 +51,17 @@ pub const MARK_CONSUMING_COMMANDS: &[(usize, MarkTarget)] = &[
     (menu::IDM_EDIT_CUT, MarkTarget::FollowsFocus),
     (menu::IDM_EDIT_COPY_KEEP_FOLDERS, MarkTarget::FollowsFocus),
     (menu::IDM_EDIT_MOVE_KEEP_FOLDERS, MarkTarget::FollowsFocus),
+    // 集中複写（#1479）・別名（#1473）は基本形と同じ `transfer_paths_inner` から採る。
+    (menu::IDM_EDIT_COPY_FLATTEN, MarkTarget::FollowsFocus),
+    (menu::IDM_EDIT_MOVE_FLATTEN, MarkTarget::FollowsFocus),
+    (menu::IDM_EDIT_COPY_AS, MarkTarget::FollowsFocus),
+    (menu::IDM_EDIT_MOVE_AS, MarkTarget::FollowsFocus),
+    // 条件付き（#1451）・除外（#1406）はポップアップ / ダイアログを投函してから採るが、門番は
+    // `WM_COMMAND` の時点で効くので、止まればポップアップ / ダイアログ自体が開かない（#2271）。
+    (menu::IDM_EDIT_COPY_FILTERED, MarkTarget::FollowsFocus),
+    (menu::IDM_EDIT_MOVE_FILTERED, MarkTarget::FollowsFocus),
+    (menu::IDM_EDIT_COPY_EXCLUDING, MarkTarget::FollowsFocus),
+    (menu::IDM_EDIT_MOVE_EXCLUDING, MarkTarget::FollowsFocus),
     (menu::IDM_TRANSFER_REGISTERED_COPY, MarkTarget::FollowsFocus),
     (menu::IDM_TRANSFER_REGISTERED_MOVE, MarkTarget::FollowsFocus),
     // 新しいフォルダーへ移す（#1412）は、そもそも一覧にフォーカスがあるときしか移動を提示
@@ -59,6 +70,8 @@ pub const MARK_CONSUMING_COMMANDS: &[(usize, MarkTarget)] = &[
     // 削除・復元
     (menu::IDM_EDIT_DELETE, MarkTarget::FollowsFocus),
     (menu::IDM_EDIT_DELETE_PERMANENT, MarkTarget::FollowsFocus),
+    // 条件付き削除（#2240）も上の条件付き転送と同じくポップアップの前で止まる（#2271）。
+    (menu::IDM_EDIT_DELETE_FILTERED, MarkTarget::FollowsFocus),
     // ごみ箱からの復元はマーク集合を元の場所へ**戻す**（`handle_restore_items` が
     // `get_selected_paths` を読む）。「すべて復元」と「ごみ箱を空にする」はマークを見ないので
     // 載せない——対象が選択ではなくごみ箱の中身全部で、「マークが無い」が意味を持たない。

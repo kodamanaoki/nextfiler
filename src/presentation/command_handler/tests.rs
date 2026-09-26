@@ -5816,6 +5816,68 @@ fn read_only_and_cursor_commands_stay_out_of_the_table() {
     }
 }
 
+/// 転送・削除の派生コマンドが**フォーカス追随**で表に載っていること（#2271）。
+///
+/// どれも対象を `selection_operation_items` / `selection_sources_inner`（`last_focused_pane` で
+/// 分岐する）から採る。落ちる条件: 表から外れる（`nothing` / `mark` でもマーク無しでカーソル行が
+/// 運ばれ・消される）、または `ListOnly` に分類される（ツリーで押した操作が門番で黙って死ぬ）。
+#[test]
+fn derived_transfer_and_delete_commands_follow_focus() {
+    use crate::presentation::command_handler::MarkTarget;
+
+    for (name, id) in [
+        ("IDM_EDIT_COPY_FLATTEN", menu::IDM_EDIT_COPY_FLATTEN),
+        ("IDM_EDIT_MOVE_FLATTEN", menu::IDM_EDIT_MOVE_FLATTEN),
+        ("IDM_EDIT_COPY_AS", menu::IDM_EDIT_COPY_AS),
+        ("IDM_EDIT_MOVE_AS", menu::IDM_EDIT_MOVE_AS),
+        ("IDM_EDIT_COPY_FILTERED", menu::IDM_EDIT_COPY_FILTERED),
+        ("IDM_EDIT_MOVE_FILTERED", menu::IDM_EDIT_MOVE_FILTERED),
+        ("IDM_EDIT_COPY_EXCLUDING", menu::IDM_EDIT_COPY_EXCLUDING),
+        ("IDM_EDIT_MOVE_EXCLUDING", menu::IDM_EDIT_MOVE_EXCLUDING),
+        ("IDM_EDIT_DELETE_FILTERED", menu::IDM_EDIT_DELETE_FILTERED),
+    ] {
+        assert!(
+            super::MARK_CONSUMING_COMMANDS
+                .iter()
+                .any(|(cmd, target)| *cmd == id && *target == MarkTarget::FollowsFocus),
+            "{name} は (_, MarkTarget::FollowsFocus) で表に載っているべき"
+        );
+    }
+}
+
+/// 名前が `IDM_EDIT_COPY` / `IDM_EDIT_MOVE` / `IDM_EDIT_DELETE` / `IDM_EDIT_CUT` で始まる id は
+/// **全部**表に載っていること（#2271）。
+///
+/// #2271 は、転送・削除の派生（集中複写・別名・条件付き・除外）を後から足したときに表へ
+/// 載せ忘れた形だった。この接頭辞の id は今のところ例外なく「マーク集合を運ぶ / 消す」動詞
+/// なので、次の派生を足したときに載せ忘れればここで落ちる。載せない派生を足すなら、
+/// その理由を書いたうえでここに除外を足すこと。
+#[test]
+fn every_edit_transfer_and_delete_id_is_gated() {
+    let gated: std::collections::HashSet<usize> = super::MARK_CONSUMING_COMMANDS
+        .iter()
+        .map(|(id, _)| *id)
+        .collect();
+    let mut seen = 0;
+    for &(name, id) in menu::ALL_MENU_IDS {
+        if ["IDM_EDIT_COPY", "IDM_EDIT_MOVE", "IDM_EDIT_DELETE", "IDM_EDIT_CUT"]
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+        {
+            seen += 1;
+            assert!(
+                gated.contains(&id),
+                "{name} は転送 / 削除の動詞なのに門番の表に載っていない"
+            );
+        }
+    }
+    // 接頭辞の照合が空振りすると何も検査せずに緑になる（`ALL_MENU_IDS` の名前の形が変わった等）。
+    assert!(
+        seen >= 15,
+        "接頭辞に一致した id が {seen} 件しかない（照合が空振りしている）"
+    );
+}
+
 /// 門番のテスト用に、`[confirmations]` を書いた設定ファイルを持つ `TestSetup` を組む。
 ///
 /// **config は実ファイルへ書く**。`WindowState::new` へ渡す `AppConfig` は起動時の復元に
