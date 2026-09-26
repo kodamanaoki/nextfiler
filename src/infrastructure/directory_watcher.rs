@@ -27,9 +27,13 @@
 //! `FILE_NOTIFY_INFORMATION` を解析し、監視ルート直下の基底名を運ぶ正規化済み [`FsEvent`]
 //! （rename ペアリング込み）を列へ蓄積する。受信側は通知を受けたら列をドレインし、種別ごとに
 //! 差分適用する。バッファ溢れ時は `Overflow` を入れ、受信側にフル再列挙を促す。`events = None`
-//! （現在は親ディレクトリ監視 #552 のみ）のときは解析せず「変化あり」だけを通知する。いずれも
+//! （現在は親ディレクトリ監視 #552 のみ）のときは解析せず「変化あり」だけを通知する。既定は
 //! `bWatchSubtree=FALSE` の非再帰監視で、ツリーは展開中ノードごとに浅い監視を張ることで
-//! 再帰監視のコストを避ける。
+//! 再帰監視のコストを避ける。[`DirectoryWatcher::new`] の `subtree` 引数で `bWatchSubtree=TRUE`
+//! の再帰監視も張れる（#2250 M1。検索結果ビューの追従などサブツリー全体の変更を要る呼び出し
+//! 元向け）。再帰監視では受信バッファを 64 KiB へ拡げる（ネットワーク共有越しの
+//! `ReadDirectoryChangesW` はそれを超えるバッファ長だと `ERROR_INVALID_PARAMETER` になるため、
+//! その上限に合わせる）。非再帰は従来どおり 4 KiB のまま。
 //!
 //! [`VirtualPath::Physical`]: crate::domain::virtual_path::VirtualPath::Physical
 
@@ -102,7 +106,7 @@ fn publish_arm_result(armed: &ArmState, ok: bool) {
     }
 }
 
-/// 1 フォルダーの非再帰監視スレッドを保持するハンドル。`Drop` で確実に停止する。
+/// 1 フォルダーの監視スレッドを保持するハンドル（既定は非再帰、`subtree=true` で再帰）。`Drop` で確実に停止する。
 ///
 /// `Send` / `Sync` は**自動導出**に任せる（#2044）。`stop_event` を `HANDLE` でなく `isize` で
 /// 持つのはそのためで、`SetEvent` はスレッド安全、スレッドはハンドルの所有権を受け取って内部で
@@ -147,7 +151,7 @@ impl DirectoryWatch for DirectoryWatcher {
 }
 
 impl DirectoryWatcher {
-    /// `path` フォルダーの非再帰監視を開始する。変更検知時（デバウンス満了時）に `on_change`
+    /// `path` フォルダーの監視を開始する（`subtree=true` で `bWatchSubtree` 相当の再帰監視）。変更検知時（デバウンス満了時）に `on_change`
     /// コールバックを呼ぶ。`on_change` は presentation 側で `AppMessage` を構築して UI スレッドへ
     /// post するクロージャを渡す想定（infra は WM_APP を知らない）。
     ///
@@ -169,6 +173,7 @@ impl DirectoryWatcher {
         on_change: Box<dyn Fn() + Send + 'static>,
         events: Option<Arc<Mutex<Vec<FsEvent>>>>,
         debounce: Duration,
+        subtree: bool,
     ) -> windows::core::Result<Self> {
         // 監視ハンドルは `CreateFileW`（kernel32）で開くので `\\?\` を付ける。付けないと
         // `MAX_PATH` 超のフォルダーだけ**開けず、リトライし続けて永久に監視が立たない**（#1327）。
@@ -194,6 +199,7 @@ impl DirectoryWatcher {
                     events,
                     armed_worker,
                     debounce_timeout_ms(debounce),
+                    subtree,
                 );
             });
         let thread = match thread {
@@ -262,6 +268,7 @@ fn watch_loop(
     events: Option<Arc<Mutex<Vec<FsEvent>>>>,
     armed: ArmState,
     debounce_ms: u32,
+    subtree: bool,
 ) {
     let stop_event = HANDLE(stop_raw as *mut _);
 
@@ -328,7 +335,12 @@ fn watch_loop(
     };
 
     // FILE_NOTIFY_INFORMATION は DWORD 境界に整列する必要があるため u32 バッファで確保する。
-    let mut buf = vec![0u32; 1024]; // 4 KiB
+    // 非再帰は 4 KiB。再帰監視（subtree=true）はサブツリー全体の変更を拾うため取りこぼし
+    // （Overflow → フル再列挙）を避けたく 64 KiB へ拡げる。ネットワーク共有越しの
+    // `ReadDirectoryChangesW` は 64 KiB を超えるバッファ長だと `ERROR_INVALID_PARAMETER` になる
+    // ため、その上限を超えない。
+    let buf_words = if subtree { 16 * 1024 } else { 1024 };
+    let mut buf = vec![0u32; buf_words];
     let buf_len = (buf.len() * std::mem::size_of::<u32>()) as u32;
 
     // 保留中の overlapped IO はカーネルが完了まで参照するため、ループ外で保持する。
@@ -357,7 +369,7 @@ fn watch_loop(
                     dir,
                     buf.as_mut_ptr().cast(),
                     buf_len,
-                    false, // bWatchSubtree = FALSE（非再帰）
+                    subtree, // bWatchSubtree
                     NOTIFY_FILTER,
                     None,
                     Some(&mut overlapped),
@@ -683,6 +695,7 @@ mod tests {
             Box::new(|| {}),
             Some(events.clone()),
             TEST_DEBOUNCE,
+            false,
         )
         .expect("watcher creation");
 
@@ -726,7 +739,7 @@ mod tests {
         let missing = dir.path().join("missing");
         drop(dir);
 
-        let watcher = DirectoryWatcher::new(&missing, Box::new(|| {}), None, TEST_DEBOUNCE)
+        let watcher = DirectoryWatcher::new(&missing, Box::new(|| {}), None, TEST_DEBOUNCE, false)
             .expect("new() must not touch the filesystem on the caller thread");
         assert!(
             !watcher.wait_until_armed(Duration::from_secs(10)),
@@ -755,6 +768,7 @@ mod tests {
             Box::new(move || notified_cb.store(true, Ordering::SeqCst)),
             None,
             TEST_DEBOUNCE,
+            false,
         )
         .expect("watcher creation");
         // 初回試行の失敗は arming 失敗として確定する（回復してもこの観測点は覆さない）。
@@ -781,6 +795,87 @@ mod tests {
         assert!(
             notified.load(Ordering::SeqCst),
             "watcher did not recover after the watched directory appeared"
+        );
+    }
+
+    /// 再帰監視（`subtree=true`）は監視ルート配下の**サブフォルダー内**の変更も検知し、
+    /// [`FsEvent`] が運ぶ名前は監視ルートからの相対パス（`\` 区切り）になる（#2250 M1）。
+    /// 非再帰監視だとこの変更は届かない——それが本テストの守る対象。
+    #[test]
+    fn subtree_watch_reports_paths_relative_to_the_root() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("a")).unwrap();
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let watcher = DirectoryWatcher::new(
+            root.path(),
+            Box::new(|| {}),
+            Some(events.clone()),
+            TEST_DEBOUNCE,
+            true,
+        )
+        .expect("watcher creation");
+        assert!(
+            watcher.wait_until_armed(crate::tests::wait::ASYNC_RESULT_TIMEOUT),
+            "subtree watcher did not arm"
+        );
+
+        std::fs::write(root.path().join("a").join("b.txt"), b"x").unwrap();
+
+        crate::tests::wait::until(
+            || {
+                events
+                    .lock()
+                    .unwrap()
+                    .contains(&FsEvent::Added("a\\b.txt".to_string()))
+            },
+            "FsEvent::Added(\"a\\\\b.txt\") from the subtree watch",
+        );
+    }
+
+    /// 再帰監視でサブフォルダー間の rename（同一ボリューム内の move）が来たときの実際の挙動を
+    /// 固定する（#2250 M1）。**実測**: `std::fs::rename` によるサブフォルダー間移動
+    /// （`a\x.txt` → `c\x.txt`、同一ボリューム内）は `RENAMED_OLD_NAME`/`RENAMED_NEW_NAME` の
+    /// ペアではなく、`FILE_ACTION_REMOVED`（旧親 `a` 側）+ `FILE_ACTION_ADDED`（新親 `c` 側）の
+    /// 2 件として届く（`FILE_ACTION_RENAMED_*` は同一ディレクトリ内の名前変更のみで、親が
+    /// 変わる move はこの通知系統に乗らない）。よって `FsEvent::Removed("a\\x.txt")` +
+    /// `FsEvent::Added("c\\x.txt")` になる——これは非再帰の単一ディレクトリ内 rename とは異なる
+    /// 経路なので、`pair_events` 側の変更は不要（名前は監視ルートからの相対パスとしてそのまま
+    /// 通る）。
+    #[test]
+    fn subtree_watch_reports_cross_subfolder_move_as_remove_and_add() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("a")).unwrap();
+        std::fs::create_dir(root.path().join("c")).unwrap();
+        std::fs::write(root.path().join("a").join("x.txt"), b"x").unwrap();
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let watcher = DirectoryWatcher::new(
+            root.path(),
+            Box::new(|| {}),
+            Some(events.clone()),
+            TEST_DEBOUNCE,
+            true,
+        )
+        .expect("watcher creation");
+        assert!(
+            watcher.wait_until_armed(crate::tests::wait::ASYNC_RESULT_TIMEOUT),
+            "subtree watcher did not arm"
+        );
+
+        std::fs::rename(
+            root.path().join("a").join("x.txt"),
+            root.path().join("c").join("x.txt"),
+        )
+        .unwrap();
+
+        crate::tests::wait::until(
+            || {
+                let g = events.lock().unwrap();
+                g.contains(&FsEvent::Removed("a\\x.txt".to_string()))
+                    && g.contains(&FsEvent::Added("c\\x.txt".to_string()))
+            },
+            "Removed(\"a\\\\x.txt\") + Added(\"c\\\\x.txt\") from the subtree watch",
         );
     }
 }

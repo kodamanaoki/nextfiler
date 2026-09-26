@@ -149,6 +149,9 @@ pub struct MockFileSystem {
     /// **監視を張ったかどうかは呼び出し側の状態だけでは分からない**（張らなかったときも
     /// スロットは `None` のまま）ため、装着の有無・回数・渡されたデバウンス窓はここで観測する。
     pub watch_log: Arc<Mutex<Vec<(PathBuf, std::time::Duration)>>>,
+    /// `watch_subtree()` が受け取った `(パス, デバウンス窓)`（#2250 M1）。`watch_log` とは別に
+    /// 記録することで、テストが「再帰監視が要求されたか」を非再帰と区別して観測できる。
+    pub watch_subtree_log: Arc<Mutex<Vec<(PathBuf, std::time::Duration)>>>,
     /// `get_item()` が返す `attributes`。既定は 0。
     ///
     /// ツリー入口の属性変更（#1620）では `FileItem` が無いため、ここが Undo の旧属性の唯一の
@@ -377,6 +380,7 @@ impl MockFileSystem {
             item_attributes: 0,
             watchable: false,
             watch_log: Arc::new(Mutex::new(Vec::new())),
+            watch_subtree_log: Arc::new(Mutex::new(Vec::new())),
             copy_preapproved: Arc::new(Mutex::new(Vec::new())),
             transfer_unattended: Arc::new(Mutex::new(Vec::new())),
             transfer_dest_names: Arc::new(Mutex::new(Vec::new())),
@@ -490,6 +494,11 @@ impl MockFileSystem {
     /// これまでに要求された監視の `(パス, デバウンス窓)`（#1375）。
     pub fn watch_requests(&self) -> Vec<(PathBuf, std::time::Duration)> {
         self.watch_log.lock().unwrap().clone()
+    }
+
+    /// これまでに要求された**再帰**監視の `(パス, デバウンス窓)`（#2250 M1）。
+    pub fn watch_subtree_requests(&self) -> Vec<(PathBuf, std::time::Duration)> {
+        self.watch_subtree_log.lock().unwrap().clone()
     }
 
     /// `as_web_openable()` が `Some` を返す（クラウド相当）モックにする（#857）。
@@ -879,6 +888,20 @@ impl WatchableFileSystem for MockFileSystem {
         debounce: std::time::Duration,
     ) -> Result<Box<dyn DirectoryWatch>, AppError> {
         self.watch_log
+            .lock()
+            .unwrap()
+            .push((path.to_path_buf(), debounce));
+        Ok(Box::new(StubDirectoryWatch))
+    }
+
+    fn watch_subtree(
+        &self,
+        path: &Path,
+        _on_change: Box<dyn Fn() + Send + 'static>,
+        _events: Option<Arc<Mutex<Vec<FsEvent>>>>,
+        debounce: std::time::Duration,
+    ) -> Result<Box<dyn DirectoryWatch>, AppError> {
+        self.watch_subtree_log
             .lock()
             .unwrap()
             .push((path.to_path_buf(), debounce));
