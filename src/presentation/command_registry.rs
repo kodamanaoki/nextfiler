@@ -4346,7 +4346,7 @@ mod tests {
             }),
             backward: None,
         };
-        let mut lost_under_shift: Vec<&str> = Vec::new();
+        let mut lost_under_shift: Vec<usize> = Vec::new();
         for c in COMMANDS {
             let Some(key) = c.accel_key else { continue };
             for (lang, src) in accel_catalogs() {
@@ -4358,20 +4358,21 @@ mod tests {
                     "既定の起動修飾で {lang} の '{key} = {text}' が消えた"
                 );
                 if accel_lost_to_isearch(text, shift_keys) {
-                    lost_under_shift.push(key);
+                    lost_under_shift.push(c.id);
                 }
             }
         }
         lost_under_shift.sort_unstable();
         lost_under_shift.dedup();
+        let mut expected = vec![
+            menu::IDM_EDIT_DELETE_PERMANENT,
+            menu::IDM_PANE_SYNC_FROM_OTHER,
+            menu::IDM_TOOLS_USER_COMMANDS,
+        ];
+        expected.sort_unstable();
         assert_eq!(
-            lost_under_shift,
-            [
-                "accel-edit-delete-permanent",
-                "accel-pane-sync-from-other",
-                "accel-user-commands",
-            ],
-            "Shift 起動修飾で消えるのは Shift+英字の表記だけ"
+            lost_under_shift, expected,
+            "Shift 起動修飾で消えるのは Shift+英字の表記（Shift+D / Shift+O / Shift+X）だけ"
         );
         assert!(!accel_lost_to_isearch("Shift+Delete", shift_keys));
         assert!(!accel_lost_to_isearch("Alt+←", shift_keys));
