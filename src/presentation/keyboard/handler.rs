@@ -114,9 +114,7 @@ impl KeyboardHandler {
 
         // 1. 検索ハンドラー: マッチしなければ検索をキャンセル。非英字のコマンドキーで検索中の
         //    場合もここで検索終了する（旧・タブ後の is_command_key 終了処理を包含）。
-        if let Some(res) =
-            Self::handle_search(state, window, ctx.vkey, ctx.ctrl_pressed, ctx.shift_pressed)
-        {
+        if let Some(res) = Self::handle_search(state, window, ctx.chord()) {
             return res;
         } else if state.ui.search_state.is_searching {
             SearchController::end_search(state, window);
@@ -124,9 +122,10 @@ impl KeyboardHandler {
         }
 
         // 1b. 検索モード起動（'S'）。list/tree フォーカス時のみここへ届く（#649 / Omnibar #644）。
-        //     S は英字なのでインクリメンタルサーチ（Ctrl+英字/検索中の文字追加）より後に判定し、
-        //     検索中の 's' 入力（照合語追加）を壊さない。'/'・':' と同様に Shift は見ない
-        //     （key_mapping が修飾なしで横取りするため、Shift 限定にすると Shift+S が死にキーになる）。
+        //     S は英字なのでインクリメンタルサーチ（正方向の起動修飾+英字/検索中の文字追加）より
+        //     後に判定し、検索中の 's' 入力（照合語追加）を壊さない。'/'・':' と同様に Shift は
+        //     見ない（key_mapping が修飾なしで横取りするため、Shift 限定にすると Shift+S が
+        //     死にキーになる）。
         if ctx.vkey == constants::KEY_S && !ctx.ctrl_pressed {
             use crate::presentation::windows::window_state::OmnibarController;
             OmnibarController::activate_search(state, window);

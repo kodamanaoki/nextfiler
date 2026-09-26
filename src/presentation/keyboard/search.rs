@@ -1,125 +1,161 @@
 use super::KeyboardHandler;
+use super::binding::{self, Chord, IncrementalSearchKeys, SearchDirection};
 use crate::presentation::windows::window_state::{RolesController, SearchController, WindowState};
 use windows::Win32::Foundation::LRESULT;
+
+/// `handle_search` が chord から取るべき振る舞い（#1380）。
+///
+/// 起動修飾は [`IncrementalSearchKeys`] で設定から決まるため、`Ctrl` を直に見ていた頃の分岐
+/// （正方向 / 逆方向 / 文字追加 / 対象外）を、実効値を引数に取る純関数へ切り出した
+/// （テストからグローバル [`binding::isearch_keys`] を差し替えられないため）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IsearchAction {
+    /// 次候補（正方向）のサーチ起動。
+    Forward,
+    /// 前候補（逆方向）のサーチ起動。
+    Backward,
+    /// 検索中の照合語への文字追加。
+    Append,
+    /// インクリメンタルサーチ対象外（`handler.rs` の検索終了処理へ委ねる）。
+    None,
+}
+
+/// `chord` と実効起動修飾 `keys`・検索中かどうか `is_searching` から [`IsearchAction`] を返す。
+///
+/// A〜Z 以外は常に `None`。起動キー（`keys.direction` が `Some`）ならその方向。起動キーで
+/// なければ、検索中かつ `Ctrl`/`Alt` を伴わない打鍵（修飾なし or `Shift` だけ）だけを文字追加
+/// として扱う——`Ctrl` や `Alt` を伴う非起動 chord（例: `Ctrl+Alt+K`）は検索中でも追加しない。
+fn isearch_action(chord: Chord, keys: IncrementalSearchKeys, is_searching: bool) -> IsearchAction {
+    if !(0x41..=0x5A).contains(&chord.key) {
+        return IsearchAction::None;
+    }
+
+    match keys.direction(chord) {
+        Some(SearchDirection::Forward) => IsearchAction::Forward,
+        Some(SearchDirection::Backward) => IsearchAction::Backward,
+        None => {
+            if is_searching && !chord.ctrl && !chord.alt {
+                IsearchAction::Append
+            } else {
+                IsearchAction::None
+            }
+        }
+    }
+}
 
 impl KeyboardHandler {
     pub fn handle_search(
         state: &mut WindowState,
         window: windows::Win32::Foundation::HWND,
-        vkey: u16,
-        ctrl_pressed: bool,
-        shift_pressed: bool,
+        chord: Chord,
     ) -> Option<LRESULT> {
-        // A-Z 以外は検索対象外 -> None -> handler.rs で検索終了処理へ
-        if !(0x41..=0x5A).contains(&vkey) {
-            return None;
-        }
+        let c = (chord.key as u8) as char;
 
-        let c = (vkey as u8) as char;
-
-        // Shift+Ctrl: 逆方向サーチ
-        if shift_pressed && ctrl_pressed {
-            let c_lower = c.to_ascii_lowercase();
-            if state.ui.search_state.is_searching
-                && state.ui.search_state.query().ends_with(c_lower)
-            {
-                // 前項目サーチ: 現在位置より前のマッチへ移動
-                state.ui.search_state.last_input = std::time::Instant::now();
-                Self::perform_search_and_jump_backward(state, true);
-                use crate::presentation::constants::{time, timer};
-                use windows::Win32::UI::WindowsAndMessaging::SetTimer;
-                unsafe {
-                    let _ = SetTimer(
-                        Some(window),
-                        timer::SEARCH_TIMER_ID,
-                        time::SEARCH_RESET_TIMEOUT.as_millis() as u32,
-                        None,
-                    );
-                }
-            } else {
-                // 新規逆方向検索: 現在カーソル位置の1つ前から逆順に検索
-                let current_focused_index = {
-                    let active_pane =
-                        &state.ui.pane_manager.panes[state.ui.pane_manager.active_pane_index()];
-                    active_pane
-                        .active_tab()
-                        .list_view
-                        .as_ref()
-                        .and_then(|lv| lv.get_focused_item_index())
-                };
-
-                SearchController::start_search(state, window, c);
-                state.ui.search_state.last_match_index = current_focused_index;
-                Self::perform_search_and_jump_backward(state, true);
+        match isearch_action(
+            chord,
+            binding::isearch_keys(),
+            state.ui.search_state.is_searching,
+        ) {
+            IsearchAction::None => None,
+            IsearchAction::Append => {
+                Self::handle_search_input(state, window, c);
+                Some(LRESULT(0))
             }
-            return Some(LRESULT(0));
-        }
-
-        // Ctrlキー押下時: 常に検索入力として処理（新規開始または追加）
-        if ctrl_pressed {
-            let c_lower = c.to_ascii_lowercase();
-            if state.ui.search_state.is_searching
-                && state.ui.search_state.query().ends_with(c_lower)
-            {
-                state.ui.search_state.last_input = std::time::Instant::now();
-                Self::perform_search_and_jump(state, true);
-                // タイマーリセットのために再設定
-                use crate::presentation::constants::{time, timer};
-                use windows::Win32::UI::WindowsAndMessaging::SetTimer;
-                unsafe {
-                    let _ = SetTimer(
-                        Some(window),
-                        timer::SEARCH_TIMER_ID,
-                        time::SEARCH_RESET_TIMEOUT.as_millis() as u32,
-                        None,
-                    );
-                }
-            } else {
-                // 現在の項目が既に新しいクエリへ該当するなら、その**次**のマッチへ飛ぶ。
-                //
-                // 判定は `start_search` で照合器を組んだ**後**に行う（#864）。ここで
-                // `starts_with` を直に書くと、走査側が migemo で当てる名前をこちらだけが
-                // 見落とし、同じキーを押しているのに 1 回目だけ現在位置に留まる。
-                SearchController::start_search(state, window, c);
-
-                let current_focused_index = {
-                    let active_pane =
-                        &state.ui.pane_manager.panes[state.ui.pane_manager.active_pane_index()];
-                    active_pane
-                        .active_tab()
-                        .list_view
-                        .as_ref()
-                        .and_then(|lv| lv.get_focused_item_index())
-                };
-                let start_from_current = current_focused_index
-                    .and_then(|idx| {
+            // 逆方向サーチの起動キー（既定 Ctrl+Shift）。
+            IsearchAction::Backward => {
+                let c_lower = c.to_ascii_lowercase();
+                if state.ui.search_state.is_searching
+                    && state.ui.search_state.query().ends_with(c_lower)
+                {
+                    // 前項目サーチ: 現在位置より前のマッチへ移動
+                    state.ui.search_state.last_input = std::time::Instant::now();
+                    Self::perform_search_and_jump_backward(state, true);
+                    use crate::presentation::constants::{time, timer};
+                    use windows::Win32::UI::WindowsAndMessaging::SetTimer;
+                    unsafe {
+                        let _ = SetTimer(
+                            Some(window),
+                            timer::SEARCH_TIMER_ID,
+                            time::SEARCH_RESET_TIMEOUT.as_millis() as u32,
+                            None,
+                        );
+                    }
+                } else {
+                    // 新規逆方向検索: 現在カーソル位置の1つ前から逆順に検索
+                    let current_focused_index = {
                         let active_pane =
                             &state.ui.pane_manager.panes[state.ui.pane_manager.active_pane_index()];
                         active_pane
                             .active_tab()
                             .list_view
                             .as_ref()
-                            .and_then(|lv| lv.item_at(idx as usize))
-                    })
-                    .is_some_and(|item| state.ui.search_state.matches(&item.name));
+                            .and_then(|lv| lv.get_focused_item_index())
+                    };
 
-                if start_from_current {
+                    SearchController::start_search(state, window, c);
                     state.ui.search_state.last_match_index = current_focused_index;
-                    Self::perform_search_and_jump(state, true);
-                } else {
-                    Self::perform_search_and_jump(state, false);
+                    Self::perform_search_and_jump_backward(state, true);
                 }
+                Some(LRESULT(0))
             }
-            return Some(LRESULT(0));
-        }
+            // 正方向サーチの起動キー（既定 Ctrl）: 常に検索入力として処理（新規開始または追加）。
+            IsearchAction::Forward => {
+                let c_lower = c.to_ascii_lowercase();
+                if state.ui.search_state.is_searching
+                    && state.ui.search_state.query().ends_with(c_lower)
+                {
+                    state.ui.search_state.last_input = std::time::Instant::now();
+                    Self::perform_search_and_jump(state, true);
+                    // タイマーリセットのために再設定
+                    use crate::presentation::constants::{time, timer};
+                    use windows::Win32::UI::WindowsAndMessaging::SetTimer;
+                    unsafe {
+                        let _ = SetTimer(
+                            Some(window),
+                            timer::SEARCH_TIMER_ID,
+                            time::SEARCH_RESET_TIMEOUT.as_millis() as u32,
+                            None,
+                        );
+                    }
+                } else {
+                    // 現在の項目が既に新しいクエリへ該当するなら、その**次**のマッチへ飛ぶ。
+                    //
+                    // 判定は `start_search` で照合器を組んだ**後**に行う（#864）。ここで
+                    // `starts_with` を直に書くと、走査側が migemo で当てる名前をこちらだけが
+                    // 見落とし、同じキーを押しているのに 1 回目だけ現在位置に留まる。
+                    SearchController::start_search(state, window, c);
 
-        // Ctrlなし: 検索中なら文字追加として処理
-        if state.ui.search_state.is_searching {
-            Self::handle_search_input(state, window, c);
-            return Some(LRESULT(0));
-        }
+                    let current_focused_index = {
+                        let active_pane =
+                            &state.ui.pane_manager.panes[state.ui.pane_manager.active_pane_index()];
+                        active_pane
+                            .active_tab()
+                            .list_view
+                            .as_ref()
+                            .and_then(|lv| lv.get_focused_item_index())
+                    };
+                    let start_from_current = current_focused_index
+                        .and_then(|idx| {
+                            let active_pane = &state.ui.pane_manager.panes
+                                [state.ui.pane_manager.active_pane_index()];
+                            active_pane
+                                .active_tab()
+                                .list_view
+                                .as_ref()
+                                .and_then(|lv| lv.item_at(idx as usize))
+                        })
+                        .is_some_and(|item| state.ui.search_state.matches(&item.name));
 
-        None
+                    if start_from_current {
+                        state.ui.search_state.last_match_index = current_focused_index;
+                        Self::perform_search_and_jump(state, true);
+                    } else {
+                        Self::perform_search_and_jump(state, false);
+                    }
+                }
+                Some(LRESULT(0))
+            }
+        }
     }
 
     /// migemo 辞書の読み込みが終わった（#864、`AppMessage::MigemoDictionaryLoaded`）。
@@ -385,7 +421,16 @@ mod migemo_wiring_tests {
             .set_selected_item(1);
 
         // `Ctrl+K`。`k` は「決算(けっさん)」の読みの 1 文字目。
-        KeyboardHandler::handle_search(&mut state, HWND::default(), b'K' as u16, true, false);
+        KeyboardHandler::handle_search(
+            &mut state,
+            HWND::default(),
+            Chord {
+                key: b'K' as u16,
+                ctrl: true,
+                shift: false,
+                alt: false,
+            },
+        );
 
         assert_eq!(
             state.ui.search_state.last_match_index,
@@ -401,9 +446,27 @@ mod migemo_wiring_tests {
 
     /// 通常のキー入力経路で `Ctrl+K` → `essan` と打つ。
     fn type_kessan(state: &mut WindowState) {
-        KeyboardHandler::handle_search(state, HWND::default(), b'K' as u16, true, false);
+        KeyboardHandler::handle_search(
+            state,
+            HWND::default(),
+            Chord {
+                key: b'K' as u16,
+                ctrl: true,
+                shift: false,
+                alt: false,
+            },
+        );
         for &c in b"ESSAN" {
-            KeyboardHandler::handle_search(state, HWND::default(), c as u16, false, false);
+            KeyboardHandler::handle_search(
+                state,
+                HWND::default(),
+                Chord {
+                    key: c as u16,
+                    ctrl: false,
+                    shift: false,
+                    alt: false,
+                },
+            );
         }
     }
 
@@ -703,6 +766,104 @@ mod tests {
         assert!(
             icon_role_submitted(&state, 100),
             "逆方向サーチのジャンプでも投入される（#1116）"
+        );
+    }
+}
+
+#[cfg(test)]
+mod isearch_action_tests {
+    //! `isearch_action`（#1380）: chord × 実効起動修飾 × 検索中かどうか → 振る舞い。
+    //!
+    //! グローバル [`binding::isearch_keys`] はテストから差し替えられない（`OnceLock`）ため、
+    //! [`IncrementalSearchKeys`] を直接組み立てて渡す。
+
+    use super::*;
+    use crate::presentation::keyboard::constants::KEY_K;
+
+    fn chord(key: u16, ctrl: bool, shift: bool, alt: bool) -> Chord {
+        Chord {
+            key,
+            ctrl,
+            shift,
+            alt,
+        }
+    }
+
+    fn modifiers(ctrl: bool, shift: bool, alt: bool) -> binding::Modifiers {
+        binding::Modifiers { ctrl, shift, alt }
+    }
+
+    /// 既定設定（forward=Ctrl / backward=Ctrl+Shift）での振る舞い。
+    #[test]
+    fn isearch_action_follows_keys() {
+        let default_keys = IncrementalSearchKeys::default();
+
+        assert_eq!(
+            isearch_action(chord(KEY_K, true, false, false), default_keys, false),
+            IsearchAction::Forward,
+            "既定の Ctrl+K は正方向起動"
+        );
+        assert_eq!(
+            isearch_action(chord(KEY_K, true, true, false), default_keys, false),
+            IsearchAction::Backward,
+            "既定の Ctrl+Shift+K は逆方向起動"
+        );
+        assert_eq!(
+            isearch_action(chord(KEY_K, true, false, true), default_keys, true),
+            IsearchAction::None,
+            "Ctrl+Alt+K はどちらの起動キーとも一致せず、検索中でも追加しない"
+        );
+        assert_eq!(
+            isearch_action(chord(KEY_K, false, false, false), default_keys, true),
+            IsearchAction::Append,
+            "検索中の修飾なし K は照合語へ追加"
+        );
+        assert_eq!(
+            isearch_action(chord(KEY_K, false, true, false), default_keys, true),
+            IsearchAction::Append,
+            "検索中の Shift+K も追加（Shift だけなら Ctrl/Alt を伴わない）"
+        );
+        assert_eq!(
+            isearch_action(chord(KEY_K, false, false, false), default_keys, false),
+            IsearchAction::None,
+            "非検索中の修飾なし K は対象外"
+        );
+
+        // Alt 設定（forward=Alt, backward=Alt+Shift）。
+        let alt_keys = IncrementalSearchKeys {
+            forward: Some(modifiers(false, false, true)),
+            backward: Some(modifiers(false, true, true)),
+        };
+        assert_eq!(
+            isearch_action(chord(KEY_K, false, false, true), alt_keys, false),
+            IsearchAction::Forward,
+            "Alt 設定では Alt+K が正方向起動"
+        );
+        assert_eq!(
+            isearch_action(chord(KEY_K, true, false, false), alt_keys, false),
+            IsearchAction::None,
+            "Alt 設定では Ctrl+K はもう起動キーでない"
+        );
+        assert_eq!(
+            isearch_action(chord(KEY_K, true, false, false), alt_keys, true),
+            IsearchAction::None,
+            "Alt 設定の検索中でも Ctrl+K は追加しない（Ctrl を伴うため）"
+        );
+
+        // Shift 設定（forward=Shift, backward=割り当てなし）。
+        let shift_keys = IncrementalSearchKeys {
+            forward: Some(modifiers(false, true, false)),
+            backward: None,
+        };
+        assert_eq!(
+            isearch_action(chord(KEY_K, false, true, false), shift_keys, false),
+            IsearchAction::Forward,
+            "Shift 設定では Shift+K が正方向起動"
+        );
+        assert_eq!(
+            isearch_action(chord(KEY_K, false, true, false), shift_keys, true),
+            IsearchAction::Forward,
+            "検索中でも起動キーそのものは常に起動として扱う（Append にならない）"
         );
     }
 }
