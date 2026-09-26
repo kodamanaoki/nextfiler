@@ -188,6 +188,9 @@ impl KeyboardHandler {
                 .ui
                 .search_state
                 .reset_query_keeping_typed(fallback, dict);
+            // 走査をやり直さない唯一の分岐（クエリを戻しただけ）。他の 3 か所と同じく、
+            // 照合器が変わり得た以上ここでもハイライトを追随させる（#1469 M2）。
+            SearchController::sync_highlight(state);
         }
     }
 
@@ -227,6 +230,7 @@ impl KeyboardHandler {
                 query = state.ui.search_state.query().to_string()
             ));
         }
+        SearchController::sync_highlight(state);
     }
 
     pub fn perform_search_and_jump(state: &mut WindowState, find_next: bool) {
@@ -261,6 +265,7 @@ impl KeyboardHandler {
                 query = state.ui.search_state.query().to_string()
             ));
         }
+        SearchController::sync_highlight(state);
     }
 
     pub fn handle_search_input(
@@ -674,6 +679,219 @@ mod migemo_wiring_tests {
         assert!(
             !state.ui.search_state.has_migemo_candidates(),
             "候補集合を持たない"
+        );
+    }
+}
+
+/// 一致範囲ハイライト（#1469 M2）の配線。`SearchController::sync_highlight` の呼び出しが
+/// 4 か所（前方/後方ジャンプ・`end_search`・migemo fallback 分岐）のどれか 1 つでも欠けると
+/// 落ちる。
+#[cfg(test)]
+mod search_highlight_wiring_tests {
+    use super::*;
+    use crate::application::incremental_matcher::IncrementalMatcher;
+    use crate::application::migemo::MigemoDictionary;
+    use crate::domain::FileItem;
+    use crate::domain::file_system::FileType;
+    use crate::presentation::windows::window_state::SearchController;
+    use crate::presentation::windows::window_state::pane_test_support::{
+        create_test_state, enable_role_resolve_jobs,
+    };
+    use crate::tests::mocks::MockListView;
+    use std::path::PathBuf;
+    use std::sync::{Arc, Mutex};
+    use windows::Win32::Foundation::HWND;
+
+    type HighlightHandle = Arc<Mutex<Option<Arc<IncrementalMatcher>>>>;
+
+    fn item(name: &str) -> FileItem {
+        FileItem::new(
+            name.to_string(),
+            PathBuf::from(format!("C:\\{name}")),
+            FileType::File,
+            0,
+            None,
+            0,
+        )
+    }
+
+    /// `pane_idx`/`tab_index` へ観測可能な `MockListView` を差し込み、`set_search_highlight` で
+    /// 配られた値を覗くハンドルを返す。
+    fn attach_highlight_mock(
+        state: &mut WindowState,
+        pane_idx: usize,
+        tab_index: usize,
+    ) -> HighlightHandle {
+        let mock = MockListView::new();
+        mock.set_viewport(0, 10);
+        let handle = mock.search_highlight.clone();
+        state.ui.pane_manager.panes[pane_idx].tabs[tab_index].list_view = Some(Box::new(mock));
+        handle
+    }
+
+    fn seed_active_pane(state: &mut WindowState, items: Vec<FileItem>) -> HighlightHandle {
+        let handle = attach_highlight_mock(state, 0, 0);
+        enable_role_resolve_jobs(state);
+        crate::presentation::windows::window_state::DirectoryListingController::apply_items_to_pane(
+            state, 0, items, None, true,
+        )
+        .expect("apply_items_to_pane should succeed");
+        handle
+    }
+
+    fn current(handle: &HighlightHandle) -> Option<Arc<IncrementalMatcher>> {
+        handle.lock().unwrap().clone()
+    }
+
+    fn state_with_names() -> (WindowState, HighlightHandle) {
+        let mut state = create_test_state();
+        let handle = seed_active_pane(
+            &mut state,
+            vec![item("alpha.txt"), item("bravo.txt"), item("charlie.txt")],
+        );
+        (state, handle)
+    }
+
+    /// 検索していない間はハイライトが配られない（前提の確認）。
+    #[test]
+    fn no_highlight_before_searching() {
+        let (state, handle) = state_with_names();
+        assert!(!state.ui.search_state.is_searching);
+        assert!(current(&handle).is_none());
+    }
+
+    /// 開始・追加入力・次項目・Backspace 相当・辞書読み込み完了(fallback) のいずれの後も
+    /// アクティブビューのハイライトが現在の照合器と一致し、`end_search` で外れること。
+    #[test]
+    fn highlight_follows_every_entry() {
+        let (mut state, handle) = state_with_names();
+        let window = HWND::default();
+
+        // 入口 1: 検索開始（`start_search` 経由）。
+        SearchController::start_search(&mut state, window, 'a');
+        KeyboardHandler::perform_search_and_jump(&mut state, false);
+        assert!(state.ui.search_state.is_searching);
+        assert!(
+            Arc::ptr_eq(
+                &current(&handle).expect("開始後はハイライトが付く"),
+                state.ui.search_state.matcher()
+            ),
+            "開始直後、ハイライトの照合器が現在の照合器と一致しない"
+        );
+
+        // 入口 2: 追加入力（`handle_search_input`）。
+        KeyboardHandler::handle_search_input(&mut state, window, 'l');
+        assert!(
+            Arc::ptr_eq(
+                &current(&handle).expect("追加入力後もハイライトが付く"),
+                state.ui.search_state.matcher()
+            ),
+            "追加入力後、ハイライトの照合器が追随していない"
+        );
+
+        // 入口 3: 次項目サーチ。
+        KeyboardHandler::perform_search_and_jump(&mut state, true);
+        assert!(
+            Arc::ptr_eq(
+                &current(&handle).expect("次項目サーチ後もハイライトが付く"),
+                state.ui.search_state.matcher()
+            ),
+            "次項目サーチ後、ハイライトの照合器が追随していない"
+        );
+
+        // 入口 4: Backspace 相当（`pop_char` + `perform_search_and_jump`）。
+        let dict = state.ui.migemo.dictionary();
+        state.ui.search_state.pop_char(dict);
+        KeyboardHandler::perform_search_and_jump(&mut state, false);
+        assert!(
+            Arc::ptr_eq(
+                &current(&handle).expect("Backspace 相当のあともハイライトが付く"),
+                state.ui.search_state.matcher()
+            ),
+            "Backspace 相当のあと、ハイライトの照合器が追随していない"
+        );
+
+        // `end_search` でハイライトが外れる。
+        SearchController::end_search(&mut state, window);
+        assert!(
+            current(&handle).is_none(),
+            "end_search 後もハイライトが残っている"
+        );
+    }
+
+    /// `on_migemo_dictionary_loaded` の fallback 分岐（走査をやり直さない唯一の経路）でも
+    /// ハイライトが追随すること。
+    #[test]
+    fn highlight_follows_the_migemo_fallback_branch() {
+        let mut state = create_test_state();
+        let handle = seed_active_pane(&mut state, vec![item("alpha.txt"), item("nice.txt")]);
+        let window = HWND::default();
+
+        state.ui.migemo.set_loading_for_test();
+        SearchController::start_search(&mut state, window, 'k');
+        KeyboardHandler::perform_search_and_jump(&mut state, false);
+        for c in ['e', 's', 's', 'a', 'n'] {
+            KeyboardHandler::handle_search_input(&mut state, window, c);
+        }
+        // 読み込み中はどの候補にも当たらず `n` へ潰れているはず（前提）。
+        assert_eq!(state.ui.search_state.query(), "n");
+        assert!(current(&handle).is_some(), "前提: 検索中はハイライトが付く");
+
+        // 「けっさん」を引けない辞書が届く → fallback 分岐（当たらないので `reset_query_keeping_typed`）。
+        state
+            .ui
+            .migemo
+            .set_dictionary_for_test(MigemoDictionary::parse("ほうこく\t報告\n"));
+        KeyboardHandler::on_migemo_dictionary_loaded(&mut state);
+
+        assert!(
+            Arc::ptr_eq(
+                &current(&handle).expect("fallback 後もハイライトが付く"),
+                state.ui.search_state.matcher()
+            ),
+            "migemo fallback 分岐のあと、ハイライトの照合器が追随していない"
+        );
+    }
+
+    /// アクティブペインのアクティブタブだけがハイライトを受け取る。
+    #[test]
+    fn only_active_tab_gets_highlight() {
+        let mut state = create_test_state();
+        // 2 つ目のタブを同じペインへ足す（非アクティブタブ）。
+        let second_tab = state.ui.pane_manager.panes[0].add_tab(
+            crate::domain::virtual_path::VirtualPath::from_physical(PathBuf::from("C:\\")),
+        );
+        let active_handle = attach_highlight_mock(&mut state, 0, 0);
+        let other_tab_handle = attach_highlight_mock(&mut state, 0, second_tab);
+        enable_role_resolve_jobs(&mut state);
+        crate::presentation::windows::window_state::DirectoryListingController::apply_items_to_pane(
+            &mut state,
+            0,
+            vec![item("alpha.txt"), item("bravo.txt")],
+            None,
+            true,
+        )
+        .expect("apply_items_to_pane should succeed");
+
+        // 2 つ目のペインも足す（非アクティブペイン）。
+        crate::presentation::windows::window_state::pane_test_support::push_second_pane(&mut state);
+        let other_pane_handle = attach_highlight_mock(&mut state, 1, 0);
+
+        let window = HWND::default();
+        SearchController::start_search(&mut state, window, 'a');
+        KeyboardHandler::perform_search_and_jump(&mut state, false);
+
+        assert!(
+            current(&active_handle).is_some(),
+            "アクティブペイン・アクティブタブはハイライトを受け取る"
+        );
+        assert!(
+            current(&other_tab_handle).is_none(),
+            "同じペインの非アクティブタブはハイライトを受け取らない"
+        );
+        assert!(
+            current(&other_pane_handle).is_none(),
+            "非アクティブペインはハイライトを受け取らない"
         );
     }
 }

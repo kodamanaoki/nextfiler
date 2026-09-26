@@ -44,6 +44,32 @@ impl SearchController {
         unsafe {
             let _ = KillTimer(Some(window), timer::SEARCH_TIMER_ID);
         }
+        Self::sync_highlight(state);
+    }
+
+    /// 一致範囲ハイライト（#1469 M2）の照合器を全ビューへ配る。
+    ///
+    /// **アクティブペインのアクティブタブだけ**が現在の照合器を受け取り、それ以外（検索して
+    /// いない・非アクティブペイン・非アクティブタブ）は `None` になる。`set_search_highlight`
+    /// が変化時だけ再描画へ落とすので、状態が動いていなくても全ビューへ毎回配ってよい。
+    ///
+    /// 呼び出しは perform_search_and_jump（前方/後方）・end_search・
+    /// on_migemo_dictionary_loaded の fallback 分岐の 4 か所に限る（クエリ変更後の走査は
+    /// 必ずこのどちらかを通る）。
+    pub fn sync_highlight(state: &mut WindowState) {
+        let active_pane = state.ui.pane_manager.active_pane_index();
+        let is_searching = state.ui.search_state.is_searching;
+        let matcher = state.ui.search_state.matcher().clone();
+        for (pane_index, pane) in state.ui.pane_manager.panes.iter().enumerate() {
+            let active_tab = pane.active_tab_index();
+            for (tab_index, tab) in pane.tabs.iter().enumerate() {
+                let Some(lv) = &tab.list_view else {
+                    continue;
+                };
+                let active = is_searching && pane_index == active_pane && tab_index == active_tab;
+                lv.set_search_highlight(active.then(|| matcher.clone()));
+            }
+        }
     }
 
     /// アクティブペインで現在のクエリに該当するアイテムのインデックスを返す

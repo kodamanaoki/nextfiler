@@ -104,6 +104,12 @@ pub struct MockListView {
     /// （#1442 の「上へ」2 段階）がモック越しでは**常に非フィルター側**を通り、実装を壊しても
     /// テストが緑のままになる。
     pub filtered: Arc<Mutex<bool>>,
+    /// `set_search_highlight` で配られた照合器（#1469 M2）。既定 `None`。
+    ///
+    /// `inactive_dim` と同じ理由（`Box<dyn ListViewOperation>` へ入れた後は中を覗けない）で
+    /// 差し込む前にこのハンドルを複製して観測する。
+    pub search_highlight:
+        Arc<Mutex<Option<Arc<crate::application::incremental_matcher::IncrementalMatcher>>>>,
 }
 
 impl MockListView {
@@ -134,6 +140,7 @@ impl MockListView {
             measured_sizes_reorder: Arc::new(Mutex::new(false)),
             inactive_dim: Arc::new(Mutex::new(0)),
             filtered: Arc::new(Mutex::new(false)),
+            search_highlight: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -742,6 +749,12 @@ impl ListViewOperation for MockListView {
     fn apply_theme(&self, _: &Theme, _: HFONT) {}
     fn set_inactive_dim(&self, alpha: u8) {
         *self.inactive_dim.lock().unwrap() = alpha;
+    }
+    fn set_search_highlight(
+        &self,
+        matcher: Option<Arc<crate::application::incremental_matcher::IncrementalMatcher>>,
+    ) {
+        *self.search_highlight.lock().unwrap() = matcher;
     }
 }
 

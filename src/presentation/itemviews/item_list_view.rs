@@ -100,6 +100,7 @@ mod placeholder;
 mod ports;
 mod renderer;
 mod rubber_band;
+mod search_highlight;
 mod selection_ops;
 mod uia;
 mod view_ops;
@@ -771,6 +772,9 @@ struct Palette {
     /// ハイコントラスト配色か（#905）。真のとき、バックプレートの角丸を落とし、未選択行の
     /// hover は塗らずに [`Palette::hover_stroke`] の枠で示す。
     high_contrast: bool,
+    /// インクリメンタルサーチの一致範囲を塗るマーカー色（#1469）。ハイコントラストでは使わず、
+    /// 一致範囲の下に文字色の下線を引く。
+    search_match_fill: COLORREF,
 }
 
 impl Palette {
@@ -798,6 +802,7 @@ impl Palette {
             placeholder_text: tokens.text_secondary,
             hover_stroke: tokens.hover_stroke,
             high_contrast: tokens.high_contrast,
+            search_match_fill: tokens.search_match_fill,
         }
     }
 }
@@ -854,6 +859,11 @@ struct ViewState {
     /// 使っている）。値は [`PaneManager`](crate::presentation::windows::window_state::PaneManager)
     /// が押し込む。
     inactive_dim: u8,
+    /// インクリメンタルサーチ中、このビューが可視行のハイライトに使う照合器（#1469）。
+    /// `None` は検索していない・このタブが対象外（アクティブペインのアクティブタブ以外）。
+    /// [`ItemListView::set_search_highlight`] だけが書き換える。
+    search_highlight:
+        Option<std::sync::Arc<crate::application::incremental_matcher::IncrementalMatcher>>,
     /// 描画フォント（本ビューが所有・破棄する）。
     font: HFONT,
     /// [`font`](Self::font) 1 世代ぶんのラベルのレイアウト値——1 行の高さ（実 px・#1624）と
@@ -1659,6 +1669,7 @@ impl ItemListView {
             palette: Palette::from_tokens(theme.colors()),
             alternating_fill: theme.alternating_row_fill(),
             inactive_dim: 0,
+            search_highlight: None,
             font,
             label,
             image_list: icon_helper::get_system_image_list(true),
@@ -2012,6 +2023,41 @@ impl ItemListView {
         }
         state.inactive_dim = alpha;
         self.invalidate();
+    }
+
+    /// インクリメンタルサーチの一致範囲ハイライトに使う照合器を設定する（#1469）。`None` は
+    /// ハイライトしない。前と同じ照合器（`Arc::ptr_eq`、`None` 同士も含む）なら no-op——配る側
+    /// （[`SearchController::sync_highlight`]）は状態が動かなくても全ビューへ毎回呼ぶため、
+    /// ここで弾かないと検索中の全再描画のたびに全ビューが無効化される。
+    ///
+    /// [`SearchController::sync_highlight`]: crate::presentation::windows::window_state::SearchController::sync_highlight
+    pub fn set_search_highlight(
+        &self,
+        matcher: Option<
+            std::sync::Arc<crate::application::incremental_matcher::IncrementalMatcher>,
+        >,
+    ) {
+        let Some(state) = (unsafe { state_mut(self.handle) }) else {
+            return;
+        };
+        let unchanged = match (&state.search_highlight, &matcher) {
+            (None, None) => true,
+            (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
+            _ => false,
+        };
+        if unchanged {
+            return;
+        }
+        state.search_highlight = matcher;
+        self.invalidate();
+    }
+
+    /// 現在設定されているハイライト照合器（テスト用）。
+    #[cfg(test)]
+    pub(crate) fn search_highlight(
+        &self,
+    ) -> Option<std::sync::Arc<crate::application::incremental_matcher::IncrementalMatcher>> {
+        unsafe { state_mut(self.handle) }.and_then(|s| s.search_highlight.clone())
     }
 
     /// 現在の表示モード（#535）。ビュー未初期化なら `None`。

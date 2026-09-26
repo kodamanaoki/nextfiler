@@ -306,6 +306,11 @@ const LIST_HOVER_FILL_DARK: u32 = 0x4D4D4D;
 const FOCUS_STROKE_LIGHT: u32 = 0x000000;
 const FOCUS_STROKE_DARK: u32 = 0xC3C3C3;
 
+/// インクリメンタルサーチの一致範囲を塗る不透明マーカー色（#1469）。文字色は変えず、この上に
+/// 通常どおり文字を描く。ライトは淡黄、ダークは白文字でも読める暗い琥珀。
+const SEARCH_MATCH_FILL_LIGHT: u32 = 0xFFE27A;
+const SEARCH_MATCH_FILL_DARK: u32 = 0x6E5600;
+
 // ============================================================
 // ColorTokens
 // ============================================================
@@ -413,6 +418,9 @@ pub struct ColorTokens {
     pub tree_selection_hover_fill_inactive: COLORREF,
     /// 取得済みのシステムアクセント 7 色。派生色が必要な後続コンポーネント向け。
     pub accent: AccentColors,
+    /// インクリメンタルサーチの一致範囲を塗るマーカー色（#1469）。文字色は変えず、この上に
+    /// 通常どおり文字を描く。ハイコントラストでは使わず、代わりに一致範囲の下線で示す。
+    pub search_match_fill: COLORREF,
 }
 
 impl Default for ColorTokens {
@@ -612,6 +620,11 @@ impl ColorTokens {
                 tree_selection_inactive_rgb,
             ),
             accent,
+            search_match_fill: to_colorref(if is_dark {
+                SEARCH_MATCH_FILL_DARK
+            } else {
+                SEARCH_MATCH_FILL_LIGHT
+            }),
         }
     }
 
@@ -674,6 +687,9 @@ impl ColorTokens {
             tree_selection_hover_fill_inactive: sys.highlight,
             // アクセントはハイコントラストでは参照しない。既定値を置いて型を満たす。
             accent: AccentColors::DEFAULT,
+            // ハイコントラストでは塗らず、一致範囲の下に現在の文字色で下線を引く（#905 と同じ
+            // 「色でなく形」の区別）。この値は使われないが、システム色から採って型を満たす。
+            search_match_fill: sys.highlight,
         }
     }
 }
