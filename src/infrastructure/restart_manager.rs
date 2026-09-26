@@ -224,25 +224,51 @@ pub fn holders_for_failures(failures: &[(PathBuf, u32)]) -> Vec<(PathBuf, Vec<Lo
 /// シェルの `IFileOperation` 経路とでコードの現れ方が違うため（`win32_error_codes.rs`
 /// と同じ事情）。加えて `IFileOperation` 由来の `COPYENGINE_E_*`（共有違反・アクセス拒否の
 /// 転送元・転送先）も同じ意味で扱う。
+///
+/// これは[`is_sharing_code`]（狭義の共有違反）に**アクセス拒否系も加えた**広義の判定——
+/// [`holders_for_failures`] は削除失敗の一覧を対象にした一覧表示で、アクセス拒否も含めて
+/// Restart Manager へ照会すること自体には害が無い（保持者がゼロなら単に一覧へ載らない）。
+/// 一方、原因を断定する文言（[`crate::domain::error::AppError::FileInUse`]）と組む側は
+/// [`is_sharing_code`] を使うこと——アクセス拒否は実行中の exe を削除しようとした等、
+/// 保持者が原因のことが多いが ACL 由来のこともあり、呼び出し側が原因を断定しない文言と
+/// 組む必要がある。
 pub fn is_in_use_code(code: u32) -> bool {
+    is_sharing_code(code) || is_access_denied_code(code)
+}
+
+/// アクセス拒否系のコードか（`is_in_use_code` の内訳）。
+fn is_access_denied_code(code: u32) -> bool {
+    use crate::infrastructure::local_filesystem::win32_error_codes::{
+        COPYENGINE_E_ACCESS_DENIED_DEST, COPYENGINE_E_ACCESS_DENIED_SRC,
+    };
+    const HRESULT_ACCESS_DENIED: u32 = 0x8007_0005;
+
+    code == ERROR_ACCESS_DENIED.0
+        || code == HRESULT_ACCESS_DENIED
+        || code == COPYENGINE_E_ACCESS_DENIED_SRC
+        || code == COPYENGINE_E_ACCESS_DENIED_DEST
+}
+
+/// 削除・改名・書き込み失敗のコードが**共有違反**（他プロセスが排他的に開いている）を意味するか。
+///
+/// `is_in_use_code` と違い、アクセス拒否系は含めない——アクセス拒否は ACL 起因のこともあり、
+/// 「保持者を見つけた＝それが原因」と断定できない。[`AppError::FileInUse`] のように**原因を
+/// 名指しで断定する**文言と組む側はこちらを使うこと（#1348 self-review M2）。
+///
+/// [`AppError::FileInUse`]: crate::domain::error::AppError::FileInUse
+pub fn is_sharing_code(code: u32) -> bool {
+    use crate::infrastructure::local_filesystem::win32_error_codes::{
+        COPYENGINE_E_SHARING_VIOLATION_DEST, COPYENGINE_E_SHARING_VIOLATION_SRC,
+    };
     const HRESULT_SHARING_VIOLATION: u32 = 0x8007_0020;
     const HRESULT_LOCK_VIOLATION: u32 = 0x8007_0021;
-    const HRESULT_ACCESS_DENIED: u32 = 0x8007_0005;
-    const COPYENGINE_E_SHARING_VIOLATION_SRC: u32 = 0x8027_0027;
-    const COPYENGINE_E_SHARING_VIOLATION_DEST: u32 = 0x8027_0028;
-    const COPYENGINE_E_ACCESS_DENIED_SRC: u32 = 0x8027_0021;
-    const COPYENGINE_E_ACCESS_DENIED_DEST: u32 = 0x8027_0022;
 
     code == ERROR_SHARING_VIOLATION.0
         || code == ERROR_LOCK_VIOLATION.0
-        || code == ERROR_ACCESS_DENIED.0
         || code == HRESULT_SHARING_VIOLATION
         || code == HRESULT_LOCK_VIOLATION
-        || code == HRESULT_ACCESS_DENIED
         || code == COPYENGINE_E_SHARING_VIOLATION_SRC
         || code == COPYENGINE_E_SHARING_VIOLATION_DEST
-        || code == COPYENGINE_E_ACCESS_DENIED_SRC
-        || code == COPYENGINE_E_ACCESS_DENIED_DEST
 }
 
 #[cfg(test)]
@@ -343,6 +369,36 @@ mod tests {
             assert!(
                 !is_in_use_code(code),
                 "0x{code:08X} は使用中コードでないはず"
+            );
+        }
+    }
+
+    /// `is_sharing_code` は共有違反系だけを true にし、**アクセス拒否系は偽になる**
+    /// （#1348 self-review M2）——`is_in_use_code` は両方を true にするのと対照。
+    #[test]
+    fn is_sharing_code_table() {
+        for code in [
+            0x0000_0020_u32, // ERROR_SHARING_VIOLATION
+            0x0000_0021,     // ERROR_LOCK_VIOLATION
+            0x8007_0020,
+            0x8007_0021,
+            0x8027_0027, // COPYENGINE_E_SHARING_VIOLATION_SRC
+            0x8027_0028, // COPYENGINE_E_SHARING_VIOLATION_DEST
+        ] {
+            assert!(is_sharing_code(code), "0x{code:08X} は共有違反コードのはず");
+        }
+
+        for code in [
+            0x0000_0005_u32, // ERROR_ACCESS_DENIED
+            0x8007_0005,
+            0x8027_0021, // COPYENGINE_E_ACCESS_DENIED_SRC
+            0x8027_0022, // COPYENGINE_E_ACCESS_DENIED_DEST
+            0x8007_0003, // ERROR_PATH_NOT_FOUND（HRESULT）
+            0x8000_4005, // E_FAIL
+        ] {
+            assert!(
+                !is_sharing_code(code),
+                "0x{code:08X} は共有違反コードでないはず（アクセス拒否は原因を断定しない）"
             );
         }
     }

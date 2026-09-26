@@ -1253,9 +1253,8 @@ impl FailureDetail {
 
 /// 削除・上書き失敗の原因になり得る、ファイルを掴んでいるプロセス 1 件（#1348）。
 ///
-/// [`crate::infrastructure::restart_manager`] が Restart Manager から引く。名前が取れない
-/// ケース（サービス等）もあるため `name` は空になり得る——表示側は [`format_lock_holders`]
-/// で `"PID n"` に落とす。
+/// infrastructure の Restart Manager 照会が引く。名前が取れないケース（サービス等）もある
+/// ため `name` は空になり得る——表示側は [`format_lock_holders`] で `"PID n"` に落とす。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LockHolder {
     pub pid: u32,

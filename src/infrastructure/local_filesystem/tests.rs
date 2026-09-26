@@ -2574,6 +2574,106 @@ fn delete_items_partial_returns_what_it_trashed_when_one_item_is_locked() {
     assert!(outcome.deleted_any, "実体は変わっている");
 }
 
+/// ごみ箱送りでフォルダー配下にロックされた項目があると、**フォルダーごと丸ごと**失敗し、
+/// 配下の消せる項目も含めて何も変わらないこと（#1348 self-review H1 の裏取りで判明した実挙動）。
+///
+/// H1 のレビュー指摘は「配下だけが消えてフォルダー自身が残るケースで `deleted_any` が
+/// 偽になる」だったが、**ごみ箱送り（`FOF_ALLOWUNDO`）でこれを実機で確かめると、シェルは
+/// フォルダーを 1 つの単位として扱い、配下にロックされた項目が 1 つでもあると `a.txt` の
+/// ような消せるはずの項目にも一切手を付けない**（実測。`captured` が空のまま）。恒久削除
+/// （[`permanently_deleting_a_folder_with_a_locked_child_reports_the_partial_change`]）は
+/// 逆に配下を 1 件ずつ処理するため部分実績が残る——同じ「フォルダー配下がロック」という
+/// 状況でも、モードでシェルの挙動そのものが違う。
+///
+/// ここでは「何も変わっていないときに `deleted_any` を誤って立てないこと」（H1 の修正が
+/// 副作用で退行させていないこと）を確かめる。
+#[test]
+fn deleting_a_folder_with_a_locked_child_via_trash_changes_nothing() {
+    use crate::domain::error::AppError;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let _com = ComScope::new();
+    let temp_dir = recycle_bin::temp_dir();
+    let temp_path = temp_dir.path();
+
+    let box_dir = temp_path.join("box");
+    std::fs::create_dir(&box_dir).expect("Failed to create box dir");
+    let a = box_dir.join("a.txt");
+    File::create(&a).expect("Failed to create a.txt");
+    let locked = box_dir.join("locked.txt");
+    File::create(&locked).expect("Failed to create locked.txt");
+    let _hold = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&locked)
+        .expect("Failed to lock file");
+
+    let fs = LocalFileSystem::new();
+    let (_trash, outcome, result) = Recycled::send_partial(&fs, std::slice::from_ref(&box_dir));
+
+    let Err(AppError::ItemsNotDeleted(names)) = &result else {
+        panic!("フォルダーごと消せなかったことを名指しで失敗するはず: {result:?}");
+    };
+    assert!(names.contains("box"), "names={names}");
+    assert!(a.exists(), "配下も含めて何も消えていない（実測の挙動）");
+    assert!(locked.exists(), "ロックされた配下は残る");
+    assert!(box_dir.exists(), "フォルダー自身も残る");
+    assert!(
+        !outcome.deleted_any,
+        "何も変わっていないので deleted_any は立たないこと"
+    );
+    assert!(outcome.trashed.is_empty(), "捕捉できた項目は無い");
+}
+
+/// 恒久削除版（#1348 self-review H1）。ごみ箱を経由しない分、消えた配下は復元できないが
+/// `deleted_any` は立つべきという点は変わらない。
+#[test]
+fn permanently_deleting_a_folder_with_a_locked_child_reports_the_partial_change() {
+    use crate::domain::error::AppError;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let _com = ComScope::new();
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let temp_path = temp_dir.path();
+
+    let box_dir = temp_path.join("box");
+    std::fs::create_dir(&box_dir).expect("Failed to create box dir");
+    let a = box_dir.join("a.txt");
+    std::fs::write(&a, "hi").expect("Failed to create a.txt");
+    let locked = box_dir.join("locked.txt");
+    std::fs::write(&locked, "bye").expect("Failed to create locked.txt");
+    let _hold = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&locked)
+        .expect("Failed to lock file");
+
+    let fs = LocalFileSystem::new();
+    let (outcome, result) =
+        fs.delete_items_permanently_partial(std::slice::from_ref(&box_dir), None, None, None, None);
+
+    let Err(AppError::ItemsNotDeletedInUse { names, apps }) = &result else {
+        panic!(
+            "ロック中の子を持つフォルダーの恒久削除は使用中として名指しで失敗するはず: {result:?}"
+        );
+    };
+    assert!(names.contains("box"), "names={names}");
+    assert!(
+        apps.contains(&format!("PID {}", std::process::id())),
+        "apps={apps}"
+    );
+    assert!(!a.exists(), "ロックされていない配下は消える");
+    assert!(locked.exists(), "ロックされた配下は残る");
+    assert!(
+        box_dir.exists(),
+        "前提: 空にならなかったフォルダー自身は残る"
+    );
+    assert!(
+        outcome.deleted_any,
+        "配下だけでも消えたなら実体は変わっているはず"
+    );
+}
+
 /// 1 件だけをごみ箱送りで削除し、それがロック中なら `ItemsNotDeletedInUse` で失敗し、
 /// ファイルは残る（#1348）。
 #[test]

@@ -1166,15 +1166,19 @@ fn tail_names(src: &Path, depth: usize) -> Vec<String> {
 /// 機械的に再構成できるので、ここで組む。
 ///
 /// [`TopLevels::owner_of`] と同じ同一性判定（表記違いを [`match_key`] で吸収）で owner を
-/// 引き当て、その**実名**（`file_name()`。宛先で名乗る別名ではない——これは照会先を組む
-/// ためのヒューリスティックで、[`attribute_to_top_level`] の一覧表示とは別の関心事）を
-/// `dest_dir` の下へ足し、owner から `src` までの中間セグメントをそのまま積む。
+/// 引き当て、宛先直下での名前（owner が指定名（`copy_name`。[`intended_dest`] と同じ規則）を
+/// 持っていればそれ、無ければ**実名** `file_name()`）を `dest_dir` の下へ足し、owner から
+/// `src` までの中間セグメントをそのまま積む。
 ///
 /// `src` がどの投入時トップレベル項目にも属さなければ [`None`]（本来起こらないが、起きたときに
 /// 他人の配下を推測で指すよりは何も照会しない側を選ぶ）。
 fn expected_dest(top_levels: &TopLevels, dest_dir: &Path, src: &Path) -> Option<PathBuf> {
     let (top, depth) = top_levels.owner_of(src)?;
-    let mut dest = dest_dir.join(top.0.file_name()?);
+    let top_name = match &top.1 {
+        Some(name) => std::ffi::OsStr::new(name.as_str()),
+        None => top.0.file_name()?,
+    };
+    let mut dest = dest_dir.join(top_name);
     for seg in tail_names(src, depth).into_iter().skip(1) {
         dest = dest.join(seg);
     }
@@ -1340,10 +1344,10 @@ fn unfinished_from_verdicts(
     top_levels: &TopLevels,
     dest_dir: &Path,
 ) -> Vec<UnfinishedItem> {
-    const COPYENGINE_E_SHARING_VIOLATION_SRC: u32 = 0x8027_0027;
-    const COPYENGINE_E_SHARING_VIOLATION_DEST: u32 = 0x8027_0028;
-    const COPYENGINE_E_ACCESS_DENIED_SRC: u32 = 0x8027_0021;
-    const COPYENGINE_E_ACCESS_DENIED_DEST: u32 = 0x8027_0022;
+    use crate::infrastructure::local_filesystem::win32_error_codes::{
+        COPYENGINE_E_ACCESS_DENIED_DEST, COPYENGINE_E_ACCESS_DENIED_SRC,
+        COPYENGINE_E_SHARING_VIOLATION_DEST, COPYENGINE_E_SHARING_VIOLATION_SRC,
+    };
 
     let mut queries_left = MAX_LOCK_QUERIES;
     folded
@@ -2175,6 +2179,37 @@ mod tests {
         let tops = unnamed(&["C:\\src\\box"]);
         let dest = expected_dest(&tops, Path::new("C:\\dest"), Path::new("C:\\other\\a.txt"));
         assert_eq!(dest, None);
+    }
+
+    /// 指定名（`copy_name`。#1479）で運んだトップレベル項目は、宛先直下でその指定名を名乗る
+    /// ——出所の実名のままでは、宛先で名前が変わる転送（別名コピー等）で組んだ想定宛先が
+    /// 実際にシェルが使う名前と食い違う（#1348 self-review M1）。
+    #[test]
+    fn expected_dest_uses_the_copy_name_when_given() {
+        let tops = TopLevels::new(vec![(
+            PathBuf::from("C:\\src\\a.txt"),
+            Some("a_1.txt".to_string()),
+        )]);
+        let dest = expected_dest(&tops, Path::new("C:\\dest"), Path::new("C:\\src\\a.txt"));
+        assert_eq!(dest, Some(PathBuf::from("C:\\dest\\a_1.txt")));
+    }
+
+    /// 指定名を持つトップレベル項目の配下も、指定名を挟んだ場所になる。
+    #[test]
+    fn expected_dest_of_a_descendant_uses_the_copy_name_of_its_top_level() {
+        let tops = TopLevels::new(vec![(
+            PathBuf::from("C:\\src\\box"),
+            Some("box_renamed".to_string()),
+        )]);
+        let dest = expected_dest(
+            &tops,
+            Path::new("C:\\dest"),
+            Path::new("C:\\src\\box\\inner\\b.txt"),
+        );
+        assert_eq!(
+            dest,
+            Some(PathBuf::from("C:\\dest\\box_renamed\\inner\\b.txt"))
+        );
     }
 
     /// 配下の葉は、**トップレベルの親から見た置き場所**を持つ（自分の名前は含まない）。

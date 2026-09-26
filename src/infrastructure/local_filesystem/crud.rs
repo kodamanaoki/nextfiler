@@ -247,16 +247,23 @@ pub fn rename(target: &Path, new_name: &str, owner: Option<isize>) -> Result<(),
     Ok(())
 }
 
-/// `code`（Win32/HRESULT のエラーコード）が「使用中」を意味し、かつ Restart Manager が
-/// `path` の保持者を実際に名指しできたら [`AppError::FileInUse`] を返す（#1348）。
+/// `code`（Win32/HRESULT のエラーコード）が**共有違反**（他プロセスが排他的に開いている）を
+/// 意味し、かつ Restart Manager が `path` の保持者を実際に名指しできたら
+/// [`AppError::FileInUse`] を返す（#1348）。
 ///
 /// 自前 Win32 経路（`open_write` / `rename_without_shell` / `delete_without_shell`）の共通
 /// ヘルパーとしてここに置く——3 箇所が個別に判定を書くと、コードの取り出し方や保持者の
 /// 畳み方が揃わなくなる。名指しできない場合（コードが対応外・照会失敗・保持者ゼロ）は
 /// [`None`] を返し、呼び出し側は従来どおり [`AppError::Io`] を使う。
+///
+/// `restart_manager::is_in_use_code`（アクセス拒否も含む広義の判定）ではなく
+/// [`restart_manager::is_sharing_code`] を使うのは、`FileInUse` が「このアプリが原因」と
+/// 断定する文言だから——アクセス拒否は ACL 起因のこともあり、保持者が見つかっても原因と
+/// 決めつけられない。アクセス拒否は従来どおり呼び出し側の `AppError::Io` に残す
+/// （#1348 self-review M2）。
 pub(crate) fn in_use_error(code: Option<u32>, path: &Path) -> Option<AppError> {
     let code = code?;
-    if !restart_manager::is_in_use_code(code) {
+    if !restart_manager::is_sharing_code(code) {
         return None;
     }
     let holders = restart_manager::locking_processes(path);
@@ -751,11 +758,14 @@ fn run_delete_into(
         still_present(unresolved)
     };
     if !survived.is_empty() {
-        // 取りこぼしがあっても**残り全部は消えている**。`Advise` が通らず 1 件も捕捉できて
-        // いない場合に備え、要求と残存の差で印を立てる（捕捉に依らない証拠）。どれが消えたかは
-        // ここからは言えない——`survived` は「積めなかったうえに残ったもの」であって、
-        // 積んだうえで実行時に失敗したものを含まないので、差を実績として名指しできない。
-        if survived.len() < paths.len() {
+        // 取りこぼしがあっても**残り全部は消えている**とは限らない。要求と残存の差で印を
+        // 立てる（`Advise` が通らず 1 件も捕捉できていない場合に備えた、捕捉に依らない証拠）
+        // ほか、`captured` に 1 件でも積めていれば実績があるとみなす——`survived` には
+        // 「積めたうえで実行時に失敗したトップレベルパス」も含まれるため（#1348）、フォルダー
+        // 配下だけが消えてフォルダー自身がロックで残るケースでは `survived.len()` が
+        // `paths.len()` と一致し、差だけでは配下の実績を見落とす。どれが消えたかは
+        // `captured` からは言えない——ここでは「何か実績があった」の印だけを立てる。
+        if survived.len() < paths.len() || !captured.borrow().is_empty() {
             report.destroyed_without_identity = true;
         }
 

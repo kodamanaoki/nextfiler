@@ -237,16 +237,19 @@ pub enum AppError {
     #[error("Some items were not deleted because they are in use: {names}")]
     ItemsNotDeletedInUse { names: String, apps: String },
 
-    /// 自前 Win32 経路（`crud::open_write` / `rename_without_shell` / `delete_without_shell`）で、
-    /// 単一の項目の作成・改名・削除が「使用中」コードで失敗し、Restart Manager が保持者を
-    /// 名指しできた場合（#1348）。`name` は対象の名前、`apps` は保持者一覧
-    /// （[`crate::domain::file_system::format_lock_holders`] で畳んだもの）。
+    /// 自前 Win32 経路（`LocalFileSystem::open_write` / `rename_without_shell` /
+    /// `delete_without_shell`）で、単一の項目の作成・改名・削除が**共有違反**コードで失敗し、
+    /// Restart Manager が保持者を名指しできた場合（#1348）。`name` は対象の名前、`apps` は
+    /// 保持者一覧（[`crate::domain::file_system::format_lock_holders`] で畳んだもの）。
     ///
-    /// [`AppError::ItemsNotDeletedInUse`] と分けるのは、こちらが**複数項目・シェル経由**の
-    /// 削除に対する型（`names` は複数名の要約）なのに対し、こちらは**単一項目・シェルを
-    /// 通らない**経路（異常名の削除・改名、`std::fs::File::create` での上書き）に対する型
-    /// だから。名指しできなければ（照会失敗・対応コードでない・保持者ゼロ）この型は使わず、
-    /// 従来どおり [`AppError::Io`] へ落ちる。
+    /// [`AppError::ItemsNotDeletedInUse`] は**複数項目・シェル経由**の削除に対する型
+    /// （`names` は複数名の要約、判定は共有違反とアクセス拒否の両方を含む広義の使用中）
+    /// なのに対し、[`AppError::FileInUse`] は**単一項目・シェルを通らない**経路（異常名の
+    /// 削除・改名、`std::fs::File::create` での上書き）に対する型で、判定は共有違反だけに
+    /// 絞る（`restart_manager::is_sharing_code`）——アクセス拒否は ACL 起因のこともあり、
+    /// 保持者が見つかっても「このアプリが原因」と断定できないため（#1348 self-review M2）。
+    /// 名指しできなければ（共有違反でない・照会失敗・保持者ゼロ）この型は使わず、従来どおり
+    /// [`AppError::Io`] へ落ちる。
     ///
     /// # severity は [`AppError::Io`] と同じ（`Blocking`。明示の分岐ではなく既定へ委譲）
     ///
