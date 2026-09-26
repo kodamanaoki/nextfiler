@@ -315,7 +315,7 @@ pub fn is_reserved_with(chord: Chord, keys: super::IncrementalSearchKeys) -> boo
     if k == VK_RETURN.0 || k == VK_ESCAPE.0 || k == VK_TAB.0 || k == VK_BACK.0 {
         return true;
     }
-    if is_alpha && keys.direction(chord).is_some() {
+    if keys.direction(chord).is_some() {
         return true;
     }
     // B. GlobalKeyHandler がテーブルを経由せず固定コマンドを送るキー。`F11`（プレビュー切替）は
