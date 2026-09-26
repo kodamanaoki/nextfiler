@@ -30,6 +30,10 @@
 //! `Tab`・`1`〜`3`・`Ctrl+タブ操作` は [`GlobalKeyHandler`] が横取りする（本テーブルの
 //! `Ctrl+タブ操作` 束縛は `dispatch` 到達後の実行先の定義）。
 //!
+//! インクリメンタルサーチの起動修飾は既定で `Ctrl`（正方向）/`Ctrl+Shift`（逆方向）だが、
+//! `config.toml` の `[incremental_search]`（#1380）で `Alt`/`Shift` 等へ変更できる
+//! （[`IncrementalSearchKeys`]）。予約範囲（[`parse::is_reserved_with`]）はこの実効値に追随する。
+//!
 //! [`GlobalKeyHandler`]: super::handlers::global::GlobalKeyHandler
 //!
 //! ## 物理配列の注意（#41 UI 向け設計メモ）
@@ -117,6 +121,23 @@ impl Chord {
             alt: true,
         }
     }
+
+    /// この chord の修飾が `m` と**完全一致**するか（ctrl/alt/shift 3 つとも一致）。
+    fn modifiers_match(&self, m: Modifiers) -> bool {
+        self.ctrl == m.ctrl && self.shift == m.shift && self.alt == m.alt
+    }
+}
+
+/// `Ctrl`/`Shift`/`Alt` の押下有無（キーを含まない修飾だけの組。#1380）。
+///
+/// インクリメンタルサーチの起動修飾（[`IncrementalSearchKeys`]）が持つ値。[`Chord`] との違いは
+/// キーを持たないこと——インクリメンタルサーチは修飾 + A〜Z の**どの英字でも**起動するため、
+/// 特定のキーと結びつけない形で表す。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Modifiers {
+    pub ctrl: bool,
+    pub shift: bool,
+    pub alt: bool,
 }
 
 /// 1 束縛: chord × フォーカス文脈 → Command ID（`menu::IDM_*`）。
@@ -477,6 +498,119 @@ pub fn init_from_config(config: &AppConfig) {
     } = merge::build_effective(config);
     let _ = RESOLVED.set(table);
     let _ = USER_ALIASES.set(user_aliases);
+    let _ = ISEARCH.set(IncrementalSearchKeys::from_config(config));
+}
+
+/// インクリメンタルサーチの起動方向（#1380）。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SearchDirection {
+    /// 次候補（正方向）。
+    Forward,
+    /// 前候補（逆方向）。
+    Backward,
+}
+
+/// インクリメンタルサーチの起動修飾キー（#1380）。`[incremental_search]` セクションから
+/// 解決した実効値。既定は正方向 `Ctrl` / 逆方向 `Ctrl+Shift`（従来どおりの挙動）。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct IncrementalSearchKeys {
+    /// 正方向（次候補）。`None` は割り当てなし。
+    pub forward: Option<Modifiers>,
+    /// 逆方向（前候補）。`None` は割り当てなし。
+    pub backward: Option<Modifiers>,
+}
+
+impl Default for IncrementalSearchKeys {
+    fn default() -> Self {
+        Self {
+            forward: Some(Modifiers {
+                ctrl: true,
+                shift: false,
+                alt: false,
+            }),
+            backward: Some(Modifiers {
+                ctrl: true,
+                shift: true,
+                alt: false,
+            }),
+        }
+    }
+}
+
+impl IncrementalSearchKeys {
+    /// `config.toml` の `[incremental_search]` から実効値を作る。
+    ///
+    /// 未設定（セクションごと無い、または `forward`/`backward` が `None`）は既定へ落ちる。
+    /// 解釈不能な文字列は既定の当該方向へ戻して `log::warn!`。正方向と逆方向が同じ組み合わせに
+    /// なった場合は逆方向を `None` にして `log::warn!`（両方を同じキーへ割り当てると押下時に
+    /// 区別できないため）。
+    pub fn from_config(config: &AppConfig) -> Self {
+        let defaults = Self::default();
+        let Some(isearch) = config.incremental_search.as_ref() else {
+            return defaults;
+        };
+
+        let forward = match isearch.forward.as_deref().map(parse::parse_modifiers) {
+            None => defaults.forward,
+            Some(Ok(m)) => m,
+            Some(Err(msg)) => {
+                log::warn!("incremental_search.forward: {msg} 既定（Ctrl）へ戻します。");
+                defaults.forward
+            }
+        };
+        let backward = match isearch.backward.as_deref().map(parse::parse_modifiers) {
+            None => defaults.backward,
+            Some(Ok(m)) => m,
+            Some(Err(msg)) => {
+                log::warn!("incremental_search.backward: {msg} 既定（Ctrl+Shift）へ戻します。");
+                defaults.backward
+            }
+        };
+
+        if let (Some(f), Some(bwd)) = (forward, backward)
+            && f == bwd
+        {
+            log::warn!(
+                "incremental_search: forward と backward が同じ組み合わせ（{f:?}）です。backward を無効化します。"
+            );
+            return Self {
+                forward: Some(f),
+                backward: None,
+            };
+        }
+
+        Self { forward, backward }
+    }
+
+    /// `chord` がどちらの方向の起動キーか。key が A〜Z（0x41..=0x5A）で、かつ修飾が
+    /// 割り当てられた側と完全一致するときだけ `Some` を返す純関数。
+    pub fn direction(&self, chord: Chord) -> Option<SearchDirection> {
+        if !(0x41..=0x5A).contains(&chord.key) {
+            return None;
+        }
+        if self.forward.is_some_and(|m| chord.modifiers_match(m)) {
+            return Some(SearchDirection::Forward);
+        }
+        if self.backward.is_some_and(|m| chord.modifiers_match(m)) {
+            return Some(SearchDirection::Backward);
+        }
+        None
+    }
+}
+
+/// インクリメンタルサーチの起動修飾キーの実効値（#1380）。[`init_from_config`] が起動時に
+/// 1 度だけ設定する。未初期化時（テスト・起動前）は既定 [`IncrementalSearchKeys::default`]。
+static ISEARCH: OnceLock<IncrementalSearchKeys> = OnceLock::new();
+
+/// [`ISEARCH`] を引く。未初期化時は既定を返す。
+pub fn isearch_keys() -> IncrementalSearchKeys {
+    ISEARCH.get().copied().unwrap_or_default()
+}
+
+/// `chord` がインクリメンタルサーチの起動キーならその方向を返す（グローバル版の
+/// [`IncrementalSearchKeys::direction`]）。
+pub fn isearch_direction(chord: Chord) -> Option<SearchDirection> {
+    isearch_keys().direction(chord)
 }
 
 /// 名指し帯（[`menu::USER_ALIAS_CMD_FIRST`]）の id から、`[keybindings]` に書かれていた
@@ -1722,6 +1856,94 @@ mod tests {
         }
     }
 
+    /// #1380: `IncrementalSearchKeys::from_config` の既定・不正値フォールバック・衝突解決、
+    /// および `direction` の判定条件（英字のみ・修飾完全一致）。
+    #[test]
+    fn isearch_keys_from_config_defaults_and_conflict() {
+        fn isearch_cfg(forward: Option<&str>, backward: Option<&str>) -> AppConfig {
+            AppConfig {
+                incremental_search: Some(crate::domain::config::IncrementalSearchConfig {
+                    forward: forward.map(str::to_string),
+                    backward: backward.map(str::to_string),
+                }),
+                ..Default::default()
+            }
+        }
+
+        let ctrl = Modifiers {
+            ctrl: true,
+            shift: false,
+            alt: false,
+        };
+        let ctrl_shift = Modifiers {
+            ctrl: true,
+            shift: true,
+            alt: false,
+        };
+
+        // 未設定（セクションごと無い）→ 既定。
+        let defaults = IncrementalSearchKeys::from_config(&AppConfig::default());
+        assert_eq!(defaults.forward, Some(ctrl));
+        assert_eq!(defaults.backward, Some(ctrl_shift));
+
+        // forward/backward が None（セクションはあるが値なし）→ それぞれ既定。
+        let both_unset = IncrementalSearchKeys::from_config(&isearch_cfg(None, None));
+        assert_eq!(both_unset, defaults);
+
+        // 解釈不能な値 → 既定へ戻る。
+        let invalid = IncrementalSearchKeys::from_config(&isearch_cfg(Some("Win"), Some("Nope")));
+        assert_eq!(invalid, defaults);
+
+        // "none" は明示的な割り当てなし。
+        let none_forward = IncrementalSearchKeys::from_config(&isearch_cfg(Some("none"), None));
+        assert_eq!(none_forward.forward, None);
+        assert_eq!(none_forward.backward, Some(ctrl_shift));
+
+        // forward == backward → backward を無効化。
+        let conflict = IncrementalSearchKeys::from_config(&isearch_cfg(Some("Alt"), Some("Alt")));
+        assert_eq!(
+            conflict.forward,
+            Some(Modifiers {
+                ctrl: false,
+                shift: false,
+                alt: true
+            })
+        );
+        assert_eq!(conflict.backward, None);
+
+        // どちらも "none" → 両方とも割り当てなし。
+        let both_none = IncrementalSearchKeys::from_config(&isearch_cfg(Some("none"), Some("")));
+        assert_eq!(both_none.forward, None);
+        assert_eq!(both_none.backward, None);
+
+        // direction: Ctrl と Ctrl+Shift を取り違えない。英字以外は None。
+        assert_eq!(
+            defaults.direction(Chord::ctrl(KEY_F)),
+            Some(SearchDirection::Forward)
+        );
+        assert_eq!(
+            defaults.direction(Chord {
+                key: KEY_F,
+                ctrl: true,
+                shift: true,
+                alt: false
+            }),
+            Some(SearchDirection::Backward)
+        );
+        // Ctrl+Alt（AltGr 帯）は forward の完全一致にならない。
+        assert_eq!(
+            defaults.direction(Chord {
+                key: KEY_F,
+                ctrl: true,
+                shift: false,
+                alt: true
+            }),
+            None
+        );
+        use windows::Win32::UI::Input::KeyboardAndMouse::VK_F4;
+        assert_eq!(defaults.direction(Chord::ctrl(VK_F4.0)), None);
+    }
+
     /// 既定表の各束縛は、そのコマンドがレジストリで宣言している scope と一致する（#1530）。
     ///
     /// 一致しないと、そのコマンド名を `[keybindings]` に書いて再割当したときに**別スコープへ
@@ -2244,6 +2466,7 @@ mod tests {
                             chord.key,
                             false,
                             chord.shift,
+                            false,
                             is_alpha,
                             false,
                         ),
@@ -2254,6 +2477,7 @@ mod tests {
                             chord.key,
                             false,
                             chord.shift,
+                            false,
                             is_alpha,
                             false,
                         ),

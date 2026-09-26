@@ -16,7 +16,7 @@
 //! ピン留めの既定（#1529）を書き表すために加えたキーで、JIS では同じ仮想キーが `;` キーになる
 //! （JIS の `;` と書くと ANSI の `VK_OEM_1` の刻印と紛らわしいため `=` を名前にした）。
 
-use super::Chord;
+use super::{Chord, Modifiers};
 use crate::presentation::keyboard::constants::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_BACK, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_F4, VK_HOME, VK_INSERT, VK_LEFT,
@@ -131,6 +131,32 @@ pub fn parse_chord(s: &str) -> Result<Chord, String> {
     })
 }
 
+/// 修飾子だけの文字列（インクリメンタルサーチの起動修飾、#1380）を解釈する。
+///
+/// [`parse_chord`] と同じ修飾子トークン（`Ctrl`/`Control`/`Shift`/`Alt`、大小無視・順不同）を
+/// 受理するが、キーは含まない。`"none"`（大小無視・前後空白は trim）または空文字は
+/// 「割り当てなし」＝`Ok(None)`。`Meta`/`Win` 等・キートークンを含む文字列（`"Ctrl+K"` 等）・
+/// 空の修飾子（`"Ctrl+"`）はエラー。
+pub fn parse_modifiers(s: &str) -> Result<Option<Modifiers>, String> {
+    let trimmed = s.trim();
+    if trimmed.eq_ignore_ascii_case("none") || trimmed.is_empty() {
+        return Ok(None);
+    }
+    let mut ctrl = false;
+    let mut shift = false;
+    let mut alt = false;
+    for m in trimmed.split('+') {
+        match m.trim().to_ascii_lowercase().as_str() {
+            "ctrl" | "control" => ctrl = true,
+            "shift" => shift = true,
+            "alt" => alt = true,
+            "" => return Err(format!("空の修飾子があります: '{s}'")),
+            other => return Err(format!("不明な修飾子 '{other}': '{s}'")),
+        }
+    }
+    Ok(Some(Modifiers { ctrl, shift, alt }))
+}
+
 /// 仮想キーコード → 表示用のキー名（正規形）。[`format_chord`] と往復するための逆引き。
 ///
 /// **[`parse_chord`] と往復できる表記であることが不変条件**（`round_trips_via_format` が固定）。
@@ -234,16 +260,27 @@ fn display_key(vk: u16) -> String {
 
 /// この chord が「束縛テーブルへ到達せず効かない」予約キーか（#41）。
 ///
-/// 割り当ててもコマンドとして働かないため、マージ時に警告してスキップする対象。3 系統ある:
+/// [`isearch_keys()`](super::isearch_keys) が返す実効のインクリメンタルサーチ起動修飾を使う
+/// [`is_reserved_with`] への委譲。押下時の実判定と同じ実効値を使うのはこちらだけで、
+/// [`merge::build_effective`](super::merge::build_effective) はグローバル初期化前に走るため
+/// 別途 `config` から作った値で [`is_reserved_with`] を直接呼ぶ。
+pub fn is_reserved(chord: Chord) -> bool {
+    is_reserved_with(chord, super::isearch_keys())
+}
+
+/// この chord が「束縛テーブルへ到達せず効かない」予約キーか、`keys`（インクリメンタルサーチの
+/// 実効起動修飾、#1380）を明示して判定する（#41）。
+///
+/// 割り当ててもコマンドとして働かないため、マージ時に警告してスキップする対象。4 系統ある:
 ///
 /// **A. `dispatch` の特殊段が先に消費する**（[`dispatch`](super::super::handler)）:
 /// - 単独（非 `Ctrl`）の `/`（即時フィルター）・`:`（コマンドパレット）・`S`（検索モード）
 /// - `Enter` / `Esc` / `Tab` / `Backspace`（モード遷移・テキスト消費。修飾に依らず）
-/// - `Ctrl`+英字（インクリメンタルサーチ）
+/// - `keys.forward` / `keys.backward` の組み合わせ + 英字（インクリメンタルサーチ。既定は
+///   `Ctrl`+英字 / `Ctrl+Shift`+英字）。割り当てなし（`None`）の側は予約しない。
 ///
 /// **B. [`GlobalKeyHandler`](super::super::handlers::global) がテーブルを経由せず固定コマンドを送る**:
-/// - `Shift+Q`（クラウド管理）。単独 `Q`（登録フォルダートグル）は束縛可能なので `Shift` 限定
-///   （`Ctrl+Q` は上の `Ctrl`+英字で予約済み）。
+/// - `Shift+Q`（クラウド管理）。単独 `Q`（登録フォルダートグル）は束縛可能なので `Shift` 限定。
 ///
 /// `F11`（プレビュー切替）はかつてここにあったが、#1531 の一本化で `F3` の通常束縛になり予約から
 /// 外れた。当時の判定は修飾を見なかったため `Shift+F11` / `Ctrl+F11` も塞いでいた。
@@ -252,6 +289,11 @@ fn display_key(vk: u16) -> String {
 /// - `Alt+F4`（ウィンドウを閉じる）・`Alt+Space`（システムメニュー）。横取りするとこれらが
 ///   効かなくなるため、[`KeyEventFilter`](crate::presentation::key_event_filter) は
 ///   既定処理へ委ねる。
+///
+/// **D. `Ctrl+Alt`+英字（AltGr）は設定に依らず常に予約**（#1380）。国際配列の AltGr 入力が
+/// 素の英字コマンドへ化けるのを防ぐ既存の仕組み（#1037）を、起動修飾のカスタマイズが空けて
+/// しまわないようにする——ここを外すと `WM_KEYDOWN` の横取りレーンに載らず「設定上は割当できる
+/// のに実際には効かない」状態になる。
 ///
 /// # かつてあったカテゴリ「per-control ハンドラーが素通しするキー」（#1575 で解消）
 ///
@@ -263,8 +305,9 @@ fn display_key(vk: u16) -> String {
 ///
 /// なお矢印と `F10` は当時**このカテゴリにも載っていなかった**（＝設定に書けるのに警告も出ず
 /// 効かない）。網羅漏れを予約側で塞ぐか経路を通すかの二択で、後者を採ったのが #1575。
-pub fn is_reserved(chord: Chord) -> bool {
+pub fn is_reserved_with(chord: Chord, keys: super::IncrementalSearchKeys) -> bool {
     let k = chord.key;
+    let is_alpha = (0x41..=0x5A).contains(&k);
     // A. 特殊段。
     if !chord.ctrl && matches!(k, KEY_SLASH | KEY_COLON | KEY_S) {
         return true;
@@ -272,7 +315,7 @@ pub fn is_reserved(chord: Chord) -> bool {
     if k == VK_RETURN.0 || k == VK_ESCAPE.0 || k == VK_TAB.0 || k == VK_BACK.0 {
         return true;
     }
-    if chord.ctrl && (0x41..=0x5A).contains(&k) {
+    if keys.direction(chord).is_some() {
         return true;
     }
     // B. GlobalKeyHandler がテーブルを経由せず固定コマンドを送るキー。`F11`（プレビュー切替）は
@@ -285,12 +328,74 @@ pub fn is_reserved(chord: Chord) -> bool {
     if chord.alt && (k == VK_F4.0 || k == VK_SPACE.0) {
         return true;
     }
+    // D. Ctrl+Alt+英字（AltGr）は設定に依らず常に予約（Shift の有無は問わない）。
+    if is_alpha && chord.ctrl && chord.alt {
+        return true;
+    }
     false
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// インクリメンタルサーチの起動修飾（#1380）。7 通りの非空組み合わせ・`none`/空文字・
+    /// 順不同・大小無視・不正値を確かめる。
+    #[test]
+    fn parses_modifier_only_strings() {
+        fn m(ctrl: bool, shift: bool, alt: bool) -> Modifiers {
+            Modifiers { ctrl, shift, alt }
+        }
+
+        // 7 通りの非空組み合わせ。
+        assert_eq!(
+            parse_modifiers("Ctrl").unwrap(),
+            Some(m(true, false, false))
+        );
+        assert_eq!(parse_modifiers("Alt").unwrap(), Some(m(false, false, true)));
+        assert_eq!(
+            parse_modifiers("Shift").unwrap(),
+            Some(m(false, true, false))
+        );
+        assert_eq!(
+            parse_modifiers("Ctrl+Shift").unwrap(),
+            Some(m(true, true, false))
+        );
+        assert_eq!(
+            parse_modifiers("Ctrl+Alt").unwrap(),
+            Some(m(true, false, true))
+        );
+        assert_eq!(
+            parse_modifiers("Alt+Shift").unwrap(),
+            Some(m(false, true, true))
+        );
+        assert_eq!(
+            parse_modifiers("Ctrl+Alt+Shift").unwrap(),
+            Some(m(true, true, true))
+        );
+
+        // 割り当てなし。
+        assert_eq!(parse_modifiers("none").unwrap(), None);
+        assert_eq!(parse_modifiers("").unwrap(), None);
+        assert_eq!(parse_modifiers(" None ").unwrap(), None);
+        assert_eq!(parse_modifiers("NONE").unwrap(), None);
+
+        // 順不同・大小無視・別名（control）。
+        assert_eq!(
+            parse_modifiers("shift+control").unwrap(),
+            Some(m(true, true, false))
+        );
+        assert_eq!(
+            parse_modifiers("SHIFT+CTRL").unwrap(),
+            Some(m(true, true, false))
+        );
+
+        // 不正値。
+        assert!(parse_modifiers("Win").is_err());
+        assert!(parse_modifiers("Ctrl+K").is_err());
+        assert!(parse_modifiers("Ctrl+").is_err());
+        assert!(parse_modifiers("foo").is_err());
+    }
 
     #[test]
     fn parses_plain_alpha() {
@@ -489,6 +594,66 @@ mod tests {
             Chord::ctrl(VK_F5.0),
         ] {
             assert!(!is_reserved(c), "{c:?} を予約扱いしてはいけない");
+        }
+    }
+
+    /// #1380: `is_reserved_with` の予約帯が `IncrementalSearchKeys` に正確に追随する。
+    ///
+    /// 設定ごとに A〜Z × 修飾 8 通り（ctrl/shift/alt の全組み合わせ）を総当たりし、予約が
+    /// 「forward 完全一致 + backward 完全一致 + Ctrl+Alt 帯（AltGr、Shift 有無を問わず） +
+    /// 既存の固定予約（`!ctrl && S` / `Shift+Q`）」のどれかに一致することだけを確かめる
+    /// （実装をなぞらず、band の集合として独立に再計算する）。
+    #[test]
+    fn reserved_band_follows_isearch_keys() {
+        use super::super::{AppConfig, IncrementalSearchKeys};
+        use crate::domain::config::IncrementalSearchConfig;
+
+        fn cfg(forward: Option<&str>, backward: Option<&str>) -> AppConfig {
+            AppConfig {
+                incremental_search: Some(IncrementalSearchConfig {
+                    forward: forward.map(str::to_string),
+                    backward: backward.map(str::to_string),
+                }),
+                ..Default::default()
+            }
+        }
+
+        let configs: &[(&str, AppConfig)] = &[
+            ("既定", AppConfig::default()),
+            ("Alt/Alt+Shift", cfg(Some("Alt"), Some("Alt+Shift"))),
+            ("Shift/既定backward", cfg(Some("Shift"), None)),
+            ("none/none", cfg(Some("none"), Some("none"))),
+            ("Ctrl+Shift のみ", cfg(Some("none"), Some("Ctrl+Shift"))),
+        ];
+
+        for (desc, config) in configs {
+            let keys = IncrementalSearchKeys::from_config(config);
+            for key in 0x41..=0x5Au16 {
+                for ctrl in [false, true] {
+                    for shift in [false, true] {
+                        for alt in [false, true] {
+                            let chord = Chord {
+                                key,
+                                ctrl,
+                                shift,
+                                alt,
+                            };
+                            let is_altgr = ctrl && alt;
+                            let is_fixed =
+                                (!ctrl && key == KEY_S) || (shift && !ctrl && key == KEY_Q);
+                            let in_forward = keys.forward.is_some_and(|m| chord.modifiers_match(m));
+                            let in_backward =
+                                keys.backward.is_some_and(|m| chord.modifiers_match(m));
+                            let expected = is_altgr || is_fixed || in_forward || in_backward;
+                            assert_eq!(
+                                is_reserved_with(chord, keys),
+                                expected,
+                                "設定 '{desc}' の {chord:?}: 期待={expected}"
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
 }

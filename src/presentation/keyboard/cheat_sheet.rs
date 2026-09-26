@@ -5,19 +5,20 @@
 //! 「カテゴリ → 行」の並びをここで組み立てる。Win32 に一切触れない純粋なデータ生成なので、
 //! 内容そのものをユニットテストで固定できる。
 //!
-//! ## 二本立てにする理由
+//! ## 出どころを分ける理由
 //!
-//! 行の出どころは 2 つある。
+//! 行の出どころは 3 つある。
 //!
 //! 1. **束縛テーブル**（[`binding::effective`]）— chord → Command ID。キー表記はここから
 //!    機械的に導くので、既定の割当を変えても `config.toml` の `[keybindings]`（#41）で
 //!    再割当しても、一覧は何もせずに追随する。表示名は Command ID から
 //!    [`command_registry`] を引く（#876 の単一レジストリ）。
 //! 2. **[`SPECIAL_KEYS`]**（手書き）— 束縛テーブルに載らないキー。`/` `:` `S` のモード起動、
-//!    `Enter` / `Esc` / `Tab` / `Backspace`、`Ctrl`+英字のインクリメンタルサーチ、
-//!    [`GlobalKeyHandler`](super::handlers::global) が固定で処理する `Shift+Q`、
-//!    ツリー自身の既定である `↑` `↓` `←` `→`。**どこにも表として存在しない**ため、ここが唯一の
-//!    掲載元になる。
+//!    `Enter` / `Esc` / `Tab` / `Backspace`、[`GlobalKeyHandler`](super::handlers::global) が
+//!    固定で処理する `Shift+Q`、ツリー自身の既定である `↑` `↓` `←` `→`。**どこにも表として
+//!    存在しない**ため、ここが唯一の掲載元になる。
+//! 3. **インクリメンタルサーチの行**（[`isearch_entries`]）— 起動修飾が `[incremental_search]`
+//!    （#1380）で変わるので、手書きせず実効値から組み立てる。
 //!
 //! 手書き側が古くなる危険はテスト `special_keys_never_shadow_the_binding_table` が塞ぐ。
 //! 掲載した chord が「予約キーでもなく束縛テーブルからも引ける」状態になったら
@@ -25,8 +26,8 @@
 //!
 //! [`command_registry`]: crate::presentation::command_registry
 
-use super::binding::{self, Category, Chord, Scope, parse};
-use super::constants::{KEY_A, KEY_COLON, KEY_Q, KEY_S, KEY_SLASH};
+use super::binding::{self, Category, Chord, IncrementalSearchKeys, Modifiers, Scope, parse};
+use super::constants::{KEY_A, KEY_COLON, KEY_Q, KEY_S, KEY_SLASH, KEY_Z};
 use crate::infrastructure::i18n::{tr, tr_args};
 use crate::presentation::command_registry;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -85,11 +86,10 @@ struct SpecialKey {
     label_key: &'static str,
     /// フォーカス注記の i18n キー（`shortcut-scope-*`）。不要なら `None`。
     note_key: Option<&'static str>,
-    /// 二重掲載の検出に使う chord。`keys` が範囲表記（`Ctrl+A` 〜 `Ctrl+Z`）のときは代表 1 件。
+    /// この行が表す chord。表示には使わず、2 か所が読む:
     ///
-    /// 表示には使わない**検査専用**のフィールドで、読むのは
-    /// `special_keys_never_shadow_the_binding_table` だけ。
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// - `special_keys_never_shadow_the_binding_table` — 二重掲載の検出。
+    /// - [`build_with`] — インクリメンタルサーチの起動修飾（#1380）に重なった行を出さない判定。
     guards: &'static [Chord],
 }
 
@@ -259,20 +259,8 @@ const SPECIAL_KEYS: &[SpecialKey] = &[
         None,
         &[g(KEY_COLON, false, false)],
     ),
-    sk(
-        Category::Misc,
-        "Ctrl+A 〜 Ctrl+Z",
-        "shortcut-special-incremental-search",
-        None,
-        &[g(KEY_A, true, false)],
-    ),
-    sk(
-        Category::Misc,
-        "Ctrl+Shift+A 〜 Ctrl+Shift+Z",
-        "shortcut-special-incremental-search-back",
-        None,
-        &[g(KEY_A, true, true)],
-    ),
+    // インクリメンタルサーチの 2 行はここに置かない。起動修飾が設定で変わる（#1380）ので、
+    // 表記を [`isearch_entries`] が実効値から組み立て、この直後（`:` の行の後）へ差し込む。
     sk(
         Category::Misc,
         "Shift+Q",
@@ -296,8 +284,17 @@ const SPECIAL_KEYS: &[SpecialKey] = &[
     ),
 ];
 
+/// インクリメンタルサーチの行を差し込む位置（この i18n キーの行の直後）。
+const ISEARCH_ROWS_AFTER: &str = "shortcut-special-palette";
+
 /// 一覧の全内容を組み立てる。空になったカテゴリは落とす（設定で全解除された場合）。
 pub fn build() -> Vec<ShortcutCategory> {
+    build_with(binding::isearch_keys())
+}
+
+/// [`build`] の本体。インクリメンタルサーチの起動修飾を引数で受け取る（#1380。グローバルは
+/// テストから差し替えられない）。
+fn build_with(keys: IncrementalSearchKeys) -> Vec<ShortcutCategory> {
     Category::ALL
         .iter()
         .filter_map(|&category| {
@@ -306,16 +303,24 @@ pub fn build() -> Vec<ShortcutCategory> {
                 .filter(|c| c.category == category)
                 .filter_map(bound_entry)
                 .collect();
-            entries.extend(
-                SPECIAL_KEYS
+            for s in SPECIAL_KEYS.iter().filter(|s| s.category == category) {
+                // 起動修飾がこのキーに重なる設定（`Shift` を選んだときの `Shift+Q` など）では、
+                // そのキーを押すとサーチが始まるので行を出さない。
+                if s.guards
                     .iter()
-                    .filter(|s| s.category == category)
-                    .map(|s| ShortcutEntry {
-                        keys: s.keys.to_string(),
-                        description: tr(s.label_key),
-                        note: s.note_key.map(tr),
-                    }),
-            );
+                    .any(|&chord| keys.direction(chord).is_some())
+                {
+                    continue;
+                }
+                entries.push(ShortcutEntry {
+                    keys: s.keys.to_string(),
+                    description: tr(s.label_key),
+                    note: s.note_key.map(tr),
+                });
+                if s.label_key == ISEARCH_ROWS_AFTER {
+                    entries.extend(isearch_entries(keys));
+                }
+            }
             if category == Category::FileOps {
                 entries.extend(user_command_entries());
             }
@@ -326,6 +331,35 @@ pub fn build() -> Vec<ShortcutCategory> {
             })
         })
         .collect()
+}
+
+/// インクリメンタルサーチの行（#1380）。起動修飾の実効値から `Alt+A 〜 Alt+Z` のように組み、
+/// 割り当てなしの方向は行ごと出さない。
+fn isearch_entries(keys: IncrementalSearchKeys) -> Vec<ShortcutEntry> {
+    let range = |m: Modifiers| {
+        let at = |key| {
+            parse::display_chord(Chord {
+                key,
+                ctrl: m.ctrl,
+                shift: m.shift,
+                alt: m.alt,
+            })
+        };
+        format!("{} 〜 {}", at(KEY_A), at(KEY_Z))
+    };
+    [
+        (keys.forward, "shortcut-special-incremental-search"),
+        (keys.backward, "shortcut-special-incremental-search-back"),
+    ]
+    .into_iter()
+    .filter_map(|(m, label_key)| {
+        m.map(|m| ShortcutEntry {
+            keys: range(m),
+            description: tr(label_key),
+            note: None,
+        })
+    })
+    .collect()
 }
 
 /// `[keybindings]` がユーザー定義コマンドを名指しした束縛の行（#1344）。
@@ -404,6 +438,9 @@ mod tests {
             "shortcut-scope-list",
             "shortcut-scope-tree",
             "shortcut-scope-address-bar",
+            // インクリメンタルサーチの行（#1380）は SPECIAL_KEYS に載らないので別に挙げる。
+            "shortcut-special-incremental-search",
+            "shortcut-special-incremental-search-back",
         ]);
         for s in SPECIAL_KEYS {
             keys.push(s.label_key);
@@ -479,6 +516,57 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// インクリメンタルサーチの行は起動修飾の実効値に追随する（#1380）。
+    ///
+    /// 既定は従来どおりの表記、`Alt` / `Alt+Shift` ではその表記、割り当てなしの方向は行ごと
+    /// 消える。`Shift` を起動修飾にすると、押すとサーチが始まる `Shift+Q` の行も消える。
+    #[test]
+    fn isearch_rows_follow_settings() {
+        fn keys_of(sheet: &[ShortcutCategory], label: &str) -> Vec<String> {
+            let description = tr(label);
+            sheet
+                .iter()
+                .flat_map(|c| c.entries.iter())
+                .filter(|e| e.description == description)
+                .map(|e| e.keys.clone())
+                .collect()
+        }
+        let m = |ctrl, shift, alt| Some(Modifiers { ctrl, shift, alt });
+        const FWD: &str = "shortcut-special-incremental-search";
+        const BACK: &str = "shortcut-special-incremental-search-back";
+        const CLOUD: &str = "shortcut-special-cloud-manage";
+
+        let sheet = build_with(IncrementalSearchKeys::default());
+        assert_eq!(keys_of(&sheet, FWD), ["Ctrl+A 〜 Ctrl+Z"]);
+        assert_eq!(keys_of(&sheet, BACK), ["Ctrl+Shift+A 〜 Ctrl+Shift+Z"]);
+        assert_eq!(keys_of(&sheet, CLOUD), ["Shift+Q"]);
+
+        let sheet = build_with(IncrementalSearchKeys {
+            forward: m(false, false, true),
+            backward: m(false, true, true),
+        });
+        assert_eq!(keys_of(&sheet, FWD), ["Alt+A 〜 Alt+Z"]);
+        assert_eq!(keys_of(&sheet, BACK), ["Alt+Shift+A 〜 Alt+Shift+Z"]);
+
+        let sheet = build_with(IncrementalSearchKeys {
+            forward: None,
+            backward: None,
+        });
+        assert!(keys_of(&sheet, FWD).is_empty());
+        assert!(keys_of(&sheet, BACK).is_empty());
+
+        let sheet = build_with(IncrementalSearchKeys {
+            forward: m(false, true, false),
+            backward: None,
+        });
+        assert_eq!(keys_of(&sheet, FWD), ["Shift+A 〜 Shift+Z"]);
+        assert!(keys_of(&sheet, BACK).is_empty());
+        assert!(
+            keys_of(&sheet, CLOUD).is_empty(),
+            "Shift 起動修飾では Shift+Q の行を出さない"
+        );
     }
 
     /// [`SPECIAL_KEYS`] のカテゴリはすべて [`Category::ALL`] に載っている（＝行が消えない）。

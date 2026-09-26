@@ -3,6 +3,7 @@ use crate::presentation::keyboard::binding::Scope;
 use crate::presentation::windows::main_window::app_message::send_key_event_via;
 use crate::presentation::windows::window_state::WindowState;
 use windows::Win32::Foundation::HWND;
+use windows::Win32::UI::Input::KeyboardAndMouse::VK_MENU;
 use windows::Win32::UI::WindowsAndMessaging::MSG;
 
 pub struct ListViewKeyHandler {
@@ -23,6 +24,7 @@ impl ListViewKeyHandler {
         vkey: u16,
         ctrl_pressed: bool,
         shift_pressed: bool,
+        alt_pressed: bool,
         is_alpha: bool,
         is_searching: bool,
     ) -> bool {
@@ -30,6 +32,7 @@ impl ListViewKeyHandler {
             vkey,
             ctrl_pressed,
             shift_pressed,
+            alt_pressed,
             is_alpha,
             is_searching,
         )
@@ -64,10 +67,14 @@ impl KeyHandler for ListViewKeyHandler {
         }
 
         let is_alpha = (0x41..=0x5A).contains(&vkey);
+        // インクリメンタルサーチの起動修飾が Alt を含む設定（#1380）でも判定できるよう、
+        // ここで Alt 押下も読んで渡す（`GlobalKeyHandler::handle` と同じ書き方）。
+        let alt_pressed = provider.get_key_state(VK_MENU.0 as i32) < 0;
         if self.should_handle_as_command(
             vkey,
             ctrl_pressed,
             shift_pressed(provider),
+            alt_pressed,
             is_alpha,
             state.ui.search_state.is_searching,
         ) {

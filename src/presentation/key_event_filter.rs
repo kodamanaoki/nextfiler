@@ -20,6 +20,31 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GWLP_USERDATA, GetDlgItem, KF_ALTDOWN, MSG, WM_COMMAND, WM_KEYDOWN, WM_SYSKEYDOWN,
 };
 
+/// `WM_SYSKEYDOWN`（素通し集合の外・vkey 単位の Alt レーン）での横取り判定（#1037 / #1380）。
+///
+/// 従来の [`binding::intercept_alt_in_view`] に加え、インクリメンタルサーチの起動修飾が `Alt`
+/// を含む設定（`isearch_direction` が内包する A〜Z 限定・修飾完全一致の判定）でも横取りする。
+/// 実効起動修飾 `keys` を引数に取る純関数版で、[`binding::isearch_keys`] はテストから
+/// 差し替えられないため分離してある。
+fn intercept_alt_isearch_with(
+    vkey: u16,
+    ctrl: bool,
+    shift: bool,
+    alt_down: bool,
+    keys: binding::IncrementalSearchKeys,
+) -> bool {
+    alt_down
+        && (binding::intercept_alt_in_view(vkey)
+            || keys
+                .direction(binding::Chord {
+                    key: vkey,
+                    ctrl,
+                    shift,
+                    alt: true,
+                })
+                .is_some())
+}
+
 /// フォーカスが当たっているコントロールの種別
 enum ActiveControl {
     ListView,
@@ -322,7 +347,15 @@ impl KeyEventFilter {
             } else {
                 // 素通し集合の外は従来どおり vkey 単位の Alt レーン。Alt 押下を確かめないと、
                 // 設定（#41）で `Alt+F10` を割り当てたときに単独 F10 まで消費してしまう。
-                alt_down && binding::intercept_alt_in_view(vkey)
+                // このレーンはインクリメンタルサーチの起動修飾が Alt を含む設定（#1380）の
+                // 横取りも兼ねる——`intercept_alt_isearch_with` が内包する。
+                intercept_alt_isearch_with(
+                    vkey,
+                    self.provider.get_key_state(VK_CONTROL.0 as i32) < 0,
+                    self.provider.get_key_state(VK_SHIFT.0 as i32) < 0,
+                    alt_down,
+                    binding::isearch_keys(),
+                )
             };
             if intercepted {
                 // ここで消費して構わない。DefWindowProc へ通さないと Alt 解放でメニューバーが
@@ -847,6 +880,52 @@ mod tests {
             assert!(!consumed, "Alt+{vkey:#x} は既定処理へ委ねるべき");
             assert!(sent.is_empty());
         }
+    }
+
+    /// `intercept_alt_isearch_with`（#1380）: 実効起動修飾に Alt を含む設定でだけ、`WM_SYSKEYDOWN`
+    /// の英字を横取りする。グローバル [`binding::isearch_keys`] を差し替えられないので、
+    /// 判定ヘルパーを直接叩く。
+    #[test]
+    fn alt_isearch_letters_are_intercepted_on_syskey() {
+        use crate::presentation::keyboard::binding::{IncrementalSearchKeys, Modifiers};
+        use crate::presentation::keyboard::constants::{KEY_F, KEY_K};
+
+        let alt_keys = IncrementalSearchKeys {
+            forward: Some(Modifiers {
+                ctrl: false,
+                shift: false,
+                alt: true,
+            }),
+            backward: None,
+        };
+        assert!(
+            intercept_alt_isearch_with(KEY_K, false, false, true, alt_keys),
+            "Alt 設定の Alt+K（alt_down）は横取りする"
+        );
+
+        let default_keys = IncrementalSearchKeys::default();
+        assert!(
+            !intercept_alt_isearch_with(KEY_F, false, false, true, default_keys),
+            "既定設定（forward=Ctrl）の Alt+F はニーモニックを奪わない"
+        );
+
+        let alt_shift_keys = IncrementalSearchKeys {
+            forward: None,
+            backward: Some(Modifiers {
+                ctrl: false,
+                shift: true,
+                alt: true,
+            }),
+        };
+        assert!(
+            intercept_alt_isearch_with(KEY_K, false, true, true, alt_shift_keys),
+            "Alt+Shift 設定の Alt+Shift+K は横取りする"
+        );
+
+        assert!(
+            !intercept_alt_isearch_with(KEY_K, false, false, false, alt_keys),
+            "alt_down=false（単独 F10 相当）では英字でも横取りしない"
+        );
     }
 
     // ─── プレビューの検索バー（#1362） ────────────────────────────────────────

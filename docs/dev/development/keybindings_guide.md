@@ -73,13 +73,16 @@ KeyEventFilter::process_keydown   (key_event_filter.rs)  ← 横取り段
     │       ここは修飾でレーンが分かれ、intercept_in_view（修飾なし）と
     │       intercept_shift_in_view（Shift 押下時のみ, #1494）と
     │       intercept_ctrl_in_view（Ctrl 押下時のみ, #1574）の 3 つを引く。
-    │       テーブル外の併記は特殊段が実際に処理する '/' ':' 'S' Esc だけ
-    │       （#1576 で Insert / F4 の「抑止のみ」併記を撤去）。
+    │       テーブル外の併記は特殊段が実際に処理する '/' ':' 'S' Esc と、
+    │       インクリメンタルサーチの起動キー（binding::isearch_direction が引ける英字 chord,
+    │       #1380）・検索中の英字だけ（#1576 で Insert / F4 の「抑止のみ」併記を撤去）。
+    │       GlobalKeyHandler の Shift+Q は、起動キーに重なる設定では道を譲る。
     │  ※ WM_SYSKEYDOWN はどちらのハンドラーへも渡さず、手前で打ち切る。フォーカス判定だけは
     │     使い、リスト / ツリーにフォーカスがあるときだけ横取りして直接転送する
     │     （Omnibar のフィルター系モードでは Alt+↓/↑ の履歴ドロップダウンを抑止するのみ）。
     │     素通し集合のキー（矢印/PageUp/PageDown/F10）は Alt 押下の有無に依らず
-    │     intercept_exact_in_view、それ以外は Alt 押下時のみ intercept_alt_in_view（#1575）。
+    │     intercept_exact_in_view、それ以外は Alt 押下時のみ intercept_alt_in_view（#1575）
+    │     か、起動修飾に Alt を含む設定でのインクリメンタルサーチの起動キー（#1380）。
     │     引けなければ既定処理（メニューバー起動 / WM_CONTEXTMENU / Alt メニュー）へ委ねる。
     │
     │  転送 = send_key_event_via → WM_APP_DISPATCH(AppMessage::KeyEvent)
@@ -371,11 +374,16 @@ id として束縛します。押下時の流れは次のとおりです。
 
 ### 設計上の注意
 
-- **予約キー**: 割り当てても効かないため `parse::is_reserved` が warn します。3 系統:
-  (A) 特殊段が消費する `/`・`:`・`S`（単独）・`Ctrl`+英字・`Enter`/`Esc`/`Tab`/`Backspace`、
+- **予約キー**: 割り当てても効かないため `parse::is_reserved` が warn します。4 系統:
+  (A) 特殊段が消費する `/`・`:`・`S`（単独）・インクリメンタルサーチの起動キー
+  （`[incremental_search]` の正方向 / 逆方向の修飾 + 英字の完全一致。既定は `Ctrl`+英字と
+  `Ctrl+Shift`+英字、#1380）・`Enter`/`Esc`/`Tab`/`Backspace`、
   (B) `GlobalKeyHandler` がテーブルを経由せず固定コマンドを
   送る `Shift+Q`（クラウド管理、単独 `Q` は束縛可）、(C) OS がウィンドウ操作に
-  使う `Alt+F4`・`Alt+Space`。`F11`（プレビュー）は #1531 で (B) から外れ、既定では未割当です。
+  使う `Alt+F4`・`Alt+Space`、(D) `Ctrl+Alt`+英字（AltGr。設定に依らず常に予約）。
+  判定の本体は起動修飾を引数に取る `parse::is_reserved_with` で、`merge::build_effective` は
+  グローバルの初期化前に走るので config から作った値でこちらを直に呼びます。起動修飾の予約帯に
+  入った**既定**の束縛（`Shift` を選んだときの `Shift+C` など）も、ここで実効表から外します。`F11`（プレビュー）は #1531 で (B) から外れ、既定では未割当です。
   単独の `PageUp`/`PageDown` はかつて「per-control ハンドラーが素通しする」系統として予約して
   いましたが、#1575 の完全一致レーンで割当可能になり、この系統ごと無くなりました。
 - **物理配列依存の刻印**: `:`(`VK_OEM_1`) / `^`(`VK_OEM_7`) / `\`(`VK_OEM_5`) は JIS 配列前提の
@@ -391,12 +399,17 @@ id として束縛します。押下時の流れは次のとおりです。
   - **非検索中**: 束縛テーブルに非 `Ctrl` 束縛のある英字だけが横取りされてコマンドになります
     （`S` は束縛ではなく特殊段で Omnibar の検索モードを起動）。残りの英字はリストでは消費のみ
     （組み込みタイプアヘッドの抑止）、ツリーでは素通しです。
-  - **検索中**: 英字はすべて照合語へ追加されます。`dispatch` の検索段（`search.rs` の
+  - **検索中**: 修飾なし（または `Shift` だけ）の英字は照合語へ追加されます（起動キーは次候補 /
+    前候補。`Ctrl` を含む起動キー以外の英字は検索を終えて束縛表へ渡ります。`Alt` 併用は
+    `WM_SYSKEYDOWN` で届き、起動キーでも `Alt` 束縛のあるキーでもなければ横取りされないので、
+    検索は続いたままメニューのニーモニックへ流れます）。`dispatch` の検索段（`search.rs` の
     `handle_search`）が `S` の特殊段より手前で `Some` を返して消費するため、`S` も `K` のような
     コマンドキーも**この間はコマンドとして働きません**（`s` は検索語の 1 文字として届きます）。
     コマンドを使いたいときは検索を終えてから打ちます。
-  - `Ctrl`+英字は常に検索（開始 / 次候補）に予約されており、コマンドへは割り当てられません
-    （`parse::is_reserved`）。
+  - インクリメンタルサーチの起動キー（既定は `Ctrl`+英字 / `Ctrl+Shift`+英字）は常に検索
+    （開始 / 次候補 / 前候補）に予約されており、コマンドへは割り当てられません
+    （`parse::is_reserved`）。起動修飾は `[incremental_search]` で変えられ、判定は
+    `binding::isearch_direction`（修飾の完全一致）1 か所が持ちます（#1380）。
 - **ビルド確認**: 変更後は必ず `cargo check` と `cargo test` でエラーが無いことを確認して
   ください（束縛テーブルとレジストリ宣言の整合はテストが検証します）。
 - **テストの所在**: 「chord × フォーカス状態 → Command ID」は `handler.rs` の
