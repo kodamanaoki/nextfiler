@@ -1595,6 +1595,7 @@ settings-watch-excludes-label = 監視しないフォルダー（1 行に 1 つ�
 settings-watch-close-tab-label = 表示中のフォルダーがなくなったら、そのタブを閉じる（オフのときは最寄りの親フォルダーへ移動します）
 toast-tab-closed-folder-gone = { $name } がなくなったため、タブを閉じました
 toast-tab-locked = このタブはロックされているため閉じられません。
+toast-tab-move-last = ペインの最後のタブは移動できません
 
 dialog-settings-category-tab = タブ
 settings-tab-new-tab-label = 新規タブで開く場所

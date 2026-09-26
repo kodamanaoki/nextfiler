@@ -1602,6 +1602,7 @@ settings-watch-excludes-label = Folders to leave unwatched (one per line; * and 
 settings-watch-close-tab-label = Close the tab when the folder it shows is gone (off: move to the nearest existing parent folder)
 toast-tab-closed-folder-gone = Closed the tab because { $name } is gone
 toast-tab-locked = This tab is locked and can't be closed.
+toast-tab-move-last = Cannot move the last tab of a pane
 
 dialog-settings-category-tab = Tabs
 settings-tab-new-tab-label = New tabs open at
