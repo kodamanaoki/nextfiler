@@ -275,11 +275,12 @@ impl LaunchPlan {
 enum UserCommandBlocked {
     /// 設定に外部コマンドが 1 件も登録されていない。
     NotConfigured,
-    /// 登録はあるが、`patterns`（#1358）がどれもカーソル行の名前に一致しなかった。
+    /// 登録はあるが、どれも `patterns`（#1358、カーソル行の名前）か `when`（#1736、選択項目の
+    /// 全件）に一致しなかった。
     ///
     /// **[`NotConfigured`](Self::NotConfigured) へ畳まない。** 絞り込みを書いている利用者に
-    /// 「登録されていません」と出すのは事実と違い、直しに行く先（登録を足すのか、`patterns`
-    /// を直すのか）も変わる（`V` の `NoRuleMatched` と同じ理由）。
+    /// 「登録されていません」と出すのは事実と違い、直しに行く先（登録を足すのか、`patterns` /
+    /// `when` を直すのか）も変わる（`V` の `NoRuleMatched` と同じ理由）。
     NoneForTarget,
     /// `[keybindings]` が名指ししたエイリアスの登録がもう無い（#1344）。
     ///
@@ -396,7 +397,7 @@ impl UserCommandController {
 
         let entries = MenuEntries::for_launcher(config, target);
         if entries.is_empty() {
-            // 登録はあるのに 1 件も残らなかった＝どれも対象の名前に一致しなかった。
+            // 登録はあるのに 1 件も残らなかった＝どれも対象に一致しなかった（`patterns` / `when`）。
             // 「未登録」へ畳まない——直しに行く先（登録を足すのか、`patterns` を直すのか）が
             // 違うので、畳むと事実と違う案内になる（`V` の `NoRuleMatched` と同じ）。
             //

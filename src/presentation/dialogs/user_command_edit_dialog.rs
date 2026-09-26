@@ -423,32 +423,43 @@ impl DialogState {
             return None;
         }
 
-        // `when`（#1736）が落とすトークン（`content:` / `empty:` / `tag:` / `in:` /
-        // `exclude:`）を含むなら確認し、断られたら保存しない。**拒否する検証を全部
-        // 通してから**聞く——先に聞くと「はい」の直後に別の理由で弾かれる。
+        // `when`（#1736）の検査は**拒否する検証を全部通してから**行う——確認を先に出すと
+        // 「はい」の直後に別の理由で弾かれる。
         //
         // 保存する値は利用者が入力した文字列そのもの（落としたトークンを取り除いて
         // 書き戻さない。掲載時の判定が同じ `parse` を通すので書き戻しは不要で、
         // 利用者の記述を勝手に書き換えない）。
-        if let Some(when) = candidate.when() {
-            let parsed = crate::application::item_condition::ItemCondition::parse(when);
-            if !parsed.dropped.is_empty() {
-                let tokens = parsed
-                    .dropped
-                    .iter()
-                    .map(|k| format!("{k}:"))
-                    .collect::<Vec<_>>()
-                    .join(" ");
+        match check_when(candidate.when()) {
+            WhenCheck::Ok => {}
+            WhenCheck::Unreadable(tokens) => {
+                self.reject(
+                    window,
+                    ID_WHEN_EDIT,
+                    &crate::fl!("user-command-edit-unreadable-tokens", tokens = tokens),
+                );
+                return None;
+            }
+            WhenCheck::Dropped(tokens) => {
                 if !DialogHelper::confirm_yes_no(
                     window,
                     &crate::fl!("user-command-edit-title-edit"),
                     &crate::fl!("user-command-edit-dropped-tokens", tokens = tokens),
                 ) {
+                    Self::focus(window, ID_WHEN_EDIT);
                     return None;
                 }
             }
         }
         Some(candidate)
+    }
+
+    /// 当該の欄へフォーカスを戻す。
+    fn focus(window: HWND, ctrl_id: i32) {
+        unsafe {
+            if let Ok(ctrl) = GetDlgItem(Some(window), ctrl_id) {
+                let _ = SetFocus(Some(ctrl));
+            }
+        }
     }
 
     /// 入力を拒み、理由を出して当該の欄へフォーカスを戻す。
@@ -458,12 +469,46 @@ impl DialogState {
             &crate::fl!("user-command-edit-title-edit"),
             message,
         );
-        unsafe {
-            if let Ok(ctrl) = GetDlgItem(Some(window), ctrl_id) {
-                let _ = SetFocus(Some(ctrl));
-            }
-        }
+        Self::focus(window, ctrl_id);
     }
+}
+
+/// `when` 欄（#1736）の保存前検査の結果。
+#[derive(Debug, PartialEq, Eq)]
+enum WhenCheck {
+    /// そのまま保存してよい（空欄を含む）。
+    Ok,
+    /// 値を読めないトークン（`size:big` / `after:tomorrow` / 空の `type:` など）。
+    /// 検索トークンのパーサーは読めない値を**黙って捨てる**ので、保存すると利用者の意図より
+    /// 広い条件で掲載される。拒否して直してもらう（条件付き転送 #1451 と同じ網）。
+    Unreadable(String),
+    /// 掲載判定では使えないので落とすトークン（`content:` / `empty:` / `tag:` / `in:` /
+    /// `exclude:`）。値は読めているので、確認のうえで保存は許す（タグ自動付与ルールと同じ）。
+    Dropped(String),
+}
+
+/// `when` 欄の文字列を検査する。読めない値を先に見る——読めない値は条件として残らないので
+/// `dropped` にも載らず、後段だけでは素通りする（PR#2239 再レビューと同じ理由）。
+fn check_when(when: Option<&str>) -> WhenCheck {
+    let Some(when) = when else {
+        return WhenCheck::Ok;
+    };
+    let unreadable = crate::domain::virtual_path::SearchQuery::unreadable_condition_tokens(when);
+    if !unreadable.is_empty() {
+        return WhenCheck::Unreadable(unreadable.join(" "));
+    }
+    let parsed = crate::application::item_condition::ItemCondition::parse(when);
+    if !parsed.dropped.is_empty() {
+        return WhenCheck::Dropped(
+            parsed
+                .dropped
+                .iter()
+                .map(|k| format!("{k}:"))
+                .collect::<Vec<_>>()
+                .join(" "),
+        );
+    }
+    WhenCheck::Ok
 }
 
 impl DialogHandler for DialogState {
@@ -751,6 +796,29 @@ impl UserCommandEditDialog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `when` 欄（#1736）の保存前検査。読めない値は拒否、落とすトークンは確認、それ以外は通す。
+    ///
+    /// `unreadable_condition_tokens` を外すと `size:big type:image` が `Ok` になり、保存した
+    /// 条件が黙って `type:image` だけに広がる。順を逆にすると `size:big content:x` が
+    /// 「確認」止まりになる。
+    #[test]
+    fn check_when_rejects_unreadable_values_and_confirms_dropped_tokens() {
+        assert_eq!(check_when(None), WhenCheck::Ok);
+        assert_eq!(check_when(Some("type:image size:<10MB")), WhenCheck::Ok);
+        assert_eq!(
+            check_when(Some("size:big type:image")),
+            WhenCheck::Unreadable("size:big".to_string())
+        );
+        assert_eq!(
+            check_when(Some("size:big content:x")),
+            WhenCheck::Unreadable("size:big".to_string())
+        );
+        assert_eq!(
+            check_when(Some("type:image content:x tag:a")),
+            WhenCheck::Dropped("content: tag:".to_string())
+        );
+    }
 
     /// 凡例はマクロ表から組み立てる（手書きの写しを置かない）。
     ///
