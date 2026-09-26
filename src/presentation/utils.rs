@@ -1055,7 +1055,8 @@ mod tests {
 
     /// 同期・比較マーク・一括適用が共有する「実体のフォルダーでない一覧」（#2289）。上の
     /// `supports_apply_view_props` の各テストはこの述語の否定を見ているので、ここはそちらに
-    /// 無い形——タグ集約と、配下の実体（ドライブルート・UNC）——を確かめる。
+    /// 無い形——タグ集約と、配下の実体（ドライブルート・UNC）——と、同期・比較で新たに効く
+    /// 代表（ピン留め・ごみ箱）を、2 つの述語が将来分かれても残るようこちらでも確かめる。
     #[test]
     fn test_is_non_folder_listing_covers_tag_views_but_not_real_children() {
         assert!(is_non_folder_listing(&VirtualPath::TagQuery {
@@ -1063,6 +1064,10 @@ mod tests {
         }));
         assert!(is_non_folder_listing(&VirtualPath::from_string(
             crate::infrastructure::pinned_root_filesystem::PINNED_ROOT_PATH
+        )));
+        // ごみ箱は同期・比較でも断る側（元の場所がばらばらの項目を並べた一覧）。
+        assert!(is_non_folder_listing(&VirtualPath::Shell(
+            crate::domain::virtual_path::RECYCLE_BIN_PARSING_NAME.to_string()
         )));
         // セクション「ドライブ」の子（`C:\`）や実フォルダーは一覧でなく実体。
         assert!(!is_non_folder_listing(&VirtualPath::from_physical(
