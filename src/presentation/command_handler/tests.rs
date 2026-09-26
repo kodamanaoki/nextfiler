@@ -1458,6 +1458,9 @@ fn compare_mark_remembers_the_last_criteria_for_the_next_run() {
         missing: false,
         newer: false,
         size_differs: true,
+        exists: false,
+        same_name_size: false,
+        content_equal: false,
     };
     dialogs.push_compare_result(Some(chosen));
 

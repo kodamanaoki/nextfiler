@@ -1,7 +1,7 @@
 //! フォルダー比較マーク（#861）の条件選択ダイアログ。
 //!
-//! 逆ペインのパスを示したうえで、マーク対象にする差分（欠落 / 新しい / サイズ相違）を
-//! チェックボックスで選ばせる。判定そのものは
+//! 逆ペインのパスを示したうえで、マーク対象にする差分（欠落 / 新しい / サイズ相違 / 逆ペインにも
+//! 存在 / 同名で同サイズ / 内容が一致、#1349）をチェックボックスで選ばせる。判定そのものは
 //! [`folder_compare`](crate::application::folder_compare) が持ち、ここは
 //! [`CompareCriteria`] を組み立てるだけ。
 
@@ -39,10 +39,26 @@ const BUTTON_WIDTH: i32 = 96;
 const BUTTON_HEIGHT: i32 = 30;
 const DIALOG_CLIENT_HEIGHT: i32 = BUTTON_Y + BUTTON_HEIGHT + 12;
 
-/// 行の順序は [`CompareCriteria`] のフィールド順（欠落 / 新しい / サイズ相違）に対応する。
-const ROW_COUNT: usize = 3;
-const CHK_IDS: [i32; ROW_COUNT] = [101, 102, 103];
+/// 行の順序は [`CompareCriteria`] のフィールド順（欠落 / 新しい / サイズ相違 / 逆ペインにも
+/// 存在 / 同名で同サイズ / 内容が一致、#1349）に対応する。
+const ROW_COUNT: usize = 6;
+const CHK_IDS: [i32; ROW_COUNT] = [101, 102, 103, 104, 105, 106];
 const LABEL_ID: i32 = 100;
+
+type CriteriaGetter = fn(&CompareCriteria) -> bool;
+type CriteriaSetter = fn(&mut CompareCriteria, bool);
+
+/// 行ごとの条件アクセサ。順序は [`CHK_IDS`] と同じ（チェックボックスの表示順）。
+/// `chk_label` / `initial_for` / `read_criteria` はいずれもここ（または対になる
+/// [`chk_labels`]）から表引きするだけにし、行を増やすときの対応漏れを型で防ぐ。
+const ROWS: [(CriteriaGetter, CriteriaSetter); ROW_COUNT] = [
+    (|c| c.missing, |c, v| c.missing = v),
+    (|c| c.newer, |c, v| c.newer = v),
+    (|c| c.size_differs, |c, v| c.size_differs = v),
+    (|c| c.exists, |c, v| c.exists = v),
+    (|c| c.same_name_size, |c, v| c.same_name_size = v),
+    (|c| c.content_equal, |c, v| c.content_equal = v),
+];
 
 /// `SS_PATHELLIPSIS`。長いパスを途中で省略し、末尾（どのフォルダーかを判別しやすい部分）を
 /// 残す STATIC スタイル。windows crate が定数を公開していないため実値で持つ。
@@ -56,21 +72,26 @@ fn row_y(idx: usize) -> i32 {
     ROW0_Y + ROW_SPACING * idx as i32
 }
 
+/// 全行ぶんのラベル。`fl!` はメッセージ ID をリテラルでしか受け付けないため、行の追加は
+/// この配列に 1 要素足す形になる（要素数は [`ROW_COUNT`] と一致させる）。
+fn chk_labels() -> [String; ROW_COUNT] {
+    [
+        crate::fl!("dialog-compare-missing"),
+        crate::fl!("dialog-compare-newer"),
+        crate::fl!("dialog-compare-size-differs"),
+        crate::fl!("dialog-compare-exists"),
+        crate::fl!("dialog-compare-same-name-size"),
+        crate::fl!("dialog-compare-content-equal"),
+    ]
+}
+
 fn chk_label(idx: usize) -> String {
-    match idx {
-        0 => crate::fl!("dialog-compare-missing"),
-        1 => crate::fl!("dialog-compare-newer"),
-        _ => crate::fl!("dialog-compare-size-differs"),
-    }
+    chk_labels()[idx].clone()
 }
 
 /// 行インデックスに対応する条件の初期値を取り出す。
 fn initial_for(criteria: CompareCriteria, idx: usize) -> bool {
-    match idx {
-        0 => criteria.missing,
-        1 => criteria.newer,
-        _ => criteria.size_differs,
-    }
+    ROWS[idx].0(&criteria)
 }
 
 fn is_checked(hwnd: HWND) -> bool {
@@ -141,11 +162,18 @@ impl DialogState {
 
     /// 現在のチェック状態から条件を読み取る。
     fn read_criteria(&self) -> CompareCriteria {
-        CompareCriteria {
-            missing: is_checked(self.chk[0]),
-            newer: is_checked(self.chk[1]),
-            size_differs: is_checked(self.chk[2]),
+        let mut criteria = CompareCriteria {
+            missing: false,
+            newer: false,
+            size_differs: false,
+            exists: false,
+            same_name_size: false,
+            content_equal: false,
+        };
+        for (idx, &(_, set)) in ROWS.iter().enumerate() {
+            set(&mut criteria, is_checked(self.chk[idx]));
         }
+        criteria
     }
 }
 
