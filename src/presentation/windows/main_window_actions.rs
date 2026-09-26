@@ -7,8 +7,8 @@ use crate::presentation::windows::window_state::{
     ArchiveEncodingController, ArchivePasswordController, FileOperationController, WindowState,
 };
 use crate::presentation::windows::window_state::{
-    MacroTarget, NavigationController, PaneLifecycleController, StatusUiController, TreeController,
-    UserCommandController,
+    MacroTarget, MenuTarget, NavigationController, PaneLifecycleController, StatusUiController,
+    TreeController, UserCommandController,
 };
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 
@@ -1225,15 +1225,21 @@ impl MainWindowActions {
                 // （帯 id は並びの位置を写しただけなので、範囲に収まっている限り範囲検査でも
                 // 防げない）。運ぶのが `MenuEntries` なので、その取り違えは型で起きない。
                 //
-                // **`patterns`（#1358）だけは掲載時に見る。** 上の「掲載時には見ない」は
-                // 「その場所では実行できない」という**環境側の**事情の話で、こちらは利用者が
-                // 「この名前のときだけ出す」と明示的に書いた条件である。余白（対象なし）では
-                // `patterns` を書いた登録は出ない。
+                // **`patterns`（#1358）と `when`（#1736）だけは掲載時に見る。** 上の
+                // 「掲載時には見ない」は「その場所では実行できない」という**環境側の**事情の
+                // 話で、こちらは利用者が「この名前・この条件のときだけ出す」と明示的に書いた
+                // ものである。余白（対象なし）では `patterns` / `when` を書いた登録は出ない。
                 let user_command_config = UserCommandController::config(state);
+                let get_selected = || state.ui.pane_manager.panes[idx].get_selected_file_items();
+                let menu_target = if has_selection {
+                    MenuTarget::selection(target_name.clone(), &get_selected)
+                } else {
+                    MenuTarget::none()
+                };
                 let user_entries = UserCommandController::context_menu_entries(
                     &user_command_config,
                     scope,
-                    target_name.as_deref(),
+                    &menu_target,
                 );
                 if !user_entries.is_empty() {
                     builder = builder.add_separator();
@@ -1430,16 +1436,18 @@ impl MainWindowActions {
                     // ノード**を選択の確定まで持ち回る（`PopupRequest` の `data`）。読み直すと、
                     // 開いている隙に設定が並べ替わったときに別の外部プロセスが起動する。
                     //
-                    // 絞り込み（#1358）の対象は**押したノードの名前**。ドライブルートのように
-                    // 名前を取れないノードでは `None`＝`patterns` を書いた登録は出ない
-                    // （`patterns` はファイル名で出し分けるための欄なので、名前の無い場所に
-                    // 一致させる意味が無い）。
+                    // 絞り込み（#1358 / #1736）の対象は**押したノードが指す場所**。名前は
+                    // ドライブルートのように取れないノードでは `None`（`patterns` を書いた
+                    // 登録は出ない——ファイル名で出し分けるための欄なので、名前の無い場所に
+                    // 一致させる意味が無い）。`when`（#1736）は場所（フォルダー）として
+                    // 合成した項目で照合するので size/日付/attr を含む条件は出ない。
                     let user_command_config = UserCommandController::config(state);
                     let node_name = vpath.file_name();
+                    let menu_target = MenuTarget::place(node_name.clone());
                     let user_entries = UserCommandController::context_menu_entries(
                         &user_command_config,
                         crate::domain::user_command::ContextMenuScope::Tree,
-                        node_name.as_deref(),
+                        &menu_target,
                     );
                     if !user_entries.is_empty() {
                         builder = builder.add_separator();
@@ -1593,8 +1601,9 @@ impl MainWindowActions {
                     // `data`）。読み直すと、開いている隙に設定が並べ替わったときに別の外部
                     // プロセスが起動する。
                     //
-                    // 絞り込み（#1358）の対象は**押したタブのフォルダー名**。ドライブルートの
-                    // ように名前を取れない場所では `None`＝`patterns` を書いた登録は出ない。
+                    // 絞り込み（#1358 / #1736）の対象は**押したタブのフォルダーそのもの**。
+                    // 名前はドライブルートのように取れない場所では `None`（`patterns` を書いた
+                    // 登録は出ない）。`when` は場所として合成した項目で照合する。
                     //
                     // 余白（`tab_index` が無い）では設定を読まない——並べないメニューのために
                     // `config.toml` の読み込みと TOML 解析を右クリックのたびに走らせない
@@ -1605,10 +1614,11 @@ impl MainWindowActions {
                     let user_entries = match &path {
                         Some(path) => {
                             let config = UserCommandController::config(state);
+                            let menu_target = MenuTarget::place(path.file_name());
                             let entries = UserCommandController::context_menu_entries(
                                 &config,
                                 crate::domain::user_command::ContextMenuScope::Tab,
-                                path.file_name().as_deref(),
+                                &menu_target,
                             );
                             if !entries.is_empty() {
                                 builder = builder.add_separator();

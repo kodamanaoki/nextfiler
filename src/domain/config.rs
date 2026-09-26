@@ -2387,8 +2387,30 @@ pub struct UserCommandConfig {
     /// **絞り込みが効くのは候補を並べる場所だけ**（`Shift+X` のランチャーと `context_menus` の
     /// 右クリックメニュー）。エイリアスやキー割当で名指しした起動は絞り込まない——利用者が
     /// その登録を名指ししている以上、対象の名前で黙って無反応にするほうが説明が付かない。
+    ///
+    /// [`when`](Self::when) とは別欄で **AND**（両方を書けば両方を満たす対象にしか出ない）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub patterns: Option<String>,
+    /// この登録を出す対象を絞る項目条件（#1736）。未設定・空欄なら**常に出す**。
+    ///
+    /// [`ItemCondition`](crate::application::item_condition::ItemCondition) の検索トークン文法
+    /// （`type:image` / `size:>1MB` / `attr:hidden` / 日付 / 名前マスク）で書く。
+    /// [`patterns`](Self::patterns)（#1358、`NameMatcher` 単体）とは**別欄で AND**——
+    /// `patterns` は名前だけの軽い絞り込み、こちらはメタデータまで含む条件式で、
+    /// アプリ内に条件を書く言語を増やさないため既存の `ItemCondition` へ揃えた（#1474）。
+    ///
+    /// 対象は `$MF` と同じ集合で、[`patterns`](Self::patterns)（押した項目 1 件の名前）とは
+    /// 違う——ランチャー・一覧の右クリックはチェック項目（無ければカーソル行）の**全件**が
+    /// 一致したときだけ出す。ツリー・タブは押したノードが指す場所を「名前＋フォルダー」として
+    /// 照合し、サイズ・日付・属性を含む条件の登録はそこには出さない（実体を読まないため）。
+    /// 対象の無い場所（一覧の余白）には出さない。
+    ///
+    /// 解析は掲載を判定するときに行い、打ち間違えた `when` 1 つのために `config.toml` 全体を
+    /// 落とさない（#1446）。**読めない値（`content:` / `tag:` などしか書いていない等、
+    /// `ItemCondition` が空になる）は絞り込みなしとして扱う**——`patterns` の空白のみと同じ
+    /// 寛容さで、直す手掛かりが無くなる事故を避ける。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub when: Option<String>,
     /// この登録を出す右クリックメニュー（#1440）。`["item", "background"]` のように書く。
     ///
     /// 未設定・空配列なら従来どおり `Shift+X` のランチャー専用で、右クリックメニューには
@@ -2446,6 +2468,14 @@ impl UserCommandConfig {
     /// パターンを打ち間違えただけで登録そのものがランチャーから消え、直す手掛かりが無くなる。
     pub fn patterns(&self) -> Option<&str> {
         Self::non_empty(self.patterns.as_deref())
+    }
+
+    /// 掲載する対象を絞る項目条件（#1736）。未設定・空欄なら `None`＝常に掲載。
+    ///
+    /// **読めるかどうか（`ItemCondition::parse` が空になるか）はここでは見ない。** `patterns`
+    /// と同じ理由で、打ち間違えただけで登録そのものが消える事故を避ける。
+    pub fn when(&self) -> Option<&str> {
+        Self::non_empty(self.when.as_deref())
     }
 
     /// チェック項目 1 件ごとに起動するか（#1345）。未設定は偽（＝#1345 以前の挙動）。
@@ -4559,6 +4589,43 @@ show_tree_view = true
                 "{desc}: パターンの有無は実行可否に関わらない"
             );
         }
+    }
+
+    /// `when`（#1736）は書けば TOML 往復で保持し、未設定なら出力にキー自体が出ない
+    /// （`skip_serializing_if` の番人）。
+    #[test]
+    fn user_command_when_round_trips_and_is_omitted_when_unset() {
+        let config = AppConfig {
+            user_commands: Some(vec![UserCommandConfig {
+                name: Some("画像".to_string()),
+                program: Some("view.exe".to_string()),
+                when: Some("type:image".to_string()),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        };
+
+        let toml_str = toml::to_string_pretty(&config).expect("serialize");
+        assert!(toml_str.contains("when"), "{toml_str}");
+        assert_eq!(
+            roundtrip(config).user_commands()[0].when(),
+            Some("type:image")
+        );
+
+        let unset = AppConfig {
+            user_commands: Some(vec![UserCommandConfig {
+                name: Some("いつでも".to_string()),
+                program: Some("tool.exe".to_string()),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        };
+        let unset_toml = toml::to_string_pretty(&unset).expect("serialize");
+        assert!(
+            !unset_toml.contains("when"),
+            "未設定なら書き出さない: {unset_toml}"
+        );
+        assert_eq!(roundtrip(unset).user_commands()[0].when(), None);
     }
 
     /// 振り分けを書いていない旧 config は「振り分けなし」（#1384 以前と同じ挙動）。

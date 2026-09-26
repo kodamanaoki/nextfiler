@@ -394,6 +394,9 @@ impl DialogState {
             args: (!args.is_empty()).then_some(args),
             working_dir: (!working_dir.is_empty()).then_some(working_dir),
             patterns: (!patterns.is_empty()).then_some(patterns),
+            // `when`（#1736）は M1 時点では編集ダイアログに欄が無いので、既存値をそのまま
+            // 保持する（無いことにして保存すると条件が黙って消える）。
+            when: self.initial.when.clone(),
             context_menus: (!context_menus.is_empty()).then_some(context_menus),
             // 外していれば `None`（＝未設定）にして config へ書かない。`Some(false)` を
             // 書くと、既定と同じ意味の行が全登録へ増えるだけになる。
