@@ -1513,6 +1513,21 @@ pub const COMMANDS: &[Command] = &[
         enabled: needs_items,
         checked: None,
     },
+    // マーク復元（#1394）。既定キーは持たない（#1379 原則1「空いているからといって配らない」）。
+    Command {
+        id: menu::IDM_MARK_RESTORE,
+        name: "mark-restore",
+        name_key: "cmd-mark-restore",
+        menu_key: Some("menu-mark-restore"),
+        glyph: None,
+        accel_key: None,
+        aliases: &["restore-selection", "reselect"],
+        in_palette: true,
+        scope: Scope::List,
+        category: Category::Selection,
+        enabled: needs_items,
+        checked: None,
+    },
     // フォルダー比較マーク（#861）。2 ペイン表示でなければハンドラーが toast で知らせるため、
     // 有効条件は他のマーク系と同じ `needs_items` に揃える。
     Command {

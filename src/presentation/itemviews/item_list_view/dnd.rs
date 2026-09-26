@@ -105,6 +105,18 @@ fn with_window_state<R>(view: HWND, f: impl FnOnce(HWND, &mut WindowState) -> R)
 /// 「押せるのに何も起きない項目」を見せないためにジェスチャーごと従来の転送に残す。
 fn begin_drag_source(view: HWND, allow_pinned_reorder: bool) {
     with_window_state(view, |_parent, state| {
+        // 一覧からのドラッグもマークを対象に取る操作なので、直前のマークを控える（#1394）。
+        // ツリーも同じ `ItemListView`（tree モード）でここを通るが、運ぶのはツリーのノードで
+        // 一覧のマークではないので控えない——控えると、マークを使っていない操作が前の世代を潰す。
+        let from_tree = state
+            .ui
+            .tree_view_state
+            .view
+            .as_ref()
+            .is_some_and(|tv| tv.get_handle() == view);
+        if !from_tree {
+            MarkMemoryController::capture(state);
+        }
         FileOperationController::clear_drag_source(state);
         if allow_pinned_reorder {
             FileOperationController::arm_pinned_drag(state, view);

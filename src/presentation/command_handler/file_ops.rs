@@ -2,7 +2,8 @@ use crate::domain::file_system::TransferPlacement::{Flat, Flatten, KeepFolders};
 use crate::presentation::components::menu;
 use crate::presentation::keyboard::binding;
 use crate::presentation::windows::window_state::{
-    NavigationController, RolesController, StatusUiController, TagController, UserCommandController,
+    MarkMemoryController, NavigationController, RolesController, StatusUiController, TagController,
+    UserCommandController,
 };
 use crate::presentation::windows::window_state::{
     WindowState, file_execute_controller::FileExecuteController,
@@ -421,6 +422,10 @@ dispatch_commands! {
         {
             lv.invert_checks();
         }
+        StatusUiController::update_status_bar(state);
+    }
+    menu::IDM_MARK_RESTORE => {
+        MarkMemoryController::restore(state);
         StatusUiController::update_status_bar(state);
     }
 

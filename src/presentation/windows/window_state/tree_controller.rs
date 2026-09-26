@@ -3383,6 +3383,7 @@ mod tests {
                 in_flight_duplicate_name: None,
                 frozen_drag_source: None,
                 pinned_drag_source: None,
+                mark_memory: None,
             },
             services: WindowServices {
                 shared: None,
