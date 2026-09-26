@@ -143,6 +143,55 @@ pub fn scope_witness(current: &VirtualPath, item: &FileItem) -> Option<String> {
     item_canonical_url(current, item)
 }
 
+/// 検索結果（`search://`）の 1 項目を**複製する先**——その項目自身の親フォルダー（#2261）。
+/// 導出できない、または複製先にすべきでない場所なら `None`。
+///
+/// 複製はカレントへ置く操作だが、検索結果のカレントはどこも指さない合成ロケーションなので、
+/// 通常ビューと同じ規則（`pane.get_current_path()`）を使うと壊れる。ここでは行の側から
+/// 「元あった場所」を求め、そこを複製先にする。
+///
+/// - **ごみ箱を基点にした検索**（[`VirtualPath::is_recycle_bin`]）は `None`。ごみ箱の中へは
+///   複製を作れない。
+/// - **フラット ID のクラウド**（Google Drive / Box）は行の `path` に祖先が無く
+///   （`gdrive://{id}`）、`sibling_from_fs_path` では親を復元できない。[`scope_witness`] と
+///   同じ理由で**列挙が運んだ所在ロケーション**（[`RelativeLocation::location`]）を読む。
+///   `relative_dir` が `None` なら基点直下（`scope_witness` と同じ既存の契約）として基点
+///   そのもの。運ばれていれば `location()` の値、運ばれていても組めなかった（`location()` が
+///   `None`）なら `None` のまま伝える。
+///
+///   **例外: Box のサーバーサイド検索で `path_collection` を欠いた応答の項目は、基点へ
+///   複製される。** `search_relative_dir` はその応答でも基点直下と同じ `None` を返し、ここ
+///   では区別できない。`scope_witness` ではこの曖昧さが結果を変えない（用途が
+///   `is_key_at_or_under` だけ）が、書き込み先では変える。`path_collection` を要求して
+///   返らないのは Box の想定外応答（`ancestor_folder_ids` の検索では通常載る）なので、
+///   producer 側で区別できるようにするまではこの例外を契約として明記する。
+/// - **それ以外**（階層パスの FS）は行の `item.path` そのものから親が確実に出せる
+///   （Graph / Dropbox のサーバー検索は所在ロケーションを載せないことがあるが、階層パスは
+///   `split_child` で親境界パスが求まるので、そちらに頼らずに済む）。[`split_child`] で
+///   親の境界パスを切り出し、基点から [`VirtualPath::sibling_from_fs_path`] で正規化する。
+pub fn search_hit_parent(current: &VirtualPath, item: &FileItem) -> Option<VirtualPath> {
+    let VirtualPath::Search { base, .. } = current else {
+        return None;
+    };
+    if base.is_recycle_bin() {
+        return None;
+    }
+    if matches!(
+        **base,
+        VirtualPath::GoogleDrive { .. } | VirtualPath::Box { .. }
+    ) {
+        return match item.relative_dir.as_ref() {
+            None => Some(base.as_ref().clone()),
+            Some(rel) => rel.location().cloned(),
+        };
+    }
+    let (parent, _name) = crate::domain::fs_boundary_path::split_child(&item.path);
+    if parent.as_os_str().is_empty() {
+        return None;
+    }
+    Some(base.sibling_from_fs_path(&parent))
+}
+
 /// 項目が「別の場所の実体」を指す合成一覧か（`pinned://` / 検索結果 / `tag://{id}`）。
 ///
 /// 足し忘れると、集約ビュー上で付けたタグが `join` 由来のゴミキーへ入り、元の場所では
@@ -970,5 +1019,89 @@ mod tests {
             rebase_identity_key(&sibling, &from, &physical(r"D:\x").to_canonical_url()),
             None
         );
+    }
+
+    // ---- 検索結果からの複製先（#2261） ----
+
+    /// ローカル基点: 行の境界パスから親を直接切り出す。`relative_dir` が無くても組める。
+    #[test]
+    fn search_hit_parent_uses_the_rows_own_path_on_a_local_base() {
+        let base = physical(r"C:\base");
+        let current = search_over(&base);
+        let row = item("a.txt", r"C:\base\sub\a.txt");
+        assert_eq!(
+            search_hit_parent(&current, &row),
+            Some(physical(r"C:\base\sub"))
+        );
+    }
+
+    /// SFTP 基点: 階層パスなので親は行の境界パスから求まる。
+    #[test]
+    fn search_hit_parent_uses_the_rows_own_path_on_an_sftp_base() {
+        let base = VirtualPath::Sftp {
+            host: "example.com".into(),
+            port: 22,
+            user: "alice".into(),
+            path: "/home/alice".into(),
+        };
+        let current = search_over(&base);
+        let row = item("a.txt", "/home/alice/sub/a.txt");
+        assert_eq!(
+            search_hit_parent(&current, &row),
+            Some(VirtualPath::Sftp {
+                host: "example.com".into(),
+                port: 22,
+                user: "alice".into(),
+                path: "/home/alice/sub".into(),
+            })
+        );
+    }
+
+    /// Google Drive 基点で所在ロケーションが運ばれていれば、それが複製先になる。
+    #[test]
+    fn search_hit_parent_uses_the_carried_location_on_a_flat_id_base() {
+        let base = VirtualPath::from_string("gdrive://root:Google%20Drive");
+        let current = search_over(&base);
+        let dir = base
+            .google_drive_child("fld123", "報告")
+            .expect("Google Drive の子");
+        let row = located(item("a.txt", "gdrive://abc123"), Some(dir.clone()));
+        assert_eq!(search_hit_parent(&current, &row), Some(dir));
+    }
+
+    /// Google Drive 基点で `relative_dir` が `None`（＝基点直下）なら、複製先は基点そのもの。
+    #[test]
+    fn search_hit_parent_falls_back_to_the_base_when_relative_dir_is_absent() {
+        let base = VirtualPath::from_string("gdrive://root:Google%20Drive");
+        let current = search_over(&base);
+        let row = item("a.txt", "gdrive://abc123");
+        assert_eq!(search_hit_parent(&current, &row), Some(base));
+    }
+
+    /// Google Drive 基点で所在は運ばれているが `location()` が組めていなければ `None`。
+    #[test]
+    fn search_hit_parent_is_none_when_the_carried_location_is_missing() {
+        let base = VirtualPath::from_string("gdrive://root:Google%20Drive");
+        let current = search_over(&base);
+        let row = located(item("a.txt", "gdrive://abc123"), None);
+        assert_eq!(search_hit_parent(&current, &row), None);
+    }
+
+    /// ごみ箱を基点にした検索では複製先を組まない。
+    #[test]
+    fn search_hit_parent_is_none_over_the_recycle_bin() {
+        let base =
+            VirtualPath::Shell(crate::domain::virtual_path::RECYCLE_BIN_PARSING_NAME.to_string());
+        let current = search_over(&base);
+        let row = item("a.txt", r"C:\$Recycle.Bin\S-1-5-21\$Ra.txt");
+        assert_eq!(search_hit_parent(&current, &row), None);
+    }
+
+    /// 検索結果でないカレントでは `None`。
+    #[test]
+    fn search_hit_parent_is_none_outside_a_search_view() {
+        let current = physical(r"C:\work");
+        let row = item("a.txt", r"C:\work\a.txt");
+        assert_eq!(search_hit_parent(&current, &row), None);
     }
 }

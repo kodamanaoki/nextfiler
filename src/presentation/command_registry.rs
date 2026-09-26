@@ -235,6 +235,18 @@ pub struct CommandContext {
     /// 判定はカレントパスの形だけを見る（`VirtualPath::is_recycle_bin`）ので、選択が動くたびに
     /// 通るホットパス（#1266）へ入れても FS へは触らない。
     pub in_recycle_bin: bool,
+    /// アクティブペインのカレントが**検索結果**（`VirtualPath::Search`）で、かつごみ箱を
+    /// 基点にしたものではない（#2261）。
+    ///
+    /// 複製（`needs_duplicatable_target`）だけが見る。検索結果は [`has_real_dest`](Self::has_real_dest)
+    /// が偽（実体のある単一の宛先を持たない）だが、複製先は項目ごとの元の親フォルダーに決まる
+    /// ため、`has_real_dest` の代わりにこちらで有効化する。ごみ箱を基点にした検索を除くのは、
+    /// 複製先が導けない（`search_hit_parent` が `None` を返す）ため——押しても実行側の
+    /// トースト止まりになる。
+    ///
+    /// 判定はカレントパスの形だけを見る（`VirtualPath::is_recycle_bin` / `Search`）ので、
+    /// 選択が動くたびに通るホットパス（#1266）へ入れても FS へは触らない。
+    pub in_search_view: bool,
     /// アクティブタブのナビゲーション履歴に戻り先がある（#900）。
     pub can_go_back: bool,
     /// アクティブタブのナビゲーション履歴に進み先がある（#900）。
@@ -460,13 +472,17 @@ fn needs_local_folder(ctx: &CommandContext) -> bool {
 fn needs_real_dest_target(ctx: &CommandContext) -> bool {
     ctx.has_target && ctx.has_real_dest
 }
-/// 操作対象があり、それを書き換えられ（[`needs_writable_target`]）、かつ実体のある宛先を
-/// 持つときだけ有効（複製, #2256）。
+/// 操作対象があり、それを書き換えられ（[`needs_writable_target`]）、かつ複製先を持つときだけ
+/// 有効（複製, #2256 / #2261）。
 ///
-/// 複製先は対象と同じフォルダー（アクティブペインのカレント）なので、`has_real_dest` まで
-/// 見るのは検索結果ロケーション（`search://`）のため——[`needs_writable_real_dest`] と同じ理由。
-fn needs_writable_real_dest_target(ctx: &CommandContext) -> bool {
-    needs_writable_target(ctx) && ctx.has_real_dest
+/// 複製先は通常ビューでは対象と同じフォルダー（アクティブペインのカレント）なので、
+/// `has_real_dest` まで見るのは検索結果ロケーション（`search://`）が実体を持たないため
+/// ——[`needs_writable_real_dest`] と同じ理由。ただし検索結果は**別の複製先を持つ**
+/// （各項目の元の親フォルダー、#2261）ので、`has_real_dest` が偽でも
+/// [`CommandContext::in_search_view`] が真ならここは通す。タグの横断集約（`tag://{id}`）は
+/// `in_search_view` が偽のままなので、`has_real_dest` が偽の限り引き続き無効になる。
+fn needs_duplicatable_target(ctx: &CommandContext) -> bool {
+    needs_writable_target(ctx) && (ctx.has_real_dest || ctx.in_search_view)
 }
 /// ごみ箱を開いていて、かつ操作対象があるときだけ有効（復元, #1326）。
 ///
@@ -2004,7 +2020,7 @@ pub const COMMANDS: &[Command] = &[
         in_palette: true,
         scope: Scope::Any,
         category: Category::FileOps,
-        enabled: needs_writable_real_dest_target,
+        enabled: needs_duplicatable_target,
         checked: None,
     },
     Command {
@@ -4085,6 +4101,10 @@ mod tests {
             local_dest: true,
             // ごみ箱を開いている状態（#1326）。復元系はここが偽だと無効になる。
             in_recycle_bin: true,
+            // 検索結果ロケーション（#2261）は `has_real_dest: true` の「揃った状態」とは
+            // 両立しない——普通のフォルダーを開いている前提で、複製は `has_real_dest` だけで
+            // 有効になる。分岐は専用テストで崩す（`cross_fs_listing` と同じ扱い）。
+            in_search_view: false,
             can_go_back: true,
             can_go_forward: true,
             tree_visible: true,
@@ -4718,7 +4738,8 @@ mod tests {
     fn writing_into_the_current_folder_needs_a_real_destination() {
         // 検索結果ロケーション（#482）は base FS 由来で writable == true になるが、書き込み先の
         // 実体を持たない。実行時は必ず拒否されるので、メニュー側でも無効にする
-        // （#873 レビュー P2 / #2256）。
+        // （#873 レビュー P2 / #2256）。ここは検索結果ではない（`in_search_view: false`）
+        // ——タグの横断集約（`tag://{id}`）のように、実体もこちらも無い場所を表す。
         let ctx = CommandContext {
             has_real_dest: false,
             ..full()
@@ -4727,15 +4748,30 @@ mod tests {
         // 分割・結合も出力先はアクティブペインのカレントなので同じ条件で無効にする（#868）。
         assert!(!enabled(menu::IDM_FILE_SPLIT, &ctx));
         assert!(!enabled(menu::IDM_FILE_JOIN, &ctx));
-        // 新規フォルダー / 新規ファイル / 選択項目をまとめて新規フォルダーへ / 複製も
+        // 新規フォルダー / 新規ファイル / 選択項目をまとめて新規フォルダーへは
         // カレント（またはそれと同じ場所）が宛先なので同じ条件で無効にする（#2256）。
         assert!(!enabled(menu::IDM_DIR_NEW, &ctx));
         assert!(!enabled(menu::IDM_DIR_NEW_WITH_SELECTION, &ctx));
         assert!(!enabled(menu::IDM_FILE_NEW, &ctx));
+        // 複製もタグ集約では宛先が組めないので無効（#2261）。
         assert!(!enabled(menu::IDM_FILE_DUPLICATE, &ctx));
         // 実体のある宛先を要求しないコピー・圧縮は影響を受けない。
         assert!(enabled(menu::IDM_CLIPBOARD_COPY, &ctx));
         assert!(enabled(menu::IDM_FILE_COMPRESS, &ctx));
+
+        // **検索結果**（`in_search_view: true`）は複製先が各項目の元の親フォルダーに決まる
+        // ため、`has_real_dest` が偽でも複製だけは有効にする（#2261）。作成系は宛先が
+        // カレントそのもの（どこも指さない合成ロケーション）なので、検索結果でも無効のまま。
+        let search_ctx = CommandContext {
+            has_real_dest: false,
+            in_search_view: true,
+            ..full()
+        };
+        assert!(enabled(menu::IDM_FILE_DUPLICATE, &search_ctx));
+        assert!(!enabled(menu::IDM_CLIPBOARD_PASTE, &search_ctx));
+        assert!(!enabled(menu::IDM_DIR_NEW, &search_ctx));
+        assert!(!enabled(menu::IDM_DIR_NEW_WITH_SELECTION, &search_ctx));
+        assert!(!enabled(menu::IDM_FILE_NEW, &search_ctx));
     }
 
     /// 分割・結合は対象が無ければ無効（実体のある宛先だけでは足りない）。

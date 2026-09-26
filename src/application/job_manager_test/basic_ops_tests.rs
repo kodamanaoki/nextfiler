@@ -905,16 +905,18 @@ fn test_update_timestamps_partial_failure_reports_applied_subset() {
     assert_eq!(applied, vec![&a], "成功した 1 件目だけが適用済み");
 }
 
-/// `(複製元, 表示名, 生成する名前)` から投入用の項目を組む（#1427）。
+/// `(複製元, 表示名, 生成する名前)` から投入用の項目を組む（#1427）。複製先は複製元の親
+/// フォルダー——このファイルのテストはすべて複製元と同じ親を宛先に使う通常ビューの形。
 fn dup_item(source: &str, new_name: &str) -> crate::application::job_manager::DuplicateItem {
+    let source = PathBuf::from(source);
+    let dest_dir = crate::domain::virtual_path::VirtualPath::from_physical(
+        source.parent().unwrap().to_path_buf(),
+    );
     crate::application::job_manager::DuplicateItem {
-        source: PathBuf::from(source),
-        display_name: PathBuf::from(source)
-            .file_name()
-            .unwrap()
-            .to_string_lossy()
-            .into_owned(),
+        display_name: source.file_name().unwrap().to_string_lossy().into_owned(),
+        source,
         new_name: new_name.to_string(),
+        dest_dir,
     }
 }
 
@@ -929,7 +931,6 @@ fn test_request_duplicate_item() {
     let new_name = "copy.txt".to_string();
     service.request_duplicate_items(
         vec![dup_item("C:\\test\\source.txt", "copy.txt")],
-        dest_dir.clone(),
         fs.clone(),
         None,
         Default::default(),
@@ -940,8 +941,9 @@ fn test_request_duplicate_item() {
     let calls = fs.get_calls();
     assert_eq!(calls.len(), 1);
     match &calls[0] {
-        CallLog::DuplicateItem(s, n) => {
+        CallLog::DuplicateItem(s, d, n) => {
             assert_eq!(s, &source);
+            assert_eq!(d, &dest_dir);
             assert_eq!(n, &new_name);
         }
         _ => panic!("Unexpected call: {:?}", calls[0]),
@@ -975,7 +977,6 @@ fn duplicate_job_processes_every_item_and_reports_created_paths() {
             dup_item(&format!("{CLOUD_DIR}/a.txt"), "a~1.txt"),
             dup_item(&format!("{CLOUD_DIR}/b.txt"), "b~1.txt"),
         ],
-        PathBuf::from(CLOUD_DIR),
         fs.clone(),
         None,
         Default::default(),
@@ -984,8 +985,10 @@ fn duplicate_job_processes_every_item_and_reports_created_paths() {
 
     let calls = fs.get_calls();
     assert_eq!(calls.len(), 2, "選んだ件数ぶん複製すること");
-    assert!(matches!(&calls[1], CallLog::DuplicateItem(s, n)
-        if s == &PathBuf::from(format!("{CLOUD_DIR}/b.txt")) && n == "b~1.txt"));
+    assert!(matches!(&calls[1], CallLog::DuplicateItem(s, d, n)
+        if s == &PathBuf::from(format!("{CLOUD_DIR}/b.txt"))
+            && d == &PathBuf::from(CLOUD_DIR)
+            && n == "b~1.txt"));
 
     let completions = notifier.completions.lock().unwrap();
     assert!(completions[0].1.is_ok());
@@ -1035,7 +1038,6 @@ fn duplicate_job_keeps_going_after_a_failure_and_names_the_skipped() {
             dup_item("C:\\test\\a.txt", "a~1.txt"),
             dup_item("C:\\test\\b.txt", "b~1.txt"),
         ],
-        PathBuf::from("C:\\test"),
         fs.clone(),
         None,
         Default::default(),
@@ -1081,7 +1083,6 @@ fn duplicate_job_stops_inside_an_item_when_cancelled() {
             dup_item("C:\\test\\a.txt", "a~1.txt"),
             dup_item("C:\\test\\b.txt", "b~1.txt"),
         ],
-        PathBuf::from("C:\\test"),
         fs.clone(),
         None,
         Default::default(),
@@ -1090,7 +1091,7 @@ fn duplicate_job_stops_inside_an_item_when_cancelled() {
 
     let calls = fs.get_calls();
     assert_eq!(calls.len(), 1, "1 件目の内部で止まり 2 件目へ進まないこと");
-    assert!(matches!(&calls[0], CallLog::DuplicateItem(s, n)
+    assert!(matches!(&calls[0], CallLog::DuplicateItem(s, _, n)
         if s == &PathBuf::from("C:\\test\\a.txt") && n == "a~1.txt"));
 
     let completions = notifier.completions.lock().unwrap();
@@ -1124,7 +1125,6 @@ fn duplicate_job_records_the_partial_product_of_a_cancelled_item() {
 
     service.request_duplicate_items(
         vec![dup_item("C:\\test\\dir", "dir~1")],
-        PathBuf::from("C:\\test"),
         fs.clone(),
         None,
         Default::default(),
@@ -1163,7 +1163,6 @@ fn duplicate_job_surfaces_the_original_error_when_nothing_was_created() {
 
     service.request_duplicate_items(
         vec![dup_item("C:\\test\\a.txt", "a~1.txt")],
-        PathBuf::from("C:\\test"),
         fs.clone(),
         None,
         Default::default(),
@@ -1191,16 +1190,152 @@ fn duplicate_request_with_no_items_is_not_submitted() {
 
     assert!(
         service
-            .request_duplicate_items(
-                vec![],
-                PathBuf::from("C:\\test"),
-                fs.clone(),
-                None,
-                Default::default(),
-            )
+            .request_duplicate_items(vec![], fs.clone(), None, Default::default(),)
             .is_none()
     );
     assert!(fs.get_calls().is_empty());
+}
+
+/// `(複製元, 生成する名前, 複製先)` から投入用の項目を組む——`dup_item` と違い、複製先を
+/// 明示的に指定できる（検索結果からの複製のように親が複製元と一致しない項目を作るため, #2261）。
+fn dup_item_to(
+    source: &str,
+    new_name: &str,
+    dest_dir: &str,
+) -> crate::application::job_manager::DuplicateItem {
+    let source = PathBuf::from(source);
+    crate::application::job_manager::DuplicateItem {
+        display_name: source.file_name().unwrap().to_string_lossy().into_owned(),
+        source,
+        new_name: new_name.to_string(),
+        dest_dir: crate::domain::virtual_path::VirtualPath::from_physical(PathBuf::from(dest_dir)),
+    }
+}
+
+/// #2261: 項目ごとに違う宛先へ複製すること。全項目を 1 つの `dest_dir` へまとめて渡していた
+/// 頃の実装へ戻す変異では、2 件目が 1 件目の宛先へ複製されて赤になる。
+#[test]
+fn each_item_is_duplicated_into_its_own_dest_dir() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let notifier = Arc::new(CapturingFileOperationNotifier::new());
+    let service = JobManager::new(notifier.clone());
+
+    service.request_duplicate_items(
+        vec![
+            dup_item_to("C:\\a\\x.txt", "x~1.txt", "C:\\a"),
+            dup_item_to("C:\\b\\x.txt", "x~1.txt", "C:\\b"),
+        ],
+        fs.clone(),
+        None,
+        Default::default(),
+    );
+    notifier.wait_for_completion(file_op::DUPLICATE_ITEM);
+
+    let calls = fs.get_calls();
+    assert_eq!(calls.len(), 2);
+    assert!(matches!(&calls[0], CallLog::DuplicateItem(s, d, n)
+        if s == &PathBuf::from("C:\\a\\x.txt") && d == &PathBuf::from("C:\\a") && n == "x~1.txt"));
+    assert!(matches!(&calls[1], CallLog::DuplicateItem(s, d, n)
+        if s == &PathBuf::from("C:\\b\\x.txt") && d == &PathBuf::from("C:\\b") && n == "x~1.txt"));
+}
+
+/// 宛先の第 1 階層（`C:\a` / `C:\b`）ごとに違う `ResourceKey::Volume` を宣言する FS。
+/// `MockFileSystem` は `resource_key` を宣言しない（既定 `None` → `Instance`、常に 1 つに
+/// 畳まる）ので、実在のローカル FS がボリュームごとに分けるのと同じ状況を作るための代役。
+struct PerTopSegmentVolumeFs(MockFileSystem);
+
+impl FileSystem for PerTopSegmentVolumeFs {
+    fn list_directory(
+        &self,
+        path: &Path,
+        sink: &mut dyn crate::domain::file_system::ListingSink,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<(), AppError> {
+        self.0.list_directory(path, sink, cancel)
+    }
+    fn exists(&self, path: &Path) -> bool {
+        self.0.exists(path)
+    }
+    fn list_drives(&self) -> Result<Vec<String>, AppError> {
+        self.0.list_drives()
+    }
+    fn get_item(&self, path: &Path) -> Result<crate::domain::FileItem, AppError> {
+        self.0.get_item(path)
+    }
+    fn resource_key(&self, path: &Path) -> Option<ResourceKey> {
+        // ボリュームを解決できない場所（subst・ジャンクション先など）の代役。
+        if path.starts_with("C:\\unresolved") {
+            return Some(ResourceKey::All);
+        }
+        let top: Vec<u16> = path
+            .components()
+            .take(3)
+            .collect::<PathBuf>()
+            .to_string_lossy()
+            .encode_utf16()
+            .collect();
+        Some(ResourceKey::Volume(top))
+    }
+    fn as_writable(&self) -> Option<&dyn crate::domain::file_system::WritableFileSystem> {
+        Some(&self.0)
+    }
+}
+
+/// #2261: `resource_keys` は宛先が複数あれば両方を含み、同じ宛先が複数件あっても重複しない
+/// こと。重複したまま予約すると同じ資源キーを持つはずのジョブどうしが誤って並走したり、
+/// 逆に無関係な資源まで直列化したりする。
+#[test]
+fn resource_keys_cover_every_destination() {
+    let fs: Arc<dyn FileSystem> = Arc::new(PerTopSegmentVolumeFs(MockFileSystem::new(vec![])));
+    let job = DuplicateJob {
+        items: vec![
+            dup_item_to("C:\\a\\x.txt", "x~1.txt", "C:\\a"),
+            dup_item_to("C:\\b\\x.txt", "x~1.txt", "C:\\b"),
+            dup_item_to("C:\\b\\y.txt", "y~1.txt", "C:\\b"),
+        ],
+        fs: fs.clone(),
+        hwnd: None,
+        acl: Default::default(),
+    };
+    let keys = job.resource_keys();
+    assert_eq!(keys.len(), 2, "宛先 2 つぶんのキーに畳むこと: {keys:?}");
+    let expected_a =
+        crate::domain::file_system::resource_key_of(fs.as_ref(), &PathBuf::from("C:\\a"));
+    let expected_b =
+        crate::domain::file_system::resource_key_of(fs.as_ref(), &PathBuf::from("C:\\b"));
+    assert!(
+        keys.iter()
+            .any(|k| crate::application::job_manager::scheduler::conflicts(k, &expected_a)),
+        "C:\\a 宛のキーが無い: {keys:?}"
+    );
+    assert!(
+        keys.iter()
+            .any(|k| crate::application::job_manager::scheduler::conflicts(k, &expected_b)),
+        "C:\\b 宛のキーが無い: {keys:?}"
+    );
+}
+
+/// #2261: 宛先の 1 つでもボリュームを解決できなければ（`All`）、ジョブ全体が `All` になる
+/// こと。`conflicts` で重複を判定すると `All` は何とでも競合するので、**先に別のキーが入って
+/// いると `All` のほうが捨てられ**、解決できなかった宛先を使う別のジョブと並走する
+/// （`transfer_keys` が 2026-09-13 に実機で踏んだ形）。`All` を 2 件目以降に置くのが要点。
+#[test]
+fn resource_keys_fall_back_to_all_when_a_later_destination_is_unresolved() {
+    let fs: Arc<dyn FileSystem> = Arc::new(PerTopSegmentVolumeFs(MockFileSystem::new(vec![])));
+    let job = DuplicateJob {
+        items: vec![
+            dup_item_to("C:\\a\\x.txt", "x~1.txt", "C:\\a"),
+            dup_item_to("C:\\unresolved\\y.txt", "y~1.txt", "C:\\unresolved"),
+        ],
+        fs,
+        hwnd: None,
+        acl: Default::default(),
+    };
+    let keys = job.resource_keys();
+    assert!(
+        matches!(keys.as_slice(), [ResourceKey::All]),
+        "解決できない宛先が 1 つでもあればジョブ全体を All にすること: {keys:?}"
+    );
 }
 
 #[test]

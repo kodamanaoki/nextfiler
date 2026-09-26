@@ -6777,9 +6777,15 @@ impl FileOperationController {
     /// `src.parent()` から複製先を導出するため）。自己包含にならないのでエラーもトーストも
     /// 出ずに完走し、複製物はカレントの一覧に現れない（#1103）。
     ///
+    /// **検索結果（`search://`）では複製先が項目ごとに違う**（#2261）。カレント
+    /// （どこも指さない合成ロケーション）ではなく、各項目の元の親フォルダー
+    /// （[`search_hit_parent`]）へ複製する。1 件でも親を決められなければ何も投入しない。
+    /// タグの横断集約（`tag://{id}`）は従来どおり弾く（#2256）。
+    ///
     /// [`Pane::get_selected_file_items`]: crate::presentation::components::pane::Pane::get_selected_file_items
     /// [`DuplicateNameResolveJob`]: crate::application::job_manager::DuplicateNameResolveJob
     /// [`duplicate_item`]: crate::domain::WritableFileSystem::duplicate_item
+    /// [`search_hit_parent`]: crate::application::navigator::search_hit_parent
     pub fn handle_duplicate_file(state: &mut WindowState, active_idx: usize) {
         // 直前の解決が未完了なら破棄する（どのペインの分でも。待ちは 1 個しか持たないので、
         // 残しても受信側で捨てられる）。連打で入力ダイアログが後から次々開くのを防ぐ。
@@ -6803,24 +6809,52 @@ impl FileOperationController {
         // `Self::get_selected_items` は使わない——ツリーにフォーカスがあるときの対象は
         // ツリーのノードで、それを下の `pane.get_current_fs()` と組ませると #1545 の
         // 「対象と FS の取り違え」を作ることになる（複製はもともとペイン固定）。
-        let items = pane.get_selected_items();
-        if items.is_empty() {
+        //
+        // 検索結果（`search://`）では宛先を項目ごとに組む必要があるため（#2261）、
+        // `FileItem` のまま（`relative_dir` を保ったまま）採る。
+        let current = pane.get_current_path().clone();
+        let file_items = pane.get_selected_file_items();
+        if file_items.is_empty() {
             LayoutController::restore_focus(state);
             return;
         }
-        // 複製先は「いま開いているフォルダー」。GD のフラット ID パス (`gdrive://{id}`) では
-        // `src.parent()` が複製先を導けないため、現在ディレクトリを明示的に渡す。複製先も
-        // FS 境界のパスで渡す（接続型で正規 URL になるのを避ける）。
-        let dest_dir = pane.get_current_path().fs_boundary_path();
         let (view_id, fs) = (pane.active_tab().view_id, pane.get_current_fs());
-        // 複製先が読み取り専用（アーカイブ等）なら作れない（#1328）。一意名の解決ジョブを投げる
-        // **前**に弾く——通すと名前を訊くダイアログまで開いてから失敗する。
-        //
-        // 検索結果などの合成ビューも同じく弾く（#2256）。検索結果からの複製は各項目の親へ組む
-        // 必要があり、その解決は別 Issue とする。
-        if !Self::real_dest_or_warn(state, active_idx, &fs) {
-            return;
-        }
+        // 複製先は「いま開いているフォルダー」。GD のフラット ID パス (`gdrive://{id}`) では
+        // `src.parent()` が複製先を導けないため、現在ディレクトリを明示的に渡す。項目ごとに
+        // 持つのは、検索結果からの複製が項目ごとに親フォルダーを違えるため（#2261）——通常
+        // ビューでは全項目が同じ値になる。
+        let items: Vec<(PathBuf, String, VirtualPath)> =
+            if matches!(current, VirtualPath::Search { .. }) {
+                // 検索結果ビュー: 複製先は各項目の親フォルダー（#2261）。1 件でも決められなければ
+                // 何も投入せず中止する——一部だけ違うフォルダーへ黙って複製すると、選んだ集合と
+                // 実際に複製されたものがずれる（`sources_writable_or_warn` と同じ「全部か無しか」）。
+                //
+                // 読み取り専用（アーカイブ基点の検索等, #1328）の判定を**先に**行う。書庫直下の
+                // 項目は境界パスに親が無く宛先を決められないので、順を逆にすると本当の理由
+                // （読み取り専用）より先に「親を特定できない」が出る。`real_dest_or_warn` では
+                // なくこちらを直接使うのは、あちらが合成ビュー（`is_synthetic_view()`）を先に
+                // 弾くため——検索結果は常にそこで止まってしまう。
+                if !Self::writable_or_warn(state, &fs) {
+                    return;
+                }
+                let Some(items) = Self::search_duplicate_targets(&current, file_items) else {
+                    Self::warn_and_restore(state, crate::fl!("toast-duplicate-parent-unknown"));
+                    return;
+                };
+                items
+            } else {
+                // 複製先が読み取り専用（アーカイブ等）なら作れない（#1328）。一意名の解決ジョブを
+                // 投げる**前**に弾く——通すと名前を訊くダイアログまで開いてから失敗する。
+                //
+                // タグの横断集約（`tag://{id}`）などの合成ビューも同じく弾く（#2256）。
+                if !Self::real_dest_or_warn(state, active_idx, &fs) {
+                    return;
+                }
+                file_items
+                    .into_iter()
+                    .map(|item| (item.path, item.name, current.clone()))
+                    .collect()
+            };
         let Some(jm) = state.services.job_manager.as_ref() else {
             LayoutController::restore_focus(state);
             return;
@@ -6829,10 +6863,26 @@ impl FileOperationController {
             pane_index: active_idx,
             view_id,
             items,
-            dest_dir,
             fs,
         });
         state.ui.in_flight_duplicate_name = Some((active_idx, job_id));
+    }
+
+    /// 検索結果ビューでの複製先を、選択項目ごとに組む（#2261）。宛先の導出そのものは
+    /// [`search_hit_parent`](crate::application::navigator::search_hit_parent) に任せ、
+    /// ここでは**1 件でも決められなければ全体を諦める**（`None`）規則だけを持つ——単体テスト
+    /// で宛先組み立てを直接検証できるよう、`handle_duplicate_file` から切り出した純関数。
+    fn search_duplicate_targets(
+        current: &VirtualPath,
+        items: Vec<crate::domain::FileItem>,
+    ) -> Option<Vec<(PathBuf, String, VirtualPath)>> {
+        items
+            .into_iter()
+            .map(|item| {
+                crate::application::navigator::search_hit_parent(current, &item)
+                    .map(|dest| (item.path, item.name, dest))
+            })
+            .collect()
     }
 
     /// 背景ジョブが解決した複製の一意名を受け取り、複製を投入する（#1087 / #1427）。
@@ -6872,21 +6922,15 @@ impl FileOperationController {
         }
 
         match Self::confirm_duplicate(state, payload.items) {
-            DuplicateApproval::Approved(items) => Self::submit_duplicate(
-                state,
-                window,
-                items,
-                payload.dest_dir,
-                payload.fs,
-                payload.pane_index,
-            ),
+            DuplicateApproval::Approved(items) => {
+                Self::submit_duplicate(state, window, items, payload.fs, payload.pane_index)
+            }
             // 複数件の確認（#1924）。`MessageBoxW` も OS の中で `AppMessage` を配送するので、
             // 名前入力と同じく投函する（#1957）。
             DuplicateApproval::AskConfirm(items) => Self::post_modal(
                 window,
                 ModalDialogKind::DuplicateConfirm {
                     items,
-                    dest_dir: payload.dest_dir,
                     fs: payload.fs,
                     pane_index: payload.pane_index,
                 },
@@ -6897,7 +6941,6 @@ impl FileOperationController {
                 window,
                 ModalDialogKind::DuplicateName {
                     item: Box::new(item),
-                    dest_dir: payload.dest_dir,
                     fs: payload.fs,
                     pane_index: payload.pane_index,
                 },
@@ -6906,8 +6949,9 @@ impl FileOperationController {
         }
     }
 
-    /// 複製のタグ追従計画（#1319）。複製元と複製先は同じフォルダーなので、宛先も出所も
-    /// 投入元ペインの現在地。
+    /// 複製のタグ追従計画（#1319）。通常ビューでは複製元と複製先は同じフォルダー（投入元
+    /// ペインの現在地）だが、宛先は**項目ごと**に持つ（#2261）——検索結果からの複製は項目ごとに
+    /// 親フォルダーが違うため。
     ///
     /// `fs` は**ジョブへ渡すのと同じ** FS（#2073）。実績（`TransferUndoInfo::item_src_fs`）は
     /// `DuplicateJob::fs` で返るので、表の鍵もそれと同じ値から組む——ペインから引き直すと、
@@ -6928,9 +6972,7 @@ impl FileOperationController {
             .panes
             .get(pane_index)?
             .get_current_path();
-        Some(crate::application::tag_follow::TagFollowPlan::Transfer {
-            is_move: false,
-            dest_dir: listing.clone(),
+        Some(crate::application::tag_follow::TagFollowPlan::Duplicate {
             sources: crate::application::tag_follow::TagSourceKeys::single_fs(
                 fs.clone(),
                 crate::application::tag_follow::source_keys(
@@ -6940,7 +6982,10 @@ impl FileOperationController {
                         .map(|i| (i.source.as_path(), i.display_name.as_str())),
                 ),
             ),
-            rel_dirs: std::collections::HashMap::new(),
+            dest_dirs: items
+                .iter()
+                .map(|i| (i.source.clone(), i.dest_dir.clone()))
+                .collect(),
         })
     }
 
@@ -6995,7 +7040,6 @@ impl FileOperationController {
     pub(crate) unsafe fn confirm_duplicate_and_submit(
         window: HWND,
         items: Vec<crate::application::job_manager::DuplicateItem>,
-        dest_dir: PathBuf,
         fs: std::sync::Arc<dyn crate::domain::FileSystem>,
         pane_index: usize,
     ) {
@@ -7019,7 +7063,7 @@ impl FileOperationController {
             LayoutController::restore_focus(state);
             return;
         }
-        Self::submit_duplicate(state, window, items, dest_dir, fs, pane_index);
+        Self::submit_duplicate(state, window, items, fs, pane_index);
     }
 
     /// 複製名の入力ダイアログを開く（[`ModalDialogKind::DuplicateName`] の配送先, #1942）。
@@ -7033,7 +7077,6 @@ impl FileOperationController {
     pub(crate) unsafe fn open_duplicate_name(
         window: HWND,
         item: crate::application::job_manager::DuplicateItem,
-        dest_dir: PathBuf,
         fs: std::sync::Arc<dyn crate::domain::FileSystem>,
         pane_index: usize,
     ) {
@@ -7069,7 +7112,7 @@ impl FileOperationController {
             return;
         };
         let items = vec![crate::application::job_manager::DuplicateItem { new_name, ..item }];
-        Self::submit_duplicate(state, window, items, dest_dir, fs, pane_index);
+        Self::submit_duplicate(state, window, items, fs, pane_index);
     }
 
     /// 承認済みの複製を投入する（#1427）。
@@ -7077,7 +7120,6 @@ impl FileOperationController {
         state: &mut WindowState,
         window: HWND,
         items: Vec<crate::application::job_manager::DuplicateItem>,
-        dest_dir: PathBuf,
         fs: std::sync::Arc<dyn crate::domain::FileSystem>,
         pane_index: usize,
     ) {
@@ -7096,13 +7138,12 @@ impl FileOperationController {
         let pending =
             crate::presentation::windows::window_state::undo_controller::PendingDuplicate {
                 fs: fs.clone(),
-                dest_dir: dest_dir.clone(),
                 items: items.clone(),
             };
         // 複製はコピーなので、生成物にも出所のタグを付ける（#1319）。
         //
-        // 宛先はペインの**現在地**を読んでよい。`view_id` はタブごとの id でナビゲーションでは
-        // 変わらないが、投入元ペインが移動した時点で `NavigationController` が
+        // 宛先は項目ごとの `dest_dir`（#2261）。出所キーを組む一覧はペインの**現在地**を読んで
+        // よい。`view_id` はタブごとの id でナビゲーションでは変わらないが、投入元ペインが移動した時点で `NavigationController` が
         // `in_flight_duplicate_name` を捨てて解決ジョブをキャンセルするので、冒頭の `job_id`
         // 照合を通った時点で「投入時と同じ場所」が確定している。
         let follow = Self::duplicate_tag_follow(state, pane_index, &fs, &items);
@@ -7122,7 +7163,7 @@ impl FileOperationController {
         let job_id = Self::with_job_manager_history(
             state,
             Some(JobHistoryContext::ForwardDuplicate(pending)),
-            |jm| jm.request_duplicate_items(items, dest_dir, fs, Some(window.into()), copy_acl),
+            |jm| jm.request_duplicate_items(items, fs, Some(window.into()), copy_acl),
         );
         if let (Some(id), Some(plan)) = (job_id, follow) {
             UndoController::register_tag_follow(state, id, plan);
@@ -7994,7 +8035,7 @@ impl FileOperationController {
         false
     }
 
-    /// 作成・複製の「最後の砦」。`pane_index` のペインのカレントが合成ビュー（検索結果・タグ
+    /// 新規作成の「最後の砦」。`pane_index` のペインのカレントが合成ビュー（検索結果・タグ
     /// 集約など、`VirtualPath::is_synthetic_view()`）なら警告トーストを出して偽を返す。合成
     /// ビューでなければ [`Self::writable_or_warn`] で読み取り専用（アーカイブ等）かを見る
     /// （#2256）。
@@ -8009,10 +8050,15 @@ impl FileOperationController {
     /// （分割・結合向け）と同じ。
     ///
     /// **`pane_index` は呼び出し元が対象にするペインを渡す。** アクティブペインを内部で
-    /// 引き直すと、`handle_create_file` / `handle_duplicate_file` のように呼び出し元が
-    /// `active_idx` 引数で対象ペインを受け取っている入口で、判定対象がずれる。
+    /// 引き直すと、`handle_create_file` のように呼び出し元が `active_idx` 引数で対象ペインを
+    /// 受け取っている入口で、判定対象がずれる。
     ///
-    /// メニュー側も `command_registry` の `needs_writable_real_dest` / `needs_writable_real_dest_target`
+    /// **複製（`handle_duplicate_file`）はこれを使わない**（#2261）。検索結果では複製先が
+    /// 項目ごとの親フォルダーに決まり、カレントが合成ビューであること自体は複製を禁じる理由
+    /// にならないため——`writable_or_warn` だけを直接呼ぶ。合成ビューを常に弾くのは新規作成
+    /// （宛先がカレントそのもの）だけの規則。
+    ///
+    /// メニュー側も `command_registry` の `needs_writable_real_dest` / `needs_duplicatable_target`
     /// でグレーにするが、`[keybindings]` のキーは `WM_COMMAND` を直接投げるためそこを通らない。
     fn real_dest_or_warn(
         state: &mut WindowState,
@@ -9008,11 +9054,13 @@ mod tests {
         );
     }
 
-    /// 検索結果ロケーションでは複製が投入されない（#2256）。
-    ///
-    /// 検索結果からの複製は各項目の親へ組む必要があり、その解決は別 Issue とする。
+    /// 検索結果ロケーションでは、各項目の元の親フォルダーを複製先にして名前解決ジョブが
+    /// 投入される（#2261）。宛先組み立てそのものの正確さは
+    /// `search_duplicate_targets_resolve_each_item_under_its_own_parent` と
+    /// [`crate::application::navigator::item_location`] の `search_hit_parent_*` が単体で
+    /// 検証するので、ここでは実行が通ること（拒否されないこと）を見る。
     #[test]
-    fn duplicate_in_a_search_view_submits_nothing() {
+    fn duplicate_in_a_search_view_resolves_under_each_items_parent() {
         use crate::application::job_manager::JobManager;
         use crate::tests::mocks::MockFileSystem;
         use crate::tests::mocks::MockListView;
@@ -9037,6 +9085,149 @@ mod tests {
                 None,
                 0,
             ));
+        lv.model_items
+            .lock()
+            .unwrap()
+            .push(crate::domain::FileItem::new(
+                "b.txt".to_string(),
+                PathBuf::from(r"C:\other\b.txt"),
+                crate::domain::FileType::File,
+                0,
+                None,
+                0,
+            ));
+        *lv.item_count.lock().unwrap() = 2;
+        lv.checked_indices.lock().unwrap().extend([0, 1]);
+        state.ui.pane_manager.panes[0].active_tab_mut().list_view = Some(Box::new(lv));
+
+        FileOperationController::handle_duplicate_file(&mut state, 0);
+
+        assert!(
+            state.ui.in_flight_duplicate_name.is_some(),
+            "検索結果ロケーションでも、各項目の親が決まる限り複製を投入すること"
+        );
+    }
+
+    /// 検索結果ビューの複製先は**各項目の親**で、カレント（`search://…`）ではない（#2261）。
+    /// 1 件でも親を決められなければ全体を `None` にする。
+    ///
+    /// 投入の配線は上のテストが見るが、あちらは `in_flight` しか観測できない——検索の枝で
+    /// カレントをそのまま宛先に渡す退行（この Issue が直した形そのもの）は、ここでしか落ちない。
+    #[test]
+    fn search_duplicate_targets_resolve_each_item_under_its_own_parent() {
+        use crate::domain::virtual_path::SearchQuery;
+
+        let file = |name: &str, path: &str| {
+            crate::domain::FileItem::new(
+                name.to_string(),
+                PathBuf::from(path),
+                crate::domain::FileType::File,
+                0,
+                None,
+                0,
+            )
+        };
+        let search_over = |base: VirtualPath| VirtualPath::Search {
+            base: Box::new(base),
+            query: Box::new(SearchQuery::new("a")),
+        };
+
+        let current = search_over(VirtualPath::Physical(PathBuf::from(r"C:\")));
+        let targets = FileOperationController::search_duplicate_targets(
+            &current,
+            vec![
+                file("a.txt", r"C:\docs\a.txt"),
+                file("a.txt", r"C:\other\a.txt"),
+            ],
+        )
+        .expect("ローカル基点では両方の親が決まる");
+        assert_eq!(
+            targets,
+            vec![
+                (
+                    PathBuf::from(r"C:\docs\a.txt"),
+                    "a.txt".to_string(),
+                    VirtualPath::Physical(PathBuf::from(r"C:\docs")),
+                ),
+                (
+                    PathBuf::from(r"C:\other\a.txt"),
+                    "a.txt".to_string(),
+                    VirtualPath::Physical(PathBuf::from(r"C:\other")),
+                ),
+            ]
+        );
+
+        // ごみ箱基点の検索は宛先を組まない（`search_hit_parent` が `None`）ので、全体が `None`。
+        let bin = search_over(VirtualPath::Shell(
+            crate::domain::virtual_path::RECYCLE_BIN_PARSING_NAME.to_string(),
+        ));
+        assert_eq!(
+            FileOperationController::search_duplicate_targets(
+                &bin,
+                vec![file("a.txt", r"C:\$Recycle.Bin\S-1-5-21\$Ra.txt")],
+            ),
+            None
+        );
+    }
+
+    /// タグの横断集約ロケーション（`tag://{id}`, #1318）では、検索結果と違って複製が投入
+    /// されない（#2261）。項目ごとに出所 FS が違い、複製先を組む前例が無い。
+    #[test]
+    fn duplicate_in_a_tag_view_is_still_refused() {
+        use crate::application::job_manager::JobManager;
+        use crate::application::navigator::{NavCommit, NavKind};
+        use crate::application::tag_manager::TagManager;
+        use crate::domain::tag::TagColor;
+        use crate::presentation::itemviews::tag_badges::TagState;
+        use crate::presentation::windows::window_state::pane_test_support::create_test_state_with_fs;
+        use crate::tests::mocks::service_mock::CapturingFileOperationNotifier;
+        use crate::tests::mocks::{MockFileSystem, MockListView};
+        use std::sync::Arc;
+
+        let base = Arc::new(MockFileSystem::new(vec!["C:\\"]));
+        let mut state = create_test_state_with_fs(base.clone());
+        let notifier = Arc::new(CapturingFileOperationNotifier::new());
+        state.services.file_operation_notifier = notifier.clone();
+        state.services.job_manager = Some(JobManager::new(notifier));
+
+        let store = Arc::new(TagManager::new());
+        let tag = store.create("作業中", TagColor::Red).id;
+        state.ui.tags = TagState::new(store.clone());
+        let resolver = state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .navigator
+            .location_resolver();
+        let tag_fs = Arc::new(
+            crate::infrastructure::tag_aggregate_filesystem::TagAggregateFileSystem::new(
+                store,
+                tag.clone(),
+                resolver,
+            ),
+        );
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .navigator
+            .begin_navigation(NavCommit {
+                path: VirtualPath::TagQuery {
+                    id: tag.as_str().to_string(),
+                },
+                fs: tag_fs,
+                kind: NavKind::Push,
+                target_name: None,
+            });
+
+        let lv = MockListView::new();
+        lv.model_items
+            .lock()
+            .unwrap()
+            .push(crate::domain::FileItem::new(
+                "a.txt".to_string(),
+                PathBuf::from(r"C:\docs\a.txt"),
+                crate::domain::FileType::File,
+                0,
+                None,
+                0,
+            ));
         *lv.selected_index.lock().unwrap() = Some(0);
         state.ui.pane_manager.panes[0].active_tab_mut().list_view = Some(Box::new(lv));
 
@@ -9044,12 +9235,75 @@ mod tests {
 
         assert!(
             state.ui.in_flight_duplicate_name.is_none(),
-            "検索結果ロケーションでは複製の名前解決ジョブが投入されないこと"
+            "タグ集約ロケーションでは複製の名前解決ジョブが投入されないこと"
         );
         assert!(
             base.get_calls().is_empty(),
             "基底 FS へ複製の解決要求が届いてはいけない: {:?}",
             base.get_calls()
+        );
+    }
+
+    /// 検索結果ビューでも、項目の親フォルダーを決められなければ複製を投入しない（#2261）。
+    /// Google Drive 基点で `relative_dir` は運ばれているが `location()` が組めていない項目
+    /// （サーバー検索が所在を欠く場合、`search_hit_parent` の契約どおり）を混ぜる。
+    #[test]
+    fn duplicate_in_a_search_view_refuses_when_a_parent_is_unknown() {
+        use crate::application::job_manager::JobManager;
+        use crate::application::navigator::{NavCommit, NavKind};
+        use crate::domain::file_system::RelativeLocation;
+        use crate::domain::virtual_path::SearchQuery;
+        use crate::infrastructure::search_filesystem::SearchFileSystem;
+        use crate::presentation::windows::window_state::pane_test_support::create_test_state_with_fs;
+        use crate::tests::mocks::service_mock::CapturingFileOperationNotifier;
+        use crate::tests::mocks::{MockFileSystem, MockListView};
+        use std::sync::Arc;
+
+        let base = Arc::new(MockFileSystem::new(vec![]));
+        let mut state = create_test_state_with_fs(base.clone());
+        let notifier = Arc::new(CapturingFileOperationNotifier::new());
+        state.services.file_operation_notifier = notifier.clone();
+        state.services.job_manager = Some(JobManager::new(notifier));
+
+        let gd_base = VirtualPath::from_string("gdrive://root:Google%20Drive");
+        let query = SearchQuery::new("a");
+        let search_fs = Arc::new(SearchFileSystem::new(
+            base.clone(),
+            gd_base.clone(),
+            query.clone(),
+        ));
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .navigator
+            .begin_navigation(NavCommit {
+                path: VirtualPath::Search {
+                    base: Box::new(gd_base),
+                    query: Box::new(query),
+                },
+                fs: search_fs,
+                kind: NavKind::Push,
+                target_name: None,
+            });
+
+        let lv = MockListView::new();
+        let mut item = crate::domain::FileItem::new(
+            "a.txt".to_string(),
+            PathBuf::from("gdrive://abc123"),
+            crate::domain::FileType::File,
+            0,
+            None,
+            0,
+        );
+        item.relative_dir = RelativeLocation::new(vec![std::sync::Arc::from("報告")], '/');
+        lv.model_items.lock().unwrap().push(item);
+        *lv.selected_index.lock().unwrap() = Some(0);
+        state.ui.pane_manager.panes[0].active_tab_mut().list_view = Some(Box::new(lv));
+
+        FileOperationController::handle_duplicate_file(&mut state, 0);
+
+        assert!(
+            state.ui.in_flight_duplicate_name.is_none(),
+            "親フォルダーを決められない項目があるときは複製を投入しないこと"
         );
     }
 
