@@ -600,6 +600,9 @@ pub unsafe fn handle(
                     PopupMenuKind::SavedFilter(purpose) => {
                         crate::presentation::windows::window_state::saved_filter_menu::open(hwnd, purpose)
                     }
+                    PopupMenuKind::TabSet(purpose) => {
+                        crate::presentation::windows::window_state::tab_set_menu::open(hwnd, purpose)
+                    }
                 }
             },
             AppMessage::ShowOpenWithMenu(request) => unsafe {
@@ -1938,6 +1941,12 @@ pub(crate) unsafe fn open_modal_dialog(
                 items,
                 focused,
             } => FilePropertiesController::open_timestamp_change(hwnd, active_fs, items, focused),
+            Kind::TabSetSave => {
+                crate::presentation::windows::window_state::tab_set_controller::TabSetController::handle_save(hwnd)
+            }
+            Kind::TabSetDelete(name) => {
+                crate::presentation::windows::window_state::tab_set_controller::TabSetController::handle_delete(hwnd, name)
+            }
         }
     }
 }

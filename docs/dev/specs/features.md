@@ -286,6 +286,9 @@ NextFiler の機能要件・実行モデルに関する仕様です。
 - **ウィンドウ構成**: 1 画面 / 2 画面分割、タブ、フォルダーツリーを切り替えられます。ツリーは
   「ピン留め」「タグ」「ドライブ」「クラウドドライブ」のセクションを持ちます。`Ctrl+↓` で
   開いているタブ（と最近閉じたタブ）の一覧を開き、絞り込んで切り替えられます。
+- **タブセット**: 両ペインのタブ構成（ロックを含む）に名前を付けて保存し、後から置き換え / 追記で
+  開けます（`tab-set-save` / `tab-set-open` / `tab-set-append` / `tab-set-delete`、#1396）。
+  保存先は exe の隣の `tab_sets.toml` です。
 
 詳細仕様: [ListView](ui/listview.md) / [TreeView](ui/treeview.md) / [ファイルタグ](ui/tags.md) / [レイアウト](ui/layout.md) / [設定・構成](operations/configuration.md)
 

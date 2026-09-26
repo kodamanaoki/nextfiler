@@ -101,6 +101,17 @@ filter-preset-min-10mb = 10 MB or larger
 filter-preset-min-100mb = 100 MB or larger
 # Saved filters (#1451)
 saved-filter-menu-empty = No saved filters (add one in Settings > Saved Filters)
+# Tab sets (#1396)
+tab-set-menu-empty = No saved tab sets
+tab-set-save-title = Save Tab Set
+tab-set-overwrite-confirm = Overwrite "{ $name }"?
+tab-set-delete-confirm = Delete tab set "{ $name }"?
+toast-tab-set-saved = Saved tab set "{ $name }"
+toast-tab-set-saved-excluded = Skipped { $count } tab(s), saved "{ $name }"
+toast-tab-set-nothing-to-save = No tabs can be saved (cloud and search-result tabs aren't saved)
+toast-tab-set-deleted = Deleted tab set "{ $name }"
+toast-tab-set-save-failed = Couldn't save the tab set
+toast-tab-set-limit = You can save up to { $count } tab sets. Delete one you no longer need, or save over an existing name
 toast-preview-encoding-unavailable = A text encoding can only be picked while text is shown
 toast-preview-load-full-unavailable = There is more to load only while the preview shows text that was cut short
 toast-preview-load-full-limit = This file is too large to show any further in the preview
@@ -140,6 +151,8 @@ menu-tab-close-others = Close Other Tabs(&O)
 menu-tab-close-left = Close Tabs to the Left(&L)
 menu-tab-close-right = Close Tabs to the Right(&R)
 menu-tab-reopen-closed = Reopen Closed Tab(&U)
+menu-tab-set-save = Save Tab Set…(&S)
+menu-tab-set-open = Open Tab Set…(&P)
 menu-file-properties = Change Attributes(&A)
 menu-create-shortcut = Create Shortcut(&S)
 menu-create-link = Create Link(&L)
@@ -599,6 +612,10 @@ cmd-tab-close-others = Close other tabs
 cmd-tab-close-left = Close tabs to the left
 cmd-tab-close-right = Close tabs to the right
 cmd-tab-reopen-closed = Reopen closed tab
+cmd-tab-set-save = Save tab set…
+cmd-tab-set-open = Open tab set (replace)…
+cmd-tab-set-append = Append tab set…
+cmd-tab-set-delete = Delete tab set…
 cmd-tab-list = Tab list
 cmd-tab-move-left = Move tab left
 cmd-tab-move-right = Move tab right
@@ -1695,7 +1712,7 @@ settings-global-hide-patterns-label = Names to always hide (one per line; * and 
 
 # Settings export / import (#1504)
 dialog-settings-category-settings-transfer = Export & Import
-settings-transfer-description = Collect your settings (config.toml and file tags) into a single zip to carry to another machine or to restore later. Key bindings are part of config.toml. Cloud and connection credentials are not included, because they can only be decrypted on this machine. What gets exported is the saved settings (press OK first to save changes made in this dialog).
+settings-transfer-description = Collect your settings (config.toml, file tags and tab sets) into a single zip to carry to another machine or to restore later. Key bindings are part of config.toml. Cloud and connection credentials are not included, because they can only be decrypted on this machine. What gets exported is the saved settings (press OK first to save changes made in this dialog).
 settings-transfer-export-button = Export...
 settings-transfer-import-button = Import...
 settings-transfer-location-label = Settings file location

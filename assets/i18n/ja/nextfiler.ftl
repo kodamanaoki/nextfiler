@@ -102,6 +102,17 @@ filter-preset-min-10mb = 10 MB 以上
 filter-preset-min-100mb = 100 MB 以上
 # 保存したフィルター（#1451）
 saved-filter-menu-empty = 保存したフィルターはありません（設定の「保存したフィルター」で登録）
+# タブセット（#1396）
+tab-set-menu-empty = 保存されたタブセットはありません
+tab-set-save-title = タブセットを保存
+tab-set-overwrite-confirm = 「{ $name }」を上書きしますか？
+tab-set-delete-confirm = タブセット「{ $name }」を削除しますか？
+toast-tab-set-saved = タブセット「{ $name }」を保存しました
+toast-tab-set-saved-excluded = { $count } 個のタブを除外して「{ $name }」を保存しました
+toast-tab-set-nothing-to-save = 保存できるタブがありません（クラウドや検索結果のタブは保存されません）
+toast-tab-set-deleted = タブセット「{ $name }」を削除しました
+toast-tab-set-save-failed = タブセットを保存できませんでした
+toast-tab-set-limit = タブセットは { $count } 個まで保存できます。不要なものを削除するか、既存の名前で上書きしてください
 toast-preview-encoding-unavailable = 文字コードを指定できるのはテキストを表示しているときだけです
 toast-preview-load-full-unavailable = 続きを読み込めるのは、プレビューにテキストを途中まで表示しているときだけです
 toast-preview-load-full-limit = このファイルは大きすぎるため、これ以上はプレビューに表示できません
@@ -141,6 +152,8 @@ menu-tab-close-others = 他のタブを閉じる(&O)
 menu-tab-close-left = 左のタブをすべて閉じる(&L)
 menu-tab-close-right = 右のタブをすべて閉じる(&R)
 menu-tab-reopen-closed = 閉じたタブを開き直す(&U)
+menu-tab-set-save = タブセットを保存…(&S)
+menu-tab-set-open = タブセットを開く…(&P)
 menu-file-properties = 属性の変更(&A)
 menu-create-shortcut = ショートカットの作成(&S)
 menu-create-link = リンクの作成(&L)
@@ -599,6 +612,10 @@ cmd-tab-close-others = 他のタブを閉じる
 cmd-tab-close-left = 左のタブをすべて閉じる
 cmd-tab-close-right = 右のタブをすべて閉じる
 cmd-tab-reopen-closed = 閉じたタブを開き直す
+cmd-tab-set-save = タブセットを保存…
+cmd-tab-set-open = タブセットを開く（置き換え）…
+cmd-tab-set-append = タブセットを追加で開く…
+cmd-tab-set-delete = タブセットを削除…
 cmd-tab-list = タブの一覧
 cmd-tab-move-left = タブを左へ移動
 cmd-tab-move-right = タブを右へ移動
@@ -1689,7 +1706,7 @@ settings-global-hide-patterns-label = 常時非表示にする名前（1 行に 
 
 # 設定の書き出しと読み込み（#1504）
 dialog-settings-category-settings-transfer = 書き出しと読み込み
-settings-transfer-description = 設定一式（config.toml とファイルタグ）を 1 つの zip にまとめて持ち出し、別のマシンや復旧時に読み込めます。キーの割り当ては config.toml に含まれます。クラウドや接続の認証情報は、このマシンでしか復号できないため含まれません。書き出すのは保存済みの設定です（このダイアログでの変更は、先に「OK」で保存してください）。
+settings-transfer-description = 設定一式（config.toml・ファイルタグ・タブセット）を 1 つの zip にまとめて持ち出し、別のマシンや復旧時に読み込めます。キーの割り当ては config.toml に含まれます。クラウドや接続の認証情報は、このマシンでしか復号できないため含まれません。書き出すのは保存済みの設定です（このダイアログでの変更は、先に「OK」で保存してください）。
 settings-transfer-export-button = 書き出し...
 settings-transfer-import-button = 読み込み...
 settings-transfer-location-label = 設定ファイルの場所

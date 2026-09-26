@@ -161,6 +161,10 @@ pub struct WindowServices {
     /// タグ（#1317）の永続化先（`tags.toml`）。付け外し・タグ定義の変更のたびに保存する。
     /// `None` はタグ機能が配線されていない（テスト等）。
     pub tag_repository: Option<Arc<crate::infrastructure::tag_repository::TagRepository>>,
+    /// タブセット（#1396）の永続化先（`tab_sets.toml`）。キャッシュを持たず操作のたびに読む。
+    /// `None` は配線されていない（テスト等）。
+    pub tab_set_repository:
+        Option<Arc<crate::infrastructure::tab_set_repository::TabSetRepository>>,
     pub file_system: Arc<dyn FileSystem>,
     pub shell_fs: Arc<dyn FileSystem>,
     /// 全ペイン/タブのルーターと共有するクラウド FS 保管庫。ログイン/ログアウトで

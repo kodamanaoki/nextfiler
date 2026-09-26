@@ -480,6 +480,16 @@ define_menu_ids! {
     /// （コマンドパレット・`[keybindings]`・タブの右クリックメニューから起動する。メニューバーには
     /// 載らない）。
     IDM_TAB_TOGGLE_LOCK;
+    /// 今の両ペインのタブ構成を名前付きで保存する（#1396）。既定キーは持たない
+    /// （コマンドパレット・タブの右クリックメニューから起動する。メニューバーには載らない、
+    /// `IDM_TAB_*` の方針は #1734 のまま）。
+    IDM_TAB_SET_SAVE;
+    /// 保存したタブセットを選んで**置き換える**（#1396）。
+    IDM_TAB_SET_OPEN;
+    /// 保存したタブセットを選んで**追記する**（#1396）。
+    IDM_TAB_SET_APPEND;
+    /// 保存したタブセットを選んで削除する（#1396）。
+    IDM_TAB_SET_DELETE;
 
     /// 選択項目の一括リネームダイアログを開く（#935、親 #43）。単一/複数で分岐する
     /// [`IDM_EDIT_RENAME`]（`R`）とは別に、メニュー・コマンドパレットから常に
@@ -1015,6 +1025,25 @@ pub fn saved_filter_cmd_index(id: usize) -> Option<usize> {
 /// 帯に載せられる保存したフィルターの最大件数（#1451）。
 pub const SAVED_FILTER_CMD_CAPACITY: usize = SAVED_FILTER_CMD_LAST - SAVED_FILTER_CMD_FIRST + 1;
 
+/// タブセット（#1396）だけを出すポップアップの選択帯の先頭。
+///
+/// 件数も並びも `tab_sets.toml` の中身次第で変わるため固定 id を振れない。
+/// [`SAVED_FILTER_CMD_FIRST`] と同じ扱いで、この帯の id は `WM_COMMAND` へ流さずポップアップを
+/// 閉じた直後にその場で解決する（候補は活性化した瞬間に値で運ぶ）。
+pub const TAB_SET_CMD_BASE: usize = 0x7400;
+/// タブセット選択帯の末尾（64 枠）。他の帯と同じ広さ。
+pub const TAB_SET_CMD_LAST: usize = TAB_SET_CMD_BASE + 0x3F;
+
+/// コマンド id がタブセット帯に属するなら、その index を返す（#1396）。
+pub fn tab_set_cmd_index(id: usize) -> Option<usize> {
+    (TAB_SET_CMD_BASE..=TAB_SET_CMD_LAST)
+        .contains(&id)
+        .then(|| id - TAB_SET_CMD_BASE)
+}
+
+/// 帯に載せられるタブセットの最大件数（#1396）。
+pub const TAB_SET_CMD_CAPACITY: usize = TAB_SET_CMD_LAST - TAB_SET_CMD_BASE + 1;
+
 /// メニューバー 1 項目のレイアウト要素。ラベルはコマンド id からレジストリ
 /// （[`command_registry`](crate::presentation::command_registry)）の `menu_key` を引く。
 pub enum MenuNode {
@@ -1454,6 +1483,7 @@ mod tests {
                 SAVED_FILTER_CMD_FIRST,
                 SAVED_FILTER_CMD_LAST,
             ),
+            ("タブセット帯", TAB_SET_CMD_BASE, TAB_SET_CMD_LAST),
         ];
 
         for &(band, first, last) in &bands {
@@ -1790,14 +1820,14 @@ mod tests {
                         (key, label_of(key))
                     })
                     .collect();
-            assert_eq!(tab_menu.len(), 8, "タブの右クリックメニューの項目数");
+            assert_eq!(tab_menu.len(), 10, "タブの右クリックメニューの項目数");
             measured +=
                 collect_duplicates(locale, "タブ（コンテキスト）", &tab_menu, &mut violations);
         }
         // 空回り防止。ロケールごとにメニューバー 8 + 項目 74 + サブメニュー 8 + ツリー余白 3
-        // + タブ 8 を測る。
+        // + タブ 10 を測る。
         assert!(
-            measured >= 187,
+            measured >= 189,
             "アクセスキーを {measured} 件しか測れていない（レイアウトかカタログの読み出しが壊れている）"
         );
         assert!(

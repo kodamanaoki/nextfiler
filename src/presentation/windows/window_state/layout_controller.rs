@@ -740,7 +740,7 @@ impl LayoutController {
 }
 
 /// 保存に回すタブ 1 枚ぶん（`Pane::get_tab_paths_with_attrs` の要素、#1395）。パスと属性の組。
-type SavedTab = (String, TabAttributes);
+pub(super) type SavedTab = (String, TabAttributes);
 
 /// ローカル (Physical) パスのみを残すフィルター。
 ///
@@ -770,17 +770,25 @@ type SavedTab = (String, TabAttributes);
 fn filter_local_tabs(tab_paths: &[SavedTab]) -> Vec<SavedTab> {
     tab_paths
         .iter()
-        .filter(|(p, _)| {
-            let vp = VirtualPath::from_string(p);
-            matches!(vp, VirtualPath::Physical(_) | VirtualPath::TagQuery { .. }) && !vp.is_smb()
-        })
+        .filter(|tab| is_kept(tab))
         .cloned()
         .collect()
+}
+
+/// [`filter_local_tabs`] が残すタブか（判定はここ 1 か所。[`compute_new_active_index`] が
+/// 同じ判定で数える）。
+fn is_kept((path, _): &SavedTab) -> bool {
+    let vp = VirtualPath::from_string(path);
+    matches!(vp, VirtualPath::Physical(_) | VirtualPath::TagQuery { .. }) && !vp.is_smb()
 }
 
 /// フィルター後のタブリストに対するアクティブインデックスを算出する。
 /// - 元のアクティブタブがフィルター後も残っていれば、そのインデックスを返す。
 /// - 除外されていれば 0 を返す。
+///
+/// **位置で数える**（アクティブより前に残るタブの枚数）。パスで引き直すと、同じ場所を 2 枚
+/// 開いて 2 枚目を選んでいたとき 1 枚目を指してしまう——ロック（#1395）の有無はタブごとに
+/// 違いうるので、開き直すと選択中のタブの状態まで変わる（PR #2284 レビュー P2）。
 fn compute_new_active_index(
     all_tabs: &[SavedTab],
     active_index: usize,
@@ -789,14 +797,13 @@ fn compute_new_active_index(
     if local_tabs.is_empty() {
         return 0;
     }
-    let active_path = all_tabs
-        .get(active_index)
-        .map(|(p, _)| p.as_str())
-        .unwrap_or("");
-    local_tabs
-        .iter()
-        .position(|(p, _)| p == active_path)
-        .unwrap_or(0)
+    match all_tabs.get(active_index) {
+        Some(active) if is_kept(active) => all_tabs[..active_index]
+            .iter()
+            .filter(|t| is_kept(t))
+            .count(),
+        _ => 0,
+    }
 }
 
 /// `save_config` が書き出す `WindowConfig` のペイン関連フィールド（パス・アクティブ index・
@@ -806,19 +813,19 @@ fn compute_new_active_index(
 /// （`initialization.rs`）は `is_dual_pane` だけを見るため、右側の値が残っていると
 /// 設定ファイルにだけ古い右ペインが残留し、次にデュアルペインへ戻した瞬間に蘇る。
 #[derive(Debug, PartialEq)]
-struct PaneSaveFields {
-    left_pane_path: Option<String>,
-    left_tabs: Option<Vec<String>>,
-    left_active_tab_index: Option<usize>,
+pub(super) struct PaneSaveFields {
+    pub(super) left_pane_path: Option<String>,
+    pub(super) left_tabs: Option<Vec<String>>,
+    pub(super) left_active_tab_index: Option<usize>,
     /// ロックされているタブの index（保存後、フィルターで詰まった `left_tabs` に対する
     /// index）。1 つも無ければ `None`（#1395。ロックが無ければファイルに現れない）。
-    left_locked_tabs: Option<Vec<usize>>,
-    right_pane_path: Option<String>,
-    right_tabs: Option<Vec<String>>,
-    right_active_tab_index: Option<usize>,
+    pub(super) left_locked_tabs: Option<Vec<usize>>,
+    pub(super) right_pane_path: Option<String>,
+    pub(super) right_tabs: Option<Vec<String>>,
+    pub(super) right_active_tab_index: Option<usize>,
     /// [`left_locked_tabs`](Self::left_locked_tabs) と同じ規約の右ペイン版。
-    right_locked_tabs: Option<Vec<usize>>,
-    is_dual_pane: bool,
+    pub(super) right_locked_tabs: Option<Vec<usize>>,
+    pub(super) is_dual_pane: bool,
 }
 
 /// フィルター後の `(パス, 属性)` 列からロック index の集合を取り出す。1 つも無ければ
@@ -849,7 +856,7 @@ fn paths_only(pairs: &[SavedTab]) -> Vec<String> {
 /// `right` は右ペインの (全タブ, アクティブインデックス)。右ペイン自体が無い場合は
 /// `None` を渡す。「右ペインはあるがローカルタブが 0 件」と同じ扱い（シングルへ縮退）に
 /// なり、両者を区別する必要はない。
-fn compute_pane_save_fields(
+pub(super) fn compute_pane_save_fields(
     left_all: &[SavedTab],
     left_active_index: usize,
     right: Option<(&[SavedTab], usize)>,
@@ -1463,14 +1470,22 @@ mod tests {
         assert_eq!(compute_new_active_index(&all, usize::MAX, &local), 0);
     }
 
-    /// 同一パスのタブが複数ある場合は最初の 1 つへ寄る（パス一致で引くため）。
-    /// 復元後に開かれる場所は同じなので実害は無い。
+    /// 同一パスのタブが複数あっても、選んでいた**その位置**を指す（パスで引き直さない）。
+    /// ロック（#1395）はタブごとに違いうるので、1 枚目へ寄ると開き直したとき選択中のタブの
+    /// 状態が変わる（PR #2284 レビュー P2）。前に除外されたタブがあれば、その分だけ詰める。
     #[test]
-    fn test_active_index_duplicate_paths_collapse_to_first() {
-        let all = unlocked(&["file:///C:/a", "file:///C:/a"]);
+    fn test_active_index_keeps_position_among_duplicate_paths() {
+        let all = with_locks(&["file:///C:/a", "file:///C:/a"], &[1]);
         let local = filter_local_tabs(&all);
+        assert_eq!(compute_new_active_index(&all, 1, &local), 1);
 
-        assert_eq!(compute_new_active_index(&all, 1, &local), 0);
+        let all = unlocked(&[
+            "file:///C:/a",
+            "https://www.dropbox.com/home/Work",
+            "file:///C:/a",
+        ]);
+        let local = filter_local_tabs(&all);
+        assert_eq!(compute_new_active_index(&all, 2, &local), 1);
     }
 
     // ─── 2 関数の組み合わせ（保存 → 復元の不変条件）───────────────────────

@@ -83,6 +83,7 @@ pub mod smb_filesystem;
 pub mod startup_registration;
 pub mod sync_status;
 pub mod system_icon;
+pub mod tab_set_repository;
 pub mod tag_aggregate_filesystem;
 pub mod tag_repository;
 pub mod tar_provider;

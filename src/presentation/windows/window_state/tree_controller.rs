@@ -3396,6 +3396,7 @@ mod tests {
                 ),
                 config_repository: None,
                 tag_repository: None,
+                tab_set_repository: None,
                 file_system: fs.clone(),
                 shell_fs: fs.clone(),
                 cloud_fs,

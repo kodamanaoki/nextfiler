@@ -387,6 +387,7 @@ impl WindowState {
             registered_folder_manager: shared.registered_folder_manager.clone(),
             config_repository: Some(shared.config_store.clone()),
             tag_repository: Some(shared.tag_repository.clone()),
+            tab_set_repository: Some(shared.tab_set_repository.clone()),
             file_system: fs,
             shell_fs,
             cloud_fs,

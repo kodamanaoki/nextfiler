@@ -2730,6 +2730,65 @@ pub const COMMANDS: &[Command] = &[
         enabled: always,
         checked: None,
     },
+    // タブセット（#1396）。既定キーは持たない——タブ操作の拡充と同じ理由でパレットと
+    // タブの右クリックメニューへ委ねる。`menu_key` はタブの右クリックメニューだけが引く
+    // （メニューバーには載らない、#1734 と同じ方針）。
+    Command {
+        id: menu::IDM_TAB_SET_SAVE,
+        name: "tab-set-save",
+        name_key: "cmd-tab-set-save",
+        menu_key: Some("menu-tab-set-save"),
+        glyph: None,
+        accel_key: None,
+        aliases: &[],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::Tab,
+        enabled: always,
+        checked: None,
+    },
+    Command {
+        id: menu::IDM_TAB_SET_OPEN,
+        name: "tab-set-open",
+        name_key: "cmd-tab-set-open",
+        menu_key: Some("menu-tab-set-open"),
+        glyph: None,
+        accel_key: None,
+        aliases: &[],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::Tab,
+        enabled: always,
+        checked: None,
+    },
+    Command {
+        id: menu::IDM_TAB_SET_APPEND,
+        name: "tab-set-append",
+        name_key: "cmd-tab-set-append",
+        menu_key: None,
+        glyph: None,
+        accel_key: None,
+        aliases: &[],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::Tab,
+        enabled: always,
+        checked: None,
+    },
+    Command {
+        id: menu::IDM_TAB_SET_DELETE,
+        name: "tab-set-delete",
+        name_key: "cmd-tab-set-delete",
+        menu_key: None,
+        glyph: None,
+        accel_key: None,
+        aliases: &[],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::Tab,
+        enabled: always,
+        checked: None,
+    },
     // ツリーフォーカス版（リストの `I` / `A` / `T` とは別コマンド）。
     Command {
         id: menu::IDM_TREE_INFO,
@@ -5573,6 +5632,36 @@ mod tests {
             command.menu_key.is_some(),
             "右クリックメニューのラベルを持つはず"
         );
+    }
+
+    /// タブセットの 4 コマンド（#1396）は既定キーを持たずパレットに出る。「保存」「開く」は
+    /// タブの右クリックメニューにも並ぶので `menu_key` を持つが、「追記」「削除」はメニュー
+    /// バー・右クリックメニューのどちらにも載らない（コマンドパレット経由専用）ので持たない。
+    #[test]
+    fn tab_set_commands_are_registered() {
+        for (name, id, has_menu_key) in [
+            ("tab-set-save", menu::IDM_TAB_SET_SAVE, true),
+            ("tab-set-open", menu::IDM_TAB_SET_OPEN, true),
+            ("tab-set-append", menu::IDM_TAB_SET_APPEND, false),
+            ("tab-set-delete", menu::IDM_TAB_SET_DELETE, false),
+        ] {
+            let command = by_name(name).unwrap_or_else(|| panic!("'{name}' が登録されていない"));
+            assert_eq!(command.id, id);
+            assert!(
+                command.accel_key.is_none(),
+                "'{name}' は既定キーを持たないはず"
+            );
+            assert!(command.in_palette, "'{name}' はコマンドパレットに出るはず");
+            assert!(
+                command.checked.is_none(),
+                "'{name}' はメニューバーに載らない"
+            );
+            assert_eq!(
+                command.menu_key.is_some(),
+                has_menu_key,
+                "'{name}' の menu_key の有無が期待と違う"
+            );
+        }
     }
 
     /// コマンド名はエイリアスに勝つ（#1528）。
