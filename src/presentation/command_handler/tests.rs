@@ -1531,6 +1531,48 @@ fn compare_mark_refuses_a_synthetic_view_on_either_side() {
     }
 }
 
+/// 条件ダイアログを開いている間にどちらかのペインの一覧が変わったら、確定してもマークしない
+/// （#2283）。開く前の合成ビュー判定と索引は開いた時点の一覧のもので、自ペインが検索結果へ
+/// 変われば同名の別ファイルへ、逆ペインが変われば旧索引との比較でマークが付いてしまう。
+#[test]
+fn compare_mark_skips_marking_when_a_pane_moved_while_the_dialog_was_open() {
+    use crate::domain::virtual_path::SearchQuery;
+
+    let search = VirtualPath::Search {
+        base: Box::new(VirtualPath::from_string("C:\\test_dir")),
+        query: Box::new(SearchQuery::new("txt")),
+    };
+    // (自ペインが検索結果へ) / (逆ペインが別フォルダーへ)
+    for (pane, path) in [
+        (0usize, search),
+        (1usize, VirtualPath::from_string("C:\\elsewhere")),
+    ] {
+        let (mut setup, dialogs) = setup_compare_panes();
+        dialogs.push_compare_result(Some(CompareCriteria::default()));
+        let moved = path.clone();
+        dialogs.run_during_compare_dialog(move |state| {
+            state.ui.pane_manager.panes[pane]
+                .active_tab_mut()
+                .navigator
+                .set_current_path_for_test(moved);
+        });
+
+        with_modal_pump(&mut setup.state, |s, w| {
+            FileOpsHandler::handle(w, s, menu::IDM_COMPARE_MARK as u32)
+        });
+        assert!(
+            dialogs.compare_other_path.lock().unwrap().is_some(),
+            "前提: 開く時点では通常のフォルダー同士なので条件ダイアログは出る"
+        );
+        for index in 0..4 {
+            assert!(
+                !is_checked(&setup, 0, index),
+                "モーダル中にペイン {pane} が {path:?} へ移ったらマークしないべき"
+            );
+        }
+    }
+}
+
 // ---- フォルダー比較マークの条件拡充（#1349）----
 
 fn criteria_only(set: impl FnOnce(&mut CompareCriteria)) -> CompareCriteria {
