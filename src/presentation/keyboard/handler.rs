@@ -215,7 +215,10 @@ mod tests {
         use windows::Win32::UI::Input::KeyboardAndMouse::{
             VK_BACK, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_TAB,
         };
-        assert!(consumed_by_search_end(VK_ESCAPE.0), "Esc は検索終了だけで消費");
+        assert!(
+            consumed_by_search_end(VK_ESCAPE.0),
+            "Esc は検索終了だけで消費"
+        );
         for (vk, name) in [
             (VK_RETURN.0, "Enter"),
             (VK_BACK.0, "Backspace"),
@@ -225,7 +228,10 @@ mod tests {
             (VK_SPACE.0, "Space"),
             (VK_DOWN.0, "Down"),
         ] {
-            assert!(!consumed_by_search_end(vk), "{name} は検索終了後に本来の処理へ進む");
+            assert!(
+                !consumed_by_search_end(vk),
+                "{name} は検索終了後に本来の処理へ進む"
+            );
         }
     }
 
