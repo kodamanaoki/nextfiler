@@ -117,8 +117,9 @@ impl ScanGuard {
     pub fn start(srcs: &[PathBuf]) -> Self {
         let guard = Self::start_with_budget(srcs, SCAN_BUDGET, || {});
         #[cfg(test)]
-        if SETTLE_BEFORE_TRANSFER.with(Cell::get) {
+        if let Some(waited) = SETTLE_BEFORE_TRANSFER.with(Cell::get) {
             guard.wait_until_settled();
+            SETTLE_BEFORE_TRANSFER.with(|f| f.set(Some(waited + 1)));
         }
         guard
     }
@@ -180,17 +181,33 @@ fn deadline_from(budget: Duration) -> Instant {
 #[cfg(test)]
 thread_local! {
     /// このスレッドが起こす走査を、転送へ進む前に確定させるか（[`settle_scans_before_transfer`]）。
-    static SETTLE_BEFORE_TRANSFER: Cell<bool> = const { Cell::new(false) };
+    /// `Some(n)` は「待つ」で、`n` はこれまでに待った走査の数。
+    static SETTLE_BEFORE_TRANSFER: Cell<Option<usize>> = const { Cell::new(None) };
 }
 
-/// [`settle_scans_before_transfer`] が返すガード。落とすと元の「待たない」に戻る。
+/// [`settle_scans_before_transfer`] が返すガード。落とすと取る前の値へ戻す（入れ子でも
+/// 内側が落ちた時点で外側の指定を消さない）。
 #[cfg(test)]
-pub(crate) struct SettleScansBeforeTransfer(());
+pub(crate) struct SettleScansBeforeTransfer {
+    prev: Option<usize>,
+}
+
+#[cfg(test)]
+impl SettleScansBeforeTransfer {
+    /// ガードを取ってから、このスレッドで確定を待った走査の数。
+    ///
+    /// テストはこれを表明して**縫い目が実際に効いたこと**を確かめる。`ScanGuard::start` が
+    /// 別スレッドへ移るとスレッドローカルが届かず、待たないまま競争へ戻るが、無負荷では
+    /// 走査が勝つので結果の表明だけでは緑のまま気付けない。
+    pub(crate) fn waited(&self) -> usize {
+        SETTLE_BEFORE_TRANSFER.with(Cell::get).unwrap_or(0)
+    }
+}
 
 #[cfg(test)]
 impl Drop for SettleScansBeforeTransfer {
     fn drop(&mut self) {
-        SETTLE_BEFORE_TRANSFER.with(|f| f.set(false));
+        SETTLE_BEFORE_TRANSFER.with(|f| f.set(self.prev));
     }
 }
 
@@ -205,8 +222,9 @@ impl Drop for SettleScansBeforeTransfer {
 /// スレッドローカルなので、並行して走る他のテストには効かない。
 #[cfg(test)]
 pub(crate) fn settle_scans_before_transfer() -> SettleScansBeforeTransfer {
-    SETTLE_BEFORE_TRANSFER.with(|f| f.set(true));
-    SettleScansBeforeTransfer(())
+    SettleScansBeforeTransfer {
+        prev: SETTLE_BEFORE_TRANSFER.with(|f| f.replace(Some(0))),
+    }
 }
 
 /// 走査中のハンドルをその場で作る（`bytes_for` の契約テスト用）。走査スレッドを

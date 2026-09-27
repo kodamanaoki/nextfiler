@@ -1457,10 +1457,6 @@ fn copy_items_reports_real_byte_progress_for_plain_files() {
     std::fs::create_dir(&dest_dir).expect("dest dir");
 
     // 32 KiB（作業単位の粒度）を上回る大きさにして、完了以外の中間通知も出させる。
-    // 総量の算出は平坦な転送でも別スレッドなので（#1234。トップレベルの stat すら
-    // 転送開始の手前に置かない）、量で競争に勝たせるのではなく確定を待ってから転送する
-    // （#2312: 負荷下では走査スレッドの起動がコピー全体より遅れ、全通知が `Calculating` になった）。
-    let _settled = total_bytes::settle_scans_before_transfer();
     let sizes = [4 * 1024 * 1024usize, 2 * 1024 * 1024];
     let srcs: Vec<PathBuf> = sizes
         .iter()
@@ -1482,6 +1478,10 @@ fn copy_items_reports_real_byte_progress_for_plain_files() {
     };
     let logged: &(dyn Fn(ProgressInfo) + Send + Sync) = &cb;
 
+    // 総量の算出は平坦な転送でも別スレッドなので（#1234。トップレベルの stat すら
+    // 転送開始の手前に置かない）、量で競争に勝たせるのではなく確定を待ってから転送する
+    // （#2312: 負荷下では走査スレッドの起動がコピー全体より遅れ、全通知が `Calculating` になった）。
+    let settled = total_bytes::settle_scans_before_transfer();
     transfer::copy_items(
         &srcs,
         &dest_dir,
@@ -1492,7 +1492,14 @@ fn copy_items_reports_real_byte_progress_for_plain_files() {
     )
     .expect("copy");
 
+    // 縫い目が効かないと（`ScanGuard::start` が別スレッドへ移った等）競争へ戻るが、無負荷では
+    // 走査が勝つので下の表明は緑のまま。待った回数で直接押さえる。
+    assert_eq!(settled.waited(), 1, "走査の確定を待たずに転送している");
     let rows = seen.lock().unwrap().clone();
+    assert!(
+        rows.iter().all(|r| r.2 != ByteProgressScope::Calculating),
+        "走査の確定を待たずに転送している: {rows:?}"
+    );
     let with_bytes: Vec<_> = rows.iter().filter(|r| r.0 > 0).collect();
     assert!(
         !with_bytes.is_empty(),
@@ -1538,7 +1545,6 @@ fn copy_items_reports_byte_progress_for_a_tree() {
     let nested = tree.join("nested");
     std::fs::create_dir_all(&nested).expect("tree");
     std::fs::create_dir(&dest_dir).expect("dest dir");
-    let _settled = total_bytes::settle_scans_before_transfer();
     // 配下は 1 段深いところに置き、トップレベルの直下だけを数えていないことも見る。
     std::fs::write(nested.join("inner.bin"), vec![7u8; 4 * 1024 * 1024]).expect("write inner");
     let plain = source_dir.join("plain.bin");
@@ -1554,6 +1560,7 @@ fn copy_items_reports_byte_progress_for_a_tree() {
     };
     let logged: &(dyn Fn(ProgressInfo) + Send + Sync) = &cb;
 
+    let settled = total_bytes::settle_scans_before_transfer();
     transfer::copy_items(
         &[plain.clone(), tree.clone()],
         &dest_dir,
@@ -1564,7 +1571,12 @@ fn copy_items_reports_byte_progress_for_a_tree() {
     )
     .expect("copy");
 
+    assert_eq!(settled.waited(), 1, "走査の確定を待たずに転送している");
     let rows = seen.lock().unwrap().clone();
+    assert!(
+        rows.iter().all(|r| r.2 != ByteProgressScope::Calculating),
+        "走査の確定を待たずに転送している: {rows:?}"
+    );
     let with_bytes: Vec<_> = rows.iter().filter(|r| r.0 > 0).collect();
     assert!(
         !with_bytes.is_empty(),
