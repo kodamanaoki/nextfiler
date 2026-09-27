@@ -656,9 +656,28 @@ impl LayoutController {
                 config.window.is_dual_pane = fields.is_dual_pane;
             }
 
+            // #1405: カーソル記憶。保存の直前に全タブの表示から最新のカーソル位置を記録し直す
+            // ——アクティブタブは離れる操作（`request_navigation`）を経ていないので、直前に
+            // 動かした行がまだ LRU へ入っていない。
+            {
+                use crate::presentation::windows::window_state::NavigationController;
+                for pane_index in 0..state.ui.pane_manager.panes.len() {
+                    for tab_index in 0..state.ui.pane_manager.panes[pane_index].tabs.len() {
+                        NavigationController::remember_tab_cursor(state, pane_index, tab_index);
+                    }
+                }
+            }
+
             // Save history (失敗時は既存値を維持してログ出力)
             match state.services.history_manager.to_config() {
-                Ok(h) => config.history = Some(h),
+                Ok(mut h) => {
+                    // 書き出すのは**終了時に開いているタブ**のぶんだけ（#1405）。LRU（最大 256
+                    // 件）全体を書くと、開いてすらいないフォルダーの記憶で config.toml が
+                    // 肥大化する（`HistoryManager::to_config` の doc を参照）。
+                    let keys = compute_cursor_memory_keys(state);
+                    h.cursor_positions = state.services.history_manager.cursor_positions_for(&keys);
+                    config.history = Some(h);
+                }
                 Err(e) => log::error!("履歴のシリアライズに失敗しました: {}", e),
             }
 
@@ -774,6 +793,32 @@ impl LayoutController {
 
 /// 保存に回すタブ 1 枚ぶん（`Pane::get_tab_paths_with_attrs` の要素、#1395）。パスと属性の組。
 pub(super) type SavedTab = (String, TabAttributes);
+
+/// 開いている全タブから、カーソル記憶（#1405）を書き出すキー（`to_canonical_url()`）を集める。
+///
+/// **書庫内のタブは除く。** 保存する場所そのもの（`Pane::tab_path_string`）は親の書庫ファイルへ
+/// 変換される（[`filter_local_tabs`] の doc の「Archive パス」注記と同じ変換）ため、
+/// `NavigationController::cursor_memory_key`（`VirtualPath::to_canonical_url()`）と綴りが
+/// 食い違い、再起動後に一度も引けないキーを書き出すだけになる。合成ビュー・ホームは
+/// `cursor_memory_key` 自身が弾く。
+fn compute_cursor_memory_keys(state: &WindowState) -> Vec<String> {
+    use crate::presentation::windows::window_state::NavigationController;
+
+    state
+        .ui
+        .pane_manager
+        .panes
+        .iter()
+        .flat_map(|pane| pane.tabs.iter())
+        .filter_map(|tab| {
+            let path = tab.navigator.get_current_path();
+            if matches!(path, VirtualPath::Archive { .. }) {
+                return None;
+            }
+            NavigationController::cursor_memory_key(path)
+        })
+        .collect()
+}
 
 /// ローカル (Physical) パスのみを残すフィルター。
 ///
@@ -1160,6 +1205,87 @@ mod tests {
             saved.window.expanded_tree_nodes,
             Some(vec![r"C:\work".to_string()]),
             "ビューが無いだけで保存済みの展開状態が消えてはいけない"
+        );
+    }
+
+    /// カーソル記憶（#1405）は**終了時に開いているタブのぶんだけ**書き出す。閉じている
+    /// フォルダーの記憶や、書庫内のタブ（保存先パス `Pane::tab_path_string` が親の書庫ファイルへ
+    /// 変換されるため `to_canonical_url()` と食い違う）は含まれない。
+    #[test]
+    fn save_config_persists_cursors_only_for_open_tabs() {
+        use crate::domain::config::SavedCursorPosition;
+        use crate::domain::virtual_path::VirtualPath;
+        use crate::presentation::windows::window_state::DirectoryListingController;
+        use crate::presentation::windows::window_state::pane_test_support::{
+            attach_mock_list_view_observed, create_test_state, mk_item,
+        };
+        use crate::tests::temp_files::TempConfig;
+        use std::path::PathBuf;
+
+        let config_file = TempConfig::new();
+        let mut state = create_test_state();
+        state.services.config_repository = Some(config_file.shared());
+
+        // 開いているアクティブタブ: フォーカス行が記録されるべき。
+        attach_mock_list_view_observed(&mut state);
+        DirectoryListingController::apply_items_to_pane(
+            &mut state,
+            0,
+            vec![mk_item("a.txt"), mk_item("b.txt")],
+            Some("b.txt"),
+            true,
+        )
+        .expect("apply should succeed");
+        let open_key = state.ui.pane_manager.panes[0]
+            .get_current_path()
+            .to_canonical_url();
+
+        // 書庫内のタブ。保存先は親フォルダーへ変換されるので、記憶のキーとは食い違う。
+        let archive_path = VirtualPath::Archive {
+            archive_path: Box::new(VirtualPath::from_physical(PathBuf::from("C:\\a.zip"))),
+            internal_path: PathBuf::from("inner"),
+        };
+        state.ui.pane_manager.panes[0].add_tab(archive_path.clone());
+        let archive_key = archive_path.to_canonical_url();
+        state.services.history_manager.record_cursor(
+            archive_key.clone(),
+            SavedCursorPosition {
+                name: "x".to_string(),
+                index: None,
+                scroll_offset: None,
+            },
+        );
+
+        // 既にどのタブも指していない（閉じた）フォルダーの記憶。
+        let closed_key = VirtualPath::from_physical(PathBuf::from("C:\\closed")).to_canonical_url();
+        state.services.history_manager.record_cursor(
+            closed_key.clone(),
+            SavedCursorPosition {
+                name: "y".to_string(),
+                index: None,
+                scroll_offset: None,
+            },
+        );
+
+        LayoutController::save_config(&state, None);
+
+        let saved = state.services.config_repository.as_ref().unwrap().load();
+        let cursor_positions = saved
+            .history
+            .expect("history should be saved")
+            .cursor_positions;
+        assert!(
+            cursor_positions.contains_key(&open_key),
+            "開いているタブの記憶は書き出すべき: {cursor_positions:?}"
+        );
+        assert_eq!(cursor_positions.get(&open_key).unwrap().name, "b.txt");
+        assert!(
+            !cursor_positions.contains_key(&archive_key),
+            "書庫内のタブは保存先パスが食い違うので書き出さないべき: {cursor_positions:?}"
+        );
+        assert!(
+            !cursor_positions.contains_key(&closed_key),
+            "閉じているフォルダーの記憶は書き出さないべき: {cursor_positions:?}"
         );
     }
 

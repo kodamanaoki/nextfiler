@@ -94,6 +94,11 @@ impl PaneLifecycleController {
             for view_id in view_ids {
                 RolesController::cleanup_roles_for_view(state, view_id);
             }
+            // #1405: 畳む前に、消える側の全タブが表示していたフォルダーの最後のカーソル位置を
+            // 記憶する。
+            for tab_index in 0..state.ui.pane_manager.panes[1].tabs.len() {
+                NavigationController::remember_tab_cursor(state, 1, tab_index);
+            }
             state.ui.pane_manager.panes.truncate(1);
             state.ui.pane_manager.set_active_pane_index(0);
             // 消えたペインのホーム読み込み状態も捨てる（#681）。ペイン番号は残っても
@@ -212,6 +217,8 @@ impl PaneLifecycleController {
         };
 
         if pane_has_multiple_tabs {
+            // #1405: 閉じる前に、そのタブが表示していたフォルダーの最後のカーソル位置を記憶する。
+            NavigationController::remember_tab_cursor(state, pane_index, tab_idx);
             // RAIIによりTabがドロップされる際にListViewも自動破棄される。記録（#1343）は
             // `PaneManager::remove_tab` が行う。
             state.ui.pane_manager.remove_tab(pane_index, tab_idx);
@@ -274,6 +281,11 @@ impl PaneLifecycleController {
                     .collect();
                 for view_id in view_ids {
                     RolesController::cleanup_roles_for_view(state, view_id);
+                }
+                // #1405: 消えるペインの全タブが表示していたフォルダーの最後のカーソル位置を
+                // 記憶する。
+                for tab_index in 0..state.ui.pane_manager.panes[removed_index].tabs.len() {
+                    NavigationController::remember_tab_cursor(state, removed_index, tab_index);
                 }
                 state.ui.pane_manager.remove_pane(removed_index);
 

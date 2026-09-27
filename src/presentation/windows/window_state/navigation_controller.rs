@@ -1180,6 +1180,99 @@ impl NavigationController {
         SelectionRestore::capture(tab)
     }
 
+    /// フォルダーごとの最後のカーソル位置（#1405）を記憶するキー。
+    ///
+    /// **合成ビュー**（`search://` / `tag://`、[`VirtualPath::is_synthetic_view`]）と**ホーム**
+    /// （`home://`、[`HomeController::is_home`](super::HomeController::is_home)）は対象外——
+    /// どちらも「戻ってきて同じ行を選ぶ」場所ではない: 合成ビューは集約結果が毎回変わり得る
+    /// 一覧で、ホームはカードの並びであってフォルダー内の項目ではない。
+    ///
+    /// **書庫の中は対象に含める**（アーカイブ内フォルダーの再訪問にも同じ価値があるため）。
+    /// 終了時の永続化（`LayoutController::save_config`）で書庫のタブだけ別に除くのは、保存先の
+    /// パス（`Pane::tab_path_string`）が親の書庫ファイルへ変換されてこのキーと食い違うからで、
+    /// ここでの判定とは無関係。
+    pub(crate) fn cursor_memory_key(path: &VirtualPath) -> Option<String> {
+        if path.is_synthetic_view() || super::HomeController::is_home(path) {
+            return None;
+        }
+        Some(path.to_canonical_url())
+    }
+
+    /// タブが離れる前の表示から、そのフォルダーの最後のカーソル位置を記憶する（#1405）。
+    ///
+    /// **ストリーミング列挙（#533）の途中（`streaming_listing.is_some()`）では記録しない。**
+    /// 初回バッチの `set_model` が選択を先頭行（`..`）へ潰すため、そこで採ると必ず `..` を
+    /// 記憶してしまう——[`capture_selection_restore`](Self::capture_selection_restore) が
+    /// refresh の復帰ヒントで踏んだのと同じ落とし穴。
+    ///
+    /// **一度も列挙していないタブ**（[`SelectionRestore::capture`] の `name` が `None`）も
+    /// 何もしない——空の記憶で以前の値を上書きする理由が無い。
+    ///
+    /// 設定（`remember_cursor_positions`）は見ずに常に記録する: 記録そのものは安価で、後で
+    /// 設定をオンへ戻したときすぐ使える（[`navigate_to_drive`](Self::navigate_to_drive) の
+    /// ドライブ記憶と同じ規約）。設定を見るのは読み出し側の
+    /// [`remembered_selection`](Self::remembered_selection)。
+    pub(crate) fn remember_tab_cursor(state: &WindowState, pane_index: usize, tab_index: usize) {
+        let Some(tab) = state
+            .ui
+            .pane_manager
+            .panes
+            .get(pane_index)
+            .and_then(|pane| pane.tabs.get(tab_index))
+        else {
+            return;
+        };
+        if tab.streaming_listing.is_some() {
+            return;
+        }
+        let restore = SelectionRestore::capture(tab);
+        let Some(name) = restore.name else {
+            return;
+        };
+        let Some(key) = Self::cursor_memory_key(tab.navigator.get_current_path()) else {
+            return;
+        };
+        state.services.history_manager.record_cursor(
+            key,
+            crate::domain::config::SavedCursorPosition {
+                name,
+                index: restore.index,
+                scroll_offset: restore.scroll_offset,
+            },
+        );
+    }
+
+    /// フォルダー `path` に記憶した最後のカーソル位置（#1405）を、直後の列挙が使う復帰ヒントへ
+    /// 変換する。設定（`remember_cursor_positions`）がオフなら `None`。`config_repository` が
+    /// 無い（テスト環境）ときは未設定と同じ既定＝有効として扱う。
+    ///
+    /// 返す [`SelectionRestore`] は `path: None`（記憶しているのは名前だけ）・`name: Some` ・
+    /// `index` / `scroll_offset` は記憶値そのまま・`checked_paths` は空（マークは記憶の対象外）。
+    pub(crate) fn remembered_selection(
+        state: &WindowState,
+        path: &VirtualPath,
+    ) -> Option<SelectionRestore> {
+        let enabled = state
+            .services
+            .config_repository
+            .as_ref()
+            .map(|repo| repo.load())
+            .unwrap_or_default()
+            .remember_cursor_positions();
+        if !enabled {
+            return None;
+        }
+        let key = Self::cursor_memory_key(path)?;
+        let pos = state.services.history_manager.remembered_cursor(&key)?;
+        Some(SelectionRestore {
+            path: None,
+            name: Some(pos.name),
+            index: pos.index,
+            checked_paths: Default::default(),
+            scroll_offset: pos.scroll_offset,
+        })
+    }
+
     /// 「上へ」/「戻る」/「進む」/履歴ジャンプの要求を、ロック中タブなら迂回する行き先へ翻訳する
     /// 純関数（#1395）。**`req` を消費するだけで navigator を見ない**——迂回するかどうかの決定に
     /// 必要な履歴と現在位置は呼び出し側が渡す。
@@ -1313,6 +1406,20 @@ impl NavigationController {
         // - #884: 新規作成物のその場編集待ちを捨てる。移動先に同名のファイルがあると、無関係な項目の
         //   編集が勝手に始まってしまう。同一パスの再列挙では作成物がこれから現れるので保持する。
         let moves_elsewhere = req.kind != crate::application::navigator::NavKind::Replace;
+        // #1405: 離れる前の表示からカーソル位置を記憶する。**旧ジョブのキャンセル・新ジョブの
+        // 投入より前**に置く——直接には状態を変えないが、以後の処理（新ジョブの完了）が
+        // `apply_items_to_pane` でこのタブのモデルを差し替えると、採る材料（フォーカス行）が
+        // 消える。行き先が確定する前の「今の表示」がここでしか採れない。
+        if moves_elsewhere
+            && let Some(active_tab_index) = state
+                .ui
+                .pane_manager
+                .panes
+                .get(pane_index)
+                .map(|pane| pane.active_tab_index())
+        {
+            NavigationController::remember_tab_cursor(state, pane_index, active_tab_index);
+        }
         let Some(jm) = state.services.job_manager.as_ref() else {
             return;
         };
@@ -1650,6 +1757,116 @@ mod tests {
         fn drive_memory_key_rejects_non_physical_paths() {
             assert_eq!(
                 NavigationController::drive_memory_key(&VirtualPath::Shell("home://".to_string())),
+                None
+            );
+        }
+    }
+
+    /// カーソル記憶（#1405）の記録条件。
+    mod cursor_memory {
+        use super::*;
+        use crate::presentation::windows::window_state::pane_test_support::{
+            attach_mock_list_view_observed, mk_item,
+        };
+
+        fn physical(path: &str) -> VirtualPath {
+            VirtualPath::from_physical(PathBuf::from(path))
+        }
+
+        /// 別の場所へ移る（Push）とき、離れる前にフォーカスしていた行を記憶する。
+        #[test]
+        fn leaving_a_folder_records_the_cursor() {
+            let mut state = create_test_state();
+            attach_mock_list_view_observed(&mut state);
+            DirectoryListingController::apply_items_to_pane(
+                &mut state,
+                0,
+                vec![mk_item("a.txt"), mk_item("b.txt")],
+                Some("b.txt"),
+                true,
+            )
+            .expect("apply should succeed");
+
+            let req = nav_request(&state, "C:\\other", NavKind::Push);
+            NavigationController::request_navigation(&mut state, 0, req);
+
+            let key = physical("C:\\").to_canonical_url();
+            let pos = state
+                .services
+                .history_manager
+                .remembered_cursor(&key)
+                .expect("離れる前のフォーカス行が記憶されるべき");
+            assert_eq!(pos.name, "b.txt");
+        }
+
+        /// 同じ場所への再列挙（Replace）では記録しない。
+        #[test]
+        fn refresh_does_not_record() {
+            let mut state = create_test_state();
+            attach_mock_list_view_observed(&mut state);
+            DirectoryListingController::apply_items_to_pane(
+                &mut state,
+                0,
+                vec![mk_item("a.txt")],
+                Some("a.txt"),
+                true,
+            )
+            .expect("apply should succeed");
+
+            let req = nav_request(&state, "C:\\", NavKind::Replace);
+            NavigationController::request_navigation(&mut state, 0, req);
+
+            let key = physical("C:\\").to_canonical_url();
+            assert_eq!(
+                state.services.history_manager.remembered_cursor(&key),
+                None,
+                "同一パスの再列挙は「離れる」ではないので記録しない"
+            );
+        }
+
+        /// ストリーミング列挙の途中は記録しない——初回バッチの `set_model` が選択を先頭行へ
+        /// 潰しているため、ここで採ると必ず `..` を記憶してしまう。
+        #[test]
+        fn streaming_listing_does_not_record() {
+            let mut state = create_test_state();
+            attach_mock_list_view_observed(&mut state);
+            DirectoryListingController::apply_items_to_pane(
+                &mut state,
+                0,
+                vec![mk_item("a.txt"), mk_item("b.txt")],
+                Some("b.txt"),
+                true,
+            )
+            .expect("apply should succeed");
+            state.ui.pane_manager.panes[0]
+                .active_tab_mut()
+                .streaming_listing = Some(JobId::from_raw(1));
+
+            let req = nav_request(&state, "C:\\other", NavKind::Push);
+            NavigationController::request_navigation(&mut state, 0, req);
+
+            let key = physical("C:\\").to_canonical_url();
+            assert_eq!(
+                state.services.history_manager.remembered_cursor(&key),
+                None,
+                "ストリーミング中は先頭へ潰れた選択を記憶してはいけない"
+            );
+        }
+
+        /// 合成ビュー（`search://`）とホーム（`home://`）は記憶の対象外。
+        #[test]
+        fn synthetic_views_are_not_remembered() {
+            use crate::domain::virtual_path::SearchQuery;
+
+            let search = VirtualPath::Search {
+                base: Box::new(physical("C:\\work")),
+                query: Box::new(SearchQuery::new("report")),
+            };
+            assert_eq!(NavigationController::cursor_memory_key(&search), None);
+            assert_eq!(
+                NavigationController::cursor_memory_key(
+                    &crate::presentation::windows::window_state::HomeController::home_path()
+                ),
                 None
             );
         }

@@ -822,6 +822,11 @@ unsafe fn close_tabs_inner(
     // `record` が真のときだけ `PaneManager::remove_tab` が行う（偽なら
     // `PaneManager::remove_tab_unrecorded` で記録に残さず取り除く）。
     for &index in targets.iter().rev() {
+        // #1405: 閉じる前に、そのタブが表示していたフォルダーの最後のカーソル位置を記憶する。
+        // 記録するかどうかは閉じたタブ履歴（`record`）とは独立——カーソル記憶は「閉じた」の
+        // 意味を問わず、居場所を変えただけの削除（`record == false`）でも同じフォルダーへ
+        // 戻ってくる可能性は変わらない。
+        NavigationController::remember_tab_cursor(state, pane_index, index);
         if record {
             state.ui.pane_manager.remove_tab(pane_index, index);
         } else {
@@ -2946,6 +2951,23 @@ mod tests {
             tab_paths(&state).contains(&before),
             "ロック中のタブがまだ存在する"
         );
+    }
+
+    /// タブを閉じる前に、そこで表示していたフォルダーの最後のカーソル位置を記憶する（#1405）。
+    #[test]
+    fn closing_a_tab_records_its_cursor() {
+        let (mut state, _) = state_with_tabs(0);
+        seed_view_on_tab(&mut state, 1, &["a.txt", "b.txt", "c.txt"], 1, &[], 0);
+        let closing_path = tab_paths(&state)[1].clone();
+
+        assert!(unsafe { close_tabs(&mut state, null_hwnd(), 0, &[1]) });
+
+        let pos = state
+            .services
+            .history_manager
+            .remembered_cursor(&closing_path.to_canonical_url())
+            .expect("閉じたタブの表示から記憶されるべき");
+        assert_eq!(pos.name, "b.txt");
     }
 
     /// 番号選択は 0 起点へ直して渡す（`select-tab-3` は 3 番目＝index 2）。範囲外の番号では
