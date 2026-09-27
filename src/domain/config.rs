@@ -1,5 +1,6 @@
 use crate::domain::archive_format::{ArchiveFormat, CompressionLevel};
 use crate::domain::named_presets::NamedPreset;
+use crate::domain::virtual_path::same_location;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -1350,8 +1351,57 @@ impl AppConfig {
 
     /// `canonical_url`（`VirtualPath::to_canonical_url()`）のフォルダー個別ビュー設定を返す（#478）。
     /// 未登録なら `None`。
+    ///
+    /// 照合は完全一致を優先し、無ければ [`location_match_key`](crate::domain::virtual_path::location_match_key)
+    /// （#2302）で大小を畳んで一致する既存キーを探す。保存キーの綴りそのものは変えない。
     pub fn folder_view(&self, canonical_url: &str) -> Option<&ViewProperties> {
-        self.folder_views.as_ref()?.get(canonical_url)
+        let views = self.folder_views.as_ref()?;
+        if let Some(props) = views.get(canonical_url) {
+            return Some(props);
+        }
+        views
+            .iter()
+            .find(|(key, _)| same_location(key, canonical_url))
+            .map(|(_, props)| props)
+    }
+
+    /// `canonical_url` のフォルダー個別ビュー設定エントリを書き込み用に返す（#2302）。
+    ///
+    /// 完全一致キーがあればそれをそのまま返す。無ければ `location_match_key` で一致する
+    /// 既存キー（大小違いの旧綴り）をすべて取り除き、中身を 1 件へまとめたうえで、今の綴りの
+    /// `canonical_url` を新しいキーとして入れ直す。一致が無ければ既定値で新規作成する。
+    /// 完全一致キーがあっても、他に大小違いのキーが残っていれば取り除く（完全一致側の中身は
+    /// 保持する）。
+    fn folder_view_entry(&mut self, canonical_url: String) -> &mut ViewProperties {
+        let views = self.folder_views.get_or_insert_with(BTreeMap::new);
+        if views.contains_key(&canonical_url) {
+            let stale_keys: Vec<String> = views
+                .keys()
+                .filter(|key| **key != canonical_url && same_location(key, &canonical_url))
+                .cloned()
+                .collect();
+            for key in stale_keys {
+                views.remove(&key);
+            }
+            return views
+                .get_mut(&canonical_url)
+                .expect("just checked contains_key");
+        }
+
+        let stale_keys: Vec<String> = views
+            .keys()
+            .filter(|key| same_location(key, &canonical_url))
+            .cloned()
+            .collect();
+        let mut inherited = None;
+        for key in stale_keys {
+            let props = views.remove(&key);
+            if inherited.is_none() {
+                inherited = props;
+            }
+        }
+        views.insert(canonical_url.clone(), inherited.unwrap_or_default());
+        views.get_mut(&canonical_url).expect("just inserted")
     }
 
     /// ソートを階層フォールバックで解決する（#478）: フォルダー個別 → グローバル既定。
@@ -1378,11 +1428,7 @@ impl AppConfig {
     /// 既存エントリがあればソート 2 フィールドのみ更新し、他フィールド（将来項目）は保持する。
     /// 無ければ新規エントリを追加する。
     pub fn set_folder_sort(&mut self, canonical_url: String, role: String, descending: bool) {
-        let entry = self
-            .folder_views
-            .get_or_insert_with(BTreeMap::new)
-            .entry(canonical_url)
-            .or_default();
+        let entry = self.folder_view_entry(canonical_url);
         entry.sort_role = Some(role);
         entry.sort_descending = Some(descending);
     }
@@ -1404,11 +1450,7 @@ impl AppConfig {
     /// 既存エントリがあれば `view_mode` のみ更新し、他フィールド（ソート等）は保持する。
     /// 無ければ新規エントリを追加する。
     pub fn set_folder_view_mode(&mut self, canonical_url: String, mode: String) {
-        let entry = self
-            .folder_views
-            .get_or_insert_with(BTreeMap::new)
-            .entry(canonical_url)
-            .or_default();
+        let entry = self.folder_view_entry(canonical_url);
         entry.view_mode = Some(mode);
     }
 
@@ -1431,11 +1473,7 @@ impl AppConfig {
     /// 既存エントリがあれば `icon_size` のみ更新し、他フィールド（ソート・view_mode 等）は保持する。
     /// 無ければ新規エントリを追加する。
     pub fn set_folder_icon_size(&mut self, canonical_url: String, size: String) {
-        let entry = self
-            .folder_views
-            .get_or_insert_with(BTreeMap::new)
-            .entry(canonical_url)
-            .or_default();
+        let entry = self.folder_view_entry(canonical_url);
         entry.icon_size = Some(size);
     }
 
@@ -1457,11 +1495,7 @@ impl AppConfig {
     /// `role` が `None` のときは「グループ化しない」を明示的に保存する（キーを消すと、グローバル
     /// 既定でグループ化しているフォルダーで解除が効かない）。他フィールドは保持する。
     pub fn set_folder_group_role(&mut self, canonical_url: String, role: Option<String>) {
-        let entry = self
-            .folder_views
-            .get_or_insert_with(BTreeMap::new)
-            .entry(canonical_url)
-            .or_default();
+        let entry = self.folder_view_entry(canonical_url);
         entry.group_role = role.or_else(|| Some(GROUP_ROLE_NONE.to_string()));
     }
 
@@ -1479,11 +1513,7 @@ impl AppConfig {
     /// 既存エントリがあれば `show_hidden` のみ更新し、他フィールド（ソート・view_mode 等）は保持する。
     /// 無ければ新規エントリを追加する。
     pub fn set_folder_show_hidden(&mut self, canonical_url: String, show: bool) {
-        let entry = self
-            .folder_views
-            .get_or_insert_with(BTreeMap::new)
-            .entry(canonical_url)
-            .or_default();
+        let entry = self.folder_view_entry(canonical_url);
         entry.show_hidden = Some(show);
     }
 
@@ -1505,11 +1535,7 @@ impl AppConfig {
     /// 既存エントリがあれば `visible_columns` のみ更新し、他フィールド（ソート・view_mode 等）は
     /// 保持する。無ければ新規エントリを追加する。
     pub fn set_folder_visible_columns(&mut self, canonical_url: String, columns: Vec<String>) {
-        let entry = self
-            .folder_views
-            .get_or_insert_with(BTreeMap::new)
-            .entry(canonical_url)
-            .or_default();
+        let entry = self.folder_view_entry(canonical_url);
         entry.visible_columns = Some(columns);
     }
 
@@ -1545,11 +1571,7 @@ impl AppConfig {
         canonical_url: String,
         widths: BTreeMap<String, i32>,
     ) {
-        let entry = self
-            .folder_views
-            .get_or_insert_with(BTreeMap::new)
-            .entry(canonical_url)
-            .or_default();
+        let entry = self.folder_view_entry(canonical_url);
         entry
             .column_widths
             .get_or_insert_with(BTreeMap::new)
@@ -1586,9 +1608,8 @@ impl AppConfig {
     /// 異なり、エントリ全体を置き換える（開始フォルダーで未設定＝`None` の項目は子孫でも `None` にし、
     /// 同じ上位フォールバックへ揃えて subtree を一様にする）。無ければ新規エントリを作る。
     pub fn apply_view_properties_to(&mut self, canonical_url: String, props: &ViewProperties) {
-        self.folder_views
-            .get_or_insert_with(BTreeMap::new)
-            .insert(canonical_url, props.clone());
+        let entry = self.folder_view_entry(canonical_url);
+        *entry = props.clone();
     }
 
     /// `canonical_url` のフォルダー個別ビュー設定を**エントリごと捨てる**（#1492）。実際に消えたら
@@ -1606,11 +1627,22 @@ impl AppConfig {
     /// 消すのは指定したフォルダーの 1 エントリだけで、他のフォルダーとグローバル既定
     /// （`view_defaults`）には触らない——戻す先が既定そのものなので、既定を巻き込んだら
     /// 「戻す」にならない。
+    ///
+    /// 大小違いの旧綴りキー（`location_match_key`、#2302）が残っていれば、それらも合わせて
+    /// すべて消す。1 件でも消えれば `true`。
     pub fn clear_folder_view(&mut self, canonical_url: &str) -> bool {
         let Some(views) = self.folder_views.as_mut() else {
             return false;
         };
-        let removed = views.remove(canonical_url).is_some();
+        let stale_keys: Vec<String> = views
+            .keys()
+            .filter(|key| same_location(key, canonical_url))
+            .cloned()
+            .collect();
+        let removed = !stale_keys.is_empty();
+        for key in stale_keys {
+            views.remove(&key);
+        }
         if views.is_empty() {
             self.folder_views = None;
         }
@@ -5976,6 +6008,110 @@ nonexistent-group = "#FFFFFF"
             gd.column_widths,
             Some(BTreeMap::from([("name".to_string(), 300)]))
         );
+    }
+
+    /// 大小違いの綴りでも `location_match_key`（#2302）で同一の場所として引ける。
+    #[test]
+    fn folder_view_matches_other_case() {
+        use crate::domain::virtual_path::VirtualPath;
+        let config = AppConfig {
+            folder_views: Some(BTreeMap::from([(
+                "file:///C:/work/Foo".to_string(),
+                ViewProperties {
+                    sort_role: Some("size".to_string()),
+                    sort_descending: Some(true),
+                    ..Default::default()
+                },
+            )])),
+            ..Default::default()
+        };
+        assert!(config.folder_view("file:///C:/Work/foo").is_some());
+        assert_eq!(
+            config.resolved_sort("file:///C:/Work/foo"),
+            Some(("size".to_string(), true))
+        );
+
+        let a = VirtualPath::Physical(std::path::PathBuf::from(r"\\LOCALHOST\c$\x"));
+        let b = VirtualPath::Physical(std::path::PathBuf::from(r"\\localhost\C$\X"));
+        let config = AppConfig {
+            folder_views: Some(BTreeMap::from([(
+                a.to_canonical_url(),
+                ViewProperties {
+                    view_mode: Some("grid".to_string()),
+                    ..Default::default()
+                },
+            )])),
+            ..Default::default()
+        };
+        assert!(config.folder_view(&b.to_canonical_url()).is_some());
+    }
+
+    /// 大小違いの旧キーへ書くと、今の綴りの 1 件へ付け替わり中身も引き継ぐ（#2302）。
+    #[test]
+    fn set_folder_sort_rekeys_legacy_spelling() {
+        let mut config = AppConfig {
+            folder_views: Some(BTreeMap::from([(
+                "file:///C:/work/Foo".to_string(),
+                ViewProperties {
+                    view_mode: Some("grid".to_string()),
+                    ..Default::default()
+                },
+            )])),
+            ..Default::default()
+        };
+        config.set_folder_sort("file:///C:/Work/foo".to_string(), "size".to_string(), false);
+        let views = config.folder_views.as_ref().expect("present");
+        assert_eq!(views.len(), 1, "重複が残ってはいけない: {views:?}");
+        let entry = views.get("file:///C:/Work/foo").expect("今の綴りのキー");
+        assert_eq!(
+            entry.view_mode,
+            Some("grid".to_string()),
+            "旧キーの中身を引き継ぐ"
+        );
+        assert_eq!(entry.sort_role, Some("size".to_string()));
+        assert_eq!(entry.sort_descending, Some(false));
+    }
+
+    /// 大小違いの複数キーがあっても `clear_folder_view` は全部消す（#2302）。
+    #[test]
+    fn clear_folder_view_removes_all_case_variants() {
+        let mut config = AppConfig {
+            folder_views: Some(BTreeMap::from([
+                (
+                    "file:///C:/work/Foo".to_string(),
+                    ViewProperties {
+                        sort_role: Some("size".to_string()),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "file:///C:/Work/foo".to_string(),
+                    ViewProperties {
+                        view_mode: Some("grid".to_string()),
+                        ..Default::default()
+                    },
+                ),
+            ])),
+            ..Default::default()
+        };
+        assert!(config.clear_folder_view("file:///C:/WORK/FOO"));
+        assert!(config.folder_views.is_none());
+    }
+
+    /// 大小を区別するスキームは別エントリのまま（#2302）。
+    #[test]
+    fn folder_view_case_sensitive_scheme_stays_distinct() {
+        let config = AppConfig {
+            folder_views: Some(BTreeMap::from([(
+                "gdrive://A".to_string(),
+                ViewProperties {
+                    sort_role: Some("size".to_string()),
+                    ..Default::default()
+                },
+            )])),
+            ..Default::default()
+        };
+        assert!(config.folder_view("gdrive://a").is_none());
     }
 
     #[test]
