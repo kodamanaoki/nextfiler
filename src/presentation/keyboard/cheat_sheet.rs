@@ -347,7 +347,7 @@ fn isearch_entries(keys: IncrementalSearchKeys) -> Vec<ShortcutEntry> {
         };
         format!("{} 〜 {}", at(KEY_A), at(KEY_Z))
     };
-    [
+    let mut entries: Vec<ShortcutEntry> = [
         (keys.forward, "shortcut-special-incremental-search"),
         (keys.backward, "shortcut-special-incremental-search-back"),
     ]
@@ -359,8 +359,33 @@ fn isearch_entries(keys: IncrementalSearchKeys) -> Vec<ShortcutEntry> {
             note: None,
         })
     })
-    .collect()
+    .collect();
+    // 検索中だけ効く操作（#2293）。束縛表の外（`keyboard/search.rs` のモーダル層）で固定なので
+    // 表記も固定。どちらの方向も割り当てなしならサーチ自体が始まらないので出さない。
+    if !entries.is_empty() {
+        entries.extend(
+            ISEARCH_OPS_ROWS
+                .iter()
+                .map(|&(keys, label_key)| ShortcutEntry {
+                    keys: keys.to_string(),
+                    description: tr(label_key),
+                    note: Some(tr(NOTE_ISEARCH)),
+                }),
+        );
+    }
+    entries
 }
+
+/// インクリメンタルサーチ中だけ効く操作の行（#2293）。`(表記, i18n キー)`。
+const ISEARCH_OPS_ROWS: &[(&str, &str)] = &[
+    ("↑ / ↓", "shortcut-special-isearch-move"),
+    ("Ctrl+Space", "shortcut-special-isearch-mark-all"),
+    ("Tab", "shortcut-special-isearch-match-mode"),
+    ("Shift+Space", "shortcut-special-isearch-marked-only"),
+];
+
+/// インクリメンタルサーチ中だけの注記（#2293）。
+const NOTE_ISEARCH: &str = "shortcut-scope-isearch";
 
 /// `[keybindings]` がユーザー定義コマンドを名指しした束縛の行（#1344）。
 ///
@@ -441,7 +466,9 @@ mod tests {
             // インクリメンタルサーチの行（#1380）は SPECIAL_KEYS に載らないので別に挙げる。
             "shortcut-special-incremental-search",
             "shortcut-special-incremental-search-back",
+            NOTE_ISEARCH,
         ]);
+        keys.extend(ISEARCH_OPS_ROWS.iter().map(|&(_, label)| label));
         for s in SPECIAL_KEYS {
             keys.push(s.label_key);
             if let Some(n) = s.note_key {
@@ -537,11 +564,20 @@ mod tests {
         const FWD: &str = "shortcut-special-incremental-search";
         const BACK: &str = "shortcut-special-incremental-search-back";
         const CLOUD: &str = "shortcut-special-cloud-manage";
+        const MARK_ALL: &str = "shortcut-special-isearch-mark-all";
+        const MATCH_MODE: &str = "shortcut-special-isearch-match-mode";
+        const MARKED_ONLY: &str = "shortcut-special-isearch-marked-only";
+        const MOVE: &str = "shortcut-special-isearch-move";
 
         let sheet = build_with(IncrementalSearchKeys::default());
         assert_eq!(keys_of(&sheet, FWD), ["Ctrl+A 〜 Ctrl+Z"]);
         assert_eq!(keys_of(&sheet, BACK), ["Ctrl+Shift+A 〜 Ctrl+Shift+Z"]);
         assert_eq!(keys_of(&sheet, CLOUD), ["Shift+Q"]);
+        // 検索中だけの操作（#2293）。`keyboard/search.rs` の `search_ops_action` と同じ chord。
+        assert_eq!(keys_of(&sheet, MARK_ALL), ["Ctrl+Space"]);
+        assert_eq!(keys_of(&sheet, MATCH_MODE), ["Tab"]);
+        assert_eq!(keys_of(&sheet, MARKED_ONLY), ["Shift+Space"]);
+        assert_eq!(keys_of(&sheet, MOVE), ["↑ / ↓"]);
 
         let sheet = build_with(IncrementalSearchKeys {
             forward: m(false, false, true),
@@ -556,6 +592,10 @@ mod tests {
         });
         assert!(keys_of(&sheet, FWD).is_empty());
         assert!(keys_of(&sheet, BACK).is_empty());
+        assert!(
+            keys_of(&sheet, MARK_ALL).is_empty(),
+            "サーチが始まらない設定では検索中の操作の行も出さない（#2293）"
+        );
 
         let sheet = build_with(IncrementalSearchKeys {
             forward: m(false, true, false),
