@@ -1269,6 +1269,9 @@ mod tests {
     }
     impl ActualCaseFs {
         const ACTUAL: &'static str = r"C:\tmp\Src";
+        /// `ACTUAL` の 8.3 短縮名。大小を畳んでも `ACTUAL` と一致しない表記（#2302 で
+        /// 場所ごとの設定の照合が大小を畳むようになったため、補正の要否を見る対照に使う）。
+        const SHORT: &'static str = r"C:\tmp\SRC~1";
         fn new() -> Self {
             Self {
                 listed: std::sync::Mutex::new(Vec::new()),
@@ -1301,7 +1304,8 @@ mod tests {
             Ok(())
         }
         fn canonicalize_path(&self, path: &std::path::Path) -> PathBuf {
-            if path.to_string_lossy().eq_ignore_ascii_case(Self::ACTUAL) {
+            let s = path.to_string_lossy();
+            if s.eq_ignore_ascii_case(Self::ACTUAL) || s.eq_ignore_ascii_case(Self::SHORT) {
                 PathBuf::from(Self::ACTUAL)
             } else {
                 path.to_path_buf()
@@ -1390,20 +1394,21 @@ mod tests {
     }
 
     /// Push / Settle はフォルダー別の「隠しファイルを表示」を**実表記へ直したパスで**引く
-    /// （#2265）。`folder_views` のキーは大文字小文字を区別するので、入力どおりの表記で引くと
-    /// 表記は直って確定するのにその 1 回の一覧だけ設定が外れる（実機で `C:\TMP\NFCS60` →
-    /// 1 項目・F5 で 2 項目）。
+    /// （#2265）。入力どおりの表記で引くと、表記は直って確定するのにその 1 回の一覧だけ設定が
+    /// 外れる（実機で `C:\TMP\NFCS60` → 1 項目・F5 で 2 項目）。
+    ///
+    /// 入力は 8.3 短縮名にしてある。#2302 で `folder_views` の照合が大小を畳むようになり、
+    /// 大小違いの入力ではこの退行が表に出なくなった。短縮名は畳んでも実表記と一致しない。
     ///
     /// 落ちる条件: フィルタを `req.path`（入力どおり）で確定する退行。最終 `items` と逐次
     /// バッチの両方を見る（逐次バッチが先に一覧へ出る）。
     #[test]
     fn push_and_settle_resolve_folder_show_hidden_with_the_canonical_path() {
-        let typed = VirtualPath::from_physical(PathBuf::from(r"C:\TMP\SRC"));
+        let typed = VirtualPath::from_physical(PathBuf::from(ActualCaseFs::SHORT));
         let actual_url =
             VirtualPath::from_physical(PathBuf::from(ActualCaseFs::ACTUAL)).to_canonical_url();
-        assert_ne!(
-            typed.to_canonical_url(),
-            actual_url,
+        assert!(
+            !crate::domain::virtual_path::same_location(&typed.to_canonical_url(), &actual_url),
             "前提: 入力表記の URL では設定が引けない"
         );
         let source = VisibilitySource {
