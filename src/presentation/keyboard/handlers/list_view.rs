@@ -52,6 +52,19 @@ impl KeyHandler for ListViewKeyHandler {
         // する割当があるときだけは横取りへ回す（#1575）。既定表はこれらのキーを束縛していないので、
         // 利用者が `[keybindings]` に書かないかぎりここは従来どおり素通しする。
         if self.is_navigation_key(vkey) {
+            // 検索中の `↑`/`↓`（修飾なし）は、該当の移動（#2293）としてメインウィンドウへ
+            // 転送する——コントロール既定のカーソル移動より優先する。
+            if state.ui.search_state.is_searching
+                && crate::presentation::keyboard::search::forwards_during_search(
+                    vkey,
+                    ctrl_pressed,
+                    shift_pressed(provider),
+                    false,
+                )
+            {
+                send_key_event_via(provider, self.main_hwnd, vkey);
+                return true;
+            }
             if crate::presentation::keyboard::key_mapping::intercept_pass_through_key(
                 vkey,
                 ctrl_pressed,
@@ -341,6 +354,100 @@ mod tests {
                 got, *expected,
                 "vkey={vkey:#x} ctrl={ctrl} searching={is_searching}: {why}"
             );
+        }
+    }
+
+    /// 検索中の `↑`/`↓`（修飾なし）は、該当移動としてメインウィンドウへ転送する（#2293）。
+    /// 検索していなければ従来どおり素通し。`Shift+↓`（範囲選択）は検索中でも素通しのまま。
+    #[test]
+    fn search_arrow_keys_are_forwarded_only_when_searching_and_unmodified() {
+        let cases: &[(u16, bool, bool, Outcome, &str)] = &[
+            (
+                VK_UP.0,
+                true,
+                false,
+                Outcome::Forward(VK_UP.0),
+                "検索中の↑は該当移動へ転送",
+            ),
+            (
+                VK_DOWN.0,
+                true,
+                false,
+                Outcome::Forward(VK_DOWN.0),
+                "検索中の↓は該当移動へ転送",
+            ),
+            (
+                VK_UP.0,
+                false,
+                false,
+                Outcome::PassThrough,
+                "検索していなければ従来どおり素通し",
+            ),
+            (
+                VK_DOWN.0,
+                false,
+                false,
+                Outcome::PassThrough,
+                "検索していなければ従来どおり素通し",
+            ),
+            (
+                VK_DOWN.0,
+                true,
+                true,
+                Outcome::PassThrough,
+                "検索中でも Shift+↓（範囲選択）は素通しのまま",
+            ),
+        ];
+
+        for (vkey, is_searching, shift, expected, why) in cases {
+            let main_hwnd = test_hwnd(1);
+            let list_hwnd = test_hwnd(2);
+            let mut state = create_test_state();
+            state.ui.search_state.is_searching = *is_searching;
+
+            let provider = RecordingProvider::new();
+            if *shift {
+                provider.press_shift();
+            }
+            let handler = ListViewKeyHandler::new(main_hwnd);
+            let msg = key_msg(list_hwnd, *vkey);
+            let got = outcome_of(
+                handler.handle(*vkey, false, &state, &msg, &provider),
+                provider.take_sent(),
+            );
+            assert_eq!(got, *expected, "{why}");
+        }
+    }
+
+    /// `Ctrl+Space`（全マーク）・`Shift+Space`（マークサーチトグル）は検索中でも
+    /// `intercept_in_view` が修飾に依らず転送する（#2293、Space は List スコープで修飾なし
+    /// 束縛を持つため）。検索専用操作の入口として実際に転送されることを確かめる。
+    #[test]
+    fn ctrl_and_shift_space_are_forwarded_during_search() {
+        for (ctrl, shift, why) in [
+            (true, false, "Ctrl+Space が検索中の全マークへ届く"),
+            (
+                false,
+                true,
+                "Shift+Space が検索中のマークサーチトグルへ届く",
+            ),
+        ] {
+            let main_hwnd = test_hwnd(1);
+            let list_hwnd = test_hwnd(2);
+            let mut state = create_test_state();
+            state.ui.search_state.is_searching = true;
+
+            let provider = RecordingProvider::new();
+            if shift {
+                provider.press_shift();
+            }
+            let handler = ListViewKeyHandler::new(main_hwnd);
+            let msg = key_msg(list_hwnd, VK_SPACE.0);
+            let got = outcome_of(
+                handler.handle(VK_SPACE.0, ctrl, &state, &msg, &provider),
+                provider.take_sent(),
+            );
+            assert_eq!(got, Outcome::Forward(VK_SPACE.0), "{why}");
         }
     }
 

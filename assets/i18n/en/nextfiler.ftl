@@ -346,6 +346,9 @@ toast-mark-restore-none = No marks to restore
 toast-mark-range-no-anchor = Range start mark not found
 # Similar mark (#1459 M2). No cursor row, or the cursor is on `..`.
 toast-mark-similar-no-cursor = No item under the cursor
+# Incremental search ops (#2293): mark-all / marked-only toggle refusals.
+toast-isearch-mark-none = No matching items
+toast-isearch-no-marks = No marked items
 # Copying marks to/from the other pane (#1459 M3)
 toast-mark-copy-needs-dual = Mark copy requires the dual-pane view
 toast-mark-copy-synthetic-view = Only real folders can share marks
@@ -1311,6 +1314,11 @@ label-checkbox = Checkbox
 
 # Status bar search
 status-search = Search: {$query}
+# Search-only operations (#2293): match mode toggle / marked-only toggle change the status
+# text while the search continues.
+status-search-tagged = Search [{$tags}]: {$query}
+status-search-tag-substring = substring
+status-search-tag-marked = marked only
 
 # File size display for directories
 file-size-dir = <DIR>

@@ -30,7 +30,18 @@ pub struct SearchState {
     /// 差し替わったことを [`sync_matcher`](Self::sync_matcher) が見分けるために持つ。
     built_with: Option<Arc<MigemoDictionary>>,
     /// 該当判定の方式（#1469）。`set_query` 等の組み直しは必ずこれを渡す。
+    ///
+    /// **実効値**。検索中に [`toggle_match_mode`](Self::toggle_match_mode) で一時的に変えられ、
+    /// 設定として保持したい値は [`configured_mode`](Self::configured_mode) に別で持つ（#2293）。
     match_mode: IncrementalMatchMode,
+    /// config から設定された一致方式（#2293）。[`set_match_mode`](Self::set_match_mode)（設定の
+    /// 反映）で更新し、[`toggle_match_mode`](Self::toggle_match_mode)（検索中だけの一時切り替え）
+    /// では変えない。[`reset_session_overrides`](Self::reset_session_overrides) が実効値をここへ
+    /// 戻す。
+    configured_mode: IncrementalMatchMode,
+    /// マークサーチ中か（#2293）。真の間は [`is_hit`](super::SearchController::is_hit) がチェック
+    /// 済みの行だけを該当とする。検索の間だけの一時状態で、`reset_session_overrides` で戻す。
+    marked_only: bool,
     pub last_input: Instant,
     pub last_match_index: Option<i32>,
     /// 検索を始めたビュー（#2296）。アクティブビューがこれと違えば検索を終える
@@ -49,6 +60,8 @@ impl Default for SearchState {
             matcher: Arc::new(IncrementalMatcher::empty()),
             built_with: None,
             match_mode: IncrementalMatchMode::default(),
+            configured_mode: IncrementalMatchMode::default(),
+            marked_only: false,
             last_input: Instant::now(),
             last_match_index: None,
             origin_view: None,
@@ -113,8 +126,13 @@ impl SearchState {
         self.built_with = dict;
     }
 
-    /// 該当判定の方式を変える。クエリが空でなければ現在のクエリで組み直す。
+    /// 該当判定の方式を**設定として**変える（config の反映。#2293）。実効値
+    /// ([`match_mode`](Self::match_mode)) と、検索終了時に戻る先
+    /// ([`configured_mode`](Self::configured_mode)) の両方を設定する。検索中の一時切り替えは
+    /// [`toggle_match_mode`](Self::toggle_match_mode) を使う（こちらは呼ばない）。クエリが
+    /// 空でなければ現在のクエリで組み直す。
     pub fn set_match_mode(&mut self, mode: IncrementalMatchMode) {
+        self.configured_mode = mode;
         if self.match_mode == mode {
             return;
         }
@@ -123,6 +141,51 @@ impl SearchState {
             let query = self.query.clone();
             let dict = self.built_with.clone();
             self.assign(query, dict);
+        }
+    }
+
+    /// 現在の（実効）該当判定の方式。
+    pub fn match_mode(&self) -> IncrementalMatchMode {
+        self.match_mode
+    }
+
+    /// 一致方式を**その検索の間だけ**反転する（`Tab`、#2293）。`configured_mode` は変えない
+    /// ので、検索を終えれば [`reset_session_overrides`](Self::reset_session_overrides) が
+    /// 実効値を元へ戻す。
+    pub fn toggle_match_mode(&mut self) {
+        self.match_mode = match self.match_mode {
+            IncrementalMatchMode::Prefix => IncrementalMatchMode::Substring,
+            IncrementalMatchMode::Substring => IncrementalMatchMode::Prefix,
+        };
+        if !self.query.is_empty() {
+            let query = self.query.clone();
+            let dict = self.built_with.clone();
+            self.assign(query, dict);
+        }
+    }
+
+    /// マークサーチ中か（`Shift+Space`、#2293）。
+    pub fn marked_only(&self) -> bool {
+        self.marked_only
+    }
+
+    /// マークサーチのオン/オフを切り替える。オンにする側の可否判定（マークが 1 つも無ければ
+    /// 断る）は呼び出し側（`keyboard/search.rs`）の責務——ここは値を置くだけ。
+    pub fn set_marked_only(&mut self, marked_only: bool) {
+        self.marked_only = marked_only;
+    }
+
+    /// 検索中だけの一時切り替え（一致方式・マークサーチ）を、その検索を始めたときの設定へ戻す
+    /// （`end_search`、#2293）。
+    pub fn reset_session_overrides(&mut self) {
+        self.marked_only = false;
+        if self.match_mode != self.configured_mode {
+            self.match_mode = self.configured_mode;
+            if !self.query.is_empty() {
+                let query = self.query.clone();
+                let dict = self.built_with.clone();
+                self.assign(query, dict);
+            }
         }
     }
 
@@ -352,6 +415,60 @@ mod tests {
 
         state.set_match_mode(IncrementalMatchMode::Substring);
         assert!(state.matches("report.txt"), "モード変更で即座に組み直る");
+    }
+
+    #[test]
+    fn toggle_match_mode_is_session_only_and_reset_restores_configured() {
+        let mut state = SearchState::default();
+        state.set_match_mode(IncrementalMatchMode::Prefix);
+        state.set_query("port", None);
+        assert!(!state.matches("report.txt"), "前提: Prefix では当たらない");
+
+        state.toggle_match_mode();
+        assert!(state.matches("report.txt"), "トグルで部分一致になる");
+        assert_eq!(state.match_mode(), IncrementalMatchMode::Substring);
+
+        state.reset_session_overrides();
+        assert_eq!(
+            state.match_mode(),
+            IncrementalMatchMode::Prefix,
+            "検索終了時は configured_mode（Prefix）へ戻る"
+        );
+        assert!(
+            !state.matches("report.txt"),
+            "戻した実効値で照合器も組み直っている"
+        );
+    }
+
+    #[test]
+    fn settings_reapply_during_search_sets_configured_mode() {
+        // トグル中に設定ダイアログ経由で config が Substring へ変わる（`set_match_mode`）
+        // ケース。トグルの一時状態を破棄して config 側を採用し、reset 後もそちらへ戻ること。
+        let mut state = SearchState::default();
+        state.set_query("port", None);
+        state.toggle_match_mode();
+        assert_eq!(state.match_mode(), IncrementalMatchMode::Substring);
+
+        state.set_match_mode(IncrementalMatchMode::Substring);
+
+        state.reset_session_overrides();
+        assert_eq!(
+            state.match_mode(),
+            IncrementalMatchMode::Substring,
+            "reset 後は新しい configured_mode（Substring）へ揃う"
+        );
+    }
+
+    #[test]
+    fn marked_only_defaults_to_false_and_reset_clears_it() {
+        let mut state = SearchState::default();
+        assert!(!state.marked_only());
+
+        state.set_marked_only(true);
+        assert!(state.marked_only());
+
+        state.reset_session_overrides();
+        assert!(!state.marked_only(), "検索終了時は常に false へ戻る");
     }
 
     #[test]
