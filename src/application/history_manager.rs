@@ -3,6 +3,7 @@ use std::sync::Mutex;
 
 use crate::domain::config::{HistoryConfig, SavedCursorPosition};
 use crate::domain::error::{AppError, ErrorDetail};
+use crate::domain::virtual_path::location_match_key;
 
 const MAX_HISTORY: usize = 10;
 
@@ -184,10 +185,12 @@ impl HistoryManager {
 
     /// フォルダー `key`（`VirtualPath::to_canonical_url()`）の最後のカーソル位置（#1405）を
     /// 記憶する。同じキーが既にあれば取り除いてから先頭へ積み直す（最新扱い）。上限
-    /// （[`MAX_CURSOR_MEMORY`]）を超えたら末尾（最も古い）を落とす。
+    /// （[`MAX_CURSOR_MEMORY`]）を超えたら末尾（最も古い）を落とす。大小違いの旧綴りキー
+    /// （`location_match_key`、#2302）が残っていれば、それも取り除いて今回の綴りへ差し替える。
     pub fn record_cursor(&self, key: String, pos: SavedCursorPosition) {
         let _ = self.with_cursor_memory_lock(|memory| {
-            memory.retain(|(existing_key, _)| existing_key != &key);
+            let query_key = location_match_key(&key);
+            memory.retain(|(existing_key, _)| location_match_key(existing_key) != query_key);
             memory.push_front((key, pos));
             if memory.len() > MAX_CURSOR_MEMORY {
                 memory.pop_back();
@@ -196,11 +199,13 @@ impl HistoryManager {
     }
 
     /// フォルダー `key` の最後のカーソル位置（#1405）。参照のみで LRU の順序は動かさない。
+    /// 大小違いの綴り（`location_match_key`、#2302）でも同じ場所として引ける。
     pub fn remembered_cursor(&self, key: &str) -> Option<SavedCursorPosition> {
+        let query_key = location_match_key(key);
         self.with_cursor_memory_lock(|memory| {
             memory
                 .iter()
-                .find(|(existing_key, _)| existing_key == key)
+                .find(|(existing_key, _)| location_match_key(existing_key) == query_key)
                 .map(|(_, pos)| pos.clone())
         })
         .ok()
@@ -209,14 +214,16 @@ impl HistoryManager {
 
     /// `keys` のうち記憶にあるものだけを返す（#1405）。終了時に開いているタブの場所の
     /// ぶんだけ `config.toml` へ書き出すために使う（[`Self::to_config`] は空を返すので、
-    /// 呼び出し側がこちらの結果を `HistoryConfig::cursor_positions` へ入れる）。
+    /// 呼び出し側がこちらの結果を `HistoryConfig::cursor_positions` へ入れる）。照合は
+    /// `location_match_key`（#2302）で行うが、返す map のキーは `keys` 側（今の綴り）を使う。
     pub fn cursor_positions_for(&self, keys: &[String]) -> BTreeMap<String, SavedCursorPosition> {
         self.with_cursor_memory_lock(|memory| {
             keys.iter()
                 .filter_map(|key| {
+                    let query_key = location_match_key(key);
                     memory
                         .iter()
-                        .find(|(existing_key, _)| existing_key == key)
+                        .find(|(existing_key, _)| location_match_key(existing_key) == query_key)
                         .map(|(_, pos)| (key.clone(), pos.clone()))
                 })
                 .collect()
@@ -621,6 +628,60 @@ mod tests {
                 .remembered_cursor(&format!("nf://local/C:/dir{}", MAX_CURSOR_MEMORY))
                 .map(|p| p.name),
             Some(format!("file{}.txt", MAX_CURSOR_MEMORY))
+        );
+    }
+
+    /// 大小違いの綴りでも同じ場所として引ける（`location_match_key`, #2302）。記録し直すと
+    /// 旧綴りのエントリは消え、1 件だけが残る。
+    #[test]
+    fn remembered_cursor_ignores_case() {
+        let manager = HistoryManager::new();
+        manager.record_cursor(
+            "file:///C:/Work/Foo".to_string(),
+            SavedCursorPosition {
+                name: "a.txt".to_string(),
+                index: Some(0),
+                scroll_offset: None,
+            },
+        );
+
+        assert_eq!(
+            manager
+                .remembered_cursor("file:///C:/work/foo")
+                .map(|p| p.name),
+            Some("a.txt".to_string())
+        );
+
+        manager.record_cursor(
+            "file:///C:/work/foo".to_string(),
+            SavedCursorPosition {
+                name: "b.txt".to_string(),
+                index: Some(1),
+                scroll_offset: None,
+            },
+        );
+
+        // 旧綴りのエントリは record_cursor の retain で取り除かれているはずなので、
+        // どちらの綴りで引いても更新後の値（"b.txt"）になる（古い値が別エントリとして
+        // 残っていれば、旧綴りでの参照だけ "a.txt" のままになる）。
+        assert_eq!(
+            manager
+                .remembered_cursor("file:///C:/Work/Foo")
+                .map(|p| p.name),
+            Some("b.txt".to_string())
+        );
+        assert_eq!(
+            manager
+                .remembered_cursor("file:///C:/WORK/FOO")
+                .map(|p| p.name),
+            Some("b.txt".to_string())
+        );
+        assert_eq!(
+            manager
+                .cursor_positions_for(&["file:///C:/work/foo".to_string()])
+                .get("file:///C:/work/foo")
+                .map(|p| p.name.clone()),
+            Some("b.txt".to_string())
         );
     }
 

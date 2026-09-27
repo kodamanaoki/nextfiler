@@ -6,7 +6,7 @@ use crate::domain::FileSystem;
 use crate::domain::archive_provider::{ArchiveFileSystemFactory, ArchiveProvider};
 use crate::domain::config::NewTabPosition;
 use crate::domain::tag::TagColor;
-use crate::domain::virtual_path::VirtualPath;
+use crate::domain::virtual_path::{VirtualPath, same_location};
 use crate::infrastructure::ftp_filesystem::FtpConnections;
 use crate::infrastructure::s3_filesystem::S3Connections;
 use crate::infrastructure::sftp_filesystem::SftpConnections;
@@ -420,7 +420,10 @@ impl Pane {
     /// （[`relabel_tab_for_locale`](Self::relabel_tab_for_locale) の doc と同じ理由）。
     pub fn apply_decoration(&mut self, key: &str, text_changed: bool) {
         for i in 0..self.tabs.len() {
-            if self.tabs[i].navigator.get_current_path().to_canonical_url() != key {
+            if !same_location(
+                &self.tabs[i].navigator.get_current_path().to_canonical_url(),
+                key,
+            ) {
                 continue;
             }
             let color = self.tab_color(&self.tabs[i]);
@@ -863,6 +866,19 @@ mod tests {
             !calls.iter().any(|c: &String| c.contains("(1,")),
             "無関係なタブ(1)へ呼ばれてはならない: {calls:?}"
         );
+    }
+
+    /// `apply_decoration` はキーが大小違いの綴りでも同じ場所として一致させる（#2302）。
+    #[test]
+    fn apply_decoration_matches_other_case() {
+        let mut pane = create_dummy_pane();
+        let other_case_key = VirtualPath::from_physical(PathBuf::from("c:\\")).to_canonical_url();
+
+        pane.tab_decorations
+            .set_color(&other_case_key, Some(TagColor::Red));
+        pane.apply_decoration(&other_case_key, false);
+
+        assert_eq!(pane.tab_color(&pane.tabs[0]), Some(TagColor::Red));
     }
 
     /// `text_changed = false` なら `apply_decoration` はキャプションを書き直さない

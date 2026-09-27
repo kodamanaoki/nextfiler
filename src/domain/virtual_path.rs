@@ -2,6 +2,7 @@ use crate::domain::archive_provider::is_archive_extension;
 use std::path::{Path, PathBuf};
 
 mod display;
+mod location_key;
 mod ops;
 mod parser;
 mod search_query;
@@ -9,6 +10,7 @@ mod url_normalizer;
 mod wsl;
 
 pub use display::VirtualPathDisplay;
+pub use location_key::{location_match_key, same_location};
 pub use ops::VirtualPathOps;
 // `FileTypeGroup` の定義は domain 直下（#865 で描画側と共用するため引き上げた）。検索の
 // `type=` フィルターと同じ名前空間から引けるよう、ここから再エクスポートし続ける。
