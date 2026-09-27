@@ -226,6 +226,21 @@ fn compose_status_text(segments: &[StatusSegment]) -> String {
 
 pub struct StatusUiController;
 
+// テストから Part 0 への書き込みを観測する口（#2315）。状態バーは具象型 `StatusBar` で差し替え
+// られないため、`update_status_info` が組み立てて書こうとした最後の文字列をここへ残す。合成
+// （`status_part0_text`）だけを見るテストでは「書き直しを呼んだか」が検出できない。
+#[cfg(test)]
+thread_local! {
+    static LAST_PART0_WRITE: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// [`LAST_PART0_WRITE`] を取り出して空にする。
+#[cfg(test)]
+pub(crate) fn take_last_part0_write() -> Option<String> {
+    LAST_PART0_WRITE.with(|w| w.borrow_mut().take())
+}
+
 impl StatusUiController {
     pub fn update_ui_state(state: &mut WindowState) {
         // 汎用 UI 更新経路。バックグラウンドのファイル操作完了等で走る自動 refresh も
@@ -455,6 +470,8 @@ impl StatusUiController {
         let Some(text) = StatusUiController::status_part0_text(state) else {
             return;
         };
+        #[cfg(test)]
+        LAST_PART0_WRITE.with(|w| *w.borrow_mut() = Some(text.clone()));
         if let Some(sb) = &state.ui.ui_components.status_bar {
             sb.set_text(&text);
         }
@@ -2039,22 +2056,25 @@ mod tests {
         );
     }
 
-    /// 検索を終えれば Part 0 の合成は検索表示を返さないこと（`end_search` が自分で再合成する
-    /// 前提。合成が検索状態の後始末を覚えていると、終了後もクエリが残る）。
+    /// `end_search` が自分で Part 0 を件数表示へ書き直すこと（#2315）。
+    ///
+    /// 見るのは合成結果ではなく**書き込み**（`take_last_part0_write`）。合成は `is_searching`
+    /// しか見ないので、`end_search` から `update_status_info` を外しても合成だけのテストは緑の
+    /// まま、Omnibar の起動（`/`・`:`）など自分で書き直さない終了経路でクエリ表示が残る。
     #[test]
-    fn part0_returns_to_counts_after_end_search() {
+    fn end_search_rewrites_part0_back_to_counts() {
         let mut state = create_test_state();
         start_searching(&mut state, "a");
+        let _ = super::take_last_part0_write();
         super::super::SearchController::end_search(
             &mut state,
             windows::Win32::Foundation::HWND::default(),
         );
-        let text = StatusUiController::status_part0_text(&state).unwrap_or_default();
-        assert_ne!(
-            text,
-            crate::fl!("status-search", query = "a".to_string()),
-            "検索を終えたのに検索表示のまま"
+        let written = super::take_last_part0_write()
+            .expect("end_search が Part 0 を書き直していない（検索表示が残る）");
+        assert!(
+            !written.is_empty() && written != crate::fl!("status-search", query = "a".to_string()),
+            "検索を終えたのに検索表示を書いている: {written:?}"
         );
-        assert!(!text.is_empty(), "件数表示へ戻っていない: {text:?}");
     }
 }

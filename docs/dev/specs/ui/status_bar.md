@@ -110,7 +110,7 @@ sb.set_part_owner_draw(1);
 
 #### インクリメンタルサーチ中の表示（#2315）
 
-**Part 0 を書くのは `update_status_info` の 1 か所だけ**で、検索中かどうかは合成（`status_part0_text`）が見て、検索中なら `SearchController::search_status_text` を返します。サーチ側（`keyboard/search.rs`）も直接は書かず、クエリを変えるたびに `update_status_info` を呼びます。検索の終了（`end_search`）も自分で `update_status_info` を呼んで件数表示へ戻します（呼び出し元は 11 か所あり、それぞれの後始末に任せない）。
+**Part 0 を書くのは `update_status_info` の 1 か所だけ**で、検索中かどうかは合成（`status_part0_text`）が見て、検索中なら `SearchController::search_status_text` を返します。サーチ側（`keyboard/search.rs`）も直接は書かず、クエリを変えるたびに `update_status_info` を呼びます。検索の終了（`end_search`）も自分で `update_status_info` を呼んで件数表示へ戻します（呼び出し元それぞれの後始末に任せない）。
 
 かつてはサーチ側が `set_text` で直接書き、他の書き手には遠慮させていました（`may_repaint_status_part0`）。これは「サーチ自身が起こす選択変更通知より後に書くので勝つ」前提に立っていましたが、一覧ビューは選択の変化を**次のメッセージ（実測では `WM_PAINT`）の出口**でまとめて `ILVN_COMMAND_TARGET_CHANGED` として送るため、通知はサーチが書いた**後**に届きます。一致項目へカーソルが動く検索では毎回、件数表示がクエリ表示を上書きしていました（#2315）。書き手ごとに遠慮させる形は、書き手が増えるたびに漏れるので、合成側の優先順位 1 つへ置き換えています。検索表示はバックグラウンドジョブの処理中表示より優先します（打鍵中の利用者が見たいのはクエリで、処理件数は検索の終了＝最後の検索操作からリセットタイマーの 3 秒で戻る）。
 

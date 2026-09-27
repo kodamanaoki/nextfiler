@@ -131,7 +131,8 @@ impl KeyboardHandler {
                 if hits == 0 {
                     Self::show_isearch_toast(state, crate::fl!("toast-isearch-mark-none"));
                 } else {
-                    // 検索中の Part 0 は合成が検索表示を返すので、書き戻しは要らない（#2315）。
+                    // マークの変化へコマンド可否（`update_command_states`）を追随させる。Part 0 は
+                    // 検索中なら合成が検索表示を返すので、ここで書き戻す必要は無い（#2315）。
                     StatusUiController::update_status_bar(state);
                 }
                 SearchController::restart_timer(window);

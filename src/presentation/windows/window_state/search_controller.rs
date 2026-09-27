@@ -57,7 +57,7 @@ impl SearchController {
         }
         Self::sync_highlight(state);
         // Part 0 は検索中かどうかから合成される（#2315）。検索表示を消すのは終了そのものの
-        // 仕事で、11 か所ある呼び出し元それぞれの後始末に任せない。
+        // 仕事で、呼び出し元それぞれの後始末に任せない。
         super::StatusUiController::update_status_info(state);
     }
 
