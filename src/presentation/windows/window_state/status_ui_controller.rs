@@ -479,7 +479,7 @@ impl StatusUiController {
         // インクリメンタルサーチ中は検索表示が最優先（#2315）。Part 0 は選択変更通知・非同期の
         // 完了・言語変更など打鍵と無関係な経路からも書き直されるので、検索中かどうかは書き手
         // ごとに遠慮させず、ここで一度だけ見る。打鍵中の利用者が見たいのはクエリで、処理件数は
-        // 検索の終了（最長でもリセットタイマーの 3 秒）で戻る。
+        // 検索の終了（最後の検索操作からリセットタイマーの 3 秒）で戻る。
         if state.ui.search_state.is_searching {
             return Some(super::SearchController::search_status_text(state));
         }
