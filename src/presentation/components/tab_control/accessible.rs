@@ -155,6 +155,20 @@ fn tab_digest_key(item: &super::state::TabItem) -> (&str, Option<crate::domain::
     (item.caption.as_str(), item.color)
 }
 
+/// 公開する child の並びの版数（[`BarSignature::structure`]）。並びの材料に、言語切替の版数
+/// （[`TabState::locale_epoch`](super::state::TabState::locale_epoch)）を混ぜる——色名は
+/// 今のロケールで訳されるので、言語だけが変わっても名前は変わる（#1437）。
+fn structure_digest(state: &super::state::TabState, actions: &[ItemAction]) -> u64 {
+    let items = bar::digest(actions.iter().map(|action| match action {
+        ItemAction::SelectTab(i) => tab_digest_key(&state.items[*i]),
+        // キャプションと衝突しないよう、付属物には識別子を割り当てる。
+        ItemAction::NewTab => ("\u{0}new-tab", None),
+        ItemAction::Scroll(ScrollDir::Left) => ("\u{0}scroll-left", None),
+        ItemAction::Scroll(ScrollDir::Right) => ("\u{0}scroll-right", None),
+    }));
+    bar::digest([items, u64::from(state.locale_epoch.get())].into_iter())
+}
+
 /// 公開する項目の並び。**数え上げ・既定アクション・件数はすべてここから作る。**
 ///
 /// タブが先で、付属物が後。シェブロン（#1257）は溢れている間だけ現れるので、件数は
@@ -332,13 +346,7 @@ pub(super) fn notify_changes(hwnd: HWND) {
             // **公開する child の並びそのもの**を版数にする。キャプションだけだと、溢れの
             // 有無でシェブロン 2 件が出入りしても値が変わらず（#1257）、`EVENT_OBJECT_REORDER`
             // が飛ばないまま支援技術が古い child id 列を握り続ける。
-            structure: bar::digest(actions.iter().map(|action| match action {
-                ItemAction::SelectTab(i) => tab_digest_key(&state.items[*i]),
-                // キャプションと衝突しないよう、付属物には識別子を割り当てる。
-                ItemAction::NewTab => ("\u{0}new-tab", None),
-                ItemAction::Scroll(ScrollDir::Left) => ("\u{0}scroll-left", None),
-                ItemAction::Scroll(ScrollDir::Right) => ("\u{0}scroll-right", None),
-            })),
+            structure: structure_digest(state, &actions),
             // タブに可否の概念は無い（常に切り替えられる）。+ ボタン（#679）も常に押せる。
             // 変わるのは横スクロール（#1257）まわり — 端に着いたシェブロンの可否と、送りで
             // 出入りするタブの可視。**報告する値そのもの**を版数にするので、ただのリサイズや
@@ -454,6 +462,25 @@ mod tests {
         let uncolored = bar::digest(std::iter::once(tab_digest_key(&plain)));
         let colored = bar::digest(std::iter::once(tab_digest_key(&blue)));
         assert_ne!(uncolored, colored);
+    }
+
+    /// 言語切替（`apply_accessible_name` が版数を進める）だけでも並びの版数は変わる——色名は
+    /// 今のロケールで訳すので、キャプションも色も同じまま名前が変わる（#1437 PR レビュー P2）。
+    #[test]
+    fn structure_digest_changes_when_only_the_locale_epoch_advances() {
+        let state = super::super::state::TabState {
+            items: vec![tab_item("Work", Some(crate::domain::tag::TagColor::Blue))],
+            ..Default::default()
+        };
+        let actions = item_actions(state.items.len(), false);
+        let before = structure_digest(&state, &actions);
+        assert_eq!(
+            before,
+            structure_digest(&state, &actions),
+            "同じ入力なら同じ版数"
+        );
+        state.locale_epoch.set(state.locale_epoch.get() + 1);
+        assert_ne!(before, structure_digest(&state, &actions));
     }
 
     /// 末尾の 1 件は + ボタン、その先は無い（#679）。

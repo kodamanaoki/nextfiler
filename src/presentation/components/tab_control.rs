@@ -506,6 +506,12 @@ impl TabControlOperation for TabControl {
 
     fn apply_accessible_name(&self) {
         Self::apply_accessible_name_to(self.handle);
+        // タブの名前に入る色名（#1437）も言語で変わる。版数を進めてその場で差分を通知する
+        // ——フォルダーのタブは言語切替でキャプションが書き換わらず、帯にメッセージが届く
+        // 保証も無いので、次のメッセージ後の通知を待たない。
+        let epoch = &self.state.locale_epoch;
+        epoch.set(epoch.get().wrapping_add(1));
+        accessible::notify_changes(self.handle);
     }
 
     fn set_focus(&self) {

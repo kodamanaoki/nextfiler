@@ -190,6 +190,11 @@ pub(crate) struct TabState {
     /// 最後に支援技術へ WinEvent を送ったときの状態（#1222）。
     /// [`accessible::notify_changes`](super::accessible::notify_changes) だけが読み書きする。
     pub(crate) last_a11y: BarSignature,
+    /// 言語切替（#1667）の版数（#1437）。タブの支援技術向け名前は色名を**今のロケールで**
+    /// 訳すが、変化検知の digest は訳す前の材料（キャプションと色）しか畳まないので、言語だけが
+    /// 変わっても値が動かない。`apply_accessible_name`（言語切替の入口）がこれを進めて digest に
+    /// 混ぜる。`&self` の口から進めるので `Cell`。
+    pub(crate) locale_epoch: std::cell::Cell<u32>,
 }
 
 impl Default for TabState {
@@ -226,6 +231,7 @@ impl Default for TabState {
             colors: TabColors::default(),
             tracking_mouse: false,
             last_a11y: BarSignature::default(),
+            locale_epoch: std::cell::Cell::new(0),
         }
     }
 }
