@@ -82,7 +82,7 @@ UIスレッドから操作を開始する際も即座に戻り、結果はメッ
 | `SortDone` | `SortDoneCompletion` | Post | 非同期ソート完了（#540） |
 | `PreviewReady` | `PreviewReadyPayload` | Post | 選択ファイルのプレビュー生成完了（#795。`target` の世代が現在の選択と一致するときだけ採用） |
 | `ShortcutResolved` | `ShortcutResolvedPayload` | Post | リンクファイル（`.lnk` / `.url`）の参照先解決完了（#1054 / #1055 / #1062） |
-| `TreeExpandComplete` | `TreeExpansionCompletion` | Post | 子フォルダー 1 階層の非同期読み込み完了。宛先はペイロードの `ExpansionTarget` が持ち、受信側が `TreeNode`（ツリー展開）と `BreadcrumbFlyout`（パンくずのシェブロンフライアウト、#825）へ振り分ける |
+| `TreeExpandComplete` | `TreeExpansionCompletion` | Post | 子フォルダー 1 階層の非同期読み込み完了。宛先はペイロードの `ExpansionTarget` が持ち、受信側が `TreeNode`（ツリー展開）・`BreadcrumbFlyout`（パンくずのシェブロンフライアウト、#825）・`PreviewSibling`（プレビューの隣フォルダー探し、#1408）・`PathCompletion`（アドレスバーのパス編集中のサブフォルダー補完、#1377）へ振り分ける |
 | `VirtualMoveDelete` | `VirtualMoveDeletePayload` | Post | 仮想データオブジェクトの move 後削除（外部D&D） |
 | `DiskSpaceProbed` | `{ query, value }` | Post | ステータスバーのディスク空き容量の問い合わせ完了（#1192。`GetDiskFreeSpaceExW` はコールドなマップドライブで実測 5.8 秒のため背景スレッドで走らせ、`query` が受信時の現在パスと一致するときだけ採用する） |
 | `FolderExistenceProbed` | `{ pane_index, path, fallback }` | Post | 表示中フォルダーの存在確認の完了（#552 / #1198 / #1310。`Path::exists()` はマップネットワークドライブで実測 47.6 秒ブロックのため確認は背景スレッドで走らせ、`path` が受信時の表示中パスと一致するときだけ採用する。起こし方はローカルが 1 秒周期のタイマー、監視を持たない FS（クラウド・接続型）は列挙完了時の 1 回） |
@@ -188,7 +188,7 @@ sequenceDiagram
     UI->>JM: request_tree_expansion(target)<br/>TreeExpansionJob を投入（同一宛先の先行ジョブは request_cancel）
     JM->>JM: fs.list_directory() でディレクトリスキャン
     JM-->>UI: post_app_message(AppMessage::TreeExpandComplete(TreeExpansionCompletion))
-    UI->>UI: target で宛先を振り分け → JobId 照合で古い completion を破棄<br/>→ TreeNode: TreeController が子要素を挿入 → sync_tree_with_current_path() でリトライ（必要時）<br/>→ BreadcrumbFlyout: OmnibarController がフライアウトを開く
+    UI->>UI: target で宛先を振り分け → JobId 照合で古い completion を破棄<br/>→ TreeNode: TreeController が子要素を挿入 → sync_tree_with_current_path() でリトライ（必要時）<br/>→ BreadcrumbFlyout: OmnibarController がフライアウトを開く<br/>→ PreviewSibling（#1408）/ PathCompletion（#1377）: それぞれの持ち主が結果を消費する
 ```
 
 - **関連ファイル:**
@@ -203,8 +203,9 @@ sequenceDiagram
   completion を送る。受信側は `in_flight_expansions` の `JobId` と一致しない completion を捨てる
   （捨てないと空 Vec で子要素が消える）。フライアウト側も同じく `JobId` で照合し、さらに**投入時の
   対象パスが今も同じセグメントに載っているか**を確かめる（取得中に別の場所へ移れるため）。
-- **注意:** 宛先は `ExpansionTarget`（`TreeNode(isize)` / `BreadcrumbFlyout`）という**型**で区別する。
-  番兵値（負のノードハンドル等）で兼用すると、値の意味が送信側と受信側の暗黙の取り決めになる。
+- **注意:** 宛先は `ExpansionTarget`（`TreeNode(isize)` / `BreadcrumbFlyout` / `PreviewSibling`（#1408） /
+  `PathCompletion`（#1377））という**型**で区別する。番兵値（負のノードハンドル等）で兼用すると、
+  値の意味が送信側と受信側の暗黙の取り決めになる。
 
 ---
 
