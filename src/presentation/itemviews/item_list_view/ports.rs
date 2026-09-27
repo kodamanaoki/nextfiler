@@ -196,6 +196,14 @@ impl crate::presentation::components::specs::ListViewOperation for ItemListView 
     fn set_inactive_dim(&self, alpha: u8) {
         self.set_inactive_dim(alpha);
     }
+    fn set_search_highlight(
+        &self,
+        matcher: Option<
+            std::sync::Arc<crate::application::incremental_matcher::IncrementalMatcher>,
+        >,
+    ) {
+        self.set_search_highlight(matcher);
+    }
     fn folder_index_at(&self, x: i32, y: i32) -> Option<usize> {
         self.folder_index_at(x, y)
     }

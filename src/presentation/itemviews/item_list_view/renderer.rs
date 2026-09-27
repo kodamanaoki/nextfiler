@@ -1473,7 +1473,15 @@ fn draw_rows(
                         // 名前だけ拡張子別色（#865）で描き、他の列のために既定色へ戻す。
                         // 戻し忘れると以降の列も色付きになり「名前列だけ」が崩れる。
                         SetTextColor(hdc, name_text);
-                        draw_name_text(hdc, state, &display_name(&roles), geom.text, roles.is_dir);
+                        draw_name_text(
+                            hdc,
+                            state,
+                            &display_name(&roles),
+                            &roles.name,
+                            geom.text,
+                            roles.is_dir,
+                            name_text,
+                        );
                         SetTextColor(hdc, cell_text);
                     }
                 } else {
@@ -1747,13 +1755,29 @@ fn draw_grid_cell(
             label_rect.right - label_rect.left,
             roles.is_dir,
         );
+        let text = fitted.as_deref().unwrap_or(&label);
+        // ラベルは `DT_CENTER` で描くので、一致範囲の x も中央寄せで求める。
+        let highlight =
+            search_highlight_x_range(hdc, state, &roles.name, text, label_rect, TextAlign::Center);
+        if let Some((x0, x1)) = highlight
+            && !state.palette.high_contrast
+        {
+            fill_highlight_backplate(
+                hdc,
+                x0,
+                x1,
+                label_rect.top,
+                label_rect.bottom,
+                state.palette.search_match_fill,
+            );
+        }
         let mut r = label_rect;
-        crate::presentation::text_draw::draw_text(
-            hdc,
-            fitted.as_deref().unwrap_or(&label),
-            &mut r,
-            grid_label_format(),
-        );
+        crate::presentation::text_draw::draw_text(hdc, text, &mut r, grid_label_format());
+        if let Some((x0, x1)) = highlight
+            && state.palette.high_contrast
+        {
+            draw_highlight_underline(hdc, x0, x1, label_rect.bottom, label_color);
+        }
     }
 }
 
@@ -2387,14 +2411,162 @@ fn draw_name_text(
     hdc: windows::Win32::Graphics::Gdi::HDC,
     state: &ViewState,
     name: &str,
+    orig_name: &str,
     rect: RECT,
     is_dir: bool,
+    text_color: COLORREF,
 ) {
     if rect.right <= rect.left {
         return;
     }
     let fitted = fit_name_cached(state, hdc, name, rect.right - rect.left, is_dir);
-    draw_text(hdc, fitted.as_deref().unwrap_or(name), rect, false);
+    let text = fitted.as_deref().unwrap_or(name);
+    let highlight = search_highlight_x_range(hdc, state, orig_name, text, rect, TextAlign::Left);
+    if let Some((x0, x1)) = highlight
+        && !state.palette.high_contrast
+    {
+        let h = unsafe { crate::presentation::text_draw::line_height(hdc) };
+        let cy = (rect.top + rect.bottom) / 2;
+        let y_top = (cy - h / 2).max(rect.top);
+        let y_bottom = (y_top + h).min(rect.bottom);
+        fill_highlight_backplate(
+            hdc,
+            x0,
+            x1,
+            y_top,
+            y_bottom,
+            state.palette.search_match_fill,
+        );
+    }
+    draw_text(hdc, text, rect, false);
+    if let Some((x0, x1)) = highlight
+        && state.palette.high_contrast
+    {
+        let h = unsafe { crate::presentation::text_draw::line_height(hdc) };
+        let cy = (rect.top + rect.bottom) / 2;
+        let y_bottom = ((cy - h / 2) + h).min(rect.bottom);
+        draw_highlight_underline(hdc, x0, x1, y_bottom, text_color);
+    }
+}
+
+/// 一致範囲を描く文字列の水平位置の取り方。`draw_text` の書式（`DT_LEFT` / `DT_CENTER`）と揃える。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TextAlign {
+    /// 行の名前列（`DT_LEFT`）。
+    Left,
+    /// グリッドのラベル（`DT_CENTER`）。
+    Center,
+}
+
+/// `DrawTextW` の `DT_END_ELLIPSIS` が末尾に付ける省略記号。
+const DRAWTEXT_END_ELLIPSIS: &str = "...";
+
+/// [`state.search_highlight`](ViewState::search_highlight) と `orig_name` の一致範囲を、
+/// 実際に描く文字列 `drawn_text` 上の x 座標範囲へ写す（#1469）。一致が無い・空範囲・
+/// 検索していない・見えている部分に掛からないなら `None`。
+///
+/// 文字列の幅を測るのは一致があるときだけ（検索していない通常の `WM_PAINT` に `DrawTextW` の
+/// 測定を足さない。#1625 がキャッシュで消したのと同じ種類の費用）。
+fn search_highlight_x_range(
+    hdc: windows::Win32::Graphics::Gdi::HDC,
+    state: &ViewState,
+    orig_name: &str,
+    drawn_text: &str,
+    rect: RECT,
+    align: TextAlign,
+) -> Option<(i32, i32)> {
+    let matcher = state.search_highlight.as_ref()?;
+    let span = matcher.match_span(orig_name)?;
+    if span.start >= span.end {
+        return None;
+    }
+    let mapped = search_highlight::drawn_span(orig_name, drawn_text, span)?;
+    highlight_fill_x_range(
+        drawn_text,
+        mapped,
+        rect.left,
+        rect.right,
+        align,
+        |s| unsafe { crate::presentation::text_draw::measure_width(hdc, s) },
+    )
+}
+
+/// [`search_highlight_x_range`] の幾何を測定関数の注入で計算する純関数。`text` は実際に描く
+/// 文字列、`span` はその上のバイト範囲、`left..right` は描画矩形の水平範囲。
+///
+/// `text` が矩形に収まらない場合（フォルダー名・拡張子なし等で中間省略されず、`DrawTextW` の
+/// `DT_END_ELLIPSIS` が末尾を省略する場合）は、文字列は矩形の左端から描かれ（中央寄せでも
+/// はみ出す幅は寄せられない）、`right` から省略記号の幅を引いた位置より右は見えない。一致範囲は
+/// その見えている部分で切り、見えている部分に掛からなければ `None`（中間省略の
+/// [`search_highlight::drawn_span`] と同じ「消えた部分は塗らない・跨ぐなら見えている所まで」）。
+fn highlight_fill_x_range(
+    text: &str,
+    span: std::ops::Range<usize>,
+    left: i32,
+    right: i32,
+    align: TextAlign,
+    measure: impl Fn(&str) -> i32,
+) -> Option<(i32, i32)> {
+    if span.start >= span.end || span.end > text.len() || right <= left {
+        return None;
+    }
+    let avail = right - left;
+    let full = measure(text);
+    let (text_left, visible_right) = if full > avail {
+        (left, right - measure(DRAWTEXT_END_ELLIPSIS))
+    } else {
+        let offset = match align {
+            TextAlign::Left => 0,
+            TextAlign::Center => (avail - full) / 2,
+        };
+        (left + offset, right)
+    };
+    let x0 = (text_left + measure(&text[..span.start])).max(left);
+    let x1 = (text_left + measure(&text[..span.end])).min(visible_right);
+    (x0 < x1).then_some((x0, x1))
+}
+
+/// 一致範囲の背面へ不透明マーカー色を塗る（ハイコントラストでは呼ばない）。
+fn fill_highlight_backplate(
+    hdc: windows::Win32::Graphics::Gdi::HDC,
+    x0: i32,
+    x1: i32,
+    y_top: i32,
+    y_bottom: i32,
+    color: COLORREF,
+) {
+    unsafe {
+        let r = RECT {
+            left: x0,
+            top: y_top,
+            right: x1,
+            bottom: y_bottom,
+        };
+        let brush = CreateSolidBrush(color);
+        let _ = FillRect(hdc, &r, brush);
+        let _ = DeleteObject(brush.into());
+    }
+}
+
+/// ハイコントラストで一致範囲を示す下線（現在の文字色、2px）。
+fn draw_highlight_underline(
+    hdc: windows::Win32::Graphics::Gdi::HDC,
+    x0: i32,
+    x1: i32,
+    y_bottom: i32,
+    color: COLORREF,
+) {
+    unsafe {
+        let r = RECT {
+            left: x0,
+            top: y_bottom - 2,
+            right: x1,
+            bottom: y_bottom,
+        };
+        let brush = CreateSolidBrush(color);
+        let _ = FillRect(hdc, &r, brush);
+        let _ = DeleteObject(brush.into());
+    }
 }
 
 /// 1 セルのテキストを単一行・垂直中央・末尾省略で描く。
@@ -2422,10 +2594,11 @@ fn draw_text(
 mod tests {
     use super::{
         BackplateColors, CELL_PADDING, INDENT_PER_LEVEL, NAME_MIN_TEXT_WIDTH, PaintArea, Rect,
-        ScrollGuards, ScrollShift, ViewMode, cell_text_color, dim_toward, dirty_rect,
-        fit_name_for_width, grid_label_format, grid_overlay_rect, item_extent_rect,
-        name_cell_fixed_width, name_cell_indent, name_col_min_width, name_text_right,
-        overlay_badge_rect, overlay_bleed, overlay_step, row_is_striped, scroll_shift, touches,
+        ScrollGuards, ScrollShift, TextAlign, ViewMode, cell_text_color, dim_toward, dirty_rect,
+        draw_name_text, fit_name_for_width, grid_label_format, grid_overlay_rect,
+        highlight_fill_x_range, item_extent_rect, name_cell_fixed_width, name_cell_indent,
+        name_col_min_width, name_text_right, overlay_badge_rect, overlay_bleed, overlay_step,
+        row_is_striped, scroll_shift, search_highlight_x_range, state_mut, touches,
         view_stripe_color,
     };
     use crate::presentation::theme::TextStyle;
@@ -3511,5 +3684,216 @@ mod tests {
         // 余地があるときは素の右端のまま（正規化が広い側まで食い込まない）。
         assert_eq!(name_text_right(0, 240, TEXT_LEFT), 236);
         assert_eq!(name_text_right(100, 240, TEXT_LEFT), 336);
+    }
+
+    // ---- インクリメンタルサーチの一致範囲ハイライト（#1469 M2）----
+
+    /// [`highlight_fill_x_range`] の x0/x1 が一致範囲のバイトオフセットどおりに測定関数を
+    /// 呼ぶ（純関数・擬似メジャー）。
+    #[test]
+    fn highlight_fill_x_range_uses_the_span_boundaries() {
+        // 擬似メジャー: 1 バイト = 幅 1（ASCII 前提）。
+        let measure = |s: &str| s.len() as i32;
+        let (x0, x1) =
+            highlight_fill_x_range("kessan.txt", 0..4, 10, 300, TextAlign::Left, measure)
+                .expect("一致あり");
+        assert_eq!(
+            (x0, x1),
+            (10, 14),
+            "text_left からのオフセットが一致範囲どおり"
+        );
+    }
+
+    /// 空範囲・範囲外は塗らない。
+    #[test]
+    fn highlight_fill_x_range_rejects_empty_or_out_of_bounds_spans() {
+        let measure = |s: &str| s.len() as i32;
+        assert_eq!(
+            highlight_fill_x_range("name.txt", 2..2, 0, 300, TextAlign::Left, measure),
+            None
+        );
+        assert_eq!(
+            highlight_fill_x_range("name.txt", 0..100, 0, 300, TextAlign::Left, measure),
+            None
+        );
+    }
+
+    /// グリッドのラベル（`DT_CENTER`）は、収まる文字列なら中央寄せぶん右へずらす。
+    #[test]
+    fn highlight_fill_x_range_centers_a_fitting_label() {
+        let measure = |s: &str| s.len() as i32;
+        // 幅 100 の枠に 10 文字（幅 10）→ 左端は 45。
+        assert_eq!(
+            highlight_fill_x_range("kessan.txt", 0..4, 0, 100, TextAlign::Center, measure),
+            Some((45, 49))
+        );
+    }
+
+    /// 枠に収まらず `DT_END_ELLIPSIS` で末尾省略される文字列（フォルダー名など）は、中央寄せでも
+    /// 左端から描かれる。一致範囲は省略記号より左の見えている部分で切り、見えない部分だけに
+    /// 当たったら塗らない。中央寄せの補正をそのまま掛けると左端より左へずれて、別の文字を塗る
+    /// （#1469 セルフレビュー）。
+    #[test]
+    fn highlight_fill_x_range_clips_an_end_ellipsized_label() {
+        let measure = |s: &str| s.len() as i32;
+        let long = "a-very-long-folder-name-kessan-2026"; // 35 文字、枠は 20
+        for align in [TextAlign::Left, TextAlign::Center] {
+            // 先頭の一致は左端から。
+            assert_eq!(
+                highlight_fill_x_range(long, 0..6, 0, 20, align, measure),
+                Some((0, 6)),
+                "{align:?}"
+            );
+            // 省略記号（幅 3）を跨ぐ一致は 20 - 3 = 17 で切る。
+            assert_eq!(
+                highlight_fill_x_range(long, 12..23, 0, 20, align, measure),
+                Some((12, 17)),
+                "{align:?}"
+            );
+            // 省略で見えない部分だけに当たったら塗らない。
+            assert_eq!(
+                highlight_fill_x_range(long, 24..30, 0, 20, align, measure),
+                None,
+                "{align:?}"
+            );
+        }
+    }
+
+    /// **実際の描画経路**で、一致範囲の背面が `search_match_fill` 色、範囲外の余白が地色に
+    /// なること。純関数（[`highlight_fill_x_range`]）のテストだけでは
+    /// `draw_name_text` が実際にそれを呼んでいることまでは守れないため、ここは
+    /// `ItemListView::new` で作った実ビューの状態を使って `draw_name_text` を直接呼ぶ。
+    #[test]
+    fn highlight_fill_lands_under_matched_chars() {
+        use crate::application::incremental_matcher::{IncrementalMatchMode, IncrementalMatcher};
+        use crate::presentation::itemviews::item_list_view::ItemListView;
+        use crate::presentation::theme::Theme;
+        use std::sync::Arc;
+        use windows::Win32::Graphics::Gdi::{
+            BACKGROUND_MODE, CreateCompatibleBitmap, CreateSolidBrush, DeleteObject, FillRect,
+            GetDC, GetPixel, HGDIOBJ, ReleaseDC, SelectObject, SetBkMode, SetTextColor,
+            TRANSPARENT,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_CLIPCHILDREN, WS_POPUP,
+        };
+        use windows::core::{PCWSTR, w};
+
+        let host = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                PCWSTR::null(),
+                WS_POPUP | WS_CLIPCHILDREN,
+                0,
+                0,
+                600,
+                400,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("検証用ウィンドウを作れない");
+
+        let theme = Theme::new(&None);
+        let view = ItemListView::new(host, 1, &theme).expect("一覧ビューを作れない");
+
+        let orig_name = "kessan.txt";
+        let matcher = Arc::new(IncrementalMatcher::new(
+            "kess",
+            None,
+            IncrementalMatchMode::Prefix,
+        ));
+        assert_eq!(
+            matcher.match_span(orig_name),
+            Some(0..4),
+            "前提: 一致範囲は先頭 4 バイト"
+        );
+
+        let rect = RECT {
+            left: 10,
+            top: 0,
+            right: 300,
+            bottom: 24,
+        };
+
+        let (inside, outside, fill_color) = unsafe {
+            let state = state_mut(view.get_handle()).expect("生成直後は state がある");
+            state.search_highlight = Some(matcher);
+            let fill_color = state.palette.search_match_fill;
+
+            let screen = GetDC(None);
+            let memdc = CreateCompatibleDC(Some(screen));
+            let bitmap = CreateCompatibleBitmap(screen, 600, 400);
+            let old_bmp = SelectObject(memdc, HGDIOBJ(bitmap.0));
+            let old_font = SelectObject(memdc, HGDIOBJ(state.font.0));
+            // 実描画（`paint`）と同じく透過背景で描く。既定の OPAQUE のままだと `DrawTextW` が
+            // 文字の行ボックスへ白の背景矩形を塗り、直前に敷いた一致範囲の塗りを消してしまう。
+            SetBkMode(memdc, BACKGROUND_MODE(TRANSPARENT.0));
+
+            // 地色で塗り潰す（描かれなかった所と区別するための番兵）。
+            let ground = CreateSolidBrush(COLORREF(0x00FF_FFFF));
+            let full = RECT {
+                left: 0,
+                top: 0,
+                right: 600,
+                bottom: 400,
+            };
+            let _ = FillRect(memdc, &full, ground);
+            let _ = DeleteObject(ground.into());
+
+            // 実描画と同じ幾何で期待される x 範囲を求めておく（名前は幅に収まるので中間省略なし
+            // ＝ `orig_name` がそのまま描かれる文字列）。
+            let (x0, x1) =
+                search_highlight_x_range(memdc, state, orig_name, orig_name, rect, TextAlign::Left)
+                    .expect("一致があるので範囲が出る");
+
+            SetTextColor(memdc, COLORREF(0x0000_0000));
+            draw_name_text(
+                memdc,
+                state,
+                orig_name,
+                orig_name,
+                rect,
+                false,
+                COLORREF(0x0000_0000),
+            );
+
+            // 文字の描画（ClearType の縁）に画素が濁らない位置で見る。塗りの帯は行の高さぶん
+            // あるが、"kessan.txt" は降下部（descender）を持たないので、帯の下端寄りは
+            // ベースラインの下＝インクの無い純粋な塗りになる。
+            let h = crate::presentation::text_draw::line_height(memdc);
+            let cy = (rect.top + rect.bottom) / 2;
+            let y_bottom = ((cy - h / 2).max(rect.top) + h).min(rect.bottom);
+            let y = (y_bottom - 2).max(rect.top);
+            let inside = GetPixel(memdc, x0 + 1, y);
+            // 一致範囲の右、名前の後ろの余白（文字も塗りも無い所）。
+            let outside = GetPixel(memdc, x1 + 40, y);
+
+            SelectObject(memdc, old_font);
+            SelectObject(memdc, old_bmp);
+            let _ = DeleteObject(bitmap.into());
+            let _ = DeleteDC(memdc);
+            ReleaseDC(None, screen);
+
+            (inside, outside, fill_color)
+        };
+        drop(view);
+        unsafe {
+            let _ = DestroyWindow(host);
+        }
+
+        assert_eq!(
+            inside, fill_color,
+            "一致範囲の背面が search_match_fill 色でない"
+        );
+        assert_ne!(inside, outside, "一致範囲の内外で塗りが区別できていない");
+        assert_eq!(
+            outside,
+            COLORREF(0x00FF_FFFF),
+            "一致範囲の外（名前の後ろの余白）が地色でない"
+        );
     }
 }

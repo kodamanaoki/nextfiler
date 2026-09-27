@@ -291,6 +291,15 @@ pub trait ListViewOperation {
     /// [`PaneManager`](crate::presentation::windows::window_state::PaneManager) が配る。
     /// 値が変わったときだけ再描画すること。既定は no-op。
     fn set_inactive_dim(&self, _alpha: u8) {}
+    /// インクリメンタルサーチの一致範囲ハイライトに使う照合器を設定する（#1469）。`None` は
+    /// ハイライトしない。既定は no-op（未対応ビュー）。
+    fn set_search_highlight(
+        &self,
+        _matcher: Option<
+            std::sync::Arc<crate::application::incremental_matcher::IncrementalMatcher>,
+        >,
+    ) {
+    }
     /// 内部 D&D（#587）。クライアント座標 `(x, y)` の行がドロップ可能なフォルダー行なら表示
     /// インデックスを返す（`..` は除外）。ファイル行・余白は `None`（＝現在ディレクトリへのドロップ）。
     /// 既定 `None`。

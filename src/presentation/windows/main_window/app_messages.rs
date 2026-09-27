@@ -1471,6 +1471,15 @@ pub unsafe fn handle(
             );
         }
 
+        // インクリメンタルサーチの該当判定方式（#1469）。クエリが空でなければ組み直す。
+        state.ui.search_state.set_match_mode(
+            crate::application::incremental_matcher::IncrementalMatchMode::from_config(
+                config.incremental_search.as_ref(),
+            ),
+        );
+        // 検索中に方式が変わって照合器が組み直ったら、ハイライトも新しい照合器へ差し替える。
+        crate::presentation::windows::window_state::SearchController::sync_highlight(state);
+
         // テーマ・フォントの即時反映
         let current_dpi = state.ui.theme_state.theme.dpi;
         let new_theme = crate::presentation::theme::Theme::new(&config.theme);

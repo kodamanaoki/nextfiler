@@ -1,4 +1,4 @@
-use crate::application::incremental_matcher::IncrementalMatcher;
+use crate::application::incremental_matcher::{IncrementalMatchMode, IncrementalMatcher};
 use crate::application::migemo::MigemoDictionary;
 use std::sync::Arc;
 use std::time::Instant;
@@ -24,10 +24,12 @@ pub struct SearchState {
     /// 辞書が届いた時点でこちらを使って評価し直す。
     typed: String,
     /// `query` から組んだ照合器。判定はすべてこれを通す。
-    matcher: IncrementalMatcher,
+    matcher: Arc<IncrementalMatcher>,
     /// [`matcher`](Self::matcher) を組んだときの辞書。読み込み完了・設定変更で辞書が
     /// 差し替わったことを [`sync_matcher`](Self::sync_matcher) が見分けるために持つ。
     built_with: Option<Arc<MigemoDictionary>>,
+    /// 該当判定の方式（#1469）。`set_query` 等の組み直しは必ずこれを渡す。
+    match_mode: IncrementalMatchMode,
     pub last_input: Instant,
     pub last_match_index: Option<i32>,
 }
@@ -38,8 +40,9 @@ impl Default for SearchState {
             is_searching: false,
             query: String::new(),
             typed: String::new(),
-            matcher: IncrementalMatcher::empty(),
+            matcher: Arc::new(IncrementalMatcher::empty()),
             built_with: None,
+            match_mode: IncrementalMatchMode::default(),
             last_input: Instant::now(),
             last_match_index: None,
         }
@@ -95,8 +98,25 @@ impl SearchState {
 
     fn assign(&mut self, query: String, dict: Option<Arc<MigemoDictionary>>) {
         self.query = query;
-        self.matcher = IncrementalMatcher::new(&self.query, dict.as_deref());
+        self.matcher = Arc::new(IncrementalMatcher::new(
+            &self.query,
+            dict.as_deref(),
+            self.match_mode,
+        ));
         self.built_with = dict;
+    }
+
+    /// 該当判定の方式を変える。クエリが空でなければ現在のクエリで組み直す。
+    pub fn set_match_mode(&mut self, mode: IncrementalMatchMode) {
+        if self.match_mode == mode {
+            return;
+        }
+        self.match_mode = mode;
+        if !self.query.is_empty() {
+            let query = self.query.clone();
+            let dict = self.built_with.clone();
+            self.assign(query, dict);
+        }
     }
 
     /// 辞書が差し替わっていたら照合器を組み直す。
@@ -140,8 +160,13 @@ impl SearchState {
     pub fn clear_query(&mut self) {
         self.query.clear();
         self.typed.clear();
-        self.matcher = IncrementalMatcher::empty();
+        self.matcher = Arc::new(IncrementalMatcher::empty());
         self.built_with = None;
+    }
+
+    /// 現在の照合器（M2 でビューへ渡し、一致範囲のハイライトに使う）。
+    pub fn matcher(&self) -> &Arc<IncrementalMatcher> {
+        &self.matcher
     }
 
     /// 表示名が現在のクエリに該当するか。
@@ -278,6 +303,48 @@ mod tests {
         state.sync_matcher(Some(dict()));
         assert!(state.query().is_empty());
         assert!(!state.has_migemo_candidates());
+    }
+
+    #[test]
+    fn match_mode_survives_rebuild() {
+        // Substring をセットした後、set_query→sync_matcher(別辞書)→pop_char のどの後でも
+        // 途中一致が当たり続けること（assign を経由するたびに match_mode が失われないか）。
+        let first = dict();
+        let second = Arc::new(MigemoDictionary::parse("けっさん\t結審\n"));
+
+        let mut state = SearchState::default();
+        state.set_match_mode(IncrementalMatchMode::Substring);
+
+        state.set_query("port", None);
+        assert!(state.matches("report.txt"), "set_query 後も部分一致");
+
+        state.sync_matcher(Some(first));
+        assert!(
+            state.matches("report.txt"),
+            "sync_matcher 後も部分一致（辞書差し替え）"
+        );
+
+        state.set_query("kessan", Some(second));
+        assert!(
+            state.matches("2026年結審.txt"),
+            "migemo 一致でも部分一致が効く"
+        );
+
+        assert!(state.pop_char(None), "pop_char できる");
+        assert!(
+            state.matches("2026年kessa.txt"),
+            "pop_char 後も部分一致のまま"
+        );
+    }
+
+    #[test]
+    fn set_match_mode_rebuilds_current_query() {
+        let mut state = SearchState::default();
+        state.set_query("port", None);
+        assert!(!state.matches("report.txt"), "前提: Prefix では当たらない");
+
+        state.set_match_mode(IncrementalMatchMode::Substring);
+        assert!(state.matches("report.txt"), "モード変更で即座に組み直る");
     }
 
     #[test]
