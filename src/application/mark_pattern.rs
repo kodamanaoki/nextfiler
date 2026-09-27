@@ -20,6 +20,31 @@
 //! （#1444）——`m/…/` の形なら正規表現（あふw 由来）、`*` / `?` を含めばマスクの全体一致、
 //! 含まなければ部分一致。
 //!
+//! # 条件トークン（#1459）
+//!
+//! スイッチを除いたパターン部は、名前だけでなく [`ItemCondition`] の検索トークン文法
+//! （`size:>1MB` `after:2026-01-01` `before:…` `type:file` `attr:hidden` とその別名）も読む。
+//! 名前部は省略でき、`size:>1MB` だけでも成立する。読み方は即時フィルター・検索と 1 か所
+//! （`ItemCondition` / `SearchQuery`）に揃えてあり、ここで 2 度目の解析はしない
+//! （条件を書く言語を増やさない、#1474）。
+//!
+//! 評価に I/O や走査が要るトークン（`content:` / `empty:` / `tag:` / `in:` / `exclude:`）は
+//! [`MarkPatternError::UnsupportedToken`] で断る。既知キーなのに値が読めないトークン
+//! （`size:big` 等）は [`MarkPatternError::UnreadableToken`] で断る——どちらも**黙って
+//! 条件なしへ倒すと、絞ったつもりのまま全件へマークが走る**ため、モードを畳まずトーストで
+//! 知らせる（判定順は [`MarkPatternSpec::parse`] の実装を見よ）。
+//!
+//! `size:` はフォルダーの容量を表さないため、`size:` を含む条件はフォルダーへは常に不一致
+//! （`SearchQuery` の既存仕様。#1487 の `-D` と組み合わせても、`-D` 側の判定が先に落ちる
+//! わけではなく両方が効いた結果として不一致になる）。
+//!
+//! **正規表現の中に空白と既知キーの綴りが並ぶと衝突する制約がある**（`m/^img type:\d+$/` 等）:
+//! `SearchQuery::parse_omnibar_text` はパターン全体を空白区切りのトークン列として読んでから
+//! 名前部（`term`）を組み立てるため、`m/…/` は 1 つの継続したトークンとして扱われず、正規表現の
+//! 途中の空白のあとに `type:` のような既知キーの綴りが来ると、そこだけが条件トークンとして
+//! 食われて `term` から抜け落ちる（正規表現としては壊れた形で再構成される）。空白を含まない
+//! `m/…/` にはこの制約は掛からない。
+//!
 //! # スイッチと見分けが付かない名前
 //!
 //! スイッチとして食うのは**上表の綴りに丸ごと一致するトークンだけ**で、`-old*.txt` のような
@@ -34,7 +59,10 @@
 //! 別のものとして返す（[`MarkPatternError`]）。後者は利用者が**何か打った**のに一件も動かない
 //! ので、黙って畳むと打ち間違いに気付けない。
 
+use crate::application::item_condition::{ItemCondition, ItemConditionMatcher};
+use crate::domain::file_system::FileItem;
 use crate::domain::name_matcher::{NameMatcher, NamePatternError};
+use crate::domain::virtual_path::SearchQuery;
 
 /// スイッチ区間の明示終端。
 const SWITCH_TERMINATOR: &str = "--";
@@ -78,11 +106,11 @@ pub enum MarkAction {
     Invert,
 }
 
-/// `G` の入力 1 本を解析した結果（#1487 / #1444）。
+/// `G` の入力 1 本を解析した結果（#1487 / #1444 / #1459）。
 pub struct MarkPatternSpec {
     scope: KindScope,
     action: MarkAction,
-    matcher: NameMatcher,
+    condition: ItemCondition,
 }
 
 /// 入力を照合器にできなかった理由。
@@ -91,16 +119,27 @@ pub enum MarkPatternError {
     /// 入力が空白のみ。**利用者は何も打っていない**ので、呼び出し側は黙って畳んでよい
     /// （#860 からの既存動作）。
     Blank,
-    /// スイッチだけでパターンが無い（`-D` だけ、`m//` など）。
+    /// スイッチだけでパターンが無い（`-D` だけ、`m//` など）、または条件トークンを落とした
+    /// 結果、名前・条件のどちらも残らない（`-D` だけ・`content:x` だけ 等）。
     MissingPattern,
     /// `m/` で始まるのに閉じの `/` が無い。
     UnterminatedRegex,
     /// 正規表現としてコンパイルできない。中身は regex クレートのメッセージ。
     InvalidRegex(String),
+    /// 既知キーなのに値が読めない条件トークン（`size:big` 等、入力の綴りのまま）。
+    UnreadableToken(Vec<String>),
+    /// 評価に I/O や走査が要るため照合から落ちるトークン（`content` / `empty` / `tag` /
+    /// `in` / `exclude`）。
+    UnsupportedToken(Vec<&'static str>),
 }
 
 impl MarkPatternSpec {
     /// 生の入力から解析する。
+    ///
+    /// 判定の順は「読めない値のトークン → 落ちるトークン → 条件が 1 つも残らない →
+    /// 読めない名前（正規表現）」——条件付きコピー / 移動（#1451）の
+    /// `filtered_transfer_refusal`（`file_operation_controller::operations`）と同じ順序（条件を
+    /// 書く言語は `ItemCondition` に一本化してあり、ここで 2 度目の解析はしない）。
     pub fn parse(input: &str) -> Result<Self, MarkPatternError> {
         if input.trim().is_empty() {
             return Err(MarkPatternError::Blank);
@@ -109,10 +148,29 @@ impl MarkPatternSpec {
         if pattern.is_empty() {
             return Err(MarkPatternError::MissingPattern);
         }
+        let unreadable = SearchQuery::unreadable_condition_tokens(pattern);
+        if !unreadable.is_empty() {
+            return Err(MarkPatternError::UnreadableToken(unreadable));
+        }
+        let parsed = ItemCondition::parse(pattern);
+        if !parsed.dropped.is_empty() {
+            return Err(MarkPatternError::UnsupportedToken(parsed.dropped));
+        }
+        if parsed.condition.is_empty() {
+            return Err(MarkPatternError::MissingPattern);
+        }
+        if let Err(e) = NameMatcher::try_parse(&parsed.query.term) {
+            return Err(match e {
+                NamePatternError::UnterminatedRegex => MarkPatternError::UnterminatedRegex,
+                // `m//` は従来どおり「パターンが無い」として報告する。
+                NamePatternError::EmptyRegex => MarkPatternError::MissingPattern,
+                NamePatternError::InvalidRegex(reason) => MarkPatternError::InvalidRegex(reason),
+            });
+        }
         Ok(Self {
             scope,
             action,
-            matcher: parse_matcher(pattern)?,
+            condition: parsed.condition,
         })
     }
 
@@ -121,15 +179,33 @@ impl MarkPatternSpec {
         self.action
     }
 
-    /// 表示名 `name`（元の綴りのまま）と種別が該当するか。
+    /// 1 回の走査で使い回す照合器を組む。項目ごとに組むと `ItemCondition` 側の小文字化・
+    /// 日付のタイムゾーン解決が項目数ぶん繰り返される。
+    pub fn matcher(&self) -> MarkPatternMatcher<'_> {
+        MarkPatternMatcher {
+            scope: self.scope,
+            condition: self.condition.matcher(),
+        }
+    }
+}
+
+/// [`MarkPatternSpec::matcher`] で作る、1 回の走査で使い回す照合器。
+pub struct MarkPatternMatcher<'a> {
+    scope: KindScope,
+    condition: ItemConditionMatcher<'a>,
+}
+
+impl MarkPatternMatcher<'_> {
+    /// `item` が種別・名前・条件のすべてに該当するか。
     ///
-    /// 小文字化は必要な照合器だけが内側で行う。呼び出し側が先に小文字化すると正規表現が
-    /// 大文字を見られなくなるため、**元の名前を渡すこと**。
-    pub fn matches(&self, name: &str, is_dir: bool) -> bool {
-        if !self.scope.accepts(is_dir) {
+    /// 小文字化は内側で行う。正規表現（`m/…/`）は元の綴りの名前を見るため、呼び出し側で
+    /// 先に小文字化してはいけない。
+    pub fn matches(&self, item: &FileItem) -> bool {
+        if !self.scope.accepts(item.is_dir()) {
             return false;
         }
-        self.matcher.matches(name, &name.to_lowercase())
+        let name_lower = item.name.to_lowercase();
+        self.condition.matches(item, &name_lower)
     }
 }
 
@@ -185,26 +261,12 @@ fn switch_action(token: &str) -> Option<MarkAction> {
     }
 }
 
-/// パターン部（スイッチを除いた残り、空でないことは呼び出し側が保証）から照合器を組む。
-///
-/// 読み方は [`NameMatcher::try_parse`] 1 つに委ねる（#1444）——`m/…/` の正規表現も含めて、
-/// このモジュールでは 2 度目の解析をしない。
-fn parse_matcher(pattern: &str) -> Result<NameMatcher, MarkPatternError> {
-    match NameMatcher::try_parse(pattern) {
-        // `NameMatcher::try_parse` が `Ok(None)` を返すのは空白のみのときだけで、
-        // パターン部は呼び出し側が空でないことを保証しているのでここには来ない。
-        Ok(Some(matcher)) => Ok(matcher),
-        Ok(None) => Err(MarkPatternError::MissingPattern),
-        Err(NamePatternError::UnterminatedRegex) => Err(MarkPatternError::UnterminatedRegex),
-        // `m//` は従来どおり「パターンが無い」として報告する。
-        Err(NamePatternError::EmptyRegex) => Err(MarkPatternError::MissingPattern),
-        Err(NamePatternError::InvalidRegex(reason)) => Err(MarkPatternError::InvalidRegex(reason)),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::file_system::FileType;
+    use std::path::PathBuf;
+    use std::time::{Duration, SystemTime};
 
     fn spec(input: &str) -> MarkPatternSpec {
         MarkPatternSpec::parse(input).expect("解析できる入力")
@@ -216,22 +278,52 @@ mod tests {
             .expect("解析できない入力")
     }
 
+    fn file(name: &str, is_dir: bool) -> FileItem {
+        FileItem::new(
+            name.to_string(),
+            PathBuf::from(format!(r"C:\work\{name}")),
+            if is_dir {
+                FileType::Directory
+            } else {
+                FileType::File
+            },
+            0,
+            None,
+            0,
+        )
+    }
+
+    fn sized(mut item: FileItem, size: u64) -> FileItem {
+        item.size = size;
+        item
+    }
+
+    fn modified(mut item: FileItem, at: SystemTime) -> FileItem {
+        item.last_modified = Some(at);
+        item
+    }
+
+    /// 表示名 `name`・種別 `is_dir` の項目に対して照合する（既存テストとの互換用ヘルパー）。
+    fn matches(spec: &MarkPatternSpec, name: &str, is_dir: bool) -> bool {
+        spec.matcher().matches(&file(name, is_dir))
+    }
+
     #[test]
     fn a_bare_pattern_keeps_the_previous_behaviour() {
         // スイッチ無しは #860 からの挙動そのまま——全種別・付与・NameMatcher の規則。
         let s = spec("*.txt");
         assert_eq!(s.action(), MarkAction::Mark);
-        assert!(s.matches("notes.txt", false));
-        assert!(s.matches("notes.txt", true), "種別を限定していない");
-        assert!(!s.matches("notes.txt.bak", false), "マスクは全体一致");
+        assert!(matches(&s, "notes.txt", false));
+        assert!(matches(&s, "notes.txt", true), "種別を限定していない");
+        assert!(!matches(&s, "notes.txt.bak", false), "マスクは全体一致");
     }
 
     #[test]
     fn kind_switches_limit_the_target() {
-        assert!(spec("-D *").matches("src", true));
-        assert!(!spec("-D *").matches("a.txt", false));
-        assert!(spec("-F *").matches("a.txt", false));
-        assert!(!spec("-F *").matches("src", true));
+        assert!(matches(&spec("-D *"), "src", true));
+        assert!(!matches(&spec("-D *"), "a.txt", false));
+        assert!(matches(&spec("-F *"), "a.txt", false));
+        assert!(!matches(&spec("-F *"), "src", true));
     }
 
     #[test]
@@ -245,15 +337,15 @@ mod tests {
     fn switches_are_case_insensitive_and_combine() {
         let s = spec("-d -u *");
         assert_eq!(s.action(), MarkAction::Unmark);
-        assert!(s.matches("src", true));
-        assert!(!s.matches("a.txt", false));
+        assert!(matches(&s, "src", true));
+        assert!(!matches(&s, "a.txt", false));
     }
 
     #[test]
     fn the_last_switch_on_an_axis_wins() {
         // 打ち直しの途中を弾かず、最後に書いたものを効かせる。
-        assert!(spec("-D -F *").matches("a.txt", false));
-        assert!(!spec("-D -F *").matches("src", true));
+        assert!(matches(&spec("-D -F *"), "a.txt", false));
+        assert!(!matches(&spec("-D -F *"), "src", true));
         assert_eq!(spec("-U -! *").action(), MarkAction::Invert);
         assert_eq!(spec("-! -U *").action(), MarkAction::Unmark);
     }
@@ -263,17 +355,20 @@ mod tests {
         // 綴りを打ち間違えたスイッチを黙って捨てると、限定したつもりで全件へ走る。
         let s = spec("-Z *.txt");
         assert_eq!(s.action(), MarkAction::Mark);
-        assert!(!s.matches("notes.txt", false), "`-Z *.txt` 全体がパターン");
+        assert!(
+            !matches(&s, "notes.txt", false),
+            "`-Z *.txt` 全体がパターン"
+        );
         // 先頭がハイフンのマスクもそのまま書ける。
-        assert!(spec("-old*.txt").matches("-old1.txt", false));
+        assert!(matches(&spec("-old*.txt"), "-old1.txt", false));
     }
 
     #[test]
     fn a_switch_after_the_pattern_is_part_of_the_pattern() {
         // スイッチ区間は先頭だけ。途中の `-D` はパターンの一部になる。
         let s = spec("*.txt -D");
-        assert!(!s.matches("notes.txt", false));
-        assert!(s.matches("notes.txt -d", false));
+        assert!(!matches(&s, "notes.txt", false));
+        assert!(matches(&s, "notes.txt -d", false));
     }
 
     #[test]
@@ -281,43 +376,43 @@ mod tests {
         let s = spec("-- -D");
         assert_eq!(s.action(), MarkAction::Mark);
         // `-D` は `*` / `?` を含まないので部分一致（NameMatcher の規則）。
-        assert!(s.matches("-d", false));
-        assert!(s.matches("x-D.txt", false));
+        assert!(matches(&s, "-d", false));
+        assert!(matches(&s, "x-D.txt", false));
         // 終端の前に書いたスイッチはちゃんと効く。
-        assert!(spec("-F -- -D").matches("-d", false));
-        assert!(!spec("-F -- -D").matches("-d", true));
+        assert!(matches(&spec("-F -- -D"), "-d", false));
+        assert!(!matches(&spec("-F -- -D"), "-d", true));
     }
 
     #[test]
     fn a_regex_pattern_uses_the_whole_name_untouched() {
         let s = spec(r"m/^img\d+\.jpg$/");
-        assert!(s.matches("img012.jpg", false));
-        assert!(!s.matches("ximg012.jpg", false));
+        assert!(matches(&s, "img012.jpg", false));
+        assert!(!matches(&s, "ximg012.jpg", false));
         // 既定は大文字小文字を無視する。
-        assert!(s.matches("IMG012.JPG", false));
+        assert!(matches(&s, "IMG012.JPG", false));
     }
 
     #[test]
     fn a_regex_can_opt_out_of_case_insensitivity() {
-        // 小文字化済みの名前を渡していたらこの区別は作れない（`MarkMatcher::Regex` の注記）。
+        // 小文字化済みの名前を渡していたらこの区別は作れない（`MarkPatternMatcher` の注記）。
         let s = spec(r"m/(?-i)^IMG/");
-        assert!(s.matches("IMG_0001.jpg", false));
-        assert!(!s.matches("img_0001.jpg", false));
+        assert!(matches(&s, "IMG_0001.jpg", false));
+        assert!(!matches(&s, "img_0001.jpg", false));
     }
 
     #[test]
     fn a_regex_matches_anywhere_unless_anchored() {
         // マスク（全体一致）と違い、正規表現は部分一致が既定。
-        assert!(spec("m/report/").matches("monthly_report.txt", false));
-        assert!(!spec("m/^report/").matches("monthly_report.txt", false));
+        assert!(matches(&spec("m/report/"), "monthly_report.txt", false));
+        assert!(!matches(&spec("m/^report/"), "monthly_report.txt", false));
     }
 
     #[test]
     fn regex_combines_with_the_switches() {
         let s = spec(r"-D -U m/^\d{4}$/");
         assert_eq!(s.action(), MarkAction::Unmark);
-        assert!(s.matches("2026", true));
-        assert!(!s.matches("2026", false));
+        assert!(matches(&s, "2026", true));
+        assert!(!matches(&s, "2026", false));
     }
 
     #[test]
@@ -325,7 +420,7 @@ mod tests {
         // 閉じは末尾の `/` 1 つだけを見る（Windows のファイル名に `/` は入らないので、
         // 中身の `/` は文字集合などの中にしか現れない）。
         let s = spec("m/^[a-z/]+$/");
-        assert!(s.matches("ab/cd", false));
+        assert!(matches(&s, "ab/cd", false));
     }
 
     #[test]
@@ -366,7 +461,94 @@ mod tests {
     fn a_name_pattern_never_reaches_the_regex_reader() {
         // `m` で始まるだけの普通のパターンを正規表現と読み違えない。
         let s = spec("main*");
-        assert!(s.matches("main.rs", false));
-        assert!(!s.matches("submain.rs", false));
+        assert!(matches(&s, "main.rs", false));
+        assert!(!matches(&s, "submain.rs", false));
+    }
+
+    #[test]
+    fn size_and_date_tokens_limit_the_target() {
+        let s = spec("size:>1KB");
+        assert!(!s.matcher().matches(&sized(file("a.txt", false), 100)));
+        assert!(s.matcher().matches(&sized(file("a.txt", false), 5000)));
+
+        // タイムゾーン解決の境界そのものは見ず、十分に離れた過去/未来で判定する
+        // （`before:` / `after:` はローカルタイムのその日 00:00 へ解決される）。
+        let far_past = SystemTime::UNIX_EPOCH;
+        let far_future = SystemTime::now() + Duration::from_secs(365 * 86_400 * 50);
+
+        let s = spec("before:2026-01-01");
+        assert!(
+            s.matcher()
+                .matches(&modified(file("old.txt", false), far_past))
+        );
+        assert!(
+            !s.matcher()
+                .matches(&modified(file("new.txt", false), far_future))
+        );
+
+        let s = spec("after:2026-01-01");
+        assert!(
+            s.matcher()
+                .matches(&modified(file("new.txt", false), far_future))
+        );
+        assert!(
+            !s.matcher()
+                .matches(&modified(file("old.txt", false), far_past))
+        );
+    }
+
+    #[test]
+    fn a_condition_without_a_name_is_accepted() {
+        // 名前部が無くても条件だけで成立する。
+        let s = spec("size:>0");
+        assert!(s.matcher().matches(&sized(file("a.txt", false), 10)));
+        assert!(!s.matcher().matches(&sized(file("a.txt", false), 0)));
+    }
+
+    #[test]
+    fn unreadable_value_is_refused() {
+        // 条件なしへ黙って倒れると全件マークになるため、断る。
+        assert_eq!(
+            err("size:big"),
+            MarkPatternError::UnreadableToken(vec!["size:big".to_string()])
+        );
+    }
+
+    #[test]
+    fn io_tokens_are_refused() {
+        assert_eq!(
+            err("content:x"),
+            MarkPatternError::UnsupportedToken(vec!["content"])
+        );
+    }
+
+    #[test]
+    fn switches_combine_with_conditions() {
+        let s = spec("-U -F after:2026-01-01");
+        assert_eq!(s.action(), MarkAction::Unmark);
+        let far_past = SystemTime::UNIX_EPOCH;
+        let far_future = SystemTime::now() + Duration::from_secs(365 * 86_400 * 50);
+        // フォルダーは種別で不一致（条件を満たしていても）。
+        assert!(
+            !s.matcher()
+                .matches(&modified(file("src", true), far_future))
+        );
+        // ファイルは条件が効く。
+        assert!(
+            s.matcher()
+                .matches(&modified(file("a.txt", false), far_future))
+        );
+        assert!(
+            !s.matcher()
+                .matches(&modified(file("a.txt", false), far_past))
+        );
+    }
+
+    #[test]
+    fn a_name_with_spaces_still_matches() {
+        // トークン分割で名前部の空白が失われていないことの確認。
+        let s = spec("foo bar");
+        assert!(matches(&s, "a foo bar.txt", false));
+        assert!(!matches(&s, "foobar.txt", false));
     }
 }

@@ -717,24 +717,26 @@ impl ItemListController {
     }
 }
 
-/// `spec` に該当する行（`..` を除く）の表示順インデックス（#860 / #1487）。
+/// `spec` に該当する行（`..` を除く）の表示順インデックス（#860 / #1487 / #1459）。
 ///
 /// 照合対象は**表示中の行だけ**（即時フィルターで隠れている行は該当しない）。見えていない行が
 /// マークされると、その後のファイル操作の対象が画面から読み取れなくなるため。
 ///
-/// 名前は**小文字化せずそのまま渡す**（#1487）。小文字化が要る照合器は
-/// [`MarkPatternSpec::matches`] の内側で行う——ここで先に潰すと正規表現が大文字を見られない。
+/// 照合器（[`MarkPatternSpec::matcher`]）は走査の前に 1 回だけ組む——項目ごとに組むと
+/// `ItemCondition` 側の小文字化・日付のタイムゾーン解決が項目数ぶん繰り返される。サイズ・
+/// 日付・属性の条件は実体（`FileItem`）を要求するため、[`ItemModel::item_at`] から引く。
 fn matched_indices(
     sel: &SelectionManager,
     model: &dyn ItemModel,
     spec: &MarkPatternSpec,
 ) -> Vec<usize> {
+    let matcher = spec.matcher();
     (0..sel.count())
         .filter(|&index| !is_protected(model, index))
         .filter(|&index| {
             model
-                .data(index)
-                .is_some_and(|roles| spec.matches(&roles.name, roles.is_dir))
+                .item_at(index)
+                .is_some_and(|item| matcher.matches(item))
         })
         .collect()
 }
@@ -797,9 +799,11 @@ mod tests {
         (sel, TestModel { count })
     }
 
-    /// `..` を先頭に、任意の名前と種別を並べたモデル（パターン一括マーク #860 / #1487 の照合用）。
+    /// `..` を先頭に、任意の名前と種別を並べたモデル（パターン一括マーク #860 / #1487 / #1459 の
+    /// 照合用）。サイズ条件（#1459）の照合には実体 `FileItem` が要るため、行は文字列と種別では
+    /// なく `FileItem` そのものを持つ（[`item_at`](ItemModel::item_at) を実装する）。
     struct NamedModel {
-        rows: Vec<(String, bool)>,
+        rows: Vec<crate::domain::file_system::FileItem>,
     }
 
     impl NamedModel {
@@ -810,9 +814,31 @@ mod tests {
 
         /// 種別（`is_dir`）まで指定して作る（#1487 の `-D` / `-F`）。
         fn with_kinds(rows: &[(&str, bool)]) -> Self {
-            let mut all = vec![("..".to_string(), true)];
-            all.extend(rows.iter().map(|(n, d)| ((*n).to_string(), *d)));
+            let mut all = vec![Self::item("..", true, 0)];
+            all.extend(rows.iter().map(|(n, d)| Self::item(n, *d, 0)));
             Self { rows: all }
+        }
+
+        /// サイズまで指定して作る（#1459 の `size:` 条件）。全行ファイル扱い。
+        fn with_sizes(rows: &[(&str, u64)]) -> Self {
+            let mut all = vec![Self::item("..", true, 0)];
+            all.extend(rows.iter().map(|(n, size)| Self::item(n, false, *size)));
+            Self { rows: all }
+        }
+
+        fn item(name: &str, is_dir: bool, size: u64) -> crate::domain::file_system::FileItem {
+            crate::domain::file_system::FileItem::new(
+                name.to_string(),
+                std::path::PathBuf::from(format!(r"C:\dir\{name}")),
+                if is_dir {
+                    crate::domain::file_system::FileType::Directory
+                } else {
+                    crate::domain::file_system::FileType::File
+                },
+                size,
+                None,
+                0,
+            )
         }
     }
 
@@ -821,12 +847,15 @@ mod tests {
             self.rows.len()
         }
         fn data(&self, index: usize) -> Option<ItemRoles> {
-            let (name, is_dir) = self.rows.get(index)?;
+            let item = self.rows.get(index)?;
             Some(ItemRoles {
-                name: name.clone(),
-                is_dir: *is_dir,
+                name: item.name.clone(),
+                is_dir: item.is_dir(),
                 ..Default::default()
             })
+        }
+        fn item_at(&self, index: usize) -> Option<&crate::domain::file_system::FileItem> {
+            self.rows.get(index)
         }
         fn sort_role(&self) -> SortRole {
             SortRole::Name
@@ -845,6 +874,11 @@ mod tests {
     /// 種別まで指定した一覧で始める（#1487）。
     fn setup_kinds(rows: &[(&str, bool)]) -> (SelectionManager, NamedModel) {
         with_model(NamedModel::with_kinds(rows))
+    }
+
+    /// サイズまで指定した一覧で始める（#1459）。
+    fn setup_sizes(rows: &[(&str, u64)]) -> (SelectionManager, NamedModel) {
+        with_model(NamedModel::with_sizes(rows))
     }
 
     fn with_model(model: NamedModel) -> (SelectionManager, NamedModel) {
@@ -1710,6 +1744,17 @@ mod tests {
         assert!(!sel.has_any_checked());
     }
 
+    // ─── 条件トークン（#1459） ────────────────────────────────────────────
+
+    #[test]
+    fn mark_by_pattern_with_size_condition() {
+        // 0: ".." / 1: small.txt(100B) / 2: big.txt(5000B)
+        let (mut sel, m) = setup_sizes(&[("small.txt", 100), ("big.txt", 5000)]);
+        ItemListController::on_mark_by_pattern(&mut sel, &m, &matcher("size:>1KB"));
+        // 該当行だけがマークされ、`..` はマークしない。
+        assert_eq!(sel.checked_indices(), vec![2]);
+    }
+
     #[test]
     fn a_regex_pattern_marks_by_the_untouched_name() {
         // 小文字化済みの名前で照合していたら `(?-i)` の区別が作れない（#1487）。
@@ -2114,8 +2159,9 @@ mod tests {
     // ---- 再列挙をまたぐマークの持ち越し (#1407) ----------------------------------
     //
     // 照合キーは安定 ID でも名前でもなく**実体パス**。判定材料が本物と食い違うと意味が無いので、
-    // モデルはここだけ実物（`FileItemModel`）を据える（`NamedModel` は `item_at` を実装して
-    // おらず、パスで引く経路をそもそも通れない）。
+    // モデルはここだけ実物（`FileItemModel`）を据える（`NamedModel` の `item_at` は #1459 の
+    // パターン一括マーク用に `C:\dir\<名前>` を組んだだけの器で、フォルダーを跨いだ実運用の
+    // パスとは別物）。
 
     /// `..` を先頭に、`C:\dir\<名前>` の並びで実モデルを組む（通常のフォルダー表示）。
     fn real_model(

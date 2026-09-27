@@ -329,7 +329,7 @@ drive-bar-tooltip = {$drive}  —  {$capacity}
 omnibar-filter-placeholder = フィルター (例: *.jpg size:>1MB m/…/)
 omnibar-command-placeholder = コマンド
 omnibar-search-placeholder = 検索
-omnibar-mark-placeholder = マークするパターン (*.txt、-D や m/…/ も可)
+omnibar-mark-placeholder = マークするパターン (*.txt、-D、m/…/、size:>1MB なども可)
 # タブ一覧ポップアップ（#1392）: 2 ペイン時の行の接頭辞と、閉じたタブの記録の接頭辞。
 omnibar-tabs-placeholder = タブ
 omnibar-tabs-pane-left = 左
@@ -340,6 +340,9 @@ toast-mark-pattern-missing = マークするパターンが指定されていま
 toast-mark-preset-none = プリセットが登録されていません
 toast-mark-restore-none = 復元できるマークがありません
 toast-mark-range-no-anchor = 範囲の起点のマークが見つかりません
+# パターンマークの条件トークン（#1459）。黙って条件なしへ倒すと全件へマークが走るため断る。
+toast-mark-pattern-unreadable-token = 値を読めない条件があります: { $tokens }
+toast-mark-pattern-unsupported-token = マークの条件には使えません: { $tokens }
 # 名前のパターン（m/…/）の書式エラー（#1444）。読み方が 1 つなので、マークの確定（G）と
 # 検索の確定（S）が同じ打ち間違いに同じことを言う。
 toast-name-pattern-unterminated-regex = 正規表現を m/…/ で閉じてください

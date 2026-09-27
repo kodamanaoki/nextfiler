@@ -329,7 +329,7 @@ drive-bar-tooltip = {$drive}  —  {$capacity}
 omnibar-filter-placeholder = Filter (e.g. *.jpg size:>1MB m/…/)
 omnibar-command-placeholder = Command
 omnibar-search-placeholder = Search
-omnibar-mark-placeholder = Pattern to mark (*.txt, -D and m/…/ work too)
+omnibar-mark-placeholder = Pattern to mark (*.txt, -D, m/…/, size:>1MB work too)
 # Tab list popup (#1392): row prefixes for the dual-pane case and for closed-tab entries.
 omnibar-tabs-placeholder = Tab
 omnibar-tabs-pane-left = Left
@@ -340,6 +340,10 @@ toast-mark-pattern-missing = No pattern was given to mark with
 toast-mark-preset-none = No presets are registered
 toast-mark-restore-none = No marks to restore
 toast-mark-range-no-anchor = Range start mark not found
+# Pattern mark condition tokens (#1459). Refused instead of silently dropping to no condition,
+# which would mark everything.
+toast-mark-pattern-unreadable-token = Cannot read the value of: { $tokens }
+toast-mark-pattern-unsupported-token = Cannot be used to mark: { $tokens }
 # Name pattern (m/…/) syntax errors (#1444). One reading, so marking (G) and searching (S) say
 # the same thing about the same typo.
 toast-name-pattern-unterminated-regex = Close the regular expression with m/…/
