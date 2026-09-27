@@ -1851,6 +1851,7 @@ progress-operation-sync-apply = フォルダーを同期中...
 sync-scan-progress = 差分 {$count} 件を検出...
 toast-sync-needs-dual = フォルダーの同期には 2 ペイン表示が必要です
 toast-sync-synthetic-view = 実フォルダーでない一覧は同期できません
+toast-sync-shell-location = シェル経由の場所は同期できません
 toast-sync-no-differences = 差分はありません
 toast-sync-overlapping = 同期元と同期先が同じ場所、または入れ子になっています
 sync-preview-title = フォルダーの同期

@@ -1858,6 +1858,7 @@ progress-operation-sync-apply = Synchronizing folders...
 sync-scan-progress = Found {$count} difference(s)...
 toast-sync-needs-dual = Folder sync requires the dual-pane view
 toast-sync-synthetic-view = Only real folders can be synchronized
+toast-sync-shell-location = Shell locations can't be synchronized
 toast-sync-no-differences = No differences found
 toast-sync-overlapping = The source and target are the same folder, or one is inside the other
 sync-preview-title = Synchronize Folders

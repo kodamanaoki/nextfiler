@@ -41,6 +41,46 @@ pub struct PendingSync {
     pub timestamp_tolerance: crate::domain::timestamp_tolerance::TimestampTolerance,
 }
 
+/// 同期元・同期先に据えられない理由（#2256 / #2289 / #2297）。理由ごとにトーストの文言が違う。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SyncRefusal {
+    /// 実体のフォルダーでない一覧（[`is_non_folder_listing`]：合成ビュー・セクション見出し・
+    /// 合成ルート・ごみ箱）。
+    NonFolderListing,
+    /// Shell 名前空間（PC・コントロールパネル・`shell:` の場所）。`ShellFileSystem` は
+    /// `open_read` も `as_writable` も持たず、コピーは必ず失敗するのにミラーの削除だけは
+    /// 同期先で成立する。`shell:SendTo` のように実フォルダーへ解決するものでも同じ——Shell
+    /// 経由の一覧からは読み書きできない。同期先の側でも断る——`as_writable` が無いのでコピーも
+    /// 削除も成立せず、走査して実行できない計画をプレビューに出すだけになる（「書けないだけで
+    /// 無害」として片側のガードへ緩めない）。実フォルダーへ解決する `shell:` を同期可能にするのは
+    /// 遷移時の正規化（#2299）の範囲でここではやらない。
+    ShellLocation,
+}
+
+impl SyncRefusal {
+    fn message(self) -> String {
+        match self {
+            Self::NonFolderListing => crate::fl!("toast-sync-synthetic-view"),
+            Self::ShellLocation => crate::fl!("toast-sync-shell-location"),
+        }
+    }
+}
+
+/// どちら側にも据えられない一覧なら、その理由を返す。
+///
+/// [`is_non_folder_listing`] を先に見る——ごみ箱は Shell 名前空間だが、一覧の側の文言を
+/// 保つ。`is_non_folder_listing` は比較マーク・一括適用と共有の述語なので、Shell の判定は
+/// そちらへ足さずここだけの別条件にする。
+fn sync_refusal(source: &VirtualPath, target: &VirtualPath) -> Option<SyncRefusal> {
+    if is_non_folder_listing(source) || is_non_folder_listing(target) {
+        return Some(SyncRefusal::NonFolderListing);
+    }
+    if source.is_shell() || target.is_shell() {
+        return Some(SyncRefusal::ShellLocation);
+    }
+    None
+}
+
 pub struct FolderSyncController;
 
 impl FolderSyncController {
@@ -61,8 +101,9 @@ impl FolderSyncController {
         let target = &state.ui.pane_manager.panes[other_index];
 
         // 実体のフォルダーでない一覧（合成ビュー `search://` / `tag://{id}`・セクション見出し
-        // `pinned://` 等・合成ルート・ごみ箱、`is_non_folder_listing`）はどちら側にも据えられない
-        // （#2256 / #2289）。
+        // `pinned://` 等・合成ルート・ごみ箱、`is_non_folder_listing`）や、Shell 名前空間
+        // （PC・コントロールパネル・`shell:` の場所）はどちら側にも据えられない
+        // （#2256 / #2289 / #2297、詳細は [`sync_refusal`]）。
         //
         // 相手が検索ビューだと `target_root` が `search://…` になり、走査結果に「右にしか
         // 無い」が積まれてミラーの削除側（実行は削除が先）まで進みうる。同期元が検索ビューの
@@ -70,13 +111,9 @@ impl FolderSyncController {
         // 木構造として意味を持たない。同期元がセクション見出しだと、配下を同じ FS で列挙
         // できないのでコピーは必ず失敗するのに、ミラーの削除だけは同期先で成立する
         // （`pinned://` で実測）。メニューは常に有効なので、片側で検索しているだけでここへ来る。
-        if is_non_folder_listing(source.get_current_path())
-            || is_non_folder_listing(target.get_current_path())
-        {
+        if let Some(refusal) = sync_refusal(source.get_current_path(), target.get_current_path()) {
             if let Some(toast) = &mut state.ui.toast_manager {
-                toast.show(ToastOptions::warning(crate::fl!(
-                    "toast-sync-synthetic-view"
-                )));
+                toast.show(ToastOptions::warning(refusal.message()));
             }
             return;
         }
@@ -397,5 +434,84 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Shell 名前空間（PC・`shell:` の場所）がどちら側にあっても走査ジョブを投入せず断る
+    /// （#2297）。`ShellFileSystem` は読み書きできないため、実フォルダーへ解決するもの
+    /// （`shell:SendTo`）でも同じ扱い。
+    #[test]
+    fn sync_refuses_a_shell_location_on_either_side() {
+        let this_pc = VirtualPath::Shell("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}".to_string());
+        let send_to = VirtualPath::from_string("shell:SendTo");
+        assert!(
+            send_to.is_shell(),
+            "shell:SendTo は実フォルダーへ解決しても Shell 名前空間として扱われるはず"
+        );
+
+        for shell_path in [this_pc, send_to] {
+            for shell_pane in [0usize, 1usize] {
+                let mut state = dual_pane_state();
+                for index in [0usize, 1usize] {
+                    let fs = state.services.file_system.clone();
+                    let path = if index == shell_pane {
+                        shell_path.clone()
+                    } else {
+                        VirtualPath::from_physical(PathBuf::from("C:\\b"))
+                    };
+                    state.ui.pane_manager.panes[index]
+                        .active_tab_mut()
+                        .navigator
+                        .begin_navigation(NavCommit {
+                            path,
+                            fs,
+                            kind: NavKind::Push,
+                            target_name: None,
+                        });
+                }
+
+                FolderSyncController::start(&mut state);
+
+                assert!(
+                    state.ui.pending_folder_sync.is_empty(),
+                    "{shell_path:?} がペイン {shell_pane} にあるときは走査ジョブを投入してはいけない"
+                );
+            }
+        }
+    }
+
+    /// `sync_refusal` は Shell とごみ箱を別々の理由（＝別の文言）で返す（#2297）。判定順の入れ替えや
+    /// キーの取り違えを検出する。
+    #[test]
+    fn sync_refusal_names_the_shell_toast_but_keeps_the_recycle_bin_on_the_listing_toast() {
+        let this_pc = VirtualPath::Shell("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}".to_string());
+        let send_to = VirtualPath::from_string("shell:SendTo");
+        assert!(send_to.is_shell());
+        let recycle_bin =
+            VirtualPath::Shell(crate::domain::virtual_path::RECYCLE_BIN_PARSING_NAME.to_string());
+        assert!(recycle_bin.is_recycle_bin());
+        let a = VirtualPath::from_physical(PathBuf::from("C:\\a"));
+        let b = VirtualPath::from_physical(PathBuf::from("C:\\b"));
+
+        for shell_path in [&this_pc, &send_to] {
+            assert_eq!(
+                sync_refusal(shell_path, &b),
+                Some(SyncRefusal::ShellLocation)
+            );
+            assert_eq!(
+                sync_refusal(&a, shell_path),
+                Some(SyncRefusal::ShellLocation)
+            );
+        }
+
+        assert_eq!(
+            sync_refusal(&recycle_bin, &b),
+            Some(SyncRefusal::NonFolderListing)
+        );
+        assert_eq!(
+            sync_refusal(&a, &recycle_bin),
+            Some(SyncRefusal::NonFolderListing)
+        );
+
+        assert_eq!(sync_refusal(&a, &b), None);
     }
 }
