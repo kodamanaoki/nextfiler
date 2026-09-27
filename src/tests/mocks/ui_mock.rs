@@ -624,15 +624,26 @@ impl ListViewOperation for MockListView {
         }
     }
     /// チェック中の行の名前（#1459 M3）。実ビューと同じく**表示中の行**から引く。
+    ///
+    /// **採取は本番（[`ItemListController::checked_names`]）へ委譲する**（`mark_by_names` と
+    /// 同じ方針。モックが独自に書き写すと、本番の規則を変えてもモック越しのテストが素通りする）。
+    ///
+    /// [`ItemListController::checked_names`]:
+    ///     crate::presentation::itemviews::controller::ItemListController::checked_names
     fn checked_names(&self) -> Vec<String> {
-        let items = self.model_items.lock().unwrap();
-        self.checked_indices
-            .lock()
-            .unwrap()
-            .iter()
-            .filter_map(|&i| items.get(usize::try_from(i).ok()?))
-            .map(|item| item.name.clone())
-            .collect()
+        use crate::presentation::itemviews::controller::ItemListController;
+        use crate::presentation::itemviews::selection_manager::SelectionManager;
+
+        let items = self.model_items.lock().unwrap().clone();
+        let model = crate::application::item_model::FileItemModel::new(items);
+        let mut sel = SelectionManager::new();
+        sel.set_count(model.count());
+        for &i in self.checked_indices.lock().unwrap().iter() {
+            if let Ok(i) = usize::try_from(i) {
+                sel.set_checked(i, true);
+            }
+        }
+        ItemListController::checked_names(&sel, &model)
     }
     /// 名前キーが載っている表示中の行を加算でチェックする（#1459 M3）。
     ///

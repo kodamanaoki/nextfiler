@@ -45,6 +45,11 @@
 //! 食われて `term` から抜け落ちる（正規表現としては壊れた形で再構成される）。空白を含まない
 //! `m/…/` にはこの制約は掛からない。
 //!
+//! **条件トークンを 1 つでも書いた入力では、名前部の連続した空白は 1 つに畳まれる**（即時
+//! フィルター・検索と同じ読み方——`SearchQuery::parse_omnibar_text` が空白区切りのトークン列を
+//! `join(" ")` で組み直すため）。**名前だけの入力（条件トークンが無い）は、この畳みを経由せず
+//! 元のパターン文字列をそのまま照合する**ので、連続空白や `m/a  b/` の中の空白はそのまま残る。
+//!
 //! # スイッチと見分けが付かない名前
 //!
 //! スイッチとして食うのは**上表の綴りに丸ごと一致するトークンだけ**で、`-old*.txt` のような
@@ -52,6 +57,10 @@
 //! 狙いたいときのために `--` を置いてある（`-- -D`）。「知らないスイッチは黙って無視する」形に
 //! すると、綴りを 1 文字打ち間違えただけでスイッチが消え、**利用者は限定したつもりのまま全件へ
 //! マークが走る**——落ちる方向を「パターンとして扱う（＝ほぼ何も該当しない）」側へ倒す。
+//! `--` の後ろは丸ごとパターン部として扱われるので、条件トークン（`size:` / `after:` /
+//! `before:` 等）もここまでと同じく読む（`-- size:>1MB` は `size:>1MB` という名前ではなく条件
+//! として解釈される。それ自体を名前にしたいときは名前部の読み方自体を変えられないので、
+//! パターンに条件トークンと衝突しない綴りを選ぶしかない）。
 //!
 //! # 空とエラーを分ける
 //!
@@ -159,7 +168,20 @@ impl MarkPatternSpec {
         if parsed.condition.is_empty() {
             return Err(MarkPatternError::MissingPattern);
         }
-        if let Err(e) = NameMatcher::try_parse(&parsed.query.term) {
+        // 条件トークンが 1 つも無い（名前だけの）入力では、`SearchQuery::parse_omnibar_text`
+        // が空白区切り→`join(" ")` で畳んだ結果ではなく、元のパターン文字列をそのまま名前部に
+        // 使う——連続空白や `m/a  b/` の中の空白が黙って 1 つに畳まれる退行を避ける
+        // （モジュール doc「連続した空白」を見よ）。条件トークンがあるときは現行どおり畳む。
+        let mut without_term = parsed.query.clone();
+        without_term.term = String::new();
+        let (condition, name_term) = if without_term.is_empty() {
+            let mut query = parsed.query;
+            query.term = pattern.to_string();
+            (ItemCondition::from_query(&query), pattern)
+        } else {
+            (parsed.condition, parsed.query.term.as_str())
+        };
+        if let Err(e) = NameMatcher::try_parse(name_term) {
             return Err(match e {
                 NamePatternError::UnterminatedRegex => MarkPatternError::UnterminatedRegex,
                 // `m//` は従来どおり「パターンが無い」として報告する。
@@ -170,7 +192,7 @@ impl MarkPatternSpec {
         Ok(Self {
             scope,
             action,
-            condition: parsed.condition,
+            condition,
         })
     }
 
@@ -550,5 +572,22 @@ mod tests {
         let s = spec("foo bar");
         assert!(matches(&s, "a foo bar.txt", false));
         assert!(!matches(&s, "foobar.txt", false));
+    }
+
+    #[test]
+    fn consecutive_spaces_are_kept_without_condition_tokens() {
+        // 条件トークンが 1 つも無い入力は、`SearchQuery::parse_omnibar_text` の
+        // 空白畳み（join(" ")）を経由せず、元のパターン文字列をそのまま照合する
+        // （セルフレビュー #1459: 畳まれると #1459 以前の G と挙動が変わる）。
+        let s = spec("Copy  of*");
+        assert!(matches(&s, "Copy  of report.txt", false));
+        assert!(
+            !matches(&s, "Copy of report.txt", false),
+            "空白 1 つには当たらない"
+        );
+
+        let s = spec("m/a  b/");
+        assert!(matches(&s, "a  b.txt", false));
+        assert!(!matches(&s, "a b.txt", false), "空白 1 つには当たらない");
     }
 }

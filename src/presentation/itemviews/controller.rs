@@ -824,13 +824,19 @@ impl ItemListController {
 }
 
 /// 同種マーク（#1459 M2、[`ItemListController::on_mark_similar`]）のベース名比較用に、
-/// ファイル名から `Path::file_stem` を取り出す。`file_stem` が取れない名前（拡張子だけの隠しファイル
-/// 等）は名前全体をそのまま使う。
+/// ファイル名から最後の `.` より前を取り出す。
+///
+/// `Path::file_stem` は使わない——**表示名の中の `/` `\` を区切りとして読んでしまう**ため
+/// （`file_stem` は `Path` の最終コンポーネントを取り出してから拡張子を外す仕様で、名前に
+/// パス区切りと同じ文字が入っていると途中から千切れる）。ここは文字列としてだけ扱い、最後の
+/// `.` を境に前後を分ける。先頭の `.` だけの名前（`.gitignore`）は `rsplit_once` が
+/// `("", "gitignore")` を返すが、空の stem を採らず名前全体を使う（従来の `file_stem` の
+/// 挙動と同じ）。
 fn base_name(name: &str) -> &str {
-    std::path::Path::new(name)
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or(name)
+    match name.rsplit_once('.') {
+        Some((stem, _)) if !stem.is_empty() => stem,
+        _ => name,
+    }
 }
 
 /// `spec` に該当する行（`..` を除く）の表示順インデックス（#860 / #1487 / #1459）。
@@ -1592,6 +1598,32 @@ mod tests {
         );
         assert_eq!(matched, Some(3));
         assert_eq!(sel.checked_indices(), vec![1, 2, 3]);
+    }
+
+    /// ベース名比較は名前を文字列としてだけ扱い、`/` `\` を区切りとして読まない
+    /// （セルフレビュー #1459: `Path::file_stem` は `Path` の最終コンポーネントを取ってから
+    /// 拡張子を外すため、名前に区切りと同じ文字が入っていると途中から千切れていた）。
+    /// `2024/b.txt` のベース名は `2024/b` で、`b.png`（ベース名 `b`）はマークされない。
+    #[test]
+    fn base_name_does_not_split_on_slashes() {
+        let (mut sel, m) = setup_kinds(&[
+            ("2024/b.txt", false),
+            ("2024/b.png", false),
+            ("b.png", false),
+        ]);
+        sel.select_single(1); // 2024/b.txt
+        let matched = ItemListController::on_mark_similar(
+            &mut sel,
+            &m,
+            SimilarKind::BaseName,
+            NameEquivalence::IgnoreCase,
+        );
+        assert_eq!(matched, Some(2));
+        assert_eq!(sel.checked_indices(), vec![1, 2]);
+        assert!(
+            !sel.checked_indices().contains(&3),
+            "`b.png` はベース名 `b` で `2024/b` とは別物"
+        );
     }
 
     /// 同種マークは加算で、無関係な既存マークは残り、`..` はマークされない（#1459 M2）。

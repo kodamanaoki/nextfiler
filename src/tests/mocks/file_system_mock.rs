@@ -2,8 +2,8 @@ use crate::domain::archive_format::{ArchiveFormat, CompressOptions, CompressionL
 use crate::domain::error::AppError;
 use crate::domain::file_system::{
     ByteProgressScope, CompressibleFileSystem, DeleteOutcome, FileItem, FileSystem, FileType,
-    ListingSink, ProgressInfo, RestoreOutcome, ShellActionFileSystem, TimestampSupport,
-    TransferDest, TrashedItem, WebOpenableFileSystem, WritableFileSystem,
+    ListingSink, NameEquivalence, ProgressInfo, RestoreOutcome, ShellActionFileSystem,
+    TimestampSupport, TransferDest, TrashedItem, WebOpenableFileSystem, WritableFileSystem,
 };
 use crate::domain::watcher::{DirectoryWatch, FsEvent, WatchableFileSystem};
 use std::collections::HashMap;
@@ -203,6 +203,11 @@ pub struct MockFileSystem {
     pub cancel_inside_duplicate_leaving_partial: Arc<Mutex<bool>>,
     /// `supports_link_creation()` の戻り値（#1342）。既定は `true`。
     pub link_creation_supported: Arc<Mutex<bool>>,
+    /// `name_equivalence()` が返す値（既定は `IgnoreCase`、#1459 セルフレビュー）。
+    ///
+    /// 逆ペイン転写（`mark_copy_controller`）のような「両ペインの FS の厳しい方に従う」照合を
+    /// 検査するとき、片方のペインだけ [`NameEquivalence::Exact`] を宣言させるために使う。
+    pub name_equivalence: Arc<Mutex<NameEquivalence>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -389,7 +394,13 @@ impl MockFileSystem {
             raise_cancel_on_duplicate: Arc::new(Mutex::new(false)),
             cancel_inside_duplicate_leaving_partial: Arc::new(Mutex::new(false)),
             link_creation_supported: Arc::new(Mutex::new(true)),
+            name_equivalence: Arc::new(Mutex::new(NameEquivalence::IgnoreCase)),
         }
+    }
+
+    /// [`FileSystem::name_equivalence`] の戻り値を差し替える（#1459 セルフレビュー）。
+    pub fn set_name_equivalence(&self, value: NameEquivalence) {
+        *self.name_equivalence.lock().unwrap() = value;
     }
 
     /// このフォルダーは空でない、と `remove_empty_dir` に宣言させる（#2029）。
@@ -695,6 +706,10 @@ impl FileSystem for MockFileSystem {
 
         sink.push_batch(items);
         Ok(())
+    }
+
+    fn name_equivalence(&self) -> NameEquivalence {
+        *self.name_equivalence.lock().unwrap()
     }
 
     fn exists(&self, path: &Path) -> bool {

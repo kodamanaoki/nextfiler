@@ -122,7 +122,7 @@ mod tests {
     use crate::application::item_model::FileItemModel;
     use crate::application::navigator::{NavCommit, NavKind};
     use crate::domain::FileItem;
-    use crate::domain::file_system::FileType;
+    use crate::domain::file_system::{FileType, NameEquivalence};
     use crate::domain::virtual_path::VirtualPath;
     use crate::presentation::components::specs::ListViewOperation;
     use crate::presentation::windows::window_state::pane_test_support::{
@@ -282,5 +282,42 @@ mod tests {
             .unwrap()
             .checked_names();
         assert_eq!(dst_names, vec!["b.txt".to_string()]);
+    }
+
+    /// 両ペインの FS の厳しい方（[`NameEquivalence::stricter`]）に従う（#970）。逆ペインが
+    /// 大小を区別する FS（`Exact`）を開いているときは、`A.TXT` → `a.txt` を一致させない
+    /// （`MockFileSystem` の既定 `IgnoreCase` のままでは両方が一致してしまう）。
+    #[test]
+    fn copies_under_the_stricter_equivalence() {
+        let mut state = dual_pane_state();
+        state.ui.pane_manager.panes[0].active_tab_mut().list_view =
+            Some(lv_with_names(&["A.TXT"], &[0]));
+        state.ui.pane_manager.panes[1].active_tab_mut().list_view =
+            Some(lv_with_names(&["a.txt"], &[]));
+
+        let strict_fs = Arc::new(MockFileSystem::new(vec!["C:\\"]));
+        strict_fs.set_name_equivalence(NameEquivalence::Exact);
+        state.ui.pane_manager.panes[1]
+            .active_tab_mut()
+            .navigator
+            .begin_navigation(NavCommit {
+                path: VirtualPath::from_physical(PathBuf::from("C:\\")),
+                fs: strict_fs,
+                kind: NavKind::Push,
+                target_name: None,
+            });
+
+        MarkCopyController::copy_marks(&mut state, MarkCopyDirection::ToOther);
+
+        let dst_names = state.ui.pane_manager.panes[1]
+            .active_tab()
+            .list_view
+            .as_ref()
+            .unwrap()
+            .checked_names();
+        assert!(
+            dst_names.is_empty(),
+            "厳しい方（Exact）が勝つので `A.TXT` と `a.txt` は一致しない"
+        );
     }
 }
