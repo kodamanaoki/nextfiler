@@ -271,6 +271,24 @@ pub trait ListViewOperation {
     /// `paths` に載っている行だけをチェックした状態にする（#1407）。載っていない行のチェックは
     /// 落とす（加算ではなく置き換え）。`..` は常にチェックしない。既定は no-op。
     fn set_checks_by_path(&self, _paths: &std::collections::HashSet<std::path::PathBuf>) {}
+    /// チェック中の行の**名前**（表示順, #1459 M3）。逆ペインへのマーク転写用の採取口。
+    ///
+    /// [`checked_paths`](Self::checked_paths) と違いパスでなく名前を使うのは、渡す先が
+    /// **別のペイン**だから——別ペインのパスは指す実体が違い、クラウド（Google Drive / Box）
+    /// ではパスが ID なので照合キーにできない。`..` は含まない。既定は空。
+    fn checked_names(&self) -> Vec<String> {
+        Vec::new()
+    }
+    /// `keys` に名前キーが載っている表示中の行を加算でチェックする（#1459 M3、逆ペインへの
+    /// マーク転写）。既存のチェックは保持する。`..` は常にチェックしない。戻り値は該当した
+    /// 行数（既にチェック済みの行を含む）。既定は 0（no-op）。
+    fn mark_by_names(
+        &self,
+        _keys: &std::collections::HashSet<String>,
+        _case: NameEquivalence,
+    ) -> usize {
+        0
+    }
     /// 現在のスクロール位置（px, #1407）。既定は 0。
     fn scroll_offset(&self) -> i32 {
         0

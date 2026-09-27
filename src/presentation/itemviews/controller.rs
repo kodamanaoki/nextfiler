@@ -776,6 +776,51 @@ impl ItemListController {
             sel.set_checked(index, checked);
         }
     }
+
+    /// チェック中の行の**名前**（表示順, #1459 M3）。逆ペインへのマーク転写で、名前を照合キーに
+    /// 使うための採取口。
+    ///
+    /// [`checked_paths`](Self::checked_paths) がパスを使うのは同一フォルダーの再列挙をまたぐ
+    /// ためだが、ここは**逆ペインへ**渡すのでパスは意味を持たない（別ペインのパスは指す実体が
+    /// 違い、クラウド（Google Drive / Box）ではパスが ID なので照合キーにできない）。名前で
+    /// 引き、名前の同一性は呼び出し側が両ペインの FS から決めて渡す（#970 の規約）。
+    ///
+    /// 集めるのは**モデルが今チェックとして持っている行だけ**。即時フィルターで隠れているチェック
+    /// はビュー側のバックアップにあり、ここからは見えない。`..` は含まない。
+    pub fn checked_names(sel: &SelectionManager, model: &dyn ItemModel) -> Vec<String> {
+        sel.checked_indices()
+            .into_iter()
+            .filter_map(|index| model.item_at(index).map(|item| item.name.clone()))
+            .collect()
+    }
+
+    /// `keys` に名前キーが載っている**表示中**の行を加算でチェックする（#1459 M3、逆ペインへの
+    /// マーク転写）。既存のチェックは保持する（他のマーク系コマンドと同じ意味論）。`..` は常に
+    /// チェックしない。
+    ///
+    /// `keys` は呼び出し側が [`NameEquivalence::name_key`] 済みのものを渡すこと（判定側で独自に
+    /// 大文字小文字を畳まない、#970 の規約）。戻り値は該当した行数（既にチェック済みの行を含む）。
+    pub fn on_mark_by_names(
+        sel: &mut SelectionManager,
+        model: &dyn ItemModel,
+        keys: &std::collections::HashSet<String>,
+        case: NameEquivalence,
+    ) -> usize {
+        let mut matched = 0usize;
+        for index in 0..sel.count() {
+            if is_protected(model, index) {
+                continue;
+            }
+            let Some(item) = model.item_at(index) else {
+                continue;
+            };
+            if keys.contains(&case.name_key(&item.name)) {
+                sel.set_checked(index, true);
+                matched += 1;
+            }
+        }
+        matched
+    }
 }
 
 /// 同種マーク（#1459 M2、[`ItemListController::on_mark_similar`]）のベース名比較用に、
@@ -2475,6 +2520,64 @@ mod tests {
     fn checks_restore_drops_a_renamed_row() {
         let (mut sel, m) = real_model(&["z.txt"]);
         ItemListController::on_set_checks_by_path(&mut sel, &m, &paths_of(&["C:\\dir\\b.txt"]));
+        assert!(sel.checked_indices().is_empty());
+    }
+
+    /// 逆ペインへのマーク転写（#1459 M3）の名前採取口。表示順・`..` 除外。
+    #[test]
+    fn checked_names_lists_visible_checked_rows_without_parent() {
+        let (mut sel, m) = real_model(&["a.txt", "b.txt", "c.txt"]);
+        sel.set_checked(1, true); // a.txt
+        sel.set_checked(3, true); // c.txt
+        assert_eq!(
+            ItemListController::checked_names(&sel, &m),
+            vec!["a.txt".to_string(), "c.txt".to_string()]
+        );
+    }
+
+    fn keys_of(v: &[&str], case: NameEquivalence) -> std::collections::HashSet<String> {
+        v.iter().map(|s| case.name_key(s)).collect()
+    }
+
+    /// 名前キーで加算マークする（#1459 M3）。既存のチェックは保持し、`..` はマークしない。
+    /// 戻り値は該当した表示中の行数。
+    #[test]
+    fn mark_by_names_is_additive_and_skips_parent() {
+        let (mut sel, m) = real_model(&["a.txt", "b.txt", "c.txt"]);
+        sel.set_checked(3, true); // c.txt を無関係に先にマーク
+        let matched = ItemListController::on_mark_by_names(
+            &mut sel,
+            &m,
+            &keys_of(&["a.txt"], NameEquivalence::IgnoreCase),
+            NameEquivalence::IgnoreCase,
+        );
+        assert_eq!(matched, 1);
+        assert_eq!(sel.checked_indices(), vec![1, 3]);
+        assert!(!sel.checked_indices().contains(&0), "`..` はマークしない");
+    }
+
+    /// 名前キーの照合はアクティブペインの FS の同一性規則に従う（#970）。`IgnoreCase` では
+    /// 大文字小文字違いの行にも当たり、`Exact` では当たらない。
+    #[test]
+    fn mark_by_names_follows_name_equivalence() {
+        let (mut sel, m) = real_model(&["A.TXT"]);
+        let matched = ItemListController::on_mark_by_names(
+            &mut sel,
+            &m,
+            &keys_of(&["a.txt"], NameEquivalence::IgnoreCase),
+            NameEquivalence::IgnoreCase,
+        );
+        assert_eq!(matched, 1);
+        assert_eq!(sel.checked_indices(), vec![1]);
+
+        let (mut sel, m) = real_model(&["A.TXT"]);
+        let matched = ItemListController::on_mark_by_names(
+            &mut sel,
+            &m,
+            &keys_of(&["a.txt"], NameEquivalence::Exact),
+            NameEquivalence::Exact,
+        );
+        assert_eq!(matched, 0);
         assert!(sel.checked_indices().is_empty());
     }
 

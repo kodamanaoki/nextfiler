@@ -644,6 +644,14 @@ define_menu_ids! {
     /// 同じベース名（`Path::file_stem`）の表示中の行を、種別を問わず加算でマークする。カーソルが
     /// 無い・`..` のときはトースト `toast-mark-similar-no-cursor` を出す。既定キーは持たない。
     IDM_MARK_SAME_BASENAME;
+    /// マークを逆ペインへ写す（#1459 M3、Directory Opus の Select SOURCETODEST 相当）。
+    /// アクティブペインのマークの**名前**を、逆ペインの同名の表示中の行へ加算でマークする。
+    /// 名前の同一性は両ペインの FS の厳しい方に従う。2 ペイン未満・どちらかが実フォルダーで
+    /// ない一覧・マークが 0 件のときは何もせず断りのトーストを出す。既定キーは持たない。
+    IDM_MARK_COPY_TO_OTHER;
+    /// 逆ペインのマークを写す（#1459 M3、Directory Opus の Select DESTTOSOURCE 相当）。
+    /// [`IDM_MARK_COPY_TO_OTHER`] と逆方向。既定キーは持たない。
+    IDM_MARK_COPY_FROM_OTHER;
     /// フォルダー比較マーク（#861）。逆ペインと突き合わせ、条件ダイアログで選んだ差分
     /// （欠落 / 新しい / サイズ相違）に該当する行をまとめてマークする。既存のマークは保持する。
     /// 2 ペイン表示時のみ有効。既定キーは持たない（#1525 で `W` を手放した）。
@@ -1222,6 +1230,8 @@ const MENUBAR: &[MenuSection] = &[
             MenuNode::Item(IDM_MARK_RANGE_FROM_LAST),
             MenuNode::Item(IDM_MARK_SAME_EXTENSION),
             MenuNode::Item(IDM_MARK_SAME_BASENAME),
+            MenuNode::Item(IDM_MARK_COPY_TO_OTHER),
+            MenuNode::Item(IDM_MARK_COPY_FROM_OTHER),
             MenuNode::Item(IDM_COMPARE_MARK),
             MenuNode::Separator,
             MenuNode::Item(IDM_FOLDER_SYNC),

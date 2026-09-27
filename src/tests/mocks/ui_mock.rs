@@ -623,6 +623,50 @@ impl ListViewOperation for MockListView {
             *viewport = Some((start, start + rows));
         }
     }
+    /// チェック中の行の名前（#1459 M3）。実ビューと同じく**表示中の行**から引く。
+    fn checked_names(&self) -> Vec<String> {
+        let items = self.model_items.lock().unwrap();
+        self.checked_indices
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|&i| items.get(usize::try_from(i).ok()?))
+            .map(|item| item.name.clone())
+            .collect()
+    }
+    /// 名前キーが載っている表示中の行を加算でチェックする（#1459 M3）。
+    ///
+    /// **判定は本番（[`ItemListController::on_mark_by_names`]）へ委譲する**（`set_checks_by_path`
+    /// と同じ方針。モックが独自に書き写すと、本番の規則を変えてもモック越しのテストが素通りする）。
+    ///
+    /// [`ItemListController::on_mark_by_names`]:
+    ///     crate::presentation::itemviews::controller::ItemListController::on_mark_by_names
+    fn mark_by_names(
+        &self,
+        keys: &std::collections::HashSet<String>,
+        case: crate::domain::file_system::NameEquivalence,
+    ) -> usize {
+        use crate::presentation::itemviews::controller::ItemListController;
+        use crate::presentation::itemviews::selection_manager::SelectionManager;
+
+        self.calls.lock().unwrap().push("mark_by_names".to_string());
+        let items = self.model_items.lock().unwrap().clone();
+        let model = crate::application::item_model::FileItemModel::new(items);
+        let mut sel = SelectionManager::new();
+        sel.set_count(model.count());
+        for &i in self.checked_indices.lock().unwrap().iter() {
+            if let Ok(i) = usize::try_from(i) {
+                sel.set_checked(i, true);
+            }
+        }
+        let matched = ItemListController::on_mark_by_names(&mut sel, &model, keys, case);
+        *self.checked_indices.lock().unwrap() = sel
+            .checked_indices()
+            .into_iter()
+            .map(|i| i as i32)
+            .collect();
+        matched
+    }
     fn mark_by_compare(
         &self,
         other: &crate::application::folder_compare::FolderIndex,

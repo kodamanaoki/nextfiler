@@ -180,6 +180,16 @@ impl crate::presentation::components::specs::ListViewOperation for ItemListView 
     fn set_checks_by_path(&self, paths: &std::collections::HashSet<std::path::PathBuf>) {
         self.set_checks_by_path(paths);
     }
+    fn checked_names(&self) -> Vec<String> {
+        self.checked_names()
+    }
+    fn mark_by_names(
+        &self,
+        keys: &std::collections::HashSet<String>,
+        case: crate::domain::file_system::NameEquivalence,
+    ) -> usize {
+        self.mark_by_names(keys, case)
+    }
     fn scroll_offset(&self) -> i32 {
         self.scroll_offset()
     }

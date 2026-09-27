@@ -234,6 +234,8 @@ args = "$D $O"
 | `mark-range-from-last` | `mark-range` | 直前のマーク位置から範囲マーク（#1346） | ○ |
 | `mark-same-extension` | `similar` `same-ext` | 同じ拡張子をマーク（#1459） | ○ |
 | `mark-same-basename` | `similar-base` `same-base` | 同じベース名をマーク（#1459） | ○ |
+| `mark-copy-to-other` | `sourcetodest` `mark-to-other` | マークを逆ペインへ写す（#1459） | ○ |
+| `mark-copy-from-other` | `desttosource` `mark-from-other` | 逆ペインのマークを写す（#1459） | ○ |
 | `compare-mark` | `diff` `compare-folders` | フォルダー比較でマーク | ○ |
 | `sync-folders` | `mirror` | フォルダーの同期 | ○ |
 | `find-empty-folders` | `empty` `cleanup` | 空フォルダーを検索 | ○ |
@@ -3510,6 +3512,40 @@ Google Drive / Box は項目 ID）。表示やクリップボードへ出す正�
   - 名前の比較・表示中限定・起点を動かさない点は[同じ拡張子をマーク](#同じ拡張子をマーク)と
     同じ。カーソルが無い、またはカーソル行が `..` のときも同様に何もマークせず、
     `toast-mark-similar-no-cursor` で知らせる。
+
+#### マークを逆ペインへ写す
+
+- **動作**: アクティブペインのマーク（表示中のチェック行）の**名前**を、逆ペインの同名の
+  表示中の行へマークとして写す（`..` を除く。Directory Opus の Select SOURCETODEST 相当、
+  #1459 M3）。既存のマークは保持する（加算）。
+- **トリガー**: メニューバーの「編集 > マークを逆ペインへ写す」、コマンドパレット
+  （`mark-copy-to-other` / `sourcetodest` / `mark-to-other`）。**既定のキー割当は持たない**。
+- **詳細**:
+  - 照合キーは**名前**（ペイン間ではパスが指す実体が違い、Google Drive / Box ではパスが
+    項目 ID なので照合キーにできない）。名前の同一性は両ペインの FS の厳しい方
+    （`NameEquivalence::stricter`）に従う。
+  - 転写先で即時フィルターに隠れた行と `..` はマークしない（表示中の行だけ）。転写元で
+    隠れているチェックも含めない（モデルが今持つチェックだけ）。
+  - アクティブペインは切り替えない。カーソル・範囲マークの起点も動かさない。
+  - 断る条件（この順、いずれもトーストで知らせ何も変えない）:
+    1. ペインが 2 未満（`toast-mark-copy-needs-dual`）。
+    2. どちらかのペインの現在パスが実フォルダーでない一覧（合成ビュー・セクション見出し・
+       合成ルート・ごみ箱、`is_non_folder_listing`、#2289）（`toast-mark-copy-synthetic-view`）。
+       名前で写す操作なので、合成ビューが絡むと別フォルダーの同名ファイルまで意図せず
+       広がるため（フォルダー比較・同期と同じ理由）。
+    3. 転写元にマークが 0 件（`toast-mark-copy-none`）。
+  - 成功時は転写先で名前が一致した表示中の行数（既にマーク済みの行を含む）を
+    `toast-mark-copy-marked` で、0 件でも知らせる（効いていないように見えるのを避ける、
+    フォルダー比較マークと同じ）。
+
+#### 逆ペインのマークを写す
+
+- **動作**: [マークを逆ペインへ写す](#マークを逆ペインへ写す)と逆方向（Directory Opus の
+  Select DESTTOSOURCE 相当、#1459 M3）。逆ペインのマークをアクティブペインへ写す。
+- **トリガー**: メニューバーの「編集 > 逆ペインのマークを写す」、コマンドパレット
+  （`mark-copy-from-other` / `desttosource` / `mark-from-other`）。**既定のキー割当は持たない**。
+- **詳細**: 照合キー・断る条件・トーストは
+  [マークを逆ペインへ写す](#マークを逆ペインへ写す)と同じ（向きだけが逆）。
 
 #### フォルダー比較でマーク
 

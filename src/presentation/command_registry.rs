@@ -1600,6 +1600,36 @@ pub const COMMANDS: &[Command] = &[
         enabled: needs_items,
         checked: None,
     },
+    // 逆ペインへのマーク転写（#1459 M3）。2 ペイン表示でなければハンドラーが toast で知らせる
+    // ため、有効条件はフォルダー比較マークと同じ `needs_items` に揃える。
+    Command {
+        id: menu::IDM_MARK_COPY_TO_OTHER,
+        name: "mark-copy-to-other",
+        name_key: "cmd-mark-copy-to-other",
+        menu_key: Some("menu-mark-copy-to-other"),
+        glyph: None,
+        accel_key: None,
+        aliases: &["sourcetodest", "mark-to-other"],
+        in_palette: true,
+        scope: Scope::List,
+        category: Category::Selection,
+        enabled: needs_items,
+        checked: None,
+    },
+    Command {
+        id: menu::IDM_MARK_COPY_FROM_OTHER,
+        name: "mark-copy-from-other",
+        name_key: "cmd-mark-copy-from-other",
+        menu_key: Some("menu-mark-copy-from-other"),
+        glyph: None,
+        accel_key: None,
+        aliases: &["desttosource", "mark-from-other"],
+        in_palette: true,
+        scope: Scope::List,
+        category: Category::Selection,
+        enabled: needs_items,
+        checked: None,
+    },
     // フォルダー比較マーク（#861）。2 ペイン表示でなければハンドラーが toast で知らせるため、
     // 有効条件は他のマーク系と同じ `needs_items` に揃える。
     Command {
