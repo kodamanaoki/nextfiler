@@ -134,9 +134,9 @@ enum ItemAction {
 
 /// タブの支援技術向け表示名。色が付いていれば `"{caption}, {色名}"`（#1437）。
 ///
-/// スナップショットの `name` と変化検知の `digest` が同じ関数を通ること — 色だけを変えても
-/// キャプション文字列自体は変わらないため、別々に組むと色の変化が `EVENT_OBJECT_NAMECHANGE`
-/// で通知されない。
+/// 変化検知の digest は同じ材料（キャプションと色, [`tab_digest_key`]）を畳む——色だけを
+/// 変えてもキャプション文字列自体は変わらないため、キャプションだけを畳むと色の変化で
+/// `EVENT_OBJECT_REORDER` が飛ばず、支援技術が古い色名を握り続ける。
 fn tab_display_name(item: &super::state::TabItem) -> String {
     match item.color {
         Some(color) => format!(
@@ -146,6 +146,13 @@ fn tab_display_name(item: &super::state::TabItem) -> String {
         ),
         None => item.caption.clone(),
     }
+}
+
+/// タブ 1 枚ぶんの digest の材料（#1437）。[`tab_display_name`] を組まずに**その材料**を
+/// 畳むのは、`notify_changes` が毎メッセージ後に走るため——名前を組むと色付きのタブごとに
+/// 文字列の確保と Fluent の検索が `WM_MOUSEMOVE` のたびに走る。
+fn tab_digest_key(item: &super::state::TabItem) -> (&str, Option<crate::domain::tag::TagColor>) {
+    (item.caption.as_str(), item.color)
 }
 
 /// 公開する項目の並び。**数え上げ・既定アクション・件数はすべてここから作る。**
@@ -326,11 +333,11 @@ pub(super) fn notify_changes(hwnd: HWND) {
             // 有無でシェブロン 2 件が出入りしても値が変わらず（#1257）、`EVENT_OBJECT_REORDER`
             // が飛ばないまま支援技術が古い child id 列を握り続ける。
             structure: bar::digest(actions.iter().map(|action| match action {
-                ItemAction::SelectTab(i) => tab_display_name(&state.items[*i]),
+                ItemAction::SelectTab(i) => tab_digest_key(&state.items[*i]),
                 // キャプションと衝突しないよう、付属物には識別子を割り当てる。
-                ItemAction::NewTab => "\u{0}new-tab".to_string(),
-                ItemAction::Scroll(ScrollDir::Left) => "\u{0}scroll-left".to_string(),
-                ItemAction::Scroll(ScrollDir::Right) => "\u{0}scroll-right".to_string(),
+                ItemAction::NewTab => ("\u{0}new-tab", None),
+                ItemAction::Scroll(ScrollDir::Left) => ("\u{0}scroll-left", None),
+                ItemAction::Scroll(ScrollDir::Right) => ("\u{0}scroll-right", None),
             })),
             // タブに可否の概念は無い（常に切り替えられる）。+ ボタン（#679）も常に押せる。
             // 変わるのは横スクロール（#1257）まわり — 端に着いたシェブロンの可否と、送りで
@@ -439,14 +446,13 @@ mod tests {
     }
 
     /// 色だけを変えても、通知の構造版数（digest）は変わる必要がある——さもないと
-    /// `EVENT_OBJECT_NAMECHANGE` が飛ばず、支援技術が古い色名を読み上げ続ける。
+    /// `EVENT_OBJECT_REORDER` が飛ばず、支援技術が古い色名を握り続ける。
     #[test]
     fn digest_changes_when_only_the_color_changes() {
-        let uncolored = bar::digest(std::iter::once(tab_display_name(&tab_item("Work", None))));
-        let colored = bar::digest(std::iter::once(tab_display_name(&tab_item(
-            "Work",
-            Some(crate::domain::tag::TagColor::Blue),
-        ))));
+        let plain = tab_item("Work", None);
+        let blue = tab_item("Work", Some(crate::domain::tag::TagColor::Blue));
+        let uncolored = bar::digest(std::iter::once(tab_digest_key(&plain)));
+        let colored = bar::digest(std::iter::once(tab_digest_key(&blue)));
         assert_ne!(uncolored, colored);
     }
 

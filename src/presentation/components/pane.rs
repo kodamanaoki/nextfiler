@@ -363,24 +363,31 @@ impl Pane {
         if self.tab_control.is_none() {
             return;
         }
-        for i in 0..self.tabs.len() {
-            let tab = &self.tabs[i];
-            let icon = icon_helper::get_tab_icon(tab.navigator.get_current_path());
-            let caption = self.tab_caption(tab);
-            let color = self.tab_color(tab);
-            let locked = tab.attrs.locked;
-            let tc = self.tab_control.as_mut().unwrap();
-            tc.insert_tab(i, &caption, Some(icon));
-            // `insert_tab` は常に未ロックで挿す。帯を後から付ける起動時の経路
-            // （`main_window_initializer` / 2 ペイン化）では、復元済みのロック（#1395）を
-            // 渡せるのはここしか無い。同じ理由で色分け（#1437）もここでしか届かない。
-            tc.set_tab_locked(i, locked);
-            tc.set_tab_color(i, color);
+        // 見出しは先に組む（`tab_caption` は `&self` を借りるので、帯を可変で借りる前に）。
+        let rows: Vec<_> = self
+            .tabs
+            .iter()
+            .map(|tab| {
+                (
+                    icon_helper::get_tab_icon(tab.navigator.get_current_path()),
+                    self.tab_caption(tab),
+                    self.tab_color(tab),
+                    tab.attrs.locked,
+                )
+            })
+            .collect();
+        let active = self.active_tab_index;
+        if let Some(tc) = self.tab_control.as_mut() {
+            for (i, (icon, caption, color, locked)) in rows.into_iter().enumerate() {
+                tc.insert_tab(i, &caption, Some(icon));
+                // `insert_tab` は常に未ロックで挿す。帯を後から付ける起動時の経路
+                // （`main_window_initializer` / 2 ペイン化）では、復元済みのロック（#1395）を
+                // 渡せるのはここしか無い。同じ理由で色分け（#1437）もここでしか届かない。
+                tc.set_tab_locked(i, locked);
+                tc.set_tab_color(i, color);
+            }
+            tc.set_current_sel(active);
         }
-        self.tab_control
-            .as_mut()
-            .unwrap()
-            .set_current_sel(self.active_tab_index);
     }
 
     /// タブの帯へ表示する名前（#1437）。カスタム名（`TabDecorationManager`）があればそれを

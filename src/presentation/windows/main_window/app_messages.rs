@@ -825,6 +825,16 @@ pub unsafe fn handle(
             }
             AppMessage::SettingsChanged => on_settings_changed(hwnd, state_ptr),
             AppMessage::SettingsImported => on_settings_imported(hwnd, state_ptr),
+            AppMessage::TabDecorationsChanged { keys, text_changed } => {
+                if !state_ptr.is_null() {
+                    let state = unsafe { &mut *state_ptr };
+                    crate::presentation::keyboard::tab_ops::apply_decorations_here(
+                        state,
+                        &keys,
+                        text_changed,
+                    );
+                }
+            }
             AppMessage::MigemoDictionaryLoaded => {
                 // 検索中に辞書が届いた（#864）。読み込み中に打たれた分はクエリが
                 // 末尾 1 文字へリセットされている場合があるので、打鍵列で評価し直す。
@@ -1380,7 +1390,23 @@ pub unsafe fn handle(
         {
             let state = unsafe { &mut *state_ptr };
             use crate::presentation::windows::window_state::LayoutController;
+            // タブの装飾（#1437）は全窓で共有しているので、読み直しで中身が変わるのは最初に
+            // これを処理した窓だけ。その窓が変わった場所を全窓へ届ける（後続の窓は差が無い）。
+            let decorations_before = state.services.tab_decoration_manager.to_config();
             LayoutController::reload_from_config(state);
+            let decorations_after = state.services.tab_decoration_manager.to_config();
+            if decorations_before != decorations_after {
+                let keys: std::collections::BTreeSet<String> = decorations_before
+                    .into_iter()
+                    .chain(decorations_after)
+                    .map(|entry| entry.path)
+                    .collect();
+                crate::presentation::keyboard::tab_ops::propagate_decorations(
+                    state,
+                    keys.into_iter().collect(),
+                    true,
+                );
+            }
             use crate::presentation::windows::main_window_initializer::MainWindowInitializer;
             MainWindowInitializer::rebuild_tree_roots(state);
         }

@@ -12,11 +12,31 @@ pub struct TabDecoration {
     pub label: Option<String>,
 }
 
+/// 保持している 1 件。表示に使う [`TabDecoration`] に加え、**読めなかった色の原文**を持つ。
+///
+/// 未知の色（打ち間違い・新しいビルドで足された色）を `None` へ落としたまま保存すると、
+/// 色を 1 つ変えただけで `config.toml` の原本からその行が消える（「既定へ落ちた設定は保存で
+/// 原本を消す」, #1289 / #1446 と同じ型）。表示は無色のまま、書き戻しでは原文を返す。
+/// 利用者がそのパスの色を選び直したときだけ捨てる。
+#[derive(Debug, Clone, Default)]
+struct Stored {
+    decoration: TabDecoration,
+    unknown_color: Option<String>,
+}
+
+impl Stored {
+    fn is_empty(&self) -> bool {
+        self.decoration.color.is_none()
+            && self.unknown_color.is_none()
+            && self.decoration.label.is_none()
+    }
+}
+
 /// タブの色分け・カスタム名（#1437）を、パス（`VirtualPath::to_canonical_url()`）単位で
 /// 保持する。`folder_views` と同じ流儀でキーはパスの完全一致とし、同じパスを開いている
 /// タブ全部へ同じ色・名前を適用する。
 pub struct TabDecorationManager {
-    entries: Mutex<BTreeMap<String, TabDecoration>>,
+    entries: Mutex<BTreeMap<String, Stored>>,
 }
 
 impl Default for TabDecorationManager {
@@ -38,7 +58,7 @@ impl TabDecorationManager {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(key)
-            .cloned()
+            .map(|stored| stored.decoration.clone())
     }
 
     /// 指定パスのカスタム名を設定する。前後空白を trim し、空になれば `None`（クリア）。
@@ -49,8 +69,8 @@ impl TabDecorationManager {
             .filter(|s| !s.is_empty());
         let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         let entry = guard.entry(key.to_string()).or_default();
-        entry.label = label;
-        if entry.color.is_none() && entry.label.is_none() {
+        entry.decoration.label = label;
+        if entry.is_empty() {
             guard.remove(key);
         }
     }
@@ -60,30 +80,46 @@ impl TabDecorationManager {
     pub fn set_color(&self, key: &str, color: Option<TagColor>) {
         let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         let entry = guard.entry(key.to_string()).or_default();
-        entry.color = color;
-        if entry.color.is_none() && entry.label.is_none() {
+        entry.decoration.color = color;
+        // 利用者が選び直した以上、読めなかった原文はもう守る対象ではない。
+        entry.unknown_color = None;
+        if entry.is_empty() {
             guard.remove(key);
         }
     }
 
     /// 設定から状態を読み込む。既存の内容を置き換える。
     ///
-    /// 未知の色文字列は `None`（無色）として扱う（[`TagColor::parse`]）。`label` は trim
-    /// して空なら `None`。結果として色・名前の両方が `None` になったエントリは入れない。
+    /// 色文字列は大文字小文字を区別せずに読む（手書きの `"Blue"` を救う）。それでも読めない
+    /// 色は表示では無色として扱い、原文は [`Stored`] に残して [`to_config`](Self::to_config)
+    /// で書き戻す。`label` は trim して空なら `None`。色も原文も名前も無いエントリは入れない。
     pub fn load_state(&self, entries: &[TabDecorationEntry]) {
         let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         guard.clear();
         for entry in entries {
-            let color = entry.color.as_deref().and_then(TagColor::parse);
+            let raw = entry
+                .color
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let color = raw.and_then(|s| TagColor::parse(&s.to_ascii_lowercase()));
+            let unknown_color = match (raw, color) {
+                (Some(raw), None) => Some(raw.to_string()),
+                _ => None,
+            };
             let label = entry
                 .label
                 .as_ref()
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty());
-            if color.is_none() && label.is_none() {
+            let stored = Stored {
+                decoration: TabDecoration { color, label },
+                unknown_color,
+            };
+            if stored.is_empty() {
                 continue;
             }
-            guard.insert(entry.path.clone(), TabDecoration { color, label });
+            guard.insert(entry.path.clone(), stored);
         }
     }
 
@@ -93,10 +129,14 @@ impl TabDecorationManager {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
-            .map(|(path, decoration)| TabDecorationEntry {
+            .map(|(path, stored)| TabDecorationEntry {
                 path: path.clone(),
-                color: decoration.color.map(|c| c.as_str().to_string()),
-                label: decoration.label.clone(),
+                color: stored
+                    .decoration
+                    .color
+                    .map(|c| c.as_str().to_string())
+                    .or_else(|| stored.unknown_color.clone()),
+                label: stored.decoration.label.clone(),
             })
             .collect()
     }
@@ -174,8 +214,11 @@ mod tests {
             },
         ]);
 
-        // 色だけで、しかも未知色なら装飾として無意味なので入らない。
-        assert_eq!(manager.get("file:///C:/unknown-only"), None);
+        // 表示では無色（色だけの行は装飾が無いのと同じに見える）。
+        assert_eq!(
+            manager.get("file:///C:/unknown-only"),
+            Some(TabDecoration::default())
+        );
         // label は生きているのでエントリごと消えてはいけない。
         assert_eq!(
             manager.get("file:///C:/unknown-with-label"),
@@ -184,6 +227,59 @@ mod tests {
                 label: Some("仕事".to_string()),
             })
         );
+    }
+
+    /// 読めなかった色は保存で原本から消えない（#1437 セルフレビュー medium）。別のパスの色を
+    /// 変えて書き戻しても、未知色の行は原文のまま残る。選び直したときだけ置き換わる。
+    #[test]
+    fn unknown_color_survives_save_until_replaced() {
+        let manager = TabDecorationManager::new();
+        manager.load_state(&[TabDecorationEntry {
+            path: "file:///C:/future".to_string(),
+            color: Some("teal".to_string()),
+            label: None,
+        }]);
+        manager.set_color("file:///C:/other", Some(TagColor::Red));
+
+        let saved = manager.to_config();
+        let future = saved
+            .iter()
+            .find(|e| e.path == "file:///C:/future")
+            .expect("未知色の行が保存で消えた");
+        assert_eq!(future.color.as_deref(), Some("teal"));
+
+        manager.set_color("file:///C:/future", Some(TagColor::Blue));
+        let saved = manager.to_config();
+        let future = saved
+            .iter()
+            .find(|e| e.path == "file:///C:/future")
+            .unwrap();
+        assert_eq!(future.color.as_deref(), Some("blue"));
+
+        manager.set_color("file:///C:/future", None);
+        assert!(
+            manager
+                .to_config()
+                .iter()
+                .all(|e| e.path != "file:///C:/future"),
+            "選び直して「なし」にしたら原文ごと消える"
+        );
+    }
+
+    /// 手書きの大文字表記（`"Blue"`）も色として読む。
+    #[test]
+    fn color_parse_is_case_insensitive() {
+        let manager = TabDecorationManager::new();
+        manager.load_state(&[TabDecorationEntry {
+            path: "file:///C:/a".to_string(),
+            color: Some(" Blue ".to_string()),
+            label: None,
+        }]);
+        assert_eq!(
+            manager.get("file:///C:/a").and_then(|d| d.color),
+            Some(TagColor::Blue)
+        );
+        assert_eq!(manager.to_config()[0].color.as_deref(), Some("blue"));
     }
 
     #[test]

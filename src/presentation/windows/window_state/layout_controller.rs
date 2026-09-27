@@ -1196,6 +1196,43 @@ mod tests {
     /// 設定ファイルを置き換えるだけの読み込みは、アプリを閉じた時点で元へ戻る。
     /// [`LayoutController::reload_from_config`] を消すとこのテストが落ちる——「ファイルは
     /// 差し替わったか」だけを見るテストでは、その巻き戻しを拾えない。
+    /// 即時保存（#1437）はディスク上の他の設定を巻き込まず、装飾だけを書き換える。
+    /// 装飾が全部外れたら `tab_decorations` ごと書かない。
+    #[test]
+    fn persist_tab_decorations_writes_only_decorations() {
+        use crate::domain::config::{AppConfig, ConfigStore};
+        use crate::domain::tag::TagColor;
+        use crate::presentation::windows::window_state::pane_test_support::create_test_state;
+        use crate::tests::temp_files::TempConfig;
+
+        let config_file = TempConfig::new();
+        let repo = config_file.shared();
+        let mut on_disk = AppConfig::default();
+        on_disk.window.width = 1234;
+        repo.save(&on_disk).unwrap();
+        let mut state = create_test_state();
+        state.services.config_repository = Some(repo.clone());
+
+        state
+            .services
+            .tab_decoration_manager
+            .set_color("file:///C:/work", Some(TagColor::Green));
+        LayoutController::persist_tab_decorations(&state);
+        let saved = repo.load();
+        assert_eq!(saved.window.width, 1234, "他の設定を巻き込んだ");
+        let decorations = saved.tab_decorations.expect("装飾が保存されていない");
+        assert_eq!(decorations.len(), 1);
+        assert_eq!(decorations[0].path, "file:///C:/work");
+        assert_eq!(decorations[0].color.as_deref(), Some("green"));
+
+        state
+            .services
+            .tab_decoration_manager
+            .set_color("file:///C:/work", None);
+        LayoutController::persist_tab_decorations(&state);
+        assert!(repo.load().tab_decorations.is_none());
+    }
+
     #[test]
     fn import_then_save_config_keeps_imported_values() {
         use crate::application::pinned_folder_manager::PinnedFolderManager;

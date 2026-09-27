@@ -219,7 +219,7 @@ Apps Script（`json`）と Vids（`mp4`）は Drive が 1 形式しか返さな�
 | フィールド | 型 | 説明 |
 | --- | --- | --- |
 | `path` | `String` | 場所の正規 URL（`folder_views` のキーと同じ。照合は完全一致） |
-| `color` | `Option<String>` | 色。`red` / `orange` / `yellow` / `green` / `blue` / `purple` / `gray`（タグと同じパレット）。未知の値は無色として読む |
+| `color` | `Option<String>` | 色。`red` / `orange` / `yellow` / `green` / `blue` / `purple` / `gray`（タグと同じパレット。大文字小文字は区別しない）。未知の値は無色として表示し、保存では原文のまま書き戻す（そのパスの色を選び直すまで消さない） |
 | `label` | `Option<String>` | タブに出す名前。前後の空白は落とし、空なら無し |
 
 `path` を欠く（または空白だけの）エントリと、`color` も `label` も無いエントリは

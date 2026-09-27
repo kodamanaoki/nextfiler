@@ -71,7 +71,7 @@ OS 標準の `SysTabControl32` は使用せず、GDI で全描画します。
 
 アイコンの所有権は `TabControl` が保持します。タブ削除時・アイコン差し替え時・`Drop` 時に `DestroyIcon` が呼ばれます。
 
-`caption` にはカスタム名（#1437）があればそれが入ります。帯へ名前を書く経路（`Pane::sync_tabs` / `refresh_tab_label` / `relabel_tab_for_locale` / `add_tab_at` / `apply_decoration`）とタブ一覧（#1392）はすべて `Pane::tab_caption` を通ります。色と名前は**パス単位**（`VirtualPath::to_canonical_url()` の完全一致、`folder_views` と同じ流儀）で `TabDecorationManager` が持ち、同じ場所を開いたタブすべてに付きます。移動すればそのタブは移動先の装飾に替わります。書き込み口は `tab_ops::set_tab_color` と `tab_ops::rename_tab` の 2 つで、どちらも即座に `config.toml` の `tab_decorations` へ保存し、キーが一致するタブだけを `Pane::apply_decoration` で作り直します（無関係なタブの表示名を FS へ問い合わせ直さない）。
+`caption` にはカスタム名（#1437）があればそれが入ります。帯へ名前を書く経路（`Pane::sync_tabs` / `refresh_tab_label` / `relabel_tab_for_locale` / `add_tab_at` / `apply_decoration`）とタブ一覧（#1392）はすべて `Pane::tab_caption` を通ります。色と名前は**パス単位**（`VirtualPath::to_canonical_url()` の完全一致、`folder_views` と同じ流儀）で `TabDecorationManager` が持ち、同じ場所を開いたタブすべてに付きます。移動すればそのタブは移動先の装飾に替わります。書き込み口は `tab_ops::set_tab_color` と `tab_ops::rename_tab` の 2 つで、どちらも即座に `config.toml` の `tab_decorations` へ保存し、キーが一致するタブだけを `Pane::apply_decoration` で作り直します（無関係なタブの表示名を FS へ問い合わせ直さない）。装飾は全ウィンドウで共有しているので、他のウィンドウへは `AppMessage::TabDecorationsChanged { keys, text_changed }` を投函して同じ作り直しをさせます（`tab_ops::propagate_decorations`）。設定のインポートで装飾が変わったときも、変わった場所を同じ経路で全ウィンドウへ届けます。
 
 `loading`・`locked`・`color` は index ではなく**項目**に持たせます。タブの増減・並べ替え（#901）で `items` ごと動くため、追随の規則を別途書かずに済みます。
 
@@ -577,6 +577,6 @@ DPI の更新は `set_dpi(dpi)` を呼び出すと `layout::recompute` + 再描�
 - **並びは `accessible::item_actions` 1 か所から作ります。** 数え上げ（`snapshot`）・既定アクション・件数（`BarSignature::item_count`）を別々に書くと、「最後のタブを選んだつもりが + が押される」形のずれが出ます
 - 窓からはみ出したタブは `STATE_SYSTEM_OFFSCREEN` として報告します。**タブの可視はクライアント矩形ではなく「クライアント矩形 ∩ 窓」で判定します**（`visible_band`）— 左へ送ってシェブロンの裏側へ回ったタブはクライアント矩形には掛かっていますが、描画は窓でクリップされるので見えていません。タブ幅圧縮（5.1）が効いている間ははみ出しが起きないため、実際に報告されるのは横スクロール（5.3）へ切り替わったときだけで、**送るたびに出入りします**。+ ボタンとシェブロンは窓の外に居るので、そちらの可視はクライアント矩形で見ます
 - 端に着いたシェブロンは `STATE_SYSTEM_UNAVAILABLE`。押しても動かないことを、見た目（淡色）と同じだけ支援技術にも伝えます
-- 色分け（#1437）されたタブの名前は `"{キャプション}, {色名}"`（`accessible::tab_display_name`）。数え上げと変化検知の digest が同じ関数を通るので、色だけを変えても名前の変化が通知されます
+- 色分け（#1437）されたタブの名前は `"{キャプション}, {色名}"`（`accessible::tab_display_name`）。変化検知の digest はキャプションと色を畳む（`tab_digest_key`）ので、色だけを変えても `EVENT_OBJECT_REORDER` が出て支援技術が名前を読み直します
 - タブは項目単位のキーボードフォーカスを持たないため、**選択中のタブ＝フォーカス位置**として扱います（Explorer のタブと同じ）
 - 変化の通知は毎メッセージ後に現在値を導出し、前回値と比べて `NotifyWinEvent` を送ります。`BarSignature::states` は**報告する値そのもの**（各タブの可視とシェブロンの可否, `item_states`）を畳んだものなので、ただのリサイズや幅圧縮では流れず、見え方が実際に変わったときだけ通知が出ます

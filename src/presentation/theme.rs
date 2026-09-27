@@ -44,7 +44,7 @@ pub struct TabColors {
     /// タブの色分け（#1437）の帯に使う実効色。並びは
     /// [`TagColor::ALL`](crate::domain::tag::TagColor::ALL) と同順。ハイコントラストでは
     /// 全て `None`（バッジ・タグ色帯と同じ判断、`tag_badges` モジュールドキュメント参照）。
-    pub tab_accent: [Option<COLORREF>; 7],
+    pub tab_accent: [Option<COLORREF>; crate::domain::tag::TagColor::ALL.len()],
 }
 
 impl Default for TabColors {
@@ -65,7 +65,8 @@ impl TabColors {
     /// カラートークンからタブ配色を導出する。
     pub fn from_tokens(tokens: &ColorTokens) -> Self {
         let tab_accent = {
-            let mut accents = [None; 7];
+            // 長さは `TagColor::ALL` から取る。直書きすると色を足したとき添字が溢れて起動時に落ちる。
+            let mut accents = [None; crate::domain::tag::TagColor::ALL.len()];
             for (i, color) in crate::domain::tag::TagColor::ALL.iter().enumerate() {
                 accents[i] =
                     crate::presentation::itemviews::tag_badges::palette_colorref(*color, tokens);

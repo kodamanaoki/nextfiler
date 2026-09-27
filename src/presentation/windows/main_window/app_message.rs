@@ -407,6 +407,15 @@ pub enum AppMessage {
     /// 登録フォルダー・ピン留め・タグを読み直してから、`SettingsChanged` と同じ反映処理を
     /// 通す（読み直さないと、次の保存で読み込んだ内容が元へ戻る）。
     SettingsImported,
+    /// タブの色分け・カスタム名（#1437）が別の窓で変わった。
+    ///
+    /// 装飾（`TabDecorationManager`）は `SharedServices` の 1 つを全窓で共有するので、変えた窓
+    /// 以外にも同じ場所を開いたタブがありうる。受けた窓は `keys`（正規 URL）に一致するタブ
+    /// だけを作り直す（`tab_ops::apply_decorations_here`）。`text_changed` が偽なら色だけ。
+    TabDecorationsChanged {
+        keys: Vec<String>,
+        text_changed: bool,
+    },
     AuthDialogClosed,
 
     /// migemo 辞書の読み込みが終わった（#864）。読み込みスレッドが `post_app_message` で載せる。
