@@ -154,15 +154,9 @@ impl SearchController {
         if marked_only {
             tags.push(crate::fl!("status-search-tag-marked"));
         }
-        let separator =
-            if crate::infrastructure::i18n::current_language_code().as_deref() == Some("ja") {
-                "・"
-            } else {
-                ", "
-            };
         sb.set_text(&crate::fl!(
             "status-search-tagged",
-            tags = tags.join(separator),
+            tags = tags.join(&crate::fl!("status-search-tag-separator")),
             query = query
         ));
     }

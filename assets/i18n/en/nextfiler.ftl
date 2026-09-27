@@ -1319,6 +1319,8 @@ status-search = Search: {$query}
 status-search-tagged = Search [{$tags}]: {$query}
 status-search-tag-substring = substring
 status-search-tag-marked = marked only
+# Joins the tags above. The quoted literal keeps the trailing space (Fluent trims bare values).
+status-search-tag-separator = {", "}
 
 # File size display for directories
 file-size-dir = <DIR>

@@ -1310,6 +1310,7 @@ status-search = 検索: {$query}
 status-search-tagged = 検索 [{$tags}]: {$query}
 status-search-tag-substring = 部分一致
 status-search-tag-marked = マークのみ
+status-search-tag-separator = ・
 
 # ディレクトリのファイルサイズ表示
 file-size-dir = <DIR>
