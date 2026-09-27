@@ -97,6 +97,11 @@ impl PanelHost {
     /// アクティブ URL の変更を全 Panel へ通知する（差分判定あり）。併せてステータスバーを更新する。
     /// 同一 URL のときは各 Panel の `set_url` が追従をスキップする。
     pub fn url_changed(state: &mut WindowState, window: HWND) {
+        // マウスでのタブ / ペイン切り替えはすべてここを通る（#2296）。検索を始めたビューから
+        // 離れていたら検索を終え、元のビューに一致ハイライトを残さない。
+        crate::presentation::windows::window_state::SearchController::end_search_if_active_view_changed(
+            state, window,
+        );
         let Some(url) = Self::active_url(state) else {
             return;
         };
