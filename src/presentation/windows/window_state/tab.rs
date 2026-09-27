@@ -16,7 +16,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub struct Tab {
     pub navigator: Navigator,
     pub list_view: Option<Box<dyn ListViewOperation>>,
-    pub temp_focused_index: Option<i32>,
     /// 次の列挙のあとカーソルを置く端（#1408 の「隣のフォルダーへ続ける」）。
     ///
     /// 越境は「親を列挙して隣を選び、そこへナビゲートする」非同期の 2 段で、**着地点は
@@ -402,7 +401,6 @@ impl Tab {
         Self {
             navigator,
             list_view: None,
-            temp_focused_index: None,
             pending_advance_landing: None,
             in_flight_listing: None,
             streaming_listing: None,

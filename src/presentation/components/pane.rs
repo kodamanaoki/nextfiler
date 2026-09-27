@@ -355,10 +355,6 @@ impl Pane {
             .and_then(|lv| lv.get_focused_item_index())
     }
 
-    pub fn set_temp_focused_index(&mut self, index: Option<i32>) {
-        self.active_tab_mut().temp_focused_index = index;
-    }
-
     pub fn sync_tabs(&mut self) {
         if self.tab_control.is_none() {
             return;
