@@ -310,12 +310,14 @@ pub trait ListViewOperation {
     /// 値が変わったときだけ再描画すること。既定は no-op。
     fn set_inactive_dim(&self, _alpha: u8) {}
     /// インクリメンタルサーチの一致範囲ハイライトに使う照合器を設定する（#1469）。`None` は
-    /// ハイライトしない。既定は no-op（未対応ビュー）。
+    /// ハイライトしない。`marked_only` はマークサーチ中（#2293 M2）かどうかで、真のときは
+    /// 未チェック行の一致箇所を塗らない。既定は no-op（未対応ビュー）。
     fn set_search_highlight(
         &self,
         _matcher: Option<
             std::sync::Arc<crate::application::incremental_matcher::IncrementalMatcher>,
         >,
+        _marked_only: bool,
     ) {
     }
     /// 内部 D&D（#587）。クライアント座標 `(x, y)` の行がドロップ可能なフォルダー行なら表示

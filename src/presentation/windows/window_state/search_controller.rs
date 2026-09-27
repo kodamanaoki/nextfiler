@@ -94,13 +94,15 @@ impl SearchController {
     ///
     /// 呼び出しは perform_search_and_jump（前方/後方）・end_search・
     /// on_migemo_dictionary_loaded の fallback 分岐の 4 か所と、設定の再適用で一致方式を
-    /// 変えたとき（照合器が組み直る）に限る。クエリ変更後の走査は必ず前方/後方の走査 2 本の
+    /// 変えたとき（照合器が組み直る）、マークサーチのトグル（reconcile_search_cursor_after_toggle
+    /// 経由、#2293 M2）に限る。クエリ変更後の走査は必ず前方/後方の走査 2 本の
     /// どちらかを通り、検索の終了はすべて end_search を通る。マウスでのタブ / ペイン切り替えも
     /// end_search_if_active_view_changed から end_search を通る（#2296）。
     pub fn sync_highlight(state: &mut WindowState) {
         let active_pane = state.ui.pane_manager.active_pane_index();
         let is_searching = state.ui.search_state.is_searching;
         let matcher = state.ui.search_state.matcher().clone();
+        let marked_only = state.ui.search_state.marked_only();
         for (pane_index, pane) in state.ui.pane_manager.panes.iter().enumerate() {
             let active_tab = pane.active_tab_index();
             for (tab_index, tab) in pane.tabs.iter().enumerate() {
@@ -108,7 +110,7 @@ impl SearchController {
                     continue;
                 };
                 let active = is_searching && pane_index == active_pane && tab_index == active_tab;
-                lv.set_search_highlight(active.then(|| matcher.clone()));
+                lv.set_search_highlight(active.then(|| matcher.clone()), active && marked_only);
             }
         }
     }

@@ -1199,6 +1199,72 @@ mod search_highlight_wiring_tests {
         );
         assert!(current(&handle).is_none(), "検索元にハイライトが残っている");
     }
+
+    /// マークサーチのトグル（`Shift+Space`、#2293 M2）でアクティブビューへ `marked_only=true`
+    /// が配られ、`end_search` で `false`（かつ照合器も `None`）へ戻ること。
+    #[test]
+    fn marked_only_toggle_is_wired_to_highlight() {
+        let mut state = create_test_state();
+        let mock = MockListView::new();
+        mock.set_viewport(0, 10);
+        let matcher_handle = mock.search_highlight.clone();
+        let marked_only_handle = mock.search_highlight_marked_only.clone();
+        state.ui.pane_manager.panes[0].tabs[0].list_view = Some(Box::new(mock));
+        enable_role_resolve_jobs(&mut state);
+        crate::presentation::windows::window_state::DirectoryListingController::apply_items_to_pane(
+            &mut state,
+            0,
+            vec![item("alpha.txt"), item("bravo.txt")],
+            None,
+            true,
+        )
+        .expect("apply_items_to_pane should succeed");
+
+        let window = HWND::default();
+        SearchController::start_search(&mut state, window, 'a');
+        KeyboardHandler::perform_search_and_jump(&mut state, false);
+        assert!(
+            !*marked_only_handle.lock().unwrap(),
+            "前提: トグル前は marked_only=false"
+        );
+
+        // 該当行を 1 つマークしてからトグル（マークが無いと切り替わらない、M1）。
+        state.ui.pane_manager.panes[0]
+            .active_tab()
+            .list_view
+            .as_ref()
+            .expect("一覧がある")
+            .toggle_selection(0);
+        KeyboardHandler::handle_search(
+            &mut state,
+            window,
+            Chord {
+                key: VK_SPACE.0,
+                ctrl: false,
+                shift: true,
+                alt: false,
+            },
+            true,
+        );
+        assert!(
+            state.ui.search_state.marked_only(),
+            "前提: トグルでマークサーチ ON になっている"
+        );
+        assert!(
+            *marked_only_handle.lock().unwrap(),
+            "トグル後、アクティブビューへ marked_only=true が配られていない"
+        );
+
+        SearchController::end_search(&mut state, window);
+        assert!(
+            !*marked_only_handle.lock().unwrap(),
+            "end_search 後、marked_only が false へ戻っていない"
+        );
+        assert!(
+            matcher_handle.lock().unwrap().is_none(),
+            "end_search 後は照合器も None へ戻る"
+        );
+    }
 }
 
 #[cfg(test)]

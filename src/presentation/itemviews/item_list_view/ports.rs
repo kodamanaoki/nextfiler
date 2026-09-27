@@ -211,8 +211,9 @@ impl crate::presentation::components::specs::ListViewOperation for ItemListView 
         matcher: Option<
             std::sync::Arc<crate::application::incremental_matcher::IncrementalMatcher>,
         >,
+        marked_only: bool,
     ) {
-        self.set_search_highlight(matcher);
+        self.set_search_highlight(matcher, marked_only);
     }
     fn folder_index_at(&self, x: i32, y: i32) -> Option<usize> {
         self.folder_index_at(x, y)

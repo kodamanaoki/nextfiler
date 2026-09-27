@@ -111,6 +111,8 @@ pub struct MockListView {
     /// 差し込む前にこのハンドルを複製して観測する。
     pub search_highlight:
         Arc<Mutex<Option<Arc<crate::application::incremental_matcher::IncrementalMatcher>>>>,
+    /// `set_search_highlight` で配られた `marked_only`（#2293 M2）。既定 `false`。
+    pub search_highlight_marked_only: Arc<Mutex<bool>>,
 }
 
 impl MockListView {
@@ -142,6 +144,7 @@ impl MockListView {
             inactive_dim: Arc::new(Mutex::new(0)),
             filtered: Arc::new(Mutex::new(false)),
             search_highlight: Arc::new(Mutex::new(None)),
+            search_highlight_marked_only: Arc::new(Mutex::new(false)),
         }
     }
 
@@ -809,8 +812,10 @@ impl ListViewOperation for MockListView {
     fn set_search_highlight(
         &self,
         matcher: Option<Arc<crate::application::incremental_matcher::IncrementalMatcher>>,
+        marked_only: bool,
     ) {
         *self.search_highlight.lock().unwrap() = matcher;
+        *self.search_highlight_marked_only.lock().unwrap() = marked_only;
     }
 }
 
