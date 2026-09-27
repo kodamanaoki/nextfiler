@@ -172,23 +172,36 @@ pub fn is_cloud_root(vpath: &VirtualPath) -> bool {
     )
 }
 
-/// 現在フォルダーがサブツリー一括適用（#485・`ApplyViewPropsJob`）の対象にできる
-/// 「実ディレクトリツリー」か。走査は開始時の `FileSystem` を子孫にも使い続けるため、
-/// ルート（や site）以外を `PathNotFound` にする疑似 FS を起点にすると走査が直下で破綻し、
-/// 子孫を全置換だけしてサブツリーには適用しない不整合が起きる。以下は対象外とする:
-/// - 検索結果（`search://`）とタグ集約（`tag://{id}`, #1318）: 実体を持たない合成ビュー。
-///   タグ集約は `TagAggregateFileSystem` が自ロケーション以外を項目ごとの FS へ委譲するため、
-///   走査は「開始時の FS を使い続ける」前提から外れる。
-/// - セクション見出し（`pinned://` / `drives://` / `cloud://` / `wsl://`）: `SectionRootFileSystem`
-///   はルート以外を `PathNotFound` にする。判定はスキームレジストリ（`is_section_root`）へ委ねる
-///   ので、セクションが増えてもここは変更不要（#658）。
+/// **実体のフォルダーでない一覧**か——別の場所にある実体を並べて見せているだけで、そこに
+/// 物を置けず、配下も同じ `FileSystem` では列挙できない場所（#2289）。
+///
+/// 「その一覧を 1 つのフォルダーの木として扱う」操作は、ここが真の場所を**どちら側にも**
+/// 据えられない。利用者は 3 つあり、除外集合を食い違わせないためにこの 1 つを見る:
+/// - サブツリー一括適用（#485・[`supports_apply_view_props`]）: 走査は開始時の `FileSystem`
+///   を子孫にも使い続けるため、ルート以外を `PathNotFound` にする疑似 FS を起点にすると直下で
+///   破綻し、子孫を全置換だけしてサブツリーには適用しない不整合が起きる。
+/// - フォルダーの同期（#940 / #2256）: 同期元にすると配下が列挙できずコピーが必ず失敗するのに、
+///   ミラーの削除（実行は削除が先）だけは同期先で成立する（`pinned://` で実測）。
+/// - フォルダー比較マーク（#861 / #2283）: 相手を名前で引くが、並んでいる名前は別々の場所の
+///   ものなので突き合わせに意味が無い（同名は索引で 1 件に畳まれる）。
+///
+/// 対象:
+/// - 合成ビュー（`search://` / `tag://{id}`、[`VirtualPath::is_synthetic_view`]）。
+/// - セクション見出し（`home://` / `pinned://` / `tag://` / `drives://` / `cloud://` / `wsl://`）:
+///   `SectionRootFileSystem` はルート以外を `PathNotFound` にする。判定はスキームレジストリ
+///   （`is_section_root`）へ委ねるので、セクションが増えてもここは変更不要（#658）。
 /// - 合成ルート（`onedrive-root://` / `sharepoint-root://` / `sharepoint-site://{url}` /
 ///   各クラウドサービスルート・OneDrive ログインプレースホルダー）: 子で実 FS へ切り替わるため、
 ///   開始時の疑似 FS ではルート/site 以外（実ドライブ/ライブラリ URL）を列挙できない。
-/// - ごみ箱（Shell の RecycleBin）: 再帰適用の意味を持たない。
-pub fn supports_apply_view_props(vpath: &VirtualPath) -> bool {
+/// - ごみ箱（Shell の RecycleBin）: 元の場所がばらばらの削除済み項目を並べた一覧。
+///
+/// セクションや合成ルートの**配下の実体**（`C:\`・`\\wsl.localhost\Ubuntu`・実クラウド
+/// フォルダー）は含まない。貼り付け・作成の宛先ガードはこちらでなく
+/// [`VirtualPath::is_synthetic_view`] を見る（セクション見出しは `as_writable()` が `None`
+/// なので通常の書き込みガードが受け持つ）。
+pub fn is_non_folder_listing(vpath: &VirtualPath) -> bool {
     if vpath.is_synthetic_view() {
-        return false;
+        return true;
     }
     // セクション見出しと、合成ルート（子で実 FS へ切り替わる疑似 FS）。いずれも
     // `VirtualPath::Physical` の疑似パス文字列で表現される。
@@ -199,13 +212,16 @@ pub fn supports_apply_view_props(vpath: &VirtualPath) -> bool {
             || s == crate::infrastructure::sharepoint_root_filesystem::SHAREPOINT_ROOT_PATH
             || is_synthetic_container_path(&s)
         {
-            return false;
+            return true;
         }
     }
-    if vpath.is_recycle_bin() {
-        return false;
-    }
-    true
+    vpath.is_recycle_bin()
+}
+
+/// 現在フォルダーがサブツリー一括適用（#485・`ApplyViewPropsJob`）の対象にできる
+/// 「実ディレクトリツリー」か。対象外の集合と理由は [`is_non_folder_listing`] が持つ。
+pub fn supports_apply_view_props(vpath: &VirtualPath) -> bool {
+    !is_non_folder_listing(vpath)
 }
 
 /// ハイライト選択（`is_selected`）の要約（#680）。`..` を除く選択件数、ファイルのみのサイズ
@@ -1035,6 +1051,31 @@ mod tests {
         let text = format_disk_free_total(1024 * 1024 * 1024, 4 * 1024 * 1024 * 1024);
         assert!(text.contains("1.0 GB"), "空きが落ちている: {text}");
         assert!(text.contains("4.0 GB"), "総容量が落ちている: {text}");
+    }
+
+    /// 同期・比較マーク・一括適用が共有する「実体のフォルダーでない一覧」（#2289）。上の
+    /// `supports_apply_view_props` の各テストはこの述語の否定を見ているので、ここはそちらに
+    /// 無い形——タグ集約と、配下の実体（ドライブルート・UNC）——と、同期・比較で新たに効く
+    /// 代表（ピン留め・ごみ箱）を、2 つの述語が将来分かれても残るようこちらでも確かめる。
+    #[test]
+    fn test_is_non_folder_listing_covers_tag_views_but_not_real_children() {
+        assert!(is_non_folder_listing(&VirtualPath::TagQuery {
+            id: "red".to_string()
+        }));
+        assert!(is_non_folder_listing(&VirtualPath::from_string(
+            crate::infrastructure::pinned_root_filesystem::PINNED_ROOT_PATH
+        )));
+        // ごみ箱は同期・比較でも断る側（元の場所がばらばらの項目を並べた一覧）。
+        assert!(is_non_folder_listing(&VirtualPath::Shell(
+            crate::domain::virtual_path::RECYCLE_BIN_PARSING_NAME.to_string()
+        )));
+        // セクション「ドライブ」の子（`C:\`）や実フォルダーは一覧でなく実体。
+        assert!(!is_non_folder_listing(&VirtualPath::from_physical(
+            PathBuf::from(r"C:\")
+        )));
+        assert!(!is_non_folder_listing(&VirtualPath::from_physical(
+            PathBuf::from(r"\\server\share\dir")
+        )));
     }
 
     #[test]
