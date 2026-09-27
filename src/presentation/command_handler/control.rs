@@ -80,6 +80,26 @@ impl ControlEventHandler {
                 }
             }
 
+            // パス編集（#1377）: 入力の変化でサブフォルダー補完の候補を出す。候補を並べている間の
+            // リスト選択は「候補を選んだ」であって履歴への移動ではないので、下の履歴ナビゲート
+            // （`CBN_SELCHANGE`）へ落とさない。クリックでの確定（`CBN_SELENDOK`）は `Tab` と同じ。
+            if state.ui.ui_components.omnibar_mode == OmnibarMode::Edit {
+                match code {
+                    CBN_EDITCHANGE => {
+                        OmnibarController::on_edit_query_changed(state);
+                        return Some(LRESULT(0));
+                    }
+                    CBN_SELCHANGE if OmnibarController::path_candidates_shown(state) => {
+                        return Some(LRESULT(0));
+                    }
+                    CBN_SELENDOK if OmnibarController::path_candidates_shown(state) => {
+                        OmnibarController::accept_path_completion(state);
+                        return Some(LRESULT(0));
+                    }
+                    _ => {}
+                }
+            }
+
             // 入力変更で表示中リストを絞り込む（COMBOBOX の EDIT 部変更は CBN_EDITCHANGE）。
             // 検索モード（#649）の入力は Enter 確定まで何もしない。
             if filter_mode && code == CBN_EDITCHANGE {

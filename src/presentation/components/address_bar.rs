@@ -25,6 +25,9 @@ pub struct AddressBar {
     /// アプリ生存 = このコントロール生存のため、明示解放せずプロセス終了時に OS へ委ねる
     /// （サブクラスの `WM_NCDESTROY` と Drop の二重解放を避ける）。
     theme: *mut ComboTheme,
+    /// [`set_path`](AddressBarOperation::set_path) で最後に書き込んだ文字列（#1377）。
+    /// `edit_changed_by_user` がこれと今の文字列を比べ、プログラムの書き換えを打鍵と分ける。
+    last_set_text: std::cell::RefCell<String>,
 }
 
 /// COMBOBOX のサブクラスプロシージャ（#833）。システム COMBOBOX は内部 EDIT／ドロップダウン
@@ -98,7 +101,11 @@ impl AddressBar {
 
             Self::apply_accessible_name_to(handle);
 
-            Ok(Self { handle, theme })
+            Ok(Self {
+                handle,
+                theme,
+                last_set_text: std::cell::RefCell::new(String::new()),
+            })
         }
     }
 
@@ -221,6 +228,9 @@ impl crate::presentation::components::specs::AddressBarOperation for AddressBar 
     }
 
     fn set_path(&self, path: &str) {
+        // 書き込む**前**に控える。`SetWindowTextW` が `CBN_EDITCHANGE` を同期に出しても、
+        // 受け側の `edit_changed_by_user` がもう一致を見るように。
+        *self.last_set_text.borrow_mut() = path.to_string();
         unsafe {
             let path_wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
             let _ = SetWindowTextW(self.handle, PCWSTR(path_wide.as_ptr()));
@@ -449,6 +459,46 @@ impl crate::presentation::components::specs::AddressBarOperation for AddressBar 
                 None,
             );
         }
+    }
+
+    fn show_dropdown_keeping_text(&self) {
+        use windows::Win32::UI::Controls::{EM_GETSEL, EM_SETSEL};
+        let before = self.get_path();
+        let edit = self.edit_child();
+        let (mut start, mut end) = (0u32, 0u32);
+        if let Some(edit) = edit {
+            unsafe {
+                SendMessageW(
+                    edit,
+                    EM_GETSEL,
+                    Some(WPARAM(&mut start as *mut u32 as usize)),
+                    Some(LPARAM(&mut end as *mut u32 as isize)),
+                );
+            }
+        }
+        self.show_dropdown();
+        if self.get_path() != before {
+            self.set_path(&before);
+            if let Some(edit) = edit {
+                unsafe {
+                    SendMessageW(
+                        edit,
+                        EM_SETSEL,
+                        Some(WPARAM(start as usize)),
+                        Some(LPARAM(end as isize)),
+                    );
+                }
+            }
+        }
+    }
+
+    fn is_dropdown_open(&self) -> bool {
+        use windows::Win32::UI::WindowsAndMessaging::CB_GETDROPPEDSTATE;
+        unsafe { SendMessageW(self.handle, CB_GETDROPPEDSTATE, None, None).0 != 0 }
+    }
+
+    fn edit_changed_by_user(&self) -> bool {
+        self.get_path() != *self.last_set_text.borrow()
     }
 
     fn get_cur_sel(&self) -> Option<usize> {
