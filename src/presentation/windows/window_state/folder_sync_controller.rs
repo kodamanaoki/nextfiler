@@ -41,25 +41,40 @@ pub struct PendingSync {
     pub timestamp_tolerance: crate::domain::timestamp_tolerance::TimestampTolerance,
 }
 
-/// どちら側にも据えられない一覧なら、断る理由の ftl キーを返す（#2256 / #2289 / #2297）。
+/// 同期元・同期先に据えられない理由（#2256 / #2289 / #2297）。理由ごとにトーストの文言が違う。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SyncRefusal {
+    /// 実体のフォルダーでない一覧（[`is_non_folder_listing`]：合成ビュー・セクション見出し・
+    /// 合成ルート・ごみ箱）。
+    NonFolderListing,
+    /// Shell 名前空間（PC・コントロールパネル・`shell:` の場所）。`ShellFileSystem` は
+    /// `open_read` も `as_writable` も持たず、コピーは必ず失敗するのにミラーの削除だけは
+    /// 同期先で成立する。`shell:SendTo` のように実フォルダーへ解決するものでも同じ——Shell
+    /// 経由の一覧からは読み書きできない。実フォルダーへ解決する `shell:` を同期可能にするのは
+    /// 遷移時の正規化（#2299）の範囲でここではやらない。
+    ShellLocation,
+}
+
+impl SyncRefusal {
+    fn message(self) -> String {
+        match self {
+            Self::NonFolderListing => crate::fl!("toast-sync-synthetic-view"),
+            Self::ShellLocation => crate::fl!("toast-sync-shell-location"),
+        }
+    }
+}
+
+/// どちら側にも据えられない一覧なら、その理由を返す。
 ///
-/// 判定順:
-///
-/// 1. [`is_non_folder_listing`]（合成ビュー・セクション見出し・合成ルート・ごみ箱）。
-///    ごみ箱は Shell 名前空間だが、こちらの文言（`toast-sync-synthetic-view`）を維持する。
-/// 2. [`VirtualPath::is_shell`]。`ShellFileSystem` は `open_read` も `as_writable` も持たず、
-///    コピーは必ず失敗するのにミラーの削除だけは同期先で成立する。`shell:SendTo` のように
-///    実フォルダーへ解決するものでも同じ——Shell 経由の一覧からは読み書きできない。実フォルダー
-///    へ解決する `shell:` を同期可能にするのは遷移時の正規化（#2299）の範囲でここではやらない。
-///
-/// `is_non_folder_listing` は比較マーク・一括適用と共有の述語なので、Shell の判定はそちらへ
-/// 足さずここだけの別条件にする。
-fn sync_refusal(source: &VirtualPath, target: &VirtualPath) -> Option<&'static str> {
+/// [`is_non_folder_listing`] を先に見る——ごみ箱は Shell 名前空間だが、一覧の側の文言を
+/// 保つ。`is_non_folder_listing` は比較マーク・一括適用と共有の述語なので、Shell の判定は
+/// そちらへ足さずここだけの別条件にする。
+fn sync_refusal(source: &VirtualPath, target: &VirtualPath) -> Option<SyncRefusal> {
     if is_non_folder_listing(source) || is_non_folder_listing(target) {
-        return Some("toast-sync-synthetic-view");
+        return Some(SyncRefusal::NonFolderListing);
     }
     if source.is_shell() || target.is_shell() {
-        return Some("toast-sync-shell-location");
+        return Some(SyncRefusal::ShellLocation);
     }
     None
 }
@@ -94,13 +109,9 @@ impl FolderSyncController {
         // 木構造として意味を持たない。同期元がセクション見出しだと、配下を同じ FS で列挙
         // できないのでコピーは必ず失敗するのに、ミラーの削除だけは同期先で成立する
         // （`pinned://` で実測）。メニューは常に有効なので、片側で検索しているだけでここへ来る。
-        if let Some(key) = sync_refusal(source.get_current_path(), target.get_current_path()) {
+        if let Some(refusal) = sync_refusal(source.get_current_path(), target.get_current_path()) {
             if let Some(toast) = &mut state.ui.toast_manager {
-                let message = match key {
-                    "toast-sync-shell-location" => crate::fl!("toast-sync-shell-location"),
-                    _ => crate::fl!("toast-sync-synthetic-view"),
-                };
-                toast.show(ToastOptions::warning(message));
+                toast.show(ToastOptions::warning(refusal.message()));
             }
             return;
         }
@@ -466,7 +477,7 @@ mod tests {
         }
     }
 
-    /// `sync_refusal` は Shell とごみ箱を別々の文言キーで返す（#2297）。判定順の入れ替えや
+    /// `sync_refusal` は Shell とごみ箱を別々の理由（＝別の文言）で返す（#2297）。判定順の入れ替えや
     /// キーの取り違えを検出する。
     #[test]
     fn sync_refusal_names_the_shell_toast_but_keeps_the_recycle_bin_on_the_listing_toast() {
@@ -482,21 +493,21 @@ mod tests {
         for shell_path in [&this_pc, &send_to] {
             assert_eq!(
                 sync_refusal(shell_path, &b),
-                Some("toast-sync-shell-location")
+                Some(SyncRefusal::ShellLocation)
             );
             assert_eq!(
                 sync_refusal(&a, shell_path),
-                Some("toast-sync-shell-location")
+                Some(SyncRefusal::ShellLocation)
             );
         }
 
         assert_eq!(
             sync_refusal(&recycle_bin, &b),
-            Some("toast-sync-synthetic-view")
+            Some(SyncRefusal::NonFolderListing)
         );
         assert_eq!(
             sync_refusal(&a, &recycle_bin),
-            Some("toast-sync-synthetic-view")
+            Some(SyncRefusal::NonFolderListing)
         );
 
         assert_eq!(sync_refusal(&a, &b), None);
