@@ -137,6 +137,7 @@ TOML へ直接シリアライズ／デシリアライズされる。
 | `input_history` | `Vec<String>` | アドレスバーへの入力履歴 |
 | `exclude_patterns` | `Vec<String>` | 除外してコピー / 移動（`copy-excluding` / `move-excluding`, #1406）の入力履歴。先頭が最新、最大 20 件 |
 | `drive_last_dirs` | `BTreeMap<String, String>` | ドライブごとの最終訪問ディレクトリ（#1350）。キーは大文字 1 文字のドライブ文字（例: `"C"`）、値は表示形パス（例: `"C:\\Windows"`）。`HistoryManager` が実行中保持し、終了時に config へ保存する。詳細は [1.17](#117-移動の既定動作navigation) |
+| `cursor_positions` | `BTreeMap<String, SavedCursorPosition>` | フォルダーごとの最後のカーソル位置（#1405）。キーは `VirtualPath::to_canonical_url()`、値は `name`（行の名前）・`index`（行位置）・`scroll_offset`（px）。実行中は `HistoryManager` が LRU（最大 256 件）で保持し、**書き出すのは保存時に開いているタブの場所のぶんだけ**（書庫内のタブは保存パスが親フォルダーへ変わるので除く）。空なら出力しない。詳細は [1.17](#117-移動の既定動作navigation) |
 
 #### クラウドストレージ設定
 
@@ -1292,8 +1293,8 @@ timeout_ms = 800
 
 ### 1.17 移動の既定動作（navigation）
 
-マウス・カーソルによる移動の既定動作（#1506 / #1350）。セクションごと無い設定ファイルは既定
-（余白のダブルクリックでは何も起きない・ドライブごとの最終訪問ディレクトリの記憶は使う）として
+マウス・カーソルによる移動の既定動作（#1506 / #1350 / #1405）。セクションごと無い設定ファイルは既定
+（余白のダブルクリックでは何も起きない・ドライブごとの最終訪問ディレクトリとカーソル位置の記憶は使う）として
 扱います。
 
 | フィールド | 型 | 意味 |
@@ -1301,11 +1302,13 @@ timeout_ms = 800
 | `blank_double_click_go_up` | `Option<bool>` | 一覧の余白（行のない領域）のダブルクリックで親フォルダーへ移動するか。未設定は**無効**（オプトイン） |
 | `double_click` | `Option<BTreeMap<String, String>>` | 一覧の**行の上**のダブルクリック時、押されている修飾キー（Ctrl/Shift/Altの組）→ コマンド名の実効表（#1737）。未設定・割り当ての無い組は**無効**（従来どおり `ILVN_ITEM_ACTIVATED` で開く） |
 | `remember_drive_dirs` | `Option<bool>` | ドライブごとの最終訪問ディレクトリ（#1350、`[history] drive_last_dirs`）を**使う**か。未設定は**有効** |
+| `remember_cursor_positions` | `Option<bool>` | フォルダーごとのカーソル位置の記憶（#1405、`[history] cursor_positions`）を**使う**か。未設定は**有効**。設定ダイアログには無い（「タブ」パネルに行の余白が無い） |
 
 ```toml
 [navigation]
 blank_double_click_go_up = true
 remember_drive_dirs = true
+remember_cursor_positions = true
 
 [navigation.double_click]
 "Alt" = "properties"
@@ -1357,6 +1360,25 @@ remember_drive_dirs = true
 記録は続けます。**同一パスの再列挙（`Replace`）では記録しません**——更新・監視由来の再列挙に
 加え、タブの切り替えもこれに当たるので、**切り替えて眺めただけのタブは「最後に訪れた」に
 数えません**（記録は移動で辿り着いた場所だけ）。
+
+`remember_cursor_positions`（#1405）はフォルダーごとのカーソル位置の記憶を使うかで、これも記憶
+そのもの（`[history] cursor_positions`）とは分けてあり、設定がオフでも記録は続けます。
+
+- **記録する時点**: そのフォルダーを離れるとき（`request_navigation` で種別が `Replace` 以外、
+  ジョブ投入の前に離れる前の表示から採る）・タブ / ペインを閉じるとき（デュアルペイン解除を含む）・
+  `save_config` のとき（全タブ）。**ストリーミング表示の途中（`Tab::streaming_listing`）は記録
+  しません**——途中の一覧は `set_model` でカーソルが先頭へ潰れており、`..` で記憶を上書きするため。
+  一度も列挙していないタブ（未表示の背景タブ）も記録しません。
+- **戻す時点**: 列挙完了（`handle_list_dir_complete`）で種別が `Replace` 以外、`target_name` も
+  越境の着地（#1408）も無いとき。`Settle`（新規タブ・起動時に復元した背景タブの初回表示）も含み、
+  隠れたタブへ届いた完了にも当てます。起動時の同期列挙（`apply_initial_listing`）でも引きます。
+  戻し方は再列挙の復帰（#1049 / #1407）と同じ `SelectionStrategy::Restore`（名前 → 位置へ
+  クランプ）で、スクロール位置も戻します。`pending_selection` がある列挙ではそちらが優先です。
+- **対象外**: 合成ビュー（`search://` / `tag://`、名前が重複しうる）と `home://`。
+
+実装: `src/presentation/windows/window_state/navigation_controller.rs`（`cursor_memory_key` /
+`remember_tab_cursor` / `remembered_selection`）・`directory_listing_controller.rs`
+（`apply_items_to_pane_with_memory`）・`src/application/history_manager.rs`（LRU）。
 
 - **`remember_drive_dirs` の既定はオン。**
 - **使う入口**はドライブバーでのドライブ選択・`Ctrl+←`/`Ctrl+→` によるドライブの巡回・
