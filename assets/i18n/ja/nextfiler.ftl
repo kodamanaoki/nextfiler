@@ -211,6 +211,10 @@ menu-mark-restore = マークを復元(&X)
 menu-mark-to-end = カーソル以降をマーク(&1)
 menu-mark-to-start = カーソル以前をマーク(&2)
 menu-mark-range-from-last = 直前のマーク位置から範囲マーク(&3)
+menu-mark-same-extension = 同じ拡張子をマーク(&4)
+menu-mark-same-basename = 同じベース名をマーク(&5)
+menu-mark-copy-to-other = マークを逆ペインへ写す(&6)
+menu-mark-copy-from-other = 逆ペインのマークを写す(&7)
 menu-compare-mark = フォルダー比較でマーク(&W)...
 menu-folder-sync = フォルダーの同期(&H)...
 menu-view = 表示(&V)
@@ -329,7 +333,7 @@ drive-bar-tooltip = {$drive}  —  {$capacity}
 omnibar-filter-placeholder = フィルター (例: *.jpg size:>1MB m/…/)
 omnibar-command-placeholder = コマンド
 omnibar-search-placeholder = 検索
-omnibar-mark-placeholder = マークするパターン (*.txt、-D や m/…/ も可)
+omnibar-mark-placeholder = マークするパターン (*.txt、-D、m/…/、size:>1MB なども可)
 # タブ一覧ポップアップ（#1392）: 2 ペイン時の行の接頭辞と、閉じたタブの記録の接頭辞。
 omnibar-tabs-placeholder = タブ
 omnibar-tabs-pane-left = 左
@@ -340,6 +344,16 @@ toast-mark-pattern-missing = マークするパターンが指定されていま
 toast-mark-preset-none = プリセットが登録されていません
 toast-mark-restore-none = 復元できるマークがありません
 toast-mark-range-no-anchor = 範囲の起点のマークが見つかりません
+# 同種マーク（#1459 M2）。カーソル行が無い・`..` のとき
+toast-mark-similar-no-cursor = カーソル行がありません
+# 逆ペインへのマーク転写（#1459 M3）
+toast-mark-copy-needs-dual = マークの転写には 2 ペイン表示が必要です
+toast-mark-copy-synthetic-view = 実フォルダーでない一覧は写せません
+toast-mark-copy-none = 写すマークがありません
+toast-mark-copy-marked = 転写先で { $count } 件をマークしました
+# パターンマークの条件トークン（#1459）。黙って条件なしへ倒すと全件へマークが走るため断る。
+toast-mark-pattern-unreadable-token = 値を読めない条件があります: { $tokens }
+toast-mark-pattern-unsupported-token = マークの条件には使えません: { $tokens }
 # 名前のパターン（m/…/）の書式エラー（#1444）。読み方が 1 つなので、マークの確定（G）と
 # 検索の確定（S）が同じ打ち間違いに同じことを言う。
 toast-name-pattern-unterminated-regex = 正規表現を m/…/ で閉じてください
@@ -576,6 +590,10 @@ cmd-mark-restore = マークを復元
 cmd-mark-to-end = カーソル以降をマーク
 cmd-mark-to-start = カーソル以前をマーク
 cmd-mark-range-from-last = 直前のマーク位置から範囲マーク
+cmd-mark-same-extension = 同じ拡張子をマーク
+cmd-mark-same-basename = 同じベース名をマーク
+cmd-mark-copy-to-other = マークを逆ペインへ写す
+cmd-mark-copy-from-other = 逆ペインのマークを写す
 cmd-compare-mark = フォルダー比較でマーク
 cmd-folder-sync = フォルダーの同期
 cmd-find-empty-folders = 空フォルダーを検索

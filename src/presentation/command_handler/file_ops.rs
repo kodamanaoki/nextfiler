@@ -2,8 +2,8 @@ use crate::domain::file_system::TransferPlacement::{Flat, Flatten, KeepFolders};
 use crate::presentation::components::menu;
 use crate::presentation::keyboard::binding;
 use crate::presentation::windows::window_state::{
-    MarkMemoryController, NavigationController, RolesController, StatusUiController, TagController,
-    UserCommandController,
+    MarkCopyController, MarkCopyDirection, MarkMemoryController, NavigationController,
+    RolesController, StatusUiController, TagController, UserCommandController,
 };
 use crate::presentation::windows::window_state::{
     WindowState, file_execute_controller::FileExecuteController,
@@ -460,6 +460,36 @@ dispatch_commands! {
             }
         }
         StatusUiController::update_status_bar(state);
+    }
+    // 同種マーク（#1459 M2）。名前の同一性はアクティブペインの FS が返す規則に従う（#970）。
+    menu::IDM_MARK_SAME_EXTENSION | menu::IDM_MARK_SAME_BASENAME => {
+        use crate::presentation::itemviews::controller::SimilarKind;
+        let kind = if id_val == menu::IDM_MARK_SAME_EXTENSION {
+            SimilarKind::Extension
+        } else {
+            SimilarKind::BaseName
+        };
+        let matched = state.ui.pane_manager.panes.get(active_idx).and_then(|pane| {
+            let case = pane.get_current_fs().name_equivalence();
+            pane.active_tab()
+                .list_view
+                .as_ref()
+                .and_then(|lv| lv.mark_similar(kind, case))
+        });
+        if matched.is_none() {
+            use crate::presentation::components::toast_notification::ToastOptions;
+            if let Some(toast) = &mut state.ui.toast_manager {
+                toast.show(ToastOptions::info(crate::fl!("toast-mark-similar-no-cursor")));
+            }
+        }
+        StatusUiController::update_status_bar(state);
+    }
+    // 逆ペインへのマーク転写（#1459 M3）。名前の同一性は両ペインの FS の厳しい方に従う。
+    menu::IDM_MARK_COPY_TO_OTHER => {
+        MarkCopyController::copy_marks(state, MarkCopyDirection::ToOther);
+    }
+    menu::IDM_MARK_COPY_FROM_OTHER => {
+        MarkCopyController::copy_marks(state, MarkCopyDirection::FromOther);
     }
 
     menu::IDM_EDIT_RENAME => {

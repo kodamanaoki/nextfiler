@@ -185,6 +185,40 @@ impl ItemListView {
         self.invalidate();
     }
 
+    /// チェック中の行の名前（表示順, #1459 M3）。逆ペインへのマーク転写用の採取口。
+    pub fn checked_names(&self) -> Vec<String> {
+        let Some(state) = (unsafe { state_mut(self.handle) }) else {
+            return Vec::new();
+        };
+        if !state.selection.has_any_checked() {
+            return Vec::new();
+        }
+        let Some(model) = state.model.as_deref() else {
+            return Vec::new();
+        };
+        ItemListController::checked_names(&state.selection, model)
+    }
+
+    /// `keys` に名前キーが載っている表示中の行を加算でチェックする（#1459 M3、逆ペインへの
+    /// マーク転写）。既存のチェックは保持する。戻り値は該当した行数。
+    pub fn mark_by_names(
+        &self,
+        keys: &std::collections::HashSet<String>,
+        case: crate::domain::file_system::NameEquivalence,
+    ) -> usize {
+        let Some(state) = (unsafe { state_mut(self.handle) }) else {
+            return 0;
+        };
+        let Some(model) = state.model.as_deref() else {
+            return 0;
+        };
+        let matched = ItemListController::on_mark_by_names(&mut state.selection, model, keys, case);
+        if matched > 0 {
+            self.invalidate();
+        }
+        matched
+    }
+
     /// `..` を除く全行のチェックを反転する（#860、`Shift+Home`）。
     pub fn invert_checks(&self) {
         let Some(state) = (unsafe { state_mut(self.handle) }) else {
@@ -235,6 +269,22 @@ impl ItemListView {
             self.invalidate();
         }
         applied
+    }
+
+    /// 同種マーク（#1459 M2）。カーソル行と `kind` の基準で同種の表示中の行をまとめて加算で
+    /// マークする（`..` は除外）。カーソルが無い・カーソルが `..` のときは `None`。
+    pub fn mark_similar(
+        &self,
+        kind: crate::presentation::itemviews::controller::SimilarKind,
+        case: crate::domain::file_system::NameEquivalence,
+    ) -> Option<usize> {
+        let state = (unsafe { state_mut(self.handle) })?;
+        let model = state.model.as_deref()?;
+        let matched = ItemListController::on_mark_similar(&mut state.selection, model, kind, case);
+        if matched.is_some() {
+            self.invalidate();
+        }
+        matched
     }
 
     /// `index` のチェックを反転する（選択は伴わない）。`..` は反転しない。

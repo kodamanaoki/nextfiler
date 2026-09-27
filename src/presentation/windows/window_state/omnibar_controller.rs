@@ -1579,7 +1579,7 @@ impl OmnibarController {
         named_presets::sanitize(repo.load().saved_filters.unwrap_or_default())
     }
 
-    /// 書式が読めなかったことを利用者へ知らせる（#1487）。
+    /// 書式が読めなかったことを利用者へ知らせる（#1487 / #1459）。
     fn toast_mark_error(state: &mut WindowState, error: &MarkPatternError) {
         let message = match error {
             // 呼び出し側が先に畳むので、ここへは来ない。
@@ -1597,6 +1597,20 @@ impl OmnibarController {
                 );
                 return;
             }
+            // 条件トークン（#1459）——黙って条件なしへ倒すと全件マークが走るため、綴りのまま
+            // 知らせる（`filtered_refusal_message` と同じ整形）。
+            MarkPatternError::UnreadableToken(tokens) => crate::fl!(
+                "toast-mark-pattern-unreadable-token",
+                tokens = tokens.join(" / ")
+            ),
+            MarkPatternError::UnsupportedToken(tokens) => crate::fl!(
+                "toast-mark-pattern-unsupported-token",
+                tokens = tokens
+                    .iter()
+                    .map(|key| format!("{key}:"))
+                    .collect::<Vec<_>>()
+                    .join(" / ")
+            ),
         };
         if let Some(toast) = &mut state.ui.toast_manager {
             toast.show(ToastOptions::warning(message));

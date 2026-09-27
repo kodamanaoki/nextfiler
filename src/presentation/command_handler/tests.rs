@@ -6730,6 +6730,22 @@ fn only_commands_consuming_the_list_marks_capture_them() {
         &setup.state,
         menu::IDM_MARK_RANGE_FROM_LAST
     ));
+    assert!(!super::CommandHandler::consumes_list_marks(
+        &setup.state,
+        menu::IDM_MARK_SAME_EXTENSION
+    ));
+    assert!(!super::CommandHandler::consumes_list_marks(
+        &setup.state,
+        menu::IDM_MARK_SAME_BASENAME
+    ));
+    assert!(!super::CommandHandler::consumes_list_marks(
+        &setup.state,
+        menu::IDM_MARK_COPY_TO_OTHER
+    ));
+    assert!(!super::CommandHandler::consumes_list_marks(
+        &setup.state,
+        menu::IDM_MARK_COPY_FROM_OTHER
+    ));
 
     setup.state.ui.layout_state.last_focused_pane = FocusedPane::TreeView;
     assert!(

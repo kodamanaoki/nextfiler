@@ -11,6 +11,7 @@
 use crate::application::folder_compare::{CompareCriteria, FolderIndex};
 use crate::application::item_model::ItemModel;
 use crate::application::mark_pattern::{MarkAction, MarkPatternSpec};
+use crate::domain::file_system::NameEquivalence;
 use crate::presentation::itemviews::selection_manager::{
     ItemChanges, SelectionManager, SelectionSnapshot,
 };
@@ -34,6 +35,16 @@ pub enum NavKey {
     PageUp,
     /// PageDown。
     PageDown,
+}
+
+/// 同種マーク（#1459 M2）が何を基準にカーソル行と比較するか。
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum SimilarKind {
+    /// 同じ種別（ファイル/フォルダー）かつ同じ拡張子
+    /// （[`extension_str`](crate::domain::file_system::FileItem::extension_str) で判定）。
+    Extension,
+    /// 同じベース名（`Path::file_stem`）。種別は問わない。
+    BaseName,
 }
 
 /// 入力処理の結果。ビューはこれを見て再描画とスクロール追従を行う。
@@ -588,6 +599,56 @@ impl ItemListController {
         true
     }
 
+    /// 同種マーク（#1459 M2、Directory Opus の Select SIMILAR / SIMILARBASE 相当）。カーソル行と
+    /// `kind` の基準で同種の**表示中**の行をまとめて加算でマークする（`..` は除外）。
+    ///
+    /// `kind` が [`SimilarKind::Extension`] なら「同じ種別（ファイル/フォルダー）かつ同じ拡張子」、
+    /// [`SimilarKind::BaseName`] なら「同じベース名」（種別は問わない）を基準にする。名前の比較は
+    /// `case`（アクティブペインの FS が返す [`NameEquivalence`]）に従い、呼び出し側は独自に
+    /// 大文字小文字を畳まない（#970 の規約）。
+    ///
+    /// カーソルが無い・カーソル行が `..` のときは何もせず `None` を返す。それ以外は該当した行数
+    /// （カーソル行自身・既にマーク済みの行を含む）を `Some` で返す。範囲マークの起点は動かさない。
+    pub fn on_mark_similar(
+        sel: &mut SelectionManager,
+        model: &dyn ItemModel,
+        kind: SimilarKind,
+        case: NameEquivalence,
+    ) -> Option<usize> {
+        let cursor = sel.current()?;
+        if is_protected(model, cursor) {
+            return None;
+        }
+        let cursor_item = model.item_at(cursor)?;
+        let cursor_is_dir = cursor_item.is_dir();
+        let cursor_key = match kind {
+            SimilarKind::Extension => cursor_item.extension_str().map(|ext| case.name_key(ext)),
+            SimilarKind::BaseName => Some(case.name_key(base_name(&cursor_item.name))),
+        };
+
+        let mut matched = 0usize;
+        for index in 0..sel.count() {
+            if is_protected(model, index) {
+                continue;
+            }
+            let Some(item) = model.item_at(index) else {
+                continue;
+            };
+            let is_match = match kind {
+                SimilarKind::Extension => {
+                    item.is_dir() == cursor_is_dir
+                        && item.extension_str().map(|ext| case.name_key(ext)) == cursor_key
+                }
+                SimilarKind::BaseName => Some(case.name_key(base_name(&item.name))) == cursor_key,
+            };
+            if is_match {
+                sel.set_checked(index, true);
+                matched += 1;
+            }
+        }
+        Some(matched)
+    }
+
     /// パターン一括マーク（#860、`G` の確定）。該当行のチェックを `spec` の動作どおりに動かす。
     ///
     /// 既定（スイッチ無し）は**必ずチェックする**で、既存のチェックは保持したまま該当分を足す
@@ -715,26 +776,89 @@ impl ItemListController {
             sel.set_checked(index, checked);
         }
     }
+
+    /// チェック中の行の**名前**（表示順, #1459 M3）。逆ペインへのマーク転写で、名前を照合キーに
+    /// 使うための採取口。
+    ///
+    /// [`checked_paths`](Self::checked_paths) がパスを使うのは同一フォルダーの再列挙をまたぐ
+    /// ためだが、ここは**逆ペインへ**渡すのでパスは意味を持たない（別ペインのパスは指す実体が
+    /// 違い、クラウド（Google Drive / Box）ではパスが ID なので照合キーにできない）。名前で
+    /// 引き、名前の同一性は呼び出し側が両ペインの FS から決めて渡す（#970 の規約）。
+    ///
+    /// 集めるのは**モデルが今チェックとして持っている行だけ**。即時フィルターで隠れているチェック
+    /// はビュー側のバックアップにあり、ここからは見えない。`..` は含まない。
+    pub fn checked_names(sel: &SelectionManager, model: &dyn ItemModel) -> Vec<String> {
+        sel.checked_indices()
+            .into_iter()
+            .filter_map(|index| model.item_at(index).map(|item| item.name.clone()))
+            .collect()
+    }
+
+    /// `keys` に名前キーが載っている**表示中**の行を加算でチェックする（#1459 M3、逆ペインへの
+    /// マーク転写）。既存のチェックは保持する（他のマーク系コマンドと同じ意味論）。`..` は常に
+    /// チェックしない。
+    ///
+    /// `keys` は呼び出し側が [`NameEquivalence::name_key`] 済みのものを渡すこと（判定側で独自に
+    /// 大文字小文字を畳まない、#970 の規約）。戻り値は該当した行数（既にチェック済みの行を含む）。
+    pub fn on_mark_by_names(
+        sel: &mut SelectionManager,
+        model: &dyn ItemModel,
+        keys: &std::collections::HashSet<String>,
+        case: NameEquivalence,
+    ) -> usize {
+        let mut matched = 0usize;
+        for index in 0..sel.count() {
+            if is_protected(model, index) {
+                continue;
+            }
+            let Some(item) = model.item_at(index) else {
+                continue;
+            };
+            if keys.contains(&case.name_key(&item.name)) {
+                sel.set_checked(index, true);
+                matched += 1;
+            }
+        }
+        matched
+    }
 }
 
-/// `spec` に該当する行（`..` を除く）の表示順インデックス（#860 / #1487）。
+/// 同種マーク（#1459 M2、[`ItemListController::on_mark_similar`]）のベース名比較用に、
+/// ファイル名から最後の `.` より前を取り出す。
+///
+/// `Path::file_stem` は使わない——**表示名の中の `/` `\` を区切りとして読んでしまう**ため
+/// （`file_stem` は `Path` の最終コンポーネントを取り出してから拡張子を外す仕様で、名前に
+/// パス区切りと同じ文字が入っていると途中から千切れる）。ここは文字列としてだけ扱い、最後の
+/// `.` を境に前後を分ける。先頭の `.` だけの名前（`.gitignore`）は `rsplit_once` が
+/// `("", "gitignore")` を返すが、空の stem を採らず名前全体を使う（従来の `file_stem` の
+/// 挙動と同じ）。
+fn base_name(name: &str) -> &str {
+    match name.rsplit_once('.') {
+        Some((stem, _)) if !stem.is_empty() => stem,
+        _ => name,
+    }
+}
+
+/// `spec` に該当する行（`..` を除く）の表示順インデックス（#860 / #1487 / #1459）。
 ///
 /// 照合対象は**表示中の行だけ**（即時フィルターで隠れている行は該当しない）。見えていない行が
 /// マークされると、その後のファイル操作の対象が画面から読み取れなくなるため。
 ///
-/// 名前は**小文字化せずそのまま渡す**（#1487）。小文字化が要る照合器は
-/// [`MarkPatternSpec::matches`] の内側で行う——ここで先に潰すと正規表現が大文字を見られない。
+/// 照合器（[`MarkPatternSpec::matcher`]）は走査の前に 1 回だけ組む——項目ごとに組むと
+/// `ItemCondition` 側の小文字化・日付のタイムゾーン解決が項目数ぶん繰り返される。サイズ・
+/// 日付・属性の条件は実体（`FileItem`）を要求するため、[`ItemModel::item_at`] から引く。
 fn matched_indices(
     sel: &SelectionManager,
     model: &dyn ItemModel,
     spec: &MarkPatternSpec,
 ) -> Vec<usize> {
+    let matcher = spec.matcher();
     (0..sel.count())
         .filter(|&index| !is_protected(model, index))
         .filter(|&index| {
             model
-                .data(index)
-                .is_some_and(|roles| spec.matches(&roles.name, roles.is_dir))
+                .item_at(index)
+                .is_some_and(|item| matcher.matches(item))
         })
         .collect()
 }
@@ -797,9 +921,11 @@ mod tests {
         (sel, TestModel { count })
     }
 
-    /// `..` を先頭に、任意の名前と種別を並べたモデル（パターン一括マーク #860 / #1487 の照合用）。
+    /// `..` を先頭に、任意の名前と種別を並べたモデル（パターン一括マーク #860 / #1487 / #1459 の
+    /// 照合用）。サイズ条件（#1459）の照合には実体 `FileItem` が要るため、行は文字列と種別では
+    /// なく `FileItem` そのものを持つ（[`item_at`](ItemModel::item_at) を実装する）。
     struct NamedModel {
-        rows: Vec<(String, bool)>,
+        rows: Vec<crate::domain::file_system::FileItem>,
     }
 
     impl NamedModel {
@@ -810,9 +936,31 @@ mod tests {
 
         /// 種別（`is_dir`）まで指定して作る（#1487 の `-D` / `-F`）。
         fn with_kinds(rows: &[(&str, bool)]) -> Self {
-            let mut all = vec![("..".to_string(), true)];
-            all.extend(rows.iter().map(|(n, d)| ((*n).to_string(), *d)));
+            let mut all = vec![Self::item("..", true, 0)];
+            all.extend(rows.iter().map(|(n, d)| Self::item(n, *d, 0)));
             Self { rows: all }
+        }
+
+        /// サイズまで指定して作る（#1459 の `size:` 条件）。全行ファイル扱い。
+        fn with_sizes(rows: &[(&str, u64)]) -> Self {
+            let mut all = vec![Self::item("..", true, 0)];
+            all.extend(rows.iter().map(|(n, size)| Self::item(n, false, *size)));
+            Self { rows: all }
+        }
+
+        fn item(name: &str, is_dir: bool, size: u64) -> crate::domain::file_system::FileItem {
+            crate::domain::file_system::FileItem::new(
+                name.to_string(),
+                std::path::PathBuf::from(format!(r"C:\dir\{name}")),
+                if is_dir {
+                    crate::domain::file_system::FileType::Directory
+                } else {
+                    crate::domain::file_system::FileType::File
+                },
+                size,
+                None,
+                0,
+            )
         }
     }
 
@@ -821,12 +969,15 @@ mod tests {
             self.rows.len()
         }
         fn data(&self, index: usize) -> Option<ItemRoles> {
-            let (name, is_dir) = self.rows.get(index)?;
+            let item = self.rows.get(index)?;
             Some(ItemRoles {
-                name: name.clone(),
-                is_dir: *is_dir,
+                name: item.name.clone(),
+                is_dir: item.is_dir(),
                 ..Default::default()
             })
+        }
+        fn item_at(&self, index: usize) -> Option<&crate::domain::file_system::FileItem> {
+            self.rows.get(index)
         }
         fn sort_role(&self) -> SortRole {
             SortRole::Name
@@ -845,6 +996,11 @@ mod tests {
     /// 種別まで指定した一覧で始める（#1487）。
     fn setup_kinds(rows: &[(&str, bool)]) -> (SelectionManager, NamedModel) {
         with_model(NamedModel::with_kinds(rows))
+    }
+
+    /// サイズまで指定した一覧で始める（#1459）。
+    fn setup_sizes(rows: &[(&str, u64)]) -> (SelectionManager, NamedModel) {
+        with_model(NamedModel::with_sizes(rows))
     }
 
     fn with_model(model: NamedModel) -> (SelectionManager, NamedModel) {
@@ -1358,6 +1514,150 @@ mod tests {
         assert_eq!(sel.mark_anchor(), Some(6));
     }
 
+    /// 同種マーク・拡張子基準（#1459 M2）は種別も揃える。カーソル `a.txt`（ファイル）に対し、
+    /// 同じ種別・拡張子の `b.txt` はマークされ、拡張子違いの `c.log`、種別違いの
+    /// フォルダー `d.txt` はマークされない。
+    #[test]
+    fn mark_same_extension_same_kind_only() {
+        let (mut sel, m) = setup_kinds(&[
+            ("a.txt", false),
+            ("b.txt", false),
+            ("c.log", false),
+            ("d.txt", true),
+        ]);
+        sel.select_single(1); // a.txt
+        let matched = ItemListController::on_mark_similar(
+            &mut sel,
+            &m,
+            SimilarKind::Extension,
+            NameEquivalence::IgnoreCase,
+        );
+        assert_eq!(matched, Some(2));
+        assert_eq!(sel.checked_indices(), vec![1, 2]);
+    }
+
+    /// 同種マーク・拡張子基準は名前同一性規則に従う（#970）。`IgnoreCase` では両方、`Exact` では
+    /// カーソル自身だけがマークされる。
+    #[test]
+    fn mark_same_extension_follows_name_equivalence() {
+        let (mut sel, m) = setup_kinds(&[("a.txt", false), ("B.TXT", false)]);
+        sel.select_single(1); // a.txt
+        let matched = ItemListController::on_mark_similar(
+            &mut sel,
+            &m,
+            SimilarKind::Extension,
+            NameEquivalence::IgnoreCase,
+        );
+        assert_eq!(matched, Some(2));
+        assert_eq!(sel.checked_indices(), vec![1, 2]);
+
+        let (mut sel, m) = setup_kinds(&[("a.txt", false), ("B.TXT", false)]);
+        sel.select_single(1); // a.txt
+        let matched = ItemListController::on_mark_similar(
+            &mut sel,
+            &m,
+            SimilarKind::Extension,
+            NameEquivalence::Exact,
+        );
+        assert_eq!(matched, Some(1));
+        assert_eq!(sel.checked_indices(), vec![1]);
+    }
+
+    /// 拡張子なし同士も同じ扱い（#1459 M2）。カーソル `README`（拡張子なし）に対し、拡張子なしの
+    /// `LICENSE` はマークされ、拡張子ありの `x.txt` はマークされない。
+    #[test]
+    fn mark_same_extension_without_extension() {
+        let (mut sel, m) = setup_kinds(&[("README", false), ("LICENSE", false), ("x.txt", false)]);
+        sel.select_single(1); // README
+        let matched = ItemListController::on_mark_similar(
+            &mut sel,
+            &m,
+            SimilarKind::Extension,
+            NameEquivalence::IgnoreCase,
+        );
+        assert_eq!(matched, Some(2));
+        assert_eq!(sel.checked_indices(), vec![1, 2]);
+    }
+
+    /// 同種マーク・ベース名基準（#1459 M2）は種別を問わない。カーソル `a.psd` に対し、
+    /// `a.png`（ファイル）とフォルダー `a` はマークされ、`ab.png` はマークされない。
+    #[test]
+    fn mark_same_basename_crosses_kinds() {
+        let (mut sel, m) = setup_kinds(&[
+            ("a.psd", false),
+            ("a.png", false),
+            ("a", true),
+            ("ab.png", false),
+        ]);
+        sel.select_single(1); // a.psd
+        let matched = ItemListController::on_mark_similar(
+            &mut sel,
+            &m,
+            SimilarKind::BaseName,
+            NameEquivalence::IgnoreCase,
+        );
+        assert_eq!(matched, Some(3));
+        assert_eq!(sel.checked_indices(), vec![1, 2, 3]);
+    }
+
+    /// ベース名比較は名前を文字列としてだけ扱い、`/` `\` を区切りとして読まない
+    /// （セルフレビュー #1459: `Path::file_stem` は `Path` の最終コンポーネントを取ってから
+    /// 拡張子を外すため、名前に区切りと同じ文字が入っていると途中から千切れていた）。
+    /// `2024/b.txt` のベース名は `2024/b` で、`b.png`（ベース名 `b`）はマークされない。
+    #[test]
+    fn base_name_does_not_split_on_slashes() {
+        let (mut sel, m) = setup_kinds(&[
+            ("2024/b.txt", false),
+            ("2024/b.png", false),
+            ("b.png", false),
+        ]);
+        sel.select_single(1); // 2024/b.txt
+        let matched = ItemListController::on_mark_similar(
+            &mut sel,
+            &m,
+            SimilarKind::BaseName,
+            NameEquivalence::IgnoreCase,
+        );
+        assert_eq!(matched, Some(2));
+        assert_eq!(sel.checked_indices(), vec![1, 2]);
+        assert!(
+            !sel.checked_indices().contains(&3),
+            "`b.png` はベース名 `b` で `2024/b` とは別物"
+        );
+    }
+
+    /// 同種マークは加算で、無関係な既存マークは残り、`..` はマークされない（#1459 M2）。
+    #[test]
+    fn mark_similar_is_additive_and_skips_parent() {
+        let (mut sel, m) = setup_kinds(&[("a.txt", false), ("b.txt", false), ("c.log", false)]);
+        sel.set_checked(3, true); // c.log を無関係に先にマーク
+        sel.select_single(1); // a.txt
+        let matched = ItemListController::on_mark_similar(
+            &mut sel,
+            &m,
+            SimilarKind::Extension,
+            NameEquivalence::IgnoreCase,
+        );
+        assert_eq!(matched, Some(2));
+        assert_eq!(sel.checked_indices(), vec![1, 2, 3]);
+        assert!(!sel.checked_indices().contains(&0), "`..` はマークしない");
+    }
+
+    /// カーソルが `..`（親フォルダー）のときは何もマークせず `None`（#1459 M2）。
+    #[test]
+    fn mark_similar_on_parent_dir_is_none() {
+        let (mut sel, m) = setup_kinds(&[("a.txt", false)]);
+        sel.select_single(0); // ..
+        let matched = ItemListController::on_mark_similar(
+            &mut sel,
+            &m,
+            SimilarKind::Extension,
+            NameEquivalence::IgnoreCase,
+        );
+        assert_eq!(matched, None);
+        assert!(sel.checked_indices().is_empty());
+    }
+
     #[test]
     fn empty_click_clears_all() {
         let (mut sel, _m) = setup(5);
@@ -1708,6 +2008,17 @@ mod tests {
         // 反転でも解除でも同じ（`..` は一度もマークされないので外しようもない）。
         ItemListController::on_mark_by_pattern(&mut sel, &m, &matcher("-! *"));
         assert!(!sel.has_any_checked());
+    }
+
+    // ─── 条件トークン（#1459） ────────────────────────────────────────────
+
+    #[test]
+    fn mark_by_pattern_with_size_condition() {
+        // 0: ".." / 1: small.txt(100B) / 2: big.txt(5000B)
+        let (mut sel, m) = setup_sizes(&[("small.txt", 100), ("big.txt", 5000)]);
+        ItemListController::on_mark_by_pattern(&mut sel, &m, &matcher("size:>1KB"));
+        // 該当行だけがマークされ、`..` はマークしない。
+        assert_eq!(sel.checked_indices(), vec![2]);
     }
 
     #[test]
@@ -2114,8 +2425,9 @@ mod tests {
     // ---- 再列挙をまたぐマークの持ち越し (#1407) ----------------------------------
     //
     // 照合キーは安定 ID でも名前でもなく**実体パス**。判定材料が本物と食い違うと意味が無いので、
-    // モデルはここだけ実物（`FileItemModel`）を据える（`NamedModel` は `item_at` を実装して
-    // おらず、パスで引く経路をそもそも通れない）。
+    // モデルはここだけ実物（`FileItemModel`）を据える（`NamedModel` の `item_at` は #1459 の
+    // パターン一括マーク用に `C:\dir\<名前>` を組んだだけの器で、フォルダーを跨いだ実運用の
+    // パスとは別物）。
 
     /// `..` を先頭に、`C:\dir\<名前>` の並びで実モデルを組む（通常のフォルダー表示）。
     fn real_model(
@@ -2240,6 +2552,64 @@ mod tests {
     fn checks_restore_drops_a_renamed_row() {
         let (mut sel, m) = real_model(&["z.txt"]);
         ItemListController::on_set_checks_by_path(&mut sel, &m, &paths_of(&["C:\\dir\\b.txt"]));
+        assert!(sel.checked_indices().is_empty());
+    }
+
+    /// 逆ペインへのマーク転写（#1459 M3）の名前採取口。表示順・`..` 除外。
+    #[test]
+    fn checked_names_lists_visible_checked_rows_without_parent() {
+        let (mut sel, m) = real_model(&["a.txt", "b.txt", "c.txt"]);
+        sel.set_checked(1, true); // a.txt
+        sel.set_checked(3, true); // c.txt
+        assert_eq!(
+            ItemListController::checked_names(&sel, &m),
+            vec!["a.txt".to_string(), "c.txt".to_string()]
+        );
+    }
+
+    fn keys_of(v: &[&str], case: NameEquivalence) -> std::collections::HashSet<String> {
+        v.iter().map(|s| case.name_key(s)).collect()
+    }
+
+    /// 名前キーで加算マークする（#1459 M3）。既存のチェックは保持し、`..` はマークしない。
+    /// 戻り値は該当した表示中の行数。
+    #[test]
+    fn mark_by_names_is_additive_and_skips_parent() {
+        let (mut sel, m) = real_model(&["a.txt", "b.txt", "c.txt"]);
+        sel.set_checked(3, true); // c.txt を無関係に先にマーク
+        let matched = ItemListController::on_mark_by_names(
+            &mut sel,
+            &m,
+            &keys_of(&["a.txt"], NameEquivalence::IgnoreCase),
+            NameEquivalence::IgnoreCase,
+        );
+        assert_eq!(matched, 1);
+        assert_eq!(sel.checked_indices(), vec![1, 3]);
+        assert!(!sel.checked_indices().contains(&0), "`..` はマークしない");
+    }
+
+    /// 名前キーの照合はアクティブペインの FS の同一性規則に従う（#970）。`IgnoreCase` では
+    /// 大文字小文字違いの行にも当たり、`Exact` では当たらない。
+    #[test]
+    fn mark_by_names_follows_name_equivalence() {
+        let (mut sel, m) = real_model(&["A.TXT"]);
+        let matched = ItemListController::on_mark_by_names(
+            &mut sel,
+            &m,
+            &keys_of(&["a.txt"], NameEquivalence::IgnoreCase),
+            NameEquivalence::IgnoreCase,
+        );
+        assert_eq!(matched, 1);
+        assert_eq!(sel.checked_indices(), vec![1]);
+
+        let (mut sel, m) = real_model(&["A.TXT"]);
+        let matched = ItemListController::on_mark_by_names(
+            &mut sel,
+            &m,
+            &keys_of(&["a.txt"], NameEquivalence::Exact),
+            NameEquivalence::Exact,
+        );
+        assert_eq!(matched, 0);
         assert!(sel.checked_indices().is_empty());
     }
 

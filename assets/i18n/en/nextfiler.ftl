@@ -210,6 +210,10 @@ menu-mark-restore = Restore Marks(&X)
 menu-mark-to-end = Mark from Cursor to End(&1)
 menu-mark-to-start = Mark from Start to Cursor(&2)
 menu-mark-range-from-last = Mark Range from Last Mark(&3)
+menu-mark-same-extension = Mark Same Extension(&4)
+menu-mark-same-basename = Mark Same Base Name(&5)
+menu-mark-copy-to-other = Copy Marks to Other Pane(&6)
+menu-mark-copy-from-other = Copy Marks from Other Pane(&7)
 menu-compare-mark = Mark by Folder Comparison(&W)...
 menu-folder-sync = Synchronize Folders(&H)...
 menu-view = View(&V)
@@ -329,7 +333,7 @@ drive-bar-tooltip = {$drive}  —  {$capacity}
 omnibar-filter-placeholder = Filter (e.g. *.jpg size:>1MB m/…/)
 omnibar-command-placeholder = Command
 omnibar-search-placeholder = Search
-omnibar-mark-placeholder = Pattern to mark (*.txt, -D and m/…/ work too)
+omnibar-mark-placeholder = Pattern to mark (*.txt, -D, m/…/, size:>1MB work too)
 # Tab list popup (#1392): row prefixes for the dual-pane case and for closed-tab entries.
 omnibar-tabs-placeholder = Tab
 omnibar-tabs-pane-left = Left
@@ -340,6 +344,17 @@ toast-mark-pattern-missing = No pattern was given to mark with
 toast-mark-preset-none = No presets are registered
 toast-mark-restore-none = No marks to restore
 toast-mark-range-no-anchor = Range start mark not found
+# Similar mark (#1459 M2). No cursor row, or the cursor is on `..`.
+toast-mark-similar-no-cursor = No item under the cursor
+# Copying marks to/from the other pane (#1459 M3)
+toast-mark-copy-needs-dual = Mark copy requires the dual-pane view
+toast-mark-copy-synthetic-view = Only real folders can share marks
+toast-mark-copy-none = No marks to copy
+toast-mark-copy-marked = Marked { $count } item(s)
+# Pattern mark condition tokens (#1459). Refused instead of silently dropping to no condition,
+# which would mark everything.
+toast-mark-pattern-unreadable-token = Cannot read the value of: { $tokens }
+toast-mark-pattern-unsupported-token = Cannot be used to mark: { $tokens }
 # Name pattern (m/…/) syntax errors (#1444). One reading, so marking (G) and searching (S) say
 # the same thing about the same typo.
 toast-name-pattern-unterminated-regex = Close the regular expression with m/…/
@@ -576,6 +591,10 @@ cmd-mark-restore = Restore marks
 cmd-mark-to-end = Mark from cursor to end
 cmd-mark-to-start = Mark from start to cursor
 cmd-mark-range-from-last = Mark range from last mark
+cmd-mark-same-extension = Mark same extension
+cmd-mark-same-basename = Mark same base name
+cmd-mark-copy-to-other = Copy marks to other pane
+cmd-mark-copy-from-other = Copy marks from other pane
 cmd-compare-mark = Mark by folder comparison
 cmd-folder-sync = Synchronize folders
 cmd-find-empty-folders = Find empty folders
