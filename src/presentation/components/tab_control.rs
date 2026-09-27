@@ -506,6 +506,12 @@ impl TabControlOperation for TabControl {
 
     fn apply_accessible_name(&self) {
         Self::apply_accessible_name_to(self.handle);
+        // タブの名前に入る色名（#1437）も言語で変わる。版数を進めてその場で差分を通知する
+        // ——フォルダーのタブは言語切替でキャプションが書き換わらず、帯にメッセージが届く
+        // 保証も無いので、次のメッセージ後の通知を待たない。
+        let epoch = &self.state.locale_epoch;
+        epoch.set(epoch.get().wrapping_add(1));
+        accessible::notify_changes(self.handle);
     }
 
     fn set_focus(&self) {
@@ -530,6 +536,9 @@ impl TabControlOperation for TabControl {
                 // 新規タブは常に未ロック。復元・複製で既存のロックを持ち込む経路は
                 // `set_tab_locked` を後から呼ぶ（`Pane::sync_tab_locks` 参照）。
                 locked: false,
+                // 新規タブは常に無色。色を持ち込む経路は `set_tab_color` を後から呼ぶ
+                // （`Pane::sync_tabs` / `Pane::add_tab_at` 参照）。
+                color: None,
             },
         );
         if let Some(sel) = self.state.selected_index
@@ -660,6 +669,18 @@ impl TabControlOperation for TabControl {
         item.locked = locked;
         // 幅は変わらない（× の絵が錠に替わるだけ）ので再配置は要らないが、再描画は要る
         // （#1395 M2: × の位置に錠を描き、× の当たり判定もロック中は立てない）。
+        self.invalidate();
+    }
+
+    fn set_tab_color(&mut self, tab_index: usize, color: Option<crate::domain::tag::TagColor>) {
+        let Some(item) = self.state.items.get_mut(tab_index) else {
+            return;
+        };
+        if item.color == color {
+            return;
+        }
+        item.color = color;
+        // 幅は変わらない（帯を敷くだけ）ので再配置は要らないが、再描画は要る（#1437）。
         self.invalidate();
     }
 

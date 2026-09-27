@@ -1,9 +1,11 @@
 use crate::application::auth_services::AuthServices;
 use crate::application::navigator::CloudFileSystems;
 use crate::application::roles_updater::ViewId;
+use crate::application::tab_decoration_manager::TabDecorationManager;
 use crate::domain::FileSystem;
 use crate::domain::archive_provider::{ArchiveFileSystemFactory, ArchiveProvider};
 use crate::domain::config::NewTabPosition;
+use crate::domain::tag::TagColor;
 use crate::domain::virtual_path::VirtualPath;
 use crate::infrastructure::ftp_filesystem::FtpConnections;
 use crate::infrastructure::s3_filesystem::S3Connections;
@@ -124,6 +126,10 @@ pub struct Pane {
     pub s3_connections: Arc<S3Connections>,
     pub archive_factory: Arc<dyn ArchiveFileSystemFactory>,
     pub archive_providers: Vec<Arc<dyn ArchiveProvider>>,
+    /// タブの色分け・カスタム名（#1437）。キーはタブが開いているパスの正規 URL
+    /// （[`VirtualPath::to_canonical_url`]）。[`tab_caption`](Self::tab_caption) と
+    /// [`tab_color`](Self::tab_color) がここから引く。
+    pub tab_decorations: Arc<TabDecorationManager>,
 }
 
 impl Pane {
@@ -140,6 +146,7 @@ impl Pane {
         s3_connections: Arc<S3Connections>,
         factory: Box<dyn ArchiveFileSystemFactory>,
         providers: Vec<Arc<dyn ArchiveProvider>>,
+        tab_decorations: Arc<TabDecorationManager>,
     ) -> Self {
         let initial_tab = Tab::new(
             start_path,
@@ -173,6 +180,7 @@ impl Pane {
             s3_connections,
             archive_factory: Arc::from(factory),
             archive_providers: providers,
+            tab_decorations,
         }
     }
 
@@ -352,16 +360,81 @@ impl Pane {
     }
 
     pub fn sync_tabs(&mut self) {
-        if let Some(tc) = &mut self.tab_control {
-            for (i, tab) in self.tabs.iter().enumerate() {
-                let icon = icon_helper::get_tab_icon(tab.navigator.get_current_path());
-                tc.insert_tab(i, &tab.get_name(), Some(icon));
+        if self.tab_control.is_none() {
+            return;
+        }
+        // 見出しは先に組む（`tab_caption` は `&self` を借りるので、帯を可変で借りる前に）。
+        let rows: Vec<_> = self
+            .tabs
+            .iter()
+            .map(|tab| {
+                (
+                    icon_helper::get_tab_icon(tab.navigator.get_current_path()),
+                    self.tab_caption(tab),
+                    self.tab_color(tab),
+                    tab.attrs.locked,
+                )
+            })
+            .collect();
+        let active = self.active_tab_index;
+        if let Some(tc) = self.tab_control.as_mut() {
+            for (i, (icon, caption, color, locked)) in rows.into_iter().enumerate() {
+                tc.insert_tab(i, &caption, Some(icon));
                 // `insert_tab` は常に未ロックで挿す。帯を後から付ける起動時の経路
                 // （`main_window_initializer` / 2 ペイン化）では、復元済みのロック（#1395）を
-                // 渡せるのはここしか無い。
-                tc.set_tab_locked(i, tab.attrs.locked);
+                // 渡せるのはここしか無い。同じ理由で色分け（#1437）もここでしか届かない。
+                tc.set_tab_locked(i, locked);
+                tc.set_tab_color(i, color);
             }
-            tc.set_current_sel(self.active_tab_index);
+            tc.set_current_sel(active);
+        }
+    }
+
+    /// タブの帯へ表示する名前（#1437）。カスタム名（`TabDecorationManager`）があればそれを
+    /// （疑わしい制御文字を無害化した上で）、無ければフォルダー名を返す。
+    pub fn tab_caption(&self, tab: &Tab) -> String {
+        let key = tab.navigator.get_current_path().to_canonical_url();
+        match self
+            .tab_decorations
+            .get(&key)
+            .and_then(|decoration| decoration.label)
+        {
+            Some(label) => crate::domain::suspicious_name::display_safe(&label).into_owned(),
+            None => tab.get_name(),
+        }
+    }
+
+    /// タブの色分け（#1437）。`TabDecorationManager` に登録が無ければ `None`。
+    fn tab_color(&self, tab: &Tab) -> Option<TagColor> {
+        let key = tab.navigator.get_current_path().to_canonical_url();
+        self.tab_decorations.get(&key).and_then(|d| d.color)
+    }
+
+    /// パス `key`（正規 URL）の装飾（色・カスタム名, #1437）が変わったとき、そのパスを
+    /// **今開いている**タブだけへ反映する。
+    ///
+    /// `text_changed` が真のときだけキャプション文字列を書き直す（色だけの変更で毎回
+    /// [`tab_caption`](Self::tab_caption) を組んで `set_item_text` を呼ぶ必要は無い）。
+    /// キーが違うタブには触らない — 帯の見出しを [`get_display_name`] 相当（FS 問い合わせ）で
+    /// 作り直す形にすると、到達不能な NAS を開いている無関係なタブで UI が固まる
+    /// （[`relabel_tab_for_locale`](Self::relabel_tab_for_locale) の doc と同じ理由）。
+    pub fn apply_decoration(&mut self, key: &str, text_changed: bool) {
+        for i in 0..self.tabs.len() {
+            if self.tabs[i].navigator.get_current_path().to_canonical_url() != key {
+                continue;
+            }
+            let color = self.tab_color(&self.tabs[i]);
+            let caption = if text_changed {
+                Some(self.tab_caption(&self.tabs[i]))
+            } else {
+                None
+            };
+            if let Some(tc) = self.tab_control.as_mut() {
+                tc.set_tab_color(i, color);
+                if let Some(caption) = caption {
+                    tc.set_item_text(i, &caption);
+                }
+            }
         }
     }
 
@@ -409,11 +482,13 @@ impl Pane {
         let Some(tab) = self.tabs.get(index) else {
             return;
         };
-        let name = tab.get_name();
+        let name = self.tab_caption(tab);
+        let color = self.tab_color(tab);
         let icon = icon_helper::get_tab_icon(tab.navigator.get_current_path());
         if let Some(tc) = self.tab_control.as_mut() {
             tc.set_item_text(index, &name);
             tc.set_tab_icon(index, icon);
+            tc.set_tab_color(index, color);
         }
     }
 
@@ -431,11 +506,23 @@ impl Pane {
         let Some(tab) = self.tabs.get(index) else {
             return;
         };
-        let Some(name) =
-            crate::presentation::utils::section_display_name(tab.navigator.get_current_path())
-        else {
+        // カスタム名（#1437）が付いているタブはロケールで変わらないので何もしない。
+        let key = tab.navigator.get_current_path().to_canonical_url();
+        if self
+            .tab_decorations
+            .get(&key)
+            .is_some_and(|d| d.label.is_some())
+        {
             return;
-        };
+        }
+        // セクション見出し（`home://` 等）を開いているタブだけが対象。フォルダーのタブは
+        // 言語で変わらないので触らない。
+        if crate::presentation::utils::section_display_name(tab.navigator.get_current_path())
+            .is_none()
+        {
+            return;
+        }
+        let name = self.tab_caption(tab);
         if let Some(tc) = self.tab_control.as_mut() {
             tc.set_item_text(index, &name);
         }
@@ -492,9 +579,14 @@ impl Pane {
             self.active_tab_index += 1;
         }
 
-        if let Some(tc) = self.tab_control.as_mut() {
+        if self.tab_control.is_some() {
             let icon = icon_helper::get_tab_icon(self.tabs[new_index].navigator.get_current_path());
-            tc.insert_tab(new_index, &self.tabs[new_index].get_name(), Some(icon));
+            let caption = self.tab_caption(&self.tabs[new_index]);
+            let color = self.tab_color(&self.tabs[new_index]);
+            if let Some(tc) = self.tab_control.as_mut() {
+                tc.insert_tab(new_index, &caption, Some(icon));
+                tc.set_tab_color(new_index, color);
+            }
         }
         new_index
     }
@@ -681,6 +773,7 @@ mod tests {
             S3Connections::for_test(),
             factory,
             providers,
+            Arc::new(TabDecorationManager::new()),
         );
         (pane, fs, shell_fs)
     }
@@ -701,6 +794,132 @@ mod tests {
             calls
                 .iter()
                 .any(|c: &String| c.contains("set_current_sel(0)"))
+        );
+    }
+
+    /// カスタム名（#1437）が付いているタブは、帯へフォルダー名ではなくその名前を書く。
+    #[test]
+    fn caption_prefers_decoration_label() {
+        let pane = create_dummy_pane();
+        let key = pane.get_current_path().to_canonical_url();
+        pane.tab_decorations
+            .set_label(&key, Some("お気に入り".to_string()));
+
+        let caption = pane.tab_caption(pane.active_tab());
+        assert_eq!(caption, "お気に入り");
+    }
+
+    /// `sync_tabs` は色付きのタブへ `set_tab_color` を色つきで押し込む（#1437）。
+    /// 起動時は帯が後付けなので、ここでしか色が届かない（#1395 と同じ型）。
+    #[test]
+    fn sync_tabs_pushes_decoration_color() {
+        let mut pane = create_dummy_pane();
+        let key = pane.get_current_path().to_canonical_url();
+        pane.tab_decorations.set_color(&key, Some(TagColor::Red));
+
+        let mock_tc = Box::new(MockTabControl::new());
+        let calls = mock_tc.calls.clone();
+        pane.tab_control = Some(mock_tc);
+
+        pane.sync_tabs();
+
+        let calls = calls.lock().unwrap();
+        assert!(
+            calls
+                .iter()
+                .any(|c: &String| c == &format!("set_tab_color(0, {:?})", Some(TagColor::Red))),
+            "色付きタブの set_tab_color が呼ばれていない: {calls:?}"
+        );
+    }
+
+    /// `apply_decoration` は正規 URL が一致するタブだけへ触る。無関係なタブへ
+    /// `set_item_text` / `set_tab_color` が呼ばれれば落ちる。
+    #[test]
+    fn apply_decoration_touches_only_matching_tabs() {
+        let mut pane = create_dummy_pane();
+        let target_key = pane.get_current_path().to_canonical_url();
+        pane.add_tab(VirtualPath::from_physical(PathBuf::from("D:\\")));
+
+        let mock_tc = Box::new(MockTabControl::new());
+        let calls = mock_tc.calls.clone();
+        pane.tab_control = Some(mock_tc);
+        pane.sync_tabs();
+        calls.lock().unwrap().clear();
+
+        pane.tab_decorations
+            .set_label(&target_key, Some("Custom".to_string()));
+        pane.tab_decorations
+            .set_color(&target_key, Some(TagColor::Blue));
+        pane.apply_decoration(&target_key, true);
+
+        let calls = calls.lock().unwrap();
+        assert!(
+            calls
+                .iter()
+                .any(|c: &String| c.starts_with("set_item_text(0")),
+            "一致したタブ(0)へ set_item_text が呼ばれていない: {calls:?}"
+        );
+        assert!(
+            !calls.iter().any(|c: &String| c.contains("(1,")),
+            "無関係なタブ(1)へ呼ばれてはならない: {calls:?}"
+        );
+    }
+
+    /// `text_changed = false` なら `apply_decoration` はキャプションを書き直さない
+    /// （色だけの変更で毎回 `set_item_text` を呼ぶと安くならない）。
+    #[test]
+    fn apply_decoration_color_only_does_not_rewrite_text() {
+        let mut pane = create_dummy_pane();
+        let key = pane.get_current_path().to_canonical_url();
+
+        let mock_tc = Box::new(MockTabControl::new());
+        let calls = mock_tc.calls.clone();
+        pane.tab_control = Some(mock_tc);
+        pane.sync_tabs();
+        calls.lock().unwrap().clear();
+
+        pane.tab_decorations.set_color(&key, Some(TagColor::Green));
+        pane.apply_decoration(&key, false);
+
+        let calls = calls.lock().unwrap();
+        assert!(
+            !calls
+                .iter()
+                .any(|c: &String| c.starts_with("set_item_text")),
+            "text_changed=false では set_item_text を呼んではならない: {calls:?}"
+        );
+        assert!(
+            calls
+                .iter()
+                .any(|c: &String| c == &format!("set_tab_color(0, {:?})", Some(TagColor::Green))),
+            "set_tab_color は呼ばれる必要がある: {calls:?}"
+        );
+    }
+
+    /// カスタム名（#1437）が付いたセクションタブは、ロケール切替の載せ直しで書き換わらない。
+    #[test]
+    fn locale_relabel_keeps_custom_label() {
+        let mut pane = create_dummy_pane();
+        let home = VirtualPath::from_string("home://");
+        let index = pane.add_tab(home.clone());
+        let key = home.to_canonical_url();
+        pane.tab_decorations
+            .set_label(&key, Some("My Home".to_string()));
+
+        let mock_tc = Box::new(MockTabControl::new());
+        let calls = mock_tc.calls.clone();
+        pane.tab_control = Some(mock_tc);
+        pane.sync_tabs();
+        calls.lock().unwrap().clear();
+
+        pane.relabel_tab_for_locale(index);
+
+        let calls = calls.lock().unwrap();
+        assert!(
+            !calls
+                .iter()
+                .any(|c: &String| c.starts_with(&format!("set_item_text({index}"))),
+            "カスタム名のあるタブはロケール載せ直しで書き換わってはならない: {calls:?}"
         );
     }
 

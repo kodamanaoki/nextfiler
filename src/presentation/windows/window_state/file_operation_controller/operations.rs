@@ -11643,6 +11643,7 @@ mod tests {
             p0.s3_connections.clone(),
             p0.archive_factory.clone_box(),
             p0.archive_providers.clone(),
+            p0.tab_decorations.clone(),
         );
         state.ui.pane_manager.panes.push(pinned_pane);
         state.ui.pane_manager.set_active_pane_index(1);

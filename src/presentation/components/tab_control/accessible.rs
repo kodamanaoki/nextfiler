@@ -132,6 +132,43 @@ enum ItemAction {
     Scroll(ScrollDir),
 }
 
+/// タブの支援技術向け表示名。色が付いていれば `"{caption}, {色名}"`（#1437）。
+///
+/// 変化検知の digest は同じ材料（キャプションと色, [`tab_digest_key`]）を畳む——色だけを
+/// 変えてもキャプション文字列自体は変わらないため、キャプションだけを畳むと色の変化で
+/// `EVENT_OBJECT_REORDER` が飛ばず、支援技術が古い色名を握り続ける。
+fn tab_display_name(item: &super::state::TabItem) -> String {
+    match item.color {
+        Some(color) => format!(
+            "{}, {}",
+            item.caption,
+            crate::infrastructure::i18n::tr(color.label_key())
+        ),
+        None => item.caption.clone(),
+    }
+}
+
+/// タブ 1 枚ぶんの digest の材料（#1437）。[`tab_display_name`] を組まずに**その材料**を
+/// 畳むのは、`notify_changes` が毎メッセージ後に走るため——名前を組むと色付きのタブごとに
+/// 文字列の確保と Fluent の検索が `WM_MOUSEMOVE` のたびに走る。
+fn tab_digest_key(item: &super::state::TabItem) -> (&str, Option<crate::domain::tag::TagColor>) {
+    (item.caption.as_str(), item.color)
+}
+
+/// 公開する child の並びの版数（[`BarSignature::structure`]）。並びの材料に、言語切替の版数
+/// （[`TabState::locale_epoch`](super::state::TabState::locale_epoch)）を混ぜる——色名は
+/// 今のロケールで訳されるので、言語だけが変わっても名前は変わる（#1437）。
+fn structure_digest(state: &super::state::TabState, actions: &[ItemAction]) -> u64 {
+    let items = bar::digest(actions.iter().map(|action| match action {
+        ItemAction::SelectTab(i) => tab_digest_key(&state.items[*i]),
+        // キャプションと衝突しないよう、付属物には識別子を割り当てる。
+        ItemAction::NewTab => ("\u{0}new-tab", None),
+        ItemAction::Scroll(ScrollDir::Left) => ("\u{0}scroll-left", None),
+        ItemAction::Scroll(ScrollDir::Right) => ("\u{0}scroll-right", None),
+    }));
+    bar::digest([items, u64::from(state.locale_epoch.get())].into_iter())
+}
+
 /// 公開する項目の並び。**数え上げ・既定アクション・件数はすべてここから作る。**
 ///
 /// タブが先で、付属物が後。シェブロン（#1257）は溢れている間だけ現れるので、件数は
@@ -167,7 +204,7 @@ fn snapshot(hwnd: HWND) -> Option<BarSnapshot> {
                     .map(|l| clip_to_band(l.tab_rect, band));
                 let selected = state.selected_index == Some(index);
                 BarItem {
-                    name: state.items[index].caption.clone(),
+                    name: tab_display_name(&state.items[index]),
                     role: ROLE_SYSTEM_PAGETAB,
                     state: bar::item_state(ItemStateInput {
                         selectable: true,
@@ -309,13 +346,7 @@ pub(super) fn notify_changes(hwnd: HWND) {
             // **公開する child の並びそのもの**を版数にする。キャプションだけだと、溢れの
             // 有無でシェブロン 2 件が出入りしても値が変わらず（#1257）、`EVENT_OBJECT_REORDER`
             // が飛ばないまま支援技術が古い child id 列を握り続ける。
-            structure: bar::digest(actions.iter().map(|action| match action {
-                ItemAction::SelectTab(i) => state.items[*i].caption.as_str(),
-                // キャプションと衝突しないよう、付属物には識別子を割り当てる。
-                ItemAction::NewTab => "\u{0}new-tab",
-                ItemAction::Scroll(ScrollDir::Left) => "\u{0}scroll-left",
-                ItemAction::Scroll(ScrollDir::Right) => "\u{0}scroll-right",
-            })),
+            structure: structure_digest(state, &actions),
             // タブに可否の概念は無い（常に切り替えられる）。+ ボタン（#679）も常に押せる。
             // 変わるのは横スクロール（#1257）まわり — 端に着いたシェブロンの可否と、送りで
             // 出入りするタブの可視。**報告する値そのもの**を版数にするので、ただのリサイズや
@@ -391,6 +422,65 @@ mod tests {
         // 窓に 1px でも掛かっていれば見えている。
         assert!(intersects(band, rect(-45, 46)));
         assert!(intersects(band, rect(159, 250)));
+    }
+
+    fn tab_item(
+        caption: &str,
+        color: Option<crate::domain::tag::TagColor>,
+    ) -> super::super::state::TabItem {
+        super::super::state::TabItem {
+            caption: caption.to_string(),
+            icon: None,
+            loading: false,
+            locked: false,
+            color,
+        }
+    }
+
+    /// 色付きタブの支援技術向け名前には色名が含まれる（#1437）。
+    #[test]
+    fn colored_tab_name_includes_the_color_name() {
+        let item = tab_item("Work", Some(crate::domain::tag::TagColor::Red));
+        let name = tab_display_name(&item);
+        assert!(name.starts_with("Work"));
+        assert_ne!(name, "Work", "色名が付いていない: {name}");
+    }
+
+    /// 無色のタブは従来どおりキャプションそのまま。
+    #[test]
+    fn uncolored_tab_name_is_just_the_caption() {
+        let item = tab_item("Work", None);
+        assert_eq!(tab_display_name(&item), "Work");
+    }
+
+    /// 色だけを変えても、通知の構造版数（digest）は変わる必要がある——さもないと
+    /// `EVENT_OBJECT_REORDER` が飛ばず、支援技術が古い色名を握り続ける。
+    #[test]
+    fn digest_changes_when_only_the_color_changes() {
+        let plain = tab_item("Work", None);
+        let blue = tab_item("Work", Some(crate::domain::tag::TagColor::Blue));
+        let uncolored = bar::digest(std::iter::once(tab_digest_key(&plain)));
+        let colored = bar::digest(std::iter::once(tab_digest_key(&blue)));
+        assert_ne!(uncolored, colored);
+    }
+
+    /// 言語切替（`apply_accessible_name` が版数を進める）だけでも並びの版数は変わる——色名は
+    /// 今のロケールで訳すので、キャプションも色も同じまま名前が変わる（#1437 PR レビュー P2）。
+    #[test]
+    fn structure_digest_changes_when_only_the_locale_epoch_advances() {
+        let state = super::super::state::TabState {
+            items: vec![tab_item("Work", Some(crate::domain::tag::TagColor::Blue))],
+            ..Default::default()
+        };
+        let actions = item_actions(state.items.len(), false);
+        let before = structure_digest(&state, &actions);
+        assert_eq!(
+            before,
+            structure_digest(&state, &actions),
+            "同じ入力なら同じ版数"
+        );
+        state.locale_epoch.set(state.locale_epoch.get() + 1);
+        assert_ne!(before, structure_digest(&state, &actions));
     }
 
     /// 末尾の 1 件は + ボタン、その先は無い（#679）。

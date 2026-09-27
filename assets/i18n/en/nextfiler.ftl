@@ -101,6 +101,8 @@ filter-preset-min-10mb = 10 MB or larger
 filter-preset-min-100mb = 100 MB or larger
 # Saved filters (#1451)
 saved-filter-menu-empty = No saved filters (add one in Settings > Saved Filters)
+# Tab decoration (#1437)
+tab-rename-title = Tab name (leave empty to use the folder name)
 # Tab sets (#1396)
 tab-set-menu-empty = No saved tab sets
 tab-set-save-title = Save Tab Set
@@ -152,6 +154,9 @@ menu-tab-duplicate = Duplicate Tab(&D)
 menu-tab-move-to-other-pane = Move Tab to Other Pane(&M)
 menu-tab-copy-to-other-pane = Copy Tab to Other Pane(&Y)
 menu-tab-toggle-lock = Lock Tab(&K)
+menu-tab-rename = Rename Tab…(&N)
+menu-tab-color = Tab Color(&V)
+menu-tab-color-none = None(&N)
 menu-tab-close = Close Tab(&C)
 menu-tab-close-others = Close Other Tabs(&O)
 menu-tab-close-left = Close Tabs to the Left(&L)
@@ -616,6 +621,7 @@ cmd-tab-duplicate = Duplicate tab
 cmd-tab-move-to-other-pane = Move tab to other pane
 cmd-tab-copy-to-other-pane = Copy tab to other pane
 cmd-tab-toggle-lock = Toggle Tab Lock
+cmd-tab-rename = Rename tab
 cmd-tab-close-others = Close other tabs
 cmd-tab-close-left = Close tabs to the left
 cmd-tab-close-right = Close tabs to the right

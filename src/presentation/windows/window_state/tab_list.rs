@@ -64,7 +64,7 @@ pub fn collect_rows(pm: &PaneManager) -> Vec<TabRow> {
         let is_active_pane = pane_index == active_pane_index;
         for tab_index in ordered_tab_indices(pane, is_active_pane) {
             let tab = &pane.tabs[tab_index];
-            let name = tab.get_name();
+            let name = pane.tab_caption(tab);
             let path_display = display_path(tab.navigator.get_current_path());
             let label = open_row_label(pane_count, pane_index, &name, &path_display);
             rows.push(TabRow {
@@ -216,6 +216,24 @@ mod tests {
             rows[0].path_display,
             display_path(&vpath(r"C:\")),
             "活性化履歴 2 番目（直前にアクティブだった C:\\）が先頭であるべき: {paths:?}"
+        );
+    }
+
+    /// カスタム名（#1437）が付いているタブは、一覧の `name` にフォルダー名ではなくそれが載る。
+    #[test]
+    fn rows_use_custom_label() {
+        let mut state = create_test_state();
+        state.ui.pane_manager.panes[0].add_tab(vpath(r"D:\one"));
+        let key = vpath(r"D:\one").to_canonical_url();
+        state.ui.pane_manager.panes[0]
+            .tab_decorations
+            .set_label(&key, Some("My Tab".to_string()));
+
+        let rows = collect_rows(&state.ui.pane_manager);
+
+        assert!(
+            rows.iter().any(|r| r.name == "My Tab"),
+            "カスタム名が一覧の name へ反映されていない: {rows:?}"
         );
     }
 

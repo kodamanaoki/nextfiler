@@ -102,6 +102,8 @@ filter-preset-min-10mb = 10 MB 以上
 filter-preset-min-100mb = 100 MB 以上
 # 保存したフィルター（#1451）
 saved-filter-menu-empty = 保存したフィルターはありません（設定の「保存したフィルター」で登録）
+# タブの装飾（#1437）
+tab-rename-title = タブ名（空欄でフォルダー名に戻す）
 # タブセット（#1396）
 tab-set-menu-empty = 保存されたタブセットはありません
 tab-set-save-title = タブセットを保存
@@ -153,6 +155,9 @@ menu-tab-duplicate = タブを複製(&D)
 menu-tab-move-to-other-pane = タブを反対のペインへ移動(&M)
 menu-tab-copy-to-other-pane = タブを反対のペインへ複製(&Y)
 menu-tab-toggle-lock = タブをロック(&K)
+menu-tab-rename = タブ名を変更…(&N)
+menu-tab-color = タブの色(&V)
+menu-tab-color-none = なし(&N)
 menu-tab-close = タブを閉じる(&C)
 menu-tab-close-others = 他のタブを閉じる(&O)
 menu-tab-close-left = 左のタブをすべて閉じる(&L)
@@ -616,6 +621,7 @@ cmd-tab-duplicate = タブを複製
 cmd-tab-move-to-other-pane = タブを反対のペインへ移動
 cmd-tab-copy-to-other-pane = タブを反対のペインへ複製
 cmd-tab-toggle-lock = タブのロックを切り替え
+cmd-tab-rename = タブ名を変更
 cmd-tab-close-others = 他のタブを閉じる
 cmd-tab-close-left = 左のタブをすべて閉じる
 cmd-tab-close-right = 右のタブをすべて閉じる

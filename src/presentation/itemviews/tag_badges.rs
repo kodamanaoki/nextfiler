@@ -252,14 +252,27 @@ impl RowDecorator for TagDecorator {
 ///
 /// ハイコントラストでは常に空（引数の設定値によらない）。設定で無効なときも空。
 fn build_colors(tokens: &ColorTokens, config: &AppConfig) -> HashMap<TagColor, COLORREF> {
-    if tokens.high_contrast || !config.tags_enabled() {
+    if !config.tags_enabled() {
         return HashMap::new();
+    }
+    DEFAULT_COLORS
+        .iter()
+        .filter_map(|(color, _, _)| palette_colorref(*color, tokens).map(|c| (*color, c)))
+        .collect()
+}
+
+/// [`DEFAULT_COLORS`] から `color` の実効描画色を引く。ハイコントラストでは常に `None`
+/// （タグ機能の有効/無効は問わない——呼び出し側がタグ以外の用途（タブの色帯 #1437）にも
+/// 使うため、ここでは `tags_enabled` を見ない）。
+pub fn palette_colorref(color: TagColor, tokens: &ColorTokens) -> Option<COLORREF> {
+    if tokens.high_contrast {
+        return None;
     }
     let dark = is_dark_surface(tokens.layer_fill_default);
     DEFAULT_COLORS
         .iter()
-        .map(|(color, light, dk)| (*color, to_colorref(if dark { *dk } else { *light })))
-        .collect()
+        .find(|(c, _, _)| *c == color)
+        .map(|(_, light, dk)| to_colorref(if dark { *dk } else { *light }))
 }
 
 /// `0xRRGGBB` を `COLORREF`（`0x00BBGGRR`）へ。

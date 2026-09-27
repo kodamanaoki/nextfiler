@@ -407,6 +407,15 @@ pub enum AppMessage {
     /// 登録フォルダー・ピン留め・タグを読み直してから、`SettingsChanged` と同じ反映処理を
     /// 通す（読み直さないと、次の保存で読み込んだ内容が元へ戻る）。
     SettingsImported,
+    /// タブの色分け・カスタム名（#1437）が別の窓で変わった。
+    ///
+    /// 装飾（`TabDecorationManager`）は `SharedServices` の 1 つを全窓で共有するので、変えた窓
+    /// 以外にも同じ場所を開いたタブがありうる。受けた窓は `keys`（正規 URL）に一致するタブ
+    /// だけを作り直す（`tab_ops::apply_decorations_here`）。`text_changed` が偽なら色だけ。
+    TabDecorationsChanged {
+        keys: Vec<String>,
+        text_changed: bool,
+    },
     AuthDialogClosed,
 
     /// migemo 辞書の読み込みが終わった（#864）。読み込みスレッドが `post_app_message` で載せる。
@@ -511,6 +520,13 @@ pub enum TabMenuAction {
     ///
     /// [`tab_ops::transfer_tab`]: crate::presentation::keyboard::tab_ops::transfer_tab
     Transfer(crate::presentation::keyboard::tab_ops::TransferMode),
+    /// そのタブのカスタム名を変更する（#1437）。ダイアログはここで直接開かず、押した時点の
+    /// パスを [`ModalDialogKind::TabRename`] へ積んで投函する（#1940）。
+    Rename,
+    /// そのタブの色帯を変更する（[`tab_ops::set_tab_color`]、#1437）。`None` は解除。
+    ///
+    /// [`tab_ops::set_tab_color`]: crate::presentation::keyboard::tab_ops::set_tab_color
+    SetColor(Option<crate::domain::tag::TagColor>),
 }
 
 /// [`AppMessage::ShowPopupMenu`] で開けるポップアップ（#1725）。
@@ -943,6 +959,13 @@ pub enum ModalDialogKind {
     /// もの——確認を投函してから閉じた後に読み直すファイルの中身が変わっていても、削除するのは
     /// 選んだ名前で一貫させる。
     TabSetDelete(String),
+    /// タブのカスタム名の変更（#1437）。`path` は押した／アクティブだったタブのパス——
+    /// タブの位置（pane_index/tab_index）ではなくパスで運ぶのは、`TabDecorationManager` の
+    /// キーがパス単位（同じ場所を開く全タブへ同じ名前が効く）で、配送先の [`tab_ops::rename_tab`]
+    /// もパスから引き直すため。
+    ///
+    /// [`tab_ops::rename_tab`]: crate::presentation::keyboard::tab_ops::rename_tab
+    TabRename { path: crate::domain::virtual_path::VirtualPath },
 }
 
 /// `AppMessage` を `Box` 化して `PostMessageW`（非同期）で UI スレッドへ送る。

@@ -200,6 +200,58 @@ where
     }))
 }
 
+/// タブの色分け・カスタム名 1 件（#1437）。`path` は `VirtualPath::to_canonical_url()` の
+/// 正規 URL 文字列で、同じ `path` を開いた全タブへ同じ `color` / `label` が適用される。
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct TabDecorationEntry {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+/// `tab_decorations` を読み込み、**`path` を持たない（または空白だけの）エントリ**、および
+/// **`color` も `label` も持たないエントリ**（＝装飾として無意味）だけを捨てる（#1289 と
+/// 同じ方針、[`deserialize_registered_folders`] を参照）。他のエントリと設定ファイル全体は
+/// そのまま残る。色文字列自体の妥当性はここでは検査しない（未知の色は読み出し側
+/// （`TabDecorationManager::load_state`）が `None` へ落とす）。
+fn deserialize_tab_decorations<'de, D>(
+    deserializer: D,
+) -> Result<Option<Vec<TabDecorationEntry>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    struct Entry {
+        #[serde(default)]
+        path: Option<String>,
+        #[serde(default)]
+        color: Option<String>,
+        #[serde(default)]
+        label: Option<String>,
+    }
+    let entries: Option<Vec<Entry>> = Option::deserialize(deserializer)?;
+    Ok(entries.map(|list| {
+        list.into_iter()
+            .filter_map(|entry| {
+                let path = entry.path?;
+                if path.trim().is_empty() {
+                    return None;
+                }
+                if entry.color.is_none() && entry.label.is_none() {
+                    return None;
+                }
+                Some(TabDecorationEntry {
+                    path,
+                    color: entry.color,
+                    label: entry.label,
+                })
+            })
+            .collect()
+    }))
+}
+
 /// アプリケーション全体の設定（`config.toml` のトップレベル）。
 ///
 /// # 欠損フィールドは全体を巻き込まない（#1289）
@@ -488,6 +540,17 @@ pub struct AppConfig {
     /// 既定（通常モード・拡張子指定なし・タイムアウト無効）＝**現行挙動**として扱う。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icons: Option<IconConfig>,
+    /// タブの色分け・カスタム名（#1437）。`path` は `folder_views` と同じ `VirtualPath` の
+    /// 正規 URL（`to_canonical_url()`）で持ち、同じパスを開いた全タブへ同じ色・名前が付く。
+    ///
+    /// `path` を欠く、または `color` も `label` も欠くエントリは読み込み時に**そのエントリ
+    /// だけ**捨てる（[`deserialize_tab_decorations`] を参照）。
+    #[serde(
+        default,
+        deserialize_with = "deserialize_tab_decorations",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub tab_decorations: Option<Vec<TabDecorationEntry>>,
 }
 
 impl AppConfig {
@@ -7203,5 +7266,71 @@ input_history = []
         let history = loaded.history.expect("history should be present");
         assert_eq!(history.history, vec!["C:\\old".to_string()]);
         assert!(history.drive_last_dirs.is_empty());
+    }
+
+    /// タブの色分け・カスタム名（#1437）は TOML 往復で値が保たれる。
+    #[test]
+    fn tab_decorations_roundtrip() {
+        let config = AppConfig {
+            tab_decorations: Some(vec![
+                TabDecorationEntry {
+                    path: "file:///C:/work".to_string(),
+                    color: Some("red".to_string()),
+                    label: Some("仕事".to_string()),
+                },
+                TabDecorationEntry {
+                    path: "file:///C:/private".to_string(),
+                    color: Some("blue".to_string()),
+                    label: None,
+                },
+            ]),
+            ..Default::default()
+        };
+
+        let loaded = roundtrip(config);
+        let decorations = loaded
+            .tab_decorations
+            .expect("tab_decorations should be present");
+        assert_eq!(decorations.len(), 2);
+        assert_eq!(decorations[0].path, "file:///C:/work");
+        assert_eq!(decorations[0].color.as_deref(), Some("red"));
+        assert_eq!(decorations[0].label.as_deref(), Some("仕事"));
+        assert_eq!(decorations[1].path, "file:///C:/private");
+        assert_eq!(decorations[1].color.as_deref(), Some("blue"));
+        assert_eq!(decorations[1].label, None);
+    }
+
+    /// `path` を欠く `tab_decorations` エントリは、そのエントリだけ捨てられ、設定ファイル
+    /// 全体は既定へ落ちない（#1289 と同じ方針、`deserialize_tab_decorations` を参照）。
+    #[test]
+    fn tab_decoration_without_path_is_dropped_alone() {
+        let toml_str = r#"
+[window]
+x = 100
+y = 100
+width = 1024
+height = 768
+is_maximized = false
+is_dual_pane = false
+show_tree_view = true
+
+[[tab_decorations]]
+color = "red"
+label = "パス無し"
+
+[[tab_decorations]]
+path = "file:///C:/ok"
+color = "blue"
+"#;
+        let loaded: AppConfig =
+            toml::from_str(toml_str).expect("path を欠くエントリがあっても全体は読めるべき");
+        // 他のキーが既定へ落ちていないこと。
+        assert_eq!(loaded.window.width, 1024);
+        let decorations = loaded
+            .tab_decorations
+            .expect("tab_decorations should be present");
+        assert_eq!(decorations.len(), 1, "path を欠くエントリだけが捨てられる");
+        assert_eq!(decorations[0].path, "file:///C:/ok");
+        assert_eq!(decorations[0].color.as_deref(), Some("blue"));
     }
 }

@@ -41,6 +41,10 @@ pub struct TabColors {
     pub tab_disabled_text_color: COLORREF,
     /// ハイコントラスト配色か（角丸と hover 塗りを落とす, #905）。
     pub high_contrast: bool,
+    /// タブの色分け（#1437）の帯に使う実効色。並びは
+    /// [`TagColor::ALL`](crate::domain::tag::TagColor::ALL) と同順。ハイコントラストでは
+    /// 全て `None`（バッジ・タグ色帯と同じ判断、`tag_badges` モジュールドキュメント参照）。
+    pub tab_accent: [Option<COLORREF>; crate::domain::tag::TagColor::ALL.len()],
 }
 
 impl Default for TabColors {
@@ -50,8 +54,25 @@ impl Default for TabColors {
 }
 
 impl TabColors {
+    /// タブの色分け（#1437）で `color` を帯に描くときの実効色。ハイコントラストでは `None`。
+    pub fn accent_for(&self, color: crate::domain::tag::TagColor) -> Option<COLORREF> {
+        let index = crate::domain::tag::TagColor::ALL
+            .iter()
+            .position(|c| *c == color)?;
+        self.tab_accent[index]
+    }
+
     /// カラートークンからタブ配色を導出する。
     pub fn from_tokens(tokens: &ColorTokens) -> Self {
+        let tab_accent = {
+            // 長さは `TagColor::ALL` から取る。直書きすると色を足したとき添字が溢れて起動時に落ちる。
+            let mut accents = [None; crate::domain::tag::TagColor::ALL.len()];
+            for (i, color) in crate::domain::tag::TagColor::ALL.iter().enumerate() {
+                accents[i] =
+                    crate::presentation::itemviews::tag_badges::palette_colorref(*color, tokens);
+            }
+            accents
+        };
         Self {
             // ハイコントラストでは地とレイヤーが同色なので、選択タブは選択面（`COLOR_HIGHLIGHT`）
             // で塗って通常タブと区別する。ライト/ダークは従来どおりレイヤー色。
@@ -81,6 +102,7 @@ impl TabColors {
             },
             tab_disabled_text_color: tokens.text_disabled,
             high_contrast: tokens.high_contrast,
+            tab_accent,
         }
     }
 }
@@ -790,6 +812,40 @@ pub fn is_high_contrast() -> bool {
 mod tests {
     use super::*;
     use crate::domain::config::ThemeConfig;
+    use crate::domain::tag::TagColor;
+
+    /// タブの色帯（#1437）はハイコントラストでは全色 `None`（バッジ・タグ色帯と同じ判断）。
+    #[test]
+    fn tab_accent_hidden_in_high_contrast() {
+        let tokens = ColorTokens::high_contrast(SystemColors {
+            window: COLORREF(0x00_00_00_00),
+            window_text: COLORREF(0x00_FF_FF_FF),
+            highlight: COLORREF(0x00_FF_EB_1A),
+            highlight_text: COLORREF(0x00_00_00_00),
+            gray_text: COLORREF(0x00_3F_F2_3F),
+            hotlight: COLORREF(0x00_00_FF_FF),
+        });
+        let colors = TabColors::from_tokens(&tokens);
+        for color in TagColor::ALL {
+            assert_eq!(
+                colors.accent_for(*color),
+                None,
+                "{color:?} がハイコントラストで色を返している"
+            );
+        }
+    }
+
+    /// タブの色帯（#1437）はライト/ダークで実効色が異なる。
+    #[test]
+    fn tab_accent_differs_between_light_and_dark() {
+        let light = TabColors::from_tokens(&ColorTokens::new(false, AccentColors::DEFAULT));
+        let dark = TabColors::from_tokens(&ColorTokens::new(true, AccentColors::DEFAULT));
+        for color in TagColor::ALL {
+            let l = light.accent_for(*color).expect("ライトでは色が出る");
+            let d = dark.accent_for(*color).expect("ダークでは色が出る");
+            assert_ne!(l.0, d.0, "{color:?} がライト/ダークで同じ色になっている");
+        }
+    }
 
     #[test]
     fn system_mode_resolves_from_the_os_setting() {

@@ -502,6 +502,31 @@ define_menu_ids! {
     IDM_TAB_SET_APPEND;
     /// 保存したタブセットを選んで削除する（#1396）。
     IDM_TAB_SET_DELETE;
+    /// アクティブタブのカスタム名を変更する（#1437）。既定キーは持たない
+    /// （コマンドパレット・タブの右クリックメニューから起動する。メニューバーには載らない、
+    /// `IDM_TAB_*` の方針は #1734 のまま）。実行はモーダル投函経由
+    /// （[`ModalDialogKind::TabRename`] を post して開く、#1940）。
+    ///
+    /// [`ModalDialogKind::TabRename`]:
+    ///     crate::presentation::windows::main_window::app_message::ModalDialogKind::TabRename
+    IDM_TAB_RENAME;
+    /// タブの色帯を外す（#1437）。タブの右クリックメニュー専用（`TabMenuCommand` 配送。
+    /// パレット・メニューバーには載らない）。
+    IDM_TAB_COLOR_NONE;
+    /// タブの色帯を赤にする（#1437）。タブの右クリックメニュー専用。
+    IDM_TAB_COLOR_RED;
+    /// タブの色帯を橙にする（#1437）。タブの右クリックメニュー専用。
+    IDM_TAB_COLOR_ORANGE;
+    /// タブの色帯を黄にする（#1437）。タブの右クリックメニュー専用。
+    IDM_TAB_COLOR_YELLOW;
+    /// タブの色帯を緑にする（#1437）。タブの右クリックメニュー専用。
+    IDM_TAB_COLOR_GREEN;
+    /// タブの色帯を青にする（#1437）。タブの右クリックメニュー専用。
+    IDM_TAB_COLOR_BLUE;
+    /// タブの色帯を紫にする（#1437）。タブの右クリックメニュー専用。
+    IDM_TAB_COLOR_PURPLE;
+    /// タブの色帯を灰にする（#1437）。タブの右クリックメニュー専用。
+    IDM_TAB_COLOR_GRAY;
 
     /// 選択項目の一括リネームダイアログを開く（#935、親 #43）。単一/複数で分岐する
     /// [`IDM_EDIT_RENAME`]（`R`）とは別に、メニュー・コマンドパレットから常に
@@ -1832,14 +1857,15 @@ mod tests {
                         (key, label_of(key))
                     })
                     .collect();
-            assert_eq!(tab_menu.len(), 12, "タブの右クリックメニューの項目数");
+            assert_eq!(tab_menu.len(), 13, "タブの右クリックメニューの項目数");
             measured +=
                 collect_duplicates(locale, "タブ（コンテキスト）", &tab_menu, &mut violations);
         }
         // 空回り防止。ロケールごとにメニューバー 8 + 項目 74 + サブメニュー 8 + ツリー余白 3
-        // + タブ 12（#1417 で 2 増）を測る。
+        // + タブ 13（#1437 で「タブ名を変更」が 1 増。「タブの色」サブメニューは
+        // `TAB_MENU_ITEMS` に乗らないためここでは測らない）を測る。
         assert!(
-            measured >= 191,
+            measured >= 192,
             "アクセスキーを {measured} 件しか測れていない（レイアウトかカタログの読み出しが壊れている）"
         );
         assert!(

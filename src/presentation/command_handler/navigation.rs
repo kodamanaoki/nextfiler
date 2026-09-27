@@ -259,6 +259,23 @@ dispatch_commands! {
         post_app_message(window, AppMessage::ShowPopupMenu(PopupMenuKind::TabSet(TabSetPurpose::Delete)));
     }
 
+    // ===== タブ名の変更（#1437）=====
+    // ここでダイアログを直接開かない（#1940）——アクティブタブのパスだけを確定させ、
+    // モーダル投函の配送先（`tab_ops::rename_tab`）で開く。
+    menu::IDM_TAB_RENAME => {
+        let pane_index = state.ui.pane_manager.active_pane_index();
+        if let Some(path) = state
+            .ui
+            .pane_manager
+            .panes
+            .get(pane_index)
+            .and_then(|pane| pane.tabs.get(pane.active_tab_index()))
+            .map(|tab| tab.navigator.get_current_path().clone())
+        {
+            post_app_message(window, AppMessage::ShowModalDialog(ModalDialogKind::TabRename { path }));
+        }
+    }
+
     menu::IDM_FILE_OPEN => {
         Self::open_focused_item(state, window);
     }

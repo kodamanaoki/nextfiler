@@ -24,6 +24,12 @@ pub(crate) struct TabItem {
     /// [`set_tab_locked`](crate::presentation::components::specs::TabControlOperation::set_tab_locked)
     /// が押し込む。
     pub(crate) locked: bool,
+    /// タブの色分け（#1437）。`locked` と同じ理由で**項目に持たせる**——別の Vec に持つと
+    /// 挿入・削除・並べ替えのたびに追随を書く羽目になる。値の出どころは
+    /// `TabDecorationManager`（キーはタブが開いているパスの正規 URL）で、
+    /// [`set_tab_color`](crate::presentation::components::specs::TabControlOperation::set_tab_color)
+    /// が押し込む。
+    pub(crate) color: Option<crate::domain::tag::TagColor>,
 }
 
 /// 帯の上で hover し得るもの（#682）。× ボタンだけは
@@ -184,6 +190,11 @@ pub(crate) struct TabState {
     /// 最後に支援技術へ WinEvent を送ったときの状態（#1222）。
     /// [`accessible::notify_changes`](super::accessible::notify_changes) だけが読み書きする。
     pub(crate) last_a11y: BarSignature,
+    /// 言語切替（#1667）の版数（#1437）。タブの支援技術向け名前は色名を**今のロケールで**
+    /// 訳すが、変化検知の digest は訳す前の材料（キャプションと色）しか畳まないので、言語だけが
+    /// 変わっても値が動かない。`apply_accessible_name`（言語切替の入口）がこれを進めて digest に
+    /// 混ぜる。`&self` の口から進めるので `Cell`。
+    pub(crate) locale_epoch: std::cell::Cell<u32>,
 }
 
 impl Default for TabState {
@@ -220,6 +231,7 @@ impl Default for TabState {
             colors: TabColors::default(),
             tracking_mouse: false,
             last_a11y: BarSignature::default(),
+            locale_epoch: std::cell::Cell::new(0),
         }
     }
 }

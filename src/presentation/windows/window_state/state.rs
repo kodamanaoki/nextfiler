@@ -15,6 +15,7 @@ use crate::application::preview::PreviewResolver;
 use crate::application::registered_folder_manager::RegisteredFolderManager;
 use crate::application::roles_updater::RoleResolver;
 use crate::application::roles_updater::ViewportRolesUpdater;
+use crate::application::tab_decoration_manager::TabDecorationManager;
 use crate::application::transfer_rate::TransferRateEstimator;
 use crate::domain::FileSystem;
 use crate::domain::config::{ConfigStore, ViewProperties};
@@ -157,6 +158,9 @@ pub struct WindowServices {
     pub auth_services: Arc<AuthServices>,
     pub history_manager: Arc<HistoryManager>,
     pub registered_folder_manager: Arc<RegisteredFolderManager>,
+    /// タブの色分け・カスタム名（#1437）。パス（`VirtualPath::to_canonical_url()`）単位で
+    /// 保持する。
+    pub tab_decoration_manager: Arc<TabDecorationManager>,
     pub config_repository: Option<Arc<dyn ConfigStore>>,
     /// タグ（#1317）の永続化先（`tags.toml`）。付け外し・タグ定義の変更のたびに保存する。
     /// `None` はタグ機能が配線されていない（テスト等）。

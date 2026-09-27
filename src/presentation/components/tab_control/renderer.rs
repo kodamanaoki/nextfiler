@@ -324,6 +324,24 @@ pub(crate) unsafe fn draw_tab(
             let _ = DeleteObject(sep_pen.into());
         }
 
+        // タブの色分け（#1437）。下辺区切り線の**後**に描き、線を覆う。選択中タブにも描く
+        // （選択が色を隠さないように）。ハイコントラストでは `TabColors::accent_for` が
+        // 常に `None` なので描かれない。
+        if let Some(color) = item.color
+            && let Some(accent) = colors.accent_for(color)
+        {
+            let height = ((3 * dpi as i32) / 96).max(1);
+            let accent_rect = RECT {
+                left: layout.tab_rect.left,
+                top: layout.tab_rect.bottom - height,
+                right: layout.tab_rect.right,
+                bottom: layout.tab_rect.bottom,
+            };
+            let accent_brush = CreateSolidBrush(accent);
+            let _ = FillRect(hdc, &accent_rect, accent_brush);
+            let _ = DeleteObject(accent_brush.into());
+        }
+
         // 列挙中（#679）はアイコンの代わりにスピナーを描く。フォルダーのアイコンは残したまま
         // なので、完了して `loading` が下りればそのまま元の絵に戻る。
         if item.loading {

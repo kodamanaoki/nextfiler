@@ -426,6 +426,168 @@ pub fn toggle_tab_lock(state: &mut WindowState, pane_index: usize, tab_index: us
     set_tab_locked(state, pane_index, tab_index, !locked);
 }
 
+/// パス `path` の色帯を変更する（#1437）。パレット・タブの右クリックメニュー（`TabMenuCommand`）
+/// はすべてここへ合流する。書き込み口はこれと [`rename_tab`] の 2 つだけ。
+///
+/// `TabDecorationManager` のキーはパス単位なので、同じ場所を開いている**すべての**タブへ
+/// 反映する（`apply_decoration` は正規 URL が一致するタブだけへ触る、`Pane` 側の不変条件）。
+pub fn set_tab_color(
+    state: &mut WindowState,
+    path: &VirtualPath,
+    color: Option<crate::domain::tag::TagColor>,
+) {
+    let key = path.to_canonical_url();
+    state.services.tab_decoration_manager.set_color(&key, color);
+    LayoutController::persist_tab_decorations(state);
+    propagate_decorations(state, vec![key], false);
+}
+
+/// この窓のタブのうち、`keys`（正規 URL）の場所を開いているものだけへ装飾を反映する（#1437）。
+/// [`AppMessage::TabDecorationsChanged`] の配送先でもある。
+///
+/// [`AppMessage::TabDecorationsChanged`]:
+///     crate::presentation::windows::main_window::app_message::AppMessage::TabDecorationsChanged
+pub fn apply_decorations_here(state: &mut WindowState, keys: &[String], text_changed: bool) {
+    for pane in state.ui.pane_manager.panes.iter_mut() {
+        for key in keys {
+            pane.apply_decoration(key, text_changed);
+        }
+    }
+}
+
+/// 装飾の変更（#1437）を**全窓へ**届ける。この窓へはその場で、他の窓へは
+/// [`AppMessage::TabDecorationsChanged`] の投函で。
+///
+/// `TabDecorationManager` は `SharedServices` の 1 つを全窓が共有するので、別の窓にも同じ場所を
+/// 開いたタブがありうる。この窓の分まで投函にしないのは、呼び出し元（とテスト）が戻った時点で
+/// 帯が揃っていることを期待するため（窓の登録簿が空のテストでは投函先が無い）。
+///
+/// [`AppMessage::TabDecorationsChanged`]:
+///     crate::presentation::windows::main_window::app_message::AppMessage::TabDecorationsChanged
+pub fn propagate_decorations(state: &mut WindowState, keys: Vec<String>, text_changed: bool) {
+    use crate::presentation::windows::main_window::app_message::{AppMessage, post_app_message};
+    apply_decorations_here(state, &keys, text_changed);
+    let own = state.ui.main_window;
+    for hwnd in crate::presentation::windows::window_registry::all() {
+        if Some(hwnd) != own {
+            post_app_message(
+                hwnd,
+                AppMessage::TabDecorationsChanged {
+                    keys: keys.clone(),
+                    text_changed,
+                },
+            );
+        }
+    }
+}
+
+/// パス `path` のカスタム名を変更する（#1437）。[`ModalDialogKind::TabRename`] の配送先で、
+/// メニュー・コマンドはどちらもダイアログを直接開かず、ここへ投函する（#1940）。
+///
+/// [`tab_set_controller::TabSetController::handle_save`] と同じ 3 段構成
+/// （開く前 → モーダル中は借用ゼロ → 閉じた後）。書き込み口は [`set_tab_color`] とこの 2 つだけ。
+///
+/// [`ModalDialogKind::TabRename`]:
+///     crate::presentation::windows::main_window::app_message::ModalDialogKind::TabRename
+/// [`tab_set_controller::TabSetController::handle_save`]:
+///     crate::presentation::windows::window_state::tab_set_controller::TabSetController::handle_save
+///
+/// # Safety
+///
+/// `window` はメインウィンドウで、UI スレッドから呼ぶこと。
+pub unsafe fn rename_tab(window: HWND, path: VirtualPath) {
+    use crate::presentation::windows::window_state::popup_host;
+
+    struct RenamePrep {
+        initial_value: String,
+        font: windows::Win32::Graphics::Gdi::HFONT,
+        dialog_service: std::sync::Arc<dyn crate::presentation::dialogs::service::DialogService>,
+        history_manager: std::sync::Arc<crate::application::history_manager::HistoryManager>,
+        registered_folder_manager:
+            std::sync::Arc<crate::application::registered_folder_manager::RegisteredFolderManager>,
+    }
+
+    let key = path.to_canonical_url();
+
+    // --- 1. 開く前 ---
+    let Some(state) = (unsafe { popup_host::state_of(window) }) else {
+        return;
+    };
+    let existing_label = state
+        .services
+        .tab_decoration_manager
+        .get(&key)
+        .and_then(|decoration| decoration.label);
+    let had_label = existing_label.is_some();
+    let initial_value = match existing_label {
+        Some(label) => label,
+        None => state
+            .ui
+            .pane_manager
+            .panes
+            .iter()
+            .find_map(|pane| {
+                pane.tabs
+                    .iter()
+                    .find(|tab| tab.navigator.get_current_path().to_canonical_url() == key)
+                    .map(|tab| pane.tab_caption(tab))
+            })
+            .unwrap_or_default(),
+    };
+    let prep = RenamePrep {
+        initial_value,
+        font: state.ui.theme_state.ui_font.unwrap_or_default(),
+        dialog_service: state.services.dialog_service.clone(),
+        history_manager: state.services.history_manager.clone(),
+        registered_folder_manager: state.services.registered_folder_manager.clone(),
+    };
+
+    // --- 2. モーダル中: 借用ゼロ ---
+    let name = prep
+        .dialog_service
+        .show_input_dialog(
+            window,
+            crate::fl!("tab-rename-title").as_str(),
+            &prep.initial_value,
+            Vec::new(),
+            prep.font,
+            prep.history_manager,
+            prep.registered_folder_manager,
+        )
+        .unwrap_or_else(|e| {
+            log::error!("show_input_dialog failed: {e}");
+            None
+        });
+    // キャンセル（`None`）なら何もしない。空文字は「クリア」の意思表示なので、そのまま
+    // `set_label` へ渡す（trim・空判定は manager 側が行う）。
+    let Some(name) = name else {
+        return;
+    };
+    // カスタム名が無いまま初期値（今の表示名）を変えずに確定したら、何も付けない。付けると
+    // `home://` の「ホーム」のようなロケール依存の見出しがその言語のまま固定される
+    // （`relabel_tab_for_locale` はカスタム名のタブを飛ばす）。
+    if unchanged_default_name(had_label, &prep.initial_value, &name) {
+        return;
+    }
+
+    // --- 3. 閉じた後 ---
+    let Some(state) = (unsafe { popup_host::state_of(window) }) else {
+        return;
+    };
+    state
+        .services
+        .tab_decoration_manager
+        .set_label(&key, Some(name));
+    LayoutController::persist_tab_decorations(state);
+    propagate_decorations(state, vec![key], true);
+}
+
+/// 名前の入力（[`rename_tab`]）が「何も変えていない」か。カスタム名が無く、確定した値が
+/// 初期値（今の表示名）と同じなら真。カスタム名があれば、同じ値でも付け直すだけで害は無い。
+fn unchanged_default_name(had_label: bool, initial_value: &str, entered: &str) -> bool {
+    !had_label && entered.trim() == initial_value.trim()
+}
+
 /// `Ctrl+F4`（[`menu::IDM_TAB_CLOSE`](crate::presentation::components::menu::IDM_TAB_CLOSE)）:
 /// アクティブタブを閉じる。
 ///
@@ -1732,6 +1894,93 @@ mod tests {
 
         toggle_tab_lock(&mut state, 0, 0);
         assert!(!state.ui.pane_manager.panes[0].tabs[0].attrs.locked);
+    }
+
+    /// [`set_tab_color`] は `TabDecorationManager` へキー（正規 URL）単位で書き込み、
+    /// **同じ場所を開いている全ペインのタブ**へ `apply_decoration` を反映する（#1437）。
+    #[test]
+    fn set_tab_color_applies_to_all_tabs_with_same_path() {
+        use crate::domain::tag::TagColor;
+        use crate::presentation::windows::window_state::pane_test_support::{
+            create_test_state, push_second_pane,
+        };
+        use crate::tests::mocks::ui_mock::MockTabControl;
+
+        let mut state = create_test_state();
+        push_second_pane(&mut state);
+        // 両ペインとも既定のタブは "C:\\"（`pane_test_support` の初期パス）で、同じキーを指す。
+        let mut calls_per_pane = Vec::new();
+        for pane in state.ui.pane_manager.panes.iter_mut() {
+            let mock_tc = Box::new(MockTabControl::new());
+            calls_per_pane.push(mock_tc.calls.clone());
+            pane.tab_control = Some(mock_tc);
+            pane.sync_tabs();
+        }
+
+        let path = state.ui.pane_manager.panes[0]
+            .active_tab()
+            .navigator
+            .get_current_path()
+            .clone();
+        for calls in &calls_per_pane {
+            calls.lock().unwrap().clear();
+        }
+        set_tab_color(&mut state, &path, Some(TagColor::Red));
+
+        let key = path.to_canonical_url();
+        assert_eq!(
+            state
+                .services
+                .tab_decoration_manager
+                .get(&key)
+                .and_then(|d| d.color),
+            Some(TagColor::Red),
+            "manager に保存されているべき"
+        );
+
+        for (i, calls) in calls_per_pane.iter().enumerate() {
+            let calls = calls.lock().unwrap();
+            assert!(
+                calls
+                    .iter()
+                    .any(|c: &String| c == &format!("set_tab_color(0, {:?})", Some(TagColor::Red))),
+                "ペイン{i}の帯へ色が反映されていない: {calls:?}"
+            );
+        }
+    }
+
+    /// `color: None` は `TabDecorationManager` のエントリを消す（ラベルが無ければ削除）。
+    #[test]
+    fn set_tab_color_none_clears_entry() {
+        use crate::domain::tag::TagColor;
+        use crate::presentation::windows::window_state::pane_test_support::create_test_state;
+
+        let mut state = create_test_state();
+        let path = state.ui.pane_manager.panes[0]
+            .active_tab()
+            .navigator
+            .get_current_path()
+            .clone();
+        let key = path.to_canonical_url();
+
+        set_tab_color(&mut state, &path, Some(TagColor::Blue));
+        assert!(state.services.tab_decoration_manager.get(&key).is_some());
+
+        set_tab_color(&mut state, &path, None);
+        assert!(
+            state.services.tab_decoration_manager.get(&key).is_none(),
+            "色を外すとラベルが無ければエントリごと消えるべき"
+        );
+    }
+
+    /// カスタム名が無いまま初期値を変えずに確定したら「変更なし」（#1437）。付けてしまうと
+    /// `home://` の見出しがその言語のまま固定される。カスタム名があれば同じ値でも付け直してよい。
+    #[test]
+    fn confirming_the_default_name_unchanged_is_a_no_op() {
+        assert!(unchanged_default_name(false, "ホーム", "ホーム"));
+        assert!(unchanged_default_name(false, "ホーム", " ホーム "));
+        assert!(!unchanged_default_name(false, "ホーム", "作業"));
+        assert!(!unchanged_default_name(true, "作業", "作業"));
     }
 
     /// 合流 ON で同じ場所を開くと、タブは増えず**そのタブへ切り替わる**（#1712）。

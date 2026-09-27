@@ -671,6 +671,7 @@ fn test_close_last_tab_dual_pane_left() {
         std::sync::Arc::new(nextfiler::infrastructure::s3_filesystem::S3Connections::new()),
         factory.clone_box(),
         providers.clone(),
+        state.services.tab_decoration_manager.clone(),
     );
     state.ui.pane_manager.panes.push(pane2);
     assert_eq!(state.ui.pane_manager.panes.len(), 2);
@@ -715,6 +716,7 @@ fn test_close_last_tab_dual_pane_right() {
         std::sync::Arc::new(nextfiler::infrastructure::s3_filesystem::S3Connections::new()),
         factory.clone_box(),
         providers.clone(),
+        state.services.tab_decoration_manager.clone(),
     );
     state.ui.pane_manager.panes.push(pane2);
     assert_eq!(state.ui.pane_manager.panes.len(), 2);
