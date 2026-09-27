@@ -676,6 +676,14 @@ impl LayoutController {
                 config.pinned_folders = Some(mgr.to_vec());
             }
 
+            // Save tab decorations (#1437)。
+            let tab_decorations = state.services.tab_decoration_manager.to_config();
+            config.tab_decorations = if tab_decorations.is_empty() {
+                None
+            } else {
+                Some(tab_decorations)
+            };
+
             if let Err(e) = repo.save(&config) {
                 log::error!("Failed to save config: {:?}", e);
             }
@@ -735,6 +743,31 @@ impl LayoutController {
             let (snapshot, failure) = repo.load();
             repo.preserve_if_unreadable(failure);
             store.load_state(snapshot);
+        }
+
+        // タブの色分け・カスタム名（#1437）。
+        state
+            .services
+            .tab_decoration_manager
+            .load_state(config.tab_decorations.as_deref().unwrap_or(&[]));
+    }
+
+    /// タブの色分け・カスタム名（#1437）を即時保存する。ディスク上の他の設定を巻き込まない
+    /// よう `repo.load()` した最新の config へ書き戻してから保存する（`file_operation_controller`
+    /// の `persist_pins` と同じ形）。`config_repository` が無い（テスト等）場合は何もしない。
+    pub fn persist_tab_decorations(state: &WindowState) {
+        let Some(repo) = &state.services.config_repository else {
+            return;
+        };
+        let mut config = repo.load();
+        let tab_decorations = state.services.tab_decoration_manager.to_config();
+        config.tab_decorations = if tab_decorations.is_empty() {
+            None
+        } else {
+            Some(tab_decorations)
+        };
+        if let Err(e) = repo.save(&config) {
+            log::error!("Failed to save config: {:?}", e);
         }
     }
 }
@@ -1166,7 +1199,9 @@ mod tests {
     #[test]
     fn import_then_save_config_keeps_imported_values() {
         use crate::application::pinned_folder_manager::PinnedFolderManager;
-        use crate::domain::config::{AppConfig, ConfigStore, HistoryConfig, RegisteredFolder};
+        use crate::domain::config::{
+            AppConfig, ConfigStore, HistoryConfig, RegisteredFolder, TabDecorationEntry,
+        };
         use crate::presentation::windows::window_state::pane_test_support::create_test_state;
         use crate::tests::temp_files::TempConfig;
         use std::sync::Arc;
@@ -1202,6 +1237,10 @@ mod tests {
                 drive_last_dirs: Default::default(),
             })
             .unwrap();
+        state
+            .services
+            .tab_decoration_manager
+            .set_color("file:///C:/old", Some(crate::domain::tag::TagColor::Blue));
 
         // 別マシンから持ち込んだ設定がディスクに置かれた状態を作る。
         let imported = AppConfig {
@@ -1214,6 +1253,11 @@ mod tests {
                 exclude_patterns: Vec::new(),
                 drive_last_dirs: Default::default(),
             }),
+            tab_decorations: Some(vec![TabDecorationEntry {
+                path: "file:///D:/imported".to_string(),
+                color: Some("red".to_string()),
+                label: Some("imported".to_string()),
+            }]),
             ..Default::default()
         };
         repo.save(&imported).unwrap();
@@ -1241,6 +1285,10 @@ mod tests {
             saved.history.map(|h| h.input_history),
             Some(vec!["imported-input".to_string()]),
             "入力履歴が読み込み前の値へ戻っている"
+        );
+        assert_eq!(
+            saved.tab_decorations, imported.tab_decorations,
+            "タブの色分け・カスタム名が読み込み前の値へ戻っている"
         );
     }
 

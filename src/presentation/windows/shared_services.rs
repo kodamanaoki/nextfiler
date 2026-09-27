@@ -15,6 +15,7 @@ use crate::application::auth_services::AuthServices;
 use crate::application::history_manager::HistoryManager;
 use crate::application::navigator::CloudFileSystems;
 use crate::application::registered_folder_manager::RegisteredFolderManager;
+use crate::application::tab_decoration_manager::TabDecorationManager;
 use crate::domain::FileSystem;
 use crate::domain::config::{AppConfig, ConfigStore};
 use crate::infrastructure::ftp_filesystem::FtpConnections;
@@ -55,6 +56,9 @@ pub struct SharedServices {
     pub auth_services: Arc<AuthServices>,
     pub history_manager: Arc<HistoryManager>,
     pub registered_folder_manager: Arc<RegisteredFolderManager>,
+    /// タブの色分け・カスタム名（#1437）。パス（`VirtualPath::to_canonical_url()`）単位で
+    /// 保持し、`config.toml` の `[[tab_decorations]]` から復元する。
+    pub tab_decoration_manager: Arc<TabDecorationManager>,
     pub config_store: Arc<dyn ConfigStore>,
     /// 書庫 FS の生成器。窓ごとに `clone_box` して配る。
     pub archive_factory: Box<dyn crate::domain::archive_provider::ArchiveFileSystemFactory>,
@@ -149,6 +153,11 @@ impl SharedServices {
         let webdav_connections = Arc::new(WebDavConnections::new());
         let s3_connections = Arc::new(S3Connections::new());
 
+        // タブの色分け・カスタム名（#1437）。`config.toml` とは別ファイルを持たず、
+        // `AppConfig::tab_decorations` から復元する（`folder_views` と同じキー空間）。
+        let tab_decoration_manager = Arc::new(TabDecorationManager::new());
+        tab_decoration_manager.load_state(config.tab_decorations.as_deref().unwrap_or(&[]));
+
         Self {
             file_system: fs,
             shell_fs,
@@ -162,6 +171,7 @@ impl SharedServices {
             auth_services,
             history_manager,
             registered_folder_manager,
+            tab_decoration_manager,
             config_store,
             archive_factory: factory,
             archive_providers: providers,

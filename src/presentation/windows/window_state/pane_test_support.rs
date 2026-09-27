@@ -131,6 +131,9 @@ pub(crate) fn create_test_state_observing_dialogs(
             registered_folder_manager: Arc::new(
                 crate::application::registered_folder_manager::RegisteredFolderManager::new(),
             ),
+            tab_decoration_manager: Arc::new(
+                crate::application::tab_decoration_manager::TabDecorationManager::new(),
+            ),
             config_repository: None,
             tag_repository: None,
             tab_set_repository: None,
