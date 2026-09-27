@@ -993,18 +993,12 @@ impl DirectoryListingController {
                     } else {
                         SelectionStrategy::Name(target.to_string())
                     }
-                } else if let Some(idx) = tab.temp_focused_index {
-                    SelectionStrategy::TempIndex(idx)
                 } else {
                     SelectionStrategy::Restore(restore)
                 };
 
                 // セクション見出しの一覧（クラウド #656 / タグ #1318）は SVG を行アイコンへ。
                 DirectoryListingController::apply_section_listing_icons(tab, &tag_state);
-
-                if let SelectionStrategy::TempIndex(_) = strategy {
-                    tab.temp_focused_index = None;
-                }
 
                 pane.update_active_tab_text();
                 Some((strategy, is_empty))
@@ -2446,7 +2440,6 @@ impl DirectoryListingController {
 #[derive(Debug)]
 enum SelectionStrategy {
     Name(String),
-    TempIndex(i32),
     Index(i32),
     /// 越境の着地（#1408）: 表示順で**最初のファイル**行。
     FirstFile,
@@ -2475,9 +2468,7 @@ impl SelectionStrategy {
             SelectionStrategy::Name(name) => {
                 find_row(lv, None, Some(name)).unwrap_or(0) // Default to 0 if not found
             }
-            SelectionStrategy::TempIndex(idx) | SelectionStrategy::Index(idx) => {
-                clamp_index(*idx, len)
-            }
+            SelectionStrategy::Index(idx) => clamp_index(*idx, len),
             // 越境の着地（#1408）。**行の端ではなくファイルの端**を探す——`Index(0)` に倒すと
             // `..` にカーソルが乗り、隣のフォルダーへ送ったのにプレビューがフォルダー情報に
             // なる。ファイルが 1 つも無いフォルダーへ着いたときだけ 0 へ落ちる（そこは
