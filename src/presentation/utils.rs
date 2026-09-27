@@ -194,6 +194,12 @@ pub fn is_cloud_root(vpath: &VirtualPath) -> bool {
 ///   各クラウドサービスルート・OneDrive ログインプレースホルダー）: 子で実 FS へ切り替わるため、
 ///   開始時の疑似 FS ではルート/site 以外（実ドライブ/ライブラリ URL）を列挙できない。
 /// - ごみ箱（Shell の RecycleBin）: 元の場所がばらばらの削除済み項目を並べた一覧。
+/// - ファイルシステムでない Shell 名前空間（PC・コントロールパネル・ネットワーク・ライブラリ、
+///   `SFGAO_FILESYSTEM` を持たないもの。#2298）: 並ぶのはドライブやアプレットで、その名前を
+///   実フォルダーの名前と突き合わせる意味が無く、一括適用は子（`C:\` 等）から全ドライブを走査する。
+///   `shell:SendTo` のように実フォルダーへ解決する Shell は含まない。判定は COM を 1 回呼ぶ
+///   （[`shell_location_is_filesystem`](crate::infrastructure::shell_filesystem::shell_location_is_filesystem)、
+///   解決できなければ含む側）。
 ///
 /// セクションや合成ルートの**配下の実体**（`C:\`・`\\wsl.localhost\Ubuntu`・実クラウド
 /// フォルダー）は含まない。貼り付け・作成の宛先ガードはこちらでなく
@@ -215,7 +221,15 @@ pub fn is_non_folder_listing(vpath: &VirtualPath) -> bool {
             return true;
         }
     }
-    vpath.is_recycle_bin()
+    if vpath.is_recycle_bin() {
+        return true;
+    }
+    match vpath {
+        VirtualPath::Shell(parsing_name) => {
+            !crate::infrastructure::shell_filesystem::shell_location_is_filesystem(parsing_name)
+        }
+        _ => false,
+    }
 }
 
 /// 現在フォルダーがサブツリー一括適用（#485・`ApplyViewPropsJob`）の対象にできる
@@ -1069,6 +1083,17 @@ mod tests {
         assert!(is_non_folder_listing(&VirtualPath::Shell(
             crate::domain::virtual_path::RECYCLE_BIN_PARSING_NAME.to_string()
         )));
+        // ファイルシステムでない Shell（PC・コントロールパネル）は断り、実フォルダーへ解決する
+        // Shell（`shell:SendTo`）は受け付ける（#2298）。Shell を一律に断る形でも、見ない形でも落ちる。
+        assert!(is_non_folder_listing(&VirtualPath::Shell(
+            "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}".to_string()
+        )));
+        assert!(is_non_folder_listing(&VirtualPath::Shell(
+            "::{26EE0668-A00A-44D7-9371-BEB064C98683}".to_string()
+        )));
+        let send_to = VirtualPath::from_string("shell:SendTo");
+        assert!(send_to.is_shell());
+        assert!(!is_non_folder_listing(&send_to));
         // セクション「ドライブ」の子（`C:\`）や実フォルダーは一覧でなく実体。
         assert!(!is_non_folder_listing(&VirtualPath::from_physical(
             PathBuf::from(r"C:\")
@@ -1089,6 +1114,18 @@ mod tests {
         // ごみ箱（Shell の RecycleBin GUID）は対象外。
         let recycle = VirtualPath::Shell("::{645FF040-5081-101B-9F08-00AA002F954E}".to_string());
         assert!(!supports_apply_view_props(&recycle));
+    }
+
+    /// 一括適用は PC（子が `C:\` 等の実ドライブになり全ドライブを走査する）では出さず、実フォルダーへ
+    /// 解決する Shell（`shell:Personal`）では出す（#2298）。
+    #[test]
+    fn test_supports_apply_view_props_rejects_non_filesystem_shell_but_allows_real_shell_folders() {
+        assert!(!supports_apply_view_props(&VirtualPath::Shell(
+            "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}".to_string()
+        )));
+        assert!(supports_apply_view_props(&VirtualPath::from_string(
+            "shell:Personal"
+        )));
     }
 
     // ===== セクション見出しの行アイコン（#656 / #1318 / #1771） =====

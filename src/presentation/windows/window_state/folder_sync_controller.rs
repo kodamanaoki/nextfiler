@@ -45,7 +45,8 @@ pub struct PendingSync {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SyncRefusal {
     /// 実体のフォルダーでない一覧（[`is_non_folder_listing`]：合成ビュー・セクション見出し・
-    /// 合成ルート・ごみ箱）。
+    /// 合成ルート・ごみ箱）。述語が含むファイルシステムでない Shell（PC 等、#2298）は
+    /// 先に [`Self::ShellLocation`] で返るのでここには来ない。
     NonFolderListing,
     /// Shell 名前空間（PC・コントロールパネル・`shell:` の場所）。`ShellFileSystem` は
     /// `open_read` も `as_writable` も持たず、コピーは必ず失敗するのにミラーの削除だけは
@@ -68,15 +69,18 @@ impl SyncRefusal {
 
 /// どちら側にも据えられない一覧なら、その理由を返す。
 ///
-/// [`is_non_folder_listing`] を先に見る——ごみ箱は Shell 名前空間だが、一覧の側の文言を
-/// 保つ。`is_non_folder_listing` は比較マーク・一括適用と共有の述語なので、Shell の判定は
-/// そちらへ足さずここだけの別条件にする。
+/// 同期は Shell 名前空間を**一律に**断る（実フォルダーへ解決する `shell:SendTo` も）。
+/// 比較マーク・一括適用と共有の [`is_non_folder_listing`] は、ファイルシステムでない Shell
+/// （PC・コントロールパネル）だけを含む（#2298）ので、Shell の判定を**先に**見て、PC にも
+/// Shell 側の文言を保つ（先に述語を見ると PC だけ一覧側の文言へ化ける）。ごみ箱は Shell だが
+/// 一覧の側の文言を保つため Shell の判定から外す。
 fn sync_refusal(source: &VirtualPath, target: &VirtualPath) -> Option<SyncRefusal> {
+    let shell_location = |p: &VirtualPath| p.is_shell() && !p.is_recycle_bin();
+    if shell_location(source) || shell_location(target) {
+        return Some(SyncRefusal::ShellLocation);
+    }
     if is_non_folder_listing(source) || is_non_folder_listing(target) {
         return Some(SyncRefusal::NonFolderListing);
-    }
-    if source.is_shell() || target.is_shell() {
-        return Some(SyncRefusal::ShellLocation);
     }
     None
 }
