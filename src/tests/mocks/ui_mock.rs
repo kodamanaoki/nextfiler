@@ -681,6 +681,35 @@ impl ListViewOperation for MockListView {
             .collect();
         matched
     }
+    /// 表示順インデックスが載っている行を加算でチェックする（#2293、検索中の全マーク）。
+    ///
+    /// **判定は本番（[`ItemListController::on_mark_indices`]）へ委譲する**（`mark_by_names`
+    /// と同じ方針）。
+    ///
+    /// [`ItemListController::on_mark_indices`]:
+    ///     crate::presentation::itemviews::controller::ItemListController::on_mark_indices
+    fn mark_indices(&self, indices: &[usize]) -> usize {
+        use crate::presentation::itemviews::controller::ItemListController;
+        use crate::presentation::itemviews::selection_manager::SelectionManager;
+
+        self.calls.lock().unwrap().push("mark_indices".to_string());
+        let items = self.model_items.lock().unwrap().clone();
+        let model = crate::application::item_model::FileItemModel::new(items);
+        let mut sel = SelectionManager::new();
+        sel.set_count(model.count());
+        for &i in self.checked_indices.lock().unwrap().iter() {
+            if let Ok(i) = usize::try_from(i) {
+                sel.set_checked(i, true);
+            }
+        }
+        let matched = ItemListController::on_mark_indices(&mut sel, &model, indices);
+        *self.checked_indices.lock().unwrap() = sel
+            .checked_indices()
+            .into_iter()
+            .map(|i| i as i32)
+            .collect();
+        matched
+    }
     fn mark_by_compare(
         &self,
         other: &crate::application::folder_compare::FolderIndex,

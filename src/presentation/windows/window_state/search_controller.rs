@@ -7,7 +7,12 @@ pub struct SearchController;
 impl SearchController {
     // ========== インクリメンタルサーチ ==========
 
-    /// 検索モードを開始し、最初の文字を設定
+    /// 検索モードを開始し、最初の文字を設定。
+    ///
+    /// **一致方式・マークサーチの一時切り替え（#2293）は `reset_session_overrides` を呼ばず、
+    /// またぐ**——検索中に別の文字で始め直した（クエリが空振りしてリセットされた）だけでは
+    /// 「その検索」が終わったことにならない。一時切り替えが config の既定へ戻るのは
+    /// [`end_search`](Self::end_search) だけ。
     pub fn start_search(
         state: &mut WindowState,
         window: windows::Win32::Foundation::HWND,

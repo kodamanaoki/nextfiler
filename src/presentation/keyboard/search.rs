@@ -356,14 +356,19 @@ impl KeyboardHandler {
         state.ui.search_state.last_match_index = Some(index);
     }
 
-    /// アクティブペインの一覧で、現在の該当条件（`SearchController::is_hit`）に該当する行の
-    /// 名前を全マークする（`Ctrl+Space`、#2293）。既存のチェックは保持したまま加算する
-    /// （`..` は [`ItemListController::on_mark_by_names`] が除外）。
+    /// アクティブペインの一覧で、現在の該当条件（`SearchController::is_hit`）に該当する行を
+    /// 全マークする（`Ctrl+Space`、#2293）。既存のチェックは保持したまま加算する（`..` は
+    /// [`ItemListController::on_mark_indices`] が除外）。
+    ///
+    /// **判定は行（表示順インデックス）で行う**——名前で照合すると、`search://` のように
+    /// 複数フォルダーを平坦化するビューでは同名の非該当行までマークされる
+    /// （[`specs.rs`](crate::presentation::components::specs) の規約: 同一ペイン内の照合を
+    /// 名前でやらない）。
     ///
     /// 戻り値は該当した行数（0 なら呼び出し側がトーストで断る）。
     ///
-    /// [`ItemListController::on_mark_by_names`]:
-    ///     crate::presentation::itemviews::controller::ItemListController::on_mark_by_names
+    /// [`ItemListController::on_mark_indices`]:
+    ///     crate::presentation::itemviews::controller::ItemListController::on_mark_indices
     fn mark_all_hits(state: &mut WindowState) -> usize {
         let pane_index = state.ui.pane_manager.active_pane_index();
         let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
@@ -372,34 +377,16 @@ impl KeyboardHandler {
         let Some(lv) = pane.active_tab().list_view.as_ref() else {
             return 0;
         };
-        let case = pane.get_current_fs().name_equivalence();
         let item_count = lv.get_item_count().max(0) as usize;
 
-        let mut keys = std::collections::HashSet::new();
-        for i in 0..item_count {
-            if SearchController::is_hit(state, lv.as_ref(), i)
-                && let Some(item) = lv.item_at(i)
-            {
-                keys.insert(case.name_key(&item.name));
-            }
-        }
-        if keys.is_empty() {
+        let indices: Vec<usize> = (0..item_count)
+            .filter(|&i| SearchController::is_hit(state, lv.as_ref(), i))
+            .collect();
+        if indices.is_empty() {
             return 0;
         }
 
-        let pane = state
-            .ui
-            .pane_manager
-            .panes
-            .get(pane_index)
-            .expect("直前に存在を確認済み");
-        let lv = pane
-            .active_tab()
-            .list_view
-            .as_ref()
-            .expect("直前に存在を確認済み");
-        lv.mark_by_names(&keys, case);
-        keys.len()
+        lv.mark_indices(&indices)
     }
 
     /// アクティブペインの一覧にチェック済みの行が 1 つでもあるか（`Shift+Space` を
@@ -1516,14 +1503,19 @@ mod search_ops_action_tests {
                 IsearchAction::NextHit,
                 "↓ は次の該当",
             ),
-            // --- 対照: 修飾が完全一致しないものは None（検索終了処理へ落ちる） ---
+            // --- 対照: 修飾が完全一致しないものは None ---
+            //
+            // ここでの `None` は「検索終了処理へ落ちる」ことを意味しない。修飾付きの ↑/↓ は
+            // `forwards_during_search` が偽になるため一覧/ツリーの既定へ素通しされ、そもそも
+            // ここ（`isearch_action`）へ届かない。この表は「届いた場合でも検索専用操作には
+            // ならない」ことだけを見る。
             (
                 VK_DOWN.0,
                 true,
                 false,
                 false,
                 IsearchAction::None,
-                "Ctrl+↓ は対象外",
+                "Ctrl+↓ は検索専用操作に一致しない",
             ),
             (
                 VK_DOWN.0,
@@ -1531,7 +1523,7 @@ mod search_ops_action_tests {
                 true,
                 false,
                 IsearchAction::None,
-                "Shift+↓ は対象外",
+                "Shift+↓ は検索専用操作に一致しない",
             ),
             (
                 VK_TAB.0,
@@ -1708,6 +1700,66 @@ mod search_ops_tests {
         assert!(lv.is_selected(3), "avocado.txt は該当してマークされる");
     }
 
+    /// 同名の行が 2 つある一覧（`search://` が複数フォルダーを平坦化した状況を模す）で、
+    /// マークサーチ中（Shift+Space）に片方だけマークして `Ctrl+Space` を押すと、未マークの
+    /// 方はマークされない。名前で照合すると両方ともマークされてしまう
+    /// （`ListViewOperation::mark_indices` regression、#2293 セルフレビュー medium）。
+    #[test]
+    fn mark_all_in_marked_only_does_not_touch_same_named_unhit_rows() {
+        let mut state = create_test_state();
+        seed_list_with_viewport(
+            &mut state,
+            vec![
+                FileItem::new(
+                    "x.txt".to_string(),
+                    PathBuf::from("C:\\a\\x.txt"),
+                    FileType::File,
+                    0,
+                    None,
+                    0,
+                ),
+                FileItem::new(
+                    "x.txt".to_string(),
+                    PathBuf::from("C:\\b\\x.txt"),
+                    FileType::File,
+                    0,
+                    None,
+                    0,
+                ),
+            ],
+            10,
+        );
+
+        // idx0（C:\a\x.txt）だけマークする。
+        state.ui.pane_manager.panes[0]
+            .active_tab()
+            .list_view
+            .as_ref()
+            .expect("一覧がある")
+            .toggle_selection(0);
+
+        // Ctrl+X で検索開始 → Shift+Space でマークサーチ ON → Ctrl+Space で全マーク。
+        press(&mut state, b'X' as u16, true, false);
+        press(&mut state, VK_SPACE.0, false, true);
+        assert!(
+            state.ui.search_state.marked_only(),
+            "前提: マークサーチ ON になっている"
+        );
+        press(&mut state, VK_SPACE.0, true, false);
+
+        let lv = state.ui.pane_manager.panes[0]
+            .active_tab()
+            .list_view
+            .as_ref()
+            .expect("一覧がある");
+        assert!(lv.is_selected(0), "既にマーク済みの idx0 は保持される");
+        assert!(
+            !lv.is_selected(1),
+            "同名でも未マークの idx1 はマークサーチ中の該当条件を満たさずマークされない\
+             （名前で照合すると誤ってマークされる）"
+        );
+    }
+
     #[test]
     fn mark_all_with_no_hit_changes_nothing() {
         let mut state = create_test_state();
@@ -1803,6 +1855,43 @@ mod search_ops_tests {
             "該当するが未マークなので is_hit は false（検索開始時の現在項目チェックと共通）"
         );
         assert!(SearchController::is_hit(&state, lv.as_ref(), 2));
+    }
+
+    /// 検索中に別の文字で始め直しても（`start_search` が再度呼ばれても）一時切り替えは保つ
+    /// （#2293 セルフレビュー low）。`start_search` が `reset_session_overrides` を呼ばない
+    /// ことの意図を裏付ける——検索モードが続く限り、一致方式の一時切り替えは `end_search` まで
+    /// 保たれる。
+    #[test]
+    fn toggles_survive_restarting_with_another_letter() {
+        let mut state = create_test_state();
+        seed_list_with_viewport(&mut state, vec![item("alpha.txt"), item("bravo.txt")], 10);
+
+        press(&mut state, b'A' as u16, true, false); // Ctrl+A: 検索開始
+        assert!(state.ui.search_state.is_searching);
+
+        press(&mut state, VK_TAB.0, false, false); // Tab: 一致方式を Substring へ
+        assert_eq!(
+            state.ui.search_state.match_mode(),
+            IncrementalMatchMode::Substring,
+            "前提: トグルで Substring になっている"
+        );
+
+        // Ctrl+B: クエリが "b" で終わっていないので `start_search` が再度呼ばれ、別文字で
+        // 検索を始め直す。
+        press(&mut state, b'B' as u16, true, false);
+        assert!(state.ui.search_state.is_searching, "検索は継続している");
+        assert_eq!(
+            state.ui.search_state.match_mode(),
+            IncrementalMatchMode::Substring,
+            "別文字で始め直しても一時切り替えは保たれる"
+        );
+
+        SearchController::end_search(&mut state, HWND::default());
+        assert_eq!(
+            state.ui.search_state.match_mode(),
+            IncrementalMatchMode::Prefix,
+            "end_search で config の既定へ戻る"
+        );
     }
 
     #[test]

@@ -190,6 +190,9 @@ impl crate::presentation::components::specs::ListViewOperation for ItemListView 
     ) -> usize {
         self.mark_by_names(keys, case)
     }
+    fn mark_indices(&self, indices: &[usize]) -> usize {
+        self.mark_indices(indices)
+    }
     fn scroll_offset(&self) -> i32 {
         self.scroll_offset()
     }

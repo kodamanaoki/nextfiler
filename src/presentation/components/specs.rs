@@ -289,6 +289,17 @@ pub trait ListViewOperation {
     ) -> usize {
         0
     }
+    /// `indices` に載っている**表示順インデックス**の行を加算でチェックする（#2293、検索中の
+    /// 全マーク）。既存のチェックは保持する。`..` は常にチェックしない。範囲外の index は無視
+    /// する。戻り値は該当した（保護行を除いた）行数。既定は 0（no-op）。
+    ///
+    /// [`mark_by_names`](Self::mark_by_names) と役割は同じ「加算マーク」だが、キーが名前で
+    /// なく index なのは、`search://` のように複数フォルダーを平坦化するビューでは同名の
+    /// 非該当行まで拾ってしまうため（呼び出し側が `SearchController::is_hit` で行単位に
+    /// 判定した結果をそのまま渡す）。
+    fn mark_indices(&self, _indices: &[usize]) -> usize {
+        0
+    }
     /// 現在のスクロール位置（px, #1407）。既定は 0。
     fn scroll_offset(&self) -> i32 {
         0
