@@ -79,12 +79,19 @@ pub fn collect_rows(pm: &PaneManager) -> Vec<TabRow> {
         }
     }
 
+    // 閉じたタブのカスタム名（#1437）は記録へ写さず、表示のたびに場所から引く（#2301）——
+    // 閉じた後で名前を変えたり外したりしても、開き直した結果（場所ごとの装飾）と一致させるため。
+    // 装飾は全ペインで共有なので、どのペインから引いても同じ。
+    let caption_source = pm.panes.get(active_pane_index);
     for (index, closed) in pm.closed_tabs().iter_recent_first() {
         let path_display = display_path(&closed.path);
+        let name = caption_source
+            .and_then(|pane| pane.custom_caption(&closed.path))
+            .unwrap_or_else(|| closed.name.clone());
         let label = format!(
             "{}: {}{LABEL_SEPARATOR}{}",
             crate::fl!("omnibar-tabs-closed"),
-            closed.name,
+            name,
             path_display
         );
         rows.push(TabRow {
@@ -93,7 +100,7 @@ pub fn collect_rows(pm: &PaneManager) -> Vec<TabRow> {
                 path: closed.path.clone(),
             },
             label,
-            name: closed.name.clone(),
+            name,
             path_display,
         });
     }
@@ -352,6 +359,53 @@ mod tests {
             closed_rows[0].label.contains(LABEL_SEPARATOR),
             "名前とパスの区切りが揃っているべき: {}",
             closed_rows[0].label
+        );
+    }
+
+    /// 閉じたタブの行も、場所に付いている**今の**カスタム名（#1437）をラベルと照合用の
+    /// `name` の両方へ出す。閉じた後に名前を外せば、記録済みのフォルダー名へ戻る（#2301）。
+    #[test]
+    fn closed_tab_rows_use_the_current_custom_label() {
+        let mut state = create_test_state();
+        state.ui.pane_manager.panes[0].add_tab(vpath(r"D:\one"));
+        let key = vpath(r"D:\one").to_canonical_url();
+        state.ui.pane_manager.panes[0]
+            .tab_decorations
+            .set_label(&key, Some("My Tab".to_string()));
+        let hwnd = windows::Win32::Foundation::HWND(std::ptr::null_mut());
+        unsafe {
+            crate::presentation::keyboard::tab_ops::close_tabs(&mut state, hwnd, 0, &[1]);
+        }
+        assert_eq!(
+            state.ui.pane_manager.closed_tabs().len(),
+            1,
+            "前提: 1 件記録"
+        );
+
+        let closed_row = |state: &crate::presentation::windows::window_state::WindowState| {
+            collect_rows(&state.ui.pane_manager)
+                .into_iter()
+                .find(|r| matches!(r.target, TabTarget::Closed { .. }))
+                .expect("閉じたタブの行があるべき")
+        };
+
+        let row = closed_row(&state);
+        assert_eq!(row.name, "My Tab", "照合用の name がカスタム名であるべき");
+        assert!(
+            row.label.contains(&format!("My Tab{LABEL_SEPARATOR}")),
+            "ラベルの名前部分がカスタム名であるべき: {}",
+            row.label
+        );
+
+        state.ui.pane_manager.panes[0]
+            .tab_decorations
+            .set_label(&key, None);
+        let row = closed_row(&state);
+        assert_eq!(row.name, "one", "名前を外したらフォルダー名へ戻るべき");
+        assert!(
+            !row.label.contains("My Tab"),
+            "外した名前がラベルに残らないべき: {}",
+            row.label
         );
     }
 
