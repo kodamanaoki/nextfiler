@@ -1,5 +1,7 @@
 #[path = "job_manager_test/acl_option_tests.rs"]
 mod acl_option_tests;
+#[path = "job_manager_test/apply_view_props_tests.rs"]
+mod apply_view_props_tests;
 #[path = "job_manager_test/archive_password_tests.rs"]
 mod archive_password_tests;
 #[path = "job_manager_test/basic_ops_tests.rs"]
