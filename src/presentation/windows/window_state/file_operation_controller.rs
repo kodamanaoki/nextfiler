@@ -542,7 +542,8 @@ impl FileOperationController {
         let current = pane.get_current_path().clone();
         let fs = pane.get_current_fs();
 
-        // 実ディレクトリツリー以外（検索結果・セクション疑似ルート pinned/drives/cloud・ごみ箱）は
+        // 実ディレクトリツリー以外（検索結果・セクション疑似ルート pinned/drives/cloud・ごみ箱・
+        // PC のようなファイルシステムでない Shell、`is_non_folder_listing`、#2298）は
         // 対象外。これらは開始時の疑似 FS が子を列挙できず走査が直下で破綻し、子孫を全置換だけして
         // サブツリーへ適用しない不整合を起こすため、この入口で必ず弾く（#485 レビュー P1）。
         if !crate::presentation::utils::supports_apply_view_props(&current) {

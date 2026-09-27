@@ -1260,7 +1260,7 @@ impl MainWindowActions {
                         glyph::REFRESH,
                     );
                     // 現在フォルダーの表示設定をサブツリー全体へ適用（#485）。実ディレクトリ
-                    // ツリー以外（検索結果・セクション疑似ルート pinned/drives/cloud・ごみ箱）では
+                    // ツリー以外（検索結果・セクション疑似ルート pinned/drives/cloud・ごみ箱・PC 等、#2298）では
                     // 走査が破綻するため出さない（#485 レビュー P1。トリガー側にもガードあり）。
                     let applicable = crate::presentation::utils::supports_apply_view_props(
                         state.ui.pane_manager.panes[idx].get_current_path(),

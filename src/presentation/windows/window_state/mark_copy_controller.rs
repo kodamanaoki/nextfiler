@@ -31,7 +31,7 @@ impl MarkCopyController {
     ///
     /// 断る条件（この順、いずれもトーストで知らせ何も変えない）:
     /// 1. ペインが 2 未満
-    /// 2. どちらかのペインの現在パスが実フォルダーでない一覧（`is_non_folder_listing`、#2289）
+    /// 2. どちらかのペインの現在パスが実フォルダーでない一覧（`is_non_folder_listing`、#2289。PC のようなファイルシステムでない Shell も含む #2298）
     /// 3. 転写元にマークが 0 件
     ///
     /// 成功時は転写先で名前が一致した表示中の行数（既にマーク済みの行も含む）を、0 件でも
@@ -216,6 +216,33 @@ mod tests {
             .unwrap()
             .checked_names();
         assert!(dst_names.is_empty(), "合成ビューが絡むときは何も写さない");
+    }
+
+    /// ファイルシステムでない Shell（PC）も「実フォルダーでない一覧」として断る（#2298）。
+    /// 並ぶのはドライブで、その名前を実フォルダーの名前と突き合わせる意味が無い。
+    #[test]
+    fn refuses_a_non_filesystem_shell_location() {
+        let mut state = dual_pane_state();
+        state.ui.pane_manager.panes[0].active_tab_mut().list_view =
+            Some(lv_with_names(&["a.txt"], &[0]));
+        state.ui.pane_manager.panes[1].active_tab_mut().list_view =
+            Some(lv_with_names(&["a.txt"], &[]));
+        state.ui.pane_manager.panes[1]
+            .active_tab_mut()
+            .navigator
+            .set_current_path_for_test(VirtualPath::Shell(
+                "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}".to_string(),
+            ));
+
+        MarkCopyController::copy_marks(&mut state, MarkCopyDirection::ToOther);
+
+        let dst_names = state.ui.pane_manager.panes[1]
+            .active_tab()
+            .list_view
+            .as_ref()
+            .unwrap()
+            .checked_names();
+        assert!(dst_names.is_empty(), "PC が絡むときは何も写さない");
     }
 
     #[test]

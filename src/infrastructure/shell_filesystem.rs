@@ -159,6 +159,36 @@ fn needs_page_like_probe(sfgao: u32) -> bool {
     sfgao & SFGAO_FOLDER.0 != 0 && sfgao & SFGAO_FILESYSTEM.0 == 0
 }
 
+/// Shell の解析名（`::{…}` / `shell:…`）が**ファイルシステム上の実体**を指すか（#2298）。
+///
+/// PC・コントロールパネル・ネットワーク・ライブラリは `SFGAO_FILESYSTEM` を持たず偽、
+/// `shell:Downloads` / `shell:SendTo` のように実フォルダーへ解決するものは真。
+/// **解決できない解析名は偽**（呼び出し側はこれを「実フォルダーでない」として断る）。
+///
+/// UI スレッドから同期で呼ばれる（メニューの出し分け・コマンドの入口）。実測（2026-09-27）で
+/// 解決は 0.1〜26ms。COM 未初期化のスレッド（テスト）からも呼べるよう自前で [`ComScope`] を持つ
+/// （UI スレッドでは `S_FALSE` で参照カウントが 1 増減するだけ）。
+///
+/// [`ComScope`]: crate::infrastructure::com_scope::ComScope
+pub fn shell_location_is_filesystem(parsing_name: &str) -> bool {
+    let _com = crate::infrastructure::com_scope::ComScope::new();
+    let wide: Vec<u16> = parsing_name
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: `wide` は null 終端 UTF-16 文字列で、呼び出しの間生きている。COM は直上の
+    //         `ComScope` で初期化済み（既に別モードで初期化済みのスレッドでもそのまま使える）。
+    unsafe {
+        let parsed: windows::core::Result<IShellItem> =
+            SHCreateItemFromParsingName(PCWSTR(wide.as_ptr()), None);
+        let Ok(item) = parsed else {
+            return false;
+        };
+        item.GetAttributes(SFGAO_FILESYSTEM)
+            .is_ok_and(|attrs| attrs.0 & SFGAO_FILESYSTEM.0 != 0)
+    }
+}
+
 /// `SFGAO_FOLDER` が立っているのに、**一覧として見せる中身を持たない**名前空間フォルダーか
 /// （コントロールパネルのアプレット。#1580）。
 ///
@@ -1008,6 +1038,18 @@ mod live_shell_tests {
                 item.name
             );
         }
+    }
+
+    /// 比較マーク・一括適用が断る Shell（PC）と、受け付ける Shell（`shell:Personal`＝ドキュメント）を
+    /// 分けるビット（#2298）。解決できない解析名は「実体でない」側へ倒れる。
+    #[test]
+    fn filesystem_bit_splits_namespaces_from_real_folders() {
+        assert!(!shell_location_is_filesystem(THIS_PC));
+        assert!(!shell_location_is_filesystem(
+            "::{26EE0668-A00A-44D7-9371-BEB064C98683}"
+        ));
+        assert!(shell_location_is_filesystem("shell:Personal"));
+        assert!(!shell_location_is_filesystem(NONEXISTENT_CLSID));
     }
 
     #[test]

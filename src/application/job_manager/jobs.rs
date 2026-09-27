@@ -3181,6 +3181,17 @@ impl ApplyViewPropsJob {
             }
             // 子 VirtualPath はダブルクリック・ナビゲートと同一導出（キー整合の単一ソース）。
             let child = dir.child_for_listing_item(&item.path.to_string_lossy(), &item.name);
+            // ファイルシステムでない Shell 名前空間（PC・ネットワーク・コントロールパネル）へは
+            // 降りない（#2298）。起点の判定（`supports_apply_view_props`）は起点しか見ないが、
+            // FS ビットの立つ `shell:Desktop` の直下には PC 等が並び、PC から全ドライブを走査する
+            // （2026-09-27 実測）。
+            if let VirtualPath::Shell(parsing_name) = &child
+                && !crate::infrastructure::shell_filesystem::shell_location_is_filesystem(
+                    parsing_name,
+                )
+            {
+                continue;
+            }
             let count = {
                 let mut guard = self.collected.lock().unwrap_or_else(|e| e.into_inner());
                 guard.push(child.to_canonical_url());

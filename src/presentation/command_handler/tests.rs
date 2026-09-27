@@ -1567,6 +1567,42 @@ fn compare_mark_refuses_a_section_listing_on_either_side() {
     }
 }
 
+/// ファイルシステムでない Shell 名前空間（PC・コントロールパネル）がどちら側にあっても、条件
+/// ダイアログを出さずに断る（#2298）。並ぶのはドライブやアプレットで、その名前を実フォルダーの
+/// 名前と突き合わせる意味が無い。実フォルダーへ解決する Shell（`shell:SendTo`）は述語の
+/// テスト（`test_is_non_folder_listing_covers_tag_views_but_not_real_children`）で受け付ける側を縛る。
+#[test]
+fn compare_mark_refuses_a_non_filesystem_shell_on_either_side() {
+    for shell in [
+        "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}",
+        "::{26EE0668-A00A-44D7-9371-BEB064C98683}",
+    ] {
+        for pane in [0usize, 1usize] {
+            let (mut setup, dialogs) = setup_compare_panes();
+            dialogs.push_compare_result(Some(CompareCriteria::default()));
+            setup.state.ui.pane_manager.panes[pane]
+                .active_tab_mut()
+                .navigator
+                .set_current_path_for_test(VirtualPath::Shell(shell.to_string()));
+
+            let res = with_modal_pump(&mut setup.state, |s, w| {
+                FileOpsHandler::handle(w, s, menu::IDM_COMPARE_MARK as u32)
+            });
+            assert_eq!(res, Some(LRESULT(0)), "コマンドはここで消費されるべき");
+            assert!(
+                dialogs.compare_other_path.lock().unwrap().is_none(),
+                "{shell} がペイン {pane} にあるときは条件ダイアログを出さないべき"
+            );
+            for index in 0..4 {
+                assert!(
+                    !is_checked(&setup, 0, index),
+                    "{shell} がペイン {pane} にあるときはマークしないべき"
+                );
+            }
+        }
+    }
+}
+
 /// 条件ダイアログを開いている間にどちらかのペインの一覧が変わったら、確定してもマークしない
 /// （#2283）。開く前の合成ビュー判定と索引は開いた時点の一覧のもので、自ペインが検索結果へ
 /// 変われば同名の別ファイルへ、逆ペインが変われば旧索引との比較でマークが付いてしまう。

@@ -150,8 +150,8 @@ impl FolderCompareController {
         let other_index = if active_index == 0 { 1 } else { 0 };
 
         // 実体のフォルダーでない一覧（合成ビュー `search://` / `tag://{id}`・セクション見出し
-        // `pinned://` 等・合成ルート・ごみ箱、`is_non_folder_listing`）はどちら側でも比較しない
-        // （#2283 / #2289）。
+        // `pinned://` 等・合成ルート・ごみ箱・PC のようなファイルシステムでない Shell 名前空間、
+        // `is_non_folder_listing`）はどちら側でも比較しない（#2283 / #2289 / #2298）。
         //
         // 比較は逆ペインの相手を**名前**で引く。自ペインが合成ビューだと、別フォルダーの同名
         // ファイル（`x\readme.txt` と `y\readme.txt`）がすべて逆ペインの同じ 1 件と突き合わされる。
