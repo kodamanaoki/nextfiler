@@ -1,5 +1,6 @@
 use crate::application::item_model::ItemModel;
 use crate::domain::file_system::FileItem;
+use crate::domain::tag::TagColor;
 use crate::presentation::components::address_bar::word_delete_range;
 use crate::presentation::components::specs::{
     AddressBarOperation, DriveBarOperation, ListViewOperation, StatusBarOperation,
@@ -769,6 +770,9 @@ pub struct MockTabControl {
     /// タブロック（#1395）。`loading` と同じく**項目に紐づく**ので、挿入・削除・並べ替えで
     /// キャプションと一緒に動く。
     pub locked: Arc<Mutex<Vec<bool>>>,
+    /// タブの色分け（#1437）。`locked` と同じく**項目に紐づく**ので、挿入・削除・並べ替えで
+    /// キャプションと一緒に動く。
+    pub color: Arc<Mutex<Vec<Option<TagColor>>>>,
     /// 右クリックメニューが対象にしているタブ（#1734）。開く前に立ち、閉じた後に倒れる。
     pub menu_target: Arc<Mutex<Option<usize>>>,
 }
@@ -782,6 +786,7 @@ impl MockTabControl {
             current_sel: Arc::new(Mutex::new(0)),
             loading: Arc::new(Mutex::new(Vec::new())),
             locked: Arc::new(Mutex::new(Vec::new())),
+            color: Arc::new(Mutex::new(Vec::new())),
             menu_target: Arc::new(Mutex::new(None)),
         }
     }
@@ -817,6 +822,7 @@ impl TabControlOperation for MockTabControl {
         self.tabs.lock().unwrap().insert(index, text.to_string());
         self.loading.lock().unwrap().insert(index, false);
         self.locked.lock().unwrap().insert(index, false);
+        self.color.lock().unwrap().insert(index, None);
         // 本物（`TabControl::insert_tab`）と同じく、選択と右クリックメニューの対象は
         // **挿し込みより後ろなら 1 つずれる**。末尾へ足すだけだった頃は差が出なかったが、
         // 任意位置への挿入（#1994）が入ってからは、ここを写さないとモックのほうが
@@ -869,6 +875,20 @@ impl TabControlOperation for MockTabControl {
             .unwrap()
             .push(format!("set_tab_locked({}, {})", tab_index, locked));
     }
+    fn set_tab_color(&mut self, tab_index: usize, color: Option<TagColor>) {
+        let mut colors = self.color.lock().unwrap();
+        let Some(slot) = colors.get_mut(tab_index) else {
+            return;
+        };
+        if *slot == color {
+            return;
+        }
+        *slot = color;
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("set_tab_color({}, {:?})", tab_index, color));
+    }
     fn refresh_animation_setting(&mut self) {
         self.calls
             .lock()
@@ -885,6 +905,7 @@ impl TabControlOperation for MockTabControl {
             tabs.remove(index);
             self.loading.lock().unwrap().remove(index);
             self.locked.lock().unwrap().remove(index);
+            self.color.lock().unwrap().remove(index);
         }
     }
     fn move_tab(&mut self, from: usize, to: usize) {
@@ -907,6 +928,11 @@ impl TabControlOperation for MockTabControl {
             let mut flags = self.locked.lock().unwrap();
             let flag = flags.remove(from);
             flags.insert(to, flag);
+        }
+        {
+            let mut colors = self.color.lock().unwrap();
+            let color = colors.remove(from);
+            colors.insert(to, color);
         }
         let mut sel = self.current_sel.lock().unwrap();
         *sel = crate::presentation::components::tab_control::drag::follow_index(*sel, from, to);

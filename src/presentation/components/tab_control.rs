@@ -530,6 +530,9 @@ impl TabControlOperation for TabControl {
                 // 新規タブは常に未ロック。復元・複製で既存のロックを持ち込む経路は
                 // `set_tab_locked` を後から呼ぶ（`Pane::sync_tab_locks` 参照）。
                 locked: false,
+                // 新規タブは常に無色。色を持ち込む経路は `set_tab_color` を後から呼ぶ
+                // （`Pane::sync_tabs` / `Pane::add_tab_at` 参照）。
+                color: None,
             },
         );
         if let Some(sel) = self.state.selected_index
@@ -660,6 +663,18 @@ impl TabControlOperation for TabControl {
         item.locked = locked;
         // 幅は変わらない（× の絵が錠に替わるだけ）ので再配置は要らないが、再描画は要る
         // （#1395 M2: × の位置に錠を描き、× の当たり判定もロック中は立てない）。
+        self.invalidate();
+    }
+
+    fn set_tab_color(&mut self, tab_index: usize, color: Option<crate::domain::tag::TagColor>) {
+        let Some(item) = self.state.items.get_mut(tab_index) else {
+            return;
+        };
+        if item.color == color {
+            return;
+        }
+        item.color = color;
+        // 幅は変わらない（帯を敷くだけ）ので再配置は要らないが、再描画は要る（#1437）。
         self.invalidate();
     }
 

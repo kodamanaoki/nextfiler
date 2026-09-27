@@ -3315,6 +3315,8 @@ mod tests {
         let webdav_connections =
             crate::infrastructure::webdav_filesystem::WebDavConnections::for_test();
         let s3_connections = crate::infrastructure::s3_filesystem::S3Connections::for_test();
+        let tab_decoration_manager =
+            Arc::new(crate::application::tab_decoration_manager::TabDecorationManager::new());
 
         let pane = Pane::new(
             VirtualPath::from_physical(PathBuf::from("C:\\")),
@@ -3328,6 +3330,7 @@ mod tests {
             s3_connections.clone(),
             archive_factory.clone_box(),
             Vec::new(),
+            tab_decoration_manager.clone(),
         );
 
         let state = WindowState {
@@ -3395,9 +3398,7 @@ mod tests {
                 registered_folder_manager: Arc::new(
                     crate::application::registered_folder_manager::RegisteredFolderManager::new(),
                 ),
-                tab_decoration_manager: Arc::new(
-                    crate::application::tab_decoration_manager::TabDecorationManager::new(),
-                ),
+                tab_decoration_manager: tab_decoration_manager.clone(),
                 config_repository: None,
                 tag_repository: None,
                 tab_set_repository: None,

@@ -841,6 +841,7 @@ mod tests {
                     icon: None,
                     loading: false,
                     locked: false,
+                    color: None,
                 })
                 .collect(),
             geometry: super::super::scroll::StripGeometry {

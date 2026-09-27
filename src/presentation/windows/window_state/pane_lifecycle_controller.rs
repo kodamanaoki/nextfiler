@@ -36,6 +36,7 @@ impl PaneLifecycleController {
                     s3_connections,
                     factory,
                     providers,
+                    state.services.tab_decoration_manager.clone(),
                 );
 
                 // Init ListView with ID 6 (LIST_VIEW_2)

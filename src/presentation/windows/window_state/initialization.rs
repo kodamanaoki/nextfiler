@@ -176,6 +176,7 @@ impl WindowState {
                 s3_connections.clone(),
                 factory.clone_box(),
                 providers.clone(),
+                shared.tab_decoration_manager.clone(),
             );
             p.active_tab_mut().attrs = start.tabs[0].attrs;
             for tab in start.tabs.iter().skip(1) {

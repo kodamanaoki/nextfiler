@@ -24,6 +24,12 @@ pub(crate) struct TabItem {
     /// [`set_tab_locked`](crate::presentation::components::specs::TabControlOperation::set_tab_locked)
     /// が押し込む。
     pub(crate) locked: bool,
+    /// タブの色分け（#1437）。`locked` と同じ理由で**項目に持たせる**——別の Vec に持つと
+    /// 挿入・削除・並べ替えのたびに追随を書く羽目になる。値の出どころは
+    /// `TabDecorationManager`（キーはタブが開いているパスの正規 URL）で、
+    /// [`set_tab_color`](crate::presentation::components::specs::TabControlOperation::set_tab_color)
+    /// が押し込む。
+    pub(crate) color: Option<crate::domain::tag::TagColor>,
 }
 
 /// 帯の上で hover し得るもの（#682）。× ボタンだけは

@@ -1152,6 +1152,7 @@ mod tests {
                 ),
             ),
             vec![],
+            services.tab_decoration_manager.clone(),
         );
 
         let ui = UIState {
@@ -2688,6 +2689,7 @@ mod tests {
                 ),
             ),
             vec![],
+            state.services.tab_decoration_manager.clone(),
         );
         state.ui.pane_manager.panes.push(pane2);
 

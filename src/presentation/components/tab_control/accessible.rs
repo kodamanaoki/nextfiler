@@ -132,6 +132,22 @@ enum ItemAction {
     Scroll(ScrollDir),
 }
 
+/// タブの支援技術向け表示名。色が付いていれば `"{caption}, {色名}"`（#1437）。
+///
+/// スナップショットの `name` と変化検知の `digest` が同じ関数を通ること — 色だけを変えても
+/// キャプション文字列自体は変わらないため、別々に組むと色の変化が `EVENT_OBJECT_NAMECHANGE`
+/// で通知されない。
+fn tab_display_name(item: &super::state::TabItem) -> String {
+    match item.color {
+        Some(color) => format!(
+            "{}, {}",
+            item.caption,
+            crate::infrastructure::i18n::tr(color.label_key())
+        ),
+        None => item.caption.clone(),
+    }
+}
+
 /// 公開する項目の並び。**数え上げ・既定アクション・件数はすべてここから作る。**
 ///
 /// タブが先で、付属物が後。シェブロン（#1257）は溢れている間だけ現れるので、件数は
@@ -167,7 +183,7 @@ fn snapshot(hwnd: HWND) -> Option<BarSnapshot> {
                     .map(|l| clip_to_band(l.tab_rect, band));
                 let selected = state.selected_index == Some(index);
                 BarItem {
-                    name: state.items[index].caption.clone(),
+                    name: tab_display_name(&state.items[index]),
                     role: ROLE_SYSTEM_PAGETAB,
                     state: bar::item_state(ItemStateInput {
                         selectable: true,
@@ -310,11 +326,11 @@ pub(super) fn notify_changes(hwnd: HWND) {
             // 有無でシェブロン 2 件が出入りしても値が変わらず（#1257）、`EVENT_OBJECT_REORDER`
             // が飛ばないまま支援技術が古い child id 列を握り続ける。
             structure: bar::digest(actions.iter().map(|action| match action {
-                ItemAction::SelectTab(i) => state.items[*i].caption.as_str(),
+                ItemAction::SelectTab(i) => tab_display_name(&state.items[*i]),
                 // キャプションと衝突しないよう、付属物には識別子を割り当てる。
-                ItemAction::NewTab => "\u{0}new-tab",
-                ItemAction::Scroll(ScrollDir::Left) => "\u{0}scroll-left",
-                ItemAction::Scroll(ScrollDir::Right) => "\u{0}scroll-right",
+                ItemAction::NewTab => "\u{0}new-tab".to_string(),
+                ItemAction::Scroll(ScrollDir::Left) => "\u{0}scroll-left".to_string(),
+                ItemAction::Scroll(ScrollDir::Right) => "\u{0}scroll-right".to_string(),
             })),
             // タブに可否の概念は無い（常に切り替えられる）。+ ボタン（#679）も常に押せる。
             // 変わるのは横スクロール（#1257）まわり — 端に着いたシェブロンの可否と、送りで
@@ -391,6 +407,47 @@ mod tests {
         // 窓に 1px でも掛かっていれば見えている。
         assert!(intersects(band, rect(-45, 46)));
         assert!(intersects(band, rect(159, 250)));
+    }
+
+    fn tab_item(
+        caption: &str,
+        color: Option<crate::domain::tag::TagColor>,
+    ) -> super::super::state::TabItem {
+        super::super::state::TabItem {
+            caption: caption.to_string(),
+            icon: None,
+            loading: false,
+            locked: false,
+            color,
+        }
+    }
+
+    /// 色付きタブの支援技術向け名前には色名が含まれる（#1437）。
+    #[test]
+    fn colored_tab_name_includes_the_color_name() {
+        let item = tab_item("Work", Some(crate::domain::tag::TagColor::Red));
+        let name = tab_display_name(&item);
+        assert!(name.starts_with("Work"));
+        assert_ne!(name, "Work", "色名が付いていない: {name}");
+    }
+
+    /// 無色のタブは従来どおりキャプションそのまま。
+    #[test]
+    fn uncolored_tab_name_is_just_the_caption() {
+        let item = tab_item("Work", None);
+        assert_eq!(tab_display_name(&item), "Work");
+    }
+
+    /// 色だけを変えても、通知の構造版数（digest）は変わる必要がある——さもないと
+    /// `EVENT_OBJECT_NAMECHANGE` が飛ばず、支援技術が古い色名を読み上げ続ける。
+    #[test]
+    fn digest_changes_when_only_the_color_changes() {
+        let uncolored = bar::digest(std::iter::once(tab_display_name(&tab_item("Work", None))));
+        let colored = bar::digest(std::iter::once(tab_display_name(&tab_item(
+            "Work",
+            Some(crate::domain::tag::TagColor::Blue),
+        ))));
+        assert_ne!(uncolored, colored);
     }
 
     /// 末尾の 1 件は + ボタン、その先は無い（#679）。

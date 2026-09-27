@@ -542,6 +542,14 @@ pub trait TabControlOperation {
     /// と [`Pane::sync_tabs`](crate::presentation::components::pane::Pane::sync_tabs) が押し込む。
     /// 立っているタブは × の代わりに錠を描き、× の当たり判定を立てない。
     fn set_tab_locked(&mut self, tab_index: usize, locked: bool);
+    /// タブの色分け（#1437）の表示状態を設定する。`None` は無色。値の出どころは
+    /// `TabDecorationManager`（キーはタブが開いているパスの正規 URL）で、
+    /// [`Pane::sync_tabs`](crate::presentation::components::pane::Pane::sync_tabs) と
+    /// [`Pane::add_tab_at`](crate::presentation::components::pane::Pane::add_tab_at)、
+    /// [`Pane::refresh_tab_label`](crate::presentation::components::pane::Pane::refresh_tab_label)、
+    /// [`Pane::apply_decoration`](crate::presentation::components::pane::Pane::apply_decoration)
+    /// が押し込む。
+    fn set_tab_color(&mut self, tab_index: usize, color: Option<crate::domain::tag::TagColor>);
     /// アニメーション設定（`SPI_GETCLIENTAREAANIMATION`）を読み直してスピナーの回転を
     /// 合わせ直す（#679）。読み込み状態は変えない。
     ///

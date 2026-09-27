@@ -51,6 +51,8 @@ pub(crate) fn create_test_state_observing_dialogs(
     let webdav_connections =
         crate::infrastructure::webdav_filesystem::WebDavConnections::for_test();
     let s3_connections = crate::infrastructure::s3_filesystem::S3Connections::for_test();
+    let tab_decoration_manager =
+        Arc::new(crate::application::tab_decoration_manager::TabDecorationManager::new());
 
     let pane = Pane::new(
         VirtualPath::from_physical(PathBuf::from("C:\\")),
@@ -64,6 +66,7 @@ pub(crate) fn create_test_state_observing_dialogs(
         s3_connections.clone(),
         archive_factory.clone_box(),
         Vec::new(),
+        tab_decoration_manager.clone(),
     );
 
     let state = WindowState {
@@ -131,9 +134,7 @@ pub(crate) fn create_test_state_observing_dialogs(
             registered_folder_manager: Arc::new(
                 crate::application::registered_folder_manager::RegisteredFolderManager::new(),
             ),
-            tab_decoration_manager: Arc::new(
-                crate::application::tab_decoration_manager::TabDecorationManager::new(),
-            ),
+            tab_decoration_manager: tab_decoration_manager.clone(),
             config_repository: None,
             tag_repository: None,
             tab_set_repository: None,
@@ -214,6 +215,7 @@ pub(crate) fn push_second_pane(state: &mut WindowState) {
         state.services.s3_connections.clone(),
         state.services.archive_factory.clone_box(),
         Vec::new(),
+        state.services.tab_decoration_manager.clone(),
     );
     state.ui.pane_manager.panes.push(pane);
 }
