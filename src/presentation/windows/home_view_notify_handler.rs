@@ -10,7 +10,7 @@
 use crate::presentation::components::home_view::{HVN_GOT_FOCUS, HVN_ITEM_ACTIVATED};
 use crate::presentation::constants::id;
 use crate::presentation::windows::window_state::{
-    FocusedPane, HomeController, StatusUiController, WindowState,
+    FocusedPane, HomeController, SearchController, StatusUiController, WindowState,
 };
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT};
 use windows::Win32::UI::Controls::NMHDR;
@@ -49,6 +49,9 @@ pub unsafe fn handle(
         }
         HVN_GOT_FOCUS => {
             state.ui.pane_manager.set_active_pane_index(pane_index);
+            // この経路は `PanelHost::url_changed` を通らないので、検索元ビューから離れたかを
+            // ここでも見る（#2296）。
+            SearchController::end_search_if_active_view_changed(state, window);
             // 一覧と同じフォーカス追跡へ載せる（#681）。載せないと、`last_focused_pane` が
             // 前のまま／`last_focused_hwnd` が隠れた一覧のままになり、ダイアログを閉じた後の
             // 復元やアドレスバーからの Tab 復帰が**見えない一覧**へ飛ぶ。

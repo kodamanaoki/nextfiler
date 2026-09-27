@@ -21,6 +21,7 @@ impl SearchController {
         state.ui.search_state.set_query(c.to_string(), dict);
         state.ui.search_state.last_input = Instant::now();
         state.ui.search_state.last_match_index = None;
+        state.ui.search_state.origin_view = Self::active_view_id(state);
 
         unsafe {
             let _ = SetTimer(
@@ -40,11 +41,45 @@ impl SearchController {
         state.ui.search_state.is_searching = false;
         state.ui.search_state.clear_query();
         state.ui.search_state.last_match_index = None;
+        state.ui.search_state.origin_view = None;
 
         unsafe {
             let _ = KillTimer(Some(window), timer::SEARCH_TIMER_ID);
         }
         Self::sync_highlight(state);
+    }
+
+    /// アクティブビューが検索を始めたビューから変わっていたら検索を終える（#2296）。
+    ///
+    /// キーボードでのタブ / ペイン切り替えは打鍵が検索を終えてから移るが、マウスでの切り替えは
+    /// 打鍵を通らないので、切り替えの合流点（`PanelHost::url_changed` とホームビューの
+    /// `HVN_GOT_FOCUS`）からこれを呼ぶ。`url_changed` は同じビューの再列挙でも呼ばれるため、
+    /// 呼ばれたことではなく**ビューの同一性**で判定する。
+    pub fn end_search_if_active_view_changed(
+        state: &mut WindowState,
+        window: windows::Win32::Foundation::HWND,
+    ) {
+        // 検索元が分からない（`start_search` を通らずに検索中になった）ときは判定を見送る。
+        // `None` と比べると、同じビューの再列挙の `url_changed` だけで検索が切れる。
+        let Some(origin) = state.ui.search_state.origin_view else {
+            return;
+        };
+        if !state.ui.search_state.is_searching || Self::active_view_id(state) == Some(origin) {
+            return;
+        }
+        // 状態バー（検索中はクエリを表示している）はここで戻さない。呼び出し元の 2 か所とも
+        // 直後に更新する（`url_changed` は `update_status_bar`、`HVN_GOT_FOCUS` は `update_ui_state`）。
+        Self::end_search(state, window);
+    }
+
+    /// アクティブペインのアクティブタブの `view_id`。
+    fn active_view_id(state: &WindowState) -> Option<crate::application::roles_updater::ViewId> {
+        state
+            .ui
+            .pane_manager
+            .panes
+            .get(state.ui.pane_manager.active_pane_index())
+            .map(|pane| pane.active_tab().view_id)
     }
 
     /// 一致範囲ハイライト（#1469 M2）の照合器を全ビューへ配る。
@@ -56,7 +91,8 @@ impl SearchController {
     /// 呼び出しは perform_search_and_jump（前方/後方）・end_search・
     /// on_migemo_dictionary_loaded の fallback 分岐の 4 か所と、設定の再適用で一致方式を
     /// 変えたとき（照合器が組み直る）に限る。クエリ変更後の走査は必ず前方/後方の走査 2 本の
-    /// どちらかを通り、検索の終了はすべて end_search を通る。
+    /// どちらかを通り、検索の終了はすべて end_search を通る。マウスでのタブ / ペイン切り替えも
+    /// end_search_if_active_view_changed から end_search を通る（#2296）。
     pub fn sync_highlight(state: &mut WindowState) {
         let active_pane = state.ui.pane_manager.active_pane_index();
         let is_searching = state.ui.search_state.is_searching;

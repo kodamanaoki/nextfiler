@@ -1,5 +1,6 @@
 use crate::application::incremental_matcher::{IncrementalMatchMode, IncrementalMatcher};
 use crate::application::migemo::MigemoDictionary;
+use crate::application::roles_updater::ViewId;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -32,6 +33,11 @@ pub struct SearchState {
     match_mode: IncrementalMatchMode,
     pub last_input: Instant,
     pub last_match_index: Option<i32>,
+    /// 検索を始めたビュー（#2296）。アクティブビューがこれと違えば検索を終える
+    /// （[`SearchController::end_search_if_active_view_changed`]）。検索していない間は `None`。
+    ///
+    /// [`SearchController::end_search_if_active_view_changed`]: super::SearchController::end_search_if_active_view_changed
+    pub origin_view: Option<ViewId>,
 }
 
 impl Default for SearchState {
@@ -45,6 +51,7 @@ impl Default for SearchState {
             match_mode: IncrementalMatchMode::default(),
             last_input: Instant::now(),
             last_match_index: None,
+            origin_view: None,
         }
     }
 }

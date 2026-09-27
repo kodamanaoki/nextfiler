@@ -894,6 +894,128 @@ mod search_highlight_wiring_tests {
             "非アクティブペインはハイライトを受け取らない"
         );
     }
+
+    /// 検索中のペイン 0 と、非アクティブなペイン 1 を持つ状態。
+    fn searching_with_second_pane() -> (WindowState, HighlightHandle) {
+        let (mut state, handle) = state_with_names();
+        crate::presentation::windows::window_state::pane_test_support::push_second_pane(&mut state);
+        attach_highlight_mock(&mut state, 1, 0);
+        SearchController::start_search(&mut state, HWND::default(), 'a');
+        KeyboardHandler::perform_search_and_jump(&mut state, false);
+        assert!(
+            current(&handle).is_some(),
+            "前提: 検索元にハイライトが付いている"
+        );
+        (state, handle)
+    }
+
+    /// マウスでのペイン切り替え（`url_changed` へ合流する）で検索が終わり、検索元の
+    /// ハイライトが外れる（#2296）。`url_changed` からの呼び出しが欠けると落ちる。
+    #[test]
+    fn search_ends_when_active_pane_switches() {
+        let (mut state, handle) = searching_with_second_pane();
+        state.ui.pane_manager.set_active_pane_index(1);
+        crate::presentation::panels::PanelHost::url_changed(&mut state, HWND::default());
+        assert!(
+            !state.ui.search_state.is_searching,
+            "ペイン切り替えで検索が終わる"
+        );
+        assert!(current(&handle).is_none(), "検索元にハイライトが残っている");
+    }
+
+    /// 同じペイン内のタブ切り替えでも検索が終わる（#2296）。
+    #[test]
+    fn search_ends_when_active_tab_switches() {
+        let (mut state, handle) = state_with_names();
+        let second_tab = state.ui.pane_manager.panes[0].add_tab(
+            crate::domain::virtual_path::VirtualPath::from_physical(PathBuf::from("C:\\")),
+        );
+        attach_highlight_mock(&mut state, 0, second_tab);
+        SearchController::start_search(&mut state, HWND::default(), 'a');
+        KeyboardHandler::perform_search_and_jump(&mut state, false);
+        assert!(
+            current(&handle).is_some(),
+            "前提: 検索元にハイライトが付いている"
+        );
+
+        state.ui.pane_manager.panes[0].set_active_tab_index(second_tab);
+        crate::presentation::panels::PanelHost::url_changed(&mut state, HWND::default());
+        assert!(
+            !state.ui.search_state.is_searching,
+            "タブ切り替えで検索が終わる"
+        );
+        assert!(current(&handle).is_none(), "検索元にハイライトが残っている");
+    }
+
+    /// ビューが変わらない `url_changed`（同じビューの再列挙の完了など）では検索を続ける
+    /// （#2296）。判定を「呼ばれたら終える」にすると落ちる。
+    #[test]
+    fn search_survives_url_changed_on_the_same_view() {
+        let (mut state, handle) = searching_with_second_pane();
+        crate::presentation::panels::PanelHost::url_changed(&mut state, HWND::default());
+        assert!(
+            state.ui.search_state.is_searching,
+            "同じビューでは検索を続ける"
+        );
+        assert!(
+            Arc::ptr_eq(
+                &current(&handle).expect("ハイライトは残る"),
+                state.ui.search_state.matcher()
+            ),
+            "ハイライトの照合器が現在の照合器と一致しない"
+        );
+    }
+
+    /// 検索元が分からない（`start_search` を通らずに検索中になった）ときは、ビューが
+    /// 変わっても判定を見送る（#2296）。見送りを外すと `None` との比較で終わってしまい落ちる。
+    #[test]
+    fn search_without_origin_is_left_alone_on_url_changed() {
+        let (mut state, _handle) = state_with_names();
+        crate::presentation::windows::window_state::pane_test_support::push_second_pane(&mut state);
+        state.ui.search_state.is_searching = true;
+        assert!(
+            state.ui.search_state.origin_view.is_none(),
+            "前提: 検索元が不明"
+        );
+
+        state.ui.pane_manager.set_active_pane_index(1);
+        crate::presentation::panels::PanelHost::url_changed(&mut state, HWND::default());
+        assert!(
+            state.ui.search_state.is_searching,
+            "検索元が不明なら切り替えでも検索を続ける"
+        );
+    }
+
+    /// 別ペインのホームビューがフォーカスを得た（`HVN_GOT_FOCUS`・`url_changed` を通らない）
+    /// ときも検索が終わる（#2296）。
+    #[test]
+    fn search_ends_when_home_view_gains_focus_in_other_pane() {
+        use crate::presentation::components::home_view::HVN_GOT_FOCUS;
+        use windows::Win32::Foundation::LPARAM;
+        use windows::Win32::UI::Controls::NMHDR;
+
+        let (mut state, handle) = searching_with_second_pane();
+        let nmhdr = NMHDR {
+            hwndFrom: HWND::default(),
+            idFrom: crate::presentation::constants::id::HOME_VIEW_2 as usize,
+            code: HVN_GOT_FOCUS,
+        };
+        let handled = unsafe {
+            crate::presentation::windows::home_view_notify_handler::handle(
+                &mut state,
+                HWND::default(),
+                LPARAM(&nmhdr as *const NMHDR as isize),
+                HVN_GOT_FOCUS,
+            )
+        };
+        assert!(handled.is_some(), "前提: HVN_GOT_FOCUS が処理された");
+        assert_eq!(state.ui.pane_manager.active_pane_index(), 1);
+        assert!(
+            !state.ui.search_state.is_searching,
+            "ホームへの移動で検索が終わる"
+        );
+        assert!(current(&handle).is_none(), "検索元にハイライトが残っている");
+    }
 }
 
 #[cfg(test)]
