@@ -3,7 +3,7 @@ use super::file_operation_controller::FileOperationController;
 use super::popup_host;
 use super::preview_advance_controller::{AdvanceLanding, AdvanceOrigin};
 use super::tab::SelectionRestore;
-use super::{DirWatcherController, RolesController, StatusUiController};
+use super::{DirWatcherController, NavigationController, RolesController, StatusUiController};
 use super::{SlideshowController, StopReason};
 use crate::application::item_model::{FileItemModel, ItemModel, SortRole};
 use crate::application::visibility_filter::{VisibilityFilter, VisibilitySource};
@@ -798,7 +798,22 @@ impl DirectoryListingController {
         let failed = state.ui.pane_manager.panes[pane_index]
             .active_tab()
             .initial_listing_failed;
-        let _ = Self::apply_items_to_pane(state, pane_index, items, None, presorted);
+        // #1405: 失敗した起動（開き直しへ引き継ぐ）ではカーソル記憶を引かない——`items` は空で
+        // 戻す位置が無く、開き直しの列挙（`NavKind::Replace`）が改めてここを通ることもない
+        // （`handle_list_dir_complete` の記憶読み出しは `Replace` を除外している）。
+        let remembered = if failed {
+            None
+        } else {
+            let current_path = state.ui.pane_manager.panes[pane_index]
+                .active_tab()
+                .navigator
+                .get_current_path()
+                .clone();
+            NavigationController::remembered_selection(state, &current_path)
+        };
+        let _ = Self::apply_items_to_pane_with_memory(
+            state, pane_index, items, None, presorted, remembered,
+        );
         if failed {
             // 空の一覧を流したので [`apply_items_to_pane`](Self::apply_items_to_pane) が
             // 「このフォルダーは空です」を確定させている（`placeholder_for_listing`）。**それは
@@ -839,12 +854,41 @@ impl DirectoryListingController {
     /// `presorted` が真なら items は既に [`sort_in_display_order`] 済みとして再整列を省く
     /// （#540 Phase 2b: 非同期列挙はワーカースレッドで整列済み）。偽なら従来どおりここで整列する
     /// （同期初期表示など、未整列の入力経路）。
+    ///
+    /// カーソル記憶（#1405）を戻す先は無い呼び出し（`remembered: None`）へのラッパー。本体は
+    /// [`apply_items_to_pane_with_memory`](Self::apply_items_to_pane_with_memory)。
     pub fn apply_items_to_pane(
+        state: &mut WindowState,
+        pane_index: usize,
+        items: Vec<crate::domain::FileItem>,
+        target_name: Option<&str>,
+        presorted: bool,
+    ) -> Result<(), windows::core::Error> {
+        DirectoryListingController::apply_items_to_pane_with_memory(
+            state,
+            pane_index,
+            items,
+            target_name,
+            presorted,
+            None,
+        )
+    }
+
+    /// [`apply_items_to_pane`](Self::apply_items_to_pane) の本体。`remembered` はカーソル記憶
+    /// （#1405）から作った復帰ヒントで、`pending_selection`（越境の着地・再列挙のヒント）が
+    /// 無いときの候補として使う。
+    ///
+    /// **`pending_selection` を優先する。** あちらは「この列挙を投入する前」の表示から採った
+    /// ヒントで、同じフォルダーへ戻ってきた再列挙（refresh・複製したタブの初回列挙）に効く。
+    /// `remembered` は「以前このフォルダーを訪れたときの記憶」で、別の場所から入ってきた列挙に
+    /// しか渡らない——実際には両方が同時に埋まることは無いが、優先順はここで決めておく。
+    pub fn apply_items_to_pane_with_memory(
         state: &mut WindowState,
         pane_index: usize,
         mut items: Vec<crate::domain::FileItem>,
         target_name: Option<&str>,
         presorted: bool,
+        remembered: Option<SelectionRestore>,
     ) -> Result<(), windows::core::Error> {
         // FileItemModel を表示順に正規化する（全モデル構築のチョークポイント）。ローカル列挙は
         // FindFirstFileW 順（混在）のため、`..` 先頭・ディレクトリ優先・名前順へ整列し、差分挿入の
@@ -877,10 +921,14 @@ impl DirectoryListingController {
             // `set_model` が選択を先頭行へ潰しているため、**一覧から読み直してはいけない**
             // （潰れた 0 を「復帰先」と誤認して `..` にカーソルが戻る）。陳腐化したヒントは
             // `handle_list_dir_complete` の入口で既に捨てられている。
+            //
+            // #1405: `pending_selection` が無ければ、カーソル記憶から作った `remembered` を
+            // 使う（呼び出し側の優先順は [`apply_items_to_pane_with_memory`] の doc を参照）。
             let restore = tab
                 .pending_selection
                 .take()
                 .map(|p| p.restore)
+                .or(remembered)
                 .unwrap_or_default();
             if let Some(lv) = &tab.list_view {
                 // 単一ソース化 (#625): 一覧の唯一の保持先はビューの FileItemModel。items は
@@ -1886,6 +1934,34 @@ impl DirectoryListingController {
         let is_active_tab_in_pane = tab_idx == active_tab_idx;
         let is_active_pane = state.ui.pane_manager.active_pane_index() == pane_idx;
 
+        // #1405: 別の場所へ着いた列挙（`target_name` も越境の着地点も無い）なら、その場所に
+        // 記憶したカーソル位置を引く。**起動時に復元した背景タブを初めて表示したとき
+        // （`deferred_first_listing` の `Settle`）も対象に含める**——`kind != Replace` は
+        // `Settle` も通すので、ここで特別扱いする必要は無い。着地点（#1408）が有るときは
+        // 行き先がファイルの端で決まっているので記憶を見ない。
+        //
+        // **空の `target_name`（`Some("")`）は「名指しなし」として記憶を引く。** 一覧でフォルダーを
+        // 開く（Enter / ダブルクリック）・`\` でルートへ・クラウドの項目を開く経路は、「先頭を
+        // 選ぶ」という既存の規約で `Some(String::new())` を渡す。これを「名指しあり」と数えると、
+        // 最もよく使う入り方で記憶が一度も効かない（実機検証で判明）。名前を名指しした
+        // `target_name`（「上へ」の元フォルダー名など）は従来どおり記憶より優先する。
+        let unnamed_target = target_name.as_deref().is_none_or(str::is_empty);
+        let remembered = if kind != crate::application::navigator::NavKind::Replace
+            && unnamed_target
+            && state.ui.pane_manager.panes[pane_idx].tabs[tab_idx]
+                .pending_advance_landing
+                .is_none()
+        {
+            use crate::presentation::windows::window_state::NavigationController;
+            let current_path = state.ui.pane_manager.panes[pane_idx].tabs[tab_idx]
+                .navigator
+                .get_current_path()
+                .clone();
+            NavigationController::remembered_selection(state, &current_path)
+        } else {
+            None
+        };
+
         if !is_active_tab_in_pane {
             // #1049: 復帰させる UI が無い（隠れたタブ）ので、ヒントは使わず捨てる。残すと、
             // 後でこのタブへ切り替えて再列挙したときに古い位置へカーソルが飛ぶ。
@@ -1942,6 +2018,16 @@ impl DirectoryListingController {
                     let index = strategy.resolve_in_view(lv.as_ref());
                     lv.set_selected_item(index);
                     lv.ensure_visible(index);
+                } else if let Some(remembered) = &remembered {
+                    // #1405: 着地点が無いときに限りカーソル記憶を当てる。`set_model` の後、
+                    // 着地点と同じ位置（スクロール位置はカーソルより先に戻す、#1407 と同じ順序）。
+                    if let Some(offset) = remembered.scroll_offset {
+                        lv.set_scroll_offset(offset);
+                    }
+                    let strategy = SelectionStrategy::Restore(remembered.clone());
+                    let index = strategy.resolve_in_view(lv.as_ref());
+                    lv.set_selected_item(index);
+                    lv.ensure_visible(index);
                 }
                 // セクション見出しの一覧（クラウド #656 / タグ #1318）は SVG を行アイコンへ。
                 DirectoryListingController::apply_section_listing_icons(tab, &tag_state);
@@ -1950,13 +2036,22 @@ impl DirectoryListingController {
         }
 
         // 描画 + UI 状態更新。items はワーカー側（list_for_request）で整列済み、モードが陳腐化して
-        // いれば直前でここが並べ替え直しているので、いずれにせよ `presorted`。
-        let _ = DirectoryListingController::apply_items_to_pane(
+        // いれば直前でここが並べ替え直しているので、いずれにせよ `presorted`。`remembered`
+        // （#1405）は `pending_selection` が無いときだけ効く
+        // （[`apply_items_to_pane_with_memory`] の優先順）。
+        let _ = DirectoryListingController::apply_items_to_pane_with_memory(
             state,
             pane_idx,
             items,
-            target_name.as_deref(),
+            // 記憶が引けたときは空の `target_name`（先頭を選ぶ）を渡さない——渡すと
+            // `SelectionStrategy::Index(0)` が記憶より先に勝つ。
+            if remembered.is_some() {
+                None
+            } else {
+                target_name.as_deref()
+            },
             true,
+            remembered,
         );
 
         use crate::application::navigator::NavKind;
@@ -6307,5 +6402,358 @@ mod tests {
             icon_role_submitted(&state, 29),
             "スクロール後に現れた復帰先の行へ投入されていない"
         );
+    }
+
+    /// カーソル記憶（#1405）を読み出す側の振る舞い。
+    mod cursor_memory {
+        use super::*;
+        use crate::domain::config::{AppConfig, NavigationConfig, SavedCursorPosition};
+
+        fn physical(path: &str) -> VirtualPath {
+            VirtualPath::from_physical(PathBuf::from(path))
+        }
+
+        /// 記憶した名前の項目を返す `SelectionRestore`。
+        fn remember(state: &WindowState, path: &VirtualPath, name: &str, index: Option<i32>) {
+            state.services.history_manager.record_cursor(
+                path.to_canonical_url(),
+                SavedCursorPosition {
+                    name: name.to_string(),
+                    index,
+                    scroll_offset: None,
+                },
+            );
+        }
+
+        fn focused_name(state: &WindowState) -> String {
+            let lv = state.ui.pane_manager.panes[0]
+                .active_tab()
+                .list_view
+                .as_ref()
+                .expect("list_view should be attached");
+            let index = lv
+                .get_focused_item_index()
+                .expect("a selection should be resolved");
+            lv.item_at(index as usize)
+                .expect("focused index should resolve to an item")
+                .name
+        }
+
+        /// 別の場所から入ってきた列挙（Push/Back 相当）は、記憶した名前の行へカーソルを戻す。
+        ///
+        /// **既定ソート・先頭一致では通らない配置にしてある。** アイテムは既定（名前昇順）で
+        /// `a.txt` が先頭になるため、記憶が効かず index 0（`a.txt`）へ落ちる変異はこのテストで
+        /// 落ちる。
+        #[test]
+        fn back_restores_the_remembered_cursor() {
+            let mut state = create_test_state();
+            attach_mock_list_view_observed(&mut state);
+            let dest = physical("C:\\dest");
+            remember(&state, &dest, "b.txt", None);
+            let job = JobId::from_raw(1);
+            state.ui.pane_manager.panes[0]
+                .active_tab_mut()
+                .in_flight_listing = Some(job);
+            let fs = state.services.file_system.clone();
+
+            DirectoryListingController::handle_list_dir_complete(
+                &mut state,
+                HWND(std::ptr::null_mut()),
+                ListDirCompletion {
+                    job_id: job,
+                    pane_index: 0,
+                    path: dest.clone(),
+                    result: Ok(PreparedListing {
+                        path: dest,
+                        fs,
+                        items: vec![mk_item("a.txt"), mk_item("b.txt")],
+                        kind: NavKind::Push,
+                        target_name: None,
+                        sorted_natural: Some(true),
+                    }),
+                },
+            );
+
+            assert_eq!(focused_name(&state), "b.txt");
+        }
+
+        /// 記憶した項目が消えていれば、記憶した index へクランプする（既存の `Restore` の
+        /// フォールバックがそのまま効く）。
+        #[test]
+        fn missing_item_falls_back_to_remembered_index() {
+            let mut state = create_test_state();
+            attach_mock_list_view_observed(&mut state);
+            let dest = physical("C:\\dest");
+            remember(&state, &dest, "ghost.txt", Some(2));
+            let job = JobId::from_raw(1);
+            state.ui.pane_manager.panes[0]
+                .active_tab_mut()
+                .in_flight_listing = Some(job);
+            let fs = state.services.file_system.clone();
+
+            DirectoryListingController::handle_list_dir_complete(
+                &mut state,
+                HWND(std::ptr::null_mut()),
+                ListDirCompletion {
+                    job_id: job,
+                    pane_index: 0,
+                    path: dest.clone(),
+                    result: Ok(PreparedListing {
+                        path: dest,
+                        fs,
+                        items: vec![mk_item("a.txt"), mk_item("b.txt"), mk_item("c.txt")],
+                        kind: NavKind::Push,
+                        target_name: None,
+                        sorted_natural: Some(true),
+                    }),
+                },
+            );
+
+            assert_eq!(
+                focused_name(&state),
+                "c.txt",
+                "記憶した名前が見つからないので index 2 へクランプされるべき"
+            );
+        }
+
+        /// `target_name`（越境先の明示指定など）は記憶より優先する。
+        #[test]
+        fn go_up_target_name_wins_over_memory() {
+            let mut state = create_test_state();
+            attach_mock_list_view_observed(&mut state);
+            let dest = physical("C:\\dest");
+            remember(&state, &dest, "b.txt", None);
+            let job = JobId::from_raw(1);
+            state.ui.pane_manager.panes[0]
+                .active_tab_mut()
+                .in_flight_listing = Some(job);
+            let fs = state.services.file_system.clone();
+
+            DirectoryListingController::handle_list_dir_complete(
+                &mut state,
+                HWND(std::ptr::null_mut()),
+                ListDirCompletion {
+                    job_id: job,
+                    pane_index: 0,
+                    path: dest.clone(),
+                    result: Ok(PreparedListing {
+                        path: dest,
+                        fs,
+                        items: vec![mk_item("a.txt"), mk_item("b.txt")],
+                        kind: NavKind::Push,
+                        target_name: Some("a.txt".to_string()),
+                        sorted_natural: Some(true),
+                    }),
+                },
+            );
+
+            assert_eq!(
+                focused_name(&state),
+                "a.txt",
+                "target_name が指定されていれば記憶より優先する"
+            );
+        }
+
+        /// 空の `target_name`（一覧でフォルダーを開く経路が渡す「先頭を選ぶ」）は名指しでは
+        /// ないので、記憶が勝つ。記憶が無ければ従来どおり先頭。
+        ///
+        /// 落ちる条件: 空の `target_name` を「名指しあり」と数えて記憶を引かない（実機検証で
+        /// 判明した退行。最もよく使う入り方＝一覧からの Enter / ダブルクリックで記憶が一度も
+        /// 効かなかった）、または記憶を引いても `Index(0)` が先に勝つ。
+        #[test]
+        fn empty_target_name_yields_to_memory() {
+            for (remembered, expected) in [(true, "b.txt"), (false, "a.txt")] {
+                let mut state = create_test_state();
+                attach_mock_list_view_observed(&mut state);
+                let dest = physical("C:\\dest");
+                if remembered {
+                    remember(&state, &dest, "b.txt", None);
+                }
+                let job = JobId::from_raw(1);
+                state.ui.pane_manager.panes[0]
+                    .active_tab_mut()
+                    .in_flight_listing = Some(job);
+                let fs = state.services.file_system.clone();
+
+                DirectoryListingController::handle_list_dir_complete(
+                    &mut state,
+                    HWND(std::ptr::null_mut()),
+                    ListDirCompletion {
+                        job_id: job,
+                        pane_index: 0,
+                        path: dest.clone(),
+                        result: Ok(PreparedListing {
+                            path: dest,
+                            fs,
+                            items: vec![mk_item("a.txt"), mk_item("b.txt")],
+                            kind: NavKind::Push,
+                            target_name: Some(String::new()),
+                            sorted_natural: Some(true),
+                        }),
+                    },
+                );
+
+                assert_eq!(
+                    focused_name(&state),
+                    expected,
+                    "記憶あり={remembered}: 空の target_name は記憶に譲り、無ければ先頭"
+                );
+            }
+        }
+
+        /// 同一パスの再列挙（`Replace`）は記憶を見ない（`pending_selection` の対象外）。
+        #[test]
+        fn replace_ignores_memory() {
+            let mut state = create_test_state();
+            attach_mock_list_view_observed(&mut state);
+            let dest = physical("C:\\");
+            remember(&state, &dest, "b.txt", None);
+            let job = JobId::from_raw(1);
+            state.ui.pane_manager.panes[0]
+                .active_tab_mut()
+                .in_flight_listing = Some(job);
+            let fs = state.services.file_system.clone();
+
+            DirectoryListingController::handle_list_dir_complete(
+                &mut state,
+                HWND(std::ptr::null_mut()),
+                ListDirCompletion {
+                    job_id: job,
+                    pane_index: 0,
+                    path: dest.clone(),
+                    result: Ok(PreparedListing {
+                        path: dest,
+                        fs,
+                        items: vec![mk_item("a.txt"), mk_item("b.txt")],
+                        kind: NavKind::Replace,
+                        target_name: None,
+                        sorted_natural: Some(true),
+                    }),
+                },
+            );
+
+            assert_eq!(
+                focused_name(&state),
+                "a.txt",
+                "Replace は記憶を見ないので既定（先頭行）へ落ちるべき"
+            );
+        }
+
+        /// 設定 `remember_cursor_positions` がオフなら記憶を無視する。
+        #[test]
+        fn disabled_setting_ignores_memory() {
+            let mut state = create_test_state();
+            state.services.config_repository = Some(Arc::new(FixedConfigStore(AppConfig {
+                navigation: Some(NavigationConfig {
+                    blank_double_click_go_up: None,
+                    remember_drive_dirs: None,
+                    double_click: None,
+                    remember_cursor_positions: Some(false),
+                }),
+                ..Default::default()
+            })));
+            attach_mock_list_view_observed(&mut state);
+            let dest = physical("C:\\dest");
+            remember(&state, &dest, "b.txt", None);
+            let job = JobId::from_raw(1);
+            state.ui.pane_manager.panes[0]
+                .active_tab_mut()
+                .in_flight_listing = Some(job);
+            let fs = state.services.file_system.clone();
+
+            DirectoryListingController::handle_list_dir_complete(
+                &mut state,
+                HWND(std::ptr::null_mut()),
+                ListDirCompletion {
+                    job_id: job,
+                    pane_index: 0,
+                    path: dest.clone(),
+                    result: Ok(PreparedListing {
+                        path: dest,
+                        fs,
+                        items: vec![mk_item("a.txt"), mk_item("b.txt")],
+                        kind: NavKind::Push,
+                        target_name: None,
+                        sorted_natural: Some(true),
+                    }),
+                },
+            );
+
+            assert_eq!(
+                focused_name(&state),
+                "a.txt",
+                "設定オフなら記憶を無視して既定（先頭行）へ落ちるべき"
+            );
+        }
+
+        /// 隠れたタブへ届いた完了（背景タブの初回列挙・切替前の完了）にも記憶を適用する。
+        #[test]
+        fn hidden_tab_completion_applies_memory() {
+            let mut state = create_test_state();
+            let dest = physical("C:\\hidden");
+            remember(&state, &dest, "b.txt", None);
+            let hidden = state.ui.pane_manager.panes[0].add_tab(dest.clone());
+            assert_ne!(
+                state.ui.pane_manager.panes[0].active_tab_index(),
+                hidden,
+                "前提: 足したタブは隠れている"
+            );
+            let lv = crate::tests::mocks::MockListView::new();
+            state.ui.pane_manager.panes[0].tabs[hidden].list_view = Some(Box::new(lv));
+            let job = JobId::from_raw(1);
+            state.ui.pane_manager.panes[0].tabs[hidden].in_flight_listing = Some(job);
+            let fs = state.services.file_system.clone();
+
+            DirectoryListingController::handle_list_dir_complete(
+                &mut state,
+                HWND(std::ptr::null_mut()),
+                ListDirCompletion {
+                    job_id: job,
+                    pane_index: 0,
+                    path: dest.clone(),
+                    result: Ok(PreparedListing {
+                        path: dest,
+                        fs,
+                        items: vec![mk_item("a.txt"), mk_item("b.txt")],
+                        kind: NavKind::Push,
+                        target_name: None,
+                        sorted_natural: Some(true),
+                    }),
+                },
+            );
+
+            let lv = state.ui.pane_manager.panes[0].tabs[hidden]
+                .list_view
+                .as_ref()
+                .expect("hidden tab keeps its list_view");
+            let index = lv
+                .get_focused_item_index()
+                .expect("hidden tab should resolve a selection too");
+            assert_eq!(
+                lv.item_at(index as usize)
+                    .expect("index should resolve")
+                    .name,
+                "b.txt",
+                "隠れたタブでも記憶したカーソルを適用するべき"
+            );
+        }
+
+        /// 起動時の同期初回列挙（`apply_initial_listing`）も記憶したカーソルへ復帰する。
+        #[test]
+        fn apply_initial_listing_restores_remembered_cursor() {
+            let fs = Arc::new(crate::tests::mocks::MockFileSystem::new(vec!["C:\\"]));
+            fs.set_directory_listing(
+                PathBuf::from("C:\\"),
+                vec![mk_item("a.txt"), mk_item("b.txt")],
+            );
+            let mut state = create_test_state_with_fs(fs);
+            let current = state.ui.pane_manager.panes[0].get_current_path().clone();
+            remember(&state, &current, "b.txt", None);
+            attach_mock_list_view_observed(&mut state);
+
+            DirectoryListingController::apply_initial_listing(&mut state, 0);
+
+            assert_eq!(focused_name(&state), "b.txt");
+        }
     }
 }

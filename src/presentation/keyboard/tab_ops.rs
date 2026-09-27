@@ -822,6 +822,11 @@ unsafe fn close_tabs_inner(
     // `record` が真のときだけ `PaneManager::remove_tab` が行う（偽なら
     // `PaneManager::remove_tab_unrecorded` で記録に残さず取り除く）。
     for &index in targets.iter().rev() {
+        // #1405: 閉じる前に、そのタブが表示していたフォルダーの最後のカーソル位置を記憶する。
+        // 記録するかどうかは閉じたタブ履歴（`record`）とは独立——カーソル記憶は「閉じた」の
+        // 意味を問わず、居場所を変えただけの削除（`record == false`）でも同じフォルダーへ
+        // 戻ってくる可能性は変わらない。
+        NavigationController::remember_tab_cursor(state, pane_index, index);
         if record {
             state.ui.pane_manager.remove_tab(pane_index, index);
         } else {
@@ -2948,6 +2953,23 @@ mod tests {
         );
     }
 
+    /// タブを閉じる前に、そこで表示していたフォルダーの最後のカーソル位置を記憶する（#1405）。
+    #[test]
+    fn closing_a_tab_records_its_cursor() {
+        let (mut state, _) = state_with_tabs(0);
+        seed_view_on_tab(&mut state, 1, &["a.txt", "b.txt", "c.txt"], 1, &[], 0);
+        let closing_path = tab_paths(&state)[1].clone();
+
+        assert!(unsafe { close_tabs(&mut state, null_hwnd(), 0, &[1]) });
+
+        let pos = state
+            .services
+            .history_manager
+            .remembered_cursor(&closing_path.to_canonical_url())
+            .expect("閉じたタブの表示から記憶されるべき");
+        assert_eq!(pos.name, "b.txt");
+    }
+
     /// 番号選択は 0 起点へ直して渡す（`select-tab-3` は 3 番目＝index 2）。範囲外の番号では
     /// **何もしない**——末尾へ寄せると押し間違いで表示が飛ぶ。
     #[test]
@@ -3192,6 +3214,40 @@ mod tests {
             pending.restore.name,
             Some("b.txt".to_string()),
             "複製元のカーソルであるべき（新タブの空のビューからではない）"
+        );
+    }
+
+    /// 複製元にカーソルがあれば、そのフォルダーの記憶したカーソル位置（#1405）より優先する。
+    /// 記憶は「複製元に採れる選択が無いとき」（`navigate_seeded`）の代替であって、複製元の
+    /// 表示状態を持ち越せているときまで割り込ませてはいけない。
+    #[test]
+    fn the_duplicate_prefers_the_source_tabs_selection_over_remembered_cursor() {
+        let (mut state, _) = state_with_tabs(1);
+        seed_view_on_tab(&mut state, 1, &["a.txt", "b.txt", "c.txt"], 1, &[], 0);
+        let key = vpath("D:\\one").to_canonical_url();
+        state.services.history_manager.record_cursor(
+            key,
+            crate::domain::config::SavedCursorPosition {
+                name: "remembered.txt".to_string(),
+                index: None,
+                scroll_offset: None,
+            },
+        );
+        state.services.job_manager = Some(crate::application::job_manager::JobManager::new(
+            state.services.file_operation_notifier.clone(),
+        ));
+
+        unsafe { duplicate_tab(&mut state, null_hwnd(), 0, 1) };
+
+        let duplicated = &state.ui.pane_manager.panes[0].tabs[4];
+        let pending = duplicated
+            .pending_selection
+            .as_ref()
+            .expect("復帰ヒントが紐づいているべき");
+        assert_eq!(
+            pending.restore.name,
+            Some("b.txt".to_string()),
+            "複製元のカーソルを記憶より優先するべき"
         );
     }
 

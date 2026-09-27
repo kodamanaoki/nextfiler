@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Mutex;
 
-use crate::domain::config::HistoryConfig;
+use crate::domain::config::{HistoryConfig, SavedCursorPosition};
 use crate::domain::error::{AppError, ErrorDetail};
 
 const MAX_HISTORY: usize = 10;
@@ -9,6 +9,9 @@ const MAX_HISTORY: usize = 10;
 /// 除外パターンの入力履歴（#1406）の上限。パスの入力履歴より長いのは、除外セットが
 /// 用途ごとに少数を使い回す形になりやすいため（保存機能の代わりを兼ねる）。
 const MAX_EXCLUDE_HISTORY: usize = 20;
+
+/// フォルダーごとの最後のカーソル位置（#1405）をメモリ上に記憶する LRU の上限件数。
+const MAX_CURSOR_MEMORY: usize = 256;
 
 pub struct HistoryManager {
     input_history: Mutex<VecDeque<String>>, // Past entries for input (e.g. dialogs)
@@ -18,6 +21,9 @@ pub struct HistoryManager {
     exclude_patterns: Mutex<Vec<String>>,
     /// ドライブごとの最終訪問ディレクトリ（#1350）。キーは大文字化したドライブ文字。
     drive_dirs: Mutex<BTreeMap<char, String>>,
+    /// フォルダーごとの最後のカーソル位置（#1405）を記憶する LRU。先頭が最新、キーは
+    /// `VirtualPath::to_canonical_url()`。上限（[`MAX_CURSOR_MEMORY`]）を超えたら末尾を落とす。
+    cursor_memory: Mutex<VecDeque<(String, SavedCursorPosition)>>,
 }
 
 impl Default for HistoryManager {
@@ -33,6 +39,7 @@ impl HistoryManager {
             navigation_history: Mutex::new((Vec::new(), 0)),
             exclude_patterns: Mutex::new(Vec::new()),
             drive_dirs: Mutex::new(BTreeMap::new()),
+            cursor_memory: Mutex::new(VecDeque::new()),
         }
     }
 
@@ -164,6 +171,59 @@ impl HistoryManager {
         .unwrap_or(false)
     }
 
+    fn with_cursor_memory_lock<F, R>(&self, f: F) -> Result<R, AppError>
+    where
+        F: FnOnce(&mut VecDeque<(String, SavedCursorPosition)>) -> R,
+    {
+        let mut memory = self
+            .cursor_memory
+            .lock()
+            .map_err(|_| AppError::InternalError(ErrorDetail::key("error-mutex-poison-history")))?;
+        Ok(f(&mut memory))
+    }
+
+    /// フォルダー `key`（`VirtualPath::to_canonical_url()`）の最後のカーソル位置（#1405）を
+    /// 記憶する。同じキーが既にあれば取り除いてから先頭へ積み直す（最新扱い）。上限
+    /// （[`MAX_CURSOR_MEMORY`]）を超えたら末尾（最も古い）を落とす。
+    pub fn record_cursor(&self, key: String, pos: SavedCursorPosition) {
+        let _ = self.with_cursor_memory_lock(|memory| {
+            memory.retain(|(existing_key, _)| existing_key != &key);
+            memory.push_front((key, pos));
+            if memory.len() > MAX_CURSOR_MEMORY {
+                memory.pop_back();
+            }
+        });
+    }
+
+    /// フォルダー `key` の最後のカーソル位置（#1405）。参照のみで LRU の順序は動かさない。
+    pub fn remembered_cursor(&self, key: &str) -> Option<SavedCursorPosition> {
+        self.with_cursor_memory_lock(|memory| {
+            memory
+                .iter()
+                .find(|(existing_key, _)| existing_key == key)
+                .map(|(_, pos)| pos.clone())
+        })
+        .ok()
+        .flatten()
+    }
+
+    /// `keys` のうち記憶にあるものだけを返す（#1405）。終了時に開いているタブの場所の
+    /// ぶんだけ `config.toml` へ書き出すために使う（[`Self::to_config`] は空を返すので、
+    /// 呼び出し側がこちらの結果を `HistoryConfig::cursor_positions` へ入れる）。
+    pub fn cursor_positions_for(&self, keys: &[String]) -> BTreeMap<String, SavedCursorPosition> {
+        self.with_cursor_memory_lock(|memory| {
+            keys.iter()
+                .filter_map(|key| {
+                    memory
+                        .iter()
+                        .find(|(existing_key, _)| existing_key == key)
+                        .map(|(_, pos)| (key.clone(), pos.clone()))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+    }
+
     pub fn load_state(&self, config: &HistoryConfig) -> Result<(), AppError> {
         self.with_input_lock(|hist| {
             hist.clear();
@@ -197,6 +257,16 @@ impl HistoryManager {
             }
         })?;
 
+        // 起動時の LRU 初期値として読み込む（#1405）。保存されているのは「終了時に開いていた
+        // タブの場所」のぶんだけなので上限は超えないはずだが、手編集等に備えて切り詰める。
+        self.with_cursor_memory_lock(|memory| {
+            memory.clear();
+            for (key, pos) in &config.cursor_positions {
+                memory.push_back((key.clone(), pos.clone()));
+            }
+            memory.truncate(MAX_CURSOR_MEMORY);
+        })?;
+
         Ok(())
     }
 
@@ -212,12 +282,17 @@ impl HistoryManager {
                 .collect()
         })?;
 
+        // カーソル記憶（#1405）はここでは書き出さない（常に空）。LRU 全体（最大 256 件）を
+        // 毎回 config へ落とすと、開いてすらいないフォルダーの記憶で config.toml が肥大化する。
+        // 実際に書くのは「終了時に開いているタブの場所」のぶんだけで、呼び出し側が
+        // `cursor_positions_for` の結果を `HistoryConfig::cursor_positions` へ差し込む。
         Ok(HistoryConfig {
             history,
             current_index,
             input_history,
             exclude_patterns,
             drive_last_dirs,
+            cursor_positions: BTreeMap::new(),
         })
     }
 }
@@ -301,6 +376,7 @@ mod tests {
             current_index: 0,
             exclude_patterns: Vec::new(),
             drive_last_dirs: Default::default(),
+            cursor_positions: Default::default(),
         };
 
         manager.load_state(&config).unwrap();
@@ -327,6 +403,7 @@ mod tests {
             current_index: 0,
             exclude_patterns: Vec::new(),
             drive_last_dirs: Default::default(),
+            cursor_positions: Default::default(),
         };
         manager.load_state(&first).unwrap();
 
@@ -336,6 +413,7 @@ mod tests {
             current_index: 0,
             exclude_patterns: Vec::new(),
             drive_last_dirs: Default::default(),
+            cursor_positions: Default::default(),
         };
         manager.load_state(&second).unwrap();
 
@@ -358,6 +436,7 @@ mod tests {
             current_index: 0,
             exclude_patterns: Vec::new(),
             drive_last_dirs: Default::default(),
+            cursor_positions: Default::default(),
         };
         manager.load_state(&config).unwrap();
 
@@ -516,5 +595,142 @@ mod tests {
 
         assert_eq!(manager.drive_dir('C'), None);
         assert_eq!(manager.drive_dir('E'), Some("E:\\Data".to_string()));
+    }
+
+    /// 上限（[`MAX_CURSOR_MEMORY`]）を超えて記録すると、最も古いものから落ちる（#1405）。
+    /// これが無いと LRU が上限なく肥大化し続ける。
+    #[test]
+    fn cursor_memory_evicts_oldest_beyond_limit() {
+        let manager = HistoryManager::new();
+        for i in 0..MAX_CURSOR_MEMORY + 1 {
+            manager.record_cursor(
+                format!("nf://local/C:/dir{i}"),
+                SavedCursorPosition {
+                    name: format!("file{i}.txt"),
+                    index: Some(i as i32),
+                    scroll_offset: None,
+                },
+            );
+        }
+
+        // 最初に記録した (index 0) は上限超過で落ちているはず
+        assert_eq!(manager.remembered_cursor("nf://local/C:/dir0"), None);
+        // 最後に記録したものは残っている
+        assert_eq!(
+            manager
+                .remembered_cursor(&format!("nf://local/C:/dir{}", MAX_CURSOR_MEMORY))
+                .map(|p| p.name),
+            Some(format!("file{}.txt", MAX_CURSOR_MEMORY))
+        );
+    }
+
+    /// 同じキーを再度記録すると先頭（最新）へ移る（#1405）。これが無いと、頻繁に訪れる
+    /// フォルダーでも古いままの位置に留まり、上限超過で不当に落ちうる。
+    #[test]
+    fn recording_again_moves_to_front() {
+        let manager = HistoryManager::new();
+        manager.record_cursor(
+            "nf://local/C:/a".to_string(),
+            SavedCursorPosition {
+                name: "old.txt".to_string(),
+                index: Some(0),
+                scroll_offset: None,
+            },
+        );
+        manager.record_cursor(
+            "nf://local/C:/a".to_string(),
+            SavedCursorPosition {
+                name: "new.txt".to_string(),
+                index: Some(1),
+                scroll_offset: Some(5),
+            },
+        );
+
+        let positions = manager.cursor_positions_for(&["nf://local/C:/a".to_string()]);
+        assert_eq!(positions.len(), 1);
+        assert_eq!(positions["nf://local/C:/a"].name, "new.txt");
+    }
+
+    /// `cursor_positions_for` は指定した keys のうち記憶にあるものだけを返す（#1405）。
+    /// これが無いと、終了時の保存が「開いていないタブ」の記憶まで書き出してしまう。
+    #[test]
+    fn cursor_positions_for_returns_only_requested_keys() {
+        let manager = HistoryManager::new();
+        manager.record_cursor(
+            "nf://local/C:/a".to_string(),
+            SavedCursorPosition {
+                name: "a.txt".to_string(),
+                index: Some(0),
+                scroll_offset: None,
+            },
+        );
+        manager.record_cursor(
+            "nf://local/C:/b".to_string(),
+            SavedCursorPosition {
+                name: "b.txt".to_string(),
+                index: Some(1),
+                scroll_offset: None,
+            },
+        );
+
+        let positions = manager.cursor_positions_for(&[
+            "nf://local/C:/a".to_string(),
+            "nf://local/C:/not-remembered".to_string(),
+        ]);
+
+        assert_eq!(positions.len(), 1);
+        assert!(positions.contains_key("nf://local/C:/a"));
+        assert!(!positions.contains_key("nf://local/C:/b"));
+    }
+
+    /// `load_state` は `config.cursor_positions` を LRU の初期値として読み込む（#1405）。
+    /// これが無いと、起動直後は保存済みのカーソル記憶が一切復元されない。
+    #[test]
+    fn load_state_seeds_cursor_memory() {
+        let manager = HistoryManager::new();
+        let mut cursor_positions = std::collections::BTreeMap::new();
+        cursor_positions.insert(
+            "nf://local/C:/a".to_string(),
+            SavedCursorPosition {
+                name: "a.txt".to_string(),
+                index: Some(2),
+                scroll_offset: Some(10),
+            },
+        );
+
+        manager
+            .load_state(&HistoryConfig {
+                cursor_positions,
+                ..Default::default()
+            })
+            .unwrap();
+
+        assert_eq!(
+            manager.remembered_cursor("nf://local/C:/a"),
+            Some(SavedCursorPosition {
+                name: "a.txt".to_string(),
+                index: Some(2),
+                scroll_offset: Some(10),
+            })
+        );
+    }
+
+    /// `to_config` は LRU 全体を書き出さず、`cursor_positions` は常に空（#1405）。
+    /// これが無いと、開いてすらいないフォルダーの記憶まで含めて config.toml が
+    /// 最大 256 件ぶん肥大化し続ける。
+    #[test]
+    fn to_config_does_not_write_the_whole_cursor_memory() {
+        let manager = HistoryManager::new();
+        manager.record_cursor(
+            "nf://local/C:/a".to_string(),
+            SavedCursorPosition {
+                name: "a.txt".to_string(),
+                index: Some(0),
+                scroll_offset: None,
+            },
+        );
+
+        let exported = manager.to_config().unwrap();
+        assert!(exported.cursor_positions.is_empty());
     }
 }
