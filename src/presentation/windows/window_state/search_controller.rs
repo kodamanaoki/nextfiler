@@ -59,13 +59,17 @@ impl SearchController {
         state: &mut WindowState,
         window: windows::Win32::Foundation::HWND,
     ) {
-        if !state.ui.search_state.is_searching
-            || Self::active_view_id(state) == state.ui.search_state.origin_view
-        {
+        // 検索元が分からない（`start_search` を通らずに検索中になった）ときは判定を見送る。
+        // `None` と比べると、同じビューの再列挙の `url_changed` だけで検索が切れる。
+        let Some(origin) = state.ui.search_state.origin_view else {
+            return;
+        };
+        if !state.ui.search_state.is_searching || Self::active_view_id(state) == Some(origin) {
             return;
         }
+        // 状態バー（検索中はクエリを表示している）はここで戻さない。呼び出し元の 2 か所とも
+        // 直後に更新する（`url_changed` は `update_status_bar`、`HVN_GOT_FOCUS` は `update_ui_state`）。
         Self::end_search(state, window);
-        super::StatusUiController::update_ui_state(state);
     }
 
     /// アクティブペインのアクティブタブの `view_id`。
