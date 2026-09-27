@@ -1142,6 +1142,8 @@ mod tests {
             // #2289 で対象を広げて文言を足した際、比較の側が「…フォルダー比較で…」と
             // **否定が切れて**実機で見つかった。
             ("toast-sync-synthetic-view", false),
+            // #2297: Shell 名前空間はどちら側にも据えられない
+            ("toast-sync-shell-location", false),
             ("toast-compare-synthetic-view", false),
         ];
         let width = TOAST_WIDTH - text_left_padding(true) - TOAST_TEXT_RIGHT_PADDING;
