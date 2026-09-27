@@ -278,12 +278,8 @@ impl ItemListView {
         kind: crate::presentation::itemviews::controller::SimilarKind,
         case: crate::domain::file_system::NameEquivalence,
     ) -> Option<usize> {
-        let Some(state) = (unsafe { state_mut(self.handle) }) else {
-            return None;
-        };
-        let Some(model) = state.model.as_deref() else {
-            return None;
-        };
+        let state = (unsafe { state_mut(self.handle) })?;
+        let model = state.model.as_deref()?;
         let matched = ItemListController::on_mark_similar(&mut state.selection, model, kind, case);
         if matched.is_some() {
             self.invalidate();
