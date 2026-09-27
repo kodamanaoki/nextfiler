@@ -3,6 +3,7 @@ use std::sync::Mutex;
 
 use crate::domain::config::TabDecorationEntry;
 use crate::domain::tag::TagColor;
+use crate::domain::virtual_path::location_match_key;
 
 /// パス 1 件分のタブ装飾（色・名前）。両方 `None` の状態は
 /// [`TabDecorationManager`] 内では持たない（そのパスのエントリごと削除する）。
@@ -20,6 +21,9 @@ pub struct TabDecoration {
 /// 利用者がそのパスの色を選び直したときだけ捨てる。
 #[derive(Debug, Clone, Default)]
 struct Stored {
+    /// 最後に書いた綴り（保存・書き戻し用）。マップのキーは照合用の
+    /// [`location_match_key`] であり、綴りを保たないためこちらへ持つ。
+    path: String,
     decoration: TabDecoration,
     unknown_color: Option<String>,
 }
@@ -33,8 +37,10 @@ impl Stored {
 }
 
 /// タブの色分け・カスタム名（#1437）を、パス（`VirtualPath::to_canonical_url()`）単位で
-/// 保持する。`folder_views` と同じ流儀でキーはパスの完全一致とし、同じパスを開いている
-/// タブ全部へ同じ色・名前を適用する。
+/// 保持する。マップのキーは照合用の [`location_match_key`]（#2302）で、大小違いの綴りでも
+/// 同じ場所として引ける。表示・保存に使う元の綴りは [`Stored::path`] に持ち、最後に
+/// `set_label` / `set_color` された綴りへ更新する。同じ場所を開いているタブ全部へ同じ
+/// 色・名前を適用する。
 pub struct TabDecorationManager {
     entries: Mutex<BTreeMap<String, Stored>>,
 }
@@ -52,39 +58,46 @@ impl TabDecorationManager {
         }
     }
 
-    /// 指定パスの装飾を返す。未登録は `None`。
+    /// 指定パスの装飾を返す。未登録は `None`。大小違いの綴り（`location_match_key`,
+    /// #2302）でも同じ場所として引ける。
     pub fn get(&self, key: &str) -> Option<TabDecoration> {
         self.entries
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get(key)
+            .get(&location_match_key(key))
             .map(|stored| stored.decoration.clone())
     }
 
     /// 指定パスのカスタム名を設定する。前後空白を trim し、空になれば `None`（クリア）。
-    /// 色・名前の両方が `None` になったエントリは削除する。
+    /// 色・名前の両方が `None` になったエントリは削除する。既存エントリが大小違いの
+    /// 別綴りで登録されていても同じ場所として引き当て、綴りは今回の `key` へ更新する。
     pub fn set_label(&self, key: &str, label: Option<String>) {
         let label = label
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
+        let match_key = location_match_key(key);
         let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = guard.entry(key.to_string()).or_default();
+        let entry = guard.entry(match_key.clone()).or_default();
+        entry.path = key.to_string();
         entry.decoration.label = label;
         if entry.is_empty() {
-            guard.remove(key);
+            guard.remove(&match_key);
         }
     }
 
     /// 指定パスの色を設定する。`None` はクリア。色・名前の両方が `None` になった
-    /// エントリは削除する。
+    /// エントリは削除する。既存エントリが大小違いの別綴りで登録されていても同じ場所と
+    /// して引き当て、綴りは今回の `key` へ更新する。
     pub fn set_color(&self, key: &str, color: Option<TagColor>) {
+        let match_key = location_match_key(key);
         let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = guard.entry(key.to_string()).or_default();
+        let entry = guard.entry(match_key.clone()).or_default();
+        entry.path = key.to_string();
         entry.decoration.color = color;
         // 利用者が選び直した以上、読めなかった原文はもう守る対象ではない。
         entry.unknown_color = None;
         if entry.is_empty() {
-            guard.remove(key);
+            guard.remove(&match_key);
         }
     }
 
@@ -93,6 +106,8 @@ impl TabDecorationManager {
     /// 色文字列は大文字小文字を区別せずに読む（手書きの `"Blue"` を救う）。それでも読めない
     /// 色は表示では無色として扱い、原文は [`Stored`] に残して [`to_config`](Self::to_config)
     /// で書き戻す。`label` は trim して空なら `None`。色も原文も名前も無いエントリは入れない。
+    /// キーは `location_match_key`（#2302）。大小違いの複数エントリが同じ場所を指していれば
+    /// 後の entry で置き換わり（後勝ち）、1 件にまとまる。
     pub fn load_state(&self, entries: &[TabDecorationEntry]) {
         let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         guard.clear();
@@ -113,24 +128,27 @@ impl TabDecorationManager {
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty());
             let stored = Stored {
+                path: entry.path.clone(),
                 decoration: TabDecoration { color, label },
                 unknown_color,
             };
             if stored.is_empty() {
                 continue;
             }
-            guard.insert(entry.path.clone(), stored);
+            guard.insert(location_match_key(&entry.path), stored);
         }
     }
 
-    /// 現在の状態を `Vec<TabDecorationEntry>` として返す（設定保存用）。キー順。
+    /// 現在の状態を `Vec<TabDecorationEntry>` として返す（設定保存用）。`path`（元の綴り）
+    /// 順に並べる。
     pub fn to_config(&self) -> Vec<TabDecorationEntry> {
-        self.entries
+        let mut result: Vec<TabDecorationEntry> = self
+            .entries
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .map(|(path, stored)| TabDecorationEntry {
-                path: path.clone(),
+            .values()
+            .map(|stored| TabDecorationEntry {
+                path: stored.path.clone(),
                 color: stored
                     .decoration
                     .color
@@ -138,7 +156,9 @@ impl TabDecorationManager {
                     .or_else(|| stored.unknown_color.clone()),
                 label: stored.decoration.label.clone(),
             })
-            .collect()
+            .collect();
+        result.sort_by(|a, b| a.path.cmp(&b.path));
+        result
     }
 }
 
@@ -291,12 +311,67 @@ mod tests {
 
         let config = manager.to_config();
         assert_eq!(config.len(), 2);
-        // BTreeMap のキー順。
+        // path 順。
         assert_eq!(config[0].path, "file:///C:/a");
         assert_eq!(config[1].path, "file:///C:/b");
 
         let reloaded = TabDecorationManager::new();
         reloaded.load_state(&config);
         assert_eq!(reloaded.to_config(), config);
+    }
+
+    /// 大小違いの綴りでも同じ場所として引ける（#2302）。区別する FS（例: `gdrive://`）は
+    /// 別のまま。
+    #[test]
+    fn lookup_ignores_case() {
+        let manager = TabDecorationManager::new();
+        manager.set_color("file:///C:/work/Foo", Some(TagColor::Blue));
+        assert_eq!(
+            manager.get("file:///C:/Work/foo").and_then(|d| d.color),
+            Some(TagColor::Blue)
+        );
+
+        manager.set_color("gdrive://A", Some(TagColor::Red));
+        assert_eq!(manager.get("gdrive://a"), None);
+    }
+
+    /// 大小違いの旧綴りで登録した後、今の綴りで設定すると 1 件にまとまり、綴りは
+    /// 最後に書いたものへ更新される（#2302）。
+    #[test]
+    fn set_rekeys_to_latest_spelling() {
+        let manager = TabDecorationManager::new();
+        manager.set_color("file:///C:/Work/FOO", Some(TagColor::Blue));
+        manager.set_label("file:///C:/work/foo", Some("仕事".to_string()));
+
+        let config = manager.to_config();
+        assert_eq!(config.len(), 1);
+        assert_eq!(config[0].path, "file:///C:/work/foo");
+        assert_eq!(config[0].color.as_deref(), Some("blue"));
+        assert_eq!(config[0].label.as_deref(), Some("仕事"));
+    }
+
+    /// 大小違いの複数エントリを読み込んだら、`location_match_key` で 1 件にまとまる
+    /// （後勝ち, #2302）。
+    #[test]
+    fn load_state_merges_case_variants() {
+        let manager = TabDecorationManager::new();
+        manager.load_state(&[
+            TabDecorationEntry {
+                path: "file:///C:/Work/FOO".to_string(),
+                color: Some("red".to_string()),
+                label: None,
+            },
+            TabDecorationEntry {
+                path: "file:///C:/work/foo".to_string(),
+                color: Some("blue".to_string()),
+                label: Some("仕事".to_string()),
+            },
+        ]);
+
+        let config = manager.to_config();
+        assert_eq!(config.len(), 1);
+        assert_eq!(config[0].path, "file:///C:/work/foo");
+        assert_eq!(config[0].color.as_deref(), Some("blue"));
+        assert_eq!(config[0].label.as_deref(), Some("仕事"));
     }
 }
