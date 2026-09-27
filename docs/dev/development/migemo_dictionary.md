@@ -63,7 +63,7 @@ NextFiler が読むのは**プレーンテキスト形式**の辞書（`migemo-d
 
 ## 設定
 
-設定ダイアログの「一般 > migemo」、または `config.toml`:
+設定ダイアログの「一般 > インクリメンタルサーチ」、または `config.toml`:
 
 ```toml
 [migemo]

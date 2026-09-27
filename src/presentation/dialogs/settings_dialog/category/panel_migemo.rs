@@ -1,4 +1,5 @@
-//! 「一般 > migemo」パネル（#864）。ローマ字で日本語ファイル名を引く辞書を登録する。
+//! 「一般 > インクリメンタルサーチ」パネル（#864）。ローマ字で日本語ファイル名を引く辞書の登録と、
+//! 該当判定の方式（#2295）を扱う。
 //!
 //! **辞書は同梱していない。** C/Migemo の標準辞書は SKK 辞書由来の GPL で配布物に含められない
 //! ため、利用者が置いたファイルをここで指したときだけ migemo が効く。入手先は
@@ -9,6 +10,11 @@
 //! 「設定したのに何も変わらない」としか見えない。状態は
 //! [`MigemoState`](crate::presentation::windows::window_state::MigemoState) から読むだけで、
 //! ここでは辞書を読まない（読み込みは背景スレッドの仕事。UI スレッドで数 MB を読むと固まる）。
+//!
+//! 一致方式チェックボックス（「ファイル名の途中にも一致させる」）はパネル先頭に置く。チェックを
+//! 入れると `incremental_search.match_mode` に `"substring"` を書き、外すと既定（前方一致）へ
+//! 戻すためキーごと消す——解釈は
+//! [`IncrementalMatchMode::from_config`](crate::application::incremental_matcher::IncrementalMatchMode::from_config)。
 
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Gdi::HFONT;
@@ -26,6 +32,7 @@ const BM_GETCHECK: u32 = 0x00F0;
 const BST_CHECKED: usize = 1;
 const BST_UNCHECKED: usize = 0;
 
+use crate::application::incremental_matcher::IncrementalMatchMode;
 use crate::domain::config::AppConfig as Config;
 use crate::presentation::dialogs::control_builder::ControlBuilder;
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
@@ -41,20 +48,24 @@ pub const ID_MIGEMO_PATH_LABEL: i32 = 1202;
 pub const ID_MIGEMO_PATH_EDIT: i32 = 1203;
 pub const ID_MIGEMO_BTN_BROWSE: i32 = 1204;
 pub const ID_MIGEMO_STATUS_LABEL: i32 = 1205;
+pub const ID_MIGEMO_MATCH_SUBSTRING_CHECK: i32 = 1206;
 
 // 高さは**文言が最も嵩む言語**で決める。行送りは 96dpi 換算で 20px（144dpi 実測 30px、#867）。
+// 一致方式チェックボックスをパネル先頭に置き、以降は元の migemo の並びをまとめて +32 だけ下げる。
+const MATCH: (i32, i32, i32, i32) = (16, 12, 460, 20);
 // 説明は英語で 4 行になる（日本語は 3 行）ので 4 行ぶん + 余白を確保する。56 で切ったところ、
 // 英語ロケールで 4 行目が枠外へ出たうえ 3 行目がチェックボックスに重なった。
-const DESC: (i32, i32, i32, i32) = (16, 12, 460, 88);
-const ENABLED: (i32, i32, i32, i32) = (16, 106, 460, 20);
-const PATH_LABEL: (i32, i32, i32, i32) = (16, 134, 200, 20);
-const PATH_EDIT: (i32, i32, i32, i32) = (16, 158, 356, 24);
+const DESC: (i32, i32, i32, i32) = (16, 12 + 32, 460, 88);
+const ENABLED: (i32, i32, i32, i32) = (16, 106 + 32, 460, 20);
+const PATH_LABEL: (i32, i32, i32, i32) = (16, 134 + 32, 200, 20);
+const PATH_EDIT: (i32, i32, i32, i32) = (16, 158 + 32, 356, 24);
 // 入力欄の右隣。16 + 356 + 8 = 380（右端は説明と揃えて 476）。
-const BROWSE: (i32, i32, i32, i32) = (380, 158, 96, 24);
+const BROWSE: (i32, i32, i32, i32) = (380, 158 + 32, 96, 24);
 // 状態はエラー理由（OS のメッセージ + 指定したパス）を含みうるので 3 行ぶん取る。
-const STATUS: (i32, i32, i32, i32) = (16, 190, 460, 60);
+const STATUS: (i32, i32, i32, i32) = (16, 190 + 32, 460, 60);
 
-const ALL_IDS: [i32; 6] = [
+const ALL_IDS: [i32; 7] = [
+    ID_MIGEMO_MATCH_SUBSTRING_CHECK,
     ID_MIGEMO_DESC_LABEL,
     ID_MIGEMO_ENABLED_CHECK,
     ID_MIGEMO_PATH_LABEL,
@@ -63,9 +74,10 @@ const ALL_IDS: [i32; 6] = [
     ID_MIGEMO_STATUS_LABEL,
 ];
 
-/// migemo カテゴリのパネル。
+/// 「一般 > インクリメンタルサーチ」カテゴリのパネル。
 pub struct MigemoPanel {
     container: HWND,
+    match_substring: HWND,
     enabled: HWND,
     path: HWND,
 }
@@ -97,6 +109,27 @@ pub fn create(
 ) -> anyhow::Result<Box<dyn SettingsPanel>> {
     let migemo_config = config.migemo.clone().unwrap_or_default();
     let path_init = migemo_config.dict_path.clone().unwrap_or_default();
+
+    let match_substring = ControlBuilder::new(parent, dpi)
+        .class(w!("BUTTON"))
+        .text(&crate::fl!("settings-isearch-match-substring"))
+        .style(WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_AUTOCHECKBOX))
+        .rect(MATCH.0, MATCH.1, MATCH.2, MATCH.3)
+        .id(ID_MIGEMO_MATCH_SUBSTRING_CHECK)
+        .build()?;
+    unsafe {
+        let check = if initial_substring(config) {
+            BST_CHECKED
+        } else {
+            BST_UNCHECKED
+        };
+        SendMessageW(
+            match_substring,
+            BM_SETCHECK,
+            Some(WPARAM(check)),
+            Some(LPARAM(0)),
+        );
+    }
 
     ControlBuilder::new(parent, dpi)
         .text(&crate::fl!("settings-migemo-description"))
@@ -152,6 +185,7 @@ pub fn create(
 
     Ok(Box::new(MigemoPanel {
         container: parent,
+        match_substring,
         enabled,
         path,
     }))
@@ -170,6 +204,8 @@ impl SettingsPanel for MigemoPanel {
         migemo.enabled = Some(is_checked(self.enabled));
         migemo.dict_path = Some(read_edit(self.path));
         config.migemo = Some(migemo);
+
+        apply_match_mode(config, is_checked(self.match_substring));
     }
 
     fn reposition(&self, dpi: u32) {
@@ -199,6 +235,7 @@ impl SettingsPanel for MigemoPanel {
                 }
             }
         }
+        place(self.match_substring, MATCH);
         place(self.enabled, ENABLED);
         place(self.path, PATH_EDIT);
     }
@@ -293,10 +330,34 @@ fn read_edit(hwnd: HWND) -> String {
     }
 }
 
+/// 一致方式チェックボックスの初期状態。設定を解釈した結果が [`Substring`](IncrementalMatchMode::Substring)
+/// のときだけチェックを入れる（未設定・不明値は [`Prefix`](IncrementalMatchMode::Prefix) へ落ちる
+/// ので `from_config` の判定を再実装しない）。
+fn initial_substring(config: &Config) -> bool {
+    IncrementalMatchMode::from_config(config.incremental_search.as_ref())
+        == IncrementalMatchMode::Substring
+}
+
+/// チェック状態を `incremental_search.match_mode` へ書き戻す。
+///
+/// `forward`/`backward`（起動修飾キー、#1380）は触らず保持する。結果が既定
+/// （`IncrementalSearchConfig::default()`）と等しければ `config.incremental_search` を
+/// `None` に畳む——チェックを外しただけの利用者に空の `[incremental_search]` 節を書き出さないため。
+fn apply_match_mode(config: &mut Config, substring: bool) {
+    let mut isearch = config.incremental_search.clone().unwrap_or_default();
+    isearch.match_mode = substring.then(|| "substring".to_string());
+    config.incremental_search =
+        if isearch == crate::domain::config::IncrementalSearchConfig::default() {
+            None
+        } else {
+            Some(isearch)
+        };
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::config::MigemoConfig;
+    use crate::domain::config::{IncrementalSearchConfig, MigemoConfig};
 
     /// パネルが書き出す値は空欄でも `Some("")`。`None` にすると
     /// `skip_serializing_if = "Option::is_none"` でキーごと消え、旧 config の辞書パスが
@@ -386,6 +447,7 @@ mod tests {
 
         // 生成順（＝上から下）に並べる。
         let rows = [
+            ("一致方式", MATCH),
             ("説明", DESC),
             ("有効化", ENABLED),
             ("辞書ラベル", PATH_LABEL),
@@ -436,6 +498,94 @@ mod tests {
             assert!(
                 text.contains(key) || !text.contains("settings-migemo-status-"),
                 "{status:?} が '{key}' 以外のキーへ割り当てられている: {text}"
+            );
+        }
+    }
+
+    /// チェックを入れても `forward`/`backward`（起動修飾キー、#1380）は保持する。
+    #[test]
+    fn apply_substring_keeps_other_keys() {
+        let mut config = Config {
+            incremental_search: Some(IncrementalSearchConfig {
+                forward: Some("Alt".to_string()),
+                backward: None,
+                match_mode: None,
+            }),
+            ..Default::default()
+        };
+
+        apply_match_mode(&mut config, true);
+
+        let isearch = config
+            .incremental_search
+            .expect("incremental_search present");
+        assert_eq!(isearch.match_mode.as_deref(), Some("substring"));
+        assert_eq!(isearch.forward.as_deref(), Some("Alt"));
+    }
+
+    /// 既定 config でチェックを外したままなら `[incremental_search]` 節そのものを書かない。
+    #[test]
+    fn unchecked_on_default_config_adds_no_section() {
+        let mut config = Config::default();
+
+        apply_match_mode(&mut config, false);
+
+        assert!(
+            config.incremental_search.is_none(),
+            "既定のまま OK した設定に空の incremental_search 節が生えている"
+        );
+    }
+
+    /// チェックを外したときに消えるのは `match_mode` だけ。他のキーが埋まっていれば節は残す。
+    #[test]
+    fn unchecked_clears_only_match_mode() {
+        let mut config = Config {
+            incremental_search: Some(IncrementalSearchConfig {
+                forward: Some("Alt".to_string()),
+                backward: None,
+                match_mode: Some("substring".to_string()),
+            }),
+            ..Default::default()
+        };
+
+        apply_match_mode(&mut config, false);
+
+        let isearch = config
+            .incremental_search
+            .expect("forward が残っているので節は消えない");
+        assert_eq!(isearch.match_mode, None);
+        assert_eq!(isearch.forward.as_deref(), Some("Alt"));
+    }
+
+    /// `initial_substring` は `IncrementalMatchMode::from_config` の判定をそのまま反映する。
+    #[test]
+    fn initial_substring_follows_from_config() {
+        let with_mode = |mode: Option<&str>| Config {
+            incremental_search: Some(IncrementalSearchConfig {
+                forward: None,
+                backward: None,
+                match_mode: mode.map(str::to_string),
+            }),
+            ..Default::default()
+        };
+
+        assert!(initial_substring(&with_mode(Some("SUBSTRING"))));
+        assert!(!initial_substring(&Config::default()));
+        assert!(!initial_substring(&with_mode(Some("prefix"))));
+        assert!(
+            !initial_substring(&with_mode(Some("substr"))),
+            "綴り誤りは前方一致へ"
+        );
+    }
+
+    /// 一致方式チェックボックスの新設キーが ja / en 両カタログに実在する。
+    #[test]
+    fn match_substring_label_exists_in_both_catalogs() {
+        let key = "settings-isearch-match-substring";
+        for (lang, src) in catalogs() {
+            assert!(
+                ftl_line(src, key).is_some(),
+                "{lang} カタログに '{key}' が無い"
             );
         }
     }
