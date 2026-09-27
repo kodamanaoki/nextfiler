@@ -650,9 +650,7 @@ impl FileOperationController {
             return Ok(());
         }
         let mut config = repo.load();
-        for url in urls {
-            config.apply_view_properties_to(url, snapshot);
-        }
+        config.apply_view_properties_to_many(urls, snapshot);
         // 保存失敗は呼び出し側（完了ハンドラー）へ返し、ユーザーへ明示する。
         repo.save(&config)
             .map_err(|e| AppError::ConfigError(e.to_string()))

@@ -3,7 +3,7 @@ use std::sync::Mutex;
 
 use crate::domain::config::{HistoryConfig, SavedCursorPosition};
 use crate::domain::error::{AppError, ErrorDetail};
-use crate::domain::virtual_path::same_location;
+use crate::domain::virtual_path::location_match_key;
 
 const MAX_HISTORY: usize = 10;
 
@@ -189,7 +189,8 @@ impl HistoryManager {
     /// （`location_match_key`、#2302）が残っていれば、それも取り除いて今回の綴りへ差し替える。
     pub fn record_cursor(&self, key: String, pos: SavedCursorPosition) {
         let _ = self.with_cursor_memory_lock(|memory| {
-            memory.retain(|(existing_key, _)| !same_location(existing_key, &key));
+            let query_key = location_match_key(&key);
+            memory.retain(|(existing_key, _)| location_match_key(existing_key) != query_key);
             memory.push_front((key, pos));
             if memory.len() > MAX_CURSOR_MEMORY {
                 memory.pop_back();
@@ -200,10 +201,11 @@ impl HistoryManager {
     /// フォルダー `key` の最後のカーソル位置（#1405）。参照のみで LRU の順序は動かさない。
     /// 大小違いの綴り（`location_match_key`、#2302）でも同じ場所として引ける。
     pub fn remembered_cursor(&self, key: &str) -> Option<SavedCursorPosition> {
+        let query_key = location_match_key(key);
         self.with_cursor_memory_lock(|memory| {
             memory
                 .iter()
-                .find(|(existing_key, _)| same_location(existing_key, key))
+                .find(|(existing_key, _)| location_match_key(existing_key) == query_key)
                 .map(|(_, pos)| pos.clone())
         })
         .ok()
@@ -218,9 +220,10 @@ impl HistoryManager {
         self.with_cursor_memory_lock(|memory| {
             keys.iter()
                 .filter_map(|key| {
+                    let query_key = location_match_key(key);
                     memory
                         .iter()
-                        .find(|(existing_key, _)| same_location(existing_key, key))
+                        .find(|(existing_key, _)| location_match_key(existing_key) == query_key)
                         .map(|(_, pos)| (key.clone(), pos.clone()))
                 })
                 .collect()

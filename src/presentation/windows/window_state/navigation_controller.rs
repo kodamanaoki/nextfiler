@@ -1408,7 +1408,8 @@ impl NavigationController {
         // **ここでは引かない**（#2265）。Push / Settle の確定パスはワーカー側が列挙の直前に
         // 実表記へ直すまで分からず、`req.path` は入力どおりの表記のまま。`folder_views` の
         // 照合は大小の違いを畳む（#2302）が 8.3 短縮名などの別表記は畳まないので、ここで
-        // 引くとそうした入力でその 1 回の一覧だけフォルダー別の設定が外れる。補正は SMB で止まりうるので UI スレッドでは行えない。
+        // 引くとそうした入力でその 1 回の一覧だけフォルダー別の設定が外れる。補正は SMB で
+        // 止まりうるので UI スレッドでは行えない。
         req.visibility = DirectoryListingController::tab_visibility_source(state, pane_index);
         // 「別の場所へ移る列挙か」。`Replace`（＝手動更新・ファイル操作後の refresh・監視由来）は
         // 同一パスの再列挙なので false。以降の 3 つの分岐がこの区別を共有する。要求は下で move

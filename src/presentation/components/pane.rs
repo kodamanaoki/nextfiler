@@ -872,8 +872,7 @@ mod tests {
     #[test]
     fn apply_decoration_matches_other_case() {
         let mut pane = create_dummy_pane();
-        let target_key = pane.get_current_path().to_canonical_url();
-        let other_case_key = target_key.to_ascii_lowercase();
+        let other_case_key = VirtualPath::from_physical(PathBuf::from("c:\\")).to_canonical_url();
 
         pane.tab_decorations
             .set_color(&other_case_key, Some(TagColor::Red));

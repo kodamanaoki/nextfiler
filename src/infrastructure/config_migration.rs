@@ -62,7 +62,9 @@ pub const MIGRATIONS: &[Migration] = &[
 ///
 /// 対象は次の 3 つ。
 ///
-/// - `folder_views` のキー（`AppConfig::folder_view` が `BTreeMap` の生キーで引く）
+/// - `folder_views` のキー（`AppConfig::folder_view` は完全一致を優先し、無ければ大小を畳んで
+///   照合する。#2302。ここで書き換えるのは、sftp は畳まない対象なので旧表記のままだと
+///   実行時に生成される新表記と一致せず孤立するため）
 /// - `registered_folders[].path`（登録フォルダーのトグル／解除が `path` の等値比較）
 /// - `history.input_history` / `history.history`（いずれも `to_canonical_url()` の文字列を
 ///   そのまま並べたもの）。とくに `input_history` は `HistoryManager::add_history` が
