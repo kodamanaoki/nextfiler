@@ -25,8 +25,10 @@ pub struct ClosedTab {
     pub tab_index: usize,
     /// 閉じたときの場所。
     pub path: VirtualPath,
-    /// 閉じたときのタブ名（[`Tab::get_name`](super::tab::Tab::get_name)）。タブ一覧ポップアップ
-    /// （#1392）が復元前に一覧へ出す表示用で、`Tab` を再構築せずに済ませるためここへ写す。
+    /// 閉じたときのタブ名（[`Tab::get_name`](super::tab::Tab::get_name)＝フォルダー名）。タブ一覧
+    /// ポップアップ（#1392）が復元前に一覧へ出す表示用で、`Tab` を再構築せずに済ませるためここへ写す。
+    /// カスタム名（#1437）はここへ写さない——一覧が表示のたびに `path` から引き、これは
+    /// 未登録のときの代わりにだけ使う（#2301）。
     pub name: String,
     /// 閉じたときのナビゲーション履歴（スタック）。
     pub history: Vec<VirtualPath>,

@@ -393,15 +393,18 @@ impl Pane {
     /// タブの帯へ表示する名前（#1437）。カスタム名（`TabDecorationManager`）があればそれを
     /// （疑わしい制御文字を無害化した上で）、無ければフォルダー名を返す。
     pub fn tab_caption(&self, tab: &Tab) -> String {
-        let key = tab.navigator.get_current_path().to_canonical_url();
-        match self
-            .tab_decorations
-            .get(&key)
+        self.custom_caption(tab.navigator.get_current_path())
+            .unwrap_or_else(|| tab.get_name())
+    }
+
+    /// 場所 `path` に付いているカスタム名（#1437）を、疑わしい制御文字を無害化して返す。
+    /// 未登録なら `None`。開いているタブ（[`tab_caption`](Self::tab_caption)）と、タブ一覧の
+    /// 「閉じたタブ」の行（#2301）が同じ規則で引くための共通部分。
+    pub fn custom_caption(&self, path: &VirtualPath) -> Option<String> {
+        self.tab_decorations
+            .get(&path.to_canonical_url())
             .and_then(|decoration| decoration.label)
-        {
-            Some(label) => crate::domain::suspicious_name::display_safe(&label).into_owned(),
-            None => tab.get_name(),
-        }
+            .map(|label| crate::domain::suspicious_name::display_safe(&label).into_owned())
     }
 
     /// タブの色分け（#1437）。`TabDecorationManager` に登録が無ければ `None`。
