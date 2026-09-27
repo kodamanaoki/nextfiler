@@ -2822,6 +2822,23 @@ pub const COMMANDS: &[Command] = &[
         enabled: always,
         checked: None,
     },
+    // アクティブタブのカスタム名の変更（#1437）。既定キーは持たない——タブ操作の拡充と
+    // 同じ理由でパレットとタブの右クリックメニューへ委ねる。実行はモーダル投函経由
+    // （`ShowModalDialog(ModalDialogKind::TabRename)`、#1940）。
+    Command {
+        id: menu::IDM_TAB_RENAME,
+        name: "tab-rename",
+        name_key: "cmd-tab-rename",
+        menu_key: Some("menu-tab-rename"),
+        glyph: None,
+        accel_key: None,
+        aliases: &[],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::Tab,
+        enabled: always,
+        checked: None,
+    },
     // ツリーフォーカス版（リストの `I` / `A` / `T` とは別コマンド）。
     Command {
         id: menu::IDM_TREE_INFO,
@@ -5660,6 +5677,20 @@ mod tests {
             command.checked.is_none(),
             "メニューバーに載らないので述語は持たない"
         );
+        assert!(command.in_palette, "コマンドパレットに出るはず");
+        assert!(
+            command.menu_key.is_some(),
+            "右クリックメニューのラベルを持つはず"
+        );
+    }
+
+    /// 「タブ名を変更」（`tab-rename`、#1437）は `toggle-tab-lock` と同じ形——既定キーを持たず
+    /// パレットに出て、右クリックメニューのラベルも持つ。
+    #[test]
+    fn tab_rename_command_is_registered() {
+        let command = by_name("tab-rename").expect("'tab-rename' が登録されていない");
+        assert_eq!(command.id, menu::IDM_TAB_RENAME);
+        assert!(command.accel_key.is_none(), "既定キーを持たないはず");
         assert!(command.in_palette, "コマンドパレットに出るはず");
         assert!(
             command.menu_key.is_some(),

@@ -2153,6 +2153,39 @@ const UNDISPATCHED_ON_PURPOSE: &[(usize, &str)] = &[
         "全列オートフィット（#1499）。1 列版と同じ act で処理するため、対を分けずにここへ置く\
          （片方だけ WM_COMMAND 経由にすると同じ操作が 2 経路に割れる）",
     ),
+    (
+        menu::IDM_TAB_COLOR_NONE,
+        "タブの色（#1437）はタブの右クリックメニュー専用。対象は押したタブなのでコマンド id \
+         では運べず（#1440）、TabMenuCommand（TabMenuAction::SetColor）で配送する",
+    ),
+    (
+        menu::IDM_TAB_COLOR_RED,
+        "タブの色（#1437）。IDM_TAB_COLOR_NONE と同じ理由で TabMenuCommand 経由",
+    ),
+    (
+        menu::IDM_TAB_COLOR_ORANGE,
+        "タブの色（#1437）。IDM_TAB_COLOR_NONE と同じ理由で TabMenuCommand 経由",
+    ),
+    (
+        menu::IDM_TAB_COLOR_YELLOW,
+        "タブの色（#1437）。IDM_TAB_COLOR_NONE と同じ理由で TabMenuCommand 経由",
+    ),
+    (
+        menu::IDM_TAB_COLOR_GREEN,
+        "タブの色（#1437）。IDM_TAB_COLOR_NONE と同じ理由で TabMenuCommand 経由",
+    ),
+    (
+        menu::IDM_TAB_COLOR_BLUE,
+        "タブの色（#1437）。IDM_TAB_COLOR_NONE と同じ理由で TabMenuCommand 経由",
+    ),
+    (
+        menu::IDM_TAB_COLOR_PURPLE,
+        "タブの色（#1437）。IDM_TAB_COLOR_NONE と同じ理由で TabMenuCommand 経由",
+    ),
+    (
+        menu::IDM_TAB_COLOR_GRAY,
+        "タブの色（#1437）。IDM_TAB_COLOR_NONE と同じ理由で TabMenuCommand 経由",
+    ),
 ];
 
 /// 定義済みのコマンド id がすべてどれかのハンドラーへ到達すること（#1197）。

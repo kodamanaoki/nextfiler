@@ -511,6 +511,13 @@ pub enum TabMenuAction {
     ///
     /// [`tab_ops::transfer_tab`]: crate::presentation::keyboard::tab_ops::transfer_tab
     Transfer(crate::presentation::keyboard::tab_ops::TransferMode),
+    /// そのタブのカスタム名を変更する（#1437）。ダイアログはここで直接開かず、押した時点の
+    /// パスを [`ModalDialogKind::TabRename`] へ積んで投函する（#1940）。
+    Rename,
+    /// そのタブの色帯を変更する（[`tab_ops::set_tab_color`]、#1437）。`None` は解除。
+    ///
+    /// [`tab_ops::set_tab_color`]: crate::presentation::keyboard::tab_ops::set_tab_color
+    SetColor(Option<crate::domain::tag::TagColor>),
 }
 
 /// [`AppMessage::ShowPopupMenu`] で開けるポップアップ（#1725）。
@@ -943,6 +950,13 @@ pub enum ModalDialogKind {
     /// もの——確認を投函してから閉じた後に読み直すファイルの中身が変わっていても、削除するのは
     /// 選んだ名前で一貫させる。
     TabSetDelete(String),
+    /// タブのカスタム名の変更（#1437）。`path` は押した／アクティブだったタブのパス——
+    /// タブの位置（pane_index/tab_index）ではなくパスで運ぶのは、`TabDecorationManager` の
+    /// キーがパス単位（同じ場所を開く全タブへ同じ名前が効く）で、配送先の [`tab_ops::rename_tab`]
+    /// もパスから引き直すため。
+    ///
+    /// [`tab_ops::rename_tab`]: crate::presentation::keyboard::tab_ops::rename_tab
+    TabRename { path: crate::domain::virtual_path::VirtualPath },
 }
 
 /// `AppMessage` を `Box` 化して `PostMessageW`（非同期）で UI スレッドへ送る。

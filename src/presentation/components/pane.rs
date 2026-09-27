@@ -576,9 +576,10 @@ impl Pane {
             let icon = icon_helper::get_tab_icon(self.tabs[new_index].navigator.get_current_path());
             let caption = self.tab_caption(&self.tabs[new_index]);
             let color = self.tab_color(&self.tabs[new_index]);
-            let tc = self.tab_control.as_mut().unwrap();
-            tc.insert_tab(new_index, &caption, Some(icon));
-            tc.set_tab_color(new_index, color);
+            if let Some(tc) = self.tab_control.as_mut() {
+                tc.insert_tab(new_index, &caption, Some(icon));
+                tc.set_tab_color(new_index, color);
+            }
         }
         new_index
     }

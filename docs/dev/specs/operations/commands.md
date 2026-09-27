@@ -171,6 +171,7 @@ args = "$D $O"
 | `move-tab-to-other-pane` | — | タブを反対のペインへ移動 | ○ |
 | `copy-tab-to-other-pane` | — | タブを反対のペインへ複製 | ○ |
 | `toggle-tab-lock` | — | タブのロックを切り替え | ○ |
+| `tab-rename` | — | タブ名を変更 | ○ |
 | `close-other-tabs` | — | 他のタブを閉じる | ○ |
 | `close-left-tabs` | — | 左のタブをすべて閉じる | ○ |
 | `close-right-tabs` | — | 右のタブをすべて閉じる | ○ |

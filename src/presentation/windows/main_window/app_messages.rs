@@ -502,7 +502,9 @@ pub unsafe fn handle(
             } => {
                 if !state_ptr.is_null() {
                     use crate::presentation::keyboard::tab_ops;
-                    use crate::presentation::windows::main_window::app_message::TabMenuAction;
+                    use crate::presentation::windows::main_window::app_message::{
+                        ModalDialogKind, TabMenuAction, post_app_message,
+                    };
                     let state = unsafe { &mut *state_ptr };
                     match action {
                         TabMenuAction::Duplicate => unsafe {
@@ -517,6 +519,35 @@ pub unsafe fn handle(
                         TabMenuAction::Transfer(mode) => unsafe {
                             tab_ops::transfer_tab(state, hwnd, pane_index, tab_index, mode, None);
                         },
+                        TabMenuAction::Rename => {
+                            if let Some(path) = state
+                                .ui
+                                .pane_manager
+                                .panes
+                                .get(pane_index)
+                                .and_then(|pane| pane.tabs.get(tab_index))
+                                .map(|tab| tab.navigator.get_current_path().clone())
+                            {
+                                post_app_message(
+                                    hwnd,
+                                    AppMessage::ShowModalDialog(ModalDialogKind::TabRename {
+                                        path,
+                                    }),
+                                );
+                            }
+                        }
+                        TabMenuAction::SetColor(color) => {
+                            if let Some(path) = state
+                                .ui
+                                .pane_manager
+                                .panes
+                                .get(pane_index)
+                                .and_then(|pane| pane.tabs.get(tab_index))
+                                .map(|tab| tab.navigator.get_current_path().clone())
+                            {
+                                tab_ops::set_tab_color(state, &path, color);
+                            }
+                        }
                     }
                 }
             }
@@ -1985,6 +2016,9 @@ pub(crate) unsafe fn open_modal_dialog(
             }
             Kind::TabSetDelete(name) => {
                 crate::presentation::windows::window_state::tab_set_controller::TabSetController::handle_delete(hwnd, name)
+            }
+            Kind::TabRename { path } => {
+                crate::presentation::keyboard::tab_ops::rename_tab(hwnd, path)
             }
         }
     }

@@ -304,6 +304,12 @@ enum TabMenuEffect {
     ///
     /// [`tab_ops::transfer_tab`]: crate::presentation::keyboard::tab_ops::transfer_tab
     Transfer(crate::presentation::keyboard::tab_ops::TransferMode),
+    /// 押したタブのカスタム名を変更する（#1437）。ダイアログはここで直接開かず、
+    /// [`ModalDialogKind::TabRename`] へ投函する（#1940）。
+    ///
+    /// [`ModalDialogKind::TabRename`]:
+    ///     crate::presentation::windows::main_window::app_message::ModalDialogKind::TabRename
+    Rename,
 }
 
 impl TabMenuEffect {
@@ -429,6 +435,11 @@ impl TabMenuEffect {
                 tab_index: tab_index?,
                 action: TabMenuAction::Transfer(mode),
             }),
+            TabMenuEffect::Rename => Some(AppMessage::TabMenuCommand {
+                pane_index,
+                tab_index: tab_index?,
+                action: TabMenuAction::Rename,
+            }),
         }
     }
 }
@@ -476,6 +487,13 @@ pub(crate) const TAB_MENU_ITEMS: &[TabMenuItem] = &[
     TabMenuItem {
         command: menu::IDM_TAB_TOGGLE_LOCK,
         effect: TabMenuEffect::ToggleLock,
+        separator_before: false,
+    },
+    // タブ名の変更（#1437）。「タブの色」サブメニューはこの直後に組む（`TAB_MENU_ITEMS` には
+    // 乗せず、`show_tab_context_menu` が押したタブがあるときだけ手で足す）。
+    TabMenuItem {
+        command: menu::IDM_TAB_RENAME,
+        effect: TabMenuEffect::Rename,
         separator_before: false,
     },
     TabMenuItem {
@@ -564,6 +582,54 @@ fn tab_menu_layout(
         .collect()
 }
 
+/// タブの色帯サブメニュー（#1437）に並ぶ項目——id と、それが表す色（`None` は「なし」）。
+/// **掲載（[`show_tab_context_menu`]）と選択の引き当て（[`tab_menu_message`]）の両方がここを
+/// 引く。** 表を分けると、色を足したのに片方だけ更新して選んでも実行されない項目ができる
+/// （[`TAB_MENU_ITEMS`] と同じ理由）。
+pub(crate) const TAB_COLOR_ITEMS: &[(usize, Option<crate::domain::tag::TagColor>)] = &[
+    (menu::IDM_TAB_COLOR_NONE, None),
+    (
+        menu::IDM_TAB_COLOR_RED,
+        Some(crate::domain::tag::TagColor::Red),
+    ),
+    (
+        menu::IDM_TAB_COLOR_ORANGE,
+        Some(crate::domain::tag::TagColor::Orange),
+    ),
+    (
+        menu::IDM_TAB_COLOR_YELLOW,
+        Some(crate::domain::tag::TagColor::Yellow),
+    ),
+    (
+        menu::IDM_TAB_COLOR_GREEN,
+        Some(crate::domain::tag::TagColor::Green),
+    ),
+    (
+        menu::IDM_TAB_COLOR_BLUE,
+        Some(crate::domain::tag::TagColor::Blue),
+    ),
+    (
+        menu::IDM_TAB_COLOR_PURPLE,
+        Some(crate::domain::tag::TagColor::Purple),
+    ),
+    (
+        menu::IDM_TAB_COLOR_GRAY,
+        Some(crate::domain::tag::TagColor::Gray),
+    ),
+];
+
+/// タブの色帯サブメニューに並ぶ項目を決める（#1437）。返すのは「id・色・チェックするか」の
+/// 3 つ組。チェックは `current`（押したタブの現在色）と一致する 1 項目だけに立つ——`None` なら
+/// 「なし」にチェックが立つ。
+fn tab_color_menu_layout(
+    current: Option<crate::domain::tag::TagColor>,
+) -> Vec<(usize, Option<crate::domain::tag::TagColor>, bool)> {
+    TAB_COLOR_ITEMS
+        .iter()
+        .map(|&(id, color)| (id, color, color == current))
+        .collect()
+}
+
 /// 押したタブの同一性（`Tab::view_id`）から、**今の**表示 index を引き直す（#1734）。
 ///
 /// メニューを開いている間にそのタブが閉じていれば `None`。#1991 の自動クローズ
@@ -596,11 +662,17 @@ fn tab_menu_message(
     pane_index: usize,
     tab_index: Option<usize>,
 ) -> Option<crate::presentation::windows::main_window::app_message::AppMessage> {
-    TAB_MENU_ITEMS
-        .iter()
-        .find(|item| item.command == cmd)?
-        .effect
-        .message(pane_index, tab_index)
+    use crate::presentation::windows::main_window::app_message::{AppMessage, TabMenuAction};
+
+    if let Some(item) = TAB_MENU_ITEMS.iter().find(|item| item.command == cmd) {
+        return item.effect.message(pane_index, tab_index);
+    }
+    let &(_, color) = TAB_COLOR_ITEMS.iter().find(|&&(id, _)| id == cmd)?;
+    Some(AppMessage::TabMenuCommand {
+        pane_index,
+        tab_index: tab_index?,
+        action: TabMenuAction::SetColor(color),
+    })
 }
 
 /// ツリーの**余白**（ノードの無い場所）を右クリックしたときに並べる項目（#1752）。
@@ -1661,6 +1733,35 @@ impl MainWindowActions {
                             None if enabled => builder.add_item(item.command, &label),
                             None => builder.add_disabled_item(item.command, &label),
                         };
+
+                        // タブの色（#1437）。「タブ名を変更」の直後、押したタブがあるときだけ
+                        // 組む——余白のメニューには対象の色が無い。掲載は `TAB_COLOR_ITEMS` を
+                        // 1 つの表として引き、選択の引き当て（`tab_menu_message`）も同じ表を
+                        // 引くので、色を足し忘れて片方だけ更新することが構造的に起きない。
+                        if item.command == menu::IDM_TAB_RENAME
+                            && let Some(index) = tab_index
+                        {
+                            let current_color = pane.tabs.get(index).and_then(|tab| {
+                                let key = tab.navigator.get_current_path().to_canonical_url();
+                                pane.tab_decorations
+                                    .get(&key)
+                                    .and_then(|decoration| decoration.color)
+                            });
+                            if let Ok(mut submenu) = MenuBuilder::new_popup() {
+                                for (id, color, checked) in tab_color_menu_layout(current_color) {
+                                    let label = match color {
+                                        None => crate::fl!("menu-tab-color-none"),
+                                        Some(c) => tr(c.label_key()),
+                                    };
+                                    submenu = submenu.add_check_item(id, &label, checked, true);
+                                    if color.is_none() {
+                                        submenu = submenu.add_separator();
+                                    }
+                                }
+                                builder =
+                                    builder.add_submenu(submenu, &crate::fl!("menu-tab-color"));
+                            }
+                        }
                     }
 
                     // ユーザー定義外部コマンドの掲載（#1734）。一覧（#1440）・ツリー（#1735）と
@@ -2611,6 +2712,97 @@ mod tests {
                 .any(|(item, _, _, _)| item.effect == TabMenuEffect::ToggleLock),
             "余白のメニューには「タブをロック」を出さない"
         );
+    }
+
+    /// 「タブ名を変更」は「タブをロック」の直後に並び、余白のメニューには出ない（#1437）。
+    #[test]
+    fn tab_menu_lists_rename_after_lock() {
+        let layout = tab_menu_layout(3, Some(0), 0, &[false; 3], 1);
+        let lock_pos = layout
+            .iter()
+            .position(|(item, ..)| item.command == menu::IDM_TAB_TOGGLE_LOCK)
+            .expect("「タブをロック」が並んでいない");
+        let rename_pos = layout
+            .iter()
+            .position(|(item, ..)| item.command == menu::IDM_TAB_RENAME)
+            .expect("「タブ名を変更」が並んでいない");
+        assert_eq!(
+            rename_pos,
+            lock_pos + 1,
+            "「タブ名を変更」は「タブをロック」の直後に並ぶべき"
+        );
+
+        let blank = tab_menu_layout(3, None, 0, &[false; 3], 1);
+        assert!(
+            !blank
+                .iter()
+                .any(|(item, ..)| item.command == menu::IDM_TAB_RENAME),
+            "余白のメニューに「タブ名を変更」を出してはいけない"
+        );
+    }
+
+    /// タブの色帯サブメニュー（#1437）は、押したタブの現在色にだけチェックを立てる。
+    /// `None` なら「なし」にチェックが立つ。
+    #[test]
+    fn tab_color_menu_checks_current_color() {
+        use crate::domain::tag::TagColor;
+
+        let layout = tab_color_menu_layout(Some(TagColor::Blue));
+        let checked: Vec<usize> = layout
+            .iter()
+            .filter(|&&(_, _, checked)| checked)
+            .map(|&(id, _, _)| id)
+            .collect();
+        assert_eq!(
+            checked,
+            vec![menu::IDM_TAB_COLOR_BLUE],
+            "現在色（青）だけにチェックが立つべき"
+        );
+
+        let none_layout = tab_color_menu_layout(None);
+        let checked_none: Vec<usize> = none_layout
+            .iter()
+            .filter(|&&(_, _, checked)| checked)
+            .map(|&(id, _, _)| id)
+            .collect();
+        assert_eq!(
+            checked_none,
+            vec![menu::IDM_TAB_COLOR_NONE],
+            "色が無ければ「なし」にチェックが立つべき"
+        );
+    }
+
+    /// `TAB_COLOR_ITEMS` の全 id は `tab_menu_message` で `TabMenuAction::SetColor`（期待した
+    /// 色）になる（#1437）。`tab_index` が無ければ `None`（余白のメニューには出ない）。
+    #[test]
+    fn color_ids_map_to_set_color() {
+        use crate::presentation::windows::main_window::app_message::{AppMessage, TabMenuAction};
+
+        for &(id, color) in TAB_COLOR_ITEMS {
+            let message = tab_menu_message(id, 0, Some(2))
+                .unwrap_or_else(|| panic!("id={id} に落とし先が無い"));
+            match message {
+                AppMessage::TabMenuCommand {
+                    pane_index,
+                    tab_index,
+                    action,
+                } => {
+                    assert_eq!(pane_index, 0);
+                    assert_eq!(tab_index, 2);
+                    assert_eq!(
+                        action,
+                        TabMenuAction::SetColor(color),
+                        "id={id} は色 {color:?} への SetColor になるべき"
+                    );
+                }
+                _ => panic!("id={id} は TabMenuCommand::SetColor になるべき"),
+            }
+
+            assert!(
+                tab_menu_message(id, 0, None).is_none(),
+                "id={id} は tab_index が無ければ None になるべき"
+            );
+        }
     }
 
     /// 列ヘッダー帯の判定は**マウス由来だけ**（#1753）。
