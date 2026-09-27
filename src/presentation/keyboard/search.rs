@@ -966,6 +966,26 @@ mod search_highlight_wiring_tests {
         );
     }
 
+    /// 検索元が分からない（`start_search` を通らずに検索中になった）ときは、ビューが
+    /// 変わっても判定を見送る（#2296）。見送りを外すと `None` との比較で終わってしまい落ちる。
+    #[test]
+    fn search_without_origin_is_left_alone_on_url_changed() {
+        let (mut state, _handle) = state_with_names();
+        crate::presentation::windows::window_state::pane_test_support::push_second_pane(&mut state);
+        state.ui.search_state.is_searching = true;
+        assert!(
+            state.ui.search_state.origin_view.is_none(),
+            "前提: 検索元が不明"
+        );
+
+        state.ui.pane_manager.set_active_pane_index(1);
+        crate::presentation::panels::PanelHost::url_changed(&mut state, HWND::default());
+        assert!(
+            state.ui.search_state.is_searching,
+            "検索元が不明なら切り替えでも検索を続ける"
+        );
+    }
+
     /// 別ペインのホームビューがフォーカスを得た（`HVN_GOT_FOCUS`・`url_changed` を通らない）
     /// ときも検索が終わる（#2296）。
     #[test]
