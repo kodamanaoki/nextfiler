@@ -131,10 +131,9 @@ impl KeyboardHandler {
                 if hits == 0 {
                     Self::show_isearch_toast(state, crate::fl!("toast-isearch-mark-none"));
                 } else {
+                    // マークの変化へコマンド可否（`update_command_states`）を追随させる。Part 0 は
+                    // 検索中なら合成が検索表示を返すので、ここで書き戻す必要は無い（#2315）。
                     StatusUiController::update_status_bar(state);
-                    // Part 0 は検索中かどうかを見ずに件数/選択を書くので、検索表示が消える。
-                    // ここで検索側の表示へ書き戻す。
-                    SearchController::show_search_status(state);
                 }
                 SearchController::restart_timer(window);
                 Some(LRESULT(0))
@@ -312,7 +311,7 @@ impl KeyboardHandler {
             Self::apply_jump(state, index);
         }
 
-        SearchController::show_search_status(state);
+        StatusUiController::update_status_info(state);
         SearchController::sync_highlight(state);
     }
 
@@ -331,7 +330,7 @@ impl KeyboardHandler {
             Self::apply_jump(state, index);
         }
 
-        SearchController::show_search_status(state);
+        StatusUiController::update_status_info(state);
         SearchController::sync_highlight(state);
     }
 
@@ -433,7 +432,7 @@ impl KeyboardHandler {
         }
         // どれも該当しなければ動かさない（クエリは保つ）。
 
-        SearchController::show_search_status(state);
+        StatusUiController::update_status_info(state);
         SearchController::sync_highlight(state);
     }
 

@@ -56,6 +56,9 @@ impl SearchController {
             let _ = KillTimer(Some(window), timer::SEARCH_TIMER_ID);
         }
         Self::sync_highlight(state);
+        // Part 0 は検索中かどうかから合成される（#2315）。検索表示を消すのは終了そのものの
+        // 仕事で、呼び出し元それぞれの後始末に任せない。
+        super::StatusUiController::update_status_info(state);
     }
 
     /// アクティブビューが検索を始めたビューから変わっていたら検索を終える（#2296）。
@@ -76,8 +79,7 @@ impl SearchController {
         if !state.ui.search_state.is_searching || Self::active_view_id(state) == Some(origin) {
             return;
         }
-        // 状態バー（検索中はクエリを表示している）はここで戻さない。呼び出し元の 2 か所とも
-        // 直後に更新する（`url_changed` は `update_status_bar`、`HVN_GOT_FOCUS` は `update_ui_state`）。
+        // 状態バー（検索中はクエリを表示している）は `end_search` が件数表示へ戻す（#2315）。
         Self::end_search(state, window);
     }
 
@@ -136,22 +138,23 @@ impl SearchController {
         }
     }
 
-    /// ステータスバーへ検索中の表示を出す（#2293）。
+    /// 検索中の状態バー Part 0 の文字列（#2293 / #2315）。
     ///
     /// 既定（Prefix・全項目）は従来どおり `status-search`。一致方式が Substring、または
     /// マークサーチ中は、その旨のタグを `status-search-tagged` へ差し込む。
-    pub fn show_search_status(state: &WindowState) {
-        let Some(sb) = &state.ui.ui_components.status_bar else {
-            return;
-        };
+    ///
+    /// **ここは組み立てるだけで書かない。** 書き込みは Part 0 の合成
+    /// （`StatusUiController::status_part0_text`）が検索中にこれを返す形の 1 か所だけ。
+    /// サーチ側が直接書くと、一覧の選択変更通知（次の `WM_PAINT` 出口で遅れて届く）や非同期の
+    /// 完了通知が件数表示で上書きし、検索中なのにクエリが消える（#2315）。
+    pub fn search_status_text(state: &WindowState) -> String {
         let query = state.ui.search_state.query().to_string();
         let substring = state.ui.search_state.match_mode()
             == crate::application::incremental_matcher::IncrementalMatchMode::Substring;
         let marked_only = state.ui.search_state.marked_only();
 
         if !substring && !marked_only {
-            sb.set_text(&crate::fl!("status-search", query = query));
-            return;
+            return crate::fl!("status-search", query = query);
         }
 
         let mut tags = Vec::new();
@@ -161,11 +164,11 @@ impl SearchController {
         if marked_only {
             tags.push(crate::fl!("status-search-tag-marked"));
         }
-        sb.set_text(&crate::fl!(
+        crate::fl!(
             "status-search-tagged",
             tags = tags.join(&crate::fl!("status-search-tag-separator")),
             query = query
-        ));
+        )
     }
 
     /// 表示名が現在の該当条件に一致するか（`Ctrl+Space` の全マーク・走査・現在項目チェックの

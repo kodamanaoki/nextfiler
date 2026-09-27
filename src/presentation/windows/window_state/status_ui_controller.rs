@@ -226,6 +226,21 @@ fn compose_status_text(segments: &[StatusSegment]) -> String {
 
 pub struct StatusUiController;
 
+// テストから Part 0 への書き込みを観測する口（#2315）。状態バーは具象型 `StatusBar` で差し替え
+// られないため、`update_status_info` が組み立てて書こうとした最後の文字列をここへ残す。合成
+// （`status_part0_text`）だけを見るテストでは「書き直しを呼んだか」が検出できない。
+#[cfg(test)]
+thread_local! {
+    static LAST_PART0_WRITE: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// [`LAST_PART0_WRITE`] を取り出して空にする。
+#[cfg(test)]
+pub(crate) fn take_last_part0_write() -> Option<String> {
+    LAST_PART0_WRITE.with(|w| w.borrow_mut().take())
+}
+
 impl StatusUiController {
     pub fn update_ui_state(state: &mut WindowState) {
         // 汎用 UI 更新経路。バックグラウンドのファイル操作完了等で走る自動 refresh も
@@ -420,32 +435,17 @@ impl StatusUiController {
     /// **ここから [`Self::refresh_disk_space`] を呼んではならない。** 呼ぶと新しい問い合わせが
     /// 起きて再びここへ戻り、問い合わせが止まらなくなる。表示の更新は Part 0 の再合成だけで足りる。
     ///
-    /// 値は一致すれば必ず取り込むが、**描き直すかは別判断**（[`Self::may_repaint_status_part0`]）。
+    /// インクリメンタルサーチ中に届いても描き直してよい。Part 0 は検索中なら検索表示を合成する
+    /// ので（[`Self::status_part0_text`]、#2315）、入力中のクエリ表示は消えない。
     pub fn handle_disk_space_probed(
         state: &mut WindowState,
         query: std::path::PathBuf,
         value: Option<(u64, u64)>,
     ) {
         let current = StatusUiController::disk_query_path(state);
-        if disk_space::apply(&mut state.ui.disk_space, &query, value, current.as_deref())
-            && StatusUiController::may_repaint_status_part0(state)
-        {
+        if disk_space::apply(&mut state.ui.disk_space, &query, value, current.as_deref()) {
             StatusUiController::update_status_info(state);
         }
-    }
-
-    /// **ユーザー操作起点でない**通知（#1192 の背景問い合わせ完了など）で Part 0 を描き直して
-    /// よいか。
-    ///
-    /// インクリメンタルサーチ中は Part 0 をサーチ側（`keyboard/search.rs`）が `status-search` で
-    /// 直接書いている。サーチ自身が起こす選択変更通知より**後**に書くので通常は勝つが、数秒
-    /// 遅れて届く非同期の完了通知はその外から割り込む。ここで描き直すと入力中のクエリ表示だけが
-    /// 消え、`search_state.is_searching` は真のままなので**次のキー入力かサーチ終了まで戻らない**。
-    ///
-    /// 値の取り込み自体は止めない。表示は次の通常更新（[`Self::update_status_bar`] 経路）に
-    /// 任せればよく、容量は秒単位で変わる値ではない。
-    pub(crate) fn may_repaint_status_part0(state: &WindowState) -> bool {
-        !state.ui.search_state.is_searching
     }
 
     /// ステータスバー Part 0（件数 / 選択 / ディスク空き容量）だけを更新する（#680）。
@@ -461,14 +461,17 @@ impl StatusUiController {
     /// クラウドアイコン（Part 1）の更新も認証状態の問い合わせ（I/O を伴い得る）を含むため
     /// ここには置かず、フル更新 [`Self::update_status_bar`] 側に残す。
     ///
-    /// 処理中（バックグラウンドジョブ）は件数より優先して表示する（従来挙動）。インクリメンタル
-    /// サーチ（`keyboard/search.rs`）も Part 0 を直接書くため、それは次にここが走るまで残る。
+    /// インクリメンタルサーチ中は検索表示を、処理中（バックグラウンドジョブ）は処理件数を、
+    /// 件数より優先して出す（[`Self::status_part0_text`]）。**Part 0 を書くのはここだけ**
+    /// （#2315）——サーチ側も直接は書かず、ここを呼ぶ。
     ///
     /// [`selection_summary`]: crate::presentation::components::specs::ItemListViewOperation::selection_summary
     pub fn update_status_info(state: &WindowState) {
         let Some(text) = StatusUiController::status_part0_text(state) else {
             return;
         };
+        #[cfg(test)]
+        LAST_PART0_WRITE.with(|w| *w.borrow_mut() = Some(text.clone()));
         if let Some(sb) = &state.ui.ui_components.status_bar {
             sb.set_text(&text);
         }
@@ -489,6 +492,14 @@ impl StatusUiController {
             .pane_manager
             .panes
             .get(state.ui.pane_manager.active_pane_index())?;
+
+        // インクリメンタルサーチ中は検索表示が最優先（#2315）。Part 0 は選択変更通知・非同期の
+        // 完了・言語変更など打鍵と無関係な経路からも書き直されるので、検索中かどうかは書き手
+        // ごとに遠慮させず、ここで一度だけ見る。打鍵中の利用者が見たいのはクエリで、処理件数は
+        // 検索の終了（最後の検索操作からリセットタイマーの 3 秒）で戻る。
+        if state.ui.search_state.is_searching {
+            return Some(super::SearchController::search_status_text(state));
+        }
 
         if state.ui.processing_tasks_count > 0 {
             return Some(crate::fl!(
@@ -1954,10 +1965,10 @@ mod tests {
 
     /// インクリメンタルサーチ中に遅れて届いた結果が、Part 0 のクエリ表示を消さないこと。
     ///
-    /// サーチ中の Part 0 は `keyboard/search.rs` が `status-search` で直接書いており、
     /// `is_searching` はリセットタイマーか終了キーまで真のまま。5.8 秒級のドライブでは
     /// 「ナビゲーションの数秒後に結果が届く」＝ちょうどユーザーが打鍵している最中に割り込む。
-    /// 値は取り込むが描き直さない、が正しい振る舞い（表示は次の通常更新で出る）。
+    /// 値は取り込み、描き直しても Part 0 の合成が検索表示を返す（#2315 で「描き直さない」遠慮を
+    /// 合成側の優先順位へ置き換えた）。
     #[test]
     fn a_late_probe_does_not_overwrite_the_incremental_search_query() {
         let mut state = create_test_state();
@@ -1966,16 +1977,7 @@ mod tests {
             VirtualPath::from_physical(PathBuf::from("C:\\")),
         );
         StatusUiController::refresh_disk_space(&mut state);
-        assert!(
-            StatusUiController::may_repaint_status_part0(&state),
-            "非サーチ時は描き直してよい"
-        );
-
-        state.ui.search_state.is_searching = true;
-        assert!(
-            !StatusUiController::may_repaint_status_part0(&state),
-            "サーチ中に Part 0 を描き直すとクエリ表示が消える"
-        );
+        start_searching(&mut state, "a");
 
         StatusUiController::handle_disk_space_probed(
             &mut state,
@@ -1985,7 +1987,94 @@ mod tests {
         assert_eq!(
             state.ui.disk_space.value,
             Some((100, 200)),
-            "描き直さないだけで、値は取り込む（次の通常更新で出る）"
+            "サーチ中でも値は取り込む"
+        );
+        assert_eq!(
+            StatusUiController::status_part0_text(&state),
+            Some(crate::fl!("status-search", query = "a".to_string())),
+            "遅れて届いた結果の再合成でクエリ表示が消えている"
+        );
+    }
+
+    /// 検索中の状態にする（`start_search` と同じ状態の置き方。タイマーは張らない）。
+    fn start_searching(state: &mut WindowState, query: &str) {
+        state.ui.search_state.is_searching = true;
+        state.ui.search_state.set_query(query, None);
+    }
+
+    /// 検索中の Part 0 は検索表示になること（#2315）。
+    ///
+    /// Part 0 は選択変更通知（`ILVN_COMMAND_TARGET_CHANGED`。一覧ビューは選択の変化を次の
+    /// `WM_PAINT` の出口でまとめて送るので、サーチが `検索: a` を書いた**後**に届く）・非同期の
+    /// 完了・言語変更からも `update_status_info` で書き直される。合成が検索中かどうかを見て
+    /// いなければ、一致項目へカーソルが動いた検索だけクエリ表示が件数表示に消える。
+    #[test]
+    fn part0_shows_the_search_query_while_searching() {
+        let mut state = create_test_state();
+        start_searching(&mut state, "a");
+        assert_eq!(
+            StatusUiController::status_part0_text(&state),
+            Some(crate::fl!("status-search", query = "a".to_string())),
+            "検索中なのに Part 0 の合成が件数表示を返す"
+        );
+    }
+
+    /// 一致方式・マークサーチの一時切り替え中は、その旨のタグを添えること（#2293 の表示を
+    /// 合成へ移した後も保つ）。
+    #[test]
+    fn part0_search_display_carries_mode_tags() {
+        let mut state = create_test_state();
+        start_searching(&mut state, "kes");
+        state.ui.search_state.toggle_match_mode();
+        state.ui.search_state.set_marked_only(true);
+
+        let tags = [
+            crate::fl!("status-search-tag-substring"),
+            crate::fl!("status-search-tag-marked"),
+        ]
+        .join(&crate::fl!("status-search-tag-separator"));
+        assert_eq!(
+            StatusUiController::status_part0_text(&state),
+            Some(crate::fl!(
+                "status-search-tagged",
+                tags = tags,
+                query = "kes".to_string()
+            )),
+        );
+    }
+
+    /// 検索中は処理中の件数より検索表示を優先すること。バックグラウンドジョブの完了も
+    /// `update_status_bar` で Part 0 を書き直すので、ここで処理件数が勝つと打鍵中のクエリが消える。
+    #[test]
+    fn part0_search_display_wins_over_processing() {
+        let mut state = create_test_state();
+        state.ui.processing_tasks_count = 2;
+        start_searching(&mut state, "a");
+        assert_eq!(
+            StatusUiController::status_part0_text(&state),
+            Some(crate::fl!("status-search", query = "a".to_string())),
+        );
+    }
+
+    /// `end_search` が自分で Part 0 を件数表示へ書き直すこと（#2315）。
+    ///
+    /// 見るのは合成結果ではなく**書き込み**（`take_last_part0_write`）。合成は `is_searching`
+    /// しか見ないので、`end_search` から `update_status_info` を外しても合成だけのテストは緑の
+    /// まま、Omnibar の起動（`/`・`:`）など自分で書き直さない終了経路でクエリ表示が残る。
+    #[test]
+    fn end_search_rewrites_part0_back_to_counts() {
+        let mut state = create_test_state();
+        start_searching(&mut state, "a");
+        let _ = super::take_last_part0_write();
+        super::super::SearchController::end_search(
+            &mut state,
+            windows::Win32::Foundation::HWND::default(),
+        );
+        let written = super::take_last_part0_write()
+            .expect("end_search が Part 0 を書き直していない（検索表示が残る）");
+        assert!(
+            !written.is_empty() && written != crate::fl!("status-search", query = "a".to_string()),
+            "検索を終えたのに検索表示を書いている: {written:?}"
         );
     }
 }
