@@ -33,6 +33,7 @@ TOML へ直接シリアライズ／デシリアライズされる。
 | `dropbox` | `Option<DropboxConfig>` | Dropbox の OAuth クライアント情報 |
 | `box` | `Option<BoxConfig>` | Box の OAuth クライアント情報。`box` は Rust の予約語のためフィールド名は `box_storage` とし、`#[serde(rename = "box")]` で TOML セクション名を `[box]` にしている |
 | `registered_folders` | `Option<Vec<RegisteredFolder>>` | 登録フォルダー（ブックマーク）。詳細は [登録フォルダー仕様](registered_folders.md) |
+| `tab_decorations` | `Option<Vec<TabDecorationEntry>>` | タブの色分け・カスタム名（#1437）。`{path, color, label}` の配列で、`path` は `VirtualPath::to_canonical_url()`。詳細は [1.2](#12-サブ構造体) |
 | `pinned_folders` | `Option<Vec<String>>` | 左ペイン「ピン留め」セクションのピン一覧（`VirtualPath` の正規 URL 文字列）。登録フォルダーとは独立した別管理。詳細は [1.2](#12-サブ構造体) |
 | `folder_views` | `Option<BTreeMap<String, ViewProperties>>` | フォルダー単位のビュー設定。キーは `VirtualPath::to_canonical_url()`。詳細は [1.2](#12-サブ構造体) |
 | `view_defaults` | `Option<ViewProperties>` | ビュー設定のグローバル既定（`folder_views` の一段上のフォールバック）。詳細は [1.2](#12-サブ構造体) |
@@ -209,6 +210,29 @@ Apps Script（`json`）と Vids（`mp4`）は Drive が 1 形式しか返さな�
 
 登録フォルダー（ブックマーク）の 1 件分。`path` と任意の `label` を持つ。
 データモデルと UI の詳細は [登録フォルダー仕様](registered_folders.md) を参照。
+
+#### TabDecorationEntry
+
+タブの色分け・カスタム名（#1437）の 1 件分。同じ `path` を開いているタブすべてに適用される
+（[コマンド仕様](commands.md#タブ名を変更--タブの色)）。
+
+| フィールド | 型 | 説明 |
+| --- | --- | --- |
+| `path` | `String` | 場所の正規 URL（`folder_views` のキーと同じ。照合は完全一致） |
+| `color` | `Option<String>` | 色。`red` / `orange` / `yellow` / `green` / `blue` / `purple` / `gray`（タグと同じパレット）。未知の値は無色として読む |
+| `label` | `Option<String>` | タブに出す名前。前後の空白は落とし、空なら無し |
+
+`path` を欠く（または空白だけの）エントリと、`color` も `label` も無いエントリは
+**そのエントリだけ**を読み飛ばす（`deserialize_tab_decorations`、`registered_folders` と同じ方針）。
+変更は即時保存し（`LayoutController::persist_tab_decorations`）、終了時の `save_config` も
+メモリの値を書き戻す。設定の読み込み（インポート）は `reload_from_config` が読み直す。
+
+```toml
+[[tab_decorations]]
+path = "file:///C:/work"
+color = "blue"
+label = "作業"
+```
 
 #### ViewProperties
 

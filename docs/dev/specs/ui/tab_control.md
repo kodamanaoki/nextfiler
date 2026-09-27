@@ -67,10 +67,13 @@ OS 標準の `SysTabControl32` は使用せず、GDI で全描画します。
 | `icon` | `Option<HICON>` | タブアイコン（省略可） |
 | `loading` | `bool` | ディレクトリ列挙中か（#679）。立っている間はアイコンの代わりにスピナーを描く |
 | `locked` | `bool` | タブがロック中か（#1395）。× の代わりに錠を描き、× の当たり判定を立てない |
+| `color` | `Option<TagColor>` | タブの色分け（#1437）。下辺に色帯を描く（6.3.1） |
 
 アイコンの所有権は `TabControl` が保持します。タブ削除時・アイコン差し替え時・`Drop` 時に `DestroyIcon` が呼ばれます。
 
-`loading` と `locked` は index ではなく**項目**に持たせます。タブの増減・並べ替え（#901）で `items` ごと動くため、追随の規則を別途書かずに済みます。
+`caption` にはカスタム名（#1437）があればそれが入ります。帯へ名前を書く経路（`Pane::sync_tabs` / `refresh_tab_label` / `relabel_tab_for_locale` / `add_tab_at` / `apply_decoration`）とタブ一覧（#1392）はすべて `Pane::tab_caption` を通ります。色と名前は**パス単位**（`VirtualPath::to_canonical_url()` の完全一致、`folder_views` と同じ流儀）で `TabDecorationManager` が持ち、同じ場所を開いたタブすべてに付きます。移動すればそのタブは移動先の装飾に替わります。書き込み口は `tab_ops::set_tab_color` と `tab_ops::rename_tab` の 2 つで、どちらも即座に `config.toml` の `tab_decorations` へ保存し、キーが一致するタブだけを `Pane::apply_decoration` で作り直します（無関係なタブの表示名を FS へ問い合わせ直さない）。
+
+`loading`・`locked`・`color` は index ではなく**項目**に持たせます。タブの増減・並べ替え（#901）で `items` ごと動くため、追随の規則を別途書かずに済みます。
 
 ---
 
@@ -206,6 +209,10 @@ OS 標準の `SysTabControl32` は使用せず、GDI で全描画します。
 非選択タブの下辺に `tab_separator_color` で 1px の区切り線を描画します。
 選択中タブには描画しません。
 
+### 6.3.1 色帯（#1437）
+
+`TabItem::color` が立っているタブは、区切り線の**後**に下辺へ高さ `3 * dpi / 96`（最低 1px）の色帯を塗ります（区切り線を覆う）。選択中タブにも描きます。色はタグと同じ固定パレット（`TagColor`、実効色は `tag_badges::palette_colorref` がライト/ダークで引き分ける）で、`TabColors::tab_accent` に解決済みの値を持ちます。ハイコントラストでは色帯を描きません（名前は残る。タグの色の丸と同じ扱い）。色が唯一の手掛かりにならないよう、支援技術向けの名前は `"{キャプション}, {色名}"` になります（13 節）。
+
 ### 6.4 アイコン
 
 `HICON` が設定されている場合のみ `DrawIconEx` で描画します（`DI_NORMAL`）。
@@ -322,6 +329,7 @@ hover の面・警告色への寄せは出しません——押しても閉じ�
 | `tab_spinner_color` | `accent_fill_default`（HC: `text_primary`） | 読み込み中スピナーの色 |
 | `tab_disabled_text_color` | `text_disabled` | 端に着いた横スクロールのシェブロンの色（#1257） |
 | `high_contrast` | `high_contrast` | HC 配色か（角丸とホバー塗りを落とす） |
+| `tab_accent` | タグのパレット（`tag_badges::palette_colorref`。HC: すべて `None`） | 色帯の色（#1437）。`TagColor::ALL` の順。`accent_for(color)` で引く |
 
 定義場所: `src/presentation/theme.rs`（トークンの実値は [テーマ仕様](theme.md)）
 
@@ -464,7 +472,7 @@ hover の面・警告色への寄せは出しません——押しても閉じ�
 
 ### 8.9 右クリックメニュー（#1734）
 
-タブを右クリックすると、**押したタブ**を対象にしたメニューが出ます。中身は「新しいタブ / タブを複製 / タブを反対のペインへ移動 / 複製（#1417。単一ペイン・最後の 1 枚の移動では淡色） / タブをロック（#1395。押したタブのロックをチェックで示す）/ タブを閉じる / 他のタブを閉じる / 左のタブをすべて閉じる / 右のタブをすべて閉じる / 閉じたタブを開き直す（#1343）/ タブセットを保存… / タブセットを開く…（#1396。どちらも押したタブに依らず、余白でも出る）」で、末尾に `context_menus = ["tab"]` を書いたユーザーコマンド（#1440）が並びます。「閉じたタブを開き直す」は閉じたタブの記録（`PaneManager::closed_tabs`）が空なら淡色で、押すと**押したバーのペイン**へ開きます（[コマンド仕様](../operations/commands.md#閉じたタブを開き直す)）。
+タブを右クリックすると、**押したタブ**を対象にしたメニューが出ます。中身は「新しいタブ / タブを複製 / タブを反対のペインへ移動 / 複製（#1417。単一ペイン・最後の 1 枚の移動では淡色） / タブをロック（#1395。押したタブのロックをチェックで示す）/ タブ名を変更… / タブの色 ▸（#1437。「なし」と 7 色、押したタブの場所の現在色をチェックで示す。どちらも余白では出ない）/ タブを閉じる / 他のタブを閉じる / 左のタブをすべて閉じる / 右のタブをすべて閉じる / 閉じたタブを開き直す（#1343）/ タブセットを保存… / タブセットを開く…（#1396。どちらも押したタブに依らず、余白でも出る）」で、末尾に `context_menus = ["tab"]` を書いたユーザーコマンド（#1440）が並びます。「閉じたタブを開き直す」は閉じたタブの記録（`PaneManager::closed_tabs`）が空なら淡色で、押すと**押したバーのペイン**へ開きます（[コマンド仕様](../operations/commands.md#閉じたタブを開き直す)）。
 
 **この帯は `WM_RBUTTONDOWN` も `WM_CONTEXTMENU` も自分では扱いません。** 既定処理（`DefWindowProc`）が `WM_RBUTTONUP` から `WM_CONTEXTMENU` を生み、それを親へ転送します。帯はメインウィンドウの直接の子（`main_window_initializer`）なので、一覧・ツリー・列ヘッダーと**同じ入口**（`MainWindowActions::handle_wm_context_menu`）に `hwnd_target` = 帯で届きます。組み立ては `main_window_actions::show_tab_context_menu` です。
 
@@ -496,7 +504,7 @@ hover の面・警告色への寄せは出しません——押しても閉じ�
 | `AppMessage::TabDroppedOnPane` | `{ from_pane, tab_index, to_pane, target }` | タブが反対ペインの帯の上で離された（#1417。`target` は + なら複製、スロットならそこへの移動） |
 | `AppMessage::NewTab` | `{ pane_index }` | + ボタンが押された（#679） |
 | `AppMessage::TabDragHoverSwitch` | `{ pane_index, tab_index }` | ファイルドラッグがタブの上に 700ms 留まった（#1498） |
-| `AppMessage::TabMenuCommand` | `{ pane_index, tab_index, action }` | 右クリックメニューで複製 / 範囲クローズ / ロック / 反対ペインへの移動・複製（#1417）が選ばれた（#1734） |
+| `AppMessage::TabMenuCommand` | `{ pane_index, tab_index, action }` | 右クリックメニューで複製 / 範囲クローズ / ロック / 反対ペインへの移動・複製（#1417）/ タブ名の変更・色（#1437）が選ばれた（#1734） |
 | `AppMessage::ReopenClosedTab` | `{ pane_index }` | 右クリックメニューで「閉じたタブを開き直す」が選ばれた（#1343） |
 
 - `pane_index`: ペインのインデックス（0 = 左/単独, 1 = 右）
@@ -537,6 +545,7 @@ DPI の更新は `set_dpi(dpi)` を呼び出すと `layout::recompute` + 再描�
 | `set_item_text(index, text)` | タブのキャプションを変更する |
 | `set_tab_icon(tab_index, icon)` | タブのアイコンを差し替える。旧アイコンを解放 |
 | `set_tab_loading(tab_index, loading)` | タブの「読み込み中」を設定する（#679）。値が変わったときだけ再描画し、タイマーを張り直す |
+| `set_tab_color(tab_index, color)` | タブの色帯を設定する（#1437）。値が変わったときだけ再描画する |
 | `refresh_animation_setting()` | アニメーション設定を読み直してスピナーの回転を合わせ直す（#679）。読み込み状態は変えない |
 | `get_current_sel()` | 選択中タブのインデックスを返す（なければ `None`） |
 | `set_current_sel(index)` | 選択タブをプログラムから変更する |
@@ -568,5 +577,6 @@ DPI の更新は `set_dpi(dpi)` を呼び出すと `layout::recompute` + 再描�
 - **並びは `accessible::item_actions` 1 か所から作ります。** 数え上げ（`snapshot`）・既定アクション・件数（`BarSignature::item_count`）を別々に書くと、「最後のタブを選んだつもりが + が押される」形のずれが出ます
 - 窓からはみ出したタブは `STATE_SYSTEM_OFFSCREEN` として報告します。**タブの可視はクライアント矩形ではなく「クライアント矩形 ∩ 窓」で判定します**（`visible_band`）— 左へ送ってシェブロンの裏側へ回ったタブはクライアント矩形には掛かっていますが、描画は窓でクリップされるので見えていません。タブ幅圧縮（5.1）が効いている間ははみ出しが起きないため、実際に報告されるのは横スクロール（5.3）へ切り替わったときだけで、**送るたびに出入りします**。+ ボタンとシェブロンは窓の外に居るので、そちらの可視はクライアント矩形で見ます
 - 端に着いたシェブロンは `STATE_SYSTEM_UNAVAILABLE`。押しても動かないことを、見た目（淡色）と同じだけ支援技術にも伝えます
+- 色分け（#1437）されたタブの名前は `"{キャプション}, {色名}"`（`accessible::tab_display_name`）。数え上げと変化検知の digest が同じ関数を通るので、色だけを変えても名前の変化が通知されます
 - タブは項目単位のキーボードフォーカスを持たないため、**選択中のタブ＝フォーカス位置**として扱います（Explorer のタブと同じ）
 - 変化の通知は毎メッセージ後に現在値を導出し、前回値と比べて `NotifyWinEvent` を送ります。`BarSignature::states` は**報告する値そのもの**（各タブの可視とシェブロンの可否, `item_states`）を畳んだものなので、ただのリサイズや幅圧縮では流れず、見え方が実際に変わったときだけ通知が出ます
