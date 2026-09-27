@@ -11,6 +11,8 @@
 //!
 //! [`ProgressSink::bytes_for`]: crate::infrastructure::local_filesystem::progress_sink::ProgressSink
 
+#[cfg(test)]
+use std::cell::Cell;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
@@ -113,7 +115,22 @@ impl ScanGuard {
     /// スレッドを起こすだけ）。呼び出し側が `PerformOperations()` へ進むのを 1 回の stat でも
     /// 待たせないため。
     pub fn start(srcs: &[PathBuf]) -> Self {
-        Self::start_with_budget(srcs, SCAN_BUDGET, || {})
+        let guard = Self::start_with_budget(srcs, SCAN_BUDGET, || {});
+        #[cfg(test)]
+        if let Some(waited) = SETTLE_BEFORE_TRANSFER.with(Cell::get) {
+            guard.wait_until_settled();
+            SETTLE_BEFORE_TRANSFER.with(|f| f.set(Some(waited + 1)));
+        }
+        guard
+    }
+
+    /// 走査が `Scanning` を抜けるまで待つ（[`settle_scans_before_transfer`] 用）。
+    /// 上限は走査の時間予算で、過ぎれば [`TotalBytesScan::status`] が `Unavailable` を返す。
+    #[cfg(test)]
+    fn wait_until_settled(&self) {
+        while self.scan.status() == ScanStatus::Scanning {
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 
     /// `before_scan` は走査スレッドが**最初のファイルシステム呼び出しへ入る直前**に走る。
@@ -159,6 +176,55 @@ impl Drop for ScanGuard {
 fn deadline_from(budget: Duration) -> Instant {
     let now = Instant::now();
     now.checked_add(budget).unwrap_or(now)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// このスレッドが起こす走査を、転送へ進む前に確定させるか（[`settle_scans_before_transfer`]）。
+    /// `Some(n)` は「待つ」で、`n` はこれまでに待った走査の数。
+    static SETTLE_BEFORE_TRANSFER: Cell<Option<usize>> = const { Cell::new(None) };
+}
+
+/// [`settle_scans_before_transfer`] が返すガード。落とすと取る前の値へ戻す（入れ子でも
+/// 内側が落ちた時点で外側の指定を消さない）。
+#[cfg(test)]
+pub(crate) struct SettleScansBeforeTransfer {
+    prev: Option<usize>,
+}
+
+#[cfg(test)]
+impl SettleScansBeforeTransfer {
+    /// ガードを取ってから、このスレッドで確定を待った走査の数。
+    ///
+    /// テストはこれを表明して**縫い目が実際に効いたこと**を確かめる。`ScanGuard::start` が
+    /// 別スレッドへ移るとスレッドローカルが届かず、待たないまま競争へ戻るが、無負荷では
+    /// 走査が勝つので結果の表明だけでは緑のまま気付けない。
+    pub(crate) fn waited(&self) -> usize {
+        SETTLE_BEFORE_TRANSFER.with(Cell::get).unwrap_or(0)
+    }
+}
+
+#[cfg(test)]
+impl Drop for SettleScansBeforeTransfer {
+    fn drop(&mut self) {
+        SETTLE_BEFORE_TRANSFER.with(|f| f.set(self.prev));
+    }
+}
+
+/// ガードを持っている間、**このスレッド**の [`ScanGuard::start`] は走査の確定を待ってから返る
+/// （#2312）。
+///
+/// 本番の走査は転送を待たせない別スレッドなので、実転送の結合テストで「最後には総量に
+/// 達する」を見ると、走査スレッドの起動と転送の競争になる。負荷下では起動だけで 180ms を
+/// 超え、約 100ms で終わる転送に負けて全通知が `Calculating` になった。比率→実バイトの写像を
+/// 見るテストはこれで競争を外す（`Calculating` からの切り替わりは `progress_sink` の
+/// ユニットテストが `scanning_handle` / `settled_handle` で固定している）。
+/// スレッドローカルなので、並行して走る他のテストには効かない。
+#[cfg(test)]
+pub(crate) fn settle_scans_before_transfer() -> SettleScansBeforeTransfer {
+    SettleScansBeforeTransfer {
+        prev: SETTLE_BEFORE_TRANSFER.with(|f| f.replace(Some(0))),
+    }
 }
 
 /// 走査中のハンドルをその場で作る（`bytes_for` の契約テスト用）。走査スレッドを
