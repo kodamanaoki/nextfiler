@@ -1272,6 +1272,7 @@ mod tests {
                 input_history: vec!["old-input".to_string()],
                 exclude_patterns: Vec::new(),
                 drive_last_dirs: Default::default(),
+                cursor_positions: Default::default(),
             })
             .unwrap();
         state
@@ -1289,6 +1290,7 @@ mod tests {
                 input_history: vec!["imported-input".to_string()],
                 exclude_patterns: Vec::new(),
                 drive_last_dirs: Default::default(),
+                cursor_positions: Default::default(),
             }),
             tab_decorations: Some(vec![TabDecorationEntry {
                 path: "file:///D:/imported".to_string(),

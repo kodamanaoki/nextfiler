@@ -733,6 +733,14 @@ impl AppConfig {
             .unwrap_or(true)
     }
 
+    /// フォルダーごとの最後のカーソル位置（#1405）を記憶するか。**未設定は有効**。
+    pub fn remember_cursor_positions(&self) -> bool {
+        self.navigation
+            .as_ref()
+            .and_then(|c| c.remember_cursor_positions)
+            .unwrap_or(true)
+    }
+
     /// マウスジェスチャ（#1436）を有効にするか。**未設定は有効**。
     pub fn mouse_gestures_enabled(&self) -> bool {
         self.mouse_gestures
@@ -1610,6 +1618,20 @@ impl AppConfig {
     }
 }
 
+/// フォルダーごとに記憶する最後のカーソル位置（#1405）。
+///
+/// `name` は選択していた項目名、`index` は一覧内の行 index、`scroll_offset` はスクロール位置。
+/// `index` / `scroll_offset` は `Option`（フィールド属性の `#[serde(default)]` で欠損時 `None`）
+/// ——ビュー実装によっては取得できない値があるため、無理に 0 へ倒さない。
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
+pub struct SavedCursorPosition {
+    pub name: String,
+    #[serde(default)]
+    pub index: Option<i32>,
+    #[serde(default)]
+    pub scroll_offset: Option<i32>,
+}
+
 /// ナビゲーション履歴とアドレスバーの入力履歴（`[history]` セクション）。
 ///
 /// `#[serde(default)]` はセクションを部分的に書いても他のフィールドが既定になるだけで済ませる
@@ -1628,6 +1650,12 @@ pub struct HistoryConfig {
     /// （例: `"C"`）、値は表示形パス（例: `"C:\\Windows"`）。ドライブバーからの入場
     /// （`drive_entry_target`）がここを参照し、末尾に訪れた場所へ戻す。
     pub drive_last_dirs: std::collections::BTreeMap<String, String>,
+    /// フォルダーごとの最後のカーソル位置（#1405）。キーは `VirtualPath::to_canonical_url()`。
+    /// ここに書き出すのは保存時に開いているタブの場所のぶんだけ（`LayoutController::save_config`
+    /// が `HistoryManager::cursor_positions_for` で絞って入れる。`to_config` は空を返す）
+    /// ——メモリ上の LRU（最大 256 件）全体は書かない。起動時はここを LRU の初期値として読む。
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub cursor_positions: std::collections::BTreeMap<String, SavedCursorPosition>,
 }
 
 /// 配色とフォントの設定（`[theme]` セクション）。
@@ -2714,6 +2742,11 @@ pub struct NavigationConfig {
     /// そこへ戻すか。`None`/未設定は**有効**（既定オン）。
     #[serde(default)]
     pub remember_drive_dirs: Option<bool>,
+    /// フォルダーごとの最後のカーソル位置（#1405）を記憶し、再訪問時に復元するか。
+    /// `None`/未設定は**有効**（既定オン）。オフでも記録自体は続け、復元だけ止める
+    /// （`remember_drive_dirs` と同じ流儀）。
+    #[serde(default)]
+    pub remember_cursor_positions: Option<bool>,
 }
 
 /// マウスジェスチャ（#1436）。`[mouse_gestures]` セクション。
@@ -4369,6 +4402,7 @@ alternating_row_light = "#F0F0F0"
             input_history: vec!["C:\\input".to_string()],
             exclude_patterns: Vec::new(),
             drive_last_dirs: Default::default(),
+            cursor_positions: Default::default(),
         };
         config.history = Some(history_config);
         config.registered_folders = Some(vec![RegisteredFolder::new("D:\\data".to_string())]);
@@ -7166,6 +7200,7 @@ nonexistent-group = "#FFFFFF"
                 blank_double_click_go_up: Some(true),
                 double_click: Some(double_click.clone()),
                 remember_drive_dirs: None,
+                remember_cursor_positions: None,
             }),
             ..Default::default()
         };
@@ -7246,6 +7281,7 @@ nonexistent-group = "#FFFFFF"
                 blank_double_click_go_up: None,
                 remember_drive_dirs: Some(false),
                 double_click: None,
+                remember_cursor_positions: None,
             }),
             ..Default::default()
         };
@@ -7332,5 +7368,40 @@ color = "blue"
         assert_eq!(decorations.len(), 1, "path を欠くエントリだけが捨てられる");
         assert_eq!(decorations[0].path, "file:///C:/ok");
         assert_eq!(decorations[0].color.as_deref(), Some("blue"));
+    }
+
+    /// フォルダーごとの最後のカーソル位置（#1405）を記憶するかは**未設定で有効**。
+    /// これが無いと、既定のまま何も設定していない利用者の復元が効かなくなる。
+    #[test]
+    fn remember_cursor_positions_defaults_true() {
+        assert!(AppConfig::default().remember_cursor_positions());
+        let config = AppConfig {
+            navigation: Some(NavigationConfig {
+                blank_double_click_go_up: None,
+                remember_drive_dirs: None,
+                double_click: None,
+                remember_cursor_positions: Some(false),
+            }),
+            ..Default::default()
+        };
+        assert!(!config.remember_cursor_positions());
+    }
+
+    /// `cursor_positions` が無い旧 `[history]` セクションも読める（#1289 と同じ規約）。
+    /// これが無いと、#1405 より前に書かれた設定ファイルの `[history]` セクション全体が
+    /// 既定へ落ちる。
+    #[test]
+    fn history_without_cursor_positions_is_readable() {
+        let toml_str = r#"
+[history]
+history = ["C:\\old"]
+current_index = 0
+input_history = []
+"#;
+        let loaded: AppConfig =
+            toml::from_str(toml_str).expect("cursor_positions を欠く既存設定が読めるべき");
+        let history = loaded.history.expect("history should be present");
+        assert_eq!(history.history, vec!["C:\\old".to_string()]);
+        assert!(history.cursor_positions.is_empty());
     }
 }

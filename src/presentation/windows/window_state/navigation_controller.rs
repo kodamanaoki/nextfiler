@@ -1859,6 +1859,7 @@ mod tests {
                     blank_double_click_go_up: None,
                     remember_drive_dirs: Some(false),
                     double_click: None,
+                    remember_cursor_positions: None,
                 }),
                 ..Default::default()
             })));
