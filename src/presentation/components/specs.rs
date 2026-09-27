@@ -1,7 +1,7 @@
 use crate::application::item_model::{IconRef, ItemModel, SortRole};
 use crate::application::mark_pattern::MarkPatternSpec;
 use crate::application::roles_updater::ViewportRange;
-use crate::domain::file_system::FileItem;
+use crate::domain::file_system::{FileItem, NameEquivalence};
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::breadcrumb::BreadcrumbSegment;
 use crate::presentation::components::popup_menu::MenuPopupStyle;
@@ -444,6 +444,16 @@ pub trait ListViewOperation {
     /// 既定 no-op（`false`）。
     fn mark_range_from_anchor(&self) -> bool {
         false
+    }
+    /// 同種マーク（#1459 M2）。カーソル行と `kind` の基準で同種の表示中の行をまとめて加算で
+    /// マークする（`..` は除外）。カーソルが無い・カーソルが `..` のときは `None`。既定 no-op
+    /// （`None`）。
+    fn mark_similar(
+        &self,
+        _kind: crate::presentation::itemviews::controller::SimilarKind,
+        _case: NameEquivalence,
+    ) -> Option<usize> {
+        None
     }
     /// フォルダー比較マーク（#861）。逆ペインの索引 `other` と突き合わせ、`criteria` に該当する
     /// 表示中の行をまとめてチェックする（既存のチェックは保持）。既定 no-op。

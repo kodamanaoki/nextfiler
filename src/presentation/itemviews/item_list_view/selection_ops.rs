@@ -237,6 +237,26 @@ impl ItemListView {
         applied
     }
 
+    /// 同種マーク（#1459 M2）。カーソル行と `kind` の基準で同種の表示中の行をまとめて加算で
+    /// マークする（`..` は除外）。カーソルが無い・カーソルが `..` のときは `None`。
+    pub fn mark_similar(
+        &self,
+        kind: crate::presentation::itemviews::controller::SimilarKind,
+        case: crate::domain::file_system::NameEquivalence,
+    ) -> Option<usize> {
+        let Some(state) = (unsafe { state_mut(self.handle) }) else {
+            return None;
+        };
+        let Some(model) = state.model.as_deref() else {
+            return None;
+        };
+        let matched = ItemListController::on_mark_similar(&mut state.selection, model, kind, case);
+        if matched.is_some() {
+            self.invalidate();
+        }
+        matched
+    }
+
     /// `index` のチェックを反転する（選択は伴わない）。`..` は反転しない。
     pub fn toggle_selection(&self, index: usize) {
         let Some(state) = (unsafe { state_mut(self.handle) }) else {

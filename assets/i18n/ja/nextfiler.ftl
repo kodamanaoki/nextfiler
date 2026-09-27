@@ -211,6 +211,8 @@ menu-mark-restore = マークを復元(&X)
 menu-mark-to-end = カーソル以降をマーク(&1)
 menu-mark-to-start = カーソル以前をマーク(&2)
 menu-mark-range-from-last = 直前のマーク位置から範囲マーク(&3)
+menu-mark-same-extension = 同じ拡張子をマーク(&4)
+menu-mark-same-basename = 同じベース名をマーク(&5)
 menu-compare-mark = フォルダー比較でマーク(&W)...
 menu-folder-sync = フォルダーの同期(&H)...
 menu-view = 表示(&V)
@@ -340,6 +342,8 @@ toast-mark-pattern-missing = マークするパターンが指定されていま
 toast-mark-preset-none = プリセットが登録されていません
 toast-mark-restore-none = 復元できるマークがありません
 toast-mark-range-no-anchor = 範囲の起点のマークが見つかりません
+# 同種マーク（#1459 M2）。カーソル行が無い・`..` のとき
+toast-mark-similar-no-cursor = カーソル行がありません
 # パターンマークの条件トークン（#1459）。黙って条件なしへ倒すと全件へマークが走るため断る。
 toast-mark-pattern-unreadable-token = 値を読めない条件があります: { $tokens }
 toast-mark-pattern-unsupported-token = マークの条件には使えません: { $tokens }
@@ -579,6 +583,8 @@ cmd-mark-restore = マークを復元
 cmd-mark-to-end = カーソル以降をマーク
 cmd-mark-to-start = カーソル以前をマーク
 cmd-mark-range-from-last = 直前のマーク位置から範囲マーク
+cmd-mark-same-extension = 同じ拡張子をマーク
+cmd-mark-same-basename = 同じベース名をマーク
 cmd-compare-mark = フォルダー比較でマーク
 cmd-folder-sync = フォルダーの同期
 cmd-find-empty-folders = 空フォルダーを検索

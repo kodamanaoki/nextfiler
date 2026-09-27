@@ -1135,6 +1135,7 @@ mod tests {
             ("toast-mark-preset-none", false),
             ("toast-mark-restore-none", false),
             ("toast-mark-range-no-anchor", false),
+            ("toast-mark-similar-no-cursor", false),
             ("toast-mark-pattern-unreadable-token", true),
             ("toast-mark-pattern-unsupported-token", true),
             ("toast-name-pattern-unterminated-regex", false),

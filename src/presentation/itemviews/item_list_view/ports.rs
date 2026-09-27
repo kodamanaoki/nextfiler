@@ -307,6 +307,13 @@ impl crate::presentation::components::specs::ListViewOperation for ItemListView 
     fn mark_range_from_anchor(&self) -> bool {
         self.mark_range_from_anchor()
     }
+    fn mark_similar(
+        &self,
+        kind: crate::presentation::itemviews::controller::SimilarKind,
+        case: crate::domain::file_system::NameEquivalence,
+    ) -> Option<usize> {
+        self.mark_similar(kind, case)
+    }
     fn mark_by_compare(&self, other: &FolderIndex, criteria: CompareCriteria) {
         self.mark_by_compare(other, criteria);
     }

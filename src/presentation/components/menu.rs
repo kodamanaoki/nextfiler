@@ -635,6 +635,15 @@ define_menu_ids! {
     /// 加算でマークし、実行後は起点をカーソル行へ更新する。起点が無い・フィルターで
     /// 隠れているときは何もせず `toast-mark-range-no-anchor` を出す。既定キーは持たない。
     IDM_MARK_RANGE_FROM_LAST;
+    /// 同じ拡張子をマーク（#1459 M2、Directory Opus の Select SIMILAR 相当）。カーソル行と
+    /// 同じ種別（ファイル/フォルダー）かつ同じ拡張子の表示中の行を加算でマークする。拡張子なし
+    /// 同士も同じ扱い。カーソルが無い・`..` のときはトースト `toast-mark-similar-no-cursor` を
+    /// 出す。既定キーは持たない。
+    IDM_MARK_SAME_EXTENSION;
+    /// 同じベース名をマーク（#1459 M2、Directory Opus の Select SIMILARBASE 相当）。カーソル行と
+    /// 同じベース名（`Path::file_stem`）の表示中の行を、種別を問わず加算でマークする。カーソルが
+    /// 無い・`..` のときはトースト `toast-mark-similar-no-cursor` を出す。既定キーは持たない。
+    IDM_MARK_SAME_BASENAME;
     /// フォルダー比較マーク（#861）。逆ペインと突き合わせ、条件ダイアログで選んだ差分
     /// （欠落 / 新しい / サイズ相違）に該当する行をまとめてマークする。既存のマークは保持する。
     /// 2 ペイン表示時のみ有効。既定キーは持たない（#1525 で `W` を手放した）。
@@ -1211,6 +1220,8 @@ const MENUBAR: &[MenuSection] = &[
             MenuNode::Item(IDM_MARK_TO_END),
             MenuNode::Item(IDM_MARK_TO_START),
             MenuNode::Item(IDM_MARK_RANGE_FROM_LAST),
+            MenuNode::Item(IDM_MARK_SAME_EXTENSION),
+            MenuNode::Item(IDM_MARK_SAME_BASENAME),
             MenuNode::Item(IDM_COMPARE_MARK),
             MenuNode::Separator,
             MenuNode::Item(IDM_FOLDER_SYNC),

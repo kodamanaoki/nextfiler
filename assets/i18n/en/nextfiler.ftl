@@ -210,6 +210,8 @@ menu-mark-restore = Restore Marks(&X)
 menu-mark-to-end = Mark from Cursor to End(&1)
 menu-mark-to-start = Mark from Start to Cursor(&2)
 menu-mark-range-from-last = Mark Range from Last Mark(&3)
+menu-mark-same-extension = Mark Same Extension(&4)
+menu-mark-same-basename = Mark Same Base Name(&5)
 menu-compare-mark = Mark by Folder Comparison(&W)...
 menu-folder-sync = Synchronize Folders(&H)...
 menu-view = View(&V)
@@ -340,6 +342,8 @@ toast-mark-pattern-missing = No pattern was given to mark with
 toast-mark-preset-none = No presets are registered
 toast-mark-restore-none = No marks to restore
 toast-mark-range-no-anchor = Range start mark not found
+# Similar mark (#1459 M2). No cursor row, or the cursor is on `..`.
+toast-mark-similar-no-cursor = No item under the cursor
 # Pattern mark condition tokens (#1459). Refused instead of silently dropping to no condition,
 # which would mark everything.
 toast-mark-pattern-unreadable-token = Cannot read the value of: { $tokens }
@@ -580,6 +584,8 @@ cmd-mark-restore = Restore marks
 cmd-mark-to-end = Mark from cursor to end
 cmd-mark-to-start = Mark from start to cursor
 cmd-mark-range-from-last = Mark range from last mark
+cmd-mark-same-extension = Mark same extension
+cmd-mark-same-basename = Mark same base name
 cmd-compare-mark = Mark by folder comparison
 cmd-folder-sync = Synchronize folders
 cmd-find-empty-folders = Find empty folders
