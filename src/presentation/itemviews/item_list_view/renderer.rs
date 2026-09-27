@@ -1481,6 +1481,7 @@ fn draw_rows(
                             geom.text,
                             roles.is_dir,
                             name_text,
+                            state.selection.is_checked(index),
                         );
                         SetTextColor(hdc, cell_text);
                     }
@@ -1757,8 +1758,15 @@ fn draw_grid_cell(
         );
         let text = fitted.as_deref().unwrap_or(&label);
         // ラベルは `DT_CENTER` で描くので、一致範囲の x も中央寄せで求める。
-        let highlight =
-            search_highlight_x_range(hdc, state, &roles.name, text, label_rect, TextAlign::Center);
+        let highlight = search_highlight_x_range(
+            hdc,
+            state,
+            &roles.name,
+            text,
+            label_rect,
+            TextAlign::Center,
+            state.selection.is_checked(index),
+        );
         if let Some((x0, x1)) = highlight
             && !state.palette.high_contrast
         {
@@ -2407,6 +2415,7 @@ fn fit_name_cached(
 /// 詰めるのは文字列だけで矩形は変えない。名前セルの矩形はインラインリネーム（#899 / #1050）の
 /// `EDIT` と共有しているので、ここを動かすと編集枠がずれる。`DT_END_ELLIPSIS` は付けたままに
 /// して、はみ出しではなく省略へ倒す保険にする。
+#[allow(clippy::too_many_arguments)]
 fn draw_name_text(
     hdc: windows::Win32::Graphics::Gdi::HDC,
     state: &ViewState,
@@ -2415,13 +2424,22 @@ fn draw_name_text(
     rect: RECT,
     is_dir: bool,
     text_color: COLORREF,
+    is_checked: bool,
 ) {
     if rect.right <= rect.left {
         return;
     }
     let fitted = fit_name_cached(state, hdc, name, rect.right - rect.left, is_dir);
     let text = fitted.as_deref().unwrap_or(name);
-    let highlight = search_highlight_x_range(hdc, state, orig_name, text, rect, TextAlign::Left);
+    let highlight = search_highlight_x_range(
+        hdc,
+        state,
+        orig_name,
+        text,
+        rect,
+        TextAlign::Left,
+        is_checked,
+    );
     if let Some((x0, x1)) = highlight
         && !state.palette.high_contrast
     {
@@ -2463,7 +2481,9 @@ const DRAWTEXT_END_ELLIPSIS: &str = "...";
 
 /// [`state.search_highlight`](ViewState::search_highlight) と `orig_name` の一致範囲を、
 /// 実際に描く文字列 `drawn_text` 上の x 座標範囲へ写す（#1469）。一致が無い・空範囲・
-/// 検索していない・見えている部分に掛からないなら `None`。
+/// 検索していない・見えている部分に掛からないなら `None`。マークサーチ中（#2293 M2、
+/// [`state.search_highlight_marked_only`](ViewState::search_highlight_marked_only)）は、
+/// `is_checked` が偽の行を測定より前に `None` で弾く。
 ///
 /// 文字列の幅を測るのは一致があるときだけ（検索していない通常の `WM_PAINT` に `DrawTextW` の
 /// 測定を足さない。#1625 がキャッシュで消したのと同じ種類の費用）。
@@ -2474,7 +2494,11 @@ fn search_highlight_x_range(
     drawn_text: &str,
     rect: RECT,
     align: TextAlign,
+    is_checked: bool,
 ) -> Option<(i32, i32)> {
+    if state.search_highlight_marked_only && !is_checked {
+        return None;
+    }
     let matcher = state.search_highlight.as_ref()?;
     let span = matcher.match_span(orig_name)?;
     if span.start >= span.end {
@@ -3846,9 +3870,16 @@ mod tests {
 
             // 実描画と同じ幾何で期待される x 範囲を求めておく（名前は幅に収まるので中間省略なし
             // ＝ `orig_name` がそのまま描かれる文字列）。
-            let (x0, x1) =
-                search_highlight_x_range(memdc, state, orig_name, orig_name, rect, TextAlign::Left)
-                    .expect("一致があるので範囲が出る");
+            let (x0, x1) = search_highlight_x_range(
+                memdc,
+                state,
+                orig_name,
+                orig_name,
+                rect,
+                TextAlign::Left,
+                true,
+            )
+            .expect("一致があるので範囲が出る");
 
             SetTextColor(memdc, COLORREF(0x0000_0000));
             draw_name_text(
@@ -3859,6 +3890,7 @@ mod tests {
                 rect,
                 false,
                 COLORREF(0x0000_0000),
+                true,
             );
 
             // 文字の描画（ClearType の縁）に画素が濁らない位置で見る。塗りの帯は行の高さぶん
@@ -3895,5 +3927,185 @@ mod tests {
             COLORREF(0x00FF_FFFF),
             "一致範囲の外（名前の後ろの余白）が地色でない"
         );
+    }
+
+    /// マークサーチ中（#2293 M2、`search_highlight_marked_only`）は未チェック行の一致箇所を
+    /// 測定より前に弾き、チェック済み行は塗る。フラグが偽なら未チェックでも塗る（M1 の挙動）。
+    #[test]
+    fn highlight_skips_unmarked_rows_in_marked_only() {
+        use crate::application::incremental_matcher::{IncrementalMatchMode, IncrementalMatcher};
+        use crate::presentation::itemviews::item_list_view::ItemListView;
+        use crate::presentation::theme::Theme;
+        use std::sync::Arc;
+        use windows::Win32::Graphics::Gdi::{GetDC, ReleaseDC, SelectObject};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_CLIPCHILDREN, WS_POPUP,
+        };
+        use windows::core::{PCWSTR, w};
+
+        let host = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                PCWSTR::null(),
+                WS_POPUP | WS_CLIPCHILDREN,
+                0,
+                0,
+                600,
+                400,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("検証用ウィンドウを作れない");
+
+        let theme = Theme::new(&None);
+        let view = ItemListView::new(host, 1, &theme).expect("一覧ビューを作れない");
+
+        let orig_name = "kessan.txt";
+        let matcher = Arc::new(IncrementalMatcher::new(
+            "kess",
+            None,
+            IncrementalMatchMode::Prefix,
+        ));
+        let rect = RECT {
+            left: 10,
+            top: 0,
+            right: 300,
+            bottom: 24,
+        };
+
+        let result = unsafe {
+            let state = state_mut(view.get_handle()).expect("生成直後は state がある");
+            state.search_highlight = Some(matcher);
+
+            let screen = GetDC(None);
+            let old_font = SelectObject(screen, HGDIOBJ(state.font.0));
+
+            // フラグ偽: 未チェックでも塗る（M1 のまま）。
+            state.search_highlight_marked_only = false;
+            let unmarked_off = search_highlight_x_range(
+                screen,
+                state,
+                orig_name,
+                orig_name,
+                rect,
+                TextAlign::Left,
+                false,
+            );
+
+            // フラグ真・未チェック: 測定より前に None。
+            state.search_highlight_marked_only = true;
+            let unmarked_on = search_highlight_x_range(
+                screen,
+                state,
+                orig_name,
+                orig_name,
+                rect,
+                TextAlign::Left,
+                false,
+            );
+
+            // フラグ真・チェック済み: 塗る。
+            let marked_on = search_highlight_x_range(
+                screen,
+                state,
+                orig_name,
+                orig_name,
+                rect,
+                TextAlign::Left,
+                true,
+            );
+
+            SelectObject(screen, old_font);
+            ReleaseDC(None, screen);
+
+            (unmarked_off, unmarked_on, marked_on)
+        };
+        unsafe {
+            let _ = DestroyWindow(host);
+        }
+
+        let (unmarked_off, unmarked_on, marked_on) = result;
+        assert!(
+            unmarked_off.is_some(),
+            "フラグ偽なら未チェック行も塗る（M1 の挙動）"
+        );
+        assert!(
+            unmarked_on.is_none(),
+            "マークサーチ中は未チェック行を塗ってはいけない"
+        );
+        assert!(
+            marked_on.is_some(),
+            "マークサーチ中でもチェック済み行は塗る"
+        );
+    }
+
+    /// 同じ照合器のまま `marked_only` だけ変えても状態が更新される（no-op で握り潰されない）。
+    #[test]
+    fn set_search_highlight_updates_on_flag_change_only() {
+        use crate::application::incremental_matcher::{IncrementalMatchMode, IncrementalMatcher};
+        use crate::presentation::itemviews::item_list_view::ItemListView;
+        use crate::presentation::theme::Theme;
+        use std::sync::Arc;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_CLIPCHILDREN, WS_POPUP,
+        };
+        use windows::core::{PCWSTR, w};
+
+        let host = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                PCWSTR::null(),
+                WS_POPUP | WS_CLIPCHILDREN,
+                0,
+                0,
+                600,
+                400,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("検証用ウィンドウを作れない");
+
+        let theme = Theme::new(&None);
+        let view = ItemListView::new(host, 1, &theme).expect("一覧ビューを作れない");
+
+        let matcher = Arc::new(IncrementalMatcher::new(
+            "kess",
+            None,
+            IncrementalMatchMode::Prefix,
+        ));
+        view.set_search_highlight(Some(matcher.clone()), false);
+        unsafe {
+            let state = state_mut(view.get_handle()).expect("生成直後は state がある");
+            assert!(!state.search_highlight_marked_only, "前提: フラグは偽");
+        }
+
+        // 同じ照合器のまま marked_only だけ真へ変える。
+        view.set_search_highlight(Some(matcher.clone()), true);
+        unsafe {
+            let state = state_mut(view.get_handle()).expect("state がある");
+            assert!(
+                state.search_highlight_marked_only,
+                "同じ照合器でも marked_only の変化は反映されるべき"
+            );
+            assert!(
+                Arc::ptr_eq(
+                    state.search_highlight.as_ref().expect("照合器は付いたまま"),
+                    &matcher
+                ),
+                "照合器は変えていないので同じものが残るはず"
+            );
+        }
+
+        unsafe {
+            let _ = DestroyWindow(host);
+        }
     }
 }

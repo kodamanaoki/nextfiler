@@ -111,6 +111,8 @@ pub struct MockListView {
     /// 差し込む前にこのハンドルを複製して観測する。
     pub search_highlight:
         Arc<Mutex<Option<Arc<crate::application::incremental_matcher::IncrementalMatcher>>>>,
+    /// `set_search_highlight` で配られた `marked_only`（#2293 M2）。既定 `false`。
+    pub search_highlight_marked_only: Arc<Mutex<bool>>,
 }
 
 impl MockListView {
@@ -142,6 +144,7 @@ impl MockListView {
             inactive_dim: Arc::new(Mutex::new(0)),
             filtered: Arc::new(Mutex::new(false)),
             search_highlight: Arc::new(Mutex::new(None)),
+            search_highlight_marked_only: Arc::new(Mutex::new(false)),
         }
     }
 
@@ -678,6 +681,35 @@ impl ListViewOperation for MockListView {
             .collect();
         matched
     }
+    /// 表示順インデックスが載っている行を加算でチェックする（#2293、検索中の全マーク）。
+    ///
+    /// **判定は本番（[`ItemListController::on_mark_indices`]）へ委譲する**（`mark_by_names`
+    /// と同じ方針）。
+    ///
+    /// [`ItemListController::on_mark_indices`]:
+    ///     crate::presentation::itemviews::controller::ItemListController::on_mark_indices
+    fn mark_indices(&self, indices: &[usize]) -> usize {
+        use crate::presentation::itemviews::controller::ItemListController;
+        use crate::presentation::itemviews::selection_manager::SelectionManager;
+
+        self.calls.lock().unwrap().push("mark_indices".to_string());
+        let items = self.model_items.lock().unwrap().clone();
+        let model = crate::application::item_model::FileItemModel::new(items);
+        let mut sel = SelectionManager::new();
+        sel.set_count(model.count());
+        for &i in self.checked_indices.lock().unwrap().iter() {
+            if let Ok(i) = usize::try_from(i) {
+                sel.set_checked(i, true);
+            }
+        }
+        let matched = ItemListController::on_mark_indices(&mut sel, &model, indices);
+        *self.checked_indices.lock().unwrap() = sel
+            .checked_indices()
+            .into_iter()
+            .map(|i| i as i32)
+            .collect();
+        matched
+    }
     fn mark_by_compare(
         &self,
         other: &crate::application::folder_compare::FolderIndex,
@@ -809,8 +841,10 @@ impl ListViewOperation for MockListView {
     fn set_search_highlight(
         &self,
         matcher: Option<Arc<crate::application::incremental_matcher::IncrementalMatcher>>,
+        marked_only: bool,
     ) {
         *self.search_highlight.lock().unwrap() = matcher;
+        *self.search_highlight_marked_only.lock().unwrap() = marked_only;
     }
 }
 

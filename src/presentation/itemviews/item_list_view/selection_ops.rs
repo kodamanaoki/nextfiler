@@ -219,6 +219,22 @@ impl ItemListView {
         matched
     }
 
+    /// `indices` に載っている表示順インデックスの行を加算でチェックする（#2293、検索中の
+    /// 全マーク）。既存のチェックは保持する。戻り値は該当した（保護行を除いた）行数。
+    pub fn mark_indices(&self, indices: &[usize]) -> usize {
+        let Some(state) = (unsafe { state_mut(self.handle) }) else {
+            return 0;
+        };
+        let Some(model) = state.model.as_deref() else {
+            return 0;
+        };
+        let matched = ItemListController::on_mark_indices(&mut state.selection, model, indices);
+        if matched > 0 {
+            self.invalidate();
+        }
+        matched
+    }
+
     /// `..` を除く全行のチェックを反転する（#860、`Shift+Home`）。
     pub fn invert_checks(&self) {
         let Some(state) = (unsafe { state_mut(self.handle) }) else {

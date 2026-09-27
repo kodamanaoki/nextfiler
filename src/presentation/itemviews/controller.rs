@@ -821,6 +821,31 @@ impl ItemListController {
         }
         matched
     }
+
+    /// `indices` に載っている**表示順インデックス**の行を加算でチェックする（#2293、検索中の
+    /// 全マーク）。既存のチェックは保持する（他のマーク系コマンドと同じ意味論）。`..` は常に
+    /// チェックしない。範囲外の index は無視する。
+    ///
+    /// [`on_mark_by_names`](Self::on_mark_by_names) と違い名前でなく index で判定するのは、
+    /// `search://` のように複数フォルダーを平坦化するビューでは同名の非該当行まで名前照合で
+    /// 拾ってしまうため——呼び出し側が行単位の該当判定を済ませた index 集合をそのまま渡す。
+    /// 戻り値は該当した（保護行を除いた）行数。
+    pub fn on_mark_indices(
+        sel: &mut SelectionManager,
+        model: &dyn ItemModel,
+        indices: &[usize],
+    ) -> usize {
+        let mut matched = 0usize;
+        let count = sel.count();
+        for &index in indices {
+            if index >= count || is_protected(model, index) {
+                continue;
+            }
+            sel.set_checked(index, true);
+            matched += 1;
+        }
+        matched
+    }
 }
 
 /// 同種マーク（#1459 M2、[`ItemListController::on_mark_similar`]）のベース名比較用に、
@@ -2609,6 +2634,28 @@ mod tests {
             &keys_of(&["a.txt"], NameEquivalence::Exact),
             NameEquivalence::Exact,
         );
+        assert_eq!(matched, 0);
+        assert!(sel.checked_indices().is_empty());
+    }
+
+    /// index で加算マークする（#2293、検索中の全マーク）。既存のチェックは保持し、`..` は
+    /// マークしない。戻り値は該当した（保護行を除いた）行数。
+    #[test]
+    fn mark_indices_is_additive_and_skips_parent() {
+        let (mut sel, m) = real_model(&["a.txt", "b.txt", "c.txt"]);
+        sel.set_checked(3, true); // c.txt を無関係に先にマーク
+        // index 0 は `..`（保護行）。b.txt(2) は対象外のまま。
+        let matched = ItemListController::on_mark_indices(&mut sel, &m, &[0, 1]);
+        assert_eq!(matched, 1, "`..` は除外され、実際にマークしたのは 1 件");
+        assert_eq!(sel.checked_indices(), vec![1, 3]);
+        assert!(!sel.checked_indices().contains(&0), "`..` はマークしない");
+    }
+
+    /// 範囲外の index は無視する（落ちない）。
+    #[test]
+    fn mark_indices_ignores_out_of_range() {
+        let (mut sel, m) = real_model(&["a.txt"]);
+        let matched = ItemListController::on_mark_indices(&mut sel, &m, &[99]);
         assert_eq!(matched, 0);
         assert!(sel.checked_indices().is_empty());
     }

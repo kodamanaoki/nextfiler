@@ -289,6 +289,17 @@ pub trait ListViewOperation {
     ) -> usize {
         0
     }
+    /// `indices` に載っている**表示順インデックス**の行を加算でチェックする（#2293、検索中の
+    /// 全マーク）。既存のチェックは保持する。`..` は常にチェックしない。範囲外の index は無視
+    /// する。戻り値は該当した（保護行を除いた）行数。既定は 0（no-op）。
+    ///
+    /// [`mark_by_names`](Self::mark_by_names) と役割は同じ「加算マーク」だが、キーが名前で
+    /// なく index なのは、`search://` のように複数フォルダーを平坦化するビューでは同名の
+    /// 非該当行まで拾ってしまうため（呼び出し側が `SearchController::is_hit` で行単位に
+    /// 判定した結果をそのまま渡す）。
+    fn mark_indices(&self, _indices: &[usize]) -> usize {
+        0
+    }
     /// 現在のスクロール位置（px, #1407）。既定は 0。
     fn scroll_offset(&self) -> i32 {
         0
@@ -310,12 +321,14 @@ pub trait ListViewOperation {
     /// 値が変わったときだけ再描画すること。既定は no-op。
     fn set_inactive_dim(&self, _alpha: u8) {}
     /// インクリメンタルサーチの一致範囲ハイライトに使う照合器を設定する（#1469）。`None` は
-    /// ハイライトしない。既定は no-op（未対応ビュー）。
+    /// ハイライトしない。`marked_only` はマークサーチ中（#2293 M2）かどうかで、真のときは
+    /// 未チェック行の一致箇所を塗らない。既定は no-op（未対応ビュー）。
     fn set_search_highlight(
         &self,
         _matcher: Option<
             std::sync::Arc<crate::application::incremental_matcher::IncrementalMatcher>,
         >,
+        _marked_only: bool,
     ) {
     }
     /// 内部 D&D（#587）。クライアント座標 `(x, y)` の行がドロップ可能なフォルダー行なら表示

@@ -864,6 +864,10 @@ struct ViewState {
     /// [`ItemListView::set_search_highlight`] だけが書き換える。
     search_highlight:
         Option<std::sync::Arc<crate::application::incremental_matcher::IncrementalMatcher>>,
+    /// マークサーチ中（#2293 M2）かどうか。真のときは [`search_highlight`](Self::search_highlight)
+    /// による一致箇所の塗りを未チェック行では行わない。[`ItemListView::set_search_highlight`]
+    /// だけが書き換える。
+    search_highlight_marked_only: bool,
     /// 描画フォント（本ビューが所有・破棄する）。
     font: HFONT,
     /// [`font`](Self::font) 1 世代ぶんのラベルのレイアウト値——1 行の高さ（実 px・#1624）と
@@ -1670,6 +1674,7 @@ impl ItemListView {
             alternating_fill: theme.alternating_row_fill(),
             inactive_dim: 0,
             search_highlight: None,
+            search_highlight_marked_only: false,
             font,
             label,
             image_list: icon_helper::get_system_image_list(true),
@@ -2026,9 +2031,11 @@ impl ItemListView {
     }
 
     /// インクリメンタルサーチの一致範囲ハイライトに使う照合器を設定する（#1469）。`None` は
-    /// ハイライトしない。前と同じ照合器（`Arc::ptr_eq`、`None` 同士も含む）なら no-op——配る側
-    /// （[`SearchController::sync_highlight`]）は状態が動かなくても全ビューへ毎回呼ぶため、
-    /// ここで弾かないと検索中の全再描画のたびに全ビューが無効化される。
+    /// ハイライトしない。`marked_only` はマークサーチ中（#2293 M2）かどうかで、真のときは
+    /// 未チェック行の一致箇所を塗らない。前と同じ照合器（`Arc::ptr_eq`、`None` 同士も含む）
+    /// かつ `marked_only` も等しいなら no-op——配る側（[`SearchController::sync_highlight`]）は
+    /// 状態が動かなくても全ビューへ毎回呼ぶため、ここで弾かないと検索中の全再描画のたびに
+    /// 全ビューが無効化される。
     ///
     /// [`SearchController::sync_highlight`]: crate::presentation::windows::window_state::SearchController::sync_highlight
     pub fn set_search_highlight(
@@ -2036,19 +2043,21 @@ impl ItemListView {
         matcher: Option<
             std::sync::Arc<crate::application::incremental_matcher::IncrementalMatcher>,
         >,
+        marked_only: bool,
     ) {
         let Some(state) = (unsafe { state_mut(self.handle) }) else {
             return;
         };
-        let unchanged = match (&state.search_highlight, &matcher) {
+        let matcher_unchanged = match (&state.search_highlight, &matcher) {
             (None, None) => true,
             (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
             _ => false,
         };
-        if unchanged {
+        if matcher_unchanged && state.search_highlight_marked_only == marked_only {
             return;
         }
         state.search_highlight = matcher;
+        state.search_highlight_marked_only = marked_only;
         self.invalidate();
     }
 

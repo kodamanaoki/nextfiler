@@ -1,4 +1,5 @@
 use super::WindowState;
+use crate::presentation::components::specs::ListViewOperation;
 use std::time::Instant;
 
 pub struct SearchController;
@@ -6,7 +7,12 @@ pub struct SearchController;
 impl SearchController {
     // ========== インクリメンタルサーチ ==========
 
-    /// 検索モードを開始し、最初の文字を設定
+    /// 検索モードを開始し、最初の文字を設定。
+    ///
+    /// **一致方式・マークサーチの一時切り替え（#2293）は `reset_session_overrides` を呼ばず、
+    /// またぐ**——検索中に別の文字で始め直した（クエリが空振りしてリセットされた）だけでは
+    /// 「その検索」が終わったことにならない。一時切り替えが config の既定へ戻るのは
+    /// [`end_search`](Self::end_search) だけ。
     pub fn start_search(
         state: &mut WindowState,
         window: windows::Win32::Foundation::HWND,
@@ -40,6 +46,9 @@ impl SearchController {
 
         state.ui.search_state.is_searching = false;
         state.ui.search_state.clear_query();
+        // 一致方式・マークサーチはその検索だけの一時状態（#2293）。次の検索は config の値から
+        // 始まる。
+        state.ui.search_state.reset_session_overrides();
         state.ui.search_state.last_match_index = None;
         state.ui.search_state.origin_view = None;
 
@@ -90,13 +99,15 @@ impl SearchController {
     ///
     /// 呼び出しは perform_search_and_jump（前方/後方）・end_search・
     /// on_migemo_dictionary_loaded の fallback 分岐の 4 か所と、設定の再適用で一致方式を
-    /// 変えたとき（照合器が組み直る）に限る。クエリ変更後の走査は必ず前方/後方の走査 2 本の
+    /// 変えたとき（照合器が組み直る）、マークサーチのトグル（reconcile_search_cursor_after_toggle
+    /// 経由、#2293 M2）に限る。クエリ変更後の走査は必ず前方/後方の走査 2 本の
     /// どちらかを通り、検索の終了はすべて end_search を通る。マウスでのタブ / ペイン切り替えも
     /// end_search_if_active_view_changed から end_search を通る（#2296）。
     pub fn sync_highlight(state: &mut WindowState) {
         let active_pane = state.ui.pane_manager.active_pane_index();
         let is_searching = state.ui.search_state.is_searching;
         let matcher = state.ui.search_state.matcher().clone();
+        let marked_only = state.ui.search_state.marked_only();
         for (pane_index, pane) in state.ui.pane_manager.panes.iter().enumerate() {
             let active_tab = pane.active_tab_index();
             for (tab_index, tab) in pane.tabs.iter().enumerate() {
@@ -104,18 +115,79 @@ impl SearchController {
                     continue;
                 };
                 let active = is_searching && pane_index == active_pane && tab_index == active_tab;
-                lv.set_search_highlight(active.then(|| matcher.clone()));
+                lv.set_search_highlight(active.then(|| matcher.clone()), active && marked_only);
             }
         }
+    }
+
+    /// タイマーを張り直す（`SEARCH_TIMER_ID` / `SEARCH_RESET_TIMEOUT`、#2293）。
+    ///
+    /// 検索中の全ての操作（文字入力・次/前項目・全マーク・トグル系）が同じタイマーを共有する。
+    pub fn restart_timer(window: windows::Win32::Foundation::HWND) {
+        use crate::presentation::constants::{time, timer};
+        use windows::Win32::UI::WindowsAndMessaging::SetTimer;
+        unsafe {
+            let _ = SetTimer(
+                Some(window),
+                timer::SEARCH_TIMER_ID,
+                time::SEARCH_RESET_TIMEOUT.as_millis() as u32,
+                None,
+            );
+        }
+    }
+
+    /// ステータスバーへ検索中の表示を出す（#2293）。
+    ///
+    /// 既定（Prefix・全項目）は従来どおり `status-search`。一致方式が Substring、または
+    /// マークサーチ中は、その旨のタグを `status-search-tagged` へ差し込む。
+    pub fn show_search_status(state: &WindowState) {
+        let Some(sb) = &state.ui.ui_components.status_bar else {
+            return;
+        };
+        let query = state.ui.search_state.query().to_string();
+        let substring = state.ui.search_state.match_mode()
+            == crate::application::incremental_matcher::IncrementalMatchMode::Substring;
+        let marked_only = state.ui.search_state.marked_only();
+
+        if !substring && !marked_only {
+            sb.set_text(&crate::fl!("status-search", query = query));
+            return;
+        }
+
+        let mut tags = Vec::new();
+        if substring {
+            tags.push(crate::fl!("status-search-tag-substring"));
+        }
+        if marked_only {
+            tags.push(crate::fl!("status-search-tag-marked"));
+        }
+        sb.set_text(&crate::fl!(
+            "status-search-tagged",
+            tags = tags.join(&crate::fl!("status-search-tag-separator")),
+            query = query
+        ));
+    }
+
+    /// 表示名が現在の該当条件に一致するか（`Ctrl+Space` の全マーク・走査・現在項目チェックの
+    /// 共通判定、#2293）。マークサーチ中はチェック済みの行だけを該当とする。
+    ///
+    /// **インクリメンタルサーチのすべての該当判定はここを通す。** `SearchState::matches` を
+    /// 直接呼ぶ箇所を増やすと、マークサーチのオン/オフだけ規則がずれる入口ができる。
+    pub fn is_hit(state: &WindowState, lv: &dyn ListViewOperation, index: usize) -> bool {
+        let Some(item) = lv.item_at(index) else {
+            return false;
+        };
+        if !state.ui.search_state.matches(&item.name) {
+            return false;
+        }
+        !state.ui.search_state.marked_only() || lv.is_selected(index as i32)
     }
 
     /// アクティブペインで現在のクエリに該当するアイテムのインデックスを返す
     /// start_after: このインデックスの次から検索を開始 (Noneなら先頭から)
     ///
-    /// 該当判定は [`SearchState::matches`] に任せる（#864）。ここで直接 `starts_with` すると、
+    /// 該当判定は [`is_hit`](Self::is_hit) に任せる（#864 / #2293）。ここで直接 `starts_with` すると、
     /// 逆方向の走査・検索開始時の現在項目チェックと規則がずれる。
-    ///
-    /// [`SearchState::matches`]: super::search_state::SearchState::matches
     pub fn find_matching_item_from(state: &WindowState, start_after: Option<i32>) -> Option<i32> {
         let pane = state
             .ui
@@ -138,9 +210,7 @@ impl SearchController {
         // start_idxから先頭に戻って一周検索
         for offset in 0..item_count {
             let i = ((start_idx + offset) % item_count) as usize;
-            if let Some(item) = lv.item_at(i)
-                && state.ui.search_state.matches(&item.name)
-            {
+            if Self::is_hit(state, lv.as_ref(), i) {
                 return Some(i as i32);
             }
         }
@@ -150,9 +220,7 @@ impl SearchController {
     /// アクティブペインで現在のクエリに該当するアイテムのインデックスを逆方向に返す
     /// start_before: このインデックスの1つ前から逆順に検索を開始 (Noneなら末尾から)
     ///
-    /// 該当判定は順方向と同じく [`SearchState::matches`] に任せる（#864）。
-    ///
-    /// [`SearchState::matches`]: super::search_state::SearchState::matches
+    /// 該当判定は順方向と同じく [`is_hit`](Self::is_hit) に任せる（#864 / #2293）。
     pub fn find_matching_item_before(
         state: &WindowState,
         start_before: Option<i32>,
@@ -178,9 +246,7 @@ impl SearchController {
         // start_idxから末尾に折り返して逆順に一周検索
         for offset in 0..item_count {
             let i = ((start_idx - offset + item_count) % item_count) as usize;
-            if let Some(item) = lv.item_at(i)
-                && state.ui.search_state.matches(&item.name)
-            {
+            if Self::is_hit(state, lv.as_ref(), i) {
                 return Some(i as i32);
             }
         }

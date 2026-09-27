@@ -20,6 +20,9 @@ pub struct KeyEventContext {
     /// ここへ転送するため、転送先で読む [`GetKeyState`] はその打鍵時の状態のまま。
     pub alt_pressed: bool,
     pub is_tree_focused: bool,
+    /// 一覧（アクティブペインのアクティブタブ）またはツリーに `GetFocus` があるか（#2293）。
+    /// 検索中だけ効く操作（`Ctrl+Space` 等、`keyboard/search.rs`）の受け付け可否に使う。
+    pub in_view_focus: bool,
 }
 
 impl KeyEventContext {
@@ -36,12 +39,21 @@ impl KeyEventContext {
             .as_ref()
             .map(|tv| focus_hwnd == tv.get_handle())
             .unwrap_or(false);
+        let is_list_focused = state
+            .ui
+            .pane_manager
+            .panes
+            .get(state.ui.pane_manager.active_pane_index())
+            .and_then(|pane| pane.active_tab().list_view.as_ref())
+            .map(|lv| focus_hwnd == lv.get_handle())
+            .unwrap_or(false);
         Self {
             vkey,
             ctrl_pressed,
             shift_pressed,
             alt_pressed,
             is_tree_focused,
+            in_view_focus: is_tree_focused || is_list_focused,
         }
     }
 
@@ -125,7 +137,7 @@ impl KeyboardHandler {
 
         // 1. 検索ハンドラー: マッチしなければ検索をキャンセル。非英字のコマンドキーで検索中の
         //    場合もここで検索終了する（旧・タブ後の is_command_key 終了処理を包含）。
-        if let Some(res) = Self::handle_search(state, window, ctx.chord()) {
+        if let Some(res) = Self::handle_search(state, window, ctx.chord(), ctx.in_view_focus) {
             return res;
         } else if state.ui.search_state.is_searching {
             SearchController::end_search(state, window);
@@ -199,6 +211,7 @@ mod tests {
             shift_pressed: shift,
             alt_pressed: false,
             is_tree_focused: tree_focused,
+            in_view_focus: false,
         }
         .command()
     }
@@ -212,6 +225,7 @@ mod tests {
             shift_pressed: false,
             alt_pressed: true,
             is_tree_focused: tree_focused,
+            in_view_focus: false,
         }
         .command()
     }
@@ -269,6 +283,7 @@ mod tests {
             shift_pressed: false,
             alt_pressed: false,
             is_tree_focused: false,
+            in_view_focus: false,
         };
         let held = |state: &WindowState| {
             state.ui.pane_manager.panes[0]
@@ -567,6 +582,7 @@ mod tests {
             shift_pressed: false,
             alt_pressed: false,
             is_tree_focused: tree,
+            in_view_focus: false,
         };
         assert_eq!(ctx(true).scope(), binding::Scope::Tree);
         assert_eq!(

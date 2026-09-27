@@ -346,6 +346,9 @@ toast-mark-restore-none = 復元できるマークがありません
 toast-mark-range-no-anchor = 範囲の起点のマークが見つかりません
 # 同種マーク（#1459 M2）。カーソル行が無い・`..` のとき
 toast-mark-similar-no-cursor = カーソル行がありません
+# インクリメンタルサーチの検索専用操作（#2293）: 全マーク・マークサーチトグルの断り。
+toast-isearch-mark-none = 一致する項目がありません
+toast-isearch-no-marks = マークした項目がありません
 # 逆ペインへのマーク転写（#1459 M3）
 toast-mark-copy-needs-dual = マークの転写には 2 ペイン表示が必要です
 toast-mark-copy-synthetic-view = 実フォルダーでない一覧は写せません
@@ -735,6 +738,11 @@ shortcut-special-search = 検索モード（search:// の結果一覧へ）
 shortcut-special-palette = コマンドパレット
 shortcut-special-incremental-search = インクリメンタルサーチ（同じ文字で次のマッチへ）
 shortcut-special-incremental-search-back = 逆方向インクリメンタルサーチ
+shortcut-special-isearch-move = 前 / 次の一致へ移動
+shortcut-special-isearch-mark-all = 一致する項目をすべてマーク
+shortcut-special-isearch-match-mode = 前方一致 / 部分一致を切り替え
+shortcut-special-isearch-marked-only = マークした項目だけを対象にする（切り替え）
+shortcut-scope-isearch = インクリメンタルサーチ中
 shortcut-special-cloud-manage = クラウド接続の管理
 shortcut-special-exit-confirm = 終了確認ダイアログを表示
 shortcut-special-word-delete = 直前のパスセグメントを削除
@@ -1303,6 +1311,11 @@ label-checkbox = チェックボックス
 
 # ステータスバー検索
 status-search = 検索: {$query}
+# 検索中だけの操作（#2293）: 一致方式・マークサーチのトグルで検索中の表示にタグを差し込む。
+status-search-tagged = 検索 [{$tags}]: {$query}
+status-search-tag-substring = 部分一致
+status-search-tag-marked = マークのみ
+status-search-tag-separator = ・
 
 # ディレクトリのファイルサイズ表示
 file-size-dir = <DIR>

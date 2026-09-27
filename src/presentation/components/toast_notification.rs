@@ -1136,6 +1136,9 @@ mod tests {
             ("toast-mark-restore-none", false),
             ("toast-mark-range-no-anchor", false),
             ("toast-mark-similar-no-cursor", false),
+            // #2293: インクリメンタルサーチの検索専用操作（全マーク・マークサーチトグル）。
+            ("toast-isearch-mark-none", false),
+            ("toast-isearch-no-marks", false),
             ("toast-mark-copy-needs-dual", false),
             ("toast-mark-copy-synthetic-view", false),
             ("toast-mark-copy-none", false),

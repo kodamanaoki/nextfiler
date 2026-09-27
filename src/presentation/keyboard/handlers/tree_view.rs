@@ -52,6 +52,20 @@ impl KeyHandler for TreeViewKeyHandler {
         // リストと同じ（#1575）。`scope` が違うので、`Left` を一覧用コマンドへ割り当てても
         // ツリーの折りたたみは生き残る。
         if self.is_tree_navigation_key(vkey) {
+            // 検索中の `↑`/`↓`（修飾なし）は、該当の移動（#2293）としてメインウィンドウへ
+            // 転送する——コントロール既定のカーソル移動より優先する（`ListViewKeyHandler` と
+            // 同じ分岐）。
+            if state.ui.search_state.is_searching
+                && crate::presentation::keyboard::search::forwards_during_search(
+                    vkey,
+                    ctrl_pressed,
+                    shift_pressed(provider),
+                    false,
+                )
+            {
+                send_key_event_via(provider, self.main_hwnd, vkey);
+                return true;
+            }
             if crate::presentation::keyboard::key_mapping::intercept_pass_through_key(
                 vkey,
                 ctrl_pressed,
@@ -97,6 +111,74 @@ mod tests {
         VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F5, VK_F7, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN,
         VK_RIGHT, VK_SPACE, VK_UP,
     };
+
+    /// 検索中の `↑`/`↓`（修飾なし）は、ツリーにフォーカスがあっても該当移動として転送する
+    /// （#2293 セルフレビュー medium）。検索していなければ従来どおり素通し。`Shift+↓`
+    /// （範囲選択）は検索中でも素通しのまま（`list_view` の
+    /// `search_arrow_keys_are_forwarded_only_when_searching_and_unmodified` と対）。
+    #[test]
+    fn search_arrow_keys_are_forwarded_only_when_searching_and_unmodified() {
+        let cases: &[(u16, bool, bool, Outcome, &str)] = &[
+            (
+                VK_UP.0,
+                false,
+                true,
+                Outcome::Forward(VK_UP.0),
+                "検索中の↑は該当移動へ転送",
+            ),
+            (
+                VK_DOWN.0,
+                false,
+                true,
+                Outcome::Forward(VK_DOWN.0),
+                "検索中の↓は該当移動へ転送",
+            ),
+            (
+                VK_UP.0,
+                false,
+                false,
+                Outcome::PassThrough,
+                "検索していなければ従来どおり素通し",
+            ),
+            (
+                VK_DOWN.0,
+                false,
+                false,
+                Outcome::PassThrough,
+                "検索していなければ従来どおり素通し",
+            ),
+        ];
+
+        for (vkey, ctrl, is_searching, expected, why) in cases {
+            let got = press(*vkey, *ctrl, *is_searching);
+            assert_eq!(
+                got, *expected,
+                "vkey={vkey:#x} ctrl={ctrl} searching={is_searching}: {why}"
+            );
+        }
+    }
+
+    /// 検索中でも `Shift+↓`（範囲選択）は素通しのまま（修飾なしだけが転送対象）。
+    #[test]
+    fn search_down_with_shift_stays_pass_through_while_searching() {
+        let main_hwnd = test_hwnd(1);
+        let tree_hwnd = test_hwnd(2);
+        let mut state = create_test_state();
+        state.ui.search_state.is_searching = true;
+        let provider = RecordingProvider::new();
+        provider.press_shift();
+        let handler = TreeViewKeyHandler::new(main_hwnd);
+        let msg = key_msg(tree_hwnd, VK_DOWN.0);
+        let got = outcome_of(
+            handler.handle(VK_DOWN.0, false, &state, &msg, &provider),
+            provider.take_sent(),
+        );
+        assert_eq!(
+            got,
+            Outcome::PassThrough,
+            "検索中でも Shift+↓ は範囲選択のまま素通しする"
+        );
+    }
 
     /// ツリーにフォーカスがある状態でキー 1 打を通す。
     fn press(vkey: u16, ctrl: bool, is_searching: bool) -> Outcome {

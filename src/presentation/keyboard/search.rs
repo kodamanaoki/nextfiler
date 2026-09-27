@@ -1,9 +1,13 @@
 use super::KeyboardHandler;
 use super::binding::{self, Chord, IncrementalSearchKeys, SearchDirection};
-use crate::presentation::windows::window_state::{RolesController, SearchController, WindowState};
+use crate::presentation::components::toast_notification::ToastOptions;
+use crate::presentation::windows::window_state::{
+    RolesController, SearchController, StatusUiController, WindowState,
+};
 use windows::Win32::Foundation::LRESULT;
+use windows::Win32::UI::Input::KeyboardAndMouse::{VK_DOWN, VK_SPACE, VK_TAB, VK_UP};
 
-/// `handle_search` が chord から取るべき振る舞い（#1380）。
+/// `handle_search` が chord から取るべき振る舞い（#1380 / #2293）。
 ///
 /// 起動修飾は [`IncrementalSearchKeys`] で設定から決まるため、`Ctrl` を直に見ていた頃の分岐
 /// （正方向 / 逆方向 / 文字追加 / 対象外）を、実効値を引数に取る純関数へ切り出した
@@ -16,16 +20,78 @@ enum IsearchAction {
     Backward,
     /// 検索中の照合語への文字追加。
     Append,
+    /// 該当する行を全マーク（`Ctrl+Space`、#2293）。
+    MarkAll,
+    /// 次の該当へ移動（`↓`、#2293）。
+    NextHit,
+    /// 前の該当へ移動（`↑`、#2293）。
+    PrevHit,
+    /// 一致方式のトグル（`Tab`、#2293）。
+    ToggleMatchMode,
+    /// マークサーチのトグル（`Shift+Space`、#2293）。
+    ToggleMarkedOnly,
     /// インクリメンタルサーチ対象外（`handler.rs` の検索終了処理へ委ねる）。
     None,
 }
 
-/// `chord` と実効起動修飾 `keys`・検索中かどうか `is_searching` から [`IsearchAction`] を返す。
+/// 検索中だけ効く操作（#2293、上表）の chord 判定。修飾が完全に一致したときだけ返す
+/// （例えば `Ctrl+Shift+Space` はどちらの操作とも一致せず `None`）。
+fn search_ops_action(chord: Chord) -> Option<IsearchAction> {
+    match chord.key {
+        k if k == VK_SPACE.0 => {
+            if chord.ctrl && !chord.shift && !chord.alt {
+                Some(IsearchAction::MarkAll)
+            } else if chord.shift && !chord.ctrl && !chord.alt {
+                Some(IsearchAction::ToggleMarkedOnly)
+            } else {
+                None
+            }
+        }
+        k if k == VK_TAB.0 && !chord.ctrl && !chord.shift && !chord.alt => {
+            Some(IsearchAction::ToggleMatchMode)
+        }
+        k if k == VK_UP.0 && !chord.ctrl && !chord.shift && !chord.alt => {
+            Some(IsearchAction::PrevHit)
+        }
+        k if k == VK_DOWN.0 && !chord.ctrl && !chord.shift && !chord.alt => {
+            Some(IsearchAction::NextHit)
+        }
+        _ => None,
+    }
+}
+
+/// 検索中、`ListViewKeyHandler` の素通し集合（矢印キー等）のうち、コントロール既定より
+/// 検索の該当移動（`↑`/`↓`）を優先してメインウィンドウへ転送すべきキーか（#2293）。
 ///
-/// A〜Z 以外は常に `None`。起動キー（`keys.direction` が `Some`）ならその方向。起動キーで
-/// なければ、検索中かつ `Ctrl`/`Alt` を伴わない打鍵（修飾なし or `Shift` だけ）だけを文字追加
-/// として扱う——`Ctrl` や `Alt` を伴う非起動 chord（例: `Ctrl+Alt+K`）は検索中でも追加しない。
-fn isearch_action(chord: Chord, keys: IncrementalSearchKeys, is_searching: bool) -> IsearchAction {
+/// 修飾なしの `VK_UP` / `VK_DOWN` だけが対象——`Shift+↓`（範囲選択）は従来どおりリストの
+/// 既定へ素通しする。
+pub fn forwards_during_search(vkey: u16, ctrl: bool, shift: bool, alt: bool) -> bool {
+    (vkey == VK_UP.0 || vkey == VK_DOWN.0) && !ctrl && !shift && !alt
+}
+
+/// `chord` と実効起動修飾 `keys`・検索中かどうか `is_searching`・一覧/ツリーにフォーカスが
+/// あるか `in_view_focus` から [`IsearchAction`] を返す。
+///
+/// 検索中かつ `in_view_focus` のときは、上表の検索専用操作（`Ctrl+Space` 等）を A〜Z の判定より
+/// 先に見る——これらは英字ではないため、先に絞ると必ず `None` に落ちてしまう。
+///
+/// それ以外は従来どおり: A〜Z 以外は常に `None`。起動キー（`keys.direction` が `Some`）なら
+/// その方向。起動キーでなければ、検索中かつ `Ctrl`/`Alt` を伴わない打鍵（修飾なし or `Shift`
+/// だけ）だけを文字追加として扱う——`Ctrl` や `Alt` を伴う非起動 chord（例: `Ctrl+Alt+K`）は
+/// 検索中でも追加しない。
+fn isearch_action(
+    chord: Chord,
+    keys: IncrementalSearchKeys,
+    is_searching: bool,
+    in_view_focus: bool,
+) -> IsearchAction {
+    if is_searching
+        && in_view_focus
+        && let Some(action) = search_ops_action(chord)
+    {
+        return action;
+    }
+
     if !(0x41..=0x5A).contains(&chord.key) {
         return IsearchAction::None;
     }
@@ -48,6 +114,7 @@ impl KeyboardHandler {
         state: &mut WindowState,
         window: windows::Win32::Foundation::HWND,
         chord: Chord,
+        in_view_focus: bool,
     ) -> Option<LRESULT> {
         let c = (chord.key as u8) as char;
 
@@ -55,8 +122,60 @@ impl KeyboardHandler {
             chord,
             binding::isearch_keys(),
             state.ui.search_state.is_searching,
+            in_view_focus,
         ) {
             IsearchAction::None => None,
+            // 該当する行を全マーク（`Ctrl+Space`、#2293）。
+            IsearchAction::MarkAll => {
+                let hits = Self::mark_all_hits(state);
+                if hits == 0 {
+                    Self::show_isearch_toast(state, crate::fl!("toast-isearch-mark-none"));
+                } else {
+                    StatusUiController::update_status_bar(state);
+                    // Part 0 は検索中かどうかを見ずに件数/選択を書くので、検索表示が消える。
+                    // ここで検索側の表示へ書き戻す。
+                    SearchController::show_search_status(state);
+                }
+                SearchController::restart_timer(window);
+                Some(LRESULT(0))
+            }
+            // 次の該当へ移動（`↓`、#2293）。既存の次項目サーチと同じ `last_match_index` 基準・
+            // ラップアラウンド。
+            IsearchAction::NextHit => {
+                state.ui.search_state.last_input = std::time::Instant::now();
+                Self::perform_search_and_jump(state, true);
+                SearchController::restart_timer(window);
+                Some(LRESULT(0))
+            }
+            // 前の該当へ移動（`↑`、#2293）。
+            IsearchAction::PrevHit => {
+                state.ui.search_state.last_input = std::time::Instant::now();
+                Self::perform_search_and_jump_backward(state, true);
+                SearchController::restart_timer(window);
+                Some(LRESULT(0))
+            }
+            // 一致方式のトグル（`Tab`、#2293）。その検索の間だけの一時切り替え。
+            IsearchAction::ToggleMatchMode => {
+                state.ui.search_state.toggle_match_mode();
+                Self::reconcile_search_cursor_after_toggle(state);
+                SearchController::restart_timer(window);
+                Some(LRESULT(0))
+            }
+            // マークサーチのトグル（`Shift+Space`、#2293）。オンにしようとした時点でマークが
+            // 1 つも無ければ断り、切り替えない（オフへ戻すのは常に可）。
+            IsearchAction::ToggleMarkedOnly => {
+                if state.ui.search_state.marked_only() {
+                    state.ui.search_state.set_marked_only(false);
+                    Self::reconcile_search_cursor_after_toggle(state);
+                } else if Self::active_list_has_any_marks(state) {
+                    state.ui.search_state.set_marked_only(true);
+                    Self::reconcile_search_cursor_after_toggle(state);
+                } else {
+                    Self::show_isearch_toast(state, crate::fl!("toast-isearch-no-marks"));
+                }
+                SearchController::restart_timer(window);
+                Some(LRESULT(0))
+            }
             IsearchAction::Append => {
                 Self::handle_search_input(state, window, c);
                 Some(LRESULT(0))
@@ -70,16 +189,7 @@ impl KeyboardHandler {
                     // 前項目サーチ: 現在位置より前のマッチへ移動
                     state.ui.search_state.last_input = std::time::Instant::now();
                     Self::perform_search_and_jump_backward(state, true);
-                    use crate::presentation::constants::{time, timer};
-                    use windows::Win32::UI::WindowsAndMessaging::SetTimer;
-                    unsafe {
-                        let _ = SetTimer(
-                            Some(window),
-                            timer::SEARCH_TIMER_ID,
-                            time::SEARCH_RESET_TIMEOUT.as_millis() as u32,
-                            None,
-                        );
-                    }
+                    SearchController::restart_timer(window);
                 } else {
                     // 新規逆方向検索: 現在カーソル位置の1つ前から逆順に検索
                     let current_focused_index = {
@@ -107,16 +217,7 @@ impl KeyboardHandler {
                     state.ui.search_state.last_input = std::time::Instant::now();
                     Self::perform_search_and_jump(state, true);
                     // タイマーリセットのために再設定
-                    use crate::presentation::constants::{time, timer};
-                    use windows::Win32::UI::WindowsAndMessaging::SetTimer;
-                    unsafe {
-                        let _ = SetTimer(
-                            Some(window),
-                            timer::SEARCH_TIMER_ID,
-                            time::SEARCH_RESET_TIMEOUT.as_millis() as u32,
-                            None,
-                        );
-                    }
+                    SearchController::restart_timer(window);
                 } else {
                     // 現在の項目が既に新しいクエリへ該当するなら、その**次**のマッチへ飛ぶ。
                     //
@@ -134,17 +235,17 @@ impl KeyboardHandler {
                             .as_ref()
                             .and_then(|lv| lv.get_focused_item_index())
                     };
-                    let start_from_current = current_focused_index
-                        .and_then(|idx| {
-                            let active_pane = &state.ui.pane_manager.panes
-                                [state.ui.pane_manager.active_pane_index()];
-                            active_pane
-                                .active_tab()
-                                .list_view
-                                .as_ref()
-                                .and_then(|lv| lv.item_at(idx as usize))
-                        })
-                        .is_some_and(|item| state.ui.search_state.matches(&item.name));
+                    let start_from_current = current_focused_index.is_some_and(|idx| {
+                        let active_pane =
+                            &state.ui.pane_manager.panes[state.ui.pane_manager.active_pane_index()];
+                        active_pane
+                            .active_tab()
+                            .list_view
+                            .as_ref()
+                            .is_some_and(|lv| {
+                                SearchController::is_hit(state, lv.as_ref(), idx as usize)
+                            })
+                    });
 
                     if start_from_current {
                         state.ui.search_state.last_match_index = current_focused_index;
@@ -208,28 +309,10 @@ impl KeyboardHandler {
         };
 
         if let Some(index) = SearchController::find_matching_item_before(state, start_from) {
-            let pane_index = state.ui.pane_manager.active_pane_index();
-            if let Some(lv) = &state.ui.pane_manager.panes[pane_index]
-                .active_tab()
-                .list_view
-            {
-                lv.clear_all_selection_and_focus();
-                lv.set_selected_item(index);
-                lv.ensure_visible(index);
-            }
-            // 一致行が遠ければ `ensure_visible` で大きくスクロールする。ビューはこのプログラム的
-            // スクロールを親へ通知しないため、現れた行のアイコン／サムネイル解決をここで投入する
-            // （#1116）。ビューの借用を手放した後に呼ぶ。
-            RolesController::update_roles_viewport_for_active_tab(state, pane_index);
-            state.ui.search_state.last_match_index = Some(index);
+            Self::apply_jump(state, index);
         }
 
-        if let Some(sb) = &state.ui.ui_components.status_bar {
-            sb.set_text(&crate::fl!(
-                "status-search",
-                query = state.ui.search_state.query().to_string()
-            ));
-        }
+        SearchController::show_search_status(state);
         SearchController::sync_highlight(state);
     }
 
@@ -245,27 +328,120 @@ impl KeyboardHandler {
         };
 
         if let Some(index) = SearchController::find_matching_item_from(state, start_from) {
-            let pane_index = state.ui.pane_manager.active_pane_index();
-            if let Some(lv) = &state.ui.pane_manager.panes[pane_index]
-                .active_tab()
-                .list_view
-            {
-                lv.clear_all_selection_and_focus();
-                lv.set_selected_item(index);
-                lv.ensure_visible(index);
-            }
-            // 逆方向と同じく、ジャンプで現れた行のロール解決を投入する（#1116）。
-            RolesController::update_roles_viewport_for_active_tab(state, pane_index);
-            state.ui.search_state.last_match_index = Some(index);
+            Self::apply_jump(state, index);
         }
 
-        if let Some(sb) = &state.ui.ui_components.status_bar {
-            sb.set_text(&crate::fl!(
-                "status-search",
-                query = state.ui.search_state.query().to_string()
-            ));
-        }
+        SearchController::show_search_status(state);
         SearchController::sync_highlight(state);
+    }
+
+    /// ジャンプ先へカーソルを移す（ハイライト選択・可視化・ロール解決の投入・
+    /// `last_match_index` の更新、#2293）。前方 / 後方の走査ジャンプと、検索専用操作
+    /// （一致方式・マークサーチのトグル後の移動）が共通で使う。
+    ///
+    /// **ビューの借用を手放した後に** [`RolesController::update_roles_viewport_for_active_tab`]
+    /// を呼ぶこと——`ensure_visible` はスクロールを親へ通知しないため、現れた行のロール解決
+    /// （アイコン／サムネイル）をここで明示的に投入する必要がある（#1116）。
+    fn apply_jump(state: &mut WindowState, index: i32) {
+        let pane_index = state.ui.pane_manager.active_pane_index();
+        if let Some(lv) = &state.ui.pane_manager.panes[pane_index]
+            .active_tab()
+            .list_view
+        {
+            lv.clear_all_selection_and_focus();
+            lv.set_selected_item(index);
+            lv.ensure_visible(index);
+        }
+        RolesController::update_roles_viewport_for_active_tab(state, pane_index);
+        state.ui.search_state.last_match_index = Some(index);
+    }
+
+    /// アクティブペインの一覧で、現在の該当条件（`SearchController::is_hit`）に該当する行を
+    /// 全マークする（`Ctrl+Space`、#2293）。既存のチェックは保持したまま加算する（`..` は
+    /// [`ItemListController::on_mark_indices`] が除外）。
+    ///
+    /// **判定は行（表示順インデックス）で行う**——名前で照合すると、`search://` のように
+    /// 複数フォルダーを平坦化するビューでは同名の非該当行までマークされる
+    /// （[`specs.rs`](crate::presentation::components::specs) の規約: 同一ペイン内の照合を
+    /// 名前でやらない）。
+    ///
+    /// 戻り値は該当した行数（0 なら呼び出し側がトーストで断る）。
+    ///
+    /// [`ItemListController::on_mark_indices`]:
+    ///     crate::presentation::itemviews::controller::ItemListController::on_mark_indices
+    fn mark_all_hits(state: &mut WindowState) -> usize {
+        let pane_index = state.ui.pane_manager.active_pane_index();
+        let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
+            return 0;
+        };
+        let Some(lv) = pane.active_tab().list_view.as_ref() else {
+            return 0;
+        };
+        let item_count = lv.get_item_count().max(0) as usize;
+
+        let indices: Vec<usize> = (0..item_count)
+            .filter(|&i| SearchController::is_hit(state, lv.as_ref(), i))
+            .collect();
+        if indices.is_empty() {
+            return 0;
+        }
+
+        lv.mark_indices(&indices)
+    }
+
+    /// アクティブペインの一覧にチェック済みの行が 1 つでもあるか（`Shift+Space` を
+    /// オンにできるかの判定、#2293）。
+    fn active_list_has_any_marks(state: &WindowState) -> bool {
+        state
+            .ui
+            .pane_manager
+            .panes
+            .get(state.ui.pane_manager.active_pane_index())
+            .and_then(|pane| pane.active_tab().list_view.as_ref())
+            .is_some_and(|lv| lv.has_any_checked())
+    }
+
+    /// 一致方式・マークサーチのトグル後にカーソルを合わせ直す（#2293）。
+    ///
+    /// カーソル行（[`get_focused_item_index`](crate::presentation::components::specs::ListViewOperation::get_focused_item_index)）
+    /// が新条件でも該当するなら動かさず `last_match_index` だけそこへ揃える。該当しなければ
+    /// カーソルの次から順方向に探して移動する。どれも該当しなければ動かさない
+    /// （クエリは保つ・1 文字リセットしない）。最後に状態バー表示とハイライトを追随させる。
+    fn reconcile_search_cursor_after_toggle(state: &mut WindowState) {
+        let pane_index = state.ui.pane_manager.active_pane_index();
+        let cursor_index = state.ui.pane_manager.panes[pane_index]
+            .active_tab()
+            .list_view
+            .as_ref()
+            .and_then(|lv| lv.get_focused_item_index());
+
+        let still_hit = match (
+            cursor_index,
+            state.ui.pane_manager.panes[pane_index]
+                .active_tab()
+                .list_view
+                .as_ref(),
+        ) {
+            (Some(idx), Some(lv)) => SearchController::is_hit(state, lv.as_ref(), idx as usize),
+            _ => false,
+        };
+
+        if still_hit {
+            state.ui.search_state.last_match_index = cursor_index;
+        } else if let Some(index) = SearchController::find_matching_item_from(state, cursor_index) {
+            Self::apply_jump(state, index);
+        }
+        // どれも該当しなければ動かさない（クエリは保つ）。
+
+        SearchController::show_search_status(state);
+        SearchController::sync_highlight(state);
+    }
+
+    /// 検索中の操作を断ったときのトースト表示（#2293）。
+    fn show_isearch_toast(state: &mut WindowState, message: String) {
+        if let Some(toast) = &mut state.ui.toast_manager {
+            toast.show(ToastOptions::info(message));
+        }
     }
 
     pub fn handle_search_input(
@@ -276,16 +452,7 @@ impl KeyboardHandler {
         let c_lower = c.to_ascii_lowercase();
 
         // タイマーリセット
-        use crate::presentation::constants::{time, timer};
-        use windows::Win32::UI::WindowsAndMessaging::SetTimer;
-        unsafe {
-            let _ = SetTimer(
-                Some(window),
-                timer::SEARCH_TIMER_ID,
-                time::SEARCH_RESET_TIMEOUT.as_millis() as u32,
-                None,
-            );
-        }
+        SearchController::restart_timer(window);
 
         // 辞書は `Arc` で取り出してから渡す（`search_state` の可変借用と同居させるため）。
         let dict = state.ui.migemo.dictionary();
@@ -435,6 +602,7 @@ mod migemo_wiring_tests {
                 shift: false,
                 alt: false,
             },
+            true,
         );
 
         assert_eq!(
@@ -460,6 +628,7 @@ mod migemo_wiring_tests {
                 shift: false,
                 alt: false,
             },
+            true,
         );
         for &c in b"ESSAN" {
             KeyboardHandler::handle_search(
@@ -471,6 +640,7 @@ mod migemo_wiring_tests {
                     shift: false,
                     alt: false,
                 },
+                true,
             );
         }
     }
@@ -1016,6 +1186,72 @@ mod search_highlight_wiring_tests {
         );
         assert!(current(&handle).is_none(), "検索元にハイライトが残っている");
     }
+
+    /// マークサーチのトグル（`Shift+Space`、#2293 M2）でアクティブビューへ `marked_only=true`
+    /// が配られ、`end_search` で `false`（かつ照合器も `None`）へ戻ること。
+    #[test]
+    fn marked_only_toggle_is_wired_to_highlight() {
+        let mut state = create_test_state();
+        let mock = MockListView::new();
+        mock.set_viewport(0, 10);
+        let matcher_handle = mock.search_highlight.clone();
+        let marked_only_handle = mock.search_highlight_marked_only.clone();
+        state.ui.pane_manager.panes[0].tabs[0].list_view = Some(Box::new(mock));
+        enable_role_resolve_jobs(&mut state);
+        crate::presentation::windows::window_state::DirectoryListingController::apply_items_to_pane(
+            &mut state,
+            0,
+            vec![item("alpha.txt"), item("bravo.txt")],
+            None,
+            true,
+        )
+        .expect("apply_items_to_pane should succeed");
+
+        let window = HWND::default();
+        SearchController::start_search(&mut state, window, 'a');
+        KeyboardHandler::perform_search_and_jump(&mut state, false);
+        assert!(
+            !*marked_only_handle.lock().unwrap(),
+            "前提: トグル前は marked_only=false"
+        );
+
+        // 該当行を 1 つマークしてからトグル（マークが無いと切り替わらない、M1）。
+        state.ui.pane_manager.panes[0]
+            .active_tab()
+            .list_view
+            .as_ref()
+            .expect("一覧がある")
+            .toggle_selection(0);
+        KeyboardHandler::handle_search(
+            &mut state,
+            window,
+            Chord {
+                key: VK_SPACE.0,
+                ctrl: false,
+                shift: true,
+                alt: false,
+            },
+            true,
+        );
+        assert!(
+            state.ui.search_state.marked_only(),
+            "前提: トグルでマークサーチ ON になっている"
+        );
+        assert!(
+            *marked_only_handle.lock().unwrap(),
+            "トグル後、アクティブビューへ marked_only=true が配られていない"
+        );
+
+        SearchController::end_search(&mut state, window);
+        assert!(
+            !*marked_only_handle.lock().unwrap(),
+            "end_search 後、marked_only が false へ戻っていない"
+        );
+        assert!(
+            matcher_handle.lock().unwrap().is_none(),
+            "end_search 後は照合器も None へ戻る"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -1139,32 +1375,32 @@ mod isearch_action_tests {
         let default_keys = IncrementalSearchKeys::default();
 
         assert_eq!(
-            isearch_action(chord(KEY_K, true, false, false), default_keys, false),
+            isearch_action(chord(KEY_K, true, false, false), default_keys, false, true),
             IsearchAction::Forward,
             "既定の Ctrl+K は正方向起動"
         );
         assert_eq!(
-            isearch_action(chord(KEY_K, true, true, false), default_keys, false),
+            isearch_action(chord(KEY_K, true, true, false), default_keys, false, true),
             IsearchAction::Backward,
             "既定の Ctrl+Shift+K は逆方向起動"
         );
         assert_eq!(
-            isearch_action(chord(KEY_K, true, false, true), default_keys, true),
+            isearch_action(chord(KEY_K, true, false, true), default_keys, true, true),
             IsearchAction::None,
             "Ctrl+Alt+K はどちらの起動キーとも一致せず、検索中でも追加しない"
         );
         assert_eq!(
-            isearch_action(chord(KEY_K, false, false, false), default_keys, true),
+            isearch_action(chord(KEY_K, false, false, false), default_keys, true, true),
             IsearchAction::Append,
             "検索中の修飾なし K は照合語へ追加"
         );
         assert_eq!(
-            isearch_action(chord(KEY_K, false, true, false), default_keys, true),
+            isearch_action(chord(KEY_K, false, true, false), default_keys, true, true),
             IsearchAction::Append,
             "検索中の Shift+K も追加（Shift だけなら Ctrl/Alt を伴わない）"
         );
         assert_eq!(
-            isearch_action(chord(KEY_K, false, false, false), default_keys, false),
+            isearch_action(chord(KEY_K, false, false, false), default_keys, false, true),
             IsearchAction::None,
             "非検索中の修飾なし K は対象外"
         );
@@ -1175,17 +1411,17 @@ mod isearch_action_tests {
             backward: Some(modifiers(false, true, true)),
         };
         assert_eq!(
-            isearch_action(chord(KEY_K, false, false, true), alt_keys, false),
+            isearch_action(chord(KEY_K, false, false, true), alt_keys, false, true),
             IsearchAction::Forward,
             "Alt 設定では Alt+K が正方向起動"
         );
         assert_eq!(
-            isearch_action(chord(KEY_K, true, false, false), alt_keys, false),
+            isearch_action(chord(KEY_K, true, false, false), alt_keys, false, true),
             IsearchAction::None,
             "Alt 設定では Ctrl+K はもう起動キーでない"
         );
         assert_eq!(
-            isearch_action(chord(KEY_K, true, false, false), alt_keys, true),
+            isearch_action(chord(KEY_K, true, false, false), alt_keys, true, true),
             IsearchAction::None,
             "Alt 設定の検索中でも Ctrl+K は追加しない（Ctrl を伴うため）"
         );
@@ -1196,14 +1432,530 @@ mod isearch_action_tests {
             backward: None,
         };
         assert_eq!(
-            isearch_action(chord(KEY_K, false, true, false), shift_keys, false),
+            isearch_action(chord(KEY_K, false, true, false), shift_keys, false, true),
             IsearchAction::Forward,
             "Shift 設定では Shift+K が正方向起動"
         );
         assert_eq!(
-            isearch_action(chord(KEY_K, false, true, false), shift_keys, true),
+            isearch_action(chord(KEY_K, false, true, false), shift_keys, true, true),
             IsearchAction::Forward,
             "検索中でも起動キーそのものは常に起動として扱う（Append にならない）"
+        );
+    }
+}
+
+#[cfg(test)]
+mod search_ops_action_tests {
+    //! 検索専用操作（#2293）の chord → [`IsearchAction`] 判定。
+
+    use super::*;
+
+    fn chord(key: u16, ctrl: bool, shift: bool, alt: bool) -> Chord {
+        Chord {
+            key,
+            ctrl,
+            shift,
+            alt,
+        }
+    }
+
+    #[test]
+    fn isearch_action_in_search_ops_table() {
+        let keys = IncrementalSearchKeys::default();
+        let cases: &[(u16, bool, bool, bool, IsearchAction, &str)] = &[
+            (
+                VK_SPACE.0,
+                true,
+                false,
+                false,
+                IsearchAction::MarkAll,
+                "Ctrl+Space は全マーク",
+            ),
+            (
+                VK_SPACE.0,
+                false,
+                true,
+                false,
+                IsearchAction::ToggleMarkedOnly,
+                "Shift+Space はマークサーチのトグル",
+            ),
+            (
+                VK_TAB.0,
+                false,
+                false,
+                false,
+                IsearchAction::ToggleMatchMode,
+                "Tab は一致方式のトグル",
+            ),
+            (
+                VK_UP.0,
+                false,
+                false,
+                false,
+                IsearchAction::PrevHit,
+                "↑ は前の該当",
+            ),
+            (
+                VK_DOWN.0,
+                false,
+                false,
+                false,
+                IsearchAction::NextHit,
+                "↓ は次の該当",
+            ),
+            // --- 対照: 修飾が完全一致しないものは None ---
+            //
+            // ここでの `None` は「検索終了処理へ落ちる」ことを意味しない。修飾付きの ↑/↓ は
+            // `forwards_during_search` が偽になるため一覧/ツリーの既定へ素通しされ、そもそも
+            // ここ（`isearch_action`）へ届かない。この表は「届いた場合でも検索専用操作には
+            // ならない」ことだけを見る。
+            (
+                VK_DOWN.0,
+                true,
+                false,
+                false,
+                IsearchAction::None,
+                "Ctrl+↓ は検索専用操作に一致しない",
+            ),
+            (
+                VK_DOWN.0,
+                false,
+                true,
+                false,
+                IsearchAction::None,
+                "Shift+↓ は検索専用操作に一致しない",
+            ),
+            (
+                VK_TAB.0,
+                false,
+                true,
+                false,
+                IsearchAction::None,
+                "Shift+Tab は対象外",
+            ),
+            (
+                VK_SPACE.0,
+                true,
+                true,
+                false,
+                IsearchAction::None,
+                "Ctrl+Shift+Space は対象外",
+            ),
+        ];
+
+        for (key, ctrl, shift, alt, expected, why) in cases {
+            assert_eq!(
+                isearch_action(chord(*key, *ctrl, *shift, *alt), keys, true, true),
+                *expected,
+                "{why}"
+            );
+        }
+
+        // 対照: 検索中でない・一覧/ツリーにフォーカスが無ければどちらも None。
+        assert_eq!(
+            isearch_action(chord(VK_SPACE.0, true, false, false), keys, false, true),
+            IsearchAction::None,
+            "検索中でなければ対象外"
+        );
+        assert_eq!(
+            isearch_action(chord(VK_SPACE.0, true, false, false), keys, true, false),
+            IsearchAction::None,
+            "一覧/ツリーにフォーカスが無ければ対象外"
+        );
+    }
+}
+
+#[cfg(test)]
+mod search_ops_tests {
+    //! 検索中だけ効く操作（#2293）の end-to-end。`KeyboardHandler::handle_search` を通す。
+
+    use super::*;
+    use crate::application::incremental_matcher::IncrementalMatchMode;
+    use crate::domain::FileItem;
+    use crate::domain::file_system::FileType;
+    use crate::presentation::windows::window_state::pane_test_support::{
+        create_test_state, seed_list_with_viewport,
+    };
+    use std::path::PathBuf;
+    use windows::Win32::Foundation::HWND;
+
+    fn item(name: &str) -> FileItem {
+        FileItem::new(
+            name.to_string(),
+            PathBuf::from(format!("C:\\{name}")),
+            FileType::File,
+            0,
+            None,
+            0,
+        )
+    }
+
+    fn parent_dir() -> FileItem {
+        FileItem::new(
+            "..".to_string(),
+            PathBuf::from(".."),
+            FileType::ParentDir,
+            0,
+            None,
+            0,
+        )
+    }
+
+    /// 一覧にフォーカスがある想定で 1 打を通す。
+    fn press(state: &mut WindowState, key: u16, ctrl: bool, shift: bool) -> Option<LRESULT> {
+        KeyboardHandler::handle_search(
+            state,
+            HWND::default(),
+            Chord {
+                key,
+                ctrl,
+                shift,
+                alt: false,
+            },
+            true,
+        )
+    }
+
+    #[test]
+    fn down_up_move_between_hits_and_keep_searching() {
+        let mut state = create_test_state();
+        seed_list_with_viewport(
+            &mut state,
+            vec![
+                item("a1.txt"),
+                item("b.txt"),
+                item("a2.txt"),
+                item("a3.txt"),
+            ],
+            10,
+        );
+
+        // 既存の次項目/前項目サーチと同じ `last_match_index` 基準で動くことを見る。
+        // 現在位置は a1.txt（idx0）にいる想定。
+        state.ui.search_state.is_searching = true;
+        state.ui.search_state.set_query("a", None);
+        state.ui.search_state.last_match_index = Some(0);
+
+        press(&mut state, VK_DOWN.0, false, false);
+        assert_eq!(
+            state.ui.search_state.last_match_index,
+            Some(2),
+            "b.txt を飛ばして a2.txt へ"
+        );
+        assert!(state.ui.search_state.is_searching, "検索は継続する");
+
+        press(&mut state, VK_UP.0, false, false);
+        assert_eq!(
+            state.ui.search_state.last_match_index,
+            Some(0),
+            "前の該当（a1.txt）へ戻る"
+        );
+        assert!(state.ui.search_state.is_searching);
+    }
+
+    #[test]
+    fn ctrl_space_marks_all_hits_additively_and_skips_parent() {
+        let mut state = create_test_state();
+        seed_list_with_viewport(
+            &mut state,
+            vec![
+                parent_dir(),        // ".." -- 該当しても保護されマークされない
+                item("apple.txt"),   // 該当
+                item("banana"),      // 非該当（先にマーク済み）
+                item("avocado.txt"), // 該当
+            ],
+            10,
+        );
+
+        state.ui.pane_manager.panes[0]
+            .active_tab()
+            .list_view
+            .as_ref()
+            .expect("一覧がある")
+            .toggle_selection(2);
+
+        state.ui.search_state.is_searching = true;
+        state
+            .ui
+            .search_state
+            .set_match_mode(IncrementalMatchMode::Substring);
+        state.ui.search_state.set_query(".", None);
+
+        press(&mut state, VK_SPACE.0, true, false);
+
+        let lv = state.ui.pane_manager.panes[0]
+            .active_tab()
+            .list_view
+            .as_ref()
+            .expect("一覧がある");
+        assert!(
+            !lv.is_selected(0),
+            "`..` は該当しても保護されマークされない"
+        );
+        assert!(lv.is_selected(1), "apple.txt は該当してマークされる");
+        assert!(
+            lv.is_selected(2),
+            "既存マークの banana は加算後も保持される"
+        );
+        assert!(lv.is_selected(3), "avocado.txt は該当してマークされる");
+    }
+
+    /// 同名の行が 2 つある一覧（`search://` が複数フォルダーを平坦化した状況を模す）で、
+    /// マークサーチ中（Shift+Space）に片方だけマークして `Ctrl+Space` を押すと、未マークの
+    /// 方はマークされない。名前で照合すると両方ともマークされてしまう
+    /// （`ListViewOperation::mark_indices` regression、#2293 セルフレビュー medium）。
+    #[test]
+    fn mark_all_in_marked_only_does_not_touch_same_named_unhit_rows() {
+        let mut state = create_test_state();
+        seed_list_with_viewport(
+            &mut state,
+            vec![
+                FileItem::new(
+                    "x.txt".to_string(),
+                    PathBuf::from("C:\\a\\x.txt"),
+                    FileType::File,
+                    0,
+                    None,
+                    0,
+                ),
+                FileItem::new(
+                    "x.txt".to_string(),
+                    PathBuf::from("C:\\b\\x.txt"),
+                    FileType::File,
+                    0,
+                    None,
+                    0,
+                ),
+            ],
+            10,
+        );
+
+        // idx0（C:\a\x.txt）だけマークする。
+        state.ui.pane_manager.panes[0]
+            .active_tab()
+            .list_view
+            .as_ref()
+            .expect("一覧がある")
+            .toggle_selection(0);
+
+        // Ctrl+X で検索開始 → Shift+Space でマークサーチ ON → Ctrl+Space で全マーク。
+        press(&mut state, b'X' as u16, true, false);
+        press(&mut state, VK_SPACE.0, false, true);
+        assert!(
+            state.ui.search_state.marked_only(),
+            "前提: マークサーチ ON になっている"
+        );
+        press(&mut state, VK_SPACE.0, true, false);
+
+        let lv = state.ui.pane_manager.panes[0]
+            .active_tab()
+            .list_view
+            .as_ref()
+            .expect("一覧がある");
+        assert!(lv.is_selected(0), "既にマーク済みの idx0 は保持される");
+        assert!(
+            !lv.is_selected(1),
+            "同名でも未マークの idx1 はマークサーチ中の該当条件を満たさずマークされない\
+             （名前で照合すると誤ってマークされる）"
+        );
+    }
+
+    #[test]
+    fn mark_all_with_no_hit_changes_nothing() {
+        let mut state = create_test_state();
+        seed_list_with_viewport(&mut state, vec![item("alpha.txt"), item("bravo.txt")], 10);
+        state.ui.search_state.is_searching = true;
+        state.ui.search_state.set_query("zzz", None);
+
+        press(&mut state, VK_SPACE.0, true, false);
+
+        let lv = state.ui.pane_manager.panes[0]
+            .active_tab()
+            .list_view
+            .as_ref()
+            .expect("一覧がある");
+        assert!(!lv.is_selected(0));
+        assert!(!lv.is_selected(1));
+        assert!(state.ui.search_state.is_searching, "検索は継続する");
+    }
+
+    #[test]
+    fn tab_toggles_match_mode_only_for_this_search() {
+        let mut state = create_test_state();
+        // `zulu.txt` は "p" を含まない（一覧に入ると先頭行が自動選択されるため、選択済みの
+        // 行がトグル後の判定へ紛れ込まないよう避ける、#1405）。
+        seed_list_with_viewport(&mut state, vec![item("zulu.txt"), item("report.txt")], 10);
+        state
+            .ui
+            .search_state
+            .set_match_mode(IncrementalMatchMode::Prefix);
+
+        press(&mut state, b'P' as u16, true, false);
+        assert_eq!(
+            state.ui.search_state.last_match_index, None,
+            "前提: Prefix では p 始まりが無い"
+        );
+
+        press(&mut state, VK_TAB.0, false, false);
+        assert_eq!(
+            state.ui.search_state.match_mode(),
+            IncrementalMatchMode::Substring
+        );
+        assert_eq!(
+            state.ui.search_state.last_match_index,
+            Some(1),
+            "Substring で report.txt（p を含む）が該当し、そこへ移動する"
+        );
+
+        SearchController::end_search(&mut state, HWND::default());
+        assert_eq!(
+            state.ui.search_state.match_mode(),
+            IncrementalMatchMode::Prefix,
+            "end_search 後は設定（Prefix）へ戻る"
+        );
+    }
+
+    #[test]
+    fn marked_only_restricts_all_entry_points() {
+        let mut state = create_test_state();
+        seed_list_with_viewport(
+            &mut state,
+            vec![item("a1.txt"), item("other.txt"), item("a2.txt")],
+            10,
+        );
+        state.ui.search_state.set_query("a", None);
+
+        // 該当は idx0, idx2。後ろだけマークする。
+        state.ui.pane_manager.panes[0]
+            .active_tab()
+            .list_view
+            .as_ref()
+            .expect("一覧がある")
+            .toggle_selection(2);
+        state.ui.search_state.set_marked_only(true);
+
+        assert_eq!(
+            SearchController::find_matching_item_from(&state, None),
+            Some(2),
+            "未マークの idx0 を飛ばす"
+        );
+        assert_eq!(
+            SearchController::find_matching_item_before(&state, None),
+            Some(2),
+            "逆方向も同様"
+        );
+
+        let lv = state.ui.pane_manager.panes[0]
+            .active_tab()
+            .list_view
+            .as_ref()
+            .expect("一覧がある");
+        assert!(
+            !SearchController::is_hit(&state, lv.as_ref(), 0),
+            "該当するが未マークなので is_hit は false（検索開始時の現在項目チェックと共通）"
+        );
+        assert!(SearchController::is_hit(&state, lv.as_ref(), 2));
+    }
+
+    /// 検索中に別の文字で始め直しても（`start_search` が再度呼ばれても）一時切り替えは保つ
+    /// （#2293 セルフレビュー low）。`start_search` が `reset_session_overrides` を呼ばない
+    /// ことの意図を裏付ける——検索モードが続く限り、一致方式の一時切り替えは `end_search` まで
+    /// 保たれる。
+    #[test]
+    fn toggles_survive_restarting_with_another_letter() {
+        let mut state = create_test_state();
+        seed_list_with_viewport(&mut state, vec![item("alpha.txt"), item("bravo.txt")], 10);
+
+        press(&mut state, b'A' as u16, true, false); // Ctrl+A: 検索開始
+        assert!(state.ui.search_state.is_searching);
+
+        press(&mut state, VK_TAB.0, false, false); // Tab: 一致方式を Substring へ
+        assert_eq!(
+            state.ui.search_state.match_mode(),
+            IncrementalMatchMode::Substring,
+            "前提: トグルで Substring になっている"
+        );
+
+        // Ctrl+B: クエリが "b" で終わっていないので `start_search` が再度呼ばれ、別文字で
+        // 検索を始め直す。
+        press(&mut state, b'B' as u16, true, false);
+        assert!(state.ui.search_state.is_searching, "検索は継続している");
+        assert_eq!(
+            state.ui.search_state.match_mode(),
+            IncrementalMatchMode::Substring,
+            "別文字で始め直しても一時切り替えは保たれる"
+        );
+
+        SearchController::end_search(&mut state, HWND::default());
+        assert_eq!(
+            state.ui.search_state.match_mode(),
+            IncrementalMatchMode::Prefix,
+            "end_search で config の既定へ戻る"
+        );
+    }
+
+    #[test]
+    fn marked_only_refused_without_marks() {
+        let mut state = create_test_state();
+        seed_list_with_viewport(&mut state, vec![item("alpha.txt")], 10);
+        state.ui.search_state.is_searching = true;
+        state.ui.search_state.set_query("a", None);
+
+        press(&mut state, VK_SPACE.0, false, true);
+
+        assert!(
+            !state.ui.search_state.marked_only(),
+            "マークが 1 つも無いので切り替わらない"
+        );
+        assert!(state.ui.search_state.is_searching, "検索は継続する");
+    }
+
+    #[test]
+    fn toggle_keeps_cursor_when_still_hit_else_moves_forward() {
+        let mut state = create_test_state();
+        seed_list_with_viewport(
+            &mut state,
+            vec![
+                item("kite.txt"),      // idx0: "k" を含み Prefix/Substring どちらでも該当
+                item("other.txt"),     // idx1: どちらのクエリにも非該当
+                item("important.txt"), // idx2: "p" を含むが先頭ではない（Substring だけ該当）
+            ],
+            10,
+        );
+
+        // ケース A: トグル後もカーソル行が該当し続けるなら動かさない。
+        press(&mut state, b'K' as u16, true, false);
+        assert_eq!(
+            state.ui.search_state.last_match_index,
+            Some(0),
+            "前提: Ctrl+K で kite.txt に当たる"
+        );
+
+        press(&mut state, VK_TAB.0, false, false);
+        assert_eq!(
+            state.ui.search_state.match_mode(),
+            IncrementalMatchMode::Substring
+        );
+        assert_eq!(
+            state.ui.search_state.last_match_index,
+            Some(0),
+            "kite.txt は Substring でも該当し続けるので動かさない"
+        );
+
+        SearchController::end_search(&mut state, HWND::default());
+
+        // ケース B: トグル後に該当しなくなれば、カーソルの次から順方向に探して移動する。
+        press(&mut state, b'P' as u16, true, false);
+        assert_eq!(
+            state.ui.search_state.last_match_index, None,
+            "前提: Prefix では p 始まりが無い"
+        );
+
+        press(&mut state, VK_TAB.0, false, false);
+        assert_eq!(
+            state.ui.search_state.last_match_index,
+            Some(2),
+            "Substring で important.txt（p を含む）が該当し、そこへ移動する"
         );
     }
 }
