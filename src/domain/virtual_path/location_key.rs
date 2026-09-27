@@ -12,60 +12,70 @@
 //! - #2264 より前に入力どおりの綴りで保存されたキーと、手で書いたキー。
 //!
 //! 入口で綴りを揃える形（案 B）では UNC と保存済みキーが直らないので、照合の側で畳む。
-
-use super::VirtualPath;
-use std::path::PathBuf;
+//!
+//! # 文字列のまま畳む
+//!
+//! キーは `folder_views` の全件走査（UI スレッドの一覧確定・サブツリー適用）で数千回引かれる
+//! ので、`VirtualPath::from_string` で解釈し直さない（解析のたびにログも出る）。正規 URL の形
+//! （[`display`](super::display) が作る `file://` / `archive://` の本体）だけを見て、パーセント
+//! エンコードを戻してから大小を畳む。エンコードを戻すのは、非 ASCII が `%C3%A4` の形で埋まって
+//! いて、そのままでは `Ä` と `ä` を同じにできないため。
 
 /// `url`（`VirtualPath::to_canonical_url()`）の照合キー。2 つの正規 URL が同じ場所を指すなら
 /// 同じキーになる。**キーは比較にだけ使い、保存・表示には使わない**（綴りが崩れる）。
 ///
-/// - ローカル（`Physical`）はパス全体の大小を畳む。UNC のサーバー名・共有名も含む。
-/// - 書庫（`Archive`）は外側の物理パスだけ畳み、書庫内のパスはそのまま（書庫の中の名前は
-///   大小を区別する）。
-/// - それ以外（クラウド・接続型・`shell://`・検索など）は区別する FS なので `url` をそのまま返す。
+/// - ローカル（`file://`）はパス全体の大小を畳む。UNC のサーバー名・共有名も含む。
+/// - 書庫（`archive://`）は外側の物理パスだけ畳み、書庫内のパス（最初の `!/` 以降）はそのまま
+///   （書庫の中の名前は大小を区別する）。書庫内の `!` は `%21` へエンコードされるので、最初の
+///   `!/` が外側パスの終わりになる。
+/// - それ以外（クラウド・接続型・`shell://`・検索、`onedrive-root://` 等の疑似ルート）は
+///   区別する FS なので `url` をそのまま返す。
 /// - WSL（`\\wsl.localhost\<distro>\…`）は中身が Linux の FS で大小を区別するので畳まない。
-/// - `://` を含む疑似ルート（`onedrive-root://` 等）も畳まない。
 pub fn location_match_key(url: &str) -> String {
-    match fold_location(&VirtualPath::from_string(url)) {
-        Some(folded) => folded.to_canonical_url(),
-        None => url.to_string(),
+    if let Some(body) = url.strip_prefix("file://") {
+        return match fold_physical_body(body) {
+            Some(folded) => format!("file://{folded}"),
+            None => url.to_string(),
+        };
     }
+    if let Some(rest) = url.strip_prefix("archive://") {
+        let (body, internal) = rest.split_at(rest.find("!/").unwrap_or(rest.len()));
+        return match fold_physical_body(body) {
+            Some(folded) => format!("archive://{folded}{internal}"),
+            None => url.to_string(),
+        };
+    }
+    url.to_string()
 }
 
 /// 2 つの正規 URL が同じ場所を指すか（[`location_match_key`] が一致するか）。
+/// 片側を何度も比べるなら、その側のキーは先に 1 回だけ作って使い回すこと。
 pub fn same_location(left: &str, right: &str) -> bool {
     left == right || location_match_key(left) == location_match_key(right)
 }
 
-/// 大小を畳んだ `VirtualPath`。畳む対象でなければ `None`。
-fn fold_location(path: &VirtualPath) -> Option<VirtualPath> {
-    match path {
-        VirtualPath::Physical(p) => {
-            let s = p.to_string_lossy();
-            if s.contains("://") || is_under_wsl(&s) {
-                return None;
-            }
-            Some(VirtualPath::Physical(PathBuf::from(fold_case(&s))))
-        }
-        VirtualPath::Archive {
-            archive_path,
-            internal_path,
-        } => Some(VirtualPath::Archive {
-            archive_path: Box::new(fold_location(archive_path)?),
-            internal_path: internal_path.clone(),
-        }),
-        _ => None,
+/// 物理パスの URL 本体（`/C:/Work` / `server/share/dir`）のエンコードを戻して大小を畳む。
+/// WSL の共有なら `None`（畳まない）。
+fn fold_physical_body(body: &str) -> Option<String> {
+    let decoded = urlencoding::decode_binary(body.as_bytes());
+    let decoded = String::from_utf8_lossy(&decoded);
+    if is_under_wsl(&decoded) {
+        return None;
     }
+    Some(fold_case(&decoded))
 }
 
-/// `path` が WSL の共有（ルートとその配下）か。[`super::wsl_distro_name`] は共有ルート
-/// **ちょうど**しか答えないので、接頭辞だけを同じ規則（大小無視）で見る。
-fn is_under_wsl(path: &str) -> bool {
+/// URL 本体が WSL の共有（ルートとその配下）か。UNC の `\\wsl.localhost\Ubuntu` は本体では
+/// `wsl.localhost/Ubuntu`（authority 形式）になる。サーバー名は大小を区別しない。
+fn is_under_wsl(body: &str) -> bool {
     [super::WSL_UNC_PREFIX, super::WSL_UNC_PREFIX_LEGACY]
         .iter()
         .any(|prefix| {
-            path.get(..prefix.len())
-                .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+            // `\\wsl.localhost\` → `wsl.localhost/`
+            let server = prefix.trim_start_matches('\\').trim_end_matches('\\');
+            body.get(..server.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(server))
+                && matches!(body.as_bytes().get(server.len()), None | Some(b'/'))
         })
 }
 
@@ -86,6 +96,8 @@ fn fold_case(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::virtual_path::VirtualPath;
+    use std::path::PathBuf;
 
     fn physical_url(path: &str) -> String {
         VirtualPath::Physical(PathBuf::from(path)).to_canonical_url()
@@ -145,6 +157,41 @@ mod tests {
         assert!(!same_location(
             &physical_url(r"\\wsl$\Ubuntu\home\A"),
             &physical_url(r"\\wsl$\Ubuntu\home\a"),
+        ));
+    }
+
+    /// 入れ子の書庫は最外の物理パスだけ畳み、内側の書庫名（書庫の中の名前）は区別する。
+    /// 書庫内の名前の `!` は `%21` になるので、外側パスの終わりを取り違えない。
+    #[test]
+    fn nested_archive_folds_only_the_outermost_path() {
+        let nested = |outer: &str, inner: &str| {
+            VirtualPath::enter_archive(
+                &VirtualPath::from_archive(PathBuf::from(outer), PathBuf::new()),
+                PathBuf::from(inner),
+            )
+            .to_canonical_url()
+        };
+        assert!(same_location(
+            &nested(r"C:\Data\A.zip", "x!/In.zip"),
+            &nested(r"c:\data\a.zip", "x!/In.zip"),
+        ));
+        assert!(!same_location(
+            &nested(r"C:\Data\A.zip", "x!/In.zip"),
+            &nested(r"C:\Data\A.zip", "x!/in.zip"),
+        ));
+    }
+
+    /// 疑似ルート（`onedrive-root://` 等。`Physical` だが `file://` にならない）と、`wsl` で
+    /// 始まるだけの別サーバーの扱い。
+    #[test]
+    fn pseudo_roots_and_wsl_boundary() {
+        assert_eq!(
+            location_match_key("onedrive-root://Abc"),
+            "onedrive-root://Abc"
+        );
+        assert!(same_location(
+            &physical_url(r"\\wsl.localhostX\Share\A"),
+            &physical_url(r"\\WSL.LOCALHOSTx\share\a"),
         ));
     }
 
