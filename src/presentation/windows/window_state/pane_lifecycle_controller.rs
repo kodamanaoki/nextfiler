@@ -695,4 +695,134 @@ mod tests {
             "ロック中の最後の 1 枚ではペインを畳まない"
         );
     }
+
+    /// カーソル記憶（#1405）の記録経路。`close_tab` / `set_dual_mode` の各分岐が実際に
+    /// `NavigationController::remember_tab_cursor` を呼んでいることを確かめる——呼び出しを
+    /// 消すとどのテストも落ちる。
+    mod cursor_memory {
+        use super::*;
+        use crate::presentation::windows::window_state::DirectoryListingController;
+        use crate::presentation::windows::window_state::NavigationController;
+        use crate::presentation::windows::window_state::pane_test_support::{
+            attach_mock_list_view_observed_on, mk_item, push_second_pane,
+        };
+
+        /// `close_tab` の複数タブ枝（同じペインに他のタブが残る）で、閉じたタブが表示していた
+        /// フォルダーの最後のカーソル位置が記憶される。
+        #[test]
+        fn close_tab_records_the_cursor_of_the_closed_tab() {
+            let mut state = state_with_tabs(2);
+            // 対象は D:\one（index 1）。`attach_mock_list_view_observed_on` はアクティブタブへ
+            // 差し込むので、いったんそちらへ切り替える。
+            state.ui.pane_manager.panes[0].switch_tab(1);
+            attach_mock_list_view_observed_on(&mut state, 0);
+            DirectoryListingController::apply_items_to_pane(
+                &mut state,
+                0,
+                vec![mk_item("a.txt"), mk_item("b.txt")],
+                Some("b.txt"),
+                true,
+            )
+            .expect("apply should succeed");
+            let path = state.ui.pane_manager.panes[0].tabs[1]
+                .navigator
+                .get_current_path()
+                .clone();
+            let key = NavigationController::cursor_memory_key(&path).expect("物理パスは記憶の対象");
+
+            PaneLifecycleController::close_tab(
+                &mut state,
+                HWND(std::ptr::null_mut()),
+                0,
+                LPARAM(1),
+            );
+
+            let pos = state
+                .services
+                .history_manager
+                .remembered_cursor(&key)
+                .expect("閉じたタブのカーソル位置が記憶されるべき");
+            assert_eq!(pos.name, "b.txt");
+        }
+
+        /// `close_tab` のペインごと畳む枝（2 ペインで最後の 1 枚を閉じる）でも、`remove_pane`
+        /// の前に記憶される。
+        #[test]
+        fn closing_the_last_tab_of_a_pane_records_the_cursor() {
+            let mut state = state_with_tabs(0);
+            push_second_pane(&mut state);
+            attach_mock_list_view_observed_on(&mut state, 1);
+            DirectoryListingController::apply_items_to_pane(
+                &mut state,
+                1,
+                vec![mk_item("a.txt"), mk_item("b.txt")],
+                Some("b.txt"),
+                true,
+            )
+            .expect("apply should succeed");
+            let path = state.ui.pane_manager.panes[1]
+                .active_tab()
+                .navigator
+                .get_current_path()
+                .clone();
+            let key = NavigationController::cursor_memory_key(&path).expect("物理パスは記憶の対象");
+
+            PaneLifecycleController::close_tab(
+                &mut state,
+                HWND(std::ptr::null_mut()),
+                1,
+                LPARAM(0),
+            );
+
+            assert_eq!(
+                state.ui.pane_manager.panes.len(),
+                1,
+                "前提: ペインごと畳まれる"
+            );
+            let pos = state
+                .services
+                .history_manager
+                .remembered_cursor(&key)
+                .expect("畳まれる前にカーソル位置が記憶されるべき");
+            assert_eq!(pos.name, "b.txt");
+        }
+
+        /// デュアルペイン解除（`set_dual_mode(false)`）で右ペインを畳む前に、右ペインの
+        /// アクティブタブのカーソル位置が記憶される。
+        #[test]
+        fn disabling_dual_mode_records_the_right_panes_cursor() {
+            let mut state = create_test_state();
+            let dummy_hwnd = HWND(std::ptr::null_mut());
+            PaneLifecycleController::set_dual_mode(&mut state, true, dummy_hwnd);
+            attach_mock_list_view_observed_on(&mut state, 1);
+            DirectoryListingController::apply_items_to_pane(
+                &mut state,
+                1,
+                vec![mk_item("a.txt"), mk_item("b.txt")],
+                Some("b.txt"),
+                true,
+            )
+            .expect("apply should succeed");
+            let path = state.ui.pane_manager.panes[1]
+                .active_tab()
+                .navigator
+                .get_current_path()
+                .clone();
+            let key = NavigationController::cursor_memory_key(&path).expect("物理パスは記憶の対象");
+
+            PaneLifecycleController::set_dual_mode(&mut state, false, dummy_hwnd);
+
+            assert_eq!(
+                state.ui.pane_manager.panes.len(),
+                1,
+                "前提: 1 ペインへ戻った"
+            );
+            let pos = state
+                .services
+                .history_manager
+                .remembered_cursor(&key)
+                .expect("畳む前に右ペインのカーソル位置が記憶されるべき");
+            assert_eq!(pos.name, "b.txt");
+        }
+    }
 }

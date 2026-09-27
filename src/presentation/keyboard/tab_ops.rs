@@ -3217,6 +3217,40 @@ mod tests {
         );
     }
 
+    /// 複製元にカーソルがあれば、そのフォルダーの記憶したカーソル位置（#1405）より優先する。
+    /// 記憶は「複製元に採れる選択が無いとき」（`navigate_seeded`）の代替であって、複製元の
+    /// 表示状態を持ち越せているときまで割り込ませてはいけない。
+    #[test]
+    fn the_duplicate_prefers_the_source_tabs_selection_over_remembered_cursor() {
+        let (mut state, _) = state_with_tabs(1);
+        seed_view_on_tab(&mut state, 1, &["a.txt", "b.txt", "c.txt"], 1, &[], 0);
+        let key = vpath("D:\\one").to_canonical_url();
+        state.services.history_manager.record_cursor(
+            key,
+            crate::domain::config::SavedCursorPosition {
+                name: "remembered.txt".to_string(),
+                index: None,
+                scroll_offset: None,
+            },
+        );
+        state.services.job_manager = Some(crate::application::job_manager::JobManager::new(
+            state.services.file_operation_notifier.clone(),
+        ));
+
+        unsafe { duplicate_tab(&mut state, null_hwnd(), 0, 1) };
+
+        let duplicated = &state.ui.pane_manager.panes[0].tabs[4];
+        let pending = duplicated
+            .pending_selection
+            .as_ref()
+            .expect("復帰ヒントが紐づいているべき");
+        assert_eq!(
+            pending.restore.name,
+            Some("b.txt".to_string()),
+            "複製元のカーソルを記憶より優先するべき"
+        );
+    }
+
     // -----------------------------------------------------------------------
     // 新規タブの挿入位置（#1994）
     // -----------------------------------------------------------------------

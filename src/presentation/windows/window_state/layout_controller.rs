@@ -659,12 +659,32 @@ impl LayoutController {
             // #1405: カーソル記憶。保存の直前に全タブの表示から最新のカーソル位置を記録し直す
             // ——アクティブタブは離れる操作（`request_navigation`）を経ていないので、直前に
             // 動かした行がまだ LRU へ入っていない。
+            //
+            // **アクティブペインのアクティブタブを最後に記録する。** `HistoryManager::record_cursor`
+            // は同じキーを retain で消してから push_front するため、同じフォルダーを開いた
+            // タブが複数あると**最後に記録したものが勝つ**。順序を決めずに回すと、たまたま
+            // ループの後ろ側にあった非アクティブタブの位置が、いま実際に見えているアクティブ
+            // タブの位置を上書きしてしまう。
             {
                 use crate::presentation::windows::window_state::NavigationController;
+                let active_pane_index = state.ui.pane_manager.active_pane_index();
                 for pane_index in 0..state.ui.pane_manager.panes.len() {
+                    let active_tab_index =
+                        state.ui.pane_manager.panes[pane_index].active_tab_index();
                     for tab_index in 0..state.ui.pane_manager.panes[pane_index].tabs.len() {
+                        if pane_index == active_pane_index && tab_index == active_tab_index {
+                            continue;
+                        }
                         NavigationController::remember_tab_cursor(state, pane_index, tab_index);
                     }
+                }
+                if let Some(pane) = state.ui.pane_manager.panes.get(active_pane_index) {
+                    let active_tab_index = pane.active_tab_index();
+                    NavigationController::remember_tab_cursor(
+                        state,
+                        active_pane_index,
+                        active_tab_index,
+                    );
                 }
             }
 
@@ -796,11 +816,14 @@ pub(super) type SavedTab = (String, TabAttributes);
 
 /// 開いている全タブから、カーソル記憶（#1405）を書き出すキー（`to_canonical_url()`）を集める。
 ///
-/// **書庫内のタブは除く。** 保存する場所そのもの（`Pane::tab_path_string`）は親の書庫ファイルへ
-/// 変換される（[`filter_local_tabs`] の doc の「Archive パス」注記と同じ変換）ため、
-/// `NavigationController::cursor_memory_key`（`VirtualPath::to_canonical_url()`）と綴りが
-/// 食い違い、再起動後に一度も引けないキーを書き出すだけになる。合成ビュー・ホームは
-/// `cursor_memory_key` 自身が弾く。
+/// **起動時にタブとして復元される場所だけを対象にする**——絞り込みは保存タブの条件
+/// ([`is_kept`]、`Physical` かつ UNC でない)に揃える。書庫内のタブ（`VirtualPath::Archive`）は
+/// `Physical` ではないのでここで自然に落ちる。保存する場所そのもの（`Pane::tab_path_string`）は
+/// 親の書庫ファイルへ変換される（[`filter_local_tabs`] の doc の「Archive パス」注記と同じ変換）
+/// ため、`Archive` のまま `cursor_memory_key` を通しても `NavigationController::cursor_memory_key`
+/// （`VirtualPath::to_canonical_url()`）と綴りが食い違い、再起動後に一度も引けないキーを書き出す
+/// だけになる。クラウド・接続型・`search://`・ホームは条件を満たさない、または
+/// `cursor_memory_key` 自身が弾く（`TagQuery` は合成ビュー扱いで既に `None`）。
 fn compute_cursor_memory_keys(state: &WindowState) -> Vec<String> {
     use crate::presentation::windows::window_state::NavigationController;
 
@@ -812,7 +835,7 @@ fn compute_cursor_memory_keys(state: &WindowState) -> Vec<String> {
         .flat_map(|pane| pane.tabs.iter())
         .filter_map(|tab| {
             let path = tab.navigator.get_current_path();
-            if matches!(path, VirtualPath::Archive { .. }) {
+            if !matches!(path, VirtualPath::Physical(_)) || path.is_smb() {
                 return None;
             }
             NavigationController::cursor_memory_key(path)
@@ -1210,7 +1233,9 @@ mod tests {
 
     /// カーソル記憶（#1405）は**終了時に開いているタブのぶんだけ**書き出す。閉じている
     /// フォルダーの記憶や、書庫内のタブ（保存先パス `Pane::tab_path_string` が親の書庫ファイルへ
-    /// 変換されるため `to_canonical_url()` と食い違う）は含まれない。
+    /// 変換されるため `to_canonical_url()` と食い違う）は含まれない。**UNC・クラウドのタブも
+    /// 除く**（起動時にタブとして復元されるのは `Physical` かつ UNC でない場所だけ、#1405
+    /// セルフレビュー）。
     #[test]
     fn save_config_persists_cursors_only_for_open_tabs() {
         use crate::domain::config::SavedCursorPosition;
@@ -1267,6 +1292,34 @@ mod tests {
             },
         );
 
+        // UNC のタブ。起動時にタブとして復元されない場所なので除く。
+        let unc_path = VirtualPath::from_physical(PathBuf::from(r"\\server\share\folder"));
+        state.ui.pane_manager.panes[0].add_tab(unc_path.clone());
+        let unc_key = unc_path.to_canonical_url();
+        state.services.history_manager.record_cursor(
+            unc_key.clone(),
+            SavedCursorPosition {
+                name: "z".to_string(),
+                index: None,
+                scroll_offset: None,
+            },
+        );
+
+        // クラウド（SharePoint）のタブ。同じく除く。
+        let cloud_path = VirtualPath::SharePoint {
+            url: "https://contoso.sharepoint.com/Documents".to_string(),
+        };
+        state.ui.pane_manager.panes[0].add_tab(cloud_path.clone());
+        let cloud_key = cloud_path.to_canonical_url();
+        state.services.history_manager.record_cursor(
+            cloud_key.clone(),
+            SavedCursorPosition {
+                name: "w".to_string(),
+                index: None,
+                scroll_offset: None,
+            },
+        );
+
         LayoutController::save_config(&state, None);
 
         let saved = state.services.config_repository.as_ref().unwrap().load();
@@ -1286,6 +1339,75 @@ mod tests {
         assert!(
             !cursor_positions.contains_key(&closed_key),
             "閉じているフォルダーの記憶は書き出さないべき: {cursor_positions:?}"
+        );
+        assert!(
+            !cursor_positions.contains_key(&unc_key),
+            "UNC のタブは起動時に復元されないので書き出さないべき: {cursor_positions:?}"
+        );
+        assert!(
+            !cursor_positions.contains_key(&cloud_key),
+            "クラウドのタブは起動時に復元されないので書き出さないべき: {cursor_positions:?}"
+        );
+    }
+
+    /// カーソル記憶の保存順（#1405 セルフレビュー）: 同じフォルダーを開いたタブが複数あると
+    /// `HistoryManager::record_cursor` は**最後に記録したものが勝つ**。アクティブペインの
+    /// アクティブタブの位置が最後に記録され、そちらが保存されることを確かめる。
+    #[test]
+    fn save_config_persists_the_active_tabs_cursor_when_paths_match() {
+        use crate::application::item_model::FileItemModel;
+        use crate::domain::virtual_path::VirtualPath;
+        use crate::presentation::components::specs::ListViewOperation;
+        use crate::presentation::windows::window_state::pane_test_support::{
+            create_test_state, mk_item,
+        };
+        use crate::tests::mocks::ui_mock::MockListView;
+        use crate::tests::temp_files::TempConfig;
+        use std::path::PathBuf;
+
+        let config_file = TempConfig::new();
+        let mut state = create_test_state();
+        state.services.config_repository = Some(config_file.shared());
+
+        let shared = VirtualPath::from_physical(PathBuf::from("C:\\shared"));
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .navigator
+            .relocate_without_listing(shared.clone());
+        state.ui.pane_manager.panes[0].add_tab(shared.clone());
+        state.ui.pane_manager.panes[0].switch_tab(1);
+        assert_eq!(
+            state.ui.pane_manager.panes[0].active_tab_index(),
+            1,
+            "前提: 追加した 2 枚目がアクティブ"
+        );
+
+        let seed = |state: &mut WindowState, tab_index: usize, focused_name: &str| {
+            let lv = MockListView::new();
+            let items = vec![mk_item("a.txt"), mk_item("b.txt")];
+            let focused = items
+                .iter()
+                .position(|i| i.name == focused_name)
+                .expect("focused_name should be in items") as i32;
+            lv.set_model(Box::new(FileItemModel::new(items)));
+            *lv.selected_index.lock().unwrap() = Some(focused);
+            state.ui.pane_manager.panes[0].tabs[tab_index].list_view = Some(Box::new(lv));
+        };
+        seed(&mut state, 0, "a.txt");
+        seed(&mut state, 1, "b.txt");
+
+        LayoutController::save_config(&state, None);
+
+        let saved = state.services.config_repository.as_ref().unwrap().load();
+        let cursor_positions = saved
+            .history
+            .expect("history should be saved")
+            .cursor_positions;
+        let key = shared.to_canonical_url();
+        assert_eq!(
+            cursor_positions.get(&key).map(|p| p.name.as_str()),
+            Some("b.txt"),
+            "アクティブタブ（tabs[1]）の位置が保存されるべき: {cursor_positions:?}"
         );
     }
 

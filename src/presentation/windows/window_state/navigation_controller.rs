@@ -842,13 +842,29 @@ impl NavigationController {
             NavigationController::seeded_listing_request(pane.active_tab(), target_name)
         };
         NavigationController::request_navigation(state, pane_index, req);
+        // #1405: `seed.selection` が複製元／迂回元から採れる表示状態を何も持たない
+        // （`name` も `index` も無い）なら、代わりにこのタブがいま指しているフォルダーの記憶した
+        // カーソル位置を使う。ロック中タブから逃がした Back/Forward/Jump（`divert_plan`）は常に
+        // `SelectionRestore::default()` を積むため、これが無いと記憶が SeedOrigin::Divert の
+        // `pending_selection`（常に Some の空ヒント）に必ず負ける。複製元に採れる表示状態が
+        // あるとき（`SeedOrigin::Duplicate` 等）はそちらを優先する。
+        let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
+            return;
+        };
+        let current_path = pane.active_tab().navigator.get_current_path().clone();
+        let selection = if seed.selection.name.is_none() && seed.selection.index.is_none() {
+            NavigationController::remembered_selection(state, &current_path)
+                .unwrap_or(seed.selection)
+        } else {
+            seed.selection
+        };
         let Some(pane) = state.ui.pane_manager.panes.get_mut(pane_index) else {
             return;
         };
         let tab = pane.active_tab_mut();
         tab.pending_selection = tab.in_flight_listing.map(|job| PendingSelection {
             job,
-            restore: seed.selection,
+            restore: selection,
         });
         if tab.in_flight_listing.is_some()
             && let Some(lv) = &tab.list_view
@@ -1252,6 +1268,8 @@ impl NavigationController {
         state: &WindowState,
         path: &VirtualPath,
     ) -> Option<SelectionRestore> {
+        // 対象外の場所（合成ビュー・ホーム）なら、設定ファイルを読む前に抜ける。
+        let key = Self::cursor_memory_key(path)?;
         let enabled = state
             .services
             .config_repository
@@ -1262,7 +1280,6 @@ impl NavigationController {
         if !enabled {
             return None;
         }
-        let key = Self::cursor_memory_key(path)?;
         let pos = state.services.history_manager.remembered_cursor(&key)?;
         Some(SelectionRestore {
             path: None,
@@ -1536,6 +1553,32 @@ impl NavigationController {
             .collect();
         for pane_index in failed {
             NavigationController::navigate_refresh(state, pane_index, None);
+            // #1405: 開き直し前の表示は失敗した初回列挙で空のままなので、`navigate_refresh` が
+            // 積む復帰ヒントも空（`restore.name` が `None`）。そのフォルダーに記憶したカーソル
+            // 位置があれば、空のヒントの代わりにそちらを使う。
+            let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
+                continue;
+            };
+            let tab = pane.active_tab();
+            let needs_memory = tab
+                .pending_selection
+                .as_ref()
+                .is_some_and(|p| p.restore.name.is_none());
+            if !needs_memory {
+                continue;
+            }
+            let job = tab.pending_selection.as_ref().map(|p| p.job);
+            let current_path = tab.navigator.get_current_path().clone();
+            let Some(job) = job else { continue };
+            if let Some(remembered) =
+                NavigationController::remembered_selection(state, &current_path)
+                && let Some(pane) = state.ui.pane_manager.panes.get_mut(pane_index)
+            {
+                pane.active_tab_mut().pending_selection = Some(PendingSelection {
+                    job,
+                    restore: remembered,
+                });
+            }
         }
     }
 }
@@ -2420,6 +2463,47 @@ mod tests {
         );
     }
 
+    /// 開き直し（#1956）の前に、そのフォルダーに記憶したカーソル位置（#1405）があれば
+    /// `pending_selection` へ載る。開き直し前の表示は失敗した初回列挙で空のままなので、
+    /// `navigate_refresh` 自身が採る復帰ヒントは常に空（`restore.name` が `None`）——ここで
+    /// 記憶へ差し替えないと、開き直した一覧は先頭行から始まってしまう。
+    #[test]
+    fn retry_failed_initial_listings_uses_the_remembered_cursor() {
+        use crate::presentation::windows::window_state::pane_test_support::attach_listing_job_manager;
+
+        let mut state = create_test_state();
+        let key = state.ui.pane_manager.panes[0]
+            .active_tab()
+            .navigator
+            .get_current_path()
+            .to_canonical_url();
+        state.services.history_manager.record_cursor(
+            key,
+            crate::domain::config::SavedCursorPosition {
+                name: "remembered.txt".to_string(),
+                index: None,
+                scroll_offset: None,
+            },
+        );
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .initial_listing_failed = true;
+        let _requested = attach_listing_job_manager(&mut state);
+
+        NavigationController::retry_failed_initial_listings(&mut state);
+
+        let pending = state.ui.pane_manager.panes[0]
+            .active_tab()
+            .pending_selection
+            .as_ref()
+            .expect("開き直しの復帰ヒントが紐づいているべき");
+        assert_eq!(
+            pending.restore.name,
+            Some("remembered.txt".to_string()),
+            "開き直し前の表示は空なので記憶したカーソル位置を使うべき"
+        );
+    }
+
     /// 開き直しは `NavKind::Replace`＝履歴を積まない。印は 1 回きりで落とす（#1956）。
     ///
     /// **`can_go_back()` では確かめられない**——履歴が積まれるのは完了通知の確定時であって
@@ -3199,6 +3283,48 @@ mod tests {
             assert_eq!(
                 locked_index_after, index_before,
                 "ロック中タブの history index は不変"
+            );
+        }
+
+        /// 逃がした「戻る」（`divert_plan` が積む `SelectionRestore::default()`）でも、行き先の
+        /// フォルダーに記憶したカーソル位置（#1405）があれば代わりに使う。セルフレビューで
+        /// 見つかった穴——記憶が無い空のヒントが常に `Some` で積まれるため、無条件に記憶へ
+        /// 差し替えないと記憶は絶対に効かない。
+        #[test]
+        fn back_on_locked_tab_uses_remembered_cursor_when_no_selection_to_carry() {
+            let mut state = create_test_state();
+            {
+                let tab = state.ui.pane_manager.panes[0].active_tab_mut();
+                tab.navigator
+                    .relocate_without_listing(VirtualPath::from_physical(PathBuf::from("C:\\a")));
+                tab.navigator
+                    .relocate_without_listing(VirtualPath::from_physical(PathBuf::from("C:\\b")));
+                tab.attrs.locked = true;
+            }
+            let key = VirtualPath::from_physical(PathBuf::from("C:\\a")).to_canonical_url();
+            state.services.history_manager.record_cursor(
+                key,
+                crate::domain::config::SavedCursorPosition {
+                    name: "remembered.txt".to_string(),
+                    index: None,
+                    scroll_offset: None,
+                },
+            );
+            let _rx = attach_listing_job_manager(&mut state);
+
+            NavigationController::navigate_go_back(&mut state, HWND(std::ptr::null_mut()), 0);
+
+            let new_tab = &state.ui.pane_manager.panes[0].tabs[1];
+            let restore = new_tab
+                .pending_selection
+                .as_ref()
+                .expect("投入できたジョブに紐づく復帰ヒントがあるべき")
+                .restore
+                .clone();
+            assert_eq!(
+                restore.name.as_deref(),
+                Some("remembered.txt"),
+                "複製元/迂回元に採れる選択が無いので記憶したカーソル位置を使うべき"
             );
         }
 
