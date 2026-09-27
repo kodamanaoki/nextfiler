@@ -1458,7 +1458,9 @@ fn copy_items_reports_real_byte_progress_for_plain_files() {
 
     // 32 KiB（作業単位の粒度）を上回る大きさにして、完了以外の中間通知も出させる。
     // 総量の算出は平坦な転送でも別スレッドなので（#1234。トップレベルの stat すら
-    // 転送開始の手前に置かない）、走査が終わる前にコピーが終わらない程度の量にする。
+    // 転送開始の手前に置かない）、量で競争に勝たせるのではなく確定を待ってから転送する
+    // （#2312: 負荷下では走査スレッドの起動がコピー全体より遅れ、全通知が `Calculating` になった）。
+    let _settled = total_bytes::settle_scans_before_transfer();
     let sizes = [4 * 1024 * 1024usize, 2 * 1024 * 1024];
     let srcs: Vec<PathBuf> = sizes
         .iter()
@@ -1520,9 +1522,9 @@ fn copy_items_reports_real_byte_progress_for_plain_files() {
 /// 素のファイル 8 MiB とフォルダー配下 4 MiB を混ぜ、**合計 12 MiB** を要求している。
 ///
 /// 走査は別スレッドなので、確定は転送開始より後になりうる（それが #1234 の狙い）。
-/// そのため「全ての通知が総量を持つ」ではなく「最後には総量に達している」を見る。
-/// 8 MiB の実コピーに対し走査対象は 3 エントリなので、走査が転送に負けることはない。
-/// 状態ごとの分岐そのものは `progress_sink` 側のユニットテストが決定的に固定している。
+/// 実転送との競争は負荷下で走査が負ける（#2312: 走査スレッドの起動だけでコピー全体より
+/// 遅れた）ので、ここでは確定を待ってから転送し、配下まで数えた総量への写像だけを見る。
+/// `Calculating` からの切り替わりは `progress_sink` 側のユニットテストが決定的に固定している。
 #[test]
 fn copy_items_reports_byte_progress_for_a_tree() {
     use crate::domain::file_system::{ByteProgressScope, ProgressInfo};
@@ -1536,6 +1538,7 @@ fn copy_items_reports_byte_progress_for_a_tree() {
     let nested = tree.join("nested");
     std::fs::create_dir_all(&nested).expect("tree");
     std::fs::create_dir(&dest_dir).expect("dest dir");
+    let _settled = total_bytes::settle_scans_before_transfer();
     // 配下は 1 段深いところに置き、トップレベルの直下だけを数えていないことも見る。
     std::fs::write(nested.join("inner.bin"), vec![7u8; 4 * 1024 * 1024]).expect("write inner");
     let plain = source_dir.join("plain.bin");
