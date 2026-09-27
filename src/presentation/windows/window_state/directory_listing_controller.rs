@@ -1939,8 +1939,15 @@ impl DirectoryListingController {
         // （`deferred_first_listing` の `Settle`）も対象に含める**——`kind != Replace` は
         // `Settle` も通すので、ここで特別扱いする必要は無い。着地点（#1408）が有るときは
         // 行き先がファイルの端で決まっているので記憶を見ない。
+        //
+        // **空の `target_name`（`Some("")`）は「名指しなし」として記憶を引く。** 一覧でフォルダーを
+        // 開く（Enter / ダブルクリック）・`\` でルートへ・クラウドの項目を開く経路は、「先頭を
+        // 選ぶ」という既存の規約で `Some(String::new())` を渡す。これを「名指しあり」と数えると、
+        // 最もよく使う入り方で記憶が一度も効かない（実機検証で判明）。名前を名指しした
+        // `target_name`（「上へ」の元フォルダー名など）は従来どおり記憶より優先する。
+        let unnamed_target = target_name.as_deref().is_none_or(str::is_empty);
         let remembered = if kind != crate::application::navigator::NavKind::Replace
-            && target_name.is_none()
+            && unnamed_target
             && state.ui.pane_manager.panes[pane_idx].tabs[tab_idx]
                 .pending_advance_landing
                 .is_none()
@@ -2036,7 +2043,13 @@ impl DirectoryListingController {
             state,
             pane_idx,
             items,
-            target_name.as_deref(),
+            // 記憶が引けたときは空の `target_name`（先頭を選ぶ）を渡さない——渡すと
+            // `SelectionStrategy::Index(0)` が記憶より先に勝つ。
+            if remembered.is_some() {
+                None
+            } else {
+                target_name.as_deref()
+            },
             true,
             remembered,
         );
@@ -6539,6 +6552,53 @@ mod tests {
                 "a.txt",
                 "target_name が指定されていれば記憶より優先する"
             );
+        }
+
+        /// 空の `target_name`（一覧でフォルダーを開く経路が渡す「先頭を選ぶ」）は名指しでは
+        /// ないので、記憶が勝つ。記憶が無ければ従来どおり先頭。
+        ///
+        /// 落ちる条件: 空の `target_name` を「名指しあり」と数えて記憶を引かない（実機検証で
+        /// 判明した退行。最もよく使う入り方＝一覧からの Enter / ダブルクリックで記憶が一度も
+        /// 効かなかった）、または記憶を引いても `Index(0)` が先に勝つ。
+        #[test]
+        fn empty_target_name_yields_to_memory() {
+            for (remembered, expected) in [(true, "b.txt"), (false, "a.txt")] {
+                let mut state = create_test_state();
+                attach_mock_list_view_observed(&mut state);
+                let dest = physical("C:\\dest");
+                if remembered {
+                    remember(&state, &dest, "b.txt", None);
+                }
+                let job = JobId::from_raw(1);
+                state.ui.pane_manager.panes[0]
+                    .active_tab_mut()
+                    .in_flight_listing = Some(job);
+                let fs = state.services.file_system.clone();
+
+                DirectoryListingController::handle_list_dir_complete(
+                    &mut state,
+                    HWND(std::ptr::null_mut()),
+                    ListDirCompletion {
+                        job_id: job,
+                        pane_index: 0,
+                        path: dest.clone(),
+                        result: Ok(PreparedListing {
+                            path: dest,
+                            fs,
+                            items: vec![mk_item("a.txt"), mk_item("b.txt")],
+                            kind: NavKind::Push,
+                            target_name: Some(String::new()),
+                            sorted_natural: Some(true),
+                        }),
+                    },
+                );
+
+                assert_eq!(
+                    focused_name(&state),
+                    expected,
+                    "記憶あり={remembered}: 空の target_name は記憶に譲り、無ければ先頭"
+                );
+            }
         }
 
         /// 同一パスの再列挙（`Replace`）は記憶を見ない（`pending_selection` の対象外）。
