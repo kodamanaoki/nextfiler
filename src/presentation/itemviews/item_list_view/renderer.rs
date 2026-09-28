@@ -3815,7 +3815,8 @@ mod tests {
         pixels: Vec<COLORREF>,
         /// 一致範囲の x 範囲（実描画と同じ幾何。ハイライトなしで描いたときは `None`）。
         span_x: Option<(i32, i32)>,
-        /// 塗りの帯の縦範囲（`draw_name_text` と同じ式）。
+        /// 塗りの帯の縦範囲（`draw_name_text` の塗りの経路と同じ式。HC の下線の下端は別の式だが、
+        /// 検証に使う rect（0..24）ではこの下端と一致する）。
         band_y: (i32, i32),
     }
 
@@ -3845,6 +3846,7 @@ mod tests {
         };
         unsafe {
             let memdc = CreateCompatibleDC(None);
+            assert!(!memdc.is_invalid(), "メモリ DC を作れない");
             let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
             let info = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {
@@ -3924,6 +3926,8 @@ mod tests {
     ///
     /// 文字のインク（ClearType の縁を含む）は、同じセルを**ハイライトなしで描いた画素**が
     /// 地色でない所として除外する。固定の 1 画素で見るとフォント・DPI 次第で字形に当たる。
+    /// 前提は「白地で被覆 0 に丸まる画素は、塗り色の上でも被覆 0」（ClearType のガンマ補正で
+    /// 極小の被覆の丸め方が地色によって変わる画素があれば、その画素は検査から漏れる）。
     #[test]
     fn highlight_fill_lands_under_matched_chars() {
         use crate::application::incremental_matcher::{IncrementalMatchMode, IncrementalMatcher};
