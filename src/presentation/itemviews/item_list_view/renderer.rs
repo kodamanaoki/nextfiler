@@ -2484,13 +2484,13 @@ fn draw_name_text(
         TextAlign::Left,
         is_checked,
     );
-    if let Some((x0, x1)) = highlight
+    let band = highlight.map(|(x0, x1)| {
+        let h = unsafe { crate::presentation::text_draw::line_height(hdc) };
+        (x0, x1, highlight_band_y(rect.top, rect.bottom, h))
+    });
+    if let Some((x0, x1, (y_top, y_bottom))) = band
         && !state.palette.high_contrast
     {
-        let h = unsafe { crate::presentation::text_draw::line_height(hdc) };
-        let cy = (rect.top + rect.bottom) / 2;
-        let y_top = (cy - h / 2).max(rect.top);
-        let y_bottom = (y_top + h).min(rect.bottom);
         fill_highlight_backplate(
             hdc,
             x0,
@@ -2501,14 +2501,21 @@ fn draw_name_text(
         );
     }
     draw_text(hdc, text, rect, false);
-    if let Some((x0, x1)) = highlight
+    if let Some((x0, x1, (_, y_bottom))) = band
         && state.palette.high_contrast
     {
-        let h = unsafe { crate::presentation::text_draw::line_height(hdc) };
-        let cy = (rect.top + rect.bottom) / 2;
-        let y_bottom = ((cy - h / 2) + h).min(rect.bottom);
         draw_highlight_underline(hdc, x0, x1, y_bottom, text_color);
     }
+}
+
+/// 名前セルの一致範囲の帯の縦範囲 `(y_top, y_bottom)`（#2325）。1 行の文字の行ボックス
+/// （高さ `line_h`）をセル `top..bottom` の縦中央に置き、セルからはみ出す分は切る。
+/// 塗り（[`fill_highlight_backplate`]）とハイコントラストの下線（[`draw_highlight_underline`]
+/// の下端）はどちらもこの帯を使う。
+fn highlight_band_y(top: i32, bottom: i32, line_h: i32) -> (i32, i32) {
+    let cy = (top + bottom) / 2;
+    let y_top = (cy - line_h / 2).max(top);
+    (y_top, (y_top + line_h).min(bottom))
 }
 
 /// 一致範囲を描く文字列の水平位置の取り方。`draw_text` の書式（`DT_LEFT` / `DT_CENTER`）と揃える。
@@ -2663,7 +2670,7 @@ mod tests {
     use super::{
         BackplateColors, CELL_PADDING, INDENT_PER_LEVEL, NAME_MIN_TEXT_WIDTH, PaintArea, Rect,
         ScrollGuards, ScrollShift, TextAlign, ViewMode, cell_text_color, dim_toward, dirty_rect,
-        draw_name_text, fit_name_for_width, grid_label_format, grid_overlay_rect,
+        draw_name_text, fit_name_for_width, grid_label_format, grid_overlay_rect, highlight_band_y,
         highlight_fill_x_range, item_extent_rect, name_cell_fixed_width, name_cell_indent,
         name_col_min_width, name_text_right, overlay_badge_rect, overlay_bleed, overlay_step,
         row_is_striped, scroll_shift, search_highlight_x_range, stale_cell_color, state_mut,
@@ -3851,14 +3858,31 @@ mod tests {
         }
     }
 
+    /// 行ボックスがセルより低ければ、帯はセルの縦中央に行の高さぶん置かれる（#2325）。
+    #[test]
+    fn highlight_band_y_centers_line_in_cell() {
+        // セル 0..24（中央 12）に行高 16 → 4..20。
+        assert_eq!(highlight_band_y(0, 24, 16), (4, 20));
+        // セルの上端が 0 でなくても中央基準（100..124 → 104..120）。
+        assert_eq!(highlight_band_y(100, 124, 16), (104, 120));
+    }
+
+    /// 行ボックスがセルより高ければ、帯はセルの上下で切られてセルちょうどになる。塗りと
+    /// ハイコントラストの下線は同じ帯を使うので、下線の下端もセルの下端に揃う（#2325）。
+    #[test]
+    fn highlight_band_y_clips_to_cell_when_line_is_taller() {
+        assert_eq!(highlight_band_y(0, 24, 30), (0, 24));
+        assert_eq!(highlight_band_y(100, 110, 25), (100, 110));
+    }
+
     /// [`highlight_fill_lands_under_matched_chars`] で名前セルを 1 つ描いた結果。
     struct NameCellShot {
         /// 上から下へ並ぶ 32bpp DIB の画素（`COLORREF` と同じ 0x00BBGGRR へ並べ替え済み）。
         pixels: Vec<COLORREF>,
         /// 一致範囲の x 範囲（実描画と同じ幾何。ハイライトなしで描いたときは `None`）。
         span_x: Option<(i32, i32)>,
-        /// 塗りの帯の縦範囲（`draw_name_text` の塗りの経路と同じ式。HC の下線の下端は別の式だが、
-        /// 検証に使う rect（0..24）ではこの下端と一致する）。
+        /// 一致範囲の帯の縦範囲（`draw_name_text` と同じ [`highlight_band_y`]。塗りはこの範囲、
+        /// HC の下線はこの下端 2px）。
         band_y: (i32, i32),
     }
 
@@ -3927,10 +3951,11 @@ mod tests {
             SetTextColor(memdc, SHOT_TEXT);
             draw_name_text(memdc, state, name, name, rect, false, SHOT_TEXT, true);
 
-            let h = crate::presentation::text_draw::line_height(memdc);
-            let cy = (rect.top + rect.bottom) / 2;
-            let y_top = (cy - h / 2).max(rect.top);
-            let band_y = (y_top, (y_top + h).min(rect.bottom));
+            let band_y = highlight_band_y(
+                rect.top,
+                rect.bottom,
+                crate::presentation::text_draw::line_height(memdc),
+            );
 
             let _ = GdiFlush();
             let raw = std::slice::from_raw_parts(
