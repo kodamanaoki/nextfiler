@@ -208,6 +208,10 @@ pub struct MockFileSystem {
     /// 逆ペイン転写（`mark_copy_controller`）のような「両ペインの FS の厳しい方に従う」照合を
     /// 検査するとき、片方のペインだけ [`NameEquivalence::Exact`] を宣言させるために使う。
     pub name_equivalence: Arc<Mutex<NameEquivalence>>,
+    /// `filesystem_location()` の戻り値（`from` → `to`、#2299）。既定は空＝全て `None`
+    /// （実フォルダーへ解決しない Shell の場所を模す）。`with_filesystem_location` で登録した
+    /// パスだけ `Some` を返す。
+    pub filesystem_locations: Arc<Mutex<HashMap<PathBuf, PathBuf>>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -395,7 +399,19 @@ impl MockFileSystem {
             cancel_inside_duplicate_leaving_partial: Arc::new(Mutex::new(false)),
             link_creation_supported: Arc::new(Mutex::new(true)),
             name_equivalence: Arc::new(Mutex::new(NameEquivalence::IgnoreCase)),
+            filesystem_locations: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// `filesystem_location(from)` が `Some(to)` を返すよう登録する（#2299）。実フォルダーへ
+    /// 解決する Shell の場所（`shell:Downloads` 等）を模すためのノブ——登録が無いパスは
+    /// `None`（デスクトップのような名前空間のルートを模す既定）のまま。
+    pub fn with_filesystem_location(self, from: &str, to: &str) -> Self {
+        self.filesystem_locations
+            .lock()
+            .unwrap()
+            .insert(PathBuf::from(from), PathBuf::from(to));
+        self
     }
 
     /// [`FileSystem::name_equivalence`] の戻り値を差し替える（#1459 セルフレビュー）。
@@ -710,6 +726,10 @@ impl FileSystem for MockFileSystem {
 
     fn name_equivalence(&self) -> NameEquivalence {
         *self.name_equivalence.lock().unwrap()
+    }
+
+    fn filesystem_location(&self, path: &Path) -> Option<PathBuf> {
+        self.filesystem_locations.lock().unwrap().get(path).cloned()
     }
 
     fn exists(&self, path: &Path) -> bool {
