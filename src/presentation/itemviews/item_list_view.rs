@@ -403,6 +403,17 @@ const ILVM_INLINE_FINISH: u32 = WM_USER + 0x102;
 /// `notify_after_key_nav` を通る（`input::handle_edge_nav` が受ける）。
 const ILVM_NAV_EDGE: u32 = WM_USER + 0x103;
 
+/// [`ILVM_NAV_EDGE`] の `wparam` を組む。送り手（`post_nav_edge`）とテストはこれを通し、
+/// 受け口の [`decode_nav_edge`] と対で bit の割り付けを 1 か所に閉じる。
+fn encode_nav_edge(to_end: bool, extend: bool) -> WPARAM {
+    WPARAM((to_end as usize) | ((extend as usize) << 1))
+}
+
+/// [`encode_nav_edge`] の逆。`(to_end, extend)` を返す。
+fn decode_nav_edge(wparam: WPARAM) -> (bool, bool) {
+    (wparam.0 & 0x1 != 0, wparam.0 & 0x2 != 0)
+}
+
 /// 内部 D&D（#587）のドロップ先ハイライト状態。ドラッグがこのビュー上にあるとき設定される。
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 enum DropHighlight {
@@ -2491,8 +2502,7 @@ unsafe extern "system" fn dispatch(
                 // 見出しフォーカス（#1292）が残ったままだと、その下の行移動へ渡らない
                 // （WM_KEYDOWN の「扱わないキーは見出しを外してから通常処理へ」と同じ扱い）。
                 group_focus::drop_focus(hwnd);
-                let to_end = wparam.0 & 0x1 != 0;
-                let extend = wparam.0 & 0x2 != 0;
+                let (to_end, extend) = decode_nav_edge(wparam);
                 if let Some(state) = state_mut(hwnd) {
                     input::handle_edge_nav(hwnd, state, to_end, extend);
                 }
@@ -4959,6 +4969,52 @@ mod tests {
         );
     }
 
+    /// 本番の送り手 [`ItemListView::post_nav_edge`] で `ILVM_NAV_EDGE` を投函し、この
+    /// スレッドのキューから汲み出して配送する。`wparam` を直書きして `SendMessageW` すると
+    /// 送り手のエンコード（to_end / extend の bit 割り付け）がテストを通らない。
+    fn post_nav_edge_and_pump(view: &ItemListView, to_end: bool, extend: bool) {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DispatchMessageW, MSG, PM_REMOVE, PeekMessageW,
+        };
+        view.post_nav_edge(to_end, extend);
+        let mut msg = MSG::default();
+        let mut delivered = 0;
+        unsafe {
+            while PeekMessageW(
+                &mut msg,
+                Some(view.handle),
+                ILVM_NAV_EDGE,
+                ILVM_NAV_EDGE,
+                PM_REMOVE,
+            )
+            .as_bool()
+            {
+                DispatchMessageW(&msg);
+                delivered += 1;
+            }
+        }
+        assert_eq!(delivered, 1, "投函した ILVM_NAV_EDGE が 1 通届いていない");
+    }
+
+    /// `(to_end, extend)` の 4 通りが `wparam` を往復して元に戻る（送り手と受け口の bit の
+    /// 割り付けが食い違うと、`Ctrl+End` が範囲選択になる・`Ctrl+Shift+End` がマークを付けない）。
+    #[test]
+    fn nav_edge_wparam_round_trips() {
+        for to_end in [false, true] {
+            for extend in [false, true] {
+                assert_eq!(
+                    decode_nav_edge(encode_nav_edge(to_end, extend)),
+                    (to_end, extend)
+                );
+            }
+        }
+        assert_ne!(
+            encode_nav_edge(true, false),
+            encode_nav_edge(false, true),
+            "to_end と extend が同じ bit に載っている"
+        );
+    }
+
     /// `ILVM_NAV_EDGE`（#1390）が実キー押下（`WM_KEYDOWN` の Home/End）と同じ
     /// `input::apply_nav` を通り、行き先の計算とチェック連動（Shift 相当の `extend`）が
     /// 一致することを確かめる。
@@ -4967,8 +5023,7 @@ mod tests {
         use crate::application::item_model::FileItemModel;
         use crate::domain::file_system::{FileItem, FileType};
         use windows::Win32::UI::WindowsAndMessaging::{
-            CreateWindowExW, DestroyWindow, SendMessageW, WINDOW_EX_STYLE, WS_CLIPCHILDREN,
-            WS_POPUP,
+            CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_CLIPCHILDREN, WS_POPUP,
         };
         use windows::core::{PCWSTR, w};
 
@@ -5012,9 +5067,7 @@ mod tests {
         }
 
         // extend=false（to_end=false）: フォーカスだけ先頭へ動き、チェックには触れない。
-        unsafe {
-            SendMessageW(view.handle, ILVM_NAV_EDGE, Some(WPARAM(0)), Some(LPARAM(0)));
-        }
+        post_nav_edge_and_pump(&view, false, false);
         let focus_after_home =
             unsafe { state_mut(view.handle) }.and_then(|s| s.selection.current());
         assert_eq!(focus_after_home, Some(0), "先頭へ移動していない");
@@ -5033,14 +5086,7 @@ mod tests {
             state.selection.set_checked(5, true);
             state.selection.select_single(25);
         }
-        unsafe {
-            SendMessageW(
-                view.handle,
-                ILVM_NAV_EDGE,
-                Some(WPARAM(0b11)),
-                Some(LPARAM(0)),
-            );
-        }
+        post_nav_edge_and_pump(&view, true, true);
         let focus_after_end = unsafe { state_mut(view.handle) }.and_then(|s| s.selection.current());
         assert_eq!(focus_after_end, Some(49), "末尾へ移動していない");
         let checked_after_end: std::collections::BTreeSet<usize> =
@@ -5059,6 +5105,76 @@ mod tests {
                 "範囲外の既存チェックが消えた: {i}"
             );
         }
+
+        unsafe {
+            let _ = DestroyWindow(host);
+        }
+    }
+
+    /// ツリーは単独選択なので、`extend`（`Ctrl+Shift+End`）でも範囲選択・チェックをせず
+    /// 末尾へ移るだけ（#1390）。`handle_edge_nav` のツリー分岐を外して `apply_nav` へ流すと
+    /// 範囲とチェックが付いて落ちる。
+    #[test]
+    fn edge_nav_in_tree_mode_ignores_extend() {
+        use crate::application::item_model::FileItemModel;
+        use crate::domain::file_system::{FileItem, FileType};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_CLIPCHILDREN, WS_POPUP,
+        };
+        use windows::core::{PCWSTR, w};
+
+        let host = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                PCWSTR::null(),
+                WS_POPUP | WS_CLIPCHILDREN,
+                0,
+                0,
+                600,
+                400,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("検証用ウィンドウを作れない");
+
+        let theme = Theme::new(&None);
+        let view = ItemListView::new_tree(host, 1, &theme).expect("ツリービューを作れない");
+        let items: Vec<FileItem> = (0..10)
+            .map(|i| {
+                FileItem::new(
+                    format!("dir{i}"),
+                    std::path::PathBuf::from(format!("dir{i}")),
+                    FileType::Directory,
+                    0,
+                    None,
+                    0,
+                )
+            })
+            .collect();
+        view.set_model(Box::new(FileItemModel::new(items)));
+        {
+            let state = unsafe { state_mut(view.handle) }.expect("ビューの状態が無い");
+            state.selection.select_single(3);
+        }
+
+        post_nav_edge_and_pump(&view, true, true);
+
+        let (current, selected, checked) = unsafe { state_mut(view.handle) }
+            .map(|s| {
+                (
+                    s.selection.current(),
+                    s.selection.selected_indices(),
+                    s.selection.checked_indices(),
+                )
+            })
+            .expect("ビューの状態が無い");
+        assert_eq!(current, Some(9), "末尾のノードへ移動していない");
+        assert_eq!(selected, vec![9], "ツリーで範囲選択された");
+        assert!(checked.is_empty(), "ツリーでチェックが付いた: {checked:?}");
 
         unsafe {
             let _ = DestroyWindow(host);
