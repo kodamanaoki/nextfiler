@@ -777,8 +777,7 @@ struct Palette {
     /// 一致範囲の下に文字色の下線を引く。
     search_match_fill: COLORREF,
     /// インクリメンタルサーチの一致位置マーカー（#2294）。一覧右端の帯に描く目印の色。
-    /// 描画配線（`WM_PAINT`）は M2 で足す。
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// 帯の目印は形で示すのでハイコントラストでもこの色（`COLOR_HIGHLIGHT`）で塗る。
     search_marker_fill: COLORREF,
 }
 
@@ -874,6 +873,9 @@ struct ViewState {
     /// による一致箇所の塗りを未チェック行では行わない。[`ItemListView::set_search_highlight`]
     /// だけが書き換える。
     search_highlight_marked_only: bool,
+    /// スクロール位置の一致マーカー（#2294）が描く一致 index の集合。`WM_PAINT` の
+    /// [`scroll_markers::refresh`] だけが書き換え、`paint_dirty` が読む。
+    scroll_markers: scroll_markers::HitCache,
     /// 描画フォント（本ビューが所有・破棄する）。
     font: HFONT,
     /// [`font`](Self::font) 1 世代ぶんのラベルのレイアウト値——1 行の高さ（実 px・#1624）と
@@ -1681,6 +1683,7 @@ impl ItemListView {
             inactive_dim: 0,
             search_highlight: None,
             search_highlight_marked_only: false,
+            scroll_markers: scroll_markers::HitCache::default(),
             font,
             label,
             image_list: icon_helper::get_system_image_list(true),
@@ -2441,6 +2444,9 @@ unsafe extern "system" fn dispatch(
                     // 内容や列が変わった経路は必ず無効化してここへ来る。非表示の間は来ないが、
                     // 印は残るので現れたときに合う。
                     autofit::arm_if_dirty(hwnd, state);
+                    // 一致マーカー（#2294）の一致集合を今の状態へ合わせる。変わっていれば帯を
+                    // 無効化するので、`BeginPaint` より前（更新領域が確定する前）に呼ぶ。
+                    scroll_markers::refresh(hwnd, state);
                     renderer::paint(hwnd, state);
                 } else {
                     let mut ps = PAINTSTRUCT::default();

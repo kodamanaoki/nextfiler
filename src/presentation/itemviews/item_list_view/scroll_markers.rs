@@ -15,22 +15,25 @@
 //!   [`HitKey`] が変わらない限り（照合器・マークサーチ・並び・チェックの版数が同じ限り）
 //!   [`HitCache::update`] は前回の結果を使い回す。
 //!
-//! Win32 呼び出し（`WM_PAINT` からの描画・`ScrollWindowEx`）は M2 でこのモジュールへ足す。
-//! ここにあるのは純関数・純データ型だけ。
+//! Win32 に触れるのは [`refresh`]（`WM_PAINT` の `BeginPaint` 前）と [`draw`]（`paint_dirty`）、
+//! ピクセルずらし後の帯の無効化（`renderer::scroll_pixels`）の 3 か所。
 
 use std::sync::Arc;
 
-use windows::Win32::Foundation::RECT;
+use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Graphics::Gdi::{
+    CreateSolidBrush, DeleteObject, FillRect, HDC, InvalidateRect,
+};
+use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 
+use super::ViewState;
 use crate::application::incremental_matcher::IncrementalMatcher;
 
 /// マーカー帯の幅（DIP、96 DPI 基準）。
-#[cfg_attr(not(test), allow(dead_code))]
 pub(super) const MARKER_STRIP_WIDTH_DIP: i32 = 4;
 
 /// マーカー 1 つの最小高さ（DIP、96 DPI 基準）。極端に多い項目数で 1px 未満に潰れて
 /// 見えなくなるのを防ぐ。
-#[cfg_attr(not(test), allow(dead_code))]
 pub(super) const MARKER_MIN_HEIGHT_DIP: i32 = 2;
 
 /// [`HitCache`] の再計算要否を決めるキー。
@@ -44,18 +47,27 @@ pub(super) const MARKER_MIN_HEIGHT_DIP: i32 = 2;
 ///
 /// マークサーチをしていないときはチェックが動いても該当は変わらないので、`check_epoch` は
 /// `None` へ畳んで比較から外す（チェックのたびに全件再照合するのを避ける）。
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, Debug)]
 pub(super) struct HitKey {
-    /// 照合器の同一性。`Arc::as_ptr` を `usize` へ落としたもの（照合器自体は `Eq` を持たない）。
-    matcher: usize,
+    /// 照合器の同一性。**`Arc` そのものを持つ**（比較は `Arc::ptr_eq`）。アドレスだけを控えると、
+    /// 旧照合器が解放された後に新しい照合器が同じアドレスへ確保されたとき「同じキー」と
+    /// 誤判定し、古い一致集合を使い続ける。キーが `Arc` を握っている間はアドレスが再利用されない。
+    matcher: Arc<IncrementalMatcher>,
     marked_only: bool,
     structure_epoch: u64,
     check_epoch: Option<u64>,
 }
 
+impl PartialEq for HitKey {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.matcher, &other.matcher)
+            && self.marked_only == other.marked_only
+            && self.structure_epoch == other.structure_epoch
+            && self.check_epoch == other.check_epoch
+    }
+}
+
 /// [`HitKey`] を組む。`marked_only` が偽なら `check_epoch` は比較に使わないので `None` に畳む。
-#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn hit_key(
     matcher: &Arc<IncrementalMatcher>,
     marked_only: bool,
@@ -63,7 +75,7 @@ pub(super) fn hit_key(
     check_epoch: u64,
 ) -> HitKey {
     HitKey {
-        matcher: Arc::as_ptr(matcher) as usize,
+        matcher: matcher.clone(),
         marked_only,
         structure_epoch,
         check_epoch: marked_only.then_some(check_epoch),
@@ -72,13 +84,11 @@ pub(super) fn hit_key(
 
 /// 一致 index の集合のキャッシュ。
 #[derive(Default)]
-#[cfg_attr(not(test), allow(dead_code))]
 pub(super) struct HitCache {
     key: Option<HitKey>,
     hits: Vec<usize>,
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 impl HitCache {
     /// `key` に応じて一致集合を更新する。
     ///
@@ -89,14 +99,18 @@ impl HitCache {
     ///
     /// 戻り値は「一致集合が変わったか」（前後の `Vec` を比較）。呼び出し側は変わったときだけ
     /// マーカー帯を再描画すればよい。
-    pub(super) fn update(&mut self, key: Option<HitKey>, compute: impl FnOnce() -> Vec<usize>) -> bool {
+    pub(super) fn update(
+        &mut self,
+        key: Option<HitKey>,
+        compute: impl FnOnce() -> Vec<usize>,
+    ) -> bool {
         let Some(key) = key else {
             let changed = !self.hits.is_empty();
             self.key = None;
             self.hits.clear();
             return changed;
         };
-        if self.key == Some(key) {
+        if self.key.as_ref() == Some(&key) {
             return false;
         }
         let new_hits = compute();
@@ -117,7 +131,6 @@ impl HitCache {
 /// 該当規則そのもの（[`IncrementalMatcher::is_hit`]）は呼び出し側が `is_hit_at` へ埋め込む
 /// （表示名の取得は一覧モデル、チェック済みかは [`SelectionManager`](crate::presentation::itemviews::selection_manager::SelectionManager)
 /// に依存し、ここへ引数として直接渡すとライフタイムが面倒になるため）。
-#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn compute_hits(count: usize, is_hit_at: impl Fn(usize) -> bool) -> Vec<usize> {
     (0..count).filter(|&i| is_hit_at(i)).collect()
 }
@@ -129,7 +142,6 @@ pub(super) fn compute_hits(count: usize, is_hit_at: impl Fn(usize) -> bool) -> V
 /// ずらして溝内に収める）。写した結果が重なる・接する区間は 1 つへ併合する。
 ///
 /// `content_height <= 0` または溝の高さ `track_bottom - track_top <= 0` なら空を返す。
-#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn marker_spans(
     spans: impl IntoIterator<Item = (i32, i32)>,
     content_height: i32,
@@ -170,7 +182,6 @@ pub(super) fn marker_spans(
 
 /// クライアント領域 `client` のうち、マーカー帯として使う矩形（右端幅 `MARKER_STRIP_WIDTH_DIP`
 /// を `dpi` でスケールしたもの、最低 1px）。縦はクライアント全高。
-#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn strip_rect(client: RECT, dpi: u32) -> RECT {
     let width = (MARKER_STRIP_WIDTH_DIP * dpi as i32 / 96).max(1);
     RECT {
@@ -183,7 +194,6 @@ pub(super) fn strip_rect(client: RECT, dpi: u32) -> RECT {
 
 /// `area`（再描画対象の矩形、通常は `WM_PAINT` の無効領域や `ScrollWindowEx` のシフト元/先）と
 /// マーカー帯 `strip` の交差。交差が無ければ `None`。
-#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn strip_in_area(area: RECT, strip: RECT) -> Option<RECT> {
     let left = area.left.max(strip.left);
     let top = area.top.max(strip.top);
@@ -200,6 +210,141 @@ pub(super) fn strip_in_area(area: RECT, strip: RECT) -> Option<RECT> {
     })
 }
 
+/// 標準スクロールバーの矩形（クライアント座標の上端・下端）と矢印ボタンの高さから、つまみが
+/// 動く溝の縦範囲を求める。矢印を除いた高さが無い（極端に低いウィンドウ）なら `None`。
+pub(super) fn track_from_scrollbar(top: i32, bottom: i32, arrow: i32) -> Option<(i32, i32)> {
+    let (t, b) = (top + arrow.max(0), bottom - arrow.max(0));
+    (b > t).then_some((t, b))
+}
+
+/// マーカーを写す縦範囲（クライアント座標）。
+///
+/// 縦スクロールバーが出ていれば**その溝**（矢印を除いた範囲）に合わせる——「つまみがこの高さに
+/// 来ればこの一致が見えている」という対応を保つため。取れなければ行の領域（列ヘッダーの下〜
+/// クライアント下端）へ落とす。
+fn track_range(hwnd: HWND, client: RECT, header_h: i32) -> (i32, i32) {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::Graphics::Gdi::MapWindowPoints;
+    use windows::Win32::UI::WindowsAndMessaging::{GetScrollBarInfo, OBJID_VSCROLL, SCROLLBARINFO};
+    /// `STATE_SYSTEM_INVISIBLE`（oleacc）。`Win32_UI_Controls` 側の型付き定数を引くためだけに
+    /// feature を増やさない。
+    const STATE_SYSTEM_INVISIBLE: u32 = 0x8000;
+
+    let mut sbi = SCROLLBARINFO {
+        cbSize: std::mem::size_of::<SCROLLBARINFO>() as u32,
+        ..Default::default()
+    };
+    let visible = unsafe { GetScrollBarInfo(hwnd, OBJID_VSCROLL, &mut sbi) }.is_ok()
+        && sbi.rgstate[0] & STATE_SYSTEM_INVISIBLE == 0;
+    if visible {
+        // `rcScrollBar` はスクリーン座標。
+        let mut pts = [
+            POINT {
+                x: 0,
+                y: sbi.rcScrollBar.top,
+            },
+            POINT {
+                x: 0,
+                y: sbi.rcScrollBar.bottom,
+            },
+        ];
+        unsafe {
+            MapWindowPoints(None, Some(hwnd), &mut pts);
+        }
+        if let Some(track) = track_from_scrollbar(pts[0].y, pts[1].y, sbi.dxyLineButton) {
+            return track;
+        }
+    }
+    (header_h, client.bottom)
+}
+
+/// 今のビューで一致集合を持つべきかを [`HitKey`] として返す。検索していない・クエリが空・
+/// スクロールできない（全件が見えていてマーカーが要らない）なら `None`。
+fn current_key(state: &ViewState) -> Option<HitKey> {
+    let matcher = state.search_highlight.as_ref().filter(|m| m.has_query())?;
+    if state.layouter.max_scroll_offset() <= 0 {
+        return None;
+    }
+    Some(hit_key(
+        matcher,
+        state.search_highlight_marked_only,
+        state.selection.structure_epoch(),
+        state.selection.check_epoch(),
+    ))
+}
+
+/// `WM_PAINT` の `BeginPaint` より前に呼び、一致集合を今の状態へ合わせる。
+///
+/// 一致集合が変わったら帯を無効化する。`BeginPaint` 前の無効化は同じ `WM_PAINT` の更新領域に
+/// 合流するので、一致を変えた側（チェックの切り替えで該当行だけを無効化した、差分適用で
+/// 並びが変わった等）がマーカーの存在を知らなくても、帯の目印が古いまま残らない。変える側に
+/// 「マーカーへ知らせる」責務を持たせず、描く直前に版数で検出する形にしてある。
+pub(super) fn refresh(hwnd: HWND, state: &mut ViewState) {
+    let key = current_key(state);
+    let model = state.model.as_deref();
+    let selection = &state.selection;
+    let matcher = state.search_highlight.as_deref();
+    let marked_only = state.search_highlight_marked_only;
+    let changed = state.scroll_markers.update(key, || {
+        let (Some(model), Some(matcher)) = (model, matcher) else {
+            return Vec::new();
+        };
+        let started = std::time::Instant::now();
+        let hits = compute_hits(model.count(), |i| {
+            model.item_at(i).is_some_and(|item| {
+                matcher.is_hit(&item.name, marked_only, selection.is_checked(i))
+            })
+        });
+        log::debug!(
+            "scroll markers: {} hits / {} items in {:?}",
+            hits.len(),
+            model.count(),
+            started.elapsed()
+        );
+        hits
+    });
+    if changed {
+        let mut client = RECT::default();
+        unsafe {
+            let _ = GetClientRect(hwnd, &mut client);
+            let _ = InvalidateRect(Some(hwnd), Some(&strip_rect(client, state.dpi)), false);
+        }
+    }
+}
+
+/// マーカー帯へ目印を描く（`paint_dirty` から、行・ラバーバンド・ドロップ枠の後に呼ぶ）。
+///
+/// 帯そのものの地は塗らない（行の右端が透けて見える）。目印は位置がスクロール量に依存しない
+/// ので、部分再描画のコマでも同じ位置へ描けばよい（クリップは呼び出し側の更新領域）。
+pub(super) fn draw(hdc: HDC, hwnd: HWND, state: &ViewState, client: RECT) {
+    let hits = state.scroll_markers.hits();
+    if hits.is_empty() || state.layouter.max_scroll_offset() <= 0 {
+        return;
+    }
+    let (track_top, track_bottom) = track_range(hwnd, client, state.metrics.header_height);
+    let min_height = (MARKER_MIN_HEIGHT_DIP * state.dpi as i32 / 96).max(1);
+    let spans = marker_spans(
+        hits.iter().filter_map(|&i| state.layouter.content_span(i)),
+        state.layouter.content_height(),
+        track_top,
+        track_bottom,
+        min_height,
+    );
+    let strip = strip_rect(client, state.dpi);
+    unsafe {
+        let brush = CreateSolidBrush(state.palette.search_marker_fill);
+        for (y0, y1) in spans {
+            let r = RECT {
+                top: y0,
+                bottom: y1,
+                ..strip
+            };
+            FillRect(hdc, &r, brush);
+        }
+        let _ = DeleteObject(brush.into());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -207,7 +352,11 @@ mod tests {
     use std::cell::Cell;
 
     fn matcher(query: &str) -> Arc<IncrementalMatcher> {
-        Arc::new(IncrementalMatcher::new(query, None, IncrementalMatchMode::Prefix))
+        Arc::new(IncrementalMatcher::new(
+            query,
+            None,
+            IncrementalMatchMode::Prefix,
+        ))
     }
 
     // ─── HitKey / HitCache ─────────────────────────────
@@ -230,7 +379,7 @@ mod tests {
         let key = hit_key(&m, false, 1, 1);
         let mut cache = HitCache::default();
         let calls = Cell::new(0);
-        cache.update(Some(key), || {
+        cache.update(Some(key.clone()), || {
             calls.set(calls.get() + 1);
             vec![1, 2]
         });
@@ -238,7 +387,7 @@ mod tests {
         assert_eq!(cache.hits(), &[1, 2]);
 
         // 同じキーなら compute を呼ばない。
-        cache.update(Some(key), || {
+        cache.update(Some(key.clone()), || {
             calls.set(calls.get() + 1);
             vec![9]
         });
@@ -253,7 +402,10 @@ mod tests {
         let key2 = hit_key(&m, false, 2, 1);
         let mut cache = HitCache::default();
 
-        assert!(cache.update(Some(key1), || vec![1, 2]), "初回は必ず変化扱い");
+        assert!(
+            cache.update(Some(key1), || vec![1, 2]),
+            "初回は必ず変化扱い"
+        );
         // キーが変わっても結果が同じなら「変化なし」。
         assert!(!cache.update(Some(key2), || vec![1, 2]));
         let key3 = hit_key(&m, false, 3, 1);
@@ -265,7 +417,7 @@ mod tests {
         let m = matcher("a");
         let key = hit_key(&m, false, 1, 1);
         let mut cache = HitCache::default();
-        cache.update(Some(key), || vec![1, 2]);
+        cache.update(Some(key.clone()), || vec![1, 2]);
         assert!(cache.update(None, || panic!("compute は呼ばれない")));
         assert!(cache.hits().is_empty());
         // 既に空なら「変化なし」。
@@ -326,6 +478,14 @@ mod tests {
             marker_spans([(0, 10)], 1000, 100, 100, MARKER_MIN_HEIGHT_DIP).is_empty(),
             "溝の高さ 0"
         );
+    }
+
+    // ─── track_from_scrollbar ─────────────────────────────
+
+    #[test]
+    fn track_excludes_arrow_buttons() {
+        assert_eq!(track_from_scrollbar(0, 600, 17), Some((17, 583)));
+        assert_eq!(track_from_scrollbar(0, 30, 17), None, "矢印だけで埋まる");
     }
 
     // ─── strip_rect / strip_in_area ─────────────────────────────

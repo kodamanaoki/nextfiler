@@ -2003,7 +2003,11 @@ mod tests {
             for i in [0usize, 3, 99] {
                 let row = l.row_rect(i).unwrap();
                 let span = l.content_span(i).unwrap();
-                assert_eq!(row.y + l.scroll_offset() - 24, span.0, "index {i} scroll {scroll}");
+                assert_eq!(
+                    row.y + l.scroll_offset() - 24,
+                    span.0,
+                    "index {i} scroll {scroll}"
+                );
                 assert_eq!(row.height, span.1);
             }
         }
@@ -2036,7 +2040,11 @@ mod tests {
             for i in 0..10usize {
                 let cell = l.cell_rect(i).unwrap();
                 let span = l.content_span(i).unwrap();
-                assert_eq!(cell.y + l.scroll_offset(), span.0, "index {i} scroll {scroll}");
+                assert_eq!(
+                    cell.y + l.scroll_offset(),
+                    span.0,
+                    "index {i} scroll {scroll}"
+                );
                 assert_eq!(cell.height, span.1);
             }
         }
@@ -2056,7 +2064,11 @@ mod tests {
             for i in 0..4usize {
                 let cell = g.cell_rect(i).unwrap();
                 let span = g.content_span(i).unwrap();
-                assert_eq!(cell.y + g.scroll_offset(), span.0, "index {i} scroll {scroll}");
+                assert_eq!(
+                    cell.y + g.scroll_offset(),
+                    span.0,
+                    "index {i} scroll {scroll}"
+                );
                 assert_eq!(cell.height, span.1);
             }
         }
