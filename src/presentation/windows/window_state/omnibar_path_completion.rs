@@ -116,9 +116,17 @@ impl OmnibarController {
         // 失敗（アクセス拒否・通信断）も空一覧として持つ。候補を出さないだけで、エラーは
         // 知らせない——打っている最中の入力欄へ割り込むほどの事象ではなく、`Enter` で移動すれば
         // そこで通常のエラーとして出る。
+        // 列挙には親を指す `..`（と `.`）が混ざる（フライアウトの `flyout_children` と同じく除く）。
+        // 残すと `C:\Windows\..` が候補に並び、`Tab` で親へ戻る偽の「子フォルダー」になる。
         completion.listing = PathListing::Ready(
             result
-                .map(|items| items.into_iter().map(|item| item.name).collect())
+                .map(|items| {
+                    items
+                        .into_iter()
+                        .map(|item| item.name)
+                        .filter(|name| name != "." && name != "..")
+                        .collect()
+                })
                 .unwrap_or_default(),
         );
         let parent_text = completion.parent_text.clone();
@@ -334,6 +342,15 @@ mod tests {
         // 取得済みの親への打鍵は一覧を絞り直すだけ。
         type_text(&mut state, &ab, r"C:\U");
         assert_eq!(ab.items(), vec![r"C:\Users".to_string()]);
+    }
+
+    /// 列挙に混ざる `..` / `.` は候補にしない（実機で `C:\Windows\..` が並んだ）。
+    #[test]
+    fn dot_entries_are_not_candidates() {
+        let (mut state, ab) = edit_state();
+        type_text(&mut state, &ab, r"C:\Windows\");
+        complete(&mut state, &["..", ".", "System32"]);
+        assert_eq!(ab.items(), vec![r"C:\Windows\System32".to_string()]);
     }
 
     #[test]
