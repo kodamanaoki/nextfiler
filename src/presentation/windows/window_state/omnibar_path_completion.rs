@@ -23,7 +23,7 @@ use crate::domain::FileItem;
 use crate::domain::error::AppError;
 use crate::presentation::components::omnibar::OmnibarMode;
 use crate::presentation::components::path_completion::{
-    CANDIDATE_LIMIT, accept_text, candidate_text, parent_location, rank, split_input,
+    CANDIDATE_LIMIT, accept_text, candidate_text, folder_names, parent_location, rank, split_input,
 };
 
 impl OmnibarController {
@@ -113,22 +113,7 @@ impl OmnibarController {
             Self::cancel_path_completion(state);
             return;
         }
-        // 失敗（アクセス拒否・通信断）も空一覧として持つ。候補を出さないだけで、エラーは
-        // 知らせない——打っている最中の入力欄へ割り込むほどの事象ではなく、`Enter` で移動すれば
-        // そこで通常のエラーとして出る。
-        // 列挙には親を指す `..`（と `.`）が混ざる（フライアウトの `flyout_children` と同じく除く）。
-        // 残すと `C:\Windows\..` が候補に並び、`Tab` で親へ戻る偽の「子フォルダー」になる。
-        completion.listing = PathListing::Ready(
-            result
-                .map(|items| {
-                    items
-                        .into_iter()
-                        .map(|item| item.name)
-                        .filter(|name| name != "." && name != "..")
-                        .collect()
-                })
-                .unwrap_or_default(),
-        );
+        completion.listing = PathListing::Ready(folder_names(result));
         let parent_text = completion.parent_text.clone();
         let text = state
             .ui

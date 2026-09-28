@@ -10,6 +10,8 @@
 //! 解析がセグメントをパーセントデコードするので、名前は表示形の書き出しと同じ
 //! [`encode_segment`] で符号化してから継ぐ（生で継ぐと `a%20b` という名前が `a b` を指す）。
 
+use crate::domain::FileItem;
+use crate::domain::error::AppError;
 use crate::domain::virtual_path::{
     VirtualPath, encode_segment, trim_url_body_trailing_slashes, url_scheme,
 };
@@ -77,6 +79,23 @@ fn is_absolute_local_parent(path: &Path) -> bool {
         Prefix::UNC(_, share) | Prefix::VerbatimUNC(_, share) => !share.is_empty(),
         _ => false,
     }
+}
+
+/// 列挙結果からフォルダー名の一覧を取り出す。
+///
+/// 列挙には親を指す `..`（と `.`）が混ざるので名前で除く（実機で `C:\Windows\..` が候補に並び、
+/// `Tab` で親へ戻る偽の「子フォルダー」になった）。失敗は空一覧として持つ——打っている最中の
+/// 入力欄へ割り込むほどの事象ではなく、確定して移動すればそこで通常のエラーとして出る。
+pub fn folder_names(result: Result<Vec<FileItem>, AppError>) -> Vec<String> {
+    result
+        .map(|items| {
+            items
+                .into_iter()
+                .map(|item| item.name)
+                .filter(|name| name != "." && name != "..")
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// 子フォルダー名を照合して候補の順に並べる（大文字小文字は区別しない）。
@@ -235,6 +254,29 @@ mod tests {
         let all = names(&["b", "A", "c"]);
         assert_eq!(rank(&all, "", 10), names(&["A", "b", "c"]));
         assert_eq!(rank(&all, "", 2), names(&["A", "b"]));
+    }
+
+    /// `..` / `.` は除き、失敗（`Err`）は空一覧として持つ。
+    #[test]
+    fn folder_names_drops_dot_entries_and_errors() {
+        let item = |name: &str| {
+            FileItem::new(
+                name.to_string(),
+                std::path::PathBuf::from(name),
+                crate::domain::FileType::Directory,
+                0,
+                None,
+                0,
+            )
+        };
+        assert_eq!(
+            folder_names(Ok(vec![item(".."), item("."), item("System32")])),
+            names(&["System32"])
+        );
+        assert_eq!(
+            folder_names(Err(AppError::PermissionDenied("x".into()))),
+            Vec::<String>::new()
+        );
     }
 
     #[test]
