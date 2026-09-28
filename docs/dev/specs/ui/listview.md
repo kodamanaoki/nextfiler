@@ -531,8 +531,8 @@ List / Grid の**行が無い余白**で左ボタンを押してドラッグす�
 フォルダーサイズの計算結果は `FolderSizeCache`（`application/folder_size_cache.rs`、全窓で共有）へ記録され、設定の保存（`save_config`）のついでに変更があれば `folder_sizes.toml` へ書き出されます。一覧の確定（アクティブタブの `apply_items_to_pane_with_memory` と、隠れたタブの `handle_list_dir_complete`。どちらも `set_model` の直後）で `FolderSizeController::apply_cached_sizes` がフォルダー行ごとにキャッシュを引き、ヒットした行へ `apply_cached_cell_text()` と `apply_measured_sizes()` を当てます。ストリーミングの初回バッチには当てません（確定時に作り直されるため）。
 
 - `cell_overrides` の値は `CellOverride { text, stale }` で、キャッシュ由来（`stale`）のセルは文字色を背景へ寄せて薄く描きます。文字列にも `≈` を付けます——ハイコントラストでは色の差が消えるため、形でも区別します。その場で測った値（`apply_resolved_cell_text()`）は `stale: false` で上書きします。
-- キーは `canonical_url_of` の正規 URL、照合は `location_match_key`（#2302）です。保存時のフォルダー自身の `last_modified` と行の値が両方あって食い違えば、そのエントリを捨てて表示しません。
-- ローカルの監視（`apply_fs_events`）はイベントを取り出した時点で、**監視先**とその祖先・イベントが指す子の配下を無効化します（イベントの名前は監視先からの相対なので、表示中のフォルダーと食い違ってフル再列挙へ倒す経路でも監視先を基点にします）。
+- キーは `canonical_url_of` の正規 URL、照合は `location_match_key`（#2302）です。保存時のフォルダー自身の `last_modified` と行の値が両方あって食い違えば、そのエントリを捨てて表示しません。ただしローカルの NTFS では、子フォルダーへ書き込んでも親の列挙（`FindFirstFileW`）に載る子の更新日時は動かない（直接 stat したときだけ新しい値が返る。実測）ので、この照合はほぼ効きません。
+- ローカルの監視（`apply_fs_events`）はイベントを取り出した時点で、**監視先**とその祖先・イベントが指す子の配下を無効化します（イベントの名前は監視先からの相対なので、表示中のフォルダーと食い違ってフル再列挙へ倒す経路でも監視先を基点にします）。監視は非再帰なので、孫以下への書き込みは子フォルダーの変更としても届きません（実測）。検知できない変化があることを前提に、表示は常に「計算時点の値」として区別します。
 
 ### 自然順ソート（#1357）
 
