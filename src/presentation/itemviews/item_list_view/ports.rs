@@ -337,6 +337,9 @@ impl crate::presentation::components::specs::ListViewOperation for ItemListView 
     fn total_item_count(&self) -> usize {
         self.total_item_count()
     }
+    fn navigate_to_edge(&self, to_end: bool, extend: bool) {
+        self.post_nav_edge(to_end, extend);
+    }
 }
 
 /// アプリ層が依存するプレゼンテーション層ポート [`TreeViewOperation`] の本番実装（tree モード）。
@@ -469,5 +472,8 @@ impl crate::presentation::components::specs::TreeViewOperation for ItemListView 
     }
     fn take_pending_drop(&self) -> Option<PendingDrop> {
         self.take_pending_drop()
+    }
+    fn navigate_to_edge(&self, to_end: bool, extend: bool) {
+        self.post_nav_edge(to_end, extend);
     }
 }

@@ -550,6 +550,16 @@ pub trait ListViewOperation {
     /// 名前は `SetWindowTextW` で**一度置いてくる**ため、言語を変えても書き戻らない。
     /// 生成時と同じ関数を呼ぶ実装にすること（キーを 2 か所へ書くと片方だけ古くなる）。
     fn apply_accessible_name(&self) {}
+    /// 先頭/末尾へフォーカスを移す（`Ctrl+Home` / `Ctrl+End` 等, #1390）。`extend` は範囲選択
+    /// （チェック連動, #1423）。既定 no-op。
+    ///
+    /// **非同期**（自分の窓へ `PostMessage`）で実装すること。呼び出し側（コマンドハンドラー）は
+    /// `WindowState` を借用中に呼ぶことがあり、同期に実行すると親通知（`ILVN_*`）が同じ借用へ
+    /// 再入する。ポストされた側は実キー押下（`WM_KEYDOWN` の Home/End）と**同じ経路**を通って
+    /// 移動を適用するため、ツリー選択通知（ナビゲーション駆動）・`ILVN_VIEWPORT_CHANGED`
+    /// （ロール解決）も同じタイミングで非同期に出る。**呼び出し側は `update_roles_viewport` を
+    /// 呼び直さなくてよい。**
+    fn navigate_to_edge(&self, _to_end: bool, _extend: bool) {}
 }
 
 /// TabControl操作の抽象インターフェース
@@ -792,6 +802,10 @@ pub trait TreeViewOperation {
     /// 支援技術向けの名前（#802）を現在のロケールで載せ直す（#1667）。既定 no-op。
     /// 詳細は [`ListViewOperation::apply_accessible_name`]。
     fn apply_accessible_name(&self) {}
+    /// 先頭/末尾へフォーカスを移す（`Ctrl+Home` / `Ctrl+End` 等, #1390）。ツリーは単独選択の
+    /// ため `extend` は無視する。既定 no-op。詳細は
+    /// [`ListViewOperation::navigate_to_edge`]。
+    fn navigate_to_edge(&self, _to_end: bool, _extend: bool) {}
 }
 
 /// パンくずバー操作の抽象インターフェース（#676）。
