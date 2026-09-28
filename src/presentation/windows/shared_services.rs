@@ -12,12 +12,14 @@
 //! [`WindowState::new`]: super::window_state::WindowState::new
 
 use crate::application::auth_services::AuthServices;
+use crate::application::folder_size_cache::FolderSizeCache;
 use crate::application::history_manager::HistoryManager;
 use crate::application::navigator::CloudFileSystems;
 use crate::application::registered_folder_manager::RegisteredFolderManager;
 use crate::application::tab_decoration_manager::TabDecorationManager;
 use crate::domain::FileSystem;
 use crate::domain::config::{AppConfig, ConfigStore};
+use crate::infrastructure::folder_size_cache_repository::FolderSizeCacheRepository;
 use crate::infrastructure::ftp_filesystem::FtpConnections;
 use crate::infrastructure::s3_filesystem::S3Connections;
 use crate::infrastructure::sftp_filesystem::SftpConnections;
@@ -49,6 +51,10 @@ pub struct SharedServices {
     pub tag_repository: Arc<TagRepository>,
     /// タブセット（#1396）の永続化先（`tab_sets.toml`）。
     pub tab_set_repository: Arc<TabSetRepository>,
+    /// フォルダーサイズの永続キャッシュ（#1415）。全窓・全ジョブで共有するメモリ表。
+    pub folder_size_cache: Arc<FolderSizeCache>,
+    /// フォルダーサイズキャッシュの永続化先（`folder_sizes.toml`）。
+    pub folder_size_cache_repository: Arc<FolderSizeCacheRepository>,
     pub sftp_connections: Arc<SftpConnections>,
     pub ftp_connections: Arc<FtpConnections>,
     pub webdav_connections: Arc<WebDavConnections>,
@@ -141,6 +147,15 @@ impl SharedServices {
             crate::infrastructure::app_paths::tab_sets_file(),
         ));
 
+        // フォルダーサイズの永続キャッシュ（#1415）。タグ・タブセットと同じく別ファイル
+        // （`folder_sizes.toml`）から、起動時に 1 回だけ読み込む。作り直せる情報なので、
+        // 読み込み失敗時の原本退避は行わない（リポジトリ側の判断）。
+        let folder_size_cache_repository = Arc::new(FolderSizeCacheRepository::new(
+            crate::infrastructure::app_paths::folder_sizes_file(),
+        ));
+        let folder_size_cache = Arc::new(FolderSizeCache::new());
+        folder_size_cache.load(folder_size_cache_repository.load());
+
         // SFTP（sftp://）接続の共有ホルダー。専用 tokio ランタイム・known_hosts・接続キャッシュを
         // 全窓・全ペイン/タブで共有する（クラウドの cloud_fs に相当）。ランタイムは初回の sftp://
         // 使用時に遅延生成されるため、sftp を使わない起動ではスレッドを立てない。
@@ -164,6 +179,8 @@ impl SharedServices {
             cloud_fs,
             tag_repository,
             tab_set_repository,
+            folder_size_cache,
+            folder_size_cache_repository,
             sftp_connections,
             ftp_connections,
             webdav_connections,

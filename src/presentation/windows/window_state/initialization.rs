@@ -396,6 +396,8 @@ impl WindowState {
             config_repository: Some(shared.config_store.clone()),
             tag_repository: Some(shared.tag_repository.clone()),
             tab_set_repository: Some(shared.tab_set_repository.clone()),
+            folder_size_cache: Some(shared.folder_size_cache.clone()),
+            folder_size_cache_repository: Some(shared.folder_size_cache_repository.clone()),
             file_system: fs,
             shell_fs,
             cloud_fs,

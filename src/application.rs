@@ -11,6 +11,7 @@ pub mod file_split;
 pub mod file_type_summary;
 pub mod folder_compare;
 pub mod folder_size;
+pub mod folder_size_cache;
 pub mod folder_sync;
 pub mod history_manager;
 pub mod home_model;

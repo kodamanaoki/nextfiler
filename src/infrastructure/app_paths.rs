@@ -1,4 +1,5 @@
-//! アプリが持つデータファイル（`config.toml` / `tags.toml` / `tab_sets.toml`）の置き場所（#1317）。
+//! アプリが持つデータファイル（`config.toml` / `tags.toml` / `tab_sets.toml` /
+//! `folder_sizes.toml`）の置き場所（#1317）。
 //!
 //! NextFiler はポータブル運用を前提に、設定を **実行ファイルの隣**へ置く（`%APPDATA%` では
 //! ない）。導出をファイルごとに書くと、`main` が `config.toml` を読む場所と別のモジュールが
@@ -33,16 +34,23 @@ pub fn tab_sets_file() -> PathBuf {
     data_dir().join("tab_sets.toml")
 }
 
+/// フォルダーサイズキャッシュファイル（`folder_sizes.toml`, #1415）のパス。
+pub fn folder_sizes_file() -> PathBuf {
+    data_dir().join("folder_sizes.toml")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// 設定・タグ・タブセットは**同じディレクトリ**に置く。別々に導出していると、片方だけ
-    /// 相対パスへフォールバックしたときに離れた場所を読み書きする。
+    /// 設定・タグ・タブセット・フォルダーサイズキャッシュは**同じディレクトリ**に置く。
+    /// 別々に導出していると、片方だけ相対パスへフォールバックしたときに離れた場所を
+    /// 読み書きする。
     #[test]
     fn config_and_tags_live_side_by_side() {
         assert_eq!(config_file().parent(), tags_file().parent());
         assert_eq!(config_file().parent(), tab_sets_file().parent());
+        assert_eq!(config_file().parent(), folder_sizes_file().parent());
         assert_eq!(config_file().parent(), Some(data_dir().as_path()));
     }
 
@@ -51,5 +59,9 @@ mod tests {
         assert_eq!(config_file().file_name().unwrap(), "config.toml");
         assert_eq!(tags_file().file_name().unwrap(), "tags.toml");
         assert_eq!(tab_sets_file().file_name().unwrap(), "tab_sets.toml");
+        assert_eq!(
+            folder_sizes_file().file_name().unwrap(),
+            "folder_sizes.toml"
+        );
     }
 }

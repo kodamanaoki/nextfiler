@@ -727,6 +727,20 @@ impl LayoutController {
                 log::error!("Failed to save config: {:?}", e);
             }
         }
+
+        // フォルダーサイズの永続キャッシュ（#1415）。`config.toml` とは別ファイル
+        // （`folder_sizes.toml`）なので `config_repository` の有無とは独立に保存する。
+        // 変更が無ければ保存自体を省く（`take_dirty` が false のまま）。
+        if let (Some(cache), Some(repo)) = (
+            &state.services.folder_size_cache,
+            &state.services.folder_size_cache_repository,
+        ) && cache.take_dirty()
+            && let Err(e) = repo.save(&cache.snapshot())
+        {
+            log::error!("Failed to save folder size cache: {:?}", e);
+            // 次の保存機会で再試行できるよう、下ろした印を立て直す。
+            cache.mark_dirty();
+        }
     }
 
     /// ディスク上の設定・タグから、**メモリ側のホルダーを作り直す**（#1504）。
