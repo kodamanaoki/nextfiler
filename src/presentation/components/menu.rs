@@ -400,6 +400,17 @@ define_menu_ids! {
     IDM_SELECT_TOGGLE;
     /// `Home`: 全選択トグル（全選択 ⇄ 全解除）。常時全選択の [`IDM_EDIT_SELECT_ALL`] とは別。
     IDM_SELECT_ALL_TOGGLE;
+    /// `Ctrl+Home`: フォーカス項目を先頭へ移す（#1390）。ツリーにフォーカスがあれば
+    /// ルート側の先頭ノードへ、それ以外は一覧の先頭行へ。範囲選択はしない。
+    IDM_CURSOR_FIRST;
+    /// `Ctrl+End`: フォーカス項目を末尾へ移す（#1390）。[`IDM_CURSOR_FIRST`] の逆方向。
+    IDM_CURSOR_LAST;
+    /// `Ctrl+Shift+Home`: フォーカス項目を先頭まで範囲選択で移す（#1390）。
+    /// [`IDM_CURSOR_FIRST`] のマーク連動版（#1423）。ツリーは単独選択のため範囲選択を無視する。
+    IDM_EXTEND_TO_FIRST;
+    /// `Ctrl+Shift+End`: フォーカス項目を末尾まで範囲選択で移す（#1390）。
+    /// [`IDM_EXTEND_TO_FIRST`] の逆方向。
+    IDM_EXTEND_TO_LAST;
     /// 直前に確定したパターンでマークをトグルする（#860）。該当行が全てマーク済みなら解除、
     /// そうでなければ付与。パターン未確定なら no-op。既定キーは持たない——#1525 で `End` を
     /// 手放し、ItemListView 既定の末尾移動へ戻した（メニューとコマンドパレットから起動する）。

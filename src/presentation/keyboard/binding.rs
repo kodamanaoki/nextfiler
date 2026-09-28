@@ -63,8 +63,8 @@ use crate::presentation::command_registry;
 use crate::presentation::components::menu;
 use std::sync::OnceLock;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    VK_DELETE, VK_DOWN, VK_F1, VK_F2, VK_F3, VK_F4, VK_F5, VK_F6, VK_HOME, VK_INSERT, VK_LEFT,
-    VK_NEXT, VK_PRIOR, VK_RIGHT, VK_SPACE,
+    VK_DELETE, VK_DOWN, VK_END, VK_F1, VK_F2, VK_F3, VK_F4, VK_F5, VK_F6, VK_HOME, VK_INSERT,
+    VK_LEFT, VK_NEXT, VK_PRIOR, VK_RIGHT, VK_SPACE,
 };
 
 /// フォーカス文脈と一覧の見出し。定義はコマンド定義と同居させてある（#1530）ので、
@@ -119,6 +119,15 @@ impl Chord {
             ctrl: false,
             shift: false,
             alt: true,
+        }
+    }
+    /// `Ctrl+Shift`。
+    const fn ctrl_shift(key: u16) -> Self {
+        Self {
+            key,
+            ctrl: true,
+            shift: true,
+            alt: false,
         }
     }
 
@@ -337,6 +346,30 @@ pub const BINDINGS: &[Binding] = &[
     //
     // [`is_pass_through_key`]: crate::presentation::keyboard::key_mapping::is_pass_through_key
     b(Chord::ctrl(VK_DOWN.0), Scope::Any, menu::IDM_TAB_LIST),
+    // 先頭/末尾へのカーソルジャンプ（#1390）。`Home`/`End`/`Shift+Home` は #1379 で全マーク
+    // トグル・反転に割り当て済みなので、ジャンプは `Ctrl` 併用へ置く。`Ctrl+Home`/`Ctrl+End`
+    // は修飾 + 英字ではないため `Ctrl`+英字の恒久予約（#1379 原則 2）に触れない。
+    //
+    // `Scope::List` ではなく `Scope::Any` にしているのは、横取りレーン
+    // （`intercept_ctrl_in_view`）がスコープを見ずにキー単位で握るため——`List` だけへ割り当てる
+    // と、ツリーの `Ctrl+End`（現状は素通しで末尾ノードへ移動）まで横取りされるのに束縛が無く
+    // 無反応になる。ハンドラー側でフォーカス（ツリー/一覧）に応じて振り分ける。
+    //
+    // `Ctrl+Shift+Home`/`Ctrl+Shift+End` も併せて割り当てる。`Ctrl+Home`/`Ctrl+End` だけを配ると、
+    // `Ctrl+Shift+Home`（現状は修飾フォールバックでマーク反転）・`Ctrl+Shift+End`（現状は末尾まで
+    // 範囲選択）が「範囲選択なしのジャンプ」へ化けてしまう。範囲選択版として明示する。
+    b(Chord::ctrl(VK_HOME.0), Scope::Any, menu::IDM_CURSOR_FIRST),
+    b(Chord::ctrl(VK_END.0), Scope::Any, menu::IDM_CURSOR_LAST),
+    b(
+        Chord::ctrl_shift(VK_HOME.0),
+        Scope::Any,
+        menu::IDM_EXTEND_TO_FIRST,
+    ),
+    b(
+        Chord::ctrl_shift(VK_END.0),
+        Scope::Any,
+        menu::IDM_EXTEND_TO_LAST,
+    ),
     // ===== リストフォーカス専用（List）=====
     b(
         Chord::plain(VK_SPACE.0),
@@ -1607,10 +1640,9 @@ mod tests {
             command_for(ctrl(VK_SPACE.0), Scope::List),
             Some(menu::IDM_SELECT_TOGGLE)
         );
-        assert_eq!(
-            command_for(ctrl(VK_HOME.0), Scope::List),
-            Some(menu::IDM_SELECT_ALL_TOGGLE)
-        );
+        // `Ctrl+Home` は #1390 で先頭へのカーソルジャンプ専用の完全一致束縛に変わったため、
+        // ここでは `Home`（全選択トグル）への修飾フォールバックの表明を外した
+        // （`edge_jump_bindings_resolve_in_list_and_tree` が新しい解決先を固定する）。
         assert_eq!(
             command_for(ctrl(KEY_1), Scope::List),
             Some(menu::IDM_VIEW_SINGLE_PANE)
@@ -1649,6 +1681,33 @@ mod tests {
             command_for(ctrl_shift_space, Scope::List),
             Some(menu::IDM_SELECT_TOGGLE)
         );
+    }
+
+    /// 先頭/末尾へのカーソルジャンプ（#1390）。`Scope::Any` で割り当てているため List / Tree の
+    /// 両方で解決される——`Scope::List` だけに割り当てるとツリーの `Ctrl+End`（コントロール既定の
+    /// 末尾移動）が Ctrl レーンで横取りされたまま未束縛で飲み込まれてしまう。`Ctrl+Shift+Home`
+    /// / `Ctrl+Shift+End` も、修飾フォールバック（マーク反転 / 末尾までの範囲選択）より先に
+    /// 完全一致で解決されることを確かめる。
+    #[test]
+    fn edge_jump_bindings_resolve_in_list_and_tree() {
+        for scope in [Scope::List, Scope::Tree] {
+            assert_eq!(
+                command_for(Chord::ctrl(VK_HOME.0), scope),
+                Some(menu::IDM_CURSOR_FIRST)
+            );
+            assert_eq!(
+                command_for(Chord::ctrl(VK_END.0), scope),
+                Some(menu::IDM_CURSOR_LAST)
+            );
+            assert_eq!(
+                command_for(Chord::ctrl_shift(VK_HOME.0), scope),
+                Some(menu::IDM_EXTEND_TO_FIRST)
+            );
+            assert_eq!(
+                command_for(Chord::ctrl_shift(VK_END.0), scope),
+                Some(menu::IDM_EXTEND_TO_LAST)
+            );
+        }
     }
 
     #[test]
@@ -1705,7 +1764,9 @@ mod tests {
         }
         // 非 Ctrl 束縛しか持たないコマンドキーは Ctrl レーンの対象外（`Ctrl+K` 等は
         // 修飾フォールバックで `K` へ落ちるが、横取り自体は非 Ctrl レーンが済ませている）。
-        for key in [KEY_K, VK_SPACE.0, VK_HOME.0, VK_DELETE.0, VK_F5.0] {
+        // `Home` は #1390 で `Ctrl+Home`（先頭へのカーソルジャンプ）が付いたため、この列からは
+        // 外してある（`edge_jump_bindings_resolve_in_list_and_tree` が Ctrl レーンの解決先を見る）。
+        for key in [KEY_K, VK_SPACE.0, VK_DELETE.0, VK_F5.0] {
             assert!(
                 !intercept_ctrl_in_view(key),
                 "key {key:#x} に Ctrl 束縛は無い"
@@ -1727,7 +1788,10 @@ mod tests {
         }
         // 未割当キーはどのレーンにも載らない。
         assert!(!intercept_ctrl_in_view(KEY_W));
-        assert!(!intercept_ctrl_in_view(VK_END.0));
+        // `End` は #1390 で `Ctrl+End`（末尾へのカーソルジャンプ）が付いたため、Ctrl レーンは
+        // true に変わった。単押し `End` は素通しのまま（コントロール既定の末尾移動、#1525）。
+        assert!(intercept_ctrl_in_view(VK_END.0));
+        assert!(!intercept_in_view(VK_END.0));
     }
 
     /// ドライブ巡回（#1491）は `Ctrl+←` / `Ctrl+→` の**完全一致でだけ**横取りされる。

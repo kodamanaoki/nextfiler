@@ -320,6 +320,13 @@ mod tests {
                 "End も同様に素通しし、ツリーの既定（末尾のノードへ）へ戻る",
             ),
             (
+                VK_END.0,
+                true,
+                false,
+                Outcome::Forward(VK_END.0),
+                "Ctrl+End はツリーでも命令経路（末尾ノードへのジャンプ）へ転送する（#1390）",
+            ),
+            (
                 KEY_4,
                 false,
                 false,

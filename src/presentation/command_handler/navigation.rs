@@ -279,6 +279,22 @@ dispatch_commands! {
     menu::IDM_FILE_OPEN => {
         Self::open_focused_item(state, window);
     }
+
+    // ===== 先頭/末尾へのカーソルジャンプ（#1390）=====
+    // `Ctrl+Home`/`Ctrl+End`/`Ctrl+Shift+Home`/`Ctrl+Shift+End` は `Scope::Any` で束縛されて
+    // いるため、対象はフォーカスのある側（`last_focused_pane`）で振り分ける。
+    menu::IDM_CURSOR_FIRST => {
+        Self::navigate_to_edge(state, false, false);
+    }
+    menu::IDM_CURSOR_LAST => {
+        Self::navigate_to_edge(state, true, false);
+    }
+    menu::IDM_EXTEND_TO_FIRST => {
+        Self::navigate_to_edge(state, false, true);
+    }
+    menu::IDM_EXTEND_TO_LAST => {
+        Self::navigate_to_edge(state, true, true);
+    }
 }
 
 impl NavigationHandler {
@@ -432,6 +448,35 @@ impl NavigationHandler {
             _ => {
                 FileExecuteController::handle_execute_file(state, active_idx, window);
             }
+        }
+    }
+
+    /// フォーカス項目を先頭/末尾へ移す（#1390）。**フォーカスのある側で決める**
+    /// （`last_focused_pane`。[`focused_folder_target`](Self::focused_folder_target) と同じ選び方）。
+    /// ツリーなら [`TreeViewOperation::navigate_to_edge`]、それ以外はアクティブペインの
+    /// アクティブタブの一覧へ委譲する。どちらも自ビューへ非同期に `PostMessage` するだけなので、
+    /// ここでは `update_roles_viewport` を呼び直さなくてよい（実装側の doc を参照）。
+    ///
+    /// [`TreeViewOperation::navigate_to_edge`]:
+    ///     crate::presentation::components::specs::TreeViewOperation::navigate_to_edge
+    fn navigate_to_edge(state: &mut WindowState, to_end: bool, extend: bool) {
+        use crate::presentation::windows::window_state::FocusedPane;
+
+        if state.ui.layout_state.last_focused_pane == FocusedPane::TreeView {
+            if let Some(tv) = state.ui.tree_view_state.view.as_ref() {
+                tv.navigate_to_edge(to_end, extend);
+            }
+            return;
+        }
+        let active_idx = state.ui.pane_manager.active_pane_index();
+        if let Some(lv) = state
+            .ui
+            .pane_manager
+            .panes
+            .get(active_idx)
+            .and_then(|pane| pane.active_tab().list_view.as_ref())
+        {
+            lv.navigate_to_edge(to_end, extend);
         }
     }
 }

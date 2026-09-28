@@ -216,6 +216,20 @@ mod tests {
                 "Home = 全マークトグル",
             ),
             (
+                VK_HOME.0,
+                true,
+                false,
+                Outcome::Forward(VK_HOME.0),
+                "Ctrl+Home = 先頭へ移動（#1390）",
+            ),
+            (
+                VK_END.0,
+                true,
+                false,
+                Outcome::Forward(VK_END.0),
+                "Ctrl+End = 末尾へ移動（#1390）。単押し End の PassThrough とは別に転送する",
+            ),
+            (
                 VK_F2.0,
                 false,
                 false,
