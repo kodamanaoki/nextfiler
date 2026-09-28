@@ -20,11 +20,14 @@
 
 use super::WindowState;
 use crate::application::folder_size::{FolderSizeEntry, FolderSizeTarget, FolderSizeTotals};
+use crate::application::folder_size_cache::FolderSizeCache;
 use crate::application::item_model::format_with_commas;
 use crate::application::job_manager::{FolderSizePhase, FolderSizeUpdate, JobId};
 use crate::application::roles_updater::ViewId;
 use crate::domain::FileSystem;
 use crate::domain::file_system::FileType;
+use crate::domain::virtual_path::VirtualPath;
+use crate::presentation::components::specs::ListViewOperation;
 use crate::presentation::components::toast_notification::ToastOptions;
 use crate::presentation::itemviews::columns;
 use crate::presentation::windows::window_state::layout_controller::LayoutController;
@@ -135,6 +138,7 @@ impl FolderSizeController {
                 current.totals = payload.totals;
                 current.running = false;
                 Self::apply_to_size_column(state);
+                Self::record_to_cache(state);
             }
             // 中断は表示ごと畳む。途中までの合計を残すと、実際より小さい数字が最終値の顔で
             // 残り続ける。
@@ -172,17 +176,32 @@ impl FolderSizeController {
         pane_index: usize,
     ) -> Option<(Arc<dyn FileSystem>, Vec<FolderSizeTarget>)> {
         let pane = state.ui.pane_manager.panes.get(pane_index)?;
+        let current_path = pane.get_current_path();
         let targets = pane
             .get_selected_file_items()
             .into_iter()
             .filter(|item| item.file_type != FileType::ParentDir)
-            .map(|item| FolderSizeTarget {
-                path: pane
-                    .get_current_path()
-                    .child_for_listing_item(&item.path.to_string_lossy(), &item.name),
-                is_dir: item.file_type.is_dir(),
-                name: item.name,
-                size: item.size,
+            .map(|item| {
+                let is_dir = item.file_type.is_dir();
+                // 永続キャッシュ（#1415）のキーはフォルダーだけ（ファイルはキャッシュしない）。
+                let cache_key = is_dir
+                    .then(|| {
+                        crate::application::navigator::canonical_url_of(
+                            current_path,
+                            &item.name,
+                            &item.path,
+                        )
+                    })
+                    .flatten();
+                FolderSizeTarget {
+                    path: current_path
+                        .child_for_listing_item(&item.path.to_string_lossy(), &item.name),
+                    is_dir,
+                    name: item.name,
+                    size: item.size,
+                    cache_key,
+                    modified: item.last_modified,
+                }
             })
             .collect();
         Some((pane.get_current_fs(), targets))
@@ -265,6 +284,89 @@ impl FolderSizeController {
         }
     }
 
+    /// 完了時、フォルダー対象の結果を永続キャッシュ（#1415）へ記録する。
+    ///
+    /// [`apply_to_size_column`](Self::apply_to_size_column) とは**独立**に行う——表示は
+    /// 投入元のタブを見ているときしか書けないが、計算結果そのものは次にそのフォルダーを
+    /// 開いたときのために残す価値がある（タブを切り替えていても記録する）。
+    ///
+    /// `mask` 付きの計算は記録しない（保持フィルターの照合語という前提込みの値なので、
+    /// 素の合計として保存すると次回の照合がマスク無しの表示と食い違う）。ファイル対象・
+    /// `cache_key` が無い対象（`collect_targets` がファイルには `None` を積む）・読めなかった
+    /// 対象は素通りする。partial な結果（読めない枝・飛ばしたリンクあり）は
+    /// [`FolderSizeCache::record`] 自身が拒否する。
+    fn record_to_cache(state: &WindowState) {
+        let Some(current) = state.ui.folder_size.as_ref() else {
+            return;
+        };
+        if current.mask.is_some() {
+            return;
+        }
+        let Some(cache) = state.services.folder_size_cache.as_ref() else {
+            return;
+        };
+        let now = std::time::SystemTime::now();
+        let collected = current.collected.lock().unwrap_or_else(|e| e.into_inner());
+        for entry in collected.iter() {
+            if !entry.target.is_dir {
+                continue;
+            }
+            let Some(key) = entry.target.cache_key.as_deref() else {
+                continue;
+            };
+            let Ok(totals) = &entry.outcome else {
+                continue;
+            };
+            cache.record(key, *totals, entry.target.modified, now);
+        }
+    }
+
+    /// 一覧確定直後、永続キャッシュ（#1415）に載っている値をフォルダー行へ復元する。
+    ///
+    /// `cache.is_empty()` なら即 `false`（走査そのものを省く）。フォルダー行（`..` を除く）
+    /// ごとに正規 URL を組み、`cache.lookup` が返した値を [`ListViewOperation::apply_cached_cell_text`]
+    /// でサイズ列へ**キャッシュ由来の印（stale）付きで**書く——その場で測った値ではないので、
+    /// 描画は薄い色になる（`ItemListView` の描画側）。
+    ///
+    /// 比較キー（並べ替え）へは実測と同じ [`ListViewOperation::apply_measured_sizes`] で載せる
+    /// ——キャッシュ由来でも並べ替えには使える値だから。戻り値はその結果（並べ替えが起きたか）。
+    ///
+    /// mtime 照合に食い違うフォルダーは `cache.lookup` がエントリごと削除して `None` を返すので、
+    /// ここでは黙って飛ばす（測り直しは呼び出し側の明示操作でしか起きない）。
+    pub(crate) fn apply_cached_sizes(
+        lv: &dyn ListViewOperation,
+        current: &VirtualPath,
+        cache: &FolderSizeCache,
+    ) -> bool {
+        if cache.is_empty() {
+            return false;
+        }
+        let mut updates: Vec<(usize, u64)> = Vec::new();
+        lv.for_each_item(&mut |_index, stable_id, item| {
+            if item.file_type == FileType::ParentDir || !item.file_type.is_dir() {
+                return;
+            }
+            let Some(url) =
+                crate::application::navigator::canonical_url_of(current, &item.name, &item.path)
+            else {
+                return;
+            };
+            let Some(hit) = cache.lookup(&url, item.last_modified) else {
+                return;
+            };
+            lv.apply_cached_cell_text(
+                stable_id,
+                columns::SIZE,
+                format!("≈{}", format_with_commas(hit.bytes)),
+            );
+            updates.push((stable_id, hit.bytes));
+        });
+        if updates.is_empty() {
+            return false;
+        }
+        lv.apply_measured_sizes(&updates)
+    }
+
     fn toast_warn(state: &mut WindowState, message: String) {
         if let Some(toast) = &mut state.ui.toast_manager {
             toast.show(ToastOptions::warning(message));
@@ -306,13 +408,16 @@ mod tests {
     }
 
     fn target(name: &str, is_dir: bool) -> FolderSizeTarget {
+        let path = crate::domain::virtual_path::VirtualPath::from_physical(PathBuf::from(format!(
+            r"C:\{name}"
+        )));
         FolderSizeTarget {
-            path: crate::domain::virtual_path::VirtualPath::from_physical(PathBuf::from(format!(
-                r"C:\{name}"
-            ))),
+            cache_key: is_dir.then(|| path.to_canonical_url()),
+            path,
             name: name.to_string(),
             size: 0,
             is_dir,
+            modified: None,
         }
     }
 
@@ -418,6 +523,289 @@ mod tests {
         assert!(
             !state.ui.folder_size.as_ref().unwrap().running,
             "列へ書けなくても計算自体は終わっている"
+        );
+    }
+
+    // ─── 永続キャッシュへの記録（#1415） ────────────────────────────────────
+
+    fn cache_state(
+        items: Vec<FileItem>,
+        entries: Vec<FolderSizeEntry>,
+    ) -> (
+        WindowState,
+        Arc<crate::application::folder_size_cache::FolderSizeCache>,
+    ) {
+        let (mut state, _handles) = state_with_measurement(items, entries);
+        let cache = Arc::new(crate::application::folder_size_cache::FolderSizeCache::new());
+        state.services.folder_size_cache = Some(cache.clone());
+        (state, cache)
+    }
+
+    /// 完了で、Ok・非 partial なフォルダー対象がキャッシュへ記録される。ファイル対象は
+    /// `cache_key` が無いので記録されない。
+    #[test]
+    fn finishing_records_into_the_cache() {
+        let dir_target = target("sub", true);
+        let file_target = target("a.txt", false);
+        let (mut state, cache) = cache_state(
+            vec![dir_item("sub"), file_item("a.txt", 10)],
+            vec![
+                FolderSizeEntry {
+                    target: dir_target.clone(),
+                    outcome: Ok(FolderSizeTotals {
+                        bytes: 12_345,
+                        files: 1,
+                        ..Default::default()
+                    }),
+                },
+                FolderSizeEntry {
+                    target: file_target,
+                    outcome: Ok(FolderSizeTotals {
+                        bytes: 10,
+                        files: 1,
+                        ..Default::default()
+                    }),
+                },
+            ],
+        );
+
+        FolderSizeController::handle_update(&mut state, finished(12_355));
+
+        let key = dir_target.cache_key.as_deref().unwrap();
+        assert_eq!(
+            cache.lookup(key, None).map(|e| e.bytes),
+            Some(12_345),
+            "フォルダー対象は記録されるはず"
+        );
+        assert_eq!(
+            cache.snapshot().len(),
+            1,
+            "ファイル対象（cache_key 無し）は記録されないはず: {:?}",
+            cache.snapshot()
+        );
+    }
+
+    /// マスク付きの結果はキャッシュへも記録しない（表示と同じ理由）。
+    #[test]
+    fn masked_result_is_not_cached() {
+        let (mut state, cache) = cache_state(vec![dir_item("sub")], vec![entry("sub", 999)]);
+        state.ui.folder_size.as_mut().unwrap().mask = Some("*.jpg".to_string());
+
+        FolderSizeController::handle_update(&mut state, finished(999));
+
+        assert!(
+            cache.is_empty(),
+            "マスク付きの結果はキャッシュしてはならない"
+        );
+    }
+
+    /// partial な結果（読めない枝がある等）は記録しない（`FolderSizeCache::record` 自身が拒否する）。
+    #[test]
+    fn partial_result_is_not_cached() {
+        let dir_target = target("sub", true);
+        let (mut state, cache) = cache_state(
+            vec![dir_item("sub")],
+            vec![FolderSizeEntry {
+                target: dir_target,
+                outcome: Ok(FolderSizeTotals {
+                    bytes: 999,
+                    files: 1,
+                    unreadable: 1,
+                    ..Default::default()
+                }),
+            }],
+        );
+
+        FolderSizeController::handle_update(&mut state, finished(999));
+
+        assert!(cache.is_empty(), "partial な結果はキャッシュしてはならない");
+    }
+
+    /// タブが違っても記録はする（表示（サイズ列）とは独立）。
+    #[test]
+    fn a_result_for_another_tab_is_still_cached() {
+        let dir_target = target("sub", true);
+        let (mut state, cache) = cache_state(
+            vec![dir_item("sub")],
+            vec![FolderSizeEntry {
+                target: dir_target.clone(),
+                outcome: Ok(FolderSizeTotals {
+                    bytes: 999,
+                    files: 1,
+                    ..Default::default()
+                }),
+            }],
+        );
+        state.ui.folder_size.as_mut().unwrap().view_id = ViewId(u64::MAX);
+
+        FolderSizeController::handle_update(&mut state, finished(999));
+
+        let key = dir_target.cache_key.as_deref().unwrap();
+        assert_eq!(
+            cache.lookup(key, None).map(|e| e.bytes),
+            Some(999),
+            "別タブでも計算結果自体は記録されるべき"
+        );
+    }
+
+    // ─── 一覧確定時のキャッシュ適用（#1415） ────────────────────────────────
+
+    /// `create_test_state` の表示フォルダー（`C:\`）で `item` を開いたときの正規 URL。
+    /// 本番の `apply_cached_sizes` と同じ `canonical_url_of` で組む。
+    fn listing_key(item: &FileItem) -> String {
+        let current =
+            crate::domain::virtual_path::VirtualPath::from_physical(PathBuf::from(r"C:\"));
+        crate::application::navigator::canonical_url_of(&current, &item.name, &item.path)
+            .expect("ローカルのフォルダー行は正規 URL を持つ")
+    }
+
+    fn secs(n: u64) -> std::time::SystemTime {
+        std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(n)
+    }
+
+    /// キャッシュを据えてから一覧を確定させる（`apply_items_to_pane` 経由）。
+    fn list_with_cache(
+        items: Vec<FileItem>,
+        cache: Arc<FolderSizeCache>,
+    ) -> (WindowState, MeasurementHandles) {
+        let mut state = create_test_state();
+        state.services.folder_size_cache = Some(cache);
+        let handles = seed_list_with_viewport_observing_measurement(&mut state, items, 10);
+        (state, handles)
+    }
+
+    fn totals(bytes: u64) -> FolderSizeTotals {
+        FolderSizeTotals {
+            bytes,
+            files: 1,
+            ..Default::default()
+        }
+    }
+
+    /// 一覧確定で、キャッシュに載っているフォルダー行のサイズ列へ `≈` 付きで**キャッシュ由来として**
+    /// 書かれ、比較キーにも載る。実測側（`cells`）には書かれない——書くと薄い表示にならない。
+    #[test]
+    fn completed_listing_applies_cached_sizes_as_stale() {
+        let sub = dir_item("sub");
+        let cache = Arc::new(FolderSizeCache::new());
+        cache.record(&listing_key(&sub), totals(12_345), None, secs(1_000));
+
+        let (_state, handles) = list_with_cache(vec![sub, file_item("a.txt", 10)], cache);
+
+        let cached = handles.cached_cells.lock().unwrap();
+        assert_eq!(
+            cached.get(&(0, columns::SIZE)).map(String::as_str),
+            Some("≈12,345"),
+            "キャッシュの値がフォルダー行へ載るべき: {cached:?}"
+        );
+        assert!(
+            !cached.contains_key(&(1, columns::SIZE)),
+            "ファイル行には書かない: {cached:?}"
+        );
+        assert_eq!(*handles.measured.lock().unwrap(), vec![(0, 12_345)]);
+        assert!(
+            handles.cells.lock().unwrap().is_empty(),
+            "キャッシュ由来の値を実測として書いてはならない"
+        );
+    }
+
+    /// 行の mtime が記録時と食い違えば適用しない（エントリも捨てられる）。
+    #[test]
+    fn cached_size_with_changed_mtime_is_not_applied() {
+        let sub = FileItem::new(
+            "sub".to_string(),
+            PathBuf::from(r"C:\sub"),
+            FileType::Directory,
+            0,
+            Some(secs(600)),
+            0,
+        );
+        let cache = Arc::new(FolderSizeCache::new());
+        cache.record(
+            &listing_key(&sub),
+            totals(12_345),
+            Some(secs(500)),
+            secs(1_000),
+        );
+
+        let (_state, handles) = list_with_cache(vec![sub], cache.clone());
+
+        assert!(handles.cached_cells.lock().unwrap().is_empty());
+        assert!(handles.measured.lock().unwrap().is_empty());
+        assert!(cache.is_empty(), "食い違ったエントリは捨てられるべき");
+    }
+
+    /// 隠れたタブへ着地した列挙の確定（`handle_list_dir_complete` の非アクティブ経路）でも適用する。
+    #[test]
+    fn hidden_tab_completion_applies_cached_sizes() {
+        use crate::application::job_manager::ListDirCompletion;
+        use crate::application::navigator::{NavKind, PreparedListing};
+        use crate::domain::virtual_path::VirtualPath;
+        use crate::presentation::windows::window_state::DirectoryListingController;
+
+        let mut state = create_test_state();
+        let fs = state.services.file_system.clone();
+        let cache = Arc::new(FolderSizeCache::new());
+        state.services.folder_size_cache = Some(cache.clone());
+
+        // 既存の隠れたタブのテスト
+        // （`handle_list_dir_complete_registers_a_settled_listing_that_lands_on_a_hidden_tab`）
+        // と同じ組み方。隠れたタブにだけ観測用のモックを差し込む。
+        let hidden_path = VirtualPath::from_physical(PathBuf::from(r"C:\hidden"));
+        let hidden = state.ui.pane_manager.panes[0].add_tab(hidden_path.clone());
+        assert_ne!(
+            state.ui.pane_manager.panes[0].active_tab_index(),
+            hidden,
+            "前提: 足したタブは隠れている"
+        );
+        let mock = crate::tests::mocks::ui_mock::MockListView::new();
+        let cached_cells = mock.cached_cells.clone();
+        let job = JobId::from_raw(1);
+        {
+            let tab = &mut state.ui.pane_manager.panes[0].tabs[hidden];
+            tab.list_view = Some(Box::new(mock));
+            tab.in_flight_listing = Some(job);
+        }
+
+        let sub = FileItem::new(
+            "sub".to_string(),
+            PathBuf::from(r"C:\hidden\sub"),
+            FileType::Directory,
+            0,
+            None,
+            0,
+        );
+        let key =
+            crate::application::navigator::canonical_url_of(&hidden_path, &sub.name, &sub.path)
+                .expect("正規 URL を持つ");
+        cache.record(&key, totals(777), None, secs(1_000));
+
+        DirectoryListingController::handle_list_dir_complete(
+            &mut state,
+            windows::Win32::Foundation::HWND(std::ptr::null_mut()),
+            ListDirCompletion {
+                job_id: job,
+                pane_index: 0,
+                path: hidden_path.clone(),
+                result: Ok(PreparedListing {
+                    path: hidden_path,
+                    fs,
+                    items: vec![sub],
+                    kind: NavKind::Settle,
+                    target_name: None,
+                    sorted_natural: Some(true),
+                }),
+            },
+        );
+
+        assert_eq!(
+            cached_cells
+                .lock()
+                .unwrap()
+                .get(&(0, columns::SIZE))
+                .map(String::as_str),
+            Some("≈777"),
+            "隠れたタブの確定でもキャッシュが適用されるべき"
         );
     }
 

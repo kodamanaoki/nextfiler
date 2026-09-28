@@ -138,6 +138,16 @@ pub trait ListViewOperation {
         _text: String,
     ) {
     }
+    /// 永続キャッシュ（フォルダーサイズ, #1415）から復元した値を 1 行 1 列へ反映する。
+    /// `apply_resolved_cell_text` と同じ入り口だが、値は**その場で測っていない**という印
+    /// （`stale`）付きで載せる。描画は薄い色になる（`ItemListView` の実装を参照）。既定は no-op。
+    fn apply_cached_cell_text(
+        &self,
+        _source_id: usize,
+        _column: crate::presentation::itemviews::columns::ColumnId,
+        _text: String,
+    ) {
+    }
     /// SVG リソースをカスタムアイコンとして登録し iIcon を返す（#656）。同一リソースは
     /// ビュー内でキャッシュされ 1 回だけ登録される。`apply_resolved_icon` でこの iIcon を
     /// 行へ設定して使う。`tint` は `0xRRGGBB`（`None` は SVG の元色のまま）。既定は未対応（-1）。

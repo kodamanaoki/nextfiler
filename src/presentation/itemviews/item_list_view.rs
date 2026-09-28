@@ -913,7 +913,7 @@ struct ViewState {
     /// テキスト版で、`FileItem` から同期的に導けない列（「状態」列＝シェルプロパティ）の値を保持する。
     /// 解決前・未解決（非クラウド項目など）はエントリが無く空セルとして描かれる。差分で表示 index が
     /// ずれても安定 ID キーなので誤適用しない。`set_model` でクリアする。
-    cell_overrides: HashMap<(usize, ColumnId), String>,
+    cell_overrides: HashMap<(usize, ColumnId), CellOverride>,
     /// 非同期に生成されたサムネイル（**安定 ID** → 所有 `HBITMAP`）のビュー側 LRU キャッシュ
     /// （#534 Phase 3）。`icon_overrides` と対をなす。容量超過・`set_model`・破棄時に退避し、
     /// `Box<dyn ThumbBitmap>` の drop で `DeleteObject` される。実描画は #535。
@@ -1574,6 +1574,18 @@ fn cell_text(column: ColumnId, roles: &crate::application::item_model::ItemRoles
     Cow::Borrowed(columns::cell_text(column, roles))
 }
 
+/// セル上書き 1 件（#1105 / #39 / #1415）。`text` は表示文字列。
+///
+/// `stale` は永続キャッシュ（#1415）から復元した値で、その場で測り直した値ではないという印。
+/// `apply_cached_cell_text` が `true` で書き、`apply_resolved_cell_text`（その場で測った値・
+/// 「状態」列の解決結果）は常に `false` で書く。描画側（[`renderer`]）は `stale` を見て文字色を
+/// 薄くする——キャッシュの値は陳腐化しうるので、実測値と見分けが付く見た目にする。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct CellOverride {
+    pub text: String,
+    pub stale: bool,
+}
+
 /// 1 セルに実際に描くテキスト（#1105 / #39）。**サイドテーブルに値があればそれが勝ち**、
 /// 無ければ列の種別で分かれる——値を非同期解決で埋める列（[`columns::resolved_role`] が `Some`）は
 /// 空セル、それ以外は行データ [`ItemRoles`] から引く。
@@ -1586,18 +1598,30 @@ fn cell_text(column: ColumnId, roles: &crate::application::item_model::ItemRoles
 /// 解決前・非対象項目（非クラウド・仮想パス・`..`）はエントリが無い。`stable_id` が
 /// 引けないビュー（ツリー等）も同じ。アイコンの [`effective_icon`] と対をなす。
 fn effective_cell_text<'a>(
-    overrides: &'a HashMap<(usize, ColumnId), String>,
+    overrides: &'a HashMap<(usize, ColumnId), CellOverride>,
     stable_id: Option<usize>,
     column: ColumnId,
     roles: &'a crate::application::item_model::ItemRoles,
 ) -> Cow<'a, str> {
-    if let Some(text) = stable_id.and_then(|k| overrides.get(&(k, column))) {
-        return Cow::Borrowed(text.as_str());
+    if let Some(o) = stable_id.and_then(|k| overrides.get(&(k, column))) {
+        return Cow::Borrowed(o.text.as_str());
     }
     if columns::resolved_role(column).is_some() {
         return Cow::Borrowed("");
     }
     cell_text(column, roles)
+}
+
+/// このセルの上書きが「キャッシュ由来（stale）」か（#1415）。上書きが無ければ `false`
+/// （実測値でも陳腐扱いでもなく、単に無い）。
+pub(super) fn is_cell_override_stale(
+    overrides: &HashMap<(usize, ColumnId), CellOverride>,
+    stable_id: Option<usize>,
+    column: ColumnId,
+) -> bool {
+    stable_id
+        .and_then(|k| overrides.get(&(k, column)))
+        .is_some_and(|o| o.stale)
 }
 
 /// 行 `index` に実際に描くアイコンの iIcon。解決済み override があればそれを、
@@ -4382,6 +4406,69 @@ mod tests {
         }
     }
 
+    /// 永続キャッシュ（#1415）から復元したセルは `stale` で載り、その後にその場で測った値が
+    /// 同じセルへ届くと `stale` が落ちる（薄い表示が消える）。実ビューの `cell_overrides` で見る
+    /// ——モックは実測とキャッシュを別ハンドルに分けて控えるだけなので、「上書きで印が落ちる」は
+    /// ここでしか縛れない。
+    #[test]
+    fn fresh_measurement_replaces_stale_display() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_CLIPCHILDREN, WS_POPUP,
+        };
+        use windows::core::{PCWSTR, w};
+
+        let host = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                PCWSTR::null(),
+                WS_POPUP | WS_CLIPCHILDREN,
+                0,
+                0,
+                600,
+                400,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("検証用ウィンドウを作れない");
+        let theme = Theme::new(&None);
+        let view = ItemListView::new(host, 1, &theme).expect("一覧ビューを作れない");
+        let cell = |view: &ItemListView| {
+            unsafe { state_mut(view.handle) }
+                .and_then(|s| s.cell_overrides.get(&(3, columns::SIZE)).cloned())
+        };
+
+        view.apply_cached_cell_text(3, columns::SIZE, "≈12,345".to_string());
+        let cached = cell(&view);
+
+        view.apply_resolved_cell_text(3, columns::SIZE, "12,400".to_string());
+        let fresh = cell(&view);
+
+        unsafe {
+            let _ = DestroyWindow(host);
+        }
+
+        assert_eq!(
+            cached,
+            Some(CellOverride {
+                text: "≈12,345".to_string(),
+                stale: true,
+            }),
+            "キャッシュ由来の値は stale で載るべき"
+        );
+        assert_eq!(
+            fresh,
+            Some(CellOverride {
+                text: "12,400".to_string(),
+                stale: false,
+            }),
+            "その場で測った値が届いたら stale は落ちるべき"
+        );
+    }
+
     /// 走査を本体だけに絞る目印。テスト自身が探している綴りを含むので、ここから後ろは見ない。
     /// 連結して組むのは、この定数の値そのものが本体側の目印と一致してしまうのを避けるため。
     const TEST_MOD: &str = concat!("mod", " tests {");
@@ -5548,11 +5635,20 @@ mod tests {
         let overrides = HashMap::from([
             (
                 (7usize, columns::STATUS),
-                "オンライン時に使用可能".to_string(),
+                CellOverride {
+                    text: "オンライン時に使用可能".to_string(),
+                    stale: false,
+                },
             ),
             // フォルダーサイズ計算（#39）が求めた値。行データは ` <dir>` のままなので、
             // ここが行データ優先だと計算結果は一生表示されない。
-            ((7usize, columns::SIZE), "999".to_string()),
+            (
+                (7usize, columns::SIZE),
+                CellOverride {
+                    text: "999".to_string(),
+                    stale: false,
+                },
+            ),
         ]);
         assert_eq!(
             effective_cell_text(&overrides, Some(7), columns::STATUS, &roles),
@@ -5573,7 +5669,13 @@ mod tests {
             size_text: "1,234".into(),
             ..Default::default()
         };
-        let overrides = HashMap::from([((7usize, columns::SIZE), "999".to_string())]);
+        let overrides = HashMap::from([(
+            (7usize, columns::SIZE),
+            CellOverride {
+                text: "999".to_string(),
+                stale: false,
+            },
+        )]);
         assert_eq!(
             effective_cell_text(&overrides, Some(8), columns::SIZE, &roles),
             "1,234",
@@ -5593,15 +5695,53 @@ mod tests {
             name: "a.txt".into(),
             ..Default::default()
         };
-        let empty: HashMap<(usize, ColumnId), String> = HashMap::new();
+        let empty: HashMap<(usize, ColumnId), CellOverride> = HashMap::new();
         assert_eq!(
             effective_cell_text(&empty, Some(7), columns::STATUS, &roles),
             ""
         );
-        let overrides = HashMap::from([((7usize, columns::STATUS), "x".to_string())]);
+        let overrides = HashMap::from([(
+            (7usize, columns::STATUS),
+            CellOverride {
+                text: "x".to_string(),
+                stale: false,
+            },
+        )]);
         assert_eq!(
             effective_cell_text(&overrides, None, columns::STATUS, &roles),
             ""
+        );
+    }
+
+    /// キャッシュ由来（`stale: true`）の上書きも文字列としては普通に勝つ——`stale` は描画色
+    /// だけに効き、`effective_cell_text` の返す文字列そのものは変えない。薄い色でも文字は
+    /// 正しく見えないと意味が無い。
+    #[test]
+    fn effective_cell_text_returns_stale_text_normally() {
+        let roles = crate::application::item_model::ItemRoles {
+            name: "sub".into(),
+            size_text: " <dir>".into(),
+            ..Default::default()
+        };
+        let overrides = HashMap::from([(
+            (7usize, columns::SIZE),
+            CellOverride {
+                text: "≈999".to_string(),
+                stale: true,
+            },
+        )]);
+        assert_eq!(
+            effective_cell_text(&overrides, Some(7), columns::SIZE, &roles),
+            "≈999"
+        );
+        assert!(is_cell_override_stale(&overrides, Some(7), columns::SIZE));
+        assert!(
+            !is_cell_override_stale(&overrides, Some(7), columns::STATUS),
+            "別の列は stale であってはならない"
+        );
+        assert!(
+            !is_cell_override_stale(&HashMap::new(), Some(7), columns::SIZE),
+            "上書きが無ければ stale ではない"
         );
     }
 

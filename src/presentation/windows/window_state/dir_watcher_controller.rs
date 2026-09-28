@@ -4,6 +4,38 @@ use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::components::specs::ListDiff;
 use windows::Win32::Foundation::HWND;
 
+/// フォルダーサイズの永続キャッシュ（#1415）を、監視イベントの対象へ無効化する。
+///
+/// `dir` 自身と祖先は常に無効化する（配下の変更は祖先の合計にも効く）。イベントが指す子は
+/// 配下ごと無効化する——リネームは旧名・新名の両方（旧名側は既に存在しないが、キーが残って
+/// いると二度と上書きされない）。`overflow`（情報欠落）のときはどの子が変わったか分からない
+/// ので、`dir` の配下すべてを無効化する。
+fn invalidate_folder_size_cache_for_events(
+    cache: &crate::application::folder_size_cache::FolderSizeCache,
+    dir: &std::path::Path,
+    events: &[crate::domain::watcher::FsEvent],
+    overflow: bool,
+) {
+    use crate::domain::watcher::FsEvent;
+    cache.invalidate_with_ancestors(&VirtualPath::from_physical(dir.to_path_buf()));
+    if overflow {
+        cache.invalidate_subtree(&VirtualPath::from_physical(dir.to_path_buf()));
+        return;
+    }
+    for event in events {
+        match event {
+            FsEvent::Added(name) | FsEvent::Removed(name) | FsEvent::Modified(name) => {
+                cache.invalidate_subtree(&VirtualPath::from_physical(dir.join(name)));
+            }
+            FsEvent::Renamed { old_name, new_name } => {
+                cache.invalidate_subtree(&VirtualPath::from_physical(dir.join(old_name)));
+                cache.invalidate_subtree(&VirtualPath::from_physical(dir.join(new_name)));
+            }
+            FsEvent::Overflow => {}
+        }
+    }
+}
+
 pub struct DirWatcherController;
 
 impl DirWatcherController {
@@ -920,7 +952,14 @@ impl DirWatcherController {
             return;
         }
 
-        // ここから先は dir == watch_path 確定。overflow / stat 失敗でフル再列挙へフォールバック
+        // ここから先は dir == watch_path 確定。#1415: フォルダーサイズの永続キャッシュを、この
+        // バッチの対象へ無効化する（非ローカル・不一致の早期 return は対象外——「監視元」と
+        // 「表示中ディレクトリ」が食い違う防御経路であり、どこが変わったか特定できないため）。
+        if let Some(cache) = state.services.folder_size_cache.as_ref() {
+            invalidate_folder_size_cache_for_events(cache, &dir, &events, overflow);
+        }
+
+        // overflow / stat 失敗でフル再列挙へフォールバック
         // する際の選択追従名 (#546)。フル再列挙は既定で選択を index 復元するため、リネームで
         // 名前が動くと同じ index が別ファイルを指してしまう。フォーカス中アイテムがこのバッチで
         // リネームされていれば、その新名を載せて追従する（非リネーム時は None で従来動作を温存）。
@@ -2732,6 +2771,127 @@ mod tests {
         assert_eq!(
             nearest_existing_ancestor(&path, |p| p == std::path::Path::new("C:\\foo")),
             Some(PathBuf::from("C:\\foo"))
+        );
+    }
+
+    // ---- フォルダーサイズの永続キャッシュの無効化 (#1415) ----------------------
+
+    fn cache_url(path: &std::path::Path) -> String {
+        VirtualPath::from_physical(path.to_path_buf()).to_canonical_url()
+    }
+
+    fn seed_cache_entry(
+        cache: &crate::application::folder_size_cache::FolderSizeCache,
+        path: &std::path::Path,
+    ) {
+        cache.record(
+            &cache_url(path),
+            crate::application::folder_size::FolderSizeTotals {
+                bytes: 1,
+                files: 1,
+                ..Default::default()
+            },
+            None,
+            std::time::SystemTime::UNIX_EPOCH,
+        );
+    }
+
+    /// `dir` 自身・祖先・イベントが指す子（配下ごと）が消え、兄弟は残る。リネームは
+    /// 旧名・新名の両方が消える。
+    #[test]
+    fn watcher_events_invalidate_dir_and_ancestors() {
+        let cache = crate::application::folder_size_cache::FolderSizeCache::new();
+        let dir = PathBuf::from(r"C:\a\b");
+        let ancestor = PathBuf::from(r"C:\a");
+        let root = PathBuf::from(r"C:\");
+        let sibling = PathBuf::from(r"C:\a\c");
+        let changed_child = dir.join("sub");
+        let descendant_of_changed = changed_child.join("deep");
+        let renamed_old = dir.join("old.txt");
+        let renamed_new = dir.join("new.txt");
+
+        for p in [
+            &dir,
+            &ancestor,
+            &root,
+            &sibling,
+            &changed_child,
+            &descendant_of_changed,
+            &renamed_old,
+            &renamed_new,
+        ] {
+            seed_cache_entry(&cache, p);
+        }
+
+        let events = vec![
+            FsEvent::Added("sub".into()),
+            FsEvent::Renamed {
+                old_name: "old.txt".into(),
+                new_name: "new.txt".into(),
+            },
+        ];
+        invalidate_folder_size_cache_for_events(&cache, &dir, &events, false);
+
+        assert!(
+            cache.lookup(&cache_url(&dir), None).is_none(),
+            "dir 自身は消えるはず"
+        );
+        assert!(
+            cache.lookup(&cache_url(&ancestor), None).is_none(),
+            "祖先は消えるはず"
+        );
+        assert!(
+            cache.lookup(&cache_url(&root), None).is_none(),
+            "ルートまで祖先は消えるはず"
+        );
+        assert!(
+            cache.lookup(&cache_url(&sibling), None).is_some(),
+            "兄弟フォルダーは残るはず"
+        );
+        assert!(
+            cache.lookup(&cache_url(&changed_child), None).is_none(),
+            "イベントが指す子は消えるはず"
+        );
+        assert!(
+            cache
+                .lookup(&cache_url(&descendant_of_changed), None)
+                .is_none(),
+            "イベントが指す子の配下も消えるはず"
+        );
+        assert!(
+            cache.lookup(&cache_url(&renamed_old), None).is_none(),
+            "リネーム旧名も消えるはず"
+        );
+        assert!(
+            cache.lookup(&cache_url(&renamed_new), None).is_none(),
+            "リネーム新名も消えるはず"
+        );
+    }
+
+    /// overflow（情報欠落）は `dir` の配下すべてを無効化する（どの子が変わったか分からないため）。
+    #[test]
+    fn watcher_overflow_invalidates_the_whole_subtree() {
+        let cache = crate::application::folder_size_cache::FolderSizeCache::new();
+        let dir = PathBuf::from(r"C:\a\b");
+        let ancestor = PathBuf::from(r"C:\a");
+        let descendant = dir.join("sub");
+        let sibling = PathBuf::from(r"C:\a\c");
+
+        for p in [&dir, &ancestor, &descendant, &sibling] {
+            seed_cache_entry(&cache, p);
+        }
+
+        invalidate_folder_size_cache_for_events(&cache, &dir, &[FsEvent::Overflow], true);
+
+        assert!(cache.lookup(&cache_url(&dir), None).is_none());
+        assert!(cache.lookup(&cache_url(&ancestor), None).is_none());
+        assert!(
+            cache.lookup(&cache_url(&descendant), None).is_none(),
+            "overflow は配下も無効化するはず"
+        );
+        assert!(
+            cache.lookup(&cache_url(&sibling), None).is_some(),
+            "兄弟フォルダーは残るはず"
         );
     }
 
