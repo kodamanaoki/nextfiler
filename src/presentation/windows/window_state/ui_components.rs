@@ -62,6 +62,12 @@ pub struct UIComponents {
     /// 列挙済みの子で候補を出している間だけ `Some`。`Edit` モードを抜けると
     /// `OmnibarController::set_mode` が捨てる。
     pub path_completion: Option<PathCompletionState>,
+    /// 移動先・宛先ダイアログのサブフォルダー補完（#2317）で、取得中の列挙 1 本。
+    ///
+    /// 補完する入力欄はモーダル中のダイアログにあり、主窓の状態を持たない。列挙の投入と完了の
+    /// 受け取りは主窓の役目なので、完了をどのダイアログへ・どの親の綴りとして転送するかを
+    /// ここに控える。モーダルは同時に 1 枚なので 1 本で足りる。
+    pub dialog_path_completion: Option<DialogPathCompletionSlot>,
     /// コマンドパレット（#42）で現在ドロップダウンに並んでいる実行対象の列（表示順）。
     /// COMBOBOX のリスト位置（`CB_GETCURSEL`）から実行対象を引くために保持する。
     /// itemdata ポインタの再解釈を避けるため、対応はこの並列 Vec で行う。
@@ -157,6 +163,16 @@ pub struct PathCompletionState {
     /// いまドロップダウンに並べている候補の名前（表示順）。空なら候補を出していない
     /// （ドロップダウンの中身は履歴・登録フォルダーのまま）。
     pub shown: Vec<String>,
+}
+
+/// [`UIComponents::dialog_path_completion`] の控え（#2317）。
+pub struct DialogPathCompletionSlot {
+    /// 結果を転送するダイアログ。
+    pub dialog: windows::Win32::Foundation::HWND,
+    /// 列挙している親の綴り（ダイアログが打ったまま）。ダイアログ側は今の入力と照合する。
+    pub parent_text: String,
+    /// 投入した列挙ジョブ。完了の照合と取り消しに使う。
+    pub job_id: crate::application::job_manager::JobId,
 }
 
 /// [`PathCompletionState::listing`] の取得状況。

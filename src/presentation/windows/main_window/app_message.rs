@@ -293,6 +293,13 @@ pub enum AppMessage {
     },
     /// パンくずの空白部がクリックされた（#676）。編集モード（COMBOBOX）へ切り替える。
     BreadcrumbEditRequested,
+    /// 移動先・宛先ダイアログの入力欄からの、サブフォルダー補完の列挙要求と取り消し（#2317）。
+    ///
+    /// ダイアログはモーダル中（開く側は借用ゼロの区間 2）で、主窓の状態を持たない。FS の解決と
+    /// 列挙の投入はアドレスバーの補完（#1377）と同じ関数で主窓が行い、結果は
+    /// [`WM_NF_PATH_COMPLETION_LISTING`] でダイアログへ転送する。同期送信（[`send_app_message`]）で
+    /// 届く。
+    DialogPathCompletion(DialogPathCompletionRequest),
     /// パンくずのシェブロン（または「…」）が押された（#825）。その階層の子フォルダーを
     /// フライアウトで出す。
     ///
@@ -560,6 +567,34 @@ pub enum PopupMenuKind {
     SavedFilter(crate::presentation::windows::window_state::saved_filter_menu::SavedFilterPurpose),
     /// 保存したタブセット（#1396）だけを出すポップアップ。呼び出し元ごとの用途を運ぶ。
     TabSet(crate::presentation::windows::window_state::tab_set_menu::TabSetPurpose),
+}
+
+/// [`AppMessage::DialogPathCompletion`] の中身（#2317）。
+pub enum DialogPathCompletionRequest {
+    /// `parent_text`（ダイアログで打たれたままの親の綴り）の子フォルダーを列挙する。取得中の
+    /// 列挙があれば取り消してから投げる（モーダルは同時に 1 枚なので控えは 1 本）。
+    Start { dialog: HWND, parent_text: String },
+    /// `dialog` の取得中の列挙を取り消す（入力が補完の対象外になった・ダイアログを閉じる）。
+    /// 別のダイアログの控えには触らない。
+    Cancel { dialog: HWND },
+}
+
+/// 主窓 → ダイアログ: サブフォルダー補完の列挙結果（#2317）。
+///
+/// `SendMessageW` の同期送信で、`LPARAM` は送信側のスタックにある [`DialogPathListing`] への
+/// ポインタ（所有権は移らない。受け側は送信中に読み終える）。同期なので、ダイアログが先に
+/// 閉じていれば送信が失敗するだけで何も残らない——投函にすると、閉じた窓宛ての載せ物が
+/// 回収されずに漏れる。
+///
+/// 値は受け側のダイアログのクラス内でだけ意味を持つ（`WM_APP` 帯は窓ごとの名前空間）。
+pub const WM_NF_PATH_COMPLETION_LISTING: u32 = WM_APP + 0x2317;
+
+/// [`WM_NF_PATH_COMPLETION_LISTING`] の載せ物。
+pub struct DialogPathListing {
+    /// 列挙した親の綴り。ダイアログは今の入力の親と照合し、違えば捨てる。
+    pub parent_text: String,
+    /// 子フォルダー名（`.` / `..` は除去済み。失敗は空）。
+    pub names: Vec<String>,
 }
 
 /// [`AppMessage::ShowModalDialog`] で開けるモーダルダイアログ（#1940）。

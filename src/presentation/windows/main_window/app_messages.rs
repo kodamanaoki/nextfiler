@@ -5,14 +5,14 @@ use crate::domain::error::AppError;
 use crate::presentation::keyboard::KeyboardHandler;
 use crate::presentation::panels::PanelHost;
 use crate::presentation::windows::window_state::{
-    DirWatcherController, DirectoryListingController, FileExecuteController, NavigationController,
-    PaneLifecycleController, RolesController, StatusUiController,
-};
-use crate::presentation::windows::window_state::{
-    OmnibarController, PreviewAdvanceController, WindowOpen, WindowState,
-    file_operation_controller::FileOperationController,
+    DialogPathCompletionController, OmnibarController, PreviewAdvanceController, WindowOpen,
+    WindowState, file_operation_controller::FileOperationController,
     folder_size_controller::FolderSizeController, preview_controller::PreviewController,
     tree_controller::TreeController,
+};
+use crate::presentation::windows::window_state::{
+    DirWatcherController, DirectoryListingController, FileExecuteController, NavigationController,
+    PaneLifecycleController, RolesController, StatusUiController,
 };
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 
@@ -350,6 +350,20 @@ pub unsafe fn handle(
                                 completion.job_id,
                                 completion.result,
                             );
+                        }
+                        // 移動先・宛先ダイアログの補完（#2317）。控えと照合して値で取り出し、
+                        // 借用を閉じてからダイアログへ同期で送る。
+                        ExpansionTarget::DialogPathCompletion => {
+                            let forward = DialogPathCompletionController::on_ready(
+                                unsafe { &mut *state_ptr },
+                                completion.job_id,
+                                completion.result,
+                            );
+                            if let Some((dialog, listing)) = forward {
+                                unsafe {
+                                    DialogPathCompletionController::forward(dialog, &listing)
+                                };
+                            }
                         }
                         // プレビューの送りが端に達して読んだ「親の一覧」（#1408）。ペインへは
                         // 描かず、隣のフォルダーを 1 つ選んでそこへ移るためだけに使う。
@@ -704,6 +718,11 @@ pub unsafe fn handle(
                             segment_index,
                         );
                     }
+                }
+            }
+            AppMessage::DialogPathCompletion(request) => {
+                if !state_ptr.is_null() {
+                    DialogPathCompletionController::on_request(unsafe { &mut *state_ptr }, request);
                 }
             }
             AppMessage::BreadcrumbEditRequested => {
