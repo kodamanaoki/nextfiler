@@ -367,4 +367,21 @@ impl ItemListView {
         state.layouter.set_scroll_offset(offset);
         sync_scroll_pos(self.handle, state); // スクロールバー反映＋再描画
     }
+
+    /// 先頭/末尾へのカーソル移動を自ビューへポストする（`Ctrl+Home` / `Ctrl+End` 等, #1390）。
+    ///
+    /// [`ListViewOperation::navigate_to_edge`](crate::presentation::components::specs::ListViewOperation::navigate_to_edge)
+    /// / [`TreeViewOperation::navigate_to_edge`](crate::presentation::components::specs::TreeViewOperation::navigate_to_edge)
+    /// の本番実装から呼ばれる。実際の適用は `ILVM_NAV_EDGE` の受け口
+    /// （`input::handle_edge_nav`）が実キー押下と同じ経路で行う。
+    pub fn post_nav_edge(&self, to_end: bool, extend: bool) {
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                Some(self.handle),
+                ILVM_NAV_EDGE,
+                encode_nav_edge(to_end, extend),
+                LPARAM(0),
+            );
+        }
+    }
 }

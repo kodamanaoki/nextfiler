@@ -846,6 +846,14 @@ impl ListViewOperation for MockListView {
         *self.search_highlight.lock().unwrap() = matcher;
         *self.search_highlight_marked_only.lock().unwrap() = marked_only;
     }
+    /// 先頭/末尾へのフォーカス移動（#1390）。`calls` へ記録するだけ（コマンドハンドラーのテストが
+    /// これを読む）。
+    fn navigate_to_edge(&self, to_end: bool, extend: bool) {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("navigate_to_edge({to_end},{extend})"));
+    }
 }
 
 pub struct MockTabControl {
@@ -1115,6 +1123,9 @@ pub struct MockTreeView {
     /// 最終状態ではなく呼び出しの列で持つ（同じ値で当て直したのか、そもそも呼ばれなかったのかを
     /// 区別する必要がある）。
     pub applied_node_icons: AppliedNodeIcons,
+    /// `navigate_to_edge` の呼び出し記録（#1390）。`format!("navigate_to_edge({to_end},{extend})")`
+    /// を積む（`MockListView::calls` と同じ流儀）。
+    pub calls: Arc<Mutex<Vec<String>>>,
 }
 
 /// `custom_icon_from_svg` のキー——SVG リソースと焼く色（`0xRRGGBB`、`None` は元色）（#1771）。
@@ -1144,6 +1155,7 @@ impl MockTreeView {
             svg_icon_requests: Arc::new(Mutex::new(Vec::new())),
             svg_icon_indices: Arc::new(Mutex::new(HashMap::new())),
             applied_node_icons: Arc::new(Mutex::new(Vec::new())),
+            calls: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -1327,6 +1339,14 @@ impl TreeViewOperation for MockTreeView {
             .collect()
     }
     fn apply_theme(&self, _: &Theme, _: HFONT) {}
+    /// 先頭/末尾へのフォーカス移動（#1390）。`calls` へ記録するだけ（コマンドハンドラーのテストが
+    /// これを読む）。
+    fn navigate_to_edge(&self, to_end: bool, extend: bool) {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("navigate_to_edge({to_end},{extend})"));
+    }
 }
 
 /// アドレスバー（Omnibar #644）のモック。`set_path` に渡された文字列を保持し、

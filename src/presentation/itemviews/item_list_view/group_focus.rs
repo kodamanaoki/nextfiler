@@ -241,6 +241,18 @@ pub(super) fn clear(state: &mut ViewState) -> bool {
     state.focus_group.take().is_some()
 }
 
+/// 見出しフォーカスがあれば外して再描画する（#1390）。`WM_KEYDOWN` の「扱わないキーは見出しを
+/// 外してから通常処理へ渡す」（[`handle_keydown`] の `resolved.is_none()` 分岐）と同じ処理を、
+/// `ILVM_NAV_EDGE` からも呼べるように切り出したもの。
+pub(super) fn drop_focus(hwnd: HWND) {
+    let Some(state) = (unsafe { state_mut(hwnd) }) else {
+        return;
+    };
+    if clear(state) {
+        invalidate(hwnd);
+    }
+}
+
 /// 現在のフォーカス位置。見出しが優先で、無ければ選択のカレント行。
 pub(super) fn spot(state: &ViewState) -> FocusSpot {
     match (focused(state), state.selection.current()) {

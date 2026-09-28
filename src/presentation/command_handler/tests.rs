@@ -3881,6 +3881,73 @@ fn open_in_new_tab_does_nothing_on_a_file_row() {
     );
 }
 
+// ===== 先頭/末尾へのカーソルジャンプ（#1390）=====
+
+/// フォーカスに応じてリスト/ツリーへ振り分けることを確かめる。`last_focused_pane` が一覧なら
+/// リストの `navigate_to_edge` だけが呼ばれ、ツリーへは何も積まれない。逆にツリーへ切り替えると
+/// ツリー側だけへ積まれる。
+#[test]
+fn edge_jump_commands_route_to_focused_view() {
+    use crate::presentation::windows::window_state::FocusedPane;
+    use crate::tests::mocks::{MockListView, MockTreeView};
+
+    let mut setup = TestSetup::new();
+
+    let list_mock = MockListView::new();
+    let list_calls = list_mock.calls.clone();
+    setup.state.ui.pane_manager.panes[0]
+        .active_tab_mut()
+        .list_view = Some(Box::new(list_mock));
+
+    let tree_mock = MockTreeView::new(vec![]);
+    let tree_calls = tree_mock.calls.clone();
+    setup.state.ui.tree_view_state.view = Some(Box::new(tree_mock));
+
+    let ids = [
+        menu::IDM_CURSOR_FIRST,
+        menu::IDM_CURSOR_LAST,
+        menu::IDM_EXTEND_TO_FIRST,
+        menu::IDM_EXTEND_TO_LAST,
+    ];
+
+    setup.state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
+    for id in ids {
+        NavigationHandler::handle(HWND(std::ptr::null_mut()), &mut setup.state, id as u32);
+    }
+    assert_eq!(
+        *list_calls.lock().unwrap(),
+        vec![
+            "navigate_to_edge(false,false)",
+            "navigate_to_edge(true,false)",
+            "navigate_to_edge(false,true)",
+            "navigate_to_edge(true,true)",
+        ]
+    );
+    assert!(
+        tree_calls.lock().unwrap().is_empty(),
+        "一覧フォーカス中はツリーへ積まれない"
+    );
+
+    list_calls.lock().unwrap().clear();
+    setup.state.ui.layout_state.last_focused_pane = FocusedPane::TreeView;
+    for id in ids {
+        NavigationHandler::handle(HWND(std::ptr::null_mut()), &mut setup.state, id as u32);
+    }
+    assert_eq!(
+        *tree_calls.lock().unwrap(),
+        vec![
+            "navigate_to_edge(false,false)",
+            "navigate_to_edge(true,false)",
+            "navigate_to_edge(false,true)",
+            "navigate_to_edge(true,true)",
+        ]
+    );
+    assert!(
+        list_calls.lock().unwrap().is_empty(),
+        "ツリーフォーカス中は一覧へ積まれない"
+    );
+}
+
 /// `IDM_FILE_OPEN`（右クリック「開く」／コマンドパレット）も、**クラウド基底の検索結果では
 /// 行の実体を開く**（#1715）。
 ///

@@ -241,12 +241,7 @@ pub(super) fn handle_keydown(hwnd: HWND, state: &mut ViewState, vk: u16) {
     }
 
     let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
-    let row_h = state.metrics.row_height;
-    let page = if row_h > 0 {
-        (state.rows_viewport_height() / row_h).max(1) as usize
-    } else {
-        1
-    };
+    let page = page_rows(state);
 
     let outcome = if vk == VK_HOME.0 {
         // 現行 handle_home_key と同じく、Home は全チェックのトグル。
@@ -260,28 +255,70 @@ pub(super) fn handle_keydown(hwnd: HWND, state: &mut ViewState, vk: u16) {
             None => return,
         }
     } else if let Some(nav) = nav_from_vk(vk, state.mode == ViewMode::Grid) {
-        // グリッドでグループ表示中（#1291）は幾何から行き先を引き直す。末尾のセル行が列数に
-        // 満たないため、`±列数` の算術ではグループ境界を跨いだ瞬間に別グループの途中へ飛ぶ。
-        if state.mode == ViewMode::Grid && state.layouter.group_layout().is_some() {
-            grid_group_nav(hwnd, state, nav, shift, page);
-            return;
-        }
-        // グリッド（#535）は上下＝列数刻み・左右＝1 刻み。行ベースは列数 1（左右は未マップ）。
-        let columns = if state.mode == ViewMode::Grid {
-            state.layouter.columns_per_row()
-        } else {
-            1
-        };
-        match state.model.as_deref() {
-            Some(model) => {
-                ItemListController::on_nav(&mut state.selection, model, nav, shift, page, columns)
-            }
-            None => return,
-        }
+        apply_nav(hwnd, state, nav, shift, page);
+        return;
     } else {
         return;
     };
     apply_outcome(hwnd, state, outcome);
+}
+
+/// 解決済みの [`NavKey`] を適用する（詳細/グリッド、ツリー以外）。`vk` からの変換
+/// （[`nav_from_vk`]）を経由しない呼び出し（`ILVM_NAV_EDGE`, #1390）とも共有する。
+fn apply_nav(hwnd: HWND, state: &mut ViewState, nav: NavKey, shift: bool, page: usize) {
+    // グリッドでグループ表示中（#1291）は幾何から行き先を引き直す。末尾のセル行が列数に
+    // 満たないため、`±列数` の算術ではグループ境界を跨いだ瞬間に別グループの途中へ飛ぶ。
+    if state.mode == ViewMode::Grid && state.layouter.group_layout().is_some() {
+        grid_group_nav(hwnd, state, nav, shift, page);
+        return;
+    }
+    // グリッド（#535）は上下＝列数刻み・左右＝1 刻み。行ベースは列数 1（左右は未マップ）。
+    let columns = if state.mode == ViewMode::Grid {
+        state.layouter.columns_per_row()
+    } else {
+        1
+    };
+    let outcome = match state.model.as_deref() {
+        Some(model) => {
+            ItemListController::on_nav(&mut state.selection, model, nav, shift, page, columns)
+        }
+        None => return,
+    };
+    apply_outcome(hwnd, state, outcome);
+}
+
+/// 現在のビューポート高さから求めた 1 ページぶんの行数（PageUp/PageDown, #1390）。
+/// 詳細/グリッドと ツリーの両方の `handle_*_keydown` が同じ計算をしていたのでここへ集約する。
+fn page_rows(state: &ViewState) -> usize {
+    let row_h = state.metrics.row_height;
+    if row_h > 0 {
+        (state.rows_viewport_height() / row_h).max(1) as usize
+    } else {
+        1
+    }
+}
+
+/// 先頭/末尾へのカーソル移動（`Ctrl+Home` / `Ctrl+End` 等, #1390）。実キー押下と同じ
+/// [`apply_nav`] / ツリーの [`ItemListController::on_nav`] を通る。ツリーは単独選択のため
+/// `extend` を無視する（詳細/グリッドのみ Shift 相当として使う）。
+///
+/// `shift` を `GetKeyState` で読まないのは、`ILVM_NAV_EDGE` がコマンドハンドラーからの
+/// ポストで届き、実際のキー状態（送信元のキー押下）と一致する保証が無いため——呼び出し側が
+/// 明示した `extend` をそのまま使う。
+pub(super) fn handle_edge_nav(hwnd: HWND, state: &mut ViewState, to_end: bool, extend: bool) {
+    let nav = if to_end { NavKey::End } else { NavKey::Home };
+    let page = page_rows(state);
+    if state.mode == ViewMode::Tree {
+        let outcome = match state.model.as_deref() {
+            Some(model) => {
+                ItemListController::on_nav(&mut state.selection, model, nav, false, page, 1)
+            }
+            None => return,
+        };
+        apply_outcome(hwnd, state, outcome);
+        return;
+    }
+    apply_nav(hwnd, state, nav, extend, page);
 }
 
 /// グリッドでグループ表示中のフォーカス移動（#1291）。
@@ -360,12 +397,7 @@ fn grid_group_nav(hwnd: HWND, state: &mut ViewState, nav: NavKey, shift: bool, p
 
 /// ツリーモードのキー操作。←/→で折畳/展開・親子移動、Home/End/矢印/PageUp/Down でフォーカス移動。
 fn handle_tree_keydown(hwnd: HWND, state: &mut ViewState, vk: u16) {
-    let row_h = state.metrics.row_height;
-    let page = if row_h > 0 {
-        (state.rows_viewport_height() / row_h).max(1) as usize
-    } else {
-        1
-    };
+    let page = page_rows(state);
 
     if vk == VK_LEFT.0 {
         tree_collapse_or_parent(hwnd, state);
