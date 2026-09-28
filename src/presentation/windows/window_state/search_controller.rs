@@ -174,16 +174,20 @@ impl SearchController {
     /// 表示名が現在の該当条件に一致するか（`Ctrl+Space` の全マーク・走査・現在項目チェックの
     /// 共通判定、#2293）。マークサーチ中はチェック済みの行だけを該当とする。
     ///
-    /// **インクリメンタルサーチのすべての該当判定はここを通す。** `SearchState::matches` を
-    /// 直接呼ぶ箇所を増やすと、マークサーチのオン/オフだけ規則がずれる入口ができる。
+    /// **インクリメンタルサーチのすべての該当判定はここを通す。** 規則自体の定義は
+    /// [`IncrementalMatcher::is_hit`](crate::application::incremental_matcher::IncrementalMatcher::is_hit)
+    /// にあり、ここはその呼び出し元の 1 つ（一覧ビューのスクロールマーカー、#2294 が別の呼び出し元）。
+    /// `SearchState::matches` を直接呼ぶ箇所を増やすと、マークサーチのオン/オフだけ規則がずれる
+    /// 入口ができる。
     pub fn is_hit(state: &WindowState, lv: &dyn ListViewOperation, index: usize) -> bool {
         let Some(item) = lv.item_at(index) else {
             return false;
         };
-        if !state.ui.search_state.matches(&item.name) {
-            return false;
-        }
-        !state.ui.search_state.marked_only() || lv.is_selected(index as i32)
+        state.ui.search_state.matcher().is_hit(
+            &item.name,
+            state.ui.search_state.marked_only(),
+            lv.is_selected(index as i32),
+        )
     }
 
     /// アクティブペインで現在のクエリに該当するアイテムのインデックスを返す

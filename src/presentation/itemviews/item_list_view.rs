@@ -100,6 +100,7 @@ mod placeholder;
 mod ports;
 mod renderer;
 mod rubber_band;
+mod scroll_markers;
 mod search_highlight;
 mod selection_ops;
 mod uia;
@@ -775,6 +776,9 @@ struct Palette {
     /// インクリメンタルサーチの一致範囲を塗るマーカー色（#1469）。ハイコントラストでは使わず、
     /// 一致範囲の下に文字色の下線を引く。
     search_match_fill: COLORREF,
+    /// インクリメンタルサーチの一致位置マーカー（#2294）。一覧右端の帯に描く目印の色。
+    /// ハイコントラストでは帯の地を `bg` で塗ってから、この色（`COLOR_WINDOWTEXT`）で描く。
+    search_marker_fill: COLORREF,
 }
 
 impl Palette {
@@ -803,6 +807,7 @@ impl Palette {
             hover_stroke: tokens.hover_stroke,
             high_contrast: tokens.high_contrast,
             search_match_fill: tokens.search_match_fill,
+            search_marker_fill: tokens.search_marker_fill,
         }
     }
 }
@@ -868,6 +873,9 @@ struct ViewState {
     /// による一致箇所の塗りを未チェック行では行わない。[`ItemListView::set_search_highlight`]
     /// だけが書き換える。
     search_highlight_marked_only: bool,
+    /// スクロール位置の一致マーカー（#2294）が描く一致 index の集合。`WM_PAINT` の
+    /// [`scroll_markers::refresh`] だけが書き換え、`paint_dirty` が読む。
+    scroll_markers: scroll_markers::HitCache,
     /// 描画フォント（本ビューが所有・破棄する）。
     font: HFONT,
     /// [`font`](Self::font) 1 世代ぶんのラベルのレイアウト値——1 行の高さ（実 px・#1624）と
@@ -1675,6 +1683,7 @@ impl ItemListView {
             inactive_dim: 0,
             search_highlight: None,
             search_highlight_marked_only: false,
+            scroll_markers: scroll_markers::HitCache::default(),
             font,
             label,
             image_list: icon_helper::get_system_image_list(true),
@@ -2435,6 +2444,9 @@ unsafe extern "system" fn dispatch(
                     // 内容や列が変わった経路は必ず無効化してここへ来る。非表示の間は来ないが、
                     // 印は残るので現れたときに合う。
                     autofit::arm_if_dirty(hwnd, state);
+                    // 一致マーカー（#2294）の一致集合を今の状態へ合わせる。変わっていれば帯を
+                    // 無効化するので、`BeginPaint` より前（更新領域が確定する前）に呼ぶ。
+                    scroll_markers::refresh(hwnd, state);
                     renderer::paint(hwnd, state);
                 } else {
                     let mut ps = PAINTSTRUCT::default();
@@ -4138,6 +4150,14 @@ mod tests {
             );
         }
         assert!(ViewMode::Tree.accepts_accessible_select(&sel, 5, AccessibleSelect::Take));
+    }
+
+    /// #2294: スクロールマーカーの色トークンが `Palette` へ写っていること。
+    #[test]
+    fn palette_carries_search_marker_fill_from_tokens() {
+        let tokens = ColorTokens::default();
+        let palette = Palette::from_tokens(&tokens);
+        assert_eq!(palette.search_marker_fill, tokens.search_marker_fill);
     }
 
     /// #1430: 帯の色を `Theme` から取り込む 2 経路（生成・テーマ再適用）が両方とも生きている。

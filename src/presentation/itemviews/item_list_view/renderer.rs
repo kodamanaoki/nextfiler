@@ -751,7 +751,19 @@ pub(super) fn scroll_pixels(hwnd: HWND, state: &ViewState, prev_offset: i32) -> 
             SW_INVALIDATE,
         )
     };
-    region > windows::Win32::Graphics::Gdi::NULLREGION.0
+    let shifted = region > windows::Win32::Graphics::Gdi::NULLREGION.0;
+    // 一致マーカー（#2294）の目印は位置がスクロール量に依存しないのに、`ScrollWindowEx` は帯の
+    // 画素ごとずらす。本来の位置と残像の位置だけを描き直させる（帯全体を無効化すると全可視行が
+    // 更新領域に掛かり、この関数の部分再描画が検索中ずっと効かなくなる）。
+    if shifted {
+        let markers = scroll_markers::marker_rects(hwnd, state, client);
+        for r in scroll_markers::stale_after_shift(&markers, shift.dy, shift.area) {
+            unsafe {
+                let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), Some(&r), false);
+            }
+        }
+    }
+    shifted
 }
 
 /// `WM_PAINT` 本体。ダブルバッファでヘッダーと可視行を描く。
@@ -844,6 +856,20 @@ fn paint_dirty(
 
         // 内部 D&D（#587）のドロップ先ハイライト（行枠 / ビュー外周枠）。
         draw_drop_highlight(mem_dc, state, width, height);
+
+        // インクリメンタルサーチの一致位置マーカー（#2294）。右端の帯へ、行・ドロップ枠より上に
+        // 重ねる。列ヘッダーの右端にも掛かるので、行のクリップを解いた後で描く。
+        scroll_markers::draw(
+            mem_dc,
+            hwnd,
+            state,
+            RECT {
+                left: 0,
+                top: 0,
+                right: width,
+                bottom: height,
+            },
+        );
 
         // 非アクティブペインの減光（#1429）。中身を描き終えたバックバッファへ地色のベールを
         // 1 枚乗せる。文字・アイコン・サムネイル・選択面へ個別に不透明度を織り込むのではなく

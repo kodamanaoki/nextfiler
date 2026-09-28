@@ -311,6 +311,12 @@ const FOCUS_STROKE_DARK: u32 = 0xC3C3C3;
 const SEARCH_MATCH_FILL_LIGHT: u32 = 0xFFE27A;
 const SEARCH_MATCH_FILL_DARK: u32 = 0x6E5600;
 
+/// インクリメンタルサーチの一致位置マーカー色（#2294）。一覧右端の細い帯へ点として描く
+/// だけなので、[`SEARCH_MATCH_FILL_LIGHT`] / [`SEARCH_MATCH_FILL_DARK`]（行の背面を塗る面積が
+/// 広い）より濃い色にして、細くても視認できるようにする。
+const SEARCH_MARKER_FILL_LIGHT: u32 = 0xC98A00;
+const SEARCH_MARKER_FILL_DARK: u32 = 0xE0A800;
+
 // ============================================================
 // ColorTokens
 // ============================================================
@@ -421,6 +427,9 @@ pub struct ColorTokens {
     /// インクリメンタルサーチの一致範囲を塗るマーカー色（#1469）。文字色は変えず、この上に
     /// 通常どおり文字を描く。ハイコントラストでは使わず、代わりに一致範囲の下線で示す。
     pub search_match_fill: COLORREF,
+    /// インクリメンタルサーチの一致位置マーカー（#2294）。一覧右端の帯に一致行の位置を
+    /// 示す細い目印の色。[`search_match_fill`](Self::search_match_fill) より濃い。
+    pub search_marker_fill: COLORREF,
 }
 
 impl Default for ColorTokens {
@@ -625,6 +634,11 @@ impl ColorTokens {
             } else {
                 SEARCH_MATCH_FILL_LIGHT
             }),
+            search_marker_fill: to_colorref(if is_dark {
+                SEARCH_MARKER_FILL_DARK
+            } else {
+                SEARCH_MARKER_FILL_LIGHT
+            }),
         }
     }
 
@@ -690,6 +704,10 @@ impl ColorTokens {
             // ハイコントラストでは塗らず、一致範囲の下に現在の文字色で下線を引く（#905 と同じ
             // 「色でなく形」の区別）。この値は使われないが、システム色から採って型を満たす。
             search_match_fill: sys.highlight,
+            // 一致位置マーカー（#2294）はハイコントラストでも塗る。描画側が帯の地を背景色で
+            // 塗ってから描くので、その上で必ず見える文字色にする（強調色にすると、帯の下の行が
+            // 選択面のときに溶けて形も消える）。
+            search_marker_fill: sys.window_text,
         }
     }
 }

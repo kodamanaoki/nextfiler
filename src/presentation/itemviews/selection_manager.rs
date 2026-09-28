@@ -280,6 +280,12 @@ pub struct SelectionManager {
     /// で行う（引けなければ起点なし扱い）。[`Self::reset`] で消す。[`Self::set_count`] /
     /// [`Self::remap`] では触らない（安定 ID なので並びが変わっても失効させる理由がない）。
     mark_anchor: Option<usize>,
+    /// チェック集合の版数（#2294 スクロールマーカーのキャッシュキー）。
+    ///
+    /// [`Self::checked_mut`] と [`Self::write_checked_for_range`]（チェック集合を書き込む唯一
+    /// 2 経路）が触れるたびに進める。[`Self::epoch`] と同じく、実際に変わったかは見ずに常に
+    /// 進める保守的側。
+    check_epoch: u64,
 }
 
 impl SelectionManager {
@@ -308,6 +314,7 @@ impl SelectionManager {
     fn checked_mut(&mut self) -> &mut BTreeSet<usize> {
         self.range_base = None;
         self.range_applied = None;
+        self.check_epoch = self.check_epoch.wrapping_add(1);
         &mut self.checked
     }
 
@@ -331,6 +338,11 @@ impl SelectionManager {
     /// 並び（表示順に並んだ項目の集合）の版数（#802）。値が同じなら並びは変わっていない。
     pub fn structure_epoch(&self) -> u64 {
         self.structure_epoch
+    }
+
+    /// チェック集合の版数（#2294）。値が同じならチェック集合は変わっていない。
+    pub fn check_epoch(&self) -> u64 {
+        self.check_epoch
     }
 
     /// 表示が変わった項目の記録を始める（#1695）。それまでの記録は捨てる。
@@ -765,6 +777,7 @@ impl SelectionManager {
         if before != checked {
             self.check_log.mark(index, before);
         }
+        self.check_epoch = self.check_epoch.wrapping_add(1);
         let changed = if checked {
             self.checked.insert(index)
         } else {
@@ -1179,6 +1192,59 @@ mod tests {
 
         m.remap(10, [1usize], [], Some(1), Some(1));
         assert_ne!(m.structure_epoch(), after_set_count);
+    }
+
+    #[test]
+    fn check_epoch_advances_on_every_check_writer() {
+        let mut m = manager(10);
+
+        let before = m.check_epoch();
+        m.set_checked(0, true);
+        assert_ne!(m.check_epoch(), before, "set_checked");
+
+        let before = m.check_epoch();
+        m.toggle_check(1);
+        assert_ne!(m.check_epoch(), before, "toggle_check");
+
+        let before = m.check_epoch();
+        m.clear_checks();
+        assert_ne!(m.check_epoch(), before, "clear_checks");
+
+        // extend_checks_over_range はアンカー〜フォーカスの範囲が要る。
+        m.select_range_to(3);
+        let before = m.check_epoch();
+        m.extend_checks_over_range(|_| false);
+        assert_ne!(m.check_epoch(), before, "extend_checks_over_range");
+
+        let before = m.check_epoch();
+        m.remap(10, [], [2usize], Some(2), Some(2));
+        assert_ne!(m.check_epoch(), before, "remap");
+
+        m.set_checked(4, true);
+        let snapshot = m.snapshot();
+        let before = m.check_epoch();
+        m.restore(&snapshot);
+        assert_ne!(m.check_epoch(), before, "restore");
+
+        let before = m.check_epoch();
+        m.set_count(10);
+        assert_ne!(m.check_epoch(), before, "set_count");
+
+        let before = m.check_epoch();
+        m.reset();
+        assert_ne!(m.check_epoch(), before, "reset");
+    }
+
+    #[test]
+    fn check_epoch_unchanged_by_highlight_only_selection() {
+        let mut m = manager(10);
+        let before = m.check_epoch();
+        m.select_single(3);
+        m.toggle_select(5);
+        m.select_range_to(7);
+        m.set_focus(2);
+        m.clear_selection();
+        assert_eq!(m.check_epoch(), before);
     }
 
     // ─── 表示が変わった項目の記録（#1695） ─────────────────────────────

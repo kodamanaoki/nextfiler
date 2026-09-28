@@ -181,6 +181,18 @@ impl IncrementalMatcher {
     pub fn has_migemo_candidates(&self) -> bool {
         self.candidates.is_some()
     }
+
+    /// クエリを持っているか（空でないか）。
+    pub fn has_query(&self) -> bool {
+        !self.query_lower.is_empty()
+    }
+
+    /// インクリメンタルサーチの該当規則（名前一致＋マークサーチ中はチェック済みのみ）の
+    /// **唯一の定義**。`SearchController::is_hit` と一覧ビューのスクロールマーカー（#2294）が
+    /// ここを通る。
+    pub fn is_hit(&self, name: &str, marked_only: bool, is_checked: bool) -> bool {
+        self.matches(name) && (!marked_only || is_checked)
+    }
 }
 
 #[cfg(test)]
@@ -347,5 +359,26 @@ mod tests {
             IncrementalMatchMode::from_config(None),
             IncrementalMatchMode::Prefix
         );
+    }
+
+    #[test]
+    fn has_query_false_for_empty() {
+        assert!(!IncrementalMatcher::empty().has_query());
+        let matcher = IncrementalMatcher::new("re", None, IncrementalMatchMode::Prefix);
+        assert!(matcher.has_query());
+    }
+
+    #[test]
+    fn is_hit_requires_check_only_in_marked_mode() {
+        let matcher = IncrementalMatcher::new("re", None, IncrementalMatchMode::Prefix);
+        // marked_only が偽ならチェック状態は無関係。
+        assert!(matcher.is_hit("report.txt", false, false));
+        assert!(matcher.is_hit("report.txt", false, true));
+        // marked_only が真ならチェック済みだけが該当。
+        assert!(!matcher.is_hit("report.txt", true, false));
+        assert!(matcher.is_hit("report.txt", true, true));
+        // 名前が該当しなければ marked_only・チェック状態に関わらず非該当。
+        assert!(!matcher.is_hit("notes.txt", true, true));
+        assert!(!matcher.is_hit("notes.txt", false, true));
     }
 }
