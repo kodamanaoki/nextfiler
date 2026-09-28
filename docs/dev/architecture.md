@@ -488,6 +488,7 @@ FS はサポートする能力だけを実装し、`FileSystem` 側のアクセ�
 | `single_instance.rs` (`single_instance/`)   | シングルインスタンス化と名前付きパイプ IPC（#487）           |
 | `config_repository.rs` / `config_migration.rs` / `smb_connection_repository.rs` | 設定・SMB 接続情報の永続化。設定スキーマのバージョニングと移行: [`development/config_migration.md`](development/config_migration.md) |
 | `tab_set_repository.rs`                     | タブセット（#1396）の永続化（`tab_sets.toml`）。キャッシュを持たず操作のたびに読む |
+| `folder_size_cache_repository.rs`           | フォルダーサイズの永続キャッシュ（#1415）の読み書き（`folder_sizes.toml`）。作り直せるので壊れた原本は退避せず空で始める |
 | `settings_archive.rs`                       | 設定一式（`config.toml` / `tags.toml` / `tab_sets.toml`）の書き出し / 読み込み（#1504）。zip + マニフェストの形・検証・原子的な置き換え: [`specs/operations/configuration.md`](specs/operations/configuration.md) |
 | `filetime_utils.rs`                         | ファイル日時のフォーマット・変換ユーティリティ               |
 | `i18n.rs`                                   | 国際化（多言語対応）の初期化と管理                           |

@@ -2824,6 +2824,30 @@ active = 0
   名前は保存を断ってトーストで知らせる（同名の上書きは件数が増えないので通す）。手で 65 件以上
   書いた場合、ポップアップには先頭 64 件が出て溢れた件数を末尾に示す。
 
+### 2.5 フォルダーサイズキャッシュ（folder_sizes.toml）
+
+フォルダーサイズの計算結果（#1415）は `folder_sizes.toml`（exe の隣、`app_paths::folder_sizes_file()`）
+に置く。`config.toml` と分けるのは `tab_sets.toml` と同じ理由。
+
+```toml
+version = 1
+
+[[entries]]
+url = "file:///C:/work"
+bytes = 123456
+files = 42
+dirs = 3
+measured_at = 1790000000   # 計算した時刻（UNIX 秒）
+modified = 1789999999      # 計算時点のフォルダー自身の更新日時。取れない FS ではキーごと省く
+```
+
+- 読み書きは `FolderSizeCacheRepository`（`infrastructure/folder_size_cache_repository.rs`）。
+  起動時に 1 回読んでメモリ上の `FolderSizeCache` に持ち、**終了時（`save_config`）に変更が
+  あったときだけ**書き出す。書き込みは一時ファイルへ書き切ってから置き換える。
+- **作り直せるキャッシュ**なので、読めない・解釈できない原本は退避せず空で始める。設定の
+  書き出し / 読み込み（`settings_archive`）にも含めない。
+- 上限は 4096 件で、超えたら `measured_at` の古い順に捨てる。
+
 ## 3. 設定ダイアログ
 
 `src/presentation/dialogs/settings_dialog/`。左にカテゴリツリー、右に選択カテゴリのパネルを
