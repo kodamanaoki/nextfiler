@@ -40,6 +40,7 @@ use crate::infrastructure::s3_filesystem::S3Connections;
 use crate::infrastructure::sftp_filesystem::SftpConnections;
 use crate::infrastructure::unresolved_filesystem::UnresolvedFileSystem;
 use crate::infrastructure::webdav_filesystem::WebDavConnections;
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
@@ -239,6 +240,42 @@ impl Navigator {
         &self.current_path
     }
 
+    /// FS 解決までを行う共通処理（`prepare_set_path` / `set_path` の合流点、#2299）。
+    ///
+    /// 実フォルダーへ解決する Shell の場所（`shell:Downloads` 等）は、解決した FS 越しに
+    /// [`FileSystem::filesystem_location`] を引き、`Some` なら `Physical` へ正規化して
+    /// もう一度 `router.resolve` する——`ShellFileSystem`（読み書き不可）のまま開くと同期・
+    /// 比較・書き込みが成立しない。名前空間のルート（`shell:Desktop` 等）は
+    /// `filesystem_location` が `None` を返すので対象にならない（詳細は
+    /// [`shell_location_filesystem_path`](crate::infrastructure::shell_filesystem::shell_location_filesystem_path)）。
+    ///
+    /// Shell でなかった場合・Shell だが実フォルダーへ解決しない場合は、解決した FS をそのまま
+    /// 返す。`Physical` パスの実表記（大文字小文字・8.3 短縮名の展開、#2260）への正規化は
+    /// [`canonical_physical`] が別に担う——呼び出し元がそれぞれの規約に沿って呼ぶ
+    /// （`set_path` は列挙の直前、`prepare_set_path` 経由の非同期列挙は `list_for_request`）。
+    ///
+    /// **呼び出し元がごみ箱内部表現ガード（`is_recycle_bin_internal`）を前後で見ること。**
+    /// ここでは見ない——正規化前の生の入力も、正規化後の実パスも、どちらを止めるかは
+    /// 呼び出し元の契約（`prepare_set_path` の doc）に委ねる。
+    fn resolve_location(
+        &self,
+        path: VirtualPath,
+    ) -> Result<(VirtualPath, Arc<dyn FileSystem>), AppError> {
+        let fs = self
+            .router
+            .resolve(&path, &self.current_fs, &self.current_path)?;
+        if let VirtualPath::Shell(parsing_name) = &path
+            && let Some(location) = fs.filesystem_location(Path::new(parsing_name))
+        {
+            let physical = VirtualPath::Physical(location);
+            let physical_fs =
+                self.router
+                    .resolve(&physical, &self.current_fs, &self.current_path)?;
+            return Ok((physical, physical_fs));
+        }
+        Ok((path, fs))
+    }
+
     pub fn get_history(&self) -> (&[VirtualPath], usize) {
         self.history.as_slice_with_index()
     }
@@ -304,10 +341,9 @@ impl Navigator {
     pub fn set_path(&mut self, path: VirtualPath) -> Result<Vec<FileItem>, AppError> {
         let path = PathResolver::normalize(&self.current_path, path);
 
-        // 新しいパスに対応する FS を解決
-        let next_fs = self
-            .router
-            .resolve(&path, &self.current_fs, &self.current_path)?;
+        // 実フォルダーへ解決する Shell の場所を Physical へ正規化する（#2299。理由は
+        // `resolve_location`）。
+        let (path, next_fs) = self.resolve_location(path)?;
 
         // Physical パスを実表記へ直してから列挙する（#2260。理由は `canonical_physical`）。
         let path = canonical_physical(next_fs.as_ref(), path);
@@ -353,14 +389,35 @@ impl Navigator {
     /// `normalize` の**後**に見るのは、`..` を含む入力が解決された後の実際の遷移先で判定するため。
     /// FS 解決（`router.resolve`）の**前**に落とすのは、開けないと分かっている場所のために
     /// FS を引かないため。
+    ///
+    /// # 実フォルダーへ解決する Shell の場所は Physical へ正規化する（#2299）
+    ///
+    /// `shell:Downloads` / `shell:SendTo` / `shell:Personal` 等は実フォルダーへ解決するが、
+    /// 正規化しないと現在地が `VirtualPath::Shell` のまま `ShellFileSystem`（読み書き不可）で
+    /// 開かれ、同期・比較・書き込みが成立しない。判定・変換は共通の [`Self::resolve_location`]
+    /// に委ねる（Shell に限らない `Physical` の実表記整えは別途 `set_path` / `list_for_request`
+    /// が `canonical_physical` で行う）。
+    ///
+    /// ごみ箱の内部表現ガード（`is_recycle_bin_internal`）は、正規化の**前**（生の入力）と
+    /// **後**（変換後の実パス）の両方で見る——変換先が `C:\$Recycle.Bin\{SID}\$R…` 形になる
+    /// 経路は無いはずだが、あれば同じ理由でここへ集約したい。
+    ///
+    /// **本番でこの関数を呼ぶのは `navigate_to_path` / `navigate_to_path_as_fallback`
+    /// （どちらも navigation_controller）と、`prepare_settle` / `prepare_go_up`（ここから
+    /// 呼ぶ）を通じて集まる。** 戻る・進む・履歴ジャンプ・再読込（`prepare_go_back` /
+    /// `prepare_go_forward` / `prepare_go_history` / `prepare_refresh`）は正規化しない——
+    /// 履歴に積まれている値と、正規化しうる現在地の解決結果がずれると、[`Self::adopt_history`]
+    /// の「`history[index]` は現在地と一致する」という不変条件が壊れるため。新しい履歴には
+    /// 常に正規化済み（`Physical`）の値だけが積まれるので、戻る・進む側は素直に運べばよい。
     pub fn prepare_set_path(&mut self, path: VirtualPath) -> Result<NavigationRequest, AppError> {
         let path = PathResolver::normalize(&self.current_path, path);
         if path.is_recycle_bin_internal() {
             return Err(AppError::RecycleBinItemNotOpenable);
         }
-        let fs = self
-            .router
-            .resolve(&path, &self.current_fs, &self.current_path)?;
+        let (path, fs) = self.resolve_location(path)?;
+        if path.is_recycle_bin_internal() {
+            return Err(AppError::RecycleBinItemNotOpenable);
+        }
         Ok(NavigationRequest {
             path,
             fs,
@@ -853,6 +910,101 @@ mod tests {
 
         nav.prepare_set_path(VirtualPath::from_physical(PathBuf::from(dir)))
             .expect("ボリューム直下でなければ通常のフォルダー");
+    }
+
+    /// 実フォルダーへ解決する Shell の場所は `Physical` へ正規化される（#2299）。同期・比較・
+    /// 書き込みが `ShellFileSystem`（読み書き不可）に阻まれないための遷移。
+    #[test]
+    fn prepare_set_path_normalizes_a_filesystem_shell_location_to_physical() {
+        let fs = Arc::new(
+            MockFileSystem::new(vec![
+                "C:\\dir",
+                "shell:Downloads",
+                "C:\\Users\\u\\Downloads",
+            ])
+            .with_filesystem_location("shell:Downloads", "C:\\Users\\u\\Downloads"),
+        );
+        let mut nav = make_navigator(fs, "C:\\dir", vec![]);
+
+        let req = nav
+            .prepare_set_path(VirtualPath::from_shell("shell:Downloads".to_string()))
+            .expect("実フォルダーへ解決する Shell の場所は開ける");
+        assert_eq!(
+            req.path,
+            VirtualPath::from_physical(PathBuf::from("C:\\Users\\u\\Downloads")),
+            "Physical へ正規化されるはず（得られたのは {:?}）",
+            req.path
+        );
+    }
+
+    /// 実フォルダーへ解決しない Shell の場所（名前空間のルート等）は正規化しない（#2299）。
+    #[test]
+    fn prepare_set_path_keeps_a_shell_location_without_a_filesystem_path() {
+        let fs = Arc::new(MockFileSystem::new(vec!["C:\\dir", "shell:Desktop"]));
+        let mut nav = make_navigator(fs, "C:\\dir", vec![]);
+
+        let req = nav
+            .prepare_set_path(VirtualPath::from_shell("shell:Desktop".to_string()))
+            .expect("登録が無ければ Shell のまま開ける");
+        assert_eq!(
+            req.path,
+            VirtualPath::from_shell("shell:Desktop".to_string()),
+            "登録の無い Shell の場所は正規化してはならない（得られたのは {:?}）",
+            req.path
+        );
+    }
+
+    /// `prepare_settle`（新規タブの初回列挙）と同期版 `set_path` も、`prepare_set_path` と同じ
+    /// Physical への正規化を行う（#2299）。合流点が漏れているとここで落ちる。
+    #[test]
+    fn prepare_settle_and_set_path_normalize_the_same_way() {
+        let expected = VirtualPath::from_physical(PathBuf::from("C:\\Users\\u\\Downloads"));
+
+        let fs = Arc::new(
+            MockFileSystem::new(vec!["shell:Downloads", "C:\\Users\\u\\Downloads"])
+                .with_filesystem_location("shell:Downloads", "C:\\Users\\u\\Downloads"),
+        );
+        let mut settled = make_navigator(fs.clone(), "C:\\dir", vec![]);
+        settled.set_current_path_for_test(VirtualPath::from_shell("shell:Downloads".to_string()));
+        let req = settled
+            .prepare_settle()
+            .expect("実フォルダーへ解決する現在地は開ける");
+        assert_eq!(
+            req.path, expected,
+            "prepare_settle も Physical へ正規化する"
+        );
+
+        let mut synced = make_navigator(fs, "C:\\dir", vec![]);
+        synced
+            .set_path(VirtualPath::from_shell("shell:Downloads".to_string()))
+            .expect("同期版 set_path も開ける");
+        assert_eq!(
+            synced.get_current_path(),
+            &expected,
+            "同期版 set_path も Physical へ正規化する"
+        );
+    }
+
+    /// 変換先がごみ箱の内部表現（ボリューム直下の `$Recycle.Bin\S-…`）なら、正規化した後でも
+    /// 専用のエラーで止める（#2299）。
+    #[test]
+    fn prepare_set_path_refuses_a_filesystem_shell_location_resolving_into_the_recycle_bin() {
+        let fs = Arc::new(
+            MockFileSystem::new(vec!["C:\\dir", "shell:SomeContainer"]).with_filesystem_location(
+                "shell:SomeContainer",
+                r"C:\$Recycle.Bin\S-1-5-21-1-1-1-1000\$R1MRPYA",
+            ),
+        );
+        let mut nav = make_navigator(fs, "C:\\dir", vec![]);
+
+        let err = nav
+            .prepare_set_path(VirtualPath::from_shell("shell:SomeContainer".to_string()))
+            .err()
+            .expect("ごみ箱の内部表現へ解決する場所は開けない");
+        assert!(
+            matches!(err, AppError::RecycleBinItemNotOpenable),
+            "変換後の実パスでも専用のエラーで止める（得られたのは {err:?}）"
+        );
     }
 
     #[test]

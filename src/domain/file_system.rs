@@ -874,6 +874,13 @@ pub trait FileSystem: Send + Sync {
         path.to_path_buf()
     }
 
+    /// `path` の場所がファイルシステム上の実フォルダーに対応するなら、その絶対パスを返す
+    /// （#2299）。名前空間のルート（デスクトップ等、`SFGAO_FILESYSTEM` は立つが親を持たず、
+    /// 一覧が実フォルダーと一致しない場所）を含め、対応しない場所は `None`。
+    fn filesystem_location(&self, _path: &Path) -> Option<PathBuf> {
+        None
+    }
+
     /// 名前をどこまで同一視する FS か（#970 / #1162）。
     ///
     /// 既定は [`NameEquivalence::IgnoreCase`]（Windows ローカル FS の挙動）。大小を区別する

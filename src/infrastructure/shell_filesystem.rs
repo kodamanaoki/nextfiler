@@ -28,8 +28,8 @@ use windows::Win32::System::Variant::PSTF_UTC;
 use windows::Win32::UI::Shell::PropertiesSystem::{GPS_FASTPROPERTIESONLY, IPropertyStore};
 use windows::Win32::UI::Shell::{
     BHID_EnumItems, BHID_SFObject, IEnumShellItems, IShellFolder, IShellFolder2, IShellItem,
-    IShellItem2, SHCreateItemFromParsingName, SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_NORMALDISPLAY,
-    SIGDN_PARENTRELATIVEFORUI,
+    IShellItem2, SHCreateItemFromParsingName, SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_FILESYSPATH,
+    SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEFORUI,
 };
 use windows::core::{Interface, PCWSTR};
 
@@ -172,21 +172,62 @@ fn needs_page_like_probe(sfgao: u32) -> bool {
 /// [`ComScope`]: crate::infrastructure::com_scope::ComScope
 pub fn shell_location_is_filesystem(parsing_name: &str) -> bool {
     let _com = crate::infrastructure::com_scope::ComScope::new();
+    // SAFETY: COM は直上の `ComScope` で初期化済み（既に別モードで初期化済みのスレッドでも
+    //         そのまま使える）。
+    let Some(item) = (unsafe { parse_shell_item(parsing_name) }) else {
+        return false;
+    };
+    // SAFETY: item は解析に成功した有効な IShellItem COM オブジェクト。
+    unsafe {
+        item.GetAttributes(SFGAO_FILESYSTEM)
+            .is_ok_and(|attrs| attrs.0 & SFGAO_FILESYSTEM.0 != 0)
+    }
+}
+
+/// `parsing_name` を解析して `IShellItem` を得る（[`shell_location_is_filesystem`] と
+/// [`shell_location_filesystem_path`] の共通ヘルパー）。解決できなければ `None`。
+///
+/// # Safety
+/// 呼び出し元が COM を初期化済みであること（`ComScope`）。
+unsafe fn parse_shell_item(parsing_name: &str) -> Option<IShellItem> {
     let wide: Vec<u16> = parsing_name
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect();
-    // SAFETY: `wide` は null 終端 UTF-16 文字列で、呼び出しの間生きている。COM は直上の
-    //         `ComScope` で初期化済み（既に別モードで初期化済みのスレッドでもそのまま使える）。
-    unsafe {
-        let parsed: windows::core::Result<IShellItem> =
-            SHCreateItemFromParsingName(PCWSTR(wide.as_ptr()), None);
-        let Ok(item) = parsed else {
-            return false;
-        };
-        item.GetAttributes(SFGAO_FILESYSTEM)
-            .is_ok_and(|attrs| attrs.0 & SFGAO_FILESYSTEM.0 != 0)
+    // SAFETY: `wide` は null 終端 UTF-16 文字列で、呼び出しの間生きている。呼び出し元の契約により
+    //         COM は初期化済み。
+    unsafe { SHCreateItemFromParsingName(PCWSTR(wide.as_ptr()), None).ok() }
+}
+
+/// Shell の解析名（`::{…}` / `shell:…`）が指す場所が**ファイルシステム上の実フォルダーに
+/// 対応する**なら、その絶対パスを返す（#2299）。
+///
+/// `SFGAO_FILESYSTEM` を持たない場所（PC・コントロールパネル等）は `None`。持っていても
+/// **`IShellItem::GetParent` が失敗する場所（名前空間のルート）は `None`**——`shell:Desktop` は
+/// 実パス `C:\Users\<u>\Desktop` を返すが、親を持たず一覧には PC・ごみ箱等が並ぶ（2026-09-28 実測、
+/// 113 件 vs 実フォルダー 74 件）ため正規化してはならない。`shell:ThisPCDesktopFolder`
+/// （親=デスクトップ）は親を持つのでここを通る。
+///
+/// COM 未初期化のスレッドからも呼べるよう自前で [`ComScope`] を持つ。
+///
+/// [`ComScope`]: crate::infrastructure::com_scope::ComScope
+pub fn shell_location_filesystem_path(parsing_name: &str) -> Option<PathBuf> {
+    let _com = crate::infrastructure::com_scope::ComScope::new();
+    // SAFETY: COM は直上の `ComScope` で初期化済み。
+    let item = unsafe { parse_shell_item(parsing_name) }?;
+    // SAFETY: item は解析に成功した有効な IShellItem COM オブジェクト。
+    let attrs = unsafe { item.GetAttributes(SFGAO_FILESYSTEM) }.ok()?;
+    if attrs.0 & SFGAO_FILESYSTEM.0 == 0 {
+        return None;
     }
+    // SAFETY: item は有効な IShellItem。戻り値は使わず、成否だけを見る（親の有無の判定）。
+    unsafe { item.GetParent() }.ok()?;
+    // SAFETY: item は有効な IShellItem。GetDisplayName が返す PWSTR は CoTaskMemAlloc
+    //         確保済みで、[`pwstr_to_os_string`] が解放する。
+    let display = unsafe { item.GetDisplayName(SIGDN_FILESYSPATH) }.ok()?;
+    // SAFETY: 上記 GetDisplayName の契約どおりの PWSTR。
+    let path = PathBuf::from(unsafe { pwstr_to_os_string(display) });
+    if path.is_absolute() { Some(path) } else { None }
 }
 
 /// `SFGAO_FOLDER` が立っているのに、**一覧として見せる中身を持たない**名前空間フォルダーか
@@ -595,6 +636,10 @@ impl FileSystem for ShellFileSystem {
                 SHCreateItemFromParsingName(PCWSTR(wide_path.as_ptr()), None);
             res.is_ok()
         }
+    }
+
+    fn filesystem_location(&self, path: &Path) -> Option<PathBuf> {
+        shell_location_filesystem_path(path.to_str()?)
     }
 
     fn as_shell_actionable(&self) -> Option<&dyn ShellActionFileSystem> {
@@ -1050,6 +1095,37 @@ mod live_shell_tests {
         ));
         assert!(shell_location_is_filesystem("shell:Personal"));
         assert!(!shell_location_is_filesystem(NONEXISTENT_CLSID));
+    }
+
+    /// 実フォルダーへ解決する場所だけ絶対パスを返す（#2299）。`shell:Desktop` は
+    /// `SFGAO_FILESYSTEM` が立つが名前空間のルート（`GetParent` が失敗する）なので除外する
+    /// ——ここを外すと、一覧が実フォルダーと一致しない場所（PC・ごみ箱等が並ぶ）まで
+    /// Physical へ正規化されてしまう。
+    #[test]
+    fn filesystem_location_resolves_known_folders_but_not_the_desktop_root() {
+        let resolved =
+            shell_location_filesystem_path("shell:Downloads").expect("Downloads は実フォルダー");
+        assert!(resolved.is_absolute());
+        assert!(
+            resolved.is_dir(),
+            "{resolved:?} は実在するディレクトリのはず"
+        );
+
+        assert!(
+            shell_location_filesystem_path("shell:Desktop").is_none(),
+            "デスクトップは名前空間のルートなので正規化してはならない"
+        );
+        assert!(shell_location_filesystem_path(THIS_PC).is_none());
+        assert!(shell_location_filesystem_path(RECYCLE_BIN).is_none());
+        assert!(shell_location_filesystem_path("shell:Libraries").is_none());
+        assert!(shell_location_filesystem_path(NONEXISTENT_CLSID).is_none());
+
+        // ShellFileSystem::filesystem_location（FileSystem トレイト経由）でも同じ答えになる。
+        let fs = ShellFileSystem::new();
+        assert_eq!(
+            fs.filesystem_location(Path::new("shell:Downloads")),
+            shell_location_filesystem_path("shell:Downloads")
+        );
     }
 
     #[test]
