@@ -12,6 +12,7 @@ pub mod menu_builder;
 pub mod notification_history;
 pub mod omnibar;
 pub mod pane;
+pub mod path_completion;
 pub mod popup_menu;
 pub mod preview_host;
 pub mod specs;

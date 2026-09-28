@@ -58,6 +58,10 @@ pub struct UIComponents {
     /// 取得待ちのパンくずフライアウト（#825）。シェブロンを押してから子一覧が届くまでの間だけ
     /// `Some`。到着した結果がこの要求のものかを照合し、古い結果を捨てるために持つ。
     pub breadcrumb_flyout: Option<BreadcrumbFlyoutPending>,
+    /// パス編集中のサブフォルダー補完（#1377）。打ちかけのセグメントの親を列挙している間と、
+    /// 列挙済みの子で候補を出している間だけ `Some`。`Edit` モードを抜けると
+    /// `OmnibarController::set_mode` が捨てる。
+    pub path_completion: Option<PathCompletionState>,
     /// コマンドパレット（#42）で現在ドロップダウンに並んでいる実行対象の列（表示順）。
     /// COMBOBOX のリスト位置（`CB_GETCURSEL`）から実行対象を引くために保持する。
     /// itemdata ポインタの再解釈を避けるため、対応はこの並列 Vec で行う。
@@ -138,6 +142,29 @@ impl BreadcrumbFlyoutPending {
     ) -> bool {
         view_id == Some(self.view_id) && segment_target == Some(&self.target)
     }
+}
+
+/// パス編集中のサブフォルダー補完（#1377）の状態。
+///
+/// 子の一覧は**親の綴りごとに 1 度だけ**取り、同じ親への打鍵はこの一覧を絞り直すだけにする
+/// （打鍵のたびに列挙すると、遅い共有やクラウドでは結果が入力に追いつかない）。
+pub struct PathCompletionState {
+    /// 列挙している親の綴り（利用者が打ったまま。最後の区切りを含む）。届いた結果を今の入力と
+    /// 照合し、候補の文字列を組む元にもなる。
+    pub parent_text: String,
+    /// 子フォルダー名の取得状況。
+    pub listing: PathListing,
+    /// いまドロップダウンに並べている候補の名前（表示順）。空なら候補を出していない
+    /// （ドロップダウンの中身は履歴・登録フォルダーのまま）。
+    pub shown: Vec<String>,
+}
+
+/// [`PathCompletionState::listing`] の取得状況。
+pub enum PathListing {
+    /// 列挙ジョブの完了待ち。
+    Pending(crate::application::job_manager::JobId),
+    /// 取得済みの子フォルダー名。列挙に失敗した親も空で持つ（同じ親を打鍵のたびに列挙し直さない）。
+    Ready(Vec<String>),
 }
 
 /// 一時的な入力モードの起点（#2216）。

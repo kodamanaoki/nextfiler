@@ -867,6 +867,25 @@ pub trait AddressBarOperation {
     fn get_cur_sel(&self) -> Option<usize> {
         None
     }
+    /// ドロップダウンを開き、**開いた拍子に書き換わった EDIT の文字列と選択を元へ戻す**
+    /// （#1377 のパス補完）。COMBOBOX は開くときに EDIT の文字列で前方一致する行を選び、その行の
+    /// 文字列で EDIT を置き換える——候補は打ちかけの文字列から始まるので、戻さないと打った
+    /// 途中の語が先頭候補へ化ける。デフォルトは [`show_dropdown`](Self::show_dropdown)。
+    fn show_dropdown_keeping_text(&self) {
+        self.show_dropdown();
+    }
+    /// ドロップダウンが開いているか（`CB_GETDROPPEDSTATE`）。デフォルトは `false`。
+    fn is_dropdown_open(&self) -> bool {
+        false
+    }
+    /// EDIT の今の文字列が、[`set_path`](Self::set_path) で最後に書き込んだものと違うか（#1377）。
+    ///
+    /// `CBN_EDITCHANGE` が利用者の打鍵によるものか、プログラムの書き換え（履歴・登録フォルダーの
+    /// 循環、`Esc` の復元）によるものかを分けるために使う。通知の有無ではなく**文字列で**比べる
+    /// ので、`SetWindowTextW` が通知を出すかどうかに依らない。デフォルトは `true`。
+    fn edit_changed_by_user(&self) -> bool {
+        true
+    }
     /// システム COMBOBOX をダークモードへ追随させる（#833）。テーマ適用時に呼ばれる。
     /// デフォルトは何もしない（テストモック等の後方互換）。
     fn apply_dark_mode(&self, _is_dark: bool, _text: COLORREF, _bg: COLORREF) {}

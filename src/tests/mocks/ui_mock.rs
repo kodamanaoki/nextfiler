@@ -1356,6 +1356,16 @@ pub struct MockAddressBar {
     dropdown_open: Arc<Mutex<bool>>,
     /// 履歴ドロップダウンで選ばれている移動先（`get_selected_history`）。既定は「未選択」。
     history_selection: Arc<Mutex<Option<String>>>,
+    /// `set_path` で書き込んだが未照合の文字列（本物の `pending_set_text`）。本物と同じく
+    /// `edit_changed_by_user` の照合 1 回で使い切る（#1377）。[`type_text`] で打鍵を模すと
+    /// これと食い違い、照合が真になる。
+    ///
+    /// [`type_text`]: MockAddressBar::type_text
+    last_set: Arc<Mutex<Option<String>>>,
+    /// `show_dropdown_keeping_text` が呼ばれた回数（#1377）。
+    pub keeping_text_shows: Arc<Mutex<usize>>,
+    /// リストの選択行（`get_cur_sel`）。既定は未選択。
+    cur_sel: Arc<Mutex<Option<usize>>>,
 }
 
 impl MockAddressBar {
@@ -1387,6 +1397,22 @@ impl MockAddressBar {
         self.path.lock().unwrap().clone()
     }
 
+    /// 利用者の打鍵で EDIT が `text` になった状態を作る（`set_path` と違い、書き込みの控えを
+    /// 更新しない）。キャレットは末尾。
+    pub fn type_text(&self, text: &str) {
+        *self.path.lock().unwrap() = text.to_string();
+        let end = text.encode_utf16().count();
+        *self.selection.lock().unwrap() = (end, end);
+    }
+
+    /// ドロップダウンの `index` 行を矢印で選んだ状態にする。本物の CBS_DROPDOWN と同じく、
+    /// EDIT はその行の文字列になる（控えは更新しない＝プログラムの `set_path` ではない）。
+    pub fn select_item(&self, index: usize) {
+        let text = self.items()[index].clone();
+        *self.path.lock().unwrap() = text;
+        *self.cur_sel.lock().unwrap() = Some(index);
+    }
+
     /// 現在の選択範囲（UTF-16 単位）。本物へ `EM_GETSEL` を送って得る値に対応する。
     pub fn selection(&self) -> (usize, usize) {
         *self.selection.lock().unwrap()
@@ -1410,6 +1436,7 @@ impl AddressBarOperation for MockAddressBar {
     /// ここを「選択を保つ」実装にすると、パス流し込みより先に `select_all` を呼ぶ順序の誤りを
     /// テストが見逃す（#1547 の `activate_edit` はこの順序に依存している）。
     fn set_path(&self, path: &str) {
+        *self.last_set.lock().unwrap() = Some(path.to_string());
         *self.path.lock().unwrap() = path.to_string();
         let end = path.encode_utf16().count();
         *self.selection.lock().unwrap() = (end, end);
@@ -1428,6 +1455,7 @@ impl AddressBarOperation for MockAddressBar {
     /// 候補リストの投入は本物と同じく「全部消してから足す」。
     fn clear_items(&self) {
         self.items.lock().unwrap().clear();
+        *self.cur_sel.lock().unwrap() = None;
     }
     fn add_plain_item(&self, text: &str) {
         self.items.lock().unwrap().push(text.to_string());
@@ -1437,6 +1465,27 @@ impl AddressBarOperation for MockAddressBar {
     }
     fn close_dropdown(&self) {
         *self.dropdown_open.lock().unwrap() = false;
+    }
+    /// 本物は開いた拍子の自動選択を `CB_SETCURSEL(-1)` で外し（EDIT が空になる）、元の文字列を
+    /// `set_path` で書き戻す。控えの更新まで本物にそろえる（揃えないと、控えが打鍵の照合を
+    /// 誤らせる退行をテストが見逃す）。
+    fn show_dropdown_keeping_text(&self) {
+        *self.keeping_text_shows.lock().unwrap() += 1;
+        self.show_dropdown();
+        *self.cur_sel.lock().unwrap() = None;
+        let (text, selection) = (self.path(), self.selection());
+        self.set_path(&text);
+        *self.selection.lock().unwrap() = selection;
+    }
+    fn is_dropdown_open(&self) -> bool {
+        self.dropdown_open()
+    }
+    fn edit_changed_by_user(&self) -> bool {
+        let pending = self.last_set.lock().unwrap().take();
+        pending.as_deref() != Some(self.path().as_str())
+    }
+    fn get_cur_sel(&self) -> Option<usize> {
+        *self.cur_sel.lock().unwrap()
     }
     fn select_all(&self) {
         // `path` と `selection` を同時に握らない（`delete_word_backwards` と逆順に取ると

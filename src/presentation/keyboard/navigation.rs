@@ -986,6 +986,15 @@ impl KeyboardHandler {
     fn handle_tab_key(state: &mut WindowState, window: HWND, shift: bool) -> Option<LRESULT> {
         // 現在地を解決 → 次を決める → 移す。3 段に分けているのは、真ん中（順序の決定）だけが
         // このアプリ固有の規則で、両端は Win32 のフォーカス操作だからである（#827）。
+        // パス編集のサブフォルダー補完（#1377）の候補が開いている間の `Tab` は、巡回ではなく
+        // 候補の確定（次の階層の補完へ続く）。`Shift+Tab` は従来どおり逆回りの巡回。
+        if !shift
+            && OmnibarController::path_completion_open(state)
+            && OmnibarController::accept_path_completion(state)
+        {
+            return Some(LRESULT(0));
+        }
+
         let focus_hwnd = unsafe { GetFocus() };
         let mut current = Self::current_tab_stop(state, focus_hwnd);
 
@@ -1130,6 +1139,11 @@ impl KeyboardHandler {
         // だけ（マークは適用しない）。終了確認は出さない。モードごとの後始末の対応表は
         // `fold_current_mode` の網羅 `match` 1 か所（#2225）——ここに `if` を並べる形だと
         // モードを足したときの取りこぼしがコンパイルで止まらない（#1392 で Tabs を落とした）。
+        // パス編集のサブフォルダー補完（#1377）の候補が開いていれば、まず候補だけを閉じる
+        // （パス編集は続ける。もう一度の `Esc` で従来どおりパンくずへ戻る）。
+        if OmnibarController::dismiss_path_completion_popup(state) {
+            return Some(LRESULT(0));
+        }
         if OmnibarController::fold_current_mode(state, window) {
             return Some(LRESULT(0));
         }

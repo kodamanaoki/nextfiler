@@ -25,6 +25,11 @@ pub struct AddressBar {
     /// アプリ生存 = このコントロール生存のため、明示解放せずプロセス終了時に OS へ委ねる
     /// （サブクラスの `WM_NCDESTROY` と Drop の二重解放を避ける）。
     theme: *mut ComboTheme,
+    /// [`set_path`](AddressBarOperation::set_path) で書き込んだが、まだ `edit_changed_by_user` に
+    /// 照合されていない文字列（#1377）。照合は**1 回で使い切る**——控えを残し続けると、利用者が
+    /// 打鍵でたまたま同じ文字列へ戻ったとき（`C:\P` → `C:\Pe` → Backspace）まで書き換えと
+    /// 誤認して補完が追従しない。
+    pending_set_text: std::cell::RefCell<Option<String>>,
 }
 
 /// COMBOBOX のサブクラスプロシージャ（#833）。システム COMBOBOX は内部 EDIT／ドロップダウン
@@ -98,7 +103,11 @@ impl AddressBar {
 
             Self::apply_accessible_name_to(handle);
 
-            Ok(Self { handle, theme })
+            Ok(Self {
+                handle,
+                theme,
+                pending_set_text: std::cell::RefCell::new(None),
+            })
         }
     }
 
@@ -221,6 +230,9 @@ impl crate::presentation::components::specs::AddressBarOperation for AddressBar 
     }
 
     fn set_path(&self, path: &str) {
+        // 書き込む**前**に控える。`SetWindowTextW` が `CBN_EDITCHANGE` を同期に出しても、
+        // 受け側の `edit_changed_by_user` がもう一致を見るように。
+        *self.pending_set_text.borrow_mut() = Some(path.to_string());
         unsafe {
             let path_wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
             let _ = SetWindowTextW(self.handle, PCWSTR(path_wide.as_ptr()));
@@ -451,6 +463,54 @@ impl crate::presentation::components::specs::AddressBarOperation for AddressBar 
         }
     }
 
+    fn show_dropdown_keeping_text(&self) {
+        use windows::Win32::UI::Controls::{EM_GETSEL, EM_SETSEL};
+        let before = self.get_path();
+        let edit = self.edit_child();
+        let (mut start, mut end) = (0u32, 0u32);
+        if let Some(edit) = edit {
+            unsafe {
+                SendMessageW(
+                    edit,
+                    EM_GETSEL,
+                    Some(WPARAM(&mut start as *mut u32 as usize)),
+                    Some(LPARAM(&mut end as *mut u32 as isize)),
+                );
+            }
+        }
+        self.show_dropdown();
+        // 開いた拍子の自動選択（前方一致の行＝ほぼ先頭候補）を外す。残すと最初の `↓` が 2 行目へ
+        // 進んで先頭候補を飛ばす。`CB_SETCURSEL(-1)` は EDIT も空にするので、文字列は後で戻す。
+        unsafe {
+            use windows::Win32::UI::WindowsAndMessaging::CB_SETCURSEL;
+            SendMessageW(self.handle, CB_SETCURSEL, Some(WPARAM(usize::MAX)), None);
+        }
+        if self.get_path() != before {
+            self.set_path(&before);
+        }
+        if let Some(edit) = edit {
+            unsafe {
+                SendMessageW(
+                    edit,
+                    EM_SETSEL,
+                    Some(WPARAM(start as usize)),
+                    Some(LPARAM(end as isize)),
+                );
+            }
+        }
+    }
+
+    fn is_dropdown_open(&self) -> bool {
+        use windows::Win32::UI::WindowsAndMessaging::CB_GETDROPPEDSTATE;
+        unsafe { SendMessageW(self.handle, CB_GETDROPPEDSTATE, None, None).0 != 0 }
+    }
+
+    fn edit_changed_by_user(&self) -> bool {
+        // 控えは 1 回で使い切る（`pending_set_text` の説明）。
+        let pending = self.pending_set_text.borrow_mut().take();
+        pending.as_deref() != Some(self.get_path().as_str())
+    }
+
     fn get_cur_sel(&self) -> Option<usize> {
         let index = unsafe { SendMessageW(self.handle, CB_GETCURSEL, None, None) };
         if index.0 < 0 {
@@ -496,6 +556,22 @@ impl crate::presentation::components::specs::AddressBarOperation for AddressBar 
                 Some(WPARAM(from)),
                 Some(LPARAM(from as isize)),
             );
+            // 単語削除も利用者の編集なので、パス補完（#1377）へ入力の変化を知らせる。
+            // `SetWindowTextW` が `CBN_EDITCHANGE` を出すかに依らないよう自分で**投函**する
+            // （送ると、キー処理が `&WindowState` を握ったまま親の `wnd_proc` へ入る）。
+            // 本物の通知も来た場合は 2 度目が同じ入力を同じ親で絞り直すだけで害は無い。
+            use windows::Win32::UI::WindowsAndMessaging::{
+                CBN_EDITCHANGE, GetDlgCtrlID, GetParent, PostMessageW, WM_COMMAND,
+            };
+            if let Ok(parent) = GetParent(self.handle) {
+                let id = GetDlgCtrlID(self.handle) as u16 as usize;
+                let _ = PostMessageW(
+                    Some(parent),
+                    WM_COMMAND,
+                    WPARAM(id | ((CBN_EDITCHANGE as usize) << 16)),
+                    LPARAM(self.handle.0 as isize),
+                );
+            }
         }
     }
 }

@@ -1,7 +1,7 @@
 use super::{KeyHandler, KeyboardStateProvider};
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::windows::main_window::app_message::send_key_event_via;
-use crate::presentation::windows::window_state::WindowState;
+use crate::presentation::windows::window_state::{OmnibarController, WindowState};
 use std::sync::Mutex;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -44,6 +44,15 @@ impl KeyHandler for AddressBarKeyHandler {
         message: &MSG,
         provider: &dyn KeyboardStateProvider,
     ) -> bool {
+        // ↑/↓（Ctrl なし）: サブフォルダー補完（#1377）の候補が開いている間は COMBOBOX へ
+        // 素通しして候補を選ばせる（選択変更は `CBN_SELCHANGE`。候補中は移動しない）。
+        if !ctrl_pressed
+            && (vkey == VK_UP.0 || vkey == VK_DOWN.0)
+            && OmnibarController::path_completion_open(state)
+        {
+            return false;
+        }
+
         // ↑/↓（Ctrl なし）: カスタムモードナビゲーション
         if !ctrl_pressed && (vkey == VK_UP.0 || vkey == VK_DOWN.0) {
             return self.handle_arrow_key(vkey, state);
@@ -500,6 +509,34 @@ mod tests {
         // リセット済みなら、次の ↓ は登録フォルダーモードへの遷移になる。
         f.press(VK_DOWN.0, false);
         assert_eq!(f.text(), "C:\\reg1");
+    }
+
+    /// サブフォルダー補完（#1377）の候補が**開いている**間の `↑` / `↓` は循環に入らず COMBOBOX へ
+    /// 素通しする（候補の選択）。候補が並んでいても閉じていれば従来どおり循環する。
+    #[test]
+    fn arrows_pick_completion_candidates_only_while_they_are_open() {
+        use crate::presentation::components::omnibar::OmnibarMode;
+        use crate::presentation::components::specs::AddressBarOperation;
+        use crate::presentation::windows::window_state::ui_components::{
+            PathCompletionState, PathListing,
+        };
+
+        let mut f = Fixture::new(&["C:\\newer"], &["C:\\reg1"], "C:\\W");
+        f.state.ui.ui_components.omnibar_mode = OmnibarMode::Edit;
+        f.state.ui.ui_components.path_completion = Some(PathCompletionState {
+            parent_text: "C:\\".into(),
+            listing: PathListing::Ready(vec!["Windows".into()]),
+            shown: vec!["Windows".into()],
+        });
+        f.address_bar.show_dropdown();
+
+        assert_eq!(f.press(VK_DOWN.0, false), Outcome::PassThrough);
+        assert_eq!(f.press(VK_UP.0, false), Outcome::PassThrough);
+        assert_eq!(f.text(), "C:\\W", "循環で書き換えない");
+
+        f.address_bar.close_dropdown();
+        assert_eq!(f.press(VK_DOWN.0, false), Outcome::Swallow);
+        assert_eq!(f.text(), "C:\\reg1", "閉じていれば従来の登録フォルダー循環");
     }
 
     /// `Ctrl+↑` / `Ctrl+↓` は循環に使わず COMBOBOX の既定へ素通しする。

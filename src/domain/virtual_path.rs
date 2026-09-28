@@ -9,7 +9,7 @@ mod search_query;
 mod url_normalizer;
 mod wsl;
 
-pub use display::VirtualPathDisplay;
+pub use display::{VirtualPathDisplay, encode_segment};
 pub use location_key::{location_match_key, same_location};
 pub use ops::VirtualPathOps;
 // `FileTypeGroup` の定義は domain 直下（#865 で描画側と共用するため引き上げた）。検索の

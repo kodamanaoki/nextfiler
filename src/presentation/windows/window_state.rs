@@ -34,6 +34,7 @@ pub mod mark_preset_menu;
 pub mod migemo_state;
 pub mod navigation_controller;
 pub mod omnibar_controller;
+mod omnibar_path_completion;
 pub mod op_label;
 pub mod open_with_menu;
 pub mod overlay_controller;

@@ -68,6 +68,11 @@ impl OmnibarController {
     /// COMBOBOX が隠れたまま（＝フォーカスも入力も届かない）といった不整合が起きるため、
     /// 全モード遷移はここを通す。
     fn set_mode(state: &mut WindowState, window: HWND, mode: OmnibarMode) {
+        // パス編集の補完（#1377）は `Edit` の間だけのもの。抜ける全経路（確定・Esc・フォーカス
+        // 喪失・他モードへの遷移）がここを通るので、ここで 1 度だけ畳む。
+        if mode != OmnibarMode::Edit {
+            Self::cancel_path_completion(state);
+        }
         state.ui.ui_components.omnibar_mode = mode;
         Self::apply_mode_visibility(state);
         // #833: モード変化に合わせて帯の実効 Mica を再適用する。編集系モードへ入れば帯を不透明化

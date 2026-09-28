@@ -1,0 +1,247 @@
+//! パス入力のサブフォルダー補完（#1377）の純粋な規則。
+//!
+//! 入力を「親」と「打ちかけの末尾セグメント」に分け、親の子フォルダー名を照合して候補を並べる。
+//! 子の列挙（I/O）と COMBOBOX への投入は呼び出し側（Omnibar の `Edit` モード）の責務で、ここは
+//! 文字列と [`VirtualPath`] だけを扱う。移動先ダイアログなど別の入力欄へ広げるときも、この規則を
+//! そのまま使う。
+//!
+//! 候補の文字列は**利用者が打った親の綴り＋フォルダー名**で作る。表示形（`address_bar_path`）へ
+//! 組み直さないのは、利用者の綴りを書き換えずに済むから。ただし URL 型の親（`sftp://` など）では
+//! 解析がセグメントをパーセントデコードするので、名前は表示形の書き出しと同じ
+//! [`encode_segment`] で符号化してから継ぐ（生で継ぐと `a%20b` という名前が `a b` を指す）。
+
+use crate::domain::virtual_path::{
+    VirtualPath, encode_segment, trim_url_body_trailing_slashes, url_scheme,
+};
+use std::path::{Component, Path, Prefix};
+
+/// 候補として並べる上限。
+///
+/// 照合語を打ち足せば絞れるので、超過分を示す行は置かない（COMBOBOX の行は選ぶとそのまま
+/// EDIT へ写るため、「他 N 件」の行は選べる偽の候補になる）。
+pub const CANDIDATE_LIMIT: usize = 500;
+
+/// 入力を `(親の綴り, 打ちかけの部分)` に分ける。
+///
+/// 親は最後の区切り（`\` / `/`）までを含む。スキーム付きの入力では `scheme://` の内側で
+/// 分けない（`sftp://ho` はホスト名を打っている途中で、親は無い）。区切りが無ければ `None`。
+pub fn split_input(text: &str) -> Option<(&str, &str)> {
+    let body_start = url_scheme(text).map_or(0, |scheme| scheme.len() + 3);
+    let sep = text[body_start..].rfind(['\\', '/'])? + body_start;
+    Some((&text[..=sep], &text[sep + 1..]))
+}
+
+/// 親の綴りを、子を列挙してよい場所へ解決する。補完しない親なら `None`。
+///
+/// 補完するのは**名前を継ぎ足せば辿れる場所**だけ——絶対の物理パス（ドライブか共有名つきの
+/// UNC）と、パス型の接続先（SFTP / FTP / WebDAV / S3）。ID ベースのクラウド
+/// （Google Drive / Box）や URL 型のクラウド・シェル・検索結果は、名前を継いでもどこも指さない
+/// ので対象外にする。
+///
+/// 書庫（`archive://`）も対象外。書庫の FS は**解決そのもの**が書庫を開く（入れ子なら内側を一時
+/// ファイルへ展開する）同期処理で、呼び出し側は UI スレッドで解決するため、区切りを打つたびに
+/// 画面が止まる。`\\server\` 止まり（共有の列挙）も外す。
+pub fn parent_location(parent_text: &str) -> Option<VirtualPath> {
+    let trimmed = parent_text.trim_start();
+    if let Some(scheme) = url_scheme(trimmed) {
+        let prefix_len = scheme.len() + 3;
+        let (prefix, body) = trimmed.split_at(prefix_len);
+        let location = VirtualPath::from_string(&format!(
+            "{prefix}{}",
+            trim_url_body_trailing_slashes(prefix, body)
+        ));
+        return match location {
+            VirtualPath::Sftp { ref host, .. }
+            | VirtualPath::Ftp { ref host, .. }
+            | VirtualPath::WebDav { ref host, .. }
+            | VirtualPath::S3 { ref host, .. }
+                if !host.is_empty() =>
+            {
+                Some(location)
+            }
+            _ => None,
+        };
+    }
+    is_absolute_local_parent(Path::new(trimmed)).then(|| VirtualPath::Physical(trimmed.into()))
+}
+
+/// ドライブのルート以下か、共有名まで揃った UNC か。
+fn is_absolute_local_parent(path: &Path) -> bool {
+    let mut components = path.components();
+    let Some(Component::Prefix(prefix)) = components.next() else {
+        return false;
+    };
+    let rooted = matches!(components.next(), Some(Component::RootDir));
+    match prefix.kind() {
+        Prefix::Disk(_) | Prefix::VerbatimDisk(_) => rooted,
+        Prefix::UNC(_, share) | Prefix::VerbatimUNC(_, share) => !share.is_empty(),
+        _ => false,
+    }
+}
+
+/// 子フォルダー名を照合して候補の順に並べる（大文字小文字は区別しない）。
+///
+/// - 打ちかけが空 … 全部。
+/// - 1 文字 … 前方一致だけ（1 文字の部分一致はほぼ全件に当たって絞れない）。
+/// - 2 文字以上 … 前方一致を先に、続けて部分一致。
+///
+/// 群の中は名前の大文字小文字を無視した順。`limit` 件で切る。
+pub fn rank(names: &[String], partial: &str, limit: usize) -> Vec<String> {
+    let needle = partial.to_lowercase();
+    let mut prefix = Vec::new();
+    let mut inner = Vec::new();
+    for name in names {
+        let key = name.to_lowercase();
+        if key.starts_with(&needle) {
+            prefix.push((key, name));
+        } else if needle.chars().nth(1).is_some() && key.contains(&needle) {
+            inner.push((key, name));
+        }
+    }
+    prefix.sort();
+    inner.sort();
+    prefix
+        .into_iter()
+        .chain(inner)
+        .take(limit)
+        .map(|(_, name)| name.clone())
+        .collect()
+}
+
+/// 候補の文字列（EDIT へ写る形）。親の綴りへ名前を継ぐ（URL 型の親なら名前を符号化して）。
+pub fn candidate_text(parent_text: &str, name: &str) -> String {
+    if url_scheme(parent_text.trim_start()).is_some() {
+        format!("{parent_text}{}", encode_segment(name))
+    } else {
+        format!("{parent_text}{name}")
+    }
+}
+
+/// 候補を確定した後の文字列。末尾へ親と同じ種類の区切りを足し、次の階層の補完へ続ける。
+pub fn accept_text(parent_text: &str, name: &str) -> String {
+    let sep = parent_text
+        .chars()
+        .rev()
+        .find(|c| matches!(c, '\\' | '/'))
+        .unwrap_or('\\');
+    format!("{}{sep}", candidate_text(parent_text, name))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn names(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn splits_at_the_last_separator() {
+        let cases: &[(&str, Option<(&str, &str)>)] = &[
+            (r"C:\Us", Some((r"C:\", "Us"))),
+            (r"C:\Users\", Some((r"C:\Users\", ""))),
+            ("C:/Users/ko", Some(("C:/Users/", "ko"))),
+            (r"\\nas\share\Doc", Some((r"\\nas\share\", "Doc"))),
+            ("sftp://h/a/b", Some(("sftp://h/a/", "b"))),
+            ("archive://C:/x.zip!/d", Some(("archive://C:/x.zip!/", "d"))),
+            // スキームの内側では分けない（ホスト名の入力途中）。
+            ("sftp://ho", None),
+            ("foo", None),
+            ("C:", None),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(split_input(input), *expected, "{input}");
+        }
+    }
+
+    #[test]
+    fn local_parents_must_be_absolute() {
+        for ok in [
+            r"C:\",
+            r"C:\Users\",
+            "C:/Users/",
+            r"\\nas\share\",
+            r"\\nas\share\a\",
+        ] {
+            assert!(
+                matches!(parent_location(ok), Some(VirtualPath::Physical(_))),
+                "{ok}"
+            );
+        }
+        for ng in [r"foo\", r"C:foo\", r"\\nas\", r"\Users\", r".\"] {
+            assert!(parent_location(ng).is_none(), "{ng}");
+        }
+    }
+
+    #[test]
+    fn path_shaped_connections_are_completable_but_archives_are_not() {
+        assert!(matches!(
+            parent_location("sftp://user@host/home/"),
+            Some(VirtualPath::Sftp { .. })
+        ));
+        // 書庫は解決が書庫を開く同期処理なので、打鍵を引き金にしない。
+        assert!(parent_location("archive://C:/x.zip!/dir/").is_none());
+        assert!(parent_location("archive://C:/").is_none());
+    }
+
+    /// URL 型の親へ継ぐ名前は、解析（パーセントデコード）を通って同じ名前へ戻る形で継ぐ。
+    #[test]
+    fn names_under_url_parents_round_trip_through_the_parser() {
+        for name in ["a%20b", "My Docs", "x!y", "100%"] {
+            let text = accept_text("sftp://user@host/home/", name);
+            let VirtualPath::Sftp { path, .. } =
+                VirtualPath::from_string(text.trim_end_matches('/'))
+            else {
+                panic!("{text}");
+            };
+            assert_eq!(path, format!("/home/{name}"), "{text}");
+        }
+        // 物理パスは生のまま継ぐ。
+        assert_eq!(candidate_text("C:\\", "a%20b"), "C:\\a%20b");
+    }
+
+    /// ID ベースのクラウドは名前を継いでもどこも指さない（#1366 と同じ理由）。
+    #[test]
+    fn id_based_cloud_parent_is_not_completable() {
+        assert!(parent_location("gdrive://root/").is_none());
+        assert!(parent_location("box://0/").is_none());
+        assert!(parent_location("search://x/").is_none());
+    }
+
+    #[test]
+    fn single_char_is_prefix_only() {
+        let got = rank(&names(&["Nodes", "Docs", "data"]), "d", 10);
+        assert_eq!(got, names(&["data", "Docs"]));
+    }
+
+    #[test]
+    fn two_or_more_chars_put_prefix_matches_first() {
+        let got = rank(
+            &names(&["MyDocs", "Documents", "old-docs", "Other"]),
+            "doc",
+            10,
+        );
+        assert_eq!(got, names(&["Documents", "MyDocs", "old-docs"]));
+    }
+
+    #[test]
+    fn matching_ignores_case() {
+        let got = rank(&names(&["WINDOWS", "windows.old"]), "Win", 10);
+        assert_eq!(got, names(&["WINDOWS", "windows.old"]));
+    }
+
+    #[test]
+    fn empty_partial_lists_everything_up_to_the_limit() {
+        let all = names(&["b", "A", "c"]);
+        assert_eq!(rank(&all, "", 10), names(&["A", "b", "c"]));
+        assert_eq!(rank(&all, "", 2), names(&["A", "b"]));
+    }
+
+    #[test]
+    fn candidate_and_accept_text_follow_the_typed_parent() {
+        assert_eq!(candidate_text(r"C:\", "Users"), r"C:\Users");
+        assert_eq!(accept_text(r"C:\", "Users"), r"C:\Users\");
+        assert_eq!(accept_text("C:/", "Users"), "C:/Users/");
+        assert_eq!(accept_text("sftp://h/a/", "b"), "sftp://h/a/b/");
+    }
+}
