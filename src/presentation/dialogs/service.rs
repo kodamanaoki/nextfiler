@@ -505,7 +505,8 @@ impl DialogService for WindowsDialogService {
             parent,
             history_manager,
             registered_folder_manager,
-        );
+        )
+        .with_path_completion(parent);
         dialog.show_extract(title, initial_value, initially_checked, history, h_font)
     }
 
@@ -529,7 +530,8 @@ impl DialogService for WindowsDialogService {
             parent,
             history_manager,
             registered_folder_manager,
-        );
+        )
+        .with_path_completion(parent);
         dialog.show_transfer_dest(
             title,
             initial_value,
@@ -558,7 +560,8 @@ impl DialogService for WindowsDialogService {
             parent,
             history_manager,
             registered_folder_manager,
-        );
+        )
+        .with_path_completion(parent);
         dialog.show_create_link(title, initial_value, initial_mode, history, h_font)
     }
 
