@@ -3,7 +3,7 @@
 //! [`folder_size::measure_tree`](super::folder_size::measure_tree) は配下を毎回列挙し直す。
 //! ネットワーク越しでは数十秒かかりうる計算を、起動のたびに・同じフォルダーを開き直すたびに
 //! 繰り返すのは無駄が大きい。ここでは計算結果を**プロセス内で全窓が共有する**メモリ表として
-//! 持ち、終了時に [`crate::infrastructure::folder_size_cache_repository`] 経由でディスクへ
+//! 持ち、終了時に `infrastructure::folder_size_cache_repository` 経由でディスクへ
 //! 書き出す（`tags.toml` / `tab_sets.toml` と同じく `config.toml` とは別ファイル）。
 //!
 //! # キー
