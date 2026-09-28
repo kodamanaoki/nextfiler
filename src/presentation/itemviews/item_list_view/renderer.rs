@@ -3809,25 +3809,133 @@ mod tests {
         }
     }
 
+    /// [`highlight_fill_lands_under_matched_chars`] で名前セルを 1 つ描いた結果。
+    struct NameCellShot {
+        /// 上から下へ並ぶ 32bpp DIB の画素（`COLORREF` と同じ 0x00BBGGRR へ並べ替え済み）。
+        pixels: Vec<COLORREF>,
+        /// 一致範囲の x 範囲（実描画と同じ幾何。ハイライトなしで描いたときは `None`）。
+        span_x: Option<(i32, i32)>,
+        /// 塗りの帯の縦範囲（`draw_name_text` と同じ式）。
+        band_y: (i32, i32),
+    }
+
+    impl NameCellShot {
+        const WIDTH: i32 = 400;
+        const HEIGHT: i32 = 40;
+
+        fn at(&self, x: i32, y: i32) -> COLORREF {
+            self.pixels[(y * Self::WIDTH + x) as usize]
+        }
+    }
+
+    /// 地色（描かれなかった所と区別するための番兵）。
+    const SHOT_GROUND: COLORREF = COLORREF(0x00FF_FFFF);
+    /// 名前の文字色。
+    const SHOT_TEXT: COLORREF = COLORREF(0x0000_0000);
+
+    /// `state` のフォント・パレット・照合器のまま `draw_name_text` で `name` を描き、画素を返す。
+    ///
+    /// 描き先は画面 DC に依存しないメモリ DC＋32bpp の DIB セクション（画面の色深度や
+    /// ロック・スリープに左右されない）。
+    unsafe fn shoot_name_cell(state: &super::ViewState, name: &str, rect: RECT) -> NameCellShot {
+        use windows::Win32::Graphics::Gdi::{
+            BACKGROUND_MODE, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateDIBSection,
+            CreateSolidBrush, DIB_RGB_COLORS, FillRect, GdiFlush, SetBkMode, SetTextColor,
+            TRANSPARENT,
+        };
+        unsafe {
+            let memdc = CreateCompatibleDC(None);
+            let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+            let info = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: NameCellShot::WIDTH,
+                    // 上から下へ並ぶ DIB（走査線の向きを気にせず添字で引けるようにする）。
+                    biHeight: -NameCellShot::HEIGHT,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let dib = CreateDIBSection(Some(memdc), &info, DIB_RGB_COLORS, &mut bits, None, 0)
+                .expect("DIB を作れない");
+            let old_bmp = SelectObject(memdc, dib.into());
+            let old_font = SelectObject(memdc, HGDIOBJ(state.font.0));
+            // 実描画（`paint`）と同じく透過背景で描く。既定の OPAQUE のままだと `DrawTextW` が
+            // 文字の行ボックスへ白の背景矩形を塗り、直前に敷いた一致範囲の塗りを消してしまう。
+            SetBkMode(memdc, BACKGROUND_MODE(TRANSPARENT.0));
+
+            let ground = CreateSolidBrush(SHOT_GROUND);
+            let full = RECT {
+                left: 0,
+                top: 0,
+                right: NameCellShot::WIDTH,
+                bottom: NameCellShot::HEIGHT,
+            };
+            let _ = FillRect(memdc, &full, ground);
+            let _ = DeleteObject(ground.into());
+
+            // 名前は幅に収まるので中間省略なし＝ `name` がそのまま描かれる文字列。
+            let span_x =
+                search_highlight_x_range(memdc, state, name, name, rect, TextAlign::Left, true);
+            SetTextColor(memdc, SHOT_TEXT);
+            draw_name_text(memdc, state, name, name, rect, false, SHOT_TEXT, true);
+
+            let h = crate::presentation::text_draw::line_height(memdc);
+            let cy = (rect.top + rect.bottom) / 2;
+            let y_top = (cy - h / 2).max(rect.top);
+            let band_y = (y_top, (y_top + h).min(rect.bottom));
+
+            let _ = GdiFlush();
+            let raw = std::slice::from_raw_parts(
+                bits as *const u32,
+                (NameCellShot::WIDTH * NameCellShot::HEIGHT) as usize,
+            );
+            // DIB は 0x00RRGGBB、COLORREF は 0x00BBGGRR。
+            let pixels = raw
+                .iter()
+                .map(|&p| COLORREF(((p & 0xFF) << 16) | (p & 0xFF00) | ((p >> 16) & 0xFF)))
+                .collect();
+
+            SelectObject(memdc, old_font);
+            SelectObject(memdc, old_bmp);
+            let _ = DeleteObject(dib.into());
+            let _ = DeleteDC(memdc);
+
+            NameCellShot {
+                pixels,
+                span_x,
+                band_y,
+            }
+        }
+    }
+
     /// **実際の描画経路**で、一致範囲の背面が `search_match_fill` 色、範囲外の余白が地色に
-    /// なること。純関数（[`highlight_fill_x_range`]）のテストだけでは
-    /// `draw_name_text` が実際にそれを呼んでいることまでは守れないため、ここは
-    /// `ItemListView::new` で作った実ビューの状態を使って `draw_name_text` を直接呼ぶ。
+    /// なること（ハイコントラストでは塗らずに文字色の下線）。純関数
+    /// （[`highlight_fill_x_range`]）のテストだけでは `draw_name_text` が実際にそれを呼んで
+    /// いることまでは守れないため、ここは `ItemListView::new` で作った実ビューの状態を使って
+    /// `draw_name_text` を直接呼ぶ。
+    ///
+    /// パレットは OS の設定から切り離して固定する。`Theme::new` は実機のハイコントラスト状態を
+    /// 読むため、OS でコントラストテーマを有効にしたまま走らせると下線の経路へ倒れ、塗りを
+    /// 期待する検証が帯の下端に引かれた文字色の下線を拾って落ちていた。
+    ///
+    /// 文字のインク（ClearType の縁を含む）は、同じセルを**ハイライトなしで描いた画素**が
+    /// 地色でない所として除外する。固定の 1 画素で見るとフォント・DPI 次第で字形に当たる。
     #[test]
     fn highlight_fill_lands_under_matched_chars() {
         use crate::application::incremental_matcher::{IncrementalMatchMode, IncrementalMatcher};
         use crate::presentation::itemviews::item_list_view::ItemListView;
         use crate::presentation::theme::Theme;
         use std::sync::Arc;
-        use windows::Win32::Graphics::Gdi::{
-            BACKGROUND_MODE, CreateCompatibleBitmap, CreateSolidBrush, DeleteObject, FillRect,
-            GetDC, GetPixel, HGDIOBJ, ReleaseDC, SelectObject, SetBkMode, SetTextColor,
-            TRANSPARENT,
-        };
         use windows::Win32::UI::WindowsAndMessaging::{
             CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_CLIPCHILDREN, WS_POPUP,
         };
         use windows::core::{PCWSTR, w};
+
+        const FILL: COLORREF = COLORREF(0x007A_E2FF);
 
         let host = unsafe {
             CreateWindowExW(
@@ -3869,90 +3977,101 @@ mod tests {
             bottom: 24,
         };
 
-        let (inside, outside, fill_color) = unsafe {
+        let (plain, filled, underlined) = unsafe {
             let state = state_mut(view.get_handle()).expect("生成直後は state がある");
+            state.palette.search_match_fill = FILL;
+
+            state.search_highlight = None;
+            state.palette.high_contrast = false;
+            let plain = shoot_name_cell(state, orig_name, rect);
+
             state.search_highlight = Some(matcher);
-            let fill_color = state.palette.search_match_fill;
+            let filled = shoot_name_cell(state, orig_name, rect);
 
-            let screen = GetDC(None);
-            let memdc = CreateCompatibleDC(Some(screen));
-            let bitmap = CreateCompatibleBitmap(screen, 600, 400);
-            let old_bmp = SelectObject(memdc, HGDIOBJ(bitmap.0));
-            let old_font = SelectObject(memdc, HGDIOBJ(state.font.0));
-            // 実描画（`paint`）と同じく透過背景で描く。既定の OPAQUE のままだと `DrawTextW` が
-            // 文字の行ボックスへ白の背景矩形を塗り、直前に敷いた一致範囲の塗りを消してしまう。
-            SetBkMode(memdc, BACKGROUND_MODE(TRANSPARENT.0));
+            state.palette.high_contrast = true;
+            let underlined = shoot_name_cell(state, orig_name, rect);
 
-            // 地色で塗り潰す（描かれなかった所と区別するための番兵）。
-            let ground = CreateSolidBrush(COLORREF(0x00FF_FFFF));
-            let full = RECT {
-                left: 0,
-                top: 0,
-                right: 600,
-                bottom: 400,
-            };
-            let _ = FillRect(memdc, &full, ground);
-            let _ = DeleteObject(ground.into());
-
-            // 実描画と同じ幾何で期待される x 範囲を求めておく（名前は幅に収まるので中間省略なし
-            // ＝ `orig_name` がそのまま描かれる文字列）。
-            let (x0, x1) = search_highlight_x_range(
-                memdc,
-                state,
-                orig_name,
-                orig_name,
-                rect,
-                TextAlign::Left,
-                true,
-            )
-            .expect("一致があるので範囲が出る");
-
-            SetTextColor(memdc, COLORREF(0x0000_0000));
-            draw_name_text(
-                memdc,
-                state,
-                orig_name,
-                orig_name,
-                rect,
-                false,
-                COLORREF(0x0000_0000),
-                true,
-            );
-
-            // 文字の描画（ClearType の縁）に画素が濁らない位置で見る。塗りの帯は行の高さぶん
-            // あるが、"kessan.txt" は降下部（descender）を持たないので、帯の下端寄りは
-            // ベースラインの下＝インクの無い純粋な塗りになる。
-            let h = crate::presentation::text_draw::line_height(memdc);
-            let cy = (rect.top + rect.bottom) / 2;
-            let y_bottom = ((cy - h / 2).max(rect.top) + h).min(rect.bottom);
-            let y = (y_bottom - 2).max(rect.top);
-            let inside = GetPixel(memdc, x0 + 1, y);
-            // 一致範囲の右、名前の後ろの余白（文字も塗りも無い所）。
-            let outside = GetPixel(memdc, x1 + 40, y);
-
-            SelectObject(memdc, old_font);
-            SelectObject(memdc, old_bmp);
-            let _ = DeleteObject(bitmap.into());
-            let _ = DeleteDC(memdc);
-            ReleaseDC(None, screen);
-
-            (inside, outside, fill_color)
+            (plain, filled, underlined)
         };
         drop(view);
         unsafe {
             let _ = DestroyWindow(host);
         }
 
+        assert_eq!(plain.span_x, None, "前提: ハイライトなしでは範囲が出ない");
+        let (x0, x1) = filled.span_x.expect("一致があるので範囲が出る");
         assert_eq!(
-            inside, fill_color,
-            "一致範囲の背面が search_match_fill 色でない"
+            underlined.span_x,
+            Some((x0, x1)),
+            "前提: 幾何は配色に依らない"
         );
-        assert_ne!(inside, outside, "一致範囲の内外で塗りが区別できていない");
-        assert_eq!(
-            outside,
-            COLORREF(0x00FF_FFFF),
-            "一致範囲の外（名前の後ろの余白）が地色でない"
+        let (y_top, y_bottom) = filled.band_y;
+        assert!(
+            x0 < x1 && y_top + 2 < y_bottom && x1 < rect.right,
+            "前提: 帯が潰れていない x0={x0} x1={x1} y={y_top}..{y_bottom}"
         );
+        // インクの無い（ハイライトなしで地色のまま残る）画素だけを見る。
+        let ink_free = |x: i32, y: i32| plain.at(x, y) == SHOT_GROUND;
+
+        // 塗り: 一致範囲の帯の中はインク以外すべて塗り色、範囲の右（名前の残りと後ろの余白）は
+        // インク以外すべて地色。
+        let mut inside = 0;
+        let mut outside = 0;
+        for y in y_top..y_bottom {
+            for x in x0..x1 {
+                if ink_free(x, y) {
+                    inside += 1;
+                    assert_eq!(
+                        filled.at(x, y),
+                        FILL,
+                        "一致範囲の背面が search_match_fill 色でない (x={x}, y={y})"
+                    );
+                }
+            }
+            for x in x1..rect.right {
+                if ink_free(x, y) {
+                    outside += 1;
+                    assert_eq!(
+                        filled.at(x, y),
+                        SHOT_GROUND,
+                        "一致範囲の外が地色でない (x={x}, y={y})"
+                    );
+                }
+            }
+        }
+        assert!(
+            inside > 0 && outside > 0,
+            "検証した画素が無い（inside={inside}, outside={outside}）"
+        );
+
+        // ハイコントラスト: 塗らず、帯の下端 2px に一致範囲の幅だけ文字色の下線を引く。
+        for y in y_top..y_bottom {
+            let on_underline = y >= y_bottom - 2;
+            for x in x0..x1 {
+                if on_underline {
+                    assert_eq!(
+                        underlined.at(x, y),
+                        SHOT_TEXT,
+                        "ハイコントラストの下線が一致範囲の下に無い (x={x}, y={y})"
+                    );
+                } else if ink_free(x, y) {
+                    assert_eq!(
+                        underlined.at(x, y),
+                        SHOT_GROUND,
+                        "ハイコントラストで一致範囲を塗っている (x={x}, y={y})"
+                    );
+                }
+            }
+            for x in x1..rect.right {
+                if ink_free(x, y) {
+                    assert_eq!(
+                        underlined.at(x, y),
+                        SHOT_GROUND,
+                        "ハイコントラストで一致範囲の外に描いている (x={x}, y={y})"
+                    );
+                }
+            }
+        }
     }
 
     /// マークサーチ中（#2293 M2、`search_highlight_marked_only`）は未チェック行の一致箇所を
