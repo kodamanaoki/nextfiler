@@ -62,6 +62,15 @@ impl FolderSizeCacheRepository {
             }
         };
         match toml::from_str::<FolderSizeCacheFile>(&content) {
+            // 版が違うファイルは読まない。v1 として解釈して保存すると、未知の版の内容を v1 で
+            // 上書きしてしまう（作り直せるキャッシュなので、空で始めて困ることはない）。
+            Ok(file) if file.version != CURRENT_FOLDER_SIZES_VERSION => {
+                log::warn!(
+                    "Unsupported folder size cache version {}, starting empty",
+                    file.version
+                );
+                Vec::new()
+            }
             Ok(file) => file
                 .entries
                 .into_iter()
@@ -219,6 +228,28 @@ mod tests {
             !dir.path().join("folder_sizes.toml.invalid").exists(),
             "作り直せるので退避しないはず"
         );
+    }
+
+    /// 版の違うファイルは読まない（v1 として読んで保存すると未知の版を上書きする）。
+    #[test]
+    fn a_different_version_starts_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("folder_sizes.toml");
+        fs::write(
+            &path,
+            "version = 2
+
+[[entries]]
+url = \"file:///C:/work\"
+bytes = 1
+files = 1
+dirs = 0
+measured_at = 1
+",
+        )
+        .unwrap();
+
+        assert!(FolderSizeCacheRepository::new(&path).load().is_empty());
     }
 
     /// ファイルが無いのはエラーではない（初回起動の正常系）。

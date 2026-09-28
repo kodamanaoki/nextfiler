@@ -3,8 +3,9 @@
 //! [`folder_size::measure_tree`](super::folder_size::measure_tree) は配下を毎回列挙し直す。
 //! ネットワーク越しでは数十秒かかりうる計算を、起動のたびに・同じフォルダーを開き直すたびに
 //! 繰り返すのは無駄が大きい。ここでは計算結果を**プロセス内で全窓が共有する**メモリ表として
-//! 持ち、終了時に `infrastructure::folder_size_cache_repository` 経由でディスクへ
-//! 書き出す（`tags.toml` / `tab_sets.toml` と同じく `config.toml` とは別ファイル）。
+//! 持ち、設定の保存（`save_config`。終了時のほか、設定を書き戻す操作の節目でも呼ばれる）の
+//! ついでに `infrastructure::folder_size_cache_repository` 経由で、変更があったときだけ
+//! ディスクへ書き出す（`tags.toml` / `tab_sets.toml` と同じく `config.toml` とは別ファイル）。
 //!
 //! # キー
 //!
@@ -109,7 +110,7 @@ impl FolderSizeCache {
             let key = location_match_key(&entry.url);
             map.insert(key, entry);
         }
-        evict_to_limit(&mut map);
+        evict_to(&mut map, MAX_ENTRIES);
         *self.lock() = map;
         self.dirty.store(false, Ordering::Relaxed);
     }
@@ -162,8 +163,11 @@ impl FolderSizeCache {
             modified: modified.map(to_unix_secs),
         };
         let mut map = self.lock();
+        // 間引いてから入れる。入れてから間引くと、同じ秒に記録したエントリどうし（1 回の計算で
+        // 測った複数の対象は同じ `now` を持つ）の中で、今入れたばかりのものが捨てられうる。
+        map.remove(&key);
+        evict_to(&mut map, MAX_ENTRIES - 1);
         map.insert(key, entry);
-        evict_to_limit(&mut map);
         drop(map);
         self.dirty.store(true, Ordering::Relaxed);
         true
@@ -218,7 +222,13 @@ impl FolderSizeCache {
     /// `C:/ab` まで配下扱いしてしまうため、`<key>/` で始まるものだけを配下とみなす。
     pub fn invalidate_subtree(&self, path: &VirtualPath) {
         let key = location_match_key(&path.to_canonical_url());
-        let prefix = format!("{key}/");
+        // ドライブのルートの正規 URL は `file:///C:/` と区切りで終わる。そこへもう 1 つ足すと
+        // `file:///c://` になり、配下が 1 件も前方一致しない。
+        let prefix = if key.ends_with('/') {
+            key.clone()
+        } else {
+            format!("{key}/")
+        };
         let mut removed_any = false;
         let mut map = self.lock();
         if map.remove(&key).is_some() {
@@ -236,9 +246,10 @@ impl FolderSizeCache {
     }
 }
 
-/// `measured_at` が最も新しい [`MAX_ENTRIES`] 件だけを残す。
-fn evict_to_limit(map: &mut HashMap<String, FolderSizeCacheEntry>) {
-    if map.len() <= MAX_ENTRIES {
+/// `measured_at` が最も新しい `limit` 件だけを残す。同じ時刻どうしはキーの順で決める
+/// （`HashMap` の反復順に任せると、どれが残るかが実行ごとに変わる）。
+fn evict_to(map: &mut HashMap<String, FolderSizeCacheEntry>, limit: usize) {
+    if map.len() <= limit {
         return;
     }
     let mut keys: Vec<(String, u64)> = map
@@ -246,8 +257,8 @@ fn evict_to_limit(map: &mut HashMap<String, FolderSizeCacheEntry>) {
         .map(|(k, v)| (k.clone(), v.measured_at))
         .collect();
     // 古い順（昇順）に並べ、超過分を先頭から削る。
-    keys.sort_by_key(|(_, measured_at)| *measured_at);
-    let excess = keys.len() - MAX_ENTRIES;
+    keys.sort_by(|(ka, a), (kb, b)| a.cmp(b).then_with(|| ka.cmp(kb)));
+    let excess = keys.len() - limit;
     for (key, _) in keys.into_iter().take(excess) {
         map.remove(&key);
     }
@@ -410,6 +421,55 @@ mod tests {
         assert!(
             cache.lookup(&newest_url, None).is_some(),
             "新しく足したエントリは残るはず"
+        );
+    }
+
+    /// 全件が同じ時刻でも、今記録したエントリは捨てられない（1 回の計算で測った複数の対象は
+    /// 同じ `now` を持つ）。入れてから間引くと、同時刻の中で `HashMap` の順に 1 件が落ち、
+    /// それが今入れたものになりうる。
+    #[test]
+    fn a_just_recorded_entry_survives_eviction_among_equal_times() {
+        let cache = FolderSizeCache::new();
+        for i in 0..MAX_ENTRIES {
+            let url = vpath(&format!(r"C:\dir{i}")).to_canonical_url();
+            cache.record(&url, totals(1), None, secs(1000));
+        }
+        // 同時刻どうしはキー順の先頭から捨てるので、先頭に来る名前にする（入れてから間引くと
+        // これが真っ先に落ちる）。
+        let url = vpath(r"C:aa").to_canonical_url();
+        cache.record(&url, totals(1), None, secs(1000));
+
+        assert_eq!(cache.snapshot().len(), MAX_ENTRIES);
+        assert!(
+            cache.lookup(&url, None).is_some(),
+            "今記録したエントリが捨てられている"
+        );
+    }
+
+    /// ドライブのルートの配下も無効化できる。ルートの正規 URL は区切りで終わるので、素朴に
+    /// `/` を足すと前方一致が 1 件も当たらない。
+    #[test]
+    fn invalidate_subtree_of_a_drive_root_removes_its_descendants() {
+        let cache = FolderSizeCache::new();
+        let root = vpath(r"C:\");
+        let child = vpath(r"C:\sub");
+        let other_drive = vpath(r"D:\sub");
+        for p in [&root, &child, &other_drive] {
+            cache.record(&p.to_canonical_url(), totals(1), None, secs(1000));
+        }
+
+        cache.invalidate_subtree(&root);
+
+        assert!(cache.lookup(&root.to_canonical_url(), None).is_none());
+        assert!(
+            cache.lookup(&child.to_canonical_url(), None).is_none(),
+            "ルートの配下が残っている"
+        );
+        assert!(
+            cache
+                .lookup(&other_drive.to_canonical_url(), None)
+                .is_some(),
+            "別ドライブまで消してはならない"
         );
     }
 

@@ -341,6 +341,9 @@ impl FolderSizeController {
         if cache.is_empty() {
             return false;
         }
+        // 走査中はビューへ書かない（`for_each_item` はビューの状態を借りたままコールバックを
+        // 回すので、中で書くと状態への可変参照が 2 本生きる）。集めてから書く
+        // （`apply_to_size_column` と同じ形）。
         let mut updates: Vec<(usize, u64)> = Vec::new();
         lv.for_each_item(&mut |_index, stable_id, item| {
             if item.file_type == FileType::ParentDir || !item.file_type.is_dir() {
@@ -351,18 +354,19 @@ impl FolderSizeController {
             else {
                 return;
             };
-            let Some(hit) = cache.lookup(&url, item.last_modified) else {
-                return;
-            };
-            lv.apply_cached_cell_text(
-                stable_id,
-                columns::SIZE,
-                format!("≈{}", format_with_commas(hit.bytes)),
-            );
-            updates.push((stable_id, hit.bytes));
+            if let Some(hit) = cache.lookup(&url, item.last_modified) {
+                updates.push((stable_id, hit.bytes));
+            }
         });
         if updates.is_empty() {
             return false;
+        }
+        for &(stable_id, bytes) in &updates {
+            lv.apply_cached_cell_text(
+                stable_id,
+                columns::SIZE,
+                format!("≈{}", format_with_commas(bytes)),
+            );
         }
         lv.apply_measured_sizes(&updates)
     }

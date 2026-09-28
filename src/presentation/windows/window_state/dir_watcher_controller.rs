@@ -940,6 +940,17 @@ impl DirWatcherController {
             .map(|w| w.path.clone());
         let overflow = events.iter().any(|e| matches!(e, FsEvent::Overflow));
 
+        // #1415: フォルダーサイズの永続キャッシュを、このバッチの対象へ無効化する。イベントの
+        // 名前は**監視先**からの相対なので、基点は表示中のフォルダーでなく `watch_path`。
+        // 下の「表示中と監視先の食い違い」でフル再列挙へ倒す経路でも、変わった場所自体は
+        // 分かっているので先に済ませる（ここを飛ばすと、移動前のフォルダーの祖先に古い値が残る）。
+        if let (Some(cache), Some(watch_path)) = (
+            state.services.folder_size_cache.as_ref(),
+            watch_path.as_ref(),
+        ) {
+            invalidate_folder_size_cache_for_events(cache, watch_path, &events, overflow);
+        }
+
         // 非ローカル / 監視先不一致は「イベントの監視元」と「現在表示中ディレクトリ」が異なる
         // 防御経路。別ディレクトリに溜まった rename target を現在側へ適用すると誤選択になるため、
         // ここではリネーム追従名を使わず None でフル再列挙する。
@@ -952,14 +963,7 @@ impl DirWatcherController {
             return;
         }
 
-        // ここから先は dir == watch_path 確定。#1415: フォルダーサイズの永続キャッシュを、この
-        // バッチの対象へ無効化する（非ローカル・不一致の早期 return は対象外——「監視元」と
-        // 「表示中ディレクトリ」が食い違う防御経路であり、どこが変わったか特定できないため）。
-        if let Some(cache) = state.services.folder_size_cache.as_ref() {
-            invalidate_folder_size_cache_for_events(cache, &dir, &events, overflow);
-        }
-
-        // overflow / stat 失敗でフル再列挙へフォールバック
+        // ここから先は dir == watch_path 確定。overflow / stat 失敗でフル再列挙へフォールバック
         // する際の選択追従名 (#546)。フル再列挙は既定で選択を index 復元するため、リネームで
         // 名前が動くと同じ index が別ファイルを指してしまう。フォーカス中アイテムがこのバッチで
         // リネームされていれば、その新名を載せて追従する（非リネーム時は None で従来動作を温存）。
@@ -2893,6 +2897,75 @@ mod tests {
             cache.lookup(&cache_url(&sibling), None).is_some(),
             "兄弟フォルダーは残るはず"
         );
+    }
+
+    /// `apply_fs_events` が無効化へ**配線されている**こと（上の 2 本は補助関数を直接呼ぶので、
+    /// 呼び出しを消しても緑のまま）。削除だけのバッチはその場で適用される経路を通る。
+    #[test]
+    fn apply_fs_events_invalidates_the_folder_size_cache() {
+        let fs =
+            std::sync::Arc::new(crate::tests::mocks::MockFileSystem::new(vec!["C:\\"]).watchable());
+        let mut state =
+            crate::presentation::windows::window_state::pane_test_support::create_test_state_with_fs(
+                fs,
+            );
+        let cache =
+            std::sync::Arc::new(crate::application::folder_size_cache::FolderSizeCache::new());
+        let watched = PathBuf::from(r"C:\");
+        let removed = watched.join("sub");
+        let untouched = watched.join("other");
+        for p in [&watched, &removed, &untouched] {
+            seed_cache_entry(&cache, p);
+        }
+        state.services.folder_size_cache = Some(cache.clone());
+        attach_watcher(&mut state, vec![FsEvent::Removed("sub".into())]);
+
+        DirWatcherController::apply_fs_events(&mut state, HWND(std::ptr::null_mut()), 0);
+
+        assert!(
+            cache.lookup(&cache_url(&watched), None).is_none(),
+            "監視先の値が残っている"
+        );
+        assert!(
+            cache.lookup(&cache_url(&removed), None).is_none(),
+            "消えた子の値が残っている"
+        );
+        assert!(
+            cache.lookup(&cache_url(&untouched), None).is_some(),
+            "イベントに無い子まで消してはならない"
+        );
+    }
+
+    /// 表示中と監視先が食い違ってフル再列挙へ倒す経路でも、**監視先**を基点に無効化する
+    /// （イベントの名前は監視先からの相対）。
+    #[test]
+    fn a_watch_path_mismatch_still_invalidates_around_the_watched_folder() {
+        let fs =
+            std::sync::Arc::new(crate::tests::mocks::MockFileSystem::new(vec!["C:\\"]).watchable());
+        let mut state =
+            crate::presentation::windows::window_state::pane_test_support::create_test_state_with_fs(
+                fs,
+            );
+        let cache =
+            std::sync::Arc::new(crate::application::folder_size_cache::FolderSizeCache::new());
+        let watched = PathBuf::from(r"C:\elsewhere");
+        let child = watched.join("sub");
+        let sibling = PathBuf::from(r"C:\other");
+        for p in [&watched, &child, &sibling] {
+            seed_cache_entry(&cache, p);
+        }
+        state.services.folder_size_cache = Some(cache.clone());
+        attach_watcher(&mut state, vec![FsEvent::Modified("sub".into())]);
+        state.ui.dir_watchers[0].as_mut().unwrap().path = watched.clone();
+
+        DirWatcherController::apply_fs_events(&mut state, HWND(std::ptr::null_mut()), 0);
+
+        assert!(cache.lookup(&cache_url(&watched), None).is_none());
+        assert!(
+            cache.lookup(&cache_url(&child), None).is_none(),
+            "イベントの子は監視先からの相対で解決するはず"
+        );
+        assert!(cache.lookup(&cache_url(&sibling), None).is_some());
     }
 
     #[test]
