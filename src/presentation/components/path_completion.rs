@@ -6,9 +6,13 @@
 //! そのまま使う。
 //!
 //! 候補の文字列は**利用者が打った親の綴り＋フォルダー名**で作る。表示形（`address_bar_path`）へ
-//! 組み直さないのは、打った綴りのまま `Enter` で解決できることが保証されている唯一の形だから。
+//! 組み直さないのは、利用者の綴りを書き換えずに済むから。ただし URL 型の親（`sftp://` など）では
+//! 解析がセグメントをパーセントデコードするので、名前は表示形の書き出しと同じ
+//! [`encode_segment`] で符号化してから継ぐ（生で継ぐと `a%20b` という名前が `a b` を指す）。
 
-use crate::domain::virtual_path::{VirtualPath, trim_url_body_trailing_slashes, url_scheme};
+use crate::domain::virtual_path::{
+    VirtualPath, encode_segment, trim_url_body_trailing_slashes, url_scheme,
+};
 use std::path::{Component, Path, Prefix};
 
 /// 候補として並べる上限。
@@ -30,18 +34,18 @@ pub fn split_input(text: &str) -> Option<(&str, &str)> {
 /// 親の綴りを、子を列挙してよい場所へ解決する。補完しない親なら `None`。
 ///
 /// 補完するのは**名前を継ぎ足せば辿れる場所**だけ——絶対の物理パス（ドライブか共有名つきの
-/// UNC）と、パス型の接続先（SFTP / FTP / WebDAV / S3）、書庫の内部。ID ベースのクラウド
+/// UNC）と、パス型の接続先（SFTP / FTP / WebDAV / S3）。ID ベースのクラウド
 /// （Google Drive / Box）や URL 型のクラウド・シェル・検索結果は、名前を継いでもどこも指さない
-/// ので対象外にする。`\\server\` 止まり（共有の列挙）も外す。
+/// ので対象外にする。
+///
+/// 書庫（`archive://`）も対象外。書庫の FS は**解決そのもの**が書庫を開く（入れ子なら内側を一時
+/// ファイルへ展開する）同期処理で、呼び出し側は UI スレッドで解決するため、区切りを打つたびに
+/// 画面が止まる。`\\server\` 止まり（共有の列挙）も外す。
 pub fn parent_location(parent_text: &str) -> Option<VirtualPath> {
     let trimmed = parent_text.trim_start();
     if let Some(scheme) = url_scheme(trimmed) {
         let prefix_len = scheme.len() + 3;
         let (prefix, body) = trimmed.split_at(prefix_len);
-        // 書庫はアーカイブ本体と内部の境界 `!/` を越えてからでないと内部を指さない。
-        if scheme == "archive" && !body.contains("!/") {
-            return None;
-        }
         let location = VirtualPath::from_string(&format!(
             "{prefix}{}",
             trim_url_body_trailing_slashes(prefix, body)
@@ -55,7 +59,6 @@ pub fn parent_location(parent_text: &str) -> Option<VirtualPath> {
             {
                 Some(location)
             }
-            VirtualPath::Archive { .. } => Some(location),
             _ => None,
         };
     }
@@ -105,9 +108,13 @@ pub fn rank(names: &[String], partial: &str, limit: usize) -> Vec<String> {
         .collect()
 }
 
-/// 候補の文字列（EDIT へ写る形）。親の綴りへ名前を継ぐだけ。
+/// 候補の文字列（EDIT へ写る形）。親の綴りへ名前を継ぐ（URL 型の親なら名前を符号化して）。
 pub fn candidate_text(parent_text: &str, name: &str) -> String {
-    format!("{parent_text}{name}")
+    if url_scheme(parent_text.trim_start()).is_some() {
+        format!("{parent_text}{}", encode_segment(name))
+    } else {
+        format!("{parent_text}{name}")
+    }
 }
 
 /// 候補を確定した後の文字列。末尾へ親と同じ種類の区切りを足し、次の階層の補完へ続ける。
@@ -117,7 +124,7 @@ pub fn accept_text(parent_text: &str, name: &str) -> String {
         .rev()
         .find(|c| matches!(c, '\\' | '/'))
         .unwrap_or('\\');
-    format!("{parent_text}{name}{sep}")
+    format!("{}{sep}", candidate_text(parent_text, name))
 }
 
 #[cfg(test)]
@@ -167,17 +174,30 @@ mod tests {
     }
 
     #[test]
-    fn path_shaped_connections_and_archive_interiors_are_completable() {
+    fn path_shaped_connections_are_completable_but_archives_are_not() {
         assert!(matches!(
             parent_location("sftp://user@host/home/"),
             Some(VirtualPath::Sftp { .. })
         ));
-        assert!(matches!(
-            parent_location("archive://C:/x.zip!/dir/"),
-            Some(VirtualPath::Archive { .. })
-        ));
-        // 書庫の境界より手前はまだ書庫の中ではない。
+        // 書庫は解決が書庫を開く同期処理なので、打鍵を引き金にしない。
+        assert!(parent_location("archive://C:/x.zip!/dir/").is_none());
         assert!(parent_location("archive://C:/").is_none());
+    }
+
+    /// URL 型の親へ継ぐ名前は、解析（パーセントデコード）を通って同じ名前へ戻る形で継ぐ。
+    #[test]
+    fn names_under_url_parents_round_trip_through_the_parser() {
+        for name in ["a%20b", "My Docs", "x!y", "100%"] {
+            let text = accept_text("sftp://user@host/home/", name);
+            let VirtualPath::Sftp { path, .. } =
+                VirtualPath::from_string(text.trim_end_matches('/'))
+            else {
+                panic!("{text}");
+            };
+            assert_eq!(path, format!("/home/{name}"), "{text}");
+        }
+        // 物理パスは生のまま継ぐ。
+        assert_eq!(candidate_text("C:\\", "a%20b"), "C:\\a%20b");
     }
 
     /// ID ベースのクラウドは名前を継いでもどこも指さない（#1366 と同じ理由）。

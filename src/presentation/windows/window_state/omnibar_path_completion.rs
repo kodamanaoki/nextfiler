@@ -458,4 +458,102 @@ mod tests {
             assert!(state.ui.ui_components.path_completion.is_none(), "{text}");
         }
     }
+
+    /// 確定（`set_path`）の後、打鍵で**確定直後と同じ文字列へ戻った**ときも打鍵として追従する。
+    /// 控えを残し続ける照合だと、`C:\ProgramData\` → `zz`（一致なしで候補が閉じる）→ Backspace
+    /// の戻りを書き換えと誤認して、候補が閉じたまま戻らない。
+    #[test]
+    fn typing_back_to_the_accepted_text_is_still_a_user_edit() {
+        let (mut state, ab) = edit_state();
+        type_text(&mut state, &ab, r"C:\Pro");
+        complete(&mut state, &["ProgramData"]);
+        assert!(OmnibarController::accept_path_completion(&mut state));
+        complete(&mut state, &["Microsoft", "Package Cache"]);
+        assert_eq!(ab.items().len(), 2);
+
+        // 一致なしで候補が閉じる（開き直さないので、確定時の控えが上書きされずに残る経路）。
+        type_text(&mut state, &ab, r"C:\ProgramData\zz");
+        assert!(!ab.dropdown_open());
+        type_text(&mut state, &ab, r"C:\ProgramData\");
+        assert_eq!(ab.items().len(), 2, "Backspace で戻れば全件に戻る");
+    }
+
+    /// 候補が開いている間の `Esc` は、モードを畳む（`fold_current_mode`）より**先に**候補だけを
+    /// 閉じる。順序が逆だと 1 回目の `Esc` でパス編集ごと終わる。
+    #[test]
+    fn esc_is_routed_to_the_candidates_before_the_mode() {
+        use crate::presentation::keyboard::KeyboardHandler;
+        use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
+
+        let (mut state, ab) = edit_state();
+        type_text(&mut state, &ab, r"C:\W");
+        complete(&mut state, &["Windows"]);
+
+        KeyboardHandler::handle_navigation(&mut state, HWND::default(), VK_ESCAPE.0, false);
+        assert_eq!(state.ui.ui_components.omnibar_mode, OmnibarMode::Edit);
+        assert!(!ab.dropdown_open());
+
+        // 対照: 候補が閉じていれば同じ `Esc` でパンくずへ戻る。
+        KeyboardHandler::handle_navigation(&mut state, HWND::default(), VK_ESCAPE.0, false);
+        assert_eq!(state.ui.ui_components.omnibar_mode, OmnibarMode::Breadcrumb);
+    }
+
+    /// 候補が開いている間の `Tab` は確定、`Shift+Tab` は確定しない（従来の逆回り巡回）。
+    #[test]
+    fn tab_accepts_but_shift_tab_does_not() {
+        use crate::presentation::keyboard::KeyboardHandler;
+        use windows::Win32::UI::Input::KeyboardAndMouse::VK_TAB;
+
+        let (mut state, ab) = edit_state();
+        type_text(&mut state, &ab, r"C:\W");
+        complete(&mut state, &["Windows"]);
+
+        KeyboardHandler::handle_navigation(&mut state, HWND::default(), VK_TAB.0, true);
+        assert_eq!(ab.path(), r"C:\W", "Shift+Tab は候補を確定しない");
+
+        type_text(&mut state, &ab, r"C:\Wi");
+        KeyboardHandler::handle_navigation(&mut state, HWND::default(), VK_TAB.0, false);
+        assert_eq!(ab.path(), r"C:\Windows\");
+    }
+
+    /// 候補を並べている間のリスト選択（`CBN_SELCHANGE`）は候補を選んだだけで、履歴の移動へ
+    /// 落とさない。
+    #[test]
+    fn selecting_a_candidate_does_not_navigate() {
+        use crate::presentation::command_handler::control::ControlEventHandler;
+        use windows::Win32::UI::WindowsAndMessaging::CBN_SELCHANGE;
+
+        let (mut state, ab) = edit_state();
+        // 抑止が外れたときに実際に動く先を用意する（無いと「移動しない」を測れない）。
+        ab.select_history(r"C:\other_dir");
+        type_text(&mut state, &ab, r"C:\W");
+        complete(&mut state, &["Windows"]);
+
+        let selchange = |state: &mut WindowState| {
+            ControlEventHandler::handle(
+                HWND::default(),
+                state,
+                crate::presentation::constants::id::ADDRESS_BAR as u32,
+                CBN_SELCHANGE,
+            );
+        };
+        selchange(&mut state);
+        assert!(
+            state.ui.pane_manager.panes[0]
+                .active_tab()
+                .in_flight_listing
+                .is_none(),
+            "候補の選択で移動してはいけない"
+        );
+
+        // 対照: 候補を閉じれば同じ通知で履歴へ移動する（上の assert が空振りしていない）。
+        OmnibarController::dismiss_path_completion_popup(&mut state);
+        selchange(&mut state);
+        assert!(
+            state.ui.pane_manager.panes[0]
+                .active_tab()
+                .in_flight_listing
+                .is_some()
+        );
+    }
 }

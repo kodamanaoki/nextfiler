@@ -32,6 +32,7 @@
 pub struct AddressBar {
     handle: HWND,
     theme: *mut ComboTheme, // ダーク配色データ（サブクラスへ dwRefData で渡す。#833）
+    pending_set_text: RefCell<Option<String>>, // set_path の未照合の控え（#1377）
 }
 ```
 
@@ -39,6 +40,7 @@ pub struct AddressBar {
 | --- | --- | --- |
 | `handle` | `HWND` | `CBS_DROPDOWN` スタイルの `COMBOBOX` ハンドル |
 | `theme` | `*mut ComboTheme` | ダーク時の背景ブラシ・文字/背景色（#833）。COMBOBOX サブクラスへ `dwRefData` として渡すため生存が安定な生ポインタで保持する。アプリ生存＝コントロール生存のため明示解放せず OS へ委ねる |
+| `pending_set_text` | `RefCell<Option<String>>` | `set_path()` で書き込んだが、まだ `edit_changed_by_user()` に照合されていない文字列（§11.5）。照合 1 回で使い切る |
 
 ---
 
@@ -46,7 +48,7 @@ pub struct AddressBar {
 
 いずれも `AddressBarOperation`（`components/specs.rs`）のメソッドです。`UIComponents` は本トレイトの trait object として保持するため、UI 層からの呼び出しはすべてここを通ります。
 
-Omnibar 化で後から追加されたメソッドには**トレイト側に既定実装**があります（多くは no-op、`get_cur_sel` は `None` を返し、`add_history_display` は `add_history` へ委譲）。テスト用の `MockAddressBar` は既定実装のままで足りるため、モックを増改築せずにモードを追加できます。
+Omnibar 化で後から追加されたメソッドには**トレイト側に既定実装**があります（多くは no-op、`get_cur_sel` は `None` を返し、`add_history_display` は `add_history` へ委譲）。多くのモードではテスト用の `MockAddressBar` が既定実装のままで足り、モックを増改築せずにモードを追加できます。例外はパス補完（§11）で、モックは `get_cur_sel` / `show_dropdown_keeping_text` / `is_dropdown_open` / `edit_changed_by_user` を本物と同じ控えの扱いで上書きしています（揃えないと控えの照合の退行をテストが見逃すため）。
 
 ### 3.1 パス表示・入力
 
@@ -72,9 +74,9 @@ Omnibar 化で後から追加されたメソッドには**トレイト側に既�
 | `get_cur_sel()` | 現在の選択インデックス（未選択は `None`）。`Command` モードで実行するコマンドの決定に使う |
 | `show_dropdown()` | ドロップダウンを開く（#42 コマンド候補の表示） |
 | `close_dropdown()` | ドロップダウンを閉じる。`Filter` / `Search` / `Mark` 中は履歴表示が照合語入力と意味衝突するため抑止する |
-| `show_dropdown_keeping_text()` | ドロップダウンを開いたまま EDIT の文字列を保つ（サブフォルダー補完、§11 / #1377）。`CB_SHOWDROPDOWN` は開く拍子に EDIT の文字列で前方一致する行を選び、その行の文字列で EDIT を上書きするため、開く前の文字列と `EM_GETSEL` で控えた選択を戻す。既定実装は `show_dropdown()` そのもの |
+| `show_dropdown_keeping_text()` | ドロップダウンを開いたまま EDIT の文字列を保つ（サブフォルダー補完、§11 / #1377）。`CB_SHOWDROPDOWN` は開く拍子に EDIT の文字列で前方一致する行を選び、その行の文字列で EDIT を上書きするため、`CB_SETCURSEL(-1)` で自動選択を外してから、開く前の文字列と `EM_GETSEL` で控えた選択を戻す。既定実装は `show_dropdown()` そのもの |
 | `is_dropdown_open()` | ドロップダウンが開いているか（`CB_GETDROPPEDSTATE`）。既定 `false` |
-| `edit_changed_by_user()` | 直前の `CBN_EDITCHANGE` が利用者の打鍵によるものか（`true`）、プログラムの書き換え（履歴・登録フォルダーの循環、`Esc` の復元）によるものか（`false`）。`set_path()` が最後に書いた文字列 `last_set_text` と今の文字列を比べる（通知の有無ではなく文字列で比べるため `SetWindowTextW` が通知を出すかどうかに依らない）。既定 `true` |
+| `edit_changed_by_user()` | 直前の `CBN_EDITCHANGE` が利用者の打鍵によるものか（`true`）、プログラムの書き換え（履歴・登録フォルダーの循環、`Esc` の復元）によるものか（`false`）。`set_path()` が書いた未照合の控え `pending_set_text` と今の文字列を比べ、控えは照合 1 回で使い切る（通知の有無ではなく文字列で比べるため `SetWindowTextW` が通知を出すかどうかに依らない。使い切らないと、利用者が打鍵でたまたま同じ文字列へ戻ったときまで書き換えと誤認する）。既定 `true` |
 
 ### 3.3 モード表示・外観・レイアウト
 
@@ -129,6 +131,8 @@ Windows の EDIT 既定は Ctrl+Backspace を単語削除にしないため、`d
 | `CB_GETCOUNT` | 項目数の取得（重複排除・全消去の走査） |
 | `CB_DELETESTRING` | 項目の削除（重複排除・`clear_items`） |
 | `CB_GETCURSEL` | ドロップダウン選択インデックス取得 |
+| `CB_SETCURSEL` | 補完候補を開いた拍子の自動選択を外す（`-1`。EDIT も空にするので直後に文字列を戻す。§11.5） |
+| `WM_COMMAND`（`CBN_EDITCHANGE` の投函） | 単語削除の後に補完へ入力の変化を知らせる（`PostMessageW` で親へ。§11.5） |
 | `CB_GETLBTEXTLEN` / `CB_GETLBTEXT` | 項目テキスト取得（itemdata が無いときのフォールバック） |
 | `CB_SETITEMHEIGHT` | アイテム高さ設定 |
 | `CB_SHOWDROPDOWN` | ドロップダウンの開閉（`show_dropdown` / `close_dropdown` / `show_dropdown_keeping_text`） |
@@ -368,8 +372,10 @@ Files v4.1.5 のパンくず右クリックに倣ったもので、現在地へ�
 | --- | --- |
 | 絶対の物理パス | ドライブのルート以下（`C:\`）、または共有名まで揃った UNC（`\\nas\share\`）。相対パスと `\\server\` 止まり（共有の列挙）は対象外 |
 | SFTP / FTP / WebDAV / S3 | ホストが埋まっていること（`sftp://host/`）。ホストの入力途中は対象外 |
-| 書庫の内部 | `archive://…!/` の境界を越えたところから。境界の手前（アーカイブ本体そのもの）は対象外 |
-| 対象外 | ID ベースのクラウド（Google Drive / Box。名前を継いでもどこも指さない、#1366 と同じ理由）、URL 型クラウド、シェル、検索結果 |
+| 対象外 | ID ベースのクラウド（Google Drive / Box。名前を継いでもどこも指さない、#1366 と同じ理由）、URL 型クラウド、シェル、検索結果、書庫（`archive://`） |
+
+書庫を外すのは、書庫の FS は**解決そのもの**が書庫を開く（入れ子なら内側を一時ファイルへ展開する）
+同期処理だからです。解決は UI スレッドで行うので、区切りを打つたびに画面が止まります。
 
 ### 11.2 候補の並び
 
@@ -385,8 +391,10 @@ Files v4.1.5 のパンくず右クリックに倣ったもので、現在地へ�
 まま出すだけで十分です。
 
 候補の文字列は**利用者が打った親の綴り＋フォルダー名**で作ります（`candidate_text`）。
-表示形（`address_bar_path` が組む見た目）へ組み直さないのは、打った綴りのままなら `Enter` で
-解決できることが保証されている唯一の形だからです。
+表示形（`address_bar_path` が組む見た目）へ組み直さないのは、利用者の綴りを書き換えずに済むから
+です。ただし URL 型の親（`sftp://` など）では解析がセグメントをパーセントデコードするため、名前を
+表示形の書き出しと同じ `encode_segment` で符号化してから継ぎます。生で継ぐと、`a%20b` という名前の
+フォルダーが `a b` を指してしまいます。物理パスは生のまま継ぎます。
 
 ### 11.3 非同期の列挙と照合
 
@@ -426,9 +434,18 @@ EDIT の文字列で前方一致する行を自動選択するため、選択行
 ### 11.5 プログラムの書き換えとの区別
 
 `set_path()` による書き換え（履歴・登録フォルダーの循環、`Esc` の復元）は補完を起動しません。
-`edit_changed_by_user()` が `set_path()` の最後に書いた文字列と今の文字列を比べて判定します
+`edit_changed_by_user()` が `set_path()` の書いた未照合の控えと今の文字列を比べて判定します
 （通知の有無ではなく文字列で比べるため、`SetWindowTextW` が `CBN_EDITCHANGE` を出すかどうかに
-依りません）。
+依りません）。控えは**照合 1 回で使い切ります**。残し続けると、`Tab` で確定した直後の文字列へ
+打鍵で戻ったとき（`zz` と打って一致なしで候補が閉じ、Backspace で戻す）まで書き換えと誤認します。
+
+単語削除（`Ctrl+Backspace`、§4）は `set_path()` を通らない利用者の編集なので、削除の後に
+`CBN_EDITCHANGE` を自分で親へ**投函**します。`SetWindowTextW` が通知を出すかどうかに依らず補完が
+追従し、本物の通知も来た場合は同じ入力を 2 度絞り直すだけで害はありません（送ると、キー処理が
+`&WindowState` を握ったまま親の `wnd_proc` へ入るため投函にしています）。
+
+候補を開くとき（`show_dropdown_keeping_text`）は、開いた拍子の自動選択を `CB_SETCURSEL(-1)` で
+外してから文字列と選択を戻します。選択が残ると、最初の `↓` が 2 行目へ進んで先頭候補を飛ばします。
 
 `Edit` モードを抜ける全経路（確定・`Esc`・フォーカス喪失・他モードへの遷移）は
 `OmnibarController::set_mode` の 1 箇所を通るため、ここで `cancel_path_completion`

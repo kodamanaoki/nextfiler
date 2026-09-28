@@ -342,8 +342,6 @@ pub unsafe fn handle(
                                 completion.result,
                             );
                         },
-                        // プレビューの送りが端に達して読んだ「親の一覧」（#1408）。ペインへは
-                        // 描かず、隣のフォルダーを 1 つ選んでそこへ移るためだけに使う。
                         // パス編集中のサブフォルダー補完（#1377）。候補はドロップダウンへ流す
                         // だけでモーダルを回さないので、`&mut WindowState` をそのまま渡せる。
                         ExpansionTarget::PathCompletion => {
@@ -353,6 +351,8 @@ pub unsafe fn handle(
                                 completion.result,
                             );
                         }
+                        // プレビューの送りが端に達して読んだ「親の一覧」（#1408）。ペインへは
+                        // 描かず、隣のフォルダーを 1 つ選んでそこへ移るためだけに使う。
                         ExpansionTarget::PreviewSibling => {
                             PreviewAdvanceController::on_siblings_ready(
                                 unsafe { &mut *state_ptr },

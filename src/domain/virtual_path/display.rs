@@ -15,7 +15,10 @@ pub trait VirtualPathDisplay {
 
 /// パスセグメントをパーセントエンコードする（スペースや `!` など URL/区切りで
 /// 問題になる文字を `%XX` 化する）。
-fn encode_segment(seg: &str) -> String {
+///
+/// URL 型のパス（SFTP / FTP / WebDAV / S3）へ名前を 1 つ継ぎ足す側（#1377 のパス補完）も、
+/// 表示形の書き出しと同じ規則で符号化するためにこれを使う。
+pub fn encode_segment(seg: &str) -> String {
     urlencoding::encode(seg).into_owned()
 }
 
