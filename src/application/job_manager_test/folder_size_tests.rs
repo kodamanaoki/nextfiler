@@ -250,3 +250,62 @@ fn an_empty_target_list_does_not_create_a_job() {
 
     assert!(id.is_none());
 }
+
+/// ローカルのフォルダーは、投入時の `modified`（一覧の値。ここでは陳腐化を確かめるため
+/// `UNIX_EPOCH` を渡す）ではなく、`FolderSizeJob` が計算前に直接 stat した値を記録する
+/// （#2327）。一覧の mtime のまま記録すると、次に開いたときのキャッシュ照合が
+/// 常に不一致になる（#1415 の実測）。
+#[test]
+fn folder_size_job_records_the_direct_stat_mtime() {
+    use crate::infrastructure::local_filesystem::LocalFileSystem;
+
+    let temp_dir = tempfile::TempDir::new().expect("tempdir");
+    let dir = temp_dir.path().join("target");
+    std::fs::create_dir(&dir).expect("フォルダー作成");
+    std::fs::write(dir.join("x.txt"), b"hello").expect("ファイル作成");
+
+    let fs: Arc<dyn FileSystem> = Arc::new(LocalFileSystem::new());
+    let target = FolderSizeTarget {
+        path: VirtualPath::from_physical(dir.clone()),
+        name: "target".to_string(),
+        size: 0,
+        is_dir: true,
+        cache_key: None,
+        modified: Some(std::time::UNIX_EPOCH),
+    };
+    let notifier = Arc::new(RecordingNotifier::default());
+    let collected: Arc<Mutex<Vec<FolderSizeEntry>>> = Arc::new(Mutex::new(Vec::new()));
+    *notifier.collected.lock().unwrap() = Some(collected.clone());
+    let job = FolderSizeJob {
+        targets: vec![target],
+        fs,
+        collected: collected.clone(),
+        notifier,
+        mask: None,
+    };
+
+    assert!(run(&job, &AtomicBool::new(false)).is_ok());
+
+    let entries = collected.lock().unwrap();
+    assert_eq!(entries.len(), 1);
+    let recorded = entries[0]
+        .target
+        .modified
+        .expect("直接 stat の値が記録されるはず");
+    assert_ne!(
+        recorded,
+        std::time::UNIX_EPOCH,
+        "投入時の一覧値のまま残ってはいけない"
+    );
+    let expected = std::fs::metadata(&dir)
+        .expect("stat")
+        .modified()
+        .expect("mtime");
+    let diff = recorded
+        .duration_since(expected)
+        .unwrap_or_else(|e| e.duration());
+    assert!(
+        diff.as_secs() < 1,
+        "直接 stat の値と一致するはず: recorded={recorded:?}, expected={expected:?}"
+    );
+}

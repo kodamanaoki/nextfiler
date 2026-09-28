@@ -39,8 +39,13 @@ pub struct FolderSizeTarget {
     /// 永続キャッシュ（#1415）のキー。`canonical_url_of` が作る正規 URL 文字列で、
     /// フォルダーだけ `Some`（ファイルはキャッシュしない）。
     pub cache_key: Option<String>,
-    /// 一覧が持つ、このフォルダー自身の最終更新日時。キャッシュへ記録するときの mtime 照合用
-    /// （`FolderSizeCache::lookup` 参照）。取得できない FS では `None`。
+    /// このフォルダー自身の最終更新日時。キャッシュへ記録するときの mtime 照合用
+    /// （`FolderSizeCache::lookup` 参照）。投入時は一覧が持つ値だが、**ローカル
+    /// （`VirtualPath::Physical`）のフォルダーは `FolderSizeJob::execute` が計算の前に
+    /// 直接 stat した値（`query::direct_modified`）へ置き換えて記録する**（#2327）。ローカル
+    /// NTFS では、子フォルダーの中身が変わっても親を列挙したときの子の更新日時が無期限に古い
+    /// ままで、一覧の値どうしの照合では陳腐化を検知できないため。クラウド・書庫・接続型は
+    /// 一覧の値のまま。取得できない FS では `None`。
     pub modified: Option<std::time::SystemTime>,
 }
 

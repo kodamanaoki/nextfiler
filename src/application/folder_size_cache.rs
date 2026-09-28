@@ -27,7 +27,9 @@
 //!    **ローカルの NTFS ではほぼ効かない**（#1415 の実機検証で実測）: 子フォルダーの中へ
 //!    書き込んでも、親を列挙したとき（`FindFirstFileW`）に載る子の更新日時は古いままで、
 //!    フォルダーを直接 stat したときだけ新しい値が返る。一覧の値どうしを比べるこの照合は、
-//!    一覧の値そのものが動く FS でしか働かない。害は無いので残している。
+//!    一覧の値そのものが動く FS でしか働かない。害は無いので残している。**保存する mtime は
+//!    ローカル（`Physical`）では一覧の値ではなく、`FolderSizeJob` が計算前に直接 stat した
+//!    値**（#2327。[`crate::application::folder_size::FolderSizeTarget::modified`]）。
 //! 2. **監視による無効化**（[`FolderSizeCache::invalidate_with_ancestors`] /
 //!    [`FolderSizeCache::invalidate_subtree`]）。表示中のフォルダーの監視が変更を見たら、
 //!    そのフォルダーと祖先・変わった子（配下ごと）を無効化する。監視は非再帰なので、

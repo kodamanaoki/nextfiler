@@ -3812,6 +3812,23 @@ impl FileJob for FolderSizeJob {
                 self.notify(ctx, running, super::FolderSizePhase::Running);
             };
 
+            // 直接 stat した mtime を列挙前に取っておく（ローカルのフォルダーだけ）。計算そのものが
+            // 配下を列挙するので、計算後に取ると「今回の計算で進んだ値」を保存してしまい、
+            // 次に開いたときの照合が常に不一致になる。列挙の前に取るぶん、計算中に起きた変化は
+            // 保守的に「陳腐化」側へ倒れる（次回開いたときに古い扱いになるだけで、害はない）。
+            let direct = if target.is_dir {
+                match &target.path {
+                    crate::domain::virtual_path::VirtualPath::Physical(p) => {
+                        crate::infrastructure::local_filesystem::query::direct_modified(p)
+                    }
+                    // クラウド・書庫・接続型は一覧の mtime のまま（一覧の値が API 由来で
+                    // 信頼できる、または直接 stat する手段が無い）。
+                    _ => None,
+                }
+            } else {
+                None
+            };
+
             match crate::application::folder_size::measure_target(
                 self.fs.as_ref(),
                 target,
@@ -3827,8 +3844,12 @@ impl FileJob for FolderSizeJob {
                 }
                 Ok(totals) => {
                     done.add(totals);
+                    let mut target = target.clone();
+                    if let Some(direct) = direct {
+                        target.modified = Some(direct);
+                    }
                     self.push(FolderSizeEntry {
-                        target: target.clone(),
+                        target,
                         outcome: Ok(totals),
                     });
                 }

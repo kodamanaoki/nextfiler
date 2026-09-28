@@ -3524,3 +3524,30 @@ fn remove_zone_identifier_goes_through_the_writable_contract() {
         "Zone.Identifier ストリームが残っている"
     );
 }
+
+/// `query::direct_modified` は中身の変化を直接 stat で追える（#2327）。一覧
+/// （`FindFirstFileW`）や `get_item` が無期限に古いままなのに対する直接 stat の役割そのもの。
+#[test]
+fn direct_modified_sees_a_change_inside_the_folder() {
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let child = temp_dir.path().join("child");
+    std::fs::create_dir(&child).expect("子フォルダー作成");
+
+    let t0 = query::direct_modified(&child).expect("直接 stat できるはず");
+
+    std::thread::sleep(Duration::from_millis(50));
+    std::fs::write(child.join("new.txt"), b"x").expect("子フォルダー内へ書き込み");
+
+    let t1 = query::direct_modified(&child).expect("直接 stat できるはず");
+    assert!(
+        t1 > t0,
+        "子フォルダーへの書き込みが直接 stat の値へ反映されるはず: t0={t0:?}, t1={t1:?}"
+    );
+
+    let missing = temp_dir.path().join("no-such-child");
+    assert_eq!(
+        query::direct_modified(&missing),
+        None,
+        "存在しないパスは None のはず"
+    );
+}
