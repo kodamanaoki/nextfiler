@@ -208,6 +208,12 @@ unsafe fn parse_shell_item(parsing_name: &str) -> Option<IShellItem> {
 /// 113 件 vs 実フォルダー 74 件）ため正規化してはならない。`shell:ThisPCDesktopFolder`
 /// （親=デスクトップ）は親を持つのでここを通る。
 ///
+/// 除外するのはルートだけで、「一覧が実フォルダーと一致するか」は見ない。`shell:Fonts`
+/// （Shell ではファミリー単位 153 件・実フォルダーはファイル 402 件）や `shell:History` も、
+/// PC 配下の CLSID 連結形（`::{20D04FE0-…}\::{374DE290-…}` ＝ダウンロード）も実パスを返す
+/// （2026-09-28 実測）。ライブラリの項目（`…\Documents.library-ms`）は FILESYSTEM ビットが
+/// 無いので `None`。
+///
 /// COM 未初期化のスレッドからも呼べるよう自前で [`ComScope`] を持つ。
 ///
 /// [`ComScope`]: crate::infrastructure::com_scope::ComScope
@@ -1119,6 +1125,32 @@ mod live_shell_tests {
         assert!(shell_location_filesystem_path(RECYCLE_BIN).is_none());
         assert!(shell_location_filesystem_path("shell:Libraries").is_none());
         assert!(shell_location_filesystem_path(NONEXISTENT_CLSID).is_none());
+        assert!(
+            shell_location_filesystem_path(
+                r"::{031E4825-7B94-4DC3-B131-E946B44C8DD5}\Documents.library-ms"
+            )
+            .is_none(),
+            "ライブラリの項目は複数の実フォルダーの合成で FILESYSTEM ビットを持たない"
+        );
+
+        // 除外はルートだけ。一覧の形が Shell と違う場所も、PC 配下の CLSID 連結形も実パスへ解決する。
+        // `WINDIR` は `C:\WINDOWS`、Shell は `C:\Windows` と綴りが割れるので大小を畳んで比べる。
+        let fonts = shell_location_filesystem_path("shell:Fonts")
+            .expect("フォントは実フォルダー（ファイル単位の一覧）へ正規化する");
+        let windir = std::env::var("WINDIR").expect("WINDIR");
+        assert!(
+            fonts
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&format!(r"{windir}\Fonts")),
+            "{fonts:?}"
+        );
+        assert_eq!(
+            shell_location_filesystem_path(
+                r"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}\::{374DE290-123F-4565-9164-39C4925E467B}"
+            ),
+            Some(resolved.clone()),
+            "PC 配下のダウンロードは shell:Downloads と同じ実パス"
+        );
 
         // ShellFileSystem::filesystem_location（FileSystem トレイト経由）でも同じ答えになる。
         let fs = ShellFileSystem::new();

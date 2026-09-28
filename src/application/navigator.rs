@@ -254,9 +254,9 @@ impl Navigator {
     /// [`canonical_physical`] が別に担う——呼び出し元がそれぞれの規約に沿って呼ぶ
     /// （`set_path` は列挙の直前、`prepare_set_path` 経由の非同期列挙は `list_for_request`）。
     ///
-    /// **呼び出し元がごみ箱内部表現ガード（`is_recycle_bin_internal`）を前後で見ること。**
-    /// ここでは見ない——正規化前の生の入力も、正規化後の実パスも、どちらを止めるかは
-    /// 呼び出し元の契約（`prepare_set_path` の doc）に委ねる。
+    /// ごみ箱内部表現ガード（`is_recycle_bin_internal`）はここでは見ない。`prepare_set_path` は
+    /// 正規化の前後で見る。同期版 `set_path` はもともと見ていない（#1672 のガードは非同期経路
+    /// だけで、この変更でも足していない）。
     fn resolve_location(
         &self,
         path: VirtualPath,
@@ -381,8 +381,8 @@ impl Navigator {
     /// 「削除された項目の置き場所」であって利用者に見せる場所ではなく、中身がリンク切れの
     /// シンボリックリンクなら列挙が `ERROR_PATH_NOT_FOUND` で落ちてエラーにもなる。
     ///
-    /// **入口ごとではなくここで塞ぐ。** 本番でこの関数を呼ぶのは `navigate_to_path` 1 か所だけで、
-    /// そこへ一覧の活性化・スプリング遷移・`IDM_FILE_OPEN`・コマンドパレット・**ツリーの選択**・
+    /// **入口ごとではなくここで塞ぐ。** 本番の遷移は `navigate_to_path` へ集まり（呼び出し元の
+    /// 一覧は下の #2299 節）、そこへ一覧の活性化・スプリング遷移・`IDM_FILE_OPEN`・コマンドパレット・**ツリーの選択**・
     /// **アドレスバー直打ち**が全て集まる。入口ごとに手当てすると入口が増えたときに漏れる
     /// （#1274 と同型）。判定は [`VirtualPath::is_recycle_bin_internal`] が単一の根拠。
     ///
@@ -407,8 +407,14 @@ impl Navigator {
     /// 呼ぶ）を通じて集まる。** 戻る・進む・履歴ジャンプ・再読込（`prepare_go_back` /
     /// `prepare_go_forward` / `prepare_go_history` / `prepare_refresh`）は正規化しない——
     /// 履歴に積まれている値と、正規化しうる現在地の解決結果がずれると、[`Self::adopt_history`]
-    /// の「`history[index]` は現在地と一致する」という不変条件が壊れるため。新しい履歴には
-    /// 常に正規化済み（`Physical`）の値だけが積まれるので、戻る・進む側は素直に運べばよい。
+    /// の「`history[index]` は現在地と一致する」という不変条件が壊れるため。この関数経由で
+    /// 積まれる履歴は正規化済みなので、戻る・進む側は素直に運べばよい（旧設定に保存された
+    /// `shell:` の履歴は Shell のまま開く）。
+    ///
+    /// 対象は `SFGAO_FILESYSTEM` が立つ Shell の場所のうち名前空間のルート（デスクトップ）以外
+    /// 全部で、`shell:` 形式に限らない。`shell:Fonts` / `shell:History` も実フォルダーの一覧
+    /// （フォントはファミリー単位でなくファイル単位）になる——ファイラーとして実ファイルを
+    /// 見せる方を採った。
     pub fn prepare_set_path(&mut self, path: VirtualPath) -> Result<NavigationRequest, AppError> {
         let path = PathResolver::normalize(&self.current_path, path);
         if path.is_recycle_bin_internal() {
@@ -1005,6 +1011,33 @@ mod tests {
             matches!(err, AppError::RecycleBinItemNotOpenable),
             "変換後の実パスでも専用のエラーで止める（得られたのは {err:?}）"
         );
+    }
+
+    /// 戻る（履歴を運ぶ経路）は正規化しない（#2299）。正規化すると `history[index]` と現在地が
+    /// ずれ、タブ複製の `adopt_history` が採る「現在地＝履歴の現在位置」が崩れる。旧設定に
+    /// 保存された `shell:` の履歴がこの形で残る。
+    #[test]
+    fn prepare_go_back_carries_a_shell_history_entry_as_is() {
+        let fs = Arc::new(
+            MockFileSystem::new(vec![
+                "C:\\dir",
+                "shell:Downloads",
+                "C:\\Users\\u\\Downloads",
+            ])
+            .with_filesystem_location("shell:Downloads", "C:\\Users\\u\\Downloads"),
+        );
+        let mut nav = make_navigator(fs, "C:\\dir", vec![]);
+        let shell = VirtualPath::from_shell("shell:Downloads".to_string());
+        assert!(nav.adopt_history(
+            vec![
+                shell.clone(),
+                VirtualPath::from_physical(PathBuf::from("C:\\dir"))
+            ],
+            1
+        ));
+
+        let req = nav.prepare_go_back().expect("戻れる");
+        assert_eq!(req.path, shell, "履歴の値をそのまま運ぶ");
     }
 
     #[test]

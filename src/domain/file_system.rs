@@ -875,8 +875,8 @@ pub trait FileSystem: Send + Sync {
     }
 
     /// `path` の場所がファイルシステム上の実フォルダーに対応するなら、その絶対パスを返す
-    /// （#2299）。名前空間のルート（デスクトップ等、`SFGAO_FILESYSTEM` は立つが親を持たず、
-    /// 一覧が実フォルダーと一致しない場所）を含め、対応しない場所は `None`。
+    /// （#2299）。対応しない場所は `None`。Shell では名前空間のルート（デスクトップ。
+    /// `SFGAO_FILESYSTEM` は立つが親を持たず、一覧に PC・ごみ箱等が並ぶ）も `None`。
     fn filesystem_location(&self, _path: &Path) -> Option<PathBuf> {
         None
     }
