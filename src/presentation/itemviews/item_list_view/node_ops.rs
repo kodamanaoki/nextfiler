@@ -603,6 +603,57 @@ impl ItemListView {
         invalidate_resolved(self.handle, state, source_id);
     }
 
+    /// 背景 stat（#2327）で陳腐化が分かった行について、サイズ列の**キャッシュ由来（stale）の
+    /// 上書きだけ**を外し、比較キー（[`FileItemModel::clear_measured_sizes`](
+    /// crate::application::item_model::FileItemModel::clear_measured_sizes)）も一緒に外す。
+    /// その場で測った上書き（stale でない）や、上書きの無い行には触らない。
+    ///
+    /// 状態の借用と `reorder_with_selection` の借用が重ならないよう、先に対象 id を集めて
+    /// 上書きを削除し、借用を手放してから並べ替えを呼ぶ。並びが変わらなくても、上書きを外した
+    /// 行は再描画が必要（表示が変わるため）。フラットモデル以外（ツリー）は何もしない。
+    pub fn discard_cached_sizes(&self, source_ids: &[usize]) -> bool {
+        let mut cleared_ids: Vec<usize> = Vec::new();
+        if let Some(state) = unsafe { state_mut(self.handle) } {
+            for &id in source_ids {
+                let is_stale_size = state
+                    .cell_overrides
+                    .get(&(id, columns::SIZE))
+                    .is_some_and(|o| o.stale);
+                if is_stale_size {
+                    state.cell_overrides.remove(&(id, columns::SIZE));
+                    cleared_ids.push(id);
+                }
+            }
+        }
+        if cleared_ids.is_empty() {
+            return false;
+        }
+
+        let mut reordered = false;
+        view_ops::reorder_with_selection(self.handle, |model| {
+            let Some(flat) = model.as_flat_mut() else {
+                return false;
+            };
+            reordered = flat.clear_measured_sizes(cleared_ids.iter().copied());
+            reordered
+        });
+
+        if let Some(state) = unsafe { state_mut(self.handle) } {
+            autofit::mark_dirty(state);
+            if state
+                .metrics
+                .columns
+                .iter()
+                .any(|c| c.column == columns::SIZE)
+            {
+                for &id in &cleared_ids {
+                    invalidate_resolved(self.handle, state, id);
+                }
+            }
+        }
+        reordered
+    }
+
     /// 非同期に生成されたサムネイル（所有 `HBITMAP`）を安定 ID キーでビュー側 LRU キャッシュへ
     /// 格納し、**グリッド（#535）で可視ならそのセルだけ描き直す**。ビュー未初期化時は `thumb` を
     /// drop して `HBITMAP` を解放する。

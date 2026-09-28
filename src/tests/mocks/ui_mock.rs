@@ -399,6 +399,20 @@ impl ListViewOperation for MockListView {
         self.measured_sizes.lock().unwrap().extend_from_slice(sizes);
         *self.measured_sizes_reorder.lock().unwrap()
     }
+    /// キャッシュ由来（stale）のサイズ列上書きの取り消し（#2327）。SIZE 列の `cached_cells`
+    /// から該当 `source_ids` を除く。実ビューと違いモックは並べ替えを持たないので、常に
+    /// `false` を返す（呼び出しの記録は `calls` で見る）。
+    fn discard_cached_sizes(&self, source_ids: &[usize]) -> bool {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("discard_cached_sizes({source_ids:?})"));
+        let mut cells = self.cached_cells.lock().unwrap();
+        for &id in source_ids {
+            cells.remove(&(id, crate::presentation::itemviews::columns::SIZE));
+        }
+        false
+    }
     fn apply_resolved_icon(&self, index: usize, icon: crate::application::item_model::IconRef) {
         self.calls.lock().unwrap().push(format!(
             "apply_resolved_icon({}, {}, overlay={})",

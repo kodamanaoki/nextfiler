@@ -284,6 +284,9 @@ impl crate::presentation::components::specs::ListViewOperation for ItemListView 
     fn apply_measured_sizes(&self, sizes: &[(usize, u64)]) -> bool {
         self.apply_measured_sizes(sizes)
     }
+    fn discard_cached_sizes(&self, source_ids: &[usize]) -> bool {
+        self.discard_cached_sizes(source_ids)
+    }
     fn sort_snapshot(&self) -> Option<crate::application::item_model::SortSnapshot> {
         self.sort_snapshot()
     }

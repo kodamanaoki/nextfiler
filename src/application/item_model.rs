@@ -1010,6 +1010,30 @@ impl FileItemModel {
         self.order != before
     }
 
+    /// 背景 stat（#2327）で陳腐化が分かった行の計算値を外す。[`set_measured_sizes`](Self::set_measured_sizes)
+    /// と同じ不変条件（ロールが `SortRole::Size` のときだけ自分で並びを回復する）を持つ——
+    /// 呼び出し側はロール横断の後始末（`sort_generation` を進める等）を担う。
+    ///
+    /// 存在しない id・既に `None` の id は無視する。1 件も変えなかったら `false`。
+    pub fn clear_measured_sizes(&mut self, ids: impl IntoIterator<Item = usize>) -> bool {
+        let keys = Arc::make_mut(&mut self.keys);
+        let mut wrote = false;
+        for arena_id in ids {
+            let Some(key) = keys.get_mut(arena_id) else {
+                continue;
+            };
+            if key.measured_size.take().is_some() {
+                wrote = true;
+            }
+        }
+        if !wrote || self.sort != SortRole::Size {
+            return false;
+        }
+        let before = self.order.clone();
+        self.rebuild_order();
+        self.order != before
+    }
+
     /// 背景ソート（#540 Phase 2b 経路B）用に現在のキーと表示順を O(1) で切り出す。
     /// `keys` は `Arc` 共有のためクローンは参照カウント増のみ、`order` のみ複製する。
     pub fn sort_snapshot(&self) -> SortSnapshot {
@@ -2739,6 +2763,32 @@ mod tests {
             vec!["..", "bdir", "cdir", "adir", "file.txt"],
             "先に測った cdir(900) の値が比較に効いているべき"
         );
+    }
+
+    /// `clear_measured_sizes` は計算値を外し、サイズ列で並べていれば元の並びへ戻る。存在しない
+    /// id・空入力・既に `None` の id は `false`。
+    #[test]
+    fn clearing_measured_sizes_restores_the_listing_order() {
+        let mut model = FileItemModel::new(folders_for_measurement());
+        model.set_sort_role(SortRole::Size);
+        let (a, c) = (sid(&model, "adir"), sid(&model, "cdir"));
+        assert!(model.set_measured_sizes([(a, 900), (c, 300)]));
+        assert_eq!(
+            names(&model),
+            vec!["..", "bdir", "cdir", "adir", "file.txt"]
+        );
+
+        assert!(model.clear_measured_sizes([a, c]), "並びが元へ戻るはず");
+        assert_eq!(
+            names(&model),
+            vec!["..", "adir", "bdir", "cdir", "file.txt"],
+            "計算値を外したら 0 バイト扱いの名前順へ戻るはず"
+        );
+
+        // 存在しない id・空入力・既に None の id は何も変えない。
+        assert!(!model.clear_measured_sizes([999]));
+        assert!(!model.clear_measured_sizes(Vec::<usize>::new()));
+        assert!(!model.clear_measured_sizes([a]), "既に None のはず");
     }
 
     /// 一覧にいない安定 ID と空の入力は素通しする（走査中に消えた対象の結果が届きうる）。
