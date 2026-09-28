@@ -638,6 +638,34 @@ impl Layouter {
         })
     }
 
+    /// 表示順 `index` の内容座標での縦位置 `(top, height)`（#2294 スクロールマーカー）。
+    ///
+    /// スクロール量・列ヘッダー高に依存しない、コンテンツ全体を基準にした座標。
+    /// [`row_rect`](Self::row_rect) / [`cell_rect`](Self::cell_rect) がスクロール・ヘッダーを
+    /// 加味した画面座標を返すのに対し、こちらはマーカーを「全コンテンツ高に対する比率」で
+    /// スクロールバーの溝へ写すための素材。範囲外なら `None`。
+    pub fn content_span(&self, index: usize) -> Option<(i32, i32)> {
+        if index >= self.item_count {
+            return None;
+        }
+        match self.mode {
+            LayoutMode::Detail => {
+                let row = self.row_of_index(index) as i32;
+                Some((row * self.metrics.row_height, self.metrics.row_height))
+            }
+            LayoutMode::Grid => {
+                if let Some(grid) = self.grid_groups() {
+                    let rect = grid.cell_rect(index)?;
+                    Some((rect.y, rect.height))
+                } else {
+                    let cols = self.columns_per_row();
+                    let row = (index / cols) as i32;
+                    Some((row * self.grid.cell_height, self.grid.cell_height))
+                }
+            }
+        }
+    }
+
     /// 現在のスクロール状態で可視となる表示順インデックスの半開区間 `[first, last)`。
     ///
     /// 1 行でもビューポートに掛かる行を含む。件数 0、行高 0、
@@ -1960,5 +1988,78 @@ mod tests {
         l.set_mode(LayoutMode::Detail);
         assert_eq!(l.content_height(), 200);
         assert_eq!(l.mode(), LayoutMode::Detail);
+    }
+
+    // ============================================================
+    // content_span（#2294 スクロールマーカー）
+    // ============================================================
+
+    #[test]
+    fn content_span_matches_row_rect_plus_scroll() {
+        // グループ無し。
+        let mut l = layouter();
+        for &scroll in &[0, 50] {
+            l.set_scroll_offset(scroll);
+            for i in [0usize, 3, 99] {
+                let row = l.row_rect(i).unwrap();
+                let span = l.content_span(i).unwrap();
+                assert_eq!(row.y + l.scroll_offset() - 24, span.0, "index {i} scroll {scroll}");
+                assert_eq!(row.height, span.1);
+            }
+        }
+        assert!(l.content_span(100).is_none());
+
+        // グループ表示あり。
+        let mut g = grouped_layouter();
+        for &scroll in &[0, 40] {
+            g.set_scroll_offset(scroll);
+            for i in 0..4usize {
+                let row = g.row_rect(i).unwrap();
+                let span = g.content_span(i).unwrap();
+                assert_eq!(
+                    row.y + g.scroll_offset() - 24,
+                    span.0,
+                    "index {i} scroll {scroll}"
+                );
+                assert_eq!(row.height, span.1);
+            }
+        }
+        assert!(g.content_span(4).is_none());
+    }
+
+    #[test]
+    fn content_span_matches_cell_rect() {
+        // フラットなグリッド。
+        let mut l = grid_layouter();
+        for &scroll in &[0, 120] {
+            l.set_scroll_offset(scroll);
+            for i in 0..10usize {
+                let cell = l.cell_rect(i).unwrap();
+                let span = l.content_span(i).unwrap();
+                assert_eq!(cell.y + l.scroll_offset(), span.0, "index {i} scroll {scroll}");
+                assert_eq!(cell.height, span.1);
+            }
+        }
+        assert!(l.content_span(10).is_none());
+
+        // グループ表示ありのグリッド。
+        let mut g = grouped_layouter();
+        g.set_mode(LayoutMode::Grid);
+        g.set_grid_metrics(GridMetrics {
+            cell_width: 100,
+            cell_height: 120,
+            group_header_height: 20,
+        });
+        g.set_viewport_width(350);
+        for &scroll in &[0, 200] {
+            g.set_scroll_offset(scroll);
+            for i in 0..4usize {
+                let cell = g.cell_rect(i).unwrap();
+                let span = g.content_span(i).unwrap();
+                assert_eq!(cell.y + g.scroll_offset(), span.0, "index {i} scroll {scroll}");
+                assert_eq!(cell.height, span.1);
+            }
+        }
+        assert!(g.content_span(4).is_none());
     }
 }

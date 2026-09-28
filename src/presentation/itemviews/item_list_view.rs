@@ -100,6 +100,7 @@ mod placeholder;
 mod ports;
 mod renderer;
 mod rubber_band;
+mod scroll_markers;
 mod search_highlight;
 mod selection_ops;
 mod uia;
@@ -775,6 +776,10 @@ struct Palette {
     /// インクリメンタルサーチの一致範囲を塗るマーカー色（#1469）。ハイコントラストでは使わず、
     /// 一致範囲の下に文字色の下線を引く。
     search_match_fill: COLORREF,
+    /// インクリメンタルサーチの一致位置マーカー（#2294）。一覧右端の帯に描く目印の色。
+    /// 描画配線（`WM_PAINT`）は M2 で足す。
+    #[cfg_attr(not(test), allow(dead_code))]
+    search_marker_fill: COLORREF,
 }
 
 impl Palette {
@@ -803,6 +808,7 @@ impl Palette {
             hover_stroke: tokens.hover_stroke,
             high_contrast: tokens.high_contrast,
             search_match_fill: tokens.search_match_fill,
+            search_marker_fill: tokens.search_marker_fill,
         }
     }
 }
@@ -4138,6 +4144,15 @@ mod tests {
             );
         }
         assert!(ViewMode::Tree.accepts_accessible_select(&sel, 5, AccessibleSelect::Take));
+    }
+
+    /// #2294: スクロールマーカーの色トークンが `Palette` へ写っていること。描画配線は M2 だが、
+    /// 色の導出はここで確定させる。
+    #[test]
+    fn palette_carries_search_marker_fill_from_tokens() {
+        let tokens = ColorTokens::default();
+        let palette = Palette::from_tokens(&tokens);
+        assert_eq!(palette.search_marker_fill, tokens.search_marker_fill);
     }
 
     /// #1430: 帯の色を `Theme` から取り込む 2 経路（生成・テーマ再適用）が両方とも生きている。
