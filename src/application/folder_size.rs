@@ -36,6 +36,12 @@ pub struct FolderSizeTarget {
     /// 一覧が持つサイズ。フォルダーでは無意味（走査して求め直す）。
     pub size: u64,
     pub is_dir: bool,
+    /// 永続キャッシュ（#1415）のキー。`canonical_url_of` が作る正規 URL 文字列で、
+    /// フォルダーだけ `Some`（ファイルはキャッシュしない）。
+    pub cache_key: Option<String>,
+    /// 一覧が持つ、このフォルダー自身の最終更新日時。キャッシュへ記録するときの mtime 照合用
+    /// （`FolderSizeCache::lookup` 参照）。取得できない FS では `None`。
+    pub modified: Option<std::time::SystemTime>,
 }
 
 /// 集計結果。
@@ -368,6 +374,8 @@ mod tests {
             name: "link".to_string(),
             size: 0,
             is_dir: true,
+            cache_key: None,
+            modified: None,
         };
         let totals = measure_target(&fs, &target, None, &|_| {}, None).unwrap();
         assert_eq!(totals.bytes, 42);
@@ -382,6 +390,8 @@ mod tests {
             name: "a.txt".to_string(),
             size: 123,
             is_dir: false,
+            cache_key: None,
+            modified: None,
         };
 
         let totals = measure_target(&fs, &target, None, &|_| {}, None).unwrap();
@@ -546,6 +556,8 @@ mod tests {
             name: "a.txt".to_string(),
             size: 123,
             is_dir: false,
+            cache_key: None,
+            modified: None,
         };
         let parsed = ItemCondition::parse("*.jpg");
 

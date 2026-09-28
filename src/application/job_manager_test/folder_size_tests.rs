@@ -80,6 +80,8 @@ fn dir_target(path: &str, name: &str) -> FolderSizeTarget {
         name: name.to_string(),
         size: 0,
         is_dir: true,
+        cache_key: None,
+        modified: None,
     }
 }
 
@@ -89,6 +91,8 @@ fn file_target(path: &str, name: &str, size: u64) -> FolderSizeTarget {
         name: name.to_string(),
         size,
         is_dir: false,
+        cache_key: None,
+        modified: None,
     }
 }
 

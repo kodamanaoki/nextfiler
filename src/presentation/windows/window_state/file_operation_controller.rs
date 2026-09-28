@@ -1077,6 +1077,8 @@ mod tests {
             config_repository: None,
             tag_repository: None,
             tab_set_repository: None,
+            folder_size_cache: None,
+            folder_size_cache_repository: None,
             file_system: file_system.clone(),
             shell_fs: file_system.clone(),
             cloud_fs: cloud_fs.clone(),

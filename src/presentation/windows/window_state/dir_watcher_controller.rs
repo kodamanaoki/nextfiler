@@ -4,6 +4,38 @@ use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::components::specs::ListDiff;
 use windows::Win32::Foundation::HWND;
 
+/// フォルダーサイズの永続キャッシュ（#1415）を、監視イベントの対象へ無効化する。
+///
+/// `dir` 自身と祖先は常に無効化する（配下の変更は祖先の合計にも効く）。イベントが指す子は
+/// 配下ごと無効化する——リネームは旧名・新名の両方（旧名側は既に存在しないが、キーが残って
+/// いると二度と上書きされない）。`overflow`（情報欠落）のときはどの子が変わったか分からない
+/// ので、`dir` の配下すべてを無効化する。
+fn invalidate_folder_size_cache_for_events(
+    cache: &crate::application::folder_size_cache::FolderSizeCache,
+    dir: &std::path::Path,
+    events: &[crate::domain::watcher::FsEvent],
+    overflow: bool,
+) {
+    use crate::domain::watcher::FsEvent;
+    cache.invalidate_with_ancestors(&VirtualPath::from_physical(dir.to_path_buf()));
+    if overflow {
+        cache.invalidate_subtree(&VirtualPath::from_physical(dir.to_path_buf()));
+        return;
+    }
+    for event in events {
+        match event {
+            FsEvent::Added(name) | FsEvent::Removed(name) | FsEvent::Modified(name) => {
+                cache.invalidate_subtree(&VirtualPath::from_physical(dir.join(name)));
+            }
+            FsEvent::Renamed { old_name, new_name } => {
+                cache.invalidate_subtree(&VirtualPath::from_physical(dir.join(old_name)));
+                cache.invalidate_subtree(&VirtualPath::from_physical(dir.join(new_name)));
+            }
+            FsEvent::Overflow => {}
+        }
+    }
+}
+
 pub struct DirWatcherController;
 
 impl DirWatcherController {
@@ -907,6 +939,17 @@ impl DirWatcherController {
             .and_then(|s| s.as_ref())
             .map(|w| w.path.clone());
         let overflow = events.iter().any(|e| matches!(e, FsEvent::Overflow));
+
+        // #1415: フォルダーサイズの永続キャッシュを、このバッチの対象へ無効化する。イベントの
+        // 名前は**監視先**からの相対なので、基点は表示中のフォルダーでなく `watch_path`。
+        // 下の「表示中と監視先の食い違い」でフル再列挙へ倒す経路でも、変わった場所自体は
+        // 分かっているので先に済ませる（ここを飛ばすと、移動前のフォルダーの祖先に古い値が残る）。
+        if let (Some(cache), Some(watch_path)) = (
+            state.services.folder_size_cache.as_ref(),
+            watch_path.as_ref(),
+        ) {
+            invalidate_folder_size_cache_for_events(cache, watch_path, &events, overflow);
+        }
 
         // 非ローカル / 監視先不一致は「イベントの監視元」と「現在表示中ディレクトリ」が異なる
         // 防御経路。別ディレクトリに溜まった rename target を現在側へ適用すると誤選択になるため、
@@ -2733,6 +2776,196 @@ mod tests {
             nearest_existing_ancestor(&path, |p| p == std::path::Path::new("C:\\foo")),
             Some(PathBuf::from("C:\\foo"))
         );
+    }
+
+    // ---- フォルダーサイズの永続キャッシュの無効化 (#1415) ----------------------
+
+    fn cache_url(path: &std::path::Path) -> String {
+        VirtualPath::from_physical(path.to_path_buf()).to_canonical_url()
+    }
+
+    fn seed_cache_entry(
+        cache: &crate::application::folder_size_cache::FolderSizeCache,
+        path: &std::path::Path,
+    ) {
+        cache.record(
+            &cache_url(path),
+            crate::application::folder_size::FolderSizeTotals {
+                bytes: 1,
+                files: 1,
+                ..Default::default()
+            },
+            None,
+            std::time::SystemTime::UNIX_EPOCH,
+        );
+    }
+
+    /// `dir` 自身・祖先・イベントが指す子（配下ごと）が消え、兄弟は残る。リネームは
+    /// 旧名・新名の両方が消える。
+    #[test]
+    fn watcher_events_invalidate_dir_and_ancestors() {
+        let cache = crate::application::folder_size_cache::FolderSizeCache::new();
+        let dir = PathBuf::from(r"C:\a\b");
+        let ancestor = PathBuf::from(r"C:\a");
+        let root = PathBuf::from(r"C:\");
+        let sibling = PathBuf::from(r"C:\a\c");
+        let changed_child = dir.join("sub");
+        let descendant_of_changed = changed_child.join("deep");
+        let renamed_old = dir.join("old.txt");
+        let renamed_new = dir.join("new.txt");
+
+        for p in [
+            &dir,
+            &ancestor,
+            &root,
+            &sibling,
+            &changed_child,
+            &descendant_of_changed,
+            &renamed_old,
+            &renamed_new,
+        ] {
+            seed_cache_entry(&cache, p);
+        }
+
+        let events = vec![
+            FsEvent::Added("sub".into()),
+            FsEvent::Renamed {
+                old_name: "old.txt".into(),
+                new_name: "new.txt".into(),
+            },
+        ];
+        invalidate_folder_size_cache_for_events(&cache, &dir, &events, false);
+
+        assert!(
+            cache.lookup(&cache_url(&dir), None).is_none(),
+            "dir 自身は消えるはず"
+        );
+        assert!(
+            cache.lookup(&cache_url(&ancestor), None).is_none(),
+            "祖先は消えるはず"
+        );
+        assert!(
+            cache.lookup(&cache_url(&root), None).is_none(),
+            "ルートまで祖先は消えるはず"
+        );
+        assert!(
+            cache.lookup(&cache_url(&sibling), None).is_some(),
+            "兄弟フォルダーは残るはず"
+        );
+        assert!(
+            cache.lookup(&cache_url(&changed_child), None).is_none(),
+            "イベントが指す子は消えるはず"
+        );
+        assert!(
+            cache
+                .lookup(&cache_url(&descendant_of_changed), None)
+                .is_none(),
+            "イベントが指す子の配下も消えるはず"
+        );
+        assert!(
+            cache.lookup(&cache_url(&renamed_old), None).is_none(),
+            "リネーム旧名も消えるはず"
+        );
+        assert!(
+            cache.lookup(&cache_url(&renamed_new), None).is_none(),
+            "リネーム新名も消えるはず"
+        );
+    }
+
+    /// overflow（情報欠落）は `dir` の配下すべてを無効化する（どの子が変わったか分からないため）。
+    #[test]
+    fn watcher_overflow_invalidates_the_whole_subtree() {
+        let cache = crate::application::folder_size_cache::FolderSizeCache::new();
+        let dir = PathBuf::from(r"C:\a\b");
+        let ancestor = PathBuf::from(r"C:\a");
+        let descendant = dir.join("sub");
+        let sibling = PathBuf::from(r"C:\a\c");
+
+        for p in [&dir, &ancestor, &descendant, &sibling] {
+            seed_cache_entry(&cache, p);
+        }
+
+        invalidate_folder_size_cache_for_events(&cache, &dir, &[FsEvent::Overflow], true);
+
+        assert!(cache.lookup(&cache_url(&dir), None).is_none());
+        assert!(cache.lookup(&cache_url(&ancestor), None).is_none());
+        assert!(
+            cache.lookup(&cache_url(&descendant), None).is_none(),
+            "overflow は配下も無効化するはず"
+        );
+        assert!(
+            cache.lookup(&cache_url(&sibling), None).is_some(),
+            "兄弟フォルダーは残るはず"
+        );
+    }
+
+    /// `apply_fs_events` が無効化へ**配線されている**こと（上の 2 本は補助関数を直接呼ぶので、
+    /// 呼び出しを消しても緑のまま）。削除だけのバッチはその場で適用される経路を通る。
+    #[test]
+    fn apply_fs_events_invalidates_the_folder_size_cache() {
+        let fs =
+            std::sync::Arc::new(crate::tests::mocks::MockFileSystem::new(vec!["C:\\"]).watchable());
+        let mut state =
+            crate::presentation::windows::window_state::pane_test_support::create_test_state_with_fs(
+                fs,
+            );
+        let cache =
+            std::sync::Arc::new(crate::application::folder_size_cache::FolderSizeCache::new());
+        let watched = PathBuf::from(r"C:\");
+        let removed = watched.join("sub");
+        let untouched = watched.join("other");
+        for p in [&watched, &removed, &untouched] {
+            seed_cache_entry(&cache, p);
+        }
+        state.services.folder_size_cache = Some(cache.clone());
+        attach_watcher(&mut state, vec![FsEvent::Removed("sub".into())]);
+
+        DirWatcherController::apply_fs_events(&mut state, HWND(std::ptr::null_mut()), 0);
+
+        assert!(
+            cache.lookup(&cache_url(&watched), None).is_none(),
+            "監視先の値が残っている"
+        );
+        assert!(
+            cache.lookup(&cache_url(&removed), None).is_none(),
+            "消えた子の値が残っている"
+        );
+        assert!(
+            cache.lookup(&cache_url(&untouched), None).is_some(),
+            "イベントに無い子まで消してはならない"
+        );
+    }
+
+    /// 表示中と監視先が食い違ってフル再列挙へ倒す経路でも、**監視先**を基点に無効化する
+    /// （イベントの名前は監視先からの相対）。
+    #[test]
+    fn a_watch_path_mismatch_still_invalidates_around_the_watched_folder() {
+        let fs =
+            std::sync::Arc::new(crate::tests::mocks::MockFileSystem::new(vec!["C:\\"]).watchable());
+        let mut state =
+            crate::presentation::windows::window_state::pane_test_support::create_test_state_with_fs(
+                fs,
+            );
+        let cache =
+            std::sync::Arc::new(crate::application::folder_size_cache::FolderSizeCache::new());
+        let watched = PathBuf::from(r"C:\elsewhere");
+        let child = watched.join("sub");
+        let sibling = PathBuf::from(r"C:\other");
+        for p in [&watched, &child, &sibling] {
+            seed_cache_entry(&cache, p);
+        }
+        state.services.folder_size_cache = Some(cache.clone());
+        attach_watcher(&mut state, vec![FsEvent::Modified("sub".into())]);
+        state.ui.dir_watchers[0].as_mut().unwrap().path = watched.clone();
+
+        DirWatcherController::apply_fs_events(&mut state, HWND(std::ptr::null_mut()), 0);
+
+        assert!(cache.lookup(&cache_url(&watched), None).is_none());
+        assert!(
+            cache.lookup(&cache_url(&child), None).is_none(),
+            "イベントの子は監視先からの相対で解決するはず"
+        );
+        assert!(cache.lookup(&cache_url(&sibling), None).is_some());
     }
 
     #[test]

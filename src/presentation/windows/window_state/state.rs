@@ -169,6 +169,13 @@ pub struct WindowServices {
     /// `None` は配線されていない（テスト等）。
     pub tab_set_repository:
         Option<Arc<crate::infrastructure::tab_set_repository::TabSetRepository>>,
+    /// フォルダーサイズの永続キャッシュ（#1415）。全窓・全ジョブで共有するメモリ表。
+    /// `None` は配線されていない（テスト等）。
+    pub folder_size_cache: Option<Arc<crate::application::folder_size_cache::FolderSizeCache>>,
+    /// フォルダーサイズキャッシュの永続化先（`folder_sizes.toml`）。`None` は配線されていない
+    /// （テスト等）。
+    pub folder_size_cache_repository:
+        Option<Arc<crate::infrastructure::folder_size_cache_repository::FolderSizeCacheRepository>>,
     pub file_system: Arc<dyn FileSystem>,
     pub shell_fs: Arc<dyn FileSystem>,
     /// 全ペイン/タブのルーターと共有するクラウド FS 保管庫。ログイン/ログアウトで

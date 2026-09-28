@@ -30,6 +30,7 @@ pub mod explorer_launch;
 pub mod external_app_launch;
 pub mod external_open;
 pub mod filetime_utils;
+pub mod folder_size_cache_repository;
 pub(crate) mod fs_boundary;
 pub mod ftp_filesystem;
 pub mod github_release_source;

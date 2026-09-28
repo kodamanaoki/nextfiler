@@ -561,13 +561,42 @@ impl ItemListView {
         if text.is_empty() {
             state.cell_overrides.remove(&(source_id, column));
         } else {
-            state.cell_overrides.insert((source_id, column), text);
+            state.cell_overrides.insert(
+                (source_id, column),
+                super::CellOverride { text, stale: false },
+            );
         }
         // セルの中身が変わった＝常時オートフィット（#1829）の合わせ直しが要る。ここは
         // `sync_model_layout` を通らない唯一の内容変化なので、印はこの場で立てる。**列が今の
         // 表示に無くても立てる**——値は側テーブルに残り、その列を出した時点の幅に効く。
         autofit::mark_dirty(state);
         // 当該列が今の表示に無ければ再描画不要（値は保持され、列を出したときに描かれる）。
+        if !state.metrics.columns.iter().any(|c| c.column == column) {
+            return;
+        }
+        invalidate_resolved(self.handle, state, source_id);
+    }
+
+    /// 永続キャッシュ（#1415）から復元した値を 1 行 1 列へ反映する。
+    ///
+    /// [`apply_resolved_cell_text`](Self::apply_resolved_cell_text) と同じ入り口だが、値は
+    /// その場で測ったものではなく永続キャッシュから復元したものである印（`stale`）を立てて
+    /// 記録する。描画（`renderer`）は `stale` を見て文字色を薄くする。あとから実測
+    /// （`apply_resolved_cell_text`）が同じセルへ届けば `stale` は `false` へ更新され、
+    /// 薄い表示は消える。
+    pub fn apply_cached_cell_text(&self, source_id: usize, column: ColumnId, text: String) {
+        let Some(state) = (unsafe { state_mut(self.handle) }) else {
+            return;
+        };
+        if text.is_empty() {
+            state.cell_overrides.remove(&(source_id, column));
+        } else {
+            state.cell_overrides.insert(
+                (source_id, column),
+                super::CellOverride { text, stale: true },
+            );
+        }
+        autofit::mark_dirty(state);
         if !state.metrics.columns.iter().any(|c| c.column == column) {
             return;
         }

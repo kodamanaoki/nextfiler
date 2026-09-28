@@ -1518,15 +1518,26 @@ fn draw_rows(
                         right: x + spec.width - CELL_PADDING,
                         bottom: row_y + row_h,
                     };
+                    // 永続キャッシュ（#1415）から復元しただけで、まだその場で測り直していない
+                    // セルは背景へ寄せて薄く描く（`dimmed` 行の薄表示と重ねてよい）。
+                    let stale = super::is_cell_override_stale(
+                        &state.cell_overrides,
+                        model.stable_id(index),
+                        spec.column,
+                    );
                     // 日時の 2 列は経過時間の色（#1416 / #1438）で描く。どの列がどの色を使うかは
                     // [`cell_text_color`] が 1 か所で決め、ここは毎セル入れ直すだけにする
                     // （色付きの列が増えても「戻し忘れて隣の列へ滲む」形の欠陥が作れない）。
                     SetTextColor(
                         hdc,
-                        match cell_text_color(spec.column, &roles) {
-                            Some(color) => dim(COLORREF(color)),
-                            None => cell_text,
-                        },
+                        stale_cell_color(
+                            match cell_text_color(spec.column, &roles) {
+                                Some(color) => dim(COLORREF(color)),
+                                None => cell_text,
+                            },
+                            state.palette.bg,
+                            stale,
+                        ),
                     );
                     // 値を非同期解決で埋める列（「状態」列, #1105）は解決済みサイドテーブルから、
                     // それ以外は行データから引く。キーはアイコンと同じ安定 ID（source index）。
@@ -1991,6 +2002,13 @@ fn dim_toward(color: COLORREF, bg: COLORREF) -> COLORREF {
     let (c, b) = (color.0, bg.0);
     let mix = |shift: u32| (((c >> shift) & 0xFF) + ((b >> shift) & 0xFF)) / 2;
     COLORREF(mix(0) | (mix(8) << 8) | (mix(16) << 16))
+}
+
+/// 永続キャッシュ（#1415）から復元しただけのセルの文字色。`stale` でなければ `base` を
+/// そのまま返す——**stale でないセル・他の列の色を変えてはいけない**（呼び出し側が
+/// `is_cell_override_stale` で列ごとに判定してから渡す）。
+fn stale_cell_color(base: COLORREF, bg: COLORREF, stale: bool) -> COLORREF {
+    if stale { dim_toward(base, bg) } else { base }
 }
 
 /// 角丸バックプレートの塗り（#675）。`canvas` があれば GDI+ でアンチエイリアス描画し、
@@ -2648,8 +2666,8 @@ mod tests {
         draw_name_text, fit_name_for_width, grid_label_format, grid_overlay_rect,
         highlight_fill_x_range, item_extent_rect, name_cell_fixed_width, name_cell_indent,
         name_col_min_width, name_text_right, overlay_badge_rect, overlay_bleed, overlay_step,
-        row_is_striped, scroll_shift, search_highlight_x_range, state_mut, touches,
-        view_stripe_color,
+        row_is_striped, scroll_shift, search_highlight_x_range, stale_cell_color, state_mut,
+        touches, view_stripe_color,
     };
     use crate::presentation::theme::TextStyle;
     use crate::presentation::theme::typography::create_font;
@@ -3419,6 +3437,30 @@ mod tests {
         assert_eq!(
             dim_toward(COLORREF(0x0000_00FF), COLORREF(0)).0,
             0x0000_007F
+        );
+    }
+
+    /// stale なセルだけ `dim_toward` へ寄る。stale でなければ `base` をそのまま返す——
+    /// ここが `stale` を無視して常に寄せる変異を入れると、他の列（stale でない）まで
+    /// 薄く描かれてしまう。
+    #[test]
+    fn stale_cell_color_only_dims_when_stale() {
+        let base = COLORREF(0x0000_00FF);
+        let bg = COLORREF(0);
+        assert_eq!(
+            stale_cell_color(base, bg, false).0,
+            base.0,
+            "stale でなければ base のまま（他の列の色を変えてはいけない）"
+        );
+        assert_eq!(
+            stale_cell_color(base, bg, true).0,
+            dim_toward(base, bg).0,
+            "stale なら dim_toward と同じ結果になるべき"
+        );
+        assert_ne!(
+            stale_cell_color(base, bg, true).0,
+            base.0,
+            "stale なのに色が変わっていない"
         );
     }
 

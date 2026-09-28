@@ -3402,6 +3402,8 @@ mod tests {
                 config_repository: None,
                 tag_repository: None,
                 tab_set_repository: None,
+                folder_size_cache: None,
+                folder_size_cache_repository: None,
                 file_system: fs.clone(),
                 shell_fs: fs.clone(),
                 cloud_fs,

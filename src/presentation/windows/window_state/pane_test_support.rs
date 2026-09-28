@@ -138,6 +138,8 @@ pub(crate) fn create_test_state_observing_dialogs(
             config_repository: None,
             tag_repository: None,
             tab_set_repository: None,
+            folder_size_cache: None,
+            folder_size_cache_repository: None,
             file_system: fs.clone(),
             shell_fs: fs,
             cloud_fs: cloud_fs.clone(),
@@ -475,8 +477,13 @@ pub(crate) fn seed_list_with_viewport_observing_cells(
 
 /// 一覧へ載った計算結果（#39 / #1426）を、モックを `Box` へ入れた後も覗くためのハンドル束。
 pub(crate) struct MeasurementHandles {
-    /// サイズ列のセルテキスト（`(安定 ID, 列)` → 表示文字列）。
+    /// サイズ列のセルテキスト（`(安定 ID, 列)` → 表示文字列）。**実測**（`apply_resolved_cell_text`）
+    /// で書かれた値だけが載る。
     pub cells: CellTextsHandle,
+    /// 永続キャッシュ（#1415）から復元された値（`(安定 ID, 列)` → 表示文字列）。
+    /// `apply_cached_cell_text` で書かれた値だけが載り、`cells` とは別のハンドル
+    /// （実ビューの `stale` 印に相当）。
+    pub cached_cells: CellTextsHandle,
     /// 比較キーへ載せられた `(安定 ID, バイト数)`（#1426）。
     pub measured: Arc<std::sync::Mutex<Vec<(usize, u64)>>>,
     /// 反映で並べ替えが起きる状態にするスイッチ（実ビューはサイズ列で並べ替え中なら並べ替える）。
@@ -494,6 +501,7 @@ pub(crate) fn seed_list_with_viewport_observing_measurement(
     mock.set_viewport(0, rows);
     let handles = MeasurementHandles {
         cells: mock.cell_texts.clone(),
+        cached_cells: mock.cached_cells.clone(),
         measured: mock.measured_sizes.clone(),
         reorder: mock.measured_sizes_reorder.clone(),
     };

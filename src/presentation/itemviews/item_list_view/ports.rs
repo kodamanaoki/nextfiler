@@ -61,6 +61,14 @@ impl crate::presentation::components::specs::ListViewOperation for ItemListView 
     ) {
         self.apply_resolved_cell_text(source_id, column, text);
     }
+    fn apply_cached_cell_text(
+        &self,
+        source_id: usize,
+        column: crate::presentation::itemviews::columns::ColumnId,
+        text: String,
+    ) {
+        self.apply_cached_cell_text(source_id, column, text);
+    }
     fn custom_icon_from_svg(&self, res_id: u16, tint: Option<u32>) -> i32 {
         self.custom_icon_from_svg(res_id, tint)
     }

@@ -906,6 +906,9 @@ impl DirectoryListingController {
         // #1771: セクション見出しの一覧の行アイコンはタグの色表を読む。装飾器と同じく
         // pane を可変借用する前に写しを取る（`Arc` の clone で実体は 1 つ）。
         let tag_state = state.ui.tags.clone();
+        // #1415: フォルダーサイズの永続キャッシュ。set_model 直後に復元へ使うため、
+        // pane を可変借用する前に Arc を clone しておく（config_repo と同じ理由）。
+        let folder_size_cache = state.services.folder_size_cache.clone();
         // モデルの差し替えとカーソルの復帰は**即時フィルターの再適用を挟んで**前後に分かれる
         // （#1407）。カーソルの復帰位置は「フィルター後の表示順」で決めなければならない——
         // ヒントの `index` はフィルター後の表示から採っているので、未フィルターのモデルへ当てると
@@ -961,6 +964,17 @@ impl DirectoryListingController {
                     saved_group,
                     decorators,
                 ));
+
+                // #1415: 永続キャッシュに載っている値をフォルダー行へ復元する（stale 表示）。
+                // `seed_roles_updater_for_pane`（後段）より前——並べ替えが起きても、その後の
+                // ロール解決の再 seed が今の並びを見て投入される。
+                if let Some(cache) = folder_size_cache.as_ref() {
+                    super::FolderSizeController::apply_cached_sizes(
+                        lv.as_ref(),
+                        &current_path,
+                        cache,
+                    );
+                }
 
                 // マークとスクロール位置を戻す（#1407）。**カーソルをどこへ戻すかとは独立**に効かせる:
                 // 呼び出し側が行き先を名指しする再列挙（監視バッファ溢れのリネーム追従 #546・
@@ -1987,6 +2001,9 @@ impl DirectoryListingController {
             // #1771: 行アイコンの色表。隠れたタブでも当てておく——切り替えて戻るときに
             // 再列挙は走らないので、ここで当てないと素の値札のまま残る。
             let tag_state = state.ui.tags.clone();
+            // #1415: 永続キャッシュ。隠れたタブでも set_model 直後に復元しておく（アクティブ側と
+            // 同じ理由）。
+            let folder_size_cache = state.services.folder_size_cache.clone();
             let tab = &state.ui.pane_manager.panes[pane_idx].tabs[tab_idx];
             if let Some(lv) = &tab.list_view {
                 // 検索結果（`search://`）なら「場所」列（#653）を有効化する。commit_navigation 済みで
@@ -2002,6 +2019,14 @@ impl DirectoryListingController {
                     decorators,
                 );
                 lv.set_model(model);
+                // #1415: 永続キャッシュに載っている値をフォルダー行へ復元する（stale 表示）。
+                if let Some(cache) = folder_size_cache.as_ref() {
+                    super::FolderSizeController::apply_cached_sizes(
+                        lv.as_ref(),
+                        &current_path,
+                        cache,
+                    );
+                }
                 // 越境の着地点を隠れたタブのモデルへも反映する（#1408）。`set_model` が選択を
                 // 潰した**後**に置く。
                 if let Some(landing) = landing {

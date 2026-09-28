@@ -85,6 +85,10 @@ pub struct MockListView {
     /// `apply_resolved_cell_text` で反映された非同期セルテキスト（#1105）。キーは
     /// **(安定 ID, 列)** で実ビューの `cell_overrides` と同じ。空文字は削除として扱う。
     pub cell_texts: Arc<Mutex<HashMap<(usize, ColumnId), String>>>,
+    /// `apply_cached_cell_text` で反映された永続キャッシュ（#1415）由来のセルテキスト。
+    /// `cell_texts`（実測・resolved 側）とは別に持つ——実ビューの `stale` 印と対応し、
+    /// テストは「キャッシュ由来として書かれたか」と「実測で上書きされたか」を区別して見る。
+    pub cached_cells: Arc<Mutex<HashMap<(usize, ColumnId), String>>>,
     /// `apply_measured_sizes` で渡された計算済みフォルダーサイズ（#1426）。`(安定 ID, バイト数)`。
     pub measured_sizes: Arc<Mutex<Vec<(usize, u64)>>>,
     /// `apply_measured_sizes` が「並べ替えが起きた」と答えるか（#1426）。既定 `false`。
@@ -139,6 +143,7 @@ impl MockListView {
             icon_size: Arc::new(Mutex::new(IconSize::default())),
             group_role: Arc::new(Mutex::new(None)),
             cell_texts: Arc::new(Mutex::new(HashMap::new())),
+            cached_cells: Arc::new(Mutex::new(HashMap::new())),
             measured_sizes: Arc::new(Mutex::new(Vec::new())),
             measured_sizes_reorder: Arc::new(Mutex::new(false)),
             inactive_dim: Arc::new(Mutex::new(0)),
@@ -409,6 +414,23 @@ impl ListViewOperation for MockListView {
         ));
         // 実ビューと同じく、空文字は「値なし」としてエントリを消す。
         let mut cells = self.cell_texts.lock().unwrap();
+        if text.is_empty() {
+            cells.remove(&(source_id, column));
+        } else {
+            cells.insert((source_id, column), text);
+        }
+    }
+    /// 永続キャッシュ（#1415）から復元した値の反映。実測（`apply_resolved_cell_text`）とは
+    /// 別のハンドル（`cached_cells`）へ控える——実ビューの `stale` 印に相当し、テストは
+    /// 「キャッシュ由来として書かれたか」を実測側と区別して見る。
+    fn apply_cached_cell_text(&self, source_id: usize, column: ColumnId, text: String) {
+        self.calls.lock().unwrap().push(format!(
+            "apply_cached_cell_text({}, {}, {:?})",
+            source_id,
+            column.as_str(),
+            text
+        ));
+        let mut cells = self.cached_cells.lock().unwrap();
         if text.is_empty() {
             cells.remove(&(source_id, column));
         } else {
