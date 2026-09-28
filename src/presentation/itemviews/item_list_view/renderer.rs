@@ -753,16 +753,11 @@ pub(super) fn scroll_pixels(hwnd: HWND, state: &ViewState, prev_offset: i32) -> 
     };
     let shifted = region > windows::Win32::Graphics::Gdi::NULLREGION.0;
     // 一致マーカー（#2294）の目印は位置がスクロール量に依存しないのに、`ScrollWindowEx` は帯の
-    // 画素ごとずらす。ずらした範囲に掛かる帯を描き直させる（マーカーが無ければ帯の下は行の画素で、
-    // ずらしたままで正しいので無効化しない）。
-    if shifted && !state.scroll_markers.hits().is_empty() {
-        let mut client = RECT::default();
-        unsafe {
-            let _ = GetClientRect(hwnd, &mut client);
-        }
-        if let Some(r) =
-            scroll_markers::strip_in_area(shift.area, scroll_markers::strip_rect(client, state.dpi))
-        {
+    // 画素ごとずらす。本来の位置と残像の位置だけを描き直させる（帯全体を無効化すると全可視行が
+    // 更新領域に掛かり、この関数の部分再描画が検索中ずっと効かなくなる）。
+    if shifted {
+        let markers = scroll_markers::marker_rects(hwnd, state, client);
+        for r in scroll_markers::stale_after_shift(&markers, shift.dy, shift.area) {
             unsafe {
                 let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), Some(&r), false);
             }

@@ -777,7 +777,7 @@ struct Palette {
     /// 一致範囲の下に文字色の下線を引く。
     search_match_fill: COLORREF,
     /// インクリメンタルサーチの一致位置マーカー（#2294）。一覧右端の帯に描く目印の色。
-    /// 帯の目印は形で示すのでハイコントラストでもこの色（`COLOR_HIGHLIGHT`）で塗る。
+    /// ハイコントラストでは帯の地を `bg` で塗ってから、この色（`COLOR_WINDOWTEXT`）で描く。
     search_marker_fill: COLORREF,
 }
 
@@ -4152,8 +4152,7 @@ mod tests {
         assert!(ViewMode::Tree.accepts_accessible_select(&sel, 5, AccessibleSelect::Take));
     }
 
-    /// #2294: スクロールマーカーの色トークンが `Palette` へ写っていること。描画配線は M2 だが、
-    /// 色の導出はここで確定させる。
+    /// #2294: スクロールマーカーの色トークンが `Palette` へ写っていること。
     #[test]
     fn palette_carries_search_marker_fill_from_tokens() {
         let tokens = ColorTokens::default();

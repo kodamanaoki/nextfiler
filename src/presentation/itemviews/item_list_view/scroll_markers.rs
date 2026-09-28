@@ -258,19 +258,31 @@ fn track_range(hwnd: HWND, client: RECT, header_h: i32) -> (i32, i32) {
     (header_h, client.bottom)
 }
 
-/// 今のビューで一致集合を持つべきかを [`HitKey`] として返す。検索していない・クエリが空・
-/// スクロールできない（全件が見えていてマーカーが要らない）なら `None`。
-fn current_key(state: &ViewState) -> Option<HitKey> {
-    let matcher = state.search_highlight.as_ref().filter(|m| m.has_query())?;
-    if state.layouter.max_scroll_offset() <= 0 {
+/// 一致集合を持つべきかを [`HitKey`] として返す純関数。検索していない（`matcher` が `None`）・
+/// クエリが空・スクロールできない（全件が見えていてマーカーが要らない）なら `None`。
+pub(super) fn key_for(
+    matcher: Option<&Arc<IncrementalMatcher>>,
+    scrollable: bool,
+    marked_only: bool,
+    structure_epoch: u64,
+    check_epoch: u64,
+) -> Option<HitKey> {
+    let matcher = matcher.filter(|m| m.has_query())?;
+    if !scrollable {
         return None;
     }
-    Some(hit_key(
-        matcher,
+    Some(hit_key(matcher, marked_only, structure_epoch, check_epoch))
+}
+
+/// 今のビューの [`key_for`]。
+fn current_key(state: &ViewState) -> Option<HitKey> {
+    key_for(
+        state.search_highlight.as_ref(),
+        state.layouter.max_scroll_offset() > 0,
         state.search_highlight_marked_only,
         state.selection.structure_epoch(),
         state.selection.check_epoch(),
-    ))
+    )
 }
 
 /// `WM_PAINT` の `BeginPaint` より前に呼び、一致集合を今の状態へ合わせる。
@@ -312,34 +324,76 @@ pub(super) fn refresh(hwnd: HWND, state: &mut ViewState) {
     }
 }
 
-/// マーカー帯へ目印を描く（`paint_dirty` から、行・ラバーバンド・ドロップ枠の後に呼ぶ）。
+/// 今の一致集合から、目印の矩形（クライアント座標）を求める。目印が無ければ空。
 ///
-/// 帯そのものの地は塗らない（行の右端が透けて見える）。目印は位置がスクロール量に依存しない
-/// ので、部分再描画のコマでも同じ位置へ描けばよい（クリップは呼び出し側の更新領域）。
-pub(super) fn draw(hdc: HDC, hwnd: HWND, state: &ViewState, client: RECT) {
+/// 位置はスクロール量に依存しない（全体に対する比率で溝へ写す）ので、描画と、画素をずらした
+/// 後の無効化（`renderer::scroll_pixels`）の両方がここから同じ矩形を引く。
+pub(super) fn marker_rects(hwnd: HWND, state: &ViewState, client: RECT) -> Vec<RECT> {
     let hits = state.scroll_markers.hits();
     if hits.is_empty() || state.layouter.max_scroll_offset() <= 0 {
-        return;
+        return Vec::new();
     }
     let (track_top, track_bottom) = track_range(hwnd, client, state.metrics.header_height);
     let min_height = (MARKER_MIN_HEIGHT_DIP * state.dpi as i32 / 96).max(1);
-    let spans = marker_spans(
+    let strip = strip_rect(client, state.dpi);
+    marker_spans(
         hits.iter().filter_map(|&i| state.layouter.content_span(i)),
         state.layouter.content_height(),
         track_top,
         track_bottom,
         min_height,
-    );
-    let strip = strip_rect(client, state.dpi);
-    unsafe {
-        let brush = CreateSolidBrush(state.palette.search_marker_fill);
-        for (y0, y1) in spans {
-            let r = RECT {
-                top: y0,
-                bottom: y1,
-                ..strip
+    )
+    .into_iter()
+    .map(|(y0, y1)| RECT {
+        top: y0,
+        bottom: y1,
+        ..strip
+    })
+    .collect()
+}
+
+/// `ScrollWindowEx` で `area` の画素を `dy` だけずらした後に描き直すべき目印の矩形。
+///
+/// 目印の本来の位置（ずれてきた行の画素で上書きされた）と、`dy` だけずれた位置（ずれた目印の
+/// 残像）の 2 つを、それぞれずらした範囲 `area` に限って返す。**帯全体は無効化しない**——
+/// 行矩形が帯まで届いていると帯は全可視行に掛かり、露出した数行だけを描く #1661 の部分再描画が
+/// 検索中ずっと全行の描画へ戻ってしまう。
+pub(super) fn stale_after_shift(markers: &[RECT], dy: i32, area: RECT) -> Vec<RECT> {
+    markers
+        .iter()
+        .flat_map(|r| {
+            let moved = RECT {
+                top: r.top + dy,
+                bottom: r.bottom + dy,
+                ..*r
             };
-            FillRect(hdc, &r, brush);
+            [strip_in_area(area, *r), strip_in_area(area, moved)]
+        })
+        .flatten()
+        .collect()
+}
+
+/// マーカー帯へ目印を描く（`paint_dirty` から、行・ラバーバンド・ドロップ枠の後に呼ぶ）。
+///
+/// 通常は帯の地を塗らない（行の右端が透けて見える）。**ハイコントラストでは帯の地を背景色で
+/// 塗ってから文字色で目印を描く**——目印は内容上の位置の比率で置くので、画面上その高さにある
+/// 無関係な行が選択面（`COLOR_HIGHLIGHT`）だと、同じ系統の色の目印は面に溶けて形も見えなくなる。
+/// 目印の位置はスクロール量に依存しないので、部分再描画のコマでも同じ位置へ描けばよい（クリップは
+/// 呼び出し側の更新領域）。
+pub(super) fn draw(hdc: HDC, hwnd: HWND, state: &ViewState, client: RECT) {
+    let rects = marker_rects(hwnd, state, client);
+    if rects.is_empty() {
+        return;
+    }
+    unsafe {
+        if state.palette.high_contrast {
+            let ground = CreateSolidBrush(state.palette.bg);
+            FillRect(hdc, &strip_rect(client, state.dpi), ground);
+            let _ = DeleteObject(ground.into());
+        }
+        let brush = CreateSolidBrush(state.palette.search_marker_fill);
+        for r in &rects {
+            FillRect(hdc, r, brush);
         }
         let _ = DeleteObject(brush.into());
     }
@@ -478,6 +532,86 @@ mod tests {
             marker_spans([(0, 10)], 1000, 100, 100, MARKER_MIN_HEIGHT_DIP).is_empty(),
             "溝の高さ 0"
         );
+    }
+
+    // ─── key_for ─────────────────────────────
+
+    #[test]
+    fn key_for_requires_query_and_scrollable() {
+        let m = matcher("a");
+        let empty = Arc::new(IncrementalMatcher::empty());
+        assert!(key_for(None, true, false, 1, 1).is_none(), "検索していない");
+        assert!(
+            key_for(Some(&empty), true, false, 1, 1).is_none(),
+            "クエリが空"
+        );
+        assert!(
+            key_for(Some(&m), false, false, 1, 1).is_none(),
+            "スクロールできない"
+        );
+        assert!(key_for(Some(&m), true, false, 1, 1).is_some());
+    }
+
+    #[test]
+    fn key_for_tracks_check_epoch_only_in_marked_mode() {
+        let m = matcher("a");
+        assert_eq!(
+            key_for(Some(&m), true, false, 1, 1),
+            key_for(Some(&m), true, false, 1, 2)
+        );
+        assert_ne!(
+            key_for(Some(&m), true, true, 1, 1),
+            key_for(Some(&m), true, true, 1, 2)
+        );
+        assert_ne!(
+            key_for(Some(&m), true, false, 1, 1),
+            key_for(Some(&m), true, false, 2, 1),
+            "並びの版数は常に見る"
+        );
+    }
+
+    // ─── stale_after_shift ─────────────────────────────
+
+    #[test]
+    fn stale_after_shift_covers_markers_and_ghosts_only() {
+        let marker = RECT {
+            left: 796,
+            top: 100,
+            right: 800,
+            bottom: 104,
+        };
+        let area = RECT {
+            left: 0,
+            top: 24,
+            right: 800,
+            bottom: 600,
+        };
+        let stale = stale_after_shift(&[marker], -20, area);
+        assert_eq!(stale.len(), 2);
+        assert_eq!(stale[0], marker, "本来の位置");
+        assert_eq!((stale[1].top, stale[1].bottom), (80, 84), "ずれた残像");
+        // 帯全体（行領域の全高）へ広げない。
+        assert!(stale.iter().all(|r| r.bottom - r.top <= 4));
+    }
+
+    #[test]
+    fn stale_after_shift_clips_to_area() {
+        let marker = RECT {
+            left: 796,
+            top: 10,
+            right: 800,
+            bottom: 14,
+        };
+        let area = RECT {
+            left: 0,
+            top: 24,
+            right: 800,
+            bottom: 600,
+        };
+        // 本来の位置は列ヘッダーの上（ずらしていない）なので対象外、残像だけが残る。
+        let stale = stale_after_shift(&[marker], 30, area);
+        assert_eq!(stale.len(), 1);
+        assert_eq!((stale[0].top, stale[0].bottom), (40, 44));
     }
 
     // ─── track_from_scrollbar ─────────────────────────────
