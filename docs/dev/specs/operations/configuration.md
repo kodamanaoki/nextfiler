@@ -1001,13 +1001,13 @@ dict_path = 'C:\tools\migemo\migemo-dict'
   当たらなくなることはない。
 - 辞書の読み込みは**背景スレッド**で行う。実測で 2.6MB / 89,177 エントリに 180ms（debug
   ビルド）かかり、ネットワークドライブ上ならさらに伸びる。UI スレッドで待つと最初のキー
-  入力が固まる（#1198 と同型）。読み終わるまでは ASCII 前方一致で動く。
+  入力が固まる（#1198 と同型）。読み終わるまでは ASCII 一致（設定の方式）で動く。
 - 同じ辞書を指したまま設定ダイアログで OK しても読み直さない。ただし**前回失敗していれば
   読み直す**（辞書を置き直した利用者が、パスを変えずに再試行できる必要がある）。
 - 候補が多すぎる入力（子音 1 文字は読みが行全体へ広がり、実辞書で 14,000 件を超える）では
-  候補集合を作らず ASCII 前方一致だけに落ちる。絞り込めていない候補で飛ぶと、利用者から見て
+  候補集合を作らず ASCII 一致（設定の方式）だけに落ちる。絞り込めていない候補で飛ぶと、利用者から見て
   無関係な項目へカーソルが動くため。上限は `MAX_CANDIDATES`（5,000）。
-- 読み込み結果（読みの件数・失敗の理由）は設定ダイアログの「一般 > migemo」に出る。
+- 読み込み結果（読みの件数・失敗の理由）は設定ダイアログの「一般 > インクリメンタルサーチ」に出る。
   パスを間違えても検索は黙って従来動作へ落ちるので、表示が無いと原因が分からない。
 
 実装: `src/domain/romaji.rs`（ローマ字 → 読み）・`src/application/migemo/`（辞書と候補展開）・
@@ -2857,7 +2857,7 @@ active = 0
   ├── ユーザーコマンド (idx=18)
   ├── 自動更新 (idx=19)
   ├── アイコン (idx=20)
-  ├── migemo (idx=21)
+  ├── インクリメンタルサーチ (idx=21)
   └── 検索 (idx=22)
 外観 (idx=23)
   ├── テーマ (idx=24)
@@ -2949,7 +2949,7 @@ OK 押下・DPI 変更・コマンドをすべてこのトレイト越しにイ�
 | ユーザーコマンド (18) | `panel_user_commands.rs` | リストボックス + 追加 / 編集 / 削除 / 上 / 下ボタン + 確認回数エディット（`ES_NUMBER`） | `user_commands` / `user_command.confirm_threshold` |
 | 自動更新 (19) | `panel_watch.rs` | 説明ラベル + デバウンス時間エディット（`ES_NUMBER`）+ 項目数閾値エディット（`ES_NUMBER`）+ チェックボックス（フォルダーがなくなったらタブを閉じる, `BS_MULTILINE`）+ 除外パスの複数行エディット | `watch.debounce_ms` / `watch.max_items` / `watch.on_folder_gone` / `watch.excludes` |
 | アイコン (20) | `panel_icons.rs` | 説明ラベル + 取得方法のコンボボックス（通常 / ネットワークのみ簡易 / 常に簡易）+ タイムアウトエディット（`ES_NUMBER`）+ 簡易にする拡張子の複数行エディット | `icons.mode` / `icons.timeout_ms` / `icons.simple_extensions` |
-| migemo (21) | `panel_migemo.rs` | 説明ラベル + チェックボックス（migemo を使う）＋ 辞書パスエディット + 「参照…」ボタン + 読み込み状態ラベル | `migemo.enabled` / `migemo.dict_path` |
+| インクリメンタルサーチ (21) | `panel_migemo.rs` | 一致方式チェックボックス（ファイル名の途中にも一致させる）+ 説明ラベル + チェックボックス（migemo を使う）＋ 辞書パスエディット + 「参照…」ボタン + 読み込み状態ラベル | `incremental_search.match_mode` / `migemo.enabled` / `migemo.dict_path` |
 | 検索 (22) | `panel_search.rs` | チェックボックス（Everything を使う）+ 常駐状態ラベル + 説明ラベル | `search.everything` |
 | 外観 (23) | — （`EmptyPanel`） | （子カテゴリの親ノード。専用コントロールなし） | — |
 | テーマ (24) | `panel_theme.rs` | ラジオボタン 3 種（System / Light / Dark）＋ チェックボックス 2 種（半透明の背景 / アニメーション）＋ 説明ラベル | `theme.mode` / `theme.backdrop` / `theme.animations` |
