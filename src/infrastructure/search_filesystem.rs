@@ -937,6 +937,9 @@ impl SearchFileSystem {
     ///
     /// `descend_into_added_folder` が真（`Added`）のときだけ、一致したフォルダーの配下を
     /// [`Self::walk`] で辿って `Upsert` を追加で積む。`Modified` では降りない。
+    // 照合の材料（`filter`）と祖先の答えの覚え（`ancestors`）はバッチ全体で共有する別物で、
+    // 束ねる型を作っても呼び出し元は `rematch` の 3 か所だけ。
+    #[allow(clippy::too_many_arguments)]
     fn rematch_added_or_modified(
         &self,
         root: &SearchRoot,
