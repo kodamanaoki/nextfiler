@@ -1999,7 +1999,7 @@ fn flatten_toggle_target(
 ) -> crate::domain::virtual_path::VirtualPath {
     use crate::domain::virtual_path::{SearchQuery, VirtualPath};
     match current {
-        VirtualPath::Search { base, query } if query.flatten => (**base).clone(),
+        VirtualPath::Search { base, .. } if current.is_flattened_search() => (**base).clone(),
         VirtualPath::Search { base, .. } => VirtualPath::Search {
             base: base.clone(),
             query: Box::new(SearchQuery {

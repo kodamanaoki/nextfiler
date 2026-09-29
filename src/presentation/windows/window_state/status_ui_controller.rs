@@ -719,10 +719,7 @@ impl StatusUiController {
                 .pane_manager
                 .panes
                 .get(state.ui.pane_manager.active_pane_index())
-                .is_some_and(|p| match p.get_current_path() {
-                    crate::domain::virtual_path::VirtualPath::Search { query, .. } => query.flatten,
-                    _ => false,
-                }),
+                .is_some_and(|p| p.get_current_path().is_flattened_search()),
             preview_visible: state.ui.layout_state.preview_visible,
             // 自動更新の一時停止（#1375）。ウィンドウ全体の状態で、読み取りに FS も config も
             // 触らない（ホットパスの `command_context` へ入れても安全ではあるが、他のトグルと

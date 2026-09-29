@@ -5120,6 +5120,38 @@ mod tests {
         assert_eq!(roots, expected);
     }
 
+    /// 平坦化表示（flatten だけの条件、#1424）も追従対象で、足されたフォルダーは配下ごと
+    /// 結果へ入る（条件が空と同じ扱いで外されると、平坦化表示だけが黙って追従しなくなる）。
+    #[test]
+    fn flatten_only_search_is_live_and_descends_into_an_added_folder() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path();
+        fs::create_dir_all(base.join("new")).unwrap();
+        fs::write(base.join("new").join("c.txt"), b"x").unwrap();
+
+        let search_fs = SearchFileSystem::new(
+            Arc::new(LocalFileSystem::new()),
+            VirtualPath::Physical(base.to_path_buf()),
+            SearchQuery {
+                flatten: true,
+                ..Default::default()
+            },
+        );
+        let live = search_fs.as_live_search().expect("平坦化表示は追従対象");
+        let changes = live
+            .rematch(base, &[FsEvent::Added("new".to_string())], None)
+            .unwrap();
+        let mut names: Vec<String> = changes
+            .iter()
+            .filter_map(|c| match c {
+                LiveSearchChange::Upsert(item) => Some(item.name.clone()),
+                _ => None,
+            })
+            .collect();
+        names.sort();
+        assert_eq!(names, vec!["c.txt", "new"]);
+    }
+
     /// 取り消し印が立っていれば、イベントを 1 件も stat せずに取り消しで返る（#2250）。
     /// 再照合は同じペインの差分適用の引換券を握っているので、検索を離れたら止まる必要がある。
     #[test]

@@ -186,8 +186,9 @@ HTTP/OAuth ではなく接続プロファイル + 資格情報で認証するサ
   `query.exclude`（`exclude:`）も同じく走査の範囲を決める。
 - `query.flatten`（URL `flatten=1`、#1424）は「サブフォルダーを含めて表示」の全件一致フラグ。
   条件が 1 つも無い検索は 0 件で終わる規約（`SearchQuery::is_empty`）の例外で、これだけで配下の
-  全項目を返す。Omnibar のトークン文法は持たない。flatten だけの条件の `file_name()` は base の
-  フォルダー名になる（Omnibar 表記が空になるため）。
+  全項目を返す。Omnibar のトークン文法は持たない。平坦化表示かの判定は
+  `VirtualPath::is_flattened_search()` 1 本（メニューのチェックとトグルの向きが共有する）。
+  正規 URL は他の検索と同じく `q=` を必ず持つ（`search://file:///C:/Users/foo?q=&flatten=1`）。
 - 読み取り専用のビューであり、`join()` した子は `base` 配下の実体を指す。
 - 正規 URL 表現は `search://` スキームを用いる（後述）。検索の実行側は
   [search_backends.md](../development/search_backends.md) を参照。

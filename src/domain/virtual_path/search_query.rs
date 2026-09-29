@@ -410,7 +410,7 @@ impl SearchQuery {
     /// であって「絞り込み条件」ではないため、[`is_empty`](Self::is_empty) と同じくここでも
     /// 無視する）。真なら結果ロケーションの表示名は「検索条件」でなく「対象フォルダー」で
     /// 表す（[`SearchFileSystem::label`](crate::infrastructure::search_filesystem::SearchFileSystem::label)
-    /// と `VirtualPathOps::file_name` が参照する）。
+    /// が参照する）。
     pub fn is_flatten_only(&self) -> bool {
         self.flatten
             && Self {

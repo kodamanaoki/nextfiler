@@ -4712,18 +4712,30 @@ fn search_flatten_ignores_other_values() {
     assert!(!query.flatten);
 }
 
-/// flatten だけの条件は Omnibar 表記が空文字列になるため、`file_name()` は base の
-/// フォルダー名にフォールバックする。
+/// 平坦化表示の判定はフラグだけを見る。他の条件が付いていても平坦化で、フラグの無い検索・
+/// 通常のフォルダーは平坦化でない（メニューのチェックとトグルの向きが共有する判定）。
 #[test]
-fn search_flatten_only_file_name_falls_back_to_base_folder_name() {
-    let vp = search_of(
-        VirtualPath::Physical(PathBuf::from(r"C:\Users\foo")),
+fn is_flattened_search_sees_only_the_flatten_flag() {
+    let base = VirtualPath::Physical(PathBuf::from(r"C:\Users\foo"));
+    let flat = search_of(
+        base.clone(),
         super::SearchQuery {
             flatten: true,
             ..Default::default()
         },
     );
-    assert_eq!(vp.file_name(), Some("foo".to_string()));
+    assert!(flat.is_flattened_search());
+    let flat_with_term = search_of(
+        base.clone(),
+        super::SearchQuery {
+            flatten: true,
+            term: "a".into(),
+            ..Default::default()
+        },
+    );
+    assert!(flat_with_term.is_flattened_search());
+    assert!(!search_of(base.clone(), super::SearchQuery::new("a")).is_flattened_search());
+    assert!(!base.is_flattened_search());
 }
 
 // ─── 複数フォルダー基点（in） / 除外パターン（exclude, #1400） ─────────
